@@ -78,6 +78,23 @@ struct ModelConfig {
     int64_t n_vocab = 0;
     int64_t n_ctx_train = 4096;
 
+    // GLM Loop (GLM-5.x "loop transformer"): MLA + DSA indexer + repeated block region.
+    bool is_mla = false;             // DeepSeek-style absorbed-MLA attention (K-only cache)
+    int64_t mla_q_lora = 0;          // attn.q_lora_rank
+    int64_t mla_kv_lora = 0;         // attn.kv_lora_rank
+    int64_t mla_qk_nope = 0;         // decompressed qk head without rope part
+    int64_t mla_rope = 0;            // rope width inside the MLA head
+    int64_t mla_v_head = 0;          // decompressed v head
+    int64_t idx_heads = 0;           // DSA lightning indexer heads
+    int64_t idx_dim = 0;             // DSA indexer head width
+    int64_t idx_top_k = 0;           // DSA indexer top-k
+    int64_t loop_start = 0;          // first looped physical block
+    int64_t loop_end = 0;            // one past the last looped physical block
+    int64_t loop_count = 0;          // total passes over the looped region (2 for GLM-5.4)
+    int64_t n_visits = 0;            // physical blocks + repeated window slots
+    float loop_gate_eps = 1.1920929e-7f; // the loop gate normalizes with FLT_EPSILON
+    std::vector<uint8_t> indexer_full;   // per physical block: 1 = layer owns the indexer
+
     // Norm & activation
     float rms_eps = 1e-5f;
     bool use_layernorm = false;
@@ -319,6 +336,52 @@ inline ModelConfig parse_universal_config(const GgufModel& model) {
     c.eos_id = static_cast<int32_t>(meta_i64(m, "tokenizer.ggml.eos_token_id", -1));
     c.tied_embeddings = (model.find("output.weight") == nullptr);
 
+    // GLM Loop (glm-loop): MLA + DSA lightning indexer + a block region that runs twice.
+    if (c.arch == "glm-loop") {
+        c.is_mla = true;
+        c.mla_q_lora  = meta_i64(m, p + "attention.q_lora_rank", 0);
+        c.mla_kv_lora = meta_i64(m, p + "attention.kv_lora_rank", 0);
+        c.mla_rope    = meta_i64(m, p + "rope.dimension_count", 64);
+        c.mla_v_head  = meta_i64(m, p + "attention.value_length_mla", c.head_dim_v);
+        // key_length = kv_lora + rope (the K-only cache row); key_length_mla = decompressed qk head.
+        const int64_t klen_mla = meta_i64(m, p + "attention.key_length_mla", 0);
+        c.mla_qk_nope = (klen_mla > 0) ? (klen_mla - c.mla_rope) : 0;
+        if (c.mla_q_lora <= 0 || c.mla_kv_lora <= 0 || c.mla_qk_nope <= 0) {
+            // fall back to the tensor shapes: attn_k_b is {qk_nope, kv_lora, n_head}
+            if (const TensorInfo* tkb = model.find("blk.0.attn_k_b.weight"); tkb && tkb->shape.size() >= 3) {
+                if (c.mla_qk_nope <= 0)  c.mla_qk_nope  = static_cast<int64_t>(tkb->shape[0]);
+                if (c.mla_kv_lora <= 0)  c.mla_kv_lora = static_cast<int64_t>(tkb->shape[1]);
+                if (c.n_head <= 0)       c.n_head      = static_cast<int64_t>(tkb->shape[2]);
+            }
+        }
+        c.head_dim_k = c.mla_kv_lora + c.mla_rope;  // K-only cache row width
+        c.head_dim_v = c.mla_v_head;
+        c.idx_heads  = meta_i64(m, p + "attention.indexer.head_count", 0);
+        c.idx_dim    = meta_i64(m, p + "attention.indexer.key_length", 0);
+        c.idx_top_k  = meta_i64(m, p + "attention.indexer.top_k", 2048);
+        c.n_head_kv  = 1;  // absorbed MLA: one latent KV "head"
+        c.loop_start = meta_i64(m, p + "loop.start", 0);
+        c.loop_end   = meta_i64(m, p + "loop.end", 0);
+        c.loop_count = meta_i64(m, p + "loop.count", 0);
+        if (c.mla_qk_nope <= 0 || c.mla_v_head <= 0 || c.idx_heads <= 0 || c.idx_dim <= 0) {
+            throw std::runtime_error("universal_gguf: unresolvable glm-loop MLA/indexer dims");
+        }
+        if (c.loop_count != 2 || c.loop_start <= 0 || c.loop_end <= c.loop_start || c.loop_end > c.n_layers) {
+            throw std::runtime_error("universal_gguf: invalid glm-loop loop.* metadata");
+        }
+        c.n_visits = c.n_layers + (c.loop_end - c.loop_start);
+        c.indexer_full.assign(static_cast<size_t>(c.n_layers), 1);
+        if (const MetaValue* it = m.get(p + "attention.indexer.types");
+            it && it->type == MetaType::ARRAY) {
+            for (int64_t l = 0; l < c.n_layers; ++l) {
+                if (l >= static_cast<int64_t>(it->items.size())) break;
+                const auto& e = it->items[static_cast<size_t>(l)];
+                const bool full = e.is_num() ? (e.u != 0) : (e.s == "full");
+                c.indexer_full[static_cast<size_t>(l)] = full ? 1 : 0;
+            }
+        }
+    }
+
     // Per-layer auto-detection (handles dense, MoE, QSA, Mamba-2, and Hybrid Mamba-2+Attn+MoE!).
     c.layers.resize(static_cast<size_t>(c.n_layers));
     for (int64_t l = 0; l < c.n_layers; ++l) {
@@ -327,6 +390,9 @@ inline ModelConfig parse_universal_config(const GgufModel& model) {
 
         const bool has_ssm = (model.find(lp + "ssm_in.weight") != nullptr &&
                               model.find(lp + "ssm_out.weight") != nullptr);
+        // DeepSeek-style absorbed MLA (GLM-5.x / glm-loop): q_a + kv_a_mqa projections.
+        const bool has_mla = (model.find(lp + "attn_q_a.weight") != nullptr &&
+                              model.find(lp + "attn_kv_a_mqa.weight") != nullptr);
         const bool has_q = (model.find(lp + "attn_q.weight") != nullptr ||
                             model.find(lp + "attn_qkv.weight") != nullptr);
         const bool has_qsa_idx = (model.find(lp + "indexer.q_proj.weight") != nullptr &&
@@ -359,6 +425,12 @@ inline ModelConfig parse_universal_config(const GgufModel& model) {
                                          ", d=" + std::to_string(ls.gdn_d_state) +
                                          ", C=" + std::to_string(ls.gdn_conv_channels) + ")");
             }
+        } else if (has_mla) {
+            ls.mixer = LayerMixer::Attention;
+            ls.n_head = c.n_head;
+            ls.n_head_kv = 1;
+            ls.head_dim_k = c.head_dim_k;   // kv_lora_rank + rope (the K-only cache row)
+            ls.head_dim_v = c.mla_v_head;
         } else if (has_ssm) {
             ls.mixer = LayerMixer::Mamba2;
             ls.ssm_d_inner  = c.ssm_d_inner;

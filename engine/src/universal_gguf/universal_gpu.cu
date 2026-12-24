@@ -7,6 +7,7 @@
 #include "universal_gpu.hpp"
 #include "universal_cpu_isa.h"
 #include "universal_quant_cuda.cuh"
+#include "universal_mla_cuda.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -57,12 +58,29 @@ struct GpuWorkspace {
     float* xn = nullptr;
     float* x_pre_block = nullptr;  // gptneox parallel-residual snapshot (pre-mixer x)
     float* delta = nullptr;
+    float* cycle_base = nullptr;   // glm-loop: residual stream snapshot at the loop gate
     float* scratch_a = nullptr; // large scratch for QKV / gate / zxbcdt / logits
     float* scratch_b = nullptr; // up / K / xbc_act
     float* scratch_c = nullptr; // V / act / attn_out
     float* scratch_d = nullptr; // attn_gate / eout
     float* attn_scores = nullptr; // [max_n_head * max_ctx]
     int32_t* d_sel = nullptr;   // QSA selected indices [max_ctx]
+    int32_t* d_mla_sel = nullptr; // glm-loop: DSA top-k selection [idx_top_k]
+    float* mla_scores = nullptr;  // glm-loop: per-head attention scores [n_head*(topk+swa+8)]
+    float* d_beta = nullptr;      // glm-loop: gate beta scalar (device)
+    float* ple_vec = nullptr;     // n-gram (PLE/Engram) vector for this token [n_embd]
+    // dedicated glm-loop scratch (small, per GPU)
+    float* m_qr = nullptr;    // [mla_q_lora]
+    float* m_qb = nullptr;    // [n_head * qk_head]
+    float* m_qcur = nullptr;  // [n_head * (kv_lora + rope)]
+    float* m_abs = nullptr;   // [n_head * kv_lora]
+    float* m_c = nullptr;     // [n_head * kv_lora]
+    float* m_out = nullptr;   // [n_head * v_head]
+    float* m_kv = nullptr;    // [kv_lora + rope]
+    float* m_idxq = nullptr;  // [idx_heads * idx_dim]
+    float* m_idxk = nullptr;  // [idx_dim] (also the store scratch)
+    float* m_idxw = nullptr;  // [idx_heads]
+    float* m_ones = nullptr;  // [n_embd] ones, for the weightless loop-gate norm
     uint8_t* stream_buf = nullptr;
     size_t stream_buf_bytes = 0;
     size_t vram_budget = 0;
@@ -79,6 +97,17 @@ struct GpuLayer {
     DevVec bq, bk, bv, bqkv, bo, q_norm_w, k_norm_w;
     __half* k_cache = nullptr;
     __half* v_cache = nullptr;
+
+    // glm-loop absorbed MLA (GLM-5.x): K-only cache (latent + rope), DSA indexer caches
+    DevTensor wq_a, wq_b, wkv_a_mqa, w_k_b, w_v_b;
+    DevVec q_a_norm_w, kv_a_norm_w;
+    DevTensor idx_qb, idx_k, idx_w;
+    DevVec idx_kn_w, idx_kn_b;      // indexer k norm (weight + bias)
+    __half* mla_k_cache = nullptr;  // [max_ctx][kv_lora + rope] fp16
+    __half* win_cache = nullptr;    // loop second pass: ring of `swa` rows [kv_lora + rope]
+    __half* idx_cache = nullptr;    // DSA indexer k rows [max_ctx][idx_dim] (full layers only)
+    int32_t* d_loop_sel = nullptr;  // top-k indices captured from pass 1 (looped layers)
+    int loop_sel_count = 0;
 
     // QSA indexer (runs exact lightweight scoring on host/GPU hybrid to keep bit-exact top-k)
     DevTensor idx_q_proj, idx_k_proj, idx_w_proj;
@@ -120,6 +149,30 @@ struct GpuUniversalRunner::Impl {
     int head_gpu_idx_ = 0;
     size_t resident_tensors_ = 0;
     size_t streamed_tensors_ = 0;
+
+    // n-gram (PLE / Engram) sidecar, attached when a table is available
+    std::shared_ptr<PleSidecar> ple_;
+    std::vector<int32_t> ple_hist_;       // token history for the hash (n-gram window)
+    std::vector<float> ple_gather_;       // host gather output (n_embd)
+    std::vector<float> ple_row_buf_;      // one row scratch (head_dim)
+    std::vector<uint64_t> ple_rows_;      // per-head row indices
+
+    // glm-loop (GLM-5.x) state —gate weights live on every GPU (a few KiB each)
+    std::vector<DevVec> loop_gate_w_[2];
+    float loop_gate_b_[2] = {0.0f, 0.0f};
+    float loop_beta_[2] = {1.0f, 1.0f};
+    int64_t mla_row_ = 0;   // kv_lora_rank + rope_dim (K-cache row width)
+    int64_t swa_cap_ = 0;   // second-pass window capacity (ring)
+
+    void attach_ple(std::shared_ptr<PleSidecar> ple) {
+        if (!ple || !ple->valid() || !ple->fits(cfg_.n_embd)) return;
+        ple_ = std::move(ple);
+        for (size_t i = 0; i < gpus_.size(); ++i) {
+            gpus_[i].ple_vec = alloc_dev<float>(i, static_cast<size_t>(cfg_.n_embd));
+        }
+        ple_gather_.assign(static_cast<size_t>(cfg_.n_embd), 0.0f);
+        ple_rows_.resize(static_cast<size_t>(ple_->heads()));
+    }
 
     Impl(const GgufModel& model, const ModelConfig& cfg, int64_t max_ctx, const std::vector<int>& gpu_ids)
         : model_(model), cfg_(cfg), max_ctx_(max_ctx) {
@@ -173,18 +226,52 @@ struct GpuUniversalRunner::Impl {
         const int64_t scratch_b_n = std::max<int64_t>({max_ff, max_kv, max_ssm, cfg_.n_embd});
         const int64_t scratch_c_n = std::max<int64_t>({max_ff, max_q, max_kv, max_ssm, cfg_.n_embd});
 
+        // glm-loop MLA scratch: absorbed q, Qcur, weighted-latent c, per-head score rows
+        int64_t mla_scratch = 0;
+        int64_t mla_scores_n = 0;
+        if (cfg_.is_mla) {
+            const int64_t qk_head = cfg_.mla_qk_nope + cfg_.mla_rope;
+            mla_row_ = cfg_.mla_kv_lora + cfg_.mla_rope;
+            swa_cap_ = (cfg_.sliding_window > 0) ? cfg_.sliding_window : 128;
+            mla_scratch = std::max<int64_t>(
+                mla_scratch, cfg_.n_head * qk_head);                       // q_b output
+            mla_scratch = std::max<int64_t>(mla_scratch, cfg_.n_head * mla_row_); // Qcur
+            mla_scratch = std::max<int64_t>(mla_scratch, cfg_.n_head * cfg_.mla_kv_lora); // absorbed / c
+            mla_scratch = std::max<int64_t>(mla_scratch, cfg_.n_head * cfg_.mla_v_head);  // attn out
+            mla_scratch = std::max<int64_t>(mla_scratch, cfg_.idx_heads * cfg_.idx_dim);  // indexer q
+            mla_scores_n = cfg_.n_head * (cfg_.idx_top_k + swa_cap_ + 8);
+        }
+
         for (size_t i = 0; i < gpus_.size(); ++i) {
             auto& g = gpus_[i];
             g.x           = alloc_dev<float>(i, static_cast<size_t>(cfg_.n_embd));
             g.xn          = alloc_dev<float>(i, static_cast<size_t>(cfg_.n_embd));
             g.x_pre_block = alloc_dev<float>(i, static_cast<size_t>(cfg_.n_embd));
             g.delta       = alloc_dev<float>(i, static_cast<size_t>(cfg_.n_embd));
-            g.scratch_a   = alloc_dev<float>(i, static_cast<size_t>(scratch_a_n));
-            g.scratch_b   = alloc_dev<float>(i, static_cast<size_t>(scratch_b_n));
-            g.scratch_c   = alloc_dev<float>(i, static_cast<size_t>(scratch_c_n));
+            g.scratch_a   = alloc_dev<float>(i, static_cast<size_t>(std::max(scratch_a_n, mla_scratch)));
+            g.scratch_b   = alloc_dev<float>(i, static_cast<size_t>(std::max(scratch_b_n, mla_scratch)));
+            g.scratch_c   = alloc_dev<float>(i, static_cast<size_t>(std::max(scratch_c_n, mla_scratch)));
             g.scratch_d   = alloc_dev<float>(i, static_cast<size_t>(std::max<int64_t>(max_q, cfg_.n_embd)));
             g.attn_scores = alloc_dev<float>(i, static_cast<size_t>(max_head * max_ctx_));
             g.d_sel       = alloc_dev<int32_t>(i, static_cast<size_t>(max_ctx_));
+            if (cfg_.is_mla) {
+                const int64_t qk_head = cfg_.mla_qk_nope + cfg_.mla_rope;
+                g.d_mla_sel   = alloc_dev<int32_t>(i, static_cast<size_t>(cfg_.idx_top_k + 8));
+                g.mla_scores  = alloc_dev<float>(i, static_cast<size_t>(mla_scores_n));
+                g.d_beta      = alloc_dev<float>(i, 1);
+                g.cycle_base  = alloc_dev<float>(i, static_cast<size_t>(cfg_.n_embd));
+                g.m_qr        = alloc_dev<float>(i, static_cast<size_t>(cfg_.mla_q_lora));
+                g.m_qb        = alloc_dev<float>(i, static_cast<size_t>(cfg_.n_head * qk_head));
+                g.m_qcur      = alloc_dev<float>(i, static_cast<size_t>(cfg_.n_head * mla_row_));
+                g.m_abs       = alloc_dev<float>(i, static_cast<size_t>(cfg_.n_head * cfg_.mla_kv_lora));
+                g.m_c         = alloc_dev<float>(i, static_cast<size_t>(cfg_.n_head * cfg_.mla_kv_lora));
+                g.m_out       = alloc_dev<float>(i, static_cast<size_t>(cfg_.n_head * cfg_.mla_v_head));
+                g.m_kv        = alloc_dev<float>(i, static_cast<size_t>(mla_row_));
+                g.m_idxq      = alloc_dev<float>(i, static_cast<size_t>(cfg_.idx_heads * cfg_.idx_dim));
+                g.m_idxk      = alloc_dev<float>(i, static_cast<size_t>(cfg_.idx_dim));
+                g.m_idxw      = alloc_dev<float>(i, static_cast<size_t>(cfg_.idx_heads));
+                g.m_ones      = alloc_dev<float>(i, static_cast<size_t>(cfg_.n_embd));
+            }
         }
 
         // Partition layers proportionally to each GPU's free VRAM budget
@@ -222,6 +309,22 @@ struct GpuUniversalRunner::Impl {
             lm_head_ = load_tensor(head_gpu_idx_, "token_embd.weight", /*prefer_resident=*/true);
         }
 
+        // glm-loop gates: tiny per-channel ternary weights; keep a copy on every GPU
+        if (cfg_.is_mla) {
+            for (int c = 0; c < 2; ++c) {
+                loop_gate_w_[c].resize(gpus_.size());
+                for (size_t i = 0; i < gpus_.size(); ++i) {
+                    loop_gate_w_[c][i] = load_vec(i, "loop_gate_" + std::to_string(c) + ".weight");
+                }
+                const std::string bk = "loop_gate_" + std::to_string(c) + ".bias";
+                size_t shard = 0;
+                if (const TensorInfo* t = model_.find(bk, &shard)) {
+                    std::vector<float> hv = read_host_vec(bk);
+                    if (!hv.empty()) loop_gate_b_[c] = hv[0];
+                }
+            }
+        }
+
         // Allocate streaming staging buffer on any GPU that has streamed tensors
         size_t max_tensor_bytes = 0;
         auto track = [&](const DevTensor& t) {
@@ -245,6 +348,14 @@ struct GpuUniversalRunner::Impl {
             for (size_t i = 0; i < gpus_.size(); ++i) {
                 gpus_[i].stream_buf = alloc_dev<uint8_t>(i, max_tensor_bytes);
                 gpus_[i].stream_buf_bytes = max_tensor_bytes;
+            }
+        }
+        for (size_t i = 0; i < gpus_.size(); ++i) {
+            if (gpus_[i].m_ones) {
+                std::vector<float> ones(static_cast<size_t>(cfg_.n_embd), 1.0f);
+                ck(cudaSetDevice(gpus_[i].gpu_id), "ones setDevice");
+                ck(cudaMemcpy(gpus_[i].m_ones, ones.data(), ones.size() * sizeof(float),
+                              cudaMemcpyHostToDevice), "ones H2D");
             }
         }
         reset_state();
@@ -283,9 +394,11 @@ struct GpuUniversalRunner::Impl {
         DevTensor dt;
         dt.qtype = static_cast<int32_t>(t->type);
         dt.cols = static_cast<int64_t>(t->shape[0]);
-        if (t->shape.size() == 3) {
+        if (t->shape.size() >= 3) {
+            // GGUF writes trailing 1s (e.g. [192, 512, 64, 1]): rows = ne1, slices = the rest.
             dt.rows = static_cast<int64_t>(t->shape[1]);
-            dt.n_slices = static_cast<int64_t>(t->shape[2]);
+            dt.n_slices = 1;
+            for (size_t i = 2; i < t->shape.size(); ++i) dt.n_slices *= static_cast<int64_t>(t->shape[i]);
         } else {
             dt.rows = 1;
             for (size_t i = 1; i < t->shape.size(); ++i) dt.rows *= static_cast<int64_t>(t->shape[i]);
@@ -347,6 +460,10 @@ struct GpuUniversalRunner::Impl {
         return dv;
     }
 
+    bool phys_is_looped(int64_t l) const {
+        return cfg_.is_mla && l >= cfg_.loop_start && l < cfg_.loop_end;
+    }
+
     void init_layer(int64_t l, int gpu_idx, GpuLayer& lw) {
         const LayerSpec& ls = cfg_.layers[static_cast<size_t>(l)];
         const std::string lp = "blk." + std::to_string(l) + ".";
@@ -360,26 +477,54 @@ struct GpuUniversalRunner::Impl {
         lw.post_ffn_norm_w  = load_vec(gpu_idx, lp + "post_ffw_norm.weight");
 
         if (ls.mixer == LayerMixer::Attention || ls.mixer == LayerMixer::QSA) {
-            if (ls.has_fused_qkv) {
-                lw.wqkv = load_tensor(gpu_idx, lp + "attn_qkv.weight", true);
-                lw.bqkv = load_vec(gpu_idx, lp + "attn_qkv.bias");
+            if (cfg_.is_mla) {
+                // glm-loop absorbed MLA (GLM-5.x)
+                lw.wq_a       = load_tensor(gpu_idx, lp + "attn_q_a.weight", true);
+                lw.q_a_norm_w = load_vec(gpu_idx, lp + "attn_q_a_norm.weight");
+                lw.wq_b       = load_tensor(gpu_idx, lp + "attn_q_b.weight", true);
+                lw.wkv_a_mqa  = load_tensor(gpu_idx, lp + "attn_kv_a_mqa.weight", true);
+                lw.kv_a_norm_w = load_vec(gpu_idx, lp + "attn_kv_a_norm.weight");
+                lw.w_k_b      = load_tensor(gpu_idx, lp + "attn_k_b.weight", true);
+                lw.w_v_b      = load_tensor(gpu_idx, lp + "attn_v_b.weight", true);
+                lw.wo         = load_tensor(gpu_idx, lp + "attn_output.weight", true);
+                lw.mla_k_cache = alloc_dev<__half>(
+                    gpu_idx, static_cast<size_t>(max_ctx_ * mla_row_));
+                if (phys_is_looped(l)) {
+                    lw.win_cache = alloc_dev<__half>(
+                        gpu_idx, static_cast<size_t>(swa_cap_ * mla_row_));
+                    lw.d_loop_sel = alloc_dev<int32_t>(gpu_idx, static_cast<size_t>(cfg_.idx_top_k + 8));
+                }
+                if (cfg_.indexer_full[static_cast<size_t>(l)]) {
+                    lw.idx_qb = load_tensor(gpu_idx, lp + "indexer.attn_q_b.weight", true);
+                    lw.idx_k  = load_tensor(gpu_idx, lp + "indexer.attn_k.weight", true);
+                    lw.idx_w  = load_tensor(gpu_idx, lp + "indexer.proj.weight", true);
+                    lw.idx_kn_w = load_vec(gpu_idx, lp + "indexer.k_norm.weight");
+                    lw.idx_kn_b = load_vec(gpu_idx, lp + "indexer.k_norm.bias");
+                    lw.idx_cache = alloc_dev<__half>(
+                        gpu_idx, static_cast<size_t>(max_ctx_ * cfg_.idx_dim));
+                }
             } else {
-                lw.wq = load_tensor(gpu_idx, lp + "attn_q.weight", true);
-                lw.wk = load_tensor(gpu_idx, lp + "attn_k.weight", true);
-                lw.wv = load_tensor(gpu_idx, lp + "attn_v.weight", true);
-                lw.bq = load_vec(gpu_idx, lp + "attn_q.bias");
-                lw.bk = load_vec(gpu_idx, lp + "attn_k.bias");
-                lw.bv = load_vec(gpu_idx, lp + "attn_v.bias");
+                if (ls.has_fused_qkv) {
+                    lw.wqkv = load_tensor(gpu_idx, lp + "attn_qkv.weight", true);
+                    lw.bqkv = load_vec(gpu_idx, lp + "attn_qkv.bias");
+                } else {
+                    lw.wq = load_tensor(gpu_idx, lp + "attn_q.weight", true);
+                    lw.wk = load_tensor(gpu_idx, lp + "attn_k.weight", true);
+                    lw.wv = load_tensor(gpu_idx, lp + "attn_v.weight", true);
+                    lw.bq = load_vec(gpu_idx, lp + "attn_q.bias");
+                    lw.bk = load_vec(gpu_idx, lp + "attn_k.bias");
+                    lw.bv = load_vec(gpu_idx, lp + "attn_v.bias");
+                }
+                lw.wo = load_tensor(gpu_idx, lp + "attn_output.weight", true);
+                lw.bo = load_vec(gpu_idx, lp + "attn_output.bias");
+                if (ls.has_attn_gate) lw.wgate = load_tensor(gpu_idx, lp + "attn_gate.weight", true);
+                if (ls.has_qk_norm) {
+                    lw.q_norm_w = load_vec(gpu_idx, lp + "attn_q_norm.weight");
+                    lw.k_norm_w = load_vec(gpu_idx, lp + "attn_k_norm.weight");
+                }
+                lw.k_cache = alloc_dev<__half>(gpu_idx, static_cast<size_t>(ls.n_head_kv * max_ctx_ * ls.head_dim_k));
+                lw.v_cache = alloc_dev<__half>(gpu_idx, static_cast<size_t>(ls.n_head_kv * max_ctx_ * ls.head_dim_v));
             }
-            lw.wo = load_tensor(gpu_idx, lp + "attn_output.weight", true);
-            lw.bo = load_vec(gpu_idx, lp + "attn_output.bias");
-            if (ls.has_attn_gate) lw.wgate = load_tensor(gpu_idx, lp + "attn_gate.weight", true);
-            if (ls.has_qk_norm) {
-                lw.q_norm_w = load_vec(gpu_idx, lp + "attn_q_norm.weight");
-                lw.k_norm_w = load_vec(gpu_idx, lp + "attn_k_norm.weight");
-            }
-            lw.k_cache = alloc_dev<__half>(gpu_idx, static_cast<size_t>(ls.n_head_kv * max_ctx_ * ls.head_dim_k));
-            lw.v_cache = alloc_dev<__half>(gpu_idx, static_cast<size_t>(ls.n_head_kv * max_ctx_ * ls.head_dim_v));
 
             if (ls.mixer == LayerMixer::QSA) {
                 lw.idx_q_proj = load_tensor(gpu_idx, lp + "indexer.q_proj.weight", true);
@@ -409,9 +554,13 @@ struct GpuUniversalRunner::Impl {
         if (ls.has_moe) {
             lw.moe_router   = load_tensor(gpu_idx, lp + "ffn_gate_inp.weight", true);
             lw.moe_router_b = load_vec(gpu_idx, lp + "ffn_gate_inp.bias");
-            lw.gate_exps    = load_tensor(gpu_idx, lp + "ffn_gate_exps.weight", true);
-            lw.up_exps      = load_tensor(gpu_idx, lp + "ffn_up_exps.weight", true);
-            lw.down_exps    = load_tensor(gpu_idx, lp + "ffn_down_exps.weight", true);
+            if (!lw.moe_router_b.d_ptr) lw.moe_router_b = load_vec(gpu_idx, lp + "exp_probs_b.bias");
+            // Routed experts stay mmapped: per-expert slices stream on demand
+            // (GLM-5.4 carries ~2.2 GB of experts per block - far beyond VRAM).
+            const bool experts_resident = !cfg_.is_mla;
+            lw.gate_exps    = load_tensor(gpu_idx, lp + "ffn_gate_exps.weight", experts_resident);
+            lw.up_exps      = load_tensor(gpu_idx, lp + "ffn_up_exps.weight", experts_resident);
+            lw.down_exps    = load_tensor(gpu_idx, lp + "ffn_down_exps.weight", experts_resident);
             if (!lw.gate_exps.valid()) {
                 lw.exp_gate.resize(static_cast<size_t>(cfg_.n_expert));
                 lw.exp_up.resize(static_cast<size_t>(cfg_.n_expert));
@@ -454,6 +603,17 @@ struct GpuUniversalRunner::Impl {
                 ck(cudaMemsetAsync(lw.conv_state, 0, static_cast<size_t>(std::max<int64_t>(1, ls.ssm_d_conv - 1) * conv_dim) * sizeof(float), g.stream), "zero conv_state");
                 ck(cudaMemsetAsync(lw.ssm_state, 0, static_cast<size_t>(ls.ssm_n_heads * ls.ssm_head_dim * ls.ssm_d_state) * sizeof(float), g.stream), "zero ssm_state");
             }
+            if (lw.mla_k_cache) {
+                ck(cudaMemsetAsync(lw.mla_k_cache, 0, static_cast<size_t>(max_ctx_ * mla_row_) * sizeof(__half), g.stream), "zero mla k_cache");
+            }
+            if (lw.win_cache) {
+                ck(cudaMemsetAsync(lw.win_cache, 0, static_cast<size_t>(swa_cap_ * mla_row_) * sizeof(__half), g.stream), "zero mla window cache");
+            }
+            if (lw.idx_cache) {
+                ck(cudaMemsetAsync(lw.idx_cache, 0, static_cast<size_t>(max_ctx_ * cfg_.idx_dim) * sizeof(__half), g.stream), "zero indexer cache");
+            }
+            lw.loop_sel_count = 0;
+            ple_hist_.clear();
             std::fill(lw.qsa_tail.begin(), lw.qsa_tail.end(), 0.0f);
             std::fill(lw.qsa_pooled.begin(), lw.qsa_pooled.end(), 0.0f);
         }
@@ -470,6 +630,24 @@ struct GpuUniversalRunner::Impl {
             wptr = static_cast<const uint8_t*>(W.d_ptr) + static_cast<size_t>(slice) * W.slice_bytes;
         } else {
             const uint8_t* hsrc = W.h_ptr + static_cast<size_t>(slice) * W.slice_bytes;
+#ifdef _WIN32
+            // The mmapped shards fault in 4 KiB pages; a streamed slice touched through the
+            // page fault handler crawls at ~tens of MB/s. PrefetchVirtualMemory brings the
+            // whole slice in with large reads first (measured: the single biggest win of the
+            // expert-streaming path on NVMe).
+            static const bool s_prefetch = [] {
+                char b[8] = {};
+                size_t sz = 0;
+                getenv_s(&sz, b, sizeof(b), "STRATA_NO_MMAP_PREFETCH");
+                return !(sz > 0 && b[0] == '1');
+            }();
+            if (s_prefetch) {
+                WIN32_MEMORY_RANGE_ENTRY e;
+                e.VirtualAddress = const_cast<uint8_t*>(hsrc);
+                e.NumberOfBytes = W.slice_bytes;
+                PrefetchVirtualMemory(GetCurrentProcess(), 1, &e, 0);
+            }
+#endif
             ck(cudaMemcpyAsync(g.stream_buf, hsrc, W.slice_bytes, cudaMemcpyHostToDevice, g.stream), "stream weight H2D");
             wptr = g.stream_buf;
         }
@@ -497,6 +675,374 @@ struct GpuUniversalRunner::Impl {
            "cudaMemcpyPeer x");
     }
 
+    // Debug trace (STRATA_GLM54_TRACE=1): per-visit checksums to localize divergences.
+    void trace_vec(const char* tag, int visit, int phys, bool second, const float* d_x, int n) {
+        std::vector<float> h(static_cast<size_t>(n));
+        auto& g = gpus_[static_cast<size_t>(g_trace_gpu)];
+        ck(cudaMemcpy(h.data(), d_x, static_cast<size_t>(n) * sizeof(float), cudaMemcpyDeviceToHost), "trace D2H");
+        double sum = 0.0;
+        float mx = 0.0f;
+        for (float v : h) { sum += static_cast<double>(v); mx = std::fmax(mx, std::fabs(v)); }
+        std::fprintf(stderr, "TRACE %s visit=%d phys=%d second=%d sum=%.8e max=%.8e\n",
+                     tag, visit, phys, second ? 1 : 0, sum, mx);
+    }
+    int g_trace_gpu = 0;
+    bool trace_enabled_ = false;
+    int pos_ = 0;      // current token position (trace context for shared helpers)
+    int phys_ = 0;     // current physical block (trace context)
+
+    // ------------------------------------------------------------------
+    // glm-loop (GLM-5.x) forward: 106 visits over 78 physical blocks.
+    //   visits 0..53          physical blocks 0..53 (loop region 26..53, pass 1)
+    //   visits 54..81         second pass of blocks 26..53 (own SWA window cache,
+    //                         attention = pass-1 indexed rows + the window)
+    //   visits 82..105        physical blocks 54..77
+    // Loop gates: beta_c = sigmoid(gate_c . rms_norm(x, FLT_EPS) + b_c) applied at the
+    // end of each loop cycle as x = cycle_input + (x - cycle_input) * beta_c.
+    // Research guards default ON (STRATA_HP_RESIDUAL=0 / STRATA_HP_LIGHTCONE=0 to disable):
+    // the mHC soft-clamp residual guard (bit-identical for |x| <= 32768) runs after every
+    // block, and the Light-Cone score guard watches the DSA top-k selection.
+    // ------------------------------------------------------------------
+    static bool hp_residual_on() {
+        const char* v = std::getenv("STRATA_HP_RESIDUAL");
+        return !(v && (v[0] == '0'));
+    }
+    static bool hp_lightcone_on() {
+        const char* v = std::getenv("STRATA_HP_LIGHTCONE");
+        return !(v && (v[0] == '0'));
+    }
+    void forward_glm54(int32_t token_id, int cur_gpu, int64_t pos, std::vector<float>& logits_out) {
+        static const bool s_trace = [] {
+            char buf[8] = {};
+            size_t sz = 0;
+            getenv_s(&sz, buf, sizeof(buf), "STRATA_GLM54_TRACE");
+            return sz > 0 && buf[0] == '1';
+        }();
+        trace_enabled_ = s_trace;
+        g_trace_gpu = cur_gpu;
+
+        // n-gram (PLE/Engram) gather for this token, uploaded to every GPU
+        if (ple_ && ple_->valid()) {
+            if (static_cast<int64_t>(ple_hist_.size()) <= pos) {
+                ple_hist_.resize(static_cast<size_t>(pos) + 1, -1);
+            }
+            ple_hist_[static_cast<size_t>(pos)] = token_id;
+            ple_->row_indices(ple_hist_.data(), pos, token_id, ple_rows_.data());
+            if (ple_->gather(ple_rows_.data(), ple_gather_, ple_row_buf_)) {
+                for (auto& gw : gpus_) {
+                    ck(cudaMemcpyAsync(gw.ple_vec, ple_gather_.data(),
+                                       static_cast<size_t>(cfg_.n_embd) * sizeof(float),
+                                       cudaMemcpyHostToDevice, gw.stream), "ple H2D");
+                }
+            } else {
+                for (auto& gw : gpus_) {
+                    ck(cudaMemsetAsync(gw.ple_vec, 0, static_cast<size_t>(cfg_.n_embd) * sizeof(float),
+                                       gw.stream), "ple zero");
+                }
+            }
+        }
+        if (s_trace) {
+            ck(cudaSetDevice(gpus_[0].gpu_id), "trace setDevice");
+            ck(cudaStreamSynchronize(gpus_[0].stream), "trace sync");
+            trace_vec("emb", -1, -1, false, gpus_[0].x, static_cast<int>(cfg_.n_embd));
+        }
+        const int64_t start = cfg_.loop_start;
+        const int64_t end = cfg_.loop_end;
+        const int64_t width = end - start;
+        const float kq_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.mla_qk_nope + cfg_.mla_rope));
+
+        // DSA selection state shared by the pass-1 chain ("shared" layers reuse the
+        // previous full indexer layer's top-k, exactly like the reference graph).
+        int prev_sel_count = 0;
+        int prev_sel_gpu = -1;
+
+        for (int64_t visit = 0; visit < cfg_.n_visits; ++visit) {
+            const bool second = visit >= end && visit < end + width;
+            const int64_t phys = second ? (visit - width) : (visit < end ? visit : visit - width);
+            GpuLayer& lw = layers_[static_cast<size_t>(phys)];
+            if (lw.gpu_idx != cur_gpu) {
+                transfer_x(cur_gpu, lw.gpu_idx);
+                cur_gpu = lw.gpu_idx;
+            }
+            auto& g = gpus_[static_cast<size_t>(cur_gpu)];
+            ck(cudaSetDevice(g.gpu_id), "glm54 layer setDevice");
+
+            // n-gram (PLE/Engram) per-layer token embedding: added to the residual stream
+            // at the entry of every enabled physical block (first pass only), BEFORE the
+            // loop gate reads the stream.
+            if (ple_ && ple_->valid() && !second && ple_->layer_enabled(phys)) {
+                cuda::add_residual_f32(g.x, g.ple_vec, ple_->scale(), cfg_.n_embd, g.stream);
+            }
+
+            // loop-region gate (at the entry of each cycle, on the residual stream).
+            // The reference normalizes WITHOUT the weight (torch rms_norm default) and the
+            // gate weight only enters the dot product afterwards.
+            if (visit == start || visit == end) {
+                const int cycle = (visit == end) ? 1 : 0;
+                ck(cudaMemcpyAsync(g.cycle_base, g.x, static_cast<size_t>(cfg_.n_embd) * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, g.stream), "cycle snapshot");
+                cuda::rmsnorm_f32(g.x, g.m_ones, g.xn, cfg_.n_embd, cfg_.loop_gate_eps, 0, g.stream);
+                cuda::gate_beta_f32(g.xn, loop_gate_w_[cycle][static_cast<size_t>(cur_gpu)].d_ptr,
+                                    loop_gate_b_[cycle], cfg_.n_embd, g.d_beta, g.stream);
+                float hb = 0.0f;
+                ck(cudaMemcpyAsync(&hb, g.d_beta, sizeof(float), cudaMemcpyDeviceToHost, g.stream),
+                   "gate beta D2H");
+                ck(cudaStreamSynchronize(g.stream), "gate beta sync");
+                loop_beta_[cycle] = hb;
+            }
+
+            run_mla_visit(static_cast<size_t>(cur_gpu), static_cast<int>(phys), second,
+                          static_cast<int>(pos), kq_scale, prev_sel_count, prev_sel_gpu);
+
+
+            // FFN (dense lead blocks, then sigmoid-MoE + shared expert on every later block)
+            const auto& ls = cfg_.layers[static_cast<size_t>(phys)];
+            cuda::add_residual_f32(g.x, g.delta, 1.0f, cfg_.n_embd, g.stream);
+            apply_norm(cur_gpu, g.x, lw.ffn_norm_w, lw.ffn_norm_b, g.xn, cfg_.n_embd);
+            if (ls.has_moe) {
+                run_moe_gpu(static_cast<size_t>(cur_gpu), ls, lw);
+            } else {
+                run_dense_ffn_gpu(static_cast<size_t>(cur_gpu), ls, lw);
+            }
+            cuda::add_residual_f32(g.x, g.delta, 1.0f, cfg_.n_embd, g.stream);
+
+            // close the cycle with the gated residual mix
+            if (visit + 1 == end || visit + 1 == end + width) {
+                const int cycle = (visit + 1 == end) ? 0 : 1;
+                cuda::gate_mix_f32(g.x, g.cycle_base, loop_beta_[cycle], cfg_.n_embd, g.stream);
+            }
+            // Hakua mHC residual guard (default ON, bit-identical in the normal range)
+            if (hp_residual_on()) {
+                cuda::hp_sanitize_f32(g.x, cfg_.n_embd, 0, g.stream);
+            }
+            if (s_trace) {
+                ck(cudaSetDevice(g.gpu_id), "trace setDevice");
+                ck(cudaStreamSynchronize(g.stream), "trace sync");
+                trace_vec("visit-end", static_cast<int>(visit), static_cast<int>(phys), second,
+                          g.x, static_cast<int>(cfg_.n_embd));
+                if (visit == start || visit == end) {
+                    std::fprintf(stderr, "TRACE beta[%d]=%.8e\n",
+                                 (visit == end) ? 1 : 0, loop_beta_[(visit == end) ? 1 : 0]);
+                }
+                if (second) {
+                    GpuLayer& lw2 = layers_[static_cast<size_t>(phys)];
+                    std::fprintf(stderr, "TRACE nsel phys=%d count=%d\n", static_cast<int>(phys),
+                                 lw2.loop_sel_count);
+                }
+            }
+        }
+
+        // final norm + LM head
+        auto& hg = gpus_[static_cast<size_t>(cur_gpu)];
+        ck(cudaSetDevice(hg.gpu_id), "glm54 head setDevice");
+        apply_norm(cur_gpu, hg.x, out_norm_w_, out_norm_b_, hg.xn, cfg_.n_embd);
+        run_gemv(static_cast<size_t>(cur_gpu), lm_head_, 0, hg.xn, hg.scratch_a, nullptr);
+        logits_out.resize(static_cast<size_t>(cfg_.n_vocab));
+        ck(cudaMemcpyAsync(logits_out.data(), hg.scratch_a, static_cast<size_t>(cfg_.n_vocab) * sizeof(float),
+                           cudaMemcpyDeviceToHost, hg.stream), "logits D2H");
+        ck(cudaStreamSynchronize(hg.stream), "glm54 final sync");
+    }
+
+    void run_mla_visit(size_t gpu_idx, int phys, bool second, int pos, float kq_scale,
+                       int& prev_sel_count, int& prev_sel_gpu) {
+        auto& g = gpus_[gpu_idx];
+        GpuLayer& lw = layers_[static_cast<size_t>(phys)];
+        pos_ = pos;
+        phys_ = phys;
+        const float rbase = cfg_.rope_freq_base;
+        const float rscale = cfg_.rope_freq_scale;
+        const int kv_lora = static_cast<int>(cfg_.mla_kv_lora);
+        const int nope = static_cast<int>(cfg_.mla_qk_nope);
+        const int rope_dim = static_cast<int>(cfg_.mla_rope);
+        const int qk_head = nope + rope_dim;
+        const int n_head = static_cast<int>(cfg_.n_head);
+        const int row_width = kv_lora + rope_dim;
+
+        // --- attention norm + q path ---
+        apply_norm(gpu_idx, g.x, lw.attn_norm_w, lw.attn_norm_b, g.xn, cfg_.n_embd);
+        run_gemv(gpu_idx, lw.wq_a, 0, g.xn, g.m_qr, nullptr);
+        cuda::rmsnorm_f32(g.m_qr, lw.q_a_norm_w.d_ptr, g.m_qr, cfg_.mla_q_lora, cfg_.rms_eps, 0, g.stream);
+
+        // --- DSA indexer (pass 1 only; full layers compute, shared layers reuse) ---
+        const int32_t* sel = nullptr;
+        int n_sel = 0;
+        if (!second && cfg_.indexer_full[static_cast<size_t>(phys)]) {
+            run_gemv(gpu_idx, lw.idx_qb, 0, g.m_qr, g.m_idxq, nullptr);
+            cuda::dsa_rope_q(g.m_idxq, static_cast<int>(cfg_.idx_heads), static_cast<int>(cfg_.idx_dim),
+                             rope_dim, pos, rbase, rscale, g.stream);
+            run_gemv(gpu_idx, lw.idx_k, 0, g.xn, g.m_idxk, nullptr);
+            cuda::dsa_store_k(g.m_idxk, lw.idx_kn_w.d_ptr, lw.idx_kn_b.d_ptr, g.m_idxk, lw.idx_cache,
+                              pos, pos, static_cast<int>(cfg_.idx_dim), rope_dim,
+                              cfg_.rms_eps, rbase, rscale, g.stream);
+            run_gemv(gpu_idx, lw.idx_w, 0, g.xn, g.m_idxw, nullptr);
+            cuda::scale_f32(g.m_idxw, 1.0f / std::sqrt(float(cfg_.idx_dim) * float(cfg_.idx_heads)),
+                            static_cast<int>(cfg_.idx_heads), g.stream);
+            float* s_scores = g.attn_scores;             // [max_n_head * max_ctx]
+            cuda::dsa_scores(g.m_idxq, lw.idx_cache, g.m_idxw, s_scores, pos,
+                             static_cast<int>(cfg_.idx_heads), static_cast<int>(cfg_.idx_dim), g.stream);
+            const int n_kv = pos + 1;
+            n_sel = static_cast<int>(std::min<int64_t>(n_kv, cfg_.idx_top_k));
+            std::vector<float> h_scores(static_cast<size_t>(n_kv));
+            ck(cudaMemcpyAsync(h_scores.data(), s_scores, h_scores.size() * sizeof(float),
+                               cudaMemcpyDeviceToHost, g.stream), "dsa scores D2H");
+            ck(cudaStreamSynchronize(g.stream), "dsa scores sync");
+            if (hp_lightcone_on()) {
+                // Light-Cone v2.3 score guard: a non-finite indexer score can never win top-k.
+                for (float& sc : h_scores) {
+                    if (!std::isfinite(sc)) sc = -INFINITY;
+                }
+            }
+            std::vector<int32_t> h_sel(static_cast<size_t>(n_sel));
+            if (n_sel >= n_kv) {
+                for (int i = 0; i < n_sel; ++i) h_sel[static_cast<size_t>(i)] = i;
+            } else {
+                std::vector<int32_t> ord(static_cast<size_t>(n_kv));
+                std::iota(ord.begin(), ord.end(), 0);
+                std::partial_sort(ord.begin(), ord.begin() + n_sel, ord.end(),
+                                  [&](int32_t a, int32_t b) {
+                                      const float fa = h_scores[static_cast<size_t>(a)];
+                                      const float fb = h_scores[static_cast<size_t>(b)];
+                                      return (fa != fb) ? (fa > fb) : (a < b);
+                                  });
+                for (int i = 0; i < n_sel; ++i) h_sel[static_cast<size_t>(i)] = ord[static_cast<size_t>(i)];
+                std::sort(h_sel.begin(), h_sel.end());
+            }
+            ck(cudaMemcpyAsync(g.d_mla_sel, h_sel.data(), h_sel.size() * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, g.stream), "dsa sel H2D");
+            sel = g.d_mla_sel;
+            prev_sel_count = n_sel;
+            prev_sel_gpu = g.gpu_id;
+        } else if (!second) {
+            // shared layer: reuse the previous full layer's top-k (peer-copy if needed)
+            if (prev_sel_gpu >= 0 && prev_sel_gpu != g.gpu_id) {
+                ck(cudaMemcpyPeerAsync(g.d_mla_sel, g.gpu_id,
+                                       gpus_[static_cast<size_t>(prev_sel_gpu)].d_mla_sel,
+                                       gpus_[static_cast<size_t>(prev_sel_gpu)].gpu_id,
+                                       static_cast<size_t>(prev_sel_count) * sizeof(int32_t), g.stream),
+                   "dsa sel peer copy");
+            }
+            sel = g.d_mla_sel;
+            n_sel = prev_sel_count;
+        } else {
+            sel = lw.d_loop_sel;
+            n_sel = lw.loop_sel_count;
+        }
+        if (!second && phys >= cfg_.loop_start && phys < cfg_.loop_end && sel != nullptr) {
+            // capture this visit's effective selection for the second pass (same GPU)
+            ck(cudaMemcpyAsync(lw.d_loop_sel, sel, static_cast<size_t>(n_sel) * sizeof(int32_t),
+                               cudaMemcpyDeviceToDevice, g.stream), "dsa sel capture");
+            lw.loop_sel_count = n_sel;
+        }
+
+        // --- kv path (store before attending: the current row is visible) ---
+        run_gemv(gpu_idx, lw.wkv_a_mqa, 0, g.xn, g.m_kv, nullptr);
+        __half* kdst = second ? lw.win_cache : lw.mla_k_cache;
+        const int kslot = second ? (pos % static_cast<int>(swa_cap_)) : pos;
+        cuda::mla_store_kv(g.m_kv, lw.kv_a_norm_w.d_ptr, kdst, kslot, pos,
+                           kv_lora, rope_dim, cfg_.rms_eps, rbase, rscale, g.stream);
+
+        if (trace_enabled_) {
+            ck(cudaStreamSynchronize(g.stream), "trace sync");
+            // trace the STORED cache row (post norm + rope), matching the reference
+            std::vector<__half> hrow(static_cast<size_t>(row_width));
+            ck(cudaMemcpy(hrow.data(), kdst + static_cast<int64_t>(kslot) * row_width,
+                          hrow.size() * sizeof(__half), cudaMemcpyDeviceToHost), "trace kv D2H");
+            double s2 = 0.0;
+            float mx2 = 0.0f;
+            for (auto v : hrow) {
+                const float f = __half2float(v);
+                s2 += static_cast<double>(f);
+                mx2 = std::fmax(mx2, std::fabs(f));
+            }
+            std::fprintf(stderr, "TRACE mla-kv visit=%d phys=%d second=%d sum=%.8e max=%.8e\n",
+                         pos, phys, second ? 1 : 0, s2, mx2);
+        }
+
+        // --- q_b + per-head absorbed q_nope (one batched launch for all heads) ---
+        run_gemv(gpu_idx, lw.wq_b, 0, g.m_qr, g.m_qb, nullptr);
+        cuda::mla_rope_q_pe(g.m_qb, n_head, qk_head, nope, rope_dim, pos, rbase, rscale, g.stream);
+        {
+            const DevTensor& Wk = lw.w_k_b;
+            const void* wptr = Wk.d_ptr;
+            if (wptr == nullptr) {
+                // streamed weight: stage the whole tensor (the slice loop stays as fallback)
+                auto& gw = gpus_[gpu_idx];
+                if (Wk.bytes <= gw.stream_buf_bytes) {
+                    ck(cudaMemcpyAsync(gw.stream_buf, Wk.h_ptr, Wk.bytes, cudaMemcpyHostToDevice, gw.stream),
+                       "stream k_b H2D");
+                    wptr = gw.stream_buf;
+                }
+            }
+            if (wptr != nullptr &&
+                cuda::gemv_sliced_f32(Wk.qtype, wptr, static_cast<int64_t>(Wk.slice_bytes),
+                                      g.m_qb, qk_head, g.m_abs, kv_lora,
+                                      cfg_.mla_kv_lora, cfg_.mla_qk_nope, n_head, g.stream)) {
+                // batched path taken
+            } else {
+                for (int h = 0; h < n_head; ++h) {
+                    run_gemv(gpu_idx, lw.w_k_b, h, g.m_qb + static_cast<int64_t>(h) * qk_head,
+                             g.m_abs + static_cast<int64_t>(h) * kv_lora, nullptr);
+                }
+            }
+        }
+        cuda::mla_assemble_q(g.m_abs, g.m_qb, g.m_qcur, n_head, kv_lora, nope, rope_dim, g.stream);
+        if (trace_enabled_) {
+            ck(cudaStreamSynchronize(g.stream), "trace sync");
+            trace_vec("mla-qr", pos, phys, second, g.m_qr, static_cast<int>(cfg_.mla_q_lora));
+            trace_vec("mla-qb", pos, phys, second, g.m_qb, n_head * qk_head);
+            trace_vec("mla-abs", pos, phys, second, g.m_abs, n_head * kv_lora);
+            if (phys == 0 && !second) {
+                std::vector<float> hb(static_cast<size_t>(qk_head)), ha(static_cast<size_t>(kv_lora));
+                ck(cudaMemcpy(hb.data(), g.m_qb, hb.size() * sizeof(float), cudaMemcpyDeviceToHost), "probe qb");
+                ck(cudaMemcpy(ha.data(), g.m_abs, ha.size() * sizeof(float), cudaMemcpyDeviceToHost), "probe abs");
+                std::fprintf(stderr, "PROBE qb0[0..4] = %.6e %.6e %.6e %.6e\n",
+                             hb[0], hb[1], hb[2], hb[3]);
+                std::fprintf(stderr, "PROBE abs0[0..4] = %.6e %.6e %.6e %.6e\n",
+                             ha[0], ha[1], ha[2], ha[3]);
+                std::fprintf(stderr, "PROBE k_b geo: cols=%lld rows=%lld slices=%lld row_bytes=%zu qtype=%d\n",
+                             (long long)lw.w_k_b.cols, (long long)lw.w_k_b.rows,
+                             (long long)lw.w_k_b.n_slices, lw.w_k_b.row_bytes, lw.w_k_b.qtype);
+            }
+        }
+
+        // --- attention over the base bank (+ the second-pass window) ---
+        const int win_start = second ? static_cast<int>(std::max<int64_t>(0, pos - swa_cap_ + 1)) : 0;
+        cuda::mla_attn_decode_f32(g.m_qcur, lw.mla_k_cache, sel, n_sel,
+                                  second ? lw.win_cache : nullptr, win_start, pos,
+                                  static_cast<int>(swa_cap_), row_width, g.mla_scores, g.m_c,
+                                  n_head, kv_lora, kq_scale, g.stream);
+
+        // --- value projection per head (one batched launch), then wo ---
+        {
+            const DevTensor& Wv = lw.w_v_b;
+            const void* wptr = Wv.d_ptr;
+            if (wptr == nullptr) {
+                auto& gw = gpus_[gpu_idx];
+                if (Wv.bytes <= gw.stream_buf_bytes) {
+                    ck(cudaMemcpyAsync(gw.stream_buf, Wv.h_ptr, Wv.bytes, cudaMemcpyHostToDevice, gw.stream),
+                       "stream v_b H2D");
+                    wptr = gw.stream_buf;
+                }
+            }
+            if (wptr == nullptr ||
+                !cuda::gemv_sliced_f32(Wv.qtype, wptr, static_cast<int64_t>(Wv.slice_bytes),
+                                       g.m_c, kv_lora, g.m_out, cfg_.mla_v_head,
+                                       cfg_.mla_v_head, cfg_.mla_kv_lora, n_head, g.stream)) {
+                for (int h = 0; h < n_head; ++h) {
+                    run_gemv(gpu_idx, lw.w_v_b, h, g.m_c + static_cast<int64_t>(h) * kv_lora,
+                             g.m_out + static_cast<int64_t>(h) * static_cast<int>(cfg_.mla_v_head), nullptr);
+                }
+            }
+        }
+        run_gemv(gpu_idx, lw.wo, 0, g.m_out, g.delta, nullptr);
+        if (trace_enabled_) {
+            ck(cudaStreamSynchronize(g.stream), "trace sync");
+            trace_vec("mla-qcur", pos, phys, second, g.m_qcur, n_head * row_width);
+            trace_vec("mla-attnout", pos, phys, second, g.m_out, n_head * static_cast<int>(cfg_.mla_v_head));
+            trace_vec("mla-delta", pos, phys, second, g.delta, static_cast<int>(cfg_.n_embd));
+        }
+    }
+
     void forward_token(int32_t token_id, int64_t pos, std::vector<float>& logits_out) {
         if (token_id < 0 || token_id >= cfg_.n_vocab) {
             throw std::runtime_error("universal_gguf CUDA: token_id out of range");
@@ -516,6 +1062,11 @@ struct GpuUniversalRunner::Impl {
         int cur_gpu = 0;
         ck(cudaSetDevice(gpus_[0].gpu_id), "emb setDevice");
         ck(cudaMemcpyAsync(gpus_[0].x, h_emb.data(), h_emb.size() * sizeof(float), cudaMemcpyHostToDevice, gpus_[0].stream), "emb H2D");
+
+        if (cfg_.is_mla) {
+            forward_glm54(token_id, cur_gpu, pos, logits_out);
+            return;
+        }
 
         // 2. Layers
         for (int64_t l = 0; l < cfg_.n_layers; ++l) {
@@ -814,6 +1365,14 @@ struct GpuUniversalRunner::Impl {
         if (cfg_.norm_topk_prob && wsum > 0.0f) {
             for (float& w : weights) w = (w / wsum) * cfg_.moe_weights_scale;
         }
+        if (trace_enabled_ && cfg_.is_mla) {
+            std::fprintf(stderr, "TRACE moe pos=%d phys=%d experts=", static_cast<int>(pos_), static_cast<int>(phys_));
+            for (int64_t i = 0; i < k; ++i) {
+                std::fprintf(stderr, " %d:%.6f", static_cast<int>(idx[static_cast<size_t>(i)]),
+                             static_cast<double>(weights[static_cast<size_t>(i)]));
+            }
+            std::fprintf(stderr, "\n");
+        }
 
         ck(cudaMemsetAsync(g.delta, 0, static_cast<size_t>(cfg_.n_embd) * sizeof(float), g.stream), "zero moe delta");
         const int64_t n_ff = ls.n_ff;
@@ -875,6 +1434,8 @@ GpuUniversalRunner::GpuUniversalRunner(const GgufModel& model, const ModelConfig
     : impl_(std::make_unique<Impl>(model, cfg, max_ctx, gpu_ids)) {}
 
 GpuUniversalRunner::~GpuUniversalRunner() = default;
+
+void GpuUniversalRunner::attach_ple(std::shared_ptr<PleSidecar> ple) { impl_->attach_ple(std::move(ple)); }
 
 void GpuUniversalRunner::reset_state() { impl_->reset_state(); }
 

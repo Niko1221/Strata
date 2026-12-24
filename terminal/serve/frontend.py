@@ -4444,7 +4444,7 @@ def parser_for_template(source: str | None):
         return InklingOutputParser
     if fmt == "muse":
         return MuseOutputParser
-    if kind == "dsml":
+    if fmt == "dsml":
         from serve.dsml import DsmlOutputParser
         return DsmlOutputParser
-    return JsonOutputParser if kind == "json" else OutputParser
+    return JsonOutputParser if fmt == "json" else OutputParser

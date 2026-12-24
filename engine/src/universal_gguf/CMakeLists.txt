@@ -41,6 +41,7 @@ target_link_libraries(strata_universal PUBLIC strata_universal_c strata_artifact
 if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
     add_library(strata_universal_cuda STATIC
         universal_quant_cuda.cu
+        universal_mla_cuda.cu
         universal_gpu.cu
     )
     set_target_properties(strata_universal_cuda PROPERTIES

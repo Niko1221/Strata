@@ -35,6 +35,29 @@ def is_universal(cfg: dict | None) -> bool:
     return exe == REFERENCE or is_universal_exe(exe)
 
 
+def is_universal_model_path(path) -> bool:
+    """A GGUF the universal runner serves: read `general.architecture` from the shard-1
+    header (cheap: the metadata sits in the first MiB) and accept every architecture this
+    runner parses. Companion files (mmproj / engram / drafter packs) are not models."""
+    from pathlib import Path as _P
+    p = _P(str(path or ""))
+    if p.suffix.lower() != ".gguf":
+        return False
+    low = p.name.lower()
+    if low.startswith(("mmproj", "engram")) or "dflash" in low or "dspark" in low:
+        return False
+    try:
+        import struct
+        import sys as _sys
+        _sys.path.insert(0, str(_P(__file__).resolve().parents[1] / "tools"))
+        from gguf_reader import GGUFFile
+        md = GGUFFile(p).metadata
+        arch = md.get("general.architecture")
+        return bool(arch)
+    except Exception:
+        return False
+
+
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     from strata_control import user_args
     args = list(cfg["args"])

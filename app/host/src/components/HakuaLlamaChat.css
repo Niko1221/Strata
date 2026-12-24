@@ -9,3 +9,9 @@
 .hakua-agent-memory{margin-top:var(--st-s-4);padding:var(--st-s-3);border:1px solid var(--st-line);border-radius:var(--st-r-sm)}
 .hakua-agent-memory>label{display:flex;gap:var(--st-s-2);margin-top:var(--st-s-2)}
 .hakua-agent-memory>.input-field{flex-direction:column}
+
+/* Camera capture dialog (WebRTC -> JPEG -> the photo-attach path) */
+.camera-capture { display: flex; flex-direction: column; gap: 10px; }
+.camera-capture__video { width: 100%; max-height: 60vh; border-radius: 12px; background: #000; object-fit: cover; aspect-ratio: 4 / 3; }
+.camera-capture__error { color: var(--danger, #c0392b); margin: 0; }
+.camera-capture__row { display: flex; gap: 8px; justify-content: flex-end; }

@@ -578,6 +578,65 @@ k_gemv_float(const uint8_t* __restrict__ W, const float* __restrict__ x, float* 
     }
 }
 
+// ---- Sliced batched GEMV: one launch covers all slices (e.g. the 64 heads of a per-head
+// ---- 3-D weight), each slice with its own x/y windows. Same per-row dot as k_gemv_quant.
+template <int QTYPE, int BLK_ELEMS, int BLK_BYTES>
+__global__ void __launch_bounds__(128, 4)
+k_gemv_sliced(const uint8_t* __restrict__ W, const float* __restrict__ x, float* __restrict__ y,
+              int64_t rows, int64_t cols, int64_t n_slices,
+              int64_t slice_bytes, int64_t x_stride, int64_t y_stride) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int slice   = blockIdx.y;
+    const int64_t row = static_cast<int64_t>(blockIdx.x) * 4 + warp_id;
+    if (slice >= n_slices || row >= rows) return;
+
+    const int64_t nb = cols / BLK_ELEMS;
+    const uint8_t* row_p = W + static_cast<int64_t>(slice) * slice_bytes + row * (nb * BLK_BYTES);
+    const float* xv = x + static_cast<int64_t>(slice) * x_stride;
+    float acc = 0.0f;
+    for (int64_t b = 0; b < nb; ++b) {
+        acc += eval_block_dot<QTYPE>(row_p + b * BLK_BYTES, xv + b * BLK_ELEMS, lane);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        y[static_cast<int64_t>(slice) * y_stride + row] = acc;
+    }
+}
+
+template <int SRC_KIND>
+__global__ void __launch_bounds__(128, 4)
+k_gemv_float_sliced(const uint8_t* __restrict__ W, const float* __restrict__ x, float* __restrict__ y,
+                    int64_t rows, int64_t cols, int64_t n_slices,
+                    int64_t slice_bytes, int64_t x_stride, int64_t y_stride) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int slice   = blockIdx.y;
+    const int64_t row = static_cast<int64_t>(blockIdx.x) * 4 + warp_id;
+    if (slice >= n_slices || row >= rows) return;
+
+    const uint8_t* wbase = W + static_cast<int64_t>(slice) * slice_bytes;
+    const float* xv = x + static_cast<int64_t>(slice) * x_stride;
+    float acc = 0.0f;
+    if constexpr (SRC_KIND == 0) {
+        const float* wp = reinterpret_cast<const float*>(wbase) + row * cols;
+        for (int64_t c = lane; c < cols; c += 32) acc = fmaf(__ldg(wp + c), __ldg(xv + c), acc);
+    } else if constexpr (SRC_KIND == 1) {
+        const __half* wp = reinterpret_cast<const __half*>(wbase) + row * cols;
+        for (int64_t c = lane; c < cols; c += 32) acc = fmaf(__half2float(__ldg(wp + c)), __ldg(xv + c), acc);
+    } else {
+        const uint16_t* wp = reinterpret_cast<const uint16_t*>(wbase) + row * cols;
+        for (int64_t c = lane; c < cols; c += 32) {
+            const float wv = __uint_as_float(static_cast<uint32_t>(__ldg(wp + c)) << 16);
+            acc = fmaf(wv, __ldg(xv + c), acc);
+        }
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        y[static_cast<int64_t>(slice) * y_stride + row] = acc;
+    }
+}
+
 // ---- Universal Dequantize Kernels (reusing exact same decoding logic for DstT = float or __half) ----
 
 template <typename DstT>
@@ -1560,6 +1619,32 @@ bool gemv_f32(int qtype, const void* W_raw, const float* x, float* y,
     case STRATA_QTYPE_IQ4_XS:  k_gemv_quant<STRATA_QTYPE_IQ4_XS,  256, 136><<<grid, 128, 0, stream>>>(W, x, y, rows, cols, bias); return true;
     case STRATA_QTYPE_TQ1_0:   k_gemv_quant<STRATA_QTYPE_TQ1_0,   256, 54><<<grid, 128, 0, stream>>>(W, x, y, rows, cols, bias); return true;
     case STRATA_QTYPE_TQ2_0:   k_gemv_quant<STRATA_QTYPE_TQ2_0,   256, 66><<<grid, 128, 0, stream>>>(W, x, y, rows, cols, bias); return true;
+    default: return false;
+    }
+}
+
+bool gemv_sliced_f32(int qtype, const void* W_raw, int64_t slice_bytes,
+                     const float* x, int64_t x_stride, float* y, int64_t y_stride,
+                     int64_t rows, int64_t cols, int64_t n_slices, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0 || n_slices <= 0) return false;
+    const auto* W = static_cast<const uint8_t*>(W_raw);
+    const int gridx = static_cast<int>((rows + 3) / 4);
+    dim3 grid(gridx, static_cast<unsigned>(n_slices));
+    switch (qtype) {
+    case STRATA_QTYPE_F32:  k_gemv_float_sliced<0><<<grid, 128, 0, stream>>>(W, x, y, rows, cols, n_slices, slice_bytes, x_stride, y_stride); return true;
+    case STRATA_QTYPE_F16:  k_gemv_float_sliced<1><<<grid, 128, 0, stream>>>(W, x, y, rows, cols, n_slices, slice_bytes, x_stride, y_stride); return true;
+    case STRATA_QTYPE_BF16: k_gemv_float_sliced<2><<<grid, 128, 0, stream>>>(W, x, y, rows, cols, n_slices, slice_bytes, x_stride, y_stride); return true;
+    case STRATA_QTYPE_Q4_0:    k_gemv_sliced<STRATA_QTYPE_Q4_0,    32,  18><<<grid, 128, 0, stream>>>(W, x, y, rows, cols, n_slices, slice_bytes, x_stride, y_stride); return true;
+    case STRATA_QTYPE_Q4_1:    k_gemv_sliced<STRATA_QTYPE_Q4_1,    32,  20><<<grid, 128, 0, stream>>>(W, x, y, rows, cols, n_slices, slice_bytes, x_stride, y_stride); return true;
+    case STRATA_QTYPE_Q5_0:    k_gemv_sliced<STRATA_QTYPE_Q5_0,    32,  22><<<grid, 128, 0, stream>>>(W, x, y, rows, cols, n_slices, slice_bytes, x_stride, y_stride); return true;
+    case STRATA_QTYPE_Q5_1:    k_gemv_sliced<STRATA_QTYPE_Q5_1,    32,  24><<<grid, 128, 0, stream>>>(W, x, y, rows, cols, n_slices, slice_bytes, x_stride, y_stride); return true;
+    case STRATA_QTYPE_Q8_0:    k_gemv_sliced<STRATA_QTYPE_Q8_0,    32,  34><<<grid, 128, 0, stream>>>(W, x, y, rows, cols, n_slices, slice_bytes, x_stride, y_stride); return true;
+    case STRATA_QTYPE_IQ4_NL:  k_gemv_sliced<STRATA_QTYPE_IQ4_NL,  32,  18><<<grid, 128, 0, stream>>>(W, x, y, rows, cols, n_slices, slice_bytes, x_stride, y_stride); return true;
+    case STRATA_QTYPE_MXFP4:   k_gemv_sliced<STRATA_QTYPE_MXFP4,   32,  17><<<grid, 128, 0, stream>>>(W, x, y, rows, cols, n_slices, slice_bytes, x_stride, y_stride); return true;
+    case STRATA_QTYPE_Q2_0:    k_gemv_sliced<STRATA_QTYPE_Q2_0,    64,  18><<<grid, 128, 0, stream>>>(W, x, y, rows, cols, n_slices, slice_bytes, x_stride, y_stride); return true;
+    case STRATA_QTYPE_NVFP4:   k_gemv_sliced<STRATA_QTYPE_NVFP4,   64,  36><<<grid, 128, 0, stream>>>(W, x, y, rows, cols, n_slices, slice_bytes, x_stride, y_stride); return true;
+    case STRATA_QTYPE_TQ1_0:   k_gemv_sliced<STRATA_QTYPE_TQ1_0,  256,  54><<<grid, 128, 0, stream>>>(W, x, y, rows, cols, n_slices, slice_bytes, x_stride, y_stride); return true;
+    case STRATA_QTYPE_TQ2_0:   k_gemv_sliced<STRATA_QTYPE_TQ2_0,  256,  66><<<grid, 128, 0, stream>>>(W, x, y, rows, cols, n_slices, slice_bytes, x_stride, y_stride); return true;
     default: return false;
     }
 }

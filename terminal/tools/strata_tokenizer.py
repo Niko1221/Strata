@@ -118,6 +118,27 @@ LLAMA4_PRES = ("llama4",)
 IGNORE_MERGES_PRES = O200K_PRES + ("qwen4",)
 
 
+# The GLM pre-tokenizer (GLM-5.4 / GLM-5 / ChatGLM; GGUF `tokenizer.ggml.pre` "glm4", also "glm5"
+# and "chatglm-bpe"), transcribed from the ORACLE, not from the family name: llama.cpp master
+# src/llama-vocab.cpp maps all three names onto LLAMA_VOCAB_PRE_TYPE_CHATGLM4, which shares the
+# LLAMA3 case — the llama3 pattern, and for "glm4"/"glm5" additionally ignore_merges = true and
+# clean_spaces = false.  The llama3 pattern differs from qwen35 in exactly two arms: letters carry
+# NO combining marks (`\p{L}+` where qwen35 has `[\p{L}\p{M}]+`) and digits run in groups of 1..3
+# (`\p{N}{1,3}` where qwen35 has one digit per piece).  The contraction classes are spelled out
+# (the oracle's `(?i:...)` is behaviourally the same), as the qwen35 pattern above does.
+GLM4_PATTERN = (
+    r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])"
+    r"|[^\r\n\p{L}\p{N}]?\p{L}+"
+    r"|\p{N}{1,3}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+GLM4_PRES = ("glm4", "glm5", "chatglm-bpe")
+IGNORE_MERGES_PRES = IGNORE_MERGES_PRES + ("glm4", "glm5")
+
+
 # The `qwen2` pre-tokenizer (Qwen2 / Qwen3-Next; llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN2,
 # `.ref`-equivalent src/llama-vocab.cpp L391-398, fetched master 2026-11-12).  It is the `qwen35` pattern
 # WITHOUT `p{M}`: same contraction classes, same digit/punctuation/whitespace arms.  The two families differ
@@ -211,6 +232,8 @@ def pre_tokenizer_kind(pre) -> str | None:
         return "tekken"
     if p in O200K_PRES or p in LLAMA4_PRES:
         return "o200k"
+    if p in GLM4_PRES:
+        return "glm4"
     return None
 
 
@@ -286,6 +309,11 @@ class Tokenizer:
         elif pre_tokenizer_kind(pre) == "qwen4":
             # qwen4's pattern IS qwen35's (see pre_tokenizer_kind); only the merge treatment differs.
             self._re = regex.compile(QWEN35_PATTERN)
+            self._split = self._re.findall
+        elif pre_tokenizer_kind(pre) == "glm4":
+            # GLM-5.4 / GLM-5 / ChatGLM: the llama3 pattern (llama.cpp CHATGLM4 arm);
+            # "glm4"/"glm5" additionally set ignore_merges (handled from `pre` above).
+            self._re = regex.compile(GLM4_PATTERN)
             self._split = self._re.findall
         else:
             self._re = regex.compile(QWEN35_PATTERN)
@@ -708,9 +736,13 @@ def extract_dir(gguf_path, tok_dir) -> dict:
         "add_bos_token": False,
         "ignore_merges": bool(getattr(tk, "ignore_merges", False)),
         # The pattern is SHIPPED, not recomputed by the reader: it is transcribed for the declared `pre` type.
-        "pre_pattern": O200K_PATTERN if is_o200k else (list(DEEPSEEK3_PATTERNS) if kind == "deepseek3" else QWEN35_PATTERN),
+        "pre_pattern": (O200K_PATTERN if is_o200k
+                        else list(DEEPSEEK3_PATTERNS) if kind == "deepseek3"
+                        else GLM4_PATTERN if kind == "glm4"
+                        else QWEN35_PATTERN),
         "pre_pattern_source": ("o200k / Inkling-2-Mini pre_tokenizer" if is_o200k
                                else "deepseek3 sequence pre_tokenizer" if kind == "deepseek3"
+                               else ".ref/llama.cpp src/llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_CHATGLM4 (the llama3 rule; glm4/glm5 add ignore_merges)" if kind == "glm4"
                                else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"),
     }
     (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")

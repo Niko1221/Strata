@@ -123,6 +123,3 @@ headless_prompts/
 
 # Downloaded runtimes in either the Terminal or old checkout layout.
 engine-feed/
-
-# runtime launcher artifacts (churn under OneDrive sync)
-terminal/run-*.bat

@@ -5,7 +5,7 @@ import { tr } from '../lib/i18n';
  * These wrap the kit's own component classes (`st-*` from ui/components.css)
  * rather than inventing a parallel set, so the app and the design reference stay
  * the same system. Anything added here is a documented extension that only uses
- * kit tokens — see src/styles/app.css.
+ * kit tokens —see src/styles/app.css.
  */
 import { createContext, useContext, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type AriaAttributes, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
@@ -17,7 +17,7 @@ import { measureFrame, placeAnchored } from '../lib/overlay-place';
 /* -------------------------------------------------------------------- icon */
 export type IconName = 'pause' | 'play' | 'activity' | 'arrow-up' | 'plus' | 'shield' | 'computer'
 // Authored for the shell: see docs/design-system-notes.md.
- | 'panel' | 'search' | 'sliders' | 'folder' | 'folder-plus' | 'file' | 'ellipsis' | 'pencil' | 'pin' | 'quote' | 'x' | 'attach' | 'bolt' | 'branch' | 'chat' | 'check' | 'chevron' | 'clock' | 'copy' | 'cpu' | 'disk' | 'download' | 'error' | 'experts' | 'gauge' | 'gpu' | 'image' | 'info' | 'expand' | 'contract' | 'layers' | 'models' | 'skills' | 'engine' | 'family-qwen' | 'model-file' | 'link' | 'memory' | 'mic' | 'moon' | 'new-chat' | 'refresh' | 'send' | 'settings' | 'stop' | 'sun' | 'thermometer' | 'thinking' | 'tool' | 'trash' | 'warning';
+ | 'panel' | 'search' | 'sliders' | 'folder' | 'folder-plus' | 'file' | 'ellipsis' | 'pencil' | 'pin' | 'quote' | 'x' | 'attach' | 'bolt' | 'branch' | 'chat' | 'check' | 'chevron' | 'clock' | 'copy' | 'cpu' | 'disk' | 'download' | 'error' | 'experts' | 'gauge' | 'gpu' | 'image' | 'info' | 'expand' | 'contract' | 'layers' | 'models' | 'skills' | 'engine' | 'family-qwen' | 'model-file' | 'link' | 'memory' | 'mic' | 'camera' | 'moon' | 'new-chat' | 'refresh' | 'send' | 'settings' | 'stop' | 'sun' | 'thermometer' | 'thinking' | 'tool' | 'trash' | 'warning';
 export function Icon({ name, size, className, style, }: {
     name: IconName;
     size?: number;
@@ -55,7 +55,7 @@ export function IconBtn({ name, title, onClick, disabled, active, size = 19, }: 
     title: string;
     onClick?: () => void;
     disabled?: boolean;
-    /** Renders in the pressed state — used by the sidebar's search toggle. */
+    /** Renders in the pressed state —used by the sidebar's search toggle. */
     active?: boolean;
     size?: number;
 }) {
@@ -210,7 +210,7 @@ export function Field({ label, hint, impact, children, wide, }: {
 /**
  * A listbox styled as a Strata field.
  *
- * This replaces a native `<select>`, whose popup the OS draws — on macOS a dark
+ * This replaces a native `<select>`, whose popup the OS draws —on macOS a dark
  * system menu with a blue highlight, which shared nothing with the rest of the
  * app. Owning the popup means owning the whole interaction, so this implements
  * the full combobox pattern: focus stays on the trigger with
@@ -461,7 +461,7 @@ export function Empty({ icon = 'info', title, body, action, }: {
 /* ------------------------------------------------------- failed actions ---
    One component for every failure a screen needs to report. The rule this
    encodes (plan 14): wherever a failure is reported, the surface that failed
-   offers the retry — a toast may summarise but must not be the only record.
+   offers the retry —a toast may summarise but must not be the only record.
    Kept here so the treatment lands once rather than once per screen. */
 export function ActionError() {
     const actionError = useStore((s) => s.actionError);

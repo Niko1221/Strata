@@ -13837,7 +13837,8 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     is_nemo = nemochonk_kind.is_nemochonk(cfg)           # NemoChonk-Nano-95B-A7B (tools/nemochonk_tokenizer.py): the pack's tokenizer/ folder next to the model
     is_muse = muse_kind.is_muse(cfg)                     # Muse Glimmer 30B: the GGUF's own metadata, written by `strata-muse --export-tokenizer`
     is_dsv41 = dsv41_kind.is_dsv41(cfg)                  # DeepSeek-V4.1-Flash-1214: GGUF metadata (strata_tokenizer.extract_dir) or sibling HF tokenizer.json
-    if not is_hy4 and not is_ink and not is_ling and not is_nemo and not is_muse and not is_dsv41:
+    is_universal = universal_kind.is_universal(cfg)      # strata-universal GGUFs carry the tokenizer in metadata
+    if not is_hy4 and not is_ink and not is_ling and not is_nemo and not is_muse and not is_dsv41 and not is_universal:
         if model_raw and hy4_kind.is_hy4_model_path(model_raw):
             is_hy4 = True
         elif model_raw and ling32_kind.is_ling32_model_path(model_raw):
@@ -13848,10 +13849,23 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
             is_muse = True
         elif model_raw and dsv41_kind.is_dsv41_model_path(model_raw):
             is_dsv41 = True
+        elif model_raw and universal_kind.is_universal_model_path(model_raw):
+            is_universal = True
         elif model_raw and "inkling" in model_raw.lower():
             is_ink = True
         else:
             return False
+    # 0b. Universal GGUF runner models: the GGUF carries the whole gpt2-BPE tokenizer
+    # (tokens/merges/pre); strata_tokenizer reads it straight out of the metadata.
+    if is_universal and model_path is not None and model_path.is_file() and model_path.suffix.lower() == ".gguf":
+        try:
+            import strata_tokenizer as ST
+            ST.extract_dir(model_path, tpath)
+            if (tpath / "vocab.json").is_file():
+                print(f"[strata] extracted missing tokenizer from {model_path.name} -> {tpath}", flush=True)
+                return True
+        except Exception:                               # noqa: BLE001
+            pass
     cwd = Path(str(cfg.get("cwd") or "."))
     model_path = None
     if model_raw:

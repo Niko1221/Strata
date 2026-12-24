@@ -18,6 +18,13 @@ bool dequant_f16(int qtype, const void* src, __half* dst, int64_t n_elems, cudaS
 bool gemv_f32(int qtype, const void* W_raw, const float* x, float* y,
               int64_t rows, int64_t cols, const float* bias, cudaStream_t stream);
 
+// Sliced batched GEMV for per-head 3-D weights (one launch instead of n_slices):
+//   y[s * y_stride + r] = dot(W_bytes[s * slice_bytes + r*row : +row], x[s * x_stride : +cols])
+// for every slice s < n_slices. Same quant coverage as gemv_f32.
+bool gemv_sliced_f32(int qtype, const void* W_raw, int64_t slice_bytes,
+                     const float* x, int64_t x_stride, float* y, int64_t y_stride,
+                     int64_t rows, int64_t cols, int64_t n_slices, cudaStream_t stream);
+
 // Neural network primitives on GPU (FP32 exact).
 void rmsnorm_f32(const float* x, const float* w, float* y, int64_t n, float eps, int add_one, cudaStream_t stream);
 void rmsnorm_heads_f32(float* x, const float* w, int n_heads, int head_dim, float eps, int add_one, cudaStream_t stream);

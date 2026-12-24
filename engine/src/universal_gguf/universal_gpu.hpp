@@ -3,6 +3,7 @@
 #pragma once
 
 #include "universal_config.hpp"
+#include "universal_ple.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -18,6 +19,10 @@ public:
 
     GpuUniversalRunner(const GpuUniversalRunner&) = delete;
     GpuUniversalRunner& operator=(const GpuUniversalRunner&) = delete;
+
+    /// Attach the n-gram (PLE/Engram) sidecar; the runner injects its per-layer token
+    /// embedding at every configured layer of the forward. Optional; off when not attached.
+    void attach_ple(std::shared_ptr<PleSidecar> ple);
 
     void reset_state();
     void forward_token(int32_t token_id, int64_t pos, std::vector<float>& logits_out);

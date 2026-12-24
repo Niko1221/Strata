@@ -4,6 +4,8 @@
 
 #include "universal_engine.hpp"
 #include "universal_config.hpp"
+#include "universal_dflash2.hpp"
+#include "universal_ple.hpp"
 #include "universal_cpu.hpp"
 #include "universal_cpu_isa.h"
 #if defined(STRATA_HAVE_UNIVERSAL_CUDA)
@@ -33,7 +35,7 @@
 #include <vector>
 
 #ifndef STRATA_VERSION
-#define STRATA_VERSION "0.13.6"
+#define STRATA_VERSION "0.14.0"
 #endif
 
 namespace strata::universal {
@@ -248,6 +250,7 @@ public:
         : r_(m, c, ctx, gpus) {}
     void reset_state() override { r_.reset_state(); }
     void forward_token(int32_t tok, int64_t pos, std::vector<float>& logits) override { r_.forward_token(tok, pos, logits); }
+    void attach_ple(std::shared_ptr<PleSidecar> ple) { r_.attach_ple(std::move(ple)); }
     std::string summary() const override { return std::string("CUDA 13.5 (") + r_.summary() + ")"; }
 private:
     GpuUniversalRunner r_;
@@ -284,6 +287,10 @@ int run(int argc, char** argv) {
     bool force_cpu = false;
     bool serve_mode = false;
     bool info_only = false;
+    std::string drafting_mode;   // dflash2 | mtp | off | auto (accepted; see --draft-model)
+    std::string draft_model_path;
+    std::string draft_info_path;
+    std::string ngram_table_path;
     SamplingParams sp;
 
     for (int i = 1; i < argc; ++i) {
@@ -349,6 +356,20 @@ int run(int argc, char** argv) {
                    a == "--cache-mb" || a == "--expert-cache" || a == "--ram-keep") {
             // Accepted for compatibility with Strata server launcher flags
             (void)next(a.c_str());
+        } else if (a == "--drafting" || a == "--draft") {
+            // DFlash2 / MTP drafting choice (dflash2 | mtp | off | auto). The drafter
+            // itself is passed with --draft-model (see docs/glm54-engine.md).
+            const std::string v = next(a.c_str());
+            if (v == "dflash2" || v == "mtp" || v == "off" || v == "auto") {
+                drafting_mode = v;
+            }
+        } else if (a == "--draft-model") {
+            draft_model_path = next(a.c_str());
+        } else if (a == "--ngram-table" || a == "--ple" || a == "--engram") {
+            // The n-gram (PLE / Engram) table GGUF; default-on when a sibling table exists.
+            ngram_table_path = next(a.c_str());
+        } else if (a == "--draft-info") {
+            draft_info_path = next(a.c_str());
         } else if (a == "--deterministic" || a == "--no-mmap" || a == "--no-spec") {
             // Accepted compatibility switches
         }
@@ -366,6 +387,101 @@ int run(int argc, char** argv) {
 
         GgufModel model = GgufModel::open(model_path);
         ModelConfig cfg = parse_universal_config(model);
+
+        // --draft-info PACK: validate a DF2P drafter pack and print what loaded (no GPU work).
+        if (!draft_info_path.empty()) {
+            Df2Pack pk;
+            std::string perr;
+            if (!pk.open(draft_info_path, perr)) {
+                std::fprintf(stderr, "strata-universal: drafter pack FAILED: %s\n", perr.c_str());
+                return 1;
+            }
+            int64_t layers = 0, block = 0, heads = 0, kv = 0, hd = 0, inter = 0, vocab = 0, mask = -1, rank = 0, topk = 0;
+            pk.cfg_int("layers", layers);
+            pk.cfg_int("block", block);
+            pk.cfg_int("heads", heads);
+            pk.cfg_int("kv_heads", kv);
+            pk.cfg_int("head_dim", hd);
+            pk.cfg_int("inter", inter);
+            pk.cfg_int("vocab", vocab);
+            pk.cfg_int("mask_token", mask);
+            pk.cfg_int("rank", rank);
+            pk.cfg_int("top_k", topk);
+            std::fprintf(stderr, "drafter pack OK: %s\n  layers=%lld block=%lld heads=%lld kv=%lld head_dim=%lld "
+                                 "inter=%lld vocab=%lld mask=%lld rank=%lld top_k=%lld taps=%s source=%s\n",
+                         draft_info_path.c_str(), (long long)layers, (long long)block, (long long)heads,
+                         (long long)kv, (long long)hd, (long long)inter, (long long)vocab, (long long)mask,
+                         (long long)rank, (long long)topk, pk.cfg_str("taps").c_str(),
+                         pk.cfg_str("source", "?").c_str());
+            size_t n = 0;
+            size_t bytes = 0;
+            for (int64_t l = 0; l < layers; ++l) {
+                char key[64];
+                std::snprintf(key, sizeof key, "layers.%lld.self_attn.q_proj.weight", (long long)l);
+                if (const auto* t = pk.tensor(key)) { ++n; bytes += t->bytes; }
+            }
+            const auto* fc = pk.tensor("fc.weight");
+            const auto* sel = pk.tensor("candidate_selector.successor_codebook");
+            std::fprintf(stderr, "  layer q_projs found: %zu (%.1f MB), fc %s, selector %s\n",
+                         n, double(bytes) / 1e6,
+                         fc ? "ok" : "MISSING", sel ? "ok" : "MISSING");
+            return 0;
+        }
+
+        // n-gram (PLE / Engram) sidecar, default ON when a table is present: explicit
+        // --ngram-table wins, else a sibling *engram* / *ple* GGUF (Unsloth's DS-1214
+        // Engram tables included) or the model's own per_layer_token_embd tensor.
+        std::shared_ptr<PleSidecar> ple;
+        {
+            std::string ple_err;
+            std::string table_path = ngram_table_path;
+            if (table_path.empty()) {
+                namespace fs = std::filesystem;
+                const fs::path mp(model_path);
+                const fs::path dir = mp.parent_path();
+                std::string found;
+                for (const auto& e : fs::directory_iterator(dir.empty() ? fs::path(".") : dir)) {
+                    if (!e.is_regular_file()) continue;
+                    std::string low = e.path().filename().string();
+                    for (auto& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    if (low.find("engram") == std::string::npos && low.find("per_layer") == std::string::npos) continue;
+                    if (low.find(".gguf") == std::string::npos) continue;
+                    if (low.rfind("mmproj", 0) == 0) continue;
+                    found = e.path().string();
+                    break;
+                }
+                table_path = found;
+            }
+            if (!table_path.empty()) {
+                try {
+                    auto tmodel = std::make_shared<GgufModel>(GgufModel::open(table_path));
+                    ple = std::make_shared<PleSidecar>();
+                    if (ple->open_with_model(*tmodel, model, cfg, ple_err) &&
+                        (cfg.is_mla ? ple->fits(cfg.n_embd) : true)) {
+                        ple->keep_alive(tmodel);
+                        ple->set_end_tokens({cfg.eos_id});
+                        std::fprintf(stderr, "strata-universal: ngram table %s (%d heads x %d, %lld rows)\n",
+                                     table_path.c_str(), ple->heads(), ple->head_dim(),
+                                     (long long)ple->table_rows());
+                    } else {
+                        if (!ple->fits(cfg.n_embd) && cfg.is_mla) {
+                            std::fprintf(stderr, "strata-universal: ngram table %s has width %lld, model needs %lld; "
+                                                 "running without the n-gram layer\n",
+                                         table_path.c_str(), (long long)ple->inject_width(),
+                                         (long long)cfg.n_embd);
+                        } else {
+                            std::fprintf(stderr, "strata-universal: ngram table %s unusable (%s)\n",
+                                         table_path.c_str(), ple_err.c_str());
+                        }
+                        ple.reset();
+                    }
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "strata-universal: ngram table %s failed to open (%s)\n",
+                                 table_path.c_str(), e.what());
+                    ple.reset();
+                }
+            }
+        }
 
         int64_t n_attn = 0, n_qsa = 0, n_mamba2 = 0, n_gdn = 0, n_moe = 0;
         for (const auto& ls : cfg.layers) {
@@ -406,7 +522,9 @@ int run(int argc, char** argv) {
                 gpu_ids.push_back(0);
             }
             try {
-                backend = std::make_unique<CudaBackend>(model, cfg, ctx, gpu_ids);
+                auto cuda_backend = std::make_unique<CudaBackend>(model, cfg, ctx, gpu_ids);
+                if (ple) cuda_backend->attach_ple(ple);
+                backend = std::move(cuda_backend);
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "strata-universal: CUDA init failed (%s), falling back to CPU (%s)\n",
                              e.what(), strata_cpu_isa_name());
@@ -425,6 +543,15 @@ int run(int argc, char** argv) {
                      STRATA_VERSION, cfg.arch.c_str(), (long long)cfg.n_layers,
                      (long long)n_attn, (long long)n_qsa, (long long)n_mamba2, (long long)n_moe,
                      (long long)ctx, backend->summary().c_str());
+        if (!drafting_mode.empty()) {
+            if (cfg.is_mla && drafting_mode == "dflash2" && draft_model_path.empty()) {
+                std::fprintf(stderr, "strata-universal: --drafting dflash2 requested; no --draft-model drafter pack given, "
+                                     "running undrafted (GLM-5.4 has no published DFlash2 drafter yet)\n");
+            } else if (!drafting_mode.empty() && drafting_mode != "off") {
+                std::fprintf(stderr, "strata-universal: drafting=%s model=%s\n",
+                             drafting_mode.c_str(), draft_model_path.c_str());
+            }
+        }
 
         if (serve_mode) {
             std::setvbuf(stdout, nullptr, _IONBF, 0);
