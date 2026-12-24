@@ -30,6 +30,7 @@
 #include "glimmer_nvfp4_prefill.cuh"
 #include "glimmer_planner.hpp"
 #include "glimmer_prefill70.cuh"
+#include "glimmer_protocol.hpp"
 #include "glimmer_runtime_flags.hpp"
 #include "glimmer_suffix.hpp"
 #include "glimmer_tc16.cuh"
@@ -564,9 +565,26 @@ __global__ void k_interleave_kv_rows(
     kv_out[dst_row + kv_dim + c] = v[src_off];
 }
 
-// Cleanroom zero-copy GPU embedding gather for Q4_K (12) and Q6_K (14) token_embd tables (0 extra VRAM, 0 spills).
+// Bytes per 256-element superblock for token_embd qtypes gathered by k_gather_embed_superblock_f32; 0 = not a superblock type.
+__host__ __device__ __forceinline__ constexpr size_t embed_superblock_bytes(int qtype) noexcept {
+    return qtype == 10 ? 84u    // Q2_K
+         : qtype == 12 ? 144u   // Q4_K
+         : qtype == 14 ? 210u   // Q6_K
+         : qtype == 18 ? 98u    // IQ3_XXS
+                       : 0u;
+}
+
+// True when token_embd rows of this qtype / width can be gathered zero-copy on the GPU.
+inline bool embed_qtype_gpu_supported(int qtype, int n_embd) noexcept {
+    if (embed_superblock_bytes(qtype) != 0u) return n_embd >= 256 && (n_embd & 255) == 0;
+    if (qtype == 8) return n_embd >= 32 && (n_embd & 31) == 0;
+    return qtype == 0 || qtype == 1 || qtype == 30;
+}
+
+// Cleanroom zero-copy GPU embedding gather for Q2_K (10), Q4_K (12), Q6_K (14) and IQ3_XXS (18) token_embd tables
+// (0 extra VRAM, 0 spills).
 // Grid: (T), Block: (512). Supports optional unit RMSNorm matching launch_gather_embed_f32.
-__global__ void __launch_bounds__(512) k_gather_embed_q4k_q6k_f32(
+__global__ void __launch_bounds__(512) k_gather_embed_superblock_f32(
     const uint8_t* __restrict__ emb_table,
     int emb_qtype,
     const int32_t* __restrict__ d_tok_ids,
@@ -583,11 +601,12 @@ __global__ void __launch_bounds__(512) k_gather_embed_q4k_q6k_f32(
     if (tok < 0 || tok >= vocab_size) tok = 0;
 
     const int n_sb = n_embd >> 8;
-    const size_t sb_bytes = (emb_qtype == 12) ? 144u : 210u;
+    const size_t sb_bytes = embed_superblock_bytes(emb_qtype);
     const uint8_t* row = emb_table + static_cast<size_t>(tok) * static_cast<size_t>(n_sb) * sb_bytes;
     float* dst = out_f32 + static_cast<size_t>(t) * static_cast<size_t>(n_embd);
 
-    float sq_sum = 0.0f;
+    // Double accumulation + exact 1/sqrt match dequant_embeddings_to_f32, so GPU rows equal the host path.
+    double sq_sum = 0.0;
     for (int col = tid; col < n_embd; col += 512) {
         const int sb = col >> 8;
         const int el = col & 255;
@@ -613,6 +632,28 @@ __global__ void __launch_bounds__(512) k_gather_embed_q4k_q6k_f32(
             const uint8_t qb = blk[16 + 32 * j + l];
             const int q = hi ? (qb >> 4) : (qb & 0xF);
             v = fmaf(d * static_cast<float>(sc), static_cast<float>(q), -dmin * static_cast<float>(mn));
+        } else if (emb_qtype == 10) { // Q2_K: 16 B 4-bit scale/min pairs, 64 B 2-bit quants, fp16 d, fp16 dmin
+            const uint16_t d_u16 = static_cast<uint16_t>(blk[80]) | (static_cast<uint16_t>(blk[81]) << 8);
+            const uint16_t m_u16 = static_cast<uint16_t>(blk[82]) | (static_cast<uint16_t>(blk[83]) << 8);
+            const float d = __half2float(__ushort_as_half(d_u16));
+            const float dmin = __half2float(__ushort_as_half(m_u16));
+            const uint8_t sm = blk[el >> 4];
+            const uint8_t qb = blk[16 + 32 * (el >> 7) + (el & 31)];
+            const int q = (qb >> (2 * ((el >> 5) & 3))) & 3;
+            // Separately rounded (no FMA contraction) so rows match the host dequantizer exactly.
+            v = __fsub_rn(__fmul_rn(d * static_cast<float>(sm & 0xF), static_cast<float>(q)),
+                          __fmul_rn(dmin, static_cast<float>(sm >> 4)));
+        } else if (emb_qtype == 18) { // IQ3_XXS: fp16 d, 64 B grid indices, 8 x u32 (4-bit scale + 4 x 7-bit signs)
+            const uint16_t d_u16 = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+            const float d = __half2float(__ushort_as_half(d_u16));
+            const uint8_t* ss = blk + 66 + 4 * (el >> 5); // only 2-byte aligned
+            const uint32_t aux = static_cast<uint32_t>(ss[0]) | (static_cast<uint32_t>(ss[1]) << 8) |
+                                 (static_cast<uint32_t>(ss[2]) << 16) | (static_cast<uint32_t>(ss[3]) << 24);
+            const float db = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+            const uint32_t grid = strata::nemochonk::iq::c_iq3xxs_grid[blk[2 + (el >> 2)]];
+            const uint8_t sgn = strata::nemochonk::iq::c_ksigns_iq2xs[(aux >> (7 * ((el >> 3) & 3))) & 127u];
+            const float mag = db * static_cast<float>((grid >> (8 * (el & 3))) & 0xFFu);
+            v = ((sgn >> (el & 7)) & 1) ? -mag : mag;
         } else {
             const uint16_t d_u16 = static_cast<uint16_t>(blk[208]) | (static_cast<uint16_t>(blk[209]) << 8);
             const float d = __half2float(__ushort_as_half(d_u16));
@@ -628,23 +669,23 @@ __global__ void __launch_bounds__(512) k_gather_embed_q4k_q6k_f32(
             v = d * static_cast<float>(sc) * static_cast<float>((q4 | (q2 << 4)) - 32);
         }
         dst[col] = v;
-        if (rms_norm) sq_sum = fmaf(v, v, sq_sum);
+        if (rms_norm) sq_sum += static_cast<double>(v) * static_cast<double>(v);
     }
 
     if (!rms_norm) return;
-    __shared__ float s_warp[16];
+    __shared__ double s_warp[16];
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) sq_sum += __shfl_xor_sync(0xffffffffu, sq_sum, off);
     if (lane == 0) s_warp[warp] = sq_sum;
     __syncthreads();
     if (warp == 0) {
-        float tot = (lane < 16) ? s_warp[lane] : 0.0f;
+        double tot = (lane < 16) ? s_warp[lane] : 0.0;
 #pragma unroll
         for (int off = 8; off > 0; off >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, off);
-        if (lane == 0) s_warp[0] = rsqrtf(tot / static_cast<float>(n_embd) + rms_eps);
+        if (lane == 0) s_warp[0] = tot;
     }
     __syncthreads();
-    const float inv = s_warp[0];
+    const float inv = 1.0f / sqrtf(static_cast<float>(s_warp[0] / n_embd) + rms_eps);
     for (int col = tid; col < n_embd; col += 512) {
         dst[col] *= inv;
     }
@@ -654,9 +695,9 @@ inline void launch_gather_embed_any_f32(
     const void* emb_table, int emb_qtype, const int32_t* d_tok_ids, float* out_f32,
     int T, int n_embd, int vocab_size, cudaStream_t stream,
     bool rms_norm = false, float rms_eps = 1e-5f) {
-    if (emb_qtype == 12 || emb_qtype == 14) {
+    if (embed_superblock_bytes(emb_qtype) != 0u) {
         if (T <= 0 || n_embd <= 0 || (n_embd & 255) != 0) return;
-        k_gather_embed_q4k_q6k_f32<<<static_cast<unsigned>(T), 512, 0, stream>>>(
+        k_gather_embed_superblock_f32<<<static_cast<unsigned>(T), 512, 0, stream>>>(
             static_cast<const uint8_t*>(emb_table), emb_qtype, d_tok_ids, out_f32,
             n_embd, vocab_size, rms_norm, rms_eps);
         return;
@@ -1109,6 +1150,7 @@ struct DeviceWorkspace {
     int32_t* df_accept = nullptr; // [16]
     int32_t* df_anchor = nullptr; // [1]
     int* df_d_kv_len = nullptr; // [1]
+    int* df_d_min_pos = nullptr; // [1] lower bound on valid draft KV positions (#11186)
 
     // Solo KV caches per layer on this device (when !paged_batch_active)
     std::vector<__half*> cache_k;
@@ -1591,26 +1633,6 @@ struct GlimmerEngine::Impl {
 
     size_t parking_budget() const noexcept { return static_cast<size_t>(options.conversation_cache_mib) << 20; }
 
-    // How many tokens of `prompt` a conversation can answer for: their common start, if its rings still reach back far enough.
-    int reusable_tokens(const std::vector<int32_t>& prompt, const std::vector<int32_t>& ids,
-                        int64_t swa_oldest, int64_t df_oldest, int64_t df_valid_from) const {
-        const int n_prompt = static_cast<int>(prompt.size());
-        const int lim = std::min(n_prompt - 1, static_cast<int>(ids.size()));
-        int n = 0;
-        while (n < lim && ids[static_cast<size_t>(n)] == prompt[static_cast<size_t>(n)]) ++n;
-        if (n > 0 && target_swa_ring_cap > 0 && swa_oldest > 0) {
-            const int64_t earliest_target = std::max<int64_t>(0, static_cast<int64_t>(n) + 1 - target_sw_win);
-            if (earliest_target < swa_oldest) return 0;
-        }
-        if (n > 0 && model.df_cfg.enabled) {
-            const int64_t earliest_df = (draft_sw_win > 0)
-                ? std::max<int64_t>(0, static_cast<int64_t>(n_prompt) + model.df_cfg.block_size - draft_sw_win)
-                : 0;
-            if (earliest_df < std::max(df_oldest, df_valid_from)) return 0;
-        }
-        return n;
-    }
-
     // f(pointer, bytes) for every K/V block of a conversation of `len` tokens. A ring that never wrapped holds rows [0, len) in
     // place; one that did is taken whole.
     template <typename F>
@@ -1660,6 +1682,7 @@ struct GlimmerEngine::Impl {
     // The conversation on the card is about to be overwritten: keep a copy.
     void park_live(size_t restoring = 0) {
         if (!can_park() || kv_corrupted || static_cast<int>(cached_prompt.size()) < kParkMinTokens) return;
+        if (!parked.empty() && parked.front().ids == cached_prompt) return;    // a picture request asks twice: match, then prefill
         const double t0 = now_sec();
         const int64_t len = static_cast<int64_t>(cached_prompt.size());
         size_t row_bytes = 0;
@@ -1713,18 +1736,20 @@ struct GlimmerEngine::Impl {
                      cached_prompt.size(), (now_sec() - t0) * 1000.0, parked.size(), parked_bytes);
     }
 
-    // Before a prompt is read from its start: the conversation it continues comes back to the card, the one that has to go is kept.
-    void switch_conversation(const std::vector<int32_t>& prompt, bool reuse_prefix) {
+    // Before a prompt is matched against the live conversation: the one it continues comes back to the card, the one that has to go
+    // is kept.
+    void switch_conversation(const std::vector<int32_t>& prompt, bool reuse_prefix, const std::function<int(int)>& clamp_fn) {
         if (!can_park()) return;
+        const auto reusable = [&](const std::vector<int32_t>& ids, int64_t swa_oldest) {
+            return match_target_prefix_ids(ids, prompt, reuse_prefix, clamp_fn, target_sw_win, target_swa_ring_cap, swa_oldest);
+        };
         // A prompt that repeats at least half of a conversation is taken for its next turn: that one is not kept a second time.
         const auto goes_on = [](int held, const std::vector<int32_t>& ids) { return static_cast<size_t>(held) * 2 >= ids.size(); };
-        const int live = (kv_corrupted || !reuse_prefix)
-            ? 0
-            : reusable_tokens(prompt, cached_prompt, target_swa_oldest, draft_kv_oldest, draft_kv_valid_from);
+        const int live = kv_corrupted ? 0 : reusable(cached_prompt, target_swa_oldest);
         int held = live + kParkMinTokens - 1;      // all of them share the chat template's start: only a clear gain is worth the copy
         auto best = parked.end();
-        for (auto it = parked.begin(); reuse_prefix && it != parked.end(); ++it) {
-            const int n = reusable_tokens(prompt, it->ids, it->swa_oldest, it->df_oldest, it->df_valid_from);
+        for (auto it = parked.begin(); it != parked.end(); ++it) {
+            const int n = reusable(it->ids, it->swa_oldest);
             if (n > held) {
                 held = n;
                 best = it;
@@ -1754,10 +1779,7 @@ struct GlimmerEngine::Impl {
     }
 
     bool can_gpu_embed() const noexcept {
-        const int qt = model.tok_embd.qtype;
-        return d_emb_table != nullptr && (qt == 0 || qt == 1 || qt == 8 || qt == 12 || qt == 14 || qt == 30) &&
-               (qt != 8 || (model.cfg.n_embd >= 32 && (model.cfg.n_embd & 31) == 0)) &&
-               ((qt != 12 && qt != 14) || (model.cfg.n_embd >= 256 && (model.cfg.n_embd & 255) == 0));
+        return d_emb_table != nullptr && embed_qtype_gpu_supported(model.tok_embd.qtype, model.cfg.n_embd);
     }
 
     void gather_embed_gpu(DeviceWorkspace& w, const int32_t* d_ids, float* out_f32,
@@ -1839,9 +1861,14 @@ struct GlimmerEngine::Impl {
         h_tok_busy = false;
     }
 
+    int active_target_swa_ring_cap() const noexcept {
+        return paged_batch_active ? batch_swa_cap : target_swa_ring_cap;
+    }
+
     void note_target_kv_write(int pos0, int T) {
-        if (target_swa_ring_cap > 0 && T > 0) {
-            const int64_t evicted = static_cast<int64_t>(pos0) + T - target_swa_ring_cap;
+        const int cap = active_target_swa_ring_cap();
+        if (cap > 0 && T > 0) {
+            const int64_t evicted = static_cast<int64_t>(pos0) + T - cap;
             if (evicted > target_swa_oldest) target_swa_oldest = evicted;
         }
     }
@@ -2320,14 +2347,20 @@ struct GlimmerEngine::Impl {
         // 7. Compute compact modulo SWA & draft KV ring capacities (NO power-of-2 4096 rounding!).
         const int max_write_t = std::max(kMaxChunk, kMaxDraft);
         target_sw_win = (cfg.sliding_window > 0) ? std::min(max_ctx, cfg.sliding_window) : 0;
-        compute_compact_ring_caps(max_ctx, target_sw_win, max_write_t,
+        const bool ample_swa_headroom = (opts.prefill_chunk == 0 && !has_cpu_ffn && kMaxChunk >= 512 && target_sw_win >= 256);
+        const int swa_slack = (ample_swa_headroom && parallel_slots == 1) ? std::max(max_write_t, 2048) : max_write_t;
+        compute_compact_ring_caps(max_ctx, target_sw_win, swa_slack,
                                   target_swa_alloc_cap, target_swa_ring_cap);
         if (model.df_cfg.enabled) {
             draft_sw_win = (model.df_cfg.sliding_window > 0)
                                ? std::min(max_ctx, model.df_cfg.sliding_window)
                                : 0;
-            // Draft KV ring needs sliding_window + 32 (2080) to support fixed-T=16 CondLoop tap ingest safely.
-            compute_compact_ring_caps(max_ctx, draft_sw_win, 2 * kMaxDraft,
+            // Draft KV ring needs >= sliding_window + 32 (2080) for fixed-T=16 CondLoop tap ingest;
+            // give up to 2048 rollback slack on ample-VRAM solo setups (#11186).
+            const int df_slack = (ample_swa_headroom && parallel_slots == 1 && draft_sw_win >= 256)
+                                     ? std::max(2 * kMaxDraft, std::min(2048, swa_slack))
+                                     : (2 * kMaxDraft);
+            compute_compact_ring_caps(max_ctx, draft_sw_win, df_slack,
                                       draft_kv_alloc_cap, draft_kv_ring_cap);
         }
 
@@ -2344,8 +2377,11 @@ struct GlimmerEngine::Impl {
         batch_slots_state.resize(static_cast<size_t>(parallel_slots));
         if (paged_batch_active) {
             batch_prefill_chunk = std::min(kMaxChunk, (parallel_slots >= 16) ? 64 : 256);
-            batch_swa_cap = (target_sw_win > 0 && target_sw_win + batch_prefill_chunk < max_ctx)
-                                ? (target_sw_win + batch_prefill_chunk)
+            const int batch_swa_slack = (ample_swa_headroom && parallel_slots <= 4)
+                                            ? std::max(batch_prefill_chunk, 2048)
+                                            : batch_prefill_chunk;
+            batch_swa_cap = (target_sw_win > 0 && target_sw_win + batch_swa_slack < max_ctx)
+                                ? (target_sw_win + batch_swa_slack)
                                 : max_ctx;
             max_pages_per_slot = (max_ctx + 63) / 64;
         }
@@ -2666,6 +2702,8 @@ struct GlimmerEngine::Impl {
                 w.df_accept = w.alloc<int32_t>(static_cast<size_t>(kMaxSoloVerify));
                 w.df_anchor = w.alloc<int32_t>(1);
                 w.df_d_kv_len = w.alloc<int>(1);
+                w.df_d_min_pos = w.alloc<int>(1);
+                kernels::k_set_int<<<1, 1, 0, w.stream>>>(w.df_d_min_pos, 0);
                 w.df_cache_k.resize(static_cast<size_t>(dc.n_layers), nullptr);
                 w.df_cache_v.resize(static_cast<size_t>(dc.n_layers), nullptr);
                 for (int l = 0; l < dc.n_layers; ++l) {
@@ -2891,11 +2929,7 @@ struct GlimmerEngine::Impl {
         h_out_ids.alloc(static_cast<size_t>(std::max(kMaxSoloVerify, 64)));
         h_out_acc.alloc(static_cast<size_t>(kMaxSoloVerify));
         {
-            const int emb_qt = model.tok_embd.qtype;
-            const bool emb_qt_ok = (emb_qt == 0 || emb_qt == 1 || emb_qt == 8 || emb_qt == 12 || emb_qt == 14 || emb_qt == 30) &&
-                                   (emb_qt != 8 || (cfg.n_embd >= 32 && (cfg.n_embd & 31) == 0)) &&
-                                   ((emb_qt != 12 && emb_qt != 14) || (cfg.n_embd >= 256 && (cfg.n_embd & 255) == 0));
-            if (emb_qt_ok && !model.tok_embd.data.empty()) {
+            if (embed_qtype_gpu_supported(model.tok_embd.qtype, cfg.n_embd) && !model.tok_embd.data.empty()) {
                 int can_map = 0;
                 if (cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, 0) == cudaSuccess && can_map) {
                     void* host_ptr = const_cast<uint8_t*>(model.tok_embd.data.data());
@@ -5385,6 +5419,32 @@ struct GlimmerEngine::Impl {
                     return;
                 }
             }
+            // When end_tokens exceeds the FP16 staging pool (>163,840 tokens for a 160 MiB pool), stage and attend in
+            // pool-sized key segments so global prefill stays on the BM=128 kernel at zero extra VRAM, bit-exact with
+            // the single-shot path.
+            const size_t tok_bytes = 2u * static_cast<size_t>(cfg.n_kv) * static_cast<size_t>(cfg.head_dim) * sizeof(__half);
+            const int seg_tokens = static_cast<int>(std::min<size_t>(w.tile_deq_pool_bytes / tok_bytes, 1u << 30)) & ~63;
+            if (T > 64 && end_tokens > 1024 && sw_win == 0 && lfmt != kernels::KvCacheFmt::Fp16 &&
+                w.tile_deq_buf != nullptr && w.branch != nullptr && seg_tokens >= 1024 &&
+                fatc::prefill_bm128_ready()) {
+                auto* stage_k = reinterpret_cast<__half*>(w.tile_deq_buf);
+                auto* stage_v = stage_k + static_cast<size_t>(seg_tokens) * cfg.n_kv * cfg.head_dim;
+                float* st_m = w.branch;
+                float* st_l = w.branch + static_cast<size_t>(T) * cfg.n_head;
+                for (int s0 = 0; s0 < end_tokens; s0 += seg_tokens) {
+                    const int s1 = std::min(end_tokens, s0 + seg_tokens);
+                    if (!fatc::launch_stage_kv_to_fp16(
+                            static_cast<int>(lfmt), ck_ptr, cv_ptr, stage_k, stage_v,
+                            w.d_pos, s1 - s0, T, cfg.n_kv, w.stream, s0) ||
+                        !fatc::launch_flash_prefill_gqa16_seg(
+                            w.q, stage_k, stage_v, w.attn_out, st_m, st_l, w.d_pos, T,
+                            cfg.n_head, cfg.n_kv, cfg.head_dim, s0, s1, s1 == end_tokens,
+                            attn_scale, w.stream)) {
+                        throw std::runtime_error("segmented KV prefill attention failed");
+                    }
+                }
+                return;
+            }
             if (fatc::launch_flash_prefill_gqa16_tc(
                     static_cast<int>(lfmt), w.q, ck_ptr, cv_ptr, w.attn_out,
                     w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
@@ -6189,6 +6249,7 @@ struct GlimmerEngine::Impl {
             if (!forward_paged_embeddings_slot(0, emb_f32, T, pos0, logit_mode, capture_taps, err)) {
                 throw std::runtime_error("Paged embedding ingest failed: " + err);
             }
+            note_target_kv_write(pos0, T);
             return;
         }
         cur_pos0 = pos0;
@@ -6215,6 +6276,7 @@ struct GlimmerEngine::Impl {
             if (!forward_paged_tokens_slot(0, token_ids, T, pos0, logit_mode, capture_taps, err)) {
                 throw std::runtime_error("Paged solo forward failed: " + err);
             }
+            note_target_kv_write(pos0, T);
             return;
         }
         cur_pos0 = pos0;
@@ -6884,7 +6946,7 @@ struct GlimmerEngine::Impl {
                         w.q, w.df_cache_k[l], w.df_cache_v[l],
                         w.kv_part_o, w.kv_part_m, w.kv_part_l,
                         w.df_d_kv_len, M, dc.n_head, dc.n_kv, dc.head_dim,
-                        dsw, dcap, attn_scale, df_tc_splits, w.sm_major, w.stream)) {
+                        dsw, dcap, attn_scale, df_tc_splits, w.sm_major, w.stream, 0, w.df_d_min_pos)) {
                     kernels::launch_gqa_split_reduce(
                         w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
                         M, dc.n_head, dc.head_dim, df_tc_splits, df_tc_splits, w.stream);
@@ -6895,12 +6957,12 @@ struct GlimmerEngine::Impl {
                         kernels::k_gqa4_attention_fp16_split_s1<true><<<df_g1, 256, 0, w.stream>>>(
                             w.q, w.df_cache_k[l], w.df_cache_v[l],
                             w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            w.df_d_kv_len, M, dc.n_head, dc.n_kv, dc.head_dim, dsw, dcap, attn_scale, kDfSplits);
+                            w.df_d_kv_len, M, dc.n_head, dc.n_kv, dc.head_dim, dsw, dcap, attn_scale, kDfSplits, 0, w.df_d_min_pos);
                     } else {
                         kernels::k_gqa4_attention_fp16_split_s1<false><<<df_g1, 256, 0, w.stream>>>(
                             w.q, w.df_cache_k[l], w.df_cache_v[l],
                             w.kv_part_o, w.kv_part_m, w.kv_part_l,
-                            w.df_d_kv_len, M, dc.n_head, dc.n_kv, dc.head_dim, dsw, dcap, attn_scale, kDfSplits);
+                            w.df_d_kv_len, M, dc.n_head, dc.n_kv, dc.head_dim, dsw, dcap, attn_scale, kDfSplits, 0, w.df_d_min_pos);
                     }
                     kernels::launch_gqa_split_reduce(
                         w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
@@ -6909,7 +6971,7 @@ struct GlimmerEngine::Impl {
             } else {
                 kernels::k_gqa_attention_fp16_w<<<dim3(static_cast<unsigned>(dc.n_head), static_cast<unsigned>(M)), 256, 0, w.stream>>>(
                     w.q, w.df_cache_k[l], w.df_cache_v[l], w.attn_out,
-                    w.df_d_kv_len, dc.n_head, dc.n_kv, dc.head_dim, dsw, dcap, false, attn_scale);
+                    w.df_d_kv_len, dc.n_head, dc.n_kv, dc.head_dim, dsw, dcap, false, attn_scale, w.df_d_min_pos);
             }
 
             project(w, dl.wo, w.attn_out, w.branch, M, false);
@@ -7217,6 +7279,13 @@ struct GlimmerEngine::Impl {
             const int64_t need = kv_pool.estimate_write_pages(slot, pos0, n_tokens);
             if (need > 0) kv_pool.evict_idle_cached(need, 0);
             prep = kv_pool.prepare_write(slot, pos0, n_tokens, batch_fence);
+            if (!prep.ok && slot != 0 && !batch_slots_state.empty() &&
+                !batch_slots_state[0].active && kv_pool.active_pages[0] > 0) {
+                // Reclaim idle cached solo slot-0 pages so batch admission never OOMs (#11186).
+                release_solo_paged_slot0();
+                invalidate_cache();
+                prep = kv_pool.prepare_write(slot, pos0, n_tokens, batch_fence);
+            }
             if (!prep.ok) {
                 err = prep.err;
                 return false;
@@ -7602,6 +7671,10 @@ struct GlimmerEngine::Impl {
             batch_slots_state[0].swa_oldest = 0;
             batch_slots_state[0].active = false;
         }
+        kv_valid_end = 0;
+        target_swa_oldest = 0;
+        draft_kv_oldest = 0;
+        draft_kv_valid_from = 0;
     }
 
     int solo_prefill_chunk_cap() const noexcept {
@@ -7624,6 +7697,7 @@ struct GlimmerEngine::Impl {
         st.active = false;
         st.pen_hist.clear();
         if (paged_batch_active) {
+            if (slot == 0) invalidate_cache();
             // Defer physical page release until post-sync fence so in-flight GPU ops never race.
             kv_pool.release_from(slot, 0, batch_fence);
             GLIMMER_CUDA_CHECK(cudaSetDevice(0));
@@ -7678,6 +7752,7 @@ struct GlimmerEngine::Impl {
         const double t0 = now_sec();
         auto& st = batch_slots_state[static_cast<size_t>(slot)];
         if (st.active) batch_cancel_impl(slot);
+        if (slot == 0) invalidate_cache();
 
         // Solo C1 fallback when paged_batch_active == false (parallel_slots == 1).
         if (!paged_batch_active) {
@@ -8249,58 +8324,85 @@ void GlimmerEngine::invalidate_cache() {
     impl_->invalidate_cache();
 }
 
-bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int pos0,
-                                            int& out_tokens, std::string& err,
-                                            const std::function<bool(int done, int total)>& on_chunk,
-                                            const std::function<bool()>& should_cancel) {
+int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
+                                       const std::function<int(int)>& clamp_fn) const {
+    if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) return 0;
+    impl_->switch_conversation(expanded_ids, reuse_prefix, clamp_fn);
+    int matched = match_target_prefix_ids(
+        impl_->cached_prompt, expanded_ids,
+        !impl_->kv_corrupted && reuse_prefix, clamp_fn,
+        impl_->target_sw_win, impl_->active_target_swa_ring_cap(), impl_->target_swa_oldest);
+    if (matched > 0 && impl_->paged_batch_active) {
+        const int64_t need_pages = (static_cast<int64_t>(matched) + 63) / 64;
+        if (impl_->kv_pool.active_pages[0] < need_pages) return 0;
+    }
+    return matched;
+}
+
+bool GlimmerEngine::prepare_image(const std::string& image_path, uint64_t& out_hash, int& out_tokens,
+                                  std::vector<uint16_t>* out_bf16, std::string& err,
+                                  const std::function<bool()>& should_cancel) {
+    out_hash = 0;
+    out_tokens = 0;
+    if (out_bf16) out_bf16->clear();
     if (!impl_->vision || !impl_->vision->loaded()) {
         err = "no_mmproj";
         return false;
     }
-    if (impl_->kv_corrupted && pos0 > 0) {
-        throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
-    }
-    uint64_t hash = 0;
-    const bool have_hash = nc_file_hash(image_path, hash);
+    std::vector<uint8_t> file_bytes;
+    if (!read_file_bytes(image_path, file_bytes, err)) return false;
+    const uint64_t raw_hash = hash_image_bytes(file_bytes.data(), file_bytes.size());
+    const uint64_t cfg_hash = mix_vision_config_hash(
+        raw_hash, impl_->vision->image_size(), impl_->vision->patch_size(),
+        impl_->vision->merge_size(), impl_->vision->proj_dim());
     const int dim = impl_->vision->proj_dim();
-    if (have_hash) {
-        const int dh0 = impl_->image_cache.disk_hits;
-        if (const auto* hit = impl_->image_cache.get(hash)) {
-            if (dim == impl_->model.cfg.n_embd && hit->tokens > 0 &&
-                hit->bf16.size() == static_cast<size_t>(hit->tokens) * static_cast<size_t>(dim)) {
-                std::vector<float> emb(hit->bf16.size());
-                for (size_t i = 0; i < hit->bf16.size(); ++i) {
-                    const uint32_t bits = static_cast<uint32_t>(hit->bf16[i]) << 16;
-                    std::memcpy(&emb[i], &bits, sizeof(float));
-                }
-                const bool from_disk = (impl_->image_cache.disk_hits > dh0);
-                std::fprintf(stderr, "[glimmer] image cache hit (%s): hash=%016llx tokens=%d\n",
-                             from_disk ? "disk" : "ram",
-                             static_cast<unsigned long long>(hash), hit->tokens);
-                ingest_embeddings(emb.data(), hit->tokens, pos0, on_chunk);
-                out_tokens = hit->tokens;
-                return true;
-            }
+    const int dh0 = impl_->image_cache.disk_hits;
+    if (const auto* hit = impl_->image_cache.get(raw_hash)) {
+        if (dim == impl_->model.cfg.n_embd && hit->tokens > 0 &&
+            hit->bf16.size() == static_cast<size_t>(hit->tokens) * static_cast<size_t>(dim)) {
+            const bool from_disk = (impl_->image_cache.disk_hits > dh0);
+            std::fprintf(stderr, "[glimmer] image cache hit (%s): hash=%016llx tokens=%d\n",
+                         from_disk ? "disk" : "ram",
+                         static_cast<unsigned long long>(raw_hash), hit->tokens);
+            out_hash = cfg_hash;
+            out_tokens = hit->tokens;
+            if (out_bf16) *out_bf16 = hit->bf16;
+            return true;
         }
     }
     VisionImageResult res;
-    if (!impl_->vision->encode_image_file(image_path, res, err, should_cancel)) return false;
+    if (!impl_->vision->encode_image_bytes(file_bytes.data(), file_bytes.size(), res, err, should_cancel)) return false;
     if (res.proj_dim != impl_->model.cfg.n_embd) {
         err = "mmproj proj_dim mismatch: got " + std::to_string(res.proj_dim) +
               " expected " + std::to_string(impl_->model.cfg.n_embd);
         return false;
     }
-    if (have_hash && res.n_tokens > 0 && !res.emb.empty()) {
-        std::vector<uint16_t> bf16(res.emb.size());
-        for (size_t i = 0; i < res.emb.size(); ++i) {
-            uint32_t bits = 0;
-            std::memcpy(&bits, &res.emb[i], sizeof(float));
-            bf16[i] = static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
-        }
-        impl_->image_cache.put(hash, bf16, res.n_tokens, true);
+    if (res.n_tokens <= 0 || res.emb.size() != static_cast<size_t>(res.n_tokens) * static_cast<size_t>(res.proj_dim)) {
+        err = "vision encoder produced empty embeddings";
+        return false;
     }
-    ingest_embeddings(res.emb.data(), res.n_tokens, pos0, on_chunk);
+    std::vector<uint16_t> bf16 = pack_f32_to_bf16_rne(res.emb);
+    impl_->image_cache.put(raw_hash, bf16, res.n_tokens, true);
+    out_hash = cfg_hash;
     out_tokens = res.n_tokens;
+    if (out_bf16) *out_bf16 = std::move(bf16);
+    return true;
+}
+
+bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int pos0,
+                                            int& out_tokens, std::string& err,
+                                            const std::function<bool(int done, int total)>& on_chunk,
+                                            const std::function<bool()>& should_cancel) {
+    if (const char* ce = validate_explicit_continuation(
+            pos0, pos0, impl_->max_ctx, impl_->kv_corrupted, impl_->kv_valid_end,
+            impl_->target_sw_win, impl_->active_target_swa_ring_cap(), impl_->target_swa_oldest)) {
+        throw std::runtime_error(ce);
+    }
+    uint64_t hash = 0;
+    std::vector<uint16_t> bf16;
+    if (!prepare_image(image_path, hash, out_tokens, &bf16, err, should_cancel)) return false;
+    std::vector<float> emb = unpack_bf16_to_f32(bf16);
+    ingest_embeddings(emb.data(), out_tokens, pos0, on_chunk);
     return true;
 }
 
@@ -8308,20 +8410,11 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
                                    const std::function<bool(int done, int total)>& on_chunk) {
     if (T <= 0 || !token_ids) return;
     if (pos0 < 0) throw std::invalid_argument("prefill_tokens pos0 must be >= 0");
-    if (pos0 > 0) {
-        if (impl_->kv_corrupted) {
-            throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
-        }
-        if (pos0 > impl_->kv_valid_end) {
-            throw std::runtime_error("prefill_tokens pos0 gap exceeds initialized KV extent");
-        }
-        if (impl_->target_swa_ring_cap > 0 && impl_->target_swa_oldest > 0 &&
-            std::max<int64_t>(0, static_cast<int64_t>(pos0) + 1 - impl_->target_sw_win) < impl_->target_swa_oldest) {
-            throw std::runtime_error("prefill_tokens pos0 needs SWA keys older than the live ring");
-        }
-    }
-    if (static_cast<int64_t>(pos0) + static_cast<int64_t>(T) > impl_->max_ctx) {
-        throw std::runtime_error("prefill_tokens exceeds max_context");
+    const int64_t end64 = static_cast<int64_t>(pos0) + static_cast<int64_t>(T);
+    if (const char* ce = validate_explicit_continuation(
+            pos0, end64, impl_->max_ctx, impl_->kv_corrupted, impl_->kv_valid_end,
+            impl_->target_sw_win, impl_->active_target_swa_ring_cap(), impl_->target_swa_oldest)) {
+        throw std::runtime_error(ce);
     }
     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) {
         throw std::runtime_error("Cannot run solo prefill_tokens while batch slots are active");
@@ -8335,6 +8428,10 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;
         impl_->kv_valid_end = 0;
+    } else if (impl_->model.df_cfg.enabled) {
+        const int64_t df_resume = compute_draft_resume_floor(pos0, impl_->draft_kv_oldest, impl_->draft_kv_valid_from);
+        impl_->draft_kv_oldest = df_resume;
+        impl_->draft_kv_valid_from = df_resume;
     }
     impl_->ensure_kv_mapped(pos0 + T);
     const int chunk_cap = impl_->solo_prefill_chunk_cap();
@@ -8364,20 +8461,11 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
                                       const std::function<bool(int done, int total)>& on_chunk) {
     if (T <= 0 || !emb_f32) return;
     if (pos0 < 0) throw std::invalid_argument("ingest_embeddings pos0 must be >= 0");
-    if (pos0 > 0) {
-        if (impl_->kv_corrupted) {
-            throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
-        }
-        if (pos0 > impl_->kv_valid_end) {
-            throw std::runtime_error("ingest_embeddings pos0 gap exceeds initialized KV extent");
-        }
-        if (impl_->target_swa_ring_cap > 0 && impl_->target_swa_oldest > 0 &&
-            std::max<int64_t>(0, static_cast<int64_t>(pos0) + 1 - impl_->target_sw_win) < impl_->target_swa_oldest) {
-            throw std::runtime_error("ingest_embeddings pos0 needs SWA keys older than the live ring");
-        }
-    }
-    if (static_cast<int64_t>(pos0) + static_cast<int64_t>(T) > impl_->max_ctx) {
-        throw std::runtime_error("ingest_embeddings exceeds max_context");
+    const int64_t end64 = static_cast<int64_t>(pos0) + static_cast<int64_t>(T);
+    if (const char* ce = validate_explicit_continuation(
+            pos0, end64, impl_->max_ctx, impl_->kv_corrupted, impl_->kv_valid_end,
+            impl_->target_sw_win, impl_->active_target_swa_ring_cap(), impl_->target_swa_oldest)) {
+        throw std::runtime_error(ce);
     }
     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) {
         throw std::runtime_error("Cannot run solo ingest_embeddings while batch slots are active");
@@ -8391,6 +8479,10 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;
         impl_->kv_valid_end = 0;
+    } else if (impl_->model.df_cfg.enabled) {
+        const int64_t df_resume = compute_draft_resume_floor(pos0, impl_->draft_kv_oldest, impl_->draft_kv_valid_from);
+        impl_->draft_kv_oldest = df_resume;
+        impl_->draft_kv_valid_from = df_resume;
     }
     impl_->ensure_kv_mapped(pos0 + T);
     const int chunk_cap = impl_->solo_prefill_chunk_cap();
@@ -8562,27 +8654,37 @@ std::vector<int32_t> GlimmerEngine::generate(
     int pos0_override,
     const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill,
     const std::vector<int32_t>* penalty_prompt_override) {
+    return generate_with_prefix_cache(
+        prompt_ids, max_tokens, opts, reuse_prefix, stats, on_delta,
+        pos0_override, on_prefill, penalty_prompt_override, nullptr);
+}
+
+std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
+    const std::vector<int32_t>& prompt_ids, int max_tokens,
+    const SampleOptions& opts, bool reuse_prefix,
+    RunStats& stats, const std::function<bool(const std::vector<int32_t>&)>& on_delta,
+    int pos0_override,
+    const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill,
+    const std::vector<int32_t>* penalty_prompt_override,
+    const std::vector<int32_t>* cache_prefix_override) {
 
     const double t_start = now_sec();
     const auto& cfg = impl_->model.cfg;
     const int n_prompt = static_cast<int>(prompt_ids.size());
     const int start_pos = (pos0_override >= 0) ? pos0_override : 0;
-    if (n_prompt <= 0 || start_pos + n_prompt + max_tokens > impl_->max_ctx) {
+    if (n_prompt <= 0 ||
+        static_cast<int64_t>(start_pos) + static_cast<int64_t>(n_prompt) + static_cast<int64_t>(max_tokens) > impl_->max_ctx) {
         throw std::runtime_error("Prompt + max_tokens exceeds max_context");
     }
     if (opts.penalties_active()) {
         Impl::validate_penalties(opts);
     }
     if (pos0_override > 0) {
-        if (impl_->kv_corrupted) {
-            throw std::runtime_error("KV cache invalidated by previous cancellation; start from pos0=0");
-        }
-        if (pos0_override > impl_->kv_valid_end) {
-            throw std::runtime_error("Explicit pos0 exceeds initialized KV extent");
-        }
-        if (impl_->target_swa_ring_cap > 0 && impl_->target_swa_oldest > 0 &&
-            std::max<int64_t>(0, static_cast<int64_t>(pos0_override) + 1 - impl_->target_sw_win) < impl_->target_swa_oldest) {
-            throw std::runtime_error("Explicit pos0 needs SWA keys older than the live ring");
+        if (const char* ce = validate_explicit_continuation(
+                pos0_override, static_cast<int64_t>(pos0_override) + n_prompt, impl_->max_ctx,
+                impl_->kv_corrupted, impl_->kv_valid_end,
+                impl_->target_sw_win, impl_->active_target_swa_ring_cap(), impl_->target_swa_oldest)) {
+            throw std::runtime_error(ce);
         }
     }
     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) {
@@ -8595,17 +8697,35 @@ std::vector<int32_t> GlimmerEngine::generate(
     impl_->ensure_kv_mapped(start_pos + n_prompt + max_tokens + (use_dflash ? impl_->model.df_cfg.block_size : 0));
 
     int cached = 0;
-    if (pos0_override < 0) impl_->switch_conversation(prompt_ids, reuse_prefix);
-    if (!impl_->kv_corrupted && !impl_->paged_batch_active && pos0_override < 0 &&
-        reuse_prefix && !impl_->cached_prompt.empty()) {
-        cached = impl_->reusable_tokens(prompt_ids, impl_->cached_prompt, impl_->target_swa_oldest,
-                                        impl_->draft_kv_oldest, impl_->draft_kv_valid_from);
+    if (pos0_override < 0 && reuse_prefix) {
+        cached = match_cached_prefix(prompt_ids, true);
+    } else if (pos0_override < 0) {
+        impl_->park_live();
     }
     if (cached == 0 && start_pos == 0) {
         impl_->release_solo_paged_slot0();
         impl_->target_swa_oldest = 0;
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;
+        impl_->kv_valid_end = 0;
+    } else {
+        const int resume_pos = (pos0_override >= 0) ? pos0_override : cached;
+        if (impl_->paged_batch_active && resume_pos > 0) {
+            const int64_t keep_pages = (static_cast<int64_t>(resume_pos) + 63) / 64;
+            if (impl_->kv_pool.active_pages[0] > keep_pages) {
+                impl_->kv_pool.release_from(0, keep_pages, impl_->batch_fence);
+                GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[0].stream));
+                impl_->kv_pool.complete_release(impl_->batch_fence);
+            }
+        }
+        if (use_dflash && resume_pos > 0) {
+            // Never wipe target prefix cache due to draft KV ring eviction; clamp draft attention instead (#11186).
+            const int64_t df_resume = compute_draft_resume_floor(
+                resume_pos, impl_->draft_kv_oldest, impl_->draft_kv_valid_from);
+            impl_->draft_kv_oldest = df_resume;
+            impl_->draft_kv_valid_from = df_resume;
+        }
     }
 
     stats = RunStats{};
@@ -8689,6 +8809,13 @@ std::vector<int32_t> GlimmerEngine::generate(
         }
     }
     if (cached == 0 && start_pos == 0) impl_->kv_corrupted = false;
+    if (use_dflash) {
+        const int dd = impl_->model.draft_device;
+        const int df_min = static_cast<int>(std::max<int64_t>(
+            0, std::max(impl_->draft_kv_oldest, impl_->draft_kv_valid_from)));
+        GLIMMER_CUDA_CHECK(cudaSetDevice(dd));
+        kernels::k_set_int<<<1, 1, 0, impl_->ws[dd].stream>>>(impl_->ws[dd].df_d_min_pos, df_min);
+    }
 
     std::vector<int32_t> pen_hist;
     if (pen_on) {
@@ -8735,14 +8862,19 @@ std::vector<int32_t> GlimmerEngine::generate(
     stats.rounds = 1;
 
     if (on_delta && !on_delta({tok})) {
-        if (pos0_override < 0 && !impl_->paged_batch_active) {
+        if (cache_prefix_override != nullptr) {
+            impl_->cached_prompt = *cache_prefix_override;
+            impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
+        } else if (pos0_override < 0) {
             impl_->cached_prompt = prompt_ids;
+            impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
         } else {
             impl_->release_solo_paged_slot0();
             impl_->cached_prompt.clear();
             impl_->target_swa_oldest = 0;
             impl_->draft_kv_oldest = 0;
             impl_->draft_kv_valid_from = 0;
+            impl_->kv_valid_end = 0;
         }
         stats.generated_tokens = static_cast<int>(generated.size());
         stats.wall_s = now_sec() - t_start;
@@ -8762,7 +8894,10 @@ std::vector<int32_t> GlimmerEngine::generate(
     // Decoupled Suffix Lookahead: runs cleanly standalone (NO DFlash-2 required) AND chained ahead of DFlash-2!
     const bool suffix_active = impl_->use_suffix && (opts.temperature <= 0.0f || impl_->use_ze_spec);
     if (suffix_active) {
-        impl_->suffix.reset(prompt_ids, tok);
+        const auto& suf_seed = (penalty_prompt_override != nullptr && !penalty_prompt_override->empty())
+                                   ? *penalty_prompt_override
+                                   : prompt_ids;
+        impl_->suffix.reset(suf_seed, tok);
     }
 
     auto emit_one_width1 = [&](bool capture_taps) -> bool {
@@ -9227,7 +9362,11 @@ std::vector<int32_t> GlimmerEngine::generate(
         }
     }
 
-    if (pos0_override < 0 && !impl_->paged_batch_active) {
+    if (cache_prefix_override != nullptr) {
+        impl_->cached_prompt = *cache_prefix_override;
+        impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
+        impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
+    } else if (pos0_override < 0) {
         impl_->cached_prompt = prompt_ids;
         impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
         impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());

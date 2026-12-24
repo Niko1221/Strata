@@ -175,7 +175,7 @@ void mtp_step_body(Engine& E, const float* h_in, float* h_out) {
     mtp_res3_rmsnorm(E.q, m.u1, m.sh_out, m.routed_out, m.norm_out, h_out, 1, D, 1e-5f);
     mtp_proxy_head(E.q, h_out, lm.fwht, lm.code, lm.dev, E.V, m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales,
                    MtpState::PROXY_TILES, m.d_proxy_xrot, m.d_proxy_act, m.d_proxy_tm, m.d_proxy_tz,
-                   m.d_proxy_cval, m.d_proxy_crow, m.d_proxy_out);
+                   m.d_proxy_cval, m.d_proxy_crow, m.d_proxy_out, E.iq_tbl.iq3s_grid);
 }
 
 }  // namespace
@@ -301,6 +301,7 @@ bool mtp_load(Engine& E, const std::string& dmtp5_path) {
     {
         const Tensor& lm = E.T("output.weight");
         const bool lm_ok = (lm.code == C_S8R || lm.code == C_S4R ||
+                            lm.code == C_R4_IQ3S || lm.code == C_SOA_IQ3_S ||
                             lm.code == C_SOA_IQ4_XS || lm.code == C_SOA_Q4_K || lm.code == C_SOA_Q8_0);
         if (!lm_ok) {
             std::fprintf(stderr, "[ncsy] dmtp5 proxy head unsupported target output.weight code %d\n", lm.code);
@@ -377,7 +378,7 @@ bool mtp_load(Engine& E, const std::string& dmtp5_path) {
         int32_t* d_base = sycl::malloc_device<int32_t>(MtpState::PROXY_BASE, E.q);
         E.q.memcpy(d_base, base_toks.data(), MtpState::PROXY_BASE * sizeof(int32_t));
         mtp_proxy_pack_rows(E.q, lm.code, lm.dev, E.V, nullptr, d_base, MtpState::PROXY_BASE,
-                            m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales);
+                            m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, E.iq_tbl.iq3s_grid);
         E.q.wait();
         sycl::free(d_base, E.q);
     }
@@ -556,7 +557,7 @@ void mtp_flush_ctx(Engine& E) {
     E.q.memcpy(m.d_ctx_rows, m.h_ctx_rows, static_cast<size_t>(n) * sizeof(int32_t));
     E.q.memcpy(m.d_ctx_toks, m.h_ctx_toks, static_cast<size_t>(n) * sizeof(int32_t));
     mtp_proxy_pack_rows(E.q, lm.code, lm.dev, E.V, m.d_ctx_rows, m.d_ctx_toks, n,
-                        m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales);
+                        m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, E.iq_tbl.iq3s_grid);
     m.pend_rows.clear();
     m.pend_toks.clear();
 }

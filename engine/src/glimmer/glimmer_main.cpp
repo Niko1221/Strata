@@ -84,6 +84,10 @@ public:
     }
     bool poll_control(std::string& out) {
         std::lock_guard<std::mutex> lk(m_);
+        while (!q_.empty() && is_byield_command(q_.front())) {
+            // Silently consume BYIELD so it never blocks a subsequent STOP or emits ERR (#11186).
+            q_.pop_front();
+        }
         if (q_.empty()) return false;
         if (q_.front() != "STOP") return false;
         out = std::move(q_.front());
@@ -425,6 +429,10 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             }
             continue;
         }
+        if (is_byield_command(line)) {
+            // Silently consume BYIELD without emitting ERR (matching strata-engine / inkling2 when not yielding, #11186).
+            continue;
+        }
         if (line.rfind("BSTOP ", 0) == 0) {
             int slot = -1;
             std::string berr;
@@ -688,6 +696,14 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
         int gen_pos0 = r.pos0_override;
         int prior_pp_done = 0;
         double prep_ms = 0.0;
+        size_t reported_prompt_tokens = r.ids.size();
+        int reported_cached_tokens = 0;
+#if !defined(STRATA_GLIMMER_SYCL)
+        std::vector<int32_t> mm_expanded_ids;
+        const std::vector<int32_t>* cache_prefix_ptr = nullptr;
+        int mm_total_tokens = 0;
+        int mm_cached = 0;
+#endif
         struct ReqInvalidateGuard {
             GlimmerEngine& eng;
             bool active = false;
@@ -712,6 +728,155 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 }
                 text_hist = std::move(plan.text_history);
                 pen_prompt_ptr = &text_hist;
+#if !defined(STRATA_GLIMMER_SYCL)
+                // Deduplicate and prepare all images (single-snapshot hash + canonical BF16) BEFORE mutating KV state.
+                const size_t n_imgs = r.images.size();
+                std::vector<PreparedImageMeta> img_meta(n_imgs);
+                std::vector<std::vector<uint16_t>> img_bf16(n_imgs);
+                std::vector<int> img_owner(n_imgs, -1);
+                std::map<std::string, int> path_to_owner;
+                bool prep_err = false;
+                bool prep_cancelled = false;
+                for (size_t i = 0; i < n_imgs; ++i) {
+                    if (control()) { prep_cancelled = true; break; }
+                    auto it = path_to_owner.find(r.images[i]);
+                    if (it != path_to_owner.end()) {
+                        const int own = it->second;
+                        img_owner[i] = own;
+                        img_meta[i] = img_meta[static_cast<size_t>(own)];
+                        continue;
+                    }
+                    uint64_t ihash = 0;
+                    int itok = 0;
+                    std::string verr;
+                    if (!engine.prepare_image(r.images[i], ihash, itok, &img_bf16[i], verr, control)) {
+                        if (cancelled) { prep_cancelled = true; break; }
+                        std::printf("ERR %s\n", verr.c_str());
+                        std::fflush(stdout);
+                        prep_err = true;
+                        break;
+                    }
+                    if (cancelled) { prep_cancelled = true; break; }
+                    img_owner[i] = static_cast<int>(i);
+                    img_meta[i] = PreparedImageMeta{ihash, itok};
+                    path_to_owner[r.images[i]] = static_cast<int>(i);
+                }
+                if (prep_cancelled) {
+                    // Cancelled during image prep before any KV write: preserve prior cached KV!
+                    emit_done8(0, r.ids.size(), req_elapsed_ms(), 0.0, "cancel", 0, 0, 0);
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (prep_err) continue;
+
+                const int base_pos0 = (r.pos0_override >= 0) ? r.pos0_override : 0;
+                MultimodalPlan mm_plan;
+                std::string mm_err;
+                const int max_mm_tokens = capacity - base_pos0 - r.max_new;
+                if (max_mm_tokens <= 0 ||
+                    !build_multimodal_plan(plan, img_meta, cfg.vocab_size, max_mm_tokens, mm_plan, mm_err)) {
+                    std::printf("ERR the prompt with image tokens and its %d new tokens exceed %d context positions\n",
+                                r.max_new, capacity);
+                    std::fflush(stdout);
+                    continue;
+                }
+                mm_total_tokens = mm_plan.total_tokens;
+                reported_prompt_tokens = static_cast<size_t>(mm_total_tokens);
+                const bool can_mm_cache = (r.pos0_override < 0 && r.cache_prompt && mm_plan.tail_is_text);
+                if (can_mm_cache) {
+                    mm_cached = engine.match_cached_prefix(
+                        mm_plan.expanded_ids, true,
+                        [&](int m) { return clamp_multimodal_prefix_reuse(mm_plan, m); });
+                }
+                reported_cached_tokens = mm_cached;
+
+                // Count remaining uses of each unique image buffer among uncached spans so buffers free promptly.
+                std::vector<int> img_uses(n_imgs, 0);
+                const size_t n_spans = mm_plan.spans.size();
+                const size_t prefill_end = mm_plan.tail_is_text ? (n_spans - 1) : n_spans;
+                for (size_t s = 0; s < prefill_end; ++s) {
+                    const MultimodalSpan& sp = mm_plan.spans[s];
+                    if (sp.kind == PatchSegmentKind::Image && sp.start_pos + sp.len > mm_cached) {
+                        const int own = img_owner[sp.image_index];
+                        if (own >= 0) ++img_uses[static_cast<size_t>(own)];
+                    }
+                }
+                for (size_t i = 0; i < n_imgs; ++i) {
+                    if (img_uses[i] == 0) { std::vector<uint16_t>().swap(img_bf16[i]); }
+                }
+
+                bool emitted_mm_resume = false;
+                if (mm_cached > 0) {
+                    std::printf("RESUME %d\n", mm_cached);
+                    std::fflush(stdout);
+                    emitted_mm_resume = true;
+                }
+
+                int cur_pos = base_pos0 + mm_cached;
+                prior_pp_done = mm_cached;
+                bool img_cancelled = false;
+                for (size_t s = 0; s < prefill_end; ++s) {
+                    const MultimodalSpan& sp = mm_plan.spans[s];
+                    const int sp_end = sp.start_pos + sp.len;
+                    if (sp_end <= mm_cached) continue;
+                    if (control()) { img_cancelled = true; break; }
+                    if (sp.kind == PatchSegmentKind::TextTokens) {
+                        const PatchSegment& seg = plan.segments[sp.segment_index];
+                        const int skip = std::max(0, mm_cached - sp.start_pos);
+                        const int seg_n = sp.len - skip;
+                        if (seg_n <= 0) continue;
+                        img_inv_guard.arm();
+                        engine.prefill_tokens(seg.tokens.data() + skip, seg_n, cur_pos,
+                            [&](int cdone, int /*ctotal*/) -> bool {
+                                if (control()) return false;
+                                emit_pp_line(prior_pp_done + cdone, mm_total_tokens, mm_cached);
+                                return !control();
+                            });
+                        if (cancelled) { img_cancelled = true; break; }
+                        cur_pos += seg_n;
+                        prior_pp_done += seg_n;
+                    } else {
+                        const int own = img_owner[sp.image_index];
+                        std::vector<float> emb = unpack_bf16_to_f32(img_bf16[static_cast<size_t>(own)]);
+                        if (own >= 0 && --img_uses[static_cast<size_t>(own)] <= 0) {
+                            std::vector<uint16_t>().swap(img_bf16[static_cast<size_t>(own)]);
+                        }
+                        img_inv_guard.arm();
+                        engine.ingest_embeddings(emb.data(), sp.len, cur_pos,
+                            [&](int cdone, int /*ctotal*/) -> bool {
+                                if (control()) return false;
+                                emit_pp_line(prior_pp_done + cdone, mm_total_tokens, mm_cached);
+                                return !control();
+                            });
+                        if (cancelled) { img_cancelled = true; break; }
+                        cur_pos += sp.len;
+                        prior_pp_done += sp.len;
+                    }
+                }
+                if (img_cancelled) {
+                    engine.invalidate_cache();
+                    emit_done8(0, reported_prompt_tokens, req_elapsed_ms(), 0.0, "cancel", 0, 0, mm_cached);
+                    std::fflush(stdout);
+                    img_inv_guard.disarm();
+                    continue;
+                }
+                if (mm_plan.tail_is_text) {
+                    const MultimodalSpan& tail_sp = mm_plan.spans.back();
+                    const PatchSegment& tail_seg = plan.segments[tail_sp.segment_index];
+                    const int tail_skip = std::max(0, mm_cached - tail_sp.start_pos);
+                    gen_ids.assign(tail_seg.tokens.begin() + tail_skip, tail_seg.tokens.end());
+                    gen_pos0 = cur_pos;
+                } else {
+                    gen_ids.clear();
+                    gen_pos0 = cur_pos;
+                }
+                if (r.pos0_override < 0 && mm_plan.tail_is_text) {
+                    mm_expanded_ids = std::move(mm_plan.expanded_ids);
+                    cache_prefix_ptr = &mm_expanded_ids;
+                }
+                prep_ms = req_elapsed_ms();
+                (void)emitted_mm_resume;
+#else
                 int cur_pos = (r.pos0_override >= 0) ? r.pos0_override : 0;
                 bool img_err = false;
                 bool img_cancelled = false;
@@ -791,40 +956,63 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     continue;
                 }
                 prep_ms = req_elapsed_ms();
+#endif
             }
-            bool emitted_resume = false;
-            engine.generate(gen_ids, r.max_new, to_sample_options(r.smp),
-                r.images.empty() && r.cache_prompt, stats,
-                [&](const std::vector<int32_t>& delta) -> bool {
-                    if (control()) return false;
-                    if (!emitted_resume && stats.cached_tokens > 0) {
-                        std::printf("RESUME %d\n", stats.cached_tokens);
-                        emitted_resume = true;
+            bool emitted_resume = (reported_cached_tokens > 0);
+            auto on_delta_cb = [&](const std::vector<int32_t>& delta) -> bool {
+                if (control()) return false;
+                const int eff_cached = (reported_cached_tokens > 0) ? reported_cached_tokens : stats.cached_tokens;
+                if (!emitted_resume && eff_cached > 0) {
+                    std::printf("RESUME %d\n", eff_cached);
+                    emitted_resume = true;
+                }
+                for (int32_t id : delta) {
+                    std::printf("T %d\n", static_cast<int>(id));
+                    ++produced;
+                    if (!r.ignore_eos && (id == cfg.eos_id || id == cfg.eot_id)) {
+                        hit_eos = true;
                     }
-                    for (int32_t id : delta) {
-                        std::printf("T %d\n", static_cast<int>(id));
-                        ++produced;
-                        if (!r.ignore_eos && (id == cfg.eos_id || id == cfg.eot_id)) {
-                            hit_eos = true;
-                        }
-                    }
-                    std::fflush(stdout);
-                    return !control();
-                }, gen_pos0,
-                [&](int done, int total, double /*elapsed_ms*/) -> bool {
-                    if (control()) return false;
-                    if (!emitted_resume && stats.cached_tokens > 0) {
-                        std::printf("RESUME %d\n", stats.cached_tokens);
-                        emitted_resume = true;
-                    }
-                    emit_pp_line(prior_pp_done + done, prior_pp_done + total, stats.cached_tokens);
-                    return !control();
-                }, pen_prompt_ptr);
+                }
+                std::fflush(stdout);
+                return !control();
+            };
+            auto on_prefill_cb = [&](int done, int total, double /*elapsed_ms*/) -> bool {
+                if (control()) return false;
+                const int eff_cached = (reported_cached_tokens > 0) ? reported_cached_tokens : stats.cached_tokens;
+                if (!emitted_resume && eff_cached > 0) {
+                    std::printf("RESUME %d\n", eff_cached);
+                    emitted_resume = true;
+                }
+                const int pp_total = (!r.images.empty() && reported_prompt_tokens > 0)
+                                         ? static_cast<int>(reported_prompt_tokens)
+                                         : (prior_pp_done + total);
+                emit_pp_line(prior_pp_done + done, pp_total, eff_cached);
+                return !control();
+            };
+#if !defined(STRATA_GLIMMER_SYCL)
+            if (cache_prefix_ptr != nullptr) {
+                engine.generate_with_prefix_cache(
+                    gen_ids, r.max_new, to_sample_options(r.smp),
+                    false, stats, on_delta_cb, gen_pos0, on_prefill_cb,
+                    pen_prompt_ptr, cache_prefix_ptr);
+            } else {
+                engine.generate(
+                    gen_ids, r.max_new, to_sample_options(r.smp),
+                    r.images.empty() && r.cache_prompt, stats, on_delta_cb, gen_pos0,
+                    on_prefill_cb, pen_prompt_ptr);
+            }
+#else
+            engine.generate(
+                gen_ids, r.max_new, to_sample_options(r.smp),
+                r.images.empty() && r.cache_prompt, stats, on_delta_cb, gen_pos0,
+                on_prefill_cb, pen_prompt_ptr);
+#endif
 
             if (!cancelled) img_inv_guard.disarm();
 
-            if (!emitted_resume && stats.cached_tokens > 0) {
-                std::printf("RESUME %d\n", stats.cached_tokens);
+            const int final_cached = (reported_cached_tokens > 0) ? reported_cached_tokens : stats.cached_tokens;
+            if (!emitted_resume && final_cached > 0) {
+                std::printf("RESUME %d\n", final_cached);
                 emitted_resume = true;
             }
             const char* finish = cancelled ? "cancel" : (hit_eos ? "stop" : "length");
@@ -832,8 +1020,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                                          ? (prep_ms + stats.pp_s * 1000.0)
                                          : (stats.pp_s * 1000.0);
             const double decode_ms = stats.decode_s * 1000.0;
-            emit_done8(produced, r.ids.size(), prompt_ms, decode_ms, finish,
-                       stats.drafts_accepted, stats.drafts_offered, stats.cached_tokens);
+            emit_done8(produced, reported_prompt_tokens, prompt_ms, decode_ms, finish,
+                       stats.drafts_accepted, stats.drafts_offered, final_cached);
         } catch (const CudaError&) {
             throw;
         } catch (const std::exception& e) {

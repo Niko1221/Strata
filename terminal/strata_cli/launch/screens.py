@@ -561,7 +561,7 @@ class ModelScreen(Base):
         w = self.width()
         longest = max((len(r.title) for r in getattr(self, "rows", [])), default=0) + 2      # T4: the longest name and a gap, so name and size never touch
         if w >= 100:
-            return [("Model", min(max(42, longest), 52)), ("Download", 10), ("Needs (RAM + VRAM)", 20), ("On this computer", 0)]
+            return [("Model", min(max(42, longest), 56)), ("Download", 10), ("Needs (RAM + VRAM)", 20), ("On this computer", 0)]
         return [("Model", min(max(41, longest), 43)), ("Size", 8), ("Needs", 7), ("Fits?", 0)]      # 80 columns: the verdict column keeps room (the long words are below the list)
 
     def build_menu(self, initial: bool = False) -> None:
@@ -577,7 +577,10 @@ class ModelScreen(Base):
         room = (m.size.width or self.width()) - 2 - sum(w for _t, w in cols[:-1])     # what is left of the line for the verdict (a scrollbar takes two cells: S2)
         for i, r in enumerate(self.rows):
             col = {"fits": "", "slower": WARN, "tight": WARN, "no": BAD, "disk": WARN}[r.verdict]
-            tag = (" (recommended)" if r.recommended else "") + (" (installed)" if r.installed else "") + (" [experimental]" if r.experimental else "") + ("" if r.offered else " [no longer offered]") + (" [update available]" if r.update else "")
+            gsq_tag = ""
+            if r.family == "nemochonk" and not r.custom and r.model.startswith("GSQ-RCO-"):
+                gsq_tag = " [Smartest GGUF]" if r.model == "GSQ-RCO-IQ3_S" else " [Smallest GGUF]" if r.model == "GSQ-RCO-IQ2_XXS" else " [Recommended GGUF]"
+            tag = gsq_tag + (" (recommended)" if r.recommended else "") + (" (installed)" if r.installed else "") + (" [experimental]" if r.experimental else "") + ("" if r.offered else " [no longer offered]") + (" [update available]" if r.update else "")
             if r.custom:                                     # the person's own build: its name, a Custom marker and the size of its files (no download)
                 tag = f" [{CUSTOM_BADGE}]"
                 tag += " (installed)" if r.installed else ""

@@ -1155,14 +1155,62 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
         const auto gen_fresh = eng.generate(short_p2, 6, greedy, false, st_fresh);
         CHECK_TRUE(gen2 == gen_fresh, "Draft prefix reuse tokens must match fresh prefill");
 
-        // Trigger skipped-tap draft KV floor (cached=24, chunk [24..1048) <= tap_start_pos=1084).
+        // Part B2 (#11186): Draft ring rollback while target SWA ring STILL covers short_p2!
+        // target_swa_ring_cap = 16 + 256 = 272; draft_kv_ring_cap = 16 + 32 = 48.
+        // Writing 120 tokens evicts draft KV (oldest = 72 > 24) while target SWA (oldest = 0) stays intact!
+        {
+            std::vector<int32_t> med_p = short_p;
+            med_p.resize(120);
+            for (int i = 24; i < 120; ++i) med_p[i] = (i * 5 + 3) % 50;
+            RunStats st_med{}, st_rb{};
+            (void)eng.generate(med_p, 2, greedy, true, st_med);
+            const auto gen_rb = eng.generate(short_p2, 6, greedy, true, st_rb);
+            CHECK_EQ(st_rb.cached_tokens, 24, "DFlash ring eviction must NOT wipe intact target prefix cache (#11186)");
+            CHECK_TRUE(gen_rb == gen_fresh, "Post draft-rollback output must match fresh prefill bit-for-bit");
+        }
+
+        // Trigger full target SWA + draft eviction (1100 > target_swa_ring_cap = 272).
         std::vector<int32_t> long_p = short_p;
         long_p.resize(1100);
         for (int i = 24; i < 1100; ++i) long_p[i] = (i * 7 + 1) % 50;
         (void)eng.generate(long_p, 2, greedy, true, st_long);
         const auto gen_after_df_evict = eng.generate(short_p2, 6, greedy, true, st_evict);
-        CHECK_EQ(st_evict.cached_tokens, 0, "Draft KV floor eviction must reset cached_tokens to 0");
-        CHECK_TRUE(gen_after_df_evict == gen_fresh, "Post draft-eviction output must match fresh prefill");
+        CHECK_EQ(st_evict.cached_tokens, 0, "Target SWA ring eviction must reset cached_tokens to 0");
+        CHECK_TRUE(gen_after_df_evict == gen_fresh, "Post target-eviction output must match fresh prefill");
+
+        // Part B3 (#11186): Single-GPU --parallel 2 solo GEN must reuse slot-0 prefix cache
+        // across turns AND across 64-token page boundaries / rollbacks bit-for-bit!
+        {
+            GlimmerEngineOptions popt{};
+            popt.target_gguf = (tmp.path / "target_evict.gguf").string();
+            popt.max_context = 512;
+            popt.kv_mode = KvMode::Fp16;
+            popt.parallel_slots = 2;
+            GlimmerEngine peng(popt);
+            std::vector<int32_t> p80(80);
+            for (int i = 0; i < 80; ++i) p80[i] = (i * 5 + 1) % 200;
+            std::vector<int32_t> p82 = p80;
+            p82.push_back(42);
+            p82.push_back(43);
+            std::vector<int32_t> p140 = p80;
+            p140.resize(140);
+            for (int i = 80; i < 140; ++i) p140[i] = (i * 9 + 3) % 200;
+
+            RunStats ps1{}, ps2{}, ps140{}, ps_rb{}, psf{};
+            (void)peng.generate(p80, 4, greedy, true, ps1);
+            CHECK_EQ(ps1.cached_tokens, 0, "Parallel solo turn 1 cached_tokens == 0");
+            const auto pgen2 = peng.generate(p82, 4, greedy, true, ps2);
+            CHECK_EQ(ps2.cached_tokens, 80, "Parallel solo turn 2 must reuse multi-page slot-0 prefix cache (#11186)");
+            // Rollback across page boundary (140 -> 80 tokens, still within SWA ring): must reuse 80 tokens!
+            (void)peng.generate(p140, 2, greedy, true, ps140);
+            CHECK_EQ(ps140.cached_tokens, 80, "Parallel solo turn 3 must reuse 80-tok prefix");
+            const auto pgen_rb = peng.generate(p82, 4, greedy, true, ps_rb);
+            CHECK_EQ(ps_rb.cached_tokens, 80, "Parallel solo rollback across page boundary must reuse 80-tok prefix (#11186)");
+            const auto pgen_f = peng.generate(p82, 4, greedy, false, psf);
+            CHECK_EQ(psf.cached_tokens, 0, "Parallel solo cache_prompt=false must have cached_tokens == 0");
+            CHECK_TRUE(pgen2 == pgen_f, "Parallel solo prefix reuse must match fresh prefill bit-for-bit");
+            CHECK_TRUE(pgen_rb == pgen_f, "Parallel solo rollback reuse must match fresh prefill bit-for-bit");
+        }
 
         // Also exercise non-zero temperature (live Leviathan path with DFlash-2 draft).
         SampleOptions sampled;
@@ -4868,6 +4916,125 @@ static void test_sm86_tiled_kernels(const cudaDeviceProp& prop) {
     std::printf("[PASS] test_sm86_tiled_kernels (Q4_K/Q6_K/Q3_K/Q2_K/IQ4_XS + all 7 IQ*->R4Tiled + Hetero Pair/FFN + FP16/BF16/INT8)\n");
 }
 
+// Segmented global KV prefill (stage + attend per key segment) must reproduce the single-shot path bit for bit.
+static void test_segmented_kv_prefill(const cudaDeviceProp& prop) {
+    if (!fatc::available(prop.major, prop.minor)) {
+        std::printf("[SKIP] test_segmented_kv_prefill requires sm_80+\n");
+        return;
+    }
+    constexpr int NH = 32, NKV = 2, D = 128;
+    std::mt19937 rng(20260u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (const int fmt : {fatc::kKvNvFp4, fatc::kKvQ8_0}) {
+        const std::pair<int, int> cases[] = {{3000, 200}, {1900, 1024}, {4032, 64 + 1}, {0, 1500}};
+        for (const auto& [pos0, T] : cases) {
+            const int total = pos0 + T;
+            const size_t stride = static_cast<size_t>(
+                fmt == fatc::kKvNvFp4 ? fatc::detail::kv_nvfp4_stride(NKV) : fatc::detail::kv8_stride(NKV));
+            std::vector<uint8_t> hk(stride * total), hv(stride * total);
+            for (int t = 0; t < total; ++t) {
+                for (auto* row : {hk.data() + stride * t, hv.data() + stride * t}) {
+                    for (size_t i = 0; i < stride; ++i) row[i] = static_cast<uint8_t>(rng());
+                    if (fmt == fatc::kKvNvFp4) {
+                        for (size_t i = 0; i < stride; i += 9) row[i] = static_cast<uint8_t>(0x30 + rng() % 12);
+                    } else {
+                        for (size_t i = 0; i < 8; ++i) {
+                            const uint16_t h = static_cast<uint16_t>(0x2000 + rng() % 512);
+                            std::memcpy(row + NKV * D + 2 * i, &h, 2);
+                        }
+                    }
+                }
+            }
+            std::vector<float> hq(static_cast<size_t>(T) * NH * D);
+            for (float& x : hq) x = nd(rng);
+            DeviceBuf<uint8_t> dk(hk.size()), dv(hv.size());
+            DeviceBuf<float> dq(hq.size()), ref(hq.size()), out(hq.size()), st(static_cast<size_t>(T) * NH * 2);
+            DeviceBuf<__half> sk(static_cast<size_t>(total) * NKV * D), sv(static_cast<size_t>(total) * NKV * D);
+            DeviceBuf<int> dpos(1);
+            dk.upload(hk); dv.upload(hv); dq.upload(hq); dpos.upload(std::vector<int>{pos0});
+            ref.poison_nan();
+            const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+            CHECK_TRUE(fatc::launch_stage_kv_to_fp16(fmt, dk.ptr, dv.ptr, sk.ptr, sv.ptr, dpos.ptr, total, T, NKV, nullptr) &&
+                       fatc::launch_flash_prefill_gqa16_tc(fatc::kKvFp16, dq.ptr, sk.ptr, sv.ptr, ref.ptr, dpos.ptr, T,
+                                                           NH, NKV, D, 0, total, scale, prop.major, nullptr),
+                       "single-shot staged prefill failed");
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto want = ref.download();
+            check_all_finite(want, "single-shot staged prefill");
+            for (const int seg : {64, 1024, 2048, 8192}) {
+                out.poison_nan(); st.poison_nan();
+                for (int s0 = 0; s0 < total; s0 += seg) {
+                    const int s1 = std::min(total, s0 + seg);
+                    CHECK_TRUE(fatc::launch_stage_kv_to_fp16(fmt, dk.ptr, dv.ptr, sk.ptr, sv.ptr, dpos.ptr, s1 - s0, T,
+                                                             NKV, nullptr, s0) &&
+                               fatc::launch_flash_prefill_gqa16_seg(dq.ptr, sk.ptr, sv.ptr, out.ptr, st.ptr,
+                                                                    st.ptr + static_cast<size_t>(T) * NH, dpos.ptr, T,
+                                                                    NH, NKV, D, s0, s1, s1 == total, scale, nullptr),
+                               "segmented prefill launch failed");
+                }
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                const auto got = out.download();
+                CHECK_TRUE(std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) == 0,
+                           "segmented prefill differs from single-shot: fmt=" + std::to_string(fmt) + " pos0=" +
+                               std::to_string(pos0) + " T=" + std::to_string(T) + " seg=" + std::to_string(seg));
+            }
+        }
+    }
+    std::printf("[PASS] test_segmented_kv_prefill (NVFP4, Q8_0; bit-exact)\n");
+}
+
+// Zero-copy GPU token_embd gather must reproduce the host dequantizer for every superblock qtype.
+static void test_gather_embed_superblock() {
+    constexpr int V = 64, H = 1024;
+    const std::vector<int32_t> h_ids = {3, 17, 63, 0, -1, V, 40, 5};
+    const int T = static_cast<int>(h_ids.size());
+    SplitMix64 rng(0xE3BEDULL);
+    for (int qt : {10, 12, 14, 18}) {
+        CHECK_TRUE(embed_qtype_gpu_supported(qt, H) && !embed_qtype_gpu_supported(qt, H + 32),
+                   "embed_qtype_gpu_supported wrong for qtype " + std::to_string(qt));
+        const auto raw = make_valid_quant_bytes(qt, H, V, rng);
+        CHECK_TRUE(raw.size() == static_cast<size_t>(V) * (H / 256) * embed_superblock_bytes(qt),
+                   "embed_superblock_bytes mismatch for qtype " + std::to_string(qt));
+        const auto ref = cpu_dequant_mat_all(qt, raw, V, H);
+        DeviceBuf<uint8_t> d_emb(raw.size());
+        d_emb.upload(raw);
+        DeviceBuf<int32_t> d_ids(T);
+        d_ids.upload(h_ids);
+        DeviceBuf<float> d_out(static_cast<size_t>(T) * H);
+        for (bool do_rms : {false, true}) {
+            d_out.poison_nan();
+            launch_gather_embed_any_f32(d_emb.ptr, qt, d_ids.ptr, d_out.ptr, T, H, V, nullptr, do_rms, 1e-5f);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto got = d_out.download();
+            for (int t = 0; t < T; ++t) {
+                const int id = (h_ids[t] < 0 || h_ids[t] >= V) ? 0 : h_ids[t];
+                std::vector<float> want(ref.begin() + static_cast<size_t>(id) * H,
+                                        ref.begin() + static_cast<size_t>(id + 1) * H);
+                if (do_rms) { // same arithmetic as GlimmerModel::dequant_embeddings_to_f32
+                    double ss = 0.0;
+                    for (float x : want) ss += static_cast<double>(x) * x;
+                    const float inv = 1.0f / std::sqrt(static_cast<float>(ss / H) + 1e-5f);
+                    for (float& x : want) x *= inv;
+                }
+                const float* g = got.data() + static_cast<size_t>(t) * H;
+                if (qt != 12) { // Q4_K contracts with FMA, so it is only checked to tolerance below
+                    const int diffs = count_diffs_bits(g, want.data(), H);
+                    CHECK_TRUE(diffs == 0, "embed gather qtype " + std::to_string(qt) + " not bit-exact: " +
+                                               std::to_string(diffs) + " diffs");
+                }
+                float peak = 0.0f;
+                for (float x : want) peak = std::max(peak, std::fabs(x));
+                for (int c = 0; c < H; ++c) {
+                    CHECK_TRUE(std::fabs(g[c] - want[c]) <= 1e-5f * peak,
+                               "embed gather mismatch for qtype " + std::to_string(qt));
+                }
+            }
+        }
+    }
+    std::printf("[PASS] test_gather_embed_superblock (Q2_K, Q4_K, Q6_K, IQ3_XXS)\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4904,6 +5071,8 @@ int main(int argc, char** argv) {
         };
         run_if("test_image_placeholder_policy", [&]() { test_image_placeholder_policy(); });
         run_if("test_vision_cuda_parity", [&]() { test_vision_cuda_parity(); });
+        run_if("test_segmented_kv_prefill", [&]() { test_segmented_kv_prefill(prop); });
+        run_if("test_gather_embed_superblock", [&]() { test_gather_embed_superblock(); });
         run_if("test_dp4a_t16_and_pp_parity", [&]() { test_dp4a_t16_and_pp_parity(prop); });
         run_if("test_kv_flash_fp32_prefill_causal_isolation", [&]() { test_kv_flash_fp32_prefill_causal_isolation(prop); });
         run_if("test_swa_causal_leak_and_wraparound", [&]() { test_swa_causal_leak_and_wraparound(tmp); });
