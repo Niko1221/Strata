@@ -145,7 +145,7 @@ int main(int argc, char** argv) {
     std::string vision_path;
     int64_t image_max_pixels = 1048576;
     double vram_experts_gb = -1.0, ram_experts_gb = -1.0;
-    int kv_host_above = -1, gx_mb = 256, gx_min_t = 32, gen = 0, max_ctx = 0, chunk = 0, index_topk = 2048, threads = (int)std::max(2u, std::thread::hardware_concurrency() / 2), expert_act = 1;
+    int kv_host_above = -1, gx_mb = 256, gx_min_t = 32, gen = 0, max_ctx = 0, chunk = 0, index_topk = 2048, threads = (int)std::max(2u, std::thread::hardware_concurrency() / 2), expert_act = 1, parallel_slots = 1;
     for (int i = 1; i < argc; ++i)
         if (std::string(argv[i]) == "--serve") serve = true;
     for (int i = 1; i < argc; ++i) {
@@ -214,6 +214,12 @@ int main(int argc, char** argv) {
         else if (a == "--gen") gen = atoi(nxt().c_str());
         else if (a == "--ctx") max_ctx = atoi(nxt().c_str());
         else if (a == "--chunk") chunk = atoi(nxt().c_str());
+        else if (a == "--parallel") {
+            parallel_slots = std::max(1, atoi(nxt().c_str()));
+            if (parallel_slots > 1) {
+                fprintf(stderr, "[hy4-sycl] --parallel %d noted (C1 single-slot fast path active for max VRAM expert pool & DFly2.1)\n", parallel_slots);
+            }
+        }
         else if (a == "--threads") threads = atoi(nxt().c_str());
         else if (a == "--expert-act") expert_act = atoi(nxt().c_str());
         else if (a == "--warm") warm = true;
