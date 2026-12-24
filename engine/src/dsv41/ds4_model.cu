@@ -14267,7 +14267,7 @@ struct Model::Impl {
     // profiler's and the dumps' own stream work)
     WindowGraphs win_graphs;
     bool graph_window(int T) {
-        return WindowGraphs::kAvailable && o.decode_graphs && devs.size() == 1 && wplan.async && wplan.nrow == 0 && zc_stage_buf == nullptr &&
+        return WindowGraphs::kAvailable && o.decode_graphs && devs.size() == 1 && peer_devs.empty() && wplan.async && wplan.nrow == 0 && zc_stage_buf == nullptr &&
                !prof_on && dump_h == nullptr && dump_l == nullptr && dump_s == nullptr &&
                std::all_of(ln_layer.begin(), ln_layer.end(), [](int c) { return c < 0; }) && win_graphs.warm(T);
     }
