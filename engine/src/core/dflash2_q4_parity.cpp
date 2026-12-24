@@ -105,10 +105,16 @@ struct DraftHead {
     bool init() {
         std::mt19937 rng(n);
         for (auto& v : logits) v = float(rng() % 32768) / 512.f;
-        for (int i = 0; i < n; ++i) ids[i] = 3 * i + 7;
+        for (int i = 0; i < n; ++i) ids[i] = n - 1 - i;  // ties use column order, before mapping
         // A tie crossing partitions and winners from a single partition.
         logits[n-1] = logits[5] = 110.f;
         for (int j = 0; j < k; ++j) logits[n + 19 * j] = 100.f - float(j);
+        // Force all 16 winners to come from one thread at the maximum
+        // partition size. The thread must rescan after each selection.
+        if (n == 4096 * strata::kernels::kDf2TopBlocks)
+            for (int j = 0; j < k; ++j) logits[2*n + 255 + 256*j] = 128.f - float(j);
+        // Equal negative scores test both the tie break and padded lanes.
+        std::fill_n(logits.data() + 3*n, n, -3.f);
         constexpr size_t words = rows * strata::kernels::kDf2TopBlocks * k * 2;
         return cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess &&
                cudaMalloc((void**)&in, logits.size() * sizeof(float)) == cudaSuccess &&
@@ -118,6 +124,14 @@ struct DraftHead {
                cudaMalloc((void**)&scratch, words * sizeof(uint32_t)) == cudaSuccess &&
                cudaMemcpy(in, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
                cudaMemcpy(map, ids.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess;
+    }
+
+    bool change_input() {
+        // Reuse the same device buffers with a different set of winners.
+        // Leave the previous scratch and outputs intact.
+        for (int r = 0; r < rows; ++r)
+            std::reverse(logits.begin() + r*n, logits.begin() + (r+1)*n);
+        return cudaMemcpy(in, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
     }
 
     void launch() {
@@ -164,10 +178,17 @@ int main() {
             std::fprintf(stderr, "df2_topk test setup failed\n");
             return 1;
         }
-        subset.launch();
-        full.launch();
-        const bool ok = subset.check();
-        if (!full.check() || !ok) return 1;
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass && (!subset.change_input() || !full.change_input())) return 1;
+            subset.launch();
+            full.launch();
+            const bool ok = subset.check();
+            if (!full.check() || !ok) return 1;
+        }
+        DraftHead limit(4096 * strata::kernels::kDf2TopBlocks, false);
+        if (!limit.init()) return 1;
+        limit.launch();
+        if (!limit.check()) return 1;
     }
 #endif
     std::mt19937 rng(20261031);
