@@ -1928,31 +1928,53 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         std::abort();
     }
     size_t kv_gpu1_bytes = 0;
+    const size_t idx_scratch_n = (size_t)2052 + (size_t)max_ctx;
+    idx_scores_elems = (size_t)(kv_gpu1 ? idx_tile() : std::min(Tmax, idx_tile())) * (size_t)max_ctx;
     if (kv_gpu1) {
+        const size_t kv_bytes = (size_t)max_ctx * nc_kv_row_bytes(ATT_HD, kv_type);
+        // GPU0 borrows prefill scratch from its expert pool; GPU1 needs fixed space for the largest chunk.
+        const size_t rows = std::max(Tmax, pp_max);
+        const size_t elems = rows * (ATT_HEADS * ATT_HD + 2 * ATT_HD + IDX_HD + IDX_HEADS * IDX_HD + IDX_HEADS);
+        split_slots_cap = std::max<size_t>(rows, 256);
         CK(cudaEventCreateWithFlags(&kv_in, cudaEventDisableTiming));
         CK(cudaSetDevice(1));
+        if (vram_cap1_gib > 0) {
+            size_t ndsa = 0;
+            for (const auto& l : L) if (l.mixer == 2) ++ndsa;
+            const size_t need = ndsa * (kv_bytes * 2 + (size_t)max_ctx * IDX_HD * sizeof(bf16))
+                + elems * sizeof(bf16) + rows * ATT_HEADS * ATT_HD * sizeof(bf16)
+                + rows * DSA_TOPK * sizeof(int32_t)
+                + split_slots_cap * ATT_HEADS * (ATT_HD + 2) * sizeof(float)
+                + idx_scores_elems * sizeof(float) + idx_scratch_n * sizeof(uint32_t);
+            size_t free_b = 0, total_b = 0;
+            CK(cudaMemGetInfo(&free_b, &total_b));
+            const size_t used = total_b - free_b;
+            const size_t cap = (size_t)std::min((double)total_b, vram_cap1_gib * 1073741824.0);
+            const size_t room = cap > used ? cap - used : 0;
+            if (need > room) {
+                std::fprintf(stderr, "[ncx] --vram-gib1 %.2f GiB leaves %.2f GiB on GPU1 (%.2f GiB in use); KV and scratch need %.2f GiB\n",
+                             vram_cap1_gib, room / 1073741824.0, used / 1073741824.0, need / 1073741824.0);
+                CK(cudaSetDevice(0));
+                CK(cudaEventDestroy(kv_in));
+                return false;
+            }
+        }
         CK(cudaEventCreateWithFlags(&kv_out, cudaEventDisableTiming));
         CK(cudaStreamCreateWithFlags(&kv_stream, cudaStreamNonBlocking));
-        const size_t kv_bytes = (size_t)max_ctx * nc_kv_row_bytes(ATT_HD, kv_type);
         for (auto& l : L) if (l.mixer == 2) {
             l.dsa.kc = dalloc<uint8_t>(kv_bytes, &kv_gpu1_bytes);
             l.dsa.vc = dalloc<uint8_t>(kv_bytes, &kv_gpu1_bytes);
             l.dsa.ikc = dalloc<bf16>((size_t)max_ctx * IDX_HD, &kv_gpu1_bytes);
         }
-        // GPU0 borrows prefill scratch from its expert pool; GPU1 needs fixed space for the largest chunk.
-        const size_t rows = std::max(Tmax, pp_max);
-        const size_t elems = rows * (ATT_HEADS * ATT_HD + 2 * ATT_HD + IDX_HD + IDX_HEADS * IDX_HD + IDX_HEADS);
         CK(cudaHostAlloc((void**)&kv_host, elems * sizeof(bf16), cudaHostAllocPortable));
         kv_input = dalloc<bf16>(elems);
         kv_output = dalloc<bf16>(rows * ATT_HEADS * ATT_HD);
         d_idx_topk = dalloc<int32_t>(rows * DSA_TOPK);
-        split_slots_cap = std::max<size_t>(rows, 256);
         d_split_o = dalloc<float>(split_slots_cap * ATT_HEADS * ATT_HD);
         d_split_ml = dalloc<float>(split_slots_cap * ATT_HEADS * 2);
     }
-    idx_scores_elems = (size_t)(kv_gpu1 ? idx_tile() : std::min(Tmax, idx_tile())) * (size_t)max_ctx;
     d_idx_scores = dalloc<float>(idx_scores_elems);
-    d_idx_topk_scratch = dalloc<uint32_t>((size_t)2052 + (size_t)max_ctx);
+    d_idx_topk_scratch = dalloc<uint32_t>(idx_scratch_n);
     if (kv_gpu1) {
         std::fprintf(stderr, "[ncx] KV + DSA on GPU1: %zu MiB, ctx=%d, kv=%s\n", kv_gpu1_bytes >> 20, max_ctx, nc_kv_type_name(kv_type));
         CK(cudaSetDevice(0));
@@ -5395,7 +5417,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[ncx] --kv-gpu1 requires --serve --kv q8_0 --spec 0 without --dmtp5\n");
             return 2;
         }
-        if (peer_dev_arg != -1 || peer_pool_arg || peer_staged_arg || peer_share0_arg >= 0 || vram_cap1 > 0 ||
+        if (peer_dev_arg != -1 || peer_pool_arg || peer_staged_arg || peer_share0_arg >= 0 ||
             gpus_arg > 0 || !gpu_ids_arg.empty()) {
             std::fprintf(stderr, "[ncx] --kv-gpu1 cannot share GPU1 with peer experts; select both cards via CUDA_VISIBLE_DEVICES only\n");
             return 2;

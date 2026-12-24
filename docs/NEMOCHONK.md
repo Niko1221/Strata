@@ -45,7 +45,9 @@ CUDA_VISIBLE_DEVICES=0,1 ./ncx --serve --model "$PACK" --ctx 262144 --kv q8_0 --
 
 The flag is off by default. In a run config, expose both cards with `"gpu": [0, 1]`, set `"gpu_order": "as_given"` and add `"--kv-gpu1"` to the engine `args` alongside `"--kv", "q8_0", "--spec", "0"`. Omit the flag to keep the cache on GPU 0. The `--gpus 2` and `--gpu-ids` options select expert placement in `ncx`; leave them out here.
 
-GPU 1 allocates the full cache at startup (1,600 MiB at 262,144 tokens) plus working buffers. The startup log reports `KV + DSA on GPU1`. Live prefix reuse still works. This mode requires two visible CUDA devices, Q8_0 KV and speculative decoding off. It cannot be combined with peer experts, DMTP5, parked conversations (`--conversation-cache-mib`) or `--taps`.
+GPU 1 allocates the full cache at startup (1,600 MiB at 262,144 tokens) plus working buffers. If you set `--vram-gib1`, both must fit within that budget after accounting for memory already in use. Look for `KV + DSA on GPU1` in the startup log.
+
+Live prefix reuse still works. This mode requires two visible CUDA devices, Q8_0 KV and speculative decoding off. It cannot be combined with peer experts, DMTP5, parked conversations (`--conversation-cache-mib`) or `--taps`.
 
 ---
 
