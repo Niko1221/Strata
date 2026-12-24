@@ -22,4 +22,10 @@ Memory: the trunk (5 GiB) and as many routed experts as fit (hottest first by th
 tier (what fits in available RAM minus 8 GiB) and are copied to a scratch slot when routed to; whatever is left is read from the mapped pack.
 `--ctx` is the maximum context (KV cache is fp32, 20 KB per token), `--chunk` the prefill chunk (1024 to 2048; 4096 is a little faster).
 
-Not in this engine: the Tekken tokenizer and chat template, a server, DMTP5, vision, several slots, CPU compute of cache misses.
+Vision (--serve only): `--vision NemoChonk-Nano-95B-A7B-Vision.strata --vision-mode cpu` loads the Pixtral
+encoder on the CPU (the ncx CPU path, shared sources; `--vision-mode gpu` is accepted and falls back to CPU
+with a warning). Image requests carry `image=<percent-encoded path>` on the GEN line; the number of `[IMG]`
+token (id 10) placeholders in the prompt must equal the encoder's merged token count. Such requests do not
+use the prefix cache or speculative decode (v1). The INFO line reports `images=1` when a vision pack loads.
+
+Not in this engine: the Tekken tokenizer and chat template, a server, DMTP5, several slots, CPU compute of cache misses.

@@ -131,6 +131,16 @@ void Engine::gguf_stage_expert_host(int ei, uint8_t* dst) const {
 void Engine::load(const Opts& op) {
     o = op;
     CH = o.chunk;
+    if (!o.vision.empty()) {
+        if (o.vision_gpu) std::fprintf(stderr, "[ncsy] --vision-mode gpu is not implemented in ncsy yet; using CPU vision\n");
+        ncx::Pack vp;
+        std::string verr;
+        if (!vp.open(o.vision, verr)) throw std::runtime_error("vision pack: " + verr);
+        vis = std::make_unique<ncxv::CpuVision>();
+        if (!vis->load(vp, verr)) throw std::runtime_error("vision: " + verr);
+        std::fprintf(stderr, "[ncsy] CPU vision loaded from %s (%.0f MiB RAM)\n", o.vision.c_str(),
+                     (double)vis->ram_bytes() / (1024.0 * 1024.0));
+    }
     // Open pack via ncx::Pack when --idx is not given (supports both .strata v3.1 and GGUF GSQ-RCO!)
     if (o.idx.empty()) {
         auto pk = std::make_unique<ncx::Pack>();
@@ -1611,6 +1621,29 @@ void Engine::gather_embed(const int32_t* ids, int n, float* dst_emb) {
         embed_rows(q, te.code, emb_raw_d, nullptr, dst_emb, n, D, e8p);
     }
     if (te.fwht) fwht128(q, dst_emb, static_cast<size_t>(n) * (D / 128));
+    if (img_rows && img_next < img_total) {
+        // Splice Pixtral image embeddings over the [IMG] (token 10) placeholder rows, in order.
+        // Runs after the FWHT above: encoder rows are plain embeddings, not FWHT-coded.
+        // Copies are issued per contiguous run from the persistent img_stage buffer, then the
+        // queue is waited on: async memcpy sources must stay alive until the copies complete
+        // (a stack/heap temporary freed at return faults on the copy engine).
+        size_t i = 0;
+        while (i < static_cast<size_t>(n) && img_next < img_total) {
+            if (ids[i] != 10) { ++i; continue; }
+            const size_t run_start = i;
+            const size_t row0 = img_next;
+            while (i < static_cast<size_t>(n) && ids[i] == 10 && img_next < img_total) { ++i; ++img_next; }
+            const size_t run = i - run_start;
+            img_stage.resize(run * static_cast<size_t>(D));
+            for (size_t r = 0; r < run; ++r) {
+                const uint16_t* row = img_rows + (row0 + r) * static_cast<size_t>(D);
+                float* dst = img_stage.data() + r * static_cast<size_t>(D);
+                for (int j = 0; j < D; ++j) dst[j] = bf16f(row[j]);
+            }
+            q.memcpy(dst_emb + run_start * static_cast<size_t>(D), img_stage.data(), run * static_cast<size_t>(D) * sizeof(float));
+        }
+        q.wait();
+    }
 }
 
 void Engine::run_block_pre_dsa(int bi, int Tn) {
@@ -1752,7 +1785,7 @@ void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog
     alt = st_b;
     st_m = st_m_base;
     static const bool trace = std::getenv("NCSY_TRACE") != nullptr;
-    if (async_ok && trunk_graph_on && !o.prof && !trace && !all_cb && !g_abl && want_logits && nlog == n && n >= 1 && n <= 8) {
+    if (async_ok && trunk_graph_on && !o.prof && !trace && !all_cb && !g_abl && img_next >= img_total && want_logits && nlog == n && n >= 1 && n <= 8) {
         if (prefill_chunk_graphed(ids, n)) return;
         cur = st_a;
         alt = st_b;
