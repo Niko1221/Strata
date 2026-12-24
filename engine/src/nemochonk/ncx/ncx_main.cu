@@ -4012,11 +4012,11 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     const bool use_cpu = cpool && decode_like && cpu_experts_on && (cpu_max_pinned > 0 || cpu_max_pageable > 0);  // nc-fastmtp: off while drafting
     const double ht_a = prof ? now_s() : 0;
     if (phase != 3 && phase != 5) {
+        if ((size_t)l.moe_slot < promo_pending.size() && promo_pending[(size_t)l.moe_slot]) {
+            CK(cudaStreamWaitEvent(st, ev_promo[(size_t)l.moe_slot], 0));
+            promo_pending[(size_t)l.moe_slot] = 0;
+        }
         if (decode_like) {
-            if ((size_t)l.moe_slot < promo_pending.size() && promo_pending[(size_t)l.moe_slot]) {
-                CK(cudaStreamWaitEvent(st, ev_promo[(size_t)l.moe_slot], 0));
-                promo_pending[(size_t)l.moe_slot] = 0;
-            }
             tab_flush(l.moe_slot);
         }
         pp.early = early_on && d_tab_all && decode_like && !peer && taps_dir.empty() && !sub_cb;
