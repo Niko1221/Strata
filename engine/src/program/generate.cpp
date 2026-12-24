@@ -36419,7 +36419,7 @@ int main(int argc, char** argv) {
                 }
                 std::fprintf(stderr, "strata serve: KV streaming: %.2f%% of %llu block reads hit VRAM, %.1f MiB read "
                                      "from RAM%s\n", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
-                             (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
+                             (unsigned long long) look, (double) miss * (double) kv_stream_blk_bytes / 1048576.0,
                              over ? " - OVERFLOW (too few resident cells)" : "");
             }
             o.draft_adapter.finish(serving_control,o.pipeline_windows>=2?"pipeline":"serial",0);
