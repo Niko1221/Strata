@@ -103,6 +103,14 @@ STATE_DIR = r"N:\work\stuff\Beta\llama-autoloader\states"
 ENGINE_LOG = r"N:\work\stuff\Beta\llama-autoloader\logs\console.log"
 RAM_SUBSTR = "not enough RAM to read"   # engine: "not enough RAM to read it"/"...the session"
 
+# BUG_0714 §4.1/§4.3: the bridge relays the engine's session checkpoint-count lines
+# (they sit on engine stderr, not the stdout protocol pipe) onto this console log, and
+# each names the .bin path -- which carries our unique save label -- so they can be
+# anchored on it.  CKPT_SAVED also carries the chain total for the (A)/(B) fork.
+CKPT_SAVED = re.compile(r"session saved \d+ tokens, (\d+) of (\d+) checkpoints")
+CKPT_RESTORED = re.compile(r"session restored \d+ tokens, (\d+) checkpoints")
+LAUNCH_ARGS = "[BUG_0714] engine launch args:"    # the bridge's once-per-engine argv relay
+
 # A long, real, deterministic history.  We measure the engine's OWN reported token count,
 # so the content only needs to be real prose (synthetic filler tokenizes tiny).  Sized by
 # repeating a dense paragraph until the engine reports ~target tokens.
@@ -435,6 +443,25 @@ def main():
         win = _capture_restore_window(a.engine_log, label)
         log(f"    engine restore window: log_found={win['log_found']} "
             f"resumed_tokens={win['restored_tokens']} ram_refused={win['ram_refused']}")
+        # BUG_0714 §4.1: the bridge relays the engine's OWN session checkpoint counts to
+        # this console log (they are on engine stderr, invisible to the protocol pipe).
+        # saved_ck=0 -> empty/reclaimed chain (cause B); restored_ck>=1 with cached=0 ->
+        # checkpoints present but not resume-valid (cause A).
+        ck = _capture_checkpoint_counts(a.engine_log, label)
+        log(f"    checkpoint counts (engine stderr relay): log_found={ck['log_found']} "
+            f"saved_ck={ck['saved_ck']}"
+            + (f"/{ck['saved_ck_total']}" if ck['saved_ck_total'] is not None else "")
+            + f" restored_ck={ck['restored_ck']}")
+        launch = _capture_launch_args(a.engine_log)
+        if launch:
+            ll = launch.lower()
+            log(f"    engine launch: {launch}")
+            log(f"    rule-outs: --prompt-cache 0 present = "
+                f"{'--prompt-cache 0' in ll}, --session-save-reclaim present = "
+                f"{'--session-save-reclaim' in ll}")
+        else:
+            log("    UNVERIFIED: no '[BUG_0714] engine launch args' relay line readable "
+                "-> cannot confirm the engine launch args")
         follow = msgs + [{"role": "assistant", "content": reply_text},
                          {"role": "user", "content": "Now name one consequence of the printing press in one word."}]
         restored = chat(follow, 64)
@@ -487,6 +514,25 @@ def main():
         else:
             log("    UNVERIFIED: no RAM-refusal signal readable in the restore window -> "
                 "RAM check skipped (not faked)")
+        # BUG_0714 §4.3: assert on the relayed native checkpoint counts.  These make a
+        # future kept=0 / restored=0 regression loud without reading engine logs.  When the
+        # bridge relay line is not readable we mark UNVERIFIED (never a fabricated PASS,
+        # never a FAIL from a missing signal) and the cached_tokens assertion carries the
+        # verdict -- same policy as the resumed_tokens / RAM checks above.
+        if ck["saved_ck"] is not None:
+            checks.append((ck["saved_ck"] >= 1,
+                           f"saved >= 1 checkpoint (saved_ck {ck['saved_ck']}"
+                           + (f" of {ck['saved_ck_total']}" if ck["saved_ck_total"] is not None else "")
+                           + ")"))
+        else:
+            log("    UNVERIFIED: no 'session saved ... checkpoints' relay line readable -> "
+                "cannot assert saved checkpoints >= 1")
+        if ck["restored_ck"] is not None:
+            checks.append((ck["restored_ck"] >= 1,
+                           f"restored >= 1 checkpoint (restored_ck {ck['restored_ck']})"))
+        else:
+            log("    UNVERIFIED: no 'session restored ... checkpoints' relay line readable -> "
+                "cannot assert restored checkpoints >= 1")
         for ok, desc in checks:
             log(f"    {'PASS' if ok else 'FAIL'}: {desc}")
         if not all(c[0] for c in checks):
@@ -627,6 +673,61 @@ def _capture_restore_window(log_path, label, timeout_s=30.0):
         time.sleep(1.5)        # engine relay to console.log can lag the synchronous state/load
     return out
 
+
+def _capture_checkpoint_counts(log_path, label, timeout_s=20.0):
+    """BUG_0714 §4.1/§4.3: the bridge relays the engine's session checkpoint-count lines
+    (they are on engine stderr, not the stdout protocol pipe) onto this console log, and
+    each names the .bin path -- which carries our unique label.  Scan the log tail for
+    this label's save and restore checkpoint lines.  -> dict:
+      log_found       False if no console log was readable at all (UNVERIFIED, not faked)
+      saved_ck        checkpoints the save kept (native 'kept'), or None if no relay line
+      saved_ck_total  checkpoints in the saved chain (native checks.size()), or None
+      restored_ck     checkpoints the restore installed, or None if no relay line
+    Both save (step 1) and restore (step 2) have already run when this is called, so the
+    poll is only a safety net for console.log relay lag, never a guess.
+    """
+    files = [log_path] + sorted(
+        (p for p in glob.glob(log_path + ".*")), key=lambda p: os.path.getmtime(p), reverse=True)
+    label_l = label.lower()
+    out = {"log_found": False, "saved_ck": None, "saved_ck_total": None, "restored_ck": None}
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        for fpath in files:
+            lines = _read_log_tail(fpath)
+            if lines is None:
+                continue
+            out["log_found"] = True
+            for l in lines:
+                if label_l not in l.lower():
+                    continue
+                m = CKPT_SAVED.search(l)
+                if m:
+                    out["saved_ck"] = int(m.group(1))
+                    out["saved_ck_total"] = int(m.group(2))
+                m = CKPT_RESTORED.search(l)
+                if m:
+                    out["restored_ck"] = int(m.group(1))
+        if out["saved_ck"] is not None and out["restored_ck"] is not None:
+            return out        # both windows already relayed -- stop polling
+        time.sleep(1.5)
+    return out
+
+
+def _capture_launch_args(log_path):
+    """BUG_0714 §4.1: the bridge relays the engine's launch argv once per engine process
+    (see _dump_launch_args_once).  Return the most recent such line from the console log,
+    or None.  Used to rule out --prompt-cache 0 (would make cached=0 by design) and
+    --session-save-reclaim (the only non-empty-chain route to cause B)."""
+    files = [log_path] + sorted(
+        (p for p in glob.glob(log_path + ".*")), key=lambda p: os.path.getmtime(p), reverse=True)
+    for fpath in files:
+        lines = _read_log_tail(fpath)
+        if lines is None:
+            continue
+        for l in reversed(lines):
+            if LAUNCH_ARGS in l:
+                return l.strip()
+    return None
 
 
 if __name__ == "__main__":
