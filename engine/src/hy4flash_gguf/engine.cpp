@@ -959,6 +959,47 @@ int run_impl(int argc, char** argv) {
     if (const char* dp = flag_value(argc, argv, "--dfly-check"))
         return dfly_check(argc, argv, dp, path, g, pack, tokens, fo, dense, cache, reserve);
 
+    // ---- `--dfly DRAFT.gguf`: end-to-end speculative decoding via dfly_generate().
+    if (const char* dp = flag_value(argc, argv, "--dfly")) {
+        int k_max = DflyDrafter::kMaxK;
+        if (const char* v = flag_value(argc, argv, "--dfly-k")) k_max = std::atoi(v);
+        if (k_max < 1 || k_max > DflyDrafter::kMaxK) {
+            std::fprintf(stderr, "hy4_flash: --dfly-k must be 1..%d\n", DflyDrafter::kMaxK);
+            return 2;
+        }
+        DflyRuntime rt;
+        std::string err;
+        if (!dfly_runtime_init(rt, g, err)) {
+            std::fprintf(stderr, "hy4_flash: --dfly init failed: %s\n", err.c_str());
+            return 1;
+        }
+        DflyRequest req;
+        req.prompt = &tokens;
+        req.max_new = max_new;
+        req.k_max = k_max;
+        req.draft_path = dp;
+        req.sampler.temperature = 0.0f;  // greedy for exact baseline parity
+        req.tail_last_row_only = true;
+        std::vector<int32_t> produced;
+        DflyStats st;
+        const DflyFinish fin = dfly_generate(path, g, pack, fo, dense, cache, rt, req, produced, st, err);
+        if (!err.empty())
+            std::fprintf(stderr, "hy4_flash: --dfly finished=%s err=%s\n", dfly_finish_name(fin), err.c_str());
+        const double mean_acc = st.rounds > 0 ? double(st.accepted) / double(st.rounds) : 0.0;
+        const double tau = st.rounds > 0 ? double(st.round_outputs) / double(st.rounds) : 0.0;
+        const double tps = st.decode_ms > 0.0 ? (1000.0 * double(produced.size()) / st.decode_ms) : 0.0;
+        std::fprintf(stderr,
+                     "DFLY_STATS finish=%s produced=%zu rounds=%ld offered=%ld accepted=%ld drafted=%ld "
+                     "mean_accepted=%.3f tau=%.3f prefill_ms=%.2f decode_ms=%.2f propose_ms=%.2f verify_ms=%.2f "
+                     "tps=%.2f\n",
+                     dfly_finish_name(fin), produced.size(), st.rounds, st.offered, st.accepted, st.drafted,
+                     mean_acc, tau, st.prefill_ms, st.decode_ms, st.propose_ms, st.verify_ms, tps);
+        std::fprintf(stderr, "  generated     ");
+        for (int32_t tok : produced) std::fprintf(stderr, " %d", tok);
+        std::fprintf(stderr, "\n");
+        return (fin == DflyFinish::stop || fin == DflyFinish::length) ? 0 : 1;
+    }
+
     // Compare a W-token verify pass against teacher-forced single-token decode. Rewind
     // to the same indexer group boundary for each repetition and rotate widths to limit
     // ordering effects. Verify timing includes the copy of all logits rows to the host.

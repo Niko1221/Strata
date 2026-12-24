@@ -200,7 +200,11 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
 
     // ---- the drafter, once the target is warm: the expert tier has been sized from the VRAM that was free.
     // Checked before anything is output, so a request that cannot draft fails without a partial answer.
-    const bool offload_verify = !dense_experts_complete(dense);
+    static const bool no_window = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_DFLY_NO_WINDOW");
+        return v && std::atoi(v) != 0;
+    }();
+    const bool offload_verify = !no_window && !dense_experts_complete(dense);
     if (offload_verify && !expert_window_enabled()) {
         err = "dfly: a partial expert tier requires the offload verification window "
               "(STRATA_HY4_FLASH_WINDOW=1, STRATA_HY4_FLASH_ASYNC_MOE=1, STRATA_DF_PDL=0)";
