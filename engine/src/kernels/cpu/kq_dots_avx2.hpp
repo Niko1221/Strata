@@ -27,8 +27,16 @@ void q5_1_dot_nt(const block_q5_1* x, int nb, const void* const* act, int nt, fl
 /// x = one row of nb Q8_0 blocks; act[t] = a row of nb Q8_0 blocks; nt >= 1; res[0..nt).
 void q8_0_dot_nt(const block_q8_0* x, int nb, const void* const* act, int nt, float* res);
 
-/// Opt-in Zen 3 (STRATA_KQ256_ZEN3=1) low-spill multi-token row kernels for Q4_K / Q6_K (100% bit-identical to Avx2).
+/// Opt-in Zen 3 (STRATA_KQ256_ZEN3=1) low-spill multi-token row kernels for Q2_K / Q3_K / Q4_K / Q6_K (100% bit-identical to Avx2).
 bool kq256_zen3_enabled();
+void q2k_gu_rows_zen3(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
+                      float* const* ff, int r0, int r1);
+void q2k_rows_zen3(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+                   int r0, int r1);
+void q3k_gu_rows_zen3(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
+                      float* const* ff, int r0, int r1);
+void q3k_rows_zen3(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+                   int r0, int r1);
 void q4k_gu_rows_zen3(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                       float* const* ff, int r0, int r1);
 void q4k_rows_zen3(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
