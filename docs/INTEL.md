@@ -711,9 +711,9 @@ decimals. Prompt speed is unchanged.
 The eight "no" controls measured neutral or slightly slower on that configuration (an internal measurement; the single-control table is not published); they stay available for other models and cards. Unsupported layouts retain their
 existing paths. Explicit projection overrides take precedence over shape selection.
 
-### Opt-in SYCL prompt, decode, and streaming switches
+### SYCL prompt, decode, and streaming switches
 
-Every optimization switch below is **off by default** so existing single-card and multi-card behavior is unchanged unless explicitly requested:
+Flash-Next enables HC fusion automatically on supported Battlemage builds. The other switches below are off or unset by default.
 
 | Switch | Default | Purpose |
 |---|---|---|
@@ -726,6 +726,7 @@ Every optimization switch below is **off by default** so existing single-card an
 | `STRATA_BATCH_QSA_ATTN=1` | off | Batched multi-query QSA decode attention across verify-window rows |
 | `STRATA_QSA_TOPK_SCAN=1` | off | Parallel sub-group scan QSA top-k cell selection in decode verify windows |
 | `STRATA_QSA_SCORES_TRANSPOSED=1` | off | Transposed indexer block-score layout in QSA decode verify windows (`STRATA_ATTN_MERGE_ACTIVE=1` merges only active chunks) |
+| `STRATA_HC_UPMIX=0` | on for Flash-Next on BMG-only AOT builds | Set to 0 to disable both fused paths. Prefill combines the BF16 HC up projection and residual mix on eligible chunks of 512–32,768 rows. Native single-request verification combines HC and Q8_1 packing for one to four rows. Explicit GR choices take precedence in verification. |
 | `STRATA_HC_Q8=1` | off (SYCL) | Read GGUF `Q8_0` hyper-connection down/up/inject projections directly in decode |
 | `STRATA_GR_FUSED=1` | off | Fused hyper-connection RMSNorm + projection read kernel in `fused_gr` |
 | `STRATA_PF_BATCH_COPY=1` | off | Coalesce adjacent prefill ring expert uploads into batched host-to-device DMA copies |

@@ -79,6 +79,7 @@
 #include "strata/kernels/ep_kernels.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "bmg_gdn_tiles.hpp"
+#include "fn_hc_read_panels.hpp"
 #include "bmg_gdn_residual.hpp"
 #include "qwen4_gdn_mixer.hpp"
 #include "qwen4_qsa_prompt.hpp"
@@ -4281,7 +4282,29 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                 if constexpr (D == 8192 && N == 2048 && LR == 256 && HC == 4)
                     native_upmix = T >= 256 && !m.pp && !m.f16_io && !pf_hash_file() && qwen4_gdn_mixer::supports(m.cs->get_device());
 #endif
-                if (hc_upmix(native_upmix) && T >= pf_switch_min_t() && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
+#ifdef STRATA_HAS_FN_HC_UPMIX
+                if (bmg::flash_next_hc() && T >= pf_switch_min_t() && !m.f16_io && ldx == D &&
+                    !gr_unfused() && !m.lo16_lo &&
+                    !m.mixed_bf_lo && !m.xn16_lo && !m.pp && !pf_hash_file() && m.gated &&
+                    T >= 512 && T <= 32768 && wu->kind == core::WeightKind::Bf16InF32 &&
+                    (T <= 8192 || (!flash_next::expert_pair() && bmg::experts_enabled() &&
+                                   bmg::window_mode() != bmg::Mode::Disabled)) &&
+                    wu->ne0 == LR && wu->ne1 == D) {
+                    // All projections consume one of the two short formats. Only the
+                    // tap, diagnostics and alternative expert paths use the FP32 mix.
+                    const bool skip = !tap_block_ && !m.fused_bufs && !mmq_plan().any &&
+                        !std::getenv("STRATA_DBG_NAN") && window_layout(m.ss->bmg_window_device, m.src != nullptr);
+                    upmixed = fn_hc_read_panels::upmix(*m.cs, m.lo16, static_cast<const uint16_t*>(wu->data),
+                        m.R, m.grs, static_cast<const float*>(wn->data), skip ? nullptr : m.mixed,
+                        m.mixed_bf, m.mixed_h, T);
+                    static std::once_flag once;
+                    if (upmixed) std::call_once(once, [skip] {
+                        std::fprintf(stderr, "strata prefill: Flash-Next HC upmix active, packed outputs only=%d\n",
+                                     int(skip));
+                    });
+                }
+#endif
+                if (!upmixed && hc_upmix(native_upmix) && T >= pf_switch_min_t() && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
                     wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D) {
                     auto run_upmix = [&](bool allow_omit_float) {
 #ifdef STRATA_HAS_QWEN4_GDN_C16

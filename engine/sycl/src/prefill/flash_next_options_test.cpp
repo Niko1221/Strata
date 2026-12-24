@@ -16,6 +16,7 @@ int main(int argc, char** argv) {
     add(fn::stream_verify(), "verify");
     add(fn::group_short(4095), "group");
     add(fn::expert_pair(), "pair");
+    add(strata::bmg::flash_next_hc(), "hc");
     if (fn::group_short(2047) || fn::group_short(4096) ||
         fn::group_short(2048) != fn::group_short(4095))
         return 2;

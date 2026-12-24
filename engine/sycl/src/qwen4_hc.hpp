@@ -86,6 +86,9 @@ inline bool pack_hc_up(const uint16_t* bf16, uint8_t* packed) {
 
 namespace strata::kernels {
 struct FusedGrArgs;
+#ifdef STRATA_HAS_FN_HC_UPMIX
+bool flash_next_hc_verify(const FusedGrArgs* a, int rows, float* xn, void* stream);
+#endif
 bool fused_gr_read_multi_packed(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                                 unsigned long long* stamp_buf, int stamp_i0, const uint8_t* packed_up,
                                 const uint8_t* packed_down = nullptr, bool q6_up = false, bool q8_down = false);

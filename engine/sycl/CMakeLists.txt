@@ -468,6 +468,9 @@ target_link_libraries(strata_prefill PUBLIC strata_engine)
 if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "flash_next"
    AND STRATA_SYCL_AOT MATCHES "^bmg(-g(21|31))?(,bmg(-g(21|31))?)*$")
   set(_fn_bmg_aot ON)
+  target_compile_definitions(strata_prefill PRIVATE STRATA_HAS_FN_HC_UPMIX=1)
+  set_property(SOURCE src/core/verify.cpp src/kernels/cuda/fused_gr.dp.cpp
+               APPEND PROPERTY COMPILE_DEFINITIONS STRATA_HAS_FN_HC_UPMIX=1)
 endif()
 
 # The native Qwen4 kernels use the Xe2 DPAS layout. Keep their images out of portable
@@ -619,18 +622,21 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
       set(clear)
       foreach(key IN ITEMS TOPK_OLD TOPK_STREAM TOPK_CAPACITY_GUARD TOPK_ACTIVE_ANY QSA_TOPK_SCAN
           QSA_SCORES_TRANSPOSED SCORES_MULTI QSA_EARLY_EXIT SYCL_F16_EXPERT_PAIR
-          SYCL_BMG_ROUTED_EXPERTS SYCL_BMG_EXPERT_WINDOW)
+          SYCL_BMG_ROUTED_EXPERTS SYCL_BMG_EXPERT_WINDOW HC_UPMIX HC_UPMIX_CHECK)
         list(APPEND clear "--unset=STRATA_${key}")
       endforeach()
       add_test(NAME fn_options_${name} COMMAND ${CMAKE_COMMAND} -E env ${clear} ${ARGN}
         $<TARGET_FILE:flash_next_options_test> "${expected}")
     endfunction()
-    test_fn_options(default topk,verify,group)
-    test_fn_options(legacy group STRATA_TOPK_OLD=1)
-    test_fn_options(verify topk,group STRATA_QSA_SCORES_TRANSPOSED=1)
-    test_fn_options(pair topk,verify,pair STRATA_SYCL_F16_EXPERT_PAIR=1)
-    test_fn_options(no_experts topk,verify STRATA_SYCL_BMG_ROUTED_EXPERTS=0)
-    test_fn_options(no_window topk,verify STRATA_SYCL_BMG_EXPERT_WINDOW=0)
+    test_fn_options(default topk,verify,group,hc)
+    test_fn_options(legacy group,hc STRATA_TOPK_OLD=1)
+    test_fn_options(verify topk,group,hc STRATA_QSA_SCORES_TRANSPOSED=1)
+    test_fn_options(pair topk,verify,pair,hc STRATA_SYCL_F16_EXPERT_PAIR=1)
+    test_fn_options(no_experts topk,verify,hc STRATA_SYCL_BMG_ROUTED_EXPERTS=0)
+    test_fn_options(no_window topk,verify,hc STRATA_SYCL_BMG_EXPERT_WINDOW=0)
+    test_fn_options(hc_off topk,verify,group STRATA_HC_UPMIX=0)
+    test_fn_options(hc_on topk,verify,group,hc STRATA_HC_UPMIX=1)
+    test_fn_options(hc_check topk,verify,group STRATA_HC_UPMIX=1 STRATA_HC_UPMIX_CHECK=1)
   endif()
   add_executable(bmg_expert_window_plan_test src/prefill/bmg_expert_window_plan_test.cpp)
   add_test(NAME bmg_expert_window_plan_test COMMAND bmg_expert_window_plan_test)
@@ -764,6 +770,14 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_test(NAME sampler_parity_one_block_argmax COMMAND ${CMAKE_COMMAND} -E env STRATA_ARGMAX_MULTI=0
            $<TARGET_FILE:sampler_parity> --selftest)
   target_link_libraries(gdn_parity PRIVATE strata_prefill)  # prefill recurrence variant tests
+  if(_fn_bmg_aot)
+    target_compile_definitions(gr_fused_parity PRIVATE STRATA_HAS_FN_HC_UPMIX=1)
+    add_executable(fn_hc_upmix_test src/prefill/fn_hc_upmix_test.cpp)
+    target_compile_definitions(fn_hc_upmix_test PRIVATE STRATA_HAS_FN_HC_UPMIX=1)
+    target_link_libraries(fn_hc_upmix_test PRIVATE strata_prefill)
+    add_test(NAME fn_hc_upmix_parity COMMAND fn_hc_upmix_test)
+    set_tests_properties(fn_hc_upmix_parity PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
   add_test(NAME prefill_gdn_parity COMMAND gdn_parity --selftest --prefill-only)
   if(_q4s_gdn_c16)
     if(_i8_esimd)

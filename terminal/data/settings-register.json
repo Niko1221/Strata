@@ -5240,6 +5240,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/sycl/src/prefill/fn_hc_read_panels.hpp",
+     "line": 18,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/sycl/src/prefill/gemm.dp.cpp",
      "line": 650,
      "backend": "sycl",
@@ -5496,7 +5502,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5221,
+     "line": 5244,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -5526,7 +5532,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 6600,
+     "line": 6623,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -8055,31 +8061,31 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2718,
+     "line": 2739,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 3953,
+     "line": 3974,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 3989,
+     "line": 4010,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 5532,
+     "line": 5553,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 5921,
+     "line": 5942,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -8091,79 +8097,85 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 153,
+     "line": 154,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1608,
+     "line": 1609,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3351,
+     "line": 3352,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 4205,
+     "line": 4206,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 4293,
+     "line": 4296,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5186,
+     "line": 4316,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5245,
+     "line": 5209,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 6331,
+     "line": 5268,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 6575,
+     "line": 6354,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 6608,
+     "line": 6598,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 7289,
+     "line": 6631,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 7677,
+     "line": 7312,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 7889,
+     "line": 7700,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 7912,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -9119,6 +9131,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/sycl/src/prefill/fn_hc_read_panels.hpp",
+     "line": 17,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/sycl/src/prefill/gemm.dp.cpp",
      "line": 898,
      "backend": "sycl",
@@ -9126,7 +9144,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 6594,
+     "line": 6617,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -22261,8 +22279,14 @@
      "fn": "set_rdna23_env"
     },
     {
+     "file": "engine/sycl/src/bmg_prefill_options.hpp",
+     "line": 17,
+     "backend": "sycl",
+     "fn": "env_tri"
+    },
+    {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 478,
+     "line": 479,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -22336,7 +22360,8 @@
     "docs/DETAILS.md:1832",
     "docs/DGX_SPARK_LINUX.md:115",
     "docs/DGX_SPARK_LINUX.md:141",
-    "docs/INTEL.md:49",
+    "docs/INTEL.md:56",
+    "docs/INTEL.md:729",
     "docs/QWEN4_35B.md:482",
     "docs/RADEON_780M.md:92",
     "docs/RADEON_780M.md:113",
@@ -22356,7 +22381,7 @@
    "last_date": "2026-12-21",
    "status": "default",
    "owner": "core",
-   "note": "[auto] on by default for some GPU architectures only (? src/core/arch_defaults.cpp:167=1; gfx1151 (Windows) src/core/arch_defaults.cpp:177=1; sm_121 src/core/nv_defaults.cpp:72=1); opt-in elsewhere; the variable overrides it",
+   "note": "[auto] on by default for some GPU architectures only (? src/core/arch_defaults.cpp:167=1; gfx1151 (Windows) src/core/arch_defaults.cpp:177=1; sm_121 src/core/nv_defaults.cpp:72=1); opt-in elsewhere; the variable overrides it. SYCL Flash-Next enables the BF16 prompt mix and the fused verifier for one to four rows by default on eligible BMG-only AOT builds. Set to 0 to disable both.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -22381,14 +22406,20 @@
      "fn": "getenv"
     },
     {
-     "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 4293,
+     "file": "engine/sycl/src/bmg_prefill_options.hpp",
+     "line": 18,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 4328,
+     "line": 4316,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 4351,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -95520,6 +95551,12 @@
     {
      "file": "engine/sycl/src/prefill/bmg_hc_upmix.cpp",
      "line": 29,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/prefill/fn_hc_read_panels.hpp",
+     "line": 17,
      "backend": "sycl",
      "fn": "getenv"
     },
