@@ -31,6 +31,27 @@ struct PeerDev {
 
     bool can_fit(std::size_t bytes) const noexcept { return ready() && (exp_used + bytes <= exp_bytes); }
 
+    /// Allocate MoE scratch buffers on the peer GPU (mirroring PR #11134 PeerDev::d scratch).
+    bool alloc_scratch(std::size_t x_q8_bytes, std::size_t ff_q8_bytes, int max_tok, int n_embd, int n_ff) {
+        if (id < 0) return false;
+        DeviceGuard guard(id);
+        auto palloc = [&](std::size_t bytes) -> void* {
+            void* p = nullptr;
+            if (bytes == 0 || cudaMalloc(&p, bytes) != cudaSuccess) {
+                cudaGetLastError();
+                return nullptr;
+            }
+            allocs.push_back(p);
+            return p;
+        };
+        d_x_q8  = palloc(x_q8_bytes);
+        d_gate  = static_cast<float*>(palloc(std::size_t(max_tok) * std::size_t(n_ff) * sizeof(float)));
+        d_up    = static_cast<float*>(palloc(std::size_t(max_tok) * std::size_t(n_ff) * sizeof(float)));
+        d_ff_q8 = palloc(ff_q8_bytes);
+        d_out   = static_cast<float*>(palloc(std::size_t(max_tok) * std::size_t(n_embd) * sizeof(float)));
+        return d_x_q8 && d_gate && d_up && d_ff_q8 && d_out;
+    }
+
     /// Copy one expert blob into the peer GPU arena and return its device pointer (or nullptr if full/failed).
     uint8_t* upload_expert(const void* host_src, std::size_t bytes) {
         if (!can_fit(bytes) || host_src == nullptr) return nullptr;
