@@ -21,6 +21,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from serve.fifo_lock import FifoLock  # noqa: E402
 from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
 from serve.server import (ANSWER_RESERVE_MIN, CTX_SLACK, ByteTokenizer, EngineDied, EngineNonFinite, GpuBusy, MockEngine,  # noqa: E402
                           PP_DONE_TAIL, Service,
@@ -6622,10 +6623,10 @@ class StatusHandover(unittest.TestCase):
             """A Lock whose release waits (briefly) until the thread it let in has started generating."""
 
             def __init__(self):
-                self.lock, self.armed = threading.Lock(), False
+                self.lock, self.armed = FifoLock(), False
 
-            def acquire(self, blocking=True, timeout=-1):
-                return self.lock.acquire(blocking, timeout)
+            def acquire(self, *args, **kwargs):
+                return self.lock.acquire(*args, **kwargs)
 
             def __enter__(self):
                 self.lock.acquire()
