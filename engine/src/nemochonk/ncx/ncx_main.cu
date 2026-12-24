@@ -3226,6 +3226,7 @@ bool Engine::ensure_kv_for(int tokens) {
 // from the coldest hot expert slots. Returns the per-chunk size C (Tmax when borrow is not possible / not useful).
 int Engine::pp_begin(int n_tokens, int tmax) {
     if (pp_on) return pp_T;
+    if (tmax > Tmax) tmax = Tmax;
     if (kv_elastic && pos + n_tokens <= max_ctx) {
         if (!ensure_kv_for(pos + n_tokens)) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + n_tokens); std::exit(5); }
     }
@@ -5429,6 +5430,7 @@ int main(int argc, char** argv) {
         ctx = ctx_need;
     }
     if (!e.load(model, ctx, tmax)) return 1;
+    tmax = e.Tmax;
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
     if (cmd == "serve") {
         // greedy requests are decoded speculatively (draft from the request's predicted output and the history) when at least 40% of the experts are in the VRAM pool (below that the CPU experts matter more and are kept); --spec 0|1 overrides.
