@@ -457,6 +457,21 @@ struct Engine {
         if (st3) (void)cudaStreamSynchronize(st3);
         if (st) (void)cudaStreamSynchronize(st);
         if (arch_ready) (void)cudaDeviceSynchronize();
+        if (kv_stream) {
+            cudaSetDevice(1);
+            cudaStreamSynchronize(kv_stream);
+            for (auto& l : L) if (l.mixer == 2) {
+                cudaFree(l.dsa.kc); cudaFree(l.dsa.vc); cudaFree(l.dsa.ikc);
+            }
+            cudaFree(kv_input); cudaFree(kv_output);
+            cudaFree(d_idx_scores); cudaFree(d_idx_topk_scratch); cudaFree(d_idx_topk);
+            cudaFree(d_split_o); cudaFree(d_split_ml);
+            cudaStreamDestroy(kv_stream);
+            cudaEventDestroy(kv_out);
+            cudaSetDevice(0);
+            cudaEventDestroy(kv_in);
+            cudaFreeHost(kv_host);
+        }
     }
     ncx::Pack pack;
     ncx::Pack* P = &pack;  // pack the up_* loaders read from (swapped to the DMTP5 pack while it loads)
@@ -464,6 +479,10 @@ struct Engine {
     ncx::KvArena kv_arena;      // elastic KV (auto on <=24.5 GiB or ctx > 131072 or NCX_ELASTIC_KV=1): mapped as the context grows, unmapped by reset()
     ncx::PoolArena pool_arena;  // VMM backing for tier.d_pool when kv_elastic is on: unmaps tail hot slots to feed long-ctx KV growth
     bool kv_elastic = false;
+    bool kv_gpu1 = false;
+    cudaStream_t kv_stream = nullptr;
+    cudaEvent_t kv_in = nullptr, kv_out = nullptr;
+    bf16 *kv_host = nullptr, *kv_input = nullptr, *kv_output = nullptr;
     bool pool_elastic = false;
     NcKvType kv_type = parse_kv_type();
     bool kv_pinned = (std::getenv("NCX_KV_TYPE") != nullptr && std::getenv("NCX_KV_TYPE")[0] != '\0');
@@ -1439,11 +1458,11 @@ struct Engine {
 #if defined(STRATA_USE_HIP)
         const bool elastic_plan = elastic_kv;
 #else
-        const bool elastic_plan = kv_elastic || want_elastic_kv_budget(budget, max_ctx);
+        const bool elastic_plan = !kv_gpu1 && (kv_elastic || want_elastic_kv_budget(budget, max_ctx));
 #endif
         p.elastic_kv = elastic_plan;
         p.kv_max = kv_full_bytes / GIB;
-        if (!elastic_plan) state += kv_full_bytes;  // elastic KV is mapped as the context grows (and trades tail hot pool slots if needed)
+        if (!elastic_plan && !kv_gpu1) state += kv_full_bytes;
         const double T = Tmax;
         double sc = 0;
         sc += T * R * H * 4 + T * 4;
@@ -1456,7 +1475,7 @@ struct Engine {
                               split * ATT_HEADS * ATT_HD * 4 + split * ATT_HEADS * 2 * 4;
         sc += std::max(gdp_sc, dsa_sc);              // GDP and DSA scratch aliased
         if (acfg.gdp_wy) sc += (double)nc_gdp_wy_workspace_bytes(wy_sub(), GDP_HEADS);
-        sc += (double)std::min(Tmax, idx_tile()) * max_ctx * 4 + (2052.0 + max_ctx) * 4;
+        if (!kv_gpu1) sc += (double)std::min(Tmax, idx_tile()) * max_ctx * 4 + (2052.0 + max_ctx) * 4;
         sc += T * NEXP * 4 + T * TOPK * 8 + T * LAT * 2 * 3 + T * LAT * 4 * 2 + T * TOPK * IDIM * 4 + T * TOPK * LAT * 4 + T * TOPK * (8192 + 32 * 4);
         sc += T * H * 2;                              // final_h
         sc += (double)(want_golden ? std::min(Tmax, 128) : 8) * VOCAB * 4;
@@ -1605,7 +1624,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         size_t fb_init = 0, tb_init = 0;
         ncx_mem_info(&fb_init, &tb_init);
         const double eff_budget_gib = vram_cap_gib > 0 ? std::min(vram_cap_gib, tb_init / 1073741824.0) : tb_init / 1073741824.0;
-        if (want_elastic_kv_budget(eff_budget_gib, ctx)) {
+        if (!kv_gpu1 && want_elastic_kv_budget(eff_budget_gib, ctx)) {
             kv_elastic = kv_arena.init(0, (size_t)ctx);
             std::fprintf(stderr, "[ncx] elastic KV %s (granule %.1f MiB, ctx=%d, kv=%s%s%s)\n",
                          kv_elastic ? "ON" : "unavailable: CUDA VMM not supported here, using a fixed allocation",
@@ -1703,7 +1722,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         }
         plan_total_gib = p.total;
         std::fprintf(stderr, "[ncx] PLAN: context %.2f + trunk %.2f + state %.2f (kv_max %.2f%s) + scratch %.2f + experts %.2f (%s%s) = %.2f GiB of budget %.2f GiB\n", p.ctx_gib, p.trunk,
-                     p.state, p.kv_max, p.elastic_kv ? " elastic" : "", p.scratch, p.experts, p.full ? "full" : "pool ", p.full ? "" : std::to_string(p.nslots).c_str(), p.total, p.budget);
+                     p.state, p.kv_max, kv_gpu1 ? " on GPU1" : p.elastic_kv ? " elastic" : "", p.scratch, p.experts, p.full ? "full" : "pool ", p.full ? "" : std::to_string(p.nslots).c_str(), p.total, p.budget);
     }
     CK(cudaStreamCreate(&st));
     CK(cudaStreamCreateWithFlags(&st2, cudaStreamNonBlocking));
@@ -1814,7 +1833,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                     d.vc = kv_arena.add(kv_rb);
                     d.ikc = (bf16*)kv_arena.add((size_t)IDX_HD * 2);
                     if (!d.kc || !d.vc || !d.ikc) { std::fprintf(stderr, "elastic KV: address reservation failed\n"); return false; }
-                } else {
+                } else if (!kv_gpu1) {
                     d.kc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
                     d.vc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
                     d.ikc = kv_alloc((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
@@ -1908,9 +1927,58 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         std::fprintf(stderr, "ncx: gdp halo alloc failed\n");
         std::abort();
     }
-    idx_scores_elems = (size_t)std::min(Tmax, idx_tile()) * (size_t)max_ctx;
+    size_t kv_gpu1_bytes = 0;
+    const size_t idx_scratch_n = (size_t)2052 + (size_t)max_ctx;
+    idx_scores_elems = (size_t)(kv_gpu1 ? idx_tile() : std::min(Tmax, idx_tile())) * (size_t)max_ctx;
+    if (kv_gpu1) {
+        const size_t kv_bytes = (size_t)max_ctx * nc_kv_row_bytes(ATT_HD, kv_type);
+        // GPU0 borrows prefill scratch from its expert pool; GPU1 needs fixed space for the largest chunk.
+        const size_t rows = std::max(Tmax, pp_max);
+        const size_t elems = rows * (ATT_HEADS * ATT_HD + 2 * ATT_HD + IDX_HD + IDX_HEADS * IDX_HD + IDX_HEADS);
+        split_slots_cap = std::max<size_t>(rows, 256);
+        CK(cudaEventCreateWithFlags(&kv_in, cudaEventDisableTiming));
+        CK(cudaSetDevice(1));
+        if (vram_cap1_gib > 0) {
+            size_t ndsa = 0;
+            for (const auto& l : L) if (l.mixer == 2) ++ndsa;
+            const size_t need = ndsa * (kv_bytes * 2 + (size_t)max_ctx * IDX_HD * sizeof(bf16))
+                + elems * sizeof(bf16) + rows * ATT_HEADS * ATT_HD * sizeof(bf16)
+                + rows * DSA_TOPK * sizeof(int32_t)
+                + split_slots_cap * ATT_HEADS * (ATT_HD + 2) * sizeof(float)
+                + idx_scores_elems * sizeof(float) + idx_scratch_n * sizeof(uint32_t);
+            size_t free_b = 0, total_b = 0;
+            CK(cudaMemGetInfo(&free_b, &total_b));
+            const size_t used = total_b - free_b;
+            const size_t cap = (size_t)std::min((double)total_b, vram_cap1_gib * 1073741824.0);
+            const size_t room = cap > used ? cap - used : 0;
+            if (need > room) {
+                std::fprintf(stderr, "[ncx] --vram-gib1 %.2f GiB leaves %.2f GiB on GPU1 (%.2f GiB in use); KV and scratch need %.2f GiB\n",
+                             vram_cap1_gib, room / 1073741824.0, used / 1073741824.0, need / 1073741824.0);
+                CK(cudaSetDevice(0));
+                CK(cudaEventDestroy(kv_in));
+                return false;
+            }
+        }
+        CK(cudaEventCreateWithFlags(&kv_out, cudaEventDisableTiming));
+        CK(cudaStreamCreateWithFlags(&kv_stream, cudaStreamNonBlocking));
+        for (auto& l : L) if (l.mixer == 2) {
+            l.dsa.kc = dalloc<uint8_t>(kv_bytes, &kv_gpu1_bytes);
+            l.dsa.vc = dalloc<uint8_t>(kv_bytes, &kv_gpu1_bytes);
+            l.dsa.ikc = dalloc<bf16>((size_t)max_ctx * IDX_HD, &kv_gpu1_bytes);
+        }
+        CK(cudaHostAlloc((void**)&kv_host, elems * sizeof(bf16), cudaHostAllocPortable));
+        kv_input = dalloc<bf16>(elems);
+        kv_output = dalloc<bf16>(rows * ATT_HEADS * ATT_HD);
+        d_idx_topk = dalloc<int32_t>(rows * DSA_TOPK);
+        d_split_o = dalloc<float>(split_slots_cap * ATT_HEADS * ATT_HD);
+        d_split_ml = dalloc<float>(split_slots_cap * ATT_HEADS * 2);
+    }
     d_idx_scores = dalloc<float>(idx_scores_elems);
-    d_idx_topk_scratch = dalloc<uint32_t>((size_t)2052 + (size_t)max_ctx);
+    d_idx_topk_scratch = dalloc<uint32_t>(idx_scratch_n);
+    if (kv_gpu1) {
+        std::fprintf(stderr, "[ncx] KV + DSA on GPU1: %zu MiB, ctx=%d, kv=%s\n", kv_gpu1_bytes >> 20, max_ctx, nc_kv_type_name(kv_type));
+        CK(cudaSetDevice(0));
+    }
     logit_rows = want_golden ? std::min(Tmax, 128) : 8;
     d_logits = dalloc<float>((size_t)logit_rows * VOCAB);
     d_xh = dalloc<float>((size_t)8 * 12288);
@@ -2041,10 +2109,12 @@ void Engine::alloc_row_scratch(size_t T) {
         d_idx_k = dalloc<bf16>(T * IDX_HD);
         d_idx_kn = dalloc<bf16>(T * IDX_HD);
         d_idx_w = dalloc<bf16>(T * IDX_HEADS);
-        d_idx_topk = dalloc<int32_t>(T * DSA_TOPK);
-        d_split_o = dalloc<float>(mqa_split_slots * ATT_HEADS * ATT_HD);
-        d_split_ml = dalloc<float>(mqa_split_slots * ATT_HEADS * 2);
-        if (dmode != 1) split_slots_cap = mqa_split_slots;
+        if (!kv_gpu1) {
+            d_idx_topk = dalloc<int32_t>(T * DSA_TOPK);
+            d_split_o = dalloc<float>(mqa_split_slots * ATT_HEADS * ATT_HD);
+            d_split_ml = dalloc<float>(mqa_split_slots * ATT_HEADS * 2);
+            if (dmode != 1) split_slots_cap = mqa_split_slots;
+        }
         arena_used = std::max(gdp_end, arena_used);
         mix_ffn_end = arena_used;
     } else {
@@ -2570,7 +2640,7 @@ void Engine::setup_experts() {
     for (int attempt = 0; attempt < 8; ++attempt) {
         const int neq = (int)std::min<size_t>(total_experts, pool_bytes / tier.slot_bytes);
         if (neq < MIN_POOL_SLOTS) { std::fprintf(stderr, "[ncx] VRAM budget too small for the expert pool (%d slots; minimum %d)\n", neq, MIN_POOL_SLOTS); std::exit(6); }
-        if (kv_elastic && pool_arena.init(0, pool_bytes)) {
+        if ((kv_elastic || kv_gpu1) && pool_arena.init(0, pool_bytes)) {
             pool_elastic = true;
             tier.d_pool = pool_arena.base();
             pool_bytes = pool_arena.mapped_bytes();
@@ -4541,14 +4611,46 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     bf16_linear(d_normed, d.wk, d_dsa_k, T, ATT_HD, H);
     bf16_linear(d_normed, d.wv, d_dsa_v, T, ATT_HD, H);
     bf16_linear(d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H);
-    nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, kv_type);
+    if (!kv_gpu1) nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, kv_type);
     nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
-    nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
-    const int32_t* sparse = nullptr;
-    if (p0 + T > DSA_TOPK) {
+    if (!kv_gpu1) nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
+    const bool indexed = p0 + T > DSA_TOPK;
+    if (indexed) {
         bf16_linear(d_normed, d.idx_wp, d_idx_w, T, IDX_HEADS, H);
         nc_layernorm_bf16(d_normed, d.qn_w, d.qn_b, d_idx_qin, T, H, DSA_EPS, st);
         bf16_linear(d_idx_qin, d.idx_wq_b, d_idx_q, T, IDX_HEADS * IDX_HD, H);
+    }
+    bf16 *q = d_dsa_q, *iq = d_idx_q, *iw = d_idx_w;
+    if (kv_gpu1) {
+        // Staging works without peer access. Only new rows cross the bus; the history and top-k stay on GPU1.
+        size_t offset = 0;
+        auto stage = [&](const bf16* data, size_t width) {
+            const size_t n = T * width;
+            CK(cudaMemcpyAsync(kv_host + offset, data, n * sizeof(bf16), cudaMemcpyDeviceToHost, st));
+            bf16* dst = kv_input + offset;
+            offset += n;
+            return dst;
+        };
+        q = stage(d_dsa_q, ATT_HEADS * ATT_HD);
+        const bf16* k = stage(d_dsa_k, ATT_HD);
+        const bf16* v = stage(d_dsa_v, ATT_HD);
+        const bf16* kn = stage(d_idx_kn, IDX_HD);
+        if (indexed) {
+            iq = stage(d_idx_q, IDX_HEADS * IDX_HD);
+            iw = stage(d_idx_w, IDX_HEADS);
+        }
+        CK(cudaEventRecord(kv_in, st));
+        CK(cudaSetDevice(1));
+        CK(cudaStreamWaitEvent(kv_stream, kv_in, 0));
+        CK(cudaMemcpyAsync(kv_input, kv_host, offset * sizeof(bf16), cudaMemcpyHostToDevice, kv_stream));
+        nc_kv_cache_append(k, v, d.kc, d.vc, p0, T, ATT_HD, kv_stream, kv_type);
+        nc_idx_k_cache_append(kn, d.ikc, p0, T, IDX_HD, kv_stream);
+    }
+    const auto stream = kv_gpu1 ? kv_stream : st;
+    bf16* out = kv_gpu1 ? kv_output : d_dsa_o;
+    const int smv = nc_device_sm_version(kv_gpu1 ? 1 : 0);
+    const int32_t* sparse = nullptr;
+    if (indexed) {
         static const bool topk_fast = !std::getenv("NCX_TOPK_FAST") || std::atoi(std::getenv("NCX_TOPK_FAST")) != 0;
         const bool det_topk = topk_fast || (p0 + T <= 8192);
         const int base_tile = idx_tile();
@@ -4559,37 +4661,46 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             if (dyn_tile > base_tile && dyn_tile >= 32) dyn_tile = std::max(base_tile, dyn_tile & ~31);
         }
         static const bool idx_fast = !std::getenv("NCX_IDX_FAST") || std::atoi(std::getenv("NCX_IDX_FAST")) != 0;
-        const int smv = nc_device_sm_version(0);
         for (int t0 = 0; t0 < T; t0 += dyn_tile) {
             const int tc = std::min(dyn_tile, T - t0);
             const bool did_fast_idx = det_topk && idx_fast &&
-                ncx::launch_dsa_indexer_scores_fast(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
-                                                    d.ikc, d_idx_scores, p0 + t0, tc, IDX_HEADS, IDX_HD, smv, st);
+                ncx::launch_dsa_indexer_scores_fast(iq + (size_t)t0 * IDX_HEADS * IDX_HD, iw + (size_t)t0 * IDX_HEADS,
+                                                    d.ikc, d_idx_scores, p0 + t0, tc, IDX_HEADS, IDX_HD, smv, stream);
             if (!did_fast_idx) {
-                nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc, d_idx_scores,
-                                    d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
+                nc_dsa_indexer_topk(iq + (size_t)t0 * IDX_HEADS * IDX_HD, iw + (size_t)t0 * IDX_HEADS, d.ikc, d_idx_scores,
+                                    d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, stream, d_idx_topk_scratch,
                                     smv >= 80, det_topk);
             }
             if (det_topk) {
-                if (topk_fast) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
-                else ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                if (topk_fast) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, stream);
+                else ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, stream);
             }
         }
-        if (!det_topk) ncx::launch_sort_topk_rows(d_idx_topk, T, DSA_TOPK, st);
+        if (!det_topk) ncx::launch_sort_topk_rows(d_idx_topk, T, DSA_TOPK, stream);
         sparse = d_idx_topk;
     }
-    pmark("dsa_idx");
+    if (!kv_gpu1) pmark("dsa_idx");
     if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
     static const bool mqa_wr = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
-    if (!(mqa_wr && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)d.kc, (const bf16*)d.vc, sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
+    if (!(mqa_wr && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(q, (const bf16*)d.kc, (const bf16*)d.vc, sparse, DSA_TOPK, out, p0, T, ATT_HEADS, smv, stream))) {
         const size_t need_split_slots = (T <= 8) ? (size_t)T * 32 : ((T <= 16 && p0 + T >= 512) ? (size_t)T * 4 : (size_t)T);
         if (!d_split_o || !d_split_ml || need_split_slots > split_slots_cap) {
             std::fprintf(stderr, "[ncx] FATAL: MQA fallback split scratch insufficient (T=%d, p0=%d, pp_on=%d, need=%zu, cap=%zu, ptrs=%p/%p)\n",
                          T, p0, pp_on ? 1 : 0, need_split_slots, split_slots_cap, (void*)d_split_o, (void*)d_split_ml);
             std::exit(2);
         }
-        nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
-                         kv_type, nc_device_sm_version(0) >= 80);
+        nc_mqa_attention(q, d.kc, d.vc, sparse, DSA_TOPK, out, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, stream, nullptr,
+                         kv_type, smv >= 80);
+    }
+    if (kv_gpu1) {
+        CK(cudaGetLastError());
+        // The input upload on this stream has consumed kv_host. The next layer waits for the return copy on st.
+        const size_t output_bytes = (size_t)T * ATT_HEADS * ATT_HD * sizeof(bf16);
+        CK(cudaMemcpyAsync(kv_host, out, output_bytes, cudaMemcpyDeviceToHost, kv_stream));
+        CK(cudaEventRecord(kv_out, kv_stream));
+        CK(cudaSetDevice(0));
+        CK(cudaStreamWaitEvent(st, kv_out, 0));
+        CK(cudaMemcpyAsync(d_dsa_o, kv_host, output_bytes, cudaMemcpyHostToDevice, st));
     }
     pmark("dsa_mqa");
     if (sub_cb) sub_cb("dsa_o", d_dsa_o, (size_t)T * ATT_HEADS * ATT_HD * 2);
@@ -5229,7 +5340,7 @@ int main(int argc, char** argv) {
     std::string model, ids_s, prompts, out, taps, teacher_dir, dmtp_path, vision_pack, vision_mode = "auto", image_path, ids_file, gpu_ids_arg;
     bool info_kv = false;
     bool vision_gpu = false;
-    bool kv_arg_set = false;
+    bool kv_arg_set = false, kv_gpu1_arg = false;
     NcKvType kv_arg = NcKvType::BF16;
     int gpus_arg = -1;
     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
@@ -5254,6 +5365,7 @@ int main(int argc, char** argv) {
                 info_kv = true;
             }
         }
+        else if (a == "--kv-gpu1") kv_gpu1_arg = true;
         else if (a == "--gpus") gpus_arg = std::atoi(nx().c_str());
         else if (a == "--gpu-ids") gpu_ids_arg = nx();
         else if (a == "--ids") ids_s = nx();
@@ -5295,6 +5407,31 @@ int main(int argc, char** argv) {
         else if (a == "--peer-staged") peer_staged_arg = true;
         else if (a == "--peer-share0") peer_share0_arg = std::atof(nx().c_str());
         else if (a == "--vram-gib1") vram_cap1 = std::atof(nx().c_str());
+    }
+    if (kv_gpu1_arg) {
+#if defined(STRATA_USE_HIP)
+        std::fprintf(stderr, "[ncx] --kv-gpu1 requires CUDA\n");
+        return 2;
+#else
+        if (cmd != "serve" || !kv_arg_set || kv_arg != NcKvType::Q8_0 || spec_arg != 0 || !dmtp_path.empty()) {
+            std::fprintf(stderr, "[ncx] --kv-gpu1 requires --serve --kv q8_0 --spec 0 without --dmtp5\n");
+            return 2;
+        }
+        if (peer_dev_arg != -1 || peer_pool_arg || peer_staged_arg || peer_share0_arg >= 0 ||
+            gpus_arg > 0 || !gpu_ids_arg.empty()) {
+            std::fprintf(stderr, "[ncx] --kv-gpu1 cannot share GPU1 with peer experts; select both cards via CUDA_VISIBLE_DEVICES only\n");
+            return 2;
+        }
+        if (conv_cache_mib_arg || !taps.empty()) {
+            std::fprintf(stderr, "[ncx] --kv-gpu1 does not support --conversation-cache-mib or --taps\n");
+            return 2;
+        }
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess || count < 2) {
+            std::fprintf(stderr, "[ncx] --kv-gpu1 requires two visible CUDA devices\n");
+            return 2;
+        }
+#endif
     }
     if (!gpu_ids_arg.empty() || gpus_arg > 0) {
         std::vector<int> req_ids = gpu_ids_arg.empty() ? std::vector<int>{} : parse_ids(gpu_ids_arg);
@@ -5367,6 +5504,7 @@ int main(int argc, char** argv) {
 #endif
     e.vram_cap_gib = vram_cap;
     e.peer_dev = (cmd == "plan" ? -1 : peer_dev_arg);
+    e.kv_gpu1 = kv_gpu1_arg;
     e.peer_staged = peer_staged_arg;
 #if !defined(STRATA_USE_HIP)
     e.peer_pool = e.peer_dev >= 0 && peer_pool_arg;
@@ -5439,7 +5577,7 @@ int main(int argc, char** argv) {
         g_serve_spec = spec_arg >= 0 ? spec_arg : (e.peer_pool ? (local_covered >= 0.40 ? 1 : 0) : ((covered >= 0.40 || (!e.cpool && e.acfg.spec_mtp)) ? 1 : 0));
         if (g_serve_spec) gdp_hist_setup(e);
         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered);
-        return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
+        return run_serve_ncx(e, e.kv_gpu1 ? e.Tmax : tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
                              conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg);
     }
     if (cmd == "image") {

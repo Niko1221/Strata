@@ -35,6 +35,20 @@ Additional platform and topology compatibility:
 - **Elastic CUDA VMM (`--elastic 1`) & Expert Profile (`--expert-profile`)**: dynamically borrows unused long-context KV VRAM for extra MoE expert slots via `cuMemCreate`/`cuMemMap`, and caches hot expert profiles across runs with 1:1 balanced placement across GPU 0 and Peer GPU 1.
 - **Cross-CPU cold-expert ISA**: baseline-ISA coordinator (`nc_cpu_mxfp4.cpp`) with 3-stage hybrid wait (`0%` idle CPU) and zero-SIGILL runtime CPUID dispatch to isolated `nc_cpu_mxfp4_avx2.cpp` (`AVX2+FMA+F16C`, zero static initializers), native **ARM64 NEON**, and portable scalar fallback.
 
+### Put the live KV cache on the second CUDA card (`ncx --serve`)
+
+For the Nano `.strata` pack, `--kv-gpu1` keeps the expert pool and projections on the first visible GPU. The second GPU holds the keys, values and indexer keys and runs index selection and attention. This leaves room for experts on the first GPU as the context grows. Transfers go through pinned host memory, so the cards can work without peer access. Short prompts can be slower.
+
+```sh
+CUDA_VISIBLE_DEVICES=0,1 ./ncx --serve --model "$PACK" --ctx 262144 --kv q8_0 --spec 0 --kv-gpu1
+```
+
+The flag is off by default. In a run config, expose both cards with `"gpu": [0, 1]`, set `"gpu_order": "as_given"` and add `"--kv-gpu1"` to the engine `args` alongside `"--kv", "q8_0", "--spec", "0"`. Omit the flag to keep the cache on GPU 0. The `--gpus 2` and `--gpu-ids` options select expert placement in `ncx`; leave them out here.
+
+GPU 1 allocates the full cache at startup (1,600 MiB at 262,144 tokens) plus working buffers. If you set `--vram-gib1`, both must fit within that budget after accounting for memory already in use. Look for `KV + DSA on GPU1` in the startup log.
+
+Live prefix reuse still works. This mode requires two visible CUDA devices, Q8_0 KV and speculative decoding off. It cannot be combined with peer experts, DMTP5, parked conversations (`--conversation-cache-mib`) or `--taps`.
+
 ---
 
 ## Architecture Coverage
