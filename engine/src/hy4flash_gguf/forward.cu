@@ -671,10 +671,12 @@ struct ExpertSlices {
     own::PeerDev peer;
     std::vector<int8_t> peer_resident;   // key -> 1 if admitted to CUDA1 peer arena
     std::vector<uint8_t*> peer_ptr;      // key -> CUDA1 device ptr for [gate|up|down]
+    std::vector<uint16_t> peer_hit_count; // key -> consecutive CUDA1 hits since last CUDA0 residency
     std::vector<uint8_t> peer_stage;     // reusable host staging buffer for peer upload
     std::size_t peer_used_bytes = 0;
     uint64_t peer_hits = 0;
     uint64_t peer_evals = 0;
+    uint64_t peer_promotions = 0;
     std::atomic<uint64_t> peer_compute_experts{0};
     std::size_t tier_capacity = 0;
     static constexpr int kMaxPools = 4;
@@ -1245,14 +1247,32 @@ struct ExpertSlices {
         // Strictly lookup-only in decode: zero synchronous memcpy/cudaMemcpy on the decode path.
         if (!peer.ready() || !a.cpu_input_host || !a.cpu_output_host || !a.cpu_output_device) return 0;
         if (peer_ptr.empty()) return 0;
+        static const int promote_hits = [] {
+            const char* v = std::getenv("STRATA_HY4_FLASH_PEER_PROMOTE_HITS");
+            return v ? std::atoi(v) : 4;
+        }();
+        if (peer_hit_count.size() < slot_of.size()) peer_hit_count.resize(slot_of.size(), 0);
         uint32_t pmask = 0;
         for (int j = 0; j < async_k; ++j) {
             if (on_cpu & (1u << j)) continue;
             const int id = ids[j];
             if (id < 0 || id >= n_expert) continue;
             const std::size_t pkey = (std::size_t)a.block * n_expert + id;
-            if (pkey >= slot_of.size() || slot_of[pkey] >= 0) continue; // CUDA0 hit takes priority
+            if (pkey >= slot_of.size()) continue;
+            if (slot_of[pkey] >= 0) {
+                peer_hit_count[pkey] = 0; // already on CUDA0
+                continue;
+            }
             if (pkey < peer_ptr.size() && peer_ptr[pkey] != nullptr) {
+                if (promote_hits > 0) {
+                    if (peer_hit_count[pkey] < 65535u) ++peer_hit_count[pkey];
+                    if (peer_hit_count[pkey] >= (uint16_t)promote_hits) {
+                        peer_hit_count[pkey] = 0;
+                        ++peer_promotions;
+                        // Allow normal CUDA0 promotion via missing/H2D instead of pinning on CUDA1.
+                        continue;
+                    }
+                }
                 pmask |= 1u << j;
             }
         }
@@ -5852,10 +5872,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         res->tier_hits = wk.slices.hits;
         res->tier_misses = wk.slices.misses;
         if (wk.slices.peer.ready() && wk.slices.peer_evals > 0) {
-            std::fprintf(stderr, "CUDA1 peer experts: %llu / %llu (executed=%llu, arena %.2f / %.2f GiB)\n",
+            std::fprintf(stderr, "CUDA1 peer experts: %llu / %llu (executed=%llu, promoted=%llu, arena %.2f / %.2f GiB)\n",
                          (unsigned long long) wk.slices.peer_hits,
                          (unsigned long long) wk.slices.peer_evals,
                          (unsigned long long) wk.slices.peer_compute_experts.load(),
+                         (unsigned long long) wk.slices.peer_promotions,
                          double(wk.slices.peer_used_bytes) / double(1ull << 30),
                          double(wk.slices.peer.exp_bytes) / double(1ull << 30));
         }
