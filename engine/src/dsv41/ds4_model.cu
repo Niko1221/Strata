@@ -13440,14 +13440,8 @@ struct Model::Impl {
     // - each stretch after the first one's skip (the one read runs every row from keep before its first point through
     // every layer, so that the states at the points are the ones those reads leave; the first stretch's skip is its own)
     int inner_cost(int n, const std::vector<int64_t>& rel) const {
-        const int yl = yoco_layer(), keep = yoco_keep(yl);
-        if (yl <= 0) return 0;
-        int cost = 0;
-        for (size_t j = 0; j < rel.size(); ++j) {
-            const int len = (int) ((j + 1 < rel.size() ? rel[j + 1] : n) - rel[j]), skip = len - keep;
-            if (skip >= kYocoMin) cost += skip;
-        }
-        return cost;
+        const int yl = yoco_layer();
+        return yl <= 0 ? 0 : yoco_inner_cost(n, rel, yoco_keep(yl), kYocoMin);
     }
     int yoco_layer() const {
         if (yoco_mode() == 0 || chunk <= 0 || g.nl < 2 || (int) g.ratios.size() < g.nl) return -1;
@@ -15576,7 +15570,7 @@ bool Model::marks_inside(int n, const std::vector<int64_t>& rel) const {
         if (v == nullptr) v = std::getenv("DS4_MARKS_INSIDE");
         return v == nullptr || std::atoi(v) != 0;
     }();
-    return on && p.inner_cost(n, rel) <= p.chunk;
+    return on && marks_inside_cost_ok(p.inner_cost(n, rel), p.chunk);
 }
 int Model::feed_unit() const { return p_->chunk > 0 ? std::max(p_->chunk, (int) p_->o.max_context) : kWin; }
 void Model::set_progress(std::function<void(int64_t)> f) { p_->progress = std::move(f); }

@@ -420,6 +420,17 @@ if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_mv_arch_test.cpp")
   add_test(NAME ds4_mv_arch_test COMMAND ds4_mv_arch_test)
 endif()
 
+# Host marks_inside() YOCO sacrifice cap regression test (zero GPU required).
+if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_marks_test.cpp")
+  add_executable(ds4_marks_test "${_dsv41_tests_dir}/ds4_marks_test.cpp")
+  target_include_directories(ds4_marks_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  if(MSVC)
+    target_compile_options(ds4_marks_test PRIVATE /utf-8)
+  endif()
+  set_target_properties(ds4_marks_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME ds4_marks_test COMMAND ds4_marks_test)
+endif()
+
 # Cleanroom multi-vendor backends (Apple Metal + AMD HIP 4-arch + Intel SYCL Xe2).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dsv41_multivendor.cmake")
   include("${CMAKE_CURRENT_SOURCE_DIR}/dsv41_multivendor.cmake")

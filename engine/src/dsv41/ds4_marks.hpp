@@ -136,4 +136,23 @@ inline int mark_victim(const std::vector<MarkUse>& v) {
     return -1;
 }
 
+// Upper-half YOCO rows sacrificed when folding restore points at relative positions `rel` into a single run of `n`
+// tokens (matches Model::Impl::inner_cost).
+inline int yoco_inner_cost(int n, const std::vector<int64_t>& rel, int yoco_keep, int yoco_min = 1024) {
+    if (yoco_keep <= 0) return 0;
+    int cost = 0;
+    for (size_t j = 0; j < rel.size(); ++j) {
+        const int64_t skip = (j + 1 < rel.size() ? rel[j + 1] : (int64_t) n) - rel[j] - yoco_keep;
+        if (skip >= yoco_min) cost += (int) skip;
+    }
+    return cost;
+}
+
+// Maximum YOCO rows `marks_inside()` may sacrifice to avoid a feed() split: capped at 4096 so large-VRAM GPUs that
+// auto-grow `chunk` to 16384-32768 never disable YOCO across an entire 22K-35K cold prompt by folding `shared=`.
+constexpr int kMarksInsideMaxYocoCost = 4096;
+inline bool marks_inside_cost_ok(int inner_cost, int chunk) {
+    return chunk > 0 && inner_cost >= 0 && inner_cost <= std::min(chunk, kMarksInsideMaxYocoCost);
+}
+
 }  // namespace strata::ds4
