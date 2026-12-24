@@ -200,7 +200,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_HIP_ADAPT_KERNEL_COPY` | on / off | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-07-rdna2-qsa-select-simt/README.md) |
 | `STRATA_HIP_DYNAMIC_QUEUES` | on / off | NVIDIA and AMD | [README.md](bench-results/2026-12-16-rdna23-rx-6900-xt/README.md) |
 | `STRATA_HIP_EXP8_EXPDEC_DOWN` | on / off | NVIDIA and AMD | [EXPERTDEC.md](EXPERTDEC.md) |
-| `STRATA_HIP_EXP_STRIDED8` | number | NVIDIA and AMD | [EXPERTDEC.md](EXPERTDEC.md) |
+| `STRATA_HIP_EXP_STRIDED8` | on / off | NVIDIA and AMD | [EXPERTDEC.md](EXPERTDEC.md) |
 | `STRATA_HIP_GRAPH_1STREAM` | on / off | AMD | - |
 | `STRATA_HIP_KV_FP8_SMALL` | on / off | AMD | [INKLING_KV.md](INKLING_KV.md) |
 | `STRATA_HIP_MMVQ_IL` | number | NVIDIA and AMD | - |

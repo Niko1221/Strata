@@ -8701,32 +8701,34 @@ int sm75_down_em(int em0, int64_t) { return em0; }
 #endif
 
 #if STRATA_EXP_LAYOUTS && defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-// STRATA_HIP_EXP_STRIDED8 (opt-in, HIP): a strided call (grid_groups 1 .. cap_groups - 1, decode's PCIe call) runs as a full
-// call over cap_groups, so it takes the card's layout (mode 8 under STRATA_RDNA23) instead of being held to mode 0 / EXPDEC.
-// The empty group rows launch and leave at once.  =1: every layer.  =2: only a layer whose gate/up or down EXPDEC does not take
-// (with EXPDEC off: every layer), which keeps the bits (EXPDEC down is not bitwise equal to the plain down; EXPDEC gate/up is).
-// RX 6700 (gfx1031), Qwen4-35B-A3B GSQ-RCO IQ3_XXS, native_expert_bench, cap 8 x T, T 1-4: median -6 % per call, -26 % on the
-// layers EXPDEC does not cover (IQ1_M gate/up, IQ2_XXS / IQ2_XS down), -3 % on the rest.  native_expert_set_mode still wins.
-// With it on, mode 8's IQ gate/up at n_embd 2048 also copies its activations and codebooks 16 bytes at a time (COPY16 of
-// native_gu_fused_kernel; the same bits, 1-4 % less time in that kernel).
-int hip_exp_strided8_mode() {
-    static const int m = [] {
+// STRATA_HIP_EXP_STRIDED8=1 (opt-in, HIP): a strided call (grid_groups 1 .. cap_groups - 1, decode's PCIe call) runs as a full call
+// over cap_groups, so it takes the card's layout (mode 8 under STRATA_RDNA23) instead of being held to mode 0 / EXPDEC.  The empty
+// group rows launch and leave at once.  A converted call keeps the down the strided call takes by default: EXPDEC's where EXPDEC
+// covers the down format (STRATA_EXPDEC=1 STRATA_EXPDEC_DOWN=1), else mode 8's own (bitwise the plain down); mode 8's gate/up is
+// bitwise the plain gate/up.  So the output is the default's, bit for bit, over a whole run.  RX 6700 (gfx1031), Qwen4-35B-A3B
+// GSQ-RCO IQ3_XXS: native_expert_bench, decode-shaped calls (cap 8 x T, T 1-4): -12 % per call; engine, one-token rounds, share 0:
+// decode 47.52 -> 48.12 tok/s, the default output in 8 of 8 runs.  native_expert_set_mode still wins.  With it on, mode 8's IQ
+// gate/up at n_embd 2048 also copies its activations and codebooks 16 bytes at a time (COPY16 of native_gu_fused_kernel; the same
+// bits, 1-4 % less time in that kernel).
+bool hip_exp_strided8_on() {
+    static const bool on = [] {
         const char* v = std::getenv("STRATA_HIP_EXP_STRIDED8");
-        const int n = v != nullptr && v[0] != '\0' ? std::atoi(v) : 0;
-        if (n == 1 || n == 2) std::fprintf(stderr, "strata: STRATA_HIP_EXP_STRIDED8=%d: strided expert calls run as full calls (%s)\n", n,
-                                           n == 1 ? "every layer" : "only layers EXPDEC does not cover");
-        return n == 1 || n == 2 ? n : 0;
+        const bool b = v != nullptr && v[0] == '1' && v[1] == '\0';
+        if (b) std::fprintf(stderr, "strata: STRATA_HIP_EXP_STRIDED8=1: strided expert calls run as full calls (the default down, the same bits)\n");
+        return b;
     }();
-    return m;
+    return on;
 }
-// STRATA_HIP_EXP8_EXPDEC_DOWN=1 (opt-in, HIP, with STRATA_EXPDEC=1 STRATA_EXPDEC_DOWN=1): where the down step would take the mode 7 / 8
-// LDS kernel, a down format EXPDEC covers takes EXPDEC's down instead (it reads the same q8_1 rows the gate/up step wrote).  So mode 8's
-// gate/up and EXPDEC's down in one call.  RX 6700, native_expert_bench, full calls: EXPDEC down 15-29 % faster than mode 8's.
+// STRATA_HIP_EXP8_EXPDEC_DOWN=1 (opt-in, HIP, with STRATA_EXPDEC=1 STRATA_EXPDEC_DOWN=1): EXPDEC's down also on the genuine full calls
+// (verify windows, the prompt), where the down step would take the mode 7 / 8 LDS kernel and EXPDEC covers the down format.  NOT the
+// default bits: on a full call EXPDEC's down sums in another order than mode 8's (RX 6700, native_expert_bench, full calls: EXPDEC down
+// 15-29 % faster; an engine run leaves the default output, from token 82 in 512 with STRATA_HIP_EXP_STRIDED8=1).
 bool hip_exp8_expdec_down_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HIP_EXP8_EXPDEC_DOWN");
         const bool b = v != nullptr && v[0] == '1' && v[1] == '\0';
-        if (b) std::fprintf(stderr, "strata: STRATA_HIP_EXP8_EXPDEC_DOWN=1: mode 7 / 8 calls take EXPDEC's down where it covers the format\n");
+        if (b) std::fprintf(stderr, "strata: STRATA_HIP_EXP8_EXPDEC_DOWN=1: every mode 7 / 8 call takes EXPDEC's down where it covers the format "
+                                    "(full calls: other bits)\n");
         return b;
     }();
     return on;
@@ -9541,11 +9543,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            int64_t grid_groups) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
 #if STRATA_EXP_LAYOUTS && defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    // STRATA_HIP_EXP_STRIDED8 (see hip_exp_strided8_mode): a strided call runs as a full call
-    if (grid_groups > 0 && grid_groups < cap_groups && g_exp_mode < 0) {
-        const int s8 = hip_exp_strided8_mode();
-        if (s8 == 1 || (s8 == 2 && !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L) && expdec_down_ok(L)))) grid_groups = 0;
+    // STRATA_HIP_EXP_STRIDED8=1 (see hip_exp_strided8_on): a strided call runs as a full call
+    bool s8_converted = false;   // a strided call that STRATA_HIP_EXP_STRIDED8 runs as a full call (keeps the default down)
+    if (grid_groups > 0 && grid_groups < cap_groups && g_exp_mode < 0 && hip_exp_strided8_on()) {
+        grid_groups = 0;
+        s8_converted = true;
     }
+#else
+    constexpr bool s8_converted = false;
 #endif
     strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
@@ -9897,7 +9902,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         }
         } else if (strata::core::rdna23_active() || strata::core::r9700_q4_active()) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-        const bool copy16 = hip_exp_strided8_mode() != 0 && L.n_embd == 2048;   // measured at Qwen4's width only
+        const bool copy16 = hip_exp_strided8_on() && L.n_embd == 2048;   // measured at Qwen4's width only
 #define STRATA_GU_RDNA_IQ(T) \
     if (copy16) native_gu_fused_kernel<T, 256, false, false, true, LDS_NT, 99999, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); \
     else native_gu_fused_kernel<T, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq)
@@ -10118,7 +10123,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                               L.d_type == 42 || L.d_type == 40 || (L.d_type == 20 && !gfx1151_exp8(dev_d)));
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     // STRATA_HIP_EXP8_EXPDEC_DOWN=1: a covered down format leaves the LDS kernel to EXPDEC's down (below: em0d >= 5 -> kExpFallback 0)
-    const bool exp8_expdec_dn = (em0d == 7 || em0d == 8) && hip_exp8_expdec_down_on() && expdec_mode() && !g_old_kernels && expdec_down_ok(L);
+    // a call STRATA_HIP_EXP_STRIDED8 converted keeps EXPDEC's down (its default as a strided call); STRATA_HIP_EXP8_EXPDEC_DOWN=1 gives it
+    // to every mode 7 / 8 call (other bits on genuine full calls)
+    const bool exp8_expdec_dn = (em0d == 7 || em0d == 8) && (s8_converted || hip_exp8_expdec_down_on()) && expdec_mode() && !g_old_kernels &&
+                                expdec_down_ok(L);
 #else
     const bool exp8_expdec_dn = false;
 #endif
