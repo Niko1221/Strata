@@ -66,7 +66,7 @@ def advance(now):
     for rid in sorted(list(active)):
         a = active[rid]
         if a["hold_until"] > now:
-            if a["stop"]:
+            if a["stop"] and not a["drop_stop"]:
                 if a["slow_stop_until"] is not None and now < a["slow_stop_until"]:
                     continue
                 print(f"DONE {rid} {a['produced']} {len(a['ids'])} 1.0 {now - a['t0']:.1f} cancel 0 0 0 0 0", flush=True)
@@ -80,7 +80,7 @@ def advance(now):
             continue
         if now - a["t0"] < STEP:
             continue
-        if a["stop"]:
+        if a["stop"] and not a["drop_stop"]:
             if a["slow_stop_until"] is not None and now < a["slow_stop_until"]:
                 continue
             print(f"DONE {rid} {a['produced']} {len(a['ids'])} 1.0 {now - a['t0']:.1f} cancel 0 0 0 0 0", flush=True)
@@ -153,15 +153,29 @@ while True:
         now0 = time.monotonic()
         if b"HANGALL" in raw_b:
             hang_until = now0 + 3.0
-        hold_until = now0 + 0.90 if b"PREFILLSLOW" in raw_b else (now0 + 0.80 if b"WAITSILENT" in raw_b else (now0 + 2.0 if b"SLOWSTOP" in raw_b else 0.0))
-        pp_every = 0.06 if b"PREFILLSLOW" in raw_b else None
-        slow_stop_delay = 0.60 if b"SLOWSTOP" in raw_b else None
+        if b"PREFILLLONG" in raw_b:
+            hold_until = now0 + 1.50
+            pp_every = 0.04
+        elif b"PREFILLSLOW" in raw_b:
+            hold_until = now0 + 0.90
+            pp_every = 0.06
+        elif b"WAITSILENT" in raw_b:
+            hold_until = now0 + 0.80
+            pp_every = None
+        elif b"SLOWSTOP" in raw_b or b"DROPSTOP" in raw_b:
+            hold_until = now0 + 2.0
+            pp_every = None
+        else:
+            hold_until = 0.0
+            pp_every = None
+        slow_stop_delay = 0.35 if b"SLOWSTOP" in raw_b else None
+        drop_stop = b"DROPSTOP" in raw_b
         if b"HANGALL" not in raw_b:
             print(f"PP {rid} 0 {len(ids)} 0.0 0.0 0", flush=True)
         active[rid] = {"ids": ids, "max_new": max_new, "toks": reply_for(ids), "produced": 0,
                        "stop": False, "t0": now0, "hold_until": hold_until, "pp_every": pp_every,
                        "next_pp": now0 + pp_every if pp_every is not None else 0.0, "pp_done": 0,
-                       "slow_stop_delay": slow_stop_delay, "slow_stop_until": None}
+                       "slow_stop_delay": slow_stop_delay, "slow_stop_until": None, "drop_stop": drop_stop}
         note(f"ACTIVE {len(active)}")
         continue
 if log:
@@ -362,6 +376,42 @@ class Dsv41ParallelService(unittest.TestCase):
         self.assertEqual(out["a"]["choices"][0]["message"]["content"], "alpha, done.")
         log = self.log.read_text().splitlines()
         self.assertIn("DONE 2 cancel", log)
+
+    def test_stopped_waiter_with_lost_done_times_out_despite_sibling_output(self):
+        self.start(2)
+        self.engine.silence_s = 10.0
+        self.engine.DRAIN_TIMEOUT_S = 0.25
+        errors = []
+
+        def run_first():
+            try:
+                self.chat("ONE PREFILLLONG")
+            except Exception as e:  # noqa: BLE001
+                errors.append(repr(e))
+                if hasattr(e, "close"):
+                    e.close()
+
+        t1 = threading.Thread(target=run_first)
+        t1.start()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if self.log.exists() and "ACTIVE 1" in self.log.read_text():
+                break
+            time.sleep(0.02)
+        gen2 = self.engine.generate_dsv41_multi(list(b"TWO DROPSTOP"), 16, {"reasoning_effort": "none"},
+                                                threading.Event())
+        self.assertIsNone(next(gen2))
+        t0 = time.monotonic()
+        gen2.close()
+        elapsed = time.monotonic() - t0
+        t1.join(5)
+        self.assertFalse(t1.is_alive())
+        self.assertLessEqual(elapsed, 3.0 * self.engine.DRAIN_TIMEOUT_S, f"drain hung: {elapsed:.3f}s")
+        self.assertGreaterEqual(elapsed, self.engine.DRAIN_TIMEOUT_S)
+        self.assertTrue(self.engine.ended)
+        self.assertFalse(self.engine.alive())
+        self.assertFalse(any(self.engine.slot_busy), self.engine.slot_busy)
+        self.assertTrue(errors, "sibling should wake with error when engine ends on drain timeout")
 
 
 if __name__ == "__main__":

@@ -3460,13 +3460,16 @@ class StrataEngine:
                         except (EngineDied, EngineClosing):
                             pass
                     if q is not None:
-                        wait_s = self.DRAIN_TIMEOUT_S
+                        wait_s = max(0.0, float(self.DRAIN_TIMEOUT_S))
                         drain_heard = time.monotonic()
+                        # Bound the cancelled RID's drain even while sibling output keeps _last_output_at advancing.
+                        drain_deadline = drain_heard + 2.0 * wait_s
                         confirmed = False
                         while self.gen == born:
+                            now = time.monotonic()
                             if self._last_output_at > drain_heard:
                                 drain_heard = self._last_output_at
-                            left = wait_s - (time.monotonic() - drain_heard)
+                            left = min(wait_s - (now - drain_heard), drain_deadline - now)
                             if left <= 0:
                                 break
                             try:
