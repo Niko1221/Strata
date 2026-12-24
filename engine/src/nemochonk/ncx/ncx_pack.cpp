@@ -775,6 +775,31 @@ bool Pack::open_gguf(std::string& err) {
             }
         }
     }
+    if (!experts.empty()) {
+        std::string ppath;
+        if (const char* env_p = std::getenv("NCX_PRIOR_FILE"); env_p && env_p[0]) ppath = env_p;
+        else if (!path.empty()) ppath = path + ".prior.f32";
+        if (!ppath.empty()) {
+            if (FILE* pf = std::fopen(ppath.c_str(), "rb")) {
+                std::vector<float> pr(experts.size());
+                if (std::fread(pr.data(), sizeof(float), pr.size(), pf) == pr.size()) {
+                    bool ok = true;
+                    double sum = 0.0;
+                    for (float v : pr) {
+                        if (!std::isfinite(v) || v < 0.0f) { ok = false; break; }
+                        sum += v;
+                    }
+                    if (ok && sum > 0.0) {
+                        for (size_t i = 0; i < experts.size(); ++i) experts[i].p_hit = pr[i];
+                        std::fprintf(stderr, "[ncx] GGUF routing prior loaded: %s (%zu experts)\n", ppath.c_str(), experts.size());
+                    } else {
+                        std::fprintf(stderr, "[ncx] GGUF routing prior ignored (invalid values): %s\n", ppath.c_str());
+                    }
+                }
+                std::fclose(pf);
+            }
+        }
+    }
     std::fprintf(stderr, "[ncx] GGUF opened: %d blocks (%zu MoE x %d experts = %.2f GiB packed experts)\n",
                  n_blocks, moe_ids.size(), n_experts, sec_len[4] / 1073741824.0);
     return true;
