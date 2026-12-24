@@ -538,9 +538,9 @@ class LegacyFallbackAndGuardrailsTests(unittest.TestCase):
             with mock.patch.dict(hy4_family.FILES, {fake_name: (8, "0" * 64)}):
                 self.assertIn(fake_name, hy4_family.local_files(folder))
 
-    def test_nemochonk_gsqrco_remains_hidden(self):
+    def test_nemochonk_gsqrco_preserved_from_base(self):
         nemo_src = json.loads((HERE / "data" / "nemochonk-sources.json").read_text(encoding="utf-8"))
-        self.assertIs(nemo_src.get("gsqrco_released"), False)
+        self.assertIs(nemo_src.get("gsqrco_released"), True)
 
 
 class Report4BugsRegressionTests(unittest.TestCase):

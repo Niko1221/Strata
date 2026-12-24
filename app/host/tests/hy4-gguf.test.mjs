@@ -200,5 +200,5 @@ test('delta check: Hy4.1 effort clamping strictly emits high or no_think and qua
   assert.deepEqual([...HY4_CONTEXTS], [4096, 8192, 32768, 65536, 131072, 262144, 524288, 1048576]);
   const settingsSrc = src('src/components/NativeSettings.tsx');
   assert.match(settingsSrc, /isHy4Gguf && f\.id === 'parallel' \? HY4_PARALLEL_CHOICES/);
-  assert.match(settingsSrc, /parallelDefault=\{isHy4Gguf \? 1/);
+  assert.match(settingsSrc, /String\(value \?\? parallelDefault \?\? 1\)/);
 });
