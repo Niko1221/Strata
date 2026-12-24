@@ -449,8 +449,8 @@ if (!native_bf16_projections) f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
 project_bf16(x, b.x_bf16, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert, true, stream);
 // ---- routing: softmax over ALL experts, stable descending argsort with ties by index, gather, renormalise
 // the native fused router is canonical-512x10 only; anything else takes the generic top-k kernel
-if (native_router_enabled() && g.n_expert == 512 && k == 10) {
-    try { native_router_top10(b.logits, b.ids, b.weights, stream); }
+if (native_router_enabled() && native_router_topk_supported((int) g.n_expert, (int) k)) {
+    try { native_router_topk(b.logits, b.ids, b.weights, (int) g.n_expert, (int) k, 1, stream); }
     catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
 }
 #ifdef STRATA_Q4_OPT   // qwen4-opt: the q4_lite 256 x 8 router takes the native kernel too
@@ -2515,8 +2515,17 @@ st_begin(layer, 5, stream);
             gr_write(bb.R, bb.block_out, bb.inject, gs, bb.R, stream);
             if (steer) strata::kernels::cvec_apply(bb.R, layer, 1, g.hc * g.n_embd, nullptr, 0, nullptr, 0, false, stream);
         } else if (layer == g.n_layers - 1) {
-            gr_write(bb.R, bb.block_out, bb.inject2, gs, bb.R, stream);   // materialise R for the head
-            if (steer) strata::kernels::cvec_apply(bb.R, layer, 1, g.hc * g.n_embd, nullptr, 0, nullptr, 0, false, stream);
+            static const bool cvec_vec4_fuse = [] {
+                const char* v = std::getenv("STRATA_CVEC_VEC4");
+                return v != nullptr && v[0] == '1' && v[1] == '\0';
+            }();
+            if (cvec_vec4_fuse && steer) {
+                strata::kernels::cvec_apply(bb.R, layer, 1, g.hc * g.n_embd, bb.block_out, g.n_embd, bb.inject2, g.hc,
+                                            true, stream);
+            } else {
+                gr_write(bb.R, bb.block_out, bb.inject2, gs, bb.R, stream);   // materialise R for the head
+                if (steer) strata::kernels::cvec_apply(bb.R, layer, 1, g.hc * g.n_embd, nullptr, 0, nullptr, 0, false, stream);
+            }
         } else if (steer) {
             // the write the next layer's fused read would have folded, then the vector
             strata::kernels::cvec_apply(bb.R, layer, 1, g.hc * g.n_embd, bb.block_out, g.n_embd, bb.inject2, g.hc,

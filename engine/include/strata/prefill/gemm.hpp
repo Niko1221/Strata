@@ -72,6 +72,11 @@ public:
     /// the card's shared memory runs through llama.cpp's int8 MMQ instead (opt-in: STRATA_DENSE_MMQ=1).
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                 int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0, const uint16_t* X_bf16 = nullptr);
+
+    /// Direct sm_61 Q8_0 DP4A GEMM for Hyper-Connection Down/Up (STRATA_HC_PREFILL_Q8_MMQ=1): reads BF16 (or FP16
+    /// when x_f16=true) activations X[T, K] and Q8_0 weight blocks W_q8[N, K] without BF16/FP32 expansion.
+    bool hc_q8_mmq(const uint16_t* X, const void* W_q8, float* Y, int64_t T, int64_t N, int64_t K,
+                   int64_t ldy = 0, bool x_f16 = false);
     bool bf16_cat2(const uint16_t* X, const uint16_t* W1, const uint16_t* W2, float* Y,
                    int64_t T, int64_t N1, int64_t N2, int64_t K);
     bool native_bf16_cat2(const uint16_t* X_bf16, int t1, const void* W1, int t2, const void* W2, float* Y,

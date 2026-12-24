@@ -4727,7 +4727,10 @@ bool FileExpertSource::pin_cache_complement(
                 // STRATA_NUMA_SPLIT: a 2 MiB huge page would put several slices on its toucher's node, so the arena
                 // takes 4 KiB pages (one call, no VMA split)
                 if (arena != nullptr && numa.place) {
-                    if (madvise(arena, (size_t) ((bytes + page - 1) / page * page), MADV_NOHUGEPAGE) != 0)
+                    const char* hp_env = std::getenv("STRATA_ARENA_HUGEPAGE");   // opt-in: huge pages for the arena
+                    const bool want_hp = hp_env != nullptr && hp_env[0] == '1' && hp_env[1] == '\0';
+                    if (madvise(arena, (size_t) ((bytes + page - 1) / page * page),
+                                want_hp ? MADV_HUGEPAGE : MADV_NOHUGEPAGE) != 0)
                         std::fprintf(stderr, "FileExpertSource: WARNING: madvise(MADV_NOHUGEPAGE) on the complement "
                                              "failed (errno %d)\n", errno);
                 }

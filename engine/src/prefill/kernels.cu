@@ -1853,6 +1853,79 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_kernel(float* __res
 #pragma unroll
     for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];
 }
+// W4-B (STRATA_GDN_PIPE=1, opt-in): Double-buffered sk[2][S], sq[2][S] and separate red_kv/red_o cut
+// per-token barriers from 5 to 2 (-60% sync overhead) while keeping bit-exact recurrence arithmetic/order
+// and hoisting rsqrtf((float) S). sm_61 uses __launch_bounds__(128, 4) (4 CTAs/SM, 0 spills).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+#define STRATA_GDN_PIPE2_BOUNDS __launch_bounds__(CB * RG, 4)
+#else
+#define STRATA_GDN_PIPE2_BOUNDS __launch_bounds__(CB * RG)
+#endif
+__global__ void STRATA_GDN_PIPE2_BOUNDS gdn_rec_cols_pipe2_sm61_kernel(float* __restrict__ state,
+                                                                       const float* __restrict__ h,
+                                                                       const float* __restrict__ gate,
+                                                                       const float* __restrict__ beta,
+                                                                       float* __restrict__ oc_out, int64_t T) {
+    constexpr int NT = CB * RG, LPT = S / NT;
+    __shared__ float sk[2][S], sq[2][S], red_kv[RG][CB], red_o[RG][CB];
+    const int head = blockIdx.x / NCB, cb = blockIdx.x % NCB;
+    const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
+    const int qh = head % HK;
+    const float inv_sqrt_s = rsqrtf((float) S);
+    float s[RPG];
+    float* base = state + ((size_t) (rg * RPG) * HV + head) * S + col;
+    const size_t rs = (size_t) HV * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * rs];
+    if (T <= 0) return;
+
+    float nq[LPT], nk[LPT], nv = 0.0f, ng = 0.0f, nb = 0.0f;
+    auto fetch = [&](int64_t t) {
+        const float* ht = h + t * C;
+#pragma unroll
+        for (int u = 0; u < LPT; ++u) {
+            nq[u] = __ldg(ht + qh * S + tid + u * NT);
+            nk[u] = __ldg(ht + HK * S + qh * S + tid + u * NT);
+        }
+        nv = __ldg(ht + 2 * HK * S + head * S + col);
+        ng = __ldg(gate + t * HV + head);
+        nb = __ldg(beta + t * HV + head);
+    };
+    fetch(0);
+#pragma unroll
+    for (int u = 0; u < LPT; ++u) { sq[0][tid + u * NT] = nq[u]; sk[0][tid + u * NT] = nk[u]; }
+    __syncthreads();
+
+    for (int64_t t = 0; t < T; ++t) {
+        const int b = (int) (t & 1), nb_buf = b ^ 1;
+        const float cv = nv, cg = ng, cbt = nb;
+        if (t + 1 < T) fetch(t + 1);
+        const float g = __expf(cg);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[b][rg * RPG + r], kv);
+        red_kv[rg][c] = kv;
+        __syncthreads();
+        if (t + 1 < T) {
+#pragma unroll
+            for (int u = 0; u < LPT; ++u) { sq[nb_buf][tid + u * NT] = nq[u]; sk[nb_buf][tid + u * NT] = nk[u]; }
+        }
+        const float kv_col = red_kv[0][c] + red_kv[1][c] + red_kv[2][c] + red_kv[3][c];
+        const float delta = (cv - g * kv_col) * cbt;
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[b][rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[b][rg * RPG + r], o);
+        }
+        red_o[rg][c] = o;
+        __syncthreads();
+        if (rg == 0) oc_out[t * HV * S + head * S + col] = (red_o[0][c] + red_o[1][c] + red_o[2][c] + red_o[3][c]) * inv_sqrt_s;
+    }
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];
+}
+#undef STRATA_GDN_PIPE2_BOUNDS
 // v100/gdn-chunk: gdn_rec_cols_pipe_kernel with the two 32-deep FMA chains (k^T W and q^T W) split into 4
 // accumulators each.  The chain is the recurrence's per-token floor (a 32-step dependent FFMA chain is ~128
 // cycles before the barriers); the split keeps the load pattern, the barriers and the (S, h_v, S) state
@@ -4228,6 +4301,29 @@ __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __res
     const float gate = qf[CompiledQsaQueryRows::query_offset(i) + CompiledQsaQueryRows::head_dim];
     o16[CompiledQsaQueryRows::output_offset(i, ld16)] = hf(a[i] * (1.0f / (1.0f + expf(-gate))));
 }
+__global__ void split_q_kernel_vec4(const float* __restrict__ qf, float* __restrict__ q, int64_t n4) {
+    static_assert(CompiledQsaQueryRows::head_dim % 4 == 0, "vec4 requires head_dim % 4 == 0");
+    const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 >= n4) return;
+    const int64_t i = i4 << 2;
+    reinterpret_cast<float4*>(q)[i4] = __ldg(reinterpret_cast<const float4*>(qf + CompiledQsaQueryRows::query_offset(i)));
+}
+__global__ void gate_attn_kernel_vec4(const float* __restrict__ a, const float* __restrict__ qf, uint16_t* __restrict__ o16,
+                                      int64_t n4, int64_t ld16) {
+    static_assert(CompiledQsaQueryRows::head_dim % 4 == 0, "vec4 requires head_dim % 4 == 0");
+    const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 >= n4) return;
+    const int64_t i = i4 << 2;
+    const float4 av = __ldg(reinterpret_cast<const float4*>(a + i));
+    const float4 gv = __ldg(reinterpret_cast<const float4*>(qf + CompiledQsaQueryRows::query_offset(i) + CompiledQsaQueryRows::head_dim));
+    const uint16_t h0 = hf(av.x * (1.0f / (1.0f + expf(-gv.x))));
+    const uint16_t h1 = hf(av.y * (1.0f / (1.0f + expf(-gv.y))));
+    const uint16_t h2 = hf(av.z * (1.0f / (1.0f + expf(-gv.z))));
+    const uint16_t h3 = hf(av.w * (1.0f / (1.0f + expf(-gv.w))));
+    const uint2 packed = make_uint2(uint32_t(h0) | (uint32_t(h1) << 16),
+                                    uint32_t(h2) | (uint32_t(h3) << 16));
+    *reinterpret_cast<uint2*>(o16 + CompiledQsaQueryRows::output_offset(i, ld16)) = packed;
+}
 
 // one block per (token, kv head, 64-value group); 64 threads. KV streaming: the pool page only if the block is
 // resident (table >= 0), and the host copy and the prompt path's staging pool (both identity layout) when given.
@@ -6213,6 +6309,7 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
         gdn_rec_kernel<<<HV, dim3(S, RG), 0, (cudaStream_t) stream>>>(state, h, gate, beta, z, gamma, eps, y, y16, T, ld16);
     } else {
         static const bool pipe = [] { const char* v = std::getenv("STRATA_GDN_PIPELINE"); return v == nullptr || std::atoi(v) != 0; }();
+        static const bool gdn_pipe2 = [] { const char* e = std::getenv("STRATA_GDN_PIPE"); return e != nullptr && e[0] == '1'; }();
         bool normed_any = false;   // the tensor-core scan wrote y16 (the norm kernel below is skipped)
 #if !defined(__HIPCC__)
         // STRATA_GDN_CHUNKED=1 (opt-in): the recurrence in chunks for prompt chunks of kGdnChunkedMin+ tokens (other
@@ -6252,7 +6349,14 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
                     sel = kGdnKeyHead;
                 } else why = "keyhead kernel not eligible here (needs sm_80+ with all 64 blocks resident, or STRATA_GDN_KEYHEAD=0 is set)";
             } else if (force == kGdnPipe) {
-                gdn_rec_cols_pipe_kernel<<<HV * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T);
+                if (gdn_pipe2) {
+                    static std::atomic<bool> said_gdn_p2{false};
+                    if (!said_gdn_p2.exchange(true))
+                        std::fprintf(stderr, "prefill gdn: double-buffered 2-barrier recurrence active (STRATA_GDN_PIPE=1)\n");
+                    gdn_rec_cols_pipe2_sm61_kernel<<<HV * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T);
+                } else {
+                    gdn_rec_cols_pipe_kernel<<<HV * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T);
+                }
                 sel = kGdnPipe;
             } else if (force == kGdnCols) {
                 gdn_rec_cols_kernel<<<HV * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T);
@@ -6288,7 +6392,14 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
                     gdn_rec_kh_kernel<<<HK * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T);
                     sel = kGdnKeyHead;
                 } else if (pipe) {   // the software-pipelined loads (same bits)
-                    gdn_rec_cols_pipe_kernel<<<HV * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T);
+                    if (gdn_pipe2) {
+                        static std::atomic<bool> said_gdn_p2{false};
+                        if (!said_gdn_p2.exchange(true))
+                            std::fprintf(stderr, "prefill gdn: double-buffered 2-barrier recurrence active (STRATA_GDN_PIPE=1)\n");
+                        gdn_rec_cols_pipe2_sm61_kernel<<<HV * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T);
+                    } else {
+                        gdn_rec_cols_pipe_kernel<<<HV * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T);
+                    }
                     sel = kGdnPipe;
                 } else {
                     gdn_rec_cols_kernel<<<HV * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T);
@@ -6785,13 +6896,24 @@ void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, in
 }
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
     const int64_t n = CompiledQsaQueryRows::elements(T);
-    split_q_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(q_full, q, n);
+    if ((n & 3) == 0 && (((uintptr_t) q_full | (uintptr_t) q) & 15u) == 0) {
+        const int64_t n4 = n >> 2;
+        split_q_kernel_vec4<<<blocks_for(n4), 256, 0, (cudaStream_t) stream>>>(q_full, q, n4);
+    } else {
+        split_q_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(q_full, q, n);
+    }
     check("split_q");
 }
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16) {
     const int64_t n = CompiledQsaQueryRows::elements(T);
-    gate_attn_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, n,
-                                                                      CompiledQsaQueryRows::output_stride(ld16));
+    const int64_t stride = CompiledQsaQueryRows::output_stride(ld16);
+    if ((n & 3) == 0 && (stride & 3) == 0 && (((uintptr_t) attn | (uintptr_t) q_full) & 15u) == 0 &&
+        ((uintptr_t) out16 & 7u) == 0) {
+        const int64_t n4 = n >> 2;
+        gate_attn_kernel_vec4<<<blocks_for(n4), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, n4, stride);
+    } else {
+        gate_attn_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, n, stride);
+    }
     check("gate_attn");
 }
 

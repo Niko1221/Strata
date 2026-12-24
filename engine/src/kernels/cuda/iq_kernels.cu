@@ -64,6 +64,9 @@
 #include <type_traits>
 
 namespace strata::kernels {
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+#include "kq_expert_sm60.cuh"
+#endif
 namespace {
 
 void check(const char* what) {
@@ -8816,6 +8819,30 @@ size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, i
     return hqb + (size_t) (cap_groups + 1) * sizeof(int32_t);
 }
 
+static bool i8_q4k_down_enabled() noexcept {
+#if defined(__HIPCC__)
+    return false;
+#else
+    static const bool env_on = [] {
+        const char* v = std::getenv("STRATA_I8_Q4K_DOWN");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (!env_on) return false;
+    static std::atomic<int> per[64] = {};   // 0 unknown, 1 sm_61, 2 other
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int st = per[dev].load(std::memory_order_acquire);
+    if (st == 0) {
+        int major = 0, minor = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        st = (major == 6 && minor == 1) ? 1 : 2;
+        per[dev].store(st, std::memory_order_release);
+    }
+    return st == 1;
+#endif
+}
+
 bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
 #ifdef STRATA_Q4_OPT   // qwen4-opt: Q4_K (type 12) as the down type, needs a whole number of 256-value super-blocks like Q5_K / Q6_K, and STRATA_Q4_OPT != 0
 #if defined(__HIPCC__)
@@ -8920,6 +8947,13 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
         }
     } else {
         tm = stock_tile;
+    }
+    if (L.d_type == 12 && i8_q4k_down_enabled()) {
+        if (!tm_set && tm > 2) tm = 2;   // sm_61: keep Q4_K down at TM=2 (39,952 B smem -> 2 CTAs/SM, 0 spills)
+        static std::atomic<bool> said_q4k{false};
+        if (!said_q4k.exchange(true))
+            std::fprintf(stderr, "native_expert_i8: sm_61 Q4_K down active (STRATA_I8_Q4K_DOWN=1, TM=%d, smem=%zu B)\n",
+                         tm, i8_smem_bytes(L.gu_type, L.d_type, tm, gg));
     }
     const int bm = tm == 8 ? 128 : tm == 5 ? 64 : 16 * tm;
     i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
@@ -9541,6 +9575,38 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     float* h = (float*) ((uint8_t*) scratch + 2 * fa);
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const auto* X = (const block_q8_1*) x_q8_1;
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+    // sm_61 port (STRATA_KQ_EXPERT_SM60=1): gate/up (+ SwiGLU + q8_1) and the down projection run on the
+    // dedicated Pascal kernels when both roles of the layout are accepted.  Phases 1/2/3 are the bench's
+    // gate+swiglu / down / raw-gate+up splits.
+    if (!nib_layout(L)) {
+        const bool kq_gu = kqexp60::use_gu(L);
+        const bool kq_dn = kqexp60::use_down(L);
+        const long long gy_kq = (g_grouped_v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
+        if (g_exp_phase == 3 && kq_gu) {
+            kqexp60::launch_gu<false>(L, gy_kq, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq, gate, up);
+            check("native_expert_grouped/kq-sm60 gu raw");
+            return;
+        }
+        if (g_exp_phase == 1 && kq_gu) {
+            kqexp60::launch_gu<true>(L, gy_kq, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq);
+            check("native_expert_grouped/kq-sm60 gu");
+            return;
+        }
+        if (g_exp_phase == 2 && kq_dn) {
+            kqexp60::launch_down(L, gy_kq, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out);
+            check("native_expert_grouped/kq-sm60 down");
+            return;
+        }
+        if (g_exp_phase == 0 && kq_gu && kq_dn) {
+            kqexp60::launch_gu<true>(L, gy_kq, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq);
+            check("native_expert_grouped/kq-sm60 gu");
+            kqexp60::launch_down(L, gy_kq, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out);
+            check("native_expert_grouped/kq-sm60 down");
+            return;
+        }
+    }
+#endif
 #if !STRATA_EXPERT_NIBBLE_BUILT
     if (L.gu_nib) {   // STRATA_EXPERT_NIBBLE's slots: the switch is refused at start in a build without the kernels
         std::fprintf(stderr, "native_expert_grouped: 4-bit gate/up slots are not built into this engine\n");
