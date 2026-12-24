@@ -882,7 +882,7 @@ class Catalog:
             comp = Computer(ram_gb=hw.get("ram_gb"), gpus=list(hw.get("gpus") or []), engine_vendor=self.engine_vendor(hw))
             gpus = comp.usable_gpus
             g0 = gpus[0] if gpus else {}
-            unified = bool(hw.get("mac") or g0.get("unified_gb") or g0.get("uma") or g0.get("unified"))
+            unified = bool(hw.get("mac") or g0.get("unified_gb") or g0.get("uma") or g0.get("unified") or g0.get("unified_memory"))
             ram = float(comp.ram_gb or 0.0)
             vendor = str(comp.engine_vendor or "")
             backend = "metal" if hw.get("mac") else {"amd": "hip", "intel": "sycl"}.get(vendor, "cuda" if gpus else None)

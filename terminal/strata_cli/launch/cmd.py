@@ -380,7 +380,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.custom_label = custom.clean_label(a.custom_label) or None
         if not s.custom_label:
             raise ValueError("--custom-label needs a name to list your build under.")
-    elif a.family and (s.model or a.family in ("hy4-flash", "nemochonk", "glimmer", "deepseek41")):         # auto-recommend build when only --family is passed
+    elif a.family and (s.model or a.family in ("hy4-flash", "nemochonk", "glimmer", "deepseek41", "inkling-2-mini", "ling-3.2-air")):         # auto-recommend build when only --family is passed
         s.family = a.family
         if S.is_hy4_gguf(s) and not s.model:
             s.model = "Q4_K_M"
@@ -591,7 +591,39 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
         cards = comp.usable_gpus
         is_uma = bool(hw.get("mac") or any(card.get("unified_gb") or card.get("uma") for card in cards))
         s.model = dsv41_fit.recommend(comp.main_vram_gb, comp.ram_gb or 64.0, is_uma=is_uma, gpus=max(1, len(cards)))
-    if not (s.family and s.model) and not s.model_path:
+    ink_hw = hw
+    if s.family == "inkling-2-mini" and s.gpus:
+        usable_by_idx = {card.get("index"): card for card in comp.usable_gpus}
+        missing = [idx for idx in s.gpus if idx not in usable_by_idx]
+        if missing:
+            have_ids = ", ".join(str(card.get("index")) for card in comp.usable_gpus) or "none"
+            bad_ids = ", ".join(str(i) for i in missing)
+            notices.append(S.Notice("error", f"There is no card {bad_ids} that this build of Strata can use.",
+                                    f"Cards: {have_ids}."))
+            ink_hw = None
+        else:
+            selected = [usable_by_idx[idx] for idx in dict.fromkeys(s.gpus)]
+            ink_hw = {**hw, "gpus": selected}
+    if s.family == "inkling-2-mini" and not s.model and not s.model_path and ink_hw is not None:
+        from strata_control import inkling_fit
+        cards = list(ink_hw.get("gpus") or []) if s.gpus else comp.usable_gpus
+        unified = bool(hw.get("mac") or any(
+            card.get("unified_gb") or card.get("uma") or card.get("unified") or card.get("unified_memory")
+            for card in cards
+        ))
+        vram = None if unified else (float(cards[0].get("vram_gb") or 0.0) if cards else comp.main_vram_gb)
+        extra_vram = 0.0 if unified else sum(float(card.get("vram_gb") or 0.0) for card in cards[1:])
+        arch = str(cards[0].get("arch") or "") if cards else None
+        igpu = bool(cards and (cards[0].get("igpu") or cards[0].get("integrated")))
+        s.model = inkling_fit.recommend(
+            vram, comp.ram_gb or 0, unified, s.context,
+            vision=s.vision not in ("off", "no"),
+            igpu=igpu, arch=arch or None, extra_vram_gib=extra_vram,
+        )["build"]
+    if s.family == "ling-3.2-air" and not s.model and not s.model_path:
+        from strata_control import ling32_family
+        s.model = ling32_family.BUILD
+    if not (s.family and s.model) and not s.model_path and not (s.family == "inkling-2-mini" and ink_hw is None):
         rec = catalog.recommendation(hw)
         if rec.get("model"):
             s.family, s.model = rec["family"], rec["model"]
@@ -612,13 +644,14 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
         notices.append(S.Notice("warn", broken, ""))
     if s.family and s.model:
         if s.family == "inkling-2-mini" and s.model:
+            ctx_hw = ink_hw if ink_hw is not None else hw
             if s.context is None:       # 128K, or the largest size that fits with one plain line saying so (owner, 2026-12-02)
-                dc = catalog.inkling_context(str(s.model), hw)
+                dc = catalog.inkling_context(str(s.model), ctx_hw)
                 s.context = dc["context"]
                 if dc["note"]:
                     notices.append(S.Notice("warn", dc["note"], ""))
             else:                       # a context named or saved (a preset) is never changed; refused only when it cannot load (nothing that ran in 0.2.24 is refused), else said
-                chk = catalog.inkling_context(str(s.model), hw, int(s.context))
+                chk = catalog.inkling_context(str(s.model), ctx_hw, int(s.context))
                 if chk["message"]:
                     notices.append(S.Notice("error" if chk["refuse"] else "warn", chk["message"], ""))
         elif s.context is None:
