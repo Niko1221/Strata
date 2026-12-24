@@ -12,3 +12,12 @@ test('suite children use the scratch profile and explicit Harness without person
  assert.deepEqual(isolatedTestEnvironment({strata_harness_dir:'qualified-harness'},{}),{STRATA_HARNESS_DIR:'qualified-harness'});
  assert.deepEqual(isolatedTestEnvironment({DSH_HOME:'owner'},{}),{});
 });
+
+test('browser regressions keep the selected executables without inheriting the browser profile', () => {
+  const env = isolatedTestEnvironment({
+    STRATA_TEST_CHROME: '/tools/chrome',
+    STRATA_TEST_BROWSER_EXE: '/tools/edge',
+    STRATA_TEST_WINDOWS_PROFILE: 'owner',
+  }, {});
+  assert.deepEqual(env, { STRATA_TEST_CHROME: '/tools/chrome', STRATA_TEST_BROWSER_EXE: '/tools/edge' });
+});
