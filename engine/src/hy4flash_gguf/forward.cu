@@ -1961,7 +1961,10 @@ struct ExpertSlices {
         // Step down by a tenth, not by half: the full tier for this model is 85.5 GiB on a 95.6 GiB card,
         // so halving on the first refusal throws away 42 GiB that was there.
         reserve_bytes = std::min(reserve_bytes, want);
-        while ((reuse.p ? total() > reserve_bytes : !room_for(std::max(total(), reserve_bytes))) && !at_minimum()) {
+        // Reserve headroom for output.weight (~700 MiB BF16) + prefill workspace so --expert-vram 7 does not OOM.
+        constexpr std::size_t kHeadAndPrefillReserve = std::size_t(2048) << 20;
+        while ((reuse.p ? total() > reserve_bytes
+                        : !room_for(std::max(total(), reserve_bytes) + kHeadAndPrefillReserve)) && !at_minimum()) {
             f *= 0.9;
             rescale(f);
         }
@@ -3238,7 +3241,22 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
                 need=scratch_need+layer_need;
             }
             std::size_t full_bytes=0;for(const auto& b:sizes)for(auto per:b.per)full_bytes+=per*experts;
-            const std::size_t reserve=wk.slices.tier_capacity?wk.slices.tier_capacity:std::min(full_bytes,opt.expert_vram_bytes);
+            std::size_t reserve=wk.slices.tier_capacity?wk.slices.tier_capacity:std::min(full_bytes,opt.expert_vram_bytes);
+            if (!wk.slices.tier_capacity && reserve > 0) {
+                std::size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                    // Reserve headroom for output.weight (~700 MiB BF16) + prefill/runtime buffers on CUDA0.
+                    constexpr std::size_t kHeadReserve = std::size_t(1536) << 20;
+                    const std::size_t safe = free_b > kHeadReserve ? (free_b - kHeadReserve) : 0;
+                    if (reserve > safe) {
+                        std::fprintf(stderr, "hy4_flash: clamping expert tier reserve %.2f GiB -> %.2f GiB (free %.2f GiB, head reserve 1.50 GiB)\n",
+                                     double(reserve) / double(1ull << 30),
+                                     double(safe) / double(1ull << 30),
+                                     double(free_b) / double(1ull << 30));
+                        reserve = safe;
+                    }
+                }
+            }
             const char* pct_env=std::getenv("STRATA_HY4_FLASH_PREFILL_LEND_PCT");
             const int pct=pct_env?std::atoi(pct_env):90;
             if(pct<1||pct>100||(phase&&(need>=reserve||need>reserve/100*pct||reserve-need<128*smallest))){
@@ -3413,6 +3431,22 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
     return true;
 }
 
+static std::size_t clamp_expert_budget(std::size_t budget) {
+    if (budget == 0) return 0;
+    std::size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return budget;
+    constexpr std::size_t kHeadReserve = std::size_t(1536) << 20;
+    const std::size_t safe = free_b > kHeadReserve ? (free_b - kHeadReserve) : 0;
+    if (budget > safe) {
+        std::fprintf(stderr, "hy4_flash: clamping expert tier reserve %.2f GiB -> %.2f GiB (free %.2f GiB, head reserve 1.50 GiB)\n",
+                     double(budget) / double(1ull << 30),
+                     double(safe) / double(1ull << 30),
+                     double(free_b) / double(1ull << 30));
+        return safe;
+    }
+    return budget;
+}
+
 static void open_expert_tier(ExpertSlices& slices, Gguf& gg, const Geometry& g, const ForwardOptions& opt) {
     const int n_blocks = (int)g.layers.size() - g.n_mtp_blocks;
     std::vector<ExpertSlices::BlockSizes> sizes;
@@ -3434,7 +3468,7 @@ static void open_expert_tier(ExpertSlices& slices, Gguf& gg, const Geometry& g, 
     }
     // Keyed by (block, expert) over the whole trunk, so a slot taken for block 7's expert 31 is not
     // confused with block 8's.
-    slices.open_tier(opt.expert_vram_bytes, n_blocks, experts, g.top_k, sizes);
+    slices.open_tier(clamp_expert_budget(opt.expert_vram_bytes), n_blocks, experts, g.top_k, sizes);
     if (opt.on_expert_tier && slices.tier.p) opt.on_expert_tier(slices.n_slots, slices.tier_bytes());
 }
 
@@ -3747,9 +3781,27 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         into += std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
     };
     cudaStream_t stream{};
-    if (cudaStreamCreate(&stream) != cudaSuccess) {
-        err = "forward_prefill: no CUDA stream";
-        return false;
+    {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        int prio_lo = 0, prio_hi = 0;
+        if (cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess &&
+            cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, prio_hi) == cudaSuccess) {
+            // High-priority non-blocking compute stream for CUDA0.
+        } else if (cudaStreamCreate(&stream) != cudaSuccess) {
+            err = "forward_prefill: no CUDA stream";
+            return false;
+        }
+        static std::once_flag s_runtime_tuned;
+        std::call_once(s_runtime_tuned, [dev]() {
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major >= 12 &&
+                prop.persistingL2CacheMaxSize > 0) {
+                const std::size_t l2 = std::min<std::size_t>(std::size_t(16) << 20,
+                                                             (std::size_t) prop.persistingL2CacheMaxSize);
+                cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, l2);
+            }
+        });
     }
     struct StreamGuard {
         cudaStream_t s;
@@ -3830,7 +3882,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         err = "forward_prefill: cannot open " + gguf_path;
         return false;
     }
-    const int nt = (int) tokens.size();
+    const int saved_nt_full = (int) tokens.size();
+    int nt = saved_nt_full;
     if (nt <= 0) {
         err = "forward_prefill: no tokens";
         return false;
@@ -5302,6 +5355,24 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // block. With a residency these are no-ops: the whole point is that the next step finds them.
         hcfn.reset(); qa.reset(); qb.reset(); kvm.reset(); kb.reset(); vb.reset(); agate.reset(); wo.reset();
 
+        // Step 3: On the last trunk layer in prefill, skip FFN/MoE for non-final prompt tokens when only
+        // the last row is consumed by output_head (full KV cache is already written above).
+        static const bool skip_last_ffn_opt = [] {
+            const char* v = std::getenv("STRATA_HY4_FLASH_SKIP_LAST_FFN");
+            return v && std::atoi(v) != 0;
+        }();
+        const bool skip_last_ffn = (skip_last_ffn_opt && il == n_blocks - 1 && nt > 1 && head_rows == 1 && !opt.hidden_all_rows &&
+                                    opt.hidden_out == nullptr &&
+                                    opt.on_block == nullptr && opt.teacher_state == nullptr && !capturing);
+        void* saved_state_p = state.p;
+        void* saved_next_p = next.p;
+        const int saved_nt_ffn = nt;
+        if (skip_last_ffn) {
+            const std::size_t row_off = (std::size_t) (nt - 1) * (std::size_t) n_embd * (std::size_t) hc * sizeof(float);
+            state.p = static_cast<char*>(state.p) + row_off;
+            next.p = static_cast<char*>(next.p) + row_off;
+            nt = 1;
+        }
         // Capture the FFN with attention when expert execution supports it.
         const auto t_fw = std::chrono::steady_clock::now();
         if (!replay || partial_attn_graph) {
@@ -5629,6 +5700,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             return false;
         }
         std::swap(state, next);
+        if (skip_last_ffn) {
+            state.p = saved_next_p;
+            next.p = saved_state_p;
+            nt = saved_nt_ffn;
+        }
 
         if(window_expected && !token_capturing && !slices.wait_window_layer(il,window_expected)) {err="window layer supply failed";return false;}
         if(async_this_layer) {
