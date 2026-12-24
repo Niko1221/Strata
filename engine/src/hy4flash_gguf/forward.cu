@@ -27,6 +27,7 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/hy4flash_gguf/host_memory.hpp"
+#include "own/peer_tier.hpp"
 #include "cpu_split_fit.hpp"
 #include "strata/core/host_graph_launch.hpp"
 #include "strata/hy4flash_gguf/attention.hpp"
@@ -667,6 +668,7 @@ struct ExpertSlices {
 
     // Cache individual experts in VRAM so different layers can share the capacity.
     Buf tier;
+    own::PeerDev peer;
     std::size_t tier_capacity = 0;
     static constexpr int kMaxPools = 4;
     struct TierPool {
@@ -1813,6 +1815,11 @@ struct ExpertSlices {
         }
         tier_capacity = std::max(total(), reserve_bytes);
         tier = reuse.p ? std::move(reuse) : Buf(tier_capacity);
+        const int peer_id = own::peer_device();
+        if (peer_id >= 0 && !peer.ready()) {
+            const std::size_t max_h_ed = std::size_t(8) * std::size_t(k > 0 ? k : 16) * std::size_t(3072) * sizeof(float);
+            peer.init(peer_id, 600, max_h_ed);
+        }
         if (tier.p == nullptr) return;
         // A full tier needs no eviction or overflow slots.
         pools_full = true;
