@@ -281,9 +281,10 @@ DEFAULT_DSPARK = True
 DEFAULT_SUFFIX = True
 
 BACKENDS = ("cuda", "hip", "sycl", "metal")
+BACKENDS_ENV = "STRATA_DSV41_BACKENDS"
 SHIPPED_BACKENDS = {
     "windows-x86_64": {"cuda": True, "hip": True, "sycl": True, "metal": False},
-    "linux-x86_64": {"cuda": True, "hip": True, "sycl": True, "metal": False},
+    "linux-x86_64": {"cuda": True, "hip": True, "sycl": False, "metal": False},
     "linux-aarch64": {"cuda": True, "hip": False, "sycl": False, "metal": False},
     "macos-arm64": {"cuda": False, "hip": False, "sycl": False, "metal": True},
 }
@@ -318,24 +319,56 @@ def backend_of(*, hip: bool = False, darwin: bool = False, sycl: bool = False) -
     return "cuda"
 
 
-def backend_shipped(backend: str | None, platform: str | None = None) -> bool:
+def backend_shipped(backend: str | None, platform: str | None = None, env: dict | None = None) -> bool:
     be = str(backend or "cuda").lower()
+    raw = (os.environ if env is None else env).get(BACKENDS_ENV)
+    if raw:
+        allowed = {w.strip().lower() for w in str(raw).split(",") if w.strip()}
+        if be in allowed or "all" in allowed:
+            return True
     plat = "macos-arm64" if (platform is None and be == "metal") else (platform or host_platform())
     return bool(SHIPPED_BACKENDS.get(plat, {}).get(be, False))
 
 
+def _feed_has_dsv41(feed, backend: str, platform: str) -> bool:
+    if feed is None:
+        return False
+    try:
+        pkgs = getattr(feed, "shape_engines", None)
+        if pkgs is None and isinstance(feed, dict):
+            pkgs = (feed.get("shape_engines") or {}).get("packages") or []
+        elif pkgs is not None and not isinstance(pkgs, (list, tuple)):
+            pkgs = getattr(pkgs, "packages", None) or []
+        for p in pkgs or ():
+            sh = getattr(p, "shape", None) if not isinstance(p, dict) else p.get("shape")
+            be = getattr(p, "backend", None) if not isinstance(p, dict) else p.get("backend")
+            pl = getattr(p, "platform", None) if not isinstance(p, dict) else p.get("platform")
+            if str(sh or "").lower() == SHAPE and str(be or "").lower() == backend and str(pl or "").lower() == platform:
+                return True
+    except Exception:                                        # noqa: BLE001
+        return False
+    return False
+
+
 def engine_offered(backend: str | None, feed=None, platform: str | None = None) -> bool:
-    return backend_shipped(backend, platform)
-
-
-def not_shipped_words(backend: str | None) -> str:
     be = str(backend or "cuda").lower()
+    plat = "macos-arm64" if (platform is None and be == "metal") else (platform or host_platform())
+    if _feed_has_dsv41(feed, be, plat):
+        return True
+    return backend_shipped(be, plat)
+
+
+def not_shipped_words(backend: str | None, platform: str | None = None) -> str:
+    be = str(backend or "cuda").lower()
+    plat = "macos-arm64" if (platform is None and be == "metal") else (platform or host_platform())
+    if be == "sycl" and plat.startswith("linux"):
+        return "DeepSeek-V4.1-Flash-1214 has no Linux Intel Arc (SYCL) engine in this release yet (Windows Intel Arc is supported; Linux SYCL is coming in a later version)."
     label = _BACKEND_LABELS.get(be, be)
     return f"DeepSeek-V4.1-Flash-1214 has no {label} engine in this release yet (Coming in a later version)."
 
 
-def not_offered_words(backend: str | None, feed=None) -> str | None:
-    return None if engine_offered(backend, feed) else not_shipped_words(backend)
+def not_offered_words(backend: str | None, feed=None, platform: str | None = None) -> str | None:
+    return None if engine_offered(backend, feed, platform) else not_shipped_words(backend, platform)
 
 
 def sources_doc() -> dict:

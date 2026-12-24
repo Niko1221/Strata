@@ -50,7 +50,7 @@ template <int CODE>
 __device__ __forceinline__ void w1_chunk_1(const uint8_t* __restrict__ base, int chunk, int warp, int lane,
                                            const int8_t* __restrict__ xq, const float2* __restrict__ xd,
                                            float* __restrict__ hs) {
-    constexpr int SBB = (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
+    constexpr int SBB = (CODE == DC_IQ1_S) ? 50 : (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
                         (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 :
                         (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : 144;
     const int r0 = chunk * 64 + warp * 8;
@@ -104,6 +104,7 @@ __global__ void __launch_bounds__(256) k_iq_w1_single(
     __syncthreads();
 
     switch (d.c1) {
+        case DC_IQ1_S:        w1_chunk_1<DC_IQ1_S>(d.base, chunk, warp, lane, xq, xd, hs); break;
         case DC_IQ1_M:        w1_chunk_1<DC_IQ1_M>(d.base, chunk, warp, lane, xq, xd, hs); break;
         case DC_IQ2_XXS:      w1_chunk_1<DC_IQ2_XXS>(d.base, chunk, warp, lane, xq, xd, hs); break;
         case DC_IQ2_XS:       w1_chunk_1<DC_IQ2_XS>(d.base, chunk, warp, lane, xq, xd, hs); break;
@@ -147,7 +148,7 @@ template <int CODE, int RW>
 __device__ __forceinline__ void w2_rows_1(const uint8_t* __restrict__ base, int r0, int lane,
                                           const int8_t* __restrict__ xq, const float2* __restrict__ xd,
                                           float (&acc)[RW]) {
-    constexpr int SBB = (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
+    constexpr int SBB = (CODE == DC_IQ1_S) ? 50 : (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
                         (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 :
                         (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : 144;
     const int ib = lane >> 2;
@@ -192,6 +193,7 @@ __global__ void __launch_bounds__(256) k_iq_w2_single(
 
     const uint8_t* base = d.base + d.w2off;
     switch (d.c2) {
+        case DC_IQ1_S:        w2_rows_1<DC_IQ1_S, RW>(base, r0, lane, xq, xd, acc); break;
         case DC_IQ1_M:        w2_rows_1<DC_IQ1_M, RW>(base, r0, lane, xq, xd, acc); break;
         case DC_IQ2_XXS:      w2_rows_1<DC_IQ2_XXS, RW>(base, r0, lane, xq, xd, acc); break;
         case DC_IQ2_XS:       w2_rows_1<DC_IQ2_XS, RW>(base, r0, lane, xq, xd, acc); break;
@@ -256,7 +258,7 @@ template <int CODE>
 __device__ __forceinline__ void w1_chunk_dedup(
     const uint8_t* __restrict__ base, int chunk, int warp, int lane, int cnt,
     const int8_t (&xq)[4][768], const float2 (&xd)[4][24], float (&hs)[4][64]) {
-    constexpr int SBB = (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
+    constexpr int SBB = (CODE == DC_IQ1_S) ? 50 : (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
                         (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 :
                         (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : 144;
     const int r0 = chunk * 64 + warp * 8;
@@ -318,6 +320,7 @@ __global__ void __launch_bounds__(256) k_iq_w1_dedup(
     __syncthreads();
 
     switch (d.c1) {
+        case DC_IQ1_S:        w1_chunk_dedup<DC_IQ1_S>(d.base, chunk, warp, lane, cnt, xq, xd, hs); break;
         case DC_IQ1_M:        w1_chunk_dedup<DC_IQ1_M>(d.base, chunk, warp, lane, cnt, xq, xd, hs); break;
         case DC_IQ2_XXS:      w1_chunk_dedup<DC_IQ2_XXS>(d.base, chunk, warp, lane, cnt, xq, xd, hs); break;
         case DC_IQ2_XS:       w1_chunk_dedup<DC_IQ2_XS>(d.base, chunk, warp, lane, cnt, xq, xd, hs); break;
@@ -362,7 +365,7 @@ template <int CODE, int RW>
 __device__ __forceinline__ void w2_stage_dedup(
     const uint8_t* __restrict__ base, int r0, int sb0, int lane, int cnt,
     const int8_t (&xq)[4][1024], const float2 (&xd)[4][32], float (&acc)[RW][4]) {
-    constexpr int SBB = (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
+    constexpr int SBB = (CODE == DC_IQ1_S) ? 50 : (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
                         (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 :
                         (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : 144;
     const int ib = lane >> 2;
@@ -437,6 +440,7 @@ __global__ void __launch_bounds__(256) k_iq_w2_dedup(
         __syncthreads();
 
         switch (d.c2) {
+            case DC_IQ1_S:        w2_stage_dedup<DC_IQ1_S, RW>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
             case DC_IQ1_M:        w2_stage_dedup<DC_IQ1_M, RW>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
             case DC_IQ2_XXS:      w2_stage_dedup<DC_IQ2_XXS, RW>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
             case DC_IQ2_XS:       w2_stage_dedup<DC_IQ2_XS, RW>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
@@ -565,7 +569,7 @@ __device__ __forceinline__ void iq_tc_sb(
     const uint8_t* __restrict__ base, int nsb_row, int row0, int sbi, int g, int tig,
     const int8_t* __restrict__ xq, int xs, int kloc, const float2* __restrict__ xd, int d_stride, int dloc, int ntl,
     float (&acc)[NT][4]) {
-    constexpr int SBB = (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
+    constexpr int SBB = (CODE == DC_IQ1_S) ? 50 : (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
                         (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 :
                         (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : 144;
     const uint8_t* sbA = base + ((size_t)row0 * (size_t)nsb_row + (size_t)sbi) * (size_t)SBB;
@@ -670,6 +674,7 @@ __device__ __forceinline__ void iq_tc_sb_dispatch(
     const int8_t* __restrict__ xq, int xs, int kloc, const float2* __restrict__ xd, int d_stride, int dloc, int ntl,
     float (&acc)[NT][4]) {
     switch (code) {
+        case DC_IQ1_S:        iq_tc_sb<DC_IQ1_S, NT>(base, nsb_row, row0, sbi, g, tig, xq, xs, kloc, xd, d_stride, dloc, ntl, acc); break;
         case DC_IQ1_M:        iq_tc_sb<DC_IQ1_M, NT>(base, nsb_row, row0, sbi, g, tig, xq, xs, kloc, xd, d_stride, dloc, ntl, acc); break;
         case DC_IQ2_XXS:      iq_tc_sb<DC_IQ2_XXS, NT>(base, nsb_row, row0, sbi, g, tig, xq, xs, kloc, xd, d_stride, dloc, ntl, acc); break;
         case DC_IQ2_XS:       iq_tc_sb<DC_IQ2_XS, NT>(base, nsb_row, row0, sbi, g, tig, xq, xs, kloc, xd, d_stride, dloc, ntl, acc); break;
@@ -857,7 +862,7 @@ template <int CODE>
 __device__ __forceinline__ void w1_dp4a_g8(
     const uint8_t* __restrict__ base, int chunk, int warp, int lane, int cnt,
     const int8_t (&xq)[8][768], const float2 (&xd)[8][24], float (&hs)[8][128]) {
-    constexpr int SBB = (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
+    constexpr int SBB = (CODE == DC_IQ1_S) ? 50 : (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
                         (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 :
                         (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : 144;
     const int r0 = chunk * 128 + warp * 16;
@@ -911,6 +916,7 @@ __global__ void __launch_bounds__(256) k_iq_dp4a_w1_g8(
     __syncthreads();
 
     switch (d.c1) {
+        case DC_IQ1_S:        w1_dp4a_g8<DC_IQ1_S>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
         case DC_IQ1_M:        w1_dp4a_g8<DC_IQ1_M>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
         case DC_IQ2_XXS:      w1_dp4a_g8<DC_IQ2_XXS>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
         case DC_IQ2_XS:       w1_dp4a_g8<DC_IQ2_XS>(d.base, rtile, warp, lane, cnt, xq, xd, hs); break;
@@ -948,7 +954,7 @@ template <int CODE>
 __device__ __forceinline__ void w2_dp4a_g8(
     const uint8_t* __restrict__ base, int r0, int sb0, int lane, int cnt,
     const int8_t (&xq)[8][1024], const float2 (&xd)[8][32], float (&acc)[2][8]) {
-    constexpr int SBB = (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
+    constexpr int SBB = (CODE == DC_IQ1_S) ? 50 : (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
                         (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 :
                         (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : 144;
     const int ib = lane >> 2;
@@ -1016,6 +1022,7 @@ __global__ void __launch_bounds__(256) k_iq_dp4a_w2_g8(
         }
         __syncthreads();
         switch (d.c2) {
+            case DC_IQ1_S:        w2_dp4a_g8<DC_IQ1_S>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
             case DC_IQ1_M:        w2_dp4a_g8<DC_IQ1_M>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
             case DC_IQ2_XXS:      w2_dp4a_g8<DC_IQ2_XXS>(base, r0, sb0, lane, cnt, xq, xd, acc); break;
             case DC_IQ2_XS:       w2_dp4a_g8<DC_IQ2_XS>(base, r0, sb0, lane, cnt, xq, xd, acc); break;

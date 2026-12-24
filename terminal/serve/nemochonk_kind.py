@@ -45,9 +45,11 @@ END_TEXTS = ("</s>",)
 MODEL_IDS = (
     "nemochonk", "nemochonk-ultra", "nemochonk-compact",
     "nemochonk-chips-ultra", "nemochonk-chips-compact",
+    "nemochonk-gsq-rco-iq3_s", "nemochonk-gsq-rco-iq3_xxs", "nemochonk-gsq-rco-iq2_s", "nemochonk-gsq-rco-iq2_xs", "nemochonk-gsq-rco-iq2_xxs",
     "nemochonk-gsq-2.75", "nemochonk-gsq-3.0", "nemochonk-gsq-3.25",
     "nemochonk-nano-95b-a7b", "nemochonk-nano-95b-a7b-ultra", "nemochonk-nano-95b-a7b-compact",
     "nemochonk-nano-95b-a7b-chips-ultra", "nemochonk-nano-95b-a7b-chips-compact",
+    "nemochonk-nano-95b-a7b-gsq-rco-iq3_s", "nemochonk-nano-95b-a7b-gsq-rco-iq3_xxs", "nemochonk-nano-95b-a7b-gsq-rco-iq2_s", "nemochonk-nano-95b-a7b-gsq-rco-iq2_xs", "nemochonk-nano-95b-a7b-gsq-rco-iq2_xxs",
     "nemochonk-nano-95b-a7b-gsq-rco-2.75", "nemochonk-nano-95b-a7b-gsq-rco-3.0", "nemochonk-nano-95b-a7b-gsq-rco-3.25",
     "nemochonk-nano-95b-a7b-preview",
 )

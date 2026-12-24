@@ -44,6 +44,7 @@ import os
 import platform
 import queue
 import re
+import secrets
 import select
 import signal
 import socket
@@ -1784,13 +1785,21 @@ class StrataEngine:
             if isinstance(mp, (int, float)) and not isinstance(mp, bool) and 0.0 <= float(mp) <= 1.0:
                 keys += f" min_p={float(mp)!r}"
             seed = sampling.get("seed")
-            if isinstance(seed, int) and seed > 0:
+            sampled = isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) > 0.0
+            if isinstance(seed, int) and not isinstance(seed, bool) and seed > 0:
                 keys += f" seed={seed}"
+            elif sampled and (seed is None or (isinstance(seed, int) and not isinstance(seed, bool) and seed <= 0)):
+                keys += f" seed={secrets.randbelow(0x7fffffff - 1) + 1}"
             predict = sampling.get("strata_predict")                            # a predicted output (OpenAI `prediction`): the engine's speculative decoding is greedy only, so a sampled request does not carry it
             if "temperature=" not in keys and isinstance(predict, list) and predict and all(isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in predict):
                 keys += " predict=" + ",".join(str(t) for t in predict)
             for p in sampling.get("strata_hy4_images") or []:                  # the pictures of the request: files the engine reads, one key each, in prompt order
                 keys += " image=" + nemochonk_kind.encode_path(p)
+            hold = sampling.get(HOLD_KEY)
+            if (isinstance(hold, tuple) and len(hold) == 2
+                    and all(isinstance(x, int) and not isinstance(x, bool) for x in hold)
+                    and hold[0] > 0 and hold[1] >= 0):
+                keys += f" hold={hold[0]}:{hold[1]}"
             return keys
         if ling32:
             # Ling-3.2-Air (serve/ling32_kind.py): the GEN keys it takes are temperature, top_p, top_k and seed; anything else is `ERR unsupported key` (a request that asks for min_p
@@ -5682,7 +5691,7 @@ class Service:
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + inkling_kind.literal_tags(tokenizer))
         self.family = None                            # the model family: set_family() below (None: the Qwen form)
         self.parser_cls = parser_for_template(getattr(template, "source", None))   # reads the model's output (reasoning, content, tool calls): by the template's tool-call form
-        self.think_end = THINK_END
+        self.think_end = nemochonk_dialect.THINK_CLOSE if self.nemochonk else THINK_END
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
         # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
         # encode in full.
@@ -5725,6 +5734,8 @@ class Service:
             self.parser_cls = dsml.DsmlOutputParser
             self._force_text = dsml.to_dsml_force
             self.stop_ids = set(self.stop_ids) | dsv41_kind.end_ids(self.tok)
+        if family == "nemochonk":
+            self.think_end = nemochonk_dialect.THINK_CLOSE
         import serve.frontend as _frontend
         _frontend.use_family(family)
 
@@ -7066,6 +7077,10 @@ class Service:
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
+        return self._encode_prompt(messages, tools, kwargs, store)[0]
+
+    def _encode_prompt(self, messages, tools, kwargs, store=True) -> tuple[list[int], bool]:
+        """Return prompt IDs and whether the template already closed reasoning."""
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         if getattr(self, "nemochonk", False):                # a tool's or a schema's KEY spelled like a control token is text as well (mark_think_literals marks values only)
             marked_tools, keys_changed = mark_json_literals(marked_tools, self.literals)
@@ -7076,13 +7091,16 @@ class Service:
                     kwargs, changed = {**kwargs, "json_schema": schema}, True
         prompt = (self.render_continuation(marked, marked_tools, kwargs) if continuation_of(messages)
                   else self.render_prompt(marked, marked_tools, kwargs))
+        # Check before restoring literal tags from user text and before tokenization.
+        closed = prompt.rstrip().endswith(THINK_END)
         plain = ()
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
         if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
-            return self.prompts.encode(prompt, plain, store)
-        return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
+            return self.prompts.encode(prompt, plain, store), closed
+        ids = self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
             self.tok.encode(prompt, parse_special=True)
+        return ids, closed
 
     @staticmethod
     def _fetch_images(images, fetched, cancel):
@@ -7107,6 +7125,10 @@ class Service:
             raise ValueError("this server was started without the vision encoder (run setup again and choose "
                              "'vision'), so it cannot read images")
         images = self._fetch_images(images, fetched, cancel)
+        if count_only and isinstance(self.vision, ds_pictures.DsPictures):
+            pictures = [Vision.load(src) if isinstance(src, str) else src for src in images]
+            ids, _ = self.vision.build(ids, pictures, count_only=True)
+            return ids, []
         pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
         start = self.tok.encode(VISION_START, parse_special=True)[0]
         # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
@@ -7264,8 +7286,16 @@ class Service:
         thread = self._restore_reasoning(messages, scope)
         if cancel is not None:
             cancel._strata_thread = thread      # for _remember_reasoning, when this request's reply is finished
-        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
-        if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
+        ids, closed = self._encode_prompt(messages, tools, kwargs)
+        encoded_ids = ids
+        thinking = thinking_enabled(kwargs)
+        if thinking and not continuation_of(messages):
+            thinking = not closed
+            if self.parser_cls is JsonOutputParser:
+                source = getattr(self.template, "source", None)
+                if isinstance(source, str) and "<think>" not in source and "[THINK]" not in source:
+                    thinking = False
+        if force and (not thinking or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
         self.embeddings.keys = None
@@ -7474,7 +7504,7 @@ class Service:
                 req["strata_effort"] = word      # (the default budget of this level: reasoning_budget)
             return ids, level > 0.0 and not force and continuation_of(messages) != "answer", max_new
         # continue_final_message: going on with the answer, the thinking is over (the parser starts in the answer)
-        return ids, thinking_enabled(kwargs) and continuation_of(messages) != "answer", max_new
+        return ids, thinking and continuation_of(messages) != "answer", max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
 
@@ -8059,7 +8089,7 @@ class Service:
                             and (not getattr(self.engine, "batch", 0) or getattr(self.engine, "can_hold_batch", False) is True)
                             and getattr(self.engine, "split_engine", False) is not True
                             and getattr(self.engine, "hy4_engine", False) is not True):   # (the split & Hy4 parsers refuse hold=)
-                        te = self.tok.encode(THINK_END, parse_special=True)
+                        te = self.tok.encode(self.think_end, parse_special=True)
                         hold_end = te[0] if len(te) == 1 else None
                     ban_ids = self._think_ban_ids()
                     think_eos_retries = 0           # #5839/#9245: reactive 1-token banned steps used in this request
@@ -8165,8 +8195,26 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                     break
-                                if (not raw and self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
-                                        and n >= next_loop_check and not parser.buf and not parser.pending
+                                if budget and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)):
+                                    thought += 1
+                                    # at a clean point: no tag held back, no character split across tokens
+                                    if parser.clean and not detok.pending():
+                                        if landing is None:
+                                            if thought >= budget:
+                                                wrap = True
+                                                break
+                                        else:
+                                            # soft landing: at the end of a sentence, or once the grace is spent
+                                            ended = landing_sentence_end(ltail)
+                                            if thought >= budget and (ended or thought >= budget + landing[1]):
+                                                wrap = True
+                                                break
+                                            if not noted and thought >= landing[0] and ended:
+                                                note = True
+                                                break
+                                if (not raw and self.reasoning_loop_recovery and not recovery_count
+                                        and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False))
+                                        and n >= next_loop_check and parser.clean and not parser.pending
                                         and not detok.pending()):
                                     next_loop_check = n + LOOP_CHECK_EVERY
                                     repeat_coverage = reasoning_repeat_coverage(reasoning_text)
@@ -8187,23 +8235,6 @@ class Service:
                                             loop_wrap = True
                                             wrap = True
                                             break
-                                if budget and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False)):
-                                    thought += 1
-                                    # at a clean point: no tag held back, no character split across tokens
-                                    if parser.clean and not detok.pending():
-                                        if landing is None:
-                                            if thought >= budget:
-                                                wrap = True
-                                                break
-                                        else:
-                                            # soft landing: at the end of a sentence, or once the grace is spent
-                                            ended = landing_sentence_end(ltail)
-                                            if thought >= budget and (ended or thought >= budget + landing[1]):
-                                                wrap = True
-                                                break
-                                            if not noted and thought >= landing[0] and ended:
-                                                note = True
-                                                break
                                 if force:
                                     # Muse's parser may rescue a bogus partial call from its reasoning channel; only a
                                     # complete tool_call means the model really wrote its own call and the force is done.
@@ -8337,14 +8368,17 @@ class Service:
                             finish = "length"
                             continue
                         if (not raw and self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
-                                and not answered and not wrap and not opens and parser.state == "reasoning"
+                                and not self.inkling and not answered and not wrap and not opens
+                                and (parser.state == "reasoning" or getattr(parser, "reasoning_now", False))
                                 and parser.buf != THINK_END         # #537: not after a held </think>, the end
                                 and (stops is None or stops.hit is None) and not cancel.is_set()
                                 and not parser.has_tool_markup_to_finalize):
                             # #1053: the model wrote its reasoning and stopped before </think>: the client would get
                             # an empty answer.  Close the thinking once and let it answer.
                             close_retried = True
-                            extra = self.tok.encode(REASONING_CLOSE.replace(THINK_END, self.think_end), parse_special=True)
+                            close_text = (f"\n{parser.wrap_up_short}" if getattr(parser, "wrap_up_short", None)
+                                          else REASONING_CLOSE.replace(THINK_END, self.think_end))
+                            extra = self.tok.encode(close_text, parse_special=True)
                             if max_new - n - len(extra) >= 1:
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
@@ -8353,7 +8387,7 @@ class Service:
                                     for t in extra:
                                         n += 1
                                         raw_ids.append(t)
-                                        thinking_n += parser.state in ("reasoning", "rcall")
+                                        thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
                                         evs = cut(parser.feed(detok.push(t)))
                                         self._note(n, evs, st, rate)
                                         for ev in evs:
@@ -8622,7 +8656,7 @@ class Service:
                             print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}) "
                                   f"({finish}, cancel={cancel.is_set()}{why_msg}){hit_msg} "
                                   f"[request {request_id}, {time.strftime('%Y-%m-%d %H:%M:%S')}]", flush=True)
-                            if not raw and finish == "length" and parser.state in ("reasoning", "rcall") and not (looped or repeated):  # #530
+                            if not raw and finish == "length" and (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False)) and not (looped or repeated):  # #530
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
                                       "strata-<model>.json for every request) leaves room to answer", flush=True)
@@ -9168,10 +9202,44 @@ def body_limit() -> int:
     return mib << 20 if mib > 0 else CHUNKED_BODY_MAX
 
 
+class _ChunkedWriter:
+    """Wrap a socket `wfile` to emit RFC 9112 chunked transfer encoding for SSE responses (#8121)."""
+
+    def __init__(self, raw):
+        self._raw = raw
+        self._finished = False
+
+    def write(self, data: bytes) -> int:
+        if not data or self._finished:
+            return 0
+        try:
+            self._raw.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+        except OSError:
+            self._finished = True
+            raise
+        return len(data)
+
+    def flush(self) -> None:
+        if self._finished:
+            return
+        try:
+            self._raw.flush()
+        except OSError:
+            self._finished = True
+            raise
+
+    def finish(self) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        self._raw.write(b"0\r\n\r\n")
+        self._raw.flush()
+
+
 def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
         timeout = PEER_STALL_S
-        protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
+        protocol_version = "HTTP/1.0"                       # non-SSE stays HTTP/1.0; _sse() upgrades per-response to HTTP/1.1 chunked (#8121)
 
         record = None                                       # #332: this request's monitor record, if kept
         watch_done = None                                   # #430 #431: stops this request's disconnect watcher
@@ -9184,7 +9252,20 @@ def make_handler(svc: Service):
 
         def handle_one_request(self):
             self.answer_started = False
-            super().handle_one_request()
+            self._sse_writer = None
+            self._raw_wfile = None
+            try:
+                super().handle_one_request()
+            finally:
+                if self._sse_writer is not None:
+                    try:
+                        self._sse_writer.finish()
+                    except OSError:
+                        pass
+                    self.wfile = self._raw_wfile
+                    self._sse_writer = None
+                    self._raw_wfile = None
+                    self.protocol_version = "HTTP/1.0"
             self._drain_body()
 
         def send_response(self, code, message=None):
@@ -9429,7 +9510,7 @@ def make_handler(svc: Service):
                         if key in obj:
                             self.record[key] = obj[key]
             self.send_response(code)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
             for k, v in (headers or {}).items():
                 self.send_header(k, str(v))
             if retry_after is not None:
@@ -10296,12 +10377,19 @@ def make_handler(svc: Service):
 
         def _sse(self):
             self._note(http_status=200)
+            self.protocol_version = "HTTP/1.1"
+            self.close_connection = True
             self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("X-Accel-Buffering", "no")   # nginx and similar proxies pass each event at once
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
             self._cors()
             self.end_headers()
+            self._raw_wfile = self.wfile
+            self._sse_writer = _ChunkedWriter(self._raw_wfile)
+            self.wfile = self._sse_writer
             # (#4271) a stuck write ends as OSError: disconnected.  The connection's own PEER_STALL_S deadline stays the
             # bound when it is the shorter one: one stall rule for every socket operation.
             limits = [x for x in (STREAM_WRITE_TIMEOUT_S, self.timeout) if x]     # self.timeout: PEER_STALL_S when the class was made
@@ -11351,7 +11439,10 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
         except BaseException as e:        # noqa: BLE001
             errors.append((i, e))
     rc0 = rp.replica_cfg(cfg, 0, groups[0])
-    warn_budget_over_ram(engine_args(rc0, announce=False) if "args" in rc0 else [])
+    try:
+        warn_budget_over_ram(engine_args(rc0, announce=False) if "args" in rc0 else [])
+    except ValueError as e:
+        raise SystemExit(f"[strata] config {e}")
     if os.environ.get("STRATA_REPLICA_START", "") == "serial":
         for i in range(n):
             one(i)
@@ -11914,6 +12005,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         ap.error("--shutdown-timeout must be in 0..300 seconds")
     config_bytes = Path(a.config).read_bytes() if a.config else b""
     cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config) if a.config else {}   # Notepad adds a BOM
+    if cfg:
+        try:
+            from strata_control import control_paths
+            cfg = control_paths.repoint(cfg)
+        except ImportError:
+            pass
     if a.config and qwen4_kind.needs_move_before_start(cfg):        # 0.2.34: a Qwen4 tier saved for strata-q4-lite (no package holds it) is moved to the main engine here, once, and started from the rewritten config
         qwen4_kind.move_before_start(a.config, cfg)
         config_bytes = Path(a.config).read_bytes()
@@ -12112,7 +12209,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             if any(len(group) != 1 for group in groups) or len(set(devices)) != len(devices):
                 ap.error("each hy4-flash replica needs one distinct GPU")
         if not groups:  # start_replicas checks the per-engine budget on its own card group
-            warn_budget_over_ram(engine_args(cfg, announce=False) if "args" in cfg else [])
+            try:
+                warn_budget_over_ram(engine_args(cfg, announce=False) if "args" in cfg else [])
+            except ValueError as e:                     # #6809: an Inkling "layer_split" is checked in there
+                raise SystemExit(f"[strata] config {e}")
         note = None if groups else card_note(cfg, env)
         if note:
             print(note, flush=True)
@@ -12438,6 +12538,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if recovery is not False and recovery not in ("stop", "recover"):
         raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", "
                          f"not {recovery!r}")
+    if recovery == "recover" and svc.nemochonk:
+        print("[strata] reasoning_loop_recovery \"recover\" is not supported for nemochonk; using \"stop\" instead",
+              flush=True)
+        recovery = "stop"
     svc.reasoning_loop_recovery = recovery
     monitor_env = env if a.engine == "strata" else None
     telemetry_backend = monitor_backend(cfg, monitor_env)

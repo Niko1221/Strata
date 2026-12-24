@@ -901,7 +901,7 @@ class Strata:
         metal = vendor0 == "apple" or mac
         kw = dict(unified=unified, mac=mac, vision=False if metal else vision, ram_available_gib=ram_available_gib)
         p = nemochonk_fit.plan(build, cards, ram_gib, ctx=ctx or nemochonk_family.DEFAULT_CONTEXT, backend=backend, **kw)
-        rec = nemochonk_fit.recommend(cards, ram_gib, **kw)
+        rec = nemochonk_fit.recommend_gsqrco(cards, ram_gib, **kw) if nemochonk_family.gsqrco_released() else nemochonk_fit.recommend(cards, ram_gib, **kw)
         return {"tier": p["tier_mode"], "tier_word": p["tier"], "placement": {"vram_gb": p["vram_use_gib"], "ram_gb": p["ram_use_gib"], "ssd_gb": p["ssd_gib"]}, "mode": "cross_tier_ssd" if p["tier_mode"] == "C" else "ram_vram_zero_ssd",
                 "words": p["words"], "recommended": build == rec, "unified": unified, "context": p["ctx"], "warnings": p["warnings"], "feasible": bool(p["fits"]), "need_more_gb": p["need_more_gib"], "vision": bool(vision) and not metal,
                 "vision_words": p["vision_words"], "vision_device": p["vision_device"], "vision_ram_gib": p["vision_ram_gib"], "drafting_words": (nemochonk_family.METAL_DRAFTING_WORDS if p["dmtp5"] else nemochonk_family.METAL_NO_DRAFTING_WORDS) if metal else None,
@@ -918,7 +918,8 @@ class Strata:
         foot = round(nemochonk_fit.memory_gb(model), 1)
         return {"about": d["models"][model]["about"], "download_gb": round((sum((nemochonk_family.size_of(n) or 0) for n in nemochonk_family.files_of(model, True)) + tok) / 1e9, 1),
                 "ram_gb": d["models"][model]["ram_gb"], "arena_gb": round(nemochonk_fit.experts_gib(model) * 1.073741824, 1), "vision": True, "engine": None, "families": (family,),
-                "context_fit": None, "nemochonk": True, "footprint_gb": foot, "credit": nemochonk_family.BUILD_CREDIT.get(model)}
+                "context_fit": None, "nemochonk": True, "footprint_gb": foot, "credit": nemochonk_family.BUILD_CREDIT.get(model),
+                **({"format": "gguf"} if nemochonk_family.is_gsqrco_build(model) else {})}
 
     def glimmer_fit_row(self, build, ram, usable, ctx: int | None = None, vision: bool = True, kv: str | None = None) -> dict | None:
         """Where Meta Muse-Glimmer 1.5 30B `build` fits on this PC (strata_control/glimmer_fit.py)."""
@@ -3898,13 +3899,17 @@ class Tools:
                 from strata_control import glimmer_family
                 if not glimmer_family.backend_shipped("sycl"):
                     raise ToolError(f"{families[family]['title']} {model}: {glimmer_family.not_shipped_words('sycl')}")
+            if md.get("dsv41"):
+                from strata_control import dsv41_family
+                if not dsv41_family.engine_offered("sycl", s.nemochonk_feed()):
+                    raise ToolError(f"{families[family]['title']} {model}: {dsv41_family.not_shipped_words('sycl')}")
             if not intel_app.route_here(intel_app.family_kind(md), model=model, family=family):
                 raise ToolError(f"{families[family]['title']} {model} has no Intel Arc engine for Windows yet (it runs on Linux); Qwen4-35B-A3B, Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next Coder IQ1_M, IQ2_XS and IQ3_S sizes run on an Arc card on Windows")
             if not ling_arc and not intel_app.can_set_up(family, families[family]):
                 raise ToolError(f"{families[family]['title']} {model} can't be set up for an Intel Arc card yet; "
                                 "the Qwen4-35B-A3B, Qwen3.8-Flash-Next, Swift, Coder, Gyro, Unsloth, Hy4-Flash and Inkling-2-Mini sizes can")
             backend = "sycl"
-            if not md.get("hy4") and not md.get("inkling") and not md.get("ling32") and not md.get("nemochonk") and not md.get("qwen4") and not md.get("glimmer"):
+            if not md.get("hy4") and not md.get("inkling") and not md.get("ling32") and not md.get("nemochonk") and not md.get("qwen4") and not md.get("glimmer") and not md.get("dsv41"):
                 vision = "no"                  # pictures stay off on an Arc for GGUF families (strata_cli/launch/adopt.py)
                 if not gguf_dir and not intel_app.model_files_in(have_dir, family, families[family]) and not intel_app.can_download(family, model, families[family]):
                     raise ToolError(intel_app.NO_DOWNLOAD)

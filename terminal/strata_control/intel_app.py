@@ -27,9 +27,9 @@ def families() -> tuple:
 
 
 def can_set_up(family: str, family_def: dict | None = None) -> bool:
-    """An Arc run config can be written for this family: one of families(), a native .strata/GGUF family (Hy4-Flash, Inkling-2-Mini, Qwen4-35B-A3B, Muse-Glimmer), or a model of the signed feed."""
+    """An Arc run config can be written for this family: one of families(), a native .strata/GGUF family (Hy4-Flash, Inkling-2-Mini, Qwen4-35B-A3B, Muse-Glimmer, DeepSeek-V4.1-Flash-1214), or a model of the signed feed."""
     fd = family_def or {}
-    return family in families() or family in ("hy4-flash", "inkling-2-mini", "qwen4-35b-a3b", "glimmer") or bool(fd.get("feed") or fd.get("hy4") or fd.get("inkling") or fd.get("qwen4") or fd.get("glimmer"))
+    return family in families() or family in ("hy4-flash", "inkling-2-mini", "qwen4-35b-a3b", "glimmer", "deepseek41") or bool(fd.get("feed") or fd.get("hy4") or fd.get("inkling") or fd.get("qwen4") or fd.get("glimmer") or fd.get("dsv41"))
 
 
 def model_files_in(folder, family: str, family_def: dict | None = None) -> list:
@@ -52,7 +52,8 @@ def can_download(family: str, model: str | None = None, family_def: dict | None 
         kind = ("ling32" if family == "ling-3.2-air" or fd.get("ling32") else "inkling" if family == "inkling-2-mini" or fd.get("inkling")
                 else "hy4" if family == "hy4-flash" or fd.get("hy4") else "qwen4" if family == "qwen4-35b-a3b" or fd.get("qwen4")
                 else "nemochonk" if family == "nemochonk" or fd.get("nemochonk")
-                else "glimmer" if family == "glimmer" or fd.get("glimmer") else "qwen")
+                else "glimmer" if family == "glimmer" or fd.get("glimmer")
+                else "dsv41" if family == "deepseek41" or fd.get("dsv41") else "qwen")
         if kind != "qwen":
             return route_here(kind, platform)
         if fd.get("feed"):
@@ -174,6 +175,10 @@ def route_here(kind: str, platform: str | None = None, model: str | None = None,
     if kind == "glimmer":
         from strata_control import glimmer_family
         return glimmer_family.backend_shipped("sycl")
+    if kind == "dsv41":
+        from strata_control import dsv41_family
+        host = "windows-x86_64" if plat.startswith("win") else "macos-arm64" if plat == "darwin" else "linux-x86_64"
+        return dsv41_family.backend_shipped("sycl", host)
     if plat.startswith("linux"):
         return True
     if not plat.startswith("win"):
@@ -202,9 +207,9 @@ def cards_supported_here(platform: str | None = None) -> bool:
 
 
 def family_kind(md: dict | None) -> str:
-    """The route kind of a model-table entry (strata_mcp): "ling32", "inkling", "hy4", "qwen4", "nemochonk", "glimmer" or "qwen" (every other family)."""
+    """The route kind of a model-table entry (strata_mcp): "ling32", "inkling", "hy4", "qwen4", "nemochonk", "glimmer", "dsv41" or "qwen" (every other family)."""
     md = md or {}
-    return "ling32" if md.get("ling32") else "inkling" if md.get("inkling") else "hy4" if md.get("hy4") else "qwen4" if md.get("qwen4") else "nemochonk" if md.get("nemochonk") else "glimmer" if md.get("glimmer") else "qwen"
+    return "ling32" if md.get("ling32") else "inkling" if md.get("inkling") else "hy4" if md.get("hy4") else "qwen4" if md.get("qwen4") else "nemochonk" if md.get("nemochonk") else "glimmer" if md.get("glimmer") else "dsv41" if md.get("dsv41") else "qwen"
 
 
 def windows_arc_cards(adapters=None) -> list[dict]:
