@@ -125,6 +125,12 @@ struct ForwardOptions {
     DflyCapture* dfly = nullptr;
     /// Exact 1–4-row verification requires a cache and one indexer plan for the entire window.
     bool exact_columns = false;
+    /// Enable CUDA decode graphs (--decode-graphs; default ON on single GPU, guarded OFF with multi-GPU peer).
+    bool decode_graphs = true;
+    /// Multi-GPU mode: 0 = single, 1 = peer VRAM expert pooling (--gpu-mode peer), 2 = layer-split (--gpu-mode layer-split).
+    int gpu_mode = 0;
+    /// Optional layer-split specification (e.g. "auto" or "21,21").
+    std::string layer_split_spec;
 };
 
 /// Preload the ordinary host copy or seed the bounded GPU/RAM pools before the first request.

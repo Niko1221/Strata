@@ -1,14 +1,49 @@
-// CUDA image encoder for the hy4-flash mmproj GGUF.
+// CUDA + CPU-fallback image encoder for the hy4-flash mmproj GGUF.
+// Defaults to CPU (0 VRAM) on discrete GPUs < 22 GiB and GPU on >= 24 GiB / UMA (GB10),
+// with explicit --vision-mode cpu|gpu override.
 #include "strata/hy4flash_gguf/vision.hpp"
+#include "strata/hy4flash_gguf/arch_tuning.hpp"
 #include "strata/artifact/gguf_reader.hpp"
-#include <cuda_bf16.h>
 #include <cublas_v2.h>
 #include <math_constants.h>
 #include "vision_kernels.cuh"
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <fstream>
+#include <map>
+#include <stdexcept>
 
 namespace strata::hy4_flash {
+
+const char* vision_mode_name(VisionMode m) {
+    switch (m) {
+        case VisionMode::Auto: return "auto";
+        case VisionMode::Cpu:  return "cpu";
+        case VisionMode::Gpu:  return "gpu";
+    }
+    return "auto";
+}
+
+bool parse_vision_mode(const char* s, VisionMode& out) {
+    if (!s) return false;
+    if (std::strcmp(s, "auto") == 0) { out = VisionMode::Auto; return true; }
+    if (std::strcmp(s, "cpu") == 0)  { out = VisionMode::Cpu;  return true; }
+    if (std::strcmp(s, "gpu") == 0)  { out = VisionMode::Gpu;  return true; }
+    return false;
+}
+
+VisionMode resolve_vision_mode(VisionMode requested) {
+    if (requested != VisionMode::Auto) return requested;
+    const ArchTuning at = detect_arch_tuning();
+    if (!at.unified_memory && at.vram_gib > 0.0 && at.vram_gib < at.vision_gpu_min_vram_gib) {
+        return VisionMode::Cpu;
+    }
+    return VisionMode::Gpu;
+}
+
 namespace {
 using namespace vision;
 
@@ -109,8 +144,8 @@ struct Weights {
                     if (t->type == 0)
                         as_half<<<blocks(n), threads>>>(reinterpret_cast<const float*>(raw.ptr), dst->ptr, n);
                     else
-                        as_half<<<blocks(n), threads>>>(reinterpret_cast<const __nv_bfloat16*>(raw.ptr), dst->ptr,
-                                                        n);
+                        bf16_u16_to_half<<<blocks(n), threads>>>(reinterpret_cast<const uint16_t*>(raw.ptr), dst->ptr,
+                                                                 n);
                     check(cudaGetLastError());
                 }
                 matrices.emplace(name, std::move(dst));
@@ -284,7 +319,8 @@ bool probe_vision(const std::string& path, std::string& error) {
 }
 
 std::unique_ptr<VisionPrompt> encode_pictures(const std::string& shard, const std::string& path,
-                                              const std::vector<int32_t>& ids, std::string& error) {
+                                              const std::vector<int32_t>& ids, std::string& error,
+                                              VisionMode mode) {
     try {
         auto images = pictures(path, ids);
         int total = 0, n = static_cast<int>(ids.size());
@@ -294,8 +330,29 @@ std::unique_ptr<VisionPrompt> encode_pictures(const std::string& shard, const st
         std::vector<int> axes(size_t(n) * 3), indices(n, -1);
         result->image_mask.assign(n, 0);
         auto begin = std::chrono::steady_clock::now();
-        Weights weights(shard, true);
-        Encoder encoder{weights, {}};
+        const VisionMode resolved = resolve_vision_mode(mode);
+
+        if (resolved == VisionMode::Cpu) {
+            std::vector<CpuPictureInput> cpu_imgs;
+            cpu_imgs.reserve(images.size());
+            for (const auto& p : images) {
+                cpu_imgs.push_back(CpuPictureInput{p.width, p.height, p.rgb.data()});
+            }
+            std::vector<float> host_rows;
+            if (!encode_pictures_cpu(shard, cpu_imgs, host_rows, error)) {
+                return nullptr;
+            }
+            result->rows.upload(host_rows.data(), host_rows.size());
+        } else {
+            Weights weights(shard, true);
+            Encoder encoder{weights, {}};
+            int row = 0;
+            for (const auto& p : images) {
+                encoder.image(p.rgb, p.width, p.height, result->rows.ptr + size_t(row) * output);
+                row += p.rows();
+            }
+        }
+
         int i = 0, pos = 0, row = 0;
         auto text_until = [&](int end) {
             for (; i < end; ++i, ++pos)
@@ -303,7 +360,6 @@ std::unique_ptr<VisionPrompt> encode_pictures(const std::string& shard, const st
         };
         for (const auto& p : images) {
             text_until(p.start);
-            encoder.image(p.rgb, p.width, p.height, result->rows.ptr + size_t(row) * output);
             int cols = p.width / 32 + 1;
             for (int j = 0; j < p.rows(); ++j, ++i, ++row) {
                 axes[i] = pos;
@@ -319,8 +375,8 @@ std::unique_ptr<VisionPrompt> encode_pictures(const std::string& shard, const st
         result->indices.upload(indices.data(), indices.size());
         result->rope = {result->axes.ptr, n, pos - n};
         double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
-        std::fprintf(stderr, "HY4_FLASH_VISION encoded pictures=%zu rows=%d encode_s=%.3f format=gguf\n", images.size(),
-                     total, elapsed);
+        std::fprintf(stderr, "HY4_FLASH_VISION encoded pictures=%zu rows=%d encode_s=%.3f format=gguf backend=%s\n",
+                     images.size(), total, elapsed, vision_mode_name(resolved));
         return result;
     } catch (const std::exception& e) {
         error = e.what();

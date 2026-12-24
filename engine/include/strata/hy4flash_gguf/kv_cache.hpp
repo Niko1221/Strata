@@ -7,15 +7,52 @@
 namespace strata::hy4_flash {
 
 /// Store one compressed latent and rotary key per token and layer.
+/// For sliding-window attention (SWA) blocks whose reserved context exceeds
+/// sliding_window + kSwaVerifyMargin, each SWA block uses a bounded ring buffer
+/// of (sliding_window + kSwaVerifyMargin) slots with a per-slot logical position
+/// table, prompt-tile staging for chunked prefill, and a compact rollback journal
+/// for speculative draft rejection. Sparse blocks retain full history.
 struct KvCache {
+    static constexpr int kSwaVerifyMargin = 16;          ///< extra ring slots so verify windows (w <= 16) never clobber live predecessors
+    static constexpr int32_t kInvalidPos = 0x3fffffff;   ///< sentinel for unwritten ring slots (always > q_pos)
+
     int n_blocks = 0, kv_lora = 0, n_rot = 0, max_tokens = 0;
-    int len = 0;                      ///< tokens appended so far
+    int len = 0;                      ///< logical tokens appended so far
+    int swa_window = 0;               ///< sliding window size when ring mode is active (512 for Hy4.1)
     /// In F16 mode both the compressed latent and rotary key use half precision.
     bool fp16 = true;
     /// Q8_0 mode quantizes only the latent. Rotary keys remain F16.
     bool q8 = false;
-    std::vector<void*> kv_cmpr;       ///< per block, device [kv_lora, max_tokens] of __half / float, or Q8_0 rows
-    std::vector<void*> k_pe;          ///< per block, device [n_rot, max_tokens], `fp16` ? __half : float
+    std::vector<void*> kv_cmpr;       ///< per block, device [kv_lora, block_cap[b]] of __half / float, or Q8_0 rows
+    std::vector<void*> k_pe;          ///< per block, device [n_rot, block_cap[b]], `fp16` ? __half : float
+    std::vector<int> block_cap;       ///< allocated physical slots per block (ring size for SWA, max_tokens for sparse)
+    std::vector<uint8_t> is_ring;     ///< 1 when block b uses a bounded SWA ring buffer
+    std::vector<int32_t*> ring_kv_pos;///< per ring block: device [block_cap[b]] logical position stored at each slot
+
+    // Compact rollback journal for SWA ring slots overwritten during speculative verification.
+    std::vector<void*> rb_lat;        ///< per ring block: device [kSwaVerifyMargin] saved latent rows
+    std::vector<void*> rb_pe;         ///< per ring block: device [kSwaVerifyMargin] saved rotary key rows
+    std::vector<int32_t*> rb_pos;     ///< per ring block: device [kSwaVerifyMargin] saved ring_kv_pos entries
+    int rb_base = -1;                 ///< logical start position of the active snapshot (-1 = none)
+    int rb_count = 0;                 ///< number of slots saved in the active snapshot
+
+    // Reusable prompt-tile staging buffer for chunked prefill (nt > kSwaVerifyMargin) on SWA ring blocks.
+    void* stage_lat = nullptr;
+    void* stage_pe = nullptr;
+    int32_t* stage_pos = nullptr;
+    int stage_cap = 0;
+
+    bool has_rings() const {
+        for (uint8_t r : is_ring)
+            if (r) return true;
+        return false;
+    }
+    bool block_is_ring(int b) const {
+        return b >= 0 && static_cast<std::size_t>(b) < is_ring.size() && is_ring[static_cast<std::size_t>(b)] != 0;
+    }
+    int capacity_of(int b) const {
+        return (b >= 0 && static_cast<std::size_t>(b) < block_cap.size()) ? block_cap[static_cast<std::size_t>(b)] : max_tokens;
+    }
 
     ~KvCache();
     KvCache() = default;
@@ -44,6 +81,28 @@ inline std::size_t kv_cache_pe_row_bytes(int n_rot, int format) {
 bool kv_cache_init(KvCache& c, int n_blocks, int kv_lora, int n_rot, int max_tokens, std::string& err);
 bool kv_cache_init(KvCache& c, int n_blocks, int kv_lora, int n_rot, int max_tokens, int format, std::string& err);
 
+/// Allocate with 30x512 SWA ring buffers on sliding layers (`sliding_mask[b] != 0`) and full history on sparse layers.
+bool kv_cache_init_swa(KvCache& c, int n_blocks, int kv_lora, int n_rot, int max_tokens, int format,
+                       const std::vector<uint8_t>& sliding_mask, int sliding_window, std::string& err);
+
+/// Reset logical length to 0 and mark all SWA ring slots invalid (safe before starting a fresh sequence).
+bool kv_cache_reset(KvCache& c, void* stream = nullptr);
+
+/// Snapshot SWA ring slots [base, base + count) before speculative verification (count <= kSwaVerifyMargin).
+bool kv_cache_swa_snapshot(KvCache& c, int base, int count, void* stream);
+
+/// Roll back SWA ring slots [keep_len, rb_base + rb_count) after draft rejection, restoring overwritten entries
+/// bit-exact across 511/512/513 wrap boundaries.
+bool kv_cache_swa_rollback(KvCache& c, int keep_len, void* stream);
+
+/// Stage chronological predecessor rows from a ring block plus `n_tok` new prefill rows into `c.stage_*`
+/// without overwriting unread history during chunked prefill (nt > kSwaVerifyMargin).
+bool kv_cache_swa_stage_prefill(KvCache& c, int block, int base_pos, const float* kv_cmpr, const float* k_pe,
+                                int n_tok, int& out_n_kv, std::string& err, void* stream);
+
+/// Commit the tail min(block_cap[block], base_pos + n_tok) rows from `c.stage_*` back into ring block `block`.
+bool kv_cache_swa_commit_prefill(KvCache& c, int block, int base_pos, int n_tok, std::string& err, void* stream);
+
 /// STRATA_HY4_FLASH_KV=q8_0 | f16 | f32, read once a process.
 int kv_cache_format_default();
 
@@ -60,5 +119,9 @@ bool kv_cache_append_dev(KvCache& c, int block, const int32_t* d_at, const float
 /// Bytes a cache of this shape occupies, for a budget line.
 /// `format` is a KvFormat; a bool still means F32 / F16.
 std::size_t kv_cache_bytes(int n_blocks, int kv_lora, int n_rot, int max_tokens, int format);
+
+/// Bytes occupied by a mixed sparse + SWA-ring KV cache.
+std::size_t kv_cache_bytes_swa(int n_blocks, int n_swa_blocks, int sliding_window, int kv_lora, int n_rot,
+                               int max_tokens, int format);
 
 }  // namespace strata::hy4_flash

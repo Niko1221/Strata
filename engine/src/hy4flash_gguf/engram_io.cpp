@@ -1,74 +1,659 @@
-// src/hy4flash_gguf/engram_io.cpp - the type guard between Engram's row numbers and the engine's row reader.
+// src/hy4flash_gguf/engram_io.cpp - deterministic async Engram SSD prefetcher (Windows
+// FILE_FLAG_OVERLAPPED + IOCP, Linux pread), 4 KiB page coalescing, bounded clock row cache,
+// layer-priority scheduling (1 -> 11 -> 21 -> 31), and strict Hy4.1 Shard-2 SHA-256 lock.
 #include "strata/hy4flash_gguf/engram_io.hpp"
 
+#include "strata/hy4flash_gguf/host_memory.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/ngram/ple_reader.hpp"
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace strata::hy4_flash {
+namespace {
+
+// ------------------------------------------------------------------ FIPS 180-4 SHA-256 (cleanroom, zero deps)
+struct Sha256 {
+    uint32_t h[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                     0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+    uint64_t bits = 0;
+    uint8_t buf[64]{};
+    std::size_t fill = 0;
+
+    static inline uint32_t rotr(uint32_t x, unsigned n) { return (x >> n) | (x << (32u - n)); }
+
+    void compress(const uint8_t blk[64]) {
+        static constexpr uint32_t K[64] = {
+            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+        };
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i)
+            w[i] = ((uint32_t) blk[4 * i] << 24) | ((uint32_t) blk[4 * i + 1] << 16) |
+                   ((uint32_t) blk[4 * i + 2] << 8) | (uint32_t) blk[4 * i + 3];
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t t1 = hh + S1 + ch + K[i] + w[i];
+            const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2 = S0 + maj;
+            hh = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    }
+
+    void update(const uint8_t* data, std::size_t n) {
+        bits += (uint64_t) n * 8ull;
+        if (fill > 0) {
+            const std::size_t take = std::min(n, 64 - fill);
+            std::memcpy(buf + fill, data, take);
+            fill += take;
+            data += take;
+            n -= take;
+            if (fill == 64) { compress(buf); fill = 0; }
+        }
+        while (n >= 64) { compress(data); data += 64; n -= 64; }
+        if (n > 0) { std::memcpy(buf, data, n); fill = n; }
+    }
+
+    std::string hex() {
+        uint8_t pad[64]{};
+        pad[0] = 0x80;
+        const std::size_t pad_len = (fill < 56) ? (56 - fill) : (120 - fill);
+        uint8_t len_be[8];
+        const uint64_t total_bits = bits;
+        for (int i = 0; i < 8; ++i) len_be[i] = (uint8_t) ((total_bits >> (56 - 8 * i)) & 0xffu);
+        update(pad, pad_len);
+        update(len_be, 8);
+        static const char kHex[] = "0123456789abcdef";
+        std::string out(64, '0');
+        for (int i = 0; i < 8; ++i)
+            for (int j = 0; j < 8; ++j)
+                out[8 * i + j] = kHex[(h[i] >> (28 - 4 * j)) & 0xfu];
+        return out;
+    }
+};
+
+// Bounded clock-eviction cache for hot Engram rows (262,144 rows x 96 B = 24 MiB RAM).
+class RowClockCache {
+public:
+    void init(std::size_t cap, uint32_t row_bytes) {
+        cap_ = cap;
+        row_bytes_ = row_bytes;
+        hand_ = 0;
+        map_.clear();
+        keys_.clear();
+        ref_.clear();
+        blocks_.clear();
+        map_.reserve(std::min<std::size_t>(cap, 1u << 18));
+    }
+
+    const uint8_t* find(uint64_t row_id) {
+        const auto it = map_.find(row_id);
+        if (it == map_.end()) return nullptr;
+        ref_[it->second] = 1;
+        return slot_ptr(it->second);
+    }
+
+    uint8_t* put(uint64_t row_id) {
+        if (cap_ == 0 || row_bytes_ == 0) return nullptr;
+        const auto it = map_.find(row_id);
+        if (it != map_.end()) {
+            ref_[it->second] = 1;
+            return slot_ptr(it->second);
+        }
+        uint32_t s = 0;
+        if (keys_.size() < cap_) {
+            s = (uint32_t) keys_.size();
+            if (s % kBlock == 0) blocks_.emplace_back(new uint8_t[(std::size_t) kBlock * row_bytes_]);
+            keys_.push_back(row_id);
+            ref_.push_back(1);
+        } else {
+            while (ref_[hand_]) {
+                ref_[hand_] = 0;
+                hand_ = (hand_ + 1) % (uint32_t) cap_;
+            }
+            s = hand_;
+            hand_ = (hand_ + 1) % (uint32_t) cap_;
+            map_.erase(keys_[s]);
+            keys_[s] = row_id;
+            ref_[s] = 1;
+        }
+        map_.emplace(row_id, s);
+        return slot_ptr(s);
+    }
+
+private:
+    static constexpr uint32_t kBlock = 4096;
+    uint8_t* slot_ptr(uint32_t s) { return blocks_[s / kBlock].get() + (std::size_t) (s % kBlock) * row_bytes_; }
+
+    std::size_t cap_ = 0;
+    uint32_t row_bytes_ = 0;
+    uint32_t hand_ = 0;
+    std::unordered_map<uint64_t, uint32_t> map_;
+    std::vector<uint64_t> keys_;
+    std::vector<uint8_t> ref_;
+    std::vector<std::unique_ptr<uint8_t[]>> blocks_;
+};
+
+constexpr uint64_t kPageBytes = 4096ULL;
+constexpr int kMaxOverlappedInflight = 64;
+
+struct PageRun {
+    uint64_t page_off = 0;
+    uint32_t byte_len = 0;
+};
+
+struct RowDest {
+    uint64_t row_id = 0;
+    uint64_t file_off = 0;
+    std::size_t dst_index = 0;
+};
+
+/// Build sorted, coalesced 4 KiB page reads for all missed rows (merging adjacent pages up to 64 KiB).
+void build_coalesced_pages(const std::vector<RowDest>& misses, uint32_t row_bytes, std::vector<PageRun>& runs) {
+    runs.clear();
+    if (misses.empty()) return;
+    std::vector<uint64_t> pages;
+    pages.reserve(misses.size() * 2);
+    for (const RowDest& m : misses) {
+        const uint64_t p0 = (m.file_off / kPageBytes) * kPageBytes;
+        const uint64_t p1 = ((m.file_off + row_bytes - 1) / kPageBytes) * kPageBytes;
+        pages.push_back(p0);
+        if (p1 != p0) pages.push_back(p1);
+    }
+    std::sort(pages.begin(), pages.end());
+    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+    for (uint64_t p : pages) {
+        if (!runs.empty() && p == runs.back().page_off + runs.back().byte_len &&
+            runs.back().byte_len + kPageBytes <= 65536u) {
+            runs.back().byte_len += (uint32_t) kPageBytes;
+        } else {
+            runs.push_back({p, (uint32_t) kPageBytes});
+        }
+    }
+}
+
+#ifdef _WIN32
+bool read_runs_win_overlapped(HANDLE hFile, HANDLE hIocp, const std::vector<PageRun>& runs,
+                              std::vector<std::vector<uint8_t>>& bufs, std::string& err) {
+    bufs.resize(runs.size());
+    if (runs.empty()) return true;
+
+    struct Slot {
+        OVERLAPPED ov{};
+        std::size_t run_idx = 0;
+        bool active = false;
+    };
+    const std::size_t max_live = std::min<std::size_t>(runs.size(), kMaxOverlappedInflight);
+    std::vector<Slot> slots(max_live);
+    std::size_t next_submit = 0, inflight = 0;
+
+    auto submit_one = [&](std::size_t slot_id) -> bool {
+        if (next_submit >= runs.size()) return true;
+        const std::size_t ri = next_submit++;
+        bufs[ri].resize(runs[ri].byte_len);
+        Slot& s = slots[slot_id];
+        std::memset(&s.ov, 0, sizeof(s.ov));
+        s.ov.Offset = (DWORD) (runs[ri].page_off & 0xffffffffull);
+        s.ov.OffsetHigh = (DWORD) (runs[ri].page_off >> 32);
+        s.run_idx = ri;
+        s.active = true;
+        DWORD got = 0;
+        const BOOL ok = ReadFile(hFile, bufs[ri].data(), runs[ri].byte_len, &got, &s.ov);
+        if (!ok) {
+            const DWORD gle = GetLastError();
+            if (gle != ERROR_IO_PENDING) {
+                err = "EngramRows(Win overlapped): ReadFile failed (err=" + std::to_string(gle) + ")";
+                return false;
+            }
+        }
+        ++inflight;
+        return true;
+    };
+
+    for (std::size_t s = 0; s < max_live; ++s)
+        if (!submit_one(s)) return false;
+
+    while (inflight > 0) {
+        DWORD transferred = 0;
+        ULONG_PTR key = 0;
+        LPOVERLAPPED ov = nullptr;
+        if (!GetQueuedCompletionStatus(hIocp, &transferred, &key, &ov, INFINITE)) {
+            const DWORD gle = GetLastError();
+            if (ov == nullptr || gle != ERROR_HANDLE_EOF) {
+                err = "EngramRows(Win IOCP): completion failed (err=" + std::to_string(gle) + ")";
+                return false;
+            }
+        }
+        --inflight;
+        const auto* slot_ptr = reinterpret_cast<const Slot*>(ov);
+        const std::size_t sid = (std::size_t) (slot_ptr - slots.data());
+        if (transferred < runs[slots[sid].run_idx].byte_len) {
+            // Tail page at EOF is zero-padded safely.
+            std::memset(bufs[slots[sid].run_idx].data() + transferred, 0,
+                        runs[slots[sid].run_idx].byte_len - transferred);
+        }
+        slots[sid].active = false;
+        if (next_submit < runs.size() && !submit_one(sid)) return false;
+    }
+    return true;
+}
+#else
+bool read_runs_posix_pread(int fd, const std::vector<PageRun>& runs,
+                           std::vector<std::vector<uint8_t>>& bufs, std::string& err) {
+    bufs.resize(runs.size());
+    for (std::size_t i = 0; i < runs.size(); ++i) {
+        bufs[i].resize(runs[i].byte_len);
+        std::size_t done = 0;
+        while (done < runs[i].byte_len) {
+            const ssize_t n = ::pread(fd, bufs[i].data() + done, runs[i].byte_len - done,
+                                      (off_t) (runs[i].page_off + done));
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) {
+                err = "EngramRows(POSIX pread): read failed (errno=" + std::to_string(errno) + ")";
+                return false;
+            }
+            if (n == 0) {
+                std::memset(bufs[i].data() + done, 0, runs[i].byte_len - done);
+                break;
+            }
+            done += (std::size_t) n;
+        }
+    }
+    return true;
+}
+#endif
+
+}  // namespace
 
 EngramIo engram_io_mode() {
     static const EngramIo mode = [] {
-        const char* v = std::getenv("STRATA_HY4_FLASH_ENGRAM_IO");
-        if (v != nullptr && std::strcmp(v, "direct") == 0) return EngramIo::Direct;
-        return EngramIo::Mmap;
+        if (const char* v = std::getenv("STRATA_HY4_FLASH_ENGRAM_IO")) {
+            if (std::strcmp(v, "direct") == 0) return EngramIo::Direct;
+            if (std::strcmp(v, "mmap") == 0) return EngramIo::Mmap;
+            if (std::strcmp(v, "async") == 0 || std::strcmp(v, "ssd") == 0) return EngramIo::AsyncSsd;
+        }
+        // Keep Shard 2 on SSD by default; auto-promote to RAM (Mmap) only when surplus RAM >= 192 GiB.
+        const uint64_t avail = host_available_memory();
+        constexpr uint64_t kPromoteThreshold = 192ULL << 30;
+        if (avail >= kPromoteThreshold) return EngramIo::Mmap;
+        return EngramIo::AsyncSsd;
     }();
     return mode;
 }
 
+bool verify_engram_shard2(const std::string& path, bool full_sha256, std::string& err) {
+    if (const char* e = std::getenv("STRATA_HY4_FLASH_VERIFY_SHARD2")) {
+        if (std::atoi(e) != 0) full_sha256 = true;
+    }
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        err = "verify_engram_shard2: cannot open " + path;
+        return false;
+    }
+#ifdef _WIN32
+    _fseeki64(f, 0, SEEK_END);
+    const uint64_t file_size = (uint64_t) _ftelli64(f);
+    _fseeki64(f, 0, SEEK_SET);
+#else
+    fseeko(f, 0, SEEK_END);
+    const uint64_t file_size = (uint64_t) ftello(f);
+    fseeko(f, 0, SEEK_SET);
+#endif
+    if (file_size < 192) {
+        std::fclose(f);
+        err = "verify_engram_shard2: file too small (" + std::to_string(file_size) + " B)";
+        return false;
+    }
+    uint8_t hdr[192]{};
+    if (std::fread(hdr, 1, sizeof(hdr), f) != sizeof(hdr) || std::memcmp(hdr, "GGUF", 4) != 0) {
+        std::fclose(f);
+        err = "verify_engram_shard2: invalid GGUF magic in " + path;
+        return false;
+    }
+    // Check non-zero payload samples (catches sparse zero placeholders immediately).
+    if (file_size >= 4096) {
+        uint8_t probe[4096]{};
+        bool any_nonzero = false;
+        const uint64_t offsets[3] = {192, file_size / 2, file_size - 4096};
+        for (uint64_t off : offsets) {
+#ifdef _WIN32
+            _fseeki64(f, (long long) off, SEEK_SET);
+#else
+            fseeko(f, (off_t) off, SEEK_SET);
+#endif
+            const std::size_t got = std::fread(probe, 1, sizeof(probe), f);
+            for (std::size_t i = 0; i < got; ++i)
+                if (probe[i] != 0) { any_nonzero = true; break; }
+        }
+        if (!any_nonzero) {
+            std::fclose(f);
+            err = "verify_engram_shard2: payload appears all-zero (sparse placeholder) in " + path;
+            return false;
+        }
+    }
+
+    if (full_sha256) {
+#ifdef _WIN32
+        _fseeki64(f, 0, SEEK_SET);
+#else
+        fseeko(f, 0, SEEK_SET);
+#endif
+        Sha256 sha;
+        std::vector<uint8_t> buf(4u << 20);
+        for (;;) {
+            const std::size_t n = std::fread(buf.data(), 1, buf.size(), f);
+            if (n == 0) break;
+            sha.update(buf.data(), n);
+        }
+        const std::string digest = sha.hex();
+        std::fclose(f);
+        if (digest == kHy40Shard2Sha256) {
+            err = "verify_engram_shard2: REJECTED Hy4.0 Shard-2 (" + digest +
+                  ") — byte length matches Hy4.1 but Engram weights are incompatible! Download Hy4.1 Shard-2 (" +
+                  std::string(kHy41Shard2Sha256) + ")";
+            return false;
+        }
+        if (file_size == kHy41Shard2Bytes && digest != kHy41Shard2Sha256) {
+            err = "verify_engram_shard2: SHA-256 mismatch for " + path + " (got " + digest + ", expected " +
+                  std::string(kHy41Shard2Sha256) + ")";
+            return false;
+        }
+        std::fprintf(stderr, "HY4_FLASH_ENGRAM_SHA256 verified OK (%s)\n", digest.c_str());
+        return true;
+    }
+
+    std::fclose(f);
+    return true;
+}
+
 struct EngramRows::Impl {
+    // Legacy Direct PleReader path
     ngram::PleReader reader;
+    bool use_ple = false;
+
+    // AsyncSsd deterministic prefetcher state
+    bool async_open = false;
+    std::string path;
+    uint64_t table_offset = 0;
     uint64_t n_rows = 0;
     uint32_t row_bytes = 0;
-    std::vector<uint32_t> ids32;   ///< the narrowed row numbers, reused so a step allocates nothing
+    std::vector<uint32_t> ids32;
+
+    std::mutex cache_mu;
+    RowClockCache row_cache;
+
+#ifdef _WIN32
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    HANDLE hIocp = nullptr;
+#else
+    int fd = -1;
+#endif
+
+    struct Ticket {
+        int slot = 0;
+        uint64_t gen = 0;
+        std::vector<int64_t> ids;
+        uint8_t* out = nullptr;
+        bool done = true;
+        bool ok = true;
+        std::string err;
+    };
+
+    std::mutex mu;
+    std::condition_variable cv_work, cv_done;
+    std::array<Ticket, kMaxPrioritySlots> slots{};
+    std::deque<int> queue;  // priority-ordered slot indices
+    std::atomic<uint64_t> generation{1};
+    bool quit = false;
+    std::thread worker;
+
+    void close_handles() {
+#ifdef _WIN32
+        if (hIocp != nullptr) { CloseHandle(hIocp); hIocp = nullptr; }
+        if (hFile != INVALID_HANDLE_VALUE) { CloseHandle(hFile); hFile = INVALID_HANDLE_VALUE; }
+#else
+        if (fd >= 0) { ::close(fd); fd = -1; }
+#endif
+    }
+
+    void stop_worker() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            quit = true;
+            queue.clear();
+        }
+        cv_work.notify_all();
+        if (worker.joinable()) worker.join();
+        close_handles();
+        async_open = false;
+    }
+
+    bool execute_gather(const int64_t* ids, std::size_t n, uint8_t* out, uint64_t expected_gen, std::string& err) {
+        if (n == 0) return true;
+        std::vector<RowDest> misses;
+        misses.reserve(n);
+        {
+            std::lock_guard<std::mutex> lk(cache_mu);
+            for (std::size_t i = 0; i < n; ++i) {
+                const int64_t id = ids[i];
+                uint8_t* dst = out + i * row_bytes;
+                if (id < 0 || (uint64_t) id >= n_rows) {
+                    std::memset(dst, 0, row_bytes);
+                    continue;
+                }
+                if (const uint8_t* hit = row_cache.find((uint64_t) id)) {
+                    std::memcpy(dst, hit, row_bytes);
+                } else {
+                    misses.push_back({(uint64_t) id, table_offset + (uint64_t) id * row_bytes, i});
+                }
+            }
+        }
+        if (misses.empty()) return true;
+        if (expected_gen != 0 && generation.load(std::memory_order_acquire) != expected_gen) return true;
+
+        std::vector<PageRun> runs;
+        build_coalesced_pages(misses, row_bytes, runs);
+        std::vector<std::vector<uint8_t>> bufs;
+#ifdef _WIN32
+        if (!read_runs_win_overlapped(hFile, hIocp, runs, bufs, err)) return false;
+#else
+        if (!read_runs_posix_pread(fd, runs, bufs, err)) return false;
+#endif
+        if (expected_gen != 0 && generation.load(std::memory_order_acquire) != expected_gen) return true;
+
+        // Scatter coalesced page bytes into destination rows and populate the clock cache.
+        std::lock_guard<std::mutex> lk(cache_mu);
+        for (const RowDest& m : misses) {
+            uint8_t* dst = out + m.dst_index * row_bytes;
+            std::size_t copied = 0;
+            uint64_t cur_off = m.file_off;
+            while (copied < row_bytes) {
+                // Binary search run containing cur_off
+                auto it = std::upper_bound(
+                    runs.begin(), runs.end(), cur_off,
+                    [](uint64_t off, const PageRun& r) { return off < r.page_off; });
+                if (it == runs.begin()) {
+                    err = "EngramRows: internal page coalescing lookup failed";
+                    return false;
+                }
+                --it;
+                const std::size_t idx = (std::size_t) (it - runs.begin());
+                const uint64_t rel = cur_off - it->page_off;
+                const std::size_t avail = (std::size_t) it->byte_len - (std::size_t) rel;
+                const std::size_t take = std::min(avail, (std::size_t) row_bytes - copied);
+                std::memcpy(dst + copied, bufs[idx].data() + rel, take);
+                copied += take;
+                cur_off += take;
+            }
+            if (uint8_t* slot = row_cache.put(m.row_id)) std::memcpy(slot, dst, row_bytes);
+        }
+        return true;
+    }
+
+    void worker_loop() {
+        for (;;) {
+            int slot_idx = -1;
+            uint64_t gen = 0;
+            std::vector<int64_t> ids;
+            uint8_t* out = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_work.wait(lk, [&] { return quit || !queue.empty(); });
+                if (quit) return;
+                // Always pick the lowest slot index (1 -> 11 -> 21 -> 31 priority order).
+                auto best_it = std::min_element(queue.begin(), queue.end());
+                slot_idx = *best_it;
+                queue.erase(best_it);
+                Ticket& tk = slots[(std::size_t) slot_idx];
+                gen = tk.gen;
+                ids = tk.ids;
+                out = tk.out;
+            }
+            std::string e;
+            const bool ok = execute_gather(ids.data(), ids.size(), out, gen, e);
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                Ticket& tk = slots[(std::size_t) slot_idx];
+                if (tk.gen == gen) {
+                    tk.ok = ok;
+                    tk.err = std::move(e);
+                    tk.done = true;
+                }
+            }
+            cv_done.notify_all();
+        }
+    }
+
+    ~Impl() { stop_worker(); }
 };
 
 EngramRows::EngramRows() : impl_(new Impl) {}
-
-EngramRows::~EngramRows() {
-    delete impl_;
-}
+EngramRows::~EngramRows() { delete impl_; }
 
 bool EngramRows::open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t row_bytes,
-                      std::string& err) {
-    if (impl_->reader.is_open()) return true;
-    // Check int64 Engram row IDs before narrowing to the reader's uint32 index.
-    if (n_rows == 0 || n_rows > (uint64_t) std::numeric_limits<uint32_t>::max()) {
-        err = "EngramRows: " + std::to_string(n_rows) +
-              " rows does not fit the reader's uint32 row numbers; staying on the mapping";
+                      std::string& err, bool verify_full_sha256) {
+    if (is_open()) return true;
+    if (n_rows == 0 || row_bytes == 0) {
+        err = "EngramRows: invalid table geometry";
         return false;
     }
-    if (row_bytes == 0 || row_bytes > ngram::PAGE) {
-        err = "EngramRows: a row is " + std::to_string(row_bytes) + " bytes and the reader wants at most one page";
+    if (!verify_engram_shard2(path, verify_full_sha256, err)) return false;
+
+    const EngramIo mode = engram_io_mode();
+    if (mode == EngramIo::Direct) {
+        if (n_rows > (uint64_t) std::numeric_limits<uint32_t>::max() || row_bytes > ngram::PAGE) {
+            err = "EngramRows(Direct): geometry outside PleReader limits";
+            return false;
+        }
+        const kernels::PleIoOptions io{};
+        if (!impl_->reader.open(path, table_offset, n_rows, io.max_inflight, io.cache_rows, err, io.io_thread,
+                                row_bytes))
+            return false;
+        impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
+        impl_->use_ple = true;
+        impl_->n_rows = n_rows;
+        impl_->row_bytes = row_bytes;
+        return true;
+    }
+
+    // AsyncSsd: Windows FILE_FLAG_OVERLAPPED + IOCP / Linux pread with 4 KiB page coalescing + clock row cache.
+#ifdef _WIN32
+    impl_->hFile = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                               OPEN_EXISTING, FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    if (impl_->hFile == INVALID_HANDLE_VALUE) {
+        err = "EngramRows: CreateFileA failed on " + path;
         return false;
     }
-    // The reader's own defaults, not new ones: `PleIoOptions` is where the engine states them, and the
-    // whole point of reusing it is to inherit its tuning rather than invent a second set of constants.
-    const kernels::PleIoOptions io{};
-    if (!impl_->reader.open(path, table_offset, n_rows, io.max_inflight, io.cache_rows, err, io.io_thread,
-                            row_bytes))
+    impl_->hIocp = CreateIoCompletionPort(impl_->hFile, nullptr, 1, 1);
+    if (impl_->hIocp == nullptr) {
+        impl_->close_handles();
+        err = "EngramRows: CreateIoCompletionPort failed";
         return false;
-    impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
+    }
+#else
+    impl_->fd = ::open(path.c_str(), O_RDONLY);
+    if (impl_->fd < 0) {
+        err = "EngramRows: open failed on " + path;
+        return false;
+    }
+#if defined(POSIX_FADV_RANDOM)
+    ::posix_fadvise(impl_->fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
+#endif
+    impl_->path = path;
+    impl_->table_offset = table_offset;
     impl_->n_rows = n_rows;
     impl_->row_bytes = row_bytes;
+    impl_->row_cache.init(262144, row_bytes);  // ~24 MiB hot n-gram row cache
+    impl_->quit = false;
+    impl_->use_ple = false;
+    impl_->async_open = true;
+    impl_->worker = std::thread([this] { impl_->worker_loop(); });
+    std::fprintf(stderr, "HY4_FLASH_ENGRAM_ASYNC_SSD opened (%s, rows=%llu, row_bytes=%u, cache=262144 rows)\n",
+                 path.c_str(), (unsigned long long) n_rows, row_bytes);
     return true;
 }
 
 bool EngramRows::is_open() const {
-    return impl_->reader.is_open();
+    return impl_->use_ple ? impl_->reader.is_open() : impl_->async_open;
 }
 
 void EngramRows::close() {
-    impl_->reader.close();
+    if (impl_->use_ple) {
+        impl_->reader.close();
+        impl_->use_ple = false;
+    }
+    if (impl_->async_open) impl_->stop_worker();
 }
 
 bool EngramRows::gather(const int64_t* ids, std::size_t n, uint8_t* out, std::string& err) {
-    if (!impl_->reader.is_open()) {
+    if (!is_open()) {
         err = "EngramRows: not open";
         return false;
     }
@@ -77,22 +662,77 @@ bool EngramRows::gather(const int64_t* ids, std::size_t n, uint8_t* out, std::st
         err = "EngramRows: null rows or destination";
         return false;
     }
-    impl_->ids32.resize(n);
-    for (std::size_t i = 0; i < n; ++i) {
-        const int64_t id = ids[i];
-        // Out of range becomes a row the reader will zero-fill, which is what the mapping path does for the
-        // same id. `valid[]` already carries the DEAD-token meaning and is applied by `engram_layer`.
-        impl_->ids32[i] = id >= 0 && (uint64_t) id < impl_->n_rows ? (uint32_t) id
-                                                                   : (uint32_t) impl_->n_rows;
+    if (impl_->use_ple) {
+        impl_->ids32.resize(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            const int64_t id = ids[i];
+            impl_->ids32[i] = id >= 0 && (uint64_t) id < impl_->n_rows ? (uint32_t) id : (uint32_t) impl_->n_rows;
+        }
+        const ngram::PleReader::Ticket t = impl_->reader.issue(impl_->ids32.data(), n, out);
+        return impl_->reader.collect(t, err);
     }
-    // S2 issues and collects together. Splitting them so the four tables' reads run under the blocks before
-    // each table is S4, and it is a change to the caller's structure, not to this shell.
-    const ngram::PleReader::Ticket t = impl_->reader.issue(impl_->ids32.data(), n, out);
-    return impl_->reader.collect(t, err);
+    return impl_->execute_gather(ids, n, out, 0, err);
+}
+
+bool EngramRows::prefetch_layer(int slot, const int64_t* ids, std::size_t n, uint8_t* out, std::string& err) {
+    if (!is_open()) {
+        err = "EngramRows::prefetch_layer: not open";
+        return false;
+    }
+    if (slot < 0 || slot >= kMaxPrioritySlots) {
+        err = "EngramRows::prefetch_layer: invalid slot " + std::to_string(slot);
+        return false;
+    }
+    if (impl_->use_ple) return gather(ids, n, out, err);
+    const uint64_t gen = impl_->generation.load(std::memory_order_acquire);
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        Impl::Ticket& tk = impl_->slots[(std::size_t) slot];
+        tk.slot = slot;
+        tk.gen = gen;
+        tk.ids.assign(ids, ids + n);
+        tk.out = out;
+        tk.done = false;
+        tk.ok = true;
+        tk.err.clear();
+        impl_->queue.push_back(slot);
+    }
+    impl_->cv_work.notify_one();
+    return true;
+}
+
+bool EngramRows::wait_layer(int slot, std::string& err) {
+    if (!is_open() || impl_->use_ple) return true;
+    if (slot < 0 || slot >= kMaxPrioritySlots) {
+        err = "EngramRows::wait_layer: invalid slot";
+        return false;
+    }
+    std::unique_lock<std::mutex> lk(impl_->mu);
+    impl_->cv_done.wait(lk, [&] { return impl_->slots[(std::size_t) slot].done || impl_->quit; });
+    const Impl::Ticket& tk = impl_->slots[(std::size_t) slot];
+    if (!tk.ok) {
+        err = tk.err;
+        return false;
+    }
+    return true;
+}
+
+void EngramRows::cancel_all() {
+    if (!impl_->async_open) return;
+    impl_->generation.fetch_add(1, std::memory_order_acq_rel);
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        impl_->queue.clear();
+        for (auto& tk : impl_->slots) {
+            tk.done = true;
+            tk.ok = true;
+        }
+    }
+    impl_->cv_done.notify_all();
 }
 
 const ngram::ReaderStats* EngramRows::stats() const {
-    return impl_->reader.is_open() ? &impl_->reader.stats() : nullptr;
+    return (impl_->use_ple && impl_->reader.is_open()) ? &impl_->reader.stats() : nullptr;
 }
 
 }  // namespace strata::hy4_flash

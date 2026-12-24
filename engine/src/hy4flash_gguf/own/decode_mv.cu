@@ -17,6 +17,7 @@
 //
 // Decode activation images (own_decode.hpp) must be 16-byte aligned.
 #include "strata/hy4flash_gguf/own_decode.hpp"
+#include "strata/hy4flash_gguf/arch_tuning.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -30,6 +31,27 @@
 
 namespace strata::hy4_flash::own {
 namespace {
+
+namespace iqtab {
+#define GGML_COMMON_IMPL_CUDA
+#include "strata/quant/strata-quant-common.h"
+}  // namespace iqtab
+
+__device__ __forceinline__ unsigned ksigns8(unsigned v) {
+    v &= 127u;
+    return v | ((static_cast<unsigned>(__popc(v)) & 1u) << 7);
+}
+
+__device__ __forceinline__ int sgn4(unsigned g, unsigned b) {
+    const unsigned lo = (((b & 15u) * 0x10204080u) & 0x80808080u) >> 7;
+    return static_cast<int>((g ^ (lo * 255u)) + lo);
+}
+
+__device__ __forceinline__ int q3k_scale(const unsigned char* sc, int is) {
+    const int lo = is < 8 ? (sc[is] & 15) : (sc[is - 8] >> 4);
+    const int hi = (sc[8 + (is & 3)] >> (2 * (is >> 2))) & 3;
+    return (lo | (hi << 4)) - 32;
+}
 
 #ifndef DEC_ABLATE
 #define DEC_ABLATE 0   // profiling ablations of the Q8_0 row loop (tools/hy4_flash/decode_ablate.cu): 1 no activation loads, 2 no weight loads
@@ -71,12 +93,24 @@ struct WType<kTypeQ8_0> {
     static constexpr int kBlockElems = 32, kBlockBytes = 34;
 };
 template <>
+struct WType<kTypeQ3_K> {
+    static constexpr int kBlockElems = 256, kBlockBytes = 110;
+};
+template <>
 struct WType<kTypeQ4_K> {
     static constexpr int kBlockElems = 256, kBlockBytes = 144;
 };
 template <>
 struct WType<kTypeQ6_K> {
     static constexpr int kBlockElems = 256, kBlockBytes = 210;
+};
+template <>
+struct WType<kTypeIQ2_XXS> {
+    static constexpr int kBlockElems = 256, kBlockBytes = 66;
+};
+template <>
+struct WType<kTypeIQ3_XXS> {
+    static constexpr int kBlockElems = 256, kBlockBytes = 98;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -291,11 +325,175 @@ __device__ __forceinline__ void row_q6_k(const char* const (&wr)[S], int nsb, co
     }
 }
 
+template <int NC, int S>
+__device__ __forceinline__ void row_q3_k(const char* const (&wr)[S], int nsb, const char* xb, size_t cs, int K, int nc,
+                                         int lane, float (&acc)[S][NC]) {
+    const int sbl = lane >> 3;
+    const int ib = lane & 7;
+    const int n = ib >> 2;
+    const int qj = ib & 3;
+#pragma unroll 1
+    for (int sb0 = 0; sb0 < nsb; sb0 += 4) {
+        const int sb = sb0 + sbl;
+        if (sb < nsb) {
+            int qv[S][8], s0[S], s1[S];
+            float d[S];
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                const char* p = wr[s] + 110 * sb;
+                d[s] = h2f(ld_u16(p + 108));
+                const unsigned char* scl = reinterpret_cast<const unsigned char*>(p + 96);
+                s0[s] = q3k_scale(scl, 8 * n + 2 * qj);
+                s1[s] = q3k_scale(scl, 8 * n + 2 * qj + 1);
+                const char* qs = p + 32 + 32 * n;
+#pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    const unsigned ql = (ld_u32_h(qs + 4 * t) >> (2 * qj)) & 0x03030303u;
+                    const unsigned neg = ((~ld_u32_h(p + 4 * t)) >> (4 * n + qj)) & 0x01010101u;
+                    qv[s][t] = static_cast<int>(ql | (neg * 0xFCu));
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                if (j < nc) {
+                    const char* xc = xb + j * cs;
+                    const size_t blk = 8 * (size_t) sb + ib;
+                    const float da = ld_f32(xc + K + 4 * blk);
+                    const int4 qa = ld_i32x4(xc + 32 * blk);
+                    const int4 qb = ld_i32x4(xc + 32 * blk + 16);
+#pragma unroll
+                    for (int s = 0; s < S; ++s) {
+                        int i0 = dp4a_s8(qv[s][0], qa.x, 0);
+                        i0 = dp4a_s8(qv[s][1], qa.y, i0);
+                        i0 = dp4a_s8(qv[s][2], qa.z, i0);
+                        i0 = dp4a_s8(qv[s][3], qa.w, i0);
+                        int i1 = dp4a_s8(qv[s][4], qb.x, 0);
+                        i1 = dp4a_s8(qv[s][5], qb.y, i1);
+                        i1 = dp4a_s8(qv[s][6], qb.z, i1);
+                        i1 = dp4a_s8(qv[s][7], qb.w, i1);
+                        const int isum = s0[s] * i0 + s1[s] * i1;
+                        acc[s][j] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(d[s], da), acc[s][j]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <int NC, int S>
+__device__ __forceinline__ void row_iq2_xxs(const char* const (&wr)[S], int nsb, const char* xb, size_t cs, int K, int nc,
+                                            int lane, float (&acc)[S][NC]) {
+    const int sbl = lane >> 3;
+    const int ib = lane & 7;
+#pragma unroll 1
+    for (int sb0 = 0; sb0 < nsb; sb0 += 4) {
+        const int sb = sb0 + sbl;
+        if (sb < nsb) {
+            int qv[S][8], sc[S];
+            float deff[S];
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                const char* p = wr[s] + 66 * sb;
+                deff[s] = __fmul_rn(h2f(ld_u16(p)), 0.125f);
+                const char* q = p + 2 + 8 * ib;
+                const unsigned a0 = ld_u32_h(q), a1 = ld_u32_h(q + 4);
+                sc[s] = 2 * static_cast<int>(a1 >> 28) + 1;
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const uint64_t g64 = iqtab::iq2xxs_grid[(a0 >> (8 * l)) & 255u];
+                    const unsigned sg = ksigns8(a1 >> (7 * l));
+                    qv[s][2 * l] = sgn4(static_cast<unsigned>(g64), sg);
+                    qv[s][2 * l + 1] = sgn4(static_cast<unsigned>(g64 >> 32), sg >> 4);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                if (j < nc) {
+                    const char* xc = xb + j * cs;
+                    const size_t blk = 8 * (size_t) sb + ib;
+                    const float da = ld_f32(xc + K + 4 * blk);
+                    const int4 qa = ld_i32x4(xc + 32 * blk);
+                    const int4 qb = ld_i32x4(xc + 32 * blk + 16);
+#pragma unroll
+                    for (int s = 0; s < S; ++s) {
+                        int isum = dp4a_s8(qv[s][0], qa.x, 0);
+                        isum = dp4a_s8(qv[s][1], qa.y, isum);
+                        isum = dp4a_s8(qv[s][2], qa.z, isum);
+                        isum = dp4a_s8(qv[s][3], qa.w, isum);
+                        isum = dp4a_s8(qv[s][4], qb.x, isum);
+                        isum = dp4a_s8(qv[s][5], qb.y, isum);
+                        isum = dp4a_s8(qv[s][6], qb.z, isum);
+                        isum = dp4a_s8(qv[s][7], qb.w, isum);
+                        acc[s][j] = __fmaf_rn(static_cast<float>(isum * sc[s]), __fmul_rn(deff[s], da), acc[s][j]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <int NC, int S>
+__device__ __forceinline__ void row_iq3_xxs(const char* const (&wr)[S], int nsb, const char* xb, size_t cs, int K, int nc,
+                                            int lane, float (&acc)[S][NC]) {
+    const int sbl = lane >> 3;
+    const int ib = lane & 7;
+#pragma unroll 1
+    for (int sb0 = 0; sb0 < nsb; sb0 += 4) {
+        const int sb = sb0 + sbl;
+        if (sb < nsb) {
+            int qv[S][8], sc[S];
+            float deff[S];
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                const char* p = wr[s] + 98 * sb;
+                deff[s] = __fmul_rn(h2f(ld_u16(p)), 0.25f);
+                const char* qs = p + 2;
+                const unsigned w0 = ld_u32_h(qs + 8 * ib), w1 = ld_u32_h(qs + 8 * ib + 4);
+                const unsigned aux = ld_u32_h(qs + 64 + 4 * ib);
+                sc[s] = 2 * static_cast<int>(aux >> 28) + 1;
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const unsigned w = l < 2 ? w0 : w1;
+                    const unsigned sh = 16u * (l & 1);
+                    const unsigned sg = ksigns8(aux >> (7 * l));
+                    qv[s][2 * l] = sgn4(iqtab::iq3xxs_grid[(w >> sh) & 255u], sg);
+                    qv[s][2 * l + 1] = sgn4(iqtab::iq3xxs_grid[(w >> (sh + 8)) & 255u], sg >> 4);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                if (j < nc) {
+                    const char* xc = xb + j * cs;
+                    const size_t blk = 8 * (size_t) sb + ib;
+                    const float da = ld_f32(xc + K + 4 * blk);
+                    const int4 qa = ld_i32x4(xc + 32 * blk);
+                    const int4 qb = ld_i32x4(xc + 32 * blk + 16);
+#pragma unroll
+                    for (int s = 0; s < S; ++s) {
+                        int isum = dp4a_s8(qv[s][0], qa.x, 0);
+                        isum = dp4a_s8(qv[s][1], qa.y, isum);
+                        isum = dp4a_s8(qv[s][2], qa.z, isum);
+                        isum = dp4a_s8(qv[s][3], qa.w, isum);
+                        isum = dp4a_s8(qv[s][4], qb.x, isum);
+                        isum = dp4a_s8(qv[s][5], qb.y, isum);
+                        isum = dp4a_s8(qv[s][6], qb.z, isum);
+                        isum = dp4a_s8(qv[s][7], qb.w, isum);
+                        acc[s][j] = __fmaf_rn(static_cast<float>(isum * sc[s]), __fmul_rn(deff[s], da), acc[s][j]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 template <int T, int NC, int S>
 __device__ __forceinline__ void row_dot(const char* const (&wr)[S], int n_in, size_t dsz, const char* xb, size_t cs, int nc,
                                         int lane, float (&acc)[S][NC]) {
     if constexpr (T == kTypeQ8_0) row_q8_0<NC, S>(wr, n_in / 32, xb, cs, n_in, nc, lane, acc);
+    else if constexpr (T == kTypeQ3_K) row_q3_k<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
     else if constexpr (T == kTypeQ4_K) row_q4_k<NC, S>(wr, n_in / 256, xb, cs, n_in, dsz, nc, lane, acc);
+    else if constexpr (T == kTypeIQ2_XXS) row_iq2_xxs<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
+    else if constexpr (T == kTypeIQ3_XXS) row_iq3_xxs<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
     else row_q6_k<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
 }
 
@@ -414,12 +612,38 @@ void launch(const DArgs& a, int grid_y_cap, cudaStream_t s) {
 /// R rows a warp amortise the activation loads (the L1 wavefronts that bound the multi-column kernels) over R rows of
 /// weights. R never changes a bit of the result (every row has its own accumulators and the same order), so it is
 /// picked from the launch size: up to RMAX, fewer when the launch would not fill the GPU with warps.
+const ArchTuning& cached_arch_tuning() {
+    static ArchTuning table[32];
+    static std::atomic<unsigned> ready{0};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
+        cudaGetLastError();
+        static const ArchTuning fallback = arch_tuning_for(0, 0, false, 0.0);
+        return fallback;
+    }
+    const unsigned bit = 1u << static_cast<unsigned>(dev);
+    if (!(ready.load(std::memory_order_acquire) & bit)) {
+        table[dev] = detect_arch_tuning(dev);
+        ready.fetch_or(bit, std::memory_order_release);
+    }
+    return table[dev];
+}
+
 template <int T, int NC, bool PAIR, int MODE, int RMAX>
 void launch_r(const DArgs& a, int cap, cudaStream_t s) {
+    const ArchTuning& at = cached_arch_tuning();
     int r = RMAX;
     const int forced = g_rows_override.load(std::memory_order_relaxed);
-    if (forced > 0) r = forced < RMAX ? forced : RMAX;
-    else while (r > 1 && (long long) ((a.n_out + r - 1) / r) * a.items * ((a.ncols + NC - 1) / NC) < 1024) r >>= 1;
+    if (forced > 0) {
+        r = forced < RMAX ? forced : RMAX;
+    } else {
+        const int arch_cap = (T == kTypeQ8_0) ? at.mmvq_rows_q8_0
+                           : (T == kTypeIQ2_XXS || T == kTypeIQ3_XXS) ? at.mmvq_rows_iq
+                                                                       : at.mmvq_rows_q4k;
+        if (arch_cap < r) r = arch_cap;
+        const int min_warps = at.mmvq_min_warps > 0 ? at.mmvq_min_warps : 1024;
+        while (r > 1 && (long long) ((a.n_out + r - 1) / r) * a.items * ((a.ncols + NC - 1) / NC) < min_warps) r >>= 1;
+    }
     if constexpr (RMAX >= 4) {
         if (r >= 4) return launch<T, NC, PAIR, MODE, 4>(a, cap, s);
     }
@@ -444,14 +668,27 @@ template <bool PAIR, int MODE>
 bool launch_type(int type, int nc_max, const DArgs& a, int cap, cudaStream_t s) {
     switch (type) {
         case kTypeQ8_0: launch_nc<kTypeQ8_0, PAIR, MODE>(nc_max, a, cap, s); return true;
+        case kTypeQ3_K: launch_nc<kTypeQ3_K, PAIR, MODE>(nc_max, a, cap, s); return true;
         case kTypeQ4_K: launch_nc<kTypeQ4_K, PAIR, MODE>(nc_max, a, cap, s); return true;
         case kTypeQ6_K: launch_nc<kTypeQ6_K, PAIR, MODE>(nc_max, a, cap, s); return true;
+        case kTypeIQ2_XXS: launch_nc<kTypeIQ2_XXS, PAIR, MODE>(nc_max, a, cap, s); return true;
+        case kTypeIQ3_XXS: launch_nc<kTypeIQ3_XXS, PAIR, MODE>(nc_max, a, cap, s); return true;
         default: return false;
     }
 }
 
 int block_elems(int type) { return type == kTypeQ8_0 ? 32 : 256; }
-int block_bytes(int type) { return type == kTypeQ8_0 ? 34 : type == kTypeQ4_K ? 144 : 210; }
+int block_bytes(int type) {
+    switch (type) {
+        case kTypeQ8_0: return 34;
+        case kTypeQ3_K: return 110;
+        case kTypeQ4_K: return 144;
+        case kTypeQ6_K: return 210;
+        case kTypeIQ2_XXS: return 66;
+        case kTypeIQ3_XXS: return 98;
+        default: return 0;
+    }
+}
 
 void check_shape(const char* who, int type, int n_in, int n_out, int ncols, const void* s) {
     if (s == nullptr) throw std::invalid_argument(std::string(who) + ": a stream is required");
@@ -528,7 +765,10 @@ bool run_window(const char* who, int type, const void* w1, size_t ws1, const voi
 
 void mmvq_set_rows_per_warp(int r) { g_rows_override.store(r, std::memory_order_relaxed); }
 
-bool mmvq_supported(int type) noexcept { return type == kTypeQ8_0 || type == kTypeQ4_K || type == kTypeQ6_K; }
+bool mmvq_supported(int type) noexcept {
+    return type == kTypeQ8_0 || type == kTypeQ3_K || type == kTypeQ4_K || type == kTypeQ6_K ||
+           type == kTypeIQ2_XXS || type == kTypeIQ3_XXS;
+}
 
 std::size_t mmvq_weight_bytes(int type, int n_in, int n_out) {
     switch (type) {
@@ -536,8 +776,11 @@ std::size_t mmvq_weight_bytes(int type, int n_in, int n_out) {
         case kTypeF16:
         case kTypeBF16: return (std::size_t) n_in * n_out * 2;
         case kTypeQ8_0:
+        case kTypeQ3_K:
         case kTypeQ4_K:
         case kTypeQ6_K:
+        case kTypeIQ2_XXS:
+        case kTypeIQ3_XXS:
             if (n_in % block_elems(type) != 0) throw std::invalid_argument("mmvq_weight_bytes: n_in is not a whole number of blocks");
             return (std::size_t) (n_in / block_elems(type)) * block_bytes(type) * (std::size_t) n_out;
         default: throw std::invalid_argument("mmvq_weight_bytes: unsupported weight type " + std::to_string(type));

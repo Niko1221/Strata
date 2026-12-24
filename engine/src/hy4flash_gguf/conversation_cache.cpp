@@ -73,7 +73,13 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
     const int common = shared_prefix(live, prompt, available);
     const int last = int(prompt.size()) - 1; // replay last prompt token for logits
     int best = aligned(std::min(common, last));
-    if (!slots_ || !budget_) return best;
+    // With bounded SWA rings, a live prefix can only be reused verbatim (or before the first wrap);
+    // otherwise reset the rings cleanly and re-prefill so no overwritten local window slots are exposed.
+    if (s.cache->has_rings() && best > 0 && best < available && available > s.cache->swa_window) {
+        kv_cache_reset(*s.cache, nullptr);
+        best = 0;
+    }
+    if (!slots_ || !budget_ || s.cache->has_rings()) return best;
 
     auto donor = entries_.end();
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {

@@ -570,7 +570,7 @@ __global__ __launch_bounds__(kBlock) void mla_scores_k(const float* __restrict__
                                                        const int32_t* __restrict__ kv_pos, int causal_window,
                                                        float kq_scale, float* __restrict__ prob) {
     // Read the live KV length from device memory during graph replay.
-    const int n_kv = d_n_kv != nullptr ? (int) *d_n_kv : n_kv_max;
+    const int n_kv = d_n_kv != nullptr ? min((int) *d_n_kv, n_kv_max) : n_kv_max;
     const int hi = (int) blockIdx.x;                 // head * n_tok + query
     const int h = hi / n_tok, i = hi % n_tok;
     if (h >= n_head) return;
@@ -649,7 +649,7 @@ __global__ __launch_bounds__(kBlock) void mla_attend_k(
     int kv_lora, int n_rot, int n_head, int n_tok, int n_kv_max, const int32_t* __restrict__ d_n_kv,
     const int32_t* __restrict__ q_pos, const int32_t* __restrict__ kv_pos, int causal_window,
     float kq_scale, float* __restrict__ latent) {
-    const int n_kv = d_n_kv != nullptr ? (int) *d_n_kv : n_kv_max;
+    const int n_kv = d_n_kv != nullptr ? min((int) *d_n_kv, n_kv_max) : n_kv_max;
     const int hi = (int) blockIdx.x;
     const int h = hi / n_tok, i = hi % n_tok;
     if (h >= n_head) return;
@@ -755,7 +755,7 @@ __global__ __launch_bounds__(kBlock) void mla_attend_split_k(
     int n_tok, int n_kv_max, int n_split, const int32_t* __restrict__ d_n_kv,
     const int32_t* __restrict__ q_pos, const int32_t* __restrict__ kv_pos, int causal_window,
     float kq_scale, float* __restrict__ part, float* __restrict__ pmd) {
-    const int n_kv = d_n_kv != nullptr ? (int) *d_n_kv : n_kv_max;
+    const int n_kv = d_n_kv != nullptr ? min((int) *d_n_kv, n_kv_max) : n_kv_max;
     const int bi = (int) blockIdx.x;
     const int s = bi % n_split;
     const int hi = bi / n_split;
@@ -879,7 +879,7 @@ __global__ __launch_bounds__(kBlock) void mla_attend_group_k(
     int n_tok, int n_kv_max, int n_split, const int32_t* __restrict__ d_n_kv,
     const int32_t* __restrict__ q_pos, const int32_t* __restrict__ kv_pos, int causal_window,
     float kq_scale, float* __restrict__ part, float* __restrict__ pmd) {
-    const int n_kv = d_n_kv != nullptr ? (int) *d_n_kv : n_kv_max;
+    const int n_kv = d_n_kv != nullptr ? min((int) *d_n_kv, n_kv_max) : n_kv_max;
     const int bi = (int) blockIdx.x;
     const int s = bi % n_split;
     const int gi = bi / n_split;                  // (head group, token)
@@ -1053,7 +1053,8 @@ __global__ void sel_scatter_k(const int32_t* sel_, const int32_t* kv_pos_, uint3
     const int32_t* STRATA_PDL_RESTRICT d_n_kv_q = d_n_kv_q_;   // MlaPerQuery::n_kv, or null
     pdl_trigger();
     pdl_wait();
-    const int n_kv = d_n_kv_q != nullptr ? d_n_kv_q[blockIdx.x] : d_n_kv != nullptr ? *d_n_kv : n_kv_max;
+    const int n_kv = d_n_kv_q != nullptr ? min((int) d_n_kv_q[blockIdx.x], n_kv_max)
+                                         : d_n_kv != nullptr ? min((int) *d_n_kv, n_kv_max) : n_kv_max;
     // Clear the query mask before setting any bits within the block.
     const int i = (int) blockIdx.x;                      // the query
     uint32_t* row = mask + (long long) i * words;
@@ -1081,7 +1082,7 @@ __global__ void sel_slots_k(const int32_t* sel_, const int32_t* kv_pos_, int32_t
     const int32_t* STRATA_PDL_RESTRICT d_n_kv_q = d_n_kv_q_;   // MlaPerQuery::n_kv, or null
     pdl_trigger();
     pdl_wait();
-    const int n_kv_all = d_n_kv != nullptr ? *d_n_kv : n_kv_max;
+    const int n_kv_all = d_n_kv != nullptr ? min((int) *d_n_kv, n_kv_max) : n_kv_max;
     const long long n = (long long) n_sel * n_tok;
     for (long long x = (long long) blockIdx.x * blockDim.x + threadIdx.x; x < n;
          x += (long long) gridDim.x * blockDim.x) {
@@ -1201,7 +1202,7 @@ __global__ __launch_bounds__(kBlock) void mla_weighted_v_k(const float* __restri
                                                            int kv_stride,
                                                            const int32_t* __restrict__ d_n_kv,
                                                            float* __restrict__ latent) {
-    const int n_kv = d_n_kv != nullptr ? (int) *d_n_kv : n_kv_max;
+    const int n_kv = d_n_kv != nullptr ? min((int) *d_n_kv, n_kv_max) : n_kv_max;
     const long long total = (long long) kv_lora * n_tok * n_head;
     for (long long x = blockIdx.x * (long long) blockDim.x + threadIdx.x; x < total;
          x += (long long) gridDim.x * blockDim.x) {

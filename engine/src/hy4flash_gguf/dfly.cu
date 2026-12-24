@@ -1,4 +1,5 @@
 #include "strata/hy4flash_gguf/dfly.hpp"
+#include "strata/hy4flash_gguf/dfly21_schema.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/hy4flash_gguf/attention.hpp"
@@ -23,20 +24,33 @@ namespace strata::hy4_flash {
 
 namespace {
 
-constexpr int kF32 = 0, kQ8_0 = 8;
+constexpr int kF32 = 0, kQ8_0 = 8, kBF16 = 30;
 constexpr int kThreads = 256;
-constexpr int kRows = DflyDrafter::kMaxK + 1;   // the widest block this build drafts
+constexpr int kRows = DflyDrafter::kMaxK + 1;   // 8 for DFly2.1 (block_size=8)
 
 unsigned blocks_for(long long n) {
     long long b = (n + kThreads - 1) / kThreads;
     return (unsigned) std::max(1LL, std::min(b, 65535LL));
 }
 
-/// x += d * g, the fusion's RAW gate: a learned vector, no sigmoid. Multiply then add, as two roundings, which
-/// is what the reference's ggml_mul + ggml_add are.
+/// x += d * g, the fusion's RAW gate: a learned vector, no sigmoid. Multiply then add, as two roundings.
 __global__ void gate_add_k(float* x, const float* d, const float* g, int n) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
         x[i] = __fadd_rn(x[i], __fmul_rn(d[i], g[i]));
+}
+
+/// DFly2.1 rank-128 logit residual: logits[i] += slot_scale[slot_idx] * delta[i].
+__global__ void scale_add_logits_k(float* logits, const float* delta, const float* slot_scales, int slot_idx, int n) {
+    const float sc = slot_scales[slot_idx];
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        logits[i] = __fmaf_rn(sc, delta[i], logits[i]);
+}
+
+/// Concatenate [h (n_embd); lc (lc_rank)] for DFly2.1 confidence_head [3200].
+__global__ void concat_conf_k(const float* h, const float* lc, float* dst, int n_embd, int lc_rank) {
+    const int total = n_embd + lc_rank;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += gridDim.x * blockDim.x)
+        dst[i] = i < n_embd ? h[i] : lc[i - n_embd];
 }
 
 __global__ void iota_k(int32_t* p, int n) {
@@ -86,14 +100,30 @@ enum LayerT {
     L_FFN_NORM, L_FFN_GATE, L_FFN_UP, L_FFN_DOWN, L_COUNT
 };
 enum GlobalT {
-    G_OUT_NORM, G_F_ENORM, G_F_HNORM, G_F_EH, G_F_GATE, G_C_HNORM, G_C_ENORM, G_C_GATE, G_C_UP, G_C_DOWN, G_CONF_W,
-    G_CONF_B, G_COUNT
+    G_OUT_NORM,
+    G_F_ENORM, G_F_HNORM, G_F_EH, G_F_GATE, G_F_GATE1, G_F_GATE2,
+    G_C_HNORM, G_C_ENORM, G_C_GATE, G_C_UP, G_C_DOWN,
+    G_LC_OUT, G_LC_SLOT_SCALE,
+    G_CONF_W, G_CONF_B,
+    G_COUNT
 };
-const char* kGlobalNames[] = {
-    "output_norm.weight", "dfly_fusion_enorm.weight", "dfly_fusion_hnorm.weight", "dfly_fusion_eh.weight",
-    "dfly_fusion_gate.weight", "dfly_correction_hnorm.weight", "dfly_correction_enorm.weight",
+const char* kGlobalNamesV1[] = {
+    "output_norm.weight",
+    "dfly_fusion_enorm.weight", "dfly_fusion_hnorm.weight", "dfly_fusion_eh.weight", "dfly_fusion_gate.weight",
+    nullptr, nullptr,
+    "dfly_correction_hnorm.weight", "dfly_correction_enorm.weight",
     "dfly_correction_gate.weight", "dfly_correction_up.weight", "dfly_correction_down.weight",
+    nullptr, nullptr,
     "dfly_confidence.weight", "dfly_confidence.bias",
+};
+const char* kGlobalNamesV2[] = {
+    dfly_schema::kV2OutputNorm,
+    dfly_schema::kV2FusionEnorm, dfly_schema::kV2FusionHnorm, dfly_schema::kV2FusionEh,
+    dfly_schema::kV2FusionGate, dfly_schema::kV2FusionGate1, dfly_schema::kV2FusionGate2,
+    dfly_schema::kV2LcHnorm, dfly_schema::kV2LcEnorm,
+    dfly_schema::kV2LcGate, dfly_schema::kV2LcUp, dfly_schema::kV2LcDown,
+    dfly_schema::kV2LcOut, dfly_schema::kV2LcSlotScale,
+    dfly_schema::kV2ConfWeight, dfly_schema::kV2ConfBias,
 };
 
 struct Expect {
@@ -153,8 +183,10 @@ bool dfly_context_from_capture(const DflyCapture& cap, int row, const std::array
 
 struct DflyDrafter::Impl {
     // ---- the drafter's hyper-parameters, from its file
+    int schema_ver = 1;
     int n_embd = 0, n_ff = 0, n_head = 0, q_lora = 0, kv_lora = 0, n_rot = 0, qk = 0, nope = 0, v_head = 0;
-    int n_corr = 0, top_k = 0, mask_id = -1;
+    int n_corr = 0, lc_rank = 0, lc_slots = 0, conf_dim = 0, top_k = 0, mask_id = -1;
+    bool fuse012 = false, has_lc = false, conf_with_lc = false;
     float eps = 0.f, rope_base = 0.f;
     std::array<int, 5> file_layers{};
     // ---- what the target geometry says, kept for bind
@@ -195,12 +227,12 @@ struct DflyDrafter::Impl {
     float *emask = nullptr, *e0 = nullptr, *eprev = nullptr;
     float *x = nullptr, *u = nullptr, *attn_out = nullptr, *t = nullptr, *ffn_out = nullptr, *hs = nullptr;
     void *u_q8 = nullptr, *t_q8 = nullptr, *f_q8 = nullptr, *ff_q8 = nullptr, *c_q8 = nullptr, *cff_q8 = nullptr,
-         *h_q8 = nullptr;
+         *h_q8 = nullptr, *lc_q8 = nullptr;
     float *f_in = nullptr, *f_delta = nullptr;
     void *proj_sc = nullptr, *abs_sc = nullptr, *att_sc = nullptr, *out_sc = nullptr;
     float *absorbed = nullptr, *kqv = nullptr, *gate = nullptr, *up = nullptr;
     float *c_in = nullptr, *cg = nullptr, *cu = nullptr, *c_delta = nullptr, *h_corr = nullptr, *logits = nullptr,
-          *conf = nullptr;
+          *lc_vec = nullptr, *lc_logits = nullptr, *conf_in = nullptr, *conf = nullptr;
 
     ~Impl() { release_binding(); if (arena) cudaFree(arena); }
 
@@ -224,6 +256,7 @@ bool DflyDrafter::loaded() const { return p_->is_loaded; }
 bool DflyDrafter::bound() const { return p_->is_bound; }
 const std::array<int, 5>& DflyDrafter::target_layers() const { return p_->is_bound ? p_->layers : p_->file_layers; }
 int DflyDrafter::max_drafts() const { return p_->max_drafts; }
+int DflyDrafter::schema_version() const { return p_->schema_ver; }
 int DflyDrafter::mask_id() const { return p_->mask_id; }
 int DflyDrafter::vocab() const { return p_->vocab; }
 std::size_t DflyDrafter::weight_bytes() const { return p_->arena_bytes; }
@@ -296,10 +329,16 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
                        kv_lora = u(A + "attention.kv_lora_rank"), key_len = u(A + "attention.key_length"),
                        val_len = u(A + "attention.value_length"), k_mla = u(A + "attention.key_length_mla"),
                        v_mla = u(A + "attention.value_length_mla"), n_rot = u(A + "rope.dimension_count"),
-                       top_k = u(A + "target_index_top_k"), n_corr = u(A + "hidden_correction_length"),
+                       top_k = u(A + "target_index_top_k"),
                        mask = u("tokenizer.ggml.mask_token_id");
+        const bool is_v2 = (schema == dfly_schema::kSchemaV2_Dfly21);
+        const uint64_t n_corr = is_v2 ? u(A + "logit_correction_length") : u(A + "hidden_correction_length");
+        const uint64_t lc_rank = is_v2 ? u(A + "logit_correction_rank") : 0;
+        const uint64_t lc_slots = is_v2 ? u(A + "logit_correction_num_slots") : 0;
         const bool causal = u(A + "attention.causal", MetaType::BOOL) != 0;
         const bool has_conf = u(A + "has_confidence_head", MetaType::BOOL) != 0;
+        const bool has_lc = is_v2 ? (u(A + "has_logit_correction", MetaType::BOOL) != 0) : false;
+        const bool conf_with_lc = is_v2 ? (u(A + "confidence_head_with_lc", MetaType::BOOL) != 0) : false;
         const float rope_base = fl(A + "rope.freq_base"), eps = fl(A + "attention.layer_norm_rms_epsilon");
         const std::string fusion = str(A + "mtp_fusion"), rope_layout = str(A + "rope_layout");
         const std::vector<uint64_t> kv_layers = arr(A + "target_kv_layers"),
@@ -307,14 +346,22 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
         const strata::MetaValue* toks = key("tokenizer.ggml.tokens");
         if (!bad.empty()) { err = P + bad.front(); return false; }
 
-        // ---- schema v1 semantics, then this build's limits, then agreement with the target
+        // ---- schema v1 (DFly2.0) and schema v2 (DFly2.1) semantics, then agreement with the target
         const auto need = [&](bool ok, const std::string& what) { if (!ok) bad.push_back(what); };
-        need(schema == 1, "schema_version " + std::to_string(schema) + ", expected 1");
+        need(schema == dfly_schema::kSchemaV1_Dfly20 || schema == dfly_schema::kSchemaV2_Dfly21,
+             "schema_version " + std::to_string(schema) + ", expected 1 (DFly2.0) or 2 (DFly2.1)");
         need(block_size >= 2, "block_size " + std::to_string(block_size) + " must be >= 2");
         if (block_size >= 2) m.max_drafts = (int) std::min<uint64_t>(block_size - 1, kMaxK);
         need(causal, "attention.causal is false; only the causal schema is supported");
         need(has_conf, "has_confidence_head is false");
-        need(fusion == "slot0", "mtp_fusion '" + fusion + "', expected 'slot0'");
+        if (is_v2) {
+            need(fusion == "fuse012", "mtp_fusion '" + fusion + "', expected 'fuse012' for DFly2.1");
+            need(has_lc, "has_logit_correction is false in schema v2");
+            need(lc_rank > 0 && lc_rank % 32 == 0, "logit_correction_rank must be a positive multiple of 32");
+            need(lc_slots >= (uint64_t) m.max_drafts, "logit_correction_num_slots smaller than max_drafts");
+        } else {
+            need(fusion == "slot0", "mtp_fusion '" + fusion + "', expected 'slot0' for DFly2.0");
+        }
         need(rope_layout == "norm_adjacent", "rope_layout '" + rope_layout + "', expected 'norm_adjacent'");
         need(n_layer == 5, "block_count " + std::to_string(n_layer) + ", expected 5");
         need(n_head_kv == 1, "head_count_kv must be 1");
@@ -347,65 +394,78 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
         // unknown keys of this architecture
         for (const auto& kv : f.metadata()) {
             if (kv.first.rfind(A, 0) != 0) continue;
-            static const char* known[] = {
-                "schema_version", "block_size", "attention.causal", "block_count", "context_length",
-                "embedding_length", "feed_forward_length", "attention.head_count", "attention.head_count_kv",
-                "attention.q_lora_rank", "attention.kv_lora_rank", "attention.key_length", "attention.value_length",
-                "attention.key_length_mla", "attention.value_length_mla", "rope.dimension_count", "rope.freq_base",
-                "attention.layer_norm_rms_epsilon", "target_kv_layers", "target_index_layers", "target_index_top_k",
-                "hidden_correction_length", "has_confidence_head", "mtp_fusion", "rope_layout",
-                "source_mrope_sections"};
             bool ok = false;
-            for (const char* k : known) ok = ok || kv.first == A + k;
+            for (const char* k : dfly_schema::kKnownArchKeys) ok = ok || kv.first == A + k;
             need(ok, "unknown key " + kv.first);
         }
         if (!bad.empty()) { err = P + bad.front() + (bad.size() > 1 ? " (+" + std::to_string(bad.size() - 1) + " more)" : ""); return false; }
 
+        m.schema_ver = (int) schema;
         m.n_embd = (int) n_embd; m.n_ff = (int) n_ff; m.n_head = (int) n_head; m.q_lora = (int) q_lora;
         m.kv_lora = (int) kv_lora; m.n_rot = (int) n_rot; m.qk = (int) k_mla; m.nope = (int) (k_mla - n_rot);
-        m.v_head = (int) v_mla; m.n_corr = (int) n_corr; m.top_k = (int) top_k; m.mask_id = (int) mask;
+        m.v_head = (int) v_mla; m.n_corr = (int) n_corr; m.lc_rank = (int) lc_rank; m.lc_slots = (int) lc_slots;
+        m.fuse012 = (fusion == "fuse012"); m.has_lc = has_lc; m.conf_with_lc = conf_with_lc;
+        m.conf_dim = (int) n_embd + (conf_with_lc ? (int) lc_rank : 0);
+        m.top_k = (int) top_k; m.mask_id = (int) mask;
         m.eps = eps; m.rope_base = rope_base; m.vocab = g.vocab_size; m.t_kpool = g.idx_kpool;
         for (int i = 0; i < 5; ++i) m.file_layers[(std::size_t) i] = (int) kv_layers[(std::size_t) i];
 
-        // ---- the 92 tensors: names, types, shapes, and nothing else
-        const uint64_t E = n_embd, H = n_head;
+        // ---- tensors: 92 (schema v1 DFly2.0) or 96 (schema v2 DFly2.1)
+        const uint64_t E = n_embd, H = n_head, V = (uint64_t) g.vocab_size;
+        const char* const* gnames = is_v2 ? kGlobalNamesV2 : kGlobalNamesV1;
+        // Matrix type may be Q8_0 (type 8) or BF16 (type 30); -1 in Expect means Q8_0 or BF16.
+        constexpr int kMatType = -1;
         std::vector<Expect> want;
         for (int i = 0; i < 5; ++i) {
             const std::string b = "blk." + std::to_string(i) + ".";
             const std::vector<Expect> l = {
                 {b + "attn_norm.weight", kF32, {E}},
-                {b + "attn_q_a.weight", kQ8_0, {E, q_lora}},
+                {b + "attn_q_a.weight", kMatType, {E, q_lora}},
                 {b + "attn_q_a_norm.weight", kF32, {q_lora}},
-                {b + "attn_q_b.weight", kQ8_0, {q_lora, H * k_mla}},
-                {b + "attn_kv_a_mqa.weight", kQ8_0, {E, kv_lora + n_rot}},
+                {b + "attn_q_b.weight", kMatType, {q_lora, H * k_mla}},
+                {b + "attn_kv_a_mqa.weight", kMatType, {E, kv_lora + n_rot}},
                 {b + "attn_kv_a_norm.weight", kF32, {kv_lora}},
-                {b + "attn_k_b.weight", kQ8_0, {k_mla - n_rot, kv_lora, H}},
-                {b + "attn_v_b.weight", kQ8_0, {kv_lora, v_mla, H}},
+                {b + "attn_k_b.weight", kMatType, {k_mla - n_rot, kv_lora, H}},
+                {b + "attn_v_b.weight", kMatType, {kv_lora, v_mla, H}},
                 {b + "attn_sinks.weight", kF32, {H}},
-                {b + "attn_gate.weight", kQ8_0, {E, H * v_mla}},
-                {b + "attn_output.weight", kQ8_0, {H * v_mla, E}},
+                {b + "attn_gate.weight", kMatType, {E, H * v_mla}},
+                {b + "attn_output.weight", kMatType, {H * v_mla, E}},
                 {b + "post_attention_norm.weight", kF32, {E}},
                 {b + "ffn_norm.weight", kF32, {E}},
-                {b + "ffn_gate.weight", kQ8_0, {E, n_ff}},
-                {b + "ffn_up.weight", kQ8_0, {E, n_ff}},
-                {b + "ffn_down.weight", kQ8_0, {n_ff, E}},
+                {b + "ffn_gate.weight", kMatType, {E, n_ff}},
+                {b + "ffn_up.weight", kMatType, {E, n_ff}},
+                {b + "ffn_down.weight", kMatType, {n_ff, E}},
             };
             want.insert(want.end(), l.begin(), l.end());
         }
-        const std::vector<Expect> gl = {
-            {kGlobalNames[G_OUT_NORM], kF32, {E}},
-            {kGlobalNames[G_F_ENORM], kF32, {E}},
-            {kGlobalNames[G_F_HNORM], kF32, {E}},
-            {kGlobalNames[G_F_EH], kQ8_0, {2 * E, E}},
-            {kGlobalNames[G_F_GATE], kF32, {E}},
-            {kGlobalNames[G_C_HNORM], kF32, {E}},
-            {kGlobalNames[G_C_ENORM], kF32, {E}},
-            {kGlobalNames[G_C_GATE], kQ8_0, {2 * E, n_corr}},
-            {kGlobalNames[G_C_UP], kQ8_0, {2 * E, n_corr}},
-            {kGlobalNames[G_C_DOWN], kQ8_0, {n_corr, E}},
-            {kGlobalNames[G_CONF_W], kF32, {E}},
-            {kGlobalNames[G_CONF_B], kF32, {1}},
+        std::vector<Expect> gl = {
+            {gnames[G_OUT_NORM], kF32, {E}},
+            {gnames[G_F_ENORM], kF32, {E}},
+            {gnames[G_F_HNORM], kF32, {E}},
+            {gnames[G_F_EH], kMatType, {2 * E, E}},
+            {gnames[G_F_GATE], kF32, {E}},
         };
+        if (is_v2) {
+            gl.push_back({gnames[G_F_GATE1], kF32, {E}});
+            gl.push_back({gnames[G_F_GATE2], kF32, {E}});
+            gl.push_back({gnames[G_C_HNORM], kF32, {E}});
+            gl.push_back({gnames[G_C_ENORM], kF32, {E}});
+            gl.push_back({gnames[G_C_GATE], kMatType, {2 * E, n_corr}});
+            gl.push_back({gnames[G_C_UP], kMatType, {2 * E, n_corr}});
+            gl.push_back({gnames[G_C_DOWN], kMatType, {n_corr, lc_rank}});
+            gl.push_back({gnames[G_LC_OUT], kMatType, {lc_rank, V}});
+            gl.push_back({gnames[G_LC_SLOT_SCALE], kF32, {lc_slots}});
+            gl.push_back({gnames[G_CONF_W], kF32, {(uint64_t) m.conf_dim}});
+            gl.push_back({gnames[G_CONF_B], kF32, {1}});
+        } else {
+            gl.push_back({gnames[G_C_HNORM], kF32, {E}});
+            gl.push_back({gnames[G_C_ENORM], kF32, {E}});
+            gl.push_back({gnames[G_C_GATE], kMatType, {2 * E, n_corr}});
+            gl.push_back({gnames[G_C_UP], kMatType, {2 * E, n_corr}});
+            gl.push_back({gnames[G_C_DOWN], kMatType, {n_corr, E}});
+            gl.push_back({gnames[G_CONF_W], kF32, {E}});
+            gl.push_back({gnames[G_CONF_B], kF32, {1}});
+        }
         want.insert(want.end(), gl.begin(), gl.end());
         if (f.tensors().size() != want.size()) {
             err = P + std::to_string(f.tensors().size()) + " tensors, expected " + std::to_string(want.size());
@@ -417,9 +477,12 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
             const strata::TensorInfo* t = f.find(x.name);
             if (t == nullptr) { err = P + "missing tensor " + x.name; return false; }
             std::vector<uint64_t> shape = t->shape;
-            if (x.name == kGlobalNames[G_CONF_W] && shape.size() == 2 && shape[1] == 1) shape.pop_back();
-            if ((int) t->type != x.type) {
-                err = P + x.name + " has type " + t->type_name() + ", expected " + (x.type == kF32 ? "F32" : "Q8_0");
+            if (x.name == gnames[G_CONF_W] && shape.size() == 2 && shape[1] == 1) shape.pop_back();
+            const bool type_match = x.type == kMatType ? ((int) t->type == kQ8_0 || (int) t->type == kBF16)
+                                                       : ((int) t->type == x.type);
+            if (!type_match) {
+                err = P + x.name + " has type " + t->type_name() + ", expected " +
+                      (x.type == kF32 ? "F32" : "Q8_0/BF16");
                 return false;
             }
             if (shape != x.shape) {
@@ -456,8 +519,15 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
                 const std::string n = "blk." + std::to_string(i) + "." + kLayerNames[l] + ".weight";
                 m.layer[i][l] = {(char*) m.arena + offset[n], (int) f.find(n)->type};
             }
-        for (int gi = 0; gi < G_COUNT; ++gi)
-            m.glob[gi] = {(char*) m.arena + offset[kGlobalNames[gi]], (int) f.find(kGlobalNames[gi])->type};
+        for (int gi = 0; gi < G_COUNT; ++gi) {
+            if (gnames[gi] != nullptr)
+                m.glob[gi] = {(char*) m.arena + offset[gnames[gi]], (int) f.find(gnames[gi])->type};
+            else
+                m.glob[gi] = {nullptr, 0};
+        }
+        std::fprintf(stderr, "HY4_FLASH_DFLY loaded schema=v%d (%s) block_size=%llu max_drafts=%d fusion=%s %zu MiB\n",
+                     m.schema_ver, is_v2 ? "DFly2.1" : "DFly2.0", (unsigned long long) block_size, m.max_drafts,
+                     fusion.c_str(), total >> 20);
     } catch (const std::exception& e) {
         err = P + e.what();
         return false;
@@ -552,6 +622,9 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         {(void**) &m.cg, f4(m.n_corr)}, {(void**) &m.cu, f4(m.n_corr)},
         {&m.cff_q8, own::act_size(m.n_corr, 1)},
         {(void**) &m.c_delta, f4(n)}, {(void**) &m.h_corr, f4(n)}, {&m.h_q8, own::act_size(n, 1)},
+        {(void**) &m.lc_vec, f4(std::max(32, m.lc_rank))}, {&m.lc_q8, own::act_size(std::max(32, m.lc_rank), 1)},
+        {(void**) &m.lc_logits, f4(m.has_lc ? m.vocab : 1)},
+        {(void**) &m.conf_in, f4(std::max(n, m.conf_dim))},
         {(void**) &m.logits, f4(m.vocab)}, {(void**) &m.conf, f4(DflyDrafter::kMaxK)},
     };
     std::size_t total = 0;
@@ -681,7 +754,11 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         pq.head_of = d_pq + w;
     }
 
-    // ---- x = E([anchor, MASK x k]); fusion into row 0 only
+    // ---- x = E([anchor, MASK x k]); fusion into slot 0 (DFly2.0) or slots 0, 1, 2 (DFly2.1 fuse012)
+    const auto mat_1 = [&](const Wt& wt, const float* xf, const void* xq, float* y, int ni, int no, int nc) {
+        if (wt.type == kBF16) own::bf16_gemv_cols(xf, static_cast<const uint16_t*>(wt.p), y, ni, no, nc, s);
+        else own::mmvq(wt.type, wt.p, xq, y, ni, no, nc, s);
+    };
     own::dequant_f32(tw.token_embd_type, tw.token_embd, anchor, 1, n, e0, s);
     check(cudaMemcpyAsync(x, e0, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "embedding");
     for (int j = 1; j < w; ++j)
@@ -689,9 +766,15 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
               "mask embedding");
     own::rms_norm_block(e0, F(G_F_ENORM), f_in, 1, n, eps, s);            // E first
     own::rms_norm_block(ctx.hidden, F(G_F_HNORM), f_in + n, 1, n, eps, s); // then H
-    own::quantize_act(f_in, f_q8, 2 * n, 1, s);
-    own::mmvq(glob[G_F_EH].type, glob[G_F_EH].p, f_q8, f_delta, 2 * n, n, 1, s);
+    if (glob[G_F_EH].type != kBF16) own::quantize_act(f_in, f_q8, 2 * n, 1, s);
+    mat_1(glob[G_F_EH], f_in, f_q8, f_delta, 2 * n, n, 1);
     gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x, f_delta, F(G_F_GATE), n);
+    if (fuse012) {
+        if (w > 1 && glob[G_F_GATE1].p != nullptr)
+            gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x + (std::size_t) n, f_delta, F(G_F_GATE1), n);
+        if (w > 2 && glob[G_F_GATE2].p != nullptr)
+            gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x + (std::size_t) 2 * n, f_delta, F(G_F_GATE2), n);
+    }
 
     // ---- five layers
     const float kq_scale = 1.0f / std::sqrt((float) qk);
@@ -754,25 +837,51 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         const float* prev = j == 1 ? e0 : eprev;
         own::rms_norm_block(hj, F(G_C_HNORM), c_in, 1, n, eps, s);       // H first
         own::rms_norm_block(prev, F(G_C_ENORM), c_in + n, 1, n, eps, s); // then E
-        own::quantize_act(c_in, c_q8, 2 * n, 1, s);
-        own::mmvq(glob[G_C_GATE].type, glob[G_C_GATE].p, c_q8, cg, 2 * n, n_corr, 1, s);
-        own::mmvq(glob[G_C_UP].type, glob[G_C_UP].p, c_q8, cu, 2 * n, n_corr, 1, s);
+        if (glob[G_C_GATE].type != kBF16 || glob[G_C_UP].type != kBF16)
+            own::quantize_act(c_in, c_q8, 2 * n, 1, s);
+        mat_1(glob[G_C_GATE], c_in, c_q8, cg, 2 * n, n_corr, 1);
+        mat_1(glob[G_C_UP], c_in, c_q8, cu, 2 * n, n_corr, 1);
         own::swiglu_quantize_act(cg, cu, cff_q8, n_corr, 1, s);
-        own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, c_delta, n_corr, n, 1, s);
-        check(cudaMemcpyAsync(h_corr, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "h copy");
-        kernels::add_inplace(h_corr, c_delta, n, s);
-        if (tw.output_type == 30) {
-            // The shared BF16 head consumes the original F32 activation, as in the target.
-            own::bf16_gemv_cols(h_corr, static_cast<const uint16_t*>(tw.output), logits,
-                                             n, vocab, 1, s);
+
+        if (has_lc) {
+            // DFly2.1 Schema v2: rank-128 logit_correction + confidence_head([hj; lc])
+            own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, lc_vec, n_corr, lc_rank, 1, s);
+            // Base logits from target shared output head over hj
+            if (tw.output_type == kBF16) {
+                own::bf16_gemv_cols(hj, static_cast<const uint16_t*>(tw.output), logits, n, vocab, 1, s);
+            } else {
+                own::quantize_act(hj, h_q8, n, 1, s);
+                own::mmvq(tw.output_type, tw.output, h_q8, logits, n, vocab, 1, s);
+            }
+            // Low-rank logit correction residual: logits += slot_scale[j - 1] * out_proj(lc_vec)
+            if (glob[G_LC_OUT].type != kBF16) own::quantize_act(lc_vec, lc_q8, lc_rank, 1, s);
+            mat_1(glob[G_LC_OUT], lc_vec, lc_q8, lc_logits, lc_rank, vocab, 1);
+            scale_add_logits_k<<<blocks_for(vocab), kThreads, 0, s>>>(logits, lc_logits, F(G_LC_SLOT_SCALE), j - 1, vocab);
+
+            kernels::argmax_rows(logits, 1, vocab, arg_sc, d_ids + (j - 1), s);
+            kernels::logits_nonfinite_rows(logits, 1, vocab, d_flags + (std::size_t) (j - 1) * kernels::kNonfiniteBlocks, s);
+
+            if (conf_with_lc) {
+                concat_conf_k<<<blocks_for(n + lc_rank), kThreads, 0, s>>>(hj, lc_vec, conf_in, n, lc_rank);
+                confidence_k<<<1, kThreads, 0, s>>>(conf_in, F(G_CONF_W), F(G_CONF_B), conf + (j - 1), n + lc_rank);
+            } else {
+                confidence_k<<<1, kThreads, 0, s>>>(hj, F(G_CONF_W), F(G_CONF_B), conf + (j - 1), n);
+            }
         } else {
-            own::quantize_act(h_corr, h_q8, n, 1, s);
-            own::mmvq(tw.output_type, tw.output, h_q8, logits, n, vocab, 1, s);
+            // DFly2.0 Schema v1: hidden_correction
+            own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, c_delta, n_corr, n, 1, s);
+            check(cudaMemcpyAsync(h_corr, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "h copy");
+            kernels::add_inplace(h_corr, c_delta, n, s);
+            if (tw.output_type == kBF16) {
+                own::bf16_gemv_cols(h_corr, static_cast<const uint16_t*>(tw.output), logits, n, vocab, 1, s);
+            } else {
+                own::quantize_act(h_corr, h_q8, n, 1, s);
+                own::mmvq(tw.output_type, tw.output, h_q8, logits, n, vocab, 1, s);
+            }
+            kernels::argmax_rows(logits, 1, vocab, arg_sc, d_ids + (j - 1), s);
+            kernels::logits_nonfinite_rows(logits, 1, vocab, d_flags + (std::size_t) (j - 1) * kernels::kNonfiniteBlocks, s);
+            confidence_k<<<1, kThreads, 0, s>>>(h_corr, F(G_CONF_W), F(G_CONF_B), conf + (j - 1), n);
         }
-        kernels::argmax_rows(logits, 1, vocab, arg_sc, d_ids + (j - 1), s);
-        kernels::logits_nonfinite_rows(logits, 1, vocab, d_flags + (std::size_t) (j - 1) * kernels::kNonfiniteBlocks, s);
-        // The confidence head consumes the corrected hidden state.
-        confidence_k<<<1, kThreads, 0, s>>>(h_corr, F(G_CONF_W), F(G_CONF_B), conf + (j - 1), n);
         if (j < k) {
             row_by_id_k<<<blocks_for((int) emb_row_bytes), kThreads, 0, s>>>(
                 (const uint8_t*) tw.token_embd, emb_row_bytes, d_ids + (j - 1), vocab, emb_row);

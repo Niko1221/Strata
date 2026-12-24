@@ -16,6 +16,22 @@
 namespace strata::hy4_flash::own {
 namespace {
 
+namespace iqtab {
+#define GGML_COMMON_IMPL_CUDA
+#include "strata/quant/strata-quant-common.h"
+}  // namespace iqtab
+
+__device__ __forceinline__ unsigned ksigns8_misc(unsigned v) {
+    v &= 127u;
+    return v | ((static_cast<unsigned>(__popc(v)) & 1u) << 7);
+}
+
+__device__ __forceinline__ int q3k_scale_misc(const unsigned char* sc, int is) {
+    const int lo = is < 8 ? (sc[is] & 15) : (sc[is - 8] >> 4);
+    const int hi = (sc[8 + (is & 3)] >> (2 * (is >> 2))) & 3;
+    return (lo | (hi << 4)) - 32;
+}
+
 constexpr int kThreads = 128;
 
 unsigned grid_for(long long n, int threads = kThreads) { return (unsigned) std::max<long long>(1, (n + threads - 1) / threads); }
@@ -139,6 +155,48 @@ __global__ void dequant_k(int type, const unsigned char* blocks, long long row0,
             const int sc = (int) (signed char) b[192 + 8 * n + 2 * p + (l >> 4)];
             const float d = half_bits(b[208] | (b[209] << 8));
             v = __fmul_rn(__fmul_rn(d, (float) sc), (float) q);
+            break;
+        }
+        case kTypeQ3_K: {
+            const unsigned char* b = blocks + (r * (cols / 256) + c / 256) * 110;
+            const int i = c & 255, ib = i >> 5, l = i & 31;
+            const int n = ib >> 2, qj = ib & 3;
+            const int ql = (b[32 + 32 * n + l] >> (2 * qj)) & 3;
+            const int hm = (b[l] >> (4 * n + qj)) & 1;
+            const int q = ql - (hm ? 0 : 4);
+            const int sc = q3k_scale_misc(b + 96, 8 * n + 2 * qj + (l >> 4));
+            const float d = half_bits(b[108] | (b[109] << 8));
+            v = __fmul_rn(__fmul_rn(d, (float) sc), (float) q);
+            break;
+        }
+        case kTypeIQ2_XXS: {
+            const unsigned char* b = blocks + (r * (cols / 256) + c / 256) * 66;
+            const int i = c & 255, ib = i >> 5, l = (i >> 3) & 3, j = i & 7;
+            const unsigned char* q = b + 2 + 8 * ib;
+            const unsigned aux = (unsigned) q[4] | ((unsigned) q[5] << 8) | ((unsigned) q[6] << 16) | ((unsigned) q[7] << 24);
+            const uint64_t g64 = iqtab::iq2xxs_grid[q[l]];
+            const int mag = (int) ((g64 >> (8 * j)) & 0xffu);
+            const unsigned sg = ksigns8_misc(aux >> (7 * l));
+            const int sgn = ((sg >> j) & 1u) ? -1 : 1;
+            const int sc = 2 * (int) (aux >> 28) + 1;
+            const float d = __fmul_rn(half_bits(b[0] | (b[1] << 8)), 0.125f);
+            v = __fmul_rn(__fmul_rn(d, (float) sc), (float) (sgn * mag));
+            break;
+        }
+        case kTypeIQ3_XXS: {
+            const unsigned char* b = blocks + (r * (cols / 256) + c / 256) * 98;
+            const int i = c & 255, ib = i >> 5, l = (i >> 3) & 3, j = i & 7;
+            const unsigned char* qs = b + 2;
+            const unsigned gidx = qs[8 * ib + 2 * l + (j >> 2)];
+            const unsigned g32 = iqtab::iq3xxs_grid[gidx];
+            const int mag = (int) ((g32 >> (8 * (j & 3))) & 0xffu);
+            const unsigned char* ap = qs + 64 + 4 * ib;
+            const unsigned aux = (unsigned) ap[0] | ((unsigned) ap[1] << 8) | ((unsigned) ap[2] << 16) | ((unsigned) ap[3] << 24);
+            const unsigned sg = ksigns8_misc(aux >> (7 * l));
+            const int sgn = ((sg >> j) & 1u) ? -1 : 1;
+            const int sc = 2 * (int) (aux >> 28) + 1;
+            const float d = __fmul_rn(half_bits(b[0] | (b[1] << 8)), 0.25f);
+            v = __fmul_rn(__fmul_rn(d, (float) sc), (float) (sgn * mag));
             break;
         }
         case kTypeBF16: {
@@ -270,10 +328,13 @@ void moe_combine_multi(const float* parts, const float* weights, const float* sh
 
 bool dequant_f32(int type, const void* blocks, std::int64_t row0, std::int64_t rows, std::int64_t cols, float* out,
                  void* stream) {
-    const bool known = type == kTypeQ8_0 || type == kTypeQ4_K || type == kTypeQ6_K || type == kTypeBF16 ||
+    const bool known = type == kTypeQ8_0 || type == kTypeQ3_K || type == kTypeQ4_K || type == kTypeQ6_K ||
+                       type == kTypeIQ2_XXS || type == kTypeIQ3_XXS || type == kTypeBF16 ||
                        type == kTypeF16 || type == kTypeF32;
     if (!known || stream == nullptr || rows < 1 || cols < 1) return false;
-    if ((type == kTypeQ8_0 && cols % 32 != 0) || ((type == kTypeQ4_K || type == kTypeQ6_K) && cols % 256 != 0)) return false;
+    const bool b256 = type == kTypeQ3_K || type == kTypeQ4_K || type == kTypeQ6_K ||
+                      type == kTypeIQ2_XXS || type == kTypeIQ3_XXS;
+    if ((type == kTypeQ8_0 && cols % 32 != 0) || (b256 && cols % 256 != 0)) return false;
     const long long n = rows * cols;
     dequant_k<<<grid_for(n, 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         type, static_cast<const unsigned char*>(blocks), row0, rows, cols, out);

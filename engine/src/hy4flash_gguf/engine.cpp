@@ -1,4 +1,7 @@
 // hy4-flash model loading, inference and verification benchmarks.
+#include "strata/hy4flash_gguf/arch_tuning.hpp"
+#include "strata/hy4flash_gguf/engram_io.hpp"
+#include "strata/hy4flash_gguf/host_memory.hpp"
 #include "strata/hy4flash_gguf/engine.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
@@ -631,6 +634,37 @@ int run_impl(int argc, char** argv) {
     }
 
     ForwardOptions fo{};
+    const ArchTuning arch_cfg = detect_arch_tuning();
+    fo.decode_graphs = arch_cfg.decode_graphs_default;
+    if (has_flag(argc, argv, "--decode-graphs")) fo.decode_graphs = true;
+    if (has_flag(argc, argv, "--no-decode-graphs")) fo.decode_graphs = false;
+    if (const char* gm = flag_value(argc, argv, "--gpu-mode")) {
+        const std::string mode(gm);
+        if (mode == "single") fo.gpu_mode = 0;
+        else if (mode == "peer") fo.gpu_mode = 1;
+        else if (mode == "layer-split") fo.gpu_mode = 2;
+        else {
+            std::fprintf(stderr, "hy4_flash: --gpu-mode expects single, peer, or layer-split (got '%s')\n", gm);
+            return 2;
+        }
+    }
+    if (const char* ls = flag_value(argc, argv, "--layer-split")) {
+        fo.layer_split_spec = ls;
+        if (fo.gpu_mode == 0) fo.gpu_mode = 2;
+    }
+    if (fo.gpu_mode != 0) {
+        // Multi-GPU peer / layer-split cleanly disables single-GPU decode graph capture.
+        fo.decode_graphs = false;
+        if (own::peer_device() < 0) {
+            int n_dev = 0, primary = 0;
+            if (cudaGetDeviceCount(&n_dev) == cudaSuccess && n_dev >= 2 && cudaGetDevice(&primary) == cudaSuccess) {
+                const int peer = (primary == 0) ? 1 : 0;
+                device_options_reset.armed = true;
+                own::set_peer_device(peer);
+                own::set_peer_portable(true);
+            }
+        }
+    }
     fo.resident_experts = has_flag(argc, argv, "--resident-experts");
     if (has_flag(argc, argv, "--expert-host") || std::getenv("STRATA_HY4_FLASH_EXPERT_HOST_GIB")) {
         std::fprintf(stderr, "hy4_flash: remove --expert-host / STRATA_HY4_FLASH_EXPERT_HOST_GIB; "
@@ -642,6 +676,7 @@ int run_impl(int argc, char** argv) {
                              "positive budgets must be at least one byte\n");
         return 2;
     }
+    const bool verify_shard2_flag = has_flag(argc, argv, "--verify-shard2");
 
     std::string guard, shape;
     Geometry g;
@@ -658,6 +693,22 @@ int run_impl(int argc, char** argv) {
                 return 2;
             }
             shape = describe(g);
+            if (verify_shard2_flag) {
+                const TensorInfo* et = model.find("per_layer_token_embd.weight");
+                if (et != nullptr) {
+                    for (std::size_t si = 0; si < model.size(); ++si) {
+                        const std::string& sp = model.shard(si).path();
+                        if (sp.find("00002") != std::string::npos || (model.size() > 1 && si > 0)) {
+                            std::string verr;
+                            if (!verify_engram_shard2(sp, true, verr)) {
+                                std::fprintf(stderr, "\nhy4_flash: %s\n", verr.c_str());
+                                return 2;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
         }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "hy4_flash: %s: %s\n", path, e.what());
@@ -670,15 +721,12 @@ int run_impl(int argc, char** argv) {
         return 2;
     }
 
-    // Check the pack against the GGUF before loading weights.
-    const char* pack = flag_value(argc, argv, "--pack");
-    if (pack == nullptr) {
-        std::fprintf(stderr, "\nhy4_flash: --pack DIR is needed to load the weights (build one with "
-                             "tools/iq_pack.py)\n");
-        return 2;
-    }
+    // --pack DIR is optional: when omitted, the engine runs directly from the GGUF shards
+    // (reading hy_v4_flash.engram.token_map straight from GGUF metadata with zero conversion).
+    const char* pack_arg = flag_value(argc, argv, "--pack");
+    const char* pack = pack_arg != nullptr ? pack_arg : "";
     std::string err;
-    {
+    if (pack_arg != nullptr) {
         Loaded loaded;
         if (!load_pack(pack, path, g, loaded, err)) {
             std::fprintf(stderr, "\nhy4_flash: %s\n", err.c_str());
@@ -696,8 +744,28 @@ int run_impl(int argc, char** argv) {
         std::printf("  experts        layout read: %lld ordinals, block_base %lld\n",
                     (long long) cpu::expert_layout().n_layers,
                     (long long) cpu::expert_layout().block_base);
+    } else {
+        std::printf("  weights        direct GGUF mode (zero conversion, arch=%s, graphs=%s, gpu_mode=%s)\n",
+                    arch_cfg.name, fo.decode_graphs ? "on" : "off",
+                    fo.gpu_mode == 1 ? "peer" : fo.gpu_mode == 2 ? "layer-split" : "single");
+    }
 
-    } // The validated loader weights are not consumed by forward_prefill.
+    // Automatic whole-PC VRAM expert budget when --expert-vram is omitted (zero env vars).
+    if (fo.expert_vram_bytes == 0) {
+        std::size_t free_vram = 0, total_vram = 0;
+        if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess && free_vram > (6ull << 30)) {
+            // Reserve headroom for dense trunk (~5.5 GiB), KV cache, scratch, and optional drafter.
+            const std::size_t reserve_vram = total_vram >= (16ull << 30) ? (8ull << 30) : (5ull << 30);
+            if (free_vram > reserve_vram + (2ull << 30)) {
+                fo.expert_vram_bytes = free_vram - reserve_vram;
+            }
+        }
+        const uint64_t avail_ram = host_available_memory();
+        // On hosts with < 100 GiB free RAM, split GPU+RAM residency avoids double-storing experts.
+        if (!has_flag(argc, argv, "--no-resident-experts") && avail_ram > 0 && avail_ram < (100ull << 30)) {
+            fo.resident_experts = true;
+        }
+    }
 
     // Run a forward pass when input tokens are supplied.
     const bool serving = has_flag(argc, argv, "--serve");
@@ -756,14 +824,26 @@ int run_impl(int argc, char** argv) {
         if (const char* v = flag_value(argc, argv, "--context")) reserve = std::max(64, std::atoi(v));
     }
     if (const char* e = std::getenv("HY4_FLASH_DIRECT_CONTEXT")) reserve = std::max(reserve, std::atoi(e));
+    std::vector<uint8_t> sliding_mask((std::size_t) n_blocks, 0);
+    int n_swa_blocks = 0;
+    for (int i = 0; i < n_blocks; ++i) {
+        if (g.layers[(std::size_t) i].attention == Attention::Sliding) {
+            sliding_mask[(std::size_t) i] = 1;
+            ++n_swa_blocks;
+        }
+    }
     KvCache cache;
-    if (!kv_cache_init(cache, n_blocks, g.kv_lora_rank, g.rope_dim, reserve, err)) {
+    if (!kv_cache_init_swa(cache, n_blocks, g.kv_lora_rank, g.rope_dim, reserve, kv_cache_format_default(),
+                           sliding_mask, g.sliding_window, err)) {
         std::fprintf(stderr, "\nhy4_flash: %s\n", err.c_str());
         return 2;
     }
-    std::printf("  kv cache       %d positions x %d blocks x %d latent = %.1f MiB%s\n", reserve, n_blocks,
-                g.kv_lora_rank + g.rope_dim,
-                (double) kv_cache_bytes(n_blocks, g.kv_lora_rank, g.rope_dim, reserve, kv_format(cache)) / (1024.0 * 1024.0),
+    std::printf("  kv cache       %d positions x %d blocks (%d SWA ring + %d sparse) x %d latent = %.1f MiB%s\n",
+                reserve, n_blocks, cache.has_rings() ? n_swa_blocks : 0,
+                cache.has_rings() ? (n_blocks - n_swa_blocks) : n_blocks, g.kv_lora_rank + g.rope_dim,
+                (double) kv_cache_bytes_swa(n_blocks, cache.has_rings() ? n_swa_blocks : 0, g.sliding_window,
+                                            g.kv_lora_rank, g.rope_dim, reserve, kv_format(cache)) /
+                    (1024.0 * 1024.0),
                 kv_format(cache) == kKvQ8 ? " (Q8_0 latent, F16 rope)" : kv_format(cache) == kKvF16 ? " (F16)" : " (F32)");
 
 
@@ -1663,6 +1743,7 @@ int run_impl(int argc, char** argv) {
     const char* draft_kind = flag_value(argc, argv, "--draft");
     std::string draft_model;
     int draft_max = 3;
+    bool draft_max_explicit = false;
     DflyWindow draft_window = DflyWindow::fixed;
     if (draft_kind != nullptr) {
         if (std::string(draft_kind) != "dfly") {
@@ -1692,6 +1773,7 @@ int run_impl(int argc, char** argv) {
                 return 2;
             }
             draft_max = (int) k;
+            draft_max_explicit = true;
         }
         if (const char* v = flag_value(argc, argv, "--draft-window")) {
             if (!dfly_window_parse(v, draft_window)) {
@@ -1706,6 +1788,13 @@ int run_impl(int argc, char** argv) {
                has_flag(argc, argv, "--draft-window")) {
         std::fprintf(stderr, "\nhy4_flash: --draft-model / --draft-max / --draft-window need --draft dfly\n");
         return 2;
+    }
+    VisionMode vision_mode = VisionMode::Auto;
+    if (const char* vm = flag_value(argc, argv, "--vision-mode")) {
+        if (!parse_vision_mode(vm, vision_mode)) {
+            std::fprintf(stderr, "hy4_flash: --vision-mode expects auto, cpu, or gpu (got '%s')\n", vm);
+            return 2;
+        }
     }
     if (serving) {
         // Keep the loaded weights and cache alive across requests.
@@ -1731,10 +1820,14 @@ int run_impl(int argc, char** argv) {
         if (const char* shard = flag_value(argc, argv, "--vision-shard")) {
 #ifdef STRATA_HY4_FLASH_VISION
             ss.vision_shard = shard;
+            ss.vision_mode = vision_mode;
             if (!probe_vision(shard, err)) {
                 std::fprintf(stderr, "hy4-flash vision: %s\n", err.c_str());
                 return 2;
             }
+            const VisionMode resolved_vm = resolve_vision_mode(vision_mode);
+            std::printf("  vision         %s (mode=%s -> backend=%s)\n", shard,
+                        vision_mode_name(vision_mode), vision_mode_name(resolved_vm));
 #else
             std::fprintf(stderr, "This build has no hy4-flash vision encoder\n");
             return 2;
@@ -1769,8 +1862,12 @@ int run_impl(int argc, char** argv) {
                 std::fprintf(stderr, "\nhy4_flash: --draft dfly: %s\n", derr.c_str());
                 return 2;
             }
-            std::printf("  draft          dfly, k <= %d, window %s, %s; every request, sample-and-match\n",
-                        draft_max, dfly_window_name(draft_window), draft_model.c_str());
+            if (!draft_max_explicit && dfly_rt.drafter.schema_version() >= 2) {
+                draft_max = DflyDrafter::kMaxK;
+            }
+            std::printf("  draft          dfly v2.%d, k <= %d, window %s, %s; every request, sample-and-match\n",
+                        dfly_rt.drafter.schema_version() >= 2 ? 1 : 0, draft_max, dfly_window_name(draft_window),
+                        draft_model.c_str());
             std::fflush(stdout);
             ss.dfly = &dfly_rt;
             ss.dfly_model = &draft_model;
@@ -1786,6 +1883,15 @@ int run_impl(int argc, char** argv) {
                     (unsigned long long) sampler.seed());
     if (draft_kind != nullptr) {
         if (draft_max > 0) {
+            // Auto-promote default draft_max to 7 for DFly2.1 (schema_version >= 2) in CLI mode too.
+            if (!draft_max_explicit) {
+                try {
+                    const GgufFile df(draft_model);
+                    if (const MetaValue* sv = df.get("dfly.schema_version"); sv && sv->u >= 2) {
+                        draft_max = DflyDrafter::kMaxK;
+                    }
+                } catch (...) {}
+            }
             // The seed the plain path resolved (a random one when none was given), so the Dfly loop's sampler
             // draws the same numbers the plain loop below would.
             SamplerConfig dsc = sc;

@@ -11,13 +11,36 @@ namespace strata::hy4_flash::pgemm {
 
 namespace {
 
-constexpr int kF32 = 0, kF16 = 1, kQ8_0 = 8, kQ4_K = 12, kQ6_K = 14, kBF16 = 30;
+namespace iqtab {
+#define GGML_COMMON_IMPL_CUDA
+#include "strata/quant/strata-quant-common.h"
+}  // namespace iqtab
+
+constexpr int kF32 = 0, kF16 = 1, kQ8_0 = 8, kQ3_K = 11, kQ4_K = 12, kQ6_K = 14, kIQ2_XXS = 16, kIQ3_XXS = 18, kBF16 = 30;
 
 constexpr __host__ __device__ int block_elems(int t) { return t == kQ8_0 ? 32 : 256; }
-constexpr __host__ __device__ int block_bytes(int t) { return t == kQ8_0 ? 34 : (t == kQ4_K ? 144 : 210); }
+constexpr __host__ __device__ int block_bytes(int t) {
+    return t == kQ8_0 ? 34 : t == kQ3_K ? 110 : t == kQ4_K ? 144 : t == kIQ2_XXS ? 66 : t == kIQ3_XXS ? 98 : 210;
+}
 
 __device__ __forceinline__ float h2f(const std::uint8_t* p) {
     return __half2float(__ushort_as_half(static_cast<unsigned short>(p[0] | (p[1] << 8))));
+}
+
+__device__ __forceinline__ std::uint32_t ld32_u(const std::uint8_t* p) {
+    return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+           (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+}
+
+__device__ __forceinline__ unsigned ksigns8_dg(unsigned v) {
+    v &= 127u;
+    return v | ((static_cast<unsigned>(__popc(v)) & 1u) << 7);
+}
+
+__device__ __forceinline__ int q3k_scale_dg(const std::uint8_t* sc, int is) {
+    const int lo = is < 8 ? (sc[is] & 15) : (sc[is - 8] >> 4);
+    const int hi = (sc[8 + (is & 3)] >> (2 * (is >> 2))) & 3;
+    return (lo | (hi << 4)) - 32;
 }
 
 /// The elements of one unit of a row: Q8_0 block (32), Q4_K sub-block (32), Q6_K sub-block (16), as float32.
@@ -47,6 +70,56 @@ __device__ __forceinline__ void decode_unit(const std::uint8_t* rowp, long u, fl
         for (int l = 0; l < 32; ++l) {
             const int q = h == 0 ? (qs[l] & 15) : (qs[l] >> 4);
             v[l] = __fsub_rn(__fmul_rn(ds, static_cast<float>(q)), mm);
+        }
+    } else if constexpr (TYPE == kQ3_K) {
+        const std::uint8_t* b = rowp + (u >> 3) * 110;
+        const int ib = static_cast<int>(u & 7), n = ib >> 2, qj = ib & 3;
+        const float d = h2f(b + 108);
+        const float ds0 = __fmul_rn(d, static_cast<float>(q3k_scale_dg(b + 96, 8 * n + 2 * qj)));
+        const float ds1 = __fmul_rn(d, static_cast<float>(q3k_scale_dg(b + 96, 8 * n + 2 * qj + 1)));
+        const std::uint8_t* qs = b + 32 + 32 * n;
+#pragma unroll
+        for (int l = 0; l < 32; ++l) {
+            const int ql = (qs[l] >> (2 * qj)) & 3;
+            const int hm = (b[l] >> (4 * n + qj)) & 1;
+            const int q = ql - (hm ? 0 : 4);
+            v[l] = __fmul_rn(l < 16 ? ds0 : ds1, static_cast<float>(q));
+        }
+    } else if constexpr (TYPE == kIQ2_XXS) {
+        const std::uint8_t* b = rowp + (u >> 3) * 66;
+        const int ib = static_cast<int>(u & 7);
+        const std::uint8_t* q = b + 2 + 8 * ib;
+        const std::uint32_t aux = ld32_u(q + 4);
+        const float dl = __fmul_rn(__fmul_rn(h2f(b), 0.125f), static_cast<float>(2 * static_cast<int>(aux >> 28) + 1));
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t g64 = iqtab::iq2xxs_grid[q[l]];
+            const unsigned sg = ksigns8_dg(aux >> (7 * l));
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int mag = static_cast<int>((g64 >> (8 * j)) & 0xffu);
+                const float sgn = ((sg >> j) & 1u) ? -1.0f : 1.0f;
+                v[8 * l + j] = __fmul_rn(dl, sgn * static_cast<float>(mag));
+            }
+        }
+    } else if constexpr (TYPE == kIQ3_XXS) {
+        const std::uint8_t* b = rowp + (u >> 3) * 98;
+        const int ib = static_cast<int>(u & 7);
+        const std::uint8_t* qs = b + 2;
+        const std::uint32_t aux = ld32_u(qs + 64 + 4 * ib);
+        const float dl = __fmul_rn(__fmul_rn(h2f(b), 0.25f), static_cast<float>(2 * static_cast<int>(aux >> 28) + 1));
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const std::uint32_t g0 = iqtab::iq3xxs_grid[qs[8 * ib + 2 * l]];
+            const std::uint32_t g1 = iqtab::iq3xxs_grid[qs[8 * ib + 2 * l + 1]];
+            const unsigned sg = ksigns8_dg(aux >> (7 * l));
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int m0 = static_cast<int>((g0 >> (8 * j)) & 0xffu);
+                const int m1 = static_cast<int>((g1 >> (8 * j)) & 0xffu);
+                v[8 * l + j] = __fmul_rn(dl, (((sg >> j) & 1u) ? -1.0f : 1.0f) * static_cast<float>(m0));
+                v[8 * l + 4 + j] = __fmul_rn(dl, (((sg >> (j + 4)) & 1u) ? -1.0f : 1.0f) * static_cast<float>(m1));
+            }
         }
     } else {
         const std::uint8_t* b = rowp + (u >> 4) * 210;
@@ -136,8 +209,11 @@ bool dequant_dispatch(int type, const void* w, long row0, long rows, long cols, 
     if (rows <= 0 || cols <= 0 || w == nullptr || dst == nullptr) return false;
     switch (type) {
         case kQ8_0: return launch_q<kQ8_0, HALF>(w, row0, rows, cols, dst, st);
+        case kQ3_K: return launch_q<kQ3_K, HALF>(w, row0, rows, cols, dst, st);
         case kQ4_K: return launch_q<kQ4_K, HALF>(w, row0, rows, cols, dst, st);
         case kQ6_K: return launch_q<kQ6_K, HALF>(w, row0, rows, cols, dst, st);
+        case kIQ2_XXS: return launch_q<kIQ2_XXS, HALF>(w, row0, rows, cols, dst, st);
+        case kIQ3_XXS: return launch_q<kIQ3_XXS, HALF>(w, row0, rows, cols, dst, st);
         case kF32: return launch_simple<kF32, HALF>(w, row0, rows, cols, dst, st);
         case kF16: return launch_simple<kF16, HALF>(w, row0, rows, cols, dst, st);
         case kBF16: return launch_simple<kBF16, HALF>(w, row0, rows, cols, dst, st);
@@ -148,7 +224,8 @@ bool dequant_dispatch(int type, const void* w, long row0, long rows, long cols, 
 }  // namespace
 
 bool dequant_supported(int type) {
-    return type == kQ8_0 || type == kQ4_K || type == kQ6_K || type == kF32 || type == kF16 || type == kBF16;
+    return type == kQ8_0 || type == kQ3_K || type == kQ4_K || type == kQ6_K ||
+           type == kIQ2_XXS || type == kIQ3_XXS || type == kF32 || type == kF16 || type == kBF16;
 }
 
 bool dequant_f32(int type, const void* w, std::int64_t row0, std::int64_t rows, std::int64_t cols, float* dst, void* stream) {
