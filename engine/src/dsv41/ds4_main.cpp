@@ -119,6 +119,7 @@ void usage() {
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--profile-readonly] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark-gguf FILE.gguf] [--dspark-block N] [--dspark-conf F] [--experts N|auto]\n"
                  "           [--vision on|off] [--vision-mode auto|cpu|gpu] [--vision-resident (--serve: keep the picture tower on the card; default: in RAM between pictures)] [--mmap-experts on|off|auto] [--decode-graphs on|off] [--parallel N (--serve: N conversations at once)]\n"
+                 "           [--lora FILE.gguf [--lora-scale F] | --lora-scaled FILE.gguf:F]\n"
                  "           (--ids I,J,... [--images FILE] [--n N] [--dump-logits FILE] | --serve\n"
                  "           | --encode-image FILE.rgb --size WxH --dump-image OUT\n"
                  "           | --pack-info)\n");
@@ -2738,6 +2739,24 @@ int main(int argc, char** argv) {
         else if (a == "--profile-run") prof_ids = val("--profile-run");
         else if (a == "--spec-eval") spec_ids = val("--spec-eval");
         else if (a == "--serve") serve_mode = true;
+        else if (a == "--lora") o.lora = val("--lora");
+        else if (a == "--lora-scale") o.lora_scale = (float) std::atof(val("--lora-scale").c_str());
+        else if (a == "--lora-scaled") {
+            const std::string spec = val("--lora-scaled");
+            const size_t colon = spec.rfind(':');
+            if (colon == std::string::npos || colon == 0 || colon + 1 >= spec.size()) {
+                std::fprintf(stderr, "--lora-scaled expects PATH:SCALE\n");
+                return 2;
+            }
+            char* endp = nullptr;
+            const float sc = std::strtof(spec.c_str() + colon + 1, &endp);
+            if (!endp || *endp != '\0') {
+                std::fprintf(stderr, "--lora-scaled invalid scale in %s\n", spec.c_str());
+                return 2;
+            }
+            o.lora = spec.substr(0, colon);
+            o.lora_scale = sc;
+        }
         else if (a == "--parallel") {   // (--serve: conversations at once)
             o.seqs = std::atoi(val("--parallel").c_str());
             if (o.seqs < 1 || o.seqs > 8) {
