@@ -190,11 +190,15 @@ inline ArchTuning arch_tuning(HipArch a) {
 
 // ---- Low-level device decode helpers ----
 __device__ __forceinline__ uint16_t ld16u(const uint8_t* p) {
-    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+    uint16_t v;
+    memcpy(&v, p, 2);
+    return v;
 }
 
 __device__ __forceinline__ uint32_t ld32u(const uint8_t* p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
 }
 
 __device__ __forceinline__ float fp16_f32(uint16_t bits) {
@@ -335,9 +339,13 @@ __device__ __forceinline__ void decode_8_f32(const uint8_t* __restrict__ rp, int
     } else if constexpr (FMT == FMT_G_Q8_0) {
         const uint8_t* blk = rp + (size_t)(sb_idx * 8 + ib) * 34;
         const float d = fp16_f32(ld16u(blk));
-        const int8_t* q = (const int8_t*)(blk + 2 + l * 8);
+        const uint32_t q0 = ld32u(blk + 2 + l * 8);
+        const uint32_t q1 = ld32u(blk + 6 + l * 8);
 #pragma unroll
-        for (int j = 0; j < 8; ++j) w[j] = d * (float)q[j];
+        for (int j = 0; j < 4; ++j) {
+            w[j]     = d * (float)(int8_t)((q0 >> (8 * j)) & 0xFFu);
+            w[j + 4] = d * (float)(int8_t)((q1 >> (8 * j)) & 0xFFu);
+        }
     } else if constexpr (FMT == FMT_G_Q4_K) {
         const uint8_t* b = rp + (size_t)sb_idx * 144;
         uint8_t sc, mn;
@@ -345,11 +353,15 @@ __device__ __forceinline__ void decode_8_f32(const uint8_t* __restrict__ rp, int
         const float ds = fp16_f32(ld16u(b)) * (float)sc;
         const float dm = fp16_f32(ld16u(b + 2)) * (float)mn;
         const uint8_t* qs = b + 16 + ((ib >> 1) << 5) + l * 8;
-        const bool hi = (ib & 1) != 0;
+        const uint32_t u0 = ld32u(qs);
+        const uint32_t u1 = ld32u(qs + 4);
+        const int sh = (ib & 1) ? 4 : 0;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int q = hi ? (qs[j] >> 4) : (qs[j] & 0xF);
-            w[j] = ds * (float)q - dm;
+        for (int j = 0; j < 4; ++j) {
+            const int q0 = (int)((u0 >> (8 * j + sh)) & 0xFu);
+            const int q1 = (int)((u1 >> (8 * j + sh)) & 0xFu);
+            w[j]     = fmaf(ds, (float)q0, -dm);
+            w[j + 4] = fmaf(ds, (float)q1, -dm);
         }
     } else if constexpr (FMT == FMT_G_Q6_K) {
         const uint8_t* b = rp + (size_t)sb_idx * 210;
@@ -363,12 +375,17 @@ __device__ __forceinline__ void decode_8_f32(const uint8_t* __restrict__ rp, int
         const int8_t sc = ((const int8_t*)(b + 192 + h128 * 8))[is + 2 * qgrp];
         const float eff = d * (float)sc;
         const int qh_sh = 2 * qgrp;
-        const bool hi4 = qgrp >= 2;
+        const int ql_sh = (qgrp >= 2) ? 4 : 0;
+        const uint32_t ql0 = ld32u(ql), ql1 = ld32u(ql + 4);
+        const uint32_t qh0 = ld32u(qh), qh1 = ld32u(qh + 4);
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int lo = hi4 ? (ql[j] >> 4) : (ql[j] & 0xF);
-            const int hi = (qh[j] >> qh_sh) & 3;
-            w[j] = eff * (float)((lo | (hi << 4)) - 32);
+        for (int j = 0; j < 4; ++j) {
+            const int lo0 = (int)((ql0 >> (8 * j + ql_sh)) & 0xFu);
+            const int hi0 = (int)((qh0 >> (8 * j + qh_sh)) & 3u);
+            const int lo1 = (int)((ql1 >> (8 * j + ql_sh)) & 0xFu);
+            const int hi1 = (int)((qh1 >> (8 * j + qh_sh)) & 3u);
+            w[j]     = eff * (float)((lo0 | (hi0 << 4)) - 32);
+            w[j + 4] = eff * (float)((lo1 | (hi1 << 4)) - 32);
         }
     } else if constexpr (FMT == FMT_G_Q3_K) {
         const uint8_t* b = rp + (size_t)sb_idx * 110;
@@ -382,11 +399,16 @@ __device__ __forceinline__ void decode_8_f32(const uint8_t* __restrict__ rp, int
         const uint8_t* hm = b + l0;
         const int qsh = 2 * j32;
         const int hsh = 4 * n128 + j32;
+        const uint32_t qs0 = ld32u(qs), qs1 = ld32u(qs + 4);
+        const uint32_t hm0 = ld32u(hm), hm1 = ld32u(hm + 4);
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int q2 = (qs[j] >> qsh) & 3;
-            const int mb = (hm[j] >> hsh) & 1;
-            w[j] = eff * (float)(q2 - (mb ? 0 : 4));
+        for (int j = 0; j < 4; ++j) {
+            const int q2_0 = (int)((qs0 >> (8 * j + qsh)) & 3u);
+            const int mb_0 = (int)((hm0 >> (8 * j + hsh)) & 1u);
+            const int q2_1 = (int)((qs1 >> (8 * j + qsh)) & 3u);
+            const int mb_1 = (int)((hm1 >> (8 * j + hsh)) & 1u);
+            w[j]     = eff * (float)(q2_0 - (mb_0 ? 0 : 4));
+            w[j + 4] = eff * (float)(q2_1 - (mb_1 ? 0 : 4));
         }
     } else if constexpr (FMT == FMT_G_IQ2_XXS) {
         const uint8_t* b = rp + (size_t)sb_idx * 66;
@@ -394,25 +416,30 @@ __device__ __forceinline__ void decode_8_f32(const uint8_t* __restrict__ rp, int
         const uint32_t aux = ld32u(gidx + 4);
         const float db = fp16_f32(ld16u(b)) * (0.5f + (float)(aux >> 28)) * 0.25f;
         const uint64_t gval = gqtab::iq2xxs_grid[gidx[l]];
+        const uint32_t g0 = (uint32_t)gval;
+        const uint32_t g1 = (uint32_t)(gval >> 32);
         const uint32_t sgn = ksigns_even8(aux >> (7 * l));
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const float mag = (float)((gval >> (8 * j)) & 0xFFu);
-            w[j] = ((sgn >> j) & 1u) ? -db * mag : db * mag;
+        for (int j = 0; j < 4; ++j) {
+            const float m0 = (float)((g0 >> (8 * j)) & 0xFFu);
+            const float m1 = (float)((g1 >> (8 * j)) & 0xFFu);
+            w[j]     = (((sgn >> j) & 1u)       ? -db : db) * m0;
+            w[j + 4] = (((sgn >> (j + 4)) & 1u) ? -db : db) * m1;
         }
     } else if constexpr (FMT == FMT_G_IQ3_XXS) {
         const uint8_t* b = rp + (size_t)sb_idx * 98;
         const uint32_t aux = ld32u(b + 66 + ib * 4);
         const float db = fp16_f32(ld16u(b)) * (0.5f + (float)(aux >> 28)) * 0.5f;
         const uint32_t sgn = ksigns_even8(aux >> (7 * l));
-        const uint32_t g0 = gqtab::iq3xxs_grid[b[2 + ib * 8 + l * 2 + 0]];
-        const uint32_t g1 = gqtab::iq3xxs_grid[b[2 + ib * 8 + l * 2 + 1]];
+        const uint16_t qpair = ld16u(b + 2 + ib * 8 + l * 2);
+        const uint32_t g0 = gqtab::iq3xxs_grid[qpair & 0xFFu];
+        const uint32_t g1 = gqtab::iq3xxs_grid[qpair >> 8];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const float m0 = (float)((g0 >> (8 * j)) & 0xFFu);
             const float m1 = (float)((g1 >> (8 * j)) & 0xFFu);
-            w[j]     = ((sgn >> j) & 1u)       ? -db * m0 : db * m0;
-            w[j + 4] = ((sgn >> (j + 4)) & 1u) ? -db * m1 : db * m1;
+            w[j]     = (((sgn >> j) & 1u)       ? -db : db) * m0;
+            w[j + 4] = (((sgn >> (j + 4)) & 1u) ? -db : db) * m1;
         }
     } else {
 #pragma unroll
