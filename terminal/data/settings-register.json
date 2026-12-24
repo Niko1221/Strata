@@ -72404,6 +72404,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q36_ATT_GROUPED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 1960,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Opt-in Qwen3.6 prompt attention on RDNA3 / RDNA3.5 (HIP). Off by default; not bit-exact when on.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q36_BLAS_F32",
    "backends": [
     "cuda-hip"
@@ -72573,6 +72601,90 @@
    "status": "research",
    "owner": "qwen35",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_FA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 2308,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Opt-in Qwen3.6 prompt attention on RDNA3 / RDNA3.5 (HIP). Off by default; not bit-exact when on.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_FA_FAST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 1968,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Opt-in Qwen3.6 prompt attention on RDNA3 / RDNA3.5 (HIP). Off by default; not bit-exact when on.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_FA_HEAVY_FIRST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 1966,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Opt-in Qwen3.6 prompt attention on RDNA3 / RDNA3.5 (HIP). Off by default; not bit-exact when on.",
    "retire_after": "",
    "retired_in": ""
   },
