@@ -580,8 +580,8 @@ class Catalog:
     def contexts_for(self, family: str | None, model: str | None = None) -> list[int]:
         """The context sizes to offer for this model: Hy4-Flash's own list (8K..128K), else the shared list."""
         if family == "hy4-flash":
-            from strata_control import hy4_family
-            return list(hy4_family.CONTEXTS)
+            from strata_control import hy4_gguf
+            return list(hy4_gguf.CONTEXTS)
         if family == "inkling-2-mini":
             from strata_control import inkling_family
             return list(inkling_family.CONTEXTS)
@@ -747,8 +747,19 @@ class Catalog:
 
     def resolve(self, model: str, family: str | None = None) -> tuple[str, str]:
         """`iq3_xxs` or `IQ3_XXS` (and an optional family) -> (family, model); raises ValueError with the closest match."""
-        if family == "hy4-flash" and model.lower() == "q4_k_m":
-            return family, "Q4_K_M"
+        if family == "hy4-flash":
+            from strata_control import hy4_fit, hy4_gguf
+            hit = hy4_gguf.canonical(model)
+            if hit:
+                return family, hit
+            legacy = next((b for b in hy4_fit.BUILDS if b.lower() == model.lower()), None)
+            if legacy:
+                return family, legacy
+        if family is None:
+            from strata_control import hy4_fit
+            legacy = next((b for b in hy4_fit.BUILDS if b.lower() == model.lower()), None)
+            if legacy:
+                return "hy4-flash", legacy
         if family == "nemochonk":                       # a community file the person already has (setup's --model Q4_K_M / BF16-MXFP4 ... with --gguf-dir): the size names setup itself accepts
             from strata_control import nemochonk_family
             resolved_n = nemochonk_family.resolve_build(model)
@@ -839,7 +850,7 @@ class Catalog:
         """The conversation memory for this many tokens, in GB (setup.py's UD_FIT_KV_BYTES: 13 attention layers; Hy4-Flash: hy4_fit)."""
         if family == "hy4-flash":
             from strata_control import hy4_fit
-            return tokens * hy4_fit.KV_GB_PER_TOKEN
+            return hy4_fit.swa_ring_kv_gib(tokens, kv or "fp16") * hy4_fit.GIB_TO_GB
         if family == "inkling-2-mini":
             from strata_control import inkling_fit
             return inkling_fit.kv_cache_gb(tokens)

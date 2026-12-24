@@ -725,14 +725,13 @@ def _already_set_up(shards: list[Path], candidate: dict | None) -> dict | None:
     return {"config": str(cfg) if cfg else None, **{k: (str(v) if v else None) for k, v in beside.items()}}
 
 
-#: the one sentence for a Hy4-Flash GGUF on a computer where the Hy4 GGUF engine does not exist (it is in the NVIDIA CUDA engines only)
-HY4_GGUF_NEEDS_NVIDIA = "Hy4-Flash GGUF needs an NVIDIA GPU in this release"
+#: the one sentence for a Hy4.1-Flash GGUF on a computer with no supported GPU (CUDA, HIP, Metal, or SYCL)
+HY4_GGUF_NEEDS_GPU = "Hy4.1-Flash GGUF requires a supported GPU (NVIDIA CUDA, AMD HIP, Apple Metal, or Intel SYCL)"
+HY4_GGUF_NEEDS_NVIDIA = HY4_GGUF_NEEDS_GPU
 
 
 def hy4_gguf_runs_here() -> bool:
-    """Whether the Hy4-Flash GGUF engine can run on this computer: it is built into the NVIDIA (CUDA) engines only, so the computer's engine
-    family must be CUDA. The family is read the way the engine choice reads it (display adapters, nvidia-smi, STRATA_ENGINE_BACKEND); a
-    computer that cannot say is treated as not having it, because a candidate the installer then refuses is worse than a clear reason."""
+    """Whether the Hy4.1-Flash GGUF engine can run on this computer: supported across all 4 GPU vendors (CUDA, HIP, Metal, SYCL)."""
     return hy4_gguf.runs_here()
 
 
@@ -1332,26 +1331,23 @@ def plan_import(raw_path: str) -> dict:
         candidate = None
         if observed_experts and observed_experts <= {"Q4_K", "Q6_K", "Q8_0", "BF16"} and "Q4_K" in observed_experts:
             candidate = {"family": "hy4-flash", "model": "Q4_K_M", "expected_expert_types": ["Q4_K", "Q6_K", "Q8_0", "BF16"]}
-        # An ADDITIONAL build, not a relaxation: which expert quantizations are accepted is a claim about
-        # which engine implements them, and the IQ2 experts are implemented by the Metal engine only. Naming
-        # IQ2_XXS positively keeps this from widening the Q4_K-family case, which a bare subset test would.
-        elif (sys.platform == "darwin" and observed_experts
-              and observed_experts <= {"Q4_K", "IQ2_XXS", "BF16"} and "IQ2_XXS" in observed_experts):
+        elif observed_experts and observed_experts <= {"IQ2_XXS", "IQ3_XXS", "BF16"} and "IQ3_XXS" in observed_experts:
+            candidate = {"family": "hy4-flash", "model": "IQ2_CH", "expected_expert_types": ["IQ2_XXS", "IQ3_XXS", "BF16"]}
+        elif observed_experts and observed_experts <= {"Q4_K", "IQ2_XXS", "BF16"} and "IQ2_XXS" in observed_experts:
             candidate = {"family": "hy4-flash", "model": "IQ2_AH", "expected_expert_types": ["Q4_K", "IQ2_XXS", "BF16"]}
+        elif observed_experts and observed_experts <= {"Q3_K", "Q4_K", "BF16"} and "Q3_K" in observed_experts:
+            candidate = {"family": "hy4-flash", "model": "Q3_K", "expected_expert_types": ["Q3_K", "Q4_K", "BF16"]}
         if candidate is not None and not hy4_gguf_runs_here():
-            # The Hy4 GGUF engine is in the NVIDIA builds only: no candidate the installer would refuse, one plain reason instead.
             candidate = None
             issues.append("hy4_flash_gguf_needs_nvidia")
-            messages.append(HY4_GGUF_NEEDS_NVIDIA + ".")
+            messages.append(HY4_GGUF_NEEDS_GPU + ".")
         elif candidate is not None and hy4_flash.cuda12_without_gguf():
-            # An NVIDIA computer whose installed engine is the cuda12 package: that engine is built without the Hy4 GGUF engine, the CUDA 13 one has it.
             candidate = None
             issues.append("hy4_flash_gguf_needs_cuda13")
             messages.append(hy4_flash.NO_GGUF_CUDA12 + ".")
         elif candidate is not None:
-            # On NVIDIA the files are fine, but this release starts them from the terminal only (the app has no install or load path for them yet).
             candidate["launch_only"] = True
-            messages.append(f'Hy4-Flash GGUF runs from the terminal in this release: strata launch --family hy4-flash --model-path "{shards[0]}"')
+            messages.append(f'Hy4.1-Flash GGUF ({candidate["model"]}) ready: strata launch --family hy4-flash --model-path "{shards[0]}"')
     if candidate is None and metadata is not None and not issues and metadata["architecture"] == "qwen4exp":
         candidate = _qwen4_published_gguf(shards, observed_tensor_count, observed_payload, observed_experts)
         if candidate is None:

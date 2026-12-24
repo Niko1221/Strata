@@ -297,7 +297,35 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
         base = data or Path(catalog.data_dir())
         folder = catalog.model_folder(base, family, model)
         if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
-            from strata_control import hy4_family, inkling_family, ling32_family, nemochonk_family, qwen4_family
+            from strata_control import hy4_family, hy4_gguf, inkling_family, ling32_family, nemochonk_family, qwen4_family
+            if family == "hy4-flash" and hy4_gguf.is_build(model):
+                shards = hy4_gguf.shard_names(model)
+                have_local = hy4_gguf.local_files(folder, model)
+                got_b, miss_b = 0, 0
+                for n in shards:
+                    expected = hy4_gguf.size_of(n) or 0
+                    if n in have_local:
+                        got_b += expected
+                    else:
+                        part = folder / (n + ".part")
+                        try:
+                            if part.is_file():
+                                got_b += min(part.stat().st_size, expected)
+                                miss_b += max(0, expected - part.stat().st_size)
+                            else:
+                                miss_b += expected
+                        except OSError:
+                            miss_b += expected
+                v_size = hy4_gguf.VISION_BYTES
+                v_have = hy4_gguf.VISION_FILE in have_local
+                if wants_pictures and v_have:
+                    got_b += v_size
+                st.on_disk_gb = got_b / 1e9
+                if miss_b > 0:
+                    st.parts.append(Part("weights", "the model", round(miss_b / 1e9, 1)))
+                elif wants_pictures and not v_have and hy4_gguf.companion_sources():
+                    st.parts.append(Part("mmproj", "the picture reader", round(v_size / 1e9, 2)))
+                return st
             fam_mod = inkling_family if family == "inkling-2-mini" else ling32_family if family == "ling-3.2-air" else nemochonk_family if family == "nemochonk" else qwen4_family if family == "qwen4-35b-a3b" else hy4_family
             if family == "qwen4-35b-a3b" and fam_mod.is_gguf_build(model):      # a GGUF build (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS): Unsloth's file, in two shards (shard 2 holds the PLE table), the MTP gguf, the picture reader
                 from strata_control import qwen4_fit

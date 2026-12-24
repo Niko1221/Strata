@@ -1,9 +1,20 @@
 {
- "note": "Hugging Face repository for Tencent Hy4-Flash (.strata v1.0). Overridden by STRATA_HY4_SOURCE or config key hy4_source.",
- "sources": [
-  {
-   "kind": "http",
-   "base": "https://huggingface.co/strata-engine/Hy4-Flash-Strata/resolve/main"
+ "note": "Hy4.1-Flash ships exclusively as AngelSlim/Hy4.1-flash-GGUF (no new .strata quants). Legacy Hy4.0 .strata download sources are cleared; existing local Hy4.0 .strata packs on disk remain discoverable and runnable read-only, or via STRATA_HY4_SOURCE / hy4_source. Companion DFly2.1 & Vision mmproj URLs are configured via companion_sources or STRATA_HY4_COMPANION_SOURCE once published.",
+ "legacy_strata": true,
+ "gguf_repo": "AngelSlim/Hy4.1-flash-GGUF",
+ "gguf_revision": "6e4532ba75ed34cb38480222dc72836f37a4693e",
+ "companion_sources": [],
+ "companions": {
+  "Hy4.1-flash-DFly2.1-Q8_0.gguf": {
+   "bytes": 907787200,
+   "sha256": "bfb88abf8474e5644080265ba4033d78e2c083beaf51155cb14d1c8c2d8bc48b",
+   "role": "drafter"
+  },
+  "mmproj-Hy4.1-flash-bf16.gguf": {
+   "bytes": 971849088,
+   "sha256": "1cd7c3b974424f76381ca7ccbf9f896adc6ee87cc0df5c2cf7c6f9e3b8cd2658",
+   "role": "vision"
   }
- ]
+ },
+ "sources": []
 }

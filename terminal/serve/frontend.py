@@ -85,7 +85,16 @@ class ChatTemplate:
         env.filters.setdefault("items", _mapping_items)             # Jinja < 3.1 can remain in older source installs.
         env.globals["raise_exception"] = raise_exception
         self.source = normalize_baked_chat_template(Path(path).read_text(encoding="utf-8"))
-        self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
+        self._is_hy4 = (
+            "<tool_calls{}>" in self.source
+            or "<\uff5creasoning_mode" in self.source
+            or "<\uff5chy_start:6124c78e\uff5c>" in self.source
+            or "<\uff5chy_start:opensource\uff5c>" in self.source
+            or "<tool_call:6124c78e>" in self.source
+            or "<tool_call:opensource>" in self.source
+        )
+        # Official Hy4.1-Flash chat_template.jinja strictly accepts only 'high' and 'no_think' (no 'max').
+        self._hy4_supports_max = self._is_hy4 and ("'max'" in self.source or '"max"' in self.source)
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
         from serve import toolformat as _toolformat
         tool_format = _toolformat.tool_format(self.source)
@@ -128,7 +137,7 @@ class ChatTemplate:
                                                       and not (self._is_nemochonk and (m.get("reasoning_content") or m.get("thinking"))))]     # (NemoChonk: a turn of reasoning only is a turn, `[THINK]..[/THINK]</s>`)
         if self._is_hy4 and kwargs:
             from serve import hy4_dialect
-            kwargs = hy4_dialect.template_kwargs(kwargs)
+            kwargs = hy4_dialect.template_kwargs(kwargs, allow_max=self._hy4_supports_max)
         elif self._is_inkling2:
             from serve import inkling_dialect
             messages = inkling_dialect.prepare_messages(messages)
@@ -317,15 +326,17 @@ class ChatTemplate:
                     "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
                     "supports_parallel_tool_calls": dsml_calls(2),
                     "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
-        if "<tool_calls{}>" in self.source:      # Hy4-Flash (serve/hy4_dialect.py): its own spelling of the same capabilities
+        if self._is_hy4:      # Hy4-Flash / Hy4.1-Flash (serve/hy4_dialect.py): supports both :6124c78e (GGUF) and :opensource (HF base)
+            from serve import hy4_dialect as _hy4d
+            hytk_sfx = _hy4d.detect_suffix(self.source)
             def hy4_calls(count):
                 calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}} for i in range(count)]
                 messages = [user, {"role": "assistant", "content": "", "tool_calls": [{"function": call} for call in calls]}]
                 messages += [{"role": "tool", "content": f"strata_caps_result_{i}"} for i in range(count)] + [user]
                 prompt = render(messages, tools)
-                return all(f"<tool_call:opensource>strata_caps_call_{i}<arg_key:opensource>arg</arg_key:opensource><arg_value:opensource>strata_caps_arg_{i}" in prompt
+                return all(f"<tool_call{hytk_sfx}>strata_caps_call_{i}<arg_key{hytk_sfx}>arg</arg_key{hytk_sfx}><arg_value{hytk_sfx}>strata_caps_arg_{i}" in prompt
                            and f"strata_caps_result_{i}" in prompt for i in range(count))
-            return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description", "<tool_calls:opensource>")),
+            return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description", f"<tool_calls{hytk_sfx}>")),
                     "supports_tool_calls": hy4_calls(1),
                     "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
                     "supports_parallel_tool_calls": hy4_calls(2),

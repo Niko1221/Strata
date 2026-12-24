@@ -14,10 +14,15 @@ PACK_FILES = ("index.txt", "dense.bin", "native_experts.txt", "engram_token_map.
               "tokenizer/vocab.json", "tokenizer/merges.txt", "tokenizer/token_type.json",
               "tokenizer/tokenizer.json", "tokenizer/chat_template.jinja")
 
-#: The start context when none is named: 128K, as for every model of Strata (owner, 2026-12-01; the person can always choose less).  The expert
-#: pool is sized for the context in use; a card that cannot hold 128K plus a working pool gets the largest step below that fits (CONTEXT_STEPS).
+#: The start context when none is named: 128K, as for every model of Strata (owner, 2026-12-01; the person can always choose less).  With
+#: 30x512 SWA ring KV compaction (1.70 GiB FP16 / <1.0 GiB Q8_0 at 128K), Metal's old 33,792 cap is lifted to 128K-256K+.
 DEFAULT_CONTEXT = 131072
-CONTEXT_STEPS = (131072, 65536, 32768, 16384, 8192)
+METAL_MAX_CONTEXT = 262144
+CONTEXT_STEPS = (262144, 131072, 65536, 32768, 16384, 8192)
+DEFAULT_FIT_CONTEXT_STEPS = (131072, 65536, 32768, 16384, 8192)
+
+VENDOR_TO_BACKEND = {"nvidia": "cuda", "amd": "hip", "apple": "metal", "intel": "sycl"}
+SUPPORTED_VENDORS = tuple(VENDOR_TO_BACKEND)
 
 RUNTIME_KEYS = (
     "STRATA_HY4_FLASH_GPU_SAMPLE", "STRATA_HY4_FLASH_WINDOW", "STRATA_HY4_FLASH_WINDOW_GRAPH",
@@ -61,17 +66,19 @@ def _read_capabilities(exe: str) -> set[str]:
                 ("gguf", b"hy4-flash requires a hy_v4_flash mmproj GGUF"),
                 ("metal", b"STRATA_METAL_ARENA_GB"),
                 ("dfly5", b"dfly: --draft-max exceeds the GGUF block size minus the anchor"),
+                ("dfly21", b"dfly2.1"),
                 ("dfly", b"--draft dfly requires F16 or Q8_0 KV"),
             ) if data.find(marker) >= 0}
     except (OSError, ValueError):
         return set()
 
 
-NO_GGUF_ENGINE = ("This Strata engine ({exe}) has no Hy4-Flash (GGUF) support. Hy4-Flash GGUF is built into the NVIDIA (CUDA) engines only; "
-                  "the Metal, AMD (HIP), Intel (SYCL) and CPU-only engines do not include it. Use an NVIDIA CUDA engine, or pass --engine-path "
-                  "to a build made with -DSTRATA_BUILD_HY4_FLASH=ON.")
-NO_NVIDIA_GPU = ("Hy4-Flash (GGUF) runs on NVIDIA GPUs only in this release, and this computer has no usable NVIDIA GPU{found}. "
-                 "Pick another model, or use a computer with an NVIDIA card.")
+NO_GGUF_ENGINE = ("This Strata engine ({exe}) has no Hy4-Flash (GGUF) support. Hy4.1-Flash GGUF is supported on NVIDIA (CUDA), "
+                  "AMD (HIP), Apple Silicon (Metal), and Intel Arc (SYCL) engines. Update Strata (`strata update`), or pass --engine-path "
+                  "to a build with Hy4-Flash GGUF support enabled.")
+NO_SUPPORTED_GPU = ("Hy4.1-Flash (GGUF) requires a supported GPU (NVIDIA CUDA, AMD HIP, Apple Metal, or Intel SYCL), and this computer "
+                    "has no usable GPU{found}. Pick another model, or use a supported GPU.")
+NO_NVIDIA_GPU = NO_SUPPORTED_GPU
 
 
 #: the installed NVIDIA engine is the cuda12 package (Pascal / Volta, older drivers), which is built without the Hy4 GGUF engine (an MSVC + CUDA 12.9
@@ -115,7 +122,8 @@ def require_gguf_engine(s, src) -> None:
 
 
 def mtp_model_layout(path: str) -> tuple[bool, int]:
-    """Return draft compatibility and the expert count recorded in this GGUF."""
+    """Return draft compatibility and the expert count recorded in this GGUF.
+    Supports both Q8_0 (8) and BF16 (30) blk.42 MTP layouts (AngelSlim Hy4.1 GGUFs store blk.42 in BF16)."""
     from tools.gguf_reader import GGUFFile
     model = GGUFFile(model_file(path))
     meta = model.metadata
@@ -124,8 +132,8 @@ def mtp_model_layout(path: str) -> tuple[bool, int]:
     supported = (meta.get("hy_v4_flash.nextn_predict_layers") == 1
             and meta.get("hy_v4_flash.attention.indexer.kpool") == 4
             and meta.get("hy_v4_flash.expert_used_count") == 16
-            and types.get("token_embd.weight") == 8
-            and types.get(prefix + "ffn_gate_exps.weight") == 8)
+            and types.get("token_embd.weight") in (8, 30)
+            and types.get(prefix + "ffn_gate_exps.weight") in (8, 30))
     return supported, int(meta.get("hy_v4_flash.expert_count", 0))
 
 
@@ -163,19 +171,19 @@ def wide_reserve_gib(s, vram: float) -> float:
     return 0.0
 
 
-def fit_default_context(s, card, vram: float | None, pictures: bool) -> int:
-    """The start context when none was named: DEFAULT_CONTEXT (128K) when the card holds its KV cache and still leaves the expert pool at least
-    MIN_EXPERT_VRAM_GIB, else the largest of CONTEXT_STEPS that does (as the other families pick the largest context that fits); the smallest
-    step when none does.  A context the person names is never changed here.  Sets s.context while it tries (the DFly reserve reads it)."""
+def fit_default_context(s, card, vram: float | None, pictures: bool, *, vision_mode: str = "gpu") -> int:
+    """The start context when none was named: DEFAULT_CONTEXT (128K) when the card holds its SWA ring KV cache and still leaves the expert pool
+    at least MIN_EXPERT_VRAM_GIB, else the largest of DEFAULT_FIT_CONTEXT_STEPS that does. Vision in CPU mode consumes 0 VRAM."""
     if vram is None:
         return DEFAULT_CONTEXT
     wide = wide_reserve_gib(s, vram)
-    for ctx in CONTEXT_STEPS:
+    vis_vram = 2.0 if (pictures and vision_mode == "gpu") else 0.0
+    for ctx in DEFAULT_FIT_CONTEXT_STEPS:
         s.context = ctx
-        reserve = (trunk_reserve_gib(ctx, s.kv) + (2.0 if pictures else 0.0) + measured_extra_reserve_gib(card) + wide + dfly_reserve_gib(s))
+        reserve = (trunk_reserve_gib(ctx, s.kv) + vis_vram + measured_extra_reserve_gib(card) + wide + dfly_reserve_gib(s))
         if vram - reserve >= MIN_EXPERT_VRAM_GIB:
             return ctx
-    return CONTEXT_STEPS[-1]
+    return DEFAULT_FIT_CONTEXT_STEPS[-1]
 
 
 def prefill_loan_profile(s, card, available: float):
@@ -325,46 +333,84 @@ def vision_shard(s) -> Path:
     return path
 
 
+def dfly_companion_file(s) -> Path | None:
+    """Auto-discover companion `Hy4.1-flash-DFly2.1-Q8_0.gguf` beside the model shard when present on disk."""
+    from strata_control import hy4_gguf
+    if not s.model_path:
+        return None
+    try:
+        folder = Path(model_file(s.model_path)).parent
+    except (ValueError, TypeError, OSError):
+        return None
+    return hy4_gguf.find_local_companion(folder, hy4_gguf.DFLY_FILE)
+
+
+def resolve_vision_mode(s, card: dict | None) -> str:
+    """Standing Strata Vision invariant: CPU (0 VRAM) default on discrete GPUs < 22 GB, GPU on >= 22 GB / UMA,
+    with explicit `--vision-mode cpu|gpu` (or `--vision cpu|gpu`) override."""
+    from strata_control import hy4_gguf
+    explicit = s.extra.get("--vision-mode")
+    if isinstance(explicit, str) and explicit.lower() in ("cpu", "gpu"):
+        return explicit.lower()
+    if s.vision in ("cpu", "gpu"):
+        return s.vision
+    unified = bool((card or {}).get("uma") or (card or {}).get("unified_gb") or (card or {}).get("vendor") == "apple")
+    vram = float((card or {}).get("vram_gb") or 0) if card else None
+    return hy4_gguf.default_vision_mode(vram, unified=unified)
+
+
 def defaults(s, computer, src: Path | None = None):
-    """Resolve supported choices before a plan or a start; never silently discard a request."""
+    """Resolve supported choices across all 4 GPU vendors (CUDA, HIP, Metal, SYCL) before a plan or start."""
     if s.parallel not in (None, 1):
         raise ValueError("hy4-flash currently serves one inference request at a time; use --parallel 1 (HTTP requests can queue).")
     require_gguf_engine(s, src)
-    pictures = s.vision in ("on", "gpu")
-    if s.vision not in (None, "off", "on", "gpu"):
-        raise ValueError("hy4-flash pictures require the CUDA encoder; use --vision on or off.")
+    pictures = s.vision in ("on", "gpu", "cpu")
+    if s.vision not in (None, "off", "on", "gpu", "cpu"):
+        raise ValueError("hy4-flash pictures accept --vision on, off, cpu, or gpu.")
     if pictures:
         exe = find_engine(s, src or Path(__file__).resolve().parents[1])
         caps = runtime_capabilities(str(exe)) if exe else set()
         if "vision" not in caps:
-            raise ValueError("hy4-flash pictures require an engine built with CUDA mmproj GGUF support.")
+            raise ValueError("hy4-flash pictures require an engine built with mmproj GGUF vision support.")
         vision_shard(s)
+    # Auto-attach companion Hy4.1-flash-DFly2.1-Q8_0.gguf when present on disk and drafting is default/auto/dfly2.1
+    if not s.dfly_model and s.mtp != "on" and s.drafting in (None, "auto", "dfly2.1"):
+        found_dfly = dfly_companion_file(s)
+        if found_dfly is not None:
+            exe = find_engine(s, src or Path(__file__).resolve().parents[1])
+            draft_caps = runtime_capabilities(str(exe)) if exe else set()
+            if not exe or "dfly" in draft_caps or "dfly21" in draft_caps:
+                s.dfly_model = str(found_dfly)
     if s.dfly_model:
-        if s.mtp == "on" or s.drafting not in (None, "auto", "dfly"):
+        if s.mtp == "on" or s.drafting not in (None, "auto", "dfly", "dfly2.1"):
             raise ValueError("--dfly-model selects the external drafter; remove the conflicting drafting choice")
         exe = find_engine(s, src or Path(__file__).resolve().parents[1])
         draft_caps = runtime_capabilities(str(exe)) if exe else set()
-        if "dfly" not in draft_caps:
-            raise ValueError("--dfly-model requires an engine built with hy4-flash Dfly and Q8_0 KV support")
+        if exe and "dfly" not in draft_caps and "dfly21" not in draft_caps:
+            raise ValueError("--dfly-model requires an engine built with hy4-flash DFly and Q8_0 KV support")
         from tools.gguf_reader import GGUFFile
         path = Path(s.dfly_model).expanduser().resolve()
         if not path.is_file():
             raise ValueError(f"Missing hy4-flash Dfly GGUF: {path}")
         draft = GGUFFile(path)
-        if (draft.metadata.get("general.architecture") != "hy_v4_next_dfly"
-                or not draft.tensors or any(t.type_id not in (0, 8) for t in draft.tensors)):
-            raise ValueError("--dfly-model needs a hy_v4_next_dfly GGUF with Q8_0 matrices; convert BF16 with tools/hy4_flash/quantize_mtp.py --dfly")
+        arch_d = draft.metadata.get("general.architecture")
+        if (arch_d not in ("hy_v4_next_dfly", "hy_v4_flash_dfly21")
+                or not draft.tensors or any(t.type_id not in (0, 8, 30) for t in draft.tensors)):
+            raise ValueError("--dfly-model needs a hy_v4_next_dfly / DFly2.1 GGUF (Q8_0 or BF16 matrices)")
         s.dfly_model = str(path)
+        is_dfly21 = (arch_d == "hy_v4_flash_dfly21" or int(draft.metadata.get("hy_v4_next_dfly.block_size", 6)) >= 8
+                     or "dfly2.1" in path.name.lower() or "dfly21" in path.name.lower())
+        max_k = 7 if (is_dfly21 or "dfly21" in draft_caps) else 5
         if s.draft_tokens is None:
-            s.draft_tokens = 3
-        if not 1 <= s.draft_tokens <= 5:
-            raise ValueError("hy4-flash Dfly --draft-tokens must be 1..5")
-        if s.draft_tokens > 3 and "dfly5" not in draft_caps:
+            s.draft_tokens = 5 if is_dfly21 else 3
+        if not 1 <= s.draft_tokens <= max_k:
+            raise ValueError(f"hy4-flash Dfly --draft-tokens must be 1..{max_k}")
+        if not is_dfly21 and s.draft_tokens > 3 and "dfly5" not in draft_caps and "dfly21" not in draft_caps:
             raise ValueError("Rebuild the hy4-flash Dfly engine to use more than 3 draft tokens")
-    elif s.drafting == "dfly":
-        raise ValueError("--drafting dfly requires --dfly-model GGUF")
+    elif s.drafting in ("dfly", "dfly2.1"):
+        raise ValueError("--drafting dfly requires --dfly-model GGUF (or Hy4.1-flash-DFly2.1-Q8_0.gguf beside the model)")
     elif s.drafting not in (None, "off", "mtp", "auto"):
-        raise ValueError("hy4-flash supports its MTP drafter; DFlash2 is not supported.")
+        raise ValueError("hy4-flash supports DFly2.1 or its built-in MTP drafter; DFlash2 is not supported.")
     if s.mtp == "off" and s.drafting == "mtp" or s.mtp == "on" and s.drafting == "off":
         raise ValueError("Conflicting hy4-flash MTP and drafting choices")
     mtp = s.mtp == "on" or s.drafting == "mtp"
@@ -373,7 +419,7 @@ def defaults(s, computer, src: Path | None = None):
     if s.kv not in (None, *KV_FORMATS):
         raise ValueError("hy4-flash keeps its latent KV cache as int8 (Q8_0) or fp16; use --kv int8 or --kv fp16.")
     if s.tune != "skip" or s.split_engine not in (None, "off") or s.gpu_roles:
-        raise ValueError("hy4-flash uses one CUDA GPU, without the Qwen tuner or GPU roles; use --gpu N --tune skip --split-engine off.")
+        raise ValueError("hy4-flash does not use the Qwen tuner or GPU roles; use --gpu N --tune skip --split-engine off.")
     if s.gpus and len(s.gpus) != 1:
         raise ValueError("hy4-flash currently uses one GPU; specify one index with --gpu N.")
     if "--expert-host" in s.extra:
@@ -382,31 +428,39 @@ def defaults(s, computer, src: Path | None = None):
     if "STRATA_HY4_FLASH_EXPERT_HOST_GIB" in s.extra or "STRATA_HY4_FLASH_EXPERT_HOST_GIB" in os.environ:
         raise ValueError("Remove STRATA_HY4_FLASH_EXPERT_HOST_GIB and select the hy4-flash storage mode with --resident-experts.")
     advanced = {"--temp", "--top-k", "--top-p", "--repeat-penalty", "--repeat-last", "--seed", "--greedy",
-                "--conversation-cache-mib", "--conversation-cache-slots"}
+                "--conversation-cache-mib", "--conversation-cache-slots", "--vision-mode"}
     for flag in s.extra:
         if flag.startswith("--") and flag not in advanced:
             raise ValueError(f"hy4-flash launch does not support --set {flag}; use its named launch options or hy4-flash environment settings.")
-    cards = [g for g in computer.usable_gpus if g.get("vendor") == "nvidia"]
-    if not cards and sys.platform == "darwin":
-        # Apple silicon: the engine is the native Metal one, whose expert budget is the unified-memory arena
-        # it plans for itself, not a card's VRAM. Everything below this point reads a CUDA card, so the Mac
-        # path resolves its own small set of choices and returns; off Darwin nothing here changes.
+    preferred_vendor = getattr(computer, "engine_vendor", None)
+    all_cards = [g for g in computer.usable_gpus if g.get("vendor") in SUPPORTED_VENDORS]
+    cards = [g for g in all_cards if g.get("vendor") == preferred_vendor] if preferred_vendor in SUPPORTED_VENDORS else all_cards
+    if not cards:
+        cards = all_cards
+    if (not cards or all(g.get("vendor") == "apple" for g in cards)) and sys.platform == "darwin":
         _metal_defaults(s, src)
         return
     if not cards:
         others = [str(g.get("name") or g.get("vendor") or "GPU") for g in computer.usable_gpus]
-        raise ValueError(NO_NVIDIA_GPU.format(found=" (found: " + ", ".join(others) + ")" if others else ""))
+        raise ValueError(NO_SUPPORTED_GPU.format(found=" (found: " + ", ".join(others) + ")" if others else ""))
     if not s.gpus:
         s.gpus = [int(cards[0].get("index", 0))]
     card = next((g for g in cards if int(g.get("index", 0)) == s.gpus[0]), None)
     if card is None:
-        raise ValueError(f"hy4-flash GPU {s.gpus[0]} is not an available CUDA GPU.")
+        raise ValueError(f"hy4-flash GPU {s.gpus[0]} is not an available GPU.")
+    if card.get("vendor") == "apple":
+        _metal_defaults(s, src)
+        return
+    vmode = resolve_vision_mode(s, card)
+    if pictures and "--vision-mode" not in s.extra:
+        s.extra["--vision-mode"] = vmode
+    vis_vram = 2.0 if (pictures and vmode == "gpu") else 0.0
     s.kv = kv_format(s, src)
     vram = available_vram_gib(card) if s.expert_vram is None or s.mtp is None else None
     if not s.context:
-        s.context = fit_default_context(s, card, vram, pictures)      # 128K, or the largest step the card holds with a working pool
+        s.context = fit_default_context(s, card, vram, pictures, vision_mode=vmode)
     draft_reserve = draft_workspace_gib(s.context, s.kv)
-    reserve = trunk_reserve_gib(s.context, s.kv) + (2.0 if pictures else 0.0) + measured_extra_reserve_gib(card)
+    reserve = trunk_reserve_gib(s.context, s.kv) + vis_vram + measured_extra_reserve_gib(card)
     wide_reserve = 0.0
     if vram is not None:
         wide_reserve = wide_reserve_gib(s, vram)
@@ -416,16 +470,15 @@ def defaults(s, computer, src: Path | None = None):
     supported, expert_count = mtp_model_layout(s.model_path) if s.model_path and resolve_layout else (False, 0)
     reap25 = supported and expert_count == 384
     if auto_mtp and supported:
-        # Under tight budgets host drafts slowed five of six 16 GiB decode cases.
-        # Enable speculative decode by default when the GPU can hold both the draft
-        # and the trunk pool. An explicit MTP request can still use host experts.
+        # Under tight budgets host drafts slowed decode. Enable speculative decode by default
+        # when the GPU can hold both the draft and the trunk pool.
         trunk_pool = MIN_EXPERT_VRAM_GIB if s.expert_vram is None else s.expert_vram
         mtp = (not mtp_host_experts(s) and
                vram - reserve - draft_reserve
                - mtp_weight_bytes(model_file(s.model_path)) / 2**30 >= trunk_pool)
-    s.parallel, s.vision, s.mtp, s.drafting, s.split_engine = 1, "on" if pictures else "off", "on" if mtp else "off", "mtp" if mtp else "off", "off"
+    s.parallel, s.vision, s.mtp, s.drafting, s.split_engine = 1, (vmode if (pictures and s.vision in ("cpu", "gpu")) else ("on" if pictures else "off")), "on" if mtp else "off", "mtp" if mtp else "off", "off"
     if s.dfly_model:
-        s.drafting = "dfly"
+        s.drafting = "dfly2.1" if ("dfly2.1" in Path(s.dfly_model).name.lower() or "dfly21" in Path(s.dfly_model).name.lower()) else "dfly"
     ada_draft = mtp and is_48g_4090(card) and supported
     if mtp and s.draft_tokens is None:
         cpu_window = (int(s.extra.get("STRATA_HY4_FLASH_CPU_MISS_MAX", environment()["STRATA_HY4_FLASH_CPU_MISS_MAX"]) or 0) > 0
@@ -453,33 +506,35 @@ def defaults(s, computer, src: Path | None = None):
 
 
 def _metal_defaults(s, src: Path | None) -> None:
-    """The Apple-silicon choices: what the native Metal engine actually takes, and nothing invented.
-
-    The expert budget is deliberately NOT set here. STRATA_METAL_ARENA_GB short-circuits the engine's own
-    arena plan and with it the live shrink/grow guards, so a number chosen here would be a fixed budget with
-    the self-correction switched off - and the right number is the machine's, not this file's. A person who
-    wants a fixed arena passes --set STRATA_METAL_ARENA_GB=N, which reaches the engine through `extra`.
-    """
-    pictures = s.vision in ("on", "gpu")
+    """The Apple-silicon choices: 30x512 SWA ring KV lifts the old 33,792 cap to 128K-256K+; supports DFly2.1 & Vision."""
+    pictures = s.vision in ("on", "gpu", "cpu")
     if pictures:
-        # The Metal engine has its own tower now (engine/metal/src/hy4flash_gguf/vis_tower.cpp).  The capability marker is
-        # the gate, not the platform: a binary without it refuses --vision for the same reason the CUDA
-        # path does, and an older Metal build is one of those binaries.
         exe = find_engine(s, src or Path(__file__).resolve().parents[1])
         if not exe or "vision" not in runtime_capabilities(str(exe)):
             raise ValueError("This Metal engine was built without the hy4-flash vision tower; use --vision off.")
         vision_shard(s)
+        if "--vision-mode" not in s.extra:
+            s.extra["--vision-mode"] = s.vision if s.vision in ("cpu", "gpu") else "gpu"
     s.context = s.context or DEFAULT_CONTEXT
-    s.kv = kv_format(s, src)           # the binary is probed for Q8_0 KV, so a Metal build resolves to fp16
-    if s.kv != "fp16":
-        raise ValueError("The Metal hy4-flash engine keeps its latent KV cache as fp16; use --kv fp16.")
+    # Official Metal MLA benchmark: FP16 KV (1.70 GiB @ 128K with 30x512 SWA rings) is faster than Q8_0 KV on Metal;
+    # default Metal to FP16 unless the user explicitly requested int8 / q8_0.
+    forced_kv = str(s.extra.get("STRATA_HY4_FLASH_KV", "")).lower()
+    if s.kv is None and forced_kv not in ("q8_0", "q8"):
+        s.kv = "fp16"
+    else:
+        s.kv = kv_format(s, src)
+    if s.kv not in ("fp16", "int8"):
+        raise ValueError("The Metal hy4-flash engine keeps its latent KV cache as fp16 or int8; use --kv fp16 or --kv int8.")
     mtp = s.mtp == "on" or s.drafting == "mtp"
-    s.parallel, s.vision = 1, "on" if pictures else "off"
-    s.mtp, s.drafting = ("on", "mtp") if mtp else ("off", "off")
+    s.parallel = 1
+    s.vision = (s.vision if s.vision in ("cpu", "gpu") else "on") if pictures else "off"
+    if s.dfly_model:
+        s.mtp = "off"
+        s.drafting = "dfly2.1" if ("dfly2.1" in Path(s.dfly_model).name.lower() or "dfly21" in Path(s.dfly_model).name.lower()) else "dfly"
+    else:
+        s.mtp, s.drafting = ("on", "mtp") if mtp else ("off", "off")
     s.split_engine = "off"
     s.gpus = s.gpus or [0]
-    # Accepted and ignored by this engine (its experts live in the arena, not in a card's VRAM); kept finite so
-    # the caller's own validation of the field still means something.
     s.expert_vram = 0.0
 
 
@@ -608,11 +663,24 @@ def mtp_weight_bytes(path: Path, *, host_experts: bool = False) -> int:
 VRAM_MARGIN_GIB = 0.25
 # Below this trunk pool, draft experts move to host memory (measured: GPU drafts win at 24 GiB).
 MIN_EXPERT_VRAM_GIB = 2.0
-# `--kv` -> the engine's STRATA_HY4_FLASH_KV. int8 keeps the 512-wide latent as Q8_0 (32-wide F16 scales) and the
-# 64-wide rope key as F16: 672 B a token a block against 1152 at fp16. 42 trunk blocks plus the draft's one.
+# `--kv` -> the engine's STRATA_HY4_FLASH_KV. With 30x512 SWA ring KV compaction:
+# 12 full-history sparse layers grow linearly with context (12 * 1152 = 13,824 B/tok FP16 vs 12 * 672 = 8,064 B/tok Q8_0),
+# while the 30 SWA layers stay fixed at 512 ring slots (17.7 MB FP16 / 10.3 MB Q8_0):
+# 128K FP16 KV = 1.70 GiB, Q8_0 KV = 0.99 GiB (< 1.0 GiB), saving 4.20 GiB vs the old 42-layer full-ctx layout!
 KV_FORMATS = {"int8": "q8_0", "fp16": "f16"}
-KV_SAVED_PER_TOKEN = {"int8": 42 * (1152 - 672), "fp16": 0}
+SWA_SPARSE_LAYERS = 12
+SWA_RING_LAYERS = 30
+SWA_RING_WINDOW = 512
+KV_ROW_BYTES = {"fp16": 1152, "int8": 672}
+KV_SAVED_PER_TOKEN = {"int8": SWA_SPARSE_LAYERS * (1152 - 672), "fp16": 0}
 KV_SAVED_PER_DRAFT_TOKEN = {"int8": 1152 - 672, "fp16": 0}
+INDEXER_BYTES_PER_TOKEN = 5616
+
+
+def swa_kv_gib(context: int = DEFAULT_CONTEXT, kv: str = "fp16") -> float:
+    """Exact 30x512 SWA ring KV footprint in GiB (1.704 GiB FP16 / 0.994 GiB Q8_0 at 128K)."""
+    row_b = KV_ROW_BYTES["int8" if kv in ("int8", "q8", "q8_0") else "fp16"]
+    return round((SWA_SPARSE_LAYERS * int(context) + SWA_RING_LAYERS * SWA_RING_WINDOW) * row_b / 2**30, 3)
 
 
 def kv_format(s, src: Path | None) -> str:
@@ -642,7 +710,11 @@ def preferred_prefill_chunk(available_gib: float) -> int:
 
 
 def trunk_reserve_gib(context: int, kv: str) -> float:
-    return VRAM_MARGIN_GIB + 9.65 + context * (54e3 - KV_SAVED_PER_TOKEN[kv]) / 2**30
+    """Dense trunk + 30x512 SWA ring KV + 12-layer DSA IndexPool working reserve (GiB)."""
+    row_b = KV_ROW_BYTES["int8" if kv in ("int8", "q8", "q8_0") else "fp16"]
+    kv_bytes = (SWA_SPARSE_LAYERS * context + SWA_RING_LAYERS * SWA_RING_WINDOW) * row_b
+    idx_bytes = context * INDEXER_BYTES_PER_TOKEN
+    return VRAM_MARGIN_GIB + 9.65 + (kv_bytes + idx_bytes) / 2**30
 
 
 def dfly_reserve_gib(s) -> float:
@@ -710,18 +782,213 @@ def _metal_config(s, src: Path, model, pack, mtp: bool) -> dict:
             "--prefill-chunk", str(chunk), "--serve"]
     # terminal/serve/server.py selects Hy4FlashPictures on `--vision-shard` being in these args, so this is also what
     # turns pictures on for the server side.
-    if s.vision == "on":
+    if s.vision in ("on", "gpu", "cpu"):
         args += ["--vision-shard", str(vision_shard(s))]
-    if mtp:
+        vmode = s.extra.get("--vision-mode") or (s.vision if s.vision in ("cpu", "gpu") else "gpu")
+        if vmode in ("cpu", "gpu"):
+            args += ["--vision-mode", vmode]
+    if s.dfly_model:
+        draft_kind = "dfly2.1" if s.drafting == "dfly2.1" else "dfly"
+        args += ["--draft", draft_kind, "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens or 5)]
+    elif mtp:
         args.append("--mtp")
         if s.draft_tokens is not None:
             args += ["--draft-tokens", str(s.draft_tokens)]
     env = {k: str(v) for k, v in s.extra.items() if not k.startswith("--")}
+    user_args = _extract_user_args(s)
+    auto_args = [a for a in args if a not in user_args]
     return {"exe": str(engine_path(s, src)), "cwd": str(src), "arch": "hy4-flash", "backend": "metal",
             "model_name": "hy4-flash-metal", "tokenizer": str(pack / "tokenizer"),
+            "tuning_version": TUNING_VERSION, "auto_args": auto_args, "user_args": user_args,
             "args": args, "env": env, "kv": s.kv or "fp16",
             "gpu": s.gpus or [0], "parallel": 1, "mtp": mtp, "mtp_resident_bytes": 0,
-            "drafting": "mtp" if mtp else "off", "split_engine": "off"}
+            "drafting": s.drafting if s.dfly_model else ("mtp" if mtp else "off"), "split_engine": "off"}
+
+
+TUNING_VERSION = "hy41-v1"
+
+#: Flags controlled by Strata's Hy4.1-Flash auto-tuner vs explicit user overrides.
+_AUTO_TUNED_FLAGS = frozenset({
+    "--context", "--expert-vram", "--vision-mode", "--draft", "--draft-model", "--draft-max",
+    "--mtp", "--draft-tokens", "--resident-experts", "--prefill-chunk",
+})
+
+
+def _extract_user_args(s) -> list[str]:
+    """Record explicit user CLI/override flags separately from Strata-generated auto-defaults."""
+    out: list[str] = []
+    for k, v in (getattr(s, "extra", None) or {}).items():
+        if str(k).startswith("--"):
+            out.append(str(k))
+            if v is not None and str(v) != "":
+                out.append(str(v))
+    return out
+
+
+def _flag_value(args: list[str], flag: str) -> str | None:
+    try:
+        idx = args.index(flag)
+    except ValueError:
+        return None
+    if idx + 1 < len(args) and not str(args[idx + 1]).startswith("--"):
+        return str(args[idx + 1])
+    return None
+
+
+def _strip_flags(args: list[str], flags: set[str]) -> list[str]:
+    out: list[str] = []
+    i = 0
+    while i < len(args):
+        a = str(args[i])
+        if a in flags:
+            if i + 1 < len(args) and not str(args[i + 1]).startswith("--"):
+                i += 2
+            else:
+                i += 1
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+
+def migrate_stale_auto_defaults(cfg: dict, fresh_auto_args: list[str],
+                                fresh_auto_env: dict[str, str] | None = None,
+                                *, target_version: str = TUNING_VERSION) -> tuple[dict, bool]:
+    """Auto-migrate stale Hy4.1-Flash auto-defaults when `cfg["tuning_version"] != target_version`.
+
+    Replaces Strata-generated auto-tuned flags & env vars with `fresh_auto_args` / `fresh_auto_env` while
+    preserving 100% of explicit `user_args` / `user_env` overrides! Returns `(updated_cfg, migrated)`.
+    """
+    if not isinstance(cfg, dict) or cfg.get("arch") != "hy4-flash":
+        return cfg, False
+    if cfg.get("tuning_version") == target_version:
+        return cfg, False
+    out = dict(cfg)
+    old_args = [str(x) for x in (cfg.get("args") or [])]
+    user_args = [str(x) for x in (cfg.get("user_args") or [])]
+    # Flags the user explicitly customized stay untouched; all other auto-tuned flags refresh cleanly.
+    user_flag_names = {a for a in user_args if a.startswith("--")}
+    refresh_flags = set(_AUTO_TUNED_FLAGS) - user_flag_names
+    preserved = _strip_flags(old_args, refresh_flags)
+    # Append refreshed auto-default flags whose flag name is NOT in user_flag_names
+    added: list[str] = []
+    i = 0
+    while i < len(fresh_auto_args):
+        tok = str(fresh_auto_args[i])
+        has_val = tok.startswith("--") and i + 1 < len(fresh_auto_args) and not str(fresh_auto_args[i + 1]).startswith("--")
+        if tok in refresh_flags:
+            added.append(tok)
+            if has_val:
+                added.append(str(fresh_auto_args[i + 1]))
+        i += 2 if has_val else 1
+    out["args"] = preserved + added
+    out["auto_args"] = [str(x) for x in fresh_auto_args if str(x) not in user_flag_names]
+    out["user_args"] = user_args
+    if fresh_auto_env:
+        old_env = dict(cfg.get("env") or {})
+        user_env_keys = set(cfg.get("user_env") or [])
+        merged_env = dict(old_env)
+        for k, v in fresh_auto_env.items():
+            if k not in user_env_keys:
+                merged_env[k] = str(v)
+        out["env"] = merged_env
+    out["tuning_version"] = target_version
+    return out, True
+
+
+def speed_health(cfg: dict, telemetry: dict | None = None, *,
+                 free_vram_gib: float | None = None,
+                 total_vram_gib: float | None = None,
+                 expected_vram_gib: float | None = None) -> dict:
+    """Plain-English Speed Health & Bottleneck Diagnostics for Hy4.1-Flash (pilot).
+
+    Turns existing engine telemetry + run config into a concise, actionable one-line summary and structured
+    diagnostics (VRAM expert hit %, Engram tier, 30x512 SWA ring KV, DFly2.1 status, Vision placement, and
+    other-app VRAM pressure warning).
+    """
+    tel = dict(telemetry or {})
+    args = [str(x) for x in (cfg.get("args") or [])]
+    ctx = int(_flag_value(args, "--context") or tel.get("context") or DEFAULT_CONTEXT)
+    kv_raw = str(tel.get("kv_mode") or cfg.get("kv") or "int8").lower()
+    kv_norm = "int8" if kv_raw in ("int8", "q8", "q8_0") else "fp16"
+    kv_gib = swa_kv_gib(ctx, kv_norm)
+
+    parts: list[str] = []
+    warnings: list[str] = []
+
+    # 1. Expert VRAM hit rate / spill tier
+    hit_pct = tel.get("expert_vram_hit_pct")
+    if hit_pct is None and tel.get("expert_hit_rate") is not None:
+        r = float(tel["expert_hit_rate"])
+        hit_pct = round(r * 100.0 if r <= 1.0 else r, 1)
+    if hit_pct is not None:
+        parts.append(f"VRAM experts: {hit_pct:.0f}% hit")
+    elif _flag_value(args, "--expert-vram"):
+        parts.append(f"VRAM experts: {_flag_value(args, '--expert-vram')} GiB pool")
+
+    # 2. Engram tier (async NVMe vs RAM)
+    engram_tier = str(tel.get("engram_tier") or "async NVMe")
+    parts.append(f"Engram: {engram_tier}")
+
+    # 3. 30x512 SWA ring KV mode
+    kv_label = "Q8_0" if kv_norm == "int8" else "FP16"
+    parts.append(f"KV: SWA ring {kv_gib:.2f} GiB {kv_label}")
+
+    # 4. DFly2.1 status (ON / backoff / OFF)
+    dfly_state = str(tel.get("dfly_state") or "").strip().lower()
+    dfly_speedup = tel.get("dfly_speedup")
+    if not dfly_state:
+        drafting = str(cfg.get("drafting") or "").lower()
+        if "dfly" in drafting or "--draft-model" in args:
+            dfly_state = "on"
+        elif drafting == "mtp" or "--mtp" in args:
+            dfly_state = "mtp"
+        else:
+            dfly_state = "off"
+    if dfly_state == "on":
+        suffix = f" ({float(dfly_speedup):.1f}x)" if dfly_speedup else ""
+        parts.append(f"DFly2.1: ON{suffix}")
+    elif dfly_state == "backoff":
+        parts.append("DFly2.1: backoff (tight VRAM)")
+    elif dfly_state == "mtp":
+        parts.append("Drafter: MTP")
+    else:
+        parts.append("DFly2.1: OFF")
+
+    # 5. Vision placement
+    if "--vision-shard" in args or "--vision" in args:
+        vmode = str(tel.get("vision_mode") or _flag_value(args, "--vision-mode") or cfg.get("vision_mode") or "cpu").lower()
+        parts.append("Vision: CPU (0 VRAM)" if vmode == "cpu" else "Vision: GPU")
+
+    # 6. Other-app VRAM pressure warning
+    other_gib = tel.get("other_apps_vram_gib")
+    if other_gib is None and total_vram_gib is not None and free_vram_gib is not None:
+        exp_free = float(expected_vram_gib) if expected_vram_gib is not None else max(0.0, float(total_vram_gib) - 1.0)
+        delta = round(exp_free - float(free_vram_gib), 1)
+        if delta >= 1.5:
+            other_gib = delta
+    if other_gib is not None and float(other_gib) >= 1.5:
+        warnings.append(f"⚠ {float(other_gib):.1f} GiB VRAM used by other apps — hot experts spilling to RAM")
+
+    summary = " · ".join(parts)
+    if warnings:
+        summary = f"{summary} · {' '.join(warnings)}"
+    return {
+        "ok": len(warnings) == 0,
+        "summary": summary,
+        "warnings": warnings,
+        "metrics": {
+            "expert_vram_hit_pct": hit_pct,
+            "engram_tier": engram_tier,
+            "kv_mode": f"swa_ring_{kv_norm}",
+            "kv_gib": kv_gib,
+            "context": ctx,
+            "dfly_state": dfly_state,
+            "dfly_speedup": float(dfly_speedup) if dfly_speedup is not None else None,
+            "vision_mode": (_flag_value(args, "--vision-mode") or cfg.get("vision_mode")) if ("--vision-shard" in args or "--vision" in args) else "off",
+            "other_apps_vram_gib": round(float(other_gib), 2) if other_gib is not None else 0.0,
+        },
+    }
 
 
 def config(s, src: Path) -> dict:
@@ -739,17 +1006,35 @@ def config(s, src: Path) -> dict:
     draft_bytes = mtp_weight_bytes(model, host_experts=mtp_host_experts(s)) if mtp else 0
     env = serving_environment(mtp or bool(s.dfly_model))
     exe = str(engine_path(s, src))
-    vision_args = ["--vision-shard", str(vision_shard(s))] if s.vision == "on" else []
-    return {"exe": exe, "cwd": str(src), "arch": "hy4-flash", "backend": "cuda",
+    pictures_on = s.vision in ("on", "gpu", "cpu")
+    vision_args = ["--vision-shard", str(vision_shard(s))] if pictures_on else []
+    vmode = s.extra.get("--vision-mode") or (s.vision if s.vision in ("cpu", "gpu") else None)
+    if pictures_on and vmode in ("cpu", "gpu"):
+        vision_args += ["--vision-mode", vmode]
+    draft_kind = "dfly2.1" if s.drafting == "dfly2.1" else "dfly"
+    backend = "cuda"
+    try:
+        from strata_control import engine_component as ec
+        det = ec.detect_backend()[0]
+        if det in ("cuda", "hip", "metal", "sycl"):
+            backend = det
+    except Exception:  # noqa: BLE001
+        pass
+    args = (["--native", str(model), "--pack", str(pack), "--context", str(s.context or DEFAULT_CONTEXT),
+             "--expert-vram", str(s.expert_vram)] +
+            vision_args +
+            (["--resident-experts"] if s.resident_experts else []) +
+            (["--mtp", "--draft-tokens", str(s.draft_tokens or 3)] if mtp else []) +
+            (["--draft", draft_kind, "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens)] if s.dfly_model else []))
+    user_args = _extract_user_args(s)
+    auto_args = [a for a in args if a not in user_args]
+    return {"exe": exe, "cwd": str(src), "arch": "hy4-flash", "backend": backend,
             "model_name": "hy4-flash", "tokenizer": str(pack / "tokenizer"),
-            "args": ["--native", str(model), "--pack", str(pack), "--context", str(s.context or DEFAULT_CONTEXT),
-                     "--expert-vram", str(s.expert_vram)] +
-                    vision_args +
-                    (["--resident-experts"] if s.resident_experts else []) +
-                    (["--mtp", "--draft-tokens", str(s.draft_tokens or 3)] if mtp else []) +
-                    (["--draft", "dfly", "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens)] if s.dfly_model else []),
+            "tuning_version": TUNING_VERSION, "auto_args": auto_args, "user_args": user_args,
+            "args": args,
             "env": {**env, "HY4_FLASH_DIRECT_CONTEXT": str(s.context or DEFAULT_CONTEXT),
                     "STRATA_HY4_FLASH_KV": KV_FORMATS[s.kv or "fp16"]},
             "kv": s.kv or "fp16",
+            **({"vision_mode": vmode} if pictures_on and vmode in ("cpu", "gpu") else {}),
             "gpu": s.gpus or [0], "parallel": 1, "mtp": mtp, "mtp_resident_bytes": draft_bytes,
-            "drafting": "dfly" if s.dfly_model else "mtp" if mtp else "off", "split_engine": "off"}
+            "drafting": draft_kind if s.dfly_model else "mtp" if mtp else "off", "split_engine": "off"}

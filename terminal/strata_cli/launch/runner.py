@@ -2894,7 +2894,9 @@ class Runner:
         """The person's own model files, looked at once: a path that is not there or holds no model is said in plain words first, and the
         files are matched to the catalog model (resolve_own_files). Nothing else is done with a path that was already checked."""
         if S.is_hy4_gguf(self.s) and not self.s.model_path:
-            path = self.catalog.installed_config("hy4-flash-q4_k_m")
+            from strata_control import hy4_gguf
+            key = hy4_gguf.model_key(self.s.model) if hy4_gguf.is_build(self.s.model) else "hy4-flash-q4_k_m"
+            path = self.catalog.installed_config(key) or self.catalog.installed_config("hy4-flash-q4_k_m")
             if path:
                 cfg = read_config(path)
                 args = cfg.get("args", [])
@@ -2904,7 +2906,7 @@ class Runner:
                         self.s.pack_path = args[args.index("--pack") + 1]
                     self.s.engine_path = self.s.engine_path or cfg.get("exe")
             if not self.s.model_path:
-                raise LaunchError("hy4-flash uses local files; pass --model-path /path/to/Hy4-flash-Q4_K_M_MTP_Q8_0-00001-of-00002.gguf.", code=2)
+                raise LaunchError("hy4-flash uses local files; pass --model-path /path/to/Hy4.1-flash-IQ2_CH-00001-of-00002.gguf.", code=2)
         if self.s.model_path and not self._own_checked:
             self.resolve_own_files()
             self._own_checked = True
@@ -2948,10 +2950,11 @@ class Runner:
         if given:
             sel = plan.get("candidate_selection") or {}
             if S.is_hy4_gguf(s):
-                if s.model != "Q4_K_M":
-                    raise LaunchError(f"--model {s.model} selects a native SQ build, but --model-path selects a GGUF.", code=2)
+                from strata_control import hy4_gguf
+                if not (hy4_gguf.is_build(s.model) or hy4_gguf.is_pending_build(s.model)):
+                    raise LaunchError(f"--model {s.model} selects a legacy SQ build, but --model-path selects a GGUF.", code=2)
                 if plan.get("issues") or sel.get("family") != "hy4-flash":
-                    raise LaunchError("The supplied files are not a supported hy4-flash Q4_K_M GGUF: " +
+                    raise LaunchError(f"The supplied files are not a supported hy4-flash {s.model} GGUF: " +
                                       ", ".join(plan.get("issues") or ["architecture mismatch"]), code=2)
                 from strata_control import hy4_flash
                 s.model_path = str(hy4_flash.model_file(s.model_path))

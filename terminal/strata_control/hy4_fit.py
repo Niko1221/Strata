@@ -48,6 +48,13 @@ VISION_GB = 0.934                # Hy4-Flash-Vision.strata (934,092,800 B): in t
 AUTHOR_CONTEXT = 20480           # the context the author's 2.00 GB (and his 7 cases) are made for
 DEFAULT_CONTEXT = 131072         # owner, 2026-11-19: 128K by default
 CONTEXTS = [8192, 32768, 65536, 131072]
+GGUF_CONTEXTS = [8192, 16384, 32768, 65536, 131072, 262144]
+METAL_MAX_CONTEXT = 262144               # 30x512 SWA ring KV lifts Metal's old 33,792 context cap to 128K-256K+
+SWA_SPARSE_LAYERS = 12
+SWA_RING_LAYERS = 30
+SWA_RING_WINDOW = 512
+SWA_KV_FP16_B_PER_SLOT = 1152            # 576 halves (512 latent + 64 RoPE)
+SWA_KV_Q8_B_PER_SLOT = 672               # 512 Q8_0 (34/32) + 64 FP16 RoPE
 KV_GB_PER_TOKEN = 34.7e-6        # KV + context workspace (IndexPool, workspace and Engram buffers grow with it too), per token: HY4-STRIX, Strix Halo SQ-64: (66.3 - 62.2) GiB x 1.0737 / (131072 - 4096); HY4-METAL (M5 Max): +5.0 GB from 4K to 128K, KV alone 1.9 GB of it
 DRAFTER_GB = 0.44                # the 5-layer DFly2 drafter, in Section 1 already (inside every build's dense_gb): kept here to say so, not added twice
 #: HY4-CUDA's engine decides where the Vt-free sparse-layer KV rows and IndexPool state live (plan_memory in hy4_gpu_model.hip.h): `engine_plan` below
@@ -328,3 +335,51 @@ def ssd_mode_flags(build: str, vram_gib: float | None, ram_gib: float, unified: 
         "tier": "hybrid_ssd", "runnable": True, "placement": placed,
         "flags": ["--ram-experts-gb", f"{max(0.0, placed['ram_gb']):g}"],
     }
+
+
+def swa_ring_kv_gib(ctx: int | None = None, kv: str = "fp16") -> float:
+    """Exact Hy4.1-Flash MLA KV footprint (GiB) with 30x512 SWA ring compaction:
+    12 full-history sparse layers + 30 fixed 512-slot sliding-window rings.
+    At 128K (131,072): 1.704 GiB FP16 / 0.994 GiB (< 1.0 GiB) Q8_0 (down from 5.91 GiB without SWA rings)."""
+    n = DEFAULT_CONTEXT if ctx is None else int(ctx)
+    row_b = SWA_KV_Q8_B_PER_SLOT if str(kv or "").lower() in ("int8", "q8", "q8_0") else SWA_KV_FP16_B_PER_SLOT
+    return round((SWA_SPARSE_LAYERS * n + SWA_RING_LAYERS * SWA_RING_WINDOW) * row_b / (2 ** 30), 3)
+
+
+def gguf_place(build: str, vram_gib: float | None, ram_gib: float, *, unified: bool = False,
+               ctx: int | None = None, kv: str = "int8", vision: bool = False, vision_mode: str = "auto") -> dict:
+    """Memory placement for a Hy4.1-Flash GGUF build (`IQ2_CH`, `IQ2_AH`, `Q4_K_M`) with 30x512 SWA ring KV
+    and CPU-default Vision on discrete GPUs < 22 GB (GPU on >= 22 GB / UMA)."""
+    from strata_control import hy4_gguf
+    info = hy4_gguf.BUILDS[build]
+    n = DEFAULT_CONTEXT if ctx is None else int(ctx)
+    kv_gib = swa_ring_kv_gib(n, kv)
+    eff_vmode = hy4_gguf.default_vision_mode(vram_gib, unified=unified) if vision_mode == "auto" else vision_mode
+    vis_vram = 0.95 if (vision and eff_vmode == "gpu") else 0.0
+    vis_ram = 0.95 if (vision and eff_vmode == "cpu") else 0.0
+    routed_gb = info["routed_gib"] * GIB_TO_GB
+    shard1_gb = info["shard1_gib"] * GIB_TO_GB
+    dense_gb = info["dense_gib"] * GIB_TO_GB
+    if unified:
+        room = max(0.0, float(ram_gib) * GIB_TO_GB - OS_RESERVE_GB - HOT_ENGRAM_GB - kv_gib * GIB_TO_GB - (0.95 if vision else 0.0))
+        held = min(shard1_gb, room)
+        return {"vram_gb": round(held, 2), "ram_gb": 0.0, "ssd_gb": round(max(0.0, shard1_gb - held), 2),
+                "kv_gib": kv_gib, "vision_mode": eff_vmode}
+    v = float(vram_gib or 0.0)
+    gpu_room = max(0.0, v * GIB_TO_GB - dense_gb - kv_gib * GIB_TO_GB - vis_vram - 1.0)
+    ram_room = max(0.0, float(ram_gib) * GIB_TO_GB - OS_RESERVE_GB - HOT_ENGRAM_GB - vis_ram)
+    in_vram = min(routed_gb, gpu_room)
+    in_ram = min(routed_gb - in_vram, ram_room)
+    on_ssd = max(0.0, routed_gb - in_vram - in_ram)
+    return {"vram_gb": round(in_vram, 2), "ram_gb": round(in_ram, 2), "ssd_gb": round(on_ssd, 2),
+            "kv_gib": kv_gib, "vision_mode": eff_vmode}
+
+
+def gguf_recommend(vram_gib: float | None, ram_gib: float, *, unified: bool = False,
+                   ctx: int | None = None, kv: str = "int8", vision: bool = False) -> dict:
+    """Auto-recommend the best Hy4.1-Flash GGUF build (`IQ2_CH` / `IQ2_AH` / `Q4_K_M`) with SWA ring KV placement."""
+    from strata_control import hy4_gguf
+    best = hy4_gguf.recommend(ram_gib, vram_gib, unified=unified)
+    placed = gguf_place(best, vram_gib, ram_gib, unified=unified, ctx=ctx, kv=kv, vision=vision)
+    return {"build": best, "placement": placed, "mode": mode(placed["ssd_gb"]),
+            "fits": mode(placed["ssd_gb"]) != "cross_tier_ssd", "kv_gib": placed["kv_gib"]}

@@ -1,25 +1,28 @@
-# Run hy4-flash on a single NVIDIA GPU
+# Run Hy4.1-Flash GGUF across CUDA, HIP, Metal, and SYCL
 
 [简体中文](README.zh-CN.md) · [Apple Silicon (Metal)](README_MAC-Metal.md)
 
-## Models
+## Models (`AngelSlim/Hy4.1-flash-GGUF`)
 
-Keep both GGUF shards in the same directory. Pass the directory or the first shard as `MODEL`.
+Keep both GGUF shards in the same directory (Shard 2 is identical across all Hy4.1 quants and automatically deduplicated on disk to save 59 GiB per extra quant; legacy Hy4.0 Shard 2 files are rejected by full SHA-256 verification). Pass the directory or the first shard as `MODEL`.
 
-| Model | GGUF files | Description |
-|---|---|---|
-| `Hy4-flash-Q4_K_M_MTP_Q8_0` | `Hy4-flash-Q4_K_M_MTP_Q8_0-00001-of-00002.gguf`, `Hy4-flash-Q4_K_M_MTP_Q8_0-00002-of-00002.gguf` | Full expert set with built-in MTP. |
-| `Hy4-flash-Q4_K_M_MTP_Q8_0_Prune25` | `Hy4-flash-Q4_K_M_MTP_Q8_0_Prune25-00001-of-00002.gguf`, `Hy4-flash-Q4_K_M_MTP_Q8_0_Prune25-00002-of-00002.gguf` | 25% of the experts pruned, reducing host RAM requirements. |
+| Model | GGUF files | Routed bank | Recommended hardware |
+|---|---|---:|---|
+| `IQ2_CH` | `Hy4.1-flash-IQ2_CH-00001-of-00002.gguf`, `Hy4.1-flash-IQ2_CH-00002-of-00002.gguf` | `41.44 GiB` | 12–24 GB VRAM + 64 GB RAM, Arc Pro B70, 64 GB unified rigs |
+| `IQ2_AH` | `Hy4.1-flash-IQ2_AH-00001-of-00002.gguf`, `Hy4.1-flash-IQ2_AH-00002-of-00002.gguf` | `49.73 GiB` | 64–96 GB Macs, 24–32 GB VRAM + 80–128 GB RAM |
+| `Q4_K_M` | `Hy4.1-flash-Q4_K_M-00001-of-00002.gguf`, `Hy4.1-flash-Q4_K_M-00002-of-00002.gguf` | `83.35 GiB` | 128 GB+ RAM / unified memory, 32–96 GB VRAM |
+
+Companion assets (optional, auto-attached when present):
+- **DFly2.1 Drafter:** `Hy4.1-flash-DFly2.1-Q8_0.gguf` (`907,787,200` B, default ON with adaptive backoff, up to 7 lossless draft tokens/step)
+- **SigLIP2 Vision:** `mmproj-Hy4.1-flash-bf16.gguf` (`971,849,088` B, CPU default with 0 VRAM on `< 22 GB` discrete GPUs, GPU on `>= 24 GB` / UMA, override with `--vision-mode cpu|gpu`)
 
 ## Hardware and memory
 
-This guide uses Linux x86_64, CUDA Toolkit 12.8, CMake 3.24+, Ninja, a C++20 compiler and Python 3.10+.
+Supported across **NVIDIA CUDA, AMD HIP, Apple Silicon Metal, and Intel Arc SYCL** (Windows, Linux, macOS).
 
-**We recommend a GPU with at least 16 GiB of VRAM.** With the full model, a 64K context limit and Q8_0 KV, the launcher budgets about 12 GiB for resident weights, the KV cache and workspace before allocating the GPU expert pool. On a 16 GiB card, start with `CTX=32768` and try [DFly](#speculative-decoding) for generation (about 5% faster for prose and 27% faster for code than the default with drafting off in the test below).
+With **30×512 SWA ring KV compaction**, 128K context requires only **`1.70 GiB` FP16** (or **`< 1.0 GiB` Q8_0**) instead of `5.91 GiB`, lifting Apple Silicon Metal's context limit to `128K–256K+`.
 
-Use `--plan` on the target card to check the GPU expert pool, especially after changing the context limit or enabling a drafter. The Engram table in the second shard is read on demand. Accessed pages can remain in the OS page cache.
-
-By default, RAM holds a complete copy of the trunk experts (about 83.4 GiB for the full model), and VRAM caches active experts. Allow at least 128 GiB of available host RAM for this configuration. If RAM is tight, use `--resident-experts` to split the experts between VRAM and RAM. For the full model, subtract the GPU expert pool size shown by `--plan` from 83.4 GiB to estimate the expert weights in RAM. Allow additional RAM for swap slots, transfer buffers and other process memory.
+Use `--plan` on the target card to inspect the GPU expert pool and SWA KV budget. The 59.01 GiB FP8 E4M3 Engram table in Shard 2 streams asynchronously from NVMe/SSD on demand. Existing local Hy4.0 `.strata` packs remain discoverable and runnable read-only.
 
 ## Build
 
