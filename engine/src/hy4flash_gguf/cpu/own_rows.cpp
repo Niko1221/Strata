@@ -36,10 +36,11 @@ bool type_supported(int type) {
     return type == kTypeQ8_0 || type == kTypeQ2_K || type == kTypeQ3_K || type == kTypeQ4_K ||
            type == kTypeQ5_K || type == kTypeQ6_K || type == kTypeIQ2_XXS || type == kTypeIQ2_XS ||
            type == kTypeIQ2_S || type == kTypeIQ3_XXS || type == kTypeIQ3_S || type == kTypeIQ4_XS ||
-           type == kTypeMXFP4;
+           type == kTypeMXFP4 || type == kTypeNVFP4;
 }
 int block_elems(int type) {
     return (type == kTypeQ8_0 || type == kTypeIQ4_NL || type == kTypeMXFP4) ? 32 :
+           type == kTypeNVFP4 ? 64 :
            (type == kTypeQ2_K || type == kTypeQ3_K || type == kTypeQ4_K || type == kTypeQ5_K || type == kTypeQ6_K ||
             type == kTypeIQ2_XXS || type == kTypeIQ2_XS || type == kTypeIQ3_XXS || type == kTypeIQ3_S ||
             type == kTypeIQ2_S || type == kTypeIQ4_XS) ? 256 : 0;
@@ -60,6 +61,7 @@ std::size_t block_bytes(int type) {
         case kTypeIQ2_S:    return 82;
         case kTypeIQ4_XS:   return 136;
         case kTypeMXFP4:    return 17;
+        case kTypeNVFP4:    return 36;
         default:            return 0;
     }
 }
@@ -666,6 +668,48 @@ void mxfp4_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, co
     }
 }
 
+// NVFP4 (type 40): 64 values, 36 bytes: { uint8 d[4] (UE4M3 per 16 values); uint8 qs[32]; }.
+inline float ue4m3_to_float(std::uint8_t raw) {
+    const int e = (raw >> 3) & 0x0Fu, m = raw & 7;
+    if (e == 0) return std::ldexp(static_cast<float>(m), -9);
+    if (e == 15 && m == 7) return 0.f;
+    return std::ldexp(1.f + static_cast<float>(m) / 8.f, e - 7);
+}
+void nvfp4_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
+                       int r1, float* const* out) {
+    const int nb = static_cast<int>(k / 64);
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = std::min(kMaxTokens, nt - t0);
+        for (int r = r0; r < r1; ++r) {
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            float acc[kMaxTokens] = {};
+            for (int b = 0; b < nb; ++b) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(b) * 36;
+                const std::uint8_t* ds = blk;
+                const std::uint8_t* qs = blk + 4;
+                for (int h = 0; h < 2; ++h) {
+                    const float d0 = 0.5f * ue4m3_to_float(ds[2 * h]);
+                    const float d1 = 0.5f * ue4m3_to_float(ds[2 * h + 1]);
+                    const std::uint8_t* q = qs + 16 * h;
+                    for (int t = 0; t < nn; ++t) {
+                        const ActBlock& a = ab(act[t0 + t])[2 * b + h];
+                        int s0 = 0, s1 = 0;
+                        for (int j = 0; j < 8; ++j) {
+                            s0 += static_cast<int>(kvalues_fp4[q[j] & 0x0Fu]) * static_cast<int>(a.q[j]);
+                            s0 += static_cast<int>(kvalues_fp4[q[j] >> 4]) * static_cast<int>(a.q[j + 8]);
+                            s1 += static_cast<int>(kvalues_fp4[q[j + 8] & 0x0Fu]) * static_cast<int>(a.q[j + 16]);
+                            s1 += static_cast<int>(kvalues_fp4[q[j + 8] >> 4]) * static_cast<int>(a.q[j + 24]);
+                        }
+                        acc[t] = std::fmaf(static_cast<float>(s0), d0 * a.d, acc[t]);
+                        acc[t] = std::fmaf(static_cast<float>(s1), d1 * a.d, acc[t]);
+                    }
+                }
+            }
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = acc[t];
+        }
+    }
+}
+
 const Kernels g_scalar = {Tier::Scalar, "scalar", quant_scalar, q4k_rows_scalar, q6k_rows_scalar, q8_0_rows_scalar};
 
 #if defined(STRATA_OWN_ROWS_X86)
@@ -735,6 +779,7 @@ DotRowsFn q2_k_rows_fn() { return q2_k_rows_scalar; }
 DotRowsFn q3_k_rows_fn() { return q3_k_rows_scalar; }
 DotRowsFn q5_k_rows_fn() { return q5_k_rows_scalar; }
 DotRowsFn mxfp4_rows_fn() { return mxfp4_rows_scalar; }
+DotRowsFn nvfp4_rows_fn() { return nvfp4_rows_scalar; }
 
 bool available(Tier tier) {
     if (tier == Tier::Scalar) return true;
