@@ -292,14 +292,14 @@ int serve_loop(const ServeState& s) {
         struct Cost {OffloadCounters c;uint64_t rows=0,passes=0;double wall_ms=0;};
         Cost prompt_cost,decode_cost;
         bool quit = false;
+        bool stop_requested = false;
         auto control = [&] {
             std::string ctl;
-            bool stop = false;
             while (in->poll_control(ctl)) {
-                stop = true;
+                stop_requested = true;
                 if (ctl == "QUIT") quit = true;
             }
-            return stop;
+            return stop_requested;
         };
         auto catchup = [&](const std::vector<int32_t>& input, int base) {
             if (!request_mtp) return;
@@ -312,13 +312,19 @@ int serve_loop(const ServeState& s) {
             }
             catchup_ms += ms_since(start);
         };
-        auto run_target = [&](const std::vector<int32_t>& input, std::vector<float>& logits, bool want, bool last) {
+        auto run_target = [&](const std::vector<int32_t>& input, std::vector<float>& logits, bool want, bool last,
+                              bool allow_cancel = false, bool* cancelled_out = nullptr) -> bool {
             const int base = s.cache->len;
             const auto before=s.fo->dense->offload;
             const auto cost_start=std::chrono::steady_clock::now();
             ForwardOptions co=*s.fo;
             co.picture = picture.get();
             co.history=&history;co.want_logits=want;co.logits_last_only=last;
+            bool cancelled = false;
+            if (allow_cancel) {
+                co.cancel = control;
+                co.cancelled_out = &cancelled;
+            }
             if(gpu_sampling && want)co.device_logits_out=&device_logits;
             if(request_mtp) {
                 co.hidden_out=hidden.p+(std::size_t)(base+1)*hd;
@@ -326,7 +332,13 @@ int serve_loop(const ServeState& s) {
                 const char* exact=std::getenv("STRATA_HY4_FLASH_VERIFY_DECODE_EQUIVALENT");
                 co.decode_equivalent=produced>0 && (exact==nullptr || std::atoi(exact)!=0);
             }
-            if(!forward_prefill(*s.gguf,*s.g,*s.pack,input,logits,err,co))throw std::runtime_error(err);
+            if(!forward_prefill(*s.gguf,*s.g,*s.pack,input,logits,err,co)) {
+                if (cancelled) {
+                    if (cancelled_out) *cancelled_out = true;
+                    return false;
+                }
+                throw std::runtime_error(err);
+            }
             if(offload_stats){
                 auto& cost=produced?decode_cost:prompt_cost;const auto& after=s.fo->dense->offload;
                 cost.rows+=input.size();++cost.passes;cost.wall_ms+=ms_since(cost_start);
@@ -337,6 +349,7 @@ int serve_loop(const ServeState& s) {
                 cost.c.window_entries+=after.window_entries-before.window_entries;
                 cost.c.window_unique+=after.window_unique-before.window_unique;
             }
+            return true;
         };
         long dfly_rounds = 0, dfly_one_row = 0, dfly_fallbacks = 0, dfly_kv0_chosen = 0;
         long dfly_drafted = 0, dfly_gated = 0;
@@ -430,7 +443,11 @@ int serve_loop(const ServeState& s) {
             const std::vector<std::int32_t> part(ids.begin() + (long) done,
                                                  ids.begin() + (long) done + chunk);
             std::vector<float> ignored;
-            run_target(part,ignored,false,true);
+            bool prefill_cancelled = false;
+            if (!run_target(part,ignored,false,true,true,&prefill_cancelled)) {
+                finish="cancel";
+                break;
+            }
             catchup(part,(int)done);
             done += (std::size_t) chunk;
             // Keep the server informed while long prompts are still in prefill.
@@ -492,7 +509,11 @@ int serve_loop(const ServeState& s) {
                 verify_ms+=ms_since(verify_start);
                 history.resize(old_size);
             } else {
-                run_target(step,logits,true,true);
+                bool prefill_cancelled = false;
+                if (!run_target(step,logits,true,true,produced==0,&prefill_cancelled)) {
+                    finish="cancel";
+                    break;
+                }
                 catchup(step,base);
                 if(produced==0) {
                     prompt_ms=ms_since(t_prompt);
@@ -549,6 +570,7 @@ int serve_loop(const ServeState& s) {
             }
             }
             if(verifying) {
+                forward_observe_window_heat(*s.fo->dense, committed);
                 s.cache->len=base+committed;
                 if(!continued){request_mtp->rewind(base);
                     if(committed)catchup({step.begin(),step.begin()+committed},base);}

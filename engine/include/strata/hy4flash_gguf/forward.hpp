@@ -133,6 +133,11 @@ struct ForwardOptions {
     std::string layer_split_spec;
     /// Load-time BF16 -> Q8_0 dense trunk compression (-1 = auto on tight VRAM < 20 GiB or --expert-vram <= 16 GiB, 0 = off, 1 = force on).
     int dense_q8 = -1;
+    /// Optional cancellation callback polled inside multi-layer / multi-chunk prefill loops.
+    /// Return true to abort prefill promptly and cleanly restore lent expert-pool and indexer state.
+    std::function<bool()> cancel;
+    /// Optional output flag set to true when forward_prefill returns false due to `cancel()`.
+    bool* cancelled_out = nullptr;
 };
 
 /// Preload the ordinary host copy or seed the bounded GPU/RAM pools before the first request.
@@ -180,6 +185,8 @@ const void* forward_weight(DenseResidency& dense, const std::string& name, int& 
 struct IndexerCache* forward_indexer(DenseResidency& dense);
 void forward_commit_device(DenseResidency& dense,const struct RoundVerdict* verdict,void* stream);
 void forward_commit_mirror(DenseResidency& dense,KvCache& cache,const struct RoundVerdict& verdict);
+/// Record expert cache heat only for the `accepted_rows` accepted after speculative window verification.
+void forward_observe_window_heat(DenseResidency& dense, int accepted_rows);
 // Experimental bounded GPU loop. False without error means not warmed/supported;
 // it has queued no work and the caller may use the normal serving path.
 bool forward_device_loop(DenseResidency& dense,KvCache& cache,const Geometry& g,

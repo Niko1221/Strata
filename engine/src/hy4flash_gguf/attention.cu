@@ -1430,12 +1430,15 @@ std::size_t mla_attention_scratch_bytes(int kv_lora, int v_head, int n_head, int
     b += (std::size_t) kv_lora * n_tok * n_head * f;     // latent
     b += (std::size_t) v_head * n_tok * n_head * f;      // every head's v_mla result, scattered in one go
     b += (std::size_t) n_head * n_tok * own::act_size(kv_lora, 1);   // their Q8_1 staging
-    // Reserve a per-query bitmask over cache slots for sparse selection.
-    b += (std::size_t) n_tok * sel_mask_words(n_kv) * sizeof(uint32_t);
+    // Reserve a per-query bitmask over cache slots only when sparse selection can use the bitmask path
+    // (the default gathered tensor-core path uses sel_list and never allocates sel_mask).
+    const bool mma_maybe = kv_lora == kMmaV && n_head % kMmaH == 0;
+    const bool bitmask_needed = max_sel > 0 && !(mma_maybe && attn_gather() != 0);
+    if (bitmask_needed)
+        b += (std::size_t) n_tok * sel_mask_words(n_kv) * sizeof(uint32_t);
     // and the gathered path's slot list, one int a selected cell a query.
     if (max_sel > 0) b += (std::size_t) n_tok * max_sel * sizeof(int32_t);
     // Each split stores a latent sum, maximum score and softmax denominator.
-    const bool mma_maybe = kv_lora == kMmaV && n_head % kMmaH == 0;
     // A per-query call cuts each query's range the way a one-token call does, so it has that many chunks
     // for each of its n_tok queries - more than an n_tok call would.
     const int sp_tok = per_query ? 1 : n_tok;
@@ -1541,18 +1544,19 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
                       : nullptr;
     float* latent = take((std::size_t) kv_lora * n_tok * n_head * f);
     float* head_out = take((std::size_t) v_head * n_tok * n_head * f);
-    // Allocate from the reserved KV stride so graph replay keeps stable addresses.
-    const int mask_words = sel_mask_words(kv_stride);
-    uint32_t* sel_mask = (uint32_t*) take((std::size_t) n_tok * mask_words * sizeof(uint32_t));
+    // Allocate sel_mask only for the bitmask path (gathered tensor-core sparse attention uses sel_list only,
+    // allowing scratch to be sized by visible window rather than full kv_stride).
+    const bool gathered = sel != nullptr && n_sel > 0 && mma && max_sel > 0 && attn_gather() != 0;
+    const int mask_words = (!gathered && sel != nullptr && n_sel > 0) ? sel_mask_words(kv_stride) : 0;
+    uint32_t* sel_mask = mask_words > 0
+                             ? (uint32_t*) take((std::size_t) n_tok * mask_words * sizeof(uint32_t))
+                             : nullptr;
     // The selected-slot list shares the reserved workspace across layers.
     int32_t* sel_list = max_sel > 0 ? (int32_t*) take((std::size_t) n_tok * max_sel * sizeof(int32_t))
                                     : nullptr;
     if (sel != nullptr && max_sel > 0 && n_sel > max_sel)
         throw std::invalid_argument("mla_attention: n_sel above the max_sel the scratch was sized for");
-    const bool gathered = sel != nullptr && n_sel > 0 && mma && sel_list != nullptr && attn_gather() != 0;
-    if (sel == nullptr || n_sel <= 0) sel_mask = nullptr;
     if (!gathered) sel_list = nullptr;
-    else sel_mask = nullptr;   // never both: the slot list already says which keys are in
     // Allocate fixed-size buffers before giving the remaining space to q8.
     float* part = nullptr;
     float* pmd = nullptr;

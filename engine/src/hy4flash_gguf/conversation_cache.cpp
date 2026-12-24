@@ -27,12 +27,47 @@ struct Region {
     size_t bytes_per_group;
 };
 
-void append_regions(std::vector<Region>& out, KvCache& kv, IndexerCache* idx, int group) {
+struct RingRegion {
+    void* device;
+    size_t bytes;
+    bool is_pos = false;
+};
+
+int ring_capacity(const KvCache& kv) {
+    int cap = 0;
+    for (int b = 0; b < kv.n_blocks; ++b) {
+        if (!kv.block_is_ring(b)) continue;
+        const int bc = kv.capacity_of(b);
+        cap = cap == 0 ? bc : std::min(cap, bc);
+    }
+    return cap;
+}
+
+bool swa_can_reuse(const KvCache& kv, int ring_min_pos, int stored_len, int target_len) {
+    if (!kv.has_rings() || target_len <= 0) return true;
+    if (target_len > stored_len) return false;
+    const int need_lo = std::max(0, target_len - std::max(0, kv.swa_window - 1));
+    return ring_min_pos <= need_lo;
+}
+
+void append_regions(std::vector<Region>& out, std::vector<RingRegion>& rings, KvCache& kv,
+                    IndexerCache* idx, int group) {
     // A token's rows are contiguous in every format, the Q8_0 latent's scales included, so a group of
-    // tokens is `group` rows.
+    // tokens is `group` rows. Bounded SWA ring blocks store all physical ring slots plus ring_kv_pos.
     const int format = kv_format(kv);
-    for (void* p : kv.kv_cmpr) out.push_back({p, size_t(group) * kv_cache_lat_row_bytes(kv.kv_lora, format)});
-    for (void* p : kv.k_pe) out.push_back({p, size_t(group) * kv_cache_pe_row_bytes(kv.n_rot, format)});
+    const size_t lat_rb = kv_cache_lat_row_bytes(kv.kv_lora, format);
+    const size_t pe_rb = kv_cache_pe_row_bytes(kv.n_rot, format);
+    for (int b = 0; b < kv.n_blocks; ++b) {
+        if (kv.block_is_ring(b)) {
+            const size_t cap = size_t(kv.capacity_of(b));
+            rings.push_back({kv.kv_cmpr[size_t(b)], cap * lat_rb, false});
+            rings.push_back({kv.k_pe[size_t(b)], cap * pe_rb, false});
+            rings.push_back({kv.ring_kv_pos[size_t(b)], cap * sizeof(int32_t), true});
+        } else {
+            out.push_back({kv.kv_cmpr[size_t(b)], size_t(group) * lat_rb});
+            out.push_back({kv.k_pe[size_t(b)], size_t(group) * pe_rb});
+        }
+    }
     if (idx) {
         if (group != idx->kpool) throw std::logic_error("incompatible hy4-flash indexer pool size");
         for (void* p : idx->pooled) out.push_back({p, size_t(idx->key_dim) * sizeof(float)});
@@ -41,6 +76,8 @@ void append_regions(std::vector<Region>& out, KvCache& kv, IndexerCache* idx, in
 
 void set_position(KvCache& kv, IndexerCache* idx, int position) {
     kv.len = position;
+    kv.rb_base = -1;
+    kv.rb_count = 0;
     if (!idx) return;
     idx->valid_pos = position;
     idx->n_pool = position / idx->kpool;
@@ -72,71 +109,122 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
     const int available = std::min(int(live.size()), s.cache->len);
     const int common = shared_prefix(live, prompt, available);
     const int last = int(prompt.size()) - 1; // replay last prompt token for logits
+    const bool has_rings = s.cache->has_rings();
+    const int rcap = has_rings ? ring_capacity(*s.cache) : 0;
+    const int live_ring_min = has_rings ? std::max(0, s.cache->len - rcap) : 0;
+
     int best = aligned(std::min(common, last));
-    // With bounded SWA rings, a live prefix can only be reused verbatim (or before the first wrap);
-    // otherwise reset the rings cleanly and re-prefill so no overwritten local window slots are exposed.
-    if (s.cache->has_rings() && best > 0 && best < available && available > s.cache->swa_window) {
-        kv_cache_reset(*s.cache, nullptr);
-        best = 0;
+    if (!swa_can_reuse(*s.cache, live_ring_min, available, best)) best = 0;
+
+    auto finalize_live_rings = [&] {
+        if (!has_rings) return;
+        if (best == 0 && s.cache->len > 0) {
+            if (!kv_cache_reset(*s.cache, nullptr)) throw std::runtime_error("kv_cache_reset failed");
+        } else if (best > 0 && best < s.cache->len) {
+            if (!kv_cache_swa_truncate(*s.cache, best, nullptr))
+                throw std::runtime_error("kv_cache_swa_truncate failed");
+        }
+    };
+
+    if (!slots_ || !budget_) {
+        finalize_live_rings();
+        return best;
     }
-    if (!slots_ || !budget_ || s.cache->has_rings()) return best;
 
     auto donor = entries_.end();
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
         const int n = aligned(shared_prefix(it->ids, prompt, last));
-        if (n > best) {
+        if (n > best && swa_can_reuse(*s.cache, it->ring_min_pos, int(it->ids.size()), n)) {
             best = n;
             donor = it;
         }
     }
     int capture = aligned(available);
     if (keep_turn && donor == entries_.end() && common >= capture) capture = 0;
-    if (!capture && donor == entries_.end()) return best;
+    if (capture > 0 && has_rings && !swa_can_reuse(*s.cache, live_ring_min, s.cache->len, capture)) capture = 0;
+    // Skip re-parking when an identical prefix image is already parked.
+    if (capture > 0) {
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            if (int(it->ids.size()) == capture && it->ring_min_pos <= live_ring_min &&
+                std::equal(it->ids.begin(), it->ids.end(), live.begin())) {
+                if (it != donor) entries_.splice(entries_.end(), entries_, it);
+                capture = 0;
+                break;
+            }
+        }
+    }
+    if (!capture && donor == entries_.end()) {
+        finalize_live_rings();
+        return best;
+    }
 
-    IndexerCache* target_idx = forward_indexer(*s.fo->dense);
+    IndexerCache* target_idx = (s.fo && s.fo->dense) ? forward_indexer(*s.fo->dense) : nullptr;
     if (target_idx) capture = std::min(capture, aligned(target_idx->valid_pos));
     std::vector<Region> regions;
-    append_regions(regions, *s.cache, target_idx, group);
+    std::vector<RingRegion> ring_regions;
+    append_regions(regions, ring_regions, *s.cache, target_idx, group);
     if (s.mtp) {
         capture = std::min(capture, aligned(s.mtp->position()));
-        append_regions(regions, s.mtp->kv_cache(), &s.mtp->indexer_cache(), group);
+        append_regions(regions, ring_regions, s.mtp->kv_cache(), &s.mtp->indexer_cache(), group);
         // Row zero is always zero. Hidden row n conditions the draft at n.
         regions.push_back({hidden + s.g->hidden_dim, size_t(group) * s.g->hidden_dim * sizeof(float)});
     }
     size_t group_bytes = 0;
     for (const auto& region : regions) group_bytes += region.bytes_per_group;
+    size_t ring_bytes = 0;
+    for (const auto& ring : ring_regions) ring_bytes += ring.bytes;
     const size_t groups = capture / group;
-    const size_t need = groups * group_bytes + size_t(capture) * sizeof(int32_t);
-    // Detach the incoming image so eviction cannot invalidate it. Charge its
-    // bytes until the transfer finishes, including when there is only one slot.
-    std::list<Image> incoming;
-    size_t held = 0;
+    const size_t need = groups * group_bytes + ring_bytes + size_t(capture) * sizeof(int32_t);
+
+    // Copy-on-restore: keep the donor parked in entries_ (promoted to MRU) so a sub-agent or
+    // title request sharing a prefix never evicts the main chat's parked image.
+    size_t donor_bytes = 0;
+    size_t donor_slots = 0;
     if (donor != entries_.end()) {
-        held = donor->bytes;
-        used_ -= held;
-        incoming.splice(incoming.end(), entries_, donor);
+        entries_.splice(entries_.end(), entries_, donor);
+        donor_bytes = donor->bytes;
+        donor_slots = 1;
     }
-    bool park = capture && need <= budget_ - held;
-    if (park || !incoming.empty()) checked(strata::hy4_flash::own::device_sync());
+    bool park = capture > 0 && donor_slots < slots_ && need <= budget_ - donor_bytes;
+    if (park || donor != entries_.end()) checked(strata::hy4_flash::own::device_sync());
     if (park) {
-        while (entries_.size() >= slots_ || used_ > budget_ - held - need) {
+        while (!entries_.empty() && entries_.begin() != donor &&
+               (entries_.size() >= slots_ || used_ + need > budget_)) {
             used_ -= entries_.front().bytes;
             entries_.pop_front();
             ++evictions_;
         }
-        park = strata::core::conversation_memory_admit(strata::core::available_host_bytes(), need, 0);
+        park = entries_.size() < slots_ && used_ + need <= budget_ &&
+               strata::core::conversation_memory_admit(strata::core::available_host_bytes(), need, 0);
     }
     if (park) {
         try {
             Image image;
             image.bytes = need;
+            image.ring_min_pos = live_ring_min;
             image.ids.assign(live.begin(), live.begin() + capture);
-            image.rows.reset(new unsigned char[groups * group_bytes]);
-            auto* dst = image.rows.get();
-            for (const auto& region : regions) {
-                const size_t n = groups * region.bytes_per_group;
-                checked(cudaMemcpy(dst, region.device, n, cudaMemcpyDeviceToHost));
-                dst += n;
+            if (groups * group_bytes > 0) {
+                image.rows.reset(new unsigned char[groups * group_bytes]);
+                auto* dst = image.rows.get();
+                for (const auto& region : regions) {
+                    const size_t n = groups * region.bytes_per_group;
+                    checked(cudaMemcpy(dst, region.device, n, cudaMemcpyDeviceToHost));
+                    dst += n;
+                }
+            }
+            if (ring_bytes > 0) {
+                image.rings.reset(new unsigned char[ring_bytes]);
+                auto* dst = image.rings.get();
+                for (const auto& ring : ring_regions) {
+                    checked(cudaMemcpy(dst, ring.device, ring.bytes, cudaMemcpyDeviceToHost));
+                    if (ring.is_pos) {
+                        auto* pos = reinterpret_cast<int32_t*>(dst);
+                        const size_t count = ring.bytes / sizeof(int32_t);
+                        for (size_t i = 0; i < count; ++i)
+                            if (pos[i] >= capture) pos[i] = KvCache::kInvalidPos;
+                    }
+                    dst += ring.bytes;
+                }
             }
             entries_.push_back(std::move(image));
             used_ += need;
@@ -148,14 +236,25 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
         event("skipped", capture);
     }
 
-    if (!incoming.empty()) {
-        const Image& image = incoming.front();
+    if (donor != entries_.end()) {
+        const Image& image = *donor;
         const size_t stored_groups = image.ids.size() / group;
-        const auto* src = image.rows.get();
-        for (const auto& region : regions) {
-            checked(cudaMemcpy(region.device, src, size_t(best / group) * region.bytes_per_group,
-                               cudaMemcpyHostToDevice));
-            src += stored_groups * region.bytes_per_group;
+        if (image.rows) {
+            const auto* src = image.rows.get();
+            for (const auto& region : regions) {
+                checked(cudaMemcpy(region.device, src, size_t(best / group) * region.bytes_per_group,
+                                   cudaMemcpyHostToDevice));
+                src += stored_groups * region.bytes_per_group;
+            }
+        }
+        if (image.rings && ring_bytes > 0) {
+            const auto* src = image.rings.get();
+            for (const auto& ring : ring_regions) {
+                checked(cudaMemcpy(ring.device, src, ring.bytes, cudaMemcpyHostToDevice));
+                src += ring.bytes;
+            }
+            if (best < int(image.ids.size()) && !kv_cache_swa_truncate(*s.cache, best, nullptr))
+                throw std::runtime_error("kv_cache_swa_truncate failed");
         }
         set_position(*s.cache, target_idx, best);
         if (s.mtp) {
@@ -163,6 +262,8 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
             s.mtp->forget_speculation();
         }
         event("restored", best);
+    } else {
+        finalize_live_rings();
     }
     return best;
 }

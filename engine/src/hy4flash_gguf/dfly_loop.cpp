@@ -176,7 +176,13 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         if (req.tail_last_row_only) co.logits_last_only = true;   // serve's plain chunks: the head runs one row
         co.dfly = nullptr;
         co.exact_columns = false;
-        if (!forward_prefill(gguf, g, pack, part, lg, err, co)) return fail("dfly: prompt chunk at " + std::to_string(done) + ": " + err);
+        bool cancelled = false;
+        co.cancel = req.should_stop;
+        co.cancelled_out = &cancelled;
+        if (!forward_prefill(gguf, g, pack, part, lg, err, co)) {
+            if (cancelled) return DflyFinish::cancel;
+            return fail("dfly: prompt chunk at " + std::to_string(done) + ": " + err);
+        }
         done += chunk;
         if (req.on_prompt_chunk) req.on_prompt_chunk(done, N);
     }
@@ -191,8 +197,15 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         co.device_logits_out = req.device_logits ? &dlg : nullptr;
         co.dfly = &rt.tail;
         co.exact_columns = false;
+        bool cancelled = false;
+        co.cancel = req.should_stop;
+        co.cancelled_out = &cancelled;
         rt.tail.mode = DflyCapture::Mode::prefill_tail;
-        if (!forward_prefill(gguf, g, pack, rest, lg, err, co) || !rt.tail.valid || (req.device_logits && dlg == nullptr))
+        if (!forward_prefill(gguf, g, pack, rest, lg, err, co)) {
+            if (cancelled) return DflyFinish::cancel;
+            return fail("dfly: the prompt's last chunk: " + err);
+        }
+        if (!rt.tail.valid || (req.device_logits && dlg == nullptr))
             return fail("dfly: the prompt's last chunk: " + err);
     }
     st.prefill_ms = ms_since(t_pf);

@@ -63,6 +63,11 @@ __global__ void fill_i32_k(int32_t* dst, int n, int32_t val) {
     if (i < n) dst[i] = val;
 }
 
+__global__ void truncate_ring_pos_k(int32_t* ring_pos, int cap, int32_t keep_len, int32_t invalid_pos) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < cap && ring_pos[i] >= keep_len) ring_pos[i] = invalid_pos;
+}
+
 /// Append latent and rotary key rows in the same launch (linear or modulo ring).
 template <class T>
 __global__ void append_pair_k(T* d1_, const float* s1_, int w1,
@@ -343,6 +348,20 @@ bool kv_cache_reset(KvCache& c, void* stream) {
         if (!c.block_is_ring(b)) continue;
         const int cap = c.block_cap[(std::size_t) b];
         fill_i32_k<<<(cap + 255) / 256, 256, 0, st>>>(c.ring_kv_pos[(std::size_t) b], cap, KvCache::kInvalidPos);
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool kv_cache_swa_truncate(KvCache& c, int keep_len, void* stream) {
+    c.rb_base = -1;
+    c.rb_count = 0;
+    if (!c.has_rings()) return true;
+    const auto st = static_cast<cudaStream_t>(stream);
+    for (int b = 0; b < c.n_blocks; ++b) {
+        if (!c.block_is_ring(b)) continue;
+        const int cap = c.block_cap[(std::size_t) b];
+        truncate_ring_pos_k<<<(cap + 255) / 256, 256, 0, st>>>(
+            c.ring_kv_pos[(std::size_t) b], cap, keep_len, KvCache::kInvalidPos);
     }
     return cudaGetLastError() == cudaSuccess;
 }
