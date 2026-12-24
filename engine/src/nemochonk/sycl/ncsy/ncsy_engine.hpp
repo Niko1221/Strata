@@ -62,6 +62,7 @@ inline int code_of(const std::string& f) {
     if (f == "BF16") return C_BF16;
     if (f == "F32") return C_F32;
     if (f == "U8") return 21;
+    if (f == "IQ1_S") return C_IQ1_S;
     if (f == "IQ1_M") return C_IQ1_M;
     if (f == "IQ2_XXS") return C_IQ2_XXS;
     if (f == "IQ2_XS") return C_IQ2_XS;

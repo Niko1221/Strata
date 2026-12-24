@@ -52,6 +52,7 @@ static double now_s() { return std::chrono::duration<double>(Clock::now().time_s
 
 // GGUF & lossless repacked Metal kernel codec IDs (must match nc_kernels.metal)
 enum : uint32_t {
+    MC_IQ1_S      = 31,
     MC_IQ1_M      = 32,
     MC_IQ2_XXS    = 33,
     MC_IQ2_XS     = 34,
@@ -91,6 +92,7 @@ static uint32_t gguf_type_to_metal_code(uint32_t gt) {
         case 16: return MC_IQ2_XXS;
         case 17: return MC_IQ2_XS;
         case 18: return MC_IQ3_XXS;
+        case 19: return MC_IQ1_S;
         case 21: return MC_IQ3_S;
         case 22: return MC_IQ2_S;
         case 23: return MC_IQ4_XS;
@@ -102,6 +104,7 @@ static uint32_t gguf_type_to_metal_code(uint32_t gt) {
 
 static uint32_t metal_code_sbb(uint32_t c) {
     switch (c) {
+        case MC_IQ1_S:      return 50;
         case MC_IQ1_M:      return 56;
         case MC_IQ2_XXS:    return 66;
         case MC_IQ2_XS:     return 74;
@@ -129,6 +132,7 @@ static uint64_t metal_matrix_bytes(uint32_t c, uint64_t rows, uint64_t cols) {
 
 static uint32_t repack_target_code(uint32_t c) {
     switch (c) {
+        case MC_IQ1_S:
         case MC_IQ1_M:   return MC_RP_Q2;
         case MC_IQ2_XXS:
         case MC_IQ2_XS:
@@ -141,6 +145,7 @@ static uint32_t repack_target_code(uint32_t c) {
 
 static int repack_priority(uint32_t c) {
     switch (c) {
+        case MC_IQ1_S:   return 650;
         case MC_IQ1_M:   return 600;
         case MC_IQ2_XXS: return 500;
         case MC_IQ2_XS:  return 450;
@@ -217,6 +222,7 @@ struct Engine {
     std::vector<uint32_t> moe_w1_code, moe_w2_code;
     static const char* gguf_exp_fused_k(uint32_t code) {
         switch (code) {
+            case MC_IQ1_S: return "nc_moe_fused_iq1s";
             case MC_IQ1_M: return "nc_moe_fused_iq1m";
             case MC_IQ2_XXS: return "nc_moe_fused_iq2xxs";
             case MC_IQ2_XS: return "nc_moe_fused_iq2xs";
@@ -229,6 +235,7 @@ struct Engine {
     }
     static const char* gguf_exp_dedup_k(uint32_t code) {
         switch (code) {
+            case MC_IQ1_S: return "nc_moe_fused_dedup_iq1s";
             case MC_IQ1_M: return "nc_moe_fused_dedup_iq1m";
             case MC_IQ2_XXS: return "nc_moe_fused_dedup_iq2xxs";
             case MC_IQ2_XS: return "nc_moe_fused_dedup_iq2xs";
@@ -242,6 +249,7 @@ struct Engine {
     static const char* gguf_exp_mpp_k(uint32_t code, bool act_out_h, bool half_in) {
         if (act_out_h) {
             switch (code) {
+                case MC_IQ1_S: return "nc_expert_gemm_mpp_iq1s_32_acth";
                 case MC_IQ1_M: return "nc_expert_gemm_mpp_iq1m_32_acth";
                 case MC_IQ2_XXS: return "nc_expert_gemm_mpp_iq2xxs_32_acth";
                 case MC_IQ2_XS: return "nc_expert_gemm_mpp_iq2xs_32_acth";
@@ -254,6 +262,7 @@ struct Engine {
         }
         if (half_in) {
             switch (code) {
+                case MC_IQ1_S: return "nc_expert_gemm_mpp_iq1s_32h";
                 case MC_IQ1_M: return "nc_expert_gemm_mpp_iq1m_32h";
                 case MC_IQ2_XXS: return "nc_expert_gemm_mpp_iq2xxs_32h";
                 case MC_IQ2_XS: return "nc_expert_gemm_mpp_iq2xs_32h";

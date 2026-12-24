@@ -476,7 +476,7 @@ void Engine::load(const Opts& op) {
             size_t spare = bud_bytes - tot_soa - (128u << 20);
             auto prio = [](int wc) {
                 switch (wc) {
-                    case C_IQ1_M: return 600; case C_IQ2_XXS: return 500; case C_IQ2_XS: return 450;
+                    case C_IQ1_S: return 650; case C_IQ1_M: return 600; case C_IQ2_XXS: return 500; case C_IQ2_XS: return 450;
                     case C_IQ2_S: return 400; case C_IQ3_XXS: return 350; case C_IQ3_S: return 300;
                     default: return 0;
                 }
@@ -834,12 +834,12 @@ void Engine::load(const Opts& op) {
     if (is_gguf) {
         int vc[16] = {}, hc[16] = {};
         for (size_t i = 0; i < ents.size(); ++i) {
-            const int c = ents[i].w1_code - C_IQ1_M;
+            const int c = ents[i].w1_code - C_IQ1_S;
             if (c >= 0 && c < 16) { if (exp_dev[i]) ++vc[c]; else ++hc[c]; }
         }
-        std::fprintf(stderr, "[ncsy] GGUF expert w1 VRAM{iq1m=%d iq2xxs=%d iq2xs=%d iq2s=%d iq3xxs=%d iq3s=%d iq4xs=%d q4k=%d q8=%d} host{iq1m=%d iq2xxs=%d iq2xs=%d iq2s=%d iq3xxs=%d iq3s=%d iq4xs=%d q4k=%d q8=%d}\n",
-                     vc[0], vc[1], vc[2], vc[3], vc[4], vc[5], vc[6], vc[7], vc[8],
-                     hc[0], hc[1], hc[2], hc[3], hc[4], hc[5], hc[6], hc[7], hc[8]);
+        std::fprintf(stderr, "[ncsy] GGUF expert w1 VRAM{iq1s=%d iq1m=%d iq2xxs=%d iq2xs=%d iq2s=%d iq3xxs=%d iq3s=%d iq4xs=%d q4k=%d q8=%d} host{iq1s=%d iq1m=%d iq2xxs=%d iq2xs=%d iq2s=%d iq3xxs=%d iq3s=%d iq4xs=%d q4k=%d q8=%d}\n",
+                     vc[0], vc[1], vc[2], vc[3], vc[4], vc[5], vc[6], vc[7], vc[8], vc[9],
+                     hc[0], hc[1], hc[2], hc[3], hc[4], hc[5], hc[6], hc[7], hc[8], hc[9]);
     } else {
         int vc[16] = {}, hc[16] = {};
         for (size_t i = 0; i < ents.size(); ++i) {

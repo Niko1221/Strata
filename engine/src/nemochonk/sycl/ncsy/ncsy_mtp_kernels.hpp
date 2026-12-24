@@ -399,7 +399,8 @@ template <int LM_CODE>
 inline void mtp_proxy_pack_rows_code(sycl::queue& q, const uint8_t* lm_w, int V,
                                      const int32_t* d_rows, const int32_t* d_toks, int n_rows,
                                      int32_t* d_dvocab, sycl::vec<uint32_t, 4>* proxy_codes,
-                                     sycl::vec<sycl::half, 2>* proxy_scales) {
+                                     sycl::vec<sycl::half, 2>* proxy_scales,
+                                     const uint32_t* iq3s_grid = nullptr) {
     if (n_rows <= 0) return;
     q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(n_rows) * 96, 96), [=](sycl::nd_item<1> it) {
@@ -449,8 +450,8 @@ inline void mtp_proxy_pack_rows_code(sycl::queue& q, const uint8_t* lm_w, int V,
                     amax = sycl::fmax(amax, sycl::fmax(sycl::fabs(v0), sycl::fabs(v1)));
                     norm2 += v0 * v0 + v1 * v1;
                 }
-            } else {  // C_SOA_IQ4_XS, C_SOA_Q4_K, C_SOA_Q8_0
-                iq_soa16_dec32_lm(LM_CODE, lm_w, 3072, tok, g, w);
+            } else {  // C_R4_IQ3S, C_SOA_IQ3_S, C_SOA_IQ4_XS, C_SOA_Q4_K, C_SOA_Q8_0
+                iq_soa16_dec32_lm(LM_CODE, lm_w, 3072, tok, g, w, iq3s_grid);
 #pragma unroll
                 for (int l = 0; l < 32; ++l) {
                     const float v = w[l];
@@ -511,8 +512,11 @@ inline void mtp_proxy_pack_rows_code(sycl::queue& q, const uint8_t* lm_w, int V,
 inline void mtp_proxy_pack_rows(sycl::queue& q, int lm_code, const uint8_t* lm_w, int V,
                                 const int32_t* d_rows, const int32_t* d_toks, int n_rows,
                                 int32_t* d_dvocab, sycl::vec<uint32_t, 4>* proxy_codes,
-                                sycl::vec<sycl::half, 2>* proxy_scales) {
+                                sycl::vec<sycl::half, 2>* proxy_scales,
+                                const uint32_t* iq3s_grid = nullptr) {
     if (lm_code == C_S4R) mtp_proxy_pack_rows_code<C_S4R>(q, lm_w, V, d_rows, d_toks, n_rows, d_dvocab, proxy_codes, proxy_scales);
+    else if (lm_code == C_R4_IQ3S) mtp_proxy_pack_rows_code<C_R4_IQ3S>(q, lm_w, V, d_rows, d_toks, n_rows, d_dvocab, proxy_codes, proxy_scales);
+    else if (lm_code == C_SOA_IQ3_S) mtp_proxy_pack_rows_code<C_SOA_IQ3_S>(q, lm_w, V, d_rows, d_toks, n_rows, d_dvocab, proxy_codes, proxy_scales, iq3s_grid);
     else if (lm_code == C_SOA_IQ4_XS) mtp_proxy_pack_rows_code<C_SOA_IQ4_XS>(q, lm_w, V, d_rows, d_toks, n_rows, d_dvocab, proxy_codes, proxy_scales);
     else if (lm_code == C_SOA_Q4_K) mtp_proxy_pack_rows_code<C_SOA_Q4_K>(q, lm_w, V, d_rows, d_toks, n_rows, d_dvocab, proxy_codes, proxy_scales);
     else if (lm_code == C_SOA_Q8_0) mtp_proxy_pack_rows_code<C_SOA_Q8_0>(q, lm_w, V, d_rows, d_toks, n_rows, d_dvocab, proxy_codes, proxy_scales);
@@ -680,7 +684,7 @@ template <int LM_CODE>
 inline void mtp_proxy_rescore_code(sycl::queue& q, const float* x_rot, const uint8_t* lm_w, int V,
                                    const int32_t* d_dvocab, const float* tile_m, const float* tile_z,
                                    const float* cand_val, const int32_t* cand_row, int n_tiles,
-                                   MtpProxyResult* d_out) {
+                                   MtpProxyResult* d_out, const uint32_t* iq3s_grid = nullptr) {
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sx(sycl::range<1>(3072), h);
         sycl::local_accessor<float, 1> s_cval(sycl::range<1>(256), h);
@@ -786,10 +790,10 @@ inline void mtp_proxy_rescore_code(sycl::queue& q, const float* x_rot, const uin
                         for (int j = 0; j < 16; ++j) { xv[j] = sx[k + j]; sumx += xv[j]; }
                         acc += s4_dot16(wv, xv, sumx) * static_cast<float>(sc[k >> 6]);
                     }
-                } else {  // C_SOA_IQ4_XS, C_SOA_Q4_K, C_SOA_Q8_0
+                } else {  // C_R4_IQ3S, C_SOA_IQ3_S, C_SOA_IQ4_XS, C_SOA_Q4_K, C_SOA_Q8_0
                     const float* sx_ptr = sx.get_multi_ptr<sycl::access::decorated::no>().get();
                     for (int s = 0; s < 12; ++s) {
-                        acc += iq_soa16_lane_dot_sb(LM_CODE, lm_w, 3072, tok, s, l, sx_ptr + (s << 8));
+                        acc += iq_soa16_lane_dot_sb(LM_CODE, lm_w, 3072, tok, s, l, sx_ptr + (s << 8), iq3s_grid);
                     }
                 }
                 acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
@@ -837,11 +841,16 @@ inline void mtp_proxy_head(sycl::queue& q, const float* x, bool fwht, int lm_cod
                            const int32_t* d_dvocab, const sycl::vec<uint32_t, 4>* proxy_codes,
                            const sycl::vec<sycl::half, 2>* proxy_scales, int n_tiles,
                            float* d_x_rot, MtpActBlk32* d_act_blk, float* d_tile_m, float* d_tile_z,
-                           float* d_cand_val, int32_t* d_cand_row, MtpProxyResult* d_out) {
+                           float* d_cand_val, int32_t* d_cand_row, MtpProxyResult* d_out,
+                           const uint32_t* iq3s_grid = nullptr) {
     mtp_proxy_quant_x(q, x, fwht, d_x_rot, d_act_blk);
     mtp_proxy_score(q, d_act_blk, d_dvocab, proxy_codes, proxy_scales, n_tiles, d_tile_m, d_tile_z, d_cand_val, d_cand_row);
     if (lm_code == C_S4R)
         mtp_proxy_rescore_code<C_S4R>(q, d_x_rot, lm_w, V, d_dvocab, d_tile_m, d_tile_z, d_cand_val, d_cand_row, n_tiles, d_out);
+    else if (lm_code == C_R4_IQ3S)
+        mtp_proxy_rescore_code<C_R4_IQ3S>(q, d_x_rot, lm_w, V, d_dvocab, d_tile_m, d_tile_z, d_cand_val, d_cand_row, n_tiles, d_out);
+    else if (lm_code == C_SOA_IQ3_S)
+        mtp_proxy_rescore_code<C_SOA_IQ3_S>(q, d_x_rot, lm_w, V, d_dvocab, d_tile_m, d_tile_z, d_cand_val, d_cand_row, n_tiles, d_out, iq3s_grid);
     else if (lm_code == C_SOA_IQ4_XS)
         mtp_proxy_rescore_code<C_SOA_IQ4_XS>(q, d_x_rot, lm_w, V, d_dvocab, d_tile_m, d_tile_z, d_cand_val, d_cand_row, n_tiles, d_out);
     else if (lm_code == C_SOA_Q4_K)

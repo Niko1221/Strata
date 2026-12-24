@@ -8,6 +8,7 @@
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
 #include "ncx/ncx_gdp_halo_plan.hpp"
+#include "ncx/ncx_iq_codec.cuh"
 #include "ncx/ncx_prefill_clamp.hpp"
 
 #include <algorithm>
@@ -3102,6 +3103,57 @@ static bool test_ncx_tmax_clamp_11238() {
     return ok;
 }
 
+static bool test_iq1s_codec_parity() {
+    bool ok = true;
+    ok &= ncx::is_gguf_iq_code(ncx::DC_IQ1_S);
+    ok &= (ncx::iq_sb_bytes(ncx::DC_IQ1_S) == 50);
+    ok &= (ncx::iq_sb_bytes(ncx::DC_R4_IQ1_32) == 144);
+#if !defined(__CUDACC__) && !defined(STRATA_USE_HIP)
+    std::mt19937 rng(0x191919u);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    double max_err = 0.0;
+    for (int trial = 0; trial < 32; ++trial) {
+        uint8_t sb[50];
+        for (int i = 0; i < 50; ++i) sb[i] = static_cast<uint8_t>(rng() & 0xFFu);
+        // Valid finite FP16 super-scale (0x3400 = 0.25f)
+        sb[0] = 0x00; sb[1] = 0x34;
+        // Exercise all 8 scale levels & both delta signs across the 8 sub-blocks
+        for (int ib = 0; ib < 8; ++ib) {
+            uint16_t hw = static_cast<uint16_t>((rng() & 0x0FFFu) | ((ib & 7) << 12) | ((ib & 1) ? 0x8000u : 0u));
+            sb[34 + ib * 2 + 0] = static_cast<uint8_t>(hw & 0xFFu);
+            sb[34 + ib * 2 + 1] = static_cast<uint8_t>(hw >> 8);
+        }
+        float x[256];
+        for (int i = 0; i < 256; ++i) x[i] = dist(rng);
+
+        // Independent bit-exact reference per GGUF IQ1_S (type 19) spec
+        const double d = 0.25;
+        double ref = 0.0;
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint16_t hw = static_cast<uint16_t>(sb[34 + ib * 2]) | (static_cast<uint16_t>(sb[35 + ib * 2]) << 8);
+            const double dl = d * static_cast<double>(2 * ((hw >> 12) & 7u) + 1);
+            const double delta = (hw & 0x8000u) ? -0.125 : 0.125;
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t idx = static_cast<uint32_t>(sb[2 + ib * 4 + l]) | (((static_cast<uint32_t>(hw) >> (3 * l)) & 7u) << 8);
+                const uint64_t gv = ncx::iqtab::iq1s_grid[idx];
+                const auto* b = reinterpret_cast<const int8_t*>(&gv);
+                for (int j = 0; j < 8; ++j)
+                    ref += dl * (static_cast<double>(b[j]) + delta) * static_cast<double>(x[ib * 32 + l * 8 + j]);
+            }
+        }
+        const float got = ncx::iq_dot_sb_host(ncx::DC_IQ1_S, sb, x);
+        max_err = std::max(max_err, std::fabs(static_cast<double>(got) - ref));
+    }
+    ok &= (max_err < 1e-4);
+    std::printf("[%s] IQ1_S (type 19) host dequant+dot parity: max_err=%.3g\n",
+                ok ? "PASS/CHECK" : "FAIL", max_err);
+#else
+    std::printf("[%s] IQ1_S (type 19) codec metadata check: %s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+#endif
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3151,6 +3203,7 @@ int main() {
     ok &= test_serve_hold_bounds();
     ok &= test_random_default_seed();
     ok &= test_ncx_tmax_clamp_11238();
+    ok &= test_iq1s_codec_parity();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

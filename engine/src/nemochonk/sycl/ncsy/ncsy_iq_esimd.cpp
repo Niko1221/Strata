@@ -340,7 +340,7 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE es::simd<uint32_t, 64> r4_unpack64_s8(es::simd<
     } else if constexpr (CODE == C_R4_IQ2_32 || CODE == C_R4_IQ2_16) {
         es::simd<uint32_t, 64> m = u & 0x03030303u;
         mag = (m << 4) + m + 0x08080808u + ((m >> 1) & 0x01010101u);
-    } else { // C_R4_IQ1_16
+    } else { // C_R4_IQ1_16 || C_R4_IQ1_32
         es::simd<uint32_t, 64> m0 = u & 0x01010101u;
         es::simd<uint32_t, 64> m1 = (u >> 1) & 0x01010101u;
         mag = 0x01010101u + (m1 << 3) + (m0 << 2) + (m0 << 1);
@@ -357,7 +357,7 @@ constexpr uint32_t code_grid_bytes() {
     else if constexpr (CODE == C_SOA_IQ2_S) return 1024u * 8u;
     else if constexpr (CODE == C_SOA_IQ3_XXS) return 256u * 4u;
     else if constexpr (CODE == C_SOA_IQ3_S) return 512u * 4u;
-    else if constexpr (CODE == C_SOA_IQ1_M) return 2048u * 8u;
+    else if constexpr (CODE == C_SOA_IQ1_S || CODE == C_SOA_IQ1_M) return 2048u * 8u;
     else return 0u;
 }
 
@@ -383,7 +383,7 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE void load_grid_slm_any(int lid, int wg_size, co
         else if constexpr (CODE == C_SOA_IQ2_S) src = reinterpret_cast<const uint32_t*>(tbl.iq2s_grid);
         else if constexpr (CODE == C_SOA_IQ3_XXS) src = tbl.iq3xxs_grid;
         else if constexpr (CODE == C_SOA_IQ3_S) src = tbl.iq3s_grid;
-        else if constexpr (CODE == C_SOA_IQ1_M) src = reinterpret_cast<const uint32_t*>(tbl.iq1s_grid);
+        else if constexpr (CODE == C_SOA_IQ1_S || CODE == C_SOA_IQ1_M) src = reinterpret_cast<const uint32_t*>(tbl.iq1s_grid);
         constexpr uint32_t kWords = kGB >> 2;
         for (uint32_t w = static_cast<uint32_t>(lid) * 16u; w < kWords; w += static_cast<uint32_t>(wg_size) * 16u) {
             es::slm_block_store<uint32_t, 16>(w * 4u, ld_cached<uint32_t, 16, 16>(src + w));
@@ -405,6 +405,7 @@ template <> struct SbHeader<C_R4_IQ3XXS> { es::simd<float, 16> d; es::simd<uint3
 template <> struct SbHeader<C_R4_IQ2_32> { es::simd<float, 16> d; es::simd<uint32_t, 16> sc0, sc1; };
 template <> struct SbHeader<C_R4_IQ2_16> { es::simd<float, 16> d; es::simd<uint32_t, 16> sc0, sc1; };
 template <> struct SbHeader<C_R4_IQ1_16> { es::simd<float, 16> d; es::simd<uint32_t, 16> sc0, sc1; };
+template <> struct SbHeader<C_R4_IQ1_32> { es::simd<float, 16> d; es::simd<uint32_t, 16> sc0, sc1; };
 template <> struct SbHeader<C_SOA_IQ4_XS>{ es::simd<float, 16> d; es::simd<uint32_t, 16> dh, sl; };
 template <> struct SbHeader<C_SOA_Q4_K>  { es::simd<float, 16> d, dmin; es::simd<uint32_t, 16> sc0, sc1, sc2; };
 template <> struct SbHeader<C_SOA_IQ2_XS>{ es::simd<float, 16> d; es::simd<uint32_t, 16> sc0, sc1; };
@@ -417,7 +418,7 @@ template <int CODE>
 SYCL_ESIMD_FUNCTION ESIMD_INLINE SbHeader<CODE> load_sb_header(const uint8_t* tile_u8) {
     SbHeader<CODE> h;
     if constexpr (CODE == C_R4_IQ3S || CODE == C_R4_IQ3XXS || CODE == C_R4_IQ2_32 ||
-                  CODE == C_R4_IQ2_16 || CODE == C_R4_IQ1_16) {
+                  CODE == C_R4_IQ2_16 || CODE == C_R4_IQ1_16 || CODE == C_R4_IQ1_32) {
         h.d   = ld_past<float, 16, 16>(tile_u8);
         h.sc0 = ld_past<uint32_t, 16, 16>(tile_u8 + 64u);
         h.sc1 = ld_past<uint32_t, 16, 16>(tile_u8 + 128u);
@@ -461,6 +462,8 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE SbHeader<CODE> load_sb_header(const uint8_t* ti
         h.qh0 = qh.template select<16, 1>(0);
         h.qh1 = qh.template select<16, 1>(16);
         h.scw = ld_past<uint32_t, 16, 16>(w32 + 26 * 16);
+    } else if constexpr (CODE == C_SOA_IQ1_S) {
+        h.d = fp16_to_f32_safe<16>(ld_past<uint16_t, 16, 16>(tile_u8)) * 0.125f;
     } else if constexpr (CODE == C_SOA_IQ1_M) {
         const uint32_t* w32 = reinterpret_cast<const uint32_t*>(tile_u8);
         es::simd<uint32_t, 32> sc01 = ld_past<uint32_t, 32, 16>(w32 + 12 * 16);
@@ -481,7 +484,7 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE void decode_sub32_hdr(
     es::simd<float, 16>& dw0, es::simd<float, 16>& dw1, es::simd<float, 16>& mn0) {
 
     if constexpr (CODE == C_R4_IQ3S || CODE == C_R4_IQ3XXS || CODE == C_R4_IQ2_32 ||
-                  CODE == C_R4_IQ2_16 || CODE == C_R4_IQ1_16) {
+                  CODE == C_R4_IQ2_16 || CODE == C_R4_IQ1_16 || CODE == C_R4_IQ1_32) {
         es::simd<uint32_t, 16> scb = (((ib < 4) ? h.sc0 : h.sc1) >> ((ib & 3) * 8)) & 0xFFu;
         if constexpr (CODE == C_R4_IQ2_16 || CODE == C_R4_IQ1_16) {
             dw0 = h.d * es::simd<float, 16>(1u + 2u * (scb & 0x0Fu));
@@ -615,6 +618,25 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE void decode_sub32_hdr(
             es::simd<uint32_t, 16> sgn = (sword >> (8 * l)) & 0xFFu;
             bw.template select<16, 1>((2 * l + 0) * 16) = apply_4signs_16(g0, sgn & 0x0Fu);
             bw.template select<16, 1>((2 * l + 1) * 16) = apply_4signs_16(g1, (sgn >> 4) & 0x0Fu);
+        }
+    } else if constexpr (CODE == C_SOA_IQ1_S) {
+        const uint32_t* w32 = reinterpret_cast<const uint32_t*>(tile_u8 + 32u);
+        es::simd<uint32_t, 16> qword = ld_past<uint32_t, 16, 16>(w32 + ib * 16);
+        es::simd<uint32_t, 16> qhw   = ld_past<uint32_t, 16, 16>(w32 + (8 + (ib >> 1)) * 16);
+        es::simd<uint32_t, 16> hw    = (ib & 1) ? (qhw >> 16) : (qhw & 0xFFFFu);
+        dw0 = h.d * es::simd<float, 16>(2u * ((hw >> 12) & 7u) + 1u);
+        es::simd<uint32_t, 16> d4(0x01010101u);
+        d4.merge(0xFFFFFFFFu, (hw & 0x8000u) != 0u);
+        es::simd<int8_t, 64> d8 = d4.template bit_cast_view<int8_t>();
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            es::simd<uint32_t, 16> gidx = ((qword >> (8 * l)) & 0xFFu) | (((hw >> (3 * l)) & 7u) << 8);
+            es::simd<uint32_t, 16> g0, g1;
+            slm_gather_u64_16(gidx << 3, g0, g1);
+            es::simd<int8_t, 64> r0 = g0.template bit_cast_view<int8_t>() + d8;
+            es::simd<int8_t, 64> r1 = g1.template bit_cast_view<int8_t>() + d8;
+            bw.template select<16, 1>((2 * l + 0) * 16) = r0.template bit_cast_view<uint32_t>();
+            bw.template select<16, 1>((2 * l + 1) * 16) = r1.template bit_cast_view<uint32_t>();
         }
     } else if constexpr (CODE == C_SOA_IQ1_M) {
         const uint32_t* w32 = reinterpret_cast<const uint32_t*>(tile_u8);
@@ -1641,6 +1663,8 @@ void iq_quant_moe_tiles(sycl::queue& q, const float* X, const int32_t* gather_ro
         case C_R4_IQ2_32:   FN(C_R4_IQ2_32);   return true; \
         case C_R4_IQ2_16:   FN(C_R4_IQ2_16);   return true; \
         case C_R4_IQ1_16:   FN(C_R4_IQ1_16);   return true; \
+        case C_R4_IQ1_32:   FN(C_R4_IQ1_32);   return true; \
+        case C_SOA_IQ1_S:   FN(C_SOA_IQ1_S);   return true; \
         case C_SOA_IQ1_M:   FN(C_SOA_IQ1_M);   return true; \
         case C_SOA_IQ2_XXS: FN(C_SOA_IQ2_XXS); return true; \
         case C_SOA_IQ2_XS:  FN(C_SOA_IQ2_XS);  return true; \
