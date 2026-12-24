@@ -233,8 +233,15 @@ __device__ __forceinline__ float dot8_dp4a(int w0, int w1, float wsc, float wmin
 __device__ __forceinline__ void quant8_sub32(const float (&v)[8], int2& q_out, float& sc_out) {
     float m = fmaxf(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))),
                     fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7]))));
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+    m = fmaxf(m, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(m), 0x161, 0xf, 0xf, false)));
+    m = fmaxf(m, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(m), 0x162, 0xf, 0xf, false)));
+#else
     m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
     m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+#endif
     sc_out = (m > 0.0f) ? (m * (1.0f / 127.0f)) : 0.0f;
     const float inv = (m > 0.0f) ? (127.0f / m) : 0.0f;
     uint32_t p0 = 0u, p1 = 0u;
@@ -639,8 +646,15 @@ __device__ __forceinline__ void epilogue_act_q32_128(
                   act_relu2(hv.z, clamp_scale), act_relu2(hv.w, clamp_scale)};
     // 8 consecutive lanes = 32 elements -> 3 shuffles (xor 1, 2, 4)!
     float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+    m = fmaxf(m, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(m), 0x161, 0xf, 0xf, false)));
+    m = fmaxf(m, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(m), 0x162, 0xf, 0xf, false)));
+#else
     m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
     m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+#endif
     m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
     const float sc = (m > 0.0f) ? (m * (1.0f / 127.0f)) : 0.0f;
     const float inv = (m > 0.0f) ? (127.0f / m) : 0.0f;
@@ -653,6 +667,73 @@ __device__ __forceinline__ void epilogue_act_q32_128(
     }
     *reinterpret_cast<uint32_t*>(dst_aq128 + lane * 4) = pk;
     if ((lane & 7) == 0) dst_as4[lane >> 3] = sc;
+}
+
+template <int CODE>
+__global__ void __launch_bounds__(256) k_expert_iq_w1_hip_preq(
+    const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
+    const int8_t* __restrict__ zq, const float* __restrict__ zsc, int K10, float clamp_scale, float* __restrict__ hbuf) {
+    constexpr int COLS = 768;
+    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_16) ? 144 :
+                        (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
+                         CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
+                         CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
+    alignas(16) __shared__ int8_t s_xq[COLS];
+    __shared__ float s_xsc[24];
+    alignas(16) __shared__ float hs[128];
+
+    const int p = pl ? pl[blockIdx.y] : static_cast<int>(blockIdx.y);
+    const int tok = p / K10;
+    const ExpDesc d = tab[ids[p]];
+    if (d.base == nullptr) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int chunk = static_cast<int>(blockIdx.x);
+
+    if (tid < 48) {
+        *reinterpret_cast<uint4*>(&s_xq[tid * 16]) =
+            *reinterpret_cast<const uint4*>(zq + static_cast<size_t>(tok) * 768u + tid * 16);
+    }
+    if (tid < 24) s_xsc[tid] = zsc[static_cast<size_t>(tok) * 24u + tid];
+    __syncthreads();
+
+    int2 xq[3];
+    float xs[3];
+    #pragma unroll
+    for (int sbi = 0; sbi < 3; ++sbi) {
+        xq[sbi] = *reinterpret_cast<const int2*>(&s_xq[sbi * 256 + lane * 8]);
+        xs[sbi] = s_xsc[sbi * 8 + (lane >> 2)];
+    }
+
+    #pragma unroll 1
+    for (int g = 0; g < 8; ++g) {
+        const int r0 = chunk * 128 + warp * 16 + g * 2;
+        const uint8_t* row0 = d.base + static_cast<size_t>(r0) * static_cast<size_t>(3 * SBB);
+        const uint8_t* row1 = row0 + static_cast<size_t>(3 * SBB);
+        float a0 = 0.0f, a1 = 0.0f;
+        #pragma unroll
+        for (int sbi = 0; sbi < 3; ++sbi) {
+            int w0, w1;
+            float wsc, wmin;
+            dec8_i8<CODE>(row0 + static_cast<size_t>(sbi * SBB), lane, w0, w1, wsc, wmin);
+            a0 += dot8_dp4a<CODE>(w0, w1, wsc, wmin, xq[sbi], xs[sbi]);
+            dec8_i8<CODE>(row1 + static_cast<size_t>(sbi * SBB), lane, w0, w1, wsc, wmin);
+            a1 += dot8_dp4a<CODE>(w0, w1, wsc, wmin, xq[sbi], xs[sbi]);
+        }
+        const float v0 = wsum32(a0);
+        const float v1 = wsum32(a1);
+        if (lane == 0) {
+            hs[warp * 16 + g * 2 + 0] = v0;
+            hs[warp * 16 + g * 2 + 1] = v1;
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        epilogue_act_q32_128(hs, lane, clamp_scale, hbuf_aq_ptr(hbuf, p) + chunk * 128, hbuf_as_ptr(hbuf, p) + chunk * 4);
+    }
 }
 
 template <int CODE>
@@ -1403,6 +1484,11 @@ static int g_iq_layer_c2 = 0;
 inline void set_layer_codes(int c1, int c2) {
     g_iq_layer_c1 = c1;
     g_iq_layer_c2 = c2;
+}
+
+template <int CODE>
+inline void launch_w1_one_preq(const ExpDesc* tab, const int* ids, const int* pl, int np, const int8_t* zq, const float* zsc, int K10, float cs, float* hbuf, cudaStream_t st) {
+    k_expert_iq_w1_hip_preq<CODE><<<dim3(4096 / 128, np), 256, 0, st>>>(tab, ids, pl, zq, zsc, K10, cs, hbuf);
 }
 
 template <int CODE>

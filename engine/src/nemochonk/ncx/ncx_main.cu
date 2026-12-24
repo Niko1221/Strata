@@ -1084,7 +1084,7 @@ struct Engine {
 #endif
         return nullptr;
     }
-    void bf16_linear(const bf16* x, const bf16* w, bf16* y, int M, int N, int K) {
+    void bf16_linear(const bf16* x, const bf16* w, bf16* y, int M, int N, int K, int ld_y = 0, int y_off = 0) {
 #if defined(STRATA_USE_HIP)
         static const bool hip_f16_bf = !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
         if (hip_f16_bf && arch.cls == ncx::ArchClass::RDNA2 && M > 8 && M <= Tcap && xs.h && (K & 7) == 0 && (size_t)N * (size_t)K <= wscratch_elems) {
@@ -1101,19 +1101,21 @@ struct Engine {
                 cublasSetStream(cb, st);
                 const float one = 1.0f, zero = 0.0f;
                 const int nsl = (int)std::min<size_t>((size_t)N, (c16_cap / (size_t)M) & ~(size_t)7);
+                const int out_stride = ld_y > 0 ? ld_y : N;
                 if (nsl > 0) {
                     for (int n0 = 0; n0 < N; n0 += nsl) {
                         const int nn = std::min(nsl, N - n0);
                         const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, K, &one, w16 + (size_t)n0 * K, CUDA_R_16F, K, a16, CUDA_R_16F, K, &zero,
                                                               c16, CUDA_R_16F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
                         if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 bf16_linear GEMM failed (%d)\n", (int)s); std::exit(2); }
-                        ncx::launch_slice_out_h_bf16(c16, M, nn, N, n0, y, st);
+                        ncx::launch_slice_out_h_bf16(c16, M, nn, out_stride, y_off + n0, y, st);
                     }
                     return;
                 }
             }
         }
 #endif
+        (void)ld_y; (void)y_off;
         nc_bf16_linear(cb, x, w, y, M, N, K, st, bf16_f32_scratch(w, M, N, K, true));
     }
     void bf16_linear(const bf16* x, const bf16* w, float* y, int M, int N, int K) {
@@ -1126,7 +1128,7 @@ struct Engine {
     __half* d_a16 = nullptr;        // [Tmax, 12288] activation rows as FP16
     float* d_c32 = nullptr;         // GEMM tile of the output (FP32), sliced over N when M * N does not fit
     size_t c32_elems = 0;
-    bool trunk_f16(const QLin& w, const bf16* x, int M, bf16* yb, float* yf, void* wscr) {
+    bool trunk_f16(const QLin& w, const bf16* x, int M, bf16* yb, float* yf, void* wscr, int ld_y = 0, int y_off = 0, bool x_already_h = false) {
 #if defined(STRATA_USE_HIP)
         static const bool hip_f16_on = !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
         if (!hip_f16_on || arch.cls != ncx::ArchClass::RDNA2 || !w.is_iq() || !xs.h || !wscr || M <= 8 || M > Tcap || w.K > 12288 || (w.K & 7))
@@ -1139,18 +1141,19 @@ struct Engine {
         const size_t c16_cap = (h_cap - a16_off) * 2u;
         __half* w16 = reinterpret_cast<__half*>(wscr);
         ncx::launch_decode_iq_h(w.code, w.raw, w.N, w.K, w16, st);
-        ncx::launch_bf16_to_h(x, a16, (size_t)M * w.K, st);
+        if (!x_already_h) ncx::launch_bf16_to_h(x, a16, (size_t)M * w.K, st);
         cublasSetStream(cb, st);
         const float one = 1.0f, zero = 0.0f;
         const int nsl = (int)std::min<size_t>((size_t)w.N, (c16_cap / (size_t)M) & ~(size_t)7);
+        const int out_stride = ld_y > 0 ? ld_y : w.N;
         if (nsl <= 0) return false;
         for (int n0 = 0; n0 < w.N; n0 += nsl) {
             const int nn = std::min(nsl, w.N - n0);
             const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, w.K, &one, w16 + (size_t)n0 * w.K, CUDA_R_16F, w.K, a16, CUDA_R_16F, w.K, &zero,
                                                   c16, CUDA_R_16F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
             if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 trunk GEMM failed (%d)\n", (int)s); std::exit(2); }
-            if (yb) ncx::launch_slice_out_h_bf16(c16, M, nn, w.N, n0, yb, st);
-            else ncx::launch_slice_out_h_f32(c16, M, nn, w.N, n0, yf, st);
+            if (yb) ncx::launch_slice_out_h_bf16(c16, M, nn, out_stride, y_off + n0, yb, st);
+            else ncx::launch_slice_out_h_f32(c16, M, nn, out_stride, y_off + n0, yf, st);
         }
         return true;
 #else
@@ -4488,6 +4491,22 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
                 qlin(g.w_in_parts[4], d_normed, 1, dst + DQ + DK + DV + DG);
                 qlin(g.w_in_parts[5], d_normed, 1, dst + DQ + DK + DV + DG + DD);
             } else {
+#if defined(STRATA_USE_HIP)
+                if (arch.cls == ncx::ArchClass::RDNA2 && T > 8 && T <= Tcap && xs.h &&
+                    g.w_in_parts[0].is_iq() && g.w_in_parts[1].is_iq() && g.w_in_parts[2].is_iq() &&
+                    g.w_in_parts[3].is_iq() && g.w_in_parts[4].bf && g.w_in_parts[5].bf) {
+                    if (!d_wscratch) d_wscratch = dalloc<bf16>(wscratch_elems);
+                    const int ld_f = DQ + DK + DV + DG + DD + DB;
+                    if (trunk_f16(g.w_in_parts[0], d_normed, T, dst, nullptr, d_wscratch, ld_f, 0, false) &&
+                        trunk_f16(g.w_in_parts[1], d_normed, T, dst, nullptr, d_wscratch, ld_f, DQ, true) &&
+                        trunk_f16(g.w_in_parts[2], d_normed, T, dst, nullptr, d_wscratch, ld_f, DQ + DK, true) &&
+                        trunk_f16(g.w_in_parts[3], d_normed, T, dst, nullptr, d_wscratch, ld_f, DQ + DK + DV, true)) {
+                        bf16_linear(d_normed, g.w_in_parts[4].bf, dst, T, DD, H, ld_f, DQ + DK + DV + DG);
+                        bf16_linear(d_normed, g.w_in_parts[5].bf, dst, T, DB, H, ld_f, DQ + DK + DV + DG + DD);
+                        return;
+                    }
+                }
+#endif
                 qlin(g.w_in_parts[0], d_normed, T, d_gdp_q);
                 qlin(g.w_in_parts[1], d_normed, T, d_gdp_k);
                 qlin(g.w_in_parts[2], d_normed, T, d_gdp_v);
