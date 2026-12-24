@@ -153,14 +153,13 @@ static_assert(sizeof(Q81Blk) == 48, "Q81Blk must be 48 bytes");
 struct alignas(64) Q81Tile8 {
     int32_t qs[64]; // 8 rows x 8 int32 (32 int8/row) for single 256B block_load -> dpas
     float d[8];
-    float s0[8];
-    float s1[8];
     float s[8];
 };
+static_assert(sizeof(Q81Tile8) == 320, "Q81Tile8 must be 320 bytes");
 
 struct alignas(64) Q81Tile8Split {
-    // 2 quads of 4 tokens: row 2*e = [q[0..15], 0..0], row 2*e+1 = [0..0, q[16..31]]
-    int32_t qs[2][64];
+    // Legacy placeholder kept for ABI/header compatibility (superseded by in-register in_halves DPAS).
+    int32_t qs[16];
 };
 
 // =============================================================================

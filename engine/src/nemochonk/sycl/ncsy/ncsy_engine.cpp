@@ -378,10 +378,16 @@ void Engine::load(const Opts& op) {
     if (is_gguf) {
         xh = dalloc<sycl::half>(static_cast<size_t>(CH + 64) * 4096);
         const size_t n_qraw = std::max<size_t>(static_cast<size_t>(CH) * 10u, 80u) * (4096u / 32u);
-        const size_t n_qt8 = ((static_cast<size_t>(CH) + 7u) / 8u) * (12288u / 32u);
-        iq_qraw = dalloc<Q81Blk>(n_qraw);
-        iq_qt8 = dalloc<Q81Tile8>(n_qt8);
-        iq_qsp8 = dalloc<Q81Tile8Split>(n_qt8);
+        const size_t n_qt8_dense = ((static_cast<size_t>(CH) + 7u) / 8u) * (12288u / 32u);
+        // Shared activation quantization arena: serves Q81Blk (decode/verify) OR dense/bucketed-MoE Q81Tile8 (prefill).
+        // Eliminating Q81Tile8Split frees ~24 MiB vs legacy layout while fitting all bucketed prefill MoE tiles!
+        const size_t n_qt8_moe = std::max<size_t>(n_qt8_dense, (static_cast<size_t>(CH) * 10u / 8u + 640u) * (4096u / 32u));
+        const size_t arena_bytes = std::max(n_qraw * sizeof(Q81Blk), n_qt8_moe * sizeof(Q81Tile8));
+        uint8_t* iq_arena = dalloc<uint8_t>(arena_bytes);
+        iq_qraw = reinterpret_cast<Q81Blk*>(iq_arena);
+        iq_qt8 = reinterpret_cast<Q81Tile8*>(iq_arena);
+        iq_qsp8 = nullptr;
+        iq_moe_qt8_cap = arena_bytes / sizeof(Q81Tile8);
         if (!o.dmtp5.empty()) {
             xq8 = dalloc<int8_t>(static_cast<size_t>(128 + 64) * 4096);
             sx8 = dalloc<float>(static_cast<size_t>(128 + 64) * (4096 / 64));
@@ -1190,6 +1196,7 @@ static const int g_abl = std::getenv("NCSY_ABL") ? std::atoi(std::getenv("NCSY_A
 void Engine::gdp_layer(int lid, int Tn) {
     const std::string pf = "layers." + std::to_string(lid) + ".attention.";
     const int gi = gdp_idx.at(lid);
+    double tt = now_s();
     if (has(pf + "w_gdp_in.weight")) {
         GEMV_T(pf + "w_gdp_in.weight", xa, proj, Tn);
     } else {
@@ -1201,11 +1208,19 @@ void Engine::gdp_layer(int lid, int Tn) {
         auto run_part = [&](int p, float* dst) {
             const Tensor& t = T(pf + kParts[p]);
             if (is_r4_soa(t.code) || is_native_soa(t.code)) {
-                if (!quantized) {
-                    iq_quant_x(q, xa, Tn, t.cols, iq_qraw, (Tn >= 2) ? iq_qt8 : nullptr, (Tn >= 2) ? iq_qsp8 : nullptr);
-                    quantized = true;
+                if (Tn == 1) {
+                    if (!quantized) {
+                        iq_quant_x(q, xa, 1, t.cols, iq_qraw, nullptr, nullptr);
+                        quantized = true;
+                    }
+                    iq_esimd_dense(q, t.code, t.dev, t.rows, t.cols, 1, iq_qraw, nullptr, nullptr, dst, iq_tbl);
+                } else {
+                    if (!quantized) {
+                        iq_quant_x(q, xa, Tn, t.cols, nullptr, iq_qt8, nullptr);
+                        quantized = true;
+                    }
+                    iq_esimd_dense(q, t.code, t.dev, t.rows, t.cols, Tn, nullptr, iq_qt8, nullptr, dst, iq_tbl);
                 }
-                iq_esimd_dense(q, t.code, t.dev, t.rows, t.cols, Tn, iq_qraw, (Tn >= 2) ? iq_qt8 : nullptr, (Tn >= 2) ? iq_qsp8 : nullptr, dst, iq_tbl);
             } else {
                 mm(t.code, t.dev, t.rows, t.cols, xa, dst, Tn);
             }
@@ -1217,6 +1232,7 @@ void Engine::gdp_layer(int lid, int Tn) {
             pack_gdp6_f32(q, y1, proj, Tn);
         }
     }
+    tick("gdp_in", tt); tt = now_s();
     static const int abl = std::getenv("NCSY_ABL") ? std::atoi(std::getenv("NCSY_ABL")) : 0;  // timing experiments only (wrong output)
     if (!(Tn == 1 && (abl & 16))) {
         const Tensor& wc = T(pf + "w_conv1d.weight");
@@ -1225,16 +1241,19 @@ void Engine::gdp_layer(int lid, int Tn) {
             if (wc.code == C_F32) gdp_conv_hist_f32(q, proj, 18528, gdp_prev[gi], mtp.gdp_prev_hist[gi], reinterpret_cast<const float*>(wc.dev), co, Tn, 16896);
             else gdp_conv_hist(q, proj, 18528, gdp_prev[gi], mtp.gdp_prev_hist[gi], reinterpret_cast<const uint16_t*>(wc.dev), co, Tn, 16896);
             gdp_prep(q, co, proj, 18528, reinterpret_cast<const float*>(T(pf + "decay.A_log").dev), reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev), qn, kn, beta, decay, Tn);
-            gdp_scan_hist(q, gdp_S[gi], mtp.gdp_S_hist[gi], qn, kn, co, beta, decay, gout, Tn);
+            gdp_scan_hist_esimd(q, gdp_S[gi], mtp.gdp_S_hist[gi], qn, kn, co, beta, decay, gout, Tn);
         } else {
             if (wc.code == C_F32) gdp_conv_f32(q, proj, 18528, gdp_prev[gi], reinterpret_cast<const float*>(wc.dev), co, Tn, 16896);
             else gdp_conv(q, proj, 18528, gdp_prev[gi], reinterpret_cast<const uint16_t*>(wc.dev), co, Tn, 16896);
             gdp_prep(q, co, proj, 18528, reinterpret_cast<const float*>(T(pf + "decay.A_log").dev), reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev), qn, kn, beta, decay, Tn);
-            gdp_scan(q, gdp_S[gi], qn, kn, co, beta, decay, gout, Tn);
+            tick("gdp_conv_prep", tt); tt = now_s();
+            gdp_scan_esimd(q, gdp_S[gi], qn, kn, co, beta, decay, gout, Tn);
+            tick("gdp_scan", tt); tt = now_s();
         }
         gdp_post(q, gout, proj, 18528, reinterpret_cast<const float*>(T(pf + "o_norm.weight").dev), gu, Tn);
     }
     GEMV_T(pf + "wo.weight", gu, um, Tn);
+    tick("gdp_wo", tt);
 }
 
 void Engine::dsa_layer(int lid, int Tn) {
@@ -1245,11 +1264,19 @@ void Engine::dsa_layer(int lid, int Tn) {
     bool xa_quantized = false;
     auto run_xa_proj = [&](const Tensor& t, float* dst) {
         if (!t.fwht && (is_r4_soa(t.code) || is_native_soa(t.code))) {
-            if (!xa_quantized) {
-                iq_quant_x(q, xa, Tn, t.cols, iq_qraw, (Tn >= 2) ? iq_qt8 : nullptr, (Tn >= 2) ? iq_qsp8 : nullptr);
-                xa_quantized = true;
+            if (Tn == 1) {
+                if (!xa_quantized) {
+                    iq_quant_x(q, xa, 1, t.cols, iq_qraw, nullptr, nullptr);
+                    xa_quantized = true;
+                }
+                iq_esimd_dense(q, t.code, t.dev, t.rows, t.cols, 1, iq_qraw, nullptr, nullptr, dst, iq_tbl);
+            } else {
+                if (!xa_quantized) {
+                    iq_quant_x(q, xa, Tn, t.cols, nullptr, iq_qt8, nullptr);
+                    xa_quantized = true;
+                }
+                iq_esimd_dense(q, t.code, t.dev, t.rows, t.cols, Tn, nullptr, iq_qt8, nullptr, dst, iq_tbl);
             }
-            iq_esimd_dense(q, t.code, t.dev, t.rows, t.cols, Tn, iq_qraw, (Tn >= 2) ? iq_qt8 : nullptr, (Tn >= 2) ? iq_qsp8 : nullptr, dst, iq_tbl);
         } else if (t.fwht) {
             q.memcpy(xt, xa, sizeof(float) * static_cast<size_t>(Tn) * D);
             fwht128(q, xt, static_cast<size_t>(Tn) * (t.cols / 128));
