@@ -37,7 +37,7 @@ class RestoreReasoning(unittest.TestCase):
         cls.httpd.server_close()
 
     def setUp(self):
-        self.svc.recent_reasoning.clear()
+        self.svc.turn_reasoning.clear()
 
     def chat(self, messages, stream=False):
         req = urllib.request.Request(self.base + "/v1/chat/completions",
@@ -50,7 +50,7 @@ class RestoreReasoning(unittest.TestCase):
     def test_dropped_thinking_comes_back(self):
         for stream in (False, True):
             with self.subTest(stream=stream):
-                self.svc.recent_reasoning.clear()
+                self.svc.turn_reasoning.clear()
                 self.chat([{"role": "user", "content": "q1"}], stream)
                 prompt = self.chat([{"role": "user", "content": "q1"}, {"role": "assistant", "content": "the answer"},
                                     {"role": "user", "content": "q2"}], stream)
@@ -86,7 +86,7 @@ class RestoreReasoningSameAnswer(unittest.TestCase):
         cls.httpd.server_close()
 
     def setUp(self):
-        self.svc.recent_reasoning.clear()
+        self.svc.turn_reasoning.clear()
         self.engine.turns, self.engine.script = 0, self.engine.scripts[0]
 
     def chat(self, messages):
@@ -164,12 +164,12 @@ class RestoreReasoningSameMessage(unittest.TestCase):
         self.assertEqual(self.chat([go, same, go, same, go], "plan 2", "same"), ["plan 0"])
         self.assertEqual(self.chat([go, same, go, same, go, same, go], "plan 3", "same"), ["plan 0", "plan 2"])
 
-    def test_a_system_message_may_change(self):
+    def test_a_changed_system_message_requires_fresh_context(self):
         go, same = {"role": "user", "content": "go on"}, {"role": "assistant", "content": "same"}
         day = lambda d, *m: [{"role": "system", "content": f"Today is day {d}."}, *m]
         self.chat(day(1, go), "plan 0", "same")
         self.assertEqual(self.chat(day(1, go, same, go), "plan 1", "same"), ["plan 0"])
-        self.assertEqual(self.chat(day(2, go, same, go, same, go), "plan 2", "same"), ["plan 0", "plan 1"])
+        self.assertEqual(self.chat(day(2, go, same, go, same, go), "plan 2", "same"), [])
 
 
 class RestoreReasoningToolCall(unittest.TestCase):
