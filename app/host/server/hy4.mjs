@@ -14,6 +14,12 @@ export const HY4_GGUF_LEGACY_MODELS = ['Q4_K_M_MTP_Q8_0', 'Q4_K_M_MTP_Q8_0_Prune
 /** 30x512 SWA ring KV cache footprint at 128K context (GiB): 1.70 GiB FP16 / 0.99 GiB Q8_0 (down from 5.91 GiB). */
 export const HY4_SWA_KV_FP16_128K_GIB = 1.704;
 export const HY4_SWA_KV_Q8_128K_GIB = 0.994;
+/** Full context scale up to 1M (1,048,576) with 30x512 SWA ring KV across all 4 GPU vendors (no artificial 33K Metal cap). */
+export const HY4_CONTEXTS = [4096, 8192, 32768, 65536, 131072, 262144, 524288, 1048576];
+export const HY4_MAX_CONTEXT = 1048576;
+/** Baseline C1 (parallel=1) default on all hardware for peak C1 speed/VRAM experts/DFly2.1; higher concurrency opt-in. */
+export const HY4_DEFAULT_PARALLEL = 1;
+export const HY4_PARALLEL_CHOICES = [1, 2, 4, 8];
 export const HY4_DRAFTERS = ['dfly2.1', 'mtp', 'off'];
 /** Official Hy4.1-Flash chat_template.jinja strictly accepts ONLY 'high' and 'no_think' (never 'none'/'low'/'medium'). */
 export const HY41_EFFORTS = ['no_think', 'high'];

@@ -138,10 +138,14 @@ PENDING_BUILDS: dict[str, dict] = {
     },
 }
 
-# 30x512 SWA ring KV lifts Metal's old 33,792 context cap to 128K-256K+
-CONTEXTS = (8192, 16384, 32768, 65536, 131072, 262144)
+# 30x512 SWA ring KV lifts Metal's old 33,792 context cap and scales cleanly up to 1M (1,048,576) across all vendors
+CONTEXTS = (4096, 8192, 32768, 65536, 131072, 262144, 524288, 1048576)
 DEFAULT_CONTEXT = 131072
-METAL_MAX_CONTEXT = 262144
+MAX_CONTEXT = 1048576
+METAL_MAX_CONTEXT = 1048576
+DEFAULT_PARALLEL = 1
+MAX_PARALLEL = 16
+PARALLEL_CHOICES = (1, 2, 4, 8)
 KV_CHOICES = ("int8", "fp16")
 DEFAULT_KV = "int8"
 

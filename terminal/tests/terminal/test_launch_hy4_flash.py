@@ -32,7 +32,7 @@ def test_single_gpu_and_slot_defaults_do_not_use_all_cards():
 
 
 @pytest.mark.parametrize("choices", [
-    {"parallel": 2}, {"vision": "bogus"}, {"gpus": [0, 1]}, {"gpus": [8]},
+    {"parallel": 0}, {"parallel": 99}, {"vision": "bogus"}, {"gpus": [0, 1]}, {"gpus": [8]},
     {"draft_tokens": 0}, {"draft_tokens": 8}, {"mtp": "on", "drafting": "off"},
     {"drafting": "dflash2"}, {"kv": "q4_0"}, {"kv": "k8v4"}, {"tune": "quick"},
     {"expert_vram": float("nan")}, {"expert_vram": -1}, {"split_engine": "on"},

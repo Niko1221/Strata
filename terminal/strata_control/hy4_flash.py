@@ -17,9 +17,13 @@ PACK_FILES = ("index.txt", "dense.bin", "native_experts.txt", "engram_token_map.
 #: The start context when none is named: 128K, as for every model of Strata (owner, 2026-12-01; the person can always choose less).  With
 #: 30x512 SWA ring KV compaction (1.70 GiB FP16 / <1.0 GiB Q8_0 at 128K), Metal's old 33,792 cap is lifted to 128K-256K+.
 DEFAULT_CONTEXT = 131072
-METAL_MAX_CONTEXT = 262144
-CONTEXT_STEPS = (262144, 131072, 65536, 32768, 16384, 8192)
+MAX_CONTEXT = 1048576
+METAL_MAX_CONTEXT = 1048576
+CONTEXT_STEPS = (1048576, 524288, 262144, 131072, 65536, 32768, 8192, 4096)
 DEFAULT_FIT_CONTEXT_STEPS = (131072, 65536, 32768, 16384, 8192)
+DEFAULT_PARALLEL = 1
+MAX_PARALLEL = 16
+PARALLEL_CHOICES = (1, 2, 4, 8)
 
 VENDOR_TO_BACKEND = {"nvidia": "cuda", "amd": "hip", "apple": "metal", "intel": "sycl"}
 SUPPORTED_VENDORS = tuple(VENDOR_TO_BACKEND)
@@ -360,9 +364,11 @@ def resolve_vision_mode(s, card: dict | None) -> str:
 
 
 def defaults(s, computer, src: Path | None = None):
-    """Resolve supported choices across all 4 GPU vendors (CUDA, HIP, Metal, SYCL) before a plan or start."""
-    if s.parallel not in (None, 1):
-        raise ValueError("hy4-flash currently serves one inference request at a time; use --parallel 1 (HTTP requests can queue).")
+    """Resolve supported choices across all 4 GPU vendors (CUDA, HIP, Metal, SYCL) before a plan or start.
+    Baseline default is parallel=1 (C1) on all hardware for maximum C1 speed, hot VRAM experts, decode graphs, and DFly2.1;
+    users may explicitly request higher concurrency with --parallel N (1..16)."""
+    if s.parallel is not None and (not isinstance(s.parallel, int) or isinstance(s.parallel, bool) or not 1 <= s.parallel <= MAX_PARALLEL):
+        raise ValueError(f"hy4-flash --parallel must be an integer between 1 and {MAX_PARALLEL} (default: 1).")
     require_gguf_engine(s, src)
     pictures = s.vision in ("on", "gpu", "cpu")
     if s.vision not in (None, "off", "on", "gpu", "cpu"):
@@ -476,7 +482,8 @@ def defaults(s, computer, src: Path | None = None):
         mtp = (not mtp_host_experts(s) and
                vram - reserve - draft_reserve
                - mtp_weight_bytes(model_file(s.model_path)) / 2**30 >= trunk_pool)
-    s.parallel, s.vision, s.mtp, s.drafting, s.split_engine = 1, (vmode if (pictures and s.vision in ("cpu", "gpu")) else ("on" if pictures else "off")), "on" if mtp else "off", "mtp" if mtp else "off", "off"
+    s.parallel = int(s.parallel) if s.parallel is not None else DEFAULT_PARALLEL
+    s.vision, s.mtp, s.drafting, s.split_engine = (vmode if (pictures and s.vision in ("cpu", "gpu")) else ("on" if pictures else "off")), "on" if mtp else "off", "mtp" if mtp else "off", "off"
     if s.dfly_model:
         s.drafting = "dfly2.1" if ("dfly2.1" in Path(s.dfly_model).name.lower() or "dfly21" in Path(s.dfly_model).name.lower()) else "dfly"
     ada_draft = mtp and is_48g_4090(card) and supported
@@ -526,7 +533,7 @@ def _metal_defaults(s, src: Path | None) -> None:
     if s.kv not in ("fp16", "int8"):
         raise ValueError("The Metal hy4-flash engine keeps its latent KV cache as fp16 or int8; use --kv fp16 or --kv int8.")
     mtp = s.mtp == "on" or s.drafting == "mtp"
-    s.parallel = 1
+    s.parallel = int(s.parallel) if s.parallel is not None else DEFAULT_PARALLEL
     s.vision = (s.vision if s.vision in ("cpu", "gpu") else "on") if pictures else "off"
     if s.dfly_model:
         s.mtp = "off"
@@ -794,6 +801,9 @@ def _metal_config(s, src: Path, model, pack, mtp: bool) -> dict:
         args.append("--mtp")
         if s.draft_tokens is not None:
             args += ["--draft-tokens", str(s.draft_tokens)]
+    parallel = int(s.parallel) if s.parallel is not None else DEFAULT_PARALLEL
+    if parallel > 1:
+        args += ["--parallel", str(parallel)]
     env = {k: str(v) for k, v in s.extra.items() if not k.startswith("--")}
     user_args = _extract_user_args(s)
     auto_args = [a for a in args if a not in user_args]
@@ -801,7 +811,7 @@ def _metal_config(s, src: Path, model, pack, mtp: bool) -> dict:
             "model_name": "hy4-flash-metal", "tokenizer": str(pack / "tokenizer"),
             "tuning_version": TUNING_VERSION, "auto_args": auto_args, "user_args": user_args,
             "args": args, "env": env, "kv": s.kv or "fp16",
-            "gpu": s.gpus or [0], "parallel": 1, "mtp": mtp, "mtp_resident_bytes": 0,
+            "gpu": s.gpus or [0], "parallel": parallel, "mtp": mtp, "mtp_resident_bytes": 0,
             "drafting": s.drafting if s.dfly_model else ("mtp" if mtp else "off"), "split_engine": "off"}
 
 
@@ -1020,8 +1030,10 @@ def config(s, src: Path) -> dict:
             backend = det
     except Exception:  # noqa: BLE001
         pass
+    parallel = int(s.parallel) if s.parallel is not None else DEFAULT_PARALLEL
     args = (["--native", str(model), "--pack", str(pack), "--context", str(s.context or DEFAULT_CONTEXT),
              "--expert-vram", str(s.expert_vram)] +
+            (["--parallel", str(parallel)] if parallel > 1 else []) +
             vision_args +
             (["--resident-experts"] if s.resident_experts else []) +
             (["--mtp", "--draft-tokens", str(s.draft_tokens or 3)] if mtp else []) +
@@ -1036,5 +1048,5 @@ def config(s, src: Path) -> dict:
                     "STRATA_HY4_FLASH_KV": KV_FORMATS[s.kv or "fp16"]},
             "kv": s.kv or "fp16",
             **({"vision_mode": vmode} if pictures_on and vmode in ("cpu", "gpu") else {}),
-            "gpu": s.gpus or [0], "parallel": 1, "mtp": mtp, "mtp_resident_bytes": draft_bytes,
+            "gpu": s.gpus or [0], "parallel": parallel, "mtp": mtp, "mtp_resident_bytes": draft_bytes,
             "drafting": draft_kind if s.dfly_model else "mtp" if mtp else "off", "split_engine": "off"}

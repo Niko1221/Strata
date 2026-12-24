@@ -345,19 +345,47 @@ class FourVendorAndSwaFitTests(unittest.TestCase):
         self.assertLess(kv_q8, 1.0)
         self.assertEqual(hy4_gguf.swa_kv_gib(131072, "fp16"), kv_fp16)
         self.assertAlmostEqual(hy4_flash.swa_kv_gib(131072, "fp16"), kv_fp16, delta=0.01)
-        self.assertEqual(hy4_fit.METAL_MAX_CONTEXT, 262144)
-        self.assertEqual(hy4_flash.METAL_MAX_CONTEXT, 262144)
-        self.assertIn(262144, hy4_fit.GGUF_CONTEXTS)
+        self.assertEqual(hy4_fit.METAL_MAX_CONTEXT, 1048576)
+        self.assertEqual(hy4_flash.METAL_MAX_CONTEXT, 1048576)
+        self.assertEqual(hy4_gguf.MAX_CONTEXT, 1048576)
+        self.assertEqual(
+            tuple(hy4_fit.GGUF_CONTEXTS),
+            (4096, 8192, 32768, 65536, 131072, 262144, 524288, 1048576),
+        )
+        # 30x512 SWA ring KV scales smoothly all the way to 1M (1,048,576)
+        kv_1m_fp16 = hy4_fit.swa_ring_kv_gib(1048576, "fp16")
+        kv_1m_q8 = hy4_fit.swa_ring_kv_gib(1048576, "int8")
+        self.assertAlmostEqual(kv_1m_fp16, 13.516, delta=0.05)
+        self.assertAlmostEqual(kv_1m_q8, 7.884, delta=0.05)
         # Delta check: Metal defaults to FP16 KV (faster on Metal MLA; 1.70 GiB @ 128K with SWA rings)
         self.assertEqual(hy4_gguf.default_kv("metal"), "fp16")
         self.assertEqual(hy4_gguf.default_kv("cuda"), "int8")
+        # Owner default confirmation: parallel=1 (C1) baseline on ALL hardware, explicit --parallel N opt-in, 1M context allowed on Metal
+        self.assertEqual(hy4_gguf.DEFAULT_PARALLEL, 1)
+        self.assertEqual(hy4_flash.DEFAULT_PARALLEL, 1)
         with tempfile.TemporaryDirectory() as d:
             m_exe = Path(d) / "strata"
             m_exe.write_bytes(b"\0STRATA_METAL_ARENA_GB\0HY4_FLASH_EXPERT_HOST mode=\0HY4_FLASH_KV_Q8 enabled\0")
             m_exe.chmod(0o755)
-            sm = S.LaunchSettings(family="hy4-flash", model="IQ2_AH", engine_path=str(m_exe))
+            sm = S.LaunchSettings(family="hy4-flash", model="IQ2_AH", engine_path=str(m_exe), context=1048576)
             hy4_flash._metal_defaults(sm, Path(d))
             self.assertEqual(sm.kv, "fp16")
+            self.assertEqual(sm.parallel, 1)
+            self.assertEqual(sm.context, 1048576)
+
+            sm_p4 = S.LaunchSettings(family="hy4-flash", model="IQ2_AH", engine_path=str(m_exe), parallel=4)
+            hy4_flash._metal_defaults(sm_p4, Path(d))
+            self.assertEqual(sm_p4.parallel, 4)
+
+            c_nv = Computer(ram_gb=128, engine_vendor="nvidia", gpus=[{"index": 0, "vendor": "nvidia", "vram_gb": 32, "usable": True}])
+            s_c1 = S.LaunchSettings(family="hy4-flash", model="Q4_K_M")
+            hy4_flash.defaults(s_c1, c_nv)
+            self.assertEqual(s_c1.parallel, 1)
+            s_c4 = S.LaunchSettings(family="hy4-flash", model="Q4_K_M", parallel=4)
+            hy4_flash.defaults(s_c4, c_nv)
+            self.assertEqual(s_c4.parallel, 4)
+            with self.assertRaises(ValueError):
+                hy4_flash.defaults(S.LaunchSettings(family="hy4-flash", model="Q4_K_M", parallel=0), c_nv)
 
     def test_auto_recommendations_match_hardware_tiers(self):
         self.assertEqual(hy4_gguf.recommend(64, 12), "IQ2_CH")

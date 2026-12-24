@@ -12,6 +12,7 @@ import {
   hy4VisionShard, hy4VisionMode, withoutHy4Vision, withoutHy4GgufDrafting,
   hy4StampAutoDefaults, hy4AutoMigrate, hy4SpeedHealth, hy4NormalizeEffort,
   HY4_GGUF_MODELS, HY4_SWA_KV_FP16_128K_GIB, HY4_SWA_KV_Q8_128K_GIB, HY4_TUNING_VERSION, HY41_EFFORTS,
+  HY4_CONTEXTS as HY4_SERVER_CONTEXTS, HY4_MAX_CONTEXT, HY4_DEFAULT_PARALLEL, HY4_PARALLEL_CHOICES,
 } from '../server/hy4.mjs';
 import { checkRunConfig } from '../server/run-config-check.mjs';
 
@@ -186,8 +187,18 @@ test('delta check: Hy4.1 effort clamping strictly emits high or no_think and qua
   assert.deepEqual(HY41_EFFORTS, ['no_think', 'high']);
   for (const off of ['none', 'off', 'no_think', false]) assert.equal(hy4NormalizeEffort(off), 'no_think');
   for (const on of ['low', 'medium', 'high', 'max', 'xhigh', undefined]) assert.equal(hy4NormalizeEffort(on), 'high');
-  const { versionNote } = await bundle('./src/lib/native-catalog');
+  const { versionNote, HY4_CONTEXTS, HY4_PARALLEL_CHOICES: UI_PAR } = await bundle('./src/lib/native-catalog');
   assert.match(versionNote('Q4_K_M'), /Closest to BF16/i);
   assert.match(versionNote('IQ2_AH'), /Compact balanced/i);
   assert.match(versionNote('IQ2_CH'), /Compact tier/i);
+  // Owner default confirmation: C1 (parallel=1) baseline with opt-in concurrency, full 4K..1M context scale
+  assert.equal(HY4_DEFAULT_PARALLEL, 1);
+  assert.deepEqual(HY4_PARALLEL_CHOICES, [1, 2, 4, 8]);
+  assert.deepEqual([...UI_PAR], [1, 2, 4, 8]);
+  assert.equal(HY4_MAX_CONTEXT, 1048576);
+  assert.deepEqual(HY4_SERVER_CONTEXTS, [4096, 8192, 32768, 65536, 131072, 262144, 524288, 1048576]);
+  assert.deepEqual([...HY4_CONTEXTS], [4096, 8192, 32768, 65536, 131072, 262144, 524288, 1048576]);
+  const settingsSrc = src('src/components/NativeSettings.tsx');
+  assert.match(settingsSrc, /isHy4Gguf && f\.id === 'parallel' \? HY4_PARALLEL_CHOICES/);
+  assert.match(settingsSrc, /parallelDefault=\{isHy4Gguf \? 1/);
 });
