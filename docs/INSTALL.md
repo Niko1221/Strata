@@ -57,6 +57,13 @@ startup time for every model or computer. Closing the desktop app stops its mana
 The provider order recommended here is **ISTA-DASLab, Unsloth, Gyro, then others**, when a compatible pack fits.
 Current app recommendations can differ; choose the model explicitly when you want a particular provider.
 
+### Mobile
+
+A phone is a good place to talk to a server that is already running. **[Strata Remote](https://github.com/Mosky87/strata-remote)**
+is a small Android client (sideloaded APK, Android 8.0+): it connects to a Strata server on the same LAN or a
+secure tunnel, streams answers, runs small tool calls on the phone and locks API-key sessions with biometrics.
+It is only a client — the engine, the terminal and the models stay on your computer.
+
 ## The Terminal
 
 Install once, then use `strata launch`. The Terminal includes Python and downloads the engine for your computer.
