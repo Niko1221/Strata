@@ -1,8 +1,10 @@
 // The conversation cache's SSD tier: its folder per engine process and its budget (conversation_spill.hpp).  No GPU, no model.
 #include "strata/core/conversation_spill.hpp"
+#include "strata/core/conversation_memory.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -737,6 +739,227 @@ int main() {
         check(!g.skip(key(parked[6])), "idle: clear() forgets everything");
         sp.close();
         fs::remove_all(groot, ec);
+    }
+    {   // a grown conversation: its older copies, in RAM and on the tier, go only once the new snapshot is safe
+        constexpr uint64_t MiB = uint64_t(1) << 20;
+        const fs::path croot = fs::temp_directory_path() / ("strata-spill-commit-" + std::to_string(std::random_device{}()));
+        const SessionFileIdentity id{71, 72};
+        auto img = [](std::vector<int32_t> ids, std::vector<std::vector<int32_t>> ckpts) {
+            SavedConversation s;
+            s.live.ids = std::move(ids);
+            s.live.gdn.assign(1 << 20, 1);
+            s.cvec = true;
+            for (auto& k : ckpts) { ConversationCheckpoint c; c.ids = std::move(k); s.checkpoints.push_back(std::move(c)); }
+            return s;
+        };
+        std::string e;
+        ConversationSpill sp;
+        check(sp.open(croot, 64 * MiB, e, nullptr, &id), "commit: a persistent tier");
+        ConversationCache cache(64 * MiB, 2);
+        // the grown one re-rendered the older one's last reply: it supersedes it through its checkpoints only
+        const SavedConversation older = img({1, 2, 3, 20, 900}, {{1, 2, 3}, {1, 2, 3, 20}});
+        const SavedConversation grown = img({1, 2, 3, 20, 30, 901}, {{1, 2, 3}, {1, 2, 3, 20}, {1, 2, 3, 20, 30}});
+        const std::vector<int32_t> prompt = {1, 2, 3, 20, 900, 5}, other = {500, 501, 5};
+        const uint64_t need = grown.bytes(), theirs = older.bytes();
+        check(sp.put(older, id, e) && cache.put(SavedConversation(older)) && cache.put(img({500, 501}, {})) && cache.size() == 2,
+              "commit: the older copy in RAM and on the tier, another conversation in RAM");
+        const uint64_t first = cache.serial_at(0);
+        SessionWriteOptions wo;
+        wo.min_free_bytes = 1;
+        uint64_t disk = 0, ram = UINT64_MAX / 2;
+        wo.free_space = [&](const std::string&, uint64_t& out) { out = disk; return true; };
+        // the steps of generate.cpp's park_source, on `ram` free bytes; true: the snapshot is saved
+        size_t aside = 0, made_way = 0;
+        auto save = [&](bool to_disk) {
+            SupersededCopies copies(cache);
+            copies.take(grown.live.ids, grown.live.imgs, grown.checkpoints, grown.cvec);
+            aside = copies.size();
+            made_way = 0;
+            if (!to_disk && !cache.make_room(need)) return false;
+            const EvictForRam r = evict_for_ram([&] { return conversation_memory_admit(copies.without(ram), need, 0); },
+                [&] { return copies.without(ram); },
+                [&]() -> size_t { const size_t b = to_disk ? 0 : cache.oldest_evictable_bytes(); if (b && cache.evict_oldest()) ram += b; return b; }, 2);
+            if (!r.fits || !copies.make_way(ram, need, [&] { return !to_disk || sp.can_put(sp.states(grown), need, wo, e); }, &made_way)) return false;
+            if (to_disk && !sp.put(grown, id, e, nullptr, wo)) return false;
+            if (!to_disk && !cache.put(SavedConversation(grown))) return false;
+            copies.release();
+            return true;
+        };
+        auto kept = [&] {   // both older copies, the one in RAM where it was
+            return aside == 1 && cache.size() == 2 && cache.serial_at(0) == first && cache.best(prompt, {}, true).tokens == 5 &&
+                   sp.size() == 1 && sp.best(prompt, {}, true).tokens == 5;
+        };
+        check(!save(true) && kept(), "commit: write refused: the older copies stay, next to be evicted as before");
+        ram = need - 1;
+        check(!save(true) && kept() && made_way == 0, "commit: RAM short beside the older copy, no disk space: it stays");
+        disk = UINT64_MAX / 2;
+        ram = need - theirs - 1;
+        check(!save(true) && kept(), "commit: RAM short even without it: it stays");
+        ram = UINT64_MAX / 2;
+        wo.fault = [](const char* step) { return std::string(step) == "rename" ? EIO : 0; };
+        check(!save(true) && kept(), "commit: a write that fails at its last step keeps both");
+        wo.fault = {};
+        ram = need - 1;
+        check(save(true) && made_way == 1 && cache.size() == 1 && cache.best(other, {}, true).tokens == 2,
+              "commit: RAM short beside the older copy, disk space: it makes way, the snapshot is written");
+        check(sp.size() == 1 && sp.best(std::vector<int32_t>{1, 2, 3, 20, 30, 901, 5}, {}, true).tokens == 6, "commit: the tier holds the grown one");
+        for (const bool tight : {false, true}) {   // a park that has a slot, and RAM, only without the older copy: nothing else goes for it
+            ConversationCache c2(64 * MiB, 2);
+            std::swap(cache, c2);
+            check(cache.put(SavedConversation(older)) && cache.put(img({500, 501}, {})), "commit: a full cache");
+            ram = tight ? need - 1 : UINT64_MAX / 2;
+            check(save(false) && made_way == (tight ? 1 : 0) && cache.evictions() == 0 && cache.size() == 2 && cache.best(other, {}, true).tokens == 2 &&
+                  cache.best(prompt, {}, true).tokens == 4, "commit: a park RAM takes replaces the older copy and evicts nothing, as before");
+        }
+        {   // a tier too small for the older entry and the grown one: it passes its cap for the time of the write
+            ConversationSpill one;
+            check(one.open(croot / "one", 5 * MiB / 2, e, nullptr, &id) && one.put(older, id, e), "replace: a tier for one");
+            disk = UINT64_MAX / 2;
+            wo.fault = [](const char* step) { return std::string(step) == "rename" ? EIO : 0; };
+            check(!one.put(grown, id, e, nullptr, wo) && one.best(prompt, {}, true).tokens == 5 && one.budget().reserved == 0,
+                  "replace: a failed write leaves the older entry");
+            wo.fault = {};
+            bool there = false;
+            wo.progress = [&](uint64_t, uint64_t) { there = one.best(prompt, {}, true).tokens == 5; };
+            check(one.put(grown, id, e, nullptr, wo) && there && one.size() == 1 && one.best(prompt, {}, true).tokens == 4 && !one.budget().over(),
+                  "replace: it is there until the grown one is, then goes");
+            wo.progress = [](uint64_t, uint64_t) { throw 1; };
+            const SavedConversation more = img({1, 2, 3, 20, 30, 901, 7}, {{1, 2, 3, 20, 30}});
+            bool threw = false;
+            try { (void) one.put(more, id, e, nullptr, wo); } catch (int) { threw = true; }
+            check(threw && one.size() == 1 && !one.entry(0).leaving && one.budget().reserved == 0, "replace: an exception leaves nothing promised");
+            wo.progress = {};
+        }
+        {   // a tier filled to the disk minimum: free space is what its files leave of `room`
+            ConversationSpill full;
+            uint64_t live = 0;
+            check(full.open(croot / "full", 64 * MiB, e, nullptr, &id) && full.put(img({7, 8}, {}), id, e, &live), "full: a tier with the live entry");
+            for (int32_t k = 500; k < 503; ++k) check(full.put(img({k, 1}, {}), id, e), "full: another one");
+            check(full.put(older, id, e) && full.size() == 5, "full: and the older copy");
+            const fs::path dir = full.dir();
+            auto on_disk = [&] {
+                uint64_t b = 0; std::error_code e2;
+                for (const auto& f : fs::directory_iterator(dir, e2)) if (f.is_regular_file(e2)) b += f.file_size(e2);
+                return b;
+            };
+            uint64_t room = 0;
+            size_t during = 0;
+            bool there = false;
+            SessionWriteOptions w;
+            w.min_free_bytes = 4096 * MiB;
+            w.free_space = [&](const std::string&, uint64_t& out) { out = w.min_free_bytes + room - std::min(room, on_disk()); return true; };
+            w.progress = [&](uint64_t, uint64_t) { during = full.size(); there = full.best(prompt, {}, true).tokens == 5; };
+            SessionError kind = SessionError::none;
+            auto has = [&](int32_t k) { return full.best(std::vector<int32_t>{k, 1, 5}, {}, true).tokens == 2; };
+            room = on_disk() + MiB + MiB / 2;   // the write takes 2 MiB, the older copy gives 1
+            check(full.put(grown, id, e, nullptr, w, &kind, live) && !there && during == 4 && full.size() == 5 && full.holds(live) &&
+                  has(500) && has(501) && has(502) && full.best(prompt, {}, true).tokens == 4,
+                  "full: the older copy's room is enough: it goes first, no other entry does");
+            for (size_t k = full.size(); k-- > 0;) if (full.entry(k).live.ids[0] == 1) full.drop(k);
+            uint64_t mine = 0;
+            check(full.put(older, id, e, &mine) && full.size() == 5, "full: again");
+            room = on_disk() + MiB + MiB / 2;
+            check(full.put(grown, id, e, nullptr, w, &kind, mine) && !there && during == 4 && full.size() == 5 && full.holds(live) && has(500),
+                  "full: `keep` does not hold an entry this write replaces: it goes first, no other");
+            for (size_t k = full.size(); k-- > 0;) if (full.entry(k).live.ids[0] == 1) full.drop(k);
+            check(full.put(older, id, e) && full.size() == 5, "full: once more");
+            room = on_disk() + 4096;   // free space is at the minimum: the older copy and one more entry make the room
+            check(full.put(grown, id, e, nullptr, w, &kind, live) && !there && during == 3 && full.holds(live) && !has(500) && has(501) && has(502),
+                  "full: it is not enough: the least recently used entry goes too, and no more");
+            for (size_t k = full.size(); k-- > 0;) if (full.entry(k).live.ids[0] >= 500) full.drop(k);
+            const SavedConversation more = img({1, 2, 3, 20, 30, 901, 7}, {{1, 2, 3, 20, 30}});
+            room = on_disk();
+            check(full.size() == 2 && !full.put(more, id, e, nullptr, w, &kind, live) &&
+                  kind == SessionError::storage && full.size() == 2, "full: no room even in the older one's place: refused, nothing goes");
+            room += MiB + MiB / 2;   // the write takes 2 MiB, the older copy gives 1
+            check(full.put(more, id, e, nullptr, w, &kind, live) && during == 1 && full.holds(live) && full.size() == 2,
+                  "full: with no other entry left the older copy makes room");
+        }
+        {   // an entry a write under way replaces is not sent first by another one that would replace it too
+            ConversationSpill two;
+            check(two.open(croot / "two", 64 * MiB, e, nullptr, &id) && two.put(img({500, 1}, {}), id, e) && two.put(img({501, 1}, {}), id, e) &&
+                  two.put(older, id, e), "full: two others and the older copy");
+            const SavedConversation twin = img({1, 2, 3, 20, 30, 902}, {{1, 2, 3}, {1, 2, 3, 20}, {1, 2, 3, 20, 30}});
+            const fs::path dir = two.dir();
+            auto on_disk = [&] {
+                uint64_t b = 0; std::error_code e2;
+                for (const auto& f : fs::directory_iterator(dir, e2)) if (f.is_regular_file(e2)) b += f.file_size(e2);
+                return b;
+            };
+            uint64_t room = 0;
+            bool nested = false, inner = false, seen = false;
+            SessionWriteOptions w, in;
+            w.free_space = [](const std::string&, uint64_t& out) { out = UINT64_MAX / 2; return true; };
+            in.min_free_bytes = 4096 * MiB;
+            in.free_space = [&](const std::string&, uint64_t& out) { out = in.min_free_bytes + room - std::min(room, on_disk()); return true; };
+            in.progress = [&](uint64_t, uint64_t) {
+                seen = two.best(prompt, {}, true).tokens == 5 && two.best(std::vector<int32_t>{500, 1, 5}, {}, true).tokens == 0 &&
+                       two.best(std::vector<int32_t>{501, 1, 5}, {}, true).tokens == 2;
+            };
+            w.progress = [&](uint64_t, uint64_t) {
+                if (nested) return;
+                nested = true;
+                room = on_disk() + 3 * MiB + MiB / 2;   // both writes take 4 MiB, one entry gives 1
+                std::string e2;
+                inner = two.put(twin, id, e2, nullptr, in);
+            };
+            check(two.put(grown, id, e, nullptr, w) && inner && seen, "full: what a write under way replaces stays, another entry goes");
+        }
+        {   // --session-min-free-mib 0: never a refusal, but the replaced entry stays only where the disk has room for both
+            ConversationSpill zero;
+            check(zero.open(croot / "zero", 64 * MiB, e, nullptr, &id) && zero.put(img({500, 1}, {}), id, e), "zero: a tier with another entry");
+            uint64_t room = 0;
+            bool readable = true, there = false;
+            SessionWriteOptions w;
+            w.free_space = [&](const std::string&, uint64_t& out) { out = room; return readable; };
+            w.progress = [&](uint64_t, uint64_t) { there = zero.best(prompt, {}, true).tokens == 5; };
+            auto grow = [&](uint64_t free, bool known) {
+                for (size_t k = zero.size(); k-- > 0;) if (zero.entry(k).live.ids[0] == 1) zero.drop(k);
+                room = free;
+                readable = known;
+                return zero.put(older, id, e) && zero.size() == 2 && zero.can_put(zero.states(grown), need, w, e) &&
+                       zero.put(grown, id, e, nullptr, w) && zero.size() == 2 && zero.best(prompt, {}, true).tokens == 4;
+            };
+            check(grow(need + MiB + 4096, true) && there, "zero: room for both: it stays until the write is done");
+            check(grow(need + MiB, true) && !there, "zero: room for one: it goes first, no other entry, and the write succeeds");
+            check(grow(0, false) && !there, "zero: free space unknown: it goes first, never a refusal");
+        }
+        {   // two writes at once and the older entry: it is leaving until the last of them has ended
+            ConversationSpill t;
+            check(t.open(croot / "marks", 11 * MiB / 2, e, nullptr, &id) && t.put(img({500, 1}, {}), id, e) && t.put(older, id, e), "marks: another entry and the older copy");
+            const SavedConversation twin = img({1, 2, 3, 20, 30, 902}, {{1, 2, 3}, {1, 2, 3, 20}, {1, 2, 3, 20, 30}});   // replaces it too
+            auto none = [&] { for (size_t k = 0; k < t.size(); ++k) if (t.entry(k).leaving) return false; return t.budget().reserved == 0; };
+            const std::vector<int32_t> rest = {500, 1, 5};
+            bool nested = false, inner = false;
+            SessionWriteOptions w, bad;
+            w.free_space = bad.free_space = [](const std::string&, uint64_t& out) { out = UINT64_MAX / 2; return true; };
+            bad.fault = [](const char* step) { return std::string(step) == "rename" ? EIO : 0; };
+            w.progress = [&](uint64_t, uint64_t) {
+                if (nested) return;
+                nested = true;
+                std::string e2;
+                inner = !t.put(twin, id, e2, nullptr, bad) && t.best(prompt, {}, true).tokens == 5;
+                // a third conversation: it fits beside the write under way only while the older entry does not count
+                inner = inner && t.put(img({700, 1}, {}), id, e2) && t.best(rest, {}, true).tokens == 2 && t.size() == 3;
+            };
+            check(t.put(grown, id, e, nullptr, w) && inner && t.size() == 3 && t.best(rest, {}, true).tokens == 2 && none(),
+                  "marks: a second write that fails leaves the first one's mark: no other entry goes");
+            for (size_t k = t.size(); k-- > 0;) if (t.entry(k).live.ids[0] != 500) t.drop(k);
+            check(t.put(older, id, e) && t.size() == 2, "marks: again");
+            nested = false;
+            w.fault = bad.fault;
+            w.progress = [&](uint64_t, uint64_t) {
+                if (nested) return;
+                nested = true;
+                std::string e2;
+                inner = t.put(img({700, 1}, {}), id, e2);   // replaces nothing
+            };
+            check(!t.put(grown, id, e, nullptr, w) && inner && t.size() == 3 && t.best(prompt, {}, true).tokens == 5 && none(),
+                  "marks: a write that replaces nothing marks nothing, and one that fails takes its marks back");
+            t.close();
+        }
+        sp.close();
+        fs::remove_all(croot, ec);
     }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);

@@ -18757,6 +18757,20 @@ int main(int argc, char** argv) {
             });
         };
         pool_topup();   // the first request's checkpoints find the pool full
+        // Whether the persistent SSD tier would take a snapshot of `src` of `bytes`: the cost rule, its size, the disk space
+        auto spill_takes = [&](const ParkSource& src, uint64_t bytes, std::string& why) -> bool {
+            if (!spill_direct || !stages.empty()) { why = "the SSD tier does not take it"; return false; }
+            {
+                std::lock_guard<std::mutex> lk(spill_cost_mu);
+                if (!spill_cost.worth((int64_t) src.ids.size(), bytes)) { why = "reading it again costs less than the SSD round trip"; return false; }
+            }
+#ifdef STRATA_WITH_LOOP
+            const uint64_t loop_key = src.loop_key;
+#else
+            const uint64_t loop_key = 0;
+#endif
+            return spill.can_put({src.ids, src.imgs, src.checks, src.cvec, loop_key}, bytes, spill_options, why, &spill_direct_kind);
+        };
         auto park_source = [&](const ParkSource& src, size_t held) -> bool {
             // #2049: parking copies the outgoing conversation's running checkpoints and K/V into host memory, which
             // is a silent stretch of the "request" stage; when the OS has paged that memory out it takes minutes.
@@ -18780,24 +18794,34 @@ int main(int argc, char** argv) {
             // idle at a park, so this costs nothing
             if (segpool != nullptr || ckpt_pool.on()) (void) cudaDeviceSynchronize();
             // #342: before make_room evicts oldest-first, the copies of this conversation a turn back go (they hold
-            // nothing the outgoing chain does not, apart from the tail this conversation rewrote)
+            // nothing the outgoing chain does not, apart from the tail this conversation rewrote).  With a persistent SSD tier
+            // the snapshot may go there instead (`to_disk`, or RAM cannot take it): they are kept aside until it is
+            // written or parked, or it needs their memory, and go back to their place otherwise
+            strata::core::SupersededCopies older(conversations);
+            std::vector<size_t> gone;   // the token counts of the older copies, in RAM and on the SSD tier
+            const auto drop_older = [&](size_t dropped) {
+                if (dropped)
+                    std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded cop%s of this "
+                                 "conversation; parked=%zu\n", dropped, dropped == 1 ? "y" : "ies", conversations.size());
+                for (const size_t n : gone)
+                    std::fprintf(stderr, "strata serve: conversation cache: dropped superseded snapshot %zu tokens (extended by %zu)\n",
+                                 n, src.ids.size());
+                gone.clear();
+            };
             {
                 if (std::getenv("STRATA_SUPERSEDE_DEBUG") != nullptr)
                     std::fprintf(stderr, "strata serve: supersede debug: parking %zu tokens, chain of %zu checkpoints, %zu parked\n%s",
                                  src.ids.size(), src.checks.size(), conversations.size(),
                                  conversations.debug_supersede(src.ids, src.imgs, src.checks, src.cvec).c_str());
-                std::vector<size_t> gone;
 #ifdef STRATA_WITH_LOOP
-                const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone, src.loop_key);
+                older.take(src.ids, src.imgs, src.checks, src.cvec, &gone, src.loop_key);
 #else
-                const size_t dropped = conversations.drop_superseded(src.ids, src.imgs, src.checks, src.cvec, &gone);
+                older.take(src.ids, src.imgs, src.checks, src.cvec, &gone);
 #endif
-                if (dropped)
-                    std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded cop%s of this "
-                                 "conversation; parked=%zu\n", dropped, dropped == 1 ? "y" : "ies", conversations.size());
                 // a longer snapshot of the same conversation makes the older ones useless, in RAM and on the SSD tier alike
-                // (never spilled, and a spilled one is deleted with its index file)
-                if (spill.enabled()) {
+                // (never spilled, and a spilled one is deleted with its index file).  A persistent tier's goes once the longer one
+                // is safe: put() replaces it, or it is parked (below)
+                if (spill.enabled() && !spill_direct) {
 #ifdef STRATA_WITH_LOOP
                     const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec, src.loop_key, src.checks);
 #else
@@ -18805,9 +18829,7 @@ int main(int argc, char** argv) {
 #endif
                     gone.insert(gone.end(), on_ssd.begin(), on_ssd.end());
                 }
-                for (const size_t n : gone)
-                    std::fprintf(stderr, "strata serve: conversation cache: dropped superseded snapshot %zu tokens (extended by %zu)\n",
-                                 n, src.ids.size());
+                if (!spill_direct) drop_older(older.release());
             }
             // A layer split parks one image per stage: the first stage's (with the draft layer's K/V) and one per
             // later stage (without it - the draft ring is saved once).  The checkpoints are MOVED apart into their
@@ -18907,6 +18929,11 @@ int main(int argc, char** argv) {
                     return true;
                 }
             }
+            if (std::string why; src.to_disk && !spill_takes(src, (uint64_t) estimate, why)) {   // (no capture for nothing)
+                std::fprintf(stderr, "strata serve: conversation cache: not writing %zu tokens%s to the SSD tier: %s\n",
+                             src.ids.size(), src.what.c_str(), why.c_str());
+                return true;
+            }
             if (!disk_only && !conversations.make_room(estimate, held)) {
                 if (!spill_direct) {
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
@@ -18938,10 +18965,10 @@ int main(int argc, char** argv) {
                 // limits above the engine, --memory-limit-mib); `mem` keeps the last one for the refusal line.
                 size_t evicted = 0;
                 std::optional<strata::core::HostMemoryReading> mem;
-                auto admit = [&] {
+                const auto free_ram = [](const auto& m) { return m ? std::optional<uint64_t>(m->available) : std::nullopt; };
+                auto admit = [&] {   // (as if the older copies had gone: they make way below)
                     mem = strata::core::sample_host_memory();
-                    return strata::core::conversation_memory_admit(
-                        mem ? std::optional<uint64_t>(mem->available) : std::nullopt, additional, floor);
+                    return strata::core::conversation_memory_admit(older.without(free_ram(mem)), additional, floor);
                 };
                 // STRATA_PARK_SEGPOOL_MIB: the pool's idle bytes are the first RAM to go back (before the heap and before any
                 // parked conversation), so the pool never makes this check fail where it would pass without it
@@ -18953,6 +18980,7 @@ int main(int argc, char** argv) {
                 // An evicted image's segments go back to the segment pool as idle (resident) memory: given back to the
                 // OS at once, or the reading could never show them.
                 bool no_progress = false;
+                uint64_t capture_floor = floor;   // the floor it was admitted with
                 std::string cannot_help_note;   // #2253: the refusal line's note when no eviction could have made room
                 if (!fits && !disk_only) {   // (a disk-only snapshot evicts nothing: it is written out and freed at once)
                     // make_room's victims above are still with the background writer: their memory is back once written
@@ -18960,7 +18988,7 @@ int main(int argc, char** argv) {
                     if (spill_writer)
                         spill_writer->for_each_held([&](const strata::core::SavedConversation& s) { settling += s.bytes(); });
                     const strata::core::EvictForRam r = strata::core::evict_for_ram(
-                        admit, [&] { return mem ? std::optional<uint64_t>(mem->available) : std::nullopt; },
+                        admit, [&] { return older.without(free_ram(mem)); },
                         [&]() -> size_t {
                             const size_t b = conversations.oldest_evictable_bytes();
                             if (b == 0 || !conversations.evict_oldest()) return 0;
@@ -19000,9 +19028,9 @@ int main(int argc, char** argv) {
                 if (!fits && !disk_only && spill_direct) {
                     const int64_t disk_floor_mib = std::min<int64_t>(o.conversation_cache_min_free_mib, 512);
                     mem = strata::core::sample_host_memory();
-                    if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
-                                                                additional, (uint64_t) disk_floor_mib << 20)) {
+                    if (strata::core::conversation_memory_admit(older.without(free_ram(mem)), additional, (uint64_t) disk_floor_mib << 20)) {
                         disk_only = fits = true;
+                        capture_floor = (uint64_t) disk_floor_mib << 20;
                         std::fprintf(stderr, "strata serve: conversation cache: physical RAM short for parking (need %zu MiB "
                                              "plus %lld MiB floor, %s; evicted %zu); writing it to the SSD tier\n",
                                      additional >> 20, (long long) o.conversation_cache_min_free_mib,
@@ -19021,6 +19049,23 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: conversation cache: evicted %zu parked conversation%s to admit this snapshot (%zu MiB plus %lld MiB floor)\n",
                                  evicted, evicted == 1 ? "" : "s", additional >> 20,
                                  (long long) o.conversation_cache_min_free_mib);
+                // RAM has no room beside the older copies: they go before the capture, for the SSD tier only if it can take the snapshot
+                size_t made_way = 0;
+                std::string why_not = "free RAM fell";
+                if (!older.make_way(free_ram(mem), (uint64_t) additional + capture_floor,
+                                    [&] {
+                        if (disk_only && spill_writer) spill_writer->wait_idle();   // (its writes hold their room until they are done)
+                        return !disk_only || spill_takes(src, (uint64_t) estimate, why_not);
+                    }, &made_way)) {
+                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (no RAM beside the older copy of this conversation, "
+                                         "which stays: %s)\n", why_not.c_str());
+                    return true;
+                }
+                if (made_way) {
+                    drop_older(made_way);
+                    if (pools_budget.idle_bytes() > 0) pools_budget.shrink((size_t) -1);
+                    strata::core::release_free_heap();
+                }
                 strata::core::SavedConversation image;
                 size_t reused_bytes = 0;
                 // STRATA_CKPT_POOL: the running state and the checkpoint copies go into dropped checkpoints' vectors
@@ -19066,21 +19111,21 @@ int main(int argc, char** argv) {
                 }
                 auto mem_after = strata::core::sample_host_memory();
                 // (the park pools' idle memory is the first RAM to go back here too: a park the check refuses with the pools held would pass without them)
-                if (!disk_only && !strata::core::conversation_memory_admit(
-                        mem_after ? std::optional<uint64_t>(mem_after->available) : std::nullopt, 0, floor) && pools_budget.idle_bytes() > 0) {
+                // (the older copies go right after this check, when the snapshot is parked)
+                if (!disk_only && !strata::core::conversation_memory_admit(older.without(free_ram(mem_after)), 0, floor) && pools_budget.idle_bytes() > 0) {
                     pools_budget.shrink((size_t) -1);
                     mem_after = strata::core::sample_host_memory();
                 }
-                if (!disk_only && !strata::core::conversation_memory_admit(
-                        mem_after ? std::optional<uint64_t>(mem_after->available) : std::nullopt, 0, floor)) {
+                if (!disk_only && !strata::core::conversation_memory_admit(older.without(free_ram(mem_after)), 0, floor)) {
                     // the SSD tier: the captured image is written out and freed instead of thrown away (P2, entry c)
-                    if (spill_put(image, "the RAM floor after the capture")) return true;
+                    if (spill_put(image, "the RAM floor after the capture")) { drop_older(older.release()); return true; }
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (RAM floor after capture: %lld MiB needed, %s)\n",
                                  (long long) o.conversation_cache_min_free_mib, ram_note(mem_after).c_str());
                     return true;
                 }
                 if (disk_only) {   // write it to the persistent SSD tier now, then free it (not parked in RAM)
                     const bool ok = spill_direct(image);   // (when it is not written, spill_ready or spill_write said why)
+                    if (ok) drop_older(older.release());
                     std::fprintf(stderr, "strata serve: conversation cache: %zu tokens%s %s the SSD tier in %.1f ms (not parked in RAM)\n",
                                  src.ids.size(), src.what.c_str(), ok ? "written to" : "not written to",
                                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
@@ -19088,6 +19133,16 @@ int main(int argc, char** argv) {
                 }
                 const size_t snapshot_bytes = image.bytes();
                 const bool stored = conversations.put(std::move(image), held);
+                if (stored) drop_older(older.release());   // (else they go back)
+                if (stored && spill_direct) {   // parked: its shorter entries on the persistent tier go now
+                    const strata::core::SavedConversation& p = *conversations.find(conversations.serial_at(conversations.size() - 1));
+#ifdef STRATA_WITH_LOOP
+                    gone = spill.drop_superseded(p.live.ids, p.live.imgs, p.cvec, p.loop_key, p.checkpoints);
+#else
+                    gone = spill.drop_superseded(p.live.ids, p.live.imgs, p.cvec, p.checkpoints);
+#endif
+                    drop_older(0);
+                }
                 std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens%s in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu\n",
                              stored ? "parked" : "skipped", src.ids.size(), src.what.c_str(),
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
