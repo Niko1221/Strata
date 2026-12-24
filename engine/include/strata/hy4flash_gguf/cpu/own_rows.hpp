@@ -56,6 +56,8 @@ using QuantFn = void (*)(const float* x, std::int64_t k, void* out);
 
 DotRowsFn iq2_s_rows_fn();
 DotRowsFn iq3_s_rows_fn();
+DotRowsFn iq3_xxs_rows_fn();
+DotRowsFn iq4_xs_rows_fn();
 
 struct Kernels {
     Tier tier;
@@ -63,7 +65,11 @@ struct Kernels {
     QuantFn quant;
     DotRowsFn q4k, q6k, q8_0;
     DotRowsFn for_type(int type) const {
-        return type == kTypeQ4_K ? q4k : type == kTypeQ6_K ? q6k : type == kTypeIQ2_S ? iq2_s_rows_fn() : type == kTypeIQ3_S ? iq3_s_rows_fn() : q8_0;
+        return type == kTypeQ4_K ? q4k : type == kTypeQ6_K ? q6k :
+               type == kTypeIQ2_S ? iq2_s_rows_fn() :
+               type == kTypeIQ3_S ? iq3_s_rows_fn() :
+               type == kTypeIQ3_XXS ? iq3_xxs_rows_fn() :
+               type == kTypeIQ4_XS ? iq4_xs_rows_fn() : q8_0;
     }
 };
 

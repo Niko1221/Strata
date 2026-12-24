@@ -42,7 +42,7 @@ bool dfly_context_from_capture(const DflyCapture& cap, int row, const std::array
 class DflyDrafter {
 public:
     static constexpr int kLayers = 5;
-    static constexpr int kMaxK = 5;   ///< the scratch is sized for the anchor and these candidates
+    static constexpr int kMaxK = 7;   ///< the scratch is sized for the anchor and up to 7 DFly2.1 candidates (block_size=8)
 
     DflyDrafter();
     ~DflyDrafter();

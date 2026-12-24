@@ -309,12 +309,12 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
 
         // ---- schema v1 semantics, then this build's limits, then agreement with the target
         const auto need = [&](bool ok, const std::string& what) { if (!ok) bad.push_back(what); };
-        need(schema == 1, "schema_version " + std::to_string(schema) + ", expected 1");
+        need(schema == 1 || schema == 2, "schema_version " + std::to_string(schema) + ", expected 1 or 2");
         need(block_size >= 2, "block_size " + std::to_string(block_size) + " must be >= 2");
         if (block_size >= 2) m.max_drafts = (int) std::min<uint64_t>(block_size - 1, kMaxK);
         need(causal, "attention.causal is false; only the causal schema is supported");
         need(has_conf, "has_confidence_head is false");
-        need(fusion == "slot0", "mtp_fusion '" + fusion + "', expected 'slot0'");
+        need(fusion == "slot0" || fusion == "fuse012", "mtp_fusion '" + fusion + "', expected 'slot0' or 'fuse012'");
         need(rope_layout == "norm_adjacent", "rope_layout '" + rope_layout + "', expected 'norm_adjacent'");
         need(n_layer == 5, "block_count " + std::to_string(n_layer) + ", expected 5");
         need(n_head_kv == 1, "head_count_kv must be 1");
@@ -354,7 +354,12 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
                 "attention.key_length_mla", "attention.value_length_mla", "rope.dimension_count", "rope.freq_base",
                 "attention.layer_norm_rms_epsilon", "target_kv_layers", "target_index_layers", "target_index_top_k",
                 "hidden_correction_length", "has_confidence_head", "mtp_fusion", "rope_layout",
-                "source_mrope_sections"};
+                "source_mrope_sections",
+                // DFly2.1 keys (Hy4.1-flash)
+                "attn_post_proj_norm", "sample_from_anchor", "confidence_head_with_lc",
+                "enable_logit_correction", "logit_correction_rank", "logit_correction_intermediate_size",
+                "logit_correction_num_slots", "enable_hidden_correction", "use_mtp_fuse012",
+                "enable_ihc", "enable_lm_head_fp32", "has_own_lm_head", "mlp_type"};
             bool ok = false;
             for (const char* k : known) ok = ok || kv.first == A + k;
             need(ok, "unknown key " + kv.first);
