@@ -362,7 +362,8 @@ if(STRATA_BUILD_DS4_METAL AND EXISTS "${STRATA_ROOT}/src/dsv41/ds4_main.cpp")
     ${DS4}
     ${CMAKE_CURRENT_SOURCE_DIR}/src
   )
-  target_compile_definitions(strata_ds4 PRIVATE STRATA_METAL=1 STRATA_GPU_METAL=1)
+  target_compile_definitions(strata_ds4 PRIVATE STRATA_METAL=1 STRATA_GPU_METAL=1
+    STRATA_METAL_ENGINE_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/engine/msl")
   target_compile_options(strata_ds4 PRIVATE -Wno-unused-parameter -Wno-deprecated-declarations)
   target_link_libraries(strata_ds4 PRIVATE strata_metal_kernels strata_metal_host strata_quant)
   if(NOT STRATA_BUILD_ID AND EXISTS "${STRATA_ROOT}/BUILD_ID")
