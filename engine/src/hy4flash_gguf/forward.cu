@@ -669,6 +669,10 @@ struct ExpertSlices {
     // Cache individual experts in VRAM so different layers can share the capacity.
     Buf tier;
     own::PeerDev peer;
+    std::vector<int8_t> peer_resident;   // key -> 1 if admitted to CUDA1 peer arena
+    std::size_t peer_used_bytes = 0;
+    uint64_t peer_hits = 0;
+    uint64_t peer_evals = 0;
     std::size_t tier_capacity = 0;
     static constexpr int kMaxPools = 4;
     struct TierPool {
@@ -983,6 +987,20 @@ struct ExpertSlices {
         for (int j = 0; j < k; ++j) {
             if (is_hit[j]) { ++hits; continue; }
             ++misses;
+            if (peer.ready()) {
+                const std::size_t pkey = (std::size_t)block_id * n_expert + ids[j];
+                if (peer_resident.size() <= pkey) peer_resident.resize(slot_of.size(), 0);
+                ++peer_evals;
+                if (pkey < peer_resident.size() && peer_resident[pkey]) {
+                    ++peer_hits;
+                } else if (pkey < peer_resident.size()) {
+                    const std::size_t ebytes = q.slot_bytes;
+                    if (peer_used_bytes + ebytes <= peer.exp_bytes) {
+                        peer_resident[pkey] = 1;
+                        peer_used_bytes += ebytes;
+                    }
+                }
+            }
             if (on_cpu & (1u << j)) continue; // no victim, slot or resident-map entry for CPU work
             int slot = -1, outgoing_key = -1;
             if (q.next_free < permanent) slot = q.next_free++;
@@ -5719,6 +5737,13 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         res->tier_bytes = wk.slices.tier_bytes();
         res->tier_hits = wk.slices.hits;
         res->tier_misses = wk.slices.misses;
+        if (wk.slices.peer.ready() && wk.slices.peer_evals > 0) {
+            std::fprintf(stderr, "CUDA1 peer experts: %llu / %llu (arena %.2f / %.2f GiB)\n",
+                         (unsigned long long) wk.slices.peer_hits,
+                         (unsigned long long) wk.slices.peer_evals,
+                         double(wk.slices.peer_used_bytes) / double(1ull << 30),
+                         double(wk.slices.peer.exp_bytes) / double(1ull << 30));
+        }
         res->cpu_experts = wk.slices.cpu_jobs.load();
         res->cpu_result_bytes = wk.slices.cpu_result_bytes.load();
         res->h2d_bytes = wk.slices.h2d_bytes;
