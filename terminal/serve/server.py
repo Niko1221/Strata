@@ -414,6 +414,7 @@ from serve import ready as ready_file  # noqa: E402
 from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
+from serve import grammar as grammar_api  # noqa: E402  (--grammar on)
 from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, format_schema, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
@@ -1021,6 +1022,13 @@ class StrataEngine:
             tl = self.__dict__.setdefault("_tl", threading.local())
             tl.last = value
 
+    @property
+    def grammar(self) -> bool:
+        """--grammar on (serve/grammar.py): this engine holds a request's grammar=<JSON> key - its
+        READY line said `grammar` and it runs no batch slots (it refuses a grammar there: "ERR grammar: continuous batching is
+        not supported").  False for every other engine, which is then sent no key."""
+        return bool(self.__dict__.get("can_grammar")) and not self.batch
+
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0,
                  retry_args: list[str] | None = None, retry_vram_args: list[str] | None = None,
@@ -1057,6 +1065,7 @@ class StrataEngine:
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
+        self.can_grammar = False         # --grammar on (READY ... grammar; serve/grammar.py)
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
@@ -1154,6 +1163,7 @@ class StrataEngine:
                             n = 0
                         if self.dsv41_engine and n > 1:
                             self.dsv41_multi = n
+                self.can_grammar = "grammar" in f[2:]
                 break
         loading.set()
         if self.max_context <= 0:
@@ -1912,7 +1922,8 @@ class StrataEngine:
             if ids:
                 # only these ids are printed; the engine's comma-separated list, renormalised below
                 keys += " allowed=" + ",".join(str(i) for i in ids)
-        return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
+        return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias")) + \
+            grammar_api.engine_key(sampling.get(grammar_api.REQUEST_KEY))
 
     @staticmethod
     def projection_key(sampling: dict) -> str:
@@ -3531,6 +3542,8 @@ class StrataEngine:
                 raise EngineClosing("this instance is draining; retry against the next instance") from None
             raise self._engine_died(proc0) from None
         done = False
+        # --grammar on: the same line without its grammar, for an engine that cannot build it
+        regrammar = grammar_api.strip_key(line) if (sampling or {}).get(grammar_api.REQUEST_KEY) else None
         # #481: how long the engine may stay silent from here.  Until the first line: the request's first prompt
         # chunk at the slowest prompt reading on top of silence_s; a PP line resets it to its own chunk's time.
         silence = float(self.silence_s or 0)
@@ -3622,6 +3635,18 @@ class StrataEngine:
                     self._raise_if_closed_under(self.last.get("finish"), cancel)
                     return
                 elif line.startswith("ERR"):
+                    if regrammar is not None and line.startswith("ERR grammar:"):
+                        # --grammar on: the engine could not build this request's grammar and ended the request before
+                        # reading it (no line before this one): the same request once more without it, as plain upstream sends it
+                        print(f"[strata] the engine refused this request's grammar ({line[4:].strip()}): sent again without one",
+                              flush=True)
+                        retry, regrammar = regrammar, None
+                        try:
+                            proc0.stdin.write(retry)
+                            proc0.stdin.flush()
+                        except (OSError, ValueError, AttributeError):
+                            raise self._engine_died(proc0) from None
+                        continue
                     done = True
                     self._raise_if_fatal_gpu(line)
                     self._swallow_trailing_done(lines_q)  # an engine that ended the request on ERR may still print its DONE
@@ -5739,6 +5764,20 @@ class Service:
     def force_text(self, force):
         """forced_call's opening of the call the reply must make, in this model's spelling."""
         return self._force_text(force) if self._force_text is not None else force
+
+    def grammar_for(self, req: dict, tools, response_format, deferred: bool = False) -> dict:
+        """--grammar on (serve/grammar.py): the request's tool-call or JSON grammar under
+        grammar_api.REQUEST_KEY, for an engine whose READY line says `grammar`; for any other engine nothing is set.  `tools`:
+        the tools the parser takes for this reply; no tool grammar where the parser takes a call the grammar would refuse:
+        another call form than the template's XML one, a name the history called (#4663), any name (deferred tools #4663,
+        "undeclared_tool_calls": "call")."""
+        if not grammar_api.enabled(self.engine):        # (the unset path: nothing is computed, a client's own value is dropped)
+            req.pop(grammar_api.REQUEST_KEY, None)
+            return req
+        return grammar_api.attach(req, self.engine, tools, response_format,
+                                  xml_calls=self.family in (None, "qwen4") and self.parser_cls is OutputParser,
+                                  parser_tools=with_history_tools(tools, req),
+                                  any_name=bool(deferred) or getattr(self, "undeclared_tool_calls", None) == "call")
 
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()
@@ -8051,6 +8090,10 @@ class Service:
                     for ev in opening:
                         yield "event", ev
                     pass_n = 0      # (the passes of this request sent so far)
+                    # --grammar on (serve/grammar.py): the request's grammar, and the think tags the engine reads it by
+                    gspec = (sampling or {}).get(grammar_api.REQUEST_KEY)
+                    gthink = grammar_api.think_ids(self.tok) if gspec else (None, None)
+                    gnoted = False
                     while True:
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
@@ -8075,6 +8118,16 @@ class Service:
                             for tid in ban_ids:
                                 merged_bias[tid] = -100.0
                             pass_sampling = {**(pass_sampling or {}), "logit_bias": merged_bias}
+                        if gspec and (pass_sampling or {}).get(grammar_api.REQUEST_KEY) and not grammar_api.pass_keeps(
+                                gspec, prompt, gthink, parser.state in ("reasoning", "rcall") or bool(getattr(parser, "reasoning_now", False)),
+                                answered):
+                            # --grammar on: the engine would read this pass's prompt wrongly (a thinking block it cannot
+                            # see from the prompt's end, a JSON reply already begun): this pass goes without the grammar
+                            pass_sampling = {k: v for k, v in pass_sampling.items() if k != grammar_api.REQUEST_KEY}
+                            if not gnoted:
+                                gnoted = True
+                                print("[strata] grammar: a pass of this reply goes without it (its prompt ends where the engine "
+                                      "would apply it wrongly)", flush=True)
                         pass_n += 1
                         pass_max = 1 if was_banned_step else (max_new - n)
                         if emb and self.inkling:
@@ -10585,6 +10638,7 @@ def make_handler(svc: Service):
                 predict = nemochonk_kind.predict_ids(svc.tok, req)
                 if predict:
                     req = {**req, "strata_predict": predict}
+            svc.grammar_for(req, tools, req.get("response_format"))   # --grammar on
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
@@ -10842,6 +10896,7 @@ def make_handler(svc: Service):
             svc.load()
             try:
                 svc.validate_loop_request(req)
+                svc.grammar_for(req, tools, responses_api.text_format(req))   # --grammar on
             except ValueError as e:
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
@@ -10973,6 +11028,7 @@ def make_handler(svc: Service):
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
+            svc.grammar_for(req, callable_tools, None, deferred)   # --grammar on
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)

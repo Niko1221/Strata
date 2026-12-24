@@ -979,6 +979,7 @@ void Verifier::diag(std::FILE* f) const {
 
 
 Verifier::~Verifier() {
+    if (row_bias_device_) cudaFree(row_bias_device_);   // resample_row (--grammar on)
 #if defined(STRATA_GPU_METAL)
     strata::metal_engine::window_destroy(metal_);
     metal_ = nullptr;
@@ -10171,6 +10172,46 @@ void Verifier::ensure_full_logits(int T, bool sync) const {
     head_->materialize_logits(head_logits_, T, cs_);
     if (sync) (void) cudaStreamSynchronize(cs_);
     split_logits_materialized_ = true;
+#endif
+}
+
+// --grammar on: row t of the window just run, drawn again under the
+// grammar's mask (the request's logit_bias with every token the grammar refuses at -inf).  The logits are the window's own
+// (a lazy bitplane head or a split head writes them first, as window_logprobs does), and so are the sampling parameters,
+// the penalty row and the draw: Philox(seed, pos0 + t), the counter run() gives row t.  The pick lands in out row t, so the
+// mapped out buffer agrees with the caller's corrected row.
+bool Verifier::resample_row(int t, int64_t pos0, const std::vector<float>& bias, int32_t& token, std::string& err) {
+#if defined(STRATA_GPU_METAL)
+    (void) t; (void) pos0; (void) bias; (void) token;
+    err = "resample_row: the grammar's masked redraw is not on Metal";
+    return false;
+#else
+    if (next_ != nullptr) return next_->resample_row(t, pos0, bias, token, err);   // a layer split: the head is on the last stage
+    const OnDevice on_device(device_);
+    if (head_logits_ == nullptr || t < 0 || t >= last_t_ || n_vocab_ <= 0 || bias.size() != (size_t) n_vocab_) {
+        err = "resample_row: no such row or a bad bias";
+        return false;
+    }
+    // as window_logprobs does: a lazy bit-plane or split head writes the full logits first
+    ensure_head_logits(last_t_, true);
+    ensure_full_logits(last_t_, true);
+    const size_t bytes = bias.size() * sizeof(float);
+    if ((!row_bias_device_ && cudaMalloc((void**) &row_bias_device_, bytes) != cudaSuccess) ||
+        cudaMemcpy(row_bias_device_, bias.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "resample_row: the bias upload failed";
+        return false;
+    }
+    strata::kernels::SamplerParams sp = sampling_;
+    sp.logit_bias = row_bias_device_;
+    // a stream of its own: the row's first draw used pos0 + t, and a number that already fell in a refused token's
+    // interval would skew the second draw
+    sp.counter = ((uint64_t) pos0 + (uint64_t) t) | (1ull << 62);
+    strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_,
+                                   hist_d_ != nullptr ? hist_d_ + (size_t) t * (size_t) hist_len_ : nullptr,
+                                   hist_d_ != nullptr ? hist_len_ : 0, sp, m_out_ + t, cs_);
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "resample_row: the sampling failed"; return false; }
+    token = ((volatile int32_t*) h_out_)[t];
+    return true;
 #endif
 }
 
