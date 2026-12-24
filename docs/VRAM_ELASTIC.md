@@ -150,6 +150,11 @@ and stops at the cache floor. When the reserve is lowered, only expert slots who
 can be refilled. The response reports the shared arena's totals. On other backends, `--vram-elastic` still takes
 precedence over `--kv-grow`.
 
+For native GGUF experts, the first reduction saves the set of resident expert IDs. Setting the reserve to zero
+restores that set if the cache boundaries and slot layout still match. A resident expert may keep its current
+slot even if it occupied a different slot before the reserve. If K/V growth changed the available space, the
+cache uses its usual profile-based refill. This does not pin the restored experts against later eviction.
+
 The Linux HIP runtime probe checks allocation granularity, the open-file limit, mapping, a write and VRAM returned
 to the driver. If it fails, the engine disables elastic VRAM. The probe makes no guarantee about other ROCm drivers
 or hardware.

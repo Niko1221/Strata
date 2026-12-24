@@ -97,6 +97,7 @@
 #include "strata/core/halo_q4.hpp"
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/kv_grow_rules.hpp"
+#include "strata/core/reserve_placement.hpp"
 #include "strata/core/slot_gdn_vmm.hpp"
 #include "strata/core/slot_kv_vmm.hpp"
 #include "strata/core/co_read.hpp"
@@ -15285,6 +15286,7 @@ int main(int argc, char** argv) {
         int64_t grows = 0, trims = 0, fresh = 0, evicted = 0, refilled = 0;
         int64_t released = 0;             // whole chunks handed back to the driver by VRAM
         int64_t reserve_mib = 0;          // explicit VRAM command only, not the startup cache sizing hint
+        strata::core::ReservePlacement placement;
     } kvg;
 #if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
     // Allow a separate HIP client to start and touch its allocation, plus the first long prompt's
@@ -15743,7 +15745,7 @@ int main(int argc, char** argv) {
         return kvg_try_ensure(cells, quiesce) == KvGrowResult::ready;
     };
     // Refill only slots with all of their chunks mapped. Use detached chunks before new VRAM.
-    auto kvg_give_back = [&](int64_t fresh, int64_t& got) -> bool {
+    auto kvg_give_back = [&](int64_t fresh, int64_t& got, bool release_reserve = false) -> bool {
         strata::core::VmmRange& r = *xcache.vmm_range();
         const uint64_t G = strata::core::vmm_granularity();
         const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
@@ -15774,6 +15776,47 @@ int main(int argc, char** argv) {
         }
         // the refills on one stream and one sync (a blocking copy each was a driver round trip per expert)
         const auto& lay = strata::kernels::cpu::expert_layout();
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+        if (release_reserve && mapped_ok &&
+            kvg.placement.matches(host_res.size(), kvg.lo, kvg.top, xcache.slots())) {
+            // Reserve commands quiesce the adaptive tier before changing the map.
+            // Source changed slots from the stable GGUF, never from another slot.
+            auto copy = [&](size_t id, int32_t slot) {
+                const int32_t l = (int32_t)(id / g.n_expert), e = (int32_t)(id % g.n_expert);
+#if defined(STRATA_HAVE_Q4S)
+                const uint64_t bytes = lay.blob_bytes(l, e);
+#else
+                const uint64_t bytes = lay.blob_bytes(l);
+#endif
+                const uint64_t room = xcache.slot_offset(slot + 1) - xcache.slot_offset(slot);
+                if (!bytes || bytes > room) return false;
+                const auto* data = srcp->blob_stable(l, e);
+                if (!data) return false;
+                nib::guard_raw(l, "HIP reserve restore");
+                return cudaMemcpyAsync(xcache.device_slot(slot), data, (size_t)bytes,
+                                       cudaMemcpyHostToDevice, nullptr) == cudaSuccess;
+            };
+            const auto* target = &kvg.placement;
+            auto by_id = kvg.placement;
+            const auto bytes = [&](size_t id) {
+                const int32_t l = (int32_t)(id / g.n_expert);
+#if defined(STRATA_HAVE_Q4S)
+                return lay.blob_bytes(l, (int32_t)(id % g.n_expert));
+#else
+                return lay.blob_bytes(l);
+#endif
+            };
+            const auto room = [&](int32_t s) { return xcache.slot_offset(s + 1) - xcache.slot_offset(s); };
+            if (by_id.reuse_live(host_res, bytes, room)) target = &by_id;
+            if (!target->restore(host_res, strata::core::kNotResident, copy,
+                                       [] { return cudaDeviceSynchronize() == cudaSuccess; },
+                                       [&] { return res_put(d_res) == cudaSuccess; })) return false;
+            kvg.refilled += kvg.lo - lo0;
+            return true;
+        }
+#else
+        (void)release_reserve;
+#endif
         std::vector<std::pair<size_t, int32_t>> filled;   // (residency index, slot), resident once the copies landed
         size_t pi = 0;
         for (int64_t s = lo0; s < kvg.lo; ++s) {
@@ -22429,6 +22472,13 @@ int main(int argc, char** argv) {
                         e = "VRAM: reserve would cross the expert cache floor";
                         return false;
                     }
+                    if (native_pack && reserve > 0 && !kvg.placement.valid
+#if defined(STRATA_HAVE_Q4S)
+                        && !strata::kernels::cpu::expert_layout().sk
+#endif
+                    ) {
+                        (void)kvg.placement.save(host_res, kvg.lo, kvg.top, xcache.slots());
+                    }
                     if (!kvg_take(need, [] {}, gave, moved, true)) {
                         e = "VRAM: the expert cache could not give up its slots";
                         return false;
@@ -22446,7 +22496,7 @@ int main(int argc, char** argv) {
                 } else if (kvg.released > 0) {
                     const int64_t n = std::min<int64_t>(kvg.released, ((int64_t) free_b - want_free) / G);
                     int64_t got = 0;
-                    const bool refilled = n == 0 || kvg_give_back(n, got);
+                    const bool refilled = n == 0 || kvg_give_back(n, got, reserve == 0);
                     kvg.released -= got;
                     kvg_settle_released();
                     if (!refilled) { e = "VRAM: refilling the expert cache failed"; return false; }
@@ -22457,6 +22507,7 @@ int main(int argc, char** argv) {
                 }
                 policy.paused = reserve > 0;
                 kvg.reserve_mib = reserve;
+                if (reserve == 0) kvg.placement = {};
                 hip_vram_report(false, free_b);
                 return true;
             }
