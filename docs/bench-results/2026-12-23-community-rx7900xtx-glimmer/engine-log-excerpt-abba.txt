@@ -1,0 +1,29 @@
+ABBA follow-up (2026-12-24) — engine start excerpts from sessions A1 and C1.
+Source logs: abba_11277_runs/server_A1.stdout.log and server_C1.stdout.log.
+Note: these server stdout logs contain no `chunk=` / `GLIMMER_*` lines; chunk=512 and
+the picked package are recorded in abba_11277_runs/sessions.json, and the C-session
+server env in ABBA_11064_11277_RESULT.md. Those source values are quoted after the logs.
+
+--- server_A1.stdout.log (variant A: 0.1.93-windows-x86_64-hip-local, PR #11064) ---
+[strata] sampling defaults from the config: temperature=1.0, top_p=0.95, top_k=64
+loading the model (the first start takes a minute or two) ...
+[strata] starting the engine: reading the model's weights ...
+[strata] Monitor: watching GPU 0 (main) (as nvidia-smi numbers them)
+ready: http://127.0.0.1:8080/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 65536 tokens, images on)
+       open http://127.0.0.1:8080/ in a browser to chat; close this window to stop the model
+
+--- server_C1.stdout.log (variant C: 0.1.93-windows-x86_64-hip-local-11277, #11064 + #11277, without #11276) ---
+[strata] sampling defaults from the config: temperature=1.0, top_p=0.95, top_k=64
+loading the model (the first start takes a minute or two) ...
+[strata] starting the engine: reading the model's weights ...
+[strata] Monitor: watching GPU 0 (main) (as nvidia-smi numbers them)
+ready: http://127.0.0.1:8080/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 65536 tokens, images on)
+       open http://127.0.0.1:8080/ in a browser to chat; close this window to stop the model
+
+--- sessions.json (picked package / chunk, A1 and C1) ---
+A1: "picked": "0.1.93-windows-x86_64-hip-local", "chunk": 512
+C1: "picked": "0.1.93-windows-x86_64-hip-local-11277", "chunk": 512
+
+--- ABBA_11064_11277_RESULT.md (C-session server env) ---
+C server env: GLIMMER_ATTN_WMMA_SPLIT=2, GLIMMER_KV_SPLIT=1
+--prefill-chunk was not set; the scheduler chose chunk=512 in A/C.

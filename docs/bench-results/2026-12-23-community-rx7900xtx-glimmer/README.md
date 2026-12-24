@@ -99,3 +99,24 @@ Pooled draft acceptance (64–1024): 36.16%. TTFT not measured; gross values are
 - `q8_0/q8_0` fit at 64K context with no OOM/chunk reset. Post-restart control probe (64 tokens, `temperature=0`, `reasoning_effort=xhigh`): prompt 177, `reused=0`, prefill 466.5 tok/s, TTFT 0.38 s, decode 106.0 tok/s, draft 52/158, `finish=length`.
 - Related upstream discussion: chunk-cap issue #11034, DFlash2 stochastic/verify_split #11068, verify-width/draft-k #10977, WMMA/chunk 8192 PR #11010 (not applied), VRAM repack PR #11065 (not applied). Follow-ups: re-run standard sizes under final chunk 4096; add a KV-accuracy check.
 - Full per-run numbers: [`results.json`](results.json). Engine start lines: [`engine-log-excerpt.txt`](engine-log-excerpt.txt).
+
+## Follow-up: ABBA validation of #11064, #11276 and #11277 (2026-12-24)
+
+Interleaved ABBA comparison (order A, C, C, A; 3 runs per case per session, medians of 6 runs per variant) on the same hardware as above: RX 7900 XTX 24 GB, Ryzen 7 7800X3D, 32 GB RAM, Windows 11, HIP/ROCm 7.2, engine 0.1.93-windows-x86_64-hip.
+
+Model and settings: `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`, DFlash2 `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf`, ctx 65536, `--kv q8_0 --kv-swa q8_0 --fast-exp2`, `temperature=0`, `reasoning_effort=xhigh`. `--prefill-chunk` was not set; the scheduler chose chunk=512 in A and C.
+
+| Variant | Prefill 3K (tok/s) | Decode 64 | Decode 256 | Decode 512 | Decode 1024 |
+|---|---:|---:|---:|---:|---:|
+| A: local #11064 (chunk=512) | 920.15 | 115.15 | 80.70 | 69.75 | 76.80 |
+| B: combined #11064+#11276+#11277 | 867.75 | 124.55 | 80.30 | 71.40 | 78.80 |
+| C: clean #11064+#11277 (without #11276) | 930.75 | 121.90 | 79.15 | 72.15 | 79.65 |
+
+Delta vs A:
+
+- B (combined): prefill −8.73%, decode 512 +2.88%, decode 1024 +3.01%.
+- C (clean #11064+#11277): prefill +1.15% (noise, parity), decode 512 +3.44%, decode 1024 +3.71% (both C sessions above both A sessions).
+
+Conclusion: for this configuration the best build is C — #11064 + #11277 without #11276: it preserves prefill (~931 tok/s) and gives a stable +3.4–3.7% on decode 512/1024. #11276 combined with chunk=512 regressed prefill by −8.73% on Windows/RDNA3 and is not recommended as-is.
+
+Full A/C comparison data: [`abba_11064_11277_results.json`](abba_11064_11277_results.json) (B medians from the separate combined ABBA run). Engine start excerpts for sessions A1/C1: [`engine-log-excerpt-abba.txt`](engine-log-excerpt-abba.txt).
