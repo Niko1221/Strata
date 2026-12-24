@@ -233,18 +233,17 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     int32_t draft[DflyDrafter::kMaxK];
     float conf[DflyDrafter::kMaxK];
     long round_index = 0;
-    // Adaptive backoff on tight/offload GPUs: throttle draft width if acceptance rate drops too low.
+    // Adaptive backoff on tight/offload GPUs: default K=3 (4-row pass) when experts live in RAM
+    // vs full K=k_max (5..7) when experts fit in VRAM, and throttle down if acceptance drops.
     double ema_accept = 1.0;
-    int backoff_cap = req.k_max;
+    int backoff_cap = offload_verify ? std::min(req.k_max, 3) : req.k_max;
     for (;;) {
         if (req.should_stop && req.should_stop()) { st.decode_ms = ms_since(t_dec); return DflyFinish::cancel; }
         if (cache.len != a || (int) history.size() != a + 1 || ctx.source_pos != a - 1)
             return fail("dfly: internal state out of step at " + std::to_string(a));
         const auto t_round = std::chrono::steady_clock::now();
         const int remaining = req.max_new - (int) produced.size();
-        const int eff_max = (offload_verify && req.window == DflyWindow::fixed && round_index >= 8)
-                                ? std::min(req.k_max, backoff_cap)
-                                : req.k_max;
+        const int eff_max = offload_verify ? std::min(req.k_max, backoff_cap) : req.k_max;
         int cap = std::min(eff_max, remaining - 1);
         // One indexer plan for the whole window; otherwise shorten it (a = 2047 drafts nothing).
         while (cap > 0 && indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, a, 1).engaged !=

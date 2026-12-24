@@ -51,7 +51,7 @@ constexpr int kBlock = 256;
 
 constexpr int kAttnTile = 64;      ///< keys the scalar attention kernels score at once
 constexpr int kAttnMinChunk = 16;  ///< and the fewest it is worth giving one
-constexpr int kMaxSplit = 64;      ///< chunks the K/V range may be cut into; `mla_merge_k` sizes by it
+constexpr int kMaxSplit = 256;     ///< chunks the K/V range may be cut into; `mla_merge_k` sizes by it
 
 /// Read latent rows from either FP16 or FP32 storage.
 template <class T>
@@ -510,10 +510,13 @@ void mla_absorb(const float* q, const void* wk_b, int wk_b_type, int qk_head, in
     // are contiguous, so a supported multi-column product reuses that head's
     // weights while preserving the [kv_lora, n_tok, n_head] output layout.
     if (per_query != nullptr) {
-        if (per_query->head_of == nullptr || !own::mmvq_grouped_supported(wk_b_type, 1))
+        if (per_query->head_of == nullptr || (wk_b_type != 30 && !own::mmvq_grouped_supported(wk_b_type, 1)))
             throw std::invalid_argument("mla_absorb: per-query mode needs head_of and a grouped wk_b type");
-        per_query_heads_product(wk_b_type, wk_b, head_stride, q8, q8_col, out, nope, kv_lora,
-                                 n_head, n_tok, per_query->head_of, stream);
+        if (wk_b_type == 30)
+            own::bf16_gemv_grouped(gathered, wk_b, head_stride, out, nope, kv_lora, n_head, n_tok, stream);
+        else
+            per_query_heads_product(wk_b_type, wk_b, head_stride, q8, q8_col, out, nope, kv_lora,
+                                    n_head, n_tok, per_query->head_of, stream);
         const auto e = cudaGetLastError();
         if (e != cudaSuccess) throw std::runtime_error(std::string("mla_absorb: ") + cudaGetErrorString(e));
         return;
@@ -538,10 +541,7 @@ void mla_absorb(const float* q, const void* wk_b, int wk_b_type, int qk_head, in
         verify_heads_product(wk_b_type,wk_b,head_stride,q8,q8_col,out,nope,kv_lora,n_head,n_tok,ids,
                              stream,"k_b");
     } else if (wk_b_type == 30) {
-        for (int h = 0; h < n_head; ++h)
-            own::bf16_gemv_cols(gathered + (std::size_t) h * nope * n_tok,
-                reinterpret_cast<const uint16_t*>(static_cast<const char*>(wk_b) + h * head_stride),
-                out + (std::size_t) h * kv_lora * n_tok, nope, kv_lora, n_tok, stream);
+        own::bf16_gemv_grouped(gathered, wk_b, head_stride, out, nope, kv_lora, n_head, n_tok, stream);
     } else if (own::mmvq_grouped_supported(wk_b_type, n_tok)) {
         own::mmvq_grouped(wk_b_type, wk_b, head_stride, q8, n_tok * q8_col, out, nope, kv_lora,
                                      n_head, stream);
@@ -609,7 +609,7 @@ __global__ __launch_bounds__(kBlock) void mla_scores_k(const float* __restrict__
         float v = threadIdx.x < kBlock / 32 ? warp_max_s[threadIdx.x] : -INFINITY;
         v = warp_max_f(v);
         if (threadIdx.x == 0) {
-            // ggml folds the sink into the max BEFORE exponentiating.
+            // Fold the sink into the max BEFORE exponentiating.
             if (sinks != nullptr) v = fmaxf(v, sinks[h]);
             s_max = v;
         }
@@ -1147,7 +1147,7 @@ __global__ __launch_bounds__(kBlock) void mla_merge_k(const float* part_,
         float m = -INFINITY;
         for (int s = lane; s < n_split; s += 32) m = fmaxf(m, md[(long long) s * 2]);
         m = warp_max_f(m);
-        // ggml folds the sink into the max BEFORE exponentiating.
+        // Fold the sink into the max BEFORE exponentiating.
         if (sinks != nullptr) m = fmaxf(m, sinks[h]);
         float den = 0.f;
         for (int s = lane; s < n_split; s += 32) {
@@ -1322,8 +1322,11 @@ int mla_mma_splits(int n_head, int n_tok, int n_kv_reserved, int sel_cap = 0) {
     if (override_to >= 1) return override_to < kMaxSplit ? override_to : kMaxSplit;
     // The planner of Strata's kernel (wave-aware, sized from the reserved length).  One assumption for sizing and for launching, whatever the cache format and plane
     // count of the call: the split count only has to be the same in mla_attention_scratch_bytes and in the launch (it is passed to the kernel explicitly).
-    return std::max(1, strata::kernels::mla_latent_suggest_splits(n_head, n_tok, sel_cap > 0 ? sel_cap : n_kv_reserved, strata::kernels::MlaCacheType::kF16,
-                                                                  strata::kernels::MlaPrecision::kTcFast, false));
+    return std::min(kMaxSplit,
+                    std::max(1, strata::kernels::mla_latent_suggest_splits(
+                        n_head, n_tok, sel_cap > 0 ? sel_cap : n_kv_reserved,
+                        strata::kernels::MlaCacheType::kF16,
+                        strata::kernels::MlaPrecision::kTcFast, false)));
 }
 
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
@@ -1449,8 +1452,8 @@ std::size_t mla_attention_scratch_bytes(int kv_lora, int v_head, int n_head, int
 
 bool mla_per_query_supported(int kv_lora, int n_rot, int n_head, bool kv_fp16, int wk_b_type, int wv_b_type) {
     return attn_fused_on() && mla_mma_usable(kv_lora, n_rot, n_head, kv_fp16) &&
-           own::mmvq_grouped_supported(wk_b_type, 1) &&
-           own::mmvq_grouped_supported(wv_b_type, 1);
+           (wk_b_type == 30 || own::mmvq_grouped_supported(wk_b_type, 1)) &&
+           (wv_b_type == 30 || own::mmvq_grouped_supported(wv_b_type, 1));
 }
 
 namespace {
@@ -1507,7 +1510,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     // Per-query: every query takes the chunk count and the precision of a ONE-token call, which is what
     // makes each of them that call's answer. Only the tensor-core kernel has the per-query form.
     if (pq != nullptr && (!mma || pq->n_kv == nullptr || pq->head_of == nullptr ||
-                          !own::mmvq_grouped_supported(wv_b_type, 1)))
+                          (wv_b_type != 30 && !own::mmvq_grouped_supported(wv_b_type, 1))))
         throw std::invalid_argument("mla_attention: the per-query mode needs the tensor-core kernel, both "
                                     "device arrays and a grouped wv_b type (mla_per_query_supported)");
     const int q_tok = pq != nullptr ? 1 : n_tok;
@@ -1562,12 +1565,16 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     p += ((std::size_t) n_head * n_tok * own::act_size(kv_lora, 1) + 15) & ~(std::size_t) 15;
     void* vsc = static_cast<void*>(p);   // the batched per-head wv_b product's, sized in the bytes function
 
+    // When a device KV count is supplied (e.g. inside a captured CUDA graph), `n_kv` is only the
+    // capture-time length, whereas the live length grows up to `kv_stride` on replay. Pass `kv_stride`
+    // as the upper-bound capacity so `min(*d_n_kv, n_kv_max)` never clips newly generated tokens!
+    const int n_kv_cap = (d_n_kv != nullptr || d_n_kv_q != nullptr) ? kv_stride : n_kv;
     if (split_path) {
         // The selection arrives as absolute positions. Expand it to one bit a cache slot ONCE here, so the
         // inner loop's test is the register-cheap thing it already does for causality instead of a search
         // through n_sel ids a key. `sel_mask == nullptr` means this block is dense and nothing is launched.
         if (sel_list != nullptr) {
-            sel_slots(sel, n_sel, n_tok, kv_pos, n_kv, sel_list, stream, d_n_kv, d_n_kv_q);
+            sel_slots(sel, n_sel, n_tok, kv_pos, n_kv_cap, sel_list, stream, d_n_kv, d_n_kv_q);
             // Cross-check gathered slots against the bitmask for the same sparse selection.
             static const bool diag = [] {
                 const char* v = std::getenv("STRATA_HY4_FLASH_SEL_DIAG");
@@ -1607,7 +1614,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
             }
         }
         if (sel_mask != nullptr) {
-            sel_scatter(sel, n_sel, n_tok, kv_pos, n_kv, sel_mask, mask_words, stream, d_n_kv, d_n_kv_q);
+            sel_scatter(sel, n_sel, n_tok, kv_pos, n_kv_cap, sel_mask, mask_words, stream, d_n_kv, d_n_kv_q);
             // Count the last query's selected slots when selection diagnostics are enabled.
             static const bool diag = [] {
                 const char* v = std::getenv("STRATA_HY4_FLASH_SEL_DIAG");
@@ -1642,7 +1649,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
             const auto go = [&](auto tag) {
                 constexpr int kG = decltype(tag)::value;
                 mla_attend_group_k<KvT, kTile, kG><<<grid, kBlock, shm, static_cast<cudaStream_t>(stream)>>>(
-                    q_absorbed, q_pe, kv_cmpr, k_pe, kv_lora, n_rot, n_head, n_tok, n_kv, n_split, d_n_kv,
+                    q_absorbed, q_pe, kv_cmpr, k_pe, kv_lora, n_rot, n_head, n_tok, n_kv_cap, n_split, d_n_kv,
                     q_pos, kv_pos, causal_window, kq_scale, part, pmd);
             };
             if (n_group == 2) go(std::integral_constant<int, 2>{});
@@ -1652,7 +1659,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
         const std::size_t shm = ((std::size_t) kv_lora + n_rot + kTile) * sizeof(float);
         mla_attend_split_k<KvT, kTile><<<(unsigned) (n_head * n_tok * n_split), kBlock, shm,
                                     static_cast<cudaStream_t>(stream)>>>(
-            q_absorbed, q_pe, kv_cmpr, k_pe, kv_lora, n_rot, n_head, n_tok, n_kv, n_split, d_n_kv, q_pos,
+            q_absorbed, q_pe, kv_cmpr, k_pe, kv_lora, n_rot, n_head, n_tok, n_kv_cap, n_split, d_n_kv, q_pos,
             kv_pos, causal_window, kq_scale, part, pmd);
         }
         launch_pdl(mla_merge_k, (unsigned) (n_head * n_tok), kBlock, 0, static_cast<cudaStream_t>(stream),
@@ -1694,7 +1701,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
         const std::size_t shm = ((std::size_t) kv_lora + n_rot + kTile) * sizeof(float);
         mla_attend_k<KvT, kTile><<<(unsigned) (n_head * n_tok), kBlock, shm,
                               static_cast<cudaStream_t>(stream)>>>(
-            q_absorbed, q_pe, kv_cmpr, k_pe, sinks, kv_lora, n_rot, n_head, n_tok, n_kv, d_n_kv, q_pos,
+            q_absorbed, q_pe, kv_cmpr, k_pe, sinks, kv_lora, n_rot, n_head, n_tok, n_kv_cap, d_n_kv, q_pos,
             kv_pos, causal_window, kq_scale, latent);
         // Run the split reference path when checking the fused attention output.
         if (attn_fused_check()) {
@@ -1703,11 +1710,11 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
             cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
             cudaMemcpy(a.data(), latent, n * sizeof(float), cudaMemcpyDeviceToHost);
             mla_scores_k<KvT><<<(unsigned) (n_head * n_tok), kBlock, 0, static_cast<cudaStream_t>(stream)>>>(
-                q_absorbed, q_pe, kv_cmpr, k_pe, sinks, kv_lora, n_rot, n_head, n_tok, n_kv, kv_stride,
+                q_absorbed, q_pe, kv_cmpr, k_pe, sinks, kv_lora, n_rot, n_head, n_tok, n_kv_cap, kv_stride,
                 d_n_kv, q_pos, kv_pos, causal_window, kq_scale, prob);
             mla_weighted_v_k<KvT><<<grid_for((long long) kv_lora * n_tok * n_head), kBlock, 0,
                                static_cast<cudaStream_t>(stream)>>>(prob, kv_cmpr, kv_lora, n_head, n_tok,
-                                                                    n_kv, kv_stride, d_n_kv, latent);
+                                                                    n_kv_cap, kv_stride, d_n_kv, latent);
             cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
             cudaMemcpy(b.data(), latent, n * sizeof(float), cudaMemcpyDeviceToHost);
             double worst = 0.0, mag = 1e-9;
@@ -1722,11 +1729,11 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
         }
     } else {
         mla_scores_k<KvT><<<(unsigned) (n_head * n_tok), kBlock, 0, static_cast<cudaStream_t>(stream)>>>(
-            q_absorbed, q_pe, kv_cmpr, k_pe, sinks, kv_lora, n_rot, n_head, n_tok, n_kv, kv_stride, d_n_kv,
+            q_absorbed, q_pe, kv_cmpr, k_pe, sinks, kv_lora, n_rot, n_head, n_tok, n_kv_cap, kv_stride, d_n_kv,
             q_pos, kv_pos, causal_window, kq_scale, prob);
         mla_weighted_v_k<KvT><<<grid_for((long long) kv_lora * n_tok * n_head), kBlock, 0,
                            static_cast<cudaStream_t>(stream)>>>(prob, kv_cmpr, kv_lora, n_head, n_tok,
-                                                                n_kv, kv_stride, d_n_kv, latent);
+                                                                n_kv_cap, kv_stride, d_n_kv, latent);
     }
 
     // Apply the head-specific value projection to the compressed latent.
@@ -1750,17 +1757,17 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     if (wv_batched) {
         // nothing more
     } else if (pq != nullptr) {
-        per_query_heads_product(wv_b_type, wv_b, head_stride, q8, q8_col, head_out, kv_lora, v_head,
-                                 n_head, n_tok, pq->head_of, stream);
+        if (wv_b_type == 30)
+            own::bf16_gemv_grouped(latent, wv_b, head_stride, head_out, kv_lora, v_head, n_head, n_tok, stream);
+        else
+            per_query_heads_product(wv_b_type, wv_b, head_stride, q8, q8_col, head_out, kv_lora, v_head,
+                                    n_head, n_tok, pq->head_of, stream);
     } else if (verify_heads(wv_b_type,n_tok)) {
         auto* ids=static_cast<int32_t*>(vsc);
         verify_heads_product(wv_b_type,wv_b,head_stride,q8,q8_col,head_out,kv_lora,v_head,n_head,n_tok,ids,
                              stream,"v_b");
     } else if (wv_b_type == 30) {
-        for (int h = 0; h < n_head; ++h)
-            own::bf16_gemv_cols(latent + (std::size_t) h * kv_lora * n_tok,
-                reinterpret_cast<const uint16_t*>(static_cast<const char*>(wv_b) + h * head_stride),
-                head_out + (std::size_t) h * v_head * n_tok, kv_lora, v_head, n_tok, stream);
+        own::bf16_gemv_grouped(latent, wv_b, head_stride, head_out, kv_lora, v_head, n_head, n_tok, stream);
     } else if (own::mmvq_grouped_supported(wv_b_type, n_tok)) {
         own::mmvq_grouped(wv_b_type, wv_b, head_stride, q8, n_tok * q8_col, head_out, kv_lora,
                                      v_head, n_head, stream);
@@ -1954,11 +1961,13 @@ void dense_ffn(const float* x, const void* w_gate, int w_gate_type, const void* 
             own::quantize_act(gate, q8, n_ff, n_tok, stream);
             mat_apply(mat_staged(x_in.mc,gate,q8,n_ff,n_tok,stream),w_down_type,w_down,out,n_ff,n_embd,n_tok,stream,kSiteFFNDown);
         }
-    } else if (mat_gemm_path(x_in.mc, n_tok, kSiteFFNDown)) {
-        // GEMM consumes FP32 SwiGLU output. The fused quantizer supplies only Q8_1.
+    } else if (w_down_type == 30 || w_down_type == 0 || mat_gemm_path(x_in.mc, n_tok, kSiteFFNDown)) {
+        // BF16/F32 down projections and GEMM consume FP32 SwiGLU output. The fused quantizer writes only Q8_1.
         launch_pdl(swiglu_plain_k, grid_for((long long) n_ff * n_tok), kBlock, 0,
                    static_cast<cudaStream_t>(stream), gate, up, (long long) n_ff * n_tok);
-        const MatIn h = mat_stage(x_in.mc, gate, q8, n_ff, n_tok, stream, kSiteFFNDown);
+        const MatIn h = (w_down_type == 30 || w_down_type == 0)
+                            ? mat_staged(x_in.mc, gate, q8, n_ff, n_tok, stream, kSiteFFNDown)
+                            : mat_stage(x_in.mc, gate, q8, n_ff, n_tok, stream, kSiteFFNDown);
         mat_apply(h, w_down_type, w_down, out, n_ff, n_embd, n_tok, stream, kSiteFFNDown);
     } else {
         own::swiglu_quantize_act(gate, up, q8, n_ff, n_tok, stream);
@@ -2653,7 +2662,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     }
     // The exact window's buffers, taken last so nothing above moves (see latent_moe_scratch_bytes).
     const bool window = w.exact_window && w.context_n_tok == 1 && resident && !asynchronous && n_tok > 1 &&
-                        trace == nullptr && n_tok <= 4 && (std::size_t) k * n_tok <= 1024;
+                        trace == nullptr && n_tok <= 8 && (std::size_t) k * n_tok <= 1024;
     // The wide form: the same single-launch-per-stage shape as the window, but every (token, pick) group
     // keeps its own token's input and its own expert - no sorting, no sharing, the per-token kernels' grid.y
     // widened. Mutually exclusive with the window (the caller picks one).
@@ -2694,11 +2703,13 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
             mat_apply(cur_im, w.gate_shexp_type, w.gate_shexp, sh_gate, n_embd, expert_ff, n_tok, st, kSiteShexpGU);
             mat_apply(cur_im, w.up_shexp_type, w.up_shexp, sh_up, n_embd, expert_ff, n_tok, st, kSiteShexpGU);
         }
-        // Produce FP32 SwiGLU output for GEMM and Q8_1 output for matvec.
-        if (mat_gemm_path(cur_im.mc, n_tok, kSiteShexpDn)) {
+        // Produce FP32 SwiGLU output for BF16/F32 down projections and GEMM; Q8_1 for quantized matvec.
+        if (w.down_shexp_type == 30 || w.down_shexp_type == 0 || mat_gemm_path(cur_im.mc, n_tok, kSiteShexpDn)) {
             launch_pdl(swiglu_plain_k, grid_for((long long) expert_ff * n_tok), kBlock, 0,
                        static_cast<cudaStream_t>(st), sh_gate, sh_up, (long long) expert_ff * n_tok);
-            const MatIn h = mat_stage(cur_im.mc, sh_gate, branch_q8, expert_ff, n_tok, st, kSiteShexpDn);
+            const MatIn h = (w.down_shexp_type == 30 || w.down_shexp_type == 0)
+                                ? mat_staged(cur_im.mc, sh_gate, branch_q8, expert_ff, n_tok, st, kSiteShexpDn)
+                                : mat_stage(cur_im.mc, sh_gate, branch_q8, expert_ff, n_tok, st, kSiteShexpDn);
             mat_apply(h, w.down_shexp_type, w.down_shexp, shexp, expert_ff, n_embd, n_tok, st, kSiteShexpDn);
         } else {
             own::swiglu_quantize_act(sh_gate, sh_up, branch_q8, expert_ff, n_tok, st);

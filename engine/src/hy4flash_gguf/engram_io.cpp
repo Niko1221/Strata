@@ -318,10 +318,8 @@ EngramIo engram_io_mode() {
             if (std::strcmp(v, "mmap") == 0) return EngramIo::Mmap;
             if (std::strcmp(v, "async") == 0 || std::strcmp(v, "ssd") == 0) return EngramIo::AsyncSsd;
         }
-        // Keep Shard 2 on SSD by default; auto-promote to RAM (Mmap) only when surplus RAM >= 192 GiB.
-        const uint64_t avail = host_available_memory();
-        constexpr uint64_t kPromoteThreshold = 192ULL << 30;
-        if (avail >= kPromoteThreshold) return EngramIo::Mmap;
+        // Always prefer overlapped AsyncSsd by default: uses OS page cache when RAM is plentiful
+        // and overlaps cold SSD preads across layers 1->11->21->31 without stalling decode.
         return EngramIo::AsyncSsd;
     }();
     return mode;

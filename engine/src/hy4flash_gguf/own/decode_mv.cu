@@ -44,7 +44,7 @@ __device__ __forceinline__ unsigned ksigns8(unsigned v) {
 
 __device__ __forceinline__ int sgn4(unsigned g, unsigned b) {
     const unsigned lo = (((b & 15u) * 0x10204080u) & 0x80808080u) >> 7;
-    return static_cast<int>((g ^ (lo * 255u)) + lo);
+    return static_cast<int>(__vadd4(g ^ (lo * 255u), lo));
 }
 
 __device__ __forceinline__ int q3k_scale(const unsigned char* sc, int is) {
@@ -336,43 +336,46 @@ __device__ __forceinline__ void row_q3_k(const char* const (&wr)[S], int nsb, co
     for (int sb0 = 0; sb0 < nsb; sb0 += 4) {
         const int sb = sb0 + sbl;
         if (sb < nsb) {
-            int qv[S][8], s0[S], s1[S];
-            float d[S];
-#pragma unroll
-            for (int s = 0; s < S; ++s) {
-                const char* p = wr[s] + 110 * sb;
-                d[s] = h2f(ld_u16(p + 108));
-                const unsigned char* scl = reinterpret_cast<const unsigned char*>(p + 96);
-                s0[s] = q3k_scale(scl, 8 * n + 2 * qj);
-                s1[s] = q3k_scale(scl, 8 * n + 2 * qj + 1);
-                const char* qs = p + 32 + 32 * n;
-#pragma unroll
-                for (int t = 0; t < 8; ++t) {
-                    const unsigned ql = (ld_u32_h(qs + 4 * t) >> (2 * qj)) & 0x03030303u;
-                    const unsigned neg = ((~ld_u32_h(p + 4 * t)) >> (4 * n + qj)) & 0x01010101u;
-                    qv[s][t] = static_cast<int>(ql | (neg * 0xFCu));
-                }
-            }
+            const size_t blk = 8 * (size_t) sb + ib;
+            float da_c[NC];
+            int4 qa_c[NC], qb_c[NC];
 #pragma unroll
             for (int j = 0; j < NC; ++j) {
                 if (j < nc) {
                     const char* xc = xb + j * cs;
-                    const size_t blk = 8 * (size_t) sb + ib;
-                    const float da = ld_f32(xc + K + 4 * blk);
-                    const int4 qa = ld_i32x4(xc + 32 * blk);
-                    const int4 qb = ld_i32x4(xc + 32 * blk + 16);
+                    da_c[j] = ld_f32(xc + K + 4 * blk);
+                    qa_c[j] = ld_i32x4(xc + 32 * blk);
+                    qb_c[j] = ld_i32x4(xc + 32 * blk + 16);
+                }
+            }
 #pragma unroll
-                    for (int s = 0; s < S; ++s) {
-                        int i0 = dp4a_s8(qv[s][0], qa.x, 0);
-                        i0 = dp4a_s8(qv[s][1], qa.y, i0);
-                        i0 = dp4a_s8(qv[s][2], qa.z, i0);
-                        i0 = dp4a_s8(qv[s][3], qa.w, i0);
-                        int i1 = dp4a_s8(qv[s][4], qb.x, 0);
-                        i1 = dp4a_s8(qv[s][5], qb.y, i1);
-                        i1 = dp4a_s8(qv[s][6], qb.z, i1);
-                        i1 = dp4a_s8(qv[s][7], qb.w, i1);
-                        const int isum = s0[s] * i0 + s1[s] * i1;
-                        acc[s][j] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(d[s], da), acc[s][j]);
+            for (int s = 0; s < S; ++s) {
+                const char* p = wr[s] + 110 * sb;
+                const float d = h2f(ld_u16(p + 108));
+                const unsigned char* scl = reinterpret_cast<const unsigned char*>(p + 96);
+                const int s0 = q3k_scale(scl, 8 * n + 2 * qj);
+                const int s1 = q3k_scale(scl, 8 * n + 2 * qj + 1);
+                const char* qs = p + 32 + 32 * n;
+                int qv[8];
+#pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    const unsigned ql = (ld_u32_h(qs + 4 * t) >> (2 * qj)) & 0x03030303u;
+                    const unsigned neg = ((~ld_u32_h(p + 4 * t)) >> (4 * n + qj)) & 0x01010101u;
+                    qv[t] = static_cast<int>(ql | (neg * 0xFCu));
+                }
+#pragma unroll
+                for (int j = 0; j < NC; ++j) {
+                    if (j < nc) {
+                        int i0 = dp4a_s8(qv[0], qa_c[j].x, 0);
+                        i0 = dp4a_s8(qv[1], qa_c[j].y, i0);
+                        i0 = dp4a_s8(qv[2], qa_c[j].z, i0);
+                        i0 = dp4a_s8(qv[3], qa_c[j].w, i0);
+                        int i1 = dp4a_s8(qv[4], qb_c[j].x, 0);
+                        i1 = dp4a_s8(qv[5], qb_c[j].y, i1);
+                        i1 = dp4a_s8(qv[6], qb_c[j].z, i1);
+                        i1 = dp4a_s8(qv[7], qb_c[j].w, i1);
+                        const int isum = s0 * i0 + s1 * i1;
+                        acc[s][j] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(d, da_c[j]), acc[s][j]);
                     }
                 }
             }
@@ -389,42 +392,45 @@ __device__ __forceinline__ void row_iq2_xxs(const char* const (&wr)[S], int nsb,
     for (int sb0 = 0; sb0 < nsb; sb0 += 4) {
         const int sb = sb0 + sbl;
         if (sb < nsb) {
-            int qv[S][8], sc[S];
-            float deff[S];
-#pragma unroll
-            for (int s = 0; s < S; ++s) {
-                const char* p = wr[s] + 66 * sb;
-                deff[s] = __fmul_rn(h2f(ld_u16(p)), 0.125f);
-                const char* q = p + 2 + 8 * ib;
-                const unsigned a0 = ld_u32_h(q), a1 = ld_u32_h(q + 4);
-                sc[s] = 2 * static_cast<int>(a1 >> 28) + 1;
-#pragma unroll
-                for (int l = 0; l < 4; ++l) {
-                    const uint64_t g64 = iqtab::iq2xxs_grid[(a0 >> (8 * l)) & 255u];
-                    const unsigned sg = ksigns8(a1 >> (7 * l));
-                    qv[s][2 * l] = sgn4(static_cast<unsigned>(g64), sg);
-                    qv[s][2 * l + 1] = sgn4(static_cast<unsigned>(g64 >> 32), sg >> 4);
-                }
-            }
+            const size_t blk = 8 * (size_t) sb + ib;
+            float da_c[NC];
+            int4 qa_c[NC], qb_c[NC];
 #pragma unroll
             for (int j = 0; j < NC; ++j) {
                 if (j < nc) {
                     const char* xc = xb + j * cs;
-                    const size_t blk = 8 * (size_t) sb + ib;
-                    const float da = ld_f32(xc + K + 4 * blk);
-                    const int4 qa = ld_i32x4(xc + 32 * blk);
-                    const int4 qb = ld_i32x4(xc + 32 * blk + 16);
+                    da_c[j] = ld_f32(xc + K + 4 * blk);
+                    qa_c[j] = ld_i32x4(xc + 32 * blk);
+                    qb_c[j] = ld_i32x4(xc + 32 * blk + 16);
+                }
+            }
 #pragma unroll
-                    for (int s = 0; s < S; ++s) {
-                        int isum = dp4a_s8(qv[s][0], qa.x, 0);
-                        isum = dp4a_s8(qv[s][1], qa.y, isum);
-                        isum = dp4a_s8(qv[s][2], qa.z, isum);
-                        isum = dp4a_s8(qv[s][3], qa.w, isum);
-                        isum = dp4a_s8(qv[s][4], qb.x, isum);
-                        isum = dp4a_s8(qv[s][5], qb.y, isum);
-                        isum = dp4a_s8(qv[s][6], qb.z, isum);
-                        isum = dp4a_s8(qv[s][7], qb.w, isum);
-                        acc[s][j] = __fmaf_rn(static_cast<float>(isum * sc[s]), __fmul_rn(deff[s], da), acc[s][j]);
+            for (int s = 0; s < S; ++s) {
+                const char* p = wr[s] + 66 * sb;
+                const float deff = __fmul_rn(h2f(ld_u16(p)), 0.125f);
+                const char* q = p + 2 + 8 * ib;
+                const unsigned a0 = ld_u32_h(q), a1 = ld_u32_h(q + 4);
+                const int sc = 2 * static_cast<int>(a1 >> 28) + 1;
+                int qv[8];
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const uint64_t g64 = iqtab::iq2xxs_grid[(a0 >> (8 * l)) & 255u];
+                    const unsigned sg = ksigns8(a1 >> (7 * l));
+                    qv[2 * l] = sgn4(static_cast<unsigned>(g64), sg);
+                    qv[2 * l + 1] = sgn4(static_cast<unsigned>(g64 >> 32), sg >> 4);
+                }
+#pragma unroll
+                for (int j = 0; j < NC; ++j) {
+                    if (j < nc) {
+                        int isum = dp4a_s8(qv[0], qa_c[j].x, 0);
+                        isum = dp4a_s8(qv[1], qa_c[j].y, isum);
+                        isum = dp4a_s8(qv[2], qa_c[j].z, isum);
+                        isum = dp4a_s8(qv[3], qa_c[j].w, isum);
+                        isum = dp4a_s8(qv[4], qb_c[j].x, isum);
+                        isum = dp4a_s8(qv[5], qb_c[j].y, isum);
+                        isum = dp4a_s8(qv[6], qb_c[j].z, isum);
+                        isum = dp4a_s8(qv[7], qb_c[j].w, isum);
+                        acc[s][j] = __fmaf_rn(static_cast<float>(isum * sc), __fmul_rn(deff, da_c[j]), acc[s][j]);
                     }
                 }
             }
@@ -441,44 +447,47 @@ __device__ __forceinline__ void row_iq3_xxs(const char* const (&wr)[S], int nsb,
     for (int sb0 = 0; sb0 < nsb; sb0 += 4) {
         const int sb = sb0 + sbl;
         if (sb < nsb) {
-            int qv[S][8], sc[S];
-            float deff[S];
+            const size_t blk = 8 * (size_t) sb + ib;
+            float da_c[NC];
+            int4 qa_c[NC], qb_c[NC];
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                if (j < nc) {
+                    const char* xc = xb + j * cs;
+                    da_c[j] = ld_f32(xc + K + 4 * blk);
+                    qa_c[j] = ld_i32x4(xc + 32 * blk);
+                    qb_c[j] = ld_i32x4(xc + 32 * blk + 16);
+                }
+            }
 #pragma unroll
             for (int s = 0; s < S; ++s) {
                 const char* p = wr[s] + 98 * sb;
-                deff[s] = __fmul_rn(h2f(ld_u16(p)), 0.25f);
+                const float deff = __fmul_rn(h2f(ld_u16(p)), 0.25f);
                 const char* qs = p + 2;
                 const unsigned w0 = ld_u32_h(qs + 8 * ib), w1 = ld_u32_h(qs + 8 * ib + 4);
                 const unsigned aux = ld_u32_h(qs + 64 + 4 * ib);
-                sc[s] = 2 * static_cast<int>(aux >> 28) + 1;
+                const int sc = 2 * static_cast<int>(aux >> 28) + 1;
+                int qv[8];
 #pragma unroll
                 for (int l = 0; l < 4; ++l) {
                     const unsigned w = l < 2 ? w0 : w1;
                     const unsigned sh = 16u * (l & 1);
                     const unsigned sg = ksigns8(aux >> (7 * l));
-                    qv[s][2 * l] = sgn4(iqtab::iq3xxs_grid[(w >> sh) & 255u], sg);
-                    qv[s][2 * l + 1] = sgn4(iqtab::iq3xxs_grid[(w >> (sh + 8)) & 255u], sg >> 4);
+                    qv[2 * l] = sgn4(iqtab::iq3xxs_grid[(w >> sh) & 255u], sg);
+                    qv[2 * l + 1] = sgn4(iqtab::iq3xxs_grid[(w >> (sh + 8)) & 255u], sg >> 4);
                 }
-            }
 #pragma unroll
-            for (int j = 0; j < NC; ++j) {
-                if (j < nc) {
-                    const char* xc = xb + j * cs;
-                    const size_t blk = 8 * (size_t) sb + ib;
-                    const float da = ld_f32(xc + K + 4 * blk);
-                    const int4 qa = ld_i32x4(xc + 32 * blk);
-                    const int4 qb = ld_i32x4(xc + 32 * blk + 16);
-#pragma unroll
-                    for (int s = 0; s < S; ++s) {
-                        int isum = dp4a_s8(qv[s][0], qa.x, 0);
-                        isum = dp4a_s8(qv[s][1], qa.y, isum);
-                        isum = dp4a_s8(qv[s][2], qa.z, isum);
-                        isum = dp4a_s8(qv[s][3], qa.w, isum);
-                        isum = dp4a_s8(qv[s][4], qb.x, isum);
-                        isum = dp4a_s8(qv[s][5], qb.y, isum);
-                        isum = dp4a_s8(qv[s][6], qb.z, isum);
-                        isum = dp4a_s8(qv[s][7], qb.w, isum);
-                        acc[s][j] = __fmaf_rn(static_cast<float>(isum * sc[s]), __fmul_rn(deff[s], da), acc[s][j]);
+                for (int j = 0; j < NC; ++j) {
+                    if (j < nc) {
+                        int isum = dp4a_s8(qv[0], qa_c[j].x, 0);
+                        isum = dp4a_s8(qv[1], qa_c[j].y, isum);
+                        isum = dp4a_s8(qv[2], qa_c[j].z, isum);
+                        isum = dp4a_s8(qv[3], qa_c[j].w, isum);
+                        isum = dp4a_s8(qv[4], qb_c[j].x, isum);
+                        isum = dp4a_s8(qv[5], qb_c[j].y, isum);
+                        isum = dp4a_s8(qv[6], qb_c[j].z, isum);
+                        isum = dp4a_s8(qv[7], qb_c[j].w, isum);
+                        acc[s][j] = __fmaf_rn(static_cast<float>(isum * sc), __fmul_rn(deff, da_c[j]), acc[s][j]);
                     }
                 }
             }

@@ -221,12 +221,17 @@ __global__ void dequant_k(int type, const unsigned char* blocks, long long row0,
 
 /// Element i of a row belongs to lane (i >> 3) & 31; a lane adds its elements in increasing i with one fma chain a
 /// column; the 32 partials are added by the xor butterfly 16, 8, 4, 2, 1.
+/// Supports 1..NC active columns and `gridDim.y` independent groups in one launch.
 template <int NC, bool VEC, bool XV>
-__global__ void __launch_bounds__(128) bf16_k(const float* x, const unsigned short* w, float* y, long long n_in, long long n_out) {
+__global__ void __launch_bounds__(128) bf16_k(const float* x, const unsigned short* w, std::size_t w_stride_bytes,
+                                              float* y, long long n_in, long long n_out, int nc_active, int ncols_total) {
     const int lane = threadIdx.x & 31;
     const long long row = (long long) blockIdx.x * 4 + (threadIdx.x >> 5);
     if (row >= n_out) return;
-    const unsigned short* wr = w + row * n_in;
+    const int g = (int) blockIdx.y;
+    const unsigned short* wr = reinterpret_cast<const unsigned short*>(reinterpret_cast<const char*>(w) + (std::size_t) g * w_stride_bytes) + row * n_in;
+    const float* xg = x + (long long) g * ncols_total * n_in;
+    float* yg = y + (long long) g * ncols_total * n_out;
     float acc[NC];
 #pragma unroll
     for (int j = 0; j < NC; ++j) acc[j] = 0.0f;
@@ -245,14 +250,16 @@ __global__ void __launch_bounds__(128) bf16_k(const float* x, const unsigned sho
         float xr[NC][8];
 #pragma unroll
         for (int j = 0; j < NC; ++j) {
-            if (XV) {   // 16-byte aligned activations: two vector loads a column
-                const float4* xp = reinterpret_cast<const float4*>(x + (long long) j * n_in + c * 8);
-                const float4 a = __ldg(xp), b = __ldg(xp + 1);
-                xr[j][0] = a.x; xr[j][1] = a.y; xr[j][2] = a.z; xr[j][3] = a.w;
-                xr[j][4] = b.x; xr[j][5] = b.y; xr[j][6] = b.z; xr[j][7] = b.w;
-            } else {
+            if (j < nc_active) {
+                if (XV) {   // 16-byte aligned activations: two vector loads a column
+                    const float4* xp = reinterpret_cast<const float4*>(xg + (long long) j * n_in + c * 8);
+                    const float4 a = __ldg(xp), b = __ldg(xp + 1);
+                    xr[j][0] = a.x; xr[j][1] = a.y; xr[j][2] = a.z; xr[j][3] = a.w;
+                    xr[j][4] = b.x; xr[j][5] = b.y; xr[j][6] = b.z; xr[j][7] = b.w;
+                } else {
 #pragma unroll
-                for (int t = 0; t < 8; ++t) xr[j][t] = (VEC || c * 8 + t < n_in) ? __ldg(x + (long long) j * n_in + c * 8 + t) : 0.0f;
+                    for (int t = 0; t < 8; ++t) xr[j][t] = (VEC || c * 8 + t < n_in) ? __ldg(xg + (long long) j * n_in + c * 8 + t) : 0.0f;
+                }
             }
         }
 #pragma unroll
@@ -260,32 +267,37 @@ __global__ void __launch_bounds__(128) bf16_k(const float* x, const unsigned sho
             const float wf = __uint_as_float(((unsigned) wv[t]) << 16);
             if (VEC || c * 8 + t < n_in) {
 #pragma unroll
-                for (int j = 0; j < NC; ++j) acc[j] = __fmaf_rn(xr[j][t], wf, acc[j]);
+                for (int j = 0; j < NC; ++j)
+                    if (j < nc_active) acc[j] = __fmaf_rn(xr[j][t], wf, acc[j]);
             }
         }
     }
 #pragma unroll
     for (int j = 0; j < NC; ++j) {
-        float v = acc[j];
-        v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 16));
-        v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 8));
-        v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 4));
-        v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 2));
-        v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 1));
-        if (lane == 0) y[(long long) j * n_out + row] = v;
+        if (j < nc_active) {
+            float v = acc[j];
+            v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 16));
+            v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 8));
+            v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 4));
+            v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 2));
+            v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 1));
+            if (lane == 0) yg[(long long) j * n_out + row] = v;
+        }
     }
 }
 
 template <int NC>
-void bf16_launch(const float* x, const unsigned short* w, float* y, long long n_in, long long n_out, cudaStream_t s) {
-    const unsigned grid = (unsigned) ((n_out + 3) / 4);
-    if (n_in % 8 == 0 && aligned16(w)) {
-        if (aligned16(x))   // the column stride n_in * 4 is then a multiple of 32 bytes too
-            bf16_k<NC, true, true><<<grid, 128, 0, s>>>(x, w, y, n_in, n_out);
+void bf16_launch_g(const float* x, const unsigned short* w, std::size_t w_stride_bytes, float* y,
+                   long long n_in, long long n_out, int n_group, int nc_active, int ncols_total, cudaStream_t s) {
+    const dim3 grid((unsigned) ((n_out + 3) / 4), (unsigned) n_group, 1);
+    const bool w_aligned = n_in % 8 == 0 && aligned16(w) && (w_stride_bytes % 16 == 0);
+    if (w_aligned) {
+        if (aligned16(x) && ((long long) ncols_total * n_in * 4) % 16 == 0)
+            bf16_k<NC, true, true><<<grid, 128, 0, s>>>(x, w, w_stride_bytes, y, n_in, n_out, nc_active, ncols_total);
         else
-            bf16_k<NC, true, false><<<grid, 128, 0, s>>>(x, w, y, n_in, n_out);
+            bf16_k<NC, true, false><<<grid, 128, 0, s>>>(x, w, w_stride_bytes, y, n_in, n_out, nc_active, ncols_total);
     } else {
-        bf16_k<NC, false, false><<<grid, 128, 0, s>>>(x, w, y, n_in, n_out);
+        bf16_k<NC, false, false><<<grid, 128, 0, s>>>(x, w, w_stride_bytes, y, n_in, n_out, nc_active, ncols_total);
     }
 }
 
@@ -347,18 +359,26 @@ void bf16_gemv(const float* x, const std::uint16_t* w, float* y, std::int64_t n_
 
 void bf16_gemv_cols(const float* x, const std::uint16_t* w, float* y, std::int64_t n_in, std::int64_t n_out, int ncols,
                     void* stream) {
-    need_stream("bf16_gemv", stream);
-    if (n_in < 2 || n_in % 2 != 0 || n_out < 1 || ncols < 1) throw std::invalid_argument("bf16_gemv: bad shape");
+    bf16_gemv_grouped(x, w, 0, y, n_in, n_out, 1, ncols, stream);
+}
+
+void bf16_gemv_grouped(const float* x, const void* w, std::size_t w_stride_bytes, float* y, std::int64_t n_in,
+                       std::int64_t n_out, int n_group, int ncols, void* stream) {
+    need_stream("bf16_gemv_grouped", stream);
+    if (n_in < 2 || n_in % 2 != 0 || n_out < 1 || n_group < 1 || ncols < 1)
+        throw std::invalid_argument("bf16_gemv_grouped: bad shape");
     const auto s = static_cast<cudaStream_t>(stream);
-    const auto* wv = reinterpret_cast<const unsigned short*>(w);
+    const auto* wv = static_cast<const unsigned short*>(w);
     for (int c0 = 0; c0 < ncols;) {
         const int left = ncols - c0;
+        const int take = left > 8 ? 8 : left;
         const float* xc = x + (std::int64_t) c0 * n_in;
         float* yc = y + (std::int64_t) c0 * n_out;
-        if (left >= 8) { bf16_launch<8>(xc, wv, yc, n_in, n_out, s); c0 += 8; }
-        else if (left >= 4) { bf16_launch<4>(xc, wv, yc, n_in, n_out, s); c0 += 4; }
-        else if (left >= 2) { bf16_launch<2>(xc, wv, yc, n_in, n_out, s); c0 += 2; }
-        else { bf16_launch<1>(xc, wv, yc, n_in, n_out, s); c0 += 1; }
+        if (take >= 5) bf16_launch_g<8>(xc, wv, w_stride_bytes, yc, n_in, n_out, n_group, take, ncols, s);
+        else if (take >= 3) bf16_launch_g<4>(xc, wv, w_stride_bytes, yc, n_in, n_out, n_group, take, ncols, s);
+        else if (take == 2) bf16_launch_g<2>(xc, wv, w_stride_bytes, yc, n_in, n_out, n_group, 2, ncols, s);
+        else bf16_launch_g<1>(xc, wv, w_stride_bytes, yc, n_in, n_out, n_group, 1, ncols, s);
+        c0 += take;
     }
 }
 

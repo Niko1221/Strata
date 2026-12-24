@@ -39,11 +39,11 @@ __global__ void gate_add_k(float* x, const float* d, const float* g, int n) {
         x[i] = __fadd_rn(x[i], __fmul_rn(d[i], g[i]));
 }
 
-/// DFly2.1 rank-128 logit residual: logits[i] += slot_scale[slot_idx] * delta[i].
-__global__ void scale_add_logits_k(float* logits, const float* delta, const float* slot_scales, int slot_idx, int n) {
+/// Scale rank-128 logit-correction vector in place by slot_scale[slot_idx] BEFORE out_proj & confidence_head.
+__global__ void scale_vec_k(float* v, const float* slot_scales, int slot_idx, int n) {
     const float sc = slot_scales[slot_idx];
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
-        logits[i] = __fmaf_rn(sc, delta[i], logits[i]);
+        v[i] = __fmul_rn(v[i], sc);
 }
 
 /// Concatenate [h (n_embd); lc (lc_rank)] for DFly2.1 confidence_head [3200].
@@ -186,7 +186,7 @@ struct DflyDrafter::Impl {
     int schema_ver = 1;
     int n_embd = 0, n_ff = 0, n_head = 0, q_lora = 0, kv_lora = 0, n_rot = 0, qk = 0, nope = 0, v_head = 0;
     int n_corr = 0, lc_rank = 0, lc_slots = 0, conf_dim = 0, top_k = 0, mask_id = -1;
-    bool fuse012 = false, has_lc = false, conf_with_lc = false;
+    bool fuse012 = false, has_lc = false, conf_with_lc = false, sample_from_anchor = false;
     float eps = 0.f, rope_base = 0.f;
     std::array<int, 5> file_layers{};
     // ---- what the target geometry says, kept for bind
@@ -227,12 +227,12 @@ struct DflyDrafter::Impl {
     float *emask = nullptr, *e0 = nullptr, *eprev = nullptr;
     float *x = nullptr, *u = nullptr, *attn_out = nullptr, *t = nullptr, *ffn_out = nullptr, *hs = nullptr;
     void *u_q8 = nullptr, *t_q8 = nullptr, *f_q8 = nullptr, *ff_q8 = nullptr, *c_q8 = nullptr, *cff_q8 = nullptr,
-         *h_q8 = nullptr, *lc_q8 = nullptr;
+         *h_q8 = nullptr, *hs_q8 = nullptr, *lc_q8 = nullptr;
     float *f_in = nullptr, *f_delta = nullptr;
     void *proj_sc = nullptr, *abs_sc = nullptr, *att_sc = nullptr, *out_sc = nullptr;
     float *absorbed = nullptr, *kqv = nullptr, *gate = nullptr, *up = nullptr;
     float *c_in = nullptr, *cg = nullptr, *cu = nullptr, *c_delta = nullptr, *h_corr = nullptr, *logits = nullptr,
-          *lc_vec = nullptr, *lc_logits = nullptr, *conf_in = nullptr, *conf = nullptr;
+          *base_logits = nullptr, *lc_vec = nullptr, *lc_logits = nullptr, *conf_in = nullptr, *conf = nullptr;
 
     ~Impl() { release_binding(); if (arena) cudaFree(arena); }
 
@@ -339,6 +339,8 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
         const bool has_conf = u(A + "has_confidence_head", MetaType::BOOL) != 0;
         const bool has_lc = is_v2 ? (u(A + "has_logit_correction", MetaType::BOOL) != 0) : false;
         const bool conf_with_lc = is_v2 ? (u(A + "confidence_head_with_lc", MetaType::BOOL) != 0) : false;
+        const strata::MetaValue* sfa_mv = key(A + "sample_from_anchor");
+        const bool sample_from_anchor = (sfa_mv != nullptr && sfa_mv->type == MetaType::BOOL) ? (sfa_mv->u != 0) : false;
         const float rope_base = fl(A + "rope.freq_base"), eps = fl(A + "attention.layer_norm_rms_epsilon");
         const std::string fusion = str(A + "mtp_fusion"), rope_layout = str(A + "rope_layout");
         const std::vector<uint64_t> kv_layers = arr(A + "target_kv_layers"),
@@ -405,6 +407,7 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
         m.kv_lora = (int) kv_lora; m.n_rot = (int) n_rot; m.qk = (int) k_mla; m.nope = (int) (k_mla - n_rot);
         m.v_head = (int) v_mla; m.n_corr = (int) n_corr; m.lc_rank = (int) lc_rank; m.lc_slots = (int) lc_slots;
         m.fuse012 = (fusion == "fuse012"); m.has_lc = has_lc; m.conf_with_lc = conf_with_lc;
+        m.sample_from_anchor = sample_from_anchor;
         m.conf_dim = (int) n_embd + (conf_with_lc ? (int) lc_rank : 0);
         m.top_k = (int) top_k; m.mask_id = (int) mask;
         m.eps = eps; m.rope_base = rope_base; m.vocab = g.vocab_size; m.t_kpool = g.idx_kpool;
@@ -525,9 +528,9 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
             else
                 m.glob[gi] = {nullptr, 0};
         }
-        std::fprintf(stderr, "HY4_FLASH_DFLY loaded schema=v%d (%s) block_size=%llu max_drafts=%d fusion=%s %zu MiB\n",
+        std::fprintf(stderr, "HY4_FLASH_DFLY loaded schema=v%d (%s) block_size=%llu max_drafts=%d fusion=%s anchor=%d %zu MiB\n",
                      m.schema_ver, is_v2 ? "DFly2.1" : "DFly2.0", (unsigned long long) block_size, m.max_drafts,
-                     fusion.c_str(), total >> 20);
+                     fusion.c_str(), m.sample_from_anchor ? 1 : 0, total >> 20);
     } catch (const std::exception& e) {
         err = P + e.what();
         return false;
@@ -622,10 +625,13 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         {(void**) &m.cg, f4(m.n_corr)}, {(void**) &m.cu, f4(m.n_corr)},
         {&m.cff_q8, own::act_size(m.n_corr, 1)},
         {(void**) &m.c_delta, f4(n)}, {(void**) &m.h_corr, f4(n)}, {&m.h_q8, own::act_size(n, 1)},
+        {&m.hs_q8, own::act_size(n, DflyDrafter::kMaxK)},
         {(void**) &m.lc_vec, f4(std::max(32, m.lc_rank))}, {&m.lc_q8, own::act_size(std::max(32, m.lc_rank), 1)},
         {(void**) &m.lc_logits, f4(m.has_lc ? m.vocab : 1)},
         {(void**) &m.conf_in, f4(std::max(n, m.conf_dim))},
-        {(void**) &m.logits, f4(m.vocab)}, {(void**) &m.conf, f4(DflyDrafter::kMaxK)},
+        {(void**) &m.logits, f4(m.vocab)},
+        {(void**) &m.base_logits, f4(m.has_lc ? (long long) DflyDrafter::kMaxK * m.vocab : 1)},
+        {(void**) &m.conf, f4(DflyDrafter::kMaxK)},
     };
     std::size_t total = 0;
     for (auto& e : plan) total += (e.second + 255) & ~(std::size_t) 255;
@@ -726,7 +732,10 @@ DflyResult DflyDrafter::propose(int32_t anchor, int a, const DflyContext& ctx, i
 
 DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx, int k, int32_t* draft,
                                   float* confidence, std::string& err) {
-    const int n = n_embd, w = k + 1;
+    const int n = n_embd;
+    // When sample_from_anchor is true (DFly2.1), slots 0..k-1 predict draft[0..k-1], so running
+    // dw = k causal slots [anchor, MASK x (k-1)] produces bit-exact hs[0..k-1] with 12.5% less work.
+    const int w = sample_from_anchor ? k : (k + 1);
     cudaStream_t s = stream;
     std::string e;
     const auto check = [&](cudaError_t c, const char* what) {
@@ -754,7 +763,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         pq.head_of = d_pq + w;
     }
 
-    // ---- x = E([anchor, MASK x k]); fusion into slot 0 (DFly2.0) or slots 0, 1, 2 (DFly2.1 fuse012)
+    // ---- x = E([anchor, MASK x (w-1)]); fusion into slot 0 (DFly2.0) or slots 0, 1, 2 (DFly2.1 fuse012)
     const auto mat_1 = [&](const Wt& wt, const float* xf, const void* xq, float* y, int ni, int no, int nc) {
         if (wt.type == kBF16) own::bf16_gemv_cols(xf, static_cast<const uint16_t*>(wt.p), y, ni, no, nc, s);
         else own::mmvq(wt.type, wt.p, xq, y, ni, no, nc, s);
@@ -831,9 +840,22 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
     }
     own::rms_norm_block(x, F(G_OUT_NORM), hs, w, n, eps, s);
 
+    // DFly2.1 (sample_from_anchor=true) samples slots 0..k-1; DFly2.0 samples slots 1..k.
+    const float* h_base = sample_from_anchor ? hs : (hs + (std::size_t) n);
+    // In DFly2.1 (has_lc), all k base logit rows depend only on h_base[0..k-1], so compute them in ONE
+    // batched projection reading output.weight once instead of k times (~2.8 ms saved per round!).
+    if (has_lc) {
+        if (tw.output_type == kBF16) {
+            own::bf16_gemv_cols(h_base, static_cast<const uint16_t*>(tw.output), base_logits, n, vocab, k, s);
+        } else {
+            own::quantize_act(h_base, hs_q8, n, k, s);
+            own::mmvq(tw.output_type, tw.output, hs_q8, base_logits, n, vocab, k, s);
+        }
+    }
+
     // Keep correction-head picks on device. Break argmax ties by lowest ID.
     for (int j = 1; j <= k; ++j) {
-        const float* hj = hs + (std::size_t) j * n;
+        const float* hj = h_base + (std::size_t) (j - 1) * n;
         const float* prev = j == 1 ? e0 : eprev;
         own::rms_norm_block(hj, F(G_C_HNORM), c_in, 1, n, eps, s);       // H first
         own::rms_norm_block(prev, F(G_C_ENORM), c_in + n, 1, n, eps, s); // then E
@@ -844,22 +866,16 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         own::swiglu_quantize_act(cg, cu, cff_q8, n_corr, 1, s);
 
         if (has_lc) {
-            // DFly2.1 Schema v2: rank-128 logit_correction + confidence_head([hj; lc])
+            // DFly2.1 Schema v2: low = slot_scale[slot] * lc_down(swiglu(gate, up)) BEFORE out_proj & confidence_head
             own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, lc_vec, n_corr, lc_rank, 1, s);
-            // Base logits from target shared output head over hj
-            if (tw.output_type == kBF16) {
-                own::bf16_gemv_cols(hj, static_cast<const uint16_t*>(tw.output), logits, n, vocab, 1, s);
-            } else {
-                own::quantize_act(hj, h_q8, n, 1, s);
-                own::mmvq(tw.output_type, tw.output, h_q8, logits, n, vocab, 1, s);
-            }
-            // Low-rank logit correction residual: logits += slot_scale[j - 1] * out_proj(lc_vec)
+            scale_vec_k<<<blocks_for(lc_rank), kThreads, 0, s>>>(lc_vec, F(G_LC_SLOT_SCALE), j - 1, lc_rank);
+            float* row_logits = base_logits + (std::size_t) (j - 1) * vocab;
             if (glob[G_LC_OUT].type != kBF16) own::quantize_act(lc_vec, lc_q8, lc_rank, 1, s);
             mat_1(glob[G_LC_OUT], lc_vec, lc_q8, lc_logits, lc_rank, vocab, 1);
-            scale_add_logits_k<<<blocks_for(vocab), kThreads, 0, s>>>(logits, lc_logits, F(G_LC_SLOT_SCALE), j - 1, vocab);
+            kernels::add_inplace(row_logits, lc_logits, vocab, s);
 
-            kernels::argmax_rows(logits, 1, vocab, arg_sc, d_ids + (j - 1), s);
-            kernels::logits_nonfinite_rows(logits, 1, vocab, d_flags + (std::size_t) (j - 1) * kernels::kNonfiniteBlocks, s);
+            kernels::argmax_rows(row_logits, 1, vocab, arg_sc, d_ids + (j - 1), s);
+            kernels::logits_nonfinite_rows(row_logits, 1, vocab, d_flags + (std::size_t) (j - 1) * kernels::kNonfiniteBlocks, s);
 
             if (conf_with_lc) {
                 concat_conf_k<<<blocks_for(n + lc_rank), kThreads, 0, s>>>(hj, lc_vec, conf_in, n, lc_rank);

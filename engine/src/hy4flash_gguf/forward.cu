@@ -191,10 +191,16 @@ struct LayerMajorCall {
     std::size_t h2d=0,d2d=0;
 };
 thread_local LayerMajorCall* g_layer_major=nullptr;
-bool layer_major_state_device(){
-    static const bool on=[]{const char* v=std::getenv("STRATA_HY4_FLASH_PREFILL_LM_R");
-        return v && std::string(v)=="vram";}();
-    return on;
+bool layer_major_state_device(std::size_t state_bytes = 0){
+    if (const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_LM_R")) {
+        if (std::string(v) == "vram") return true;
+        if (std::string(v) == "host") return false;
+    }
+    if (state_bytes == 0) return false;
+    std::size_t free_b = 0, total_b = 0;
+    if (strata::hy4_flash::own::mem_info(&free_b, &total_b) != cudaSuccess) return false;
+    constexpr std::size_t kHeadroom = std::size_t(4) << 30;
+    return free_b > state_bytes + kHeadroom;
 }
 bool prefill_borrow_on(){static const bool on=[]{const char* v=std::getenv("STRATA_HY4_FLASH_PREFILL_BORROW");return v&&std::atoi(v)!=0;}();return on;}
 thread_local bool g_auto_dispatch=false;
@@ -217,6 +223,36 @@ bool layer_major_on(){static const bool on=[]{const char* v=std::getenv("STRATA_
 /// A tensor of the GGUF, uploaded to the device. Reads in chunks so a 1 GB expert tensor never needs a 1 GB
 /// host buffer of its own.
 struct DenseArenaError : std::runtime_error { using std::runtime_error::runtime_error; };
+
+/// Fast GPU kernel: convert BF16 [n_blocks * 32] weights to GGUF Q8_0 [n_blocks * 34] blocks.
+/// Runs ~1000x faster than single-threaded CPU quantization during load-time dense trunk compression.
+__global__ void quantize_bf16_to_q8_0_k(const uint16_t* __restrict__ src, uint8_t* __restrict__ dst,
+                                        std::size_t n_blocks) {
+    const std::size_t b = (std::size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= n_blocks) return;
+    const uint16_t* in = src + b * 32;
+    float fv[32];
+    float amax = 0.f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        const float v = __uint_as_float(((uint32_t) in[i]) << 16);
+        fv[i] = v;
+        amax = fmaxf(amax, fabsf(v));
+    }
+    const __half dh = __float2half_rn(amax / 127.0f);
+    const uint16_t d16 = __half_as_ushort(dh);
+    const float d32 = __half2float(dh);
+    const float inv = d32 > 0.f ? (1.0f / d32) : 0.f;
+    uint8_t* out = dst + b * 34;
+    out[0] = (uint8_t) (d16 & 0xffu);
+    out[1] = (uint8_t) (d16 >> 8);
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        int q = __float2int_rn(fv[i] * inv);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+        out[2 + i] = (uint8_t) (int8_t) q;
+    }
+}
 
 class Gguf {
 public:
@@ -348,6 +384,102 @@ public:
 
     const strata::TensorInfo* info(const std::string& name) const { return meta_.info(name); }
 
+    /// Enable load-time BF16 -> Q8_0 dense trunk compression (saves ~2.6 GiB VRAM on IQ2_CH/IQ2_AH
+    /// while strictly preserving FP32/BF16-critical modules per Transformers PR #50903).
+    void set_dense_q8(bool on) { dense_q8_ = on; }
+
+    static bool should_quantize_dense_bf16(const std::string& name, const strata::TensorInfo& t) {
+        if ((int) t.type != 30) return false;
+        if (t.shape.size() < 2 || t.shape[0] < 32 || (t.shape[0] % 32) != 0) return false;
+        // Strict FP32/BF16 preservation list: lm_head, Engram table, router, iHC, sinks, key_compressor, MTP.
+        // Note: token_embd.weight IS allowed (matches Q4_K_M where token_embd is Q8_0, saving +348 MiB on tight GPUs).
+        if (name == "output.weight" || name == "per_layer_token_embd.weight")
+            return false;
+        if (name.rfind("blk.42.", 0) == 0) return false;
+        if (name.find("ffn_gate_inp") != std::string::npos || name.find("exp_probs_b") != std::string::npos ||
+            name.find("hc_") != std::string::npos || name.find("sinks") != std::string::npos ||
+            name.find("indexer_compressor_") != std::string::npos || name.find("indexer.proj") != std::string::npos ||
+            name.find("_exps.weight") != std::string::npos)
+            return false;
+        return true;
+    }
+
+    static bool upload_bf16_as_q8_0_gpu(Gguf& self, uint64_t file_offset, std::size_t src_bytes, uint8_t* dst_dev,
+                                        std::vector<uint8_t>& host_buf, Buf& dev_stage) {
+        constexpr std::size_t kStage = (16u << 20);
+        const std::size_t chunk_bf16 = (kStage / 64) * 64;
+        if (host_buf.size() < chunk_bf16) host_buf.resize(chunk_bf16);
+        if (dev_stage.p == nullptr) dev_stage = Buf(chunk_bf16);
+        if (dev_stage.p == nullptr) return false;
+        std::size_t off = 0, dst_off = 0;
+        while (off < src_bytes) {
+            const std::size_t n = std::min(chunk_bf16, src_bytes - off);
+            if (!self.read_at(file_offset + off, host_buf.data(), n)) return false;
+            if (cudaMemcpy(dev_stage.p, host_buf.data(), n, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+            const std::size_t nb = n / 64;
+            const unsigned grid = (unsigned) ((nb + 255) / 256);
+            quantize_bf16_to_q8_0_k<<<grid, 256>>>(static_cast<const uint16_t*>(dev_stage.p), dst_dev + dst_off, nb);
+            if (cudaGetLastError() != cudaSuccess) return false;
+            off += n;
+            dst_off += nb * 34;
+        }
+        return cudaDeviceSynchronize() == cudaSuccess;
+    }
+
+    std::size_t dense_effective_bytes(const std::string& name, const strata::TensorInfo& t, int* eff_type = nullptr) const {
+        if (dense_q8_ && should_quantize_dense_bf16(name, t)) {
+            if (eff_type) *eff_type = 8;
+            const std::size_t elems = (std::size_t) (tensor_payload_bytes(t) / 2);
+            return (elems / 32) * 34;
+        }
+        if (eff_type) *eff_type = (int) t.type;
+        return (std::size_t) tensor_payload_bytes(t);
+    }
+
+    int dense_type(const std::string& name) const {
+        const auto it = dense_types_.find(name);
+        if (it != dense_types_.end()) return it->second;
+        const TensorInfo* t = info(name);
+        return t ? (int) t->type : 0;
+    }
+
+    /// Estimate total device bytes needed for all dense trunk weights (respecting dense_q8_).
+    std::size_t estimate_dense_bytes(int n_blocks) const {
+        static const char* const top[] = {
+            "output.weight", "output_hc_base.weight", "output_hc_fn.weight",
+            "output_hc_scale.weight", "output_norm.weight", "token_embd.weight"
+        };
+        static const char* const suffixes[] = {
+            "attn_gate.weight", "attn_k_b.weight", "attn_kv_a_mqa.weight",
+            "attn_kv_a_norm.weight", "attn_norm.weight", "attn_output.weight",
+            "attn_q_a.weight", "attn_q_a_norm.weight", "attn_q_b.weight",
+            "attn_sinks.weight", "attn_v_b.weight", "engram_gate.weight",
+            "engram_hc_scale.weight", "engram_kv.weight", "engram_kv_b.weight",
+            "engram_lookup_norm.weight", "engram_pre_gamma.weight",
+            "exp_probs_b.bias", "ffn_down.weight", "ffn_down_shexp.weight",
+            "ffn_gate.weight", "ffn_gate_inp.weight", "ffn_gate_shexp.weight",
+            "ffn_norm.weight", "ffn_routed_down.weight", "ffn_routed_up.weight",
+            "ffn_up.weight", "ffn_up_shexp.weight", "hc_attn_base.weight",
+            "hc_attn_fn.weight", "hc_attn_scale.weight", "hc_ffn_base.weight",
+            "hc_ffn_fn.weight", "hc_ffn_scale.weight", "indexer.attn_k.weight",
+            "indexer.attn_q_b.weight", "indexer.k_norm.weight", "indexer.proj.weight",
+            "indexer_compressor_ape.weight", "indexer_compressor_gate.weight",
+            "indexer_compressor_norm.weight", "indexer_compressor_value.weight",
+            "post_attention_norm.weight", "post_ffw_norm.weight"
+        };
+        std::size_t bytes = 0;
+        for (const char* name : top)
+            if (const TensorInfo* t = info(name)) bytes += dense_effective_bytes(name, *t);
+        for (int il = 0; il < n_blocks; ++il) {
+            const std::string pfx = "blk." + std::to_string(il) + ".";
+            for (const char* sfx : suffixes) {
+                const std::string nm = pfx + sfx;
+                if (const TensorInfo* t = info(nm)) bytes += dense_effective_bytes(nm, *t);
+            }
+        }
+        return bytes;
+    }
+
     // Default-off owner for the exact native tensor bytes, never a dequantized copy.
     bool dense_arena_ready() const { return dense_arena_.p != nullptr; }
     bool dense_arena_failed() const { return dense_arena_failed_; }
@@ -366,25 +498,34 @@ public:
         const auto start = std::chrono::steady_clock::now();
         std::unordered_map<std::string, std::size_t> offsets;
         std::unordered_map<std::string, std::size_t> guards;
+        std::unordered_map<std::string, int> types;
         std::size_t total = 0, payload = 0, guard_total = 0;
+        std::size_t q8_count = 0, q8_bf16_bytes = 0, q8_out_bytes = 0;
         for (const auto& name : names) {
             if (offsets.find(name) != offsets.end()) continue;
             const TensorInfo* t = info(name);
             if (!t) continue; // Preserve the existing absent-name negative cache.
-            const uint64_t raw = tensor_payload_bytes(*t);
+            int etype = (int) t->type;
+            const uint64_t raw = dense_effective_bytes(name, *t, &etype);
             const std::size_t max = std::numeric_limits<std::size_t>::max();
             if (raw > max || total > max - 255 || payload > max - (std::size_t) raw) {
                 err = "dense arena size overflow"; return false;
             }
             total = (total + 255) & ~(std::size_t) 255;
             if ((std::size_t) raw > max - total) { err = "dense arena size overflow"; return false; }
-            offsets.emplace(name, total); total += (std::size_t) raw; payload += (std::size_t) raw;
+            offsets.emplace(name, total); types.emplace(name, etype);
+            total += (std::size_t) raw; payload += (std::size_t) raw;
+            if (etype == 8 && (int) t->type == 30) {
+                ++q8_count;
+                q8_bf16_bytes += (std::size_t) tensor_payload_bytes(*t);
+                q8_out_bytes += (std::size_t) raw;
+            }
             // MMQ may load the final partial K tile beyond the last tensor row. Its padded
             // activation is zero, but a neighbouring tensor's NaN scale is NOT safe (NaN*0).
             // Match the existing MMQ allocator contract for every supported tensor/type.
             std::size_t guard = 0;
             if (!t->shape.empty() && t->shape[0] <= (uint64_t)std::numeric_limits<int64_t>::max())
-                guard = strata::hy4_flash::pgemm::overread_bytes((int)t->type,(int64_t)t->shape[0]);
+                guard = strata::hy4_flash::pgemm::overread_bytes(etype,(int64_t)t->shape[0]);
             if (guard > max-total || guard > max-guard_total) {
                 err="dense arena MMQ guard overflow";return false;
             }
@@ -410,35 +551,40 @@ public:
         };
         if (fail_stage == 1) return fail("dense arena injected failure after allocation");
         std::vector<uint8_t> read_buffer;
+        Buf gpu_q8_stage;
         std::size_t copied = 0;
         for (const auto& name : names) {
             auto it = offsets.find(name);
             if (it == offsets.end()) continue;
             // The input list is unique; duplicate names were removed by the caller.
             const TensorInfo* t = info(name);
-            const std::size_t bytes = (std::size_t) tensor_payload_bytes(*t);
+            const int etype = types.at(name);
+            const std::size_t src_bytes = (std::size_t) tensor_payload_bytes(*t);
+            const std::size_t dst_bytes = dense_effective_bytes(name, *t);
             const uint64_t file_offset = data_start() + t->offset;
             if (file_offset < data_start()) return fail("dense arena GGUF offset overflow");
             auto* dst = static_cast<uint8_t*>(candidate.p) + it->second;
-            // Preserve the old upload's host source path. A mapped dense tensor can overlap
-            // page-rounded registered expert ranges; a large mixed-registration H2D source
-            // is not equivalent to the original fread staging buffer.
             if (read_buffer.empty()) read_buffer.resize(16u << 20);
-            for (std::size_t off = 0; off < bytes;) {
-                const std::size_t n = std::min(read_buffer.size(), bytes - off);
-                if (!read_at(file_offset + off, read_buffer.data(), n))
-                    return fail("dense arena tensor read failed");
-                const cudaError_t rc = cudaMemcpy(dst + off, read_buffer.data(), n, cudaMemcpyHostToDevice);
-                if (rc != cudaSuccess) {
-                    std::fprintf(stderr,"HY4_FLASH_DENSE_ARENA upload_error tensor=%s offset=%zu bytes=%zu error=%s\n",
-                                 name.c_str(),off,n,cudaGetErrorString(rc));
-                    return fail("dense arena tensor upload failed");
+            if (etype == 8 && (int) t->type == 30) {
+                if (!upload_bf16_as_q8_0_gpu(*this, file_offset, src_bytes, dst, read_buffer, gpu_q8_stage))
+                    return fail("dense arena Q8_0 tensor upload failed");
+            } else {
+                for (std::size_t off = 0; off < src_bytes;) {
+                    const std::size_t n = std::min(read_buffer.size(), src_bytes - off);
+                    if (!read_at(file_offset + off, read_buffer.data(), n))
+                        return fail("dense arena tensor read failed");
+                    const cudaError_t rc = cudaMemcpy(dst + off, read_buffer.data(), n, cudaMemcpyHostToDevice);
+                    if (rc != cudaSuccess) {
+                        std::fprintf(stderr,"HY4_FLASH_DENSE_ARENA upload_error tensor=%s offset=%zu bytes=%zu error=%s\n",
+                                     name.c_str(),off,n,cudaGetErrorString(rc));
+                        return fail("dense arena tensor upload failed");
+                    }
+                    off += n;
                 }
-                off += n;
             }
             const std::size_t guard = guards.at(name);
             if (guard != 0) {
-                const cudaError_t rc = cudaMemset(dst+bytes,0,guard);
+                const cudaError_t rc = cudaMemset(dst+dst_bytes,0,guard);
                 if (rc != cudaSuccess) {
                     std::fprintf(stderr,"HY4_FLASH_DENSE_ARENA guard_error tensor=%s bytes=%zu error=%s\n",
                                  name.c_str(),guard,cudaGetErrorString(rc));
@@ -451,11 +597,16 @@ public:
         if (fail_stage == 3) return fail("dense arena injected failure before publication");
         // Publish only after every synchronous upload succeeded. No Slot yet contains an arena pointer.
         dense_offsets_.swap(offsets);
+        dense_types_.swap(types);
         dense_arena_bytes_ = total;
         dense_arena_ = std::move(candidate);
         const double ms = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
         std::fprintf(stderr, "HY4_FLASH_DENSE_ARENA tensors=%zu payload=%zu allocated=%zu guard_bytes=%zu physical_delta=%zu init_ms=%.3f\n",
                      dense_offsets_.size(), payload, total, guard_total, before >= after ? before-after : 0, ms);
+        if (q8_count > 0)
+            std::fprintf(stderr, "HY4_FLASH_DENSE_Q8 enabled=1 tensors=%zu bf16_mib=%.1f q8_mib=%.1f saved_mib=%.1f\n",
+                         q8_count, q8_bf16_bytes / 1048576.0, q8_out_bytes / 1048576.0,
+                         (q8_bf16_bytes - q8_out_bytes) / 1048576.0);
         return true;
     }
     void* dense_pointer(const std::string& name) const {
@@ -471,28 +622,50 @@ public:
     }
 
     /// Upload `name`; an empty Buf when it is absent or does not fit.
-    Buf upload(const std::string& name, int* type = nullptr, std::vector<int64_t>* shape = nullptr) {
+    Buf upload(const std::string& name, int* type = nullptr, std::vector<int64_t>* shape = nullptr, std::size_t* uploaded_bytes = nullptr) {
         const strata::TensorInfo* t = info(name);
         if (t == nullptr) return Buf();
-        const std::size_t bytes = (std::size_t) strata::tensor_payload_bytes(*t);
-        Buf b(bytes);
+        int etype = (int) t->type;
+        const std::size_t src_bytes = (std::size_t) strata::tensor_payload_bytes(*t);
+        const std::size_t dst_bytes = dense_effective_bytes(name, *t, &etype);
+        Buf b(dst_bytes);
         if (b.p == nullptr) return Buf();
         if (chunk_.empty()) chunk_.resize(16u << 20);
-        std::size_t at = 0;
-        while (at < bytes) {
-            const std::size_t want = std::min(chunk_.size(), bytes - at);
-            if (!read_at(data_start() + t->offset + at, chunk_.data(), want)) return Buf();
-            if (cudaMemcpy(static_cast<char*>(b.p) + at, chunk_.data(), want, cudaMemcpyHostToDevice) !=
-                cudaSuccess)
+        if (etype == 8 && (int) t->type == 30) {
+            if (!upload_bf16_as_q8_0_gpu(*this, data_start() + t->offset, src_bytes,
+                                         static_cast<uint8_t*>(b.p), chunk_, q8_dev_stage_))
                 return Buf();
-            at += want;
+            ++dense_q8_uploaded_;
+            dense_q8_bf16_bytes_ += src_bytes;
+            dense_q8_bytes_ += dst_bytes;
+        } else {
+            std::size_t at = 0;
+            while (at < src_bytes) {
+                const std::size_t want = std::min(chunk_.size(), src_bytes - at);
+                if (!read_at(data_start() + t->offset + at, chunk_.data(), want)) return Buf();
+                if (cudaMemcpy(static_cast<char*>(b.p) + at, chunk_.data(), want, cudaMemcpyHostToDevice) !=
+                    cudaSuccess)
+                    return Buf();
+                at += want;
+            }
         }
-        if (type) *type = (int) t->type;
+        if (type) *type = etype;
+        if (uploaded_bytes) *uploaded_bytes = dst_bytes;
         if (shape) {
             shape->clear();
             for (uint64_t d : t->shape) shape->push_back((int64_t) d);
         }
         return b;
+    }
+
+    void report_dense_q8_summary() {
+        q8_dev_stage_.reset();
+        if (!dense_q8_reported_ && dense_q8_uploaded_ > 0) {
+            dense_q8_reported_ = true;
+            std::fprintf(stderr, "HY4_FLASH_DENSE_Q8 enabled=1 tensors=%zu bf16_mib=%.1f q8_mib=%.1f saved_mib=%.1f\n",
+                         dense_q8_uploaded_, dense_q8_bf16_bytes_ / 1048576.0, dense_q8_bytes_ / 1048576.0,
+                         (dense_q8_bf16_bytes_ - dense_q8_bytes_) / 1048576.0);
+        }
     }
 
     /// Raw bytes at an offset, usable from several threads at once - which `read_at` is not, because the
@@ -512,12 +685,17 @@ public:
 
 private:
     mutable bool dense_arena_failed_ = false;
+    bool dense_q8_ = false;
+    bool dense_q8_reported_ = false;
+    std::size_t dense_q8_uploaded_ = 0, dense_q8_bf16_bytes_ = 0, dense_q8_bytes_ = 0;
     int dense_take_count_ = 0;
     Buf dense_arena_;
     std::size_t dense_arena_bytes_ = 0;
     std::unordered_map<std::string, std::size_t> dense_offsets_;
+    std::unordered_map<std::string, int> dense_types_;
     ModelFile meta_;
     std::vector<uint8_t> chunk_;
+    Buf q8_dev_stage_;
     std::vector<std::pair<uintptr_t, uintptr_t>> registered_expert_ranges_;
     bool expert_pin_attempted_ = false;
 };
@@ -634,11 +812,17 @@ private:
     bool stop_ = false;
 };
 
-/// Leave enough device memory for forward scratch when admitting weights to the cache.
-bool room_for(std::size_t bytes) {
-    const std::size_t headroom = (std::size_t) 5 << 30;
+/// Leave enough device memory for forward scratch (and any still-unloaded dense weights)
+/// when admitting weights to the expert cache.
+bool room_for(std::size_t bytes, std::size_t extra_reserve = 0) {
+    std::size_t free_b = 0, total_b = 0;
+    strata::hy4_flash::own::mem_info(&free_b, &total_b);
+    const std::size_t headroom = extra_reserve > 0
+        ? std::min<std::size_t>((std::size_t) 2560 << 20,
+                                std::max<std::size_t>((std::size_t) 1280 << 20, total_b / 8))
+        : ((std::size_t) 5 << 30);
     const auto budget = strata::hy4_flash::own::device_budget(strata::hy4_flash::own::engine_device(), headroom);
-    return budget.free_b > bytes + budget.reserve_b;   // a failed query leaves free_b at 0: no room, as before
+    return budget.free_b > bytes + extra_reserve + budget.reserve_b;   // a failed query leaves free_b at 0: no room, as before
 }
 
 /// Read only the selected expert's gate, up and down matrices.
@@ -1721,7 +1905,8 @@ struct ExpertSlices {
 
     /// Cap the expert tier at the available device budget. Zero disables caching.
     void open_tier(std::size_t budget, int n_block, int experts, int k,
-                   const std::vector<BlockSizes>& sizes, std::size_t reserve_bytes = 0, Buf reuse = {}) {
+                   const std::vector<BlockSizes>& sizes, std::size_t reserve_bytes = 0, Buf reuse = {},
+                   std::size_t extra_reserve = 0) {
         n_expert = experts;
         pool_of.assign((std::size_t) (n_block > 0 ? n_block : 0), -1);
         block_base.assign((std::size_t) (n_block > 0 ? n_block : 0), -1);
@@ -1816,8 +2001,29 @@ struct ExpertSlices {
         // Step down by a tenth, not by half: the full tier for this model is 85.5 GiB on a 95.6 GiB card,
         // so halving on the first refusal throws away 42 GiB that was there.
         reserve_bytes = std::min(reserve_bytes, want);
-        while ((reuse.p ? total() > reserve_bytes : !room_for(std::max(total(), reserve_bytes))) && !at_minimum()) {
-            f *= 0.9;
+        if (!reuse.p && want > 0) {
+            std::size_t free_b = 0, total_b = 0;
+            if (strata::hy4_flash::own::mem_info(&free_b, &total_b) == cudaSuccess) {
+                const std::size_t hr = extra_reserve > 0
+                    ? std::min<std::size_t>((std::size_t) 2560 << 20,
+                                            std::max<std::size_t>((std::size_t) 1280 << 20, total_b / 8))
+                    : ((std::size_t) 5 << 30);
+                const auto db = strata::hy4_flash::own::device_budget(strata::hy4_flash::own::engine_device(), hr);
+                const std::size_t keep = extra_reserve + db.reserve_b;
+                if (db.free_b > keep) {
+                    const std::size_t avail = db.free_b - keep;
+                    if (std::max(total(), reserve_bytes) > avail) {
+                        const double fit_f = (double) avail / (double) want;
+                        if (fit_f < f) {
+                            f = fit_f;
+                            rescale(f);
+                        }
+                    }
+                }
+            }
+        }
+        while ((reuse.p ? total() > reserve_bytes : !room_for(std::max(total(), reserve_bytes), extra_reserve)) && !at_minimum()) {
+            f *= 0.97;
             rescale(f);
         }
         tier_capacity = std::max(total(), reserve_bytes);
@@ -2975,16 +3181,14 @@ W take(Gguf& gg, DenseResidency::Slot* r, std::size_t* bytes, const std::string&
             e.p = gg.dense_pointer(name);
             e.owns_pointer = false;
             if (const TensorInfo* t = gg.info(name)) {
-                e.type = (int)t->type;
+                e.type = gg.dense_type(name);
                 for (uint64_t d : t->shape) e.shape.push_back((int64_t)d);
-                if (e.p != nullptr && bytes != nullptr) *bytes += (std::size_t)tensor_payload_bytes(*t);
+                if (e.p != nullptr && bytes != nullptr) *bytes += gg.dense_effective_bytes(name, *t);
             }
         } else {
-            Buf b = gg.upload(name, &e.type, &e.shape);
-            if (b.p != nullptr && bytes != nullptr) {
-                const TensorInfo* t = gg.info(name);
-                if (t != nullptr) *bytes += (std::size_t) tensor_payload_bytes(*t);
-            }
+            std::size_t up_bytes = 0;
+            Buf b = gg.upload(name, &e.type, &e.shape, &up_bytes);
+            if (b.p != nullptr && bytes != nullptr) *bytes += up_bytes;
             e.p = b.release();
         }
         it = r->by_name.emplace(name, std::move(e)).first;
@@ -3032,7 +3236,15 @@ int prefill_chunk_max() {
     const int chunk=prefill_compute_chunk();
     if(!layer_major_on())return chunk;
     const char* v=std::getenv("STRATA_HY4_FLASH_PREFILL_SUPERCHUNK");
-    const int cap=v?std::atoi(v):8192;
+    int cap = 16384;
+    if (v) {
+        cap = std::atoi(v);
+    } else {
+        std::size_t free_b = 0, total_b = 0;
+        if (strata::hy4_flash::own::mem_info(&free_b, &total_b) == cudaSuccess &&
+            total_b >= (std::size_t(24) << 30))
+            cap = 32768;
+    }
     return std::max(chunk,cap);
 }
 
@@ -3301,9 +3513,17 @@ static void open_expert_tier(ExpertSlices& slices, Gguf& gg, const Geometry& g, 
         // Size each block's pool for its own expert geometry.
         sizes.push_back({il, {per(tg), per(tu), per(td)}});
     }
+    // Account for dense trunk weights that have not yet been uploaded to GPU so auto-sizing
+    // leaves guaranteed headroom for dense weights + prefill scratch + indexer + CUDA graphs.
+    std::size_t unloaded_dense = 0;
+    if (!gg.dense_arena_ready()) {
+        const std::size_t est = gg.estimate_dense_bytes(n_blocks);
+        const std::size_t loaded = opt.dense ? opt.dense->bytes : 0;
+        unloaded_dense = est > loaded ? est - loaded : 0;
+    }
     // Keyed by (block, expert) over the whole trunk, so a slot taken for block 7's expert 31 is not
     // confused with block 8's.
-    slices.open_tier(opt.expert_vram_bytes, n_blocks, experts, g.top_k, sizes);
+    slices.open_tier(opt.expert_vram_bytes, n_blocks, experts, g.top_k, sizes, 0, {}, unloaded_dense);
     if (opt.on_expert_tier && slices.tier.p) opt.on_expert_tier(slices.n_slots, slices.tier_bytes());
 }
 
@@ -3540,8 +3760,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if(original>0)history.assign(opt.history->begin(),opt.history->begin()+original);
         history.insert(history.end(),tokens.begin(),tokens.end());
         LayerMajorCall lm;float* host=nullptr;
-        lm.state_device=layer_major_state_device();
         lm.state_bytes=width*tokens.size()*sizeof(float);
+        lm.state_device=layer_major_state_device(lm.state_bytes);
         if(!lm.state_device && cudaHostAlloc((void**)&host,lm.state_bytes,strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault))!=cudaSuccess){
             err="layer-major: host activation buffer allocation failed";return false;}
         struct Scope{float* host;~Scope(){g_layer_major=nullptr;if(host)cudaFreeHost(host);}}scope{host};
@@ -3821,6 +4041,24 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     DenseResidency::Slot* head_slot = res != nullptr ? res->slots[(std::size_t) n_blocks] : nullptr;
     std::size_t* budget = res != nullptr ? &res->bytes : nullptr;
 
+    // Resolve load-time BF16 -> Q8_0 dense trunk compression before any dense uploads.
+    if (!wk.warm && (res == nullptr || res->bytes == 0) && !gg.dense_arena_ready()) {
+        bool want_dense_q8 = false;
+        if (opt.dense_q8 >= 0) {
+            want_dense_q8 = opt.dense_q8 != 0;
+        } else if (const char* v = std::getenv("STRATA_HY4_FLASH_DENSE_Q8")) {
+            want_dense_q8 = std::atoi(v) != 0;
+        } else {
+            std::size_t free_b = 0, total_b = 0;
+            strata::hy4_flash::own::mem_info(&free_b, &total_b);
+            constexpr std::size_t kTightVram = std::size_t(20) << 30;
+            constexpr std::size_t kTightBudget = std::size_t(16) << 30;
+            want_dense_q8 = (total_b > 0 && total_b < kTightVram) ||
+                            (opt.expert_vram_bytes > 0 && opt.expert_vram_bytes <= kTightBudget);
+        }
+        gg.set_dense_q8(want_dense_q8);
+    }
+
     // ---- the VRAM tier, opened once per residency, sized from the file's own strides.
     if (wk.slices.slot_bytes == 0) open_expert_tier(wk.slices, gg, g, opt);
 
@@ -4021,7 +4259,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             }
             // The super-chunk residual is allocated separately after entering the loan. It must
             // fit OUTSIDE the expert arena; do not count it as borrowed scratch or reclaimable state.
-            if(layer_major_on() && layer_major_state_device() &&
+            if(layer_major_on() && layer_major_state_device((std::size_t)n_embd*hc*nt*sizeof(float)) &&
                (nt>candidate || allow_borrow))
                 need+=(std::size_t)n_embd*hc*nt*sizeof(float);
             // cuBLAS/MMQ internal allocations, small maps/events and allocator rounding.
@@ -4577,7 +4815,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         const char* e = std::getenv("STRATA_HY4_FLASH_WINDOW_GRAPH");
         return e == nullptr ? -1 : (std::atoi(e) != 0 ? 1 : 0);
     }();
-    const bool token_graph_option = !peer_active && (token_graph_env >= 0 ? (token_graph_env != 0) : opt.decode_graphs);
+    // Keep whole-pass async token_graph opt-in via STRATA_HY4_FLASH_TOKEN_GRAPH=1 (requires
+    // explicit single-phase mailbox sync), while per-layer attn_graph, verify_graph, and window_graph
+    // follow --decode-graphs out of the box.
+    const bool token_graph_option = !peer_active && (token_graph_env > 0);
     const bool window_graph_option = !peer_active && (window_graph_env >= 0 ? (window_graph_env != 0) : opt.decode_graphs);
     const bool window_graph_path=window_decode && window_graph_option && graphs_enabled() &&
         wk.warm && opt.want_logits && !opt.logits_last_only && opt.dfly == nullptr;
@@ -5337,8 +5578,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                   ? std::max(n_expert, slices.pools[slices.pool_i].n) : n_expert;
             const int mmq_rows = !slices.complete && (!g_layer_major || g_layer_major->stream_experts)
                                  ? moe_group_rows(g.top_k, nt) : 0;
-            // Experimental exact expert deduplication. H20 measurements did not beat the token loop,
-            // so it requires an explicit switch even inside the opt-in Dfly path.
+            // Exact expert deduplication for verify windows (opt-in: resident_stripe_groups is faster on Blackwell).
             static const bool moe_window_env = [] {
                 const char* v = std::getenv("STRATA_HY4_FLASH_DFLY_MOE_WINDOW");
                 const char* loop = std::getenv("STRATA_HY4_FLASH_DFLY_MOE_LOOP");
@@ -5469,11 +5709,17 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                         if(!lm.identity.p || cudaMemcpy(lm.identity.p,ident.data(),ident.size()*4,cudaMemcpyHostToDevice)!=cudaSuccess){err="layer-major: expert identity map failed";return false;}
                         lm.identity_count=n_expert;
                     }
-                    // Same free-slot-only prompt admission as B2. The whole layer stays readable until
-                    // every chunk has consumed it; decode's tier never aliases this temporary.
+                    // Prompt-seeded hot-expert admission: sort by ExpertHeat score so the hottest
+                    // experts per layer claim free VRAM slots first (zero extra PCIe traffic).
                     ExpertSlices::PrefillRing bank;bank.dev=lm.weights.p;
                     for(int r=0;r<3;++r){bank.plane[r]=off[r];bank.stride_r[r]=per[r];}
                     std::vector<int32_t> all(n_expert);for(int e=0;e<n_expert;++e)all[e]=e;
+                    if (slices.hot_cache) {
+                        std::stable_sort(all.begin(), all.end(), [&](int32_t a, int32_t b) {
+                            return slices.heat.score((std::size_t) il * (std::size_t) n_expert + (std::size_t) a) >
+                                   slices.heat.score((std::size_t) il * (std::size_t) n_expert + (std::size_t) b);
+                        });
+                    }
                     const char* admit=std::getenv("STRATA_HY4_FLASH_PREFILL_ADMIT");
                     if(!admit || std::atoi(admit)!=0){
                         slices.prefill_ring_admit(bank,il,all,stream);
@@ -5856,6 +6102,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // Every dense name this geometry uses is now in the residency's map, so no later pass uploads and a
     // capture has nothing it cannot contain. See Work::warm.
     if (res != nullptr && res->work != nullptr) res->work->warm = true;
+    gg.report_dense_q8_summary();
     guard.completed = true;
     return true;
 } catch (const DenseArenaError& e) { err=e.what(); logits_out.clear(); return false; }

@@ -131,5 +131,9 @@ bool dequant_f32(int type, const void* blocks, std::int64_t row0, std::int64_t r
 void bf16_gemv(const float* x, const std::uint16_t* w, float* y, std::int64_t n_in, std::int64_t n_out, void* stream);
 void bf16_gemv_cols(const float* x, const std::uint16_t* w, float* y, std::int64_t n_in, std::int64_t n_out, int ncols,
                     void* stream);
+/// Grouped BF16 matvec over `n_group` independent heads/matrices in a single launch.
+/// Group g: w_g = w + g * w_stride_bytes, x_g = x + g * ncols * n_in, y_g = y + g * ncols * n_out.
+void bf16_gemv_grouped(const float* x, const void* w, std::size_t w_stride_bytes, float* y, std::int64_t n_in,
+                       std::int64_t n_out, int n_group, int ncols, void* stream);
 
 }  // namespace strata::hy4_flash::own

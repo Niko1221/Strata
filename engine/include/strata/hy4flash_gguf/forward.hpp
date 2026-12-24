@@ -131,6 +131,8 @@ struct ForwardOptions {
     int gpu_mode = 0;
     /// Optional layer-split specification (e.g. "auto" or "21,21").
     std::string layer_split_spec;
+    /// Load-time BF16 -> Q8_0 dense trunk compression (-1 = auto on tight VRAM < 20 GiB or --expert-vram <= 16 GiB, 0 = off, 1 = force on).
+    int dense_q8 = -1;
 };
 
 /// Preload the ordinary host copy or seed the bounded GPU/RAM pools before the first request.

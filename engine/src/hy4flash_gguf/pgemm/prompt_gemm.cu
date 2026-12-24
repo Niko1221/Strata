@@ -47,7 +47,7 @@ __device__ __forceinline__ std::uint32_t ksigns8_pg(std::uint32_t v) {
 
 __device__ __forceinline__ std::uint32_t sgn4_pg(std::uint32_t g, std::uint32_t b) {
     const std::uint32_t lo = (((b & 15u) * 0x10204080u) & 0x80808080u) >> 7;
-    return (g ^ (lo * 255u)) + lo;
+    return __vadd4(g ^ (lo * 255u), lo);
 }
 
 __device__ __forceinline__ std::uint32_t rd32_s(const std::uint32_t* wr, int byte_off) {

@@ -638,6 +638,8 @@ int run_impl(int argc, char** argv) {
     fo.decode_graphs = arch_cfg.decode_graphs_default;
     if (has_flag(argc, argv, "--decode-graphs")) fo.decode_graphs = true;
     if (has_flag(argc, argv, "--no-decode-graphs")) fo.decode_graphs = false;
+    if (has_flag(argc, argv, "--dense-q8")) fo.dense_q8 = 1;
+    if (has_flag(argc, argv, "--no-dense-q8")) fo.dense_q8 = 0;
     if (const char* gm = flag_value(argc, argv, "--gpu-mode")) {
         const std::string mode(gm);
         if (mode == "single") fo.gpu_mode = 0;
@@ -760,7 +762,8 @@ int run_impl(int argc, char** argv) {
                 fo.expert_vram_bytes = free_vram - reserve_vram;
             }
         }
-        const uint64_t avail_ram = host_available_memory();
+        HostMemory hm{};
+        const uint64_t avail_ram = host_available_memory(hm) ? hm.available : 0;
         // On hosts with < 100 GiB free RAM, split GPU+RAM residency avoids double-storing experts.
         if (!has_flag(argc, argv, "--no-resident-experts") && avail_ram > 0 && avail_ram < (100ull << 30)) {
             fo.resident_experts = true;
@@ -1764,7 +1767,9 @@ int run_impl(int argc, char** argv) {
             return 2;
         }
         draft_model = dm;
-        if (const char* v = flag_value(argc, argv, "--draft-max")) {
+        const char* dm_val = flag_value(argc, argv, "--draft-max");
+        if (!dm_val) dm_val = flag_value(argc, argv, "--draft-tokens");
+        if (const char* v = dm_val) {
             char* end = nullptr;
             const long k = std::strtol(v, &end, 10);
             if (end == v || *end != '\0' || k < 0 || k > DflyDrafter::kMaxK) {
