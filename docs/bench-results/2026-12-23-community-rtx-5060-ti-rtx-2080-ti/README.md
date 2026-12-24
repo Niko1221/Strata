@@ -30,7 +30,8 @@ strata.py serve --profile profile.json --parallel 1 --port 8080
 
 1. **Standard benchmark**, `strata bench run`, protocol `strata-qwen38-thinking-v1-draft.1`, track
    `custom`, 1 slot. The protocol is a draft written for Qwen3.8-Flash-Next, so do not compare these
-   rows directly with that model. Unmodified runner output is in [standard/](standard/).
+   rows directly with that model. Runner output is in [standard/](standard/);
+   only whitespace and `provenance/` were trimmed, see [TRIMMED.md](standard/TRIMMED.md).
 2. **Agent load**, [agents-bench.py](agents-bench.py): 1 or 3 clients send new prompts of 200 rule
    lines for 40 s, 600 generated tokens each, temperature 0.2, `ignore_eos`, prompt cache off. Total
    speed is all generated tokens divided by the time the last answer finished, so it **includes
