@@ -14,6 +14,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <functional>
 #include <limits>
 #include <string>
 #include <vector>
@@ -674,5 +676,251 @@ private:
     std::vector<BatchSlotState> slots_;
     std::vector<uint64_t> pending_bstop_seq_;
 };
+
+// ---- BYIELD wire helper ----
+
+inline bool is_byield_command(const std::string& line) noexcept {
+    return line == "BYIELD" || line.rfind("BYIELD ", 0) == 0;
+}
+
+// ---- Multimodal prefix-cache & snapshot helpers (pure host, zero GPU deps) ----
+
+// 64-bit FNV-1a hash over raw image file bytes (matches nc_file_hash / fnv1a_file_hash).
+inline uint64_t hash_image_bytes(const uint8_t* data, std::size_t n) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (std::size_t i = 0; i < n; ++i) {
+        h ^= static_cast<uint64_t>(data[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+inline bool read_file_bytes(const std::string& path, std::vector<uint8_t>& out, std::string& err) {
+    out.clear();
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        err = "cannot open image file: " + path;
+        return false;
+    }
+    uint8_t buf[65536];
+    while (true) {
+        const std::size_t got = std::fread(buf, 1, sizeof(buf), f);
+        if (got > 0) out.insert(out.end(), buf, buf + got);
+        if (got < sizeof(buf)) {
+            if (std::ferror(f)) {
+                std::fclose(f);
+                out.clear();
+                err = "failed reading image file: " + path;
+                return false;
+            }
+            break;
+        }
+    }
+    std::fclose(f);
+    if (out.empty()) {
+        err = "empty image file: " + path;
+        return false;
+    }
+    return true;
+}
+
+// Mix vision encoder geometry into content hash so different mmproj configs never alias.
+inline uint64_t mix_vision_config_hash(uint64_t content_hash, int image_size, int patch_size,
+                                       int merge_size, int proj_dim) noexcept {
+    uint64_t h = content_hash;
+    auto mix = [&](uint64_t v) {
+        h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+    };
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(image_size)));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(patch_size)));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(merge_size)));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(proj_dim)));
+    return h;
+}
+
+// Deterministic synthetic vision prefix token ID strictly above vocab_size (signed int32_t positive range).
+inline int32_t make_vision_prefix_id(uint64_t img_hash, int tok_idx, int32_t vocab_size) noexcept {
+    const uint32_t base = static_cast<uint32_t>(std::max<int32_t>(vocab_size, 1));
+    const uint32_t span = static_cast<uint32_t>(INT32_MAX) - base;
+    if (span == 0u) return INT32_MAX;
+    uint64_t x = img_hash ^ (static_cast<uint64_t>(static_cast<uint32_t>(tok_idx)) * 0x9E3779B97F4A7C15ULL);
+    x ^= x >> 30;
+    x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27;
+    x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return static_cast<int32_t>(base + static_cast<uint32_t>(x % static_cast<uint64_t>(span)));
+}
+
+inline std::vector<uint16_t> pack_f32_to_bf16_rne(const std::vector<float>& src) {
+    std::vector<uint16_t> out(src.size());
+    for (std::size_t i = 0; i < src.size(); ++i) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &src[i], sizeof(float));
+        if ((bits & 0x7FFFFFFFu) > 0x7F800000u) {
+            out[i] = static_cast<uint16_t>((bits >> 16) | 0x0040u); // quiet NaN
+        } else {
+            out[i] = static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+        }
+    }
+    return out;
+}
+
+inline std::vector<float> unpack_bf16_to_f32(const std::vector<uint16_t>& src) {
+    std::vector<float> out(src.size());
+    for (std::size_t i = 0; i < src.size(); ++i) {
+        const uint32_t bits = static_cast<uint32_t>(src[i]) << 16;
+        std::memcpy(&out[i], &bits, sizeof(float));
+    }
+    return out;
+}
+
+struct PreparedImageMeta {
+    uint64_t hash = 0;
+    int n_tokens = 0;
+};
+
+struct MultimodalSpan {
+    PatchSegmentKind kind = PatchSegmentKind::TextTokens;
+    std::size_t segment_index = 0;
+    std::size_t image_index = 0;
+    int start_pos = 0;
+    int len = 0;
+};
+
+struct MultimodalPlan {
+    std::vector<MultimodalSpan> spans;
+    std::vector<int32_t> expanded_ids;
+    int total_tokens = 0;
+    bool tail_is_text = false;
+};
+
+inline bool build_multimodal_plan(const PatchPlan& patch_plan,
+                                  const std::vector<PreparedImageMeta>& img_meta,
+                                  int32_t vocab_size,
+                                  int max_ctx,
+                                  MultimodalPlan& out,
+                                  std::string& err) {
+    out = MultimodalPlan{};
+    out.spans.reserve(patch_plan.segments.size());
+    int64_t pos = 0;
+    for (std::size_t s = 0; s < patch_plan.segments.size(); ++s) {
+        const PatchSegment& seg = patch_plan.segments[s];
+        MultimodalSpan sp;
+        sp.kind = seg.kind;
+        sp.segment_index = s;
+        sp.start_pos = static_cast<int>(pos);
+        if (seg.kind == PatchSegmentKind::TextTokens) {
+            const int64_t len64 = static_cast<int64_t>(seg.tokens.size());
+            if (len64 == 0) continue;
+            if (len64 > static_cast<int64_t>(INT32_MAX) - pos || pos + len64 > static_cast<int64_t>(max_ctx)) {
+                err = "expanded multimodal prompt exceeds context limit";
+                return false;
+            }
+            sp.len = static_cast<int>(len64);
+            out.expanded_ids.insert(out.expanded_ids.end(), seg.tokens.begin(), seg.tokens.end());
+            pos += len64;
+        } else {
+            if (seg.image_index >= img_meta.size()) {
+                err = "multimodal image index out of range";
+                return false;
+            }
+            const PreparedImageMeta& im = img_meta[seg.image_index];
+            if (im.n_tokens <= 0) {
+                err = "prepared image has zero tokens";
+                return false;
+            }
+            const int64_t len64 = static_cast<int64_t>(im.n_tokens);
+            if (len64 > static_cast<int64_t>(INT32_MAX) - pos || pos + len64 > static_cast<int64_t>(max_ctx)) {
+                err = "expanded multimodal prompt exceeds context limit";
+                return false;
+            }
+            sp.image_index = seg.image_index;
+            sp.len = im.n_tokens;
+            out.expanded_ids.reserve(out.expanded_ids.size() + static_cast<std::size_t>(im.n_tokens));
+            for (int t = 0; t < im.n_tokens; ++t) {
+                out.expanded_ids.push_back(make_vision_prefix_id(im.hash, t, vocab_size));
+            }
+            pos += len64;
+        }
+        out.spans.push_back(sp);
+    }
+    out.total_tokens = static_cast<int>(pos);
+    out.tail_is_text = (!out.spans.empty() && out.spans.back().kind == PatchSegmentKind::TextTokens &&
+                        out.spans.back().len > 0);
+    return true;
+}
+
+// Clamp matched prefix length so we never split inside an image span and always keep >= 1 tail token.
+inline int clamp_multimodal_prefix_reuse(const MultimodalPlan& plan, int matched) noexcept {
+    if (matched <= 0 || plan.total_tokens <= 1 || !plan.tail_is_text) return 0;
+    int c = std::min(matched, plan.total_tokens - 1);
+    for (const MultimodalSpan& sp : plan.spans) {
+        if (sp.kind == PatchSegmentKind::Image) {
+            const int end_pos = sp.start_pos + sp.len;
+            if (c > sp.start_pos && c < end_pos) {
+                c = sp.start_pos;
+                break;
+            }
+        }
+    }
+    return std::max(0, c);
+}
+
+// Match longest cached prefix valid for the target SWA ring (DFlash draft ring never wipes target cache!).
+inline int match_target_prefix_ids(const std::vector<int32_t>& cached_prompt,
+                                   const std::vector<int32_t>& next_ids,
+                                   bool allow_reuse,
+                                   const std::function<int(int)>& clamp_fn,
+                                   int target_sw_win,
+                                   int target_swa_ring_cap,
+                                   int64_t target_swa_oldest) noexcept {
+    if (!allow_reuse || cached_prompt.empty() || next_ids.size() <= 1u) return 0;
+    const int lim = static_cast<int>(std::min(next_ids.size() - 1u, cached_prompt.size()));
+    int matched = 0;
+    while (matched < lim && cached_prompt[static_cast<std::size_t>(matched)] == next_ids[static_cast<std::size_t>(matched)]) {
+        ++matched;
+    }
+    if (clamp_fn) matched = std::clamp(clamp_fn(matched), 0, lim);
+    if (matched > 0 && target_swa_ring_cap > 0 && target_swa_oldest > 0) {
+        const int64_t earliest_target = std::max<int64_t>(
+            0, static_cast<int64_t>(matched) + 1 - static_cast<int64_t>(target_sw_win));
+        if (earliest_target < target_swa_oldest) return 0;
+    }
+    return matched;
+}
+
+// Compute the valid draft KV lower bound when resuming from `cached` (never forces target cache wipe!).
+inline int64_t compute_draft_resume_floor(int cached, int64_t draft_kv_oldest, int64_t draft_kv_valid_from) noexcept {
+    if (cached <= 0) return 0;
+    const int64_t df_floor = std::max(draft_kv_oldest, draft_kv_valid_from);
+    return (df_floor >= static_cast<int64_t>(cached)) ? static_cast<int64_t>(cached) : df_floor;
+}
+
+// Validate explicit pos0 continuation for prefill_tokens / ingest_embeddings / generate.
+inline const char* validate_explicit_continuation(int pos0, int64_t end64, int max_ctx,
+                                                  bool kv_corrupted, int kv_valid_end,
+                                                  int target_sw_win, int target_swa_ring_cap,
+                                                  int64_t target_swa_oldest) noexcept {
+    if (pos0 < 0 || end64 < pos0 || end64 > static_cast<int64_t>(max_ctx)) {
+        return "Explicit pos0 exceeds max_context";
+    }
+    if (pos0 > 0) {
+        if (kv_corrupted) {
+            return "KV cache invalidated by previous cancellation; start from pos0=0";
+        }
+        if (pos0 > kv_valid_end) {
+            return "Explicit pos0 exceeds initialized KV extent";
+        }
+        if (target_swa_ring_cap > 0 && target_swa_oldest > 0) {
+            const int64_t earliest = std::max<int64_t>(
+                0, static_cast<int64_t>(pos0) + 1 - static_cast<int64_t>(target_sw_win));
+            if (earliest < target_swa_oldest) {
+                return "Explicit pos0 needs SWA keys older than the live ring";
+            }
+        }
+    }
+    return nullptr;
+}
 
 } // namespace strata::glimmer

@@ -66,9 +66,9 @@ export function orderDsv41Sizes<T extends { model: string; offered?: boolean; in
 }
 
 const DSV41_LABELS: Record<string, string> = {
-  'GSQ-RCO-IQ1_S': 'GSQ-RCO IQ1_S (1.50 bpw)',
-  'GSQ-RCO-IQ1_M': 'GSQ-RCO IQ1_M (1.75 bpw)',
-  'GSQ-RCO-IQ2_XXS': 'GSQ-RCO IQ2_XXS (2.00 bpw)',
+  'GSQ-RCO-IQ1_S': 'GSQ-RCO · IQ1_S',
+  'GSQ-RCO-IQ1_M': 'GSQ-RCO · IQ1_M',
+  'GSQ-RCO-IQ2_XXS': 'GSQ-RCO · IQ2_XXS',
 };
 
 export function dsv41VersionLabel(model: string): string {

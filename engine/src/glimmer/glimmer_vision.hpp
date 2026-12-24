@@ -133,6 +133,15 @@ public:
     int patch_size() const { return patch_size_; }
     int merge_size() const { return merge_size_; }
 
+    // Encode an in-memory PNG/JPEG/BMP byte buffer into [n_tokens, proj_dim] float32 embeddings.
+    bool encode_image_bytes(const uint8_t* bytes, size_t n_bytes, VisionImageResult& out, std::string& err,
+                            const std::function<bool()>& should_cancel = nullptr) const;
+
+    // Encode in-memory image bytes with optional per-stage trace capture (never alters arithmetic).
+    bool encode_image_bytes_traced(const uint8_t* bytes, size_t n_bytes, VisionImageResult& out,
+                                   VisionTrace* trace, std::string& err,
+                                   const std::function<bool()>& should_cancel = nullptr) const;
+
     // Encode a PNG/JPEG/BMP image file into [n_tokens, proj_dim] float32 embeddings.
     // Optional `should_cancel` callback is polled periodically; if it returns true, encoding
     // aborts cleanly with err="cancelled" and returns false.

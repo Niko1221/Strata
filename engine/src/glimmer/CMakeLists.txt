@@ -106,6 +106,11 @@ endif()
 
 # ---- Apple Silicon Metal 3/4 Build Branch (M1..M5, ZERO +i8mm flags for M1 safety!) ----
 if(APPLE)
+  set(_glimmer_osx_deploy "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+  if(NOT _glimmer_osx_deploy OR _glimmer_osx_deploy STREQUAL "")
+    set(_glimmer_osx_deploy "15.0")
+  endif()
+
   set(_glimmer_metal_gen_dir "${CMAKE_CURRENT_BINARY_DIR}/metal_gen")
   file(MAKE_DIRECTORY "${_glimmer_metal_gen_dir}")
 
@@ -116,24 +121,24 @@ if(APPLE)
 
   add_custom_command(
     OUTPUT "${_glimmer_metal_quant_air}"
-    COMMAND xcrun -sdk macosx metal -std=metal3.1 -O3
+    COMMAND xcrun -sdk macosx metal -std=metal3.1 -mmacosx-version-min=${_glimmer_osx_deploy} -O3
             -I "${_glimmer_engine_root}/include"
             -c "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_quant.metal"
             -o "${_glimmer_metal_quant_air}"
     DEPENDS
       "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_quant.metal"
       "${_glimmer_engine_root}/include/strata/quant/strata-quant-common.h"
-    COMMENT "Compiling Metal shader glimmer_quant.metal"
+    COMMENT "Compiling Metal shader glimmer_quant.metal (macosx${_glimmer_osx_deploy})"
     VERBATIM
   )
 
   add_custom_command(
     OUTPUT "${_glimmer_metal_ops_air}"
-    COMMAND xcrun -sdk macosx metal -std=metal3.1 -O3
+    COMMAND xcrun -sdk macosx metal -std=metal3.1 -mmacosx-version-min=${_glimmer_osx_deploy} -O3
             -c "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_ops.metal"
             -o "${_glimmer_metal_ops_air}"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_ops.metal"
-    COMMENT "Compiling Metal shader glimmer_ops.metal"
+    COMMENT "Compiling Metal shader glimmer_ops.metal (macosx${_glimmer_osx_deploy})"
     VERBATIM
   )
 
@@ -215,6 +220,15 @@ if(APPLE)
     )
     enable_testing()
     add_test(NAME glimmer_metal_tests COMMAND glimmer_metal_tests)
+
+    add_executable(glimmer_protocol_tests
+      tests/glimmer_protocol_tests.cpp
+    )
+    target_include_directories(glimmer_protocol_tests PRIVATE ${_glimmer_metal_includes})
+    set_target_properties(glimmer_protocol_tests PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    )
+    add_test(NAME glimmer_protocol_tests COMMAND glimmer_protocol_tests)
   endif()
 
   return()
@@ -485,6 +499,18 @@ endif()
 set_target_properties(strata-glimmer PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
 )
+
+if(STRATA_BUILD_TESTS)
+  add_executable(glimmer_protocol_tests
+    tests/glimmer_protocol_tests.cpp
+  )
+  target_include_directories(glimmer_protocol_tests PRIVATE ${_glimmer_includes})
+  set_target_properties(glimmer_protocol_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+  )
+  enable_testing()
+  add_test(NAME glimmer_protocol_tests COMMAND glimmer_protocol_tests)
+endif()
 
 if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
   add_executable(glimmer_unit_tests

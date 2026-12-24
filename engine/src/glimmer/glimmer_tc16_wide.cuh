@@ -168,6 +168,35 @@ __device__ __forceinline__ void stage_act_k256_1s(
     }
 }
 
+// Stage BN x 16 raw Q81Block activations (576 B/token) via 16B cp.async.ca into bank-conflict-free
+// 592 B-strided SMEM (148 words == 20 mod 32). Magic mul (idx * 1821) >> 16 avoids persistent loop regs.
+template <int BN>
+__device__ __forceinline__ void stage_act_raw592_k512(
+    const uint8_t* xraw_tile, int pair, int tid, size_t xrow_bytes, int T_cur,
+    uint8_t (&s_raw)[BN][592]) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    static_assert(BN == 16, "stage_act_raw592_k512 requires BN == 16");
+    constexpr int N_IT = (BN * 36 + 255) / 256;
+    const size_t poff = static_cast<size_t>(pair) * 576u;
+#pragma unroll
+    for (int k = 0; k < N_IT; ++k) {
+        const int idx = tid + k * 256;
+        if (idx < BN * 36) {
+            const int tk = (idx * 1821) >> 16; // exact idx / 36 for 0 <= idx < 576
+            const int seg = idx - tk * 36;
+            const bool ok = (tk < T_cur);
+            const unsigned sd = static_cast<unsigned>(__cvta_generic_to_shared(&s_raw[tk][seg * 16]));
+            const uint8_t* gs = xraw_tile + static_cast<size_t>(ok ? tk : 0) * xrow_bytes + poff + seg * 16;
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;"
+                         :: "r"(sd), "l"(gs), "r"(ok ? 16 : 0) : "memory");
+        }
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+#else
+    (void)xraw_tile; (void)pair; (void)tid; (void)xrow_bytes; (void)T_cur; (void)s_raw;
+#endif
+}
+
 // Single-buffered 512-col (16 Q81Blocks / token) activation staging with transposed __half dx
 // and exact int16 sub-block sums:
 //   SUM_MODE == 0: none
@@ -942,7 +971,7 @@ __global__ void __launch_bounds__(256) k_tc16_splitk_reduce_f4(
 // ============================================================================
 // 2. IQ3_XXS (18, 98B) / IQ3_S (21, 110B): K=512 cp.async.cg slab, BM=16/32/64
 // ============================================================================
-template <int QTYPE, int RM, int NTILES, bool SPLIT_K = false>
+template <int QTYPE, int RM, int NTILES, bool SPLIT_K = false, bool USE_RAW592 = false>
 __global__ void __launch_bounds__(256) k_tc16_iq3_wide(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T, int num_splits = 1) {
@@ -950,7 +979,9 @@ __global__ void __launch_bounds__(256) k_tc16_iq3_wide(
     static_assert(QTYPE == 18 || QTYPE == 21, "IQ3_XXS or IQ3_S");
     constexpr int BM = RM * 16;
     constexpr int BN = NTILES * 8;
-    constexpr int ACT_STAGES = (NTILES == 1) ? 2 : 1;
+    constexpr int ACT_STAGES = (USE_RAW592 || NTILES != 1) ? 1 : 2;
+    constexpr int ACT_BN = USE_RAW592 ? 1 : BN;
+    constexpr int RAW_BN = USE_RAW592 ? BN : 1;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
     const int t_rem = T - t_base;
     if (t_rem <= 0) return;
@@ -973,6 +1004,8 @@ __global__ void __launch_bounds__(256) k_tc16_iq3_wide(
     const uintptr_t w_lo = reinterpret_cast<uintptr_t>(weights);
     const uintptr_t w_hi = w_lo + static_cast<size_t>(n_out) * rbytes;
     const Q81Block* const xq_tile = xq + static_cast<size_t>(t_base) * nb32;
+    const uint8_t* const xraw_tile = reinterpret_cast<const uint8_t*>(xq_tile);
+    const size_t xrow_bytes = static_cast<size_t>(nb32) * 36u;
     float* const y_tile = y + (SPLIT_K ? (static_cast<size_t>(sk) * T + t_base) : static_cast<size_t>(t_base)) * n_out;
 
     __shared__ alignas(16) uint8_t sw[2][BM][STRIDE];
@@ -980,9 +1013,12 @@ __global__ void __launch_bounds__(256) k_tc16_iq3_wide(
     __shared__ alignas(16) uint8_t s_ksigns[128];
     __shared__ union {
         struct {
-            alignas(16) int8_t xq[ACT_STAGES][BN][528];
-            alignas(16) __half dx[ACT_STAGES][16][BN];
+            alignas(16) int8_t xq[ACT_STAGES][ACT_BN][528];
+            alignas(16) __half dx[ACT_STAGES][16][ACT_BN];
         } act;
+        struct {
+            alignas(16) uint8_t raw[RAW_BN][592];
+        } ract;
         float red[8][BN][17];
     } u;
     static_assert(sizeof(sw) + sizeof(s_grid) + sizeof(s_ksigns) + sizeof(u) <= 49152u, "k_tc16_iq3_wide SMEM <= 48 KiB");
@@ -1026,7 +1062,11 @@ __global__ void __launch_bounds__(256) k_tc16_iq3_wide(
     cp_async_slab_wide<RM, PAIR_BYTES, SEGS, STRIDE>(sw[0], w_lo, w_hi, rbytes, m0, n_out, p_beg, w_row0, w_seg);
     pdl::wait();
     pdl::trigger();
-    stage_act_k512<BN, 0>(xq_tile, p_beg, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
+    if constexpr (USE_RAW592) {
+        stage_act_raw592_k512<RAW_BN>(xraw_tile, p_beg, tid, xrow_bytes, T_cur, u.ract.raw);
+    } else {
+        stage_act_k512<ACT_BN, 0>(xq_tile, p_beg, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
+    }
     tc16_cp_async_wait<0>();
     if (tile_has_edge) fixup_slab_edge<RM, PAIR_BYTES, SEGS, STRIDE>(sw[0], w_lo, w_hi, rbytes, m0, n_out, p_beg, w_row0, w_seg);
     __syncthreads();
@@ -1039,8 +1079,8 @@ __global__ void __launch_bounds__(256) k_tc16_iq3_wide(
         const int act_slot = (ACT_STAGES == 2) ? slot : 0;
         if (p + 1 < p_end) {
             cp_async_slab_wide<RM, PAIR_BYTES, SEGS, STRIDE>(sw[next_slot], w_lo, w_hi, rbytes, m0, n_out, p + 1, w_row0, w_seg);
-            if constexpr (ACT_STAGES == 2) {
-                stage_act_k512<BN, 0>(xq_tile, p + 1, tid, nb32, T_cur, u.act.xq[next_slot], u.act.dx[next_slot]);
+            if constexpr (!USE_RAW592 && ACT_STAGES == 2) {
+                stage_act_k512<ACT_BN, 0>(xq_tile, p + 1, tid, nb32, T_cur, u.act.xq[next_slot], u.act.dx[next_slot]);
             }
         }
         const uint32_t p_mod = static_cast<uint32_t>((p * (PAIR_BYTES & 15)) & 15);
@@ -1058,12 +1098,20 @@ __global__ void __launch_bounds__(256) k_tc16_iq3_wide(
 #pragma unroll
                 for (int nt = 0; nt < NTILES; ++nt) {
                     const int tg = nt * 8 + g;
-                    b0_h[nt] = *reinterpret_cast<const uint32_t*>(&u.act.xq[act_slot][tg][b_act * 32 + tig * 4]);
-                    b1_h[nt] = *reinterpret_cast<const uint32_t*>(&u.act.xq[act_slot][tg][b_act * 32 + 16 + tig * 4]);
                     const int t0 = nt * 8 + 2 * tig;
-                    const half2 hdx = *reinterpret_cast<const half2*>(&u.act.dx[act_slot][b_act][t0]);
-                    dx0_h[nt] = __low2float(hdx);
-                    dx1_h[nt] = __high2float(hdx);
+                    if constexpr (USE_RAW592) {
+                        const int boff = b_act * 36;
+                        b0_h[nt] = *reinterpret_cast<const uint32_t*>(&u.ract.raw[tg][boff + 4 + tig * 4]);
+                        b1_h[nt] = *reinterpret_cast<const uint32_t*>(&u.ract.raw[tg][boff + 4 + 16 + tig * 4]);
+                        dx0_h[nt] = __half2float(*reinterpret_cast<const __half*>(&u.ract.raw[t0][boff]));
+                        dx1_h[nt] = __half2float(*reinterpret_cast<const __half*>(&u.ract.raw[t0 + 1][boff]));
+                    } else {
+                        b0_h[nt] = *reinterpret_cast<const uint32_t*>(&u.act.xq[act_slot][tg][b_act * 32 + tig * 4]);
+                        b1_h[nt] = *reinterpret_cast<const uint32_t*>(&u.act.xq[act_slot][tg][b_act * 32 + 16 + tig * 4]);
+                        const half2 hdx = *reinterpret_cast<const half2*>(&u.act.dx[act_slot][b_act][t0]);
+                        dx0_h[nt] = __low2float(hdx);
+                        dx1_h[nt] = __high2float(hdx);
+                    }
                 }
             }
 #pragma unroll
@@ -1134,9 +1182,12 @@ __global__ void __launch_bounds__(256) k_tc16_iq3_wide(
             }
         }
         if (p + 1 < p_end) {
-            if constexpr (ACT_STAGES == 1) {
+            if constexpr (USE_RAW592) {
                 __syncthreads();
-                stage_act_k512<BN, 0>(xq_tile, p + 1, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
+                stage_act_raw592_k512<RAW_BN>(xraw_tile, p + 1, tid, xrow_bytes, T_cur, u.ract.raw);
+            } else if constexpr (ACT_STAGES == 1) {
+                __syncthreads();
+                stage_act_k512<ACT_BN, 0>(xq_tile, p + 1, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
             }
             tc16_cp_async_wait<0>();
             if (tile_has_edge) fixup_slab_edge<RM, PAIR_BYTES, SEGS, STRIDE>(sw[next_slot], w_lo, w_hi, rbytes, m0, n_out, p + 1, w_row0, w_seg);
@@ -1152,7 +1203,7 @@ __global__ void __launch_bounds__(256) k_tc16_iq3_wide(
 // ============================================================================
 // 3. IQ2_S (22, 82B): K=512 cp.async.cg slab + split SMEM s_grid[2][1024] (NTILES<=4) + 1-barrier DB act
 // ============================================================================
-template <int RM, int NTILES, bool SPLIT_K = false>
+template <int RM, int NTILES, bool SPLIT_K = false, bool USE_RAW592 = false>
 __global__ void __launch_bounds__(256) k_tc16_iq2s_wide(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T, int num_splits = 1) {
@@ -1160,6 +1211,8 @@ __global__ void __launch_bounds__(256) k_tc16_iq2s_wide(
     constexpr int BM = RM * 16;
     constexpr int BN = NTILES * 8;
     constexpr int ACT_STAGES = 1;
+    constexpr int ACT_BN = USE_RAW592 ? 1 : BN;
+    constexpr int RAW_BN = USE_RAW592 ? BN : 1;
     constexpr bool USE_SMEM_GRID = (NTILES <= 4);
     const int t_base = static_cast<int>(blockIdx.y) * BN;
     const int t_rem = T - t_base;
@@ -1182,15 +1235,20 @@ __global__ void __launch_bounds__(256) k_tc16_iq2s_wide(
     const uintptr_t w_lo = reinterpret_cast<uintptr_t>(weights);
     const uintptr_t w_hi = w_lo + static_cast<size_t>(n_out) * rbytes;
     const Q81Block* const xq_tile = xq + static_cast<size_t>(t_base) * nb32;
+    const uint8_t* const xraw_tile = reinterpret_cast<const uint8_t*>(xq_tile);
+    const size_t xrow_bytes = static_cast<size_t>(nb32) * 36u;
     float* const y_tile = y + (SPLIT_K ? (static_cast<size_t>(sk) * T + t_base) : static_cast<size_t>(t_base)) * n_out;
 
     __shared__ alignas(16) uint8_t sw[2][BM][STRIDE];
     __shared__ alignas(16) uint32_t s_grid[2][USE_SMEM_GRID ? 1024 : 1];
     __shared__ union {
         struct {
-            alignas(16) int8_t xq[ACT_STAGES][BN][528];
-            alignas(16) __half dx[ACT_STAGES][16][BN];
+            alignas(16) int8_t xq[ACT_STAGES][ACT_BN][528];
+            alignas(16) __half dx[ACT_STAGES][16][ACT_BN];
         } act;
+        struct {
+            alignas(16) uint8_t raw[RAW_BN][592];
+        } ract;
         float red[8][BN][17];
     } u;
     static_assert(sizeof(sw) + sizeof(s_grid) + sizeof(u) <= 49152u, "k_tc16_iq2s_wide SMEM <= 48 KiB");
@@ -1231,7 +1289,11 @@ __global__ void __launch_bounds__(256) k_tc16_iq2s_wide(
     cp_async_slab_wide<RM, PAIR_BYTES, SEGS, STRIDE>(sw[0], w_lo, w_hi, rbytes, m0, n_out, p_beg, w_row0, w_seg);
     pdl::wait();
     pdl::trigger();
-    stage_act_k512<BN, 0>(xq_tile, p_beg, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
+    if constexpr (USE_RAW592) {
+        stage_act_raw592_k512<RAW_BN>(xraw_tile, p_beg, tid, xrow_bytes, T_cur, u.ract.raw);
+    } else {
+        stage_act_k512<ACT_BN, 0>(xq_tile, p_beg, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
+    }
     tc16_cp_async_wait<0>();
     if (tile_has_edge) fixup_slab_edge<RM, PAIR_BYTES, SEGS, STRIDE>(sw[0], w_lo, w_hi, rbytes, m0, n_out, p_beg, w_row0, w_seg);
     __syncthreads();
@@ -1246,8 +1308,8 @@ __global__ void __launch_bounds__(256) k_tc16_iq2s_wide(
         const int act_slot = (ACT_STAGES == 2) ? slot : 0;
         if (p + 1 < p_end) {
             cp_async_slab_wide<RM, PAIR_BYTES, SEGS, STRIDE>(sw[next_slot], w_lo, w_hi, rbytes, m0, n_out, p + 1, w_row0, w_seg);
-            if constexpr (ACT_STAGES == 2) {
-                stage_act_k512<BN, 0>(xq_tile, p + 1, tid, nb32, T_cur, u.act.xq[next_slot], u.act.dx[next_slot]);
+            if constexpr (!USE_RAW592 && ACT_STAGES == 2) {
+                stage_act_k512<ACT_BN, 0>(xq_tile, p + 1, tid, nb32, T_cur, u.act.xq[next_slot], u.act.dx[next_slot]);
             }
         }
         const uint32_t p_mod = static_cast<uint32_t>((p * (PAIR_BYTES & 15)) & 15);
@@ -1260,9 +1322,15 @@ __global__ void __launch_bounds__(256) k_tc16_iq2s_wide(
 #pragma unroll
                 for (int nt = 0; nt < NTILES; ++nt) {
                     const int t0 = nt * 8 + 2 * tig;
-                    const half2 hdx = *reinterpret_cast<const half2*>(&u.act.dx[act_slot][b_act][t0]);
-                    dx0_h[nt] = __low2float(hdx);
-                    dx1_h[nt] = __high2float(hdx);
+                    if constexpr (USE_RAW592) {
+                        const int boff = b_act * 36;
+                        dx0_h[nt] = __half2float(*reinterpret_cast<const __half*>(&u.ract.raw[t0][boff]));
+                        dx1_h[nt] = __half2float(*reinterpret_cast<const __half*>(&u.ract.raw[t0 + 1][boff]));
+                    } else {
+                        const half2 hdx = *reinterpret_cast<const half2*>(&u.act.dx[act_slot][b_act][t0]);
+                        dx0_h[nt] = __low2float(hdx);
+                        dx1_h[nt] = __high2float(hdx);
+                    }
                 }
             }
             float d0_r[RM], d1_r[RM];
@@ -1291,7 +1359,11 @@ __global__ void __launch_bounds__(256) k_tc16_iq2s_wide(
 #pragma unroll
                     for (int nt = 0; nt < NTILES; ++nt) {
                         const int tg = nt * 8 + g;
-                        b0_h[nt] = *reinterpret_cast<const uint32_t*>(&u.act.xq[act_slot][tg][b_act * 32 + h16 * 16 + tig * 4]);
+                        if constexpr (USE_RAW592) {
+                            b0_h[nt] = *reinterpret_cast<const uint32_t*>(&u.ract.raw[tg][b_act * 36 + 4 + h16 * 16 + tig * 4]);
+                        } else {
+                            b0_h[nt] = *reinterpret_cast<const uint32_t*>(&u.act.xq[act_slot][tg][b_act * 32 + h16 * 16 + tig * 4]);
+                        }
                     }
                 }
 #pragma unroll
@@ -1335,9 +1407,12 @@ __global__ void __launch_bounds__(256) k_tc16_iq2s_wide(
             }
         }
         if (p + 1 < p_end) {
-            if constexpr (ACT_STAGES == 1) {
+            if constexpr (USE_RAW592) {
                 __syncthreads();
-                stage_act_k512<BN, 0>(xq_tile, p + 1, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
+                stage_act_raw592_k512<RAW_BN>(xraw_tile, p + 1, tid, xrow_bytes, T_cur, u.ract.raw);
+            } else if constexpr (ACT_STAGES == 1) {
+                __syncthreads();
+                stage_act_k512<ACT_BN, 0>(xq_tile, p + 1, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
             }
             tc16_cp_async_wait<0>();
             if (tile_has_edge) fixup_slab_edge<RM, PAIR_BYTES, SEGS, STRIDE>(sw[next_slot], w_lo, w_hi, rbytes, m0, n_out, p + 1, w_row0, w_seg);
@@ -1353,14 +1428,16 @@ __global__ void __launch_bounds__(256) k_tc16_iq2s_wide(
 // ============================================================================
 // 4. IQ2_XS (17, 74B): K=512 cp.async.cg slab + split SMEM s_grid[2][512] + 1-barrier DB act
 // ============================================================================
-template <int RM, int NTILES, bool SPLIT_K = false>
+template <int RM, int NTILES, bool SPLIT_K = false, bool USE_RAW592 = false>
 __global__ void __launch_bounds__(256) k_tc16_iq2xs_wide(
     const uint8_t* __restrict__ weights, const Q81Block* xq, float* y,
     int n_in, int n_out, int T, int num_splits = 1) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && (__CUDA_ARCH__ != 800)
     constexpr int BM = RM * 16;
     constexpr int BN = NTILES * 8;
-    constexpr int ACT_STAGES = (NTILES <= 2) ? 2 : 1;
+    constexpr int ACT_STAGES = (!USE_RAW592 && NTILES <= 2) ? 2 : 1;
+    constexpr int ACT_BN = USE_RAW592 ? 1 : BN;
+    constexpr int RAW_BN = USE_RAW592 ? BN : 1;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
     const int t_rem = T - t_base;
     if (t_rem <= 0) return;
@@ -1382,6 +1459,8 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xs_wide(
     const uintptr_t w_lo = reinterpret_cast<uintptr_t>(weights);
     const uintptr_t w_hi = w_lo + static_cast<size_t>(n_out) * rbytes;
     const Q81Block* const xq_tile = xq + static_cast<size_t>(t_base) * nb32;
+    const uint8_t* const xraw_tile = reinterpret_cast<const uint8_t*>(xq_tile);
+    const size_t xrow_bytes = static_cast<size_t>(nb32) * 36u;
     float* const y_tile = y + (SPLIT_K ? (static_cast<size_t>(sk) * T + t_base) : static_cast<size_t>(t_base)) * n_out;
 
     __shared__ alignas(16) uint8_t sw[2][BM][STRIDE];
@@ -1389,9 +1468,12 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xs_wide(
     __shared__ alignas(16) uint8_t s_ksigns[128];
     __shared__ union {
         struct {
-            alignas(16) int8_t xq[ACT_STAGES][BN][528];
-            alignas(16) __half dx[ACT_STAGES][16][BN];
+            alignas(16) int8_t xq[ACT_STAGES][ACT_BN][528];
+            alignas(16) __half dx[ACT_STAGES][16][ACT_BN];
         } act;
+        struct {
+            alignas(16) uint8_t raw[RAW_BN][592];
+        } ract;
         float red[8][BN][17];
     } u;
     static_assert(sizeof(sw) + sizeof(s_grid) + sizeof(s_ksigns) + sizeof(u) <= 49152u, "k_tc16_iq2xs_wide SMEM <= 48 KiB");
@@ -1431,7 +1513,11 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xs_wide(
     cp_async_slab_wide<RM, PAIR_BYTES, SEGS, STRIDE>(sw[0], w_lo, w_hi, rbytes, m0, n_out, p_beg, w_row0, w_seg);
     pdl::wait();
     pdl::trigger();
-    stage_act_k512<BN, 0>(xq_tile, p_beg, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
+    if constexpr (USE_RAW592) {
+        stage_act_raw592_k512<RAW_BN>(xraw_tile, p_beg, tid, xrow_bytes, T_cur, u.ract.raw);
+    } else {
+        stage_act_k512<ACT_BN, 0>(xq_tile, p_beg, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
+    }
     tc16_cp_async_wait<0>();
     if (tile_has_edge) fixup_slab_edge<RM, PAIR_BYTES, SEGS, STRIDE>(sw[0], w_lo, w_hi, rbytes, m0, n_out, p_beg, w_row0, w_seg);
     __syncthreads();
@@ -1445,8 +1531,8 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xs_wide(
         const int act_slot = (ACT_STAGES == 2) ? slot : 0;
         if (p + 1 < p_end) {
             cp_async_slab_wide<RM, PAIR_BYTES, SEGS, STRIDE>(sw[next_slot], w_lo, w_hi, rbytes, m0, n_out, p + 1, w_row0, w_seg);
-            if constexpr (ACT_STAGES == 2) {
-                stage_act_k512<BN, 0>(xq_tile, p + 1, tid, nb32, T_cur, u.act.xq[next_slot], u.act.dx[next_slot]);
+            if constexpr (!USE_RAW592 && ACT_STAGES == 2) {
+                stage_act_k512<ACT_BN, 0>(xq_tile, p + 1, tid, nb32, T_cur, u.act.xq[next_slot], u.act.dx[next_slot]);
             }
         }
         const uint32_t p_mod = static_cast<uint32_t>((p * (PAIR_BYTES & 15)) & 15);
@@ -1463,9 +1549,15 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xs_wide(
 #pragma unroll
                 for (int nt = 0; nt < NTILES; ++nt) {
                     const int t0 = nt * 8 + 2 * tig;
-                    const half2 hdx = *reinterpret_cast<const half2*>(&u.act.dx[act_slot][b_act][t0]);
-                    dx0_h[nt] = __low2float(hdx);
-                    dx1_h[nt] = __high2float(hdx);
+                    if constexpr (USE_RAW592) {
+                        const int boff = b_act * 36;
+                        dx0_h[nt] = __half2float(*reinterpret_cast<const __half*>(&u.ract.raw[t0][boff]));
+                        dx1_h[nt] = __half2float(*reinterpret_cast<const __half*>(&u.ract.raw[t0 + 1][boff]));
+                    } else {
+                        const half2 hdx = *reinterpret_cast<const half2*>(&u.act.dx[act_slot][b_act][t0]);
+                        dx0_h[nt] = __low2float(hdx);
+                        dx1_h[nt] = __high2float(hdx);
+                    }
                 }
             }
             float d0_r[RM], d1_r[RM];
@@ -1491,7 +1583,11 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xs_wide(
 #pragma unroll
                     for (int nt = 0; nt < NTILES; ++nt) {
                         const int tg = nt * 8 + g;
-                        b0_h[nt] = *reinterpret_cast<const uint32_t*>(&u.act.xq[act_slot][tg][b_act * 32 + h16 * 16 + tig * 4]);
+                        if constexpr (USE_RAW592) {
+                            b0_h[nt] = *reinterpret_cast<const uint32_t*>(&u.ract.raw[tg][b_act * 36 + 4 + h16 * 16 + tig * 4]);
+                        } else {
+                            b0_h[nt] = *reinterpret_cast<const uint32_t*>(&u.act.xq[act_slot][tg][b_act * 32 + h16 * 16 + tig * 4]);
+                        }
                     }
                 }
 #pragma unroll
@@ -1535,9 +1631,12 @@ __global__ void __launch_bounds__(256) k_tc16_iq2xs_wide(
             }
         }
         if (p + 1 < p_end) {
-            if constexpr (ACT_STAGES == 1) {
+            if constexpr (USE_RAW592) {
                 __syncthreads();
-                stage_act_k512<BN, 0>(xq_tile, p + 1, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
+                stage_act_raw592_k512<RAW_BN>(xraw_tile, p + 1, tid, xrow_bytes, T_cur, u.ract.raw);
+            } else if constexpr (ACT_STAGES == 1) {
+                __syncthreads();
+                stage_act_k512<ACT_BN, 0>(xq_tile, p + 1, tid, nb32, T_cur, u.act.xq[0], u.act.dx[0]);
             }
             tc16_cp_async_wait<0>();
             if (tile_has_edge) fixup_slab_edge<RM, PAIR_BYTES, SEGS, STRIDE>(sw[next_slot], w_lo, w_hi, rbytes, m0, n_out, p + 1, w_row0, w_seg);
@@ -4390,6 +4489,11 @@ inline bool launch_tc16_wide(int qtype, const void* weights, const void* x_q8_1,
     return cudaGetLastError() == cudaSuccess; \
 } while (0)
 
+    // SM120a Raw-592 cp.async.ca activation staging for large T=9..16 IQ3_S/IQ3_XXS/IQ2_XS/IQ2_S GEMMs.
+    const bool use_raw592 = (bm >= 32 && T > 8 && T <= 16 && (K >= 19968 || N >= 19968) &&
+                             ((reinterpret_cast<uintptr_t>(x_q8_1) & 15u) == 0u) &&
+                             tc16_current_sm_version() >= 120);
+
     switch (qtype) {
     case 8:
         if (!a16) return false;
@@ -4416,11 +4520,16 @@ inline bool launch_tc16_wide(int qtype, const void* weights, const void* x_q8_1,
         LAUNCH_W_MAX32_1P64_SK(wide::k_tc16_iq2xxs_wide);
     case 17:
         if (!k512) return false;
+        if (use_raw592) {
+            pdl::launch(wide::k_tc16_iq2xs_wide<2, 2, false, true>, dim3(gx32, gy16), dim3(256), 0, s, w, x, y, K, N, T, 1);
+            return cudaGetLastError() == cudaSuccess;
+        }
         LAUNCH_W_MAX32_1P64_SK(wide::k_tc16_iq2xs_wide);
     case 18:
         if (!k512 || tc16_current_sm_version() == 89) return false;
         if (bm >= 32) {
             if (T <= 8)       pdl::launch(wide::k_tc16_iq3_wide<18, 2, 1, false>, dim3(gx32, 1), dim3(256), 0, s, w, x, y, K, N, T, 1);
+            else if (use_raw592) pdl::launch(wide::k_tc16_iq3_wide<18, 2, 2, false, true>, dim3(gx32, gy16), dim3(256), 0, s, w, x, y, K, N, T, 1);
             else              pdl::launch(wide::k_tc16_iq3_wide<18, 2, 2, false>, dim3(gx32, gy16), dim3(256), 0, s, w, x, y, K, N, T, 1);
         } else {
             if (T <= 8)       pdl::launch(wide::k_tc16_iq3_wide<18, 1, 1, false>, dim3(gx, 1), dim3(256), 0, s, w, x, y, K, N, T, 1);
@@ -4436,6 +4545,7 @@ inline bool launch_tc16_wide(int qtype, const void* weights, const void* x_q8_1,
         if (!k512 || tc16_current_sm_version() == 89) return false;
         if (bm >= 32) {
             if (T <= 8)       pdl::launch(wide::k_tc16_iq3_wide<21, 2, 1, false>, dim3(gx32, 1), dim3(256), 0, s, w, x, y, K, N, T, 1);
+            else if (use_raw592) pdl::launch(wide::k_tc16_iq3_wide<21, 2, 2, false, true>, dim3(gx32, gy16), dim3(256), 0, s, w, x, y, K, N, T, 1);
             else              pdl::launch(wide::k_tc16_iq3_wide<21, 2, 2, false>, dim3(gx32, gy16), dim3(256), 0, s, w, x, y, K, N, T, 1);
         } else {
             if (T <= 8)       pdl::launch(wide::k_tc16_iq3_wide<21, 1, 1, false>, dim3(gx, 1), dim3(256), 0, s, w, x, y, K, N, T, 1);
@@ -4446,6 +4556,10 @@ inline bool launch_tc16_wide(int qtype, const void* weights, const void* x_q8_1,
         return cudaGetLastError() == cudaSuccess;
     case 22:
         if (!k512) return false;
+        if (use_raw592) {
+            pdl::launch(wide::k_tc16_iq2s_wide<2, 2, false, true>, dim3(gx32, gy16), dim3(256), 0, s, w, x, y, K, N, T, 1);
+            return cudaGetLastError() == cudaSuccess;
+        }
         LAUNCH_W_MAX32_1P64_SK(wide::k_tc16_iq2s_wide);
     case 23:
         if (!k512 || !a16) return false;

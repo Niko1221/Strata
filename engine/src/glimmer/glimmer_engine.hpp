@@ -160,6 +160,28 @@ public:
     // Invalidate cached prompt prefix.
     void invalidate_cache();
 
+#if !defined(STRATA_GLIMMER_SYCL)
+    // Match longest cached prefix against expanded text/multimodal token IDs.
+    int match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
+                            const std::function<int(int)>& clamp_fn = nullptr) const;
+
+    // Single-snapshot image preparation: hashes raw file bytes, hits RAM/disk cache or encodes to canonical BF16.
+    bool prepare_image(const std::string& image_path, uint64_t& out_hash, int& out_tokens,
+                       std::vector<uint16_t>* out_bf16, std::string& err,
+                       const std::function<bool()>& should_cancel = nullptr);
+
+    // Solo generation retaining an explicit expanded prefix (used for multimodal prefix caching).
+    std::vector<int32_t> generate_with_prefix_cache(
+        const std::vector<int32_t>& prompt_ids, int max_tokens,
+        const SampleOptions& opts, bool reuse_prefix,
+        RunStats& stats,
+        const std::function<bool(const std::vector<int32_t>&)>& on_delta,
+        int pos0_override,
+        const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill,
+        const std::vector<int32_t>* penalty_prompt_override,
+        const std::vector<int32_t>* cache_prefix_override);
+#endif
+
     // Solo generation (C1: supports DFlash-2, standalone adaptive Suffix Lookahead, hybrid CPU+GPU FFN, CUDA Graphs).
     std::vector<int32_t> generate(const std::vector<int32_t>& prompt_ids, int max_tokens,
                                   const SampleOptions& opts, bool reuse_prefix,

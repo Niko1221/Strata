@@ -8,6 +8,8 @@
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
 #include "ncx/ncx_gdp_halo_plan.hpp"
+#include "ncx/ncx_iq_codec.cuh"
+#include "ncx/ncx_prefill_clamp.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -3015,6 +3017,143 @@ static bool test_decode_serve_path() {
     return ok;
 }
 
+static bool test_serve_hold_bounds() {
+    bool ok = true;
+    int hn = -1, hid = -1;
+    ok &= nc_parse_serve_hold("49152:35", hn, hid) && hn == 49152 && hid == 35;
+    ok &= nc_parse_serve_hold("1:0", hn, hid) && hn == 1 && hid == 0;
+    hn = 7; hid = 9;
+    ok &= !nc_parse_serve_hold("0:35", hn, hid) && hn == 7 && hid == 9;
+    ok &= !nc_parse_serve_hold("-5:35", hn, hid) && hn == 7 && hid == 9;
+    ok &= !nc_parse_serve_hold("10:-1", hn, hid) && hn == 7 && hid == 9;
+    ok &= !nc_parse_serve_hold("10", hn, hid) && hn == 7 && hid == 9;
+    ok &= !nc_parse_serve_hold(":35", hn, hid) && hn == 7 && hid == 9;
+    ok &= !nc_parse_serve_hold("10:", hn, hid) && hn == 7 && hid == 9;
+    ok &= !nc_parse_serve_hold("10:abc", hn, hid) && hn == 7 && hid == 9;
+
+    // Draft cap near hold / max_new: guarantees gen_cnt + k + 1 <= cap and cur_pos == prompt + cap - 1.
+    ok &= (nc_serve_max_drafts(10, 10) == 0);
+    ok &= (nc_serve_max_drafts(9, 10) == 0);   // 1 token left -> plain 1-token step, no draft
+    ok &= (nc_serve_max_drafts(8, 10) == 1);   // 2 tokens left -> at most 1 draft (+ 1 bonus = 2)
+    ok &= (nc_serve_max_drafts(7, 10) == 2);
+    ok &= (nc_serve_max_drafts(4, 10) == 5);
+    ok &= (nc_serve_max_drafts(0, 100) == 5);
+
+    // Simulate hold lifecycle with SlotHold: stops at hold_n unless hold_id (35 = [/THINK]) is emitted first.
+    auto h = strata::core::slot_hold_from(5, 35, true);
+    ok &= (strata::core::slot_cap(64, h) == 5);
+    ok &= !strata::core::slot_hold_reached(h, 4, 64);
+    ok &= strata::core::slot_hold_reached(h, 5, 64);
+    strata::core::slot_hold_emitted(h, 35);
+    ok &= !h.on && (strata::core::slot_cap(64, h) == 64);
+    ok &= !strata::core::slot_hold_reached(h, 5, 64);
+
+    std::printf("[%s] Serve GEN hold=N:ID parse and draft cap: %s\n", ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "BAD");
+    return ok;
+}
+
+static bool test_random_default_seed() {
+    std::vector<uint64_t> seeds(64);
+    for (uint64_t& s : seeds) s = nc_random_seed();
+    std::sort(seeds.begin(), seeds.end());
+    const size_t uniq = (size_t)(std::unique(seeds.begin(), seeds.end()) - seeds.begin());
+    bool ok = (uniq == seeds.size());
+    std::printf("[%s] Random default seed per serve/HTTP request (64 consecutive draws): unique=%zu/%zu\n",
+                ok ? "PASS/CHECK" : "FAIL", uniq, seeds.size());
+    return ok;
+}
+
+static bool test_ncx_tmax_clamp_11238() {
+    bool ok = true;
+    // Engine::load() clamped Tmax 512 -> 256 at 128K on tight VRAM; callers holding stale 512 must clamp to 256.
+    ok &= (ncx::clamp_prefill_tmax(512, 256) == 256);
+    ok &= (ncx::clamp_prefill_tmax(1024, 256) == 256);
+    ok &= (ncx::clamp_prefill_tmax(128, 256) == 128);
+    ok &= (ncx::clamp_prefill_tmax(0, 256) == 256);
+    ok &= (ncx::clamp_prefill_tmax(-1, 256) == 256);
+
+    // Cold prompts (reused = 0) across all #11238 failure lengths when pp_on = false and Tmax was clamped 512 -> 256.
+    const int lens[] = {19, 62, 256, 282, 371, 512, 720, 4096, 4099, 35022};
+    for (int n : lens) {
+        int o = 0;
+        const int pre_tail = (n >= 20) ? (n - 2) : -1;
+        while (o < n) {
+            // Even if caller mistakenly passed stale ppc=512, hard_cap=engine_tmax=256 clamps every chunk.
+            const int T = ncx::next_serve_prefill_chunk(o, n, pre_tail, 512, 256, false, 0, 256);
+            ok &= (T >= 1 && T <= 256 && o + T <= n);
+            o += T;
+        }
+        ok &= (o == n);
+    }
+
+    // Borrowed pool active (pp_on = true, pp_cap = 1024): allows chunks up to 1024 and avoids T <= 8 mid-prefill.
+    {
+        int o = 0;
+        const int n = 4100;
+        while (o < n) {
+            const int T = ncx::next_serve_prefill_chunk(o, n, -1, 1024, 256, true, 1024, 256);
+            ok &= (T >= 1 && T <= 1024 && o + T <= n);
+            o += T;
+        }
+        ok &= (o == n);
+    }
+
+    std::printf("[%s] ncx clamped Tmax prefill chunking (#11238): %s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool test_iq1s_codec_parity() {
+    bool ok = true;
+    ok &= ncx::is_gguf_iq_code(ncx::DC_IQ1_S);
+    ok &= (ncx::iq_sb_bytes(ncx::DC_IQ1_S) == 50);
+    ok &= (ncx::iq_sb_bytes(ncx::DC_R4_IQ1_32) == 144);
+#if !defined(__CUDACC__) && !defined(STRATA_USE_HIP)
+    std::mt19937 rng(0x191919u);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    double max_err = 0.0;
+    for (int trial = 0; trial < 32; ++trial) {
+        uint8_t sb[50];
+        for (int i = 0; i < 50; ++i) sb[i] = static_cast<uint8_t>(rng() & 0xFFu);
+        // Valid finite FP16 super-scale (0x3400 = 0.25f)
+        sb[0] = 0x00; sb[1] = 0x34;
+        // Exercise all 8 scale levels & both delta signs across the 8 sub-blocks
+        for (int ib = 0; ib < 8; ++ib) {
+            uint16_t hw = static_cast<uint16_t>((rng() & 0x0FFFu) | ((ib & 7) << 12) | ((ib & 1) ? 0x8000u : 0u));
+            sb[34 + ib * 2 + 0] = static_cast<uint8_t>(hw & 0xFFu);
+            sb[34 + ib * 2 + 1] = static_cast<uint8_t>(hw >> 8);
+        }
+        float x[256];
+        for (int i = 0; i < 256; ++i) x[i] = dist(rng);
+
+        // Independent bit-exact reference per GGUF IQ1_S (type 19) spec
+        const double d = 0.25;
+        double ref = 0.0;
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint16_t hw = static_cast<uint16_t>(sb[34 + ib * 2]) | (static_cast<uint16_t>(sb[35 + ib * 2]) << 8);
+            const double dl = d * static_cast<double>(2 * ((hw >> 12) & 7u) + 1);
+            const double delta = (hw & 0x8000u) ? -0.125 : 0.125;
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t idx = static_cast<uint32_t>(sb[2 + ib * 4 + l]) | (((static_cast<uint32_t>(hw) >> (3 * l)) & 7u) << 8);
+                const uint64_t gv = ncx::iqtab::iq1s_grid[idx];
+                const auto* b = reinterpret_cast<const int8_t*>(&gv);
+                for (int j = 0; j < 8; ++j)
+                    ref += dl * (static_cast<double>(b[j]) + delta) * static_cast<double>(x[ib * 32 + l * 8 + j]);
+            }
+        }
+        const float got = ncx::iq_dot_sb_host(ncx::DC_IQ1_S, sb, x);
+        max_err = std::max(max_err, std::fabs(static_cast<double>(got) - ref));
+    }
+    ok &= (max_err < 1e-4);
+    std::printf("[%s] IQ1_S (type 19) host dequant+dot parity: max_err=%.3g\n",
+                ok ? "PASS/CHECK" : "FAIL", max_err);
+#else
+    std::printf("[%s] IQ1_S (type 19) codec metadata check: %s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+#endif
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3061,6 +3200,10 @@ int main() {
     ok &= test_gdp_halo_plan_11047();
     ok &= test_decode_serve_path();
     ok &= test_peer_direct_signal_mxfp4();
+    ok &= test_serve_hold_bounds();
+    ok &= test_random_default_seed();
+    ok &= test_ncx_tmax_clamp_11238();
+    ok &= test_iq1s_codec_parity();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
