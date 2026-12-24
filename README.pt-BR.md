@@ -17,6 +17,7 @@ Hakua é um fork do Strata para Windows com modelos locais, distribuição multi
 ## Instalação e verificação
 
 - [Guia de instalação para Windows](docs/HAKUA_INSTALL.md) · [Lista de modelos](docs/MODELS.md) · [Notas da versão](_docs/RELEASE_NOTES_v0.13.7.md)
+- **Instalador do Windows não assinado:** [Strata-0.13.7-windows-x64-setup.exe](https://github.com/zapabob/Strata/releases/download/v0.13.7/Strata-0.13.7-windows-x64-setup.exe) (NSIS 3.13, 130.567.120 bytes, SHA-256 `85b0ee039375c0ab3bd72836ecb3eab60d960fe3cae8a7730774df9fcf58b100`) e [SHA256SUMS](https://github.com/zapabob/Strata/releases/download/v0.13.7/SHA256SUMS).
 - Esta versão é **não assinada**. Verifique os downloads antes de executar com `Get-FileHash -Algorithm SHA256` contra o `SHA256SUMS` e não ignore avisos do SmartScreen.
 - Faça backup das configurações e conversas antes de sobrescrever manualmente; modelos e conversas ficam fora das pastas do programa.
 

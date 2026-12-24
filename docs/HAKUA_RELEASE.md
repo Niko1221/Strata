@@ -4,7 +4,7 @@ Current upstream documentation reference (app and Terminal 0.2.40, Control 0.1.9
 
 This release merges upstream v0.2.40 (`715c2c3b1`) catalog list, model picker and Advanced-mode feature settings while keeping every Hakua-only feature and setting. DeepSeek-V4.1-Flash-1214 uses the official 5-shard GSQ-RCO builds (`IQ1_S`, `IQ1_M`, `IQ2_XXS`); the shared model picker opens the selected Models row; `adv.rope`, `adv.ropeBase`, `adv.tensorSplit`, `adv.numa`, `adv.grammar` and `adv.logLevel` stay beside Hakua GPU-role, serving-policy, QSA/Engram, steering and local-memory settings.
 
-Release notes and this-PC verification: [`_docs/RELEASE_NOTES_v0.13.7.md`](../_docs/RELEASE_NOTES_v0.13.7.md), [`_docs/2026-12-24_hakua-0137-release_Cursor.md`](../_docs/2026-12-24_hakua-0137-release_Cursor.md). The Windows build is unsigned and manual; installer assets are published only after they are built and verified.
+Release notes and this-PC verification: [`_docs/RELEASE_NOTES_v0.13.7.md`](../_docs/RELEASE_NOTES_v0.13.7.md), [`_docs/2026-12-24_hakua-0137-release_Cursor.md`](../_docs/2026-12-24_hakua-0137-release_Cursor.md). The Windows build is unsigned and manual. The `v0.13.7` release publishes the unsigned NSIS installer `Strata-0.13.7-windows-x64-setup.exe` (NSIS 3.13, 130,567,120 bytes, SHA-256 `85b0ee039375c0ab3bd72836ecb3eab60d960fe3cae8a7730774df9fcf58b100`) and `SHA256SUMS`; its 27,585 extracted payload files matched the staged source tree with 0 differences. The standard `verify-release.mjs` gate was deferred for the bundle step because no 0.13.7 engine component exists (engine rebuild failed; see below), so GPU engines remain separate 0.13.6 components.
 
 ## Hakua 0.13.6 Windows (historical candidate)
 

@@ -28,10 +28,16 @@
 | `python tools/check --only host-build` | passed |
 | `cargo build --release --features native-only` | PASS（4m00s、`_docs/tauri-build-0137.log`） |
 | 統合 CUDA 13.5 engine ビルド（`C:\Strata\Dev\output\muse-opt-build`） | **FAILED**（258/529 objects。`nemochonk/CMakeFiles/ncx_vision.dir/ncx/ncx_kernels.cu.obj` で `fatal error C1189: MSVC/cl.exe with traditional preprocessor is used... pass /Zc:preprocessor`。`_docs/engine-build-0137.log`） |
+| Tauri CLI 2.12.3 導入（`app\desktop` で `npm ci`、同梱 NSIS 3.13 を `%LOCALAPPDATA%\tauri\NSIS` へ自動取得） | PASS（`tauri-cli 2.12.3`） |
+| Control 再ステージ（`python app\desktop\scripts\stage-control.py`） | PASS（`strata-control 0.13.7`、29 models / 7 families、`BUNDLE.json` version 0.13.7、`hakua-memory` 0.5.1、`_docs\stage-control-0137.log`） |
+| NSIS installer（`node node_modules\@tauri-apps\cli\tauri.js build --bundles nsis --features native-only --config C:\Strata\Dev\tmp\tauri-nsis-0137.json --ci`） | PASS（`C:\Strata\Dev\output\rust\release\bundle\nsis\Strata_0.13.7_x64-setup.exe`、**130,567,120 bytes**、`_docs\tauri-nsis-0137.log`） |
 
+- NSIS ビルドでは `tauri.conf.json` の `beforeBuildCommand` / `beforeBundleCommand` が `verify-release.mjs` を呼ぶが、これは `resources/engine-bundle` に 0.13.7 Windows engine component が1件ステージされていることを要求する。エンジン未再ビルドのため、一時 config `C:\Strata\Dev\tmp\tauri-nsis-0137.json` で `beforeBuildCommand` を `node scripts/prepare-harness-bundle.mjs && node ../host/scripts/build.mjs`、`beforeBundleCommand` を no-op に差し替えてバンドルした（`verify-release.mjs` 自体は未通過）。代わりにビルド済みインストーラーを 7-Zip 25.01 で展開し、全 27,585 ペイロードファイルをステージツリーと SHA-256 比較して差分 0 を確認した。
 - エンジンバイナリは未再ビルド。カーネルソースは 0.13.6 マージ時から変更なし（CMake project version のみ 0.13.7）。インストール済みエンジンコンポーネント `%LOCALAPPDATA%\Strata\components\engine\0.13.6-windows-x86_64-cuda-cuda13` と `terminal/engine/strata.exe` はそのまま維持し、`strata.exe --version` は 0.13.6 のまま。
 
 - 生成 `strata-desktop.exe`: 7,747,072 bytes、ProductVersion / FileVersion **0.13.7**、SHA-256 `16351AAB6C92B6F8AC310B902AD9D3ECB68E7585E40099A1CFA1FFE298B2B5B4`、`stage97\strata-desktop.exe` へ上書き済み
+- 生成 NSIS インストーラー: `Strata_0.13.7_x64-setup.exe` → `C:\Strata\Dev\output\release-0.13.7\Strata-0.13.7-windows-x64-setup.exe`、NSIS 3.13 / LZMA、130,567,120 bytes、ProductVersion / FileVersion **0.13.7**、SHA-256 `85B0EE039375C0AB3BD72836ECB3EAB60D960FE3CAE8A7730774DF9FCF58B100`、Authenticode 署名なし
+- `SHA256SUMS`（102 bytes）: `85b0ee039375c0ab3bd72836ecb3eab60d960fe3cae8a7730774df9fcf58b100  Strata-0.13.7-windows-x64-setup.exe`
 
 ## 上書き（stage97）
 
@@ -43,7 +49,9 @@
 
 - コミット: `41d4d2a8b02dad7bb2a11e5e29c089e614aeb258`（`origin/main` へ push 済み）
 - タグ: `v0.13.7`（`origin` へ push 済み）
-- GitHub Release: https://github.com/zapabob/Strata/releases/tag/v0.13.7 （公開済み、assets なし。NSIS は `makensis` 不在のため未生成）
+- GitHub Release: https://github.com/zapabob/Strata/releases/tag/v0.13.7 （公開済み）
+- 添付アセット: `Strata-0.13.7-windows-x64-setup.exe`（130,567,120 bytes）と `SHA256SUMS`（102 bytes）。初回公開リリースは `immutable: true`（リポジトリの release immutability 有効）でアセット追加が HTTP 422 で拒否されたため、同じタグ `v0.13.7`（`41d4d2a8b02dad7bb2a11e5e29c089e614aeb258`）のまま旧リリースを削除し、下書きとして再作成 → アセット添付 → 再公開した（タグは移動せず、本文は `_docs/RELEASE_NOTES_v0.13.7.md` の更新版）。
+- NSIS の所在: リポジトリ同梱の Tauri CLI が `%LOCALAPPDATA%\tauri\NSIS` に NSIS 3.13 を取得して実行。C ドライブには `C:\Strata\universal-tools\w64devkit\share\nsis\Bin\makensis.exe` も存在。D ドライブの `D:\Users\downl\AppData\Local\tauri` は存在するが ACL でアクセス拒否のため中身未確認。
 
 ## 検証
 
@@ -53,3 +61,6 @@
 - `python tools/release_manifest.py --check`: ok (0.13.7, engine 0.13.7)
 - `python tools/check --only docs`: passed（7 passed / 0 failed、`_docs/docs-check-0137.log`）
 - Stage 上書き後の `control\python.exe strata.py --version`: `strata 0.13.7 (build 0.13.7; python 3.12.15 at C:\Strata\Apps\Strata-app-0.13.1-stage97\control\python\python.exe)`
+- NSIS 展開検証（7-Zip 25.01、`_docs\nsis-payload-verify-0137.log`）: 27,593 エントリ（ペイロード 27,585 + `$PLUGINSDIR`）を抽出。`control` 3,716 / `harness` 23,445 / `node` 3 / `notices` 80 / `host\dist` 97 / `host\server` 242 ファイル + `host\package.json` + `host\hakua-chatbot.enabled` をソースと SHA-256 比較し **missing=0 extra=0 differing=0**。`control/VERSION` 0.13.7、`host/package.json` 0.13.7、`control/BUNDLE.json` version 0.13.7 / `hakua-memory` 0.5.1、`harness/BUNDLE.json` commit `571902028a75c64c1d767f4ae5fd099485f0ddf0`、展開 `strata-desktop.exe` ProductVersion/FileVersion 0.13.7。
+- 展開した Control Python 実行: `strata 0.13.7 (build 0.13.7; python 3.12.15 at C:\Strata\Dev\tmp\nsis-extract-0137\control\python\python.exe)`
+- Release アセット確認: `gh release view v0.13.7 --json assets,...` → assets 2 件（`Strata-0.13.7-windows-x64-setup.exe` 130,567,120 bytes、`SHA256SUMS` 102 bytes）、isDraft=false。

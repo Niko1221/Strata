@@ -40,7 +40,7 @@ v0.13.7 は、上流 **v0.2.40** のカタログリスト、モデルピッカ�
 
 まず [Windows インストールガイド](docs/HAKUA_INSTALL.md) を参照してください。この PC の既存インストール先は `C:\Strata\Apps\Strata-app-0.13.1-stage97` で、このツリーからビルドした v0.13.7 の Host / Control / デスクトップシェルを上書き配置しています。更新後はデスクトップのショートカットから Strata を再起動してください。
 
-- 上流のインストーラーは [Niko1221/Strata](https://github.com/Niko1221/Strata/releases) にあります。このフォークの署名なし Windows 版は [zapabob/Strata releases](https://github.com/zapabob/Strata/releases) です。
+- 上流のインストーラーは [Niko1221/Strata](https://github.com/Niko1221/Strata/releases) にあります。このフォークの署名なし Windows 版アセットは [zapabob/Strata releases](https://github.com/zapabob/Strata/releases) にあり、[Strata-0.13.7-windows-x64-setup.exe](https://github.com/zapabob/Strata/releases/download/v0.13.7/Strata-0.13.7-windows-x64-setup.exe)（NSIS 3.13、130,567,120 バイト、SHA-256 `85b0ee039375c0ab3bd72836ecb3eab60d960fe3cae8a7730774df9fcf58b100`）と [SHA256SUMS](https://github.com/zapabob/Strata/releases/download/v0.13.7/SHA256SUMS) を公開しています。インストーラーはアプリシェル、Host、Control、Harness、Node、notices を含みます。GPU エンジンは別コンポーネントです。
 - ダウンロードしたアーカイブやインストーラーは PowerShell の `Get-FileHash -Algorithm SHA256` で確認し、リリースの `SHA256SUMS` と完全一致するか照合してください。署名なしのインストーラーには Authenticode の配布者確認がありません。SmartScreen の警告を無理に回避しないでください。
 - 手動上書きの前に設定とチャット履歴をバックアップしてください。モデルファイルとチャットはプログラムフォルダー外にあります。
 - このリリースでビルドしたものと、この PC で検証した結果は [リリースノート](_docs/RELEASE_NOTES_v0.13.7.md) にあります。

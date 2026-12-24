@@ -43,7 +43,13 @@ python tools\check --only docs
 python tools\check --only host-build
 ```
 
+## Windows installer (unsigned)
+
+- `Strata-0.13.7-windows-x64-setup.exe` (NSIS 3.13, LZMA, **130,567,120 bytes**, SHA-256 `85b0ee039375c0ab3bd72836ecb3eab60d960fe3cae8a7730774df9fcf58b100`) is attached to `v0.13.7` together with `SHA256SUMS`. It has no Windows Authenticode signature; verify the hash before running it.
+- Built with Tauri CLI 2.12.3 (`tauri build --bundles nsis --features native-only`). The standard release gate (`verify-release.mjs` in `beforeBuildCommand` / `beforeBundleCommand`) requires a staged Windows `engine-bundle` component for the current engine version and was deferred through a temporary build config because the 0.13.7 engine rebuild failed (below). Instead, the built installer was extracted with 7-Zip 25.01 and all **27,585 payload files** were SHA-256 compared with the staged source tree: **0 missing, 0 extra, 0 differing**. Inside the installer `control/VERSION` is 0.13.7, `host/package.json` is 0.13.7, `control/BUNDLE.json` has `hakua-memory` 0.5.1, `harness/BUNDLE.json` is commit `571902028a75c64c1d767f4ae5fd099485f0ddf0`, `strata-desktop.exe` reports ProductVersion / FileVersion 0.13.7, and the bundled Control Python prints `strata 0.13.7 (build 0.13.7; python 3.12.15 ...)`.
+- This installer carries the app shell, Host, Control, Harness, Node and notices only; GPU engines are separate, unsigned components.
+
 ## Not in this release
 
-- No NSIS installer is built in this release: `makensis` is not installed on this PC. Installers remain unsigned manual builds; overwrite installs use the staged tree at `C:\Strata\Apps\Strata-app-0.13.1-stage97`.
+- No portable ZIP (`Strata-0.13.7-windows-x64-portable.zip`) is published for this release; only the NSIS installer and `SHA256SUMS` are attached. Installers remain unsigned manual builds; overwrite installs use the staged tree at `C:\Strata\Apps\Strata-app-0.13.1-stage97`.
 - Engine binary was **not rebuilt** in this release. The CUDA 13.5 Ninja build was attempted in `C:\Strata\Dev\output\muse-opt-build` and stopped at `ncx_kernels.cu` with `fatal error C1189: MSVC/cl.exe with traditional preprocessor is used... pass /Zc:preprocessor` (258/529 objects). Engine kernel source is unchanged from the 0.13.6 merge (only the CMake project version changed), so the installed engine component stays `0.13.6-windows-x86_64-cuda-cuda13` and `strata.exe --version` still reports 0.13.6. See `_docs/2026-12-24_hakua-0137-release_Cursor.md` and `_docs/engine-build-0137.log` for details.

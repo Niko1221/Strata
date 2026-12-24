@@ -17,6 +17,7 @@ Hakua 是面向 Windows 的 Strata 分支，支持本地模型、多 GPU 部署�
 ## 安装与校验
 
 - [Windows 安装指南](docs/HAKUA_INSTALL.md) · [模型列表](docs/MODELS.md) · [发布说明](_docs/RELEASE_NOTES_v0.13.7.md)
+- **未签名的 Windows 安装程序：** [Strata-0.13.7-windows-x64-setup.exe](https://github.com/zapabob/Strata/releases/download/v0.13.7/Strata-0.13.7-windows-x64-setup.exe)（NSIS 3.13，130,567,120 字节，SHA-256 `85b0ee039375c0ab3bd72836ecb3eab60d960fe3cae8a7730774df9fcf58b100`）和 [SHA256SUMS](https://github.com/zapabob/Strata/releases/download/v0.13.7/SHA256SUMS)。
 - 本版本**未签名**。运行前请用 `Get-FileHash -Algorithm SHA256` 对照 `SHA256SUMS` 校验下载文件，不要绕过 SmartScreen 警告。
 - 手动覆盖前请备份设置和聊天记录；模型与聊天数据存放在程序目录之外。
 
