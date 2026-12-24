@@ -62,7 +62,41 @@ bool nc_cpu_has_avx2() noexcept {
 #endif
 }
 
+bool nc_cpu_has_avx512() noexcept {
+#if defined(NC_HAVE_AVX512_TU)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    int regs[4] = {0, 0, 0, 0};
+    __cpuid(regs, 0);
+    if (regs[0] < 7) return false;
+    __cpuid(regs, 1);
+    const bool osxsave = (regs[2] & (1 << 27)) != 0;
+    const bool avx     = (regs[2] & (1 << 28)) != 0;
+    const bool f16c    = (regs[2] & (1 << 29)) != 0;
+    const bool fma     = (regs[2] & (1 << 12)) != 0;
+    if (!osxsave || !avx || !f16c || !fma) return false;
+    const unsigned long long xcr0 = _xgetbv(0);
+    if ((xcr0 & 0xE6ULL) != 0xE6ULL) return false;   // SSE + AVX + opmask + ZMM_Hi256 + Hi16_ZMM
+    __cpuidex(regs, 7, 0);
+    const bool f512  = (regs[1] & (1 << 16)) != 0;  // AVX512F
+    const bool dq512 = (regs[1] & (1 << 17)) != 0;  // AVX512DQ
+    const bool bw512 = (regs[1] & (1 << 30)) != 0;  // AVX512BW
+    const bool vl512 = (regs[1] & (1U << 31)) != 0; // AVX512VL
+    const bool vnni  = (regs[2] & (1 << 11)) != 0;  // AVX512VNNI
+    return f512 && dq512 && bw512 && vl512 && vnni;
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+    return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+           __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512dq") &&
+           __builtin_cpu_supports("avx512vnni");
+#else
+    return false;
+#endif
+#else
+    return false;
+#endif
+}
+
 const char* active_mxfp4_cpu_isa() noexcept {
+    if (nc_cpu_has_avx512()) return "avx512-vnni";
     if (nc_cpu_has_avx2()) return "avx2-fma";
 #if defined(__aarch64__) || defined(_M_ARM64)
     return "neon";
@@ -166,6 +200,11 @@ static float mxfp4_dot_f32_scalar(const uint8_t* packed_row, const uint8_t* scal
 
 float mxfp4_dot_f32_avx2(const uint8_t* packed_row, const uint8_t* scale_row,
                          const float* x, int K) noexcept {
+#if defined(NC_HAVE_AVX512_TU)
+    if (nc_cpu_has_avx512()) {
+        return nc_mxfp4_dot_f32_avx512_impl(packed_row, scale_row, x, K);
+    }
+#endif
 #if defined(NC_HAVE_AVX2_TU)
     if (nc_cpu_has_avx2()) {
         return nc_mxfp4_dot_f32_avx2_impl(packed_row, scale_row, x, K);
@@ -179,10 +218,19 @@ float mxfp4_dot_f32_avx2(const uint8_t* packed_row, const uint8_t* scale_row,
 }
 
 static inline void mxfp4_gemv_4rows(
+    bool use_avx512,
     bool use_avx2,
     const uint8_t* packed_base, size_t packed_stride,
     const uint8_t* scale_base,  size_t scale_stride,
     const float* x, int K, float out4[4]) noexcept {
+#if defined(NC_HAVE_AVX512_TU)
+    if (use_avx512) {
+        nc_mxfp4_gemv_4rows_avx512_impl(packed_base, packed_stride, scale_base, scale_stride, x, K, out4);
+        return;
+    }
+#else
+    (void)use_avx512;
+#endif
 #if defined(NC_HAVE_AVX2_TU)
     if (use_avx2) {
         nc_mxfp4_gemv_4rows_avx2_impl(packed_base, packed_stride, scale_base, scale_stride, x, K, out4);
@@ -198,9 +246,18 @@ static inline void mxfp4_gemv_4rows(
 }
 
 static inline void mxfp4_row_multi_tok(
+    bool use_avx512,
     bool use_avx2,
     const uint8_t* packed_row, const uint8_t* scale_row,
     const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept {
+#if defined(NC_HAVE_AVX512_TU)
+    if (use_avx512) {
+        nc_mxfp4_row_multi_tok_avx512_impl(packed_row, scale_row, x_ptrs, cnt, K, out_m);
+        return;
+    }
+#else
+    (void)use_avx512;
+#endif
 #if defined(NC_HAVE_AVX2_TU)
     if (use_avx2) {
         nc_mxfp4_row_multi_tok_avx2_impl(packed_row, scale_row, x_ptrs, cnt, K, out_m);
@@ -605,6 +662,7 @@ int nc_auto_cpu_threads() {
 }
 
 CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
+    use_avx512_ = nc_cpu_has_avx512();
     use_avx2_ = nc_cpu_has_avx2();
     if (num_threads <= 0) {
         num_threads_ = nc_auto_cpu_threads();
@@ -793,6 +851,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     for (; r + 3 < r1; r += 4) {
                         float o4[4];
                         mxfp4_gemv_4rows(
+                            use_avx512_,
                             use_avx2_,
                             grp.w1_packed + static_cast<size_t>(r) * w1_pstride, w1_pstride,
                             grp.w1_scale  + static_cast<size_t>(r) * w1_sstride, w1_sstride,
@@ -814,6 +873,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     float om[8];
                     for (int r = r0; r < r1; ++r) {
                         mxfp4_row_multi_tok(
+                            use_avx512_,
                             use_avx2_,
                             grp.w1_packed + static_cast<size_t>(r) * w1_pstride,
                             grp.w1_scale  + static_cast<size_t>(r) * w1_sstride,
@@ -922,6 +982,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     for (; r + 3 < r1; r += 4) {
                         float o4[4];
                         mxfp4_gemv_4rows(
+                            use_avx512_,
                             use_avx2_,
                             grp.w2_packed + static_cast<size_t>(r) * w2_pstride, w2_pstride,
                             grp.w2_scale  + static_cast<size_t>(r) * w2_sstride, w2_sstride,
@@ -942,6 +1003,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                     float om[8];
                     for (int r = r0; r < r1; ++r) {
                         mxfp4_row_multi_tok(
+                            use_avx512_,
                             use_avx2_,
                             grp.w2_packed + static_cast<size_t>(r) * w2_pstride,
                             grp.w2_scale  + static_cast<size_t>(r) * w2_sstride,
