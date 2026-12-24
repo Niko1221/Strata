@@ -33,7 +33,15 @@ def urls_for(setup, spec: dict, f: dict) -> list[str]:
         if own:
             base = own["mmproj_hf"] if role == "mmproj" and own.get("mmproj_hf") else own["hf"]
             return [base + name]
-        for modname in ("ling32_family", "inkling_family", "hy4_family", "nemochonk_family"):
+        if family == "hy4-flash":
+            from strata_control import hy4_gguf, hy4_family
+            if name in hy4_gguf.FILES or hy4_gguf.is_build(model):
+                return [hy4_gguf.url_of(name)]
+            out = []
+            for src in hy4_family.sources():
+                out += hy4_family.urls_for(name, src)
+            return out
+        for modname in ("ling32_family", "inkling_family", "nemochonk_family"):
             mod = __import__(f"strata_control.{modname}", fromlist=["x"])
             if getattr(mod, "FAMILY", None) == family:
                 out = []
@@ -44,9 +52,6 @@ def urls_for(setup, spec: dict, f: dict) -> list[str]:
         if family == "glimmer":
             from strata_control import glimmer_family
             return glimmer_family.urls_for(name)
-        if family == "hy4-flash":
-            from strata_control import hy4_gguf
-            return [hy4_gguf.url_of(name)]
     except Exception:                                     # noqa: BLE001 - no source is said as such below
         return []
     return []
@@ -77,6 +82,20 @@ def main(spec_path: str) -> int:
         if f.get("skip") and dest.is_file():
             setup.event("file", name=f["name"], state="done")
             continue
+        # Hy4.1-Flash Shard-2 deduplication: reuse an already-verified Hy4.1 Shard 2 in the same folder (saves 59 GiB)
+        if spec.get("family") == "hy4-flash":
+            from strata_control import hy4_gguf
+            if hy4_gguf.is_shard2_name(f["name"]):
+                build = hy4_gguf.canonical(spec.get("model"))
+                if build:
+                    try:
+                        deduped = hy4_gguf.deduplicate_shard2(dest.parent, build, verify=True)
+                    except ValueError as exc:
+                        setup.event("error", message=str(exc), kind="bad_shard2")
+                        return 1
+                    if deduped is not None and dest.is_file():
+                        setup.event("file", name=f["name"], state="done")
+                        continue
         setup.own_files_in(dest.parent)                   # finish marks in Strata's marks/, not beside the file
         urls = urls_for(setup, spec, f)
         if not urls:
@@ -106,5 +125,13 @@ def main(spec_path: str) -> int:
                 setup.verify_sha256(dest, int(f["bytes"]), str(f["sha256"]), own=False, also=alt, also_note=note)
             except SystemExit:
                 return 1
+        if spec.get("family") == "hy4-flash":
+            from strata_control import hy4_gguf
+            if hy4_gguf.is_shard2_name(f["name"]):
+                try:
+                    hy4_gguf.verify_shard2(dest)
+                except ValueError as exc:
+                    setup.event("error", message=str(exc), kind="bad_shard2")
+                    return 1
         setup.event("file", name=f["name"], state="done")
     return 0
