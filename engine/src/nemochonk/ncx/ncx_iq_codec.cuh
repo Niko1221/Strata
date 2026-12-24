@@ -24,6 +24,7 @@ namespace ncx {
 
 // Non-overlapping codec IDs for GGUF GSQ-RCO quant types (fit in uint8_t c1/c2 of Expert & ExpDesc)
 enum : int {
+    DC_IQ1_S        = 31,  // 256 elems,  50 B (GGUF 19)
     DC_IQ1_M        = 32,  // 256 elems,  56 B (GGUF 29)
     DC_IQ2_XXS      = 33,  // 256 elems,  66 B (GGUF 16)
     DC_IQ2_XS       = 34,  // 256 elems,  74 B (GGUF 17)
@@ -52,11 +53,12 @@ NCX_HD_INLINE bool is_r4_iq_code(int code) {
 }
 
 NCX_HD_INLINE bool is_gguf_iq_code(int code) {
-    return code >= DC_IQ1_M && code <= DC_R4_IQ1_16;
+    return code >= DC_IQ1_S && code <= DC_R4_IQ1_16;
 }
 
 NCX_HD_INLINE int iq_sb_bytes(int code) {
     switch (code) {
+        case DC_IQ1_S:   return 50;
         case DC_IQ1_M:   return 56;
         case DC_IQ2_XXS: return 66;
         case DC_IQ2_XS:  return 74;
@@ -133,6 +135,18 @@ __device__ __forceinline__ float iq_sb_dec_dev(int code, const uint8_t* sb, int 
     const int l  = (t >> 3) & 3; // 0..3 (8-weight sub-group)
     const int j  = t & 7;        // 0..7
     switch (code) {
+        case DC_IQ1_S: {
+            const float d = iq_fp16(iq_rd16(sb));
+            const uint16_t hw = iq_rd16(sb + 34 + ib * 2);
+            const float dl = d * static_cast<float>(2 * ((hw >> 12) & 7u) + 1);
+            const float delta = (hw & 0x8000u) ? -0.125f : 0.125f;
+            const uint32_t idx = static_cast<uint32_t>(sb[2 + ib * 4 + l]) |
+                                 (((static_cast<uint32_t>(hw) >> (3 * l)) & 7u) << 8);
+            const uint2 gv = iq_load_iq1s_u2(idx);
+            const uint32_t w = (j < 4) ? gv.x : gv.y;
+            const int8_t val = static_cast<int8_t>((w >> (8 * (j & 3))) & 0xFFu);
+            return dl * (static_cast<float>(val) + delta);
+        }
         case DC_IQ1_M: {
             const uint8_t* qs = sb;
             const uint8_t* qh = sb + 32;
@@ -365,7 +379,30 @@ __device__ __forceinline__ void iq_decode_lane(const uint8_t* __restrict__ sb, i
     out.s1 = 0.0f;
     out.is0 = 0;
     out.is1 = 0;
-    if constexpr (CODE == DC_IQ1_M) {
+    if constexpr (CODE == DC_IQ1_S) {
+        const float d = iq_fp16(iq_rd16(sb));
+        const uint16_t hw = iq_rd16(sb + 34 + ib * 2);
+        out.s0 = d * static_cast<float>(2 * ((hw >> 12) & 7u) + 1) * 0.125f;
+        const uint32_t idx = static_cast<uint32_t>(sb[2 + ib * 4 + sub]) |
+                             (((static_cast<uint32_t>(hw) >> (3 * sub)) & 7u) << 8);
+        const uint32_t sub_bias = (hw & 0x8000u) ? 0x09090909u : 0x07070707u;
+        const uint32_t g = __ldg(&iqtab::iq1s_grid_gpu[idx]);
+#if defined(__CUDA_ARCH__)
+        out.w0 = static_cast<int>(__vsub4((g & 0x0F0F0F0Fu) << 3, sub_bias));
+        out.w1 = static_cast<int>(__vsub4(((g >> 4) & 0x0F0F0F0Fu) << 3, sub_bias));
+#else
+        const uint2 gv = iq_load_iq1s_u2(idx);
+        const int8_t delta = (sub_bias == 0x09090909u) ? -1 : 1;
+        uint32_t r0 = 0, r1 = 0;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            r0 |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>((gv.x >> (8 * k)) & 0xFFu) * 8 + delta)) << (8 * k);
+            r1 |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>((gv.y >> (8 * k)) & 0xFFu) * 8 + delta)) << (8 * k);
+        }
+        out.w0 = static_cast<int>(r0);
+        out.w1 = static_cast<int>(r1);
+#endif
+    } else if constexpr (CODE == DC_IQ1_M) {
         const uint16_t s0 = iq_rd16(sb + 48), s1 = iq_rd16(sb + 50), s2 = iq_rd16(sb + 52), s3 = iq_rd16(sb + 54);
         const uint16_t d_bits = static_cast<uint16_t>((s0 >> 12) | ((s1 >> 8) & 0x00F0u) | ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u));
         const float d = iq_fp16(d_bits);
@@ -528,6 +565,22 @@ __device__ __forceinline__ float iq_lane_dot_sb_f32(int code, const uint8_t* sb,
     const int l  = lane & 3;   // 0..3 (8-weight group inside sub-block)
     float acc = 0.0f;
     switch (code) {
+        case DC_IQ1_S: {
+            const float d = iq_fp16(iq_rd16(sb));
+            const uint16_t hw = iq_rd16(sb + 34 + ib * 2);
+            const float dl = d * static_cast<float>(2 * ((hw >> 12) & 7u) + 1);
+            const float delta = (hw & 0x8000u) ? -0.125f : 0.125f;
+            const uint32_t idx = static_cast<uint32_t>(sb[2 + ib * 4 + l]) |
+                                 (((static_cast<uint32_t>(hw) >> (3 * l)) & 7u) << 8);
+            const uint2 gv = iq_load_iq1s_u2(idx);
+            const uint32_t mw[2] = {gv.x, gv.y};
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int8_t val = static_cast<int8_t>((mw[k >> 2] >> (8 * (k & 3))) & 0xFFu);
+                acc = fmaf(static_cast<float>(val) + delta, xv[k], acc);
+            }
+            return acc * dl;
+        }
         case DC_IQ1_M: {
             const uint16_t s0 = iq_rd16(sb + 48), s1 = iq_rd16(sb + 50), s2 = iq_rd16(sb + 52), s3 = iq_rd16(sb + 54);
             const uint16_t d_bits = static_cast<uint16_t>((s0 >> 12) | ((s1 >> 8) & 0x00F0u) | ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u));
@@ -714,6 +767,26 @@ inline void iq_k4_sc_min_h(int j, const uint8_t* sc12, uint8_t& sc, uint8_t& mn)
 inline float iq_dot_sb_host(int code, const uint8_t* sb, const float* x) noexcept {
     float acc = 0.0f;
     switch (code) {
+        case DC_IQ1_S: {
+            const float d = iq_fp16_h(iq_rd16_h(sb));
+            const uint8_t* qs = sb + 2;
+            const uint8_t* qh = sb + 34;
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint16_t hw = iq_rd16_h(qh + ib * 2);
+                const float dl = d * static_cast<float>(2 * ((hw >> 12) & 7u) + 1);
+                const float delta = (hw & 0x8000u) ? -0.125f : 0.125f;
+                float s = 0.0f;
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t idx = static_cast<uint32_t>(qs[ib * 4 + l]) |
+                                         (((static_cast<uint32_t>(hw) >> (3 * l)) & 7u) << 8);
+                    const uint64_t gv = iqtab::iq1s_grid[idx];
+                    const auto* b = reinterpret_cast<const int8_t*>(&gv);
+                    for (int j = 0; j < 8; ++j) s += (static_cast<float>(b[j]) + delta) * x[ib * 32 + l * 8 + j];
+                }
+                acc += dl * s;
+            }
+            return acc;
+        }
         case DC_IQ1_M: {
             const uint8_t* qs = sb;
             const uint8_t* qh = sb + 32;

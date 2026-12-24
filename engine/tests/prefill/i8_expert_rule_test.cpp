@@ -3,15 +3,129 @@
 // other card keeps MMQ.  STRATA_EXPERT_I8=1 asks for them on any card, =0 goes back to the old kernels on the class.  No GPU, no model.
 #include <cstdio>
 #include <initializer_list>
+#include <random>
 
 #include "strata/kernels/i8_expert_rule.hpp"
+#include "strata/kernels/i8_q2k.hpp"
+#include "strata/kernels/i8_q3k.hpp"
 
 using namespace strata::kernels;
 
 static int failed = 0;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); ++failed; } } while (0)
 
+// Compare the packed decoder with one scalar code and scale at a time, including
+// opposite activation signs, both scale extremes and byte boundaries.
+static void check_q3k() {
+    std::mt19937 rng(11);
+    for (int trial = 0; trial < 1024; ++trial) {
+        uint8_t b[108];
+        for (auto& v : b) v = (uint8_t) rng();
+        if (trial < 8) {
+            for (int j = 0; j < 32; ++j) b[j] = j & 1 ? 255 : 0;
+            for (int j = 32; j < 96; ++j) b[j] = (uint8_t) ((trial & 3) * 0x55);
+            for (int j = 96; j < 108; ++j) b[j] = trial < 4 ? 0 : 255;
+        }
+        auto pair = [&](int i) { return b[i] | (uint32_t(b[i + 1]) << 8); };
+        for (int ib = 0; ib < 8; ++ib) {
+            const int bank = 32 + 32 * (ib / 4);
+            const auto scales = i8_q3k_scales(pair(96 + 2 * (ib % 4)), pair(104 + 2 * (ib % 2)), ib);
+            int dot = 0, ref = 0;
+            for (int j = 0; j < 32; j += 4) {
+                const auto codes = i8_q3k_codes(pair(bank + j) | (pair(bank + j + 2) << 16), pair(j) | (pair(j + 2) << 16), ib);
+                const int i = 2 * ib + j / 16;
+                const int scale = ((b[96 + i % 8] >> (4 * (i / 8))) & 15) + 16 * ((b[104 + i % 4] >> (2 * (i / 4))) & 3) - 32;
+                const int packed_scale = int((scales >> (8 * (j / 16))) & 255) - 32;
+                CHECK(packed_scale == scale);
+                for (int lane = 0; lane < 4; ++lane) {
+                    const int l = j + lane;
+                    const int code = ((b[bank + l] >> (2 * (ib % 4))) & 3) - ((b[l] & (1 << ib)) ? 0 : 4);
+                    const int packed_code = int((codes >> (8 * lane)) & 255);
+                    CHECK(packed_code == (code & 255));
+                    const int a = trial < 8 ? (j < 16 ? 127 : -127) : int(rng() % 255) - 127;
+                    dot += a * (packed_code < 128 ? packed_code : packed_code - 256) * packed_scale;
+                    ref += a * code * scale;
+                }
+            }
+            CHECK(dot == ref);
+        }
+    }
+}
+
+// Compare the packed Q2_K decoder and int16x2 activation-sum packing against
+// scalar expressions, including unequal half minima with zero total activation sum.
+static void check_q2k() {
+    std::mt19937 rng(10);
+    for (int s0 : {-2048, -2032, -1, 0, 1, 2032}) {
+        for (int s1 : {-2048, -2032, -1, 0, 1, 2032}) {
+            const uint32_t packed = i8_q2k_pack_sums(s0, s1);
+            CHECK(i8_q2k_sum0(packed) == s0);
+            CHECK(i8_q2k_sum1(packed) == s1);
+        }
+    }
+    for (int trial = 0; trial < 1024; ++trial) {
+        uint8_t b[80];
+        for (auto& v : b) v = (uint8_t) rng();
+        if (trial < 8) {
+            for (int j = 0; j < 16; ++j) b[j] = (j & 1) ? 0x0Fu : 0xF0u;   // alternating extreme scale and min nibbles
+            for (int j = 16; j < 80; ++j) b[j] = (uint8_t) ((trial & 3) * 0x55);
+        }
+        auto word = [&](int i) {
+            return (uint32_t) b[i] | ((uint32_t) b[i + 1] << 8) | ((uint32_t) b[i + 2] << 16) | ((uint32_t) b[i + 3] << 24);
+        };
+        for (int ib = 0; ib < 8; ++ib) {
+            const int bank = 16 + 32 * (ib / 4);
+            const uint32_t sc0 = b[2 * ib], sc1 = b[2 * ib + 1];
+            const int s0 = (int) (sc0 & 15u), s1 = (int) (sc1 & 15u);
+            const int m0 = (int) (sc0 >> 4), m1 = (int) (sc1 >> 4);
+            int dot = 0, ref_dot = 0, sum0 = 0, sum1 = 0;
+            for (int j = 0; j < 32; j += 4) {
+                const uint32_t codes = i8_q2k_codes(word(bank + j), j < 16 ? sc0 : sc1, ib);
+                const int sc = j < 16 ? s0 : s1;
+                for (int lane = 0; lane < 4; ++lane) {
+                    const int l = j + lane;
+                    const int q = (b[bank + l] >> (2 * (ib & 3))) & 3;
+                    const int packed_q = (int) ((codes >> (8 * lane)) & 255u);
+                    CHECK(packed_q == q * sc && packed_q <= 45);
+                    // First 8 trials force sum0 = +2032, sum1 = -2032 (total sum = 0).
+                    const int a = trial < 8 ? (j < 16 ? 127 : -127) : (int) (rng() % 255) - 127;
+                    dot += a * packed_q;
+                    ref_dot += a * q * sc;
+                    if (j < 16) sum0 += a; else sum1 += a;
+                }
+            }
+            const uint32_t ps = i8_q2k_pack_sums(sum0, sum1);
+            CHECK(dot == ref_dot);
+            CHECK(i8_q2k_sum0(ps) == sum0 && i8_q2k_sum1(ps) == sum1);
+            CHECK(m0 * i8_q2k_sum0(ps) + m1 * i8_q2k_sum1(ps) == m0 * sum0 + m1 * sum1);
+        }
+    }
+}
+
 int main() {
+    check_q3k();
+    check_q2k();
+    CHECK(i8_kquants_level(nullptr) == 0);
+    for (const char* text : {"", "0", "01", "1 ", "2 ", "3", "11", "-1", "yes"}) {
+        CHECK(i8_kquants_level(text) == 0);
+        CHECK(!i8_q3k_enabled(text, 2048, 512));
+        CHECK(!i8_q2k_enabled(text, 2048, 512));
+    }
+    CHECK(i8_kquants_level("1") == 1 && i8_kquants_level("2") == 2);
+    CHECK(i8_q3k_enabled("1", 2048, 512) && !i8_q2k_enabled("1", 2048, 512));
+    CHECK(i8_q3k_enabled("2", 2048, 512) && i8_q2k_enabled("2", 2048, 512));
+    CHECK(!i8_q3k_enabled("1", 2048, 640) && !i8_q3k_enabled("1", 2560, 512));
+    CHECK(!i8_q2k_enabled("2", 2048, 640) && !i8_q2k_enabled("2", 2560, 512));
+    for (bool rdna23 : {false, true}) {
+        CHECK(!i8_tile8_allowed(10, 10, rdna23));
+        CHECK(!i8_tile8_allowed(10, 42, rdna23));
+        CHECK(!i8_tile8_allowed(42, 10, rdna23));
+        CHECK(!i8_tile8_allowed(11, 11, rdna23));
+        CHECK(!i8_tile8_allowed(11, 42, rdna23));
+        CHECK(!i8_tile8_allowed(23, 11, rdna23));
+        CHECK(i8_tile8_allowed(23, 42, rdna23));
+        CHECK(i8_tile8_allowed(12, 14, rdna23) == rdna23);
+    }
     // the state of the variable
     CHECK(i8_switch_parse(nullptr) == -1);
     CHECK(i8_switch_parse("") == -1);

@@ -18,6 +18,7 @@ A literal ` to=...<|message|>` that is not at a channel boundary is text: the di
 from __future__ import annotations
 
 import json
+import math
 import re
 import unicodedata
 
@@ -248,9 +249,19 @@ def _coerced(value: str, want: str | None):
             return json.loads(text)
         except ValueError:
             return value
-    if want in ("number", "integer"):
+    if want == "integer":
         try:
-            return int(text) if want == "integer" else float(text)
+            return int(text)
+        except ValueError:
+            return value
+    if want == "number":
+        try:
+            return int(text)
+        except ValueError:
+            pass
+        try:
+            n = float(text)
+            return n if math.isfinite(n) else value
         except ValueError:
             return value
     return _typed(value)
@@ -358,9 +369,22 @@ def calls_in(block: str, types_or_is_string=None) -> list[str]:
         name = next(g for g in m.groups() if g)
         inner = block[m.end(): ms[i + 1].start() if i + 1 < len(ms) else len(block)]
         closes = _CLOSES_ATEM if m.group(1) is not None else _CLOSES_FUNC
-        if not any(c in inner for c in closes):
+        inner_scanned = list(_scan(inner))
+        inner_spans = [(a, b) for a, b, _, _, _ in inner_scanned]
+        close_pos = -1
+        for c in closes:
+            j = inner.find(c)
+            while j >= 0 and any(a <= j < b for a, b in inner_spans):
+                j = inner.find(c, j + 1)
+            if j >= 0 and (close_pos < 0 or j < close_pos):
+                close_pos = j
+        if close_pos < 0:
             continue                                          # incomplete invocation: text, never a call
-        params = _params(inner, _lookup_tool_types(types, name.strip()), is_string=is_string, tool_name=name.strip())
+        body_inner = inner[:close_pos]
+        has_param = any(closed and b <= close_pos for _, b, _, _, closed in inner_scanned)
+        if not has_param and body_inner.strip():
+            continue                                          # #11237: plain-text body with no parameter or <arguments> block is prose XML, not a tool call
+        params = _params(body_inner, _lookup_tool_types(types, name.strip()), is_string=is_string, tool_name=name.strip())
         out.append(call_text(name, json.dumps(params, ensure_ascii=False)))
     return out
 

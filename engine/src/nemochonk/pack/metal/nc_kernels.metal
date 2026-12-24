@@ -34,7 +34,7 @@ using namespace metal;
 #define NC_BKM 64  // K step of the tensor-op expert GEMM
 #endif
 constant uint NC_S3 = 3, NC_S4 = 4, NC_S6 = 6, NC_E8P = 7, NC_S8 = 8, NC_MX = 9, NC_BF16 = 100, NC_F32 = 101;
-constant uint NC_IQ1_M = 32, NC_IQ2_XXS = 33, NC_IQ2_XS = 34, NC_IQ2_S = 35;
+constant uint NC_IQ1_S = 31, NC_IQ1_M = 32, NC_IQ2_XXS = 33, NC_IQ2_XS = 34, NC_IQ2_S = 35;
 constant uint NC_IQ3_XXS = 36, NC_IQ3_S = 37, NC_IQ4_XS = 38, NC_Q4_K = 39, NC_Q8_0 = 40;
 constant uint NC_RP_Q2 = 42, NC_RP_Q3 = 43, NC_RP_Q4_3S = 44, NC_RP_Q4_3XXS = 45;
 
@@ -69,6 +69,7 @@ inline uint nc_sbb(uint code) {
         case 6: return 198;
         case 7: return 70;
         case 8: return 262;
+        case 31: return 50;
         case 32: return 56;
         case 33: return 66;
         case 34: return 74;
@@ -250,6 +251,22 @@ inline float nc_dec8t(device const uchar* rp, device const uchar* sp, uint sb, u
         const float2 c0 = float2(q2[0]), c1 = float2(q2[1]), c2 = float2(q2[2]), c3 = float2(q2[3]);
         w[0] = c0.x; w[1] = c0.y; w[2] = c1.x; w[3] = c1.y; w[4] = c2.x; w[5] = c2.y; w[6] = c3.x; w[7] = c3.y;
         return d;
+    }
+    if (code == NC_IQ1_S) {  // 50 B/256
+        device const DeviceIqTables* iq = (device const DeviceIqTables*)(e8p + 2048u);
+        device const uchar* blk = rp + ulong(sb) * 50ul;
+        const uint ib = lane >> 2, l = lane & 3u;
+        const float d = nc_f16_2b(blk);
+        const uint hw = nc_ld16(blk + 34u + ib * 2u);
+        const float dl = d * float(2u * ((hw >> 12) & 7u) + 1u);
+        const float delta = (hw & 0x8000u) ? -0.125f : 0.125f;
+        const uint idx = uint(blk[2u + ib * 4u + l]) | (((hw >> (3u * l)) & 7u) << 8);
+        const uint2 gv = as_type<uint2>(iq->iq1s_grid[idx]);
+        const float4 v0 = float4(as_type<char4>(gv.x)) + float4(delta);
+        const float4 v1 = float4(as_type<char4>(gv.y)) + float4(delta);
+        w[0] = v0.x; w[1] = v0.y; w[2] = v0.z; w[3] = v0.w;
+        w[4] = v1.x; w[5] = v1.y; w[6] = v1.z; w[7] = v1.w;
+        return dl;
     }
     if (code == NC_IQ1_M) {  // 56 B/256 (8B aligned)
         device const DeviceIqTables* iq = (device const DeviceIqTables*)(e8p + 2048u);
@@ -438,6 +455,7 @@ inline float nc_dec8e(uint code, device const uchar* rp, device const uchar* sp,
         case 6: return nc_dec8t<6>(rp, sp, sb, lane, e8p, w);
         case 7: return nc_dec8t<7>(rp, sp, sb, lane, e8p, w);
         case 9: return nc_dec8t<9>(rp, sp, sb, lane, e8p, w);
+        case 31: return nc_dec8t<31>(rp, sp, sb, lane, e8p, w);
         case 32: return nc_dec8t<32>(rp, sp, sb, lane, e8p, w);
         case 33: return nc_dec8t<33>(rp, sp, sb, lane, e8p, w);
         case 34: return nc_dec8t<34>(rp, sp, sb, lane, e8p, w);
@@ -494,6 +512,7 @@ inline float nc_dec8e(uint code, device const uchar* rp, device const uchar* sp,
 
 #define NC_FOR_RAW_EXP_CODE(code, ...)                           \
     switch (code) {                                              \
+        case 31: { constexpr uint NCC = 31; __VA_ARGS__ } break; \
         case 32: { constexpr uint NCC = 32; __VA_ARGS__ } break; \
         case 33: { constexpr uint NCC = 33; __VA_ARGS__ } break; \
         case 34: { constexpr uint NCC = 34; __VA_ARGS__ } break; \
@@ -519,6 +538,7 @@ inline float nc_dec8e(uint code, device const uchar* rp, device const uchar* sp,
 
 #define NC_FOR_GGUF_RAW_CODE(code, ...)                           \
     switch (code) {                                               \
+        case 31: { constexpr uint NCC = 31; __VA_ARGS__ } break;  \
         case 32: { constexpr uint NCC = 32; __VA_ARGS__ } break;  \
         case 33: { constexpr uint NCC = 33; __VA_ARGS__ } break;  \
         case 34: { constexpr uint NCC = 34; __VA_ARGS__ } break;  \
@@ -543,6 +563,7 @@ inline float nc_dec8e(uint code, device const uchar* rp, device const uchar* sp,
         case 6: { constexpr uint NCC = 6; __VA_ARGS__ } break;    \
         case 7: { constexpr uint NCC = 7; __VA_ARGS__ } break;    \
         case 9: { constexpr uint NCC = 9; __VA_ARGS__ } break;    \
+        case 31: { constexpr uint NCC = 31; __VA_ARGS__ } break;  \
         case 32: { constexpr uint NCC = 32; __VA_ARGS__ } break;  \
         case 33: { constexpr uint NCC = 33; __VA_ARGS__ } break;  \
         case 34: { constexpr uint NCC = 34; __VA_ARGS__ } break;  \
@@ -4204,6 +4225,33 @@ kernel void nc_repack_iq(device const uchar* src [[buffer(0)]], device uchar* ds
     if (sb >= p.nsb) return;
     device const DeviceIqTables* iq = (device const DeviceIqTables*)(e8p + 2048u);
 
+    if (p.src_code == NC_IQ1_S) {
+        device const uchar* blk = src + ulong(sb) * 50ul;
+        device uchar* out = dst + ulong(sb) * 80ul;
+        const ushort d_u16 = ushort(nc_ld16(blk));
+        uint dmask = 0u;
+        for (uint ib = 0u; ib < 8u; ++ib) {
+            const uint hw = nc_ld16(blk + 34u + ib * 2u);
+            const uchar ls = uchar((hw >> 12) & 7u);
+            out[68u + ib] = uchar(ls | (ls << 4));
+            if ((hw & 0x8000u) != 0u) dmask |= (0xFu << (ib * 4u));
+            for (uint l = 0u; l < 4u; ++l) {
+                const uint idx = uint(blk[2u + ib * 4u + l]) | (((hw >> (3u * l)) & 7u) << 8);
+                const ulong gv = iq->iq1s_grid[idx];
+                ushort raw = 0u;
+                for (uint k = 0u; k < 8u; ++k) {
+                    const uint c = uint(int(as_type<char>(uchar((gv >> (8u * k)) & 0xFFu))) + 1);
+                    raw |= ushort(c << (2u * k));
+                }
+                *(device ushort*)(out + (ib * 4u + l) * 2u) = raw;
+            }
+        }
+        *(device uint*)(out + 64u) = dmask;
+        *(device ushort*)(out + 76u) = d_u16;
+        *(device ushort*)(out + 78u) = 0u;
+        return;
+    }
+
     if (p.src_code == NC_IQ1_M) {
         device const uchar* blk = src + ulong(sb) * 56ul;
         device uchar* out = dst + ulong(sb) * 80ul;
@@ -5494,6 +5542,7 @@ kernel void nc_expert_gemm_mpp_c(device const ExpertEntry* dir [[buffer(1)]],
     template [[host_name("nc_expert_gemm_mpp_" SUF "_32_acth")]] kernel void nc_expert_gemm_mpp_c<CODE, 32, float, half, true>(device const ExpertEntry*, device const MoeTile*, device const uint*, device const uint*, device const float*, device const float*, device half*, constant ExpertP&, device const uchar*, uint2, uint, uint, uint); \
     template [[host_name("nc_expert_gemm_mpp_" SUF "_32h")]] kernel void nc_expert_gemm_mpp_c<CODE, 32, half, float, false>(device const ExpertEntry*, device const MoeTile*, device const uint*, device const uint*, device const half*, device const half*, device float*, constant ExpertP&, device const uchar*, uint2, uint, uint, uint);
 
+NC_INST_MOE_CODEC(31, "iq1s")
 NC_INST_MOE_CODEC(32, "iq1m")
 NC_INST_MOE_CODEC(33, "iq2xxs")
 NC_INST_MOE_CODEC(34, "iq2xs")

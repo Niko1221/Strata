@@ -24,19 +24,29 @@ export const NEMOCHONK_CHIPS_SIZES = Object.freeze({
   'CHiPS-Ultra': 50_699_124_736,
   'CHiPS-Compact': 38_153_666_560,
 });
-/** GSQ-RCO GGUF builds (unified ncx runtime; mirrors terminal/strata_control/nemochonk_family.py GSQRCO_*). */
-export const NEMOCHONK_GSQRCO_MODELS = Object.freeze(['GSQ-2.75', 'GSQ-3.0', 'GSQ-3.25']);
-export const NEMOCHONK_ALL_MODELS = Object.freeze([...NEMOCHONK_MODELS, ...NEMOCHONK_GSQRCO_MODELS]);
-export const NEMOCHONK_GSQRCO_RELEASED = false;
+/** Official ISTA-DASLab GSQ-RCO GGUF builds (unified ncx runtime; mirrors terminal/strata_control/nemochonk_family.py GSQRCO_*). */
+export const NEMOCHONK_GSQRCO_MODELS = Object.freeze([
+  'GSQ-RCO-IQ3_S',
+  'GSQ-RCO-IQ3_XXS',
+  'GSQ-RCO-IQ2_S',
+  'GSQ-RCO-IQ2_XS',
+  'GSQ-RCO-IQ2_XXS',
+]);
+export const NEMOCHONK_ALL_MODELS = Object.freeze([...NEMOCHONK_GSQRCO_MODELS, ...NEMOCHONK_MODELS]);
+export const NEMOCHONK_GSQRCO_RELEASED = true;
 export const NEMOCHONK_GSQRCO_FILES = Object.freeze({
-  'GSQ-2.75': 'NemoChonk-Nano-95B-A7B-GSQ-RCO-2.75.gguf',
-  'GSQ-3.0': 'NemoChonk-Nano-95B-A7B-GSQ-RCO-3.0.gguf',
-  'GSQ-3.25': 'NemoChonk-Nano-95B-A7B-GSQ-RCO-3.25.gguf',
+  'GSQ-RCO-IQ3_S': 'NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf',
+  'GSQ-RCO-IQ3_XXS': 'NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf',
+  'GSQ-RCO-IQ2_S': 'NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf',
+  'GSQ-RCO-IQ2_XS': 'NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XS.gguf',
+  'GSQ-RCO-IQ2_XXS': 'NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf',
 });
 export const NEMOCHONK_GSQRCO_SIZES = Object.freeze({
-  'GSQ-2.75': 34_051_706_368,
-  'GSQ-3.0': 37_009_231_360,
-  'GSQ-3.25': 39_965_122_048,
+  'GSQ-RCO-IQ3_S': 39_965_122_144,
+  'GSQ-RCO-IQ3_XXS': 37_009_231_456,
+  'GSQ-RCO-IQ2_S': 34_051_706_464,
+  'GSQ-RCO-IQ2_XS': 31_086_095_968,
+  'GSQ-RCO-IQ2_XXS': 28_141_301_344,
 });
 /** True when `path` names one of the GSQ-RCO GGUF builds that run on the unified ncx runtime (not a companion or legacy community GGUF). */
 export const isNemochonkGsqrcoPath = path => {

@@ -43,9 +43,9 @@ def ns(**kw):
 class Table(unittest.TestCase):
     def test_the_two_builds_are_offered_and_the_community_files_are_known(self):
         fam = strata_setup.NEMOCHONK_FAMILIES[F.FAMILY]
-        self.assertEqual(list(fam["models"]), ["Ultra", "Compact", "CHiPS-Ultra", "CHiPS-Compact"])
+        self.assertEqual(list(fam["models"]), list(F.offered_builds()))
         sizes = strata_setup.sizes_of_family(fam)
-        for name in ("Ultra", "Compact", "BF16-MXFP4", "Q4_K_M"):
+        for name in ("GSQ-RCO-IQ3_S", "GSQ-RCO-IQ2_XXS", "Ultra", "Compact", "BF16-MXFP4", "Q4_K_M"):
             self.assertIn(name, sizes)
         self.assertTrue(fam["nemochonk"])
         self.assertEqual(fam["tag"], F.TAG)
@@ -299,15 +299,25 @@ class Install(unittest.TestCase):
             home_dir = Path(td)
             folder = home_dir / "models" / F.FAMILY
             (folder / "tokenizer").mkdir(parents=True)
-            for n in (F.MODEL_FILES["Compact"], F.VISION_FILE, F.DMTP5_FILE):
+            gsq_file = F.GSQRCO_MODEL_FILES["GSQ-RCO-IQ3_S"]
+            for n in (gsq_file, F.MODEL_FILES["Compact"], F.VISION_FILE, F.DMTP5_FILE):
                 with open(folder / n, "wb") as f:
-                    sparse_sized(f, F.FILES[n][0])
+                    sparse_sized(f, F.ALL_FILES[n][0])
             for n in F.TOKENIZER_NEEDED:
                 (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
             a = ns(models_dir=str(home_dir / "models"), model=None, context=65536)
             with mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True), \
                     mock.patch.object(strata_setup, "ram_gb", return_value=48.0), \
                     mock.patch.object(strata_setup, "ram_free_gb", return_value=32.0):
+                self.assertEqual(self.run_install(a, nv, 48.0, home_dir), 0)
+            self.assertTrue((home_dir / "strata-nemochonk-gsq-rco-iq3_s.json").is_file())
+            self.assertFalse((home_dir / "strata-nemochonk-ultra.json").exists())
+            # And when GSQ-RCO is gated off, live 32 GB available RAM still selects Compact over Ultra
+            with mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True), \
+                    mock.patch.object(strata_setup, "ram_gb", return_value=48.0), \
+                    mock.patch.object(strata_setup, "ram_free_gb", return_value=32.0), \
+                    mock.patch.object(F, "gsqrco_released", return_value=False), \
+                    mock.patch.object(F, "gsqrco_shown", return_value=False):
                 self.assertEqual(self.run_install(a, nv, 48.0, home_dir), 0)
             self.assertTrue((home_dir / "strata-nemochonk-compact.json").is_file())
             self.assertFalse((home_dir / "strata-nemochonk-ultra.json").exists())
