@@ -1819,6 +1819,12 @@ struct ExpertSlices {
         if (peer_id >= 0 && !peer.ready()) {
             const std::size_t max_h_ed = std::size_t(8) * std::size_t(k > 0 ? k : 16) * std::size_t(3072) * sizeof(float);
             peer.init(peer_id, 600, max_h_ed);
+            if (peer.ready()) {
+                const int n_embd = 3072, n_ff = 1536, max_tok = 8;
+                const std::size_t x_q8 = std::size_t(max_tok) * (n_embd / 32) * 36;
+                const std::size_t ff_q8 = std::size_t(max_tok) * (n_ff / 32) * 36;
+                peer.alloc_scratch(x_q8, ff_q8, max_tok, n_embd, n_ff);
+            }
         }
         if (tier.p == nullptr) return;
         // A full tier needs no eviction or overflow slots.

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace strata::ngram {
 struct ReaderStats;
@@ -40,6 +41,13 @@ public:
     /// `n` rows' raw bytes into `out`, which must hold `n * row_bytes`. `ids` are the global row numbers
     /// `engram_row_ids` produced. An id outside `[0, n_rows)` yields zero bytes - the mapping's own
     /// behaviour, and distinct from `engram.hpp`'s `valid[]` mask, which is about DEAD tokens.
+    struct Ticket {
+        uint32_t handle = 0;
+        std::vector<uint32_t> ids32;
+    };
+    /// Non-blocking launch so I/O overlaps preceding transformer blocks (S4).
+    bool issue_async(const int64_t* ids, std::size_t n, uint8_t* out, Ticket& t, std::string& err);
+    bool collect(Ticket& t, std::string& err);
     bool gather(const int64_t* ids, std::size_t n, uint8_t* out, std::string& err);
 
     /// The reader's own counters: requests, cache_hits, dedup_rows, reads, bytes, wait_us, percentiles.

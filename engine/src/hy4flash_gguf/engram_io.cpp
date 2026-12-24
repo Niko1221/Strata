@@ -67,28 +67,38 @@ void EngramRows::close() {
     impl_->reader.close();
 }
 
-bool EngramRows::gather(const int64_t* ids, std::size_t n, uint8_t* out, std::string& err) {
+bool EngramRows::issue_async(const int64_t* ids, std::size_t n, uint8_t* out, Ticket& t, std::string& err) {
     if (!impl_->reader.is_open()) {
         err = "EngramRows: not open";
         return false;
     }
+    t.handle = 0;
     if (n == 0) return true;
     if (ids == nullptr || out == nullptr) {
         err = "EngramRows: null rows or destination";
         return false;
     }
-    impl_->ids32.resize(n);
+    t.ids32.resize(n);
     for (std::size_t i = 0; i < n; ++i) {
         const int64_t id = ids[i];
         // Out of range becomes a row the reader will zero-fill, which is what the mapping path does for the
         // same id. `valid[]` already carries the DEAD-token meaning and is applied by `engram_layer`.
-        impl_->ids32[i] = id >= 0 && (uint64_t) id < impl_->n_rows ? (uint32_t) id
-                                                                   : (uint32_t) impl_->n_rows;
+        t.ids32[i] = id >= 0 && (uint64_t) id < impl_->n_rows ? (uint32_t) id
+                                                              : (uint32_t) impl_->n_rows;
     }
-    // S2 issues and collects together. Splitting them so the four tables' reads run under the blocks before
-    // each table is S4, and it is a change to the caller's structure, not to this shell.
-    const ngram::PleReader::Ticket t = impl_->reader.issue(impl_->ids32.data(), n, out);
-    return impl_->reader.collect(t, err);
+    const ngram::PleReader::Ticket pt = impl_->reader.issue(t.ids32.data(), n, out);
+    t.handle = pt.id;
+    return true;
+}
+
+bool EngramRows::collect(Ticket& t, std::string& err) {
+    if (t.handle == 0) return true;
+    return impl_->reader.collect(ngram::PleReader::Ticket{t.handle}, err);
+}
+
+bool EngramRows::gather(const int64_t* ids, std::size_t n, uint8_t* out, std::string& err) {
+    Ticket t;
+    return issue_async(ids, n, out, t, err) && collect(t, err);
 }
 
 const ngram::ReaderStats* EngramRows::stats() const {
