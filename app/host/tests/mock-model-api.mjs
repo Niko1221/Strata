@@ -4,6 +4,8 @@ import { pathToFileURL } from 'node:url';
 export async function createMockModelApi(port = 0) {
   const requests = [];
   const server = http.createServer(async (req, res) => {
+    // Windows ACL writes can block the event loop past the idle socket timeout between discovery and the first prompt.
+    res.setHeader('Connection', 'close');
     const chunks = []; for await (const chunk of req) chunks.push(chunk);
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : null;
     requests.push({ path: req.url, headers: req.headers, body });

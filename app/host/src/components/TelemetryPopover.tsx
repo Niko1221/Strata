@@ -43,8 +43,8 @@ export function ChatTelemetry({ session }: {
     const [now, setNow] = useState(() => Date.now());
     const working = !!session?.messages.some(x => x.streaming);
     useEffect(() => { if (!working) return; setNow(Date.now()); const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, [working]);
-    const remoteContext = useStore(s => chosenRemote(s.providers, s.remoteModel)?.model.contextMax);
-    const m = chatMetrics(session, monitor, runningContext ?? (engine ? contextTokens(engine.beginner.contextLength) : undefined), now, remoteContext);
+    const selectedApi = useStore(s => chosenRemote(s.providers, s.remoteModel)?.model ?? null);
+    const m = chatMetrics(session, monitor, runningContext ?? (engine ? contextTokens(engine.beginner.contextLength) : undefined), now, selectedApi);
     // #5091: where the assistant starts summarising older messages by itself, from the host (the figure the agent decides on), shown beside the room left.
     const [compaction, setCompaction] = useState<CompactionModel | null>(null);
     useEffect(() => {
@@ -53,8 +53,7 @@ export function ChatTelemetry({ session }: {
         return () => { alive = false; };
     }, [m.max]);
     // The host's figure is for the local model that answers now; a chat on a cloud or API model is summarised by that route's own rules, so it gets no row.
-    const remoteChat = session?.messages.filter(x => x.role === 'assistant').at(-1)?.remoteModel === true;
-    const room = roomBeforeSummary(m.used, m.max, remoteChat ? null : compaction);
+    const room = roomBeforeSummary(m.used, m.max, selectedApi ? null : compaction);
     const speed = m.speed;
     if (!m.hasReplies)
         return null;
@@ -120,8 +119,8 @@ export function HeaderContextMeter({ session }: { session: Session | null }) {
         }, 700);
         return () => clearInterval(t);
     }, [open, working]);
-    const remoteContext = useStore(s => chosenRemote(s.providers, s.remoteModel)?.model.contextMax);
-    const m = chatMetrics(session, monitor, runningContext ?? (engine ? contextTokens(engine.beginner.contextLength) : undefined), now, remoteContext);
+    const selectedApi = useStore(s => chosenRemote(s.providers, s.remoteModel)?.model ?? null);
+    const m = chatMetrics(session, monitor, runningContext ?? (engine ? contextTokens(engine.beginner.contextLength) : undefined), now, selectedApi);
     if (m.max === null && !m.hasReplies)
         return null;
     const int = (n: number) => String(Math.round(n));

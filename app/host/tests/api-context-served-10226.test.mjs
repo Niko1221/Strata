@@ -159,9 +159,12 @@ async function startHost(t) {
     try { rmSync(home, { recursive: true, force: true, maxRetries: 3 }); } catch { /* best effort */ }
   });
   const base = `http://127.0.0.1:${port}`;
-  for (let i = 0; i < 200; i++) {
-    try { if ((await fetch(`${base}/api/health`)).ok) break; } catch { /* not up yet */ }
+  // A cold Windows profile can take more than 20 seconds to initialize its private directories.
+  const deadline = Date.now() + 90_000;
+  for (;;) {
+    try { if ((await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(3000) })).ok) break; } catch { /* not up yet */ }
     if (child.exitCode !== null) throw new Error(`the host exited: ${log.slice(-500)}`);
+    if (Date.now() >= deadline) throw new Error(`the host did not become ready: ${log.slice(-500)}`);
     await sleep(100);
   }
   const post = async (path, body) => (await fetch(`${base}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }));

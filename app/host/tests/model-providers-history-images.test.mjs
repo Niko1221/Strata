@@ -28,6 +28,27 @@ function setup(t, { protocol = 'openai-chat', vision = true } = {}) {
   return { service, connection, send, requests };
 }
 
+test('OpenAI chat budgets the system prompt, current picture and reply, keeping only complete turns', async t => {
+  const { service, requests } = setup(t);
+  const connection = service.save({
+    provider: 'openai', protocol: 'openai-chat', apiKey: 'test-key',
+    models: [{ id: 'gpt-4o', contextMax: 2200, maxOutput: 1000 }],
+  }).connections.at(-1);
+  const selection = { connectionId: connection.id, modelId: 'gpt-4o' };
+  const history = [
+    { role: 'user', content: 'a'.repeat(300) },
+    { role: 'assistant', content: 'one' },
+    { role: 'user', content: 'two' },
+    { role: 'assistant', content: 'three' },
+  ];
+  const options = { selection, history, message: 'now', systemPrompt: 's'.repeat(150), onFrame() {} };
+  await service.stream(options);
+  assert.deepEqual(requests[0].body.messages.slice(1, -1), history);
+  await service.stream({ ...options, images: [{ url: PNG }] });
+  assert.deepEqual(requests[1].body.messages.slice(1, -1), history.slice(2));
+  assert.deepEqual(requests[1].body.messages.at(-1).content, [text('now'), image(PNG)]);
+});
+
 test('UI-format image history survives model changes without a current attachment', async t => {
   const { service, connection, requests } = setup(t);
   const history = [{ role: 'user', content: [text('What is in this picture?'), image(PNG)] }, { role: 'assistant', content: 'A red shape.' }];

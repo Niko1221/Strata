@@ -30,7 +30,8 @@ test('room left = the host\'s summarising point minus what the chat holds, only 
 test('the popover asks the host once per window and shows the row beside the space remaining', () => {
   const p = src('components/TelemetryPopover.tsx');
   assert.match(p, /api\.get<\{ model\?: CompactionModel \| null \}>\('\/api\/agent\/compaction'\)/);
-  assert.match(p, /\}, \[m\.max\]\);\n[\s\S]*const remoteChat = session\?\.messages\.filter\(x => x\.role === 'assistant'\)\.at\(-1\)\?\.remoteModel === true;\n\s+const room = roomBeforeSummary\(m\.used, m\.max, remoteChat \? null : compaction\);/);
+  assert.ok(p.includes('const selectedApi = useStore(s => chosenRemote(s.providers, s.remoteModel)?.model ?? null)'));
+  assert.match(p, /\}, \[m\.max\]\);\n[\s\S]*const room = roomBeforeSummary\(m\.used, m\.max, selectedApi \? null : compaction\);/);
   assert.ok(p.includes(`<Row label={tr("Space remaining")}`));
   assert.ok(p.includes(`{tr(room !== null ? <Row label={tr("${LABEL}")} value={<Num value={room} format={compactTokens}/>}/> : null)}`));
   const hooks = p.indexOf('const room = roomBeforeSummary'), early = p.indexOf('if (!m.hasReplies)');

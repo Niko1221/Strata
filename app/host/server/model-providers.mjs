@@ -63,16 +63,30 @@ const publicConnection = ({ apiKey, ...connection }) => ({
 // Fallbacks for manual IDs and model lists without limits.
 // https://developers.openai.com/api/docs/models
 // https://platform.claude.com/docs/en/about-claude/models/overview
+const openAIWindows = new Map([
+  [1_050_000, [
+    'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.2-cyber', 'gpt-6.1-sol', 'gpt-6.1-terra',
+    'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-6-cyber', 'gpt-5.6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra',
+    'gpt-5.6', 'gpt-5.5', 'gpt-5.5-pro', 'gpt-5.4', 'gpt-5.4-pro',
+  ]],
+  [1_047_576, ['gpt-4.1', 'gpt-4.1-mini', 'gpt-4.1-nano']],
+  [400_000, [
+    'gpt-5.6-cyber', 'gpt-5.4-mini', 'gpt-5.4-nano', 'gpt-5.3-codex', 'gpt-5.2', 'gpt-5.2-pro', 'gpt-5.2-codex',
+    'gpt-5.1', 'gpt-5.1-codex', 'gpt-5.1-codex-mini', 'gpt-5.1-codex-max', 'gpt-5', 'gpt-5-mini', 'gpt-5-nano', 'gpt-5-pro', 'gpt-5-codex',
+  ]],
+  [200_000, ['o1', 'o1-pro', 'o3', 'o3-mini', 'o3-pro', 'o3-deep-research', 'o4-mini', 'o4-mini-deep-research']],
+  [128_000, [
+    'gpt-5.3-chat-latest', 'gpt-5.2-chat-latest', 'gpt-5.1-chat-latest', 'gpt-5-chat-latest',
+    'gpt-4o', 'gpt-4o-mini', 'gpt-4o-search-preview', 'gpt-4o-mini-search-preview', 'chatgpt-4o-latest',
+    'gpt-4-turbo', 'gpt-4-turbo-preview', 'o1-mini', 'o1-preview',
+  ]],
+  [16_385, ['gpt-3.5-turbo']],
+  [8_192, ['gpt-4']],
+].flatMap(([limit, ids]) => ids.map(id => [id, limit])));
+
 function modelContext(baseUrl, id, reported) {
   if (Number.isSafeInteger(reported) && reported > 0) return reported;
-  if (baseUrl === openAI) {
-    const model = id.replace(/-\d{4}-\d{2}-\d{2}$/, '');
-    if (/^gpt-(6\.3-astra|6\.2-sol|6\.1-terra|6-luna|5\.[456](-pro)?)$/.test(model)) return 1_050_000;
-    if (/^gpt-4\.1(-mini|-nano)?$/.test(model)) return 1_047_576;
-    if (/^gpt-(5(-mini|-nano|-pro|-codex)?|5\.[12](-pro|-codex)?|5\.1-codex-(mini|max)|5\.3-codex|5\.4-(mini|nano))$/.test(model)) return 400_000;
-    if (/^o(1(-pro)?|3(-mini|-pro)?|4-mini)$/.test(model)) return 200_000;
-    if (/^gpt-(4o(-mini)?|4-turbo|5(\.[123])?-chat-latest)$/.test(model)) return 128_000;
-  }
+  if (baseUrl === openAI) return openAIWindows.get(id.replace(/-\d{4}-\d{2}-\d{2}$/, '')) ?? null;
   if (baseUrl === anthropic) {
     const model = id.replace(/-(\d{8}|latest)$/, '');
     if (/^claude-((fable|mythos)-5(-[12])?|(opus|sonnet)-5(-[56])?|haiku-5-5|opus-4-[678]|sonnet-4-6)$/.test(model)) return 1_000_000;
@@ -108,6 +122,16 @@ function providerHistory(history, protocol, vision, currentPictures, budget) {
     }
     return parts.length ? { role: m.role, parts } : null;
   }).filter(Boolean);
+  let room = Math.max(0, HISTORY_PICTURES_MAX - currentPictures);
+  for (let r = rows.length - 1; r >= 0; r--) {            // newest first: older pictures give way, their words stay
+    const kept = [];
+    for (let k = rows[r].parts.length - 1; k >= 0; k--) {
+      const part = rows[r].parts[k];
+      if (part.type !== 'image_url') kept.unshift(part);
+      else if (room > 0) { room--; kept.unshift(part); }
+    }
+    rows[r].parts = kept;
+  }
   if (budget == null) rows.splice(0, Math.max(0, rows.length - 40));
   else {
     // Keep complete exchanges when trimming. Never drop the current question.
@@ -122,16 +146,6 @@ function providerHistory(history, protocol, vision, currentPictures, budget) {
       while (start < rows.length && rows[start].role !== 'user') start++;
       rows.splice(0, start);
     }
-  }
-  let room = Math.max(0, HISTORY_PICTURES_MAX - currentPictures);
-  for (let r = rows.length - 1; r >= 0; r--) {            // newest first: older pictures give way, their words stay
-    const kept = [];
-    for (let k = rows[r].parts.length - 1; k >= 0; k--) {
-      const part = rows[r].parts[k];
-      if (part.type !== 'image_url') kept.unshift(part);
-      else if (room > 0) { room--; kept.unshift(part); }
-    }
-    rows[r].parts = kept;
   }
   return rows.map(({ role, parts, plain }) => {
     if (plain) return { role, content: parts[0].text };
@@ -245,7 +259,8 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
       return [id, {
         id, name: text(m.display_name ?? m.name) || id,
         contextMax: modelContext(connection.baseUrl, id, contextOfRow(m)),
-        maxOutput: numeric(m.max_output_tokens ?? m.max_completion_tokens ?? m.top_provider?.max_completion_tokens),
+        maxOutput: numeric(m.max_output_tokens ?? m.max_completion_tokens ?? m.top_provider?.max_completion_tokens
+          ?? (connection.protocol === 'anthropic' ? m.max_tokens : null)),
         vision: modelReadsPictures(m), reasoning: modelSupportsReasoning(m),
       }];
     })).values()];
@@ -256,9 +271,10 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
     const started = Date.now();
     // Pictures only go to OpenAI-style servers (the one protocol every local server shares); other protocols keep the text.
     const pics = connection.protocol === 'openai-chat' ? images : [];
-    const replyRoom = Math.min(8192, model.maxOutput || 8192);
-    const budget = directApi(connection.baseUrl) && model.contextMax
-      ? model.contextMax - plainTokenEstimate(systemPrompt) - plainTokenEstimate(message) - pics.length * 1024 - replyRoom
+    const window = directApi(connection.baseUrl) && model.contextMax;
+    const replyRoom = Math.min(8192, model.maxOutput || 8192, window ? Math.max(1, Math.floor(window / 2)) : Infinity);
+    const budget = window
+      ? window - plainTokenEstimate(systemPrompt) - plainTokenEstimate(message) - pics.length * 1024 - replyRoom
       : null;
     const messages = providerHistory(history, connection.protocol, model.vision, pics.length, budget);
     messages.push({ role: 'user', content: pics.length ? [{ type: 'text', text: message }, ...pics.map(i => ({ type: 'image_url', image_url: { url: i.url } }))] : message });

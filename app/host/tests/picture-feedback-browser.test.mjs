@@ -12,7 +12,7 @@ test('picture attachment errors describe the actual reason and keep other files'
   t.after(() => server.close());
   const browser = await chromium.launch({executablePath:process.env.STRATA_TEST_CHROME, headless:true});
   t.after(() => browser.close());
-  const page = await browser.newPage();
+  const page = await browser.newPage({locale: 'en-US'});
   await page.route('**/api/native', route => route.fulfill({json:{available:true,defaultId:'vision',instances:[{id:'vision',status:'ready',vision:true,model:'test',label:'Test',gpus:[]}],jobs:[],catalog:{families:[]}}}));
   const ready = page.waitForResponse(r => r.url().endsWith('/api/native'));
   await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/picture-feedback.html`);

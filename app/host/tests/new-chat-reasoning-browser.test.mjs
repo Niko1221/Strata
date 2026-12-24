@@ -20,7 +20,7 @@ test('new Qwen4 chats show the effort that the Max preference sends', {skip: !pr
   await once(server, 'listening');
   const browser = await chromium.launch({executablePath: process.env.STRATA_TEST_CHROME, headless: true});
   t.after(() => browser.close());
-  const page = await browser.newPage();
+  const page = await browser.newPage({locale: 'en-US'});
   page.setDefaultTimeout(7500);
   const instance = {id: 'qwen', arch: 'qwen4exp_q4_lite', model: 'qwen4-35b-a3b', apiModelId: 'qwen4-35b-a3b', label: 'Qwen4-35B-A3B', status: 'ready', gpus: []};
   await page.route('**/api/**', route => {

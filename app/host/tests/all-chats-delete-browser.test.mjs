@@ -20,7 +20,7 @@ test('the All chats dialog deletes any chat it lists', {skip: !process.env.STRAT
   await once(server, 'listening');
   const browser = await chromium.launch({executablePath: process.env.STRATA_TEST_CHROME, headless: true});
   t.after(() => browser.close());
-  const page = await browser.newPage({viewport: {width: 1400, height: 900}});
+  const page = await browser.newPage({locale: 'en-US', viewport: {width: 1400, height: 900}});
   page.setDefaultTimeout(7500);
   await page.route('**/api/**', route => new URL(route.request().url()).pathname === '/api/workspaces'
     ? route.fulfill({json: {id: 'root', name: 'Work', path: ''}}) : route.fulfill({status: 404, json: {}}));
@@ -32,6 +32,7 @@ test('the All chats dialog deletes any chat it lists', {skip: !process.env.STRAT
   await page.getByRole('button', {name: 'View all chats'}).click();
   const all = page.getByRole('dialog', {name: 'All chats'}), confirm = page.getByRole('dialog', {name: 'Delete this chat?'});
   const remove = all.getByRole('button', {name: 'Delete Chat 24', exact: true});
+  await remove.waitFor();
   assert.equal(await remove.count(), 1, 'an older chat has a delete button');
   assert.equal(await page.locator('button button').count(), 0);
 

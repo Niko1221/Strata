@@ -16,15 +16,17 @@ test('official API windows follow metadata, snapshots and manual IDs across rest
   const anthropic = { provider: 'anthropic', apiKey: 'test-key' };
   const found = await service.discover(anthropic);
   assert.equal(found.models[0].contextMax, 750000);
+  assert.equal(found.models[0].maxOutput, 4096);
   service.save({ ...anthropic, models: [...found.models, { id: 'claude-opus-4-6' }, { id: 'claude-haiku-4-5-20251001' }] });
   service.save({ provider: 'openai', apiKey: 'test-key', models: [
     { id: 'gpt-5.4-2026-03-05' }, { id: 'gpt-5.4-mini' }, { id: 'gpt-4.1' }, { id: 'gpt-5.4-unknown' },
+    { id: 'gpt-6.3-astra' }, { id: 'o1-mini' }, { id: 'gpt-4' }, { id: 'gpt-5.5', contextMax: 32768 },
   ] });
   service.save({ kind: 'custom', name: 'Local', baseUrl: 'http://localhost:9999/v1', protocol: 'openai-chat', models: [{ id: 'gpt-5.4' }] });
   const reopened = createModelProviders({ directory });
   const [claude, openai, local] = reopened.list().connections;
   assert.deepEqual(claude.models.map(m => m.contextMax), [750000, 1000000, 200000]);
-  assert.deepEqual(openai.models.map(m => m.contextMax), [1050000, 400000, 1047576, null]);
+  assert.deepEqual(openai.models.map(m => m.contextMax), [1050000, 400000, 1047576, null, 1050000, 128000, 8192, 32768]);
   assert.equal(local.models[0].contextMax, null);
   const { routes } = buildProfile({ local: [], connections: reopened.withSecrets() });
   assert.equal(routes.find(r => r.modelId === 'gpt-5.4-mini').contextWindow, 400000);

@@ -11,9 +11,13 @@ const {chatMetrics}=await import(`data:text/javascript;base64,${Buffer.from(js).
 const {code:previewJs}=await transform(await readFile(new URL('../src/lib/preview-tabs.ts',import.meta.url),'utf8'),{loader:'ts',format:'esm'});
 const {closePreviewTab}=await import(`data:text/javascript;base64,${Buffer.from(previewJs).toString('base64')}`);
 test('selecting an API model updates the meter before a reply and after a model switch', () => {
-  assert.equal(chatMetrics(null, null, 8192, Date.now(), 1050000).max, 1050000);
-  const session = { messages: [{ role: 'assistant', remoteModel: true, contextMax: 128000, inputTokens: 100 }] };
-  assert.equal(chatMetrics(session, null, 8192, Date.now(), 1000000).max, 1000000);
+  const openai = { id: 'gpt-5.4', name: 'GPT-5.4', contextMax: 1050000 };
+  const claude = { id: 'claude-sonnet-4-6', name: 'Sonnet', contextMax: 1000000 };
+  assert.equal(chatMetrics(null, null, 8192, Date.now(), openai).max, 1050000);
+  const session = { messages: [{ role: 'assistant', remoteModel: true, model: openai.name, contextMax: 1050000, inputTokens: 100 }] };
+  assert.equal(chatMetrics(session, null, 8192, Date.now(), claude).max, 1000000);
+  assert.equal(chatMetrics(session, null, 8192, Date.now(), { id: 'other', name: 'Other' }).max, null);
+  assert.equal(chatMetrics(session, null, 8192, Date.now(), null).max, 8192);
 });
 test('closing a preview preserves selection or selects its nearest remaining neighbor',()=>{
  const tabs=[{id:'a'},{id:'b'},{id:'c'}];

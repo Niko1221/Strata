@@ -23,7 +23,7 @@ const positiveInt = v => typeof v === 'number' && Number.isFinite(v) && v >= 1 ?
 
 /**
  * The context window (tokens) one entry of a server's model list states: `context_length` (OpenRouter, others), `max_context_length` (LM Studio),
- * `max_model_len` (vLLM), `context_window`. Null: the row does not say. llama-server's `meta.n_ctx_train` is what the model was trained for, not what
+ * `max_model_len` (vLLM), `context_window`, `max_input_tokens` (Claude). Null: the row does not say. llama-server's `meta.n_ctx_train` is what the model was trained for, not what
  * the server was started with (`-c`), so it is not used here (#10226).
  */
 export function contextOfRow(row) {
