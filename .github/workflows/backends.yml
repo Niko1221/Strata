@@ -118,7 +118,7 @@ jobs:
             '-DCMAKE_CUDA_ARCHITECTURES=86-real;120-real' -DSTRATA_BUILD_ID="$GITHUB_SHA" \
             -DSTRATA_GEOMETRY="$STRATA_RELEASE_GEOMETRY" -DSTRATA_Q4S="$Q4S" \
             -DSTRATA_ENABLE_Q38=ON -DSTRATA_UNIFIED_FAMILIES=ON -DSTRATA_BUILD_DSV41=ON \
-            -DSTRATA_BUILD_MUSE_GLIMMER=ON -DSTRATA_BUILD_NEMOCHONK=ON \
+            -DSTRATA_BUILD_MUSE_GLIMMER=ON -DSTRATA_BUILD_NEMOCHONK=ON -DSTRATA_BUILD_UNIVERSAL=ON -DSTRATA_BUILD_GLM54=ON \
             -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
             -DCMAKE_SKIP_BUILD_RPATH=OFF '-DCMAKE_INSTALL_RPATH=$ORIGIN' \
             '-DCMAKE_EXE_LINKER_FLAGS=-Wl,--disable-new-dtags' \
@@ -295,7 +295,7 @@ jobs:
         run: |
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           nvcc --version | findstr /C:"release 13.5," || exit /b 1
-          cmake -S engine --preset cuda-compile -B build "-DCMAKE_CUDA_ARCHITECTURES=86-real;120-real" "-DCUDAToolkit_ROOT=%CUDA_PATH%" "-DSTRATA_BUILD_ID=%GITHUB_SHA%" "-DSTRATA_GEOMETRY=%STRATA_RELEASE_GEOMETRY%" "-DSTRATA_Q4S=%Q4S%" -DSTRATA_ENABLE_Q38=ON -DSTRATA_UNIFIED_FAMILIES=ON -DSTRATA_BUILD_DSV41=ON -DSTRATA_BUILD_MUSE_GLIMMER=ON -DSTRATA_BUILD_NEMOCHONK=ON || exit /b 1
+          cmake -S engine --preset cuda-compile -B build "-DCMAKE_CUDA_ARCHITECTURES=86-real;120-real" "-DCUDAToolkit_ROOT=%CUDA_PATH%" "-DSTRATA_BUILD_ID=%GITHUB_SHA%" "-DSTRATA_GEOMETRY=%STRATA_RELEASE_GEOMETRY%" "-DSTRATA_Q4S=%Q4S%" -DSTRATA_ENABLE_Q38=ON -DSTRATA_UNIFIED_FAMILIES=ON -DSTRATA_BUILD_DSV41=ON -DSTRATA_BUILD_MUSE_GLIMMER=ON -DSTRATA_BUILD_NEMOCHONK=ON -DSTRATA_BUILD_UNIVERSAL=ON -DSTRATA_BUILD_GLM54=ON || exit /b 1
           node tools/build_hakua_engine.mjs build 5 --native-only "%RUNNER_TEMP%\hakua-native" || exit /b 1
       - name: Report the Windows link inputs for diagnosis
         if: failure()

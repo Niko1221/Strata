@@ -1,26 +1,19 @@
-﻿# Hakua / Strata
+# Hakua / Strata
 
-**Release:** [v0.13.7b](https://github.com/zapabob/Strata/releases/tag/v0.13.7bb) · upstream base: [Niko1221/Strata v0.2.40](https://github.com/Niko1221/Strata/releases/tag/v0.2.40) (`715c2c3b1`) · [Deutsch](README.de.md) · [English](README.md) · [日本語](README.ja.md)
+[English](README.md) · [日本語](README.ja.md) · [Windows x64 v0.14.1](https://github.com/zapabob/Strata/releases/tag/v0.14.1)
 
-[English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)
+Mit Hakua kannst du KI-Modelle auf deinem PC ausführen. Unter **Models** wählst du das Modell und die GPU aus. **Monitor** zeigt die Speichernutzung und den Verlauf der Anfragen.
 
-![Strata Hakua v0.13.7 · DeepSeek-V4.1 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
+## Installation unter Windows
 
-Hakua ist ein Strata-Fork für Windows mit lokalen Modellen, Multi-GPU-Platzierung und eigenen Werkzeugen. Die unsigned Windows-Builds werden manuell über GitHub Releases verteilt. Modelldateien sind nicht enthalten.
+1. Lade das Installationsprogramm oder das portable ZIP und die Datei `SHA256SUMS` von der verlinkten Release-Seite herunter. Die Vorschau ist nicht digital signiert.
+2. Wechsle in PowerShell in den Downloadordner. Vergleiche die vollständige Ausgabe von `Get-FileHash .\Strata-0.14.1-windows-x64-setup.exe -Algorithm SHA256` mit dem Eintrag in `SHA256SUMS`. Für das ZIP setzt du dessen Dateinamen ein.
+3. Starte das Installationsprogramm oder entpacke das ZIP in einen neuen Ordner und öffne `strata-desktop.exe`. Die Modellgewichte musst du separat herunterladen. Prüfe vorher die [Hardwareanforderungen](docs/AI_REFERENCE.md).
 
-## Neuerungen in v0.13.7
+## Erste Schritte
 
-- **Upstream v0.2.40 übernommen:** Katalogliste, Modellauswahl (Model Picker) und die erweiterten Einstellungen im Fortgeschrittenenmodus wurden mit allen Hakua-Funktionen zusammengeführt.
-- **DeepSeek-V4.1-Flash-1214:** offizielle 5-Shard-GSQ-RCO-Builds `IQ1_S` (Standard), `IQ1_M` und `IQ2_XXS` mit DSpark-3, Engram und Vision.
-- **Erhaltene Hakua-Funktionen:** Muse-Glimmer MoE-4/QSA/Engram, DSV4.1- und Qwen4-Split-Werkzeuge, RustXNG 1.2.0, Hakua Memory, speech.cpp + Irodori, GPU-Rollen und Serving-Policy.
+Öffne **Chat → + → Take a photo**, um eine Aufnahme als JPEG anzuhängen. Für Bildfragen brauchst du ein Modell mit Bildverarbeitung. Unter **Serving** kannst du andere Anwendungen verbinden. Für den Zugriff vom selben PC genügt `127.0.0.1`.
 
-## Installation und Prüfung
+Die Browser-Tests prüfen fünf Ansichten. Sie messen keine Rechenleistung. Die Unterstützung für GLM-5.4 und DFlash2 ist experimentell.
 
-- [Windows-Installationsanleitung](docs/HAKUA_INSTALL.md) · [Modellliste](docs/MODELS.md) · [Release Notes](_docs/RELEASE_NOTES_v0.13.7.md)
-- **Unsignierter Windows-Installer:** [Strata-0.13.7-windows-x64-setup.exe](https://github.com/zapabob/Strata/releases/download/v0.13.7b/Strata-0.13.7-windows-x64-setup.exe) (NSIS 3.13, 130.567.120 Bytes, SHA-256 `85b0ee039375c0ab3bd72836ecb3eab60d960fe3cae8a7730774df9fcf58b100`) und [SHA256SUMS](https://github.com/zapabob/Strata/releases/download/v0.13.7b/SHA256SUMS).
-- Dieses Release ist ein **unsigned Build**. Prüfe Downloads vor dem Start mit `Get-FileHash -Algorithm SHA256` gegen `SHA256SUMS` und umgehe keine SmartScreen-Warnung.
-- Vor einem manuellen Überschreiben Einstellungen und Chats sichern; Modelldateien und Chats liegen außerhalb der Programmordner.
-
-## Dokumentation
-
-[Terminal](docs/TERMINAL_LAUNCH.md) · [Fehlerbehebung](docs/TROUBLESHOOTING.md) · [Quellinstallation](docs/SOURCE_INSTALL.md) · [Hakua-Release-Verlauf](docs/HAKUA_RELEASE.md) · [MIT-Lizenz](LICENSE)
+[Modelle](docs/MODELS.md) · [Mehrere GPUs](docs/MULTI_GPU.md) · [Terminal](docs/TERMINAL_LAUNCH.md) · [Fehlerbehebung](docs/TROUBLESHOOTING.md) · [Lizenz](LICENSE)

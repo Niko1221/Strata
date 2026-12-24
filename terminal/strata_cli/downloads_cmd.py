@@ -29,6 +29,11 @@ def add_parsers(sp) -> None:
     add.add_argument("--optional", action="store_true", help="also the optional files (picture reader, draft layer, Loop)")
     add.add_argument("--owner-pid", type=int, default=None, help="stop the downloads when this process ends (the app host)")
     add.add_argument("--output", choices=("human", "json"), default="human")
+    hub = ds.add_parser("hub", help="download a revision-pinned GGUF from Hugging Face")
+    for flag in ("repo", "revision", "file", "dest"):
+        hub.add_argument("--" + flag, required=True)
+    hub.add_argument("--owner-pid", type=int)
+    hub.add_argument("--output", choices=("human", "json"), default="human")
     for name in ("pause", "resume", "cancel"):
         one = ds.add_parser(name, help=f"{name} one download")
         one.add_argument("id")
@@ -82,6 +87,16 @@ def run(a: argparse.Namespace) -> int:
     if cmd == "list":
         listing = svc.list_items()
         return out(listing, words(listing))
+    if cmd == "hub":
+        from strata_control import acquisition, hf_discovery as hf
+        try:
+            acquisition.require("Hugging Face model files")
+            files = hf.download_files(a.repo, a.revision, a.file, a.dest)
+            item = svc.add(f"{a.repo} · {hf.quant_from_file(a.file)}", files, family="hf-gguf",
+                           model=a.repo, owner_pid=a.owner_pid)
+        except (acquisition.AcquisitionRefused, hf.HubError, ValueError, OSError) as exc:
+            return fail(str(exc))
+        return out({"item": item}, f"Queued {item['title']}")
     if cmd == "add":
         from strata_control import model_scan
         scan = model_scan.scan(a.path, dest=a.dest)

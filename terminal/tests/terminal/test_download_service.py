@@ -97,6 +97,19 @@ class Base(unittest.TestCase):
 
 
 class Flow(Base):
+    def test_hub_import_needs_all_shards_and_survives_clear(self):
+        files = self.files(120, 80)
+        svc.add("org/model", files, family="hf-gguf", start=False)
+        with self.assertRaisesRegex(ValueError, "already in Downloads"):
+            svc.add("org/model", files, family="hf-gguf", start=False)
+        self.assertEqual(svc.list_items()["hubModels"], [])
+        self.worker()
+        wait_for(lambda: svc.list_items()["items"][0]["state"] == "done")
+        svc.clear()
+        self.assertEqual(svc.list_items()["hubModels"], [{"title": "org/model", "path": files[0]["to"]}])
+        Path(files[1]["to"]).unlink()
+        self.assertEqual(svc.list_items()["hubModels"], [])
+
     def test_one_item_runs_to_done_with_progress_speed_verify_and_the_ledger(self):
         item = svc.add("Qwen4 UD-Q4_K_XL", self.files(3_000_000, 1_000_000), start=False)
         self.assertEqual(item["state"], "queued")

@@ -12,33 +12,35 @@
 //
 // Defaults applied here (overridable by explicit flags):
 //   --gpus 0,1          both cards (layer split proportional to free VRAM)
-//   --ctx 8192          106 KV slots of 576 fp16 per token fit 8k comfortably
-//   --drafting dflash2  the DFlash2 drafter when --draft-model is present
+//   --ctx 8192
+//   --drafting dflash2  forward pack settings only when --draft-model is present
 #include "universal_engine.hpp"
+#include "glm54_engine.hpp"
 
 #include <cstring>
 #include <string>
 #include <vector>
 
-int main(int argc, char** argv) {
+int strata::glm54::run(int argc, char** argv) {
     std::vector<std::string> args;
     args.reserve(static_cast<size_t>(argc) + 4);
     args.push_back("strata-glm54");
-    bool gpus = false, ctx = false, drafting = false;
+    bool gpus = false, ctx = false, drafting = false, pack = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         args.push_back(a);
         if (a == "--gpus" || a == "--device") { gpus = true; if (i + 1 < argc) args.push_back(argv[++i]); }
         else if (a == "--ctx" || a == "-c") { ctx = true; if (i + 1 < argc) args.push_back(argv[++i]); }
         else if (a == "--drafting" || a == "--draft") { drafting = true; if (i + 1 < argc) args.push_back(argv[++i]); }
+        else if (a == "--draft-model" && i + 1 < argc) { pack = true; args.push_back(argv[++i]); }
     }
     if (!gpus) { args.push_back("--gpus"); args.push_back("0,1"); }
     if (!ctx) { args.push_back("--ctx"); args.push_back("8192"); }
-    if (!drafting) { args.push_back("--drafting"); args.push_back("dflash2"); }
+    if (pack && !drafting) { args.push_back("--drafting"); args.push_back("dflash2"); }
 
     std::vector<char*> argv2;
     argv2.reserve(args.size());
     for (auto& a : args) argv2.push_back(a.data());
     argv2.push_back(nullptr);
-    return strata::universal::run(static_cast<int>(argv2.size() - 1), argv2.data());
+    return strata::universal::run_glm54(static_cast<int>(argv2.size() - 1), argv2.data());
 }

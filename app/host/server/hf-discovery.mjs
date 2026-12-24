@@ -4,9 +4,8 @@
  * It lists GGUF repositories whose declared architecture is one the Strata
  * engine runs, so a person can see what exists on the Hub without leaving the
  * app. Nothing here runs at startup: the cache is read only when the screen (or
- * the CLI) asks for it, and the Hub is asked only by an explicit refresh. Model
- * weights are never downloaded; the Hub's own metadata names the architecture
- * and the repository file list gives the sizes.
+ * the CLI) asks for it. Browsing uses metadata only. After an explicit selection
+ * Control rechecks the fixed revision and downloads the complete GGUF set.
  *
  * The cache is one JSON file in the host's data folder (STRATA_HOME/data,
  * `hf-discovery.json`). The Terminal's `strata models remote` reads and writes
@@ -27,9 +26,8 @@ export const DEFAULT_TIMEOUT_MS = 20_000;
 /**
  * GGUF architecture -> the engine family Strata runs it as. The left column is
  * what the model's own metadata says (`general.architecture` in the GGUF, which
- * the Hub copies into `gguf.architecture`); the set is the one
- * strata_control/models.py SUPPORTED_ARCHITECTURES accepts, plus ling32 (the
- * Ling-3.2-Air engine) and nemochonk (the NemoChonk program). Keep this table,
+ * the Hub copies into `gguf.architecture`). Include the Universal importer
+ * families from strata_control/universal_family.py. Keep this table,
  * and the one in hf_discovery.py, in step when an engine family is added.
  */
 export const SUPPORTED_ARCHITECTURES = Object.freeze({
@@ -47,6 +45,14 @@ export const SUPPORTED_ARCHITECTURES = Object.freeze({
   hy_v4_flash: 'hy4-flash',
   ling32: 'ling-3.2-air',
   nemochonk: 'nemochonk',
+  'glm-loop': 'glm54',
+  ...Object.fromEntries([
+    'llama', 'qwen3', 'qwen2moe', 'qwen3moe', 'qwen3next', 'gemma', 'gemma2', 'gemma3',
+    'phi2', 'phi3', 'phimoe', 'mistral', 'mistral3', 'mixtral', 'internlm2', 'starcoder2',
+    'command-r', 'cohere2', 'granite', 'granitehybrid', 'olmo2', 'olmoe', 'smollm3', 'stablelm',
+    'nemotron', 'nemotron_h', 'mamba2', 'jamba', 'bamba', 'plamo2', 'gptneox', 'falcon_h1',
+  ].map(arch => [arch, 'universal'])),
+  'muse-glimmer': 'glimmer',
 });
 
 const compact = value => String(value ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -64,12 +70,13 @@ export function hfArchitecture(info) {
     if (typeof raw !== 'string' || !raw.trim()) continue;
     const key = compact(raw.trim().replace(/^architecture:/i, '').replace(/(ForCausalLM|ForConditionalGeneration|ForSeq2SeqLM|ForSequenceClassification|Model)$/i, ''));
     const arch = ARCHITECTURE_KEYS[key] ?? CONFIG_ALIASES[key];
-    if (arch && SUPPORTED_ARCHITECTURES[arch]) return arch;
+    if (arch && Object.hasOwn(SUPPORTED_ARCHITECTURES, arch)) return arch;
+    if (raw === info?.gguf?.architecture) return null;
   }
   return null;
 }
 
-const QUANT = /(?:^|[-_.])((?:UD-)?(?:IQ\d[A-Z0-9_]*|Q\d[A-Z0-9_]*|BF16|F16|F32|MXFP4))(?=[-_.]|$)/i;
+const QUANT = /(?:^|[-_.])((?:UD-)?(?:IQ\d[A-Z0-9_]*|Q\d[A-Z0-9_]*|BF16|F16|F32|MXFP4|NVFP4|TQ[12]_0))(?=[-_.]|$)/i;
 
 /** The quantization a GGUF file name carries (Q4_K_M, UD-Q4_K_XL, IQ3_XXS...), upper-cased, or null. */
 export function quantFromFile(name) {
@@ -106,12 +113,41 @@ export function quantsOf(files) {
 
 const printable = value => String(value ?? '').replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
 
+// Several variants can have the same quant. Offer only whole sets, with a
+// separate choice for each base filename and a pin for every part.
+function downloadChoices(siblings, files) {
+  const pins = new Map(siblings.filter(Boolean).map(item => [item.rfilename, item.lfs]));
+  const choices = [];
+  for (const { name } of files) {
+    const quant = quantFromFile(name);
+    if (!quant) continue;
+    const shard = name.match(/^(.*)-(\d{5})-of-(\d{5})(\.gguf)$/i);
+    if (!shard && /-\d+-of-\d+\.gguf$/i.test(name)) continue;
+    if (shard && shard[2] !== '00001') continue;
+    const count = shard ? Number(shard[3]) : 1;
+    if (!count || count > files.length) continue;
+    let bytes = 0;
+    for (let i = 1; i <= count; i++) {
+      const part = shard ? shard[1] + '-' + String(i).padStart(5, '0') + '-of-' + shard[3] + shard[4] : name;
+      const pin = pins.get(part);
+      if (!Number.isSafeInteger(pin?.size) || pin.size <= 0 || !/^[a-f0-9]{64}$/.test(pin.sha256)) {
+        bytes = 0;
+        break;
+      }
+      bytes += pin.size;
+    }
+    if (bytes) choices.push({ quant, name, count, bytes });
+  }
+  return choices.sort((a, b) => a.bytes - b.bytes);
+}
+
 /** One catalog entry for a Hub repository, or null when it holds no GGUF file we can name. */
 export function catalogEntry(info, arch) {
   const family = SUPPORTED_ARCHITECTURES[arch];
   const repo = printable(info?.id);
   if (!family || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return null;
-  const quants = quantsOf(ggufFiles(info?.siblings));
+  const files = ggufFiles(info?.siblings);
+  const quants = quantsOf(files);
   if (!quants.length) return null;
   const shortName = repo.split('/').pop().replace(/-GGUF$/i, '');
   const name = printable(info?.cardData?.model_name) || shortName;
@@ -122,6 +158,8 @@ export function catalogEntry(info, arch) {
     architecture: arch,
     name,
     repo,
+    revision: info.sha ?? null,
+    choices: downloadChoices(info.siblings, files),
     quants,
     bytes,
     downloads: Number.isFinite(Number(info?.downloads)) ? Number(info.downloads) : 0,
@@ -136,7 +174,7 @@ class HubHttpError extends Error {
   constructor(status) { super(`The Hugging Face Hub returned HTTP ${status}.`); this.status = status; }
 }
 
-async function readJson(fetchImpl, url, signal) {
+async function readJson(fetchImpl, url, signal, page) {
   let res;
   try {
     res = await fetchImpl(url, { headers: { accept: 'application/json' }, redirect: 'error', signal });
@@ -150,6 +188,11 @@ async function readJson(fetchImpl, url, signal) {
   if (!res.ok) {
     try { await res.body?.cancel(); } catch { /* the status is the whole answer */ }
     throw new HubHttpError(res.status);
+  }
+  if (page) {
+    const next = res.headers?.get('link')?.match(/<([^>]+)>;\s*rel="next"/i);
+    // Rebuild every URL on the fixed API origin. Only the cursor is opaque.
+    page.cursor = next ? new URL(next[1], url).searchParams.get('cursor') : null;
   }
   try { return await res.json(); } catch { throw hubError('The Hugging Face Hub sent an answer that is not JSON.'); }
 }
@@ -198,17 +241,44 @@ export function createHfDiscovery({ directory, fetchImpl = fetch, timeoutMs = DE
   }
 
   /** Ask the Hub now and replace the cache only with a complete answer. */
-  async function refresh({ search = '', limit, signal } = {}) {
+  async function refresh({ search = '', limit, cursor, signal } = {}) {
     const asked = query(search, limit);
+    const previous = cursor ? cached() : null;
+    if (cursor && (previous?.nextCursor !== cursor || previous.query.search !== asked.search)) {
+      throw new Error('The search has changed. Refresh the list.');
+    }
     const timeout = AbortSignal.timeout(timeoutMs);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    const searchUrl = `${HF_API_BASE}/models?${new URLSearchParams({ ...(asked.search ? { search: asked.search } : {}), filter: 'gguf', sort: 'downloads', direction: '-1', limit: String(asked.limit) })}`;
-    const rows = await readJson(fetchImpl, searchUrl, requestSignal);
-    if (!Array.isArray(rows)) throw hubError('The Hugging Face Hub sent an unexpected model list.');
-    const repos = rows.filter(row => row && typeof row.id === 'string' && row.private !== true && row.disabled !== true).slice(0, asked.limit);
+    // The Hub's text search misses models tagged uncensored under another name.
+    // Each search has its own continuation. Never restart an exhausted one.
+    const uncensored = asked.search.toLowerCase() === 'uncensored';
+    const sources = uncensored ? ['name', 'tag'] : ['name'];
+    const continuations = {};
+    const pages = await Promise.all(sources.map(async source => {
+      const current = previous?.continuations?.[source] ?? (source === 'name' ? cursor : null);
+      if (previous?.continuations && !previous.continuations[source]) return [];
+      const url = new URL(HF_API_BASE + '/models');
+      url.search = new URLSearchParams({ filter: 'gguf', sort: 'downloads', direction: '-1',
+        limit: String(uncensored ? Math.ceil(asked.limit / 2) : asked.limit) }).toString();
+      if (source === 'tag') url.searchParams.append('filter', 'uncensored');
+      else if (asked.search) url.searchParams.set('search', asked.search);
+      if (current) url.searchParams.set('cursor', current);
+      for (const key of ['gguf', 'config', 'downloads', 'likes', 'private', 'disabled']) url.searchParams.append('expand', key);
+      const page = {};
+      const rows = await readJson(fetchImpl, url.href, requestSignal, page);
+      if (!Array.isArray(rows)) throw hubError('The Hugging Face Hub sent an unexpected model list.');
+      if (page.cursor && page.cursor !== current) continuations[source] = page.cursor;
+      return rows;
+    }));
+    const unique = new Map((previous?.models ?? []).map(entry => [entry.repo, entry]));
+    const repos = new Map();
+    for (const row of pages.flat()) {
+      if (!row || typeof row.id !== 'string' || row.private || row.disabled || unique.has(row.id)) continue;
+      if (!row.gguf?.architecture || hfArchitecture(row)) repos.set(row.id, row);
+    }
     const entries = [];
     let unreadable = 0;
-    await pool(repos, 4, async row => {
+    await pool([...repos.values()], 4, async row => {
       const repo = row.id.split('/').map(encodeURIComponent).join('/');
       let info;
       try {
@@ -226,14 +296,24 @@ export function createHfDiscovery({ directory, fetchImpl = fetch, timeoutMs = DE
       if (entry) entries.push(entry);
     });
     requestSignal.throwIfAborted();
-    if (repos.length && unreadable === repos.length) throw hubError('The Hugging Face Hub answered, but none of the repositories could be read. Try again later.');
-    entries.sort((a, b) => a.family.localeCompare(b.family) || b.downloads - a.downloads || a.repo.localeCompare(b.repo));
-    const payload = { schema: CACHE_SCHEMA, fetchedAt: now().toISOString(), query: asked, models: entries };
+    if (repos.size && unreadable === repos.size) throw hubError('The Hugging Face Hub answered, but none of the repositories could be read. Try again later.');
+    for (const entry of entries) unique.set(entry.repo, entry);
+    const models = [...unique.values()].sort((a, b) => b.downloads - a.downloads || b.likes - a.likes || a.repo.localeCompare(b.repo));
+    const payload = { schema: CACHE_SCHEMA, fetchedAt: now().toISOString(), query: asked, models,
+      continuations, nextCursor: continuations.name || continuations.tag || null, unreadable: (previous?.unreadable ?? 0) + unreadable };
     save(payload);
     return payload;
   }
 
-  return { cached, refresh, file };
+  function selection({ repo, revision, file: name } = {}) {
+    const entry = cached()?.models.find(model => model.repo === repo && model.revision === revision);
+    if (!entry || entry.gated || !/^[a-f0-9]{40}$/.test(revision) || !entry.choices?.some(row => row.name === name)) {
+      throw new Error('Refresh the Hub list and select a public GGUF.');
+    }
+    return { repo, revision, name };
+  }
+
+  return { cached, refresh, selection, file };
 }
 
 /**
@@ -247,7 +327,7 @@ export function createHfDiscoveryApi(discovery) {
       if (path === '/api/hf-discovery' && method === 'GET') return { status: 200, body: { cached: discovery.cached() } };
       if (path === '/api/hf-discovery/refresh' && method === 'POST') {
         try {
-          return { status: 200, body: await discovery.refresh({ search: body?.search, limit: body?.limit, signal }) };
+          return { status: 200, body: await discovery.refresh({ search: body?.search, limit: body?.limit, cursor: body?.cursor, signal }) };
         } catch (err) {
           const status = err?.name === 'TimeoutError' || err?.name === 'AbortError' ? 504 : 400;
           return { status, body: { error: err?.message ?? 'Hugging Face Hub discovery failed.' } };

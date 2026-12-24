@@ -1,24 +1,22 @@
 """GLM-5.4 (`glm-loop`, the AtomicChat GSQ-RCO GGUF builds) as `serve` sees it.
 
-The engine is the universal native runner (`strata-universal`, the oracle implementation of
+The dedicated `strata-glm54` launcher delegates to the native reference implementation of
 glm-loop: absorbed MLA, the DSA lightning indexer, the two-cycle loop region with gates,
-sigmoid-MoE with a shared expert) driven through Strata's `--serve` line protocol
+sigmoid-MoE with a shared expert, driven through Strata's `--serve` line protocol
 (`READY <ctx> stop`, `GEN`, `PP`, `T`, `DONE`, `STOP`, `QUIT`). This module exists so the
-family has its own name, end-token set and argument surface; the universal runner stays
-universal (any GGUF), the GLM-5.4 launcher points it at the glm-loop GGUFs.
+family has its own name, end-token set and argument surface.
 
-DFlash2 drafting: `--drafting dflash2 --draft-model <pack>` with the pack built by
-tools/dflash2_pack_glm54.py (Inferact/GLM-5.4-DFlash2). The n-gram (PLE/Engram) sidecar:
-`--ngram-table FILE`, auto-detected when a sibling `*engram*.gguf` exists.
+Explicit sidecar flags are forwarded. Pack inspection alone does not enable drafting.
 """
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 ARCH = "glm-loop"
 FAMILY = "glm54"
-EXE_PREFIX = "strata-universal"
-REFERENCE = "component:strata-universal"
+EXE_PREFIX = "strata-glm54"
+REFERENCE = "component:strata-engine"
 HF_REPO = "AtomicChat/GLM-5.4-Uncensored-GSQ-RCO-GGUF"
 
 REFUSED = {
@@ -39,23 +37,33 @@ def is_glm54_exe(exe) -> bool:
 def is_glm54(cfg: dict | None) -> bool:
     if not isinstance(cfg, dict):
         return False
-    if cfg.get("family") == FAMILY:
-        return True
-    args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
-    model = next((str(args[i + 1]) for i, tok in enumerate(args)
-                  if tok in ("--model", "--native") and i + 1 < len(args)), "")
-    if "glm" in model.lower() and model.lower().endswith(".gguf"):
-        return True
-    return False
+    exe = cfg.get("exe")
+    return (cfg.get("family") == FAMILY or cfg.get("arch") == ARCH
+            or exe == "component:strata-glm54" or is_glm54_exe(exe))
 
 
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     from strata_control import user_args
-    args = list(cfg["args"])
-    mine = user_args.capture(cfg)
-    if mine:
-        args = user_args.merge(args, mine)
-    return args
+    args = user_args.merge(cfg.get("args") or [], user_args.capture(cfg))
+    # StrataEngine supplies the protocol switch before the model arguments.
+    return [arg for arg in args if arg != "--serve"]
+
+
+def sampling_keys(sampling: dict, stop_ids=()) -> str:
+    """The glm-loop GEN parser uses temp=, including explicit greedy decoding."""
+    keys = []
+    for name in ("temperature", "top_p", "top_k", "min_p", "repeat_penalty", "seed"):
+        value = sampling.get(name)
+        if value is None:
+            continue
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"invalid GLM sampling value: {name}")
+        if name in ("top_k", "seed") and type(value) is not int:
+            raise ValueError(f"{name} must be an integer")
+        keys.append(f" {'temp' if name == 'temperature' else name}={value}")
+    if stop_ids:
+        keys.append(" stop=" + ",".join(str(int(t)) for t in sorted(stop_ids)))
+    return "".join(keys)
 
 
 def model_path(cfg: dict) -> Path | None:
@@ -82,7 +90,7 @@ def draft_pack(cfg: dict) -> Path | None:
 
 
 def refuse(engine, req: dict) -> None:
-    if getattr(engine, "universal_engine", False) is not True:
+    if getattr(engine, "glm54_engine", False) is not True:
         return
     from serve.server_parts.core import top_logprobs
     if top_logprobs(req) is not None:
@@ -97,7 +105,7 @@ def end_ids(tokenizer) -> set[int]:
         v = getattr(tokenizer, attr, None)
         if isinstance(v, int) and v >= 0:
             ids.add(v)
-    for text in ("<|eot_id|>", "<|im_end|>", "<end_of_turn>", "<|end|>", "``",
+    for text in ("<|eot_id|>", "<|im_end|>", "<end_of_turn>", "<|end|>", "<|endoftext|>",
                  "<|observation|>", "<|user|>", "<|assistant|>"):
         try:
             got = tokenizer.encode(text, parse_special=True)

@@ -3,6 +3,7 @@
 // Zero llama.cpp / zero ggml runtime dependencies.
 
 #include "universal_engine.hpp"
+#include "strata/spec/julietta_draft.hpp"
 #include "universal_config.hpp"
 #include "universal_dflash2.hpp"
 #include "universal_ple.hpp"
@@ -226,7 +227,8 @@ class RunnerBackend {
 public:
     virtual ~RunnerBackend() = default;
     virtual void reset_state() = 0;
-    virtual void forward_token(int32_t token_id, int64_t pos, std::vector<float>& logits_out) = 0;
+    virtual void forward_token(int32_t token_id, int64_t pos, std::vector<float>& logits_out,
+                               int32_t next_token_hint = -1, bool need_logits = true) = 0;
     virtual void set_hidden_dump(const std::string&) {}
     virtual std::string summary() const = 0;
 };
@@ -236,7 +238,10 @@ public:
     CpuBackend(const GgufModel& m, const ModelConfig& c, int64_t ctx, int threads)
         : r_(m, c, ctx, threads) {}
     void reset_state() override { r_.reset_state(); }
-    void forward_token(int32_t tok, int64_t pos, std::vector<float>& logits) override { r_.forward_token(tok, pos, logits); }
+    void forward_token(int32_t tok, int64_t pos, std::vector<float>& logits, int32_t, bool) override {
+        r_.forward_token(tok, pos, logits);
+    }
+    void attach_ple(std::shared_ptr<PleSidecar> table) { r_.attach_ple(std::move(table)); }
     void set_hidden_dump(const std::string& dir) override { r_.set_hidden_dump_dir(dir); }
     std::string summary() const override { return std::string("CPU (") + strata_cpu_isa_name() + ")"; }
 private:
@@ -246,10 +251,12 @@ private:
 #if defined(STRATA_HAVE_UNIVERSAL_CUDA)
 class CudaBackend final : public RunnerBackend {
 public:
-    CudaBackend(const GgufModel& m, const ModelConfig& c, int64_t ctx, const std::vector<int>& gpus)
-        : r_(m, c, ctx, gpus) {}
+    CudaBackend(const GgufModel& m, const ModelConfig& c, int64_t ctx, const std::vector<int>& gpus, bool optimize_glm54)
+        : r_(m, c, ctx, gpus, optimize_glm54) {}
     void reset_state() override { r_.reset_state(); }
-    void forward_token(int32_t tok, int64_t pos, std::vector<float>& logits) override { r_.forward_token(tok, pos, logits); }
+    void forward_token(int32_t tok, int64_t pos, std::vector<float>& logits, int32_t next_token_hint, bool need_logits) override {
+        r_.forward_token(tok, pos, logits, next_token_hint, need_logits);
+    }
     void attach_ple(std::shared_ptr<PleSidecar> ple) { r_.attach_ple(std::move(ple)); }
     std::string summary() const override { return std::string("CUDA 13.5 (") + r_.summary() + ")"; }
 private:
@@ -267,11 +274,12 @@ void print_usage() {
         "                   [--tokens ID,ID,...] [--n MAX_NEW] [--temp T] [--top-p P] [--top-k K]\n"
         "                   [--dump-logits FILE] [--serve] [--info] [--export-tokenizer DIR] [--version]\n",
         STRATA_VERSION);
+    std::printf("  --julietta-draft FILE  GLM-5.4 CUDA only, use JTD1 predictions for decode prefetch\n");
 }
 
 }  // namespace
 
-int run(int argc, char** argv) {
+static int run_impl(int argc, char** argv, bool optimize_glm54) {
     strata_cpu_isa_init();
 
     std::string model_path;
@@ -291,6 +299,7 @@ int run(int argc, char** argv) {
     std::string draft_model_path;
     std::string draft_info_path;
     std::string ngram_table_path;
+    std::string julietta_path;
     SamplingParams sp;
 
     for (int i = 1; i < argc; ++i) {
@@ -363,6 +372,8 @@ int run(int argc, char** argv) {
             if (v == "dflash2" || v == "mtp" || v == "off" || v == "auto") {
                 drafting_mode = v;
             }
+        } else if (a == "--julietta-draft") {
+            julietta_path = next(a.c_str());
         } else if (a == "--draft-model") {
             draft_model_path = next(a.c_str());
         } else if (a == "--ngram-table" || a == "--ple" || a == "--engram") {
@@ -510,6 +521,12 @@ int run(int argc, char** argv) {
         int64_t ctx = (ctx_override > 0) ? ctx_override : std::min<int64_t>(cfg.n_ctx_train, 8192);
         if (ctx < 16) ctx = 16;
 
+        std::unique_ptr<spec::JuliettaDraft> julietta;
+        if (!julietta_path.empty()) {
+            if (!optimize_glm54 || !cfg.is_mla || force_cpu)
+                throw std::runtime_error("--julietta-draft prefetch requires the GLM-5.4 CUDA runner");
+            julietta = std::make_unique<spec::JuliettaDraft>(julietta_path, model.meta(), cfg.n_vocab);
+        }
         std::unique_ptr<RunnerBackend> backend;
 #if defined(STRATA_HAVE_UNIVERSAL_CUDA)
         if (!force_cpu) {
@@ -522,7 +539,7 @@ int run(int argc, char** argv) {
                 gpu_ids.push_back(0);
             }
             try {
-                auto cuda_backend = std::make_unique<CudaBackend>(model, cfg, ctx, gpu_ids);
+                auto cuda_backend = std::make_unique<CudaBackend>(model, cfg, ctx, gpu_ids, optimize_glm54);
                 if (ple) cuda_backend->attach_ple(ple);
                 backend = std::move(cuda_backend);
             } catch (const std::exception& e) {
@@ -532,7 +549,10 @@ int run(int argc, char** argv) {
         }
 #endif
         if (!backend) {
-            backend = std::make_unique<CpuBackend>(model, cfg, ctx, n_threads);
+            if (julietta) throw std::runtime_error("--julietta-draft requires an active CUDA backend");
+            auto cpu = std::make_unique<CpuBackend>(model, cfg, ctx, n_threads);
+            if (ple) cpu->attach_ple(ple);
+            backend = std::move(cpu);
         }
         if (!dump_hidden_dir.empty()) {
             backend->set_hidden_dump(dump_hidden_dir);
@@ -553,6 +573,30 @@ int run(int argc, char** argv) {
             }
         }
 
+        // GLM has a single-token verifier. Use predictions only for SSD prefetch.
+        // Sampling and all committed history are determined by the target logits.
+        struct HintStats {
+            int32_t pending = -1;
+            size_t positions = 0, offered = 0, hits = 0;
+
+            void observe(int32_t token) {
+                if (pending >= 0) {
+                    ++offered;
+                    if (pending == token) ++hits;
+                }
+                pending = -1;
+            }
+            void report() const {
+                std::fprintf(stderr, "julietta: positions=%zu offered=%zu hits=%zu\n", positions, offered, hits);
+            }
+        };
+        auto predict = [&](const std::vector<int32_t>& history, HintStats& stats) {
+            if (julietta) {
+                ++stats.positions;
+                stats.pending = julietta->predict(history.data(), history.size());
+            }
+            return stats.pending;
+        };
         if (serve_mode) {
             std::setvbuf(stdout, nullptr, _IONBF, 0);
             std::printf("READY %lld stop\n", (long long)ctx);
@@ -613,7 +657,7 @@ int run(int argc, char** argv) {
                 std::vector<float> logits;
                 const auto t0 = std::chrono::steady_clock::now();
                 for (size_t p = 0; p < prompt.size(); ++p) {
-                    backend->forward_token(prompt[p], static_cast<int64_t>(p), logits);
+                    backend->forward_token(prompt[p], static_cast<int64_t>(p), logits, p + 1 < prompt.size() ? prompt[p + 1] : -1, p + 1 == prompt.size());
                     if ((p + 1) % 32 == 0 || p + 1 == prompt.size()) {
                         const double ms = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - t0).count();
@@ -625,6 +669,7 @@ int run(int argc, char** argv) {
                 const auto t1 = std::chrono::steady_clock::now();
                 const double prompt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
+                HintStats stats;
                 std::mt19937_64 rng(rsp.seed);
                 std::vector<int32_t> history = prompt;
                 int64_t produced = 0;
@@ -633,6 +678,7 @@ int run(int argc, char** argv) {
 
                 for (int64_t step = 0; step < req_max && pos < ctx; ++step) {
                     int32_t next_id = sample_logits(logits, rsp, history, rng);
+                    if (julietta) stats.observe(next_id);
                     if (std::find(rsp.stop_tokens.begin(), rsp.stop_tokens.end(), next_id) != rsp.stop_tokens.end()) {
                         finish = "stop";
                         break;
@@ -641,13 +687,14 @@ int run(int argc, char** argv) {
                     std::fflush(stdout);
                     history.push_back(next_id);
                     ++produced;
-                    if (step + 1 < req_max && pos < ctx) {
-                        backend->forward_token(next_id, pos, logits);
+                    if (step + 1 < req_max && pos + 1 < ctx) {
+                        backend->forward_token(next_id, pos, logits, predict(history, stats));
                     }
                     ++pos;
                 }
                 const double decode_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t1).count();
+                if (julietta) stats.report();
                 std::printf("DONE %lld %zu %.1f %.1f %s\n",
                             (long long)produced, prompt.size(), prompt_ms, decode_ms, finish.c_str());
                 std::fflush(stdout);
@@ -664,7 +711,7 @@ int run(int argc, char** argv) {
         std::vector<float> logits;
         const auto t0 = std::chrono::steady_clock::now();
         for (size_t p = 0; p < prompt.size(); ++p) {
-            backend->forward_token(prompt[p], static_cast<int64_t>(p), logits);
+            backend->forward_token(prompt[p], static_cast<int64_t>(p), logits, p + 1 < prompt.size() ? prompt[p + 1] : -1, p + 1 == prompt.size());
         }
         const auto t1 = std::chrono::steady_clock::now();
 
@@ -684,16 +731,18 @@ int run(int argc, char** argv) {
             }
         }
 
+        HintStats stats;
         std::mt19937_64 rng(sp.seed);
         std::vector<int32_t> history = prompt;
         std::vector<int32_t> generated;
         int64_t pos = static_cast<int64_t>(prompt.size());
         for (int64_t step = 0; step < max_new && pos < ctx; ++step) {
             int32_t next_id = sample_logits(logits, sp, history, rng);
+            if (julietta) stats.observe(next_id);
             generated.push_back(next_id);
             history.push_back(next_id);
-            if (step + 1 < max_new && pos < ctx) {
-                backend->forward_token(next_id, pos, logits);
+            if (step + 1 < max_new && pos + 1 < ctx) {
+                backend->forward_token(next_id, pos, logits, predict(history, stats));
             }
             ++pos;
         }
@@ -701,6 +750,7 @@ int run(int argc, char** argv) {
         const double pp_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         const double dec_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
 
+        if (julietta) stats.report();
         std::printf("gen:");
         for (int32_t id : generated) std::printf(" %d", id);
         std::printf("\n");
@@ -711,6 +761,14 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "strata-universal error: %s\n", e.what());
         return 1;
     }
+}
+
+int run(int argc, char** argv) {
+    return run_impl(argc, argv, false);
+}
+
+int run_glm54(int argc, char** argv) {
+    return run_impl(argc, argv, true);
 }
 
 }  // namespace strata::universal

@@ -185,6 +185,13 @@ def add(title: str, files: list[dict], *, family: str | None = None, model: str 
         raise ValueError("nothing to download")
     with _locked():
         data = _load()
+        if family == "hf-gguf":
+            destinations = {f["to"] for f in files}
+            for previous in data["items"]:
+                if previous["state"] in ("queued", "running", "verifying", "paused") and any(
+                    f["to"] in destinations for f in previous["files"]
+                ):
+                    raise ValueError("This model is already in Downloads.")
         item = {"id": _new_id(data), "title": title, "state": "queued", "created": time.time(), "family": family, "model": model, "then": then,
                 "files": [_file_entry(f) for f in files], "done_bytes": 0, "total_bytes": sum(int(f.get("bytes") or 0) for f in files),
                 "speed_bps": 0, "eta_s": None, "percent": 0, "phase": None, "current": None, "error": None, "want": None}
@@ -225,6 +232,18 @@ def _summarize(item: dict) -> None:
     item["percent"] = 100 if item["state"] == "done" else min(99, int(100 * done / total)) if total else 0
 
 
+def _hub_models(data: dict) -> list[dict]:
+    """Offer completed sets to the local importer even after clearing download history."""
+    models = []
+    for first, model in data.get("hub_models", {}).items():
+        try:
+            if all(Path(path).stat().st_size == size for path, size in model["parts"].items()):
+                models.append({"title": model["title"], "path": first})
+        except OSError:
+            continue  # A removable drive may be disconnected.
+    return models
+
+
 def list_items() -> dict:
     """Every download, newest last. An item the worker died on (running, no live worker) is shown as paused with a note: resume continues it."""
     with _locked():
@@ -239,7 +258,8 @@ def list_items() -> dict:
         if changed:
             _save(data)
     active = [i for i in data["items"] if i["state"] in ("running", "queued", "paused")]
-    return {"schema_version": SCHEMA, "items": data["items"], "active": len(active), "worker": worker}
+    return {"schema_version": SCHEMA, "items": data["items"], "active": len(active), "worker": worker,
+            "hubModels": _hub_models(data)}
 
 
 def _worker_alive() -> bool:
@@ -516,6 +536,11 @@ def run_item(item_id: str, *, child: Callable[[dict, Path], list] | None = None,
         elif code == 0 and all(f["state"] == "done" for f in cur["files"]):
             cur["state"], cur["error"] = "done", None
             cur["ended"] = time.time()
+            if cur.get("family") == "hf-gguf":
+                first = cur["files"][0]["to"]
+                data.setdefault("hub_models", {})[first] = {
+                    "title": cur["title"], "parts": {f["to"]: f["bytes"] for f in cur["files"]},
+                }
         else:
             cur["state"] = "failed"
             cur["error"] = cur.get("error") or live.get("error") or f"The download stopped (exit code {code}). Resume to continue where it stopped."

@@ -16,7 +16,7 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const delay = ms => new Promise(r => setTimeout(r, ms));
 async function freePort() { const s = net.createServer(); await new Promise(r => s.listen(0, '127.0.0.1', r)); const p = s.address().port; await new Promise(r => s.close(r)); return p; }
 
-async function startHost(t) {
+async function startHost(t, overrides = {}) {
   const home = await mkdtemp(join(tmpdir(), 'strata-host-badhost-'));
   const port = await freePort(), sharePort = await freePort();
   const env = {
@@ -26,6 +26,7 @@ async function startHost(t) {
     LOCALAPPDATA: join(home, 'Local'), APPDATA: join(home, 'Roaming'), XDG_DATA_HOME: join(home, 'xdg-data'),
     XDG_STATE_HOME: join(home, 'xdg-state'), XDG_CONFIG_HOME: join(home, 'xdg-config'),
     HOME: home, USERPROFILE: home, STRATA_WORKSPACE: join(home, 'workspace'), STRATA_BIND: '127.0.0.1',
+    ...overrides,
   };
   const host = spawn(process.execPath, ['server/index.mjs'], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'], env });
   let diagnostics = '';
@@ -118,6 +119,14 @@ test('The share listener also survives a request target that is not a path', asy
   assert.equal((await fetch(`http://127.0.0.1:${h.port}/api/health`)).status, 200);
 });
 
+test('Hub downloads are local to the app and require Control', async t => {
+  const h = await startHost(t);
+  const endpoint = `http://127.0.0.1:${h.port}/api/hf-discovery/download`;
+  const post = headers => fetch(endpoint, { method: 'POST', headers, body: '{}' });
+  assert.equal((await post({ origin: 'https://example.org' })).status, 403);
+  assert.equal((await post({})).status, 503);
+});
+
 test('malformed JSON on inference routes returns 400 without changing route or key checks', async t => {
   const h = await startHost();
   t.after(h.done);
@@ -154,8 +163,7 @@ test('#10675: inference accepts >12 MiB by default (128 MiB limit) and returns H
   assert.equal(DEFAULT_INFERENCE_BODY_MIB, 128);
   assert.equal(inferenceBodyLimit({}), 128 * 1024 * 1024);
   assert.equal(inferenceBodyLimit({ STRATA_MAX_BODY_MIB: '256' }), 256 * 1024 * 1024);
-  const h = await startHost({ STRATA_MAX_BODY_MIB: '1' });
-  t.after(h.done);
+  const h = await startHost(t, { STRATA_MAX_BODY_MIB: '1' });
   const post = (path, body) => fetch(`http://127.0.0.1:${h.port}${path}`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body,
   });

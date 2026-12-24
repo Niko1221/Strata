@@ -355,7 +355,7 @@ GEOMETRIES = ('flash_next', 'q4_lite')
 COMPONENT_JSON = 'engine-component.json'
 Q4_FEATURES = {'strata_on_main', 'strata_q4s_tier', 'strata_spec_long_ctx'}
 FAMILIES = {'qwen4exp', 'qwen35moe', 'hy_v4_flash', 'qwen35', 'nemochonk', 'muse-glimmer',
-            'deepseek41', 'ncx', 'ling32', 'hy4', 'inkling2', 'ergo'}
+            'deepseek41', 'ncx', 'ling32', 'hy4', 'inkling2', 'ergo', 'universal', 'glm54'}
 MAX_META = 12 * 1024 * 1024
 
 

@@ -63,6 +63,45 @@ async function fixture(t,{backend='Automatic',loaded=null,native=null,served=bac
 const apiTab=p=>p.getByRole('menuitemradio',{name:'API',exact:true}).click();
 const localTab=p=>p.getByRole('menuitemradio',{name:'Local server',exact:true}).click();
 const open=p=>p.getByRole('button',{name:/^Choose model:/}).click();
+test('completed Hub models reopen the local scanner at the first shard', async t => {
+  const page = await fixture(t, {});
+  const path = 'C:/models/GLM 日本語/M-Q4_K-00001-of-00002.gguf';
+  await page.route('**/api/native/downloads', route => route.fulfill({ json: {
+    items: [], active: 0, hubModels: [{ title: 'org/GLM-5.4 · Q4_K', path }],
+  } }));
+  await open(page);
+  await page.getByRole('menuitem', { name: /org\/GLM-5.4/ }).click();
+  await page.waitForURL('**/#/models/local-import?*');
+  assert.equal(new URLSearchParams(new URL(page.url()).hash.split('?')[1]).get('path'), path);
+});
+test('Uncensored in the chat picker opens the ranked Hub and queues the chosen quant', async t => {
+  const page = await fixture(t, {});
+  const revision = 'a'.repeat(40);
+  const repo = 'org/GLM-5.4-Uncensored';
+  let selected, query;
+  await page.route('**/api/hf-discovery/refresh', route => {
+    query = route.request().postDataJSON();
+    return route.fulfill({ json: { query, fetchedAt: new Date().toISOString(), models: [{
+      name: 'GLM-5.4', repo, revision, family: 'glm54', downloads: 123, choices: [
+        { name: 'M-IQ1_M.gguf', quant: 'IQ1_M', count: 1, bytes: 100 },
+        { name: 'M-IQ2_XXS-00001-of-00006.gguf', quant: 'IQ2_XXS', count: 6, bytes: 211420782304 },
+      ],
+    }] } });
+  });
+  await page.route('**/api/hf-discovery/download', route => {
+    selected = route.request().postDataJSON();
+    return route.fulfill({ json: { item: { files: [{ to: '/models/' + selected.file }] } } });
+  });
+  await page.route('**/api/native/downloads', route => route.fulfill({ json: { items: [], active: 0 } }));
+  await open(page);
+  await page.getByRole('menuitem', { name: 'Uncensored · HF Hub' }).click();
+  await page.getByRole('combobox', { name: repo }).selectOption({ index: 1 });
+  assert.equal(query.search, 'Uncensored');
+  assert.equal(await page.getByRole('option').last().innerText(), 'IQ2_XXS · 211 GB · 6 files');
+  await page.getByRole('button', { name: 'Download', exact: true }).click();
+  await page.getByRole('button', { name: 'Queued' }).waitFor();
+  assert.deepEqual(selected, { repo, revision, file: 'M-IQ2_XXS-00001-of-00006.gguf' });
+});
 for(const backend of ['PrismML','TurboQuant']) {
   test(`${backend}: loaded local -> remote API -> same local without reloading`,async t=>{
     const p=await fixture(t,{backend,loaded:'local'});

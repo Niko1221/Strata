@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -675,9 +676,9 @@ struct MhcEngramCorrector {
         return alloc_scratch(err);
     }
 
-    // Extract DSV4.1 DSE1 Q8_0 Engram features on host for token positions [start_pos .. start_pos + rows - 1]
-    // and upload asynchronously to fixed device buffers (safe before CUDA Graph replay).
-    void upload_features(int64_t start_pos, int rows, cudaStream_t stream) {
+    // SSD reads and dequantization are host-only. The caller keeps the token
+    // history and pinned buffers exclusive until the gather has finished.
+    void gather_features(int64_t start_pos, int rows) {
         if (!valid() || rows <= 0) return;
         const int n_rows = std::min(rows, kMaxRows);
         for (int r = 0; r < n_rows; ++r) {
@@ -756,10 +757,22 @@ struct MhcEngramCorrector {
             h_valid[r] = 0.0f;
 #endif
         }
-        cudaMemcpyAsync(d_feat, h_feat, static_cast<size_t>(n_rows) * kOrders * kOrderDim * sizeof(float),
-                        cudaMemcpyHostToDevice, stream);
-        cudaMemcpyAsync(d_valid, h_valid, static_cast<size_t>(n_rows) * sizeof(float),
-                        cudaMemcpyHostToDevice, stream);
+    }
+
+    void upload_gathered(int rows, cudaStream_t stream) {
+        if (!valid() || rows <= 0) return;
+        const int n_rows = std::min(rows, kMaxRows);
+        if (cudaMemcpyAsync(d_feat, h_feat, static_cast<size_t>(n_rows) * kOrders * kOrderDim * sizeof(float),
+                            cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaMemcpyAsync(d_valid, h_valid, static_cast<size_t>(n_rows) * sizeof(float),
+                            cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            throw std::runtime_error("Muse DSV4.1 Engram feature upload failed");
+        }
+    }
+
+    void upload_features(int64_t start_pos, int rows, cudaStream_t stream) {
+        gather_features(start_pos, rows);
+        upload_gathered(rows, stream);
     }
 
     void apply(float* head, int rows, cudaStream_t stream) {

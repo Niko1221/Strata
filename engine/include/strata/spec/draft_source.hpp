@@ -58,6 +58,6 @@ std::vector<std::unique_ptr<DraftSource>>& extra_draft_sources();
 /// Ask `own` and then every extra source; the proposal with the longest match of at least `min_match` wins
 /// (ties keep the earlier source). Returns its length (0 = none); `*match` and `*source` (index: 0 = own) describe it.
 int propose_from_sources(DraftSource& own, const int32_t* tail, int n_tail, int n_pending, int max_k, int min_match,
-                         int32_t* out, int* match, int* source);
+                         int32_t* out, int* match, int* source, DraftSource* fallback = nullptr);
 
 }  // namespace strata::spec

@@ -5,5 +5,6 @@
 namespace strata::universal {
 
 int run(int argc, char** argv);
+int run_glm54(int argc, char** argv);
 
 }  // namespace strata::universal

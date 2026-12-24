@@ -6,6 +6,9 @@
 
 #include "universal_config.hpp"
 #include "universal_cpu_isa.h"
+#include <memory>
+#include "universal_ple.hpp"
+#include "strata/kernels/qsa_indexer.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -51,6 +54,16 @@ public:
         if (!lm_head_.valid()) lm_head_ = emb_;
         rope_freq_factors_ = load_vec_opt("rope_freqs.weight", cfg_.rope_dim / 2);
 
+        if (cfg_.is_mla) {
+            for (int cycle = 0; cycle < 2; ++cycle) {
+                const std::string gate = "loop_gate_" + std::to_string(cycle);
+                gates_[cycle] = load_vec_opt(gate + ".weight");
+                if (gates_[cycle].size() != static_cast<size_t>(cfg_.n_embd))
+                    throw std::runtime_error("glm-loop: invalid " + gate);
+                const auto bias = load_vec_opt(gate + ".bias");
+                if (!bias.empty()) gate_bias_[cycle] = bias.front();
+            }
+        }
         // Allocate per-layer weights & state
         layers_.resize(static_cast<size_t>(cfg_.n_layers));
         for (int64_t l = 0; l < cfg_.n_layers; ++l) {
@@ -66,8 +79,15 @@ public:
     // (embed, per-layer mixer/FFN residual, final norm) as little-endian f32 files.
     void set_hidden_dump_dir(const std::string& dir) { dump_dir_ = dir; }
 
+    void attach_ple(std::shared_ptr<PleSidecar> table) {
+        if (cfg_.is_mla && table && table->fits(cfg_.n_embd)) ple_ = std::move(table);
+    }
+
     void reset_state() {
+        history_.clear();
         for (auto& lw : layers_) {
+            std::fill(lw.index_keys.begin(), lw.index_keys.end(), 0.0f);
+            lw.loop_selection.clear();
             std::fill(lw.k_cache.begin(), lw.k_cache.end(), 0.0f);
             std::fill(lw.v_cache.begin(), lw.v_cache.end(), 0.0f);
             std::fill(lw.qsa_tail.begin(), lw.qsa_tail.end(), 0.0f);
@@ -107,9 +127,33 @@ public:
         dump_stage("00_embed", x.data());
 
         // 2. Layer stack (Attention / QSA / Mamba-2 + Dense/MoE FFN)
-        for (int64_t l = 0; l < cfg_.n_layers; ++l) {
+        const int64_t width = cfg_.is_mla ? cfg_.loop_end - cfg_.loop_start : 0;
+        const int64_t visits = cfg_.n_layers + width;
+        std::vector<int32_t> selection;
+        std::vector<float> ple_values;
+        if (ple_) {
+            history_.resize(pos + 1, -1);
+            history_[pos] = token_id;
+            std::vector<uint64_t> rows(ple_->heads());
+            ple_->row_indices(history_.data(), pos, token_id, rows.data());
+            std::vector<float> scratch;
+            if (!ple_->gather(rows.data(), ple_values, scratch)) ple_values.clear();
+        }
+        float beta = 0.0f;
+        for (int64_t visit = 0; visit < visits; ++visit) {
+            const bool second = visit >= cfg_.loop_end && visit < cfg_.loop_end + width;
+            const int64_t l = visit < cfg_.loop_end ? visit : visit - width;
             const LayerSpec& ls = cfg_.layers[static_cast<size_t>(l)];
             LayerRuntime& lw = layers_[static_cast<size_t>(l)];
+            if (!second && !ple_values.empty() && ple_->layer_enabled(l))
+                strata_cpu_axpy_f32(x.data(), ple_values.data(), 1.0f, cfg_.n_embd);
+            if (width && l == cfg_.loop_start) {
+                x0 = x;
+                strata_cpu_rmsnorm_f32(x.data(), nullptr, xn.data(), cfg_.n_embd, cfg_.loop_gate_eps, 0);
+                const int cycle = second ? 1 : 0;
+                const float gate = std::inner_product(xn.begin(), xn.end(), gates_[cycle].begin(), gate_bias_[cycle]);
+                beta = 1.0f / (1.0f + std::exp(-gate));
+            }
 
             // gptneox parallel residual: attention & FFN deltas both read the same pre-block x.
             const bool parallel_residual = (cfg_.use_parallel_residual &&
@@ -123,7 +167,9 @@ public:
             if (ls.mixer != LayerMixer::None) {
                 apply_norm(x.data(), lw.attn_norm_w, lw.attn_norm_b, xn.data(), cfg_.n_embd);
                 std::fill(delta.begin(), delta.end(), 0.0f);
-                if (ls.mixer == LayerMixer::Attention || ls.mixer == LayerMixer::QSA) {
+                if (cfg_.is_mla) {
+                    run_mla(lw, xn.data(), pos, second, selection, delta.data());
+                } else if (ls.mixer == LayerMixer::Attention || ls.mixer == LayerMixer::QSA) {
                     run_attention_layer(ls, lw, xn.data(), pos, delta.data());
                 } else if (ls.mixer == LayerMixer::GDN) {
                     run_gdn_layer(ls, lw, xn.data(), delta.data());
@@ -134,7 +180,7 @@ public:
                 // (it normalizes the residual sum = the FFN input, per llama.cpp qwen3next/qwen35/gemma).
                 strata_cpu_axpy_f32(x.data(), delta.data(), cfg_.residual_scale, cfg_.n_embd);
                 char nm[32];
-                std::snprintf(nm, sizeof(nm), "L%02lld_mixer", (long long)l);
+                std::snprintf(nm, sizeof(nm), "L%02lld_mixer", (long long)visit);
                 dump_stage(nm, x.data());
             }
 
@@ -159,8 +205,11 @@ public:
                 }
                 strata_cpu_axpy_f32(x.data(), delta.data(), cfg_.residual_scale, cfg_.n_embd);
                 char nm[32];
-                std::snprintf(nm, sizeof(nm), "L%02lld_ffn", (long long)l);
+                std::snprintf(nm, sizeof(nm), "L%02lld_ffn", (long long)visit);
                 dump_stage(nm, x.data());
+            }
+            if (width && l + 1 == cfg_.loop_end) {
+                for (size_t i = 0; i < x.size(); ++i) x[i] = x0[i] + (x[i] - x0[i]) * beta;
             }
         }
 
@@ -179,7 +228,15 @@ public:
     }
 
 private:
+    std::shared_ptr<PleSidecar> ple_;
+    std::vector<int32_t> history_;
+    std::vector<float> gates_[2];
+    float gate_bias_[2] = {};
+
     struct LayerRuntime {
+        RawTensorView q_a, q_b, kv_a, k_b, v_b;
+        std::vector<float> index_keys, index_bias;
+        std::vector<int32_t> loop_selection;
         std::vector<float> attn_norm_w, attn_norm_b;
         std::vector<float> post_attn_norm_w;
         std::vector<float> ffn_norm_w, ffn_norm_b;
@@ -280,7 +337,9 @@ private:
         lw.ffn_norm_b = load_vec_opt(lp + "ffn_norm.bias", cfg_.n_embd);
         lw.post_ffn_norm_w = load_vec_opt(lp + "post_ffw_norm.weight", cfg_.n_embd);
 
-        if (ls.mixer == LayerMixer::Attention || ls.mixer == LayerMixer::QSA) {
+        if (cfg_.is_mla) {
+            init_mla(l, lp, lw);
+        } else if (ls.mixer == LayerMixer::Attention || ls.mixer == LayerMixer::QSA) {
             if (ls.has_fused_qkv) {
                 lw.wqkv = view_mat(lp + "attn_qkv.weight");
                 lw.bqkv = load_vec_opt(lp + "attn_qkv.bias");
@@ -342,6 +401,7 @@ private:
         if (ls.has_moe) {
             lw.moe_router = view_mat(lp + "ffn_gate_inp.weight");
             lw.moe_router_b = load_vec_opt(lp + "ffn_gate_inp.bias");
+            if (cfg_.is_mla && lw.moe_router_b.empty()) lw.moe_router_b = load_vec_opt(lp + "exp_probs_b.bias");
             lw.gate_exps = view_mat(lp + "ffn_gate_exps.weight");
             lw.up_exps   = view_mat(lp + "ffn_up_exps.weight");
             lw.down_exps = view_mat(lp + "ffn_down_exps.weight");
@@ -370,6 +430,116 @@ private:
             lw.ffn_up_b   = load_vec_opt(lp + "ffn_up.bias");
             lw.ffn_down_b = load_vec_opt(lp + "ffn_down.bias");
         }
+    }
+
+    int64_t mla_window() const {
+        return cfg_.sliding_window > 0 ? cfg_.sliding_window : 128;
+    }
+
+    void init_mla(int64_t layer, const std::string& prefix, LayerRuntime& lw) {
+        const auto& c = cfg_;
+        auto matrix = [&](const char* name, int64_t cols, int64_t rows, int64_t slices = 1) {
+            auto mat = view_mat(prefix + name + ".weight");
+            if (!mat.valid() || mat.cols != cols || mat.rows != rows || mat.n_slices != slices)
+                throw std::runtime_error("glm-loop: invalid matrix " + prefix + name);
+            return mat;
+        };
+        auto vector = [&](const char* name, int64_t n) {
+            auto values = load_vec_opt(prefix + name);
+            if (values.size() != static_cast<size_t>(n))
+                throw std::runtime_error("glm-loop: invalid vector " + prefix + name);
+            return values;
+        };
+        lw.q_a = matrix("attn_q_a", c.n_embd, c.mla_q_lora);
+        lw.q_b = matrix("attn_q_b", c.mla_q_lora, c.n_head * (c.mla_qk_nope + c.mla_rope));
+        lw.q_norm_w = vector("attn_q_a_norm.weight", c.mla_q_lora);
+        lw.kv_a = matrix("attn_kv_a_mqa", c.n_embd, c.head_dim_k);
+        lw.k_norm_w = vector("attn_kv_a_norm.weight", c.mla_kv_lora);
+        lw.k_b = matrix("attn_k_b", c.mla_qk_nope, c.mla_kv_lora, c.n_head);
+        lw.v_b = matrix("attn_v_b", c.mla_kv_lora, c.mla_v_head, c.n_head);
+        lw.wo = matrix("attn_output", c.n_head * c.mla_v_head, c.n_embd);
+        lw.k_cache.resize(max_ctx_ * c.head_dim_k);
+        if (layer >= c.loop_start && layer < c.loop_end) lw.v_cache.resize(mla_window() * c.head_dim_k);
+        if (!c.indexer_full[layer]) return;
+        if (c.idx_dim < c.mla_rope || c.idx_top_k <= 0) throw std::runtime_error("glm-loop: invalid index dimensions");
+        lw.idx_q_proj = matrix("indexer.attn_q_b", c.mla_q_lora, c.idx_heads * c.idx_dim);
+        lw.idx_k_proj = matrix("indexer.attn_k", c.n_embd, c.idx_dim);
+        lw.idx_w_proj = matrix("indexer.proj", c.n_embd, c.idx_heads);
+        lw.idx_k_norm = vector("indexer.k_norm.weight", c.idx_dim);
+        lw.index_bias = vector("indexer.k_norm.bias", c.idx_dim);
+        lw.index_keys.resize(max_ctx_ * c.idx_dim);
+    }
+
+    void mla_rope(float* data, int64_t pos) const {
+        strata_cpu_rope_f32(data, 1, cfg_.mla_rope, cfg_.mla_rope, pos, cfg_.rope_freq_base,
+                            cfg_.rope_freq_scale, 0, nullptr, 1.0f, 0, 0, 0);
+    }
+
+    std::vector<int32_t> select_mla(LayerRuntime& lw, const float* x, const float* qr, int64_t pos) {
+        const int64_t dim = cfg_.idx_dim;
+        const int64_t heads = cfg_.idx_heads;
+        float* key = lw.index_keys.data() + pos * dim;
+        gemv(lw.idx_k_proj, x, key, nullptr);
+        strata_cpu_layernorm_f32(key, lw.idx_k_norm.data(), lw.index_bias.data(), key, dim, cfg_.rms_eps);
+        mla_rope(key, pos);
+        std::vector<float> query(heads * dim), weights(heads), scores(pos + 1);
+        gemv(lw.idx_q_proj, qr, query.data(), nullptr);
+        gemv(lw.idx_w_proj, x, weights.data(), nullptr);
+        for (int64_t h = 0; h < heads; ++h) {
+            float* q = query.data() + h * dim;
+            mla_rope(q, pos);
+            const float weight = weights[h] / std::sqrt(float(heads * dim));
+            for (int64_t p = 0; p <= pos; ++p) {
+                const float* k = lw.index_keys.data() + p * dim;
+                scores[p] += weight * std::inner_product(q, q + dim, k, 0.0f);
+            }
+        }
+        return strata::kernels::qsa::top_k_indices(scores.data(), pos + 1, cfg_.idx_top_k);
+    }
+
+    // FP32 oracle. The second loop visit reuses pass-one selection, then appends
+    // its own window. The K-only latent rows also supply the attention values.
+    void run_mla(LayerRuntime& lw, const float* x, int64_t pos, bool second,
+                 std::vector<int32_t>& selection, float* delta) {
+        const auto& c = cfg_;
+        const int64_t rank = c.mla_kv_lora;
+        const int64_t stride = c.head_dim_k;
+        const int64_t qdim = c.mla_qk_nope + c.mla_rope;
+        std::vector<float> qr(c.mla_q_lora), qb(c.n_head * qdim);
+        gemv(lw.q_a, x, qr.data(), nullptr);
+        apply_norm(qr.data(), lw.q_norm_w, {}, qr.data(), c.mla_q_lora);
+        if (!second) {
+            if (lw.idx_k_proj.valid()) selection = select_mla(lw, x, qr.data(), pos);
+            if (!lw.v_cache.empty()) lw.loop_selection = selection;
+        }
+        const auto& chosen = second ? lw.loop_selection : selection;
+        if (chosen.empty()) throw std::runtime_error("glm-loop: no indexer selection");
+        gemv(lw.q_b, qr.data(), qb.data(), nullptr);
+        float* key = second ? lw.v_cache.data() + (pos % mla_window()) * stride : lw.k_cache.data() + pos * stride;
+        gemv(lw.kv_a, x, key, nullptr);
+        apply_norm(key, lw.k_norm_w, {}, key, rank);
+        mla_rope(key + rank, pos);
+        std::vector<const float*> rows;
+        for (int32_t p : chosen) rows.push_back(lw.k_cache.data() + p * stride);
+        if (second) {
+            const auto start = std::max<int64_t>(0, pos + 1 - mla_window());
+            for (int64_t p = start; p <= pos; ++p) rows.push_back(lw.v_cache.data() + (p % mla_window()) * stride);
+        }
+        std::vector<float> q(stride), scores(rows.size()), latent(rank), heads(c.n_head * c.mla_v_head);
+        for (int64_t h = 0; h < c.n_head; ++h) {
+            const float* qh = qb.data() + h * qdim;
+            gemv_slice(lw.k_b, h, qh, q.data(), nullptr);
+            std::copy(qh + c.mla_qk_nope, qh + qdim, q.data() + rank);
+            mla_rope(q.data() + rank, pos);
+            for (size_t i = 0; i < rows.size(); ++i)
+                scores[i] = std::inner_product(q.begin(), q.end(), rows[i], 0.0f) / std::sqrt(float(qdim));
+            strata_cpu_softmax_f32(scores.data(), scores.size());
+            std::fill(latent.begin(), latent.end(), 0.0f);
+            for (size_t i = 0; i < rows.size(); ++i)
+                strata_cpu_axpy_f32(latent.data(), rows[i], scores[i], rank);
+            gemv_slice(lw.v_b, h, latent.data(), heads.data() + h * c.mla_v_head, nullptr);
+        }
+        gemv(lw.wo, heads.data(), delta, nullptr);
     }
 
     void apply_norm(const float* x, const std::vector<float>& w, const std::vector<float>& b,
@@ -545,7 +715,7 @@ private:
                     gemv(lw.idx_w_proj, xn, iw.data(), nullptr);
                 }
                 const int64_t n_complete = n_kv / r;
-                std::vector<std::pair<float, int32_t>> scored;
+                std::vector<float> scored;
                 scored.reserve(static_cast<size_t>(n_kv));
                 for (int64_t b = 0; b < n_complete; ++b) {
                     const float* kp = lw.qsa_pooled.data() + static_cast<size_t>(b * idim);
@@ -555,19 +725,11 @@ private:
                         const float rval = (d > 0.0f) ? d : 0.0f;
                         sc += iw.empty() ? rval : (iw[static_cast<size_t>(ih)] * rval);
                     }
-                    for (int64_t t = 0; t < r; ++t) scored.emplace_back(sc, static_cast<int32_t>(b * r + t));
+                    scored.insert(scored.end(), static_cast<size_t>(r), sc);
                 }
                 // Incomplete tail tokens always selected with high bias (exact QSA contract)
-                for (int64_t t = n_complete * r; t < n_kv; ++t) {
-                    scored.emplace_back(1e9f, static_cast<int32_t>(t));
-                }
-                std::partial_sort(scored.begin(), scored.begin() + width, scored.end(),
-                                  [](const auto& a, const auto& b) {
-                                      return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
-                                  });
-                qsa_sel.resize(static_cast<size_t>(width));
-                for (int64_t i = 0; i < width; ++i) qsa_sel[static_cast<size_t>(i)] = scored[static_cast<size_t>(i)].second;
-                std::sort(qsa_sel.begin(), qsa_sel.end());
+                scored.resize(static_cast<size_t>(n_kv), 1e9f);
+                qsa_sel = strata::kernels::qsa::top_k_indices(scored.data(), n_kv, width, false);
             }
         }
 

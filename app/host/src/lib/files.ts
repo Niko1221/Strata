@@ -25,7 +25,12 @@ export interface DownloadItem {
   percent: number; done_bytes: number; total_bytes: number; speed_bps: number; eta_s: number | null; phase: string | null;
   current: string | null; verify_percent?: number; error: string | null; files: DownloadFile[];
 }
-export interface DownloadList { items: DownloadItem[]; active: number; worker: boolean }
+export interface DownloadList {
+  items: DownloadItem[];
+  active: number;
+  worker: boolean;
+  hubModels?: { title: string; path: string }[];
+}
 
 export const GB = 1e9;
 /** "24.7 GB", "900 MB": the size of a file in the words the Models page uses. */

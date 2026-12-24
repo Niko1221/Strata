@@ -220,7 +220,7 @@ int main(int argc, char** argv) {
         check(strata::model_family_from_arch("muse-glimmer") == ModelFamily::MuseGlimmer &&
                   strata::model_family_from_arch("muse_glimmer") == ModelFamily::MuseGlimmer,
               "Muse Glimmer's architecture names map to MuseGlimmer");
-        check(std::string(strata::model_family_title(ModelFamily::MuseGlimmer)) == "Muse Glimmer" &&
+        check(std::string(strata::model_family_title(ModelFamily::MuseGlimmer)) == "Muse-Glimmer 1.5 30B" &&
                   strata::model_family_from_arch(strata::model_family_arch(ModelFamily::MuseGlimmer)) == ModelFamily::MuseGlimmer &&
                   !strata::model_family_runs(ModelFamily::MuseGlimmer),
               "MuseGlimmer: title, arch round trip, not a family of Flash-Next's engine path");
@@ -259,6 +259,8 @@ int main(int argc, char** argv) {
     }
     {
         // Muse Glimmer: the architecture guard reads its own keys, and the engine guard says it is not run yet
+        std::vector<uint64_t> sliding(52, 1);
+        for (size_t layer = 3; layer < sliding.size(); layer += 4) sliding[layer] = 0;
         std::vector<Kv> kv = {fixture::str("general.architecture", "muse-glimmer"),
                               fixture::u32("muse-glimmer.block_count", 52),
                               fixture::u32("muse-glimmer.embedding_length", 6656),
@@ -268,6 +270,8 @@ int main(int argc, char** argv) {
                               fixture::u32("muse-glimmer.attention.key_length", 128),
                               fixture::u32("muse-glimmer.attention.value_length", 128),
                               fixture::u32("muse-glimmer.rope.dimension_count", 128),
+                              fixture::f32("muse-glimmer.rope.freq_base", 10000.f),
+                              fixture::u32s("muse-glimmer.attention.sliding_window_pattern", sliding),
                               fixture::u32("muse-glimmer.attention.sliding_window", 2048),
                               fixture::f32("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5f),
                               fixture::f32("muse-glimmer.logit_scale", 0.196116f)};
@@ -278,7 +282,7 @@ int main(int argc, char** argv) {
         const std::string gate = strata::check_architecture(strata::GgufFile(mg.string()));
         check(gate.empty(), "the architecture guard accepts muse-glimmer" + (gate.empty() ? std::string() : ": " + gate));
         const std::string e = strata::check_engine_architecture(strata::GgufFile(mg.string()));
-        check(e.find("Muse Glimmer") != std::string::npos && e.find("does not run it yet") != std::string::npos,
+        check(e.find("Muse-Glimmer") != std::string::npos && e.find("does not run it yet") != std::string::npos,
               "the engine guard refuses Muse Glimmer: recognised, not supported yet");
         std::vector<Kv> shortkv = kv;
         for (auto it = shortkv.begin(); it != shortkv.end(); ++it)

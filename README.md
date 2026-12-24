@@ -1,38 +1,52 @@
 # Hakua / Strata
 
-[日本語](README.ja.md) · [Windows x64 v0.14.1](https://github.com/zapabob/Strata/releases/tag/v0.14.1) · [Release notes](_docs/RELEASE_NOTES_v0.14.1.md)
+[日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)
 
-Hakua is a desktop app for running local AI models. Choose a model, chat with it, and watch memory use and generation speed. **Serving** lets other apps connect to a local OpenAI or Anthropic compatible endpoint.
+Run an AI model on your PC, ask questions in **Chat**, and watch memory use and generation speed in **Monitor**. Other apps can connect through the local OpenAI or Anthropic compatible API.
 
-## Install on Windows
+[Windows downloads](https://github.com/zapabob/Strata/releases) · [v0.14.1 preview notes](_docs/RELEASE_NOTES_v0.14.1.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
 
-1. Download `Strata-0.14.1-windows-x64-setup.exe` and `SHA256SUMS` from the release above. This manual build is unsigned.
-2. In the download folder, run `Get-FileHash .\Strata-0.14.1-windows-x64-setup.exe -Algorithm SHA256` in PowerShell. Compare the entire hash with `SHA256SUMS` before opening the installer.
-3. Open **Strata → Models**. Choose a compatible engine and model for your GPU. Engines and model weights are separate downloads. Check [model sizes](docs/MODELS.md) and [hardware limits](docs/AI_REFERENCE.md) first.
+## Choose a Windows x64 package
 
-## Use the desktop app
+The v0.14.1 desktop preview is unsigned. Back up chats and settings before updating. Check the [hardware requirements](docs/AI_REFERENCE.md) and [model sizes](docs/MODELS.md) first. The planned All-in-One ZIP bundles the Flash Next and Q4 Lite CUDA 13.5 engines for NVIDIA GPUs. Install the GPU driver separately. All packages require a separate model download.
 
-- **Chat:** use **+ → Take a photo** to preview the camera. Capture a frame to attach a JPEG. Choose a vision-capable model for image questions.
-- **Settings:** configure the app and model preferences. See [multi-GPU setup](docs/MULTI_GPU.md) for placement across cards.
-- **Monitor:** check model state, memory and request history.
-- **Serving:** keep the server on `127.0.0.1` for local use.
+| Package | How to start |
+| --- | --- |
+| `Strata-All-in-One-v0.14.1-windows-x64-cuda135.zip` | Extract everything to a short local path, close Strata and run `Start-Strata.cmd`. |
+| `Strata-0.14.1-windows-x64-setup.exe` | Run the installer for your Windows account, then open Strata. |
+| `Strata-0.14.1-windows-x64-portable.zip` | Extract to a new folder and open `Strata\strata-desktop.exe`. |
 
-## Development
+Before opening a package, download `SHA256SUMS` from the same release. In PowerShell, run the matching command in your download folder and compare the entire **Hash** value with the entry for that filename.
 
-The experimental [GLM-5.4 tests](engine/tests/glm54/README.md) cover the native CUDA runner. DFlash2 pack inspection does not establish speculative decoding support. The desktop regression tests exercise navigation separately from model inference.
+```powershell
+Get-FileHash .\Strata-All-in-One-v0.14.1-windows-x64-cuda135.zip -Algorithm SHA256
+Get-FileHash .\Strata-0.14.1-windows-x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Strata-0.14.1-windows-x64-portable.zip -Algorithm SHA256
+```
 
-With Node 24.22.3 and Edge or Chromium installed, run these commands from `app/host`:
+## Start a conversation
+
+1. For the standalone installer or portable ZIP, use **Settings → Update engine** to get the engine for your GPU. In all editions, select a compatible model in **Models**. Use **Settings** to adjust model preferences or [split work across GPUs](docs/MULTI_GPU.md).
+2. In **Chat**, send a short prompt. For image questions, select a vision model and choose **+ → Take a photo**. Wait for the preview before pressing **Capture**. If the camera fails, try **Flip camera**. The photo attaches as a JPEG.
+3. Check **Monitor** for memory use and request history. To connect another app, open **Serving** and copy the endpoint. Keep `127.0.0.1` for access from this PC only.
+
+## Run the GUI regression tests
+
+Use Node 24.22.3 and Edge or Chromium. From `app/host`, run the following in PowerShell.
 
 ```powershell
 npm ci
 npm run typecheck
 npm run build
+node tests/browser/camera-capture.mjs
 node tests/browser/hakua-nav-regression.mjs
 npm run serve
 ```
 
-In another terminal in the same folder, run `node scripts/pw-real-e2e.mjs` against the live Host on port 8791. Set `STRATA_URL` for another local port.
+Leave the host running. In another terminal in `app/host`, run `node scripts/pw-real-e2e.mjs`. Set `STRATA_URL` if the host uses a different address from `http://127.0.0.1:8791`.
 
-[Terminal](docs/TERMINAL_LAUNCH.md) · [Source setup](docs/SOURCE_INSTALL.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Upstream Strata](https://github.com/Niko1221/Strata) · [MIT license](LICENSE)
+Playwright checks Chat, Models, Settings, Monitor and Serving, plus Hakua chat and camera capture using a simulated video stream. Real GPU inference needs separate validation. See the [experimental GLM-5.4 CUDA tests](engine/tests/glm54/README.md). DFlash2 pack inspection alone cannot verify speculative decoding.
+
+[Terminal](docs/TERMINAL_LAUNCH.md) · [Source setup](docs/SOURCE_INSTALL.md) · [Upstream Strata](https://github.com/Niko1221/Strata) · [MIT license](LICENSE)
 
 Model licenses apply separately.

@@ -10,9 +10,9 @@
   "distribution": "unsigned-manual",
   "windows_qualified": false,
   "additional_assets": [
-    "Strata-All-in-One-v0.13.3-windows-x64-cuda135.zip",
-    "Strata-0.13.3-ubuntu-x86_64-cuda135-flash-next.tar.gz",
-    "Strata-0.13.3-ubuntu-x86_64-cuda135-q4-lite.tar.gz"
+    "Strata-All-in-One-v0.14.1-windows-x64-cuda135.zip",
+    "Strata-0.14.1-ubuntu-x86_64-cuda135-flash-next.tar.gz",
+    "Strata-0.14.1-ubuntu-x86_64-cuda135-q4-lite.tar.gz"
   ],
   "additional_assets_qualified": false,
   "installer_names": [

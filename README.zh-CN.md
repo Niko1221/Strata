@@ -1,26 +1,19 @@
-﻿# Hakua / Strata
+# Hakua / Strata
 
-**版本：** [v0.13.7b](https://github.com/zapabob/Strata/releases/tag/v0.13.7bb) · 上游基线：[Niko1221/Strata v0.2.40](https://github.com/Niko1221/Strata/releases/tag/v0.2.40)（`715c2c3b1`） · [English](README.md) · [日本語](README.ja.md)
+[English](README.md) · [日本語](README.ja.md) · [Windows x64 v0.14.1](https://github.com/zapabob/Strata/releases/tag/v0.14.1)
 
-[English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)
+Hakua 可以在本机运行 AI 模型。打开 **Models** 选择模型和显卡，进入 **Monitor** 查看内存占用和请求记录。
 
-![Strata Hakua v0.13.7 · DeepSeek-V4.1 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
+## 在 Windows 上安装
 
-Hakua 是面向 Windows 的 Strata 分支，支持本地模型、多 GPU 部署和自有工具。Windows 构建未签名，通过 GitHub Releases 手动发布。不包含模型权重。
+1. 从上方发布页面下载安装程序或便携版 ZIP，同时下载 `SHA256SUMS`。此预览版未经数字签名。
+2. 在下载目录中打开 PowerShell，执行 `Get-FileHash .\Strata-0.14.1-windows-x64-setup.exe -Algorithm SHA256`，将完整哈希值与 `SHA256SUMS` 中的对应条目核对。如果使用便携版，请替换为 ZIP 文件名。
+3. 运行安装程序，或将 ZIP 解压到新文件夹并打开 `strata-desktop.exe`。模型权重需单独下载，建议先查阅[硬件要求](docs/AI_REFERENCE.md)。
 
-## v0.13.7 更新
+## 开始使用
 
-- **合并上游 v0.2.40：** 在完整保留 Hakua 独有功能和设置的前提下，合入了目录列表、模型选择器和高级模式功能设置。
-- **DeepSeek-V4.1-Flash-1214：** 官方 5 分片 GSQ-RCO 构建 `IQ1_S`（默认）、`IQ1_M` 和 `IQ2_XXS`，配套 DSpark-3、Engram 与 Vision。
-- **保留的 Hakua 功能：** Muse-Glimmer MoE-4/QSA/Engram、DSV4.1 与 Qwen4 分割工具、RustXNG 1.2.0、Hakua Memory、speech.cpp + Irodori、GPU 角色和服务策略。
+选择 **Chat → + → Take a photo** 拍照，照片会以 JPEG 格式添加到消息中。要针对图片提问，请选择支持视觉输入的模型。在 **Serving** 中可连接其他应用。仅在本机使用时，请保留地址 `127.0.0.1`。
 
-## 安装与校验
+浏览器回归测试覆盖五个界面。推理性能需要单独测试。GLM-5.4 与 DFlash2 支持仍处于实验阶段。
 
-- [Windows 安装指南](docs/HAKUA_INSTALL.md) · [模型列表](docs/MODELS.md) · [发布说明](_docs/RELEASE_NOTES_v0.13.7.md)
-- **未签名的 Windows 安装程序：** [Strata-0.13.7-windows-x64-setup.exe](https://github.com/zapabob/Strata/releases/download/v0.13.7b/Strata-0.13.7-windows-x64-setup.exe)（NSIS 3.13，130,567,120 字节，SHA-256 `85b0ee039375c0ab3bd72836ecb3eab60d960fe3cae8a7730774df9fcf58b100`）和 [SHA256SUMS](https://github.com/zapabob/Strata/releases/download/v0.13.7b/SHA256SUMS)。
-- 本版本**未签名**。运行前请用 `Get-FileHash -Algorithm SHA256` 对照 `SHA256SUMS` 校验下载文件，不要绕过 SmartScreen 警告。
-- 手动覆盖前请备份设置和聊天记录；模型与聊天数据存放在程序目录之外。
-
-## 文档
-
-[Terminal](docs/TERMINAL_LAUNCH.md) · [故障排除](docs/TROUBLESHOOTING.md) · [源码安装](docs/SOURCE_INSTALL.md) · [Hakua 发布历史](docs/HAKUA_RELEASE.md) · [MIT 许可证](LICENSE)
+[模型列表](docs/MODELS.md) · [多显卡配置](docs/MULTI_GPU.md) · [命令行](docs/TERMINAL_LAUNCH.md) · [故障排查](docs/TROUBLESHOOTING.md) · [许可证](LICENSE)

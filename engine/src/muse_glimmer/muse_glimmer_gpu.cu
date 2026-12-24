@@ -1406,13 +1406,18 @@ public:
                 ids[i] = (int32_t) batch[i];
             }
             reserve(pos_ + rows);
+            std::future<void> prompt_engram;
 #if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
             if (engram_corr_.valid()) {
                 engram_corr_.record_tokens(pos_, ids, rows);
-                if (!kv_only) {
-                    const int out_start = last_only ? (rows - 1) : 0;
-                    const int out_rows = last_only ? 1 : rows;
-                    engram_corr_.upload_features(pos_ + out_start, out_rows, nullptr);
+                if (last_only) {
+                    // The final prompt ID is known before the transformer runs.
+                    // Keep file I/O off the CUDA submission thread and join on errors too.
+                    prompt_engram = std::async(std::launch::async, [this, end = pos_ + rows - 1] {
+                        engram_corr_.gather_features(end, 1);
+                    });
+                } else if (!kv_only && last_ == g.n_layers) {
+                    engram_corr_.upload_features(pos_, rows, nullptr);
                 }
             }
 #endif
@@ -1467,12 +1472,19 @@ public:
                 (last_only || !best))
                 slot = graphs_.recurring_tail(phase, rows, kv_only, best != nullptr, last_only);
             if (cursor_ && slot >= 0 && (index_.empty() || pos_ + rows <= 2051 || sparse)) {
+#if defined(__CUDACC__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+                // A captured graph replays the head without re-entering enqueue_layers.
+                if (prompt_engram.valid()) {
+                    prompt_engram.get();
+                    engram_corr_.upload_gathered(1, nullptr);
+                }
+#endif
                 if (!packed_ids_) muse_graph_position<<<1, 1>>>(cursor_, (int) pos_);
                 submitted = graphs_.submit(dev_, slot, [&](cudaStream_t stream) {
                     enqueue_layers(rows, kv_only, best != nullptr, stream, cursor_, last_only);
                 });
             }
-            if (!submitted) enqueue_layers(rows, kv_only, best != nullptr, nullptr, nullptr, last_only);
+            if (!submitted) enqueue_layers(rows, kv_only, best != nullptr, nullptr, nullptr, last_only, &prompt_engram);
             if (kv_only) {
                 cuda_check(cudaGetLastError(), "prefill cache update");
                 if (!relay_prefill_) cuda_check(cudaDeviceSynchronize(), "prefill completion");
@@ -1526,7 +1538,7 @@ public:
 
 private:
     void enqueue_layers(int rows, bool kv_only, bool greedy, cudaStream_t stream, const int* cursor,
-                        bool last_only) {
+                        bool last_only, [[maybe_unused]] std::future<void>* prompt_engram = nullptr) {
         const auto& g = cfg_.g;
         const int64_t N = g.n_embd, V = g.n_vocab, H = g.n_head, KVH = g.n_head_kv, D = g.head_dim;
         const int64_t QW = H * D, KVW = KVH * D, FF = g.n_ff, NE = g.n_expert, K = g.n_expert_used;
@@ -2124,6 +2136,10 @@ private:
             logit_corr_.apply(head, rows, stream);
         }
         if (engram_corr_.valid()) {
+            if (prompt_engram && prompt_engram->valid()) {
+                prompt_engram->get();
+                engram_corr_.upload_gathered(1, stream);
+            }
             engram_corr_.apply(head, rows, stream);
         }
         if (dflash2_.valid() && dflash2_h_last_) {

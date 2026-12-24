@@ -212,6 +212,7 @@
 using DraftControl = strata::spec::DraftController;
 using DraftReady = DraftControl::Readiness;
 #include "strata/spec/draft_source.hpp"
+#include "strata/spec/julietta_draft.hpp"
 #include "strata/execution/plan.hpp"
 #include "strata/spec/linear_draft_plan.hpp"
 #include "strata/spec/draft_ledger.hpp"
@@ -263,6 +264,9 @@ using DraftReady = DraftControl::Readiness;
 #endif
 #if defined(STRATA_HAVE_UNIVERSAL)
 #include "../universal_gguf/universal_engine.hpp"
+#endif
+#if defined(STRATA_HAVE_GLM54)
+#include "../glm54/glm54_engine.hpp"
 #endif
 #if defined(STRATA_HAVE_UNIFIED_NCX)
 int strata_ncx_run(int argc, char** argv);
@@ -1546,6 +1550,7 @@ struct Options {
     /// the context followed by the MTP's drafts and appends up to K of the tokens that followed that match to the same
     /// verify window (the window grows to at most 8).  Greedy verification keeps the output; its own counts are kept.
     int lookup_chain = 0;
+    std::string julietta_draft;
     int lookup_chain_min = 3;   ///< --lookup-chain-min M: the shortest match (in tokens, drafts included) it extends on
     /// --lookup-max-t N (-1 = not given: 12 on a build whose windows hold 8 rows, one GPU, no batch / DFlash2 / lookup chain, owner decision
     /// 11-01 for #4040; 0 = off, the --spec + 2 rule): prompt-lookup windows up to N tokens (<= kVerifyLongT) while
@@ -1764,6 +1769,7 @@ void usage() {
                  "  --lookup-chain K     opt-in: after the MTP's drafts, add up to K prompt-lookup drafts that continue\n"
                  "                       them (the window grows to at most 8; default 0 = off)\n"
                  "  --lookup-chain-min M  the shortest context match --lookup-chain extends on (default 3)\n"
+                 "  --julietta-draft FILE  JTD1 fallback for --native --spec >=2 --lookup-chain >=1 (min match 3)\n"
                  "  --mtp-hnorm pooled|stream  the draft layer's hidden-input norm: one RMS over all four streams\n"
                  "                       (default) or one per stream (llama.cpp's MTP graph)\n"
                  "  --mtp-q4 all|proj|head  opt-in: the draft layer's projections and/or draft head as 4-bit copies\n"
@@ -4500,6 +4506,9 @@ constexpr CompiledFamily compiled_families[] = {
 #if defined(STRATA_HAVE_UNIVERSAL)
     {"universal", strata::universal::run},
 #endif
+#if defined(STRATA_HAVE_GLM54)
+    {"glm54", strata::glm54::run},
+#endif
 };
 bool is_q4_lite_geometry() {
     return !std::strcmp(strata::core::kGeometryName, "q4_lite");
@@ -5262,6 +5271,7 @@ int main(int argc, char** argv) {
         else if (a == "--lookup-sizes") o.lookup_sizes = next("--lookup-sizes");
         else if (a == "--lookup-chain") o.lookup_chain = std::clamp(std::atoi(next("--lookup-chain")), 0, 7);
         else if (a == "--lookup-chain-min") o.lookup_chain_min = std::max(3, std::atoi(next("--lookup-chain-min")));
+        else if (a == "--julietta-draft") o.julietta_draft = next("--julietta-draft");
         else if (a == "--mtp-hnorm") {
             const std::string v = next("--mtp-hnorm");
             if (v != "pooled" && v != "stream") {
@@ -11800,6 +11810,20 @@ int main(int argc, char** argv) {
     if (wo == nullptr) { std::fprintf(stderr, "strata generate: output.weight is missing\n"); return 1; }
     const int64_t n_vocab = wo->ne1;
 #endif
+    std::unique_ptr<strata::spec::JuliettaDraft> julietta;
+    if (!o.julietta_draft.empty()) {
+        if (o.native_shards.empty() || o.lookup_chain <= 0 || o.lookup_chain_min != 3 || o.spec < 2) {
+            std::fprintf(stderr, "--julietta-draft requires --native, --lookup-chain >=1, --lookup-chain-min 3 and --spec >=2\n");
+            return 2;
+        }
+        try {
+            const strata::GgufFile meta(o.native_shards.front());
+            julietta = std::make_unique<strata::spec::JuliettaDraft>(o.julietta_draft, meta, n_vocab);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "--julietta-draft: %s\n", e.what());
+            return 2;
+        }
+    }
     std::vector<float> default_logit_bias;
     {
         std::string bias_path = o.logit_bias_file;
@@ -34915,7 +34939,7 @@ int main(int argc, char** argv) {
                                                                  o.exact_context_boundary
                                                                      ? (int) std::min<int64_t>(std::min(o.lookup_chain, S_look - T), context_room - T)
                                                                      : std::min(o.lookup_chain, S_look - T), o.lookup_chain_min,
-                                                                 cbuf.data(), &cm, &csrc);
+                                                                 cbuf.data(), &cm, &csrc, julietta.get());
                     chain_n = window_ctl.chain_k(T, chain_n);
                     // the policy keeps the chained tokens that pay at this machine's measured window costs
                     if (chain_n > 0 && !chain_fixed) {
@@ -38783,7 +38807,7 @@ int main(int argc, char** argv) {
                 const int nt = chain_tail(sfx, drafts.data(), T - 1, ctail);
                 chain_n = strata::spec::propose_from_sources(lookup_src, ctail.data(), nt, T - 1,
                                                              std::min(o.lookup_chain, room - T), o.lookup_chain_min,
-                                                             cbuf.data(), &cm, &csrc);
+                                                             cbuf.data(), &cm, &csrc, julietta.get());
                 chain_n = window_ctl.chain_k(T, chain_n);
                 if (chain_n > 0 && ::strata::program::RuntimeConfig::value("STRATA_LOOKUP_CHAIN_FIXED") == nullptr) {
                     double p_mtp = 1.0;

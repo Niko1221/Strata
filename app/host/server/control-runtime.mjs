@@ -431,6 +431,13 @@ export function createControl({ control = findControl(), env = process.env, run 
       if (result.json?.ok) return result.json.item;
       throw failure(result, 'The download could not be started.');
     },
+    async downloadsHub({ repo, revision, name }, dest) {
+      const args = ['downloads', 'hub', '--repo=' + repo, '--revision=' + revision, '--file=' + name,
+        '--dest', dest, '--owner-pid', String(process.pid), '--output', 'json'];
+      const result = await call(args, { timeoutMs: 60_000, acquire: true });
+      if (result.json?.ok) return result.json.item;
+      throw failure(result, 'The download could not be started.');
+    },
     async downloadsAction(action, id, { discard = false, ownerPid = process.pid } = {}) {
       if (!['pause', 'resume', 'cancel'].includes(action) || !/^[\w.-]+$/.test(String(id))) throw new Error('This download action is not known.');
       const args = ['downloads', action, id, ...(action === 'cancel' && discard ? ['--discard'] : []), ...(action === 'resume' && ownerPid ? ['--owner-pid', String(ownerPid)] : []), '--output', 'json'];

@@ -28,11 +28,12 @@ const flags={
   STRATA_PORTABLE:'ON',STRATA_ENABLE_CUDA:'ON',STRATA_NATIVE_EXPERTS:'ON',STRATA_OWN_CPU_QUANT:'ON',
   STRATA_BUILD_TESTS:'OFF',STRATA_BUILD_CONVERSATION_TESTS:'OFF',STRATA_CUDA_RUBIN_DIST:'OFF',
   STRATA_BUILD_HY4_FLASH:'ON',STRATA_ENABLE_Q38:'ON',STRATA_BUILD_DSV41:'ON',
-  STRATA_BUILD_MUSE_GLIMMER:'ON',STRATA_BUILD_NEMOCHONK:'ON',STRATA_UNIFIED_FAMILIES:'ON'
+  STRATA_BUILD_MUSE_GLIMMER:'ON',STRATA_BUILD_NEMOCHONK:'ON',STRATA_UNIFIED_FAMILIES:'ON',
+  STRATA_BUILD_UNIVERSAL:'ON',STRATA_BUILD_GLM54:'ON'
 };
 
 const commonFamilies=['qwen4exp','qwen35moe','hy_v4_flash','qwen35','nemochonk','muse-glimmer',
-  'deepseek41','ncx','ling32','hy4','inkling2','ergo'];
+  'deepseek41','ncx','ling32','hy4','inkling2','ergo','universal','glm54'];
 const q4Features=['strata_on_main','strata_q4s_tier','strata_spec_long_ctx'];
 
 export function geometryProfile(geometry){
@@ -89,6 +90,11 @@ export function probeUnified(exe,geometry,version,commit){
     throw Error('Missing or stale NemoChonk GGUF/NCX runner');
   if(!probe('--family','qwen35','--version').startsWith('strata-q38 '+version+' (own-native CUDA, headers cudart=13050 cublas='))
     throw Error('Missing or stale dense Q38 runner');
+  for(const family of ['universal','glm54']){
+    const banner=probe('--family',family,'--version');
+    if(!banner.startsWith('strata-universal '+version+' (cpu-isa=')||!banner.endsWith(', cuda=13.5)'))
+      throw Error('Missing or stale CUDA runner: '+family);
+  }
   const deepseek='strata-dsv41 '+version+' build '+commit;
   if(probe('--dsv41','--version')!==deepseek||probe('--family','deepseek41','--version')!==deepseek)
     throw Error('Wrong DeepSeek source identity');
@@ -169,6 +175,7 @@ export function linkPlan(build,toolkit,graph){
     'strata_ncx.lib','strata_ncx_cuda.lib','strata_ncx_cpuexp.lib',
     'strata_ling32.lib','strata_hy4.lib','strata_inkling.lib','strata_inkling_core.lib','strata_inkling_cuda.lib',
     'strata_inkling_ep_cuda.lib','strata_inkling_cuda_sm120.lib','strata_ergo.lib','strata_ergo_cuda.lib','strata_zstd_dec.lib',
+    'strata_glm54.lib','strata_universal.lib','strata_universal_cuda.lib','strata_universal_c.lib',
     'cudart.lib','cublas.lib'])
     if(!inputs.has(name))throw Error('Missing unified link input: '+name);
   return inputs;

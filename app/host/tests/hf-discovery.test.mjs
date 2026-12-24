@@ -51,7 +51,7 @@ test('the architecture filter lists supported architectures and skips the rest',
     search: [{ id: 'acme/Good-GGUF', downloads: 12 }, { id: 'acme/Bad-GGUF' }, { id: 'acme/Private-GGUF', private: true }],
     details: {
       'acme/Good-GGUF': goodRepo,
-      'acme/Bad-GGUF': { id: 'acme/Bad-GGUF', gguf: { architecture: 'llama' }, siblings: [{ rfilename: 'Bad-Q4_K_M.gguf', size: 5 }] },
+      'acme/Bad-GGUF': { id: 'acme/Bad-GGUF', gguf: { architecture: 'unknown-arch' }, siblings: [{ rfilename: 'Bad-Q4_K_M.gguf', size: 5 }] },
     },
   });
   const service = createHfDiscovery({ directory, fetchImpl });
@@ -75,8 +75,9 @@ test('architecture metadata is read from the GGUF, the config, or the HF class n
   assert.equal(hfArchitecture({ gguf: { architecture: 'hy_v4_flash' } }), 'hy_v4_flash');
   assert.equal(hfArchitecture({ config: { model_type: 'deepseek_v2' } }), 'deepseek2');
   assert.equal(hfArchitecture({ config: { architectures: ['Qwen35MoeForCausalLM'] } }), 'qwen35moe');
-  assert.equal(hfArchitecture({ config: { model_type: 'qwen3_moe' } }), null);   // not a family the engine runs
-  assert.equal(hfArchitecture({ gguf: { architecture: 'llama' } }), null);
+  assert.equal(hfArchitecture({ config: { model_type: 'qwen3_moe' } }), 'qwen3moe');
+  assert.equal(SUPPORTED_ARCHITECTURES.llama, 'universal');
+  assert.equal(hfArchitecture({ gguf: { architecture: 'unknown-arch' }, config: { model_type: 'qwen' } }), null);
   assert.equal(hfArchitecture({}), null);
   assert.ok(Object.keys(SUPPORTED_ARCHITECTURES).includes('inkling2_loop'));
   assert.equal(quantFromFile('Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00002.gguf'), 'UD-Q4_K_XL');
@@ -87,7 +88,7 @@ test('architecture metadata is read from the GGUF, the config, or the HF class n
 });
 
 test('an entry needs a supported architecture and at least one named GGUF file', () => {
-  assert.equal(catalogEntry({ id: 'acme/X-GGUF', siblings: [{ rfilename: 'X-Q4_K_M.gguf', size: 9 }] }, 'llama'), null);
+  assert.equal(catalogEntry({ id: 'acme/X-GGUF', siblings: [{ rfilename: 'X-Q4_K_M.gguf', size: 9 }] }, 'unknown-arch'), null);
   assert.equal(catalogEntry({ id: 'acme/X-GGUF', siblings: [{ rfilename: 'X.gguf', size: 9 }] }, 'qwen'), null);
   assert.equal(catalogEntry({ id: 'not a repo', siblings: [{ rfilename: 'X-Q4_K_M.gguf', size: 9 }] }, 'qwen'), null);
   const entry = catalogEntry({ id: 'acme/X-GGUF', siblings: [{ rfilename: 'X-Q4_K_M.gguf', size: 9 }] }, 'qwen');
@@ -162,6 +163,43 @@ test('the screen action handler serves the cache, refreshes, and reports failure
   const failed = await offline.handle({ method: 'POST', path: '/api/hf-discovery/refresh', body: {} });
   assert.equal(failed.status, 400);
   assert.match(failed.body.error, /Could not reach/);
+});
+
+test('Hub pagination ranks across families and queues only complete pinned sets', async t => {
+  const revision = 'a'.repeat(40);
+  const file = n => ({ rfilename: 'model-IQ2_XXS-0000' + n + '-of-00002.gguf', lfs: { size: 20, sha256: 'b'.repeat(64) } });
+  const glm = { id: 'acme/GLM-5.4-Uncensored', downloads: 100, gguf: { architecture: 'glm-loop' },
+    siblings: [file(2), file(1)], sha: revision };
+  const muse = { ...glm, id: 'acme/Muse-Abliterated', gguf: { architecture: 'muse-glimmer' }, downloads: 10, siblings: [file(1)] };
+  let tagRequests = 0;
+  const fetchImpl = async url => {
+    if (!url.includes('models?')) return reply(url.includes('Muse') ? muse : glm);
+    const parsed = new URL(url);
+    if (parsed.searchParams.getAll('filter').includes('uncensored')) {
+      tagRequests++;
+      assert.equal(parsed.searchParams.has('search'), false);
+      return reply([muse, glm]);
+    }
+    assert.equal(parsed.searchParams.get('search'), 'Uncensored');
+    assert.equal(parsed.searchParams.get('sort'), 'downloads');
+    if (parsed.searchParams.get('cursor') === 'more') return reply([glm]);
+    return new Response(JSON.stringify([glm]), { headers: { link: '<https://huggingface.co/api/models?cursor=more>; rel="next"' } });
+  };
+  const hub = createHfDiscovery({ directory: scratch(t), fetchImpl });
+  const page = await hub.refresh({ search: 'Uncensored' });
+  assert.equal(page.nextCursor, 'more');
+  assert.deepEqual(page.models.map(row => row.repo), [glm.id, muse.id]);
+  const next = await hub.refresh({ search: 'Uncensored', cursor: page.nextCursor });
+  assert.equal(tagRequests, 1);
+  assert.equal(next.nextCursor, null);
+  assert.deepEqual(next.models.map(row => row.family), ['glm54', 'glimmer']);
+  assert.equal(next.models[0].choices[0].bytes, 40);
+  assert.deepEqual(next.models[1].choices, []);
+  const selected = { revision, repo: glm.id, file: file(1).rfilename };
+  assert.equal(hub.selection(selected).name, selected.file);
+  assert.throws(() => hub.selection({ ...selected, repo: muse.id }));
+  assert.throws(() => hub.selection({ ...selected, file: file(2).rfilename }));
+  assert.throws(() => hub.selection({ ...selected, revision: 'main' }));
 });
 
 test('a closed screen aborts the Hub request', async t => {

@@ -6,6 +6,7 @@ import { offersExternalBackends } from '../lib/strata-engine-backend';
 import { modelFamilyIcon } from '../lib/model-icons';
 import { useEffect, useId, useRef, useState } from 'react';
 import { FloatingMenu } from './FloatingMenu';
+import { HfHubBrowser, HubDownloads } from './HfHubBrowser';
 import { Bar, Btn, Dialog, ErrorNotice, Icon } from './ui';
 import { go, useLifecycle, loadVariant, selectRemoteModel, setSettingsSection, useStore } from '../lib/store';
 import { pickerGroups, pickerNativeModels, pickerNativeName, pickerVersionState } from '../lib/model-picker';
@@ -32,6 +33,7 @@ export function ChatModelPicker() {
     const running = library?.variants.find(v => v.id === library.loaded);
     const version = library?.variants.find(v => v.id === selected);
     const [apiTab, setApiTab] = useState(!!remote);
+    const [hubSearch, setHubSearch] = useState<string | null>(null);
     const [museAvailable, setMuseAvailable] = useState<boolean | null>(null);
     const discoverMuse = open && !apiTab && !resident && !!native;
     useEffect(() => {
@@ -128,7 +130,8 @@ export function ChatModelPicker() {
             if (native?.servingPolicies?.[m.model] || native?.served?.some(item => item.id === m.model)) void chooseNative(m.model);
             else { setOpen(false); go('models', m.model); }
         }}><span><strong>{pickerNativeName(m)}</strong><small>{m.custom && `${tr('Custom')} · `}{tr('Downloaded')}</small></span></button>)}
-      {tr(!resident && (!native || museAvailable === false) && !native?.instances.some(i => i.status !== 'error') && !groups.length && !installedNative.length ? <p className="model-picker-empty">{tr("No local models downloaded yet.")}</p> : null)}
+      <HubDownloads closePicker={() => setOpen(false)}
+        showEmpty={!resident && (!native || museAvailable === false) && !native?.instances.some(i => i.status !== 'error') && !groups.length && !installedNative.length}/>
       {tr(groups.map(({ family, versions }, index) => {
                 const main = versions[0], state = pickerVersionState(main, library!.loaded);
                 const others = versions.slice(1), isExpanded = expanded.includes(family), id = `${groupsId}-${index}`;
@@ -144,12 +147,17 @@ export function ChatModelPicker() {
           {tr(isExpanded && others.length ? <div id={id} className="model-picker-versions">{tr(others.map(versionOption))}</div> : null)}
         </div>;
             }))}
+      {['GLM-5.4', 'Uncensored', ''].map(term => <button key={term} role="menuitem" className="menu__item model-picker-manage"
+        onClick={() => { setOpen(false); setHubSearch(term); }}>
+        <Icon name="search" size={16}/>{term ? term + ' · HF Hub' : tr('Browse HF Hub')}
+      </button>)}
       <button role="menuitem" className="menu__item model-picker-manage" onClick={() => { setOpen(false); go('models'); }}>{tr('Manage models')}</button>
       </> : <>
       {tr(providers?.connections.map(c => <div key={c.id}><p className="model-picker-heading">{c.name}</p>{tr(c.models.map(m => <button key={m.id} role="menuitemradio" disabled={pending || streaming} aria-checked={remote?.connectionId === c.id && remote.modelId === m.id} className="menu__item model-picker-option model-picker-api" onClick={() => { selectRemoteModel({ connectionId: c.id, modelId: m.id }); setOpen(false); }}><span><strong>{m.name}</strong><small>{tr(m.id)}</small></span><span className="model-picker-state">{tr(remote?.connectionId === c.id && remote.modelId === m.id ? <Icon name="check" size={15}/> : 'API')}</span></button>))}</div>))}
       <button role="menuitem" className="menu__item model-picker-manage" onClick={() => { setOpen(false); setSettingsSection('Models'); go('settings'); }}><Icon name="plus" size={16}/>{tr("Manage API models")}</button>
       </>}
     </FloatingMenu> : null)}
+    {hubSearch !== null && <HfHubBrowser open initialSearch={hubSearch} onClose={() => setHubSearch(null)}/>}
     {pending && !version && <span role="status">{tr('Loading…')}</span>}
     {error && !version && <ErrorNotice message={error}/>}
     <Dialog open={!!version} compact title={tr(status?.busy ? `${status.label} ${version?.name}` : `Switch to ${version?.name}?`)} onClose={() => !pending && setSelected(null)} actions={<><Btn disabled={pending} onClick={() => setSelected(null)}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={pending || status?.busy || !status?.installed || tooBig || !lifecycle.allowed} onClick={() => void apply()}>{tr(pending ? 'Working…' : status?.busy ? status.label : status?.action)}</Btn></>}>

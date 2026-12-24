@@ -1537,6 +1537,7 @@ NATIVE_FAMILY = {
     "ling32": "ling32", "hy4flash": "hy4", "inkling2_loop": "inkling2",
     "ergo": "ergo", "nemochonk": "nemochonk", "qwen38_dense": "qwen35",
     "qwen4exp_q4_lite": "q4_lite", "deepseek41": "deepseek41", "muse-glimmer": "muse-glimmer", "universal": "universal",
+    "glm-loop": "glm54",
 }
 
 

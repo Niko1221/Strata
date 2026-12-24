@@ -13,6 +13,7 @@ Everything here is opt-in: importing this module touches no network, and only
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -21,6 +22,8 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+
+from strata_control.universal_family import UNIVERSAL_ARCHITECTURES
 
 HF_API = "https://huggingface.co/api"
 CACHE_FILE = "hf-discovery.json"
@@ -36,6 +39,7 @@ DEFAULT_MAX_AGE_HOURS = 24.0
 #: SUPPORTED_ARCHITECTURES in app/host/server/hf-discovery.mjs and with
 #: strata_control/models.py SUPPORTED_ARCHITECTURES when an engine family is added.
 SUPPORTED_ARCHITECTURES: dict[str, str] = {
+    **dict.fromkeys(UNIVERSAL_ARCHITECTURES, "universal"),
     "qwen": "qwen",                 # Qwen3.8-Flash-Next (the qwen/swift/coder/unsloth/gyro packs)
     "qwen2": "qwen",
     "qwen35": "qwen",               # dense Qwen3.8 (the fork's Qwen3.8 program)
@@ -50,6 +54,8 @@ SUPPORTED_ARCHITECTURES: dict[str, str] = {
     "hy_v4_flash": "hy4-flash",
     "ling32": "ling-3.2-air",
     "nemochonk": "nemochonk",
+    "glm-loop": "glm54",
+    "muse-glimmer": "glimmer",
 }
 
 
@@ -83,10 +89,12 @@ def architecture(info: dict) -> str | None:
         found = _ARCHITECTURE_KEYS.get(key) or _CONFIG_ALIASES.get(key)
         if found and found in SUPPORTED_ARCHITECTURES:
             return found
+        if raw == gguf.get("architecture"):
+            return None
     return None
 
 
-_QUANT = re.compile(r"(?:^|[-_.])((?:UD-)?(?:IQ\d[A-Z0-9_]*|Q\d[A-Z0-9_]*|BF16|F16|F32|MXFP4))(?=[-_.]|$)", re.I)
+_QUANT = re.compile(r"(?:^|[-_.])((?:UD-)?(?:IQ\d[A-Z0-9_]*|Q\d[A-Z0-9_]*|BF16|F16|F32|MXFP4|NVFP4|TQ[12]_0))(?=[-_.]|$)", re.I)
 
 
 def quant_from_file(name: object) -> str | None:
@@ -241,6 +249,58 @@ def _read(fetch: Fetch, url: str, timeout: float) -> Any:
         raise HubError("The Hugging Face Hub sent an answer that is not JSON.") from None
 
 
+def resolve_gguf(repo: str, revision: str, name: str) -> str:
+    """Only public model files at a fixed Hub revision can become download sources."""
+    if not _REPO.fullmatch(repo) or not re.fullmatch(r"[a-f0-9]{40}", revision):
+        raise ValueError("Invalid Hub repository or revision.")
+    for part in (repo + "/" + name).split("/"):
+        if (not part or part.endswith((".", " ")) or re.search(r'[\\:*?"<>|\x00-\x1f]', part)
+                or re.match(r"^(con|prn|aux|nul|com\d|lpt\d)\.", part, re.I)):
+            raise ValueError("Invalid Hub file name.")
+    if not name.lower().endswith(".gguf") or not quant_from_file(name):
+        raise ValueError("Select a GGUF quantization.")
+    return f"https://huggingface.co/{repo}/resolve/{revision}/{urllib.parse.quote(name)}"
+
+
+def download_files(repo: str, revision: str, name: str, dest: str, *, fetch: Fetch = _http_json) -> list[dict]:
+    """Re-read the immutable file list. Paths, sizes and hashes never come from the UI."""
+    resolve_gguf(repo, revision, name)
+    info = _read(fetch, f"{HF_API}/models/{repo}/revision/{revision}?blobs=true", DEFAULT_TIMEOUT)
+    if (not isinstance(info, dict) or info.get("id") != repo or info.get("sha") != revision
+            or info.get("private") or info.get("disabled") or info.get("gated") not in (None, False, "false")
+            or not architecture(info)):
+        raise ValueError("Choose a public repository with a supported architecture.")
+    siblings = {item["rfilename"]: item for item in info.get("siblings", []) if isinstance(item, dict) and "rfilename" in item}
+    split = re.fullmatch(r"(.+)-00001-of-(\d{5})(\.gguf)", name, re.I)
+    if split:
+        count = int(split[2])
+        if not 1 <= count <= len(siblings):
+            raise ValueError("Incomplete GGUF shard set.")
+        names = [f"{split[1]}-{i:05d}-of-{split[2]}{split[3]}" for i in range(1, count + 1)]
+    else:
+        if re.search(r"-\d+-of-\d+\.gguf$", name, re.I):
+            raise ValueError("Choose the first GGUF shard.")
+        names = [name]
+    identity = hashlib.sha256(f"{repo}@{revision}/{name}".encode()).hexdigest()[:20]
+    root = Path(dest).resolve()
+    folder = root / f"hf-{identity}"
+    files = []
+    for path in names:
+        item = siblings.get(path, {})
+        lfs = item.get("lfs") or {}
+        size, sha = lfs.get("size"), lfs.get("sha256")
+        if (not gguf_files([item]) or type(size) is not int or size <= 0
+                or not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{64}", sha)):
+            raise ValueError("Missing GGUF shard, size or SHA-256. Refresh the Hub list.")
+        target = folder / Path(path).name
+        if target.resolve() != target or target.parent != folder:
+            raise ValueError("Choose a download location without linked files.")
+        files.append({"name": target.name, "bytes": size, "sha256": sha, "to": str(target),
+                      "role": "model", "key": f"hf-gguf|{repo}|{revision}|{path}"})
+    folder.mkdir(parents=True, exist_ok=True)
+    return files
+
+
 def _query(search: object, limit: object) -> tuple[str, int]:
     if not isinstance(search, str) or len(search) > MAX_SEARCH or re.search(r"[\x00-\x1f\x7f]", search):
         raise ValueError(f"Search for at most {MAX_SEARCH} printable characters.")
@@ -285,7 +345,7 @@ def fetch_now(search: str = "", limit: int = DEFAULT_LIMIT, *, timeout: float = 
             entries.append(entry)
     if repos and unreadable == len(repos):
         raise HubError("The Hugging Face Hub answered, but none of the repositories could be read. Try again later.")
-    entries.sort(key=lambda row: (row["family"], -row["downloads"], row["repo"]))
+    entries.sort(key=lambda row: (-row["downloads"], -row["likes"], row["repo"]))
     return {"schema": CACHE_SCHEMA, "fetchedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "query": {"search": asked, "limit": count}, "models": entries}
 

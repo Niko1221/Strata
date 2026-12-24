@@ -7,10 +7,11 @@
 import subprocess, sys, pathlib
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-sys.path.insert(0, r"C:\Users\downl\OneDrive\Desktop\Strata-main\terminal\tools")
+ROOT = pathlib.Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "terminal" / "tools"))
 import strata_tokenizer as ST
 
-ENGINE = r"C:\Users\downl\OneDrive\Desktop\Strata-main\build\cuda135\universal_gguf\strata-universal.exe"
+ENGINE = str(ROOT / "build" / "cuda135" / "universal_gguf" / "strata-universal.exe")
 MODEL = r"C:\Users\downl\models\glm54-uncensored-iq1m\GLM-5.4-Uncensored-GSQ-RCO-IQ1_M-00001-of-00005.gguf"
 OUT = pathlib.Path(r"C:\Users\downl\strata-tools\benchmarks")
 OUT.mkdir(exist_ok=True)

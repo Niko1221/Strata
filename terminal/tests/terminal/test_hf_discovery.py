@@ -9,6 +9,40 @@ from types import SimpleNamespace
 
 from strata_control import hf_discovery
 
+
+class HubDownloadTests(unittest.TestCase):
+    def test_pinned_shards(self):
+        from strata_control.download_files import urls_for
+        repo, revision = "org/Uncensored", "c" * 40
+        parts = [{"rfilename": f"Q2/M-Q2_K-{i:05d}-of-00002.gguf", "lfs": {"size": 123, "sha256": "b" * 64}}
+                 for i in (1, 2)]
+        info = {"id": repo, "sha": revision, "gguf": {"architecture": "glm-loop"}, "siblings": parts}
+
+        def fetch(url, timeout):
+            self.assertEqual(url, f"https://huggingface.co/api/models/{repo}/revision/{revision}?blobs=true")
+            return info
+
+        with tempfile.TemporaryDirectory() as dest:
+            def plan():
+                return hf_discovery.download_files(repo, revision, parts[0]["rfilename"], dest, fetch=fetch)
+            files = plan()
+            self.assertEqual(len(files), 2)
+            self.assertEqual(urls_for(None, {}, files[1]),
+                             [f"https://huggingface.co/{repo}/resolve/{revision}/{parts[1]['rfilename']}"])
+            info["gated"] = "manual"
+            with self.assertRaises(ValueError):
+                plan()
+            info["gated"] = False
+            parts[1]["lfs"].pop("sha256")
+            with self.assertRaises(ValueError):
+                plan()
+            parts.pop()
+            with self.assertRaises(ValueError):
+                plan()
+            with self.assertRaises(ValueError):
+                hf_discovery.resolve_gguf(repo, revision, "../M-Q2_K.gguf")
+
+
 GOOD = {
     "id": "acme/Good-GGUF",
     "cardData": {"model_name": "Good Model"},
@@ -49,7 +83,7 @@ class HfDiscoveryTests(unittest.TestCase):
         fetch, calls = fake_hub(
             [{"id": "acme/Good-GGUF", "downloads": 3}, {"id": "acme/Bad-GGUF"}, {"id": "acme/Private-GGUF", "private": True}],
             {"acme/Good-GGUF": GOOD,
-             "acme/Bad-GGUF": {"id": "acme/Bad-GGUF", "gguf": {"architecture": "llama"},
+             "acme/Bad-GGUF": {"id": "acme/Bad-GGUF", "gguf": {"architecture": "unknown-arch"},
                                "siblings": [{"rfilename": "Bad-Q4_K_M.gguf", "size": 5}]}})
         payload = hf_discovery.discover(search="good", limit=10, fetch=fetch, environ=self.environ)
         self.assertEqual([row["repo"] for row in payload["models"]], ["acme/Good-GGUF"])
@@ -64,8 +98,9 @@ class HfDiscoveryTests(unittest.TestCase):
         self.assertEqual(hf_discovery.architecture({"gguf": {"architecture": "hy_v4_flash"}}), "hy_v4_flash")
         self.assertEqual(hf_discovery.architecture({"config": {"model_type": "deepseek_v2"}}), "deepseek2")
         self.assertEqual(hf_discovery.architecture({"config": {"architectures": ["Qwen35MoeForCausalLM"]}}), "qwen35moe")
-        self.assertIsNone(hf_discovery.architecture({"config": {"model_type": "qwen3_moe"}}))
-        self.assertIsNone(hf_discovery.architecture({"gguf": {"architecture": "llama"}}))
+        self.assertEqual(hf_discovery.architecture({"config": {"model_type": "qwen3_moe"}}), "qwen3moe")
+        self.assertEqual(hf_discovery.SUPPORTED_ARCHITECTURES["llama"], "universal")
+        self.assertIsNone(hf_discovery.architecture({"gguf": {"architecture": "unknown-arch"}}))
         self.assertEqual(hf_discovery.quant_from_file("M-UD-Q4_K_XL-00001-of-00002.gguf"), "UD-Q4_K_XL")
 
     def test_cache_is_written_and_reused(self):

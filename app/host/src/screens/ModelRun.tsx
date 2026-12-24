@@ -54,6 +54,14 @@ export function ModelRunScreen() {
     const [other, setOther] = useState(entry === 'local' || entry === 'local-import'), [importFirst, setImportFirst] = useState(entry === 'local-import');
     const [llamaPath, setLlamaPath] = useState<string | null>(null);
     const [llamaBackend, setLlamaBackend] = useState<string | undefined>(undefined);
+    const importFile = entry === 'local-import' ? location.query.get('path') : null;
+    useEffect(() => {
+        if (importFile) {
+            setOther(true);
+            setImportFirst(true);
+            setLlamaPath(null);
+        }
+    }, [importFile]);
     useEffect(() => {
         if (entry === 'local' && explicitVariant === null && localId)
             replaceRoute('models', 'local', { ...Object.fromEntries(location.query), variant: localId });
@@ -64,7 +72,11 @@ export function ModelRunScreen() {
         return <div className="main__body"><div className="wrap stack" role="status" aria-label={tr("Loading…")}><div className="skel" style={{ height: 20, width: '60%' }}/><div className="skel" style={{ height: 20, width: '80%' }}/><div className="skel" style={{ height: 20, width: '70%' }}/></div></div>;
     // Fork: keep llama.cpp alternative path picker (F11 / local GGUF).
     if (native && other && llamaPath === null && !savedLocal && !explicitSelection)
-        return <NativeLocalModel onBack={() => { setOther(false); setImportFirst(false); }} onAlternative={(path, backend) => { setLlamaPath(path); setLlamaBackend(backend); }}/>;
+        return <NativeLocalModel key={importFile} onBack={() => {
+            setOther(false);
+            setImportFirst(false);
+            if (importFile) navigate('models');
+        }} onAlternative={(path, backend) => { setLlamaPath(path); setLlamaBackend(backend); }}/>;
     if (native && !other && !savedLocal && !explicitSelection)
         return <NativeModels onOtherModels={() => setOther(true)} onImport={() => { setImportFirst(true); setOther(true); }}/>;
     return <><LegacyModelRunScreen importFirst={!savedLocal && (importFirst || llamaPath !== null)} importPath={llamaPath ?? undefined} preferredBackend={llamaBackend} requestedVariant={localId ?? explicitVariant ?? undefined} selectionMissing={entry === 'local' && localSelection.status === 'missing'}/>{tr(other || savedLocal || explicitSelection ? <button className="st-btn native-return" onClick={() => { setLlamaPath(null); setLlamaBackend(undefined); setOther(false); navigate('models'); }}>{tr("Back")}</button> : null)}</>;

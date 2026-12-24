@@ -196,6 +196,7 @@ from serve import nemochonk_kind  # noqa: E402
 from serve import nemochonk_dialect  # noqa: E402
 from serve import nemochonk_images  # noqa: E402
 from serve import muse_kind  # noqa: E402
+from serve import glm54_kind, universal_kind  # noqa: E402
 from serve import muse_dialect  # noqa: E402
 from serve import dsv41_kind  # noqa: E402
 from serve import dsml  # noqa: E402
@@ -1571,6 +1572,8 @@ class StrataEngine:
         # Proof and READY admission must describe the same captured start.
         args = list(args)
         env = dict(os.environ if env is None else env)
+        self.output_language = next((args[i + 1] for i in reversed(range(len(args) - 1))
+                                     if args[i] == "--output-language"), "model-default")
         dense_reset_required = env.get("STRATA_REQUIRE_DENSE_SESSION_RESET") == "1"
         admission = native_admission_from_env(env, args)
         # retry_args: the arguments to start again with, once, when this start ends before the engine is ready (an Auto start that picked DFlash2: mtp_retry_args)
@@ -1582,7 +1585,12 @@ class StrataEngine:
         # Keep the requested family across lazy start, restart and retry. The
         # dispatcher selector precedes --serve, outside the model's own argv.
         self._native_family = native_family or getattr(self, "_native_family", None)
+        self.glm54_engine = self._native_family == glm54_kind.FAMILY or glm54_kind.is_glm54_exe(exe)
+        self._shape_universal = universal
+        self.universal_engine = universal or universal_kind.is_universal_exe(exe)
         selector = engine_component.family_args(exe, self._native_family)
+        if self.glm54_engine and not selector and Path(exe).name.lower() in ("strata", "strata.exe"):
+            raise ValueError("Selected Strata engine does not advertise --family glm54.")
         if self._native_family == "ncx" and not selector and Path(exe).name.lower() in ("strata", "strata.exe"):
             raise ValueError("This engine does not support NemoChonk .strata packs. Select an ncx build or strata-nemochonk.")
         self.hy4_engine = self._native_family == "hy4" or hy4_kind.is_hy4_exe(exe)     # the Hy4-Flash engine (serve/hy4_kind.py): one request at a time, no logprobs, no logit bias
@@ -1600,10 +1608,13 @@ class StrataEngine:
         self._shape_muse = muse                               # restart() and the retries below build again from this instance
         self.stat = {}                   # the last request's STAT line (Ling / NemoChonk: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
         self.session_save_reclaim = '--session-save-reclaim' in args
-        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack") or ((self.ling32_engine or self.nemochonk_engine or self.muse_engine or self.dsv41_engine) and k == "--model")}
+        gguf_runner = self.glm54_engine or self.universal_engine
+        paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack") or ((self.ling32_engine or self.nemochonk_engine or self.muse_engine or self.dsv41_engine or gguf_runner) and k == "--model")}
         self.model_path = paths.get("--native") or paths.get("--model") or paths.get("--pack", "pack/full")
         self.log_path = log
         ctx_flag = "--max-context" if "--max-context" in args else "--context"
+        if gguf_runner:
+            ctx_flag = "--ctx" if "--ctx" in args else "-c"
         self.max_context = int(args[args.index(ctx_flag) + 1]) if ctx_flag in args else 4096
         self.tail_role_token = inkling_dialect.tail_role_token_of(args)   # the engine's --tail-role-token (-1: none): where its prompt checkpoint sits (_slot_prefix)
         self.can_stop = False           # the engine honours a STOP line mid-request (READY <ctx> stop)
@@ -4052,6 +4063,10 @@ class StrataEngine:
             if "experimental_speed_projection" in (sampling or {}):
                 raise ValueError("dense control vector is launch-only; request switching unsupported")
             keys = dense_sampling_keys(sampling or {})
+        elif getattr(self, "glm54_engine", False) is True:
+            if embeddings or prefill_only:
+                raise ValueError("GLM-5.4 supports text generation only")
+            keys = glm54_kind.sampling_keys(sampling or {}, getattr(self, "_model_eos_ids", ()))
         else:
             sampling = self._vector_sampling(sampling)
             keys = self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), split=getattr(self, 'split_engine', False), q4s=getattr(self, 'q4s_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False))
@@ -5625,6 +5640,10 @@ def _adapter_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -
             print(f"[strata] note: config args has --spec {cfg_spec}, overridden to --spec {final_spec} by {src} "
                   "(set --spec in user_args or via `strata launch --set spec=...` to pin it)", flush=True)
         return args
+    if glm54_kind.is_glm54(cfg):
+        return glm54_kind.engine_args(cfg, exe, announce=announce)
+    if universal_kind.is_universal(cfg):
+        return universal_kind.engine_args(cfg, exe, announce=announce)
     if hy4_kind.is_hy4(cfg):                     # the Hy4-Flash engine takes none of the Flash-Next flags below (serve/hy4_kind.py)
         return hy4_kind.engine_args(cfg, exe, announce=announce)
     if inkling_kind.is_inkling(cfg):             # the Inkling-2-Mini engine takes its own flags (serve/inkling_kind.py)
@@ -6976,6 +6995,7 @@ def refuse_for_split(engine, req: dict) -> None:
     ling32_kind.refuse(engine, req)
     nemochonk_kind.refuse(engine, req)
     muse_kind.refuse(engine, req)
+    glm54_kind.refuse(engine, req)
     dsv41_kind.refuse(engine, req)
     if not getattr(engine, "split_engine", False):
         return
@@ -7260,6 +7280,10 @@ class Service:
         self.images = None                                # serve/images.py's ImageGen when the config has "images"
         self.restore_after_load = None                    # a session file an image job saved before it unloaded
         self.stop_ids = end_token_ids(tokenizer)
+        if getattr(engine, "glm54_engine", False) is True:
+            self.stop_ids = set(self.stop_ids) | glm54_kind.end_ids(tokenizer)
+            if isinstance(engine, StrataEngine):
+                engine._model_eos_ids = self.stop_ids.copy()
         self.hy4 = getattr(engine, "hy4_engine", False) is True      # the Hy4-Flash engine: its end tokens, its tagged texts that stay text in a message
         self.inkling = getattr(engine, "inkling_engine", False) is True   # the Inkling-2-Mini engine: its end tokens & channel tags
         self.ling32 = getattr(engine, "ling32_engine", False) is True    # the Ling-3.2-Air engine: its end tokens, its tagged texts that stay text in a message
@@ -13790,7 +13814,11 @@ def _autocorrect_shape_config(cfg: dict) -> None:
     exe = str(cfg.get("exe") or "")
     exe_base = exe.replace("\\", "/").rsplit("/", 1)[-1].lower()
     generic_exe = (not exe) or exe == "component:strata-engine" or exe_base in ("strata", "strata.exe")
-    if dsv41_kind.is_dsv41(cfg) or dsv41_kind.is_dsv41_model_path(model_val):
+    if glm54_kind.is_glm54(cfg):
+        cfg["arch"] = glm54_kind.ARCH
+        if generic_exe and not exe:
+            cfg["exe"] = glm54_kind.REFERENCE
+    elif dsv41_kind.is_dsv41(cfg) or dsv41_kind.is_dsv41_model_path(model_val):
         if cfg.get("arch") != dsv41_kind.ARCH:
             cfg["arch"] = dsv41_kind.ARCH
         if generic_exe:
@@ -13837,7 +13865,7 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     is_nemo = nemochonk_kind.is_nemochonk(cfg)           # NemoChonk-Nano-95B-A7B (tools/nemochonk_tokenizer.py): the pack's tokenizer/ folder next to the model
     is_muse = muse_kind.is_muse(cfg)                     # Muse Glimmer 30B: the GGUF's own metadata, written by `strata-muse --export-tokenizer`
     is_dsv41 = dsv41_kind.is_dsv41(cfg)                  # DeepSeek-V4.1-Flash-1214: GGUF metadata (strata_tokenizer.extract_dir) or sibling HF tokenizer.json
-    is_universal = universal_kind.is_universal(cfg)      # strata-universal GGUFs carry the tokenizer in metadata
+    is_universal = glm54_kind.is_glm54(cfg) or universal_kind.is_universal(cfg)
     if not is_hy4 and not is_ink and not is_ling and not is_nemo and not is_muse and not is_dsv41 and not is_universal:
         if model_raw and hy4_kind.is_hy4_model_path(model_raw):
             is_hy4 = True
@@ -13849,12 +13877,15 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
             is_muse = True
         elif model_raw and dsv41_kind.is_dsv41_model_path(model_raw):
             is_dsv41 = True
-        elif model_raw and universal_kind.is_universal_model_path(model_raw):
-            is_universal = True
         elif model_raw and "inkling" in model_raw.lower():
             is_ink = True
         else:
             return False
+    cwd = Path(str(cfg.get("cwd") or "."))
+    model_path = cwd / model_raw if model_raw else None
+    tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
     # 0b. Universal GGUF runner models: the GGUF carries the whole gpt2-BPE tokenizer
     # (tokens/merges/pre); strata_tokenizer reads it straight out of the metadata.
     if is_universal and model_path is not None and model_path.is_file() and model_path.suffix.lower() == ".gguf":
@@ -13866,14 +13897,6 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
                 return True
         except Exception:                               # noqa: BLE001
             pass
-    cwd = Path(str(cfg.get("cwd") or "."))
-    model_path = None
-    if model_raw:
-        p = Path(model_raw)
-        model_path = p if p.is_absolute() else (cwd / p)
-    tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
-    if tools_dir not in sys.path:
-        sys.path.insert(0, tools_dir)
     # 0a. DeepSeek-V4.1-Flash-1214 direct GGUF: extract directly from GGUF metadata or sibling HF tokenizer.json
     if is_dsv41:
         try:

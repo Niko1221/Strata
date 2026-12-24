@@ -11,7 +11,7 @@ std::vector<std::unique_ptr<DraftSource>>& extra_draft_sources() {
 }
 
 int propose_from_sources(DraftSource& own, const int32_t* tail, int n_tail, int n_pending, int max_k, int min_match,
-                         int32_t* out, int* match, int* source) {
+                         int32_t* out, int* match, int* source, DraftSource* fallback) {
     *match = 0;
     *source = -1;
     if (max_k <= 0) return 0;
@@ -30,6 +30,8 @@ int propose_from_sources(DraftSource& own, const int32_t* tail, int n_tail, int 
     int index = 1;
     for (auto& s : extra_draft_sources())
         if (s) ask(*s, index++);
+    // Model-local fallback only pays for inference when lookup has no usable continuation.
+    if (!best && fallback) ask(*fallback, index);
     return best;
 }
 
