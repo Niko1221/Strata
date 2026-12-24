@@ -99,7 +99,20 @@ static void test_engram_carry() {
 
     CHECK(full_ids == split_ids, "Engram 2-token chunk carry exact match across chunk boundary");
     CHECK(full_val == split_val, "Engram valid mask exact match across chunk boundary");
-    printf("[PASS] Engram hash + 2-token chunk carry determinism\n");
+
+    // Verify ple_mask zeroes visual pad tokens (120120, 120124) & ple_pad (120002) while keeping them in n-gram history!
+    GgufEngramMeta mv = m;
+    mv.pad_token = 120002;
+    const int32_t vis_seq[4] = {10, 120120, 120124, 55};
+    const int32_t alt_seq[4] = {10, 99, 88, 55};
+    std::vector<uint64_t> vid1(4 * 16), vid2(4 * 16);
+    std::vector<uint8_t> vval1(4 * 16), vval2(4 * 16);
+    engram_hash_gguf(mv, 0, vis_seq, 0, 4, nullptr, vid1.data(), vval1.data());
+    engram_hash_gguf(mv, 0, alt_seq, 0, 4, nullptr, vid2.data(), vval2.data());
+    CHECK(vval1[0 * 16] == 1 && vval1[1 * 16] == 0 && vval1[2 * 16] == 0 && vval1[3 * 16] == 1,
+          "Engram ple_mask zeroes 120120/120124 while keeping text tokens valid");
+    CHECK(vid1[3 * 16] != vid2[3 * 16], "Visual tokens remain in n-gram shift history for following text token");
+    printf("[PASS] Engram hash + 2-token chunk carry + visual ple_mask determinism\n");
 }
 
 static void test_iq_tables() {

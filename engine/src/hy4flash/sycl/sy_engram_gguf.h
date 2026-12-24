@@ -49,7 +49,10 @@ namespace hy4s {
 static constexpr const char* kHy41Shard2Sha256 = "653156720fd560fea0f2c9b9cd5d25bef4b6946008d8624709e88bd3ad693ae3";
 static constexpr const char* kHy40Shard2TrapSha256 = "ecd6a0ecd7f258b1ee9211bf566261ae33efc1743ad40f58cb5004cf7b051839";
 static constexpr uint64_t kHy41Shard2ExpectedBytes = 63360616128ull;
-static constexpr float kEngramEps = 1.1920929e-7f;  // FLT_EPSILON (exact Hy4.1 Engram norm epsilon)
+static constexpr float kEngramEps = 1.1920929e-7f;          // FLT_EPSILON: lookup_per_head_norms & unified_rmsnorm (value)
+static constexpr float kEngramKeyQueryEps = 0.0078125f;     // 2^-7 (BF16 eps): norm_key & norm_query per Transformers PR #50903 / SGLang
+static constexpr int32_t kEngramImagePadTok = 120120;
+static constexpr int32_t kEngramVideoPadTok = 120124;
 
 // -----------------------------------------------------------------------------
 // Cleanroom FIPS 180-4 SHA-256 Implementation (zero external crypto dependency)
@@ -282,10 +285,15 @@ inline void engram_rows_fp8(const uint8_t* raw_fp8, const float* lnw /*[16][96]*
 }
 
 // GGUF Engram apply: fused `engram_kv.weight` outputs layout [T][5][3072] (slices 0..3 = keys, slice 4 = value)!
+// Uses kEngramKeyQueryEps (0.0078125 = 2^-7) for norm_key/norm_query and kEngramEps (1.1920929e-7) for unified value norm.
 inline void engram_apply_gguf(float* x, const float* kv /*[T][5][3072]*/,
                               const float* kvb /*[5][3072]*/, const float* egate /*[4][3072]*/,
                               const float* pre_gamma /*[3072]*/, const float* hcs /*[4][3072]*/,
                               const uint8_t* valid /*[T][16]*/, int T) {
+    static const float kq_eps = [] {
+        const char* e = std::getenv("HY4S_ENGRAM_KQ_EPS");
+        return (e && e[0]) ? static_cast<float>(std::atof(e)) : kEngramKeyQueryEps;
+    }();
     Q().parallel_for(NR(static_cast<size_t>(T) * 4, 256), [=](sycl::nd_item<1> it) REQD_SG32 {
         float* sh = lmem<float, 32>(it);
         const int g = static_cast<int>(it.get_group(0));
@@ -305,8 +313,8 @@ inline void engram_apply_gguf(float* x, const float* kv /*[T][5][3072]*/,
         sx = wg_sum(it, sx, sh);
         sk = wg_sum(it, sk, sh);
         sv = wg_sum(it, sv, sh);
-        const float xi = sycl::rsqrt(sx / HID + kEngramEps);
-        const float ki = sycl::rsqrt(sk / HID + kEngramEps);
+        const float xi = sycl::rsqrt(sx / HID + kq_eps);
+        const float ki = sycl::rsqrt(sk / HID + kq_eps);
         const float vi = sycl::rsqrt(sv / HID + kEngramEps);
         float dot = 0.0f;
         for (int d = tid; d < HID; d += 256) {
@@ -363,8 +371,12 @@ inline void engram_hash_gguf(const GgufEngramMeta& m, int mo, const int32_t* tok
 
     for (int t = 0; t < T; ++t) {
         const int abs_p = p0 + t;
-        const int64_t c0 = engram_map_tok(m, tok_all[abs_p]);
+        const int32_t raw_tok = tok_all[abs_p];
+        const int64_t c0 = engram_map_tok(m, raw_tok);
         const bool dead = (c0 < 0);
+        // Official Hy4.1 ple_mask: visual pad tokens (120120/120124) and ple_pad (120002) zero engram_output
+        // while REMAINING in the n-gram shift history (`fetch_prev`) for the following 1-2 text tokens!
+        const bool ple_masked = dead || (raw_tok == kEngramImagePadTok) || (raw_tok == kEngramVideoPadTok) || (raw_tok == m.pad_token);
         uint64_t toks[4] = {};
         toks[0] = dead ? pad : static_cast<uint64_t>(c0);
         for (int s = 1; s < m.ngram_size && s < 4; ++s) {
@@ -378,7 +390,7 @@ inline void engram_hash_gguf(const GgufEngramMeta& m, int mo, const int32_t* tok
             for (int h = 0; h < m.heads_per_ngram; ++h) {
                 const int col = (o - 1) * m.heads_per_ngram + h;
                 ids_out[static_cast<size_t>(t) * 16 + col] = (rolling % pri[col]) + off[col];
-                valid_out[static_cast<size_t>(t) * 16 + col] = dead ? 0u : 1u;
+                valid_out[static_cast<size_t>(t) * 16 + col] = ple_masked ? 0u : 1u;
             }
         }
     }
@@ -405,8 +417,10 @@ inline void engram_hash_gguf_tree(const GgufEngramMeta& m, int mo, const int32_t
     };
 
     for (int t = 0; t < M; ++t) {
-        const int64_t c0 = engram_map_tok(m, tree_tok[t]);
+        const int32_t raw_tok = tree_tok[t];
+        const int64_t c0 = engram_map_tok(m, raw_tok);
         const bool dead = (c0 < 0);
+        const bool ple_masked = dead || (raw_tok == kEngramImagePadTok) || (raw_tok == kEngramVideoPadTok) || (raw_tok == m.pad_token);
         uint64_t toks[4] = {};
         toks[0] = dead ? pad : static_cast<uint64_t>(c0);
         int cur = t;
@@ -436,7 +450,7 @@ inline void engram_hash_gguf_tree(const GgufEngramMeta& m, int mo, const int32_t
             for (int h = 0; h < m.heads_per_ngram; ++h) {
                 const int col = (o - 1) * m.heads_per_ngram + h;
                 ids_out[static_cast<size_t>(t) * 16 + col] = (rolling % pri[col]) + off[col];
-                valid_out[static_cast<size_t>(t) * 16 + col] = dead ? 0u : 1u;
+                valid_out[static_cast<size_t>(t) * 16 + col] = ple_masked ? 0u : 1u;
             }
         }
     }

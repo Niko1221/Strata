@@ -1013,12 +1013,23 @@ public:
     }
 
     // IndexPool helpers (both eager host-p0 and graph device-p0, linear and Tree-8)
+    // Per Hy4.1 strict FP32 spec (PR #50903): key_compressor value_proj & gate_proj run in forced FP32 when stored as F32!
     void idx_update(int il, int p0, int T, const StepParams* dp = nullptr, bool is_tree = false, TreePos tp = {}) {
         const std::string p = L(il) + ".self_attn.compressed_indexer";
         lin(p + ".token_key_projection.weight", cur_h, ik_f, T);
-        rms_rows(ik_f, (const float*)tw(p + ".token_key_norm.weight"), nullptr, ik_h, 128, c.rms_eps, T, 128);
-        lin(p + ".key_value_projection.weight", ik_h, iv_f, T);
-        lin(p + ".key_gate_projection.weight", ik_h, ig_f, T);
+        const std::string kvp = p + ".key_value_projection.weight";
+        const std::string kgp = p + ".key_gate_projection.weight";
+        const bool fp32_comp = (ti(kvp).fmt == FMT_F32 || ti(kvp).fmt == FMT_GGUF_F32) &&
+                               (ti(kgp).fmt == FMT_F32 || ti(kgp).fmt == FMT_GGUF_F32);
+        if (fp32_comp) {
+            rms_rows(ik_f, (const float*)tw(p + ".token_key_norm.weight"), F1, nullptr, 128, c.rms_eps, T, 128);
+            linear_f32((const float*)tw(kvp), (int)ti(kvp).rows(), (int)ti(kvp).cols(), F1, iv_f, T);
+            linear_f32((const float*)tw(kgp), (int)ti(kgp).rows(), (int)ti(kgp).cols(), F1, ig_f, T);
+        } else {
+            rms_rows(ik_f, (const float*)tw(p + ".token_key_norm.weight"), nullptr, ik_h, 128, c.rms_eps, T, 128);
+            lin(kvp, ik_h, iv_f, T);
+            lin(kgp, ik_h, ig_f, T);
+        }
         if (is_tree) {
             if (dp) idx::store_dev(iv_f, ig_f, ivg[il], dp, T, iring);
             else idx::store(iv_f, ig_f, ivg[il], p0, T, iring);
