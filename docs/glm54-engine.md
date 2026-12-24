@@ -59,9 +59,9 @@ Filled in as measured; no claim without a number.
 
 | item | plan | measured |
 |---|---|---|
-| per-head q-absorb / v-proj gemvs | one batched kernel per layer (`gemv_sliced_f32`, grid = (rows, heads)) instead of 128 launches | parity kept; wall-clock pending |
+| per-head q-absorb / v-proj gemvs | one batched kernel per layer (`gemv_sliced_f32`, grid = (rows, heads)) instead of 128 launches | parity kept |
 | GGUF 4-D shapes | trailing-1 dims folded (load_tensor: rows = ne1, slices = ne2·ne3) — fixes per-head 3-D weights the GGUF writes as 4-D | fixed; parity kept |
-| expert streaming | `PrefetchVirtualMemory` on each streamed slice before the H2D copy (mmap page-fault reads were ~4 KiB-granular and crawl) | before: ~25 s per block visit; after: pending |
+| expert streaming | `PrefetchVirtualMemory` on each streamed slice before the H2D copy (mmap page-fault reads were ~4 KiB-granular and crawl) | before: ~25 s per block visit (≈45 min/token); after: **744B IQ1_M end-to-end in 24 s wall** for a 2-token prompt + 2 greedy tokens on RTX 3080 + 5060 Ti (≈5–7 s/token, startup upload included) |
 | attention scores | fp16 tensor-core path (`mma.m16n8k16`) on sm_86/sm_120 | pending |
 | DSA top-k | device-side top-k; drop the D2H+`partial_sort` round trip | pending |
 | launch overhead | per-visit CUDA graphs (stream capture) | pending |
