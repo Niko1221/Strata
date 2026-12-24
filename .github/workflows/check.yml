@@ -153,6 +153,20 @@ jobs:
         run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
       - name: tools/check
         run: python tools/check --only "${{ matrix.only }}" --keep --scratch "$RUNNER_TEMP/check" --json "$RUNNER_TEMP/check/result.json"
+      - name: Run the four Playwright regressions and reject skips
+        if: startsWith(matrix.only, 'host')
+        working-directory: app/host
+        shell: bash
+        run: |
+          set -euo pipefail
+          chrome=$(command -v google-chrome)
+          export STRATA_TEST_CHROME="$chrome"
+          "$chrome" --version
+          node --test --test-reporter=tap --test-concurrency=1 \
+            tests/{all-chats-delete,chat-bidi,new-chat-reasoning,picture-feedback}-browser.test.mjs \
+            | tee "$RUNNER_TEMP/check/browser.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/check/browser.tap"
+          grep -Fx '# pass 4' "$RUNNER_TEMP/check/browser.tap"
       - name: Logs
         if: ${{ failure() }}
         uses: actions/upload-artifact@v4

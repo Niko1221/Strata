@@ -314,7 +314,7 @@ export function Sidebar({ containerRef }: {
               <span>{sessionTitle(s)}{s.pinned ? ' · ' + tr('Pinned') : ''}</span>
               <span className="xs muted">{tr(relTime(s.updatedAt))}{s.archived ? ' · ' + tr("Archived") : ''}</span>
             </button>
-            <IconBtn name="trash" title={tr("Delete {0}", [sessionTitle(s)])} onClick={() => { closeRecent(); setDeleteId(s.id); }}/>
+            <IconBtn name="trash" title={tr("Delete {0}", [sessionTitle(s)])} onClick={() => setDeleteId(s.id)}/>
           </div>)}
           {!allMatching.length ? <p className="small muted">{tr("No matching chats. Try another search.")}</p> : null}
         </div>}
