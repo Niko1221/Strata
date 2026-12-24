@@ -1113,9 +1113,6 @@ __global__ void __launch_bounds__(256, GRW_PER4 <= 2 ? 3 : 2) gr_write_norm_rs_r
 #pragma unroll
         for (int j = 0; j < HC; ++j) inj_acc[j] = 0.0f;
     }
-    const float cv_s = FUSE_CVEC ? *s_l : 0.0f;
-    const bool cv_steer = FUSE_CVEC && (*cv_on != 0 && cv_s != 0.0f);
-    const float4* cv_v4 = FUSE_CVEC ? reinterpret_cast<const float4*>(v_l) : nullptr;
 
 #pragma unroll 1
     for (int c = 0; c < HC; ++c) {
