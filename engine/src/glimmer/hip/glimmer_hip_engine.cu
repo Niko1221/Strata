@@ -14,6 +14,7 @@
 #include "glimmer_hip_kernels.cuh"
 #include "glimmer_hip_quant.cuh"
 #include "glimmer_hip_wmma.cuh"
+#include "glimmer_rdna2_i8.cuh"
 #include "nc_elastic_hip.hpp"
 
 #include "../glimmer_cpu_ffn.hpp"
@@ -366,6 +367,7 @@ struct DeviceWorkspace {
     bool is_uma = false;
     bool has_wmma = false;
     GlimmerArchClass arch_class = GlimmerArchClass::Unknown;
+    bool rdna2_prefill = false;
     cudaStream_t stream = nullptr;
     CudaEventGuard ev_emb_h2d;
     CudaEventGuard ev_tok_h2d;
@@ -893,6 +895,11 @@ struct GlimmerEngine::Impl {
         return (T <= 16) || (T <= 64 && (is_batched_decode || allow_tc16(w)));
     }
 
+    static bool tiled_i8(const DeviceWorkspace& w, const GpuMatrix& m, int T, bool batched) {
+        return w.rdna2_prefill && !batched && T > 64 &&
+               rdna2::prompt::supported(m.qtype, m.n_in, m.n_out);
+    }
+
     void wait_h_emb() {
         if (!h_emb_busy) return;
         GLIMMER_CUDA_CHECK(cudaEventSynchronize(ws[h_emb_busy_dev].ev_emb_h2d.get()));
@@ -1417,6 +1424,10 @@ struct GlimmerEngine::Impl {
             const bool is_uma_w = (prop.integrated != 0) || hip_compat::gcn_is_rdna35(prop.gcnArchName);
             w.arch_class = classify_hip_arch(prop.gcnArchName, is_uma_w);
             w.is_uma = (prop.integrated != 0);
+            const char* fast = std::getenv("GLIMMER_RDNA2_PREFILL");
+            w.rdna2_prefill = fast && std::strcmp(fast, "1") == 0 && prop.warpSize == 32 &&
+                              std::strncmp(prop.gcnArchName, "gfx1030", 7) == 0 &&
+                              (prop.gcnArchName[7] == 0 || prop.gcnArchName[7] == ':');
 
             GLIMMER_CUDA_CHECK(cudaStreamCreateWithFlags(&w.stream, cudaStreamNonBlocking));
             w.ev_emb_h2d.create(d, cudaEventDisableTiming);
@@ -2202,6 +2213,17 @@ struct GlimmerEngine::Impl {
             return;
         }
 
+        if (tiled_i8(w, mat, T, is_batched_decode)) {
+            if (!w.q8_1_valid) {
+                glimmer_quantize_q8_1(x_f32, w.q8_1, K, T, w.stream);
+                w.q8_1_valid = true;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            }
+            rdna2::prompt::launch(qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream);
+            GLIMMER_CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+
         // 4. Prefill T > 16: 32 MiB (2 x 16 MiB) Double-Buffered Tiled Unpack + GEMM!
         const float nvfp4_s = (qt == 40) ? mat.nvfp4_scale : 1.0f;
 
@@ -2359,7 +2381,8 @@ struct GlimmerEngine::Impl {
              std::atoi(std::getenv("GLIMMER_FUSE_Q8_EPI")) != 0);
         const bool can_fuse_dn = fuse_q8_epi_ffn &&
                                  ((ff_dim & 31) == 0) &&
-                                 will_use_q8_1_proj(w, lw.wffn_down, T, is_batched_decode);
+                                 (will_use_q8_1_proj(w, lw.wffn_down, T, is_batched_decode) ||
+                                  tiled_i8(w, lw.wffn_down, T, is_batched_decode));
         bool reuse_dn = false;
         project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_q8, is_batched_decode);
         project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true, is_batched_decode);
@@ -2617,6 +2640,25 @@ struct GlimmerEngine::Impl {
                                : ((sw_win > 0 && sw_win <= 2048) ? std::min(kv_splits_t16, 8) : kv_splits_t16);
         const dim3 g1(static_cast<unsigned>(cfg.n_kv), static_cast<unsigned>((T + 1) / 2), static_cast<unsigned>(splits));
 
+        // Wave32 can keep the four query fragments per lane in registers. Preserve
+        // the existing K/V staging, causal and sliding-window masks and FP32 softmax.
+        if (w.rdna2_prefill && T > 64 && gqa16_std) {
+            const dim3 grid((T + 3) / 4, 2 * cfg.n_kv);
+            if (lkv == KvMode::Fp16) {
+                kernels::k_gqa_flash_prefill<true><<<grid, 256, 0, w.stream>>>(
+                    w.q, w.cache_k[l], w.cache_v[l], w.attn_out, w.d_pos, T,
+                    cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
+                return;
+            }
+            if (lkv == KvMode::NvFp4) {
+                kernels::k_gqa_flash_prefill_qad<true, true><<<grid, 256, 0, w.stream>>>(
+                    w.q, reinterpret_cast<const uint8_t*>(w.cache_k8[l]),
+                    reinterpret_cast<const uint8_t*>(w.cache_v8[l]), w.attn_out, w.d_pos, T,
+                    cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
+                return;
+            }
+        }
+
         // 2a. RDNA3 / RDNA3.5 / RDNA4 Wave32 FP16 WMMA FlashAttention-2 (Prefill T > 16, 13.6 KiB LDS).
         if (T > 16 && gqa16_std && w.has_wmma &&
             hip_fa::launch_flash_prefill_wmma(
@@ -2757,7 +2799,7 @@ struct GlimmerEngine::Impl {
             case KvMode::Fp16:
             default: {
                 if (T > 16 && gqa16_std) {
-                    kernels::k_gqa_flash_prefill<<<dim3(static_cast<unsigned>((T + 3) / 4), static_cast<unsigned>(2 * cfg.n_kv)), 256, 0, w.stream>>>(
+                    kernels::k_gqa_flash_prefill<><<<dim3(static_cast<unsigned>((T + 3) / 4), static_cast<unsigned>(2 * cfg.n_kv)), 256, 0, w.stream>>>(
                         w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
                         w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale);
                 } else if (do_split) {
