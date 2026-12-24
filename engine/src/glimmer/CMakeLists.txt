@@ -522,3 +522,16 @@ if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
   add_test(NAME glimmer_unit_tests COMMAND glimmer_unit_tests)
   set_tests_properties(glimmer_unit_tests PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+
+if(STRATA_BUILD_TESTS)
+  add_executable(glimmer_spec_tree_cpu_test
+    tests/glimmer_spec_tree_cpu_test.cpp
+  )
+  target_include_directories(glimmer_spec_tree_cpu_test PRIVATE ${_glimmer_includes})
+  target_link_libraries(glimmer_spec_tree_cpu_test PRIVATE Threads::Threads)
+  set_target_properties(glimmer_spec_tree_cpu_test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+  )
+  enable_testing()
+  add_test(NAME glimmer_spec_tree_cpu_test COMMAND glimmer_spec_tree_cpu_test)
+endif()

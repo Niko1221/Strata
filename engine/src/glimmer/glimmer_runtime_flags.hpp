@@ -232,6 +232,26 @@ constexpr DraftDevicePref parse_draft_device_pref(const char* val) noexcept {
     return DraftDevicePref::Auto;
 }
 
+constexpr int parse_draft_tree_nodes(const char* val) noexcept {
+    if (val == nullptr || val[0] == '\0') {
+        return 0;
+    }
+    const std::string_view sv(val);
+    if (sv == "0" || detail::eq_ascii_icase(sv, "false") ||
+        detail::eq_ascii_icase(sv, "off") || detail::eq_ascii_icase(sv, "no")) {
+        return 0;
+    }
+    if (sv == "1" || detail::eq_ascii_icase(sv, "true") ||
+        detail::eq_ascii_icase(sv, "on") || detail::eq_ascii_icase(sv, "yes")) {
+        return 16;
+    }
+    int parsed = 0;
+    if (parse_env_int_strict(val, 2, 32, parsed)) {
+        return (parsed > 16) ? 16 : parsed;
+    }
+    return 0;
+}
+
 // Typed snapshot of all Muse-Glimmer runtime environment flags across v0.2.38,
 // the opt-in CUDA/ViT perf flags, and the Volta sm_70 packing flags.
 struct GlimmerRuntimeFlags {
@@ -267,6 +287,7 @@ struct GlimmerRuntimeFlags {
     int sm61_dp4a_override = -1;              // GLIMMER_SM61_DP4A (-1=auto, 0=off, 1=on)
     int prefill_chunk = 0;                    // GLIMMER_PREFILL_CHUNK (0=auto, else 64..8192)
     bool suffix = true;                       // GLIMMER_SUFFIX
+    int draft_tree = 0;                       // GLIMMER_DRAFT_TREE (0=off, 1/true=16, or 2..16 nodes)
     bool bf16_prefill = false;                // GLIMMER_BF16_PREFILL
     bool prefill_mxfp8 = false;               // GLIMMER_PREFILL_MXFP8
     int prefill_mxfp8_override = -1;          // GLIMMER_PREFILL_MXFP8 (-1=auto, 0=off, 1=on)
@@ -362,6 +383,11 @@ struct GlimmerRuntimeFlags {
         if (tiles70_warps != 4 && tiles70_warps != 8 && tiles70_warps != 16) {
             tiles70_warps = kDefaultTiles70Warps;
         }
+        if (draft_tree == 1) {
+            draft_tree = 16;
+        } else if (draft_tree < 0 || draft_tree > 16) {
+            draft_tree = 0;
+        }
     }
 
     template <typename Lookup>
@@ -399,6 +425,7 @@ struct GlimmerRuntimeFlags {
         f.prefill_chunk = parse_env_int_clamped(lookup("GLIMMER_PREFILL_CHUNK"),
                                                 kMinPrefillChunk, kMaxPrefillChunk, 0);
         f.suffix = parse_env_bool(lookup("GLIMMER_SUFFIX"), true);
+        f.draft_tree = parse_draft_tree_nodes(lookup("GLIMMER_DRAFT_TREE"));
         f.bf16_prefill = (lookup("GLIMMER_BF16_PREFILL") != nullptr);
         f.prefill_mxfp8_override = parse_env_tristate(lookup("GLIMMER_PREFILL_MXFP8"));
         f.prefill_mxfp8 = (f.prefill_mxfp8_override == 1);

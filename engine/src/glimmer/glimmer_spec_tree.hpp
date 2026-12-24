@@ -1,0 +1,642 @@
+#pragma once
+// engine/src/glimmer/glimmer_spec_tree.hpp
+// Cleanroom MIT lossless tree speculative decoding data structures, best-first
+// DFlash-2 + SuffixDrafter tree builder, and greedy / stochastic rejection /
+// exponential-race verifiers for Muse-Glimmer 1.5 (`strata-glimmer`).
+//
+// Host-only C++17/C++20 header: zero CUDA/HIP/SYCL/Metal runtime dependencies.
+//
+// Lossless stochastic tree rejection sampling design (one stochastic draw child
+// per node from q(.|u) accepted with min(1, p_target / q_draft), normalized
+// residual max(0, p_target - q_draft) with deterministic fallback / suffix echo
+// siblings) follows the MIT-licensed algorithm in oscarsantanaarias/Sneo
+// (src/drafttree.h), implemented cleanroom for Strata's DFlash-2 bilinear
+// selector and SuffixDrafter.
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <random>
+#include <utility>
+#include <vector>
+
+namespace strata::glimmer {
+
+inline constexpr int kMaxSpecTreeNodes = 32;
+inline constexpr int kDefaultSpecTreeNodes = 16;
+inline constexpr int kSpecTreeTopK = 16;
+inline constexpr int kSpecTreeMaxDepth = 15; // DFlash-2 predicts 15 successor positions
+
+struct SpecTreeCand {
+    float score = -std::numeric_limits<float>::infinity();
+    int32_t id = -1;
+};
+
+// Topological verify tree (up to 32 nodes; CUDA Split-K uses 2..16 nodes).
+// Invariants:
+//   - 1 <= n_nodes <= kMaxSpecTreeNodes
+//   - parent[0] == -1, depth[0] == 0, tree_mask[0] == 1u
+//   - For all 1 <= i < n_nodes:
+//       0 <= parent[i] < i
+//       depth[i] == depth[parent[i]] + 1
+//       tree_mask[i] == (tree_mask[parent[i]] | (1u << i))
+//   - Siblings sharing a parent have distinct token_id values.
+//   - If drawn_slot[u] >= 0: parent[drawn_slot[u]] == u and q_probs[u][0..q_cnt[u]-1]
+//     sums to 1.0 over distinct token IDs including token_id[drawn_slot[u]].
+struct SpecTree {
+    int n_nodes = 0;
+    std::array<int32_t, kMaxSpecTreeNodes> token_id{};
+    std::array<int32_t, kMaxSpecTreeNodes> parent{};
+    std::array<int32_t, kMaxSpecTreeNodes> depth{};
+    std::array<uint32_t, kMaxSpecTreeNodes> tree_mask{};
+    std::array<int32_t, kMaxSpecTreeNodes> drawn_slot{};
+    std::array<uint8_t, kMaxSpecTreeNodes> q_cnt{};
+    std::array<std::array<int32_t, kSpecTreeTopK>, kMaxSpecTreeNodes> q_ids{};
+    std::array<std::array<float, kSpecTreeTopK>, kMaxSpecTreeNodes> q_probs{};
+    std::array<uint8_t, kMaxSpecTreeNodes> from_suffix{};
+
+    void clear() noexcept {
+        n_nodes = 0;
+        token_id.fill(0);
+        parent.fill(-1);
+        depth.fill(0);
+        tree_mask.fill(0u);
+        drawn_slot.fill(-1);
+        q_cnt.fill(0u);
+        from_suffix.fill(0u);
+        for (int i = 0; i < kMaxSpecTreeNodes; ++i) {
+            q_ids[static_cast<size_t>(i)].fill(-1);
+            q_probs[static_cast<size_t>(i)].fill(0.0f);
+        }
+    }
+
+    int add_root(int32_t anchor_tok) noexcept {
+        clear();
+        n_nodes = 1;
+        token_id[0] = anchor_tok;
+        parent[0] = -1;
+        depth[0] = 0;
+        tree_mask[0] = 1u;
+        return 0;
+    }
+
+    int add_child(int parent_idx, int32_t tok, bool suffix_node = false) noexcept {
+        if (n_nodes <= 0 || n_nodes >= kMaxSpecTreeNodes) return -1;
+        if (parent_idx < 0 || parent_idx >= n_nodes) return -1;
+        const int existing = find_child(parent_idx, tok);
+        if (existing >= 0) return existing;
+        const int idx = n_nodes++;
+        token_id[static_cast<size_t>(idx)] = tok;
+        parent[static_cast<size_t>(idx)] = parent_idx;
+        depth[static_cast<size_t>(idx)] = depth[static_cast<size_t>(parent_idx)] + 1;
+        tree_mask[static_cast<size_t>(idx)] =
+            tree_mask[static_cast<size_t>(parent_idx)] | (1u << static_cast<unsigned>(idx));
+        drawn_slot[static_cast<size_t>(idx)] = -1;
+        q_cnt[static_cast<size_t>(idx)] = 0u;
+        from_suffix[static_cast<size_t>(idx)] = suffix_node ? 1u : 0u;
+        return idx;
+    }
+
+    int find_child(int parent_idx, int32_t tok) const noexcept {
+        if (parent_idx < 0 || parent_idx >= n_nodes) return -1;
+        for (int i = parent_idx + 1; i < n_nodes; ++i) {
+            if (parent[static_cast<size_t>(i)] == parent_idx &&
+                token_id[static_cast<size_t>(i)] == tok) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    bool validate() const noexcept {
+        if (n_nodes < 1 || n_nodes > kMaxSpecTreeNodes) return false;
+        if (parent[0] != -1 || depth[0] != 0 || tree_mask[0] != 1u) return false;
+        for (int i = 1; i < n_nodes; ++i) {
+            const int p = parent[static_cast<size_t>(i)];
+            if (p < 0 || p >= i) return false;
+            if (depth[static_cast<size_t>(i)] != depth[static_cast<size_t>(p)] + 1) return false;
+            const uint32_t expected_mask =
+                tree_mask[static_cast<size_t>(p)] | (1u << static_cast<unsigned>(i));
+            if (tree_mask[static_cast<size_t>(i)] != expected_mask) return false;
+            for (int j = p + 1; j < i; ++j) {
+                if (parent[static_cast<size_t>(j)] == p &&
+                    token_id[static_cast<size_t>(j)] == token_id[static_cast<size_t>(i)]) {
+                    return false;
+                }
+            }
+        }
+        for (int u = 0; u < n_nodes; ++u) {
+            const int ds = drawn_slot[static_cast<size_t>(u)];
+            if (ds >= 0) {
+                if (ds <= u || ds >= n_nodes) return false;
+                if (parent[static_cast<size_t>(ds)] != u) return false;
+                const int qc = static_cast<int>(q_cnt[static_cast<size_t>(u)]);
+                if (qc < 1 || qc > kSpecTreeTopK) return false;
+                double sum = 0.0;
+                bool found_drawn = false;
+                const int32_t dtok = token_id[static_cast<size_t>(ds)];
+                for (int k = 0; k < qc; ++k) {
+                    const float p = q_probs[static_cast<size_t>(u)][static_cast<size_t>(k)];
+                    if (!std::isfinite(p) || p < 0.0f) return false;
+                    sum += static_cast<double>(p);
+                    if (q_ids[static_cast<size_t>(u)][static_cast<size_t>(k)] == dtok && p > 0.0f) {
+                        found_drawn = true;
+                    }
+                }
+                if (!found_drawn || std::fabs(sum - 1.0) > 1e-3) return false;
+            }
+        }
+        return true;
+    }
+
+    float lookup_q(int u, int32_t tok) const noexcept {
+        if (u < 0 || u >= n_nodes) return 0.0f;
+        const int qc = static_cast<int>(q_cnt[static_cast<size_t>(u)]);
+        for (int k = 0; k < qc; ++k) {
+            if (q_ids[static_cast<size_t>(u)][static_cast<size_t>(k)] == tok) {
+                return q_probs[static_cast<size_t>(u)][static_cast<size_t>(k)];
+            }
+        }
+        return 0.0f;
+    }
+};
+
+struct SpecTreeVerifyResult {
+    std::vector<int32_t> accepted_tokens; // committed tokens emitted this round (accepted drafts + bonus)
+    std::vector<int32_t> winning_slots;   // exact tree slot path [0, s1, ..., s_{K-1}]
+    int accepted_drafts = 0;              // K - 1
+    int32_t bonus_token = 0;              // final emitted token (next round's anchor)
+    bool is_linear = true;                // true iff winning_slots[i] == i for all i < K
+    bool suffix_hit = false;              // true iff any accepted slot came from a suffix graft
+};
+
+// Host-side Philox4x32-10 matching GPU philox4x32_10 in glimmer_kernels.cuh bit-for-bit.
+inline std::array<uint32_t, 4> host_philox4x32_10(uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3,
+                                                  uint64_t seed) noexcept {
+    uint32_t k0 = static_cast<uint32_t>(seed);
+    uint32_t k1 = static_cast<uint32_t>(seed >> 32);
+    for (int r = 0; r < 10; ++r) {
+        const uint64_t p0 = static_cast<uint64_t>(0xD2511F53u) * static_cast<uint64_t>(c0);
+        const uint64_t p1 = static_cast<uint64_t>(0xCD9E8D57u) * static_cast<uint64_t>(c2);
+        const uint32_t hi0 = static_cast<uint32_t>(p0 >> 32);
+        const uint32_t lo0 = static_cast<uint32_t>(p0);
+        const uint32_t hi1 = static_cast<uint32_t>(p1 >> 32);
+        const uint32_t lo1 = static_cast<uint32_t>(p1);
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+    return {c0, c1, c2, c3};
+}
+
+inline double host_u01_from_u32(uint32_t x) noexcept {
+    return (static_cast<double>(x) + 0.5) * (1.0 / 4294967296.0);
+}
+
+struct SpecTreeBuildOptions {
+    int max_nodes = kDefaultSpecTreeNodes; // 2..32
+    int max_depth = kSpecTreeMaxDepth;     // 1..15
+    bool stochastic = false;               // true for lossless stochastic Leviathan (temp > 0, non-ZE)
+    float draft_temp = 1.0f;               // softmax temperature for draft probabilities
+    int max_suffix_graft = 4;              // max suffix echo nodes grafted into tree
+    uint64_t rng_seed = 0;
+    uint32_t step_idx = 0;
+};
+
+// Build a best-first verify tree from DFlash-2 predecessor-conditioned scores + optional SuffixDrafter echo graft.
+// `score_node_fn(int step_r, int32_t pred_tok, SpecTreeCand out_cands[16]) -> int` writes up to 16 valid
+// (score, token_id) candidates for step `step_r` conditioned on `pred_tok` and returns the count.
+template <typename ScoreNodeFn>
+inline SpecTree build_dflash_spec_tree(
+    int32_t anchor_tok,
+    ScoreNodeFn&& score_node_fn,
+    const SpecTreeBuildOptions& opt,
+    const int32_t* suffix_toks = nullptr,
+    int suffix_len = 0) {
+    SpecTree tree;
+    tree.add_root(anchor_tok);
+
+    const int max_nodes = std::clamp(opt.max_nodes, 1, kMaxSpecTreeNodes);
+    if (max_nodes <= 1) return tree;
+    const int max_depth = std::clamp(opt.max_depth, 1, kSpecTreeMaxDepth);
+    const float inv_t = (opt.draft_temp > 1e-4f) ? (1.0f / opt.draft_temp) : 1.0f;
+
+    // Reserve optional suffix graft slots (only when suffix_len > 0 and max_nodes >= 4).
+    const int suf_cap = (suffix_toks && suffix_len > 0 && max_nodes >= 4)
+                            ? std::min({suffix_len, opt.max_suffix_graft, max_nodes / 2})
+                            : 0;
+    const int dflash_budget = std::max(2, max_nodes - suf_cap);
+
+    struct NodeFrontier {
+        int count = 0;
+        std::array<int32_t, kSpecTreeTopK> ids{};
+        std::array<float, kSpecTreeTopK> probs{};   // softmax draft probability
+        std::array<float, kSpecTreeTopK> q_draw{};  // pruned draw probability (stochastic mode)
+        std::array<uint8_t, kSpecTreeTopK> used{};
+        bool draws = false;
+        int drawn_idx = -1;
+        float reach = 0.0f;
+        int next_cand = -1; // -1 = stochastic draw pending, >=0 = deterministic candidate index
+        float worth = 0.0f;
+    };
+
+    std::array<NodeFrontier, kMaxSpecTreeNodes> frontiers{};
+
+    auto update_offer = [](NodeFrontier& f) noexcept {
+        f.next_cand = -1;
+        f.worth = 0.0f;
+        if (f.count <= 0) return;
+        if (f.draws && f.drawn_idx < 0) {
+            // Expected gain of drawing once from q_draw: approximated by sum(q * p) * reach.
+            float exp_hit = 0.0f;
+            for (int k = 0; k < f.count; ++k) {
+                exp_hit += f.q_draw[static_cast<size_t>(k)] * f.probs[static_cast<size_t>(k)];
+            }
+            // Floor by max_prob so stochastic draw is always competitive at root/shallow depth.
+            float max_p = 0.0f;
+            for (int k = 0; k < f.count; ++k) {
+                if (f.probs[static_cast<size_t>(k)] > max_p) max_p = f.probs[static_cast<size_t>(k)];
+            }
+            f.worth = f.reach * std::max(exp_hit, max_p);
+            return;
+        }
+        // Remaining mass weight after an optional stochastic draw.
+        const float rem_scale = (f.drawn_idx >= 0)
+                                    ? std::max(0.05f, 1.0f - f.probs[static_cast<size_t>(f.drawn_idx)])
+                                    : 1.0f;
+        for (int k = 0; k < f.count; ++k) {
+            if (f.used[static_cast<size_t>(k)]) continue;
+            const float w = f.reach * rem_scale * f.probs[static_cast<size_t>(k)];
+            if (w > f.worth ||
+                (w == f.worth && w > 0.0f && f.next_cand >= 0 &&
+                 f.ids[static_cast<size_t>(k)] < f.ids[static_cast<size_t>(f.next_cand)])) {
+                f.worth = w;
+                f.next_cand = k;
+            }
+        }
+    };
+
+    auto expand_node = [&](int u, float reach) {
+        NodeFrontier& f = frontiers[static_cast<size_t>(u)];
+        f = NodeFrontier{};
+        f.reach = reach;
+        const int d = tree.depth[static_cast<size_t>(u)];
+        if (d >= max_depth) return;
+
+        SpecTreeCand raw[kSpecTreeTopK];
+        int cnt = score_node_fn(d, tree.token_id[static_cast<size_t>(u)], raw);
+        cnt = std::clamp(cnt, 0, kSpecTreeTopK);
+        if (cnt <= 0) return;
+
+        // Deduplicate token IDs keeping the highest score per token.
+        int uniq = 0;
+        for (int i = 0; i < cnt; ++i) {
+            if (raw[i].id < 0 || !std::isfinite(raw[i].score)) continue;
+            int dup = -1;
+            for (int j = 0; j < uniq; ++j) {
+                if (f.ids[static_cast<size_t>(j)] == raw[i].id) {
+                    dup = j;
+                    break;
+                }
+            }
+            if (dup >= 0) {
+                if (raw[i].score > f.probs[static_cast<size_t>(dup)]) {
+                    f.probs[static_cast<size_t>(dup)] = raw[i].score;
+                }
+            } else {
+                f.ids[static_cast<size_t>(uniq)] = raw[i].id;
+                f.probs[static_cast<size_t>(uniq)] = raw[i].score;
+                ++uniq;
+            }
+        }
+        if (uniq <= 0) return;
+
+        float mx = f.probs[0];
+        for (int i = 1; i < uniq; ++i) mx = std::max(mx, f.probs[static_cast<size_t>(i)]);
+        double sum_p = 0.0;
+        for (int i = 0; i < uniq; ++i) {
+            const float w = std::exp((f.probs[static_cast<size_t>(i)] - mx) * inv_t);
+            f.probs[static_cast<size_t>(i)] = w;
+            sum_p += static_cast<double>(w);
+        }
+        if (sum_p <= 0.0) return;
+        const double inv_sum = 1.0 / sum_p;
+        float max_p = 0.0f;
+        for (int i = 0; i < uniq; ++i) {
+            f.probs[static_cast<size_t>(i)] = static_cast<float>(static_cast<double>(f.probs[static_cast<size_t>(i)]) * inv_sum);
+            if (f.probs[static_cast<size_t>(i)] > max_p) max_p = f.probs[static_cast<size_t>(i)];
+        }
+        f.count = uniq;
+
+        if (opt.stochastic && uniq >= 2) {
+            // Prune negligible tail (< max_p / 50) before stochastic draw.
+            const float floor_p = max_p * 0.02f;
+            double qsum = 0.0;
+            int q_alive = 0;
+            for (int i = 0; i < uniq; ++i) {
+                if (f.probs[static_cast<size_t>(i)] >= floor_p) {
+                    f.q_draw[static_cast<size_t>(i)] = f.probs[static_cast<size_t>(i)];
+                    qsum += static_cast<double>(f.q_draw[static_cast<size_t>(i)]);
+                    ++q_alive;
+                } else {
+                    f.q_draw[static_cast<size_t>(i)] = 0.0f;
+                }
+            }
+            if (q_alive >= 2 && qsum > 0.0) {
+                const double inv_q = 1.0 / qsum;
+                for (int i = 0; i < uniq; ++i) {
+                    f.q_draw[static_cast<size_t>(i)] =
+                        static_cast<float>(static_cast<double>(f.q_draw[static_cast<size_t>(i)]) * inv_q);
+                }
+                f.draws = true;
+            }
+        }
+        update_offer(f);
+    };
+
+    expand_node(0, 1.0f);
+
+    // Best-first expansion up to dflash_budget nodes.
+    // Crucially, in stochastic mode the expanding node `best_u` is chosen BEFORE rolling the RNG.
+    while (tree.n_nodes < dflash_budget) {
+        int best_u = -1;
+        float best_w = 0.0f;
+        for (int u = 0; u < tree.n_nodes; ++u) {
+            const float w = frontiers[static_cast<size_t>(u)].worth;
+            if (w > best_w) {
+                best_w = w;
+                best_u = u;
+            }
+        }
+        if (best_u < 0 || best_w <= 0.0f) break;
+
+        NodeFrontier& f = frontiers[static_cast<size_t>(best_u)];
+        int pick = f.next_cand;
+        bool is_stochastic_draw = false;
+        if (pick < 0 && f.draws && f.drawn_idx < 0) {
+            const auto r4 = host_philox4x32_10(
+                static_cast<uint32_t>(best_u), opt.step_idx, 0x54524545u, 0u, opt.rng_seed);
+            double u01 = host_u01_from_u32(r4[0]);
+            int chosen = -1;
+            for (int k = 0; k < f.count; ++k) {
+                const float qk = f.q_draw[static_cast<size_t>(k)];
+                if (qk <= 0.0f) continue;
+                chosen = k;
+                u01 -= static_cast<double>(qk);
+                if (u01 <= 0.0) break;
+            }
+            if (chosen < 0) chosen = 0;
+            pick = chosen;
+            f.drawn_idx = chosen;
+            is_stochastic_draw = true;
+        }
+        if (pick < 0 || pick >= f.count) {
+            f.worth = 0.0f;
+            continue;
+        }
+
+        f.used[static_cast<size_t>(pick)] = 1u;
+        const int32_t tok = f.ids[static_cast<size_t>(pick)];
+        const float child_reach = f.reach * f.probs[static_cast<size_t>(pick)];
+        const int child_slot = tree.add_child(best_u, tok, /*suffix_node=*/false);
+        if (child_slot < 0) break;
+
+        if (is_stochastic_draw) {
+            tree.drawn_slot[static_cast<size_t>(best_u)] = child_slot;
+            uint8_t qc = 0u;
+            for (int k = 0; k < f.count; ++k) {
+                if (f.q_draw[static_cast<size_t>(k)] > 0.0f) {
+                    tree.q_ids[static_cast<size_t>(best_u)][qc] = f.ids[static_cast<size_t>(k)];
+                    tree.q_probs[static_cast<size_t>(best_u)][qc] = f.q_draw[static_cast<size_t>(k)];
+                    ++qc;
+                }
+            }
+            tree.q_cnt[static_cast<size_t>(best_u)] = qc;
+        }
+
+        update_offer(f);
+        expand_node(child_slot, child_reach);
+    }
+
+    // Graft optional SuffixDrafter prompt-echo chain (deduplicating any shared prefix already in tree).
+    if (suf_cap > 0) {
+        int cur = 0;
+        int grafted = 0;
+        for (int i = 0; i < suffix_len && grafted < suf_cap && tree.n_nodes < max_nodes; ++i) {
+            if (tree.depth[static_cast<size_t>(cur)] >= max_depth) break;
+            const int32_t tok = suffix_toks[i];
+            const int existing = tree.find_child(cur, tok);
+            if (existing >= 0) {
+                cur = existing;
+                continue;
+            }
+            const int next = tree.add_child(cur, tok, /*suffix_node=*/true);
+            if (next < 0) break;
+            cur = next;
+            ++grafted;
+        }
+    }
+
+    // If suffix deduplication left unused slots before max_nodes, continue best-first DFlash expansion.
+    while (tree.n_nodes < max_nodes) {
+        int best_u = -1;
+        float best_w = 0.0f;
+        for (int u = 0; u < tree.n_nodes; ++u) {
+            const float w = frontiers[static_cast<size_t>(u)].worth;
+            if (w > best_w) {
+                best_w = w;
+                best_u = u;
+            }
+        }
+        if (best_u < 0 || best_w <= 0.0f) break;
+        NodeFrontier& f = frontiers[static_cast<size_t>(best_u)];
+        int pick = f.next_cand;
+        bool is_stochastic_draw = false;
+        if (pick < 0 && f.draws && f.drawn_idx < 0) {
+            const auto r4 = host_philox4x32_10(
+                static_cast<uint32_t>(best_u), opt.step_idx, 0x54524545u, 0u, opt.rng_seed);
+            double u01 = host_u01_from_u32(r4[0]);
+            int chosen = -1;
+            for (int k = 0; k < f.count; ++k) {
+                const float qk = f.q_draw[static_cast<size_t>(k)];
+                if (qk <= 0.0f) continue;
+                chosen = k;
+                u01 -= static_cast<double>(qk);
+                if (u01 <= 0.0) break;
+            }
+            if (chosen < 0) chosen = 0;
+            pick = chosen;
+            f.drawn_idx = chosen;
+            is_stochastic_draw = true;
+        }
+        if (pick < 0 || pick >= f.count) {
+            f.worth = 0.0f;
+            continue;
+        }
+        f.used[static_cast<size_t>(pick)] = 1u;
+        const int32_t tok = f.ids[static_cast<size_t>(pick)];
+        const int existing = tree.find_child(best_u, tok);
+        if (existing >= 0) {
+            if (is_stochastic_draw && tree.drawn_slot[static_cast<size_t>(best_u)] < 0) {
+                tree.drawn_slot[static_cast<size_t>(best_u)] = existing;
+                uint8_t qc = 0u;
+                for (int k = 0; k < f.count; ++k) {
+                    if (f.q_draw[static_cast<size_t>(k)] > 0.0f) {
+                        tree.q_ids[static_cast<size_t>(best_u)][qc] = f.ids[static_cast<size_t>(k)];
+                        tree.q_probs[static_cast<size_t>(best_u)][qc] = f.q_draw[static_cast<size_t>(k)];
+                        ++qc;
+                    }
+                }
+                tree.q_cnt[static_cast<size_t>(best_u)] = qc;
+            }
+            update_offer(f);
+            continue;
+        }
+        const float child_reach = f.reach * f.probs[static_cast<size_t>(pick)];
+        const int child_slot = tree.add_child(best_u, tok, /*suffix_node=*/false);
+        if (child_slot < 0) break;
+        if (is_stochastic_draw) {
+            tree.drawn_slot[static_cast<size_t>(best_u)] = child_slot;
+            uint8_t qc = 0u;
+            for (int k = 0; k < f.count; ++k) {
+                if (f.q_draw[static_cast<size_t>(k)] > 0.0f) {
+                    tree.q_ids[static_cast<size_t>(best_u)][qc] = f.ids[static_cast<size_t>(k)];
+                    tree.q_probs[static_cast<size_t>(best_u)][qc] = f.q_draw[static_cast<size_t>(k)];
+                    ++qc;
+                }
+            }
+            tree.q_cnt[static_cast<size_t>(best_u)] = qc;
+        }
+        update_offer(f);
+        expand_node(child_slot, child_reach);
+    }
+
+    return tree;
+}
+
+// Walk a verify tree given one lossless target-chosen token `chosen_ids[u]` per node `u in [0..n_nodes-1]`.
+// Works identically for:
+//   - Greedy (chosen_ids[u] = argmax(target_logits[u])) -> 100% bit-identical to T=1 greedy
+//   - Lossless stochastic Leviathan (chosen_ids[u] from k_verify_tree_leviathan) -> exact target distribution
+//   - Lossless ZE exponential race (chosen_ids[u] from k_verify_exp_race keyed by pos0 + depth[u]) -> bit-identical to T=1 ZE
+inline SpecTreeVerifyResult walk_spec_tree(const SpecTree& tree, const int32_t* chosen_ids) {
+    SpecTreeVerifyResult out;
+    if (tree.n_nodes <= 0 || !chosen_ids) return out;
+    out.winning_slots.reserve(static_cast<size_t>(tree.n_nodes));
+    out.accepted_tokens.reserve(static_cast<size_t>(tree.n_nodes));
+
+    int u = 0;
+    out.winning_slots.push_back(0);
+    while (true) {
+        const int32_t y = chosen_ids[u];
+        out.accepted_tokens.push_back(y);
+        out.bonus_token = y;
+        const int v = tree.find_child(u, y);
+        if (v < 0) break;
+        if (v != static_cast<int>(out.winning_slots.size())) out.is_linear = false;
+        if (tree.from_suffix[static_cast<size_t>(v)] != 0u) out.suffix_hit = true;
+        out.winning_slots.push_back(v);
+        u = v;
+    }
+    out.accepted_drafts = static_cast<int>(out.winning_slots.size()) - 1;
+    return out;
+}
+
+// Host-side single-node lossless Leviathan rejection sample over a filtered probability distribution
+// `target_dist` (pairs of {token_id, p} summing to 1.0).
+// Mathematically guarantees Pr(return == x) == p(x) for every token x.
+inline int32_t sample_tree_node_leviathan(
+    const SpecTree& tree,
+    int u,
+    const std::vector<std::pair<int32_t, double>>& target_dist,
+    std::mt19937_64& rng) {
+    if (target_dist.empty()) return 0;
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    const int ds = (u >= 0 && u < tree.n_nodes) ? tree.drawn_slot[static_cast<size_t>(u)] : -1;
+
+    if (ds >= 0) {
+        const int32_t dtok = tree.token_id[static_cast<size_t>(ds)];
+        const double q_d = static_cast<double>(tree.lookup_q(u, dtok));
+        double p_d = 0.0;
+        for (const auto& kv : target_dist) {
+            if (kv.first == dtok) {
+                p_d = kv.second;
+                break;
+            }
+        }
+        if (q_d > 0.0 && p_d > 0.0 && u01(rng) * q_d < p_d) {
+            return dtok;
+        }
+        // Rejected: sample from exact normalized residual max(0, p(x) - q(x)).
+        double z_res = 0.0;
+        for (const auto& kv : target_dist) {
+            const double qx = static_cast<double>(tree.lookup_q(u, kv.first));
+            if (kv.second > qx) z_res += (kv.second - qx);
+        }
+        if (z_res > 1e-12) {
+            const double target = u01(rng) * z_res;
+            double acc = 0.0;
+            int32_t last = target_dist.front().first;
+            for (const auto& kv : target_dist) {
+                const double w = kv.second - static_cast<double>(tree.lookup_q(u, kv.first));
+                if (w > 0.0) {
+                    last = kv.first;
+                    acc += w;
+                    if (acc > target) return last;
+                }
+            }
+            return last;
+        }
+    }
+
+    // No stochastic draw at node u (or residual mass zero): sample directly from p.
+    double z_p = 0.0;
+    for (const auto& kv : target_dist) {
+        if (kv.second > 0.0) z_p += kv.second;
+    }
+    const double target = u01(rng) * z_p;
+    double acc = 0.0;
+    int32_t last = target_dist.front().first;
+    for (const auto& kv : target_dist) {
+        if (kv.second > 0.0) {
+            last = kv.first;
+            acc += kv.second;
+            if (acc > target) return last;
+        }
+    }
+    return last;
+}
+
+// Compute the exact compact ring slot matching GPU sw_slot_fast(pos, kv_cap, mask).
+inline int spec_tree_ring_slot(int pos, int kv_cap) noexcept {
+    if (kv_cap <= 0) return pos;
+    if ((kv_cap & (kv_cap - 1)) == 0) return pos & (kv_cap - 1);
+    const int r = pos % kv_cap;
+    return (r < 0) ? (r + kv_cap) : r;
+}
+
+// Pure-CPU reference in-place winning-path KV compaction (for unit-testing linear,
+// non-linear, and SWA ring wrap-around invariance against GPU k_compact_tree_kv).
+template <typename RowT>
+inline void compact_tree_kv_rows_inplace(
+    RowT* kv_rows,
+    int pos0,
+    int kv_cap,
+    const int32_t* win_slots,
+    int keep_n) noexcept {
+    if (!kv_rows || !win_slots || keep_n <= 1) return;
+    for (int i = 0; i < keep_n; ++i) {
+        const int src_rel = win_slots[i];
+        if (src_rel == i) continue;
+        const int src = spec_tree_ring_slot(pos0 + src_rel, kv_cap);
+        const int dst = spec_tree_ring_slot(pos0 + i, kv_cap);
+        kv_rows[dst] = kv_rows[src];
+    }
+}
+
+} // namespace strata::glimmer
