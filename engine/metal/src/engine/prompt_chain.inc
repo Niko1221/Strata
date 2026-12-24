@@ -900,13 +900,17 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
 
 bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
                     const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err) {
-    static const int C = [&] {
+    static const int C_cfg = [&] {
         const char* e = std::getenv("STRATA_METAL_PROMPT_CHUNK");
         if (e) return std::max(64, std::min(8192, std::atoi(e)));
         uint64_t phys = 0; size_t plen = sizeof(phys);
         sysctlbyname("hw.memsize", &phys, &plen, nullptr, 0);
         return (kqp_metal_on_ && m5_layout() && phys >= (64ull << 30)) ? 1024 : 2048;
     }();
+    static const bool chunk_env = std::getenv("STRATA_METAL_PROMPT_CHUNK") != nullptr;
+    static const bool below_96 = [] { uint64_t phys = 0; size_t plen = sizeof(phys); sysctlbyname("hw.memsize", &phys, &plen, nullptr, 0); return phys < (96ull << 30); }();
+    // a streaming native pack (prompt_run_rows) below 96 GB: the stream's chunk (prompt_gemm_init), unless STRATA_METAL_PROMPT_CHUNK sets one
+    const int C = stream_ && below_96 && !chunk_env ? 1024 : C_cfg;
     if (!pc_setup((int) std::min<int64_t>(C, std::max<int64_t>(n, 64)))) { err = "metal prompt: setup failed"; return false; }
     const double t0 = now_ms();
     pb_.gpu_ms = pb_.host_ms = pb_.mtp_ms = pb_.hidden_ms = pb_.emb_ms = pb_.ple_ms = 0;
