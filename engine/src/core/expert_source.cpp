@@ -3,6 +3,7 @@
 #include "strata/core/reference_placement.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/tail_skip_default.hpp"
+#include "strata/core/cgroup_mount.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/foresight_swap.hpp"
 #include "strata/core/kqp_switches.hpp"
@@ -525,18 +526,22 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
         // That line is no v2 limit then; the v1 branch below reads the memory controller.  (Before, this returned false
         // and --resident-budget-gib was ignored: "cannot determine available memory".)
         if (!std::filesystem::exists(root / "cgroup.controllers")) continue;
-        auto path = (root / line.substr(4)).lexically_normal();
-        if (path.string().rfind(root.string(), 0) != 0) { m.why = "the process's cgroup path leaves the cgroup mount"; return false; }
-        // #5196: a process whose "0::" path is not in this mount (a container without a cgroup namespace of its own: its
-        // /proc/self/cgroup names the host's path, while /sys/fs/cgroup is its own group) - the mount's root is that group.
-        // On a real v2 host the root has no memory.max and imposes nothing, so MemAvailable alone applies then.
-        if (!std::filesystem::is_directory(path)) path = root;
+        // #5196: resolve paths that leave /sys/fs/cgroup (e.g. Colab's 0::/../../jupyter-children) via mountinfo;
+        // otherwise a path not present in this mount falls back to the mount's own root directory.
+        strata::core::CgroupV2Resolved resolved;
+        const std::filesystem::path mountinfo = std::filesystem::path(self_cgroup).parent_path() / "mountinfo";
+        if (!strata::core::resolve_cgroup_v2_mount(root, line.substr(3), mountinfo, resolved)) {
+            m.why = "the process's cgroup path leaves the cgroup mount";
+            return false;
+        }
+        const std::filesystem::path walk_root = resolved.walk_root;
+        auto path = resolved.path;
         v2 = true;
-        while (path.string().rfind(root.string(), 0) == 0) {
+        while (strata::core::is_within_cgroup_root(path, walk_root)) {
             // A group without a memory.max has no memory controller (it is not in its parent's subtree_control) and no limit
             // of its own; its parents are read.  (Before: "cannot determine available memory" on such a host, with free RAM.)
             if (!std::filesystem::exists(path / "memory.max")) {
-                if (path == root) break;
+                if (path == walk_root || path.parent_path() == path) break;
                 path = path.parent_path();
                 continue;
             }
@@ -565,7 +570,7 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
                     m.cgroup_limit = std::min(m.cgroup_limit, cap);
                 } catch (...) { m.why = "a cgroup's memory.max is not a number"; return false; }
             }
-            if (path == root) break;
+            if (path == walk_root || path.parent_path() == path) break;
             path = path.parent_path();
         }
     }
