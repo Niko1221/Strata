@@ -20,6 +20,10 @@ import {
   GLIMMER_KUJIRACHAN_UNSLOTH_REVISION,
   GLIMMER_KUJIRACHAN_UNSLOTH_BUILDS,
   GLIMMER_KUJIRACHAN_UNSLOTH_FILES,
+  GLIMMER_UEP1UP_REPO,
+  GLIMMER_UEP1UP_REVISION,
+  GLIMMER_UEP1UP_BUILDS,
+  GLIMMER_UEP1UP_FILES,
   GLIMMER_MODELS,
   GLIMMER_DFLASH_FILE,
   GLIMMER_VISION_FILE,
@@ -197,6 +201,39 @@ test('Kujirachan CHiPS-Abliterated Glimmer GSQ-RCO and Unsloth repos mirror Pyth
     );
   }
   for (const b of [...GLIMMER_KUJIRACHAN_GSQ_BUILDS, ...GLIMMER_KUJIRACHAN_UNSLOTH_BUILDS]) {
+    assert.ok(GLIMMER_MODELS.includes(b), `missing ${b} in GLIMMER_MODELS`);
+    assert.ok(tsCat.includes(`'${b.toUpperCase()}'`), `missing ${b.toUpperCase()} in GLIMMER_ORDER`);
+    assert.equal(looksLikeStrataModelId(`glimmer-${b.toLowerCase()}`), true);
+  }
+});
+
+test('uep1up JA-EN Abliterated Glimmer repo mirrors Python pins and download URLs', () => {
+  const pyFam = readFileSync(resolve(REPO, 'terminal/strata_control/glimmer_family.py'), 'utf8');
+  const tsCat = readFileSync(resolve(REPO, 'app/host/src/lib/glimmer-catalog.ts'), 'utf8');
+
+  assert.equal(GLIMMER_UEP1UP_REPO, 'uep1up/Muse-Glimmer-1.5-30B-JA-EN-Abliterated-GGUF');
+  assert.equal(GLIMMER_UEP1UP_REVISION, '81434ffb92297021d3b6d1d8d14852784df36d0d');
+  assert.deepEqual(GLIMMER_UEP1UP_BUILDS, [
+    'GSQ-RCO-JA-EN-IQ2_XS',
+    'GSQ-RCO-JA-EN-IQ2_S',
+    'GSQ-RCO-JA-EN-IQ3_XXS',
+    'GSQ-RCO-JA-EN-IQ3_S',
+    'JA-EN-IQ2_M',
+    'JA-EN-Dyn-Q3_K_XL',
+    'JA-EN-QAT-Q4_K',
+    'JA-EN-Dyn-Q5_K_XL',
+    'JA-EN-Q8_0',
+  ]);
+
+  for (const [fname, pin] of Object.entries(GLIMMER_UEP1UP_FILES)) {
+    assert.ok(pyFam.includes(fname), `missing ${fname} in glimmer_family.py`);
+    assert.ok(pyFam.includes(pin.sha256), `missing sha256 for ${fname} in glimmer_family.py`);
+    assert.equal(
+      glimmerDownloadUrl(fname),
+      `https://huggingface.co/${GLIMMER_UEP1UP_REPO}/resolve/${GLIMMER_UEP1UP_REVISION}/${fname}`,
+    );
+  }
+  for (const b of GLIMMER_UEP1UP_BUILDS) {
     assert.ok(GLIMMER_MODELS.includes(b), `missing ${b} in GLIMMER_MODELS`);
     assert.ok(tsCat.includes(`'${b.toUpperCase()}'`), `missing ${b.toUpperCase()} in GLIMMER_ORDER`);
     assert.equal(looksLikeStrataModelId(`glimmer-${b.toLowerCase()}`), true);
