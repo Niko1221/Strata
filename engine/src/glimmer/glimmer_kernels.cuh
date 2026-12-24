@@ -8736,6 +8736,120 @@ inline void launch_residual_rmsnorm_q8_1(
         res, branch, post_w, next_w, out_norm, out_q8_1, T, n_embd, 1e-8f, eps, s);
 }
 
+// Fixed 512-thread block reduction shared by the opt-in control-vector residual kernel.
+__device__ __forceinline__ float glimmer_cvec_block_sum(float v, float* warp_sums, int lane, int warp) {
+    constexpr int kWarps = 16;
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+    if (lane == 0) warp_sums[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < kWarps) ? warp_sums[lane] : 0.0f;
+#pragma unroll
+        for (int d = 8; d > 0; d >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, d);
+        __syncwarp();
+        if (lane == 0) warp_sums[0] = tot;
+    }
+    __syncthreads();
+    return warp_sums[0];
+}
+
+// Opt-in control-vector residual path: post-branch RMSNorm + residual add + per-layer projection/add
+// + next RMSNorm (+ optional direct Q8_1 output).  Default launch path above is untouched.
+// project: res <- res - s_l (res . dir_l) dir_l  (dir_l unit, s_l its norm)
+// add:     res <- res + dir_l                     (dir_l already scaled by the file scale)
+__global__ void __launch_bounds__(512) k_residual_cvec_rmsnorm_q8_1(
+    float* GLIMMER_PDL_RESTRICT res,
+    const float* GLIMMER_PDL_RESTRICT branch,
+    const float* __restrict__ post_w,
+    const float* __restrict__ next_w,
+    float* GLIMMER_PDL_RESTRICT out_norm,
+    Q81BlockRaw* GLIMMER_PDL_RESTRICT out_q8_1,
+    int n_embd, float post_eps, float pre_eps,
+    const float* __restrict__ cvec_dir, float cvec_s_l, int cvec_project) {
+    constexpr int kWarps = 16;
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n_blks = n_embd >> 5;
+    const size_t row_off = static_cast<size_t>(row) * static_cast<size_t>(n_embd);
+    const bool use_smem = (n_embd <= 8192);
+
+    __shared__ float s_u[8192];
+    __shared__ float warp_b[kWarps];
+    __shared__ float warp_d[kWarps];
+    __shared__ float warp_r[kWarps];
+
+    pdl::wait();
+    pdl::trigger();
+
+    // 1. Branch RMSNorm (post_eps) into s_u.
+    float bsum = 0.0f;
+    for (int blk = warp; blk < n_blks; blk += kWarps) {
+        const int c = (blk << 5) + lane;
+        const float b = pdl::ld_act(branch + row_off + c);
+        if (use_smem) s_u[c] = b;
+        bsum = fmaf(b, b, bsum);
+    }
+    const float binv = rsqrtf(glimmer_cvec_block_sum(bsum, warp_b, lane, warp) /
+                              static_cast<float>(n_embd) + post_eps);
+
+    // 2. Residual add into res; keep updated residual in s_u; accumulate dot with dir_l for projection.
+    float dot = 0.0f;
+    for (int blk = warp; blk < n_blks; blk += kWarps) {
+        const int c = (blk << 5) + lane;
+        const float b = use_smem ? s_u[c] : pdl::ld_act(branch + row_off + c);
+        const float u = pdl::ld_act(res + row_off + c) + b * binv * __ldg(post_w + c);
+        res[row_off + c] = u;
+        if (use_smem) s_u[c] = u;
+        if (cvec_project) dot = fmaf(u, __ldg(cvec_dir + c), dot);
+    }
+    const float proj = cvec_project
+                           ? glimmer_cvec_block_sum(dot, warp_d, lane, warp) * cvec_s_l
+                           : 0.0f;
+
+    // 3. Apply the control vector in place on res and accumulate the next RMSNorm sum.
+    float rsum = 0.0f;
+    for (int blk = warp; blk < n_blks; blk += kWarps) {
+        const int c = (blk << 5) + lane;
+        float u = use_smem ? s_u[c] : pdl::ld_act(res + row_off + c);
+        if (cvec_project) u = fmaf(-proj, __ldg(cvec_dir + c), u);
+        else u = u + __ldg(cvec_dir + c);
+        res[row_off + c] = u;
+        if (use_smem) s_u[c] = u;
+        rsum = fmaf(u, u, rsum);
+    }
+    const float rinv = rsqrtf(glimmer_cvec_block_sum(rsum, warp_r, lane, warp) /
+                              static_cast<float>(n_embd) + pre_eps);
+
+    // 4. Emit optional out_norm and direct Q8_1 blocks.
+    const bool emit_q8 = (out_q8_1 != nullptr && (n_embd & 31) == 0);
+    for (int blk = warp; blk < n_blks; blk += kWarps) {
+        const int c = (blk << 5) + lane;
+        const float u = use_smem ? s_u[c] : pdl::ld_act(res + row_off + c);
+        const float v = u * rinv * __ldg(next_w + c);
+        if (out_norm != nullptr) out_norm[row_off + c] = v;
+        if (emit_q8) {
+            const size_t q_blk = static_cast<size_t>(row) * static_cast<size_t>(n_blks) +
+                                 static_cast<size_t>(blk);
+            q81_quant_warp_write(v, lane, out_q8_1 + q_blk);
+        }
+    }
+}
+
+inline void launch_residual_cvec_rmsnorm(
+    float* res, const float* branch,
+    const float* post_w, const float* next_w,
+    float* out_norm, Q81BlockRaw* out_q8_1,
+    int T, int n_embd, float post_eps, float pre_eps,
+    const float* cvec_dir, float cvec_s_l, int cvec_project, cudaStream_t s) {
+    if (T <= 0 || n_embd <= 0) return;
+    pdl::launch(k_residual_cvec_rmsnorm_q8_1, dim3(static_cast<unsigned>(T)),
+                dim3(512), 0, s, res, branch, post_w, next_w, out_norm, out_q8_1,
+                n_embd, post_eps, pre_eps, cvec_dir, cvec_s_l, cvec_project);
+}
+
 // GPU Batched Embedding Gather (supports GPU-resident or cudaHostRegisterMapped pinned-host table).
 // Supported GGUF qtypes: F32(0), F16(1), Q8_0(8), BF16(30).
 // Out-of-range / negative token IDs (e.g. padding slots in C64 buckets) safely emit zero rows.

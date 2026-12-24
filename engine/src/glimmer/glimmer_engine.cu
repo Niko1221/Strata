@@ -1091,6 +1091,7 @@ struct DeviceWorkspace {
 
     float* res = nullptr;       // [max_t, H]
     float* x_norm = nullptr;    // [max_t, H]
+    float* cvec_dir = nullptr;  // [n_layers, H] opt-in control-vector directions on this device
     float* q = nullptr;         // [max_t, 4096]
     float* k = nullptr;         // [max_t, 1024] (holds stacked K+V [max_t, 512] or draft K [max_t, 1024])
     float* v = nullptr;         // [max_t, 1024]
@@ -1395,6 +1396,105 @@ struct BatchSlotRuntime {
 
 } // namespace
 
+struct GlimmerCvecHostTables {
+    std::vector<float> dir;
+    std::vector<float> s;
+    int first = 0;
+    int last = -1;
+    int single = -1;
+    int steered = 0;
+};
+
+GlimmerCvecHostTables load_glimmer_control_vectors(const GlimmerEngineOptions& opts,
+                                                    int n_layers, int n_embd) {
+    GlimmerCvecHostTables out;
+    out.dir.assign(static_cast<size_t>(n_layers) * static_cast<size_t>(n_embd), 0.0f);
+    out.s.assign(static_cast<size_t>(n_layers), 0.0f);
+    if (opts.control_vectors.empty()) return out;
+
+    std::vector<float> data(static_cast<size_t>(n_layers) * static_cast<size_t>(n_embd), 0.0f);
+    std::vector<bool> have(static_cast<size_t>(n_layers), false);
+    for (const auto& cv : opts.control_vectors) {
+        GgufReader f = GgufReader::open(cv.path);
+        const auto* arch = f.get_meta("general.architecture");
+        if (arch == nullptr || arch->type != GgufValType::STRING || arch->s != "controlvector") {
+            throw std::runtime_error(cv.path +
+                                     ": not a control vector GGUF (general.architecture is not 'controlvector')");
+        }
+        int found = 0;
+        for (int l = 1; l < n_layers; ++l) {
+            const std::string name = "direction." + std::to_string(l);
+            const GgufTensorInfo* ti = f.find_tensor(name);
+            if (ti == nullptr) continue;
+            if (ti->qtype != 0) {
+                throw std::runtime_error(cv.path + ": " + name + " must be F32");
+            }
+            uint64_t elems = 1;
+            for (uint64_t d : ti->dims) {
+                if (d != 0 && elems > std::numeric_limits<uint64_t>::max() / d) {
+                    throw std::runtime_error(cv.path + ": " + name + " element count overflow");
+                }
+                elems *= d;
+            }
+            if (elems != static_cast<uint64_t>(n_embd)) {
+                throw std::runtime_error(cv.path + ": " + name + " must contain " +
+                                         std::to_string(n_embd) + " f32 elements");
+            }
+            std::vector<uint8_t> raw;
+            f.read_tensor_bytes(name, raw);
+            if (raw.size() != static_cast<size_t>(n_embd) * sizeof(float)) {
+                throw std::runtime_error(cv.path + ": " + name + " is truncated");
+            }
+            std::vector<float> row(static_cast<size_t>(n_embd));
+            std::memcpy(row.data(), raw.data(), raw.size());
+            float* dst = data.data() + static_cast<size_t>(l) * static_cast<size_t>(n_embd);
+            for (int j = 0; j < n_embd; ++j) dst[j] += cv.scale * row[static_cast<size_t>(j)];
+            have[static_cast<size_t>(l)] = true;
+            ++found;
+        }
+        if (found == 0) {
+            throw std::runtime_error(cv.path + ": no direction.<layer> tensors");
+        }
+    }
+
+    const int first = (opts.control_vector_first <= 0) ? 1 : opts.control_vector_first;
+    const int last = (opts.control_vector_last <= 0 || opts.control_vector_last >= n_layers)
+                         ? (n_layers - 1)
+                         : opts.control_vector_last;
+    const int single = (opts.cvec_mode == 0) ? opts.control_vector_single : -1;
+    if (single >= 0 && (single >= n_layers || !have[static_cast<size_t>(single)])) {
+        throw std::runtime_error("--cvec-dir single:" + std::to_string(single) +
+                                 ": the vector has no direction for that layer");
+    }
+    for (int l = first; l <= last; ++l) {
+        const int src = (single >= 0) ? single : l;
+        if (src < 0 || src >= n_layers || !have[static_cast<size_t>(src)]) continue;
+        const float* d = data.data() + static_cast<size_t>(src) * static_cast<size_t>(n_embd);
+        if (opts.cvec_mode == 0) {
+            double nrm = 0.0;
+            for (int j = 0; j < n_embd; ++j) nrm += static_cast<double>(d[j]) * d[j];
+            nrm = std::sqrt(nrm);
+            if (!(nrm > 0.0)) continue;
+            out.s[static_cast<size_t>(l)] = static_cast<float>(nrm);
+            float* dst = out.dir.data() + static_cast<size_t>(l) * static_cast<size_t>(n_embd);
+            for (int j = 0; j < n_embd; ++j) dst[j] = static_cast<float>(d[j] / nrm);
+        } else {
+            out.s[static_cast<size_t>(l)] = 1.0f;
+            std::copy(d, d + n_embd,
+                      out.dir.begin() + static_cast<size_t>(l) * static_cast<size_t>(n_embd));
+        }
+        ++out.steered;
+    }
+    if (out.steered == 0) {
+        throw std::runtime_error("the control vector has no direction in layers " +
+                                 std::to_string(first) + ".." + std::to_string(last));
+    }
+    out.first = first;
+    out.last = last;
+    out.single = single;
+    return out;
+}
+
 struct GlimmerEngine::Impl {
     static constexpr int kMaxDraft = 16;
     static constexpr int kMaxSoloVerify = 64;   // Wide-64 linear suffix max verify width
@@ -1442,6 +1542,10 @@ struct GlimmerEngine::Impl {
     int tc16_bm_mode = 0;
     bool prof_ops = false;
     bool prof_rounds = false;
+    bool cvec_active = false;
+    int cvec_mode = 1;
+    std::vector<float> cvec_dir_host;
+    std::vector<float> cvec_s_host;
     bool tap_pinned = false;           // Auto-enabled on dual-GPU without P2P (zero user env vars!)
     bool enable_kv_flash_fp32 = false; // Auto-enabled on Turing/Volta/Pascal (sm < 8.0)
     bool enable_sm61_dp4a = false;     // Auto-enabled on Pascal (sm_61) / Volta (sm_70)
@@ -2159,6 +2263,20 @@ struct GlimmerEngine::Impl {
             }
         }
 
+        // 5b. Load opt-in runtime control vectors (validated before workspace allocation).
+        if (!opts.control_vectors.empty()) {
+            GlimmerCvecHostTables cvec = load_glimmer_control_vectors(opts, cfg.n_layers, cfg.n_embd);
+            cvec_active = true;
+            cvec_mode = opts.cvec_mode;
+            cvec_dir_host = std::move(cvec.dir);
+            cvec_s_host = std::move(cvec.s);
+            std::fprintf(stderr,
+                         "[glimmer] control vector mode = %s, dir = %s, layers %d..%d (%d steered)\n",
+                         opts.cvec_mode == 0 ? "project" : "add",
+                         cvec.single >= 0 ? "single" : "per-layer",
+                         cvec.first, cvec.last, cvec.steered);
+        }
+
         // 6. Inspect CPU FFN splits & spin up HostFfnPool if any layer is split.
         int cpu_ffn_layers_split = 0;
         int total_cpu_ffn_groups = 0;
@@ -2438,6 +2556,12 @@ struct GlimmerEngine::Impl {
             w.d_pos  = w.alloc<int>(1);
             w.res    = w.alloc<float>(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
             w.x_norm = w.alloc<float>(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
+            if (cvec_active) {
+                const size_t cvec_elems = static_cast<size_t>(cfg.n_layers) * static_cast<size_t>(H);
+                w.cvec_dir = w.alloc<float>(cvec_elems);
+                GLIMMER_CUDA_CHECK(cudaMemcpy(w.cvec_dir, cvec_dir_host.data(),
+                                               cvec_elems * sizeof(float), cudaMemcpyHostToDevice));
+            }
 
             // Lifetime-aliased activation arenas (Arena A: Q/K/V/gate/attn_out & FFN gate/act; Arena B: branch & FFN up)
             const size_t q_dim = static_cast<size_t>(cfg.n_head) * static_cast<size_t>(cfg.head_dim);
@@ -4958,23 +5082,36 @@ struct GlimmerEngine::Impl {
                                bool emit_next_q8 = false) {
         const auto& cfg = model.cfg;
         const int H = cfg.n_embd;
+        const bool cvec_layer = cvec_active &&
+                                l < static_cast<int>(cvec_s_host.size()) &&
+                                cvec_s_host[static_cast<size_t>(l)] != 0.0f;
+        const float cvec_s = cvec_layer ? cvec_s_host[static_cast<size_t>(l)] : 0.0f;
+        const float* cvec_dir = cvec_layer ? (w.cvec_dir + static_cast<size_t>(l) * static_cast<size_t>(H))
+                                           : nullptr;
+        auto post_ffn_norm = [&](const float* branch, bool emit_q8) {
+            if (cvec_layer) {
+                kernels::launch_residual_cvec_rmsnorm(
+                    w.res, branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
+                    emit_q8 ? reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1) : nullptr,
+                    T, H, cfg.post_norm_eps, cfg.rms_eps,
+                    cvec_dir, cvec_s, cvec_mode == 0 ? 1 : 0, w.stream);
+            } else if (emit_q8) {
+                kernels::launch_residual_rmsnorm_q8_1(
+                    w.res, branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
+                    reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1),
+                    T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
+            } else {
+                kernels::launch_residual_rmsnorm(
+                    w.res, branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
+                    T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
+            }
+            w.q8_1_valid = emit_q8;
+            w.x_f16_fmt = ActBufFormat::Invalid;
+        };
 
         if (!lw.host_ffn.active()) {
             run_gpu_ffn_slice(w, l, lw, T, cfg.n_ff, is_batched_decode);
-            if (emit_next_q8) {
-                kernels::launch_residual_rmsnorm_q8_1(
-                    w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
-                    reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1),
-                    T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
-                w.q8_1_valid = true;
-                w.x_f16_fmt = ActBufFormat::Invalid;
-            } else {
-                kernels::launch_residual_rmsnorm(
-                    w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
-                    T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
-                w.q8_1_valid = false;
-                w.x_f16_fmt = ActBufFormat::Invalid;
-            }
+            post_ffn_norm(w.branch, emit_next_q8);
             return;
         }
 
@@ -5077,20 +5214,7 @@ struct GlimmerEngine::Impl {
         } else {
             branch_ptr = w.d_y_cpu[slot];
         }
-        if (emit_next_q8) {
-            kernels::launch_residual_rmsnorm_q8_1(
-                w.res, branch_ptr, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
-                reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1),
-                T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
-            w.q8_1_valid = true;
-            w.x_f16_fmt = ActBufFormat::Invalid;
-        } else {
-            kernels::launch_residual_rmsnorm(
-                w.res, branch_ptr, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
-                T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
-            w.q8_1_valid = false;
-            w.x_f16_fmt = ActBufFormat::Invalid;
-        }
+        post_ffn_norm(branch_ptr, emit_next_q8);
         GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_cpu_y_consumed[slot].get(), w.stream));
         w.slot_y_consumed_pending[slot] = true;
     }

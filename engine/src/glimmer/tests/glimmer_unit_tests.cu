@@ -648,6 +648,24 @@ static void write_synthetic_draft_gguf(const std::filesystem::path& path, const 
     gw.write_to(path);
 }
 
+static void write_synthetic_cvec_gguf(const std::filesystem::path& path, int n_embd,
+                                      const std::vector<int>& layers, uint64_t seed,
+                                      const char* arch = "controlvector") {
+    SplitMix64 rng(seed);
+    GgufWriter gw;
+    gw.add_str("general.architecture", arch);
+    gw.add_str("controlvector.model_hint", "muse-glimmer");
+    for (int l : layers) {
+        std::vector<float> v(static_cast<size_t>(n_embd));
+        for (float& x : v) x = rng.uniform(-1.0f, 1.0f);
+        std::vector<uint8_t> bytes(v.size() * sizeof(float));
+        std::memcpy(bytes.data(), v.data(), bytes.size());
+        gw.add_tensor("direction." + std::to_string(l),
+                      {static_cast<uint64_t>(n_embd)}, 0, bytes);
+    }
+    gw.write_to(path);
+}
+
 static int count_diffs_bits(const float* a, const float* b, int n) {
     int diffs = 0;
     for (int i = 0; i < n; ++i) {
@@ -2236,6 +2254,154 @@ static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDevic
     }
 
     std::printf("[PASS] test_kernel_cpu_reference_parity\n");
+}
+
+static void test_cvec_projection(const TempDir& tmp) {
+    constexpr int H = 512;
+    constexpr int T = 4;
+    constexpr float post_eps = 1e-8f;
+    constexpr float pre_eps = 1e-5f;
+    SplitMix64 rng(0xC0FFEEULL);
+
+    std::vector<float> h_res(T * H), h_br(T * H), h_pw(H), h_nw(H), h_dir(H);
+    for (float& x : h_res) x = rng.uniform(-1.5f, 1.5f);
+    for (float& x : h_br) x = rng.uniform(-1.5f, 1.5f);
+    for (float& x : h_pw) x = rng.uniform(0.5f, 1.5f);
+    for (float& x : h_nw) x = rng.uniform(0.5f, 1.5f);
+    for (float& x : h_dir) x = rng.uniform(-1.0f, 1.0f);
+    double dnorm = 0.0;
+    for (float x : h_dir) dnorm += static_cast<double>(x) * x;
+    dnorm = std::sqrt(dnorm);
+    for (float& x : h_dir) x = static_cast<float>(x / dnorm);
+
+    DeviceBuf<float> d_br(T * H), d_pw(H), d_nw(H), d_dir(H);
+    d_br.upload(h_br); d_pw.upload(h_pw); d_nw.upload(h_nw); d_dir.upload(h_dir);
+
+    for (int project : {0, 1}) {
+        const float s_l = project ? 1.75f : 1.0f;
+        std::vector<float> dir = h_dir;
+        if (!project) {
+            for (float& x : dir) x *= 0.1f;
+        }
+        d_dir.upload(dir);
+        DeviceBuf<float> d_res(T * H), d_out_norm(T * H);
+        d_res.upload(h_res);
+        d_out_norm.poison_nan();
+        kern::launch_residual_cvec_rmsnorm(
+            d_res.ptr, d_br.ptr, d_pw.ptr, d_nw.ptr, d_out_norm.ptr, nullptr,
+            T, H, post_eps, pre_eps, d_dir.ptr, s_l, project, nullptr);
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto res_gpu = d_res.download();
+        const auto out_gpu = d_out_norm.download();
+        check_all_finite(res_gpu, "cvec residual");
+        check_all_finite(out_gpu, "cvec norm output");
+        double max_res_err = 0.0, max_norm_err = 0.0;
+        for (int t = 0; t < T; ++t) {
+            double bsum = 0.0;
+            for (int i = 0; i < H; ++i) bsum += static_cast<double>(h_br[t * H + i]) * h_br[t * H + i];
+            const double binv = 1.0 / std::sqrt(bsum / H + post_eps);
+            std::vector<double> u(H);
+            double dot = 0.0;
+            for (int i = 0; i < H; ++i) {
+                u[i] = h_res[t * H + i] + h_br[t * H + i] * binv * h_pw[i];
+                if (project) dot += u[i] * dir[i];
+            }
+            double rsum = 0.0;
+            for (int i = 0; i < H; ++i) {
+                if (project) u[i] -= s_l * dot * dir[i];
+                else u[i] += dir[i];
+                max_res_err = std::max(max_res_err, std::fabs(res_gpu[t * H + i] - u[i]));
+                rsum += u[i] * u[i];
+            }
+            const double rinv = 1.0 / std::sqrt(rsum / H + pre_eps);
+            for (int i = 0; i < H; ++i) {
+                const double want = u[i] * rinv * h_nw[i];
+                max_norm_err = std::max(max_norm_err, std::fabs(out_gpu[t * H + i] - want));
+            }
+        }
+        CHECK_TRUE(max_res_err < 1e-4f && max_norm_err < 1e-4f,
+                   std::string("cvec kernel parity failed for ") + (project ? "project" : "add") +
+                       " max_res=" + std::to_string(max_res_err) +
+                       " max_norm=" + std::to_string(max_norm_err));
+    }
+
+    const auto cvec_path = tmp.path / "cvec.gguf";
+    write_synthetic_cvec_gguf(cvec_path, 128, {1, 2, 3}, 0x1234ULL);
+    GlimmerEngineOptions o;
+    o.control_vectors.push_back({cvec_path.string(), 1.0f});
+    o.cvec_mode = 0;
+    o.control_vector_first = 2;
+    o.control_vector_last = 2;
+    const auto tables = load_glimmer_control_vectors(o, 4, 128);
+    CHECK_EQ(tables.steered, 1, "range must select only layer 2");
+    CHECK_EQ(tables.first, 2, "range first mismatch");
+    CHECK_EQ(tables.last, 2, "range last mismatch");
+    CHECK_TRUE(tables.s[2] > 0.0f && tables.s[1] == 0.0f && tables.s[3] == 0.0f,
+               "only layer 2 must be marked steered");
+    double unit = 0.0;
+    for (int j = 0; j < 128; ++j) unit += static_cast<double>(tables.dir[2 * 128 + j]) * tables.dir[2 * 128 + j];
+    CHECK_TRUE(std::fabs(unit - 1.0) < 1e-5, "stored project direction must be unit length");
+
+    o.control_vector_first = 1;
+    o.control_vector_last = 3;
+    o.control_vector_single = 1;
+    const auto single = load_glimmer_control_vectors(o, 4, 128);
+    CHECK_EQ(single.steered, 3, "single:L project direction must apply across the selected range");
+    for (int l = 1; l <= 3; ++l) {
+        CHECK_TRUE(single.s[l] > 0.0f, "single:L layer missing");
+        for (int j = 0; j < 128; ++j) {
+            CHECK_TRUE(single.dir[l * 128 + j] == single.dir[1 * 128 + j],
+                       "single:L directions must match source layer");
+        }
+    }
+
+    const auto bad_path = tmp.path / "bad_cvec.gguf";
+    write_synthetic_cvec_gguf(bad_path, 128, {1}, 0x5678ULL, "not-controlvector");
+    GlimmerEngineOptions bad;
+    bad.control_vectors.push_back({bad_path.string(), 1.0f});
+    bool threw = false;
+    try {
+        (void)load_glimmer_control_vectors(bad, 4, 128);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    CHECK_TRUE(threw, "non-controlvector architecture must be refused");
+
+    // End-to-end opt-in wiring on a synthetic target: the engine loads the vector and runs.
+    SynthTargetSpec ts;
+    ts.n_layers = 2;
+    ts.n_embd = 256;
+    ts.n_ff = 512;
+    ts.n_head = 2;
+    ts.n_kv = 2;
+    ts.vocab = 256;
+    ts.sw_win = 16;
+    ts.mat_type = 1;
+    const auto target_path = tmp.path / "target_cvec.gguf";
+    write_synthetic_target_gguf(target_path, ts);
+    write_synthetic_cvec_gguf(cvec_path, 256, {1}, 0x9ABCULL);
+    GlimmerEngineOptions eopt;
+    eopt.target_gguf = target_path.string();
+    eopt.gpus = 1;
+    eopt.max_context = 128;
+    eopt.kv_mode = KvMode::Fp16;
+    eopt.control_vectors.push_back({cvec_path.string(), 1.0f});
+    eopt.cvec_mode = 0;
+    eopt.control_vector_first = 1;
+    eopt.control_vector_last = 1;
+    GlimmerEngine eng(eopt);
+    CHECK_TRUE(eng.impl_->cvec_active, "engine must load an opt-in control vector");
+    CHECK_TRUE(eng.impl_->ws[0].cvec_dir != nullptr, "control-vector table must be uploaded to the workspace");
+    SampleOptions greedy;
+    greedy.temperature = 0.0f;
+    RunStats stats{};
+    const std::vector<int32_t> prompt = {1, 2, 3, 4};
+    const auto out = eng.generate(prompt, 4, greedy, false, stats);
+    CHECK_TRUE(!out.empty(), "steered synthetic generation must produce tokens");
+    for (int32_t id : out) CHECK_TRUE(id >= 0 && id < ts.vocab, "steered token out of vocab");
+
+    std::printf("[PASS] test_cvec_projection\n");
 }
 
 // ============================================================================
@@ -4976,6 +5142,7 @@ int main(int argc, char** argv) {
         run_if("test_selector_and_topk16_edges", [&]() { test_selector_and_topk16_edges(); });
         run_if("test_verify_parity_with_and_without_drafts", [&]() { test_verify_parity_with_and_without_drafts(); });
         run_if("test_kernel_cpu_reference_parity", [&]() { test_kernel_cpu_reference_parity(tmp, prop); });
+        run_if("test_cvec_projection", [&]() { test_cvec_projection(tmp); });
         run_if("test_all24_quants_nan_sentinel", [&]() { test_all24_quants_nan_sentinel(prop); });
         run_if("test_qad_kv_q4_1_and_nvfp4", [&]() { test_qad_kv_q4_1_and_nvfp4(prop); });
         run_if("test_host_selector_vs_gpu", [&]() { test_host_selector_vs_gpu(); });

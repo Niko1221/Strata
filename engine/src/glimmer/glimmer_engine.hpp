@@ -58,6 +58,11 @@ enum class VisionDeviceMode {
     Gpu = 2
 };
 
+struct GlimmerControlVector {
+    std::string path;
+    float scale = 1.0f;
+};
+
 struct GlimmerEngineOptions {
     std::string target_gguf;
     std::string draft_gguf;
@@ -87,6 +92,11 @@ struct GlimmerEngineOptions {
     int image_cache_disk_mib = 2048;
     int image_cache_disk_days = 30;
     std::string kv_spill_dir;               // Optional NVMe directory for Tier-2 KV spill / persistent snapshots
+    std::vector<GlimmerControlVector> control_vectors; // Opt-in runtime control vectors (standard controlvector GGUF)
+    int control_vector_first = 0;           // 0 = default first layer 1
+    int control_vector_last = 0;            // 0 = default last layer
+    int control_vector_single = -1;         // --cvec-dir single:L source layer; -1 = per-layer
+    int cvec_mode = 1;                      // 0 = project, 1 = add (default)
 };
 
 struct BatchSlotStep {

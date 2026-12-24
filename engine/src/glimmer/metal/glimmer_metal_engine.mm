@@ -579,6 +579,9 @@ struct GlimmerEngine::Impl {
     std::vector<MetalRepackEntry> repacked_entries;
 
     explicit Impl(const GlimmerEngineOptions& opt) {
+        if (!opt.control_vectors.empty()) {
+            throw std::runtime_error("strata-glimmer Metal: control vectors require the CUDA backend");
+        }
         max_ctx = std::max(512, opt.max_context);
         n_batch_slots = std::max(1, std::min(64, opt.parallel_slots));
         draft_offer_k = opt.draft_offer_k;

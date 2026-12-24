@@ -1532,6 +1532,9 @@ void print_usage() {
               << "                 [--draft-k 4|7|8|15] [--prefill-fp8 auto|0|1]\n"
               << "                 [--vision-mode auto|cpu|gpu] [--mmproj-ram 0|1]\n"
               << "                 [--kv-spill-dir DIR] [--fast-exp2] [--no-tc16]\n"
+              << "                 [--control-vector FILE] [--control-vector-scaled FILE:SCALE[,...]]\n"
+              << "                 [--control-vector-layer-range A B] [--cvec-mode add|project]\n"
+              << "                 [--cvec-dir per-layer|single:L]\n"
               << "                 [--profile-ops] [--profile]\n"
               << "                 [--ids CSV_OR_FILE] [--max-tokens N] [--temp T]\n"
               << "                 [--jobs JOBS.jsonl --jobs-out DIR]\n"
@@ -1598,6 +1601,60 @@ int main(int argc, char** argv) {
                 }
             } else if (a == "--kv-spill-dir" && i + 1 < argc) {
                 opts.kv_spill_dir = argv[++i];
+            } else if (a == "--control-vector" && i + 1 < argc) {
+                opts.control_vectors.push_back({argv[++i], 1.0f});
+            } else if (a == "--control-vector-scaled" && i + 1 < argc) {
+                std::stringstream list(argv[++i]);
+                std::string item;
+                bool any = false;
+                while (std::getline(list, item, ',')) {
+                    const size_t colon = item.rfind(':');
+                    float sc = 0.0f;
+                    if (colon == std::string::npos || colon == 0 ||
+                        !parse_strict_float(item.substr(colon + 1), sc)) {
+                        std::cerr << "--control-vector-scaled: expected FILE:SCALE, got '"
+                                  << item << "'\n";
+                        return 2;
+                    }
+                    opts.control_vectors.push_back({item.substr(0, colon), sc});
+                    any = true;
+                }
+                if (!any) {
+                    std::cerr << "--control-vector-scaled: expected FILE:SCALE\n";
+                    return 2;
+                }
+            } else if (a == "--control-vector-layer-range" && i + 2 < argc) {
+                if (!parse_strict_int(argv[i + 1], opts.control_vector_first) ||
+                    !parse_strict_int(argv[i + 2], opts.control_vector_last)) {
+                    std::cerr << "--control-vector-layer-range expects two integers A B\n";
+                    return 2;
+                }
+                i += 2;
+            } else if (a == "--cvec-mode" && i + 1 < argc) {
+                const std::string m = argv[++i];
+                if (m == "project") opts.cvec_mode = 0;
+                else if (m == "add") opts.cvec_mode = 1;
+                else {
+                    std::cerr << "--cvec-mode: add or project, got '" << m << "'\n";
+                    return 2;
+                }
+            } else if (a == "--cvec-dir" && i + 1 < argc) {
+                const std::string d = argv[++i];
+                if (d == "per-layer") {
+                    opts.control_vector_single = -1;
+                } else if (d.rfind("single:", 0) == 0) {
+                    int layer = -1;
+                    if (!parse_strict_int(d.substr(7), layer) || layer < 0) {
+                        std::cerr << "--cvec-dir: expected per-layer or single:L, got '"
+                                  << d << "'\n";
+                        return 2;
+                    }
+                    opts.control_vector_single = layer;
+                } else {
+                    std::cerr << "--cvec-dir: expected per-layer or single:L, got '"
+                              << d << "'\n";
+                    return 2;
+                }
             } else if (a == "--gpus" && i + 1 < argc) {
                 opts.gpus = std::stoi(argv[++i]);
             } else if ((a == "--capacity" || a == "--ctx" || a == "--max-context") && i + 1 < argc) {
