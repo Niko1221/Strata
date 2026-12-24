@@ -1724,6 +1724,9 @@ struct ExpertSlices {
         const auto align_for = [&](std::size_t bytes) -> std::size_t {
             if (bytes % 144 == 0) return 144;
             if (bytes % 210 == 0) return 210;
+            if (bytes % 82 == 0) return 82;
+            if (bytes % 110 == 0) return 110;
+            if (bytes % 18 == 0) return 18;
             return 5040;
         };
         // ---- group the routing blocks into pools by their three sizes

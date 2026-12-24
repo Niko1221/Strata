@@ -301,6 +301,15 @@ __device__ __forceinline__ void row_q6_k(const char* const (&wr)[S], int nsb, co
     }
 }
 
+__device__ __forceinline__ int pack_signed_u32(uint32_t g, uint32_t sign_nibble) {
+    // Negate byte i in g when bit i of sign_nibble is set (exact two's complement per lane).
+    const uint32_t mask = ((sign_nibble & 1u) ? 0x000000FFu : 0u) |
+                          ((sign_nibble & 2u) ? 0x0000FF00u : 0u) |
+                          ((sign_nibble & 4u) ? 0x00FF0000u : 0u) |
+                          ((sign_nibble & 8u) ? 0xFF000000u : 0u);
+    return static_cast<int>(__vadd4(g ^ mask, mask & 0x01010101u));
+}
+
 template <int NC, int S>
 __device__ __forceinline__ void row_iq2_s(const char* const (&wr)[S], int nb, const char* xb, size_t cs, int n_in, int nc,
                                           int lane, float (&acc)[S][NC]) {
@@ -317,28 +326,29 @@ __device__ __forceinline__ void row_iq2_s(const char* const (&wr)[S], int nb, co
             const uint8_t* signs = blk + 34;
             const uint8_t* qh = blk + 66;
             const uint8_t* scales = blk + 74;
-            const float db0 = d * (0.5f + float(scales[ib32] & 0x0Fu)) * 0.25f;
-            const float db1 = d * (0.5f + float(scales[ib32] >> 4)) * 0.25f;
-            int w[32];
+            const uint8_t sc_byte = scales[ib32];
+            const float db0 = d * (0.5f + float(sc_byte & 0x0Fu)) * 0.25f;
+            const float db1 = d * (0.5f + float(sc_byte >> 4)) * 0.25f;
+            const uint32_t qh_b = qh[ib32];
+            int wp[8];
             #pragma unroll
             for (int l = 0; l < 4; ++l) {
-                const int idx = qs[4 * ib32 + l] | ((int(qh[ib32]) << (8 - 2 * l)) & 0x300);
-                const uint8_t* gv = reinterpret_cast<const uint8_t*>(&iq2s_grid[idx]);
-                const uint8_t sn = signs[4 * ib32 + l];
-                #pragma unroll
-                for (int j = 0; j < 8; ++j)
-                    w[8 * l + j] = int(gv[j]) * ((sn & kmask_iq2xs[j]) ? -1 : 1);
+                const int idx = qs[4 * ib32 + l] | ((qh_b << (8 - 2 * l)) & 0x300u);
+                const uint64_t g64 = iq2s_grid[idx];
+                const uint32_t sn = signs[4 * ib32 + l];
+                wp[2 * l]     = pack_signed_u32(static_cast<uint32_t>(g64), sn & 0x0Fu);
+                wp[2 * l + 1] = pack_signed_u32(static_cast<uint32_t>(g64 >> 32), sn >> 4);
             }
             #pragma unroll
             for (int c = 0; c < NC; ++c) {
                 if (c < nc) {
-                    const signed char* xq = reinterpret_cast<const signed char*>(x_blk + c * cs);
+                    const int* xq4 = reinterpret_cast<const int*>(x_blk + c * cs);
                     const float da = *reinterpret_cast<const float*>(xb + c * cs + d_off);
                     int isum0 = 0, isum1 = 0;
                     #pragma unroll
-                    for (int i = 0; i < 16; ++i) isum0 += w[i] * int(xq[i]);
+                    for (int i = 0; i < 4; ++i) isum0 = __dp4a(wp[i], xq4[i], isum0);
                     #pragma unroll
-                    for (int i = 16; i < 32; ++i) isum1 += w[i] * int(xq[i]);
+                    for (int i = 4; i < 8; ++i) isum1 = __dp4a(wp[i], xq4[i], isum1);
                     acc[s][c] = __fmaf_rn(float(isum0), db0 * da, acc[s][c]);
                     acc[s][c] = __fmaf_rn(float(isum1), db1 * da, acc[s][c]);
                 }
@@ -365,28 +375,24 @@ __device__ __forceinline__ void row_iq3_s(const char* const (&wr)[S], int nb, co
             const uint8_t* scales = blk + 106;
             const int sc_nib = (ib32 & 1) ? (scales[ib32 >> 1] >> 4) : (scales[ib32 >> 1] & 0x0Fu);
             const float db = d * (1.0f + 2.0f * float(sc_nib));
-            int w[32];
+            const uint32_t qh_b = qh[ib32];
+            int wp[8];
             #pragma unroll
             for (int l = 0; l < 4; ++l) {
-                const int idx1 = qs[8 * ib32 + 2 * l] | ((int(qh[ib32]) << (8 - 2 * l)) & 0x100);
-                const int idx2 = qs[8 * ib32 + 2 * l + 1] | ((int(qh[ib32]) << (7 - 2 * l)) & 0x100);
-                const uint8_t* g1 = reinterpret_cast<const uint8_t*>(&iq3s_grid[idx1]);
-                const uint8_t* g2 = reinterpret_cast<const uint8_t*>(&iq3s_grid[idx2]);
-                const uint8_t sn = signs[4 * ib32 + l];
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    w[8 * l + j] = int(g1[j]) * ((sn & kmask_iq2xs[j]) ? -1 : 1);
-                    w[8 * l + 4 + j] = int(g2[j]) * ((sn & kmask_iq2xs[4 + j]) ? -1 : 1);
-                }
+                const int idx1 = qs[8 * ib32 + 2 * l] | ((qh_b << (8 - 2 * l)) & 0x100u);
+                const int idx2 = qs[8 * ib32 + 2 * l + 1] | ((qh_b << (7 - 2 * l)) & 0x100u);
+                const uint32_t sn = signs[4 * ib32 + l];
+                wp[2 * l]     = pack_signed_u32(iq3s_grid[idx1], sn & 0x0Fu);
+                wp[2 * l + 1] = pack_signed_u32(iq3s_grid[idx2], sn >> 4);
             }
             #pragma unroll
             for (int c = 0; c < NC; ++c) {
                 if (c < nc) {
-                    const signed char* xq = reinterpret_cast<const signed char*>(x_blk + c * cs);
+                    const int* xq4 = reinterpret_cast<const int*>(x_blk + c * cs);
                     const float da = *reinterpret_cast<const float*>(xb + c * cs + d_off);
                     int isum = 0;
                     #pragma unroll
-                    for (int i = 0; i < 32; ++i) isum += w[i] * int(xq[i]);
+                    for (int i = 0; i < 8; ++i) isum = __dp4a(wp[i], xq4[i], isum);
                     acc[s][c] = __fmaf_rn(float(isum), db * da, acc[s][c]);
                 }
             }

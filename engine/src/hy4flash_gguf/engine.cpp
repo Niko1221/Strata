@@ -617,7 +617,21 @@ int run_impl(int argc, char** argv) {
             own::set_selected_device(dev);
             device_guard.emplace(dev);
         }
-        if (rp > 0) {
+        const char* gm = flag_value(argc, argv, "--gpu-mode");
+        if (gm != nullptr) {
+            if (std::strcmp(gm, "split") != 0 && std::strcmp(gm, "peer") != 0) {
+                std::fprintf(stderr, "hy4_flash: --gpu-mode must be split or peer\n");
+                return 2;
+            }
+            if (std::strcmp(gm, "peer") == 0 && rp == 0) {
+                int primary = 0, n_dev = 0;
+                cudaGetDevice(&primary);
+                if (cudaGetDeviceCount(&n_dev) == cudaSuccess && n_dev >= 2) {
+                    peer = (primary == 0) ? 1 : 0;
+                }
+            }
+        }
+        if (rp > 0 || peer >= 0) {
             int primary = 0;
             cudaGetDevice(&primary);
             if (peer == primary) {
@@ -627,6 +641,7 @@ int run_impl(int argc, char** argv) {
             device_options_reset.armed = true;
             own::set_peer_device(peer);
             own::set_peer_portable(true);
+            std::fprintf(stderr, "hy4_flash: --gpu-mode peer enabled (primary CUDA%d, peer CUDA%d)\n", primary, peer);
         }
     }
 
