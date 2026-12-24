@@ -11,6 +11,7 @@ a value that cannot be run at all (a port that is not a number, an unknown acces
 from __future__ import annotations
 
 import difflib
+import os
 import re
 import sys
 from pathlib import Path
@@ -315,7 +316,7 @@ def cpu_missing_avx2(*, platform_name: str | None = None, machine: str | None = 
                 missing = [f for f in ("avx2", "fma", "f16c") if f not in flags]
                 return bool(missing), missing
         return False, []
-    if plat in ("win32", "cygwin") or os.name == "nt":
+    if plat in ("win32", "cygwin") or (platform_name is None and os.name == "nt"):
         try:
             import ctypes
             # PF_AVX2_INSTRUCTIONS_AVAILABLE = 40 (Win10+ / Server 2016+); skip check if OS doesn't support the query.
@@ -599,7 +600,7 @@ def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float |
         return out
     try:
         from strata_control import nemochonk_family, nemochonk_fit
-        build = str(s.model) if str(s.model) in nemochonk_family.BUILDS else nemochonk_family.DEFAULT_BUILD
+        build = str(s.model) if str(s.model) in nemochonk_family.ALL_BUILDS else nemochonk_family.DEFAULT_BUILD
         gcards = [float(c.get("vram_gb") or 0.0) for c in (cards or []) if str(c.get("vendor") or "").lower() in ("", str(vendor or "").lower()) and c.get("vram_gb")] or ([float(vram_gb)] if vram_gb else [])
         mac = str(vendor or "").lower() == "apple"
         is_unified = bool(unified or mac or _cards_unified(cards, vendor))

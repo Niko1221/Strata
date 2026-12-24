@@ -285,6 +285,12 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
                 have = (base / mmproj_name(catalog, family)) if base else None
                 if have is None or not have.exists():
                     st.parts.append(Part("mmproj", "the picture reader", MMPROJ_GB))
+        if family == "qwen4-35b-a3b" and loop == "on" and backend and model:
+            # The installed config names no Loop adapter, so setup fetches it when this launch runs #10126's check. The plan has to say so
+            # (report on #10047): the missing Loop file is a download the plan left out, and the cache check (find_file) counts here too.
+            from strata_control import qwen4_family as q4
+            if q4.loop_ready(model, backend) and q4.find_file(q4.LOOP_FILE, q4.model_arg(cfg.get("args"))) is None:
+                st.parts.append(Part("loop", "the Loop file", round(q4.size_of(q4.LOOP_FILE) / 1e9, 2)))
         return st
     # not installed: whatever of the weights is in the model's folder counts
     if family and model:

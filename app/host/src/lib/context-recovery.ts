@@ -6,7 +6,7 @@ import { sendOversized, startNewChat, summarizeAndContinue } from './store';
  * carried on, or left for a new chat; a single message that is too large can go as a file the assistant reads in parts, or as a shortened
  * preview. "Try the message again" would only fail the same way, so the card never says it for these.
  */
-export function contextRecovery(code: string | undefined): {
+export function contextRecovery(code: string | undefined, mode?: string): {
   next: string;
   action?: string;
   onRetry?: () => void;
@@ -21,6 +21,13 @@ export function contextRecovery(code: string | undefined): {
     };
   }
   if (code === 'CONTEXT_WINDOW_EXCEEDED') {
+    if (mode === 'chat') {
+      return {
+        next: tr('Chat only mode does not summarize older messages. Start a new chat or switch to an assistant mode.'),
+        action: 'Start a new chat',
+        onRetry: () => startNewChat(),
+      };
+    }
     return {
       next: tr('Summarize it now and continue, or start a new chat.'),
       action: 'Summarize and continue',

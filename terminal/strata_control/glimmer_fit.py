@@ -87,7 +87,7 @@ def plan(
     if not chosen_build:
         chosen_build = fam.DEFAULT_BUILD
 
-    # 12 GB planner gate: on ~12 GB cards, auto-draft ONLY on GSQ-RCO-IQ2_XS (IQ3_S + draft spills 11 FFN layers to CPU).
+    # 12 GB planner gate: on ~12 GB cards, auto-draft ONLY on IQ2_XS GSQ-RCO (IQ3_S + draft spills 11 FFN layers to CPU).
     if draft is not None:
         use_dflash = bool(draft)
     elif is_uma:
@@ -95,7 +95,7 @@ def plan(
     elif total_vram >= 15.0:
         use_dflash = True
     elif total_vram >= 11.5:
-        use_dflash = (chosen_build == "GSQ-RCO-IQ2_XS")
+        use_dflash = chosen_build in ("GSQ-RCO-IQ2_XS", "GSQ-RCO-CHiPS-IQ2_XS")
     else:
         use_dflash = False
 

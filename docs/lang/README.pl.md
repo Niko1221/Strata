@@ -32,7 +32,7 @@
 
 | Dostawca | Do wyboru |
 | --- | --- |
-| **ISTA-DASLab · GSQ-RCO** | 1.25 bpw (80.7 GiB), 1.5 bpw (96.7 GiB), 1.75 bpw (112.7 GiB), 2.0 bpw (129.3 GiB), 2.25 bpw (144.8 GiB) |
+| **ISTA-DASLab · GSQ-RCO** | IQ1\_S (1.50 bpw, 96.71 GiB), IQ1\_M (1.75 bpw, 112.73 GiB), IQ2\_XXS (2.00 bpw, 129.27 GiB) |
 
 Wbudowane pliki dodatkowe: **drafter MoE DSpark-3** (7.92 GiB, domyślnie włączony adaptacyjnie), **tabela Engram** (IQ4\_NL GGUF 103.0 GiB, Q8\_0 GGUF lub oficjalne safetensors 1214 MXFP8 189.1 GiB) oraz **Vision** (`mmproj-Q8_0` 0.48 GiB / `mmproj-BF16` 0.91 GiB).
 
@@ -177,7 +177,7 @@ Nie wiesz, co się zmieści? [Wybierz model do swojego komputera](../MODELS.md#p
 Zainstaluj aplikację, wybierz model i zacznij rozmawiać. Dla każdego systemu jest jeden instalator. Przy pierwszym
 uruchomieniu aplikacja pobiera silnik dla twojej karty graficznej. [Pomoc z instalatorem](../INSTALL.md#the-app).
 
-<sub>Pliki: `Strata-0.2.39-windows-x64-setup.exe` · `Strata-0.2.39-linux-x86_64.AppImage` · `Strata-0.2.39-macos-arm64.dmg`</sub>
+<sub>Pliki: `Strata-0.2.42-windows-x64-setup.exe` · `Strata-0.2.42-linux-x86_64.AppImage` · `Strata-0.2.42-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="../media/app-chat.png" width="900" alt="Aplikacja Strata na komputer: czat i podgląd kodu na żywo obok siebie">

@@ -15,11 +15,9 @@ export const DSV41_ROW_KEYS = [
 ] as const;
 
 export const DSV41_ORDER = [
-  'GSQ-RCO-1.25',
-  'GSQ-RCO-1.5',
-  'GSQ-RCO-1.75',
-  'GSQ-RCO-2.0',
-  'GSQ-RCO-2.25',
+  'GSQ-RCO-IQ1_S',
+  'GSQ-RCO-IQ1_M',
+  'GSQ-RCO-IQ2_XXS',
 ] as const;
 
 export const DSV41_EFFORT_MENU = ['Off', 'Low', 'Medium', 'High', 'Max'];
@@ -67,7 +65,15 @@ export function orderDsv41Sizes<T extends { model: string; offered?: boolean; in
   return sizes.map((s, i) => ({ s, i })).sort((a, b) => rank(a.s) - rank(b.s) || a.i - b.i).map(x => x.s);
 }
 
+const DSV41_LABELS: Record<string, string> = {
+  'GSQ-RCO-IQ1_S': 'GSQ-RCO · IQ1_S',
+  'GSQ-RCO-IQ1_M': 'GSQ-RCO · IQ1_M',
+  'GSQ-RCO-IQ2_XXS': 'GSQ-RCO · IQ2_XXS',
+};
+
 export function dsv41VersionLabel(model: string): string {
+  const key = String(model).toUpperCase();
+  if (DSV41_LABELS[key]) return DSV41_LABELS[key];
   const m = /^GSQ-RCO-(1\.25|1\.5|1\.75|2\.0|2\.25)$/i.exec(String(model));
   if (m) return `GSQ-RCO ${m[1]} bpw`;
   return model;

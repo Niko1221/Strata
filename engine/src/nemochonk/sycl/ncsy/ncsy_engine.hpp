@@ -62,6 +62,7 @@ inline int code_of(const std::string& f) {
     if (f == "BF16") return C_BF16;
     if (f == "F32") return C_F32;
     if (f == "U8") return 21;
+    if (f == "IQ1_S") return C_IQ1_S;
     if (f == "IQ1_M") return C_IQ1_M;
     if (f == "IQ2_XXS") return C_IQ2_XXS;
     if (f == "IQ2_XS") return C_IQ2_XS;
@@ -214,9 +215,10 @@ public:
     bool has_e8p = false;
     bool exp_host_soa = false;          // true when GGUF Tier-1 pinned exp_host slabs are pre-transposed to SOA-16
     IqTables iq_tbl{};                  // 33 KB device USM GGUF IQ* codebook tables
-    Q81Blk* iq_qraw = nullptr;          // quantized activations for ESIMD IQ* dense + MoE
-    Q81Tile8* iq_qt8 = nullptr;         // 8-row XMX tiles for ESIMD IQ* dense (M >= 2)
-    Q81Tile8Split* iq_qsp8 = nullptr;   // split-16 4-row XMX tiles for IQ1_M / IQ2_XS / IQ2_S / R4_*_16
+    Q81Blk* iq_qraw = nullptr;          // quantized activations for ESIMD IQ* decode/verify MoE
+    Q81Tile8* iq_qt8 = nullptr;         // 8-row XMX tiles for ESIMD IQ* dense + bucketed prefill MoE (aliases iq_qraw arena)
+    Q81Tile8Split* iq_qsp8 = nullptr;   // unused (in-register in_halves DPAS)
+    size_t iq_moe_qt8_cap = 0;          // max Q81Tile8 entries in shared iq_moe_qt8 scratch arena
     std::vector<int> layer_w1_code;     // per MoE slot [0..27]: GPU device codec (C_SOA_* or C_R4_*)
     std::vector<int> layer_w2_code;
     std::vector<uint32_t> layer_w2_off; // per MoE slot [0..27]: GPU device w2 offset
@@ -258,9 +260,20 @@ public:
     // matrix product Y[M][N] = X[M][K] . W[N][K]^T: ESIMD Xe2 INT8 XMX for GGUF IQ*/R4, XMX (int8/fp16 DPAS) for .strata prefill, vectorized GEMV for .strata decode
     void mm(int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
         if (is_r4_soa(code) || is_native_soa(code)) {
-            iq_quant_x(q, X, M, K, iq_qraw, (M >= 2) ? iq_qt8 : nullptr, (M >= 2) ? iq_qsp8 : nullptr);
-            if (iq_esimd_dense(q, code, W, N, K, M, iq_qraw, (M >= 2) ? iq_qt8 : nullptr, (M >= 2) ? iq_qsp8 : nullptr, Y, iq_tbl)) return;
+            if (M == 1) {
+                iq_quant_x(q, X, 1, K, iq_qraw, nullptr, nullptr);
+                if (iq_esimd_dense(q, code, W, N, K, 1, iq_qraw, nullptr, nullptr, Y, iq_tbl)) return;
+            } else {
+                iq_quant_x(q, X, M, K, nullptr, iq_qt8, nullptr);
+                if (iq_esimd_dense(q, code, W, N, K, M, nullptr, iq_qt8, nullptr, Y, iq_tbl)) return;
+            }
             throw std::runtime_error("iq_esimd_dense failed for code " + std::to_string(code));
+        }
+        if (code == C_F32 && N >= 1 && (K & 63) == 0) {
+            if (f32_esimd_dense(q, reinterpret_cast<const float*>(W), N, K, M, X, Y)) return;
+        }
+        if (code == C_BF16 && N >= 1 && (K & 63) == 0) {
+            if (bf16_esimd_dense(q, reinterpret_cast<const uint16_t*>(W), N, K, M, X, Y)) return;
         }
         if (M >= 32 && !no_xmx && N % 16 == 0 && K % 32 == 0 && code != C_F32 && code != C_S2K) {
             if ((code == C_S8R || code == C_S4R) && i8pf && xq8 && K % 64 == 0 && K <= 12288) {

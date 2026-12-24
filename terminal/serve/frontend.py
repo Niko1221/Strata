@@ -1504,7 +1504,7 @@ _LINE_CLOSER = re.compile(r"^</(?:function|tool_call)>", re.M)
 def loose_end(text: str, final: bool, names) -> tuple[str, int] | None:
     """#10203 (recover): where the value at the start of `text` ends when the model wrote no `</parameter>` for it (Hy4-Flash writes
     `<parameter=a>` + value, `<parameter=b>` + value, `</tool_call>` and no closer at all).  Only text before the first `</parameter>` of
-    `text` is looked at, and a candidate stands only when what follows it is the no-closer shape: a file that documents the call format has
+    `text` (_first_close) is looked at, and a candidate stands only when what follows it is the no-closer shape: a file that documents the call format has
     the same lines inside a value, but its pair is closed (`</parameter>`) before anything else follows.  The value ends at
       - the start of a line that is the opener of a declared parameter not set yet (`names`) and ends its line (`<parameter=newString>` + line break;
         `<parameter=limit>25</parameter>` inside a value is a quoted pair), provided the next thing after that opener is another such opener or the
@@ -1513,7 +1513,7 @@ def loose_end(text: str, final: bool, names) -> tuple[str, int] | None:
     -> ("end", position); ("hold", position) while the text from there may still become an end (streaming: a partial opener, an opener whose
     follower has not arrived, a closing tag awaiting its own); None for neither.  The earliest candidate decides; at the end of the turn (`final`)
     an opener with nothing after it counts as the end."""
-    f1 = text.find(PARAM_END)
+    f1 = _first_close(text)
     limit = len(text) if f1 < 0 else f1
     names = set(names or ())
 
@@ -1580,7 +1580,7 @@ def param_end(text: str, final: bool = False, name: str | None = None, hold: boo
     if names is None or closer is not None or not hold:
         return at
     loose = loose_end(text, final, names)
-    if loose is None:
+    if loose is None or 0 <= at < loose[1]:      # (the strict answer comes first only at an element the value holds)
         return at
     return loose[1] if loose[0] == "end" else -2
 
@@ -1605,6 +1605,7 @@ def param_end_strict(text: str, final: bool = False, name: str | None = None, ho
     # where the quoted openers and FUNC_END are, found once: counting them again before every close was quadratic
     opens = [m.start() for m in _QUOTED_OPEN.finditer(text)]
     closes = [m.start() for m in re.finditer(FUNC_END, text)] if opens else []
+    elements = _element_closes(text)
     while at >= 0:
         if bisect.bisect_left(opens, at) <= bisect.bisect_left(closes, at):
             if hold and text.startswith(PARAM_END, at) and _nested_close(text, at):
@@ -1642,15 +1643,21 @@ def param_end_strict(text: str, final: bool = False, name: str | None = None, ho
                     return at
                 if verdict == "hold":
                     return -2
-            elif after.startswith(FOLLOWERS) or _follower_form(after):    # #6032 R1: the damaged followers
-                return at
-            elif names and opener_at(after, names, final) not in (None, "pending"):
-                return at                       # #6032 R2: `<NAME>` / `</NAME>` of a declared parameter not set yet
-            elif names is not None and _stub_follows(after):
-                return at                       # #6032 R5 (recover): the model's empty stub, or a repeated closer
+            elif names and (opener := opener_at(after, names, final)) is not None:
+                return -2 if opener == "pending" else at     # #6032 R2: `<NAME>` / `</NAME>` of a declared parameter not set yet
+            elif after.startswith(FOLLOWERS) or _follower_form(after) or (names is not None and _stub_follows(after)):
+                # #6032 R1: the damaged followers; R5 (recover): the model's empty stub, or a repeated closer
+                if at not in elements or not _ELEMENT_NEXT.match(after):
+                    return at
+                if not final and PARAM_START.startswith(after[re.match(r"<[^<>]*(?:>\s*)?", after).end():]):
+                    return -2        # the call's next `<parameter=` may still follow this tag
+                later = re.search(r"</parameter>|<parameter name=|<tool_call>", after)
+                if later and later[0] == CALL_START:
+                    return at        # no other close before the next call: the value ends here
+                if held < 0 and not later:
+                    held = at
             elif not after or PARAM_START.startswith(after) or FUNC_END.startswith(after) or CALL_END.startswith(after) \
                     or any(t.startswith(after) for t in FOLLOWERS) or _follower_form(after) is None \
-                    or (names and opener_at(after, names, final) == "pending") \
                     or (names is not None and _stub_follows(after) is None):
                 return at if final else -2
         elif held_ok and held < 0 and text.startswith(PARAM_END, at) and _ends_call(text[at + len(PARAM_END):], final):
@@ -1695,6 +1702,35 @@ def _nested_close(text: str, at: int) -> bool:
     if len(opens) <= text.count(PARAM_END, 0, at):
         return False
     return "\n" not in text[opens[-1]:at]
+
+
+_ELEMENT_TAG = re.compile(r"<(?:/parameter>|parameter[\s>=](?![^<>]*/>))")      # (`<parameter .../>` opens nothing)
+# what can follow an element in a value: a tag (not a stray `<`, `</<` or `<=NAME>`), but not one before the call's next `<parameter=`
+_ELEMENT_NEXT = re.compile(r"</parameter>|(?!<[^<>]*>\s*<parameter=)</?\w")
+
+
+def _element_closes(text: str) -> dict[int, int]:
+    """Where a `</parameter>` closes a `<parameter ...>` element the value itself holds (an XML file, a quoted call): its opener is on
+    the same line, or is the first text or follows a tag on its own line.  An opener further into a sentence is only a mention."""
+    opens, found = [], {}
+    for m in _ELEMENT_TAG.finditer(text):
+        if m[0] != PARAM_END:
+            opens.append(m.start())
+        elif opens:
+            start = opens.pop()
+            before = text[text.rfind("\n", 0, start) + 1:start].rstrip()
+            if "\n" not in text[start:m.start()] or not before or before.endswith(">"):
+                found[m.start()] = start
+    return found
+
+
+def _first_close(text: str) -> int:
+    """Where the first `</parameter>` is that closes no XML element of the value (a `<parameter=X>` pair is not one here); -1: nowhere."""
+    if PARAM_END not in text:
+        return -1
+    elements = _element_closes(text)
+    return next((at for at in (m.start() for m in re.finditer(PARAM_END, text))
+                 if at not in elements or text.startswith(PARAM_START, elements[at])), -1)
 
 
 def close_len(text: str, at: int, closer: str | None = None) -> int:
@@ -2267,6 +2303,8 @@ def coerce_value(value: str, declared, notes: list | None = None):
         if notes is not None:
             notes.append("a damaged JSON " + ("array" if isinstance(v, list) else "object") + " argument was read as written")
         return v
+    if isinstance(v, float) and not math.isfinite(v):
+        return value
     if isinstance(v, str) and (_declares(declared, "array") or _declares(declared, "object")) and v.lstrip().startswith(("[", "{")):
         try:
             return json.loads(v)
@@ -2552,9 +2590,10 @@ def _closing_tag_stub(text: str) -> bool:
 
 
 class _AliasMap(dict):
-    """#5904 + #10785: tool-name alias map that strips invisible Unicode format characters (category Cf, e.g.
+    """#5904 + #10785: tool-name alias map that normalizes invisible Unicode format characters (category Cf, e.g.
     U+200B ZERO WIDTH SPACE) on lookup so `tools\\u200bwrite`, `tools.\\u200bwrite`, or `wri\\u200bte` still
-    resolves to the declared tool name (emitted under the declared name, never the corrupted spelling)."""
+    resolves to the declared tool name (emitted under the declared name, never the corrupted spelling), while
+    rejecting ambiguous separator collisions when multiple declared tools match."""
     _INVISIBLE_CHARS = frozenset("\u200b\u200c\u200d\u2060\ufeff\u00ad")
 
     def __init__(self, mapping=(), *, declared=()):
@@ -2571,34 +2610,62 @@ class _AliasMap(dict):
             return (name,)
         if not any(cls._is_invisible(c) for c in name):
             return (name,)
+        stripped = "".join(c for c in name if not cls._is_invisible(c))
         out = [name]
-        for repl in ("", ".", "_", " "):
-            cand = "".join(repl if cls._is_invisible(c) else c for c in name)
+        if stripped not in out:
+            out.append(stripped)
+        for sep in (".", "_", " "):
+            parts: list[str] = []
+            in_cf = False
+            for ch in name:
+                if cls._is_invisible(ch):
+                    if not in_cf:
+                        parts.append(sep)
+                        in_cf = True
+                else:
+                    parts.append(ch)
+                    in_cf = False
+            cand = "".join(parts)
             if cand not in out:
                 out.append(cand)
         return tuple(out)
 
+    def _resolve_invisible(self, name):
+        if not isinstance(name, str):
+            return None
+        if name in self._declared:
+            return name
+        exact = dict.get(self, name, None)
+        if exact is not None:
+            return exact
+        cands = self._candidates(name)
+        if len(cands) <= 1:
+            return None
+        targets: set[str] = set()
+        for c in cands[1:]:
+            if c in self._declared:
+                targets.add(c)
+            else:
+                value = dict.get(self, c, None)
+                if value is not None:
+                    targets.add(value)
+        return next(iter(targets)) if len(targets) == 1 else None
+
     def get(self, name, default=None):
-        for i, c in enumerate(self._candidates(name)):
-            if i > 0 and c in self._declared:
-                return c
-            value = dict.get(self, c, None)
-            if value is not None:
-                return value
-        return default
+        resolved = self._resolve_invisible(name)
+        return resolved if resolved is not None else default
 
     def __contains__(self, name):
-        for i, c in enumerate(self._candidates(name)):
-            if i > 0 and c in self._declared:
-                return True
-            if dict.__contains__(self, c):
-                return True
-        return False
+        return self._resolve_invisible(name) is not None
 
 
 class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
+
+    # Optional tool-argument display-field filter (serve.server_parts.opencc_filter.ToolArgDisplayFilter).
+    # Set by the server when OpenCC is active; None (default) leaves every tool call byte-for-byte untouched.
+    display_filter = None
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False):
@@ -3097,7 +3164,7 @@ class OutputParser:
         out = []
         for raw, call in self.pending:
             if call is not None and deliver:
-                out.append(Event("tool_call", call=call))
+                out.append(self._emit_call(call))
                 self.rescued += 1
             elif call is None or not deliver:
                 if call is not None:
@@ -3125,6 +3192,8 @@ class OutputParser:
         self.spname = None
         self.sraw_pname = ""
         self.svstart = 0
+        self._sstream = None         # OpenCC stream filter for the current display-field string value (None when inactive)
+        self._sstream_prefix = ""    # leading characters buffered briefly to detect path/URL values before streaming conversion
 
     def _restore_scan_body(self) -> None:
         """Put compacted call text back before a structural walk or the final parse."""
@@ -3290,6 +3359,8 @@ class OutputParser:
                         declared = self.sdeclared.get(pname) if pname else None
                         v = coerce_value(inline, declared) if pname else _SKIP
                         if v is not _SKIP and declared == "string":
+                            if self.display_filter is not None:
+                                v = self.display_filter.convert_value(pname, v)
                             args(("" if self.sfirst else ",") + json.dumps(pname, ensure_ascii=False) + ":"
                                  + json.dumps(v, ensure_ascii=False))
                             self.sfirst = False
@@ -3304,6 +3375,10 @@ class OutputParser:
                         args(("" if self.sfirst else ",") + json.dumps(pname, ensure_ascii=False) + ':"')
                         self.sfirst = False
                         self.ss, self.sval_started = "str", False
+                        self._sstream = (self.display_filter.new_stream()
+                                         if self.display_filter is not None and self.display_filter.is_display_field(pname)
+                                         else None)
+                        self._sstream_prefix = ""
                     else:
                         self.ss = "raw"
                 elif stripped.startswith("</function>"):
@@ -3332,7 +3407,11 @@ class OutputParser:
                     value = rest[:end]
                     if value.endswith("\n"):
                         value = value[:-1]
-                    args(json.dumps(value, ensure_ascii=False)[1:-1] + '"')
+                    if self._sstream is not None:
+                        piece = self._stream_display_finish(value)
+                    else:
+                        piece = value
+                    args(json.dumps(piece, ensure_ascii=False)[1:-1] + '"')
                     self.sp += end + close_len(rest, end, self.scloser)
                     self.ss = "between"
                     continue
@@ -3346,14 +3425,18 @@ class OutputParser:
                     tail = rest[rest.rfind("\n") + 1:]
                     if PARAM_START in rest or FUNC_END in rest or CALL_END in rest:
                         lh = loose_end(self.buf[self.svstart:], self._final, self.snames)
-                    elif loose_tail(tail, self.snames) and self.buf.find(PARAM_END, self.svstart) < 0:
+                    elif loose_tail(tail, self.snames) and _first_close(self.buf[self.svstart:]) < 0:
                         lh = ("hold", len(self.buf) - len(tail) - self.svstart)
                     if lh is not None and lh[0] == "hold":
                         safe = min(safe, max(0, lh[1] - (self.sp - self.svstart)))
                 if safe > 0 and rest[safe - 1] == "\n":   # may be the trailing newline before </parameter>
                     safe -= 1
                 if safe > 0:
-                    args(json.dumps(rest[:safe], ensure_ascii=False)[1:-1])
+                    chunk = rest[:safe]
+                    if self._sstream is not None:
+                        chunk = self._stream_display_feed(chunk)
+                    if chunk:
+                        args(json.dumps(chunk, ensure_ascii=False)[1:-1])
                     self.sp += safe
                 return out
             elif self.ss == "raw":
@@ -3387,6 +3470,10 @@ class OutputParser:
             return out
         tail = ""
         if self.ss == "str":
+            if self._sstream is not None:
+                flushed = self._stream_display_finish("")
+                if flushed:
+                    tail += json.dumps(flushed, ensure_ascii=False)[1:-1]
             tail += '"'
         elif self.ss == "raw" and self.sraw_pname is not None:   # a value the output ended inside: its text, as before
             self.sheld.pop(self.sraw_pname, None)
@@ -3398,6 +3485,8 @@ class OutputParser:
         # streamed to the client is the call the final event carries
         held = repair_arguments(held, self.schemas.get(self.scall.name))
         for k, v in held.items():               # #5493: the non-string parameters, each once, the later write
+            if self.display_filter is not None:
+                v = self.display_filter.convert_value(k, v)
             tail += ("" if self.sfirst else ",") + json.dumps(k) + ":" + json.dumps(v, ensure_ascii=False)
             self.sfirst = False
         self.sheld = {}
@@ -3953,7 +4042,7 @@ class OutputParser:
                     self.unread += 1
                     out.append(Event("content", self._track(lead_nl + opener + self.buf[:i + len(CALL_END)])))
                 else:
-                    out.append(Event("tool_call", call=call))
+                    out.append(self._emit_call(call))
                 self.buf = self.buf[i + len(CALL_END):]
                 self.state, self.lead = "content", call is not None
             elif self.state == "invoke":
@@ -3984,7 +4073,7 @@ class OutputParser:
                 if call is None:
                     out.append(Event("content", self._track(opener + raw + (CALL_END if drop else ""))))
                 else:
-                    out.append(Event("tool_call", call=call))
+                    out.append(self._emit_call(call))
                 self.buf = self.buf[m.end() + drop:]
                 self.state, self.lead = "content", call is not None
             else:
@@ -4092,7 +4181,7 @@ class OutputParser:
                     if "no readable parameter" in str(e):
                         call = None             # #6032 R5: never run with no arguments (it stays announced, unfinished)
                 if call is not None:
-                    out.append(Event("tool_call", call=call))
+                    out.append(self._emit_call(call))
             elif self.ss == "function_done":
                 out.append(Event("content", self._track(self._call_open + self.buf)))
             self._call_open = CALL_START
@@ -4116,6 +4205,43 @@ class OutputParser:
             if self.state == "rcall":
                 self.state, self.rkind, self.rfc = "reasoning", "", False
         return out
+
+    def _stream_display_feed(self, chunk: str) -> str:
+        """Feed a streamed display-field string chunk through self._sstream, skipping conversion if the value starts
+        like a path or URL (matching ToolArgDisplayFilter._looks_like_path)."""
+        from serve.server_parts.opencc_filter import _looks_like_path
+        if self._sstream_prefix is not None:
+            buf = self._sstream_prefix + chunk
+            # Wait up to 8 ASCII chars to recognize scheme prefixes like `https://` or drive paths like `C:\`.
+            if len(buf) < 8 and buf.isascii() and not _looks_like_path(buf) and " " not in buf:
+                self._sstream_prefix = buf
+                return ""
+            self._sstream_prefix = None
+            if _looks_like_path(buf):
+                self._sstream = None
+                return buf
+            return self._sstream.feed(buf)
+        return self._sstream.feed(chunk)
+
+    def _stream_display_finish(self, tail: str) -> str:
+        """Finish a streamed display-field string value, flushing self._sstream and resetting stream state."""
+        from serve.server_parts.opencc_filter import _looks_like_path
+        filt = self._sstream
+        prefix = self._sstream_prefix
+        self._sstream = None
+        self._sstream_prefix = None
+        if prefix is not None:
+            whole = prefix + tail
+            if _looks_like_path(whole):
+                return whole
+            return filt.feed(whole) + filt.flush()
+        return filt.feed(tail) + filt.flush()
+
+    def _emit_call(self, call: ToolCall) -> Event:
+        """Emit a tool_call event, converting display-field arguments when display_filter is active."""
+        if self.display_filter is not None and call is not None and isinstance(call.arguments, dict):
+            call.arguments = self.display_filter.convert_obj(call.arguments)
+        return Event("tool_call", call=call)
 
     def _finish_call(self, body: str) -> list[Event]:
         """A whole call body in the template's form -> its tool_call event.  With recover, one that still does not
@@ -4145,7 +4271,7 @@ class OutputParser:
                 self.missing_required.append({"name": call.name, "missing": missing})
         self._reset_scan()
         self.state, self.lead = "content", True
-        return [Event("tool_call", call=call)]
+        return [self._emit_call(call)]
 
 
 class JsonOutputParser(OutputParser):
@@ -4267,7 +4393,7 @@ class NemochonkOutputParser(JsonOutputParser):
                         if missing:
                             self.missing_required.append({"name": call.name, "missing": missing})
                     self.state, self.lead = "content", True
-                    out.append(Event("tool_call", call=call))
+                    out.append(self._emit_call(call))
                 else:
                     out.extend(super().feed(nemochonk_dialect.call_text(raw_name, raw_json)))
             elif kind == "call_abort":
@@ -4389,6 +4515,9 @@ class MuseOutputParser(JsonOutputParser):
             if kind == "reasoning":
                 out.append(Event("reasoning", chunk))
             elif kind == "literal":
+                if self.state == "content" and self.buf:
+                    out.append(Event("content", self._track(self.buf)))
+                    self.buf = ""
                 out.append(Event("content", chunk))                  # rejected/quoted/fenced block: bypass recover=True
             elif kind == "boundary":
                 self._reset_track()                                  # clear markdown fence state at EOM/EOT

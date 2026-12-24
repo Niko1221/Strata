@@ -225,6 +225,13 @@ class Integrity(unittest.TestCase):
         self.assertTrue(report["usable"])
         self.assertEqual(len(report["problems"]), 1)
 
+    def test_a_missing_sibling_program_is_recorded_as_a_rejection(self):
+        rejected = {}
+        with self.assertRaises(ec.EngineMissing) as caught:
+            ec.resolve(self.root, backend="cuda", runtime="1", target=PC, program="strata-q4-lite", rejected=rejected)
+        self.assertEqual(caught.exception.missing_program, "strata-q4-lite")
+        self.assertIn("has no strata-q4-lite program", rejected[self.folder.name])
+
     def test_full_check_records_why_it_rejected_the_newer_package(self):
         newer = make_package(self.root, version="0.1.46")
         lib = next(p for p in newer.iterdir() if "cudart" in p.name)

@@ -213,6 +213,10 @@ struct SyclDeviceWorkspace {
         operator bool() const noexcept { return v; }
     } q8_1_valid{false, &q8_1_tiles_valid};
     ActBufFormat x_f16_fmt = ActBufFormat::Invalid;
+    bool w2_q8k_valid = false;
+    const float* w2_q8k_src = nullptr;
+    int w2_q8k_t = 0;
+    int w2_q8k_k = 0;
 
     // Hybrid CPU+GPU FFN staging
     bool has_hybrid_ffn = false;
@@ -498,6 +502,7 @@ struct GlimmerEngine::Impl {
     KvCacheFmt global_kv_fmt = KvCacheFmt::Fp16;
     KvCacheFmt swa_kv_fmt = KvCacheFmt::Fp16;
     bool elastic = false;
+    bool use_w2_kv5_global = false;
     int kv_init_tokens = 4096;
     int kv_mapped_tokens = 0;
     std::string mmproj_path;
@@ -564,6 +569,8 @@ struct GlimmerEngine::Impl {
     // Exact 2-stage Xe2 ESIMD bitplane LM head & load-time SOA-16 prepack registry
     sycl_kernels::SyclBitplaneHead bp_head;
     bool use_bitplane_head = false;
+    void* d_cloned_draft_lm = nullptr;
+    int cloned_draft_lm_dev = -1;
     std::unordered_set<const void*> repacked_ptrs_;
 
     SyclDeviceWorkspace ws[2];
@@ -647,6 +654,11 @@ struct GlimmerEngine::Impl {
             if (d_pen_rows) sycl::free(d_pen_rows, *ws[td].q);
             if (d_pen_ids)  sycl::free(d_pen_ids,  *ws[td].q);
             if (d_pen_cnts) sycl::free(d_pen_cnts, *ws[td].q);
+        }
+        if (d_cloned_draft_lm && cloned_draft_lm_dev >= 0 && ws[cloned_draft_lm_dev].q) {
+            try { ws[cloned_draft_lm_dev].q->wait(); } catch (...) {}
+            sycl::free(d_cloned_draft_lm, *ws[cloned_draft_lm_dev].q);
+            d_cloned_draft_lm = nullptr;
         }
         bp_head.reset();
     }
@@ -1053,12 +1065,18 @@ struct GlimmerEngine::Impl {
                 w.cache_v.assign(static_cast<size_t>(cfg.n_layers), nullptr);
                 w.vmm_k.resize(static_cast<size_t>(cfg.n_layers));
                 w.vmm_v.resize(static_cast<size_t>(cfg.n_layers));
+                if (d == 0) {
+                    use_w2_kv5_global = (!elastic && !paged_batch_active && global_kv_mode == KvMode::Q5_0 &&
+                                         cfg.head_dim == 128 && sycl_kernels::w2_kv5_active());
+                }
                 for (int l = 0; l < cfg.n_layers; ++l) {
                     if (model.layers[l].device != d) continue;
                     const bool is_local = (cfg.sw_pattern[l] != 0);
                     const int cap = is_local ? target_swa_alloc_cap : max_ctx;
                     const size_t rb = is_local ? swa_rb : global_rb;
-                    const size_t bytes = static_cast<size_t>(cap) * rb;
+                    const size_t bytes = (!is_local && use_w2_kv5_global)
+                        ? sycl_kernels::w2_kv5_cache_bytes(cfg.n_kv, cfg.head_dim, cap)
+                        : (static_cast<size_t>(cap) * rb);
                     if (!is_local && elastic) {
                         const size_t init_b = static_cast<size_t>(kv_init_tokens) * rb;
                         if (w.vmm_k[static_cast<size_t>(l)].init(d, bytes, init_b) &&
@@ -1075,7 +1093,12 @@ struct GlimmerEngine::Impl {
                     }
                     w.cache_k[static_cast<size_t>(l)] = w.alloc<uint8_t>(bytes);
                     w.cache_v[static_cast<size_t>(l)] = w.alloc<uint8_t>(bytes);
+                    if (!is_local && use_w2_kv5_global) {
+                        w.q->memset(w.cache_k[static_cast<size_t>(l)], 0, bytes);
+                        w.q->memset(w.cache_v[static_cast<size_t>(l)], 0, bytes);
+                    }
                 }
+                if (use_w2_kv5_global) w.q->wait();
             }
         }
 
@@ -1259,6 +1282,31 @@ struct GlimmerEngine::Impl {
             try_repack(tail_dev, model.output_weight);
             if (model.df_cfg.enabled) {
                 const int dd = model.draft_device;
+                // When bp_head keeps model.output_weight in raw GGUF format for T=1 exact argmax,
+                // clone output_weight_draft into a dedicated SOA-16 buffer (if free VRAM allows) so
+                // DFlash-2 draft (T=15) and verify/raw lm_head (T>1) run on Xe2 XMX instead of scalar gemv_q8_1.
+                if (use_bitplane_head && model.output_weight_draft.d_ptr &&
+                    model.output_weight_draft.d_ptr == model.output_weight.d_ptr &&
+                    sycl_kernels::is_soa16_qtype(model.output_weight_draft.qtype) &&
+                    !sycl_kernels::is_fast_iq_qtype(model.output_weight_draft.qtype) &&
+                    (model.output_weight_draft.n_in % 256) == 0 && (model.output_weight_draft.n_out % 16) == 0) {
+                    size_t free_d = 0, total_d = 0;
+                    const size_t db = model.output_weight_draft.bytes;
+                    if (sycl_rt::query_vram(dd, free_d, total_d) && free_d > db + (512ull << 20)) {
+                        sycl_rt::set_current_device(dd);
+                        void* clone_ptr = sycl::aligned_alloc_device(256, db, *ws[dd].q);
+                        if (clone_ptr) {
+                            ws[dd].q->memcpy(clone_ptr, model.output_weight.d_ptr, db).wait();
+                            d_cloned_draft_lm = clone_ptr;
+                            cloned_draft_lm_dev = dd;
+                            model.output_weight_draft.d_ptr = clone_ptr;
+                            model.output_weight_draft.owns_mem = false;
+                            std::fprintf(stderr,
+                                         "[glimmer-sycl] Cloned shared output_weight_draft (%.1f MiB, qt=%d) for SOA-16 XMX\n",
+                                         static_cast<double>(db) / 1048576.0, model.output_weight_draft.qtype);
+                        }
+                    }
+                }
                 try_repack(dd, model.df_fc);
                 try_repack(dd, model.df_sel_hidden);
                 try_repack(dd, model.output_weight_draft);
@@ -1394,13 +1442,46 @@ struct GlimmerEngine::Impl {
                 sycl_kernels::launch_scale_f32(*w.q, y_f32, static_cast<int64_t>(T) * N, alpha);
             }
         } else {
-            // T > 64 (Prefill): tiled dequant to BF16 -> Xe2 ESIMD XMX dense GEMM (launch_esimd_fast)
+            // T > 64 (Prefill): Wave-2 native ESIMD INT8 XMX DPAS v2 directly on SOA-16 tiles (reuses tile_deq_buf for act2, +0 MiB VRAM!)
+            const bool is_soa = (repacked_ptrs_.count(mat.d_ptr) > 0);
+            const bool is_w2_qt = (mat.qtype == 2 || mat.qtype == 12 || mat.qtype == 13 || mat.qtype == 14 ||
+                                   mat.qtype == 23 || mat.qtype == 50 || mat.qtype == 51 || mat.qtype == 52 || mat.qtype == 53);
+            if (is_soa && is_w2_qt && alpha == 1.0f &&
+                (K % 256) == 0 && (N % 16) == 0 &&
+                sycl_kernels::w2_q8k_act2_bytes(T, K) > 0 &&
+                sycl_kernels::w2_q8k_act2_bytes(T, K) <= w.tile_deq_bytes) {
+                bool act_ok = reuse_act && w.w2_q8k_valid && w.w2_q8k_src == x_f32 && w.w2_q8k_t == T && w.w2_q8k_k == K;
+                if (!act_ok) {
+                    act_ok = sycl_kernels::launch_w2_quantize_q8k(*w.q, x_f32, w.tile_deq_buf, w.tile_deq_bytes, T, K);
+                    w.w2_q8k_valid = act_ok;
+                    w.w2_q8k_src = act_ok ? x_f32 : nullptr;
+                    w.w2_q8k_t = act_ok ? T : 0;
+                    w.w2_q8k_k = act_ok ? K : 0;
+                }
+                if (act_ok && sycl_kernels::launch_w2_kquant_prefill_soa16(*w.q, mat.qtype, mat.d_ptr, w.tile_deq_buf, y_f32, T, N, K)) {
+                    w.q8_1_valid = false;
+                    w.x_f16_fmt = ActBufFormat::Invalid;
+                    if (time_this) {
+                        w.q->wait();
+                        const double ms = (now_sec() - t0) * 1000.0;
+                        op_stats[prof_op_cat].ms += ms;
+                        op_stats[prof_op_cat].calls += 1;
+                        op_stats[prof_op_cat].bytes += static_cast<double>(mat.bytes);
+                        qtype_stats[mat.qtype].ms += ms;
+                        qtype_stats[mat.qtype].calls += 1;
+                        qtype_stats[mat.qtype].bytes += static_cast<double>(mat.bytes);
+                    }
+                    return;
+                }
+                w.w2_q8k_valid = false;
+            }
+            // Fallback for other qtypes / non-Xe2: tiled dequant to BF16 -> Xe2 ESIMD XMX dense GEMM
+            w.w2_q8k_valid = false;
             if (!reuse_act || w.x_f16_fmt != ActBufFormat::Bf16) {
                 sycl_kernels::launch_f32_to_bf16(*w.q, x_f32, w.x_f16, static_cast<int64_t>(T) * K);
                 w.x_f16_fmt = ActBufFormat::Bf16;
                 w.q8_1_valid = false;
             }
-            const bool is_soa = (repacked_ptrs_.count(mat.d_ptr) > 0);
             const size_t row_bytes_bf16 = static_cast<size_t>(K) * sizeof(uint16_t);
             const size_t eff_tile_bytes = (K <= 8192) ? std::min<size_t>(w.tile_deq_bytes, 12ull * 1024ull * 1024ull)
                                                       : w.tile_deq_bytes;
@@ -1634,8 +1715,13 @@ struct GlimmerEngine::Impl {
         }
 
         const bool reuse_lm_q8 = (all_rows || T == 1) && w.q8_1_valid;
+        const bool use_soa_draft_lm = use_bitplane_head && model.df_cfg.enabled &&
+            model.draft_device == w.dev && model.output_weight_draft.d_ptr &&
+            model.output_weight_draft.d_ptr != model.output_weight.d_ptr &&
+            repacked_ptrs_.count(model.output_weight_draft.d_ptr) > 0;
+        const GpuMatrix& lm_mat = use_soa_draft_lm ? model.output_weight_draft : model.output_weight;
         prof_op_cat = 5;
-        project(w, model.output_weight, logit_x, w.logits, logit_rows, reuse_lm_q8);
+        project(w, lm_mat, logit_x, w.logits, logit_rows, reuse_lm_q8);
         prof_op_cat = -1;
 
         if (logit_mode == LogitMode::LastGreedyArgmax || logit_mode == LogitMode::AllGreedyArgmax) {
@@ -1651,7 +1737,7 @@ struct GlimmerEngine::Impl {
     }
 
     // ---- Solo Forward Pass ----
-    void forward_target_body(int T, LogitMode logit_mode, bool capture_taps) {
+    void forward_target_body(int T, int pos0, LogitMode logit_mode, bool capture_taps) {
         const auto& cfg = model.cfg;
         const int H = cfg.n_embd;
         const int q_dim = cfg.n_head * cfg.head_dim;
@@ -1719,11 +1805,22 @@ struct GlimmerEngine::Impl {
                     project(w, lw.wk, w.x_norm, w.k_buf, T, reuse_q8);
                     project(w, lw.wv, w.x_norm, w.v_buf, T, true);
                 }
-                sycl_kernels::launch_qk_norm_rope_kv(
-                    *w.q, lfmt, nullptr, w.k_buf, w.v_buf, kv_stacked,
-                    lw.q_norm.d_ptr, lw.k_norm.d_ptr, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
-                    w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
-                    cfg.rms_eps, cfg.rope_base, use_rope, kv_cap, true);
+                if (!use_rope && use_w2_kv5_global) {
+                    sycl_kernels::launch_qk_norm_rope_only(
+                        *w.q, nullptr, w.k_buf, kv_stacked,
+                        lw.q_norm.d_ptr, lw.k_norm.d_ptr, w.d_pos, T,
+                        cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, false, true);
+                    sycl_kernels::launch_w2_kv5_append(
+                        *w.q, w.k_buf, w.v_buf, kv_stacked,
+                        w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
+                        T, cfg.n_kv, cfg.head_dim, max_ctx, pos0);
+                } else {
+                    sycl_kernels::launch_qk_norm_rope_kv(
+                        *w.q, lfmt, nullptr, w.k_buf, w.v_buf, kv_stacked,
+                        lw.q_norm.d_ptr, lw.k_norm.d_ptr, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
+                        w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                        cfg.rms_eps, cfg.rope_base, use_rope, kv_cap, true);
+                }
                 break;
             }
 
@@ -1744,22 +1841,38 @@ struct GlimmerEngine::Impl {
             double ta0 = 0.0;
             if (time_attn) { w.q->wait(); ta0 = now_sec(); }
 
-            sycl_kernels::launch_qk_norm_rope_kv(
-                *w.q, lfmt, w.q_buf, w.k_buf, w.v_buf, kv_stacked,
-                lw.q_norm.d_ptr, lw.k_norm.d_ptr, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
-                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
-                cfg.rms_eps, cfg.rope_base, use_rope, kv_cap, true);
-
-            // Keep splits identical for T=1 and T=2..64 so plain decode, DF2, and Wide-32/64 Suffix verify are 100% bit-exact!
-            const int splits = (sw_win > 0 && sw_win <= 2048) ? 2 : kv_splits_t16;
+            const bool layer_w2_kv5 = (!use_rope && use_w2_kv5_global);
             const bool can_fuse_wo = ((q_dim & 31) == 0) && will_use_q8_1_proj(lw.wo, T);
-            const bool fuse_in_reduce = (T <= 64) && can_fuse_wo;
-            sycl_kernels::launch_solo_attention(
-                *w.q, lfmt, w.q_buf, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
-                w.attn_out, w.kv_part_o, w.kv_part_m, w.kv_part_l, w.d_pos,
-                T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale, splits,
-                fuse_in_reduce ? w.attn_gate : nullptr,
-                fuse_in_reduce ? w.q8_1 : nullptr);
+            bool fuse_in_reduce = (T <= 64) && can_fuse_wo && !layer_w2_kv5;
+
+            if (layer_w2_kv5) {
+                sycl_kernels::launch_qk_norm_rope_only(
+                    *w.q, w.q_buf, w.k_buf, kv_stacked,
+                    lw.q_norm.d_ptr, lw.k_norm.d_ptr, w.d_pos, T,
+                    cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, false, true);
+                sycl_kernels::launch_w2_kv5_append(
+                    *w.q, w.k_buf, w.v_buf, kv_stacked,
+                    w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
+                    T, cfg.n_kv, cfg.head_dim, max_ctx, pos0);
+                sycl_kernels::launch_w2_kv5_solo_attention(
+                    *w.q, w.q_buf, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
+                    w.attn_out, pos0, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, max_ctx, attn_scale);
+            } else {
+                sycl_kernels::launch_qk_norm_rope_kv(
+                    *w.q, lfmt, w.q_buf, w.k_buf, w.v_buf, kv_stacked,
+                    lw.q_norm.d_ptr, lw.k_norm.d_ptr, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
+                    w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                    cfg.rms_eps, cfg.rope_base, use_rope, kv_cap, true);
+
+                // Keep splits identical for T=1 and T=2..64 so plain decode, DF2, and Wide-32/64 Suffix verify are 100% bit-exact!
+                const int splits = (sw_win > 0 && sw_win <= 2048) ? 2 : kv_splits_t16;
+                sycl_kernels::launch_solo_attention(
+                    *w.q, lfmt, w.q_buf, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
+                    w.attn_out, w.kv_part_o, w.kv_part_m, w.kv_part_l, w.d_pos,
+                    T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale, splits,
+                    fuse_in_reduce ? w.attn_gate : nullptr,
+                    fuse_in_reduce ? w.q8_1 : nullptr);
+            }
 
             if (fuse_in_reduce) {
                 w.q8_1_valid = true;
@@ -1847,7 +1960,7 @@ struct GlimmerEngine::Impl {
             sycl_kernels::launch_set_int(*ws[d].q, ws[d].d_pos, pos0);
         }
         note_target_kv_write(pos0, T);
-        forward_target_body(T, logit_mode, capture_taps);
+        forward_target_body(T, pos0, logit_mode, capture_taps);
     }
 
     void forward_target_embeddings(const float* emb_f32, int T, int pos0, LogitMode logit_mode, bool capture_taps) {
@@ -1865,7 +1978,7 @@ struct GlimmerEngine::Impl {
             sycl_kernels::launch_set_int(*ws[d].q, ws[d].d_pos, pos0);
         }
         note_target_kv_write(pos0, T);
-        forward_target_body(T, logit_mode, capture_taps);
+        forward_target_body(T, pos0, logit_mode, capture_taps);
     }
 
     // ---- DFlash-2 Tap Ingest & Proposal ----
