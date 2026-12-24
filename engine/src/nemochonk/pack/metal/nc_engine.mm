@@ -3662,6 +3662,7 @@ static void run_spec(Engine& eng, const std::string& name, const std::vector<int
 #include <mutex>
 #include <thread>
 #include <condition_variable>
+#include "strata/core/serve_stop_bound.hpp"
 
 namespace {
 struct SamplerCfg {
@@ -3824,7 +3825,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
     reader.detach();
     printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=metal gpus=1 blocks=%zu vocab=262144 chunk=%u vram_experts=14336/14336 mtp=%d spec=%s pack=%s\n",
            eng.lids.size(), eng.TMAX, (spec_on && !spec_force_off) ? 1 : 0, (spec_on && !spec_force_off) ? "dmtp5-k1-greedy" : "off", pack_name.c_str());
-    printf("READY %u stop\n", ctx);
+    printf("READY %u stop hold\n", ctx);
     fflush(stdout);
     std::vector<int> cached;  // tokens whose effect is in the engine state
     std::string line;
@@ -3838,8 +3839,30 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         int max_new = 0;
         ss >> max_new;
         SamplerCfg sc;
+        int hold_n = -1, hold_id = -1;
         bool prefill_only = false;
         std::string idstr;
+        auto parse_hold = [](const std::string& val, int& out_n, int& out_id) -> bool {
+            const size_t colon = val.find(':');
+            if (colon == std::string::npos || colon == 0 || colon + 1 >= val.size()) return false;
+            auto parse_nn = [](const std::string& str, int& out) -> bool {
+                if (str.empty()) return false;
+                long long acc = 0;
+                for (char c : str) {
+                    if (c < '0' || c > '9') return false;
+                    acc = acc * 10 + (c - '0');
+                    if (acc > 2147483647LL) return false;
+                }
+                out = int(acc);
+                return true;
+            };
+            int hn = -1, hid = -1;
+            if (!parse_nn(val.substr(0, colon), hn) || !parse_nn(val.substr(colon + 1), hid)) return false;
+            if (hn <= 0 || hid < 0) return false;
+            out_n = hn;
+            out_id = hid;
+            return true;
+        };
         while (ss >> tok) {
             auto eq = tok.find('=');
             if (eq == std::string::npos) { idstr = tok; break; }
@@ -3850,6 +3873,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
             else if (k == "top_k") sc.top_k = atoi(v.c_str());
             else if (k == "seed") sc.seed = strtoull(v.c_str(), nullptr, 10);
             else if (k == "prefill") prefill_only = atoi(v.c_str()) != 0;
+            else if (k == "hold") parse_hold(v, hold_n, hold_id);
         }
         std::vector<int> ids;
         {
@@ -3933,6 +3957,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         std::string finish = "length";
         int made = 0, mtp_acc = 0, mtp_drafted = 0;
         double decode_ms = 0.0;
+        auto hold = strata::core::slot_hold_from(hold_n, hold_id, hold_n > 0 && hold_id >= 0);
         if (stopped) {
             finish = "stopped";
         } else if (prefill_only || max_new <= 0) {
@@ -3945,8 +3970,10 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                 printf("T %d\n", t);
                 fflush(stdout);
                 ++made;
+                strata::core::slot_hold_emitted(hold, t);
                 if (t == eos_id) { finish = "stop"; return true; }
                 if (made >= max_new) { finish = "length"; return true; }
+                if (strata::core::slot_hold_reached(hold, made, max_new)) { finish = "hold"; return true; }
                 if (lq.take_stop()) { finish = "stopped"; return true; }
                 return false;
             };
@@ -3959,9 +3986,11 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                 id<MTLCommandBuffer> prev = nil;
                 int prev_slot = 0, g = 0; double gpu_s = 0.0; const double tw0 = now_s();
                 for (;;) {
+                    const int cap_steps = int(strata::core::slot_cap(max_new, hold)) - made0;
+                    const bool can_submit = (g < cap_steps) && (!hold.on || !prev || g + 1 < cap_steps);
                     id<MTLCommandBuffer> cb = nil;
                     int slot = 0;
-                    if (g < max_new - made0) { ++g; slot = g & 7; cb = eng.submit_decode(p, slot); ++p; }
+                    if (can_submit) { ++g; slot = g & 7; cb = eng.submit_decode(p, slot); ++p; }
                     bool fin = false;
                     if (prev) {
                         [prev waitUntilCompleted];
@@ -3977,7 +4006,11 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                         if (cb) { [cb waitUntilCompleted]; if ([cb error]) { fprintf(stderr, "command buffer error (serve pipeline)\n"); exit(5); } }
                         break;
                     }
-                    if (!cb) break;
+                    if (!cb) {
+                        const int new_cap = int(strata::core::slot_cap(max_new, hold)) - made0;
+                        if (g < new_cap) continue;
+                        break;
+                    }
                 }
                 if (getenv("NC_SERVE_STATS")) fprintf(stderr, "[serve plain] %d steps wall %.2f ms/step gpu %.2f ms/step\n", g, (now_s() - tw0) * 1e3 / std::max(g, 1), gpu_s * 1e3 / std::max(g - 1, 1));
                 for (int i = 0; i < g; ++i) cached.push_back(E[i]);  // the inputs of the steps that ran
@@ -4006,7 +4039,9 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                 while (!fin) {
                     ((int*)[eng.IDS contents])[0] = cur;
                     const double tr0 = now_s();
-                    const uint32_t ak = eng.run_spec_round(Tc, Lm, ppos, k, eos_id);
+                    const int64_t hold_rem = strata::core::slot_cap(max_new, hold) - made;
+                    const uint32_t rk = hold.on ? uint32_t(std::max<int64_t>(1, std::min<int64_t>(k, hold_rem - 1))) : k;
+                    const uint32_t ak = eng.run_spec_round(Tc, Lm, ppos, rk, eos_id);
                     tr_sum += now_s() - tr0;
                     const int* g = (const int*)[eng.OUTTOK contents];
                     const int* d = (const int*)[eng.IDS contents];
@@ -4065,8 +4100,10 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                 printf("T %d\n", tokn);
                 fflush(stdout);
                 ++made;
+                strata::core::slot_hold_emitted(hold, tokn);
                 if (tokn == eos_id) { finish = "stop"; break; }
                 if (made >= max_new) { finish = "length"; break; }
+                if (strata::core::slot_hold_reached(hold, made, max_new)) { finish = "hold"; break; }
                 if (lq.take_stop()) { finish = "stopped"; break; }
                 ((int*)[eng.IDS contents])[0] = tokn;
                 eng.run(1, pos, 0, 1, true);

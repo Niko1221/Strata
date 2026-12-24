@@ -441,7 +441,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
                 (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0,
                 conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0);
-    std::printf("READY %d stop\n", e.max_ctx);
+    std::printf("READY %d stop hold\n", e.max_ctx);
     std::fflush(stdout);
 
     std::vector<NcxCkpt> cks;
@@ -574,10 +574,32 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         max_new = std::max(0, std::atoi(mn.c_str()));
         float temp = 0.f, top_p = 1.f, min_p = 0.005f;
         int top_k = 0;
+        int hold_n = -1, hold_id = -1;
         uint64_t seed = 42;
         bool prefill_only = false;
         std::vector<std::string> image_paths;
         std::string tok, csv, predcsv;
+        auto parse_hold = [](const std::string& val, int& out_n, int& out_id) -> bool {
+            const size_t colon = val.find(':');
+            if (colon == std::string::npos || colon == 0 || colon + 1 >= val.size()) return false;
+            auto parse_nn = [](const std::string& s, int& out) -> bool {
+                if (s.empty()) return false;
+                long long acc = 0;
+                for (char c : s) {
+                    if (c < '0' || c > '9') return false;
+                    acc = acc * 10 + (c - '0');
+                    if (acc > 2147483647LL) return false;
+                }
+                out = (int)acc;
+                return true;
+            };
+            int hn = -1, hid = -1;
+            if (!parse_nn(val.substr(0, colon), hn) || !parse_nn(val.substr(colon + 1), hid)) return false;
+            if (hn <= 0 || hid < 0) return false;
+            out_n = hn;
+            out_id = hid;
+            return true;
+        };
         while (iss >> tok) {
             const size_t eq = tok.find('=');
             if (eq == std::string::npos) { csv = tok; continue; }
@@ -590,6 +612,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             else if (k == "prefill") prefill_only = std::atoi(v.c_str()) != 0;
             else if (k == "image") image_paths.push_back(ncx_pct_decode(v));
             else if (k == "predict") predcsv = v;  // nc-fastmtp: predicted output (token ids): a draft source of the verify loop
+            else if (k == "hold") parse_hold(v, hold_n, hold_id);
         }
         if (prefill_only) max_new = 0;
         std::vector<int> ids;
@@ -822,6 +845,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         int next = pick();
         int gen_cnt = 0;
         const char* finish = "length";
+        auto hold = strata::core::slot_hold_from(hold_n, hold_id, hold_n > 0 && hold_id >= 0);
         const double tg0 = now_s();
         unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
         unsigned long long mtp_drafted = 0, mtp_accepted = 0, mtp_used = 0, mtp_cycles = 0, mtp_emitted = 0;
@@ -870,7 +894,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::printf("T %d\n", y);
             std::fflush(stdout);
             ++gen_cnt;
+            strata::core::slot_hold_emitted(hold, y);
             if (y == 2) finish = "stop";
+            else if (strata::core::slot_hold_reached(hold, gen_cnt, max_new)) finish = "hold";
             std::function<int(int)> row_sampler;
             if (temp > 0.f) {
                 row_sampler = [&](int r) -> int {
@@ -879,16 +905,26 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
             while (std::strcmp(finish, "length") == 0 && gen_cnt < max_new && e.pos + 2 < e.max_ctx) {
                 if (stop_req()) { finish = "stopped"; break; }
+                const int step_budget = (int)(strata::core::slot_cap(max_new, hold) - gen_cnt);
+                if (step_budget <= 0) {
+                    if (strata::core::slot_hold_reached(hold, gen_cnt, max_new)) finish = "hold";
+                    break;
+                }
                 S.cfg.max_t = std::max(1, std::min(e.acfg.spec_max_t, e.max_ctx - e.pos - 1));
                 bool stop = false;
-                const int n = spec2_cycle(S, y, max_new - gen_cnt, emitted, stop, row_sampler);
+                const int n = spec2_cycle(S, y, step_budget, emitted, stop, row_sampler);
                 live.push_back(y);  // y was fed
                 for (int i = 0; i + 1 < n; ++i) live.push_back(emitted[(size_t)i]);  // so were the accepted drafts; the last emitted token is not fed yet
-                for (int i = 0; i < n; ++i) { std::printf("T %d\n", emitted[(size_t)i]); ++gen_cnt; }
+                for (int i = 0; i < n; ++i) {
+                    std::printf("T %d\n", emitted[(size_t)i]);
+                    ++gen_cnt;
+                    strata::core::slot_hold_emitted(hold, emitted[(size_t)i]);
+                }
                 std::fflush(stdout);
                 if (n <= 0) break;
                 y = emitted.back();
                 if (stop || y == 2) { finish = (y == 2) ? "stop" : "length"; break; }
+                if (strata::core::slot_hold_reached(hold, gen_cnt, max_new)) { finish = "hold"; break; }
             }
             e.cpu_experts_on = cpu_prev;
             if (e.mtp.anchor_ready) { --e.mtp.mpos; e.mtp.anchor_ready = false; }
@@ -900,14 +936,16 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             mtp_cycles = S.st.plain + S.st.used[0] + S.st.used[1] + S.st.used[2];
             mtp_emitted = S.st.emitted;
             next = -1;
-            if (gen_cnt >= max_new && std::strcmp(finish, "stop") != 0 && std::strcmp(finish, "stopped") != 0) finish = "length";
+            if (gen_cnt >= max_new && std::strcmp(finish, "stop") != 0 && std::strcmp(finish, "stopped") != 0 && std::strcmp(finish, "hold") != 0) finish = "length";
         }
         while (next >= 0 && gen_cnt < max_new) {
             if (stop_req()) { finish = "stopped"; break; }
             std::printf("T %d\n", next);
             std::fflush(stdout);
             ++gen_cnt;
+            strata::core::slot_hold_emitted(hold, next);
             if (next == 2) { finish = "stop"; break; }
+            if (strata::core::slot_hold_reached(hold, gen_cnt, max_new)) { finish = "hold"; break; }
             if (gen_cnt >= max_new || e.pos + 1 >= e.max_ctx) { finish = "length"; break; }
             e.forward(&next, 1);
             live.push_back(next);
