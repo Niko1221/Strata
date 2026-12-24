@@ -122,16 +122,16 @@ std::string meta_str_or(const gguf::File& f, const char* key, const std::string&
 
 std::string verify_engram_shard(const Model& m) {
     // 1) Cross-check Shard-1 vs Shard-2 model metadata (general.name) to catch Hy4.0 / Hy4.1 mixups immediately.
-    const std::string s1_name = meta_str_or(m.tensors, "general.name", m.path);
+    const std::string s1_name = meta_str_or(m.tensors, "general.name", m.shard1_path);
     std::string s2_name;
     {
         gguf::File sf;
         std::string gerr;
         if (sf.open(m.engram_path, gerr)) s2_name = meta_str_or(sf, "general.name", "");
     }
-    const bool s1_is_41 = looks_hy41(s1_name) || looks_hy41(m.path) || s1_name == "Bf16";
+    const bool s1_is_41 = looks_hy41(s1_name) || looks_hy41(m.shard1_path) || s1_name == "Bf16";
     const bool s2_is_40 = looks_hy40(s2_name) || looks_hy40(m.engram_path);
-    const bool s1_is_40 = looks_hy40(s1_name) || looks_hy40(m.path);
+    const bool s1_is_40 = looks_hy40(s1_name) || looks_hy40(m.shard1_path);
     const bool s2_is_41 = looks_hy41(s2_name) || looks_hy41(m.engram_path);
     if (s1_is_41 && s2_is_40)
         return "Engram Shard-2 mixup detected: Shard-1 is Hy4.1 (" + s1_name + ") but Shard-2 (" + m.engram_path +
@@ -280,11 +280,24 @@ std::string EngramSupply::issue(const int32_t* tokens, const int32_t* pos, const
     const double t_hash = now_us();
     n_tok_ = n_tok;
     std::string err;
+    std::vector<uint8_t> ple_zero((size_t) std::max(0, n_tok), 0);
+    // PR #50903 / FlashEngram parity: zero engram_output at image_pad (120120), video_pad (120124), and
+    // ple_pad (120002 / pad_token) while leaving 120120/120124 intact inside `prev` n-gram history.
+    constexpr int32_t kImagePadTok = 120120;
+    constexpr int32_t kVideoPadTok = 120124;
+    for (int i = 0; i < n_tok; ++i) {
+        const int32_t tk = tokens[i];
+        if (tk == kImagePadTok || tk == kVideoPadTok || tk == 120002) ple_zero[(size_t) i] = 1;
+    }
     for (Table* t : tables_) {
+        // Also zero if a checkpoint uses a custom pad_token id.
+        for (int i = 0; i < n_tok; ++i)
+            if ((int64_t) tokens[i] == t->p.pad_token) ple_zero[(size_t) i] = 1;
         // The hash stays on this thread: it is a few hundred multiplications, it is the part that must be
         // bit-exact (engram.hpp lists four ways to get it wrong), and keeping it here means the worker does
         // nothing but read.
-        if (!hy4_flash::engram_row_ids(t->p, tokens, pos, prev, nullptr, n_tok, t->ids, t->valid, err))
+        if (!hy4_flash::engram_row_ids(t->p, tokens, pos, prev, ple_zero.empty() ? nullptr : ple_zero.data(), n_tok,
+                                       t->ids, t->valid, err))
             return "Engram block " + std::to_string(t->block_id) + ": " + err;
         t->rows.assign(t->ids.size() * (size_t) row_bytes_, 0);
         t->err.clear();

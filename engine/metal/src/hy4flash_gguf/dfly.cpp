@@ -20,6 +20,7 @@
 #include <random>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_set>
 
 namespace strata::hy4_flash {
 namespace {
@@ -848,33 +849,102 @@ std::string dfly_speculative_decode(Forward& fw, Dfly21& dfly, std::vector<int32
             while (acc < kk && drafts[acc] == varg[acc]) ++acc;
             bonus = varg[acc];
         } else {
-            // Lossless SpecInfer verification against target distribution (draft proposal is deterministic argmax q=1):
-            // Accept draft d_j with probability p_target(d_j); on first rejection sample from residual target dist.
+            // Exact lossless SpecInfer verification against the filtered target distribution (matching Sampler::pick
+            // verbatim: excluded_token, repeat_penalty over repeat_last, temperature, top_k, softmax, top_p).
+            // Since DFly2.1's draft proposal is deterministic argmax (q(d_j) = 1), accepting d_j with probability
+            // p_target(d_j) and on rejection sampling from p_target(v != d_j) / (1 - p_target(d_j)) is 100% lossless!
+            auto build_filtered_dist = [&](const float* row, const std::vector<int32_t>& hist,
+                                           std::vector<std::pair<float, int32_t>>& cand) -> bool {
+                cand.clear();
+                cand.reserve((size_t) vocab);
+                for (int v = 0; v < vocab; ++v) {
+                    if (!std::isfinite(row[v])) return false;
+                    if (v != scfg.excluded_token) cand.emplace_back(row[v], (int32_t) v);
+                }
+                if (cand.empty()) return false;
+                if (scfg.repeat_penalty != 1.0f && scfg.repeat_last > 0 && !hist.empty()) {
+                    const size_t from = hist.size() > (size_t) scfg.repeat_last
+                                            ? hist.size() - (size_t) scfg.repeat_last
+                                            : 0;
+                    std::unordered_set<int32_t> seen(hist.begin() + (long) from, hist.end());
+                    for (auto& c : cand)
+                        if (seen.count(c.second) != 0)
+                            c.first = c.first > 0.0f ? c.first / scfg.repeat_penalty : c.first * scfg.repeat_penalty;
+                }
+                const float inv_t = 1.0f / std::max(scfg.temperature, 1e-6f);
+                if (inv_t != 1.0f)
+                    for (auto& c : cand) c.first *= inv_t;
+                const size_t tk = scfg.top_k > 0 ? std::min<size_t>((size_t) scfg.top_k, cand.size()) : cand.size();
+                const auto order = [](const std::pair<float, int32_t>& x, const std::pair<float, int32_t>& y) {
+                    return x.first > y.first || (x.first == y.first && x.second < y.second);
+                };
+                if (tk == cand.size()) std::sort(cand.begin(), cand.end(), order);
+                else std::partial_sort(cand.begin(), cand.begin() + (long) tk, cand.end(), order);
+                cand.resize(tk);
+                const float mx = cand[0].first;
+                double sum = 0.0;
+                for (auto& c : cand) {
+                    c.first = std::exp(c.first - mx);
+                    sum += (double) c.first;
+                }
+                if (!(sum > 0.0)) {
+                    cand.resize(1);
+                    cand[0].first = 1.0f;
+                    return true;
+                }
+                for (auto& c : cand) c.first = (float) ((double) c.first / sum);
+                if (scfg.top_p < 1.0f) {
+                    double cum = 0.0;
+                    size_t keep = 0;
+                    for (; keep < cand.size(); ++keep) {
+                        cum += (double) cand[keep].first;
+                        if (cum >= (double) scfg.top_p) { ++keep; break; }
+                    }
+                    if (keep == 0) keep = 1;
+                    cand.resize(keep);
+                    double renorm = 0.0;
+                    for (const auto& c : cand) renorm += (double) c.first;
+                    if (renorm > 0.0)
+                        for (auto& c : cand) c.first = (float) ((double) c.first / renorm);
+                }
+                return true;
+            };
             const float* tlog = fw.logits();
-            const float inv_t = 1.0f / std::max(scfg.temperature, 1e-6f);
+            std::vector<std::pair<float, int32_t>> cand;
+            std::vector<int32_t> hcur = seq;
             for (int j = 0; j < kk; ++j) {
                 const float* row = tlog + (size_t) j * (size_t) vocab;
-                float mx = -INFINITY;
-                for (int v = 0; v < vocab; ++v)
-                    if (row[v] > mx) mx = row[v];
-                if (!std::isfinite(mx))
+                if (!build_filtered_dist(row, hcur, cand))
                     return std::string(Forward::kNonfinite) + ": non-finite target logits";
-                double sum = 0.0;
-                for (int v = 0; v < vocab; ++v) sum += std::exp((double) ((row[v] - mx) * inv_t));
-                const float p_draft = (float) (std::exp((double) ((row[drafts[j]] - mx) * inv_t)) / sum);
+                float p_draft = 0.0f;
+                for (const auto& c : cand)
+                    if (c.second == drafts[j]) { p_draft = c.first; break; }
                 if (u01(spec_rng) <= p_draft) {
+                    hcur.push_back(drafts[j]);
                     ++acc;
                 } else {
-                    // Sample bonus token from target distribution excluding the rejected deterministic mass
-                    std::vector<float> adj(row, row + vocab);
-                    adj[(size_t) drafts[j]] = -INFINITY;
-                    bonus = (int32_t) sampler.pick(adj.data(), vocab, seq);
+                    // Exact residual distribution: p_target(v != d_j) / (1 - p_target(d_j))
+                    double rem = 0.0;
+                    for (const auto& c : cand)
+                        if (c.second != drafts[j]) rem += (double) c.first;
+                    if (rem <= 0.0) {
+                        bonus = drafts[j];
+                    } else {
+                        const double target_u = (double) u01(spec_rng) * rem;
+                        double cum = 0.0;
+                        bonus = cand.back().second;
+                        for (const auto& c : cand) {
+                            if (c.second == drafts[j]) continue;
+                            cum += (double) c.first;
+                            if (target_u <= cum) { bonus = c.second; break; }
+                        }
+                    }
                     break;
                 }
             }
             if (acc == kk) {
                 const float* brow = tlog + (size_t) kk * (size_t) vocab;
-                bonus = (int32_t) sampler.pick(brow, vocab, seq);
+                bonus = (int32_t) sampler.pick(brow, vocab, hcur);
             }
         }
 
