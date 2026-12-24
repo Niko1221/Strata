@@ -745,7 +745,7 @@ inline float iq_dot_sb_host(int code, const uint8_t* sb, const float* x) noexcep
                     acc += dl * s;
                 }
             }
-            break;
+            return acc;
         }
         case DC_IQ1_M: {
             const uint8_t* qs = sb;
