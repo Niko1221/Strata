@@ -2207,13 +2207,15 @@ void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, in
     k_gemv_iq<float><<<(N + 7) / 8, 256, 0, st>>>(code, raw, x, M, N, K, 0, 0.0f, y);
 }
 
-#if !defined(STRATA_USE_HIP)
 void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],
                        const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
                        const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    hipiq::launch_gdp_in_iq6_hip(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st);
+#else
     iqtrunk::launch_gdp_in_iq6_impl(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st);
-}
 #endif
+}
 
 __global__ void k_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1, int n1,
                               const __nv_bfloat16* a2, int n2, const __nv_bfloat16* a3, int n3,
