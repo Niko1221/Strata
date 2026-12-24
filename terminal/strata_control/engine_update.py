@@ -516,7 +516,7 @@ def _flow_control_handoff(ctx: "updater.Context", say: Callable[[str], None], em
         except OSError as exc:
             return {"exit_code": 6, "results": [{"component": "engine", "status": "failed", "changed": False,
                                                  "error": f"Control {ver} was installed, but could not start automatically ({exc}). Run `strata update` again."}]}
-        final = None
+        final = error = None
         for raw in (done.stdout or "").splitlines():
             raw = raw.strip()
             if not raw:
@@ -527,13 +527,18 @@ def _flow_control_handoff(ctx: "updater.Context", say: Callable[[str], None], em
                 continue
             if "results" in ev:
                 final = ev
+            elif isinstance(ev.get("error"), dict):
+                error = ev["error"].get("message")
             elif ev.get("event"):
                 emit(ev)
                 if ev.get("event") == "phase" and ev.get("message"):
                     say(str(ev["message"]))
         if isinstance(final, dict):
             return {"exit_code": int(final.get("exit_code", done.returncode)), "results": list(final.get("results") or [])}
-        return {"exit_code": done.returncode, "results": []}
+        if done.returncode == 0:
+            return {"exit_code": 0, "results": []}
+        return {"exit_code": done.returncode, "results": [{"component": "engine", "status": "failed", "changed": False,
+                                                           "error": error or f"the update ended with code {done.returncode}. Run `strata update` again."}]}
     return handoff
 
 
