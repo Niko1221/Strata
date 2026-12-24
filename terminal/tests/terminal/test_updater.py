@@ -454,7 +454,7 @@ class EngineUpdate(UpdaterCase):
 
     def test_a_broken_installed_engine_is_replaced_by_a_good_one(self):
         folder = self.install_current("0.1.46")
-        library = next(p for p in folder.iterdir() if p.name.startswith(("cudart", "libcudart", "libggml")))
+        library = folder / self.family["library"]
         body = bytearray(library.read_bytes())
         body[5] ^= 0xFF
         library.write_bytes(bytes(body))
@@ -917,7 +917,7 @@ class Cli(UpdaterCase):
         target = self.components / "engine" / folder.name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(folder, target)
-        library = next(p for p in target.iterdir() if p.name.startswith(("cudart", "libcudart", "libggml")))
+        library = target / self.family["library"]
         body = bytearray(library.read_bytes())
         body[5] ^= 0xFF
         library.write_bytes(bytes(body))
