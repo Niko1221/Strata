@@ -592,26 +592,52 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
         is_uma = bool(hw.get("mac") or any(card.get("unified_gb") or card.get("uma") for card in cards))
         s.model = dsv41_fit.recommend(comp.main_vram_gb, comp.ram_gb or 64.0, is_uma=is_uma, gpus=max(1, len(cards)))
     ink_hw = hw
-    if s.family == "inkling-2-mini" and s.gpus:
-        usable_by_idx = {card.get("index"): card for card in comp.usable_gpus}
-        missing = [idx for idx in s.gpus if idx not in usable_by_idx]
-        if missing:
-            have_ids = ", ".join(str(card.get("index")) for card in comp.usable_gpus) or "none"
-            bad_ids = ", ".join(str(i) for i in missing)
-            notices.append(S.Notice("error", f"There is no card {bad_ids} that this build of Strata can use.",
-                                    f"Cards: {have_ids}."))
-            ink_hw = None
+    if s.family == "inkling-2-mini" and (s.gpus or s.gpu_roles):
+        if s.gpu_roles:
+            from strata_control import gpu_roles
+            role_cards = gpu_roles.rows(comp.gpus, comp.engine_vendor)
+            by_idx = {int(card.get("index")): card for card in role_cards if card.get("index") is not None}
+            named = {int(k): str(v) for k, v in s.gpu_roles.items()}
+            missing = [idx for idx in named if idx not in by_idx]
+            unusable = [idx for idx, r in named.items() if idx in by_idx and r != "off" and by_idx[idx].get("usable") is False]
+            if missing or unusable:
+                if missing and not comp.engine_vendor:
+                    have_ids = ", ".join(str(idx) for idx in sorted(by_idx)) or "none"
+                    bad_ids = ", ".join(str(i) for i in missing)
+                    notices.append(S.Notice("error", f"There is no card {bad_ids} that this build of Strata can use.",
+                                            f"Cards: {have_ids}."))
+                if unusable:
+                    bad_ids = ", ".join(str(i) for i in unusable)
+                    usable_ids = ", ".join(str(idx) for idx in sorted(by_idx) if by_idx[idx].get("usable") is not False) or "none"
+                    notices.append(S.Notice("error", f"Card {bad_ids} cannot be used by this build of Strata.",
+                                            f"Usable cards: {usable_ids}."))
+                ink_hw = None
+            else:
+                roles = gpu_roles.normalize({idx: named.get(idx, "off") for idx in by_idx}, role_cards)
+                main_cards = [by_idx[i] for i, r in roles.items() if r == "main"]
+                helper_cards = [by_idx[i] for i, r in roles.items() if r == "helper"]
+                ink_hw = {**hw, "gpus": main_cards + helper_cards}
         else:
-            selected = [usable_by_idx[idx] for idx in dict.fromkeys(s.gpus)]
-            ink_hw = {**hw, "gpus": selected}
+            usable_by_idx = {int(card.get("index")): card for card in comp.usable_gpus if card.get("index") is not None}
+            missing = [idx for idx in s.gpus if idx not in usable_by_idx]
+            if missing:
+                have_ids = ", ".join(str(idx) for idx in usable_by_idx) or "none"
+                bad_ids = ", ".join(str(i) for i in missing)
+                notices.append(S.Notice("error", f"There is no card {bad_ids} that this build of Strata can use.",
+                                        f"Cards: {have_ids}."))
+                ink_hw = None
+            else:
+                selected = [usable_by_idx[idx] for idx in dict.fromkeys(s.gpus)]
+                ink_hw = {**hw, "gpus": selected}
     if s.family == "inkling-2-mini" and not s.model and not s.model_path and ink_hw is not None:
         from strata_control import inkling_fit
-        cards = list(ink_hw.get("gpus") or []) if s.gpus else comp.usable_gpus
+        explicit_cards = bool(s.gpus or s.gpu_roles)
+        cards = list(ink_hw.get("gpus") or []) if explicit_cards else comp.usable_gpus
         unified = bool(hw.get("mac") or any(
             card.get("unified_gb") or card.get("uma") or card.get("unified") or card.get("unified_memory")
             for card in cards
         ))
-        vram = None if unified else (float(cards[0].get("vram_gb") or 0.0) if cards else comp.main_vram_gb)
+        vram = None if unified else (float(cards[0].get("vram_gb") or 0.0) if cards else (0.0 if explicit_cards else comp.main_vram_gb))
         extra_vram = 0.0 if unified else sum(float(card.get("vram_gb") or 0.0) for card in cards[1:])
         arch = str(cards[0].get("arch") or "") if cards else None
         igpu = bool(cards and (cards[0].get("igpu") or cards[0].get("integrated")))
@@ -645,13 +671,14 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
     if s.family and s.model:
         if s.family == "inkling-2-mini" and s.model:
             ctx_hw = ink_hw if ink_hw is not None else hw
+            explicit_ctx = bool((s.gpus or s.gpu_roles) and ink_hw is not None)
             if s.context is None:       # 128K, or the largest size that fits with one plain line saying so (owner, 2026-12-02)
-                dc = catalog.inkling_context(str(s.model), ctx_hw)
+                dc = catalog.inkling_context(str(s.model), ctx_hw, explicit_gpus=explicit_ctx)
                 s.context = dc["context"]
                 if dc["note"]:
                     notices.append(S.Notice("warn", dc["note"], ""))
             else:                       # a context named or saved (a preset) is never changed; refused only when it cannot load (nothing that ran in 0.2.24 is refused), else said
-                chk = catalog.inkling_context(str(s.model), ctx_hw, int(s.context))
+                chk = catalog.inkling_context(str(s.model), ctx_hw, int(s.context), explicit_gpus=explicit_ctx)
                 if chk["message"]:
                     notices.append(S.Notice("error" if chk["refuse"] else "warn", chk["message"], ""))
         elif s.context is None:
