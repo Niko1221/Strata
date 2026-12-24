@@ -78,6 +78,12 @@ void gu_ggml_one(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const
     }
 }
 
+// STRATA_CPU_IQ_EXACT1_DOWN: the same one-token rows on a single matrix (the down projection): ggml's AVX2 dot bit for bit.
+template <int TY> STRATA_ROWS_FN
+void dot_ggml_one(const uint8_t* w, size_t row_bytes, int n, const block_q8_K* y, float* out, int r0, int r1) {
+    for (int r = r0; r < r1; ++r) out[r] = row_dot_ggml_one<TY>(w + (size_t) r * row_bytes, n / QK_K, y);
+}
+
 template <int TY, int NT, bool EX = false> STRATA_ROWS_FN
 inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     const int pf = prefetch_distance();

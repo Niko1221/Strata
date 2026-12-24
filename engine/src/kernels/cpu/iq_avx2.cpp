@@ -495,6 +495,26 @@ void iq256_gu_rows_exact_one(int type, const uint8_t* blob, size_t gu_row, size_
     }
 }
 
+void iq256_rows_exact_one(int type, const uint8_t* w, size_t row_bytes, int n, const void* act, float* out, int r0, int r1) {
+    const auto* y = (const block_q8_K*) act;
+    const bool g = (iq256_variant() & kIq256Gather) != 0;
+#if STRATA_AVXVNNI
+    if (vnni_on()) {
+        if (type == 16) vnni::dot_ggml_one<16>(w, row_bytes, n, y, out, r0, r1);
+        else if (type == 17) vnni::dot_ggml_one<17>(w, row_bytes, n, y, out, r0, r1);
+        else if (type == 18) { if (g) vnni::dot_ggml_one<118>(w, row_bytes, n, y, out, r0, r1); else vnni::dot_ggml_one<18>(w, row_bytes, n, y, out, r0, r1); }
+        else if (type == 21) { if (g) vnni::dot_ggml_one<121>(w, row_bytes, n, y, out, r0, r1); else vnni::dot_ggml_one<21>(w, row_bytes, n, y, out, r0, r1); }
+        else if (type == 22) { if (g) vnni::dot_ggml_one<122>(w, row_bytes, n, y, out, r0, r1); else vnni::dot_ggml_one<22>(w, row_bytes, n, y, out, r0, r1); }
+        return;
+    }
+#endif
+    if (type == 16) plain::dot_ggml_one<16>(w, row_bytes, n, y, out, r0, r1);
+    else if (type == 17) plain::dot_ggml_one<17>(w, row_bytes, n, y, out, r0, r1);
+    else if (type == 18) { if (g) plain::dot_ggml_one<118>(w, row_bytes, n, y, out, r0, r1); else plain::dot_ggml_one<18>(w, row_bytes, n, y, out, r0, r1); }
+    else if (type == 21) { if (g) plain::dot_ggml_one<121>(w, row_bytes, n, y, out, r0, r1); else plain::dot_ggml_one<21>(w, row_bytes, n, y, out, r0, r1); }
+    else if (type == 22) { if (g) plain::dot_ggml_one<122>(w, row_bytes, n, y, out, r0, r1); else plain::dot_ggml_one<22>(w, row_bytes, n, y, out, r0, r1); }
+}
+
 int iq256_variant() noexcept {
     // STRATA_IQ256_GATHER=0/1 for every core; unset, where the calling thread's core gathers faster (per thread: a
     // hybrid CPU's pool runs on P- and E-cores).  AVX-VNNI where cpu_avxvnni_ok().  The same bits either way.

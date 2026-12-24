@@ -662,6 +662,75 @@ int native_gu_mt_min(int gu_type) {
     return iq3s_one && gu_type == 21 ? 1 : mt_min;
 }
 
+// STRATA_CPU_IQ_EXACT1_DOWN=1 (opt-in): ONE token of an IQ2_XXS / IQ2_XS / IQ3_XXS / IQ3_S / IQ2_S down matrix on the exact
+// one-token rows that STRATA_CPU_IQ_ALL_EXACT1 runs for gate/up (iq256_rows_exact_one: row_dot_ggml_one on one matrix), where the
+// generic one-row dot ran.  The same bits: checked once per type on this CPU against that dot; a type that differs is not used.
+// STRATA_CPU_IQ_EXACT1_TYPES picks the types for both (on a Ryzen 7 5700X3D: =16,18,21 for both; IQ2_S down is 4 % slower this way).
+// AVX2 CPUs without AVX-512.
+namespace {
+// STRATA_CPU_IQ_EXACT1_TYPES=16,18,21 (opt-in): only the listed ggml types take the exact rows, gate/up (with
+// STRATA_CPU_IQ_ALL_EXACT1=1) and down (with STRATA_CPU_IQ_EXACT1_DOWN=1); the others keep their one-token path.  Unset: every type.
+uint64_t exact1_types() {
+    static const uint64_t m = []() -> uint64_t {
+        const char* v = std::getenv("STRATA_CPU_IQ_EXACT1_TYPES");
+        if (v == nullptr || v[0] == '\0') return ~0ull;
+        uint64_t b = 0;
+        for (const char* p = v; *p;) {
+            const int t = std::atoi(p);
+            if (t >= 0 && t < 64) b |= 1ull << t;
+            while (*p && *p != ',') ++p;
+            if (*p) ++p;
+        }
+        return b;
+    }();
+    return m;
+}
+bool exact1_down_matches(int type) {   // synthetic rows (random bytes, sane f16 scales) against the pool's own one-row dot
+    const Tr tc = traits(type);
+    const Tr q8 = tc.has_dot() ? traits(tc.vec_dot_type) : Tr{};
+    if (!tc.has_dot() || !q8.has_from_float()) return false;
+    const int n = 2304, rows = 16;   // nine 256-value blocks
+    const size_t rb = row_size_of(type, n), bb = type_size_of(type);
+    if (rb == 0 || bb == 0) return false;
+    uint64_t st = 0x9E3779B97F4A7C15ull ^ (uint64_t) type;
+    auto next = [&st] { st ^= st << 13; st ^= st >> 7; st ^= st << 17; return st; };
+    std::vector<uint8_t> w(rb * rows), a(row_size_of(tc.vec_dot_type, n));
+    for (auto& b : w) b = (uint8_t) next();
+    for (size_t o = 0; o < w.size(); o += bb) {   // every one of these formats keeps its f16 scale in the block's first two bytes
+        const uint16_t d = fp16_bits(0.002f + 0.001f * (float) (next() % 16));
+        std::memcpy(&w[o], &d, sizeof d);
+    }
+    std::vector<float> x((size_t) n), o0(rows), o1(rows);
+    for (int k = 0; k < 3; ++k) {
+        for (auto& v : x) v = ((float) (next() % 2001) - 1000.0f) * 1e-3f;
+        q8.from_float(x.data(), a.data(), n);
+        for (int r = 0; r < rows; ++r) tc.dot(n, &o0[(size_t) r], w.data() + (size_t) r * rb, a.data());
+        iq256_rows_exact_one(type, w.data(), rb, n, a.data(), o1.data(), 0, rows);
+        if (std::memcmp(o0.data(), o1.data(), sizeof(float) * rows) != 0) return false;
+    }
+    return true;
+}
+bool exact1_down_on(int type) {
+    static const bool gate = [] {
+        const char* v = std::getenv("STRATA_CPU_IQ_EXACT1_DOWN");
+        if (v == nullptr || v[0] != '1' || v[1] != 0) return false;
+        return cpu_avx2_ok() && !cpu_avx512_ok() && !cpu_avx512bw_ok() && flavour_avx2() && flavour_f16c() && !flavour_avx512();
+    }();
+    if (!gate || type < 0 || type >= 64 || !((exact1_types() >> type) & 1)) return false;
+    if (type != 16 && type != 17 && type != 18 && type != 21 && type != 22) return false;
+    static std::once_flag once[5];
+    static bool ok[5];
+    const int k = type == 16 ? 0 : type == 17 ? 1 : type == 18 ? 2 : type == 21 ? 3 : 4;
+    std::call_once(once[k], [&] {
+        ok[k] = exact1_down_matches(type);
+        std::fprintf(stderr, ok[k] ? "strata ab: GATE=STRATA_CPU_IQ_EXACT1_DOWN active=1 (type %d)\n"
+                                   : "strata cpu: STRATA_CPU_IQ_EXACT1_DOWN: the one-token down rows of type %d differ from the "
+                                     "pool's dot on this CPU, not used\n", type);
+    });
+    return ok[k];
+}
+}  // namespace
+
 template <NativeArithmetic Arithmetic>
 void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
@@ -705,22 +774,10 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     }();
     // only where ggml's dot runs today (below the #152 multi-token rule): with STRATA_IQ_MT_MIN=1 a lone token keeps the
     // multi-token kernel, so a token's rows still do not depend on how many tokens share its expert
-    // STRATA_CPU_IQ_EXACT1_TYPES=16,18,21 (opt-in, with STRATA_CPU_IQ_ALL_EXACT1=1): only the listed ggml types take the exact
-    // rows, the others keep their one-token path.  Bitwise the same either way (every path is ggml's AVX2 dot bit for bit).
-    // Ryzen 7 5700X3D, q4_lite build, one thread, 2048 x 512, pool_rows_bench, one-token gate/up against the default path:
-    // exact rows IQ3_XXS -23 %, IQ3_S -14 %, IQ2_XXS -15 %, but IQ2_XS +4 %, IQ2_S +17 %.
-    static const uint64_t exact_types = []() -> uint64_t {
-        const char* v = std::getenv("STRATA_CPU_IQ_EXACT1_TYPES");
-        if (v == nullptr || v[0] == '\0') return ~0ull;
-        uint64_t m = 0;
-        for (const char* p = v; *p;) {
-            const int t = std::atoi(p);
-            if (t >= 0 && t < 64) m |= 1ull << t;
-            while (*p && *p != ',') ++p;
-            if (*p) ++p;
-        }
-        return m;
-    }();
+    // STRATA_CPU_IQ_EXACT1_TYPES (exact1_types): only the listed types.  Bitwise the same either way (every path is ggml's AVX2
+    // dot bit for bit).  Ryzen 7 5700X3D, q4_lite build, one thread, 2048 x 512, pool_rows_bench, one-token gate/up against the
+    // default path: exact rows IQ3_XXS -23 %, IQ3_S -14 %, IQ2_XXS -15 %, but IQ2_XS +4 %, IQ2_S +17 %.
+    const uint64_t exact_types = exact1_types();
     if (exact_one && nt == 1 && nt < native_gu_mt_min(f.gu_type) && avx2 && !cpu_avx512_ok() && ((exact_types >> f.gu_type) & 1) &&
         (f.gu_type == 16 || f.gu_type == 17 || f.gu_type == 18 || f.gu_type == 21 || f.gu_type == 22)) {
         static std::once_flag announced;
@@ -1055,6 +1112,10 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     static const bool nvfp4_256 = cpu_avx2_ok() && std::getenv("STRATA_NO_NVFP4_256") == nullptr;   // see above
     if (f.d_type == kNvfp4Type && nvfp4_256 && nvfp4_256_fits(n)) {
         nvfp4_256_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, sd);
+        return;
+    }
+    if (nt == 1 && f.tail_off == 0 && exact1_down_on(f.d_type)) {   // STRATA_CPU_IQ_EXACT1_DOWN: the same bits
+        iq256_rows_exact_one(f.d_type, blob + f.down_off, f.d_row, n, hq[0], out[0], r0, r1);
         return;
     }
     const Tr dot = traits(f.d_type);
