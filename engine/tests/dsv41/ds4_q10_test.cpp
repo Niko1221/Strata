@@ -403,6 +403,8 @@ void test_direct_gguf_and_3format_engram() {
         w.add_tensor("token_embd.weight", {256, 16}, 30, std::vector<uint8_t>(16 * 256 * 2, 0x3c));
         // Q5_K dense (qt=13: 176 B / 256 elems)
         w.add_tensor("blk.0.attn_q_a.weight", {256, 256}, 13, std::vector<uint8_t>(256 * 176, 0x11));
+        // Same matrix stored with unused higher dims of 1, as GSQ-RCO writes attn_output_b.
+        w.add_tensor("blk.0.attn_output_b.weight", {256, 256, 1, 1}, 13, std::vector<uint8_t>(256 * 176, 0x11));
         // Q1_0 3D routed experts (qt=41: 18 B / 128 elems -> 36 B/row * 256 rows = 9216 B/expert * 2 experts)
         const size_t exp_bytes = (size_t) 2 * 256 * (256 / 128) * 18;
         w.add_tensor("blk.0.ffn_gate_exps.weight", {256, 256, 2}, 41, std::vector<uint8_t>(exp_bytes, 0x55));
@@ -466,6 +468,12 @@ void test_direct_gguf_and_3format_engram() {
         std::string err;
         CHECK(load_direct_gguf(req, out, err), "load_direct_gguf (BF16 safetensors Engram) failed: %s", err.c_str());
 
+        auto it_wob = out.tensors.find("layers.0.attn.wo_b.weight");
+        CHECK(it_wob != out.tensors.end(), "missing layers.0.attn.wo_b.weight");
+        if (it_wob != out.tensors.end()) {
+            CHECK(it_wob->second.shape.size() == 2 && it_wob->second.shape[0] == 256 && it_wob->second.shape[1] == 256,
+                  "wo_b rank-4 [K,N,1,1] was not squeezed to 2D");
+        }
         auto it_w1 = out.tensors.find("layers.0.ffn.experts.1.w1.weight");
         CHECK(it_w1 != out.tensors.end(), "missing layers.0.ffn.experts.1.w1.weight");
         if (it_w1 != out.tensors.end()) {
