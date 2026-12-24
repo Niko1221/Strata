@@ -4,6 +4,7 @@
 // The two runtimes meet on pointers: strata::gpu owns the engine's device memory (a device pointer is its MTLBuffer's
 // gpuAddress) and exposes host_view(device_pointer); mtl::Context::wrap() adopts that address without copying and a
 // Dispatch names it through Arg::B().  See RIGS/m1002.md for the derivation.
+#include "ds4_msl.h"
 #include "mtl_rt.h"
 
 #include <strata/gpu/runtime.hpp>
@@ -33,7 +34,7 @@ bool ensure(mtl::Context& cx) {
     if (g_tried && g_lib < 0) return false;
     g_tried = true;
     // the kernel lives in its own file and is self-contained (metal_stdlib + strata_grids)
-    g_lib = cx.compile({"../src/engine/msl/ds4_quant.metal"}, "", false);
+    g_lib = cx.compile({engine_msl("ds4_quant.metal")}, "", false);
     if (g_lib < 0) {
         std::fprintf(stderr, "dsv41 metal: compiling ds4_quant.metal failed\n");
         return false;
@@ -78,7 +79,7 @@ int g_lib_init = -1;
 mtl::Context& shared_cx() {
     if (!g_init_cx) {
         g_init_cx = new mtl::Context();
-        g_lib_init = g_init_cx->compile({"../src/engine/msl/ds4_init.metal"}, "", false);
+        g_lib_init = g_init_cx->compile({engine_msl("ds4_init.metal")}, "", false);
         if (g_lib_init < 0) std::fprintf(stderr, "dsv41 metal: compiling ds4_init.metal failed\n");
     }
     return *g_init_cx;
