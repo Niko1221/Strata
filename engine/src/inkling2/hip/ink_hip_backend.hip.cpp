@@ -17,6 +17,7 @@
 #include "ink_vision.h"
 #include "ink_hip_ops.hip.h"
 #include "ink_hip_tree.hip.h"
+#include "ink_hip_gqa.hip.h"
 #include "ink_hip_moe_topup.hip.h"
 #include "ink_hip_blaslt.hpp"
 #include "ink_hip_hybrid.hpp"
@@ -1160,6 +1161,14 @@ public:
                                                                       !opts.kv_dtype_auto, kv_why).c_str());
         max_slots_ = std::max(1, std::min(kMaxParallelSlots, opts.parallel));
         max_ctx_ = std::max(256, opts.max_ctx);
+        if (const char* e = std::getenv("STRATA_INK_GQA_SHARED"); e != nullptr && e[0] == '1' && e[1] == '\0') {
+            const char* a = mem_info_.arch_name;
+            const bool gfx11 = std::strncmp(a, "gfx110", 6) == 0 && a[6] >= '0' && a[6] <= '3';
+            gqa_shared_ = gfx11 && r9700_ == nullptr && halo_ == nullptr && c_.n_head == 3 * c_.n_kv && c_.head_dim == 128;
+            std::fprintf(stderr, gqa_shared_ ? "[ink-hip] STRATA_INK_GQA_SHARED=1: global-visit attention of a one-token step and of a tree-verify window reads each K/V token once "
+                                               "for the 3 query heads of a group (and up to 4 rows); not bit-exact (reduction order)\n"
+                                             : "[ink-hip] STRATA_INK_GQA_SHARED=1 is taken on the generic gfx1100..gfx1103 path with 24 q / 8 kv heads of 128 only: off\n");
+        }
         // SWA KV ring. forward_batch_chunk stores K/V of all B batch tokens before attention reads the ring, so a
         // ring of exactly swa_win positions lets a later token of the same batch overwrite a key that an earlier
         // query of that batch still needs (ring slot (p - swa_win + j) % swa_win == (p + j) % swa_win).
@@ -7721,6 +7730,7 @@ private:
             !re(sc_k_dyn_, static_cast<size_t>(B) * c_.n_kv * 4 * 4) || !re(sc_v_dyn_, static_cast<size_t>(B) * c_.n_kv * 4 * 4) ||
             !re(sc_attn_out_, static_cast<size_t>(B) * q_dim * 4) ||
             !re(sc_splitkv_part_, static_cast<size_t>(std::max(B, 4)) * c_.n_head * 4 * 130 * 4) ||
+            (gqa_shared_ && !re(sc_gqa_part_, static_cast<size_t>(std::max(B, 4)) * c_.n_head * (gqa::kSplits + 1) * 130 * 4)) ||
             !re(sc_o_proj_, static_cast<size_t>(B) * D * 4) ||
             !re(sc_a_sconv_, static_cast<size_t>(B) * D * 4) || !re(sc_mlp_in_, static_cast<size_t>(B) * D * 4) ||
             !re(sc_mlp_f16_, static_cast<size_t>(moe_gu_cap) * D * sizeof(half_t)) ||
@@ -9714,6 +9724,24 @@ private:
                         kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
                         aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
                 }
+            } else if (gqa_shared_ && !is_swa && B == 1 && !exact_rows_) {
+                // STRATA_INK_GQA_SHARED: one K/V read for the 3 query heads of a group; the split count follows the position on the device (graph-safe)
+                float* gpart = reinterpret_cast<float*>(sc_gqa_part_.dev_ptr);
+                if (is_fp8) {
+                    k3_gqa_shared_part<1, 1><<<dim3(c_.n_kv, 1, gqa::kSplits), 256, 0, stream_>>>(
+                        q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), nullptr, pos_dev,
+                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                        reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                        nullptr, nullptr, gpart, 1, c_.n_head, c_.n_kv, c_.rel_extent, gqa::kSplits, gqa::kChunk);
+                } else {
+                    k3_gqa_shared_part<0, 1><<<dim3(c_.n_kv, 1, gqa::kSplits), 256, 0, stream_>>>(
+                        q, rbias, sinks, reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), nullptr, pos_dev,
+                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                        nullptr, nullptr, gpart, 1, c_.n_head, c_.n_kv, c_.rel_extent, gqa::kSplits, gqa::kChunk);
+                }
+                k3_gqa_shared_reduce<<<dim3(c_.n_head, 1), 32, 0, stream_>>>(gpart, gatea, aout, pos_dev, nullptr, 1, c_.n_head, gqa::kSplits, gqa::kChunk);
             } else if (B <= 4 || exact_rows_) {   // #6671: the one-token kernel for every verify row
                 // 2-Stage FlashDecoding Split-KV (96 blocks x 8 waves = 768 waves at B=1 -> saturates ALL CUs!)
                 float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
@@ -12412,7 +12440,26 @@ private:
                     B, c_.n_head, c_.n_kv, c_.head_dim, c_.d_rel, c_.rel_extent);
 
                 pm(3);
-                if (exact_rows_ && !is_fp8) {
+                if (gqa_shared_ && !is_swa && !exact_rows_ && B >= 2 && B <= gqa::kMaxRows) {
+                    // STRATA_INK_GQA_SHARED: up to 4 rows share a block; the window's own ancestors are the extra block (split index kSplits)
+                    float* gpart = reinterpret_cast<float*>(sc_gqa_part_.dev_ptr);
+                    const dim3 gg(c_.n_kv, (B + 3) / 4, gqa::kSplits + 1);
+                    if (is_fp8) {
+                        k3_gqa_shared_part<1, 4><<<gg, 256, 0, stream_>>>(
+                            q, rbias, sinks, nullptr, d_tm, pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                            reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                            tk_v, tv_v, gpart, B, c_.n_head, c_.n_kv, c_.rel_extent, gqa::kSplits, gqa::kChunk);
+                    } else {
+                        k3_gqa_shared_part<0, 4><<<gg, 256, 0, stream_>>>(
+                            q, rbias, sinks, nullptr, d_tm, pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                            tk_v, tv_v, gpart, B, c_.n_head, c_.n_kv, c_.rel_extent, gqa::kSplits, gqa::kChunk);
+                    }
+                    k3_gqa_shared_reduce<<<dim3(c_.n_head, B), 32, 0, stream_>>>(gpart, gatea, aout, pos_dev, d_tm, B, c_.n_head, gqa::kSplits, gqa::kChunk);
+                } else if (exact_rows_ && !is_fp8) {
                     float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
                     k3_flash_tree_splitkv_part<<<dim3(c_.n_head, B, 4), 256, 0, stream_>>>(
                         q, rbias, sinks, d_tm, pos_dev,
@@ -15203,7 +15250,7 @@ private:
         free_gpu_buffer(sc_q_); free_gpu_buffer(sc_k_raw_); free_gpu_buffer(sc_v_raw_); free_gpu_buffer(sc_k_conv_);
         free_gpu_buffer(sc_v_conv_); free_gpu_buffer(sc_r_raw_); free_gpu_buffer(sc_rel_bias_);
         free_gpu_buffer(sc_sinks_); free_gpu_buffer(sc_gate_a_); free_gpu_buffer(sc_k_dyn_); free_gpu_buffer(sc_v_dyn_);
-        free_gpu_buffer(sc_attn_out_); free_gpu_buffer(sc_splitkv_part_); free_gpu_buffer(sc_o_proj_); free_gpu_buffer(sc_a_sconv_);
+        free_gpu_buffer(sc_attn_out_); free_gpu_buffer(sc_splitkv_part_); free_gpu_buffer(sc_gqa_part_); free_gpu_buffer(sc_o_proj_); free_gpu_buffer(sc_a_sconv_);
         free_gpu_buffer(sc_mlp_in_); free_gpu_buffer(sc_mlp_f16_); free_gpu_buffer(sc_r_logits_);
         free_gpu_buffer(sc_topk_ids_); free_gpu_buffer(sc_topk_w_); free_gpu_buffer(sc_moe_act_);
         free_gpu_buffer(sc_moe_gu_); free_gpu_buffer(sc_moe_ye_); free_gpu_buffer(sc_moe_out_); free_gpu_buffer(sc_m_sconv_);
@@ -15287,6 +15334,8 @@ private:
         ~ExactRowsScope() { f = old; }
     };
     int blaslt_moe_min_b_ = 999999;
+    bool gqa_shared_ = false;            // STRATA_INK_GQA_SHARED=1 (ink_hip_gqa.hip.h)
+    GpuBuffer sc_gqa_part_;
     // STRATA_INK_TOPUP_MOE / STRATA_INK_TOPUP_MAXB: 8-wave int8 grouped MoE for prefill chunks 64 <= B <= topup_maxb_
     bool topup_moe_ = false;
     int topup_maxb_ = 256;

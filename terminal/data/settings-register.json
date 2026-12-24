@@ -32381,6 +32381,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_GQA_SHARED",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_backend.hip.cpp",
+     "line": 1164,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Opt-in shared-K/V split attention of Inkling-2-Mini global visits on gfx1100..gfx1103. Off by default; not bit-exact when on.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_GUARD_DEBUG",
    "backends": [
     "hip"
