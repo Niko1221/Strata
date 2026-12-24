@@ -160,6 +160,26 @@ int main() {
                                            [](double f) { return 2.86 * kGB - (f >= 8.0 * kGB ? 5.0 * kGB : 0.0); }, 19.2 * kGB);
         check(ext < c2.size() && ext * 1.6e6 >= 8.0 * kGB && ext * 1.6e6 < 11.0 * kGB, "another program takes the memory meanwhile: the fill stops a step later", ext * 1.6e6);
     }
+    // #11259: 32 GiB Apple Silicon Mac with --vram-reserve-mib 2048 (2.15 GB): WindowServer/WebKit share the
+    // 26.8 GB recommendedMaxWorkingSetSize ceiling, so gpu_reserve must reduce footprint_cap, arena_budget, and
+    // arena_grow's stop floor so total accelerator memory never hits 99.9% of working_set.
+    {
+        ArenaMem m6{34.4 * kGB, 26.8 * kGB, 5.22 * kGB, 23.6 * kGB};
+        m6.proc_footprint = 5.19 * kGB;
+        m6.gpu_reserve = 2048.0 * 1048576.0;   // 2.147 GB (--vram-reserve-mib 2048)
+        check(std::fabs(footprint_cap(m6) - (26.8 * kGB - m6.gpu_reserve)) < 1e6,
+              "M6 32 GB with 2048 MiB reserve: footprint cap leaves 2 GiB below working set", footprint_cap(m6));
+        const double b6 = arena_budget(m6);
+        check(b6 <= (26.8 * kGB - m6.gpu_reserve - 5.22 * kGB - 1.0 * kGB) + 1e6,
+              "M6 32 GB with 2048 MiB reserve: arena leaves reserve + 1 GB Metal headroom", b6);
+        const FootprintPlan fp6 = footprint_plan(m6, b6);
+        check(!fp6.over() && fp6.total <= 26.8 * kGB - m6.gpu_reserve - 0.5 * kGB + 1e6,
+              "M6 32 GB with 2048 MiB reserve: planned total stays >= 2.65 GB below IOGPU max", fp6.total);
+        check(!arena_grow(m6, 2.0 * kGB, 1.5 * kGB, 3.0 * kGB),
+              "M6 32 GB with 2048 MiB reserve: stepped fill stops before available drops below reserve", 2.0 * kGB);
+        check(arena_grow(m6, 4.5 * kGB, 1.5 * kGB, 0.0),
+              "M6 32 GB with 2048 MiB reserve: stepped fill proceeds when headroom exceeds reserve + PLE", 4.5 * kGB);
+    }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

@@ -282,6 +282,7 @@ void set_expert_profile_save(const char* path);  // metal/src/engine/window.cpp:
 void save_expert_profile();                      // metal/src/engine/window.cpp: periodic/exit save
 void flush_stream_exit();                        // metal/src/engine/window.cpp: flush before _Exit(0)
 void set_batch_slots(int n);   // metal/src/engine/window.cpp: how many --batch slots the window keeps state for
+void set_vram_reserve_mib(int mib, bool given);   // metal/src/engine/window.cpp: --vram-reserve-mib (#11259)
 #if defined(STRATA_GPU_METAL)  // loop-metal
 void loop_adapter_set(const char* path, int passes);   // metal/src/engine/loop.inc: --loop-adapter
 void loop_coda_set(const char* sel);                  // metal/src/engine/loop.inc: --loop-coda universal|compact
@@ -6430,6 +6431,7 @@ int main(int argc, char** argv) {
     if (o.kv_given && o.kv != "int8")
         std::fprintf(stderr, "strata generate: --kv %s: the Metal engine stores the KV cache as int8 only (10,560 B per Qwen4 token); running int8\n", o.kv.c_str());
     strata::metal_engine::set_batch_slots(o.batch);
+    strata::metal_engine::set_vram_reserve_mib(o.vram_reserve_mib, o.vram_reserve_given);
 #if defined(STRATA_GPU_METAL)  // loop-metal
     if (o.loop_adapter.empty() && !o.loop_pullback.empty()) { std::fprintf(stderr, "strata generate: --loop-pullback needs --loop-adapter\n"); return 2; }
     if (!o.loop_adapter.empty()) {
