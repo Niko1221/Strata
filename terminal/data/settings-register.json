@@ -23385,6 +23385,80 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HIP_EXP8_EXPDEC_DOWN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 8728,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/EXPERTDEC.md:48",
+    "docs/EXPERTDEC.md:54",
+    "docs/EXPERTDEC.md:56"
+   ],
+   "first_commit": "fee7f8b76a",
+   "first_date": "2026-12-22",
+   "since": null,
+   "last_commit": "fee7f8b76a",
+   "last_date": "2026-12-22",
+   "status": "opt-in",
+   "owner": "",
+   "note": "HIP, with STRATA_EXPDEC=1 STRATA_EXPDEC_DOWN=1: EXPDEC's down also on genuine full calls (verify windows, the prompt) for a format EXPDEC covers. Faster per full call, not the default output. [docs/EXPERTDEC.md]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HIP_EXP_STRIDED8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 8715,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/EXPERTDEC.md:43",
+    "docs/EXPERTDEC.md:52",
+    "docs/EXPERTDEC.md:55"
+   ],
+   "first_commit": "b6cc630d4c",
+   "first_date": "2026-12-22",
+   "since": null,
+   "last_commit": "3821b30645",
+   "last_date": "2026-12-24",
+   "status": "opt-in",
+   "owner": "",
+   "note": "HIP: =1 runs a strided grouped-expert call (decode's) as a full call, so it takes the card's layout (mode 8 under STRATA_RDNA23), keeping the strided call's default down (EXPDEC's where it covers the format): the default output bit for bit. Also gives mode 8's IQ gate/up at n_embd 2048 16-byte copies (the same bits). [docs/EXPERTDEC.md]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HIP_FAST_DEC",
    "backends": [
     "cuda-hip"

@@ -37,6 +37,25 @@ enables it, since in an RTX 2080 Ti 131k decode the `Q2_0` down with EXPDEC was 
 kernel although the micro-bench alone had it at 0.78x). The `IQ4_NL` down projection remains opt-in (`STRATA_EXPDEC_D20=1`)
 on all architectures.
 
+On HIP, a decode call that strides (`grid_groups` < the cap: the experts of one token or verify window) keeps layout
+0, so it runs EXPDEC where EXPDEC covers the format. Two opt-in switches change that:
+
+- `STRATA_HIP_EXP_STRIDED8=1` runs such a call as a full call over the cap, so it takes the card's layout (mode 8 under
+  `STRATA_RDNA23`), and keeps the down the strided call takes by default (EXPDEC's where EXPDEC covers the down format, else
+  mode 8's own, bitwise the plain down). Mode 8's gate/up is bitwise the plain gate/up, so **the output is the default's, bit
+  for bit, over a whole run**. With it on, mode 8's gate/up of the IQ formats at n_embd 2048 copies its inputs and codebooks 16
+  bytes at a time (the same bits);
+- `STRATA_HIP_EXP8_EXPDEC_DOWN=1` gives EXPDEC's down also to the genuine full calls (verify windows, the prompt), where the default
+  is mode 8's own down. Faster per full call, but **not the default output**: the two downs sum in another order.
+
+RX 6700 (gfx1031), Qwen4-35B-A3B GSQ-RCO IQ3_XXS, `native_expert_bench` (cap 8 x T, grid G, T 1-4, G 2-12, seven layers that cover
+every format, median of 3 processes): decode-shaped calls with `STRATA_HIP_EXP_STRIDED8=1` -12 % per call (median), -14 % with
+`STRATA_EXPDEC_R=2 STRATA_EXPDEC_DRB=128 STRATA_EXPDEC_MINBLK=400`, faster in 42 of 42 cases; full calls with
+`STRATA_HIP_EXP8_EXPDEC_DOWN=1` -6 % (-10 % with those three). Engine (16,377-token prompt + 512 tokens, one-token rounds,
+`STRATA_PREFILL_CPU_SHARE=0`, ABBA, 4 runs each): `STRATA_HIP_EXP_STRIDED8=1` decode 47.52 -> 48.12 tok/s (+1.3 %), the default
+output in every run; adding `STRATA_HIP_EXP8_EXPDEC_DOWN=1` leaves the default output from token 82 (its speed not measured
+apart). The expert kernels are about 5 % of a token on that setup.
+
 The first time `STRATA_EXPDEC=1` meets a (role, format) the engine writes one line, e.g.
 `strata expdec: CUDA1 gate/up type 21: expdec_gu_kernel R 1 MINB 4, 16 rows per block, grid 80 x 10 (cap 10 groups), captured into a graph`
 (or `... not covered: the default kernel runs`).

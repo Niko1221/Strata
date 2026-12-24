@@ -2360,6 +2360,17 @@ __device__ __forceinline__ void stage_iq2_split(uint32_t* s_buf, const uint64_t*
     }
 }
 
+// stage_iq2_split with 16-byte loads: two codebook entries a load, two words a store (the plain copy where the table is not aligned)
+template<int N>
+__device__ __forceinline__ void stage_iq2_split16(uint32_t* s_buf, const uint64_t* src, int tid, int nthreads) {
+    if (((uintptr_t) src & 15u) != 0 || ((uintptr_t) s_buf & 7u) != 0) { stage_iq2_split<N>(s_buf, src, tid, nthreads); return; }
+    for (int i = tid; i < N / 2; i += nthreads) {
+        const int4 v = ((const int4*) src)[i];
+        ((int2*) s_buf)[i] = make_int2(v.x, v.z);
+        ((int2*) (s_buf + N))[i] = make_int2(v.y, v.w);
+    }
+}
+
 template<int TY, bool STAGE_GRID = kStageIqGrid<TY>>
 __device__ __forceinline__ const uint32_t* stage_iq_grid(uint32_t* s_buf, int tid, int nthreads) {
     if constexpr (!STAGE_GRID) {
@@ -8321,8 +8332,10 @@ __global__ void __launch_bounds__(256, 3) native_gu_iq3s_r97_kernel(
 #endif
 
 // SKIP_HOT / NV64_SUB16: the NVIDIA paths of owner/gpu-rtxpro6000; SUB16_64: the STRATA_RDNA23 path of owner/gpu-rdna23
-// (only the rdna23_active() launch sets it). Never both in one instantiation.
-template<int TG, int NT = 256, bool SKIP_HOT = false, bool NV64_SUB16 = false, bool SUB16_64 = false, int LNT = LDS_NT, int MAX_CNT = 99999>
+// (only the rdna23_active() launch sets it). Never both in one instantiation.  COPY16 (with SUB16_64): the activations go into
+// LDS with NV64_SUB16's 16-byte copies, and so do the IQ2_XS / IQ2_S / IQ3_S codebooks (STRATA_HIP_EXP_STRIDED8; the IQ2_XXS table was
+// slower that way, IQ3_XXS' the same: they keep their copy).  Only the copies change, so every output is bitwise the same.
+template<int TG, int NT = 256, bool SKIP_HOT = false, bool NV64_SUB16 = false, bool SUB16_64 = false, int LNT = LDS_NT, int MAX_CNT = 99999, bool COPY16 = false>
 __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long long* grp_ptr_,
                                                               const int32_t* grp_start_,
                                                               const int32_t* n_groups_,
@@ -8363,7 +8376,15 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
         const int g0 = (int) blockIdx.y;
         if (grp_start[g0] >= grp_start[g0 + 1]) return;
     }
-    if constexpr (TG == 16) {
+    if constexpr (COPY16 && (TG == 17 || TG == 22)) {
+        stage_iq2_split16<(TG == 17 ? 512 : 1024)>(sgrid, TG == 17 ? iq2xs_grid : iq2s_grid, tid, NT);
+    } else if constexpr (COPY16 && TG == 21 && STRATA_IQ_W32) {
+        if ((((uintptr_t) sgrid | (uintptr_t) iq3s_grid) & 15u) == 0) {
+            for (int i = tid; i < 512 / 4; i += NT) ((int4*) sgrid)[i] = ((const int4*) iq3s_grid)[i];
+        } else {
+            for (int i = tid; i < 512; i += NT) sgrid[i] = iq3s_grid[i];
+        }
+    } else if constexpr (TG == 16) {
         stage_iq2_split<256>(sgrid, iq2xxs_grid, tid, 256);
     } else if constexpr (TG == 17) {
         stage_iq2_split<512>(sgrid, iq2xs_grid, tid, 256);
@@ -8420,7 +8441,7 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
         for (int j = 0; j < cn; ++j) {
             const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
             int* dst = sx_raw + j * xb * 9;
-            if constexpr (NV64_SUB16 && TG != 40) {
+            if constexpr ((NV64_SUB16 && TG != 40) || COPY16) {
                 // 16-byte copies where both ends allow them (the destination row too: xb * 9 words a row)
                 if ((xb & 3) == 0 && ((uintptr_t) src & 15u) == 0 && ((uintptr_t) dst & 15u) == 0) {
                     const int4* src4 = (const int4*) src;
@@ -8679,6 +8700,40 @@ int sm75_down_em(int em0, int64_t cap_groups) {
 int sm75_down_em(int em0, int64_t) { return em0; }
 #endif
 
+#if STRATA_EXP_LAYOUTS && defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+// STRATA_HIP_EXP_STRIDED8=1 (opt-in, HIP): a strided call (grid_groups 1 .. cap_groups - 1, decode's PCIe call) runs as a full call
+// over cap_groups, so it takes the card's layout (mode 8 under STRATA_RDNA23) instead of being held to mode 0 / EXPDEC.  The empty
+// group rows launch and leave at once.  A converted call keeps the down the strided call takes by default: EXPDEC's where EXPDEC
+// covers the down format (STRATA_EXPDEC=1 STRATA_EXPDEC_DOWN=1), else mode 8's own (bitwise the plain down); mode 8's gate/up is
+// bitwise the plain gate/up.  So the output is the default's, bit for bit, over a whole run.  RX 6700 (gfx1031), Qwen4-35B-A3B
+// GSQ-RCO IQ3_XXS: native_expert_bench, decode-shaped calls (cap 8 x T, T 1-4): -12 % per call; engine, one-token rounds, share 0:
+// decode 47.52 -> 48.12 tok/s, the default output in 8 of 8 runs.  native_expert_set_mode still wins.  With it on, mode 8's IQ
+// gate/up at n_embd 2048 also copies its activations and codebooks 16 bytes at a time (COPY16 of native_gu_fused_kernel; the same
+// bits, 1-4 % less time in that kernel).
+bool hip_exp_strided8_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HIP_EXP_STRIDED8");
+        const bool b = v != nullptr && v[0] == '1' && v[1] == '\0';
+        if (b) std::fprintf(stderr, "strata: STRATA_HIP_EXP_STRIDED8=1: strided expert calls run as full calls (the default down, the same bits)\n");
+        return b;
+    }();
+    return on;
+}
+// STRATA_HIP_EXP8_EXPDEC_DOWN=1 (opt-in, HIP, with STRATA_EXPDEC=1 STRATA_EXPDEC_DOWN=1): EXPDEC's down also on the genuine full calls
+// (verify windows, the prompt), where the down step would take the mode 7 / 8 LDS kernel and EXPDEC covers the down format.  NOT the
+// default bits: on a full call EXPDEC's down sums in another order than mode 8's (RX 6700, native_expert_bench, full calls: EXPDEC down
+// 15-29 % faster; an engine run leaves the default output, from token 82 in 512 with STRATA_HIP_EXP_STRIDED8=1).
+bool hip_exp8_expdec_down_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HIP_EXP8_EXPDEC_DOWN");
+        const bool b = v != nullptr && v[0] == '1' && v[1] == '\0';
+        if (b) std::fprintf(stderr, "strata: STRATA_HIP_EXP8_EXPDEC_DOWN=1: every mode 7 / 8 call takes EXPDEC's down where it covers the format "
+                                    "(full calls: other bits)\n");
+        return b;
+    }();
+    return on;
+}
+#endif
 void native_expert_set_mode(int mode, int phase) {
 #if STRATA_EXP_LAYOUTS
     g_exp_mode = mode;
@@ -9487,6 +9542,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
+#if STRATA_EXP_LAYOUTS && defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    // STRATA_HIP_EXP_STRIDED8=1 (see hip_exp_strided8_on): a strided call runs as a full call
+    bool s8_converted = false;   // a strided call that STRATA_HIP_EXP_STRIDED8 runs as a full call (keeps the default down)
+    if (grid_groups > 0 && grid_groups < cap_groups && g_exp_mode < 0 && hip_exp_strided8_on()) {
+        grid_groups = 0;
+        s8_converted = true;
+    }
+#else
+    constexpr bool s8_converted = false;
+#endif
     strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
     // Blackwell sm_120/sm_121 Tensor Core NVFP4 grouped verify (T >= 2, cap_entries > 10):
@@ -9836,6 +9901,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             default: break;
         }
         } else if (strata::core::rdna23_active() || strata::core::r9700_q4_active()) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+        const bool copy16 = hip_exp_strided8_on() && L.n_embd == 2048;   // measured at Qwen4's width only
+#define STRATA_GU_RDNA_IQ(T) \
+    if (copy16) native_gu_fused_kernel<T, 256, false, false, true, LDS_NT, 99999, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); \
+    else native_gu_fused_kernel<T, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq)
+#else
+#define STRATA_GU_RDNA_IQ(T) native_gu_fused_kernel<T, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq)
+#endif
         switch (L.gu_type) {
             case 8:  native_gu_fused_kernel<8, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 10: native_gu_fused_kernel<10, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
@@ -9845,9 +9918,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #ifdef STRATA_Q6K_EXPERTS
             case 14: native_gu_fused_kernel<14, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
 #endif
-            case 16: native_gu_fused_kernel<16, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 17: native_gu_fused_kernel<17, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 18: native_gu_fused_kernel<18, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 16: STRATA_GU_RDNA_IQ(16); break;
+            case 17: STRATA_GU_RDNA_IQ(17); break;
+            case 18: STRATA_GU_RDNA_IQ(18); break;
             case 19: STRATA_GU_FUSED_PDL(19); break;   // (gate/up type 19 is fused only since owner/gpu-rtxpro6000: its own launch, not the <22> default)
             case 20: native_gu_fused_kernel<20, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 21:
@@ -9859,13 +9932,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                     native_gu_wmma_iq3s_r97_kernel<1, 99999><<<gl, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
                 } else
 #endif
-                native_gu_fused_kernel<21, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+                STRATA_GU_RDNA_IQ(21); break;
             case 23: native_gu_fused_kernel<23, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 29: native_gu_fused_kernel<29, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 29: STRATA_GU_RDNA_IQ(29); break;
             case 40: native_gu_fused_kernel<40, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 42: native_gu_fused_kernel<42, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            default: native_gu_fused_kernel<22, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            default: STRATA_GU_RDNA_IQ(22); break;
         }
+#undef STRATA_GU_RDNA_IQ
         } else {
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
         // iq_sub64_on: the IQ gate/up types' 64-call rows (n_embd 2048) as 16-lane row pairs (NV64_SUB16)
@@ -10047,7 +10121,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                               L.d_type == 16 || L.d_type == 17 || L.d_type == 18 || L.d_type == 21 ||
                               L.d_type == 22 || L.d_type == 23 ||
                               L.d_type == 42 || L.d_type == 40 || (L.d_type == 20 && !gfx1151_exp8(dev_d)));
-    if ((em0d == 7 || em0d == 8) && lds_down_ok) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    // STRATA_HIP_EXP8_EXPDEC_DOWN=1: a covered down format leaves the LDS kernel to EXPDEC's down (below: em0d >= 5 -> kExpFallback 0)
+    // a call STRATA_HIP_EXP_STRIDED8 converted keeps EXPDEC's down (its default as a strided call); STRATA_HIP_EXP8_EXPDEC_DOWN=1 gives it
+    // to every mode 7 / 8 call (other bits on genuine full calls)
+    const bool exp8_expdec_dn = (em0d == 7 || em0d == 8) && (s8_converted || hip_exp8_expdec_down_on()) && expdec_mode() && !g_old_kernels &&
+                                expdec_down_ok(L);
+#else
+    const bool exp8_expdec_dn = false;
+#endif
+    if ((em0d == 7 || em0d == 8) && lds_down_ok && !exp8_expdec_dn) {
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
 #define STRATA_DOWN_LDS_PDL(T) launch_pdl(native_down_lds_kernel<T>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const int32_t*) nullptr)
