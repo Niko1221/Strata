@@ -116,6 +116,10 @@ template <>
 struct WType<23> {  // IQ4_XS
     static constexpr int kBlockElems = 256, kBlockBytes = 136;
 };
+template <>
+struct WType<39> {  // MXFP4
+    static constexpr int kBlockElems = 32, kBlockBytes = 17;
+};
 
 // ---------------------------------------------------------------------------------------------------------------
 // Row functions: add the lane's share of S weight rows' products into acc[s][j] for each of the nc active columns.
@@ -722,6 +726,45 @@ __device__ __forceinline__ void row_q5_k(const char* const (&wr)[S], int nb, con
     }
 }
 
+template <int NC, int S>
+__device__ __forceinline__ void row_mxfp4(const char* const (&wr)[S], int nb, const char* xb, size_t cs, int n_in, int nc,
+                                          int lane, float (&acc)[S][NC]) {
+    for (int b = lane; b < nb; b += 32) {
+        const char* x_blk = xb + b * 32;
+        const size_t d_off = static_cast<size_t>(n_in) + static_cast<size_t>(b) * 4;
+        #pragma unroll
+        for (int s = 0; s < S; ++s) {
+            const uint8_t* blk = reinterpret_cast<const uint8_t*>(wr[s]) + static_cast<size_t>(b) * 17;
+            const float d = ldexpf(0.5f, int(blk[0]) - 127);
+            const uint8_t* q = blk + 1;
+            int wp[8];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t b0 = q[4 * j], b1 = q[4 * j + 1], b2 = q[4 * j + 2], b3 = q[4 * j + 3];
+                wp[j] = int((uint32_t(uint8_t(kvalues_fp4[b0 & 0x0Fu]))) |
+                            (uint32_t(uint8_t(kvalues_fp4[b1 & 0x0Fu])) << 8) |
+                            (uint32_t(uint8_t(kvalues_fp4[b2 & 0x0Fu])) << 16) |
+                            (uint32_t(uint8_t(kvalues_fp4[b3 & 0x0Fu])) << 24));
+                wp[j + 4] = int((uint32_t(uint8_t(kvalues_fp4[b0 >> 4]))) |
+                                (uint32_t(uint8_t(kvalues_fp4[b1 >> 4])) << 8) |
+                                (uint32_t(uint8_t(kvalues_fp4[b2 >> 4])) << 16) |
+                                (uint32_t(uint8_t(kvalues_fp4[b3 >> 4])) << 24));
+            }
+            #pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (c < nc) {
+                    const int* xq4 = reinterpret_cast<const int*>(x_blk + c * cs);
+                    const float da = *reinterpret_cast<const float*>(xb + c * cs + d_off);
+                    int isum = 0;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) isum = __dp4a(wp[i], xq4[i], isum);
+                    acc[s][c] = __fmaf_rn(float(isum), d * da, acc[s][c]);
+                }
+            }
+        }
+    }
+}
+
 template <int T, int NC, int S>
 __device__ __forceinline__ void row_dot(const char* const (&wr)[S], int n_in, size_t dsz, const char* xb, size_t cs, int nc,
                                         int lane, float (&acc)[S][NC]) {
@@ -736,6 +779,7 @@ __device__ __forceinline__ void row_dot(const char* const (&wr)[S], int n_in, si
     else if constexpr (T == 21) row_iq3_s<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
     else if constexpr (T == 22) row_iq2_s<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
     else if constexpr (T == 23) row_iq4_xs<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
+    else if constexpr (T == 39) row_mxfp4<NC, S>(wr, n_in / 32, xb, cs, n_in, nc, lane, acc);
     else row_q6_k<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
 }
 
@@ -895,11 +939,12 @@ bool launch_type(int type, int nc_max, const DArgs& a, int cap, cudaStream_t s) 
         case 21: launch_nc<21, PAIR, MODE>(nc_max, a, cap, s); return true;
         case 22: launch_nc<22, PAIR, MODE>(nc_max, a, cap, s); return true;
         case 23: launch_nc<23, PAIR, MODE>(nc_max, a, cap, s); return true;
+        case 39: launch_nc<39, PAIR, MODE>(nc_max, a, cap, s); return true;
         default: return false;
     }
 }
 
-int block_elems(int type) { return (type == kTypeQ8_0 || type == 20) ? 32 : 256; }
+int block_elems(int type) { return (type == kTypeQ8_0 || type == 20 || type == 39) ? 32 : 256; }
 int block_bytes(int type) {
     switch (type) {
         case kTypeQ8_0: return 34;
@@ -915,6 +960,7 @@ int block_bytes(int type) {
         case 21:        return 110;  // IQ3_S
         case 22:        return 82;   // IQ2_S
         case 23:        return 136;  // IQ4_XS
+        case 39:        return 17;   // MXFP4
         default:        return 210;
     }
 }
@@ -996,7 +1042,7 @@ void mmvq_set_rows_per_warp(int r) { g_rows_override.store(r, std::memory_order_
 
 bool mmvq_supported(int type) noexcept {
     return type == kTypeQ8_0 || type == 10 || type == 11 || type == kTypeQ4_K || type == 13 || type == kTypeQ6_K ||
-           type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23;
+           type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23 || type == 39;
 }
 
 std::size_t mmvq_weight_bytes(int type, int n_in, int n_out) {
@@ -1017,6 +1063,7 @@ std::size_t mmvq_weight_bytes(int type, int n_in, int n_out) {
         case 21:  // IQ3_S
         case 22:  // IQ2_S
         case 23:  // IQ4_XS
+        case 39:  // MXFP4
             if (n_in % block_elems(type) != 0) throw std::invalid_argument("mmvq_weight_bytes: n_in is not a whole number of blocks");
             return (std::size_t) (n_in / block_elems(type)) * block_bytes(type) * (std::size_t) n_out;
         default: throw std::invalid_argument("mmvq_weight_bytes: unsupported weight type " + std::to_string(type));

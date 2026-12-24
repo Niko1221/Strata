@@ -49,6 +49,13 @@ struct PeerDev {
     float* h_ed = nullptr;
     std::size_t h_ed_bytes = 0;
 
+    // Peer device MoE scratch buffers (mirroring PR #11134 PeerDev::d scratch).
+    void* d_x_q8 = nullptr;
+    float* d_gate = nullptr;
+    float* d_up = nullptr;
+    void* d_ff_q8 = nullptr;
+    float* d_out = nullptr;
+
     // Device scratch allocations tracked for clean teardown.
     std::vector<void*> allocs;
 

@@ -35,10 +35,11 @@ using own::ActBlock;
 bool type_supported(int type) {
     return type == kTypeQ8_0 || type == kTypeQ2_K || type == kTypeQ3_K || type == kTypeQ4_K ||
            type == kTypeQ5_K || type == kTypeQ6_K || type == kTypeIQ2_XXS || type == kTypeIQ2_XS ||
-           type == kTypeIQ2_S || type == kTypeIQ3_XXS || type == kTypeIQ3_S || type == kTypeIQ4_XS;
+           type == kTypeIQ2_S || type == kTypeIQ3_XXS || type == kTypeIQ3_S || type == kTypeIQ4_XS ||
+           type == kTypeMXFP4;
 }
 int block_elems(int type) {
-    return (type == kTypeQ8_0 || type == kTypeIQ4_NL) ? 32 :
+    return (type == kTypeQ8_0 || type == kTypeIQ4_NL || type == kTypeMXFP4) ? 32 :
            (type == kTypeQ2_K || type == kTypeQ3_K || type == kTypeQ4_K || type == kTypeQ5_K || type == kTypeQ6_K ||
             type == kTypeIQ2_XXS || type == kTypeIQ2_XS || type == kTypeIQ3_XXS || type == kTypeIQ3_S ||
             type == kTypeIQ2_S || type == kTypeIQ4_XS) ? 256 : 0;
@@ -58,6 +59,7 @@ std::size_t block_bytes(int type) {
         case kTypeIQ3_S:    return 110;
         case kTypeIQ2_S:    return 82;
         case kTypeIQ4_XS:   return 136;
+        case kTypeMXFP4:    return 17;
         default:            return 0;
     }
 }
@@ -635,6 +637,35 @@ void q5_k_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, con
     }
 }
 
+// MXFP4 (type 39): 32 values, 17 bytes: { uint8 e (E8M0 exponent); uint8 qs[16]; }.
+void mxfp4_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
+                       int r1, float* const* out) {
+    const int nb = static_cast<int>(k / 32);
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = std::min(kMaxTokens, nt - t0);
+        for (int r = r0; r < r1; ++r) {
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            float acc[kMaxTokens] = {};
+            for (int b = 0; b < nb; ++b) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(b) * 17;
+                // E8M0 scale = 2^(e - 127), exact as IEEE-754 float (times 0.5 since kvalues_fp4 is doubled).
+                const float d = std::ldexp(0.5f, static_cast<int>(blk[0]) - 127);
+                const std::uint8_t* q = blk + 1;
+                for (int t = 0; t < nn; ++t) {
+                    const ActBlock& a = ab(act[t0 + t])[b];
+                    int isum = 0;
+                    for (int j = 0; j < 16; ++j) {
+                        isum += static_cast<int>(kvalues_fp4[q[j] & 0x0Fu]) * static_cast<int>(a.q[j]);
+                        isum += static_cast<int>(kvalues_fp4[q[j] >> 4]) * static_cast<int>(a.q[j + 16]);
+                    }
+                    acc[t] = std::fmaf(static_cast<float>(isum), d * a.d, acc[t]);
+                }
+            }
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = acc[t];
+        }
+    }
+}
+
 const Kernels g_scalar = {Tier::Scalar, "scalar", quant_scalar, q4k_rows_scalar, q6k_rows_scalar, q8_0_rows_scalar};
 
 #if defined(STRATA_OWN_ROWS_X86)
@@ -703,6 +734,7 @@ DotRowsFn iq4_xs_rows_fn() { return iq4_xs_rows_scalar; }
 DotRowsFn q2_k_rows_fn() { return q2_k_rows_scalar; }
 DotRowsFn q3_k_rows_fn() { return q3_k_rows_scalar; }
 DotRowsFn q5_k_rows_fn() { return q5_k_rows_scalar; }
+DotRowsFn mxfp4_rows_fn() { return mxfp4_rows_scalar; }
 
 bool available(Tier tier) {
     if (tier == Tier::Scalar) return true;
