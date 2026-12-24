@@ -73,6 +73,34 @@ int main() {
     CHECK(!accepts(required, "", true));
     CHECK(accepts(required, call(par("cmd", "a"))));
 
+    CHECK(accepts(tools, "<tool_call>\n<function=run>\n<parameter=cmd>\nls</parameter></function></tool_call>"));
+    CHECK(accepts(tools, call("<parameter=cmd>\nls</parameter>" + par("n", "1"))));
+    std::string object_auto = tools;
+    object_auto.replace(object_auto.find("\"auto\""), 6, "{\"type\":\"auto\"}");
+    CHECK(accepts(object_auto, "The answer is 4."));                          // an object that names no function forces nothing
+    {   // a call the server already opened is held to the schema
+        PackVocab pv = vocab();
+        std::vector<int64_t> prompt = {256};
+        for (const char c : std::string("\n<function=run>\n")) prompt.push_back((unsigned char) c);
+        auto rest = [&](const std::string& text) {
+            Guard q(pv);
+            std::string e;
+            if (!q.begin(required, prompt.data(), prompt.size(), e)) return false;
+            std::vector<int32_t> ids;
+            for (const char c : text) ids.push_back((unsigned char) c);
+            ids.push_back(260);
+            return q.scan(ids.data(), (int) ids.size()) < 0;
+        };
+        CHECK(rest("<parameter=cmd>\na\n</parameter>\n</function>\n</tool_call>"));
+        CHECK(!rest("<parameter=zzz>\n"));
+        CHECK(!rest("</function>\n</tool_call>"));                             // the required parameter is missing
+    }
+    CHECK(accepts(R"({"kind":"json_schema","schema":{"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":true}})",
+                  "{\"a\":1,\"b\":2}"));
+    CHECK(!accepts(R"({"kind":"json_schema","schema":{"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":true}})",
+                   "{\"a\":\"x\"}"));
+    CHECK(accepts(R"({"kind":"json_object"})", "{\"\\u00e9\":1,\"\\u00e8\":2}"));
+    CHECK(accepts(R"({"kind":"json_object"})", "{\n" + std::string(40, ' ') + "\"a\": 1}"));
     const std::string js = R"({"kind":"json_schema","schema":{"type":"object","properties":{"a":{"enum":["banana"]},
         "n":{"type":"number"},"o":{"type":"object","properties":{"k":{"type":"null"}}}},"required":["a"],"additionalProperties":false}})";
     CHECK(accepts(js, "{\"a\": \"banana\", \"n\": -1.5e+3, \"o\": {\"k\": null}}"));

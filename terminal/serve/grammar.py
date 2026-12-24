@@ -12,12 +12,14 @@ not with --batch slots: the engine refuses a grammar there), on /v1/chat/complet
   * anything else, and every request to an engine that did not say `grammar`: no key, the request is plain upstream's.
 
 A request goes without the key where the grammar would refuse a call the parser accepts (a JSON-form template, a tool the
-history called that this turn does not list, deferred or undeclared tools, a tool whose arguments are an open object) or
+history called that this turn does not list, deferred or undeclared tools, a tool whose arguments are not one plain object) or
 where a pass would be read wrongly (pass_keeps); a grammar the engine cannot build is sent again without it (strip_key).
 """
 from __future__ import annotations
 
 import json
+
+from serve.frontend import tool_choice_of
 
 REQUEST_KEY = "_strata_grammar"   # the request's (= the sampling dict's) key: set by attach() only, a client's own value is dropped
 THINK_LOOKBACK = 16               # engine Guard::begin: an open <think> among the prompt's last 16 tokens defers the grammar
@@ -42,32 +44,27 @@ def _parameters(fn: dict):
     return fn["parameters"] if fn.get("parameters") is not None else fn.get("input_schema")
 
 
-def _open_object(params) -> bool:
-    """Arguments the engine's tool grammar cannot hold: an object that declares no property but says it takes others
-    (additionalProperties true or a schema, patternProperties).  The grammar allows exactly the declared properties, so
-    it would refuse every argument such a tool is given.  {"type": "object"} and empty properties stay a function
-    without arguments, as clients send one."""
+def _unheld(params) -> bool:
+    """Arguments the engine's tool grammar cannot hold: it allows exactly the declared properties of one plain object, so
+    a $ref, a combinator, another type, patternProperties or additionalProperties that takes others would make it refuse
+    a correct call.  {"type": "object"} and empty properties stay a function without arguments, as clients send one."""
     if not isinstance(params, dict):
         return False
-    props = params.get("properties")
-    if isinstance(props, dict) and props:
-        return False
+    if any(k in params for k in ("$ref", "anyOf", "oneOf", "allOf", "patternProperties")):
+        return True
+    if params.get("type") not in (None, "object"):
+        return True
     extra = params.get("additionalProperties")
-    return extra is True or isinstance(extra, dict) or bool(params.get("patternProperties"))
+    return extra is True or isinstance(extra, dict)
 
 
 def _choice(tool_choice, names: set):
-    """tool_choice as sent to the engine, which reads an object's function.name, else its name, and keeps only that tool
-    (guard.cpp Guard::begin).  A name that is none of the tools would leave it an empty list ("ERR grammar:
-    tools: expected a non-empty array"): it goes as "auto", the way forced_call answers such a choice."""
-    if tool_choice is None:
-        return "auto"
-    if isinstance(tool_choice, dict):
-        fn = tool_choice.get("function")
-        name = fn.get("name") if isinstance(fn, dict) else tool_choice.get("name")
-        if isinstance(name, str) and name not in names:
-            return "auto"
-    return tool_choice
+    """tool_choice in any API's shape -> what the engine reads: "auto", "none", "required" or a named function.  A value
+    that is not known, or names none of the tools, is "auto", the way forced_call answers it."""
+    kind, name = tool_choice_of(tool_choice)
+    if kind == "named":
+        return {"type": "function", "function": {"name": name}} if name in names else "auto"
+    return kind if kind in ("none", "required") else "auto"
 
 
 def grammar_spec(tools, tool_choice, response_format, *, xml_calls: bool = True, parser_tools=None,
@@ -78,7 +75,7 @@ def grammar_spec(tools, tool_choice, response_format, *, xml_calls: bool = True,
     grammar spells; `parser_tools`: the tools the server's parser takes as declared (with_history_tools); `any_name`:
     the parser passes a call for any name (deferred tools, "undeclared_tool_calls": "call")."""
     if tools:
-        if tool_choice == "none":
+        if tool_choice_of(tool_choice)[0] == "none":
             return None
         funcs = [_function(t) for t in tools]
         if not xml_calls or any_name or any(f is None for f in funcs):
@@ -86,7 +83,7 @@ def grammar_spec(tools, tool_choice, response_format, *, xml_calls: bool = True,
         names = {f["name"] for f in funcs}
         if any((_function(t) or {}).get("name") not in names for t in parser_tools or ()):
             return None
-        if any(_open_object(_parameters(f)) for f in funcs):
+        if any(_unheld(_parameters(f)) for f in funcs):
             return None
         listed = [{"name": f["name"], **({"parameters": _parameters(f)} if _parameters(f) is not None else {})}
                   for f in funcs]

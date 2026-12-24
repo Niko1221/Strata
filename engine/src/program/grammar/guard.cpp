@@ -167,7 +167,9 @@ struct Plan {
             const Json* r = s->get("required");
             if (r != nullptr) for (const Json& v : r->a) n.required.insert(v.s);
             const Json* x = s->get("additionalProperties");
-            n.closed = !n.props.empty() || (x != nullptr && x->s == "false");
+            const bool extra = x != nullptr && (x->type == Json::Obj || x->s == "true");
+            const bool wider = s->get("patternProperties") || s->get("allOf") || s->get("anyOf") || s->get("oneOf") || s->get("$ref");
+            n.closed = !extra && !wider && (!n.props.empty() || (x != nullptr && x->s == "false"));
             // a required name the schema never declares could not be written: no token would be left
             if (n.closed)
                 for (auto it = n.required.begin(); it != n.required.end();) {
@@ -184,7 +186,9 @@ namespace {
 
 // ---- the automaton ----
 constexpr const char* kEnd = "\n</parameter>\n";
+constexpr const char* kTag = "</parameter>";   // a text value ends at the tag, newlines or not
 constexpr const char* kClose = "</function>\n</tool_call>";
+constexpr const char* kCloseFlat = "</function></tool_call>";
 constexpr const char* kCall = "<tool_call>";
 
 struct Frame {   // one JSON value being written
@@ -192,12 +196,13 @@ struct Frame {   // one JSON value being written
     enum Phase { Value, Str, Num, Word, ObjFirst, ObjKey, Colon, ObjNext, ArrFirst, ArrNext } ph = Value;
     int sub = 0;                       // Str: 1 after a backslash, 2..5 in \uXXXX.  Num: the digit state
     bool key = false;                  // Str: an object key
-    std::string buf;                   // Word / key: what is written so far
-    std::vector<std::string> words;    // Word: the allowed spellings
-    std::set<std::string> used;        // Object: keys written
+    std::string buf{};                 // Word / key: what is written so far
+    std::vector<std::string> words{};  // Word: the allowed spellings
+    std::set<std::string> used{};      // Object: keys written
     const Node* child = nullptr;       // Object: the value schema after the key
 };
 
+constexpr int kMaxWs = 64;   // consecutive whitespace between JSON tokens: indented JSON goes well past 16
 bool is_ws(char c) { return c == ' ' || c == '\n' || c == '\t' || c == '\r'; }
 
 /// Whether buf + c begins one of the words.
@@ -225,10 +230,10 @@ struct JsonMachine {
     void pop() { st.pop_back(); }
 
     bool feed(char c, const Node* anyv) {
-        if (st.empty()) return is_ws(c) && ++ws <= 16;
+        if (st.empty()) return is_ws(c) && ++ws <= kMaxWs;
         Frame& f = st.back();
         const unsigned char u = (unsigned char) c;
-        if (f.ph != Frame::Str && f.ph != Frame::Word && f.ph != Frame::Num && is_ws(c)) return ++ws <= 16;
+        if (f.ph != Frame::Str && f.ph != Frame::Word && f.ph != Frame::Num && is_ws(c)) return ++ws <= kMaxWs;
         if (!is_ws(c)) ws = 0;
         switch (f.ph) {
         case Frame::Value: {
@@ -260,6 +265,7 @@ struct JsonMachine {
             if (f.sub >= 2) {
                 if (!std::isxdigit(u)) return false;
                 f.sub = f.sub == 5 ? 0 : f.sub + 1;
+                if (f.key) f.buf += c;
                 return true;
             }
             if (f.sub == 1) {
@@ -275,6 +281,8 @@ struct JsonMachine {
             f.key = false;
             if (!f.used.insert(f.buf).second) return false;
             f.child = anyv;
+            for (const auto& p : f.node->props)
+                if (p.first == f.buf) f.child = p.second;
             f.ph = Frame::Colon;
             return true;
         case Frame::Num: {
@@ -362,6 +370,7 @@ struct State {
     std::set<std::string> used;       // parameters written in this call
     JsonMachine json;
     bool raw_word = false;            // Value: a bare enum string (XML parameters are not quoted)
+    bool newline = false;             // Param: the one newline after a text value's end tag may still come
 
     void expect(Phase p, std::vector<std::string> w) { ph = p; words = std::move(w); buf.clear(); }
 
@@ -372,7 +381,7 @@ struct State {
             if (!used.count(p.first)) w.push_back("<parameter=" + p.first + ">\n");
             if (!used.count(p.first) && fn->args->required.count(p.first)) closable = false;
         }
-        if (closable) w.push_back(kClose);
+        if (closable) { w.push_back(kClose); w.push_back(kCloseFlat); }
         expect(Param, std::move(w));
     }
     void offer_functions(const Plan& plan, const std::string& lead) {
@@ -388,12 +397,12 @@ struct State {
             used.clear();
             offer_params();
         } else if (ph == Param) {
-            if (buf == kClose) { ph = Idle; k = 0; ++calls; return; }
+            if (buf == kClose || buf == kCloseFlat) { ph = Idle; k = 0; ++calls; return; }
             const std::string name = buf.substr(11, buf.size() - 13);
             used.insert(name);
             const Node* n = nullptr;
             for (const auto& p : fn->args->props) if (p.first == name) n = p.second;
-            if (n->kind == Node::String || n->kind == Node::Any) { ph = Text; k = 1; return; }
+            if (n->kind == Node::String || n->kind == Node::Any) { ph = Text; k = 0; return; }
             if (n->kind == Node::Enum) {
                 std::vector<std::string> w;
                 for (const auto& r : n->raw) w.push_back(r + kEnd);
@@ -414,14 +423,18 @@ struct State {
             if (k == (int) std::strlen(kCall)) offer_functions(plan, "");
             return true;
         case Fn: case Param: case Term:
+            if (ph == Param && newline) {
+                newline = false;
+                if (c == '\n') return true;
+            }
             if (!extends(words, buf, c)) return false;
             buf += c;
             if (exact(words, buf)) chosen(plan);
             return true;
         case Text: {
-            // the end marker starts with its only newline pair, so a mismatch restarts at most at this byte
-            k = c == kEnd[k] ? k + 1 : c == '\n' ? 1 : 0;
-            if (k == (int) std::strlen(kEnd)) offer_params();
+            // the tag has one '<', so a mismatch restarts at most at this byte
+            k = c == kTag[k] ? k + 1 : c == kTag[0] ? 1 : 0;
+            if (k == (int) std::strlen(kTag)) { offer_params(); newline = true; }
             return true;
         }
         case Value:
@@ -512,9 +525,19 @@ bool Guard::begin(const std::string& request, const int64_t* prompt, size_t n_pr
     if (!r.value(q) || q.type != Json::Obj) { err = "not a JSON object"; return false; }
     const Json* kind = q.get("kind");
     const std::string k = kind != nullptr ? kind->s : "";
-    bool call_open = false;
-    for (size_t i = n_prompt, seen = 0; i-- > 0 && seen < 16; ++seen)
-        if (prompt[i] == pv_.call_open) { call_open = true; break; }
+    // a call the server opened at the prompt's end (forced tool_choice, a resumed pass): only text and the <tool_call>
+    // tag may stand after it, so the walk stops at any control token, a think tag or a closed call
+    std::string opened;
+    for (size_t i = n_prompt, seen = 0; i-- > 0 && seen < 256; ++seen) {
+        const int64_t t = prompt[i];
+        if (t < 0 || (size_t) t >= pv_.vocab->bytes.size() || t == pv_.think_open || t == pv_.think_close) break;
+        const std::string& b = pv_.vocab->bytes[(size_t) t];
+        if (b.empty() || b == "</tool_call>") break;
+        if (t == pv_.call_open) {
+            for (size_t j = i; j < n_prompt; ++j) opened += pv_.vocab->bytes[(size_t) prompt[j]];
+            break;
+        }
+    }
     for (size_t i = n_prompt, seen = 0; i-- > 0 && seen < 16; ++seen) {
         if (prompt[i] == pv_.think_close) break;
         if (prompt[i] == pv_.think_open) { thinking_ = true; break; }
@@ -530,7 +553,7 @@ bool Guard::begin(const std::string& request, const int64_t* prompt, size_t n_pr
         const Json* choice = q.get("tool_choice");
         std::string only;
         if (choice != nullptr && choice->s == "none") return true;
-        if (choice != nullptr && choice->type == Json::Obj) {
+        if (choice != nullptr && choice->type == Json::Obj) {   // a named function; other objects are "auto"
             const Json* f = choice->get("function");
             const Json* n = f != nullptr ? f->get("name") : choice->get("name");
             if (n != nullptr) only = n->s;
@@ -548,7 +571,13 @@ bool Guard::begin(const std::string& request, const int64_t* prompt, size_t n_pr
         }
         if (plan_->funcs.empty()) { err = "tools: none named"; return false; }
         // a required call holds from the first token, unless the server already opened it in the prompt
-        plan_->forced = !call_open && choice != nullptr && (choice->type == Json::Obj || choice->s == "required");
+        plan_->forced = opened.empty() && choice != nullptr && (!only.empty() || choice->s == "required");
+        if (!opened.empty()) {
+            State next = *st_;
+            for (const char c : opened)
+                if (!next.feed(*plan_, c, &kAnyNode)) return true;   // not a call this grammar can follow: the guard stays off
+            *st_ = std::move(next);
+        }
         if (plan_->forced) {
             std::vector<std::string> w;
             for (const auto& lead : {std::string(kCall), "\n" + std::string(kCall), "\n\n" + std::string(kCall)}) {
