@@ -1,5 +1,6 @@
 /** Saved API connections. Secrets never leave the host's private credentials file. */
 import { contextOfRow, modelReadsPictures, modelSupportsReasoning } from './vision-probe.mjs';
+import { plainTokenEstimate } from './plain-compaction.mjs';
 import { connectionReasoningEfforts, connectionReasoningFormat, isQwen4ModelId, QWEN4_LOCAL_EFFORTS, REASONING_FORMATS } from './agent/profile.mjs';
 import { validateChatImages } from './chat-images.mjs';
 import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
@@ -50,7 +51,35 @@ export function normalizeBaseUrl(value) {
   if (/\/(chat\/completions|responses|messages|models)\/?$/.test(url.pathname)) fail('Enter the API base URL, without /chat/completions, /responses, /messages, or /models.');
   return url.href.replace(/\/+$/, '');
 }
-const publicConnection = ({ apiKey, ...connection }) => ({ ...connection, apiKeySet: !!apiKey });
+// Only direct endpoints have predictable limits. A compatible server can run
+// the same model ID with a much smaller window.
+const openAI = 'https://api.openai.com/v1';
+const anthropic = 'https://api.anthropic.com/v1';
+const directApi = baseUrl => baseUrl === openAI || baseUrl === anthropic;
+const publicConnection = ({ apiKey, ...connection }) => ({
+  ...connection, apiKeySet: !!apiKey, windowedHistory: directApi(connection.baseUrl),
+});
+
+// Fallbacks for manual IDs and model lists without limits.
+// https://developers.openai.com/api/docs/models
+// https://platform.claude.com/docs/en/about-claude/models/overview
+function modelContext(baseUrl, id, reported) {
+  if (Number.isSafeInteger(reported) && reported > 0) return reported;
+  if (baseUrl === openAI) {
+    const model = id.replace(/-\d{4}-\d{2}-\d{2}$/, '');
+    if (/^gpt-(6\.3-astra|6\.2-sol|6\.1-terra|6-luna|5\.[456](-pro)?)$/.test(model)) return 1_050_000;
+    if (/^gpt-4\.1(-mini|-nano)?$/.test(model)) return 1_047_576;
+    if (/^gpt-(5(-mini|-nano|-pro|-codex)?|5\.[12](-pro|-codex)?|5\.1-codex-(mini|max)|5\.3-codex|5\.4-(mini|nano))$/.test(model)) return 400_000;
+    if (/^o(1(-pro)?|3(-mini|-pro)?|4-mini)$/.test(model)) return 200_000;
+    if (/^gpt-(4o(-mini)?|4-turbo|5(\.[123])?-chat-latest)$/.test(model)) return 128_000;
+  }
+  if (baseUrl === anthropic) {
+    const model = id.replace(/-(\d{8}|latest)$/, '');
+    if (/^claude-((fable|mythos)-5(-[12])?|(opus|sonnet)-5(-[56])?|haiku-5-5|opus-4-[678]|sonnet-4-6)$/.test(model)) return 1_000_000;
+    if (/^claude-(opus-4(-[15])?|sonnet-4(-5)?|haiku-4-5|3(-[57])?-(opus|sonnet|haiku))$/.test(model)) return 200_000;
+  }
+  return null;
+}
 const numeric = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 
 /**
@@ -63,7 +92,7 @@ export const HISTORY_PICTURES_MAX = 4;
 function historyPicture(url) {
   try { return validateChatImages([{ url }])[0].url; } catch { return null; }
 }
-function providerHistory(history, protocol, vision, currentPictures) {
+function providerHistory(history, protocol, vision, currentPictures, budget) {
   const picturesAllowed = protocol === 'openai-chat' && vision !== false;
   const rows = (Array.isArray(history) ? history : []).filter(m => m && ['user', 'assistant'].includes(m.role)).map(m => {
     if (typeof m.content === 'string') return { role: m.role, parts: [{ type: 'text', text: m.content }], plain: true };
@@ -78,7 +107,22 @@ function providerHistory(history, protocol, vision, currentPictures) {
       }
     }
     return parts.length ? { role: m.role, parts } : null;
-  }).filter(Boolean).slice(-40);
+  }).filter(Boolean);
+  if (budget == null) rows.splice(0, Math.max(0, rows.length - 40));
+  else {
+    // Keep complete exchanges when trimming. Never drop the current question.
+    let start = rows.length;
+    while (start > 0) {
+      const row = rows[start - 1];
+      for (const part of row.parts) budget -= part.type === 'text' ? plainTokenEstimate(part.text) : 1024;
+      if (budget < 0) break;
+      start--;
+    }
+    if (start > 0) {
+      while (start < rows.length && rows[start].role !== 'user') start++;
+      rows.splice(0, start);
+    }
+  }
   let room = Math.max(0, HISTORY_PICTURES_MAX - currentPictures);
   for (let r = rows.length - 1; r >= 0; r--) {            // newest first: older pictures give way, their words stay
     const kept = [];
@@ -105,6 +149,9 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
     // Do not silently erase connections if a credentials file needs repair.
     const saved = JSON.parse(readFileSync(file, 'utf8'));
     if (!Array.isArray(saved)) fail('The model connections file is invalid.');
+    for (const connection of saved) {
+      for (const model of connection.models) model.contextMax = modelContext(connection.baseUrl, model.id, model.contextMax);
+    }
     connections = saved; makePrivate(file);
   }
   function list() { return { catalog: PROVIDER_CATALOG, connections: connections.map(publicConnection) }; }
@@ -136,7 +183,7 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
     if (rows.length > 100) fail('Add up to 100 models to one connection.');
     const models = rows.map(row => {
       const id = text(row.id, 256); if (!id || /[\r\n]/.test(id)) fail('Every model needs a model ID.');
-      return { id, name: text(row.name) || id, contextMax: numeric(row.contextMax), maxOutput: numeric(row.maxOutput), vision: row.vision === true ? true : row.vision === false ? false : null, reasoning: row.reasoning === true ? true : row.reasoning === false ? false : null };
+      return { id, name: text(row.name) || id, contextMax: modelContext(baseUrl, id, row.contextMax), maxOutput: numeric(row.maxOutput), vision: row.vision === true ? true : row.vision === false ? false : null, reasoning: row.reasoning === true ? true : row.reasoning === false ? false : null };
     });
     if (new Set(models.map(m => m.id)).size !== models.length) fail('Each model ID must be unique within this connection.');
     return { id: existing?.id ?? randomUUID(), kind, provider: catalog?.id ?? null, name, baseUrl, protocol, apiKey, models, ...(reasoningFormat !== 'auto' ? { reasoningFormat } : {}) };
@@ -193,7 +240,15 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
       if (connection.protocol !== 'anthropic' || !data.has_more) break;
       after = data.last_id; if (!after) break;
     }
-    const models = [...new Map(rows.filter(m => text(m.id, 256)).map(m => [m.id, { id: text(m.id, 256), name: text(m.display_name ?? m.name) || text(m.id, 256), contextMax: contextOfRow(m), maxOutput: numeric(m.max_output_tokens ?? m.max_completion_tokens ?? m.top_provider?.max_completion_tokens), vision: modelReadsPictures(m), reasoning: modelSupportsReasoning(m) }])).values()];
+    const models = [...new Map(rows.filter(m => text(m.id, 256)).map(m => {
+      const id = text(m.id, 256);
+      return [id, {
+        id, name: text(m.display_name ?? m.name) || id,
+        contextMax: modelContext(connection.baseUrl, id, contextOfRow(m)),
+        maxOutput: numeric(m.max_output_tokens ?? m.max_completion_tokens ?? m.top_provider?.max_completion_tokens),
+        vision: modelReadsPictures(m), reasoning: modelSupportsReasoning(m),
+      }];
+    })).values()];
     return { models: models.sort((a, b) => a.name.localeCompare(b.name)) };
   }
   async function stream({ selection, message, history = [], systemPrompt = '', images = [], thinking, signal, onFrame }) {
@@ -201,11 +256,15 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
     const started = Date.now();
     // Pictures only go to OpenAI-style servers (the one protocol every local server shares); other protocols keep the text.
     const pics = connection.protocol === 'openai-chat' ? images : [];
-    const messages = providerHistory(history, connection.protocol, model.vision, pics.length);
+    const replyRoom = Math.min(8192, model.maxOutput || 8192);
+    const budget = directApi(connection.baseUrl) && model.contextMax
+      ? model.contextMax - plainTokenEstimate(systemPrompt) - plainTokenEstimate(message) - pics.length * 1024 - replyRoom
+      : null;
+    const messages = providerHistory(history, connection.protocol, model.vision, pics.length, budget);
     messages.push({ role: 'user', content: pics.length ? [{ type: 'text', text: message }, ...pics.map(i => ({ type: 'image_url', image_url: { url: i.url } }))] : message });
     const protocol = connection.protocol;
     const payload = protocol === 'anthropic'
-      ? { model: model.id, messages, system: systemPrompt, max_tokens: 8192, stream: true }
+      ? { model: model.id, messages, system: systemPrompt, max_tokens: replyRoom, stream: true }
       : protocol === 'openai-responses'
         ? { model: model.id, input: messages, instructions: systemPrompt, stream: true, store: false }
         : { model: model.id, messages: [...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []), ...messages], stream: true, ...(['openai', 'deepseek', 'openrouter', 'google', 'moonshotai'].includes(connection.provider) ? { stream_options: { include_usage: true } } : {}) };

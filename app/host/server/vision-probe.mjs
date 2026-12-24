@@ -28,7 +28,7 @@ const positiveInt = v => typeof v === 'number' && Number.isFinite(v) && v >= 1 ?
  */
 export function contextOfRow(row) {
   if (!row || typeof row !== 'object') return null;
-  for (const v of [row.context_length, row.max_context_length, row.context_window, row.max_model_len]) { const n = positiveInt(v); if (n) return n; }
+  for (const v of [row.context_length, row.max_context_length, row.context_window, row.max_model_len, row.max_input_tokens]) { const n = positiveInt(v); if (n) return n; }
   return null;
 }
 

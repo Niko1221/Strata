@@ -1,6 +1,7 @@
 import { getMuseChat, museTitle, museText } from './muse-run';
 import { workspaceIdForSession } from './session-workspace';
 import { shortTitle } from './title-text';
+import { chosenRemote } from './composer-model';
 import { DEFAULT_CONTENT_FS, DEFAULT_UI_SCALE, SIZE_DEFAULTS_VERSION, savedSizes } from './default-sizes';
 import { TRANSPARENCY_CHOSEN_KEY, effectiveTransparency, isLinuxDesktop } from './linux-glass';
 import { detectLanguage } from './language-detect';
@@ -2692,8 +2693,11 @@ export async function sendMessage(text: string, options: SendMessageOptions = {}
     .filter(m => !m.timeSkipId && !m.local && (m.role === 'user' || m.role === 'assistant') && m.content.trim());
   const checkpoint = [...transcript].reverse().find(m => m.plainCheckpoint)?.plainCheckpoint;
   const through = checkpoint ? transcript.findIndex(m => m.id === checkpoint.through) : -1;
-  const prior = transcript.slice(through + 1).slice(-40).map(m => ({ id: m.id, role: m.role, content: m.content, photos: m.photos }));
-  if (checkpoint && through >= 0 && transcript.length - through <= 40) {
+  const selected = chosenRemote(state.providers, turnRemote);
+  const windowed = selected?.connection.windowedHistory && selected.model.contextMax;
+  const start = windowed ? through + 1 : Math.max(through + 1, transcript.length - 40);
+  const prior = transcript.slice(start).map(m => ({ id: m.id, role: m.role, content: m.content, photos: m.photos }));
+  if (checkpoint && through >= 0 && (windowed || transcript.length - through <= 40)) {
     prior.unshift({ id: checkpoint.through, role: 'assistant', content: checkpoint.summary, photos: undefined });
   }
   const provisionalTitle = shortTitle(body);

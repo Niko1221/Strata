@@ -6,6 +6,51 @@ import { join } from 'node:path';
 import { createModelProviders, normalizeBaseUrl, PROVIDER_CATALOG } from '../server/model-providers.mjs';
 import { createMockModelApi } from './mock-model-api.mjs';
 import { assertPrivate } from './helpers/assert-private.mjs';
+import { buildProfile } from '../server/agent/profile.mjs';
+
+test('official API windows follow metadata, snapshots and manual IDs across restart and agent routing', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'strata-windows-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const data = [{ id: 'claude-sonnet-4-6', max_input_tokens: 750000, max_tokens: 4096 }];
+  const service = createModelProviders({ directory, fetchImpl: async () => Response.json({ data }) });
+  const anthropic = { provider: 'anthropic', apiKey: 'test-key' };
+  const found = await service.discover(anthropic);
+  assert.equal(found.models[0].contextMax, 750000);
+  service.save({ ...anthropic, models: [...found.models, { id: 'claude-opus-4-6' }, { id: 'claude-haiku-4-5-20251001' }] });
+  service.save({ provider: 'openai', apiKey: 'test-key', models: [
+    { id: 'gpt-5.4-2026-03-05' }, { id: 'gpt-5.4-mini' }, { id: 'gpt-4.1' }, { id: 'gpt-5.4-unknown' },
+  ] });
+  service.save({ kind: 'custom', name: 'Local', baseUrl: 'http://localhost:9999/v1', protocol: 'openai-chat', models: [{ id: 'gpt-5.4' }] });
+  const reopened = createModelProviders({ directory });
+  const [claude, openai, local] = reopened.list().connections;
+  assert.deepEqual(claude.models.map(m => m.contextMax), [750000, 1000000, 200000]);
+  assert.deepEqual(openai.models.map(m => m.contextMax), [1050000, 400000, 1047576, null]);
+  assert.equal(local.models[0].contextMax, null);
+  const { routes } = buildProfile({ local: [], connections: reopened.withSecrets() });
+  assert.equal(routes.find(r => r.modelId === 'gpt-5.4-mini').contextWindow, 400000);
+  assert.equal(routes.find(r => r.modelId === 'claude-opus-4-6').contextWindow, 1000000);
+});
+
+for (const [provider, modelId, contextMax] of [['openai', 'gpt-5.4', 1050000], ['anthropic', 'claude-sonnet-4-6', 1000000]]) {
+  test(`${provider} streams more than 40 history items within the selected model window`, async t => {
+    const mock = await createMockModelApi();
+    const directory = mkdtempSync(join(tmpdir(), 'strata-remote-window-'));
+    t.after(async () => { await mock.close(); rmSync(directory, { recursive: true, force: true }); });
+    const fetchImpl = (url, options) => fetch(mock.baseUrl + new URL(url).pathname.slice(3), options);
+    const service = createModelProviders({ directory, fetchImpl });
+    const connection = service.save({ provider, apiKey: 'test-key', models: [{ id: modelId }] }).connections[0];
+    const history = Array.from({ length: 60 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: String(i) }));
+    const frames = [];
+    const send = () => service.stream({ selection: { connectionId: connection.id, modelId }, message: 'Now', history, onFrame: f => frames.push(f) });
+    await send();
+    assert.equal(frames[0].contextMax, contextMax);
+    const messages = body => body.messages ?? body.input;
+    assert.deepEqual(messages(mock.requests[0].body), [...history, { role: 'user', content: 'Now' }]);
+    history[0].content = 'x'.repeat(contextMax * 3);
+    await send();
+    assert.deepEqual(messages(mock.requests[1].body), [...history.slice(2), { role: 'user', content: 'Now' }]);
+  });
+}
 
 test('connections persist, redact keys, retain unchanged keys, and validate endpoints/models', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'strata-providers-'));

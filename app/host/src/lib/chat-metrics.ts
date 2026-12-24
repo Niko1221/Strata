@@ -1,10 +1,10 @@
 import type { MonitorState, Session } from './types';
 
-export function chatMetrics(session:Session|null, monitor:MonitorState|null, configuredContext?:number, now:number=Date.now()) {
+export function chatMetrics(session:Session|null, monitor:MonitorState|null, configuredContext?:number, now:number=Date.now(), remoteContext?:number|null) {
   const messages=session?.messages??[];
   const replies=messages.filter(m=>m.role==='assistant'&&!m.timeSkipId);
   const latest=[...replies].reverse().find(m=>m.inputTokens!==undefined);
-  const remote=replies.at(-1)?.remoteModel===true;
+  const remote=remoteContext!=null||replies.at(-1)?.remoteModel===true;
   const working=replies.some(m=>m.streaming);
   // The Monitor's reading belongs to this chat when it names it, and also while this chat is the one working: a goal or an agent runs under its own
   // session ids, so matching on the chat id alone left the numbers frozen during a goal.
@@ -18,7 +18,7 @@ export function chatMetrics(session:Session|null, monitor:MonitorState|null, con
   const turnUsed=replies.find(m=>m.streaming&&Number.isFinite(m.contextUsed)&&m.contextUsed!>0)?.contextUsed??null;
   const used=live?(turnUsed??liveUsed??finished):(finished??liveUsed);
   const muse=replies.at(-1)?.model?.startsWith('Muse-Glimmer 30B · ') || replies.at(-1)?.model === 'DeepSeek V4.1 Flash · 1214';
-  const max=remote||muse?(replies.at(-1)?.contextMax||null):configuredContext??(active?monitor!.context.maxTokens:latest?.contextMax??null);
+  const max=remote||muse?(remoteContext??(replies.at(-1)?.contextMax||null)):configuredContext??(active?monitor!.context.maxTokens:latest?.contextMax??null);
   const streaming=replies.find(m=>m.streaming);
   // Answer speed: everything the model generated over its decode time. While a reply streams it is that reply's; after it, the LAST reply's own
   // (never an older reply's number under the words "last reply").

@@ -1,5 +1,6 @@
 // A checkpoint replaces only the next request's prompt. The transcript stays intact.
 const price = text => 8 + Math.ceil(Buffer.byteLength(text, 'utf8') / 3);
+export { price as plainTokenEstimate };
 export async function compactPlain({ history, message, context, used, ratio, summarize, signal }) {
   if (!Number.isSafeInteger(context) || context < 2048 || history.length < 3 ||
       history.some(row => typeof row?.content !== 'string' || !['user','assistant'].includes(row.role))) return null;
