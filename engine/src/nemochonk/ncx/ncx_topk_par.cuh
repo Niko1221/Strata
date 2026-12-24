@@ -124,7 +124,7 @@ static bool launch_topk_par(const float* scores, int stride, int32_t* topk_out, 
     return false;
 #else
     const int chunks = (pos_start + T + TKP_CHUNK - 1) / TKP_CHUNK;
-    if (T > 8 || pos_start < 4 * TKP_CHUNK || pos_start < topk || chunks > TKP_MAX_CHUNKS || !scratch || scratch_words < (size_t)T * TKP_ROW_WORDS) return false;
+    if (T <= 0 || T > 8 || topk <= 0 || pos_start < 4 * TKP_CHUNK || pos_start < topk || chunks > TKP_MAX_CHUNKS || !scratch || scratch_words < (size_t)T * TKP_ROW_WORDS) return false;
     const dim3 grid(chunks, T);
     cudaMemsetAsync(scratch, 0, (size_t)T * TKP_ROW_WORDS * sizeof(uint32_t), st);
     k_tkp_hist<0><<<grid, 256, 0, st>>>(scores, stride, pos_start, scratch);

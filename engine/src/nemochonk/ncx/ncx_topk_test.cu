@@ -12,9 +12,11 @@
 int main() {
     constexpr int K = 2048;
     constexpr size_t SCRATCH = 2052 + 262144;
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) { std::printf("no CUDA device\n"); return 77; }
     uint32_t* scratch = nullptr;
     cudaStream_t st;
-    if (cudaMalloc(&scratch, SCRATCH * 4) != cudaSuccess || cudaStreamCreate(&st) != cudaSuccess) { std::printf("no CUDA device\n"); return 77; }
+    if (cudaMalloc(&scratch, SCRATCH * 4) != cudaSuccess || cudaStreamCreate(&st) != cudaSuccess) { std::printf("FAIL scratch or stream allocation\n"); return 1; }
     std::mt19937 rng(1);
     std::normal_distribution<float> nd(0.f, 1.f);
     int cases = 0, bad = 0;
@@ -37,7 +39,10 @@ int main() {
                 float* s = nullptr;
                 int32_t *a = nullptr, *b = nullptr;
                 const size_t out = (size_t)T * K * 4;
-                cudaMalloc(&s, h.size() * 4); cudaMalloc(&a, out); cudaMalloc(&b, out);
+                if (cudaMalloc(&s, h.size() * 4) != cudaSuccess || cudaMalloc(&a, out) != cudaSuccess || cudaMalloc(&b, out) != cudaSuccess) {
+                    std::printf("FAIL pos %d T %d kind %d: device allocation\n", pos, T, kind);
+                    return 1;
+                }
                 cudaMemcpy(s, h.data(), h.size() * 4, cudaMemcpyHostToDevice);
                 cudaMemset(a, 0xee, out); cudaMemset(b, 0xdd, out);
                 ncx::launch_topk_det_fast(s, stride, a, pos, T, K, st);
@@ -68,10 +73,11 @@ int main() {
                     }
                 cudaFree(s); cudaFree(a); cudaFree(b);
             }
-    struct { int pos, T; size_t words; } refused[] = {{16383, 1, SCRATCH}, {16384, 9, SCRATCH}, {16384, 8, 2052 + 16392}, {1048576, 1, SCRATCH}};
+    struct { int pos, T, topk; size_t words; } refused[] = {{16383, 1, K, SCRATCH}, {16384, 9, K, SCRATCH}, {16384, 0, K, SCRATCH}, {16384, -1, K, SCRATCH},
+                                                            {16384, 1, 0, SCRATCH}, {16384, 1, -1, SCRATCH}, {16384, 8, K, 2052 + 16392}, {1048576, 1, K, SCRATCH}};
     for (const auto& r : refused) {
         ++cases;
-        if (ncx::launch_topk_par(nullptr, r.pos + r.T, nullptr, r.pos, r.T, K, scratch, r.words, st)) { ++bad; std::printf("FAIL pos %d T %d words %zu: not refused\n", r.pos, r.T, r.words); }
+        if (ncx::launch_topk_par(nullptr, r.pos + r.T, nullptr, r.pos, r.T, r.topk, scratch, r.words, st)) { ++bad; std::printf("FAIL pos %d T %d topk %d words %zu: not refused\n", r.pos, r.T, r.topk, r.words); }
     }
     const cudaError_t e = cudaGetLastError();
     std::printf("%d cases, %d failed, CUDA: %s\n", cases, bad, cudaGetErrorString(e));
