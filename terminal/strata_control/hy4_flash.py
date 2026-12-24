@@ -182,9 +182,10 @@ def fit_default_context(s, card, vram: float | None, pictures: bool, *, vision_m
         return DEFAULT_CONTEXT
     wide = wide_reserve_gib(s, vram)
     vis_vram = 2.0 if (pictures and vision_mode == "gpu") else 0.0
+    build = detect_build(s)
     for ctx in DEFAULT_FIT_CONTEXT_STEPS:
         s.context = ctx
-        reserve = (trunk_reserve_gib(ctx, s.kv) + vis_vram + measured_extra_reserve_gib(card) + wide + dfly_reserve_gib(s))
+        reserve = (trunk_reserve_gib(ctx, s.kv, build=build, vram_gib=vram) + vis_vram + measured_extra_reserve_gib(card) + wide + dfly_reserve_gib(s))
         if vram - reserve >= MIN_EXPERT_VRAM_GIB:
             return ctx
     return DEFAULT_FIT_CONTEXT_STEPS[-1]
@@ -258,7 +259,8 @@ def apply_runtime_defaults(cfg: dict, s, computer) -> None:
             env[borrow_key] = auto[borrow_key] = "1"
         residual = "STRATA_HY4_FLASH_PREFILL_LM_R"
         superchunk = str(env.get("STRATA_HY4_FLASH_PREFILL_SUPERCHUNK", "8192"))
-        reserve = trunk_reserve_gib(s.context or DEFAULT_CONTEXT, s.kv or "fp16") + dfly_reserve_gib(s)
+        build = detect_build(s)
+        reserve = trunk_reserve_gib(s.context or DEFAULT_CONTEXT, s.kv or "fp16", build=build, vram_gib=available) + dfly_reserve_gib(s)
         if mtp:
             reserve += draft_workspace_gib(s.context or DEFAULT_CONTEXT, s.kv or "fp16") + cfg.get("mtp_resident_bytes", 0) / 2**30
         if (residual not in s.extra and residual not in env and on(borrow_key)
@@ -273,7 +275,8 @@ def apply_runtime_defaults(cfg: dict, s, computer) -> None:
         elif card is not None and s.expert_vram is not None:
             context = s.context or DEFAULT_CONTEXT
             available = available_vram_gib(card)
-            spare = available - s.expert_vram - trunk_reserve_gib(context, s.kv or "fp16") - dfly_reserve_gib(s)
+            build = detect_build(s)
+            spare = available - s.expert_vram - trunk_reserve_gib(context, s.kv or "fp16", build=build, vram_gib=available) - dfly_reserve_gib(s)
             if mtp:
                 spare -= draft_workspace_gib(context, s.kv or "fp16") + cfg.get("mtp_resident_bytes", 0) / 2**30
             # Launch settings express the expert budget to the nearest 0.01 GiB.
@@ -466,7 +469,8 @@ def defaults(s, computer, src: Path | None = None):
     if not s.context:
         s.context = fit_default_context(s, card, vram, pictures, vision_mode=vmode)
     draft_reserve = draft_workspace_gib(s.context, s.kv)
-    reserve = trunk_reserve_gib(s.context, s.kv) + vis_vram + measured_extra_reserve_gib(card)
+    build = detect_build(s)
+    reserve = trunk_reserve_gib(s.context, s.kv, build=build, vram_gib=vram) + vis_vram + measured_extra_reserve_gib(card)
     wide_reserve = 0.0
     if vram is not None:
         wide_reserve = wide_reserve_gib(s, vram)
@@ -624,14 +628,68 @@ def model_file(path: str) -> Path:
     return p
 
 
+_BUILD_FROM_NAME_RE = re.compile(r"hy4\.?1-flash-([A-Za-z0-9_.-]+?)(?:-000\d\d-of-000\d\d)?\.gguf$", re.IGNORECASE)
+
+
+def detect_build(s) -> str | None:
+    """Canonical Hy4.1-Flash GGUF build name (`IQ2_CH`, `IQ2_AH`, `Q4_K_M`, ...) from `s.model` or shard filename, else None."""
+    from strata_control import hy4_gguf
+    cand = hy4_gguf.canonical(getattr(s, "model", None))
+    if cand:
+        return cand
+    mp = getattr(s, "model_path", None)
+    if mp:
+        m = _BUILD_FROM_NAME_RE.search(Path(str(mp)).name)
+        if m:
+            cand = hy4_gguf.canonical(m.group(1))
+            if cand:
+                return cand
+    return None
+
+
+def quant_slug(s) -> str:
+    """Per-quant directory/config slug (`iq2_ch`, `iq2_ah`, `q4_k_m`) so multiple quants in one folder never collide."""
+    build = detect_build(s)
+    if build:
+        return build.lower()
+    mp = getattr(s, "model_path", None)
+    if mp:
+        stem = re.sub(r"-000\d\d-of-000\d\d$", "", Path(str(mp)).stem, flags=re.IGNORECASE)
+        slug = re.sub(r"[^a-z0-9_.-]+", "-", stem.lower()).strip("-")
+        if slug and slug not in ("model", "renamed", "fixture"):
+            return slug
+    return "q4_k_m"
+
+
+def header_fingerprint(path: Path) -> str:
+    """Fast deterministic fingerprint of `(file_size, first 64 KiB of GGUF header)` to prevent cross-quant pack collisions."""
+    import hashlib
+    h = hashlib.sha256()
+    try:
+        st = path.stat()
+        h.update(f"{st.st_size}:".encode("ascii"))
+        with path.open("rb") as f:
+            h.update(f.read(65536))
+    except OSError:
+        h.update(str(path).encode("utf-8", "replace"))
+    return h.hexdigest()[:16]
+
+
 def pack_path(s) -> Path:
     if s.pack_path:
         s.pack_path = str(Path(s.pack_path).expanduser().resolve())
         return Path(s.pack_path)
-    beside = model_file(s.model_path).parent / "pack"
-    if beside.is_dir() or not s.data_dir:
+    model = model_file(s.model_path)
+    slug = quant_slug(s)
+    beside_quant = model.parent / f"pack-{slug}"
+    if beside_quant.is_dir():
+        return beside_quant
+    beside = model.parent / "pack"
+    if beside.is_dir() and not getattr(s, "data_dir", None):
         return beside
-    return Path(s.data_dir).expanduser().resolve() / "packs/hy4-flash-q4_k_m"
+    if not getattr(s, "data_dir", None):
+        return beside_quant if detect_build(s) else beside
+    return Path(s.data_dir).expanduser().resolve() / f"packs/hy4-flash-{slug}"
 
 
 def missing_pack(pack: Path) -> list[str]:
@@ -716,12 +774,41 @@ def preferred_prefill_chunk(available_gib: float) -> int:
     return 512 if available_gib <= 16 else 1024
 
 
-def trunk_reserve_gib(context: int, kv: str) -> float:
-    """Dense trunk + 30x512 SWA ring KV + 12-layer DSA IndexPool working reserve (GiB)."""
+# Per-quant dense trunk VRAM footprints (GiB):
+# - IQ2_CH / IQ2_AH store the dense trunk in BF16 (10.01 GiB), auto-compressing to Q8_0 (~4.80 GiB) on < 20 GB GPUs.
+# - Q4_K_M stores the dense trunk quantized (7.45 GiB).
+# - Unknown/generic model paths keep the legacy 9.65 GiB conservative baseline.
+DENSE_TRUNK_GIB: dict[str, float] = {
+    "IQ2_CH": 10.01,
+    "IQ2_AH": 10.01,
+    "Q4_K_M": 7.45,
+}
+DENSE_TRUNK_Q8_COMPRESSED_GIB = 4.80
+DENSE_Q8_AUTO_COMPRESS_VRAM_GIB = 20.0
+DEFAULT_DENSE_TRUNK_GIB = 9.65
+
+
+def dense_trunk_gib(build: str | None = None, *, vram_gib: float | None = None) -> float:
+    """Dense trunk VRAM footprint (GiB) per quant:
+    - IQ2_CH / IQ2_AH: 10.01 GiB BF16, or 4.80 GiB on < 20 GB cards where Q8_0 dense auto-compression activates.
+    - Q4_K_M: 7.45 GiB.
+    - Generic/unknown build: 9.65 GiB baseline."""
+    if not build:
+        return DEFAULT_DENSE_TRUNK_GIB
+    key = str(build).upper()
+    if key in ("IQ2_CH", "IQ2_AH"):
+        if vram_gib is not None and float(vram_gib) < DENSE_Q8_AUTO_COMPRESS_VRAM_GIB:
+            return DENSE_TRUNK_Q8_COMPRESSED_GIB
+        return DENSE_TRUNK_GIB[key]
+    return DENSE_TRUNK_GIB.get(key, DEFAULT_DENSE_TRUNK_GIB)
+
+
+def trunk_reserve_gib(context: int, kv: str, *, build: str | None = None, vram_gib: float | None = None) -> float:
+    """Dense trunk (per-quant) + 30x512 SWA ring KV + 12-layer DSA IndexPool working reserve (GiB)."""
     row_b = KV_ROW_BYTES["int8" if kv in ("int8", "q8", "q8_0") else "fp16"]
     kv_bytes = (SWA_SPARSE_LAYERS * context + SWA_RING_LAYERS * SWA_RING_WINDOW) * row_b
     idx_bytes = context * INDEXER_BYTES_PER_TOKEN
-    return VRAM_MARGIN_GIB + 9.65 + (kv_bytes + idx_bytes) / 2**30
+    return VRAM_MARGIN_GIB + dense_trunk_gib(build, vram_gib=vram_gib) + (kv_bytes + idx_bytes) / 2**30
 
 
 def dfly_reserve_gib(s) -> float:
@@ -754,7 +841,8 @@ def environment() -> dict[str, str]:
     env = {k: "1" for k in on.split()}
     env.update({k: "0" for k in off.split()})
     # Every routed slot may go to the CPU; the auto split decides how many actually do.
-    env.update(STRATA_HY4_FLASH_CPU_SPLIT="auto", STRATA_HY4_FLASH_CPU_MISS_MAX="16", STRATA_HY4_FLASH_CPU_WORKERS="32",
+    # CPU workers = "0" (auto physical core count — never hardcode 32 threads which oversubscribes 6–16 core desktops!).
+    env.update(STRATA_HY4_FLASH_CPU_SPLIT="auto", STRATA_HY4_FLASH_CPU_MISS_MAX="16", STRATA_HY4_FLASH_CPU_WORKERS="0",
                STRATA_HY4_FLASH_PREFILL_OFFLOAD_MMQ="64", STRATA_HY4_FLASH_PREFILL_GROUP_ROWS="1024",
                STRATA_HY4_FLASH_PREFILL_CHUNK="1024", STRATA_HY4_FLASH_PREFILL_SUPERCHUNK="8192", HY4_FLASH_ASYNC_STAGE_MAX_MISSES="2")
     # PDL is an H20 tuning choice, not required for serving; the engine default remains
@@ -807,8 +895,12 @@ def _metal_config(s, src: Path, model, pack, mtp: bool) -> dict:
     env = {k: str(v) for k, v in s.extra.items() if not k.startswith("--")}
     user_args = _extract_user_args(s)
     auto_args = [a for a in args if a not in user_args]
+    build = detect_build(s)
+    mname = f"hy4-flash-{build.lower()}" if build else "hy4-flash-metal"
     return {"exe": str(engine_path(s, src)), "cwd": str(src), "arch": "hy4-flash", "backend": "metal",
-            "model_name": "hy4-flash-metal", "tokenizer": str(pack / "tokenizer"),
+            "model_name": mname, "tokenizer": str(pack / "tokenizer"),
+            **({"hy4_gguf_build": build} if build else {}),
+            "header_fingerprint": header_fingerprint(model),
             "tuning_version": TUNING_VERSION, "auto_args": auto_args, "user_args": user_args,
             "args": args, "env": env, "kv": s.kv or "fp16",
             "gpu": s.gpus or [0], "parallel": parallel, "mtp": mtp, "mtp_resident_bytes": 0,
@@ -1040,8 +1132,12 @@ def config(s, src: Path) -> dict:
             (["--draft", draft_kind, "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens)] if s.dfly_model else []))
     user_args = _extract_user_args(s)
     auto_args = [a for a in args if a not in user_args]
+    build = detect_build(s)
+    mname = f"hy4-flash-{build.lower()}" if build else "hy4-flash"
     return {"exe": exe, "cwd": str(src), "arch": "hy4-flash", "backend": backend,
-            "model_name": "hy4-flash", "tokenizer": str(pack / "tokenizer"),
+            "model_name": mname, "tokenizer": str(pack / "tokenizer"),
+            **({"hy4_gguf_build": build} if build else {}),
+            "header_fingerprint": header_fingerprint(model),
             "tuning_version": TUNING_VERSION, "auto_args": auto_args, "user_args": user_args,
             "args": args,
             "env": {**env, "HY4_FLASH_DIRECT_CONTEXT": str(s.context or DEFAULT_CONTEXT),

@@ -101,11 +101,14 @@ def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float =
 
 
 def drafter_args(cfg: dict, info: dict | None = None) -> list[str]:
-    """`--draft dfly2.1` or `--draft dfly2` when the drafter is wanted AND the engine says it has one (`--info`: drafter=dfly2|dfly2.1); otherwise nothing."""
+    """`--draft dfly2.1` or `--draft dfly2` when the drafter is wanted AND the engine says it has one (`--info`: drafter=dfly2|dfly2.1);
+    explicit `--draft off` when drafting is explicitly disabled on a drafter-capable engine so an engine defaulting to drafting ON stays off."""
     drafter = (info or {}).get("drafter")
-    if wants_drafter(cfg) and drafter in ("dfly2", "dfly2.1"):
-        return ["--draft", drafter]
-    return []
+    if drafter not in ("dfly2", "dfly2.1"):
+        return []
+    if not wants_drafter(cfg):
+        return ["--draft", "off"]
+    return ["--draft", drafter]
 
 
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
@@ -148,12 +151,13 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     if "--session-reuse" not in args:            # the engine keeps the longest common prefix of a conversation: on unless the config says 0
         args += ["--session-reuse", "1"]
     wants_images = "--vision" in args
-    need_draft = "--draft" not in args and wants_drafter(cfg)
-    info = probe(exe, args, cfg) if (exe and (wants_images or need_draft)) else None
-    if need_draft:
+    has_draft_flag = "--draft" in args
+    want_draft = wants_drafter(cfg)
+    info = probe(exe, args, cfg) if (exe and (wants_images or not has_draft_flag)) else None
+    if not has_draft_flag:
         add = drafter_args(cfg, info)
         args += add
-        if not add and announce:
+        if want_draft and not add and announce:
             print(f"[strata] {NO_DRAFTER_NOTE}", flush=True)
     if wants_images and (info or {}).get("images") != "1":
         at = args.index("--vision")

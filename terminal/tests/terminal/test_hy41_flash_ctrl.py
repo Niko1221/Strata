@@ -543,5 +543,82 @@ class LegacyFallbackAndGuardrailsTests(unittest.TestCase):
         self.assertIs(nemo_src.get("gsqrco_released"), False)
 
 
+class Report4BugsRegressionTests(unittest.TestCase):
+    """Regressions for the 4 control/serve bugs caught in Strata-Hy4.1-flash-report.md."""
+
+    def test_bug1_http_api_hy4_flash_default_sampling_never_falls_back_to_greedy(self):
+        for arch in ("hy4-flash", "hy_v4_flash"):
+            for thinking in (True, False):
+                got = http_api.model_card_sampling(arch, thinking)
+                self.assertEqual(got, {"temperature": 0.9, "top_p": 1.0, "top_k": -1}, (arch, thinking))
+            self.assertFalse(http_api.mtp_greedy_default(arch, True, {}, {}, {}), arch)
+
+    def test_bug2_cpu_workers_defaults_to_auto_never_hardcoded_32(self):
+        env = hy4_flash.environment()
+        self.assertEqual(env["STRATA_HY4_FLASH_CPU_WORKERS"], "0")
+        self.assertNotEqual(env["STRATA_HY4_FLASH_CPU_WORKERS"], "32")
+
+    def test_bug3_per_quant_pack_identity_model_name_and_header_fingerprint(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            data_dir = root / "Strata-data"
+            models_dir = root / "models" / "hy4-flash"
+            models_dir.mkdir(parents=True)
+            exe = root / "strata"
+            exe.write_bytes(b"\0HY4_FLASH_EXPERT_HOST mode=\0")
+            exe.chmod(0o755)
+
+            seen_packs, seen_names, seen_fps = set(), set(), set()
+            for build, payload in (
+                ("IQ2_CH", b"GGUF-IQ2-CH-HEADER-BYTES-1111"),
+                ("IQ2_AH", b"GGUF-IQ2-AH-HEADER-BYTES-222222"),
+                ("Q4_K_M", b"GGUF-Q4-K-M-HEADER-BYTES-33333333"),
+            ):
+                s1 = models_dir / f"Hy4.1-flash-{build}-00001-of-00002.gguf"
+                s2 = models_dir / f"Hy4.1-flash-{build}-00002-of-00002.gguf"
+                s1.write_bytes(payload)
+                s2.write_bytes(b"shared-shard2")
+                s = S.LaunchSettings(family="hy4-flash", model=build, model_path=str(s1), data_dir=str(data_dir), engine_path=str(exe), expert_vram=8.0)
+                pp = hy4_flash.pack_path(s)
+                self.assertEqual(pp.name, f"hy4-flash-{build.lower()}")
+                with mock.patch.object(hy4_flash, "missing_pack", return_value=[]):
+                    cfg = hy4_flash.config(s, root)
+                self.assertEqual(cfg["hy4_gguf_build"], build)
+                self.assertEqual(cfg["model_name"], f"hy4-flash-{build.lower()}")
+                seen_packs.add(str(pp))
+                seen_names.add(cfg["model_name"])
+                seen_fps.add(cfg["header_fingerprint"])
+            self.assertEqual(len(seen_packs), 3)
+            self.assertEqual(len(seen_names), 3)
+            self.assertEqual(len(seen_fps), 3)
+
+    def test_bug4_per_quant_dense_vram_reserve_and_explicit_draft_off(self):
+        # IQ2_CH / IQ2_AH: 10.01 GiB BF16 on >= 20 GB GPUs, 4.80 GiB Q8_0 auto-compressed on < 20 GB GPUs
+        self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_CH", vram_gib=24.0), 10.01, places=2)
+        self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_AH", vram_gib=32.0), 10.01, places=2)
+        self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_CH", vram_gib=12.0), 4.80, places=2)
+        self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_AH", vram_gib=16.0), 4.80, places=2)
+        # Q4_K_M: 7.45 GiB quantized dense trunk
+        self.assertAlmostEqual(hy4_flash.dense_trunk_gib("Q4_K_M", vram_gib=32.0), 7.45, places=2)
+        self.assertAlmostEqual(hy4_flash.dense_trunk_gib("Q4_K_M", vram_gib=16.0), 7.45, places=2)
+        # trunk_reserve_gib reflects the per-quant dense reserve difference
+        r_iq2_16 = hy4_flash.trunk_reserve_gib(131072, "int8", build="IQ2_CH", vram_gib=16.0)
+        r_iq2_24 = hy4_flash.trunk_reserve_gib(131072, "int8", build="IQ2_CH", vram_gib=24.0)
+        r_q4_24 = hy4_flash.trunk_reserve_gib(131072, "int8", build="Q4_K_M", vram_gib=24.0)
+        self.assertAlmostEqual(r_iq2_24 - r_iq2_16, 10.01 - 4.80, places=2)
+        self.assertAlmostEqual(r_iq2_24 - r_q4_24, 10.01 - 7.45, places=2)
+
+        # hy4_kind: explicit --draft off when drafting is disabled on a drafter-capable engine
+        have_dfly21 = {"arch": "hy4flash", "drafter": "dfly2.1", "images": "1"}
+        self.assertEqual(hy4_kind.drafter_args({"drafting": "off"}, have_dfly21), ["--draft", "off"])
+        self.assertEqual(hy4_kind.drafter_args({"drafting": "auto"}, have_dfly21), ["--draft", "dfly2.1"])
+        self.assertEqual(hy4_kind.drafter_args({"drafting": "off"}, {"arch": "hy4flash", "drafter": "none"}), [])
+        base_cfg = {"arch": "hy4flash", "drafting": "off", "args": ["--native", "m.strata", "--max-context", "131072"]}
+        with mock.patch.object(hy4_kind, "probe", return_value=have_dfly21):
+            out_args = hy4_kind.engine_args(base_cfg, "x", announce=False)
+        self.assertIn("--draft", out_args)
+        self.assertEqual(out_args[out_args.index("--draft") + 1], "off")
+
+
 if __name__ == "__main__":
     unittest.main()

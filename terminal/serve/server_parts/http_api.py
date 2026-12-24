@@ -668,7 +668,7 @@ def check_request_sampling(req) -> None:
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
-FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "hy4-flash": "hy4-flash", "qwen4exp_q4_lite": "qwen4-35b-a3b", "nemochonk": "nemochonk-nano-95b-a7b", "muse-glimmer": "muse-glimmer", "deepseek41": "deepseek-v4.1-flash-1214"}
+FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "hy4-flash": "hy4-flash", "hy_v4_flash": "hy4-flash", "qwen4exp_q4_lite": "qwen4-35b-a3b", "nemochonk": "nemochonk-nano-95b-a7b", "muse-glimmer": "muse-glimmer", "deepseek41": "deepseek-v4.1-flash-1214"}
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the
@@ -686,6 +686,8 @@ MODEL_CARD_SAMPLING = {
                  "instruct": {"temperature": 0.9, "top_p": 1.0}},
     "hy4-flash": {"thinking": {"temperature": 0.9, "top_p": 1.0, "top_k": -1},
                   "instruct": {"temperature": 0.9, "top_p": 1.0, "top_k": -1}},
+    "hy_v4_flash": {"thinking": {"temperature": 0.9, "top_p": 1.0, "top_k": -1},
+                    "instruct": {"temperature": 0.9, "top_p": 1.0, "top_k": -1}},
     # Ling-3.2-Air: the sampling of the engine's run mode (tools/ling32_tokenizer.py SAMPLING_DEFAULTS, P1-RESULTS.md): temperature 0.6, top_p 0.95, top_k 20, both thinking states
     "ling32": {"thinking": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
                "instruct": {"temperature": 0.6, "top_p": 0.95, "top_k": 20}},
