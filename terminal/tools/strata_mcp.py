@@ -3900,7 +3900,7 @@ class Tools:
                     raise ToolError(f"{families[family]['title']} {model}: {glimmer_family.not_shipped_words('sycl')}")
             if md.get("dsv41"):
                 from strata_control import dsv41_family
-                if not dsv41_family.engine_offered("sycl", self.nemochonk_feed()):
+                if not dsv41_family.engine_offered("sycl", s.nemochonk_feed()):
                     raise ToolError(f"{families[family]['title']} {model}: {dsv41_family.not_shipped_words('sycl')}")
             if not intel_app.route_here(intel_app.family_kind(md), model=model, family=family):
                 raise ToolError(f"{families[family]['title']} {model} has no Intel Arc engine for Windows yet (it runs on Linux); Qwen4-35B-A3B, Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next Coder IQ1_M, IQ2_XS and IQ3_S sizes run on an Arc card on Windows")
