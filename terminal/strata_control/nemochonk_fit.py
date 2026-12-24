@@ -609,17 +609,17 @@ def describe(tier: str, vram_use: float, ram_use: float, ssd: float, exp_vram: f
 
 
 def recommend_gsqrco(cards, ram_gib: float, *, unified: bool = False, mac: bool = False, **kw) -> str:
-    """The highest-precision GSQ-RCO GGUF build (`GSQ-3.25` -> `GSQ-3.0` -> `GSQ-2.75`) that fits without SSD spill and with RAM margin; falls back to `GSQ-2.75`."""
+    """The highest-precision GSQ-RCO GGUF build (`GSQ-RCO-IQ3_S` smartest -> `GSQ-RCO-IQ2_XXS` smallest) that fits without SSD spill and with RAM margin; falls back to `GSQ-RCO-IQ2_XXS`."""
     if mac:
         kw.setdefault("backend", "metal")
-    for candidate in ("GSQ-3.25", "GSQ-3.0", "GSQ-2.75"):
+    for candidate in F.GSQRCO_BUILDS:
         p = plan(candidate, cards, ram_gib, unified=unified, mac=mac, **kw)
         if not p["fits"] or p["ssd_gib"] > RECOMMEND_SSD_GIB:
             continue
         if p["ram_use_gib"] > 0.0 and (p["ram_free_gib"] - p["ram_use_gib"]) < RECOMMEND_RAM_MARGIN_GIB:
             continue
         return candidate
-    return "GSQ-2.75"
+    return F.GSQRCO_SMALLEST_BUILD
 
 
 def recommend(cards, ram_gib: float, *, unified: bool = False, mac: bool = False, include_gsqrco: bool = False, **kw) -> str:

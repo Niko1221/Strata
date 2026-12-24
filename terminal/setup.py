@@ -16211,7 +16211,9 @@ NEMOCHONK_FAMILIES = {
         "about": "a 95B-A6.7B mixture-of-experts model (6.7B active; thinking effort low / high / max, tool calls, reads pictures, 1M-token context): from a card of 8 GB of video memory up; "
                  "what does not fit the card sits in RAM or is read from the SSD (slower)",
         "license": nemochonk_family.LICENSE_NOTE,
-        "models": {b: {"about": nemochonk_family.BUILD_ABOUT[b], "ram_gb": nemochonk_fit.MIN_RAM_GIB, "credit": nemochonk_family.BUILD_CREDIT.get(b)} for b in nemochonk_family.BUILDS},
+        "models": {b: {"about": nemochonk_family.BUILD_ABOUT[b], "ram_gb": nemochonk_fit.MIN_RAM_GIB,
+                       **({"format": "gguf"} if nemochonk_family.is_gsqrco_build(b) else {}),
+                       "credit": nemochonk_family.BUILD_CREDIT.get(b)} for b in nemochonk_family.offered_builds()},
         "legacy_models": {b: {"about": "your own " + b + " file (a community build; run as it is)", "ram_gb": nemochonk_fit.MIN_RAM_GIB, "format": "gguf" if b != nemochonk_family.SAFETENSORS_SIZE else "safetensors"}
                           for b in nemochonk_family.COMMUNITY_SIZES},
     }
@@ -16855,12 +16857,12 @@ def nemochonk_have(a, dst: Path) -> bool:
         return False
     if done(dst) or bool(getattr(a, "gguf_dir", None)):
         return True
-    pin = nemochonk_family.FILES.get(dst.name) or nemochonk_family.TOKENIZER_FILES.get(dst.name)
+    pin = nemochonk_family.ALL_FILES.get(dst.name) or nemochonk_family.TOKENIZER_FILES.get(dst.name)
     return bool(pin and dst.stat().st_size == pin[0] and not dst.with_name(dst.name + ".part").exists())
 
 
 def nemochonk_verify(dst: Path, name: str, own: bool) -> None:
-    size, sha = nemochonk_family.FILES.get(name) or nemochonk_family.TOKENIZER_FILES[name]
+    size, sha = nemochonk_family.ALL_FILES.get(name) or nemochonk_family.TOKENIZER_FILES[name]
     verify_sha256(dst, size, sha, own=own)
 
 
@@ -17096,18 +17098,19 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         elif p.is_dir():
             cand = nemochonk_family.local_model_in(p, build=a.model)
             local = cand
-        if local is not None and local.suffix.lower() == ".gguf":
-            fail(nemochonk_family.gguf_unsupported_words(local), "install Compact, Ultra, CHiPS-Compact, or CHiPS-Ultra (.strata) instead")
+        if local is not None and local.suffix.lower() == ".gguf" and not nemochonk_family.is_gsqrco_path(local):
+            fail(nemochonk_family.gguf_unsupported_words(local), "install GSQ-RCO-IQ3_S..IQ2_XXS (.gguf) or Compact / Ultra (.strata) instead")
         if local is not None and local.suffix.lower() == ".strata":
             own_strata_check(local)
     resolved_req = nemochonk_family.resolve_build(a.model) if a.model else None
-    model = (nemochonk_family.build_of_file(local) if local is not None else None) or (resolved_req if resolved_req in nemochonk_family.BUILDS else None) or (
-        nemochonk_family.community_size(local) if local is not None else None) or nemochonk_fit.recommend([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision, ram_available_gib=ram_avail)
-    if a.model and resolved_req not in nemochonk_family.BUILDS and a.model not in nemochonk_family.COMMUNITY_SIZES:
-        fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(nemochonk_family.BUILDS))
+    rec_fn = nemochonk_fit.recommend_gsqrco if nemochonk_family.gsqrco_released() else nemochonk_fit.recommend
+    model = (nemochonk_family.build_of_file(local) if local is not None else None) or (resolved_req if resolved_req in nemochonk_family.ALL_BUILDS else None) or (
+        nemochonk_family.community_size(local) if local is not None else None) or rec_fn([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision, ram_available_gib=ram_avail)
+    if a.model and resolved_req not in nemochonk_family.ALL_BUILDS and a.model not in nemochonk_family.COMMUNITY_SIZES:
+        fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(nemochonk_family.ALL_BUILDS))
     if own and local is None:
         fail(f"no NemoChonk model file was found in {a.gguf_dir}", "name the .strata, .gguf file or the folder of the original model files")
-    ok(f"size: {model}" + ("" if (a.model or local is not None) else "   (chosen for this PC; --model Compact / Ultra names one)"))
+    ok(f"size: {model}" + ("" if (a.model or local is not None) else "   (chosen for this PC; --model GSQ-RCO-IQ3_S / GSQ-RCO-IQ2_XXS / Ultra / Compact names one)"))
     tag = run_tag(a, family, fam, model)
     ctx = a.context or nemochonk_family.DEFAULT_CONTEXT
     if not a.context:
@@ -17120,11 +17123,11 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     if ctx > nemochonk_family.MAX_CONTEXT:
         warn(f"{ctx} tokens is beyond the {nemochonk_family.MAX_CONTEXT} the model was trained for")
     ok(f"context: {ctx} tokens")
-    pack = model in nemochonk_family.BUILDS
+    pack = model in nemochonk_family.ALL_BUILDS
     model_name = nemochonk_family.build_file(model) if pack else (local.name if local is not None else model)
     if local is not None and not pack:
-        say(f"  Your own file: {local} (used as it is; Strata's memory plan below is for the Strata packs)")
-    plan = nemochonk_plan(a, model if pack else nemochonk_fit.recommend([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision, ram_available_gib=ram_avail), cards, ram_gib, unified, mac, ctx, vision, backend=backend, card=gpu, ram_available_gib=ram_avail)
+        say(f"  Your own file: {local} (used as it is; Strata's memory plan below is for the official builds)")
+    plan = nemochonk_plan(a, model if pack else rec_fn([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision, ram_available_gib=ram_avail), cards, ram_gib, unified, mac, ctx, vision, backend=backend, card=gpu, ram_available_gib=ram_avail)
     say()
     say("  memory plan: " + plan["words"])
     say(f"    video memory in use {plan['vram_use_gib']:.1f} GiB, RAM {plan['ram_use_gib']:.1f} GiB, read from the SSD {plan['ssd_gib']:.1f} GiB" + (f", {len(plan['cards'])} cards together" if len(plan["cards"]) > 1 else ""))
@@ -17138,8 +17141,8 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         warn(f"{plan['words']}: the engine will not start on this PC as it is")
     if int(getattr(a, "parallel", None) or 1) > 1:
         warn(f"{fam['title']} answers one request at a time with this engine: --parallel {a.parallel} is not used")
-    own_pack = bool(own and pack and local is not None and local.suffix.lower() == ".strata")
-    store = nemochonk_store(a) if own_pack else folder         # one of our packs from the person's folder (--gguf-dir / --model-path): what is not beside it (tokenizer, Vision, DMTP5) goes to Strata's own folder
+    own_pack = bool(own and pack and local is not None and nemochonk_family.is_ncx_model_path(local))
+    store = nemochonk_store(a) if own_pack else folder         # one of our packs/GSQ-RCO GGUFs from the person's folder (--gguf-dir / --model-path): what is not beside it (tokenizer, Vision, DMTP5) goes to Strata's own folder
     side = lambda n: folder if (own_pack and (folder / n).is_file()) else store     # where a shard is (or goes): beside the person's pack, else Strata's folder
 
     def _left(names) -> float:
@@ -17148,7 +17151,7 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
             p = side(n) / n
             if not nemochonk_have(a, p):
                 part = p.with_name(p.name + ".part")
-                total += (nemochonk_family.FILES[n][0] - (part.stat().st_size if part.is_file() else 0)) / 1e9
+                total += (nemochonk_family.ALL_FILES[n][0] - (part.stat().st_size if part.is_file() else 0)) / 1e9
         return total
     needed = [model_name] if (pack and local is None) else []
     fetch_extras = own_pack or not own
@@ -17194,7 +17197,7 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     if own_pack:                                       # the person's own pack: its tokenizer/ beside it, else fetched (pinned size and SHA-256) into Strata's own folder (live 0.2.35: the engine stopped, tokenizer missing)
         tokdir = nemochonk_family.tokenizer_dir_of(local) or nemochonk_tokenizer_files(a, store, False)
     else:
-        tokdir = nemochonk_tokenizer_files(a, folder, own) if (pack and local is None) or (local is not None and local.suffix.lower() == ".strata") else None
+        tokdir = nemochonk_tokenizer_files(a, folder, own) if (pack and local is None) or (local is not None and nemochonk_family.is_ncx_model_path(local)) else None
     pack_tok = data / "packs" / tag.lower() / "tokenizer"
     if tokdir is not None:
         ok(f"tokenizer: {tokdir}")

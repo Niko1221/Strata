@@ -1945,7 +1945,7 @@ class Runner:
                 return False
             bargs = [str(a) for a in (base or {}).get("args") or []]
             build = nemochonk_family.build_of_file(bargs[bargs.index("--model") + 1]) if "--model" in bargs[:-1] else None
-            build = build or (str(self.s.model) if str(self.s.model) in nemochonk_family.BUILDS else nemochonk_family.DEFAULT_BUILD)
+            build = build or (str(self.s.model) if str(self.s.model) in nemochonk_family.ALL_BUILDS else nemochonk_family.DEFAULT_BUILD)
             gpus = [{**g, "vram_gb": g.get("vram_gb") or (float(g.get("vram_total_mib") or 0) / 1024.0)} for g in gpus]
             return nemochonk_fit.default_drafting(build, gpus, ram, backend=backend, unified=unified, vision=self.s.vision not in ("off", "no"),
                                                   ctx=int(self.s.context or nemochonk_family.DEFAULT_CONTEXT))

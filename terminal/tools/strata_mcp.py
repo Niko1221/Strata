@@ -901,7 +901,7 @@ class Strata:
         metal = vendor0 == "apple" or mac
         kw = dict(unified=unified, mac=mac, vision=False if metal else vision, ram_available_gib=ram_available_gib)
         p = nemochonk_fit.plan(build, cards, ram_gib, ctx=ctx or nemochonk_family.DEFAULT_CONTEXT, backend=backend, **kw)
-        rec = nemochonk_fit.recommend(cards, ram_gib, **kw)
+        rec = nemochonk_fit.recommend_gsqrco(cards, ram_gib, **kw) if nemochonk_family.gsqrco_released() else nemochonk_fit.recommend(cards, ram_gib, **kw)
         return {"tier": p["tier_mode"], "tier_word": p["tier"], "placement": {"vram_gb": p["vram_use_gib"], "ram_gb": p["ram_use_gib"], "ssd_gb": p["ssd_gib"]}, "mode": "cross_tier_ssd" if p["tier_mode"] == "C" else "ram_vram_zero_ssd",
                 "words": p["words"], "recommended": build == rec, "unified": unified, "context": p["ctx"], "warnings": p["warnings"], "feasible": bool(p["fits"]), "need_more_gb": p["need_more_gib"], "vision": bool(vision) and not metal,
                 "vision_words": p["vision_words"], "vision_device": p["vision_device"], "vision_ram_gib": p["vision_ram_gib"], "drafting_words": (nemochonk_family.METAL_DRAFTING_WORDS if p["dmtp5"] else nemochonk_family.METAL_NO_DRAFTING_WORDS) if metal else None,
@@ -918,7 +918,8 @@ class Strata:
         foot = round(nemochonk_fit.memory_gb(model), 1)
         return {"about": d["models"][model]["about"], "download_gb": round((sum((nemochonk_family.size_of(n) or 0) for n in nemochonk_family.files_of(model, True)) + tok) / 1e9, 1),
                 "ram_gb": d["models"][model]["ram_gb"], "arena_gb": round(nemochonk_fit.experts_gib(model) * 1.073741824, 1), "vision": True, "engine": None, "families": (family,),
-                "context_fit": None, "nemochonk": True, "footprint_gb": foot, "credit": nemochonk_family.BUILD_CREDIT.get(model)}
+                "context_fit": None, "nemochonk": True, "footprint_gb": foot, "credit": nemochonk_family.BUILD_CREDIT.get(model),
+                **({"format": "gguf"} if nemochonk_family.is_gsqrco_build(model) else {})}
 
     def glimmer_fit_row(self, build, ram, usable, ctx: int | None = None, vision: bool = True, kv: str | None = None) -> dict | None:
         """Where Meta Muse-Glimmer 1.5 30B `build` fits on this PC (strata_control/glimmer_fit.py)."""

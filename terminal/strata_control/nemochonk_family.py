@@ -113,40 +113,91 @@ BUILD_CREDIT = {
     "CHiPS-Compact": "CHiPS-Abliterated by Kujirachan (Strata pack base), Mistral 5 Ecosystem Open-Weight License",
 }
 
-# ---- GSQ-RCO GGUF builds (unified ncx runtime; single URL/SHA drop-in swap table) ----
-#: Flip GSQRCO_RELEASED = True (and/or `"gsqrco_released": true` in data/nemochonk-sources.json) and paste the public base URL + 3 SHA-256 hashes below to publish.
-GSQRCO_RELEASED = False
+# ---- GSQ-RCO GGUF builds (official ISTA-DASLab non-uniform GGUFs; unified ncx runtime) ----
+#: Published at ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF @ 113bcf6123ac (URL pinned in data/nemochonk-sources.json).
+GSQRCO_RELEASED = True
 GSQRCO_SOURCE_BASE = ""
+GSQRCO_REPO = "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF"
+GSQRCO_REVISION = "113bcf6123acaa456a3cba0e9427f029387358e4"
 GSQRCO_SHOW_ENV = "STRATA_NEMOCHONK_GSQRCO_SHOW"
 GSQRCO_SOURCE_ENV = "STRATA_NEMOCHONK_GSQRCO_SOURCE"
-GSQRCO_BUILDS = ("GSQ-2.75", "GSQ-3.0", "GSQ-3.25")
+#: Recommended GGUFs for NemoChonk, ordered smartest (IQ3_S, 99.9%) -> smallest (IQ2_XXS, 26.21 GiB).
+GSQRCO_BUILDS = (
+    "GSQ-RCO-IQ3_S",
+    "GSQ-RCO-IQ3_XXS",
+    "GSQ-RCO-IQ2_S",
+    "GSQ-RCO-IQ2_XS",
+    "GSQ-RCO-IQ2_XXS",
+)
+GSQRCO_SMARTEST_BUILD = "GSQ-RCO-IQ3_S"
+GSQRCO_SMALLEST_BUILD = "GSQ-RCO-IQ2_XXS"
 GSQRCO_MODEL_FILES = {
-    "GSQ-2.75": "NemoChonk-Nano-95B-A7B-GSQ-RCO-2.75.gguf",
-    "GSQ-3.0": "NemoChonk-Nano-95B-A7B-GSQ-RCO-3.0.gguf",
-    "GSQ-3.25": "NemoChonk-Nano-95B-A7B-GSQ-RCO-3.25.gguf",
+    "GSQ-RCO-IQ3_S": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf",
+    "GSQ-RCO-IQ3_XXS": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf",
+    "GSQ-RCO-IQ2_S": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf",
+    "GSQ-RCO-IQ2_XS": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XS.gguf",
+    "GSQ-RCO-IQ2_XXS": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf",
 }
-#: Single URL/SHA drop-in table for GSQ-RCO GGUF builds: filename -> (verified_bytes, sha256_or_empty_until_published)
+#: Exact verified byte sizes & SHA-256 hashes from ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF @ 113bcf6123ac.
 GSQRCO_FILES = {
-    "NemoChonk-Nano-95B-A7B-GSQ-RCO-2.75.gguf": (34_051_706_368, ""),
-    "NemoChonk-Nano-95B-A7B-GSQ-RCO-3.0.gguf": (37_009_231_360, ""),
-    "NemoChonk-Nano-95B-A7B-GSQ-RCO-3.25.gguf": (39_965_122_048, ""),
+    "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf": (39_965_122_144, "39f1a2f2c07d827973a198e65a7ede995d5e137cf6562e0012c11c0c21276409"),
+    "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf": (37_009_231_456, "2cf406d8e2e4d1ac09012c77a5e47a0933ff91d2a80b174dffa053b067285276"),
+    "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf": (34_051_706_464, "b069ce9b8cccaf8d7fd03c632e9558d175b5d6b530da5990813cab950755816d"),
+    "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XS.gguf": (31_086_095_968, "4ad38de37c7f537aa6ee4d23699a890f2b1fd05d9c91f53325353e8ebc15997a"),
+    "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf": (28_141_301_344, "b989bc6f1353aae89e4678e8c46031fb3d699c4a245674e8d875a4c1f46b7906"),
 }
-#: Verified GGUF header memory breakdown (GiB): compact trunk in VRAM, embd in host RAM, routed MoE experts
+#: Backward-compatible aliases (old staging names & gsq/rco shorthands -> canonical official ISTA-DASLab build ID; bare IQ* stays in COMMUNITY_SIZES).
+GSQRCO_ALIASES = {
+    "gsq-3.25": "GSQ-RCO-IQ3_S",
+    "gsq-rco-3.25": "GSQ-RCO-IQ3_S",
+    "gsq-iq3_s": "GSQ-RCO-IQ3_S",
+    "rco-iq3_s": "GSQ-RCO-IQ3_S",
+    "gsq-3.0": "GSQ-RCO-IQ3_XXS",
+    "gsq-3.00": "GSQ-RCO-IQ3_XXS",
+    "gsq-rco-3.0": "GSQ-RCO-IQ3_XXS",
+    "gsq-rco-3.00": "GSQ-RCO-IQ3_XXS",
+    "gsq-iq3_xxs": "GSQ-RCO-IQ3_XXS",
+    "rco-iq3_xxs": "GSQ-RCO-IQ3_XXS",
+    "gsq-2.75": "GSQ-RCO-IQ2_S",
+    "gsq-rco-2.75": "GSQ-RCO-IQ2_S",
+    "gsq-iq2_s": "GSQ-RCO-IQ2_S",
+    "rco-iq2_s": "GSQ-RCO-IQ2_S",
+    "gsq-2.5": "GSQ-RCO-IQ2_XS",
+    "gsq-2.50": "GSQ-RCO-IQ2_XS",
+    "gsq-rco-2.5": "GSQ-RCO-IQ2_XS",
+    "gsq-rco-2.50": "GSQ-RCO-IQ2_XS",
+    "gsq-iq2_xs": "GSQ-RCO-IQ2_XS",
+    "rco-iq2_xs": "GSQ-RCO-IQ2_XS",
+    "gsq-2.25": "GSQ-RCO-IQ2_XXS",
+    "gsq-rco-2.25": "GSQ-RCO-IQ2_XXS",
+    "gsq-iq2_xxs": "GSQ-RCO-IQ2_XXS",
+    "rco-iq2_xxs": "GSQ-RCO-IQ2_XXS",
+}
+#: Verified GGUF header memory breakdown (GiB): compact trunk in VRAM, BF16 token_embd in host RAM, routed MoE experts.
 GSQRCO_LAYOUT = {
-    "GSQ-2.75": {"trunk_gib": 2.36, "embd_ram_gib": 1.50, "experts_gib": 27.86},
-    "GSQ-3.0": {"trunk_gib": 2.48, "embd_ram_gib": 1.50, "experts_gib": 30.49},
-    "GSQ-3.25": {"trunk_gib": 2.56, "embd_ram_gib": 1.50, "experts_gib": 33.16},
+    "GSQ-RCO-IQ3_S": {"trunk_gib": 2.56, "embd_ram_gib": 1.50, "experts_gib": 33.16},
+    "GSQ-RCO-IQ3_XXS": {"trunk_gib": 2.48, "embd_ram_gib": 1.50, "experts_gib": 30.49},
+    "GSQ-RCO-IQ2_S": {"trunk_gib": 2.36, "embd_ram_gib": 1.50, "experts_gib": 27.86},
+    "GSQ-RCO-IQ2_XS": {"trunk_gib": 2.20, "embd_ram_gib": 1.50, "experts_gib": 25.25},
+    "GSQ-RCO-IQ2_XXS": {"trunk_gib": 2.18, "embd_ram_gib": 1.50, "experts_gib": 22.54},
 }
 GSQRCO_BUILD_ABOUT = {
-    "GSQ-2.75": "compact GSQ-RCO 2.75-bit GGUF build (31.71 GiB): compact 2.36 GiB trunk + 1.50 GiB RAM embeddings + 27.86 GiB MoE; fits nearly 100% in VRAM on 32 GB cards",
-    "GSQ-3.0": "balanced GSQ-RCO 3.0-bit GGUF build (34.47 GiB): compact 2.48 GiB trunk + 1.50 GiB RAM embeddings + 30.49 GiB MoE; high VRAM residency on 24–32 GB cards",
-    "GSQ-3.25": "high-precision GSQ-RCO 3.25-bit GGUF build (37.22 GiB): compact 2.56 GiB trunk + 1.50 GiB RAM embeddings + 33.16 GiB MoE; near-Ultra quality in a smaller GGUF footprint",
+    "GSQ-RCO-IQ3_S": "Recommended GGUF (Smartest, 37.22 GiB, 3.25 bpw): 99.9% base quality; compact 2.56 GiB trunk + 1.50 GiB RAM embeddings + 33.16 GiB MoE; shares official DMTP5 & Vision",
+    "GSQ-RCO-IQ3_XXS": "Recommended GGUF (Near-lossless, 34.47 GiB, 3.00 bpw): 99.8% base quality; compact 2.48 GiB trunk + 1.50 GiB RAM embeddings + 30.49 GiB MoE; high VRAM residency on 24–32 GB cards",
+    "GSQ-RCO-IQ2_S": "Recommended GGUF (Balanced, 31.71 GiB, 2.75 bpw): 98.7% base quality; compact 2.36 GiB trunk + 1.50 GiB RAM embeddings + 27.86 GiB MoE; ~95% in VRAM on 32 GB cards",
+    "GSQ-RCO-IQ2_XS": "Recommended GGUF (Compact, 28.95 GiB, 2.50 bpw): 95.0% base quality; compact 2.20 GiB trunk + 1.50 GiB RAM embeddings + 25.25 GiB MoE; fits 100% in VRAM on 32 GB cards",
+    "GSQ-RCO-IQ2_XXS": "Recommended GGUF (Smallest, 26.21 GiB, 2.25 bpw): 95.8% base quality; compact 2.18 GiB trunk + 1.50 GiB RAM embeddings + 22.54 GiB MoE; fits 32 GB VRAM easily & high 24 GB residency",
 }
-GSQRCO_VISION_GPU_MIN_GIB = 24.0    # compact ~2.5 GiB trunk saves ~2.5 GiB VRAM: Vision defaults CPU on <20-22 GB discrete cards and GPU on >=24 GB / UMA
-ALL_BUILDS = BUILDS + GSQRCO_BUILDS
-ALL_MODEL_FILES = {**MODEL_FILES, **GSQRCO_MODEL_FILES}
-ALL_FILES = {**FILES, **GSQRCO_FILES}
-ALL_BUILD_ABOUT = {**BUILD_ABOUT, **GSQRCO_BUILD_ABOUT}
+GSQRCO_BUILD_CREDIT = {
+    b: "ISTA-DASLab GSQ-RCO non-uniform GGUF (Mistral 5 Ecosystem Open-Weight License)"
+    for b in GSQRCO_BUILDS
+}
+BUILD_CREDIT.update(GSQRCO_BUILD_CREDIT)
+GSQRCO_VISION_GPU_MIN_GIB = 24.0    # compact ~2.2–2.6 GiB trunk saves ~2.5 GiB VRAM: Vision defaults CPU on <20-22 GB discrete cards and GPU on >=24 GB / UMA
+ALL_BUILDS = GSQRCO_BUILDS + BUILDS
+ALL_MODEL_FILES = {**GSQRCO_MODEL_FILES, **MODEL_FILES}
+ALL_FILES = {**GSQRCO_FILES, **FILES}
+ALL_BUILD_ABOUT = {**GSQRCO_BUILD_ABOUT, **BUILD_ABOUT}
 BUILD_ABOUT.update(GSQRCO_BUILD_ABOUT)
 LICENSE_NOTE = "Mistral 5 Ecosystem Open-Weight License (the model card of mistralai/NemoChonk-Nano-95B-A7B-Preview)"
 
@@ -607,7 +658,7 @@ def is_chips_file(name: str | os.PathLike | None) -> bool:
 
 
 def resolve_build(name: str | None) -> str | None:
-    """Resolve canonical build ID (Ultra, Compact, CHiPS-Ultra, CHiPS-Compact, GSQ-2.75/3.0/3.25) case-insensitively."""
+    """Resolve canonical build ID (GSQ-RCO-IQ3_S..IQ2_XXS, Ultra, Compact, CHiPS-Ultra, CHiPS-Compact) case-insensitively, including legacy aliases."""
     if not name:
         return None
     s = str(name).strip()
@@ -617,6 +668,8 @@ def resolve_build(name: str | None) -> str | None:
     for b in ALL_BUILDS:
         if b.lower() == low:
             return b
+    if low in GSQRCO_ALIASES:
+        return GSQRCO_ALIASES[low]
     if low in ("chips-abliterated-ultra", "kujirachan-ultra"):
         return "CHiPS-Ultra"
     if low in ("chips-abliterated-compact", "kujirachan-compact"):
@@ -625,7 +678,7 @@ def resolve_build(name: str | None) -> str | None:
 
 
 def is_gsqrco_build(build: str | None) -> bool:
-    """True when `build` names one of the GSQ-RCO GGUF builds (GSQ-2.75, GSQ-3.0, GSQ-3.25)."""
+    """True when `build` names one of the 5 official ISTA-DASLab GSQ-RCO GGUF builds."""
     return build in GSQRCO_BUILDS
 
 
@@ -678,31 +731,40 @@ def model_key(build: str = DEFAULT_BUILD) -> str:
 
 
 def build_of_model_name(model_name: str | None) -> str | None:
-    """"nemochonk-nano-95b-a7b-compact" -> "Compact"; "nemochonk-chips-ultra" -> "CHiPS-Ultra"; "nemochonk-gsq-2.75" -> "GSQ-2.75"; the bare family name is the default build; None for any other model."""
+    """"nemochonk-nano-95b-a7b-compact" -> "Compact"; "nemochonk-chips-ultra" -> "CHiPS-Ultra"; "nemochonk-gsq-rco-iq3_s" -> "GSQ-RCO-IQ3_S"; the bare family name is the default build; None for any other model."""
     low = str(model_name or "").strip().lower()
     if low in (FAMILY, "nemochonk-nano-95b-a7b", "nemochonk-nano-95b-a7b-preview"):
         return DEFAULT_BUILD
+    for prefix in ("nemochonk-nano-95b-a7b-preview-", "nemochonk-nano-95b-a7b-", "nemochonk-"):
+        if low.startswith(prefix):
+            tail = low[len(prefix):]
+            if tail in GSQRCO_ALIASES:
+                return GSQRCO_ALIASES[tail]
     for b in ALL_BUILDS:
         bl = b.lower()
-        if low in (model_key(b), f"nemochonk-nano-95b-a7b-{bl}"):
+        if low in (model_key(b), f"nemochonk-nano-95b-a7b-{bl}", f"nemochonk-nano-95b-a7b-preview-{bl}"):
             return b
         if b in CHIPS_BUILDS:
             suffix = bl.removeprefix("chips-")
             if low in (f"nemochonk-chips-abliterated-{suffix}", f"nemochonk-nano-95b-a7b-chips-abliterated-{suffix}"):
                 return b
         if b in GSQRCO_BUILDS:
-            suffix = bl.removeprefix("gsq-")
-            if low in (f"nemochonk-gsq-rco-{suffix}", f"nemochonk-nano-95b-a7b-gsq-rco-{suffix}"):
+            suffix = bl.removeprefix("gsq-rco-")
+            if low in (f"nemochonk-{suffix}", f"nemochonk-gsq-{suffix}", f"nemochonk-nano-95b-a7b-{suffix}", f"nemochonk-nano-95b-a7b-preview-{suffix}"):
                 return b
     return None
 
 
 def build_of_file(path) -> str | None:
-    """"…/NemoChonk-Nano-95B-A7B-Compact.strata" -> "Compact"; "…/NemoChonk-Nano-95B-A7B-GSQ-RCO-2.75.gguf" -> "GSQ-2.75"."""
+    """"…/NemoChonk-Nano-95B-A7B-Compact.strata" -> "Compact"; "…/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf" -> "GSQ-RCO-IQ3_S"."""
     name = _base(path)
     for b, f in ALL_MODEL_FILES.items():
         if name == f.lower():
             return b
+    # Backward-compatible staging filename recognition
+    for old_suffix, target_b in (("gsq-rco-3.25.gguf", "GSQ-RCO-IQ3_S"), ("gsq-rco-3.0.gguf", "GSQ-RCO-IQ3_XXS"), ("gsq-rco-2.75.gguf", "GSQ-RCO-IQ2_S"), ("gsq-rco-2.5.gguf", "GSQ-RCO-IQ2_XS"), ("gsq-rco-2.25.gguf", "GSQ-RCO-IQ2_XXS")):
+        if name.endswith(old_suffix):
+            return target_b
     return None
 
 
@@ -987,9 +1049,9 @@ def companion_of(model_path, name: str) -> Path | None:
 # ---- files a person already has: community GGUF builds and the original safetensors folder (the formats PR #10138's engine reads) ----
 
 GGUF_UNSUPPORTED_WORDS = (
-    "NemoChonk GGUF files are not supported by the shipped NemoChonk engine (strata-nemochonk reads Strata's .strata packs only). "
-    "Use Strata's NemoChonk-Nano-95B-A7B Compact (35.5 GiB) or Ultra (47.2 GiB) .strata pack instead "
-    "(install from the Models tab, or `strata launch --family nemochonk --model Compact` / `Ultra`)."
+    "Unsupported community NemoChonk GGUF file: strata-nemochonk runs ISTA-DASLab's official GSQ-RCO GGUFs "
+    "(GSQ-RCO-IQ3_S 37.2 GiB smartest .. GSQ-RCO-IQ2_XXS 26.2 GiB smallest) and Strata's .strata packs (Ultra / Compact). "
+    "Install one from the Models tab, or `strata launch --family nemochonk --model GSQ-RCO-IQ3_S` / `GSQ-RCO-IQ2_XXS`."
 )
 CHIPS_GGUF_UNSUPPORTED_WORDS = (
     "Unsloth/Kujirachan NemoChonk GGUF files use quantization types (Q5_K/Q6_K/Q2_K/Q3_K/IQ1_S/MXFP4) and 2-shard splits that "
@@ -1118,7 +1180,7 @@ def build_run_config(
     from strata_control import nemochonk_fit
     p = Path(model_path)
     if is_ncx_model_path(p):
-        build = build_of_file(p) or ("GSQ-3.0" if is_gsqrco_path(p) else DEFAULT_BUILD)
+        build = build_of_file(p) or ("GSQ-RCO-IQ3_XXS" if is_gsqrco_path(p) else DEFAULT_BUILD)
         dm = companion_of(p, DMTP5_FILE) if mtp else None
         vis = companion_of(p, VISION_FILE)
         plan = nemochonk_fit.launch_plan(build, gpus, ram_gb, ctx=ctx, dmtp5=("on" if mtp else "off"), dmtp5_path=str(mtp_gguf or dm) if (mtp_gguf or dm) else None,
