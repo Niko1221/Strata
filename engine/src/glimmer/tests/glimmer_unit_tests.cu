@@ -1322,12 +1322,13 @@ static void test_conversation_cache(const TempDir& tmp) {
     const std::vector<int32_t> a = conversation(3000, 7);   // longer than the window rings
     const std::vector<int32_t> b = conversation(1500, 11);  // fits in them
 
-    for (const KvMode kv : {KvMode::Fp16, KvMode::Q8_0}) {
+    for (const KvMode kv : {KvMode::Fp16, KvMode::Q8_0, KvMode::Q4_1}) {
         GlimmerEngineOptions opt{};
         opt.target_gguf = tgt_path.string();
         opt.draft_gguf = dft_path.string();
         opt.max_context = 4096;
         opt.kv_mode = kv;
+        if (kv == KvMode::Q4_1) opt.swa_kv_mode = KvMode::Fp16;
         opt.prefill_chunk = 256;
         RunStats st{};
 
@@ -1359,6 +1360,19 @@ static void test_conversation_cache(const TempDir& tmp) {
             const auto got_b = eng.generate(b2, 8, greedy, true, st);
             CHECK_TRUE(st.cached_tokens >= static_cast<int>(b.size()), "The conversation that made room must come back too");
             CHECK_TRUE(got_b == want_b, "A restored conversation must go on as if it had stayed (rings in place)");
+        }
+
+        if (kv == KvMode::Q4_1) {
+            // A (~2.0 MiB) and B (~1.6 MiB) each fit, but B cannot be parked while A is being restored.
+            opt.conversation_cache_mib = 3;
+            GlimmerEngine eng(opt);
+            (void)eng.generate(a, 8, greedy, true, st);
+            (void)eng.generate(b, 8, greedy, true, st);
+            const auto got_a = eng.generate(a2, 8, greedy, true, st);
+            CHECK_TRUE(st.cached_tokens >= static_cast<int>(a.size()) && got_a == want_a,
+                       "A tight budget must preserve the incoming conversation");
+            (void)eng.generate(b2, 8, greedy, true, st);
+            CHECK_TRUE(st.cached_tokens < 1024, "The incoming copy must count against the budget while parking B");
         }
 
         opt.conversation_cache_mib = 1;     // too small for either: everything is read again, nothing breaks

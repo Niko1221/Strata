@@ -1643,10 +1643,12 @@ struct GlimmerEngine::Impl {
 
     // The conversations used longest ago make room for `need` more bytes. nullptr: there is room. Else why not, in the words the
     // server's Monitor counts (ConvCacheLog in serve/server.py).
-    const char* make_room(size_t need) {
+    const char* make_room(size_t need, size_t restoring) {
         const uint64_t floor = static_cast<uint64_t>(options.conversation_cache_min_free_mib) << 20;
-        if (need > parking_budget()) return "exceeds available budget";
-        while (parked_bytes + need > parking_budget() || probe_host_ram_budget().usable_budget_bytes < need + floor) {
+        const size_t budget = parking_budget();
+        if (restoring > budget || need > budget - restoring) return "exceeds available budget";
+        // The RAM probe already sees the incoming copy. Only the cache budget needs to reserve it explicitly.
+        while (parked_bytes > budget - restoring - need || probe_host_ram_budget().usable_budget_bytes < need + floor) {
             if (parked.empty()) return "physical RAM admission";
             parked_bytes -= parked.back().bytes;
             parked.pop_back();
@@ -1656,19 +1658,20 @@ struct GlimmerEngine::Impl {
     }
 
     // The conversation on the card is about to be overwritten: keep a copy.
-    void park_live() {
+    void park_live(size_t restoring = 0) {
         if (!can_park() || kv_corrupted || static_cast<int>(cached_prompt.size()) < kParkMinTokens) return;
         const double t0 = now_sec();
         const int64_t len = static_cast<int64_t>(cached_prompt.size());
-        size_t need = 0;
-        each_kv_block(len, target_swa_oldest, draft_kv_oldest, [&](void*, size_t n) { need += n; });
-        if (const char* why = make_room(need)) {
+        size_t row_bytes = 0;
+        each_kv_block(len, target_swa_oldest, draft_kv_oldest, [&](void*, size_t n) { row_bytes += n; });
+        const size_t need = row_bytes + cached_prompt.size() * sizeof(int32_t) + sizeof(ParkedConversation);
+        if (const char* why = make_room(need, restoring)) {
             std::fprintf(stderr, "[glimmer] conversation cache: skip parking (%lld tokens, %.0f MiB: %s)\n",
                          static_cast<long long>(len), need / 1048576.0, why);
             return;
         }
         ParkedConversation p;
-        p.rows.reset(new (std::nothrow) uint8_t[need]);
+        p.rows.reset(new (std::nothrow) uint8_t[row_bytes]);
         if (!p.rows) {
             std::fprintf(stderr, "[glimmer] conversation cache: allocation failed; skip parking\n");
             return;
@@ -1734,7 +1737,7 @@ struct GlimmerEngine::Impl {
         ParkedConversation next = std::move(*best);    // out of the list first: parking may drop the oldest ones
         parked_bytes -= next.bytes;
         parked.erase(best);
-        park_live();
+        park_live(next.bytes);    // next still owns its host copy until restore finishes
         restore(next);
         if (!goes_on(held, next.ids) && parked_bytes + next.bytes <= parking_budget()) {   // only its start is shared: keep it too
             parked_bytes += next.bytes;
