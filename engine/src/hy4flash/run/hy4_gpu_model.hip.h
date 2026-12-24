@@ -162,6 +162,8 @@ struct GpuModel {
     uint8_t* d_trunk = nullptr;   // Section 1
     uint8_t* h_trunk_mapped = nullptr;  // pinned mapped host trunk fallback on 4 GB / tight 6 GB discrete GPUs
     uint8_t* d_sec4 = nullptr;    // Section 4 (expert bodies), 4 KiB aligned bodies, same offsets as the file's directory
+    std::vector<uint8_t*> d_sec4_chunks;  // multi-chunk device buffers when sec4 exceeds single-alloc cap (e.g. >16 GiB on Windows WDDM/UMA)
+    std::vector<uint8_t*> h_sec4_chunks;  // matching host pointers for coherent UMA-mapped chunks (nullptr for pure VRAM chunks)
     uint64_t trunk_bytes = 0, sec4_bytes = 0;
     std::vector<ExpertRef> experts;  // [41*512] indexed by moe_layer*512 + expert_id
     std::vector<uint8_t> seed;       // Section 2 (engram hot seed), host
@@ -1528,6 +1530,7 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
         }
     }
 
+    const double keep_res_gb = getenv("HY4_RESERVE_GB") ? std::max(0.0, atof(getenv("HY4_RESERVE_GB"))) : 0.0;
     HCK(hipSetDevice(g.primary_gpu));
     {
         const hipError_t se = hipMalloc((void**)&g.d_sec4, vb ? vb : 4096);
@@ -1536,6 +1539,22 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
             return load_experts_tiered_gguf(g, path, (size_t)(0.9 * (double)vb), cpu_mode, err);
         }
         HCK(se);
+#ifdef _WIN32
+        // On Windows WDDM UMA (e.g. 96 GiB BIOS carveout + small pagefile), hipMalloc(vb) can succeed
+        // while draining OS commit charge to ~0 GiB, starving staging buffers, DFly2.1, KV, and CPU RAM.
+        if (uma_pool && vb > (8ull << 30)) {
+            MEMORYSTATUSEX ms_v{};
+            ms_v.dwLength = sizeof(ms_v);
+            const uint64_t need_post_vb = (uint64_t)(std::max(8.0, keep_res_gb + 4.0) * 1073741824.0);
+            if (GlobalMemoryStatusEx(&ms_v) && ms_v.ullAvailPageFile < need_post_vb) {
+                (void)hipFree(g.d_sec4);
+                g.d_sec4 = nullptr;
+                const uint64_t deficit = need_post_vb - ms_v.ullAvailPageFile;
+                const size_t next_budget = (vb > deficit + (2ull << 30)) ? (size_t)(vb - deficit - (1ull << 30)) : (size_t)(0.8 * (double)vb);
+                return load_experts_tiered_gguf(g, path, next_budget, cpu_mode, err);
+            }
+        }
+#endif
     }
     g.vcache_slabs.clear();
     g.vcache_slot_bytes = vcache_slot_sz;
@@ -1546,8 +1565,8 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
         g.vcache_slots_per_slab = vcache_slot_sz > 0 ? std::max(1, (int)(slab_bytes / vcache_slot_sz)) : 1;
     }
     int actual_dyn = 0;
-    const double keep_res_gb = getenv("HY4_RESERVE_GB") ? std::max(0.0, atof(getenv("HY4_RESERVE_GB"))) : 0.0;
     const size_t keep_res_bytes = (keep_res_gb > 0.0 && !gpu_is_uma()) ? (size_t)(keep_res_gb * 1073741824.0) : 0u;
+    bool vcache_hit_oom = false;
     while (actual_dyn < dyn_slots) {
         const int take = std::min(g.vcache_slots_per_slab, dyn_slots - actual_dyn);
         const size_t slab_b = (size_t)take * vcache_slot_sz;
@@ -1556,14 +1575,82 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
             if (hipMemGetInfo(&cur_fr, &cur_tot) == hipSuccess && cur_fr <= slab_b + keep_res_bytes) break;
         }
         uint8_t* slab = nullptr;
-        if (hipMalloc((void**)&slab, slab_b) != hipSuccess) { (void)hipGetLastError(); break; }
+        if (hipMalloc((void**)&slab, slab_b) != hipSuccess) {
+            (void)hipGetLastError();
+            vcache_hit_oom = true;
+            break;
+        }
         g.vcache_slabs.push_back(slab);
         actual_dyn += take;
     }
+#ifdef _WIN32
+    // On Windows WDDM (especially UMA APUs with a large BIOS carveout + small pagefile), hipMalloc reserves
+    // OS commit charge. If vcache hit the commit/VRAM wall or left < 6 GiB of commit headroom, hand back trailing
+    // slabs so KV cache, workspace, DFly2.1, and CPU-tier VirtualAlloc never exhaust Windows commit limit.
+    if (gpu_is_uma() && !g.vcache_slabs.empty()) {
+        const uint64_t min_commit = (uint64_t)(std::max(6.0, keep_res_gb + 2.5) * 1073741824.0);
+        size_t reclaimed = 0;
+        while (!g.vcache_slabs.empty()) {
+            MEMORYSTATUSEX ms_r{};
+            ms_r.dwLength = sizeof(ms_r);
+            if (!vcache_hit_oom && GlobalMemoryStatusEx(&ms_r) && ms_r.ullAvailPageFile >= min_commit) break;
+            if (vcache_hit_oom && reclaimed >= min_commit && GlobalMemoryStatusEx(&ms_r) && ms_r.ullAvailPageFile >= min_commit) break;
+            const int rem_in_last = ((actual_dyn - 1) % g.vcache_slots_per_slab) + 1;
+            const size_t sb = (size_t)rem_in_last * vcache_slot_sz;
+            (void)hipFree(g.vcache_slabs.back());
+            g.vcache_slabs.pop_back();
+            actual_dyn -= rem_in_last;
+            reclaimed += sb;
+        }
+        if (reclaimed > 0) {
+            fprintf(stderr, "[load] GGUF Windows UMA commit guard: reclaimed %.2f GiB of vcache slabs for KV/DFly/RAM headroom (%d slots kept)\n",
+                    reclaimed / 1073741824.0, actual_dyn);
+        }
+    }
+#else
+    (void)vcache_hit_oom;
+#endif
     dyn_slots = actual_dyn;
     dyn_bytes = (size_t)dyn_slots * vcache_slot_sz;
     g.vcache_nslots = dyn_slots;
     const uint64_t total_vram_arena = vb + dyn_bytes;
+#ifdef _WIN32
+    // Verify remaining Windows commit charge before committing tier-2 CPU RAM experts; demote excess to tier-3 SSD ColdStore.
+    if (cpu_mode && n_h > 0) {
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) {
+            const uint64_t commit_margin = (uint64_t)(std::max(5.0, keep_res_gb + 1.5) * 1073741824.0);
+            const uint64_t safe_commit = (ms.ullAvailPageFile > commit_margin) ? (ms.ullAvailPageFile - commit_margin) : 0ull;
+            uint64_t cur_ram_b = 0;
+            for (size_t i = 0; i < N; ++i) if (tier[i] == 2) cur_ram_b += al(ebytes(i));
+            if (cur_ram_b > safe_commit) {
+                uint64_t used2 = 0;
+                uint64_t demoted = 0;
+                for (size_t e = 0; e < 512; ++e) {
+                    for (size_t L = 0; L < n_moe; ++L) {
+                        const size_t i = L * 512 + e;
+                        if (tier[i] != 2) continue;
+                        const uint64_t sz = al(ebytes(i));
+                        if (used2 + sz <= safe_commit) {
+                            used2 += sz;
+                        } else {
+                            tier[i] = 3;
+                            ++n_cold;
+                            cold_bytes += sz;
+                            --n_h;
+                            ++demoted;
+                        }
+                    }
+                }
+                if (demoted > 0) {
+                    fprintf(stderr, "[load] GGUF Windows commit guard: avail commit %.1f GiB -> capped RAM experts to %.2f GB (%llu in RAM, %llu on SSD)\n",
+                            ms.ullAvailPageFile / 1073741824.0, used2 / 1e9, (unsigned long long)n_h, (unsigned long long)n_cold);
+                }
+            }
+        }
+    }
+#endif
 
     g.peers.clear();
     g.peers.resize(g.peer_devs.size());
@@ -1868,7 +1955,8 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
     if (with_experts) {
         size_t fr = 0, tot = 0;
         gpu_mem_avail(fr, tot);
-        if (gpu_is_uma() && fr > trunk_al) fr -= trunk_al;
+        // gpu_mem_avail() is queried after d_trunk has been allocated and populated, so both
+        // hipMemGetInfo and host memory counters already reflect trunk_al; do not double-subtract it.
         const double reserve_gb = getenv("HY4_RESERVE_GB") ? atof(getenv("HY4_RESERVE_GB")) : 6.0;
         double budget = (double)fr - reserve_gb * 1073741824.0;
         if (const char* vb = getenv("HY4_EXPERT_VRAM_GB") ? getenv("HY4_EXPERT_VRAM_GB") : getenv("STRATA_HY4_VRAM_GB"))
@@ -1880,20 +1968,133 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
         const uint64_t sec4_al = (g.sec4_bytes + 4095ull) & ~4095ull;
         bool loaded_full = false;
         if (g.peer_devs.empty() && budget >= (double)sec4_al) {
-            uint8_t* hp_full = nullptr;
+            struct Sec4Chunk {
+                size_t first_exp = 0, end_exp = 0;
+                uint64_t bytes = 0;
+                uint8_t* dev_ptr = nullptr;
+                uint8_t* host_ptr = nullptr;
+            };
+            std::vector<Sec4Chunk> chunks;
+            std::vector<uint32_t> exp_chunk(N, 0);
+            std::vector<uint64_t> exp_local_off(N, 0);
+
+            auto free_chunks = [&]() {
+                for (auto& ch : chunks) {
+                    if (ch.host_ptr) {
+                        (void)hipHostFree(ch.host_ptr);
+                    } else if (ch.dev_ptr) {
+                        (void)hipFree(ch.dev_ptr);
+                    }
+                    ch.dev_ptr = nullptr;
+                    ch.host_ptr = nullptr;
+                }
+                chunks.clear();
+            };
+
+            const uint64_t kMaxChunkBytes = 16ull << 30;  // 16 GiB avoids Windows WDDM/ROCm 64 GiB single-alloc cap & enables seamless carveout + GTT UMA fill
             bool alloc_ok = false;
+
+            // Fast path: single allocation when non-UMA (or <= 16 GiB) fits in one buffer
+            if (!gpu_is_uma() || sec4_al <= kMaxChunkBytes) {
+                uint8_t* dp_single = nullptr;
+                uint8_t* hp_single = nullptr;
 #if !HY4_CUDA
-            if (gpu_is_uma()) {
-                alloc_ok = hip_uma_alloc_or_malloc(&g.d_sec4, &hp_full, sec4_al, uma_mapped);
-            } else {
-                alloc_ok = (hipMalloc((void**)&g.d_sec4, (size_t)sec4_al) == hipSuccess);
-                if (!alloc_ok) (void)hipGetLastError();
-            }
+                if (gpu_is_uma()) {
+                    alloc_ok = hip_uma_alloc_or_malloc(&dp_single, &hp_single, sec4_al, uma_mapped);
+                } else {
+                    alloc_ok = (hipMalloc((void**)&dp_single, (size_t)sec4_al) == hipSuccess);
+                    if (!alloc_ok) (void)hipGetLastError();
+                }
 #else
-            alloc_ok = (hipMalloc((void**)&g.d_sec4, (size_t)sec4_al) == hipSuccess);
-            if (!alloc_ok) (void)hipGetLastError();
+                alloc_ok = (hipMalloc((void**)&dp_single, (size_t)sec4_al) == hipSuccess);
+                if (!alloc_ok) (void)hipGetLastError();
 #endif
-            if (alloc_ok) {
+                if (alloc_ok) {
+                    chunks.push_back(Sec4Chunk{0, N, sec4_al, dp_single, hp_single});
+                    for (size_t i = 0; i < N; ++i) {
+                        exp_chunk[i] = 0;
+                        exp_local_off[i] = g.experts[i].body_off;
+                    }
+                }
+            }
+
+            // Multi-chunk path (<= 16 GiB per chunk): handles >64 GiB models (e.g. Q4_K_M 89.51 GB on Strix Halo 128 GB UMA)
+            // and seamlessly splits across BIOS VRAM carveout + coherent GTT while preserving carveout headroom for KV/DFly2.1!
+            if (!alloc_ok && sec4_al > kMaxChunkBytes) {
+                size_t ci = 0;
+                uint64_t coff = 0;
+                chunks.push_back(Sec4Chunk{0, 0, 0, nullptr, nullptr});
+                for (size_t i = 0; i < N; ++i) {
+                    const GgufExpertLoc& loc = g.gguf_expert_locs[i];
+                    const uint64_t eb_al = al((uint64_t)loc.gate_bytes + loc.up_bytes + loc.down_bytes);
+                    if (coff > 0 && coff + eb_al > kMaxChunkBytes) {
+                        chunks[ci].end_exp = i;
+                        chunks[ci].bytes = coff;
+                        chunks.push_back(Sec4Chunk{i, 0, 0, nullptr, nullptr});
+                        ++ci;
+                        coff = 0;
+                    }
+                    exp_chunk[i] = (uint32_t)ci;
+                    exp_local_off[i] = coff;
+                    coff += eb_al;
+                }
+                chunks[ci].end_exp = N;
+                chunks[ci].bytes = coff;
+
+                const uint64_t carve_reserve = (uint64_t)(std::max(0.0, reserve_gb) * 1073741824.0);
+                alloc_ok = true;
+                for (auto& ch : chunks) {
+                    bool ch_ok = false;
+#if !HY4_CUDA
+                    if (gpu_is_uma()) {
+                        bool prefer_gtt = uma_mapped;
+                        if (!prefer_gtt) {
+                            size_t cfr = 0, ctot = 0;
+                            if (hipMemGetInfo(&cfr, &ctot) == hipSuccess && cfr < ch.bytes + carve_reserve) {
+                                prefer_gtt = true;
+                            }
+                        }
+                        ch_ok = hip_uma_alloc_or_malloc(&ch.dev_ptr, &ch.host_ptr, ch.bytes, prefer_gtt);
+                        if (!ch_ok && prefer_gtt && !uma_mapped) {
+                            // If host GTT could not fit this chunk, retry carveout VRAM with minimal 256 MiB headroom.
+                            ch_ok = hip_uma_alloc_or_malloc(&ch.dev_ptr, &ch.host_ptr, ch.bytes, false);
+                        }
+                    } else {
+                        ch_ok = (hipMalloc((void**)&ch.dev_ptr, (size_t)ch.bytes) == hipSuccess);
+                        if (!ch_ok) (void)hipGetLastError();
+                    }
+#else
+                    ch_ok = (hipMalloc((void**)&ch.dev_ptr, (size_t)ch.bytes) == hipSuccess);
+                    if (!ch_ok) (void)hipGetLastError();
+#endif
+                    if (!ch_ok) {
+                        alloc_ok = false;
+                        break;
+                    }
+                }
+                if (!alloc_ok) {
+                    free_chunks();
+                }
+            }
+
+            if (alloc_ok && !chunks.empty()) {
+                g.d_sec4 = chunks[0].dev_ptr;
+                g.d_sec4_chunks.clear();
+                g.h_sec4_chunks.clear();
+                size_t n_vram_chunks = 0, n_gtt_chunks = 0;
+                bool any_vram_chunk = false;
+                for (const auto& ch : chunks) {
+                    g.d_sec4_chunks.push_back(ch.dev_ptr);
+                    g.h_sec4_chunks.push_back(ch.host_ptr);
+                    if (ch.host_ptr) ++n_gtt_chunks;
+                    else { ++n_vram_chunks; any_vram_chunk = true; }
+                }
+                const uint64_t base_addr = (uint64_t)(uintptr_t)g.d_sec4;
+                for (size_t i = 0; i < N; ++i) {
+                    const uint64_t dev_addr = (uint64_t)(uintptr_t)(chunks[exp_chunk[i]].dev_ptr + exp_local_off[i]);
+                    g.experts[i].body_off = dev_addr - base_addr;
+                }
+
                 const double te0 = now_s();
                 std::atomic<size_t> next{0};
                 std::atomic<int> failed{0};
@@ -1908,7 +2109,7 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
                         if (!f.open(path, false)) { failed = 1; return; }
                         void* stg = nullptr;
                         hipStream_t lst = nullptr;
-                        if (!hp_full) {
+                        if (any_vram_chunk) {
                             HCK(hipSetDevice(g.primary_gpu));
                             HCK(hipHostMalloc(&stg, std::max<size_t>(8u << 20, max_eb), hipHostMallocDefault));
                             HCK(hipStreamCreate(&lst));
@@ -1918,19 +2119,21 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
                             if (i >= N || failed.load()) break;
                             const GgufExpertLoc& loc = g.gguf_expert_locs[i];
                             const size_t eb = (size_t)loc.gate_bytes + loc.up_bytes + loc.down_bytes;
-                            uint8_t* dst_buf = hp_full ? (hp_full + g.experts[i].body_off) : (uint8_t*)stg;
+                            const Sec4Chunk& ch = chunks[exp_chunk[i]];
+                            const uint64_t loff = exp_local_off[i];
+                            uint8_t* dst_buf = ch.host_ptr ? (ch.host_ptr + loff) : (uint8_t*)stg;
                             if (f.read_at(loc.gate_off, dst_buf, loc.gate_bytes) != loc.gate_bytes ||
                                 f.read_at(loc.up_off, dst_buf + loc.gate_bytes, loc.up_bytes) != loc.up_bytes ||
                                 f.read_at(loc.down_off, dst_buf + loc.gate_bytes + loc.up_bytes, loc.down_bytes) != loc.down_bytes) {
                                 failed = 1;
                                 break;
                             }
-                            if (!hp_full) {
-                                HCK(hipMemcpyAsync(g.d_sec4 + g.experts[i].body_off, stg, eb, hipMemcpyHostToDevice, lst));
+                            if (!ch.host_ptr) {
+                                HCK(hipMemcpyAsync(ch.dev_ptr + loff, stg, eb, hipMemcpyHostToDevice, lst));
                                 HCK(hipStreamSynchronize(lst));
                             }
                         }
-                        if (!hp_full) {
+                        if (any_vram_chunk) {
                             HCK(hipStreamDestroy(lst));
                             HCK(hipHostFree(stg));
                         }
@@ -1941,13 +2144,15 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
                     fprintf(stderr, "GGUF full expert load failed\n");
                     return false;
                 }
-                g.h_arena = hp_full;
+                g.h_arena = (chunks.size() == 1) ? chunks[0].host_ptr : nullptr;
                 g.vram_expert_bytes = sec4_al;
                 g.n_vram_experts = N;
                 g.t_load_experts = now_s() - te0;
                 loaded_full = true;
-                fprintf(stderr, "[load] GGUF 100%% resident (%s): %zu experts (%.2f GB) in %.1f s (%.2f GB/s)\n",
-                        hp_full ? "UMA zero-copy" : "VRAM", N, sec4_al / 1e9, g.t_load_experts, sec4_al / 1e9 / std::max(g.t_load_experts, 1e-6));
+                const char* mem_kind = (n_gtt_chunks == 0) ? "VRAM" : (n_vram_chunks == 0 ? "UMA zero-copy" : "UMA VRAM+GTT");
+                fprintf(stderr, "[load] GGUF 100%% resident (%s, %zu chunk%s: %zu VRAM + %zu GTT): %zu experts (%.2f GB) in %.1f s (%.2f GB/s)\n",
+                        mem_kind, chunks.size(), chunks.size() == 1 ? "" : "s", n_vram_chunks, n_gtt_chunks,
+                        N, sec4_al / 1e9, g.t_load_experts, sec4_al / 1e9 / std::max(g.t_load_experts, 1e-6));
             }
         }
         if (!loaded_full) {
