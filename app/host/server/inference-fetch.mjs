@@ -24,7 +24,11 @@ export function inferenceFetch(input, init = {}, { timeoutMs = INFERENCE_DEADLIN
       if (empty) reply.resume();
       resolve(new Response(empty ? null : Readable.toWeb(reply), { status: reply.statusCode, headers: responseHeaders }));
     });
-    request.once('error', error => { clearTimeout(timer); reject(error); });
+    request.once('error', error => {
+      clearTimeout(timer);
+      if (init.signal?.aborted || error.name === 'TimeoutError') reject(error);
+      else reject(new TypeError('fetch failed', {cause: error}));
+    });
     timer = setTimeout(() => request.destroy(new DOMException('Local inference exceeded its request deadline', 'TimeoutError')), timeoutMs);
     timer.unref();
     request.end(init.body);

@@ -91,6 +91,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     qsa_index = cfg.get("glimmer_qsa_index") or cfg.get("qsa_index")
     if isinstance(qsa_index, str) and qsa_index.strip() and "--qsa-index" not in args:
         args.extend(["--qsa-index", qsa_index.strip()])
+    # #10827: strip --prompt-cache-spread from saved configs (strata-glimmer rejects it as an unknown flag in --serve mode).
+    args = [a for a in args if a != "--prompt-cache-spread"]
     return args
 
 
@@ -341,7 +343,7 @@ def extra_prompt_tokens(paths: list[str], *, patch_count: int, info: dict | None
 
 
 def encode_path(path: str) -> str:
-    return str(path)
+    return str(path).replace("%", "%25").replace(" ", "%20")
 
 
 def write_images(sources, load, normalize, cancel=None) -> list[str]:

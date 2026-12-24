@@ -27,7 +27,7 @@ test('resident and running Muse keep display card order and permit the working-c
     const selected = sidebarModel(local, false, { ...resident, phase });
     assert.equal(selected.modelState.loaded, true);
     assert.equal(selected.modelName, 'Muse-Glimmer · MoE-4');
-    assert.equal(selected.modelQuant, '常駐中 · GPU 2 → GPU 1');
+    assert.equal(selected.modelQuant, '常駐中 · GPU 1 → GPU 0');
     assert.equal(selected.family, undefined);
   }
   assert.equal(sidebarModel(local, false, null), local);

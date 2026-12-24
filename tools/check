@@ -167,9 +167,26 @@ def have_module(name):
 _vc_env = {}
 
 
+def _env_ci(env, name):
+    """Case-insensitive lookup in an environment dict (Windows keys may be PATH or Path)."""
+    want = name.upper()
+    for k, v in env.items():
+        if k.upper() == want:
+            return v
+    return ""
+
+
+def _msvc_env_ready(env):
+    """True when cl and the Windows SDK tools/variables needed by CMake+Ninja (rc, mt, INCLUDE, LIB) are all present."""
+    path = _env_ci(env, "PATH")
+    if not path or not _env_ci(env, "INCLUDE") or not _env_ci(env, "LIB"):
+        return False
+    return all(shutil.which(tool, path=path) for tool in ("cl", "rc", "mt"))
+
+
 def msvc_env(base_env):
-    """On Windows the compiler is found through Visual Studio's vcvars64.bat when cl is not already on PATH."""
-    if shutil.which("cl", path=base_env.get("PATH")):
+    """On Windows the compiler and Windows SDK are found through Visual Studio's vcvars64.bat when not already set."""
+    if _msvc_env_ready(base_env):
         return base_env, ""
     if "env" in _vc_env:
         return _vc_env["env"], _vc_env["why"]
@@ -187,14 +204,19 @@ def msvc_env(base_env):
     for bat in cands:
         if os.path.exists(bat):
             out = subprocess.run('cmd /c ""%s" >nul && set"' % bat, capture_output=True, text=True, shell=True).stdout
-            env = dict(base_env)
+            env = {k.upper(): v for k, v in base_env.items()}
             for line in out.splitlines():
                 if "=" in line and not line.startswith("="):
                     k, v = line.split("=", 1)
-                    env[k] = v
+                    env[k.upper()] = v
             _vc_env["env"], _vc_env["why"] = env, ""
             return env, ""
-    _vc_env["env"], _vc_env["why"] = base_env, "no C++ compiler: cl is not on PATH and Visual Studio 2022's vcvars64.bat was not found"
+    has_cl = bool(shutil.which("cl", path=_env_ci(base_env, "PATH")))
+    why = ("incomplete MSVC environment: cl is on PATH without Windows SDK tools/variables (rc, mt, INCLUDE, LIB), "
+           "and Visual Studio 2022's vcvars64.bat was not found"
+           if has_cl else
+           "no C++ compiler: cl is not on PATH and Visual Studio 2022's vcvars64.bat was not found")
+    _vc_env["env"], _vc_env["why"] = base_env, why
     return base_env, _vc_env["why"]
 
 

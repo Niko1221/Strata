@@ -8,7 +8,7 @@ const mem = c => Number(c.vram_gb) || 0;
 const speed = c => (typeof c.speed === 'number' && c.speed > 0 ? c.speed : 0);
 const nums = roles => Object.keys(roles).map(Number).sort((a, b) => a - b);
 const onList = roles => nums(roles).filter(i => roles[i] !== 'off');
-const shortName = c => { let n = String(c.name || `GPU ${c.index + 1}`); for (const j of ['NVIDIA GeForce ', 'NVIDIA ', 'GeForce ', 'AMD Radeon ', 'AMD ', 'Intel(R) ', 'Intel ']) if (n.startsWith(j)) { n = n.slice(j.length); break; } return n.trim(); };
+const shortName = c => { let n = String(c.name || `GPU ${c.index}`); for (const j of ['NVIDIA GeForce ', 'NVIDIA ', 'GeForce ', 'AMD Radeon ', 'AMD ', 'Intel(R) ', 'Intel ']) if (n.startsWith(j)) { n = n.slice(j.length); break; } return n.trim(); };
 
 export function parseSaved(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;

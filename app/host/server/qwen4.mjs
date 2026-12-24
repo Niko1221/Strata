@@ -25,7 +25,15 @@ export const QWEN4_GGUF_TITLES = Object.freeze({ 'UD-Q4_K_XL': 'UD-Q4_K_XL (Unsl
 export const QWEN4_GGUF_TITLE = QWEN4_GGUF_TITLES[QWEN4_GGUF_BUILD];
 export const QWEN4_ALL_BUILDS = [...QWEN4_MODELS, ...QWEN4_GGUF_BUILDS];
 /** The canonical GGUF build a model name means ("qwen4-35b-a3b-ud-iq4_xs" or "UD-IQ4_XS" -> "UD-IQ4_XS"), else null. */
-export const qwen4GgufBuildOf = model => { const w = String(model ?? '').toLowerCase().replace(/^qwen4-35b-a3b-/, '').replace(/^swift-qwen4-35b-a3b-gsq-rco-/, 'ukisai-gsq-rco-'); return QWEN4_GGUF_BUILDS.find(b => b.toLowerCase() === w) ?? null; };
+export const qwen4GgufBuildOf = model => {
+  const name = String(model ?? '').toLowerCase()
+    .replace(/^qwen4-35b-a3b-/, '')
+    .replace(/^swift-qwen4-35b-a3b-gsq-rco-/, 'ukisai-gsq-rco-')
+    .replace(/^uncensored-ad-/, 'ad-uncensored-')
+    .replace(/^uncensored-q8_0$/, 'ad-uncensored-q8_0')
+    .replace(/^uncensored-gsq-rco-q4_k_s$/, 'gsq-rco-q4_k_s-abliterated');
+  return QWEN4_GGUF_BUILDS.find(b => b.toLowerCase() === name) ?? null;
+};
 export const isQwen4GgufBuild = model => qwen4GgufBuildOf(model) !== null;
 /** The run config's key for the MTP sidecar (qwen4_family.MTP_CONFIG_KEY) and its mode word (MTP_MODE_KEY): "auto" (also when absent) or "on"; no path = off. */
 export const QWEN4_MTP_KEY = 'qwen4_mtp';

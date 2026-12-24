@@ -17,6 +17,12 @@
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/dp4a.hpp"
+#if defined(STRATA_XMX_SG16)
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/esimd/math.hpp>
+#include "../../qwen4_bmg.hpp"
+#include "strata/kernels/dflash2_prompt.hpp"
+#endif
 
 #include <cfloat>
 #include <cmath>
@@ -784,6 +790,142 @@ void quant_rows_launch(sycl::queue* q, const float* x, int K, int ncols, int8_t*
 
 #ifndef DF2_Q4_AUTO
 #define DF2_Q4_AUTO(rows) ((rows) <= 1024 ? 40 : 41)   // SIMD16 pair kernels (bitwise the same results): 2 rows a lane for the big matrices, 1 for the 640-row ones
+#endif
+
+#if defined(STRATA_XMX_SG16)
+// The source is the existing eight-row DP4A tile. Keep it for short tails,
+// overrides and multi-slot graphs. Each new panel contains 16 output rows
+// and 32 K values, grouped as four signed-nibble VNNI words per row.
+void df2_q4_panel(const void* tiled, void* panel, int k, int rows, void* stream) {
+    if (k <= 0 || k % 512 || rows <= 0 || rows % 16 || !tiled || !panel)
+        throw std::invalid_argument("df2_q4_panel: expected whole Q4_0 tiles");
+    const int nb = k / 32;
+    const auto* src = static_cast<const uint8_t*>(tiled);
+    auto* dst = static_cast<uint8_t*>(panel);
+    const size_t count = size_t(rows) * nb;
+    strata::q_of(stream)->parallel_for(sycl::range<1>(count), [=](sycl::id<1> index) {
+        const size_t i = index[0], block = i / 16, lane = i % 16;
+        const size_t row = (block / nb) * 16 + lane, b = block % nb;
+        const size_t old = (row / 8) * (8 * nb) + (b / 16) * 128 + (row % 8) * 16 + b % 16;
+        auto* scales = reinterpret_cast<uint16_t*>(dst + count * 16);
+        scales[i] = reinterpret_cast<const uint16_t*>(src + count * 16)[old];
+#pragma unroll
+        for (int part = 0; part < 4; ++part) {
+            const uint8_t* codes = src + old * 16 + part * 4;
+            uint32_t word = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                word |= uint32_t(codes[j] & 15u) << (j * 4);
+                word |= uint32_t(codes[j] >> 4) << (16 + j * 4);
+            }
+            reinterpret_cast<uint32_t*>(dst)[block * 64 + part * 16 + lane] = word ^ 0x88888888u;
+        }
+    });
+}
+
+namespace {
+class Df2Q4Projection;
+struct Df2Panel {
+    const uint8_t* w;
+    float* y;
+    int rows;
+};
+
+void df2_project_panel(sycl::queue* q, Df2Panel a, Df2Panel b,
+                       const int8_t* xq, const float* xd, int k, int columns) {
+    using namespace sycl::ext::intel::esimd;
+    constexpr int tile = 8, width = 16;
+    const int blocks = k / 32, tiles = (columns + tile - 1) / tile;
+    const size_t work = size_t(a.rows + b.rows) * tiles;
+    q->parallel_for<Df2Q4Projection>(sycl::nd_range<1>{work, width},
+        [=](nd_item<1> it) SYCL_ESIMD_KERNEL {
+            slm_init<width * 2 * tile * width * sizeof(float)>();
+            const int group = it.get_group(0), lane = it.get_local_id(0);
+            const int row = group / tiles * width, col = group % tiles * tile;
+            // Bound both 2D reads by the remaining activation rows. Inactive
+            // rows are zero filled, and never write to the output.
+            const int valid = columns - col < tile ? columns - col : tile;
+            const Df2Panel m = row < a.rows ? a : b;
+            const int start = row < a.rows ? row : row - a.rows;
+            const auto* scales = reinterpret_cast<const uint16_t*>(m.w + m.rows * (k / 2));
+            using F = simd<float, width>;
+            simd<float, 128> first = 0.f, second = 0.f;
+            // Original lanes 2*l and 2*l+1 each accumulate one 16-value
+            // dot per 512-wide step. Zero the other half of the DPAS input
+            // so both FMAs round independently, including at block boundaries.
+#pragma unroll 1
+            for (int block = lane; block < blocks; block += width) {
+                const int index = (start / width) * blocks + block;
+                const auto w = block_load<int, 64>(reinterpret_cast<const int*>(m.w) + index * 64);
+                auto halves = block_load<uint16_t, width>(scales + index * width);
+                F d = halves.bit_cast_view<sycl::half>().read();
+                auto x = load_2d<int, 8, tile>(reinterpret_cast<const int*>(xq + col * k),
+                                                k - 1, valid - 1, k - 1, block * 8, 0);
+                auto xs = load_2d<float, 1, tile>(xd + col * blocks, blocks * 4 - 1, valid - 1,
+                                                  blocks * 4 - 1, block, 0);
+                simd<int, 64> lo = 0, hi = 0;
+#pragma unroll
+                for (int t = 0; t < tile; ++t) {
+                    lo.select<4, 1>(t * 8) = x.select<4, 1>(t * 8);
+                    hi.select<4, 1>(t * 8 + 4) = x.select<4, 1>(t * 8 + 4);
+                }
+                constexpr auto s4 = xmx::dpas_argument_type::s4, s8 = xmx::dpas_argument_type::s8;
+                auto u = xmx::dpas<8, tile, int, int, int, int, s4, s8>(simd<int, 128>(0), w, lo);
+                auto v = xmx::dpas<8, tile, int, int, int, int, s4, s8>(simd<int, 128>(0), w, hi);
+#pragma unroll
+                for (int t = 0; t < tile; ++t) {
+                    const F scale = d * float(xs[t]);
+                    const F x0 = convert<float>(simd<int, width>(u.select<width, 1>(t * width)));
+                    const F x1 = convert<float>(simd<int, width>(v.select<width, 1>(t * width)));
+                    using sycl::ext::intel::experimental::esimd::fma;
+                    first.select<width, 1>(t * width) = fma(x0, scale, F(first.select<width, 1>(t * width)));
+                    second.select<width, 1>(t * width) = fma(x1, scale, F(second.select<width, 1>(t * width)));
+                }
+            }
+            constexpr int line = width * sizeof(float), plane = tile * line, stride = 2 * plane;
+            slm_block_store<float, 128>(lane * stride, first);
+            slm_block_store<float, 128>(lane * stride + plane, second);
+            barrier();
+            if (lane < valid) {
+                // Reproduce the xor-16,8,4,2,1 butterfly of gemm4p_launch.
+                F sums[2];
+#pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    F p[8];
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int off = i * stride + half * plane + lane * line;
+                        p[i] = slm_block_load<float, width>(off) + slm_block_load<float, width>(off + 8 * stride);
+                    }
+                    sums[half] = ((p[0] + p[4]) + (p[2] + p[6])) + ((p[1] + p[5]) + (p[3] + p[7]));
+                }
+                block_store<float, width>(m.y + (col + lane) * m.rows + start, F(sums[0] + sums[1]));
+            }
+        });
+}
+}  // namespace
+
+bool df2_q4_panel_gemm(const Df2Mat* mats, const void* const* panels, int n, const void* xq, const float* xd,
+                       int k, int columns, void* stream) {
+    if (n < 1 || n > 2 || columns <= 16 || columns > 64 ||
+        (k != 2048 && k != 10240) || !xq || !xd || !mats || !panels ||
+        (reinterpret_cast<uintptr_t>(xq) | reinterpret_cast<uintptr_t>(xd)) % 64 || g_gemm_variant) return false;
+    static const bool overridden = [] {
+        const char* v = std::getenv("STRATA_DF2_GEMM4");
+        return v && std::atoi(v);
+    }();
+    auto* q = strata::q_of(stream);
+    if (overridden || !qwen4_bmg::supported(q->get_device())) return false;
+    Df2Panel p[2]{};
+    for (int i = 0; i < n; ++i) {
+        if (!mats[i].q4 || !panels[i] || !mats[i].y || mats[i].n_out <= 0 || mats[i].n_out > 2048 ||
+            mats[i].n_out % 16 || reinterpret_cast<uintptr_t>(panels[i]) % 64) return false;
+        p[i] = {static_cast<const uint8_t*>(panels[i]), mats[i].y, mats[i].n_out};
+    }
+    df2_project_panel(q, p[0], p[1], static_cast<const int8_t*>(xq), xd, k, columns);
+    return true;
+}
+
 #endif
 
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream, bool prefer_tc) {

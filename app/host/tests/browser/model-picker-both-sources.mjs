@@ -1,4 +1,4 @@
-/** The chat model picker lists both sources side by side: the models on the GPUs now (instances,
+/** The chat model picker lists both sources in tabs: the models on the GPUs now (instances,
  *  their GPU captions and the Custom tag) and the API models of the connected providers.
  *  No engine, no Control, no user profile. */
 import assert from 'node:assert/strict';
@@ -74,12 +74,15 @@ try{
   await page.waitForSelector('.model-picker-opt, .menu__item',{timeout:5000});
   const body=await page.locator('body').innerText();
   note('the second GPU-loaded model is listed',body.includes('Qwen3.8-Flash-Next'),'both instances in one menu');
-  note('the first instance carries its GPU captions',/GPU 1 \+ GPU 2/.test(body),'gpus [0,1] -> "GPU 1 + GPU 2"');
-  note('the single-GPU instance carries its caption',/GPU 1/.test(body) && !/GPU 2 \+/.test(body.split('Qwen3.8-Flash-Next')[1]?.split('OpenAI-compatible')[0]??''),'gpus [0] -> "GPU 1"');
+  note('the first instance carries its GPU captions',/GPU 0 \+ GPU 1/.test(body),'gpus [0,1] -> "GPU 0 + GPU 1"');
+  const single = page.getByRole('menuitemradio', {name:/Qwen3\.8-Flash-Next/});
+  note('the single-GPU instance carries its caption',await single.locator('small').innerText()==='GPU 0','gpus [0] -> "GPU 0"');
   note('the custom build carries the Custom tag',await page.locator('.version-tag--custom').count()===1,'custom instance marked');
   note('the current instance is aria-checked',await page.locator('[role="menuitemradio"][aria-checked="true"]').count()>=1,'the loaded model is the selected one');
-  note('the API models are listed beside them',body.includes('Cloud GPT-X')&&body.includes('Cloud GPT-Y')&&body.includes('OpenAI-compatible'),'provider models in the same menu');
-  note('the API entries name their connection',/Cloud GPT-X · OpenAI-compatible/.test(body),'the native picker composes "model · connection"');
+  await page.getByRole('menuitemradio', {name:'API', exact:true}).click();
+  const provider = page.locator('.model-picker-heading', {hasText:'OpenAI-compatible'}).locator('..');
+  const models = await provider.getByRole('menuitemradio').allTextContents();
+  note('both API models are grouped under their connection', ['Cloud GPT-X','Cloud GPT-Y'].every(name => models.some(m => m.includes(name))), 'OpenAI-compatible');
   await page.locator('.menu__item',{hasText:'Cloud GPT-X'}).first().click();
   await page.waitForTimeout(300);
   const remote=await page.evaluate(()=>window.__store()?.remoteModel??null);

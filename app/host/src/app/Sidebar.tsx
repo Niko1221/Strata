@@ -128,7 +128,7 @@ export function Sidebar({ containerRef }: {
     },[!!resident]);
     const modelName = remoteChosen?.model.name ?? nativeFamily?.title ?? nativeCurrent?.label ?? (current?.local ? current.name : current?.family) ?? tr('No model loaded');
     // The version from the catalog and the card it runs on ("Q2_0 · GPU 2"), not the file id.
-    const nativeSecond = nativeCurrent ? [nativeSize?.model ?? nativeCurrent.model.toUpperCase(), nativeCurrent.gpus.length ? nativeCurrent.gpus.map(g => `GPU ${g + 1}`).join(' + ') : ''].filter(Boolean).join(' · ') : null;
+    const nativeSecond = nativeCurrent ? [nativeSize?.model ?? nativeCurrent.model.toUpperCase(), nativeCurrent.gpus.length ? nativeCurrent.gpus.map(g => `GPU ${g}`).join(' + ') : ''].filter(Boolean).join(' · ') : null;
     const modelQuant = remoteChosen?.connection.name ?? nativeSecond ?? current?.quant ?? tr('View model versions');
     const modelState = projectedModelState(nativeCurrent, monitor, !!current || !!remoteChosen);
     const chip = sidebarModel({ modelName, modelQuant, modelState, family: nativeFamily?.title ?? current?.family }, !!remoteChosen,
@@ -314,6 +314,7 @@ export function Sidebar({ containerRef }: {
               <span>{sessionTitle(s)}{s.pinned ? ' · ' + tr('Pinned') : ''}</span>
               <span className="xs muted">{tr(relTime(s.updatedAt))}{s.archived ? ' · ' + tr("Archived") : ''}</span>
             </button>
+            <IconBtn name="trash" title={tr("Delete {0}", [sessionTitle(s)])} onClick={() => { closeRecent(); setDeleteId(s.id); }}/>
           </div>)}
           {!allMatching.length ? <p className="small muted">{tr("No matching chats. Try another search.")}</p> : null}
         </div>}

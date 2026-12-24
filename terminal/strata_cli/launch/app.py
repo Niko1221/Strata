@@ -239,7 +239,7 @@ class Ctx:
             return None
 
     def cards_line(self) -> str | None:
-        """`Main: GPU 1 RTX 4090. Helper: GPU 2 RTX 4090.` for a computer with two or more cards, else None."""
+        """`Main: GPU 0 RTX 4090. Helper: GPU 1 RTX 4090.` for a computer with two or more cards, else None."""
         found = self.card_roles()
         if found is None:
             return None

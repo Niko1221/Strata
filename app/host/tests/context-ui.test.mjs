@@ -60,7 +60,7 @@ test('any other error keeps the card as it was: one sentence, no buttons of ours
 
 test('the chat shows the error card with Details and the recovery buttons, and the card can hold a second button', () => {
   const chat = read('../src/screens/Chat.tsx');
-  assert.match(chat, /<ErrorNotice message=\{m\.error\} detail=\{m\.errorDetail\} \{\.\.\.contextRecovery\(m\.errorCode\)\}\/>/);
+  assert.match(chat, /<ErrorNotice message=\{m\.error\} detail=\{m\.errorDetail\} \{\.\.\.contextRecovery\(m\.errorCode(?:,\s*chatMode)?\)\}\/>/);
   const ui = read('../src/components/ui.tsx');
   assert.match(ui, /secondary\?: \{ label: string; onClick: \(\) => void \}/);
   assert.match(ui, /<Btn size="sm" variant="ghost" onClick=\{secondary\.onClick\}>/);
@@ -123,7 +123,7 @@ test('every sentence about the context is in the catalog in all nine languages, 
 test('the command menu offers /compact, and picking it summarises the chat at once (it used to say "No command matches")', () => {
   const chat = read('../src/screens/Chat.tsx');
   const menu = chat.slice(chat.indexOf('function useSlashCommands'), chat.indexOf('function SlashMenu'));
-  assert.match(menu, /\{ id: 'compact', label: '\/compact', hint: '([^']+)', icon: 'layers', run: \(\) => \{ clear\(\); void sendMessage\('\/compact'\); \} \}/);
+  assert.match(menu, /\{ id: 'compact', label: '\/compact', hint: '([^']+)', icon: 'layers'(?: as const)?, run: \(\) => \{ clear\(\); void sendMessage\('\/compact'\); \} \}/);
   const hint = /id: 'compact', label: '\/compact', hint: '([^']+)'/.exec(menu)[1];
   for (const l of ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he']) {
     const t = JSON.parse(read(`../src/locales/fix-${l}.json`)).fx86;

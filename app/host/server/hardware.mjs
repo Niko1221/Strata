@@ -179,7 +179,11 @@ async function detectGpus(platform, totalGb) {
       for(const card of windowsOtherGpus(rows,dx))gpus.push({...card,index:gpus.length,unified:false,backend:'vulkan'});
     }catch{}
   }
-  gpus.forEach((g,i)=>{g.index=i;});
+  // Keep nvidia-smi indices even if an adapter is missing from the probe.
+  let nextIndex = gpus.reduce((next, gpu) => Math.max(next, (gpu.sensorIndex ?? -1) + 1), 0);
+  for (const gpu of gpus) {
+    if (gpu.sensorIndex == null) gpu.index = nextIndex++;
+  }
 
   return gpus;
 }

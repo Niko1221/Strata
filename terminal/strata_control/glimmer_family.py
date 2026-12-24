@@ -1,6 +1,6 @@
 """Meta Muse-Glimmer 1.5 30B (`strata-glimmer`) family metadata, quant catalog, and source helpers.
 
-Ordering policy: ISTA-DASLab (GSQ-RCO) -> Unsloth -> Meta official INT4-Q4_K.
+Ordering policy: ISTA-DASLab (GSQ-RCO) -> Unsloth -> Meta official INT4-Q4_K -> Kujirachan CHiPS-Abliterated (GSQ-RCO & Unsloth).
 Single-line release flip: update `GSQ_REPO` (and `terminal/data/glimmer-sources.json`).
 """
 
@@ -18,7 +18,7 @@ SHAPE = "glimmer"
 COMPONENT = "strata-glimmer"
 EXE = "strata-glimmer.exe" if os.name == "nt" else "strata-glimmer"
 TITLE = "Meta Muse-Glimmer 1.5 30B"
-BY = "Meta Superintelligence Labs (GSQ-RCO, Unsloth, and Meta official GGUF packs)"
+BY = "Meta Superintelligence Labs (GSQ-RCO, Unsloth, Meta official, and Kujirachan CHiPS-Abliterated GGUF packs)"
 ORIGINAL_REPO = "meta-models/Muse-Glimmer-1.5-30B"
 
 # ---- Single-place HF repo configuration ----
@@ -28,6 +28,10 @@ UNSLOTH_REPO = "unsloth/Muse-Glimmer-1.5-30B-GGUF"
 UNSLOTH_REVISION = "3fd47b689ebdc2e160b537717cae869a85e1811a"
 COMPANION_REPO = "meta-models/Muse-Glimmer-1.5-30B-GGUF"
 COMPANION_REVISION = "916bf4e6737f6e99751310a7d4c569f21da516aa"
+KUJIRACHAN_GSQ_REPO = "Kujirachan/Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-GGUF"
+KUJIRACHAN_GSQ_REVISION = "9e3e604a7b647394e010210f46a21a3c8cc1be33"
+KUJIRACHAN_UNSLOTH_REPO = "Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF"
+KUJIRACHAN_UNSLOTH_REVISION = "aabba3b4719fd57174013a62edaf77c0accb6708"
 
 # ---- GSQ-RCO 4-pack + companions (ISTA-DASLab, primary recommended tier) ----
 GSQ_BUILDS = ("GSQ-RCO-IQ2_XS", "GSQ-RCO-IQ2_S", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")
@@ -139,6 +143,95 @@ META_FILES = {
 }
 META_FILE_BYTES = {k: v[0] for k, v in META_FILES.items()}
 
+# ---- Kujirachan CHiPS-Abliterated GSQ-RCO 4-pack (Kujirachan/Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-GGUF) ----
+KUJIRACHAN_GSQ_BUILDS = (
+    "GSQ-RCO-CHiPS-IQ2_XS",
+    "GSQ-RCO-CHiPS-IQ2_S",
+    "GSQ-RCO-CHiPS-IQ3_XXS",
+    "GSQ-RCO-CHiPS-IQ3_S",
+)
+KUJIRACHAN_GSQ_FILENAMES = {
+    "GSQ-RCO-CHiPS-IQ2_XS": "Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-IQ2_XS.gguf",
+    "GSQ-RCO-CHiPS-IQ2_S": "Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-IQ2_S.gguf",
+    "GSQ-RCO-CHiPS-IQ3_XXS": "Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-IQ3_XXS.gguf",
+    "GSQ-RCO-CHiPS-IQ3_S": "Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-IQ3_S.gguf",
+}
+KUJIRACHAN_GSQ_FILES = {
+    "Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-IQ2_XS.gguf": (10_989_277_440, "29dba02eb0254d6f3f31203004c1961c40b8b3cd32860460a404305ca7ca8d49"),
+    "Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-IQ2_S.gguf": (11_805_729_024, "e416e2ecbc76f4e75605a26f7d73161e03eee2a91f6fa8a9fa88b0d9d1a3ab27"),
+    "Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-IQ3_XXS.gguf": (12_627_774_976, "961ce9e42b80121d9f0889cfbec3fb326eeb12f9aedbcbc0e4e938cad37d6738"),
+    "Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-IQ3_S.gguf": (13_442_362_880, "3341dc172c6dd1cd41af4047879c8f92b1776d9c2665db05e97b04480f229316"),
+}
+
+# ---- Kujirachan CHiPS-Abliterated Unsloth 16-pack (Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF) ----
+KUJIRACHAN_UNSLOTH_PRIMARY_BUILDS = (
+    "CHiPS-NVFP4",
+    "CHiPS-UD-Q4_K_XL",
+    "CHiPS-UD-IQ4_XS",
+    "CHiPS-UD-Q5_K_XL",
+    "CHiPS-UD-Q6_K_XL",
+    "CHiPS-Q8_0",
+    "CHiPS-BF16",
+)
+KUJIRACHAN_UNSLOTH_EXTENDED_BUILDS = (
+    "CHiPS-UD-Q5_K_L",
+    "CHiPS-UD-Q5_K_M",
+    "CHiPS-UD-Q3_K_XL",
+    "CHiPS-UD-IQ3_M",
+    "CHiPS-UD-IQ3_XXS",
+    "CHiPS-UD-Q2_K_XL",
+    "CHiPS-UD-IQ2_M",
+    "CHiPS-UD-IQ2_XS",
+    "CHiPS-UD-IQ2_XXS",
+)
+KUJIRACHAN_UNSLOTH_BUILDS = KUJIRACHAN_UNSLOTH_PRIMARY_BUILDS + KUJIRACHAN_UNSLOTH_EXTENDED_BUILDS
+KUJIRACHAN_UNSLOTH_FILENAMES = {
+    "CHiPS-NVFP4": "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-NVFP4.gguf",
+    "CHiPS-UD-Q4_K_XL": "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-Q4_K_XL.gguf",
+    "CHiPS-UD-IQ4_XS": "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-IQ4_XS.gguf",
+    "CHiPS-UD-Q5_K_XL": "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-Q5_K_XL.gguf",
+    "CHiPS-UD-Q5_K_L": "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-Q5_K_L.gguf",
+    "CHiPS-UD-Q5_K_M": "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-Q5_K_M.gguf",
+    "CHiPS-UD-Q6_K_XL": "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-Q6_K_XL.gguf",
+    "CHiPS-Q8_0": "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-Q8_0.gguf",
+    "CHiPS-BF16": "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-BF16.gguf",
+    "CHiPS-UD-Q3_K_XL": "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-Q3_K_XL.gguf",
+    "CHiPS-UD-IQ3_M": "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-IQ3_M.gguf",
+    "CHiPS-UD-IQ3_XXS": "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-IQ3_XXS.gguf",
+    "CHiPS-UD-Q2_K_XL": "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-Q2_K_XL.gguf",
+    "CHiPS-UD-IQ2_M": "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-IQ2_M.gguf",
+    "CHiPS-UD-IQ2_XS": "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-IQ2_XS.gguf",
+    "CHiPS-UD-IQ2_XXS": "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-IQ2_XXS.gguf",
+}
+KUJIRACHAN_UNSLOTH_FILES = {
+    "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-NVFP4.gguf": (16_358_746_144, "afdee0d7edcb1ed55942655ca9cbf9b0ad0456f0c4b507648c2736ba41d5e3ad"),
+    "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-Q4_K_XL.gguf": (15_686_273_120, "a88ad0ccadd5717d4ae8f3fb6bfa00ab637ff9685d4470f2c94cead00754d08c"),
+    "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-IQ4_XS.gguf": (15_678_766_368, "fba4cde418354a15f7262489bec85e0cd5adc3b24093dc21a55031f3f5d910da"),
+    "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-Q5_K_XL.gguf": (21_777_060_128, "84d6f64385cf0d84ec3cd6f59af23678052dad8661a6ca276b2bcc968892897a"),
+    "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-Q5_K_L.gguf": (19_768_552_224, "66772f8c5fd5652b2b8655e573c646a26de0ec3fecf2d1a7579a7a05d424780a"),
+    "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-Q5_K_M.gguf": (19_194_299_168, "fabcdf1fbeeb7e0b34cd57fa07d6247dc60c2656fd7b4b85ab6cf45dc9828306"),
+    "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-Q6_K_XL.gguf": (26_245_435_936, "03637ad64d22ff7ca43658406ca9d4624d616faf1f23ce42c669898b27f7ec41"),
+    "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-Q8_0.gguf": (29_612_982_336, "2d34cdc58f9b7f3e890c85e1bbad0bc34fe0a77f764aeee965fb7389b89b550a"),
+    "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-BF16.gguf": (55_725_521_120, "8a352f151aae1acd5d1374f2dc4638635e9320432bc53083449d252f69f00124"),
+    "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-Q3_K_XL.gguf": (14_115_152_160, "3e037f0f4a1335acb901568d68c385dc77fdd76c344ae4d3288a5b479c2fd01e"),
+    "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-IQ3_M.gguf": (13_354_025_248, "2079a0a117b8cf92b16e41ff77e48c89961a8387d3620bc9284d42cc616d0c2a"),
+    "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-IQ3_XXS.gguf": (13_124_419_872, "6e9983bdc8b1b16bd02cac6bd7309fa47ff6e93600d1a38e3a6946e706406ef2"),
+    "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-Q2_K_XL.gguf": (12_439_331_104, "68a2d058ba119a79475be04a17956e4c7491e532ba121d37726424a26efb5c85"),
+    "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-IQ2_M.gguf": (12_251_578_656, "8a8b262cf02e79493b4dfca58105b6c47045683923461e5dadd307827c176595"),
+    "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-IQ2_XS.gguf": (11_508_309_792, "b2439a2e44e9ecdf853f47fecb89ad9c8e07755c64a5f9c22d08edb5e6b01ece"),
+    "Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-IQ2_XXS.gguf": (10_740_580_128, "d3999df07c0e7a36771313464770fd46b07e4c01cd56e425704bec07daceec8a"),
+}
+KUJIRACHAN_FILE_BYTES = {
+    **{k: v[0] for k, v in KUJIRACHAN_GSQ_FILES.items()},
+    **{k: v[0] for k, v in KUJIRACHAN_UNSLOTH_FILES.items()},
+}
+for _kb in KUJIRACHAN_GSQ_BUILDS:
+    _iq = _kb.removeprefix("GSQ-RCO-CHiPS-")
+    BUILD_ALIASES[f"GSQ-RCO-CHIPS-ABLITERATED-{_iq}"] = _kb
+for _kb in KUJIRACHAN_UNSLOTH_BUILDS:
+    _q = _kb.removeprefix("CHiPS-")
+    BUILD_ALIASES[f"CHIPS-ABLITERATED-{_q}"] = _kb
+
 # ---- Default DFlash-2 & Vision companions (hosted in ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) ----
 DFLASH_FILE = "dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf"
 DFLASH_FILES = (
@@ -158,17 +251,19 @@ MMPROJ_FILES = (
     "mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
 )
 
-#: Ordered catalog: ISTA-DASLab GSQ-RCO -> Unsloth -> Meta official
-BUILDS = GSQ_BUILDS + UNSLOTH_PRIMARY_BUILDS + META_BUILDS
-ALL_BUILDS = GSQ_BUILDS + UNSLOTH_BUILDS + META_BUILDS
+#: Ordered catalog: ISTA-DASLab GSQ-RCO -> Unsloth -> Meta official -> Kujirachan CHiPS-Abliterated (GSQ-RCO & Unsloth)
+BUILDS = GSQ_BUILDS + UNSLOTH_PRIMARY_BUILDS + META_BUILDS + KUJIRACHAN_GSQ_BUILDS + KUJIRACHAN_UNSLOTH_PRIMARY_BUILDS
+ALL_BUILDS = GSQ_BUILDS + UNSLOTH_BUILDS + META_BUILDS + KUJIRACHAN_GSQ_BUILDS + KUJIRACHAN_UNSLOTH_BUILDS
+EXTENDED_BUILDS = UNSLOTH_EXTENDED_BUILDS + KUJIRACHAN_UNSLOTH_EXTENDED_BUILDS
 DEFAULT_BUILD = "GSQ-RCO-IQ3_S"
 
-MODEL_FILES = {**GSQ_FILENAMES, **UNSLOTH_FILENAMES, **META_FILENAMES}
-FILE_PINS = {**GSQ_FILES, **UNSLOTH_FILES, **META_FILES}
+MODEL_FILES = {**GSQ_FILENAMES, **UNSLOTH_FILENAMES, **META_FILENAMES, **KUJIRACHAN_GSQ_FILENAMES, **KUJIRACHAN_UNSLOTH_FILENAMES}
+FILE_PINS = {**GSQ_FILES, **UNSLOTH_FILES, **META_FILES, **KUJIRACHAN_GSQ_FILES, **KUJIRACHAN_UNSLOTH_FILES}
 FILE_BYTES = {
     **{k: v[0] for k, v in GSQ_FILES.items()},
     **UNSLOTH_FILE_BYTES,
     **META_FILE_BYTES,
+    **KUJIRACHAN_FILE_BYTES,
 }
 
 BUILD_ABOUT = {
@@ -184,15 +279,32 @@ BUILD_ABOUT = {
     "Q8_0": "Unsloth Q8_0 (27.58 GiB): 8-bit reference-tier quant for 32 GB+ / UMA systems",
     "BF16": "Unsloth BF16 (51.90 GiB): full bfloat16 weights for 64-128 GB UMA / multi-GPU rigs",
     "INT4-Q4_K": "Meta official QAD INT4-Q4_K (14.61 GiB): official Meta quantized GGUF release",
+    "GSQ-RCO-CHiPS-IQ2_XS": "Kujirachan CHiPS-Abliterated GSQ-RCO IQ2_XS (2.50 bpw, 10.23 GiB): abliterated GSQ-RCO build (12/731 tensors edited, same size); shares DFlash-2 & Vision",
+    "GSQ-RCO-CHiPS-IQ2_S": "Kujirachan CHiPS-Abliterated GSQ-RCO IQ2_S (2.75 bpw, 10.99 GiB): abliterated GSQ-RCO build (13/731 tensors edited, 0 loops); shares DFlash-2 & Vision",
+    "GSQ-RCO-CHiPS-IQ3_XXS": "Kujirachan CHiPS-Abliterated GSQ-RCO IQ3_XXS (3.00 bpw, 11.76 GiB): recommended abliterated GSQ-RCO build for 16 GB cards (0 loops); shares DFlash-2 & Vision",
+    "GSQ-RCO-CHiPS-IQ3_S": "Kujirachan CHiPS-Abliterated GSQ-RCO IQ3_S (3.24 bpw, 12.52 GiB): high-precision abliterated GSQ-RCO build for 16-24 GB cards; shares DFlash-2 & Vision",
+    "CHiPS-NVFP4": "Kujirachan CHiPS-Abliterated NVFP4 (15.24 GiB): abliterated Blackwell native FP4 Tensor Core pack (13/731 tensors edited); shares DFlash-2 & Vision",
+    "CHiPS-UD-Q4_K_XL": "Kujirachan CHiPS-Abliterated UD-Q4_K_XL (14.61 GiB): abliterated 4-bit dynamic quant for 20-24 GB cards; shares DFlash-2 & Vision",
+    "CHiPS-UD-IQ4_XS": "Kujirachan CHiPS-Abliterated UD-IQ4_XS (14.60 GiB): abliterated compact 4-bit dynamic quant for 16-24 GB cards; shares DFlash-2 & Vision",
+    "CHiPS-UD-Q5_K_XL": "Kujirachan CHiPS-Abliterated UD-Q5_K_XL (20.28 GiB): abliterated 5-bit dynamic quant for 24-32 GB cards; shares DFlash-2 & Vision",
+    "CHiPS-UD-Q6_K_XL": "Kujirachan CHiPS-Abliterated UD-Q6_K_XL (24.44 GiB): abliterated near-lossless 6-bit build for 32 GB+ cards; shares DFlash-2 & Vision",
+    "CHiPS-Q8_0": "Kujirachan CHiPS-Abliterated Q8_0 (27.58 GiB): abliterated 8-bit reference-tier quant for 32 GB+ / UMA systems; shares DFlash-2 & Vision",
+    "CHiPS-BF16": "Kujirachan CHiPS-Abliterated BF16 (51.90 GiB): abliterated full bfloat16 weights for 64-128 GB UMA / multi-GPU rigs; shares DFlash-2 & Vision",
 }
 for _ext in UNSLOTH_EXTENDED_BUILDS:
     _gib = UNSLOTH_FILE_BYTES[UNSLOTH_FILENAMES[_ext]] / (1024 ** 3)
     BUILD_ABOUT[_ext] = f"Unsloth Dynamic {_ext} ({_gib:.2f} GiB): community Muse-Glimmer 1.5 GGUF pack"
+for _ext in KUJIRACHAN_UNSLOTH_EXTENDED_BUILDS:
+    _gib = KUJIRACHAN_FILE_BYTES[KUJIRACHAN_UNSLOTH_FILENAMES[_ext]] / (1024 ** 3)
+    _base_q = _ext.removeprefix("CHiPS-")
+    BUILD_ABOUT[_ext] = f"Kujirachan CHiPS-Abliterated {_base_q} ({_gib:.2f} GiB): abliterated community Muse-Glimmer 1.5 GGUF pack"
 
 BUILD_CREDIT = {
     **{b: "GSQ + RCO by IST Austria DASLab, Apache-2.0" for b in GSQ_BUILDS},
     **{b: "Unsloth Dynamic quantization, Apache-2.0" for b in UNSLOTH_BUILDS},
     "INT4-Q4_K": "Meta official GGUF, Apache-2.0",
+    **{b: "CHiPS-Abliterated by Kujirachan (GSQ-RCO by IST Austria DASLab), Apache-2.0" for b in KUJIRACHAN_GSQ_BUILDS},
+    **{b: "CHiPS-Abliterated by Kujirachan (Unsloth GGUF base), Apache-2.0" for b in KUJIRACHAN_UNSLOTH_BUILDS},
 }
 
 LICENSE_NOTE = "Apache-2.0 (+ Meta Muse Glimmer 1.5 USAGE_POLICY.md)"
@@ -459,6 +571,10 @@ def urls_for(filename: str, src: str | None = None) -> list[str]:
         return [f"{override.rstrip('/')}/{filename}"]
     if filename in GSQ_FILES:
         return [f"{hf_base(gsq_repo(), gsq_revision())}/{filename}"]
+    if filename in KUJIRACHAN_GSQ_FILES or filename in KUJIRACHAN_GSQ_FILENAMES.values():
+        return [f"{hf_base(kujirachan_gsq_repo(), kujirachan_gsq_revision())}/{filename}"]
+    if filename in KUJIRACHAN_UNSLOTH_FILES or filename in KUJIRACHAN_UNSLOTH_FILENAMES.values():
+        return [f"{hf_base(kujirachan_unsloth_repo(), kujirachan_unsloth_revision())}/{filename}"]
     if filename in UNSLOTH_FILES or filename in UNSLOTH_FILENAMES.values():
         return [f"{hf_base(UNSLOTH_REPO, UNSLOTH_REVISION)}/{filename}"]
     return [f"{hf_base(COMPANION_REPO, COMPANION_REVISION)}/{filename}"]
@@ -485,6 +601,10 @@ def build_repo(build: str) -> tuple[str, str, str]:
     b = resolve_build(build) or build
     if b in GSQ_FILENAMES:
         return gsq_repo(), gsq_revision(), GSQ_FILENAMES[b]
+    if b in KUJIRACHAN_GSQ_FILENAMES:
+        return kujirachan_gsq_repo(), kujirachan_gsq_revision(), KUJIRACHAN_GSQ_FILENAMES[b]
+    if b in KUJIRACHAN_UNSLOTH_FILENAMES:
+        return kujirachan_unsloth_repo(), kujirachan_unsloth_revision(), KUJIRACHAN_UNSLOTH_FILENAMES[b]
     if b in UNSLOTH_FILENAMES:
         return UNSLOTH_REPO, UNSLOTH_REVISION, UNSLOTH_FILENAMES[b]
     if b in META_FILENAMES:
@@ -502,7 +622,15 @@ def sources_doc() -> dict:
     try:
         return json.loads(_SOURCES_PATH.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
-        return {"released": False, "gsq_repo": GSQ_REPO, "gsq_revision": GSQ_REVISION}
+        return {
+            "released": False,
+            "gsq_repo": GSQ_REPO,
+            "gsq_revision": GSQ_REVISION,
+            "kujirachan_gsq_repo": KUJIRACHAN_GSQ_REPO,
+            "kujirachan_gsq_revision": KUJIRACHAN_GSQ_REVISION,
+            "kujirachan_unsloth_repo": KUJIRACHAN_UNSLOTH_REPO,
+            "kujirachan_unsloth_revision": KUJIRACHAN_UNSLOTH_REVISION,
+        }
 
 
 def gsq_repo() -> str:
@@ -515,6 +643,30 @@ def gsq_revision() -> str:
     doc = sources_doc()
     rev = str(doc.get("gsq_revision") or "").strip()
     return rev or GSQ_REVISION
+
+
+def kujirachan_gsq_repo() -> str:
+    doc = sources_doc()
+    repo = str(doc.get("kujirachan_gsq_repo") or "").strip()
+    return repo or KUJIRACHAN_GSQ_REPO
+
+
+def kujirachan_gsq_revision() -> str:
+    doc = sources_doc()
+    rev = str(doc.get("kujirachan_gsq_revision") or "").strip()
+    return rev or KUJIRACHAN_GSQ_REVISION
+
+
+def kujirachan_unsloth_repo() -> str:
+    doc = sources_doc()
+    repo = str(doc.get("kujirachan_unsloth_repo") or "").strip()
+    return repo or KUJIRACHAN_UNSLOTH_REPO
+
+
+def kujirachan_unsloth_revision() -> str:
+    doc = sources_doc()
+    rev = str(doc.get("kujirachan_unsloth_revision") or "").strip()
+    return rev or KUJIRACHAN_UNSLOTH_REVISION
 
 
 def released() -> bool:

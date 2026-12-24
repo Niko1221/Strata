@@ -381,7 +381,7 @@ test('the Models page sends a plain Load, not the installer, when the only gap i
   const { fetchesPictures, PICTURE_FETCH_FAMILIES } = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
   for (const family of ['qwen', 'coder', 'unsloth', 'gyro', 'swift', 'hy4-flash', 'inkling-2-mini', 'ling-3.2-air', 'glimmer', 'deepseek41', 'qwen4-35b-a3b']) assert.equal(fetchesPictures({ sourceFamily: family }, true), true, family);
   for (const family of ['nvfp4', 'qwen36', undefined]) assert.equal(fetchesPictures({ sourceFamily: family }, true), false, `${family} keeps the installer`);
-  for (const family of ['nvfp4', 'qwen36', 'deepseek41', undefined]) assert.equal(fetchesPictures({ sourceFamily: family }, true), false, `${family} keeps the installer`);
+  for (const family of ['nvfp4', 'qwen36', undefined]) assert.equal(fetchesPictures({ sourceFamily: family }, true), false, `${family} keeps the installer`);
   assert.equal(fetchesPictures({ sourceFamily: 'qwen' }, false), false, 'a source checkout has no Control to fetch them');
   assert.equal(fetchesPictures({ sourceFamily: 'qwen' }, undefined), false);
   assert.equal(fetchesPictures(undefined, true), false);

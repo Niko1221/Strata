@@ -85,7 +85,16 @@ def resolve_path(value: str) -> tuple[str, bool] | None:
         else:
             m = _DSV41.match(value)                       # the fork's engine-dsv41 folder
             if not m:
-                return None
+                    from strata_control import control_paths
+                    if control_paths.is_ephemeral_mount(value):
+                        if os.path.exists(value):
+                            return None
+                        target = _active_control(_components() / "control") or control_paths.this_control()
+                        repointed = control_paths.repoint_value(value, target)
+                        if repointed != value:
+                            return (repointed, True)
+                        return (value, False)
+                    return None
             old = Path(m["head"] + m["ver"])
             if old.exists() or not _VERSION.match(m["ver"]):
                 return None

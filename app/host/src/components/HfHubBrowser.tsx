@@ -35,6 +35,8 @@ interface HfDiscovery {
 const topics = ['GLM-5.4', 'Qwen4', 'Muse-Glimmer', 'Inkling-2', 'DeepSeek-V4.1'];
 
 /** Verified files still go through the local scan before any model can load. */
+export const HUB_SEARCH_TERMS = ['GLM-5.4', 'Uncensored', ''] as const;
+
 export function HubDownloads({ closePicker, showEmpty }: { closePicker?: () => void; showEmpty?: boolean }) {
     const { hubModels } = useDownloads();
     if (!hubModels?.length) return showEmpty ? <p className="model-picker-empty">{tr('No local models downloaded yet.')}</p> : null;

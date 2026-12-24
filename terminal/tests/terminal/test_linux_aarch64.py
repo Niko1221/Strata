@@ -134,7 +134,7 @@ class GB10Probes(unittest.TestCase):
         with mock.patch.object(doctor.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
                 mock.patch.object(doctor.subprocess, "run", return_value=done), \
                 mock.patch.object(doctor.platform, "machine", return_value=machine),                 mock.patch.object(sys, "platform", "linux"):          # (sysinfo answers from the platform module only off Windows)
-            return doctor._nvidia_cards()
+            return doctor.nvidia_cards()
 
     def test_doctor_lists_a_gb10_with_no_memory_figure(self):
         cards, why = self.cards("aarch64")

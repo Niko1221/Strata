@@ -742,12 +742,15 @@ class Catalog:
                                   if f.name in ling32_family.FILES) / 1e9
                     elif r.family == "nemochonk":
                         from strata_control import nemochonk_family
-                        got = sum(f.stat().st_size for f in folder.glob("*.strata")
-                                  if f.name in nemochonk_family.FILES) / 1e9
+                        need_names = set(nemochonk_family.files_of(r.model, True, True)) if r.model in nemochonk_family.ALL_MODEL_FILES else set(nemochonk_family.ALL_FILES)
+                        got = sum(f.stat().st_size for f in folder.iterdir()
+                                  if f.is_file() and f.name in need_names) / 1e9
                     elif r.family == "glimmer":
                         from strata_control import glimmer_family
+                        resolved_g = glimmer_family.resolve_build(r.model)
+                        need_names = set(glimmer_family.files_of(resolved_g, True, True)) if resolved_g else set(glimmer_family.FILE_BYTES)
                         got = sum(f.stat().st_size for f in folder.glob("*.gguf")
-                                  if f.name in glimmer_family.FILE_BYTES) / 1e9
+                                  if f.name in need_names) / 1e9
                     elif r.family == "qwen4-35b-a3b":
                         from strata_control import qwen4_family
                         gguf_names = {v[0] for v in qwen4_family.gguf_files(r.model).values()}      # this quant's shard 1 and the shared files
@@ -786,9 +789,17 @@ class Catalog:
             return family, "Q4_K_M"
         if family == "nemochonk":                       # a community file the person already has (setup's --model Q4_K_M / BF16-MXFP4 ... with --gguf-dir): the size names setup itself accepts
             from strata_control import nemochonk_family
+            resolved_n = nemochonk_family.resolve_build(model)
+            if resolved_n in nemochonk_family.ALL_BUILDS:
+                return family, resolved_n
             own = next((n for n in nemochonk_family.COMMUNITY_SIZES if n.lower() == model.lower()), None)
             if own:
                 return family, own
+        if family == "glimmer":
+            from strata_control import glimmer_family
+            resolved_g = glimmer_family.resolve_build(model)
+            if resolved_g:
+                return family, resolved_g
         models, families, _ctx, _src = self.tables()
         all_families = _merge_families(self, families)
         names = list(dict.fromkeys([*models, *self.strata.own_size_names()]))

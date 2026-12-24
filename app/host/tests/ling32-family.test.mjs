@@ -225,7 +225,7 @@ test('Ling\'s settings: a thinking default of its own, the draft layer switch, n
   assert.match(settings, /const LING_HIDDEN_FIELDS = new Set\(\['mtp'/, 'the boolean switch is replaced by the Auto / On / Off choice');
   assert.match(src('src/lib/qwen4.ts'), /id === 'ling_mtp'/, 'only Ling shows the choice');
   assert.match(src('server/native-settings.mjs'), /id:'ling_mtp',label:'Draft layer \(MTP\)',group:'Serving',type:'enum',choices:\['auto','on','off'\]/);
-  assert.match(src('server/native-control.mjs'), /else if\(key==='ling_mtp'\)\{for\(const \[k,v\] of Object\.entries\(isNemochonk\(next\)\?nemochonkMtpPatch\(value\):ling32MtpPatch\(value\)\)\)/, 'the shared field dispatches NemoChonk and Ling to their own MTP config words');
+  assert.match(src('server/native-control.mjs'), /else if\(key==='ling_mtp'\)\{for\(const \[k,v\] of Object\.entries\(isGlimmer\(next\)\?glimmerMtpPatch\(value\):isNemochonk\(next\)\?nemochonkMtpPatch\(value\):ling32MtpPatch\(value\)\)\)/, 'the shared field dispatches NemoChonk and Ling to their own MTP config words');
   assert.match(src('server/native-control.mjs'), /values\.ling_mtp=ling32MtpChoice\(config\)/);
   assert.match(src('server/native-settings.mjs'), /id:'thinking',label:'Thinking by default'/);
   assert.match(src('server/native-control.mjs'), /values\.thinking=config\.thinking\?\?'off'/);

@@ -88,7 +88,7 @@ test('words: the sentence and the one-line summary', () => {
   assert.equal(R.sentence(V.hw.one), 'Strata will use your RTX 4070 Ti.');
   assert.match(R.sentence(V.hw.three), /RTX 4070 Ti is Main: it is faster\./);
   assert.match(R.sentence(V.hw.three), /RTX 2060 starts Off: 8 GB or less\./);
-  assert.equal(R.describe({ 0: 'helper', 1: 'main' }, V.hw.two), 'Main: GPU 2 RTX 4070 Ti. Helper: GPU 1 RTX 3060.');
+  assert.equal(R.describe({ 0: 'helper', 1: 'main' }, V.hw.two), 'Main: GPU 1 RTX 4070 Ti. Helper: GPU 0 RTX 3060.');
   assert.equal(R.noteText('old_main_helper:1', V.hw.two), 'RTX 4070 Ti is now a Helper.');
   assert.equal(R.noteText('only_main', V.hw.two), 'The only card that is on has to be Main.');
 });

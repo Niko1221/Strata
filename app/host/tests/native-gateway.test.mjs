@@ -101,3 +101,26 @@ test('an Anthropic client that sends a model name of its own gets the one loaded
   r=await call(p2,'/v1/responses',{model:'claude-5-5-sonnet',input:'Hi'});assert.equal(r.status,400);
  }finally{await close(single);await close(pair);await close(engine);}
 });
+
+test('a reply that starts later than fetch\'s header limit (300 s) still reaches the client; a client that leaves before it starts cancels it; a stopped engine is still "fetch failed" (#6756)',{timeout:30000},async()=>{
+ // The limit is Node's own: shorten it for this process, and prove below that it is short.
+ await fetch('data:,');const key=Symbol.for('undici.globalDispatcher.1'),dispatcher=globalThis[key];globalThis[key]=new dispatcher.constructor({headersTimeout:200});
+ let arrived;const next=()=>new Promise(r=>{arrived=r;});
+ const engine=http.createServer(async(req,res)=>{for await(const _ of req);arrived?.(res);});const port=await listen(engine);
+ const records=[];const serving={open:value=>{const r={...value,id:records.length};records.push(r);return r;},mark:(id,value)=>Object.assign(records[id],value),finish:(id,value)=>Object.assign(records[id],value)};
+ const control={resolveInstance:()=>({id:'x',apiModelId:'x',port,key:'k',gpus:[0]})};
+ const gateway=http.createServer((req,res)=>nativeGateway({req,res,path:'/v1/chat/completions',body:{model:'x',messages:[]},control,serving}));const gatewayPort=await listen(gateway);
+ const call=()=>{const request=http.request({host:'127.0.0.1',port:gatewayPort,method:'POST'});const reply=new Promise((resolve,reject)=>{request.on('error',reject);request.on('response',async res=>{let text='';for await(const chunk of res)text+=chunk;resolve({status:res.statusCode,body:JSON.parse(text)});});});request.end();return{request,reply};};
+ try{
+  let waiting=next();const slow=call();const held=await waiting;
+  await assert.rejects(fetch(`http://127.0.0.1:${port}/`),e=>e.cause?.code==='UND_ERR_HEADERS_TIMEOUT');   // sent after the gateway's request, so that one is past the limit too
+  held.writeHead(200,{'content-type':'application/json'});held.end('{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3}}');
+  assert.deepEqual(await slow.reply,{status:200,body:{choices:[],usage:{prompt_tokens:12,completion_tokens:3}}});assert.equal(records[0].tokensOut,3);
+
+  waiting=next();const left=call();left.reply.catch(()=>{});const dropped=await waiting;const closed=new Promise(r=>dropped.on('close',r));
+  left.request.destroy();await closed;assert.equal(dropped.writableEnded,false);
+
+  await close(engine);
+  assert.deepEqual(await call().reply,{status:502,body:{error:{message:'fetch failed',type:'server_error'}}});
+ }finally{globalThis[key]=dispatcher;await close(gateway);if(engine.listening)await close(engine);}
+});

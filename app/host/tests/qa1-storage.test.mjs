@@ -57,5 +57,8 @@ test('Cargo.toml, tauri.conf.json and the desktop package agree on the app versi
   const cargo = /^version\s*=\s*"([^"]+)"/m.exec(await readFile(new URL('src-tauri/Cargo.toml', root), 'utf8'))[1];
   const pkg = JSON.parse(await readFile(new URL('package.json', root), 'utf8')).version;
   assert.equal(cargo, pkg);
-  assert.equal(cargo, '0.2.40');
+  const tauri = JSON.parse(await readFile(new URL('src-tauri/tauri.conf.json', root), 'utf8'));
+  assert.equal(cargo, tauri.version ?? pkg);
+  assert.equal(cargo, JSON.parse(await readFile(new URL('../host/package.json', root), 'utf8')).version);
+  assert.equal(cargo, (await readFile(new URL('../../VERSION', root), 'utf8')).trim());
 });

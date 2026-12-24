@@ -325,6 +325,7 @@ from strata_control.dsv41_fit_catalog import (  # noqa: E402  catalog-era launch
     MAC_NOT_YET,
     MAC_NOT_YET_LINE,
     MAC_SET_PACK,
+    UMA_MEASURED,
     catalog_plan,
     options,
     rdna4_faster,

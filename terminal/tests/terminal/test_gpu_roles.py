@@ -82,7 +82,7 @@ class Words(unittest.TestCase):
         s = R.sentence(V["hw"]["three"])
         self.assertIn("RTX 4070 Ti is Main: it is faster.", s)
         self.assertIn("RTX 2060 starts Off: 8 GB or less.", s)
-        self.assertEqual(R.describe({0: "helper", 1: "main"}, V["hw"]["two"]), "Main: GPU 2 RTX 4070 Ti. Helper: GPU 1 RTX 3060.")
+        self.assertEqual(R.describe({0: "helper", 1: "main"}, V["hw"]["two"]), "Main: GPU 1 RTX 4070 Ti. Helper: GPU 0 RTX 3060.")
 
     def test_cards_with_8_gb_or_less_start_off_but_a_lone_8_gb_card_is_main(self):
         self.assertEqual(R.recommend([{"index": 0, "name": "RTX 4060", "vram_gb": 8}])["roles"], {0: "main"})

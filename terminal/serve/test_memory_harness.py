@@ -259,25 +259,32 @@ class HarnessTests(unittest.TestCase):
                                     [{"role": "user", "content": "hello"}], threading.Event())
         self.assertEqual(len(messages), 1)
 
+    def assert_policy_only(self, messages):
+        self.assertEqual([m["role"] for m in messages], ["system", "user"])
+        context = json.loads(messages[0]["content"].split("\n", 1)[1])
+        self.assertEqual(len(context), 1)
+        self.assertEqual(set(context[0]), {"hakua_epistemic_policy", "memory_signals"})
+        self.assertEqual(context[0]["memory_signals"]["recall_count"], 0)
+
     def test_persona_requires_immutable_operator_approval_and_bounded_exact_bytes(self):
         folder = self.root / "a"
         folder.mkdir()
         path = folder / "SOUL.md"
         path.write_bytes(b"approved persona")
         _, messages = self.begin()
-        self.assertEqual(len(messages), 1)  # no approval means no persona
+        self.assert_policy_only(messages)  # no approval means no persona
         approved = {"SOUL.md": hashlib.sha256(path.read_bytes()).hexdigest()}
         self.h = mh.Harness([{"principal": "a", "key_env": "TEST_MEMORY_A", "root": str(folder),
                               "persona_sha256": approved}], ["synthetic-a"])
         approved["SOUL.md"] = "0" * 64  # caller mutation cannot alter the binding
         self.assertIn("approved persona", self.begin()[1][0]["content"])
         path.write_bytes(b"changed persona")
-        self.assertEqual(len(self.begin()[1]), 1)
+        self.assert_policy_only(self.begin()[1])
         path.write_bytes(b"x" * 8193)
         self.h = mh.Harness([{"principal": "a", "key_env": "TEST_MEMORY_A", "root": str(folder),
                               "persona_sha256": {"SOUL.md": hashlib.sha256(path.read_bytes()).hexdigest()}}],
                             ["synthetic-a"])
-        self.assertEqual(len(self.begin()[1]), 1)  # even approved oversized content is omitted
+        self.assert_policy_only(self.begin()[1])  # even approved oversized content is omitted
         for approval in ({"elsewhere.md": "a" * 64}, {"SOUL.md": "bad"}, []):
             with self.subTest(approval=approval), self.assertRaises(ValueError):
                 mh.Harness([{"principal": "a", "key_env": "TEST_MEMORY_A", "root": str(folder),
@@ -291,9 +298,9 @@ class HarnessTests(unittest.TestCase):
         approved = hashlib.sha256(memory.read_bytes()).hexdigest()
         user = {"principal": "a", "key_env": "TEST_MEMORY_A", "root": str(folder)}
         # A file is never approved just because it has the expected name.
-        self.assertEqual(len(self.begin()[1]), 1)
+        self.assert_policy_only(self.begin()[1])
         self.h = mh.Harness([{**user, "persona_sha256": {"MEMORY.md": approved}}], ["synthetic-a"])
-        self.assertEqual(len(self.begin()[1]), 1)  # 8192-byte default remains
+        self.assert_policy_only(self.begin()[1])  # 8192-byte default remains
         self.h = mh.Harness([{**user, "persona_sha256": {"MEMORY.md": approved},
                               "persona_max_bytes": 12000}], ["synthetic-a"])
         before = hashlib.sha256(memory.read_bytes()).digest()
@@ -301,11 +308,11 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(memory.read_bytes()).digest(), before)
         self.assertEqual([p.name for p in folder.iterdir()], ["MEMORY.md"])
         memory.write_bytes(b"changed context")
-        self.assertEqual(len(self.begin()[1]), 1)  # changed bytes need new approval
+        self.assert_policy_only(self.begin()[1])  # changed bytes need new approval
         memory.write_bytes(b"x" * 12001)
         self.h = mh.Harness([{**user, "persona_sha256": {"MEMORY.md": hashlib.sha256(memory.read_bytes()).hexdigest()},
                               "persona_max_bytes": 12000}], ["synthetic-a"])
-        self.assertEqual(len(self.begin()[1]), 1)  # approved but above configured cap
+        self.assert_policy_only(self.begin()[1])  # approved but above configured cap
         for cap in (True, False, 0, -1, 32769, 8192.0, "12000", None):
             with self.subTest(cap=cap), self.assertRaisesRegex(ValueError, "persona_max_bytes"):
                 mh.Harness([{**user, "persona_max_bytes": cap}], ["synthetic-a"])
@@ -322,7 +329,7 @@ class HarnessTests(unittest.TestCase):
                               "persona_sha256": {"SOUL.md": hashlib.sha256((other / "SOUL.md").read_bytes()).hexdigest()}}],
                             ["synthetic-b"])
         _, messages = self.begin("synthetic-b")
-        self.assertEqual(len(messages), 1)
+        self.assert_policy_only(messages)
 
     def test_dangling_profile_database_links_cannot_redirect_writes(self):
         for database in ("strata-turns.db", "ebbinghaus.db"):

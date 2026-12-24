@@ -159,3 +159,51 @@ test('re-preparing custom Qwen3.6 models keeps the local folder, label, and 8192
   }
  }finally{await f.cleanup();}
 });
+
+test('configured serving.apiKey and existing cfg.api_key are preserved across native reloads (#5893)', async () => {
+ const f = nativeFixture({ apiKey: () => 'sk-strata-fixed' });
+ try {
+  await f.control.refresh(true);
+  const load = async () => {
+   const job = f.control.operation('load', { model: 'iq2_xs', gpus: [0] });
+   const done = await finishJob(f.control, job.id);
+   assert.equal(done.state, 'done', done.error);
+   return f.control.resolveInstance(done.result.instanceId);
+  };
+  const first = await load();
+  assert.equal(first.key, 'sk-strata-fixed');
+  assert.equal(JSON.parse(readFileSync(first.configPath, 'utf8')).api_key, 'sk-strata-fixed');
+  await f.control.unload(first.id);
+  const second = await load();
+  assert.equal(second.key, 'sk-strata-fixed');
+  assert.equal(JSON.parse(readFileSync(second.configPath, 'utf8')).api_key, 'sk-strata-fixed');
+ } finally { await f.cleanup(); }
+
+ const fCfg = nativeFixture();
+ try {
+  const cfgPath = join(fCfg.repo, 'strata-iq2_xs.json');
+  const saved = JSON.parse(readFileSync(cfgPath, 'utf8'));
+  saved.api_key = 'sk-from-run-config';
+  writeFileSync(cfgPath, JSON.stringify(saved));
+  await fCfg.control.refresh(true);
+  const load = async () => {
+   const done = await finishJob(fCfg.control, fCfg.control.operation('load', { model: 'iq2_xs', gpus: [0] }).id);
+   assert.equal(done.state, 'done', done.error);
+   return fCfg.control.resolveInstance(done.result.instanceId);
+  };
+  const first = await load();
+  assert.equal(first.key, 'sk-from-run-config');
+  await fCfg.control.unload(first.id);
+  const second = await load();
+  assert.equal(second.key, 'sk-from-run-config');
+ } finally { await fCfg.cleanup(); }
+
+ const fRand = nativeFixture();
+ try {
+  await fRand.control.refresh(true);
+  const done = await finishJob(fRand.control, fRand.control.operation('load', { model: 'iq2_xs', gpus: [0] }).id);
+  assert.equal(done.state, 'done', done.error);
+  const inst = fRand.control.resolveInstance(done.result.instanceId);
+  assert.match(inst.key, /^[0-9a-f]{64}$/);
+ } finally { await fRand.cleanup(); }
+});

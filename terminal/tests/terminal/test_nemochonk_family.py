@@ -21,7 +21,17 @@ from strata_control import shape_engine, strata_manifest
 
 class Pins(unittest.TestCase):
     def test_the_four_packs_and_the_tokenizer_files_are_pinned(self):
-        self.assertEqual(set(F.FILES), {F.MODEL_FILES["Ultra"], F.MODEL_FILES["Compact"], F.DMTP5_FILE, F.VISION_FILE})
+        self.assertEqual(
+            set(F.FILES),
+            {
+                F.MODEL_FILES["Ultra"],
+                F.MODEL_FILES["Compact"],
+                F.MODEL_FILES["CHiPS-Ultra"],
+                F.MODEL_FILES["CHiPS-Compact"],
+                F.DMTP5_FILE,
+                F.VISION_FILE,
+            },
+        )
         for name, (size, sha) in {**F.FILES, **F.TOKENIZER_FILES}.items():
             self.assertGreater(size, 0, name)
             self.assertRegex(sha, r"^[0-9a-f]{64}$", name)

@@ -1,7 +1,7 @@
 """Safe planning and deletion of an installed model's local files from disk (#10925).
 
 Safety invariants:
-  * Never touches files while a Strata engine is running that model (unless caller verified stopped).
+  * Never touches files while any Strata engine is running (unless caller verified stopped).
   * Never deletes files inside a Hugging Face Hub cache (`discovery.in_hf_cache`).
   * Never deletes user-supplied external weights (custom builds or files outside Strata's managed
     `models/` / `packs/` folders): for those, only Strata's run config and sidecars can be removed.
@@ -20,7 +20,7 @@ import shutil
 from pathlib import Path
 from typing import Any, Callable
 
-from strata_control import custom_models, discovery, model_reset
+from strata_control import custom_models, discovery, model_reset, qwen4_family
 
 _SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})(\.gguf)$", re.IGNORECASE)
 
@@ -105,21 +105,27 @@ def _dir_bytes(folder: Path) -> int:
     return total
 
 
-def _dsv41_companions(cfg: dict) -> list[Path]:
-    """Optional DeepSeek-V4.1-Flash-1214 companion files (Engram GGUF, DSpark-3 GGUF, Vision mmproj GGUF)."""
+def _family_companions(cfg: dict) -> list[Path]:
+    """Optional shared/exclusive companion files for DeepSeek-V4.1, Muse-Glimmer, and NemoChonk."""
     args = [str(a) for a in (cfg.get("args") or [])]
     out: list[Path] = []
     seen: set[str] = set()
-    for key, flag in (
-        ("dsv41_engram", "--engram"),
-        ("dsv41_dspark", "--dspark-gguf"),
-        ("dsv41_mmproj", "--mmproj"),
-    ):
+    specs = (
+        ("dsv41_engram", "--engram", (".gguf",)),
+        ("dsv41_dspark", "--dspark-gguf", (".gguf",)),
+        ("dsv41_mmproj", "--mmproj", (".gguf",)),
+        ("glimmer_draft", "--draft", (".gguf",)),
+        ("glimmer_mmproj", "--mmproj", (".gguf",)),
+        ("nemochonk_dmtp5", "--dmtp5", (".strata",)),
+        ("nemochonk_dmtp5", "--spec-pack", (".strata",)),
+        ("nemochonk_vision", "--vision", (".strata",)),
+    )
+    for key, flag, exts in specs:
         for raw in (cfg.get(key), discovery._flag_value(args, flag)):
             if not isinstance(raw, str) or not raw.strip():
                 continue
             p = Path(raw)
-            if p.suffix.lower() != ".gguf":
+            if p.suffix.lower() not in exts:
                 continue
             k = _norm(p)
             if k not in seen:
@@ -128,20 +134,40 @@ def _dsv41_companions(cfg: dict) -> list[Path]:
     return out
 
 
+def _weight_files(cfg: dict, fp: discovery.Footprint) -> list[Path]:
+    """The weight files of one installed model: all shards of a split GGUF, and Qwen4's downloaded shard 1."""
+    args = [str(a) for a in (cfg.get("args") or [])]
+    qwen4 = str(cfg.get("arch") or "").lower() == "qwen4exp_q4_lite"
+    # Only Qwen4: Swift names the same shard 1 on --native and --ple-gguf, and its shard 2 is its own.
+    ple = discovery._flag_value(args, "--ple-gguf") if qwen4 else None
+    out: list[Path] = []
+    for w in fp.weights:
+        # A Qwen4 PLE table is named like shard 2 of a build: shard 1 of that name is another model's file.
+        out.extend([w] if ple and w == Path(ple) else _expand_gguf_shards(w))
+    if qwen4:
+        # --native names the trunk view; the download it was cut from sits beside it (or in the person's own folder).
+        native = discovery._flag_value(args, "--native")
+        build = qwen4_family.build_of_gguf_file(native)
+        if build:
+            mapped = (cfg.get("own_gguf_files") or {}).get("shard1")
+            folder = Path(cfg.get("own_gguf_dir") or Path(native).parent)
+            out.append(Path(mapped or folder / qwen4_family.GGUF_QUANTS[build]["shard1"][0]))
+    return out
+
+
 def _referenced_paths(cfg: dict, cfg_path: Path) -> set[str]:
     """Normalized paths of every weight, pack, and vision file referenced by `cfg`."""
     refs: set[str] = set()
     fp = discovery.footprint(cfg, cfg_path)
-    for w in fp.weights:
-        for s in _expand_gguf_shards(w):
-            refs.add(_norm(s))
+    for w in _weight_files(cfg, fp):
+        refs.add(_norm(w))
     if fp.pack is not None:
         refs.add(_norm(fp.pack))
     if fp.mmproj is not None:
         refs.add(_norm(fp.mmproj))
     if fp.mtp is not None:
         refs.add(_norm(fp.mtp))
-    for comp in _dsv41_companions(cfg):
+    for comp in _family_companions(cfg):
         refs.add(_norm(comp))
     return refs
 
@@ -247,9 +273,8 @@ def plan_delete(config_path: str | os.PathLike[str], *, all_configs: list[Path] 
                 seen_targets.add(sk)
                 disk_files.append(sc)
 
-    for w in fp.weights:
-        for shard in _expand_gguf_shards(w):
-            _consider_file(shard)
+    for w in _weight_files(cfg, fp):
+        _consider_file(w)
 
     if fp.pack is not None and fp.pack.exists():
         pk = _norm(fp.pack)
@@ -266,7 +291,7 @@ def plan_delete(config_path: str | os.PathLike[str], *, all_configs: list[Path] 
     if fp.mmproj is not None and fp.mmproj.is_file():
         _consider_file(fp.mmproj)
 
-    for comp in _dsv41_companions(cfg):
+    for comp in _family_companions(cfg):
         if comp.is_file():
             _consider_file(comp)
 
@@ -322,17 +347,12 @@ def _prune_empty(start: Path, stops: list[Path]) -> None:
 
 
 def _is_model_running(config_path: Path) -> bool:
-    """Best-effort check whether a running Strata server is currently serving `config_path`."""
+    """True while any Strata engine is serving (which model it runs is not always known), or when the check itself fails."""
     try:
-        from strata_control import procs
-        target = _norm(config_path)
-        for p in procs.strata_processes():
-            cmd = " ".join(str(x) for x in (p.get("cmdline") or []))
-            if target in os.path.normcase(cmd) or config_path.name.lower() in cmd.lower():
-                return True
+        from strata_control import updater
+        return bool(updater.serving_now())
     except Exception:  # noqa: BLE001
-        return False
-    return False
+        return True
 
 
 def apply_delete(plan: dict[str, Any], *, delete_files: bool = False,
@@ -345,7 +365,7 @@ def apply_delete(plan: dict[str, Any], *, delete_files: bool = False,
     cfg_path = Path(plan["config"])
     check = _is_model_running if running_check is None else running_check
     if delete_files and check(cfg_path):
-        raise ModelDeleteError("Stop this model before deleting its files from disk.")
+        raise ModelDeleteError("A Strata model is running. Stop it before deleting model files from disk.")
 
     deleted_files: list[Path] = []
     deleted_dirs: list[Path] = []

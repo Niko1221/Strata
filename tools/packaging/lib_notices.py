@@ -30,6 +30,8 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
     (("librocm_sysdeps_*",), ("rocm-sysdeps.txt",)),
     (("libhipblas*", "hipblas*.dll", "libhipblaslt*", "librocblas*", "rocblas*.dll", "librocsolver*", "rocsolver*.dll", "libtensilelite*", "origami*.dll", "liborigami*",
       "librocroller*", "libroctx64*"), ("rocm-math-libs.txt",)),
+    # The ROCm toolchain's OpenMP runtime is LLVM's, not ROCm's: it needs the LLVM OpenMP notice, not the comgr/LLVM one
+    (("libomp*",), ("llvm-openmp.txt",)),
     # NVIDIA
     (("libcudart*", "cudart64_*.dll", "libcublas*", "cublas*.dll", "libnvrtc*", "nvrtc*.dll", "libcufft*", "cufft*.dll"), ("nvidia-cuda-runtime.txt",)),
     # Intel oneAPI

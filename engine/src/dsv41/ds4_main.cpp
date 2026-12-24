@@ -123,10 +123,10 @@ std::vector<int> parse_ids(const std::string& s) {
 void usage() {
     std::fprintf(stderr,
                  "strata-dsv41 (--model FILE.gguf|DIR [--engram PATH] [--engram-meta PATH] [--dspark FILE.gguf|on|off|none|auto] [--mmproj FILE.gguf] | --pack <dir>)\n"
-                 "           [--gpus 0,1,...] [--max-context N] [--reserve-mib N]\n"
+                 "           [--gpus 0,1,...] [--gpu-mode split|peer] [--max-context N] [--reserve-mib N]\n"
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--profile-readonly] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark-gguf FILE.gguf] [--dspark-block N] [--dspark-conf F] [--experts N|auto]\n"
-                 "           [--vision on|off] [--vision-mode auto|cpu|gpu] [--vision-resident (--serve: keep the picture tower on the card; default: in RAM between pictures)] [--mmap-experts on|off|auto] [--parallel N (--serve: N conversations at once)]\n"
+                 "           [--vision on|off] [--vision-mode auto|cpu|gpu] [--vision-resident (--serve: keep the picture tower on the card; default: in RAM between pictures)] [--mmap-experts on|off|auto] [--decode-graphs on|off] [--parallel N (--serve: N conversations at once)]\n"
                  "           (--ids I,J,... [--images FILE] [--n N] [--dump-logits FILE] | --serve\n"
                  "           | --encode-image FILE.rgb --size WxH --dump-image OUT\n"
                  "           | --pack-info)\n");
@@ -2696,6 +2696,12 @@ int strata_dsv41_run(int argc, char** argv) {
         } else if (a == "--mmproj") o.mmproj = val("--mmproj");
         else if (a == "--gpus") {
             for (int g : parse_ids(val("--gpus"))) o.gpus.push_back(g);
+        } else if (a == "--gpu-mode") {
+            o.gpu_mode = val("--gpu-mode");
+            if (o.gpu_mode != "split" && o.gpu_mode != "peer") {
+                std::fprintf(stderr, "--gpu-mode must be split or peer\n");
+                return 2;
+            }
         } else if (a == "--max-context") o.max_context = std::atoll(val("--max-context").c_str());
         else if (a == "--reserve-mib") { o.reserve_mib = std::atoll(val("--reserve-mib").c_str()); cli_reserve = true; }
         else if (a == "--vram-experts") { o.vram_experts = std::atof(val("--vram-experts").c_str()); o.vram_experts_auto = false; }
@@ -2732,6 +2738,7 @@ int strata_dsv41_run(int argc, char** argv) {
         else if (a == "--tp") o.tp = std::max(1, std::atoi(val("--tp").c_str()));
         else if (a == "--prefill-chunk") o.prefill_chunk = std::max(0, std::atoi(val("--prefill-chunk").c_str()));
         else if (a == "--threads") o.threads = val("--threads") != "off";
+        else if (a == "--decode-graphs") o.decode_graphs = val("--decode-graphs") == "on";
         else if (a == "--vision") o.vision = val("--vision") != "off";
         else if (a == "--suffix-lookahead") {
             g_suffix.enabled = val("--suffix-lookahead") != "off";

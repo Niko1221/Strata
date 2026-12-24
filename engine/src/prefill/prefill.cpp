@@ -10,6 +10,7 @@
 #endif
 #include "strata/prefill/prefill.hpp"
 #include "strata/perf131k/trace.hpp"
+#include "strata/prefill/hc_pad_policy.hpp"
 #include "strata/prefill/pp_pool_tracker.hpp"
 #include "strata/prefill/residency.hpp"
 #include "strata/execution/runtime_policy.hpp"
@@ -3613,7 +3614,9 @@ bool Prefill::carve(size_t T, void* alloc) {
         const uint64_t slot_stride = residency::charge((uint64_t) MAXBLOB());
         m.pp_tracker.configure(o.cap, 0, ws_pre_hi, post_ring_lo, o.used, ring_borrow_off, slot_stride, ring_borrow_count);
     } else if (m.borrowed) {
-        m.pp_tracker.mark_all_dirty();
+        // No tracked ranges: every lent slot is restored.  mark_all_dirty() is not enough here: lend() clears the marks
+        // right after a relayout, and the ranges of the layout before this one would count again.
+        m.pp_tracker.configure(0, 0, 0, 0, 0, 0, 0, 0);
     }
     m.T = (int64_t) T;
     m.group_cap = pf_group_scratch() && !m.fused_bufs ? group_cap_rows(T, m.g->n_expert) : 0;
@@ -3667,7 +3670,8 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
         return false;
     }
     if (cudaStreamSynchronize(m.cs) != cudaSuccess || cudaStreamSynchronize(m.copy) != cudaSuccess ||
-        (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess)) {
+        (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess) ||
+        (m.ple_copy && cudaStreamSynchronize(m.ple_copy) != cudaSuccess)) {
         err = "prefill: relayout: the stream failed";
         return false;
     }
@@ -3722,7 +3726,8 @@ bool Prefill::idle(std::string& err) {
     Impl& m = *impl_;
     if ((m.cs && cudaStreamSynchronize(m.cs) != cudaSuccess) ||
         (m.copy && cudaStreamSynchronize(m.copy) != cudaSuccess) ||
-        (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess)) {
+        (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess) ||
+        (m.ple_copy && cudaStreamSynchronize(m.ple_copy) != cudaSuccess)) {
         (void) cudaGetLastError();
         err = "prefill: the prompt path's streams failed";
         return false;
@@ -4639,6 +4644,14 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
         for (int i = 0; i < (compact ? STAGE_GRP : stage_slots(T)); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
     }
     if (!strata::core::pf_alias_ple_enabled(strata::core::pf_alias_enabled())) f(T * N);
+    if (ple_compact_on()) {
+        // Count m.ple_raw_dev (11-21 MiB at 4096-8192 chunks), matching init()'s cudaMalloc sizing.
+        const bool ple_bf16_table = ss.ple.table != nullptr && std::strcmp(ss.ple.table->format(), "BF16") == 0;
+        const size_t ple_raw_row_max =
+            ple_bf16_table ? (size_t) strata::kernels::PLE_ROW_BYTES_BF16
+                           : (size_t) std::max(strata::kernels::PLE_ROW_BYTES, strata::kernels::PLE_ROW_BYTES_Q8_0);
+        o.take<uint8_t>(T * strata::kernels::PLE_N_HEADS * ple_raw_row_max, ok);
+    }
     f((size_t) strata::kernels::NG_HC_DIM);
     strata::kernels::KvHostPools stage;
     take_stage(o, ss, s, stage, ok);
@@ -6421,8 +6434,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     break;
                 }
                 // the xn16 token stride of this chunk (the writers of both halves and of the fused write-backs use it)
-                const int64_t ldx = hc_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
-                                            !m.xn16_lo ? D + XN_PAD : D;
+                const int64_t ldx = strata::prefill::hc_pad_active(hc_pad(), T, pf_switch_min_t(), gr_unfused(),
+                                                                   m.xn16_lo != nullptr, m.f16_io)
+                                        ? D + XN_PAD
+                                        : D;
                 const bool xf16 = m.xn_f16 && !m.xn16_lo && ldx == D;   // xn16 holds FP16 (its writers and readers below)
                 bool tap_bf16 = false;
                 // ---- the hyper-connection read of this half
@@ -11590,8 +11605,10 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
             if (!wd_q8.data || !wu_q8.data) { err = "prefill (suffix batch): Q8_0 HC dequant failed"; return false; }
             wd = &wd_q8; wu = &wu_q8;
         }
-        const int64_t ldx = hc_pad() && T_s >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
-                            !m.xn16_lo ? D + XN_PAD : D;
+        const int64_t ldx = strata::prefill::hc_pad_active(hc_pad(), T_s, pf_switch_min_t(), gr_unfused(),
+                                                           m.xn16_lo != nullptr, m.f16_io)
+                                ? D + XN_PAD
+                                : D;
         const bool xf16 = m.xn_f16 && !m.xn16_lo && ldx == D;
         if (gr_unfused()) {
             gr_norm(R_s, (const float*) wn->data, EPS, m.xn, m.xn16, T_s, cs, m.xn16_lo, xf16);

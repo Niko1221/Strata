@@ -49,7 +49,7 @@ off); both are unvalidated, neither has tuned defaults or a tuning table. RDNA1
 ## Ready-made packages
 
 The Terminal one-liner and `strata update` pick the package whose GPU code covers the card. The app installer
-(`Strata-0.2.40-windows-x64-setup.exe`, `Strata-0.2.40-linux-x86_64.AppImage`) has no engine inside: on its first start the app
+(`Strata-0.2.42-windows-x64-setup.exe`, `Strata-0.2.42-linux-x86_64.AppImage`) has no engine inside: on its first start the app
 downloads the matching package for the card. You can also press **Update engine** in Settings (or run `strata update`).
 
 | Package (variant) | OS | GPU code inside | ROCm |
@@ -131,7 +131,7 @@ reused. The Monitor shows the card's load, VRAM, temperature and power from Linu
 
 ## Windows
 
-Install the [app](INSTALL.md) (`Strata-0.2.40-windows-x64-setup.exe` from the
+Install the [app](INSTALL.md) (`Strata-0.2.42-windows-x64-setup.exe` from the
 [release page](https://github.com/Niko1221/Strata/releases/latest); it downloads the engine for the card), or
 install the [Terminal](INSTALL.md#the-terminal) and run `strata launch`. You need Windows 10 or 11 (64-bit), a supported card
 and a current AMD driver. No ROCm or HIP SDK, no compiler, no admin rights. `START-HERE.bat --backend hip` is a
@@ -638,13 +638,14 @@ Other gfx103x and RDNA2-adjacent cards (community reports):
 
 On Windows, setup's ready-made engine runs an RX 6800 beside a 780M iGPU (HIP numbers the RX 6800 as 1).
 
-## RX 7900 XT, Navi 22 cards, RX 6800 XT and RX 6900 XT: the opt-in `STRATA_RDNA23` path
+## RX 7900 XT, Navi 22 cards, RX 6800, RX 6800 XT and RX 6900 XT: the opt-in `STRATA_RDNA23` path
 
 `STRATA_RDNA23=1` turns on a set of speed changes measured on an RX 7900 XT (gfx1100) and an RX 6700 XT (gfx1031) with a Zen 5
 host (AVX-512). It is off by default; unset or `0`, the engine runs as without it. It applies to the RX 7900 XT (gfx1100), to the
-three desktop Navi 22 cards (RX 6700 XT, RX 6750 XT, and RX 6700 on gfx1031), and to the RX 6800 XT and RX 6900 XT (gfx1030,
-[below](#rx-6800-xt-gfx1030)), which take the RX 6700 XT's RDNA2 path: the card must name itself "RX 7900 XT", "RX 6700 XT",
-"RX 6750 XT", "RX 6700", "RX 6800 XT", or "RX 6900 XT" (an XTX, a GRE, an RX 6800, or a laptop chip with the same PCI ID is refused;
+three desktop Navi 22 cards (RX 6700 XT, RX 6750 XT, and RX 6700 on gfx1031), and to the RX 6800, RX 6800 XT and RX 6900 XT
+(gfx1030, [RX 6800 XT](#rx-6800-xt-gfx1030), [RX 6800](#rx-6800-gfx1030)), which take the RX 6700 XT's RDNA2 path: the card must
+name itself "RX 7900 XT", "RX 6700 XT",
+"RX 6750 XT", "RX 6700", "RX 6800", "RX 6800 XT", or "RX 6900 XT" (an XTX or a laptop chip with the same PCI ID is refused;
 the PCI ID counts only when the driver reports no model name). On two RX 6900 XT (gfx1030, 80 CUs / 40 WGPs, 16 GB) with a layer
 split and a Zen 3 host (AVX2): Qwen4-35B-A3B UD-IQ4_XS prompt read +50% at 32K to +104% at 4K over the default path, decode +1 to +6%
 ([details](bench-results/2026-12-16-rdna23-rx-6900-xt/README.md)). Any other card, NVIDIA included, prints one refusal line and runs
@@ -699,8 +700,8 @@ instead of 8).
 ### RX 6800 XT (gfx1030)
 
 The RX 6800 XT (Navi 21: 72 CUs, which HIP counts as 36 on Windows, and 16 GB) takes the RX 6700 XT's path: the guard gives it the
-same card value, so the engine's lines still name an RX 6700 XT. Its PCI ID (0x73BF) is also the RX 6800 and the RX 6900 XT, which
-are not measured and stay refused. Only the shared guard (`rdna23_opt.hpp`, the `strata` binary) takes it; the guard of
+same card value, so the engine's lines still name an RX 6700 XT. Its PCI ID (0x73BF) is also the RX 6800 and the RX 6900 XT;
+the name and the unit counts tell them apart. Only the shared guard (`rdna23_opt.hpp`, the `strata` binary) takes it; the guard of
 `strata-q4-lite` (`q4_rdna23.cu`) was not measured on it and is unchanged.
 
 Measured on one RX 6800 XT, Windows 11, a Ryzen 7 5700X (AVX2: the AVX-512 parts stay off), PCIe 4.0 x16, 32 GB DDR4; engine
@@ -722,6 +723,23 @@ the CPU share), which is where the prompt gain and the decode cost would come fr
 `STRATA_RDNA23_NO_MTP_SUB=1` with it (2 starts) did not change this picture. Greedy answers already differ between two starts of
 the unchanged engine (from the 25th character on), so they cannot show whether the path changes the answers; they read the same.
 No start failed and no refusal line was printed.
+
+### RX 6800 (gfx1030)
+
+The RX 6800 (Navi 21: 60 CUs, which HIP counts as 30 on Linux, and 16 GB) takes the same path, and the engine's lines name an RX 6700 XT
+here too. Measured on one card, Linux, ROCm 10.2, a Ryzen 9 5950X (AVX2: the AVX-512 parts stay off), PCIe 4.0 x16, 128 GB DDR4-3200;
+Qwen4-35B-A3B UD-IQ4_XS, `--max-context 65536 --kv int8 --kv-resident 32768 --spec 2 --expert-cache auto --prefill 4096`, no draft
+model. Four rounds in alternating order, a fresh start for every run, 400 greedy tokens after each prompt, median tok/s:
+
+| Run config `env` | Prompt 1.1K / 8.5K / 31.6K tokens | Decode after each |
+| --- | --- | --- |
+| none | 604 / 1,064 / 1,120 | 71.1 / 71.6 / 71.6 |
+| `STRATA_RDNA23=1` | 1,318 / 1,780 / 1,857 | 76.9 / 77.7 / 73.7 |
+| `STRATA_RDNA23=1 STRATA_RDNA23_NO_PF_SHARE=1 STRATA_VERIFY_ASYNC_LAUNCH=0` | 1,241 / 1,806 / 1,811 | 79.6 / 82.0 / 78.0 |
+
+With the CPU prompt share on, two starts gave different greedy text on 8 of 8 long prompts. `STRATA_RDNA23_NO_PF_SHARE=1` made two starts
+give the same text on 8 of 8. The path still answers in other words than the default path. All three rows answered 60 of 60 retrieval
+questions (8K and 16K tokens) correctly.
 
 ## RX 7900 XTX: the opt-in `STRATA_XTX_Q4` path
 

@@ -118,9 +118,9 @@ bool native_expert_grouped_atomic_r97(const NativeExpertLayout& L, const unsigne
 /// 64 weight rows x 32..64 entries per block, each weight sub-block decoded once per tile into int8 in shared memory, `dp4a`
 /// products, SwiGLU and the q8_1 quantization of H in the gate/up epilogue (gate/up never go to memory).  For cards with no
 /// matrix cores the fused prompt kernels can use.  `scratch` as for native_expert_grouped (native_expert_scratch_bytes).
-/// Covered: gate/up IQ2_XXS / IQ2_XS / IQ3_XXS / IQ3_S / IQ2_S with a down of IQ4_NL / Q2_0 (`native_expert_i8_supported`);
-/// no NVFP4 tail, no APR Hadamard, no 4-bit slots.  STRATA_EXPERT_I8=1 makes `native_expert_grouped` itself take it for a call of
-/// 256 entries or more (the prompt chunk of a Qwen3.6 engine without MMQ); STRATA_I8_TM = 2 | 3 | 4 forces the tile.
+/// Both formats must have a tile decoder. No NVFP4 tail, APR Hadamard or 4-bit slots.
+/// STRATA_EXPERT_I8_KQUANTS=1 adds Q3_K and =2 adds both Q3_K and Q2_K in either role in q4_lite at 2048 x 512 (tiles 2-4 only).
+/// Q4_K down still requires its own permission. The prompt switch and group floor are checked separately.
 bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept;
 /// OWN-I8, the prompt path's question (once per layer, src/prefill/prefill.cpp): do the expert groups of this layer take `native_expert_i8`
 /// on this device, for groups of about `group_entries` entries (rows of one launch)?  STRATA_EXPERT_I8=1 asks for it on any card, =0 never; unset:

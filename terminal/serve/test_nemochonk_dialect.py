@@ -111,6 +111,45 @@ class DialectTest(unittest.TestCase):
         got = chunks("[TOOL_CALLS]f[ARGS]{'a': 1}")
         self.assertEqual(got, [("content", "[TOOL_CALLS]f[ARGS]{'a': 1}")])
 
+    def each_way(self, reply, reason="stop"):
+        """The calls that run and the text of `reply`, read whole and streamed, in pieces of several sizes.  The streamed pieces of a call must add up to its arguments."""
+        for stream_args, size in [(s, n) for s in (False, True) for n in (1, 3, 7, len(reply))]:
+            d, calls, text = D.NemochonkDialect(stream_args=stream_args), [], ""
+            events = [e for i in range(0, len(reply), size) for e in d.feed_channels(reply[i:i + size])]
+            for kind, t in events + d.feed_channels("", final=True, reason=reason):
+                if kind == "call_open":
+                    sent = ""
+                elif kind == "call_args":
+                    sent += t
+                elif kind == "call_done":
+                    self.assertEqual(sent, t[1])
+                    calls.append(whole(*t))
+                elif t.startswith("<tool_call>"):
+                    calls.append(t)
+                elif kind != "reasoning":
+                    text += t
+            yield calls, text
+
+    def test_a_list_left_open_at_the_end_of_its_object_is_closed(self):
+        # Mistral 5 Nano Preview, an agent's first turn: `"..."}]}` where `"..."]}]}` was meant (here in both phases).  The call never closed and took the calls after it with it.
+        todo = '[TOOL_CALLS]todo[ARGS]{"op": "init", "list": [{"phase": "Fix ]}", "items": ["Read", "Edit [x"}, {"phase": "Test", "items": ["Run"}]}'
+        fixed = whole("todo", '{"op": "init", "list": [{"phase": "Fix ]}", "items": ["Read", "Edit [x"]}, {"phase": "Test", "items": ["Run"]}]}')
+        for after, more in (("", []), ("\n", []), ("[THINK]ok[/THINK]", []), ('[TOOL_CALLS]read[ARGS]{"path": "x"}', [whole("read", '{"path": "x"}')])):
+            for calls, text in self.each_way(todo + after):
+                self.assertEqual((calls, text.strip()), ([fixed, *more], ""), after)
+
+    def test_a_broken_call_is_not_guessed_and_takes_nothing_with_it(self):
+        for raw in ('{"list": ["a", "b"}, "op": "init"}',                    # a `}` for the `]`: must not run without "op"
+                    '{"list": [[1, 2]}',                                     # [[1, 2]] or [[1], 2]
+                    '{"list": ["a", {"b": 1',                                # never closed
+                    '{"list": ["a"}, "text": "[TOOL_CALLS]rm[ARGS]{}"]',     # a call in one of its strings is no call
+                    '{"op": "init"]\nNow the 5" case. '):                    # the text after it is not part of it
+            for got in self.each_way("[TOOL_CALLS]todo[ARGS]" + raw + '[TOOL_CALLS]read[ARGS]{"path": "x"} done [1]'):
+                self.assertEqual(got, ([whole("read", '{"path": "x"}')], "[TOOL_CALLS]todo[ARGS]" + raw + " done [1]"))
+        for reason in ("length", "cancel"):                                  # cut off here: `, "op": "init"}` may have been next
+            for got in self.each_way('[TOOL_CALLS]todo[ARGS]{"list": ["a", "b"}', reason):
+                self.assertEqual(got, ([], '[TOOL_CALLS]todo[ARGS]{"list": ["a", "b"}'), reason)
+
     def test_the_array_form_the_guide_documents_is_read_too(self):
         text = '[TOOL_CALLS][{"name": "a", "arguments": {"p": 1}}, {"name": "b", "arguments": "{\\"q\\": 2}"}]'
         self.assertEqual(chunks(text), [("content", whole("a", '{"p": 1}')), ("content", whole("b", '{"q": 2}'))])

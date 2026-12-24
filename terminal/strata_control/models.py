@@ -521,7 +521,7 @@ def _strata_build_for(family: str, total_bytes: int, name: str) -> str:
         return "SQ-96"                                   # the one build
     if family == "nemochonk":
         from strata_control import nemochonk_family
-        return nemochonk_family.build_of_file(name) or min(nemochonk_family.BUILDS, key=lambda b: abs(nemochonk_family.FILES[nemochonk_family.MODEL_FILES[b]][0] - total_bytes))
+        return nemochonk_family.build_of_file(name) or min(nemochonk_family.OFFICIAL_BUILDS, key=lambda b: abs(nemochonk_family.FILES[nemochonk_family.MODEL_FILES[b]][0] - total_bytes))
     if family == "qwen4-35b-a3b":
         from strata_control import qwen4_family, qwen4_fit
         return qwen4_family.build_of_file(name) or min(qwen4_fit.BUILD_BYTES, key=lambda b: abs(qwen4_fit.BUILD_BYTES[b] - total_bytes))
@@ -1803,10 +1803,14 @@ def plan_import(raw_path: str) -> dict:
             label = "Qwen3.8-27B" if (candidate or {}).get("geometry") != "q38-9b" else "Qwen3.5/3.8 dense 9B"
             messages.append(f"Plausible {label} native model. Native tensor admission and answer quality remain unverified. Original weights stay in place; MTP is off.")
     if metadata is not None and metadata["architecture"] == "nemochonk":
-        # #10327: the shipped ncx engine reads Strata's .strata packs only, never community .gguf files.
-        candidate = None
-        issues.append("nemochonk_gguf_unsupported")
-        messages.append(nemochonk_family.GGUF_UNSUPPORTED_WORDS)
+        if shards and nemochonk_family.is_gsqrco_path(shards[0]):
+            gsq_b = nemochonk_family.build_of_file(shards[0]) or nemochonk_family.GSQRCO_SMARTEST_BUILD
+            candidate = {"family": "nemochonk", "model": gsq_b, "basis": "nemochonk_gguf"}
+        else:
+            # #10327: community/Unsloth .gguf files use unsupported quant types; official ISTA-DASLab GSQ-RCO GGUFs and .strata packs are supported.
+            candidate = None
+            issues.append("nemochonk_gguf_unsupported")
+            messages.append(nemochonk_family.gguf_unsupported_words(shards[0] if shards else None))
     if metadata is not None and metadata["architecture"] == "hy_v4_flash":
         candidate = None
         if observed_experts and observed_experts <= {"Q4_K", "Q6_K", "Q8_0", "BF16"} and "Q4_K" in observed_experts:

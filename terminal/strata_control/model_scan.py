@@ -35,7 +35,7 @@ MAX_FILES = 5000
 SHARD = re.compile(r"^(?P<base>.+)-(?P<no>\d{5})-of-(?P<count>\d{5})\.gguf$", re.I)
 KNOWN_ARCHS = {
     "qwen4exp", "qwen35moe", "hy_v4_flash", "inkling2", "inkling2_loop",
-    "qwen3vl_moe", "qwen3moe", "bailing_moe_v3", "muse-glimmer", "nemochonk",
+    "qwen3vl_moe", "qwen3moe", "bailing_moe_v3", "muse-glimmer", "nemochonk", "glm-loop",
     "llama", "qwen2", "qwen3", "qwen2moe", "qwen3next", "gemma", "gemma2", "gemma3",
     "phi2", "phi3", "phimoe", "mistral", "mistral3", "mixtral", "internlm2",
     "starcoder2", "command-r", "cohere2", "granite", "granitehybrid", "olmo2",
@@ -283,9 +283,12 @@ def build_sets(setup=None) -> list[dict]:
                     size = mod.size_of(n)
                     low = n.lower()
                     role = "vision" if ("vision" in low or "mmproj" in low) else "mtp" if (re.search(r"[-_.]d?mtp5?[-_.]", low) or low.startswith("dflash-")) else "model"
-                    sha = (mod.pin_of(n) or (None, None))[1] if modname == "glimmer_family" else mod.sha256_of(n)
+                    sha = (mod.pin_of(n)[1] if mod.pin_of(n) else None) if hasattr(mod, "pin_of") else mod.sha256_of(n)
+                    src_label = (f"Hugging Face {mod.build_repo(b)[0]}" if role == "model" else f"Hugging Face {mod.gsq_repo()}") if modname == "glimmer_family" else (
+                        f"Hugging Face {mod.CHIPS_REPO}" if (modname == "nemochonk_family" and role == "model" and mod.is_chips_build(b)) else "Strata files"
+                    )
                     slots.append({"role": role, "optional": role != "model",
-                                  "pins": [_pin(n, size, sha, fam, b, role, role != "model", "Strata files")]})
+                                  "pins": [_pin(n, size, sha, fam, b, role, role != "model", src_label)]})
                 if slots:
                     prepared = []
                     if modname == "nemochonk_family":         # the tokenizer folder (tekken.json for the engine, tokenizer.json + chat_template.jinja for serve): beside the pack, else setup fetches it (pinned)

@@ -54,7 +54,7 @@ test('actual Host connection and model/settings navigation in the production bun
     await page.keyboard.press('Escape');
     await settings.waitFor({ state: 'hidden' });
 
-    const modelChip = page.getByRole('button', { name: /Qwen3\.8-Flash-Next.+GPU 1/ });
+    const modelChip = page.getByRole('button', { name: /Qwen3\.8-Flash-Next.+GPU 0/ });
     await modelChip.click();
     await page.locator('button.enginechip[aria-current=page]').waitFor();
     await page.getByRole('button', { name: 'New chat', exact: true }).click();

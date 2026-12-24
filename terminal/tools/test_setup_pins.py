@@ -358,6 +358,16 @@ class Engine(unittest.TestCase):
         self.assertEqual(eng, self.root / "engine")
         self.assertEqual((self.root / "engine" / setup.EXE).read_bytes(), b"old")
 
+    def test_an_installed_engine_needs_no_acquisition(self):
+        """get_prebuilt returns an installed engine without acquiring: the update's refresh child (STRATA_NO_ACQUIRE=1) keeps it."""
+        from strata_control import acquisition
+        (self.root / "engine" / "BUILD.json").write_text(json.dumps(
+            {"version": ".".join(map(str, setup.MIN_ENGINE)), "archs": [89]}))
+        (self.root / "engine" / setup.EXE).write_bytes(b"old")
+        with mock.patch.dict(setup.os.environ, {acquisition.ENV: "1"}):
+            eng, _ = quiet(setup.get_prebuilt, setup.PREBUILT_URL, {"arch": 89}, "gpu")
+        self.assertEqual(eng, self.root / "engine")
+
 
 class Requirements(unittest.TestCase):
     def test_every_package_is_pinned(self):

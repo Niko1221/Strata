@@ -79,6 +79,25 @@ int main() {
         }
     }
 
+    // 4. carve()'s partial layout (its buffers are only partly in the borrowed region) after a smaller tracked one:
+    //    configure(0, ...) keeps every slot touched, also after the reset_dirty() lend() does after each relayout.
+    {
+        PpPoolTracker tr;
+        constexpr uint64_t MB = 1024ull * 1024ull;
+        tr.configure(80 * MB, 0, 4 * MB, 68 * MB, 70 * MB, 4 * MB, 2 * MB, 32);
+        tr.configure(0, 0, 0, 0, 0, 0, 0, 0);
+        for (int prompt = 0; prompt < 2; ++prompt) {   // the second prompt reuses the layout
+            tr.reset_dirty();
+            CHECK(tr.slot_touched(0, 2 * MB));
+            CHECK(tr.slot_touched(200 * MB, 202 * MB));   // past the old layout
+        }
+        // The next tracked layout skips untouched slots again.
+        tr.configure(80 * MB, 0, 4 * MB, 68 * MB, 70 * MB, 4 * MB, 2 * MB, 32);
+        tr.note_workspace_active();
+        CHECK(tr.slot_touched(0, 2 * MB));
+        CHECK(!tr.slot_touched(4 * MB, 6 * MB));
+    }
+
     std::printf("pp_pool_tracker_test: PASS\n");
     return 0;
 }

@@ -43,7 +43,7 @@ export function sidebarModel(base: SidebarModel, remote: boolean, muse: MuseMode
   }
   if (!muse) return base;
   const status = { loading: 'Loading', ready: 'Ready', generating: 'Generating', stopping: 'Stopping', error: 'Error' }[muse.phase];
-  const cards = muse.cards.map(card => 'GPU ' + (card.index + 1)).join(' → ');
+  const cards = muse.cards.map(card => 'GPU ' + card.index).join(' → ');
   const detail = [muse.phaseLabel, cards].filter(Boolean).join(' · ');
   return {
     modelName: muse.deepseek ? muse.label : 'Muse-Glimmer · ' + muse.label,

@@ -32,7 +32,7 @@ export function RunPreview({ experience, memory, hardware, imageEnabled = false 
       <div className="run-card__head"><span><Icon name="computer" size={18}/><h2>{tr("This computer")}</h2></span></div>
       {tr(hardware.processors?.length ? hardware.processors.map((cpu, i) => <div key={cpu.id}><Icon name="cpu" size={17}/><span>{tr(cpu.model)}<small>{tr(hardware.processors!.length > 1 ? `CPU ${i + 1} · ` : '')}{tr(cpu.cores)}{tr(" cores \u00B7 ")}{tr(cpu.threads)}{tr(" threads")}</small></span></div>) : <div><Icon name="cpu" size={17}/><span>{tr(hardware.cpu.model)}<small>{tr(hardware.cpu.cores)}{tr(" cores \u00B7 ")}{tr(hardware.cpu.threads)}{tr(" threads")}</small></span></div>)}
       <div><Icon name="memory" size={17}/><span>{tr(hardware.memory.totalGb.toFixed(0))}{tr(" GB ")}{tr(hardware.accelerator.unified ? 'unified memory' : 'RAM')}</span></div>
-      {tr(hardware.gpus.map((gpu, i) => <div key={gpu.id ?? i}><Icon name="gpu" size={17}/><span>{tr(gpu.name)}<small>{tr(hardware.gpus.length > 1 ? `GPU ${i + 1} · ` : '')}{tr(gpu.unified ? 'Shared unified memory' : `${gpu.vramGb.toFixed(0)} GB VRAM`)} · {tr(gpu.backend.toUpperCase())}</small></span></div>))}
+      {tr(hardware.gpus.map((gpu, i) => <div key={gpu.id ?? i}><Icon name="gpu" size={17}/><span>{tr(gpu.name)}<small>{tr(hardware.gpus.length > 1 ? `GPU ${gpu.index} · ` : '')}{tr(gpu.unified ? 'Shared unified memory' : `${gpu.vramGb.toFixed(0)} GB VRAM`)} · {tr(gpu.backend.toUpperCase())}</small></span></div>))}
     </section> : null)}
   </aside>;
 }

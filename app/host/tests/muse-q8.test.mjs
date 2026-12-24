@@ -136,7 +136,7 @@ test('Q8 uses the existing sidebar chip for a resident and a benchmark, preservi
     const current = {label:Q8_LABEL,phase,phaseLabel:'稼働中',cards};
     const local = sidebarModel(base,false,current);
     assert.match(local.modelName,/MoE-4.*Q8_0.*isichan-ai/);
-    assert.equal(local.modelQuant,'稼働中 · GPU 2 → GPU 1');
+    assert.equal(local.modelQuant,'稼働中 · GPU 1 → GPU 0');
     assert.equal(sidebarModel(base,true,current).modelName, 'remote');
   }
 });

@@ -52,12 +52,12 @@ export function isBigUma(c: RoleCard): boolean {
 }
 
 export function shortName(c: RoleCard): string {
-  let n = String(c.name || `GPU ${c.index + 1}`);
+  let n = String(c.name || `GPU ${c.index}`);
   for (const junk of ['NVIDIA GeForce ', 'NVIDIA ', 'GeForce ', 'AMD Radeon ', 'AMD ', 'Intel(R) ', 'Intel ']) if (n.startsWith(junk)) { n = n.slice(junk.length); break; }
   return n.trim();
 }
-/** The number the screens show: GPU 1 is card 0. */
-export const gpuLabel = (c: RoleCard) => `GPU ${c.index + 1}`;
+/** Match the engine, --gpu and nvidia-smi. */
+export const gpuLabel = (c: RoleCard) => `GPU ${c.index}`;
 
 /** The cards shown as rows: every card the engine's make can name, in card order. */
 export function rows<T extends RoleCard>(cards: T[] | null | undefined, vendor?: string | null): T[] {
@@ -309,12 +309,12 @@ export function sentence(cards: RoleCard[] | null | undefined, vendor?: string |
   return s;
 }
 
-/** `Main: GPU 2 RTX 4070 Ti. Helper: GPU 1 RTX 3060.` */
+/** `Main: GPU 1 RTX 4070 Ti. Helper: GPU 0 RTX 3060.` */
 export function describe(roles: Roles, cards: RoleCard[]): string {
   const cs = new Map(cards.map(c => [c.index, c]));
   const parts: string[] = [];
   for (const [role, word] of [['main', 'Main'], ['helper', 'Helper'], ['off', 'Off']] as const) {
-    const names = byNumber(roles).filter(i => roles[i] === role).map(i => (cs.has(i) ? `GPU ${i + 1} ${shortName(cs.get(i)!)}` : `GPU ${i + 1}`));
+    const names = byNumber(roles).filter(i => roles[i] === role).map(i => (cs.has(i) ? `GPU ${i} ${shortName(cs.get(i)!)}` : `GPU ${i}`));
     if (names.length) parts.push(`${word}: ${names.join(', ')}.`);
   }
   return parts.join(' ');

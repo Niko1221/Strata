@@ -289,21 +289,21 @@ class CatalogRows(unittest.TestCase):
         table = S_.model_table(hw)
         fam = next(f for f in table if f["family"] == "nemochonk")
         sizes = {s["model"]: s for s in fam["sizes"]}
-        self.assertEqual(set(sizes), {"Ultra", "Compact"})
+        self.assertEqual(set(sizes), set(F.offered_builds()))
         self.assertEqual(sizes["Compact"]["nemochonk"]["tier"], "C")                    # an 8 GB card with 32 GB of RAM: part of the experts is read from the SSD
-        self.assertTrue(sizes["Compact"]["nemochonk"]["recommended"])
+        self.assertTrue(sizes["GSQ-RCO-IQ2_XXS"]["nemochonk"]["recommended"])          # recommended GGUF on tight 8 GB + 32 GB RAM
         self.assertEqual(sizes["Compact"]["on_this_pc"], "may run slower")
         self.assertGreater(sizes["Ultra"]["download_gb"], sizes["Compact"]["download_gb"])
         big = S_.model_table({"ram_gb": 128.0, "gpus": [{"vendor": "nvidia", "name": "RTX PRO 6000", "vram_gb": 96.0, "usable": True, "arch": "120"}], "mac": False})
         sizes2 = {s["model"]: s for f in big if f["family"] == "nemochonk" for s in f["sizes"]}
         self.assertEqual(sizes2["Ultra"]["on_this_pc"], "fits")
         self.assertEqual(sizes2["Ultra"]["nemochonk"]["tier"], "A")
-        self.assertTrue(sizes2["Ultra"]["nemochonk"]["recommended"])
-        # Live ram_available_gb in hw drives Ultra vs Compact recommendation in strata_mcp.model_table
+        self.assertTrue(sizes2["GSQ-RCO-IQ3_S"]["nemochonk"]["recommended"])            # smartest recommended GGUF on 96 GB card
+        # Live ram_available_gb in hw drives recommendation in strata_mcp.model_table (GSQ-RCO-IQ3_S fits 24 GB + 32 GB live RAM; tight 16 GB live RAM drops to smaller GSQ-RCO)
         tight = S_.model_table({"ram_gb": 48.0, "ram_available_gb": 32.0,
                                 "gpus": [{"vendor": "nvidia", "name": "RTX 3090", "vram_gb": 24.0, "usable": True, "arch": "86"}], "mac": False})
         sizes3 = {s["model"]: s for f in tight if f["family"] == "nemochonk" for s in f["sizes"]}
-        self.assertTrue(sizes3["Compact"]["nemochonk"]["recommended"])
+        self.assertTrue(sizes3["GSQ-RCO-IQ3_S"]["nemochonk"]["recommended"])
         self.assertFalse(sizes3["Ultra"]["nemochonk"]["recommended"])
 
 

@@ -36,6 +36,13 @@ constexpr int kProbes = 3;       // a lookup window size is tried this often bef
 // A size not measured for this many rounds is tried again when a confident lookup could use it: its cost was set in
 // one stretch (a prompt's cache refill, say) and, priced high, it would never be measured again (#1252)
 constexpr double kStaleRounds = 300.0;
+// A lookup size is tried again sooner than that.  Its first rounds are its dearest (the size's graph is captured, the experts of a
+// conversation's first tokens are not in the cache yet), three of them settle its price, and kStaleRounds rounds are half of a
+// 2,000-token file rewrite.  So the first retry comes after kRetryMin rounds and the interval doubles, up to kStaleRounds, each
+// time the round confirms the price: a size that really is dear costs a handful of rounds.
+constexpr double kRetryMin = 16.0;
+constexpr double kSettled = 16.0;      // a price from this many rounds is settled: kStaleRounds again, averaged in, as every price was
+constexpr double kRetryOk = 0.85;      // a retry below this share of the price says the price was wrong: look again soon
 
 // STRATA_SPEC_FIXED=1 and STRATA_SPEC_FIXED_TABLE="T1,T2,.." (round ms of windows of 1, 2, .. rows): an expert's fixed table for every
 // context bucket, read once per process (the measured table of --draft-costs is the normal source).
@@ -580,6 +587,27 @@ std::string DraftPolicy::cost_table_text() const {
 
 bool DraftPolicy::stale(int t) const { return !fixed_ && cost_n_[bk_][t] > 0 && rounds_ - last_[bk_][t] > kStaleRounds; }
 
+// Only a price that a few first rounds made.  Not a settled one, not a size the MTP's own windows measure (their price also decides
+// for those windows), and not one whose rounds have no time of their own (gated, batch: they cannot correct a price).
+bool DraftPolicy::unsettled(int t) const {
+    return lookup_retry_ && cost_n_[bk_][t] < kSettled && !(mtp_n_[t] > 0.0) && !(tried_[bk_][t] > 0.0);
+}
+
+double DraftPolicy::retry_rounds(int t) const {
+    if (!unsettled(t)) return kStaleRounds;
+    return retry_[bk_][t] > 0.0 ? retry_[bk_][t] : kRetryMin;
+}
+
+bool DraftPolicy::lookup_stale(int t) const { return !fixed_ && cost_n_[bk_][t] > 0 && rounds_ - last_[bk_][t] > retry_rounds(t); }
+
+bool DraftPolicy::reprice(int t, double ms) {
+    const double was = cost_[bk_][t];
+    retry_[bk_][t] = ms < kRetryOk * was ? kRetryMin : std::min(2.0 * retry_rounds(t), kStaleRounds);
+    if (ms >= was) return false;       // not cheaper: averaged in as any round
+    cost_[bk_][t] = ms;                // a stall or a cold cache can only lengthen a round, so the shorter time is the better price
+    return true;
+}
+
 double DraftPolicy::mtp_tokens(int t) const {
     if (mtp_n_[t] > 0) return mtp_tok_[t];
     return 1.0 + 0.7 * (t - 1);       // before any MTP window of this size: a typical acceptance
@@ -611,7 +639,7 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pa
     }
     const int t_full = fit(std::min(lookup_k, max_t_ - 1) + 1);
     const bool need_probe = !fixed_ && t_full > 1 &&
-                            (cost_n_[bk_][t_full] - delayed_n_[bk_][t_full] + tried_[bk_][t_full] < kProbes || stale(t_full));
+                            (cost_n_[bk_][t_full] - delayed_n_[bk_][t_full] + tried_[bk_][t_full] < kProbes || lookup_stale(t_full));
     if (best_t > 0 && best > base * (1.0 + margin_)) {
         p.lookup = true;
         p.t = best_t;
@@ -691,7 +719,8 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
     if (round_ms > 0 && !fixed_) {
         round_ms = clamp_sample(t, round_ms);
         const double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples
-        cost_[bk_][t] = cost_n_[bk_][t] > 0 ? (1.0 - alpha) * cost_[bk_][t] + alpha * round_ms : round_ms;
+        if (!(lookup && unsettled(t) && lookup_stale(t) && reprice(t, round_ms)))
+            cost_[bk_][t] = cost_n_[bk_][t] > 0 ? (1.0 - alpha) * cost_[bk_][t] + alpha * round_ms : round_ms;
         cost_n_[bk_][t] += 1.0;
         last_[bk_][t] = rounds_;
     }

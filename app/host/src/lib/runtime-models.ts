@@ -2,7 +2,10 @@ import type { Hardware, MonitorState, RuntimeModel, RuntimeModels, ServeRequest 
 import { gpuId } from './monitor-hardware';
 export function deviceLabel(ids:string[],hardware:Hardware|null){
   if(!ids.length)return 'CPU only';
-  return ids.map(id=>{const index=hardware?.gpus.findIndex(g=>gpuId(g)===id)??-1;return index>=0?`GPU ${index+1}`:'GPU unavailable';}).join(' + ');
+  return ids.map(id => {
+    const gpu = hardware?.gpus.find(g => gpuId(g) === id);
+    return gpu ? `GPU ${gpu.index}` : 'GPU unavailable';
+  }).join(' + ');
 }
 export function scopedMonitor(live:MonitorState|null,runtime:RuntimeModels|null,id:string,requests:ServeRequest[]):MonitorState|null{
   if(!live || !runtime)return live;

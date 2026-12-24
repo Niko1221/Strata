@@ -221,5 +221,6 @@
   "hakua_backend_TURBO2": "TURBO2",
   "hakua_backend_TURBO3": "TURBO3",
   "hakua_backend_TURBO4": "TURBO4",
-  "fx86": "总结较早的消息，让聊天更快并腾出空间"
+  "fx86": "总结较早的消息，让聊天更快并腾出空间",
+  "fx87": "仅聊天模式不会总结较早的消息。请开始新聊天或切换到助手模式。"
 }

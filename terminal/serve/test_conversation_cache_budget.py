@@ -43,6 +43,8 @@ class EngineArgsBudget(unittest.TestCase):
         self.assertGreater(int(flag_value(out)), 8192)
 
     def test_the_other_arguments_are_what_they_were(self):
+        # On Metal the default --draft-costs path depends on every argument, including the cache budget.
+        self.cfg["draft_costs"] = False
         with_flag = self.args()
         with mock.patch.dict("os.environ", {"STRATA_NO_AUTO_CONVERSATION_CACHE": "1"}):
             plain = self.args()

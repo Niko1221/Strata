@@ -221,5 +221,6 @@
   "hakua_backend_TURBO2": "TURBO2",
   "hakua_backend_TURBO3": "TURBO3",
   "hakua_backend_TURBO4": "TURBO4",
-  "fx86": "Fassen Sie die älteren Nachrichten zusammen, damit der Chat schneller wird und wieder Platz hat"
+  "fx86": "Fassen Sie die älteren Nachrichten zusammen, damit der Chat schneller wird und wieder Platz hat",
+  "fx87": "Im Modus „Nur Chat“ werden ältere Nachrichten nicht zusammengefasst. Starten Sie einen neuen Chat oder wechseln Sie in einen Assistentenmodus."
 }

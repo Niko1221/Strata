@@ -320,9 +320,11 @@ def embd_ram_gib(build: str | None = None) -> float:
 
 
 def experts_gib(build: str) -> float:
-    """The routed experts of a build (the pack less the trunk and Section 2, or the verified GSQ-RCO MoE size): 28 layers x 512 experts."""
+    """The routed experts of a build (exact Section 4 byte total for .strata packs, verified GSQ-RCO MoE size, or file size less trunk and Section 2): 28 layers x 512 experts."""
     if build in F.GSQRCO_LAYOUT:
         return float(F.GSQRCO_LAYOUT[build]["experts_gib"])
+    if build in F.EXPERT_BYTES:
+        return F.EXPERT_BYTES[build] / GIB
     return max(0.0, F.ALL_FILES[F.build_file(build)][0] / GIB - TRUNK_GIB - SECTION2_GIB)
 
 
@@ -390,8 +392,8 @@ def dmtp5_wanted(choice, vram_gib: float | None = None, unified: bool = False, b
 
 def vision_device(choice=None, vram_gib: float | None = None, unified: bool = False, env=None, *, build: str | None = None) -> str:
     """"cpu" or "gpu": where the picture encoder (the Vision shard) runs.  The person's word wins (`--vision gpu|cpu`, `--vision-mode gpu|cpu`, then STRATA_NEMOCHONK_VISION_DEVICE);
-    with none: unified-memory PCs (Strix Halo, DGX Spark, Mac) default to gpu; GSQ-RCO builds (compact ~2.5 GiB trunk) default to cpu on <20-22 GB discrete cards and gpu on >=24 GB;
-    .strata packs keep VISION_GPU_MIN_GIB (40 GiB) to maximize hot experts on 24/32 GB cards."""
+    with none: unified-memory PCs (Strix Halo, DGX Spark, Mac) and >=40 GiB workstation cards default to gpu;
+    all <=32 GiB discrete cards (both GSQ-RCO GGUFs and .strata packs) default to cpu (0 VRAM) to prevent GPU vision activation OOMs in pool mode and maximize hot experts."""
     import os
     word = str(choice or "").strip().lower()
     if word not in ("cpu", "gpu"):
@@ -582,7 +584,8 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
             "tier": chosen, "tier_mode": MODE_OF[chosen], "tier_flag": tier, "ctx": want_ctx, "kv": kv, "slots": slots, "elastic": elastic,
             "dmtp5": use_dmtp5, "dmtp5_refused": refused, "vram_hold_gib": round(hold, 2), "vision": bool(vision), "vision_device": vdev if vision else None, "vision_ram_gib": round(vision_ram, 2),
             "vision_words": (F.METAL_NO_PICTURES_WORDS if backend == "metal" else vision_words(vdev, bool(vision))), "backend": backend, "vram_use_gib": round(vram_use, 2), "ram_use_gib": round(ram_use, 2), "ssd_gib": round(ssd, 2), "experts_gib": round(experts, 2),
-            "profile": profile, "ram_reserve_gib": round(keep, 2), "ram_free_gib": round(free_ram, 2), "ram_budget_gib": round(max(0.0, min(experts, free_ram - keep - vision_ram - embd_ram)), 2) if not unified else 0.0,
+            "profile": profile, "ram_reserve_gib": round(keep, 2), "ram_free_gib": round(free_ram, 2),
+            "ram_budget_gib": F.pinned_ram_gib(experts, ram, ram_available_gib, profile=profile, user_reserve_gib=ram_reserve_gib, extra_gib=vision_ram + embd_ram) if not unified else 0.0,
             "experts_vram_gib": round(exp_vram, 2), "experts_ram_gib": round(exp_ram, 2), "resident_pct": round(resident_pct, 1), "fits": fits, "need_more_gib": round(need_more, 2),
             "words": words, "warnings": warnings, "unified": bool(unified), "cards": used_cards, "source": "table"}
 
@@ -606,17 +609,17 @@ def describe(tier: str, vram_use: float, ram_use: float, ssd: float, exp_vram: f
 
 
 def recommend_gsqrco(cards, ram_gib: float, *, unified: bool = False, mac: bool = False, **kw) -> str:
-    """The highest-precision GSQ-RCO GGUF build (`GSQ-3.25` -> `GSQ-3.0` -> `GSQ-2.75`) that fits without SSD spill and with RAM margin; falls back to `GSQ-2.75`."""
+    """The highest-precision GSQ-RCO GGUF build (`GSQ-RCO-IQ3_S` smartest -> `GSQ-RCO-IQ2_XXS` smallest) that fits without SSD spill and with RAM margin; falls back to `GSQ-RCO-IQ2_XXS`."""
     if mac:
         kw.setdefault("backend", "metal")
-    for candidate in ("GSQ-3.25", "GSQ-3.0", "GSQ-2.75"):
+    for candidate in F.GSQRCO_BUILDS:
         p = plan(candidate, cards, ram_gib, unified=unified, mac=mac, **kw)
         if not p["fits"] or p["ssd_gib"] > RECOMMEND_SSD_GIB:
             continue
         if p["ram_use_gib"] > 0.0 and (p["ram_free_gib"] - p["ram_use_gib"]) < RECOMMEND_RAM_MARGIN_GIB:
             continue
         return candidate
-    return "GSQ-2.75"
+    return F.GSQRCO_SMALLEST_BUILD
 
 
 def recommend(cards, ram_gib: float, *, unified: bool = False, mac: bool = False, include_gsqrco: bool = False, **kw) -> str:

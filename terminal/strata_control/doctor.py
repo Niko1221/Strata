@@ -160,7 +160,7 @@ def nvidia_cards() -> tuple[list[dict] | None, str | None]:
         return None, "nvidia-smi returned an unrecognized card list"
     if not cards or len({card["index"] for card in cards}) != len(cards):
         return None, "nvidia-smi returned no cards or duplicate device indices"
-    return cards, None
+    return sorted(cards, key=lambda card: card["index"]), None
 
 
 def _live_probe(cfg: dict, backend: str) -> tuple[dict, list[dict]]:

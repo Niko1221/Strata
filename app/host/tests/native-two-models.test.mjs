@@ -57,7 +57,7 @@ test('a loaded model is named from the catalog (family and version), the file id
 test('card names use the GPU numbering of the other screens, and the fit figures subtract the models that stay loaded', async () => {
   const models = await readFile(new URL('../src/components/NativeModels.tsx', import.meta.url), 'utf8');
   const roles = await readFile(new URL('../src/lib/gpu-roles.ts', import.meta.url), 'utf8');
-  assert.ok(roles.includes('`GPU ${c.index + 1}`'));    // GPU 1 is card 0, as on every other screen
+  assert.ok(roles.includes('`GPU ${c.index}`'));
   assert.match(await readFile(new URL('../src/components/GpuRoles.tsx', import.meta.url), 'utf8'), /\{gpuLabel\(c\)\} · \{c\.name\}/);
   assert.match(models, /const keptModels = expert && multiple/);
   assert.match(models, /inUse=\{keptModels\.length \?/);
@@ -68,5 +68,5 @@ test('card names use the GPU numbering of the other screens, and the fit figures
   const text = 'fits: needs 44 GB of the 273 GB available.';
   const gone = Math.round(14 + 27);
   assert.equal(text.replace(/of the (\d+) GB available/, (_m, n) => `of the ${Math.max(0, Number(n) - gone)} GB available`), 'fits: needs 44 GB of the 232 GB available.');
-  assert.equal('RX 9070 (card 0) + RAM'.replace(/\(card (\d+)\)/g, (_m, n) => `(GPU ${Number(n) + 1})`), 'RX 9070 (GPU 1) + RAM');
+  assert.equal('RX 9070 (card 0) + RAM'.replace(/\(card (\d+)\)/g, (_m, n) => `(GPU ${Number(n)})`), 'RX 9070 (GPU 0) + RAM');
 });

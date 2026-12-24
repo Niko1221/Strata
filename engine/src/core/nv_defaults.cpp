@@ -149,7 +149,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             t.push_back({"STRATA_KQP_CUDA_FAST", "1"});
             t.push_back({"STRATA_HC_BF16TC", "1"});
             t.push_back({"STRATA_K256_CPASYNC", "1"});
-            t.push_back({"STRATA_PF_GEMM_W8A8", "1"});
+            // #10804: STRATA_PF_GEMM_W8A8=1 breaks 128K deep-context needle recall on sm_86 (4/5 vs 5/5); keep opt-in only.
             t.push_back({"STRATA_PA_I8_TR", "1"});
             t.push_back({"STRATA_DQ_FAST", "1"});
             t.push_back({"STRATA_Q8_V70", "1"});

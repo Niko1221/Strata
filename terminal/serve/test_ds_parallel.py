@@ -146,17 +146,17 @@ class Engine(unittest.TestCase):
         import contextlib, io
         with mock.patch.dict("os.environ", {"FAKE_CAP": "2"}), contextlib.redirect_stdout(io.StringIO()) as out:
             self.start(4)
-        self.assertEqual(self.engine.multi, 2)
+        self.assertEqual(self.engine.dsv41_multi, 2)
         self.assertEqual(self.engine.batch, 2)
         self.assertIn("parallel requests: 4 asked, the engine runs 2", out.getvalue())
 
     def test_ready_multi_makes_the_engine_parallel(self):
         self.start(3)
-        self.assertEqual(self.engine.multi, 3)
+        self.assertEqual(self.engine.dsv41_multi, 3)
         self.assertEqual(self.engine.batch, 3)
         self.engine.unload()
         self.start(1)
-        self.assertEqual(self.engine.multi, 0)
+        self.assertEqual(self.engine.dsv41_multi, 0)
         self.assertEqual(self.engine.batch, 0)
 
     def test_requests_at_once_each_their_own_tokens(self):
@@ -175,7 +175,7 @@ class Engine(unittest.TestCase):
             self.assertEqual(last["generated"], 7)         # (each its own DONE: thread-local figures)
             self.assertEqual(last["finish"], "stop")
         self.assertLess(took, 7 * 0.03 * 3 * 0.9 + 1.0)      # (together, not one after the other)
-        self.assertEqual(self.engine.rid_q, {})             # every request's queue taken down
+        self.assertEqual(self.engine._dsv41_rids, {})             # every request's queue taken down
 
     def test_a_request_that_leaves_is_stopped_alone(self):
         self.start(2)

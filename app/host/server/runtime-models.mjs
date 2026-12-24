@@ -52,7 +52,7 @@ export function createRuntimeModels({hardware, library, requests=()=>[], changed
   const publish = () => { revision++; changed(state()); };
   function devices(ids) {
     if (!Array.isArray(ids) || new Set(ids).size!==ids.length || ids.some(id=>!hardware().gpus.some(g=>deviceId(g)===id))) throw new Error('Choose detected GPUs, or CPU only.');
-    return hardware().gpus.filter(g=>ids.includes(deviceId(g))).map(deviceId);
+    return [...ids];
   }
   function prepare(body) {
     const model = library().variants.find(v=>v.id===body.variantId);

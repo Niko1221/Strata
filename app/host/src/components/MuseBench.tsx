@@ -29,7 +29,7 @@ export function MuseStatus() {
   const chat = useMuseChat();
   if (chat) return <div className="stack" role="status">
     <strong>{museTitle(chat.key)} · {phaseName(chat)}{chat.ctx ? ` · CTX ${formatCtxShort(chat.ctx)}` : ''}{chat.pid && ' · PID '+chat.pid}</strong>
-    {chat.cards.map((c,i)=><small key={c.bus ?? c.index}>{i===chat.cards.length-1 ? t("メイン","Main") : t("ヘルパー","Helper")} · GPU {c.index+1} · {c.name} · {c.bus} {c.memoryMiB && ' · '+c.memoryMiB+' MiB · '+c.utilizationPct+'% · '+c.temperatureC+'°C'}</small>)}
+    {chat.cards.map((c,i)=><small key={c.bus ?? c.index}>{i===chat.cards.length-1 ? t("メイン","Main") : t("ヘルパー","Helper")} · GPU {c.index} · {c.name} · {c.bus} {c.memoryMiB && ' · '+c.memoryMiB+' MiB · '+c.utilizationPct+'% · '+c.temperatureC+'°C'}</small>)}
     {chat.last && <small>{chat.turns} {t('ターン','turns')} · {t('プリフィル','Prefill')} {chat.last.prefillTps} tok/s · {t('デコード','Decode')} {chat.last.tps} tok/s</small>}
     {chat.phase==='error' && <p className="inline-error">{chat.key === DSV41 ? t('DeepSeek のパック、トークナイザー、GPU の設定を確認してください。','Check the DeepSeek pack, tokenizer and GPUs.') : chat.key.endsWith('-draft') ? draftHelp(chat.key) : t('GPUとモデルの設定を確認してください。','Check GPU and model settings.')}</p>}
   </div>;
@@ -37,7 +37,7 @@ export function MuseStatus() {
   const r = run.result;
   return <div className="stack" role="status" aria-live="polite">
     <strong>{museTitle(run.key)} · {run.busy ? t('読み込み・推論中','Running') : run.error ? t('実行失敗','Failed') : t('実行完了','Completed')}</strong>
-    <div className="small muted">{run.cards.map(c => 'GPU ' + (c.index+1) + ' · ' + c.name + (c.bus ? ' ('+c.bus+')' : '')).join(' → ')}</div>
+    <div className="small muted">{run.cards.map(c => 'GPU ' + c.index + ' · ' + c.name + (c.bus ? ' ('+c.bus+')' : '')).join(' → ')}</div>
     {run.error && <p className="inline-error">{run.key === DSV41 ? t('DeepSeek のパックとGPUを確認してください。','Check the DeepSeek pack and GPUs.') : run.key.endsWith('-draft') ? draftHelp(run.key) : t('GPUの選択、空きメモリ、モデルとQSAの設定を確認してください。','Check GPU selection, free memory, model and QSA settings.')}</p>}
     {r && <><div className="small num">{t('プリフィル','Prefill')} {r.prefill_tps ?? '—'} tok/s　{t('デコード','Decode')} {r.decode_tps ?? '—'} tok/s</div>
       {r.text !== undefined ? <p style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{r.text}</p> : <small>{t('出力トークンID','Token IDs')}　{r.tokens.join(', ')}</small>}</>}

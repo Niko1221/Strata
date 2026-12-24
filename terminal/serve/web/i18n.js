@@ -58,7 +58,9 @@
 
   const known = (code) => LANGUAGES.some((l) => l[0] === code);
   // load a catalog; English, or a catalog that cannot be read, leaves the English text in the code
+  let revision = 0;
   async function setLanguage(code) {
+    const request = ++revision;
     code = known(code) ? code : "en";
     let next = null;
     if (code !== "en") {
@@ -69,6 +71,7 @@
       } catch (e) { /* the English text stays */ }
       if (!next) code = "en";
     }
+    if (request !== revision) return lang;
     lang = code; catalog = next; rules = null;
     try { rules = new Intl.PluralRules(lang); } catch (e) { /* other */ }
     apply();

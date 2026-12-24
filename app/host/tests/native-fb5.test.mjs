@@ -10,6 +10,6 @@ test('the card list preselects the card the loaded model runs on, and the sideba
   assert.match(models, /roles \? normalizeRoles\(roles, roleCards\) : loadedRoles \?\? savedRoles \?\? recommended\.roles/);
   const side = await readFile(new URL('../src/app/Sidebar.tsx', import.meta.url), 'utf8');
   assert.match(side, /nativeSize\?\.model \?\? nativeCurrent\.model\.toUpperCase\(\)/);
-  assert.match(side, /`GPU \$\{g \+ 1\}`/);
+  assert.match(side, /`GPU \$\{g\}`/);
   assert.ok(!side.includes('nativeCurrent?.apiModelId'));
 });

@@ -1,4 +1,4 @@
-/** UI check fixture (not a test): the native fixture with one model loaded on GPU 2, every other API answers empty. Serves on 5271. */
+/** UI check fixture (not a test): the native fixture with one model loaded on GPU 1, every other API answers empty. Serves on 5271. */
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { resolve, extname } from 'node:path';

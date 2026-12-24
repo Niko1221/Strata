@@ -221,5 +221,6 @@
   "hakua_backend_TURBO2": "TURBO2",
   "hakua_backend_TURBO3": "TURBO3",
   "hakua_backend_TURBO4": "TURBO4",
-  "fx86": "Resuma as mensagens anteriores para o chat ficar mais rápido e voltar a ter espaço"
+  "fx86": "Resuma as mensagens anteriores para o chat ficar mais rápido e voltar a ter espaço",
+  "fx87": "O modo Somente chat não resume mensagens anteriores. Inicie um novo chat ou mude para um modo de assistente."
 }

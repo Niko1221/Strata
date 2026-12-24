@@ -41,9 +41,9 @@ const number = value => value!=null&&String(value).trim()!==''&&Number.isFinite(
 export function parseNvidiaDevices(raw) {
   return raw.split('\n').flatMap(line=>{
     const [index,uuid,bus,name,memory,driver]=line.split(',').map(s=>s.trim());
-    if (!uuid?.startsWith('GPU-') || !name) return [];
+    if (!/^\d+$/.test(index) || !Number.isSafeInteger(Number(index)) || !uuid?.startsWith('GPU-') || !name) return [];
     return [{id:uuid,index:Number(index),sensorIndex:Number(index),busId:bus?.toLowerCase(),vendor:'nvidia',name,vramGb:round((number(memory)??0)/1024,1),unified:false,backend:'cuda',driver}];
-  });
+  }).sort((a,b) => a.index - b.index);
 }
 /** A percentage reading; "[N/A]" and out-of-range values are no reading. */
 const percentOf = v => { const n=number(v); return n!==null&&n>=0&&n<=100?n:null; };

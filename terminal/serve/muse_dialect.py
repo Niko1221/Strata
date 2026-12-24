@@ -18,7 +18,9 @@ A literal ` to=...<|message|>` that is not at a channel boundary is text: the di
 from __future__ import annotations
 
 import json
+import math
 import re
+import unicodedata
 
 MSG = "<|message|>"
 EOM, EOT = "<|eom|>", "<|eot|>"
@@ -139,17 +141,61 @@ _CLOSES_ATEM = ("</atem:invoke>",)
 _CLOSES_FUNC = ("</function>", "</atem:invoke>")
 
 
+def _declared_types(prop, depth: int = 0) -> list[str] | None:
+    """Resolve a JSON schema property's declared type(s) across plain `type`, type lists, and nested `anyOf` / `oneOf`.
+    Returns None when any branch names no type (e.g. `$ref` or an open schema) so callers keep fallback parsing."""
+    if not isinstance(prop, dict) or depth > 8:
+        return None
+    t = prop.get("type")
+    if t is not None:
+        if isinstance(t, str):
+            return [t]
+        if isinstance(t, list) and t and all(isinstance(x, str) for x in t):
+            out: list[str] = []
+            for x in t:
+                if x not in out:
+                    out.append(x)
+            return out
+        return None
+    for key in ("anyOf", "oneOf"):
+        branches = prop.get(key)
+        if isinstance(branches, list) and branches:
+            out = []
+            for b in branches:
+                bt = _declared_types(b, depth + 1)
+                if bt is None:
+                    return None
+                for x in bt:
+                    if x not in out:
+                        out.append(x)
+            return out
+    return None
+
+
+def _declared(prop) -> str | None:
+    """The single non-null type `prop` declares (`kind` or `nullable <kind>`), or None for mixed/open schemas."""
+    kinds = _declared_types(prop)
+    if not kinds:
+        return None
+    nullable = "null" in kinds
+    non_null = [k for k in kinds if k != "null"]
+    if len(non_null) != 1:
+        return None
+    kind = non_null[0]
+    return f"nullable {kind}" if nullable else kind
+
+
 def tool_types(tools) -> dict:
     """The declared JSON type of each property, per tool: a string stays a string even when it reads true or {json}.
     A declared name is also found under its unambiguous aliases (the frontend's rules): the bare member of a dotted
     name (`test.echo` is invoked as `echo`), the `__` / `_` / `=` spellings, and the `tools.` / `functions.` prefixes."""
-    out: dict[str, dict[str, str]] = {}
+    out: dict[str, dict[str, str | None]] = {}
     for t in tools or []:
         fn = t.get("function") if isinstance(t, dict) and "function" in t else t
         if not isinstance(fn, dict) or not isinstance(fn.get("name"), str):
             continue
         props = ((fn.get("parameters") or {}).get("properties") or {})
-        out[fn["name"].strip()] = {k: str(v.get("type")) for k, v in props.items() if isinstance(v, dict) and v.get("type")}
+        out[fn["name"].strip()] = {k: _declared(v) for k, v in props.items() if isinstance(v, dict)}
     exact = dict(out)
     claimed: dict[str, set] = {}
     for name in exact:
@@ -190,6 +236,10 @@ def _declares(types: dict | None, key: str):
 def _coerced(value: str, want: str | None):
     """A parameter's value where the tool declares its type; text otherwise (`_typed`)."""
     text = value.strip()
+    if want and want.startswith("nullable "):
+        if text == "null":
+            return None
+        want = want[len("nullable "):]
     if want == "string":
         return value
     if want in ("boolean", "bool"):
@@ -199,9 +249,19 @@ def _coerced(value: str, want: str | None):
             return json.loads(text)
         except ValueError:
             return value
-    if want in ("number", "integer"):
+    if want == "integer":
         try:
-            return int(text) if want == "integer" else float(text)
+            return int(text)
+        except ValueError:
+            return value
+    if want == "number":
+        try:
+            return int(text)
+        except ValueError:
+            pass
+        try:
+            n = float(text)
+            return n if math.isfinite(n) else value
         except ValueError:
             return value
     return _typed(value)
@@ -261,6 +321,39 @@ def _params(inner: str, types: dict | None = None, *, is_string=None, tool_name:
     return out
 
 
+def _lookup_tool_types(types: dict | None, name: str) -> dict | None:
+    """#10785: look up a tool's parameter types with exact-name priority and unambiguous Unicode Cf normalization."""
+    if not types or not isinstance(name, str):
+        return None
+    if name in types:
+        return types[name]
+    if not any(unicodedata.category(ch) == "Cf" for ch in name):
+        return None
+    stripped = "".join(ch for ch in name if unicodedata.category(ch) != "Cf")
+    cands = [stripped]
+    for sep in (".", "_", " "):
+        parts: list[str] = []
+        in_cf = False
+        for ch in name:
+            if unicodedata.category(ch) == "Cf":
+                if not in_cf:
+                    parts.append(sep)
+                    in_cf = True
+            else:
+                parts.append(ch)
+                in_cf = False
+        cand = "".join(parts)
+        if cand not in cands:
+            cands.append(cand)
+    matched: list[dict] = []
+    for cand in cands:
+        if cand in types:
+            schema = types[cand]
+            if not any(m is schema for m in matched):
+                matched.append(schema)
+    return matched[0] if len(matched) == 1 else None
+
+
 def calls_in(block: str, types_or_is_string=None) -> list[str]:
     """Every call the block spells, in order, as the XML call texts OutputParser reads. Each opener (`<atem:invoke`,
     `<function=F`, `<function name=F`) takes the text up to the next opener, so whichever spelling of parameters follows is
@@ -276,9 +369,22 @@ def calls_in(block: str, types_or_is_string=None) -> list[str]:
         name = next(g for g in m.groups() if g)
         inner = block[m.end(): ms[i + 1].start() if i + 1 < len(ms) else len(block)]
         closes = _CLOSES_ATEM if m.group(1) is not None else _CLOSES_FUNC
-        if not any(c in inner for c in closes):
+        inner_scanned = list(_scan(inner))
+        inner_spans = [(a, b) for a, b, _, _, _ in inner_scanned]
+        close_pos = -1
+        for c in closes:
+            j = inner.find(c)
+            while j >= 0 and any(a <= j < b for a, b in inner_spans):
+                j = inner.find(c, j + 1)
+            if j >= 0 and (close_pos < 0 or j < close_pos):
+                close_pos = j
+        if close_pos < 0:
             continue                                          # incomplete invocation: text, never a call
-        params = _params(inner, (types or {}).get(name.strip()), is_string=is_string, tool_name=name.strip())
+        body_inner = inner[:close_pos]
+        has_param = any(closed and b <= close_pos for _, b, _, _, closed in inner_scanned)
+        if not has_param and body_inner.strip():
+            continue                                          # #11237: plain-text body with no parameter or <arguments> block is prose XML, not a tool call
+        params = _params(body_inner, _lookup_tool_types(types, name.strip()), is_string=is_string, tool_name=name.strip())
         out.append(call_text(name, json.dumps(params, ensure_ascii=False)))
     return out
 

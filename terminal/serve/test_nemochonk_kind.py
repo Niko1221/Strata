@@ -153,9 +153,32 @@ class KindTest(unittest.TestCase):
         from serve.server import StrataEngine
         # a greedy request (no temperature key) carries it, a sampled one does not; no other engine is ever sent it
         self.assertEqual(StrataEngine.sampling_keys({"min_p": 0.005, "strata_predict": [5, 6, 7]}, nemochonk=True), " min_p=0.005 predict=5,6,7")
-        self.assertEqual(StrataEngine.sampling_keys({"temperature": 1.0, "min_p": 0.005, "strata_predict": [5, 6, 7]}, nemochonk=True), " temperature=1.0 min_p=0.005")
+        self.assertEqual(StrataEngine.sampling_keys({"temperature": 1.0, "min_p": 0.005, "seed": 77, "strata_predict": [5, 6, 7]}, nemochonk=True), " temperature=1.0 min_p=0.005 seed=77")
+        sampled_keys = StrataEngine.sampling_keys({"temperature": 1.0, "min_p": 0.005, "strata_predict": [5, 6, 7]}, nemochonk=True)
+        self.assertNotIn("predict=", sampled_keys)
+        self.assertIn(" seed=", sampled_keys)
         self.assertNotIn("predict", StrataEngine.sampling_keys({"strata_predict": [5, "x"]}, nemochonk=True))
         self.assertNotIn("predict", StrataEngine.sampling_keys({"strata_predict": [5]}, ling32=True))
+
+    def test_sampled_nemochonk_gets_fresh_random_seed_when_omitted(self):
+        from serve.server import StrataEngine
+        # Greedy requests (temperature omitted or 0) stay untouched (no random seed added).
+        self.assertNotIn("seed=", StrataEngine.sampling_keys({}, nemochonk=True))
+        self.assertNotIn("seed=", StrataEngine.sampling_keys({"temperature": 0}, nemochonk=True))
+        self.assertNotIn("seed=", StrataEngine.sampling_keys({"temperature": 0.0}, nemochonk=True))
+        # Explicit positive seed is preserved verbatim (both greedy and sampled).
+        self.assertEqual(StrataEngine.sampling_keys({"temperature": 0.8, "seed": 12345}, nemochonk=True), " temperature=0.8 seed=12345")
+        self.assertEqual(StrataEngine.sampling_keys({"temperature": 0, "seed": 12345}, nemochonk=True), " seed=12345")
+        # Sampled requests with omitted, 0, or -1 seed receive a fresh positive 31-bit random seed.
+        seen = set()
+        for req in ({"temperature": 1.0}, {"temperature": 0.7, "seed": None}, {"temperature": 1.0, "seed": 0}, {"temperature": 1.0, "seed": -1}):
+            toks = dict(tok.split("=", 1) for tok in StrataEngine.sampling_keys(req, nemochonk=True).split())
+            self.assertIn("seed", toks)
+            sv = int(toks["seed"])
+            self.assertGreaterEqual(sv, 1)
+            self.assertLess(sv, 0x7fffffff)
+            seen.add(sv)
+        self.assertGreaterEqual(len(seen), 3)
 
     def test_done_line_with_stopped_is_a_cancel(self):
         from serve import server

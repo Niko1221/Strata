@@ -198,7 +198,7 @@ export function applyNativeApiKeys(cfg,env=process.env){
   return key;
 }
 
-export function createNativeControl({directory,engineLogPollMs,observationProbe,q36CapabilityProbe,refusalCapabilityProbe,requests=()=>[],changed=()=>{},spawnProcess=spawn,fetcher=fetch,modelsDirectory,nativeDataDirectory=value=>value,providersFile=null,beforeUpdate=async()=>{},afterUpdate=async()=>{},beforeLoad=async()=>{},hardwareProbe=()=>[],control=null,ready=null,appUpdater=null,lockWaitMs=60000,lockPollMs=2000,connectWaitMs=8000,mcpIdleMs=Number(process.env.STRATA_MCP_IDLE_MS??60000),statfsImpl=statfsSync,defaultRepo=process.env.STRATA_NATIVE_REPO??resolve(ROOT,'../../Strata'),resolveInklingScratch=resolveInklingExpertCacheDir}={}){
+export function createNativeControl({directory,engineLogPollMs,observationProbe,q36CapabilityProbe,refusalCapabilityProbe,requests=()=>[],changed=()=>{},spawnProcess=spawn,fetcher=fetch,modelsDirectory,nativeDataDirectory=value=>value,providersFile=null,beforeUpdate=async()=>{},afterUpdate=async()=>{},beforeLoad=async()=>{},hardwareProbe=()=>[],control=null,ready=null,appUpdater=null,apiKey=()=>null,lockWaitMs=60000,lockPollMs=2000,connectWaitMs=8000,mcpIdleMs=Number(process.env.STRATA_MCP_IDLE_MS??60000),statfsImpl=statfsSync,defaultRepo=process.env.STRATA_NATIVE_REPO??resolve(ROOT,'../../Strata'),resolveInklingScratch=resolveInklingExpertCacheDir}={}){
  mkdirSync(directory,{recursive:true});
  const settingsPath=join(directory,'native-host.json');
  let preferences=readJson(settingsPath,{repo:defaultRepo});
@@ -575,7 +575,7 @@ function deepSeekPictures(cfg){
  async function openSettingsFile(model,options={}){const info=settingsFile(model);await openTextFile(info.path,options);return info;}
  /* A mistake in the file holds the start back with the line, instead of an engine that dies on it. Warnings (an unknown key) never do. */
  function checkedSettingsConfig(text){const check=checkAndParseRunConfig(text);if(!check.ok)throw new Error(`The settings file for this model has a mistake, so the model was not started. ${describeIssues(check.issues,'error').join(' ')}`);return check.config;}
- function settings(model){const {entry,config}=record(model);const values={...Object.fromEntries(NATIVE_FIELDS.map(f=>[f.id,config[f.id]??null])),...storedServingValues(config)};if(typeof values.aliases==='string')values.aliases=values.aliases.split(',').map(v=>v.trim()).filter(Boolean);if(isNemochonk(config)){values.ling_mtp=nemochonkMtpChoice(config);values.mtp=null;values.nemo_effort=nemochonkEffortChoice(config);}if(isGlimmer(config)){values.ling_mtp=glimmerMtpChoice(config);values.mtp=null;values.glimmer_effort=glimmerEffortChoice(config);}if(isDsv41(config)){values.ling_mtp=dsv41MtpChoice(config);values.mtp=null;values.dsv41_effort=dsv41EffortChoice(config);}if(isLing32(config)){values.ling_mtp=ling32MtpChoice(config);values.ling_skip=ling32SkipChoice(config);values.mtp=null;values.thinking=config.thinking??'off';}if(isQwen4(config)){values.q4_mtp=qwen4MtpChoice(config);values.mtp=null;values.effort=qwen4EffortChoice(config);values.q4_loop=qwen4LoopChoice(config);}/* Ling-3.2-Air: the switch shows what the saved model does (its sidecar named and not switched off), and thinking is off unless the file says on */values[PROJECTION_KEY]=projectionRequested(config,control?.control?.dir??repo());values.activation_steering=config.activation_steering??steeringDefault;values.sampling=config.sampling??{};values.args=config.args??[];values.env=publicNativeEnv(config.env??{});return {model,values,mcp:publicMcpServers(config.mcp_servers??config.mcpServers??{}),restartNeeded:true,speedSwitches:speedSwitchRows(config.env??{},{deepseek:retiredDeepSeek(config),arch:config.arch??null,vision:!!config.vision,backend:config.backend??entry?.backend??snapshot.installed?.engine?.backend??null,gpus:snapshot.hardware?.gpus??[]})};}
+ function settings(model){const {entry,config}=record(model);const values={...Object.fromEntries(NATIVE_FIELDS.map(f=>[f.id,config[f.id]??null])),...storedServingValues(config)};if(typeof values.aliases==='string')values.aliases=values.aliases.split(',').map(v=>v.trim()).filter(Boolean);if(isNemochonk(config)){values.ling_mtp=nemochonkMtpChoice(config);values.mtp=null;values.nemo_effort=nemochonkEffortChoice(config);}if(isGlimmer(config)){values.ling_mtp=glimmerMtpChoice(config);values.mtp=null;values.glimmer_effort=glimmerEffortChoice(config);}if(isDsv41(config)){values.ling_mtp=dsv41MtpChoice(config);values.mtp=null;values.dsv41_effort=dsv41EffortChoice(config);}if(isLing32(config)){values.ling_mtp=ling32MtpChoice(config);values.ling_skip=ling32SkipChoice(config);values.mtp=null;values.thinking=config.thinking??'off';}if(isQwen4(config)){values.q4_mtp=qwen4MtpChoice(config);values.mtp=null;values.effort=qwen4EffortChoice(config);values.q4_loop=qwen4LoopChoice(config);}/* Ling-3.2-Air: the switch shows what the saved model does (its sidecar named and not switched off), and thinking is off unless the file says on */values[PROJECTION_KEY]=projectionRequested(config,control?.control?.dir??repo());values.activation_steering=config.activation_steering??steeringDefault;values.sampling=config.sampling??{};values.args=config.args??[];values.env=publicNativeEnv(config.env??{});return {model,values,mcp:publicMcpServers(config.mcp_servers??config.mcpServers??{}),restartNeeded:true,speedSwitches:speedSwitchRows(config.env??{},{deepseek:isDsv41(config),arch:config.arch??null,vision:!!config.vision,backend:config.backend??entry?.backend??snapshot.installed?.engine?.backend??null,gpus:snapshot.hardware?.gpus??[]})};}
  /* The Drafting hint of this model's settings: the size of the drafter DFlash2 would fetch for it (Control's plan with the choice DFlash2); the generic hint when Control does not say. */
  async function settingsHints(model){try{const {path,config}=record(model);if(isHy4(config))return {drafting:'DFly2 is Hy4-Flash’s built-in speculative drafter (on by default). Off disables speculative drafting.'};if(isNemochonk(config))return {ling_mtp:'DMTP5 is NemoChonk-Nano-95B-A7B’s drafter: a 1.00 GB file (NemoChonk-Nano-95B-A7B-DMTP5.strata) that setup downloads beside the model and the engine loads at the start. Auto and On draft with it, Off never loads it.',vram_reserve_mib:'The model gets the card’s memory less this number, for other apps. Empty (the default) gives it all of the card.'};if(isInkling(config))return {drafting:'DFlash 2 is Inkling-2-Mini’s drafter: a 0.55 GB file (dflash2.safetensors) that setup downloads beside the model. Without the file the model runs with no drafter. Off disables speculative drafting.'};if(!packaged||typeof control.draftingPlan!=='function')return {};const d=await control.draftingPlan({configPath:path,mode:'dflash2'});return Number(d?.drafter_gb)>0?{drafting:draftingHint(d.drafter_gb)}:{};}catch{return {};}}
  function save(model,input){return saveValidated(model,input);}
@@ -820,7 +820,6 @@ function deepSeekPictures(cfg){
 return {summary:result.summary??(customRow?'Removed from Strata. Your model files were left in place.':'Deleted'),removed:result.plan?.gb??null};}
  /* The configuration a load starts the engine with (before its port and key): the saved model config, the user's choices and the resource profile. The tuner measures exactly this, so a saved tuning belongs to the same choices a load makes. */
  /* DeepSeek-V4.1-Flash-1214 is active and supported (0.2.39+): never treated as retired. */
- const retiredDeepSeek=()=>false;
  /* Control's ceiling for one start wait, read from the Control this app actually found rather than guessed from its version. The
     app starts a model with `strata runtime start --wait`, and that wait is checked three times before the engine is reached: by
     management.runtime_action, by the operation record written before the start (journal), and by runtime.start itself. 27cbbfe6
@@ -915,9 +914,10 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if((cfg.mtp===false||cfg.drafting==='off')&&Array.isArray(cfg.args))cfg.args=withoutDraftLayer(cfg.args);
   if((cfg.mtp===false||cfg.drafting==='off')&&isHy4Gguf(cfg)&&Array.isArray(cfg.args))cfg.args=withoutHy4GgufDrafting(cfg.args);   /* a Hy4-Flash GGUF also drafts with --draft-tokens N (or Dfly): all of it goes */
   /* The Qwen engine's --vision stands alone, so it goes (with a picture word after it, if an older file has one); Hy4-Flash & Inkling-2-Mini pass --vision <shard.strata> directly in args and keep it unless pictures are turned off. */
-  if(isNativeStrata(cfg)){if((noReader||args.vision==='no'||(args.vision===undefined&&config.ui_vision_enabled===false))&&Array.isArray(cfg.args))cfg.args=withoutNativeStrataVision(cfg,cfg.args);}
+  const deepSeekPack = deepSeek && cfg.args?.includes('--pack');
+  if(isNativeStrata(cfg) && !deepSeekPack){if((noReader||args.vision==='no'||(args.vision===undefined&&config.ui_vision_enabled===false))&&Array.isArray(cfg.args))cfg.args=withoutNativeStrataVision(cfg,cfg.args);}
   else if(deepSeek){
-   const off=args.vision==='no'||(args.vision===undefined&&config.ui_vision_enabled===false);
+   const off=noReader||args.vision==='no'||(args.vision===undefined&&config.ui_vision_enabled===false);
    const mode=off?'off':args.vision&&deepSeekPictures(cfg)?'on':null;
    if(mode){
     const list=[...(cfg.args??[])],at=list.indexOf('--vision');
@@ -932,8 +932,8 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(isNemochonk(cfg)&&(noReader||args.vision!==undefined)){for(const [k,v] of Object.entries(nemochonkVisionPatch(noReader?'no':args.vision,nemochonkPicturesCard(snapshot.hardware)))){if(v===null)delete cfg[k];else cfg[k]=v;}}
   if(isGlimmer(cfg)&&(noReader||args.vision!==undefined)){for(const [k,v] of Object.entries(glimmerVisionPatch(noReader?'no':args.vision,glimmerPicturesCard(snapshot.hardware)))){if(v===null)delete cfg[k];else cfg[k]=v;}}
   if(isGlimmer(cfg)&&!noReader&&args.vision!=='no'&&!(args.vision===undefined&&config.ui_vision_enabled===false)&&Array.isArray(cfg.args)){const dev=cfg[GLIMMER_VISION_DEVICE_KEY]||glimmerVisionDevice(glimmerPicturesCard(snapshot.hardware),null);const at=cfg.args.indexOf('--vision-mode');if(at>=0&&at+1<cfg.args.length)cfg.args[at+1]=dev;else if(cfg.args.includes('--mmproj'))cfg.args=[...cfg.args,'--vision-mode',dev];}
-  if(isDsv41(cfg)&&(noReader||args.vision!==undefined)){for(const [k,v] of Object.entries(dsv41VisionPatch(noReader?'no':args.vision,dsv41PicturesCard(snapshot.hardware)))){if(v===null)delete cfg[k];else cfg[k]=v;}}
-  if(isDsv41(cfg)&&!noReader&&args.vision!=='no'&&!(args.vision===undefined&&config.ui_vision_enabled===false)&&Array.isArray(cfg.args)){const dev=cfg[DSV41_VISION_DEVICE_KEY]||dsv41VisionDevice(dsv41PicturesCard(snapshot.hardware),null);const at=cfg.args.indexOf('--vision-mode');if(at>=0&&at+1<cfg.args.length)cfg.args[at+1]=dev;else if(cfg.args.includes('--mmproj'))cfg.args=[...cfg.args,'--vision-mode',dev];}
+  if(!deepSeekPack&&isDsv41(cfg)&&(noReader||args.vision!==undefined)){for(const [k,v] of Object.entries(dsv41VisionPatch(noReader?'no':args.vision,dsv41PicturesCard(snapshot.hardware)))){if(v===null)delete cfg[k];else cfg[k]=v;}}
+  if(!deepSeekPack&&isDsv41(cfg)&&!noReader&&args.vision!=='no'&&!(args.vision===undefined&&config.ui_vision_enabled===false)&&Array.isArray(cfg.args)){const dev=cfg[DSV41_VISION_DEVICE_KEY]||dsv41VisionDevice(dsv41PicturesCard(snapshot.hardware),null);const at=cfg.args.indexOf('--vision-mode');if(at>=0&&at+1<cfg.args.length)cfg.args[at+1]=dev;else if(cfg.args.includes('--mmproj'))cfg.args=[...cfg.args,'--vision-mode',dev];}
   if(isNemochonk(cfg)&&!noReader&&args.vision!=='no'&&!(args.vision===undefined&&config.ui_vision_enabled===false)){Object.assign(cfg,nemochonkVisionSync(cfg,nemochonkPicturesCard(snapshot.hardware)));}   /* a pack reads --vision FILE --vision-mode cpu|gpu, a GGUF --mmproj; the keys say the same (serve rebuilds from them) */
   if(isNemochonk(cfg))Object.assign(cfg,nemochonkNormalized(cfg));   /* reasoning_effort is written max, never xhigh */
   /* Ling-3.2-Air: its draft layer is the MTP sidecar named by "ling32_mtp" in the run config (serve turns it into the engine's flags). The "Draft layer (MTP)" switch off leaves the key out of this start (the saved file keeps it); on, with no key saved, takes the sidecar the installer put beside the model. "drafting": "off" in a Ling file only says there is no Qwen draft pack. */
@@ -1387,7 +1387,16 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   const resolvedLabel=(entry.display_name||(entry.custom===true&&entry.model_name)||friendlyModelName(snapshot.catalog,args.model))??entry.model_name??args.model;
   // Ling's catalog label is for display only. Keep configured aliases and the API id.
   cfg.aliases=[...new Set([...(Array.isArray(cfg.aliases)?cfg.aliases:typeof cfg.aliases==='string'?cfg.aliases.split(',').map(s=>s.trim()).filter(Boolean):[]),apiModelId,...(!isLing32(cfg)&&resolvedLabel&&resolvedLabel!==apiModelId?[resolvedLabel]:[])])];
-  const key=applyNativeApiKeys(cfg);cfg.port=await freePort(args.port);
+  let key;
+  if (cfg.hakua_harness?.enabled === true) {
+    key = applyNativeApiKeys(cfg);
+  } else {
+    const configuredKey = String(apiKey?.() ?? '').trim();
+    const existingKey = typeof cfg.api_key === 'string' ? cfg.api_key.trim() : '';
+    key = configuredKey || existingKey || randomBytes(32).toString('hex');
+    cfg.api_key = key;
+  }
+  cfg.port=await freePort(args.port);
   const work=join(directory,'native-instances');mkdirSync(work,{recursive:true});const configPath=join(work,`${id}.json`);
   if(serving.id==='q36')bindQ36Launch(cfg,id,work);
   const py=packaged?null:venvPython(repo());if(!packaged&&!existsSync(py))throw new Error('The Strata Python environment is missing. Use Download / repair first.');
@@ -1410,7 +1419,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   }
   /* Another model on the same graphics card: the engine takes the card's free memory, so a second one usually finds none. Loading goes on (recommend, never force); if it fails, the reason is said. */
   const sharedWith=instance.gpus.length?[...instances.values()].find(i=>i.id!==id&&i.status!=='error'&&i.model!==args.model&&i.gpus.some(g=>instance.gpus.includes(g))):null;
-  const sharedSentence=sharedWith?`GPU ${instance.gpus.find(g=>sharedWith.gpus.includes(g))+1} is already used by ${sharedWith.label}, so this model did not fit there. Load it on another GPU, or unload ${sharedWith.label} first.`:null;
+  const sharedSentence=sharedWith?`GPU ${instance.gpus.find(g=>sharedWith.gpus.includes(g))} is already used by ${sharedWith.label}, so this model did not fit there. Load it on another GPU, or unload ${sharedWith.label} first.`:null;
   let proc=null,started=null,retried=null,startWait=null,adopted=false;
   if(packaged){
    /* How long this start waits, and the server's own engine wait kept above it. The server ends the engine when its engine wait runs
@@ -1941,7 +1950,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   const chosen=record(args.model);
   if(!await admitTune(job,args,chosen))return;
   /* The resource preference writes the Qwen engine's options (--pool-workers, --vram-reserve-mib); a DeepSeek settings file (no longer run) is left as it is. */
-  const resourceFor=config=>retiredDeepSeek(config)?{}:resourceSettings(config,snapshot.hardware,args.profile,modelArena(args.model));
+  const resourceFor=config=>resourceSettings(config,snapshot.hardware,args.profile,modelArena(args.model));
   resourceFor(chosen.config);
   if(!chosen.entry.ready)throw new Error('Prepare the model before tuning.');
   if(externalRunning().length)throw new Error('Stop the native server outside this UI before tuning.');

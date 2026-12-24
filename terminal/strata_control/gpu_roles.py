@@ -53,7 +53,7 @@ def _can_run(c: dict) -> bool:
 
 
 def short_name(c: dict) -> str:
-    n = str(c.get("name") or f"GPU {_idx(c) + 1}")
+    n = str(c.get("name") or f"GPU {_idx(c)}")
     for junk in ("NVIDIA GeForce ", "NVIDIA ", "GeForce ", "AMD Radeon ", "AMD ", "Intel(R) ", "Intel "):
         if n.startswith(junk):
             n = n[len(junk):]
@@ -62,8 +62,8 @@ def short_name(c: dict) -> str:
 
 
 def gpu_label(c: dict) -> str:
-    """The number the screens show: GPU 1 is card 0 (Monitor, the model picker, the loaded list)."""
-    return f"GPU {_idx(c) + 1}"
+    """Use the device index shown by the engine and --gpu."""
+    return f"GPU {_idx(c)}"
 
 
 def rows(cards: list[dict], vendor: str | None = None) -> list[dict]:
@@ -449,12 +449,12 @@ def engine_order(roles: dict[int, str], speeds: dict[int, float] | None = None) 
 
 
 def describe(roles: dict[int, str], cards: list[dict], *, card_numbers: bool = False) -> str:
-    """`Main: GPU 2 RTX 4070 Ti. Helper: GPU 1 RTX 3060.` (the line setup prints; the screens count from 1: GPU 1 is card 0).
-    `card_numbers`: each card also names the number `--gpu` takes, as `strata launch --plan` prints them: `GPU 2 (--gpu 1) RTX 4070 Ti`."""
+    """`Main: GPU 1 RTX 4070 Ti. Helper: GPU 0 RTX 3060.`
+    `card_numbers`: each card also names the number `--gpu` takes, as `strata launch --plan` prints them: `GPU 1 (--gpu 1) RTX 4070 Ti`."""
     cs = {_idx(c): c for c in cards}
     parts = []
     for role, word in (("main", "Main"), ("helper", "Helper"), ("off", "Off")):
-        label = (lambda i: f"GPU {i + 1} (--gpu {i})") if card_numbers else (lambda i: f"GPU {i + 1}")
+        label = (lambda i: f"GPU {i} (--gpu {i})") if card_numbers else (lambda i: f"GPU {i}")
         names = [f"{label(i)} {short_name(cs[i])}" if i in cs else label(i) for i in sorted(roles) if roles[i] == role]
         if names:
             parts.append(f"{word}: {', '.join(names)}.")

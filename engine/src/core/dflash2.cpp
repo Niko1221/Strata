@@ -194,9 +194,9 @@ Dflash2Drafter::~Dflash2Drafter() {
     dpend_bytes_ = 0;
     dpend_pinned_ = true;
     dpend_pooled_ = false;
-    fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
+    fr(tag_); fr(d_meta_); fr(d_qsa_row_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
 #else  // not STRATA_RTX30_CUDA: the base text
-    fr(landing_); dpend_.clear([](float* p) { cudaFreeHost(p); }); fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
+    fr(landing_); dpend_.clear([](float* p) { cudaFreeHost(p); }); fr(tag_); fr(d_meta_); fr(d_qsa_row_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
 #endif  // STRATA_RTX30_CUDA
     for (int l = 0; l < kMaxLayers; ++l) { fr(kring_[l]); fr(vring_[l]); }
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
@@ -596,6 +596,35 @@ bool Dflash2Drafter::make_streams(std::string& err) {
     return true;
 }
 
+/// Stage the verifier's QSA selection row into the draft-device-local buffer (#10809).
+/// In a multi-GPU layer split the verifier lives on another card, so build_sparse_slots_kernel
+/// must never dereference a cross-device pointer directly. Returns the draft-local row, or
+/// nullptr so the kernel takes its existing landmark fallback instead of faulting.
+const int32_t* Dflash2Drafter::stage_qsa_row(const int32_t* sel_row_dev, int sel_cap) {
+    if (sel_row_dev == nullptr) return nullptr;
+    const int n = (sel_cap < 2064) ? sel_cap : 2064;
+    if (n <= 0) return nullptr;
+#if defined(STRATA_USE_HIP)
+    hipPointerAttribute_t at{};
+    const bool known = (hipPointerGetAttributes(&at, sel_row_dev) == cudaSuccess);
+    const int pdev = known ? (int) at.device : -1;
+#else
+    cudaPointerAttributes at{};
+    const bool known = (cudaPointerGetAttributes(&at, sel_row_dev) == cudaSuccess);
+    const int pdev = known ? (int) at.device : -1;
+#endif
+    (void) cudaGetLastError();
+    if (known && pdev == device_) return sel_row_dev;   // already on the draft card: direct is fine
+    if (d_qsa_row_ == nullptr) return nullptr;
+    // Capture-safe async copy on the draft stream (becomes a graph memcpy node during capture).
+    if (cudaMemcpyAsync(d_qsa_row_, sel_row_dev, sizeof(int32_t) * (size_t) n,
+                        cudaMemcpyDefault, cs_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    return d_qsa_row_;
+}
+
 bool Dflash2Drafter::alloc(std::string& err) {
     auto dev = [&](auto** p, size_t n) {
         using T = std::remove_pointer_t<std::remove_reference_t<decltype(*p)>>;
@@ -739,7 +768,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
             if (pok) vram_ += 2 * (uint64_t) pool_bytes;
         }
         pok = pok && dev(&pos_to_slot_, (size_t) kPosMapCap) && dev(&d_sparse_slots_, 1024) &&
-              dev(&d_nlong_, 1) && dev(&d_long_slots_tmp_, 1024) &&
+              dev(&d_nlong_, 1) && dev(&d_long_slots_tmp_, 1024) && dev(&d_qsa_row_, 2064) &&
               dev(&ksparse_all_, sp_elems) && dev(&vsparse_all_, sp_elems);
         if (pok) {
             cudaMemset(pos_to_slot_, 0xff, (size_t) kPosMapCap * sizeof(int32_t));
@@ -750,6 +779,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
             (void) cudaGetLastError();
             for (int l = 0; l < L_; ++l) { if (kpool_[l]) cudaFree(kpool_[l]); if (vpool_[l]) cudaFree(vpool_[l]); kpool_[l] = vpool_[l] = nullptr; }
             if (pos_to_slot_) { cudaFree(pos_to_slot_); pos_to_slot_ = nullptr; }
+            if (d_qsa_row_) { cudaFree(d_qsa_row_); d_qsa_row_ = nullptr; }
             if (d_sparse_slots_) { cudaFree(d_sparse_slots_); d_sparse_slots_ = nullptr; }
             if (d_nlong_) { cudaFree(d_nlong_); d_nlong_ = nullptr; }
             if (d_long_slots_tmp_) { cudaFree(d_long_slots_tmp_); d_long_slots_tmp_ = nullptr; }

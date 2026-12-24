@@ -71,7 +71,7 @@ __global__ void __launch_bounds__(256) k_gemv_iq_q8(
     const int row  = blockIdx.x * 8 + warp;
     const int nsb  = K >> 8;
     const int nb32 = K >> 5;
-    constexpr int SBB = (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
+    constexpr int SBB = (CODE == DC_IQ1_S) ? 50 : (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
                         (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 :
                         (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : 144;
 
@@ -163,6 +163,7 @@ inline void dispatch_code(int code, const uint8_t* raw, const int8_t* xq, const 
         return;
     } else {
         switch (code) {
+            case DC_IQ1_S:        dispatch_mt<DC_IQ1_S, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
             case DC_IQ1_M:        dispatch_mt<DC_IQ1_M, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
             case DC_IQ2_XXS:      dispatch_mt<DC_IQ2_XXS, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
             case DC_IQ2_XS:       dispatch_mt<DC_IQ2_XS, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;

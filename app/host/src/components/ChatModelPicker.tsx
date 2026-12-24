@@ -6,7 +6,7 @@ import { offersExternalBackends } from '../lib/strata-engine-backend';
 import { modelFamilyIcon } from '../lib/model-icons';
 import { useEffect, useId, useRef, useState } from 'react';
 import { FloatingMenu } from './FloatingMenu';
-import { HfHubBrowser, HubDownloads } from './HfHubBrowser';
+import { HfHubBrowser, HubDownloads, HUB_SEARCH_TERMS } from './HfHubBrowser';
 import { Bar, Btn, Dialog, ErrorNotice, Icon } from './ui';
 import { go, useLifecycle, loadVariant, selectRemoteModel, setSettingsSection, useStore } from '../lib/store';
 import { pickerGroups, pickerNativeModels, pickerNativeName, pickerVersionState } from '../lib/model-picker';
@@ -123,7 +123,7 @@ export function ChatModelPicker() {
         <Icon name="models"/><span>Muse-Glimmer<small>{museText('GPU設定と読み込み', 'GPU settings and load')}</small></span>
       </button>}
       {native?.instances.filter(i => i.status !== 'error').map(i => <button key={i.id} className="menu__item" role="menuitemradio" aria-checked={!remote && current?.id === i.id} disabled={busy || i.external || i.status !== 'ready'} onClick={() => void chooseNative(i.model, i.id)}>
-        <Icon name="models"/><span>{i.label}{i.custom && <span className="version-tag version-tag--custom">{tr('Custom')}</span>}<small>{i.gpus.map(g => `GPU ${g + 1}`).join(' + ') || tr('Automatic GPU')}</small></span>
+        <Icon name="models"/><span>{i.label}{i.custom && <span className="version-tag version-tag--custom">{tr('Custom')}</span>}<small>{i.gpus.map(g => `GPU ${g}`).join(' + ') || tr('Automatic GPU')}</small></span>
       </button>)}
       {installedNative.map(m => <button key={m.config || m.model} className="menu__item model-picker-option model-picker-api" role="menuitem" disabled={busy}
         onClick={() => {
@@ -147,7 +147,7 @@ export function ChatModelPicker() {
           {tr(isExpanded && others.length ? <div id={id} className="model-picker-versions">{tr(others.map(versionOption))}</div> : null)}
         </div>;
             }))}
-      {['GLM-5.4', 'Uncensored', ''].map(term => <button key={term} role="menuitem" className="menu__item model-picker-manage"
+      {HUB_SEARCH_TERMS.map(term => <button key={term} role="menuitem" className="menu__item model-picker-manage"
         onClick={() => { setOpen(false); setHubSearch(term); }}>
         <Icon name="search" size={16}/>{term ? term + ' · HF Hub' : tr('Browse HF Hub')}
       </button>)}

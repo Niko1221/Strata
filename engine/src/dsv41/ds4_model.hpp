@@ -32,6 +32,7 @@ struct Options {
     std::string mmproj;               // optional Direct-GGUF Vision tower file (deepseek41v)
     int64_t max_context = 32768;
     std::vector<int> gpus;            // empty: every visible GPU
+    std::string gpu_mode = "split";   // "split" (layer-split) or "peer" (GPU 0 dense/KV + GPU 1+ parallel expert tier)
     int64_t reserve_mib = 600;        // VRAM left free on each GPU
     bool vram_experts_auto = true;    // (Metal: no --vram-experts given: the share the anonymous-memory cap leaves - metal_expert_cap)
     double vram_experts = 1.0;        // the share of the expert budget to use (tests: less, so the CPU lane works)
@@ -70,6 +71,9 @@ struct Options {
     // CPU lane's experts streamed to the GPUs a chunk at a time instead of computed on the host; 0: windows of 16;
     // -1: 2048, or 8192 with the experts read in place (every chunk streams them all from the files)
     int prefill_chunk = -1;
+    // decode windows recorded into CUDA graphs, a few layers a graph, instead of launched kernel by kernel (WindowGraphs,
+    // ds4_model.cu): the same kernels in the same order.  One NVIDIA GPU, one host thread, no streamed experts; else ignored
+    bool decode_graphs = false;
     bool vision = true;               // the vision tower (the checkpoint's vision.* / aligner.*), when it has one
     std::string vision_mode = "auto"; // "auto" (CPU on discrete <22 GiB, GPU on >=22 GiB/UMA), "gpu", or "cpu"
     bool vision_only = false;         // (tests) load the vision tower alone: encode_image() and nothing else

@@ -6,6 +6,12 @@ const hw={memory:{totalGb:64},gpus:[{id:'gpu-a',index:0,name:'GPU A',vramGb:24,u
 const model={id:'chat-q4',family:'Chat',name:'Balanced',quant:'Q4',state:'installed',diskGb:14,kvKbPerToken:24,contextMax:262144,experts:0};
 const config={beginner:{contextLength:'32k'},expert:[{id:'gpu.layers',value:'Automatic'},{id:'ctx.kvMode',value:'Q8_0'},{id:'mem.mmap',value:true}],extra:{headroom:'shared'}};
 function fixture(hardware=hw,real=false){let log=[];const service=createRuntimeModels({hardware:()=>hardware,library:()=>({variants:[model]}),requests:()=>log,real});return {service,setLog:value=>{log=value;},load:(gpuIds,patch={})=>service.load({variantId:model.id,config,gpuIds,executionMode:'multiple',...patch})};}
+test('a two-card assignment keeps the selected stage order even when detection is reversed',()=>{
+ for (const ids of [['gpu-b','gpu-a'],['gpu-a','gpu-b']]) {
+  const {load}=fixture();
+  assert.deepEqual(load(ids).instance.gpuIds,ids);
+ }
+});
 test('separate GPU instances retain identity, context and assignments; identical load is idempotent',()=>{
  const {service,load}=fixture();const a=load(['gpu-a']).instance,b=load(['gpu-b']).instance;
  assert.notEqual(a.id,b.id);assert.notEqual(a.apiModelId,b.apiModelId);assert.equal(service.state().instances.length,2);
