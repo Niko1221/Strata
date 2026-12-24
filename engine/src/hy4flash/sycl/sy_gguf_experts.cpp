@@ -90,13 +90,13 @@ uint64_t query_safe_ram_bytes() {
 #endif
 }
 
-// Cross-platform positional file reader for Tier 4 cold SSD experts.
+// Cross-platform positional file reader for Tier 4 cold SSD experts (Windows FILE_FLAG_OVERLAPPED / Linux pread + WILLNEED hints).
 struct PosFile {
 #ifdef _WIN32
     HANDLE h = INVALID_HANDLE_VALUE;
     bool open(const std::string& p) {
         h = CreateFileA(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
         return h != INVALID_HANDLE_VALUE;
     }
     void close() {
@@ -105,18 +105,30 @@ struct PosFile {
     bool read_at(uint64_t off, void* dst, size_t n) const {
         uint8_t* p = static_cast<uint8_t*>(dst);
         size_t done = 0;
+        HANDLE ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+        if (!ev) return false;
         while (done < n) {
             const DWORD want = static_cast<DWORD>(std::min<size_t>(n - done, 1u << 30));
             OVERLAPPED ov{};
             const uint64_t cur = off + done;
             ov.Offset = static_cast<DWORD>(cur & 0xFFFFFFFFull);
             ov.OffsetHigh = static_cast<DWORD>(cur >> 32);
+            ov.hEvent = ev;
+            ResetEvent(ev);
             DWORD got = 0;
-            if (!ReadFile(h, p + done, want, &got, &ov) || got == 0) return false;
+            BOOL ok = ReadFile(h, p + done, want, &got, &ov);
+            if (!ok) {
+                if (GetLastError() == ERROR_IO_PENDING) {
+                    ok = GetOverlappedResult(h, &ov, &got, TRUE);
+                }
+            }
+            if (!ok || got == 0) { CloseHandle(ev); return false; }
             done += got;
         }
+        CloseHandle(ev);
         return true;
     }
+    void advise_willneed(uint64_t, size_t) const {}
 #else
     int fd = -1;
     bool open(const std::string& p) {
@@ -135,6 +147,9 @@ struct PosFile {
             done += static_cast<size_t>(r);
         }
         return true;
+    }
+    void advise_willneed(uint64_t off, size_t n) const {
+        if (fd >= 0 && n > 0) (void)::posix_fadvise(fd, static_cast<off_t>(off), static_cast<off_t>(n), POSIX_FADV_WILLNEED);
     }
 #endif
     ~PosFile() { close(); }
@@ -350,6 +365,8 @@ struct SyGgufExperts::Impl {
     std::vector<VramSlot> slots;
     std::vector<int32_t> vram_map;   // [NL * NE] -> slot index or -1
     std::vector<uint32_t> hit_cnt;   // [NL * NE] deterministic between-step hit counter
+    std::vector<float> freq_score;   // [NL * NE] exponentially decaying Zipf frequency score
+    std::vector<int> prev_hot_exp;   // [NL * 16] last step's top-16 experts per layer for next-layer SSD prefetch hint
     uint32_t step_clock = 0;
     size_t vram_bytes_total = 0;
     bool adaptive_vram = true;
@@ -569,6 +586,8 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
     const int NL = static_cast<int>(im_->layers.size());
     im_->vram_map.assign(static_cast<size_t>(NL) * Impl::NE, -1);
     im_->hit_cnt.assign(static_cast<size_t>(NL) * Impl::NE, 0);
+    im_->freq_score.assign(static_cast<size_t>(NL) * Impl::NE, 0.0f);
+    im_->prev_hot_exp.assign(static_cast<size_t>(NL) * 16, -1);
     im_->ram_map.assign(static_cast<size_t>(NL) * Impl::NE, Impl::RamLoc{});
 
     // 1. Determine Tier-1 Hot VRAM budget (leave headroom for KV, DFly2.1, scratch, driver)
@@ -743,6 +762,8 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
             if (e < 0 || e >= Impl::NE) continue;
             const size_t key = static_cast<size_t>(moe_layer) * Impl::NE + e;
             ++im_->hit_cnt[key];
+            im_->freq_score[key] += 1.0f;
+            if (t == 0 && k < 16) im_->prev_hot_exp[static_cast<size_t>(moe_layer) * 16 + k] = e;
             const int si = im_->vram_map[key];
             if (si >= 0 && T <= 16) {
                 im_->slots[si].last_use = im_->step_clock;
@@ -794,6 +815,22 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
         }
     }
 
+    // On restricted-RAM rigs with Tier-4 cold SSD experts, issue non-blocking next-layer SSD read hints
+    // for the previously routed hot experts of layer `moe_layer + 1` while GPU + CPU compute this layer!
+    if (im_->n_ssd > 0 && moe_layer + 1 < static_cast<int>(im_->layers.size())) {
+        const int next_l = moe_layer + 1;
+        const auto& nd = im_->layers[next_l];
+        for (int k = 0; k < 16; ++k) {
+            const int pe = im_->prev_hot_exp[static_cast<size_t>(next_l) * 16 + k];
+            if (pe < 0 || pe >= Impl::NE) continue;
+            const size_t pk = static_cast<size_t>(next_l) * Impl::NE + pe;
+            if (im_->vram_map[pk] >= 0 || im_->ram_map[pk].gate != nullptr) continue;
+            im_->file.advise_willneed(nd.gate_off + static_cast<uint64_t>(pe) * nd.gate_exp_bytes, nd.gate_exp_bytes);
+            im_->file.advise_willneed(nd.up_off + static_cast<uint64_t>(pe) * nd.up_exp_bytes, nd.up_exp_bytes);
+            im_->file.advise_willneed(nd.down_off + static_cast<uint64_t>(pe) * nd.down_exp_bytes, nd.down_exp_bytes);
+        }
+    }
+
     // Execute CPU misses in parallel with GPU queue!
     std::vector<float> cpu_tmp_vec;
     float* cpu_out = zout_host_tmp;
@@ -824,43 +861,55 @@ void SyGgufExperts::commit_adapt(int n_committed, int next_pos) {
     (void)next_pos;
     if (!im_->adaptive_vram || im_->slots.empty() || n_committed <= 0) return;
     im_->step_clock += static_cast<uint32_t>(n_committed);
-    // Promote hottest RAM-resident experts every 32 committed tokens (deterministic, zero mid-step mutation!)
+    // Deterministic between-step frequency-weighted recency (LFU-decay + LRU) promotion every 32 committed tokens!
     if ((im_->step_clock & 31u) != 0u) return;
 
     const int NL = static_cast<int>(im_->layers.size());
     std::vector<uint8_t> gbuf, ubuf, dbuf, pack_tmp;
     int promoted = 0;
-    for (int L = 0; L < NL && promoted < 4; ++L) {
+    for (int L = 0; L < NL && promoted < 8; ++L) {
+        // Pick hottest non-VRAM expert (prefers RAM-resident; also allows hot SSD experts on restricted-RAM rigs!)
         int best_e = -1;
-        uint32_t best_cnt = 4;  // minimum threshold before promoting
+        float best_score = 3.0f;
         for (int e = 0; e < Impl::NE; ++e) {
             const size_t key = static_cast<size_t>(L) * Impl::NE + e;
             if (im_->vram_map[key] >= 0) continue;
-            if (im_->ram_map[key].gate == nullptr) continue;  // promote RAM-resident experts first (0 SSD stall)
-            if (im_->hit_cnt[key] > best_cnt) {
-                best_cnt = im_->hit_cnt[key];
+            const bool in_ram = (im_->ram_map[key].gate != nullptr);
+            // Slight bonus for zero-SSD-stall RAM promotion; hot SSD experts still promote when freq_score is high!
+            const float sc = im_->freq_score[key] * (in_ram ? 1.15f : 1.0f);
+            if (sc > best_score) {
+                best_score = sc;
                 best_e = e;
             }
         }
         if (best_e < 0) continue;
-        // Find LRU victim slot
+        // Pick victim in layer L with lowest frequency-weighted recency retention score:
+        //   retention(slot) = freq_score * (1 / (1 + 0.05 * age))
+        // Protects Zipf-hot experts from transient eviction while reclaiming stale cold slots!
         int victim = -1;
-        uint32_t oldest = 0xFFFFFFFFu;
+        float worst_ret = 1e30f;
         for (size_t i = 0; i < im_->slots.size(); ++i) {
             const auto& sl = im_->slots[i];
-            if (sl.layer == L && sl.last_use < oldest) {
-                oldest = sl.last_use;
+            if (sl.layer != L) continue;
+            const size_t vkey = static_cast<size_t>(sl.layer) * Impl::NE + sl.exp;
+            const float age = static_cast<float>(im_->step_clock > sl.last_use ? (im_->step_clock - sl.last_use) : 0u);
+            const float ret = (im_->freq_score[vkey] + 0.25f) / (1.0f + 0.05f * age);
+            if (ret < worst_ret) {
+                worst_ret = ret;
                 victim = static_cast<int>(i);
             }
         }
-        if (victim >= 0 && im_->load_raw_expert_host(L, best_e, gbuf, ubuf, dbuf)) {
+        // Only swap if candidate materially beats victim's retention score (hysteresis prevents thrashing!)
+        if (victim >= 0 && best_score > worst_ret * 1.5f &&
+            im_->load_raw_expert_host(L, best_e, gbuf, ubuf, dbuf)) {
             im_->upload_to_slot(victim, L, best_e, gbuf.data(), ubuf.data(), dbuf.data(), pack_tmp);
             ++im_->st.promotions;
             ++promoted;
         }
     }
-    // Gentle decay so hit counts adapt to topic shifts
+    // Gentle exponential decay so Zipf hot experts stay pinned while adapting smoothly to topic shifts
     for (auto& c : im_->hit_cnt) c >>= 1;
+    for (auto& f : im_->freq_score) f *= 0.875f;
 }
 
 const GgufExpertStats& SyGgufExperts::stats() const { return im_->st; }

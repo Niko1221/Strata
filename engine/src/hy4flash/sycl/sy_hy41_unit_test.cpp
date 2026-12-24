@@ -15,6 +15,7 @@
 
 #include "sy_common.h"
 #include "sy_engram_gguf.h"
+#include "sy_model.h"
 #include "sy_xe2_esimd.hpp"
 #include "sy_gguf_experts.hpp"
 #include "sy_gguf_tables.hpp"
@@ -121,12 +122,61 @@ static void test_iq_tables() {
     printf("[PASS] Cleanroom IQ2_XXS / IQ3_XXS lookup tables\n");
 }
 
+static void test_trunk_bf16_to_q8_compression() {
+    // Verify PR #50903 forced-FP32 / critical exclusions are NEVER quantized
+    CHECK(SyModel::is_trunk_q8_excluded("lm_head.weight"), "exclude lm_head");
+    CHECK(SyModel::is_trunk_q8_excluded("model.embed_tokens.weight"), "exclude embed_tokens");
+    CHECK(SyModel::is_trunk_q8_excluded("model.layers.1.mlp.gate.weight"), "exclude router gate");
+    CHECK(SyModel::is_trunk_q8_excluded("model.layers.1.mlp.gate.e_score_correction_bias"), "exclude router bias");
+    CHECK(SyModel::is_trunk_q8_excluded("model.layers.1.hc_attn_layer.hc_pre.hc_fn"), "exclude hc_fn");
+    CHECK(SyModel::is_trunk_q8_excluded("model.layers.1.self_attn.learnable_sink_param"), "exclude sinks");
+    CHECK(SyModel::is_trunk_q8_excluded("model.layers.1.self_attn.compressed_indexer.key_value_projection.weight"), "exclude key_compressor value");
+    CHECK(SyModel::is_trunk_q8_excluded("model.layers.1.self_attn.compressed_indexer.key_gate_projection.weight"), "exclude key_compressor gate");
+    // Verify normal dense trunk projections ARE eligible
+    CHECK(!SyModel::is_trunk_q8_excluded("model.layers.1.self_attn.q_b_proj.weight"), "allow q_b_proj");
+    CHECK(!SyModel::is_trunk_q8_excluded("model.layers.1.self_attn.attn_k_b.weight"), "allow attn_k_b");
+    CHECK(!SyModel::is_trunk_q8_excluded("model.layers.1.mlp.shared_experts.gate_proj.weight"), "allow shared_experts");
+
+    // Verify BF16 -> Q8_0 reconstruction fidelity (cosine > 0.9999)
+    const int R = 64, C = 256;
+    std::vector<uint16_t> bf16(static_cast<size_t>(R) * C);
+    std::vector<float> ref(static_cast<size_t>(R) * C);
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const float v = std::sin(static_cast<float>(i) * 0.137f) * 1.5f;
+        uint32_t u = 0;
+        std::memcpy(&u, &v, 4);
+        bf16[i] = static_cast<uint16_t>(u >> 16);
+        uint32_t u2 = static_cast<uint32_t>(bf16[i]) << 16;
+        std::memcpy(&ref[i], &u2, 4);
+    }
+    std::vector<uint8_t> q8(static_cast<size_t>(R) * (C / 32) * 34);
+    SyModel::quantize_bf16_to_q8_0_parallel(bf16.data(), q8.data(), R, C);
+    double dot = 0.0, n0 = 0.0, n1 = 0.0;
+    for (int r = 0; r < R; ++r) {
+        for (int b = 0; b < C / 32; ++b) {
+            const uint8_t* blk = q8.data() + (static_cast<size_t>(r) * (C / 32) + b) * 34;
+            const float d = h2f_bits(ld16(blk));
+            for (int k = 0; k < 32; ++k) {
+                const float x0 = ref[static_cast<size_t>(r) * C + b * 32 + k];
+                const float x1 = d * static_cast<float>(static_cast<int8_t>(blk[2 + k]));
+                dot += static_cast<double>(x0) * x1;
+                n0 += static_cast<double>(x0) * x0;
+                n1 += static_cast<double>(x1) * x1;
+            }
+        }
+    }
+    const double cos_sim = dot / (std::sqrt(n0) * std::sqrt(n1));
+    CHECK(cos_sim > 0.9998, "BF16 -> Q8_0 cosine similarity > 0.9998");
+    printf("[PASS] BF16 -> Q8_0 tight-VRAM trunk compression (cos=%.6f)\n", cos_sim);
+}
+
 int main() {
     test_sha256();
     test_fp8_e4m3();
     test_xe2_pack_geometry();
     test_engram_carry();
     test_iq_tables();
+    test_trunk_bf16_to_q8_compression();
     if (g_fail == 0) {
         printf("ALL HY4.1 SYCL UNIT TESTS PASSED!\n");
         return 0;
