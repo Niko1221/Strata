@@ -24,18 +24,22 @@ export const GLIMMER_KUJIRACHAN_GSQ_REPO = 'Kujirachan/Muse-Glimmer-1.5-30B-GSQ-
 export const GLIMMER_KUJIRACHAN_GSQ_REVISION = '9e3e604a7b647394e010210f46a21a3c8cc1be33';
 export const GLIMMER_KUJIRACHAN_UNSLOTH_REPO = 'Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF';
 export const GLIMMER_KUJIRACHAN_UNSLOTH_REVISION = 'aabba3b4719fd57174013a62edaf77c0accb6708';
+export const GLIMMER_UEP1UP_REPO = 'uep1up/Muse-Glimmer-1.5-30B-JA-EN-Abliterated-GGUF';
+export const GLIMMER_UEP1UP_REVISION = '4de17c98e4dad409ec82c5e7dad5a300746c9d3e';
 
 export const GLIMMER_GSQ_BUILDS = Object.freeze(['GSQ-RCO-IQ2_XS', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S']);
 export const GLIMMER_UNSLOTH_BUILDS = Object.freeze(['NVFP4', 'UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-Q5_K_XL', 'UD-Q6_K_XL', 'Q8_0', 'BF16']);
 export const GLIMMER_META_BUILDS = Object.freeze(['INT4-Q4_K']);
 export const GLIMMER_KUJIRACHAN_GSQ_BUILDS = Object.freeze(['GSQ-RCO-CHiPS-IQ2_XS', 'GSQ-RCO-CHiPS-IQ2_S', 'GSQ-RCO-CHiPS-IQ3_XXS', 'GSQ-RCO-CHiPS-IQ3_S']);
 export const GLIMMER_KUJIRACHAN_UNSLOTH_BUILDS = Object.freeze(['CHiPS-NVFP4', 'CHiPS-UD-Q4_K_XL', 'CHiPS-UD-IQ4_XS', 'CHiPS-UD-Q5_K_XL', 'CHiPS-UD-Q6_K_XL', 'CHiPS-Q8_0', 'CHiPS-BF16']);
+export const GLIMMER_UEP1UP_BUILDS = Object.freeze(['JA-EN-IQ2_M', 'JA-EN-Dyn-Q3_K_XL', 'JA-EN-QAT-Q4_K', 'JA-EN-Dyn-Q5_K_XL', 'JA-EN-Q8_0']);
 export const GLIMMER_MODELS = Object.freeze([
   ...GLIMMER_GSQ_BUILDS,
   ...GLIMMER_UNSLOTH_BUILDS,
   ...GLIMMER_META_BUILDS,
   ...GLIMMER_KUJIRACHAN_GSQ_BUILDS,
   ...GLIMMER_KUJIRACHAN_UNSLOTH_BUILDS,
+  ...GLIMMER_UEP1UP_BUILDS,
 ]);
 
 export const GLIMMER_DRAFT_KEY = 'glimmer_draft';
@@ -72,6 +76,14 @@ export const GLIMMER_KUJIRACHAN_UNSLOTH_FILES = Object.freeze({
   'Muse-Glimmer-1.5-30B-CHiPS-Abliterated-BF16.gguf': Object.freeze({ bytes: 55_725_521_120, sha256: '8a352f151aae1acd5d1374f2dc4638635e9320432bc53083449d252f69f00124' }),
 });
 
+export const GLIMMER_UEP1UP_FILES = Object.freeze({
+  'Muse-Glimmer-1.5-30B-JA-EN-Abliterated-IQ2_M.gguf': Object.freeze({ bytes: 10_202_399_712, sha256: '05b6f457e0c25847f36dae2ac4f972f86914fe421a95fb229f4b053aae135473' }),
+  'Muse-Glimmer-1.5-30B-JA-EN-Abliterated-Dyn-Q3_K_XL.gguf': Object.freeze({ bytes: 14_115_152_608, sha256: '607a9c94f5aa02fa7e5433af09d79833a0b83a3b1d0509321a18dbec9d9be71a' }),
+  'Muse-Glimmer-1.5-30B-JA-EN-Abliterated-QAT-Q4_K.gguf': Object.freeze({ bytes: 15_686_273_440, sha256: '5341f49eb4c5988bb51ef06f052313a2b13e235976cebe159828a9abce381772' }),
+  'Muse-Glimmer-1.5-30B-JA-EN-Abliterated-Dyn-Q5_K_XL.gguf': Object.freeze({ bytes: 21_777_060_576, sha256: 'a6a9ba2050d8adf0f8092ce79bf06deb22cec0064a6d85954f808904640c3fbb' }),
+  'Muse-Glimmer-1.5-30B-JA-EN-Abliterated-Q8_0.gguf': Object.freeze({ bytes: 29_612_982_752, sha256: '63d9cf41692ffb80a172f866e4294deffcce2a3776c43d7c41bb9c286d849ead' }),
+});
+
 export const GLIMMER_BUILD_FILES = Object.freeze({
   'GSQ-RCO-IQ2_XS': 'Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf',
   'GSQ-RCO-IQ2_S': 'Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S.gguf',
@@ -96,6 +108,11 @@ export const GLIMMER_BUILD_FILES = Object.freeze({
   'CHiPS-UD-Q6_K_XL': 'Muse-Glimmer-1.5-30B-CHiPS-Abliterated-UD-Q6_K_XL.gguf',
   'CHiPS-Q8_0': 'Muse-Glimmer-1.5-30B-CHiPS-Abliterated-Q8_0.gguf',
   'CHiPS-BF16': 'Muse-Glimmer-1.5-30B-CHiPS-Abliterated-BF16.gguf',
+  'JA-EN-IQ2_M': 'Muse-Glimmer-1.5-30B-JA-EN-Abliterated-IQ2_M.gguf',
+  'JA-EN-Dyn-Q3_K_XL': 'Muse-Glimmer-1.5-30B-JA-EN-Abliterated-Dyn-Q3_K_XL.gguf',
+  'JA-EN-QAT-Q4_K': 'Muse-Glimmer-1.5-30B-JA-EN-Abliterated-QAT-Q4_K.gguf',
+  'JA-EN-Dyn-Q5_K_XL': 'Muse-Glimmer-1.5-30B-JA-EN-Abliterated-Dyn-Q5_K_XL.gguf',
+  'JA-EN-Q8_0': 'Muse-Glimmer-1.5-30B-JA-EN-Abliterated-Q8_0.gguf',
 });
 
 export function glimmerDownloadUrl(buildOrFile) {
@@ -108,6 +125,9 @@ export function glimmerDownloadUrl(buildOrFile) {
   }
   if (filename in GLIMMER_KUJIRACHAN_UNSLOTH_FILES || /CHiPS-Abliterated-/i.test(filename)) {
     return `https://huggingface.co/${GLIMMER_KUJIRACHAN_UNSLOTH_REPO}/resolve/${GLIMMER_KUJIRACHAN_UNSLOTH_REVISION}/${filename}`;
+  }
+  if (filename in GLIMMER_UEP1UP_FILES || /JA-EN-Abliterated-/i.test(filename)) {
+    return `https://huggingface.co/${GLIMMER_UEP1UP_REPO}/resolve/${GLIMMER_UEP1UP_REVISION}/${filename}`;
   }
   if (GLIMMER_UNSLOTH_BUILDS.some(b => GLIMMER_BUILD_FILES[b] === filename)) {
     return `https://huggingface.co/${GLIMMER_UNSLOTH_REPO}/resolve/${GLIMMER_UNSLOTH_REVISION}/${filename}`;

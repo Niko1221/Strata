@@ -95,7 +95,7 @@ def plan(
     elif total_vram >= 15.0:
         use_dflash = True
     elif total_vram >= 11.5:
-        use_dflash = chosen_build in ("GSQ-RCO-IQ2_XS", "GSQ-RCO-CHiPS-IQ2_XS")
+        use_dflash = chosen_build in ("GSQ-RCO-IQ2_XS", "GSQ-RCO-CHiPS-IQ2_XS", "JA-EN-IQ2_M")
     else:
         use_dflash = False
 

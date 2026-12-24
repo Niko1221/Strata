@@ -1,6 +1,6 @@
 """Meta Muse-Glimmer 1.5 30B (`strata-glimmer`) family metadata, quant catalog, and source helpers.
 
-Ordering policy: ISTA-DASLab (GSQ-RCO) -> Unsloth -> Meta official INT4-Q4_K -> Kujirachan CHiPS-Abliterated (GSQ-RCO & Unsloth).
+Ordering policy: ISTA-DASLab (GSQ-RCO) -> Unsloth -> Meta official INT4-Q4_K -> Kujirachan CHiPS-Abliterated (GSQ-RCO & Unsloth) -> uep1up JA-EN Abliterated.
 Single-line release flip: update `GSQ_REPO` (and `terminal/data/glimmer-sources.json`).
 """
 
@@ -18,7 +18,7 @@ SHAPE = "glimmer"
 COMPONENT = "strata-glimmer"
 EXE = "strata-glimmer.exe" if os.name == "nt" else "strata-glimmer"
 TITLE = "Meta Muse-Glimmer 1.5 30B"
-BY = "Meta Superintelligence Labs (GSQ-RCO, Unsloth, Meta official, and Kujirachan CHiPS-Abliterated GGUF packs)"
+BY = "Meta Superintelligence Labs (GSQ-RCO, Unsloth, Meta official, Kujirachan CHiPS-Abliterated, and uep1up JA-EN Abliterated GGUF packs)"
 ORIGINAL_REPO = "meta-models/Muse-Glimmer-1.5-30B"
 
 # ---- Single-place HF repo configuration ----
@@ -32,6 +32,8 @@ KUJIRACHAN_GSQ_REPO = "Kujirachan/Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated
 KUJIRACHAN_GSQ_REVISION = "9e3e604a7b647394e010210f46a21a3c8cc1be33"
 KUJIRACHAN_UNSLOTH_REPO = "Kujirachan/Muse-Glimmer-1.5-30B-CHiPS-Abliterated-GGUF"
 KUJIRACHAN_UNSLOTH_REVISION = "aabba3b4719fd57174013a62edaf77c0accb6708"
+UEP1UP_REPO = "uep1up/Muse-Glimmer-1.5-30B-JA-EN-Abliterated-GGUF"
+UEP1UP_REVISION = "4de17c98e4dad409ec82c5e7dad5a300746c9d3e"
 
 # ---- GSQ-RCO 4-pack + companions (ISTA-DASLab, primary recommended tier) ----
 GSQ_BUILDS = ("GSQ-RCO-IQ2_XS", "GSQ-RCO-IQ2_S", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")
@@ -232,6 +234,49 @@ for _kb in KUJIRACHAN_UNSLOTH_BUILDS:
     _q = _kb.removeprefix("CHiPS-")
     BUILD_ALIASES[f"CHIPS-ABLITERATED-{_q}"] = _kb
 
+# ---- uep1up bilingual JA-EN (+ verified ZH) Abliterated GGUFs (uep1up/Muse-Glimmer-1.5-30B-JA-EN-Abliterated-GGUF) ----
+UEP1UP_PRIMARY_BUILDS = (
+    "JA-EN-IQ2_M",
+    "JA-EN-Dyn-Q3_K_XL",
+    "JA-EN-QAT-Q4_K",
+    "JA-EN-Dyn-Q5_K_XL",
+    "JA-EN-Q8_0",
+)
+UEP1UP_EXTENDED_BUILDS = (
+    "JA-EN-IQ3_M",
+    "JA-EN-IQ4_XS",
+    "JA-EN-Q4_K_M",
+    "JA-EN-Q6_K",
+)
+UEP1UP_BUILDS = UEP1UP_PRIMARY_BUILDS + UEP1UP_EXTENDED_BUILDS
+UEP1UP_FILENAMES = {
+    "JA-EN-IQ2_M": "Muse-Glimmer-1.5-30B-JA-EN-Abliterated-IQ2_M.gguf",
+    "JA-EN-IQ3_M": "Muse-Glimmer-1.5-30B-JA-EN-Abliterated-IQ3_M.gguf",
+    "JA-EN-Dyn-Q3_K_XL": "Muse-Glimmer-1.5-30B-JA-EN-Abliterated-Dyn-Q3_K_XL.gguf",
+    "JA-EN-IQ4_XS": "Muse-Glimmer-1.5-30B-JA-EN-Abliterated-IQ4_XS.gguf",
+    "JA-EN-QAT-Q4_K": "Muse-Glimmer-1.5-30B-JA-EN-Abliterated-QAT-Q4_K.gguf",
+    "JA-EN-Q4_K_M": "Muse-Glimmer-1.5-30B-JA-EN-Abliterated-Q4_K_M.gguf",
+    "JA-EN-Dyn-Q5_K_XL": "Muse-Glimmer-1.5-30B-JA-EN-Abliterated-Dyn-Q5_K_XL.gguf",
+    "JA-EN-Q6_K": "Muse-Glimmer-1.5-30B-JA-EN-Abliterated-Q6_K.gguf",
+    "JA-EN-Q8_0": "Muse-Glimmer-1.5-30B-JA-EN-Abliterated-Q8_0.gguf",
+}
+UEP1UP_FILES = {
+    "Muse-Glimmer-1.5-30B-JA-EN-Abliterated-IQ2_M.gguf": (10_202_399_712, "05b6f457e0c25847f36dae2ac4f972f86914fe421a95fb229f4b053aae135473"),
+    "Muse-Glimmer-1.5-30B-JA-EN-Abliterated-IQ3_M.gguf": (13_343_622_368, "1bfc12a1ac875e4b828cc859ed6f5202d29eccace5445807f9e7a9cc4337ccc0"),
+    "Muse-Glimmer-1.5-30B-JA-EN-Abliterated-Dyn-Q3_K_XL.gguf": (14_115_152_608, "607a9c94f5aa02fa7e5433af09d79833a0b83a3b1d0509321a18dbec9d9be71a"),
+    "Muse-Glimmer-1.5-30B-JA-EN-Abliterated-IQ4_XS.gguf": (15_218_454_080, "77b71362ded8b7a4fba5d2a4b1d90480202a4be1d7244081eba96f740c323243"),
+    "Muse-Glimmer-1.5-30B-JA-EN-Abliterated-QAT-Q4_K.gguf": (15_686_273_440, "5341f49eb4c5988bb51ef06f052313a2b13e235976cebe159828a9abce381772"),
+    "Muse-Glimmer-1.5-30B-JA-EN-Abliterated-Q4_K_M.gguf": (16_935_316_032, "facd00620a7bdcedcb5ba806af38d8cb1b0a937888f404eda0f4c40270f12164"),
+    "Muse-Glimmer-1.5-30B-JA-EN-Abliterated-Dyn-Q5_K_XL.gguf": (21_777_060_576, "a6a9ba2050d8adf0f8092ce79bf06deb22cec0064a6d85954f808904640c3fbb"),
+    "Muse-Glimmer-1.5-30B-JA-EN-Abliterated-Q6_K.gguf": (22_867_240_160, "23ff71ccece56e90bc2bec42a895ff6a9c7522cd2ae5da19c45c4a656ebd6f03"),
+    "Muse-Glimmer-1.5-30B-JA-EN-Abliterated-Q8_0.gguf": (29_612_982_752, "63d9cf41692ffb80a172f866e4294deffcce2a3776c43d7c41bb9c286d849ead"),
+}
+UEP1UP_FILE_BYTES = {k: v[0] for k, v in UEP1UP_FILES.items()}
+for _ub in UEP1UP_BUILDS:
+    _q = _ub.removeprefix("JA-EN-").upper()
+    BUILD_ALIASES[f"JA-EN-ABLITERATED-{_q}"] = _ub
+    BUILD_ALIASES[f"UEP1UP-{_q}"] = _ub
+
 # ---- Default DFlash-2 & Vision companions (hosted in ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) ----
 DFLASH_FILE = "dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf"
 DFLASH_FILES = (
@@ -251,19 +296,20 @@ MMPROJ_FILES = (
     "mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
 )
 
-#: Ordered catalog: ISTA-DASLab GSQ-RCO -> Unsloth -> Meta official -> Kujirachan CHiPS-Abliterated (GSQ-RCO & Unsloth)
-BUILDS = GSQ_BUILDS + UNSLOTH_PRIMARY_BUILDS + META_BUILDS + KUJIRACHAN_GSQ_BUILDS + KUJIRACHAN_UNSLOTH_PRIMARY_BUILDS
-ALL_BUILDS = GSQ_BUILDS + UNSLOTH_BUILDS + META_BUILDS + KUJIRACHAN_GSQ_BUILDS + KUJIRACHAN_UNSLOTH_BUILDS
-EXTENDED_BUILDS = UNSLOTH_EXTENDED_BUILDS + KUJIRACHAN_UNSLOTH_EXTENDED_BUILDS
+#: Ordered catalog: ISTA-DASLab GSQ-RCO -> Unsloth -> Meta official -> Kujirachan CHiPS-Abliterated -> uep1up JA-EN Abliterated
+BUILDS = GSQ_BUILDS + UNSLOTH_PRIMARY_BUILDS + META_BUILDS + KUJIRACHAN_GSQ_BUILDS + KUJIRACHAN_UNSLOTH_PRIMARY_BUILDS + UEP1UP_PRIMARY_BUILDS
+ALL_BUILDS = GSQ_BUILDS + UNSLOTH_BUILDS + META_BUILDS + KUJIRACHAN_GSQ_BUILDS + KUJIRACHAN_UNSLOTH_BUILDS + UEP1UP_BUILDS
+EXTENDED_BUILDS = UNSLOTH_EXTENDED_BUILDS + KUJIRACHAN_UNSLOTH_EXTENDED_BUILDS + UEP1UP_EXTENDED_BUILDS
 DEFAULT_BUILD = "GSQ-RCO-IQ3_S"
 
-MODEL_FILES = {**GSQ_FILENAMES, **UNSLOTH_FILENAMES, **META_FILENAMES, **KUJIRACHAN_GSQ_FILENAMES, **KUJIRACHAN_UNSLOTH_FILENAMES}
-FILE_PINS = {**GSQ_FILES, **UNSLOTH_FILES, **META_FILES, **KUJIRACHAN_GSQ_FILES, **KUJIRACHAN_UNSLOTH_FILES}
+MODEL_FILES = {**GSQ_FILENAMES, **UNSLOTH_FILENAMES, **META_FILENAMES, **KUJIRACHAN_GSQ_FILENAMES, **KUJIRACHAN_UNSLOTH_FILENAMES, **UEP1UP_FILENAMES}
+FILE_PINS = {**GSQ_FILES, **UNSLOTH_FILES, **META_FILES, **KUJIRACHAN_GSQ_FILES, **KUJIRACHAN_UNSLOTH_FILES, **UEP1UP_FILES}
 FILE_BYTES = {
     **{k: v[0] for k, v in GSQ_FILES.items()},
     **UNSLOTH_FILE_BYTES,
     **META_FILE_BYTES,
     **KUJIRACHAN_FILE_BYTES,
+    **UEP1UP_FILE_BYTES,
 }
 
 BUILD_ABOUT = {
@@ -290,6 +336,11 @@ BUILD_ABOUT = {
     "CHiPS-UD-Q6_K_XL": "Kujirachan CHiPS-Abliterated UD-Q6_K_XL (24.44 GiB): abliterated near-lossless 6-bit build for 32 GB+ cards; shares DFlash-2 & Vision",
     "CHiPS-Q8_0": "Kujirachan CHiPS-Abliterated Q8_0 (27.58 GiB): abliterated 8-bit reference-tier quant for 32 GB+ / UMA systems; shares DFlash-2 & Vision",
     "CHiPS-BF16": "Kujirachan CHiPS-Abliterated BF16 (51.90 GiB): abliterated full bfloat16 weights for 64-128 GB UMA / multi-GPU rigs; shares DFlash-2 & Vision",
+    "JA-EN-IQ2_M": "uep1up JA-EN Abliterated IQ2_M (9.50 GiB, full 52-layer JA+EN imatrix): compact bilingual EN/JA (+ZH) abliterated floor for 12 GB GPUs / 16 GB Macs; shares DFlash-2 & Vision",
+    "JA-EN-Dyn-Q3_K_XL": "uep1up JA-EN Abliterated Dyn-Q3_K_XL (13.15 GiB, 52-layer JA+EN imatrix): dynamic mixed-precision bilingual abliterated build for 16-24 GB cards / 24 GB Macs; shares DFlash-2 & Vision",
+    "JA-EN-QAT-Q4_K": "uep1up JA-EN Abliterated QAT-Q4_K (14.61 GiB, KL 0.0563): bilingual EN/JA (+ZH) abliterated on Meta QAT INT4 grid for 24 GB cards / 32 GB Macs; shares DFlash-2 & Vision",
+    "JA-EN-Dyn-Q5_K_XL": "uep1up JA-EN Abliterated Dyn-Q5_K_XL (20.28 GiB, 52-layer JA+EN imatrix): dynamic 5-bit bilingual abliterated build for 24-32 GB cards / 32-48 GB Macs; shares DFlash-2 & Vision",
+    "JA-EN-Q8_0": "uep1up JA-EN Abliterated Q8_0 (27.58 GiB): 8-bit reference-tier bilingual abliterated build for 32-48 GB+ / UMA systems; shares DFlash-2 & Vision",
 }
 for _ext in UNSLOTH_EXTENDED_BUILDS:
     _gib = UNSLOTH_FILE_BYTES[UNSLOTH_FILENAMES[_ext]] / (1024 ** 3)
@@ -298,6 +349,10 @@ for _ext in KUJIRACHAN_UNSLOTH_EXTENDED_BUILDS:
     _gib = KUJIRACHAN_FILE_BYTES[KUJIRACHAN_UNSLOTH_FILENAMES[_ext]] / (1024 ** 3)
     _base_q = _ext.removeprefix("CHiPS-")
     BUILD_ABOUT[_ext] = f"Kujirachan CHiPS-Abliterated {_base_q} ({_gib:.2f} GiB): abliterated community Muse-Glimmer 1.5 GGUF pack"
+for _ext in UEP1UP_EXTENDED_BUILDS:
+    _gib = UEP1UP_FILE_BYTES[UEP1UP_FILENAMES[_ext]] / (1024 ** 3)
+    _base_q = _ext.removeprefix("JA-EN-")
+    BUILD_ABOUT[_ext] = f"uep1up JA-EN Abliterated {_base_q} ({_gib:.2f} GiB): bilingual EN/JA (+ZH) abliterated community Muse-Glimmer 1.5 GGUF pack"
 
 BUILD_CREDIT = {
     **{b: "GSQ + RCO by IST Austria DASLab, Apache-2.0" for b in GSQ_BUILDS},
@@ -305,6 +360,7 @@ BUILD_CREDIT = {
     "INT4-Q4_K": "Meta official GGUF, Apache-2.0",
     **{b: "CHiPS-Abliterated by Kujirachan (GSQ-RCO by IST Austria DASLab), Apache-2.0" for b in KUJIRACHAN_GSQ_BUILDS},
     **{b: "CHiPS-Abliterated by Kujirachan (Unsloth GGUF base), Apache-2.0" for b in KUJIRACHAN_UNSLOTH_BUILDS},
+    **{b: "JA-EN Abliterated (bilingual EN/JA + ZH, KL 0.0563) by uep1up, Apache-2.0" for b in UEP1UP_BUILDS},
 }
 
 LICENSE_NOTE = "Apache-2.0 (+ Meta Muse Glimmer 1.5 USAGE_POLICY.md)"
@@ -529,6 +585,8 @@ def urls_for(filename: str, src: str | None = None) -> list[str]:
         return [f"{hf_base(kujirachan_gsq_repo(), kujirachan_gsq_revision())}/{filename}"]
     if filename in KUJIRACHAN_UNSLOTH_FILES or filename in KUJIRACHAN_UNSLOTH_FILENAMES.values():
         return [f"{hf_base(kujirachan_unsloth_repo(), kujirachan_unsloth_revision())}/{filename}"]
+    if filename in UEP1UP_FILES or filename in UEP1UP_FILENAMES.values():
+        return [f"{hf_base(uep1up_repo(), uep1up_revision())}/{filename}"]
     if filename in UNSLOTH_FILES or filename in UNSLOTH_FILENAMES.values():
         return [f"{hf_base(UNSLOTH_REPO, UNSLOTH_REVISION)}/{filename}"]
     return [f"{hf_base(COMPANION_REPO, COMPANION_REVISION)}/{filename}"]
@@ -559,6 +617,8 @@ def build_repo(build: str) -> tuple[str, str, str]:
         return kujirachan_gsq_repo(), kujirachan_gsq_revision(), KUJIRACHAN_GSQ_FILENAMES[b]
     if b in KUJIRACHAN_UNSLOTH_FILENAMES:
         return kujirachan_unsloth_repo(), kujirachan_unsloth_revision(), KUJIRACHAN_UNSLOTH_FILENAMES[b]
+    if b in UEP1UP_FILENAMES:
+        return uep1up_repo(), uep1up_revision(), UEP1UP_FILENAMES[b]
     if b in UNSLOTH_FILENAMES:
         return UNSLOTH_REPO, UNSLOTH_REVISION, UNSLOTH_FILENAMES[b]
     if b in META_FILENAMES:
@@ -584,6 +644,8 @@ def sources_doc() -> dict:
             "kujirachan_gsq_revision": KUJIRACHAN_GSQ_REVISION,
             "kujirachan_unsloth_repo": KUJIRACHAN_UNSLOTH_REPO,
             "kujirachan_unsloth_revision": KUJIRACHAN_UNSLOTH_REVISION,
+            "uep1up_repo": UEP1UP_REPO,
+            "uep1up_revision": UEP1UP_REVISION,
         }
 
 
@@ -621,6 +683,18 @@ def kujirachan_unsloth_revision() -> str:
     doc = sources_doc()
     rev = str(doc.get("kujirachan_unsloth_revision") or "").strip()
     return rev or KUJIRACHAN_UNSLOTH_REVISION
+
+
+def uep1up_repo() -> str:
+    doc = sources_doc()
+    repo = str(doc.get("uep1up_repo") or "").strip()
+    return repo or UEP1UP_REPO
+
+
+def uep1up_revision() -> str:
+    doc = sources_doc()
+    rev = str(doc.get("uep1up_revision") or "").strip()
+    return rev or UEP1UP_REVISION
 
 
 def released() -> bool:

@@ -888,6 +888,7 @@ HF_REVISIONS[glimmer_family.UNSLOTH_REPO] = glimmer_family.UNSLOTH_REVISION
 HF_REVISIONS[glimmer_family.COMPANION_REPO] = glimmer_family.COMPANION_REVISION
 HF_REVISIONS[glimmer_family.KUJIRACHAN_GSQ_REPO] = glimmer_family.KUJIRACHAN_GSQ_REVISION
 HF_REVISIONS[glimmer_family.KUJIRACHAN_UNSLOTH_REPO] = glimmer_family.KUJIRACHAN_UNSLOTH_REVISION
+HF_REVISIONS[glimmer_family.UEP1UP_REPO] = glimmer_family.UEP1UP_REVISION
 HY4_FAMILIES = {
     hy4_family.FAMILY: {
         "title": hy4_family.TITLE, "by": hy4_family.BY, "tag": hy4_family.TAG, "name": hy4_family.FAMILY, "arch": hy4_family.ARCH, "hy4": True, "vision": hy4_family.DEFAULT_VISION,
@@ -1038,6 +1039,7 @@ REPO_PINS = {
     glimmer_family.COMPANION_REPO: glimmer_family.META_FILES,
     glimmer_family.KUJIRACHAN_GSQ_REPO: glimmer_family.KUJIRACHAN_GSQ_FILES,
     glimmer_family.KUJIRACHAN_UNSLOTH_REPO: glimmer_family.KUJIRACHAN_UNSLOTH_FILES,
+    glimmer_family.UEP1UP_REPO: glimmer_family.UEP1UP_FILES,
 }
 # the files of a repository at a commit other than HF_REVISIONS' (UNSLOTH_V31_REVISION): (repository, commit) -> name -> (bytes, sha256); file_pin looks here first
 REV_PINS = {(UNSLOTH_REPO, UNSLOTH_V31_REVISION): {**UNSLOTH_V31_SHARDS, **UNSLOTH_Q4_V31_SHARDS}}
@@ -16180,7 +16182,7 @@ GLIMMER_FAMILIES = {
         "glimmer": True,
         "vision": True,
         "about": "Meta Muse-Glimmer 1.5 30B dense multimodal reasoning model (DFlash-2 speculative drafter, ViT-G/14 vision, 1M-token context, C1-C64 continuous batching): "
-                 "GSQ-RCO (IQ2_XS..IQ3_S), Unsloth, Meta, and Kujirachan CHiPS-Abliterated GGUF packs from 8 GB hybrid up to 119 GB UMA",
+                 "GSQ-RCO (IQ2_XS..IQ3_S), Unsloth, Meta, Kujirachan CHiPS-Abliterated, and uep1up JA-EN Abliterated GGUF packs from 8 GB hybrid up to 119 GB UMA",
         "license": glimmer_family.LICENSE_NOTE,
         "models": {b: {"about": glimmer_family.BUILD_ABOUT[b], "ram_gb": glimmer_fit.MIN_RAM_GIB, "format": "gguf",
                        "credit": glimmer_family.BUILD_CREDIT.get(b)} for b in glimmer_family.BUILDS},
