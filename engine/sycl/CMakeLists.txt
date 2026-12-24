@@ -630,6 +630,11 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
     --unset=STRATA_SYCL_BMG_ROUTED_EXPERTS $<TARGET_FILE:bmg_expert_rows_parity>)
   set_tests_properties(bmg_expert_rows_parity PROPERTIES SKIP_RETURN_CODE 77)
 
+  # Build b70_xmx_parity by default so CTest can run it. With parity off it stays on demand for --bench.
+  set_property(TARGET b70_xmx_parity PROPERTY EXCLUDE_FROM_ALL FALSE)
+  add_test(NAME b70_xmx_parity COMMAND b70_xmx_parity)
+  set_tests_properties(b70_xmx_parity PROPERTIES SKIP_RETURN_CODE 77)
+
   # Host-only proposal contracts of the gated MTP proposal; no SYCL runtime or GPU library needed.
   add_executable(gated_proposal_test ${STRATA_ROOT}/src/core/gated_proposal_test.cpp)
   target_include_directories(gated_proposal_test PRIVATE ${STRATA_ROOT}/include)
