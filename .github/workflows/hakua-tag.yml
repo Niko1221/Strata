@@ -12,7 +12,7 @@ on:
         type: boolean
         default: false
       prepare_draft:
-        description: Create an unpublished draft on the approved main commit from a previously reviewed six-file bundle
+        description: Create an unpublished draft on the approved main commit from a previously reviewed seven-file bundle
         type: boolean
         default: false
       release_sha:
@@ -24,7 +24,7 @@ on:
         type: string
         default: ''
       bundle_attempt:
-        description: Exact run attempt that uploaded the approved six-file artifact
+        description: Exact run attempt that uploaded the approved seven-file artifact
         type: string
         default: ''
       bundle_sha:
@@ -36,7 +36,7 @@ on:
         type: string
         default: ''
       sums_sha256:
-        description: Reviewed SHA-256 of the complete five-row SHA256SUMS file
+        description: Reviewed SHA-256 of the complete six-row SHA256SUMS file
         type: string
         default: ''
 
@@ -137,7 +137,7 @@ jobs:
           check(api('git/ref/heads/main')['object']['sha'] == env['GITHUB_SHA'], 'main moved before verification')
           manifest = json.loads(Path('docs/data/release.json').read_text())
           check(manifest['windows_qualified'] is True and manifest['additional_assets_qualified'] is True
-                and len(manifest['additional_assets']) == 3, 'Both explicit release approvals are required')
+                and len(manifest['additional_assets']) == 4, 'Both explicit release approvals are required')
           receipt = Path(f'docs/data/hakua-{tag}.SHA256SUMS').read_bytes()
           check(hashlib.sha256(receipt).hexdigest() == env['RECEIPT_PIN'], 'Reviewed receipt differs from release commit')
 
@@ -169,7 +169,7 @@ jobs:
           artifact-ids: ${{ inputs.bundle_artifact_id }}
           merge-multiple: true
           path: ${{ runner.temp }}/reviewed
-      - name: Inspect the five payloads and their exact frozen receipt without release access
+      - name: Inspect the six payloads and their exact frozen receipt without release access
         if: github.event_name == 'workflow_dispatch' && inputs.prepare_draft
         env:
           TAG: ${{ steps.route.outputs.tag }}
@@ -209,7 +209,7 @@ jobs:
           artifact-ids: ${{ inputs.bundle_artifact_id }}
           merge-multiple: true
           path: ${{ runner.temp }}/reviewed
-      - name: Create one new unpublished draft and upload the six frozen assets
+      - name: Create one new unpublished draft and upload the seven frozen assets
         if: github.event_name == 'workflow_dispatch' && inputs.prepare_draft
         id: create
         env:
@@ -225,13 +225,13 @@ jobs:
           [[ $GITHUB_REF == refs/heads/main && $GITHUB_SHA == "$EXPECTED_SHA" && $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           gh api -H 'Accept: application/vnd.github.raw+json' "$api/contents/docs/data/release.json?ref=$GITHUB_SHA" > approved.json
           jq -e --arg tag "$tag" '.tag==$tag and .distribution=="unsigned-manual" and .windows_qualified==true and
-            .additional_assets_qualified==true and (.assets|length)==3 and (.additional_assets|length)==3' approved.json >/dev/null
+            .additional_assets_qualified==true and (.assets|length)==3 and (.additional_assets|length)==4' approved.json >/dev/null
           gh api -H 'Accept: application/vnd.github.raw+json' "$api/contents/docs/data/hakua-$tag.SHA256SUMS?ref=$GITHUB_SHA" > approved.sums
           test "$(sha256sum approved.sums | cut -d' ' -f1)" = "$RECEIPT_PIN"
           cmp approved.sums "$bundle/SHA256SUMS"
           jq -r '.assets[], .additional_assets[]' approved.json | LC_ALL=C sort > approved.names
           diff -u approved.names <(find "$bundle" -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
-          test "$(find "$bundle" -mindepth 1 | wc -l)" -eq 6
+          test "$(find "$bundle" -mindepth 1 | wc -l)" -eq 7
           (cd "$bundle" && sha256sum --strict --check SHA256SUMS)
 
           # Never update or reuse a draft, overwrite an asset or create a Git ref.
@@ -253,11 +253,11 @@ jobs:
 
           ## Ubuntu x86_64
 
-          Choose the Flash-Next or Q4 Lite archive for the model geometry. Both archives include the CUDA runtime.
+          For the browser UI and both engines on Ubuntu 24.04, verify the Ubuntu All-in-One archive against SHA256SUMS, extract it into an empty folder, run ./start-strata.sh and open the local address printed in the terminal. The Flash Next and Q4 Lite archives are also available separately.
 
           ## 日本語
 
-          Windows では All-in-One ZIP を SHA256SUMS と照合し、すべて展開して Start-Strata.cmd を開いてください。通常のセットアップ版とポータブル版はアプリ本体用です。Ubuntu ではモデルに合う Flash-Next 版または Q4 Lite 版を選びます。
+          Windows では All-in-One ZIP を SHA256SUMS と照合し、すべて展開して Start-Strata.cmd を開いてください。通常のセットアップ版とポータブル版はアプリ本体用です。Ubuntu 24.04 では Ubuntu 用 All-in-One を照合後、空のフォルダーに展開し、./start-strata.sh を実行して端末に表示されたアドレスをブラウザーで開きます。
 
           Unsigned manual distribution. NVIDIA drivers and model weights are separate. CUDA targets are SM86 and SM120.
           NOTES
@@ -354,7 +354,7 @@ jobs:
           release = json.loads(Path('release.json').read_text())
           version = release['product_version']
           folder = Path('files')
-          aio, ubuntu_flash, ubuntu_q4 = release['additional_assets']
+          aio, ubuntu_flash, ubuntu_q4, ubuntu_app = release['additional_assets']
           package = version + '-windows-x86_64-cuda-cuda13'
           geometries = ['flash_next', 'q4_lite']
           cuda = ['cudart64_13.dll', 'cublas64_13.dll', 'cublasLt64_13.dll']
@@ -437,6 +437,7 @@ jobs:
               files.update({dll: members['cuda/' + dll] for dll in cuda})
               component(files, {n[len(prefix):]: v for n,v in meta.items() if n.startswith(prefix)}, shape, 'windows')
           check(expected == members.keys(), 'unexpected All-in-One content')
+          expected_linux = {}
           for shape, name in zip(geometries, [ubuntu_flash, ubuntu_q4]):
               files, meta, seen = {}, {}, set()
               with tarfile.open(folder / name, 'r|gz') as archive:
@@ -445,8 +446,25 @@ jobs:
                       check(entry.isfile() and (entry.name != 'strata' or entry.mode & 0o111), 'invalid Ubuntu archive entry')
                       with archive.extractfile(entry) as stream:
                           files[entry.name], meta[entry.name] = read(stream, entry.name, entry.size)
+              root = 'components/' + ('shapes/q4_lite/' if shape == 'q4_lite' else '') + 'engine/'
+              prefix = root + version + '-linux-x86_64-cuda-cuda13/'
+              expected_linux.update({prefix + key: value for key, value in files.items()})
               del files['engine-component.json']
               component(files, meta, shape, 'linux')
+          actual_linux, seen = {}, set()
+          programs = {'start-strata.sh', 'node/node', 'control/python/bin/python3', 'control/python/bin/python3.12'}
+          programs.update(n for n in expected_linux if n.endswith('/strata'))
+          with tarfile.open(folder / ubuntu_app, 'r|gz') as archive:
+              for entry in archive:
+                  safe(entry.name, seen)
+                  check(entry.isfile() and not entry.mode & 0o7000, 'invalid Ubuntu app member')
+                  if entry.name in programs:
+                      check(entry.mode & 0o100, 'Ubuntu program lost executable bit')
+                  if entry.name.startswith('components/'):
+                      with archive.extractfile(entry) as stream:
+                          actual_linux[entry.name], _ = read(stream, entry.name, entry.size)
+          check(actual_linux == expected_linux and {n.casefold() for n in programs} <= seen,
+                'Ubuntu All-in-One differs from standalone engines or lacks a program')
           check(len(sources) == 1, 'mixed engine revisions')
           print('Verified the Windows bundle and both Ubuntu components from', sources.pop())
           PY
@@ -576,8 +594,7 @@ jobs:
           gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir "$files"
           diff -u <(jq -r '.assets[]' docs/data/release.json | sort) <(ls -1 "$files" | sort)
           python tools/release/updater_gate.py "$GITHUB_REF_NAME" "$files"
-          # The old verifier accepts only the five v0.12.1 files. Retain
-          # its package checks and freeze every asset except SHA256SUMS itself.
+          # Compare every payload with the frozen receipt before inspecting packages.
           cmp "docs/data/hakua-$GITHUB_REF_NAME.SHA256SUMS" "$files/SHA256SUMS"
           (cd "$files" && sha256sum --strict --check SHA256SUMS)
           diff -u <(jq -r '.assets[] | select(. != "SHA256SUMS")' docs/data/release.json | sort) <(cut -c67- "$files/SHA256SUMS" | sort)

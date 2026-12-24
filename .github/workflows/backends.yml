@@ -225,6 +225,68 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  hakua-ubuntu-app:
+    if: github.repository == 'zapabob/Strata'
+    needs: hakua-ubuntu
+    name: Hakua Ubuntu All-in-One
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: hakua-cuda-component-ubuntu*
+          path: ${{ runner.temp }}/engines
+      - name: Build browser UI, Node and Control
+        env:
+          STRATA_PUBLIC_PACKAGE: '1'
+          STRATA_PUBLIC_ASSETS: ${{ runner.temp }}/public-assets
+          STRATA_PUBLIC_ASSETS_RECEIPT: ${{ runner.temp }}/asset-sources/provenance.json
+        run: |
+          npm ci --prefix app/host --no-audit --no-fund
+          python3 tools/packaging/full_assets.py --output "$STRATA_PUBLIC_ASSETS" --sources "$RUNNER_TEMP/asset-sources"
+          npm --prefix app/host run typecheck
+          node app/host/scripts/build.mjs
+          bash app/desktop/scripts/fetch-node.sh --target linux-x64
+          python3 -B app/desktop/scripts/stage-control.py --out "$RUNNER_TEMP/control"
+      - name: Verify both engines and start the extracted Ubuntu package
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/engines"
+          for folder in hakua-cuda-component-ubuntu{,-q4-lite}; do
+            (cd "$folder" && sha256sum --check --strict SHA256SUMS)
+          done
+          python3 -B "$GITHUB_WORKSPACE/tools/release/build_ubuntu.py" --control "$RUNNER_TEMP/control" \
+            --out "$RUNNER_TEMP/ubuntu-app" hakua-cuda-component-ubuntu/hakua-cuda-component-ubuntu.tar.gz \
+            hakua-cuda-component-ubuntu-q4-lite/hakua-cuda-component-ubuntu-q4-lite.tar.gz
+          mkdir "$RUNNER_TEMP/smoke"
+          cd "$RUNNER_TEMP/smoke"
+          tar -xzf "$RUNNER_TEMP"/ubuntu-app/*.tar.gz
+          ./start-strata.sh &
+          host=$!
+          trap 'kill "$host" 2>/dev/null || true' EXIT
+          curl --fail --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:8791/api/health | jq -e '.ok'
+          curl --fail http://127.0.0.1:8791/ | grep -i '<!doctype html>'
+          kill -0 "$host"
+          cd "$GITHUB_WORKSPACE/app/host"
+          chrome=$(command -v google-chrome)
+          export STRATA_TEST_BROWSER_EXE="$chrome" STRATA_BROWSER_EXECUTABLE="$chrome"
+          node tests/browser/model-picker-both-sources.mjs
+          node tests/browser/camera-capture.mjs
+          node scripts/pw-real-e2e.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hakua-ubuntu-all-in-one
+          path: ${{ runner.temp }}/ubuntu-app/
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+
   hakua-windows:
     if: github.repository == 'zapabob/Strata'
     name: Hakua CUDA 13.5 / Windows x64${{ matrix.suffix }}

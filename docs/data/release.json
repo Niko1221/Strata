@@ -1,5 +1,5 @@
 {
-  "_about": "Hakua 0.14.1 unsigned Windows x64 test candidate. Upstream and historical records are independent.",
+  "_about": "Hakua 0.14.1 unsigned Windows x64 and Ubuntu x86_64 test candidate. Upstream and historical records are independent.",
   "tag": "v0.14.1",
   "product_version": "0.14.1",
   "control_version": "0.14.1",
@@ -12,7 +12,8 @@
   "additional_assets": [
     "Strata-All-in-One-v0.14.1-windows-x64-cuda135.zip",
     "Strata-0.14.1-ubuntu-x86_64-cuda135-flash-next.tar.gz",
-    "Strata-0.14.1-ubuntu-x86_64-cuda135-q4-lite.tar.gz"
+    "Strata-0.14.1-ubuntu-x86_64-cuda135-q4-lite.tar.gz",
+    "Strata-All-in-One-v0.14.1-ubuntu-x86_64-cuda135.tar.gz"
   ],
   "additional_assets_qualified": false,
   "installer_names": [

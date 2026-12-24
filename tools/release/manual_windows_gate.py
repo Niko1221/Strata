@@ -23,11 +23,12 @@ def payload_names(tag: str) -> tuple[str, str]:
     return prefix + 'setup.exe', prefix + 'portable.zip'
 
 
-def additional_names(tag: str) -> tuple[str, str, str]:
+def additional_names(tag: str) -> tuple[str, str, str, str]:
     payload_names(tag)  # validate before deriving any filenames
     linux = f'Strata-{tag[1:]}-ubuntu-x86_64-cuda135-'
     return (f'Strata-All-in-One-{tag}-windows-x64-cuda135.zip',
-            linux + 'flash-next.tar.gz', linux + 'q4-lite.tar.gz')
+            linux + 'flash-next.tar.gz', linux + 'q4-lite.tar.gz',
+            f'Strata-All-in-One-{tag}-ubuntu-x86_64-cuda135.tar.gz')
 
 
 def contract(manifest: dict, tag: str, *, candidate: bool = False) -> tuple[str, ...]:
@@ -46,7 +47,7 @@ def contract(manifest: dict, tag: str, *, candidate: bool = False) -> tuple[str,
         extra = additional_names(tag)
         approved = manifest.get('additional_assets_qualified')
         if manifest.get('additional_assets') != list(extra) or type(approved) is not bool:
-            raise ValueError('expected exactly the All-in-One and both Ubuntu assets with a separate approval')
+            raise ValueError('expected both All-in-One packages and both Ubuntu engines with a separate approval')
         if any(manifest.get(key) != tag[1:] for key in ('engine_version', 'engine_source_version', 'control_version', 'terminal_version')):
             raise ValueError('additional assets require matching engine, Control and Terminal versions')
         if not candidate and approved is not True:
@@ -139,7 +140,7 @@ def verify(stage: Path, pin: str, payloads: tuple[str, ...] = PAYLOADS) -> None:
     verify_set(os.listdir(stage), checked_open, pin, payloads)
     if set(os.listdir(stage)) != {*payloads, SUMS}:
         raise ValueError('stage changed')
-    if len(payloads) == 5:
+    if len(payloads) == 6:
         verify_additional(stage, payloads)
 
 
@@ -359,8 +360,8 @@ FAMILIES = {'qwen4exp', 'qwen35moe', 'hy_v4_flash', 'qwen35', 'nemochonk', 'muse
 MAX_META = 12 * 1024 * 1024
 
 
-def component_dirs(version: str) -> tuple[str, str]:
-    folder = f'{version}-windows-x86_64-cuda-cuda13'
+def component_dirs(version: str, platform: str = 'windows') -> tuple[str, str]:
+    folder = f'{version}-{platform}-x86_64-cuda-cuda13'
     return f'components/engine/{folder}', f'components/shapes/q4_lite/engine/{folder}'
 
 
@@ -608,7 +609,7 @@ def verify_all_in_one(path: Path, version: str, app_hashes: dict[str, str],
         return commits.pop()
 
 
-def verify_ubuntu(path: Path, version: str, geometry: str) -> str:
+def verify_ubuntu(path: Path, version: str, geometry: str) -> tuple[str, dict]:
     members, metadata, names = {}, {}, set()
     with open_input(path) as source, tarfile.open(fileobj=source, mode='r|gz') as archive:
         for item in archive:
@@ -634,24 +635,75 @@ def verify_ubuntu(path: Path, version: str, geometry: str) -> str:
                     members[name] = (item.size, data.hexdigest())
     if set(metadata) != {COMPONENT_JSON, 'BUILD.json'}:
         raise ValueError('missing Ubuntu manifest or build record')
-    return verify_component(version, geometry, members, metadata[COMPONENT_JSON], metadata['BUILD.json'], windows=False)
+    commit = verify_component(version, geometry, members, metadata[COMPONENT_JSON], metadata['BUILD.json'], windows=False)
+    manifest = metadata[COMPONENT_JSON]
+    members[COMPONENT_JSON] = (len(manifest), hashlib.sha256(manifest).hexdigest())
+    return commit, members
+
+
+def ubuntu_launcher() -> bytes:
+    return Path(__file__).with_name('start-strata.sh').read_text(encoding='utf-8').encode('utf-8')
+
+
+def verify_ubuntu_app(path: Path, version: str, commit: str, engines: dict) -> None:
+    """Compare both expanded engines byte-for-byte with the two reviewed standalone archives."""
+    metadata = {'start-strata.sh', 'host/package.json', 'control/VERSION', 'control/COMMIT', 'control/BUNDLE.json'}
+    programs = {'node/node', 'start-strata.sh', 'control/python/bin/python3', 'control/python/bin/python3.12'}
+    programs.update(folder + '/strata' for folder in component_dirs(version, 'linux'))
+    required = metadata | programs | {'host/dist/index.html', 'host/server/index.mjs', 'control/strata.py',
+                                       'node/LICENSE', 'LICENSE'}
+    found, seen, data, components = set(), set(), {}, {}
+    with open_input(path) as source, tarfile.open(fileobj=source, mode='r|gz') as archive:
+        for entry in archive:
+            name = entry.name
+            if name != VECTOR:
+                check_name(name)
+            if not entry.isfile() or name.casefold() in seen or entry.mode & 0o7000:
+                raise ValueError('unsafe or duplicate Ubuntu app member')
+            found.add(name)
+            seen.add(name.casefold())
+            if name in programs and not entry.mode & 0o100:
+                raise ValueError(f'non-executable Ubuntu program: {name}')
+            with archive.extractfile(entry) as stream:
+                if name.startswith('components/'):
+                    components[name] = (entry.size, hashlib.file_digest(stream, 'sha256').hexdigest())
+                elif name == VECTOR:
+                    if hashlib.file_digest(stream, 'sha256').hexdigest() != VECTOR_SHA256:
+                        raise ValueError('unapproved Ubuntu projection')
+                elif name in metadata:
+                    if entry.size > MAX_META:
+                        raise ValueError('oversize Ubuntu app metadata')
+                    data[name] = stream.read()
+                elif name not in required and not name.startswith(('host/dist/', 'host/server/', 'control/', 'notices/')) and name != 'host/hakua-chatbot.enabled':
+                    raise ValueError(f'unexpected Ubuntu app path: {name}')
+    if components != engines or not required <= found:
+        raise ValueError('incomplete Ubuntu app or different engine contents')
+    control = parse_json(data['control/BUNDLE.json'])
+    if (data['start-strata.sh'] != ubuntu_launcher() or data['control/COMMIT'].decode().strip() != commit
+            or data['control/VERSION'].decode().strip() != version or control.get('version') != version
+            or control.get('target') != 'linux-x86_64' or parse_json(data['host/package.json']).get('version') != version):
+        raise ValueError('wrong Ubuntu launcher, version or source')
 
 
 def verify_additional(stage: Path, names: tuple[str, ...]) -> None:
-    setup, portable, aio, flash, q4 = names
+    setup, portable, aio, flash, q4, ubuntu_app = names
     version = setup[len('Strata-'):-len('-windows-x64-setup.exe')]
     verify_portable(stage / portable, version)
     commit = verify_all_in_one(stage / aio, version, {name: digest_path(stage / name) for name in (setup, portable)})
-    for name, geometry in zip((flash, q4), GEOMETRIES, strict=True):
-        if verify_ubuntu(stage / name, version, geometry) != commit:
+    engines = {}
+    for name, geometry, folder in zip((flash, q4), GEOMETRIES, component_dirs(version, 'linux'), strict=True):
+        source, members = verify_ubuntu(stage / name, version, geometry)
+        if source != commit:
             raise ValueError('Ubuntu and Windows engine source mismatch')
+        engines.update({folder + '/' + member: info for member, info in members.items()})
+    verify_ubuntu_app(stage / ubuntu_app, version, commit, engines)
 
 
 def build_all_in_one(output: Path, manifest_path: Path, app: Path, app_pin: str,
                      components: tuple[Path, Path], pins: tuple[str, str], dry_run: bool = False) -> tuple[str, str]:
     manifest = load_manifest(manifest_path)
     names = contract(manifest, manifest.get('tag'), candidate=True)
-    if len(names) != 5 or manifest['additional_assets_qualified'] is not False:
+    if len(names) != 6 or manifest['additional_assets_qualified'] is not False:
         raise ValueError('declare the unqualified additional release assets before packaging')
     if not output.is_absolute() or '..' in output.parts or os.path.lexists(output):
         raise ValueError('provide a fresh absolute All-in-One output directory')

@@ -41,7 +41,7 @@ on:
         required: true
         type: string
       ubuntu_archives:
-        description: 'Reviewed Ubuntu archive SHA-256 values separated by a comma, flash_next first, q4_lite second'
+        description: 'Reviewed Ubuntu SHA-256 values separated by commas in order flash_next, q4_lite, All-in-One'
         required: true
         type: string
 
@@ -157,25 +157,27 @@ jobs:
           for key in ('WINDOWS_FLASH_MANIFEST', 'WINDOWS_Q4_MANIFEST', 'UBUNTU_FLASH_MANIFEST',
                       'UBUNTU_Q4_MANIFEST', 'WINDOWS_SUMS_SHA256'):
               check(re.fullmatch('[a-f0-9]{64}', env[key]), 'Invalid digest ' + key)
-          check(re.fullmatch('[a-f0-9]{64},[a-f0-9]{64}', env['UBUNTU_ARCHIVES']), 'Expected two Ubuntu archive hashes')
+          check(re.fullmatch('[a-f0-9]{64}(,[a-f0-9]{64}){2}', env['UBUNTU_ARCHIVES']), 'Expected three Ubuntu archive hashes')
           manifest = gate.load_manifest(Path('docs/data/release.json'))
           version = Path('VERSION').read_text().strip()
           payloads = gate.contract(manifest, 'v' + version, candidate=True)
-          check(len(payloads) == 5 and manifest['additional_assets_qualified'] is False,
+          check(len(payloads) == 6 and manifest['additional_assets_qualified'] is False,
                 'Only an unqualified combined candidate may be assembled')
           outputs = {'version': version, 'installer': payloads[0]}
           native = source('NATIVE', 'backends.yml', ('push', 'workflow_dispatch'),
                           ['Hakua CUDA 13.5 / ' + system + suffix for system in ('Windows x64', 'Ubuntu 24.04')
-                           for suffix in ('', '-q4-lite')],
+                           for suffix in ('', '-q4-lite')] + ['Hakua Ubuntu All-in-One'],
                           {'win_flash': 'hakua-cuda-component-windows', 'win_q4': 'hakua-cuda-component-windows-q4-lite',
-                           'linux_flash': 'hakua-cuda-component-ubuntu', 'linux_q4': 'hakua-cuda-component-ubuntu-q4-lite'})
+                           'linux_flash': 'hakua-cuda-component-ubuntu', 'linux_q4': 'hakua-cuda-component-ubuntu-q4-lite',
+                           'linux_app': 'hakua-ubuntu-all-in-one'})
           windows = source('WINDOWS', 'hakua-windows.yml', ('workflow_dispatch',), ['windows'],
                            {'app': 'hakua-windows-' + version + '-' + env['WINDOWS_COMMIT']})
           checkout = tree(env['GITHUB_SHA'])
           check(native['engine'] == windows['engine'] == checkout['engine'], 'The engine tree differs between runs')
           check(all(windows[p] == checkout[p] for p in ('app','terminal','VERSION','CONTROL_VERSION')),
                 'The application, terminal or version changed after the reviewed Windows run')
-          check(native['VERSION'] == checkout['VERSION'], 'Native version source changed')
+          check(all(native[p] == checkout[p] for p in ('app','terminal','VERSION','CONTROL_VERSION')),
+                'Ubuntu app or version source changed')
           profile = 'contents/terminal/data/spin8/reference.profile?ref='
           check(api(profile + env['NATIVE_COMMIT'])['sha'] == api(profile + env['GITHUB_SHA'])['sha'],
                 'The embedded Spin8 profile changed')
@@ -229,6 +231,16 @@ jobs:
           artifact-ids: ${{ steps.source.outputs.linux_q4 }}
           merge-multiple: true
           path: ${{ runner.temp }}/hakua-bundle/ubuntu-q4
+
+      - name: Download reviewed Ubuntu All-in-One
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.native_run }}
+          artifact-ids: ${{ steps.source.outputs.linux_app }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/hakua-bundle/ubuntu-app
 
       - name: Download verified app artifact
         uses: actions/download-artifact@v4
@@ -310,7 +322,7 @@ jobs:
           & ./tools/packaging/all_in_one_release.ps1 @parameters
           if ($LASTEXITCODE -ne 0) { throw 'All-in-One assembly failed' }
 
-      - name: Verify all five staged payloads without granting release approval
+      - name: Verify all six staged payloads without granting release approval
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
@@ -327,19 +339,22 @@ jobs:
           stage.mkdir()
           release = gate.load_manifest(Path('docs/data/release.json'))
           names = gate.contract(release, release['tag'], candidate=True)
-          setup, portable, aio, flash, q4 = names
+          setup, portable, aio, flash, q4, ubuntu_app = names
           app = root / 'app'
           original = (app / gate.SUMS).read_bytes()
           if gate.validate_receipt(original, names[:2]) != env['WINDOWS_SUMS_SHA256']:
               raise SystemExit('Application receipt changed')
           hashes = {line[66:]:line[:64] for line in original.decode('ascii').splitlines()}
-          hashes[flash], hashes[q4] = env['UBUNTU_ARCHIVES'].split(',')
+          hashes[flash], hashes[q4], hashes[ubuntu_app] = env['UBUNTU_ARCHIVES'].split(',')
+          expected = gate.checksum_rows({ubuntu_app: hashes[ubuntu_app]})
+          gate.verify(root / 'ubuntu-app', hashlib.sha256(expected).hexdigest(), (ubuntu_app,))
           hashes[aio] = gate.digest_path(root / 'aio' / aio)
           # Keep the original per-platform receipts out of the final directory.
           # Same-volume renames avoid another copy of every large download.
           for source, name in [(app / setup, setup), (app / portable, portable), (root / 'aio' / aio, aio),
                                (root / 'ubuntu-flash/hakua-cuda-component-ubuntu.tar.gz', flash),
-                               (root / 'ubuntu-q4/hakua-cuda-component-ubuntu-q4-lite.tar.gz', q4)]:
+                               (root / 'ubuntu-q4/hakua-cuda-component-ubuntu-q4-lite.tar.gz', q4),
+                               (root / 'ubuntu-app' / ubuntu_app, ubuntu_app)]:
               gate.plain_dir(source.parent)
               gate.inspect_path(source)
               if source.parent.parent != root or (stage / name).exists():
@@ -357,14 +372,14 @@ jobs:
           print('Candidate SHA256SUMS SHA-256', pin)
           with open(env['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
               print('### Unpublished Hakua candidate ' + release['tag'], file=summary)
-              print('The five payloads passed offline checks. The receipt still requires independent review.', file=summary)
+              print('The six payloads passed offline checks. The receipt still requires independent review.', file=summary)
               print('CUDA run', env['NATIVE_RUN'], 'at', env['NATIVE_COMMIT'], file=summary)
               print('Windows app run', env['WINDOWS_RUN'], 'at', env['WINDOWS_COMMIT'], file=summary)
               print('\n    ' + receipt.decode('ascii').strip().replace('\n', '\n    '), file=summary)
               print('\n    ' + pin + '  SHA256SUMS', file=summary)
           '@ | python -B -
 
-      - name: Upload the six-file candidate for independent review
+      - name: Upload the seven-file candidate for independent review
         id: bundle
         uses: actions/upload-artifact@v4
         with:

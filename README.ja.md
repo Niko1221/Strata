@@ -1,6 +1,6 @@
 # Hakua / Strata（はくあ）
 
-[English](README.md) · [Windows 版のダウンロード](https://github.com/zapabob/Strata/releases) · [v0.14.1 プレビューの変更点](_docs/RELEASE_NOTES_v0.14.1.md) · [トラブル対処](docs/TROUBLESHOOTING.md)
+[English](README.md) · [ダウンロード](https://github.com/zapabob/Strata/releases) · [v0.14.1 プレビューの変更点](_docs/RELEASE_NOTES_v0.14.1.md) · [トラブル対処](docs/TROUBLESHOOTING.md)
 
 Hakua は、手元の PC で AI モデルを動かすデスクトップアプリです。**Chat** で質問しながら、**Monitor** でメモリ使用量や生成速度を確認できます。OpenAI・Anthropic 互換 API を通じて、同じ PC の別のアプリからも利用できます。
 
@@ -21,6 +21,20 @@ Get-FileHash .\Strata-All-in-One-v0.14.1-windows-x64-cuda135.zip -Algorithm SHA2
 Get-FileHash .\Strata-0.14.1-windows-x64-setup.exe -Algorithm SHA256
 Get-FileHash .\Strata-0.14.1-windows-x64-portable.zip -Algorithm SHA256
 ```
+
+## Ubuntu 24.04 x86_64 版
+
+配布予定のオールインワン版にはブラウザー用 GUI、Node、Control、CUDA 13.5 の両エンジンを同梱します。対応する NVIDIA ドライバーをインストールし、同じリリースからアーカイブと `SHA256SUMS` を入手してください。ダウンロード先で次のコマンドを実行します。
+
+```sh
+archive=Strata-All-in-One-v0.14.1-ubuntu-x86_64-cuda135.tar.gz
+grep -F "  $archive" SHA256SUMS | sha256sum --check --strict - &&
+mkdir strata-0.14.1 &&
+tar -xzf "$archive" -C strata-0.14.1 &&
+./strata-0.14.1/start-strata.sh
+```
+
+同じ PC のブラウザーで `http://127.0.0.1:8791` を開きます。使用中は端末を開いたままにし、終了時は端末で Ctrl+C を押してください。モデルの重みは別途ダウンロードします。
 
 ## 最初のチャット
 

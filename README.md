@@ -4,7 +4,7 @@
 
 Run an AI model on your PC, ask questions in **Chat**, and watch memory use and generation speed in **Monitor**. Other apps can connect through the local OpenAI or Anthropic compatible API.
 
-[Windows downloads](https://github.com/zapabob/Strata/releases) · [v0.14.1 preview notes](_docs/RELEASE_NOTES_v0.14.1.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
+[Downloads](https://github.com/zapabob/Strata/releases) · [v0.14.1 preview notes](_docs/RELEASE_NOTES_v0.14.1.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
 
 ## Choose a Windows x64 package
 
@@ -23,6 +23,20 @@ Get-FileHash .\Strata-All-in-One-v0.14.1-windows-x64-cuda135.zip -Algorithm SHA2
 Get-FileHash .\Strata-0.14.1-windows-x64-setup.exe -Algorithm SHA256
 Get-FileHash .\Strata-0.14.1-windows-x64-portable.zip -Algorithm SHA256
 ```
+
+## Ubuntu 24.04 x86_64
+
+The planned All-in-One archive includes the browser UI, Node, Control and both CUDA 13.5 engines. Install a compatible NVIDIA driver and download the archive and `SHA256SUMS` from the same release. Run these commands in your download folder.
+
+```sh
+archive=Strata-All-in-One-v0.14.1-ubuntu-x86_64-cuda135.tar.gz
+grep -F "  $archive" SHA256SUMS | sha256sum --check --strict - &&
+mkdir strata-0.14.1 &&
+tar -xzf "$archive" -C strata-0.14.1 &&
+./strata-0.14.1/start-strata.sh
+```
+
+Open `http://127.0.0.1:8791` on this PC. Keep the terminal open while using Strata. Press Ctrl+C there to stop the server. Download the model separately.
 
 ## Start a conversation
 

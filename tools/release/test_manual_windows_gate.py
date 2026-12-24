@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import manual_windows_gate as gate
+import build_ubuntu
 
 
 def digest(data):
@@ -502,8 +503,24 @@ class AdditionalAssets(unittest.TestCase):
         stage = self.output
         for name in self.base:
             (stage / name).write_bytes((self.app / name).read_bytes())
-        for name, geometry in zip(self.extra[1:], gate.GEOMETRIES, strict=True):
+        for name, geometry in zip(self.extra[1:3], gate.GEOMETRIES, strict=True):
             self.write_linux(stage / name, geometry)
+        files = {'host/package.json': json.dumps({'version': self.version}), 'host/server/index.mjs': 'host',
+                 'host/dist/index.html': 'UI', 'control/VERSION': self.version, 'control/COMMIT': self.commit,
+                 'control/BUNDLE.json': json.dumps({'version': self.version, 'target': 'linux-x86_64'}),
+                 'control/strata.py': 'cli', 'node/node': 'node', 'control/python/bin/python3': 'wrapper',
+                 'control/python/bin/python3.12': 'python', 'node/LICENSE': 'license', 'LICENSE': 'license'}
+        for name, body in files.items():
+            path = self.root / 'app-linux' / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(body, encoding='utf-8')
+            path.chmod(0o755)
+        linux = self.root / 'ubuntu'
+        with patch.object(build_ubuntu, 'application_files', return_value=[
+                (name, self.root / 'app-linux' / name) for name in files]), patch.object(gate, 'ROOT', self.root):
+            (self.root / 'VERSION').write_text(self.version, encoding='utf-8')
+            build_ubuntu.build(self.root, [stage / name for name in self.extra[1:3]], linux, self.commit)
+        (linux / self.extra[-1]).rename(stage / self.extra[-1])
         names = (*self.base, *self.extra)
         def verify():
             receipt = gate.checksum_rows({name: digest((stage / name).read_bytes()) for name in names})
@@ -511,9 +528,14 @@ class AdditionalAssets(unittest.TestCase):
             gate.verify(stage, digest(receipt), names)
         verify()
         for opts in (dict(shape='flash_next'),dict(shape='q4_lite', mode=0o644),dict(shape='q4_lite', commit='b' * 40)):
-            self.write_linux(stage / names[-1], **opts)
+            self.write_linux(stage / names[-2], **opts)
             with self.subTest(opts=opts), self.assertRaises(ValueError):
                 verify()
+        self.write_linux(stage / names[-2], 'q4_lite')
+        with tarfile.open(stage / names[-1], 'w:gz') as archive:
+            archive.add(self.root / 'app-linux' / 'node/node', arcname='node/node')
+        with self.assertRaisesRegex(ValueError, 'incomplete Ubuntu app'):
+            verify()
 
 
 if __name__ == '__main__':
