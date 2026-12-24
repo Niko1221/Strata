@@ -40,18 +40,17 @@ PictureGrid picture_grid(const VisionGeometry& g, int32_t h, int32_t w);
 
 class VisionTower {
 public:
-    /// Builds every pipeline and dense shape the shard's geometry implies. `lib` is the hy4-flash library, which
-    /// already holds hy4_flash_vision.metal (hy4_flash_kernel_files lists it unconditionally).
-    /// Returns "" or the reason.
+    /// Builds every pipeline and dense shape the shard's geometry implies (GPU mode), or initializes
+    /// CPU-only mode (`0` Metal buffers) when `s.cpu_only` is true.  Returns "" or the reason.
     std::string open(mtl::Context& cx, const VisionShard& s, int lib);
 
-    /// Encodes one picture. `rgb` is h * w * 3 bytes, row-major, 8 bits a channel; `out` is resized to
-    /// grid.rows * out_hidden floats. With `sink`, each stage is flushed and handed over before the next
-    /// one starts, which serialises the tower - that is the price of exact correspondence, and it is only
-    /// paid when a caller asks.
-    /// Returns "" or the reason.
+    /// Encodes one picture on GPU (default) or CPU (`s.cpu_only` -> `encode_cpu`).
     std::string encode(mtl::Context& cx, const VisionShard& s, const uint8_t* rgb, int32_t h, int32_t w,
                        std::vector<float>& out, const StageSink& sink = {});
+
+    /// Cleanroom multi-threaded CPU SigLIP2 + projector forward pass (`0` GPU buffers / `0` VRAM).
+    std::string encode_cpu(const VisionShard& s, const uint8_t* rgb, int32_t h, int32_t w,
+                           std::vector<float>& out, const StageSink& sink = {});
 
     void close(mtl::Context& cx);
 
@@ -66,6 +65,7 @@ private:
 
     VisionGeometry geo_;
     int lib_ = -1;
+    bool cpu_only_ = false;
     std::map<std::string, DenseGemvF32> dense_;
     mtl::Pipeline patchify_, posemb_, ln_, score_, softmax_, pv_, merge_, rows_;
     mtl::Pipeline act_tanh_, act_erf_, rmsnorm_, add_row_, add_f32_;

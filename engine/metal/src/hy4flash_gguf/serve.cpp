@@ -27,6 +27,8 @@
 #include "strata/hy4flash_gguf/engine.hpp"
 
 #include "dispatch.h"
+#include "dfly.h"
+#include "engine/sysmem.h"
 #include "experts.h"
 #include "forward.h"
 #include "vis_bundle.h"
@@ -37,6 +39,7 @@
 #include "mtl_rt.h"
 #include "strata/hy4flash_gguf/sampler.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -47,7 +50,7 @@
 namespace strata::hy4_flash {
 namespace {
 
-constexpr int32_t kContextMax = 33792;
+constexpr int32_t kContextMax = 1048576;   // SWA 30x528 ring buffers shrink 128K FP16 KV to 1.70 GiB
 /// The trunk's `mrope_section`, [time, height, width] over the 32 rotary pairs.  The GGUF does NOT
 /// carry `rope.dimension_sections` - only `rope.dimension_count = 64` - so this comes from the
 /// authority's config.json, where it appears under both rope_parameters entries and must sum to
@@ -127,6 +130,28 @@ void say_err(const std::string& what) {
     std::fflush(stdout);
 }
 
+// #11148 Multi-turn prefix-cache LRU (SWA-ring-safe: only truncates within [ring - sliding_window],
+// or matches exact saved checkpoint boundaries at prompt-end & generation-end).
+struct PrefixEntry {
+    std::vector<int32_t> toks;
+    Forward::PrefixState state;
+    uint64_t lru = 0;
+};
+
+int common_prefix_len(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+    const size_t n = std::min(a.size(), b.size());
+    size_t i = 0;
+    while (i < n && a[i] == b[i]) ++i;
+    return (int) i;
+}
+
+bool swa_truncate_safe(int state_len, int target_len, uint32_t ring_len, int sliding_window) {
+    if (target_len <= 0 || target_len > state_len) return false;
+    if (ring_len == 0u || state_len <= (int) ring_len) return true;
+    const int slack = (int) ring_len - sliding_window;
+    return (state_len - target_len) <= slack;
+}
+
 }  // namespace
 
 int run(int argc, char** argv) {
@@ -160,8 +185,24 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "strata hy4_flash: --context %d is outside 2..%d\n", context, kContextMax);
         return 2;
     }
-    const bool want_mtp = has_flag(argc, argv, "--mtp");
-    int draft_k = 2;
+
+    // Drafter selection: DFly2.1 ON by default when --draft-model is provided or auto-discovered beside shard 1
+    // (unless --no-draft or --draft none|mtp); --mtp / --draft mtp selects built-in blk.42 MTP.
+    std::string draft_mode = "auto";
+    if (const char* dm = flag_value(argc, argv, "--draft")) draft_mode = dm;
+    if (has_flag(argc, argv, "--no-draft")) draft_mode = "none";
+    const bool flag_mtp = has_flag(argc, argv, "--mtp");
+    const char* draft_model_flag = flag_value(argc, argv, "--draft-model");
+    std::string dfly_path;
+    if (draft_mode != "none" && draft_mode != "mtp" && !flag_mtp) {
+        if (draft_model_flag != nullptr) dfly_path = draft_model_flag;
+        else if (draft_mode == "auto" || draft_mode == "dfly" || draft_mode == "dfly2" || draft_mode == "dfly21")
+            dfly_path = strata::hy4_flash::auto_discover_dfly21(path);
+    }
+    const bool want_dfly = !dfly_path.empty() && draft_mode != "none" && draft_mode != "mtp";
+    const bool want_mtp = !want_dfly && (flag_mtp || draft_mode == "mtp");
+
+    int draft_k = want_dfly ? 5 : 2;
     if (const char* v = flag_value(argc, argv, "--draft-tokens")) draft_k = std::atoi(v);
     if (draft_k < 0 || draft_k >= strata::hy4_flash::Forward::kMaxWindow) {
         std::fprintf(stderr, "strata hy4_flash: --draft-tokens %d is outside 0..%d\n", draft_k,
@@ -174,6 +215,33 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "strata hy4_flash: --prefill-chunk %d is outside 1..%d\n", chunk, kContextMax);
         return 2;
     }
+    double vram_reserve_mib = -1.0;
+    if (const char* v = flag_value(argc, argv, "--vram-reserve-mib")) vram_reserve_mib = std::atof(v);
+
+    // #11148 Prefix cache configuration (default ON)
+    const bool prefix_cache_on = !has_flag(argc, argv, "--no-prefix-cache");
+    int conv_cache_slots = 4;
+    if (const char* v = flag_value(argc, argv, "--conversation-cache-slots", "--max-ckpts"))
+        conv_cache_slots = std::max(0, std::atoi(v));
+    int conv_cache_min_tokens = 64;
+    if (const char* v = flag_value(argc, argv, "--conversation-cache-min-tokens"))
+        conv_cache_min_tokens = std::max(1, std::atoi(v));
+    double conv_cache_mib = 2048.0;
+    if (const char* v = flag_value(argc, argv, "--conversation-cache-mib"))
+        conv_cache_mib = std::max(0.0, std::atof(v));
+    const double phys_bytes = metal_engine::sys_phys();
+    const size_t conv_cache_budget =
+        (size_t) std::min(conv_cache_mib * 1024.0 * 1024.0, std::max(0.0, phys_bytes * 0.15));
+
+    // Vision mode: auto (GPU on Apple UMA >= 24 GB, CPU on < 24 GB), explicit --vision-mode cpu|gpu.
+    std::string vision_mode = "auto";
+    if (const char* vm = flag_value(argc, argv, "--vision-mode")) vision_mode = vm;
+    if (vision_mode != "auto" && vision_mode != "gpu" && vision_mode != "cpu") {
+        std::fprintf(stderr, "strata hy4_flash: --vision-mode %s is not auto|gpu|cpu\n", vision_mode.c_str());
+        return 2;
+    }
+    const bool vision_use_gpu = (vision_mode == "gpu") || (vision_mode == "auto" && phys_bytes >= 24.0 * 1e9);
+
     SamplerConfig base;
     {
         std::string err;
@@ -181,6 +249,12 @@ int run(int argc, char** argv) {
             std::fprintf(stderr, "strata hy4_flash: %s\n", err.c_str());
             return 2;
         }
+    }
+
+    // Keep token_embd resident when DFly2.1 is active on >= 48 GB Macs so all k logit-correction slots execute
+    // in a single Metal command buffer via GPU gather (eliminating k-1 host syncs & disk preads per step).
+    if (want_dfly && phys_bytes >= 48.0 * 1e9 && std::getenv("HY4_FLASH_EMBD_RESIDENT") == nullptr) {
+        ::setenv("HY4_FLASH_EMBD_RESIDENT", "1", 0);
     }
 
     mtl::Context cx;
@@ -207,16 +281,27 @@ int run(int argc, char** argv) {
     }
     strata::hy4_flash::Forward fw;
     strata::hy4_flash::Mtp mtp;
+    strata::hy4_flash::Dfly21 dfly;
     if (const std::string err = fw.open(m, cx, pack, strata::hy4_flash::Prefill::from_env(chunk)); !err.empty()) {
         std::fprintf(stderr, "strata hy4_flash: the forward pass could not start: %s\n", err.c_str());
         return 2;
     }
+    std::fprintf(stderr, "  kv cache       %.2f GiB (context %d, SWA ring %u)\n",
+                 (double) fw.kv_cache_bytes() / (1024.0 * 1024.0 * 1024.0), context, fw.swa_ring_len());
     if (want_mtp)
         if (const std::string err = mtp.open(m, cx, fw.library()); !err.empty()) {
             std::fprintf(stderr, "strata hy4_flash: the MTP block could not start: %s\n", err.c_str());
             return 2;
         }
-    const strata::hy4_flash::ArenaPlan plan = strata::hy4_flash::plan_arena(m, cx);
+    if (want_dfly) {
+        if (const std::string err = dfly.open(m, fw, cx, dfly_path); !err.empty()) {
+            std::fprintf(stderr, "strata hy4_flash: DFly2.1 (%s) could not start: %s (falling back to target-only)\n",
+                         dfly_path.c_str(), err.c_str());
+        } else {
+            std::fprintf(stderr, "  %s\n", dfly.describe().c_str());
+        }
+    }
+    const strata::hy4_flash::ArenaPlan plan = strata::hy4_flash::plan_arena(m, cx, vram_reserve_mib);
     std::fprintf(stderr, "  %s\n", strata::hy4_flash::arena_line(plan).c_str());
     const std::string profile = std::string(pack) + "/expert-profile.bin";
     const int min_slots = 2 * m.stream.n_experts() + 64;
@@ -236,13 +321,12 @@ int run(int argc, char** argv) {
         return 2;
     }
 
-    // --vision-shard: the mmproj beside the trunk.  terminal/strata_control/hy4_flash.py passes it whenever
-    // `--vision on`, and refuses to offer the flag at all unless this binary carries the marker the
-    // capability probe looks for (hy4_flash.py:35) - which the encode line below provides.
+    // --vision-shard: cleanly guarded off when not provided (0 memory overhead).
     strata::hy4_flash::VisionShard vshard;
     strata::hy4_flash::VisionTower tower;
     if (const char* vs = flag_value(argc, argv, "--vision-shard")) {
-        if (const std::string err = strata::hy4_flash::open_vision(vshard, cx, vs, path, m.geo.hidden_dim);
+        if (const std::string err =
+                strata::hy4_flash::open_vision(vshard, cx, vs, path, m.geo.hidden_dim, vision_use_gpu);
             !err.empty()) {
             std::fprintf(stderr, "strata hy4_flash: --vision-shard %s: %s\n", vs, err.c_str());
             return 2;
@@ -251,7 +335,8 @@ int run(int argc, char** argv) {
             std::fprintf(stderr, "strata hy4_flash: the vision tower could not start: %s\n", err.c_str());
             return 2;
         }
-        std::fprintf(stderr, "  %s\n", strata::hy4_flash::describe_vision(vshard).c_str());
+        std::fprintf(stderr, "  %s [%s]\n", strata::hy4_flash::describe_vision(vshard).c_str(),
+                     vision_use_gpu ? "GPU" : "CPU 0-VRAM");
     }
 
     if (const char* vs = flag_value(argc, argv, "--vision-shard"); vs != nullptr) {
@@ -267,6 +352,34 @@ int run(int argc, char** argv) {
     std::vector<int32_t> stop_ids = m.geo.stop_tokens;
     if (has_flag(argc, argv, "--ignore-eos")) stop_ids.clear();
     const int64_t vocab = fw.vocab();
+
+    // Multi-turn prefix-cache state (#11148)
+    std::vector<int32_t> live_toks;
+    bool live_valid = false;
+    std::vector<PrefixEntry> ckpts;
+    uint64_t lru_clock = 0;
+    size_t ckpt_bytes = 0;
+    auto save_ckpt = [&](const std::vector<int32_t>& toks) {
+        if (!prefix_cache_on || conv_cache_slots <= 0 || conv_cache_budget == 0 || want_mtp) return;
+        if ((int) toks.size() < conv_cache_min_tokens) return;
+        for (auto& e : ckpts) {
+            if (e.toks == toks) { e.lru = ++lru_clock; return; }
+        }
+        PrefixEntry entry;
+        entry.toks = toks;
+        entry.lru = ++lru_clock;
+        if (!fw.checkpoint_save(entry.state, (int32_t) toks.size())) return;
+        const size_t sz = entry.state.bytes();
+        if (sz > conv_cache_budget) return;
+        while ((!ckpts.empty()) && ((int) ckpts.size() >= conv_cache_slots || ckpt_bytes + sz > conv_cache_budget)) {
+            auto victim = std::min_element(ckpts.begin(), ckpts.end(),
+                                           [](const PrefixEntry& a, const PrefixEntry& b) { return a.lru < b.lru; });
+            ckpt_bytes -= victim->state.bytes();
+            ckpts.erase(victim);
+        }
+        ckpt_bytes += sz;
+        ckpts.push_back(std::move(entry));
+    };
 
     std::printf("READY %d\n", context);
     std::fflush(stdout);
@@ -295,16 +408,46 @@ int run(int argc, char** argv) {
             continue;
         }
 
-        // Every request starts from position 0: the caches and positions of the previous one are forgotten here,
-        // so one request cannot read another's KV.
-        fw.reset();
-        if (want_mtp) mtp.reset();
+        // #11148 Prefix-cache lookup (text-only requests without MTP): reuse longest SWA-safe prefix!
+        int reuse = 0;
+        const bool can_reuse = prefix_cache_on && rq.bundle.empty() && !want_mtp && rq.ids.size() >= 2;
+        if (can_reuse) {
+            const uint32_t ring = fw.swa_ring_len();
+            const int win = m.geo.sliding_window;
+            int best_idx = -1;   // -1 = none, -2 = live KV, >=0 = ckpts[best_idx]
+            int best_len = 0;
+            if (live_valid && !live_toks.empty()) {
+                const int lcp = std::min(common_prefix_len(live_toks, rq.ids), (int) rq.ids.size() - 1);
+                if (swa_truncate_safe((int) live_toks.size(), lcp, ring, win)) {
+                    best_idx = -2;
+                    best_len = lcp;
+                }
+            }
+            for (size_t i = 0; i < ckpts.size(); ++i) {
+                const int lcp = std::min(common_prefix_len(ckpts[i].toks, rq.ids), (int) rq.ids.size() - 1);
+                if (lcp > best_len && lcp >= conv_cache_min_tokens &&
+                    swa_truncate_safe((int) ckpts[i].toks.size(), lcp, ring, win)) {
+                    best_idx = (int) i;
+                    best_len = lcp;
+                }
+            }
+            if (best_idx == -2 && best_len > 0) {
+                fw.rollback_swa(best_len);
+                reuse = best_len;
+            } else if (best_idx >= 0 && fw.checkpoint_restore(ckpts[(size_t) best_idx].state)) {
+                ckpts[(size_t) best_idx].lru = ++lru_clock;
+                if (best_len < ckpts[(size_t) best_idx].state.used) fw.rollback_swa(best_len);
+                reuse = best_len;
+            }
+        }
+        if (reuse == 0) {
+            fw.reset();
+            if (want_mtp) mtp.reset();
+        }
+        live_valid = false;
         std::vector<int32_t> seq = rq.ids;
 
         // ---- pictures ------------------------------------------------------------------------------
-        // Every buffer here is scoped to the request: the spans point into `rows`, and both die before the
-        // next line is read.  fw.set_image_prompt(nullptr, ...) at the end is what keeps a picture from
-        // outliving its request - the same mistake ignore_eos made once already.
         std::vector<strata::hy4_flash::BundlePicture> pics;
         std::vector<float> rows;
         std::vector<strata::hy4_flash::Forward::ImageSpanRows> spans;
@@ -342,11 +485,10 @@ int run(int argc, char** argv) {
             }
             if (!why.empty()) { say_err(why); continue; }
             at = 0;
-            for (size_t i = 0; i < spans.size(); ++i) {   // after `rows` has stopped growing
+            for (size_t i = 0; i < spans.size(); ++i) {
                 spans[i].rows = rows.data() + (size_t) at * (size_t) od;
                 at += spans[i].count;
             }
-            // The trunk's 3-axis positions for the prompt, from the picture geometry the HEADER carried.
             std::vector<strata::hy4_flash::ImageSpan> isp;
             std::vector<std::pair<int32_t, int32_t>> grids;
             for (const auto& p : pics)
@@ -367,9 +509,9 @@ int run(int argc, char** argv) {
             mrope_delta = (int32_t) ((int64_t) axes[(size_t) seq.size() - 1] + 1 - (int64_t) seq.size());
             fw.set_image_prompt(&spans, axes.data(), (int64_t) seq.size(), mrope_delta,
                                 3 * kMropeSection[1], 3 * kMropeSection[2]);
-            // The marker terminal/strata_control/hy4_flash.py:35 probes for, and the same line vision.cu prints.
-            std::fprintf(stderr, "HY4_FLASH_VISION encoded pictures=%d rows=%lld encode_s=%.3f\n",
-                         (int) pics.size(), (long long) total, mtl::now_s() - t_enc);
+            std::fprintf(stderr, "HY4_FLASH_VISION encoded pictures=%d rows=%lld encode_s=%.3f mode=%s\n",
+                         (int) pics.size(), (long long) total, mtl::now_s() - t_enc,
+                         vision_use_gpu ? "gpu" : "cpu");
         }
         struct ClearImages {
             strata::hy4_flash::Forward& fw;
@@ -379,10 +521,10 @@ int run(int argc, char** argv) {
         const double t_start = mtl::now_s();
         strata::hy4_flash::Forward::PrefillSink sink;
         if (want_mtp) sink.hidden = [&](int pos, int n, const float* h) { mtp.set_hidden(pos + 1, n, h); };
-        if (const std::string e = fw.prompt(seq.data(), (int) seq.size(), sink); !e.empty()) {
+        if (const std::string e = fw.prompt_from(seq.data(), (int) seq.size(), reuse, sink); !e.empty()) {
             if (strata::hy4_flash::Forward::is_nonfinite(e)) {
-                std::printf("DONE 0 %d %.1f %.1f nonfinite 0 0 0\n", (int) seq.size(),
-                            (mtl::now_s() - t_start) * 1e3, 0.0);
+                std::printf("DONE 0 %d %.1f %.1f nonfinite 0 0 %d\n", (int) seq.size(),
+                            (mtl::now_s() - t_start) * 1e3, 0.0, reuse);
                 std::fflush(stdout);
                 continue;
             }
@@ -390,31 +532,42 @@ int run(int argc, char** argv) {
             continue;
         }
         const double prompt_ms = (mtl::now_s() - t_start) * 1e3;
+        if (rq.bundle.empty()) save_ckpt(seq);
 
         int produced = 0;
         const char* finish = "length";
         const bool greedy = rq.sampler.greedy();
         Sampler sampler(rq.sampler);
-        // Per request: a GEN line's ignore_eos must not outlive it, or one request disarms the stop ids for
-        // every later one on the same process.
         const std::vector<int32_t> req_stop = rq.ignore_eos ? std::vector<int32_t>{} : stop_ids;
         const auto is_stop = [&req_stop](int32_t id) {
             for (const int32_t s : req_stop) if (s == id) return true;
             return false;
         };
+        const uint64_t acc0 = dfly.ready() ? dfly.stats().accepted : (want_mtp ? mtp.stats().accepted : 0);
+        const uint64_t off0 = dfly.ready() ? dfly.stats().offered : (want_mtp ? mtp.stats().offered : 0);
         const double t_decode = mtl::now_s();
         std::string decode_err;
-        if (greedy && want_mtp && draft_k > 0) {
-            // The drafted path emits through the callback, so the stop check runs on the tokens it commits.
+        if (dfly.ready() && draft_k > 0) {
+            decode_err = strata::hy4_flash::dfly_speculative_decode(
+                fw, dfly, seq, rq.max_new, draft_k, context, rq.sampler, is_stop,
+                [&](int32_t tok) {
+                    ++produced;
+                    std::printf("T %d\n", (int) tok);
+                    std::fflush(stdout);
+                },
+                finish);
+        } else if (greedy && want_mtp && draft_k > 0) {
             bool stopped = false;
             decode_err = strata::hy4_flash::speculative_greedy(
-                fw, mtp, seq, rq.max_new, draft_k, context, strata::hy4_flash::MtpProbe::none, [&](int32_t tok) {
+                fw, mtp, seq, rq.max_new, draft_k, context, strata::hy4_flash::MtpProbe::none,
+                [&](int32_t tok) {
                     if (stopped) return;
                     if (is_stop(tok)) { stopped = true; finish = "stop"; return; }
                     ++produced;
                     std::printf("T %d\n", (int) tok);
                     std::fflush(stdout);
-                });
+                },
+                [&]() { return stopped; });
         } else {
             for (int i = 0; i < rq.max_new; ++i) {
                 int32_t next;
@@ -424,8 +577,6 @@ int run(int argc, char** argv) {
                     const int64_t picked = sampler.pick(fw.last_logits(), vocab, seq);
                     next = (int32_t) picked;
                 }
-                // The id comes back from the GPU and indexes token_embd's rows in the next window, so it is
-                // range-checked here rather than there. Out of range means the logits were not finite.
                 if (next < 0 || next >= vocab) { finish = "nonfinite"; break; }
                 if (is_stop(next)) { finish = "stop"; break; }
                 seq.push_back(next);
@@ -446,11 +597,18 @@ int run(int argc, char** argv) {
             }
             finish = "nonfinite";
         }
+        if (rq.bundle.empty() && std::strcmp(finish, "nonfinite") != 0 && fw.snapshot_used() > 0) {
+            live_toks.assign(seq.begin(), seq.begin() + std::min<size_t>((size_t) fw.snapshot_used(), seq.size()));
+            live_valid = true;
+            save_ckpt(live_toks);
+        }
         const double decode_ms = (mtl::now_s() - t_decode) * 1e3;
-        const unsigned long long acc = want_mtp ? (unsigned long long) mtp.stats().accepted : 0;
-        const unsigned long long off = want_mtp ? (unsigned long long) mtp.stats().offered : 0;
-        std::printf("DONE %d %d %.1f %.1f %s %llu %llu 0\n", produced, (int) rq.ids.size(), prompt_ms, decode_ms,
-                    finish, acc, off);
+        const unsigned long long acc =
+            (unsigned long long) ((dfly.ready() ? dfly.stats().accepted : (want_mtp ? mtp.stats().accepted : 0)) - acc0);
+        const unsigned long long off =
+            (unsigned long long) ((dfly.ready() ? dfly.stats().offered : (want_mtp ? mtp.stats().offered : 0)) - off0);
+        std::printf("DONE %d %d %.1f %.1f %s %llu %llu %d\n", produced, (int) rq.ids.size(), prompt_ms, decode_ms,
+                    finish, acc, off, reuse);
         std::fflush(stdout);
     }
 }

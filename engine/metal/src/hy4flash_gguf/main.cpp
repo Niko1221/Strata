@@ -18,6 +18,7 @@
 // refused rather than faked; saying so beats a binary that starts, answers nothing and leaves the caller to guess
 // which half is missing.
 #include "dispatch.h"
+#include "dfly.h"
 #include "dump.h"
 #include "experts.h"
 #include "forward.h"
@@ -26,6 +27,7 @@
 #include "mtp.h"
 #include "prefill_tol.h"
 #include "own_quant.h"
+#include "strata/hy4flash_gguf/engine.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -45,7 +47,7 @@ constexpr int32_t kContextDefault = 8192;
 // The top tier is a 32768-token prompt and then 256 generated tokens, so 32768 positions is one too few.
 // 33792 = 33 x 1024 covers the prompt, the 256 and some slack.  The memory that costs is 42 x C x 576 x 2 B of
 // KV and 12 x C x 384 x 2 B of indexer cache, so 33792 asks for 0.060 GB more than 32768 would.
-constexpr int32_t kContextMax = 33792;   // the file declares 1,048,576
+constexpr int32_t kContextMax = 1048576;   // SWA 30x528 ring buffers unlock 128K-256K+ natively on 64-128 GB Macs
 constexpr int kMaxWindowT = strata::hy4_flash::Forward::kMaxWindow;   // a decode window
 constexpr int kPrefillChunkDefault = 1024;   // the prefill scratch is sized from it
 
@@ -183,8 +185,8 @@ int replay(strata::hy4_flash::Model& m, const Trace& tr, int T, int windows, int
                 ++checked;
                 const uint32_t code = m.stream.smap_of(o, e);
                 if (code == 0xFFFFFFFFu) { ++wrong; continue; }   // the window asked for it and it is not there
-                const uint8_t* h = m.stream.chunk((int) (code >> 28)).as<uint8_t>() +
-                                   (uint64_t) (code & 0x0FFFFFFFu) * 16384ull;
+                const uint8_t* h = m.stream.chunk((int) (code >> 26)).as<uint8_t>() +
+                                   (uint64_t) (code & 0x03FFFFFFu) * 16384ull;
                 uint64_t off = 0;
                 bool ok = true;
                 for (int k = 0; k < 3 && ok; ++k) {
@@ -347,13 +349,8 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // An execution request this build cannot honour is refused BEFORE loading 8 GB of weights, and with a
-    // non-zero status: a caller that asked to serve must not see a successful exit.
-    for (const char* f : {"--serve"})
-        if (has_flag(argc, argv, f)) {
-            std::fprintf(stderr, "strata_hy4_flash_metal: %s is not implemented in this build (plan P1.6)\n", f);
-            return 3;
-        }
+    // Standalone binary supports --serve directly via strata::hy4_flash::run (serve.cpp).
+    if (has_flag(argc, argv, "--serve")) return strata::hy4_flash::run(argc, argv);
     // --mtp: the MTP block's dense tensors are kept resident and the greedy loop drafts k a round
     const bool want_mtp = has_flag(argc, argv, "--mtp");
     // The default is 2: a draft step's acceptance RISES with the generated length while a verify position's

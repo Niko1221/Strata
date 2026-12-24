@@ -31,6 +31,7 @@ namespace strata::hy4_flash {
 struct ArenaPlan {
     double phys = 0;           ///< bytes of RAM
     double working_set = 0;    ///< the Metal device's recommended working set
+    double gpu_reserve = 0;    ///< bytes reserved out of working_set for WindowServer / other apps (--vram-reserve-mib)
     double base = 0;           ///< what the process already holds (dense weights, buffers, host memory)
     double default_cap = 0;    ///< arena_budget.h's footprint_cap: the DEFAULT rule's ceiling on all of it
     double gpu_room = 0;       ///< working_set - base - a 1 GB margin
@@ -61,7 +62,11 @@ constexpr double kArenaObservedGB = 28.0;
 
 /// Decides the arena's size.  Reads the machine (sysctl, host_statistics64, task_info), allocates nothing.
 /// Call it AFTER `load_dense`, so `base` is the real resident footprint rather than a guess.
-ArenaPlan plan_arena(const Model& m, const mtl::Context& cx);
+/// `vram_reserve_mib < 0` uses the auto default (2048 MiB on < 64 GB Macs, 0 on >= 64 GB Macs).
+ArenaPlan plan_arena(const Model& m, const mtl::Context& cx, double vram_reserve_mib = -1.0);
+
+/// Advises macOS (`MADV_FREE_REUSABLE`) that anonymous pages in `[ptr, ptr + bytes)` may be reclaimed without swap.
+void advise_reusable(void* ptr, size_t bytes);
 
 /// The one line the engine prints at start: the arena it got, the bytes already resident, the default cap and
 /// whether this goes over it.
