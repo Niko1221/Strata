@@ -1117,6 +1117,9 @@ public:
             if (hcfg.prefill_chunk > 0) guard_.max_prefill_chunk = hcfg.prefill_chunk;
             if (hcfg.wddm_flush_stride >= 0) guard_.visit_flush_stride = hcfg.wddm_flush_stride;
             if (hcfg.zen5_l3) pin_zen5_physical_core_high_qos(0);
+            if (hcfg.gfx11_fast)
+                std::fprintf(stderr, "[ink-halo] STRATA_INK_GFX11_FAST=1 on %s (%s): fused SWA prefill attention (fp16 WMMA flash kernel, not bit-exact), fused loop controllers, prefill chunk=%d\n",
+                             mem_info_.device_name, mem_info_.arch_name, hcfg.prefill_chunk);
             if (!hcfg.default_set) std::fprintf(stderr,
                          "[ink-halo] Strix Halo gfx1151 %s mode ACTIVE (chunk=%d flush=%d slab=%d swa_fused=%d "
                          "pass0=%d(%d) tree16=%d sample=%d u4=%d pld=%d c64=%d | pf_i8=%d pf_iu4=%d q8_trunk=%d fp8_c64=%d turbo=%d | "
