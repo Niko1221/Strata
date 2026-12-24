@@ -87,14 +87,25 @@ enum LayerT {
 };
 enum GlobalT {
     G_OUT_NORM, G_F_ENORM, G_F_HNORM, G_F_EH, G_F_GATE, G_C_HNORM, G_C_ENORM, G_C_GATE, G_C_UP, G_C_DOWN, G_CONF_W,
-    G_CONF_B, G_COUNT
+    G_CONF_B,
+    // DFly2.1 (schema_version == 2)
+    G_F_GATE1, G_F_GATE2, G_C_OUT, G_C_SLOT_SCALE,
+    G_COUNT
 };
 const char* kGlobalNames[] = {
     "output_norm.weight", "dfly_fusion_enorm.weight", "dfly_fusion_hnorm.weight", "dfly_fusion_eh.weight",
     "dfly_fusion_gate.weight", "dfly_correction_hnorm.weight", "dfly_correction_enorm.weight",
     "dfly_correction_gate.weight", "dfly_correction_up.weight", "dfly_correction_down.weight",
     "dfly_confidence.weight", "dfly_confidence.bias",
+    "dfly_fusion_gate1.weight", "dfly_fusion_gate2.weight",
+    "dfly_correction_out.weight", "dfly_correction_slot_scale.weight",
 };
+
+__global__ void scaled_add_k(float* x, const float* d, const float* s, int idx, int n) {
+    const float sc = s[idx];
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        x[i] = __fadd_rn(x[i], __fmul_rn(d[i], sc));
+}
 
 struct Expect {
     std::string name;
@@ -155,6 +166,8 @@ struct DflyDrafter::Impl {
     // ---- the drafter's hyper-parameters, from its file
     int n_embd = 0, n_ff = 0, n_head = 0, q_lora = 0, kv_lora = 0, n_rot = 0, qk = 0, nope = 0, v_head = 0;
     int n_corr = 0, top_k = 0, mask_id = -1;
+    int schema = 1, lc_rank = 0, lc_slots = 0;
+    bool is_v2 = false, fuse012 = false, has_lc = false, conf_with_lc = false;
     float eps = 0.f, rope_base = 0.f;
     std::array<int, 5> file_layers{};
     // ---- what the target geometry says, kept for bind
@@ -201,6 +214,8 @@ struct DflyDrafter::Impl {
     float *absorbed = nullptr, *kqv = nullptr, *gate = nullptr, *up = nullptr;
     float *c_in = nullptr, *cg = nullptr, *cu = nullptr, *c_delta = nullptr, *h_corr = nullptr, *logits = nullptr,
           *conf = nullptr;
+    float *lc_delta = nullptr, *logits_lc = nullptr, *conf_in = nullptr;
+    void* lc_q8 = nullptr;
 
     ~Impl() { release_binding(); if (arena) cudaFree(arena); }
 
@@ -371,6 +386,21 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
         m.v_head = (int) v_mla; m.n_corr = (int) n_corr; m.top_k = (int) top_k; m.mask_id = (int) mask;
         m.eps = eps; m.rope_base = rope_base; m.vocab = g.vocab_size; m.t_kpool = g.idx_kpool;
         for (int i = 0; i < 5; ++i) m.file_layers[(std::size_t) i] = (int) kv_layers[(std::size_t) i];
+        const auto opt_bool = [&](const std::string& k, bool def) {
+            const strata::MetaValue* v = key(A + k);
+            return (v && v->type == MetaType::BOOL) ? (v->u != 0) : def;
+        };
+        const auto opt_u32 = [&](const std::string& k, int def) {
+            const strata::MetaValue* v = key(A + k);
+            return (v && v->type == MetaType::U32) ? (int) v->u : def;
+        };
+        m.schema = (int) schema;
+        m.is_v2 = (schema == 2);
+        m.fuse012 = (fusion == "fuse012") || opt_bool("use_mtp_fuse012", false);
+        m.has_lc = opt_bool("enable_logit_correction", m.is_v2);
+        m.conf_with_lc = opt_bool("confidence_head_with_lc", m.is_v2);
+        m.lc_rank = opt_u32("logit_correction_rank", m.has_lc ? 128 : 0);
+        m.lc_slots = opt_u32("logit_correction_num_slots", m.has_lc ? 7 : 0);
 
         // ---- the 92 tensors: names, types, shapes, and nothing else
         const uint64_t E = n_embd, H = n_head;
@@ -397,7 +427,8 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
             };
             want.insert(want.end(), l.begin(), l.end());
         }
-        const std::vector<Expect> gl = {
+        const uint64_t conf_dim = m.conf_with_lc ? (E + (uint64_t) m.lc_rank) : E;
+        std::vector<Expect> gl = {
             {kGlobalNames[G_OUT_NORM], kF32, {E}},
             {kGlobalNames[G_F_ENORM], kF32, {E}},
             {kGlobalNames[G_F_HNORM], kF32, {E}},
@@ -407,10 +438,18 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
             {kGlobalNames[G_C_ENORM], kF32, {E}},
             {kGlobalNames[G_C_GATE], kQ8_0, {2 * E, n_corr}},
             {kGlobalNames[G_C_UP], kQ8_0, {2 * E, n_corr}},
-            {kGlobalNames[G_C_DOWN], kQ8_0, {n_corr, E}},
-            {kGlobalNames[G_CONF_W], kF32, {E}},
+            {kGlobalNames[G_C_DOWN], kQ8_0, {n_corr, m.has_lc ? (uint64_t) m.lc_rank : E}},
+            {kGlobalNames[G_CONF_W], kF32, {conf_dim}},
             {kGlobalNames[G_CONF_B], kF32, {1}},
         };
+        if (m.fuse012) {
+            gl.push_back({kGlobalNames[G_F_GATE1], kF32, {E}});
+            gl.push_back({kGlobalNames[G_F_GATE2], kF32, {E}});
+        }
+        if (m.has_lc) {
+            gl.push_back({kGlobalNames[G_C_OUT], kQ8_0, {(uint64_t) m.lc_rank, (uint64_t) g.vocab_size}});
+            gl.push_back({kGlobalNames[G_C_SLOT_SCALE], kF32, {(uint64_t) m.lc_slots}});
+        }
         want.insert(want.end(), gl.begin(), gl.end());
         if (f.tensors().size() != want.size()) {
             err = P + std::to_string(f.tensors().size()) + " tensors, expected " + std::to_string(want.size());
@@ -461,8 +500,10 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
                 const std::string n = "blk." + std::to_string(i) + "." + kLayerNames[l] + ".weight";
                 m.layer[i][l] = {(char*) m.arena + offset[n], (int) f.find(n)->type};
             }
-        for (int gi = 0; gi < G_COUNT; ++gi)
-            m.glob[gi] = {(char*) m.arena + offset[kGlobalNames[gi]], (int) f.find(kGlobalNames[gi])->type};
+        for (int gi = 0; gi < G_COUNT; ++gi) {
+            const auto it = offset.find(kGlobalNames[gi]);
+            if (it != offset.end()) m.glob[gi] = {(char*) m.arena + it->second, (int) f.find(kGlobalNames[gi])->type};
+        }
     } catch (const std::exception& e) {
         err = P + e.what();
         return false;
@@ -481,8 +522,13 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
     m.release_binding();
     DflyTargetWeights tw;
     if (!dfly_target_weights(res, tw, err)) return false;
+    auto strip_ones = [](std::vector<int64_t> s) {
+        while (s.size() > 2 && s.back() == 1) s.pop_back();
+        return s;
+    };
     const std::vector<int64_t> eo = {m.n_embd, m.vocab};
-    if (tw.token_embd_shape != eo || tw.output_shape != eo) {
+    const auto es = strip_ones(tw.token_embd_shape), os = strip_ones(tw.output_shape);
+    if (es != eo || os != eo) {
         err = "dfly bind: the target's token_embd/output are not [n_embd, vocab]";
         return false;
     }
@@ -557,6 +603,10 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         {(void**) &m.cg, f4(m.n_corr)}, {(void**) &m.cu, f4(m.n_corr)},
         {&m.cff_q8, own::act_size(m.n_corr, 1)},
         {(void**) &m.c_delta, f4(n)}, {(void**) &m.h_corr, f4(n)}, {&m.h_q8, own::act_size(n, 1)},
+        {(void**) &m.lc_delta, f4(std::max(1, m.lc_rank))},
+        {(void**) &m.logits_lc, f4(m.has_lc ? m.vocab : 1)},
+        {(void**) &m.conf_in, f4(m.conf_with_lc ? (n + m.lc_rank) : 1)},
+        {&m.lc_q8, own::act_size(std::max(32, m.lc_rank), 1)},
         {(void**) &m.logits, f4(m.vocab)}, {(void**) &m.conf, f4(DflyDrafter::kMaxK)},
     };
     std::size_t total = 0;
@@ -697,6 +747,8 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
     own::quantize_act(f_in, f_q8, 2 * n, 1, s);
     own::mmvq(glob[G_F_EH].type, glob[G_F_EH].p, f_q8, f_delta, 2 * n, n, 1, s);
     gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x, f_delta, F(G_F_GATE), n);
+    if (fuse012 && w > 1) gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x + n, f_delta, F(G_F_GATE1), n);
+    if (fuse012 && w > 2) gate_add_k<<<blocks_for(n), kThreads, 0, s>>>(x + (std::size_t) 2 * n, f_delta, F(G_F_GATE2), n);
 
     // ---- five layers
     const float kq_scale = 1.0f / std::sqrt((float) qk);
@@ -763,21 +815,44 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         own::mmvq(glob[G_C_GATE].type, glob[G_C_GATE].p, c_q8, cg, 2 * n, n_corr, 1, s);
         own::mmvq(glob[G_C_UP].type, glob[G_C_UP].p, c_q8, cu, 2 * n, n_corr, 1, s);
         own::swiglu_quantize_act(cg, cu, cff_q8, n_corr, 1, s);
-        own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, c_delta, n_corr, n, 1, s);
-        check(cudaMemcpyAsync(h_corr, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "h copy");
-        kernels::add_inplace(h_corr, c_delta, n, s);
-        if (tw.output_type == 30) {
-            // The shared BF16 head consumes the original F32 activation, as in the target.
-            own::bf16_gemv_cols(h_corr, static_cast<const uint16_t*>(tw.output), logits,
-                                             n, vocab, 1, s);
+        if (has_lc) {
+            own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, lc_delta, n_corr, lc_rank, 1, s);
+            if (tw.output_type == 30) {
+                own::bf16_gemv_cols(hj, static_cast<const uint16_t*>(tw.output), logits, n, vocab, 1, s);
+            } else {
+                own::quantize_act(hj, h_q8, n, 1, s);
+                own::mmvq(tw.output_type, tw.output, h_q8, logits, n, vocab, 1, s);
+            }
+            own::quantize_act(lc_delta, lc_q8, lc_rank, 1, s);
+            own::mmvq(glob[G_C_OUT].type, glob[G_C_OUT].p, lc_q8, logits_lc, lc_rank, vocab, 1, s);
+            scaled_add_k<<<blocks_for(vocab), kThreads, 0, s>>>(logits, logits_lc, F(G_C_SLOT_SCALE),
+                                                                std::min(j - 1, lc_slots - 1), vocab);
+            kernels::argmax_rows(logits, 1, vocab, arg_sc, d_ids + (j - 1), s);
+            kernels::logits_nonfinite_rows(logits, 1, vocab, d_flags + (std::size_t) (j - 1) * kernels::kNonfiniteBlocks, s);
+            if (conf_with_lc) {
+                check(cudaMemcpyAsync(conf_in, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "conf h");
+                check(cudaMemcpyAsync(conf_in + n, lc_delta, (std::size_t) lc_rank * 4, cudaMemcpyDeviceToDevice, s), "conf lc");
+                confidence_k<<<1, kThreads, 0, s>>>(conf_in, F(G_CONF_W), F(G_CONF_B), conf + (j - 1), n + lc_rank);
+            } else {
+                confidence_k<<<1, kThreads, 0, s>>>(hj, F(G_CONF_W), F(G_CONF_B), conf + (j - 1), n);
+            }
         } else {
-            own::quantize_act(h_corr, h_q8, n, 1, s);
-            own::mmvq(tw.output_type, tw.output, h_q8, logits, n, vocab, 1, s);
+            own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, c_delta, n_corr, n, 1, s);
+            check(cudaMemcpyAsync(h_corr, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "h copy");
+            kernels::add_inplace(h_corr, c_delta, n, s);
+            if (tw.output_type == 30) {
+                // The shared BF16 head consumes the original F32 activation, as in the target.
+                own::bf16_gemv_cols(h_corr, static_cast<const uint16_t*>(tw.output), logits,
+                                                 n, vocab, 1, s);
+            } else {
+                own::quantize_act(h_corr, h_q8, n, 1, s);
+                own::mmvq(tw.output_type, tw.output, h_q8, logits, n, vocab, 1, s);
+            }
+            kernels::argmax_rows(logits, 1, vocab, arg_sc, d_ids + (j - 1), s);
+            kernels::logits_nonfinite_rows(logits, 1, vocab, d_flags + (std::size_t) (j - 1) * kernels::kNonfiniteBlocks, s);
+            // The confidence head consumes the corrected hidden state.
+            confidence_k<<<1, kThreads, 0, s>>>(h_corr, F(G_CONF_W), F(G_CONF_B), conf + (j - 1), n);
         }
-        kernels::argmax_rows(logits, 1, vocab, arg_sc, d_ids + (j - 1), s);
-        kernels::logits_nonfinite_rows(logits, 1, vocab, d_flags + (std::size_t) (j - 1) * kernels::kNonfiniteBlocks, s);
-        // The confidence head consumes the corrected hidden state.
-        confidence_k<<<1, kThreads, 0, s>>>(h_corr, F(G_CONF_W), F(G_CONF_B), conf + (j - 1), n);
         if (j < k) {
             row_by_id_k<<<blocks_for((int) emb_row_bytes), kThreads, 0, s>>>(
                 (const uint8_t*) tw.token_embd, emb_row_bytes, d_ids + (j - 1), vocab, emb_row);
