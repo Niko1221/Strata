@@ -26,20 +26,23 @@
 namespace hy4s {
 
 struct ServeOpts {
-    std::string model, engram;
+    std::string model, engram, draft_model;
     int max_ctx = 131072;
     int chunk = 1024;
     int index_topk = 2048;
     int threads = 6;
     int gx_mb = 384;
     int kv_host_above = 24000;
+    int kv_fmt = KV_FP16;
     double vram_experts_gb = -1.0;  // < 0: auto from free VRAM
     double ram_experts_gb = -1.0;   // < 0: auto from RAM budget
     bool hi_act = false;
     bool no_index = false, no_engram = false;
     bool session_reuse = false;
     std::string draft = "auto";
+    bool spec_k_explicit = false;
     std::string vision;
+    VisionMode vision_mode = VisionMode::Auto;
     int64_t image_max_pixels = 1048576;
     bool vision_requested = false;
     int primary_gpu = 0;
@@ -140,7 +143,7 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         double d = atof(val.c_str());
         if (key == "temperature") r.s.temperature = (float)d;
         else if (key == "top_p") r.s.top_p = (float)d;
-        else if (key == "top_k") r.s.top_k = std::max(1, std::min(64, (int)d));
+        else if (key == "top_k") { const int tk = (int)d; r.s.top_k = (tk <= 0) ? 64 : std::max(1, std::min(64, tk)); }
         else if (key == "min_p") r.s.min_p = (float)d;
         else if (key == "penalty_repeat") r.s.rep = (float)d;
         else if (key == "penalty_freq") r.s.freq = (float)d;
@@ -245,49 +248,78 @@ inline int hy4s_serve_main(const ServeOpts& o) {
             proto("ERR cannot load %s: %s", o.model.c_str(), err.c_str());
             return 1;
         }
-        const bool has_drafter = manifest_has_drafter(g.man);
-        if (o.draft == "dfly2" && !has_drafter) {
-            proto("ERR --draft dfly2: this .strata has no DFly2 drafter tensors");
+        const bool has_strata_dfly2 = !g.is_gguf && manifest_has_drafter(g.man);
+        std::string resolved_dfly21 = o.draft_model;
+        if (g.is_gguf && resolved_dfly21.empty()) resolved_dfly21 = discover_dfly21_gguf(o.model);
+        const bool has_dfly21 = g.is_gguf && !resolved_dfly21.empty();
+        const bool has_mtp42 = g.is_gguf && g.gguf.has_blk42_mtp;
+        if ((o.draft == "dfly2" && !has_strata_dfly2 && !has_dfly21) ||
+            (o.draft == "dfly21" && !has_dfly21)) {
+            proto("ERR --draft %s: drafter weights not found (pass --draft-model Hy4.1-flash-DFly2.1-Q8_0.gguf)", o.draft.c_str());
             return 2;
         }
-        const bool want_spec = o.draft != "off" && has_drafter && o.chunk >= 8;
-        if (o.draft == "dfly2" && o.chunk < 8) {
-            proto("ERR --draft dfly2 needs --chunk >= 8");
+        if (o.draft == "mtp" && !has_mtp42) {
+            proto("ERR --draft mtp: model has no built-in blk.42 MTP layer");
+            return 2;
+        }
+        const bool want_dfly = (o.draft != "off" && o.draft != "mtp") && (has_dfly21 || has_strata_dfly2) && o.chunk >= 8;
+        const bool want_mtp = (o.draft == "mtp" || (o.draft == "auto" && !want_dfly && has_mtp42)) && o.chunk >= 2;
+        if ((o.draft == "dfly2" || o.draft == "dfly21") && o.chunk < 8) {
+            proto("ERR --draft %s needs --chunk >= 8", o.draft.c_str());
             return 2;
         }
         const int max_ctx = o.max_ctx;
         hy4::CpuExperts ucx;
         SyVramExpertCache vcache;
         SyPeerExperts peers;
-        Runner r(g, ucx, max_ctx, std::max(o.chunk, 1), want_spec ? 8 : 1);
+        SyGgufExperts gexp;
+        Runner r(g, ucx, max_ctx, std::max(o.chunk, 1), want_dfly ? 8 : (want_mtp ? 2 : 1));
         r.index_topk = o.index_topk;
         r.index_on = o.no_index ? 0 : 1;
         r.kv_host_above = o.kv_host_above;
+        r.kv_fmt = o.kv_fmt;
         r.expert_act = 1;
         if (!r.init(o.no_engram ? std::string() : o.engram, err)) {
             proto("ERR init: %s", err.c_str());
             return 1;
         }
         DFly2 df(r);
+        SyMtp42 mtp42(r);
         bool use_spec = false;
-        if (want_spec) {
-            if (df.init(err)) use_spec = true;
-            else if (o.draft == "dfly2") {
-                proto("ERR --draft dfly2: %s", err.c_str());
+        bool use_mtp = false;
+        if (want_dfly) {
+            const bool ok_df = has_dfly21 ? df.init_gguf(resolved_dfly21, err) : df.init(err);
+            if (ok_df) use_spec = true;
+            else if (o.draft == "dfly2" || o.draft == "dfly21") {
+                proto("ERR --draft %s: %s", o.draft.c_str(), err.c_str());
+                return 2;
+            }
+        } else if (want_mtp) {
+            if (mtp42.init(err, true)) use_mtp = true;
+            else if (o.draft == "mtp") {
+                proto("ERR --draft mtp: %s", err.c_str());
                 return 2;
             }
         }
-        // Size VRAM expert cache + unified CPU expert pool AFTER trunk/KV/DFly2 are allocated!
-        const size_t gx_reserve = o.gx_mb > 0 ? ((size_t)o.gx_mb * 2 / 3 + 220) * (1ull << 20) : 0;
+        // Size VRAM expert cache + unified CPU expert pool AFTER trunk/KV/drafter are allocated!
+        const size_t gx_reserve = (!g.is_gguf && o.gx_mb > 0) ? ((size_t)o.gx_mb * 2 / 3 + 220) * (1ull << 20) : 0;
         const size_t host_oh = r.kv_host_bytes + g.host_bytes_total + ((size_t)std::max(o.gx_mb, 0) << 20) + (640ull << 20);
-        if (!setup_experts_unified(o.model, o.threads, o.vram_experts_gb, o.ram_experts_gb, gx_reserve, host_oh, o.hi_act, vcache, ucx, err, o.peer_devs, &peers)) {
-            proto("ERR experts: %s", err.c_str());
-            return 1;
+        if (g.is_gguf) {
+            if (!gexp.init(g.gguf, o.threads, o.vram_experts_gb, o.ram_experts_gb, gx_reserve, host_oh, err, 1400)) {
+                proto("ERR gguf-experts: %s", err.c_str());
+                return 1;
+            }
+            r.gguf_exp = &gexp;
+        } else {
+            if (!setup_experts_unified(o.model, o.threads, o.vram_experts_gb, o.ram_experts_gb, gx_reserve, host_oh, o.hi_act, vcache, ucx, err, o.peer_devs, &peers)) {
+                proto("ERR experts: %s", err.c_str());
+                return 1;
+            }
+            r.vcache = vcache.active() ? &vcache : nullptr;
+            r.peers = peers.active() ? &peers : nullptr;
         }
-        r.vcache = vcache.active() ? &vcache : nullptr;
-        r.peers = peers.active() ? &peers : nullptr;
         GpuExperts gxe;
-        if (o.gx_mb > 0) {
+        if (!g.is_gguf && o.gx_mb > 0) {
             std::string gerr;
             try {
                 if (gxe.init_unified(o.model, &ucx, r.vcache, (size_t)o.gx_mb << 20, r.Tc, gerr, o.threads)) {
@@ -301,8 +333,11 @@ inline int hy4s_serve_main(const ServeOpts& o) {
             }
         }
         std::unique_ptr<Spec> spec;
+        int eff_k = o.spec.K;
         if (use_spec) {
             SpecCfg sc = o.spec;
+            if (df.is_v21 && !o.spec_k_explicit) sc.K = 7;  // DFly2.1 block_size=8 -> kMaxK=7 default!
+            eff_k = sc.K;
             spec.reset(new Spec(r, df, sc));
             spec_set_batch_invariant();
         }
@@ -310,14 +345,15 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                 o.primary_gpu,
                 (dev_bytes_allocated() + (r.gx ? gxe.device_bytes() : 0)) / 1073741824.0, dev_caps().global_mem / 1073741824.0,
                 peers.active() ? ", peers: " : "", peers.active() ? peers.describe().c_str() : "");
-        // pictures need the Vision shard: probe it now (cheap, no GPU) so INFO tells serve the truth; it is read into pinned host memory on the first picture request, not at start
+        // pictures need the Vision shard (mmproj-Hy4.1-flash-bf16.gguf or Hy4-Flash-Vision.strata): probe it now (cheap, no GPU)
         bool images_ok = false;
         VisionEncoder venc;
         VisionCtx vctx;
         if (!o.vision.empty()) {
             std::string verr;
             hy4::VisionShardInfo vprobe;
-            if (hy4::vision_probe(o.vision, vprobe, verr)) images_ok = true;
+            bool vis_is_gguf = false;
+            if (vision_probe_any(o.vision, vprobe, vis_is_gguf, verr)) images_ok = true;
             else fprintf(stderr, "[vision] disabled: %s\n", verr.c_str());
         }
         const int V = r.c.vocab, EOS = r.c.eos, EOT = 120008;
@@ -328,8 +364,11 @@ inline int hy4s_serve_main(const ServeOpts& o) {
         std::string base = o.model;
         size_t sl = base.find_last_of("/\\");
         if (sl != std::string::npos) base = base.substr(sl + 1);
-        proto("INFO engine=hy4-serve-sycl-0 arch=hy4flash backend=sycl model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s draft_window=%d images=%d", base.c_str(), r.c.n_layers, V,
-              r.Tc, o.session_reuse ? 1 : 0, use_spec ? "dfly2" : "off", use_spec ? o.spec.K : 0, images_ok ? 1 : 0);
+        const char* drafter_name = use_spec ? (df.is_v21 ? "dfly2.1" : "dfly2") : (use_mtp ? "mtp42" : "off");
+        const int draft_win = use_spec ? eff_k : (use_mtp ? 1 : 0);
+        proto("INFO engine=hy4-serve-sycl-0 arch=hy4flash backend=sycl format=%s model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s draft_window=%d images=%d",
+              g.is_gguf ? "gguf" : "strata", base.c_str(), r.c.n_layers, V,
+              r.Tc, o.session_reuse ? 1 : 0, drafter_name, draft_win, images_ok ? 1 : 0);
         proto("READY %d stop", max_ctx);
 
         LineInput in;
@@ -394,7 +433,7 @@ inline int hy4s_serve_main(const ServeOpts& o) {
             if (has_images) {
                 std::string ierr;
                 venc.cancel = &in.stop;
-                if (!venc.load(o.vision, ierr) || !vctx.setup(venc, q.ids, recs, r.Tc, ierr)) {
+                if (!venc.load(o.vision, ierr, o.vision_mode) || !vctx.setup(venc, q.ids, recs, r.Tc, ierr)) {
                     if (in.stop.load()) {
                         proto("DONE 0 %d %.1f 0.0 cancel", T0, (now_s() - t_req) * 1000.0);
                         continue;
@@ -420,6 +459,10 @@ inline int hy4s_serve_main(const ServeOpts& o) {
             }
             tok.assign(q.ids.begin(), q.ids.end());
             fwd = 0;
+            if (r.gguf_engram_ready) {
+                r.gguf_eng.cancel_all();
+                r.gguf_eng.advance_carry(tok.data(), start);
+            }
             if (start > 0) proto("RESUME %d", start);
             std::mt19937_64 rng(q.s.seed ? q.s.seed : std::random_device{}());
             const double t0 = has_images ? t_req : now_s();  // the prompt time of a picture request includes the picture encoding
@@ -438,7 +481,9 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                 if (last) {
                     r.head(T, T - 1);
                     if (use_spec) df.snap_h(0);
+                    else if (use_mtp) mtp42.snap_h(0);
                 }
+                if (r.gguf_engram_ready) r.gguf_eng.advance_carry(tok.data(), done);
                 wait();
                 const double ms = (now_s() - t0) * 1000.0;
                 proto("PP %d %d %.0f %.1f", done, T0, ms, (done - start) / std::max(1e-9, ms / 1000.0));
@@ -511,6 +556,7 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                     break;
                 }
                 fwd = pos + 1;
+                if (r.gguf_engram_ready) r.gguf_eng.advance_carry(tok.data(), fwd);
                 r.head(1, 0);
                 wait();
                 r.step_adapt();
