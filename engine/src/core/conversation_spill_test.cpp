@@ -673,6 +673,15 @@ int main() {
             second = sp.put(img(60), id, e2, nullptr, wo);
         };
         check(sp.put(img(50), id, e, nullptr, outer) && tried && !second, "floor: a write in flight counts");
+        SessionWriteOptions beat = wo;   // the minimum and the watchdog's callbacks in one set of options, as the engine passes them
+        int beats = 0, phases = 0;
+        beat.progress = [&](uint64_t, uint64_t) { ++beats; };
+        beat.phase = [&](const char*, uint64_t) { ++phases; };
+        disk = floor + on_disk();
+        check(!sp.put(img(80), id, e, nullptr, beat, &kind) && kind == SessionError::storage && beats == 0 && phases == 0 && sp.size() == 1,
+              "floor: with callbacks set the minimum still refuses, before the file is begun");
+        disk = floor + on_disk() + 5 * MiB / 2;
+        check(sp.put(img(80), id, e, nullptr, beat, &kind) && beats > 0 && phases > 0, "floor: ...and an accepted write reports to them");
         disk = 0;
         wo.free_space = [](const std::string&, uint64_t&) { return false; };
         check(!sp.put(img(70), id, e, nullptr, wo, &kind) && kind == SessionError::io, "floor: free space unknown: refused");
