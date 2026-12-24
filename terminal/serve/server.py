@@ -44,6 +44,7 @@ import os
 import platform
 import queue
 import re
+import secrets
 import select
 import signal
 import socket
@@ -1784,8 +1785,11 @@ class StrataEngine:
             if isinstance(mp, (int, float)) and not isinstance(mp, bool) and 0.0 <= float(mp) <= 1.0:
                 keys += f" min_p={float(mp)!r}"
             seed = sampling.get("seed")
-            if isinstance(seed, int) and seed > 0:
+            sampled = isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) > 0.0
+            if isinstance(seed, int) and not isinstance(seed, bool) and seed > 0:
                 keys += f" seed={seed}"
+            elif sampled and (seed is None or (isinstance(seed, int) and not isinstance(seed, bool) and seed <= 0)):
+                keys += f" seed={secrets.randbelow(0x7fffffff - 1) + 1}"
             predict = sampling.get("strata_predict")                            # a predicted output (OpenAI `prediction`): the engine's speculative decoding is greedy only, so a sampled request does not carry it
             if "temperature=" not in keys and isinstance(predict, list) and predict and all(isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in predict):
                 keys += " predict=" + ",".join(str(t) for t in predict)

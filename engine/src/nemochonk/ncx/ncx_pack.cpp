@@ -1,4 +1,5 @@
 #include "ncx_pack.hpp"
+#include "ncx_gguf_prior.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -780,8 +781,20 @@ bool Pack::open_gguf(std::string& err) {
             }
         }
     }
-    std::fprintf(stderr, "[ncx] GGUF opened: %d blocks (%zu MoE x %d experts = %.2f GiB packed experts)\n",
-                 n_blocks, moe_ids.size(), n_experts, sec_len[4] / 1073741824.0);
+    bool used_strata_prior = false;
+    if (n_blocks == 40 && moe_ids.size() == (size_t)kNemoChonkPriorLayers &&
+        n_experts == kNemoChonkPriorExperts &&
+        experts.size() == (size_t)(kNemoChonkPriorLayers * kNemoChonkPriorExperts)) {
+        for (int l = 0; l < kNemoChonkPriorLayers; ++l) {
+            for (int e = 0; e < kNemoChonkPriorExperts; ++e) {
+                experts[(size_t)l * (size_t)kNemoChonkPriorExperts + (size_t)e].p_hit = nemochonk_gguf_prior(l, e);
+            }
+        }
+        used_strata_prior = true;
+    }
+    std::fprintf(stderr, "[ncx] GGUF opened: %d blocks (%zu MoE x %d experts = %.2f GiB packed experts, routing prior: %s)\n",
+                 n_blocks, moe_ids.size(), n_experts, sec_len[4] / 1073741824.0,
+                 used_strata_prior ? "Strata 28x512" : "uniform fallback");
     return true;
 }
 

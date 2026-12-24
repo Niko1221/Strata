@@ -167,7 +167,8 @@ void Engine::load(const Opts& op) {
                 e.w2_off = x.w2off;
                 ents[i] = e;
             }
-            prior.assign(ents.size(), 1.0f);
+            prior.resize(ents.size());
+            for (size_t i = 0; i < ents.size(); ++i) prior[i] = gpack->experts[i].p_hit;
             layer_w1_code.resize(moe_lids.size(), 0);
             layer_w2_code.resize(moe_lids.size(), 0);
             layer_w2_off.resize(moe_lids.size(), 0);
@@ -445,8 +446,22 @@ void Engine::load(const Opts& op) {
     cpu_moe = new CpuMoePool(has_e8p ? tens.at("sq.e8p_tables").host : nullptr);
     dyn_cache = std::getenv("NCSY_NO_DYN_CACHE") == nullptr;
     if (!o.dmtp5.empty()) {
-        hfin_raw = dalloc<float>(static_cast<size_t>(CH) * D);
-        if (!mtp_load(*this, o.dmtp5)) throw std::runtime_error("failed to load --dmtp5 " + o.dmtp5);
+        bool mtp_ok = false;
+        std::string mtp_err;
+        try {
+            hfin_raw = dalloc<float>(static_cast<size_t>(CH) * D);
+            mtp_ok = mtp_load(*this, o.dmtp5);
+            if (!mtp_ok) mtp_err = "unsupported or invalid drafter pack";
+        } catch (const std::exception& ex) {
+            mtp_ok = false;
+            mtp_err = ex.what();
+        }
+        if (!mtp_ok) {
+            std::fprintf(stderr, "[ncsy] WARNING: drafter failed to load (%s: %s); continuing without speculative drafting\n",
+                         o.dmtp5.c_str(), mtp_err.c_str());
+            mtp.loaded = false;
+            if (hfin_raw) { sycl::free(hfin_raw, q); hfin_raw = nullptr; }
+        }
     }
     {
         size_t bad_al = 0;
@@ -524,7 +539,20 @@ void Engine::load(const Opts& op) {
     };
 
     // Traffic-density ordering (p_hit / slab_bytes): packs maximum hit mass per byte into VRAM, pinned RAM, and pageable RAM.
+    // Fallback when all experts carry a uniform (or missing) prior: interleave round-robin across layers so no large-slab layer is starved.
+    float p_min = prior.empty() ? 0.f : prior[0];
+    float p_max = p_min;
+    for (size_t i = 1; i < prior.size(); ++i) {
+        if (prior[i] < p_min) p_min = prior[i];
+        if (prior[i] > p_max) p_max = prior[i];
+    }
+    const bool uniform_prior = (p_max <= 0.f) || ((p_max - p_min) <= 1e-7f * std::max(1.0f, p_max));
     auto density_cmp = [&](int a, int b) {
+        if (uniform_prior) {
+            const int ea = a % 512, eb = b % 512;
+            if (ea != eb) return ea < eb;
+            return (a / 512) < (b / 512);
+        }
         const size_t ba = gpu_slab_bytes(a), bb = gpu_slab_bytes(b);
         const double da = ba ? (static_cast<double>(prior[a]) / static_cast<double>(ba)) : 0.0;
         const double db = bb ? (static_cast<double>(prior[b]) / static_cast<double>(bb)) : 0.0;

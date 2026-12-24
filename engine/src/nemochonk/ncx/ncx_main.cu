@@ -2557,19 +2557,39 @@ void Engine::setup_experts() {
     std::vector<int> order(total_experts);
     std::iota(order.begin(), order.end(), 0);
     // Traffic-density + layer-priority sorting (p_hit * layer_slot_weight / slab_bytes): packs more expected hits per byte of VRAM, pinned RAM, and pageable RAM.
+    // Fallback when all experts carry a uniform (or missing) routing prior: interleave round-robin across layers (rank_in_layer first, then layer weight) so no large-slab layer is starved.
     static const bool sort_density = !std::getenv("NCX_SORT_DENSITY") || std::atoi(std::getenv("NCX_SORT_DENSITY")) != 0;
-    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-        const auto& xa = pack.experts[(size_t)a];
-        const auto& xb = pack.experts[(size_t)b];
-        const double wa = (double)xa.p_hit * (double)layer_slot_weight(a / NEXP);
-        const double wb = (double)xb.p_hit * (double)layer_slot_weight(b / NEXP);
-        if (sort_density) {
-            const double da = wa / (double)std::max<uint32_t>(1u, xa.bytes);
-            const double db = wb / (double)std::max<uint32_t>(1u, xb.bytes);
-            if (da != db) return da > db;
-        }
-        return wa > wb;
-    });
+    float p_min = total_experts ? pack.experts[0].p_hit : 0.f;
+    float p_max = p_min;
+    for (size_t i = 1; i < total_experts; ++i) {
+        const float ph = pack.experts[i].p_hit;
+        if (ph < p_min) p_min = ph;
+        if (ph > p_max) p_max = ph;
+    }
+    const bool uniform_prior = (p_max <= 0.f) || ((p_max - p_min) <= 1e-7f * std::max(1.0f, p_max));
+    if (uniform_prior) {
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            const int ea = a % NEXP, eb = b % NEXP;
+            if (ea != eb) return ea < eb;
+            const float lwa = layer_slot_weight(a / NEXP);
+            const float lwb = layer_slot_weight(b / NEXP);
+            if (lwa != lwb) return lwa > lwb;
+            return (a / NEXP) < (b / NEXP);
+        });
+    } else {
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            const auto& xa = pack.experts[(size_t)a];
+            const auto& xb = pack.experts[(size_t)b];
+            const double wa = (double)xa.p_hit * (double)layer_slot_weight(a / NEXP);
+            const double wb = (double)xb.p_hit * (double)layer_slot_weight(b / NEXP);
+            if (sort_density) {
+                const double da = wa / (double)std::max<uint32_t>(1u, xa.bytes);
+                const double db = wb / (double)std::max<uint32_t>(1u, xb.bytes);
+                if (da != db) return da > db;
+            }
+            return wa > wb;
+        });
+    }
     // One filtered order drives slot sizing, RAM pinning, calibration and seeding in --peer-pool mode.
     if (peer) order.erase(std::remove_if(order.begin(), order.end(), [&](int g) { return peer_own1[(size_t)g] != 0; }), order.end());
     // Graceful OOM backoff (Issue #10435): if desktop compositor / driver fragmentation rejects the full pool allocation, step down cleanly instead of exiting.
@@ -5439,16 +5459,38 @@ int main(int argc, char** argv) {
     }
     if (!e.load(model, ctx, tmax)) return 1;
     tmax = e.Tmax;  // propagate any tight-VRAM long-context Tmax clamp (e.g., 512 -> 256 at 128K, #11238)
-    if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
+    if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) {
+        std::fprintf(stderr, "[ncx] WARNING: drafter failed to load (%s); continuing without speculative drafting\n", dmtp_path.c_str());
+        e.mtp.loaded = false;
+        e.mtp.pack.close();
+    }
     if (cmd == "serve") {
-        // greedy requests are decoded speculatively (draft from the request's predicted output and the history) when at least 40% of the experts are in the VRAM pool (below that the CPU experts matter more and are kept); --spec 0|1 overrides.
-        // In --peer-pool mode GPU0's local hot pool determines synchronous verify misses, so gate auto spec on local pool coverage (#10765).
+        // greedy requests are decoded speculatively (draft from the request's predicted output and the history) when expected hit mass in VRAM reaches 40% (below that the CPU experts matter more and are kept); --spec 0|1 overrides.
+        // In --peer-pool mode GPU0's local hot pool determines synchronous verify misses, so gate auto spec on local expected-hit coverage (#10765).
         const double covered = e.tier.full ? 1.0 : (double)(e.tier.nslots - e.tier.nscratch + e.peer_expert_count) / (double)std::max<size_t>(1, e.pack.experts.size());
         const size_t local_total = e.pack.experts.size() > (size_t)e.peer_expert_count ? (e.pack.experts.size() - (size_t)e.peer_expert_count) : 1;
         const double local_covered = e.tier.full ? 1.0 : (double)e.tier.nhot / (double)local_total;
-        g_serve_spec = spec_arg >= 0 ? spec_arg : (e.peer_pool ? (local_covered >= 0.40 ? 1 : 0) : ((covered >= 0.40 || (!e.cpool && e.acfg.spec_mtp)) ? 1 : 0));
+        double covered_hit = covered;
+        double local_covered_hit = local_covered;
+        if (!e.tier.full) {
+            double tot_p = 0.0, res_p = 0.0, loc_tot_p = 0.0, loc_res_p = 0.0;
+            for (size_t g = 0; g < e.pack.experts.size(); ++g) {
+                const double p = e.pack.experts[g].p_hit > 0.f ? (double)e.pack.experts[g].p_hit : 0.0;
+                tot_p += p;
+                const bool on_peer = e.peer_pool && g < e.peer_own1.size() && e.peer_own1[g] != 0;
+                const bool in_vram = (g < e.tier.res.size() && e.tier.res[g] >= 0 && e.tier.res[g] < e.tier.nhot);
+                if (on_peer || in_vram) res_p += p;
+                if (!on_peer) {
+                    loc_tot_p += p;
+                    if (in_vram) loc_res_p += p;
+                }
+            }
+            if (tot_p > 0.0) covered_hit = res_p / tot_p;
+            if (loc_tot_p > 0.0) local_covered_hit = loc_res_p / loc_tot_p;
+        }
+        g_serve_spec = spec_arg >= 0 ? spec_arg : (e.peer_pool ? (local_covered_hit >= 0.40 ? 1 : 0) : ((covered_hit >= 0.40 || (!e.cpool && e.acfg.spec_mtp)) ? 1 : 0));
         if (g_serve_spec) gdp_hist_setup(e);
-        std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered);
+        std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%, expected hit mass %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered, 100.0 * covered_hit);
         return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
                              conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg);
     }
