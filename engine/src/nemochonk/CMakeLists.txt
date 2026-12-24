@@ -204,6 +204,13 @@ if(_nc_standalone)
 endif()
 if(_nc_standalone OR STRATA_BUILD_TESTS)
   add_test(NAME nc_unit_test COMMAND nc_unit_test)
+  if(NOT NEMOCHONK_HIP)
+    add_test(NAME ncx_kv_gpu1_requires_two_cards COMMAND ncx --serve --kv-gpu1 --kv q8_0 --spec 0)
+    set_tests_properties(ncx_kv_gpu1_requires_two_cards PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=;NCX_PEER_POOL=0"
+      PASS_REGULAR_EXPRESSION "--kv-gpu1 requires two visible CUDA devices")
+    add_test(NAME ncx_kv_gpu1_rejects_peer COMMAND ncx --serve --kv-gpu1 --kv q8_0 --spec 0 --peer-device 1)
+    set_tests_properties(ncx_kv_gpu1_rejects_peer PROPERTIES PASS_REGULAR_EXPRESSION "--kv-gpu1 cannot share GPU1")
+  endif()
 endif()
 
 # ---- ncx: .strata v3.1 pack runtime (nc-cuda lane): PR kernels + codec-aware routed experts ----
