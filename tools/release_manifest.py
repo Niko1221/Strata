@@ -234,14 +234,20 @@ def check(manifest, families=()):
             problems.append("docs/data/release.json: the asset list has no %s" % name)
     reference = manifest.get("upstream", manifest)
     allowed_assets = assets | set(reference["assets"]) | held_installers(manifest) | held_installers(reference)
+    recovery_assets = set()
     for historical in manifest.get("historical_releases", []):
         if historical.get("tag") != "v" + historical.get("product_version", ""):
             problems.append("historical release tag/version mismatch")
+        recovery = historical.get("release_tag")
+        if recovery and not re.fullmatch(re.escape(historical.get("tag", "")) + "[a-z]", recovery):
+            problems.append("invalid historical recovery tag")
         for asset in historical.get("assets", []):
             match = INSTALLER_RE.fullmatch(asset)
             if not match or match.group(1) != historical.get("product_version"):
                 problems.append("historical release has invalid installer: " + asset)
             allowed_assets.add(asset)
+            if recovery:
+                recovery_assets.add((recovery, asset))
     if reference["tag"] != "v" + reference["product_version"]:
         problems.append("upstream reference tag/version mismatch")
     for rel_path in doc_pages.current_pages():
@@ -255,6 +261,8 @@ def check(manifest, families=()):
             installer = INSTALLER_RE.match(link.group('asset'))
             if installer and installer.group(1) != link.group(1):
                 # An immutable-release recovery tag (product 0.13.7 published as v0.13.7b) keeps product-version installer names.
+                if ("v" + link.group(1), installer.group(0)) in recovery_assets:
+                    continue
                 if not ("v" + link.group(1) == release_tag and installer.group(1) == manifest["product_version"]):
                     problems.append("%s: installer version differs from its immutable download tag" % rel_path)
     for page, regex, keys in LINES:

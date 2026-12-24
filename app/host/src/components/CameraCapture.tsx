@@ -35,7 +35,6 @@ export function CameraCapture({ onShot, onClose }: {
                     videoRef.current.srcObject = stream;
                     void videoRef.current.play().catch(() => { /* autoplay is allowed: muted stream */ });
                 }
-                setReady(true);
             })
             .catch(err => {
                 if (cancelled) return;
@@ -74,9 +73,13 @@ export function CameraCapture({ onShot, onClose }: {
             </div>
             {error
                 ? <p className="camera-capture__error" role="alert">{error}</p>
-                : <video ref={videoRef} playsInline muted className="camera-capture__video" aria-label={tr('Camera preview')}/>}
+                : <video ref={videoRef} playsInline muted className="camera-capture__video" aria-label={tr('Camera preview')}
+                    onLoadedData={event => {
+                        if (streamRef.current && event.currentTarget.srcObject === streamRef.current)
+                            setReady(true);
+                    }}/>}
             <div className="camera-capture__row">
-                <Btn size="sm" variant="ghost" onClick={() => { setReady(false); stop(); setFacing(f => f === 'environment' ? 'user' : 'environment'); }}>
+                <Btn size="sm" variant="ghost" onClick={() => { setError(null); setReady(false); stop(); setFacing(f => f === 'environment' ? 'user' : 'environment'); }}>
                     {tr('Flip camera')}
                 </Btn>
                 <Btn size="sm" variant="primary" disabled={!ready || !!error} onClick={shoot}>{tr('Capture')}</Btn>

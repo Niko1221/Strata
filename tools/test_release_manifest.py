@@ -9,6 +9,11 @@ import release_manifest as rm  # noqa: E402
 
 
 class ReleaseManifest(unittest.TestCase):
+    def test_historical_recovery_tag_matches_its_product(self):
+        manifest = copy.deepcopy(rm.load())
+        manifest["historical_releases"][0]["release_tag"] = "v9.9.9b"
+        self.assertIn("invalid historical recovery tag", rm.check(manifest))
+
     def test_hakua_rewrite_preserves_historical_baseline(self):
         path = "docs/HAKUA_RELEASE.md"
         [(regex, keys)] = [(rx, ks) for page, rx, ks in rm.LINES if page == path]
@@ -187,8 +192,8 @@ class ReleaseManifest(unittest.TestCase):
         added = f'\nhttps://github.com/zapabob/Strata/releases/download/{manifest["release_tag"]}/{asset}\n'
         with patch.object(rm, 'read', side_effect=lambda page: original(page) + (added if page == 'README.md' else '')):
             self.assertEqual(rm.check(manifest), [])
-        manifest['release_tag'] = 'v9.9.9b'
-        problems = '\n'.join(rm.check(manifest))
+            manifest['release_tag'] = 'v9.9.9b'
+            problems = '\n'.join(rm.check(manifest))
         self.assertIn('release_tag v9.9.9b does not name product version', problems)
         self.assertIn('immutable download tag', problems)
 
