@@ -3849,9 +3849,12 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 enable_cold_stage = true;
                 cold_min_t = 32;
             } else if (pcie_cold_mode < 0 && opts.peer_device < 0) {
-                // Quick 2ms 16 MiB pinned H2D PCIe bandwidth probe: PCIe Gen4/5 x16 (>=22 GB/s) beats CPU AVX2;
+                // Pinned H2D PCIe bandwidth probe: PCIe Gen4/5 x16 (>=22 GB/s) beats CPU AVX2;
                 // PCIe Gen3 / x8 (<22 GB/s) or Peer multi-GPU stays on 3-way CPU AVX2 with 0 MiB staging VRAM.
+                // Other traffic only ever slows a copy, so the fastest of 24 short samples is the link's figure; one sample
+                // read the same x16 link at 20.8 to 23.5 GB/s (#11477). ~35 ms in all on Gen4 x16.
                 constexpr size_t PROBE_B = 16ULL << 20;
+                constexpr int PROBE_SAMPLES = 24;
                 void *h_pr = nullptr, *d_pr = nullptr;
                 if (cudaMallocHost(&h_pr, PROBE_B) == cudaSuccess && cudaMalloc(&d_pr, PROBE_B) == cudaSuccess) {
                     std::memset(h_pr, 0, PROBE_B);
@@ -3859,26 +3862,28 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                     cudaEventCreate(&pe0);
                     cudaEventCreate(&pe1);
                     cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
-                    cudaEventRecord(pe0, g.copy_stream);
-                    cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
-                    cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
-                    cudaEventRecord(pe1, g.copy_stream);
-                    cudaEventSynchronize(pe1);
-                    float ms = 0.0f;
-                    cudaEventElapsedTime(&ms, pe0, pe1);
+                    double gbps = 0.0;
+                    for (int i = 0; i < PROBE_SAMPLES; ++i) {
+                        float ms = 0.0f;
 #if defined(STRATA_USE_HIP)
-                    {
                         // HIP events around async copies give 0 or absurd times on some Windows drivers: time the copies on the host clock instead
-                        // (warm copy first, then three timed 16 MiB copies, all synchronized).
+                        // (three timed 16 MiB copies, all synchronized).
                         (void)cudaStreamSynchronize(g.copy_stream);
                         const auto t0 = std::chrono::steady_clock::now();
                         for (int r = 0; r < 3; ++r) cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
                         (void)cudaStreamSynchronize(g.copy_stream);
                         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                         ms = (float)(s * 1e3 * (2.0 / 3.0));   // the formula below counts 2 copies
-                    }
+#else
+                        cudaEventRecord(pe0, g.copy_stream);
+                        cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
+                        cudaMemcpyAsync(d_pr, h_pr, PROBE_B, cudaMemcpyHostToDevice, g.copy_stream);
+                        cudaEventRecord(pe1, g.copy_stream);
+                        cudaEventSynchronize(pe1);
+                        cudaEventElapsedTime(&ms, pe0, pe1);
 #endif
-                    const double gbps = (ms > 1e-3f) ? ((2.0 * (double)PROBE_B) / ((double)ms * 1e6)) : 0.0;
+                        if (ms > 1e-3f) gbps = std::max(gbps, (2.0 * (double)PROBE_B) / ((double)ms * 1e6));
+                    }
                     cudaEventDestroy(pe0);
                     cudaEventDestroy(pe1);
                     const int eff_cpu_thr = (opts.cpu_threads > 0) ? opts.cpu_threads : nc_auto_cpu_threads();
@@ -3894,6 +3899,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 }
                 if (d_pr) cudaFree(d_pr);
                 if (h_pr) cudaFreeHost(h_pr);
+            }
+            if (pcie_cold_mode >= 0) {
+                std::fprintf(stderr, "[nc]   GPU %d cold-expert GPU prefill %s, set by STRATA_PCIE_COLD_PREFILL=%s\n",
+                             g.dev_id, enable_cold_stage ? "ON" : "OFF (CPU AVX2)", pcie_cold_env);
             }
         }
         if (enable_cold_stage) {
