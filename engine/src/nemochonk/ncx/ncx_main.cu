@@ -1099,8 +1099,31 @@ struct Engine {
     size_t c32_elems = 0;
     bool trunk_f16(const QLin& w, const bf16* x, int M, bf16* yb, float* yf, void* wscr) {
 #if defined(STRATA_USE_HIP)
-        (void)w; (void)x; (void)M; (void)yb; (void)yf; (void)wscr;
-        return false;
+        static const bool hip_f16_on = !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
+        if (!hip_f16_on || arch.cls != ncx::ArchClass::RDNA2 || !w.is_iq() || !xs.h || !wscr || M <= 8 || M > Tcap || w.K > 12288 || (w.K & 7))
+            return false;
+        const size_t h_cap = (size_t)Tcap * TOPK * IDIM;
+        const size_t a16_off = ((((size_t)M * (size_t)w.K + 1u) / 2u) + 15u) & ~(size_t)15u;
+        if (a16_off >= h_cap) return false;
+        __half* a16 = reinterpret_cast<__half*>(xs.h);
+        __half* c16 = reinterpret_cast<__half*>(xs.h + a16_off);
+        const size_t c16_cap = (h_cap - a16_off) * 2u;
+        __half* w16 = reinterpret_cast<__half*>(wscr);
+        ncx::launch_decode_iq_h(w.code, w.raw, w.N, w.K, w16, st);
+        ncx::launch_bf16_to_h(x, a16, (size_t)M * w.K, st);
+        cublasSetStream(cb, st);
+        const float one = 1.0f, zero = 0.0f;
+        const int nsl = (int)std::min<size_t>((size_t)w.N, (c16_cap / (size_t)M) & ~(size_t)7);
+        if (nsl <= 0) return false;
+        for (int n0 = 0; n0 < w.N; n0 += nsl) {
+            const int nn = std::min(nsl, w.N - n0);
+            const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, w.K, &one, w16 + (size_t)n0 * w.K, CUDA_R_16F, w.K, a16, CUDA_R_16F, w.K, &zero,
+                                                  c16, CUDA_R_16F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 trunk GEMM failed (%d)\n", (int)s); std::exit(2); }
+            if (yb) ncx::launch_slice_out_h_bf16(c16, M, nn, w.N, n0, yb, st);
+            else ncx::launch_slice_out_h_f32(c16, M, nn, w.N, n0, yf, st);
+        }
+        return true;
 #else
         __half* a16 = xs.a ? reinterpret_cast<__half*>(xs.a) : d_a16;
         float* c32 = xs.h ? xs.h : d_c32;
