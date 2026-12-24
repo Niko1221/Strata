@@ -438,9 +438,26 @@ struct GgufTrunkCopy {
     uint64_t dst_bytes = 0;
     uint32_t src_gtype = 0;
     bool upcast_to_f32 = false;
+    bool quantize_bf16_to_q8 = false;  // load-time BF16->Q8_0 trunk compression on tight discrete GPUs (< 20 GB)
     bool split_engram_kv = false;  // when true, also register key_projs.0..3 + value_proj logical views
     int engram_layer = -1;
 };
+
+// Eligible non-FP32-critical BF16 dense trunk projections for load-time Q8_0 compression on < 20 GB discrete GPUs.
+// Explicitly EXCLUDES lm_head (output.weight), token_embd (host-mapped), router gate/bias, hc_*, sinks, indexer/key_compressor, and 1D norms.
+inline bool is_gguf_trunk_q8_eligible(const std::string& gname) {
+    if (gname.rfind("blk.", 0) != 0) return false;
+    const size_t dot2 = gname.find('.', 4);
+    if (dot2 == std::string::npos) return false;
+    const std::string tail = gname.substr(dot2 + 1);
+    return tail == "attn_q_a.weight" || tail == "attn_q_b.weight" ||
+           tail == "attn_kv_a_mqa.weight" || tail == "attn_k_b.weight" || tail == "attn_v_b.weight" ||
+           tail == "attn_gate.weight" || tail == "attn_output.weight" ||
+           tail == "engram_kv.weight" ||
+           tail == "ffn_gate.weight" || tail == "ffn_up.weight" || tail == "ffn_down.weight" ||
+           tail == "ffn_routed_down.weight" || tail == "ffn_routed_up.weight" ||
+           tail == "ffn_gate_shexp.weight" || tail == "ffn_up_shexp.weight" || tail == "ffn_down_shexp.weight";
+}
 
 inline bool populate_manifest_from_gguf(const GgufDoc& doc, Manifest& m,
                                         std::vector<GgufExpertLoc>& expert_locs,
@@ -448,7 +465,8 @@ inline bool populate_manifest_from_gguf(const GgufDoc& doc, Manifest& m,
                                         uint64_t& trunk_bytes_out,
                                         uint64_t& experts_bytes_out,
                                         bool& has_mtp_out,
-                                        std::string& err) {
+                                        std::string& err,
+                                        bool compress_bf16_trunk_q8 = false) {
     const std::string arch = doc.str_or("general.architecture");
     if (arch != "hy_v4_flash") {
         err = "expected GGUF general.architecture='hy_v4_flash', got '" + arch + "'";
@@ -543,6 +561,7 @@ inline bool populate_manifest_from_gguf(const GgufDoc& doc, Manifest& m,
             return false;
         }
         bool upcast = false;
+        bool q8_comp = false;
         uint64_t nelems = 1;
         for (uint32_t d = 0; d < gt->ndim; ++d) nelems *= gt->dims[d];
         uint64_t dst_bytes = gt->nbytes;
@@ -554,6 +573,11 @@ inline bool populate_manifest_from_gguf(const GgufDoc& doc, Manifest& m,
             upcast = true;
             fmt = F_F32;
             dst_bytes = nelems * 4u;
+        } else if (compress_bf16_trunk_q8 && !require_f32 && gt->gtype == 30 && gt->ndim >= 2 &&
+                   (gt->dims[0] % 32u == 0) && is_gguf_trunk_q8_eligible(gname)) {
+            q8_comp = true;
+            fmt = GCPU_Q8_0;
+            dst_bytes = (nelems / 32u) * 34u;
         }
         cur_off = align256(cur_off);
         TInfo ti;
@@ -575,6 +599,7 @@ inline bool populate_manifest_from_gguf(const GgufDoc& doc, Manifest& m,
         cp.dst_bytes = dst_bytes;
         cp.src_gtype = gt->gtype;
         cp.upcast_to_f32 = upcast;
+        cp.quantize_bf16_to_q8 = q8_comp;
         trunk_copies.push_back(std::move(cp));
         cur_off += dst_bytes;
         return true;
@@ -704,7 +729,7 @@ inline bool populate_manifest_from_gguf(const GgufDoc& doc, Manifest& m,
     return true;
 }
 
-inline bool probe_gguf_sizes(const std::string& path, uint64_t& trunk_bytes, uint64_t& experts_bytes) {
+inline bool probe_gguf_sizes(const std::string& path, uint64_t& trunk_bytes, uint64_t& experts_bytes, bool compress_bf16_trunk_q8 = false) {
     GgufDoc doc;
     std::string err;
     if (!parse_gguf_file(path, doc, err, false)) return false;
@@ -712,7 +737,7 @@ inline bool probe_gguf_sizes(const std::string& path, uint64_t& trunk_bytes, uin
     std::vector<GgufExpertLoc> locs;
     std::vector<GgufTrunkCopy> copies;
     bool has_mtp = false;
-    return populate_manifest_from_gguf(doc, m, locs, copies, trunk_bytes, experts_bytes, has_mtp, err);
+    return populate_manifest_from_gguf(doc, m, locs, copies, trunk_bytes, experts_bytes, has_mtp, err, compress_bf16_trunk_q8);
 }
 
 }  // namespace hy4

@@ -438,6 +438,13 @@ inline double wddm_vram_floor_gb(size_t total_bytes) {
 #endif
 }
 
+// Auto-enable load-time BF16->Q8_0 dense trunk compression on tight discrete GPUs (< 20 GB VRAM, e.g. RX 6700 XT 12 GB / 16 GB cards),
+// shrinking IQ2_CH/IQ2_AH BF16 trunk (~10 GiB) to ~5 GiB so +4.5..9 GiB VRAM stays free for hot experts. Override with HY4_TRUNK_Q8=0|1.
+inline bool want_gguf_trunk_q8(size_t total_vram) {
+    if (const char* e = getenv("HY4_TRUNK_Q8")) return atoi(e) != 0;
+    return !gpu_is_uma() && total_vram > 0 && total_vram < (19ull << 30);
+}
+
 inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& model_path, bool multi_gpu = false, bool has_vision = false, int n_peers = 0, size_t min_peer_total = 0, size_t free_bytes = 0, bool has_draft = true) {
     const double GB = 1e9, tot = (double)total / GB;
     const double free_gb = (free_bytes > 0 && free_bytes <= total) ? ((double)free_bytes / GB) : tot;
@@ -448,7 +455,7 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
     if (!model_path.empty()) {
         if (is_gguf_file(model_path)) {
             uint64_t tb = 0, eb = 0;
-            if (probe_gguf_sizes(model_path, tb, eb)) {
+            if (probe_gguf_sizes(model_path, tb, eb, want_gguf_trunk_q8(total))) {
                 trunk = (double)tb / GB;
                 sec4_gb = (double)eb / GB;
             }
@@ -1687,20 +1694,34 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
         fprintf(stderr, "open GGUF: %s\n", err.c_str());
         return false;
     }
+    size_t fr0 = 0, tot0 = 0;
+    gpu_mem_avail(fr0, tot0);
+    const bool trunk_q8 = want_gguf_trunk_q8(tot0);
     std::vector<GgufTrunkCopy> copies;
-    if (!populate_manifest_from_gguf(doc, g.man, g.gguf_expert_locs, copies, g.trunk_bytes, g.sec4_bytes, g.has_mtp, err)) {
+    if (!populate_manifest_from_gguf(doc, g.man, g.gguf_expert_locs, copies, g.trunk_bytes, g.sec4_bytes, g.has_mtp, err, trunk_q8)) {
         fprintf(stderr, "parse GGUF: %s\n", err.c_str());
         return false;
     }
     g.gguf_shard2_path = find_companion_gguf_shard2(path);
+    size_t n_q8_comp = 0;
+    uint64_t q8_src_b = 0, q8_dst_b = 0;
+    for (const auto& cp : copies) {
+        if (cp.quantize_bf16_to_q8) {
+            ++n_q8_comp;
+            q8_src_b += cp.src_bytes;
+            q8_dst_b += cp.dst_bytes;
+        }
+    }
     fprintf(stderr, "[load] GGUF manifest %.2f s: %zu trunk views (%.2f GB), %zu experts (%.2f GB)%s\n",
             now_s() - t0, g.man.T.size(), g.trunk_bytes / 1e9, g.gguf_expert_locs.size(), g.sec4_bytes / 1e9,
             g.has_mtp ? ", blk.42 MTP present" : "");
+    if (n_q8_comp > 0) {
+        fprintf(stderr, "[load] GGUF tight-VRAM BF16->Q8_0 trunk compression: %zu projections %.2f -> %.2f GiB (saved %.2f GiB VRAM; lm_head/router/hc/sinks/indexer untouched)\n",
+                n_q8_comp, q8_src_b / 1073741824.0, q8_dst_b / 1073741824.0, (q8_src_b - q8_dst_b) / 1073741824.0);
+    }
 
     const bool uma_mapped = gpu_is_uma() && getenv("HY4_UMA_MAPPED") && atoi(getenv("HY4_UMA_MAPPED")) != 0;
     const uint64_t trunk_al = (g.trunk_bytes + 4095ull) & ~4095ull;
-    size_t fr0 = 0, tot0 = 0;
-    gpu_mem_avail(fr0, tot0);
 #if !HY4_CUDA
     auto hip_uma_alloc_or_malloc = [](uint8_t** d_out, uint8_t** h_out, uint64_t sz_al, bool force_uma) -> bool {
         strata::hip_uma::GpuBuffer b;
@@ -1720,6 +1741,7 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
         for (const auto& cp : copies) max_b = std::max<size_t>(max_b, (size_t)std::max(cp.src_bytes, cp.dst_bytes));
         std::vector<uint8_t> raw(max_b);
         std::vector<float> ftmp;
+        std::vector<uint8_t> qtmp;
         for (const auto& cp : copies) {
             if (skip_embed && cp.runner_name == "model.embed_tokens.weight") continue;
             if (f.read_at(cp.file_off, raw.data(), (size_t)cp.src_bytes) != cp.src_bytes) return false;
@@ -1734,6 +1756,10 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
                     for (size_t k = 0; k < n; ++k) ftmp[k] = gcpu::fp16_to_f32(u16[k]);
                 }
                 src_p = reinterpret_cast<const uint8_t*>(ftmp.data());
+            } else if (cp.quantize_bf16_to_q8) {
+                qtmp.resize((size_t)cp.dst_bytes);
+                gcpu::quantize_bf16_to_q8_0(reinterpret_cast<const uint16_t*>(raw.data()), (size_t)(cp.src_bytes / 2u), qtmp.data());
+                src_p = qtmp.data();
             }
             const uint64_t doff = (skip_embed && cp.dev_off >= shift_after_embed) ? (cp.dev_off - shift_after_embed) : cp.dev_off;
             if (is_host_ptr) std::memcpy(dst + doff, src_p, (size_t)cp.dst_bytes);

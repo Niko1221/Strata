@@ -121,6 +121,49 @@ inline float bf16_to_f32(uint16_t b) {
     return o;
 }
 
+inline uint16_t f32_to_fp16(float v) {
+    uint32_t x;
+    std::memcpy(&x, &v, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = (int32_t)((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        mant |= 0x00800000u;
+        const uint32_t shift = (uint32_t)(14 - exp);
+        return (uint16_t)(sign | ((mant + (1u << (shift - 1))) >> shift));
+    }
+    if (exp >= 31) return (uint16_t)(sign | 0x7BFFu);
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | ((mant + 0x1000u) >> 13));
+}
+
+// Cleanroom host BF16 -> Q8_0 (32 weights -> 2B fp16 scale + 32B int8 = 34 B) quantizer.
+inline void quantize_bf16_to_q8_0(const uint16_t* src, size_t n_elems, uint8_t* dst) {
+    const size_t nblk = n_elems / 32u;
+    for (size_t b = 0; b < nblk; ++b) {
+        const uint16_t* s = src + b * 32u;
+        float vals[32];
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            vals[i] = bf16_to_f32(s[i]);
+            const float a = std::fabs(vals[i]);
+            if (a > amax) amax = a;
+        }
+        const float d = amax / 127.0f;
+        const float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        uint8_t* out = dst + b * 34u;
+        const uint16_t d16 = f32_to_fp16(d);
+        std::memcpy(out, &d16, 2);
+        int8_t* q = reinterpret_cast<int8_t*>(out + 2);
+        for (int i = 0; i < 32; ++i) {
+            int qi = (int)std::lrintf(vals[i] * inv);
+            if (qi > 127) qi = 127;
+            if (qi < -127) qi = -127;
+            q[i] = (int8_t)qi;
+        }
+    }
+}
+
 inline uint32_t ksigns_even8(uint32_t v7) {
     v7 &= 127u;
     uint32_t p = v7;

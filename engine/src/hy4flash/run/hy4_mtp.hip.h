@@ -20,45 +20,8 @@ namespace hy4 {
 namespace mtpk {
 
 // Cleanroom host BF16 -> Q8_0 (32-weight block: fp16 d + 32 int8 qs = 34 B) quantizer for blk.42 load-time compression.
-inline uint16_t f32_to_fp16_host(float v) {
-    uint32_t x;
-    std::memcpy(&x, &v, 4);
-    const uint32_t sign = (x >> 16) & 0x8000u;
-    int32_t exp = (int32_t)((x >> 23) & 0xFFu) - 127 + 15;
-    uint32_t mant = x & 0x007FFFFFu;
-    if (exp <= 0) {
-        if (exp < -10) return (uint16_t)sign;
-        mant |= 0x00800000u;
-        const uint32_t shift = (uint32_t)(14 - exp);
-        return (uint16_t)(sign | ((mant + (1u << (shift - 1))) >> shift));
-    }
-    if (exp >= 31) return (uint16_t)(sign | 0x7BFFu);
-    return (uint16_t)(sign | ((uint32_t)exp << 10) | ((mant + 0x1000u) >> 13));
-}
-
 inline void quantize_bf16_to_q8_0(const uint16_t* src, size_t n_elems, uint8_t* dst) {
-    const size_t nblk = n_elems / 32;
-    for (size_t b = 0; b < nblk; ++b) {
-        const uint16_t* s = src + b * 32;
-        float vals[32];
-        float amax = 0.f;
-        for (int i = 0; i < 32; ++i) {
-            vals[i] = gcpu::bf16_to_f32(s[i]);
-            amax = std::max(amax, std::fabs(vals[i]));
-        }
-        const float d = amax / 127.0f;
-        const float inv = (d > 0.f) ? (1.0f / d) : 0.f;
-        uint8_t* out = dst + b * 34;
-        const uint16_t d16 = f32_to_fp16_host(d);
-        std::memcpy(out, &d16, 2);
-        int8_t* q = reinterpret_cast<int8_t*>(out + 2);
-        for (int i = 0; i < 32; ++i) {
-            int qi = (int)std::lrintf(vals[i] * inv);
-            if (qi > 127) qi = 127;
-            if (qi < -127) qi = -127;
-            q[i] = (int8_t)qi;
-        }
-    }
+    gcpu::quantize_bf16_to_q8_0(src, n_elems, dst);
 }
 
 // Direct top-k routed MoE expert GU + SwiGLU(clamp=10) for blk.42 (single token or small batch M <= 8).
@@ -76,7 +39,7 @@ __global__ void __launch_bounds__(256) k_mtp_moe_gu(const uint8_t* __restrict__ 
     __shared__ uint4 xs[192];
     for (int i = tid; i < 192; i += 256) xs[i] = *reinterpret_cast<const uint4*>(z + (size_t)tok * 1536 + i * 8);
     __syncthreads();
-    const size_t rb = gq::gguf_row_bytes(FMT, 1536);
+    const size_t rb = gguf_row_bytes(FMT, 1536);
     const size_t e_bytes = (size_t)1536 * rb;
     const uint8_t* rg = Wg + (size_t)e * e_bytes + (size_t)r * rb;
     const uint8_t* ru = Wu + (size_t)e * e_bytes + (size_t)r * rb;
@@ -110,7 +73,7 @@ __global__ void __launch_bounds__(256) k_mtp_moe_dn(const uint8_t* __restrict__ 
     __shared__ uint4 xs[192];
     for (int i = tid; i < 192; i += 256) xs[i] = *reinterpret_cast<const uint4*>(h2 + (size_t)pid * 1536 + i * 8);
     __syncthreads();
-    const size_t rb = gq::gguf_row_bytes(FMT, 1536);
+    const size_t rb = gguf_row_bytes(FMT, 1536);
     const size_t e_bytes = (size_t)1536 * rb;
     const uint8_t* rd = Wd + (size_t)e * e_bytes + (size_t)r * rb;
     float acc = 0.f;

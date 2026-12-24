@@ -86,6 +86,22 @@ __host__ __device__ __forceinline__ int gguf_block_elems(int fmt) {
 }
 
 namespace gqtab {
+// Force device codebook emission even if hy4_cpu_gguf.h already included strata-quant-common.h on host (CPP).
+#ifdef GGML_COMMON_IMPL
+#undef GGML_COMMON_IMPL
+#endif
+#ifdef GGML_COMMON_IMPL_CPP
+#undef GGML_COMMON_IMPL_CPP
+#endif
+#ifdef GGML_COMMON_IMPL_C
+#undef GGML_COMMON_IMPL_C
+#endif
+#ifdef GGML_TABLE_BEGIN
+#undef GGML_TABLE_BEGIN
+#endif
+#ifdef GGML_TABLE_END
+#undef GGML_TABLE_END
+#endif
 #if HY4_CUDA
 #ifndef GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_DECL_CUDA
@@ -1165,7 +1181,6 @@ __global__ void __launch_bounds__(256) k_moe_dn_gguf_dec(const uint8_t* __restri
     const uint8_t* dn = sec4 + body_off + dn_off;
     auto run = [&](auto tag) {
         constexpr int MTE = decltype(tag)::value;
-#pragma unroll
         for (int rr = 0; rr < 2; ++rr) {
             const int r = r0 + rr;
             float a[MTE];
