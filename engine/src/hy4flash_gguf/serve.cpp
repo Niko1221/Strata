@@ -239,7 +239,8 @@ int serve_loop(const ServeState& s) {
 #ifdef STRATA_HY4_FLASH_VISION
             const auto last = line.rfind(' ');
             const auto before = line.rfind(' ', last - 1);
-            picture = encode_pictures(s.vision_shard, line.substr(before + 1, last - before - 1), ids, err);
+            picture = encode_pictures(s.vision_shard, line.substr(before + 1, last - before - 1), ids, err,
+                                      s.vision_mode);
             if (!picture) {
                 std::printf("ERR image: %s\n", err.c_str());
                 std::fflush(stdout);

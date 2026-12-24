@@ -233,13 +233,18 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     int32_t draft[DflyDrafter::kMaxK];
     float conf[DflyDrafter::kMaxK];
     long round_index = 0;
+    // Adaptive backoff on tight/offload GPUs: default K=3 (4-row pass) when experts live in RAM
+    // vs full K=k_max (5..7) when experts fit in VRAM, and throttle down if acceptance drops.
+    double ema_accept = 1.0;
+    int backoff_cap = offload_verify ? std::min(req.k_max, 3) : req.k_max;
     for (;;) {
         if (req.should_stop && req.should_stop()) { st.decode_ms = ms_since(t_dec); return DflyFinish::cancel; }
         if (cache.len != a || (int) history.size() != a + 1 || ctx.source_pos != a - 1)
             return fail("dfly: internal state out of step at " + std::to_string(a));
         const auto t_round = std::chrono::steady_clock::now();
         const int remaining = req.max_new - (int) produced.size();
-        int cap = std::min(req.k_max, remaining - 1);
+        const int eff_max = offload_verify ? std::min(req.k_max, backoff_cap) : req.k_max;
+        int cap = std::min(eff_max, remaining - 1);
         // One indexer plan for the whole window; otherwise shorten it (a = 2047 drafts nothing).
         while (cap > 0 && indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, a, 1).engaged !=
                               indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, a, cap + 1).engaged)
@@ -289,6 +294,10 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         co.exact_columns = true;
         rt.win.mode = DflyCapture::Mode::verify_window;
         dlg = nullptr;
+        // Snapshot SWA ring slots before speculative verify writes [a, a+w) so draft rejection
+        // restores exact ring bytes across 511/512/513 wrap boundaries.
+        if (w > 1 && cache.has_rings() && !kv_cache_swa_snapshot(cache, a, w, nullptr))
+            return fail("dfly: SWA ring snapshot failed at " + std::to_string(a));
         const auto tv = std::chrono::steady_clock::now();
         const bool ok = forward_prefill(gguf, g, pack, inputs, lg, err, co);
         const double verify_ms = ms_since(tv);
@@ -333,6 +342,11 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             st.accepted += r;
             st.round_outputs += m;
             ++st.kr[{kv, r}];
+            ema_accept = 0.85 * ema_accept + 0.15 * ((double) r / (double) kv);
+            if (offload_verify && req.window == DflyWindow::fixed) {
+                if (ema_accept < 0.25 && backoff_cap > 1) --backoff_cap;
+                else if (ema_accept > 0.55 && backoff_cap < req.k_max) ++backoff_cap;
+            }
             for (int i = 0; i < std::min(kv, m); ++i) {
                 ++st.reach[(std::size_t) i];
                 if (i < r) ++st.hit[(std::size_t) i];

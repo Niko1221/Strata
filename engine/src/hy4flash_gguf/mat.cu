@@ -501,13 +501,17 @@ void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int6
             mat_f32(static_cast<const float*>(w), x.f32, y, (int)n_in, (int)n_out, T, stream);
         return;
     }
+    // Keep short decode projections on MMVQ / BF16 GEMV; route T > gemm_t() through Tensor-Core GEMM.
+    const bool gemm_ok = mat_gemm_path(x.mc, T, site) && stream == x.mc->stream;
     if (ggml_type == 30) {
         if (!x.f32) throw std::invalid_argument("BF16 projection needs its F32 activation");
+        if (gemm_ok) {
+            const std::uint16_t* f16 = x.f16 != nullptr ? x.f16 : prep(x.mc, x.f32, n_in, T, stream);
+            if (f16 != nullptr && x.mc->gemm->native(f16, ggml_type, w, y, T, n_out, n_in)) return;
+        }
         own::bf16_gemv_cols(x.f32, static_cast<const uint16_t*>(w), y, n_in, n_out, T, stream);
         return;
     }
-    // Keep short decode projections on MMVQ.
-    const bool gemm_ok = mat_gemm_path(x.mc, T, site) && stream == x.mc->stream;
     if (!gemm_ok || (x.f16 == nullptr && x.f32 == nullptr)) {
         own::mmvq(ggml_type, w, x.q8, y, (int) n_in, (int) n_out, T, stream);
         return;
