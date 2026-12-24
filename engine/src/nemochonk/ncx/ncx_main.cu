@@ -97,6 +97,9 @@ static double now_s() {
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#ifdef PASCAL
+#undef PASCAL  // windows.h defines PASCAL as __stdcall, colliding with ncx::ArchClass::PASCAL
+#endif
 static double ncx_host_avail_bytes() {
     MEMORYSTATUSEX ms;
     ms.dwLength = sizeof ms;
