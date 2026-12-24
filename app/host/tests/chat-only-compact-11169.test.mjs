@@ -10,7 +10,7 @@ test('Chat.tsx hides /compact from the slash menu in Chat only mode and passes c
   const chat = src('screens/Chat.tsx');
   assert.match(chat, /function useSlashCommands\([^\n]*chatMode\?: string\)/);
   assert.match(chat, /chatMode === 'chat' \? \[\] : \[\{ id: 'compact', label: '\/compact'/);
-  assert.match(chat, /useSlashCommands\([^\n]*setDraft,\s*chatMode\)/);
+  assert.match(chat, /const commands = useSlashCommands\([^\n]*setDraft,\s*onSearch,\s*[^\n]+,\s*chatMode\)/);
   assert.match(chat, /contextRecovery\(m\.errorCode,\s*chatMode\)/);
 });
 

@@ -15,6 +15,7 @@ async function chat({lifecycle=false}={}){
   const key='chat'+Math.random().toString(36).slice(2),c={states:[],cursor:0,sent:[],store:{sessions:[{id:'a',messages:[],preferences:{agent:false,useTools:false}}],parked:{},quotes:{},activeSession:'a',activeWorkspace:'root',streaming:false,connection:'live',library:{loaded:'hikari',variants:[{id:'hikari',label:'Existing Hikari'}],mode:'real'},remoteModel:null,providers:{connections:[]}}};globalThis[key]=c;
   const storage=()=>{const map=new Map();return {get length(){return map.size;},key:i=>[...map.keys()][i]??null,getItem:k=>map.get(k)??null,setItem:(k,v)=>map.set(k,String(v)),removeItem:k=>map.delete(k)};};
   Object.defineProperty(globalThis,'localStorage',{configurable:true,value:storage()});Object.defineProperty(globalThis,'sessionStorage',{configurable:true,value:storage()});
+  c.store.chatDefaults = { mode: 'chat' };
   c.lifecycle=lifecycle;c.effects=[];
   let fake,dir;
   if(lifecycle){

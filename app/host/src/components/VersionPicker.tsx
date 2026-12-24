@@ -125,7 +125,7 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
     const on = v.id === selectedId, have = !!downloaded?.has(v.id) && !v.custom;       // a custom build has its own "Custom" tag instead of "Downloaded": its files are the person's own
     const onDisk = !have && !v.custom && v.files_on_disk === true;
     const state = versionFit(v, hardware, cache);
-    const technical = [makerOf(v), need(v, true)].filter(Boolean).join(' · ');
+    const technical = [makerOf(v), need(v, true), v.credit ? tr(v.credit) : null].filter(Boolean).join(' · ');
     const note = versionNote(v.model);
     const hint = plainVersionHint(v);
     const sizeText = have || v.custom
