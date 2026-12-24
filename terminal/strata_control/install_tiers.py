@@ -5,6 +5,8 @@ for, any other model, card or backend is left as it is, and a value the person s
 tier ("install_tier"), so a later setup run applies it again; `none` removes it."""
 from __future__ import annotations
 
+from pathlib import Path
+
 KEY = "install_tier"
 TIERS = ("exact", "balanced", "max")
 ARCH = "gfx1100"
@@ -24,6 +26,14 @@ ENV = {"exact": _EXACT, "balanced": _BALANCED, "max": {**_BALANCED, "STRATA_GDN_
 def applies(cfg: dict, arch: str | None) -> bool:
     return (str(cfg.get("model_name") or "").startswith("qwen4-35b-a3b-") and cfg.get("backend") == "hip"
             and arch == ARCH and not cfg.get("layer_split"))
+
+
+def _setup_table(path) -> bool:
+    """Is this value absent, or one of the tables setup itself writes (tools/hip/<arch>-hipblaslt-<version>.txt)?"""
+    if not path:
+        return True
+    p = Path(path)
+    return p.parent.name == "hip" and p.parent.parent.name == "tools" and "-hipblaslt-" in p.name
 
 
 def apply(cfg: dict, asked: str | None, arch: str | None, table: str | None, person_args=()) -> str | None:
@@ -47,8 +57,8 @@ def apply(cfg: dict, asked: str | None, arch: str | None, table: str | None, per
     for name, value in ENV[tier].items():
         if name not in env:
             env[name] = wrote[name] = value
-    if table:
-        env[TABLE_ENV] = wrote[TABLE_ENV] = str(table)       # setup's own entry, so the tier's table replaces it
+    if table and _setup_table(env.get(TABLE_ENV)):          # setup's own choice is replaced, a person's file is kept
+        env[TABLE_ENV] = wrote[TABLE_ENV] = str(table)
     args = list(cfg.get("args") or [])
     if "--prefill" in args and "--prefill" not in person_args:
         args[args.index("--prefill") + 1] = PREFILL

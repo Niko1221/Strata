@@ -33,6 +33,17 @@ class Tiers(unittest.TestCase):
         self.assertEqual(c["env"]["STRATA_SIDE_MIXER"], "0")
         self.assertEqual(c["args"], ["--prefill", "2048"])
 
+    def test_a_table_of_their_own_is_kept_and_setups_is_replaced(self):
+        for had, want in (("/home/me/mine.txt", "/home/me/mine.txt"),
+                          ("/s/tools/hip/gfx1100-hipblaslt-100500.txt", "/t.txt")):
+            c = cfg(env={T.TABLE_ENV: had})
+            T.apply(c, "exact", "gfx1100", "/t.txt")
+            self.assertEqual(c["env"][T.TABLE_ENV], want)
+        c = cfg(env={T.TABLE_ENV: "/home/me/mine.txt"})
+        T.apply(c, "exact", "gfx1100", "/t.txt")
+        T.apply(c, "none", "gfx1100", None)
+        self.assertEqual(c["env"], {T.TABLE_ENV: "/home/me/mine.txt"})
+
     def test_remembered_changed_and_removed(self):
         c = cfg()
         T.apply(c, "max", "gfx1100", None)
