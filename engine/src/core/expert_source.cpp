@@ -22,6 +22,7 @@
 #endif
 
 #include "strata/core/pinned.hpp"
+#include "strata/core/hip_ttm_budget.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/quantize_act.hpp"
@@ -4691,6 +4692,28 @@ bool FileExpertSource::pin_cache_complement(
                                  "nothing placed\n");
         }
 #endif
+        uint64_t ttm_pin_cap = 0;   // >0 on Linux HIP when AMDGPU ttm.pages_limit net of pinned host KV caps pinning (#11266)
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+        if (pin) {
+            const uint64_t ttm_pages = strata::core::hip_linux_read_ttm_pages_limit();
+            if (ttm_pages > 0) {
+                const uint64_t kv_pinned = strata::core::hip_ttm_kv_pinned_bytes().load(std::memory_order_relaxed);
+                const uint64_t ttm_rem = strata::core::hip_ttm_remaining_pin_bytes(ttm_pages, kv_pinned);
+                if (ttm_rem == 0) {
+                    pin = false;
+                    note = "Linux AMDGPU ttm.pages_limit already filled by pinned host KV; keeping complement pageable (#11266)";
+                    std::fprintf(stderr, "FileExpertSource: %s\n", note.c_str());
+                } else if (ttm_rem < bytes) {
+                    ttm_pin_cap = ttm_rem;
+                    paced = true;
+                    std::fprintf(stderr,
+                                 "FileExpertSource: capping page-locked complement prefix to %.2f GiB (Linux AMDGPU "
+                                 "ttm.pages_limit net of %.2f GiB pinned host KV; rest stays pageable, #11266)\n",
+                                 (double) ttm_pin_cap / 1073741824.0, (double) kv_pinned / 1073741824.0);
+                }
+            }
+        }
+#endif
         if (pin && !paced) {
             const cudaError_t allocated = cudaHostAlloc(&arena, (size_t) bytes,
                                                          cudaHostAllocMapped | cudaHostAllocPortable);
@@ -4794,6 +4817,10 @@ bool FileExpertSource::pin_cache_complement(
                     // cut at an expert boundary: a blob that runs past the registered range would be refused by a
                     // cudaMemcpyAsync as not page-locked
                     uint64_t w = got;
+                    if (ttm_pin_cap > 0 && w > ttm_pin_cap) {
+                        w = ttm_pin_cap;
+                        if (stop == nullptr) stop = "capped by Linux AMDGPU ttm.pages_limit net of pinned host KV (#11266)";
+                    }
                     for (size_t i = 0; i < offsets.size() && w < bytes; ++i) {
                         if (offsets[i] == kNoComplement) continue;
                         const uint64_t b = layer_blob_bytes_[i / (size_t) n_expert_];
