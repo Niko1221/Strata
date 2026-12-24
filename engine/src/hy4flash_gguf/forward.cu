@@ -670,9 +670,12 @@ struct ExpertSlices {
     Buf tier;
     own::PeerDev peer;
     std::vector<int8_t> peer_resident;   // key -> 1 if admitted to CUDA1 peer arena
+    std::vector<uint8_t*> peer_ptr;      // key -> CUDA1 device ptr for [gate|up|down]
+    std::vector<uint8_t> peer_stage;     // reusable host staging buffer for peer upload
     std::size_t peer_used_bytes = 0;
     uint64_t peer_hits = 0;
     uint64_t peer_evals = 0;
+    std::atomic<uint64_t> peer_compute_experts{0};
     std::size_t tier_capacity = 0;
     static constexpr int kMaxPools = 4;
     struct TierPool {
@@ -993,12 +996,6 @@ struct ExpertSlices {
                 ++peer_evals;
                 if (pkey < peer_resident.size() && peer_resident[pkey]) {
                     ++peer_hits;
-                } else if (pkey < peer_resident.size()) {
-                    const std::size_t ebytes = q.slot_bytes;
-                    if (peer_used_bytes + ebytes <= peer.exp_bytes) {
-                        peer_resident[pkey] = 1;
-                        peer_used_bytes += ebytes;
-                    }
                 }
             }
             if (on_cpu & (1u << j)) continue; // no victim, slot or resident-map entry for CPU work
@@ -1241,6 +1238,46 @@ struct ExpertSlices {
         split_cpu_n=n;
         return mask;
     }
+    uint32_t choose_peer_and_upload(const AsyncLayer& a, const int32_t* ids, uint32_t on_cpu) {
+        if (!peer.ready() || !a.file || !a.cpu_input_host || !a.cpu_output_host || !a.cpu_output_device) return 0;
+        const TierPool& q = pools[a.pool];
+        const std::size_t total_bytes = a.stride[0] + a.stride[1] + a.stride[2];
+        if (total_bytes == 0) return 0;
+        if (peer_ptr.size() < slot_of.size()) peer_ptr.resize(slot_of.size(), nullptr);
+        if (peer_resident.size() < slot_of.size()) peer_resident.resize(slot_of.size(), 0);
+        uint32_t pmask = 0;
+        for (int j = 0; j < async_k; ++j) {
+            if (on_cpu & (1u << j)) continue;
+            const int id = ids[j];
+            if (id < 0 || id >= n_expert) continue;
+            const std::size_t pkey = (std::size_t)a.block * n_expert + id;
+            if (pkey >= slot_of.size() || slot_of[pkey] >= 0) continue; // CUDA0 hit
+            if (peer_ptr[pkey] != nullptr) {
+                pmask |= 1u << j;
+                continue;
+            }
+            if (peer_used_bytes + total_bytes <= peer.exp_bytes && peer.can_fit(total_bytes)) {
+                const uint8_t* g_src = static_cast<const uint8_t*>(a.file->at(a.base[0] + (uint64_t)id * a.stride[0], a.stride[0]));
+                const uint8_t* u_src = static_cast<const uint8_t*>(a.file->at(a.base[1] + (uint64_t)id * a.stride[1], a.stride[1]));
+                const uint8_t* d_src = static_cast<const uint8_t*>(a.file->at(a.base[2] + (uint64_t)id * a.stride[2], a.stride[2]));
+                if (g_src && u_src && d_src) {
+                    peer_stage.resize(total_bytes);
+                    std::memcpy(peer_stage.data(), g_src, a.stride[0]);
+                    std::memcpy(peer_stage.data() + a.stride[0], u_src, a.stride[1]);
+                    std::memcpy(peer_stage.data() + a.stride[0] + a.stride[1], d_src, a.stride[2]);
+                    uint8_t* dst = peer.upload_expert(peer_stage.data(), total_bytes);
+                    if (dst != nullptr) {
+                        peer_ptr[pkey] = dst;
+                        peer_resident[pkey] = 1;
+                        peer_used_bytes += total_bytes;
+                        pmask |= 1u << j;
+                    }
+                }
+            }
+        }
+        (void)q;
+        return pmask;
+    }
     bool submit_cpu(AsyncLayer& a,uint32_t epoch,uint32_t mask,const int32_t* ids) {
         std::lock_guard<std::mutex> lock(cpu_mutex);
         if(cpu_pending || cpu_stop)return false;
@@ -1273,7 +1310,16 @@ struct ExpertSlices {
             try {
                 const uint8_t* gates[kWays]={};const uint8_t* ups[kWays]={};const uint8_t* downs[kWays]={};
                 int ranks[kWays],n=0;
+                int peer_ranks[kWays],np=0;
+                const uint8_t* peer_blobs[kWays]={};
                 for(int j=0;j<async_k;++j)if(mask&(1u<<j)) {
+                    const std::size_t pkey=(std::size_t)a->block*n_expert+ids[j];
+                    if(peer.ready() && pkey<peer_ptr.size() && peer_ptr[pkey]!=nullptr) {
+                        peer_ranks[np]=j;
+                        peer_blobs[np]=peer_ptr[pkey];
+                        ++np;
+                        continue;
+                    }
                     const int job=n++;
                     ranks[job]=j;
                     if (exclusive) {
@@ -1290,7 +1336,38 @@ struct ExpertSlices {
                 }
                 std::string err;
                 const auto begin=std::chrono::steady_clock::now();
-                if(!cpu_experts->compute(a->cpu_fmt,gates,ups,downs,ranks,n,a->cpu_input_host,a->cpu_output_host,err))
+                if(np>0) {
+                    own::DeviceGuard guard(peer.id);
+                    const int dim = a->cpu_dim;
+                    const int n_ff = (int)a->cpu_fmt.n_ff;
+                    const int gu_type = a->cpu_fmt.gu_type;
+                    const int d_type = a->cpu_fmt.d_type;
+                    const float clamp = a->cpu_fmt.swiglu_clamp;
+                    if(cudaMemcpyAsync(peer.d_out, a->cpu_input_host, (std::size_t)dim*sizeof(float),
+                                       cudaMemcpyHostToDevice, peer.st)!=cudaSuccess)
+                        throw std::runtime_error("peer input H2D failed");
+                    own::quantize_act(peer.d_out, peer.d_x_q8, dim, 1, peer.st);
+                    for(int i=0;i<np;++i) {
+                        const uint8_t* w_gate = peer_blobs[i];
+                        const uint8_t* w_up = w_gate + a->stride[0];
+                        const uint8_t* w_down = w_up + a->stride[1];
+                        own::mmvq(gu_type, w_gate, peer.d_x_q8, peer.d_gate, dim, n_ff, 1, peer.st);
+                        own::mmvq(gu_type, w_up, peer.d_x_q8, peer.d_up, dim, n_ff, 1, peer.st);
+                        if(clamp > 0.0f)
+                            own::swiglu_clamp_quantize_act(peer.d_gate, peer.d_up, peer.d_ff_q8, n_ff, 1, clamp, peer.st);
+                        else
+                            own::swiglu_quantize_act(peer.d_gate, peer.d_up, peer.d_ff_q8, n_ff, 1, peer.st);
+                        own::mmvq(d_type, w_down, peer.d_ff_q8, peer.d_out, n_ff, dim, 1, peer.st);
+                        const std::size_t off = (std::size_t)peer_ranks[i]*dim;
+                        if(cudaMemcpyAsync(a->cpu_output_host + off, peer.d_out, (std::size_t)dim*sizeof(float),
+                                           cudaMemcpyDeviceToHost, peer.st)!=cudaSuccess)
+                            throw std::runtime_error("peer output D2H failed");
+                    }
+                    if(cudaStreamSynchronize(peer.st)!=cudaSuccess)
+                        throw std::runtime_error("peer stream sync failed");
+                    peer_compute_experts.fetch_add((uint64_t)np, std::memory_order_relaxed);
+                }
+                if(n>0 && !cpu_experts->compute(a->cpu_fmt,gates,ups,downs,ranks,n,a->cpu_input_host,a->cpu_output_host,err))
                     throw std::runtime_error(err);
                 cpu_compute_us.fetch_add((unsigned long long)std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now()-begin).count(),std::memory_order_relaxed);
@@ -1373,8 +1450,10 @@ struct ExpertSlices {
                 if(!valid){async_fail(11,"GPU all-hit owner snapshot mismatch");break;}
             }
             const uint32_t on_cpu=fast?0:choose_cpu(a,ids);
+            const uint32_t on_peer=(fast||!peer.ready())?0:choose_peer_and_upload(a,ids,on_cpu);
+            const uint32_t off_mask=on_cpu|on_peer;
             { OffloadNvtx mark("hy4-flash.async_cache_plan");
-              if(!plan_slots(a.block,a.pool,ids,async_k,indices,hit,missing,on_cpu,true)){async_fail(3,"slot plan invariant");break;} }
+              if(!plan_slots(a.block,a.pool,ids,async_k,indices,hit,missing,off_mask,true)){async_fail(3,"slot plan invariant");break;} }
             if(fast) {
                 bool valid=missing.empty();
                 for(int j=0;j<async_k;++j)valid=valid && hit[j] && indices[j]==snapshot[j];
@@ -1383,12 +1462,12 @@ struct ExpertSlices {
                 // GPU already consumed its indices. Only CPU CLOCK/counters changed above.
             } else {
                 ++async_fallback_groups;
-                if(async_device_plan && missing.empty() && !on_cpu)++async_false_negative_groups;
+                if(async_device_plan && missing.empty() && !off_mask)++async_false_negative_groups;
                 for(int j=0;j<async_k;++j){a.host->hit[j]=hit[j]?indices[j]:-1;a.host->miss[j]=hit[j]?-1:indices[j];}
             }
-            a.host->cpu_mask=on_cpu;
+            a.host->cpu_mask=off_mask;
             flag_store(&a.host->plan_ready,request);
-            if(on_cpu && !submit_cpu(a,request,on_cpu,ids)){async_fail(23,"CPU queue busy");break;}
+            if(off_mask && !submit_cpu(a,request,off_mask,ids)){async_fail(23,"CPU queue busy");break;}
             const bool inject=async_abort_layer==a.block && request==async_abort_epoch;
             if(inject || (!fast && !stage_async(a,missing))){async_fail(4,inject?"injected supply abort":"staging or DMA failed");break;}
             // The GPU is blocked on this real miss. Publish all cross-layer evictions only after
@@ -1479,7 +1558,8 @@ struct ExpertSlices {
             if(cudaStreamCreateWithFlags(&copy,cudaStreamNonBlocking)!=cudaSuccess)return false;
             async_k=k;
             if (!configure_cpu_experts()) return false;
-            if (cpu_max && cudaStreamCreateWithFlags(&cpu_copy,cudaStreamNonBlocking)!=cudaSuccess)
+            const bool need_cpu_chan = (cpu_max > 0) || peer.ready();
+            if (need_cpu_chan && cudaStreamCreateWithFlags(&cpu_copy,cudaStreamNonBlocking)!=cudaSuccess)
                 return false;
             const char* dp=std::getenv("STRATA_HY4_FLASH_ASYNC_DEVICE_PLAN");async_device_plan=dp&&std::atoi(dp)!=0;
             if(async_device_plan) {
@@ -1568,7 +1648,7 @@ struct ExpertSlices {
                     ++shared_layers;shared_bytes+=qbytes;
                 }
 
-                if(cpu_max) {
+                if(cpu_max || peer.ready()) {
                     const TensorInfo* gate=file.info("blk."+std::to_string(block_id)+".ffn_gate_exps.weight");
                     const TensorInfo* up=file.info("blk."+std::to_string(block_id)+".ffn_up_exps.weight");
                     const TensorInfo* down=file.info("blk."+std::to_string(block_id)+".ffn_down_exps.weight");
@@ -1612,7 +1692,7 @@ struct ExpertSlices {
             const char* producer_abort_env=std::getenv("HY4_FLASH_ASYNC_PRODUCER_ABORT_PLANE");producer_abort_plane=producer_abort_env?std::atoi(producer_abort_env):-1;
             if(async_parallel_pipeline){producer_misses.reserve(kWays);async_producer=std::thread([this]{producer_loop();});}
             async_initialized=true;
-            if(cpu_max)cpu_thread=std::thread([this]{cpu_loop();});
+            if(cpu_max || peer.ready())cpu_thread=std::thread([this]{cpu_loop();});
             async_thread=std::thread([this]{async_loop();});
             while(!async_started.load(std::memory_order_acquire))std::this_thread::yield();
         }
@@ -5738,9 +5818,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         res->tier_hits = wk.slices.hits;
         res->tier_misses = wk.slices.misses;
         if (wk.slices.peer.ready() && wk.slices.peer_evals > 0) {
-            std::fprintf(stderr, "CUDA1 peer experts: %llu / %llu (arena %.2f / %.2f GiB)\n",
+            std::fprintf(stderr, "CUDA1 peer experts: %llu / %llu (executed=%llu, arena %.2f / %.2f GiB)\n",
                          (unsigned long long) wk.slices.peer_hits,
                          (unsigned long long) wk.slices.peer_evals,
+                         (unsigned long long) wk.slices.peer_compute_experts.load(),
                          double(wk.slices.peer_used_bytes) / double(1ull << 30),
                          double(wk.slices.peer.exp_bytes) / double(1ull << 30));
         }
