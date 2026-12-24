@@ -26,10 +26,10 @@ from strata_control import download_files, glimmer_family, glimmer_fit, model_de
 class Uep1upGlimmerTests(unittest.TestCase):
     def test_uep1up_glimmer_repo_pinned_and_routed(self):
         self.assertEqual(glimmer_family.UEP1UP_REPO, "uep1up/Muse-Glimmer-1.5-30B-JA-EN-Abliterated-GGUF")
-        self.assertEqual(glimmer_family.UEP1UP_REVISION, "4de17c98e4dad409ec82c5e7dad5a300746c9d3e")
+        self.assertEqual(glimmer_family.UEP1UP_REVISION, "81434ffb92297021d3b6d1d8d14852784df36d0d")
         self.assertEqual(glimmer_family.uep1up_repo(), glimmer_family.UEP1UP_REPO)
         self.assertEqual(glimmer_family.uep1up_revision(), glimmer_family.UEP1UP_REVISION)
-        self.assertEqual(len(glimmer_family.UEP1UP_FILES), 9)
+        self.assertEqual(len(glimmer_family.UEP1UP_FILES), 13)
 
         for b in glimmer_family.UEP1UP_BUILDS:
             repo, rev, fname = glimmer_family.build_repo(b)
@@ -54,9 +54,13 @@ class Uep1upGlimmerTests(unittest.TestCase):
             self.assertIn(b, glimmer_family.ALL_BUILDS)
 
         # Aliases & 12 GB DFlash-2 gate
+        self.assertEqual(glimmer_family.resolve_build("JA-EN-GSQ-RCO-IQ3_XXS"), "GSQ-RCO-JA-EN-IQ3_XXS")
+        self.assertEqual(glimmer_family.resolve_build("ja-en-abliterated-gsq-rco-iq2_xs"), "GSQ-RCO-JA-EN-IQ2_XS")
+        self.assertEqual(glimmer_family.resolve_build("uep1up-gsq-rco-iq3_s"), "GSQ-RCO-JA-EN-IQ3_S")
         self.assertEqual(glimmer_family.resolve_build("JA-EN-Abliterated-QAT-Q4_K"), "JA-EN-QAT-Q4_K")
         self.assertEqual(glimmer_family.resolve_build("uep1up-dyn-q3_k_xl"), "JA-EN-Dyn-Q3_K_XL")
         self.assertEqual(glimmer_family.resolve_build("ja-en-iq2_m"), "JA-EN-IQ2_M")
+        self.assertTrue(glimmer_fit.plan(12, 32, build="GSQ-RCO-JA-EN-IQ2_XS").use_dflash)
         self.assertTrue(glimmer_fit.plan(12, 32, build="JA-EN-IQ2_M").use_dflash)
         self.assertFalse(glimmer_fit.plan(12, 32, build="JA-EN-QAT-Q4_K").use_dflash)
 
@@ -94,6 +98,8 @@ class Uep1upGlimmerTests(unittest.TestCase):
 
     def test_tui_catalog_and_model_scan_register_uep1up_builds(self):
         cat = catalog.Catalog(ROOT)
+        self.assertEqual(cat.resolve("gsq-rco-ja-en-iq3_xxs", "glimmer"), ("glimmer", "GSQ-RCO-JA-EN-IQ3_XXS"))
+        self.assertEqual(cat.resolve("ja-en-gsq-rco-iq3_s", "glimmer"), ("glimmer", "GSQ-RCO-JA-EN-IQ3_S"))
         self.assertEqual(cat.resolve("ja-en-qat-q4_k", "glimmer"), ("glimmer", "JA-EN-QAT-Q4_K"))
         self.assertEqual(cat.resolve("ja-en-abliterated-dyn-q5_k_xl", "glimmer"), ("glimmer", "JA-EN-Dyn-Q5_K_XL"))
         self.assertEqual(cat.resolve("uep1up-iq2_m", "glimmer"), ("glimmer", "JA-EN-IQ2_M"))

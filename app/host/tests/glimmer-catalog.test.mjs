@@ -212,8 +212,18 @@ test('uep1up JA-EN Abliterated Glimmer repo mirrors Python pins and download URL
   const tsCat = readFileSync(resolve(REPO, 'app/host/src/lib/glimmer-catalog.ts'), 'utf8');
 
   assert.equal(GLIMMER_UEP1UP_REPO, 'uep1up/Muse-Glimmer-1.5-30B-JA-EN-Abliterated-GGUF');
-  assert.equal(GLIMMER_UEP1UP_REVISION, '4de17c98e4dad409ec82c5e7dad5a300746c9d3e');
-  assert.deepEqual(GLIMMER_UEP1UP_BUILDS, ['JA-EN-IQ2_M', 'JA-EN-Dyn-Q3_K_XL', 'JA-EN-QAT-Q4_K', 'JA-EN-Dyn-Q5_K_XL', 'JA-EN-Q8_0']);
+  assert.equal(GLIMMER_UEP1UP_REVISION, '81434ffb92297021d3b6d1d8d14852784df36d0d');
+  assert.deepEqual(GLIMMER_UEP1UP_BUILDS, [
+    'GSQ-RCO-JA-EN-IQ2_XS',
+    'GSQ-RCO-JA-EN-IQ2_S',
+    'GSQ-RCO-JA-EN-IQ3_XXS',
+    'GSQ-RCO-JA-EN-IQ3_S',
+    'JA-EN-IQ2_M',
+    'JA-EN-Dyn-Q3_K_XL',
+    'JA-EN-QAT-Q4_K',
+    'JA-EN-Dyn-Q5_K_XL',
+    'JA-EN-Q8_0',
+  ]);
 
   for (const [fname, pin] of Object.entries(GLIMMER_UEP1UP_FILES)) {
     assert.ok(pyFam.includes(fname), `missing ${fname} in glimmer_family.py`);
