@@ -219,7 +219,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 total_gpu_experts, pl.total_moe_experts,
                 total_gpu_experts, pl.total_moe_experts, expert_cache_mib,
                 (int)pl.mtp_loaded, (int)eng.has_mmproj());
-    std::printf("READY %d stop\n", eng.max_ctx());
+    std::printf("READY %d stop hold\n", eng.max_ctx());
     std::fflush(stdout);
 
     struct ServeCmd {
@@ -313,6 +313,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
             float temp = 0.0f, top_p = 1.0f, min_p = 0.005f;
             int top_k = 0;
+            int hold_n = -1, hold_id = -1;
             uint64_t seed = 42;
             bool prefill_only = false;
             std::vector<std::string> image_paths;
@@ -343,6 +344,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         if (parse_i32_safe(v, iv) && iv != 0) prefill_only = true;
                     } else if (k == "image") {
                         image_paths.push_back(nc_decode_serve_path(v));
+                    } else if (k == "hold") {
+                        nc_parse_serve_hold(v, hold_n, hold_id);
                     }
                     // Ignore unknown key=val gracefully
                 } else {
@@ -626,6 +629,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             }
             const NcSamplingParams sp{temp, top_p, min_p, top_k};
 
+            auto hold = strata::core::slot_hold_from(hold_n, hold_id, hold_n > 0 && hold_id >= 0);
             eng.reset_stats();
             int gen_cnt = 0;
             const char* finish = "length";
@@ -639,6 +643,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 std::printf("T %d\n", next_id);
                 std::fflush(stdout);
                 gen_cnt++;
+                strata::core::slot_hold_emitted(hold, next_id);
                 if (next_id == TekkenTokenizer::ID_EOS) {
                     finish = "stop";
                     break;
@@ -647,15 +652,23 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     finish = "length";
                     break;
                 }
+                if (strata::core::slot_hold_reached(hold, gen_cnt, max_new)) {
+                    finish = "hold";
+                    break;
+                }
                 if (is_stopped()) {
                     finish = "stopped";
                     break;
                 }
-                if ((pl.mtp_loaded || opts.lookup_min_match > 0) && (temp <= 0.0f || opts.mtp_sample)) {
+                if ((pl.mtp_loaded || opts.lookup_min_match > 0) &&
+                    (temp <= 0.0f || opts.mtp_sample)) {
+                    const int step_max_drafts = hold.on
+                        ? nc_serve_max_drafts(gen_cnt, strata::core::slot_cap(max_new, hold))
+                        : -1;
                     std::vector<int> step_toks;
                     const bool step_ok = temp <= 0.0f
-                        ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)
-                        : eng.step_mtp_sample(next_id, opts.mtp_depth, sp, rng, step_toks, err);
+                        ? eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err, step_max_drafts)
+                        : eng.step_mtp_sample(next_id, opts.mtp_depth, sp, rng, step_toks, err, step_max_drafts);
                     if (!step_ok) {
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
@@ -678,6 +691,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                             std::printf("T %d\n", tid);
                             std::fflush(stdout);
                             gen_cnt++;
+                            strata::core::slot_hold_emitted(hold, tid);
                             if (tid == TekkenTokenizer::ID_EOS) {
                                 finish = "stop";
                                 stop_loop = true;
@@ -685,6 +699,11 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                             }
                             if (gen_cnt >= max_new) {
                                 finish = "length";
+                                stop_loop = true;
+                                break;
+                            }
+                            if (strata::core::slot_hold_reached(hold, gen_cnt, max_new)) {
+                                finish = "hold";
                                 stop_loop = true;
                                 break;
                             }
@@ -706,7 +725,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
             const double tg_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - tg0).count();
-            if (gen_cnt > 0 && image_paths.empty() && eng.cur_pos() >= 16) {
+            if (gen_cnt > 0 && image_paths.empty() && eng.cur_pos() >= 16 &&
+                std::strcmp(finish, "hold") != 0 && std::strcmp(finish, "stopped") != 0) {
                 eng.save_prefix_checkpoint();
             }
             const auto& st = eng.stats();

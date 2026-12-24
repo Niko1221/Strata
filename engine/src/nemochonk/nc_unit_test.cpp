@@ -3015,6 +3015,41 @@ static bool test_decode_serve_path() {
     return ok;
 }
 
+static bool test_serve_hold_bounds() {
+    bool ok = true;
+    int hn = -1, hid = -1;
+    ok &= nc_parse_serve_hold("49152:35", hn, hid) && hn == 49152 && hid == 35;
+    ok &= nc_parse_serve_hold("1:0", hn, hid) && hn == 1 && hid == 0;
+    hn = 7; hid = 9;
+    ok &= !nc_parse_serve_hold("0:35", hn, hid) && hn == 7 && hid == 9;
+    ok &= !nc_parse_serve_hold("-5:35", hn, hid) && hn == 7 && hid == 9;
+    ok &= !nc_parse_serve_hold("10:-1", hn, hid) && hn == 7 && hid == 9;
+    ok &= !nc_parse_serve_hold("10", hn, hid) && hn == 7 && hid == 9;
+    ok &= !nc_parse_serve_hold(":35", hn, hid) && hn == 7 && hid == 9;
+    ok &= !nc_parse_serve_hold("10:", hn, hid) && hn == 7 && hid == 9;
+    ok &= !nc_parse_serve_hold("10:abc", hn, hid) && hn == 7 && hid == 9;
+
+    // Draft cap near hold / max_new: guarantees gen_cnt + k + 1 <= cap and cur_pos == prompt + cap - 1.
+    ok &= (nc_serve_max_drafts(10, 10) == 0);
+    ok &= (nc_serve_max_drafts(9, 10) == 0);   // 1 token left -> plain 1-token step, no draft
+    ok &= (nc_serve_max_drafts(8, 10) == 1);   // 2 tokens left -> at most 1 draft (+ 1 bonus = 2)
+    ok &= (nc_serve_max_drafts(7, 10) == 2);
+    ok &= (nc_serve_max_drafts(4, 10) == 5);
+    ok &= (nc_serve_max_drafts(0, 100) == 5);
+
+    // Simulate hold lifecycle with SlotHold: stops at hold_n unless hold_id (35 = [/THINK]) is emitted first.
+    auto h = strata::core::slot_hold_from(5, 35, true);
+    ok &= (strata::core::slot_cap(64, h) == 5);
+    ok &= !strata::core::slot_hold_reached(h, 4, 64);
+    ok &= strata::core::slot_hold_reached(h, 5, 64);
+    strata::core::slot_hold_emitted(h, 35);
+    ok &= !h.on && (strata::core::slot_cap(64, h) == 64);
+    ok &= !strata::core::slot_hold_reached(h, 5, 64);
+
+    std::printf("[%s] Serve GEN hold=N:ID parse and draft cap: %s\n", ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "BAD");
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3061,6 +3096,7 @@ int main() {
     ok &= test_gdp_halo_plan_11047();
     ok &= test_decode_serve_path();
     ok &= test_peer_direct_signal_mxfp4();
+    ok &= test_serve_hold_bounds();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
