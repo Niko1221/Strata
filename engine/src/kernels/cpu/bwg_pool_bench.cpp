@@ -74,7 +74,8 @@ void fix_scales(uint8_t* base, size_t rows, size_t row_bytes, int type, int n) {
         }
 }
 
-#if defined(__GNUC__) && !defined(_MSC_VER)
+// ROCm's clang on Windows defines _MSC_VER too, but still needs the target attribute
+#if defined(__clang__) || (defined(__GNUC__) && !defined(_MSC_VER))
 #define BWG_AVX2 __attribute__((target("avx2")))
 #else
 #define BWG_AVX2

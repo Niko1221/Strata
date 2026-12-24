@@ -1437,7 +1437,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
 
   # #3431: the expert arena's registered ranges keep their GPU aliases clear of the process's own memory (Windows HIP; else skips)
   add_executable(pinned_alias_test src/core/pinned_alias_test.cpp)
-  target_link_libraries(pinned_alias_test PRIVATE strata_core ${_strata_gpu_runtime_target})
+  # strata_core refers to expert_layout() in strata_kernels_cpu (Windows HIP link)
+  target_link_libraries(pinned_alias_test PRIVATE strata_core strata_kernels_cpu ${_strata_gpu_runtime_target})
   add_test(NAME pinned_alias_test COMMAND pinned_alias_test)
   set_tests_properties(pinned_alias_test PROPERTIES SKIP_RETURN_CODE 77)
 

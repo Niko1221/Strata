@@ -108,13 +108,18 @@ inline cudaError_t private_stream(cudaStream_t& s) {
     if ((size_t) dev >= streams.size()) streams.resize((size_t) dev + 1, nullptr);
     if (!streams[(size_t) dev]) {
         CopyHandlePool& p = copy_handle_pool();
-        std::lock_guard<std::mutex> lk(p.mu);
+        std::unique_lock<std::mutex> lk(p.mu);
         if ((size_t) dev < p.streams.size() && !p.streams[(size_t) dev].empty()) {
             streams[(size_t) dev] = p.streams[(size_t) dev].back();
             p.streams[(size_t) dev].pop_back();
         } else {
+            // Create the handle with the pool's lock released: on HIP under Windows a create can wait for other
+            // threads' queued copies while those threads wait for this lock, deadlocking the pool
+            // (conversation_copy_streams_test hung in its concurrent rounds).
+            lk.unlock();
             e = cudaStreamCreateWithFlags(&streams[(size_t) dev], cudaStreamNonBlocking);
             if (e != cudaSuccess) { streams[(size_t) dev] = nullptr; return e; }
+            lk.lock();
             ++p.streams_created;
         }
     }
@@ -360,13 +365,15 @@ inline cudaError_t order_after_queued() {
     if ((size_t) dev >= events.size()) events.resize((size_t) dev + 1, nullptr);
     if (!events[(size_t) dev]) {
         CopyHandlePool& p = copy_handle_pool();
-        std::lock_guard<std::mutex> lk(p.mu);
+        std::unique_lock<std::mutex> lk(p.mu);
         if ((size_t) dev < p.events.size() && !p.events[(size_t) dev].empty()) {
             events[(size_t) dev] = p.events[(size_t) dev].back();
             p.events[(size_t) dev].pop_back();
         } else {
+            lk.unlock();   // created outside the pool's lock, as the stream above
             e = cudaEventCreateWithFlags(&events[(size_t) dev], cudaEventDisableTiming);
             if (e != cudaSuccess) { events[(size_t) dev] = nullptr; return e; }
+            lk.lock();
             ++p.events_created;
         }
     }
