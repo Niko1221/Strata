@@ -8,6 +8,7 @@
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
 #include "ncx/ncx_gdp_halo_plan.hpp"
+#include "ncx/ncx_prefill_clamp.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -3061,6 +3062,46 @@ static bool test_random_default_seed() {
     return ok;
 }
 
+static bool test_ncx_tmax_clamp_11238() {
+    bool ok = true;
+    // Engine::load() clamped Tmax 512 -> 256 at 128K on tight VRAM; callers holding stale 512 must clamp to 256.
+    ok &= (ncx::clamp_prefill_tmax(512, 256) == 256);
+    ok &= (ncx::clamp_prefill_tmax(1024, 256) == 256);
+    ok &= (ncx::clamp_prefill_tmax(128, 256) == 128);
+    ok &= (ncx::clamp_prefill_tmax(0, 256) == 256);
+    ok &= (ncx::clamp_prefill_tmax(-1, 256) == 256);
+
+    // Cold prompts (reused = 0) across all #11238 failure lengths when pp_on = false and Tmax was clamped 512 -> 256.
+    const int lens[] = {19, 62, 256, 282, 371, 512, 720, 4096, 4099, 35022};
+    for (int n : lens) {
+        int o = 0;
+        const int pre_tail = (n >= 20) ? (n - 2) : -1;
+        while (o < n) {
+            // Even if caller mistakenly passed stale ppc=512, hard_cap=engine_tmax=256 clamps every chunk.
+            const int T = ncx::next_serve_prefill_chunk(o, n, pre_tail, 512, 256, false, 0, 256);
+            ok &= (T >= 1 && T <= 256 && o + T <= n);
+            o += T;
+        }
+        ok &= (o == n);
+    }
+
+    // Borrowed pool active (pp_on = true, pp_cap = 1024): allows chunks up to 1024 and avoids T <= 8 mid-prefill.
+    {
+        int o = 0;
+        const int n = 4100;
+        while (o < n) {
+            const int T = ncx::next_serve_prefill_chunk(o, n, -1, 1024, 256, true, 1024, 256);
+            ok &= (T >= 1 && T <= 1024 && o + T <= n);
+            o += T;
+        }
+        ok &= (o == n);
+    }
+
+    std::printf("[%s] ncx clamped Tmax prefill chunking (#11238): %s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3109,6 +3150,7 @@ int main() {
     ok &= test_peer_direct_signal_mxfp4();
     ok &= test_serve_hold_bounds();
     ok &= test_random_default_seed();
+    ok &= test_ncx_tmax_clamp_11238();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

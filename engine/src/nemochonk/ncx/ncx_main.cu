@@ -14,6 +14,7 @@
 #include "nc_sampling.hpp"
 #include "strata/core/serve_stop_bound.hpp"
 #include "ncx_arch.hpp"
+#include "ncx_prefill_clamp.hpp"
 #include "ncx_cpu_expert.hpp"
 #include "ncx_kernels.hpp"
 #include "ncx_kvarena.hpp"
@@ -3228,6 +3229,7 @@ bool Engine::ensure_kv_for(int tokens) {
 // from the coldest hot expert slots. Returns the per-chunk size C (Tmax when borrow is not possible / not useful).
 int Engine::pp_begin(int n_tokens, int tmax) {
     if (pp_on) return pp_T;
+    tmax = ncx::clamp_prefill_tmax(tmax, Tmax);
     if (kv_elastic && pos + n_tokens <= max_ctx) {
         if (!ensure_kv_for(pos + n_tokens)) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + n_tokens); std::exit(5); }
     }
@@ -3709,6 +3711,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
 }
 
 void Engine::prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_last_logits) {
+    tmax = ncx::clamp_prefill_tmax(tmax, Tmax);
     const int ppc = pp_begin(n_tokens, tmax);
     if (pp_on && pp_lm_on && !prof) {
         const int step_cap = std::max(pp_T, pp_super_T);
@@ -4602,7 +4605,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
 void Engine::forward(const int* ids, int T) {
     if (pp_on && T <= 8) pp_end();  // decode steps / verify windows run on the captured graphs of the small scratch
     ++promo_gen;
-    if (T > (pp_on ? Tcap : Tmax) || pos + T > max_ctx) { std::fprintf(stderr, "forward: T=%d pos=%d exceeds limits\n", T, pos); std::exit(4); }
+    if (T > (pp_on ? Tcap : Tmax) || pos + T > max_ctx) { std::fprintf(stderr, "forward: T=%d pos=%d exceeds limits (pp_on=%d Tcap=%d Tmax=%d max_ctx=%d)\n", T, pos, pp_on ? 1 : 0, Tcap, Tmax, max_ctx); std::fflush(stderr); std::exit(4); }
     const double th_fwd0 = now_s();
     static const bool fwd_time = std::getenv("NCX_FWD_TIME") != nullptr;
     static cudaEvent_t ea = nullptr, eb = nullptr;
@@ -5431,6 +5434,7 @@ int main(int argc, char** argv) {
         ctx = ctx_need;
     }
     if (!e.load(model, ctx, tmax)) return 1;
+    tmax = e.Tmax;  // propagate any tight-VRAM long-context Tmax clamp (e.g., 512 -> 256 at 128K, #11238)
     if (!dmtp_path.empty() && !e.load_dmtp(dmtp_path)) return 1;
     if (cmd == "serve") {
         // greedy requests are decoded speculatively (draft from the request's predicted output and the history) when at least 40% of the experts are in the VRAM pool (below that the CPU experts matter more and are kept); --spec 0|1 overrides.
@@ -5874,8 +5878,8 @@ int main(int argc, char** argv) {
         if (!deep_decode) {
             std::vector<int> ids;
             for (auto& v : j.arr[0].get("ids")->arr) ids.push_back((int)v.i64());
-            e.forward(ids.data(), (int)ids.size());
-            e.logits((int)ids.size() - 1, 1);
+            e.prefill_prompt(ids.data(), (int)ids.size(), e.Tmax, true);
+            e.pp_end();
             CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost));
         }
         int last = (int)(std::max_element(row.begin(), row.end()) - row.begin());
