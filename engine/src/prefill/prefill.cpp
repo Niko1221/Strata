@@ -9,6 +9,7 @@
 #include "../backends/cuda/startup.hpp"
 #endif
 #include "strata/prefill/prefill.hpp"
+#include "strata/prefill/hc_pad_policy.hpp"
 #include "strata/prefill/pp_pool_tracker.hpp"
 #include "strata/prefill/residency.hpp"
 #include "strata/execution/runtime_policy.hpp"
@@ -6418,8 +6419,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     break;
                 }
                 // the xn16 token stride of this chunk (the writers of both halves and of the fused write-backs use it)
-                const int64_t ldx = hc_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
-                                            !m.xn16_lo ? D + XN_PAD : D;
+                const int64_t ldx = strata::prefill::hc_pad_active(hc_pad(), T, pf_switch_min_t(), gr_unfused(),
+                                                                   m.xn16_lo != nullptr, m.f16_io)
+                                        ? D + XN_PAD
+                                        : D;
                 const bool xf16 = m.xn_f16 && !m.xn16_lo && ldx == D;   // xn16 holds FP16 (its writers and readers below)
                 bool tap_bf16 = false;
                 // ---- the hyper-connection read of this half
@@ -11551,8 +11554,10 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
             if (!wd_q8.data || !wu_q8.data) { err = "prefill (suffix batch): Q8_0 HC dequant failed"; return false; }
             wd = &wd_q8; wu = &wu_q8;
         }
-        const int64_t ldx = hc_pad() && T_s >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
-                            !m.xn16_lo ? D + XN_PAD : D;
+        const int64_t ldx = strata::prefill::hc_pad_active(hc_pad(), T_s, pf_switch_min_t(), gr_unfused(),
+                                                           m.xn16_lo != nullptr, m.f16_io)
+                                ? D + XN_PAD
+                                : D;
         const bool xf16 = m.xn_f16 && !m.xn16_lo && ldx == D;
         if (gr_unfused()) {
             gr_norm(R_s, (const float*) wn->data, EPS, m.xn, m.xn16, T_s, cs, m.xn16_lo, xf16);
