@@ -57,6 +57,7 @@
 #include <stdexcept>
 #include <type_traits>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <cstdio>
 #include <vector>
@@ -5377,11 +5378,55 @@ static void launch_iq4_esimd_t4(int mode,const void* w,const void* x,float* y,in
 }
 
 namespace {
+
+// Use the raw IQ4_XS weight layout. Each of the 16 workers contributes
+// two adjacent leaves to each token. A contiguous token plane lets its
+// reducer read 128 floats at once, in the original 32-way sum order.
+template<int NT>
+SYCL_ESIMD_FUNCTION ESIMD_INLINE void fn_iq4_reduce(
+        const i4e::simd<float,16> (&acc)[2][NT], int sid, float* y, int n,
+        i4e::simd<uint32_t,16> rows, i4e::simd_mask<16> valid) {
+#pragma unroll
+    for (int mr = 0; mr < NT; ++mr) {
+        i4e::simd<float,32> pair;
+        pair.select<16,1>(0) = acc[0][mr];
+        pair.select<16,1>(16) = acc[1][mr];
+        i4e::slm_block_store<float,32>((mr * 16 + sid) * 128, pair);
+    }
+    i4e::barrier();
+    if (sid >= NT) return;
+    const int base = sid * 512;
+    i4e::simd<float,256> p;
+#pragma unroll
+    for (int i = 0; i < 256; i += 128) {
+        auto half = i4e::slm_block_load<float,128>((base + i) * 4);
+        half += i4e::slm_block_load<float,128>((base + i + 256) * 4);
+        p.select<128,1>(i) = half;
+    }
+    i4e::simd<float,128> p8 = p.select<128,1>(0) + p.select<128,1>(128);
+    i4e::simd<float,64> p4 = p8.select<64,1>(0) + p8.select<64,1>(64);
+    i4e::simd<float,32> p2 = p4.select<32,1>(0) + p4.select<32,1>(32);
+    i4e::simd<float,16> sum = p2.select<16,1>(0) + p2.select<16,1>(16);
+    i4e::simd<uint32_t,16> offsets = (rows + uint32_t(sid) * uint32_t(n)) * 4u;
+    i4e::scatter<float,16>(y, offsets, sum, valid);
+}
+
+constexpr bool fn_iq4 = std::string_view(strata::core::kGeometryName) == "flash_next";
+bool fn_iq4_device(sycl::queue* q) {
+    const auto dev = q->get_device();
+    if (strata::intel_gpu_gen(dev) != strata::IntelGpuGen::Battlemage || strata::intel_gpu_xe3(dev)) return false;
+    static const bool noted = (std::fprintf(stderr, "strata: Flash-Next IQ4_XS contiguous partial sums (K=2560)\n"), true);
+    (void)noted;
+    return true;
+}
+
 template<int NT,int KB>class IQ4PairAllT;
-template<int NT,int KB>
+template<int NT> class FnIQ4PairAllT;
+template<int NT,int KB, bool Contiguous>
 void iq4_pair_all_t_launch(const uint8_t* weights,const Q81Block* acts,float* y,int N,sycl::queue* q){
     constexpr int NR=16,XB=KB*8,RB=KB*136;
-    q->parallel_for<IQ4PairAllT<NT,KB>>(sycl::nd_range<1>(size_t((N+15)/16)*16,16),
+    using Tag = std::conditional_t<Contiguous, FnIQ4PairAllT<NT>, IQ4PairAllT<NT,KB>>;
+    q->parallel_for<Tag>(sycl::nd_range<1>(size_t((N+15)/16)*16,16),
         [=](sycl::nd_item<1> it)[[intel::sycl_explicit_simd]]{
             i4e::slm_init<32*NT*16*4>();
             const int sid=it.get_local_linear_id(),base=it.get_group_linear_id()*16;
@@ -5432,6 +5477,10 @@ void iq4_pair_all_t_launch(const uint8_t* weights,const Q81Block* acts,float* y,
                     }
                 }
             }
+            if constexpr (Contiguous) {
+                fn_iq4_reduce<NT>(acc, sid, y, N, row, valid);
+                return;
+            }
 #pragma unroll
             for(int part=0;part<2;++part){
 #pragma unroll
@@ -5453,13 +5502,13 @@ void iq4_pair_all_t_launch(const uint8_t* weights,const Q81Block* acts,float* y,
             }
         });
 }
-template<int KB>
+template<int KB, bool Contiguous = false>
 void iq4_pair_all_t_dispatch(int T,const uint8_t* w,const Q81Block* x,float* y,int N,sycl::queue* q){
     switch(T){
-    case 1:iq4_pair_all_t_launch<1,KB>(w,x,y,N,q);break;
-    case 2:iq4_pair_all_t_launch<2,KB>(w,x,y,N,q);break;
-    case 3:iq4_pair_all_t_launch<3,KB>(w,x,y,N,q);break;
-    case 4:iq4_pair_all_t_launch<4,KB>(w,x,y,N,q);break;
+    case 1:iq4_pair_all_t_launch<1,KB,Contiguous>(w,x,y,N,q);break;
+    case 2:iq4_pair_all_t_launch<2,KB,Contiguous>(w,x,y,N,q);break;
+    case 3:iq4_pair_all_t_launch<3,KB,Contiguous>(w,x,y,N,q);break;
+    case 4:iq4_pair_all_t_launch<4,KB,Contiguous>(w,x,y,N,q);break;
     }
 }
 }
@@ -5469,16 +5518,28 @@ void launch_iq4_pair_reuse(int mode,const void* w,const void* x,float* y,int K,i
     if(mode!=1||!w||!x||!y||!stream||N<1||(K!=2560&&K!=6144)||
        (reinterpret_cast<uintptr_t>(w)&63)||(reinterpret_cast<uintptr_t>(x)&63))
         throw std::invalid_argument("IQ4 pair reuse arguments");
-    if(K==2560)iq4_pair_all_t_dispatch<10>(T,static_cast<const uint8_t*>(w),static_cast<const Q81Block*>(x),y,N,strata::q_of(stream));
-    else iq4_pair_all_t_dispatch<24>(T,static_cast<const uint8_t*>(w),static_cast<const Q81Block*>(x),y,N,strata::q_of(stream));
+    auto* q = strata::q_of(stream);
+    const auto* weights = static_cast<const uint8_t*>(w);
+    const auto* acts = static_cast<const Q81Block*>(x);
+    if constexpr (fn_iq4) {
+        if (K == 2560 && fn_iq4_device(q)) {
+            iq4_pair_all_t_dispatch<10, true>(T, weights, acts, y, N, q);
+            launch_check();
+            return;
+        }
+    }
+    if (K == 2560) iq4_pair_all_t_dispatch<10>(T, weights, acts, y, N, q);
+    else iq4_pair_all_t_dispatch<24>(T, weights, acts, y, N, q);
     launch_check();
 }
 namespace {
 template<int NT,int KB>class IQ4Q8Split;
-template<int NT,int KB>
+template<int NT> class FnIQ4Q8Split;
+template<int NT,int KB, bool Contiguous>
 void iq4_q8_split_launch(const uint8_t* weights,const Q81Block* acts,float* y,int N,sycl::queue* q){
     constexpr int NR=16,XB=KB*8,RB=KB*136;
-    q->parallel_for<IQ4Q8Split<NT,KB>>(sycl::nd_range<1>(size_t((N+15)/16)*16,16),
+    using Tag = std::conditional_t<Contiguous, FnIQ4Q8Split<NT>, IQ4Q8Split<NT,KB>>;
+    q->parallel_for<Tag>(sycl::nd_range<1>(size_t((N+15)/16)*16,16),
         [=](sycl::nd_item<1> it)[[intel::sycl_explicit_simd]]{
             i4e::slm_init<32*NT*16*4>();
             const int sid=it.get_local_linear_id(),base=it.get_group_linear_id()*16;
@@ -5543,6 +5604,10 @@ void iq4_q8_split_launch(const uint8_t* weights,const Q81Block* acts,float* y,in
                         }
                     }
                 }
+            }
+            if constexpr (Contiguous) {
+                fn_iq4_reduce<NT>(acc, sid, y, N, row, valid);
+                return;
             }
 #pragma unroll
             for(int part=0;part<2;++part){
@@ -5669,21 +5734,31 @@ void iq4_soa_split_launch(const uint8_t* weights,const Q81Block* acts,float* y,i
         });
 }
 
-template<int KB>
+template<int KB, bool Contiguous = false>
 void iq4_q8_split_dispatch(int T,const uint8_t* w,const Q81Block* x,float* y,int N,sycl::queue* q){
     switch(T){
-    case 1:iq4_q8_split_launch<1,KB>(w,x,y,N,q);break;
-    case 2:iq4_q8_split_launch<2,KB>(w,x,y,N,q);break;
-    case 3:iq4_q8_split_launch<3,KB>(w,x,y,N,q);break;
-    case 4:iq4_q8_split_launch<4,KB>(w,x,y,N,q);break;
+    case 1:iq4_q8_split_launch<1,KB,Contiguous>(w,x,y,N,q);break;
+    case 2:iq4_q8_split_launch<2,KB,Contiguous>(w,x,y,N,q);break;
+    case 3:iq4_q8_split_launch<3,KB,Contiguous>(w,x,y,N,q);break;
+    case 4:iq4_q8_split_launch<4,KB,Contiguous>(w,x,y,N,q);break;
     }
 }
 }
 
 void launch_iq4_q8_split(int mode,const void* w,const void* x,float* y,int K,int N,int T,void* stream){
     if(mode!=1||!w||!x||!y||!stream||N<1||T<1||T>4||(K!=2560&&K!=6144))throw std::invalid_argument("IQ4 split normal route");
-    if(K==2560)iq4_q8_split_dispatch<10>(T,(const uint8_t*)w,(const Q81Block*)x,y,N,strata::q_of(stream));
-    else iq4_q8_split_dispatch<24>(T,(const uint8_t*)w,(const Q81Block*)x,y,N,strata::q_of(stream));
+    auto* q = strata::q_of(stream);
+    const auto* weights = static_cast<const uint8_t*>(w);
+    const auto* acts = static_cast<const Q81Block*>(x);
+    if constexpr (fn_iq4) {
+        if (K == 2560 && fn_iq4_device(q)) {
+            iq4_q8_split_dispatch<10, true>(T, weights, acts, y, N, q);
+            launch_check();
+            return;
+        }
+    }
+    if (K == 2560) iq4_q8_split_dispatch<10>(T, weights, acts, y, N, q);
+    else iq4_q8_split_dispatch<24>(T, weights, acts, y, N, q);
     launch_check();
 }
 
