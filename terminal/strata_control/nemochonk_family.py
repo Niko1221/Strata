@@ -193,7 +193,7 @@ GSQRCO_BUILD_CREDIT = {
     for b in GSQRCO_BUILDS
 }
 BUILD_CREDIT.update(GSQRCO_BUILD_CREDIT)
-GSQRCO_VISION_GPU_MIN_GIB = 24.0    # compact ~2.2–2.6 GiB trunk saves ~2.5 GiB VRAM: Vision defaults CPU on <20-22 GB discrete cards and GPU on >=24 GB / UMA
+GSQRCO_VISION_GPU_MIN_GIB = 40.0    # match VISION_GPU_MIN_GIB (40 GiB): Vision defaults CPU (0 VRAM) on <=32 GB discrete cards to eliminate pool-mode GPU vision OOMs & maximize hot experts; >=40 GB workstation & UMA default GPU
 ALL_BUILDS = GSQRCO_BUILDS + BUILDS
 ALL_MODEL_FILES = {**GSQRCO_MODEL_FILES, **MODEL_FILES}
 ALL_FILES = {**GSQRCO_FILES, **FILES}

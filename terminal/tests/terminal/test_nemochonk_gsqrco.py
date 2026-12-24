@@ -164,7 +164,7 @@ class FitAndNcxFlags(unittest.TestCase):
         self.assertEqual(a[a.index("--ctx") + 1], str(F.DEFAULT_CONTEXT))
         self.assertEqual(a[a.index("--dmtp5") + 1], "/m/D.strata")
         self.assertEqual(a[a.index("--vision") + 1], "/m/V.strata")
-        self.assertEqual(a[a.index("--vision-mode") + 1], "gpu")
+        self.assertEqual(a[a.index("--vision-mode") + 1], "cpu")
         for pr_only in ("--gpus", "--gpu-ids", "--promote", "--mtp", "--mtp-depth", "--mmproj", "--kv", "--elastic"):
             self.assertNotIn(pr_only, a)
 
@@ -186,15 +186,16 @@ class FitAndNcxFlags(unittest.TestCase):
         self.assertNotIn("--promote", cfg["args"])
 
     def test_gsqrco_vision_device_policy_and_overrides(self):
-        # <20-22 GB discrete -> cpu (0 VRAM); >=24 GB discrete & UMA -> gpu
-        for gb, want in ((8, "cpu"), (12, "cpu"), (16, "cpu"), (20, "cpu"), (22, "cpu"), (23.6, "gpu"), (24, "gpu"), (32, "gpu"), (48, "gpu"), (96, "gpu")):
+        # <=32 GB discrete -> cpu (0 VRAM, prevents pool-mode GPU vision activation OOM); >=40 GB workstation & UMA -> gpu
+        for gb, want in ((8, "cpu"), (12, "cpu"), (16, "cpu"), (20, "cpu"), (24, "cpu"), (32, "cpu"), (39.6, "gpu"), (40, "gpu"), (48, "gpu"), (96, "gpu")):
             for b in F.GSQRCO_BUILDS:
                 self.assertEqual(N.vision_device(None, gb, False, env={}, build=b), want, (b, gb))
                 self.assertEqual(N.plan(b, [gb], 64.0)["vision_device"], want, (b, gb))
         self.assertEqual(N.plan("GSQ-RCO-IQ2_S", [], 128.0, unified=True)["vision_device"], "gpu")
         # User override always wins
         self.assertEqual(N.plan("GSQ-RCO-IQ2_S", [16], 64.0, vision_device_choice="gpu")["vision_device"], "gpu")
-        self.assertEqual(N.plan("GSQ-RCO-IQ2_S", [32], 64.0, vision_device_choice="cpu")["vision_device"], "cpu")
+        self.assertEqual(N.plan("GSQ-RCO-IQ2_S", [32], 64.0, vision_device_choice="gpu")["vision_device"], "gpu")
+        self.assertEqual(N.plan("GSQ-RCO-IQ2_S", [48], 64.0, vision_device_choice="cpu")["vision_device"], "cpu")
 
     def test_gsq_compact_trunk_and_32gb_residency(self):
         # Compact 2.36 GiB trunk (not 4.95 GiB) + 1.50 GiB RAM embeddings -> ~96-100% VRAM residency on 32 GB cards
