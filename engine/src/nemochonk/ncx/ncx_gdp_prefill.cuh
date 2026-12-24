@@ -1017,6 +1017,10 @@ __global__ void __launch_bounds__(128) k_gdp_onorm_gated_strided(
     out[x_off + 1] = f2bf_u(g1 * inv_rms * w1);
 }
 
+#if defined(STRATA_USE_HIP)
+#include "ncx_hip_gdp_scan.cuh"
+#endif
+
 static __nv_bfloat16* g_gdp_halo[16] = {};
 static size_t g_gdp_halo_cap[16] = {};
 // Dedicated fixed 1-tile halo buffer for T <= CONV_BT (includes all graph-captured T <= graph_max_t).
@@ -1075,6 +1079,7 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
     }
     k_gdp_save_halos<<<(QKV_C + 255) / 256, 256, 0, st>>>(d_fused, T, n_tiles, q_conv, k_conv, v_conv, halo);
     k_gdp_conv1d_silu_tiled_inplace<<<dim3((QKV_C + 127) / 128, n_tiles), 128, 0, st>>>(d_fused, conv_w, halo, T);
+    if (g_probe) g_probe("g_conv");
     static const int scan_mode = std::getenv("NCX_GDP_SCAN") ? std::atoi(std::getenv("NCX_GDP_SCAN")) : 0;
 #if !defined(STRATA_USE_HIP)
     static int s_sm_major[16] = {};
@@ -1098,12 +1103,16 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
     } else
 #else
     (void)wy_ws; (void)wy_ws_bytes;
+    if (scan_mode == 0 && hip_grouped_arch_gen() == 10) {  // RDNA2: the chunk's system in registers; NCX_GDP_SCAN=2 = k_gdp_scan_prompt
+        k_gdp_scan_wave<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
+    } else
 #endif
     if (scan_mode == 1) {
         k_gdp_scan_strided<<<dim3(H, 32), 32, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
     } else {
         k_gdp_scan_prompt<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
     }
+    if (g_probe) g_probe("g_scan");
     const int total_heads = T * H;
     k_gdp_onorm_gated_strided<<<(total_heads + 3) / 4, 128, 0, st>>>(d_o, d_fused, o_norm_w, d_onorm, total_heads, H, eps);
 }
