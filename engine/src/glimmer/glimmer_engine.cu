@@ -8497,6 +8497,8 @@ std::vector<int32_t> GlimmerEngine::generate(
         pos += chunk;
         if (on_prefill) {
             const int td = impl_->model.num_gpus - 1;
+            // Two cards: waiting for the last card after every chunk keeps card 0 idle meanwhile, so only the final chunk waits.
+            const bool overlap = impl_->model.num_gpus == 2 && !is_last;
             GLIMMER_CUDA_CHECK(cudaSetDevice(td));
             if (is_last && greedy_fast) {
                 // Piggyback the 4-byte argmax D2H onto the final chunk sync so we avoid a second WDDM round-trip.
@@ -8504,17 +8506,23 @@ std::vector<int32_t> GlimmerEngine::generate(
                     impl_->h_out_ids.get(), impl_->ws[td].argmax_ids,
                     sizeof(int32_t), cudaMemcpyDeviceToHost, impl_->ws[td].stream));
             }
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[td].stream));
+            if (!overlap) GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[td].stream));
             if (is_last && greedy_fast) {
                 prefill_argmax_tok = impl_->h_out_ids.get()[0];
                 prefill_argmax_ready = true;
             }
-            if (need_taps && impl_->model.draft_device != td && !is_last) {
+            if (!overlap && need_taps && impl_->model.draft_device != td && !is_last) {
                 GLIMMER_CUDA_CHECK(cudaSetDevice(impl_->model.draft_device));
                 GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[impl_->model.draft_device].stream));
             }
             const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
             if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
+                if (overlap) {
+                    for (int d = 0; d < impl_->model.num_gpus; ++d) {
+                        GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+                        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[d].stream));
+                    }
+                }
                 stats.pp_s = now_sec() - t_setup_done;
                 stats.wall_s = now_sec() - t_start;
                 return {};
