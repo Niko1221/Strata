@@ -145,19 +145,22 @@ kernel void hy4_flash_dfly_axpy(device const float* base [[buffer(0)]], device c
 struct Hy4FlashDflyConfArgs {
     uint n_embd;
     uint lc_rank;
+    uint slot;
 };
 
-// out[0] = sigmoid(dot(cw[0..n_embd-1], h) + dot(cw[n_embd..n_embd+lc_rank-1], lc) + cb[0]).
+// out[0] = sigmoid(dot(cw[0..n_embd-1], h) + dot(cw[n_embd..n_embd+lc_rank-1], slot_scale[slot] * lc) + cb[0]).
 // grid (1), threads 256.
 kernel void hy4_flash_dfly_conf_lc(device const float* h [[buffer(0)]], device const float* lc [[buffer(1)]],
                                    device const float* cw [[buffer(2)]], device const float* cb [[buffer(3)]],
-                                   device float* out [[buffer(4)]], constant Hy4FlashDflyConfArgs& a [[buffer(5)]],
+                                   device const float* scales [[buffer(4)]], device float* out [[buffer(5)]],
+                                   constant Hy4FlashDflyConfArgs& a [[buffer(6)]],
                                    ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
                                    ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float part[HY4_FLASH_TG_SG];
     float s = 0.0f;
     for (uint i = tid; i < a.n_embd; i += HY4_FLASH_TG) s += h[i] * cw[i];
-    for (uint j = tid; j < a.lc_rank; j += HY4_FLASH_TG) s += lc[j] * cw[a.n_embd + j];
+    const float sc = scales[a.slot];
+    for (uint j = tid; j < a.lc_rank; j += HY4_FLASH_TG) s += (sc * lc[j]) * cw[a.n_embd + j];
     const float tot = hy4_flash_tg_sum(s, part, sg, lane) + cb[0];
     if (tid == 0) out[0] = hy4_flash_sigmoid(tot);
 }

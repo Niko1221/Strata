@@ -251,6 +251,12 @@ int run(int argc, char** argv) {
         }
     }
 
+    // Keep token_embd resident when DFly2.1 is active on >= 48 GB Macs so all k logit-correction slots execute
+    // in a single Metal command buffer via GPU gather (eliminating k-1 host syncs & disk preads per step).
+    if (want_dfly && phys_bytes >= 48.0 * 1e9 && std::getenv("HY4_FLASH_EMBD_RESIDENT") == nullptr) {
+        ::setenv("HY4_FLASH_EMBD_RESIDENT", "1", 0);
+    }
+
     mtl::Context cx;
     cx.lock_safe_math();
     strata::hy4_flash::Model m;

@@ -64,7 +64,7 @@ struct DflyAxpyArgs {
     uint32_t n, slot;
 };
 struct DflyConfArgs {
-    uint32_t n_embd, lc_rank;
+    uint32_t n_embd, lc_rank, slot;
 };
 struct DflyGatherArgs {
     uint32_t n_embd, row_bytes, vocab, slot;
@@ -157,6 +157,7 @@ struct Dfly21::Impl {
     int lc_slots = 7;
     bool causal = true;
     bool conf_with_lc = true;
+    bool sample_from_anchor = true;
     float eps = 1e-5f;
     float rope_base = 1e7f;
     float tscale = 0.0f;
@@ -289,6 +290,7 @@ std::string Dfly21::open(Model& m, Forward& fw, mtl::Context& cx, const std::str
     im->lc_slots = (int) std::llround(gnum(A + "logit_correction_num_slots", 7.0));
     im->causal = gnum(A + "attention.causal", 1.0) != 0.0;
     im->conf_with_lc = gnum(A + "confidence_head_with_lc", 1.0) != 0.0;
+    im->sample_from_anchor = gnum(A + "sample_from_anchor", 1.0) != 0.0;
     im->vocab = m.geo.vocab_size;
 
     if (im->n_layers != 5) return "DFly2.1 expected 5 layers, got " + std::to_string(im->n_layers);
@@ -454,7 +456,9 @@ std::string Dfly21::propose(const Forward& fw, int32_t anchor_tok, int anchor_po
     if (im_ == nullptr) return "DFly2.1 is not open";
     Impl& im = *im_;
     if (k < 1 || k > im.max_drafts) return "DFly2.1 k out of range";
-    const int B = k + 1;
+    // When sample_from_anchor is true (DFly2.1), slots 0..k-1 predict draft[0..k-1], so running
+    // B = k causal slots [anchor, MASK x (k-1)] gives bit-exact hs[0..k-1] with less work.
+    const int B = im.sample_from_anchor ? k : (k + 1);
     const uint32_t uB = (uint32_t) B, uE = (uint32_t) im.n_embd, uH = (uint32_t) im.n_head;
     const Forward::DflyTargetView tv = fw.dfly_target_view();
     if (tv.kv == nullptr || tv.sel == nullptr || tv.nsel == nullptr) return "DFly2.1 target view not available";
@@ -604,16 +608,18 @@ std::string Dfly21::propose(const Forward& fw, int32_t anchor_tok, int anchor_po
         }
     }
 
-    // ---- Step 3: Final norm + batched base_logits for slots 1..k using trunk's output.weight
+    // ---- Step 3: Final norm + batched base_logits for slots 0..k-1 (sample_from_anchor) or 1..k (DFly2.0)
     im.rms(ds, im.x_buf, 0, uE, im.G[G_OUT_NORM].off, im.hs, 0, uE, uE, B);
+    const size_t h_base_elems = im.sample_from_anchor ? 0 : (size_t) uE;
     im.gv(im.t_out->type, uE, (uint32_t) im.vocab)
         .append(ds, im.m->dense, im.t_out->offset, im.hs, uE, im.base_logits, (uint32_t) im.vocab, 0, (uint32_t) k,
-                (size_t) uE /* start at slot 1 */, 0);
+                h_base_elems, 0);
 
     // ---- Step 4: Sequential rank-128 logit_correction + confidence_head_with_lc across slots j = 1..k
     auto encode_lc_slot = [&](int j) {
         const uint32_t slot = (uint32_t) (j - 1);
-        const size_t hj_off = 4 * (size_t) j * (size_t) uE;
+        const size_t h_idx = im.sample_from_anchor ? (size_t) slot : (size_t) j;
+        const size_t hj_off = 4 * h_idx * (size_t) uE;
         // c_in = [rms(hs[j]) * hidden_norm ; rms(prev_emb) * embed_norm]
         im.rms(ds, im.hs, hj_off, uE, im.G[G_LC_HNORM].off, im.lc_cat, 0, 2 * uE, uE, 1);
         im.rms(ds, im.prev_emb, 0, uE, im.G[G_LC_ENORM].off, im.lc_cat, 4 * (size_t) uE, 2 * uE, uE, 1);
@@ -630,13 +636,14 @@ std::string Dfly21::propose(const Forward& fw, int32_t anchor_tok, int anchor_po
         im.gv(im.G[G_LC_DOWN].type, (uint32_t) im.lc_inter, (uint32_t) im.lc_rank)
             .append(ds, im.wbuf, im.G[G_LC_DOWN].off, im.lc_a, (uint32_t) im.lc_inter, im.lc_vec,
                     (uint32_t) im.lc_rank, 0, 1);
-        // Confidence head: sigmoid(cw[0..E-1].hs[j] + cw[E..E+R-1].lc + cb[0])
+        // Confidence head: sigmoid(cw[0..E-1].hs[j] + cw[E..E+R-1].(slot_scale[slot] * lc) + cb[0])
         {
-            DflyConfArgs ca{uE, im.conf_with_lc ? (uint32_t) im.lc_rank : 0u};
+            DflyConfArgs ca{uE, im.conf_with_lc ? (uint32_t) im.lc_rank : 0u, slot};
             mtl::Dispatch d;
             d.p = &im.p_conf_lc;
             d.args = {mtl::Arg::B(im.hs, hj_off), mtl::Arg::B(im.lc_vec),
                       mtl::Arg::B(im.wbuf, im.G[G_CONF_W].off), mtl::Arg::B(im.wbuf, im.G[G_CONF_B].off),
+                      mtl::Arg::B(im.wbuf, im.G[G_LC_SCALE].off),
                       mtl::Arg::B(im.out_conf, 4 * (size_t) slot), mtl::Arg::V(ca)};
             d.grid[0] = 1;
             d.tg[0] = 256;

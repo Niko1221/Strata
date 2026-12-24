@@ -185,8 +185,8 @@ int replay(strata::hy4_flash::Model& m, const Trace& tr, int T, int windows, int
                 ++checked;
                 const uint32_t code = m.stream.smap_of(o, e);
                 if (code == 0xFFFFFFFFu) { ++wrong; continue; }   // the window asked for it and it is not there
-                const uint8_t* h = m.stream.chunk((int) (code >> 28)).as<uint8_t>() +
-                                   (uint64_t) (code & 0x0FFFFFFFu) * 16384ull;
+                const uint8_t* h = m.stream.chunk((int) (code >> 26)).as<uint8_t>() +
+                                   (uint64_t) (code & 0x03FFFFFFu) * 16384ull;
                 uint64_t off = 0;
                 bool ok = true;
                 for (int k = 0; k < 3 && ok; ++k) {

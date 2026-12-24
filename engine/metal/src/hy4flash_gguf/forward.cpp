@@ -390,10 +390,15 @@ struct Forward::Impl {
     uint32_t mm_slots = 0;    ///< (sub-batch, chunk) pairs the buffers hold
     std::vector<std::array<uint32_t, 2>> mm_gx;
 
+    // ExpertStream packs (chunk_idx << 26) | page_in_chunk, supporting up to 64 arena chunks (stream.cpp:660,685).
+    static constexpr uint32_t kMaxArenaChunks = 64;
+    static constexpr uint32_t kArenaChunkShift = 26;
+    static constexpr uint32_t kArenaPageMask = (1u << kArenaChunkShift) - 1u;
+
     /// Does ordinal `o` run the GEMM for a window of T?  The encoder and at_cut must agree, so both ask here.
     bool mm_active(int o, int T, uint32_t nch) const {
         if (moe_mm_mode() == MoeMm::Off || T <= Forward::kMaxWindow || mm_tiles.ptr == nullptr) return false;
-        if (nch > 4 || (size_t) o >= m->experts.size()) return false;
+        if (nch > kMaxArenaChunks || (size_t) o >= m->experts.size()) return false;
         const ExpertSlices& es = m->experts[(size_t) o];
         return es.type[kGate] == es.type[kUp] && MoeMmF32::supports(es.type[kGate], es.type[kDown]);
     }
@@ -709,7 +714,7 @@ std::string Forward::Impl::open(Model& mm, mtl::Context& c, const std::string& p
                                    " (a multiple of 32)";
         const std::string ishape = "indexer shape: " + std::to_string(idx_heads) + " x " + std::to_string(idx_dim) +
                                    " (16 x 128)";
-        std::fprintf(stdout, "  prefill attn   mma %s%s, indexer score mma %s%s (chunk %d)\n",
+        std::fprintf(stderr, "  prefill attn   mma %s%s, indexer score mma %s%s (chunk %d)\n",
                      pf_mma_ok ? "on" : "off", why(pf_mma_ok, pf.mma == 3, "HY4_FLASH_PREFILL_MMA=3, indexer only", ashape).c_str(),
                      pf_mma_idx_ok ? "on" : "off",
                      why(pf_mma_idx_ok, pf.mma == 2, "HY4_FLASH_PREFILL_MMA=2, attention only", ishape).c_str(), pf.chunk);
@@ -982,15 +987,15 @@ std::string Forward::Impl::alloc() {
     idxc = cx->alloc(2 * idx_blocks * (size_t) ctx * 3ull * (size_t) idx_dim);
     const size_t n_pool_max = (size_t) ctx / (size_t) idx_kpool + 1;
     pool32 = f32(n_pool_max * (size_t) idx_dim);
-    slots.layout((uint32_t) Forward::kMaxWindow, (uint32_t) topk, 4, (uint32_t) n_experts);
+    slots.layout((uint32_t) Forward::kMaxWindow, (uint32_t) topk, kMaxArenaChunks, (uint32_t) n_experts);
     plan = cx->alloc(4 * slots.buf.size());
     plan_b = cx->alloc(4 * slots.buf.size());
     rms_part = cx->alloc(4 * 8 * Forward::kMaxWindow);
-    moe_ind = cx->alloc(4 * 3 * 2 * 4 * 2);
+    moe_ind = cx->alloc(4 * 3 * 2 * (size_t) kMaxArenaChunks * 2);
     moe_gx.assign((size_t) m->stream.n_layers(), {0u, 0u});
 
     if (tcap > Forward::kMaxWindow) {
-        pslots.layout((uint32_t) tcap, (uint32_t) topk, 4, (uint32_t) n_experts, (uint32_t) msub);
+        pslots.layout((uint32_t) tcap, (uint32_t) topk, kMaxArenaChunks, (uint32_t) n_experts, (uint32_t) msub);
         pplan = cx->alloc(4 * pslots.buf.size());
         if (moe_mm_mode() != MoeMm::Off) {
             // the tile lists and their grids: (sub-batch, chunk), worst case tiles each, (x, y, z) per kind
@@ -1018,8 +1023,9 @@ std::string Forward::Impl::alloc() {
                              std::to_string((long) ((mine - shipped) / 1e6)) + " MB against the GEMVs at sub-batch " +
                              std::to_string(std::min(msub, pf.moe_sub))
                        : " (a layer the GEMM does not cover keeps the GEMV sub-batch)";
-            std::printf("  prefill moe    grouped GEMM %s: tile %dx%d, sub-batch %d of %d, %u tiles a (sub-batch, "
-                        "chunk) list\n                 scratch h %.0f + ye %.0f MB, lists + grids %.2f MB%s\n",
+            std::fprintf(stderr,
+                         "  prefill moe    grouped GEMM %s: tile %dx%d, sub-batch %d of %d, %u tiles a (sub-batch, "
+                         "chunk) list\n                 scratch h %.0f + ye %.0f MB, lists + grids %.2f MB%s\n",
                         strata_hy4_flash_metal::prefill_moe_mm_name(), tm,
                         moe_mm_tile(moe_mm_mode()).tn, msub, tcap, mm_cap,
                         (double) (ent * expert_ff * 4) / 1e6, (double) (ent * latent * 4) / 1e6,
@@ -1505,13 +1511,13 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
             mo.append_xprep_x(ds, rdown, xo_in, xp, nt);   // nothing for IQ2_XXS gate/up (raw plane)
             // gate/up, prepare h, down - over the plan `p` (the whole plan, or one half of a split one)
             // a decode window's grids come from moe_ind (moe_indirect): exactly the groups of this half and chunk
-            const bool ind = moe_indirect() && T <= Forward::kMaxWindow && ps.subs_for(uT) == 1 && nch <= 4;
+            const bool ind = moe_indirect() && T <= Forward::kMaxWindow && ps.subs_for(uT) == 1 && nch <= kMaxArenaChunks;
             auto indirect = [&](int h, uint32_t c, int kind, size_t before) {
                 if (!ind || ds.size() == before) return;   // append_* emitted nothing
                 mtl::Dispatch& d = ds.back();
                 moe_gx.at((size_t) b.ordinal)[(size_t) kind] = d.grid[0];
                 d.indirect = &moe_ind;
-                d.ind_off = 4 * 3 * (((size_t) h * 4 + c) * 2 + (size_t) kind);
+                d.ind_off = 4 * 3 * (((size_t) h * kMaxArenaChunks + c) * 2 + (size_t) kind);
             };
             auto half = [&](const mtl::Buffer& p, int h) {
                 size_t at = ds.size();
@@ -1812,7 +1818,7 @@ void Forward::Impl::at_cut(int s) {
             absent = true;   // at_layer should have put every demanded expert in place; reading slot 0 would be
             return MoeSlots::Place{0, 0};   // another expert's bytes, so this ends the run instead
         }
-        return MoeSlots::Place{(int32_t) (code & 0x0FFFFFFFu), (int) (code >> 28)};
+        return MoeSlots::Place{(int32_t) (code & kArenaPageMask), (int) (code >> kArenaChunkShift)};
     }, late);
     if (absent && cut_err.empty())
         cut_err = "ordinal " + std::to_string(o) + ": an expert the window asked for is not in the arena";
@@ -1857,14 +1863,14 @@ void Forward::Impl::at_cut(int s) {
         // the grids of this layer's MoE dispatches: (width, groups of that half in that chunk, 1).  The groups of a
         // chunk are packed from slot 0 (MoeSlots::fill), resident ones first when split (n_res).
         uint32_t* g = moe_ind.as<uint32_t>();
-        for (uint32_t c = 0; c < ps.n_chunk && c < 4; ++c) {
+        for (uint32_t c = 0; c < ps.n_chunk && c < kMaxArenaChunks; ++c) {
             uint32_t total = 0;
             const int32_t* gs = ps.buf.data() + ps.off_gstart + c * (ps.g_max + 1);
             while (total < ps.g_max && gs[total + 1] > gs[total]) ++total;
             const uint32_t res = split ? ps.n_res[c] : total;
             for (int h = 0; h < 2; ++h)
                 for (int kind = 0; kind < 2; ++kind) {
-                    uint32_t* x = g + 3 * ((((size_t) h * 4) + c) * 2 + (size_t) kind);
+                    uint32_t* x = g + 3 * ((((size_t) h * kMaxArenaChunks) + c) * 2 + (size_t) kind);
                     x[0] = moe_gx.at((size_t) o)[(size_t) kind];
                     x[1] = h == 0 ? res : total - res;
                     x[2] = 1;
