@@ -258,6 +258,10 @@ public:
     /// The positions restore() can go back to, latest first (a slot keeps them: it can be taken back at any of them).
     std::vector<int64_t> check_positions() const;
 
+    /// Exact byte size `slot_save` / `slot_save_into` will write for the current conversation (or at restore point `at`).
+    size_t slot_bytes(int64_t at = -1) const;
+    /// Write the conversation directly into caller-provided storage `dst` (`cap >= slot_bytes(at)`) with zero pre-fill.
+    uint64_t slot_save_into(uint8_t* dst, size_t cap, std::string& err, int64_t at = -1);
     /// The conversation in the model into `out` (slot_save): its position, its tokens, every window ring (the DSpark
     /// blocks' included), the compressors' partial groups and each KV source's compressed KV and index keys up to it,
     /// the pieces the state a prompt continues is made of.  0 and err: nothing was set aside (it holds pictures, there
@@ -266,7 +270,8 @@ public:
     uint64_t slot_save(std::vector<uint8_t>& out, std::string& err, int64_t at = -1);
     /// `data` (a slot's bytes) back into the model: the state at the slot's position n_pos, as slot_save took it -
     /// what a prompt that continues the slot's tokens reads on from (the caller checked the tokens are a prefix).
-    bool slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err);
+    /// `upto` > 0 && `upto` < n_pos: partial restore directly to embedded checkpoint `upto`, skipping H2D of discarded tail KV.
+    bool slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err, int64_t upto = -1);
     /// What a saved conversation must match: this engine's version, this model's geometry and files and the drafter's
     /// blocks - a slot naming anything else is not this model's state (a file's .meta says so; slot_load refuses).
     std::string slot_identity() const;

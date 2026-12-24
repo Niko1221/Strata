@@ -1404,6 +1404,9 @@ struct Model::Impl {
     std::vector<Check> mk;
     uint64_t mark_clock = 0;
     bool slot_held = false;           // slot_save took this state and nothing has changed it since
+    static constexpr size_t kSlotPinBytes = 4u << 20;
+    uint8_t* slot_pin = nullptr;      // lazily allocated pinned staging buffer for fast slot D2H/H2D
+    bool slot_pin_tried = false;
     // --parallel (Options::seqs > 1): every conversation's state.  The bound one's host state lives in the fields above
     // (pos, toks, ctoks, ck, mk, mark_clock, slot_held) and its device buffers in the layers and the sources; seq_park()
     // moves that host state here (a multi step reads every conversation's from here), seq_unpark() back.  Every
@@ -7742,11 +7745,36 @@ struct Model::Impl {
         return n + 8;
     }
 
+    void ensure_slot_pin() {
+        if (!slot_pin_tried) {
+            slot_pin_tried = true;
+            std::string ig;
+            (void) halloc(slot_pin, kSlotPinBytes, ig);
+        }
+    }
+    bool slot_copy(Dev& d, void* dst, const void* src, size_t bytes, cudaMemcpyKind kind) {
+        if (bytes == 0) return true;
+        cudaSetDevice(d.id);
+        if (slot_pin == nullptr || bytes <= (64u << 10)) return cudaMemcpy(dst, src, bytes, kind) == cudaSuccess;
+        const bool d2h = kind == cudaMemcpyDeviceToHost;
+        for (size_t off = 0; off < bytes; off += kSlotPinBytes) {
+            const size_t n = std::min(kSlotPinBytes, bytes - off);
+            if (!d2h) std::memcpy(slot_pin, (const uint8_t*) src + off, n);
+            void* d_dst = d2h ? (void*) slot_pin : (void*) ((uint8_t*) dst + off);
+            const void* d_src = d2h ? (const void*) ((const uint8_t*) src + off) : (const void*) slot_pin;
+            if (cudaMemcpyAsync(d_dst, d_src, n, kind, d.st) != cudaSuccess ||
+                cudaStreamSynchronize(d.st) != cudaSuccess)
+                return false;
+            if (d2h) std::memcpy((uint8_t*) dst + off, slot_pin, n);
+        }
+        return true;
+    }
+
     // `at` >= 0: the conversation as it stood at its restore point `at` (a mark it keeps, shared or not), though it has been read
     // on past it - the window rings and partial groups from that mark, the compressed KV and index keys of rows 0 .. at / ratio
     // (the rows a position completed never change), the tokens up to it.  The mark stays; the slot holds the checkpoints
     // at or before it.  (A shared start kept from a read that went on past it: #607 without a stop at the start.)
-    uint64_t slot_save(std::vector<uint8_t>& out, std::string& err, int64_t at = -1) {
+    uint64_t slot_save_into(uint8_t* p, size_t cap, std::string& err, int64_t at = -1) {
         const Check* at_mark = nullptr;
         if (at >= 0 && at != pos) {
             for (const Check& x : mk)
@@ -7774,9 +7802,13 @@ struct Model::Impl {
             err = "it holds pictures";
             return 0;
         }
+        const size_t need = slot_bytes(at);
+        if (p == nullptr || cap < need) {
+            err = "slot output buffer too small";
+            return 0;
+        }
+        ensure_slot_pin();
         const std::string id = slot_identity();
-        out.assign(slot_bytes(at), 0);
-        uint8_t* p = out.data();
         size_t off = 0;
         const auto put = [&](const void* s, size_t b) {
             std::memcpy(p + off, s, b);
@@ -7794,13 +7826,12 @@ struct Model::Impl {
         }
         for (size_t i = 0; i < L.size(); ++i) {
             const Layer& l = L[i];
-            const Dev& d = devs[(size_t) l.dev];
-            cudaSetDevice(d.id);
+            Dev& d = devs[(size_t) l.dev];
             const uint64_t wb = (uint64_t) g.win * win_rb();
             put(&wb, 8);
             if (at_mark != nullptr) {   // (the ring and the partial group as the mark kept them)
                 std::memcpy(p + off, at_mark->win[i].data(), (size_t) wb);
-            } else if (cudaMemcpy(p + off, l.win, (size_t) wb, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            } else if (!slot_copy(d, p + off, l.win, (size_t) wb, cudaMemcpyDeviceToHost)) {
                 err = l.name + "window ring: " + cudaGetErrorString(cudaGetLastError());
                 return 0;
             }
@@ -7812,8 +7843,8 @@ struct Model::Impl {
                 if (at_mark != nullptr) {
                     std::memcpy(p + off, at_mark->comp[2 * i].data(), cb);
                     std::memcpy(p + off + cb, at_mark->comp[2 * i + 1].data(), cb);
-                } else if (cudaMemcpy(p + off, l.c_kv, cb, cudaMemcpyDeviceToHost) != cudaSuccess ||
-                           cudaMemcpy(p + off + cb, l.c_score, cb, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                } else if (!slot_copy(d, p + off, l.c_kv, cb, cudaMemcpyDeviceToHost) ||
+                           !slot_copy(d, p + off + cb, l.c_score, cb, cudaMemcpyDeviceToHost)) {
                     err = l.name + "compressor's group: " + cudaGetErrorString(cudaGetLastError());
                     return 0;
                 }
@@ -7832,11 +7863,18 @@ struct Model::Impl {
                 return 0;
             }
             const size_t cb = (size_t) rows * ckv_rb(), ib = (size_t) rows * ik_rb();
-            cudaSetDevice(devs[(size_t) di].id);
-            if (cudaMemcpy(p + off, ckv, cb, cudaMemcpyDeviceToHost) != cudaSuccess ||
-                (ik != nullptr && cudaMemcpy(p + off + cb, ik, ib, cudaMemcpyDeviceToHost) != cudaSuccess)) {
+            Dev& d = devs[(size_t) di];
+            if (!slot_copy(d, p + off, ckv, cb, cudaMemcpyDeviceToHost)) {
                 err = "source layer " + std::to_string(s.layer) + "'s compressed KV: " + cudaGetErrorString(cudaGetLastError());
                 return 0;
+            }
+            if (ik != nullptr) {
+                if (!slot_copy(d, p + off + cb, ik, ib, cudaMemcpyDeviceToHost)) {
+                    err = "source layer " + std::to_string(s.layer) + "'s index keys: " + cudaGetErrorString(cudaGetLastError());
+                    return 0;
+                }
+            } else {
+                std::memset(p + off + cb, 0, ib);   // uninitialized output buffer: explicitly zero absent index keys
             }
             off += cb + ib;
         }
@@ -7858,7 +7896,7 @@ struct Model::Impl {
                 }
             }
         }
-        if (off + 8 != out.size()) {
+        if (off + 8 != need) {
             err = "the state's size does not add up";
             return 0;
         }
@@ -7866,8 +7904,15 @@ struct Model::Impl {
         if (at < 0) slot_held = true;   // (a slot of an earlier point leaves the conversation as it is)
         return (uint64_t) off;
     }
+    uint64_t slot_save(std::vector<uint8_t>& out, std::string& err, int64_t at = -1) {
+        const size_t need = slot_bytes(at);
+        out.resize(need);
+        const uint64_t got = slot_save_into(out.data(), out.size(), err, at);
+        if (got == 0) out.clear();
+        return got;
+    }
 
-    bool slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err) {
+    bool slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err, int64_t upto = -1) {
         size_t off = 0;
         bool wrote = false, ok = false;
         // a load that stops after some of another conversation's state went into the layers leaves a state no
@@ -7912,17 +7957,14 @@ struct Model::Impl {
             err = "the conversation's position is not this prompt's";
             return false;
         }
-        std::vector<int32_t> toks_in((size_t) n);
-        std::memcpy(toks_in.data(), data + off, (size_t) n * 4);
+        const size_t toks_off = off;
         off += (size_t) n * 4;
-        for (Dev& d : devs) {   // (their work ends before the state is written over)
-            cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
-        }
+        // Validate every layer & source slice in RAM before touching GPU state; when `upto` < n_pos, upload the
+        // embedded checkpoint's rings directly and skip H2D of discarded tail KV rows.
+        std::vector<size_t> layer_win_off(L.size(), 0), layer_comp_off(L.size(), 0), layer_comp_b(L.size(), 0);
+        const size_t wb_exp = (size_t) g.win * win_rb();
         for (size_t i = 0; i < L.size(); ++i) {
-            Layer& l = L[i];
-            const Dev& d = devs[(size_t) l.dev];
-            cudaSetDevice(d.id);
+            const Layer& l = L[i];
             uint64_t wb = 0, cn = 0;
             if (!room(8)) {
                 err = "the slot is cut short";
@@ -7930,20 +7972,12 @@ struct Model::Impl {
             }
             std::memcpy(&wb, data + off, 8);
             off += 8;
-            if (wb != (uint64_t) g.win * win_rb() || !room((size_t) wb + 8)) {
+            if (wb != (uint64_t) wb_exp || !room(wb_exp + 8)) {
                 err = l.name + "window ring of another size";
                 return false;
             }
-            wrote = true;
-            for (int m = 0; m < l.nm; ++m) {
-                Layer& lm = member(l, m);
-                cudaSetDevice(devs[(size_t) lm.dev].id);   // (a tensor-parallel group's members sit on different GPUs: #4350)
-                if (cudaMemcpy(lm.win, data + off, (size_t) wb, cudaMemcpyHostToDevice) != cudaSuccess) {
-                    err = l.name + "window ring: " + cudaGetErrorString(cudaGetLastError());
-                    return false;
-                }
-            }
-            off += (size_t) wb;
+            layer_win_off[i] = off;
+            off += wb_exp;
             std::memcpy(&cn, data + off, 8);
             off += 8;
             if (cn != (l.c_kv ? (uint64_t) l.ratio * (uint64_t) g.hd : 0)) {
@@ -7956,19 +7990,14 @@ struct Model::Impl {
                     err = "the slot is cut short";
                     return false;
                 }
-                for (int m = 0; m < l.nm; ++m) {
-                    Layer& lm = member(l, m);
-                    cudaSetDevice(devs[(size_t) lm.dev].id);
-                    if (cudaMemcpy(lm.c_kv, data + off, cb, cudaMemcpyHostToDevice) != cudaSuccess ||
-                        cudaMemcpy(lm.c_score, data + off + cb, cb, cudaMemcpyHostToDevice) != cudaSuccess) {
-                        err = l.name + "compressor's group: " + cudaGetErrorString(cudaGetLastError());
-                        return false;
-                    }
-                }
+                layer_comp_off[i] = off;
+                layer_comp_b[i] = cb;
                 off += 2 * cb;
             }
         }
-        for (const Src& s : srcs) {
+        std::vector<size_t> src_off(srcs.size(), 0), src_cb_full(srcs.size(), 0);
+        for (size_t si = 0; si < srcs.size(); ++si) {
+            const Src& s = srcs[si];
             uint64_t rows = 0;
             if (!room(8)) {
                 err = "the slot is cut short";
@@ -7986,19 +8015,8 @@ struct Model::Impl {
                 err = "the slot is cut short";
                 return false;
             }
-            for (size_t di = 0; di < devs.size(); ++di) {
-                if (s.ckv[di] == nullptr && s.ik[di] == nullptr) continue;
-                cudaSetDevice(devs[di].id);
-                if (s.ckv[di] != nullptr && cudaMemcpy(s.ckv[di], data + off, cb, cudaMemcpyHostToDevice) != cudaSuccess) {
-                    err = "source layer " + std::to_string(s.layer) + "'s compressed KV: " + cudaGetErrorString(cudaGetLastError());
-                    return false;
-                }
-                if (s.ik[di] != nullptr &&
-                    cudaMemcpy(s.ik[di], data + off + cb, ib, cudaMemcpyHostToDevice) != cudaSuccess) {
-                    err = "source layer " + std::to_string(s.layer) + "'s index keys: " + cudaGetErrorString(cudaGetLastError());
-                    return false;
-                }
-            }
+            src_off[si] = off;
+            src_cb_full[si] = cb;
             off += cb + ib;
         }
         Check got[3];   // the slot's checkpoints: the positions it can be taken back at
@@ -8065,15 +8083,92 @@ struct Model::Impl {
             err = "the slot does not end where it should";
             return false;
         }
-        pos = n_pos;
+        const bool partial = upto > 0 && upto < n_pos;
+        const Check* target = nullptr;
+        if (partial) {
+            for (int k = 0; k < 3 && target == nullptr; ++k)
+                if (got[k].pos == upto) target = &got[k];
+            for (const Check& x : got_mk)
+                if (target == nullptr && x.pos == upto) target = &x;
+            if (target == nullptr) {
+                err = "no checkpoint at requested position";
+                return false;
+            }
+        }
+        const int64_t load_pos = partial ? upto : n_pos;
+        std::vector<int32_t> toks_in((size_t) load_pos);
+        std::memcpy(toks_in.data(), data + toks_off, (size_t) load_pos * 4);
+        ensure_slot_pin();
+        for (Dev& d : devs) {   // (their work ends before the state is written over)
+            cudaSetDevice(d.id);
+            cudaStreamSynchronize(d.st);
+        }
+        wrote = true;
+        for (size_t i = 0; i < L.size(); ++i) {
+            Layer& l = L[i];
+            const uint8_t* wsrc = target != nullptr ? target->win[i].data() : (data + layer_win_off[i]);
+            for (int m = 0; m < l.nm; ++m) {
+                Layer& lm = member(l, m);
+                if (!slot_copy(devs[(size_t) lm.dev], lm.win, wsrc, wb_exp, cudaMemcpyHostToDevice)) {
+                    err = l.name + "window ring: " + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+            }
+            const size_t cb = layer_comp_b[i];
+            if (cb > 0) {
+                const uint8_t* kv_src = target ? (const uint8_t*) target->comp[2 * i].data() : (data + layer_comp_off[i]);
+                const uint8_t* sc_src = target ? (const uint8_t*) target->comp[2 * i + 1].data() : (data + layer_comp_off[i] + cb);
+                for (int m = 0; m < l.nm; ++m) {
+                    Layer& lm = member(l, m);
+                    Dev& dm = devs[(size_t) lm.dev];
+                    if (!slot_copy(dm, lm.c_kv, kv_src, cb, cudaMemcpyHostToDevice) ||
+                        !slot_copy(dm, lm.c_score, sc_src, cb, cudaMemcpyHostToDevice)) {
+                        err = l.name + "compressor's group: " + cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
+                }
+            }
+        }
+        for (size_t si = 0; si < srcs.size(); ++si) {
+            const Src& s = srcs[si];
+            const size_t keep_rows = (size_t) (load_pos / std::max(1, s.ratio));
+            if (keep_rows == 0) continue;
+            const size_t cb = keep_rows * ckv_rb(), ib = keep_rows * ik_rb();
+            const uint8_t* ckv_src = data + src_off[si];
+            const uint8_t* ik_src = data + src_off[si] + src_cb_full[si];   // full-slot stride separates ckv and ik
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (s.ckv[di] == nullptr && s.ik[di] == nullptr) continue;
+                Dev& d = devs[di];
+                if (s.ckv[di] != nullptr && !slot_copy(d, s.ckv[di], ckv_src, cb, cudaMemcpyHostToDevice)) {
+                    err = "source layer " + std::to_string(s.layer) + "'s compressed KV: " + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                if (s.ik[di] != nullptr && !slot_copy(d, s.ik[di], ik_src, ib, cudaMemcpyHostToDevice)) {
+                    err = "source layer " + std::to_string(s.layer) + "'s index keys: " + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+            }
+        }
+        pos = load_pos;
         toks.swap(toks_in);
         ctoks.resize((size_t) pos);
         for (size_t i = 0; i < (size_t) pos; ++i)
             ctoks[i] = toks[i] < pk.eg_vocab ? pk.eg_map[(size_t) toks[i]] : 0;
-        for (int k = 0; k < 3; ++k) ck[k] = std::move(got[k]);   // (the slot's own; the old ones held the state
-                                                               // this one replaced)
+        for (int k = 0; k < 3; ++k) {
+            if (got[k].pos > pos) {
+                got[k].pos = -1;
+                got[k].win.clear();
+                got[k].comp.clear();
+            }
+            ck[k] = std::move(got[k]);
+        }
+        got_mk.erase(std::remove_if(got_mk.begin(), got_mk.end(), [this](const Check& x) { return x.pos > pos; }),
+                     got_mk.end());
         mk = std::move(got_mk);
-        for (Check& x : mk) x.used = ++mark_clock;   // (in the slot's order; past this engine's cap, the ones
+        for (Check& x : mk) x.used = ++mark_clock;
+        if (partial)
+            for (Check& x : mk)
+                if (x.pos == pos) x.used = ++mark_clock;
         while ((int) mk.size() > marks_cap()) {       //  mark_victim() picks go)
             std::vector<MarkUse> u;
             for (const Check& x : mk) u.push_back({x.pos, x.shared, x.used});
@@ -15657,9 +15752,13 @@ bool Model::restore(int64_t limit) { return p_->restore(limit); }
 void Model::pin() { p_->pin(); }
 std::vector<int64_t> Model::check_positions() const { return p_->check_positions(); }
 int64_t Model::restorable(int64_t limit) const { return p_->restorable(limit); }
+size_t Model::slot_bytes(int64_t at) const { return p_->slot_bytes(at); }
+uint64_t Model::slot_save_into(uint8_t* dst, size_t cap, std::string& err, int64_t at) {
+    return p_->slot_save_into(dst, cap, err, at);
+}
 uint64_t Model::slot_save(std::vector<uint8_t>& out, std::string& err, int64_t at) { return p_->slot_save(out, err, at); }
-bool Model::slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err) {
-    return p_->slot_load(data, bytes, n_pos, err);
+bool Model::slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err, int64_t upto) {
+    return p_->slot_load(data, bytes, n_pos, err, upto);
 }
 std::string Model::slot_identity() const { return p_->slot_identity(); }
 void Model::settle_idle(const std::atomic<bool>& cancel) { p_->cache_settle_idle(cancel); }
