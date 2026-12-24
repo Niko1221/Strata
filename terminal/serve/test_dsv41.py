@@ -423,7 +423,7 @@ class Api(ApiBase):
     # -- effort ------------------------------------------------------------------------------------
     def test_effort_words(self):
         self.start("ok")
-        for given, line in (("low", "Reasoning Effort: 50 "), ("medium", "Reasoning Effort: 62 "),
+        for given, line in (("low", "Reasoning Effort: 50 "), ("medium", "Reasoning Effort: 75 "),
                             ("high", "Reasoning Effort: 75 "), ("max", "Reasoning Effort: 100 "),
                             ("xhigh", "Reasoning Effort: 100 "), (40, "Reasoning Effort: 40 ")):
             status, r = self.chat(reasoning_effort=given)

@@ -130,10 +130,10 @@ class Requests(InklingCase):
 
     def test_claude_codes_default_is_marked_high_and_held_to_8192(self):
         req = self.anthropic(thinking={"type": "enabled", "budget_tokens": 31999})
-        self.assertIn(req["strata_effort"], ("high", "xhigh"))  # fork dialect maps high to xhigh
+        self.assertEqual(req["strata_effort"], "high")
         self.assertEqual(req["reasoning_budget_tokens"], 31999)       # what the client asked
         self.assertIs(req.get(MARK), True)
-        self.assertEqual(self.svc.reasoning_budget(req), 16384)       # fork dialect maps high to xhigh
+        self.assertEqual(self.svc.reasoning_budget(req), 8192)        # what the server allows
 
     def test_the_opt_out_with_the_default_request(self):
         req = self.anthropic(thinking={"type": "enabled", "budget_tokens": 31999})
@@ -156,9 +156,9 @@ class Requests(InklingCase):
         req = self.svc.with_shared({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "high", "max_completion_tokens": 32000}, "openai")
         _, _, kw = openai_to_messages(req)
         req["strata_effort"] = inkling_dialect.effort_of(kw)[0]
-        self.assertIn(req["strata_effort"], ("high", "xhigh"))  # fork dialect maps high to xhigh
+        self.assertEqual(req["strata_effort"], "high")
         self.assertNotIn(MARK, req)
-        self.assertEqual(self.svc.reasoning_budget(req), 16384)       # fork dialect maps high to xhigh
+        self.assertEqual(self.svc.reasoning_budget(req), 8192)        # the level's own default (the request names no number); max_completion_tokens is no budget
 
     def test_openai_explicit_budget_with_effort_high_goes_through(self):
         self.start()

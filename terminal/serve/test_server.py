@@ -6670,7 +6670,7 @@ class AmdTelemetry(unittest.TestCase):
             a.dev = hops[-1]
             with mock.patch.object(telemetry._Amd, "_hops", lambda self: hops):
                 self.assertEqual(a.link(), {"pcie_gen": 3, "pcie_gen_max": 3, "pcie_own_gen": 4, "pcie_width": 8,
-                                            "pcie_path": "3/3"})
+                                            "pcie_width_max": 16, "pcie_path": "3/3"})
             with mock.patch.object(telemetry._Amd, "_hops", lambda self: hops[:2] + [str(Path(d) / "hidden")]):
                 got = a.link()             # an unreadable hop: fall back to the card's own negotiated link
                 self.assertEqual((got["pcie_gen"], got["pcie_width"], got["pcie_path"]), (4, 16, "2/3"))
@@ -6720,7 +6720,7 @@ class AmdTelemetry(unittest.TestCase):
                 self.assertEqual(g.read(), {"util": 37, "mem_used": 2 << 30, "mem_total": 32 << 30, "temp": 51.0,
                                             "power": 85.0, "power_limit": 300.0, "pcie_gen": None,
                                             "pcie_gen_max": None, "pcie_own_gen": None, "pcie_width": None,
-                                            "pcie_path": "0/0"})    # #1733: no PCIe files in this fake tree
+                                            "pcie_width_max": None, "pcie_path": "0/0"})    # #1733: no PCIe files in this fake tree
                 r = telemetry.gpu_reader(1, amd=True).read()
                 self.assertEqual((r["util"], r["temp"], r["power"]), (99, 64.0, 120.0))     # power1_input
                 self.assertEqual(telemetry.free_vram_mib(0, amd=True), 30 << 10)
@@ -8249,7 +8249,7 @@ class OpenAIChunksTerminal(unittest.TestCase):
     def test_a_cancelled_run_that_stops_early_is_not_an_error(self):
         gone = threading.Event()
         gone.set()                                   # the client left: nobody reads the end
-        self.assertEqual(len(self.chunks([], cancel=gone)), 1)
+        self.assertEqual(self.chunks([], cancel=gone), [])  # No role chunk before the first data.
 
 
 

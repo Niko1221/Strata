@@ -334,9 +334,9 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     info = probe(exe, args, cfg) if (exe and (wants_images or need_draft)) else None
     args, info = fit_dspark(args, info, announce)
     if "--draft" not in args and not want_draft:
-        # Fork engine has no DSpark drafter and does not accept `--draft off`;
-        # leaving the flag out is the correct "off" for this engine.
-        pass
+        # The unified runner treats --draft as a model path. Standalone runners accept --draft off.
+        if Path(exe or cfg.get("exe") or "").name.lower() not in ("strata", "strata.exe"):
+            args += ["--draft", "off"]
     elif need_draft:
         add = drafter_args(cfg, info)
         args += add

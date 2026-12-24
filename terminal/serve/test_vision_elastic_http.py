@@ -13,6 +13,10 @@ from serve.test_vision_elastic import ElasticVision
 from serve.test_vram import VramEngine
 
 
+# A valid 1x1 PNG passes image validation before the encoder is started.
+PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC'
+
+
 class EncoderFailureHTTP(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -45,7 +49,7 @@ class EncoderFailureHTTP(unittest.TestCase):
     @staticmethod
     def chat_picture():
         return {'model': 'm', 'max_tokens': 8, 'messages': [{'role': 'user', 'content': [
-            {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,eA=='}}]}]}
+            {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + PNG}}]}]}
 
     def fail_with(self, error_type):
         def fail():
@@ -65,9 +69,9 @@ class EncoderFailureHTTP(unittest.TestCase):
         cases = [
             ('/v1/chat/completions', self.chat_picture()),
             ('/v1/messages', {'model': 'm', 'max_tokens': 8, 'messages': [{'role': 'user', 'content': [
-                {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'eA=='}}]}]}),
+                {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': PNG}}]}]}),
             ('/v1/responses', {'model': 'm', 'max_output_tokens': 8, 'input': [{'role': 'user', 'content': [
-                {'type': 'input_image', 'image_url': 'data:image/png;base64,eA=='}]}]}),
+                {'type': 'input_image', 'image_url': 'data:image/png;base64,' + PNG}]}]}),
         ]
         for error_type in (RuntimeError, OSError):
             self.fail_with(error_type)
@@ -116,9 +120,9 @@ class EncoderFailureHTTP(unittest.TestCase):
             cases = [
                 ('/v1/chat/completions', self.chat_picture()),
                 ('/v1/messages', {'model': 'm', 'max_tokens': 8, 'messages': [{'role': 'user', 'content': [
-                    {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'eA=='}}]}]}),
+                    {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': PNG}}]}]}),
                 ('/v1/responses', {'model': 'm', 'max_output_tokens': 8, 'input': [{'role': 'user', 'content': [
-                    {'type': 'input_image', 'image_url': 'data:image/png;base64,eA=='}]}]}),
+                    {'type': 'input_image', 'image_url': 'data:image/png;base64,' + PNG}]}]}),
             ]
             for path, body in cases:
                 for stream in (False, True):

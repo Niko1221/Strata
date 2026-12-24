@@ -47,16 +47,15 @@ class InklingConfigEffort(unittest.TestCase):
         self.assertIsNone(self.svc().effort_default())
 
     def test_the_config_level_applies_to_a_request_that_names_none(self):
-        # The frontend maps a client's "high" to the template's "xhigh" (frontend.EFFORT, #7035).
-        for cfg, want in (("none", "none"), ("low", "low"), ("medium", "medium"), ("high", "xhigh")):
-            self.assertEqual(self.level_openai(self.svc(cfg)), want, cfg)
+        for cfg in ("none", "low", "medium", "high"):
+            self.assertEqual(self.level_openai(self.svc(cfg)), cfg, cfg)
         # (the config's "none" was the report: the request thought at low anyway)
         self.assertEqual(self.level_openai(self.svc("none")), "none")
 
     def test_the_order_is_request_then_shared_then_config(self):
         svc = self.svc("none", {"reasoning_effort": "medium"})
         self.assertEqual(self.level_openai(svc), "medium")                                    # shared beats the config
-        self.assertEqual(self.level_openai(svc, reasoning_effort="high"), "xhigh")            # the request beats both
+        self.assertEqual(self.level_openai(svc, reasoning_effort="high"), "high")             # the request beats both
         self.assertEqual(self.level_openai(svc, reasoning_effort="none"), "none")
         self.assertEqual(self.level_openai(svc, chat_template_kwargs={"enable_thinking": False}), "none")
         self.assertEqual(self.level_openai(self.svc("high"), reasoning_effort="low"), "low")
@@ -69,10 +68,10 @@ class InklingConfigEffort(unittest.TestCase):
         self.assertEqual(self.level_anthropic(svc), "low")
 
     def test_the_anthropic_api_reads_it_too(self):
-        self.assertEqual(self.level_anthropic(self.svc("high")), "xhigh")
+        self.assertEqual(self.level_anthropic(self.svc("high")), "high")
         self.assertEqual(self.level_anthropic(self.svc("none")), "none")                      # the config's "none" -> thinking disabled
         self.assertEqual(self.level_anthropic(self.svc("none", {"reasoning_effort": "medium"})), "medium")
-        self.assertEqual(self.level_anthropic(self.svc("none"), thinking={"type": "enabled", "budget_tokens": 9000}), "xhigh")
+        self.assertEqual(self.level_anthropic(self.svc("none"), thinking={"type": "enabled", "budget_tokens": 9000}), "high")
 
     def test_the_start_up_line_says_only_what_is_used(self):
         line = thinking_level_line("none", True)

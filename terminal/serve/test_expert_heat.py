@@ -128,13 +128,14 @@ class Page(unittest.TestCase):
         self.assertEqual(out["tip"], "Layer 0, expert 2: rank 1 of 4")
         self.assertEqual(out["none_tip"], "", "a pair the file does not rank gets no rank")
 
-    def test_the_tab_shows_only_when_the_model_saves_its_profile(self):
+    def test_the_monitor_preview_shows_only_when_the_model_saves_its_profile(self):
         html = (WEB / "index.html").read_text(encoding="utf-8")
-        self.assertRegex(html, r'id="tab-btn-experts"[^>]*data-tab="experts" hidden>')
+        self.assertRegex(html, r'id="monitor-experts" hidden')
         self.assertLess(html.index("web/experts.js"), html.index("web/app.js"))
         app = (WEB / "app.js").read_text(encoding="utf-8")
-        self.assertIn('$("tab-btn-experts").hidden = !on;', app)
-        self.assertIn('if (tab === "experts") StrataExperts.start($("view-experts")); else StrataExperts.stop();', app)
+        self.assertIn("view.hidden = !heat?.configured;", (WEB / "experts.js").read_text(encoding="utf-8"))
+        self.assertIn('if (tab !== "monitor") return StrataExperts.stop();', app)
+        self.assertIn('StrataExperts.start($("monitor-experts"), requestedView === "experts");', app)
 
 
 if __name__ == "__main__":

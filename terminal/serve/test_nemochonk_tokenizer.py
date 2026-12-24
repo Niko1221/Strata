@@ -185,9 +185,11 @@ class PatternTest(unittest.TestCase):
 
     def test_pre_tokenizer_names(self):
         self.assertEqual(ST.pre_tokenizer_kind("nemochonk"), "nemochonk")
-        self.assertIsNone(ST.pre_tokenizer_kind("tekken-num3"))      # a GGUF's own name is not claimed: its digit rule has not been checked
+        self.assertEqual(ST.pre_tokenizer_kind("tekken-num3"), "tekken")
+        tok = ST.Tokenizer(["a"], [], None, "tekken-num3")
+        self.assertEqual(tok._split("12345"), ["12", "345"])
         with self.assertRaises(ST.UnknownPreTokenizer):
-            ST.Tokenizer(["a"], [], None, "tekken-num3")
+            ST.Tokenizer(["a"], [], None, "tekken-unknown")
 
 
 class ConvertTest(unittest.TestCase):

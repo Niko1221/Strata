@@ -2223,6 +2223,8 @@ class Telemetry:
         self._stop.set()
         with self._wake:
             self._wake.notify_all()
+        if self._thread is not threading.current_thread():
+            self._thread.join(timeout=2.0)
 
     def _wait_next(self) -> None:
         with self._wake:
