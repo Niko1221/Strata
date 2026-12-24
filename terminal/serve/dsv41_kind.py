@@ -140,6 +140,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
 
     # #11095 / #11110: strata-dsv41 rejects --prompt-cache-spread as an unknown option; strip it from saved configs too.
     args = [a for a in args if a != "--prompt-cache-spread"]
+    # The same exit ("unknown option") for the other engines' RAM conversation cache. This binary has no such switch.
+    args = _strip_flag_pair(args, "--conversation-cache-mib")
 
     return args
 

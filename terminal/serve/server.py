@@ -441,6 +441,51 @@ def landing_sentence_end(text):
     return bool(s) and s[-1] in LANDING_ENDS and not (s[-1] == "." and len(s) > 1 and s[-2].isdigit())
 
 
+def boost_card_clocks(gpus: str, ms: int = 1500) -> None:
+    """Run one full-SM burn on `gpus` (PCI order, comma separated) so idle V100s leave 135/1230 MHz.
+
+    No binary, or an empty list: nothing happens. Device ids are PCI ids: a parent's CUDA_VISIBLE_DEVICES is not kept."""
+    exe = Path(__file__).resolve().parent.parent / "v100-clock-burn"
+    devs = [p.strip() for p in (gpus or "").split(",") if p.strip()]
+    if not exe.is_file() or not devs:
+        return
+    env = os.environ.copy()
+    env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    env.pop("CUDA_VISIBLE_DEVICES", None)
+    env.pop("HIP_VISIBLE_DEVICES", None)
+    subprocess.run([str(exe), str(ms), *devs], env=env, timeout=ms / 1000.0 + 8.0,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def hold_card_clocks(gpus: str, stop: threading.Event, ms: int = 200, every_s: float = 3.0) -> None:
+    """Keep repeating a short burn until `stop` is set.
+
+    On these V100s a 30% load settles at 1230 MHz. One burn puts them at 1380, and GPU 0 is back at 1230 after
+    about 7 s of that load. A 200 ms burn every 3 s held all three at 1380, and a heavy kernel on GPU 0 finished
+    11% more loops than the same load left at 1230. No binary, or an empty list: nothing happens."""
+    exe = Path(__file__).resolve().parent.parent / "v100-clock-burn"
+    devs = [p.strip() for p in (gpus or "").split(",") if p.strip()]
+    if not exe.is_file() or not devs:
+        return
+    while not stop.is_set():
+        try:
+            boost_card_clocks(gpus, ms=ms)
+        except (OSError, subprocess.TimeoutExpired):
+            return
+        if stop.wait(every_s):
+            return
+
+
+def deepseek_tool_think_cap(family, budget, n_prompt, has_tools):
+    """Thinking tokens for one deepseek41 tool request, or `budget` when this request is not one of those."""
+    if (family != "deepseek41" or not has_tools or not budget or budget <= DS_TOOL_THINK_MIN_BUDGET
+            or n_prompt < DS_TOOL_THINK_MIN_PROMPT):
+        return budget
+    room_s = DS_TOOL_ANSWER_BY_S - n_prompt / DS_TOOL_PREFILL_TPS
+    cap = max(DS_TOOL_THINK_FLOOR, min(int(budget), int(max(8.0, room_s) * DS_TOOL_ANSWER_TPS)))
+    return cap if cap < budget else budget
+
+
 def soft_landing_plan(budget, max_new):
     """(note_at, grace) for a thinking budget, or None below LANDING_MIN_BUDGET.  note_at: the thinking token from
     which the note is written; grace: how many tokens past the budget the wrap-up may wait for a sentence's end (never
@@ -519,6 +564,19 @@ def combined_embeddings_path(vision_dir: Path, nbytes: int) -> Path:
 
 
 QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep-alive this often (#1619)
+# Anthropic's own ping. A comment (`: keep-alive`) is not an event: Codex's idle timer, and the same
+# kind of timer on /v1/messages, counts events. One real ping this often while a long read yields nothing else.
+SSE_PING_S = 15.0
+# deepseek41 only, and only a tool request whose prompt is already long. The client's budget is then the
+# rest of the context (tens of thousands of tokens). The tool call is sent when thinking closes, so the
+# budget becomes the room left after the read at this model's pace. A short prompt, a budget already at
+# or under 1024 tokens, a request with no tools, and every other family are left as they are.
+DS_TOOL_THINK_MIN_PROMPT = 65536
+DS_TOOL_THINK_MIN_BUDGET = 1024
+DS_TOOL_THINK_FLOOR = 256
+DS_TOOL_PREFILL_TPS = 700.0
+DS_TOOL_ANSWER_TPS = 25.0
+DS_TOOL_ANSWER_BY_S = 250.0
 
 
 # #4271: a streaming client that stops reading (a hung process, a network that dropped) leaves the thread that writes to
@@ -1042,6 +1100,12 @@ class StrataEngine:
         self.nemochonk_engine = nemochonk_kind.is_nemochonk_exe(exe)   # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties; min_p is taken
         self.muse_engine = muse or muse_kind.is_muse_exe(exe)   # Muse Glimmer 30B (serve/muse_kind.py): the arch or program name says it
         self.dsv41_engine = dsv41_kind.is_dsv41_exe(exe)        # DeepSeek-V4.1-Flash-1214 (serve/dsv41_kind.py): direct GGUF + Engram + DSpark-3 + Vision
+        if self.dsv41_engine and "--conversation-cache-mib" in args:
+            # The binary rejects this option (unknown option, the process exits). A start that carried it never
+            # reached READY. The flag is the other engines' RAM cache; this one has no such switch.
+            args = dsv41_kind._strip_flag_pair(list(args), "--conversation-cache-mib")
+            self.spawn = (exe, list(args), cwd, log, env, False, cpus)
+            print("[strata] strata-dsv41 does not take --conversation-cache-mib; starting without it", flush=True)
         self.dsv41_multi = 0                                     # READY ... multi=N: the engine's concurrent conversations (GEN needs rid=<id>)
         self._shape_muse = muse                               # restart() and the retries below build again from this instance
         self.stat = {}                   # the last request's STAT line (Ling / NemoChonk: lookahead hit rate, bytes per token, tok/s), see ling32_kind.parse_stat
@@ -7838,6 +7902,11 @@ class Service:
                     print(f"[strata] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room for "
                           f"the answer (budget {budget})", flush=True)
                 budget = max(1, max_new - reserve)
+        capped = deepseek_tool_think_cap(self.family, budget, len(ids), bool(tools))
+        if budget and capped < budget:
+            print(f"[strata] thinking capped at {capped} of budget {budget} on a {len(ids)}-token tool request",
+                  flush=True)
+            budget = capped
         landing = soft_landing_plan(budget, max_new) if (not raw and thinking and self.reasoning_soft_landing) else None
         noted = False                                   # the landing note was written
         parser = RawCompletionParser(thinking) if raw else self.parser_cls(
@@ -8034,6 +8103,21 @@ class Service:
                         self.last_request_at = time.time()
                         rate.clear()                    # the previous request's samples must not leak into this one
                     before = getattr(self.engine, "last", None)
+                    # A V100 at about 30% duty settles at 1230 MHz, about 12% under 1380. One burn at the
+                    # start does not last: GPU 0 is back at 1230 after about 7 s, and a 200k read then
+                    # takes longer than the client keeps the socket. A 200 ms burn every 3 s holds 1380
+                    # for the whole read (measured: a heavy 30% load on GPU 0 did 11% more work).
+                    # STRATA_CLOCK_BOOST_GPUS is the PCI index list (this machine: 0,3,4). Unset: nothing here runs.
+                    # The burn stops at the first generated token so the reply is not sharing the cards with it.
+                    clock_stop = None
+                    boost_gpus = os.environ.get("STRATA_CLOCK_BOOST_GPUS", "").strip()
+                    if (boost_gpus and (self.dsv41 or self.family == "deepseek41") and len(ids) >= 32768
+                            and not cancel.is_set()):
+                        clock_stop = threading.Event()
+                        print(f"[strata] holding clocks on GPU {boost_gpus} during a {len(ids)}-token read",
+                              flush=True)
+                        threading.Thread(target=hold_card_clocks, args=(boost_gpus, clock_stop),
+                                         kwargs={"ms": 200, "every_s": 3.0}, daemon=True).start()
                     last_print = time.time()
                     prompt, thought, wraps = ids, 0, 0  # thought: the reasoning tokens so far (the budget's count); wraps: the wrap-ups done
                     # the engine stops at the budget itself (HOLD_KEY), when it can and </think> is one token: a --batch engine
@@ -8098,6 +8182,9 @@ class Service:
                                     last_out = time.perf_counter()
                                     yield "ping", None
                                     continue
+                                if clock_stop is not None:  # the prompt is read: stop burning before the reply
+                                    clock_stop.set()
+                                    clock_stop = None
                                 n += 1
                                 if first_engine_token_s is None:
                                     first_engine_token_s = round(time.perf_counter() - waiting, 3)
@@ -8218,6 +8305,9 @@ class Service:
                             leaving = True                  # the STOP below is ended, but no error replaces this
                             raise
                         finally:
+                            if clock_stop is not None:  # cancel or error during the read: do not keep burning
+                                clock_stop.set()
+                                clock_stop = None
                             try:
                                 gen.close()             # STOP+drain to THIS request's DONE while still holding the
                                 #                         fifo, so a stop-token break can't leave the shared engine
@@ -9141,6 +9231,47 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
 CHUNKED_BODY_MAX = 256 << 20                # #893: the most a Transfer-Encoding: chunked body may hold (read into memory)
 
 
+class ChunkedWfile:
+    """HTTP/1.1 chunked body over the handler's own wfile. Headers are already sent; each write() is one chunk.
+    An empty write is not a chunk: a zero-size chunk would end the body. finish() writes that ending chunk once."""
+
+    def __init__(self, raw):
+        self.raw = raw
+        self._ended = False
+
+    def write(self, data):
+        if isinstance(data, str):
+            data = data.encode()
+        if not data:
+            return 0
+        if self._ended:
+            raise OSError("the chunked stream has ended")
+        payload = data if isinstance(data, (bytes, bytearray)) else bytes(data)
+        self.raw.write(b"%X\r\n" % len(payload) + payload + b"\r\n")
+        return len(payload)
+
+    def flush(self):
+        self.raw.flush()
+
+    def finish(self):
+        if self._ended:
+            return
+        self._ended = True
+        self.raw.write(b"0\r\n\r\n")
+        self.raw.flush()
+
+    def close(self):
+        try:
+            self.finish()
+        except OSError:
+            self._ended = True
+        self.raw.close()
+
+    @property
+    def closed(self):
+        return self.raw.closed
+
+
 def body_limit() -> int:
     """The most a request body may hold, in bytes (read into memory): 256 MiB, which is a million-token conversation
     with room to spare; STRATA_MAX_BODY_MIB changes it (0 or an unreadable value: the default).  A larger one is
@@ -9155,7 +9286,7 @@ def body_limit() -> int:
 def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
         timeout = PEER_STALL_S
-        protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
+        protocol_version = "HTTP/1.0"                       # one response, then the socket closes; a stream raises its own copy after the request is parsed
 
         record = None                                       # #332: this request's monitor record, if kept
         watch_done = None                                   # #430 #431: stops this request's disconnect watcher
@@ -9168,8 +9299,19 @@ def make_handler(svc: Service):
 
         def handle_one_request(self):
             self.answer_started = False
-            super().handle_one_request()
-            self._drain_body()
+            self._chunked_out = None
+            try:
+                super().handle_one_request()
+            finally:
+                # the ending chunk before the unread body is dropped, so a client finishes the stream
+                # without waiting for this connection to close
+                writer = self._chunked_out
+                if writer is not None:
+                    try:
+                        writer.finish()
+                    except OSError:
+                        pass
+                self._drain_body()
 
         def send_response(self, code, message=None):
             self.answer_started = True                 # a malformed-request answer can only replace one not yet begun
@@ -10280,12 +10422,20 @@ def make_handler(svc: Service):
 
         def _sse(self):
             self._note(http_status=200)
+            # No Content-Length, and the class speaks HTTP/1.0, so the body used to end only when this
+            # connection closed. A client that holds that body until the end then sits on the whole turn.
+            # Chunked HTTP/1.1 hands each event over as it is written. Parsed already, so this does not
+            # turn the socket into a keep-alive: end_headers still sends Connection: close.
+            self.protocol_version = "HTTP/1.1"
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("X-Accel-Buffering", "no")   # nginx and similar proxies pass each event at once
+            self.send_header("Transfer-Encoding", "chunked")
             self._cors()
             self.end_headers()
+            self._chunked_out = ChunkedWfile(self.wfile)
+            self.wfile = self._chunked_out
             # (#4271) a stuck write ends as OSError: disconnected.  The connection's own PEER_STALL_S deadline stays the
             # bound when it is the shorter one: one stall rule for every socket operation.
             limits = [x for x in (STREAM_WRITE_TIMEOUT_S, self.timeout) if x]     # self.timeout: PEER_STALL_S when the class was made
@@ -11003,14 +11153,21 @@ def make_handler(svc: Service):
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(events))
             self._sse()
+            last_ping = time.monotonic()
             try:
                 for item in events:
                     if item is None:
-                        self.wfile.write(b": keep-alive\n\n")
+                        # the same 15 s event the Responses route already sends: a comment does not count
+                        if time.monotonic() - last_ping >= SSE_PING_S:
+                            self.wfile.write(b"event: ping\ndata: " + json.dumps({"type": "ping"}).encode() + b"\n\n")
+                            last_ping = time.monotonic()
+                        else:
+                            self.wfile.write(b": keep-alive\n\n")
                     else:
                         name, e = item
                         self.wfile.write(f"event: {name}\n".encode() + b"data: " +
                                          json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                        last_ping = time.monotonic()
                     self.wfile.flush()
             except OSError as e:
                 self._note(outcome="disconnected")

@@ -7968,8 +7968,9 @@ class StopStrings(unittest.TestCase):
 
 
 class ConnectionClose(unittest.TestCase):
-    """The server is HTTP/1.0 and closes the connection after every response.  Without saying so, .NET's pooled
-    HttpClient put its next request on the closing socket and got "response ended prematurely" (2026-10-03)."""
+    """Every response closes the connection.  A stream is HTTP/1.1 with a chunked body; everything else is HTTP/1.0.
+    Without Connection: close, .NET's pooled HttpClient put its next request on the closing socket and got
+    "response ended prematurely" (2026-10-03)."""
 
     @classmethod
     def setUpClass(cls):
