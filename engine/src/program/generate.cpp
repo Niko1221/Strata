@@ -30992,6 +30992,37 @@ int main(int argc, char** argv) {
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes());
             }
+            // BUG_0714 discriminator (read-only, stderr only): a clean resume==0 with a session and
+            // checkpoints installed is indistinguishable from the no-restore control in the DONE line,
+            // so a restore that produced no usable prefix is silent.  Dump the exact prefix divergence
+            // to make "restored but unusable" loud and attributable (saved checkpoint id lengths + first
+            // mismatch vs the follow-up prompt).  Placed HERE, not at the final `if (resume == 0)` below:
+            // when resume==0 the off_path erase (the checks.remove_if a few lines on) and the live_ok=false
+            // that follows it both wipe the very state this dump must read, while `resume` itself is not
+            // reassigned until well past that point, so the value seen here is already final.
+            if ((live_ok || !checks.empty()) && o.prompt_cache > 0 && want_cvec == cvec_cached
+#ifdef STRATA_WITH_LOOP
+                && want_loop_key == loop_key_cached
+#endif
+                && resume == 0) {
+                // first index at which `pre` stops being a prefix of the follow-up prompt (== pre.size():
+                // it IS a full prefix and would have been reused), mirroring starts_with's token compare
+                auto first_mismatch = [&](const std::vector<int32_t>& pre) -> int64_t {
+                    const int64_t lim = std::min<int64_t>((int64_t) pre.size(), (int64_t) ids.size());
+                    for (int64_t i = 0; i < lim; ++i)
+                        if ((int32_t) ids[(size_t) i] != pre[(size_t) i]) return i;
+                    return (int64_t) pre.size();
+                };
+                std::fprintf(stderr, "strata serve: REUSEFAIL restored but unusable: live=%zu checks=%zu "
+                                     "n=%lld want_cvec=%d cvec_cached=%d\n", live.size(), checks.size(),
+                                     (long long) n, (int) want_cvec, (int) cvec_cached);
+                if (live_ok)
+                    std::fprintf(stderr, "strata serve: REUSEFAIL live ids.size=%zu first_mismatch=%lld\n",
+                                 live.size(), (long long) first_mismatch(live));
+                for (const ConvCheckpoint& c : checks)
+                    std::fprintf(stderr, "strata serve: REUSEFAIL ckpt ids.size=%zu first_mismatch=%lld\n",
+                                 c.ids.size(), (long long) first_mismatch(c.ids));
+            }
 #ifdef STRATA_WITH_LOOP
             if (want_cvec != cvec_cached || want_loop_key != loop_key_cached) {
 #else
