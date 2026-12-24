@@ -1086,6 +1086,24 @@ bool gemm_dequant_side() {
 #endif
 }
 
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+bool Gemm::pause_w16(bool pause) {
+    if (pause) {
+        while (!w16_.empty()) {
+            auto& w = w16_.back();
+            if (w.d && cudaFree(w.d) != cudaSuccess) return false;
+            w16_.pop_back();
+        }
+        std::fprintf(stderr, "strata prefill: VRAM reserve paused W16, released %lld MiB\n",
+                     (long long) (w16_used_ >> 20));
+        w16_used_ = 0;
+    }
+    w16_budget_ = pause ? 0 : -1;  // on release native() re-reads the configured policy
+    w16_logged_ = false;
+    return true;
+}
+#endif
+
 Gemm::~Gemm() {
     for (W16Entry& e : w16_) if (e.d) (void) cudaFree(e.d);
     for (WCatEntry& e : wcat_) if (e.d) (void) cudaFree(e.d);

@@ -88,6 +88,9 @@ public:
     /// run again - with a smaller chunk when the first one did not fit.  The stage range (`set_stage`) and the
     /// callbacks stay.  The device `init` ran on must be current.
     void reset();
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+    bool pause_w16(bool pause);
+#endif
     /// Redirect the prompt compute stream (and optional dequant side stream) between idle runs (#8962).
     void set_compute_stream(void* stream, void* side_stream = nullptr);
 
@@ -510,6 +513,9 @@ private:
     void release();                          // the destructor's cleanup (also `reset`'s)
     struct Impl;
     std::unique_ptr<Impl> impl_;
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+    bool w16_paused_ = false;
+#endif
     PrefillStats stats_;
 };
 

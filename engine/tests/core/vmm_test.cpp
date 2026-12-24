@@ -3,6 +3,9 @@
 #include "strata/core/vmm.hpp"
 
 #include <cuda_runtime.h>
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+#include <sys/resource.h>
+#endif
 
 #include <chrono>
 #include <cstdio>
@@ -16,19 +19,48 @@ static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
 
 int main() {
-    if (cudaFree(nullptr) != cudaSuccess || !strata::core::vmm_available()) {
-        std::printf("vmm_test: no CUDA device with virtual memory - skipped\n");
+    if (cudaFree(nullptr) != cudaSuccess) {
+        std::printf("vmm_test: no GPU - skipped\n");
         return 0;
     }
+    if (!strata::core::vmm_available()) {
+        CHECK(strata::core::vmm_granularity() == 0);
+        std::puts("vmm_test: no GPU virtual memory here - skipped");
+        return fails ? 1 : 0;
+    }
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+    if (!strata::core::vmm_shared_arena_available()) {
+        std::puts("vmm_test: Linux HIP elastic VRAM probe did not pass - skipped");
+        return 0;
+    }
+#endif
     const uint64_t G = strata::core::vmm_granularity();
     CHECK(G >= 4096);
+#if defined(STRATA_USE_HIP)
+    // HIP's minimum may be smaller than the physical granularity the Linux elastic-VRAM probe requires.
+    CHECK(G >= (2u << 20));
+#if defined(__linux__)
+    {   // ROCm keeps an open file per chunk: the check raised the soft limit to cover every chunk of the card, and a
+        // range of more chunks than the usual soft limit of 1,024 maps whole (it failed at chunk 1,017 before)
+        size_t f = 0, t = 0;
+        rlimit rl{};
+        CHECK(cudaMemGetInfo(&f, &t) == cudaSuccess && getrlimit(RLIMIT_NOFILE, &rl) == 0 &&
+              (rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur >= t / G));
+        if (f > (4ull << 30)) {
+            VmmRange big;
+            CHECK(big.reserve(1100 * G) && big.map_range(0, big.chunks(), [] { return (VmmChunk) 0; }) &&
+                  big.mapped_count() == 1100);
+        }
+    }
+#endif
+#endif
     VmmRange a, b;
     CHECK(a.reserve(8 * G + 1));   // rounds up
     CHECK(a.chunks() == 9);
     CHECK(b.reserve(4 * G));
-    CHECK(a.mapped_count() == 0);
+    CHECK(a.mapped_count() == 0 && a.mapped_bytes() == 0);
     CHECK(a.map_range(0, 6, [] { return (VmmChunk) 0; }));
-    CHECK(a.mapped_count() == 6 && a.mapped(5) && !a.mapped(6));
+    CHECK(a.mapped_count() == 6 && a.mapped_bytes() == 6 * G && a.mapped(5) && !a.mapped(6));
     std::vector<uint8_t> h(6 * G), back(6 * G);
     for (size_t i = 0; i < h.size(); ++i) h[i] = (uint8_t) (i * 2654435761u >> 13);
     CHECK(cudaMemcpy(a.base(), h.data(), h.size(), cudaMemcpyHostToDevice) == cudaSuccess);
@@ -40,6 +72,7 @@ int main() {
     CHECK(c4 != 0 && c5 != 0 && !a.mapped(4) && a.unmap(4) == 0);
     std::vector<VmmChunk> give = {c4, c5};   // map_range takes them from the back: chunk 0 <- c5, chunk 1 <- c4
     CHECK(b.map_range(0, 2, [&] { VmmChunk x = give.back(); give.pop_back(); return x; }));
+    CHECK(a.mapped_bytes() == 4 * G && b.mapped_bytes() == 2 * G);
     CHECK(cudaMemcpy(back.data(), b.base(), G, cudaMemcpyDeviceToHost) == cudaSuccess);
     bool same = true;
     for (uint64_t i = 0; i < G; ++i) same = same && back[i] == h[5 * G + i];

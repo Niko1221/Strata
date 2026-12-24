@@ -2189,9 +2189,21 @@ void Prefill::set_compute_stream(void* stream, void* side_stream) {
 #endif
 }
 
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+bool Prefill::pause_w16(bool pause) {
+    if (pause == w16_paused_) return true;
+    if (!impl_->gemm.pause_w16(pause)) return false;
+    w16_paused_ = pause;
+    return true;
+}
+#endif
+
 void Prefill::reset() {
     release();
     impl_.reset(new Impl);
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+    if (w16_paused_) (void) impl_->gemm.pause_w16(true);
+#endif
     stats_ = PrefillStats{};
 }
 
