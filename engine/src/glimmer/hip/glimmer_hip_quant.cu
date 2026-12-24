@@ -3587,12 +3587,13 @@ k_glimmer_gemv_triple_homo_q8_1(const uint8_t* __restrict__ W_q,
 
 // Standard large/medium-N direct Q8_1 GEMV (SWIGLU_UP=false) and specialized mixed-QT SwiGLU up pass
 // (SWIGLU_UP=true: reads gate g from Y, writes SiLU(g) * up back to Y). Zero megakernel, 0 spills!
-template <NcQuantType QT, int NC, int R, int WPB = 4, bool SWIGLU_UP = false>
+template <NcQuantType QT, int NC, int R, int WPB = 4, bool SWIGLU_UP = false, bool FullTile = false>
 __global__ void __launch_bounds__(WPB * 32, 2)
 k_glimmer_gemv_q8_1(const uint8_t* __restrict__ W,
                     const Q81Block* X,
                     float* Y,
-                    int T, int N, int K) {
+                    int tokens, int N, int K) {
+    const int T = FullTile ? NC : tokens;
     __shared__ IqSmemLayout<QT> s_iq;
     iq_stage_smem<QT>(s_iq, static_cast<int>(threadIdx.x), WPB * 32);
     pdl::wait();
@@ -3885,6 +3886,19 @@ void launch_wide_dp4a(const uint8_t* w, const Q81Block* x, float* y,
     } else {
         constexpr int rows = WIDTH == 5 ? 2 : 1;
         constexpr int block_rows = 4 * rows;
+        // The five-column bucket covers exactly four or five tokens. Make
+        // the live count constant inside the dot loop, including a tail
+        // after a 16-token tile. Never read a fifth activation for T=4.
+        if constexpr (WIDTH == 5) {
+            const dim3 grid((n + block_rows - 1) / block_rows);
+            if (t == 4)
+                pdl::launch(k_glimmer_gemv_q8_1<QT, 4, rows, 4, false, true>,
+                            grid, dim3(128), 0, stream, w, x, y, 4, n, k);
+            else
+                pdl::launch(k_glimmer_gemv_q8_1<QT, 5, rows, 4, false, true>,
+                            grid, dim3(128), 0, stream, w, x, y, 5, n, k);
+            return;
+        }
         pdl::launch(k_glimmer_gemv_q8_1<QT, WIDTH, rows, 4, false>,
                     dim3((n + block_rows - 1) / block_rows), dim3(128), 0, stream, w, x, y, t, n, k);
     }

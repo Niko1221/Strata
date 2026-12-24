@@ -1,4 +1,4 @@
-// Link with the Glimmer HIP quant object. This also runs unchanged against main.
+// Link with the Glimmer HIP quant object.
 // Compare to a CPU dot product, since a single-token GPU reference can share
 // the same wave reduction error as the multi-token kernel.
 #include "hip/glimmer_hip_quant.cuh"
@@ -17,21 +17,24 @@ using namespace strata::glimmer;
 int main() {
     constexpr int k = 1024, rows = 1032;
     std::mt19937 rng(391);
-    std::vector<float> input(k), result(rows);
-    for (auto& v : input) v = (int(rng() % 65536) - 32768) / 65536.f;
+    constexpr int max_tokens = 21;
+    std::vector<float> input(k * max_tokens), result(rows * max_tokens);
+    std::mt19937 extra(392);
+    for (size_t i = 0; i < input.size(); ++i)
+        input[i] = (int((i < k ? rng : extra)() % 65536) - 32768) / 65536.f;
 
     float *x = nullptr, *y = nullptr;
     uint8_t *weights = nullptr, *q = nullptr;
     __half* dequant = nullptr;
-    std::vector<uint8_t> packed(k / 32 * 36);
-    CHECK(hipMalloc(&x, k * sizeof(float)) == hipSuccess);
-    CHECK(hipMalloc(&y, rows * sizeof(float)) == hipSuccess);
+    std::vector<uint8_t> packed(max_tokens * k / 32 * 36);
+    CHECK(hipMalloc(&x, input.size() * sizeof(float)) == hipSuccess);
+    CHECK(hipMalloc(&y, result.size() * sizeof(float)) == hipSuccess);
     CHECK(hipMalloc(&q, packed.size()) == hipSuccess);
     CHECK(hipMalloc(&weights, rows * (k / 256) * 144) == hipSuccess);
     CHECK(hipMalloc(&dequant, rows * k * sizeof(__half)) == hipSuccess);
 
-    CHECK(hipMemcpy(x, input.data(), k * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
-    glimmer_quantize_q8_1(x, q, k, 1, nullptr);
+    CHECK(hipMemcpy(x, input.data(), input.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+    glimmer_quantize_q8_1(x, q, k, max_tokens, nullptr);
     CHECK(hipMemcpy(packed.data(), q, packed.size(), hipMemcpyDeviceToHost) == hipSuccess);
     std::vector<double> activation(k);
     for (int i = 0; i < k; ++i) {
@@ -74,6 +77,22 @@ int main() {
             const double rel = std::sqrt(diff / norm);
             std::printf("type=%d n=%d relative L2=%.8g\n", type, n, rel);
             ok = ok && std::isfinite(rel) && rel < 1e-5;
+        }
+
+        // An odd row count tests the last block. Compare both exact widths
+        // and their tails to the original three-column dispatch.
+        constexpr int n = rows - 3;
+        for (int tokens : {4, 5, 20, 21}) {
+            const size_t bytes = size_t(n) * tokens * sizeof(float);
+            std::vector<float> reference(size_t(n) * tokens);
+            CHECK(glimmer_gemv_q8_1(type, weights, q, y, k, n, tokens, nullptr, false));
+            CHECK(hipMemcpy(reference.data(), y, bytes, hipMemcpyDeviceToHost) == hipSuccess);
+            CHECK(hipMemset(y, 0xff, result.size() * sizeof(float)) == hipSuccess);
+            CHECK(glimmer_gemv_q8_1(type, weights, q, y, k, n, tokens, nullptr, true));
+            CHECK(hipMemcpy(result.data(), y, bytes + sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+            CHECK(std::memcmp(reference.data(), result.data(), bytes) == 0);
+            CHECK(std::isnan(result[n * tokens]));
+            std::printf("type=%d n=%d tokens=%d wide parity passed\n", type, n, tokens);
         }
     }
     CHECK(hipFree(dequant) == hipSuccess);
