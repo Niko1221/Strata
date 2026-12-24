@@ -40,6 +40,7 @@ __host__ __device__ __forceinline__ int r4_code_for_iq(int code) {
         case DC_IQ2_XXS: return DC_R4_IQ2_32;
         case DC_IQ2_XS:  return DC_R4_IQ2_16;
         case DC_IQ2_S:   return DC_R4_IQ2_16;
+        case DC_IQ1_S:   return DC_R4_IQ1_16;
         case DC_IQ1_M:   return DC_R4_IQ1_16;
         default:         return 0;
     }
@@ -170,6 +171,28 @@ __global__ void __launch_bounds__(256) k_repack_iq_to_r4_hip(
             const uint8_t mag = static_cast<uint8_t>((gval >> (8 * k)) & 0xFFu);
             q[k] = static_cast<uint8_t>(r4_encode_iq2(mag, (sgn & (1u << k)) != 0u));
         }
+    } else if constexpr (SRC_CODE == DC_IQ1_S) {
+        const uint8_t* sb = src + b_idx * 50;
+        if (lane == 0) {
+            out.d_super = iq_fp16(iq_rd16(sb)) * 0.125f;
+            out.reserved = 0u;
+        }
+        const uint16_t h = iq_rd16(sb + 34 + ib * 2);
+        if (l == 0) {
+            const uint8_t sc0 = static_cast<uint8_t>((h >> 12) & 7u);
+            out.sc[ib] = static_cast<uint8_t>(sc0 | (sc0 << 4));
+        }
+        const uint32_t idx = static_cast<uint32_t>(sb[2 + ib * 4 + l]) |
+                             ((static_cast<uint32_t>(h >> (3 * l)) & 7u) << 8);
+        const bool neg_delta = (h & 0x8000u) != 0u;
+        const uint32_t g = iqtab::iq1s_grid_gpu[idx];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int8_t v0 = static_cast<int8_t>(static_cast<int>((g >> (8 * k)) & 0xFu) - 1);
+            const int8_t v1 = static_cast<int8_t>(static_cast<int>((g >> (8 * k + 4)) & 0xFu) - 1);
+            q[k]     = static_cast<uint8_t>(r4_encode_iq1(v0, neg_delta));
+            q[k + 4] = static_cast<uint8_t>(r4_encode_iq1(v1, neg_delta));
+        }
     } else if constexpr (SRC_CODE == DC_IQ1_M) {
         const uint8_t* sb = src + b_idx * 56;
         const uint16_t s0 = iq_rd16(sb + 48), s1 = iq_rd16(sb + 50), s2 = iq_rd16(sb + 52), s3 = iq_rd16(sb + 54);
@@ -221,6 +244,7 @@ inline int launch_repack_iq_to_r4(int src_code, const uint8_t* src, uint8_t* dst
         case DC_IQ2_XXS: k_repack_iq_to_r4_hip<DC_IQ2_XXS><<<grid, 256, 0, st>>>(src, out, total_blocks); break;
         case DC_IQ2_XS:  k_repack_iq_to_r4_hip<DC_IQ2_XS><<<grid, 256, 0, st>>>(src, out, total_blocks); break;
         case DC_IQ2_S:   k_repack_iq_to_r4_hip<DC_IQ2_S><<<grid, 256, 0, st>>>(src, out, total_blocks); break;
+        case DC_IQ1_S:   k_repack_iq_to_r4_hip<DC_IQ1_S><<<grid, 256, 0, st>>>(src, out, total_blocks); break;
         case DC_IQ1_M:   k_repack_iq_to_r4_hip<DC_IQ1_M><<<grid, 256, 0, st>>>(src, out, total_blocks); break;
         default: return 0;
     }

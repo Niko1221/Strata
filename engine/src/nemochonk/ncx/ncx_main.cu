@@ -2236,6 +2236,7 @@ void Engine::setup_experts() {
             if (r4_headroom > 0) {
                 auto prio = [](int c) -> int {
                     switch (c) {
+                        case ncx::C_IQ1_S:   return 650;
                         case ncx::C_IQ1_M:   return 600;
                         case ncx::C_IQ2_XXS: return 500;
                         case ncx::C_IQ2_XS:  return 450;

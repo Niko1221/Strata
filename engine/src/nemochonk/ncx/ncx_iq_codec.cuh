@@ -24,6 +24,7 @@ namespace ncx {
 
 // Non-overlapping codec IDs for GGUF GSQ-RCO quant types (fit in uint8_t c1/c2 of Expert & ExpDesc)
 enum : int {
+    DC_IQ1_S        = 31,  // 256 elems,  50 B (GGUF 19)
     DC_IQ1_M        = 32,  // 256 elems,  56 B (GGUF 29)
     DC_IQ2_XXS      = 33,  // 256 elems,  66 B (GGUF 16)
     DC_IQ2_XS       = 34,  // 256 elems,  74 B (GGUF 17)
@@ -52,11 +53,12 @@ NCX_HD_INLINE bool is_r4_iq_code(int code) {
 }
 
 NCX_HD_INLINE bool is_gguf_iq_code(int code) {
-    return code >= DC_IQ1_M && code <= DC_R4_IQ1_16;
+    return code >= DC_IQ1_S && code <= DC_R4_IQ1_16;
 }
 
 NCX_HD_INLINE int iq_sb_bytes(int code) {
     switch (code) {
+        case DC_IQ1_S:   return 50;
         case DC_IQ1_M:   return 56;
         case DC_IQ2_XXS: return 66;
         case DC_IQ2_XS:  return 74;
@@ -133,6 +135,18 @@ __device__ __forceinline__ float iq_sb_dec_dev(int code, const uint8_t* sb, int 
     const int l  = (t >> 3) & 3; // 0..3 (8-weight sub-group)
     const int j  = t & 7;        // 0..7
     switch (code) {
+        case DC_IQ1_S: {
+            const float d = iq_fp16(iq_rd16(sb));
+            const uint16_t h = iq_rd16(sb + 34 + ib * 2);
+            const float dl = d * static_cast<float>(2 * ((h >> 12) & 7u) + 1);
+            const uint32_t idx = static_cast<uint32_t>(sb[2 + ib * 4 + l]) |
+                                 ((static_cast<uint32_t>(h >> (3 * l)) & 7u) << 8);
+            const float delta = (h & 0x8000u) ? -0.125f : 0.125f;
+            const uint2 gv = iq_load_iq1s_u2(idx);
+            const uint32_t w = (j < 4) ? gv.x : gv.y;
+            const int8_t val = static_cast<int8_t>((w >> (8 * (j & 3))) & 0xFFu);
+            return dl * (static_cast<float>(val) + delta);
+        }
         case DC_IQ1_M: {
             const uint8_t* qs = sb;
             const uint8_t* qh = sb + 32;
@@ -714,6 +728,25 @@ inline void iq_k4_sc_min_h(int j, const uint8_t* sc12, uint8_t& sc, uint8_t& mn)
 inline float iq_dot_sb_host(int code, const uint8_t* sb, const float* x) noexcept {
     float acc = 0.0f;
     switch (code) {
+        case DC_IQ1_S: {
+            const float d = iq_fp16_h(iq_rd16_h(sb));
+            const uint8_t* qs = sb + 2;
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint16_t h = iq_rd16_h(sb + 34 + ib * 2);
+                const float dl = d * static_cast<float>(2 * ((h >> 12) & 7u) + 1);
+                const float delta = (h & 0x8000u) ? -0.125f : 0.125f;
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t idx = static_cast<uint32_t>(qs[ib * 4 + l]) |
+                                         ((static_cast<uint32_t>(h >> (3 * l)) & 7u) << 8);
+                    const uint64_t gv = iqtab::iq1s_grid[idx];
+                    const auto* b = reinterpret_cast<const int8_t*>(&gv);
+                    float s = 0.0f;
+                    for (int j = 0; j < 8; ++j) s += (static_cast<float>(b[j]) + delta) * x[ib * 32 + l * 8 + j];
+                    acc += dl * s;
+                }
+            }
+            break;
+        }
         case DC_IQ1_M: {
             const uint8_t* qs = sb;
             const uint8_t* qh = sb + 32;
