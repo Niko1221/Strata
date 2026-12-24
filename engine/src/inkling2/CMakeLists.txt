@@ -118,6 +118,10 @@ add_library(strata_inkling_core STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx512_gate.cpp
   ${_ink_engine_root}/src/platform/vram_guard.cpp
 )
+option(STRATA_INK_EXPERIMENTAL_FV51 "Build experimental FV51 inspection and projection primitives" OFF)
+if(STRATA_INK_EXPERIMENTAL_FV51)
+  target_sources(strata_inkling_core PRIVATE ink_fv51_directory.cpp ink_fv51_host.cpp)
+endif()
 target_include_directories(strata_inkling_core PUBLIC
   ${_ink_engine_root}/include
   ${CMAKE_CURRENT_SOURCE_DIR}
@@ -180,6 +184,9 @@ add_executable(strata-inkling
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_main.cpp
 )
 target_link_libraries(strata-inkling PRIVATE strata_inkling_core)
+if(STRATA_INK_EXPERIMENTAL_FV51)
+  target_compile_definitions(strata-inkling PRIVATE STRATA_INK_EXPERIMENTAL_FV51=1)
+endif()
 if(COMMAND strata_utf8_manifest)
   strata_utf8_manifest(strata-inkling)
 endif()
