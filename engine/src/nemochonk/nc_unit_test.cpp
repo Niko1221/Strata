@@ -3050,6 +3050,17 @@ static bool test_serve_hold_bounds() {
     return ok;
 }
 
+static bool test_random_default_seed() {
+    std::vector<uint64_t> seeds(64);
+    for (uint64_t& s : seeds) s = nc_random_seed();
+    std::sort(seeds.begin(), seeds.end());
+    const size_t uniq = (size_t)(std::unique(seeds.begin(), seeds.end()) - seeds.begin());
+    bool ok = (uniq == seeds.size());
+    std::printf("[%s] Random default seed per serve/HTTP request (64 consecutive draws): unique=%zu/%zu\n",
+                ok ? "PASS/CHECK" : "FAIL", uniq, seeds.size());
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3097,6 +3108,7 @@ int main() {
     ok &= test_decode_serve_path();
     ok &= test_peer_direct_signal_mxfp4();
     ok &= test_serve_hold_bounds();
+    ok &= test_random_default_seed();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

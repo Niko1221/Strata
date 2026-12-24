@@ -575,7 +575,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         float temp = 0.f, top_p = 1.f, min_p = 0.005f;
         int top_k = 0;
         int hold_n = -1, hold_id = -1;
-        uint64_t seed = 42;
+        uint64_t seed = 0;
+        bool has_seed = false;
         bool prefill_only = false;
         std::vector<std::string> image_paths;
         std::string tok, csv, predcsv;
@@ -608,7 +609,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             else if (k == "top_p") top_p = (float)std::atof(v.c_str());
             else if (k == "min_p") min_p = (float)std::atof(v.c_str());
             else if (k == "top_k") top_k = std::atoi(v.c_str());
-            else if (k == "seed") seed = (uint64_t)std::strtoull(v.c_str(), nullptr, 10);
+            else if (k == "seed" && !v.empty()) {
+                char* endp = nullptr;
+                const unsigned long long uv = std::strtoull(v.c_str(), &endp, 10);
+                if (endp != v.c_str() && *endp == '\0') { seed = (uint64_t)uv; has_seed = true; }
+            }
             else if (k == "prefill") prefill_only = std::atoi(v.c_str()) != 0;
             else if (k == "image") image_paths.push_back(ncx_pct_decode(v));
             else if (k == "predict") predcsv = v;  // nc-fastmtp: predicted output (token ids): a draft source of the verify loop
@@ -634,7 +639,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (bad) { std::printf("ERR bad_token\n"); std::fflush(stdout); continue; }
         }
         if ((int)ids.size() >= e.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
-        std::mt19937_64 rng(seed);
+        std::mt19937_64 rng(has_seed ? seed : strata::nemochonk::nc_random_seed());
         const uint64_t h0 = e.tier.hits, m0 = e.tier.misses;
 
         // ---- choose the checkpoint to resume from (Issue #10386: supports image prefix reuse + PR #10417 conv-cache) ----

@@ -3658,8 +3658,11 @@ static void run_spec(Engine& eng, const std::string& name, const std::vector<int
 // The conversation cache keeps the state of the last request: a prompt that continues it
 // (same token prefix) only reads the new tokens.
 // ---------------------------------------------------------------------------------------------
+#include <atomic>
+#include <chrono>
 #include <deque>
 #include <mutex>
+#include <random>
 #include <thread>
 #include <condition_variable>
 #include "strata/core/serve_stop_bound.hpp"
@@ -3668,8 +3671,30 @@ namespace {
 struct SamplerCfg {
     double temperature = 0.0, top_p = 1.0, min_p = 0.005;
     int top_k = 0;
-    uint64_t seed = 42;
+    uint64_t seed = 0;
+    bool has_seed = false;
 };
+
+static uint64_t nc_metal_random_seed() {
+    static std::atomic<uint64_t> counter{0};
+    uint64_t x = 0;
+    try {
+        std::random_device rd;
+        x = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    } catch (...) {
+        x = 0x9e3779b97f4a7c15ULL;
+    }
+    const uint64_t t = static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed) + 1;
+    x ^= t ^ (seq * 0x9e3779b97f4a7c15ULL);
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
 
 struct Rng {
     uint64_t s;
@@ -3871,7 +3896,11 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
             else if (k == "top_p") sc.top_p = atof(v.c_str());
             else if (k == "min_p") sc.min_p = atof(v.c_str());
             else if (k == "top_k") sc.top_k = atoi(v.c_str());
-            else if (k == "seed") sc.seed = strtoull(v.c_str(), nullptr, 10);
+            else if (k == "seed" && !v.empty()) {
+                char* endp = nullptr;
+                const unsigned long long uv = strtoull(v.c_str(), &endp, 10);
+                if (endp != v.c_str() && *endp == '\0') { sc.seed = uint64_t(uv); sc.has_seed = true; }
+            }
             else if (k == "prefill") prefill_only = atoi(v.c_str()) != 0;
             else if (k == "hold") parse_hold(v, hold_n, hold_id);
         }
@@ -4094,7 +4123,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
             mtp_drafted = drafted;
         } else {
             const double td0 = now_s();
-            Rng rng(sc.seed);
+            Rng rng(sc.has_seed ? sc.seed : nc_metal_random_seed());
             int tokn = sample_token((const float*)[eng.LOGITS contents], sc, rng);
             for (;;) {
                 printf("T %d\n", tokn);
