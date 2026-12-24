@@ -15,10 +15,14 @@ namespace strata::ngram {
 constexpr uint32_t HY4_ENGRAM_MODULES = 4;
 constexpr uint32_t HY4_ENGRAM_HEADS_PER_MOD = 16;  // 8 bigram + 8 trigram
 constexpr uint32_t HY4_ENGRAM_ROW_DIM = 96;
-constexpr uint32_t HY4_ENGRAM_ROW_BYTES = 100;     // 4 B float32 scale + 96 B F8_E4M3
+constexpr uint32_t HY4_ENGRAM_ROW_BYTES = 100;     // legacy .strata: 4 B float32 scale + 96 B int8
+constexpr uint32_t HY4_ENGRAM_ROW_BYTES_FP8 = 96;  // GGUF Shard 2 F8_E4M3(43): 96 B raw FP8
 constexpr uint32_t HY4_ENGRAM_ROWS_PER_PAGE = 40;  // floor(4096 / 100) = 40 whole rows/page
 constexpr uint32_t HY4_ENGRAM_PAGE_BYTES = 4096;
 constexpr float    HY4_ENGRAM_EPS = 1.1920929e-7f; // FLT_EPSILON exact parity with tencent/Hy4-flash
+constexpr uint64_t HY41_SHARD2_EXACT_BYTES = 63360616128ULL;
+constexpr const char* HY41_SHARD2_SHA256 = "653156720fd560fea0f2c9b9cd5d25bef4b6946008d8624709e88bd3ad693ae3";
+constexpr const char* HY40_SHARD2_SHA256 = "ecd6a0ecd7f258b1ee9211bf566261ae33efc1743ad40f58cb5004cf7b051839";
 
 struct Hy4EngramStats {
     uint64_t total_lookups = 0;
@@ -49,6 +53,7 @@ public:
 
     void close();
     bool is_open() const noexcept { return fp_ != nullptr; }
+    bool is_gguf_fp8() const noexcept { return gguf_fp8_; }
 
     // Fetch n global row IDs into out_f32 [n * 96] (dequantized from F8_E4M3 * f32_scale).
     // Deduplicates 4 KiB NVMe page reads across all 4 modules in a single batch!
@@ -65,6 +70,10 @@ private:
     void decode_raw_row(const uint8_t raw[HY4_ENGRAM_ROW_BYTES], float* dst96) const noexcept;
 
     std::FILE* fp_ = nullptr;
+    bool gguf_fp8_ = false;
+    uint32_t row_bytes_ = HY4_ENGRAM_ROW_BYTES;
+    uint64_t gguf_data_start_ = 0;
+    uint64_t total_rows_ = 0;
     uint64_t sec4_offset_ = 0;
     uint8_t shard_sha256_[32]{};
 
