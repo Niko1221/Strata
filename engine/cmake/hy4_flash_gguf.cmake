@@ -42,6 +42,9 @@ add_library(strata_hy4_flash STATIC src/hy4flash_gguf/cpu_experts.cpp src/hy4fla
                                   src/hy4flash_gguf/dfly.cu src/hy4flash_gguf/dfly_loop.cpp src/hy4flash_gguf/dfly_policy.cpp)
 target_include_directories(strata_hy4_flash PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                            PRIVATE ${_strata_gpu_include_directories})
+if(MSVC)
+  target_compile_options(strata_hy4_flash PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>)
+endif()
 target_link_libraries(strata_hy4_flash PUBLIC strata_engine PRIVATE strata_hy4_flash_cpu strata_hy4_flash_own strata_warnings
                       ${_strata_gpu_runtime_target})
 target_link_libraries(strata PRIVATE strata_hy4_flash)

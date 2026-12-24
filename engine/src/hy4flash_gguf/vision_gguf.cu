@@ -198,7 +198,7 @@ struct Encoder {
                 linear(p + "attn_out", input.ptr, x.ptr, n, hidden, hidden, Activation::linear, true);
                 normalize<<<n, threads>>>(x.ptr, w.vec(p + "ln2.weight"), w.vec(p + "ln2.bias"), input.ptr,
                                           w.epsilon, gw);
-                linear(p + "ffn_up", input.ptr, work.ptr, n, hidden, ffn, Activation::gelu_tanh);
+                linear(p + "ffn_up", input.ptr, work.ptr, n, hidden, ffn, Activation::gelu_erf);
                 as_half<<<blocks(n * ffn), threads>>>(work.ptr, input.ptr, n * ffn);
                 linear(p + "ffn_down", input.ptr, x.ptr, n, ffn, hidden, Activation::linear, true);
             }

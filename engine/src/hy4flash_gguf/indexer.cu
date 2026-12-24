@@ -549,7 +549,7 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     const bool reference = false;
     {
         own::quantize_act(ik, ikq8, kd, n_tok, stream);
-        const MatIn ik_in = mat_staged(mc, w.value_type == 30 || w.gate_type == 30 ? ik : nullptr, ikq8, kd,
+        const MatIn ik_in = mat_staged(mc, (w.value_type == 30 || w.gate_type == 30 || w.value_type == 0 || w.gate_type == 0) ? ik : nullptr, ikq8, kd,
                                        n_tok, stream, kSiteQA);
         mat_apply(ik_in, w.value_type, w.value, iv, kd, kd, n_tok, stream, kSiteQA);
         mat_apply(ik_in, w.gate_type, w.gate, ig, kd, kd, n_tok, stream, kSiteQA);

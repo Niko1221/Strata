@@ -32,7 +32,7 @@
 namespace strata::hy4_flash::cpu::own_rows {
 
 /// GGUF type ids of the weight formats the Hy4 experts use.
-inline constexpr int kTypeQ8_0 = 8, kTypeQ4_K = 12, kTypeQ6_K = 14;
+inline constexpr int kTypeQ8_0 = 8, kTypeQ4_K = 12, kTypeQ6_K = 14, kTypeIQ4_NL = 20, kTypeIQ3_S = 21, kTypeIQ2_S = 22;
 /// Tokens (activation rows) one kernel call shares a weight row between; more are handled in chunks of this many.
 inline constexpr int kMaxTokens = 8;
 
@@ -52,12 +52,17 @@ using DotRowsFn = void (*)(const std::uint8_t* w, std::size_t row_bytes, std::in
 /// Rule E: k floats (a multiple of 32) -> k/32 ActBlocks at `out`.
 using QuantFn = void (*)(const float* x, std::int64_t k, void* out);
 
+DotRowsFn iq2_s_rows_fn();
+DotRowsFn iq3_s_rows_fn();
+
 struct Kernels {
     Tier tier;
     const char* name;
     QuantFn quant;
     DotRowsFn q4k, q6k, q8_0;
-    DotRowsFn for_type(int type) const { return type == kTypeQ4_K ? q4k : type == kTypeQ6_K ? q6k : q8_0; }
+    DotRowsFn for_type(int type) const {
+        return type == kTypeQ4_K ? q4k : type == kTypeQ6_K ? q6k : type == kTypeIQ2_S ? iq2_s_rows_fn() : type == kTypeIQ3_S ? iq3_s_rows_fn() : q8_0;
+    }
 };
 
 /// Whether this CPU (and OS) can run the tier and this build contains it.

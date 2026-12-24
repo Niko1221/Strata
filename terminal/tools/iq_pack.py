@@ -287,6 +287,8 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     for name, (g, t, mm, p) in model.where.items():
         if is_expert(t.name) or t.name in NOT_IN_PACK:
             continue
+        if len(t.shape) > 3 and all(int(d) == 1 for d in t.shape[3:]):
+            t.shape = t.shape[:3]
         if len(t.shape) > 3:
             print("tensor %s has %d dimensions; the index holds three" % (t.name, len(t.shape)))
             return 1
@@ -486,7 +488,7 @@ def expert_layout(model: Model, src: pathlib.Path):
         if any(n not in T for n in names):
             return "%s %d: missing %s" % (noun, b, ", ".join(n for n in names if n not in T))
         ts = [T[n] for n in names]
-        if any(t.expected_bytes() is None or len(t.shape) != 3 or int(t.shape[2]) != n_expert for t in ts):
+        if any(t.expected_bytes() is None or len(t.shape) < 3 or any(int(d) != 1 for d in t.shape[3:]) or int(t.shape[2]) != n_expert for t in ts):
             return "%s %d: an expert tensor is not [*, *, %d] of whole blocks" % (noun, b, n_expert)
         per = [t.expected_bytes() // n_expert for t in ts]
         if per[0] != per[1] or ts[0].type_name != ts[1].type_name:

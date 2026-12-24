@@ -4088,8 +4088,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         return false;
     }
     const uint64_t table_base = gg.data_start() + table->offset;
-    const int row_bytes = table->type == 43 ? g.engram_head_dim : g.engram_head_dim / 32 * 34;
-    if (table->type != 8 && table->type != 43) {
+    const int row_bytes = table->type == 43 ? g.engram_head_dim :
+                          table->type == 20 ? g.engram_head_dim / 32 * 18 :
+                          g.engram_head_dim / 32 * 34;
+    if (table->type != 8 && table->type != 20 && table->type != 43) {
         err = "forward_prefill: unsupported Engram encoding"; return false;
     }
     const int head_dim = g.engram_head_dim, columns = g.engram_heads;
@@ -4159,6 +4161,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             float* dst = engram_rows[(std::size_t) j.il].data() +
                 (std::size_t) (j.t * columns + j.c) * head_dim;
             if (table->type == 43) dequant_f8_e4m3_row(src, head_dim, dst);
+            else if (table->type == 20) dequant_iq4_nl_row(src, head_dim, dst);
             else dequant_q8_0_row(src, head_dim, dst);
         };
 
