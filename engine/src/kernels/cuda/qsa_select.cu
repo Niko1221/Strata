@@ -1180,6 +1180,15 @@ __global__ void __launch_bounds__(256, 2) block_scores_wmma_f16_r9700_kernel(
     hi_nbid = max(hi_nbid, __shfl_xor_sync(0xffffffffu, hi_nbid, 16));
     if (hi_nbid <= 0) return;
 
+    // Read the 16 queries' block counts while every lane is active.  The row test below differs per lane (b = b0 + l16), and a
+    // shuffle inside it reads lanes that left the branch: their count is undefined and the block's score is never written.
+    int nb0_m[8], nb1_m[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        nb0_m[i] = __shfl_sync(0xffffffffu, nb_ql, 8 * g + i);
+        nb1_m[i] = __shfl_sync(0xffffffffu, nb_ql, 16 + 8 * g + i);
+    }
+
     const int l16_swz = l16 & 7;
     const bool has_q1 = (q0 + 16) < nq;
 
@@ -1216,7 +1225,7 @@ __global__ void __launch_bounds__(256, 2) block_scores_wmma_f16_r9700_kernel(
         if (b < max_blocks && b < hi_nbid) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const int nb0 = __shfl_sync(0xffffffffu, nb_ql, 8 * g + i);
+                const int nb0 = nb0_m[i];
                 const int64_t qi0 = q0 + 8 * g + i;
                 if (qi0 < nq && b < nb0) {
                     float score = 0.0f;
@@ -1231,7 +1240,7 @@ __global__ void __launch_bounds__(256, 2) block_scores_wmma_f16_r9700_kernel(
             if (has_q1) {
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const int nb1 = __shfl_sync(0xffffffffu, nb_ql, 16 + 8 * g + i);
+                    const int nb1 = nb1_m[i];
                     const int64_t qi1 = q0 + 16 + 8 * g + i;
                     if (qi1 < nq && b < nb1) {
                         float score = 0.0f;
@@ -9101,6 +9110,15 @@ block_scores_wmma_h16_r9700_kernel(const _Float16* __restrict__ pooled_f16, cons
     lo_nbid = min(lo_nbid, __shfl_xor_sync(0xffffffffu, lo_nbid, 16));
 
 
+    // Read the 16 queries' block counts while every lane is active.  The row test below differs per lane (b = b0 + l16), and a
+    // shuffle inside it reads lanes that left the branch: their count is undefined and the block's score is never written.
+    int nb0_m[8], nb1_m[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        nb0_m[i] = __shfl_sync(0xffffffffu, nb_eff_ql, 8 * g + i);
+        nb1_m[i] = __shfl_sync(0xffffffffu, nb_eff_ql, 16 + 8 * g + i);
+    }
+
     const int l16_swz = l16 & 7;
     const bool has_q1 = (q0 + 16) < nq;
     const bool full_q = (q0 + 32) <= nq && ((max_blocks & 1) == 0);
@@ -9158,7 +9176,7 @@ block_scores_wmma_h16_r9700_kernel(const _Float16* __restrict__ pooled_f16, cons
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int64_t qi0 = q0 + 8 * g + i;
-                const int nb0 = __shfl_sync(0xffffffffu, nb_eff_ql, 8 * g + i);
+                const int nb0 = nb0_m[i];
                 if (qi0 < nq && b < nb0) {
                     float score = 0.0f;
 #pragma unroll
@@ -9173,7 +9191,7 @@ block_scores_wmma_h16_r9700_kernel(const _Float16* __restrict__ pooled_f16, cons
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const int64_t qi1 = q0 + 16 + 8 * g + i;
-                    const int nb1 = __shfl_sync(0xffffffffu, nb_eff_ql, 16 + 8 * g + i);
+                    const int nb1 = nb1_m[i];
                 if (qi1 < nq && b < nb1) {
                         float score = 0.0f;
 #pragma unroll

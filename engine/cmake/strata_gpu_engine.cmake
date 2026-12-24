@@ -150,6 +150,17 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set_tests_properties(qsa_scores_gfx1100_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180
       ENVIRONMENT "STRATA_SCORES_THREAD=1;STRATA_SCORES_THREAD_TRACE=1")
   endif()
+  # R9700 WMMA block scores + top-k: every score written whatever the scratch held, ids = the top cells.
+  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_HIP)
+    set_source_files_properties(src/kernels/qsa_sel_h16_r9700_parity.cpp PROPERTIES LANGUAGE HIP)
+    add_executable(qsa_sel_h16_r9700_parity src/kernels/qsa_sel_h16_r9700_parity.cpp)
+    target_include_directories(qsa_sel_h16_r9700_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(qsa_sel_h16_r9700_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    enable_testing()
+    add_test(NAME qsa_sel_h16_r9700_parity COMMAND qsa_sel_h16_r9700_parity)
+    set_tests_properties(qsa_sel_h16_r9700_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180
+      ENVIRONMENT "STRATA_R9700_Q4_PF_SEL_H16=1")
+  endif()
   # R9700 Addition 3: standalone unit & perf test for 128K Incremental SAM + GPU multi-order SAM index.
   if(STRATA_BUILD_TESTS AND (STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA))
     add_executable(r9700_suffix_sam_test src/kernels/r9700_suffix_sam_test.cpp)
