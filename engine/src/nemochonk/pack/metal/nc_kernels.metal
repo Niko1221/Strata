@@ -37,6 +37,7 @@ constant uint NC_S3 = 3, NC_S4 = 4, NC_S6 = 6, NC_E8P = 7, NC_S8 = 8, NC_MX = 9,
 constant uint NC_IQ1_M = 32, NC_IQ2_XXS = 33, NC_IQ2_XS = 34, NC_IQ2_S = 35;
 constant uint NC_IQ3_XXS = 36, NC_IQ3_S = 37, NC_IQ4_XS = 38, NC_Q4_K = 39, NC_Q8_0 = 40;
 constant uint NC_RP_Q2 = 42, NC_RP_Q3 = 43, NC_RP_Q4_3S = 44, NC_RP_Q4_3XXS = 45;
+constant uint NC_MXB = 46;
 
 // Cleanroom device-memory IQ codebook table stored at offset +2048 inside E8F (100% L1/L2 resident)
 struct DeviceIqTables {
@@ -82,6 +83,7 @@ inline uint nc_sbb(uint code) {
         case 43: return 108;
         case 44: return 136;
         case 45: return 136;
+        case 46: return 136;
         default: return 0;
     }
 }
@@ -154,6 +156,20 @@ inline float nc_dec8t(device const uchar* rp, device const uchar* sp, uint sb, u
         w[0] = a.x; w[1] = a.y; w[2] = a.z; w[3] = a.w;
         w[4] = b.x; w[5] = b.y; w[6] = b.z; w[7] = b.w;
         return 1.0f;
+    }
+    if (code == NC_MXB) {
+        device const uchar* blk = rp + ulong(sb) * 136ul + (lane >> 2) * 17u;
+        const uint l = lane & 3u;
+        const uint o = (lane >> 2) * 17u + 1u + (l & 1u) * 8u, sh = 8u * (o & 3u);
+        device const uint* q = (device const uint*)(rp + ulong(sb) * 136ul + (o & ~3u));
+        uint2 v = uint2(q[0], q[1]);
+        if (sh != 0u) v = uint2((v.x >> sh) | (v.y << (32u - sh)), (v.y >> sh) | (q[2] << (32u - sh)));
+        if (l >= 2u) v >>= 4u;
+        const ushort4 a = ushort4(as_type<uchar4>(v.x)), b = ushort4(as_type<uchar4>(v.y));
+        const float4 fa = float4(as_type<half4>(((a & 7) << 9) | ((a & 8) << 12)));
+        const float4 fb = float4(as_type<half4>(((b & 7) << 9) | ((b & 8) << 12)));
+        for (int j = 0; j < 4; ++j) { w[j] = fa[j]; w[4 + j] = fb[j]; }
+        return as_type<float>(uint(blk[0]) << 23) * 16384.0f;
     }
     if (code == NC_RP_Q2) {  // Lossless repacked IQ1_M (80 B/256, 4B aligned, 0 LUT)
         device const uchar* blk = rp + ulong(sb) * 80ul;
@@ -501,6 +517,7 @@ inline float nc_dec8e(uint code, device const uchar* rp, device const uchar* sp,
         case 36: { constexpr uint NCC = 36; __VA_ARGS__ } break; \
         case 37: { constexpr uint NCC = 37; __VA_ARGS__ } break; \
         case 38: { constexpr uint NCC = 38; __VA_ARGS__ } break; \
+        case 46: { constexpr uint NCC = 46; __VA_ARGS__ } break; \
         default: { constexpr uint NCC = 39; __VA_ARGS__ } break; \
     }
 
@@ -5501,4 +5518,5 @@ NC_INST_MOE_CODEC(35, "iq2s")
 NC_INST_MOE_CODEC(36, "iq3xxs")
 NC_INST_MOE_CODEC(37, "iq3s")
 NC_INST_MOE_CODEC(38, "iq4xs")
+NC_INST_MOE_CODEC(46, "mxfp4")
 #undef NC_INST_MOE_CODEC

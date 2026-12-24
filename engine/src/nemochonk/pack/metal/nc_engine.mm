@@ -25,6 +25,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <map>
 #include <sstream>
@@ -32,6 +33,12 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <pthread.h>
+#include <thread>
 
 #include "strata/nemochonk/nemochonk_file.hpp"
 
@@ -65,6 +72,7 @@ enum : uint32_t {
     MC_RP_Q3      = 43,
     MC_RP_Q4_3S   = 44,
     MC_RP_Q4_3XXS = 45,
+    MC_MXFP4      = 46,
     MC_BF16       = 100,
     MC_F32        = 101,
 };
@@ -96,6 +104,7 @@ static uint32_t gguf_type_to_metal_code(uint32_t gt) {
         case 23: return MC_IQ4_XS;
         case 29: return MC_IQ1_M;
         case 30: return MC_BF16;
+        case 39: return MC_MXFP4;
         default: return 0;
     }
 }
@@ -115,6 +124,7 @@ static uint32_t metal_code_sbb(uint32_t c) {
         case MC_RP_Q3:      return 108;
         case MC_RP_Q4_3S:   return 136;
         case MC_RP_Q4_3XXS: return 136;
+        case MC_MXFP4:      return 136;
         default:            return 0;
     }
 }
@@ -200,6 +210,134 @@ static uint32_t kernel_code(uint8_t id) {
     }
 }
 
+struct ExpertArena {
+    struct Src { int fd; uint64_t off; };
+    struct Cut { uint64_t seq; uint32_t moe, tokens; };
+    static constexpr double kHalfLifeTokens = 512.0;
+    static constexpr int kReadThreads = 16;
+    static constexpr double kSpinSeconds = 0.004;
+    bool on = false;
+    uint32_t nslots = 0;
+    uint64_t w1_bytes = 0, w2_bytes = 0, slot_bytes = 0, chunk_slots = 0;
+    std::vector<id<MTLBuffer>> chunks;
+    std::vector<Src> src;
+    std::vector<int32_t> slot_of, owner;
+    std::vector<double> heat;
+    std::vector<uint32_t> stamp;
+    uint32_t cur_stamp = 0;
+    double gain = 1.0;
+    ExpertGpuDesc* dir = nullptr;
+    const int32_t* picks = nullptr;
+    id<MTLSharedEvent> ev = nil;
+    uint64_t seq = 0;
+    std::deque<Cut> cuts;
+    std::mutex m;
+    std::condition_variable cv;
+    dispatch_queue_t io = nil;
+    uint64_t hits = 0, lookups = 0, reads = 0;
+    double read_s = 0.0;
+
+    void start(id<MTLDevice> dev) {
+        ev = [dev newSharedEvent];
+        io = dispatch_queue_create("strata.experts", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0));
+        std::thread([this]() { serve(); }).detach();
+    }
+    void push(uint32_t moe, uint32_t tokens) {
+        std::lock_guard<std::mutex> g(m);
+        cuts.push_back({seq - 1, moe, tokens});
+        cv.notify_one();
+    }
+    void serve() {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        for (;;) {
+            Cut c;
+            {
+                std::unique_lock<std::mutex> g(m);
+                cv.wait(g, [&] { return !cuts.empty(); });
+                c = cuts.front();
+                cuts.pop_front();
+            }
+            const double t0 = now_s();
+            while (ev.signaledValue < c.seq) {
+                if (now_s() - t0 > kSpinSeconds) { while (![ev waitUntilSignaledValue:c.seq timeoutMS:1000]) {} break; }
+            }
+            fill(c.moe, c.tokens);
+            ev.signaledValue = c.seq + 1;
+        }
+    }
+    void drop_chunk() {
+        const uint32_t keep = uint32_t((chunks.size() - 1) * chunk_slots);
+        for (uint32_t s = keep; s < nslots; ++s)
+            if (owner[s] >= 0) slot_of[size_t(owner[s])] = -1;
+        owner.resize(keep);
+        nslots = keep;
+        chunks.pop_back();
+    }
+    void fill(uint32_t moe, uint32_t tokens) {
+        ++cur_stamp;
+        if (moe == 0) {
+            gain *= std::exp2(double(tokens) / kHalfLifeTokens);
+            if (gain > 1e100) { for (double& h : heat) h /= gain; gain = 1.0; }
+        }
+        std::vector<uint32_t> miss;
+        const uint32_t n = tokens * 10u;
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t e = moe * 512u + uint32_t(picks[i]);
+            heat[e] += gain;
+            if (stamp[e] == cur_stamp) continue;
+            stamp[e] = cur_stamp;
+            ++lookups;
+            if (slot_of[e] >= 0) ++hits;
+            else miss.push_back(e);
+        }
+        if (miss.empty()) return;
+        const double t0 = now_s();
+        std::vector<uint32_t> victims;
+        for (uint32_t s = 0; s < nslots; ++s)
+            if (owner[s] < 0 || stamp[size_t(owner[s])] != cur_stamp) victims.push_back(s);
+        auto cold = [&](uint32_t a, uint32_t b) {
+            const double ha = owner[a] < 0 ? -1.0 : heat[size_t(owner[a])], hb = owner[b] < 0 ? -1.0 : heat[size_t(owner[b])];
+            return ha < hb;
+        };
+        if (victims.size() > miss.size()) std::nth_element(victims.begin(), victims.begin() + long(miss.size()), victims.end(), cold);
+        for (size_t i = 0; i < miss.size(); ++i) {
+            const uint32_t s = victims[i];
+            if (owner[s] >= 0) slot_of[size_t(owner[s])] = -1;
+            owner[s] = int32_t(miss[i]);
+            slot_of[miss[i]] = int32_t(s);
+        }
+        std::atomic<bool> ok{true};
+        std::atomic<size_t> next{0};
+        const size_t jobs = miss.size() * 2;
+        const uint32_t* ms = miss.data();
+        std::atomic<bool>* okp = &ok;
+        std::atomic<size_t>* nextp = &next;
+        dispatch_apply(std::min<size_t>(jobs, kReadThreads), io, ^(size_t) {
+            for (size_t j; (j = nextp->fetch_add(1)) < jobs;) {
+                const uint32_t e = ms[j / 2];
+                const uint32_t s = uint32_t(slot_of[e]);
+                uint8_t* dst = (uint8_t*)[chunks[s / chunk_slots] contents] + (s % chunk_slots) * slot_bytes + ((j & 1) ? slot_bytes - w2_bytes : 0);
+                const Src& r = src[size_t(e) * 2 + (j & 1)];
+                uint64_t left = (j & 1) ? w2_bytes : w1_bytes, at = r.off;
+                while (left > 0) {
+                    const ssize_t got = pread(r.fd, dst, size_t(left), off_t(at));
+                    if (got <= 0) { if (got < 0 && errno == EINTR) continue; okp->store(false); return; }
+                    dst += got; at += uint64_t(got); left -= uint64_t(got);
+                }
+            }
+        });
+        if (!ok) { fprintf(stderr, "reading an expert from the model file failed\n"); exit(5); }
+        for (uint32_t e : miss) {
+            const uint32_t s = uint32_t(slot_of[e]);
+            const uint64_t a = [chunks[s / chunk_slots] gpuAddress] + (s % chunk_slots) * slot_bytes;
+            dir[e].w1_addr = a;
+            dir[e].w2_addr = a + slot_bytes - w2_bytes;
+        }
+        reads += miss.size();
+        read_s += now_s() - t0;
+    }
+};
+
 struct Engine {
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> q = nil;
@@ -210,6 +348,15 @@ struct Engine {
     NemoChonkPackReader reader;
     uint8_t* map = nullptr;
     size_t map_len = 0;
+    struct Shard { uint64_t base, len; int fd; };
+    std::vector<Shard> shards;
+    const Shard& shard_of(uint64_t off) const {
+        size_t i = shards.size() - 1;
+        while (i > 0 && off < shards[i].base) --i;
+        return shards[i];
+    }
+    ExpertArena xa;
+    uint32_t arena_mib = 0;
     id<MTLBuffer> sec1 = nil, sec3 = nil;
     std::vector<id<MTLBuffer>> sec4_chunks;
     uint64_t sec1_off = 0;
@@ -224,6 +371,7 @@ struct Engine {
             case MC_IQ3_XXS: return "nc_moe_fused_iq3xxs";
             case MC_IQ3_S: return "nc_moe_fused_iq3s";
             case MC_IQ4_XS: return "nc_moe_fused_iq4xs";
+            case MC_MXFP4: return "nc_moe_fused_mxfp4";
             default: return nullptr;
         }
     }
@@ -236,6 +384,7 @@ struct Engine {
             case MC_IQ3_XXS: return "nc_moe_fused_dedup_iq3xxs";
             case MC_IQ3_S: return "nc_moe_fused_dedup_iq3s";
             case MC_IQ4_XS: return "nc_moe_fused_dedup_iq4xs";
+            case MC_MXFP4: return "nc_moe_fused_dedup_mxfp4";
             default: return nullptr;
         }
     }
@@ -249,6 +398,7 @@ struct Engine {
                 case MC_IQ3_XXS: return "nc_expert_gemm_mpp_iq3xxs_32_acth";
                 case MC_IQ3_S: return "nc_expert_gemm_mpp_iq3s_32_acth";
                 case MC_IQ4_XS: return "nc_expert_gemm_mpp_iq4xs_32_acth";
+                case MC_MXFP4: return "nc_expert_gemm_mpp_mxfp4_32_acth";
                 default: return nullptr;
             }
         }
@@ -261,6 +411,7 @@ struct Engine {
                 case MC_IQ3_XXS: return "nc_expert_gemm_mpp_iq3xxs_32h";
                 case MC_IQ3_S: return "nc_expert_gemm_mpp_iq3s_32h";
                 case MC_IQ4_XS: return "nc_expert_gemm_mpp_iq4xs_32h";
+                case MC_MXFP4: return "nc_expert_gemm_mpp_mxfp4_32h";
                 default: return nullptr;
             }
         }
@@ -281,6 +432,22 @@ struct Engine {
     uint32_t scores_bq = 256u;
     uint64_t est_base_bytes = 0;
     bool tight_ws = false;
+
+    static uint64_t available_bytes() {
+        vm_statistics64_data_t v {};
+        mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+        if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&v, &n) != KERN_SUCCESS) return 0;
+        return (uint64_t(v.free_count) + v.inactive_count + v.purgeable_count) * uint64_t(getpagesize());
+    }
+    void stream_cut(uint32_t moe, uint32_t T) {
+        if (!xa.on) return;
+        [E endEncoding];
+        xa.seq += 2;
+        [cur_cb encodeSignalEvent:xa.ev value:xa.seq - 1];
+        [cur_cb encodeWaitForEvent:xa.ev value:xa.seq];
+        E = new_encoder();
+        xa.push(moe, T);
+    }
 
     uint64_t effective_ws_bytes() const {
         uint64_t ws = uint64_t([dev recommendedMaxWorkingSetSize]);
@@ -352,12 +519,42 @@ struct Engine {
         }
     }
 
+    bool map_gguf_shards(const std::string& path, std::string& err) {
+        std::vector<std::string> files{path};
+        const size_t of = path.rfind("-of-");
+        if (of != std::string::npos && of >= 6 && path.size() == of + 14 && path[of - 6] == '-') {
+            const int n = atoi(path.substr(of + 4, 5).c_str());
+            files.clear();
+            for (int i = 1; i <= n; ++i) {
+                char num[8];
+                snprintf(num, sizeof(num), "%05d", i);
+                files.push_back(path.substr(0, of - 5) + num + path.substr(of));
+            }
+        }
+        const uint64_t page = uint64_t(getpagesize());
+        map_len = 0;
+        for (const auto& f : files) {
+            const int fd = ::open(f.c_str(), O_RDONLY);
+            struct stat st {};
+            if (fd < 0 || fstat(fd, &st) != 0) { err = "cannot open model part " + f; return false; }
+            shards.push_back({uint64_t(map_len), uint64_t(st.st_size), fd});
+            map_len += size_t((uint64_t(st.st_size) + page - 1) / page * page);
+        }
+        if (shards.empty()) { err = "no model parts"; return false; }
+        void* p = mmap(nullptr, map_len, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) { err = "mmap failed"; return false; }
+        map = (uint8_t*)p;
+        for (const Shard& sh : shards)
+            if (mmap(map + sh.base, sh.len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, sh.fd, 0) == MAP_FAILED) { err = "mmap failed"; return false; }
+        return true;
+    }
+
     bool load_gguf(std::string& err) {
         is_gguf = true;
         const double t0 = now_s();
-        uint64_t pos = 0;
+        uint64_t pos = 0, pos_end = 0;
         auto need = [&](uint64_t n) -> bool {
-            if (pos + n > map_len) { err = "gguf truncated"; return false; }
+            if (n > pos_end - pos) { err = "gguf truncated"; return false; }
             return true;
         };
         auto r32 = [&](uint32_t& out) -> bool { if (!need(4)) return false; out = rd32_le(map + pos); pos += 4; return true; };
@@ -390,54 +587,57 @@ struct Engine {
             }
         };
 
-        pos = 4;  // past "GGUF"
-        uint32_t ver = 0;
-        uint64_t ntens = 0, nkv = 0;
-        if (!r32(ver) || !r64(ntens) || !r64(nkv)) return false;
-        if (ver != 2 && ver != 3) { err = "unsupported gguf version " + std::to_string(ver); return false; }
-
-        uint64_t alignment = 32;
         int n_blocks = 40, n_experts = 512;
-        std::string arch;
-        for (uint64_t i = 0; i < nkv; ++i) {
-            std::string k; uint32_t vt = 0;
-            if (!rstr(k) || !r32(vt)) return false;
-            if (k == "general.architecture" && vt == 8) { if (!rstr(arch)) return false; continue; }
-            if (k == "general.alignment" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; if (v) alignment = v; continue; }
-            if (k == "nemochonk.block_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_blocks = int(v); continue; }
-            if (k == "nemochonk.expert_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_experts = int(v); continue; }
-            if (!skip_val(vt)) return false;
-        }
-        if (arch != "nemochonk") { err = "gguf general.architecture is not nemochonk (got '" + arch + "')"; return false; }
-
         struct RawT {
             std::string name;
             std::vector<uint64_t> dims;
             uint32_t gtype = 0, code = 0;
             uint64_t rel_off = 0, off = 0, bytes = 0;
         };
-        std::vector<RawT> raws(static_cast<size_t>(ntens));
+        std::vector<RawT> raws;
         std::unordered_map<std::string, int> rmap;
-        rmap.reserve(size_t(ntens) * 2);
-        for (uint64_t i = 0; i < ntens; ++i) {
-            RawT& t = raws[size_t(i)];
-            uint32_t nd = 0;
-            if (!rstr(t.name) || !r32(nd)) return false;
-            t.dims.resize(nd);
-            for (uint32_t d = 0; d < nd; ++d) if (!r64(t.dims[d])) return false;
-            if (!r32(t.gtype) || !r64(t.rel_off)) return false;
-            t.code = gguf_type_to_metal_code(t.gtype);
-            rmap[t.name] = int(i);
-        }
-        const uint64_t data_start = ((pos + alignment - 1) / alignment) * alignment;
-        for (auto& t : raws) {
-            t.off = data_start + t.rel_off;
-            if (t.code == 0) { err = "unsupported gguf dtype " + std::to_string(t.gtype) + " for " + t.name; return false; }
-            const uint64_t cols = t.dims.empty() ? 1 : t.dims[0];
-            uint64_t rows = 1;
-            for (size_t d = 1; d < t.dims.size(); ++d) rows *= t.dims[d];
-            t.bytes = metal_matrix_bytes(t.code, rows, cols);
-            if (t.off + t.bytes > map_len) { err = "gguf tensor " + t.name + " exceeds file size"; return false; }
+        for (const Shard& sh : shards) {
+            pos = sh.base + 4;
+            pos_end = sh.base + sh.len;
+            uint32_t ver = 0;
+            uint64_t ntens = 0, nkv = 0, alignment = 32;
+            if (sh.len < 24 || memcmp(map + sh.base, "GGUF", 4) != 0) { err = "a model part is not a gguf file"; return false; }
+            if (!r32(ver) || !r64(ntens) || !r64(nkv)) return false;
+            if (ver != 2 && ver != 3) { err = "unsupported gguf version " + std::to_string(ver); return false; }
+            std::string arch;
+            for (uint64_t i = 0; i < nkv; ++i) {
+                std::string k; uint32_t vt = 0;
+                if (!rstr(k) || !r32(vt)) return false;
+                if (k == "general.architecture" && vt == 8) { if (!rstr(arch)) return false; continue; }
+                if (k == "general.alignment" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; if (v) alignment = v; continue; }
+                if (k == "nemochonk.block_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_blocks = int(v); continue; }
+                if (k == "nemochonk.expert_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_experts = int(v); continue; }
+                if (!skip_val(vt)) return false;
+            }
+            if (&sh == &shards[0] && arch != "nemochonk") { err = "gguf general.architecture is not nemochonk (got '" + arch + "')"; return false; }
+            const size_t first = raws.size();
+            for (uint64_t i = 0; i < ntens; ++i) {
+                RawT t;
+                uint32_t nd = 0;
+                if (!rstr(t.name) || !r32(nd) || !need(uint64_t(nd) * 8)) return false;
+                t.dims.resize(nd);
+                for (uint32_t d = 0; d < nd; ++d) if (!r64(t.dims[d])) return false;
+                if (!r32(t.gtype) || !r64(t.rel_off)) return false;
+                t.code = gguf_type_to_metal_code(t.gtype);
+                rmap[t.name] = int(raws.size());
+                raws.push_back(std::move(t));
+            }
+            const uint64_t data_start = sh.base + ((pos - sh.base + alignment - 1) / alignment) * alignment;
+            for (size_t i = first; i < raws.size(); ++i) {
+                RawT& t = raws[i];
+                t.off = data_start + t.rel_off;
+                if (t.code == 0) { err = "unsupported gguf dtype " + std::to_string(t.gtype) + " for " + t.name; return false; }
+                const uint64_t cols = t.dims.empty() ? 1 : t.dims[0];
+                uint64_t rows = 1;
+                for (size_t d = 1; d < t.dims.size(); ++d) rows *= t.dims[d];
+                t.bytes = metal_matrix_bytes(t.code, rows, cols);
+                if (t.off + t.bytes > pos_end) { err = "gguf tensor " + t.name + " exceeds file size"; return false; }
+            }
         }
         auto find_raw = [&](const std::string& n) -> const RawT* {
             auto it = rmap.find(n);
@@ -817,7 +1017,36 @@ struct Engine {
 
         // 2) Zero-copy mmap any remaining non-repacked expert tensors into page-aligned chunks
         std::vector<size_t> raw_idxs;
-        for (size_t i = 0; i < eplans.size(); ++i) if (!eplans[i].do_repack) raw_idxs.push_back(i);
+        const bool mx_experts = std::any_of(eplans.begin(), eplans.end(), [](const auto& ep) { return ep.dst_code == MC_MXFP4; });
+        kv_cap = maxctx;
+        uint64_t fixed_bytes = sec1_cursor + est_scratch_bytes(TMAX, maxctx) + est_kv_bytes(maxctx);
+        const uint64_t ws_cap = (effective_ws_bytes() * 90ull) / 100ull;
+        if (repacked_exp_bytes == 0 && (arena_mib > 0 || (mx_experts && fixed_bytes + tot_raw_exp > ws_cap))) {
+            kv_cap = std::min(maxctx, kFirstKvTokens);
+            fixed_bytes = sec1_cursor + est_scratch_bytes(TMAX, maxctx) + est_kv_bytes(kv_cap);
+            uint64_t want = uint64_t(arena_mib) << 20;
+            if (want == 0) {
+                const uint64_t room = std::min(ws_cap, sec1_cursor + available_bytes() * 85ull / 100ull);
+                want = room > fixed_bytes ? room - fixed_bytes : 0ull;
+            }
+            for (const auto& ep : eplans) {
+                uint64_t& b = ep.is_w1 ? xa.w1_bytes : xa.w2_bytes;
+                b = std::max(b, ep.per_exp_raw);
+            }
+            xa.slot_bytes = align_up_page(xa.w1_bytes) + align_up_page(xa.w2_bytes);
+            xa.chunk_slots = std::min<uint64_t>(dev_max, 1ull << 30) / xa.slot_bytes;
+            xa.nslots = uint32_t(std::min<uint64_t>(want / xa.slot_bytes / xa.chunk_slots * xa.chunk_slots, uint64_t(moe_raws.size()) * uint64_t(n_experts)));
+            if (xa.nslots < uint32_t(n_experts)) { err = "not enough free memory to stream the experts of this model"; return false; }
+            for (uint32_t s = 0; s < xa.nslots; s += uint32_t(xa.chunk_slots)) {
+                id<MTLBuffer> b = nb(size_t(std::min<uint64_t>(xa.chunk_slots, xa.nslots - s) * xa.slot_bytes));
+                if (!b) { err = "failed to allocate the expert arena"; return false; }
+                xa.chunks.push_back(b);
+                sec4_chunks.push_back(b);
+            }
+            xa.on = true;
+        } else {
+            for (size_t i = 0; i < eplans.size(); ++i) if (!eplans[i].do_repack) raw_idxs.push_back(i);
+        }
         std::sort(raw_idxs.begin(), raw_idxs.end(), [&](size_t a, size_t b) { return eplans[a].raw->off < eplans[b].raw->off; });
         size_t rpos = 0;
         while (rpos < raw_idxs.size()) {
@@ -829,7 +1058,7 @@ struct Engine {
                 const RawT* r = eplans[raw_idxs[rpos]].raw;
                 const uint64_t need_end = std::min(map_aligned_end, align_up_page(r->off + r->bytes));
                 const uint64_t cand_end = std::max(c_end, need_end);
-                if (cand_end - c_start > raw_chunk_cap) break;
+                if (cand_end - c_start > raw_chunk_cap || &shard_of(r->off) != &shard_of(c_start)) break;
                 c_end = cand_end;
                 ++rpos;
             }
@@ -858,7 +1087,7 @@ struct Engine {
             if (!is_rp_exp_code(ep.dst_code)) all_exp_repacked = false;
             if (ep.is_w1) moe_w1_code[size_t(ep.slot)] = ep.dst_code;
             else moe_w2_code[size_t(ep.slot)] = ep.dst_code;
-            const uint64_t base_addr = [sec4_chunks[size_t(ep.chunk_id)] gpuAddress] + ep.chunk_off;
+            const uint64_t base_addr = xa.on ? 0ull : [sec4_chunks[size_t(ep.chunk_id)] gpuAddress] + ep.chunk_off;
             for (int e = 0; e < n_experts; ++e) {
                 ExpertGpuDesc& d = edst[size_t(ep.slot) * size_t(n_experts) + size_t(e)];
                 if (ep.is_w1) {
@@ -873,6 +1102,23 @@ struct Engine {
             }
         }
 
+        if (xa.on) {
+            xa.src.resize(total_exps * 2);
+            for (const auto& ep : eplans) {
+                const Shard& sh = shard_of(ep.raw->off);
+                for (int e = 0; e < n_experts; ++e)
+                    xa.src[(size_t(ep.slot) * size_t(n_experts) + size_t(e)) * 2 + (ep.is_w1 ? 0 : 1)] = {sh.fd, ep.raw->off - sh.base + uint64_t(e) * ep.per_exp_raw};
+            }
+            for (const Shard& sh : shards) fcntl(sh.fd, F_NOCACHE, 1);
+            xa.slot_of.assign(total_exps, -1);
+            xa.owner.assign(xa.nslots, -1);
+            xa.heat.assign(total_exps, 0.0);
+            xa.stamp.assign(total_exps, 0u);
+            xa.dir = edst;
+            xa.start(dev);
+            fprintf(stderr, "[metal] experts streamed from the drive: %u of %zu fit in %.2f GiB\n", xa.nslots, total_exps,
+                    double(xa.nslots * xa.slot_bytes) / double(1ull << 30));
+        }
         fprintf(stderr, "[metal] GGUF loaded: %d blocks (%zu MoE x %d experts), trunk %.2f GiB (%u repacked, fast=%d), "
                         "experts %zu/%zu repacked (%.2f GiB rp / %.2f GiB raw, all_rp=%d, ws=%.1f GiB) across %zu chunks in %.2fs\n",
                 n_blocks, moe_raws.size(), n_experts, double(sec1_cursor) / double(1ull << 30), n_trunk_repacked,
@@ -882,6 +1128,7 @@ struct Engine {
 
         if (is_gguf && !getenv("NC_FR1")) fr1 = 4u;
         if (!alloc_scratch(err)) return false;
+        xa.picks = (const int32_t*)[IDX contents];
         alloc_fast();
         if (resset) {
             [resset commit];
@@ -911,7 +1158,9 @@ struct Engine {
         if (p == MAP_FAILED) { err = "mmap failed"; return false; }
         map = (uint8_t*)p;
         if (map_len >= 32 && memcmp(map, "GGUF", 4) == 0) {
-            return load_gguf(err);
+            munmap(map, map_len);
+            map = nullptr;
+            return map_gguf_shards(path, err) && load_gguf(err);
         }
         if (!reader.open(path, err, /*metadata_only=*/true)) return false;
         const auto& h = reader.header();
@@ -978,6 +1227,7 @@ struct Engine {
                 }
             }
         }
+        kv_cap = maxctx;
         if (!build_chunked_sec4(map, h, reader.experts(), sec3, sec4_chunks, "main", err)) return false;
         if (const auto* b1 = reader.find_section2_blob("draft32k_mxfp4_slab")) dh_slab_off = b1->offset;
         if (const auto* b2 = reader.find_section2_blob("draft32k_ids_i32")) dh_ids_off = b2->offset;
@@ -1151,9 +1401,9 @@ struct Engine {
             if (tens.count(pf + "w_gdp_in.weight") || tens.count(pf + "wgate.weight")) {
                 gdp_idx[lid] = int(gdp_idx.size());
             } else if (tens.count(pf + "wq.weight")) {
-                kc[lid] = nb(size_t(maxctx) * 256 * 2);
-                vc[lid] = nb(size_t(maxctx) * 256 * 2);
-                ikc[lid] = nb(size_t(maxctx) * 128 * 2);
+                kc[lid] = nb(size_t(kv_cap) * 256 * 2);
+                vc[lid] = nb(size_t(kv_cap) * 256 * 2);
+                ikc[lid] = nb(size_t(kv_cap) * 128 * 2);
                 if (!kc[lid] || !vc[lid] || !ikc[lid]) {
                     err = "KV/indexer cache allocation failed for maxctx=" + std::to_string(maxctx);
                     return false;
@@ -1164,6 +1414,42 @@ struct Engine {
         RECALL = nb(std::max<size_t>(1, gdp_idx.size()) * 196608 * 4);
         if (!Sa || !LOGITS || !SCORES || !CONVALL || !RECALL) { err = "scratch allocation failed"; return false; }
         return true;
+    }
+
+    static constexpr uint32_t kFirstKvTokens = 32768;
+    uint32_t kv_cap = 0;
+    id<MTLCommandBuffer> last_cb = nil;
+    void ensure_kv(uint32_t n) {
+        n = std::min(n, maxctx);
+        if (n <= kv_cap) return;
+        if (last_cb) [last_cb waitUntilCompleted];
+        uint32_t cap = kv_cap;
+        while (cap < n) cap = uint32_t(std::min<uint64_t>(maxctx, uint64_t(cap) * 2ull));
+        const uint64_t more = est_kv_bytes(cap) - est_kv_bytes(kv_cap);
+        for (uint64_t freed = 0; freed < more && xa.nslots >= 512u + uint32_t(xa.chunk_slots); freed += xa.chunk_slots * xa.slot_bytes) {
+            id<MTLBuffer> b = xa.chunks.back();
+            xa.drop_chunk();
+            sec4_chunks.pop_back();
+            if (resset) [resset removeAllocation:b];
+        }
+        if (resset) [resset commit];
+        auto grow = [&](std::map<int, id<MTLBuffer>>& c, uint32_t cols) {
+            for (auto& kv : c) {
+                id<MTLBuffer> b = nb(size_t(cap) * cols * 2);
+                if (!b) { fprintf(stderr, "growing the K/V cache to %u tokens failed\n", cap); exit(5); }
+                memcpy([b contents], [kv.second contents], [kv.second length]);
+                if (resset) [resset removeAllocation:kv.second];
+                kv.second = b;
+            }
+        };
+        grow(kc, 256);
+        grow(vc, 256);
+        grow(ikc, 128);
+        if (resset) [resset commit];
+        for (FastLayer& fl : flayers)
+            if (kc.count(fl.lid)) { fl.kc_b = kc[fl.lid]; fl.vc_b = vc[fl.lid]; fl.ikc_b = ikc[fl.lid]; }
+        kv_cap = cap;
+        fprintf(stderr, "[metal] K/V cache grown to %u tokens, %u experts stay in memory\n", kv_cap, xa.nslots);
     }
 
     void reset() {
@@ -1749,6 +2035,7 @@ struct Engine {
         float rs = 3.16f;
         [E setBytes:&rs length:4 atIndex:4];
         [E dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+        stream_cut(uint32_t(slot), T);
         {
             const Tensor& dn = T_(pf + "routed_expert_down_proj.weight");
             if (dn.fwht) fwht(XS, XSH, 3072, T, false);
@@ -2357,6 +2644,7 @@ struct Engine {
             set_u32(fix_exp, 7);
             [E dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(192, 1, 1)];
         }
+        stream_cut(uint32_t(slot), T);
         if (T <= 4 && fused_moe && !skm) {
             struct FusedPH { uint32_t stage, moe_slot, nrouted, T, sh_rows, sh_K, sh_code, R; };
             const size_t shoff = size_t(T) * 10 * 4096 * 4;
@@ -3294,6 +3582,7 @@ struct Engine {
     // otherwise fuses catch-up + drafts + verify into a single zero-sync command buffer!
     uint32_t run_spec_round(uint32_t Tc, uint32_t Lm, uint32_t pos, uint32_t max_k, int eos_id = 2) {
         max_k = std::max(1u, std::min(max_k, 3u));
+        ensure_kv(pos + max_k + 1u);
         const bool adaptive = (max_k >= 2u && mtp_dcut > 0.0f && mtp_use_proxy && PROXY_CODES != nil);
         if (!adaptive) {
             run_cb([&]() {
@@ -3390,6 +3679,7 @@ struct Engine {
     bool chain_ids = false;
     id<MTLCommandBuffer> submit_decode(uint32_t pos0, int slot) {
         @autoreleasepool {
+            ensure_kv(pos0 + 1u);
             tok_slot = slot;
             chain_ids = true;
             cur_cb = [q commandBuffer];
@@ -3400,6 +3690,7 @@ struct Engine {
             chain_ids = false;
             id<MTLCommandBuffer> cb = cur_cb;
             [cb commit];
+            last_cb = cb;
             return cb;
         }
     }
@@ -3407,6 +3698,7 @@ struct Engine {
     // run one forward pass synchronously
     double run(uint32_t T, uint32_t pos0, uint32_t lrow0, uint32_t nlog, bool want_argmax) {
         @autoreleasepool {
+            ensure_kv(pos0 + T);
             cur_cb = [q commandBuffer];
             E = new_encoder();
             if (T <= fuse_max_t) encode_forward_fast(T, pos0, lrow0, nlog, want_argmax);
@@ -4085,14 +4377,14 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
 int main(int argc, char** argv) {
     std::string model, metallib, prompts, outf;
     int gen = 16;
-    uint32_t ctx = 32768;
+    uint32_t ctx = 32768, arena_mib = 0;
     bool all_logits = false;
     std::string trace_path, bench_name; int max_blocks = 1000; uint32_t gemm_min = 16, bench_m = 512, fuse_max = 8, draft_k = 2; std::string spec_pack; bool no_mps = false, no_mpp = false, no_pipe = false, no_spec = false; std::string golden_in, golden_out; bool serve = false; int eos_id = 2;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto nx = [&]() { return std::string(argv[++i]); };
         if (a == "--version") { printf("strata-nemochonk %s (metal)\n", NEMOCHONK_VERSION); return 0; }
-        else if (a == "--help" || a == "-h") { printf("strata-nemochonk %s (metal)\nusage: strata-nemochonk --model PACK [--metallib LIB] (--serve | --prompts FILE) [--gen N] [--ctx N]\n  --serve  the line protocol of serve/server.py on stdin / stdout\n", NEMOCHONK_VERSION); return 0; }
+        else if (a == "--help" || a == "-h") { printf("strata-nemochonk %s (metal)\nusage: strata-nemochonk --model PACK [--metallib LIB] (--serve | --prompts FILE) [--gen N] [--ctx N] [--expert-arena-mib N]\n  --serve  the line protocol of serve/server.py on stdin / stdout\n  --expert-arena-mib N  GGUF: keep N MiB of routed experts in memory and read the others from the drive (default: only when MXFP4 experts do not fit)\n", NEMOCHONK_VERSION); return 0; }
         else if (a == "--model") model = nx();
         else if (a == "--metallib") metallib = nx();
         else if (a == "--prompts") prompts = nx();
@@ -4115,6 +4407,7 @@ int main(int argc, char** argv) {
         else if (a == "--golden-out") golden_out = nx();
         else if (a == "--no-mpp") no_mpp = true;
         else if (a == "--spec-pack") spec_pack = nx();
+        else if (a == "--expert-arena-mib") arena_mib = uint32_t(atoi(nx().c_str()));
         else if (a == "--draft-k") draft_k = uint32_t(atoi(nx().c_str()));
     }
     if (serve && spec_pack.empty() && !no_spec && !getenv("NC_SPEC_OFF") && !model.empty()) {
@@ -4144,6 +4437,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     Engine eng;
+    eng.arena_mib = arena_mib;
     std::string err;
     double t0 = now_s();
     if (!eng.load(model, metallib, ctx, err)) { fprintf(stderr, "load failed: %s\n", err.c_str()); return 1; }
@@ -4254,6 +4548,9 @@ int main(int argc, char** argv) {
             }
         }
         const double td = now_s() - t0;
+        if (eng.xa.on)
+            fprintf(stderr, "[%s] experts: %.2f%% of %llu lookups in memory, %llu read (%.2f s)\n", name.c_str(),
+                    100.0 * double(eng.xa.hits) / double(std::max<uint64_t>(1, eng.xa.lookups)), eng.xa.lookups, eng.xa.reads, eng.xa.read_s);
         if (eng.prof) eng.prof_print(gen - 1);
         if (gen > 1)
             fprintf(stderr, "[%s] decode %d tokens in %.2fs (%.2f tok/s; steady after 8: %.2f tok/s)\n", name.c_str(), gen - 1, td,
