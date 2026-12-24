@@ -815,7 +815,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_XTX_Q4` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_ZERO_COPY_COMBINE` | number | NVIDIA and AMD | - |
 
-## Switches that go back to earlier behaviour (311)
+## Switches that go back to earlier behaviour (312)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -944,6 +944,7 @@ version made it the default.
 | `STRATA_INK_PROMOTE_ASYNC` | text | AMD | v0.2.21 | - |
 | `STRATA_INK_Q80_TC` | number | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_INK_Q8_0_DENSE` | on / off | NVIDIA and AMD | v0.2.21 | - |
+| `STRATA_INK_ROCBLAS` | on / off | AMD | - | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_INK_RTX5060TI` | text | NVIDIA | v0.2.23 | [INKLING_SM120.md](INKLING_SM120.md) |
 | `STRATA_INK_RTX5060TI_EXACT` | text | NVIDIA | v0.2.23 | [INKLING_SM120.md](INKLING_SM120.md) |
 | `STRATA_INK_RTX5090` | text | NVIDIA | v0.2.23 | [INKLING_SM120.md](INKLING_SM120.md) |
