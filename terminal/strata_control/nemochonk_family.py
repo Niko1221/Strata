@@ -109,8 +109,8 @@ BUILD_ABOUT = {
 BUILD_CREDIT = {
     "Ultra": "Strata quantization of Mistral AI's NemoChonk-Nano-95B-A7B",
     "Compact": "Strata quantization of Mistral AI's NemoChonk-Nano-95B-A7B",
-    "CHiPS-Ultra": "CHiPS-Abliterated by Kujirachan (Strata pack base), Mistral 5 Ecosystem Open-Weight License",
-    "CHiPS-Compact": "CHiPS-Abliterated by Kujirachan (Strata pack base), Mistral 5 Ecosystem Open-Weight License",
+    "CHiPS-Ultra": "Kujirachan CHiPS-Abliterated",
+    "CHiPS-Compact": "Kujirachan CHiPS-Abliterated",
 }
 
 # ---- GSQ-RCO GGUF builds (official ISTA-DASLab non-uniform GGUFs; unified ncx runtime) ----
@@ -189,7 +189,7 @@ GSQRCO_BUILD_ABOUT = {
     "GSQ-RCO-IQ2_XXS": "Recommended GGUF (Smallest, 26.21 GiB): 95.8% base quality; compact 2.18 GiB trunk + 1.50 GiB RAM embeddings + 22.54 GiB MoE; fits 32 GB VRAM easily & high 24 GB residency",
 }
 GSQRCO_BUILD_CREDIT = {
-    b: "ISTA-DASLab GSQ-RCO non-uniform GGUF (Mistral 5 Ecosystem Open-Weight License)"
+    b: "ISTA-DASLab GSQ-RCO"
     for b in GSQRCO_BUILDS
 }
 BUILD_CREDIT.update(GSQRCO_BUILD_CREDIT)
