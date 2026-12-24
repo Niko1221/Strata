@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 #include "hy4_graph.hip.h"
+#include "hy4_mtp.hip.h"
 
 namespace hy4 {
 
@@ -208,6 +209,51 @@ __global__ void k_dfly_cat2(const float* __restrict__ a, const float* __restrict
 // h0[i] += gate[i] * f[i]
 __global__ void k_dfly_fuse(float* __restrict__ h0, const float* __restrict__ gate, const float* __restrict__ f) {
     for (int i = threadIdx.x; i < HID; i += blockDim.x) h0[i] += gate[i] * f[i];
+}
+
+// DFly2.1 fuse012: H[0] += gate * f; if K>=1 && gate1: H[1] += gate1 * f; if K>=2 && gate2: H[2] += gate2 * f
+__global__ void k_dfly_fuse012(float* __restrict__ H, const float* __restrict__ gate, const float* __restrict__ gate1,
+                               const float* __restrict__ gate2, const float* __restrict__ f, int K) {
+    for (int i = threadIdx.x; i < HID; i += blockDim.x) {
+        const float fv = f[i];
+        H[i] += gate[i] * fv;
+        if (K >= 1 && gate1) H[HID + i] += gate1[i] * fv;
+        if (K >= 2 && gate2) H[2 * HID + i] += gate2[i] * fv;
+    }
+}
+
+// DFly2.1 confidence head + rank-128 lc half cast:
+//   lc_h[0..127] = half(lc[0..127])
+//   conf = sigmoid(dot(Hf_j[0..3071], cw[0..3071]) + dot(lc[0..127], cw[3072..3199]) + cb[0])
+__global__ void k_dfly21_conf_lc(const float* __restrict__ Hf_j, const float* __restrict__ lc,
+                                 const float* __restrict__ cw, const float* __restrict__ cb,
+                                 __half* __restrict__ lc_h, float* __restrict__ conf, int lc_rank) {
+    __shared__ float sh[32];
+    float dot = 0.f;
+    for (int i = threadIdx.x; i < HID; i += blockDim.x) dot += Hf_j[i] * cw[i];
+    for (int i = threadIdx.x; i < lc_rank; i += blockDim.x) {
+        const float v = lc[i];
+        lc_h[i] = __float2half(v);
+        dot += v * cw[HID + i];
+    }
+    dot = block_sum(dot, sh);
+    if (threadIdx.x == 0) *conf = 1.0f / (1.0f + expf(-(dot + cb[0])));
+}
+
+// DFly2.1 gather base logits for candidate token ids: score[k] = base_logits_j[cand[k]]
+__global__ void k_dfly21_gather_base(const float* __restrict__ base_logits_j, const int32_t* __restrict__ cand,
+                                     float* __restrict__ score, int N) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N; i += gridDim.x * blockDim.x) {
+        score[i] = base_logits_j[cand[i]];
+    }
+}
+
+// DFly2.1 full-vocab combine: dst[v] = base[v] + scale * delta[v]
+__global__ void k_dfly21_add_scaled(float* __restrict__ dst, const float* __restrict__ base,
+                                    const float* __restrict__ delta, float scale, int V) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < V; i += gridDim.x * blockDim.x) {
+        dst[i] = base[i] + scale * delta[i];
+    }
 }
 
 // H[row] += rms(o[row]) * w   (blockDim 256)
@@ -411,6 +457,15 @@ struct DFly2 {
     Runner& r;
     const Cfg& c;
     bool ok = false;
+    bool is_v21 = false;
+    bool is_mtp = false;
+    std::unique_ptr<MtpDraft> mtp;
+    int mask_id = DFLY_MASK_ID;
+    int lc_rank = 128;
+    int target_kv_layers[5] = {25, 29, 33, 37, 41};
+    float slot_scale_h[DFLY_KMAX] = {1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f};
+    uint8_t* d_dfly_buf = nullptr;
+    std::unordered_map<std::string, TInfo> dfly_T;
     int rv = 0;  // reduced-vocabulary chain: candidates per slot (0 = full lm_head per slot)
     bool isolate = getenv("HY4_DRAFT_ISOLATE") != nullptr;  // debug: the drafter works on private copies of the target cache layers
     int skip = getenv("HY4_DRAFT_SKIP") ? atoi(getenv("HY4_DRAFT_SKIP")) : 0;  // debug bisect: 1 skip the 5 layers, 2 skip the base-logit pass, 4 skip the chain loop
@@ -420,8 +475,9 @@ struct DFly2 {
     hipStream_t st;
     // device buffers
     float *H = nullptr, *Hf = nullptr, *F1 = nullptr, *F2 = nullptr, *F3 = nullptr, *F4 = nullptr, *Ec = nullptr, *Dn = nullptr, *G = nullptr, *U = nullptr, *d_conf = nullptr, *hprev_f = nullptr;
+    float *d_lc = nullptr, *d_lc_delta = nullptr;
     __half *Hf_h = nullptr, *hn = nullptr, *qr_h = nullptr, *qa_h = nullptr, *ctx_h = nullptr, *o_h = nullptr, *mlp_h = nullptr, *hcin = nullptr, *act = nullptr, *hc_h = nullptr;
-    __half* hprev_h = nullptr;
+    __half *hprev_h = nullptr, *d_lc_h = nullptr;
     int32_t *d_bids = nullptr, *d_chain = nullptr, *dlist = nullptr, *dnk = nullptr;
     int32_t *h_bids = nullptr, *h_chain = nullptr;  // pinned
     float* h_conf = nullptr;
@@ -440,7 +496,7 @@ struct DFly2 {
     struct DevDraftArgs { int a; int row; };
     DevDraftArgs *h_dargs = nullptr, *d_dargs = nullptr;
     struct DgKey {
-        int K, list_mask, s_causal, rv, kv_is_host, kv_q8, slots_sparse, lin_gemv_max, int8_mma, dp4a, mla_ws_gen, bb_only;
+        int K, list_mask, s_causal, rv, kv_is_host, kv_q8, slots_sparse, lin_gemv_max, int8_mma, dp4a, mla_ws_gen, bb_only, is_v21;
         uint64_t kv_gen;
         bool operator==(const DgKey& o) const { return std::memcmp(this, &o, sizeof(DgKey)) == 0; }
     };
@@ -459,28 +515,38 @@ struct DFly2 {
             if (dg_eval[j]) { (void)hipGraphExecDestroy(dg_eval[j]); dg_eval[j] = nullptr; }
         dg_eval_rv = -1;
     }
-    ~DFly2() { dg_clear(); }
 #endif
+    ~DFly2() {
+#if HY4_HAS_GRAPHS
+        dg_clear();
+#endif
+        if (d_dfly_buf) { (void)hipFree(d_dfly_buf); d_dfly_buf = nullptr; }
+    }
 
     explicit DFly2(Runner& rr) : r(rr), c(rr.c), st(rr.st) {}
 
     template <class T> T* al(size_t n) { return r.dalloc<T>(n); }
     const float* wf(const std::string& n) const { return (const float*)r.tw(n); }
+    const TInfo& dfly_ti(const std::string& n) const {
+        auto it = dfly_T.find(n);
+        if (it == dfly_T.end()) {
+            fprintf(stderr, "[dfly2.1] missing tensor %s\n", n.c_str());
+            exit(2);
+        }
+        return it->second;
+    }
+    const void* dfly_tw(const std::string& n) const { return d_dfly_buf + dfly_ti(n).off; }
+    const float* dfly_wf(const std::string& n) const { return (const float*)dfly_tw(n); }
+    const float* dfly_wf_opt(const std::string& n) const {
+        auto it = dfly_T.find(n);
+        return it == dfly_T.end() ? nullptr : (const float*)(d_dfly_buf + it->second.off);
+    }
+    void dfly_lin(const std::string& n, const __half* X, float* Y, int M) const {
+        const TInfo& t = dfly_ti(n);
+        linear_h(st, t.fmt, d_dfly_buf + t.off, (int)t.rows(), (int)t.cols(), X, Y, M);
+    }
 
-    bool init(std::string& err) {
-        if (!r.g.man.T.count("model.dfly_layers.0.self_attn.q_a_proj.weight")) {
-            err = "this .strata has no DFly2 drafter tensors";
-            return false;
-        }
-        size_t fr = 0, tot = 0;
-        if (hipMemGetInfo(&fr, &tot) == hipSuccess) {
-            // DFly2 runtime scratch + KV capture lists need ~96 MiB plus safety margin; avoid HCK exit(3) on OOM!
-            const size_t min_need = (size_t)192 << 20;
-            if (fr < min_need) {
-                err = "insufficient free VRAM for DFly2 drafter (" + std::to_string(fr / 1048576) + " MiB free)";
-                return false;
-            }
-        }
+    void alloc_scratch() {
         r.dfly_capture_alloc();
         const size_t B = DFLY_BMAX;
         H = al<float>(B * HID);
@@ -495,6 +561,8 @@ struct DFly2 {
         U = al<float>(HID);
         d_conf = al<float>(16);
         hprev_f = al<float>(HID);
+        d_lc = al<float>(256);
+        d_lc_delta = al<float>(c.vocab);
         Hf_h = al<__half>(B * HID);
         hn = al<__half>(B * HID);
         qr_h = al<__half>(B * 1024);
@@ -506,6 +574,7 @@ struct DFly2 {
         act = al<__half>(HID);
         hc_h = al<__half>(HID);
         hprev_h = al<__half>(HID);
+        d_lc_h = al<__half>(256);
         d_bids = al<int32_t>(16);
         d_chain = al<int32_t>(16);
         lstride = r.index_topk + 8;
@@ -523,14 +592,172 @@ struct DFly2 {
         HCK(hipHostMalloc((void**)&h_dargs, sizeof(DevDraftArgs), hipHostMallocDefault));
         d_dargs = al<DevDraftArgs>(1);
 #endif
-        // build LinMulti tables for drafter layers + hidden_correction
+    }
+
+    // Load external Hy4.1 DFly2.1 GGUF (Hy4.1-flash-DFly2.1-Q8_0.gguf / BF16, schema_version=2, 96 tensors).
+    bool init_gguf(const std::string& dfly_gguf_path, std::string& err) {
+        GgufDoc doc;
+        if (!parse_gguf_file(dfly_gguf_path, doc, err, false)) return false;
+        const std::string arch = doc.str_or("general.architecture", "");
+        const int64_t schema_ver = doc.i64_or("hy_v4_next_dfly.schema_version", 0);
+        if (arch != "hy_v4_next_dfly" || schema_ver != 2) {
+            err = "expected DFly2.1 GGUF (arch=hy_v4_next_dfly, schema_version=2), got arch=" + arch + " schema=" + std::to_string(schema_ver);
+            return false;
+        }
+        if (doc.i64_or("hy_v4_next_dfly.block_count", 5) != 5) {
+            err = "DFly2.1 block_count must be 5";
+            return false;
+        }
+        mask_id = (int)doc.i64_or("tokenizer.ggml.mask_token_id", DFLY_MASK_ID);
+        lc_rank = (int)doc.i64_or("hy_v4_next_dfly.logit_correction_rank", 128);
+        if (lc_rank <= 0 || lc_rank > 256) {
+            err = "unsupported DFly2.1 logit_correction_rank " + std::to_string(lc_rank);
+            return false;
+        }
+        if (const GgufKV* tkv = doc.get_kv("hy_v4_next_dfly.target_kv_layers")) {
+            if (tkv->arr_i64.size() == 5) {
+                for (int d = 0; d < 5; ++d) target_kv_layers[d] = (int)tkv->arr_i64[d];
+            }
+        }
+        // Compute total device buffer size (upcasting any 1D F16/BF16 norm/gate/scale/conf to F32).
+        uint64_t total_dev = 0;
+        dfly_T.clear();
+        for (const auto& t : doc.tensors) {
+            int fmt = gguf_type_to_hy4_fmt(t.gtype);
+            if (fmt < 0) {
+                err = "unsupported DFly2.1 tensor type " + std::to_string(t.gtype) + " for " + t.name;
+                return false;
+            }
+            const bool upcast_1d = (t.ndim == 1) && (t.gtype == 1 || t.gtype == 30);
+            const uint64_t nbytes = upcast_1d ? (t.dims[0] * 4ull) : t.nbytes;
+            total_dev = (total_dev + 255ull) & ~255ull;
+            TInfo ti;
+            ti.fmt = upcast_1d ? FMT_F32 : fmt;
+            ti.off = total_dev;
+            ti.bytes = nbytes;
+            if (t.ndim == 1) {
+                ti.shape = {(int64_t)t.dims[0]};
+            } else if (t.ndim == 2) {
+                ti.shape = {(int64_t)t.dims[1], (int64_t)t.dims[0]};
+            } else if (t.ndim == 3) {
+                ti.shape = {(int64_t)t.dims[2], (int64_t)t.dims[1], (int64_t)t.dims[0]};
+            } else {
+                ti.shape = {(int64_t)t.dims[3], (int64_t)t.dims[2], (int64_t)t.dims[1], (int64_t)t.dims[0]};
+            }
+            dfly_T[t.name] = ti;
+            total_dev += nbytes;
+        }
+        // Verify required DFly2.1 tensors exist.
+        const char* req[] = {
+            "blk.0.attn_q_a.weight", "blk.0.attn_k_b.weight", "blk.0.attn_v_b.weight",
+            "blk.4.ffn_down.weight", "output_norm.weight",
+            "dfly_fusion_enorm.weight", "dfly_fusion_hnorm.weight", "dfly_fusion_eh.weight", "dfly_fusion_gate.weight",
+            "dfly_logit_correction_hnorm.weight", "dfly_logit_correction_enorm.weight",
+            "dfly_logit_correction_gate.weight", "dfly_logit_correction_up.weight",
+            "dfly_logit_correction_down.weight", "dfly_logit_correction_out.weight",
+            "dfly_logit_correction_slot_scale.weight",
+            "dfly_confidence.weight", "dfly_confidence.bias",
+        };
+        for (const char* rn : req) {
+            if (!dfly_T.count(rn)) {
+                err = std::string("DFly2.1 GGUF missing required tensor ") + rn;
+                return false;
+            }
+        }
+        size_t fr = 0, tot = 0;
+        if (hipMemGetInfo(&fr, &tot) == hipSuccess) {
+            const size_t min_need = (size_t)total_dev + ((size_t)192 << 20);
+            if (fr < min_need) {
+                err = "insufficient free VRAM for DFly2.1 (" + std::to_string(fr / 1048576) + " MiB free, need " + std::to_string(min_need / 1048576) + " MiB)";
+                return false;
+            }
+        }
+        const double t0 = now_s();
+        hipError_t me = hipMalloc((void**)&d_dfly_buf, (size_t)total_dev);
+        if (me != hipSuccess) {
+            (void)hipGetLastError();
+            err = "hipMalloc failed for DFly2.1 (" + std::to_string(total_dev / 1048576) + " MiB)";
+            return false;
+        }
+        FILE* f = fopen(dfly_gguf_path.c_str(), "rb");
+        if (!f) {
+            (void)hipFree(d_dfly_buf);
+            d_dfly_buf = nullptr;
+            err = "cannot reopen DFly2.1 GGUF: " + dfly_gguf_path;
+            return false;
+        }
+        std::vector<uint8_t> hbuf;
+        for (const auto& t : doc.tensors) {
+            const TInfo& ti = dfly_T.at(t.name);
+            hbuf.resize((size_t)t.nbytes);
+#ifdef _WIN32
+            _fseeki64(f, (__int64)t.abs_off, SEEK_SET);
+#else
+            fseeko(f, (off_t)t.abs_off, SEEK_SET);
+#endif
+            if (t.nbytes > 0 && fread(hbuf.data(), 1, (size_t)t.nbytes, f) != (size_t)t.nbytes) {
+                fclose(f);
+                (void)hipFree(d_dfly_buf);
+                d_dfly_buf = nullptr;
+                err = "truncated read of DFly2.1 tensor " + t.name;
+                return false;
+            }
+            const bool upcast_1d = (t.ndim == 1) && (t.gtype == 1 || t.gtype == 30);
+            if (upcast_1d) {
+                std::vector<float> f32((size_t)t.dims[0]);
+                const uint16_t* src16 = reinterpret_cast<const uint16_t*>(hbuf.data());
+                for (size_t k = 0; k < f32.size(); ++k) {
+                    f32[k] = (t.gtype == 30) ? gcpu::bf16_to_f32(src16[k]) : gcpu::fp16_to_f32(src16[k]);
+                }
+                if (t.name == "dfly_logit_correction_slot_scale.weight") {
+                    for (int k = 0; k < DFLY_KMAX && (size_t)k < f32.size(); ++k) slot_scale_h[k] = f32[k];
+                }
+                HCK(hipMemcpy(d_dfly_buf + ti.off, f32.data(), f32.size() * 4, hipMemcpyHostToDevice));
+            } else {
+                if (t.name == "dfly_logit_correction_slot_scale.weight" && t.gtype == 0) {
+                    const float* sf = reinterpret_cast<const float*>(hbuf.data());
+                    const size_t ns = (size_t)t.nbytes / 4;
+                    for (int k = 0; k < DFLY_KMAX && (size_t)k < ns; ++k) slot_scale_h[k] = sf[k];
+                }
+                HCK(hipMemcpy(d_dfly_buf + ti.off, hbuf.data(), (size_t)t.nbytes, hipMemcpyHostToDevice));
+            }
+        }
+        fclose(f);
+        alloc_scratch();
+        is_v21 = true;
+        ok = true;
+        fprintf(stderr, "[dfly2.1] loaded %s (%.1f MiB, %zu tensors, rank=%d, mask=%d, fuse012=%d, slot_scale=[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f]) in %.2f s\n",
+                dfly_gguf_path.c_str(), total_dev / 1048576.0, dfly_T.size(), lc_rank, mask_id,
+                (int)(dfly_T.count("dfly_fusion_gate1.weight") && dfly_T.count("dfly_fusion_gate2.weight")),
+                slot_scale_h[0], slot_scale_h[1], slot_scale_h[2], slot_scale_h[3], slot_scale_h[4], slot_scale_h[5], slot_scale_h[6],
+                now_s() - t0);
+        return true;
+    }
+
+    bool init(std::string& err, const std::string& dfly_gguf_path = "") {
+        if (!dfly_gguf_path.empty()) return init_gguf(dfly_gguf_path, err);
+        if (!r.g.man.T.count("model.dfly_layers.0.self_attn.q_a_proj.weight")) {
+            err = "no DFly2/DFly2.1 drafter found (pass --draft-model Hy4.1-flash-DFly2.1-Q8_0.gguf)";
+            return false;
+        }
+        size_t fr = 0, tot = 0;
+        if (hipMemGetInfo(&fr, &tot) == hipSuccess) {
+            // DFly2 runtime scratch + KV capture lists need ~96 MiB plus safety margin; avoid HCK exit(3) on OOM!
+            const size_t min_need = (size_t)192 << 20;
+            if (fr < min_need) {
+                err = "insufficient free VRAM for DFly2 drafter (" + std::to_string(fr / 1048576) + " MiB free)";
+                return false;
+            }
+        }
+        alloc_scratch();
+        // build LinMulti tables for legacy .strata drafter layers + hidden_correction
         const std::string pf = "model.dfly_layers.";
         for (int d = 0; d < 5; ++d) {
             const std::string pa = pf + std::to_string(d) + ".self_attn";
             const TInfo& tq = r.ti(pa + ".q_a_proj.weight");
             const TInfo& tk = r.ti(pa + ".kv_a_proj_with_mqa.weight");
             const TInfo& tg = r.ti(pa + ".linear_gate.weight");
-            if (tq.fmt != FMT_Q8ROW && tq.fmt == tk.fmt && tq.cols() == HID && tk.cols() == HID) {
+            if (tq.fmt != FMT_Q8ROW && !is_gguf_fmt(tq.fmt) && tq.fmt == tk.fmt && tq.cols() == HID && tk.cols() == HID) {
                 if (tg.fmt == tq.fmt && tg.cols() == HID) {
                     const void* W[3] = {r.tw(pa + ".q_a_proj.weight"), r.tw(pa + ".kv_a_proj_with_mqa.weight"), r.tw(pa + ".linear_gate.weight")};
                     float* Y[3] = {F1, F3, F4};
@@ -548,7 +775,7 @@ struct DFly2 {
             const std::string pm = pf + std::to_string(d) + ".mlp";
             const TInfo& t0 = r.ti(pm + ".gate_proj.weight");
             const TInfo& t1 = r.ti(pm + ".up_proj.weight");
-            if (t0.fmt != FMT_Q8ROW && t0.fmt == t1.fmt && t0.cols() == HID && t1.cols() == HID) {
+            if (t0.fmt != FMT_Q8ROW && !is_gguf_fmt(t0.fmt) && t0.fmt == t1.fmt && t0.cols() == HID && t1.cols() == HID) {
                 const void* W[2] = {r.tw(pm + ".gate_proj.weight"), r.tw(pm + ".up_proj.weight")};
                 float* Y[2] = {F1, F2};
                 int N[2] = {(int)t0.rows(), (int)t1.rows()};
@@ -559,25 +786,51 @@ struct DFly2 {
         {
             const TInfo& tg = r.ti(pf + "hidden_correction.gate_proj.weight");
             const TInfo& tu = r.ti(pf + "hidden_correction.up_proj.weight");
-            if (tg.fmt != FMT_Q8ROW && tg.fmt == tu.fmt && tg.cols() == 2 * HID && tu.cols() == 2 * HID) {
+            if (tg.fmt != FMT_Q8ROW && !is_gguf_fmt(tg.fmt) && tg.fmt == tu.fmt && tg.cols() == 2 * HID && tu.cols() == 2 * HID) {
                 const void* W[2] = {r.tw(pf + "hidden_correction.gate_proj.weight"), r.tw(pf + "hidden_correction.up_proj.weight")};
                 float* Y[2] = {G, U};
                 int N[2] = {(int)tg.rows(), (int)tu.rows()};
                 lm_hc = linear_multi_build(tg.fmt, 2 * HID, 2, W, Y, N);
             }
         }
+        is_v21 = false;
+        is_mtp = false;
         ok = true;
         return true;
     }
 
+    bool init_mtp(const std::string& shard1_path, std::string& err) {
+        mtp.reset(new MtpDraft(r));
+        if (!mtp->init(shard1_path, err)) {
+            mtp.reset();
+            return false;
+        }
+        is_mtp = true;
+        is_v21 = false;
+        ok = true;
+        return true;
+    }
+
+    const char* drafter_name() const {
+        if (!ok) return "none";
+        if (is_v21) return "dfly2.1";
+        if (is_mtp) return "mtp";
+        return "dfly2";
+    }
+
     // keep h_final row `row` of the last r.head() (fp16 [n][3072]) as the drafter's h_{a-1}
     void snap_h(int row) {
+        if (is_mtp && mtp) {
+            mtp->snap_h(r.hfin + (size_t)row * HID);
+            return;
+        }
         HCK(hipMemcpyAsync(hprev_h, r.hfin + (size_t)row * HID, HID * sizeof(__half), hipMemcpyDeviceToDevice, st));
     }
 
     // can the block at anchor position a be drafted (a context list is needed for every layer above index_topk)
     bool can_draft(int a, int K) const {
         if (!ok || K < 1 || K > DFLY_KMAX) return false;
+        if (is_mtp && mtp) return mtp->can_draft(a);
         if (!r.kv_ensure(a + K + 2)) return false;
         if (a + K + 1 > r.slots_sparse) return false;
         if (r.cap_p0 < 0) return false;
@@ -586,17 +839,243 @@ struct DFly2 {
         return true;
     }
 
+    // Shared backbone emitter for both DFly2.1 GGUF (fuse012 + blk.{0..4}.*) and legacy DFly2.0 .strata.
+    void emit_backbone(int a, int row, int K, int N, bool graph_mode) {
+        const int B = K + 1;
+        const int V = c.vocab;
+        const TInfo& emb = r.ti("model.embed_tokens.weight");
+        const TInfo& lm = r.ti("lm_head.weight");
+        const void* lmw = r.tw("lm_head.weight");
+        embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_bids, H, B);
+        hipLaunchKernelGGL(k_dfly_h2f, dim3(1), dim3(256), 0, st, hprev_h, hprev_f, HID);
+        if (is_v21) {
+            hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)H, dfly_wf("dfly_fusion_enorm.weight"),
+                               (const float*)hprev_f, dfly_wf("dfly_fusion_hnorm.weight"), hcin, c.rms_eps);
+            dfly_lin("dfly_fusion_eh.weight", hcin, F1, 1);
+            hipLaunchKernelGGL(k_dfly_fuse012, dim3(1), dim3(256), 0, st, H, dfly_wf("dfly_fusion_gate.weight"),
+                               dfly_wf_opt("dfly_fusion_gate1.weight"), dfly_wf_opt("dfly_fusion_gate2.weight"), (const float*)F1, K);
+        } else {
+            const std::string pf = "model.dfly_layers.";
+            hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)H, wf(pf + "mtp_fusion.enorm.weight"),
+                               (const float*)hprev_f, wf(pf + "mtp_fusion.hnorm.weight"), hcin, c.rms_eps);
+            r.lin(pf + "mtp_fusion.eh_proj.weight", hcin, F1, 1);
+            hipLaunchKernelGGL(k_dfly_fuse, dim3(1), dim3(256), 0, st, H, wf(pf + "mtp_fusion.gate"), (const float*)F1);
+        }
+        const int n_layers_run = (!graph_mode && (skip & 1)) ? 0 : 5;
+        for (int d = 0; d < n_layers_run; ++d) {
+            const int L = target_kv_layers[d];
+            const bool use_list = r.cap_list[d];
+            __half* dcache = r.kcache[L];
+            if (!graph_mode && isolate) {
+                const size_t by = mla_cache_bytes(r.slots_sparse, r.kv_q8);
+                if (!shadow[d]) HCK(hipMalloc((void**)&shadow[d], by));
+                HCK(hipMemcpyAsync(shadow[d], r.kcache[L], by, hipMemcpyDeviceToDevice, st));
+                dcache = shadow[d];
+            }
+            if (is_v21) {
+                const std::string p = "blk." + std::to_string(d) + ".";
+                hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, dfly_wf(p + "attn_norm.weight"), (float*)nullptr, hn, HID, c.rms_eps);
+                dfly_lin(p + "attn_q_a.weight", hn, F1, B);
+                hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)F1, dfly_wf(p + "attn_q_a_norm.weight"), (float*)nullptr, qr_h, c.q_lora, c.rms_eps);
+                dfly_lin(p + "attn_q_b.weight", qr_h, F2, B);
+                dfly_lin(p + "attn_kv_a_mqa.weight", hn, F3, B);
+#if HY4_HAS_GRAPHS
+                if (graph_mode) {
+                    mla_write_kv_d(st, F3, dfly_wf(p + "attn_kv_a_norm.weight"), dcache, r.slots_sparse, B, &d_dargs->a, 0, (float)c.theta_sparse, c.rms_eps, nullptr, r.kv_q8);
+                } else
+#endif
+                {
+                    mla_write_kv(st, F3, dfly_wf(p + "attn_kv_a_norm.weight"), dcache, r.slots_sparse, B, a, 0, (float)c.theta_sparse, c.rms_eps, TreePos{}, r.kv_q8);
+                }
+                const TInfo& tkb = dfly_ti(p + "attn_k_b.weight");
+                const int* a_dev_ptr = nullptr;
+#if HY4_HAS_GRAPHS
+                if (graph_mode) a_dev_ptr = &d_dargs->a;
+#endif
+                gq::mla_prep_q_dec_gguf(st, tkb.fmt, dfly_tw(p + "attn_k_b.weight"), F2, qa_h, B, 32, a, (float)c.theta_sparse, 0, nullptr, a_dev_ptr);
+                dfly_lin(p + "attn_gate.weight", hn, F4, B);
+                MlaAttnArgs ma;
+                ma.M = B; ma.NH = 32; ma.p0 = a; ma.cache_slots = r.slots_sparse; ma.kv_q8 = r.kv_q8;
+#if HY4_HAS_GRAPHS
+                if (graph_mode) ma.p0_dev = &d_dargs->a;
+#endif
+                if (use_list) {
+#if HY4_HAS_GRAPHS
+                    if (graph_mode)
+                        hipLaunchKernelGGL(k_dfly_lists_d, dim3(B), dim3(256), 0, st, (const int32_t*)r.dkeys[d], (const int32_t*)r.dnkc[d], r.index_topk, &d_dargs->a, &d_dargs->row, dlist, dnk, lstride);
+                    else
+#endif
+                        hipLaunchKernelGGL(k_dfly_lists, dim3(B), dim3(256), 0, st, (const int32_t*)(r.dkeys[d] + (size_t)row * r.index_topk), (const int32_t*)(r.dnkc[d] + row), a, dlist, dnk, lstride);
+                    ma.mode = MLA_LIST; ma.keys = dlist; ma.nkeys = dnk; ma.kmax = lstride;
+                } else {
+                    ma.mode = MLA_CAUSAL;
+                }
+                if (!graph_mode) r.ensure_mla_ws(mla_workspace_bytes(ma));
+                mla_attend(st, qa_h, dcache, dfly_wf(p + "attn_sinks.weight"), ctx_h, ma, r.mla_ws, r.mla_ws_bytes);
+                const TInfo& tvb = dfly_ti(p + "attn_v_b.weight");
+                gq::mla_vup_dec_gguf(st, tvb.fmt, dfly_tw(p + "attn_v_b.weight"), ctx_h, F4, o_h, B, 32);
+                dfly_lin(p + "attn_output.weight", o_h, F1, B);
+                hipLaunchKernelGGL(k_dfly_rms_resid, dim3(B), dim3(256), 0, st, (const float*)F1, dfly_wf(p + "post_attention_norm.weight"), H, c.rms_eps);
+                hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, dfly_wf(p + "ffn_norm.weight"), (float*)nullptr, hn, HID, c.rms_eps);
+                dfly_lin(p + "ffn_gate.weight", hn, F1, B);
+                dfly_lin(p + "ffn_up.weight", hn, F2, B);
+                const size_t n9 = (size_t)B * 9216;
+                hipLaunchKernelGGL(k_swiglu_h, dim3((n9 + 255) / 256), dim3(256), 0, st, (const float*)F1, (const float*)F2, mlp_h, n9);
+                dfly_lin(p + "ffn_down.weight", mlp_h, F3, B);
+                hipLaunchKernelGGL(k_add_inplace, dim3(((size_t)B * HID + 255) / 256), dim3(256), 0, st, H, (const float*)F3, (size_t)B * HID);
+            } else {
+                const std::string pf = "model.dfly_layers.";
+                const std::string pa = pf + std::to_string(d) + ".self_attn";
+                const std::string pm = pf + std::to_string(d) + ".mlp";
+                hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(pf + std::to_string(d) + ".input_layernorm.weight"), (float*)nullptr, hn, HID, c.rms_eps);
+                const int daf = ((graph_mode ? r.lm_ok_m(B) : !(skip & 32)) && lm_attn[d].d_jobs) ? attn_fuse[d] : 0;
+                if (daf > 0) linear_h_multi(st, lm_attn[d], hn, B);
+                else if (graph_mode || !(skip & 32)) r.lin(pa + ".q_a_proj.weight", hn, F1, B);
+                hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)F1, wf(pa + ".q_a_layernorm.weight"), (float*)nullptr, qr_h, c.q_lora, c.rms_eps);
+                if (graph_mode || !(skip & 32)) r.lin(pa + ".q_b_proj.weight", qr_h, F2, B);
+                if (daf == 0 && (graph_mode || !(skip & 32))) r.lin(pa + ".kv_a_proj_with_mqa.weight", hn, F3, B);
+#if HY4_HAS_GRAPHS
+                if (graph_mode) {
+                    mla_write_kv_d(st, F3, wf(pa + ".kv_a_layernorm.weight"), dcache, r.slots_sparse, B, &d_dargs->a, 0, (float)c.theta_sparse, c.rms_eps, nullptr, r.kv_q8);
+                } else
+#endif
+                if (!(skip & 8)) {
+                    mla_write_kv(st, F3, wf(pa + ".kv_a_layernorm.weight"), dcache, r.slots_sparse, B, a, 0, (float)c.theta_sparse, c.rms_eps, TreePos{}, r.kv_q8);
+                }
+                const int kvfmt = r.ti(pa + ".kv_b_proj.weight").fmt;
+#if HY4_HAS_GRAPHS
+                if (graph_mode) {
+                    mla_prep_q_dec_d(st, kvfmt, r.tw(pa + ".kv_b_proj.weight"), F2, qa_h, B, 32, &d_dargs->a, (float)c.theta_sparse);
+                } else
+#endif
+                if (!(skip & 8)) {
+                    mla_prep_q_dec(st, kvfmt, r.tw(pa + ".kv_b_proj.weight"), F2, qa_h, B, 32, a, (float)c.theta_sparse);
+                }
+                if (daf < 3 && (graph_mode || !(skip & 32))) r.lin(pa + ".linear_gate.weight", hn, F4, B);
+                MlaAttnArgs ma;
+                ma.M = B; ma.NH = 32; ma.p0 = a; ma.cache_slots = r.slots_sparse; ma.kv_q8 = r.kv_q8;
+#if HY4_HAS_GRAPHS
+                if (graph_mode) ma.p0_dev = &d_dargs->a;
+#endif
+                if (use_list) {
+#if HY4_HAS_GRAPHS
+                    if (graph_mode)
+                        hipLaunchKernelGGL(k_dfly_lists_d, dim3(B), dim3(256), 0, st, (const int32_t*)r.dkeys[d], (const int32_t*)r.dnkc[d], r.index_topk, &d_dargs->a, &d_dargs->row, dlist, dnk, lstride);
+                    else
+#endif
+                        hipLaunchKernelGGL(k_dfly_lists, dim3(B), dim3(256), 0, st, (const int32_t*)(r.dkeys[d] + (size_t)row * r.index_topk), (const int32_t*)(r.dnkc[d] + row), a, dlist, dnk, lstride);
+                    ma.mode = MLA_LIST; ma.keys = dlist; ma.nkeys = dnk; ma.kmax = lstride;
+                } else {
+                    ma.mode = MLA_CAUSAL;
+                }
+                if (!graph_mode && !(skip & 64)) r.ensure_mla_ws(mla_workspace_bytes(ma));
+                if (graph_mode || !(skip & 8)) mla_attend(st, qa_h, dcache, wf(pa + ".learnable_sink_param"), ctx_h, ma, r.mla_ws, r.mla_ws_bytes);
+                if (graph_mode || !(skip & 8)) mla_vup_dec(st, kvfmt, r.tw(pa + ".kv_b_proj.weight"), ctx_h, F4, o_h, B, 32);
+                if (graph_mode || !(skip & 32)) r.lin(pa + ".o_proj.weight", o_h, F1, B);
+                hipLaunchKernelGGL(k_dfly_rms_resid, dim3(B), dim3(256), 0, st, (const float*)F1, wf(pa + ".post_proj_norm.weight"), H, c.rms_eps);
+                hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(pf + std::to_string(d) + ".post_attention_layernorm.weight"), (float*)nullptr, hn, HID, c.rms_eps);
+                if (graph_mode || !(skip & 16)) {
+                    if ((graph_mode ? r.lm_ok_m(B) : true) && mlp_fuse[d] == 2 && lm_mlp[d].d_jobs) {
+                        linear_h_multi(st, lm_mlp[d], hn, B);
+                    } else {
+                        r.lin(pm + ".gate_proj.weight", hn, F1, B);
+                        r.lin(pm + ".up_proj.weight", hn, F2, B);
+                    }
+                }
+                const size_t n9 = (size_t)B * 9216;
+                hipLaunchKernelGGL(k_swiglu_h, dim3((n9 + 255) / 256), dim3(256), 0, st, (const float*)F1, (const float*)F2, mlp_h, n9);
+                if (graph_mode || !(skip & 16)) r.lin(pm + ".down_proj.weight", mlp_h, F3, B);
+                hipLaunchKernelGGL(k_add_inplace, dim3(((size_t)B * HID + 255) / 256), dim3(256), 0, st, H, (const float*)F3, (size_t)B * HID);
+            }
+        }
+        hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H,
+                           is_v21 ? dfly_wf("output_norm.weight") : wf("model.dfly_layers.final_norm.weight"), Hf, Hf_h, HID, c.rms_eps);
+        if (is_v21) {
+            // DFly2.1 ALWAYS needs base logits lm_head(Hf[1..K]) in r.logits[0..K-1]
+            linear_h(st, lm.fmt, lmw, (int)lm.rows(), (int)lm.cols(), Hf_h + HID, r.logits, K);
+            if (N > 0) hipLaunchKernelGGL(k_dfly_topn, dim3(K), dim3(1024), 0, st, (const float*)r.logits, V, N, d_cand);
+        } else if (N > 0 && (graph_mode || !(skip & 2))) {
+            linear_h(st, lm.fmt, lmw, (int)lm.rows(), (int)lm.cols(), Hf_h + HID, r.logits, K);
+            hipLaunchKernelGGL(k_dfly_topn, dim3(K), dim3(1024), 0, st, (const float*)r.logits, V, N, d_cand);
+        }
+    }
+
+    // Shared per-slot correction emitter for both DFly2.1 (rank-128 logit_correction) and DFly2.0 (hidden_correction).
+    // When N > 0: fills d_cscore[0..N-1]; when N == 0: fills d_lc_delta[0..V-1] (v2.1) or r.logits[0..V-1] (v2.0).
+    // If out_tok_dev != nullptr: writes argmax token id into *out_tok_dev.
+    void emit_slot(int j, const int32_t* prev_dev, int N, float* conf_dst, int32_t* out_tok_dev) {
+        const int V = c.vocab;
+        const TInfo& emb = r.ti("model.embed_tokens.weight");
+        const TInfo& lm = r.ti("lm_head.weight");
+        const void* lmw = r.tw("lm_head.weight");
+        embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), prev_dev, Ec, 1);
+        if (is_v21) {
+            hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID),
+                               dfly_wf("dfly_logit_correction_hnorm.weight"), (const float*)Ec,
+                               dfly_wf("dfly_logit_correction_enorm.weight"), hcin, c.rms_eps);
+            dfly_lin("dfly_logit_correction_gate.weight", hcin, G, 1);
+            dfly_lin("dfly_logit_correction_up.weight", hcin, U, 1);
+            hipLaunchKernelGGL(k_swiglu_h, dim3((HID + 255) / 256), dim3(256), 0, st, (const float*)G, (const float*)U, act, (size_t)HID);
+            dfly_lin("dfly_logit_correction_down.weight", act, d_lc, 1);
+            hipLaunchKernelGGL(k_dfly21_conf_lc, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), (const float*)d_lc,
+                               dfly_wf("dfly_confidence.weight"), dfly_wf("dfly_confidence.bias"), d_lc_h, conf_dst, lc_rank);
+            const float sc = slot_scale_h[std::min(std::max(0, j - 1), DFLY_KMAX - 1)];
+            const TInfo& lco = dfly_ti("dfly_logit_correction_out.weight");
+            if (N > 0) {
+                const int32_t* cptr = d_cand + (size_t)(j - 1) * N;
+                hipLaunchKernelGGL(k_dfly21_gather_base, dim3((N + 255) / 256), dim3(256), 0, st,
+                                   (const float*)(r.logits + (size_t)(j - 1) * V), cptr, d_cscore, N);
+                gq::dfly_cand_score_gguf(st, lco.fmt, dfly_tw("dfly_logit_correction_out.weight"), lc_rank, cptr, d_lc_h, d_cscore, N, sc, true);
+                if (out_tok_dev)
+                    hipLaunchKernelGGL(k_dfly_cand_argmax, dim3(1), dim3(1024), 0, st, (const float*)d_cscore, cptr, N, out_tok_dev);
+            } else {
+                dfly_lin("dfly_logit_correction_out.weight", d_lc_h, d_lc_delta, 1);
+                hipLaunchKernelGGL(k_dfly21_add_scaled, dim3((V + 255) / 256), dim3(256), 0, st,
+                                   d_lc_delta, (const float*)(r.logits + (size_t)(j - 1) * V), (const float*)d_lc_delta, sc, V);
+                if (out_tok_dev)
+                    hipLaunchKernelGGL(k_argmax, dim3(1), dim3(1024), 0, st, (const float*)d_lc_delta, V, out_tok_dev);
+            }
+        } else {
+            const std::string pf = "model.dfly_layers.";
+            hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), wf(pf + "hidden_correction.hidden_norm.weight"), (const float*)Ec,
+                               wf(pf + "hidden_correction.embed_norm.weight"), hcin, c.rms_eps);
+            if (r.lm_ok_m(1) && lm_hc.d_jobs) {
+                linear_h_multi(st, lm_hc, hcin, 1);
+            } else {
+                r.lin(pf + "hidden_correction.gate_proj.weight", hcin, G, 1);
+                r.lin(pf + "hidden_correction.up_proj.weight", hcin, U, 1);
+            }
+            hipLaunchKernelGGL(k_swiglu_h, dim3((HID + 255) / 256), dim3(256), 0, st, (const float*)G, (const float*)U, act, (size_t)HID);
+            r.lin(pf + "hidden_correction.down_proj.weight", act, Dn, 1);
+            hipLaunchKernelGGL(k_dfly_corr, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), (const float*)Dn, wf(pf + "confidence_head.proj.weight"),
+                               wf(pf + "confidence_head.proj.bias"), hc_h, conf_dst);
+            if (N > 0) {
+                const int32_t* cptr = d_cand + (size_t)(j - 1) * N;
+                if (is_gguf_fmt(lm.fmt))
+                    gq::dfly_cand_score_gguf(st, lm.fmt, lmw, HID, cptr, hc_h, d_cscore, N, 1.0f, false);
+                else
+                    hipLaunchKernelGGL(k_dfly_cand_score, dim3((N + 7) / 8), dim3(256), 0, st, (const uint8_t*)lmw, cptr, (const __half*)hc_h, d_cscore, N);
+                if (out_tok_dev)
+                    hipLaunchKernelGGL(k_dfly_cand_argmax, dim3(1), dim3(1024), 0, st, (const float*)d_cscore, cptr, N, out_tok_dev);
+            } else {
+                linear_h(st, lm.fmt, lmw, (int)lm.rows(), (int)lm.cols(), hc_h, r.logits, 1);
+                if (out_tok_dev)
+                    hipLaunchKernelGGL(k_argmax, dim3(1), dim3(1024), 0, st, (const float*)r.logits, V, out_tok_dev);
+            }
+        }
+    }
+
     // Draft K tokens. y[1..K] and conf[1..K] (host) after a stream sync. Returns false when the target state does not allow it.
     bool draft(int a, int xa, int K, int* y, float* conf) {
         if (!can_draft(a, K)) return false;
         const double t0 = now_s();
         const int B = K + 1;
-        const int V = c.vocab;
         const int row = a - 1 - r.cap_p0;
         h_bids[0] = xa;
-        for (int i = 1; i <= K; ++i) h_bids[i] = DFLY_MASK_ID;
+        for (int i = 1; i <= K; ++i) h_bids[i] = mask_id;
         HCK(hipMemcpyAsync(d_bids, h_bids, B * 4, hipMemcpyHostToDevice, st));
         HCK(hipMemcpyAsync(d_chain, h_bids, 4, hipMemcpyHostToDevice, st));
+        const int N = std::min(rv, 1024);
 #if HY4_HAS_GRAPHS
         if (r.cuda_graph_on && !isolate && skip == 0 && !r.prof && !r.prof2 && !r.dump) {
             int lmask = 0;
@@ -610,7 +1089,7 @@ struct DFly2 {
             if (skd::lin_int8_mma()) skd::int8_act_buf().ensure((size_t)B * 16384, skd::lin_int8_mma() >= 2);
 #endif
             DgKey key{};
-            key.K = K; key.list_mask = lmask; key.s_causal = s_causal; key.rv = std::min(rv, 1024);
+            key.K = K; key.list_mask = lmask; key.s_causal = s_causal; key.rv = N;
             key.kv_is_host = r.kv_is_host ? 1 : 0;
             key.kv_q8 = r.kv_q8 ? 1 : 0;
             key.slots_sparse = r.slots_sparse;
@@ -623,6 +1102,7 @@ struct DFly2 {
 #endif
             key.mla_ws_gen = r.mla_ws_gen;
             key.bb_only = 0;
+            key.is_v21 = is_v21 ? 1 : 0;
             key.kv_gen = r.kv_gen;
             if (!dg_cache.empty() && dg_cache.front().key.kv_gen != r.kv_gen) dg_clear();
             hipGraphExec_t exec = nullptr;
@@ -632,86 +1112,10 @@ struct DFly2 {
                     if (dg_cache.front().exec) (void)hipGraphExecDestroy(dg_cache.front().exec);
                     dg_cache.erase(dg_cache.begin());
                 }
-                const std::string pf = "model.dfly_layers.";
-                const TInfo& emb = r.ti("model.embed_tokens.weight");
-                const TInfo& lm = r.ti("lm_head.weight");
-                const void* lmw = r.tw("lm_head.weight");
-                const int N = std::min(rv, 1024);
                 hipGraph_t gr = nullptr;
                 HCK(hipStreamBeginCapture(st, hipStreamCaptureModeThreadLocal));
-                embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_bids, H, B);
-                hipLaunchKernelGGL(k_dfly_h2f, dim3(1), dim3(256), 0, st, hprev_h, hprev_f, HID);
-                hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)H, wf(pf + "mtp_fusion.enorm.weight"), (const float*)hprev_f, wf(pf + "mtp_fusion.hnorm.weight"), hcin, c.rms_eps);
-                r.lin(pf + "mtp_fusion.eh_proj.weight", hcin, F1, 1);
-                hipLaunchKernelGGL(k_dfly_fuse, dim3(1), dim3(256), 0, st, H, wf(pf + "mtp_fusion.gate"), (const float*)F1);
-                for (int d = 0; d < 5; ++d) {
-                    const int L = DFLY_LAYERS[d];
-                    const std::string pa = pf + std::to_string(d) + ".self_attn";
-                    const std::string pm = pf + std::to_string(d) + ".mlp";
-                    const bool use_list = r.cap_list[d];
-                    __half* dcache = r.kcache[L];
-                    hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(pf + std::to_string(d) + ".input_layernorm.weight"), (float*)nullptr, hn, HID, c.rms_eps);
-                    const int daf = (r.lm_ok_m(B) && lm_attn[d].d_jobs) ? attn_fuse[d] : 0;
-                    if (daf > 0) linear_h_multi(st, lm_attn[d], hn, B);
-                    else r.lin(pa + ".q_a_proj.weight", hn, F1, B);
-                    hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)F1, wf(pa + ".q_a_layernorm.weight"), (float*)nullptr, qr_h, c.q_lora, c.rms_eps);
-                    r.lin(pa + ".q_b_proj.weight", qr_h, F2, B);
-                    if (daf == 0) r.lin(pa + ".kv_a_proj_with_mqa.weight", hn, F3, B);
-                    mla_write_kv_d(st, F3, wf(pa + ".kv_a_layernorm.weight"), dcache, r.slots_sparse, B, &d_dargs->a, 0, (float)c.theta_sparse, c.rms_eps, nullptr, r.kv_q8);
-                    const int kvfmt = r.ti(pa + ".kv_b_proj.weight").fmt;
-                    mla_prep_q_dec_d(st, kvfmt, r.tw(pa + ".kv_b_proj.weight"), F2, qa_h, B, 32, &d_dargs->a, (float)c.theta_sparse);
-                    if (daf < 3) r.lin(pa + ".linear_gate.weight", hn, F4, B);
-                    MlaAttnArgs ma;
-                    ma.M = B; ma.NH = 32; ma.p0 = a; ma.p0_dev = &d_dargs->a; ma.cache_slots = r.slots_sparse; ma.kv_q8 = r.kv_q8;
-                    if (use_list) {
-                        hipLaunchKernelGGL(k_dfly_lists_d, dim3(B), dim3(256), 0, st, (const int32_t*)r.dkeys[d], (const int32_t*)r.dnkc[d], r.index_topk, &d_dargs->a, &d_dargs->row, dlist, dnk, lstride);
-                        ma.mode = MLA_LIST; ma.keys = dlist; ma.nkeys = dnk; ma.kmax = lstride;
-                    } else {
-                        ma.mode = MLA_CAUSAL;
-                    }
-                    mla_attend(st, qa_h, dcache, wf(pa + ".learnable_sink_param"), ctx_h, ma, r.mla_ws, r.mla_ws_bytes);
-                    mla_vup_dec(st, kvfmt, r.tw(pa + ".kv_b_proj.weight"), ctx_h, F4, o_h, B, 32);
-                    r.lin(pa + ".o_proj.weight", o_h, F1, B);
-                    hipLaunchKernelGGL(k_dfly_rms_resid, dim3(B), dim3(256), 0, st, (const float*)F1, wf(pa + ".post_proj_norm.weight"), H, c.rms_eps);
-                    hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(pf + std::to_string(d) + ".post_attention_layernorm.weight"), (float*)nullptr, hn, HID, c.rms_eps);
-                    if (r.lm_ok_m(B) && mlp_fuse[d] == 2 && lm_mlp[d].d_jobs) {
-                        linear_h_multi(st, lm_mlp[d], hn, B);
-                    } else {
-                        r.lin(pm + ".gate_proj.weight", hn, F1, B);
-                        r.lin(pm + ".up_proj.weight", hn, F2, B);
-                    }
-                    const size_t n9 = (size_t)B * 9216;
-                    hipLaunchKernelGGL(k_swiglu_h, dim3((n9 + 255) / 256), dim3(256), 0, st, (const float*)F1, (const float*)F2, mlp_h, n9);
-                    r.lin(pm + ".down_proj.weight", mlp_h, F3, B);
-                    hipLaunchKernelGGL(k_add_inplace, dim3(((size_t)B * HID + 255) / 256), dim3(256), 0, st, H, (const float*)F3, (size_t)B * HID);
-                }
-                hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(pf + "final_norm.weight"), Hf, Hf_h, HID, c.rms_eps);
-                if (N > 0) {
-                    linear_h(st, lm.fmt, lmw, (int)lm.rows(), (int)lm.cols(), Hf_h + HID, r.logits, K);
-                    hipLaunchKernelGGL(k_dfly_topn, dim3(K), dim3(1024), 0, st, (const float*)r.logits, V, N, d_cand);
-                }
-                for (int j = 1; j <= K; ++j) {
-                    embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_chain + (j - 1), Ec, 1);
-                    hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), wf(pf + "hidden_correction.hidden_norm.weight"), (const float*)Ec,
-                                       wf(pf + "hidden_correction.embed_norm.weight"), hcin, c.rms_eps);
-                    if (r.lm_ok_m(1) && lm_hc.d_jobs) {
-                        linear_h_multi(st, lm_hc, hcin, 1);
-                    } else {
-                        r.lin(pf + "hidden_correction.gate_proj.weight", hcin, G, 1);
-                        r.lin(pf + "hidden_correction.up_proj.weight", hcin, U, 1);
-                    }
-                    hipLaunchKernelGGL(k_swiglu_h, dim3((HID + 255) / 256), dim3(256), 0, st, (const float*)G, (const float*)U, act, (size_t)HID);
-                    r.lin(pf + "hidden_correction.down_proj.weight", act, Dn, 1);
-                    hipLaunchKernelGGL(k_dfly_corr, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), (const float*)Dn, wf(pf + "confidence_head.proj.weight"),
-                                       wf(pf + "confidence_head.proj.bias"), hc_h, d_conf + j);
-                    if (N > 0) {
-                        hipLaunchKernelGGL(k_dfly_cand_score, dim3((N + 7) / 8), dim3(256), 0, st, (const uint8_t*)lmw, (const int32_t*)(d_cand + (size_t)(j - 1) * N), (const __half*)hc_h, d_cscore, N);
-                        hipLaunchKernelGGL(k_dfly_cand_argmax, dim3(1), dim3(1024), 0, st, (const float*)d_cscore, (const int32_t*)(d_cand + (size_t)(j - 1) * N), N, d_chain + j);
-                    } else {
-                        linear_h(st, lm.fmt, lmw, (int)lm.rows(), (int)lm.cols(), hc_h, r.logits, 1);
-                        hipLaunchKernelGGL(k_argmax, dim3(1), dim3(1024), 0, st, (const float*)r.logits, V, d_chain + j);
-                    }
-                }
+                emit_backbone(a, row, K, N, true);
+                for (int j = 1; j <= K; ++j) emit_slot(j, d_chain + (j - 1), N, d_conf + j, d_chain + j);
                 HCK(hipStreamEndCapture(st, &gr));
                 HCK(hipGraphInstantiate(&exec, gr, nullptr, nullptr, 0));
                 HCK(hipGraphDestroy(gr));
@@ -730,106 +1134,13 @@ struct DFly2 {
             return true;
         }
 #endif
-        const std::string pf = "model.dfly_layers.";
-        const TInfo& emb = r.ti("model.embed_tokens.weight");
-        embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_bids, H, B);
-        // slot 0: mtp_fusion
-        hipLaunchKernelGGL(k_dfly_h2f, dim3(1), dim3(256), 0, st, hprev_h, hprev_f, HID);
-        hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)H, wf(pf + "mtp_fusion.enorm.weight"), (const float*)hprev_f, wf(pf + "mtp_fusion.hnorm.weight"), hcin, c.rms_eps);
-        r.lin(pf + "mtp_fusion.eh_proj.weight", hcin, F1, 1);
-        hipLaunchKernelGGL(k_dfly_fuse, dim3(1), dim3(256), 0, st, H, wf(pf + "mtp_fusion.gate"), (const float*)F1);
-        // 5 layers
-        std::unique_ptr<Runner::PS> pl(new Runner::PS(&r, "dfly_layers"));
-        for (int d = 0; d < ((skip & 1) ? 0 : 5); ++d) {
-            const int L = DFLY_LAYERS[d];
-            const std::string pa = pf + std::to_string(d) + ".self_attn";
-            const std::string pm = pf + std::to_string(d) + ".mlp";
-            const bool use_list = r.cap_list[d];
-            __half* dcache = r.kcache[L];
-            if (isolate) {  // debug: work on a private copy of the target layer's cache so the target cache is never written by the drafter
-                const size_t by = mla_cache_bytes(r.slots_sparse, r.kv_q8);
-                if (!shadow[d]) HCK(hipMalloc((void**)&shadow[d], by));
-                HCK(hipMemcpyAsync(shadow[d], r.kcache[L], by, hipMemcpyDeviceToDevice, st));
-                dcache = shadow[d];
-            }
-            hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(pf + std::to_string(d) + ".input_layernorm.weight"), (float*)nullptr, hn, HID, c.rms_eps);
-            const int daf = (!(skip & 32) && lm_attn[d].d_jobs) ? attn_fuse[d] : 0;
-            if (daf > 0) linear_h_multi(st, lm_attn[d], hn, B);
-            else if (!(skip & 32)) r.lin(pa + ".q_a_proj.weight", hn, F1, B);  // [B][1024]
-            hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)F1, wf(pa + ".q_a_layernorm.weight"), (float*)nullptr, qr_h, c.q_lora, c.rms_eps);
-            if (!(skip & 32)) r.lin(pa + ".q_b_proj.weight", qr_h, F2, B);  // [B][8192]
-            if (daf == 0 && !(skip & 32)) r.lin(pa + ".kv_a_proj_with_mqa.weight", hn, F3, B);  // [B][576]
-            if (!(skip & 8)) mla_write_kv(st, F3, wf(pa + ".kv_a_layernorm.weight"), dcache, r.slots_sparse, B, a, 0, (float)c.theta_sparse, c.rms_eps, TreePos{}, r.kv_q8);
-            const int kvfmt = r.ti(pa + ".kv_b_proj.weight").fmt;
-            if (!(skip & 8)) mla_prep_q_dec(st, kvfmt, r.tw(pa + ".kv_b_proj.weight"), F2, qa_h, B, 32, a, (float)c.theta_sparse);
-            if (daf < 3 && !(skip & 32)) r.lin(pa + ".linear_gate.weight", hn, F4, B);  // [B][8192]
-            MlaAttnArgs ma;
-            ma.M = B;
-            ma.NH = 32;
-            ma.p0 = a;
-            ma.cache_slots = r.slots_sparse;
-            ma.kv_q8 = r.kv_q8;
-            if (use_list) {
-                hipLaunchKernelGGL(k_dfly_lists, dim3(B), dim3(256), 0, st, (const int32_t*)(r.dkeys[d] + (size_t)row * r.index_topk), (const int32_t*)(r.dnkc[d] + row), a, dlist, dnk, lstride);
-                ma.mode = MLA_LIST;
-                ma.keys = dlist;
-                ma.nkeys = dnk;
-                ma.kmax = lstride;
-            } else {
-                ma.mode = MLA_CAUSAL;
-            }
-            if (!(skip & 64)) r.ensure_mla_ws(mla_workspace_bytes(ma));
-            if (!(skip & 8)) mla_attend(st, qa_h, dcache, wf(pa + ".learnable_sink_param"), ctx_h, ma, r.mla_ws, r.mla_ws_bytes);
-            if (!(skip & 8)) mla_vup_dec(st, kvfmt, r.tw(pa + ".kv_b_proj.weight"), ctx_h, F4, o_h, B, 32);
-            if (!(skip & 32)) r.lin(pa + ".o_proj.weight", o_h, F1, B);  // [B][3072]
-            hipLaunchKernelGGL(k_dfly_rms_resid, dim3(B), dim3(256), 0, st, (const float*)F1, wf(pa + ".post_proj_norm.weight"), H, c.rms_eps);
-            // dense SwiGLU
-            hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(pf + std::to_string(d) + ".post_attention_layernorm.weight"), (float*)nullptr, hn, HID, c.rms_eps);
-            if (!(skip & 16)) {
-                if (mlp_fuse[d] == 2 && lm_mlp[d].d_jobs) linear_h_multi(st, lm_mlp[d], hn, B);
-                else {
-                    r.lin(pm + ".gate_proj.weight", hn, F1, B);  // [B][9216]
-                    r.lin(pm + ".up_proj.weight", hn, F2, B);
-                }
-            }
-            const size_t n9 = (size_t)B * 9216;
-            hipLaunchKernelGGL(k_swiglu_h, dim3((n9 + 255) / 256), dim3(256), 0, st, (const float*)F1, (const float*)F2, mlp_h, n9);
-            if (!(skip & 16)) r.lin(pm + ".down_proj.weight", mlp_h, F3, B);  // [B][3072]
-            hipLaunchKernelGGL(k_add_inplace, dim3(((size_t)B * HID + 255) / 256), dim3(256), 0, st, H, (const float*)F3, (size_t)B * HID);
+        {
+            std::unique_ptr<Runner::PS> pl(new Runner::PS(&r, "dfly_layers"));
+            emit_backbone(a, row, K, N, false);
         }
-        hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(pf + "final_norm.weight"), Hf, Hf_h, HID, c.rms_eps);
-        pl.reset();
-        // hidden_correction + lm_head, unrolled
-        Runner::PS pc(&r, "dfly_chain");
-        const TInfo& lm = r.ti("lm_head.weight");
-        const void* lmw = r.tw("lm_head.weight");
-        const int N = std::min(rv, 1024);
-        if (N > 0 && !(skip & 2)) {
-            // base logits of slots 1..K in ONE lm_head pass, candidate ids per slot
-            linear_h(st, lm.fmt, lmw, (int)lm.rows(), (int)lm.cols(), Hf_h + HID, r.logits, K);
-            hipLaunchKernelGGL(k_dfly_topn, dim3(K), dim3(1024), 0, st, (const float*)r.logits, V, N, d_cand);
-        }
-        for (int j = 1; j <= ((skip & 4) ? 0 : K); ++j) {
-            embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_chain + (j - 1), Ec, 1);
-            hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), wf(pf + "hidden_correction.hidden_norm.weight"), (const float*)Ec,
-                               wf(pf + "hidden_correction.embed_norm.weight"), hcin, c.rms_eps);
-            if (lm_hc.d_jobs) {
-                linear_h_multi(st, lm_hc, hcin, 1);
-            } else {
-                r.lin(pf + "hidden_correction.gate_proj.weight", hcin, G, 1);
-                r.lin(pf + "hidden_correction.up_proj.weight", hcin, U, 1);
-            }
-            hipLaunchKernelGGL(k_swiglu_h, dim3((HID + 255) / 256), dim3(256), 0, st, (const float*)G, (const float*)U, act, (size_t)HID);
-            r.lin(pf + "hidden_correction.down_proj.weight", act, Dn, 1);
-            hipLaunchKernelGGL(k_dfly_corr, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), (const float*)Dn, wf(pf + "confidence_head.proj.weight"),
-                               wf(pf + "confidence_head.proj.bias"), hc_h, d_conf + j);
-            if (N > 0) {
-                hipLaunchKernelGGL(k_dfly_cand_score, dim3((N + 7) / 8), dim3(256), 0, st, (const uint8_t*)lmw, (const int32_t*)(d_cand + (size_t)(j - 1) * N), (const __half*)hc_h, d_cscore, N);
-                hipLaunchKernelGGL(k_dfly_cand_argmax, dim3(1), dim3(1024), 0, st, (const float*)d_cscore, (const int32_t*)(d_cand + (size_t)(j - 1) * N), N, d_chain + j);
-            } else {
-                linear_h(st, lm.fmt, lmw, (int)lm.rows(), (int)lm.cols(), hc_h, r.logits, 1);
-                hipLaunchKernelGGL(k_argmax, dim3(1), dim3(1024), 0, st, (const float*)r.logits, V, d_chain + j);
-            }
+        {
+            Runner::PS pc(&r, "dfly_chain");
+            for (int j = 1; j <= ((skip & 4) ? 0 : K); ++j) emit_slot(j, d_chain + (j - 1), N, d_conf + j, d_chain + j);
         }
         HCK(hipMemcpyAsync(h_chain, d_chain, B * 4, hipMemcpyDeviceToHost, st));
         HCK(hipMemcpyAsync(h_conf, d_conf, B * 4, hipMemcpyDeviceToHost, st));
@@ -843,14 +1154,15 @@ struct DFly2 {
         return true;
     }
 
-    // Run the 5 DFly2 layers once for [xa, MASK x K] + batched base-logits top-N candidates (when N > 0).
+    // Run the 5 DFly2/DFly2.1 layers once for [xa, MASK x K] + batched base-logits top-N candidates (when N > 0).
     bool run_block_backbone(int a, int xa, int K, int& N_out) {
         if (!can_draft(a, K)) return false;
         const int B = K + 1;
-        const int V = c.vocab;
         const int row = a - 1 - r.cap_p0;
+        const int N = std::min(rv, 1024);
+        N_out = N;
         h_bids[0] = xa;
-        for (int i = 1; i <= K; ++i) h_bids[i] = DFLY_MASK_ID;
+        for (int i = 1; i <= K; ++i) h_bids[i] = mask_id;
         HCK(hipMemcpyAsync(d_bids, h_bids, B * 4, hipMemcpyHostToDevice, st));
 #if HY4_HAS_GRAPHS
         if (r.cuda_graph_on && !isolate && skip == 0 && !r.prof && !r.prof2 && !r.dump) {
@@ -864,8 +1176,6 @@ struct DFly2 {
 #if HY4_CUDA && HY4_MMA
             if (skd::lin_int8_mma()) skd::int8_act_buf().ensure((size_t)B * 16384, skd::lin_int8_mma() >= 2);
 #endif
-            const int N = std::min(rv, 1024);
-            N_out = N;
             DgKey key{};
             key.K = K; key.list_mask = lmask; key.s_causal = s_causal; key.rv = N;
             key.kv_is_host = r.kv_is_host ? 1 : 0;
@@ -880,6 +1190,7 @@ struct DFly2 {
 #endif
             key.mla_ws_gen = r.mla_ws_gen;
             key.bb_only = 1;
+            key.is_v21 = is_v21 ? 1 : 0;
             key.kv_gen = r.kv_gen;
             if (!dg_cache.empty() && dg_cache.front().key.kv_gen != r.kv_gen) dg_clear();
             hipGraphExec_t exec = nullptr;
@@ -889,63 +1200,9 @@ struct DFly2 {
                     if (dg_cache.front().exec) (void)hipGraphExecDestroy(dg_cache.front().exec);
                     dg_cache.erase(dg_cache.begin());
                 }
-                const std::string pf = "model.dfly_layers.";
-                const TInfo& emb = r.ti("model.embed_tokens.weight");
-                const TInfo& lm = r.ti("lm_head.weight");
-                const void* lmw = r.tw("lm_head.weight");
                 hipGraph_t gr = nullptr;
                 HCK(hipStreamBeginCapture(st, hipStreamCaptureModeThreadLocal));
-                embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_bids, H, B);
-                hipLaunchKernelGGL(k_dfly_h2f, dim3(1), dim3(256), 0, st, hprev_h, hprev_f, HID);
-                hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)H, wf(pf + "mtp_fusion.enorm.weight"), (const float*)hprev_f, wf(pf + "mtp_fusion.hnorm.weight"), hcin, c.rms_eps);
-                r.lin(pf + "mtp_fusion.eh_proj.weight", hcin, F1, 1);
-                hipLaunchKernelGGL(k_dfly_fuse, dim3(1), dim3(256), 0, st, H, wf(pf + "mtp_fusion.gate"), (const float*)F1);
-                for (int d = 0; d < 5; ++d) {
-                    const int L = DFLY_LAYERS[d];
-                    const std::string pa = pf + std::to_string(d) + ".self_attn";
-                    const std::string pm = pf + std::to_string(d) + ".mlp";
-                    const bool use_list = r.cap_list[d];
-                    __half* dcache = r.kcache[L];
-                    hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(pf + std::to_string(d) + ".input_layernorm.weight"), (float*)nullptr, hn, HID, c.rms_eps);
-                    const int daf = (r.lm_ok_m(B) && lm_attn[d].d_jobs) ? attn_fuse[d] : 0;
-                    if (daf > 0) linear_h_multi(st, lm_attn[d], hn, B);
-                    else r.lin(pa + ".q_a_proj.weight", hn, F1, B);
-                    hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)F1, wf(pa + ".q_a_layernorm.weight"), (float*)nullptr, qr_h, c.q_lora, c.rms_eps);
-                    r.lin(pa + ".q_b_proj.weight", qr_h, F2, B);
-                    if (daf == 0) r.lin(pa + ".kv_a_proj_with_mqa.weight", hn, F3, B);
-                    mla_write_kv_d(st, F3, wf(pa + ".kv_a_layernorm.weight"), dcache, r.slots_sparse, B, &d_dargs->a, 0, (float)c.theta_sparse, c.rms_eps, nullptr, r.kv_q8);
-                    const int kvfmt = r.ti(pa + ".kv_b_proj.weight").fmt;
-                    mla_prep_q_dec_d(st, kvfmt, r.tw(pa + ".kv_b_proj.weight"), F2, qa_h, B, 32, &d_dargs->a, (float)c.theta_sparse);
-                    if (daf < 3) r.lin(pa + ".linear_gate.weight", hn, F4, B);
-                    MlaAttnArgs ma;
-                    ma.M = B; ma.NH = 32; ma.p0 = a; ma.p0_dev = &d_dargs->a; ma.cache_slots = r.slots_sparse; ma.kv_q8 = r.kv_q8;
-                    if (use_list) {
-                        hipLaunchKernelGGL(k_dfly_lists_d, dim3(B), dim3(256), 0, st, (const int32_t*)r.dkeys[d], (const int32_t*)r.dnkc[d], r.index_topk, &d_dargs->a, &d_dargs->row, dlist, dnk, lstride);
-                        ma.mode = MLA_LIST; ma.keys = dlist; ma.nkeys = dnk; ma.kmax = lstride;
-                    } else {
-                        ma.mode = MLA_CAUSAL;
-                    }
-                    mla_attend(st, qa_h, dcache, wf(pa + ".learnable_sink_param"), ctx_h, ma, r.mla_ws, r.mla_ws_bytes);
-                    mla_vup_dec(st, kvfmt, r.tw(pa + ".kv_b_proj.weight"), ctx_h, F4, o_h, B, 32);
-                    r.lin(pa + ".o_proj.weight", o_h, F1, B);
-                    hipLaunchKernelGGL(k_dfly_rms_resid, dim3(B), dim3(256), 0, st, (const float*)F1, wf(pa + ".post_proj_norm.weight"), H, c.rms_eps);
-                    hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(pf + std::to_string(d) + ".post_attention_layernorm.weight"), (float*)nullptr, hn, HID, c.rms_eps);
-                    if (r.lm_ok_m(B) && mlp_fuse[d] == 2 && lm_mlp[d].d_jobs) {
-                        linear_h_multi(st, lm_mlp[d], hn, B);
-                    } else {
-                        r.lin(pm + ".gate_proj.weight", hn, F1, B);
-                        r.lin(pm + ".up_proj.weight", hn, F2, B);
-                    }
-                    const size_t n9 = (size_t)B * 9216;
-                    hipLaunchKernelGGL(k_swiglu_h, dim3((n9 + 255) / 256), dim3(256), 0, st, (const float*)F1, (const float*)F2, mlp_h, n9);
-                    r.lin(pm + ".down_proj.weight", mlp_h, F3, B);
-                    hipLaunchKernelGGL(k_add_inplace, dim3(((size_t)B * HID + 255) / 256), dim3(256), 0, st, H, (const float*)F3, (size_t)B * HID);
-                }
-                hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(pf + "final_norm.weight"), Hf, Hf_h, HID, c.rms_eps);
-                if (N > 0) {
-                    linear_h(st, lm.fmt, lmw, (int)lm.rows(), (int)lm.cols(), Hf_h + HID, r.logits, K);
-                    hipLaunchKernelGGL(k_dfly_topn, dim3(K), dim3(1024), 0, st, (const float*)r.logits, V, N, d_cand);
-                }
+                emit_backbone(a, row, K, N, true);
                 HCK(hipStreamEndCapture(st, &gr));
                 HCK(hipGraphInstantiate(&exec, gr, nullptr, nullptr, 0));
                 HCK(hipGraphDestroy(gr));
@@ -959,122 +1216,36 @@ struct DFly2 {
             return true;
         }
 #endif
-        const std::string pf = "model.dfly_layers.";
-        const TInfo& emb = r.ti("model.embed_tokens.weight");
-        embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_bids, H, B);
-        hipLaunchKernelGGL(k_dfly_h2f, dim3(1), dim3(256), 0, st, hprev_h, hprev_f, HID);
-        hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)H, wf(pf + "mtp_fusion.enorm.weight"), (const float*)hprev_f, wf(pf + "mtp_fusion.hnorm.weight"), hcin, c.rms_eps);
-        r.lin(pf + "mtp_fusion.eh_proj.weight", hcin, F1, 1);
-        hipLaunchKernelGGL(k_dfly_fuse, dim3(1), dim3(256), 0, st, H, wf(pf + "mtp_fusion.gate"), (const float*)F1);
-        std::unique_ptr<Runner::PS> pl(new Runner::PS(&r, "dfly_layers"));
-        for (int d = 0; d < ((skip & 1) ? 0 : 5); ++d) {
-            const int L = DFLY_LAYERS[d];
-            const std::string pa = pf + std::to_string(d) + ".self_attn";
-            const std::string pm = pf + std::to_string(d) + ".mlp";
-            const bool use_list = r.cap_list[d];
-            __half* dcache = r.kcache[L];
-            if (isolate) {
-                const size_t by = mla_cache_bytes(r.slots_sparse, r.kv_q8);
-                if (!shadow[d]) HCK(hipMalloc((void**)&shadow[d], by));
-                HCK(hipMemcpyAsync(shadow[d], r.kcache[L], by, hipMemcpyDeviceToDevice, st));
-                dcache = shadow[d];
-            }
-            hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(pf + std::to_string(d) + ".input_layernorm.weight"), (float*)nullptr, hn, HID, c.rms_eps);
-            const int daf = (!(skip & 32) && lm_attn[d].d_jobs) ? attn_fuse[d] : 0;
-            if (daf > 0) linear_h_multi(st, lm_attn[d], hn, B);
-            else if (!(skip & 32)) r.lin(pa + ".q_a_proj.weight", hn, F1, B);
-            hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)F1, wf(pa + ".q_a_layernorm.weight"), (float*)nullptr, qr_h, c.q_lora, c.rms_eps);
-            if (!(skip & 32)) r.lin(pa + ".q_b_proj.weight", qr_h, F2, B);
-            if (daf == 0 && !(skip & 32)) r.lin(pa + ".kv_a_proj_with_mqa.weight", hn, F3, B);
-            if (!(skip & 8)) mla_write_kv(st, F3, wf(pa + ".kv_a_layernorm.weight"), dcache, r.slots_sparse, B, a, 0, (float)c.theta_sparse, c.rms_eps, TreePos{}, r.kv_q8);
-            const int kvfmt = r.ti(pa + ".kv_b_proj.weight").fmt;
-            if (!(skip & 8)) mla_prep_q_dec(st, kvfmt, r.tw(pa + ".kv_b_proj.weight"), F2, qa_h, B, 32, a, (float)c.theta_sparse);
-            if (daf < 3 && !(skip & 32)) r.lin(pa + ".linear_gate.weight", hn, F4, B);
-            MlaAttnArgs ma;
-            ma.M = B;
-            ma.NH = 32;
-            ma.p0 = a;
-            ma.cache_slots = r.slots_sparse;
-            ma.kv_q8 = r.kv_q8;
-            if (use_list) {
-                hipLaunchKernelGGL(k_dfly_lists, dim3(B), dim3(256), 0, st, (const int32_t*)(r.dkeys[d] + (size_t)row * r.index_topk), (const int32_t*)(r.dnkc[d] + row), a, dlist, dnk, lstride);
-                ma.mode = MLA_LIST;
-                ma.keys = dlist;
-                ma.nkeys = dnk;
-                ma.kmax = lstride;
-            } else {
-                ma.mode = MLA_CAUSAL;
-            }
-            if (!(skip & 64)) r.ensure_mla_ws(mla_workspace_bytes(ma));
-            if (!(skip & 8)) mla_attend(st, qa_h, dcache, wf(pa + ".learnable_sink_param"), ctx_h, ma, r.mla_ws, r.mla_ws_bytes);
-            if (!(skip & 8)) mla_vup_dec(st, kvfmt, r.tw(pa + ".kv_b_proj.weight"), ctx_h, F4, o_h, B, 32);
-            if (!(skip & 32)) r.lin(pa + ".o_proj.weight", o_h, F1, B);
-            hipLaunchKernelGGL(k_dfly_rms_resid, dim3(B), dim3(256), 0, st, (const float*)F1, wf(pa + ".post_proj_norm.weight"), H, c.rms_eps);
-            hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(pf + std::to_string(d) + ".post_attention_layernorm.weight"), (float*)nullptr, hn, HID, c.rms_eps);
-            if (!(skip & 16)) {
-                if (mlp_fuse[d] == 2 && lm_mlp[d].d_jobs) linear_h_multi(st, lm_mlp[d], hn, B);
-                else {
-                    r.lin(pm + ".gate_proj.weight", hn, F1, B);
-                    r.lin(pm + ".up_proj.weight", hn, F2, B);
-                }
-            }
-            const size_t n9 = (size_t)B * 9216;
-            hipLaunchKernelGGL(k_swiglu_h, dim3((n9 + 255) / 256), dim3(256), 0, st, (const float*)F1, (const float*)F2, mlp_h, n9);
-            if (!(skip & 16)) r.lin(pm + ".down_proj.weight", mlp_h, F3, B);
-            hipLaunchKernelGGL(k_add_inplace, dim3(((size_t)B * HID + 255) / 256), dim3(256), 0, st, H, (const float*)F3, (size_t)B * HID);
+        {
+            std::unique_ptr<Runner::PS> pl(new Runner::PS(&r, "dfly_layers"));
+            emit_backbone(a, row, K, N, false);
         }
-        hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H, wf(pf + "final_norm.weight"), Hf, Hf_h, HID, c.rms_eps);
-        pl.reset();
-        const int N = std::min(rv, 1024);
-        N_out = N;
-        if (N > 0 && !(skip & 2)) {
-            const TInfo& lm = r.ti("lm_head.weight");
-            linear_h(st, lm.fmt, r.tw("lm_head.weight"), (int)lm.rows(), (int)lm.cols(), Hf_h + HID, r.logits, K);
-            hipLaunchKernelGGL(k_dfly_topn, dim3(K), dim3(1024), 0, st, (const float*)r.logits, V, N, d_cand);
-            HCK(hipMemcpyAsync(h_cand, d_cand, (size_t)K * N * 4, hipMemcpyDeviceToHost, st));
-        }
+        if (N > 0 && !(skip & 2)) HCK(hipMemcpyAsync(h_cand, d_cand, (size_t)K * N * 4, hipMemcpyDeviceToHost, st));
         return true;
     }
 
-    // Evaluate ONE hidden_correction + lm_head slot j (1..K) given previous token prev_tok.
+    // Evaluate ONE correction + candidate/full logit slot j (1..K) given previous token prev_tok.
     // Returns confidence; fills cand scores in h_cscore[0..N-1] (if N > 0) or full logits in full_lg (if N == 0).
     float eval_slot_host(int j, int32_t prev_tok, int N, std::vector<float>& full_lg) {
-        const std::string pf = "model.dfly_layers.";
-        const TInfo& emb = r.ti("model.embed_tokens.weight");
-        const TInfo& lm = r.ti("lm_head.weight");
-        const void* lmw = r.tw("lm_head.weight");
         h_chain[0] = prev_tok;
         HCK(hipMemcpyAsync(d_prev_one, h_chain, 4, hipMemcpyHostToDevice, st));
-#if HY4_CUDA
+#if HY4_HAS_GRAPHS
         if (N > 0 && j >= 1 && j <= DFLY_KMAX && r.cuda_graph_on && !r.prof && !r.prof2 && !r.dump) {
             if (dg_eval_rv != N || dg_eval_kv_gen != r.kv_gen) {
                 for (int k = 0; k <= DFLY_KMAX; ++k)
-                    if (dg_eval[k]) { (void)cudaGraphExecDestroy(dg_eval[k]); dg_eval[k] = nullptr; }
+                    if (dg_eval[k]) { (void)hipGraphExecDestroy(dg_eval[k]); dg_eval[k] = nullptr; }
                 dg_eval_rv = N;
                 dg_eval_kv_gen = r.kv_gen;
             }
             if (!dg_eval[j]) {
-                cudaGraph_t gr = nullptr;
-                HCK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-                embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_prev_one, Ec, 1);
-                hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), wf(pf + "hidden_correction.hidden_norm.weight"), (const float*)Ec,
-                                   wf(pf + "hidden_correction.embed_norm.weight"), hcin, c.rms_eps);
-                if (lm_hc.d_jobs) {
-                    linear_h_multi(st, lm_hc, hcin, 1);
-                } else {
-                    r.lin(pf + "hidden_correction.gate_proj.weight", hcin, G, 1);
-                    r.lin(pf + "hidden_correction.up_proj.weight", hcin, U, 1);
-                }
-                hipLaunchKernelGGL(k_swiglu_h, dim3((HID + 255) / 256), dim3(256), 0, st, (const float*)G, (const float*)U, act, (size_t)HID);
-                r.lin(pf + "hidden_correction.down_proj.weight", act, Dn, 1);
-                hipLaunchKernelGGL(k_dfly_corr, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), (const float*)Dn, wf(pf + "confidence_head.proj.weight"),
-                                   wf(pf + "confidence_head.proj.bias"), hc_h, d_conf);
-                hipLaunchKernelGGL(k_dfly_cand_score, dim3((N + 7) / 8), dim3(256), 0, st, (const uint8_t*)lmw, (const int32_t*)(d_cand + (size_t)(j - 1) * N), (const __half*)hc_h, d_cscore, N);
-                HCK(cudaStreamEndCapture(st, &gr));
-                HCK(cudaGraphInstantiate(&dg_eval[j], gr, nullptr, nullptr, 0));
-                HCK(cudaGraphDestroy(gr));
+                hipGraph_t gr = nullptr;
+                HCK(hipStreamBeginCapture(st, hipStreamCaptureModeThreadLocal));
+                emit_slot(j, d_prev_one, N, d_conf, nullptr);
+                HCK(hipStreamEndCapture(st, &gr));
+                HCK(hipGraphInstantiate(&dg_eval[j], gr, nullptr, nullptr, 0));
+                HCK(hipGraphDestroy(gr));
             }
-            HCK(cudaGraphLaunch(dg_eval[j], st));
+            HCK(hipGraphLaunch(dg_eval[j], st));
             HCK(hipMemcpyAsync(h_cscore, d_cscore, (size_t)N * 4, hipMemcpyDeviceToHost, st));
             HCK(hipMemcpyAsync(h_conf, d_conf, 4, hipMemcpyDeviceToHost, st));
             HCK(hipStreamSynchronize(st));
@@ -1082,28 +1253,14 @@ struct DFly2 {
             return h_conf[0];
         }
 #endif
-        embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), d_prev_one, Ec, 1);
-        hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), wf(pf + "hidden_correction.hidden_norm.weight"), (const float*)Ec,
-                           wf(pf + "hidden_correction.embed_norm.weight"), hcin, c.rms_eps);
-        if (lm_hc.d_jobs) {
-            linear_h_multi(st, lm_hc, hcin, 1);
-        } else {
-            r.lin(pf + "hidden_correction.gate_proj.weight", hcin, G, 1);
-            r.lin(pf + "hidden_correction.up_proj.weight", hcin, U, 1);
-        }
-        hipLaunchKernelGGL(k_swiglu_h, dim3((HID + 255) / 256), dim3(256), 0, st, (const float*)G, (const float*)U, act, (size_t)HID);
-        r.lin(pf + "hidden_correction.down_proj.weight", act, Dn, 1);
-        hipLaunchKernelGGL(k_dfly_corr, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), (const float*)Dn, wf(pf + "confidence_head.proj.weight"),
-                           wf(pf + "confidence_head.proj.bias"), hc_h, d_conf);
+        emit_slot(j, d_prev_one, N, d_conf, nullptr);
         if (N > 0) {
-            hipLaunchKernelGGL(k_dfly_cand_score, dim3((N + 7) / 8), dim3(256), 0, st, (const uint8_t*)lmw, (const int32_t*)(d_cand + (size_t)(j - 1) * N), (const __half*)hc_h, d_cscore, N);
             HCK(hipMemcpyAsync(h_cscore, d_cscore, (size_t)N * 4, hipMemcpyDeviceToHost, st));
             HCK(hipMemcpyAsync(h_conf, d_conf, 4, hipMemcpyDeviceToHost, st));
             HCK(hipStreamSynchronize(st));
         } else {
-            linear_h(st, lm.fmt, lmw, (int)lm.rows(), (int)lm.cols(), hc_h, r.logits, 1);
             full_lg.resize((size_t)c.vocab);
-            HCK(hipMemcpyAsync(full_lg.data(), r.logits, (size_t)c.vocab * 4, hipMemcpyDeviceToHost, st));
+            HCK(hipMemcpyAsync(full_lg.data(), is_v21 ? d_lc_delta : r.logits, (size_t)c.vocab * 4, hipMemcpyDeviceToHost, st));
             HCK(hipMemcpyAsync(h_conf, d_conf, 4, hipMemcpyDeviceToHost, st));
             HCK(hipStreamSynchronize(st));
         }
@@ -1121,10 +1278,64 @@ struct DFly2 {
     bool draft_tree(int a, int xa, int K, TreeSpec& tree, float* node_conf, float* node_reach, const SampleOpts* samp, const std::vector<int32_t>* tok_hist, std::mt19937_64* rng,
                     std::vector<SparseDist>* node_qdist, float early_cut, bool enable_tree, const std::function<double(float)>& pcal_fn) {
         const double t0 = now_s();
+        const bool prob_mode = samp != nullptr && (!samp->greedy() || samp->penalties());
+        if (is_mtp && mtp) {
+            if (!mtp->can_draft(a)) return false;
+            const int steps = std::min(K, 3);
+            tree = TreeSpec{};
+            tree.M = 1;
+            tree.tok[0] = xa;
+            tree.parent[0] = -1;
+            tree.depth[0] = 0;
+            node_conf[0] = 1.0f;
+            node_reach[0] = 1.0f;
+            if (node_qdist) { node_qdist->clear(); node_qdist->resize(1); }
+            int32_t cur_tok = xa;
+            float reach = 1.0f;
+            std::vector<float> lg_host((size_t)c.vocab);
+            std::vector<int32_t> hcur;
+            if (prob_mode && tok_hist) hcur = *tok_hist;
+            for (int j = 1; j <= steps; ++j) {
+                if (!mtp->step_one(a - 1 + (j - 1), cur_tok)) break;
+                int32_t y_tok = 0;
+                float cf = 0.72f;
+                SparseDist qdist;
+                if (!prob_mode) {
+                    hipLaunchKernelGGL(k_argmax, dim3(1), dim3(1024), 0, st, (const float*)r.logits, c.vocab, r.d_argmax);
+                    HCK(hipMemcpyAsync(mtp->h_arg, r.d_argmax, 4, hipMemcpyDeviceToHost, st));
+                    HCK(hipStreamSynchronize(st));
+                    y_tok = mtp->h_arg[0];
+                } else {
+                    HCK(hipMemcpyAsync(lg_host.data(), r.logits, (size_t)c.vocab * 4, hipMemcpyDeviceToHost, st));
+                    HCK(hipStreamSynchronize(st));
+                    static const std::vector<int32_t> empty_h;
+                    compute_dist_full(lg_host.data(), c.vocab, *samp, tok_hist ? hcur : empty_h, qdist);
+                    if (qdist.empty()) break;
+                    y_tok = sample_from_dist(qdist, *rng);
+                    cf = (float)std::clamp(dist_prob_of(qdist, y_tok), 0.15, 0.95);
+                    if (tok_hist) hcur.push_back(y_tok);
+                }
+                const float p_acc = (float)std::clamp(pcal_fn(cf), 0.05, 0.95);
+                reach *= p_acc;
+                const int idx = tree.M++;
+                tree.tok[idx] = y_tok;
+                tree.parent[idx] = (int8_t)(idx - 1);
+                tree.depth[idx] = (uint8_t)j;
+                node_conf[idx] = cf;
+                node_reach[idx] = reach;
+                if (node_qdist) node_qdist->push_back(std::move(qdist));
+                ++n_chain_evals;
+                cur_tok = y_tok;
+                if (early_cut > 0.f && reach < early_cut) { ++n_early_exits; break; }
+            }
+            tree.build_anc();
+            t_draft += now_s() - t0;
+            ++n_draft;
+            return true;
+        }
         int N = 0;
         if (!run_block_backbone(a, xa, K, N)) return false;
         Runner::PS pc(&r, "dfly_chain");
-        const bool prob_mode = samp != nullptr && (!samp->greedy() || samp->penalties());
         tree = TreeSpec{};
         tree.M = 1;
         tree.tok[0] = xa;

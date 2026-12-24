@@ -443,6 +443,12 @@ public:
             }
             d.snap_h(u);
             if (is_branched) r.commit_tree_path(a, path, n);
+            if (n < Kp || is_branched) {
+                // Speculative rewind / branch commit: cancel any speculative Engram prefetch and restore exact committed 2-token carry!
+                std::vector<int32_t> committed(tok.begin(), tok.begin() + (size_t)a + 1);
+                for (int i = 1; i <= n; ++i) committed.push_back(tr.tok[path[i]]);
+                r.cancel_engram_prefetch(committed.data(), a + 1 + n);
+            }
             if (cfg.check && !prob_mode) {
                 // diagnostic: recompute rows 0..n one token at a time and compare them with the window's rows (bitwise); vcache already flushed & frozen before verify
                 std::vector<float> wl((size_t)T * V), sl(V);
