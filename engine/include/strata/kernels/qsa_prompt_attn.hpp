@@ -63,4 +63,9 @@ bool qsa_prompt_attn_matrix_cores_requested();
 /// has the matrix-core attention on by default on Windows) keeps the 96-slot ring of 0.2.10.
 bool qsa_prompt_attn_matrix_cores_gfx12();
 
+#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+bool qsa_prompt_attn_rdna2(const float* q, uint16_t* q16, int16_t* q_lo, const QsaAttnPools& pools, const int32_t* ids,
+                           const int32_t* steps, int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
+#endif
+
 }  // namespace strata::kernels

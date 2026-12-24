@@ -1885,6 +1885,7 @@ struct Prefill::Impl {
     // QSA
     float *Kc = nullptr, *Vc = nullptr, *Qf = nullptr, *q = nullptr, *idx_raw = nullptr, *q_idx = nullptr, *attn = nullptr;
     uint16_t* attn_h = nullptr;
+    int16_t* q_lo = nullptr;
     int32_t* steps_dev = nullptr;
     std::vector<int32_t> steps_host;
     PinnedUpload steps_up;
@@ -3483,6 +3484,9 @@ bool Prefill::carve(size_t T, void* alloc) {
             m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
             m.attn_scratch = b.take<float>((size_t) m.attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
         }
+#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+        m.q_lo = Gemm::rdna2_prompt() ? b.take<int16_t>(T * kQW, ok) : nullptr;
+#endif
         Alloc c;
         c.base = base; c.cap = region; c.owned = &m.owned;
         m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * K, ok); m.ids = c.take<int32_t>(T * K, ok);
@@ -7341,7 +7345,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // STRATA_PATTN_SM60=1 (qsa_pattn.hpp, sm_6x, int8 K/V): the decode kernels' output bit for bit from a
                     // score kernel and a value kernel that merges as it folds (no partials, no merge kernel), ~100
                     // queries a batch in the same scratch; any refusal or launch failure runs the loop below
-                    if (!gated && !pruned_rows && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+                    const bool rdna2_attn = m.q_lo && !gated && !pruned_rows && !old_attn &&
+                        strata::kernels::qsa_prompt_attn_rdna2(m.q, m.attn_h, m.q_lo, pools, m.sel_ids, m.steps_dev,
+                                                              m.cap, s, m.attn, T, m.cs);
+#else
+                    constexpr bool rdna2_attn = false;
+#endif
+                    if (!gated && !pruned_rows && !rdna2_attn && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                                         m.attn, T, m.cs)))
 #if !defined(STRATA_GPU_METAL)   // qsa_pattn.cu is in the CUDA / HIP kernel library only
                         if (!(strata::kernels::pattn_mode() != 0 &&
