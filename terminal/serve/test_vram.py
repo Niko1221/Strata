@@ -26,7 +26,7 @@ class VramEngine(ResidentEngine):
         self.calls.append(reserve_mib)
         self.devices.append(device)
         if not self.elastic:
-            raise ValueError("VRAM needs an engine started with --vram-elastic (one NVIDIA GPU, --serve)")
+            raise ValueError("VRAM needs an enabled elastic expert cache (--vram-elastic, --serve)")
         r = 700 if reserve_mib is None else reserve_mib
         out = {"reserve_mib": r, "expert_slots": max(100, 4000 - r), "expert_cache_mib": max(500, 6000 - r),
                "expert_cache_full_mib": 6000, "vram_free_mib": r, "prompt_chunk": 4096}
@@ -60,6 +60,16 @@ class EngineCommand(unittest.TestCase):
         e = self.engine(["VRAM reserve_mib=700 expert_slots=3700\n"])
         e.vram(None)
         self.assertEqual(e.proc.stdin.getvalue(), "VRAM\n")
+
+    def test_shared_hip_info_replaces_snapshot_before_done(self):
+        e = self.engine(["VRAM reserve_mib=8192 expert_slots=8300 vram_free_mib=8704 hip_shared=1"])
+        original = e.vram(8192)
+        e._update_info("INFO expert_slots=7943 kv_cells=98304 hip_shared=1 vram_free_mib=8468 reserve_mib=8192")
+        self.assertEqual(original["expert_slots"], 8300)
+        self.assertEqual(e.info["vram"]["expert_slots"], 7943)
+        self.assertEqual(e.info["vram"]["kv_cells"], 98304)
+        e._update_info("INFO expert_slots=1 experts=2")
+        self.assertEqual(e.info["vram"]["expert_slots"], 7943)
 
     def test_the_line_for_one_device(self):
         e = self.engine(["VRAM reserve_mib=2048 expert_slots=900 expert_cache_mib=1536 expert_cache_full_mib=4900 "
@@ -119,6 +129,22 @@ class Route(unittest.TestCase):
             response = error
         with response:
             return response.status, json.loads(response.read().decode())
+
+    def test_live_hip_free_and_engine_fallback(self):
+        self.engine.loaded = True
+        self.engine.info["vram"] = dict(hip_shared=1, reserve_mib=8192, vram_free_mib=8468)
+        with mock.patch.object(self.svc, "free_vram_mib", return_value=124):
+            row = self.request("/v1/status")[1]["vram"]
+            self.assertEqual((row["vram_free_mib"], row["engine_free_mib"]), (124, 8468))
+        with mock.patch.object(self.svc, "free_vram_mib", return_value=None):
+            self.assertEqual(self.request("/v1/status")[1]["vram"]["vram_free_mib"], 8468)
+
+    def test_unloaded_shared_hip_has_no_stale_slots(self):
+        self.engine.loaded = False
+        self.engine.info["vram"] = dict(hip_shared=1, reserve_mib=24364, expert_slots=1012, kv_cells=16384)
+        row = self.request("/v1/status")[1]
+        self.assertFalse(row["loaded"])
+        self.assertEqual(row["vram"], {"elastic": False})
 
     def test_resize_and_status(self):
         self.engine.loaded = True

@@ -1332,6 +1332,9 @@ class StrataEngine:
         for kv in line.split()[1:]:
             k, _, v = kv.partition("=")
             fields[k] = int(v) if v.lstrip("-").isdigit() else v
+        if fields.get("hip_shared") == 1:
+            # A complete snapshot before DONE. Do not mutate a previous POST /v1/vram reply.
+            self.info["vram"] = fields.copy()
         self.info.update(fields)
 
     def _route_dsv41_multi(self, line, slot_q, slot_busy, rids) -> bool:
@@ -6946,10 +6949,26 @@ class Service:
                 f"# HELP {refused} Conversations the cache did not park, by reason\n# TYPE {refused} counter\n" +
                 "".join(f'{refused}{{reason="{r}"}} {n}\n' for r, n in sorted(cc["refused"].items())))
 
+    def _vram_status(self, loaded):
+        info = getattr(self.engine, "info", {}) or {}
+        vram = dict(info.get("vram") or {}, elastic=bool(info.get("vram_elastic")))
+        if vram.get("hip_shared") == 1:
+            if not loaded:
+                # The last INFO describes the old process, including slots which no longer exist.
+                return {"elastic": False}
+            # The engine reports slots and hipMemGetInfo at request boundaries. Other applications
+            # can allocate on this card between requests, so also sample amdgpu at poll time.
+            free = self.free_vram_mib()
+            if free is not None:
+                vram["engine_free_mib"] = vram.get("vram_free_mib")
+                vram["vram_free_mib"] = free
+        return vram
+
     def v1_status(self) -> dict:
         """GET /v1/status: what this server is and does, for a client that would rather ask than guess (a front-end
         that polls its OpenAI-compatible server's status, collabosm's for one): the model and its window, images,
         the APIs, what is running, and the last request's timings in llama.cpp's names.  /metrics has the rest."""
+        loaded = self.loaded()
         with self.status_lock:
             s, totals = dict(self.status), dict(self.totals)
             last_t, last_at = (dict(self.last_timings) if self.last_timings else None), self.last_request_at
@@ -6964,7 +6983,7 @@ class Service:
         images = self.has_vision()
         return {
             "service": "strata", "model": self.model,
-            "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
+            "loaded": loaded, "auto_load": hasattr(self.engine, "restart"),
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate",
                                   "constrained_decoding": False, "stream_buffered": True},
             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
@@ -6985,8 +7004,7 @@ class Service:
                if getattr(self.engine, "ling32_engine", False) is True else {}),
             **({"nemochonk": nemochonk_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals)}
                if getattr(self.engine, "nemochonk_engine", False) is True else {}),
-            "vram": dict((getattr(self.engine, "info", {}) or {}).get("vram") or {},
-                         elastic=bool((getattr(self.engine, "info", {}) or {}).get("vram_elastic"))),
+            "vram": self._vram_status(loaded),
             "machine": {
                 "at": int(time.time()),
                 "gpu": {"name": static.get("gpu_name"), "used_mib": scaled(hw.get("gpu_mem_used"), 2 ** 20),

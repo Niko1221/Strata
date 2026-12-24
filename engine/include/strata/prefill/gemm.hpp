@@ -25,6 +25,9 @@ class Gemm {
 public:
     Gemm() = default;
     ~Gemm();
+#if defined(STRATA_USE_HIP) && defined(__linux__) && !defined(STRATA_HIP_GFX906)
+    bool pause_w16(bool pause);  // only on a synchronized device between requests
+#endif
     Gemm(const Gemm&) = delete;
     Gemm& operator=(const Gemm&) = delete;
 
