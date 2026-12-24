@@ -579,6 +579,288 @@ inline void launch_q6k_soa16_prefill_g(sycl::queue& q, const uint8_t* W_soa16, c
         });
 }
 
+// =============================================================================
+// 4. Wave-2 Prefill v2 for Q4_0 (2), IQ4_XS (23), FastIQ2_XXS (50), FastIQ2_S16 (51),
+//    FastIQ3_XXS (52), FastIQ3_S (53) on Glimmer SOA-16 tiles (GRF128, 0 B spill)
+// =============================================================================
+template <int L>
+W2_FN es::simd<uint32_t, L> iq4_lut_bfn_w2(es::simd<uint32_t, L> q) {
+    constexpr uint32_t table[16] = {
+        0x81818181u, 0x98989898u, 0xadadadadu, 0xbfbfbfbfu,
+        0xcfcfcfcfu, 0xddddddddu, 0xeaeaeaeau, 0xf6f6f6f6u,
+        0x01010101u, 0x0d0d0d0du, 0x19191919u, 0x26262626u,
+        0x35353535u, 0x45454545u, 0x59595959u, 0x71717171u};
+    constexpr auto sel = (es::bfn_t::x & ~es::bfn_t::z) | (es::bfn_t::y & es::bfn_t::z);
+    es::simd<uint32_t, L> mask[4], a[8], b[4], c[2];
+    urange<4>([&](auto i) W2_LAMBDA {
+        es::simd<uint32_t, L> bit = (q >> static_cast<uint32_t>(i.value)) & 0x01010101u;
+        mask[i] = (bit << 8) - bit;
+    });
+    urange<8>([&](auto i) W2_LAMBDA {
+        a[i] = es::bfn<sel>(es::simd<uint32_t, L>(table[2 * i]), es::simd<uint32_t, L>(table[2 * i + 1]), mask[0]);
+    });
+    urange<4>([&](auto i) W2_LAMBDA { b[i] = es::bfn<sel>(a[2 * i], a[2 * i + 1], mask[1]); });
+    urange<2>([&](auto i) W2_LAMBDA { c[i] = es::bfn<sel>(b[2 * i], b[2 * i + 1], mask[2]); });
+    return es::bfn<sel>(c[0], c[1], mask[3]);
+}
+
+W2_FN es::simd<uint32_t, 128> unpack_iq3xxs_u_w2(es::simd<uint32_t, 128> q4) {
+    return (q4 << 2) +
+           (((q4 + 0x0F0F0F0Fu) >> 4) & 0x01010101u) +
+           (((q4 + 0x01010101u) >> 4) & 0x01010101u);
+}
+
+template <int G, int QT> class KW2ExtraSoa16Prefill;
+
+template <int G, int QT>
+inline void launch_extra_soa16_prefill_g(sycl::queue& q, const uint8_t* W_soa16, const uint8_t* act2,
+                                         float* Y, int M, int N, int K, int rows_per_wg) {
+    static_assert(QT == 2 || QT == 23 || QT == 50 || QT == 51 || QT == 52 || QT == 53);
+    constexpr int T = 8 * G;
+    constexpr int kSeq = 8 * G;
+    constexpr int kAring = (QT == 51) ? 2 : 4;
+    constexpr size_t kTileBytes =
+        (QT == 2)  ? 2304u :
+        (QT == 23) ? 2176u :
+        (QT == 50) ? 1632u :
+        (QT == 51) ? 1696u :
+                     2144u; // QT == 52, 53
+    const int nb = K / 256;
+    const int n_panels = (N + 15) / 16;
+    const int nt = (M + T - 1) / T;
+    const int n_rg = (n_panels + rows_per_wg - 1) / rows_per_wg;
+    const size_t n_groups = static_cast<size_t>(n_rg) * static_cast<size_t>(nt);
+    const size_t panel_bytes = static_cast<size_t>(nb) * kTileBytes;
+    const size_t a_stride = act2_q8k_stride(K);
+
+#if GLIMMER_W2_GRF_PROPS
+    auto props = sx::properties{sycl::ext::intel::experimental::grf_size<128>};
+#endif
+    q.parallel_for<KW2ExtraSoa16Prefill<G, QT>>(
+        sycl::nd_range<1>(n_groups * static_cast<size_t>(rows_per_wg), static_cast<size_t>(rows_per_wg)),
+#if GLIMMER_W2_GRF_PROPS
+        props,
+#endif
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            const int grp = static_cast<int>(it.get_group(0));
+            const int lid = static_cast<int>(it.get_local_id(0));
+            const int panel = (grp / nt) * rows_per_wg + lid;
+            const int t0 = (grp % nt) * T;
+            if (panel >= n_panels) return;
+
+            es::simd<float, 128 * G> acc(0.0f);
+            const uint8_t* wp = W_soa16 + static_cast<size_t>(panel) * panel_bytes;
+            const uint8_t* aq = act2 + static_cast<size_t>(t0 / kTokGroup) * a_stride + static_cast<size_t>(t0 % kTokGroup) * 32u;
+
+            es::simd<uint32_t, kAring * 64> act;
+            es::simd<float, T> d_cur, d_nxt;
+
+            auto load_act = [&](auto n) W2_LAMBDA {
+                constexpr int nn = static_cast<int>(n);
+                act.template select<64, 1>((nn % kAring) * 64) =
+                    ld_cached<uint32_t, 64, 64>(aq + (nn / kSeq) * kAct2Q8KBlock + ((nn % kSeq) / G) * 1024 + (nn % G) * 256);
+            };
+            auto load_d = [&](int blk_off) W2_LAMBDA {
+                return ld_cached<float, T, 4>(aq - static_cast<size_t>(t0 % kTokGroup) * 32u +
+                                              static_cast<size_t>(blk_off) * kAct2Q8KBlock + 9216u +
+                                              static_cast<size_t>(t0 % kTokGroup) * 4u);
+            };
+
+            urange<kAring>([&](auto n) W2_LAMBDA { load_act(n); });
+            d_cur = load_d(0);
+
+            int turn = lid;
+            for (int c = 0; c < nb; ++c, wp += kTileBytes, aq += kAct2Q8KBlock) {
+                const bool more = (c + 1 < nb);
+
+                auto emit_single = [&](auto b_c, es::simd<uint32_t, 128> bw, es::simd<float, 16> s) W2_LAMBDA {
+                    constexpr int b = static_cast<int>(b_c);
+                    if (turn == 0) {
+                        constexpr int far = b + 4;
+                        if (far < 8 || more) {
+                            urange<G>([&](auto gg) W2_LAMBDA {
+                                pf_l1<64>(aq + (far / 8) * kAct2Q8KBlock + (far % 8) * 1024 + gg * 256);
+                            });
+                        }
+                        turn = rows_per_wg;
+                    }
+                    --turn;
+                    if constexpr (b == 4) {
+                        if (more) d_nxt = load_d(1);
+                    }
+                    es::simd<float, 16> nb16 = s * (-kBias);
+                    urange<G>([&](auto gg) W2_LAMBDA {
+                        constexpr int n = b * G + static_cast<int>(gg);
+                        es::simd<int8_t, 256> ao =
+                            act.template bit_cast_view<int8_t>().template select<256, 1>((n % kAring) * 256);
+                        es::simd<int, 128> bits = dpas_s8s8_8(es::simd<int, 128>(kBiasBits), bw, ao);
+                        es::simd<float, 128> f = bits.template bit_cast_view<float>();
+                        urange<8>([&](auto r) W2_LAMBDA {
+                            const float dr = d_cur[8 * gg + r];
+                            acc.template select<16, 1>(128 * gg + 16 * r) +=
+                                mul_add<16>(f.template select<16, 1>(16 * r), s, nb16) * dr;
+                        });
+                        if (n + kAring < kSeq || more) {
+                            load_act(std::integral_constant<int, n + kAring>{});
+                        }
+                    });
+                };
+
+                if constexpr (QT == 2) {
+                    urange<8>([&](auto sub) W2_LAMBDA {
+                        const uint8_t* sp = wp + static_cast<size_t>(sub) * 288u;
+                        es::simd<float, 16> dw = fp16_to_f32<16>(ld_past<uint16_t, 16, 32>(sp));
+                        es::simd<uint32_t, 64> q64 = ld_past<uint32_t, 64, 32>(sp + 32u);
+                        es::simd<uint32_t, 128> bw;
+                        es::simd<uint32_t, 64> lo_u = q64 & 0x0F0F0F0Fu;
+                        es::simd<uint32_t, 64> hi_u = (q64 >> 4) & 0x0F0F0F0Fu;
+                        es::simd<int8_t, 256> lo_i = lo_u.template bit_cast_view<int8_t>() - static_cast<int8_t>(8);
+                        es::simd<int8_t, 256> hi_i = hi_u.template bit_cast_view<int8_t>() - static_cast<int8_t>(8);
+                        bw.template select<64, 1>(0)  = lo_i.template bit_cast_view<uint32_t>();
+                        bw.template select<64, 1>(64) = hi_i.template bit_cast_view<uint32_t>();
+                        emit_single(sub, bw, dw);
+                    });
+                } else if constexpr (QT == 23) {
+                    es::simd<uint32_t, 32> hdr = ld_past<uint32_t, 32, 64>(wp);
+                    es::simd<uint32_t, 16> dh = hdr.template select<16, 1>(0);
+                    es::simd<uint32_t, 16> sl = hdr.template select<16, 1>(16);
+                    es::simd<float, 16> d = fp16_to_f32<16>(es::simd<uint16_t, 16>(dh & 0xFFFFu));
+                    urange<8>([&](auto ib) W2_LAMBDA {
+                        es::simd<uint32_t, 16> ls = ((sl >> (4 * ib)) & 0x0Fu) | (((dh >> (16 + 2 * ib)) & 3u) << 4);
+                        es::simd<int32_t, 16> lsm = es::simd<int32_t, 16>(ls) - 32;
+                        es::simd<uint32_t, 64> packed = ld_past<uint32_t, 64, 64>(wp + (2u + static_cast<size_t>(ib) * 4u) * 64u);
+                        es::simd<uint32_t, 128> bw;
+                        bw.template select<64, 1>(0)  = iq4_lut_bfn_w2<64>(packed & 0x0F0F0F0Fu);
+                        bw.template select<64, 1>(64) = iq4_lut_bfn_w2<64>((packed >> 4) & 0x0F0F0F0Fu);
+                        emit_single(ib, bw, d * es::simd<float, 16>(lsm));
+                    });
+                } else if constexpr (QT == 50) {
+                    es::simd<float, 16> d = fp16_to_f32<16>(ld_past<uint16_t, 16, 32>(wp));
+                    const uint8_t* w32 = wp + 32u;
+                    es::simd<uint32_t, 16> sc_w = ld_past<uint32_t, 16, 32>(w32);
+                    es::simd<uint32_t, 128> hm;
+                    hm.template select<64, 1>(0)  = ld_past<uint32_t, 64, 32>(w32 + 1u * 64u);
+                    hm.template select<64, 1>(64) = ld_past<uint32_t, 64, 32>(w32 + 5u * 64u);
+                    urange<2>([&](auto half) W2_LAMBDA {
+                        es::simd<uint32_t, 128> qv;
+                        qv.template select<64, 1>(0)  = ld_past<uint32_t, 64, 32>(w32 + (9u + half * 8u) * 64u);
+                        qv.template select<64, 1>(64) = ld_past<uint32_t, 64, 32>(w32 + (13u + half * 8u) * 64u);
+                        urange<4>([&](auto s) W2_LAMBDA {
+                            constexpr int sub = half * 4 + s;
+                            es::simd<float, 16> db = d * (0.5f + es::simd<float, 16>((sc_w >> (4 * sub)) & 0x0Fu)) * 0.25f;
+                            es::simd<uint32_t, 128> q = ((qv >> (s * 2)) & 0x03030303u) | (((hm >> sub) & 0x01010101u) << 2);
+                            es::simd<uint32_t, 128> bw_u = (q << 4) + q + ((q ^ (q >> 1)) & 0x01010101u);
+                            es::simd<int8_t, 512> qi = bw_u.template bit_cast_view<int8_t>() - static_cast<int8_t>(43);
+                            emit_single(std::integral_constant<int, sub>{}, qi.template bit_cast_view<uint32_t>(), db);
+                        });
+                    });
+                } else if constexpr (QT == 51) {
+                    es::simd<float, 16> d = fp16_to_f32<16>(ld_past<uint16_t, 16, 32>(wp));
+                    const uint8_t* w32 = wp + 32u;
+                    es::simd<uint32_t, 32> sc = ld_past<uint32_t, 32, 32>(w32);
+                    es::simd<uint32_t, 16> sc0 = sc.template select<16, 1>(0);
+                    es::simd<uint32_t, 16> sc1 = sc.template select<16, 1>(16);
+                    es::simd<uint32_t, 128> hm;
+                    hm.template select<64, 1>(0)  = ld_past<uint32_t, 64, 32>(w32 + 2u * 64u);
+                    hm.template select<64, 1>(64) = ld_past<uint32_t, 64, 32>(w32 + 6u * 64u);
+                    urange<2>([&](auto half) W2_LAMBDA {
+                        if constexpr (half == 1) { if (more) d_nxt = load_d(1); }
+                        es::simd<uint32_t, 128> qv;
+                        qv.template select<64, 1>(0)  = ld_past<uint32_t, 64, 32>(w32 + (10u + half * 8u) * 64u);
+                        qv.template select<64, 1>(64) = ld_past<uint32_t, 64, 32>(w32 + (14u + half * 8u) * 64u);
+                        urange<4>([&](auto s) W2_LAMBDA {
+                            constexpr int b = half * 4 + s;
+                            if (turn == 0) {
+                                constexpr int far = b + 4;
+                                if (far < 8 || more) {
+                                    urange<G>([&](auto gg) W2_LAMBDA {
+                                        pf_l1<64>(aq + (far / 8) * kAct2Q8KBlock + (far % 8) * 1024 + gg * 256);
+                                    });
+                                }
+                                turn = rows_per_wg;
+                            }
+                            --turn;
+                            es::simd<uint32_t, 16> scb = ((b < 4 ? sc0 : sc1) >> ((b & 3) * 8)) & 0xFFu;
+                            es::simd<float, 16> s0 = d * (0.5f + es::simd<float, 16>(scb & 0x0Fu)) * 0.25f;
+                            es::simd<float, 16> s1 = d * (0.5f + es::simd<float, 16>(scb >> 4)) * 0.25f;
+                            es::simd<float, 16> nb0 = s0 * (-kBias);
+                            es::simd<float, 16> nb1 = s1 * (-kBias);
+                            es::simd<uint32_t, 128> q = ((qv >> (s * 2)) & 0x03030303u) | (((hm >> b) & 0x01010101u) << 2);
+                            es::simd<uint32_t, 128> bw_u = (q << 4) + q + ((q ^ (q >> 1)) & 0x01010101u);
+                            es::simd<int8_t, 512> qi = bw_u.template bit_cast_view<int8_t>() - static_cast<int8_t>(43);
+                            es::simd<uint32_t, 128> bw = qi.template bit_cast_view<uint32_t>();
+                            es::simd<uint32_t, 128> bw0(0u), bw1(0u);
+                            bw0.template select<64, 1>(0)  = bw.template select<64, 1>(0);
+                            bw1.template select<64, 1>(64) = bw.template select<64, 1>(64);
+                            urange<G>([&](auto gg) W2_LAMBDA {
+                                constexpr int n = b * G + static_cast<int>(gg);
+                                es::simd<int8_t, 256> ao =
+                                    act.template bit_cast_view<int8_t>().template select<256, 1>((n % kAring) * 256);
+                                es::simd<int, 128> bits0 = dpas_s8s8_8(es::simd<int, 128>(kBiasBits), bw0, ao);
+                                es::simd<int, 128> bits1 = dpas_s8s8_8(es::simd<int, 128>(kBiasBits), bw1, ao);
+                                es::simd<float, 128> f0 = bits0.template bit_cast_view<float>();
+                                es::simd<float, 128> f1 = bits1.template bit_cast_view<float>();
+                                urange<8>([&](auto r) W2_LAMBDA {
+                                    const float dr = d_cur[8 * gg + r];
+                                    es::simd<float, 16> p0 = mul_add<16>(f0.template select<16, 1>(16 * r), s0, nb0);
+                                    es::simd<float, 16> p1 = mul_add<16>(f1.template select<16, 1>(16 * r), s1, nb1);
+                                    acc.template select<16, 1>(128 * gg + 16 * r) += (p0 + p1) * dr;
+                                });
+                                if (n + kAring < kSeq || more) {
+                                    load_act(std::integral_constant<int, n + kAring>{});
+                                }
+                            });
+                        });
+                    });
+                } else if constexpr (QT == 52) {
+                    es::simd<float, 16> d = fp16_to_f32<16>(ld_past<uint16_t, 16, 32>(wp));
+                    const uint8_t* w32 = wp + 32u;
+                    es::simd<uint32_t, 16> sc_w = ld_past<uint32_t, 16, 32>(w32);
+                    urange<4>([&](auto g) W2_LAMBDA {
+                        es::simd<uint32_t, 128> qv;
+                        qv.template select<64, 1>(0)  = ld_past<uint32_t, 64, 32>(w32 + (1u + g * 8u) * 64u);
+                        qv.template select<64, 1>(64) = ld_past<uint32_t, 64, 32>(w32 + (5u + g * 8u) * 64u);
+                        es::simd<float, 16> db0 = d * (0.5f + es::simd<float, 16>((sc_w >> (8 * g)) & 0x0Fu));
+                        es::simd<float, 16> db1 = d * (0.5f + es::simd<float, 16>((sc_w >> (8 * g + 4)) & 0x0Fu));
+                        es::simd<uint32_t, 128> u0 = unpack_iq3xxs_u_w2(qv & 0x0F0F0F0Fu);
+                        es::simd<uint32_t, 128> u1 = unpack_iq3xxs_u_w2((qv >> 4) & 0x0F0F0F0Fu);
+                        es::simd<int8_t, 512> b0 = u0.template bit_cast_view<int8_t>() - static_cast<int8_t>(31);
+                        es::simd<int8_t, 512> b1 = u1.template bit_cast_view<int8_t>() - static_cast<int8_t>(31);
+                        emit_single(std::integral_constant<int, 2 * g + 0>{}, b0.template bit_cast_view<uint32_t>(), db0);
+                        emit_single(std::integral_constant<int, 2 * g + 1>{}, b1.template bit_cast_view<uint32_t>(), db1);
+                    });
+                } else { // QT == 53 (FastIQ3_S)
+                    es::simd<float, 16> d = fp16_to_f32<16>(ld_past<uint16_t, 16, 32>(wp));
+                    const uint8_t* w32 = wp + 32u;
+                    es::simd<uint32_t, 16> sc_w = ld_past<uint32_t, 16, 32>(w32);
+                    urange<4>([&](auto g) W2_LAMBDA {
+                        es::simd<uint32_t, 128> qv;
+                        qv.template select<64, 1>(0)  = ld_past<uint32_t, 64, 32>(w32 + (1u + g * 8u) * 64u);
+                        qv.template select<64, 1>(64) = ld_past<uint32_t, 64, 32>(w32 + (5u + g * 8u) * 64u);
+                        es::simd<float, 16> dl0 = d * es::simd<float, 16>(1u + 2u * ((sc_w >> (8 * g)) & 0x0Fu));
+                        es::simd<float, 16> dl1 = d * es::simd<float, 16>(1u + 2u * ((sc_w >> (8 * g + 4)) & 0x0Fu));
+                        es::simd<uint32_t, 128> q0 = (qv & 0x0F0F0F0Fu) << 1;
+                        es::simd<uint32_t, 128> q1 = ((qv >> 4) & 0x0F0F0F0Fu) << 1;
+                        es::simd<int8_t, 512> b0 = q0.template bit_cast_view<int8_t>() - static_cast<int8_t>(15);
+                        es::simd<int8_t, 512> b1 = q1.template bit_cast_view<int8_t>() - static_cast<int8_t>(15);
+                        emit_single(std::integral_constant<int, 2 * g + 0>{}, b0.template bit_cast_view<uint32_t>(), dl0);
+                        emit_single(std::integral_constant<int, 2 * g + 1>{}, b1.template bit_cast_view<uint32_t>(), dl1);
+                    });
+                }
+
+                if (more) d_cur = d_nxt;
+            }
+
+            float* y_out = Y + static_cast<size_t>(t0) * static_cast<size_t>(N);
+            urange<T>([&](auto k) W2_LAMBDA {
+                if (t0 + static_cast<int>(k) < M) {
+                    store_rows16(y_out + static_cast<size_t>(k) * static_cast<size_t>(N),
+                                 acc.template select<16, 1>(16 * k), panel * 16, N);
+                }
+            });
+        });
+}
+
 inline bool w2_prefill_enabled() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_GLIMMER_NO_W2_PREFILL");

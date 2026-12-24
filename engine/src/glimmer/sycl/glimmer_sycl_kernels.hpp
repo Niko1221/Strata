@@ -187,12 +187,37 @@ bool launch_esimd_xmx_q8_1_soa16(sycl::queue& q, int qtype, const void* W_soa16,
 bool launch_esimd_xmx_q8_1(sycl::queue& q, int qtype, const void* W, const Q81BlockRaw* X_q8_1,
                            float* Y_f32, int K, int N, int T, const sycl_rt::SyclIqTables& tbl);
 
-// Wave-2 native ESIMD INT8 XMX DPAS prefill v2 directly on SOA-16 Q4_K/Q5_K/Q6_K tiles (GRF128, 0 B spill)
+// Wave-2 native ESIMD INT8 XMX DPAS prefill v2 directly on SOA-16 tiles (GRF128, 0 B spill)
 size_t w2_q8k_act2_bytes(int M, int K) noexcept;
 bool launch_w2_quantize_q8k(sycl::queue& q, const float* x_f32, void* act2_buf, size_t act2_cap_bytes,
                             int M, int K);
 bool launch_w2_kquant_prefill_soa16(sycl::queue& q, int qtype, const void* W_soa16, const void* act2_buf,
                                     float* Y_f32, int M, int N, int K);
+
+// Wave-2 1-pass ESIMD GRF128 fused norms & Q8_1 quantizers (0 B spill)
+bool launch_w2_rmsnorm_q8_1(sycl::queue& q, const float* x, const float* w, float* y,
+                            Q81BlockRaw* y_q8, int T, int n_embd, float eps);
+bool launch_w2_residual_rmsnorm_q8_1(sycl::queue& q, float* res, const float* branch,
+                                     const float* post_w, const float* next_w, float* out_norm,
+                                     Q81BlockRaw* out_q8, int T, int n_embd, float post_eps, float pre_eps);
+bool launch_w2_quantize_q8_1(sycl::queue& q, const float* x, Q81BlockRaw* y, int n_total);
+bool launch_w2_swiglu_quant_q8_1(sycl::queue& q, float* gate_io, const float* up,
+                                 Q81BlockRaw* y_q8, int n_total, bool write_f32);
+bool launch_w2_attn_gate_quant_q8_1(sycl::queue& q, const float* attn_out, const float* gate,
+                                    Q81BlockRaw* y_q8, int n_total);
+
+// Wave-2 ESIMD Q5_0 Split-KV Flash Attention (488 GB/s, GRF128, 0 B spill)
+bool w2_kv5_active() noexcept;
+size_t w2_kv5_cache_bytes(int n_kv, int head_dim, int cap) noexcept;
+void launch_qk_norm_rope_only(sycl::queue& q, float* q_buf, float* k_buf, bool kv_stacked,
+                              const float* q_norm, const float* k_norm,
+                              const int* d_pos, int T, int n_head, int n_kv, int head_dim,
+                              float eps, float rope_base, bool use_rope, bool interleaved_rope = true);
+void launch_w2_kv5_append(sycl::queue& q, const float* k_buf, const float* v_buf, bool kv_stacked,
+                          void* cache_k, void* cache_v, int T, int n_kv, int head_dim, int cap, int pos0);
+bool launch_w2_kv5_solo_attention(sycl::queue& q, const float* q_buf, const void* cache_k, const void* cache_v,
+                                  float* out, int pos0, int T, int n_head, int n_kv, int head_dim,
+                                  int sw_win, int cap, float scale);
 
 // ---- Pure-ESIMD Xe2 Exact 2-Stage Bitplane LM Head (glimmer_sycl_bitplane_esimd.dp.cpp) ----
 

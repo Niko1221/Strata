@@ -502,6 +502,7 @@ struct GlimmerEngine::Impl {
     KvCacheFmt global_kv_fmt = KvCacheFmt::Fp16;
     KvCacheFmt swa_kv_fmt = KvCacheFmt::Fp16;
     bool elastic = false;
+    bool use_w2_kv5_global = false;
     int kv_init_tokens = 4096;
     int kv_mapped_tokens = 0;
     std::string mmproj_path;
@@ -1064,12 +1065,18 @@ struct GlimmerEngine::Impl {
                 w.cache_v.assign(static_cast<size_t>(cfg.n_layers), nullptr);
                 w.vmm_k.resize(static_cast<size_t>(cfg.n_layers));
                 w.vmm_v.resize(static_cast<size_t>(cfg.n_layers));
+                if (d == 0) {
+                    use_w2_kv5_global = (!elastic && !paged_batch_active && global_kv_mode == KvMode::Q5_0 &&
+                                         cfg.head_dim == 128 && sycl_kernels::w2_kv5_active());
+                }
                 for (int l = 0; l < cfg.n_layers; ++l) {
                     if (model.layers[l].device != d) continue;
                     const bool is_local = (cfg.sw_pattern[l] != 0);
                     const int cap = is_local ? target_swa_alloc_cap : max_ctx;
                     const size_t rb = is_local ? swa_rb : global_rb;
-                    const size_t bytes = static_cast<size_t>(cap) * rb;
+                    const size_t bytes = (!is_local && use_w2_kv5_global)
+                        ? sycl_kernels::w2_kv5_cache_bytes(cfg.n_kv, cfg.head_dim, cap)
+                        : (static_cast<size_t>(cap) * rb);
                     if (!is_local && elastic) {
                         const size_t init_b = static_cast<size_t>(kv_init_tokens) * rb;
                         if (w.vmm_k[static_cast<size_t>(l)].init(d, bytes, init_b) &&
@@ -1086,7 +1093,12 @@ struct GlimmerEngine::Impl {
                     }
                     w.cache_k[static_cast<size_t>(l)] = w.alloc<uint8_t>(bytes);
                     w.cache_v[static_cast<size_t>(l)] = w.alloc<uint8_t>(bytes);
+                    if (!is_local && use_w2_kv5_global) {
+                        w.q->memset(w.cache_k[static_cast<size_t>(l)], 0, bytes);
+                        w.q->memset(w.cache_v[static_cast<size_t>(l)], 0, bytes);
+                    }
                 }
+                if (use_w2_kv5_global) w.q->wait();
             }
         }
 
@@ -1430,9 +1442,11 @@ struct GlimmerEngine::Impl {
                 sycl_kernels::launch_scale_f32(*w.q, y_f32, static_cast<int64_t>(T) * N, alpha);
             }
         } else {
-            // T > 64 (Prefill): Wave-2 native ESIMD INT8 XMX DPAS v2 directly on SOA-16 Q4_K/Q5_K/Q6_K tiles (reuses tile_deq_buf for act2, +0 MiB VRAM!)
+            // T > 64 (Prefill): Wave-2 native ESIMD INT8 XMX DPAS v2 directly on SOA-16 tiles (reuses tile_deq_buf for act2, +0 MiB VRAM!)
             const bool is_soa = (repacked_ptrs_.count(mat.d_ptr) > 0);
-            if (is_soa && (mat.qtype == 12 || mat.qtype == 13 || mat.qtype == 14) && alpha == 1.0f &&
+            const bool is_w2_qt = (mat.qtype == 2 || mat.qtype == 12 || mat.qtype == 13 || mat.qtype == 14 ||
+                                   mat.qtype == 23 || mat.qtype == 50 || mat.qtype == 51 || mat.qtype == 52 || mat.qtype == 53);
+            if (is_soa && is_w2_qt && alpha == 1.0f &&
                 (K % 256) == 0 && (N % 16) == 0 &&
                 sycl_kernels::w2_q8k_act2_bytes(T, K) > 0 &&
                 sycl_kernels::w2_q8k_act2_bytes(T, K) <= w.tile_deq_bytes) {
@@ -1723,7 +1737,7 @@ struct GlimmerEngine::Impl {
     }
 
     // ---- Solo Forward Pass ----
-    void forward_target_body(int T, LogitMode logit_mode, bool capture_taps) {
+    void forward_target_body(int T, int pos0, LogitMode logit_mode, bool capture_taps) {
         const auto& cfg = model.cfg;
         const int H = cfg.n_embd;
         const int q_dim = cfg.n_head * cfg.head_dim;
@@ -1791,11 +1805,22 @@ struct GlimmerEngine::Impl {
                     project(w, lw.wk, w.x_norm, w.k_buf, T, reuse_q8);
                     project(w, lw.wv, w.x_norm, w.v_buf, T, true);
                 }
-                sycl_kernels::launch_qk_norm_rope_kv(
-                    *w.q, lfmt, nullptr, w.k_buf, w.v_buf, kv_stacked,
-                    lw.q_norm.d_ptr, lw.k_norm.d_ptr, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
-                    w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
-                    cfg.rms_eps, cfg.rope_base, use_rope, kv_cap, true);
+                if (!use_rope && use_w2_kv5_global) {
+                    sycl_kernels::launch_qk_norm_rope_only(
+                        *w.q, nullptr, w.k_buf, kv_stacked,
+                        lw.q_norm.d_ptr, lw.k_norm.d_ptr, w.d_pos, T,
+                        cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, false, true);
+                    sycl_kernels::launch_w2_kv5_append(
+                        *w.q, w.k_buf, w.v_buf, kv_stacked,
+                        w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
+                        T, cfg.n_kv, cfg.head_dim, max_ctx, pos0);
+                } else {
+                    sycl_kernels::launch_qk_norm_rope_kv(
+                        *w.q, lfmt, nullptr, w.k_buf, w.v_buf, kv_stacked,
+                        lw.q_norm.d_ptr, lw.k_norm.d_ptr, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
+                        w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                        cfg.rms_eps, cfg.rope_base, use_rope, kv_cap, true);
+                }
                 break;
             }
 
@@ -1816,22 +1841,38 @@ struct GlimmerEngine::Impl {
             double ta0 = 0.0;
             if (time_attn) { w.q->wait(); ta0 = now_sec(); }
 
-            sycl_kernels::launch_qk_norm_rope_kv(
-                *w.q, lfmt, w.q_buf, w.k_buf, w.v_buf, kv_stacked,
-                lw.q_norm.d_ptr, lw.k_norm.d_ptr, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
-                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
-                cfg.rms_eps, cfg.rope_base, use_rope, kv_cap, true);
-
-            // Keep splits identical for T=1 and T=2..64 so plain decode, DF2, and Wide-32/64 Suffix verify are 100% bit-exact!
-            const int splits = (sw_win > 0 && sw_win <= 2048) ? 2 : kv_splits_t16;
+            const bool layer_w2_kv5 = (!use_rope && use_w2_kv5_global);
             const bool can_fuse_wo = ((q_dim & 31) == 0) && will_use_q8_1_proj(lw.wo, T);
-            const bool fuse_in_reduce = (T <= 64) && can_fuse_wo;
-            sycl_kernels::launch_solo_attention(
-                *w.q, lfmt, w.q_buf, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
-                w.attn_out, w.kv_part_o, w.kv_part_m, w.kv_part_l, w.d_pos,
-                T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale, splits,
-                fuse_in_reduce ? w.attn_gate : nullptr,
-                fuse_in_reduce ? w.q8_1 : nullptr);
+            bool fuse_in_reduce = (T <= 64) && can_fuse_wo && !layer_w2_kv5;
+
+            if (layer_w2_kv5) {
+                sycl_kernels::launch_qk_norm_rope_only(
+                    *w.q, w.q_buf, w.k_buf, kv_stacked,
+                    lw.q_norm.d_ptr, lw.k_norm.d_ptr, w.d_pos, T,
+                    cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, false, true);
+                sycl_kernels::launch_w2_kv5_append(
+                    *w.q, w.k_buf, w.v_buf, kv_stacked,
+                    w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
+                    T, cfg.n_kv, cfg.head_dim, max_ctx, pos0);
+                sycl_kernels::launch_w2_kv5_solo_attention(
+                    *w.q, w.q_buf, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
+                    w.attn_out, pos0, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, max_ctx, attn_scale);
+            } else {
+                sycl_kernels::launch_qk_norm_rope_kv(
+                    *w.q, lfmt, w.q_buf, w.k_buf, w.v_buf, kv_stacked,
+                    lw.q_norm.d_ptr, lw.k_norm.d_ptr, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
+                    w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                    cfg.rms_eps, cfg.rope_base, use_rope, kv_cap, true);
+
+                // Keep splits identical for T=1 and T=2..64 so plain decode, DF2, and Wide-32/64 Suffix verify are 100% bit-exact!
+                const int splits = (sw_win > 0 && sw_win <= 2048) ? 2 : kv_splits_t16;
+                sycl_kernels::launch_solo_attention(
+                    *w.q, lfmt, w.q_buf, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
+                    w.attn_out, w.kv_part_o, w.kv_part_m, w.kv_part_l, w.d_pos,
+                    T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale, splits,
+                    fuse_in_reduce ? w.attn_gate : nullptr,
+                    fuse_in_reduce ? w.q8_1 : nullptr);
+            }
 
             if (fuse_in_reduce) {
                 w.q8_1_valid = true;
@@ -1919,7 +1960,7 @@ struct GlimmerEngine::Impl {
             sycl_kernels::launch_set_int(*ws[d].q, ws[d].d_pos, pos0);
         }
         note_target_kv_write(pos0, T);
-        forward_target_body(T, logit_mode, capture_taps);
+        forward_target_body(T, pos0, logit_mode, capture_taps);
     }
 
     void forward_target_embeddings(const float* emb_f32, int T, int pos0, LogitMode logit_mode, bool capture_taps) {
@@ -1937,7 +1978,7 @@ struct GlimmerEngine::Impl {
             sycl_kernels::launch_set_int(*ws[d].q, ws[d].d_pos, pos0);
         }
         note_target_kv_write(pos0, T);
-        forward_target_body(T, logit_mode, capture_taps);
+        forward_target_body(T, pos0, logit_mode, capture_taps);
     }
 
     // ---- DFlash-2 Tap Ingest & Proposal ----
