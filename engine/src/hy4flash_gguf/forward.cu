@@ -996,6 +996,9 @@ struct ExpertSlices {
                 ++peer_evals;
                 if (pkey < peer_resident.size() && peer_resident[pkey]) {
                     ++peer_hits;
+                } else if (!hot_admission && pkey < peer_resident.size()) {
+                    // Record prefill misses so prefill_peer_arena() can preload them once before decode.
+                    peer_resident[pkey] = 1;
                 }
             }
             if (on_cpu & (1u << j)) continue; // no victim, slot or resident-map entry for CPU work
@@ -1239,44 +1242,74 @@ struct ExpertSlices {
         return mask;
     }
     uint32_t choose_peer_and_upload(const AsyncLayer& a, const int32_t* ids, uint32_t on_cpu) {
-        if (!peer.ready() || !a.file || !a.cpu_input_host || !a.cpu_output_host || !a.cpu_output_device) return 0;
-        const TierPool& q = pools[a.pool];
-        const std::size_t total_bytes = a.stride[0] + a.stride[1] + a.stride[2];
-        if (total_bytes == 0) return 0;
-        if (peer_ptr.size() < slot_of.size()) peer_ptr.resize(slot_of.size(), nullptr);
-        if (peer_resident.size() < slot_of.size()) peer_resident.resize(slot_of.size(), 0);
+        // Strictly lookup-only in decode: zero synchronous memcpy/cudaMemcpy on the decode path.
+        if (!peer.ready() || !a.cpu_input_host || !a.cpu_output_host || !a.cpu_output_device) return 0;
+        if (peer_ptr.empty()) return 0;
         uint32_t pmask = 0;
         for (int j = 0; j < async_k; ++j) {
             if (on_cpu & (1u << j)) continue;
             const int id = ids[j];
             if (id < 0 || id >= n_expert) continue;
             const std::size_t pkey = (std::size_t)a.block * n_expert + id;
-            if (pkey >= slot_of.size() || slot_of[pkey] >= 0) continue; // CUDA0 hit
-            if (peer_ptr[pkey] != nullptr) {
+            if (pkey >= slot_of.size() || slot_of[pkey] >= 0) continue; // CUDA0 hit takes priority
+            if (pkey < peer_ptr.size() && peer_ptr[pkey] != nullptr) {
                 pmask |= 1u << j;
-                continue;
             }
-            if (peer_used_bytes + total_bytes <= peer.exp_bytes && peer.can_fit(total_bytes)) {
-                const uint8_t* g_src = static_cast<const uint8_t*>(a.file->at(a.base[0] + (uint64_t)id * a.stride[0], a.stride[0]));
-                const uint8_t* u_src = static_cast<const uint8_t*>(a.file->at(a.base[1] + (uint64_t)id * a.stride[1], a.stride[1]));
-                const uint8_t* d_src = static_cast<const uint8_t*>(a.file->at(a.base[2] + (uint64_t)id * a.stride[2], a.stride[2]));
-                if (g_src && u_src && d_src) {
-                    peer_stage.resize(total_bytes);
-                    std::memcpy(peer_stage.data(), g_src, a.stride[0]);
-                    std::memcpy(peer_stage.data() + a.stride[0], u_src, a.stride[1]);
-                    std::memcpy(peer_stage.data() + a.stride[0] + a.stride[1], d_src, a.stride[2]);
-                    uint8_t* dst = peer.upload_expert(peer_stage.data(), total_bytes);
-                    if (dst != nullptr) {
-                        peer_ptr[pkey] = dst;
-                        peer_resident[pkey] = 1;
-                        peer_used_bytes += total_bytes;
-                        pmask |= 1u << j;
-                    }
+        }
+        return pmask;
+    }
+    void prefill_peer_arena() {
+        if (!peer.ready() || peer_ptr.size() >= slot_of.size()) return;
+        peer_ptr.assign(slot_of.size(), nullptr);
+        if (peer_resident.size() < slot_of.size()) peer_resident.resize(slot_of.size(), 0);
+        int uploaded = 0;
+        auto try_upload = [&](const AsyncLayer& a, int id) -> bool {
+            const std::size_t pkey = (std::size_t)a.block * n_expert + id;
+            if (pkey >= slot_of.size() || slot_of[pkey] >= 0 || peer_ptr[pkey] != nullptr) return true;
+            const std::size_t total_bytes = a.stride[0] + a.stride[1] + a.stride[2];
+            if (total_bytes == 0 || !a.file) return true;
+            if (!peer.can_fit(total_bytes)) return false;
+            const uint8_t* g_src = static_cast<const uint8_t*>(a.file->at(a.base[0] + (uint64_t)id * a.stride[0], a.stride[0]));
+            const uint8_t* u_src = static_cast<const uint8_t*>(a.file->at(a.base[1] + (uint64_t)id * a.stride[1], a.stride[1]));
+            const uint8_t* d_src = static_cast<const uint8_t*>(a.file->at(a.base[2] + (uint64_t)id * a.stride[2], a.stride[2]));
+            if (!g_src || !u_src || !d_src) return true;
+            peer_stage.resize(total_bytes);
+            std::memcpy(peer_stage.data(), g_src, a.stride[0]);
+            std::memcpy(peer_stage.data() + a.stride[0], u_src, a.stride[1]);
+            std::memcpy(peer_stage.data() + a.stride[0] + a.stride[1], d_src, a.stride[2]);
+            uint8_t* dst = peer.upload_expert(peer_stage.data(), total_bytes);
+            if (dst != nullptr) {
+                peer_ptr[pkey] = dst;
+                peer_resident[pkey] = 1;
+                peer_used_bytes += total_bytes;
+                ++uploaded;
+                return true;
+            }
+            return false;
+        };
+        // Pass 1: upload misses observed during prefill (not already in CUDA0).
+        bool full = false;
+        for (const auto& lp : async_layers) {
+            if (!lp || full) continue;
+            for (int id = 0; id < n_expert; ++id) {
+                const std::size_t pkey = (std::size_t)lp->block * n_expert + id;
+                if (pkey < peer_resident.size() && peer_resident[pkey] && slot_of[pkey] < 0) {
+                    if (!try_upload(*lp, id)) { full = true; break; }
                 }
             }
         }
-        (void)q;
-        return pmask;
+        // Pass 2: fill any remaining peer arena capacity round-robin by expert id.
+        if (!full) {
+            for (int id = 0; id < n_expert && !full; ++id) {
+                for (const auto& lp : async_layers) {
+                    if (!lp) continue;
+                    if (!try_upload(*lp, id)) { full = true; break; }
+                }
+            }
+        }
+        std::fprintf(stderr, "hy4_flash: CUDA1 (peer) prefilled %d experts (%.2f / %.2f GiB)\n",
+                     uploaded, double(peer_used_bytes) / double(1ull << 30),
+                     double(peer.exp_bytes) / double(1ull << 30));
     }
     bool submit_cpu(AsyncLayer& a,uint32_t epoch,uint32_t mask,const int32_t* ids) {
         std::lock_guard<std::mutex> lock(cpu_mutex);
@@ -1692,6 +1725,7 @@ struct ExpertSlices {
             const char* producer_abort_env=std::getenv("HY4_FLASH_ASYNC_PRODUCER_ABORT_PLANE");producer_abort_plane=producer_abort_env?std::atoi(producer_abort_env):-1;
             if(async_parallel_pipeline){producer_misses.reserve(kWays);async_producer=std::thread([this]{producer_loop();});}
             async_initialized=true;
+            if(peer.ready())prefill_peer_arena();
             if(cpu_max || peer.ready())cpu_thread=std::thread([this]{cpu_loop();});
             async_thread=std::thread([this]{async_loop();});
             while(!async_started.load(std::memory_order_acquire))std::this_thread::yield();
