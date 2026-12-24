@@ -1,9 +1,17 @@
 {
- "note": "Hy4.1-Flash ships exclusively as AngelSlim/Hy4.1-flash-GGUF (no new .strata quants). Legacy Hy4.0 .strata download sources are cleared; existing local Hy4.0 .strata packs on disk remain discoverable and runnable read-only, or via STRATA_HY4_SOURCE / hy4_source. Companion DFly2.1 & Vision mmproj URLs are configured via companion_sources or STRATA_HY4_COMPANION_SOURCE once published.",
+ "note": "Hy4.1-Flash ships exclusively as AngelSlim/Hy4.1-flash-GGUF (no new .strata quants). Legacy Hy4.0 .strata download sources are cleared; existing local Hy4.0 .strata packs on disk remain discoverable and runnable read-only, or via STRATA_HY4_SOURCE / hy4_source. Companion DFly2.1 Q8_0 drafter and BF16 Vision mmproj are hosted at strata-engine/Hy4.1-Flash-Strata (override via STRATA_HY4_COMPANION_SOURCE).",
  "legacy_strata": true,
  "gguf_repo": "AngelSlim/Hy4.1-flash-GGUF",
  "gguf_revision": "6e4532ba75ed34cb38480222dc72836f37a4693e",
- "companion_sources": [],
+ "companion_repo": "strata-engine/Hy4.1-Flash-Strata",
+ "companion_revision": "6b6d5cd2c49537889a02722ad0efda13324aa856",
+ "companion_sources": [
+  {
+   "kind": "http",
+   "site": "huggingface.co",
+   "base": "https://huggingface.co/strata-engine/Hy4.1-Flash-Strata/resolve/6b6d5cd2c49537889a02722ad0efda13324aa856"
+  }
+ ],
  "companions": {
   "Hy4.1-flash-DFly2.1-Q8_0.gguf": {
    "bytes": 907787200,

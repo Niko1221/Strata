@@ -27,8 +27,10 @@ SUPPORTED_VENDORS = ("nvidia", "amd", "apple", "intel")
 TUNING_VERSION = "hy41-v1"
 ENGINE_NOTE = "Hy4.1-Flash GGUF runs on NVIDIA (CUDA), AMD (HIP), Apple Silicon (Metal), and Intel Arc (SYCL)."
 
-# Companion assets (exact Phase 0 verified byte counts & SHA-256s; download URLs stay configurable via
-# hy4-sources.json `companion_sources` / STRATA_HY4_COMPANION_SOURCE until published; cleanly skipped if absent)
+# Companion assets (verified Phase 0 byte counts & SHA-256s hosted at strata-engine/Hy4.1-Flash-Strata;
+# base URL read from terminal/data/hy4-sources.json `companion_sources` or overridden via STRATA_HY4_COMPANION_SOURCE)
+COMPANION_REPO = "strata-engine/Hy4.1-Flash-Strata"
+COMPANION_REVISION = "6b6d5cd2c49537889a02722ad0efda13324aa856"
 DFLY_FILE = "Hy4.1-flash-DFly2.1-Q8_0.gguf"
 DFLY_BYTES = 907_787_200
 DFLY_SHA256 = "bfb88abf8474e5644080265ba4033d78e2c083beaf51155cb14d1c8c2d8bc48b"
@@ -257,10 +259,10 @@ def companion_url_of(name: str, env: dict | None = None, shipped: Path | None = 
     return f"{bases[0]}/{name}" if (bases and name in COMPANION_FILES) else None
 
 
-def files_of(build: str, vision: bool = True, *, dfly: bool = False, shard2_present: bool = False,
+def files_of(build: str, vision: bool = True, *, dfly: bool = True, shard2_present: bool = False,
              env: dict | None = None, shipped: Path | None = None) -> list[str]:
     """The files one choice needs, in download order: shard 1, shard 2 (omitted when deduplicated / already verified on disk),
-    plus optional DFly2.1 / Vision mmproj when a companion source is configured (cleanly skipped while not yet hosted)."""
+    plus DFly2.1 drafter (on by default) and Vision mmproj (on by default) when a companion source is configured."""
     shards = shard_names(build)
     out = [shards[0]] if shard2_present else list(shards)
     has_comp_src = bool(companion_sources(env=env, shipped=shipped))
@@ -294,8 +296,8 @@ def pins() -> dict[str, tuple[int, str]]:
     return {**FILES, **COMPANION_FILES}
 
 
-def download_gb(build: str, vision: bool = True, *, shard2_present: bool = False) -> float:
-    return round(sum(size_of(n) or 0 for n in files_of(build, vision, shard2_present=shard2_present)) / 1e9, 1)
+def download_gb(build: str, vision: bool = True, *, dfly: bool = True, shard2_present: bool = False) -> float:
+    return round(sum(size_of(n) or 0 for n in files_of(build, vision, dfly=dfly, shard2_present=shard2_present)) / 1e9, 1)
 
 
 def model_gb(build: str) -> float:

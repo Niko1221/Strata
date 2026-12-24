@@ -882,7 +882,8 @@ PREVIEW_FAMILIES = OWN_PATH_FAMILIES             # the earlier name (tools and t
 # (one build + the Engram shard every build shares + an optional Vision shard) and its own installer, install_hy4_flash.  Not in OWN_PATH_FAMILIES: that table's installer is
 # the single-GGUF one (mmproj, MTP, GGUF tokenizer) and its membership is pinned by tests.  The files, sizes and rules are strata_control/hy4_family.py and hy4_fit.py.
 from strata_control import custom_models, dsv41_family, dsv41_fit, glimmer_family, glimmer_fit, hy4_family, hy4_fit, hy4_gguf, inkling_family, inkling_fit, ling32_family, ling32_fit, nemochonk_family, nemochonk_fit, qwen4_family, qwen4_fit, qwen4_move, qwen4_update  # noqa: E402
-HF_REVISIONS[hy4_gguf.REPO] = hy4_gguf.REVISION                  # AngelSlim's Hy4-Flash GGUF builds (0.2.25), pinned to the commit hy4_gguf.FILES was read at
+HF_REVISIONS[hy4_gguf.REPO] = hy4_gguf.REVISION                  # AngelSlim's Hy4.1-Flash GGUF builds, pinned to the commit hy4_gguf.FILES was read at
+HF_REVISIONS[hy4_gguf.COMPANION_REPO] = hy4_gguf.COMPANION_REVISION  # Strata's Hy4.1-Flash DFly2.1 + Vision companions
 HF_REVISIONS[glimmer_family.GSQ_REPO] = glimmer_family.GSQ_REVISION
 HF_REVISIONS[glimmer_family.UNSLOTH_REPO] = glimmer_family.UNSLOTH_REVISION
 HF_REVISIONS[glimmer_family.COMPANION_REPO] = glimmer_family.COMPANION_REVISION
@@ -1032,7 +1033,8 @@ REPO_PINS = {
     "unsloth/Qwen3.6-35B-A3B-MTP-GGUF": QWEN36_FILES,
     "ornith-ai/Ornith-1.5-35B-A3B-GGUF": ORNITH_FILES,
     "agentionai/Qwen3.8-Flash-Next-Gyro-GGUF": GYRO_FILES,
-    hy4_gguf.REPO: hy4_gguf.pins(),                     # AngelSlim's Hy4-Flash GGUF builds (fetched at hy4_gguf.REVISION)
+    hy4_gguf.REPO: hy4_gguf.pins(),                     # AngelSlim's Hy4.1-Flash GGUF builds (fetched at hy4_gguf.REVISION)
+    hy4_gguf.COMPANION_REPO: hy4_gguf.COMPANION_FILES,  # Strata's Hy4.1-Flash DFly2.1 + Vision companions (fetched at hy4_gguf.COMPANION_REVISION)
     glimmer_family.GSQ_REPO: glimmer_family.GSQ_FILES,
     glimmer_family.UNSLOTH_REPO: glimmer_family.UNSLOTH_FILES,
     glimmer_family.COMPANION_REPO: glimmer_family.META_FILES,
@@ -14996,11 +14998,12 @@ def install_hy4_flash(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
 
 
 def hy4_gguf_fetch(a, name: str, folder: Path, own: bool, *, build: str | None = None) -> Path:
-    """One file of AngelSlim's Hy4.1-Flash GGUF repository in `folder`, whole and checked (size and full SHA-256 pinned
-    in hy4_gguf.FILES): deduplicates Shard 2 across Hy4.1 quants on disk (saving 59 GiB per extra quant) and strictly
-    rejects Hy4.0's same-size Shard 2 (`ecd6a0ecd7f258...`)."""
+    """One file of AngelSlim's Hy4.1-Flash GGUF repository or Strata's Hy4.1-Flash companion repository in `folder`,
+    whole and checked (size and full SHA-256 pinned in hy4_gguf.pins()): deduplicates Shard 2 across Hy4.1 quants on
+    disk (saving 59 GiB per extra quant) and strictly rejects Hy4.0's same-size Shard 2 (`ecd6a0ecd7f258...`)."""
     dst = folder / name
-    size, sha = hy4_gguf.FILES[name]
+    size, sha = hy4_gguf.pins()[name]
+    is_comp = name in hy4_gguf.COMPANION_FILES
     is_s2 = hy4_gguf.is_shard2_name(name)
     if is_s2 and build:
         try:
@@ -15012,6 +15015,9 @@ def hy4_gguf_fetch(a, name: str, folder: Path, own: bool, *, build: str | None =
             fail(str(exc), "delete or move the incompatible Hy4.0 Shard 2 file and retry")
     if own:
         if not dst.is_file():
+            if is_comp:
+                warn(f"{name} not in {folder}: continuing without optional companion")
+                return dst
             fail(f"{dst} is missing", f"put {name} in {folder}, or drop --gguf-dir to download it")
         have = dst.stat().st_size
         if is_s2:
@@ -15060,7 +15066,8 @@ def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port
     if fit["text"]:
         warn(fit["text"])
     shard2_present = hy4_gguf.find_existing_shard2(folder, verify=False) is not None
-    files = hy4_gguf.files_of(model, vision_req, shard2_present=False)
+    dfly_req = getattr(a, "drafter", None) not in ("off", "mtp") and getattr(a, "mtp", None) != "off"
+    files = hy4_gguf.files_of(model, vision_req, dfly=dfly_req, shard2_present=False)
     left = 0.0
     if not own:
         for n in files:
@@ -15074,7 +15081,7 @@ def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port
     left += 40.0                                       # the prepared pack beside the model data (dense weights, the expert index, the tokenizer)
     if free_gb(folder) < left:
         fail(f"not enough free disk space in {folder}: need ~{left:.0f} GB, {free_gb(folder):.0f} GB free", "use --data-dir on a bigger drive")
-    ok(f"download: {hy4_gguf.download_gb(model, vision_req, shard2_present=shard2_present):.0f} GB in {folder} ({max(0.0, left - 40.0):.0f} GB still to fetch)")
+    ok(f"download: {hy4_gguf.download_gb(model, vision_req, dfly=dfly_req, shard2_present=shard2_present):.0f} GB in {folder} ({max(0.0, left - 40.0):.0f} GB still to fetch)")
 
     step(3, "Python packages")
     pip_install(runtime_packages(), "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil, textual (the screens)")

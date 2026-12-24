@@ -181,7 +181,13 @@ class Shard2DedupAndCatalogTests(unittest.TestCase):
             (hy4_gguf.SHARD2_BYTES, hy4_gguf.SHARD2_SHA256),
             (63_360_616_128, "653156720fd560fea0f2c9b9cd5d25bef4b6946008d8624709e88bd3ad693ae3"),
         )
-        # Exact Phase 0 companion assets
+        # Exact Phase 0 companion assets & live HF companion repo pin
+        self.assertEqual(hy4_gguf.COMPANION_REPO, "strata-engine/Hy4.1-Flash-Strata")
+        self.assertEqual(hy4_gguf.COMPANION_REVISION, "6b6d5cd2c49537889a02722ad0efda13324aa856")
+        self.assertEqual(
+            hy4_gguf.companion_sources(env={}),
+            [f"https://huggingface.co/{hy4_gguf.COMPANION_REPO}/resolve/{hy4_gguf.COMPANION_REVISION}"],
+        )
         self.assertEqual(
             hy4_gguf.COMPANION_FILES["Hy4.1-flash-DFly2.1-Q8_0.gguf"],
             (907_787_200, "bfb88abf8474e5644080265ba4033d78e2c083beaf51155cb14d1c8c2d8bc48b"),
