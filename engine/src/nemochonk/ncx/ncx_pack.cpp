@@ -250,12 +250,35 @@ bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
 }
 #endif
 
+// GGUF MXFP4 block (17 B, 32 weights): scale byte, then byte j = weight j (low nibble) and weight j + 16 (high nibble).
+// Pack layout: weights 2j / 2j + 1 in byte j of the nibble plane, all scale bytes after the plane.
+static void mxfp4_blocks_to_planes(const uint8_t* src, size_t n_blocks, uint8_t* dst) {
+    uint8_t* scales = dst + n_blocks * 16;
+    for (size_t b = 0; b < n_blocks; ++b) {
+        const uint8_t* p = src + b * 17 + 1;
+        uint8_t* q = dst + b * 16;
+        scales[b] = p[-1];
+        for (int j = 0; j < 8; ++j) {
+            q[j] = (uint8_t)((p[2 * j] & 0x0F) | (p[2 * j + 1] << 4));
+            q[j + 8] = (uint8_t)((p[2 * j] >> 4) | (p[2 * j + 1] & 0xF0));
+        }
+    }
+}
+
 bool Pack::pread_expert(const Expert& x, void* dst) const {
     if (!is_gguf) return pread_all(dst, x.off, x.bytes);
     uint8_t* d = (uint8_t*)dst;
-    if (!pread_all(d, x.off, x.w1_raw_bytes)) return false;
+    if (gguf_kind == GGUF_MTP) {  // MXFP4 as 17-byte GGUF blocks -> nibble plane + scale plane (lossless)
+        std::vector<uint8_t> raw(std::max(x.w1_raw_bytes, x.w2_raw_bytes));
+        if (!pread_all(raw.data(), x.off, x.w1_raw_bytes)) return false;
+        mxfp4_blocks_to_planes(raw.data(), x.w1_raw_bytes / 17, d);
+        if (!pread_all(raw.data(), x.w2_file_off, x.w2_raw_bytes)) return false;
+        mxfp4_blocks_to_planes(raw.data(), x.w2_raw_bytes / 17, d + x.w2off);
+    } else {
+        if (!pread_all(d, x.off, x.w1_raw_bytes)) return false;
+        if (!pread_all(d + x.w2off, x.w2_file_off, x.w2_raw_bytes)) return false;
+    }
     if (x.w2off > x.w1_raw_bytes) std::memset(d + x.w1_raw_bytes, 0, x.w2off - x.w1_raw_bytes);
-    if (!pread_all(d + x.w2off, x.w2_file_off, x.w2_raw_bytes)) return false;
     const uint32_t tail = x.w2off + x.w2_raw_bytes;
     if (x.bytes > tail) std::memset(d + tail, 0, x.bytes - tail);
     return true;
@@ -294,6 +317,7 @@ void Pack::close() {
     release_sec1();
     synth_bufs.clear();
     is_gguf = false;
+    gguf_kind = GGUF_MODEL;
 #if defined(_WIN32)
     if (map) ::UnmapViewOfFile(map);
     map = nullptr;
@@ -513,6 +537,74 @@ static const char* ncx_code_name(int c) {
     }
 }
 
+// ---- companion files (mtp-*.gguf, mmproj-*.gguf): weight conversion on the CPU at load ----
+static float half_f32(uint16_t h) {
+    const uint32_t s = (uint32_t)(h & 0x8000u) << 16, e = (h >> 10) & 31u, m = h & 1023u;
+    if (e == 0) return (s ? -1.f : 1.f) * std::ldexp((float)m, -24);
+    const uint32_t u = s | ((e == 31 ? 255u : e + 112u) << 23) | (m << 13);
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+// smallest half >= v, for 0 < v < 65504
+static uint16_t half_at_least(float v) {
+    int e = 0;
+    std::frexp(v, &e);                          // v in [2^(e-1), 2^e)
+    const int shift = std::max(e - 11, -24);    // spacing of halves around v
+    const int m = (int)std::ceil(std::ldexp(v, -shift));
+    return (uint16_t)(((shift + 24) << 10) + m);  // a mantissa overflow carries into the exponent
+}
+static uint16_t f32_bf16(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);  // to nearest, ties to even
+}
+// n weights (a multiple of 32 for Q8_0) as float
+static bool companion_to_f32(int code, const uint8_t* src, size_t n, float* out) {
+    if (code == C_F32) { std::memcpy(out, src, n * 4); return true; }
+    if (code == C_BF16) {
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t u = (uint32_t)rd16(src + 2 * i) << 16;
+            std::memcpy(out + i, &u, 4);
+        }
+        return true;
+    }
+    if (code == C_Q8_0) {
+        for (size_t b = 0; b < n / 32; ++b) {
+            const uint8_t* p = src + b * 34;
+            const float d = half_f32(rd16(p));
+            for (int i = 0; i < 32; ++i) out[b * 32 + i] = d * (float)(int8_t)p[2 + i];
+        }
+        return true;
+    }
+    return false;
+}
+// 256 weights -> one S8_K superblock (262 B): half D, 4 x u8 group scale (of 255), 256 x int8; no FWHT
+static void encode_s8k(const float* w, uint8_t* out) {
+    float s[4], top = 0.f;
+    for (int g = 0; g < 4; ++g) {
+        float am = 0.f;
+        for (int i = 0; i < 64; ++i) am = std::max(am, std::fabs(w[g * 64 + i]));
+        s[g] = am / 127.f;
+        top = std::max(top, s[g]);
+    }
+    std::memset(out, 0, 262);
+    if (!(top > 0.f)) return;
+    const uint16_t dh = half_at_least(top);
+    const float d = half_f32(dh);
+    std::memcpy(out, &dh, 2);
+    for (int g = 0; g < 4; ++g) {
+        if (!(s[g] > 0.f)) continue;
+        const int p = std::min(255, std::max(1, (int)std::ceil(s[g] / d * 255.f)));
+        out[2 + g] = (uint8_t)p;
+        const float inv = 255.f / (d * (float)p);
+        for (int i = 0; i < 64; ++i) {
+            const long q = std::lrintf(w[g * 64 + i] * inv);
+            out[6 + g * 64 + i] = (uint8_t)(int8_t)std::min(127L, std::max(-127L, q));
+        }
+    }
+}
+
 bool Pack::open_gguf(std::string& err) {
     is_gguf = true;
     uint64_t pos = 0;
@@ -559,18 +651,22 @@ bool Pack::open_gguf(std::string& err) {
     uint64_t alignment = 32;
     int n_blocks = 40;
     n_experts = 512;
-    std::string arch;
+    std::string arch, projector;
     for (uint64_t i = 0; i < nkv; ++i) {
         std::string k;
         uint32_t vt = 0;
         if (!rstr(k) || !r32(vt)) return false;
         if (k == "general.architecture" && vt == 8) { if (!rstr(arch)) return false; continue; }
+        if (k == "clip.projector_type" && vt == 8) { if (!rstr(projector)) return false; continue; }
         if (k == "general.alignment" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; if (v) alignment = v; continue; }
         if (k == "nemochonk.block_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_blocks = (int)v; continue; }
         if (k == "nemochonk.expert_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_experts = (int)v; continue; }
         if (!skip_val(vt)) return false;
     }
-    if (arch != "nemochonk") { err = "gguf general.architecture is not nemochonk (got '" + arch + "')"; return false; }
+    if (arch == "clip") {
+        if (projector != "pixtral") { err = "mmproj gguf: projector type '" + projector + "' is not pixtral"; return false; }
+        gguf_kind = GGUF_VISION;
+    } else if (arch != "nemochonk") { err = "gguf general.architecture is not nemochonk (got '" + arch + "')"; return false; }
 
     struct RawT {
         std::string name;
@@ -595,8 +691,12 @@ bool Pack::open_gguf(std::string& err) {
         rmap[t.name] = (int)i;
     }
     const uint64_t data_start = ((pos + alignment - 1) / alignment) * alignment;
+    // a draft-layer file: the last block is the MTP block and the model's own first block is not there
+    const std::string mtp_bp = "blk." + std::to_string(n_blocks - 1) + ".";
+    if (gguf_kind == GGUF_MODEL && rmap.count(mtp_bp + "nextn.eh_proj.weight") && !rmap.count("blk.0.attn_norm.weight")) gguf_kind = GGUF_MTP;
     for (auto& t : raws) {
         t.off = data_start + t.rel_off;
+        if (gguf_kind == GGUF_MTP && t.gtype == 39) t.code = C_MXFP4;
         if (t.code == 0) { err = "unsupported gguf dtype " + std::to_string(t.gtype) + " for " + t.name; return false; }
         uint64_t cols = t.dims.empty() ? 1 : t.dims[0];
         uint64_t rows = 1;
@@ -666,6 +766,144 @@ bool Pack::open_gguf(std::string& err) {
         add_synth(dst_name, r->code, {(int64_t)rows, (int64_t)cols}, std::move(buf));
         return true;
     };
+
+    if (gguf_kind != GGUF_MODEL) {
+        // Every tensor of the companion under its .strata name, in the format its loader takes.  Conversions run on worker threads at the end.
+        struct Conv { const RawT* r; size_t buf; int code; const float* col_scale; };
+        std::vector<Conv> convs;
+        auto want = [&](const std::string& name, uint64_t rows, uint64_t cols) -> const RawT* {
+            const RawT* r = find_raw(name);
+            if (!r) { if (err.empty()) err = "companion gguf: missing tensor " + name; return nullptr; }
+            uint64_t n = 1;
+            for (uint64_t d : r->dims) n *= d;
+            const uint64_t c0 = r->dims.empty() ? 0 : r->dims[0];
+            if (n != rows * cols || (r->dims.size() == 2 && c0 != cols)) {
+                if (err.empty()) err = "companion gguf: tensor " + name + " has an unexpected shape";
+                return nullptr;
+            }
+            return r;
+        };
+        auto put = [&](const std::string& dst, const std::string& src, int code, uint64_t rows, uint64_t cols, const float* col_scale = nullptr) {
+            const RawT* r = want(src, rows, cols);
+            if (!r) return;
+            if (r->code != C_F32 && r->code != C_BF16 && r->code != C_Q8_0) {
+                if (err.empty()) err = "companion gguf: tensor " + src + " has unsupported type " + std::to_string(r->gtype);
+                return;
+            }
+            if (r->code == code && !col_scale) {
+                add_alias(dst, r);
+                tensors.back().shape = rows == 1 ? std::vector<int64_t>{(int64_t)cols} : std::vector<int64_t>{(int64_t)rows, (int64_t)cols};
+                return;
+            }
+            if ((r->code == C_Q8_0 && cols % 32) || (code == C_S8_K && cols % 256)) {
+                if (err.empty()) err = "companion gguf: tensor " + src + " cannot be converted (row length " + std::to_string(cols) + ")";
+                return;
+            }
+            convs.push_back({r, synth_bufs.size(), code, col_scale});
+            add_synth(dst, code, {(int64_t)rows, (int64_t)cols}, std::vector<uint8_t>((size_t)matrix_bytes(code, rows, cols)));
+            tensors.back().fmt = code == C_S8_K ? "S8_K" : ncx_code_name(code);
+        };
+        std::vector<float> routed_norm;
+        layer_ids.clear();
+        moe_ids.clear();
+        if (gguf_kind == GGUF_VISION) {
+            constexpr uint64_t D = 2048, FF = 6144, O = 3072;
+            n_experts = 0;
+            put("vision_encoder.patch_conv.weight", "v.patch_embd.weight", C_BF16, D, 588);
+            put("vision_encoder.ln_pre.weight", "v.pre_ln.weight", C_F32, 1, D);
+            for (int l = 0; l < 30; ++l) {
+                const std::string s = "v.blk." + std::to_string(l) + ".", d = "vision_encoder.transformer.layers." + std::to_string(l) + ".";
+                put(d + "attention_norm.weight", s + "ln1.weight", C_F32, 1, D);
+                put(d + "ffn_norm.weight", s + "ln2.weight", C_F32, 1, D);
+                put(d + "attention.wq.weight", s + "attn_q.weight", C_S8_K, D, D);
+                put(d + "attention.wk.weight", s + "attn_k.weight", C_S8_K, D, D);
+                put(d + "attention.wv.weight", s + "attn_v.weight", C_S8_K, D, D);
+                put(d + "attention.wo.weight", s + "attn_out.weight", C_S8_K, D, D);
+                put(d + "feed_forward.w1.weight", s + "ffn_gate.weight", C_S8_K, FF, D);
+                put(d + "feed_forward.w2.weight", s + "ffn_down.weight", C_S8_K, D, FF);
+                put(d + "feed_forward.w3.weight", s + "ffn_up.weight", C_S8_K, FF, D);
+            }
+            put("pre_mm_projector_norm.weight", "mm.input_norm.weight", C_F32, 1, D);
+            put("patch_merger.merging_layer.weight", "mm.patch_merger.weight", C_BF16, D, 4 * D);
+            put("vision_language_adapter.w_in.weight", "mm.1.weight", C_BF16, O, D);
+            put("vision_language_adapter.w_out.weight", "mm.2.weight", C_BF16, O, O);
+        } else {
+            constexpr uint64_t H = 3072, A = 4096, I = 4096, LT = 768, HD = 256;
+            const std::string& s = mtp_bp;
+            const std::string d = "mtp_layers.0.";
+            put("mtp_norm_e.weight", s + "nextn.enorm.weight", C_F32, 1, H);
+            put("mtp_norm_h.weight", s + "nextn.hnorm.weight", C_F32, 1, H);
+            put("mtp_norm.weight", s + "nextn.shared_head_norm.weight", C_F32, 1, H);
+            put("mtp_linear.weight", s + "nextn.eh_proj.weight", C_S8_K, H, 2 * H);
+            put(d + "attention_norm.weight", s + "attn_norm.weight", C_F32, 1, H);
+            put(d + "attention.wq.weight", s + "attn_q.weight", C_S8_K, A, H);
+            put(d + "attention.wk.weight", s + "attn_k.weight", C_BF16, HD, H);
+            put(d + "attention.wv.weight", s + "attn_v.weight", C_BF16, HD, H);
+            put(d + "attention.wo.weight", s + "attn_output.weight", C_S8_K, H, A);
+            put(d + "ffn_norm.weight", s + "ffn_norm.weight", C_F32, 1, H);
+            put(d + "shortcut_moe_pre_norm.weight", s + "ffn_pre_exp_norm.weight", C_F32, 1, H);
+            put(d + "gate.weight", s + "ffn_gate_inp.weight", C_F32, (uint64_t)n_experts, H);
+            put(d + "router_biases", s + "exp_probs_b.bias", C_F32, 1, (uint64_t)n_experts);
+            put(d + "routed_expert_down_proj.weight", s + "ffn_latent_down.weight", C_BF16, LT, H);
+            // the draft step normalises the routed output without a weight: that weight is folded into the columns of the up projection
+            if (const RawT* rn = find_raw(s + "ffn_routed_norm.weight")) {
+                if (rn->code != C_F32 || rn->bytes != LT * 4) { err = "companion gguf: bad " + rn->name; return false; }
+                routed_norm.resize(LT);
+                std::memcpy(routed_norm.data(), map + rn->off, LT * 4);
+            }
+            put(d + "routed_expert_up_proj.weight", s + "ffn_latent_up.weight", C_BF16, H, LT, routed_norm.empty() ? nullptr : routed_norm.data());
+            put(d + "shared_experts.w1.weight", s + "ffn_up_shexp.weight", C_S8_K, I, H);
+            put(d + "shared_experts.w2.weight", s + "ffn_down_shexp.weight", C_S8_K, H, I);
+            const RawT* eu = want(s + "ffn_up_exps.weight", (uint64_t)n_experts * I, LT);
+            const RawT* ed = want(s + "ffn_down_exps.weight", (uint64_t)n_experts * LT, I);
+            if (eu && ed && (eu->code != C_MXFP4 || ed->code != C_MXFP4) && err.empty()) err = "companion gguf: the draft layer's experts are not MXFP4";
+            if (!err.empty()) return false;
+            moe_ids.push_back(0);
+            const uint32_t raw = (uint32_t)matrix_bytes(C_MXFP4, I, LT), w2off = (raw + 63u) & ~63u;
+            for (int e = 0; e < n_experts; ++e) {
+                Expert x;
+                x.c1 = x.c2 = (uint8_t)C_MXFP4;
+                x.off = eu->off + (uint64_t)e * raw;
+                x.w2_file_off = ed->off + (uint64_t)e * raw;
+                x.w1_raw_bytes = x.w2_raw_bytes = raw;
+                x.w2off = w2off;
+                x.bytes = 2 * w2off;
+                x.p_hit = 1.0f / (float)n_experts;  // the file has no routing prior
+                experts.push_back(x);
+            }
+            sec_len[4] = (uint64_t)n_experts * 2 * w2off;
+        }
+        if (!err.empty()) return false;
+        std::atomic<size_t> next{0};
+        std::vector<std::thread> workers;
+        const size_t nw = std::min<size_t>(convs.size(), std::max(1u, std::min(16u, std::thread::hardware_concurrency())));
+        for (size_t w = 0; w < nw; ++w)
+            workers.emplace_back([&]() {
+                std::vector<float> row;
+                for (size_t i; (i = next.fetch_add(1)) < convs.size();) {
+                    const Conv& cv = convs[i];
+                    std::vector<uint8_t>& out = synth_bufs[cv.buf];
+                    uint64_t n = 1;
+                    for (uint64_t dm : cv.r->dims) n *= dm;
+                    const size_t cols = cv.r->dims.size() == 2 ? (size_t)cv.r->dims[0] : (size_t)n;
+                    const size_t rows = (size_t)n / cols, in_row = (size_t)matrix_bytes(cv.r->code, 1, cols);
+                    row.resize(cols);
+                    for (size_t r = 0; r < rows; ++r) {
+                        companion_to_f32(cv.r->code, map + cv.r->off + r * in_row, cols, row.data());
+                        if (cv.col_scale) for (size_t k = 0; k < cols; ++k) row[k] *= cv.col_scale[k];
+                        if (cv.code == C_S8_K) {
+                            for (size_t b = 0; b < cols / 256; ++b) encode_s8k(row.data() + b * 256, out.data() + (r * (cols / 256) + b) * 262);
+                        } else {
+                            uint16_t* o = reinterpret_cast<uint16_t*>(out.data()) + r * cols;
+                            for (size_t k = 0; k < cols; ++k) o[k] = f32_bf16(row[k]);
+                        }
+                    }
+                }
+            });
+        for (auto& t : workers) t.join();
+        std::fprintf(stderr, "[ncx] GGUF opened: %s (%zu tensors)\n", gguf_kind == GGUF_MTP ? "MTP draft layer" : "vision projector", tensors.size());
+        return true;
+    }
 
     // Global tensors
     add_alias("tok_embeddings.weight", find_raw("token_embd.weight"));
