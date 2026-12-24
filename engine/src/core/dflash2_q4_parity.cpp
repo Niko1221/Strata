@@ -79,11 +79,97 @@ void quant_q4_0(const float* x, int n, uint8_t* out) {
     }
 }
 
+#if defined(STRATA_USE_HIP)
+// Queue two independent heads before waiting. A partial selection or a merge
+// must never consume the other request's scratch, scores or vocabulary.
+struct DraftHead {
+    static constexpr int rows = 7;
+    static constexpr int k = strata::kernels::kDf2TopK;
+    int n;
+    bool mapped;
+    std::vector<float> logits;
+    std::vector<int32_t> ids;
+    cudaStream_t stream = nullptr;
+    float *in = nullptr, *scores = nullptr;
+    int32_t *map = nullptr, *tokens = nullptr;
+    uint32_t* scratch = nullptr;
+
+    DraftHead(int size, bool use_map) : n(size), mapped(use_map), logits(rows * n), ids(n) {}
+    DraftHead(const DraftHead&) = delete;
+    DraftHead& operator=(const DraftHead&) = delete;
+    ~DraftHead() {
+        if (stream) cudaStreamDestroy(stream);
+        cudaFree(in); cudaFree(scores); cudaFree(map); cudaFree(tokens); cudaFree(scratch);
+    }
+
+    bool init() {
+        std::mt19937 rng(n);
+        for (auto& v : logits) v = float(rng() % 32768) / 512.f;
+        for (int i = 0; i < n; ++i) ids[i] = 3 * i + 7;
+        // A tie crossing partitions and winners from a single partition.
+        logits[n-1] = logits[5] = 110.f;
+        for (int j = 0; j < k; ++j) logits[n + 19 * j] = 100.f - float(j);
+        constexpr size_t words = rows * strata::kernels::kDf2TopBlocks * k * 2;
+        return cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess &&
+               cudaMalloc((void**)&in, logits.size() * sizeof(float)) == cudaSuccess &&
+               cudaMalloc((void**)&scores, rows * k * sizeof(float)) == cudaSuccess &&
+               cudaMalloc((void**)&map, n * sizeof(int32_t)) == cudaSuccess &&
+               cudaMalloc((void**)&tokens, rows * k * sizeof(int32_t)) == cudaSuccess &&
+               cudaMalloc((void**)&scratch, words * sizeof(uint32_t)) == cudaSuccess &&
+               cudaMemcpy(in, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+               cudaMemcpy(map, ids.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess;
+    }
+
+    void launch() {
+        strata::kernels::df2_topk(in, n, mapped ? map : nullptr, rows, scratch, scores, tokens, stream);
+    }
+
+    bool check() {
+        float values[rows * k];
+        int32_t out[rows * k];
+        if (cudaStreamSynchronize(stream) != cudaSuccess ||
+            cudaMemcpy(values, scores, sizeof(values), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(out, tokens, sizeof(out), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        std::vector<int> order(n);
+        for (int r = 0; r < rows; ++r) {
+            const float* l = logits.data() + r * n;
+            for (int i = 0; i < n; ++i) order[i] = i;
+            std::partial_sort(order.begin(), order.begin() + k, order.end(), [&](int a, int b) {
+                return l[a] > l[b] || (l[a] == l[b] && a < b);
+            });
+            for (int j = 0; j < k; ++j) {
+                const int i = order[j], expected = mapped ? ids[i] : i;
+                if (out[r*k+j] != expected || values[r*k+j] != l[i]) {
+                    std::fprintf(stderr, "df2_topk n=%d row=%d j=%d expected %d:%g got %d:%g\n",
+                                 n, r, j, expected, l[i], out[r*k+j], values[r*k+j]);
+                    return false;
+                }
+            }
+        }
+        std::printf("df2_topk: %d score/ID pairs match CPU, vocab=%d\n", rows*k, n);
+        return true;
+    }
+};
+#endif
+
 struct Case { int n_in; std::vector<int> n_out; };
 
 }  // namespace
 
 int main() {
+#if defined(STRATA_USE_HIP)
+    {
+        DraftHead subset(58963, true), full(248320, false);
+        if (!subset.init() || !full.init()) {
+            std::fprintf(stderr, "df2_topk test setup failed\n");
+            return 1;
+        }
+        subset.launch();
+        full.launch();
+        const bool ok = subset.check();
+        if (!full.check() || !ok) return 1;
+    }
+#endif
     std::mt19937 rng(20261031);
     std::normal_distribution<float> nd(0.0f, 0.1f);
     const Case cases[] = {{2560, {64}}, {2560, {64, 32}}, {2560, {4096, 1024, 1024}}, {4096, {2560}}, {7680, {2560}}, {12800, {2560}}, {2560, {7680, 7680}}, {2560, {16}}};
