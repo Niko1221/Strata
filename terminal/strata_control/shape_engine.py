@@ -625,7 +625,13 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
         except BaseException:
             shutil.rmtree(longpath.long_path(target), ignore_errors=True)         # (never an older one)
             if old is not None:
-                updater._move_dir(old, target)                     # the repair did not work: the folder is as it was
+                staged, stage_root = stage_root, None              # until the folder is back, the cleanup below must not delete its only copy
+                try:
+                    updater._move_dir(old, target)                 # the repair did not work: the folder is as it was
+                except (updater.UpdateError, OSError) as exc:
+                    raise updater.UpdateError(f"the engine for {name} {pkg.version} could not be repaired, and its old folder could not be put back. "
+                                              f"Its files are in {old} until the next update; the next `strata launch` installs the engine again.", 6) from exc
+                stage_root = staged
             raise
         removed = _prune(place, shape, target.name)
         archive.unlink(missing_ok=True)
@@ -781,12 +787,14 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
         if not isinstance(exc, (updater.UpdateError, feedmod.FeedError, signing.SignatureError, acquisition.AcquisitionRefused, OSError)) and not have:
             raise
         if have:
-            if isinstance(exc, (updater.UpdateError, signing.SignatureError)):         # the feed was read and the newer package was refused or did not start: said, the old one runs
-                emit(WORDS["newer_failed"].format(model=name, why=getattr(exc, "refused_why", None) or str(exc).rstrip("."), have=have))
             try:
-                return find(shape, components, full=False, title=title).exe
+                kept = find(shape, components, full=False, title=title)
             except ec.EngineMissing:
                 pass
+            else:
+                if isinstance(exc, (updater.UpdateError, signing.SignatureError)):     # the feed was read and the newer package was refused or did not start: said, the old one runs
+                    emit(WORDS["newer_failed"].format(model=name, why=getattr(exc, "refused_why", None) or str(exc).rstrip("."), have=kept.version))
+                return kept.exe
         emit(str(exc) if getattr(exc, "refused_why", None) else WORDS["fetch_failed"].format(model=name, why=str(exc).rstrip(".")))
         return None
     if result["status"] == "none-for-this-pc":
