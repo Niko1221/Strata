@@ -204,14 +204,15 @@ __device__ __forceinline__ void w1_mx_load(const ExpDesc& d, int r0, int lane, u
 template <bool X16>
 __global__ void __launch_bounds__(256) k_w1q(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
                                              const __nv_bfloat16* __restrict__ zb, const uint8_t* __restrict__ e8p, int K10, float clamp_scale,
-                                             int8_t* __restrict__ aq, float* __restrict__ asc) {
+                                             int8_t* __restrict__ aq, float* __restrict__ asc, int p_off = 0) {
     constexpr int COLS = 768;
     __shared__ __align__(16) int8_t xq[COLS];
     __shared__ __align__(16) int8_t xr[X16 ? COLS : 16];
     __shared__ float xsc[6];
     __shared__ __align__(16) float hs[128];
     __shared__ __align__(16) uint32_t lut[4096];
-    const int p = pl ? pl[blockIdx.y] : blockIdx.y;
+    const int idx = (int)blockIdx.y + p_off;
+    const int p = pl ? pl[idx] : idx;
     const int t = p / K10;
     const ExpDesc d = tab[ids[p]];
     if (d.base == nullptr) return;  // sp-moe: expert not in the pool (device-side residency table): another launch computes this pair
@@ -388,13 +389,14 @@ __device__ __forceinline__ void w2_mx_mul(int i0, int lane, const int8_t* xq, co
 template <int RW, bool X16>
 __global__ void __launch_bounds__(256) k_w2q(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
                                              const int8_t* __restrict__ aq, const float* __restrict__ asc, const uint8_t* __restrict__ e8p,
-                                             float* __restrict__ y) {
+                                             float* __restrict__ y, int p_off = 0) {
     constexpr int ROWS = 768, COLS = 4096;
     __shared__ __align__(16) int8_t xq[COLS];
     __shared__ __align__(16) int8_t xr[X16 ? COLS : 16];
     __shared__ float xsc[32];
     __shared__ __align__(16) uint32_t lut[4096];
-    const int p = pl ? pl[blockIdx.y] : blockIdx.y;
+    const int idx = (int)blockIdx.y + p_off;
+    const int p = pl ? pl[idx] : idx;
     const ExpDesc d = tab[ids[p]];
     if (d.base == nullptr) return;  // see k_w1q
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -430,13 +432,19 @@ __global__ void __launch_bounds__(256) k_w2q(const ExpDesc* __restrict__ tab, co
 inline void launch_pairs_q(const ExpDesc* tab, const int* ids, const int* pl, int np, int K10, float clamp_scale, const uint8_t* e8p,
                            ExpertScratch& sc, cudaStream_t st, int mode, int i8) {
     if (mode != 2) {
-        if (i8 >= 2) k_w1q<true><<<dim3(4096 / 128, np), 256, 0, st>>>(tab, ids, pl, sc.z, e8p, K10, clamp_scale, sc.aq, sc.as);
-        else k_w1q<false><<<dim3(4096 / 128, np), 256, 0, st>>>(tab, ids, pl, sc.z, e8p, K10, clamp_scale, sc.aq, sc.as);
+        for (int p0 = 0; p0 < np; p0 += 65535) {
+            const int chunk = std::min(65535, np - p0);
+            if (i8 >= 2) k_w1q<true><<<dim3(4096 / 128, chunk), 256, 0, st>>>(tab, ids, pl, sc.z, e8p, K10, clamp_scale, sc.aq, sc.as, p0);
+            else k_w1q<false><<<dim3(4096 / 128, chunk), 256, 0, st>>>(tab, ids, pl, sc.z, e8p, K10, clamp_scale, sc.aq, sc.as, p0);
+        }
     }
     if (g_probe) g_probe("x_w1");
     if (mode != 1) {
-        if (i8 >= 2) k_w2q<2, true><<<dim3(768 / 16, np), 256, 0, st>>>(tab, ids, pl, sc.aq, sc.as, e8p, sc.y);
-        else k_w2q<2, false><<<dim3(768 / 16, np), 256, 0, st>>>(tab, ids, pl, sc.aq, sc.as, e8p, sc.y);
+        for (int p0 = 0; p0 < np; p0 += 65535) {
+            const int chunk = std::min(65535, np - p0);
+            if (i8 >= 2) k_w2q<2, true><<<dim3(768 / 16, chunk), 256, 0, st>>>(tab, ids, pl, sc.aq, sc.as, e8p, sc.y, p0);
+            else k_w2q<2, false><<<dim3(768 / 16, chunk), 256, 0, st>>>(tab, ids, pl, sc.aq, sc.as, e8p, sc.y, p0);
+        }
     }
 }
 

@@ -728,5 +728,31 @@ class PublishStages(unittest.TestCase):
         self.assertIn("secretword", str(e.exception))
 
 
+class WindowsSyclArchGate(unittest.TestCase):
+    def _make_sycl_q4_pkg(self, root: Path, archs: list[str]) -> Path:
+        folder = root / ("9.9.8-windows-x86_64-sycl-" + "_".join(archs))
+        folder.mkdir(parents=True)
+        exe = b"MZ-sycl"
+        (folder / "strata.exe").write_bytes(exe)
+        man = {
+            "schema_version": 1, "id": "strata-q4-lite", "version": "9.9.8",
+            "platform": "windows-x86_64", "backend": "sycl", "shape": "q4_lite",
+            "archs": archs, "entrypoint": "strata.exe",
+            "files": [{"path": "strata.exe", "sha256": hashlib.sha256(exe).hexdigest(), "bytes": len(exe)}],
+        }
+        (folder / "engine-component.json").write_text(json.dumps(man), encoding="utf-8")
+        return folder
+
+    def test_missing_bmg_g21_is_rejected_by_manifest_check(self):
+        import verify_pkg_manifest as vpm
+        with tempfile.TemporaryDirectory() as td:
+            bad_pkg = self._make_sycl_q4_pkg(Path(td), ["bmg-g31"])
+            bad, _ = vpm.check_folder(str(bad_pkg))
+            self.assertTrue(any("bmg-g21" in m for m in bad), bad)
+            good_pkg = self._make_sycl_q4_pkg(Path(td), ["bmg-g31", "bmg-g21"])
+            ok, _ = vpm.check_folder(str(good_pkg))
+            self.assertEqual(ok, [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -19,6 +19,7 @@
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
+#include "strata/core/per_device_scratch.hpp"
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
 #include "strata/prefill/rtx30_pf_exp.hpp"
@@ -4614,37 +4615,34 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     {
         const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
         strata::dispatch::Stats::get().note("qsa_pf_wmma");
-        int dev = 0;
-        const bool r97_on = (cudaGetDevice(&dev) == cudaSuccess) && strata::core::r9700_pf_active(dev);
+        int dev = -1;
+        const bool dev_ok = (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64);
+        if (!dev_ok) (void) cudaGetLastError();
+        const bool r97_on = dev_ok && strata::core::r9700_pf_active(dev);
         static const int sel_f16_env = [] {
             const char* e = std::getenv("STRATA_R9700_Q4_PF_SEL_F16");
             return (e != nullptr && e[0] != '\0') ? std::atoi(e) : -1;
         }();
         const int sel_f16 = r97_on ? (sel_f16_env >= 0 ? sel_f16_env : (strata::core::r9700_pf_fast(dev) ? 1 : 0)) : 0;
         if (sel_f16 == 1) {
-            static _Float16* s_pf16 = nullptr;
-            static int64_t s_pf16_cap = 0;
+            static strata::core::PerDeviceScratch<_Float16> s_pf16;
             const int64_t need = reach * IDX_DIM;
-            if (need > s_pf16_cap) {
-                if (s_pf16) {
-                    (void) cudaStreamSynchronize((cudaStream_t) stream);
-                    (void) cudaFree(s_pf16);
-                }
-                s_pf16 = nullptr; s_pf16_cap = 0;
-                const int64_t alloc_n = (max_blocks > reach ? max_blocks : reach) * IDX_DIM;
-                if (cudaMalloc((void**) &s_pf16, (size_t) alloc_n * sizeof(_Float16)) == cudaSuccess) s_pf16_cap = alloc_n;
-                else {
+            const int64_t alloc_n = (max_blocks > reach ? max_blocks : reach) * IDX_DIM;
+            const auto pf16_res = s_pf16.ensure(
+                dev, need, alloc_n,
+                [&] { (void) cudaStreamSynchronize((cudaStream_t) stream); },
+                [](_Float16* p) { (void) cudaFree(p); },
+                [](_Float16** p, int64_t elems) {
+                    if (cudaMalloc((void**) p, (size_t) elems * sizeof(_Float16)) == cudaSuccess) return true;
                     (void) cudaGetLastError();
-                    if (alloc_n > need && cudaMalloc((void**) &s_pf16, (size_t) need * sizeof(_Float16)) == cudaSuccess) s_pf16_cap = need;
-                    else (void) cudaGetLastError();
-                }
-            }
-            if (s_pf16 != nullptr) {
+                    return false;
+                });
+            if (pf16_res.ptr != nullptr) {
                 const int64_t nv8 = need / 8;
-                pooled_to_f16_r9700_kernel<<<(unsigned) ((nv8 + 255) / 256), 256, 0, (cudaStream_t) stream>>>(pooled, s_pf16, nv8);
+                pooled_to_f16_r9700_kernel<<<(unsigned) ((nv8 + 255) / 256), 256, 0, (cudaStream_t) stream>>>(pooled, pf16_res.ptr, nv8);
                 const int64_t per = (int64_t) 8 * WITER_R97 * 16;
                 const dim3 grid((unsigned) ((nq + WQT_R97 - 1) / WQT_R97), (unsigned) ((reach + per - 1) / per));
-                block_scores_wmma_f16_r9700_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(s_pf16, q_idx, steps, nq, max_blocks, reach, scores);
+                block_scores_wmma_f16_r9700_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(pf16_res.ptr, q_idx, steps, nq, max_blocks, reach, scores);
             } else {
                 const int64_t per = (int64_t) 4 * WITER_R97 * 16;
                 const dim3 grid((unsigned) ((nq + WQT - 1) / WQT), (unsigned) ((reach + per - 1) / per));
@@ -11607,34 +11605,31 @@ bool qsa_block_select_lsa(const float* pooled, const float* dead, const float* q
 #endif
         scratch != nullptr && scratch_bytes >= (uint64_t) nq * (uint64_t) ((reach + 7) & ~7) * sizeof(uint16_t)) {
         const int64_t sc_ld = (reach + 7) & ~7;
-        static _Float16* s_h16_pf = nullptr;
-        static int64_t s_h16_pf_cap = 0;
+        int h16_dev = -1;
+        if (cudaGetDevice(&h16_dev) != cudaSuccess) { (void) cudaGetLastError(); h16_dev = -1; }
+        static strata::core::PerDeviceScratch<_Float16> s_h16_pf;
         const int64_t conv_blocks = pooled_prep_blocks > reach ? pooled_prep_blocks : reach;
         const int64_t need_f16 = conv_blocks * IDX_DIM;
+        const int64_t alloc_f16 = (max_blocks > conv_blocks ? max_blocks : conv_blocks) * IDX_DIM;
         cudaStream_t st = (cudaStream_t) stream;
-        if (need_f16 > s_h16_pf_cap) {
-            if (s_h16_pf) {
-                (void) cudaStreamSynchronize(st);
-                (void) cudaFree(s_h16_pf);
-            }
-            s_h16_pf = nullptr; s_h16_pf_cap = 0;
-            const int64_t alloc_f16 = (max_blocks > conv_blocks ? max_blocks : conv_blocks) * IDX_DIM;
-            if (cudaMalloc((void**) &s_h16_pf, (size_t) alloc_f16 * sizeof(_Float16)) == cudaSuccess) s_h16_pf_cap = alloc_f16;
-            else {
+        const auto h16_res = s_h16_pf.ensure(
+            h16_dev, need_f16, alloc_f16,
+            [&] { (void) cudaStreamSynchronize(st); },
+            [](_Float16* p) { (void) cudaFree(p); },
+            [](_Float16** p, int64_t elems) {
+                if (cudaMalloc((void**) p, (size_t) elems * sizeof(_Float16)) == cudaSuccess) return true;
                 (void) cudaGetLastError();
-                if (alloc_f16 > need_f16 && cudaMalloc((void**) &s_h16_pf, (size_t) need_f16 * sizeof(_Float16)) == cudaSuccess) s_h16_pf_cap = need_f16;
-                else (void) cudaGetLastError();
-            }
-        }
-        if (s_h16_pf != nullptr) {
-            if (pooled_prep_blocks >= 0) {
+                return false;
+            });
+        if (h16_res.ptr != nullptr) {
+            if (pooled_prep_blocks >= 0 || h16_res.allocated) {
                 const int64_t nv8 = need_f16 / 8;
-                pooled_to_f16_r9700_kernel<<<(unsigned) ((nv8 + 255) / 256), 256, 0, st>>>(pooled, s_h16_pf, nv8);
+                pooled_to_f16_r9700_kernel<<<(unsigned) ((nv8 + 255) / 256), 256, 0, st>>>(pooled, h16_res.ptr, nv8);
             }
             const int64_t per = (int64_t) 8 * WITER_R97 * 16;
             const dim3 grid((unsigned) ((nq + WQT_R97 - 1) / WQT_R97), (unsigned) ((reach + per - 1) / per));
             uint16_t* h16_sc = reinterpret_cast<uint16_t*>(scratch);
-            block_scores_wmma_h16_r9700_kernel<<<grid, 256, 0, st>>>(s_h16_pf, q_idx, steps, nq, sc_ld, reach, h16_sc);
+            block_scores_wmma_h16_r9700_kernel<<<grid, 256, 0, st>>>(h16_res.ptr, q_idx, steps, nq, sc_ld, reach, h16_sc);
             block_topk_wide_h16_r9700_kernel<<<(unsigned) nq, 256, 0, st>>>(h16_sc, steps, sc_ld, cap, ids);
             const cudaError_t e = cudaGetLastError();
             if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_select_h16_r9700: %s\n", cudaGetErrorString(e)); std::exit(1); }
@@ -11688,30 +11683,27 @@ bool qsa_block_select_lsa(const float* pooled, const float* dead, const float* q
     bool hip_wmma_used = false;
 #if defined(__HIPCC__)
     if (!exact && nq >= 8 && sel_gfx12_device() && strata::core::r9700_pf_fast()) {
-        static _Float16* s_lsa_pf16 = nullptr;
-        static int64_t s_lsa_pf16_cap = 0;
+        int lsa_dev = -1;
+        if (cudaGetDevice(&lsa_dev) != cudaSuccess) { (void) cudaGetLastError(); lsa_dev = -1; }
+        static strata::core::PerDeviceScratch<_Float16> s_lsa_pf16;
         const int64_t need_f16 = reach * IDX_DIM;
-        if (need_f16 > s_lsa_pf16_cap) {
-            if (s_lsa_pf16) {
-                (void) cudaStreamSynchronize(st);
-                (void) cudaFree(s_lsa_pf16);
-            }
-            s_lsa_pf16 = nullptr; s_lsa_pf16_cap = 0;
-            const int64_t alloc_f16 = (max_blocks > reach ? max_blocks : reach) * IDX_DIM;
-            if (cudaMalloc((void**) &s_lsa_pf16, (size_t) alloc_f16 * sizeof(_Float16)) == cudaSuccess) s_lsa_pf16_cap = alloc_f16;
-            else {
+        const int64_t alloc_f16 = (max_blocks > reach ? max_blocks : reach) * IDX_DIM;
+        const auto lsa_res = s_lsa_pf16.ensure(
+            lsa_dev, need_f16, alloc_f16,
+            [&] { (void) cudaStreamSynchronize(st); },
+            [](_Float16* p) { (void) cudaFree(p); },
+            [](_Float16** p, int64_t elems) {
+                if (cudaMalloc((void**) p, (size_t) elems * sizeof(_Float16)) == cudaSuccess) return true;
                 (void) cudaGetLastError();
-                if (alloc_f16 > need_f16 && cudaMalloc((void**) &s_lsa_pf16, (size_t) need_f16 * sizeof(_Float16)) == cudaSuccess) s_lsa_pf16_cap = need_f16;
-                else (void) cudaGetLastError();
-            }
-        }
-        if (s_lsa_pf16 != nullptr) {
+                return false;
+            });
+        if (lsa_res.ptr != nullptr) {
             const int64_t nv8 = need_f16 / 8;
-            pooled_to_f16_r9700_kernel<<<(unsigned) ((nv8 + 255) / 256), 256, 0, st>>>(pooled, s_lsa_pf16, nv8);
+            pooled_to_f16_r9700_kernel<<<(unsigned) ((nv8 + 255) / 256), 256, 0, st>>>(pooled, lsa_res.ptr, nv8);
             const int64_t per = (int64_t) 8 * WITER_R97 * 16;
             const dim3 grid((unsigned) ((nq + WQT_R97 - 1) / WQT_R97), (unsigned) ((reach + per - 1) / per));
             k_qsa_wmma_shortlist_r9700<<<grid, 256, 0, st>>>(
-                s_lsa_pf16, dead, q_idx, steps, nq, max_blocks, reach, d_theta, d_shortlist, d_cnt);
+                lsa_res.ptr, dead, q_idx, steps, nq, max_blocks, reach, d_theta, d_shortlist, d_cnt);
             hip_wmma_used = true;
         }
     }

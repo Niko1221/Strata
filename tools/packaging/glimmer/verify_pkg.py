@@ -36,6 +36,15 @@ ARCH_WORDS = {
 }
 MODEL_SUFFIXES = (".strata", ".gguf", ".safetensors")
 MODEL_NAMES = ("tokenizer.json", "vocab.json")
+# strata-glimmer HIP backend is 100% Zero-BLAS (native Wave32 WMMA + tiled dense GEMMs).
+FORBIDDEN_HIP_BLAS_PREFIXES = (
+    "hipblas",
+    "rocblas",
+    "rocsolver",
+    "libhipblas",
+    "librocblas",
+    "librocsolver",
+)
 # Cleanroom provenance check markers (constructed dynamically to avoid false hits in source scans)
 CLEANROOM_MARKERS = (
     b"gg" + b"ml_",
@@ -157,6 +166,17 @@ def check(folder: Path, *, run: bool = True, fixture: Path | None = None, notes:
                 problems.append(f"notice: licenses/{src.name} missing from SYCL package")
         if not (folder / "licenses" / lib_notices.INTEL_NOTICE).is_file():
             problems.append(f"notice: licenses/{lib_notices.INTEL_NOTICE} missing from SYCL package")
+    if component.backend == "hip":
+        for rel, _digest, _size in component.files:
+            base = Path(rel).name.lower()
+            if (base.endswith(".dll") or ".so" in base) and base.startswith(FORBIDDEN_HIP_BLAS_PREFIXES):
+                problems.append(f"{rel} is a BLAS library; strata-glimmer HIP must stay Zero-BLAS")
+        if component.platform.startswith("windows"):
+            top_dlls = {Path(rel).name.lower() for rel, _d, _s in component.files if "/" not in rel and rel.lower().endswith(".dll")}
+            if not any(n.startswith("amdhip64") for n in top_dlls):
+                problems.append("Windows HIP package must bundle amdhip64_*.dll beside strata-glimmer.exe (#10846)")
+            if not any(n.startswith("amd_comgr") for n in top_dlls):
+                problems.append("Windows HIP package must bundle amd_comgr*.dll beside strata-glimmer.exe (#10846)")
     if component.platform.startswith("macos") and not (list(folder.glob("*.metal")) or list(folder.glob("*.metallib"))):
         problems.append("macOS Metal package must include *.metal or *.metallib beside the program")
     problems += build_id_problems(folder, component)
@@ -200,6 +220,26 @@ def main(argv=None) -> int:
     if a.archive is not None:
         exe = f"{PROGRAM}.exe" if "windows" in a.archive.name else PROGRAM
         bad = [] if "windows" in a.archive.name else elf_check.archive_problems(a.archive, exe)
+        if "windows" in a.archive.name:
+            for rel, name in binary_deps.archive_uncovered(a.archive):
+                bad.append(f"{rel} needs {name}, which is neither bundled nor an OS/driver library")
+        if "-hip" in a.archive.name:
+            import tarfile
+            with tarfile.open(a.archive, "r:*") as tar:
+                members = [m.name.lstrip("./") for m in tar if m.isfile()]
+            roots = {m.split("/", 1)[0] for m in members if "/" in m}
+            prefix = (next(iter(roots)) + "/") if len(roots) == 1 and all(m.startswith(next(iter(roots)) + "/") for m in members) else ""
+            rels = [m[len(prefix):] if prefix else m for m in members]
+            for rel in rels:
+                base = rel.rsplit("/", 1)[-1].lower()
+                if (base.endswith(".dll") or ".so" in base) and base.startswith(FORBIDDEN_HIP_BLAS_PREFIXES):
+                    bad.append(f"{rel} is a BLAS library; strata-glimmer HIP must stay Zero-BLAS")
+            if "windows" in a.archive.name:
+                top_dlls = {r.lower() for r in rels if "/" not in r and r.lower().endswith(".dll")}
+                if not any(n.startswith("amdhip64") for n in top_dlls):
+                    bad.append("Windows HIP archive must bundle amdhip64_*.dll beside strata-glimmer.exe (#10846)")
+                if not any(n.startswith("amd_comgr") for n in top_dlls):
+                    bad.append("Windows HIP archive must bundle amd_comgr*.dll beside strata-glimmer.exe (#10846)")
         sv = source_version()
         if sv is not None and not a.archive.name.startswith(f"{PROGRAM}-{sv}-"):
             bad.append(f"archive {a.archive.name!r} does not match engine version {sv}")

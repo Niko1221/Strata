@@ -130,10 +130,12 @@ inline int64_t low_vram_pin_slots(int64_t resident_slots, int64_t total_experts,
 }
 
 /// Whether STRATA_L3_PF (next-layer CPU L3 expert prefetch) should run.
-/// Explicit env value always wins; when unset, auto-enables on <= 13 GiB GPUs with > 50% host experts and >= 8 workers.
+/// Explicit env value always wins; when unset, auto-enables on <= 13 GiB GPUs with > 50% host experts and >= 8 homogeneous workers.
+/// Skipped by default on mixed hybrid P+E worker pools (`hybrid_mixed`), where static equal-row slices stall P-cores behind slower E-cores.
 inline bool l3_pf_auto_default(const char* env, uint64_t total_vram_bytes, int64_t resident_slots,
-                               int64_t total_experts, int pool_workers) noexcept {
+                               int64_t total_experts, int pool_workers, bool hybrid_mixed = false) noexcept {
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
+    if (hybrid_mixed) return false;
     if (total_vram_bytes == 0 || total_vram_bytes > kLowVram13GiB) return false;
     if (total_experts <= 0 || resident_slots * 2 >= total_experts) return false;
     return pool_workers >= 8;

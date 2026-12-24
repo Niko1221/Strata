@@ -1,0 +1,9 @@
+{
+ "note": "Release gate and download sources for DeepSeek-V4.1-Flash-1214 (strata-dsv41). Single-line release flip: update gsq_repo / gsq_revision to the confirmed public repository. Use STRATA_DSV41_SOURCE for local/pre-release testing.",
+ "released": true,
+ "gsq_repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+ "gsq_revision": "main",
+ "official_repo": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+ "official_revision": "main",
+ "gsq_sources": []
+}

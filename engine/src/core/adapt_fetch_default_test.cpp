@@ -122,6 +122,8 @@ int main() {
     }
     // sm_86 & sm_89 <= 13 GiB get ADAPT_FETCH=2; > 13 GiB and older/DC architectures do not
     CHECK(has(nv_default_env(8, 6, false, 12 * GiB), "STRATA_ADAPT_FETCH", "2"));
+    CHECK(lacks(nv_default_env(8, 6, false, 12 * GiB), "STRATA_PF_GEMM_W8A8"));   // #10804: opt-in only on sm_86
+    CHECK(lacks(nv_default_env(8, 6, false, 24 * GiB), "STRATA_PF_GEMM_W8A8"));   // #10804: opt-in only on sm_86
     CHECK(has(nv_default_env(8, 9, false, 12 * GiB), "STRATA_ADAPT_FETCH", "2"));
     CHECK(lacks(nv_default_env(8, 6, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
     CHECK(lacks(nv_default_env(8, 9, false, 16 * GiB), "STRATA_ADAPT_FETCH"));

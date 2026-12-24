@@ -12,8 +12,38 @@
  */
 export const NEMOCHONK_ARCH = 'nemochonk';
 export const NEMOCHONK_FAMILY = 'nemochonk';
-/** The two builds (nemochonk_family.BUILDS). */
-export const NEMOCHONK_MODELS = ['Ultra', 'Compact'];
+/** The official builds (nemochonk_family.OFFICIAL_BUILDS) and Kujirachan CHiPS-Abliterated .strata packs (nemochonk_family.CHIPS_BUILDS). */
+export const NEMOCHONK_OFFICIAL_MODELS = Object.freeze(['Ultra', 'Compact']);
+export const NEMOCHONK_CHIPS_MODELS = Object.freeze(['CHiPS-Ultra', 'CHiPS-Compact']);
+export const NEMOCHONK_MODELS = ['Ultra', 'Compact', 'CHiPS-Ultra', 'CHiPS-Compact'];
+export const NEMOCHONK_CHIPS_FILES = Object.freeze({
+  'CHiPS-Ultra': 'NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Ultra.strata',
+  'CHiPS-Compact': 'NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Compact.strata',
+});
+export const NEMOCHONK_CHIPS_SIZES = Object.freeze({
+  'CHiPS-Ultra': 50_699_124_736,
+  'CHiPS-Compact': 38_153_666_560,
+});
+/** GSQ-RCO GGUF builds (unified ncx runtime; mirrors terminal/strata_control/nemochonk_family.py GSQRCO_*). */
+export const NEMOCHONK_GSQRCO_MODELS = Object.freeze(['GSQ-2.75', 'GSQ-3.0', 'GSQ-3.25']);
+export const NEMOCHONK_ALL_MODELS = Object.freeze([...NEMOCHONK_MODELS, ...NEMOCHONK_GSQRCO_MODELS]);
+export const NEMOCHONK_GSQRCO_RELEASED = false;
+export const NEMOCHONK_GSQRCO_FILES = Object.freeze({
+  'GSQ-2.75': 'NemoChonk-Nano-95B-A7B-GSQ-RCO-2.75.gguf',
+  'GSQ-3.0': 'NemoChonk-Nano-95B-A7B-GSQ-RCO-3.0.gguf',
+  'GSQ-3.25': 'NemoChonk-Nano-95B-A7B-GSQ-RCO-3.25.gguf',
+});
+export const NEMOCHONK_GSQRCO_SIZES = Object.freeze({
+  'GSQ-2.75': 34_051_706_368,
+  'GSQ-3.0': 37_009_231_360,
+  'GSQ-3.25': 39_965_122_048,
+});
+/** True when `path` names one of the GSQ-RCO GGUF builds that run on the unified ncx runtime (not a companion or legacy community GGUF). */
+export const isNemochonkGsqrcoPath = path => {
+  const base = String(path ?? '').replace(/\\/g, '/').split('/').pop().toLowerCase();
+  if (!base.endsWith('.gguf') || base.startsWith('mtp-') || base.startsWith('mmproj-')) return false;
+  return Object.values(NEMOCHONK_GSQRCO_FILES).some(f => f.toLowerCase() === base) || (base.startsWith('nemochonk') && base.includes('gsq-rco'));
+};
 export const NEMOCHONK_TITLE = 'NemoChonk-Nano-95B-A7B';
 export const NEMOCHONK_COMPONENT = 'strata-nemochonk';
 /** The run config's keys for the two shards (nemochonk_family.DMTP5_CONFIG_KEY / VISION_CONFIG_KEY). */
@@ -101,10 +131,11 @@ export function nemochonkVisionPatch(word, card) {
   if (word === 'yes') return { [NEMOCHONK_VISION_DEVICE_KEY]: nemochonkVisionDevice(card, null) };
   return {};
 }
-/** A run config of one of Strata's own packs (`--model X.strata`: the ncx engine reads `--vision FILE --vision-mode cpu|gpu`) as against a community GGUF (the PR engine's `--mmproj FILE`). */
+/** A run config of one of Strata's own `.strata` packs or GSQ-RCO `.gguf` builds (both run on the unified ncx engine with `--vision FILE --vision-mode cpu|gpu`) as against a legacy community GGUF (the PR engine's `--mmproj FILE`). */
 export const nemochonkIsPack = config => {
   const args = (Array.isArray(config?.args) ? config.args : []).map(String), at = args.indexOf('--model');
-  return at >= 0 && at + 1 < args.length && /\.strata$/i.test(args[at + 1]);
+  if (at < 0 || at + 1 >= args.length) return false;
+  return /\.strata$/i.test(args[at + 1]) || isNemochonkGsqrcoPath(args[at + 1]);
 };
 /** The picture-reader flags for a shard file: a pack gets `--vision FILE --vision-mode cpu|gpu`, a GGUF `--mmproj FILE`. */
 export const nemochonkPictureArgs = (config, file, device) => nemochonkIsPack(config) ? ['--vision', String(file), ...(device === 'cpu' || device === 'gpu' ? ['--vision-mode', device] : [])] : ['--mmproj', String(file)];
@@ -148,7 +179,8 @@ export const NEMOCHONK_RAM_RESERVE_SYSTEM_MIB = 2048;
 export const NEMOCHONK_RAM_RESERVE_WORK_FRACTION = 0.2;
 export const NEMOCHONK_RAM_RESERVE_WORK_MIN_GIB = 5;
 export const NEMOCHONK_RAM_RESERVE_WORK_MAX_GIB = 8;
-export const NEMOCHONK_VRAM_RESERVE_WORK_MIB = 0;
+export const NEMOCHONK_VRAM_RESERVE_WORK_MIB = 1536;
+export const NEMOCHONK_VRAM_RESERVE_WORK_LARGE_MIB = 1024;
 /** The profile the Models page opens on for this family: Full performance. */
 export const NEMOCHONK_DEFAULT_PROFILE = 'performance';
 /** The GiB of RAM the system keeps while NemoChonk runs: the person's own number first, else 2 GiB (Full performance, also when no choice was made) or 20 % of the RAM (Leave room for my work). */
@@ -159,10 +191,23 @@ export function nemochonkRamKeepGib(profile, ramGib, userGib = null) {
   const ram = Number(ramGib);
   return Math.min(NEMOCHONK_RAM_RESERVE_WORK_MAX_GIB, Math.max(NEMOCHONK_RAM_RESERVE_WORK_MIN_GIB, Math.ceil((Number.isFinite(ram) ? ram : 0) * NEMOCHONK_RAM_RESERVE_WORK_FRACTION)));
 }
-/** The MiB of video memory held back: only the person's own number (0 = all of the card, whichever profile). */
-export const nemochonkVramReserveMib = (profile, userMib = null) => {
+/** Display-aware MiB of video memory held back (#10666): explicit user number wins; "Leave room for my work" holds 1536 MiB on <= 16 GB display GPUs (1024 MiB above 16 GB; 0 on headless, UMA, or Metal); Full performance holds 0. */
+export const nemochonkVramReserveMib = (profile, userMib = null, hardware = null, config = null) => {
   const user = Number(userMib);
-  return userMib !== null && userMib !== undefined && Number.isFinite(user) && user > 0 ? Math.round(user) : NEMOCHONK_VRAM_RESERVE_WORK_MIB;
+  if (userMib !== null && userMib !== undefined && Number.isFinite(user) && user > 0) return Math.round(user);
+  if (String(profile ?? NEMOCHONK_DEFAULT_PROFILE).toLowerCase() !== 'work') return 0;
+  if (String(config?.backend ?? '').toLowerCase() === 'metal') return 0;
+  const gpus = Array.isArray(hardware?.gpus) ? hardware.gpus : [];
+  const raw = config?.gpu;
+  const placement = Array.isArray(raw) ? raw : raw !== undefined && raw !== null ? [raw] : [0];
+  const matched = gpus.filter(g => g && placement.includes(g.index));
+  const placed = matched.length ? matched : gpus.filter(g => g && g.usable !== false);
+  const headless = placed.length > 0 && placed.every(g => g?.drives_display === false);
+  const shared = placed.length > 0 && placed.some(g => g?.uma === true || g?.unified === true || Number(g?.unified_gb) > 0);
+  if (headless || shared) return 0;
+  const mem = placed.map(g => Number(g?.vram_gb)).filter(n => Number.isFinite(n) && n > 0);
+  const minVram = mem.length ? Math.min(...mem) : null;
+  return minVram !== null && minVram > 16 ? NEMOCHONK_VRAM_RESERVE_WORK_LARGE_MIB : NEMOCHONK_VRAM_RESERVE_WORK_MIB;
 };
 /** Does the person's own RAM choice stand in this config (a --ram-keep-gib or STRATA_RAM_KEEP_GIB of theirs): then the profile adds nothing. */
 export const nemochonkOwnRamKeep = config => (Array.isArray(config?.args) && config.args.map(String).includes('--ram-keep-gib')) || !!config?.env?.STRATA_RAM_KEEP_GIB;

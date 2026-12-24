@@ -269,6 +269,13 @@ public:
     /// Not with the NUMA split.
     void set_static_slices(bool on) { static_slices_ = on && numa_n_ == 0 && n_ > 1; }
     bool static_slices() const { return static_slices_; }
+    /// True when this pool runs on a hybrid CPU (P+E cores) with at least one worker placed on an efficiency core.
+    /// Static equal-row slices stall fast P-cores behind slower E-cores on every layer barrier.
+    bool has_efficiency_workers() const {
+        if (!topo_.is_hybrid || topo_.p_cores <= 0 || affinity_ == PoolAffinity::PCores) return false;
+        const int p_avail = topo_.host_core >= 0 ? topo_.p_cores - 1 : topo_.p_cores;
+        return n_ > p_avail;
+    }
     /// The next layer's prefetch: its router (n_expert x n_embd BF16), the expert layout, how many experts the window's
     /// tokens route to (k) and how many non-resident ones to read (top), and the RAM blob of an expert (null: skip it).
     struct L3Prefetch {

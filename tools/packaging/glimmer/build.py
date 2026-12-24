@@ -392,6 +392,8 @@ def execute(plan: Plan, args) -> int:
         rocm = Path(args.rocm or os.environ.get("ROCM_PATH") or os.environ.get("HIP_PATH") or "/opt/rocm")
         for key in ("HIP_PATH", "ROCM_PATH"):
             os.environ[key] = str(rocm)
+        if plat.startswith("windows") and (rocm / "bin").is_dir():
+            os.environ["PATH"] = str(rocm / "bin") + os.pathsep + os.environ.get("PATH", "")
         plan["configure"] += [f"-DCMAKE_PREFIX_PATH={rocm.as_posix()}"]
 
     build = Path(plan["build_dir"])
@@ -429,6 +431,36 @@ def execute(plan: Plan, args) -> int:
             if backend == "sycl":
                 cmd += ["--also", "libur_adapter_level_zero*.so*", "--also", "libur_adapter_opencl*.so*", "--bundle-system", "libz.so.1"]
             sh(cmd)
+        elif plat.startswith("windows") and backend == "hip":
+            rbin = Path(os.environ["ROCM_PATH"]) / "bin"
+            # #10846 / #10899: stage the ROCm HIP runtime (amdhip64_*.dll), its LoadLibrary'd compiler
+            # (amd_comgr*.dll, not in the static PE import table), and rocm_kpack*.dll beside strata-glimmer.exe
+            # so Windows binds the bundled runtime ahead of System32 and clean PCs never hit 0xC0000135.
+            # Remaining transitive imports (e.g. MSVC CRT) are closed by package_engine.py below while keeping
+            # strata-glimmer 100% Zero-BLAS (zero hipblas/rocblas/hipblaslt/rocsolver DLLs).
+            staged_hip = False
+            staged_comgr = False
+            for pattern in ("amdhip64_*.dll", "amd_comgr*.dll", "rocm_kpack*.dll"):
+                for dll in sorted(rbin.glob(pattern)):
+                    if dll.is_file():
+                        shutil.copy2(dll, stage / dll.name)
+                        if pattern == "amdhip64_*.dll":
+                            staged_hip = True
+                        elif pattern == "amd_comgr*.dll":
+                            staged_comgr = True
+            if not staged_hip:
+                raise SystemExit(f"build.py: no amdhip64_*.dll found in {rbin}; pass --rocm <ROCm root>")
+            if not staged_comgr:
+                raise SystemExit(f"build.py: no amd_comgr*.dll found in {rbin}; pass --rocm <ROCm root>")
+        elif plat.startswith("windows") and backend == "sycl":
+            sbin = Path(args.oneapi) / "compiler" / "latest" / "bin"
+            # The Unified Runtime loads its Level Zero adapter by name at run time (not an import of the exe):
+            # stage the release ur_*.dll and umf*.dll alongside strata-glimmer.exe (skip debug *d.dll builds).
+            for pattern in ("ur_*.dll", "umf*.dll"):
+                for dll in sorted(sbin.glob(pattern)):
+                    if dll.stem.lower().endswith("d"):
+                        continue
+                    shutil.copy2(dll, stage / dll.name)
         first = version_line(stage, plan)
         words = first.split()
         if len(words) < 2 or words[0] != PROGRAM or words[1] != plan["version"]:
@@ -450,6 +482,10 @@ def execute(plan: Plan, args) -> int:
             if vcvars:
                 vc = Path(vcvars).resolve().parents[2]
                 found = sorted((vc / "Redist" / "MSVC").glob("*/x64/Microsoft.VC*.CRT"))
+                if found:
+                    search += ["--search", str(found[-1])]
+            elif os.environ.get("VCToolsRedistDir"):
+                found = sorted((Path(os.environ["VCToolsRedistDir"]) / "x64").glob("Microsoft.VC*.CRT"))
                 if found:
                     search += ["--search", str(found[-1])]
         sh(cmd + search)
