@@ -146,7 +146,7 @@ def role_from_content(ident: dict, name: str) -> str:
             return "mmproj"
         if ident.get("tensors", 0) <= 3 and names and all(PLE_TENSOR.search(n) for n in names):
             return "ple"
-        if ident.get("tensors", 0) and ident.get("tensors", 0) <= 64 and any(MTP_TENSOR.search(n) for n in names) or arch.endswith("mtp") or low.startswith("mtp"):
+        if ident.get("tensors", 0) and ident.get("tensors", 0) <= 64 and any(MTP_TENSOR.search(n) for n in names) or arch.endswith("mtp") or arch in ("dflash", "dflash2") or low.startswith(("mtp", "dflash")):
             return "mtp"
         if arch in KNOWN_ARCHS or ident.get("tensors", 0) == 0 or ident.get("split_count"):
             return "model"
@@ -279,8 +279,21 @@ def build_sets(setup=None) -> list[dict]:
                     src_label = (f"Hugging Face {mod.build_repo(b)[0]}" if role == "model" else f"Hugging Face {mod.gsq_repo()}") if modname == "glimmer_family" else (
                         f"Hugging Face {mod.CHIPS_REPO}" if (modname == "nemochonk_family" and role == "model" and mod.is_chips_build(b)) else "Strata files"
                     )
-                    slots.append({"role": role, "optional": role != "model",
-                                  "pins": [_pin(n, size, sha, fam, b, role, role != "model", src_label)]})
+                    if modname == "glimmer_family" and role != "model":
+                        companions = mod.MMPROJ_FILES if role == "vision" else mod.DFLASH_FILES
+                        slot_pins = []
+                        for cn in (n, *(x for x in companions if x != n)):
+                            pinfo = mod.pin_of(cn)
+                            if pinfo is None:
+                                continue
+                            csrc = f"Hugging Face {mod.gsq_repo()}" if cn in mod.GSQ_FILES else (
+                                f"Hugging Face {mod.UNSLOTH_REPO}" if cn in mod.UNSLOTH_FILES else f"Hugging Face {mod.COMPANION_REPO}"
+                            )
+                            slot_pins.append(_pin(cn, pinfo[0], pinfo[1], fam, b, role, True, csrc, alt_shas=mod.COMPANION_ALT_SHAS.get(cn, ())))
+                        slots.append({"role": role, "optional": True, "pins": slot_pins})
+                    else:
+                        slots.append({"role": role, "optional": role != "model",
+                                      "pins": [_pin(n, size, sha, fam, b, role, role != "model", src_label)]})
                 if slots:
                     prepared = []
                     if modname == "nemochonk_family":         # the tokenizer folder (tekken.json for the engine, tokenizer.json + chat_template.jinja for serve): beside the pack, else setup fetches it (pinned)
