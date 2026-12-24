@@ -596,6 +596,32 @@ class Update(Base):
             self.ensure()
         self.assertTrue(dll.exists(), "and the next update repairs it")
 
+    def test_a_folder_that_cannot_be_put_back_is_kept(self):
+        """The repair fails and so does putting the old folder back: the cleanup must not delete the only copy left."""
+        dll = self.damaged()
+        before = tree(dll.parent)
+        real = updater._move_dir
+        for stop in (updater.UpdateError("held"), KeyboardInterrupt()):
+            with self.subTest(type(stop).__name__):
+                def held(src, dst):
+                    if Path(src).name == "replaced":
+                        raise stop
+                    return real(src, dst)
+                lines = []
+                with mock.patch.object(shape_engine, "_test_start", return_value=(False, "no card")), mock.patch.object(updater, "_move_dir", side_effect=held):
+                    if isinstance(stop, KeyboardInterrupt):
+                        self.assertRaises(KeyboardInterrupt, self.ensure, lines)
+                    else:
+                        self.ensure(lines)
+                kept, = (self.comp / updater.STAGE_DIR).glob("*/replaced")
+                self.assertEqual(tree(kept), before)
+                if not isinstance(stop, KeyboardInterrupt):
+                    self.assertIn(str(kept), " ".join(lines))
+                with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+                    self.ensure()
+                self.assertTrue(dll.exists(), "and the next start installs it again")
+                dll.unlink()
+
     def test_an_older_package_in_the_feed_changes_nothing(self):
         self.installed("0.1.60")
         self.publish("0.1.59", sequence=5)
