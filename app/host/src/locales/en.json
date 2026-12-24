@@ -3692,5 +3692,10 @@
   "s9215": "Remove \"{0}\" from your library?",
   "s9216": "Share on local network",
   "s9217": "Switch between installed engine versions or remove unused ones.",
-  "s9218": "A model is running. Unload it in Models first, then try again."
+  "s9218": "A model is running. Unload it in Models first, then try again.",
+  "s9219": "Show QR code",
+  "s9220": "Scan to connect",
+  "s9221": "Scan this code with a phone or tablet. It carries the address only.",
+  "s9222": "Scan this code with a phone or tablet. It carries the address only, so enter your API key in the app.",
+  "s9223": "The Strata Remote Android app reads this code and fills the address in for you."
 }

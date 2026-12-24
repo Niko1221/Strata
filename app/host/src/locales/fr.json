@@ -3692,5 +3692,10 @@
   "s9215": "Retirer « {0} » de votre bibliothèque ?",
   "s9216": "Partager sur le réseau local",
   "s9217": "Basculez entre les versions installées du moteur ou supprimez celles inutilisées.",
-  "s9218": "Un modèle est en cours d’exécution. Déchargez-le d’abord dans Modèles, puis réessayez."
+  "s9218": "Un modèle est en cours d’exécution. Déchargez-le d’abord dans Modèles, puis réessayez.",
+  "s9219": "Afficher le code QR",
+  "s9220": "Scannez pour vous connecter",
+  "s9221": "Scannez ce code avec un téléphone ou une tablette. Il ne contient que l’adresse.",
+  "s9222": "Scannez ce code avec un téléphone ou une tablette. Il ne contient que l’adresse, saisissez donc votre clé API dans l’application.",
+  "s9223": "L’application Strata Remote pour Android lit ce code et remplit l’adresse pour vous."
 }
