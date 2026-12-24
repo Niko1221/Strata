@@ -558,6 +558,15 @@ static_assert(I8Smem<16, 2>::bytes <= I8_SMEM_48K && I8Smem<17, 2>::bytes <= I8_
               I8Smem<10, 2>::bytes <= I8_SMEM_48K && I8Smem<11, 2>::bytes <= I8_SMEM_48K && I8Smem<14, 2>::bytes <= I8_SMEM_48K && I8Smem<7, 2>::bytes <= I8_SMEM_48K,
               "the TM 2 tile of a covered format must fit 48 KB of shared memory per block");
 
+static_assert(I8Smem<12, 2>::bytes == 39952 && I8Smem<12, 2>::bytes <= I8_SMEM_48K,
+              "Q4_K TM=2 tile must fit 39,952 B (<= 48 KB/block, 2 CTAs/SM on sm_61)");
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+#define I8_EXPERT_LAUNCH __launch_bounds__(I8_NT, 2)
+#else
+#define I8_EXPERT_LAUNCH __launch_bounds__(I8_NT)
+#endif
+
 __global__ void __launch_bounds__(256) i8_tiles_kernel(const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups, int bm,
                                                        int32_t* __restrict__ tile_off) {
     __shared__ int s[256];
@@ -612,7 +621,7 @@ __device__ __forceinline__ int i8_row_t(const uint4 (&w)[2], const uint4& rc, co
 // where the 16-entry slice left 10 of 16 entry rows computing nothing.  Every (row, entry) accumulates the same terms in the same order: bit-identical output.
 // The gate/up epilogue needs the gate (row pair 0) and up (row pair 1) values of one entry together: the up half hands them over through shared memory.
 template <int T, bool GU, int TM, bool NR, bool GG = false>
-__global__ void __launch_bounds__(I8_NT)
+__global__ void I8_EXPERT_LAUNCH
 i8_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
           const int32_t* __restrict__ tile_off, const int32_t* __restrict__ ent_idx, const block_q8_1* __restrict__ A,
           block_q8_1* __restrict__ hq, float* __restrict__ out, NativeExpertLayout L, int bisect) {

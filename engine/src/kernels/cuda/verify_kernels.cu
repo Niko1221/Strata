@@ -2115,7 +2115,7 @@ bool argmax_rows_wanted() {
         int dev = 0, major = 0;
         if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess)
             return false;
-        if (major == 7) {   // STRATA_ARGMAX_ROWS_SM70=1: opt-in on Volta (measured on sm_70 only)
+        if (major == 7 || major == 6) {   // STRATA_ARGMAX_ROWS_SM70=1: opt-in on Volta/Pascal
             const char* e = std::getenv("STRATA_ARGMAX_ROWS_SM70");
             return e != nullptr && std::atoi(e) != 0;
         }
@@ -2828,6 +2828,20 @@ __global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t valu
         if ((++iter & 255u) == 0u && strata_now_ns() - t0 > kWddmTdrEscapeNs) break;
     }
 #else
+    while (*flag < value) strata_spin_pause();
+#endif
+    __threadfence_system();
+}
+
+// sm_61 clock64() spin-backoff wait (no __nanosleep on Pascal; curbs PCIe snoop storms during host wait).
+__global__ void wait_flag_ge_backoff_kernel(const volatile uint32_t* flag, uint32_t value, long long backoff_cycles) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+    while (*flag < value) {
+        const long long until = clock64() + backoff_cycles;
+        while (clock64() < until) { /* Pascal sm_61 polling backoff */ }
+    }
+#else
+    (void) backoff_cycles;
     while (*flag < value) strata_spin_pause();
 #endif
     __threadfence_system();
@@ -5430,15 +5444,63 @@ __global__ void wait_copy_i32_kernel(const volatile uint32_t* flag, uint32_t val
     __syncthreads();
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
 }
+__global__ void wait_copy_i32_backoff_kernel(const volatile uint32_t* flag, uint32_t value, long long backoff_cycles,
+                                               int32_t* __restrict__ dst, const volatile int32_t* src, int n) {
+    if (threadIdx.x == 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+        while (*flag < value) {
+            const long long until = clock64() + backoff_cycles;
+            while (clock64() < until) { /* Pascal sm_61 polling backoff */ }
+        }
+#else
+        (void) backoff_cycles;
+        while (*flag < value) strata_spin_pause();
+#endif
+        __threadfence_system();
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+}
+
+long long wait_backoff_sm61_cycles() {
+#if defined(__HIPCC__)
+    return 0;
+#else
+    static const long long cycles = []() -> long long {
+        const char* v = std::getenv("STRATA_WAIT_BACKOFF_SM61");
+        if (v == nullptr) return 0;
+        const int parsed = std::atoi(v);
+        if (parsed <= 0) return 0;
+        int dev = 0, maj = 0, mnr = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+            maj != 6 || mnr != 1)
+            return 0;
+        const long long cyc = (parsed == 1) ? 384ll : (parsed < 64 ? 64ll : (parsed > 4096 ? 4096ll : (long long) parsed));
+        std::fprintf(stderr, "strata verify: sm_61 clock64() wait backoff active (%lld cycles, STRATA_WAIT_BACKOFF_SM61=%s)\n", cyc, v);
+        return cyc;
+    }();
+    return cycles;
+#endif
+}
 }  // namespace
 void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,
                                void* stream) {
-    wait_copy_i32_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, dst, src, (int) n);
+    const long long cyc = wait_backoff_sm61_cycles();
+    if (cyc > 0)
+        wait_copy_i32_backoff_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, cyc, dst, src, (int) n);
+    else
+        wait_copy_i32_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, dst, src, (int) n);
     check("wait_copy_i32_from_mapped");
 }
 
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
-    wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value);
+    const long long cyc = wait_backoff_sm61_cycles();
+    if (cyc > 0)
+        wait_flag_ge_backoff_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, cyc);
+    else
+        wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value);
     check("wait_flag_ge");
 }
 

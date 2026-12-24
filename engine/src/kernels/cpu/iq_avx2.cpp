@@ -468,6 +468,7 @@ void iq256_gu_rows_exact_one(int type, const uint8_t* blob, size_t gu_row, size_
     if (vnni_on()) {
         if (type == 16) vnni::gu_ggml_one<16>(blob, gu_row, up_off, n, y, ff, r0, r1);
         else if (type == 17) vnni::gu_ggml_one<17>(blob, gu_row, up_off, n, y, ff, r0, r1);
+        else if (type == 23) vnni::gu_ggml_one<23>(blob, gu_row, up_off, n, y, ff, r0, r1);
         else if (type == 18) {
             if (iq256_variant() & kIq256Gather) vnni::gu_ggml_one<118>(blob, gu_row, up_off, n, y, ff, r0, r1);
             else vnni::gu_ggml_one<18>(blob, gu_row, up_off, n, y, ff, r0, r1);
@@ -483,6 +484,7 @@ void iq256_gu_rows_exact_one(int type, const uint8_t* blob, size_t gu_row, size_
 #endif
     if (type == 16) plain::gu_ggml_one<16>(blob, gu_row, up_off, n, y, ff, r0, r1);
     else if (type == 17) plain::gu_ggml_one<17>(blob, gu_row, up_off, n, y, ff, r0, r1);
+    else if (type == 23) plain::gu_ggml_one<23>(blob, gu_row, up_off, n, y, ff, r0, r1);
     else if (type == 18) {
         if (iq256_variant() & kIq256Gather) plain::gu_ggml_one<118>(blob, gu_row, up_off, n, y, ff, r0, r1);
         else plain::gu_ggml_one<18>(blob, gu_row, up_off, n, y, ff, r0, r1);
