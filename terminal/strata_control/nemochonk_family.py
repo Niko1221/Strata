@@ -182,11 +182,11 @@ GSQRCO_LAYOUT = {
     "GSQ-RCO-IQ2_XXS": {"trunk_gib": 2.18, "embd_ram_gib": 1.50, "experts_gib": 22.54},
 }
 GSQRCO_BUILD_ABOUT = {
-    "GSQ-RCO-IQ3_S": "Recommended GGUF (Smartest, 37.22 GiB, 3.25 bpw): 99.9% base quality; compact 2.56 GiB trunk + 1.50 GiB RAM embeddings + 33.16 GiB MoE; shares official DMTP5 & Vision",
-    "GSQ-RCO-IQ3_XXS": "Recommended GGUF (Near-lossless, 34.47 GiB, 3.00 bpw): 99.8% base quality; compact 2.48 GiB trunk + 1.50 GiB RAM embeddings + 30.49 GiB MoE; high VRAM residency on 24–32 GB cards",
-    "GSQ-RCO-IQ2_S": "Recommended GGUF (Balanced, 31.71 GiB, 2.75 bpw): 98.7% base quality; compact 2.36 GiB trunk + 1.50 GiB RAM embeddings + 27.86 GiB MoE; ~95% in VRAM on 32 GB cards",
-    "GSQ-RCO-IQ2_XS": "Recommended GGUF (Compact, 28.95 GiB, 2.50 bpw): 95.0% base quality; compact 2.20 GiB trunk + 1.50 GiB RAM embeddings + 25.25 GiB MoE; fits 100% in VRAM on 32 GB cards",
-    "GSQ-RCO-IQ2_XXS": "Recommended GGUF (Smallest, 26.21 GiB, 2.25 bpw): 95.8% base quality; compact 2.18 GiB trunk + 1.50 GiB RAM embeddings + 22.54 GiB MoE; fits 32 GB VRAM easily & high 24 GB residency",
+    "GSQ-RCO-IQ3_S": "Recommended GGUF (Smartest, 37.22 GiB): 99.9% base quality; compact 2.56 GiB trunk + 1.50 GiB RAM embeddings + 33.16 GiB MoE; shares official DMTP5 & Vision",
+    "GSQ-RCO-IQ3_XXS": "Recommended GGUF (Near-lossless, 34.47 GiB): 99.8% base quality; compact 2.48 GiB trunk + 1.50 GiB RAM embeddings + 30.49 GiB MoE; high VRAM residency on 24–32 GB cards",
+    "GSQ-RCO-IQ2_S": "Recommended GGUF (Balanced, 31.71 GiB): 98.7% base quality; compact 2.36 GiB trunk + 1.50 GiB RAM embeddings + 27.86 GiB MoE; ~95% in VRAM on 32 GB cards",
+    "GSQ-RCO-IQ2_XS": "Recommended GGUF (Compact, 28.95 GiB): 95.0% base quality; compact 2.20 GiB trunk + 1.50 GiB RAM embeddings + 25.25 GiB MoE; fits 100% in VRAM on 32 GB cards",
+    "GSQ-RCO-IQ2_XXS": "Recommended GGUF (Smallest, 26.21 GiB): 95.8% base quality; compact 2.18 GiB trunk + 1.50 GiB RAM embeddings + 22.54 GiB MoE; fits 32 GB VRAM easily & high 24 GB residency",
 }
 GSQRCO_BUILD_CREDIT = {
     b: "ISTA-DASLab GSQ-RCO non-uniform GGUF (Mistral 5 Ecosystem Open-Weight License)"

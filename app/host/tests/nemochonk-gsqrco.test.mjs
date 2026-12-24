@@ -32,8 +32,8 @@ test('GSQ-RCO builds, filenames, sizes and release switch mirror Python and nemo
   assert.deepEqual([...cat.NEMOCHONK_CHIPS_MODELS], ['CHiPS-Ultra', 'CHiPS-Compact']);
   assert.equal(cat.nemochonkVersionLabel('CHiPS-Ultra'), 'Kujirachan CHiPS · Ultra');
   assert.equal(cat.nemochonkVersionLabel('CHiPS-Compact'), 'Kujirachan CHiPS · Compact');
-  assert.equal(cat.nemochonkVersionLabel('GSQ-RCO-IQ3_S'), 'GSQ-RCO · IQ3_S (3.25 bpw)');
-  assert.equal(cat.nemochonkVersionLabel('GSQ-RCO-IQ2_XXS'), 'GSQ-RCO · IQ2_XXS (2.25 bpw)');
+  assert.equal(cat.nemochonkVersionLabel('GSQ-RCO-IQ3_S'), 'GSQ-RCO · IQ3_S');
+  assert.equal(cat.nemochonkVersionLabel('GSQ-RCO-IQ2_XXS'), 'GSQ-RCO · IQ2_XXS');
   assert.equal(cat.nemochonkVersionBadge('GSQ-RCO-IQ3_S'), 'Smartest GGUF');
   assert.equal(cat.nemochonkVersionBadge('GSQ-RCO-IQ2_XXS'), 'Smallest GGUF');
   assert.equal(cat.nemochonkVersionBadge('GSQ-RCO-IQ2_S'), 'Recommended');
