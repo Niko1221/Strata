@@ -708,9 +708,9 @@ class Catalog:
                                   if f.name in ling32_family.FILES) / 1e9
                     elif r.family == "nemochonk":
                         from strata_control import nemochonk_family
-                        need_names = set(nemochonk_family.files_of(r.model, True, True)) if r.model in nemochonk_family.ALL_MODEL_FILES else set(nemochonk_family.FILES)
-                        got = sum(f.stat().st_size for f in folder.glob("*.strata")
-                                  if f.name in need_names) / 1e9
+                        need_names = set(nemochonk_family.files_of(r.model, True, True)) if r.model in nemochonk_family.ALL_MODEL_FILES else set(nemochonk_family.ALL_FILES)
+                        got = sum(f.stat().st_size for f in folder.iterdir()
+                                  if f.is_file() and f.name in need_names) / 1e9
                     elif r.family == "glimmer":
                         from strata_control import glimmer_family
                         resolved_g = glimmer_family.resolve_build(r.model)
@@ -752,7 +752,7 @@ class Catalog:
         if family == "nemochonk":                       # a community file the person already has (setup's --model Q4_K_M / BF16-MXFP4 ... with --gguf-dir): the size names setup itself accepts
             from strata_control import nemochonk_family
             resolved_n = nemochonk_family.resolve_build(model)
-            if resolved_n in nemochonk_family.BUILDS:
+            if resolved_n in nemochonk_family.ALL_BUILDS:
                 return family, resolved_n
             own = next((n for n in nemochonk_family.COMMUNITY_SIZES if n.lower() == model.lower()), None)
             if own:

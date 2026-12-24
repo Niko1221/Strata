@@ -1,3 +1,4 @@
+#include "strata/core/cgroup_mount.hpp"
 #include "strata/core/conversation_memory.hpp"
 
 #include <algorithm>
@@ -277,7 +278,20 @@ bool scan_cgroups(const MemoryProbePaths& paths, CgroupScan& out) {
     }
     std::vector<fs::path> dirs;
     if (v2_group) {
-        if (!group_dirs(paths.cgroup_root, *v2_group, dirs)) return false;
+        if (!group_dirs(paths.cgroup_root, *v2_group, dirs)) {
+            CgroupV2Resolved resolved;
+            const fs::path mountinfo = fs::path(paths.self_cgroup).parent_path() / "mountinfo";
+            if (!resolve_cgroup_v2_mount(paths.cgroup_root, *v2_group, mountinfo, resolved)) return false;
+            std::error_code ec;
+            dirs.clear();
+            dirs.push_back(resolved.walk_root);
+            fs::path at = resolved.walk_root;
+            for (const std::string& part : resolved.parts) {
+                at /= part;
+                if (!fs::is_directory(at, ec)) break;
+                dirs.push_back(at);
+            }
+        }
         static const char* const names[] = {"memory.max", "memory.high"};
         if (!scan_levels(dirs, names, 2, "memory.current", false, out)) return false;
     }

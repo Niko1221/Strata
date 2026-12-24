@@ -28,7 +28,14 @@ def have(version, backend="hip", variant="rdna2", archs=("gfx1030", "gfx1031")):
     return SimpleNamespace(version=version, backend=backend, variant=variant, archs=tuple(archs), root=Path("/x") / f"{version}-{variant}")
 
 
-class Rule(unittest.TestCase):
+class NoFiles(unittest.TestCase):
+    def setUp(self):                # the packages here have no files; which build is installed is what is asked, not whether it is whole
+        patch = mock.patch.object(SE.ec, "verify")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+
+class Rule(NoFiles):
     def test_same_version_other_card_family_is_installed(self):
         with mock.patch.object(SE, "installed", return_value=[have("0.1.84")]):
             self.assertTrue(SE.newer_or_other_build("q4_lite", None, pkg("0.1.84"), "0.1.84"))
@@ -50,9 +57,9 @@ class Rule(unittest.TestCase):
         self.assertTrue(SE.newer_or_other_build("q4_lite", None, pkg("0.1.84"), None))
 
 
-class UpdateOne(unittest.TestCase):
+class UpdateOne(NoFiles):
     def ctx(self):
-        return SimpleNamespace(components=None, hardware={}, say=lambda *a, **k: None)
+        return SimpleNamespace(components=None, hardware={}, automatic=False, say=lambda *a, **k: None)
 
     def test_update_one_goes_on_to_fetch_the_other_build(self):
         from strata_control import updater

@@ -4187,6 +4187,9 @@ void native_qsa_gate_quantize_q8_1(const float* attn, const float* query_gate, v
         });
 }
 
+bool b70_esimd_quantize_q8_1(const float* x, void* x_q8_1, int n_total, void* stream);
+bool b70_esimd_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1, int n_total, void* stream);
+
 void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stream) {
     validate_shape_quant(n_in, ncols);
     validate_pointer(x);
@@ -4195,6 +4198,11 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     // Columns are contiguous and n_in is a multiple of 32, so ncols columns quantize as one vector of
     // ncols * n_in elements: every 32-element block stays inside one column.
     const int n_total = n_in * ncols;
+    if (n_total >= 4096 && strata::kqp_b70::enabled(strata::q_of(stream)->get_device()) &&
+        b70_esimd_quantize_q8_1(x, x_q8_1, n_total, stream)) {
+        launch_check();
+        return;
+    }
     const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
     {
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
@@ -4220,6 +4228,11 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
     validate_pointer(x_q8_1);
     validate_stream(stream);
     const int n_total = n_in * ncols;
+    if (n_total >= 4096 && strata::kqp_b70::enabled(strata::q_of(stream)->get_device()) &&
+        b70_esimd_swiglu_quantize_q8_1(gate, up, x_q8_1, n_total, stream)) {
+        launch_check();
+        return;
+    }
     const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
     {
         dpct::has_capability_or_fail(
@@ -5211,6 +5224,9 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
 
 bool b70_q8_xmx_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 bool b70_q6k_xmx_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+bool b70_esimd_q4k_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+bool b70_esimd_q5k_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+bool b70_esimd_iq4xs_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 static int g_b70_xmx_dense_override = -1;
 void b70_set_xmx_dense_override(int mode) { g_b70_xmx_dense_override = mode; }
 
@@ -5226,6 +5242,11 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
                                          }();
                                          return xmx_dense_on;
                                      }());
+    if (ncols >= 2 && b70_dense_req) {
+        if (ggml_type == 12 && b70_esimd_q4k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;
+        if (ggml_type == 13 && b70_esimd_q5k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;
+        if (ggml_type == 23 && b70_esimd_iq4xs_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;
+    }
     if (ncols >= 4 && b70_dense_req) {
         if (ggml_type == 8) {
             // For B60-cached Q8_0 matrices (already repacked in 16-row SoA), use the faster contiguous block_load

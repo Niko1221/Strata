@@ -23,10 +23,10 @@ namespace ncsy {
 namespace {
 
 constexpr int C_S2K = 2, C_S3K = 3, C_S4K = 4, C_S5K = 5, C_S6K = 6, C_E8P = 7, C_S8K = 8, C_MXFP4 = 9;
-constexpr int C_GG_IQ1_M = 32, C_GG_IQ2_XXS = 33, C_GG_IQ2_XS = 34, C_GG_IQ2_S = 35;
+constexpr int C_GG_IQ1_S = 31, C_GG_IQ1_M = 32, C_GG_IQ2_XXS = 33, C_GG_IQ2_XS = 34, C_GG_IQ2_S = 35;
 constexpr int C_GG_IQ3_XXS = 36, C_GG_IQ3_S = 37, C_GG_IQ4_XS = 38, C_GG_Q4_K = 39, C_GG_Q8_0 = 40;
 
-inline bool is_gguf_code(int code) { return code >= C_GG_IQ1_M && code <= C_GG_Q8_0; }
+inline bool is_gguf_code(int code) { return code >= C_GG_IQ1_S && code <= C_GG_Q8_0; }
 
 inline int cpu_sb_bytes(int code) {
     switch (code) {
@@ -37,6 +37,7 @@ inline int cpu_sb_bytes(int code) {
         case C_S6K: return 198;
         case C_E8P: return 70;
         case C_S8K: return 262;
+        case C_GG_IQ1_S:   return 50;
         case C_GG_IQ1_M:   return 56;
         case C_GG_IQ2_XXS: return 66;
         case C_GG_IQ2_XS:  return 74;
@@ -152,7 +153,25 @@ inline float gguf_row_dot_scalar(int code, const uint8_t* rowp, int K, const flo
     for (int sb_i = 0; sb_i < nsb; ++sb_i) {
         const uint8_t* sb = rowp + static_cast<size_t>(sb_i) * sbb;
         const float* xs = x + sb_i * 256;
-        if (code == C_GG_IQ1_M) {
+        if (code == C_GG_IQ1_S) {
+            const float d = ld_f16_le(sb);
+            for (int ib = 0; ib < 8; ++ib) {
+                if (nz32 && !nz32[sb_i * 8 + ib]) continue;
+                const uint16_t hw = rd_u16_le(sb + 34 + ib * 2);
+                const float dl = d * static_cast<float>(2 * ((hw >> 12) & 7u) + 1);
+                const float delta = (hw & 0x8000u) ? -0.125f : 0.125f;
+                float sub = 0.f;
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t idx = static_cast<uint32_t>(sb[2 + ib * 4 + l]) |
+                                         (((static_cast<uint32_t>(hw) >> (3 * l)) & 7u) << 8);
+                    const uint64_t gv = ht.iq1s_grid_s8[idx];
+                    const float* xp = xs + ib * 32 + l * 8;
+                    for (int j = 0; j < 8; ++j)
+                        sub += (static_cast<float>(static_cast<int8_t>((gv >> (8 * j)) & 0xFFu)) + delta) * xp[j];
+                }
+                acc += sub * dl;
+            }
+        } else if (code == C_GG_IQ1_M) {
             const uint16_t s0 = rd_u16_le(sb + 48), s1 = rd_u16_le(sb + 50);
             const uint16_t s2 = rd_u16_le(sb + 52), s3 = rd_u16_le(sb + 54);
             const uint16_t db = static_cast<uint16_t>((s0 >> 12) | ((s1 >> 8) & 0x00F0u) | ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u));
@@ -473,6 +492,45 @@ inline __m256 s8x8_f32_avx2(uint64_t s8) {
 }
 
 // AVX2+FMA+F16C GGUF IQ* / Q4_K / Q8_0 kernels (R=2 rows in parallel sharing activation loads + nz32 W2 sparsity!)
+template <int R>
+inline void rows_iq1s_r_avx2(const uint8_t* rowp0, size_t rowb, int nsb, const float* x, const uint8_t* nz32, float* out) {
+    const IqHostTables& ht = iq_host_tables();
+    __m256 acc[R];
+    for (int r = 0; r < R; ++r) acc[r] = _mm256_setzero_ps();
+    for (int s = 0; s < nsb; ++s) {
+        const float* xs = x + s * 256;
+        float dsup[R];
+        for (int r = 0; r < R; ++r)
+            dsup[r] = fp16_f16c(rd_u16_le(rowp0 + static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 50)) * 0.125f;
+        for (int ib = 0; ib < 8; ++ib) {
+            if (nz32 && !nz32[s * 8 + ib]) continue;
+            uint16_t hw[R];
+            __m256 dv[R], b[R];
+            for (int r = 0; r < R; ++r) {
+                const uint8_t* sb = rowp0 + static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 50;
+                hw[r] = rd_u16_le(sb + 34 + ib * 2);
+                dv[r] = _mm256_set1_ps((hw[r] & 0x8000u) ? -1.0f : 1.0f);
+                b[r] = _mm256_setzero_ps();
+            }
+            for (int l = 0; l < 4; ++l) {
+                const __m256 xv = _mm256_loadu_ps(xs + ib * 32 + l * 8);
+                for (int r = 0; r < R; ++r) {
+                    const uint8_t* sb = rowp0 + static_cast<size_t>(r) * rowb + static_cast<size_t>(s) * 50;
+                    const uint32_t idx = static_cast<uint32_t>(sb[2 + ib * 4 + l]) |
+                                         (((static_cast<uint32_t>(hw[r]) >> (3 * l)) & 7u) << 8);
+                    const __m256 w = _mm256_add_ps(s8x8_f32_avx2(ht.iq1s_grid_s8x8[idx]), dv[r]);
+                    b[r] = _mm256_fmadd_ps(w, xv, b[r]);
+                }
+            }
+            for (int r = 0; r < R; ++r) {
+                const float dl = dsup[r] * static_cast<float>(2 * ((hw[r] >> 12) & 7u) + 1);
+                acc[r] = _mm256_fmadd_ps(b[r], _mm256_set1_ps(dl), acc[r]);
+            }
+        }
+    }
+    for (int r = 0; r < R; ++r) out[r] = hsum8(acc[r]);
+}
+
 template <int R>
 inline void rows_iq1m_r_avx2(const uint8_t* rowp0, size_t rowb, int nsb, const float* x, const uint8_t* nz32, float* out) {
     const IqHostTables& ht = iq_host_tables();
@@ -1001,7 +1059,11 @@ void cpu_rows_dot_avx2(const CpuMoeTables& T, int code, const uint8_t* base, int
         const size_t rowb = static_cast<size_t>(nsb) * static_cast<size_t>(cpu_sb_bytes(code));
         int i = 0;
         switch (code) {
-            case C_GG_IQ1_M:
+            case C_GG_IQ1_S:
+            for (; i + 2 <= nrows; i += 2) rows_iq1s_r_avx2<2>(base + static_cast<size_t>(r0 + i) * rowb, rowb, nsb, x, nz32, out + i);
+            if (i < nrows) rows_iq1s_r_avx2<1>(base + static_cast<size_t>(r0 + i) * rowb, rowb, nsb, x, nz32, out + i);
+            break;
+        case C_GG_IQ1_M:
                 for (; i + 2 <= nrows; i += 2) rows_iq1m_r_avx2<2>(base + static_cast<size_t>(r0 + i) * rowb, rowb, nsb, x, nz32, out + i);
                 if (i < nrows) rows_iq1m_r_avx2<1>(base + static_cast<size_t>(r0 + i) * rowb, rowb, nsb, x, nz32, out + i);
                 return;
