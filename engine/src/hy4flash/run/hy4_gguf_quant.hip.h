@@ -313,7 +313,8 @@ __device__ __forceinline__ float decode_elem(const uint8_t* __restrict__ rp, int
 // Fast 8-weight lane decoder for one 256-weight superblock (or 8 consecutive elements at k0 = s*256 + lane*8).
 // Outputs 8 float32 weights in `w[0..7]` with exact per-block dequantization.
 template <int FMT>
-__device__ __forceinline__ void decode_8_f32(const uint8_t* __restrict__ rp, int sb_idx, int lane, float (&w)[8]) {
+__device__ __forceinline__ void decode_8_f32(const uint8_t* __restrict__ rp, int sb_idx, int lane, float (&w)[8],
+                                             const uint64_t* iq2_tab = nullptr, const uint32_t* iq3_tab = nullptr) {
     const int ib = lane >> 2;   // 0..7 (32-elem sub-block)
     const int l  = lane & 3;    // 0..3 (8-elem chunk within sub-block)
     if constexpr (FMT == FMT_G_BF16) {
@@ -415,7 +416,7 @@ __device__ __forceinline__ void decode_8_f32(const uint8_t* __restrict__ rp, int
         const uint8_t* gidx = b + 2 + ib * 8;
         const uint32_t aux = ld32u(gidx + 4);
         const float db = fp16_f32(ld16u(b)) * (0.5f + (float)(aux >> 28)) * 0.25f;
-        const uint64_t gval = gqtab::iq2xxs_grid[gidx[l]];
+        const uint64_t gval = iq2_tab ? iq2_tab[gidx[l]] : gqtab::iq2xxs_grid[gidx[l]];
         const uint32_t g0 = (uint32_t)gval;
         const uint32_t g1 = (uint32_t)(gval >> 32);
         const uint32_t sgn = ksigns_even8(aux >> (7 * l));
@@ -432,8 +433,8 @@ __device__ __forceinline__ void decode_8_f32(const uint8_t* __restrict__ rp, int
         const float db = fp16_f32(ld16u(b)) * (0.5f + (float)(aux >> 28)) * 0.5f;
         const uint32_t sgn = ksigns_even8(aux >> (7 * l));
         const uint16_t qpair = ld16u(b + 2 + ib * 8 + l * 2);
-        const uint32_t g0 = gqtab::iq3xxs_grid[qpair & 0xFFu];
-        const uint32_t g1 = gqtab::iq3xxs_grid[qpair >> 8];
+        const uint32_t g0 = iq3_tab ? iq3_tab[qpair & 0xFFu] : gqtab::iq3xxs_grid[qpair & 0xFFu];
+        const uint32_t g1 = iq3_tab ? iq3_tab[qpair >> 8]    : gqtab::iq3xxs_grid[qpair >> 8];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const float m0 = (float)((g0 >> (8 * j)) & 0xFFu);
@@ -453,6 +454,12 @@ __device__ __forceinline__ void decode_8_f32(const uint8_t* __restrict__ rp, int
 template <int FMT, int MT>
 __global__ void __launch_bounds__(256) k_gguf_gemv(const uint8_t* __restrict__ W, int N, int K,
                                                     const __half* __restrict__ X, float* __restrict__ Y, int M) {
+    __shared__ uint64_t s_iq2[FMT == FMT_G_IQ2_XXS ? 256 : 1];
+    __shared__ uint32_t s_iq3[FMT == FMT_G_IQ3_XXS ? 256 : 1];
+    if constexpr (FMT == FMT_G_IQ2_XXS) { s_iq2[threadIdx.x] = gqtab::iq2xxs_grid[threadIdx.x]; __syncthreads(); }
+    if constexpr (FMT == FMT_G_IQ3_XXS) { s_iq3[threadIdx.x] = gqtab::iq3xxs_grid[threadIdx.x]; __syncthreads(); }
+    const uint64_t* iq2p = (FMT == FMT_G_IQ2_XXS) ? s_iq2 : nullptr;
+    const uint32_t* iq3p = (FMT == FMT_G_IQ3_XXS) ? s_iq3 : nullptr;
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + wave;
     if (row >= N) return;
@@ -467,7 +474,7 @@ __global__ void __launch_bounds__(256) k_gguf_gemv(const uint8_t* __restrict__ W
         const int nsb = K >> 8;
         for (int s = 0; s < nsb; ++s) {
             float w[8];
-            decode_8_f32<FMT>(rp, s, lane, w);
+            decode_8_f32<FMT>(rp, s, lane, w, iq2p, iq3p);
             const int k0 = s * 256 + lane * 8;
 #pragma unroll
             for (int m = 0; m < MT; ++m) {
@@ -517,6 +524,12 @@ __global__ void __launch_bounds__(256) k_gguf_gemm_fdot2(const uint8_t* __restri
                                                           const __half* __restrict__ X, float* __restrict__ Y, int M) {
     __shared__ uint32_t As[16][65];
     __shared__ uint32_t Bs[16][65];
+    __shared__ uint64_t s_iq2[FMT == FMT_G_IQ2_XXS ? 256 : 1];
+    __shared__ uint32_t s_iq3[FMT == FMT_G_IQ3_XXS ? 256 : 1];
+    if constexpr (FMT == FMT_G_IQ2_XXS) { s_iq2[threadIdx.x] = gqtab::iq2xxs_grid[threadIdx.x]; __syncthreads(); }
+    if constexpr (FMT == FMT_G_IQ3_XXS) { s_iq3[threadIdx.x] = gqtab::iq3xxs_grid[threadIdx.x]; __syncthreads(); }
+    const uint64_t* iq2p = (FMT == FMT_G_IQ2_XXS) ? s_iq2 : nullptr;
+    const uint32_t* iq3p = (FMT == FMT_G_IQ3_XXS) ? s_iq3 : nullptr;
     const int tid = threadIdx.x;
     const int m0 = blockIdx.y * 64, n0 = blockIdx.x * 64;
     const int ty = tid >> 4, tx = tid & 15;
@@ -551,7 +564,7 @@ __global__ void __launch_bounds__(256) k_gguf_gemm_fdot2(const uint8_t* __restri
         if (bn && k0 + lk < K) {
             float wf[8];
             if (k0 + lk + 8 <= K && ((FMT == FMT_G_BF16 || FMT == FMT_G_F16 || FMT == FMT_G_Q8_0) || ((k0 & ~255) + 256 <= K))) {
-                decode_8_f32<FMT>(wp, k0 >> 8, ((k0 & 255) + lk) >> 3, wf);
+                decode_8_f32<FMT>(wp, k0 >> 8, ((k0 & 255) + lk) >> 3, wf, iq2p, iq3p);
             } else {
 #pragma unroll
                 for (int e = 0; e < 8; ++e) wf[e] = (k0 + lk + e < K) ? decode_elem<FMT>(wp, k0 + lk + e) : 0.f;
@@ -604,6 +617,12 @@ __global__ void __launch_bounds__(256) k_gguf_gemm_wmma_g12(const uint8_t* __res
     constexpr int ST = 40;  // 32 + 8 bank-conflict pad (16-byte aligned)
     __shared__ __align__(16) _Float16 Xs[64][ST];
     __shared__ __align__(16) _Float16 Ws[64][ST];
+    __shared__ uint64_t s_iq2[FMT == FMT_G_IQ2_XXS ? 256 : 1];
+    __shared__ uint32_t s_iq3[FMT == FMT_G_IQ3_XXS ? 256 : 1];
+    if constexpr (FMT == FMT_G_IQ2_XXS) { s_iq2[threadIdx.x] = gqtab::iq2xxs_grid[threadIdx.x]; __syncthreads(); }
+    if constexpr (FMT == FMT_G_IQ3_XXS) { s_iq3[threadIdx.x] = gqtab::iq3xxs_grid[threadIdx.x]; __syncthreads(); }
+    const uint64_t* iq2p = (FMT == FMT_G_IQ2_XXS) ? s_iq2 : nullptr;
+    const uint32_t* iq3p = (FMT == FMT_G_IQ3_XXS) ? s_iq3 : nullptr;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
     const int wm = warp >> 2, wn = warp & 3;  // 2x4 waves -> each wave does 2x1 tiles of 16x16 (32x16)
     const int m0 = blockIdx.y * 64, n0 = blockIdx.x * 64;
@@ -628,7 +647,7 @@ __global__ void __launch_bounds__(256) k_gguf_gemm_wmma_g12(const uint8_t* __res
         if (bn && k0 + lk < K) {
             float wf[8];
             if (k0 + lk + 8 <= K && ((FMT == FMT_G_BF16 || FMT == FMT_G_F16 || FMT == FMT_G_Q8_0) || ((k0 & ~255) + 256 <= K))) {
-                decode_8_f32<FMT>(wp, k0 >> 8, ((k0 & 255) + lk) >> 3, wf);
+                decode_8_f32<FMT>(wp, k0 >> 8, ((k0 & 255) + lk) >> 3, wf, iq2p, iq3p);
             } else {
 #pragma unroll
                 for (int e = 0; e < 8; ++e) wf[e] = (k0 + lk + e < K) ? decode_elem<FMT>(wp, k0 + lk + e) : 0.f;
@@ -675,6 +694,12 @@ __global__ void __launch_bounds__(256) k_gguf_gemm_wmma_g11(const uint8_t* __res
     constexpr int ST = 40;
     __shared__ __align__(16) _Float16 Xs[64][ST];
     __shared__ __align__(16) _Float16 Ws[64][ST];
+    __shared__ uint64_t s_iq2[FMT == FMT_G_IQ2_XXS ? 256 : 1];
+    __shared__ uint32_t s_iq3[FMT == FMT_G_IQ3_XXS ? 256 : 1];
+    if constexpr (FMT == FMT_G_IQ2_XXS) { s_iq2[threadIdx.x] = gqtab::iq2xxs_grid[threadIdx.x]; __syncthreads(); }
+    if constexpr (FMT == FMT_G_IQ3_XXS) { s_iq3[threadIdx.x] = gqtab::iq3xxs_grid[threadIdx.x]; __syncthreads(); }
+    const uint64_t* iq2p = (FMT == FMT_G_IQ2_XXS) ? s_iq2 : nullptr;
+    const uint32_t* iq3p = (FMT == FMT_G_IQ3_XXS) ? s_iq3 : nullptr;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
     const int wm = warp >> 2, wn = warp & 3;
     const int m0 = blockIdx.y * 64, n0 = blockIdx.x * 64;
@@ -699,7 +724,7 @@ __global__ void __launch_bounds__(256) k_gguf_gemm_wmma_g11(const uint8_t* __res
         if (bn && k0 + lk < K) {
             float wf[8];
             if (k0 + lk + 8 <= K && ((FMT == FMT_G_BF16 || FMT == FMT_G_F16 || FMT == FMT_G_Q8_0) || ((k0 & ~255) + 256 <= K))) {
-                decode_8_f32<FMT>(wp, k0 >> 8, ((k0 & 255) + lk) >> 3, wf);
+                decode_8_f32<FMT>(wp, k0 >> 8, ((k0 & 255) + lk) >> 3, wf, iq2p, iq3p);
             } else {
 #pragma unroll
                 for (int e = 0; e < 8; ++e) wf[e] = (k0 + lk + e < K) ? decode_elem<FMT>(wp, k0 + lk + e) : 0.f;
@@ -1084,10 +1109,11 @@ __device__ __forceinline__ void gguf_row_dot_sw(int code, const uint8_t* rp, con
     }
 }
 
-__device__ __forceinline__ void decode_8_f32_sw(int code, const uint8_t* rp, int sb_idx, int lane, float (&w)[8]) {
+__device__ __forceinline__ void decode_8_f32_sw(int code, const uint8_t* rp, int sb_idx, int lane, float (&w)[8],
+                                                const uint64_t* iq2_tab = nullptr, const uint32_t* iq3_tab = nullptr) {
     switch (code) {
-        case FMT_G_IQ2_XXS: decode_8_f32<FMT_G_IQ2_XXS>(rp, sb_idx, lane, w); break;
-        case FMT_G_IQ3_XXS: decode_8_f32<FMT_G_IQ3_XXS>(rp, sb_idx, lane, w); break;
+        case FMT_G_IQ2_XXS: decode_8_f32<FMT_G_IQ2_XXS>(rp, sb_idx, lane, w, iq2_tab, iq3_tab); break;
+        case FMT_G_IQ3_XXS: decode_8_f32<FMT_G_IQ3_XXS>(rp, sb_idx, lane, w, iq2_tab, iq3_tab); break;
         case FMT_G_Q3_K:    decode_8_f32<FMT_G_Q3_K>(rp, sb_idx, lane, w); break;
         case FMT_G_Q4_K:    decode_8_f32<FMT_G_Q4_K>(rp, sb_idx, lane, w); break;
         case FMT_G_Q6_K:    decode_8_f32<FMT_G_Q6_K>(rp, sb_idx, lane, w); break;
@@ -1379,6 +1405,7 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g12(const uint8_t* __r
     __shared__ __align__(16) _Float16 Ws0[64][ST];
     __shared__ __align__(16) _Float16 Ws1[IS_GU ? 64 : 1][IS_GU ? ST : 1];
     __shared__ int s_row[32];
+    __shared__ uint64_t s_iq2[256];
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
     const int wm = warp >> 2, wn = warp & 3;  // 2x4 waves -> each wave does 1x1 tile of 16x16
@@ -1386,7 +1413,9 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g12(const uint8_t* __r
         const int ml = m0 + tid;
         s_row[tid] = (ml < n) ? (IS_GU ? (pairs[base + ml] >> 4) : (base + ml)) : -1;
     }
+    if (code == FMT_G_IQ2_XXS) s_iq2[tid] = gqtab::iq2xxs_grid[tid];
     __syncthreads();
+    const uint64_t* iq2p = (code == FMT_G_IQ2_XXS) ? s_iq2 : nullptr;
 
     wmma_f8 ag = wmma_f8{0, 0, 0, 0, 0, 0, 0, 0};
     wmma_f8 au = wmma_f8{0, 0, 0, 0, 0, 0, 0, 0};
@@ -1402,12 +1431,12 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g12(const uint8_t* __r
             const int lane8 = ((k0 & 255) + lk) >> 3;
             const uint8_t* wp0 = W0 + (size_t)(n0 + lr) * rb;
             float wf[8];
-            decode_8_f32_sw(code, wp0, sb, lane8, wf);
+            decode_8_f32_sw(code, wp0, sb, lane8, wf, iq2p);
 #pragma unroll
             for (int q = 0; q < 8; ++q) Ws0[lr][lk + q] = (_Float16)clamp_fp16_safe(wf[q]);
             if constexpr (IS_GU) {
                 const uint8_t* wp1 = W1 + (size_t)(n0 + lr) * rb;
-                decode_8_f32_sw(code, wp1, sb, lane8, wf);
+                decode_8_f32_sw(code, wp1, sb, lane8, wf, iq2p);
 #pragma unroll
                 for (int q = 0; q < 8; ++q) Ws1[lr][lk + q] = (_Float16)clamp_fp16_safe(wf[q]);
             }
@@ -1471,6 +1500,7 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g11(const uint8_t* __r
     __shared__ __align__(16) _Float16 Ws0[64][ST];
     __shared__ __align__(16) _Float16 Ws1[IS_GU ? 64 : 1][IS_GU ? ST : 1];
     __shared__ int s_row[32];
+    __shared__ uint64_t s_iq2[256];
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
     const int wm = warp >> 2, wn = warp & 3;
@@ -1478,7 +1508,9 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g11(const uint8_t* __r
         const int ml = m0 + tid;
         s_row[tid] = (ml < n) ? (IS_GU ? (pairs[base + ml] >> 4) : (base + ml)) : -1;
     }
+    if (code == FMT_G_IQ2_XXS) s_iq2[tid] = gqtab::iq2xxs_grid[tid];
     __syncthreads();
+    const uint64_t* iq2p = (code == FMT_G_IQ2_XXS) ? s_iq2 : nullptr;
 
     wmma_f8 ag = wmma_f8{0, 0, 0, 0, 0, 0, 0, 0};
     wmma_f8 au = wmma_f8{0, 0, 0, 0, 0, 0, 0, 0};
@@ -1494,12 +1526,12 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g11(const uint8_t* __r
             const int lane8 = ((k0 & 255) + lk) >> 3;
             const uint8_t* wp0 = W0 + (size_t)(n0 + lr) * rb;
             float wf[8];
-            decode_8_f32_sw(code, wp0, sb, lane8, wf);
+            decode_8_f32_sw(code, wp0, sb, lane8, wf, iq2p);
 #pragma unroll
             for (int q = 0; q < 8; ++q) Ws0[lr][lk + q] = (_Float16)clamp_fp16_safe(wf[q]);
             if constexpr (IS_GU) {
                 const uint8_t* wp1 = W1 + (size_t)(n0 + lr) * rb;
-                decode_8_f32_sw(code, wp1, sb, lane8, wf);
+                decode_8_f32_sw(code, wp1, sb, lane8, wf, iq2p);
 #pragma unroll
                 for (int q = 0; q < 8; ++q) Ws1[lr][lk + q] = (_Float16)clamp_fp16_safe(wf[q]);
             }

@@ -505,7 +505,7 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
     const double kv_init_gb = (double)((init_slots + 8 + 15) / 16 * 16) * per_pos / GB;
     const double wkv = 0.03;  // single-layer reusable FP16 wk/wv prefill scratch (28 MiB)
     const double cublas_gb = HY4_CUDA ? 0.12 : 0.0;  // reusable side-stream FP16 dequant + cuBLAS workspace/handles
-    const double dfly_gb = has_draft ? 0.28 : 0.0;  // DFly2 runtime KV/logit/graph buffers (allocated AFTER Runner::init)
+    const double dfly_gb = has_draft ? (is_gguf_file(model_path) ? 1.15 : 0.28) : 0.0;  // DFly2.1 external GGUF weights (0.86 GiB) + runtime KV/logit/graph buffers
     auto est_work_gb = [&](int c) {
         // Aliased work_arena (max(2*c*16384*4, moe_ws_bytes(c))) + qa_h/H1/x/z/etc (~0.195 MB/tok) + SWA rings (30*(512+c)*kv_row_b) + misc 0.22 GB
         // #6744: the score buffer (chunk x (max_ctx / 4 + 8) floats) is part of the arena and grows with the context
