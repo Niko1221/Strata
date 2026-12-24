@@ -16,7 +16,7 @@
 namespace hy4 {
 
 struct SpecCfg {
-    int K = 7;               // drafted tokens per block (1..7)
+    int K = 0;               // drafted tokens per block (0 = auto: K=3 when experts sit in RAM/SSD, K=7 for DFly2.1 / K=5 for DFly2.0 when 100% VRAM/UMA)
     bool adaptive = true;    // false: always verify K (fixed window, no back-off); for sweeps
     float cut = -1.f;        // >= 0: verify the leading slots with conf > cut instead of the cost model
     bool exact = true;       // verify windows on the M-independent GEMV / decode expert kernels
@@ -88,7 +88,9 @@ public:
             skd::lin_gemv_max_m() = 16;
 #endif
         }
-        if (cfg.K > DFLY_KMAX) cfg.K = DFLY_KMAX;
+        if (cfg.K <= 0) cfg.K = r.hyb ? 3 : (d.is_v21 ? DFLY_KMAX : 5);
+        const int max_k = d.is_v21 ? DFLY_KMAX : 5;
+        if (cfg.K > max_k) cfg.K = max_k;
         if (cfg.K < 1) cfg.K = 1;
         d.rv = cfg.rv;
         r.det_mix = true;  // schedule-independent iHC mix: the output must not depend on atomics

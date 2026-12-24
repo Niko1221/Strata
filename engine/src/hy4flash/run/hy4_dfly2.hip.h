@@ -222,17 +222,18 @@ __global__ void k_dfly_fuse012(float* __restrict__ H, const float* __restrict__ 
     }
 }
 
-// DFly2.1 confidence head + rank-128 lc half cast:
-//   lc_h[0..127] = half(lc[0..127])
-//   conf = sigmoid(dot(Hf_j[0..3071], cw[0..3071]) + dot(lc[0..127], cw[3072..3199]) + cb[0])
+// DFly2.1 slot_scale + confidence head + rank-128 lc half cast:
+//   v = lc[0..127] * slot_scale
+//   lc_h[0..127] = half(v)    (applied BEFORE out_proj(low))
+//   conf = sigmoid(dot(Hf_j[0..3071], cw[0..3071]) + dot(v[0..127], cw[3072..3199]) + cb[0])  (uses UNCORRECTED Hf_j)
 __global__ void k_dfly21_conf_lc(const float* __restrict__ Hf_j, const float* __restrict__ lc,
                                  const float* __restrict__ cw, const float* __restrict__ cb,
-                                 __half* __restrict__ lc_h, float* __restrict__ conf, int lc_rank) {
+                                 __half* __restrict__ lc_h, float* __restrict__ conf, int lc_rank, float slot_scale) {
     __shared__ float sh[32];
     float dot = 0.f;
     for (int i = threadIdx.x; i < HID; i += blockDim.x) dot += Hf_j[i] * cw[i];
     for (int i = threadIdx.x; i < lc_rank; i += blockDim.x) {
-        const float v = lc[i];
+        const float v = lc[i] * slot_scale;
         lc_h[i] = __float2half(v);
         dot += v * cw[HID + i];
     }
@@ -1017,21 +1018,21 @@ struct DFly2 {
             dfly_lin("dfly_logit_correction_up.weight", hcin, U, 1);
             hipLaunchKernelGGL(k_swiglu_h, dim3((HID + 255) / 256), dim3(256), 0, st, (const float*)G, (const float*)U, act, (size_t)HID);
             dfly_lin("dfly_logit_correction_down.weight", act, d_lc, 1);
-            hipLaunchKernelGGL(k_dfly21_conf_lc, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), (const float*)d_lc,
-                               dfly_wf("dfly_confidence.weight"), dfly_wf("dfly_confidence.bias"), d_lc_h, conf_dst, lc_rank);
             const float sc = slot_scale_h[std::min(std::max(0, j - 1), DFLY_KMAX - 1)];
+            hipLaunchKernelGGL(k_dfly21_conf_lc, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), (const float*)d_lc,
+                               dfly_wf("dfly_confidence.weight"), dfly_wf("dfly_confidence.bias"), d_lc_h, conf_dst, lc_rank, sc);
             const TInfo& lco = dfly_ti("dfly_logit_correction_out.weight");
             if (N > 0) {
                 const int32_t* cptr = d_cand + (size_t)(j - 1) * N;
                 hipLaunchKernelGGL(k_dfly21_gather_base, dim3((N + 255) / 256), dim3(256), 0, st,
                                    (const float*)(r.logits + (size_t)(j - 1) * V), cptr, d_cscore, N);
-                gq::dfly_cand_score_gguf(st, lco.fmt, dfly_tw("dfly_logit_correction_out.weight"), lc_rank, cptr, d_lc_h, d_cscore, N, sc, true);
+                gq::dfly_cand_score_gguf(st, lco.fmt, dfly_tw("dfly_logit_correction_out.weight"), lc_rank, cptr, d_lc_h, d_cscore, N, 1.0f, true);
                 if (out_tok_dev)
                     hipLaunchKernelGGL(k_dfly_cand_argmax, dim3(1), dim3(1024), 0, st, (const float*)d_cscore, cptr, N, out_tok_dev);
             } else {
                 dfly_lin("dfly_logit_correction_out.weight", d_lc_h, d_lc_delta, 1);
                 hipLaunchKernelGGL(k_dfly21_add_scaled, dim3((V + 255) / 256), dim3(256), 0, st,
-                                   d_lc_delta, (const float*)(r.logits + (size_t)(j - 1) * V), (const float*)d_lc_delta, sc, V);
+                                   d_lc_delta, (const float*)(r.logits + (size_t)(j - 1) * V), (const float*)d_lc_delta, 1.0f, V);
                 if (out_tok_dev)
                     hipLaunchKernelGGL(k_argmax, dim3(1), dim3(1024), 0, st, (const float*)d_lc_delta, V, out_tok_dev);
             }
