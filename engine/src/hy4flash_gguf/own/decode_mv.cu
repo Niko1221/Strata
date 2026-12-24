@@ -81,6 +81,26 @@ struct WType<kTypeQ6_K> {
     static constexpr int kBlockElems = 256, kBlockBytes = 210;
 };
 template <>
+struct WType<10> {  // Q2_K
+    static constexpr int kBlockElems = 256, kBlockBytes = 84;
+};
+template <>
+struct WType<11> {  // Q3_K
+    static constexpr int kBlockElems = 256, kBlockBytes = 110;
+};
+template <>
+struct WType<13> {  // Q5_K
+    static constexpr int kBlockElems = 256, kBlockBytes = 176;
+};
+template <>
+struct WType<16> {  // IQ2_XXS
+    static constexpr int kBlockElems = 256, kBlockBytes = 66;
+};
+template <>
+struct WType<17> {  // IQ2_XS
+    static constexpr int kBlockElems = 256, kBlockBytes = 74;
+};
+template <>
 struct WType<18> {  // IQ3_XXS
     static constexpr int kBlockElems = 256, kBlockBytes = 98;
 };
@@ -491,11 +511,227 @@ __device__ __forceinline__ void row_iq4_xs(const char* const (&wr)[S], int nb, c
     }
 }
 
+template <int NC, int S>
+__device__ __forceinline__ void row_iq2_xxs(const char* const (&wr)[S], int nb, const char* xb, size_t cs, int n_in, int nc,
+                                            int lane, float (&acc)[S][NC]) {
+    const int ib32 = lane & 7;
+    const int sb_off = lane >> 3;
+    for (int sb = sb_off; sb < nb; sb += 4) {
+        const char* x_blk = xb + (8 * sb + ib32) * 32;
+        const size_t d_off = static_cast<size_t>(n_in) + static_cast<size_t>(8 * sb + ib32) * 4;
+        #pragma unroll
+        for (int s = 0; s < S; ++s) {
+            const uint8_t* blk = reinterpret_cast<const uint8_t*>(wr[s]) + static_cast<size_t>(sb) * 66;
+            const float d = h2f(blk[0] | (unsigned(blk[1]) << 8));
+            uint32_t aux0, aux1;
+            memcpy(&aux0, blk + 2 + 8 * ib32, 4);
+            memcpy(&aux1, blk + 6 + 8 * ib32, 4);
+            const float db = d * (0.5f + float(aux1 >> 28)) * 0.25f;
+            int wp[8];
+            #pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint64_t g64 = iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu];
+                const uint32_t sn = ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+                wp[2 * l]     = pack_signed_u32(static_cast<uint32_t>(g64), sn & 0x0Fu);
+                wp[2 * l + 1] = pack_signed_u32(static_cast<uint32_t>(g64 >> 32), sn >> 4);
+            }
+            #pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (c < nc) {
+                    const int* xq4 = reinterpret_cast<const int*>(x_blk + c * cs);
+                    const float da = *reinterpret_cast<const float*>(xb + c * cs + d_off);
+                    int isum = 0;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) isum = __dp4a(wp[i], xq4[i], isum);
+                    acc[s][c] = __fmaf_rn(float(isum), db * da, acc[s][c]);
+                }
+            }
+        }
+    }
+}
+
+template <int NC, int S>
+__device__ __forceinline__ void row_iq2_xs(const char* const (&wr)[S], int nb, const char* xb, size_t cs, int n_in, int nc,
+                                           int lane, float (&acc)[S][NC]) {
+    const int ib32 = lane & 7;
+    const int sb_off = lane >> 3;
+    for (int sb = sb_off; sb < nb; sb += 4) {
+        const char* x_blk = xb + (8 * sb + ib32) * 32;
+        const size_t d_off = static_cast<size_t>(n_in) + static_cast<size_t>(8 * sb + ib32) * 4;
+        #pragma unroll
+        for (int s = 0; s < S; ++s) {
+            const uint8_t* blk = reinterpret_cast<const uint8_t*>(wr[s]) + static_cast<size_t>(sb) * 74;
+            const float d = h2f(blk[0] | (unsigned(blk[1]) << 8));
+            const uint8_t* qs = blk + 2;
+            const uint8_t sc_byte = blk[66 + ib32];
+            const float db0 = d * (0.5f + float(sc_byte & 0x0Fu)) * 0.25f;
+            const float db1 = d * (0.5f + float(sc_byte >> 4)) * 0.25f;
+            int wp[8];
+            #pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint16_t q16 = qs[8 * ib32 + 2 * l] | (uint16_t(qs[8 * ib32 + 2 * l + 1]) << 8);
+                const uint64_t g64 = iq2xs_grid[q16 & 511u];
+                const uint32_t sn = ksigns_iq2xs[q16 >> 9];
+                wp[2 * l]     = pack_signed_u32(static_cast<uint32_t>(g64), sn & 0x0Fu);
+                wp[2 * l + 1] = pack_signed_u32(static_cast<uint32_t>(g64 >> 32), sn >> 4);
+            }
+            #pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (c < nc) {
+                    const int* xq4 = reinterpret_cast<const int*>(x_blk + c * cs);
+                    const float da = *reinterpret_cast<const float*>(xb + c * cs + d_off);
+                    int isum0 = 0, isum1 = 0;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) isum0 = __dp4a(wp[i], xq4[i], isum0);
+                    #pragma unroll
+                    for (int i = 4; i < 8; ++i) isum1 = __dp4a(wp[i], xq4[i], isum1);
+                    acc[s][c] = __fmaf_rn(float(isum0), db0 * da, acc[s][c]);
+                    acc[s][c] = __fmaf_rn(float(isum1), db1 * da, acc[s][c]);
+                }
+            }
+        }
+    }
+}
+
+template <int NC, int S>
+__device__ __forceinline__ void row_q2_k(const char* const (&wr)[S], int nb, const char* xb, size_t cs, int n_in, int nc,
+                                         int lane, float (&acc)[S][NC]) {
+    const int ib = lane & 7;
+    const int sb_off = lane >> 3;
+    for (int sb = sb_off; sb < nb; sb += 4) {
+        const char* x_blk = xb + (8 * sb + ib) * 32;
+        const size_t d_off = static_cast<size_t>(n_in) + static_cast<size_t>(8 * sb + ib) * 4;
+        const int n128 = ib >> 2, sub = ib & 3;
+        #pragma unroll
+        for (int s = 0; s < S; ++s) {
+            const uint8_t* blk = reinterpret_cast<const uint8_t*>(wr[s]) + static_cast<size_t>(sb) * 84;
+            const uint8_t* sc = blk;
+            const uint8_t* q = blk + 16 + 32 * n128;
+            const float d = h2f(blk[80] | (unsigned(blk[81]) << 8));
+            const float dmin = h2f(blk[82] | (unsigned(blk[83]) << 8));
+            const int sc0 = sc[2 * ib] & 0x0Fu, m0 = sc[2 * ib] >> 4;
+            const int sc1 = sc[2 * ib + 1] & 0x0Fu, m1 = sc[2 * ib + 1] >> 4;
+            #pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (c < nc) {
+                    const signed char* xq = reinterpret_cast<const signed char*>(x_blk + c * cs);
+                    const float da = *reinterpret_cast<const float*>(xb + c * cs + d_off);
+                    int s0 = 0, s1 = 0, qsum0 = 0, qsum1 = 0;
+                    #pragma unroll
+                    for (int l = 0; l < 16; ++l) {
+                        s0 += ((q[l] >> (2 * sub)) & 3) * int(xq[l]);
+                        s1 += ((q[l + 16] >> (2 * sub)) & 3) * int(xq[l + 16]);
+                        qsum0 += int(xq[l]);
+                        qsum1 += int(xq[l + 16]);
+                    }
+                    acc[s][c] = __fmaf_rn(float(s0 * sc0 + s1 * sc1), d * da, acc[s][c]);
+                    acc[s][c] = __fmaf_rn(-float(qsum0 * m0 + qsum1 * m1), dmin * da, acc[s][c]);
+                }
+            }
+        }
+    }
+}
+
+template <int NC, int S>
+__device__ __forceinline__ void row_q3_k(const char* const (&wr)[S], int nb, const char* xb, size_t cs, int n_in, int nc,
+                                         int lane, float (&acc)[S][NC]) {
+    const int ib = lane & 7;
+    const int sb_off = lane >> 3;
+    for (int sb = sb_off; sb < nb; sb += 4) {
+        const char* x_blk = xb + (8 * sb + ib) * 32;
+        const size_t d_off = static_cast<size_t>(n_in) + static_cast<size_t>(8 * sb + ib) * 4;
+        const int n128 = ib >> 2, sub = ib & 3;
+        const uint8_t m = static_cast<uint8_t>(1u << (4 * n128 + sub));
+        #pragma unroll
+        for (int s = 0; s < S; ++s) {
+            const uint8_t* blk = reinterpret_cast<const uint8_t*>(wr[s]) + static_cast<size_t>(sb) * 110;
+            const uint8_t* hm = blk;
+            const uint8_t* q = blk + 32 + 32 * n128;
+            uint32_t aux[4];
+            memcpy(&aux[0], blk + 96, 4);
+            memcpy(&aux[1], blk + 100, 4);
+            memcpy(&aux[2], blk + 104, 4);
+            const uint32_t kmask1 = 0x03030303u, kmask2 = 0x0f0f0f0fu;
+            const uint32_t tmp = aux[2];
+            aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+            aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+            aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+            aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+            const int8_t* scales = reinterpret_cast<const int8_t*>(aux);
+            const float d_all = h2f(blk[108] | (unsigned(blk[109]) << 8));
+            const int sc0 = scales[2 * ib] - 32, sc1 = scales[2 * ib + 1] - 32;
+            #pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (c < nc) {
+                    const signed char* xq = reinterpret_cast<const signed char*>(x_blk + c * cs);
+                    const float da = *reinterpret_cast<const float*>(xb + c * cs + d_off);
+                    int s0 = 0, s1 = 0;
+                    #pragma unroll
+                    for (int l = 0; l < 16; ++l) {
+                        const int w0 = ((q[l] >> (2 * sub)) & 3) - ((hm[l] & m) ? 0 : 4);
+                        const int w1 = ((q[l + 16] >> (2 * sub)) & 3) - ((hm[l + 16] & m) ? 0 : 4);
+                        s0 += w0 * int(xq[l]);
+                        s1 += w1 * int(xq[l + 16]);
+                    }
+                    acc[s][c] = __fmaf_rn(float(s0 * sc0 + s1 * sc1), d_all * da, acc[s][c]);
+                }
+            }
+        }
+    }
+}
+
+template <int NC, int S>
+__device__ __forceinline__ void row_q5_k(const char* const (&wr)[S], int nb, const char* xb, size_t cs, int n_in, int nc,
+                                         int lane, float (&acc)[S][NC]) {
+    const int j = lane & 7;
+    const int sb_off = lane >> 3;
+    for (int sb = sb_off; sb < nb; sb += 4) {
+        const char* x_blk = xb + (8 * sb + j) * 32;
+        const size_t d_off = static_cast<size_t>(n_in) + static_cast<size_t>(8 * sb + j) * 4;
+        const int g = j >> 1, hh = j & 1;
+        const uint8_t hm = static_cast<uint8_t>(1u << j);
+        #pragma unroll
+        for (int s = 0; s < S; ++s) {
+            const uint8_t* blk = reinterpret_cast<const uint8_t*>(wr[s]) + static_cast<size_t>(sb) * 176;
+            const float d = h2f(blk[0] | (unsigned(blk[1]) << 8));
+            const float dmin = h2f(blk[2] | (unsigned(blk[3]) << 8));
+            const uint8_t* sc = blk + 4;
+            const uint8_t* qh = blk + 16;
+            const uint8_t* ql = blk + 48 + 32 * g;
+            int sv, mv;
+            if (j < 4) { sv = sc[j] & 63; mv = sc[j + 4] & 63; }
+            else { sv = (sc[j + 4] & 15) | ((sc[j - 4] >> 6) << 4); mv = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4); }
+            #pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (c < nc) {
+                    const signed char* xq = reinterpret_cast<const signed char*>(x_blk + c * cs);
+                    const float da = *reinterpret_cast<const float*>(xb + c * cs + d_off);
+                    int isum = 0, qsum = 0;
+                    #pragma unroll
+                    for (int l = 0; l < 32; ++l) {
+                        const int qb = hh ? (ql[l] >> 4) : (ql[l] & 15);
+                        const int qv = qb + ((qh[l] & hm) ? 16 : 0);
+                        isum += qv * int(xq[l]);
+                        qsum += int(xq[l]);
+                    }
+                    acc[s][c] = __fmaf_rn(float(isum), (d * float(sv)) * da, acc[s][c]);
+                    acc[s][c] = __fmaf_rn(-float(qsum), (dmin * float(mv)) * da, acc[s][c]);
+                }
+            }
+        }
+    }
+}
+
 template <int T, int NC, int S>
 __device__ __forceinline__ void row_dot(const char* const (&wr)[S], int n_in, size_t dsz, const char* xb, size_t cs, int nc,
                                         int lane, float (&acc)[S][NC]) {
     if constexpr (T == kTypeQ8_0) row_q8_0<NC, S>(wr, n_in / 32, xb, cs, n_in, nc, lane, acc);
     else if constexpr (T == kTypeQ4_K) row_q4_k<NC, S>(wr, n_in / 256, xb, cs, n_in, dsz, nc, lane, acc);
+    else if constexpr (T == 10) row_q2_k<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
+    else if constexpr (T == 11) row_q3_k<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
+    else if constexpr (T == 13) row_q5_k<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
+    else if constexpr (T == 16) row_iq2_xxs<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
+    else if constexpr (T == 17) row_iq2_xs<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
     else if constexpr (T == 18) row_iq3_xxs<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
     else if constexpr (T == 21) row_iq3_s<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
     else if constexpr (T == 22) row_iq2_s<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
@@ -648,8 +884,13 @@ template <bool PAIR, int MODE>
 bool launch_type(int type, int nc_max, const DArgs& a, int cap, cudaStream_t s) {
     switch (type) {
         case kTypeQ8_0: launch_nc<kTypeQ8_0, PAIR, MODE>(nc_max, a, cap, s); return true;
+        case 10: launch_nc<10, PAIR, MODE>(nc_max, a, cap, s); return true;
+        case 11: launch_nc<11, PAIR, MODE>(nc_max, a, cap, s); return true;
         case kTypeQ4_K: launch_nc<kTypeQ4_K, PAIR, MODE>(nc_max, a, cap, s); return true;
+        case 13: launch_nc<13, PAIR, MODE>(nc_max, a, cap, s); return true;
         case kTypeQ6_K: launch_nc<kTypeQ6_K, PAIR, MODE>(nc_max, a, cap, s); return true;
+        case 16: launch_nc<16, PAIR, MODE>(nc_max, a, cap, s); return true;
+        case 17: launch_nc<17, PAIR, MODE>(nc_max, a, cap, s); return true;
         case 18: launch_nc<18, PAIR, MODE>(nc_max, a, cap, s); return true;
         case 21: launch_nc<21, PAIR, MODE>(nc_max, a, cap, s); return true;
         case 22: launch_nc<22, PAIR, MODE>(nc_max, a, cap, s); return true;
@@ -754,8 +995,8 @@ bool run_window(const char* who, int type, const void* w1, size_t ws1, const voi
 void mmvq_set_rows_per_warp(int r) { g_rows_override.store(r, std::memory_order_relaxed); }
 
 bool mmvq_supported(int type) noexcept {
-    return type == kTypeQ8_0 || type == kTypeQ4_K || type == kTypeQ6_K ||
-           type == 18 || type == 21 || type == 22 || type == 23;
+    return type == kTypeQ8_0 || type == 10 || type == 11 || type == kTypeQ4_K || type == 13 || type == kTypeQ6_K ||
+           type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23;
 }
 
 std::size_t mmvq_weight_bytes(int type, int n_in, int n_out) {

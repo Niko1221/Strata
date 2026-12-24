@@ -33,8 +33,9 @@ namespace strata::hy4_flash::cpu::own_rows {
 using own::ActBlock;
 
 bool type_supported(int type) {
-    return type == kTypeQ8_0 || type == kTypeQ4_K || type == kTypeQ6_K ||
-           type == kTypeIQ3_S || type == kTypeIQ2_S || type == kTypeIQ3_XXS || type == kTypeIQ4_XS;
+    return type == kTypeQ8_0 || type == kTypeQ2_K || type == kTypeQ3_K || type == kTypeQ4_K ||
+           type == kTypeQ5_K || type == kTypeQ6_K || type == kTypeIQ2_XXS || type == kTypeIQ2_XS ||
+           type == kTypeIQ2_S || type == kTypeIQ3_XXS || type == kTypeIQ3_S || type == kTypeIQ4_XS;
 }
 int block_elems(int type) {
     return (type == kTypeQ8_0 || type == kTypeIQ4_NL) ? 32 :
@@ -428,6 +429,212 @@ void iq4_xs_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, c
     }
 }
 
+// IQ2_XXS (type 16): 256 values, 66 bytes: { fp16 d; uint16 qs[32]; }.
+void iq2_xxs_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
+                         int r1, float* const* out) {
+    const int nb = static_cast<int>(k / 256);
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = std::min(kMaxTokens, nt - t0);
+        for (int r = r0; r < r1; ++r) {
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            float acc[kMaxTokens] = {};
+            for (int sb = 0; sb < nb; ++sb) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 66;
+                const float d = half_to_float(rd16(blk));
+                const std::uint8_t* qs = blk + 2;
+                for (int ib32 = 0; ib32 < 8; ++ib32) {
+                    std::uint32_t aux0, aux1;
+                    std::memcpy(&aux0, qs + 8 * ib32, 4);
+                    std::memcpy(&aux1, qs + 8 * ib32 + 4, 4);
+                    const float db = d * (0.5f + static_cast<float>(aux1 >> 28)) * 0.25f;
+                    for (int t = 0; t < nn; ++t) {
+                        const ActBlock& a = ab(act[t0 + t])[8 * sb + ib32];
+                        int isum = 0;
+                        for (int l = 0; l < 4; ++l) {
+                            const std::uint8_t idx = static_cast<std::uint8_t>((aux0 >> (8 * l)) & 0xFFu);
+                            const std::uint8_t* gv = reinterpret_cast<const std::uint8_t*>(&iq2xxs_grid[idx]);
+                            const std::uint8_t sn = ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+                            for (int j = 0; j < 8; ++j)
+                                isum += static_cast<int>(gv[j]) * ((sn & kmask_iq2xs[j]) ? -1 : 1) * static_cast<int>(a.q[8 * l + j]);
+                        }
+                        acc[t] = std::fmaf(static_cast<float>(isum), db * a.d, acc[t]);
+                    }
+                }
+            }
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = acc[t];
+        }
+    }
+}
+
+// IQ2_XS (type 17): 256 values, 74 bytes: { fp16 d; uint16 qs[32]; uint8 scales[8]; }.
+void iq2_xs_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
+                        int r1, float* const* out) {
+    const int nb = static_cast<int>(k / 256);
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = std::min(kMaxTokens, nt - t0);
+        for (int r = r0; r < r1; ++r) {
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            float acc[kMaxTokens] = {};
+            for (int sb = 0; sb < nb; ++sb) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 74;
+                const float d = half_to_float(rd16(blk));
+                const std::uint8_t* qs = blk + 2;
+                const std::uint8_t* scales = blk + 66;
+                for (int ib32 = 0; ib32 < 8; ++ib32) {
+                    const float db0 = d * (0.5f + static_cast<float>(scales[ib32] & 0x0Fu)) * 0.25f;
+                    const float db1 = d * (0.5f + static_cast<float>(scales[ib32] >> 4)) * 0.25f;
+                    for (int t = 0; t < nn; ++t) {
+                        const ActBlock& a = ab(act[t0 + t])[8 * sb + ib32];
+                        int isum0 = 0, isum1 = 0;
+                        for (int l = 0; l < 4; ++l) {
+                            const std::uint16_t q16 = rd16(qs + 8 * ib32 + 2 * l);
+                            const std::uint8_t* gv = reinterpret_cast<const std::uint8_t*>(&iq2xs_grid[q16 & 511u]);
+                            const std::uint8_t sn = ksigns_iq2xs[q16 >> 9];
+                            int s = 0;
+                            for (int j = 0; j < 8; ++j)
+                                s += static_cast<int>(gv[j]) * ((sn & kmask_iq2xs[j]) ? -1 : 1) * static_cast<int>(a.q[8 * l + j]);
+                            if (l < 2) isum0 += s;
+                            else isum1 += s;
+                        }
+                        acc[t] = std::fmaf(static_cast<float>(isum0), db0 * a.d, acc[t]);
+                        acc[t] = std::fmaf(static_cast<float>(isum1), db1 * a.d, acc[t]);
+                    }
+                }
+            }
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = acc[t];
+        }
+    }
+}
+
+// Q2_K (type 10): 256 values, 84 bytes: { uint8 scales[16]; uint8 qs[64]; fp16 d; fp16 dmin; }.
+void q2_k_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
+                      int r1, float* const* out) {
+    const int nb = static_cast<int>(k / 256);
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = std::min(kMaxTokens, nt - t0);
+        for (int r = r0; r < r1; ++r) {
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            float acc[kMaxTokens] = {};
+            for (int sb = 0; sb < nb; ++sb) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 84;
+                const std::uint8_t* sc = blk;
+                const std::uint8_t* qs = blk + 16;
+                const float d = half_to_float(rd16(blk + 80));
+                const float dmin = half_to_float(rd16(blk + 82));
+                for (int ib = 0; ib < 8; ++ib) {
+                    const int n128 = ib >> 2, sub = ib & 3;
+                    const std::uint8_t* q = qs + 32 * n128;
+                    for (int t = 0; t < nn; ++t) {
+                        const ActBlock& a = ab(act[t0 + t])[8 * sb + ib];
+                        int s0 = 0, s1 = 0;
+                        const int sc0 = sc[2 * ib] & 0x0Fu, m0 = sc[2 * ib] >> 4;
+                        const int sc1 = sc[2 * ib + 1] & 0x0Fu, m1 = sc[2 * ib + 1] >> 4;
+                        for (int l = 0; l < 16; ++l) {
+                            s0 += ((q[l] >> (2 * sub)) & 3) * static_cast<int>(a.q[l]);
+                            s1 += ((q[l + 16] >> (2 * sub)) & 3) * static_cast<int>(a.q[l + 16]);
+                        }
+                        acc[t] = std::fmaf(static_cast<float>(s0 * sc0 + s1 * sc1), d * a.d, acc[t]);
+                        // Min term approximated across the 32-element block using act sum.
+                        int qsum0 = 0, qsum1 = 0;
+                        for (int l = 0; l < 16; ++l) { qsum0 += a.q[l]; qsum1 += a.q[l + 16]; }
+                        acc[t] = std::fmaf(-static_cast<float>(qsum0 * m0 + qsum1 * m1), dmin * a.d, acc[t]);
+                    }
+                }
+            }
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = acc[t];
+        }
+    }
+}
+
+// Q3_K (type 11): 256 values, 110 bytes: { uint8 hmask[32]; uint8 qs[64]; uint8 scales[12]; fp16 d; }.
+void q3_k_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
+                      int r1, float* const* out) {
+    const int nb = static_cast<int>(k / 256);
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = std::min(kMaxTokens, nt - t0);
+        for (int r = r0; r < r1; ++r) {
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            float acc[kMaxTokens] = {};
+            for (int sb = 0; sb < nb; ++sb) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 110;
+                const std::uint8_t* hm = blk;
+                const std::uint8_t* qs = blk + 32;
+                std::uint32_t aux[4];
+                std::memcpy(&aux[0], blk + 96, 4);
+                std::memcpy(&aux[1], blk + 100, 4);
+                std::memcpy(&aux[2], blk + 104, 4);
+                const std::uint32_t kmask1 = 0x03030303u, kmask2 = 0x0f0f0f0fu;
+                const std::uint32_t tmp = aux[2];
+                aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+                aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+                aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+                aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+                const std::int8_t* scales = reinterpret_cast<const std::int8_t*>(aux);
+                const float d_all = half_to_float(rd16(blk + 108));
+                for (int ib = 0; ib < 8; ++ib) {
+                    const int n128 = ib >> 2, sub = ib & 3;
+                    const std::uint8_t* q = qs + 32 * n128;
+                    const std::uint8_t m = static_cast<std::uint8_t>(1u << (4 * n128 + sub));
+                    const int sc0 = scales[2 * ib] - 32, sc1 = scales[2 * ib + 1] - 32;
+                    for (int t = 0; t < nn; ++t) {
+                        const ActBlock& a = ab(act[t0 + t])[8 * sb + ib];
+                        int s0 = 0, s1 = 0;
+                        for (int l = 0; l < 16; ++l) {
+                            const int w0 = ((q[l] >> (2 * sub)) & 3) - ((hm[l] & m) ? 0 : 4);
+                            const int w1 = ((q[l + 16] >> (2 * sub)) & 3) - ((hm[l + 16] & m) ? 0 : 4);
+                            s0 += w0 * static_cast<int>(a.q[l]);
+                            s1 += w1 * static_cast<int>(a.q[l + 16]);
+                        }
+                        acc[t] = std::fmaf(static_cast<float>(s0 * sc0 + s1 * sc1), d_all * a.d, acc[t]);
+                    }
+                }
+            }
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = acc[t];
+        }
+    }
+}
+
+// Q5_K (type 13): 256 values, 176 bytes: { fp16 d; fp16 dmin; uint8 scales[12]; uint8 qh[32]; uint8 qs[128]; }.
+void q5_k_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
+                      int r1, float* const* out) {
+    const int nb = static_cast<int>(k / 256);
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = std::min(kMaxTokens, nt - t0);
+        for (int r = r0; r < r1; ++r) {
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            float acc[kMaxTokens] = {};
+            for (int sb = 0; sb < nb; ++sb) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 176;
+                const float d = half_to_float(rd16(blk));
+                const float dmin = half_to_float(rd16(blk + 2));
+                const std::uint8_t* sc = blk + 4;
+                const std::uint8_t* qh = blk + 16;
+                const std::uint8_t* ql = blk + 48;
+                for (int j = 0; j < 8; ++j) {
+                    int s, m;
+                    if (j < 4) { s = sc[j] & 63; m = sc[j + 4] & 63; }
+                    else { s = (sc[j + 4] & 15) | ((sc[j - 4] >> 6) << 4); m = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4); }
+                    const int g = j >> 1, hh = j & 1;
+                    const std::uint8_t hm = static_cast<std::uint8_t>(1u << j);
+                    for (int t = 0; t < nn; ++t) {
+                        const ActBlock& a = ab(act[t0 + t])[8 * sb + j];
+                        int isum = 0, qsum = 0;
+                        for (int l = 0; l < 32; ++l) {
+                            const int qb = hh ? (ql[32 * g + l] >> 4) : (ql[32 * g + l] & 15);
+                            const int q = qb + ((qh[l] & hm) ? 16 : 0);
+                            isum += q * static_cast<int>(a.q[l]);
+                            qsum += static_cast<int>(a.q[l]);
+                        }
+                        acc[t] = std::fmaf(static_cast<float>(isum), (d * static_cast<float>(s)) * a.d, acc[t]);
+                        acc[t] = std::fmaf(-static_cast<float>(qsum), (dmin * static_cast<float>(m)) * a.d, acc[t]);
+                    }
+                }
+            }
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = acc[t];
+        }
+    }
+}
+
 const Kernels g_scalar = {Tier::Scalar, "scalar", quant_scalar, q4k_rows_scalar, q6k_rows_scalar, q8_0_rows_scalar};
 
 #if defined(STRATA_OWN_ROWS_X86)
@@ -487,10 +694,15 @@ const CpuFeatures& features() {
 }  // namespace
 
 const Kernels& scalar_kernels() { return g_scalar; }
+DotRowsFn iq2_xxs_rows_fn() { return iq2_xxs_rows_scalar; }
+DotRowsFn iq2_xs_rows_fn() { return iq2_xs_rows_scalar; }
 DotRowsFn iq2_s_rows_fn() { return iq2_s_rows_scalar; }
 DotRowsFn iq3_s_rows_fn() { return iq3_s_rows_scalar; }
 DotRowsFn iq3_xxs_rows_fn() { return iq3_xxs_rows_scalar; }
 DotRowsFn iq4_xs_rows_fn() { return iq4_xs_rows_scalar; }
+DotRowsFn q2_k_rows_fn() { return q2_k_rows_scalar; }
+DotRowsFn q3_k_rows_fn() { return q3_k_rows_scalar; }
+DotRowsFn q5_k_rows_fn() { return q5_k_rows_scalar; }
 
 bool available(Tier tier) {
     if (tier == Tier::Scalar) return true;

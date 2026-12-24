@@ -54,10 +54,15 @@ using DotRowsFn = void (*)(const std::uint8_t* w, std::size_t row_bytes, std::in
 /// Rule E: k floats (a multiple of 32) -> k/32 ActBlocks at `out`.
 using QuantFn = void (*)(const float* x, std::int64_t k, void* out);
 
+DotRowsFn iq2_xxs_rows_fn();
+DotRowsFn iq2_xs_rows_fn();
 DotRowsFn iq2_s_rows_fn();
 DotRowsFn iq3_s_rows_fn();
 DotRowsFn iq3_xxs_rows_fn();
 DotRowsFn iq4_xs_rows_fn();
+DotRowsFn q2_k_rows_fn();
+DotRowsFn q3_k_rows_fn();
+DotRowsFn q5_k_rows_fn();
 
 struct Kernels {
     Tier tier;
@@ -65,11 +70,20 @@ struct Kernels {
     QuantFn quant;
     DotRowsFn q4k, q6k, q8_0;
     DotRowsFn for_type(int type) const {
-        return type == kTypeQ4_K ? q4k : type == kTypeQ6_K ? q6k :
-               type == kTypeIQ2_S ? iq2_s_rows_fn() :
-               type == kTypeIQ3_S ? iq3_s_rows_fn() :
-               type == kTypeIQ3_XXS ? iq3_xxs_rows_fn() :
-               type == kTypeIQ4_XS ? iq4_xs_rows_fn() : q8_0;
+        switch (type) {
+            case kTypeQ2_K:    return q2_k_rows_fn();
+            case kTypeQ3_K:    return q3_k_rows_fn();
+            case kTypeQ4_K:    return q4k;
+            case kTypeQ5_K:    return q5_k_rows_fn();
+            case kTypeQ6_K:    return q6k;
+            case kTypeIQ2_XXS: return iq2_xxs_rows_fn();
+            case kTypeIQ2_XS:  return iq2_xs_rows_fn();
+            case kTypeIQ2_S:   return iq2_s_rows_fn();
+            case kTypeIQ3_XXS: return iq3_xxs_rows_fn();
+            case kTypeIQ3_S:   return iq3_s_rows_fn();
+            case kTypeIQ4_XS:  return iq4_xs_rows_fn();
+            default:           return q8_0;
+        }
     }
 };
 
