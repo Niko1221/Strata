@@ -12,7 +12,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
-#include "strata/sycl_queue.hpp"
+#include "strata/kqp_b70.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -334,6 +334,7 @@ int main(int argc, char** argv) try {
 
     sycl::queue& q = dpct::get_in_order_queue();
     std::printf("b70_xmx_parity on %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
+    if (!strata::kqp_b70::device_matches(q.get_device())) return 77;
 
     const std::vector<int> ts = {4, 8, 16, 32, 64, 128};
     const std::vector<int> ts_q6 = {16, 32, 64, 128};
@@ -341,6 +342,9 @@ int main(int argc, char** argv) try {
     test_dense_mmvq(q, 8, 2048, 2048, ts, bench);
     test_dense_mmvq(q, 8, 2560, 2560, ts, bench);
     test_dense_mmvq(q, 8, 2048, 512, ts, bench);
+    // Flash-Next shared down. With 20 blocks per row, only the first four
+    // lane pairs accumulate a second term before the XOR reduction.
+    test_dense_mmvq(q, 8, 640, 2560, {4, 5, 6, 7, 8, 9, 16}, bench);
     // 2. Q6_K LM head slices (2048 & 2560 input, plus 32768-row LM-head-scale benchmark)
     test_dense_mmvq(q, 14, 2048, 4096, ts_q6, bench);
     test_dense_mmvq(q, 14, 2560, 4096, ts_q6, bench);
