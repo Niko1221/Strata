@@ -600,6 +600,31 @@ int main() {
         }
         sp.close();
     }
+    {   // #11116: SSD spill write and read forward SessionWriteOptions / SessionReadLimits progress and phase callbacks
+        SavedConversation big;
+        big.live.ids = {10, 20, 30, 40};
+        big.live.gdn.assign(1 << 20, 0x5a);
+        big.cvec = true;
+        const SessionFileIdentity id{77, 88};
+        ConversationSpill sp;
+        std::string perr;
+        check(sp.open(root, uint64_t(64) << 20, perr), "progress: open tier");
+        int w_prog = 0, w_phase = 0, r_prog = 0;
+        uint64_t w_last_done = 0, r_last_done = 0;
+        SessionWriteOptions wopts;
+        wopts.progress = [&](uint64_t done, uint64_t) { ++w_prog; w_last_done = done; };
+        wopts.phase = [&](const char*, uint64_t) { ++w_phase; };
+        uint64_t serial = 0;
+        check(sp.put(big, id, perr, &serial, wopts) && serial != 0, "progress: put succeeds");
+        check(w_prog >= 2 && w_last_done >= (1u << 20), "progress: put fires progress callbacks");
+        check(w_phase >= 1, "progress: put fires phase callbacks (flush/publish)");
+        SessionReadLimits rlim;
+        rlim.progress = [&](uint64_t done, uint64_t) { ++r_prog; r_last_done = done; };
+        SavedConversation back;
+        check(sp.take_serial(serial, id, rlim, back, perr) && back.live.gdn == big.live.gdn, "progress: take_serial succeeds");
+        check(r_prog >= 1 && r_last_done >= (1u << 20), "progress: take_serial fires progress callbacks");
+        sp.close();
+    }
     {   // --session-min-free-mib on every write.  Simulated disk: free space is what the tier's files leave of `disk`.
         constexpr uint64_t MiB = uint64_t(1) << 20, floor = 4096 * MiB;
         const fs::path froot = fs::temp_directory_path() / ("strata-spill-floor-" + std::to_string(std::random_device{}()));

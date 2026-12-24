@@ -12,14 +12,15 @@ function harness(){
  const sent=[];
  let term="stop",done=true;
  const ctxt={messages:[],busy:null,health:{family:"qwen4",model:"test-ultra"},settings:{temperature:0,thinking:"high",mcp:false},
-  mcpInfo:{tools:0},thinkingForFamily:v=>v,renderChat(){},$:()=>({lastElementChild:{}}),AbortController,TextEncoder,TextDecoder,performance,
+  mcpInfo:{tools:0},thinkingForFamily:v=>v,renderChat(){},appendReply:()=>({}),refreshAfterReply(){},$:()=>({lastElementChild:{}}),
+  AbortController,TextEncoder,TextDecoder,performance,setTimeout:()=>1,clearTimeout(){},window:{addEventListener(){},removeEventListener(){}},document:{addEventListener(){},removeEventListener(){}},
   setBusy(){},paintLive(){},projectionLoaded:()=>false,headers:()=>({}),requestAnimationFrame:()=>1,cancelAnimationFrame(){},
   updateAssistant(){},scrollDown(){},saveChat(){},settlePending(){},toast(){},fmt:String,tr:(_k,s)=>s,userText:m=>m.text,
   fetch:async (_u,o)=>{
    sent.push(JSON.parse(o.body));
    const events=[{choices:[{delta:{reasoning_content:"Synthetic reasoning"}}]},{choices:[{delta:{content:"Answer"}}]}, {choices:[{delta:{},finish_reason:term}],usage:{completion_tokens:5}}];
    const data=events.map(x=>"data: "+JSON.stringify(x)+"\n").join("")+(done?"data: [DONE]\n":"");
-   let read=false;return {ok:true,body:{getReader:()=>({read:async ()=>read?{done:true}:(read=true,{value:new TextEncoder().encode(data),done:false})})}};
+   let read=false;return {ok:true,body:{getReader:()=>({read:async ()=>read?{done:true}:(read=true,{value:new TextEncoder().encode(data),done:false}),cancel:async ()=>{}})}};
   }};
  vm.createContext(ctxt);
  vm.runInContext(src.slice(start,end)+"\n"+src.slice(gen,genEnd),ctxt);

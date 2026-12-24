@@ -15,6 +15,7 @@
 #include "strata/core/tap_plan.hpp"
 #include "strata/core/env_flag.hpp"
 #include "strata/core/shared_kv_pool.hpp"
+#include "strata/core/lm_stage_plan.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
 #include "strata/prefill/copy_events.hpp"
 #include "strata/prefill/timer_marks.hpp"
@@ -35,6 +36,7 @@
 #include "strata/prefill/switch_point_rule.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
+#include "strata/core/per_device_scratch.hpp"
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/kqp_switches.hpp"
 #include "strata/kernels/tilecert_qsa_contract.hpp"
@@ -1570,6 +1572,7 @@ struct Stager {
     /// it has not issued was skipped and never gets a DMA - the watermark moves to j.  A skipped job is never issued,
     /// so without this a routed job after about a ring's depth of skipped ones waits for `issued` forever.
     void pass(int j) {
+        if (j < 0 || (size_t) j >= jobs.size()) return;
         if (issued.load(std::memory_order_relaxed) < j) {
             issued.store(j, std::memory_order_release);
 #if defined(STRATA_ATOMIC_WAIT)
@@ -1579,6 +1582,7 @@ struct Stager {
     }
     /// Job j's bytes, in a pinned buffer (waits for the copy).
     const uint8_t* wait(int j) {
+        if (j < 0 || (size_t) j >= jobs.size()) return nullptr;
 #if defined(STRATA_ATOMIC_WAIT)
         if (stager_sleep())
             while (!ready[(size_t) j].load(std::memory_order_acquire)) ready[(size_t) j].wait(0);
@@ -4710,7 +4714,7 @@ void Prefill::arm_cpu_share(bool applies, bool by_default) {
         if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
             const bool no_pf_share = std::getenv("STRATA_RDNA23_NO_PF_SHARE") != nullptr &&
                                      std::getenv("STRATA_RDNA23_NO_PF_SHARE")[0] == '1';
-            const bool rx7900 = strata::core::rdna23_device_card(dev) == strata::core::Rdna23Card::Rx7900Xt;
+            const bool rx7900 = strata::core::rdna23_is_navi31(strata::core::rdna23_device_card(dev));
             const bool force_7900_share = std::getenv("STRATA_RDNA23_FORCE_7900_SHARE") != nullptr &&
                                           std::getenv("STRATA_RDNA23_FORCE_7900_SHARE")[0] == '1';
             if (strata::core::rdna23_active_for(dev) && !no_pf_share && (!rx7900 || force_7900_share)) {
@@ -4852,19 +4856,31 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
                void* stream = nullptr, bool x_f16 = false) {
     if (w->kind != core::WeightKind::Bf16InF32 || !w->data) { err = "prefill: " + name + " is not a resident BF16 tensor"; return false; }
     const uint16_t* wb = (const uint16_t*) w->data;
+    strata::core::PerDeviceScratch<uint16_t>::Lease hc_lease;
     if (w->q8_scale != nullptr) {
-        // STRATA_HC_REQ8: the GEMM takes bf16, so the int8 codes are expanded into one reused scratch on this stream
-        static uint16_t* scratch = nullptr;
-        static int64_t cap = 0;
-        if (w->elements > cap) {
-            if (scratch) cudaFree(scratch);
-            if (cudaMalloc((void**) &scratch, (size_t) w->elements * 2) != cudaSuccess) {
-                scratch = nullptr; cap = 0; err = "prefill: the STRATA_HC_REQ8 scratch"; return false;
-            }
-            cap = w->elements;
+        // STRATA_HC_REQ8: the GEMM takes bf16, so the int8 codes are expanded into a per-device reused scratch on this stream
+        int hc_dev = -1;
+        if (cudaGetDevice(&hc_dev) != cudaSuccess || hc_dev < 0) {
+            (void) cudaGetLastError();
+            err = "prefill: the STRATA_HC_REQ8 device";
+            return false;
         }
-        strata::kernels::hc_q8_to_bf16(w->data, w->q8_scale, scratch, (long long) w->elements, stream);
-        wb = scratch;
+        static strata::core::PerDeviceScratch<uint16_t> s_hc_req8;
+        hc_lease = s_hc_req8.ensure(
+            hc_dev, w->elements, w->elements,
+            [&] { (void) cudaStreamSynchronize((cudaStream_t) stream); },
+            [](uint16_t* p) { (void) cudaFree(p); },
+            [](uint16_t** p, int64_t elems) {
+                if (cudaMalloc((void**) p, (size_t) elems * sizeof(uint16_t)) == cudaSuccess) return true;
+                (void) cudaGetLastError();
+                return false;
+            });
+        if (hc_lease.ptr == nullptr) {
+            err = "prefill: the STRATA_HC_REQ8 scratch";
+            return false;
+        }
+        strata::kernels::hc_q8_to_bf16(w->data, w->q8_scale, hc_lease.ptr, (long long) w->elements, stream);
+        wb = hc_lease.ptr;
     }
     const bool ct = g_cold.begin();
     // hc_bf16_view (w->hc_q8) and STRATA_HC_REQ8 (w->q8_scale) expand into reused scratch buffers;
@@ -12391,7 +12407,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                      : (need_grp ? std::max(stage_grp(), 64) : std::max(STAGE, 32));
         const int stage_n = m.ring > 0 ? std::min(m.ring, want_stage) : (need_grp ? STAGE_GRP : STAGE);
         const int max_grp_exps = q4s_l ? kQ4sLmGroupMax : MMQ_GROUP;
-        const int max_grp_staged = q4s_l ? std::max<int>(1, std::min<int>(kQ4sLmGroupMax, stage_n / 2)) : MMQ_GROUP;
+        const int max_grp_staged = strata::core::lm_max_grp_staged(max_grp_exps, stage_n);
         struct Entry { int32_t e, r0, nr; };
         std::vector<Entry> ents;
         for (int32_t e : uniq)
@@ -12498,8 +12514,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 cudaMemcpyAsync(m.stage_dev[sl], b, bb, cudaMemcpyHostToDevice, m.copy);
                 ++stats_.experts_dma;
             } else {
+                if (job_of[u] < 0) { err = "prefill (layer-major): unpinned expert has no stager job"; return false; }
                 m.stager->pass(job_of[u]);   // the prefetched jobs below it the routing skipped get no DMA
                 const uint8_t* hb = m.stager->wait(job_of[u]);
+                if (hb == nullptr) { err = "prefill (layer-major): stager wait returned null buffer"; return false; }
                 cudaMemcpyAsync(m.stage_dev[sl], hb, bb, cudaMemcpyHostToDevice, m.copy);
                 m.stager->issued_one(job_of[u], m.copy);
             }
@@ -12515,7 +12533,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const size_t mmq_gub = (fp16_l || q4s_l) ? 0 : mmq::matrix_bytes(mmq_gt, kFF2, N);
         const size_t mmq_db = (fp16_l || q4s_l) ? 0 : mmq::matrix_bytes(mmq_dt, N, kFF);
         const bool stream_ahead = stream_ahead_enabled();
-        const size_t lookahead = need_grp ? (size_t) std::max(1, stage_n - max_grp_staged - 1) : (size_t) std::max(1, stage_n - 1);
+        const size_t lookahead = (size_t) strata::core::lm_lookahead(need_grp, stage_n, max_grp_staged);
         const size_t max_pending = (size_t) stage_n;
         size_t staged = 0, pending = 0, u = 0;
         const uint8_t* blob_dev = nullptr;
@@ -12560,14 +12578,24 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 if (j > 0) ++u;
                 const size_t u1 = need_grp ? ent_u[gp.j1 - 1] + 1 : uniq.size();
                 while (staged < uniq.size() &&
-                       (stream_ahead ? pending < max_pending : staged <= u + lookahead) &&
+                       pending < max_pending &&
+                       (stream_ahead || staged <= u + lookahead) &&
                        (staged < u1 || job_of[staged] < 0)) {
                     if (!stage_one(staged)) return false;
                     if (stage_of[staged] >= 0) ++pending;
                     ++staged;
                 }
                 if (stage_of[u] < 0) {
-                    blob_dev = m.cache->device_slot(m.host_res[(size_t) l * NEr + e]);
+                    const int32_t res_slot = (m.host_res && m.cache) ? m.host_res[(size_t) l * NEr + e] : -1;
+                    if (res_slot < 0) {
+                        err = "prefill (layer-major): non-resident expert " + std::to_string(e) + " was not staged into device ring";
+                        return false;
+                    }
+                    blob_dev = m.cache->device_slot(res_slot);
+                    if (blob_dev == nullptr) {
+                        err = "prefill (layer-major): resident expert " + std::to_string(e) + " slot returned null device pointer";
+                        return false;
+                    }
                     ++stats_.experts_resident;
                     ++lm_resident;
                 } else {
@@ -13641,7 +13669,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     // whenever >= 15% of experts spill to RAM/SSD (so each spilled expert streams once per super-chunk
     // instead of once per chunk, across CUDA and HIP, Q4S and GGUF, with zero env vars).
     auto spill_lm_auto = [&]() -> bool {
-        if (lm_env_explicit() || stage_count() != 1 || !impl_ || !impl_->g || !impl_->src || !impl_->cache || !impl_->host_res)
+        if (lm_hip || lm_env_explicit() || stage_count() != 1 || !impl_ || !impl_->g || !impl_->src || !impl_->cache || !impl_->host_res)
             return false;
         if (n < 2 * impl_->T) return false;
         const int64_t n_layers = impl_->g->n_layers;

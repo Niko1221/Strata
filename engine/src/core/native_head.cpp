@@ -1,4 +1,5 @@
 #include "strata/core/native_head.hpp"
+#include "strata/core/p2p_safe.hpp"
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/env_flag.hpp"
 #include "strata/core/spill_gate.hpp"
@@ -166,7 +167,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
             int p01 = 0, p10 = 0;
             cudaDeviceCanAccessPeer(&p01, dev0, peer_device);
             cudaDeviceCanAccessPeer(&p10, peer_device, dev0);
-            if (p01 && p10) {
+            if (p01 && p10 && strata::core::p2p_topology_safe(dev0, peer_device)) {
                 cudaError_t e0 = cudaDeviceEnablePeerAccess(peer_device, 0);
                 if (e0 == cudaErrorPeerAccessAlreadyEnabled) { (void) cudaGetLastError(); e0 = cudaSuccess; }
                 cudaError_t e1 = cudaSuccess;

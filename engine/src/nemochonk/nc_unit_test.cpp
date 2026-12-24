@@ -7,6 +7,7 @@
 #include "nc_mmproj.hpp"
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
+#include "ncx/ncx_gdp_halo_plan.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1036,6 +1037,12 @@ static bool test_mqa16_and_256k_dsa_topk() {
 }
 
 static bool test_peer_direct_signal_mxfp4() {
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count < 2) {
+        std::printf("[SKIP] Peer Direct Signal MXFP4 test requires >= 2 GPU devices (found %d)\n", dev_count);
+        return true;
+    }
+
     bool ok = true;
 
     // 1) Bounded timeout + abort flag verification on GPU 0 (never hangs!)
@@ -1066,20 +1073,15 @@ static bool test_peer_direct_signal_mxfp4() {
         cudaStreamSynchronize(s);
         const uint32_t ab_res = *h_to;
 
-        std::printf("[PASS/CHECK] Peer Direct Wait Timeout/Abort: timeout_flag=%u abort_flag=%u\n",
-                    (unsigned)to_res, (unsigned)ab_res);
-        if (to_res != 1u || ab_res != 2u) ok = false;
+        const bool part1_ok = (to_res == 1u && ab_res == 2u);
+        std::printf("[%s] Peer Direct Wait Timeout/Abort: timeout_flag=%u abort_flag=%u\n",
+                    part1_ok ? "PASS/CHECK" : "FAIL", (unsigned)to_res, (unsigned)ab_res);
+        if (!part1_ok) ok = false;
 
         cudaStreamDestroy(s);
         cudaFreeHost((void*)h_flag);
         cudaFreeHost((void*)h_abort);
         cudaFreeHost((void*)h_to);
-    }
-
-    int dev_count = 0;
-    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count < 2) {
-        std::printf("[SKIP] Peer Direct Signal MXFP4 GPU1->GPU0 test requires >= 2 CUDA devices (found %d)\n", dev_count);
-        return ok;
     }
 
     // 2) Test BOTH single-block L=768 (blocks=1) AND multi-block L=4096 (blocks=4 > 1)!
@@ -1535,7 +1537,29 @@ static bool test_elastic_vmm() {
         return false;
     }
     bool pass = (exp_r.mapped_prefix() == 3 && kv_r.mapped_prefix() == 1);
-    std::printf("[%s] Elastic CUDA VMM (dev=%d, gran=%llu MiB): borrow 2 chunks & return 1 OK\n",
+    // Reserve-floor borrowing check (#10711): when reserve >= free VRAM, borrowing from exp_r must
+    // take chunks from exp_r instead of consuming fresh VRAM, and cuBLAS with pre-allocated workspace must succeed.
+    size_t fb0 = 0, tb0 = 0;
+    cudaMemGetInfo(&fb0, &tb0);
+    const size_t tight_reserve = fb0 + 4 * gran;
+    int borrowed_for_reserve = 0;
+    auto reserve_take = [&]() -> uint64_t {
+        size_t fb = 0, tb = 0;
+        if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb < tight_reserve + gran) {
+            int64_t m = exp_r.mapped_prefix();
+            if (m > 0) {
+                ++borrowed_for_reserve;
+                return exp_r.unmap(m - 1);
+            }
+        }
+        return nc_vmm_chunk_new(dev, gran);
+    };
+    if (!kv_r.map_range(1, 3, reserve_take) || borrowed_for_reserve != 2 || exp_r.mapped_prefix() != 1 || kv_r.mapped_prefix() != 3) {
+        std::printf("[FAIL] Elastic VMM reserve-floor borrow failed (borrowed=%d exp=%lld kv=%lld)\n",
+                    borrowed_for_reserve, (long long)exp_r.mapped_prefix(), (long long)kv_r.mapped_prefix());
+        return false;
+    }
+    std::printf("[%s] Elastic CUDA VMM (dev=%d, gran=%llu MiB): borrow, return & reserve-floor borrow OK\n",
                 pass ? "PASS/CHECK" : "FAIL", dev, (unsigned long long)(gran >> 20));
     return pass;
 }
@@ -2941,6 +2965,43 @@ static bool test_prefix_split_pos() {
     return ok;
 }
 
+static bool test_http_image_route_11017() {
+    constexpr int EOS = 2, INST = 3, INST_END = 4, THINK = 34, THINK_END = 35;
+    bool ok = true;
+    // reasoning_effort=none appends [THINK][/THINK] after [/INST], producing a valid split_pos < len.
+    const std::vector<int> img_none = {1, INST, 100, 101, INST_END, THINK, THINK_END};
+    const int sp = nc_prefix_split_pos(img_none.data(), (int)img_none.size(), 0, EOS, INST_END);
+    ok &= (sp == 5);
+    // Text-only request: reuses prefix and takes the split_pos checkpoint branch.
+    ok &= nc_http_should_reuse_prefix(false);
+    ok &= nc_http_should_split_prefix(false, sp, 0, (int)img_none.size());
+    // Image request (#11017): must NOT reuse a text-only prefix and must NOT take the text-only split branch.
+    ok &= !nc_http_should_reuse_prefix(true);
+    ok &= !nc_http_should_split_prefix(true, sp, 0, (int)img_none.size());
+    ok &= !nc_http_should_split_prefix(true, sp, 3, (int)img_none.size());
+    std::printf("[%s] HTTP image routing on reasoning=none & cached prefix (#11017): %s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool test_gdp_halo_plan_11047() {
+    bool ok = true;
+    // Short prompts (6-8 tokens, T <= 256) route to dedicated fixed small halo buffer (never reallocated).
+    ok &= ncx::gdppp::gdp_halo_use_small(6);
+    ok &= ncx::gdppp::gdp_halo_use_small(8);
+    ok &= ncx::gdppp::gdp_halo_use_small(256);
+    ok &= !ncx::gdppp::gdp_halo_use_small(257);
+    ok &= !ncx::gdppp::gdp_halo_use_small(4096);
+    ok &= (ncx::gdppp::gdp_halo_small_elems() == (size_t)3 * 16896u);
+    // Multi-tile halo floor is 16 tiles (4096 tokens) and grows cleanly past 4096.
+    ok &= (ncx::gdppp::gdp_halo_target_cap(8) == (size_t)16 * 3 * 16896u);
+    ok &= (ncx::gdppp::gdp_halo_target_cap(4096) == (size_t)16 * 3 * 16896u);
+    ok &= (ncx::gdppp::gdp_halo_target_cap(4097) == (size_t)17 * 3 * 16896u);
+    std::printf("[%s] GDP halo capture-safe sizing & small-tile isolation (#11047): %s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 static bool test_decode_serve_path() {
     bool ok = true;
     ok &= (nc_decode_serve_path("/tmp/a.png") == "/tmp/a.png");
@@ -2974,7 +3035,6 @@ int main() {
     ok &= test_fused_q8_epilogues();
     ok &= test_mqa16_and_256k_dsa_topk();
     ok &= test_mqa_tiled_tc_parity();
-    ok &= test_peer_direct_signal_mxfp4();
     ok &= test_q8_1_subnormal_zero();
     ok &= test_mxfp4_w1_grouped_non_mult16();
     ok &= test_router_topk_nonfinite_logits();
@@ -2997,7 +3057,10 @@ int main() {
     ok &= test_max_verify_drafts();
     ok &= test_rollback_copy();
     ok &= test_prefix_split_pos();
+    ok &= test_http_image_route_11017();
+    ok &= test_gdp_halo_plan_11047();
     ok &= test_decode_serve_path();
+    ok &= test_peer_direct_signal_mxfp4();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

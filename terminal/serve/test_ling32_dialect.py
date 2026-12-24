@@ -114,6 +114,32 @@ class ParserTest(unittest.TestCase):
         self.assertEqual("".join(e.text for e in ev if e.kind == "reasoning").strip(), "Need weather.")
         self.assertEqual([e.call.name for e in ev if e.kind == "tool_call"], ["get_weather"])
 
+    def test_tool_call_tag_inside_think_or_bare_in_prose_does_not_hijack_real_call(self):
+        """#10639: literal <tool_call> inside <think> or bare in prose must not swallow </think> or subsequent real calls."""
+        text = (
+            "I will inspect main.py using a <tool_call> after thinking.\n"
+            "</think>\n"
+            "Let me check the weather.\n"
+            + CALL
+        )
+        for size in (1, 3, 7, 1000):
+            ev = self.parse(text, thinking=True, size=size)
+            reasoning = "".join(e.text for e in ev if e.kind == "reasoning").strip()
+            content = "".join(e.text for e in ev if e.kind == "content").strip()
+            calls = [e.call for e in ev if e.kind == "tool_call"]
+            self.assertIn("<tool_call>", reasoning, size)
+            self.assertEqual(content, "Let me check the weather.", size)
+            self.assertEqual(len(calls), 1, size)
+            self.assertEqual(calls[0].name, "get_weather", size)
+            self.assertEqual(calls[0].arguments, {"city": "Paris", "days": 3}, size)
+        # Bare <tool_call> in prose outside <think> before a real tool call
+        prose = "Mentioning <tool_call> in prose before calling:\n" + CALL
+        ev2 = self.parse(prose, thinking=False, size=4)
+        calls2 = [e.call for e in ev2 if e.kind == "tool_call"]
+        self.assertEqual(len(calls2), 1)
+        self.assertEqual(calls2[0].name, "get_weather")
+        self.assertIn("Mentioning <tool_call> in prose", "".join(e.text for e in ev2 if e.kind == "content"))
+
     def test_parser_for_the_template(self):
         src = TEMPLATE.read_text(encoding="utf-8")
         self.assertEqual(toolformat.tool_format(src), "ling32")

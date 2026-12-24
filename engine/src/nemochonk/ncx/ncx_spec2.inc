@@ -534,7 +534,7 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
 
 // One cycle: y_cur (committed, not yet fed) -> emitted tokens (>= 1; the last one is the new y_cur). Returns false when nothing could be done.
 // `budget` = how many tokens may still be emitted. stop = an EOS was emitted.
-static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop) {
+static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop, const std::function<int(int)>& sampler = nullptr) {
     Engine& e = S.e;
     Engine::Mtp& m = e.mtp;
     const int EOS = 2;
@@ -657,22 +657,35 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     vt[0] = y_cur;
     for (int i = 0; i < K; ++i) vt[(size_t)i + 1] = chain[(size_t)i];
     int am[8];
+    int n_acc = 0;
     if (K == 0) {
         e.forward(vt.data(), 1);
         e.logits(0, 1);
-        am[0] = e.argmax_row0();
+        am[0] = sampler ? sampler(0) : e.argmax_row0();
     } else {
         e.record_hist = true;
         e.forward(vt.data(), K + 1);
         e.record_hist = false;
         e.logits(0, K + 1);
-        e.argmax_rows(K + 1, am);
+        if (sampler) {
+            // Target Direct Sample Match: evaluate one target sample per verified row in sequence and stop at the
+            // first mismatch or EOS so RNG consumption and emitted tokens match plain decode identically.
+            for (int r = 0; r <= K; ++r) {
+                am[r] = sampler(r);
+                if (r < K && am[r] == chain[(size_t)r] && chain[(size_t)r] != EOS) {
+                    ++n_acc;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            e.argmax_rows(K + 1, am);
+            while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
+            // an accepted draft that is an EOS ends the answer there; and no more than the budget may be committed: roll the state back to that row, so the engine state
+            // (position, recurrent state) is exactly what a plain run has at the end (the EOS is never fed). The bonus is am[n_acc] == that draft.
+            for (int j = 0; j < n_acc; ++j) if (chain[(size_t)j] == EOS) { n_acc = j; break; }
+        }
     }
-    int n_acc = 0;
-    while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
-    // an accepted draft that is an EOS ends the answer there; and no more than the budget may be committed: roll the state back to that row, so the engine state
-    // (position, recurrent state) is exactly what a plain run has at the end (the EOS is never fed). The bonus is am[n_acc] == that draft.
-    for (int j = 0; j < n_acc; ++j) if (chain[(size_t)j] == EOS) { n_acc = j; break; }
     if (n_acc > budget - 1) n_acc = std::max(0, budget - 1);
     if (K > 0) ncx::launch_gdp_commit(m.d_gdp_commit, m.n_gdp_commit, n_acc + 1, GDP_HEADS, -1e30f, e.st);
     e.pos = pos0 + n_acc + 1;  // the window advanced pos by K + 1: back to "after y_cur + the accepted drafts"

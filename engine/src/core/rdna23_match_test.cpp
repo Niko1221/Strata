@@ -107,12 +107,17 @@ int main() {
     CHECK(!strata::core::rdna23_is_navi22(Rdna23Card::Rx7900Xt));
     CHECK(!strata::core::rdna23_is_navi22(Rdna23Card::None));
     CHECK(rdna23_match_props(navi22("AMD Radeon RX 6750 XT", 0x73df, 18, 10)) == Rdna23Card::None);
-    // Navi 31, PCI 0x744C: only the 7900 XT
+    // Navi 31, PCI 0x744C: RX 7900 XT and RX 7900 GRE (#10593)
     CHECK(rdna23_match_props(navi31("AMD Radeon RX 7900 XT", 0x744c, 84, 20)) == Rdna23Card::Rx7900Xt);
     CHECK(rdna23_match_props(navi31("AMD Radeon RX 7900 XTX", 0x744c, 96, 24)) == Rdna23Card::None);
     CHECK(rdna23_match_props(navi31("AMD Radeon RX 7900 XTX", 0x744c, 84, 20)) == Rdna23Card::None);   // by name, whatever the counts
-    CHECK(rdna23_match_props(navi31("AMD Radeon RX 7900 GRE", 0x744c, 80, 16)) == Rdna23Card::None);
-    CHECK(rdna23_match_props(navi31("AMD Radeon RX 7900 GRE", 0x744c, 84, 20)) == Rdna23Card::None);   // by name, whatever the counts
+    CHECK(rdna23_match_props(navi31("AMD Radeon RX 7900 GRE", 0x744c, 80, 16)) == Rdna23Card::Rx7900Gre);
+    CHECK(rdna23_match_props(navi31("AMD Radeon RX 7900 GRE", 0x744c, 40, 16)) == Rdna23Card::Rx7900Gre);
+    CHECK(rdna23_match_props(navi31("AMD Radeon", 0x744c, 40, 16)) == Rdna23Card::Rx7900Gre);
+    CHECK(rdna23_match_props(navi31("AMD Radeon RX 7900 GRE", 0x744c, 84, 20)) == Rdna23Card::None);   // wrong counts for GRE
+    CHECK(strata::core::rdna23_is_navi31(Rdna23Card::Rx7900Xt));
+    CHECK(strata::core::rdna23_is_navi31(Rdna23Card::Rx7900Gre));
+    CHECK(!strata::core::rdna23_is_navi31(Rdna23Card::Rx6700Xt));
     CHECK(rdna23_match_props(navi31("AMD Radeon", 0x744c, 84, 20)) == Rdna23Card::Rx7900Xt);
     CHECK(rdna23_match_props(navi31("AMD Radeon", 0x744c, 96, 24)) == Rdna23Card::None);       // the XTX's counts
     // Navi 21, PCI 0x73BF: 6800 XT (36/72) and 6900 XT (40/80) take the RX 6700 XT's path; 6800 (30/60) stays refused
