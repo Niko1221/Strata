@@ -26,7 +26,24 @@ struct PeerDev {
 
     uint8_t* vram_base = nullptr;
     std::size_t exp_bytes = 0;
+    std::size_t exp_used = 0;
     int n_exp = 0;
+
+    bool can_fit(std::size_t bytes) const noexcept { return ready() && (exp_used + bytes <= exp_bytes); }
+
+    /// Copy one expert blob into the peer GPU arena and return its device pointer (or nullptr if full/failed).
+    uint8_t* upload_expert(const void* host_src, std::size_t bytes) {
+        if (!can_fit(bytes) || host_src == nullptr) return nullptr;
+        DeviceGuard guard(id);
+        uint8_t* dst = vram_base + exp_used;
+        if (cudaMemcpy(dst, host_src, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        exp_used += bytes;
+        ++n_exp;
+        return dst;
+    }
 
     // Pinned portable host bounce buffer for async peer output readback.
     float* h_ed = nullptr;
@@ -73,6 +90,7 @@ struct PeerDev {
         allocs.clear();
         vram_base = nullptr;
         exp_bytes = 0;
+        exp_used = 0;
         n_exp = 0;
         if (ev2) { cudaEventDestroy(ev2); ev2 = nullptr; }
         if (ev) { cudaEventDestroy(ev); ev = nullptr; }

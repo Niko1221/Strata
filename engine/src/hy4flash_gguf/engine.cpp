@@ -572,6 +572,9 @@ int run(int argc, char** argv) {
 
 namespace {
 int run_impl(int argc, char** argv) {
+#if defined(_WIN32)
+    SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+#endif
     const char* path = model_path(argc, argv);
     if (path == nullptr) {
         std::fprintf(stderr, "hy4_flash: no --model / --native; this path is only reached with one\n");
