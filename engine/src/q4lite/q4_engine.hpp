@@ -49,6 +49,7 @@ struct EngineOptions {
     int moe_tc_mode = -1;        // activation split of the expert tensor-core kernels: 0 = hi + lo fp16 (22 bits), 1 = three terms, 4 = fp16 activations (-1 = STRATA_Q4_MOE_TC_MODE, else 0)
     bool allow_wide_win = true;  // allow 64-token Wide verify arena allocation when bw::wide_win_on(device) is active (false on 24 GB cards with < 512 MiB headroom)
     bool warm_df2_windows = false; // warm N=8..16 verify window kernels when DFlash2 is explicitly selected (off when DFlash2 is not selected)
+    bool warm_tree_windows = false; // warm N=6,8,12,16 verify windows when opt-in MTP hybrid tree decoding (--tree / STRATA_Q4_TREE) is selected
 };
 
 class Mixers;   // q4_mixers.hpp
@@ -135,7 +136,12 @@ public:
     int taps_width() const;
     bool has_ple() const;
     bool spec_launch_tree(const gpu::BwTree16Dev& tree, int N, const int* h_ids, const int* h_parent,
+                          const std::function<bool(cudaStream_t, std::string&)>& post_commit, std::string& err, int graph_tag = 0, bool sample = false);
+    // Commit a sampled tree verify window after host-side lossless multi-child sampling chooses (keep, win_slots, accepted_toks).
+    bool spec_commit_tree(const gpu::BwTree16Dev& tree, int N, int keep, const int32_t* h_win_slots, const int32_t* h_accepted_toks,
                           const std::function<bool(cudaStream_t, std::string&)>& post_commit, std::string& err, int graph_tag = 0);
+    // Drop cached tree verify/commit CUDA graphs (must be called before freeing a BwTree16Dev / post_commit buffer captured by them).
+    void invalidate_tree_graphs();
     void spec_tree_finish(int keep, const int* accepted_toks);
     struct CondLoopResult {
         int n_emitted = 0;

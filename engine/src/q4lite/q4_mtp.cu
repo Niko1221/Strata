@@ -15,6 +15,7 @@
 #include "q4_specmoeoff.hpp"
 #include "q4_halo.hpp"
 #include "q4_r9700_draft.hpp"
+#include "q4_tree_optin.hpp"
 #include "q4_mtp_q4math.hpp"
 #include "ling32_kernels.hpp"
 #include "strata/core/q4_arch_switch.hpp"
@@ -816,7 +817,8 @@ struct Q4Mtp::Impl {
     float* d_conf = nullptr;        // [8] the draft head's top-1 probability of each draft of the round (--mtp-conf)
     float* conf_dst = nullptr;       // where the next head pass writes its confidence (nullptr: not computed)
     bool need_conf = false;          // true only when --mtp-conf > 0; false allows lossless bit-plane draft head (the Strix Halo always computes it: its min_p gate reads it)
-    int* tok2_dst = nullptr;        // STRATA_HALO_Q4: runner-up Top-2 token output from screen_top2_minp_gate (nullptr if unused)
+    bool in_tree_round = false;      // true inside record_tree_round_dev so draft_step_body emits Top-2 + confidence on CUDA & HIP
+    int* tok2_dst = nullptr;        // runner-up Top-2 token output from screen_top2_minp_gate (nullptr if unused)
     int* h_report = nullptr;        // pinned
     gpu::Q8Blk *q8x = nullptr, *q8a = nullptr, *q8tmp = nullptr;   // STRATA_HALO_Q4: Q8_1 routed-expert & trunk/head activations (1..16 rows)
     int q8_max = 0;
@@ -1151,7 +1153,7 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
         const size_t max_k = static_cast<size_t>(std::max<int>(c.hcD(), 8192));
         if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.q8tmp), static_cast<size_t>(16) * (max_k / 64) * sizeof(gpu::Q8Blk)), "MTP q8tmp", err)) return false;
     }
-    if (I.r9700) {
+    if (I.r9700 || eo.warm_tree_windows || mtp_tree_optin_on(eo.device)) {
         if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_Rwin), static_cast<size_t>(16) * HD * sizeof(float)), "MTP d_Rwin", err) ||
             !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.Rsel0), static_cast<size_t>(HD) * sizeof(float)), "MTP Rsel0", err) ||
             !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_fork_cont), 4 * sizeof(int)), "MTP d_fork_cont", err)) return false;
@@ -1227,6 +1229,7 @@ void Q4Mtp::reset() {
     Impl& I = *p_;
     if (!I.arena) return;
     attn_state_reset(I.as, I.ast, I.s);
+    if (I.d_fork_cont) cudaMemsetAsync(I.d_fork_cont, 0xFF, 4 * sizeof(int), I.s);
     cudaStreamSynchronize(I.s);
     I.last_n = 0;
 }
@@ -1329,8 +1332,8 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
         L::fwht128(x, xlast, 1, D, s);
         if (use_screen && screen_rows > 0) {
             gemv_dense(screen, xlast, 1, lg, screen_rows, s);
-            if (halo) {
-                // STRATA_HALO_Q4: single-launch Wave32 Top-1 + Top-2 + min_p confidence gate (0 CPU syncs)
+            if (halo || tok2_dst) {
+                // Single-launch Wave32/warp Top-1 + Top-2 + confidence (0 CPU syncs)
                 gpu::screen_top2_minp_gate(lg, d_screen_ids, screen_rows, 0.0f, d_tok_out, tok2_dst, conf_dst, nullptr, s);
             } else {
                 if (conf_dst) gpu::top1_prob(lg, screen_rows, conf_dst, s);
@@ -1342,17 +1345,21 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
             //   - BPE-frequency + special-token shortlist (49,472 rows = ~51 MiB, ~16x less BW than S8_K, fits 16 GB GPUs, 100% lossless greedy verify)
             //   - Or full 248,320 vocab (258 MiB) / explicit --mtp-vocab prefix shortlist.
             gpu::bw_mtp_shortlist_gemv_q4(shortlist_q4, xlast, lg, s);
-            if (conf_dst) gpu::top1_prob(lg, shortlist_q4.rows, conf_dst, s);
-            if (shortlist_q4.id_map && shortlist_q4.d_idx) {
-                gpu::argmax_rows_q4(lg, 1, shortlist_q4.rows, shortlist_q4.d_idx, 2048, s);
-                gather_token_kernel<<<1, 32, 0, s>>>(shortlist_q4.id_map, shortlist_q4.d_idx, d_tok_out);
+            if (tok2_dst) {
+                gpu::screen_top2_minp_gate(lg, shortlist_q4.id_map, shortlist_q4.rows, 0.0f, d_tok_out, tok2_dst, conf_dst, nullptr, s);
             } else {
-                gpu::argmax_rows_q4(lg, 1, shortlist_q4.rows, d_tok_out, 2048, s);
+                if (conf_dst) gpu::top1_prob(lg, shortlist_q4.rows, conf_dst, s);
+                if (shortlist_q4.id_map && shortlist_q4.d_idx) {
+                    gpu::argmax_rows_q4(lg, 1, shortlist_q4.rows, shortlist_q4.d_idx, 2048, s);
+                    gather_token_kernel<<<1, 32, 0, s>>>(shortlist_q4.id_map, shortlist_q4.d_idx, d_tok_out);
+                } else {
+                    gpu::argmax_rows_q4(lg, 1, shortlist_q4.rows, d_tok_out, 2048, s);
+                }
             }
         } else if ((halo || r9700) && head_q4.q4 && head_q4.rows > 0) {
             // STRATA_HALO_Q4 / STRATA_R9700_Q4: L3-resident GPU-quantized Q4_G64 draft head + single-launch Wave32 Top-1/Top-2/conf
             gemv_mtp(head_q4, head_q4.rows, D, xlast, 1, lg, s, q8tmp);
-            if (r9700) {
+            if (r9700 || tok2_dst) {
                 gpu::screen_top2_minp_gate(lg, head_q4_id_map, head_q4.rows, 0.0f, d_tok_out, tok2_dst, conf_dst, nullptr, s);
             } else {
                 if (conf_dst) gpu::top1_prob(lg, head_q4.rows, conf_dst, s);
@@ -1361,20 +1368,32 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
         } else if (head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep) {
             // draft head over the first head_rows token ids only (the packed S8_K rows are contiguous): the lm_head read is the biggest part of a drafter pass
             gpu::gemv_s8_split(tgt->head.qp, tgt->head.ep, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
-            if (conf_dst) gpu::top1_prob(lg, head_rows, conf_dst, s);
-            gpu::argmax_rows_q4(lg, 1, head_rows, d_tok_out, 2048, s);
-        } else if (!conf_dst && tgt->vhead_bp.valid() && vhead_sc.arena != nullptr) {
+            if (tok2_dst) {
+                gpu::screen_top2_minp_gate(lg, nullptr, head_rows, 0.0f, d_tok_out, tok2_dst, conf_dst, nullptr, s);
+            } else {
+                if (conf_dst) gpu::top1_prob(lg, head_rows, conf_dst, s);
+                gpu::argmax_rows_q4(lg, 1, head_rows, d_tok_out, 2048, s);
+            }
+        } else if (!conf_dst && !tok2_dst && tgt->vhead_bp.valid() && vhead_sc.arena != nullptr) {
             // Blackwell lossless Bit-Plane S8_K full-vocab draft head (99.8% pruning)
             gpu::bw_vhead_argmax(tgt->vhead_bp, vhead_sc, xlast, 1, d_tok_out, s);
         } else if ((gpu::rdna23_mtp_on(device) || halo) && head_rows > 0 && head_rows < c.V && tgt->head.p && tgt->head.code == 8 && (tgt->head.cols & 255) == 0) {
             // STRATA_RDNA23 / STRATA_HALO_Q4 (no packed S8_K copy): the draft head over the first head_rows token ids straight from the file-form S8_K (no tgt->head.qp)
             gpu::gemv_s8f(tgt->head.p, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
-            if (conf_dst) gpu::top1_prob(lg, head_rows, conf_dst, s);
-            gpu::argmax_rows_q4(lg, 1, head_rows, d_tok_out, 2048, s);
+            if (tok2_dst) {
+                gpu::screen_top2_minp_gate(lg, nullptr, head_rows, 0.0f, d_tok_out, tok2_dst, conf_dst, nullptr, s);
+            } else {
+                if (conf_dst) gpu::top1_prob(lg, head_rows, conf_dst, s);
+                gpu::argmax_rows_q4(lg, 1, head_rows, d_tok_out, 2048, s);
+            }
         } else {
             gemv_dense(tgt->head, xlast, 1, lg, c.V, s);
-            if (conf_dst) gpu::top1_prob(lg, c.V, conf_dst, s);
-            gpu::argmax_rows_q4(lg, 1, c.V, d_tok_out, 2048, s);
+            if (tok2_dst) {
+                gpu::screen_top2_minp_gate(lg, nullptr, c.V, 0.0f, d_tok_out, tok2_dst, conf_dst, nullptr, s);
+            } else {
+                if (conf_dst) gpu::top1_prob(lg, c.V, conf_dst, s);
+                gpu::argmax_rows_q4(lg, 1, c.V, d_tok_out, 2048, s);
+            }
         }
     }
     return true;
@@ -1566,10 +1585,11 @@ bool Q4Mtp::spec_prime(int pn, int d1, int* drafts, std::string& err) {
     Impl& I = *p_;
     cudaStream_t s = I.s;
     const int hp[2] = {pn, d1};
-    const float one = 1.0f;   // the first draft's confidence is not computed by the eager step that made it
-    const int neg1 = -1;
-    if (!cu_ok(cudaMemcpyAsync(I.d_conf, &one, sizeof(float), cudaMemcpyHostToDevice, s), "conf H2D", err) ||
-        !cu_ok(cudaMemcpyAsync(I.d_dr2, &neg1, sizeof(int), cudaMemcpyHostToDevice, s), "dr2 H2D", err)) return false;
+    const float ones[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    const int neg1s[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    if (!cu_ok(cudaMemcpyAsync(I.d_conf, ones, sizeof(ones), cudaMemcpyHostToDevice, s), "conf H2D", err) ||
+        !cu_ok(cudaMemcpyAsync(I.d_dr2, neg1s, sizeof(neg1s), cudaMemcpyHostToDevice, s), "dr2 H2D", err)) return false;
+    if (I.d_fork_cont) cudaMemsetAsync(I.d_fork_cont, 0xFF, 4 * sizeof(int), s);
     if (!cu_ok(cudaMemcpyAsync(I.d_pn, &hp[0], sizeof(int), cudaMemcpyHostToDevice, s), "pn H2D", err) || !cu_ok(cudaMemcpyAsync(I.d_dr, &hp[1], sizeof(int), cudaMemcpyHostToDevice, s), "d1 H2D", err))
         return false;
     for (int j = 1; j < I.K; ++j)
@@ -1585,8 +1605,8 @@ bool Q4Mtp::Impl::draft_step_body(int j, cudaStream_t st, std::string& err) {
     gpu::scalar_sum(d_pos, d_pn, nullptr, j - 1, st);
     attn_win_set_pos_dev(as, win, d_pos, 0, 1, st);
     const std::function<void(const char*)> nosec = [](const char*) {};
-    conf_dst = (need_conf || halo || r9700) ? d_conf + j : nullptr;
-    tok2_dst = d_dr2 ? d_dr2 + j : nullptr;
+    conf_dst = (need_conf || halo || r9700 || in_tree_round) ? d_conf + j : nullptr;
+    tok2_dst = (in_tree_round || halo || r9700) && d_dr2 ? (d_dr2 + j) : nullptr;
     return body(1, Rsel, d_dr + (j - 1), 1, 0, nullptr, d_dr + j, nosec, err);
 }
 
@@ -1635,7 +1655,7 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
         attn_win_set_pos_dev(I.as, I.win, sd.p0, 0, N, st);
         const std::function<void(const char*)> nosec = [](const char*) {};
         I.conf_dst = (I.need_conf || I.halo || I.r9700) ? I.d_conf : nullptr;
-        I.tok2_dst = I.d_dr2;
+        I.tok2_dst = (I.halo || I.r9700) ? I.d_dr2 : nullptr;
         if (!I.body(N, sd.R, I.d_ids, 2, 0, sd.keep, I.d_dr, nosec, err)) return false;
         gpu::scalar_sum(I.d_pn, sd.p0, sd.keep, 0, st);   // the next window starts here
         return true;
@@ -1647,7 +1667,7 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
         attn_win_set_pos_dev(I.as, I.win, I.d_aux, 0, I.tail, st);
         const std::function<void(const char*)> nosec = [](const char*) {};
         I.conf_dst = (I.need_conf || I.halo || I.r9700) ? I.d_conf : nullptr;
-        I.tok2_dst = I.d_dr2;
+        I.tok2_dst = (I.halo || I.r9700) ? I.d_dr2 : nullptr;
         if (!I.body(I.tail, I.d_Rtail, I.d_ids, 2, 0, I.d_aux + 1, I.d_dr, nosec, err)) return false;
         gpu::scalar_sum(I.d_pn, sd.p0, sd.keep, 0, st);   // the next window starts here
         return true;
@@ -1705,12 +1725,24 @@ const int*   Q4Mtp::d_drafts() const     { return p_ ? p_->d_dr : nullptr; }
 const int*   Q4Mtp::d_drafts_alt() const { return p_ ? p_->d_dr2 : nullptr; }
 const float* Q4Mtp::d_draft_conf() const { return p_ ? p_->d_conf : nullptr; }
 const int*   Q4Mtp::d_fork0_cont() const { return p_ ? p_->d_fork_cont : nullptr; }
+bool         Q4Mtp::tree_ready() const   { return p_ && p_->d_Rwin != nullptr; }
 
 bool Q4Mtp::record_tree_round_dev(const Q4Engine::SpecDev& sd, const gpu::BwTree16Dev& tr, int N, cudaStream_t st, std::string& err) {
     Impl& I = *p_;
     if (!I.arena || !I.d_Rwin || N < 2 || N > 16) { err = "MTP tree round: invalid state"; return false; }
     const cudaStream_t old_s = I.s;
     I.s = st;
+    I.in_tree_round = true;
+    struct TreeFlagGuard {
+        Impl& impl;
+        cudaStream_t saved_s;
+        ~TreeFlagGuard() {
+            impl.in_tree_round = false;
+            impl.conf_dst = nullptr;
+            impl.tok2_dst = nullptr;
+            impl.s = saved_s;
+        }
+    } guard{I, old_s};
     const int HD = I.c.hcD();
     const int use_tail = (I.tail > 0 && N > I.tail) ? I.tail : 0;
     const int rows = use_tail > 0 ? use_tail : N;
@@ -1723,7 +1755,8 @@ bool Q4Mtp::record_tree_round_dev(const Q4Engine::SpecDev& sd, const gpu::BwTree
     I.tok2_dst = I.d_dr2;
     bool ok = I.body(rows, I.d_Rwin, I.d_ids, 2, 0, use_tail > 0 ? (I.d_aux + 1) : tr.d_keep, I.d_dr, nosec, err);
     if (ok) {
-        const bool do_beam = I.Rsel0 && I.d_fork_cont && r9700_draft_env_sub("STRATA_R9700_Q4_MTP_BEAM", true);
+        const bool do_beam = I.Rsel0 && I.d_fork_cont &&
+            (I.r9700 ? r9700_draft_env_sub("STRATA_R9700_Q4_MTP_BEAM", true) : mtp_tree_beam_on());
         if (do_beam) {
             cudaMemcpyAsync(I.Rsel0, I.Rsel, static_cast<size_t>(HD) * sizeof(float), cudaMemcpyDeviceToDevice, st);
         }
@@ -1745,92 +1778,13 @@ bool Q4Mtp::record_tree_round_dev(const Q4Engine::SpecDev& sd, const gpu::BwTree
             }
         }
     }
-    I.s = old_s;
     return ok;
 }
 
-// ------------------------------------------------------------------------------------------------ speculative SAMPLING helpers
-namespace {
-struct Dist {
-    int n = 0;
-    int idx[64];
-    double pr[64];   // normalised after the cuts
-    double prob_of(int t) const { for (int i = 0; i < n; ++i) if (idx[i] == t) return pr[i]; return 0.0; }
-    int draw(std::mt19937_64& rng, int skip = -1) const {   // sample, optionally with token `skip` removed (the residual after a rejected draft)
-        double z = 0;
-        for (int i = 0; i < n; ++i) if (idx[i] != skip) z += pr[i];
-        if (z <= 0) return idx[0];
-        double r = std::uniform_real_distribution<double>(0, z)(rng);
-        int last = idx[0];
-        for (int i = 0; i < n; ++i) {
-            if (idx[i] == skip) continue;
-            last = idx[i];
-            r -= pr[i];
-            if (r <= 0) return idx[i];
-        }
-        return last;
-    }
-};
-
-void apply_pen(float* lg, int V, const SpecSampling& q, const std::vector<int>& seq, std::vector<int>& scratch) {
-    if (q.pen_last_n == 0 || (q.pen_repeat == 1.0f && q.pen_freq == 0.0f && q.pen_present == 0.0f)) return;
-    const int n = static_cast<int>(seq.size());
-    int lo = q.pen_last_n < 0 ? 0 : std::max(0, n - q.pen_last_n);
-    if (q.pen_from >= 0) lo = std::max(lo, std::min(q.pen_from, n));
-    scratch.clear();
-    for (int i = lo; i < n; ++i) if (seq[i] >= 0 && seq[i] < V) scratch.push_back(seq[i]);
-    std::sort(scratch.begin(), scratch.end());
-    for (size_t a = 0; a < scratch.size();) {
-        size_t b = a;
-        while (b < scratch.size() && scratch[b] == scratch[a]) ++b;
-        float& x = lg[scratch[a]];
-        if (q.pen_repeat != 1.0f) x = x > 0 ? x / q.pen_repeat : x * q.pen_repeat;
-        x -= q.pen_freq * static_cast<float>(b - a) + q.pen_present;
-        a = b;
-    }
-}
-
-// the candidate distribution the serve's pick() draws from (same tie rules, same cuts); greedy: a point mass on the first maximum.  lg_in is not modified (penalties work on a copy).
-void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vector<int>& seq, std::vector<float>& copy, std::vector<int>& scratch, Dist& d) {
-    const float* lg = lg_in;
-    if (q.has_penalty() && q.pen_last_n != 0) {
-        copy.assign(lg_in, lg_in + V);
-        apply_pen(copy.data(), V, q, seq, scratch);
-        lg = copy.data();
-    }
-    if (q.temperature <= 0.0f) {
-        int best = 0;
-        for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
-        d.n = 1; d.idx[0] = best; d.pr[0] = 1.0;
-        return;
-    }
-    const int K = std::min(std::max(1, q.top_k), 64);
-    float val[64];
-    int n = 0;
-    for (int i = 0; i < V; ++i) {
-        const float x = lg[i];
-        if (n == K && !(x > val[n - 1])) continue;
-        int p = n < K ? n++ : n - 1;
-        while (p > 0 && val[p - 1] < x) { val[p] = val[p - 1]; d.idx[p] = d.idx[p - 1]; --p; }
-        val[p] = x;
-        d.idx[p] = i;
-    }
-    double z = 0;
-    for (int i = 0; i < n; ++i) { d.pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / q.temperature); z += d.pr[i]; }
-    int cut = n;
-    if (q.min_p > 0.0f) {
-        int c2 = 1;
-        while (c2 < n && d.pr[c2] >= q.min_p) ++c2;
-        cut = std::min(cut, c2);
-    }
-    double acc = 0;
-    if (q.top_p < 1.0f) for (int i = 0; i < cut; ++i) { acc += d.pr[i] / z; if (acc >= q.top_p) { cut = i + 1; break; } }
-    double zc = 0;
-    for (int i = 0; i < cut; ++i) zc += d.pr[i];
-    for (int i = 0; i < cut; ++i) d.pr[i] /= zc;
-    d.n = cut;
-}
-}  // namespace
+// ------------------------------------------------------------------------------------------------ speculative SAMPLING helpers (shared via q4_tree_sample.hpp)
+using tree_sample_detail::Dist;
+using tree_sample_detail::apply_pen;
+using tree_sample_detail::make_dist;
 
 void spec_accept_sampled_host(const float* win_lg, int N, int V, const int* win, const SpecSampling& sp,
                               const std::vector<int>& seq, std::mt19937_64& rng,
@@ -1862,6 +1816,48 @@ void spec_accept_sampled_host(const float* win_lg, int N, int V, const int* win,
 
 
 // ------------------------------------------------------------------------------------------------ the decoder (CLI and serve)
+struct SpecDecoder::TreeState {
+    Q4Engine* eng_owner = nullptr;
+    gpu::BwTree16Dev tr;
+    gpu::BwGpuSuffixIndex suf;
+    int32_t* d_rb = nullptr;
+    int32_t* h_rb = nullptr;
+    bool suf_ready = false;
+    bool ready = false;
+
+    bool init(Q4Engine& eng, bool want_suf, cudaStream_t st) {
+        if (ready) {
+            if (want_suf && !suf_ready) suf_ready = suf.init(eng.opt.max_ctx, st);
+            return true;
+        }
+        eng_owner = &eng;
+        if (!tr.alloc() ||
+            cudaMalloc(reinterpret_cast<void**>(&d_rb), 64 * sizeof(int32_t)) != cudaSuccess ||
+            cudaMallocHost(reinterpret_cast<void**>(&h_rb), 64 * sizeof(int32_t)) != cudaSuccess) {
+            destroy();
+            return false;
+        }
+        suf_ready = want_suf && suf.init(eng.opt.max_ctx, st);
+        ready = true;
+        return true;
+    }
+
+    void destroy() {
+        if (eng_owner) {
+            eng_owner->invalidate_tree_graphs();
+            eng_owner = nullptr;
+        }
+        if (d_rb) { cudaFree(d_rb); d_rb = nullptr; }
+        if (h_rb) { cudaFreeHost(h_rb); h_rb = nullptr; }
+        suf.destroy();
+        tr.destroy();
+        suf_ready = false;
+        ready = false;
+    }
+
+    ~TreeState() { destroy(); }
+};
+
 SpecDecoder::SpecDecoder(Q4Engine& e, Q4Mtp& m, int K) : eng_(e), mtp_(m), K_(K) {
     if (eng_.halo_mode() != 0 && halo_q4_env_sub("STRATA_HALO_Q4_PLD", false)) {
         const size_t cap = static_cast<size_t>(std::max<int>(eng_.opt.max_ctx, 8192)) + 4096;
@@ -1944,56 +1940,63 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     if (!use_graph && !use_eager) { end = DecodeEnd::NeedPlain; return true; }
     const bool host_src = hd_ != nullptr;
     mtp_.set_need_conf(lk_.mtp_tau > 0.0f);
-    // R9700 Hybrid Tree16 MTP + Confidence Forks + 6-gram GPU SuffixIndex + Adaptive Budget Controller (100% lossless greedy!)
-    if (!host_src && !sampled && use_graph && r9700_mtp_tree_on(eng_.opt.device) && eng_.window_ok(8)) {
+    // Hybrid Tree16 MTP + Confidence Forks + 6-gram GPU SuffixIndex + Adaptive Budget Controller
+    // Unlocked on:
+    //   - R9700 HIP (STRATA_R9700_Q4=1, greedy)
+    //   - Opt-in CUDA sm_70+ (Volta V100 / Turing / Ampere RTX 3090 / Ada / Hopper / Blackwell) via --tree / STRATA_Q4_TREE,
+    //     supporting BOTH 100% bit-exact greedy AND mathematically lossless multi-child stochastic sampling (temp > 0 / penalties)!
+    const bool r9700_tree = r9700_mtp_tree_on(eng_.opt.device);
+    const int optin_tree_n = mtp_tree_effective_width(eng_.opt.device, tree_max_n_);
+    const bool cuda_optin_tree = optin_tree_n >= 2;
+    const int min_tree_check = cuda_optin_tree ? std::min(optin_tree_n, 8) : 8;
+    const bool use_tree_path = !host_src && use_graph && mtp_.tree_ready() &&
+                               ((r9700_tree && !sampled && eng_.window_ok(8)) ||
+                                (cuda_optin_tree && eng_.window_ok(min_tree_check)));
+    if (use_tree_path) {
         cudaStream_t st_s = eng_.stream();
-        gpu::BwTree16Dev tr;
-        gpu::BwGpuSuffixIndex suf;
-        int32_t* d_rb = nullptr;
-        int32_t* h_rb = nullptr;
-        struct TreeGuard {
-            gpu::BwTree16Dev& tr;
-            gpu::BwGpuSuffixIndex& suf;
-            int32_t*& d_rb;
-            int32_t*& h_rb;
-            ~TreeGuard() {
-                if (d_rb) cudaFree(d_rb);
-                if (h_rb) cudaFreeHost(h_rb);
-                suf.destroy();
-                tr.destroy();
-            }
-        } tg{tr, suf, d_rb, h_rb};
-
-        const int max_tree_n = eng_.window_ok(16) ? 16 : (eng_.window_ok(12) ? 12 : 8);
-        const bool suf_ok = r9700_suffix_on(eng_.opt.device) && suf.init(eng_.opt.max_ctx, st_s);
-        if (tr.alloc() &&
-            cudaMalloc(reinterpret_cast<void**>(&d_rb), 64 * sizeof(int32_t)) == cudaSuccess &&
-            cudaMallocHost(reinterpret_cast<void**>(&h_rb), 64 * sizeof(int32_t)) == cudaSuccess) {
+        const int cap_n = cuda_optin_tree ? optin_tree_n : 16;
+        int max_tree_n = std::min(cap_n, eng_.opt.logits_rows);
+        while (max_tree_n > 2 && !eng_.window_ok(max_tree_n)) --max_tree_n;
+        const bool want_suf = cuda_optin_tree ? mtp_tree_suffix_on() : r9700_suffix_on(eng_.opt.device);
+        if (!tree_st_) tree_st_.reset(new TreeState());
+        if (max_tree_n >= 2 && tree_st_->init(eng_, want_suf, st_s)) {
+            gpu::BwTree16Dev& tr = tree_st_->tr;
+            gpu::BwGpuSuffixIndex& suf = tree_st_->suf;
+            int32_t* d_rb = tree_st_->d_rb;
+            int32_t* h_rb = tree_st_->h_rb;
+            const bool suf_ok = want_suf && tree_st_->suf_ready;
             if (suf_ok) {
+                suf.reset(st_s);
                 suf.ingest_host(seq.data(), static_cast<int>(seq.size()), st_s);
                 suf.propose_dev_dyn(15, st_s);
             }
-            const bool adapt_on = r9700_adapt_n_on(eng_.opt.device);
+            const bool adapt_on = cuda_optin_tree ? (mtp_tree_adapt_on() && max_tree_n >= 8) : r9700_adapt_n_on(eng_.opt.device);
             R9700AdaptiveBudget adapt;
             adapt.reset(max_tree_n);
 
-            int cur_N = std::min(max_tree_n, std::max(K + 1, adapt_on ? 12 : max_tree_n));
+            int cur_N = std::min(max_tree_n, std::max(K + 1, adapt_on ? std::min(max_tree_n, 12) : max_tree_n));
             while (cur_N > 2 && !eng_.window_ok(cur_N)) --cur_N;
             int32_t anchor0 = seq.back();
             cudaMemcpyAsync(tr.d_next_anchor, &anchor0, sizeof(int32_t), cudaMemcpyHostToDevice, st_s);
             gpu::bw_tree16_build_mtp_hybrid_dev(
                 tr, cur_N, tr.d_next_anchor,
                 mtp_.d_drafts(), mtp_.d_draft_conf(), mtp_.d_drafts_alt(), K,
-                suf_ok ? suf.d_out_toks : nullptr, suf_ok ? suf.d_out_len : nullptr, suf_ok ? suf.d_out_ctx_len : nullptr, st_s);
+                suf_ok ? suf.d_out_toks : nullptr, suf_ok ? suf.d_out_len : nullptr, suf_ok ? suf.d_out_ctx_len : nullptr, st_s,
+                mtp_.d_fork0_cont());
             int32_t h_ids[16] = {}, h_par[16] = {};
             cudaMemcpyAsync(h_ids, tr.d_tokens, static_cast<size_t>(cur_N) * sizeof(int32_t), cudaMemcpyDeviceToHost, st_s);
             cudaMemcpyAsync(h_par, tr.d_parent, static_cast<size_t>(cur_N) * sizeof(int32_t), cudaMemcpyDeviceToHost, st_s);
-            if (cudaStreamSynchronize(st_s) != cudaSuccess) { err = "R9700 MTP tree init sync failed"; return false; }
+            if (cudaStreamSynchronize(st_s) != cudaSuccess) { err = "MTP tree init sync failed"; return false; }
 
+            std::vector<float> win_lg_tree, copy_tree;
+            std::vector<int> scratch_tree, hist_tree;
+            if (sampled) win_lg_tree.resize(static_cast<size_t>(max_tree_n) * static_cast<size_t>(V));
+
+            const int mtp_margin = std::max(K - 1, 2);
             int built_N = cur_N;
             while (made < limit) {
                 if (cancelled && cancelled()) { end = DecodeEnd::Cancel; return true; }
-                const int room = std::min<int>(std::min<int>(max_tree_n, limit - made), eng_.opt.max_ctx - eng_.pos());
+                const int room = std::min<int>(std::min<int>(max_tree_n, limit - made), eng_.opt.max_ctx - eng_.pos() - mtp_margin);
                 if (room < 2 || !eng_.window_ok(std::min(cur_N, room))) { end = DecodeEnd::NeedPlain; return true; }
                 int run_N = std::min(cur_N, room);
                 while (run_N > 2 && !eng_.window_ok(run_N)) --run_N;
@@ -2001,10 +2004,11 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                     gpu::bw_tree16_build_mtp_hybrid_dev(
                         tr, run_N, tr.d_next_anchor,
                         mtp_.d_drafts(), mtp_.d_draft_conf(), mtp_.d_drafts_alt(), K,
-                        suf_ok ? suf.d_out_toks : nullptr, suf_ok ? suf.d_out_len : nullptr, suf_ok ? suf.d_out_ctx_len : nullptr, st_s);
+                        suf_ok ? suf.d_out_toks : nullptr, suf_ok ? suf.d_out_len : nullptr, suf_ok ? suf.d_out_ctx_len : nullptr, st_s,
+                        mtp_.d_fork0_cont());
                     cudaMemcpyAsync(h_ids, tr.d_tokens, static_cast<size_t>(run_N) * sizeof(int32_t), cudaMemcpyDeviceToHost, st_s);
                     cudaMemcpyAsync(h_par, tr.d_parent, static_cast<size_t>(run_N) * sizeof(int32_t), cudaMemcpyDeviceToHost, st_s);
-                    if (cudaStreamSynchronize(st_s) != cudaSuccess) { err = "R9700 MTP tree resize sync failed"; return false; }
+                    if (cudaStreamSynchronize(st_s) != cudaSuccess) { err = "MTP tree resize sync failed"; return false; }
                     built_N = run_N;
                 }
                 const auto t0 = clk::now();
@@ -2025,17 +2029,42 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                         mtp_.d_draft_conf(), K, d_rb);
                     return true;
                 };
-                if (!eng_.spec_launch_tree(tr, run_N, eng_.has_ple() ? h_ids : nullptr, eng_.has_ple() ? h_par : nullptr, post_commit, err, 2)) {
-                    return false;
+                int keep = 1;
+                int32_t h_slots_samp[16] = {};
+                int32_t h_acc_samp[16] = {};
+                const int32_t* acc = nullptr;
+                if (!sampled) {
+                    if (!eng_.spec_launch_tree(tr, run_N, eng_.has_ple() ? h_ids : nullptr, eng_.has_ple() ? h_par : nullptr, post_commit, err, 2, false)) {
+                        return false;
+                    }
+                    if (cudaMemcpyAsync(h_rb, d_rb, 64 * sizeof(int32_t), cudaMemcpyDeviceToHost, st_s) != cudaSuccess ||
+                        cudaStreamSynchronize(st_s) != cudaSuccess) {
+                        err = "MTP tree round D2H failed";
+                        return false;
+                    }
+                    keep = std::max(1, std::min(run_N, static_cast<int>(h_rb[0])));
+                    acc = h_rb + 2;
+                } else {
+                    if (!eng_.spec_launch_tree(tr, run_N, eng_.has_ple() ? h_ids : nullptr, eng_.has_ple() ? h_par : nullptr, nullptr, err, 3, true)) {
+                        return false;
+                    }
+                    if (!eng_.spec_logits(win_lg_tree.data(), run_N, err)) return false;
+                    spec_accept_tree_sampled_host(win_lg_tree.data(), run_N, V, h_ids, h_par, sp, seq, rng,
+                                                  copy_tree, scratch_tree, hist_tree, keep, h_slots_samp, h_acc_samp);
+                    keep = std::max(1, std::min(run_N, keep));
+                    if (!eng_.spec_commit_tree(tr, run_N, keep, h_slots_samp, h_acc_samp, post_commit, err, 3)) {
+                        return false;
+                    }
+                    if (cudaMemcpyAsync(h_rb, d_rb, 64 * sizeof(int32_t), cudaMemcpyDeviceToHost, st_s) != cudaSuccess ||
+                        cudaStreamSynchronize(st_s) != cudaSuccess) {
+                        err = "MTP sampled tree round D2H failed";
+                        return false;
+                    }
+                    acc = h_acc_samp;
                 }
-                if (cudaMemcpyAsync(h_rb, d_rb, 64 * sizeof(int32_t), cudaMemcpyDeviceToHost, st_s) != cudaSuccess ||
-                    cudaStreamSynchronize(st_s) != cudaSuccess) {
-                    err = "R9700 MTP tree round D2H failed";
-                    return false;
-                }
-                const int keep = std::max(1, std::min(run_N, static_cast<int>(h_rb[0])));
-                const int32_t* acc = h_rb + 2;
-                eng_.spec_tree_finish(keep, acc);
+                int32_t fed[16];
+                q4_tree_fed_tokens(seq.back(), acc, keep, fed);
+                eng_.spec_tree_finish(keep, fed);
                 mtp_pos_ = eng_.pos();
                 for (int i = 0; i < run_N; ++i) { h_ids[i] = h_rb[18 + i]; h_par[i] = h_rb[34 + i]; }
                 built_N = run_N;
@@ -2045,7 +2074,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                     adapt.observe(run_N, keep, round_ms);
                     float avg_conf = 0.5f;
                     std::memcpy(&avg_conf, &h_rb[52], 4);
-                    const int next_room = std::min<int>(std::min<int>(max_tree_n, limit - made - keep), eng_.opt.max_ctx - eng_.pos());
+                    const int next_room = std::min<int>(std::min<int>(max_tree_n, limit - made - keep), eng_.opt.max_ctx - eng_.pos() - mtp_margin);
                     cur_N = adapt.choose_n(eng_.pos(), std::max(2, next_room), h_rb[50], h_rb[51], false, avg_conf);
                 }
                 if (st) {
@@ -2056,6 +2085,10 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                     st->src_rounds[kSrcMtp]++;
                     st->src_drafted[kSrcMtp] += run_N - 1;
                     st->src_accepted[kSrcMtp] += keep - 1;
+                    const int lim_t = std::min<int>(std::min<int>(keep - 1, run_N - 2), 7);
+                    for (int j = 0; j <= lim_t; ++j) st->tried[j]++;
+                    const int lim_a = std::min<int>(keep - 1, 8);
+                    for (int j = 0; j < lim_a; ++j) st->accepted[j]++;
                 }
                 for (int i = 0; i < keep; ++i) seq.push_back(acc[i]);
                 bool stop = false;
@@ -2322,11 +2355,11 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
 }
 
 // ------------------------------------------------------------------------------------------------ CLI loops
-bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, std::vector<int>& out, SpecStats& st, std::string& err, bool graphs) {
+bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, std::vector<int>& out, SpecStats& st, std::string& err, bool graphs, int tree_max_n) {
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    // K up to 8 with the NVIDIA MTP tree (owner/gpu-rtxpro6000), STRATA_RDNA23 MTP (owner/gpu-rdna23), Halo, or STRATA_Q4_DYN_DRAFT_K; 3 otherwise, as before
-    const int max_k = (bw::mtp_tree_on(eng.opt.device) || gpu::rdna23_mtp_on(eng.opt.device) || eng.halo_mode() != 0 || r9700_draft_on(eng.opt.device) || specmoeoff::dyn_draft_k_on() || specmoeoff::specmoeoff_on()) ? 8 : 3;
+    // K up to 8 with the NVIDIA MTP tree (owner/gpu-rtxpro6000), opt-in CUDA tree (--tree / STRATA_Q4_TREE), STRATA_RDNA23 MTP (owner/gpu-rdna23), Halo, or STRATA_Q4_DYN_DRAFT_K; 3 otherwise, as before
+    const int max_k = (bw::mtp_tree_on(eng.opt.device) || mtp_tree_optin_on(eng.opt.device, tree_max_n) || gpu::rdna23_mtp_on(eng.opt.device) || eng.halo_mode() != 0 || r9700_draft_on(eng.opt.device) || specmoeoff::dyn_draft_k_on() || specmoeoff::specmoeoff_on()) ? 8 : 3;
     if (P < 1 || K < 1 || K > max_k) { err = "spec: P >= 1 and 1 <= K <= " + std::to_string(max_k); return false; }
     // Blackwell adaptive confidence-gated MTP boost: when user didn't force --spec 1, expand K -> 4
     // with cumulative confidence threshold tau=0.25 (stops early on hard tokens, hits 4-5 tok/rd on confident spans;
@@ -2355,6 +2388,7 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
     }
     if ((graphs && eng.window_ok(K_eff + 1)) || (rdna23_mtp && eng.eager_spec_ok(K_eff + 1))) {
         SpecDecoder dec(eng, mtp, K_eff);
+        dec.set_tree_width(tree_max_n);
         if (adaptive_boost) {
             LookupCfg lc;
             lc.mtp_tau = 0.25f;
@@ -2454,10 +2488,10 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
     return true;
 }
 
-bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err, bool force_host) {
+bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err, bool force_host, int tree_max_n) {
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    const int max_k = (bw::mtp_tree_on(eng.opt.device) || gpu::rdna23_mtp_on(eng.opt.device) || eng.halo_mode() != 0 || r9700_draft_on(eng.opt.device)) ? 8 : 3;
+    const int max_k = (bw::mtp_tree_on(eng.opt.device) || mtp_tree_optin_on(eng.opt.device, tree_max_n) || gpu::rdna23_mtp_on(eng.opt.device) || eng.halo_mode() != 0 || r9700_draft_on(eng.opt.device)) ? 8 : 3;
     if (P < 1 || K < 1 || K > max_k) { err = "spec: P >= 1 and 1 <= K <= " + std::to_string(max_k); return false; }
     if (!eng.window_ok(K + 1) && !(gpu::rdna23_mtp_on(eng.opt.device) && eng.eager_spec_ok(K + 1))) { err = "spec sampling needs the window graphs"; return false; }
     st = SpecStats();
@@ -2472,6 +2506,7 @@ bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, 
     const int maxt = eng.opt.max_tokens;
     SpecDecoder dec(eng, mtp, K);
     dec.force_host = force_host;
+    dec.set_tree_width(tree_max_n);
     int cur = -1;
     Dist dist;
     for (int done = 0; done < P;) {

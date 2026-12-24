@@ -928,6 +928,7 @@ bool gdn_verify_tree(const GdnShape& s, const GdnWeights& w, const GdnState& st,
     return fail(err, "gdn_verify_tree: unsupported on gfx906");
 #else
     if (!shape_ok(s, err)) return false;
+    if (!st.S) return fail(err, "gdn_verify_tree: FP32 GDN state required");
     if (N < 1 || N > kGdnVerifyMax) return fail(err, "gdn_verify_tree: N out of range");
     const int C = s.conv_dim(), qk_heads = 2 * s.hk;
     gates(s, w, a, b, vb.gate, vb.beta, N, stream);
@@ -951,6 +952,7 @@ bool gdn_commit_tree_dev(const GdnShape& s, const GdnWeights& w, const GdnState&
     return fail(err, "gdn_commit_tree_dev: unsupported on gfx906");
 #else
     if (!shape_ok(s, err)) return false;
+    if (!st.S) return fail(err, "gdn_commit_tree_dev: FP32 GDN state required");
     if (n < 1 || n > kGdnVerifyMax) return fail(err, "gdn_commit_tree_dev: n out of range");
     (void)w; (void)sc;
     const int C = s.conv_dim();

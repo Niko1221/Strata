@@ -15,6 +15,7 @@
 
 #include "q4_draft.hpp"
 #include "q4_engine.hpp"
+#include "q4_tree_sample.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
 #include <cstdint>
@@ -78,6 +79,7 @@ public:
     const int*   d_drafts_alt() const;
     const float* d_draft_conf() const;
     const int*   d_fork0_cont() const;
+    bool         tree_ready() const;
     void set_graphs(bool on);
     bool load_screen(const Q4File& target, std::string& err);   // draft over the 65536 token ids of the target file's Section 2 screen head (S4_K)
     bool set_tail(int T, std::string& err);   // --mtp-tail T (0..8, 0 = off): windows wider than T refresh only the last T kept rows in the drafter (one pass of T rows)
@@ -94,24 +96,15 @@ private:
     std::unique_ptr<Impl> p_;
 };
 
-// Greedy speculative decoding (K drafts per round, 1 <= K <= 3).  The result is the token sequence plain greedy decoding gives (up to the numerics of a batched
+// Greedy speculative decoding (K drafts per round, 1 <= K <= 3, or up to 8 with tree/wide modes).  The result is the token sequence plain greedy decoding gives (up to the numerics of a batched
 // verify window).  prompt: ids, P >= 1.  eng and mtp are initialised and empty (eng.reset(), mtp.reset() are called here).
 // graphs: the graph-based cycle (needs the mixers' window graphs for K + 1 tokens), else the eager one (forward_spec / spec_commit / Q4Mtp::step)
-bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, std::vector<int>& out, SpecStats& st, std::string& err, bool graphs = true);
+// tree_max_n: -1 = read STRATA_Q4_TREE env (default off), 0 = force linear, 2..16 = opt-in hybrid MTP + GPU SuffixIndex tree width.
+bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, std::vector<int>& out, SpecStats& st, std::string& err, bool graphs = true, int tree_max_n = -1);
 
 
-// Speculative SAMPLING (also greedy with penalties): the same cycle with the greedy drafts as point-mass proposals and the acceptance decided on the host from the window logits:
-// draft d of row j is kept with probability p_j(d), p_j = the filtered / penalised distribution of the serve's sampler; a rejection draws from p_j without d, a fully accepted window
-// draws a bonus token from the last row.  The output distribution equals plain sampling from p (lossless); temperature <= 0 and no penalties gives the greedy ids.
-struct SpecSampling {
-    float temperature = 0.0f, top_p = 1.0f, min_p = 0.0f;
-    int top_k = 64;
-    uint64_t seed = 0;
-    float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
-    int pen_last_n = 64, pen_from = -1;
-    bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
-};
-bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err, bool force_host = false);
+// Speculative SAMPLING (also greedy with penalties): SpecSampling is declared in q4_tree_sample.hpp.
+bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err, bool force_host = false, int tree_max_n = -1);
 
 // Host-side lossless rejection sampling of point-mass greedy drafts win[1..N-1] against N x V window logits win_lg.
 void spec_accept_sampled_host(const float* win_lg, int N, int V, const int* win, const SpecSampling& sp,
@@ -141,18 +134,24 @@ public:
     // host draft sources (q4_draft.hpp): off unless set (`--lookup`, `--num-draft`).  capacity: history tokens the suffix index holds (max context + slack)
     void set_lookup(const LookupCfg& cfg, size_t capacity);
     const LookupCfg& lookup() const { return lk_; }
+    // Opt-in hybrid MTP + confidence-fork + GPU SuffixIndex tree width (-1 = STRATA_Q4_TREE env, 0 = off, 2..16 = max tree width).
+    void set_tree_width(int max_n) { tree_max_n_ = max_n; }
+    int  tree_width() const { return tree_max_n_; }
     // runs every window size 2..lookup().max_t once (eager, capture, launch) on the empty engine so that no request pays for graph capture; leaves engine and drafter empty
     bool warm(std::string& err);
 private:
+    struct TreeState;
     Q4Engine& eng_;
     Q4Mtp& mtp_;
     int K_;
+    int tree_max_n_ = -1;
     int dr_[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     float dconf_[8] = {1, 1, 1, 1, 1, 1, 1, 1};   // the draft head's top-1 probability of each draft of the next window
     int mtp_pos_ = 0;
     LookupCfg lk_;
     std::unique_ptr<HostDrafter> hd_;
     std::unique_ptr<strata::spec::SuffixDrafter> halo_pld_;   // STRATA_HALO_Q4: 0-ms Zen 5 PLD suffix graft (N <= 16)
+    std::unique_ptr<TreeState> tree_st_;                      // persistent GPU tree/suffix buffers (invalidates engine tree graphs on destruction)
 };
 
 // the Q4_G64 draft-head GEMV (Q8_1 activations) against the float-activation kernel and a host reference; random weights, no file (--mtp-q4-selftest)

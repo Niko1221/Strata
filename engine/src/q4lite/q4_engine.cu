@@ -344,6 +344,7 @@ struct Q4Engine::Impl : MultiRowGraphs<cudaGraphExec_t> {
     float* d_taps = nullptr;
     float* d_taps_win = nullptr;
     bool tree_req = false;
+    bool tree_sample = false;
     bool cond_req = false;
     const gpu::BwTree16Dev* tree_cur = nullptr;
     const int* tree_h_ids = nullptr;
@@ -1774,7 +1775,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         else gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, st);
     };
     const bool use_vhead_bp = m_->vhead_bp.valid() && I.vhead_sc.arena != nullptr && n_logits > 0 && n_logits <= 64 && !I.seg && logits == nullptr &&
-                              (argmax_out != nullptr || (I.win_req && !I.win_sample) || I.tree_req);
+                              (argmax_out != nullptr || (I.win_req && !I.win_sample) || (I.tree_req && !I.tree_sample));
     auto f_final = [&](cudaStream_t st) {
         f_hc_read(m_->mixer, false, st);
         if (n_logits > 0 && I.seg) {   // the last row of each segment that wants logits
@@ -1932,12 +1933,15 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (!pok) return false;
     }
     if (I.tree_req) {
-        // ---- Blackwell Stage 9: m<=16 Tree16 single-graph verify+commit (+ optional Zero-Doorbell Conditional WHILE Graph)
+        // ---- Blackwell Stage 9 / Multi-gen CUDA (sm_70+): m<=16 Tree16 single-graph verify+commit (or verify-only for lossless sampling)
         I.tree_req = false;
         const bool is_cond = I.cond_req;
+        const bool is_sample = I.tree_sample;
         I.cond_req = false;
+        I.tree_sample = false;
         if (!I.mix->window_graph_ok(N)) { err = "tree window graphs are not available for N = " + std::to_string(N); return false; }
         if (N < 2 || N > 16 || n_logits != N || !I.tree_cur) { err = "tree window: invalid N or null tree"; return false; }
+        if (is_sample && N > opt.logits_rows) { err = "tree sample window: N exceeds logits_rows"; return false; }
         const gpu::BwTree16Dev& tr = *I.tree_cur;
         I.win_mode = true; g_win_gemv = true; g_win_dev = opt.device;
         I.active_tree_parent = tr.d_parent;
@@ -1973,6 +1977,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 }
             }
             f_final(st);
+            if (is_sample) {
+                if (opt.profile) sec("final_head");
+                return true;
+            }
             if (!use_vhead_bp) gpu::argmax_rows_q4(I.lg, N, c.V, I.d_argmax, 0, st);
             if (opt.profile) sec("final_head");
             gpu::bw_tree16_accept_dev(tr, I.d_argmax, N, st);
@@ -1985,7 +1993,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             return true;
         };
         const bool use_tree_graphs = I.graphs && !opt.profile;
-        const uint64_t tkey = (static_cast<uint64_t>(I.tree_tag) << 8) | static_cast<uint64_t>(N) | (use_vhead_bp ? 0x10000ull : 0ull);
+        const uint64_t tkey = (static_cast<uint64_t>(I.tree_tag) << 8) | static_cast<uint64_t>(N) |
+                              (use_vhead_bp ? 0x10000ull : 0ull) | (is_sample ? 0x20000ull : 0ull);
         bool ok = true;
         if (!is_cond) {
             I.h_p0 = pos_;
@@ -2898,13 +2907,15 @@ int Q4Engine::taps_width() const { return (p_ && m_) ? (p_->n_taps * m_->cfg.D) 
 bool Q4Engine::has_ple() const { return p_ && p_->ple != nullptr && p_->has_ple; }
 
 bool Q4Engine::spec_launch_tree(const gpu::BwTree16Dev& tree, int N, const int* h_ids, const int* h_parent,
-                                const std::function<bool(cudaStream_t, std::string&)>& post_commit, std::string& err, int graph_tag) {
+                                const std::function<bool(cudaStream_t, std::string&)>& post_commit, std::string& err, int graph_tag, bool sample) {
     Impl& I = *p_;
     if (!window_ok(N)) { err = "spec_launch_tree: no window graphs for N = " + std::to_string(N); return false; }
     if (I.spec_open) { err = "spec_launch_tree: eager window open"; return false; }
+    if (!m_->embed.p && !I.d_h_embed) { err = "spec_launch_tree: device-accessible embed_tokens required"; return false; }
     if (I.has_ple && I.ple && (!h_ids || !h_parent)) { err = "spec_launch_tree: host ids/parent required when PLE is active"; return false; }
     I.spec_pos0 = pos_;
     I.tree_req = true;
+    I.tree_sample = sample;
     I.cond_req = false;
     I.tree_cur = &tree;
     I.tree_h_ids = h_ids;
@@ -2916,8 +2927,77 @@ bool Q4Engine::spec_launch_tree(const gpu::BwTree16Dev& tree, int N, const int* 
     I.tree_h_ids = nullptr;
     I.tree_h_parent = nullptr;
     I.tree_post = nullptr;
+    I.tree_sample = false;
     I.win_n = N;
     return ok;
+}
+
+bool Q4Engine::spec_commit_tree(const gpu::BwTree16Dev& tree, int N, int keep, const int32_t* h_win_slots, const int32_t* h_accepted_toks,
+                                const std::function<bool(cudaStream_t, std::string&)>& post_commit, std::string& err, int graph_tag) {
+    Impl& I = *p_;
+    if (!m_ || !I.mix) { err = "spec_commit_tree: engine not initialized"; return false; }
+    if (N < 2 || N > 16 || keep < 1 || keep > N || !h_win_slots || !h_accepted_toks || !tree.arena) {
+        err = "spec_commit_tree: invalid arguments";
+        return false;
+    }
+    const Q4Cfg& c = m_->cfg;
+    const int HD = c.hcD();
+    const int D = c.D;
+    cudaStream_t s = I.s;
+    const int32_t next_anchor = h_accepted_toks[keep - 1];
+    if (!cu_ok(cudaMemcpyAsync(tree.d_keep, &keep, sizeof(int32_t), cudaMemcpyHostToDevice, s), "tree keep H2D", err) ||
+        !cu_ok(cudaMemcpyAsync(tree.d_win_slots, h_win_slots, static_cast<size_t>(keep) * sizeof(int32_t), cudaMemcpyHostToDevice, s), "tree slots H2D", err) ||
+        !cu_ok(cudaMemcpyAsync(tree.d_accepted_toks, h_accepted_toks, static_cast<size_t>(keep) * sizeof(int32_t), cudaMemcpyHostToDevice, s), "tree accepted H2D", err) ||
+        !cu_ok(cudaMemcpyAsync(tree.d_next_anchor, &next_anchor, sizeof(int32_t), cudaMemcpyHostToDevice, s), "tree next_anchor H2D", err)) {
+        return false;
+    }
+    auto body_commit = [&](cudaStream_t st) -> bool {
+        if (!I.mix->commit_window_tree(N, tree.d_win_slots, tree.d_keep, st, err)) return false;
+        if (I.ple && I.has_ple) gpu::ple_hist_commit_tree(I.ple_gvn, I.ple_hist, I.ple_tmp, tree.d_win_slots, tree.d_keep, HD, c.ple_conv_k, c.ngram, st);
+        if (I.d_taps && I.d_taps_win) gpu::bw_tree16_gather_taps_dev(I.d_taps, tree.d_win_slots, tree.d_keep, N, I.n_taps * D, I.d_taps_win, st);
+        if (post_commit && !post_commit(st, err)) return false;
+        return true;
+    };
+    const bool use_tree_graphs = I.graphs && !opt.profile;
+    const uint64_t ckey = (static_cast<uint64_t>(graph_tag) << 8) | static_cast<uint64_t>(N);
+    int& cstate = I.gtree_commit_state[ckey];
+    if (cstate == 0 || !use_tree_graphs) {
+        const bool ok = body_commit(s);
+        if (ok && use_tree_graphs) cstate = 1;
+        return ok;
+    }
+    if (cstate == 1) {
+        if (!cu_ok(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "tree commit graph begin", err)) return false;
+        const bool bok = body_commit(s);
+        cudaGraph_t g = nullptr;
+        cudaError_t e = cudaStreamEndCapture(s, &g);
+        if (!bok || e != cudaSuccess) {
+            if (g) cudaGraphDestroy(g);
+            if (e != cudaSuccess) err = std::string("tree commit graph end: ") + cudaGetErrorString(e);
+            return false;
+        }
+        cudaGraphExec_t ge = nullptr;
+        e = cudaGraphInstantiate(&ge, g, 0);
+        cudaGraphDestroy(g);
+        if (e != cudaSuccess) { err = std::string("tree commit graph instantiate: ") + cudaGetErrorString(e); return false; }
+        I.gtree_commit[ckey] = ge;
+        cstate = 2;
+    }
+    return cu_ok(cudaGraphLaunch(I.gtree_commit[ckey], s), "tree commit graph launch", err);
+}
+
+void Q4Engine::invalidate_tree_graphs() {
+    if (!p_) return;
+    Impl& I = *p_;
+    if (I.s) cudaStreamSynchronize(I.s);
+    for (auto& kv : I.gtree) if (kv.second) cudaGraphExecDestroy(kv.second);
+    I.gtree.clear();
+    I.gtree_state.clear();
+    for (auto& kv : I.gtree_commit) if (kv.second) cudaGraphExecDestroy(kv.second);
+    I.gtree_commit.clear();
+    I.gtree_commit_state.clear();
+    for (auto& kv : I.gcond) if (kv.second) cudaGraphExecDestroy(kv.second);
+    I.gcond.clear();
 }
 
 void Q4Engine::spec_tree_finish(int keep, const int* accepted_toks) {

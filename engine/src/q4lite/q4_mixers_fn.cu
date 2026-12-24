@@ -351,10 +351,12 @@ public:
                 cudaMemset(pj_k_, 0, (size_t) max_ver_n_ * c.kv_dim() * 4);
                 cudaMemset(pj_v_, 0, (size_t) max_ver_n_ * c.kv_dim() * 4);
                 cudaMemset(pj_ix_, 0, (size_t) max_ver_n_ * as_.ix_width() * 4);
-                // REVIEW-NV M6a: n = 2..4 as in 0.1.75.1 (the MTP K=2 / 3 windows); 8, 12, 16 (and 32 / 64) only when STRATA_NV_Q4 is on for this card
-                // or when DFlash2 was explicitly selected (`opt.warm_df2_windows`).  A failure above 4 turns off only the windows above 4.
+                // REVIEW-NV M6a: n = 2..4 as in 0.1.75.1 (the MTP K=2 / 3 windows); 6, 8, 12, 16 (and 32 / 64) only when STRATA_NV_Q4 is on for this card,
+                // DFlash2 was selected (`opt.warm_df2_windows`), or opt-in tree speculative decoding was selected (`opt.warm_tree_windows`).
+                // A failure above 4 turns off only the windows above 4.
                 std::vector<int> warm_ns = {2, 3, 4};
-                if (bw::enabled(device_) || r9700::enabled(device_) || opt.warm_df2_windows) {
+                if (bw::enabled(device_) || r9700::enabled(device_) || opt.warm_df2_windows || opt.warm_tree_windows) {
+                    if (opt.warm_tree_windows) warm_ns.push_back(6);
                     for (int n : {8, 12, 16}) warm_ns.push_back(n);
                     if (bw::enabled(device_)) {
                         if (max_ver_n_ >= 32) warm_ns.push_back(32);

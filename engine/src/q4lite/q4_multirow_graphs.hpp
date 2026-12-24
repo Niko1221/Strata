@@ -20,6 +20,8 @@ struct MultiRowGraphs {
     uint64_t graph_epoch = 0;
     std::map<uint64_t, Exec> gtree;
     std::map<uint64_t, int> gtree_state;
+    std::map<uint64_t, Exec> gtree_commit;
+    std::map<uint64_t, int> gtree_commit_state;
     std::map<uint64_t, Exec> gcond;
 
     template<class Destroy>
@@ -44,6 +46,9 @@ struct MultiRowGraphs {
         for (auto& kv : gtree) drop(kv.second);
         gtree.clear();
         gtree_state.clear();
+        for (auto& kv : gtree_commit) drop(kv.second);
+        gtree_commit.clear();
+        gtree_commit_state.clear();
         for (auto& kv : gcond) drop(kv.second);
         gcond.clear();
     }

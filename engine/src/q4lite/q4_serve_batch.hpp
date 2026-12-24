@@ -55,7 +55,10 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     std::string line, err;
     std::vector<int> cnt;
     std::unique_ptr<SpecDecoder> spec;
-    if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
+    if (cfg.mtp) {
+        spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
+        spec->set_tree_width(cfg.tree_max_n);
+    }
     auto is_eos = [&](int t) { return std::find(cfg.eos.begin(), cfg.eos.end(), t) != cfg.eos.end(); };
     auto any_decode = [&]() { for (const Sl& s : sl) if (s.st == St::Decode) return true; return false; };
     auto any_busy = [&]() { for (const Sl& s : sl) if (s.st != St::Idle) return true; return false; };

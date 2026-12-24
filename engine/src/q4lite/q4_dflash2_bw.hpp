@@ -260,16 +260,19 @@ public:
                        std::vector<int>& out, Stats& stats, std::string& err,
                        const std::function<bool(int)>& on_token = nullptr,
                        const std::function<bool()>& should_stop = nullptr,
-                       bool* out_need_plain = nullptr);
+                       bool* out_need_plain = nullptr,
+                       int cli_tree_n = -1);
 
     // Lossless speculative sampling (temperature > 0 or repetition/presence/frequency penalties) over DFlash2 drafts.
     bool decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<int>& seq, int& made, int limit,
                         const SpecSampling& sp, std::mt19937_64& rng, int tree_n, float draft_conf,
                         const std::function<bool(int)>& on_token,
                         const std::function<bool()>& should_stop,
-                        Stats& stats, bool& out_need_plain, std::string& err);
+                        Stats& stats, bool& out_need_plain, std::string& err,
+                        int cli_tree_n = -1);
 
 private:
+    Q4Engine* eng_owner_ = nullptr;
     gpu::BwTree16Dev tree_;
     gpu::BwGpuSuffixIndex suffix_;
     int32_t* d_rb_ = nullptr;   // [64] packed device readback: {keep, next_anchor, accepted[16], next_toks[16], next_par[16]}

@@ -23,6 +23,7 @@
 #include "q4_dflash2_bw.hpp"
 #include "q4_engine.hpp"
 #include "q4_mtp.hpp"
+#include "q4_tree_optin.hpp"
 #include "q4_vision.hpp"
 
 #include <algorithm>
@@ -58,6 +59,7 @@ struct ServeCfg {
     Q4Dflash2* dflash2 = nullptr;                     // NVIDIA DFlash2 drafter (--draft dflash2 --draft-model / --dflash2): `spec=dflash2` in INFO
     Q4Dflash2Runner* df2_runner = nullptr;            // pre-initialized runner (optional; created on demand if null)
     int df2_tree_n = 16;                              // DFlash2 verify window width (6..16)
+    int tree_max_n = -1;                              // Opt-in MTP/DFlash2 hybrid tree width (-1 = STRATA_Q4_TREE env, 0 = off, 2..16 = max N)
     float draft_conf = 0.35f;                         // --draft-conf threshold (default 0.35 on sm_120)
     int spec_k = 2;                                   // drafts per round
     int n_embd = 2048;                                // the model width (the picture rows must match it)
@@ -346,7 +348,10 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     const int V = cfg.vocab, max_ctx = cfg.max_ctx;
     std::string err;
     std::unique_ptr<SpecDecoder> spec;
-    if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
+    if (cfg.mtp) {
+        spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
+        spec->set_tree_width(cfg.tree_max_n);
+    }
     std::unique_ptr<Q4Dflash2Runner> df2_run_own;
     Q4Dflash2* df2_dev = cfg.dflash2;
     Q4Dflash2Runner* df2_run = cfg.df2_runner;
@@ -534,7 +539,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                         return true;
                     };
                     if (!df2_run->decode_greedy(E, *df2_dev, next, limit, cfg.eos, cfg.df2_tree_n, cfg.draft_conf,
-                                                df2_out, df2_st, err, on_tok, on_stop, &need_plain)) {
+                                                df2_out, df2_st, err, on_tok, on_stop, &need_plain, cfg.tree_max_n)) {
                         proto("ERR dflash2: %s", err.c_str());
                         return 1;
                     }
@@ -550,9 +555,10 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                         if (in.stop.load()) { finish = "cancel"; return false; }
                         return true;
                     };
-                    const int s_n = std::max(2, std::min(8, cfg.df2_tree_n));
+                    const int s_cap = mtp_tree_optin_on(E.opt.device, cfg.tree_max_n) ? 16 : 8;
+                    const int s_n = std::max(2, std::min(s_cap, cfg.df2_tree_n));
                     if (!df2_run->decode_sampled(E, *df2_dev, tok, made, limit, sp, rng, s_n, cfg.draft_conf,
-                                                 on_tok_sampled, on_stop, df2_st, need_plain, err)) {
+                                                 on_tok_sampled, on_stop, df2_st, need_plain, err, cfg.tree_max_n)) {
                         proto("ERR dflash2: %s", err.c_str());
                         return 1;
                     }

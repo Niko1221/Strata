@@ -42,6 +42,7 @@
 #include "q4_halo.hpp"
 #include "q4_r9700_draft.hpp"
 #include "q4_r9700_pf.hpp"
+#include "q4_tree_optin.hpp"
 
 #ifdef _WIN32
 #include <io.h>
@@ -75,6 +76,8 @@ struct Opts {
     std::string draft_kind, dflash2, draft_vocab, draft_tap, draft_fallback, lookup_sizes;
     float draft_conf = -1.0f;           // --draft-conf F (default 0.35 on sm_120 under STRATA_BW_Q4=1, else 0.0)
     int df2_tree_n = -1;                // --tree 0|1 or window width (-1 = auto 16 when bw::tree16_on else 8)
+    int tree_cli_n = -1;                // --tree N for opt-in MTP/DFlash2 tree mode (-1 = unset, 0 = off, 2..16 = max N)
+    bool tree_set = false;
     int suffix_draft = 4;               // --suffix-draft N
     int draft_cap = 16;                 // --draft-cap N
     bool draft_cap_set = false, spec_set = false;
@@ -207,7 +210,12 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--draft-tap") o.draft_tap = next();
         else if (a == "--draft-conf") o.draft_conf = static_cast<float>(std::atof(next()));
         else if (a == "--draft-cap" || a == "--mtp-max-t") { o.draft_cap = std::atoi(next()); o.draft_cap_set = true; }
-        else if (a == "--tree") { const int v = std::atoi(next()); o.df2_tree_n = (v <= 0) ? 8 : (v == 1 ? 16 : std::min(16, std::max(2, v))); }
+        else if (a == "--tree") {
+            const int v = std::atoi(next());
+            o.tree_set = true;
+            o.tree_cli_n = (v <= 0) ? 0 : (v == 1 ? 16 : std::min(16, std::max(2, v)));
+            o.df2_tree_n = (v <= 0) ? 8 : o.tree_cli_n;
+        }
         else if (a == "--suffix-draft") o.suffix_draft = std::atoi(next());
         else if (a == "--lookup-sizes") o.lookup_sizes = next();
         else if (a == "--spec") { o.spec = std::atoi(next()); o.spec_set = true; }
@@ -555,6 +563,14 @@ int main(int argc, char** argv) {
             std::printf("vision: %s (%d blocks, out %d), %lld MiB of the card kept free for it\n", o.vision.c_str(), vision.cfg().depth, vision.cfg().out_dim, need_mib);
         }
     }
+    const int eff_mtp_tree_n = mtp_tree_effective_width(o.device, o.tree_set ? o.tree_cli_n : -1);
+    if (!o.mtp.empty() && eff_mtp_tree_n >= 2 && !o.vram_reserve_set) {
+        o.vram_reserve_mb += 16;   // BwGpuSuffixIndex + MTP tree scratch (~5.5 MiB) + graph headroom
+    }
+    if (!o.mtp.empty() && eff_mtp_tree_n >= 2) {
+        std::fprintf(stderr, "strata-q4-lite: opt-in MTP hybrid tree enabled (max_n=%d, suffix=%d, adapt=%d, beam=%d)\n",
+                     eff_mtp_tree_n, mtp_tree_suffix_on() ? 1 : 0, mtp_tree_adapt_on() ? 1 : 0, mtp_tree_beam_on() ? 1 : 0);
+    }
     if (o.info) {
         std::string derr;
         const bool dok = f.validate_directory(derr);
@@ -618,6 +634,7 @@ int main(int argc, char** argv) {
     eo.device = o.device;
     eo.capture = o.capture;
     eo.warm_df2_windows = want_df2;
+    eo.warm_tree_windows = (!o.mtp.empty() && eff_mtp_tree_n >= 2);
     if (o.serve || (o.jobs.empty() && !o.capture)) eo.logits_rows = 16;   // the serve loop and the generation modes ask for 1 row (a window: <= 16); the teacher-forced jobs keep max_tokens rows (a 256-row logits buffer is 254 MiB of VRAM)
     else if (!o.jobs.empty() && !o.capture && bw::enabled(o.device)) eo.logits_rows = std::min(o.max_tokens, 256);   // teacher-forced jobs use <= 160 rows; cap logits buffer so 2048/4096 chunks don't waste 2-4 GiB VRAM
     // --parallel N: batch slots (one per concurrent sequence); the Loop runs with one slot.  The logits buffer holds one row per slot for a batched decode step.
@@ -924,11 +941,13 @@ int main(int argc, char** argv) {
             sc.lookup.cons_single = o.lookup_cons;
             sc.lookup.mtp_tau = eff_tau;
             if (eff_tau > 0.0f) sc.lookup.max_t = std::max(sc.lookup.max_t, sc.spec_k + 1);
+            sc.tree_max_n = o.tree_set ? o.tree_cli_n : -1;
         }
         if (use_df2) {
             sc.dflash2 = &df2;
             sc.df2_runner = &df2_runner;
             sc.df2_tree_n = eff_df2_tree_n;
+            sc.tree_max_n = o.tree_set ? o.tree_cli_n : -1;
             sc.draft_conf = eff_draft_conf;
         }
         sc.slots = eng.slots();
@@ -1020,7 +1039,8 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "dflash2 prefill: %s\n", err.c_str()); return 1;
                 }
                 const std::vector<int> no_stops;
-                if (!df2_runner.decode_greedy(eng, df2, first_tok, o.gen, no_stops, eff_df2_tree_n, eff_draft_conf, sout, dst, err)) {
+                if (!df2_runner.decode_greedy(eng, df2, first_tok, o.gen, no_stops, eff_df2_tree_n, eff_draft_conf, sout, dst, err,
+                                              nullptr, nullptr, nullptr, o.tree_set ? o.tree_cli_n : -1)) {
                     std::fprintf(stderr, "dflash2 decode: %s\n", err.c_str()); return 1;
                 }
                 size_t first_diff = 0;
@@ -1056,11 +1076,12 @@ int main(int argc, char** argv) {
             if (eo.profile) eng.profile_report(true);
             auto t2 = std::chrono::steady_clock::now();
             const bool sampled = o.temp > 0.0f || o.spec_host;
+            const int cli_tree_arg = o.tree_set ? o.tree_cli_n : -1;
             if (sampled) {
                 SpecSampling sp;
                 sp.temperature = o.temp; sp.top_p = o.top_p; sp.top_k = o.top_k; sp.seed = o.seed;
-                if (!spec_generate_sampled(eng, mtp, ids.data(), static_cast<int>(ids.size()), o.gen, o.spec, sp, sout, st, err, o.spec_host)) { std::fprintf(stderr, "spec: %s\n", err.c_str()); return 1; }
-            } else if (!spec_generate_greedy(eng, mtp, ids.data(), static_cast<int>(ids.size()), o.gen, o.spec, sout, st, err, !o.spec_eager)) { std::fprintf(stderr, "spec: %s\n", err.c_str()); return 1; }
+                if (!spec_generate_sampled(eng, mtp, ids.data(), static_cast<int>(ids.size()), o.gen, o.spec, sp, sout, st, err, o.spec_host, cli_tree_arg)) { std::fprintf(stderr, "spec: %s\n", err.c_str()); return 1; }
+            } else if (!spec_generate_greedy(eng, mtp, ids.data(), static_cast<int>(ids.size()), o.gen, o.spec, sout, st, err, !o.spec_eager, cli_tree_arg)) { std::fprintf(stderr, "spec: %s\n", err.c_str()); return 1; }
             const double sp = std::chrono::duration<double>(std::chrono::steady_clock::now() - t2).count() - st.total_ms / 1000.0;
             size_t first_diff = 0;
             while (first_diff < out.size() && first_diff < sout.size() && out[first_diff] == sout[first_diff]) ++first_diff;

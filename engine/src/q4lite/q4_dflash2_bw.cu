@@ -6,6 +6,7 @@
 #include "q4_bw.hpp"
 #include "q4_r9700_draft.hpp"
 #include "q4_spec_sample_gpu.cuh"
+#include "q4_tree_optin.hpp"
 #include "ling32_kernels.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
 #include "strata/core/q4_arch_switch.hpp"
@@ -1780,7 +1781,8 @@ std::string Q4Dflash2::report() const {
 
 bool Q4Dflash2Runner::init(Q4Engine& eng, Q4Dflash2& df2, std::string& err) {
     destroy();
-    if (!eng.enable_taps(df2.capture_layers(), err)) return false;
+    eng_owner_ = &eng;
+    if (!eng.enable_taps(df2.capture_layers(), err)) { eng_owner_ = nullptr; return false; }
     if (!tree_.alloc()) { err = "q4_dflash2_runner: tree_.alloc failed"; destroy(); return false; }
     if (!suffix_.init(std::max(eng.opt.max_ctx, 32768), eng.stream())) { err = "q4_dflash2_runner: suffix_.init failed"; destroy(); return false; }
     if (cudaMalloc(&d_rb_, 64 * sizeof(int32_t)) != cudaSuccess ||
@@ -1794,6 +1796,10 @@ bool Q4Dflash2Runner::init(Q4Engine& eng, Q4Dflash2& df2, std::string& err) {
 }
 
 void Q4Dflash2Runner::destroy() {
+    if (eng_owner_) {
+        eng_owner_->invalidate_tree_graphs();
+        eng_owner_ = nullptr;
+    }
     tree_.destroy();
     suffix_.destroy();
     if (d_rb_) { cudaFree(d_rb_); d_rb_ = nullptr; }
@@ -1834,7 +1840,8 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
                                     std::vector<int>& out, Stats& stats, std::string& err,
                                     const std::function<bool(int)>& on_token,
                                     const std::function<bool()>& should_stop,
-                                    bool* out_need_plain) {
+                                    bool* out_need_plain,
+                                    int cli_tree_n) {
     if (out_need_plain) *out_need_plain = false;
     if (!ready_) { err = "q4_dflash2_runner: not initialized"; return false; }
     stats = Stats{};
@@ -1844,7 +1851,9 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
     const int N_max = std::max(2, std::min(16, tree_n));
     const bool streaming = static_cast<bool>(on_token) || static_cast<bool>(should_stop);
     const bool use_cond = !streaming && !eng.has_ple() && bw::cond_loop_on(eng.opt.device);
-    const bool adaptive = !use_cond && (N_max > 8) && (bw::adapt_tree_on(eng.opt.device) || r9700_adapt_n_on(eng.opt.device));
+    const bool adaptive = !use_cond && (N_max > 8) &&
+                          (bw::adapt_tree_on(eng.opt.device) || r9700_adapt_n_on(eng.opt.device) ||
+                           (mtp_tree_optin_on(eng.opt.device, cli_tree_n) && mtp_tree_adapt_on()));
     cudaStream_t st = eng.stream();
     auto is_stop = [&](int tok) -> bool {
         for (int s : stops) if (tok == s) return true;
@@ -2054,20 +2063,119 @@ bool Q4Dflash2Runner::decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<
                                      const SpecSampling& sp, std::mt19937_64& rng, int tree_n, float draft_conf,
                                      const std::function<bool(int)>& on_token,
                                      const std::function<bool()>& should_stop,
-                                     Stats& stats, bool& out_need_plain, std::string& err) {
+                                     Stats& stats, bool& out_need_plain, std::string& err,
+                                     int cli_tree_n) {
     out_need_plain = false;
     stats = Stats{};
     if (!ready_) { err = "q4_dflash2_runner: not initialized"; return false; }
     if (made >= limit || seq.empty()) return true;
 
     const int V = eng.vocab();
-    const int N_max = std::max(2, std::min({8, tree_n, eng.opt.logits_rows}));
+    const bool use_tree_sample = mtp_tree_optin_on(eng.opt.device, cli_tree_n) && eng.window_ok(std::min({16, tree_n, eng.opt.logits_rows}));
+    const int N_max = std::max(2, std::min({use_tree_sample ? 16 : 8, tree_n, eng.opt.logits_rows}));
     if (!eng.window_ok(N_max)) { out_need_plain = true; return true; }
 
     const auto t0 = std::chrono::steady_clock::now();
     cudaStream_t st = eng.stream();
     const int32_t ft32 = seq.back();
     suffix_.ingest_host_dyn(&ft32, 1, st);
+
+    if (use_tree_sample) {
+        // Lossless multi-child DFlash2 + Runner-Up Forks + GPU SuffixIndex tree sampling (N <= 16).
+        const bool adaptive = (N_max > 8) && mtp_tree_adapt_on();
+        suffix_.propose_dev_dyn(gpu::BwGpuSuffixIndex::kMaxDraft, st);
+        std::vector<float> win_lg(static_cast<size_t>(N_max) * static_cast<size_t>(V));
+        std::vector<float> copy;
+        std::vector<int> scratch, hist;
+        int32_t h_ids[16] = {}, h_par[16] = {};
+        int32_t h_slots[16] = {}, h_acc[16] = {};
+        int cur_N = N_max;
+        bool tree_ready = false;
+
+        while (made < limit) {
+            if (should_stop && should_stop()) break;
+            if (eng.pos() + 2 > eng.opt.max_ctx || limit - made < 2) {
+                out_need_plain = true;
+                break;
+            }
+            const int room = std::min({N_max, limit - made, eng.opt.max_ctx - eng.pos()});
+            if (!tree_ready || cur_N > room) {
+                const int build_max = std::min(N_max, room);
+                if (!df2.draft_initial(seq.back(), eng.pos(), st, err)) return false;
+                gpu::bw_tree16_build_df2_dev(
+                    tree_, build_max, df2.d_anchor1_tok(),
+                    df2.d_b1_tok(), df2.d_b1_prob(), df2.d_b1_alt(), df2.d_b1_alt_prob(), df2.d_b1_alt2_0(),
+                    df2.chain_enabled() ? df2.d_b2_tok() : nullptr,
+                    df2.chain_enabled() ? df2.d_chain_active() : nullptr,
+                    suffix_.d_out_toks, suffix_.d_out_len, st, adaptive, draft_conf, suffix_.d_out_ctx_len);
+                int32_t h_cur_n = build_max;
+                cudaMemcpyAsync(h_ids, tree_.d_tokens, static_cast<size_t>(build_max) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+                cudaMemcpyAsync(h_par, tree_.d_parent, static_cast<size_t>(build_max) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+                if (tree_.d_next_n) cudaMemcpyAsync(&h_cur_n, tree_.d_next_n, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+                if (cudaStreamSynchronize(st) != cudaSuccess) { err = "q4_dflash2_runner: sampled tree init D2H failed"; return false; }
+                cur_N = std::max(2, std::min(build_max, static_cast<int>(h_cur_n)));
+                while (cur_N > 2 && !eng.window_ok(cur_N)) --cur_N;
+                tree_ready = true;
+            }
+            if (!eng.spec_launch_tree(tree_, cur_N, eng.has_ple() ? h_ids : nullptr, eng.has_ple() ? h_par : nullptr, nullptr, err, 1, true)) {
+                return false;
+            }
+            if (!eng.spec_logits(win_lg.data(), cur_N, err)) return false;
+            int keep = 1;
+            spec_accept_tree_sampled_host(win_lg.data(), cur_N, V, h_ids, h_par, sp, seq, rng,
+                                          copy, scratch, hist, keep, h_slots, h_acc);
+            keep = std::max(1, std::min(cur_N, keep));
+            const int next_build_max = std::min(N_max, std::max(2, std::min(limit - made - keep, eng.opt.max_ctx - eng.pos() - keep)));
+            auto post_commit = [&](cudaStream_t cs, std::string& perr) -> bool {
+                suffix_.ingest_dev_keep(tree_.d_accepted_toks, tree_.d_keep, cur_N, cs);
+                suffix_.propose_dev_dyn(gpu::BwGpuSuffixIndex::kMaxDraft, cs);
+                if (!df2.record_round_dev(eng.taps_win_dev(), tree_.d_keep, eng.spec_dev().p0, tree_.d_next_anchor, cur_N, cs, perr)) {
+                    return false;
+                }
+                gpu::bw_tree16_build_df2_dev(
+                    tree_, N_max, tree_.d_next_anchor,
+                    df2.d_b1_tok(), df2.d_b1_prob(), df2.d_b1_alt(), df2.d_b1_alt_prob(), df2.d_b1_alt2_0(),
+                    df2.chain_enabled() ? df2.d_b2_tok() : nullptr,
+                    df2.chain_enabled() ? df2.d_chain_active() : nullptr,
+                    suffix_.d_out_toks, suffix_.d_out_len, cs, adaptive, draft_conf, suffix_.d_out_ctx_len);
+                k_q4_df2_pack_rb<<<1, 64, 0, cs>>>(tree_.d_keep, tree_.d_next_anchor, tree_.d_accepted_toks,
+                                                   tree_.d_tokens, tree_.d_parent, tree_.d_next_n,
+                                                   suffix_.d_out_len, suffix_.d_out_ctx_len, d_rb_);
+                return true;
+            };
+            if (!eng.spec_commit_tree(tree_, cur_N, keep, h_slots, h_acc, post_commit, err, 1)) return false;
+            if (cudaMemcpyAsync(h_rb_, d_rb_, 53 * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                cudaStreamSynchronize(st) != cudaSuccess) {
+                err = "q4_dflash2_runner: sampled tree round D2H failed";
+                return false;
+            }
+            int32_t fed[16];
+            q4_tree_fed_tokens(seq.back(), h_acc, keep, fed);
+            eng.spec_tree_finish(keep, fed);
+
+            ++stats.rounds;
+            stats.tokens += keep;
+            if (keep > stats.max_accept) stats.max_accept = keep;
+            bool stopped = false;
+            for (int j = 0; j < keep; ++j) {
+                seq.push_back(h_acc[j]);
+                ++made;
+                if (on_token && !on_token(h_acc[j])) { stopped = true; break; }
+                if (made >= limit) { stopped = true; break; }
+            }
+            if (stopped) break;
+            cur_N = std::max(2, std::min(N_max, static_cast<int>(h_rb_[50])));
+            if (cur_N <= next_build_max) {
+                std::memcpy(h_ids, h_rb_ + 18, static_cast<size_t>(cur_N) * sizeof(int32_t));
+                std::memcpy(h_par, h_rb_ + 34, static_cast<size_t>(cur_N) * sizeof(int32_t));
+                tree_ready = true;
+            } else {
+                tree_ready = false;
+            }
+        }
+        stats.ms_decode = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return true;
+    }
 
     static const bool gpu_sample_on = strata::core::q4_arch_flag("STRATA_Q4_SPEC_GPU");
     const bool use_gpu_sample = gpu_sample_on && N_max <= gpu::SpecGpuSamplerWs::kMaxN;
