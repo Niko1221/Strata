@@ -18803,7 +18803,7 @@ int main(int argc, char** argv) {
                 std::string e;
                 uint64_t serial = 0;
                 const auto t0 = Clock::now();
-                strata::core::SessionWriteOptions wopts = spill_options;
+                strata::core::SessionWriteOptions wopts = spill_options;   // (a copy: the disk minimum travels in it beside the callbacks below)
                 const char* prev_where = foreground ? strata::core::progress().where.load(std::memory_order_relaxed) : nullptr;
                 wopts.progress = [&](uint64_t done, uint64_t) {
                     spill_flush_bytes.store(0, std::memory_order_release);
