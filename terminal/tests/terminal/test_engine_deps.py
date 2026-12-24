@@ -85,6 +85,59 @@ class Rule(unittest.TestCase):
         (self.pkg / "strata.exe").write_bytes(make_pe(["VCRUNTIME140.dll", "MSVCP140.dll"]))
         self.assertEqual({n for _, n in binary_deps.uncovered(self.pkg)}, {"VCRUNTIME140.dll", "MSVCP140.dll"})
 
+    def test_amdhip64_is_not_assumed_to_be_a_windows_driver_dll(self):
+        # #10846 / #10899: Windows AMD PCs without ROCm 7 fail with 0xC0000135 when amdhip64_7.dll is omitted.
+        (self.pkg / "strata-glimmer.exe").write_bytes(make_pe(["amdhip64_7.dll", "KERNEL32.dll"]))
+        self.assertEqual(binary_deps.uncovered(self.pkg), [("strata-glimmer.exe", "amdhip64_7.dll")])
+        (self.pkg / "amdhip64_7.dll").write_bytes(make_pe(["rocm_kpack.dll", "KERNEL32.dll"]))
+        self.assertEqual(binary_deps.uncovered(self.pkg), [("amdhip64_7.dll", "rocm_kpack.dll")])
+        (self.pkg / "rocm_kpack.dll").write_bytes(make_pe(["KERNEL32.dll"]))
+        self.assertEqual(binary_deps.uncovered(self.pkg), [])
+
+    def test_windows_archive_uncovered_flags_missing_amdhip64_and_glimmer_verify_enforces_zero_blas(self):
+        import io
+        import tarfile
+        sys.path.insert(0, str(ROOT.parent / "tools" / "packaging" / "glimmer"))
+        import verify_pkg as glimmer_verify  # noqa: E402
+        ver = glimmer_verify.source_version() or "0.1.91"
+
+        def make_tar(path: Path, entries: dict[str, bytes]) -> None:
+            with tarfile.open(path, "w:gz") as tf:
+                for name, data in entries.items():
+                    ti = tarfile.TarInfo(name)
+                    ti.size = len(data)
+                    tf.addfile(ti, io.BytesIO(data))
+
+        broken = Path(self.dir.name) / f"strata-glimmer-{ver}-windows-x86_64-hip.tar.gz"
+        make_tar(broken, {
+            f"{ver}-windows-x86_64-hip/strata-glimmer.exe": make_pe(["amdhip64_7.dll", "KERNEL32.dll"]),
+        })
+        self.assertEqual(
+            binary_deps.archive_uncovered(broken),
+            [(f"{ver}-windows-x86_64-hip/strata-glimmer.exe", "amdhip64_7.dll")],
+        )
+        self.assertEqual(glimmer_verify.main(["--archive", str(broken)]), 1)
+
+        with_blas = Path(self.dir.name) / f"strata-glimmer-{ver}-windows-x86_64-hip-blas.tar.gz"
+        make_tar(with_blas, {
+            f"{ver}-windows-x86_64-hip/strata-glimmer.exe": make_pe(["amdhip64_7.dll", "KERNEL32.dll"]),
+            f"{ver}-windows-x86_64-hip/amdhip64_7.dll": make_pe(["rocm_kpack.dll", "KERNEL32.dll"]),
+            f"{ver}-windows-x86_64-hip/amd_comgr.dll": make_pe(["KERNEL32.dll"]),
+            f"{ver}-windows-x86_64-hip/rocm_kpack.dll": make_pe(["KERNEL32.dll"]),
+            f"{ver}-windows-x86_64-hip/rocblas.dll": make_pe(["KERNEL32.dll"]),
+        })
+        self.assertEqual(glimmer_verify.main(["--archive", str(with_blas)]), 1)
+
+        clean = Path(self.dir.name) / f"strata-glimmer-{ver}-windows-x86_64-hip-clean.tar.gz"
+        make_tar(clean, {
+            f"{ver}-windows-x86_64-hip/strata-glimmer.exe": make_pe(["amdhip64_7.dll", "KERNEL32.dll"]),
+            f"{ver}-windows-x86_64-hip/amdhip64_7.dll": make_pe(["rocm_kpack.dll", "KERNEL32.dll"]),
+            f"{ver}-windows-x86_64-hip/amd_comgr.dll": make_pe(["KERNEL32.dll"]),
+            f"{ver}-windows-x86_64-hip/rocm_kpack.dll": make_pe(["KERNEL32.dll"]),
+        })
+        self.assertEqual(binary_deps.archive_uncovered(clean), [])
+        self.assertEqual(glimmer_verify.main(["--archive", str(clean)]), 0)
+
     def test_bundled_libraries_count_and_their_own_imports_are_checked(self):
         (self.pkg / "strata.exe").write_bytes(make_pe(["cublas64_13.dll"]))
         (self.pkg / "cublas64_13.dll").write_bytes(make_pe(["cublasLt64_13.dll", "KERNEL32.dll"]))

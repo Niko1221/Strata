@@ -823,6 +823,155 @@ class UnclosedTagBoundaryTest(unittest.TestCase):
         self.assertEqual([e.call.name for e in evs if e.kind == "tool_call"], ["test"])
         self.assertIn("to=test", eng.seen_prompts[1])
 
+    def test_nullable_string_parameters_stay_strings_and_null_becomes_none(self):
+        """#10887: type: [string, null] and anyOf/oneOf nullable strings must not parse JSON/booleans, while literal null -> None."""
+        def call(schema, value, chunk_size=None):
+            p = MuseOutputParser(declared_only=True, tools=[{"name": "f", "parameters": {
+                "type": "object", "required": ["x"], "properties": {"x": schema}}}])
+            text = (
+                ' to=f' + MSG + '<atem:function_calls>\n<atem:invoke name="f">\n'
+                f'<atem:parameter name="x">{value}</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>'
+            )
+            ev = []
+            if chunk_size is None:
+                ev += p.feed(text)
+            else:
+                for i in range(0, len(text), chunk_size):
+                    ev += p.feed(text[i:i + chunk_size])
+            ev += p.finish("stop")
+            return [e.call.arguments for e in ev if e.kind == "tool_call"]
+
+        # Plain string stays string even for literal "null"
+        self.assertEqual(call({"type": "string"}, "null"), [{"x": "null"}])
+        self.assertEqual(call({"type": "string"}, '{"name": "app"}'), [{"x": '{"name": "app"}'}])
+
+        # List union ["string", "null"], anyOf, oneOf, nested anyOf
+        nullable_schemas = [
+            {"type": ["string", "null"]},
+            {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            {"oneOf": [{"type": "string"}, {"type": "null"}]},
+            {"anyOf": [{"anyOf": [{"type": "string"}]}, {"type": "null"}]},
+        ]
+        for schema in nullable_schemas:
+            with self.subTest(schema=schema):
+                self.assertEqual(call(schema, '{"name": "app"}'), [{"x": '{"name": "app"}'}])
+                self.assertEqual(call(schema, "true"), [{"x": "true"}])
+                self.assertEqual(call(schema, "false"), [{"x": "false"}])
+                self.assertEqual(call(schema, "123"), [{"x": "123"}])
+                self.assertEqual(call(schema, "null"), [{"x": None}])
+                # Streaming chunk boundaries produce identical result
+                self.assertEqual(call(schema, '{"name": "app"}', chunk_size=3), [{"x": '{"name": "app"}'}])
+                self.assertEqual(call(schema, "null", chunk_size=2), [{"x": None}])
+
+        # Mixed multi-type union keeps fallback _typed() behavior even when a case-variant sibling is string
+        p_mix = MuseOutputParser(declared_only=True, tools=[{"name": "f", "parameters": {
+            "type": "object", "properties": {"X": {"type": "string"}, "x": {"type": ["string", "object", "null"]}}}}])
+        ev_mix = p_mix.feed(' to=f' + MSG + '<atem:function_calls><atem:invoke name="f">'
+                            '<atem:parameter name="x">{"k": 1}</atem:parameter></atem:invoke></atem:function_calls><|eom|>')
+        ev_mix += p_mix.finish("stop")
+        self.assertEqual([e.call.arguments for e in ev_mix if e.kind == "tool_call"], [{"x": {"k": 1}}])
+        self.assertEqual(call({"type": ["string", "object", "null"]}, '{"a": 1}'), [{"x": {"a": 1}}])
+        # Unresolved $ref branch in anyOf must NOT collapse to plain string
+        self.assertEqual(call({"anyOf": [{"type": "string"}, {"$ref": "#/$defs/Obj"}]}, '{"a": 1}'), [{"x": {"a": 1}}])
+        # Nullable non-string unions still coerce properly
+        self.assertEqual(call({"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "true"), [{"x": True}])
+        self.assertEqual(call({"anyOf": [{"type": "boolean"}, {"type": "null"}]}, "null"), [{"x": None}])
+        self.assertEqual(call({"type": ["integer", "null"]}, "42"), [{"x": 42}])
+        self.assertEqual(call({"type": ["integer", "null"]}, "null"), [{"x": None}])
+
+    def test_literal_chunks_do_not_overtake_pending_newlines_or_angles(self):
+        # #10978: pending content held in OutputParser.buf (newlines, '<', partial tags)
+        # must flush before literal blockquote / code-fence / inline-code chunks.
+        samples = [
+            "x = 2\n>>>>>>> REPLACE\nend",
+            "break;\n\n>>>>>>> REPLACE\n",
+            "a\n>>> b",
+            "Title\n```python\nx = 1\n```\nend",
+            "List<`T`> is generic",
+            "if (a <`b`)",
+            "Vec<'<'>",
+            "end</tool_`code`>done",
+        ]
+        for text in samples:
+            full = " to=user" + MSG + text + "<|eot|>"
+            for size in (1, 2, 3, 7, len(full)):
+                p = MuseOutputParser()
+                ev = []
+                for i in range(0, len(full), size):
+                    ev += p.feed(full[i:i + size])
+                ev += p.finish()
+                got = "".join(e.text for e in ev if e.kind == "content")
+                self.assertEqual(got, text, f"size={size} sample={text!r}")
+
+    def test_number_parameters_preserve_integers_and_reject_non_finite_floats(self):
+        """#11144: declared `number` preserves exact integers (no float precision loss) and keeps NaN/Infinity/1e999 as text."""
+        cases = (
+            ("1234567890123456789", 1234567890123456789),
+            ("5", 5),
+            ("-42", -42),
+            ("3.5", 3.5),
+            ("nan", "nan"),
+            ("NaN", "NaN"),
+            ("Infinity", "Infinity"),
+            ("-Infinity", "-Infinity"),
+            ("inf", "inf"),
+            ("1e999", "1e999"),
+            ("", ""),
+            ("null", "null"),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                got = D._coerced(raw, "number")
+                self.assertEqual(got, expected)
+                self.assertIs(type(got), type(expected))
+                json.dumps({"id": got}, allow_nan=False)
+
+        # End-to-end streamed & non-streamed tool_call event through MuseOutputParser (including frontend re-coercion)
+        schema = {"name": "lookup", "parameters": {"type": "object", "properties": {"id": {"type": "number"}}}}
+        for raw, expected in (("1234567890123456789", 1234567890123456789), ("5", 5), ("NaN", "NaN"),
+                              ("Infinity", "Infinity"), ("1e999", "1e999"), ("nan", "nan")):
+            text = (
+                ' to=lookup' + MSG + '<atem:function_calls>\n<atem:invoke name="lookup">\n'
+                f'<atem:parameter name="id">{raw}</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>'
+            )
+            for stream_tools in (False, True):
+                for step in (1, 7, len(text)):
+                    with self.subTest(raw=raw, stream=stream_tools, step=step):
+                        p = MuseOutputParser(declared_only=True, tools=[schema], stream_tools=stream_tools)
+                        ev = []
+                        for i in range(0, len(text), step):
+                            ev += p.feed(text[i:i + step])
+                        ev += p.finish("stop")
+                        calls = [e.call.arguments for e in ev if e.kind == "tool_call"]
+                        self.assertEqual(calls, [{"id": expected}])
+                        self.assertIs(type(calls[0]["id"]), type(expected))
+                        json.dumps(calls[0], allow_nan=False)
+
+    def test_prose_xml_function_element_is_not_rewritten_as_tool_call_11237(self):
+        """#11237: normal XML <function name="...">prose</function> with no parameters stays untouched text."""
+        cases = (
+            (None, 'The XML is <function name="add">adds two numbers</function> in the docs.'),
+            ([{"name": "get_weather", "parameters": {"type": "object", "properties": {}}}],
+             'In the XML, <function name="get_weather">returns the forecast</function> is the entry.'),
+        )
+        for tools, body in cases:
+            raw = " to=user" + MSG + body + "<|eot|>"
+            for step in (1, 7, len(raw)):
+                with self.subTest(tools=bool(tools), step=step):
+                    p = MuseOutputParser(declared_only=True, tools=tools)
+                    ev = []
+                    for i in range(0, len(raw), step):
+                        ev += p.feed(raw[i:i + step])
+                    ev += p.finish("stop")
+                    self.assertEqual("".join(e.text for e in ev if e.kind == "content"), body)
+                    self.assertEqual([e.call for e in ev if e.kind == "tool_call"], [])
+
+        # Zero-argument empty calls remain valid tool calls.
+        zero_arg_tool = [{"name": "get_time", "parameters": {"type": "object", "properties": {}}}]
+        p = MuseOutputParser(declared_only=True, tools=zero_arg_tool)
+        ev = p.feed(' to=get_time' + MSG + '<function name="get_time"></function><|eot|>') + p.finish("stop")
+        self.assertEqual([(e.call.name, e.call.arguments) for e in ev if e.kind == "tool_call"], [("get_time", {})])
+
 
 if __name__ == "__main__":
     unittest.main()

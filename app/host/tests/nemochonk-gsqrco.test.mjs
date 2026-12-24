@@ -26,21 +26,33 @@ const V = '/m/NemoChonk-Nano-95B-A7B-Vision.strata';
 
 test('GSQ-RCO builds, filenames, sizes and release switch mirror Python and nemochonk-sources.json', async () => {
   const cat = await bundle('./src/lib/nemochonk-catalog');
-  assert.deepEqual([...NEMOCHONK_GSQRCO_MODELS], ['GSQ-2.75', 'GSQ-3.0', 'GSQ-3.25']);
-  assert.deepEqual([...NEMOCHONK_ALL_MODELS], ['Ultra', 'Compact', 'GSQ-2.75', 'GSQ-3.0', 'GSQ-3.25']);
-  assert.deepEqual([...NEMOCHONK_MODELS], ['Ultra', 'Compact']);
-  assert.deepEqual([...cat.NEMOCHONK_GSQRCO_MODELS], ['GSQ-2.75', 'GSQ-3.0', 'GSQ-3.25']);
-  assert.equal(NEMOCHONK_GSQRCO_RELEASED, false);
-  assert.equal(cat.NEMOCHONK_GSQRCO_RELEASED, false);
-  assert.equal(sourcesJson.gsqrco_released, false);
-  assert.deepEqual(sourcesJson.gsqrco_sources, []);
-  assert.match(python, /^GSQRCO_RELEASED = False/m);
+  assert.deepEqual([...NEMOCHONK_GSQRCO_MODELS], ['GSQ-RCO-IQ3_S', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-IQ2_XS', 'GSQ-RCO-IQ2_XXS']);
+  assert.deepEqual([...NEMOCHONK_ALL_MODELS], ['GSQ-RCO-IQ3_S', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-IQ2_XS', 'GSQ-RCO-IQ2_XXS', 'Ultra', 'Compact', 'CHiPS-Ultra', 'CHiPS-Compact']);
+  assert.deepEqual([...NEMOCHONK_MODELS], ['Ultra', 'Compact', 'CHiPS-Ultra', 'CHiPS-Compact']);
+  assert.deepEqual([...cat.NEMOCHONK_CHIPS_MODELS], ['CHiPS-Ultra', 'CHiPS-Compact']);
+  assert.equal(cat.nemochonkVersionLabel('CHiPS-Ultra'), 'Kujirachan CHiPS · Ultra');
+  assert.equal(cat.nemochonkVersionLabel('CHiPS-Compact'), 'Kujirachan CHiPS · Compact');
+  assert.equal(cat.nemochonkVersionLabel('GSQ-RCO-IQ3_S'), 'GSQ-RCO · IQ3_S');
+  assert.equal(cat.nemochonkVersionLabel('GSQ-RCO-IQ2_XXS'), 'GSQ-RCO · IQ2_XXS');
+  assert.equal(cat.nemochonkVersionBadge('GSQ-RCO-IQ3_S'), 'Smartest GGUF');
+  assert.equal(cat.nemochonkVersionBadge('GSQ-RCO-IQ2_XXS'), 'Smallest GGUF');
+  assert.equal(cat.nemochonkVersionBadge('GSQ-RCO-IQ2_S'), 'Recommended');
+  assert.equal(cat.nemochonkVersionLabel('Ultra'), 'Ultra');
+  assert.deepEqual([...cat.NEMOCHONK_GSQRCO_MODELS], ['GSQ-RCO-IQ3_S', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-IQ2_XS', 'GSQ-RCO-IQ2_XXS']);
+  assert.equal(NEMOCHONK_GSQRCO_RELEASED, true);
+  assert.equal(cat.NEMOCHONK_GSQRCO_RELEASED, true);
+  assert.equal(sourcesJson.gsqrco_released, true);
+  assert.equal(sourcesJson.gsqrco_sources.length, 1);
+  assert.match(sourcesJson.gsqrco_sources[0].base, /ISTA-DASLab\/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF\/resolve\/113bcf6123acaa456a3cba0e9427f029387358e4/);
+  assert.match(python, /^GSQRCO_RELEASED = True/m);
   assert.match(python, /^GSQRCO_SOURCE_BASE = ""/m);
 
   const expected = {
-    'GSQ-2.75': { file: 'NemoChonk-Nano-95B-A7B-GSQ-RCO-2.75.gguf', bytes: 34_051_706_368, trunkGib: 2.36, embdRamGib: 1.50, expertsGib: 27.86 },
-    'GSQ-3.0': { file: 'NemoChonk-Nano-95B-A7B-GSQ-RCO-3.0.gguf', bytes: 37_009_231_360, trunkGib: 2.48, embdRamGib: 1.50, expertsGib: 30.49 },
-    'GSQ-3.25': { file: 'NemoChonk-Nano-95B-A7B-GSQ-RCO-3.25.gguf', bytes: 39_965_122_048, trunkGib: 2.56, embdRamGib: 1.50, expertsGib: 33.16 },
+    'GSQ-RCO-IQ3_S': { file: 'NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf', bytes: 39_965_122_144, trunkGib: 2.56, embdRamGib: 1.50, expertsGib: 33.16 },
+    'GSQ-RCO-IQ3_XXS': { file: 'NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf', bytes: 37_009_231_456, trunkGib: 2.48, embdRamGib: 1.50, expertsGib: 30.49 },
+    'GSQ-RCO-IQ2_S': { file: 'NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf', bytes: 34_051_706_464, trunkGib: 2.36, embdRamGib: 1.50, expertsGib: 27.86 },
+    'GSQ-RCO-IQ2_XS': { file: 'NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XS.gguf', bytes: 31_086_095_968, trunkGib: 2.20, embdRamGib: 1.50, expertsGib: 25.25 },
+    'GSQ-RCO-IQ2_XXS': { file: 'NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf', bytes: 28_141_301_344, trunkGib: 2.18, embdRamGib: 1.50, expertsGib: 22.54 },
   };
   for (const [k, exp] of Object.entries(expected)) {
     assert.equal(NEMOCHONK_GSQRCO_FILES[k], exp.file);

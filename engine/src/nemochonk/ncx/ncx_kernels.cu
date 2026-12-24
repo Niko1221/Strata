@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include "ncx_hip_dpp.cuh"  // RDNA2: register-file lane exchanges (bit-identical)
 
 
 namespace ncx {
@@ -101,6 +102,19 @@ __global__ void k_decode_iq_mat(int code, const uint8_t* __restrict__ src, int n
     const int l  = lane & 3;
     float v[8];
     switch (code) {
+        case DC_IQ1_S: {
+            const float d = iq_fp16(iq_rd16(sb));
+            const uint16_t hw = iq_rd16(sb + 34 + ib * 2);
+            const float dl = d * static_cast<float>(2 * ((hw >> 12) & 7u) + 1);
+            const float delta = (hw & 0x8000u) ? -0.125f : 0.125f;
+            const uint32_t idx = static_cast<uint32_t>(sb[2 + ib * 4 + l]) |
+                                 (((static_cast<uint32_t>(hw) >> (3 * l)) & 7u) << 8);
+            const uint2 gv = iq_load_iq1s_u2(idx);
+            const uint32_t mw[2] = {gv.x, gv.y};
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) v[k] = dl * (static_cast<float>(static_cast<int8_t>((mw[k >> 2] >> (8 * (k & 3))) & 0xFFu)) + delta);
+            break;
+        }
         case DC_IQ1_M: {
             const uint16_t s0 = iq_rd16(sb + 48), s1 = iq_rd16(sb + 50), s2 = iq_rd16(sb + 52), s3 = iq_rd16(sb + 54);
             const uint16_t d_bits = static_cast<uint16_t>((s0 >> 12) | ((s1 >> 8) & 0x00F0u) | ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u));
@@ -1555,6 +1569,8 @@ void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos
 #include "ncx_dsa_prefill.cuh"
 
 namespace ncx {
+
+bool reserve_gdp_halo(int T) { return gdppp::reserve_gdp_halo(T); }
 
 void launch_gdp_prefill_fused(__nv_bfloat16* d_fused, __nv_bfloat16* q_conv, __nv_bfloat16* k_conv, __nv_bfloat16* v_conv,
                               const __nv_bfloat16* conv_w, const float* A_log, const float* dt_bias,
