@@ -1939,7 +1939,7 @@ mean KL from the stock model 0.063 nats (max 4.1), perplexity +15% on code, +2.3
 
 The card holds one Muse Glimmer conversation. With `--conversation-cache-mib N` in the run config's `args`, `strata-glimmer --serve` copies a conversation that has to leave the card into RAM, and copies it back when a request continues it. Switching between chats, or a short side request from the client, then no longer makes it read the long conversation again. N is the most RAM it may use; the conversations used longest ago go first. `--conversation-cache-min-free-mib` (default 2560) is the RAM that parking a conversation leaves free. Conversations under 1,024 tokens are not kept.
 
-The default is 0: off. The option does nothing (the log says so) with `--parallel` above 1, `--elastic`, two cards, or on the HIP, SYCL and Metal engines. A conversation with pictures is not kept.
+The default is 0: off. The option does nothing (the log says so) with `--parallel` above 1, `--elastic`, two cards, or on the HIP, SYCL and Metal engines.
 
 ## Conversation cache copies on a slow host link (CUDA, opt-in)
 

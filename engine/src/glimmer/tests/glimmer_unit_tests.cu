@@ -1370,6 +1370,22 @@ static void test_conversation_cache(const TempDir& tmp) {
     const std::vector<int32_t> a = conversation(3000, 7);   // longer than the window rings
     const std::vector<int32_t> b = conversation(1500, 11);  // fits in them
 
+    // One request with a picture, as glimmer_main.cpp sends it: 600 tokens of text, 900 positions the picture fills, text to the end.
+    // `ids` holds stand-ins above the vocabulary for the picture. Returns the reply; `cached` is what the card still knew.
+    std::vector<float> pixels(static_cast<size_t>(900) * 6656);
+    for (size_t i = 0; i < pixels.size(); ++i) pixels[i] = 0.02f * static_cast<float>(static_cast<int>(i * 7919 % 101) - 50);
+    std::vector<int32_t> p = conversation(1700, 13);
+    for (int i = 600; i < 1500; ++i) p[static_cast<size_t>(i)] = 1000 + i;
+    const auto ask_with_picture = [&](GlimmerEngine& e, const std::vector<int32_t>& ids, int& cached) {
+        cached = e.match_cached_prefix(ids, true);
+        CHECK_TRUE(cached <= 600 || cached >= 1500, "The prompts of this test never part inside the picture");
+        if (cached < 600) e.prefill_tokens(ids.data() + cached, 600 - cached, cached);
+        if (cached < 1500) e.ingest_embeddings(pixels.data(), 900, 600);
+        const int from = std::max(cached, 1500);
+        RunStats s{};
+        return e.generate_with_prefix_cache({ids.begin() + from, ids.end()}, 8, greedy, false, s, nullptr, from, nullptr, nullptr, &ids);
+    };
+
     for (const KvMode kv : {KvMode::Fp16, KvMode::Q8_0, KvMode::Q4_1}) {
         GlimmerEngineOptions opt{};
         opt.target_gguf = tgt_path.string();
@@ -1380,7 +1396,8 @@ static void test_conversation_cache(const TempDir& tmp) {
         opt.prefill_chunk = 256;
         RunStats st{};
 
-        std::vector<int32_t> a2 = a, b2 = b, want_a, want_b;   // the second turns, and their replies with nothing in between
+        std::vector<int32_t> a2 = a, b2 = b, p2 = p, want_a, want_b, want_p;   // the second turns, and their replies with nothing in between
+        int cached = 0;
         {
             GlimmerEngine ref(opt);
             CHECK_EQ(ref.runtime_info().conversation_cache_mib, 0, "Conversation cache must be off by default");
@@ -1393,6 +1410,11 @@ static void test_conversation_cache(const TempDir& tmp) {
             }
             (void)ref.generate(a2, 1, greedy, true, st);
             CHECK_TRUE(st.cached_tokens < 1024, "Without the cache the other conversation is gone");
+            const auto reply = ask_with_picture(ref, p, cached);
+            p2.insert(p2.end(), reply.begin(), reply.end());
+            p2.push_back(7);
+            want_p = ask_with_picture(ref, p2, cached);
+            CHECK_TRUE(cached >= static_cast<int>(p.size()), "The next turn must reuse the live conversation with its picture");
         }
 
         opt.conversation_cache_mib = 512;
@@ -1408,6 +1430,11 @@ static void test_conversation_cache(const TempDir& tmp) {
             const auto got_b = eng.generate(b2, 8, greedy, true, st);
             CHECK_TRUE(st.cached_tokens >= static_cast<int>(b.size()), "The conversation that made room must come back too");
             CHECK_TRUE(got_b == want_b, "A restored conversation must go on as if it had stayed (rings in place)");
+            (void)ask_with_picture(eng, p, cached);
+            (void)eng.generate(a2, 1, greedy, true, st);
+            CHECK_TRUE(st.cached_tokens >= static_cast<int>(a.size()), "A picture request must keep the conversation it replaces");
+            const auto got_p = ask_with_picture(eng, p2, cached);
+            CHECK_TRUE(cached >= static_cast<int>(p.size()) && got_p == want_p, "A conversation with a picture must come back too");
         }
 
         if (kv == KvMode::Q4_1) {
