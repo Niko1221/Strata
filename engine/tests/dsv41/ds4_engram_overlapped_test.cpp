@@ -204,11 +204,53 @@ static int test_single_pread_and_edges(const std::string& p_main, uint64_t seed_
     io.unbind(ft_b);
     os::close_fd(ft_u);
     os::close_fd(ft_b);
+#elif defined(__linux__)
+    // (c) Linux O_DIRECT unbuffered reads (open_unbuffered -> open_direct) + non-4096-multiple EOF edges.
+    // Some temp filesystems (e.g. tmpfs) reject O_DIRECT with EINVAL; skip direct-only checks gracefully when kBadFd.
+    std::vector<uint8_t> abuf(3 * os::kDirectAlign);
+    uint8_t* al = abuf.data() + (os::kDirectAlign - (uintptr_t) abuf.data() % os::kDirectAlign) % os::kDirectAlign;
+    os::fd_t fu = os::open_unbuffered(p_main);
+    if (fu != os::kBadFd) {
+        CHECK(os::pread_unbuffered(fu, al, 512, 4096 - 17), "Linux pread_unbuffered straddle failed");
+        CHECK(verify_pattern(al + ((4096 - 17) % os::kDirectAlign), 4096 - 17, 512, seed_main),
+              "Linux pread_unbuffered straddle mismatch");
+        CHECK(os::pread_unbuffered(fu, al, 144, 8192), "Linux pread_unbuffered aligned failed");
+        CHECK(verify_pattern(al, 8192, 144, seed_main), "Linux pread_unbuffered aligned mismatch");
+        os::close_fd(fu);
+    }
+    os::fd_t ft_u = os::open_unbuffered(p_tail);
+    if (ft_u != os::kBadFd) {
+        CHECK(os::pread_unbuffered(ft_u, al, 100, tail_sz - 100), "Linux unbuffered exact-EOF read failed");
+        CHECK(verify_pattern(al + ((tail_sz - 100) % os::kDirectAlign), tail_sz - 100, 100, seed_tail),
+              "Linux unbuffered exact-EOF mismatch");
+        CHECK(!os::pread_unbuffered(ft_u, al, 100, tail_sz - 50), "Linux unbuffered crossing-EOF should fail");
+        CHECK(!os::pread_unbuffered(ft_u, al, 64, tail_sz), "Linux unbuffered at-EOF should fail");
+        os::close_fd(ft_u);
+    }
 #else
     (void) p_tail;
     (void) tail_sz;
     (void) seed_tail;
 #endif
+    return 0;
+}
+
+static int test_engram_compact_stride() {
+    CHECK(engram_row_bytes(2, 1280) == 720 && engram_scale_bytes(2, 1280) == 0, "IQ4_NL hd=1280 compact stride");
+    CHECK(engram_row_bytes(2, 256) == 144 && engram_scale_bytes(2, 256) == 0, "IQ4_NL hd=256 compact stride");
+    CHECK(engram_row_bytes(1, 1024) == 840 && engram_scale_bytes(1, 1024) == 0, "Q6_K compact stride");
+    CHECK(engram_row_bytes(0, 1280) == 1280 && engram_scale_bytes(0, 1280) == 40, "MXFP8 stride");
+    CHECK(engram_row_bytes(3, 1280) == 1280 && engram_scale_bytes(3, 1280) == 40, "split FP8 stride");
+    CHECK(engram_row_bytes(4, 1280) == 2560 && engram_scale_bytes(4, 1280) == 0, "BF16 stride");
+    CHECK(engram_row_bytes(5, 1280) == 1360 && engram_scale_bytes(5, 1280) == 0, "Q8_0 stride");
+    CHECK(engram_row_bytes(2, 0) == 0 && engram_scale_bytes(0, 0) == 0, "hd<=0 returns 0");
+    EgRowCache cache;
+    cache.init(0, 720);
+    CHECK(cache.capacity() == 0 && cache.find(42) == nullptr && cache.put(42) == nullptr, "zero-cap cache no-op");
+    for (uint64_t off = 0; off < 2 * os::kDirectAlign; off += 17) {
+        CHECK(os::direct_span(off, 144) <= 2 * os::kDirectAlign, "144 B fits 2*kDirectAlign scratch");
+        CHECK(os::direct_span(off, 720) <= 2 * os::kDirectAlign, "720 B fits 2*kDirectAlign scratch");
+    }
     return 0;
 }
 
@@ -554,6 +596,7 @@ int main(int argc, char** argv) {
     CHECK(write_test_file(p1, sz1, s1, false), "failed to write test file 1");
     CHECK(write_test_file(pt, szt, st, false), "failed to write tail test file");
 
+    if (int rc = test_engram_compact_stride()) return rc;
     if (int rc = test_single_pread_and_edges(p0, s0, pt, szt, st)) return rc;
     if (int rc = test_engram_reader_parity(p0, sz0, s0, p1, sz1, s1, false)) return rc;
     std::printf("[3/4] Repeating full EgReader parity with unbuffered direct NVMe mode...\n");

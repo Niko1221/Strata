@@ -6,6 +6,7 @@
 // does it for GLM: no FILE_FLAG_RANDOM_ACCESS - the page cache must keep what it read.)
 #pragma once
 
+#include <cerrno>
 #if defined(__APPLE__)
 #include "ds4_os_apple.h"   // the Linux calls the body uses, on macOS
 #endif
@@ -198,7 +199,10 @@ inline bool pread_direct(fd_t f, void* dst, uint64_t n, uint64_t off) {
     uint64_t got = 0;
     while (got < need) {
         const ssize_t r = ::pread((int) f, p + got, (size_t) std::min<uint64_t>(need - got, 1ull << 30), (off_t) (a0 + got));
-        if (r < 0) return false;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
         if (r == 0) break;   // (the file's end: the last aligned read is short)
         got += (uint64_t) r;
         if ((uint64_t) r % kDirectAlign != 0) break;
@@ -215,6 +219,8 @@ inline fd_t open_unbuffered(const std::string& path) {
                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
                            nullptr);
     return h == INVALID_HANDLE_VALUE ? kBadFd : (fd_t) h;
+#elif defined(__linux__)
+    return open_direct(path);
 #else
     (void) path;
     return kBadFd;
@@ -267,6 +273,10 @@ inline bool pread_unbuffered(fd_t f, void* buf, uint64_t n, uint64_t off) {
         if (r % kDirectAlign != 0) break;
     }
     return got_total >= want;
+#elif defined(__linux__)
+    if (f == kBadFd) return false;
+    if (n == 0) return true;
+    return pread_direct(f, buf, n, off);
 #else
     (void) f, (void) buf, (void) n, (void) off;
     return false;

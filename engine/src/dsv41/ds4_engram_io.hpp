@@ -36,6 +36,26 @@ inline int64_t now_ns() {
         .count();
 }
 
+/// Compact per-row payload bytes for Engram format `fmt` (0 MXFP8, 1 Q6_K, 2 IQ4_NL, 3 split FP8, 4 BF16, 5 Q8_0).
+/// Self-contained block formats (IQ4_NL: 18 B/32, Q6_K: 210 B/256, Q8_0: 34 B/32, BF16: 2 B/elem) carry no separate
+/// E8M0 scale array, saving ~45.5% cache/staging/H2D bytes on IQ4_NL compared to reserving `hd + hd/32`.
+inline size_t engram_row_bytes(int fmt, int hd) {
+    if (hd <= 0) return 0;
+    switch (fmt) {
+        case 1: return (size_t) (hd / 256) * 210;   // Q6_K
+        case 2: return (size_t) (hd / 32) * 18;     // IQ4_NL
+        case 4: return (size_t) hd * 2;             // BF16
+        case 5: return (size_t) (hd / 32) * 34;     // Q8_0
+        default: return (size_t) hd;                // MXFP8 (0) or split FP8 (3)
+    }
+}
+
+/// Per-row external E8M0 scale bytes for Engram format `fmt` (only MXFP8 and split FP8 use external scales).
+inline size_t engram_scale_bytes(int fmt, int hd) {
+    if (hd <= 0) return 0;
+    return (fmt == 0 || fmt == 3) ? (size_t) (hd / 32) : 0;
+}
+
 /// Rows already fetched: key -> `bytes` of payload, at most `cap` rows (grown on demand in blocks), clock eviction.
 /// Not thread-safe (the caller locks).
 class EgRowCache {
@@ -49,6 +69,7 @@ public:
     size_t size() const { return keys_.size(); }
     /// The row's payload, or nullptr (a hit marks it recently used).
     const uint8_t* find(uint64_t key) {
+        if (cap_ == 0) return nullptr;
         const auto it = map_.find(key);
         if (it == map_.end()) return nullptr;
         ref_[it->second] = 1;
@@ -195,6 +216,7 @@ private:
 #if defined(_WIN32)
         WinBatchScratch scratch;
 #else
+        std::vector<uint8_t> ufail(paths_.size(), 0);           // avoid retrying open_unbuffered when FS rejects O_DIRECT
         std::vector<uint8_t> buf, abuf(3 * os::kDirectAlign);
         uint8_t* al = abuf.data() + (os::kDirectAlign - (uintptr_t) abuf.data() % os::kDirectAlign) % os::kDirectAlign;
 #endif
@@ -211,7 +233,7 @@ private:
 #if defined(_WIN32)
             read_batch_win(fds, ufds, scratch, b, job.i0, job.i1);
 #else
-            for (int i = job.i0; i < job.i1; ++i) b.ok[(size_t) i] = read(fds, ufds, al, b.reads[(size_t) i], buf) ? 1 : 0;
+            for (int i = job.i0; i < job.i1; ++i) b.ok[(size_t) i] = read(fds, ufds, ufail, al, b.reads[(size_t) i], buf) ? 1 : 0;
 #endif
             const int64_t t = now_ns();
             for (int64_t prev = b.t1.load(); t > prev && !b.t1.compare_exchange_weak(prev, t);) {
@@ -389,12 +411,15 @@ private:
         }
     }
 #else
-    bool read(std::vector<os::fd_t>& fds, std::vector<os::fd_t>& ufds, uint8_t* al, const EgRead& r,
-              std::vector<uint8_t>& buf) {
+    bool read(std::vector<os::fd_t>& fds, std::vector<os::fd_t>& ufds, std::vector<uint8_t>& ufail, uint8_t* al,
+              const EgRead& r, std::vector<uint8_t>& buf) {
         if ((r.mx8 || r.n2 == 0) && r.file >= 0 && (size_t) r.file < direct_.size() && direct_[(size_t) r.file] &&
-            os::direct_span(r.off, r.n) <= 2 * os::kDirectAlign) {
+            !ufail[(size_t) r.file] && os::direct_span(r.off, r.n) <= 2 * os::kDirectAlign) {
             os::fd_t& u = ufds[(size_t) r.file];
-            if (u == os::kBadFd) u = os::open_unbuffered(paths_[(size_t) r.file]);
+            if (u == os::kBadFd) {
+                u = os::open_unbuffered(paths_[(size_t) r.file]);
+                if (u == os::kBadFd) ufail[(size_t) r.file] = 1;
+            }
             if (u != os::kBadFd && os::pread_unbuffered(u, al, r.n, r.off)) {
                 const uint8_t* src = al + r.off % os::kDirectAlign;
                 static const bool check = std::getenv("DS4_EG_CHECK") != nullptr;   // (each row read buffered too)

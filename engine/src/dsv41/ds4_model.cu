@@ -1377,7 +1377,8 @@ struct Model::Impl {
     //   4 BF16 (2 B / elem, official 1214 safetensors)
     //   5 Q8_0 (34 B / 32, Q8_0 Engram GGUF)
     std::vector<uint8_t> eg_fmt;
-    size_t eg_rb = 0;   // per-row code/raw byte stride across Engram layers (>= pk.eg_hd; 2*eg_hd for BF16, eg_hd/32*34 for Q8_0)
+    size_t eg_rb = 0;   // per-row compact payload stride across Engram layers (engram_row_bytes: e.g. 18*hd/32 for IQ4_NL)
+    size_t eg_sb = 0;   // per-row external E8M0 scale bytes (hd/32 for MXFP8/split-FP8, 0 for self-contained formats)
     std::atomic<int64_t> eg_rows_n{0}, eg_hits_n{0}, eg_reads_n{0}, eg_wait_ns{0}, eg_io_ns{0};
     uint16_t* h_emb = nullptr;        // the window's embedding rows
     std::vector<float> c_xh, c_xsb, c_acc, c_xhd, c_xsd, c_accd, c_yd;
@@ -2798,9 +2799,10 @@ struct Model::Impl {
             err = (!o.model.empty() ? o.model : (o.pack + "/ds4.txt")) + ": incomplete geometry";
             return false;
         }
-        // Pre-resolve Engram per-layer format and max raw row byte stride before any device/host buffer allocation.
+        // Pre-resolve Engram per-layer format and exact compact row/scale byte strides before any device/host allocation.
         eg_fmt.clear();
-        eg_rb = (size_t) pk.eg_hd;
+        eg_rb = 0;
+        eg_sb = 0;
         if (!o.vision_only && pk.eg_layers > 0 && (size_t) pk.eg_layers == g.eg_layers.size()) {
             for (int li = 0; li < pk.eg_layers; ++li) {
                 const std::string id = std::to_string(g.eg_layers[(size_t) li]);
@@ -2835,11 +2837,13 @@ struct Model::Impl {
                     return false;
                 }
                 eg_fmt.push_back((uint8_t) fmt);
-                const size_t raw_b = fmt == 4 ? (size_t) pk.eg_hd * 2
-                                   : fmt == 5 ? (size_t) (pk.eg_hd / 32) * 34
-                                              : (size_t) pk.eg_hd;
-                if (raw_b > eg_rb) eg_rb = raw_b;
+                eg_rb = std::max(eg_rb, engram_row_bytes(fmt, pk.eg_hd));
+                eg_sb = std::max(eg_sb, engram_scale_bytes(fmt, pk.eg_hd));
             }
+        }
+        if (eg_rb == 0 && pk.eg_hd > 0) {
+            eg_rb = (size_t) pk.eg_hd;
+            eg_sb = (size_t) pk.eg_hd / 32;
         }
         if (g.hd != 512 || g.ix_hd != 128 || g.k_exp > 8 || g.hc > 8) {
             err = "geometry not covered (head_dim " + std::to_string(g.hd) + ", index_head_dim " +
@@ -3412,7 +3416,7 @@ struct Model::Impl {
             if (!dalloc(d, d.attn_scr.rows, (size_t) kAttnScratchT * topk_stride() * g.hd, err)) return false;
             if (!g.eg_layers.empty()) {
                 const int cols = (pk.eg_ngram - 1) * pk.eg_heads;
-                ok = dalloc(d, d.eg_rows, W * cols * (eg_rb + pk.eg_hd / 32), err) &&
+                ok = dalloc(d, d.eg_rows, W * cols * (eg_rb + eg_sb), err) &&
                      dalloc(d, d.eg_x, W * cols * pk.eg_hd, err) && dalloc(d, d.eg_kv, W * (g.hc + 1) * D, err);
                 if (!ok) return false;
             }
@@ -3584,12 +3588,12 @@ struct Model::Impl {
         if (!halloc(h_x, (size_t) kWin * g.dim, err) || !halloc(h_w, (size_t) kWin * kPicks, err) ||
             !halloc(h_part, (size_t) kWin * g.dim, err) || !halloc(h_idx, (size_t) kWin * kPicks, err) || !halloc(h_idx_a, (size_t) 2 * kPicks, err) ||
             !halloc(h_emb, (size_t) std::max(kWin, chunk) * g.dim, err) ||
-            !halloc(h_eg, (size_t) std::max(1, pk.eg_layers) * eg_cap * cols * (eg_rb + pk.eg_hd / 32) + 64, err))
+            !halloc(h_eg, (size_t) std::max(1, pk.eg_layers) * eg_cap * cols * (eg_rb + eg_sb) + 64, err))
             return false;
         if (pk.eg_layers > 0) {
             // the Engram rows' reader: threads enough to keep an SSD's queue busy (reads from the page cache need few);
             // the row cache a small share of the RAM free (DS4_ENGRAM_CACHE_MB: its size, 0 off; DS4_ENGRAM_THREADS)
-            const size_t row = eg_rb + pk.eg_hd / 32;
+            const size_t row = eg_rb + eg_sb;
 #if defined(_WIN32)
             // (Windows: each thread's ReadFile is synchronous, so the threads are the queue depth - Project Maya: a 28K-token
             //  prompt in one chunk, 10 threads 17.1 s, 64 13.4 s on a 20-core PC.  Here (6 cores, shipped profile) 64 readers
@@ -3607,16 +3611,14 @@ struct Model::Impl {
             const uint64_t avail = ram_avail();
             uint64_t mb = avail == ~uint64_t{0} ? 64 : std::min<uint64_t>(256, std::max<uint64_t>(16, (avail >> 20) / 64));
             if (const char* e = std::getenv("DS4_ENGRAM_CACHE_MB")) mb = std::strtoull(e, nullptr, 10);
-            eg_cache.init((size_t) ((mb << 20) / row), row);
+            eg_cache.init(row > 0 ? (size_t) ((mb << 20) / row) : 0, row);
             std::vector<std::string> paths;
             paths.reserve(pk.files.size());
             for (size_t i = 0; i < pk.files.size(); ++i) paths.push_back(pk.file_path(i));
-            // Windows: the Engram tables' files that hold nothing else are unmapped and read unbuffered - an SSD's
-            // queue kept by the reader threads instead of the page cache's (whose reads of one file from many threads
-            // went ~255K rows a second here); unbuffered reads of a mapped file take a slow path, so only unmapped
-            // ones (off by default: -8% on a 4K prompt here; DS4_EG_DIRECT=1 turns it on)
+            // Windows & Linux (DS4_EG_DIRECT=1): Engram-only GGUF files are unmapped and read unbuffered (O_DIRECT on
+            // Linux avoids double-caching on overlay/loop filesystems; off by default).
             std::vector<char> eg_direct(pk.files.size(), 0);
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__linux__)
             if (pk.gguf && std::getenv("DS4_EG_DIRECT") != nullptr && std::atoi(std::getenv("DS4_EG_DIRECT")) != 0) {
                 std::vector<char> eg_file(pk.files.size(), 0), other(pk.files.size(), 0);
                 for (const auto& kt : pk.t)
@@ -3628,9 +3630,12 @@ struct Model::Impl {
                             os::unmap(pk.maps[i].first, pk.maps[i].second);
                             pk.maps[i] = {nullptr, 0};
                         }
+#if defined(__linux__)
+                        if (i < pk.fds.size() && pk.fds[i] != os::kBadFd) os::advise(pk.fds[i], 0, 0, false);
+#endif
                         eg_direct[i] = 1;
-                        if (o.verbose) std::fprintf(stderr, "ds4: %s unmapped, its Engram rows read unbuffered\n",
-                                                    pk.files[i].c_str());
+                        std::fprintf(stderr, "ds4: %s unmapped, its Engram rows read unbuffered (direct, %d threads, stride %zu+%zu B)\n",
+                                     pk.files[i].c_str(), nth, eg_rb, eg_sb);
                     }
             }
 #endif
@@ -3638,8 +3643,8 @@ struct Model::Impl {
             for (int li = 0; li < pk.eg_layers; ++li) eg_win.emplace_back(new EgBatch());
             if (o.verbose)
                 std::fprintf(stderr, "ds4: Engram rows read on %d threads, issued with the tokens, collected before "
-                                     "their layer; row cache %llu MB (%zu rows, stride %zu B)\n",
-                             nth, (unsigned long long) mb, eg_cache.capacity(), eg_rb);
+                                     "their layer; row cache %llu MB (%zu rows, stride %zu+%zu B)\n",
+                             nth, (unsigned long long) mb, eg_cache.capacity(), eg_rb, eg_sb);
         }
         prof.assign((size_t) (g.nl + g.n_mtp) * g.n_exp, 0u);
         if (!o.profile.empty()) {
@@ -4138,7 +4143,7 @@ struct Model::Impl {
             put(c.pos, Z * kPicks), put(c.sg, Z * FF), put(c.su, Z * FF), put(c.sh16, Z * FF), put(c.h16, (Z + kH16Pad) * FF);
             put(c.y, Z * D);
             if (c.has_first) put(c.emb, Z * D);
-            if (c.has_eg) put(c.eg_rows, Z * cols * (eg_rb + ehd / 32));
+            if (c.has_eg) put(c.eg_rows, Z * cols * (eg_rb + eg_sb));
         }
         return off;
     }
@@ -4329,7 +4334,7 @@ struct Model::Impl {
             for (int sl = 0; sl < 2; ++sl) {
                 if (hands && (!hmap(c.hand[sl], chunk_hand_bytes(), err) || !hmap(c.hand_flag[sl], 32, err))) return false;
                 if (has_first && !halloc(c.emb_host[sl], C * D, err)) return false;
-                if (has_eg && !halloc(c.eg_host[sl], C * pk.eg_layers * (size_t) cols * (eg_rb + ehd / 32), err)) return false;
+                if (has_eg && !halloc(c.eg_host[sl], C * pk.eg_layers * (size_t) cols * (eg_rb + eg_sb), err)) return false;
                 CK(cudaEventCreateWithFlags(&c.emb_ev[sl], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&c.eg_ev[sl], cudaEventDisableTiming));
             }
@@ -8313,7 +8318,7 @@ struct Model::Impl {
     //  conversation's tokens, parked in sqs)
     void eg_issue(int64_t p0, int T, int li, uint8_t* dst, EgBatch& b, const WinPlan* rows = nullptr) {
         const int cols = (pk.eg_ngram - 1) * pk.eg_heads, hd = pk.eg_hd;
-        const size_t per = (size_t) cols * (eg_rb + hd / 32);
+        const size_t per = (size_t) cols * (eg_rb + eg_sb);
         b.clear();
         b.reads.reserve((size_t) T * cols);
         const std::string P = "layers." + std::to_string(g.eg_layers[(size_t) li]) + ".engram.embed.";
@@ -8333,7 +8338,7 @@ struct Model::Impl {
                 const int64_t p = rows != nullptr ? rows->rpos[t] : p0 + t;
                 const std::vector<int32_t>& ct = rows != nullptr ? sqs[(size_t) rows->rseq[t]].ctoks : ctoks;
                 uint8_t* rd0 = dst != nullptr ? dst + (size_t) t * per : h_eg + ((size_t) li * eg_cap + t) * per;
-                uint8_t* scales = rd0 + (size_t) cols * eg_rb;
+                uint8_t* scales = eg_sb > 0 ? rd0 + (size_t) cols * eg_rb : nullptr;
                 if (ct[(size_t) p] < 0) {   // a picture's token: no rows (zeros: its gate adds nothing)
                     std::memset(rd0, 0, per);
                     continue;
@@ -8352,11 +8357,11 @@ struct Model::Impl {
                         const int c = (n - 1) * pk.eg_heads + h;
                         const int64_t id = rolling % pk.eg_primes[(size_t) li * cols + c] + pk.eg_off[(size_t) li * cols + c];
                         uint8_t* rd = rd0 + (size_t) c * eg_rb;
-                        uint8_t* sd = scales + (size_t) c * (hd / 32);
+                        uint8_t* sd = scales != nullptr ? scales + (size_t) c * eg_sb : nullptr;
                         const uint64_t key = (uint64_t) id * 8 + (uint64_t) li;
                         if (const uint8_t* hit = eg_cache.find(key)) {
                             std::memcpy(rd, hit, eg_rb);
-                            std::memcpy(sd, hit + eg_rb, (size_t) hd / 32);
+                            if (eg_sb > 0) std::memcpy(sd, hit + eg_rb, eg_sb);
                             ++hits;
                             continue;
                         }
@@ -8376,10 +8381,7 @@ struct Model::Impl {
                             r.n = (uint32_t) (hd / 32 * 33);
                             r.off = tw->off + (uint64_t) id * r.n;
                         } else if (q6k || iq4 || bf16 || q80) {   // (self-contained row bytes; scale bytes unused)
-                            r.n = (uint32_t) (q6k ? hd / 256 * 210
-                                            : iq4 ? hd / 32 * 18
-                                            : bf16 ? hd * 2
-                                                   : hd / 32 * 34);
+                            r.n = (uint32_t) engram_row_bytes(fmt, hd);
                             r.off = tw->off + (uint64_t) id * r.n;
                         } else {
                             r.n = (uint32_t) hd;
@@ -8409,7 +8411,7 @@ struct Model::Impl {
             for (const auto& d : b.dups) {
                 const EgRead& r = b.reads[(size_t) d.first];
                 std::memcpy(d.second.first, r.dst, eg_rb);
-                std::memcpy(d.second.second, r.scales, (size_t) hd / 32);
+                if (eg_sb > 0) std::memcpy(d.second.second, r.scales, eg_sb);
             }
             if (ds4_dbg("DS4_DBG_EG") && pk.eg_hd >= 32) {   // DBG: a row whose IQ4_NL block scale is not finite
                 for (size_t i = 0; i < b.reads.size(); ++i) {
@@ -8433,12 +8435,12 @@ struct Model::Impl {
                                      (unsigned long long) r.off, r.n);
 #endif
                         std::memset(r.dst, 0, eg_rb);
-                        std::memset(r.scales, 0, (size_t) hd / 32);
+                        if (eg_sb > 0) std::memset(r.scales, 0, eg_sb);
                         continue;
                     }
                     if (uint8_t* c = eg_cache.put(r.key)) {
                         std::memcpy(c, r.dst, eg_rb);
-                        std::memcpy(c + eg_rb, r.scales, (size_t) hd / 32);
+                        if (eg_sb > 0) std::memcpy(c + eg_rb, r.scales, eg_sb);
                     }
                 }
             }
@@ -11946,7 +11948,7 @@ struct Model::Impl {
         // Engram, in slabs of 256 tokens
         if (l.eg >= 0) {
             const int cols = (pk.eg_ngram - 1) * pk.eg_heads, ehd = pk.eg_hd;
-            const size_t per = (size_t) cols * (eg_rb + ehd / 32);
+            const size_t per = (size_t) cols * (eg_rb + eg_sb);
             const int slot = wp.eg_slot >= 0 ? wp.eg_slot : wp.k % 2;   // (read ahead by the run: two in flight)
             uint8_t* host = c.eg_host[slot] + (size_t) l.eg * c.C * per;
             CK(cudaMemcpyAsync(c.eg_rows, host, (size_t) T * per, cudaMemcpyHostToDevice, s));
@@ -12480,7 +12482,7 @@ struct Model::Impl {
             if (L[(size_t) il].eg >= 0)
                 for (int k = 0; k < nk; ++k)
                     if (run.runs(k, il)) egu.push_back({L[(size_t) il].eg, k});
-        const size_t eg_per = (size_t) (pk.eg_ngram - 1) * pk.eg_heads * (eg_rb + pk.eg_hd / 32);
+        const size_t eg_per = (size_t) (pk.eg_ngram - 1) * pk.eg_heads * (eg_rb + eg_sb);
         auto read_eg = [this, &c, &run, &egu, eg_per](size_t u) {
             if (u >= 2) cudaEventSynchronize(c.eg_ev[u % 2]);
             const int li = egu[u].first, k = egu[u].second;
@@ -12662,7 +12664,7 @@ struct Model::Impl {
         for (const Layer& l0 : L)
             for (int m = 0; m < l0.nm; ++m)
                 if (member(l0, m).dev == di && !l0.mtp && l0.eg >= 0) egs.push_back(l0.eg);
-        const size_t eg_per = (size_t) (pk.eg_ngram - 1) * pk.eg_heads * (eg_rb + pk.eg_hd / 32);
+        const size_t eg_per = (size_t) (pk.eg_ngram - 1) * pk.eg_heads * (eg_rb + eg_sb);
         auto read_eg = [this, &c, &run, &egs, eg_per](int k) {
             if (k >= 2) cudaEventSynchronize(c.eg_ev[k % 2]);
             for (int li : egs)
@@ -14569,16 +14571,19 @@ struct Model::Impl {
         // Engram
         if (l.eg >= 0) {
             const int cols = (pk.eg_ngram - 1) * pk.eg_heads, ehd = pk.eg_hd;
-            const size_t per = (size_t) cols * (eg_rb + ehd / 32);
+            const size_t per = (size_t) cols * (eg_rb + eg_sb);
             eg_finish(*eg_win[(size_t) l.eg]);   // (asked for when the window began)
             uint8_t* src = h_eg + (size_t) l.eg * eg_cap * per;
             for (int t = 0; t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]
                 CK(cudaMemcpyAsync(d.eg_rows + (size_t) t * cols * eg_rb, src + (size_t) t * per, (size_t) cols * eg_rb,
                                    cudaMemcpyHostToDevice, s));
-            uint8_t* sc = d.eg_rows + (size_t) T * cols * eg_rb;
-            for (int t = 0; t < T; ++t)
-                CK(cudaMemcpyAsync(sc + (size_t) t * cols * (ehd / 32), src + (size_t) t * per + (size_t) cols * eg_rb,
-                                   (size_t) cols * (ehd / 32), cudaMemcpyHostToDevice, s));
+            uint8_t* sc = nullptr;
+            if (eg_sb > 0) {
+                sc = d.eg_rows + (size_t) T * cols * eg_rb;
+                for (int t = 0; t < T; ++t)
+                    CK(cudaMemcpyAsync(sc + (size_t) t * cols * eg_sb, src + (size_t) t * per + (size_t) cols * eg_rb,
+                                       (size_t) cols * eg_sb, cudaMemcpyHostToDevice, s));
+            }
             engram_dequant(d.eg_rows, sc, T * cols, ehd, d.eg_x, s, (int) eg_fmt[(size_t) l.eg], eg_rb);
             dump_sub(d, "eg_rows", l.il, p0, T, d.eg_rows, (size_t) T * cols * eg_rb);
             dump_sub(d, "eg_x", l.il, p0, T, d.eg_x, (size_t) T * cols * ehd * 4);
