@@ -23312,7 +23312,7 @@
    ],
    "status": "opt-in",
    "owner": "",
-   "note": "HIP: a strided grouped-expert call (decode's) runs as a full call, so it takes the card's layout (mode 8 under STRATA_RDNA23) instead of layout 0 / EXPDEC. =1 every layer, =2 only layers EXPDEC does not cover (keeps the bits). [docs/EXPERTDEC.md]",
+   "note": "HIP: a strided grouped-expert call (decode's) runs as a full call, so it takes the card's layout (mode 8 under STRATA_RDNA23) instead of layout 0 / EXPDEC. =1 every layer, =2 only layers EXPDEC does not cover (keeps the bits). Also gives mode 8's IQ gate/up at n_embd 2048 16-byte copies (the same bits). [docs/EXPERTDEC.md]",
    "retire_after": "",
    "retired_in": ""
   },

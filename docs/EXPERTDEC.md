@@ -41,7 +41,8 @@ On HIP, a decode call that strides (`grid_groups` < the cap: the experts of one 
 0, so it runs EXPDEC where EXPDEC covers the format. Two opt-in switches change that:
 
 - `STRATA_HIP_EXP_STRIDED8` runs such a call as a full call over the cap, so it takes the card's layout (mode 8 under
-  `STRATA_RDNA23`): `=1` for every layer, `=2` only for a layer EXPDEC does not cover (the same bits as before);
+  `STRATA_RDNA23`): `=1` for every layer, `=2` only for a layer EXPDEC does not cover (the same bits as before). With it on,
+  mode 8's gate/up of the IQ formats at n_embd 2048 copies its inputs and codebooks 16 bytes at a time (the same bits);
 - `STRATA_HIP_EXP8_EXPDEC_DOWN=1` lets a mode 7 / 8 call take EXPDEC's down for a covered format: mode 8's gate/up (the
   same bits as the plain gate/up) + EXPDEC's down.
 
