@@ -535,7 +535,9 @@ public:
     }
 
     bool init(const std::string& engram_path, std::string& err) {
+        const bool tr = std::getenv("HY4S_TRACE_INIT") != nullptr;
         const int T = Tc;
+        if (tr) fprintf(stderr, "[trace] init:1 allocs T=%d\n", T);
         d_ids = dalloc<int32_t>(T);
         d_step = dalloc<StepParams>(1);
         h_step = halloc<StepParams>(1);
@@ -632,14 +634,18 @@ public:
         register_dq_scratch(dq_buf, DQ_HALVES);
 
         // Engram (native GGUF Shard 2 FP8 E4M3 with SHA-256 verification OR legacy .strata)
+        if (tr) fprintf(stderr, "[trace] init:2 engram is_gguf=%d engram_path='%s' s2='%s'\n", (int)g.is_gguf, engram_path.c_str(), g.gguf.shard2_path.c_str());
         if (g.is_gguf) {
+            emeta.layers.resize(4);
             for (int mo = 0; mo < 4; ++mo) emeta.layers[mo] = g.gguf.engram_meta.layers[mo];
-            const std::string ep_path = !engram_path.empty() ? engram_path : g.gguf.shard2_path;
+            const bool disable_eng = (engram_path == "__NONE__");
+            const std::string ep_path = disable_eng ? std::string() : (!engram_path.empty() ? engram_path : g.gguf.shard2_path);
             if (!ep_path.empty()) {
                 if (!gguf_eng.open(ep_path, g.gguf.engram_meta, err)) return false;
                 engram_ready = true;
                 gguf_engram_ready = true;
             }
+            if (tr) fprintf(stderr, "[trace] init:3 engram tensors\n");
             auto ensure_f32 = [&](const std::string& nm, size_t n_elems) -> float* {
                 const hy4::TInfo& info = ti(nm);
                 if (info.fmt == FMT_F32 || info.fmt == FMT_GGUF_F32) {
@@ -711,6 +717,7 @@ public:
         er_h = dalloc<half>((size_t)Tc * 1536);
         ep_alloc();
         build_fuse();
+        if (g.is_gguf) gguf_kern::prealloc_xe2_dec_scratch();
 
         // Enable SYCL command_graph when supported by device & runtime (HY4S_GRAPH=0 disables)
 #if HY4S_HAS_GRAPH

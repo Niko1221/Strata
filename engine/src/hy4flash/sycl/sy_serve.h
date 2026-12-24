@@ -279,7 +279,7 @@ inline int hy4s_serve_main(const ServeOpts& o) {
         r.kv_host_above = o.kv_host_above;
         r.kv_fmt = o.kv_fmt;
         r.expert_act = 1;
-        if (!r.init(o.no_engram ? std::string() : o.engram, err)) {
+        if (!r.init(o.no_engram ? std::string("__NONE__") : o.engram, err)) {
             proto("ERR init: %s", err.c_str());
             return 1;
         }
@@ -336,7 +336,11 @@ inline int hy4s_serve_main(const ServeOpts& o) {
         int eff_k = o.spec.K;
         if (use_spec) {
             SpecCfg sc = o.spec;
-            if (df.is_v21 && !o.spec_k_explicit) sc.K = 7;  // DFly2.1 block_size=8 -> kMaxK=7 default!
+            if (df.is_v21 && !o.spec_k_explicit) {
+                // RAM/SSD expert offload: K=3 avoids multiplying CPU/SSD miss I/O; VRAM-resident (>=70%): K=7!
+                const bool offload_heavy = gexp.active() && (gexp.vram_slots() * 10 < 7 * 41 * 512);
+                sc.K = offload_heavy ? 3 : 7;
+            }
             eff_k = sc.K;
             spec.reset(new Spec(r, df, sc));
             spec_set_batch_invariant();

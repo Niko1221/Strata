@@ -97,13 +97,22 @@ struct SyMtp42 {
     }
 
     bool init(std::string& err, bool use_q8_on_load = true) {
-        if (!r.g.is_gguf || !r.g.gguf.gf || !r.g.gguf.has_blk42_mtp) {
+        if (!r.g.is_gguf || !r.g.gguf.has_blk42_mtp) {
             err = "model has no built-in blk.42 MTP layer";
             return false;
         }
         quant_q8 = use_q8_on_load;
         const bool use_xe2 = xe2::esimd_enabled();
-        const auto& gf = *r.g.gguf.gf;
+        std::unique_ptr<strata::GgufFile> owned_gf;
+        if (!r.g.gguf.gf) {
+            try {
+                owned_gf = std::make_unique<strata::GgufFile>(r.g.gguf.shard1_path);
+            } catch (const std::exception& e) {
+                err = std::string("blk.42 MTP open failed: ") + e.what();
+                return false;
+            }
+        }
+        const auto& gf = r.g.gguf.gf ? *r.g.gguf.gf : *owned_gf;
 
         struct Item {
             const strata::TensorInfo* gt = nullptr;

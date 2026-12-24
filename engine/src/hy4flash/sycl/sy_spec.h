@@ -123,6 +123,7 @@ public:
 
     bool plain_step(std::vector<int32_t>& tok, int a, int& nx, std::string& err, const SampleOpts* samp = nullptr, std::mt19937_64* rng = nullptr) {
         if (!r.forward_chunk(tok.data(), a, 1, err)) return false;
+        if (r.gguf_engram_ready) r.gguf_eng.advance_carry(tok.data(), a + 1);
         r.head(1, 0);
         d.snap_h(0);
         nx = sample_host_row0(samp, tok, rng);

@@ -293,12 +293,11 @@ inline void mla_attend_quant(int kv_fmt, const half* qa, const uint8_t* cache, c
 //   W_kb: GGUF [192, 512, NH] -> rows are (h*512 + c), 192 elements per row (Q8_0 / BF16 / F16 / F32)
 //   W_vb: GGUF [512, 256, NH] -> rows are (h*256 + v), 512 elements per row (Q8_0 / BF16 / F16 / F32)
 // -----------------------------------------------------------------------------
-inline void mla_prep_q_gguf(int fmt, const void* W_kb_v, const float* q_b, half* qa,
-                            int M, int NH, int p0_host, const StepParams* d_step, bool use_dfly_a,
-                            float theta, TreePos tp_host = {}) {
-    const uint8_t* W_kb = static_cast<const uint8_t*>(W_kb_v);
-    const size_t rb = gguf_row_bytes(fmt, MLA_NOPE);
-    // 1 WG (256 threads = 8 SG32) per (head, c_block of 8 latent cols) -> 1 SG32 computes 1 latent col c in [0..511] across all M tokens!
+template <int FMT>
+inline void mla_prep_q_gguf_t(const uint8_t* W_kb, const float* q_b, half* qa,
+                              int M, int NH, int p0_host, const StepParams* d_step, bool use_dfly_a,
+                              float theta, TreePos tp_host) {
+    const size_t rb = gguf_row_bytes(FMT, MLA_NOPE);
     Q().submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<2>(sycl::range<2>(NH, (MLA_KV_LORA / 8) * 256), sycl::range<2>(1, 256)),
                        [=](sycl::nd_item<2> it) REQD_SG32 {
@@ -314,20 +313,19 @@ inline void mla_prep_q_gguf(int fmt, const void* W_kb_v, const float* q_b, half*
             for (int t = 0; t < M; ++t) {
                 const float* qn = q_b + (static_cast<size_t>(t) * NH + hh) * MLA_QHEAD;
                 float acc = 0.0f;
-                if (fmt == FMT_GGUF_Q8_0) {
-                    // 192 = 6 Q8_0 blocks of 32
+                if constexpr (FMT == FMT_GGUF_Q8_0) {
                     for (int b = 0; b < 6; ++b) {
                         const uint8_t* blk = row + static_cast<size_t>(b) * 34;
                         const float d = h2f_bits(ld16(blk));
                         acc += (d * static_cast<float>(static_cast<int8_t>(blk[2 + lane]))) * qn[b * 32 + lane];
                     }
-                } else if (fmt == FMT_GGUF_BF16) {
+                } else if constexpr (FMT == FMT_GGUF_BF16) {
                     const uint16_t* wb = reinterpret_cast<const uint16_t*>(row);
                     for (int k = lane; k < MLA_NOPE; k += 32) {
                         const float wv = sycl::bit_cast<float>(static_cast<uint32_t>(wb[k]) << 16);
                         acc += wv * qn[k];
                     }
-                } else if (fmt == FMT_GGUF_F16) {
+                } else if constexpr (FMT == FMT_GGUF_F16) {
                     const half* wh = reinterpret_cast<const half*>(row);
                     for (int k = lane; k < MLA_NOPE; k += 32) acc += static_cast<float>(wh[k]) * qn[k];
                 } else {
@@ -338,7 +336,6 @@ inline void mla_prep_q_gguf(int fmt, const void* W_kb_v, const float* q_b, half*
                 if (lane == 0) {
                     qa[(static_cast<size_t>(t) * NH + hh) * MLA_ROW + c] = static_cast<half>(sum);
                 }
-                // Apply RoPE to the 64-dim PE tail once per head (cb == 0, wave == 0)
                 if (cb == 0 && wave == 0) {
                     const int rope_pos = p0 + (tree_on ? static_cast<int>(d_step ? d_step->tree.depth[t] : tp_host.depth[t]) : t);
                     const float freq = 1.0f / sycl::pow(theta, static_cast<float>(2 * lane) / 64.0f);
@@ -353,6 +350,16 @@ inline void mla_prep_q_gguf(int fmt, const void* W_kb_v, const float* q_b, half*
             }
         });
     });
+}
+
+inline void mla_prep_q_gguf(int fmt, const void* W_kb_v, const float* q_b, half* qa,
+                            int M, int NH, int p0_host, const StepParams* d_step, bool use_dfly_a,
+                            float theta, TreePos tp_host = {}) {
+    const uint8_t* W_kb = static_cast<const uint8_t*>(W_kb_v);
+    if (fmt == FMT_GGUF_Q8_0)      mla_prep_q_gguf_t<FMT_GGUF_Q8_0>(W_kb, q_b, qa, M, NH, p0_host, d_step, use_dfly_a, theta, tp_host);
+    else if (fmt == FMT_GGUF_BF16) mla_prep_q_gguf_t<FMT_GGUF_BF16>(W_kb, q_b, qa, M, NH, p0_host, d_step, use_dfly_a, theta, tp_host);
+    else if (fmt == FMT_GGUF_F16)  mla_prep_q_gguf_t<FMT_GGUF_F16>(W_kb, q_b, qa, M, NH, p0_host, d_step, use_dfly_a, theta, tp_host);
+    else                           mla_prep_q_gguf_t<FMT_GGUF_F32>(W_kb, q_b, qa, M, NH, p0_host, d_step, use_dfly_a, theta, tp_host);
 }
 
 inline void mla_vup_gguf(int fmt, const void* W_vb_v, const half* ctx, const float* gate,

@@ -14,8 +14,8 @@ cmake_minimum_required(VERSION 3.24)
 get_filename_component(_hy4_engine_root "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
 get_filename_component(_hy4_run_root    "${CMAKE_CURRENT_SOURCE_DIR}/../run" ABSOLUTE)
 
-set(STRATA_SYCL_AOT "bmg-g31,bmg-g21,acm-g10,spir64" CACHE STRING
-    "SYCL AOT targets (e.g. bmg-g31,bmg-g21,acm-g10,spir64 or bmg-g31,bmg-g21 or acm-g10,spir64)")
+set(STRATA_SYCL_AOT "bmg-g31,bmg-g21,spir64" CACHE STRING
+    "SYCL AOT targets (default bmg-g31,bmg-g21,spir64: native Xe2 AOT + spir64 JIT for Alchemist/Core Ultra)")
 set(STRATA_SYCL_LINK_JOBS "8" CACHE STRING "Parallel SYCL AOT link jobs")
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
@@ -30,8 +30,11 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
       endif()
     endif()
   endif()
-  project(strata-hy4-sycl VERSION ${_hy4_version} LANGUAGES CXX)
+  project(strata-hy4-sycl VERSION ${_hy4_version} LANGUAGES C CXX)
   add_compile_definitions(HY4_VERSION="${PROJECT_VERSION}" STRATA_VERSION="${PROJECT_VERSION}")
+  if(WIN32)
+    add_compile_definitions(NOMINMAX _CRT_SECURE_NO_WARNINGS)
+  endif()
   set(CMAKE_CXX_STANDARD 20)
   set(CMAKE_CXX_STANDARD_REQUIRED ON)
   set(CMAKE_CXX_EXTENSIONS OFF)
@@ -70,12 +73,12 @@ if(_hy4_aot_devs)
   if(_hy4_with_spir64)
     list(APPEND _hy4_sycl_compile -fsycl-targets=spir64_gen,spir64)
     list(APPEND _hy4_sycl_link    -fsycl-targets=spir64_gen,spir64
-      -Xsycl-target-backend=spir64_gen "-device ${_hy4_aot_devs} -options -cl-fp32-correctly-rounded-divide-sqrt"
+      -Xsycl-target-backend=spir64_gen "-device ${_hy4_aot_devs} -options \"-cl-fp32-correctly-rounded-divide-sqrt -ze-intel-enable-auto-large-GRF-mode\""
       -Xsycl-target-backend=spir64 "-cl-fp32-correctly-rounded-divide-sqrt -ze-opt-greater-than-4GB-buffer-required")
   else()
     list(APPEND _hy4_sycl_compile -fsycl-targets=spir64_gen)
     list(APPEND _hy4_sycl_link    -fsycl-targets=spir64_gen
-      -Xsycl-target-backend=spir64_gen "-device ${_hy4_aot_devs} -options -cl-fp32-correctly-rounded-divide-sqrt")
+      -Xsycl-target-backend=spir64_gen "-device ${_hy4_aot_devs} -options \"-cl-fp32-correctly-rounded-divide-sqrt -ze-intel-enable-auto-large-GRF-mode\"")
   endif()
   if(STRATA_SYCL_LINK_JOBS GREATER 1)
     list(APPEND _hy4_sycl_link -fsycl-max-parallel-link-jobs=${STRATA_SYCL_LINK_JOBS})
@@ -93,9 +96,24 @@ else()
   set(_hy4_msvc_frontend OFF)
 endif()
 
-# ---- Optional zstd (for legacy .strata compatibility) ----
-find_library(_hy4_zstd_lib NAMES zstd libzstd zstd_static)
-find_path(_hy4_zstd_inc NAMES zstd.h)
+# ---- Bundled zstd-dec (zero external DLL dependency on Windows & Linux for legacy .strata) ----
+set(_hy4_zstd_dir "${_hy4_engine_root}/third_party/zstd-dec")
+set(_hy4_zstd_lib "")
+set(_hy4_zstd_inc "")
+if(EXISTS "${_hy4_zstd_dir}/zstd.h")
+  file(GLOB _hy4_zstd_srcs
+    "${_hy4_zstd_dir}/common/*.c"
+    "${_hy4_zstd_dir}/decompress/*.c"
+  )
+  add_library(strata_hy4_zstd_dec STATIC ${_hy4_zstd_srcs})
+  target_include_directories(strata_hy4_zstd_dec PUBLIC "${_hy4_zstd_dir}" PRIVATE "${_hy4_zstd_dir}/common" "${_hy4_zstd_dir}/decompress")
+  target_compile_definitions(strata_hy4_zstd_dec PRIVATE ZSTD_DISABLE_ASM=1)
+  set(_hy4_zstd_lib strata_hy4_zstd_dec)
+  set(_hy4_zstd_inc "${_hy4_zstd_dir}")
+else()
+  find_library(_hy4_zstd_lib NAMES zstd libzstd zstd_static)
+  find_path(_hy4_zstd_inc NAMES zstd.h)
+endif()
 
 # ---- Optional oneMKL SYCL BLAS (fast dense prefill GEMM when installed) ----
 set(_hy4_mkl_libs "")

@@ -363,10 +363,13 @@ int main(int argc, char** argv) {
         r.expert_act = expert_act;
         r.kv_fmt = kv_fmt;
         r.kv_host_above = kv_host_above >= 0 ? kv_host_above : (caps.global_mem >= (24ull << 30) ? 131072 : 24000);
-        if (!r.init(no_engram ? std::string() : engram, err)) {
+        const bool trace_init = std::getenv("HY4S_TRACE_INIT") != nullptr;
+        if (trace_init) fprintf(stderr, "[trace] before r.init (T0=%d max_ctx=%d Tc=%d)\n", T0, max_ctx, Tc);
+        if (!r.init(no_engram ? std::string("__NONE__") : engram, err)) {
             fprintf(stderr, "init: %s\n", err.c_str());
             return 1;
         }
+        if (trace_init) fprintf(stderr, "[trace] after r.init, before gexp.init\n");
         // Size VRAM expert cache + unified CPU expert pool BEFORE DFly2 (reserving 16 MiB for DFly2 in BOTH plain and DFly2)
         // so plain and DFly2 ALWAYS receive the exact same VRAM slot count -> 100% bitwise plain == DFly2 even with adaptive=1!
         if (scfg.check || wincheck > 0 || detcheck > 0) hy4s_setenv("HY4S_VRAM_STATIC", "1", 1);
@@ -394,7 +397,11 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "dfly: %s\n", err.c_str());
                 return 1;
             }
-            if (df.is_v21 && !spec_k_explicit) scfg.K = 7;
+            if (df.is_v21 && !spec_k_explicit) {
+                // RAM/SSD expert offload: K=3 avoids multiplying CPU/SSD miss I/O; VRAM-resident (>=70%): K=7!
+                const bool offload_heavy = gexp.active() && (gexp.vram_slots() * 10 < 7 * 41 * 512);
+                scfg.K = offload_heavy ? 3 : 7;
+            }
             fprintf(stderr, "[%s] drafter ready (K=%d%s, rv=%d), device allocated %.2f GiB\n",
                     df.is_v21 ? "dfly2.1" : "dfly2", scfg.K, scfg.adaptive ? " adaptive" : " fixed", scfg.rv, dev_bytes_allocated() / 1073741824.0);
         }
@@ -708,6 +715,9 @@ int main(int argc, char** argv) {
     } catch (const sycl::exception& e) {
         fprintf(stderr, "SYCL exception: %s\n", e.what());
         return 4;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "Exception: %s\n", e.what());
+        return 5;
     }
     return 0;
 }

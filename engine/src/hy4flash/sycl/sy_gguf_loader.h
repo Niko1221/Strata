@@ -215,7 +215,7 @@ inline bool parse_gguf_hy41_geometry(const strata::GgufFile& f, hy4::Manifest& m
     c.hidden = static_cast<int>(get_u("hy_v4_flash.embedding_length", 3072));
     c.vocab = static_cast<int>(get_u("hy_v4_flash.vocab_size", 120832));
     c.n_experts = static_cast<int>(get_u("hy_v4_flash.expert_count", 512));
-    c.topk = static_cast<int>(get_u("hy_v4_flash.expert_used_count", 16));
+    c.top_k = static_cast<int>(get_u("hy_v4_flash.expert_used_count", 16));
     c.q_lora = static_cast<int>(get_u("hy_v4_flash.attention.q_lora_rank", 1024));
     c.kv_lora = static_cast<int>(get_u("hy_v4_flash.attention.kv_lora_rank", 512));
     c.window = static_cast<int>(get_u("hy_v4_flash.attention.sliding_window", 512));

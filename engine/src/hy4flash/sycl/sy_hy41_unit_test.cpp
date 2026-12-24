@@ -117,8 +117,8 @@ static void test_engram_carry() {
 }
 
 static void test_iq_tables() {
-    CHECK(gguf_tables::iq2xxs_grid_host() != nullptr, "iq2xxs grid host");
-    CHECK(gguf_tables::iq3xxs_grid_host() != nullptr, "iq3xxs grid host");
+    CHECK(gguf_host_tables().iq2xxs_grid != nullptr, "iq2xxs grid host");
+    CHECK(gguf_host_tables().iq3xxs_grid != nullptr, "iq3xxs grid host");
     printf("[PASS] Cleanroom IQ2_XXS / IQ3_XXS lookup tables\n");
 }
 

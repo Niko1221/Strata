@@ -287,6 +287,9 @@ struct SyModel {
             dev_bytes_total += sz;
         }
         if (pack_buf) sycl::free(pack_buf, Q());
+        // Release the 60+ GiB Shard-1 mmap right after trunk upload so Windows/Linux working set
+        // stays free for the Tier-3 RAM expert pool (SyGgufExperts uses direct positional I/O via saved offsets)!
+        gguf.gf.reset();
         t_load = now_s() - t0;
         fprintf(stderr, "[load-gguf] Hy4.1-%s trunk %.2f GiB -> %.2f GiB VRAM (+ %.2f GiB pinned host) in %zu slabs, %zu tensors (%zu BF16->Q8_0, %zu Xe2-packed), %.1f s\n",
                 gguf.quant_label.c_str(), trunk_bytes / 1073741824.0, dev_bytes_total / 1073741824.0,

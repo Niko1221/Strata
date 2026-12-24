@@ -766,50 +766,48 @@ HY4_XE2_FN void mac_min(es::simd<float, NA>& acc, int at, es::simd<uint32_t, 32>
 }
 
 // -----------------------------------------------------------------------------
-// Decode Core: 16 rows x K x R tokens (R in 1..4)
+// Decode Core: 16 rows x K x R tokens (R in 1..4) — Streaming 0-Spill GRF128
+// Loads only tile header + 1 sub-block at a time (never buffers full 3.4 KB tile).
 // -----------------------------------------------------------------------------
-template <class F, int U, int R>
-HY4_XE2_FN void decode_tiles(es::simd<float, 16 * R>& acc, es::simd<uint32_t, U * F::TB / 4>& c,
-                             const es::simd<uint64_t, R> act, int t, int kp, typename F::Regs& regs) {
-    constexpr int CW = U * F::TW;
-    es::simd<int8_t, CW * R> q;
-    es::simd<uint32_t, 8 * R> rec;
+template <class F, int R>
+HY4_XE2_FN void decode_tile_stream(es::simd<float, 16 * R>& acc, const uint8_t* p,
+                                   const es::simd<uint64_t, R> act, int t, int kp, typename F::Regs& regs) {
+    es::simd<uint32_t, F::PR> prep;
+    es::simd<float, 16> dm(0.0f);
+    es::simd<uint32_t, 32> m_vec(0u);
+    {
+        es::simd<uint32_t, F::HB / 4> head = ld_run<F::HB / 4, true>(p);
+        prep = F::prepare(head);
+        if constexpr (F::MINS) F::mins(head, dm, m_vec);
+    }
+    es::simd<uint32_t, 8 * R> rec(0u);
     urange<R>([&](auto r) HY4_XE2_LAMBDA {
         const uint8_t* a = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(static_cast<uint64_t>(act[r])));
-        es::simd<uint32_t, CW / 4> qw = ld_cached<uint32_t, CW / 4>(a + static_cast<size_t>(t) * F::TW);
-        q.template select<CW, 1>(CW * r) = qw.template bit_cast_view<int8_t>();
         if constexpr (F::A != ActKind::Q8_K) {
-            rec.template select<CW / 32, 1>(8 * r) = ld_cached<uint32_t, CW / 32>(a + kp + static_cast<size_t>(t) * (F::TW / 32 * 4));
+            rec.template select<F::TW / 32, 1>(8 * r) = ld_cached<uint32_t, F::TW / 32>(a + kp + static_cast<size_t>(t) * (F::TW / 32 * 4));
         } else {
             rec.template select<8, 1>(8 * r) = ld_cached<uint32_t, 8>(a + kp + static_cast<size_t>(t) * 32);
         }
     });
-    urange<U>([&](auto u) HY4_XE2_LAMBDA {
-        constexpr int base = u * F::TB / 4;
-        es::simd<uint32_t, F::HB / 4> head = c.template select<F::HB / 4, 1>(base);
-        es::simd<uint32_t, F::PR> prep = F::prepare(head);
-        urange<F::TW / 32>([&](auto b) HY4_XE2_LAMBDA {
-            constexpr int sb = u * (F::TW / 32) + b;
-            es::simd<uint32_t, F::WD> w = expand_w<F, b>(
-                es::simd<uint32_t, F::SB / 4>(c.template select<F::SB / 4, 1>(base + F::HB / 4 + b * (F::SB / 4))),
-                regs, prep);
-            es::simd<int8_t, 32 * R> a;
-            es::simd<float, R> d;
-            urange<R>([&](auto r) HY4_XE2_LAMBDA {
-                a.template select<32, 1>(32 * r) = q.template select<32, 1>(CW * r + 32 * sb);
-                d.template select<1, 1>(r) = rec.template bit_cast_view<float>().template select<1, 1>(8 * r + (F::A != ActKind::Q8_K ? static_cast<int>(sb) : 4));
-            });
-            es::simd<float, 16 * F::NG> s, nb;
-            sub_scales<F, b>(prep, s, nb);
-            mac_sub<F, R, 1>(acc, 0, w, s, nb, a, d);
+    urange<F::TW / 32>([&](auto b) HY4_XE2_LAMBDA {
+        es::simd<uint32_t, F::SB / 4> raw_sb = ld_run<F::SB / 4, true>(p + F::HB + static_cast<int>(b) * F::SB);
+        es::simd<uint32_t, F::WD> w = expand_w<F, b>(raw_sb, regs, prep);
+        es::simd<int8_t, 32 * R> a_sub;
+        es::simd<float, R> d;
+        const size_t q_off = (static_cast<size_t>(t) * (F::TW / 32) + static_cast<int>(b)) * 32;
+        urange<R>([&](auto r) HY4_XE2_LAMBDA {
+            const uint8_t* ap = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(static_cast<uint64_t>(act[r])));
+            es::simd<uint32_t, 8> qw = ld_cached<uint32_t, 8>(ap + q_off);
+            a_sub.template select<32, 1>(32 * r) = qw.template bit_cast_view<int8_t>();
+            d.template select<1, 1>(r) = rec.template bit_cast_view<float>().template select<1, 1>(8 * r + (F::A != ActKind::Q8_K ? static_cast<int>(b) : 4));
         });
-        if constexpr (F::MINS) {
-            es::simd<float, 16> dm;
-            es::simd<uint32_t, 32> m;
-            F::mins(head, dm, m);
-            mac_min<R, 1>(acc, 0, m, dm, rec);
-        }
+        es::simd<float, 16 * F::NG> s, nb;
+        sub_scales<F, b>(prep, s, nb);
+        mac_sub<F, R, 1>(acc, 0, w, s, nb, a_sub, d);
     });
+    if constexpr (F::MINS) {
+        mac_min<R, 1>(acc, 0, m_vec, dm, rec);
+    }
 }
 
 template <class F, int R, Prefetch PF>
@@ -818,25 +816,16 @@ HY4_XE2_FN es::simd<float, 16 * R> gemv16(const uint8_t* w, int K, int r0,
                                           int part = 0, int parts = 1) {
     const int nt = tiles_k<F>(K);
     const int kp = pad_to(K, 256);
-    const int steps = (nt + F::U - 1) / F::U;
-    int t = (steps * part) / parts * F::U;
-    const int e = (steps * (part + 1)) / parts * F::U;
-    const int end = e < nt ? e : nt;
+    int t = (nt * part) / parts;
+    const int end = (nt * (part + 1)) / parts;
     const uint8_t* p = w + static_cast<size_t>(r0 / 16) * panel_stride_t<F>(K) + static_cast<size_t>(t) * F::TB;
     es::simd<float, 16 * R> acc(0.0f);
     typename F::Regs regs = F::setup(table);
-    for (; t + F::U <= end; t += F::U, p += F::U * F::TB) {
+    for (; t < end; ++t, p += F::TB) {
         if constexpr (PF != Prefetch::None) {
-            if (t + 2 * F::U <= end) pf_run<PF, F::U * F::TB>(p + F::U * F::TB);
+            if (t + 2 < end) pf_run<PF, F::TB>(p + 2 * F::TB);
         }
-        es::simd<uint32_t, F::U * F::TB / 4> c = ld_run<F::U * F::TB / 4, true>(p);
-        decode_tiles<F, F::U, R>(acc, c, act, t, kp, regs);
-    }
-    if constexpr (F::U > 1) {
-        for (; t < end; ++t, p += F::TB) {
-            es::simd<uint32_t, F::TB / 4> c = ld_run<F::TB / 4, true>(p);
-            decode_tiles<F, 1, R>(acc, c, act, t, kp, regs);
-        }
+        decode_tile_stream<F, R>(acc, p, act, t, kp, regs);
     }
     return acc;
 }
@@ -1063,29 +1052,28 @@ void launch_quant_grp(sycl::queue& q, const InT* x, uint8_t* act, int M, int K) 
             [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
                 const int id = static_cast<int>(it.get_global_id(0));
                 const int tg = id / nt, b = id % nt;
-                es::simd<int8_t, 2048> q8(0);
+                uint8_t* out = act + static_cast<size_t>(tg) * act_grp_stride(T, K);
+                const size_t kp = static_cast<size_t>(nt) * 256;
                 es::simd<float, 64> d8(0.0f);
                 es::simd<uint32_t, 64> r8(0u);
                 urange<8>([&](auto k) HY4_XE2_LAMBDA {
                     const int m = 8 * tg + k;
+                    es::simd<int8_t, 256> qb(0);
                     if (m < M) {
                         es::simd<float, 256> v = load256_cut<InT>(x + static_cast<size_t>(m) * K + b * 256, K - b * 256);
-                        es::simd<int8_t, 256> qb;
                         es::simd<float, 8> d;
                         es::simd<uint32_t, 8> rec;
                         quantize256<T>(v, qb, d, rec);
                         urange<8>([&](auto s) HY4_XE2_LAMBDA {
-                            q8.template select<32, 1>(256 * s + 32 * k) = qb.template select<32, 1>(32 * s);
                             d8.template select<1, 1>(8 * s + k) = d.template select<1, 1>(s);
                         });
                         r8.template select<8, 1>(8 * k) = rec;
                     }
-                });
-                uint8_t* out = act + static_cast<size_t>(tg) * act_grp_stride(T, K);
-                const size_t kp = static_cast<size_t>(nt) * 256;
-                urange<8>([&](auto s) HY4_XE2_LAMBDA {
-                    uint8_t* o = out + (static_cast<size_t>(b) * 8 + s) * 256;
-                    st<uint32_t, 64>(o, es::simd<uint32_t, 64>(q8.template bit_cast_view<uint32_t>().template select<64, 1>(64 * s)));
+                    es::simd<uint32_t, 64> qbw = qb.template bit_cast_view<uint32_t>();
+                    urange<8>([&](auto s) HY4_XE2_LAMBDA {
+                        uint8_t* o = out + (static_cast<size_t>(b) * 8 + s) * 256 + static_cast<size_t>(k) * 32;
+                        st<uint32_t, 8>(o, es::simd<uint32_t, 8>(qbw.template select<8, 1>(8 * s)));
+                    });
                 });
                 if constexpr (T != ActKind::Q8_K) {
                     st<float, 64>(out + (kp / 32) * 256 + static_cast<size_t>(b) * 256, d8);
@@ -1662,22 +1650,22 @@ void launch_grouped_moe_gu(sycl::queue& q, const GroupedMoeItem* items, int nite
                 const int pbase = item.pbase;
                 if (ntok <= 0 || !item.gate || !item.up) return;
                 const size_t astr = act_tok_stride(FGu::A, D);
-                for (int t0 = 0; t0 < ntok; t0 += 4) {
-                    const int rem = (ntok - t0 < 4) ? (ntok - t0) : 4;
-                    es::simd<uint64_t, 4> aptrs;
-                    urange<4>([&](auto r) HY4_XE2_LAMBDA {
+                for (int t0 = 0; t0 < ntok; t0 += 2) {
+                    const int rem = (ntok - t0 < 2) ? (ntok - t0) : 2;
+                    es::simd<uint64_t, 2> aptrs;
+                    urange<2>([&](auto r) HY4_XE2_LAMBDA {
                         const int pi = pbase + t0 + (static_cast<int>(r) < rem ? static_cast<int>(r) : 0);
                         aptrs.template select<1, 1>(r) = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(act_grp_all + static_cast<size_t>(pi) * astr));
                     });
-                    es::simd<float, 64> gx = gemv16<FGu, 4, Prefetch::None>(item.gate, D, r0, aptrs, table);
-                    es::simd<float, 64> ux = gemv16<FGu, 4, Prefetch::None>(item.up, D, r0, aptrs, table);
+                    es::simd<float, 32> gx = gemv16<FGu, 2, Prefetch::None>(item.gate, D, r0, aptrs, table);
+                    es::simd<float, 32> ux = gemv16<FGu, 2, Prefetch::None>(item.up, D, r0, aptrs, table);
                     if (clamp_lim > 0.0f) {
-                        gx = es::min<float>(gx, es::simd<float, 64>(clamp_lim));
-                        ux = es::min<float>(es::max<float>(ux, es::simd<float, 64>(-clamp_lim)), es::simd<float, 64>(clamp_lim));
+                        gx = es::min<float>(gx, es::simd<float, 32>(clamp_lim));
+                        ux = es::min<float>(es::max<float>(ux, es::simd<float, 32>(-clamp_lim)), es::simd<float, 32>(clamp_lim));
                     }
-                    es::simd<float, 64> e = es::exp2(es::simd<float, 64>(gx * -1.44269504f)) + 1.0f;
-                    es::simd<float, 64> out = gx * es::inv(e) * ux;
-                    urange<4>([&](auto r) HY4_XE2_LAMBDA {
+                    es::simd<float, 32> e = es::exp2(es::simd<float, 32>(gx * -1.44269504f)) + 1.0f;
+                    es::simd<float, 32> out = gx * es::inv(e) * ux;
+                    urange<2>([&](auto r) HY4_XE2_LAMBDA {
                         if (static_cast<int>(r) < rem) {
                             store_rows<16>(h_buf + static_cast<size_t>(pbase + t0 + r) * F, out.template select<16, 1>(16 * r), r0, F);
                         }
@@ -1712,15 +1700,15 @@ void launch_grouped_moe_dn(sycl::queue& q, const GroupedMoeItem* items, int nite
                 const int pbase = item.pbase;
                 if (ntok <= 0 || !item.down) return;
                 const size_t astr = act_tok_stride(FDn::A, F);
-                for (int t0 = 0; t0 < ntok; t0 += 4) {
-                    const int rem = (ntok - t0 < 4) ? (ntok - t0) : 4;
-                    es::simd<uint64_t, 4> aptrs;
-                    urange<4>([&](auto r) HY4_XE2_LAMBDA {
+                for (int t0 = 0; t0 < ntok; t0 += 2) {
+                    const int rem = (ntok - t0 < 2) ? (ntok - t0) : 2;
+                    es::simd<uint64_t, 2> aptrs;
+                    urange<2>([&](auto r) HY4_XE2_LAMBDA {
                         const int pi = pbase + t0 + (static_cast<int>(r) < rem ? static_cast<int>(r) : 0);
                         aptrs.template select<1, 1>(r) = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h_act_all + static_cast<size_t>(pi) * astr));
                     });
-                    es::simd<float, 64> out = gemv16<FDn, 4, Prefetch::None>(item.down, F, r0, aptrs, table);
-                    urange<4>([&](auto r) HY4_XE2_LAMBDA {
+                    es::simd<float, 32> out = gemv16<FDn, 2, Prefetch::None>(item.down, F, r0, aptrs, table);
+                    urange<2>([&](auto r) HY4_XE2_LAMBDA {
                         if (static_cast<int>(r) < rem) {
                             store_rows<16>(y_packed + static_cast<size_t>(pbase + t0 + r) * D, out.template select<16, 1>(16 * r), r0, D);
                         }
@@ -1870,12 +1858,11 @@ bool gemm_packed(sycl::queue& q, int fmt, const uint8_t* w_packed, const uint8_t
     const uint8_t* tbl = table_for_fmt(q, fmt);
     return dispatch_fmt_tag(fmt, [&](auto tag) {
         using F = decltype(tag);
-        // GRF128 0-spill tiles: 16x64 for M >= 64 (except Q6_K/Q3_K/IQ3_XXS which stay strictly 0-spill on 16x32 & 16x64).
-        if constexpr (std::is_same_v<F, FmtQ4K> || std::is_same_v<F, FmtQ8_0>) {
-            if (M >= 64) launch_gemm_packed_t<F, 1, 8>(q, w_packed, act_grp, y, M, N, K, tbl);
-            else         launch_gemm_packed_t<F, 1, 4>(q, w_packed, act_grp, y, M, N, K, tbl);
-        } else {
+        // Strictly 0-spill GRF128 prefill tiles: 16x32 (P=1,G=4) for Q8_0/Q4_K, 16x16 (P=1,G=2) for Q6_K/Q3_K/IQ2_XXS/IQ3_XXS.
+        if constexpr (std::is_same_v<F, FmtQ8_0>) {
             launch_gemm_packed_t<F, 1, 4>(q, w_packed, act_grp, y, M, N, K, tbl);
+        } else {
+            launch_gemm_packed_t<F, 1, 2>(q, w_packed, act_grp, y, M, N, K, tbl);
         }
     });
 }
@@ -1987,10 +1974,23 @@ void DenseScratch::ensure(sycl::queue& q, size_t need) {
     if (need <= act_bytes && act != nullptr) return;
     q.wait_and_throw();
     if (act) sycl::free(act, q);
-    act_bytes = std::max<size_t>(need, 4u << 20);
+    act_bytes = std::max<size_t>(need, 32u << 20);
     act = sycl::malloc_device<uint8_t>(act_bytes, q);
     if (!act) {
         std::fprintf(stderr, "[xe2] failed to allocate %zu B activation scratch\n", act_bytes);
+        std::abort();
+    }
+}
+
+void DenseScratch::ensure_dec(sycl::queue& q, size_t need) {
+    if (need <= act_dec_bytes && act_dec != nullptr) return;
+    // Allocate a generous 2 MiB decode buffer on first use (covers M<=8, K<=131072) so command_graph pointers never reallocate!
+    q.wait_and_throw();
+    if (act_dec) sycl::free(act_dec, q);
+    act_dec_bytes = std::max<size_t>(need, 2u << 20);
+    act_dec = sycl::malloc_device<uint8_t>(act_dec_bytes, q);
+    if (!act_dec) {
+        std::fprintf(stderr, "[xe2] failed to allocate %zu B decode activation scratch\n", act_dec_bytes);
         std::abort();
     }
 }
@@ -2000,6 +2000,11 @@ void DenseScratch::release(sycl::queue& q) {
         sycl::free(act, q);
         act = nullptr;
         act_bytes = 0;
+    }
+    if (act_dec) {
+        sycl::free(act_dec, q);
+        act_dec = nullptr;
+        act_dec_bytes = 0;
     }
 }
 
@@ -2014,11 +2019,11 @@ bool linear_gguf_xe2(sycl::queue& q, int fmt, const void* W, bool is_packed,
     if (is_packed && pack_supported(fmt, K)) {
         const ActKind ak = act_kind_for(fmt);
         if (M <= 8) {
-            scratch.ensure(q, static_cast<size_t>(M) * act_tok_stride(ak, K));
-            bool qok = X_f ? quantize_act_tokens(q, ak, X_f, scratch.act, M, K)
-                           : quantize_act_tokens_h(q, ak, X_h, scratch.act, M, K);
+            scratch.ensure_dec(q, static_cast<size_t>(M) * act_tok_stride(ak, K));
+            bool qok = X_f ? quantize_act_tokens(q, ak, X_f, scratch.act_dec, M, K)
+                           : quantize_act_tokens_h(q, ak, X_h, scratch.act_dec, M, K);
             if (!qok) return false;
-            return gemv_packed(q, fmt, static_cast<const uint8_t*>(W), scratch.act, Y, M, N, K);
+            return gemv_packed(q, fmt, static_cast<const uint8_t*>(W), scratch.act_dec, Y, M, N, K);
         } else {
             scratch.ensure(q, act_grp_bytes(ak, M, K));
             bool qok = X_f ? quantize_act_groups(q, ak, X_f, scratch.act, M, K)
@@ -2029,9 +2034,16 @@ bool linear_gguf_xe2(sycl::queue& q, int fmt, const void* W, bool is_packed,
     }
     // Raw un-repacked Q4_K / Q8_0 fallback on Xe2 ESIMD (no repacking needed)
     if (!is_packed && (fmt == FMT_GGUF_Q4_K || fmt == FMT_GGUF_Q8_0) && (K & 255) == 0) {
-        scratch.ensure(q, static_cast<size_t>(M) * act_tok_stride(ActKind::Q8_0, K));
-        bool qok = X_f ? quantize_act_tokens(q, ActKind::Q8_0, X_f, scratch.act, M, K)
-                       : quantize_act_tokens_h(q, ActKind::Q8_0, X_h, scratch.act, M, K);
+        uint8_t* abuf = nullptr;
+        if (M <= 8) {
+            scratch.ensure_dec(q, static_cast<size_t>(M) * act_tok_stride(ActKind::Q8_0, K));
+            abuf = scratch.act_dec;
+        } else {
+            scratch.ensure(q, static_cast<size_t>(M) * act_tok_stride(ActKind::Q8_0, K));
+            abuf = scratch.act;
+        }
+        bool qok = X_f ? quantize_act_tokens(q, ActKind::Q8_0, X_f, abuf, M, K)
+                       : quantize_act_tokens_h(q, ActKind::Q8_0, X_h, abuf, M, K);
         if (!qok) return false;
         const size_t ld = gguf_row_bytes(fmt, K);
         const int nt = (N + 15) / 16;
@@ -2040,7 +2052,7 @@ bool linear_gguf_xe2(sycl::queue& q, int fmt, const void* W, bool is_packed,
         for (int m0 = 0; m0 < M; ) {
             const int rem = M - m0;
             const int take = std::min(rem, 4);
-            const uint8_t* am = scratch.act + static_cast<size_t>(m0) * astr;
+            const uint8_t* am = abuf + static_cast<size_t>(m0) * astr;
             float* ym = Y + static_cast<size_t>(m0) * N;
             auto run_raw = [&](auto type_tag) {
                 constexpr int TV = decltype(type_tag)::value;

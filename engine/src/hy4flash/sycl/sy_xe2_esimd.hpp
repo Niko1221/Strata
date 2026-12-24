@@ -111,10 +111,14 @@ bool moe_prefill_grouped(sycl::queue& q, int gu_fmt, int dn_fmt,
                          int D, int F, float swiglu_clamp = 10.0f);
 
 // Scratch helper for dense linear_auto / GGUF dense calls (managed per-queue, avoids per-call allocs).
+// `act_dec` (fixed >= 2 MiB, never reallocated) serves M <= 8 so SYCL command_graph pointers NEVER dangle!
 struct DenseScratch {
     uint8_t* act = nullptr;
     size_t act_bytes = 0;
+    uint8_t* act_dec = nullptr;
+    size_t act_dec_bytes = 0;
     void ensure(sycl::queue& q, size_t need);
+    void ensure_dec(sycl::queue& q, size_t need);
     void release(sycl::queue& q);
 };
 

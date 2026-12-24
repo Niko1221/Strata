@@ -22,8 +22,7 @@ fi
 command -v icpx >/dev/null 2>&1 || { echo "build_hy4_sycl.sh: icpx not found (source oneAPI setvars.sh)" >&2; exit 2; }
 
 case "$ARCH_MODE" in
-    fat) AOT="bmg-g31,bmg-g21,acm-g10,spir64" ;;
-    bmg) AOT="bmg-g31,bmg-g21,spir64" ;;
+    fat|bmg) AOT="bmg-g31,bmg-g21,spir64" ;;
     acm) AOT="acm-g10,spir64" ;;
     *)
         echo "build_hy4_sycl.sh: unknown ARCH_MODE '$ARCH_MODE' (expected fat, bmg, or acm)" >&2

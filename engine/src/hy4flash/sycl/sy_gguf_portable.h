@@ -226,21 +226,26 @@ inline void linear_gguf_portable(int fmt, const void* Wv, int N, int K, const Ac
     const uint64_t* g2 = dt.iq2xxs_raw;
     const uint32_t* g3 = dt.iq3xxs_raw;
     switch (fmt) {
-#define HY4S_GLIN(F) \
+#define HY4S_GLIN_FAST(F) \
     case F: \
         if (M <= 8) k_linear_gguf_sg32<F, 8>(W, N, K, X, Y, M, g2, g3); \
         else        k_linear_gguf_sg32<F, 16>(W, N, K, X, Y, M, g2, g3); \
         break
-        HY4S_GLIN(FMT_GGUF_F32);
-        HY4S_GLIN(FMT_GGUF_F16);
-        HY4S_GLIN(FMT_GGUF_BF16);
-        HY4S_GLIN(FMT_GGUF_Q8_0);
-        HY4S_GLIN(FMT_GGUF_Q3_K);
-        HY4S_GLIN(FMT_GGUF_Q4_K);
-        HY4S_GLIN(FMT_GGUF_Q6_K);
-        HY4S_GLIN(FMT_GGUF_IQ2_XXS);
-        HY4S_GLIN(FMT_GGUF_IQ3_XXS);
-#undef HY4S_GLIN
+#define HY4S_GLIN_TIGHT(F) \
+    case F: \
+        k_linear_gguf_sg32<F, 4>(W, N, K, X, Y, M, g2, g3); \
+        break
+        HY4S_GLIN_FAST(FMT_GGUF_F32);
+        HY4S_GLIN_FAST(FMT_GGUF_F16);
+        HY4S_GLIN_FAST(FMT_GGUF_BF16);
+        HY4S_GLIN_FAST(FMT_GGUF_Q8_0);
+        HY4S_GLIN_TIGHT(FMT_GGUF_Q3_K);
+        HY4S_GLIN_TIGHT(FMT_GGUF_Q4_K);
+        HY4S_GLIN_TIGHT(FMT_GGUF_Q6_K);
+        HY4S_GLIN_TIGHT(FMT_GGUF_IQ2_XXS);
+        HY4S_GLIN_TIGHT(FMT_GGUF_IQ3_XXS);
+#undef HY4S_GLIN_FAST
+#undef HY4S_GLIN_TIGHT
         default:
             std::fprintf(stderr, "linear_gguf_portable: unsupported fmt %d\n", fmt);
             std::abort();
@@ -250,6 +255,12 @@ inline void linear_gguf_portable(int fmt, const void* Wv, int N, int K, const Ac
 inline xe2::DenseScratch& shared_xe2_scratch() {
     static xe2::DenseScratch sc;
     return sc;
+}
+
+inline void prealloc_xe2_dec_scratch() {
+    if (xe2::esimd_enabled()) {
+        shared_xe2_scratch().ensure_dec(Q(), 2u << 20);
+    }
 }
 
 // Unified GGUF linear entry: uses Wave-2/Wave-3 GRF128 Xe2 ESIMD XMX DPAS on bmg-g31/bmg-g21,
@@ -263,6 +274,10 @@ inline void linear_gguf_auto(int fmt, const void* W, bool is_xe2_packed,
     }
     if (X_f) linear_gguf_portable(fmt, W, N, K, X_f, Y, M);
     else     linear_gguf_portable(fmt, W, N, K, X_h, Y, M);
+}
+inline void linear_gguf_auto(int fmt, const void* W, int N, int K,
+                             const half* X_h, float* Y, int M, bool is_xe2_packed) {
+    linear_gguf_auto(fmt, W, is_xe2_packed, N, K, X_h, nullptr, Y, M);
 }
 
 // GGUF embedding lookup: token_embd.weight [V][3072] (Q8_0, BF16, F16, F32) -> 4-stream x[T][4][3072] or 1-stream out[T][3072].
@@ -305,7 +320,8 @@ inline void embed_rows_gguf(int fmt, const void* W, const int32_t* ids, float* o
 //   blk.{L}.attn_k_b.weight: [192, 512, NH] -> GGUF dim0=192, dim1=512, dim2=NH -> row r = (h*512 + c), col = k_nope in [0..191]!
 //   Wait: verify GGUF layout! In GGUF [ne0=192, ne1=512, ne2=NH] (for attn_k_b) means 512*NH rows of length 192 (transposed vs wk_b [NH][192][512])!
 //   And blk.{L}.attn_v_b.weight: [ne0=512, ne1=256, ne2=NH] means 256*NH rows of length 512 (exact match to wv_b [NH][256][512])!
-inline void dequant_gguf_kb_to_fp16(int fmt, const uint8_t* W_kb, half* wk_b /*[NH][192][512]*/, int NH) {
+inline void dequant_gguf_kb_to_fp16(int fmt, const void* W_kb_v, half* wk_b /*[NH][192][512]*/, int NH) {
+    const uint8_t* W_kb = static_cast<const uint8_t*>(W_kb_v);
     // Source W_kb has shape [NH][512][192] (rows of 192 elements), destination wk_b has shape [NH][192][512].
     const size_t rb = gguf_row_bytes(fmt, 192);
     Q().parallel_for(NR(static_cast<size_t>(NH) * 512, 192), [=](sycl::nd_item<1> it) {
@@ -329,7 +345,8 @@ inline void dequant_gguf_kb_to_fp16(int fmt, const uint8_t* W_kb, half* wk_b /*[
     });
 }
 
-inline void dequant_gguf_vb_to_fp16(int fmt, const uint8_t* W_vb, half* wv_b /*[NH][256][512]*/, int NH) {
+inline void dequant_gguf_vb_to_fp16(int fmt, const void* W_vb_v, half* wv_b /*[NH][256][512]*/, int NH) {
+    const uint8_t* W_vb = static_cast<const uint8_t*>(W_vb_v);
     // Source W_vb has shape [NH][256][512] (rows of 512 elements), exact match to wv_b [NH][256][512].
     const size_t rb = gguf_row_bytes(fmt, 512);
     Q().parallel_for(NR(static_cast<size_t>(NH) * 256, 256), [=](sycl::nd_item<1> it) {

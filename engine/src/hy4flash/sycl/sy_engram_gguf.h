@@ -290,10 +290,11 @@ inline void engram_apply_gguf(float* x, const float* kv /*[T][5][3072]*/,
                               const float* kvb /*[5][3072]*/, const float* egate /*[4][3072]*/,
                               const float* pre_gamma /*[3072]*/, const float* hcs /*[4][3072]*/,
                               const uint8_t* valid /*[T][16]*/, int T) {
-    static const float kq_eps = [] {
+    static const float s_kq_eps = [] {
         const char* e = std::getenv("HY4S_ENGRAM_KQ_EPS");
         return (e && e[0]) ? static_cast<float>(std::atof(e)) : kEngramKeyQueryEps;
     }();
+    const float kq_eps = s_kq_eps;
     Q().parallel_for(NR(static_cast<size_t>(T) * 4, 256), [=](sycl::nd_item<1> it) REQD_SG32 {
         float* sh = lmem<float, 32>(it);
         const int g = static_cast<int>(it.get_group(0));
@@ -361,7 +362,7 @@ inline void engram_hash_gguf(const GgufEngramMeta& m, int mo, const int32_t* tok
 
     auto fetch_prev = [&](int abs_pos) -> int32_t {
         if (abs_pos < 0) return -1;
-        if (carry && abs_pos < p0) {
+        if (carry && carry->pos == p0 && abs_pos < p0) {
             const int back = p0 - abs_pos;
             if (back == 1) return carry->prev2[1];
             if (back == 2) return carry->prev2[0];
@@ -408,7 +409,7 @@ inline void engram_hash_gguf_tree(const GgufEngramMeta& m, int mo, const int32_t
 
     auto fetch_hist = [&](int abs_pos) -> int32_t {
         if (abs_pos < 0) return -1;
-        if (carry && abs_pos < p0) {
+        if (carry && carry->pos == p0 && abs_pos < p0) {
             const int back = p0 - abs_pos;
             if (back == 1) return carry->prev2[1];
             if (back == 2) return carry->prev2[0];
