@@ -1438,6 +1438,16 @@ Options that change answers stay separate: `STRATA_SELECT_SIMT=1|2`, `STRATA_PA_
 (Q2_0 pack, 7.5 card only), `STRATA_PF_FUSED_Q2N=1` (the native Q2_0 pack's prompt experts on sm_80+, below) and
 `STRATA_BF16_TC=1` with `STRATA_XN_F16`.
 
+### Q3_K prompt experts on NVIDIA and AMD
+
+In a CUDA or HIP `q4_lite` build, set `STRATA_EXPERT_I8_KQUANTS=1` to let the tiled int8 prompt kernels handle
+Q3_K gate/up or down weights at 2,048 hidden and 512 expert features. This can change answers. Leave the variable
+unset or set it to `0` to keep the previous path. Other values also leave it off.
+
+Both projections must be supported. The usual prompt routing and Q4_K down restrictions still apply.
+`STRATA_EXPERT_I8=0`, `STRATA_Q4_OPT=0` and exact modes disable this path. Q3_K uses tiles 2 to 4 as shared
+memory allows, even when you request tile 5 or 8.
+
 ### Adaptive split top-k on Ada and 68-SM Ampere (opt-in)
 
 On a single-stage Qwen4 CUDA verifier (`q4_lite`), set `STRATA_TOPK_SPLIT_AT` to try split top-k when a decode
