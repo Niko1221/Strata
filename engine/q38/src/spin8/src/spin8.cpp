@@ -73,7 +73,7 @@ std::array<M16, 8> generators() noexcept {
     }
   return g;
 }
-const auto gamma = generators();
+const auto gamma_matrices = generators();
 bool view_ok(spin8_view v) {
   return v >= SPIN8_VECTOR && v <= SPIN8_SPIN_MINUS;
 }
@@ -168,7 +168,7 @@ spin8_status spin8_clifford_generators(double *out) {
   if (!out)
     return SPIN8_INVALID_ARGUMENT;
   for (size_t i = 0; i < 8; ++i)
-    std::copy(gamma[i].begin(), gamma[i].end(), out + i * 256);
+    std::copy(gamma_matrices[i].begin(), gamma_matrices[i].end(), out + i * 256);
   return SPIN8_OK;
 }
 spin8_status spin8_audit_matrix(const double *m, spin8_matrix_audit *out) {
@@ -239,11 +239,11 @@ spin8_status spin8_plan_audit(const spin8_plan *p, spin8_audit_report *out) {
       for (int j = 0; j < 8; ++j)
         u[(i + 8 * b) * 16 + j + 8 * b] = p->m[b + 1][i * 8 + j];
   for (int a = 0; a < 8; ++a) {
-    auto lhs = mul<16>(mul<16>(u, gamma[a]), transpose<16>(u));
+    auto lhs = mul<16>(mul<16>(u, gamma_matrices[a]), transpose<16>(u));
     for (int z = 0; z < 256; ++z) {
       double rhs = 0;
       for (int b = 0; b < 8; ++b)
-        rhs += p->m[0][b * 8 + a] * gamma[b][z];
+        rhs += p->m[0][b * 8 + a] * gamma_matrices[b][z];
       r.triality_max_error =
           std::max(r.triality_max_error, std::abs(lhs[z] - rhs));
     }
@@ -275,7 +275,7 @@ spin8_status spin8_plan_create(const spin8_plane *planes, size_t count,
     for (size_t i = 0; i < count; ++i) {
       const auto &f = planes[i];
       double c = std::cos(f.angle / 2), s = std::sin(f.angle / 2);
-      auto biv = mul<16>(gamma[f.a], gamma[f.b]);
+      auto biv = mul<16>(gamma_matrices[f.a], gamma_matrices[f.b]);
       auto rotor = identity<16>();
       for (int j = 0; j < 256; ++j)
         rotor[j] = c * rotor[j] - s * biv[j];
