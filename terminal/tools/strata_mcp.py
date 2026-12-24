@@ -1450,9 +1450,8 @@ class Strata:
         """The family's sizes as setup lists them: an experimental one last (never the default)."""
         s = self.setup_module()
         feed_fam = (getattr(s, "FAMILIES", None) or {}).get(family) if s else None
-        if feed_fam and feed_fam.get("feed"):
-            raw = feed_fam.get("models") or {}
-            return list(raw) if isinstance(raw, dict) else list(raw)
+        if feed_fam and feed_fam.get("feed") and feed_fam.get("models"):
+            return list(feed_fam["models"])
         own = ((getattr(self.setup_module(), "OWN_PATH_FAMILIES", None) or {}).get(family)
                or self.multi_family(family)
                or (getattr(self.setup_module(), "HY4_FAMILIES", None) or {}).get(family)
