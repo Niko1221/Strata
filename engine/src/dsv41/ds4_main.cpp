@@ -1181,7 +1181,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         for (const Pic& q : held)
             if ((size_t) q.start < c && !same(pics, q)) c = (size_t) q.start;
         size_t from = 0;
-        bool took = false, continued = false;   // (continued: the conversation goes on - its anchor stays)
+        bool took = false, continued = false, early_restored = false;   // (continued: the conversation goes on - its anchor stays)
         // the conversation continues, reused in place - a conversation has to be in the model first: a fresh engine
         // (the start of a run, so every restart) holds 0 tokens, and every prompt "continues" that to token 0; taken
         // as a continuation, the take below would never run for the folder's conversations, the case they are for
@@ -1195,7 +1195,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             // prompt does continue is taken back - if it goes further back than the checkpoints the state itself holds
             if (held.empty()) slot_put("");
             const int64_t limit = (int64_t) std::min(c, r.ids.size() - 1);
-            const int64_t rs = m.restorable(limit);
+            const int64_t rs_full = m.restorable(limit);
+            const int64_t rs_early = m.early_restorable(limit, (int64_t) r.ids.size());
+            const int64_t rs = std::max(rs_full, rs_early);
             bool whole = false;
             // (a kept shared start, when it covers more than the state itself can go back to; a kept conversation only
             //  when it covers more than either)
@@ -1209,9 +1211,14 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             } else if (pi >= 0 && prefix_take(pi)) {
                 from = plen;
                 took = true;   // (the state that comes back holds no pictures)
-            } else if (rs >= 0 && m.restore(limit))
+            } else if (rs_full >= rs_early && rs_full >= 0 && m.restore(limit))
                 from = (size_t) m.pos();
-            else m.reset();
+            else if (rs_early > 0 && m.restore_early(limit, (int64_t) r.ids.size())) {
+                from = (size_t) m.pos();
+                early_restored = true;
+                std::fprintf(stderr, "ds4 yoco-ckpt: restored early-half at token %zu of %zu (0-ULP keep=%lld)\n",
+                             from, r.ids.size(), (long long) m.yoco_keep_tokens());
+            } else m.reset();
         }
         if (took || from == 0) held.clear();   // (a slot is text only: the state that comes back holds no pictures)
         if ((int64_t) r.ids.size() + std::max(0LL, r.max_new) > m.max_context()) {
@@ -1303,14 +1310,19 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 std::vector<std::pair<int64_t, int64_t>> spans;
                 for (const Pic& q : pics) spans.push_back({q.start, (int64_t) q.len});
                 cuts = strata::ds4::mark_plan(asked, shared, (int64_t) from, (int64_t) total, m.marks_cap(), 16, spans);
+                if (early_restored) {
+                    const int64_t keep = m.yoco_keep_tokens();
+                    cuts = strata::ds4::filter_marks_after_early_restore(cuts, (int64_t) from, keep);
+                    if (tail_at >= 0 && tail_at < (int64_t) from + keep) tail_at = -1;
+                }
             }
         }
         // a STOP while the prompt is read ends it there (the engine's run of chunks at a layer or chunk, windows between
         // feeds, --parallel's between pieces) and goes back to the state before this prompt - kept here first, in
         // checkpoint 1, which the prompt's own end overwrites as before - so the next request still shares the
-        // conversation up to it
-        if (from > 0 && from < total) m.checkpoint(1);
-        if (!cuts.empty() && cuts[0].pos == (int64_t) from) m.mark(cuts[next_cut++].shared);   // (the state as it is)
+        // conversation up to it.  Skip when early_restored because upper YOCO layers are zeroed until yoco_keep rows run.
+        if (from > 0 && from < total && !early_restored) m.checkpoint(1);
+        if (!early_restored && !cuts.empty() && cuts[0].pos == (int64_t) from) m.mark(cuts[next_cut++].shared);   // (the state as it is)
         P.from = from;
         P.done = from;
         P.next_pp = from + 64;
@@ -1952,7 +1964,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 while (c < st.size() && c < r.ids.size() && st[c] == r.ids[c]) ++c;
                 int64_t u = 0;
                 if (!st.empty() && c == st.size() && st.size() < r.ids.size()) u = (int64_t) st.size();
-                else if (c > 0) u = std::max<int64_t>(0, m.restorable((int64_t) std::min(c, r.ids.size() - 1)));
+                else if (c > 0) {
+                    const int64_t lim = (int64_t) std::min(c, r.ids.size() - 1);
+                    u = std::max<int64_t>({0, m.restorable(lim), m.early_restorable(lim, (int64_t) r.ids.size())});
+                }
                 const bool better = best < 0 || u > best_u ||
                                     (u == best_u && (st.empty() != m.seq_tokens(best).empty()
                                                          ? st.empty()
