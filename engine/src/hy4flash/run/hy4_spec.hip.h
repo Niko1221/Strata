@@ -88,7 +88,7 @@ public:
             skd::lin_gemv_max_m() = 16;
 #endif
         }
-        if (cfg.K <= 0) cfg.K = r.hyb ? 3 : (d.is_v21 ? DFLY_KMAX : 5);
+        if (cfg.K <= 0) cfg.K = r.hyb ? 3 : 5;
         const int max_k = d.is_v21 ? DFLY_KMAX : 5;
         if (cfg.K > max_k) cfg.K = max_k;
         if (cfg.K < 1) cfg.K = 1;

@@ -438,11 +438,12 @@ inline double wddm_vram_floor_gb(size_t total_bytes) {
 #endif
 }
 
-// Auto-enable load-time BF16->Q8_0 dense trunk compression on tight discrete GPUs (< 20 GB VRAM, e.g. RX 6700 XT 12 GB / 16 GB cards),
-// shrinking IQ2_CH/IQ2_AH BF16 trunk (~10 GiB) to ~5 GiB so +4.5..9 GiB VRAM stays free for hot experts. Override with HY4_TRUNK_Q8=0|1.
+// Auto-enable load-time BF16->Q8_0 dense trunk compression on discrete GPUs <= 32 GB (< 36 GiB, e.g. RX 6700 XT 12 GB, 16 GB, RX 7900 XT/XTX 20-24 GB, R9700 32 GB),
+// where MoE experts spill to host RAM: shrinking BF16 dense trunk projections (~4.7 -> 2.5 GiB) frees +2.21 GiB VRAM for +1,100+ extra hot expert slots (+19-31% faster TG).
+// Strix Halo 128 GB UMA and >= 48 GB cards keep native BF16 trunk. Override anytime with HY4_TRUNK_Q8=0|1.
 inline bool want_gguf_trunk_q8(size_t total_vram) {
     if (const char* e = getenv("HY4_TRUNK_Q8")) return atoi(e) != 0;
-    return !gpu_is_uma() && total_vram > 0 && total_vram < (19ull << 30);
+    return !gpu_is_uma() && total_vram > 0 && total_vram < (36ull << 30);
 }
 
 inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& model_path, bool multi_gpu = false, bool has_vision = false, int n_peers = 0, size_t min_peer_total = 0, size_t free_bytes = 0, bool has_draft = true) {
@@ -1758,7 +1759,25 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
                 src_p = reinterpret_cast<const uint8_t*>(ftmp.data());
             } else if (cp.quantize_bf16_to_q8) {
                 qtmp.resize((size_t)cp.dst_bytes);
-                gcpu::quantize_bf16_to_q8_0(reinterpret_cast<const uint16_t*>(raw.data()), (size_t)(cp.src_bytes / 2u), qtmp.data());
+                const size_t n_elems = (size_t)(cp.src_bytes / 2u);
+                const size_t n_blks = n_elems / 32u;
+                const uint16_t* src16 = reinterpret_cast<const uint16_t*>(raw.data());
+                const unsigned nthr = (n_blks >= 8192) ? std::min<unsigned>(8u, std::max<unsigned>(1u, std::thread::hardware_concurrency())) : 1u;
+                if (nthr <= 1u) {
+                    gcpu::quantize_bf16_to_q8_0(src16, n_elems, qtmp.data());
+                } else {
+                    uint8_t* dst_q = qtmp.data();
+                    std::vector<std::thread> th;
+                    th.reserve(nthr);
+                    for (unsigned t = 0; t < nthr; ++t) {
+                        const size_t b0 = (n_blks * t) / nthr;
+                        const size_t b1 = (n_blks * (t + 1)) / nthr;
+                        th.emplace_back([src16, dst_q, b0, b1]() {
+                            gcpu::quantize_bf16_to_q8_0(src16 + b0 * 32u, (b1 - b0) * 32u, dst_q + b0 * 34u);
+                        });
+                    }
+                    for (auto& x : th) x.join();
+                }
                 src_p = qtmp.data();
             }
             const uint64_t doff = (skip_embed && cp.dev_off >= shift_after_embed) ? (cp.dev_off - shift_after_embed) : cp.dev_off;

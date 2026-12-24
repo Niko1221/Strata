@@ -211,14 +211,14 @@ __global__ void k_dfly_fuse(float* __restrict__ h0, const float* __restrict__ ga
     for (int i = threadIdx.x; i < HID; i += blockDim.x) h0[i] += gate[i] * f[i];
 }
 
-// DFly2.1 fuse012: H[0] += gate * f; if K>=1 && gate1: H[1] += gate1 * f; if K>=2 && gate2: H[2] += gate2 * f
+// DFly2.1 fuse012: H[0] += gate * f; if B>=2 && gate1: H[1] += gate1 * f; if B>=3 && gate2: H[2] += gate2 * f
 __global__ void k_dfly_fuse012(float* __restrict__ H, const float* __restrict__ gate, const float* __restrict__ gate1,
-                               const float* __restrict__ gate2, const float* __restrict__ f, int K) {
+                               const float* __restrict__ gate2, const float* __restrict__ f, int B) {
     for (int i = threadIdx.x; i < HID; i += blockDim.x) {
         const float fv = f[i];
         H[i] += gate[i] * fv;
-        if (K >= 1 && gate1) H[HID + i] += gate1[i] * fv;
-        if (K >= 2 && gate2) H[2 * HID + i] += gate2[i] * fv;
+        if (B >= 2 && gate1) H[HID + i] += gate1[i] * fv;
+        if (B >= 3 && gate2) H[2 * HID + i] += gate2[i] * fv;
     }
 }
 
@@ -460,6 +460,7 @@ struct DFly2 {
     bool ok = false;
     bool is_v21 = false;
     bool is_mtp = false;
+    bool sample_from_anchor = false;
     std::unique_ptr<MtpDraft> mtp;
     int mask_id = DFLY_MASK_ID;
     int lc_rank = 128;
@@ -611,6 +612,7 @@ struct DFly2 {
         }
         mask_id = (int)doc.i64_or("tokenizer.ggml.mask_token_id", DFLY_MASK_ID);
         lc_rank = (int)doc.i64_or("hy_v4_next_dfly.logit_correction_rank", 128);
+        sample_from_anchor = doc.i64_or("hy_v4_next_dfly.sample_from_anchor", 1) != 0;
         if (lc_rank <= 0 || lc_rank > 256) {
             err = "unsupported DFly2.1 logit_correction_rank " + std::to_string(lc_rank);
             return false;
@@ -727,9 +729,10 @@ struct DFly2 {
         alloc_scratch();
         is_v21 = true;
         ok = true;
-        fprintf(stderr, "[dfly2.1] loaded %s (%.1f MiB, %zu tensors, rank=%d, mask=%d, fuse012=%d, slot_scale=[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f]) in %.2f s\n",
+        fprintf(stderr, "[dfly2.1] loaded %s (%.1f MiB, %zu tensors, rank=%d, mask=%d, fuse012=%d, sfa=%d, slot_scale=[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f]) in %.2f s\n",
                 dfly_gguf_path.c_str(), total_dev / 1048576.0, dfly_T.size(), lc_rank, mask_id,
                 (int)(dfly_T.count("dfly_fusion_gate1.weight") && dfly_T.count("dfly_fusion_gate2.weight")),
+                (int)sample_from_anchor,
                 slot_scale_h[0], slot_scale_h[1], slot_scale_h[2], slot_scale_h[3], slot_scale_h[4], slot_scale_h[5], slot_scale_h[6],
                 now_s() - t0);
         return true;
@@ -842,7 +845,7 @@ struct DFly2 {
 
     // Shared backbone emitter for both DFly2.1 GGUF (fuse012 + blk.{0..4}.*) and legacy DFly2.0 .strata.
     void emit_backbone(int a, int row, int K, int N, bool graph_mode) {
-        const int B = K + 1;
+        const int B = (is_v21 && sample_from_anchor) ? K : (K + 1);
         const int V = c.vocab;
         const TInfo& emb = r.ti("model.embed_tokens.weight");
         const TInfo& lm = r.ti("lm_head.weight");
@@ -854,7 +857,7 @@ struct DFly2 {
                                (const float*)hprev_f, dfly_wf("dfly_fusion_hnorm.weight"), hcin, c.rms_eps);
             dfly_lin("dfly_fusion_eh.weight", hcin, F1, 1);
             hipLaunchKernelGGL(k_dfly_fuse012, dim3(1), dim3(256), 0, st, H, dfly_wf("dfly_fusion_gate.weight"),
-                               dfly_wf_opt("dfly_fusion_gate1.weight"), dfly_wf_opt("dfly_fusion_gate2.weight"), (const float*)F1, K);
+                               dfly_wf_opt("dfly_fusion_gate1.weight"), dfly_wf_opt("dfly_fusion_gate2.weight"), (const float*)F1, B);
         } else {
             const std::string pf = "model.dfly_layers.";
             hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)H, wf(pf + "mtp_fusion.enorm.weight"),
@@ -992,8 +995,9 @@ struct DFly2 {
         hipLaunchKernelGGL(k_rms_rows, dim3(B), dim3(256), 0, st, (const float*)H,
                            is_v21 ? dfly_wf("output_norm.weight") : wf("model.dfly_layers.final_norm.weight"), Hf, Hf_h, HID, c.rms_eps);
         if (is_v21) {
-            // DFly2.1 ALWAYS needs base logits lm_head(Hf[1..K]) in r.logits[0..K-1]
-            linear_h(st, lm.fmt, lmw, (int)lm.rows(), (int)lm.cols(), Hf_h + HID, r.logits, K);
+            // DFly2.1 (sample_from_anchor=true) predicts draft 1..K from Hf[0..K-1]; legacy DFly2.0 uses Hf[1..K].
+            const __half* hf_base = Hf_h + (sample_from_anchor ? 0 : HID);
+            linear_h(st, lm.fmt, lmw, (int)lm.rows(), (int)lm.cols(), hf_base, r.logits, K);
             if (N > 0) hipLaunchKernelGGL(k_dfly_topn, dim3(K), dim3(1024), 0, st, (const float*)r.logits, V, N, d_cand);
         } else if (N > 0 && (graph_mode || !(skip & 2))) {
             linear_h(st, lm.fmt, lmw, (int)lm.rows(), (int)lm.cols(), Hf_h + HID, r.logits, K);
@@ -1011,7 +1015,8 @@ struct DFly2 {
         const void* lmw = r.tw("lm_head.weight");
         embed_rows(st, emb.fmt, r.tw("model.embed_tokens.weight"), (int)emb.rows(), (int)emb.cols(), prev_dev, Ec, 1);
         if (is_v21) {
-            hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID),
+            const int h_idx = sample_from_anchor ? (j - 1) : j;
+            hipLaunchKernelGGL(k_dfly_cat2, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)h_idx * HID),
                                dfly_wf("dfly_logit_correction_hnorm.weight"), (const float*)Ec,
                                dfly_wf("dfly_logit_correction_enorm.weight"), hcin, c.rms_eps);
             dfly_lin("dfly_logit_correction_gate.weight", hcin, G, 1);
@@ -1019,7 +1024,7 @@ struct DFly2 {
             hipLaunchKernelGGL(k_swiglu_h, dim3((HID + 255) / 256), dim3(256), 0, st, (const float*)G, (const float*)U, act, (size_t)HID);
             dfly_lin("dfly_logit_correction_down.weight", act, d_lc, 1);
             const float sc = slot_scale_h[std::min(std::max(0, j - 1), DFLY_KMAX - 1)];
-            hipLaunchKernelGGL(k_dfly21_conf_lc, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)j * HID), (const float*)d_lc,
+            hipLaunchKernelGGL(k_dfly21_conf_lc, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)h_idx * HID), (const float*)d_lc,
                                dfly_wf("dfly_confidence.weight"), dfly_wf("dfly_confidence.bias"), d_lc_h, conf_dst, lc_rank, sc);
             const TInfo& lco = dfly_ti("dfly_logit_correction_out.weight");
             if (N > 0) {
@@ -1070,10 +1075,10 @@ struct DFly2 {
     bool draft(int a, int xa, int K, int* y, float* conf) {
         if (!can_draft(a, K)) return false;
         const double t0 = now_s();
-        const int B = K + 1;
+        const int B = (is_v21 && sample_from_anchor) ? K : (K + 1);
         const int row = a - 1 - r.cap_p0;
         h_bids[0] = xa;
-        for (int i = 1; i <= K; ++i) h_bids[i] = mask_id;
+        for (int i = 1; i < B; ++i) h_bids[i] = mask_id;
         HCK(hipMemcpyAsync(d_bids, h_bids, B * 4, hipMemcpyHostToDevice, st));
         HCK(hipMemcpyAsync(d_chain, h_bids, 4, hipMemcpyHostToDevice, st));
         const int N = std::min(rv, 1024);
@@ -1103,7 +1108,7 @@ struct DFly2 {
 #endif
             key.mla_ws_gen = r.mla_ws_gen;
             key.bb_only = 0;
-            key.is_v21 = is_v21 ? 1 : 0;
+            key.is_v21 = is_v21 ? (sample_from_anchor ? 2 : 1) : 0;
             key.kv_gen = r.kv_gen;
             if (!dg_cache.empty() && dg_cache.front().key.kv_gen != r.kv_gen) dg_clear();
             hipGraphExec_t exec = nullptr;
@@ -1126,8 +1131,8 @@ struct DFly2 {
             h_dargs->row = row;
             HCK(hipMemcpyAsync(d_dargs, h_dargs, sizeof(DevDraftArgs), hipMemcpyHostToDevice, st));
             HCK(hipGraphLaunch(exec, st));
-            HCK(hipMemcpyAsync(h_chain, d_chain, B * 4, hipMemcpyDeviceToHost, st));
-            HCK(hipMemcpyAsync(h_conf, d_conf, B * 4, hipMemcpyDeviceToHost, st));
+            HCK(hipMemcpyAsync(h_chain, d_chain, (K + 1) * 4, hipMemcpyDeviceToHost, st));
+            HCK(hipMemcpyAsync(h_conf, d_conf, (K + 1) * 4, hipMemcpyDeviceToHost, st));
             HCK(hipStreamSynchronize(st));
             for (int j = 1; j <= K; ++j) { y[j] = h_chain[j]; conf[j] = h_conf[j]; }
             t_draft += now_s() - t0;
@@ -1143,8 +1148,8 @@ struct DFly2 {
             Runner::PS pc(&r, "dfly_chain");
             for (int j = 1; j <= ((skip & 4) ? 0 : K); ++j) emit_slot(j, d_chain + (j - 1), N, d_conf + j, d_chain + j);
         }
-        HCK(hipMemcpyAsync(h_chain, d_chain, B * 4, hipMemcpyDeviceToHost, st));
-        HCK(hipMemcpyAsync(h_conf, d_conf, B * 4, hipMemcpyDeviceToHost, st));
+        HCK(hipMemcpyAsync(h_chain, d_chain, (K + 1) * 4, hipMemcpyDeviceToHost, st));
+        HCK(hipMemcpyAsync(h_conf, d_conf, (K + 1) * 4, hipMemcpyDeviceToHost, st));
         HCK(hipStreamSynchronize(st));
         for (int j = 1; j <= K; ++j) {
             y[j] = h_chain[j];
@@ -1158,12 +1163,12 @@ struct DFly2 {
     // Run the 5 DFly2/DFly2.1 layers once for [xa, MASK x K] + batched base-logits top-N candidates (when N > 0).
     bool run_block_backbone(int a, int xa, int K, int& N_out) {
         if (!can_draft(a, K)) return false;
-        const int B = K + 1;
+        const int B = (is_v21 && sample_from_anchor) ? K : (K + 1);
         const int row = a - 1 - r.cap_p0;
         const int N = std::min(rv, 1024);
         N_out = N;
         h_bids[0] = xa;
-        for (int i = 1; i <= K; ++i) h_bids[i] = mask_id;
+        for (int i = 1; i < B; ++i) h_bids[i] = mask_id;
         HCK(hipMemcpyAsync(d_bids, h_bids, B * 4, hipMemcpyHostToDevice, st));
 #if HY4_HAS_GRAPHS
         if (r.cuda_graph_on && !isolate && skip == 0 && !r.prof && !r.prof2 && !r.dump) {
@@ -1191,7 +1196,7 @@ struct DFly2 {
 #endif
             key.mla_ws_gen = r.mla_ws_gen;
             key.bb_only = 1;
-            key.is_v21 = is_v21 ? 1 : 0;
+            key.is_v21 = is_v21 ? (sample_from_anchor ? 2 : 1) : 0;
             key.kv_gen = r.kv_gen;
             if (!dg_cache.empty() && dg_cache.front().key.kv_gen != r.kv_gen) dg_clear();
             hipGraphExec_t exec = nullptr;
