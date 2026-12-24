@@ -180,9 +180,11 @@ struct ArchTuning {
 
 inline ArchTuning arch_tuning(HipArch a) {
     switch (a) {
-        case HipArch::Rdna4:  return {4, 4, true,  false, false};
-        case HipArch::Rdna3:  return {4, 4, false, true,  false};
-        case HipArch::Rdna35: return {4, 4, false, true,  true};
+        // M <= 8 dense verify/DFly2.1 backbone & M <= 16 sparse MoE (avg <= 0.5 tok/expert) are dramatically faster on
+        // Wave32 bandwidth GEMV/decode than 64x64 / 32x64 WMMA prefill tiles (eliminates the M=4->M=5 +90ms cliff on Strix Halo!).
+        case HipArch::Rdna4:  return {8, 16, true,  false, false};
+        case HipArch::Rdna3:  return {8, 16, false, true,  false};
+        case HipArch::Rdna35: return {8, 16, false, true,  true};
         case HipArch::Rdna2:  return {16, 16, false, false, false};
         default:              return {16, 16, false, false, false};
     }
@@ -1078,11 +1080,12 @@ inline void mla_vup_dec_gguf(hipStream_t s, int fmt, const void* Wvb, const __ha
 //    Exact Hy4.1 SwiGLU: min(silu(gate), 10.0) * clamp(up, -10.0, +10.0).
 // =================================================================================================
 template <int FMT, int MT>
-__device__ __forceinline__ void gguf_row_dot_1536(const uint8_t* rp, const uint4* xs, int lane, float (&acc)[MT]) {
+__device__ __forceinline__ void gguf_row_dot_1536(const uint8_t* rp, const uint4* xs, int lane, float (&acc)[MT],
+                                                  const uint64_t* iq2_tab = nullptr, const uint32_t* iq3_tab = nullptr) {
 #pragma unroll
     for (int s = 0; s < 6; ++s) {
         float w[8];
-        decode_8_f32<FMT>(rp, s, lane, w);
+        decode_8_f32<FMT>(rp, s, lane, w, iq2_tab, iq3_tab);
 #pragma unroll
         for (int m = 0; m < MT; ++m) {
             const uint4 xv = xs[m * 192 + s * 32 + lane];
@@ -1095,10 +1098,11 @@ __device__ __forceinline__ void gguf_row_dot_1536(const uint8_t* rp, const uint4
 }
 
 template <int MT>
-__device__ __forceinline__ void gguf_row_dot_sw(int code, const uint8_t* rp, const uint4* xs, int lane, float (&acc)[MT]) {
+__device__ __forceinline__ void gguf_row_dot_sw(int code, const uint8_t* rp, const uint4* xs, int lane, float (&acc)[MT],
+                                                const uint64_t* iq2_tab = nullptr, const uint32_t* iq3_tab = nullptr) {
     switch (code) {
-        case FMT_G_IQ2_XXS: gguf_row_dot_1536<FMT_G_IQ2_XXS, MT>(rp, xs, lane, acc); break;
-        case FMT_G_IQ3_XXS: gguf_row_dot_1536<FMT_G_IQ3_XXS, MT>(rp, xs, lane, acc); break;
+        case FMT_G_IQ2_XXS: gguf_row_dot_1536<FMT_G_IQ2_XXS, MT>(rp, xs, lane, acc, iq2_tab, iq3_tab); break;
+        case FMT_G_IQ3_XXS: gguf_row_dot_1536<FMT_G_IQ3_XXS, MT>(rp, xs, lane, acc, iq2_tab, iq3_tab); break;
         case FMT_G_Q3_K:    gguf_row_dot_1536<FMT_G_Q3_K, MT>(rp, xs, lane, acc); break;
         case FMT_G_Q4_K:    gguf_row_dot_1536<FMT_G_Q4_K, MT>(rp, xs, lane, acc); break;
         case FMT_G_Q6_K:    gguf_row_dot_1536<FMT_G_Q6_K, MT>(rp, xs, lane, acc); break;
@@ -1157,7 +1161,15 @@ __global__ void __launch_bounds__(256) k_moe_gu_gguf_dec(const uint8_t* __restri
     if ((int)blockIdx.y >= *nact) return;
     const int e = active[blockIdx.y];
     const int n = cnt[e], base = off[e];
+    uint64_t body_off;
+    uint8_t gu_code;
+    memcpy(&body_off, ex_raw + (size_t)e * 16, 8);
+    gu_code = ex_raw[(size_t)e * 16 + 12];
     __shared__ uint4 xs[MT * 192];
+    __shared__ uint64_t s_iq2[256];
+    __shared__ uint32_t s_iq3[256];
+    if (gu_code == FMT_G_IQ2_XXS) s_iq2[threadIdx.x] = gqtab::iq2xxs_grid[threadIdx.x];
+    else if (gu_code == FMT_G_IQ3_XXS) s_iq3[threadIdx.x] = gqtab::iq3xxs_grid[threadIdx.x];
     for (int i = threadIdx.x; i < MT * 192; i += 256) {
         const int m = i / 192, c = i - m * 192;
         uint4 v = make_uint4(0u, 0u, 0u, 0u);
@@ -1174,13 +1186,10 @@ __global__ void __launch_bounds__(256) k_moe_gu_gguf_dec(const uint8_t* __restri
         xs[i] = v;
     }
     __syncthreads();
+    const uint64_t* iq2p = (gu_code == FMT_G_IQ2_XXS) ? s_iq2 : nullptr;
+    const uint32_t* iq3p = (gu_code == FMT_G_IQ3_XXS) ? s_iq3 : nullptr;
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r = blockIdx.x * 8 + wave;
-    // Read ExpertDev fields directly (layout: u64 body_off, u32 dn_off, u8 gu_code, u8 dn_code, u16 pad)
-    uint64_t body_off;
-    uint8_t gu_code;
-    memcpy(&body_off, ex_raw + (size_t)e * 16, 8);
-    gu_code = ex_raw[(size_t)e * 16 + 12];
     const size_t rb = gguf_row_bytes(gu_code, 1536);
     const uint8_t* gu = sec4 + body_off;
     auto run = [&](auto tag) {
@@ -1188,8 +1197,8 @@ __global__ void __launch_bounds__(256) k_moe_gu_gguf_dec(const uint8_t* __restri
         float ag[MTE], au[MTE];
 #pragma unroll
         for (int m = 0; m < MTE; ++m) { ag[m] = 0.f; au[m] = 0.f; }
-        gguf_row_dot_sw<MTE>(gu_code, gu + (size_t)r * rb, xs, lane, ag);
-        gguf_row_dot_sw<MTE>(gu_code, gu + (size_t)(1536 + r) * rb, xs, lane, au);
+        gguf_row_dot_sw<MTE>(gu_code, gu + (size_t)r * rb, xs, lane, ag, iq2p, iq3p);
+        gguf_row_dot_sw<MTE>(gu_code, gu + (size_t)(1536 + r) * rb, xs, lane, au, iq2p, iq3p);
 #pragma unroll
         for (int m = 0; m < MTE; ++m) {
             float g = ag[m], u = au[m];
@@ -1216,20 +1225,26 @@ __global__ void __launch_bounds__(256) k_moe_dn_gguf_dec(const uint8_t* __restri
     if ((int)blockIdx.y >= *nact) return;
     const int e = active[blockIdx.y];
     const int n = cnt[e], base = off[e];
-    __shared__ uint4 xs[MT * 192];
-    for (int i = threadIdx.x; i < MT * 192; i += 256) {
-        const int m = i / 192, c = i - m * 192;
-        xs[i] = (m < n) ? *(const uint4*)(h2 + (size_t)(base + m) * 1536 + c * 8) : make_uint4(0u, 0u, 0u, 0u);
-    }
-    __syncthreads();
-    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int r0 = (blockIdx.x * 8 + wave) * 2;
     uint64_t body_off;
     uint32_t dn_off;
     uint8_t dn_code;
     memcpy(&body_off, ex_raw + (size_t)e * 16, 8);
     memcpy(&dn_off, ex_raw + (size_t)e * 16 + 8, 4);
     dn_code = ex_raw[(size_t)e * 16 + 13];
+    __shared__ uint4 xs[MT * 192];
+    __shared__ uint64_t s_iq2[256];
+    __shared__ uint32_t s_iq3[256];
+    if (dn_code == FMT_G_IQ2_XXS) s_iq2[threadIdx.x] = gqtab::iq2xxs_grid[threadIdx.x];
+    else if (dn_code == FMT_G_IQ3_XXS) s_iq3[threadIdx.x] = gqtab::iq3xxs_grid[threadIdx.x];
+    for (int i = threadIdx.x; i < MT * 192; i += 256) {
+        const int m = i / 192, c = i - m * 192;
+        xs[i] = (m < n) ? *(const uint4*)(h2 + (size_t)(base + m) * 1536 + c * 8) : make_uint4(0u, 0u, 0u, 0u);
+    }
+    __syncthreads();
+    const uint64_t* iq2p = (dn_code == FMT_G_IQ2_XXS) ? s_iq2 : nullptr;
+    const uint32_t* iq3p = (dn_code == FMT_G_IQ3_XXS) ? s_iq3 : nullptr;
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r0 = (blockIdx.x * 8 + wave) * 2;
     const size_t rb = gguf_row_bytes(dn_code, 1536);
     const uint8_t* dn = sec4 + body_off + dn_off;
     auto run = [&](auto tag) {
@@ -1239,7 +1254,7 @@ __global__ void __launch_bounds__(256) k_moe_dn_gguf_dec(const uint8_t* __restri
             float a[MTE];
 #pragma unroll
             for (int m = 0; m < MTE; ++m) a[m] = 0.f;
-            gguf_row_dot_sw<MTE>(dn_code, dn + (size_t)r * rb, xs, lane, a);
+            gguf_row_dot_sw<MTE>(dn_code, dn + (size_t)r * rb, xs, lane, a, iq2p, iq3p);
 #pragma unroll
             for (int m = 0; m < MTE; ++m) {
                 float v = a[m];
