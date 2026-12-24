@@ -1154,14 +1154,62 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
         const auto gen_fresh = eng.generate(short_p2, 6, greedy, false, st_fresh);
         CHECK_TRUE(gen2 == gen_fresh, "Draft prefix reuse tokens must match fresh prefill");
 
-        // Trigger skipped-tap draft KV floor (cached=24, chunk [24..1048) <= tap_start_pos=1084).
+        // Part B2 (#11186): Draft ring rollback while target SWA ring STILL covers short_p2!
+        // target_swa_ring_cap = 16 + 256 = 272; draft_kv_ring_cap = 16 + 32 = 48.
+        // Writing 120 tokens evicts draft KV (oldest = 72 > 24) while target SWA (oldest = 0) stays intact!
+        {
+            std::vector<int32_t> med_p = short_p;
+            med_p.resize(120);
+            for (int i = 24; i < 120; ++i) med_p[i] = (i * 5 + 3) % 50;
+            RunStats st_med{}, st_rb{};
+            (void)eng.generate(med_p, 2, greedy, true, st_med);
+            const auto gen_rb = eng.generate(short_p2, 6, greedy, true, st_rb);
+            CHECK_EQ(st_rb.cached_tokens, 24, "DFlash ring eviction must NOT wipe intact target prefix cache (#11186)");
+            CHECK_TRUE(gen_rb == gen_fresh, "Post draft-rollback output must match fresh prefill bit-for-bit");
+        }
+
+        // Trigger full target SWA + draft eviction (1100 > target_swa_ring_cap = 272).
         std::vector<int32_t> long_p = short_p;
         long_p.resize(1100);
         for (int i = 24; i < 1100; ++i) long_p[i] = (i * 7 + 1) % 50;
         (void)eng.generate(long_p, 2, greedy, true, st_long);
         const auto gen_after_df_evict = eng.generate(short_p2, 6, greedy, true, st_evict);
-        CHECK_EQ(st_evict.cached_tokens, 0, "Draft KV floor eviction must reset cached_tokens to 0");
-        CHECK_TRUE(gen_after_df_evict == gen_fresh, "Post draft-eviction output must match fresh prefill");
+        CHECK_EQ(st_evict.cached_tokens, 0, "Target SWA ring eviction must reset cached_tokens to 0");
+        CHECK_TRUE(gen_after_df_evict == gen_fresh, "Post target-eviction output must match fresh prefill");
+
+        // Part B3 (#11186): Single-GPU --parallel 2 solo GEN must reuse slot-0 prefix cache
+        // across turns AND across 64-token page boundaries / rollbacks bit-for-bit!
+        {
+            GlimmerEngineOptions popt{};
+            popt.target_gguf = (tmp.path / "target_evict.gguf").string();
+            popt.max_context = 512;
+            popt.kv_mode = KvMode::Fp16;
+            popt.parallel_slots = 2;
+            GlimmerEngine peng(popt);
+            std::vector<int32_t> p80(80);
+            for (int i = 0; i < 80; ++i) p80[i] = (i * 5 + 1) % 200;
+            std::vector<int32_t> p82 = p80;
+            p82.push_back(42);
+            p82.push_back(43);
+            std::vector<int32_t> p140 = p80;
+            p140.resize(140);
+            for (int i = 80; i < 140; ++i) p140[i] = (i * 9 + 3) % 200;
+
+            RunStats ps1{}, ps2{}, ps140{}, ps_rb{}, psf{};
+            (void)peng.generate(p80, 4, greedy, true, ps1);
+            CHECK_EQ(ps1.cached_tokens, 0, "Parallel solo turn 1 cached_tokens == 0");
+            const auto pgen2 = peng.generate(p82, 4, greedy, true, ps2);
+            CHECK_EQ(ps2.cached_tokens, 80, "Parallel solo turn 2 must reuse multi-page slot-0 prefix cache (#11186)");
+            // Rollback across page boundary (140 -> 80 tokens, still within SWA ring): must reuse 80 tokens!
+            (void)peng.generate(p140, 2, greedy, true, ps140);
+            CHECK_EQ(ps140.cached_tokens, 80, "Parallel solo turn 3 must reuse 80-tok prefix");
+            const auto pgen_rb = peng.generate(p82, 4, greedy, true, ps_rb);
+            CHECK_EQ(ps_rb.cached_tokens, 80, "Parallel solo rollback across page boundary must reuse 80-tok prefix (#11186)");
+            const auto pgen_f = peng.generate(p82, 4, greedy, false, psf);
+            CHECK_EQ(psf.cached_tokens, 0, "Parallel solo cache_prompt=false must have cached_tokens == 0");
+            CHECK_TRUE(pgen2 == pgen_f, "Parallel solo prefix reuse must match fresh prefill bit-for-bit");
+            CHECK_TRUE(pgen_rb == pgen_f, "Parallel solo rollback reuse must match fresh prefill bit-for-bit");
+        }
 
         // Also exercise non-zero temperature (live Leviathan path with DFlash-2 draft).
         SampleOptions sampled;
@@ -4774,7 +4822,8 @@ static void test_segmented_kv_prefill(const cudaDeviceProp& prop) {
     std::mt19937 rng(20260u);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     for (const int fmt : {fatc::kKvNvFp4, fatc::kKvQ8_0}) {
-        for (const auto& [pos0, T] : {std::pair<int, int>{3000, 200}, {1900, 1024}, {4032, 64 + 1}, {0, 1500}}) {
+        const std::pair<int, int> cases[] = {{3000, 200}, {1900, 1024}, {4032, 64 + 1}, {0, 1500}};
+        for (const auto& [pos0, T] : cases) {
             const int total = pos0 + T;
             const size_t stride = static_cast<size_t>(
                 fmt == fatc::kKvNvFp4 ? fatc::detail::kv_nvfp4_stride(NKV) : fatc::detail::kv8_stride(NKV));

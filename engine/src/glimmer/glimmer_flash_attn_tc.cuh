@@ -1295,7 +1295,8 @@ __global__ void __launch_bounds__(128, 2) k_dflash_gqa4_splitk_tc(
     float* __restrict__ part_l,
     const int* __restrict__ d_kv_len,
     int T, int n_head, int n_kv, int sw_win, int kv_cap,
-    float scale, int num_splits, int split_stride) {
+    float scale, int num_splits, int split_stride,
+    const int* __restrict__ d_min_pos = nullptr) {
 #if GLIMMER_FATC_SM80
     __shared__ SplitTcSmem sm;
 
@@ -1324,7 +1325,11 @@ __global__ void __launch_bounds__(128, 2) k_dflash_gqa4_splitk_tc(
     const size_t idxA = (static_cast<size_t>(vA ? rowA : 0) * n_head + hq) * sp_stride + sp;
     const size_t idxB = (static_cast<size_t>(vB ? rowB : 0) * n_head + hq) * sp_stride + sp;
 
-    const int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
+    int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
+    if (d_min_pos != nullptr) {
+        const int mp = min(*d_min_pos, max(0, end_p - 1));
+        if (mp > p0) p0 = mp;
+    }
     const int n_pos = max(0, end_p - p0);
     const int chunk_sz = (n_pos + num_splits - 1) / num_splits;
     const int sp_start = sp * chunk_sz;
@@ -1495,7 +1500,7 @@ __global__ void __launch_bounds__(128, 2) k_dflash_gqa4_splitk_tc(
 #else
     (void)q; (void)cache_k; (void)cache_v; (void)part_o; (void)part_m; (void)part_l;
     (void)d_kv_len; (void)T; (void)n_head; (void)n_kv; (void)sw_win; (void)kv_cap;
-    (void)scale; (void)num_splits; (void)split_stride;
+    (void)scale; (void)num_splits; (void)split_stride; (void)d_min_pos;
 #endif
 }
 
@@ -2074,7 +2079,7 @@ inline bool launch_dflash_gqa4_splitk_tc(
     const int* d_kv_len, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, float scale,
     int num_splits, int sm_major, cudaStream_t stream,
-    int split_stride = 0) {
+    int split_stride = 0, const int* d_min_pos = nullptr) {
     if (sm_major < 8 || !q || !cache_k || !cache_v || !part_o || !part_m || !part_l || !d_kv_len) return false;
     if (T <= 0 || head_dim != detail::kHeadDim || n_kv <= 0 || n_head != n_kv * 4) return false;
     if (num_splits <= 0 || num_splits > 64) return false;
@@ -2085,7 +2090,7 @@ inline bool launch_dflash_gqa4_splitk_tc(
     const dim3 grid(static_cast<unsigned>(n_kv), static_cast<unsigned>((T + 15) / 16), static_cast<unsigned>(num_splits));
     detail::k_dflash_gqa4_splitk_tc<<<grid, 128, 0, stream>>>(
         q, cache_k, cache_v, part_o, part_m, part_l, d_kv_len, T, n_head, n_kv,
-        sw_win, kv_cap, scale, num_splits, eff_stride);
+        sw_win, kv_cap, scale, num_splits, eff_stride, d_min_pos);
     return cudaGetLastError() == cudaSuccess;
 }
 
