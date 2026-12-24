@@ -675,7 +675,7 @@ __global__ void __launch_bounds__(256) k_expert_iq_w1_hip_preq(
     const int8_t* __restrict__ zq, const float* __restrict__ zsc, int K10, float clamp_scale, float* __restrict__ hbuf) {
     constexpr int COLS = 768;
     constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_16) ? 144 :
-                        (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
+                        (CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
                          CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
                          CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
     alignas(16) __shared__ int8_t s_xq[COLS];
@@ -1381,8 +1381,9 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w1_r2_hip(
             dec8_i8<CODE>(sb, lane, w0[j], w1[j], ws[j], wm[j]);
         }
         const int sc_idx = sbi * 8 + (lane >> 2);
-        #pragma unroll 1
-        for (int q = 0; q < cnt; ++q) {
+        #pragma unroll
+        for (int q = 0; q < GM; ++q) {
+            if (q >= cnt) break;
             const int2 xq = *reinterpret_cast<const int2*>(&xs[q][sbi * 256 + lane * 8]);
             const float xl = xsc[q][sc_idx];
             #pragma unroll
@@ -1392,8 +1393,9 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w1_r2_hip(
 
     #pragma unroll
     for (int j = 0; j < RW; ++j) {
-        #pragma unroll 1
-        for (int q = 0; q < cnt; ++q) {
+        #pragma unroll
+        for (int q = 0; q < GM; ++q) {
+            if (q >= cnt) break;
             const float v = wsum32(acc[j][q]);
             if (lane == 0) h[static_cast<size_t>(order[s0 + q]) * ROWS + r0 + j] = v;
         }
@@ -1453,8 +1455,9 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w2_r2_hip(
                 dec8_i8<CODE>(sb, lane, w0[j], w1[j], ws[j], wm[j]);
             }
             const int c4 = sl * 2 + (lane >> 4);
-            #pragma unroll 1
-            for (int q = 0; q < cnt; ++q) {
+            #pragma unroll
+            for (int q = 0; q < GM; ++q) {
+                if (q >= cnt) break;
                 const int2 xq = *reinterpret_cast<const int2*>(&xs[q][sl * 256 + lane * 8]);
                 const float xl = xsc[q][c4];
                 #pragma unroll
@@ -1466,8 +1469,9 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w2_r2_hip(
 
     #pragma unroll
     for (int j = 0; j < RW; ++j) {
-        #pragma unroll 1
-        for (int q = 0; q < cnt; ++q) {
+        #pragma unroll
+        for (int q = 0; q < GM; ++q) {
+            if (q >= cnt) break;
             const float v = wsum32(acc[j][q]);
             if (lane == 0) y[static_cast<size_t>(order[s0 + q]) * ROWS + r0 + j] = v;
         }
