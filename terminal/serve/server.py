@@ -6632,7 +6632,9 @@ class Service:
                                        else "restoring a session", started=time.time(), first_token=None,
                                        prompt_tokens=None, generated=None, max_tokens=None)
                 try:
-                    if action == 'save' and getattr(self.engine, 'session_save_reclaim', False):
+                    # BUG_0714: restore hits the same host-RAM gate as save, so the
+                    # opt-in reclaim poll covers both actions.
+                    if action in ('save', 'restore') and getattr(self.engine, 'session_save_reclaim', False):
                         from serve.session_save_retry import session_file
                         r = session_file(self, action, path, SessionRefused)
                     else:
@@ -6656,6 +6658,26 @@ class Service:
         if action == "save":
             return 200, {"id_slot": 0, "filename": filename, "n_saved": r["tokens"], "n_written": r["bytes"],
                          "timings": {"save_ms": r["ms"]}}
+        # BUG_0714: a RESTORE that resumes 0 tokens from a non-trivial session file is NOT a
+        # success - the engine read (or refused to read) a big .bin and resumed nothing, so the
+        # next request re-prefills the whole history. Never report that as HTTP 200: fail it
+        # typed (memory kind) so the caller surfaces a real restore failure instead of a silent
+        # full re-prefill. A genuine 0-token restore only happens for a trivial/empty state, far
+        # below _min_useful_bytes (real conversations are >=186 MB; header/scratch .bin files
+        # are tens of bytes), so the size floor never rejects a legitimate first restore.
+        _min_useful_bytes = 4 * 1024 * 1024
+        if r["tokens"] == 0:
+            try:
+                size = os.lstat(path).st_size
+            except OSError:
+                size = -1
+            if size >= _min_useful_bytes:
+                body = error(503, f"restored 0 tokens from a {size} byte session file: the engine resumed "
+                                  f"nothing (host-RAM pressure or a refused large-session read); the "
+                                  f"conversation was not loaded and the next request will re-prefill")
+                body[1]["error"]["kind"] = "memory"
+                body[1]["error"]["restored_tokens"] = 0
+                return body
         return 200, {"id_slot": 0, "filename": filename, "n_restored": r["tokens"], "n_read": r["bytes"],
                      "timings": {"restore_ms": r["ms"]}}
 

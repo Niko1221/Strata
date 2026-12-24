@@ -20,6 +20,11 @@ RESULT = {'tokens': 62993, 'bytes': 1234, 'ms': 401.5}
 def refused(need=355, floor=768):
     return SessionRefused('memory', f'not enough RAM to save the session ({need} MiB plus a floor of {floor} MiB needed, 503 MiB available)')
 
+def restore_refused(need=1704, floor=1024):
+    # The engine's RESTORE RAM-refusal wording (BUG_0714): a different prefix than SAVE
+    # but the same "(X MiB plus a floor of Y MiB needed" diagnostic terms.
+    return SessionRefused('memory', f'session file: not enough RAM to read it ({need} MiB plus a floor of {floor} MiB needed, 2622 MiB available, source meminfo)')
+
 class Clock:
     def __init__(self): self.now=0.0; self.on_sleep=lambda:None
     def monotonic(self): return self.now
@@ -91,7 +96,9 @@ class Retry(unittest.TestCase):
                 self.assertEqual(self.engine.session_file.call_count,1)
 
     def test_restore_other_categories_and_published_files_never_retry(self):
-        for action,error in [('restore',refused()),('save',SessionRefused('io',str(refused()))),
+        # restore with a NON-memory refusal still never retries (the kind guard holds for
+        # restore too); save-side io/storage/invalid/published refusals likewise never retry.
+        for action,error in [('restore',SessionRefused('io',str(refused()))),('save',SessionRefused('io',str(refused()))),
                ('save',SessionRefused('storage',str(refused()))),('save',SessionRefused('invalid',str(refused()))),
                ('save',SessionRefused('memory',str(refused()),published=True))]:
             with self.subTest(action=action,error=error):
@@ -99,6 +106,21 @@ class Retry(unittest.TestCase):
                 with self.assertRaises(SessionRefused) as got: self.call(action=action)
                 self.assertIs(got.exception,error)
                 self.assertEqual(self.engine.session_file.call_count,1)
+
+    def test_restore_reclaims_after_restore_wording_refusal(self):
+        # A restore RAM refusal reuses the same process and floor once RAM frees, exactly
+        # like the save path; the restore wording parses to the same required-MiB formula.
+        self.engine.session_file.side_effect=[restore_refused(),RESULT]
+        self.assertEqual(self.call([2000,2740],action='restore'),RESULT)
+        self.assertEqual(self.engine.session_file.call_args_list,[mock.call('restore','same.bin')]*2)
+        self.assertEqual(retry.required_mib(restore_refused()),2730)  # 1704 + 1024 + 2
+        self.assertTrue(retry.retryable('restore',restore_refused()))
+
+    def test_restore_persistent_pressure_expires_without_silent_zero(self):
+        error=restore_refused(); self.engine.session_file.side_effect=error
+        with self.assertRaises(SessionRefused) as got: self.call(541,action='restore')
+        self.assertIs(got.exception,error)
+        self.assertEqual(self.engine.session_file.call_count,1)
 
     def test_process_death_or_replacement_ends_wait(self):
         for change in [lambda:setattr(self.proc,'poll',lambda:1),
@@ -188,5 +210,26 @@ class HTTP(unittest.TestCase):
         self.assertEqual(self.engine.proc.sent,[f'SAVE {path}\n',f'SAVE {path}\n',f'RESTORE {path}\n'])
         self.assertFalse(self.svc.status['busy']); self.assertEqual(self.svc.status['queued'],0)
         self.assertTrue(self.svc.fifo.acquire(blocking=False)); self.svc.fifo.release()
+
+    def test_zero_token_restore_of_large_file_is_typed_failure(self):
+        # BUG_0714 decisive: engine reads the .bin but resumes 0 tokens on a non-trivial
+        # file. That is the silent-success that caused the full re-prefill; it must fail
+        # typed (503, memory) instead of returning 200 so the caller stops trusting it.
+        path=Path(self.directory.name,'big.bin'); path.write_bytes(b'x'*(5*1024*1024))
+        self.engine.script=["RESTORED 0 1234 560.2\n"]
+        status,body=self.post('/slots/0?action=restore',{'filename':'big.bin'})
+        self.assertEqual(status,503,body)
+        self.assertEqual(body['error']['kind'],'memory')
+        self.assertEqual(body['error']['restored_tokens'],0)
+        self.assertIn('restored 0 tokens',body['error']['message'])
+
+    def test_zero_token_restore_of_small_file_is_still_success(self):
+        # Guard-inertness: a legitimate 0-token restore of a trivial/first state (far
+        # below the non-trivial floor) must still return 200 - we never reject it.
+        path=Path(self.directory.name,'tiny.bin'); path.write_bytes(b'x'*100)
+        self.engine.script=["RESTORED 0 1234 560.2\n"]
+        status,body=self.post('/slots/0?action=restore',{'filename':'tiny.bin'})
+        self.assertEqual(status,200,body)
+        self.assertEqual(body['n_restored'],0)
 
 if __name__=='__main__': unittest.main()
