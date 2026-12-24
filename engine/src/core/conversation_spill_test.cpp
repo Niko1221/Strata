@@ -127,6 +127,11 @@ int main() {
             check(fs::exists(oldf) && fs::exists(oldm), "drop: the files are there");
             check(s.drop_superseded({1, 2}, {}, true).empty() && s.drop_superseded({1, 2, 3, 4}, {}, false).empty() && s.size() == 2,
                   "drop: a shorter or a differently steered image supersedes nothing");
+            // #11200: an equal-length snapshot is not extended and must keep its persistent SSD copy intact
+            check(s.drop_superseded({1, 2, 3}, {}, true).empty() && s.size() == 2 && fs::exists(oldf) && fs::exists(oldm),
+                  "drop: an equal-length identical snapshot is kept on SSD (#11200)");
+            // put() still deduplicates equal-length snapshots written to SSD directly
+            check(s.put(img({50, 51}, 9), A, e2) && s.size() == 2, "put: equal-length SSD write replaces prior SSD copy");
             const auto gone = s.drop_superseded({1, 2, 3, 4, 5}, {}, true);
             check(gone == std::vector<size_t>({3}) && s.size() == 1 && !fs::exists(oldf) && !fs::exists(oldm) && !s.find(old.serial),
                   "drop: the superseded spill is deleted with its index file and entry");
@@ -281,6 +286,31 @@ int main() {
         check(sp.drop_superseded(next, {}, true, SPILL_CHAIN({kroot})).empty() && sp.size() == 1, "agent: a chain without the checkpoint keeps it");
         check(sp.drop_superseded(next, {}, true, SPILL_CHAIN({kroot, kmid})) == std::vector<size_t>({older.size()}) && sp.size() == 0,
               "agent: the chain holds the deepest checkpoint the new prompt extends: deleted");
+        // non-persistent scratch tier: equal-length identical snapshot is still dropped to reclaim SSD space
+        check(sp.put(agent(older, {root, mid}), id, er) && sp.size() == 1, "agent: re-spill on non-persistent tier");
+        check(sp.drop_superseded(older, {}, true, SPILL_CHAIN({kroot, kmid})) == std::vector<size_t>({older.size()}) && sp.size() == 0,
+              "agent: non-persistent tier drops equal-length copy when parked in RAM");
+        // #11200: persistent tier keeps an equal-length identical snapshot (even with checkpoints),
+        // while still dropping an equal-length rewritten-tail snapshot whose final IDs changed
+        {
+            const fs::path dp = fs::temp_directory_path() / ("strata-spill-agent-persist-" + std::to_string(std::random_device{}()));
+            size_t adp = 0;
+            ConversationSpill spp;
+            check(spp.open(dp, uint64_t(64) << 20, er, nullptr, &id, &adp), "agent-persist: tier opens");
+            check(spp.put(agent(older, {root, mid}), id, er) && spp.size() == 1, "agent-persist: spilled");
+            check(spp.drop_superseded(older, {}, true, SPILL_CHAIN({kroot, kmid})).empty() && spp.size() == 1,
+                  "agent-persist: equal-length identical snapshot with checkpoints is kept (#11200)");
+            auto same_len_rewritten = older;
+            for (size_t k = same_len_rewritten.size() - old_tail.size(); k < same_len_rewritten.size(); ++k)
+                same_len_rewritten[k] += 1000;
+            check(same_len_rewritten.size() == older.size() &&
+                  spp.drop_superseded(same_len_rewritten, {}, true, SPILL_CHAIN({kroot, kmid})) == std::vector<size_t>({older.size()}) &&
+                  spp.size() == 0,
+                  "agent-persist: equal-length rewritten-tail snapshot is still dropped (#11200)");
+            spp.close();
+            std::error_code ecp;
+            fs::remove_all(dp, ecp);
+        }
         std::error_code ec2;
         fs::remove_all(d, ec2);
     }
