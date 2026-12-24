@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
 
 namespace strata::hy4_flash {
@@ -189,6 +190,11 @@ struct KvFinishArgs {
     float eps, theta_scale;
     uint32_t pos_stride;        // M-RoPE only; 0 on the text path
     uint32_t mlen1, mlen2;
+    uint32_t kv_ring;           // 0 = linear (cache bound at p0), >0 = ring at (p0 + t) % kv_ring
+    uint32_t p0;                // sequence position of t=0 when kv_ring > 0
+};
+struct SwaCopyArgs {
+    uint32_t row, kv_ring, p0, n_rows;
 };
 struct RouterArgs {
     uint32_t n_expert, topk, l_stride, id_stride, w_stride, n_tok;
@@ -211,6 +217,8 @@ struct TopkArgs {
 struct AttnArgs {
     uint32_t n_head, d_qk, d_v, kv_stride, q_stride, o_stride, sel_stride, sc_stride, window;
     float kq_scale;
+    uint32_t kv_ring;
+    int32_t kv_base;
 };
 struct ArgmaxArgs {
     uint32_t n, stride;
@@ -267,7 +275,7 @@ struct Forward::Impl {
     float eps = 0;
 
     // pipelines
-    mtl::Pipeline p_rope_mrope, p_kv_finish_mrope;
+    mtl::Pipeline p_rope_mrope, p_kv_finish_mrope, p_swa_load, p_swa_store;
     mtl::Pipeline p_rms_w, p_rms_nw, p_rope, p_glu, p_hc_mix, p_hc_mix_norm, p_kv_finish, p_hc_head, p_hc_post, p_router, p_idx_w, p_idx_kpool,
         p_idx_score, p_idx_score_pf, p_idx_topk, p_argmax, p_copy, p_store_half, p_add_row, p_add,
         p_gate_mul, p_eng_rows, p_eng_gate, p_eng_delta;
@@ -279,8 +287,16 @@ struct Forward::Impl {
     std::map<std::pair<int, int>, MoeF32> moe_;
 
     // state
-    mtl::Buffer kv, idxc;               // the MLA latent cache and the indexer cache, all blocks back to back
+    mtl::Buffer kv, idxc;               // the MLA latent cache (sparse full + sliding ring) and indexer cache
+    uint64_t kv_total = 0;              // total halves across all 42 layers
+    uint32_t swa_ring = 0;              // sliding ring length (0 when ctx <= ring)
+    struct SwaJournal {
+        int p0 = 0;
+        int count = 0;
+        std::vector<uint16_t> rows;     // [count][n_swa_blocks][kv_w]
+    } swa_journal;
     // scratch, one window wide
+    mtl::Buffer swa_stage;              // prefill contiguous staging for sliding layers: (window + Tm) * kv_w halves
     mtl::Buffer hcA, hcB, hc_eng, hc_mid, flat, mixes_a, mixes_f, pre_a, post_a, pre_f, post_f, cur;
     mtl::Buffer anorm, fnorm, fout;   // attn_norm / ffn_norm / ffn_out: three nodes gate 1's neighbours look at
     mtl::Buffer q_resid, qb, Q, qpe, kpe, attn_o, kqv, gproj, gated, attn_y, attn_out, kvp, kvn, sc, pos_b, rope_pos;
@@ -302,7 +318,13 @@ struct Forward::Impl {
     int msub = Forward::kMaxWindow;   ///< positions per MoE plan (the entry-indexed scratch)
     int hsub = Forward::kMaxWindow;   ///< positions per head dispatch (the logits buffer)
     std::vector<float> last_log;      ///< the last position the head ran for
+    std::vector<float> last_hid;      ///< [n_embd] result_norm of the last position (for DFly2.1)
     int32_t last_tok = -1;
+    // DFly2.1 target sparse selection capture for the 5 shared layers [25, 29, 33, 37, 41]
+    bool dfly_cap_on = false;
+    int dfly_layers[5] = {25, 29, 33, 37, 41};
+    mtl::Buffer dfly_sel, dfly_nsel;
+    int dfly_last_slot = 0;
     int32_t snap_used = 0;            ///< positions the caches hold: set by prompt/window, saved and restored
     void snap_fill(SnapBinding& b) const;   ///< the geometry half of a snapshot's binding (prefill_snap.h)
     void snap_regions(std::vector<SnapSlice>& v);   ///< the state a decode continuation reads
@@ -315,6 +337,7 @@ struct Forward::Impl {
         int id = 0, heads = 0, ordinal = -1, engram_table = -1, idx_slot = -1;
         bool sliding = false, has_indexer = false, dense_ffn = false;
         float base = 0, tscale = 0, clamp = 0;
+        uint32_t kv_ring = 0;               // 0 = full ctx, >0 = sliding ring length
         uint64_t kv_off = 0, idx_off = 0;   // in halves
         const gguf::Tensor* t[64] = {nullptr};
     };
@@ -372,7 +395,7 @@ struct Forward::Impl {
         if (moe_mm_mode() == MoeMm::Off || T <= Forward::kMaxWindow || mm_tiles.ptr == nullptr) return false;
         if (nch > 4 || (size_t) o >= m->experts.size()) return false;
         const ExpertSlices& es = m->experts[(size_t) o];
-        return es.type[kGate] == hy4q::IQ2_XXS && es.type[kUp] == hy4q::IQ2_XXS && es.type[kDown] == hy4q::Q4_K;
+        return es.type[kGate] == es.type[kUp] && MoeMmF32::supports(es.type[kGate], es.type[kDown]);
     }
     const MoeMmF32& moe_mm(int gu_type, int d_type) {
         const std::pair<int, int> k{gu_type, d_type};
@@ -383,7 +406,9 @@ struct Forward::Impl {
             // one running sum unless the mode asks for a sum per K step
             mtl::Constants c;
             if (md != MoeMm::F32x2) c.i(60, 1);
-            it = moemm_.emplace(k, MoeMmF32(*cx, lib, (uint32_t) latent, (uint32_t) expert_ff, t, t, c)).first;
+            it = moemm_.emplace(k, MoeMmF32(*cx, lib, (uint32_t) latent, (uint32_t) expert_ff, t, t, c, gu_type,
+                                            d_type))
+                     .first;
         }
         return it->second;
     }
@@ -551,7 +576,7 @@ struct Forward::Impl {
     bool split = false, big_in = false;     ///< two scratch sets; the prompt's is the one in the members now
     std::vector<mtl::Buffer> big;           ///< the set that is NOT in the members
     std::vector<mtl::Buffer*> scratch_ptrs() {
-        return {&hcA, &hcB, &hc_eng, &hc_mid, &flat, &mixes_a, &mixes_f, &pre_a, &post_a, &pre_f, &post_f, &cur, &anorm, &fnorm, &fout, &q_resid, &qb, &Q, &qpe, &kpe, &attn_o, &kqv, &gproj, &gated, &attn_y, &attn_out, &kvp, &kvn, &sc, &pos_b, &rope_pos, &ik, &iv, &ig, &iq, &iwraw, &iw, &score, &sel, &nsel, &mlogits, &ids, &rw, &pred, &pred2, &rdown, &xp, &hbuf, &hp, &ye, &mlat, &upo, &shg, &shu, &sha, &sho, &ffn_sum, &dg, &du, &da, &eng_rows, &eng_valid, &eng_any, &eng_r, &eng_kv, &eng_dot, &eng_gate, &eng_delta};
+        return {&swa_stage, &hcA, &hcB, &hc_eng, &hc_mid, &flat, &mixes_a, &mixes_f, &pre_a, &post_a, &pre_f, &post_f, &cur, &anorm, &fnorm, &fout, &q_resid, &qb, &Q, &qpe, &kpe, &attn_o, &kqv, &gproj, &gated, &attn_y, &attn_out, &kvp, &kvn, &sc, &pos_b, &rope_pos, &ik, &iv, &ig, &iq, &iwraw, &iw, &score, &sel, &nsel, &mlogits, &ids, &rw, &pred, &pred2, &rdown, &xp, &hbuf, &hp, &ye, &mlat, &upo, &shg, &shu, &sha, &sho, &ffn_sum, &dg, &du, &da, &eng_rows, &eng_valid, &eng_any, &eng_r, &eng_kv, &eng_dot, &eng_gate, &eng_delta};
     }
     static bool scratch_split_on() {
         const char* e = std::getenv("HY4_FLASH_SCRATCH_SPLIT");
@@ -595,7 +620,7 @@ std::string Forward::Impl::open(Model& mm, mtl::Context& c, const std::string& p
     mm_all = moe_mm_mode() != MoeMm::Off && n_trunk_ord > 0 && (size_t) n_trunk_ord <= mm.experts.size();
     for (int32_t o = 0; mm_all && o < n_trunk_ord; ++o) {
         const ExpertSlices& es = mm.experts[(size_t) o];
-        if (es.type[kGate] != hy4q::IQ2_XXS || es.type[kUp] != hy4q::IQ2_XXS || es.type[kDown] != hy4q::Q4_K)
+        if (es.type[kGate] != es.type[kUp] || !MoeMmF32::supports(es.type[kGate], es.type[kDown]))
             mm_all = false;
     }
     if (mm_all) msub = tcap;
@@ -648,6 +673,8 @@ std::string Forward::Impl::open(Model& mm, mtl::Context& c, const std::string& p
     p_hc_mix = cx->pipeline(lib, "hy4_flash_hc_mix", mtl::Constants().b(41, true));
     p_hc_mix_norm = cx->pipeline(lib, "hy4_flash_hc_mix_norm", mtl::Constants().b(41, true));
     p_kv_finish = cx->pipeline(lib, "hy4_flash_kv_finish");
+    p_swa_load = cx->pipeline(lib, "hy4_flash_swa_ring_load");
+    p_swa_store = cx->pipeline(lib, "hy4_flash_swa_ring_store");
     p_hc_head = cx->pipeline(lib, "hy4_flash_hc_mix", mtl::Constants().b(41, false));
     p_hc_post = cx->pipeline(lib, "hy4_flash_hc_post");
     p_router = cx->pipeline(lib, "hy4_flash_router");
@@ -726,6 +753,12 @@ std::string Forward::Impl::resolve() {
         if (t == nullptr && missing.empty()) missing = "no tensor " + name;
         b.t[slot] = t;
     };
+    // 30 sliding blocks use compact ring buffers (window + kMaxWindow, 16-aligned = 528) when ctx > ring,
+    // keeping full-history MLA KV only on the 12 sparse blocks (128K FP16 KV: 5.91 GiB -> 1.70 GiB).
+    const int ring_min = g.sliding_window + Forward::kMaxWindow + 16;
+    swa_ring = (g.sliding_window > 0 && ctx > ring_min)
+                   ? (uint32_t) ((g.sliding_window + Forward::kMaxWindow + 15) / 16 * 16)
+                   : 0u;
     for (int l = 0; l < g.trunk_blocks; ++l) {
         BW& b = blk[(size_t) l];
         const hy4_flash::LayerSpec& s = g.block(l);
@@ -740,8 +773,9 @@ std::string Forward::Impl::resolve() {
         if (mut.rope_theta && b.sliding) b.base = g.rope_theta_sparse;   // the mutation, on a sliding block
         b.tscale = theta_scale_of(b.base, g.rope_dim);
         b.clamp = mut.clamp7 ? 7.0f : g.swiglu_clamp;
+        b.kv_ring = b.sliding ? swa_ring : 0u;
         b.kv_off = kv_at;
-        kv_at += (uint64_t) ctx * (uint64_t) kv_w;
+        kv_at += (uint64_t) (b.kv_ring > 0 ? (int32_t) b.kv_ring : ctx) * (uint64_t) kv_w;
         const std::string p = "blk." + std::to_string(l) + ".";
         need(b, W_HCA_FN, p + "hc_attn_fn.weight");
         need(b, W_HCA_SCALE, p + "hc_attn_scale.weight");
@@ -798,6 +832,7 @@ std::string Forward::Impl::resolve() {
             need(b, W_E_GAMMA, p + "engram_pre_gamma.weight");
         }
     }
+    kv_total = kv_at;
     pools_done.assign((size_t) idx_n, 0);
     h_fn = m->find("output_hc_fn.weight");
     h_scale = m->find("output_hc_scale.weight");
@@ -815,6 +850,9 @@ void Forward::Impl::alloc_scratch(int Tm, int as, int ms, const std::function<mt
     auto f32 = [&](size_t n) { return get(4 * n); };
     const size_t n_pool_max = (size_t) ctx / (size_t) idx_kpool + 1;
     const int cols = m->geo.engram_heads;
+    const size_t swa_stage_rows =
+        (Tm > Forward::kMaxWindow && swa_ring > 0) ? (size_t) (m->geo.sliding_window + 16 + Tm) : 1ull;
+    swa_stage = get(2 * swa_stage_rows * (size_t) kv_w);
     hcA = f32((size_t) Tm * hcw);
     hcB = f32((size_t) Tm * hcw);
     hc_eng = f32((size_t) Tm * hcw);
@@ -852,7 +890,8 @@ void Forward::Impl::alloc_scratch(int Tm, int as, int ms, const std::function<mt
     iq = f32((size_t) Tm * idx_heads * idx_dim);
     iwraw = f32((size_t) Tm * idx_heads);
     iw = f32((size_t) Tm * idx_heads);
-    score = f32((size_t) Tm * n_pool_max);
+    const int isub_cap = std::min(Tm, std::max(Forward::kMaxWindow, pf.idx_sub));
+    score = f32((size_t) isub_cap * n_pool_max);
     sel = get(4 * (size_t) Tm * Forward::kSelCap);
     nsel = get(4 * (size_t) Tm);
     mlogits = f32((size_t) Tm * n_experts);
@@ -936,7 +975,6 @@ std::string Forward::Impl::alloc() {
     if (split) alloc_scratch(Forward::kMaxWindow, Forward::kMaxWindow, Forward::kMaxWindow, [&](size_t n) { return cx->alloc(n); });
     else alloc_scratch(tcap, asub, msub, [&](size_t n) { return cx->alloc(n); });
     auto f32 = [&](size_t n) { return cx->alloc(4 * n); };
-    const size_t kv_total = (size_t) blk.size() * (size_t) ctx * (size_t) kv_w;
     size_t idx_blocks = 0;
     for (const BW& b : blk)
         if (b.has_indexer) ++idx_blocks;
@@ -992,6 +1030,9 @@ std::string Forward::Impl::alloc() {
     logits_b = f32((size_t) hsub * vocab);
     argmax_b = cx->alloc(4 * (size_t) hsub);
     last_log.assign((size_t) vocab, 0.0f);
+    last_hid.assign((size_t) n_embd, 0.0f);
+    dfly_sel = cx->alloc(4ull * 5 * (size_t) Forward::kMaxWindow * (size_t) Forward::kSelCap);
+    dfly_nsel = cx->alloc(4ull * 5 * (size_t) Forward::kMaxWindow);
     badflag = cx->alloc(16);
     mut_sinks = f32((size_t) max_heads);
     mut_zero = f32((size_t) idx_kpool * (size_t) idx_dim);
@@ -1094,22 +1135,36 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
                  T * (int) H, "hy4_flash_copy_f32 (q_pe dump)");
         }
     }
-    // the shared key: rope on its tail, the latent normed, both into the f16 cache
+    // the shared key: rope on its tail, the latent normed, both into the f16 cache.
+    // Sliding blocks with ring buffers stage prefill chunks (T > kMaxWindow) into contiguous `swa_stage`
+    // so long chunks never alias within the ring before attention reads them.
     const gguf::Tensor* kva = b.t[W_KV_A];
     gv(kva).append(ds, m->dense, kva->offset, anorm, (uint32_t) n_embd, kvp, (uint32_t) kv_w, 0, uT);
-    // rope on the tail, rms on the latent, both stores: one dispatch (hy4_flash_attn.metal hy4_flash_kv_finish, bitwise the
-    // hy4_flash_rope_norm + hy4_flash_rmsnorm + 2 x hy4_flash_store_half it replaces)
-    const size_t kv_row = (size_t) b.kv_off + (size_t) p0 * (size_t) kv_w;
+    const bool use_swa_stage = b.kv_ring > 0 && T > Forward::kMaxWindow;
+    const int swa_win = m->geo.sliding_window + (mut.swa_plus1 || (pf.probe == 3 && pr_in_chunk) ? 1 : 0);
+    const int swa_prev = use_swa_stage ? std::min(p0, swa_win) : 0;
+    const int swa_stage_base = p0 - swa_prev;
+    if (use_swa_stage && swa_prev > 0) {
+        SwaCopyArgs sc_in{(uint32_t) kv_w, b.kv_ring, (uint32_t) swa_stage_base, (uint32_t) swa_prev};
+        elem(ds, p_swa_load, {mtl::Arg::B(kv, 2 * (size_t) b.kv_off), mtl::Arg::B(swa_stage), mtl::Arg::V(sc_in)},
+             (uint32_t) kv_w, swa_prev, "hy4_flash_swa_ring_load");
+    }
+    // rope on the tail, rms on the latent, both stores: one dispatch
     {
         mtl::Dispatch d;
         const bool mr = images();
         d.p = mr ? &p_kv_finish_mrope : &p_kv_finish;
+        const bool ring_write = b.kv_ring > 0 && !use_swa_stage;
         KvFinishArgs a{(uint32_t) kv_lora, (uint32_t) rope_dim, (uint32_t) kv_w, (uint32_t) kv_lora, eps,
                        b.tscale, mr ? rope_plane() : 0u, mr ? (uint32_t) img_mlen1 : 0u,
-                       mr ? (uint32_t) img_mlen2 : 0u};
+                       mr ? (uint32_t) img_mlen2 : 0u, ring_write ? b.kv_ring : 0u,
+                       ring_write ? (uint32_t) p0 : 0u};
+        const mtl::Arg cache_arg =
+            use_swa_stage ? mtl::Arg::B(swa_stage, 2 * (size_t) swa_prev * (size_t) kv_w)
+                          : (ring_write ? mtl::Arg::B(kv, 2 * (size_t) b.kv_off)
+                                        : mtl::Arg::B(kv, 2 * ((size_t) b.kv_off + (size_t) p0 * (size_t) kv_w)));
         d.args = {mtl::Arg::B(kvp), mtl::Arg::B(m->dense, b.t[W_KV_A_NORM]->offset), mtl::Arg::B(kvn),
-                  mtl::Arg::B(kv, 2 * kv_row), mtl::Arg::B(mr ? rope_pos : pos_b), mtl::Arg::B(badflag),
-                  mtl::Arg::V(a)};
+                  cache_arg, mtl::Arg::B(mr ? rope_pos : pos_b), mtl::Arg::B(badflag), mtl::Arg::V(a)};
         d.grid[0] = uT;
         d.tg[0] = 256;
         mtl::require_fit(d, "hy4_flash_kv_finish");
@@ -1185,73 +1240,87 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
             elem(ds, p_idx_w, {mtl::Arg::B(iwraw), mtl::Arg::B(iw), mtl::Arg::V(a)}, a.n, T,
                  "hy4_flash_indexer_weights");
         }
-        // The indexer's score, in SUB-BATCHES of `isub` positions: the buffer is n_tok x (ctx / kpool + 1) floats -
-        // 134 MB for a chunk of 4096 at 32K.  Every value is a function of one (token, pool) pair, so splitting the
-        // dispatch moves no value; `score` is bound at the sub-batch's own rows, so the sub-batches are independent
-        // (unlike the attention's `sc`, which is reused).  A decode window is one sub-batch.
-        if (n_pool > 0) {
+        // The indexer's score + topk, fused per SUB-BATCH of `isub` positions so `score` only needs
+        // isub x (ctx / kpool + 1) floats (~33 MB at 128K, ~67 MB at 256K instead of 1+ GB).
+        {
             const int isub = T > Forward::kMaxWindow ? std::max(1, pf.idx_sub) : T;
+            const uint32_t s_stride = (uint32_t) ((size_t) ctx / (size_t) idx_kpool + 1);
             for (int t0 = 0; t0 < T; t0 += isub) {
                 const uint32_t nt = (uint32_t) std::min(isub, T - t0);
-                ScoreArgs a{(uint32_t) idx_dim,
-                            (uint32_t) idx_heads,
-                            n_pool,
-                            nt,
-                            (uint32_t) idx_kpool,
-                            (uint32_t) (idx_heads * idx_dim),
-                            3u * (uint32_t) idx_dim * (uint32_t) idx_kpool,
-                            (uint32_t) idx_heads,
-                            (uint32_t) ((size_t) ctx / (size_t) idx_kpool + 1)};
-                mtl::Dispatch d;
-                const bool mma = pf_mma_idx_ok && T > Forward::kMaxWindow;
-                d.p = mma ? &p_idx_score_pf : &p_idx_score;
-                d.args = {mtl::Arg::B(iq, 4 * (size_t) t0 * (size_t) (idx_heads * idx_dim)),
-                          mtl::Arg::B(idxc, 2 * ((size_t) b.idx_off + 2ull * (size_t) idx_dim)),
-                          mtl::Arg::B(iw, 4 * (size_t) t0 * (size_t) idx_heads),
-                          mtl::Arg::B(pos_b, 4 * (size_t) t0),
-                          mtl::Arg::B(score, 4 * (size_t) t0 * ((size_t) ctx / (size_t) idx_kpool + 1)),
-                          mtl::Arg::V(a)};
-                if (mma) {
-                    d.grid[0] = (n_pool + 31) / 32;
-                    d.grid[1] = (nt + 3) / 4;
-                } else {
-                    d.grid[0] = n_pool;
-                    d.grid[1] = nt;
+                if (n_pool > 0) {
+                    ScoreArgs a{(uint32_t) idx_dim,
+                                (uint32_t) idx_heads,
+                                n_pool,
+                                nt,
+                                (uint32_t) idx_kpool,
+                                (uint32_t) (idx_heads * idx_dim),
+                                3u * (uint32_t) idx_dim * (uint32_t) idx_kpool,
+                                (uint32_t) idx_heads,
+                                s_stride};
+                    mtl::Dispatch d;
+                    const bool mma = pf_mma_idx_ok && T > Forward::kMaxWindow;
+                    d.p = mma ? &p_idx_score_pf : &p_idx_score;
+                    d.args = {mtl::Arg::B(iq, 4 * (size_t) t0 * (size_t) (idx_heads * idx_dim)),
+                              mtl::Arg::B(idxc, 2 * ((size_t) b.idx_off + 2ull * (size_t) idx_dim)),
+                              mtl::Arg::B(iw, 4 * (size_t) t0 * (size_t) idx_heads),
+                              mtl::Arg::B(pos_b, 4 * (size_t) t0),
+                              mtl::Arg::B(score),
+                              mtl::Arg::V(a)};
+                    if (mma) {
+                        d.grid[0] = (n_pool + 31) / 32;
+                        d.grid[1] = (nt + 3) / 4;
+                    } else {
+                        d.grid[0] = n_pool;
+                        d.grid[1] = nt;
+                    }
+                    d.tg[0] = 256;
+                    mtl::require_fit(d, "hy4_flash_indexer_score");
+                    ds.push_back(d);
                 }
-                d.tg[0] = 256;
-                mtl::require_fit(d, "hy4_flash_indexer_score");
-                ds.push_back(d);
+                if (inj == nullptr || inj->sel == nullptr) {
+                    mtl::Dispatch d;
+                    d.p = &p_idx_topk;
+                    TopkArgs a{(uint32_t) idx_kpool, (uint32_t) idx_topk, n_pool, nt, s_stride,
+                               (uint32_t) Forward::kSelCap};
+                    d.args = {mtl::Arg::B(score),
+                              mtl::Arg::B(pos_b, 4 * (size_t) t0),
+                              mtl::Arg::B(sel, 4 * (size_t) t0 * (size_t) Forward::kSelCap),
+                              mtl::Arg::B(nsel, 4 * (size_t) t0),
+                              mtl::Arg::V(a)};
+                    d.grid[0] = nt;
+                    d.tg[0] = 256;
+                    mtl::require_fit(d, "hy4_flash_indexer_topk");
+                    ds.push_back(d);
+                }
             }
         }
-        if (inj == nullptr || inj->sel == nullptr) {
-            mtl::Dispatch d;
-            d.p = &p_idx_topk;
-            TopkArgs a{(uint32_t) idx_kpool, (uint32_t) idx_topk, n_pool, uT,
-                       (uint32_t) ((size_t) ctx / (size_t) idx_kpool + 1), (uint32_t) Forward::kSelCap};
-            d.args = {mtl::Arg::B(score), mtl::Arg::B(pos_b), mtl::Arg::B(sel), mtl::Arg::B(nsel), mtl::Arg::V(a)};
-            d.grid[0] = uT;
-            d.tg[0] = 256;
-            mtl::require_fit(d, "hy4_flash_indexer_topk");
-            ds.push_back(d);
+        // Capture sparse selections for DFly2.1's 5 target layers ([25, 29, 33, 37, 41]):
+        // decode/verify (T <= kMaxWindow) captures all T rows; prefill captures the last token into slot 0.
+        if (dfly_cap_on) {
+            int di = -1;
+            for (int i = 0; i < 5; ++i)
+                if (dfly_layers[i] == b.id) { di = i; break; }
+            if (di >= 0) {
+                const int cap_t0 = T > Forward::kMaxWindow ? (T - 1) : 0;
+                const int cap_n = T > Forward::kMaxWindow ? 1 : T;
+                const size_t dst_sel_off =
+                    4ull * (size_t) di * (size_t) Forward::kMaxWindow * (size_t) Forward::kSelCap;
+                const size_t dst_nsel_off = 4ull * (size_t) di * (size_t) Forward::kMaxWindow;
+                ElemArgs cs{(uint32_t) Forward::kSelCap, (uint32_t) Forward::kSelCap, 0, (uint32_t) Forward::kSelCap};
+                elem(ds, p_copy,
+                     {mtl::Arg::B(sel, 4 * (size_t) cap_t0 * (size_t) Forward::kSelCap),
+                      mtl::Arg::B(dfly_sel, dst_sel_off), mtl::Arg::V(cs)},
+                     cs.n, cap_n, "hy4_flash_copy_f32 (dfly sel)");
+                ElemArgs cn{1u, 1u, 0, 1u};
+                elem(ds, p_copy,
+                     {mtl::Arg::B(nsel, 4 * (size_t) cap_t0), mtl::Arg::B(dfly_nsel, dst_nsel_off), mtl::Arg::V(cn)},
+                     1u, cap_n, "hy4_flash_copy_f32 (dfly nsel)");
+            }
         }
     }
 
-    // ---- attention itself (three dispatches: the score row, the softmax, PV - attn.h).  In SUB-BATCHES of `asub`
-    // positions, because the score scratch is n_tok x n_head x 2051 floats - 4.2 MB for a decode window but 537 GB
-    // for a prefill chunk of 1024.  Every value is a function of one (head, position) row of q / sel / sc, so
-    // splitting the dispatch moves no value (hy4_flash_attn.metal's T-invariance note); a decode window is one sub-batch.
-    //
-    // THESE DISPATCHES MUST NOT BE RELAXED (no `relax_after` over this loop).  `sc` is sized `asub x max_heads x
-    // kSelCap` and bound WITHOUT a t0 offset, so the kernel's `(t * n_head + h)` uses the position's index WITHIN
-    // the sub-batch: successive sub-batches deliberately reuse the same scratch rows.  That is safe only while
-    // they are serialised by the barrier each dispatch carries.  Letting them overlap - as the MoE and the GEMV
-    // splits now do - would make two sub-batches write the same `sc` rows concurrently.  To relax them,
-    // `sc` has to be bound at `4 * t0 * max_heads * kSelCap` and sized for the whole window first.
-    // A PROMPT CHUNK runs the MMA attention instead (hy4_flash_attn_pf.metal): one dispatch for the whole chunk, no score
-    // scratch (its softmax is online), so neither `sc` nor the sub-batch loop below applies to it.
-    // PER BLOCK, not max_heads: the kernel stores 8-row blocks of 32 heads, so a block whose head count is not a
-    // multiple of 32 keeps the decode attention (its last partial block would write the next token's rows).
     const bool attn_mma = pf_mma_ok && T > Forward::kMaxWindow && H % 32 == 0;
+    const mtl::Arg attn_kv_arg = use_swa_stage ? mtl::Arg::B(swa_stage) : mtl::Arg::B(kv, 2 * (size_t) b.kv_off);
     for (int t0 = 0; t0 < T; t0 += (attn_mma ? T : asub)) {
         const uint32_t nt = (uint32_t) std::min(attn_mma ? T : asub, T - t0);
         AttnArgs a{H,
@@ -1262,14 +1331,15 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
                    H * (uint32_t) kv_lora,
                    (uint32_t) Forward::kSelCap,
                    (uint32_t) Forward::kSelCap,
-                   b.sliding ? (uint32_t) (m->geo.sliding_window +
-                                         (mut.swa_plus1 || (pf.probe == 3 && pr_in_chunk) ? 1 : 0)) : 0u,
-                   1.0f / std::sqrt((float) qk)};
+                   b.sliding ? (uint32_t) swa_win : 0u,
+                   1.0f / std::sqrt((float) qk),
+                   use_swa_stage ? 0u : b.kv_ring,
+                   use_swa_stage ? swa_stage_base : 0};
         const size_t probe_pos = pf.probe == 1 && pr_in_chunk ? 0 : 4 * (size_t) t0;
         // the bound on a row's key count: the window for a sliding block, the scratch row for a selection
         const uint32_t n_cap = !b.has_indexer && a.window != 0 ? a.window : (uint32_t) Forward::kSelCap;
         const std::vector<mtl::Arg> args = {mtl::Arg::B(Q, 4 * (size_t) t0 * H * (size_t) kv_w),
-                  mtl::Arg::B(kv, 2 * (size_t) b.kv_off),
+                  attn_kv_arg,
                   mut.no_sinks ? mtl::Arg::B(mut_sinks) : mtl::Arg::B(m->dense, b.t[W_SINKS]->offset),
                   mtl::Arg::B(sel, 4 * (size_t) t0 * (size_t) Forward::kSelCap),
                   mtl::Arg::B(nsel, 4 * (size_t) t0),
@@ -1291,6 +1361,16 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
             append_attn(ds, b.has_indexer ? attn_sel : attn_range, args, H, nt, n_cap, a.sc_stride, (uint32_t) kv_w,
                         (uint32_t) kv_lora, (uint32_t) kv_w, "hy4_flash_mla_attn");
         }
+    }
+    // Commit the tail of staged prefill K/V rows back into this sliding layer's ring buffer.
+    if (use_swa_stage) {
+        const int keep = std::min(T, (int) b.kv_ring);
+        const int keep_pos = p0 + T - keep;
+        const size_t stage_off = (size_t) (keep_pos - swa_stage_base) * (size_t) kv_w;
+        SwaCopyArgs sc_out{(uint32_t) kv_w, b.kv_ring, (uint32_t) keep_pos, (uint32_t) keep};
+        elem(ds, p_swa_store,
+             {mtl::Arg::B(swa_stage, 2 * stage_off), mtl::Arg::B(kv, 2 * (size_t) b.kv_off), mtl::Arg::V(sc_out)},
+             (uint32_t) kv_w, keep, "hy4_flash_swa_ring_store");
     }
 
     // kqv = wv_b[h] . o[h]
@@ -2071,13 +2151,97 @@ int32_t Forward::snapshot_used() const { return im_ == nullptr ? -1 : im_->snap_
 void Forward::reset() {
     if (im_ == nullptr) return;
     im_->snap_used = 0;
+    im_->swa_journal.count = 0;
     std::fill(im_->pools_done.begin(), im_->pools_done.end(), 0);
     if (im_->badflag.ptr != nullptr) std::memset(im_->badflag.ptr, 0, 16);
     im_->bad_reported = 0;
 }
 
+void Forward::save_swa_journal(int p0, int T) {
+    if (im_ == nullptr || im_->swa_ring == 0 || T <= 0 || im_->kv.ptr == nullptr) return;
+    Impl& im = *im_;
+    size_t n_swa = 0;
+    for (const Impl::BW& b : im.blk)
+        if (b.kv_ring > 0) ++n_swa;
+    if (n_swa == 0) return;
+    im.swa_journal.p0 = p0;
+    im.swa_journal.count = T;
+    im.swa_journal.rows.resize((size_t) T * n_swa * (size_t) im.kv_w);
+    const uint16_t* kv16 = im.kv.as<uint16_t>();
+    size_t idx = 0;
+    for (int j = 0; j < T; ++j) {
+        const uint32_t pos = (uint32_t) (p0 + j);
+        for (const Impl::BW& b : im.blk) {
+            if (b.kv_ring == 0) continue;
+            const size_t slot = (size_t) (pos % b.kv_ring);
+            std::memcpy(&im.swa_journal.rows[idx * (size_t) im.kv_w],
+                        kv16 + b.kv_off + slot * (size_t) im.kv_w,
+                        2 * (size_t) im.kv_w);
+            ++idx;
+        }
+    }
+}
+
+void Forward::rollback_swa(int keep_len) {
+    if (im_ == nullptr) return;
+    Impl& im = *im_;
+    if (keep_len < 0) keep_len = 0;
+    im.snap_used = std::min(im.snap_used, keep_len);
+    const int kpool_keep = keep_len / im.idx_kpool;
+    for (int32_t& p : im.pools_done)
+        if (p > kpool_keep) p = kpool_keep;
+    if (im.swa_ring > 0 && im.swa_journal.count > 0 && im.kv.ptr != nullptr) {
+        const int j0 = im.swa_journal.p0;
+        const int j1 = j0 + im.swa_journal.count;
+        if (keep_len >= j0 && keep_len < j1) {
+            size_t n_swa = 0;
+            for (const Impl::BW& b : im.blk)
+                if (b.kv_ring > 0) ++n_swa;
+            uint16_t* kv16 = im.kv.as<uint16_t>();
+            for (int pos = keep_len; pos < j1; ++pos) {
+                const int j = pos - j0;
+                size_t bi = 0;
+                for (const Impl::BW& b : im.blk) {
+                    if (b.kv_ring == 0) continue;
+                    const size_t slot = (size_t) ((uint32_t) pos % b.kv_ring);
+                    const size_t src_row = (size_t) j * n_swa + bi;
+                    std::memcpy(kv16 + b.kv_off + slot * (size_t) im.kv_w,
+                                &im.swa_journal.rows[src_row * (size_t) im.kv_w],
+                                2 * (size_t) im.kv_w);
+                    ++bi;
+                }
+            }
+        }
+    }
+    im.swa_journal.count = 0;
+}
+
+uint32_t Forward::swa_ring_len() const { return im_ == nullptr ? 0u : im_->swa_ring; }
+size_t Forward::kv_cache_bytes() const { return im_ == nullptr ? 0 : im_->kv.bytes; }
+
 const float* Forward::logits() const { return im_ == nullptr ? nullptr : im_->logits_b.as<float>(); }
 const float* Forward::result_norm() const { return im_ == nullptr ? nullptr : im_->h_rnorm.as<float>(); }
+const float* Forward::last_hidden() const { return im_ == nullptr ? nullptr : im_->last_hid.data(); }
+void Forward::enable_dfly_capture(const int layers[5]) {
+    if (im_ == nullptr) return;
+    im_->dfly_cap_on = true;
+    for (int i = 0; i < 5; ++i) im_->dfly_layers[i] = layers[i];
+}
+Forward::DflyTargetView Forward::dfly_target_view() const {
+    DflyTargetView v;
+    if (im_ == nullptr) return v;
+    const Impl& im = *im_;
+    v.kv = &im.kv;
+    v.kv_stride = (uint32_t) im.kv_w;
+    for (int i = 0; i < 5; ++i) {
+        const int lid = im.dfly_layers[i];
+        v.kv_off[i] = (lid >= 0 && (size_t) lid < im.blk.size()) ? im.blk[(size_t) lid].kv_off : 0;
+    }
+    v.sel = &im.dfly_sel;
+    v.nsel = &im.dfly_nsel;
+    v.last_sel_slot = im.dfly_last_slot;
+    return v;
+}
 int Forward::library() const { return im_ == nullptr ? -1 : im_->lib; }
 const int32_t* Forward::argmax() const { return im_ == nullptr ? nullptr : im_->argmax_b.as<int32_t>(); }
 int32_t Forward::last_token() const { return im_ == nullptr ? -1 : im_->last_tok; }
@@ -2126,7 +2290,11 @@ void cut_tramp(void* u, int s) { ((Forward::Impl*) u)->at_cut(s); }
 /// buffer per Engram block (the four tables would otherwise overwrite each other's rows), which `window` handles.
 std::string Forward::Impl::engram_rows_for(int block_id, int T) {
     std::string err;
+    const double t0 = mtl::now_s();
     const uint8_t* rows = eng.join(block_id, err);
+    const double ms = (mtl::now_s() - t0) * 1e3;
+    if (pr_in_chunk) tm.pf_engram_ms += ms;
+    else tm.engram_wait_ms += ms;
     if (rows == nullptr) return "Engram block " + std::to_string(block_id) + ": " + err;
     const uint64_t cols = eng.rows_per_token();
     std::memcpy(eng_rows.ptr, rows, (size_t) T * cols * eng.row_bytes());
@@ -2234,6 +2402,7 @@ std::string Forward::window(const int32_t* all_tokens, int p0, int T, Dump* dump
     if (T < 1 || T > kMaxWindow)
         return "the window is " + std::to_string(T) + ", outside 1.." + std::to_string(kMaxWindow);
     if (!im.m->stream.ready()) return "the expert arena was not built (--no-arena cannot run a forward pass)";
+    if (T > 1 && im.swa_ring > 0) save_swa_journal(p0, T);
     im.inj = nullptr;
     im.clamp_pools(p0);
     bool need_engram = false;
@@ -2241,16 +2410,9 @@ std::string Forward::window(const int32_t* all_tokens, int p0, int T, Dump* dump
         if (b.engram_table >= 0) need_engram = true;
     const double te = mtl::now_s();
     if (const std::string e = im.prepare_window(all_tokens, p0, T, need_engram); !e.empty()) return e;
-    if (need_engram) {
-        // The whole window is one command buffer, so the rows have to be in their buffer before it is
-        // committed: all four tables are joined here.
-        for (int i = 0; i < im.eng.n_tables(); ++i) {
-            std::string err;
-            if (im.eng.join(im.eng.block_of(i), err) == nullptr)
-                return "Engram block " + std::to_string(im.eng.block_of(i)) + ": " + err;
-        }
-        im.tm.engram_wait_ms += (mtl::now_s() - te) * 1e3;
-    }
+    // Tables 1, 11, 21, 31 are joined lazily right before each Engram block (engram_rows_for) so tables 11/21/31
+    // overlap SSD reads with GPU execution of blocks 0..30.
+    im.tm.engram_wait_ms += (mtl::now_s() - te) * 1e3;
     if (const std::string e = im.embed_window(all_tokens, T); !e.empty()) return e;
     im.routed.assign((size_t) im.m->stream.n_layers() * (size_t) T * (size_t) im.topk, -1);
     im.predicted.assign((size_t) im.m->stream.n_layers() * (size_t) T * (size_t) im.topk, -1);
@@ -2297,6 +2459,9 @@ std::string Forward::window(const int32_t* all_tokens, int p0, int T, Dump* dump
     if (const std::string e = im.nonfinite_check(); !e.empty()) return e;
     std::memcpy(im.last_log.data(), im.logits_b.as<float>() + (size_t) (T - 1) * (size_t) im.vocab,
                 4 * (size_t) im.vocab);
+    std::memcpy(im.last_hid.data(), im.h_rnorm.as<float>() + (size_t) (T - 1) * (size_t) im.n_embd,
+                4 * (size_t) im.n_embd);
+    im.dfly_last_slot = T - 1;
     im.last_tok = im.argmax_b.as<int32_t>()[T - 1];
     im.snap_used = p0 + T;   // what a snapshot would record: the caches now hold positions 0 .. p0 + T - 1
     for (size_t i = 0; i < im.pools_done.size(); ++i) im.pools_done[i] = (p0 + T) / im.idx_kpool;
@@ -2359,14 +2524,7 @@ std::string Forward::prefill(const int32_t* all_tokens, int p0, int T, const Pre
         if (b.engram_table >= 0) need_engram = true;
     const double te = mtl::now_s();
     if (const std::string e = im.prepare_window(all_tokens, p0, T, need_engram); !e.empty()) return e;
-    if (need_engram) {
-        for (int i = 0; i < im.eng.n_tables(); ++i) {
-            std::string err;
-            if (im.eng.join(im.eng.block_of(i), err) == nullptr)
-                return "Engram block " + std::to_string(im.eng.block_of(i)) + ": " + err;
-        }
-        im.tm.pf_engram_ms += (mtl::now_s() - te) * 1e3;   // the PROMPT's, not a decode position's
-    }
+    if (need_engram) im.tm.pf_engram_ms += (mtl::now_s() - te) * 1e3;
     if (const std::string e = im.embed_window(all_tokens, T); !e.empty()) return e;
     const bool want_dump = dump != nullptr && dump->on();
     im.predicted.clear();
@@ -2444,15 +2602,21 @@ std::string Forward::prefill(const int32_t* all_tokens, int p0, int T, const Pre
         }
     }
     if (sink.all_positions) {
+        int last_nt = 1;
         for (int t0 = 0; t0 < T; t0 += im.hsub) {
             const int nt = std::min(im.hsub, T - t0);
+            last_nt = nt;
             if (const std::string e = im.run_head(*in, t0, nt); !e.empty()) return e;
             if (sink.logits) sink.logits(p0 + t0, nt, im.logits_b.as<float>());
         }
+        std::memcpy(im.last_hid.data(), im.h_rnorm.as<float>() + (size_t) (last_nt - 1) * (size_t) im.n_embd,
+                    4 * (size_t) im.n_embd);
     } else {
         if (const std::string e = im.run_head(*in, T - 1, 1); !e.empty()) return e;
+        std::memcpy(im.last_hid.data(), im.h_rnorm.as<float>(), 4 * (size_t) im.n_embd);
         if (sink.logits) sink.logits(p0 + T - 1, 1, im.logits_b.as<float>());
     }
+    im.dfly_last_slot = 0;
     im.tm.pf_head_ms += (mtl::now_s() - t_head) * 1e3;
     if (want_dump) {
         for (const Impl::BW& b : im.blk) {
@@ -2476,9 +2640,15 @@ std::string Forward::prefill(const int32_t* all_tokens, int p0, int T, const Pre
 std::string Forward::attach_prefill() { return im_ == nullptr ? std::string() : im_->attach_prefill(); }
 
 std::string Forward::prompt(const int32_t* tokens, int n, const PrefillSink& sink, Dump* dump) {
+    return prompt_from(tokens, n, 0, sink, dump);
+}
+
+std::string Forward::prompt_from(const int32_t* tokens, int n, int start_pos, const PrefillSink& sink, Dump* dump) {
     Impl& im = *im_;
     const int C = im.tcap;
     if (C <= kMaxWindow) return "this engine was opened without prefill (--prefill-chunk 0)";
+    if (start_pos < 0 || start_pos >= n)
+        return "prompt_from: invalid start_pos " + std::to_string(start_pos) + " for length " + std::to_string(n);
     struct Prompt {   // the prompt's scratch is in for exactly this call, on every way out
         Impl& im;
         bool on;
@@ -2489,12 +2659,99 @@ std::string Forward::prompt(const int32_t* tokens, int n, const PrefillSink& sin
             if (on) { im.swap_scratch(); im.m->stream.hold_region(false); }
         }
     } prompt_scratch(im);
-    for (int p = 0; p < n; p += C) {
+    for (int p = start_pos; p < n; p += C) {
         const int nt = std::min(C, n - p);
         if (const std::string e = prefill(tokens, p, nt, sink, dump); !e.empty())
             return "prefill at position " + std::to_string(p) + ": " + e;
     }
     return {};
+}
+
+bool Forward::checkpoint_save(PrefixState& out, int32_t n_pos) const {
+    if (im_ == nullptr || n_pos <= 0 || n_pos > im_->ctx || im_->kv.ptr == nullptr) return false;
+    const Impl& im = *im_;
+    out.used = n_pos;
+    out.last_tok = im.last_tok;
+    out.bad_reported = im.bad_reported;
+    out.pools_done = im.pools_done;
+    for (int32_t& p : out.pools_done)
+        if (p > n_pos / im.idx_kpool) p = n_pos / im.idx_kpool;
+    out.last_log = im.last_log;
+    out.last_hid = im.last_hid;
+
+    size_t n_sparse = 0, n_swa = 0, n_idx = 0;
+    for (const Impl::BW& b : im.blk) {
+        if (b.kv_ring > 0) ++n_swa;
+        else ++n_sparse;
+        if (b.has_indexer) ++n_idx;
+    }
+    const size_t sp_row = (size_t) n_pos * (size_t) im.kv_w;
+    const size_t sw_row = (size_t) im.swa_ring * (size_t) im.kv_w;
+    const size_t ix_row = (size_t) n_pos * 3ull * (size_t) im.idx_dim;
+    out.sparse_kv.resize(n_sparse * sp_row);
+    out.swa_kv.resize(n_swa * sw_row);
+    out.idxc.resize(n_idx * ix_row);
+
+    const uint16_t* kv16 = im.kv.as<uint16_t>();
+    const uint16_t* ix16 = im.idxc.as<uint16_t>();
+    size_t si = 0, wi = 0, ii = 0;
+    for (const Impl::BW& b : im.blk) {
+        if (b.kv_ring > 0) {
+            std::memcpy(out.swa_kv.data() + wi * sw_row, kv16 + b.kv_off, 2 * sw_row);
+            ++wi;
+        } else {
+            std::memcpy(out.sparse_kv.data() + si * sp_row, kv16 + b.kv_off, 2 * sp_row);
+            ++si;
+        }
+        if (b.has_indexer) {
+            std::memcpy(out.idxc.data() + ii * ix_row, ix16 + b.idx_off, 2 * ix_row);
+            ++ii;
+        }
+    }
+    return true;
+}
+
+bool Forward::checkpoint_restore(const PrefixState& in) {
+    if (im_ == nullptr || in.used <= 0 || in.used > im_->ctx || im_->kv.ptr == nullptr) return false;
+    Impl& im = *im_;
+    size_t n_sparse = 0, n_swa = 0, n_idx = 0;
+    for (const Impl::BW& b : im.blk) {
+        if (b.kv_ring > 0) ++n_swa;
+        else ++n_sparse;
+        if (b.has_indexer) ++n_idx;
+    }
+    const size_t sp_row = (size_t) in.used * (size_t) im.kv_w;
+    const size_t sw_row = (size_t) im.swa_ring * (size_t) im.kv_w;
+    const size_t ix_row = (size_t) in.used * 3ull * (size_t) im.idx_dim;
+    if (in.sparse_kv.size() != n_sparse * sp_row || in.swa_kv.size() != n_swa * sw_row ||
+        in.idxc.size() != n_idx * ix_row || in.pools_done.size() != im.pools_done.size())
+        return false;
+
+    uint16_t* kv16 = im.kv.as<uint16_t>();
+    uint16_t* ix16 = im.idxc.as<uint16_t>();
+    size_t si = 0, wi = 0, ii = 0;
+    for (const Impl::BW& b : im.blk) {
+        if (b.kv_ring > 0) {
+            std::memcpy(kv16 + b.kv_off, in.swa_kv.data() + wi * sw_row, 2 * sw_row);
+            ++wi;
+        } else {
+            std::memcpy(kv16 + b.kv_off, in.sparse_kv.data() + si * sp_row, 2 * sp_row);
+            ++si;
+        }
+        if (b.has_indexer) {
+            std::memcpy(ix16 + b.idx_off, in.idxc.data() + ii * ix_row, 2 * ix_row);
+            ++ii;
+        }
+    }
+    im.pools_done = in.pools_done;
+    im.last_log = in.last_log;
+    if (in.last_hid.size() == im.last_hid.size()) im.last_hid = in.last_hid;
+    im.last_tok = in.last_tok;
+    im.bad_reported = in.bad_reported;
+    im.snap_used = in.used;
+    im.swa_journal.count = 0;
+    if (im.badflag.ptr != nullptr) *im.badflag.as<uint32_t>() = in.bad_reported;
+    return true;
 }
 
 std::string Forward::block_window(int L, const int32_t* all_tokens, int p0, int T, const Inject& inj, Dump* dump) {

@@ -1,10 +1,18 @@
 // engine/metal/src/hy4flash_gguf/engram.cpp - see engram.h.
 #include "engram.h"
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
 
+#include "gguf_lite.h"
 #include "strata/ngram/ple_reader.hpp"   // ReaderStats - engram_io.hpp only forward-declares it
 
 namespace strata::hy4_flash {
@@ -12,6 +20,183 @@ namespace strata::hy4_flash {
 namespace {
 double now_us() {
     return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Known Shard-2 SHA-256 digests (both are 63,360,616,128 B F8_E4M3, so size alone cannot separate Hy4.1 from Hy4.0).
+constexpr const char* kHy41Shard2Sha256 = "653156720fd560fea0f2c9b9cd5d25bef4b6946008d8624709e88bd3ad693ae3";
+constexpr const char* kHy40Shard2Sha256 = "ecd6a0ecd7f258b1ee9211bf566261ae33efc1743ad40f58cb5004cf7b051839";
+
+struct Sha256 {
+    uint32_t s[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                     0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+    uint64_t total = 0;
+    uint8_t buf[64]{};
+    size_t len = 0;
+
+    static inline uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
+
+    void block(const uint8_t* p) {
+        static constexpr uint32_t K[64] = {
+            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i)
+            w[i] = ((uint32_t) p[4 * i] << 24) | ((uint32_t) p[4 * i + 1] << 16) | ((uint32_t) p[4 * i + 2] << 8) |
+                   (uint32_t) p[4 * i + 3];
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = s[0], b = s[1], c = s[2], d = s[3], e = s[4], f = s[5], g = s[6], h = s[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const uint32_t ch = (e & f) ^ (~e & g);
+            const uint32_t t1 = h + S1 + ch + K[i] + w[i];
+            const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+        }
+        s[0] += a; s[1] += b; s[2] += c; s[3] += d; s[4] += e; s[5] += f; s[6] += g; s[7] += h;
+    }
+
+    void update(const uint8_t* data, size_t n) {
+        total += n;
+        size_t i = 0;
+        if (len > 0) {
+            const size_t take = std::min(64 - len, n);
+            std::memcpy(buf + len, data, take);
+            len += take;
+            i += take;
+            if (len == 64) { block(buf); len = 0; }
+        }
+        while (i + 64 <= n) { block(data + i); i += 64; }
+        if (i < n) { std::memcpy(buf, data + i, n - i); len = n - i; }
+    }
+
+    std::string hex() {
+        const uint64_t bits = total * 8ull;
+        uint8_t pad = 0x80;
+        update(&pad, 1);
+        uint8_t z = 0;
+        while (len != 56) update(&z, 1);
+        uint8_t be[8];
+        for (int i = 0; i < 8; ++i) be[i] = (uint8_t) ((bits >> (56 - 8 * i)) & 0xFFu);
+        update(be, 8);
+        char out[65];
+        for (int i = 0; i < 8; ++i) std::snprintf(out + 8 * i, 9, "%08x", s[i]);
+        out[64] = '\0';
+        return std::string(out);
+    }
+};
+
+std::string lower_ascii(std::string s) {
+    for (char& c : s) c = (char) std::tolower((unsigned char) c);
+    return s;
+}
+
+bool looks_hy41(const std::string& s) {
+    const std::string l = lower_ascii(s);
+    return l.find("4.1") != std::string::npos || l.find("hy41") != std::string::npos ||
+           l.find("hy4_1") != std::string::npos;
+}
+
+bool looks_hy40(const std::string& s) {
+    const std::string l = lower_ascii(s);
+    return !looks_hy41(l) &&
+           (l.find("4.0") != std::string::npos || l.find("hy40") != std::string::npos ||
+            l.find("hy4_0") != std::string::npos || l.find("v4-flash") != std::string::npos);
+}
+
+std::string meta_str_or(const gguf::File& f, const char* key, const std::string& def) {
+    auto it = f.meta_str.find(key);
+    return it == f.meta_str.end() ? def : it->second;
+}
+
+std::string verify_engram_shard(const Model& m) {
+    // 1) Cross-check Shard-1 vs Shard-2 model metadata (general.name) to catch Hy4.0 / Hy4.1 mixups immediately.
+    const std::string s1_name = meta_str_or(m.tensors, "general.name", m.path);
+    std::string s2_name;
+    {
+        gguf::File sf;
+        std::string gerr;
+        if (sf.open(m.engram_path, gerr)) s2_name = meta_str_or(sf, "general.name", "");
+    }
+    const bool s1_is_41 = looks_hy41(s1_name) || looks_hy41(m.path) || s1_name == "Bf16";
+    const bool s2_is_40 = looks_hy40(s2_name) || looks_hy40(m.engram_path);
+    const bool s1_is_40 = looks_hy40(s1_name) || looks_hy40(m.path);
+    const bool s2_is_41 = looks_hy41(s2_name) || looks_hy41(m.engram_path);
+    if (s1_is_41 && s2_is_40)
+        return "Engram Shard-2 mixup detected: Shard-1 is Hy4.1 (" + s1_name + ") but Shard-2 (" + m.engram_path +
+               ") belongs to Hy4.0 (both are 63.36 GB; pair Hy4.1 with Shard-2 SHA-256 " +
+               std::string(kHy41Shard2Sha256) + ")";
+    if (s1_is_40 && s2_is_41)
+        return "Engram Shard-2 mixup detected: Shard-1 is Hy4.0 (" + s1_name + ") but Shard-2 (" + m.engram_path +
+               ") belongs to Hy4.1";
+
+    // 2) Fast 3-point sample fingerprint (first 64 KiB + mid 64 KiB + last 64 KiB, F_NOCACHE) + optional full SHA-256.
+    const int fd = ::open(m.engram_path.c_str(), O_RDONLY);
+    if (fd < 0) return "cannot open Engram shard " + m.engram_path;
+#ifdef F_NOCACHE
+    ::fcntl(fd, F_NOCACHE, 1);
+#endif
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+        ::close(fd);
+        return "cannot stat Engram shard " + m.engram_path;
+    }
+    const uint64_t fsz = (uint64_t) st.st_size;
+    {
+        Sha256 fp;
+        std::vector<uint8_t> chunk(65536);
+        const uint64_t offs[3] = {
+            m.engram_offset,
+            m.engram_offset + (fsz > m.engram_offset + 65536 ? (fsz - m.engram_offset - 65536) / 2 : 0),
+            fsz > 65536 ? fsz - 65536 : 0,
+        };
+        for (uint64_t off : offs) {
+            const ssize_t r = ::pread(fd, chunk.data(), (size_t) std::min<uint64_t>(chunk.size(), fsz - off), (off_t) off);
+            if (r > 0) fp.update(chunk.data(), (size_t) r);
+        }
+        const std::string fph = fp.hex().substr(0, 16);
+        std::fprintf(stderr, "strata_hy4_flash_metal: engram shard %s (%.2f GiB, fp=%s)\n", m.engram_path.c_str(),
+                     (double) fsz / (1024.0 * 1024.0 * 1024.0), fph.c_str());
+    }
+
+    const char* v_env = std::getenv("STRATA_VERIFY_ENGRAM_SHA");
+    const bool verify_full = v_env != nullptr && v_env[0] != '\0' && std::atoi(v_env) != 0;
+    if (verify_full) {
+        Sha256 full;
+        std::vector<uint8_t> buf(4u << 20);
+        uint64_t pos = 0;
+        while (pos < fsz) {
+            const size_t want = (size_t) std::min<uint64_t>(buf.size(), fsz - pos);
+            const ssize_t r = ::pread(fd, buf.data(), want, (off_t) pos);
+            if (r <= 0) {
+                ::close(fd);
+                return "read error while hashing Engram shard " + m.engram_path;
+            }
+            full.update(buf.data(), (size_t) r);
+            pos += (uint64_t) r;
+        }
+        const std::string got = full.hex();
+        ::close(fd);
+        if (s1_is_41 && got == kHy40Shard2Sha256)
+            return "Engram Shard-2 SHA-256 matches Hy4.0 (" + got + "), NOT Hy4.1 (" + std::string(kHy41Shard2Sha256) + ")";
+        if (s1_is_41 && got != kHy41Shard2Sha256)
+            return "Engram Shard-2 SHA-256 mismatch: got " + got + ", expected Hy4.1 " + std::string(kHy41Shard2Sha256);
+        std::fprintf(stderr, "strata_hy4_flash_metal: engram shard SHA-256 verified (%s)\n", got.c_str());
+        return {};
+    }
+    ::close(fd);
+    return {};
 }
 }  // namespace
 
@@ -45,6 +230,7 @@ EngramSupply::Table* EngramSupply::find(int block_id) const {
 std::string EngramSupply::open(const Model& m, const std::string& pack_dir) {
     if (m.geo.engram_tables.empty()) return "this model declares no Engram tables";
     if (m.engram_row_bytes == 0) return "the Engram table's row size is not known (an unsupported element type)";
+    if (const std::string verr = verify_engram_shard(m); !verr.empty()) return verr;
     columns_ = m.geo.engram_heads;
     row_bytes_ = m.engram_row_bytes;
     std::string err;
