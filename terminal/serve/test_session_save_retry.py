@@ -174,7 +174,7 @@ class HTTP(unittest.TestCase):
         with mock.patch.object(retry,'available_mib',return_value=1400):
             status,body=self.post('/slots/0?action=save',{'filename':'a.bin'})
         self.assertEqual(status,200,body)
-        self.assertEqual(body,{'id_slot':0,'filename':'a.bin','n_saved':62993,'n_written':1234,'timings':{'save_ms':401.5}})
+        self.assertEqual(body,{'id_slot':0,'filename':'a.bin','n_saved':62993,'n_written':1234,'n_checkpoints':None,'n_checkpoints_total':None,'timings':{'save_ms':401.5}})
         self.assertEqual(proc.sent,[f'SAVE {Path(self.directory.name,"a.bin")}\n']*2)
         self.assertIs(self.engine.proc,proc); self.assertFalse(self.engine.ended)
         self.assertEqual(Path(self.directory.name,'a.bin').read_bytes(),b'x'*1234)

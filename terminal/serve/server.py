@@ -4161,6 +4161,61 @@ class StrataEngine:
         with self._exclusive_control():
             return self._session_file(action, path)
 
+    # BUG_0714 §4.1 (observability only): the native engine reports its session
+    # save/restore checkpoint counts on *stderr* -- "session saved <tok> tokens, <kept> of
+    # <total> checkpoints" (generate.cpp:27201) and "session restored <tok> tokens,
+    # <n> checkpoints" (27363) -- which the engine's stdout protocol pipe never carries,
+    # so they are absent from the autoloader console log the harness reads.  The bridge
+    # relays engine *stdout* to that console log (prefixed "[<model>] <line>"); to make
+    # these counts visible we tail the engine's own stderr log (self.log_path, the file
+    # #596 ConvCacheLog already reads) just after SAVED/RESTORED lands and re-emit the
+    # matching line on our stdout.  Each line names the .bin path, so a caller anchors it
+    # on its unique save label.  Counts are also surfaced in the /slots response bodies.
+    def _session_checkpoint_counts(self, from_off, action, path, deadline_s=2.0):
+        """#0714: tail self.log_path from `from_off` for the engine's session
+        checkpoint-count line for this `path`; on a match relay it on our stdout and
+        return (n_checkpoints, n_checkpoints_total_or_None).  The stderr line is written
+        just before SAVED/RESTORED on stdout but flushed through a different handle, so a
+        short bounded retry covers that race; (None, None) when no line appears (this
+        relay is diagnostic and never fails the save/restore)."""
+        if from_off is None or not self.log_path:
+            return None, None
+        rx = (re.compile(r"session saved \d+ tokens, (\d+) of (\d+) checkpoints")
+              if action == "save" else
+              re.compile(r"session restored \d+ tokens, (\d+) checkpoints"))
+        want = os.path.basename(path)
+        end = time.monotonic() + deadline_s
+        while True:
+            try:
+                with open(self.log_path, "rb") as f:
+                    f.seek(from_off)
+                    text = f.read().decode("utf-8", "replace")
+            except OSError:
+                return None, None
+            line = next((ln for ln in text.splitlines() if want in ln and rx.search(ln)), None)
+            if line is not None:
+                print(line.strip(), flush=True)            # relay to the autoloader console log
+                m = rx.search(line)
+                try:
+                    total = int(m.group(2))
+                except IndexError:
+                    total = None
+                return int(m.group(1)), total
+            if time.monotonic() >= end:
+                return None, None
+            time.sleep(0.15)
+
+    def _dump_launch_args_once(self) -> None:
+        """#0714: relay the native engine's launch argv once per engine process, so a
+        session-restore run can rule out --prompt-cache 0 (would make cached=0 by design)
+        and --session-save-reclaim (the only non-empty-chain route to cause B) without
+        reading the model's card config."""
+        if getattr(self, "_diag_launch_printed", False) or not self.spawn:
+            return
+        self._diag_launch_printed = True
+        print("[BUG_0714] engine launch args: " + " ".join(str(a) for a in self.spawn[1]),
+              flush=True)
+
     def _session_file(self, action: str, path: str) -> dict:
         """Disk sessions: `SAVE <path>` / `RESTORE <path>` between requests (the caller holds the service FIFO).
         -> {"tokens", "bytes", "ms"}.  SessionRefused (kind, published) when the engine refused or failed the file and
@@ -4175,6 +4230,12 @@ class StrataEngine:
         that never ends is still ended."""
         if action not in ("save", "restore") or any(c in path for c in "\r\n\0"):
             raise ValueError("invalid session command")
+        diag_off = None                                  # #0714: where this action's engine
+        if self.log_path:                                # stderr lines begin in the log file
+            try:
+                diag_off = os.path.getsize(self.log_path)
+            except OSError:
+                pass
         try:
             self.proc.stdin.write(f"{'SAVE' if action == 'save' else 'RESTORE'} {path}\n")
             self.proc.stdin.flush()
@@ -4254,7 +4315,14 @@ class StrataEngine:
                         raise ValueError
                 except ValueError:
                     raise out_of_step(line) from None
-                return {"tokens": tokens, "bytes": size, "ms": ms}
+                r = {"tokens": tokens, "bytes": size, "ms": ms}
+                n, tot = self._session_checkpoint_counts(diag_off, action, path)
+                if n is not None:
+                    r["n_checkpoints"] = n
+                    if tot is not None:
+                        r["n_checkpoints_total"] = tot
+                self._dump_launch_args_once()
+                return r
             if head == "INFO" or head == "WARN":          # engine log lines may interleave; they are not answers
                 heard = time.monotonic()
                 continue
@@ -6657,6 +6725,8 @@ class Service:
                     self.status["queued"] -= 1
         if action == "save":
             return 200, {"id_slot": 0, "filename": filename, "n_saved": r["tokens"], "n_written": r["bytes"],
+                         "n_checkpoints": r.get("n_checkpoints"),
+                         "n_checkpoints_total": r.get("n_checkpoints_total"),
                          "timings": {"save_ms": r["ms"]}}
         # BUG_0714: a RESTORE that resumes 0 tokens from a non-trivial session file is NOT a
         # success - the engine read (or refused to read) a big .bin and resumed nothing, so the
@@ -6679,6 +6749,7 @@ class Service:
                 body[1]["error"]["restored_tokens"] = 0
                 return body
         return 200, {"id_slot": 0, "filename": filename, "n_restored": r["tokens"], "n_read": r["bytes"],
+                     "n_checkpoints": r.get("n_checkpoints"),
                      "timings": {"restore_ms": r["ms"]}}
 
     def set_aliases(self, aliases) -> None:
