@@ -29,6 +29,7 @@
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/i8_expert_rule.hpp"
+#include "strata/kernels/i8_q2k.hpp"
 #include "strata/kernels/i8_q3k.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -8827,12 +8828,16 @@ bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
     const bool q4_d12_ok = strata::core::q4_opt_lossy();
 #endif
     if (L.d_type == 12 && !q4_d12_ok) return false;
-    if (L.gu_type == 11 || L.d_type == 11) {
-        // Q3_K can run on generic HIP without opting into other Q4 optimizations.
+    const bool need_q2k = L.gu_type == 10 || L.d_type == 10;
+    const bool need_q3k = L.gu_type == 11 || L.d_type == 11;
+    if (need_q2k || need_q3k) {
+        // Q2_K and Q3_K can run on generic HIP without opting into other Q4 optimizations.
         // Respect an explicit rollback and every exact mode, even on a mixed pair.
+        const char* kq = std::getenv("STRATA_EXPERT_I8_KQUANTS");
         const char* opt = std::getenv("STRATA_Q4_OPT");
-        if (!i8_q3k_enabled(std::getenv("STRATA_EXPERT_I8_KQUANTS"), L.n_embd, L.n_ff) ||
-            (opt && opt[0] == '0') || strata::core::q4_arch_exact()) return false;
+        const bool kq_ok = (!need_q2k || i8_q2k_enabled(kq, L.n_embd, L.n_ff)) &&
+                           (!need_q3k || i8_q3k_enabled(kq, L.n_embd, L.n_ff));
+        if (!kq_ok || (opt && opt[0] == '0') || strata::core::q4_arch_exact()) return false;
 #if defined(__HIPCC__)
         if (strata::core::rdna23_exact() || strata::core::r9700_q4_exact() || strata::core::halo_q4_exact()) return false;
 #endif
@@ -8944,6 +8949,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
         case 29: i8_launch<29, true>(tm, a, s); break;
         case 42: i8_launch<42, true>(tm, a, s); break;
 #ifdef STRATA_Q4_OPT
+        case 10: i8_launch<10, true>(tm, a, s); break;
         case 11: i8_launch<11, true>(tm, a, s); break;
 #endif
         case 12: i8_launch<12, true>(tm, a, s); break;
@@ -8958,6 +8964,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     else if (L.d_type == 8) i8_launch<8, false>(tm, a, s);
     else if (L.d_type == 7) i8_launch<7, false>(tm, a, s);
 #ifdef STRATA_Q4_OPT
+    else if (L.d_type == 10) i8_launch<10, false>(tm, a, s);
     else if (L.d_type == 11) i8_launch<11, false>(tm, a, s);
 #endif
     else if (L.d_type == 12) i8_launch<12, false>(tm, a, s);   // Q4_K down

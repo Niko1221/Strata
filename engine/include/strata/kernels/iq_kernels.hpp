@@ -106,7 +106,7 @@ bool native_expert_grouped_atomic_r97(const NativeExpertLayout& L, const unsigne
 /// products, SwiGLU and the q8_1 quantization of H in the gate/up epilogue (gate/up never go to memory).  For cards with no
 /// matrix cores the fused prompt kernels can use.  `scratch` as for native_expert_grouped (native_expert_scratch_bytes).
 /// Both formats must have a tile decoder. No NVFP4 tail, APR Hadamard or 4-bit slots.
-/// STRATA_EXPERT_I8_KQUANTS=1 adds Q3_K in either role in q4_lite at 2048 x 512 (tiles 2-4 only).
+/// STRATA_EXPERT_I8_KQUANTS=1 adds Q3_K and =2 adds both Q3_K and Q2_K in either role in q4_lite at 2048 x 512 (tiles 2-4 only).
 /// Q4_K down still requires its own permission. The prompt switch and group floor are checked separately.
 bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept;
 /// OWN-I8, the prompt path's question (once per layer, src/prefill/prefill.cpp): do the expert groups of this layer take `native_expert_i8`
