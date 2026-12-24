@@ -16,6 +16,8 @@
 #pragma once
 
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 namespace strata::core {
 
@@ -53,6 +55,23 @@ inline int64_t cap_auto_cache_slots(int64_t slots, int64_t profile_slots, int64_
     if (profile_slots > 0 && slots > profile_slots) slots = profile_slots;
     if (model_experts > 0 && slots > model_experts) slots = model_experts;
     return slots;
+}
+
+/// A full Q4S cache can use one slot per profile entry only if each pair occurs once.
+/// ExpertCache::admit returns the existing slot for a duplicate, which would put later
+/// experts in slots sized for other pairs. The profile reader checks bounds but permits repeats.
+inline bool auto_cache_complete_profile(const std::vector<std::pair<int32_t, int32_t>>& profile,
+                                        int64_t layers, int64_t experts) {
+    if (layers <= 0 || experts <= 0 || profile.size() / experts != (uint64_t) layers || profile.size() % experts)
+        return false;
+    std::vector<uint8_t> seen(profile.size());
+    for (const auto& [layer, expert] : profile) {
+        if (layer < 0 || layer >= layers || expert < 0 || expert >= experts) return false;
+        const auto i = (uint64_t) layer * experts + expert;
+        if (seen[i]) return false;
+        seen[i] = 1;
+    }
+    return true;
 }
 
 }  // namespace strata::core

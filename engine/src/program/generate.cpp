@@ -12249,8 +12249,11 @@ int main(int argc, char** argv) {
         }
 #endif
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
+        // Q4S varies by expert. Its mean in min_b is not a layer size (sum_b is still zero).
+        // Keep a complete profile on the sized_slots path below, which prices each (layer, expert).
         if (native_pack && g_nv8211_main && !o.expert_cache_per_layer && g.n_layers > 0 && min_b < max_blob &&
-            o.expert_cache >= g.n_layers * g.n_expert) {   // REVIEW-NV M3: the automatic per-layer slots only where the #8211 defaults apply
+            o.expert_cache >= g.n_layers * g.n_expert &&
+            !(q4s_layout() && strata::core::auto_cache_complete_profile(profile, g.n_layers, g.n_expert))) {
             o.expert_cache_per_layer = true;
             std::fprintf(stderr, "strata generate: heterogeneous native pack (%.2f GiB per-layer vs %.2f GiB uniform): "
                                  "enabling per-layer sized slots so all %lld experts fit in VRAM\n",
