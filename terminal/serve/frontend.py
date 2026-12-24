@@ -695,13 +695,11 @@ def _mark_with_plan(text: str, plan: _TagsPlan) -> str:
     tags_re = plan.tags_re
     if tags_re is None:
         return _mark(text, plan.tags)
-    if plan.re_safe:
-        if tags_re.search(text) is None:
-            return text
-        tags = plan.tags
-        return tags_re.sub(lambda m: tags[m.group(0)], text)
     if tags_re.search(text) is None:
         return text
+    if plan.re_safe:
+        tags = plan.tags
+        return tags_re.sub(lambda m: tags[m.group(0)], text)
     return _mark(text, plan.tags)
 
 
@@ -719,13 +717,15 @@ def _has_tag_with_plan(v, plan: _TagsPlan) -> bool:
     tags_re = plan.tags_re
     if tags_re is None:
         return _has_tag(v, plan.tags)
-    if isinstance(v, str):
-        return tags_re.search(v) is not None
-    if isinstance(v, dict):
-        return any(_has_tag_with_plan(x, plan) for x in v.values())
-    if isinstance(v, list):
-        return any(_has_tag_with_plan(x, plan) for x in v)
-    return False
+    def has(x) -> bool:
+        if isinstance(x, str):
+            return tags_re.search(x) is not None
+        if isinstance(x, dict):
+            return any(has(val) for val in x.values())
+        if isinstance(x, list):
+            return any(has(val) for val in x)
+        return False
+    return has(v)
 
 
 def _mark(text: str, tags: dict[str, str] = LITERAL_TAGS) -> str:

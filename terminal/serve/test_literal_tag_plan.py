@@ -17,26 +17,6 @@ def _ref_mark(text: str, tags: dict[str, str]) -> str:
     return text
 
 
-def _ref_mark_deep(v, tags: dict[str, str]):
-    if isinstance(v, str):
-        return _ref_mark(v, tags)
-    if isinstance(v, dict):
-        return {k: _ref_mark_deep(x, tags) for k, x in v.items()}
-    if isinstance(v, list):
-        return [_ref_mark_deep(x, tags) for x in v]
-    return v
-
-
-def _ref_has_tag(v, tags: dict[str, str]) -> bool:
-    if isinstance(v, str):
-        return any(tag in v for tag in tags)
-    if isinstance(v, dict):
-        return any(_ref_has_tag(x, tags) for x in v.values())
-    if isinstance(v, list):
-        return any(_ref_has_tag(x, tags) for x in v)
-    return False
-
-
 def _ref_mark_json_literals(value, tags: dict[str, str]):
     def has(v):
         if isinstance(v, str):
