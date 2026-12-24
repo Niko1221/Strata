@@ -1,4 +1,4 @@
-"""CPU-only regression. Run from a VS x64 developer shell with Python 3.12 -B."""
+"""CPU-only regression. On Windows use a VS x64 developer shell."""
 from decimal import Decimal as D
 import importlib.util
 import os
@@ -39,10 +39,16 @@ class CpuSelection(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         with tempfile.TemporaryDirectory(dir=HERE) as folder:
-            subprocess.run(['cl', '/nologo', '/std:c++17', '/EHsc', '/fp:strict',
-                            '/I'+str(ROOT/'engine/include'), str(HERE/'residual_probe.cpp')],
-                           cwd=folder, env=dict(os.environ, TMP=folder, TEMP=folder), check=True)
-            cls.rows = subprocess.check_output([str(Path(folder)/'residual_probe.exe')],
+            include = str(ROOT / "engine/include")
+            source = str(HERE / "residual_probe.cpp")
+            exe = Path(folder) / ("residual_probe.exe" if os.name == "nt" else "residual_probe")
+            if os.name == "nt":
+                command = ["cl", "/nologo", "/std:c++17", "/EHsc", "/fp:strict", "/utf-8", "/I" + include, source]
+            else:
+                command = [os.environ.get("CXX", "c++"), "-std=c++17", "-fno-fast-math", "-frounding-math",
+                           "-ffp-contract=off", "-I" + include, source, "-o", str(exe)]
+            subprocess.run(command, cwd=folder, env=dict(os.environ, TMP=folder, TEMP=folder), check=True)
+            cls.rows = subprocess.check_output([str(exe)],
                                                 cwd=folder, text=True).splitlines()
             print('CPU probe:', cls.rows)
 

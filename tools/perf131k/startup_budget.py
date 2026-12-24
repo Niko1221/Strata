@@ -36,11 +36,12 @@ def stage_payload_bound(blob_bytes: int, lifetime_max_busy: int) -> int:
     return (256 + busy) * blob
 
 
-def direct_scratch_bound(blob_bytes: int, fills_per_call: int, role_count: int) -> int:
+def direct_scratch_bound(blob_bytes: int, fills_per_call: int, role_count: int, *, sector_bytes: int = 4096) -> int:
     """Windows read_direct buffer capacity, excluding its vectors and events.
 
-    Source constants: 4096-byte sectors, <=1 MiB merged gaps, 1 MiB capacity
-    rounding. Each fill's role lengths sum to at most blob_bytes. Merging can
+    Pass the largest native direct_sector_ across the source files when it
+    exceeds 4096 bytes. Merged gaps and capacity rounding are bounded by 1 MiB.
+    Each fill's role lengths sum to at most blob_bytes. Merging can
     add at most one gap per window after the first; overlap only reduces size.
     Caller must prove the maximum fills per call for every path on the thread.
     """
@@ -48,8 +49,11 @@ def direct_scratch_bound(blob_bytes: int, fills_per_call: int, role_count: int) 
     fills = known_bytes(fills_per_call, "fills per call")
     if not blob or not fills or type(role_count) is not int or role_count not in (1, 3):
         raise ValueError("positive blob/fill counts and one or three roles required")
+    sector = known_bytes(sector_bytes, "direct sector")
+    if not 4096 <= sector <= 1 << 20 or sector & (sector - 1):
+        raise ValueError("direct sector must be a power of two from 4 KiB to 1 MiB")
     windows = fills * role_count
-    span = fills * blob + windows * (2 * 4096) + (windows - 1) * (1 << 20)
+    span = fills * blob + windows * (2 * sector) + (windows - 1) * (1 << 20)
     return (span + (1 << 20) - 1) // (1 << 20) * (1 << 20)
 
 

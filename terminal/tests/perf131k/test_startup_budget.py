@@ -22,9 +22,11 @@ def proposed(events=None, reserve=1024, limit=DIAGNOSTIC_JOB_LIMIT):
 
 class StartupBudgetTests(unittest.TestCase):
     def test_scratch_formula_is_bound_to_current_native_constants(self):
-        source = (Path(__file__).resolve().parents[3] / "src/core/expert_source.cpp").read_text(encoding="utf-8")
+        source = (Path(__file__).resolve().parents[3] / "engine/src/core/expert_source.cpp").read_text(encoding="utf-8")
         direct = source.split("bool FileExpertSource::read_direct(", 1)[1].split("#elif defined(__linux__)", 1)[0]
-        self.assertIn("kSector = 4096, kGap = 1ull << 20, kMerge = 32ull << 20", direct)
+        self.assertIn("kSector = direct_sector_ >= 4096 ? direct_sector_ : 4096ull", direct)
+        self.assertIn("if (need > (1ull << 20)) need = (1ull << 20)", source)
+        self.assertIn("kGap = 1ull << 20, kMerge = 32ull << 20", direct)
         self.assertIn("x.a0 <= end + kGap", direct)
         self.assertIn("sc.cap = (size_t) ((total + (1u << 20) - 1) >> 20 << 20)", direct)
 
@@ -35,6 +37,10 @@ class StartupBudgetTests(unittest.TestCase):
             self.assertEqual(direct_scratch_bound(blob, fills, roles), mib * 1024**2)
         # A one-byte unaligned read still needs the capacity rounding unit.
         self.assertEqual(direct_scratch_bound(1, 1, 1), 1024**2)
+        self.assertEqual(direct_scratch_bound(1, 1, 1, sector_bytes=1 << 20), 3 * 1024**2)
+        for sector in (512, 6144, 2 << 20):
+            with self.assertRaises(ValueError):
+                direct_scratch_bound(blob, 16, 1, sector_bytes=sector)
         for invalid in (None, True, -1):
             with self.assertRaises(ValueError):
                 stage_payload_bound(blob, invalid)

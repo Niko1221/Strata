@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parents[3] / "engine"
 @pytest.fixture(scope="module")
 def parser_exe(tmp_path_factory: pytest.TempPathFactory) -> Path:
     source = (ROOT / "src/qwen35/q36_engine.cu").read_text(encoding="utf-8")
+    kv_start = source.index("enum KvMode {")
+    kv_mode = source[kv_start:source.index("};", kv_start) + 2]
     run = source[source.index("int strata::qwen35::run(int argc, char** argv) {"):]
     # Keep the parser and its post-parse guards intact. Stop before environment
     # setup/model loading; the fixture reports values that would reach the engine.
@@ -31,6 +33,7 @@ def parser_exe(tmp_path_factory: pytest.TempPathFactory) -> Path:
         "#include <string>\n#include <cstdio>\n#include <cstdlib>\n"
         "#include <cerrno>\n#include <cctype>\n#include <limits>\n"
         '#include "strata/qwen35/bounded_experts.hpp"\n'
+        f"{kv_mode}\n"
         "using strata::qwen35::q36_explicit_slots;\n"
         "using strata::qwen35::q36_memory_mode_error;\n"
         "int main(int argc, char** argv) {\n" + parser +

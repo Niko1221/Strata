@@ -157,8 +157,12 @@ class CatalogRules(unittest.TestCase):
             patcher = mock.patch.object(type(cat.strata), "dsv41_engine_exe", lambda self_: eng)
             patcher.start()
             self.addCleanup(patcher.stop)
-            rows = {r.model: r for r in cat.rows()}
-            from strata_control import qwen4_family
+            from strata_control import glimmer_family, nemochonk_family, qwen4_family
+            # Several families share size names. Check each new family before indexing by size.
+            catalog_rows = cat.rows()
+            for family, builds in (("nemochonk", nemochonk_family.offered_builds()), ("glimmer", glimmer_family.BUILDS)):
+                self.assertEqual([r.model for r in catalog_rows if r.family == family], list(builds))
+            rows = {r.model: r for r in catalog_rows if r.family not in ("nemochonk", "glimmer")}
             kq = set(qwen4_family.KQ_BUILDS) if qwen4_family.KQ_PUBLIC else set()          # ISTA-DASLab's kquants, once their repo is public (they run on a Mac too)
             self.assertEqual(set(rows) - kq, {
                                 "IST-DAS-2.00bpw", "IST-DAS-2.25bpw", "ISTA-DAS-Coder", "UD-IQ1_S",
@@ -198,7 +202,9 @@ class CatalogRules(unittest.TestCase):
         with Home():
             cat = catalog(HW_12)
             with mock.patch.object(nemochonk_family, "local_engine", return_value=None):
-                off = {f["family"]: f for f in cat.strata.model_table(cat.hardware())}["nemochonk"]
+                with mock.patch.object(nemochonk_family, "released", return_value=False):
+                    off = {f["family"]: f for f in cat.strata.model_table(cat.hardware())}["nemochonk"]
+                released = {f["family"]: f for f in cat.strata.model_table(cat.hardware())}["nemochonk"]
             with mock.patch.object(nemochonk_family, "local_engine", return_value=Path("C:/x/strata-nemochonk.exe")):
                 on = {f["family"]: f for f in cat.strata.model_table(cat.hardware())}["nemochonk"]
         self.assertIs(off["available"], False)
@@ -206,7 +212,10 @@ class CatalogRules(unittest.TestCase):
         self.assertEqual(off["sizes"], [])                      # nothing is offered while no engine runs it
         self.assertIs(on["available"], True)
         self.assertNotIn("unavailable_reason", on)
-        self.assertEqual([s["model"] for s in on["sizes"]], ["local"])
+        self.assertIs(released["available"], True)
+        self.assertNotIn("unavailable_reason", released)
+        for row in (on, released):
+            self.assertEqual([s["model"] for s in row["sizes"]], list(nemochonk_family.offered_builds()))
 
     def test_verdict_words_never_block(self):
         self.assertEqual(verdict("fits")[0], "fits")

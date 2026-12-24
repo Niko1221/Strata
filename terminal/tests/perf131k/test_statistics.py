@@ -9,7 +9,8 @@ import unittest
 
 # the repo root's tools/ package (tools/perf131k/statistics.py), which is not on the path when pytest runs
 # from terminal/: the same insertion tools/test_*.py already makes.
-sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT))
 
 from tools.perf131k import statistics as stats  # noqa: E402
 
@@ -161,7 +162,7 @@ class StatisticsTests(unittest.TestCase):
     def test_cli_missing_inputs_returns_blocked_json_exit_two(self):
         command = [sys.executable, "-B", "-m", "tools.perf131k.statistics",
                    "__absent_manifest__.json", "__absent_runs__.json", "--frozen-sha256", "0" * 64]
-        result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 2)
         self.assertEqual(json.loads(result.stdout)["status"], "BLOCKED")
 
@@ -173,14 +174,14 @@ class StatisticsTests(unittest.TestCase):
             (root / "runs.json").write_text(json.dumps(rows), encoding="utf-8")
             command = [sys.executable, "-B", "-m", "tools.perf131k.statistics",
                        str(root / "manifest.json"), str(root / "runs.json"), "--frozen-sha256", frozen]
-            result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
             report = json.loads(result.stdout)
             self.assertEqual(report["status"], "DESIGN_NOT_RUN")
             self.assertEqual(report["performance_verdict"], "NOT_EVALUATED")
             import hashlib
             command[-1] = hashlib.sha256((root / "manifest.json").read_bytes()).hexdigest()
-            result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 2)
             self.assertNotIn("endpoints", json.loads(result.stdout))
 

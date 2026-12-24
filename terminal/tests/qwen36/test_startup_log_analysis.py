@@ -18,6 +18,9 @@ from types import SimpleNamespace
 from unittest import mock
 
 from startup_log_analysis import analyze_startup_logs
+from serve import (dsv41_kind, glm54_kind, hy4_kind, inkling_dialect, inkling_kind,
+                   ling32_kind, muse_kind, nemochonk_kind, universal_kind)
+from strata_control import control_vector, engine_component
 from serve.native_family import NativeAdmission, native_admission_from_env, q36_memory_mode, validate_q36_memory_args
 
 
@@ -36,7 +39,7 @@ class StartupLogAnalysisTest(unittest.TestCase):
         # A source-format fixture while native compilation is explicitly pending.
         # This checks the real fprintf literal and its independence from tracing;
         # it does not claim execution of the native binary.
-        root = Path(__file__).resolve().parents[2]
+        root = Path(__file__).resolve().parents[3] / "engine"
         header = (root / "include/strata/qwen35/startup_trace.hpp").read_text(encoding="utf-8")
         body = header[header.index("inline void q36_startup("):]
         body = body[:body.index("\n}") + 2]
@@ -50,7 +53,7 @@ class StartupLogAnalysisTest(unittest.TestCase):
 
     def test_native_upload_source_counts_only_confirmed_transfer_bytes(self) -> None:
         # Source/call-order evidence only; GPU transfer completion is NOT_RUN.
-        root = Path(__file__).resolve().parents[2]
+        root = Path(__file__).resolve().parents[3] / "engine"
         native = (root / "src/qwen35/q36_engine.cu").read_text(encoding="utf-8")
         transfer = native[native.index("    void h2d_from_host("):native.index("    void stream_begin(")]
         self.assertRegex(transfer, r"\*completed \+= bytes; startup->progress\(\*completed, layer\)")
@@ -86,6 +89,10 @@ class StartupLogAnalysisTest(unittest.TestCase):
         module = ast.fix_missing_locations(ast.Module(body=[helper, *checks, fixture_class], type_ignores=[]))
         fake_popen = mock.Mock(return_value=SimpleNamespace(pid=8765))
         namespace = {"os": os, "re": re, "uuid": uuid, "time": time, "Path": Path, "json": json,
+                     "engine_component": engine_component, "control_vector": control_vector,
+                     "glm54_kind": glm54_kind, "universal_kind": universal_kind, "hy4_kind": hy4_kind,
+                     "inkling_kind": inkling_kind, "inkling_dialect": inkling_dialect, "ling32_kind": ling32_kind,
+                     "nemochonk_kind": nemochonk_kind, "muse_kind": muse_kind, "dsv41_kind": dsv41_kind,
                      "native_admission_from_env": native_admission_from_env,
                      "NativeAdmission": NativeAdmission, "q36_memory_mode": q36_memory_mode,
                      "validate_q36_memory_args": validate_q36_memory_args,

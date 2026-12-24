@@ -987,7 +987,8 @@ class BigFiles(Base):
         self.assertEqual(self.downloads, [])
         code, out, cfg = self.main(["--context", "8192"], ram=100.0, version="0.1.44", m=Q8)   # --model + --yes
         self.assertEqual(code, 0, out)
-        self.assertEqual(cfg["args"][cfg["args"].index("--resident-budget-gib") + 1], "83")
+        # Hakua reserves 24 GiB of the 100 GiB for the OS and runtime.
+        self.assertEqual(cfg["args"][cfg["args"].index("--resident-budget-gib") + 1], "76")
         self.tmp.cleanup()
         self.setUp()
         code, out, cfg = self.main(["--context", "8192"], ram=127.8, version="0.1.44", m=Q8)
