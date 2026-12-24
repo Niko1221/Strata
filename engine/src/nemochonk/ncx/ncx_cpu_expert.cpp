@@ -125,6 +125,38 @@ void rows_dot_scalar(const Tables& T, int code, const uint8_t* base, int rows, i
     }
 }
 
+void w2_col_scalar(const Tables& T, const uint8_t* w2_col, int strip, int b0, int b1, const float* x, float* out128) {
+    float acc[128] = {};
+    const uint8_t* strip_base = w2_col + (size_t)strip * (128u * 2176u);
+    for (int b = b0; b < b1; ++b) {
+        int nz_k[32];
+        float nz_x[32];
+        int nnz = 0;
+        const float* xb = x + 32 * b;
+        for (int k = 0; k < 32; ++k) {
+            if (xb[k] != 0.0f) { nz_k[nnz] = k; nz_x[nnz] = xb[k]; ++nnz; }
+        }
+        if (nnz == 0) continue;
+        const uint8_t* grp = strip_base + (size_t)b * 2176u;
+        const uint8_t* sc = grp + 2048u;
+        float blk[128] = {};
+        for (int i = 0; i < nnz; ++i) {
+            const uint8_t* col = grp + (size_t)nz_k[i] * 64u;
+            const float xv = nz_x[i];
+            for (int r = 0; r < 32; ++r) {
+                const uint8_t b_lo = col[r];
+                const uint8_t b_hi = col[32 + r];
+                blk[r] += kE2M1[b_lo & 15u] * xv;
+                blk[32 + r] += kE2M1[b_lo >> 4] * xv;
+                blk[64 + r] += kE2M1[b_hi & 15u] * xv;
+                blk[96 + r] += kE2M1[b_hi >> 4] * xv;
+            }
+        }
+        for (int r = 0; r < 128; ++r) acc[r] += blk[r] * T.mx_one[sc[r]];
+    }
+    std::memcpy(out128, acc, sizeof(acc));
+}
+
 // normalised 128-point Walsh-Hadamard transform in place (same butterfly order as fwht128_smem)
 static inline void fwht128(float* s) {
     for (int len = 1; len < 128; len <<= 1) {
@@ -154,6 +186,41 @@ void post128_scalar(float* h, int mode) {
 
 namespace ncx {
 using namespace ncx::cpux;
+
+void repack_mxfp4_w2_colmajor(uint8_t* w2) {
+    // Source: row-major [768, 4096] MXFP4 (1,572,864 B nibbles + 98,304 B E8M0 scales = 1,671,168 B).
+    // Dest:   6 strips (128 rows) x 128 groups (32 cols) x (32 x 64B cols + 128B scales = 2,176 B) = 1,671,168 B.
+    constexpr size_t TOTAL = 6u * 128u * 2176u;
+    thread_local std::vector<uint8_t> tmp;
+    if (tmp.size() < TOTAL) tmp.resize(TOTAL);
+    const uint8_t* src_w = w2;
+    const uint8_t* src_s = w2 + (size_t)768u * 2048u;
+    uint8_t* dst = tmp.data();
+    for (int rs = 0; rs < 6; ++rs) {
+        const int r0 = rs * 128;
+        uint8_t* strip_dst = dst + (size_t)rs * (128u * 2176u);
+        for (int b = 0; b < 128; ++b) {
+            uint8_t* grp = strip_dst + (size_t)b * 2176u;
+            uint8_t* sc_dst = grp + 2048u;
+            for (int r = 0; r < 128; ++r) sc_dst[r] = src_s[(size_t)(r0 + r) * 128u + (size_t)b];
+            for (int k2 = 0; k2 < 16; ++k2) {
+                uint8_t* col_even = grp + (size_t)(2 * k2) * 64u;
+                uint8_t* col_odd = grp + (size_t)(2 * k2 + 1) * 64u;
+                for (int i = 0; i < 32; ++i) {
+                    const uint8_t a0 = src_w[(size_t)(r0 + i) * 2048u + (size_t)(b * 16 + k2)];
+                    const uint8_t a1 = src_w[(size_t)(r0 + 32 + i) * 2048u + (size_t)(b * 16 + k2)];
+                    const uint8_t b0 = src_w[(size_t)(r0 + 64 + i) * 2048u + (size_t)(b * 16 + k2)];
+                    const uint8_t b1 = src_w[(size_t)(r0 + 96 + i) * 2048u + (size_t)(b * 16 + k2)];
+                    col_even[i] = (uint8_t)((a0 & 0x0Fu) | ((a1 & 0x0Fu) << 4));
+                    col_odd[i] = (uint8_t)((a0 >> 4) | (a1 & 0xF0u));
+                    col_even[32 + i] = (uint8_t)((b0 & 0x0Fu) | ((b1 & 0x0Fu) << 4));
+                    col_odd[32 + i] = (uint8_t)((b0 >> 4) | (b1 & 0xF0u));
+                }
+            }
+        }
+    }
+    std::memcpy(w2, dst, TOTAL);
+}
 
 namespace {
 constexpr int W1_ROWS = 4096, W1_COLS = 768, W2_ROWS = 768, W2_COLS = 4096;
@@ -247,6 +314,8 @@ struct NcxCpuExpertPool::Impl {
     // through the multi-RHS kernels (weights decoded once). The int8 mode keeps one job per unit.
     static constexpr int UMAX = 8;
     RowsDotMFn dotm = rows_dot_m_scalar;
+    W2ColFn w2col = w2_col_scalar;
+    W2ColMFn w2colm = w2_col_m_scalar;
     Post128Fn post = post128_scalar;
     bool group = true;
     int nu = 0;
@@ -254,9 +323,14 @@ struct NcxCpuExpertPool::Impl {
     std::vector<std::pair<const uint8_t*, int>> sortbuf;
 
     // item layout of the current batch: whole-unit items (many units) or row-split W1/W2 items (few units)
+    struct P2Task { int u; int arg0; int arg1; uint8_t mode; };  // mode: 0=row_chunk(r0,nr), 1=col_full(strip,0), 2=col_half(strip,half)
     bool whole = false;
     int m1 = 1, m2 = 1;          // FWHT blocks per W1 item, 16-row groups per W2 item
-    int i1 = P1_ITEMS, i2 = P2_ITEMS;  // items per unit in each phase
+    int i1 = P1_ITEMS;           // items per unit in phase 1
+    std::vector<P2Task> p2_tasks;
+    std::vector<float> p2_part;
+    std::unique_ptr<std::atomic<int>[]> p2_pair;
+    int p2_pair_cap = 0;
 
     // W1 rows [b*128, (b+nb)*128) of unit u -> act -> FWHT -> a (and its int8 copy)
     void w1_blocks(int u, int b, int nb) {
@@ -295,10 +369,36 @@ struct NcxCpuExpertPool::Impl {
             }
         }
     }
+    void w2_col_strip(int u, int strip, int b0, int b1, bool write_part) {
+        const int M = ulen[(size_t)u];
+        const int* mj = mem.data() + ustart[(size_t)u];
+        const NcxCpuExpertJob& j0 = jobs[mj[0]];
+        const uint8_t* w2p = j0.w2_ptr ? j0.w2_ptr : (j0.slab + j0.w2off);
+        const int r0 = strip * 128;
+        if (M == 1) {
+            const int j = mj[0];
+            float* out = write_part ? (p2_part.data() + (size_t)j * W2_ROWS + r0) : (jobs[j].y + r0);
+            w2col(T, w2p, strip, b0, b1, a_buf.data() + (size_t)j * W1_ROWS, out);
+            return;
+        }
+        const float* xs[UMAX];
+        float* outs[UMAX];
+        for (int m = 0; m < M; ++m) {
+            const int j = mj[m];
+            xs[m] = a_buf.data() + (size_t)j * W1_ROWS;
+            outs[m] = write_part ? (p2_part.data() + (size_t)j * W2_ROWS + r0) : (jobs[j].y + r0);
+        }
+        w2colm(T, w2p, strip, b0, b1, xs, M, outs);
+    }
+
     void w2_rows(int u, int r0, int nr) {
         const int M = ulen[(size_t)u];
         const int* mj = mem.data() + ustart[(size_t)u];
         const NcxCpuExpertJob& j0 = jobs[mj[0]];
+        if (j0.c2 == DC_MX && (j0.flags & 4u)) {
+            for (int s = r0 / 128; s < (r0 + nr) / 128; ++s) w2_col_strip(u, s, 0, 128, false);
+            return;
+        }
         const uint8_t* w2_base = j0.w2_ptr ? j0.w2_ptr : (j0.slab + j0.w2off);
         if (M == 1) {
             const int j = mj[0];
@@ -327,10 +427,28 @@ struct NcxCpuExpertPool::Impl {
             w1_blocks(u, b * m1, m1);
             p1_left[u].fetch_sub(1, std::memory_order_release);
         } else {
-            const int k = it - n1;
-            const int u = k / i2, b = k % i2;
+            const P2Task& tk = p2_tasks[(size_t)(it - n1)];
+            const int u = tk.u;
             for (unsigned w = 0; p1_left[u].load(std::memory_order_acquire) != 0;) wait_backoff(w);
-            w2_rows(u, b * P2_BLK * m2, P2_BLK * m2);
+            if (tk.mode == 1) {
+                w2_col_strip(u, tk.arg0, 0, 128, false);
+            } else if (tk.mode == 2) {
+                const int strip = tk.arg0, half = tk.arg1;
+                w2_col_strip(u, strip, half ? 64 : 0, half ? 128 : 64, half != 0);
+                if (p2_pair[(size_t)u * 6u + (size_t)strip].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    const int M = ulen[(size_t)u];
+                    const int* mj = mem.data() + ustart[(size_t)u];
+                    const int r0 = strip * 128;
+                    for (int m = 0; m < M; ++m) {
+                        const int j = mj[m];
+                        float* dst = jobs[j].y + r0;
+                        const float* src = p2_part.data() + (size_t)j * W2_ROWS + r0;
+                        for (int r = 0; r < 128; ++r) dst[r] += src[r];
+                    }
+                }
+            } else {
+                w2_rows(u, tk.arg0, tk.arg1);
+            }
         }
     }
 
@@ -410,16 +528,26 @@ const char* NcxCpuExpertPool::isa() const { return p_->isa_name; }
 
 bool NcxCpuExpertPool::force_isa(const char* name) {
     Impl& I = *p_;
-    if (!std::strcmp(name, "scalar")) { I.dot = rows_dot_scalar; I.dotm = rows_dot_m_scalar; I.post = post128_scalar; I.isa_name = "scalar"; I.use_q = false; return true; }
+    if (!std::strcmp(name, "scalar")) {
+        I.dot = rows_dot_scalar; I.dotm = rows_dot_m_scalar;
+        I.w2col = w2_col_scalar; I.w2colm = w2_col_m_scalar;
+        I.post = post128_scalar; I.isa_name = "scalar"; I.use_q = false; return true;
+    }
 #if defined(NCX_CPUX_HAVE_X86)
     if (!std::strcmp(name, "avx2") && cpu_has("avx2")) {
-        I.dot = rows_dot_avx2; I.dotm = rows_dot_m_avx2; I.post = post128_avx2; I.isa_name = "avx2"; I.use_q = false; return true;
+        I.dot = rows_dot_avx2; I.dotm = rows_dot_m_avx2;
+        I.w2col = w2_col_avx2; I.w2colm = w2_col_m_avx2;
+        I.post = post128_avx2; I.isa_name = "avx2"; I.use_q = false; return true;
     }
     if (!std::strcmp(name, "avx512") && cpu_has("avx512")) {
-        I.dot = rows_dot_avx512; I.dotm = rows_dot_m_avx512; I.post = post128_avx512; I.isa_name = "avx512"; return true;
+        I.dot = rows_dot_avx512; I.dotm = rows_dot_m_avx512;
+        I.w2col = w2_col_avx2; I.w2colm = w2_col_m_avx2;
+        I.post = post128_avx512; I.isa_name = "avx512"; return true;
     }
     if ((!std::strcmp(name, "avx1") || !std::strcmp(name, "avx")) && cpu_has("avx1")) {
-        I.dot = rows_dot_avx1; I.dotm = rows_dot_m_avx1; I.post = post128_avx1; I.isa_name = "avx1"; I.use_q = false; return true;
+        I.dot = rows_dot_avx1; I.dotm = rows_dot_m_avx1;
+        I.w2col = w2_col_scalar; I.w2colm = w2_col_m_scalar;
+        I.post = post128_avx1; I.isa_name = "avx1"; I.use_q = false; return true;
     }
 #endif
     return false;
@@ -479,15 +607,42 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     I.whole = (nt == 1) || (nu >= 2 * nt);
     I.m1 = 1;
     I.m2 = 1;
+    I.p2_tasks.clear();
+    bool need_ksplit = false;
     if (!I.whole) {
         const int want = I.items_per_thread * nt;
         while (I.m1 < 8 && nu * (P1_ITEMS / (I.m1 * 2)) >= want) I.m1 *= 2;
         for (int c : {2, 3, 4, 6, 8, 12})
             if (nu * (P2_ITEMS / c) >= want) I.m2 = c;
+        const int col_ksplit = (nu * 6 < nt) ? 2 : 1;
+        const int i2_row = P2_ITEMS / I.m2;
+        for (int u = 0; u < nu; ++u) {
+            const NcxCpuExpertJob& j0 = jobs[I.mem[(size_t)I.ustart[(size_t)u]]];
+            if (j0.c2 == DC_MX && (j0.flags & 4u)) {
+                if (col_ksplit == 2) {
+                    need_ksplit = true;
+                    for (int s = 0; s < 6; ++s) {
+                        I.p2_tasks.push_back({u, s, 0, 2});
+                        I.p2_tasks.push_back({u, s, 1, 2});
+                    }
+                } else {
+                    for (int s = 0; s < 6; ++s) I.p2_tasks.push_back({u, s, 0, 1});
+                }
+            } else {
+                for (int b = 0; b < i2_row; ++b) I.p2_tasks.push_back({u, b * P2_BLK * I.m2, P2_BLK * I.m2, 0});
+            }
+        }
+        if (need_ksplit) {
+            if ((int)I.p2_part.size() < n * W2_ROWS) I.p2_part.resize((size_t)n * W2_ROWS);
+            if (I.p2_pair_cap < nu * 6) {
+                I.p2_pair.reset(new std::atomic<int>[(size_t)nu * 6u]);
+                I.p2_pair_cap = nu * 6;
+            }
+            for (int k = 0; k < nu * 6; ++k) I.p2_pair[(size_t)k].store(2, std::memory_order_relaxed);
+        }
     }
     I.i1 = P1_ITEMS / I.m1;
-    I.i2 = P2_ITEMS / I.m2;
-    const int total = I.whole ? nu : nu * (I.i1 + I.i2);
+    const int total = I.whole ? nu : (nu * I.i1 + (int)I.p2_tasks.size());
     I.jobs = jobs;
     I.n = n;
     I.x1.resize((size_t)n);

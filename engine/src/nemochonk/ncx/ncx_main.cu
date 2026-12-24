@@ -569,6 +569,34 @@ struct Engine {
     bool early_on = std::getenv("NCX_EARLY") == nullptr || std::atoi(std::getenv("NCX_EARLY")) != 0;
 #endif
     bool miss_stc = std::getenv("NCX_MISS_STC") == nullptr || std::atoi(std::getenv("NCX_MISS_STC")) != 0;  // sp-moe: miss copies of the early path go to the copy stream
+    static constexpr size_t NCX_W2_MX_BYTES = 6u * 128u * 2176u;  // exact [768, 4096] MXFP4 w2 bytes
+    std::vector<uint8_t> cpu_w2_col;      // 1 if host RAM slab holds col-major MXFP4 w2 for AVX2 zero-skip; VRAM stays row-major
+    uint8_t* d_w2_tmp = nullptr;          // 1.59 MiB GPU col2row unrepack staging buffer (used strictly on compute stream st)
+    std::vector<uint8_t> slot_col;        // 1 if VRAM pool slot currently holds col-major w2 awaiting st-side unrepack
+    std::vector<std::vector<std::pair<int, int>>> promo_col_slots;  // pending async-promoted {g, slot} needing st-side unrepack
+    bool is_w2_col(int g) const { return (size_t)g < cpu_w2_col.size() && cpu_w2_col[(size_t)g] != 0; }
+    void mark_slot_col(int g, int slot) {
+        if ((size_t)slot < slot_col.size()) slot_col[(size_t)slot] = is_w2_col(g) ? 1 : 0;
+    }
+    void unrepack_slot_st(int g, int slot) {
+        if (!d_w2_tmp) return;
+        ncx::launch_unrepack_w2_col2row_inplace(
+            tier.d_pool + tier.slot_off[(size_t)slot] + pack.experts[(size_t)g].w2off, d_w2_tmp, st);
+        if ((size_t)slot < slot_col.size()) slot_col[(size_t)slot] = 0;
+    }
+    void drain_promo_col(int moe_slot) {
+        if ((size_t)moe_slot >= promo_col_slots.size() || promo_col_slots[(size_t)moe_slot].empty()) return;
+        for (const auto& gs : promo_col_slots[(size_t)moe_slot]) {
+            const int g = gs.first, s = gs.second;
+            if (s >= 0 && (size_t)s < tier.slot_g.size() && tier.slot_g[(size_t)s] == g &&
+                (size_t)s < slot_col.size() && slot_col[(size_t)s])
+                unrepack_slot_st(g, s);
+        }
+        promo_col_slots[(size_t)moe_slot].clear();
+    }
+    void drain_all_promo_col() {
+        for (size_t m = 0; m < promo_col_slots.size(); ++m) drain_promo_col((int)m);
+    }
     void tab_build_layer(int slot) {
         for (int e = 0; e < NEXP; ++e) {
             const size_t g = (size_t)slot * NEXP + e;
@@ -3035,6 +3063,11 @@ void Engine::setup_experts() {
             if (!pin) {
                 std::fprintf(stderr, "[ncx] pinned RAM tier: unavailable; experts remain on pageable/PACK\n");
             } else {
+                if (cpu_w2_col.size() != total_experts) cpu_w2_col.assign(total_experts, 0);
+                std::vector<uint8_t> hot_seed(total_experts, 0);
+                for (int s = 0; s < tier.nhot && s < (int)order.size(); ++s) hot_seed[(size_t)order[(size_t)s]] = 1;
+                const bool w2_col_on = cpool && !peer && !acfg.direct_pin && !pack.is_gguf &&
+                                       (!std::getenv("NCX_W2_COL") || std::atoi(std::getenv("NCX_W2_COL")) != 0);
                 std::atomic<bool> read_ok{true};
                 const int nth = 16;
                 std::vector<std::thread> th;
@@ -3045,10 +3078,14 @@ void Engine::setup_experts() {
                             if (!read_ok.load(std::memory_order_relaxed)) break;
                             const int g = pinned[i];
                             const ncx::Expert& x = pack.experts[(size_t)g];
-                            if (!pack.pread_expert(x, pin + offsets[(size_t)g])) {
+                            uint8_t* dst = pin + offsets[(size_t)g];
+                            if (!pack.pread_expert(x, dst)) {
                                 read_ok.store(false, std::memory_order_relaxed);
                                 break;
                             }
+                            if (w2_col_on && !hot_seed[(size_t)g] && h_tab_meta[(size_t)g].c2 == ncx::C_MXFP4 &&
+                                !(h_tab_meta[(size_t)g].flags & 2u) && x.bytes >= x.w2off + NCX_W2_MX_BYTES)
+                                ncx::repack_mxfp4_w2_colmajor(dst + x.w2off);
                         }
                     });
                 for (auto& x : th) x.join();
@@ -3056,6 +3093,14 @@ void Engine::setup_experts() {
                     (void)cudaFreeHost(pin);
                     std::fprintf(stderr, "[ncx] pinned RAM tier: pack read failed; its experts remain on PACK/pageable\n");
                 } else {
+                    if (w2_col_on) {
+                        for (int g : pinned) {
+                            const ncx::Expert& x = pack.experts[(size_t)g];
+                            if (!hot_seed[(size_t)g] && h_tab_meta[(size_t)g].c2 == ncx::C_MXFP4 &&
+                                !(h_tab_meta[(size_t)g].flags & 2u) && x.bytes >= x.w2off + NCX_W2_MX_BYTES)
+                                cpu_w2_col[(size_t)g] = 1;
+                        }
+                    }
                     tier.h_pin = pin;
                     tier.pin_off.swap(offsets);
                     tier.pin_bytes = off;
@@ -3115,6 +3160,9 @@ void Engine::setup_experts() {
                         pageable.push_back(g);
                     }
                     if (off > 0) {
+                        if (cpu_w2_col.size() != total_experts) cpu_w2_col.assign(total_experts, 0);
+                        const bool w2_col_on = cpool && !peer && !acfg.direct_pin && !pack.is_gguf &&
+                                               (!std::getenv("NCX_W2_COL") || std::atoi(std::getenv("NCX_W2_COL")) != 0);
                         std::vector<uint8_t> data;
                         data.resize((size_t)off);
                         std::atomic<bool> read_ok{true};
@@ -3127,16 +3175,28 @@ void Engine::setup_experts() {
                                     if (!read_ok.load(std::memory_order_relaxed)) break;
                                     const int g = pageable[i];
                                     const ncx::Expert& x = pack.experts[(size_t)g];
-                                    if (!pack.pread_expert(x, data.data() + offsets[(size_t)g])) {
+                                    uint8_t* dst = data.data() + offsets[(size_t)g];
+                                    if (!pack.pread_expert(x, dst)) {
                                         read_ok.store(false, std::memory_order_relaxed);
                                         break;
                                     }
+                                    if (w2_col_on && h_tab_meta[(size_t)g].c2 == ncx::C_MXFP4 &&
+                                        !(h_tab_meta[(size_t)g].flags & 2u) && x.bytes >= x.w2off + NCX_W2_MX_BYTES)
+                                        ncx::repack_mxfp4_w2_colmajor(dst + x.w2off);
                                 }
                             });
                         for (auto& t : th) t.join();
                         if (!read_ok.load()) {
                             std::fprintf(stderr, "[ncx] pageable RAM tier: pack read failed; all of its experts remain on PACK\n");
                         } else {
+                            if (w2_col_on) {
+                                for (int g : pageable) {
+                                    const ncx::Expert& x = pack.experts[(size_t)g];
+                                    if (h_tab_meta[(size_t)g].c2 == ncx::C_MXFP4 && !(h_tab_meta[(size_t)g].flags & 2u) &&
+                                        x.bytes >= x.w2off + NCX_W2_MX_BYTES)
+                                        cpu_w2_col[(size_t)g] = 1;
+                                }
+                            }
                             tier.pageable_off.swap(offsets);
                             tier.h_pageable.swap(data);
                             tier.pageable_bytes = off;
@@ -3148,6 +3208,14 @@ void Engine::setup_experts() {
                     req_gib *= 0.5;
                 }
             }
+        }
+    }
+    {
+        size_t n_col = 0;
+        for (uint8_t v : cpu_w2_col) if (v) ++n_col;
+        if (n_col > 0) {
+            d_w2_tmp = dalloc<uint8_t>(NCX_W2_MX_BYTES);
+            std::fprintf(stderr, "[ncx] CPU col-major w2 zero-skip: %zu/%zu MXFP4 experts repacked in RAM\n", n_col, total_experts);
         }
     }
     // Split concurrent CPU miss compute + async background VRAM promotion calibration:
@@ -3175,7 +3243,7 @@ void Engine::setup_experts() {
                         j.w2off = h_tab_meta[(size_t)g].w2off;
                         j.c1 = h_tab_meta[(size_t)g].c1;
                         j.c2 = h_tab_meta[(size_t)g].c2;
-                        j.flags = h_tab_meta[(size_t)g].flags;
+                        j.flags = h_tab_meta[(size_t)g].flags | (is_w2_col(g) ? 4u : 0u);
                         j.z = zt.data() + (size_t)k * LAT;
                         j.zh = nullptr;
                         j.y = yt.data() + (size_t)k * LAT;
@@ -3229,10 +3297,12 @@ void Engine::setup_experts() {
         keep_homeless = kh ? (std::atoi(kh) != 0)
                            : (!peer && (tier.pin_bytes + tier.pageable_bytes < n4_local) && tier.nhot > 64);
     }
+    slot_col.assign((size_t)tier.nslots, 0);
     const int hot_slots = tier.nhot;
     const int n_seed = std::min(hot_slots, (int)order.size());
     for (int s = 0; s < n_seed; ++s) {
         fetch_expert(order[(size_t)s], s);
+        if (is_w2_col(order[(size_t)s])) unrepack_slot_st(order[(size_t)s], s);
         tier.res[(size_t)order[(size_t)s]] = s;
         tier.slot_g[(size_t)s] = order[(size_t)s];
         // P13: rank-ordered seed age so coldest seeded slots are evicted first instead of tying with slot 0 (hottest).
@@ -3251,6 +3321,7 @@ void Engine::setup_experts() {
     tab_dirty.assign(n_moe_layers, 0);
     ev_promo.resize(n_moe_layers, nullptr);
     promo_pending.assign(n_moe_layers, 0);
+    promo_col_slots.assign(n_moe_layers, {});
     for (size_t sl = 0; sl < n_moe_layers; ++sl) CK(cudaEventCreateWithFlags(&ev_promo[sl], cudaEventDisableTiming));
     slot_promo_gen.assign((size_t)tier.nslots, 0);
     if (early_on && !peer) {
@@ -3306,6 +3377,7 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free) {
     if (st3) CK(cudaStreamSynchronize(st3));
     if (stc) CK(cudaStreamSynchronize(stc));
     std::fill(promo_pending.begin(), promo_pending.end(), 0);
+    drain_all_promo_col();
     const int old_nhot = tier.nhot_active;
     const size_t old_mapped = pool_arena.mapped_bytes();
     const size_t scratch_end = (size_t)tier.nscratch * tier.slot_bytes;
@@ -3487,6 +3559,7 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     CK(cudaStreamSynchronize(st));
     CK(cudaStreamSynchronize(stc));
     std::fill(promo_pending.begin(), promo_pending.end(), 0);
+    drain_all_promo_col();
     pp_ev.clear();
     for (int s = k; s < tier.nhot_active; ++s) {
         const int g = tier.slot_g[(size_t)s];
@@ -3503,6 +3576,7 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
         tier.slot_g.push_back(-1);
         tier.last.push_back(0);
         slot_promo_gen.push_back(0);
+        slot_col.push_back(0);
     }
     tier.nslots += std::max(0, stage_n);
     tier.nscratch += std::max(0, stage_n);
@@ -3652,6 +3726,8 @@ void Engine::pp_end() {
     tier.slot_g.resize((size_t)pp_old_nslots);
     tier.last.resize((size_t)pp_old_nslots);
     slot_promo_gen.resize((size_t)pp_old_nslots, 0);
+    slot_col.resize((size_t)pp_old_nslots, 0);
+    for (auto& v : promo_col_slots) v.clear();
     tier.nslots = pp_old_nslots;
     tier.nscratch = pp_old_nscratch;
     const size_t fb = tier.fetch_bytes;
@@ -3680,6 +3756,8 @@ void Engine::pp_end() {
     tier.fetch_bytes = fb;
     CK(cudaEventRecord(ev_copy, stc));
     CK(cudaStreamWaitEvent(st, ev_copy, 0));  // everything queued on the compute stream from here on sees the restored slots
+    for (size_t k = 0; k < r_gs.size(); ++k)
+        if (is_w2_col(r_gs[k])) unrepack_slot_st(r_gs[k], r_slots[k]);
     pp_t_end = now_s();
     std::fprintf(stderr, "[pp-pool] restored %zu experts (%zu reused untouched, zero copy), %.0f ms issue (prefill %.2fs since begin)\n",
                  r_gs.size(), reused_untouched, 1e3 * (now_s() - t0), pp_t_end - pp_t_begin);
@@ -3788,6 +3866,7 @@ void Engine::fetch_experts_batch(const int* gs, const int* slots, int count, cud
     for (int i = 0; i < count; ++i) {
         const int g = gs[i], slot = slots[i];
         pp_note_stg_slot(slot);
+        mark_slot_col(g, slot);
         const ncx::Expert& x = pack.experts[(size_t)g];
         if (tier.pin_off[(size_t)g] >= 0) {
             dsts.push_back(tier.d_pool + tier.slot_off[(size_t)slot]);
@@ -3988,8 +4067,11 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         for (int gi = g0; gi < g0 + gn; ++gi) {
             off_cnt += pp_stg_groups[(size_t)gi].gs.size();
             while (next_stg <= gi) issue_stg();
-            const int h = pp_stg_groups[(size_t)gi].half;
+            const PPStgGroup& grp = pp_stg_groups[(size_t)gi];
+            const int h = grp.half;
             CK(cudaStreamWaitEvent(st, ev_cp[h], 0));
+            for (size_t k = 0; k < grp.gs.size(); ++k)
+                if (is_w2_col(grp.gs[k])) unrepack_slot_st(grp.gs[k], grp.slots[k]);
             const ncx::ExpDesc* d_tab_g = d_pp_stg_tabs + (size_t)gi * NEXP;
             for (int c = 0; c < S; ++c) {
                 const int off = chunks[(size_t)c].off;
@@ -4101,6 +4183,7 @@ void Engine::expert_h2d(int slot, const uint8_t* src, uint32_t bytes, cudaStream
 void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
     if (!cs) cs = st;
     pp_note_stg_slot(slot);
+    mark_slot_col(g, slot);
     const ncx::Expert& x = pack.experts[(size_t)g];
     const TierHome home = source_home(g);
     if (home == HOME_PINNED) {
@@ -4160,6 +4243,7 @@ void Engine::fetch_prefill_readahead(const int* experts, int count, int base_g, 
     for (int i = 0; i < count && read_ok; ++i) {
         pp_note_stg_slot(slot0 + i);
         const int g = base_g + experts[i];
+        mark_slot_col(g, slot0 + i);
         const ncx::Expert& x = pack.experts[(size_t)g];
         const TierHome home = source_home(g);
         if (home == HOME_PINNED) { fetch_expert(g, slot0 + i, stc); continue; }
@@ -4336,6 +4420,8 @@ void Engine::enqueue_async_promos(Layer& l, const std::vector<int>& candidates, 
             tab_dirty[(size_t)(gv / NEXP)] = 1;
         }
         fetch_expert(g, s, stc);
+        if (is_w2_col(g) && (size_t)l.moe_slot < promo_col_slots.size())
+            promo_col_slots[(size_t)l.moe_slot].push_back({g, s});
         tier.res[(size_t)g] = s;
         tier.slot_g[(size_t)s] = g;
         tier.last[(size_t)s] = tier.clock++;
@@ -4376,8 +4462,10 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
     if (ring) for (int e = 0; e < NEXP; ++e) tab[e] = ncx::ExpDesc{nullptr, 0, 0, 0, 0};
     for (int e : experts) {
         const int g = base_g + e;
+        const int s = tier.res[(size_t)g];
+        if (s >= 0 && (size_t)s < slot_col.size() && slot_col[(size_t)s]) unrepack_slot_st(g, s);
         ncx::ExpDesc d = h_tab_meta[(size_t)g];
-        d.base = tier.d_pool + tier.slot_off[(size_t)tier.res[(size_t)g]];
+        d.base = tier.d_pool + tier.slot_off[(size_t)s];
         tab[(size_t)e] = d;
         for (int p : by_e[(size_t)e]) { if (ring) pairs[npairs++] = p; else pairs_v.push_back(p); }
     }
@@ -4432,10 +4520,9 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         if ((size_t)l.moe_slot < promo_pending.size() && promo_pending[(size_t)l.moe_slot]) {
             CK(cudaStreamWaitEvent(st, ev_promo[(size_t)l.moe_slot], 0));
             promo_pending[(size_t)l.moe_slot] = 0;
+            drain_promo_col(l.moe_slot);
         }
-        if (decode_like) {
-            tab_flush(l.moe_slot);
-        }
+        if (decode_like) tab_flush(l.moe_slot);
         pp.early = early_on && d_tab_all && decode_like && !peer && taps_dir.empty() && !sub_cb;
         CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
         if (use_cpu) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
@@ -4613,7 +4700,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 j.w2off = h_tab_meta[(size_t)g].w2off;
                 j.c1 = h_tab_meta[(size_t)g].c1;
                 j.c2 = h_tab_meta[(size_t)g].c2;
-                j.flags = h_tab_meta[(size_t)g].flags;
+                j.flags = h_tab_meta[(size_t)g].flags | (is_w2_col(g) ? 4u : 0u);
                 j.z = h_zf.data() + (size_t)(p / TOPK) * LAT;
                 j.zh = nullptr;
                 j.y = ((cpu_mapped && T <= 8) ? h_ycpu_m : h_ycpu.data()) + cjobs.size() * LAT;
@@ -4853,6 +4940,7 @@ void Engine::reset() {
     pos = 0;
     if (stc) CK(cudaStreamSynchronize(stc));
     std::fill(promo_pending.begin(), promo_pending.end(), 0);
+    drain_all_promo_col();
     if (!tier.heat.empty()) {
         for (size_t i = 0; i < tier.heat.size(); ++i)
             tier.heat[i] = std::min(2.0f, std::max(0.05f, pack.experts[i].p_hit * 25.0f));

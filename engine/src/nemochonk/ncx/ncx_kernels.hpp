@@ -35,6 +35,7 @@ extern int g_expert_mode;
 extern int g_trunk_dp;  // Ampere class: dp4a single-token trunk GEMV (ncx_sm86_trunk.cuh)
 extern int g_expert_i8;  // Ampere class (ncx_sm86_experts.cuh): 1 = int8 activations, 2 = 16-bit activations (two int8 planes); needs ExpertScratch::aq / as
 void set_expert_shapes(int w1r, int w2p, int int8);
+void launch_unrepack_w2_col2row_inplace(uint8_t* w2_dev, uint8_t* w2_tmp, cudaStream_t st);
 void set_grouped_prefill(bool on);
 void set_grouped_dp4a(int mode);
 void set_grouped_i8(int mode);  // sp-pp: 0 TF32 grouped experts, 1 / 2 INT8 mma grouped experts (ncx_expert_grouped_i8.inc)
