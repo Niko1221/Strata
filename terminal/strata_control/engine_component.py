@@ -777,7 +777,7 @@ def gfx_from_name(name: str) -> str:
         return "gfx1103"
     if re.search(r"\b(?:880M|890M)\b", text):
         return "gfx1150"
-    if re.search(r"\b860M\b", text):
+    if re.search(r"\b8[46]0M\b", text):
         return "gfx1152"
     found = re.search(r"\bRX (6\d{3})\b", text)
     if found:
@@ -912,10 +912,8 @@ def windows_amd_cards(adapters: list[dict] | None = None) -> list[dict]:
             continue
         if device not in WIN_AMD_IGPU_IDS:
             guess = gfx_from_name(adapter.get("name", ""))              # a card whose id is not in the table: its name says
-            if guess in ("gfx1151", "gfx1150", "gfx1103"):
+            if guess in ("gfx1151", "gfx1150", "gfx1103", "gfx1152"):
                 uma.append({"arch": guess, "name": adapter.get("name", ""), "device": device})
-                continue
-            if guess == "gfx1152":                                      # Krackan Point: still unvalidated
                 continue
             if guess or float(adapter.get("vram_gb") or 0) >= 3.0:
                 discrete.append({"arch": guess, "name": adapter.get("name", ""), "device": device})
@@ -962,6 +960,24 @@ def narrow_archs(archs: list[str], devices) -> list[str]:
     No devices named, or none of them is a card of this PC: every card (nothing is judged from a list that cannot be read)."""
     picked = [archs[i] for i in (devices or []) if isinstance(i, int) and 0 <= i < len(archs)]
     return picked or list(archs)
+
+
+def cuda_archs_of(devices) -> list[str] | None:
+    """``sm_XX`` of the named NVIDIA cards (numbers as nvidia-smi gives them), read with each card's own index (#9718): cuda_archs_present() leaves out
+    a card whose capability nvidia-smi gives as ``[N/A]``, so a position in its list is not a card number once one row is missing.
+    None when it cannot say: nvidia-smi does not answer, none of the numbers is a card of this PC, or a named card's capability is not given
+    (the caller then keeps every card, as before; nothing is judged from a row that cannot be read)."""
+    table: dict[int, str | None] = {}
+    for line in _smi_query("index,compute_cap"):
+        index, _, cap = line.partition(",")
+        if not index.strip().isdigit():
+            continue
+        match = re.fullmatch(r"(\d+)\.(\d+)", cap.strip())
+        table[int(index.strip())] = f"sm_{match.group(1)}{match.group(2)}" if match else None
+    named = [i for i in (devices or []) if isinstance(i, int) and not isinstance(i, bool) and i in table]
+    if not named or any(table[i] is None for i in named):
+        return None
+    return [table[i] for i in named]
 
 
 def cuda_devices_of_config(cfg) -> list[int] | None:
@@ -1174,7 +1190,8 @@ def driver_notice(have: str | None, need: str) -> str:
 
 #: The AMD card families a person knows by the box they bought, for the one plain line when a build is for another family.
 HIP_FAMILIES = (("RX 9000", ("gfx1200", "gfx1201")), ("RX 7000", ("gfx1100", "gfx1101", "gfx1102")), ("RX 6000", ("gfx1030", "gfx1031", "gfx1032")),
-                ("Ryzen AI Max", ("gfx1151",)), ("Ryzen AI 300", ("gfx1150",)), ("Radeon 780M", ("gfx1103",)))
+                ("Ryzen AI Max", ("gfx1151",)), ("Ryzen AI 300", ("gfx1150",)), ("Radeon 780M", ("gfx1103",)),
+                ("Radeon 860M / 840M", ("gfx1152",)))   # Krackan Point: supported since this version, unvalidated
 
 
 def hip_family(arch: str) -> str:
@@ -1277,6 +1294,20 @@ def hip_main_arch(cards: list[dict], environ=None) -> str:
     return _gfx_base(best["arch"])
 
 
+def hip_environ(devices, environ=None):
+    """The environment `hip_main_arch` reads for a start whose run config names its cards (`devices`, the config's "gpu"): the first named card as
+    HIP_VISIBLE_DEVICES, the same way the install's and the launch's package step tell the package choice which card (QA34-AMD-d).  A person's own
+    HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES still wins; None (= os.environ) when the config names no card (RC34-X5-03: with the RX 6000 and
+    the RX 7000 build of one version installed, a start on the 6700 XT ran the 7900 XT's build)."""
+    env = os.environ if environ is None else environ
+    if any(str(env.get(name) or "").strip() for name in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")):
+        return None if environ is None else environ
+    first = next(iter(devices or ()), None)
+    if first is None or not str(first).strip().isdigit():
+        return None if environ is None else environ
+    return {**env, "HIP_VISIBLE_DEVICES": str(int(str(first).strip()))}
+
+
 def arch_notice(built: tuple[str, ...], here: list[str]) -> str:
     """The plain sentence for an AMD engine that has code for other cards than this computer's (a tester build for another card)."""
     if here and all(a in NO_PACKAGE_HIP for a in here):      # asking for "the RX 6000 build" would send the person to one that does not exist
@@ -1302,16 +1333,26 @@ def wrong_make_notice(built: str, archs: tuple[str, ...], here: str) -> str:
 
 
 def resolve(root: Path | None = None, *, backend: str | None = None, target: str | None = None,
-            full: bool = False, runtime: str | None = None, component_id: str = COMPONENT_ID, cuda_devices=None) -> EngineComponent:
+            full: bool = False, runtime: str | None = None, component_id: str = COMPONENT_ID, cuda_devices=None, program: str | None = None) -> EngineComponent:
     """The engine to start on this machine, or `EngineMissing` / `EngineIntegrityError`. Never downloads, never creates
     the folder. `full=True` hashes every file of the engine it returns (a start does; the copies it does not pick are only looked at, #7622); the default is the quick check the listings use.
     `cuda_devices`: the NVIDIA cards (nvidia-smi numbers) the model will run on, when the run config names them: the build must hold code for them, and of two builds that do the
-    one for the newer driver wins; without them every card of the PC counts and a build with code for all of them goes first (#8520)."""
+    one for the newer driver wins; without them every card of the PC counts and a build with code for all of them goes first (#8520). `program`: the sibling program a run config names
+    (`component:strata-q4-lite/strata-q4-lite`); only a package that holds it is usable, and the pin is applied among those."""
     base = root or components_dir()
     target = target or host_platform()
     found, problems = scan(base, component_id)
     if not found and not problems:
-        raise EngineMissing("the component folder holds no engine package", base)
+        msg = "the component folder holds no engine package"
+        if component_id == COMPONENT_ID and (base / "shapes").is_dir():
+            # #10788: shapes/* engines exist (e.g. Qwen4 q4_lite) but generic components/engine/ is absent.
+            try:
+                has_shapes = any((p / "engine").is_dir() and any((p / "engine").iterdir()) for p in (base / "shapes").iterdir() if p.is_dir())
+            except OSError:
+                has_shapes = False
+            if has_shapes:
+                msg += " (only model-specific shape engines were found under shapes/; run `strata update --want-engine` to install the generic engine)"
+        raise EngineMissing(msg, base)
     wanted = split_backend(backend)[0] or None if backend else backend     # "amd" / "hip-rx6000" name the hip family
     how = "requested"
     if wanted is None:
@@ -1320,14 +1361,14 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
         # no GPU tool answered: only a CPU engine can be started
         wanted = "cpu"
     usable, reasons, broken = [], [], []
-    compatible, driver_blocked, arch_blocked = 0, [], []
+    compatible, driver_blocked, arch_blocked, program_blocked = 0, [], [], []
     archs_here = narrow_archs(cuda_archs_present(), cuda_devices) if wanted == "cuda" else []
     driver_here = nvidia_driver_version() if wanted == "cuda" else None
     hip_here = hip_archs_present() if wanted == "hip" else []
     if wanted == "hip" and not hip_here and os.name != "nt":
         hip_here = hip_archs_from_pci()
     hip_here_base = set(hip_counted(hip_here))            # the discrete cards; the iGPU only when it is the only one (#6650)
-    hip_main = hip_main_arch(hip_cards_present()) if (wanted == "hip" and len(hip_here_base) > 1) else ""
+    hip_main = hip_main_arch(hip_cards_present(), hip_environ(cuda_devices)) if (wanted == "hip" and len(hip_here_base) > 1) else ""
     have_runtime = runtime if runtime is not None else runtime_version()
     for item in found:
         label = f"{item.version} {item.platform}-{item.backend}"
@@ -1366,6 +1407,10 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
             reasons.append(f"{label}: {exc}")
             broken.append(f"{label}: {exc}")
             continue
+        if program and not program_path(item.exe, program).is_file():       # a run config that names a sibling program: only a package that holds it can start that config.
+            reasons.append(f"{label} has no {program} program")            # After the checks: a package the manifest says holds it and no longer does is damage, not a missing program.
+            program_blocked.append(item)
+            continue
         usable.append(item)
     while True:
         if not usable:
@@ -1382,6 +1427,8 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
                     top = max(other, key=lambda item: _version_key(item.version))
                     plain = wrong_make_notice(top.backend, top.archs, wanted)
             missing = EngineMissing("; ".join(everything) or "nothing matched", base, problems=problems, notice=plain)
+            if program and program_blocked and len(program_blocked) == compatible and not broken:
+                missing.missing_program = program          # every usable package of this PC lacks the program the run config asks for
             if driver_blocked and len(driver_blocked) == compatible and not broken:
                 # the only thing in the way is the NVIDIA driver: one plain line that names the version to install
                 missing.driver_notice = driver_notice(driver_here, min(driver_blocked, key=_version_key))
@@ -1481,18 +1528,23 @@ def expand(value: str, cfg: dict | None = None, *, root: Path | None = None, ful
         if shape is None:
             raise EngineMissing(f"the run config names an unknown component {name!r}", root or components_dir())
         try:                                              # the engine of a model shape: its own folder, never the Strata engine's
-            found = resolve(shape_engine.root(shape, root), backend=backend if backend in BACKEND_MATRIX else None, full=full, component_id=name, cuda_devices=cuda_devices_of_config(cfg))
+            found = resolve(shape_engine.root(shape, root), backend=backend if backend in BACKEND_MATRIX else None, full=full, component_id=name,
+                            cuda_devices=cuda_devices_of_config(cfg), program=program or None)
         except EngineIntegrityError:
             raise
         except EngineMissing as exc:
-            raise shape_engine.ShapeEngineMissing(shape, exc.reason, shape_engine.root(shape, root), problems=exc.problems, title=(cfg or {}).get("shape_title")) from None
+            plain = None
+            if getattr(exc, "missing_program", None):
+                plain = shape_engine.missing_program_words(shape, (cfg or {}).get("shape_title"), program)
+            raise shape_engine.ShapeEngineMissing(shape, exc.reason, shape_engine.root(shape, root), problems=exc.problems, title=(cfg or {}).get("shape_title"),
+                                                  plain=plain) from None
         if not program:
             return str(found.exe)
         wanted = program_path(found.exe, program)
         if wanted.is_file():
             return str(wanted)
         raise shape_engine.ShapeEngineMissing(shape, f"the installed engine {found.version} has no {program}", shape_engine.root(shape, root),
-                                              title=(cfg or {}).get("shape_title"), plain=shape_engine.needs_newer_words(shape, (cfg or {}).get("shape_title")))
+                                              title=(cfg or {}).get("shape_title"), plain=shape_engine.missing_program_words(shape, (cfg or {}).get("shape_title"), program))
     if program:
         raise EngineMissing(f"the run config names a program {program!r} of the component {name or COMPONENT_ID!r}, which has only its own", root or components_dir())
     return str(resolve(root, backend=backend if backend in BACKEND_MATRIX else None, full=full, cuda_devices=cuda_devices_of_config(cfg)).exe)

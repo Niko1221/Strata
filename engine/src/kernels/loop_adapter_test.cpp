@@ -257,12 +257,67 @@ void test_cache_and_spill_isolation() {
     std::filesystem::remove_all(tmp_root, ec);
 }
 
+void test_needs_separate_m0() {
+    using namespace strata::kernels;
+    LoopAdapter a{};
+    CHECK(!a.needs_separate_m0());
+
+    a.is_loaded = true;
+    a.num_passes = 2;
+    CHECK(!a.needs_separate_m0());
+
+    a.num_passes = 3;
+    CHECK(a.needs_separate_m0());
+
+    a.dual_coda = true;
+    CHECK(!a.needs_separate_m0());
+
+    a.num_passes = 2;
+    CHECK(!a.needs_separate_m0());
+}
+
+void test_loop_tap_pass_semantics() {
+    using namespace strata::kernels;
+    LoopAdapter a{};
+    LoopStep s{};
+    s.layer = 16;
+    s.pass = 0;
+    // Unloaded adapter: always tap.
+    CHECK(loop_tap_pass(s, a, false));
+
+    a.is_loaded = true;
+    a.core_start = 12;
+    a.core_end = 28;
+    a.num_passes = 2;
+
+    // Outside recurrent core: only pass 0 runs and taps.
+    s.layer = 5;
+    s.pass = 0;
+    CHECK(loop_tap_pass(s, a, false));
+    s.pass = 1;
+    CHECK(!loop_tap_pass(s, a, false));
+
+    // Inside recurrent core: only final pass (pass == num_passes - 1) taps.
+    s.layer = 16;
+    s.pass = 0;
+    CHECK(!loop_tap_pass(s, a, false));
+    s.pass = 1;
+    CHECK(loop_tap_pass(s, a, false));
+
+    // Per-request bypass (loop_passes=1): pass 0 always taps.
+    s.layer = 16;
+    s.pass = 0;
+    CHECK(loop_tap_pass(s, a, true));
+}
+
 }  // namespace
 
 int main() {
     test_think_mask_semantics();
     test_loop_cache_keys();
     test_cache_and_spill_isolation();
+    test_needs_separate_m0();
+    test_loop_tap_pass_semantics();
     std::printf("loop_adapter_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

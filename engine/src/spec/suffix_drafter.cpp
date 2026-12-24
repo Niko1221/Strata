@@ -1,5 +1,6 @@
 // src/spec/suffix_drafter.cpp - see include/strata/spec/suffix_drafter.hpp.
 #include "strata/spec/suffix_drafter.hpp"
+#include "strata/spec/draft_copy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -957,6 +958,9 @@ struct SuffixDrafter::ShadowState {
     size_t diff_reply_indexed_to = 0;
     ShadowSam reply_json_sam;
     ShadowSam reply_diff_sam;
+    std::unique_ptr<DraftCopyEngine> draft_copy;
+    int auto_digit0 = -1;
+    bool auto_digit0_checked = false;
 
     void reset_session() {
         prompt_len = 0;
@@ -976,6 +980,7 @@ struct SuffixDrafter::ShadowState {
         diff_reply_indexed_to = 0;
         reply_json_sam.clear();
         reply_diff_sam.clear();
+        if (draft_copy) draft_copy->reset_session();
     }
 
     size_t num_chunks(size_t n_avail, bool v3) const {
@@ -1699,6 +1704,7 @@ namespace {
 int g_sfx_v2_default = 1;   // set_v2_default (the engines, at start)
 int g_sfx_v3_default = 0;   // opt-in Stage 3A default (STRATA_SUFFIX_V3=1 or nv8211 via set_v3_default)
 int g_sfx_sam_default = 0;  // set_sam_default (off by default; enabled under STRATA_R9700_Q4=1 on R9700)
+int g_sfx_draft_copy_default = 0;   // opt-in STRATA_DRAFT_COPY=1 (always default-off)
 }
 
 void SuffixDrafter::set_v2_default(bool on) { g_sfx_v2_default = on ? 1 : 0; }
@@ -1736,16 +1742,20 @@ void SuffixDrafter::set_sam_mode(bool on) {
             table_.assign(cap, Slot{});
             if (v2_) table6_.assign(cap, Slot{});
             mask_ = cap - 1;
+            touched3_.clear();
+            touched6_.clear();
+            dense3_ = false;
+            dense6_ = false;
             for (size_t end = 0; end < hist_.size(); ++end) {
                 if (end >= 2) {
-                    if (Slot* s = find_slot(table_, key3_at(end), true)) {
+                    if (Slot* s = find_slot(table_, key3_at(end), true, &touched3_, &dense3_)) {
                         for (int w = ways_ - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
                         s->pos[0] = (uint32_t) end;
                         if (s->n < ways_) ++s->n;
                     }
                 }
                 if (v2_ && end >= 5) {
-                    if (Slot* s6 = find_slot(table6_, key6_at(end), true)) {
+                    if (Slot* s6 = find_slot(table6_, key6_at(end), true, &touched6_, &dense6_)) {
                         for (int w = WAYS - 1; w > 0; --w) s6->pos[w] = s6->pos[w - 1];
                         s6->pos[0] = (uint32_t) end;
                         if (s6->n < WAYS) ++s6->n;
@@ -1764,10 +1774,20 @@ size_t SuffixDrafter::sam_memory_bytes() const {
     return sam_ ? sam_->memory_bytes() : 0;
 }
 
+void SuffixDrafter::set_draft_copy_default(bool on) { g_sfx_draft_copy_default = on ? 1 : 0; }
+
+bool SuffixDrafter::draft_copy_default() {
+    const bool fallback=g_sfx_draft_copy_default!=0;
+    if(auto* active=execution::PolicyBinding::current())return active->spec.copy.value_or(fallback);
+    // Legacy CPU-only callers can change their environment without creating an engine.
+    return parse_draft_copy_override(std::getenv("STRATA_DRAFT_COPY"),fallback);
+}
+
 SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens)
     : min_match_(std::max(3, min_match)), max_match_(std::max(min_match, max_match)), capacity_tokens_(capacity_tokens) {
     v2_ = v2_default();
     v3_ = v3_default();
+    draft_copy_ = draft_copy_default();
     ways_ = v2_ ? WAYS : 4;
     sam_mode_ = sam_default();
     if (sam_mode_) {
@@ -1786,6 +1806,7 @@ void SuffixDrafter::configure_from_env() {
     if (const char* c = std::getenv("STRATA_SUFFIX_CONS"); c != nullptr && c[0] != '\0') cons_single_ = std::max(0, std::atoi(c));
     if (const char* d = std::getenv("STRATA_SUFFIX_DIGIT0"); d != nullptr && d[0] != '\0') digit0_ = std::atoi(d);
     v3_ = v3_default();
+    draft_copy_ = draft_copy_default();
 }
 
 SuffixDrafter::~SuffixDrafter() = default;
@@ -1794,6 +1815,8 @@ SuffixDrafter& SuffixDrafter::operator=(SuffixDrafter&&) noexcept = default;
 
 void SuffixDrafter::set_shadow_codec(ShadowCodec codec) {
     if (!shadow_) shadow_ = std::make_unique<ShadowState>();
+    shadow_->auto_digit0 = -1;
+    shadow_->auto_digit0_checked = false;
     shadow_->codec = codec;
 }
 
@@ -1825,12 +1848,31 @@ void SuffixDrafter::observe(int proposed, int accepted, int source_override) {
     if (src == 3) shadow_->json_silence.observe(proposed, accepted, v3_);
     else if (src == 4) shadow_->diff_silence.observe(proposed, accepted, v3_);
     else if (src == 5) shadow_->line_silence.observe(proposed, accepted, v3_);
+    else if ((src == kSourceDraftCopySchema || src == kSourceDraftCopySource) && shadow_->draft_copy) {
+        shadow_->draft_copy->observe(proposed, accepted);
+    }
 }
 
 void SuffixDrafter::reset() {
     hist_.clear();
-    if (!table_.empty()) std::fill(table_.begin(), table_.end(), Slot{});
-    if (!table6_.empty()) std::fill(table6_.begin(), table6_.end(), Slot{});
+    if (!table_.empty()) {
+        if (!dense3_ && touched3_.size() < table_.size() / 8) {
+            for (uint32_t idx : touched3_) table_[idx] = Slot{};
+        } else {
+            std::fill(table_.begin(), table_.end(), Slot{});
+        }
+    }
+    touched3_.clear();
+    dense3_ = false;
+    if (!table6_.empty()) {
+        if (!dense6_ && touched6_.size() < table6_.size() / 8) {
+            for (uint32_t idx : touched6_) table6_[idx] = Slot{};
+        } else {
+            std::fill(table6_.begin(), table6_.end(), Slot{});
+        }
+    }
+    touched6_.clear();
+    dense6_ = false;
     if (sam_) sam_->reset();
     last_match_ = 0;
     last_source_ = 0;
@@ -1856,13 +1898,24 @@ uint64_t SuffixDrafter::key6_at(size_t end) const {
     return h | 1ull;
 }
 
-SuffixDrafter::Slot* SuffixDrafter::find_slot(std::vector<Slot>& tab, uint64_t key, bool insert) {
+SuffixDrafter::Slot* SuffixDrafter::find_slot(std::vector<Slot>& tab, uint64_t key, bool insert,
+                                              std::vector<uint32_t>* touched, bool* dense) {
     for (size_t i = key & mask_, probes = 0; probes <= mask_; i = (i + 1) & mask_, ++probes) {
         Slot& s = tab[i];
         if (s.key == key) return &s;
         if (s.key == 0) {
             if (!insert) return nullptr;
             s.key = key;
+            if (touched != nullptr && dense != nullptr && !*dense) {
+                // Switch to dense std::fill above 1/8 load: 48-byte random scatter writes overtake streaming memset around ~15-18%.
+                // Table index fits in uint32_t (Slot::pos[] is already uint32_t).
+                if (touched->size() < tab.size() / 8) {
+                    touched->push_back(static_cast<uint32_t>(i));
+                } else {
+                    *dense = true;
+                    touched->clear();
+                }
+            }
             return &s;
         }
     }
@@ -1882,14 +1935,14 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
         hist_.push_back(tokens[i]);
         const size_t end = hist_.size() - 1;
         if (end >= 2) {
-            if (Slot* s = find_slot(table_, key3_at(end), true)) {
+            if (Slot* s = find_slot(table_, key3_at(end), true, &touched3_, &dense3_)) {
                 for (int w = ways_ - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
                 s->pos[0] = (uint32_t) end;
                 if (s->n < ways_) ++s->n;
             }
         }
         if (v2_ && end >= 5) {
-            if (Slot* s6 = find_slot(table6_, key6_at(end), true)) {
+            if (Slot* s6 = find_slot(table6_, key6_at(end), true, &touched6_, &dense6_)) {
                 for (int w = WAYS - 1; w > 0; --w) s6->pos[w] = s6->pos[w - 1];
                 s6->pos[0] = (uint32_t) end;
                 if (s6->n < WAYS) ++s6->n;
@@ -2070,16 +2123,32 @@ int SuffixDrafter::propose_consensus(int max_k, int32_t* out) {
 
 int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, bool tick_silence) {
     last_source_ = 0;
+    int eff_digit0 = digit0_;
+    const bool dc_eligible = draft_copy_ && tick_silence && hist_.size() == committed_len &&
+                             shadow_ && shadow_->codec.encode != nullptr && shadow_->prompt_len > 0 &&
+                             committed_len > shadow_->prompt_len;
+    if (dc_eligible) {
+        if (!shadow_->draft_copy) shadow_->draft_copy = std::make_unique<DraftCopyEngine>();
+        const bool digit_cue = shadow_->draft_copy->scan_reply_tokens(
+            hist_, shadow_->prompt_len, committed_len, shadow_->codec);
+        if (eff_digit0 < 0) {
+            if (!shadow_->auto_digit0_checked && digit_cue) {
+                shadow_->auto_digit0_checked = true;
+                shadow_->auto_digit0 = DraftCopyEngine::detect_digit0(shadow_->codec);
+            }
+            eff_digit0 = shadow_->auto_digit0;
+        }
+    }
     int nn = 0;
     int32_t nb_stack[64];
     std::vector<int32_t> nb_dyn;
     int32_t* nb = nb_stack;
-    if (digit0_ >= 0 && max_k > 0) {
+    if (eff_digit0 >= 0 && max_k > 0) {
         if (max_k > 64) {
             nb_dyn.resize((size_t) max_k);
             nb = nb_dyn.data();
         }
-        nn = numeric_progression_draft(hist_, digit0_, max_k, nb);
+        nn = numeric_progression_draft(hist_, eff_digit0, max_k, nb);
     }
     const int nl = cons_single_ > 0 ? propose_consensus(max_k, out) : propose_plain(max_k, out);
     if (nn > 0 && nn >= nl) {
@@ -2132,78 +2201,104 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, b
         want_diff = d_probe.triggered;
     }
     const bool want_line = v3_;
-    if (!want_json && !want_diff && !want_line) return nl;
+    const bool want_dc = dc_eligible && shadow_->draft_copy && shadow_->draft_copy->json_armed();
+    if (!want_json && !want_diff && !want_line && !want_dc) return nl;
 
-    const size_t n_avail = std::min(shadow_->prompt_len, hist_.size());
-    const size_t n_chunks = shadow_->num_chunks(n_avail, v3_);
-    int best_src = 0;
-    ShadowSam::Match best_m{};
-    const ShadowSam* best_sam = nullptr;
+    int cur_k = nl;
+    if (want_json || want_diff || want_line) {
+        const size_t n_avail = std::min(shadow_->prompt_len, hist_.size());
+        const size_t n_chunks = shadow_->num_chunks(n_avail, v3_);
+        int best_src = 0;
+        ShadowSam::Match best_m{};
+        const ShadowSam* best_sam = nullptr;
 
-    auto consider = [&](const ShadowSam& sam, int src) {
-        if (sam.empty()) return;
-        const ShadowSam::Match m = sam.match(hist_, min_match_, max_match_);
-        if (m.len > best_m.len) {
-            best_m = m;
-            best_src = src;
-            best_sam = &sam;
-        }
-    };
-
-    const bool json_silenced = want_json && (tick_silence ? shadow_->json_silence.check_and_tick() : shadow_->json_silence.is_silenced());
-    if (want_json && !json_silenced) {
-        if (v3_) {
-            shadow_->ensure_reply_json_built(hist_);
-            consider(shadow_->reply_json_sam, 3);
-        }
-        // Reverse-chunked lazy lookup: build chunk 0 first, lazily decode/build earlier 32K chunks only on miss.
-        for (size_t c = 0; c < n_chunks; ++c) {
-            const bool already = shadow_->chunks[c].json_built;
-            if (!already) {
-                if (c > 0 && best_src == 3 && best_m.len >= min_match_) break;
-                shadow_->ensure_json_chunk_built(hist_, c, v3_);
+        auto consider = [&](const ShadowSam& sam, int src) {
+            if (sam.empty()) return;
+            const ShadowSam::Match m = sam.match(hist_, min_match_, max_match_);
+            if (m.len > best_m.len) {
+                best_m = m;
+                best_src = src;
+                best_sam = &sam;
             }
-            consider(shadow_->chunks[c].json_sam, 3);
-        }
-    }
-    const bool diff_silenced = want_diff && (tick_silence ? shadow_->diff_silence.check_and_tick() : shadow_->diff_silence.is_silenced());
-    if (want_diff && !diff_silenced) {
-        if (v3_) {
-            shadow_->ensure_reply_diff_built(hist_);
-            consider(shadow_->reply_diff_sam, 4);
-        }
-        for (size_t c = 0; c < n_chunks; ++c) {
-            const bool already = shadow_->chunks[c].diff_built;
-            if (!already) {
-                if (c > 0 && best_src == 4 && best_m.len >= min_match_) break;
-                shadow_->ensure_diff_chunk_built(hist_, c, v3_);
+        };
+
+        const bool json_silenced = want_json && (tick_silence ? shadow_->json_silence.check_and_tick() : shadow_->json_silence.is_silenced());
+        if (want_json && !json_silenced) {
+            if (v3_) {
+                shadow_->ensure_reply_json_built(hist_);
+                consider(shadow_->reply_json_sam, 3);
             }
-            consider(shadow_->chunks[c].diff_sam, 4);
-        }
-    }
-    const bool line_silenced = want_line && (tick_silence ? shadow_->line_silence.check_and_tick() : shadow_->line_silence.is_silenced());
-    if (want_line && !line_silenced) {
-        for (size_t c = 0; c < n_chunks; ++c) {
-            if (!shadow_->ensure_chunk_line_checked(hist_, c)) continue;
-            const bool already = shadow_->chunks[c].line_built;
-            if (!already) {
-                if (c > 0 && best_src == 5 && best_m.len >= min_match_) break;
-                shadow_->ensure_line_chunk_built(hist_, c);
+            // Reverse-chunked lazy lookup: build chunk 0 first, lazily decode/build earlier 32K chunks only on miss.
+            for (size_t c = 0; c < n_chunks; ++c) {
+                const bool already = shadow_->chunks[c].json_built;
+                if (!already) {
+                    if (c > 0 && best_src == 3 && best_m.len >= min_match_) break;
+                    shadow_->ensure_json_chunk_built(hist_, c, v3_);
+                }
+                consider(shadow_->chunks[c].json_sam, 3);
             }
-            consider(shadow_->chunks[c].line_sam, 5);
+        }
+        const bool diff_silenced = want_diff && (tick_silence ? shadow_->diff_silence.check_and_tick() : shadow_->diff_silence.is_silenced());
+        if (want_diff && !diff_silenced) {
+            if (v3_) {
+                shadow_->ensure_reply_diff_built(hist_);
+                consider(shadow_->reply_diff_sam, 4);
+            }
+            for (size_t c = 0; c < n_chunks; ++c) {
+                const bool already = shadow_->chunks[c].diff_built;
+                if (!already) {
+                    if (c > 0 && best_src == 4 && best_m.len >= min_match_) break;
+                    shadow_->ensure_diff_chunk_built(hist_, c, v3_);
+                }
+                consider(shadow_->chunks[c].diff_sam, 4);
+            }
+        }
+        const bool line_silenced = want_line && (tick_silence ? shadow_->line_silence.check_and_tick() : shadow_->line_silence.is_silenced());
+        if (want_line && !line_silenced) {
+            for (size_t c = 0; c < n_chunks; ++c) {
+                if (!shadow_->ensure_chunk_line_checked(hist_, c)) continue;
+                const bool already = shadow_->chunks[c].line_built;
+                if (!already) {
+                    if (c > 0 && best_src == 5 && best_m.len >= min_match_) break;
+                    shadow_->ensure_line_chunk_built(hist_, c);
+                }
+                consider(shadow_->chunks[c].line_sam, 5);
+            }
+        }
+
+        // Shadow beats raw ONLY when raw missed or shadow strictly exceeds raw_match (raw wins ties!).
+        if (best_src != 0 && best_sam != nullptr && (nl == 0 || best_m.len > last_match_)) {
+            const int sk = best_sam->emit(best_m.cont_pos, max_k, out);
+            if (sk > 0) {
+                last_match_ = best_m.len;
+                last_source_ = best_src;
+                cur_k = sk;
+            }
         }
     }
 
-    // Shadow beats raw ONLY when raw missed or shadow strictly exceeds raw_match (raw wins ties!).
-    if (best_src != 0 && best_sam != nullptr && (nl == 0 || best_m.len > last_match_)) {
-        const int sk = best_sam->emit(best_m.cont_pos, max_k, out);
-        if (sk > 0) {
-            last_match_ = best_m.len;
-            last_source_ = best_src;
-            return sk;
+    if (want_dc) {
+        int32_t dc_stack[64];
+        std::vector<int32_t> dc_dyn;
+        int32_t* dc_buf = dc_stack;
+        if (max_k > 64) {
+            dc_dyn.resize((size_t) max_k);
+            dc_buf = dc_dyn.data();
+        }
+        int dc_src = 0, dc_match = 0;
+        const int dc_k = shadow_->draft_copy->propose(
+            hist_, shadow_->prompt_len, committed_len, shadow_->codec, max_k, dc_buf, dc_src, dc_match);
+        const bool take_dc = dc_k > 0 && (cur_k == 0 ||
+            (last_source_ == 1 && dc_k >= 2 && (last_match_ < 12 || dc_k > cur_k)) ||
+            (last_source_ >= 3 && last_source_ <= 5 && dc_k > cur_k));
+        if (take_dc) {
+            std::copy(dc_buf, dc_buf + dc_k, out);
+            last_match_ = dc_match;
+            last_source_ = dc_src;
+            return dc_k;
         }
     }
-    return nl;
+    return cur_k;
 }
 
 bool SuffixDrafter::propose_sam_impl(const int32_t* extra, int n_extra, int max_k, SamProposal& out) {

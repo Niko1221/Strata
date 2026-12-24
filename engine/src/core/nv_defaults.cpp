@@ -3,6 +3,7 @@
 
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/emulate.hpp"
+#include "strata/core/nv_arch_class.hpp"
 #include "strata/core/q4_arch_switch.hpp"
 #include "strata/core/q4_opt.hpp"
 #ifdef STRATA_RTX30_CUDA
@@ -29,6 +30,21 @@ constexpr bool is_hip_build() {
     return false;
 #endif
 }
+
+bool icontains(const char* hay, const char* needle) {
+    if (hay == nullptr || needle == nullptr || needle[0] == '\0') return false;
+    for (const char* p = hay; *p; ++p) {
+        size_t i = 0;
+        for (; needle[i] && p[i]; ++i) {
+            char a = p[i], b = needle[i];
+            if (a >= 'A' && a <= 'Z') a = (char) (a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char) (b - 'A' + 'a');
+            if (a != b) break;
+        }
+        if (needle[i] == '\0') return true;
+    }
+    return false;
+}
 }  // namespace
 
 bool adapt_fetch_default_card(int major, int minor, uint64_t vram_bytes) {
@@ -37,6 +53,12 @@ bool adapt_fetch_default_card(int major, int minor, uint64_t vram_bytes) {
     if ((cc / 10) == 12) return vram_bytes <= kAdaptFetchMaxVramBytes;
     if (cc == 86 || cc == 89) return vram_bytes <= kAdaptFetchLowVramBytes;
     return false;
+}
+
+bool sm75_tensor_core_card(const char* name) {
+    // Allowlist only: an unknown sm_75 name keeps the pre-0.2.34 path rather than take a table measured on RTX 20.
+    return icontains(name, "RTX 20") || icontains(name, "TITAN RTX") || icontains(name, "Quadro RTX") ||
+           icontains(name, "Tesla T");
 }
 
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor) {
@@ -48,16 +70,20 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
 }
 
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes) {
-    return nv_default_env(major, minor, defaults026, main_vram_bytes, 0);
+    return nv_default_env(major, minor, defaults026, main_vram_bytes, 0, true, 0);
 }
 
 std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes, int cudart_version) {
+    return nv_default_env(major, minor, defaults026, main_vram_bytes, cudart_version, true, 0);
+}
+
+std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int minor, bool defaults026, uint64_t main_vram_bytes, int cudart_version, bool sm75_tensor_cores, int main_sm_count) {
     std::vector<std::pair<std::string, std::string>> t;
-    const int cc = strata::cc_of(major, minor);
-    const int mj = cc / 10, mn = cc % 10;
-    if (mj == 8 && mn == 0) {
-        // Ampere datacenter (NVIDIA A100 / A30 / CMP 170HX, sm_80).  Active when STRATA_SM80_PERF=1 or STRATA_Q4_ARCH=1; STRATA_SM80_PERF=0 and STRATA_DEFAULTS=026 leave it out.
-        if (!q4_arch_flag("STRATA_SM80_PERF") || defaults026) return t;
+    constexpr uint64_t kVheadMinVramBytes = 22ull << 30;
+    const NvArchClass ac = classify_nv_arch(major, minor, main_sm_count);
+    if (ac == NvArchClass::AmpereDc) {
+        // Ampere datacenter (NVIDIA A100 / A30 / CMP 170HX, sm_80).
+        if (off("STRATA_SM80_PERF") || defaults026) return t;
         t = {
             {"STRATA_ADAPT_LAG", "2"},
             {"STRATA_ATTN_DAILY", "1"},
@@ -75,6 +101,11 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PLE_COPY_STREAM", "1"},
             {"STRATA_PF_FUSED_KQ", "1"},
             {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
+            {"STRATA_HC_BF16TC", "1"},
+            {"STRATA_K256_CPASYNC", "1"},
+            {"STRATA_PF_GEMM_W8A8", "1"},
+            {"STRATA_PA_I8_TR", "1"},
+            {"STRATA_DQ_FAST", "1"},
         };
 #ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled()) {
@@ -82,50 +113,50 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             t.push_back({"STRATA_SMALL_UNR", "3"});
         }
 #endif
+        if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
         if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
-    } else if (mj == 8 && mn == 6) {
+    } else if (ac == NvArchClass::Ampere) {
         if (off("STRATA_SM86_PERF")) return t;
         t = {
-            // 148-nv, RTX 3060 + RTX A4000 (IQ3_XXS, default flags, 8 pairs): the stack +9.6% / +14.6% (8/8 each), identity gate IDENTICAL.
-            // Each is in because removing it from the full stack cost speed on a card (drop-one, 4 rounds) and saved none on the other.
-            // Repeatable output (0.2.15, option 2 of phaseA-tests/par/RESULTS-REPEAT.md (d)): STRATA_ADAPT_NOWAIT=1 is no longer a default here.
-            // With it, a verify window ran a swapped-in expert on the GPU or the CPU by its copy's timing, and two starts of the same request
-            // differed (RTX A6000, fixed draft table: 7 of 24 requests identical; without it 24 of 24 in 3 of 3 starts).  Its cost there:
-            // decode 0.988 [0.969, 1.002] over 3 pairs.  It was in the stack for "A4000 -6.3 points when removed (with ADAPT_LAG), 3060 -0.8";
-            // ADAPT_LAG=2 stays, so the copies still get two windows to land.  STRATA_ADAPT_NOWAIT=1 brings it back.
             {"STRATA_ADAPT_LAG", "2"},
-            {"STRATA_CPU_IQ_ALL_EXACT1", "1"},   // A4000 -3.3, 3060 -0.6
-            {"STRATA_SIDE_MIXER", "2"},          // A4000 -1.2, 3060 -2.3
-            {"STRATA_ATTN_DAILY", "1"},          // -1.2, -1.3
-            {"STRATA_GR_UP75", "1"},             // -0.9, -1.8
-            {"STRATA_GU_SWIGLU", "1"},           // -0.8, -1.4
-            {"STRATA_QSA_ROWS", "1"},            // -0.5, -1.2
-            {"STRATA_B6_MMVQ_ROWS", "1"},        // A4000 0, 3060 -1.7
-            // 0.2.19 sm_86 (RTX 3090 24 GB / A4000 16 GB): bit-exact pipeline/PLE fusions + fused K-quant prompt
-            // kernels. (#6583: STRATA_QFUSE=1 stays opt-in on sm_86 — it overrides STRATA_GR_UP75=1 and disables
-            // 1-token self_commit, regressing sm_86 partial-VRAM decode by ~5%. STRATA_HC_Q8=1 also stays opt-in.)
+            {"STRATA_CPU_IQ_ALL_EXACT1", "1"},
+            {"STRATA_SIDE_MIXER", "2"},
+            {"STRATA_ATTN_DAILY", "1"},
+            {"STRATA_GR_UP75", "1"},
+            {"STRATA_GU_SWIGLU", "1"},
+            {"STRATA_QSA_ROWS", "1"},
+            {"STRATA_B6_MMVQ_ROWS", "1"},
             {"STRATA_DEQUANT_SIDE", "1"},
             {"STRATA_LFUSE", "1"},
             {"STRATA_PLE_COMPACT", "1"},
             {"STRATA_PLE_COPY_STREAM", "1"},
             {"STRATA_PF_FUSED_KQ", "1"},
-            // 0.2.20 sm_86 consumer parity (RTX 3070 8 GB / 3060 12 GB): exact kernels matching sm_89/sm_120
             {"STRATA_HC_UPMIX", "1"},
             {"STRATA_Q80_ROWS1", "1"},
             {"STRATA_EXP_MODE", "8"},
             {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
         };
 #ifdef STRATA_Q4_OPT
-        // Qwen4-35B-A3B (the q4_lite build only; alesha-pro/Strata qwen4-opt 0d42d69f1a, RTX 3090: decode 165.6 -> 181.4 tok/s, pp8192 1638 -> 3006).  These stay opt-in
-        // on the other shapes: STRATA_QFUSE (#6583: it disabled the one-token self-commit, which the q4_lite build now keeps - verify.cpp g_qfuse_no_self_commit).
-        // The fork's STRATA_Q8_INPLACE(_MIN_OUT) / STRATA_Q8_SM60_BPS defaults are NOT taken: on a 3090 with UD-IQ4_XS (Q4-OPT, 36-probe golden, K=256) they changed
-        // decode by -0.4% / +0.5% (plain 180.2 vs 180.9, MTP 263.7 vs 265.1), prefill by +2%, and raised the KL against BF16 from 0.0207 to 0.0217 (+5%): the dense Q8_0 GEMVs
-        // round in another order (NVIDIA_V100.md).  They stay opt-in.  STRATA_Q4_OPT=0 leaves the two defaults below out.
         if (strata::core::q4_opt_enabled()) {
             t.push_back({"STRATA_QFUSE", "1"});
             t.push_back({"STRATA_SMALL_UNR", "3"});
         }
 #endif
+        if (!defaults026) {
+            t.push_back({"STRATA_RTX30_Q4", "1"});
+            t.push_back({"STRATA_KQP_CUDA", "1"});
+            t.push_back({"STRATA_KQP_CUDA_FAST", "1"});
+            t.push_back({"STRATA_HC_BF16TC", "1"});
+            t.push_back({"STRATA_K256_CPASYNC", "1"});
+            // #10804: STRATA_PF_GEMM_W8A8=1 breaks 128K deep-context needle recall on sm_86 (4/5 vs 5/5); keep opt-in only.
+            t.push_back({"STRATA_PA_I8_TR", "1"});
+            t.push_back({"STRATA_DQ_FAST", "1"});
+            t.push_back({"STRATA_Q8_V70", "1"});
+            t.push_back({"STRATA_MMVQ_IL_86Q", "1"});
+            t.push_back({"STRATA_ATTN_PF", "1"});
+            t.push_back({"STRATA_UC_SWZ", "1"});
+            if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
+        }
         if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
 #ifdef STRATA_RTX30_CUDA
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes ||
@@ -137,13 +168,8 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
 #else  // not STRATA_RTX30_CUDA: the base text
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
 #endif  // STRATA_RTX30_CUDA
-    } else if (mj == 8 && mn == 9) {
-        // RTX 40 / Ada Lovelace (compute capability 8.9: RTX 4090 / 4080 / 4070 / RTX 6000 Ada).
-        // #6462 measured the sm_86 bit-exact set (+6%, KL 0.00000) and CPU share 32/6144 (-26% 3K follow-up TTFT) on RTX 4090.
-        // #6431: STRATA_L2_PF=1 stays opt-in (regressed PCIe-streaming decode by 8-12% on partial-VRAM cards).
-        // #6583: STRATA_QFUSE=1 stays opt-in alongside STRATA_GR_UP75=1 (overrides GR_UP75 and disables 1-token self_commit,
-        // regressing partial-VRAM decode by ~5%).
-        // STRATA_SM89_PERF=0 and STRATA_DEFAULTS=026 leave it out.
+    } else if (ac == NvArchClass::Ada) {
+        // RTX 40 / Ada Lovelace (sm_89: RTX 4090 / 4080 / 4070 / 4060 / L40S / RTX 6000 Ada).
         if (off("STRATA_SM89_PERF") || defaults026) return t;
         t = {
             {"STRATA_ADAPT_LAG", "2"},
@@ -163,18 +189,29 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PF_FUSED_KQ", "1"},
             {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
             {"STRATA_PREFILL_CPU_SHARE_MAX", "6144"},
+            {"STRATA_KQP_CUDA", "1"},
+            {"STRATA_KQP_CUDA_FAST", "1"},
+            {"STRATA_HC_BF16TC", "1"},
+            {"STRATA_K256_CPASYNC", "1"},
+            {"STRATA_PF_GEMM_W8A8", "1"},
+            {"STRATA_PA_I8_TR", "1"},
+            {"STRATA_DQ_FAST", "1"},
+            {"STRATA_AD102_QSA", "1"},
+            {"STRATA_AD102_OPT", "1"},
+            {"STRATA_NV8211", "1"},
         };
 #ifdef STRATA_Q4_OPT
-        if (strata::core::q4_opt_enabled() && q4_arch_enabled()) {
+        if (strata::core::q4_opt_enabled()) {
             t.push_back({"STRATA_QFUSE", "1"});
             t.push_back({"STRATA_SMALL_UNR", "3"});
         }
 #endif
+        if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
         if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
-    } else if (mj == 9 && mn == 0) {
-        // Hopper datacenter (NVIDIA H100 / H200 / GH200, sm_90).  Active when STRATA_SM90_PERF=1 or STRATA_Q4_ARCH=1; STRATA_SM90_PERF=0 and STRATA_DEFAULTS=026 leave it out.
-        if (!q4_arch_flag("STRATA_SM90_PERF") || defaults026) return t;
+    } else if (ac == NvArchClass::Hopper) {
+        // Hopper datacenter (NVIDIA H100 / H200 / GH200, sm_90).
+        if (off("STRATA_SM90_PERF") || defaults026) return t;
         t = {
             {"STRATA_HC_UPMIX", "1"},
             {"STRATA_Q80_ROWS1", "1"},
@@ -186,6 +223,11 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PLE_COMPACT", "1"},
             {"STRATA_PLE_COPY_STREAM", "1"},
             {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
+            {"STRATA_HC_BF16TC", "1"},
+            {"STRATA_K256_CPASYNC", "1"},
+            {"STRATA_PF_GEMM_W8A8", "1"},
+            {"STRATA_PA_I8_TR", "1"},
+            {"STRATA_DQ_FAST", "1"},
         };
 #ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled()) {
@@ -193,10 +235,11 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             t.push_back({"STRATA_SMALL_UNR", "3"});
         }
 #endif
+        if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
         if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
-    } else if (mj == 10 && (mn == 0 || mn == 3)) {
-        // Datacenter Blackwell (NVIDIA B200 / B300 / GB200, sm_100 / sm_103).  Active when STRATA_SM100_PERF=1 or STRATA_Q4_ARCH=1; STRATA_SM100_PERF=0 and STRATA_DEFAULTS=026 leave it out.
-        if (!q4_arch_flag("STRATA_SM100_PERF") || defaults026) return t;
+    } else if (ac == NvArchClass::BwDc) {
+        // Datacenter Blackwell (NVIDIA B200 / B300 / GB200, sm_100 / sm_103).
+        if (off("STRATA_SM100_PERF") || defaults026) return t;
         t = {
             {"STRATA_HC_UPMIX", "1"},
             {"STRATA_Q80_ROWS1", "1"},
@@ -210,6 +253,11 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PF_FUSED_KQ", "1"},
             {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
             {"STRATA_PREFILL_NVFP4", "w4a4"},
+            {"STRATA_HC_BF16TC", "1"},
+            {"STRATA_K256_CPASYNC", "1"},
+            {"STRATA_PF_GEMM_W8A8", "1"},
+            {"STRATA_PA_I8_TR", "1"},
+            {"STRATA_DQ_FAST", "1"},
         };
 #ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled()) {
@@ -217,23 +265,17 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             t.push_back({"STRATA_SMALL_UNR", "3"});
         }
 #endif
+        if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
         if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
-    } else if (mj == 12 && mn == 0) {
-        // RTX 50 / PRO Blackwell (compute capability 12.0; a gfx12 HIP card reports 12.0 too, but this table is applied by the CUDA build only).  STRATA_SM120_PERF=0 and STRATA_DEFAULTS=026 leave it out.
+    } else if (ac == NvArchClass::BwBig || ac == NvArchClass::BwSmall) {
+        // RTX 50 / PRO Blackwell (sm_120): strict separation between BW_BIG (>= 160 SMs: 5090 / PRO 6000)
+        // and BW_SMALL (< 160 SMs: 5080 / 5070 Ti / 5070 / 5060 Ti / PRO 5000).
         if (off("STRATA_SM120_PERF") || defaults026) return t;
+        const bool bw_big = (ac == NvArchClass::BwBig);
         t = {
-            // the hyper-connection read's fused up projection + mix (gr_upmix), chunks of 33+ tokens.  BW-13 (RTX 5090, UD-Q4_K_XL): BASE-05 identity 27 of 27 (9 prompts, 3 cold starts, up to
-            // 31,817 tokens) against the baseline of the released engine; STRATA_HC_UPMIX_CHECK on an 8K prompt: mixed rel RMS 0, max |diff| 0 (the fused kernel is the default pair's bits).
-            // STRATA_HC_UPMIX=0 is the way back.  (phaseA-tests/bw/RESULTS-BW-A.md)
             {"STRATA_HC_UPMIX", "1"},
-            // #6431: STRATA_L2_PF=1 stays opt-in on sm_120 (regressed NVFP4 batch decode on 2x RTX 5090, IQ3_S on 4x RTX 5080,
-            // and 1x RTX 5090 IQ3_S by 8-12% when enabled by default).
-            // the one-row-per-block Q8_0 dense kernel (each row keeps its own partial sums: the two-row kernel's bits)
             {"STRATA_Q80_ROWS1", "1"},
-            // the grouped native experts' mode-8 layout (the GB10 / P100 / P40 default; exact against the CUDA layout on UD-Q4_K_XL)
             {"STRATA_EXP_MODE", "8"},
-            // 0.2.19 sm_120 (RTX 5090 / RTX PRO 5000 Blackwell): exact overlap/PLE/quant fusions (0.000 pts on 11,121-tok
-            // force_check) + fused K-quant prompt kernels + wide CPU prefill share + native sm_120a mxf4nvf4 NVFP4 prefill.
             {"STRATA_SIDE_MIXER", "2"},
             {"STRATA_DEQUANT_SIDE", "1"},
             {"STRATA_QFUSE", "1"},
@@ -243,39 +285,63 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PF_FUSED_KQ", "1"},
             {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
             {"STRATA_PREFILL_NVFP4", "w4a4"},
+            {"STRATA_KQP_CUDA", "1"},
+            {"STRATA_KQP_CUDA_FAST", "1"},
+            {"STRATA_HC_BF16TC", "1"},
+            {"STRATA_K256_CPASYNC", "1"},
+            {"STRATA_PF_GEMM_W8A8", "1"},
+            {"STRATA_PA_I8_TR", "1"},
+            {"STRATA_DQ_FAST", "1"},
+            {"STRATA_NV8211", "1"},
         };
-#ifdef STRATA_Q4_OPT
-        // Qwen4-35B-A3B (q4_lite build only, RTX 5090 sm_120): keep the forked shared-expert stream low-priority
-        // in the captured verify graph (STRATA_GRAPH_PRIO=1) and launch gate/up separately (STRATA_LFUSE_PAIR=0)
-        // so sh_cs_ does not saturate SMs against concurrent MoE kernels; bitwise identical by construction.
-        // STRATA_Q4_OPT=0, STRATA_SM120_PERF=0, STRATA_DEFAULTS=026, or explicit env vars override these.
-        if (strata::core::q4_opt_enabled() && nv8211_main_card_flag() != 0) {   // REVIEW-NV M4: a #8211 addition, opt-in (strata/core/nv8211.hpp)
-            t.push_back({"STRATA_GRAPH_PRIO", "1"});
-            t.push_back({"STRATA_LFUSE_PAIR", "0"});
-            // Unlock batch mixer overlap (GDN/QSA side streams), multi-slot QSA stream opt, and contiguous slot runs.
-            t.push_back({"STRATA_BATCH_SIDE_MIXER", "1"});
-            t.push_back({"STRATA_BATCH_QSA_STREAM_OPT", "1"});
-            t.push_back({"STRATA_BATCH_SLOT_RUNS", "1"});
+        if (bw_big && main_vram_bytes > kAdaptFetchMaxVramBytes) {
+            // BW_BIG (RTX 5090 / RTX PRO 6000, >= 160 SMs, > 16 GiB): Golden-36-verified MXFP8 prefill + fused combine-write + PDL.
+            t.push_back({"STRATA_PF_MXFP8", "1"});
+            t.push_back({"STRATA_PF_MXFP8_MOE", "1"});
+            t.push_back({"STRATA_PF_MXFP8_IQD", "1"});
+            t.push_back({"STRATA_PF_R16", "1"});
+            t.push_back({"STRATA_PF_FUSE_INJECT", "1"});
+            t.push_back({"STRATA_PF_MXFP8_HCDOWN", "1"});
+            t.push_back({"STRATA_PF_DM16", "1"});
+            t.push_back({"STRATA_PF_FUSE_COMBINE_WRITE", "1"});
+            t.push_back({"STRATA_DF_PDL", "1"});
         }
-        if (strata::core::q4_opt_enabled() && q4_arch_enabled()) {
+#ifdef STRATA_Q4_OPT
+        if (strata::core::q4_opt_enabled()) {
             t.push_back({"STRATA_Q4_D_PDL", "1"});
             t.push_back({"STRATA_SMALL_UNR", "3"});
+            if (main_vram_bytes > kAdaptFetchMaxVramBytes || nv8211_main_card_flag() != 0) {
+                t.push_back({"STRATA_GRAPH_PRIO", "1"});
+                t.push_back({"STRATA_LFUSE_PAIR", "0"});
+                t.push_back({"STRATA_BATCH_SIDE_MIXER", "1"});
+                t.push_back({"STRATA_BATCH_QSA_STREAM_OPT", "1"});
+                t.push_back({"STRATA_BATCH_SLOT_RUNS", "1"});
+            }
         }
 #endif
-        // CUDA 13.0+ bit-exact windowed PLE post-ops + history snapshot on verify layer 1 (STRATA_DF_PLE=0 turns it off).
-        if (strata::df_ple_default(cudart_version, is_hip_build(), major, minor) && nv8211_main_card_flag() != 0) {
+        if (strata::df_ple_default(cudart_version, is_hip_build(), major, minor)) {
             t.push_back({"STRATA_DF_PLE", "1"});
         }
-        // 0.2.17 (owner yes 11-19), a card of 16 GiB or less: the PCIe share also fills the expert cache (not bit-exact: CPU and GPU round differently; the tier is not deterministic).
-        // BW-9 (2x RTX 5060 Ti 16 GB, UD-Q4_K_XL, DFlash2 spec 6, tail skip OFF, product flags, 3 paired rounds; phaseA-tests/bw/RESULTS-BW-F.md): decode +4 to +43% by kind (medians 1.087 to 1.325, 3 of 3 rounds up),
-        // expert cache hit rate 54.4 -> 62.0%, forced-token KL against the FP16 prompt path 0.948 [0.830, 1.063] of the default's (PASS), prompts level except json 169 at +3 to +5%.  Applies to a one-card run only
-        // (the engine turns it off, with a line, for a layer split, helper cards, --batch and the other cases of the DETAILS.md row).  STRATA_ADAPT_FETCH=0 is the way back.
+        // High-VRAM Blackwell (PRO 6000 / 5090 / PRO 5000 >= 22 GiB): enable exact 2-stage bit-plane LM head.
+        // BW_SMALL <= 16 GiB (5080 / 5070 Ti / 5070 / 5060 Ti) keeps that 286 MiB for hot routed experts.
+        if (main_vram_bytes >= kVheadMinVramBytes) {
+            t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
+        }
         if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
-    } else if (mj == 7 && (mn == 0 || mn == 2)) {
-        // Volta (Tesla V100 / Titan V / Quadro GV100, sm_70): 21 validated bit-exact switches measured on locked-clock
-        // dual V100-SXM2-16GB (200 W / 1020 MHz and 300 W / 1530 MHz SM / 877 MHz MEM; identical sha and needle checks).
-        // STRATA_SM70_PERF=0 and STRATA_DEFAULTS=026 leave the table out.
+    } else if (ac == NvArchClass::Turing) {
+        // Turing with FP16 tensor cores (RTX 20 / TITAN RTX / Quadro RTX / Tesla T; sm_75).
+        if (!sm75_tensor_cores || off("STRATA_SM75_PERF") || defaults026) return t;
+        t = {
+            {"STRATA_BF16_TC", "1"},
+            {"STRATA_SELECT_SIMT", "1"},
+            {"STRATA_PA_V2T", "1"},
+            {"STRATA_DQ_FAST", "1"},
+            {"STRATA_Q8_V70", "1"},
+            {"STRATA_HMMA_GROUPED", "1"},
+        };
+    } else if (ac == NvArchClass::Volta) {
+        // Volta (Tesla V100 / Titan V / Quadro GV100, sm_70).
         if (off("STRATA_SM70_PERF") || defaults026) return t;
         t = {
             {"STRATA_ADAPT_OVERLAP", "1"},
@@ -299,77 +365,78 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_SCORES_THREAD", "1"},
             {"STRATA_TOPK_SAMPLE", "1"},
             {"STRATA_SELECT_LONG", "1"},
+            {"STRATA_DQ_FAST", "1"},
+            {"STRATA_HMMA_GROUPED", "1"},
         };
-    } else if (mj == 6 && mn == 0) {
+    } else if (ac == NvArchClass::PascalGp100) {
         if (off("STRATA_SM60_PERF")) return t;
         t = {
-            // 148-nv, Tesla P100 (IQ3_XXS, default flags, 8 pairs): the stack +17.8% (8/8), identity gate IDENTICAL.
-            {"STRATA_ADAPT_NOWAIT", "1"},        // -10 points when removed (with ADAPT_LAG)
+            {"STRATA_ADAPT_NOWAIT", "1"},
             {"STRATA_ADAPT_LAG", "2"},
-            {"STRATA_SIDE_MIXER", "2"},          // -1.8
-            {"STRATA_FUSE_WAIT", "2"},           // -1.6
-            {"STRATA_B6_MMVQ_ROWS", "1"},        // -1.3
-            {"STRATA_FUSE_DECODE", "1"},         // -1.3
-            {"STRATA_GR_UP75", "1"},             // -1.2
+            {"STRATA_SIDE_MIXER", "2"},
+            {"STRATA_FUSE_WAIT", "2"},
+            {"STRATA_B6_MMVQ_ROWS", "1"},
+            {"STRATA_FUSE_DECODE", "1"},
+            {"STRATA_GR_UP75", "1"},
         };
-    } else if (mj == 12 && mn == 1) {
-        // GB10 (NVIDIA DGX Spark, 48 SMs, unified memory): only what was measured on that part goes in.  New in 0.2.7.1, so
-        // STRATA_DEFAULTS=026 (the master switch of everything since 0.2.6) leaves the table out, like STRATA_SM121_PERF=0.
+        if (!defaults026) {
+            t.push_back({"STRATA_Q8_SM60_EXACT", "1"});
+            t.push_back({"STRATA_PASCAL_DP4A", "1"});
+        }
+    } else if (ac == NvArchClass::PascalGp102) {
+        // Pascal GP102/GP104/GP106 (Tesla P40 / GTX 1080 Ti / 1070 / 1060, sm_61 with hardware __dp4a).
+        if (off("STRATA_SM61_PERF") || off("STRATA_SM60_PERF") || defaults026) return t;
+        t = {
+            {"STRATA_ADAPT_LAG", "2"},
+            {"STRATA_SIDE_MIXER", "2"},
+            {"STRATA_B6_MMVQ_ROWS", "1"},
+            {"STRATA_GR_UP75", "1"},
+            {"STRATA_Q80_ROWS1", "1"},
+            {"STRATA_EXP_MODE", "8"},
+            {"STRATA_LFUSE", "1"},
+            {"STRATA_PLE_COMPACT", "1"},
+            {"STRATA_PASCAL_DP4A", "1"},
+            {"STRATA_DQ_FAST", "1"},
+        };
+    } else if (ac == NvArchClass::Gb10) {
+        // GB10 (NVIDIA DGX Spark, 48 SMs, unified memory, sm_121).
         if (off("STRATA_SM121_PERF") || defaults026) return t;
         t = {
-            // the fused IQ prompt kernels.  IQ3_S, 64K context, fresh 4K/16K/32K prompts at T=0, 3 paired rounds against
-            // the same tree without it: prompt 1.139 / 1.149 / 1.121, decode unchanged; 5 of 5 greedy answers byte-
-            // identical with it on and off (docs/DGX_SPARK_LINUX.md; HANDOVER §6.2).  It rounds differently from MMQ,
-            // so it is a default with an off switch, like the sm_86 table.
             {"STRATA_PF_FUSED", "1"},
-            // the same fused prompt kernels for the K-quant experts of Unsloth's UD-Q4_K_XL files (Q4_K / Q5_K gate/up, Q5_1 / Q8_0 down) instead of llama.cpp's MMQ.
-            // UD-Q4_K_XL (Flash-Next), expert cache budget 12000 (15,283 of 24,576 experts resident, so the box keeps over 16 GiB of its 121 GiB free), two starts a pair,
-            // against the FP16 prompt path's text, 48 real-text prompts (24 at 2,048 and 24 at 4,096 tokens, 256 forced tokens each, 12,288 positions): forced-token
-            // KL kq / MMQ 0.895 [0.808, 0.989] (0.864 [0.756, 0.976] at 2K, 0.928 [0.791, 1.088] at 4K), top-1 against the FP16 path's 96.31% / 95.74%, the same
-            // text twice byte for byte on both sides (repeat floor 0); prompt speed kq / MMQ, 10 interleaved pairs, median of the per-round ratios 1.10 / 1.26 / 1.18 / 1.53 at 2K / 4K / 8K / 20K (faster in 7 / 8 / 8 / 9 of 10; the rounds scatter 0.5 to 2.0)
-            // (phaseA-tests/par/RESULTS-SPARK-KQ.md).  STRATA_PF_FUSED_KQ=0 is the way back (a switch you set is kept); it is off with the rest of the table by STRATA_SM121_PERF=0.
             {"STRATA_PF_FUSED_KQ", "1"},
-            // the hyper-connection read's fused up projection + mix (gr_upmix).  Measured on IQ3_S against the unfused read:
-            // decode 1.054x [1.007, 1.089], prompt unchanged, and 24 of 24 greedy answers byte-identical (the parity test
-            // src/prefill/gr_upmix_parity.cu covers it upstream).  The HC read is ~13% of a decode round here, which is
-            // why a fusion on it moves the number at all.
             {"STRATA_HC_UPMIX", "1"},
-            // Run the mixer's input-only QSA/GDN work on graph branches.  With the grouped experts' mode 8 selected,
-            // fixed-work IQ3_S decode measured +6.68% paired median and +6.67% geometric mean over 8 balanced pairs
-            // (AB +11.60%, BA +6.68%, identical 512-token output and verifier work).  The branch changes no arithmetic.
             {"STRATA_SIDE_MIXER", "2"},
-            // the cost-aware MTP window: pick the verify window from what a draft costs against what it has been paying.
-            // Measured on IQ3_S: decode 1.047x [1.019, 1.079], prompt unchanged, 24 of 24 greedy answers byte-identical.
-            // It only changes which drafts are attempted, and every draft is verified, so the answers cannot drift.
             {"STRATA_SPEC_COST", "1"},
-            // 0.2.19 sm_121 (DGX Spark GB10 Blackwell): bit-exact pipeline/PLE/quant fusions + native sm_121a mxf4nvf4
-            // NVFP4 prefill (STRATA_SM121_PERF=0 or per-switch =0 turns off).
             {"STRATA_DEQUANT_SIDE", "1"},
             {"STRATA_QFUSE", "1"},
             {"STRATA_LFUSE", "1"},
             {"STRATA_PLE_COMPACT", "1"},
             {"STRATA_PLE_COPY_STREAM", "1"},
             {"STRATA_PREFILL_NVFP4", "w4a4"},
+            {"STRATA_HC_BF16TC", "1"},
+            {"STRATA_K256_CPASYNC", "1"},
+            {"STRATA_PA_I8_TR", "1"},
+            {"STRATA_DQ_FAST", "1"},
+            {"STRATA_Q6_PACKED", "1"},
+            {"STRATA_Q45_PACKED", "1"},
         };
 #ifdef STRATA_Q4_OPT
-        if (strata::core::q4_opt_enabled() && q4_arch_enabled()) {
+        if (strata::core::q4_opt_enabled()) {
             t.push_back({"STRATA_Q4_D_PDL", "1"});
             t.push_back({"STRATA_SMALL_UNR", "3"});
         }
 #endif
-        // a 12.1 part reports its unified memory, far above 16 GiB, so ADAPT_FETCH stays off and on-device verify hit planning turns on
         if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     }
     return t;
 }
 
-std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes, int cudart_version) {
-    const int cc = strata::cc_of(major, minor);
-    const int mj = cc / 10, mn = cc % 10;
+std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_vram_bytes, int cudart_version, bool sm75_tensor_cores, int main_sm_count) {
+    const NvArchClass ac = classify_nv_arch(major, minor, main_sm_count);
     std::vector<std::string> set;
     bool fetch_set = false, split_set = false;
-    for (const auto& kv : nv_default_env(major, minor, strata::qwen_defaults_026(), main_vram_bytes, cudart_version)) {
+    for (const auto& kv : nv_default_env(major, minor, strata::qwen_defaults_026(), main_vram_bytes, cudart_version, sm75_tensor_cores, main_sm_count)) {
         if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
 #if defined(_WIN32)
         _putenv_s(kv.first.c_str(), kv.second.c_str());
@@ -383,24 +450,24 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
     adapt_fetch_default_flag() = fetch_set;
     gdn_split_default_flag() = split_set;
     if (!set.empty()) {
-        const bool sm80 = mj == 8 && mn == 0;
-        const bool sm86 = mj == 8 && mn == 6;
-        const bool sm89 = mj == 8 && mn == 9;
-        const bool sm90 = mj == 9 && mn == 0;
-        const bool sm100 = mj == 10 && (mn == 0 || mn == 3);
-        const bool sm121 = mj == 12 && mn == 1;
-        // sm_86 / sm_89 / sm_70 / sm_60: bit-exact switches.  sm_121 / sm_100: the fused prompt path and the FP4-activation NVFP4 prompt round differently from the
-        // paths they replace (24 of 24 greedy answers were identical on the Spark; no KL run), so the line does not say "exact".
-        const bool sm120 = mj == 12 && mn == 0;
-        const bool sm70 = mj == 7 && (mn == 0 || mn == 2);
-        const char* arch_label = sm80 ? "sm_80 (Ampere)" : sm86 ? "sm_86 (Ampere)" : sm89 ? "sm_89 (Ada)" : sm90 ? "sm_90 (Hopper)"
-                               : sm100 ? "sm_100 (Blackwell)" : sm121 ? "sm_121 (GB10)" : sm120 ? "sm_120 (Blackwell)" : sm70 ? "sm_70 (Volta)" : "sm_60 (Pascal)";
-        const char* perf_env   = sm80 ? "STRATA_SM80_PERF" : sm86 ? "STRATA_SM86_PERF" : sm89 ? "STRATA_SM89_PERF" : sm90 ? "STRATA_SM90_PERF"
-                               : sm100 ? "STRATA_SM100_PERF" : sm121 ? "STRATA_SM121_PERF" : sm120 ? "STRATA_SM120_PERF" : sm70 ? "STRATA_SM70_PERF" : "STRATA_SM60_PERF";
-        const bool has_026     = sm80 || sm89 || sm90 || sm100 || sm121 || sm120 || sm70;
-        // ADAPT_FETCH (a card of 16 GiB or less) is not bit-exact either: the line then says so and names its own way back
+        const char* arch_label = nv_arch_class_name(ac);
+        const char* perf_env   = ac == NvArchClass::AmpereDc ? "STRATA_SM80_PERF"
+                               : ac == NvArchClass::Ampere ? "STRATA_SM86_PERF"
+                               : ac == NvArchClass::Ada ? "STRATA_SM89_PERF"
+                               : ac == NvArchClass::Hopper ? "STRATA_SM90_PERF"
+                               : ac == NvArchClass::BwDc ? "STRATA_SM100_PERF"
+                               : ac == NvArchClass::Gb10 ? "STRATA_SM121_PERF"
+                               : (ac == NvArchClass::BwBig || ac == NvArchClass::BwSmall) ? "STRATA_SM120_PERF"
+                               : ac == NvArchClass::Turing ? "STRATA_SM75_PERF"
+                               : ac == NvArchClass::Volta ? "STRATA_SM70_PERF"
+                               : ac == NvArchClass::PascalGp102 ? "STRATA_SM61_PERF"
+                               : "STRATA_SM60_PERF";
+        const bool has_026     = ac != NvArchClass::Ampere && ac != NvArchClass::PascalGp100;
+        const bool non_exact   = ac == NvArchClass::BwDc || ac == NvArchClass::Gb10 || ac == NvArchClass::Turing ||
+                                 ac == NvArchClass::BwBig || ac == NvArchClass::BwSmall || ac == NvArchClass::Ada ||
+                                 ac == NvArchClass::Ampere || fetch_set;
         std::fprintf(stderr, "strata: %s: %zu %sspeed switches on by default (%s=0 turns them off%s; a switch you set is kept%s): ",
-                     arch_label, set.size(), sm100 || sm121 || fetch_set ? "" : "exact ",
+                     arch_label, set.size(), non_exact ? "" : "exact ",
                      perf_env, has_026 ? ", as does STRATA_DEFAULTS=026" : "",
                      fetch_set ? "; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off" : "");
         for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);

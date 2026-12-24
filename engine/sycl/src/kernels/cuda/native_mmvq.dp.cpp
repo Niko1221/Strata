@@ -36,6 +36,8 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_math.hpp"
 #include "strata/sycl_queue.hpp"
+#include "strata/kqp_b70.hpp"
+#include "../../qwen4_bmg.hpp"
 #include "strata/workload_trace.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/iq4_lut.hpp"
@@ -45,6 +47,7 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/core/geometry.hpp"
 #include "s26_tsum.dp.hpp"
+#include "../qwen4_moe_down.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -186,14 +189,19 @@ __dpct_inline__ float warp_max(float x) {
     return x;
 }
 
+template <bool Gate = false>
 __dpct_inline__ void native_quantize_q8_1_kernel(const float *__restrict__ x,
                                                  Q81Block *__restrict__ y,
-                                                 int n_in) {
+                                                 int n_in, const float* query_gate = nullptr, int head_dim = 0) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int i = int(item_ct1.get_group(2)) * QUANT_THREADS +
                   int(item_ct1.get_local_id(2));
     if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
-    const float xi = x[i];
+    float xi = x[i];
+    if constexpr (Gate) {
+        const float raw = query_gate[(i / head_dim * 2 + 1) * head_dim + i % head_dim];
+        xi *= 1.f / (1.f + sycl::native::exp(-raw));
+    }
     const float amax = warp_max(sycl::fabs(xi));
     const float sum = warp_sum(xi);
     const float d = q8_1_finite(amax / 127.0f);   // #606: q8_1_finite.hpp - the same bits for every finite block
@@ -1963,6 +1971,163 @@ void native_mmvq_wide_kernel(const typename F::Block* __restrict__ w, const Q81B
         if (lane == 0) y[std::size_t(j) * n_out + row] = v;
     }
 }
+// A Qwen4 GDN layer feeds its QKV and gate projections the same 64 Q8_1 blocks
+// per token. Keep the two signed 16-element sums and both FP32 scales once;
+// adjacent lanes read adjacent entries when processing a Q5_K weight block.
+struct Qwen4GdnQ5Input {
+    sycl::int4 low[64], high[64];
+    float low_scale[64], high_scale[64];
+    int low_sum[64], high_sum[64];
+};
+
+inline WideQ5K::W qwen4_gdn_q5_weight(const Q5KBlock* block, int lane) {
+    using U = sycl::uint4;
+    const int pair = lane / 2;
+    // Fetch the half scales and the 12 packed scale/min bytes together.
+    // Each lane needs two adjacent entries from the same scale pair.
+    const auto header = *reinterpret_cast<const U*>(block);
+    const int shift = (pair & 1) * 16;
+    const uint32_t base_scale = header[1] >> shift;
+    const uint32_t base_min = header[2] >> shift;
+    const uint32_t packed = header[3] >> shift;
+    const uint32_t scales = pair < 2 ? base_scale & 0x3f3fu
+                                    : (packed & 0x0f0fu) | ((base_scale >> 2) & 0x3030u);
+    const uint32_t mins = pair < 2 ? base_min & 0x3f3fu
+                                  : ((packed >> 4) & 0x0f0fu) | ((base_min >> 2) & 0x3030u);
+    const auto dm = sycl::bit_cast<sycl::half2>(header[0]).convert<float, sycl::rounding_mode::automatic>();
+
+    const auto qs = reinterpret_cast<const U*>(block->qs)[lane];
+    const auto qh = reinterpret_cast<const U*>(block->qh)[lane & 1] >> unsigned(2 * pair);
+    WideQ5K::W w{};
+    w.lo = sycl::bit_cast<sycl::int4>((qs & U(0x0f0f0f0f)) | ((qh & U(0x01010101)) << 4u));
+    w.hi = sycl::bit_cast<sycl::int4>(((qs >> 4u) & U(0x0f0f0f0f)) | ((qh & U(0x02020202)) << 3u));
+    w.dl = dm.x() * float(scales & 0xff);
+    w.dh = dm.x() * float((scales >> 8) & 0xff);
+    w.ml = dm.y() * float(mins & 0xff);
+    w.mh = dm.y() * float((mins >> 8) & 0xff);
+    return w;
+}
+
+constexpr int kQwen4GdnQkvRows = 8192;
+constexpr int kQwen4GdnGateRows = 4096;
+
+struct Qwen4GdnQ5Projection {
+    const Q5KBlock* weights;
+    float* output;
+    int rows;
+};
+
+template<int Cols, bool Paired>
+void qwen4_gdn_q5_project(sycl::queue* q, const Qwen4GdnQ5Input* x,
+                          Qwen4GdnQ5Projection first, Qwen4GdnQ5Projection second) {
+    // Short paired projections use a SIMD16 subgroup per output row.
+    constexpr bool interleave = Paired && Cols >= 2 && Cols <= 5;
+    constexpr int rows_per_subgroup = interleave || Cols < 3 ? 1 : 2;
+    constexpr int width = !interleave && Cols < 3 ? WARP : 16;
+    constexpr int halves = WARP / width;
+    constexpr int local = 4 * WARP;
+    const int total_rows = Paired ? kQwen4GdnQkvRows + kQwen4GdnGateRows : first.rows;
+    strata::kprof::kp(q, __FILE__, __func__, __LINE__)->parallel_for(
+        sycl::nd_range<1>{size_t(total_rows / rows_per_subgroup) * width, local},
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(width)]] {
+            const auto sg = it.get_sub_group();
+            const int lane = sg.get_local_linear_id();
+            const size_t global_row = (it.get_global_linear_id() / width) * rows_per_subgroup;
+            // The QKV/gate boundary is aligned to whole work-groups.
+            const bool gate = Paired && global_row >= kQwen4GdnQkvRows;
+            const auto* weights = gate ? second.weights : first.weights;
+            auto* output = gate ? second.output : first.output;
+            const int rows = Paired ? (gate ? kQwen4GdnGateRows : kQwen4GdnQkvRows) : first.rows;
+            const size_t row = global_row - (gate ? kQwen4GdnQkvRows : 0);
+            float acc[halves][rows_per_subgroup][Cols]{};
+#pragma unroll
+            for (int outer = 0; outer < (interleave ? 2 : halves); ++outer) {
+#pragma unroll
+                for (int inner = 0; inner < (interleave ? halves : 2); ++inner) {
+                    const int half = interleave ? inner : outer;
+                    const int block_half = interleave ? outer : inner;
+                    const int old_lane = lane + half * width;
+                    // Interleave the two virtual halves while keeping each half's block order.
+                    const int kb = old_lane / 8 + 4 * block_half;
+                    const int slot = kb * 8 + old_lane % 8;
+                    WideQ5K::W w[rows_per_subgroup];
+#pragma unroll
+                    for (int r = 0; r < rows_per_subgroup; ++r)
+                        w[r] = qwen4_gdn_q5_weight(weights + (row + r) * 8 + kb, old_lane % 8);
+#pragma unroll
+                    for (int j = 0; j < Cols; ++j) {
+                        const auto lo = x[j].low[slot], hi = x[j].high[slot];
+                        const float dl = x[j].low_scale[slot], dh = x[j].high_scale[slot];
+                        const int sl = x[j].low_sum[slot], sh = x[j].high_sum[slot];
+#pragma unroll
+                        for (int r = 0; r < rows_per_subgroup; ++r)
+                            acc[half][r][j] += dl * (w[r].dl * float(dp4a4(w[r].lo, lo, 0)) - w[r].ml * float(sl)) +
+                                         dh * (w[r].dh * float(dp4a4(w[r].hi, hi, 0)) - w[r].mh * float(sh));
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < rows_per_subgroup; ++r) {
+#pragma unroll
+                for (int j = 0; j < Cols; ++j) {
+                    float val = acc[0][r][j];
+                    // Keep the original 32-lane first butterfly in registers.
+                    if constexpr (halves == 2) val += acc[1][r][j];
+#pragma unroll
+                    for (int offset = width / 2; offset; offset >>= 1)
+                        val += sycl::permute_group_by_xor(sg, val, offset);
+                    if (lane == 0) output[size_t(j) * rows + row + r] = val;
+                }
+            }
+        });
+}
+
+// All output rows reuse the same Q8_1 activations. Each workgroup prepares the
+// two exact 16-element integer sums once, then uses them for 16 Q5_K rows.
+template<int NCOLS>
+void launch_qwen4_q5(sycl::queue* queue, const Q5KBlock* weights, const Q81Block* x, float* y, int rows) {
+    constexpr int groups = 16, blocks = 8, lanes_per_block = 8;
+    constexpr int activations = blocks * lanes_per_block;
+    struct Activation {
+        WideQ4K::A values;
+        int low_sum, high_sum;
+    };
+    strata::kprof::kp(queue, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
+        sycl::local_accessor<Activation, 1> tile(NCOLS * activations, h);
+        h.parallel_for(sycl::nd_range<1>{size_t((rows + groups - 1) / groups) * groups * WARP, groups * WARP},
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                const int tid = it.get_local_linear_id(), lane = tid % WARP;
+                const sycl::int4 ones(0x01010101);
+                for (int i = tid; i < NCOLS * activations; i += groups * WARP) {
+                    const int kb = i % activations / lanes_per_block, g = i % lanes_per_block;
+                    const auto values = WideQ4K::act(x + (i / activations) * 64 + kb * 8, g);
+                    tile[i] = {values, dp4a4(ones, values.ua, 0), dp4a4(ones, values.uc, 0)};
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                const int row = it.get_group_linear_id() * groups + tid / WARP;
+                if (row >= rows) return;
+                float acc[NCOLS]{};
+#pragma unroll
+                for (int kb = lane / lanes_per_block; kb < blocks; kb += WARP / lanes_per_block) {
+                    const auto w = WideQ5K::load(weights + size_t(row) * blocks + kb, lane % lanes_per_block);
+#pragma unroll
+                    for (int j = 0; j < NCOLS; ++j) {
+                        const auto v = tile[j * activations + kb * lanes_per_block + lane % lanes_per_block];
+                        acc[j] += v.values.da * (w.dl * float(dp4a4(w.lo, v.values.ua, 0)) - w.ml * float(v.low_sum)) +
+                                  v.values.dc * (w.dh * float(dp4a4(w.hi, v.values.uc, 0)) - w.mh * float(v.high_sum));
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) {
+                    float val = acc[j];
+#pragma unroll
+                    for (int offset = WARP / 2; offset; offset >>= 1)
+                        val += sycl::permute_group_by_xor(it.get_sub_group(), val, offset);
+                    if (lane == 0) y[size_t(j) * rows + row] = val;
+                }
+            });
+    });
+}
 template <typename F, int NCOLS>
 void launch_wide(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, dpct::queue_ptr s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
@@ -2008,6 +2173,25 @@ void launch_wide(const void* weights, const void* x_q8_1, float* y, int n_in, in
     STRATA_WKR(2) STRATA_WKR(4)
 #undef STRATA_WKR
     const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
+    if constexpr (std::is_same_v<F, WideQ5K> && NCOLS > 1) {
+        if (n_in == 2048 && (n_out == 8192 || n_out == 4096) && !std::getenv("STRATA_MMVQ_WIDE_K_RPW") &&
+            strata::qwen4_bmg::dense_gdn() && strata::qwen4_bmg::verify(s->get_device())) {
+            launch_qwen4_q5<NCOLS>(s, w, x, y, n_out);
+            return;
+        }
+    }
+    if constexpr (std::is_same_v<F, WideQ5K> && NCOLS == 1) {
+        if (n_in == 2048 && (n_out == 8192 || n_out == 4096) && rpw == 1 &&
+            strata::qwen4_bmg::dense_gdn() && strata::qwen4_bmg::verify(s->get_device())) {
+            strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<
+                dpct_kernel_name<class Qwen4DenseQ5, dpct_kernel_scalar<NCOLS>>>(
+                sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, WARPS, WARP), sycl::range(1, WARPS, WARP)),
+                [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+                    native_mmvq_wide_kernel<WideQ5K, NCOLS>(w, x, y, 2048, n_out);
+                });
+            return;
+        }
+    }
     if constexpr (NCOLS > 1) {
         if (mmvq_large_grf(s)) {
             strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_wide_grf256, F, dpct_kernel_scalar<NCOLS>>>(
@@ -2430,6 +2614,11 @@ struct Wide32Q8 {
         return dot(r, act(xb, r.half));
     }
 };
+// The packed view keeps scales separate. Its lane mapping and dot product are
+// identical to Wide32Q8, including the FP32 reductions across multiple columns.
+struct PackedWide32Q8 : Wide32Q8 {
+    using Block = sycl::int4;
+};
 struct Wide32IQ4NL {
     using Block = IQ4NLBlock;
     static constexpr int LPB = 1;
@@ -2492,9 +2681,10 @@ void native_mmvq_wide32_rpw_kernel(const typename F::Block* __restrict__ w, cons
             if (lane == 0 && row0 + r < n_out) y[std::size_t(j) * n_out + row0 + r] = v;
         }
 }
-template <typename F, int NCOLS>
+template <typename F, int NCOLS, bool GateOutput = false>
 void native_mmvq_wide32_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
-                               float* __restrict__ y, int n_in, int n_out) {
+                               float* __restrict__ y, int n_in, int n_out, const sycl::half* packed_scales = nullptr,
+                               const float* gate = nullptr) {
     auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int lane = int(item.get_local_id(2)), warp = int(item.get_local_id(1));
     const int row = int(item.get_group(2)) * WARPS + warp;
@@ -2502,10 +2692,16 @@ void native_mmvq_wide32_kernel(const typename F::Block* __restrict__ w, const Q8
     constexpr int BPS = WARP / F::LPB;                  // blocks per sub-group step
     const int blocks_per_row = n_in / 32;
     const int l = lane % F::LPB, sub = lane / F::LPB;
-    const typename F::Block* wr = w + std::size_t(row) * blocks_per_row;
+    const size_t first = std::size_t(row) * blocks_per_row;
     float acc[NCOLS] = {};
     for (int kb = sub; kb < blocks_per_row; kb += BPS) {
-        const typename F::W wv = F::load(wr + kb, l);
+        typename F::W wv;
+        if constexpr (std::is_same_v<F, PackedWide32Q8>) {
+            const size_t i = first + kb;
+            wv = {w[2 * i + l], float(packed_scales[i]), l};
+        } else {
+            wv = F::load(w + first + kb, l);
+        }
 #pragma unroll
         for (int j = 0; j < NCOLS; ++j) acc[j] += F::apply(wv, x + std::size_t(j) * blocks_per_row + kb);
     }
@@ -2515,7 +2711,10 @@ void native_mmvq_wide32_kernel(const typename F::Block* __restrict__ w, const Q8
         float v = acc[j];
 #pragma unroll
         for (int o = WARP / 2; o > 0; o >>= 1) v += sycl::permute_group_by_xor(sg, v, o);
-        if (lane == 0) y[std::size_t(j) * n_out + row] = v;
+        if (lane == 0) {
+            if constexpr (GateOutput) v *= 1.0f / (1.0f + sycl::native::exp(-gate[j]));
+            y[std::size_t(j) * n_out + row] = v;
+        }
     }
 }
 template <typename F, int NCOLS>
@@ -2698,6 +2897,12 @@ void validate_shape(int n_in, int ncols, int block_elems = Q8K) {
         throw std::invalid_argument("native MMVQ requires n_in > 0 and divisible by its block element count");
     }
     if (ncols < 1 || ncols > MAX_NCOLS) throw std::invalid_argument("native MMVQ requires 1 <= ncols <= 8");
+}
+void validate_shape_quant(int n_in, int ncols, int block_elems = Q8K) {
+    if (n_in <= 0 || n_in % block_elems != 0) {
+        throw std::invalid_argument("native MMVQ requires n_in > 0 and divisible by its block element count");
+    }
+    if (ncols < 1) throw std::invalid_argument("native MMVQ quantize requires ncols >= 1");
 }
 void validate_pointer(const void* p) {
     if (!p || reinterpret_cast<std::uintptr_t>(p) % 4 != 0) {
@@ -3021,9 +3226,93 @@ std::unordered_map<const void*, Q8Packed>& q8_packed_registry() {
     return registry;
 }
 
+template <int Input, int Columns, int Threads, bool Pair, bool Mixed = false>
+void qwen4_packed_simd16(const Q8Packed& w, const Q81Block* x, float* y, sycl::queue* s,
+                         Q8Packed second, float* y2) {
+    constexpr int Width = 16, Blocks = Input / 32;
+    const sycl::range<2> local(1, Threads);
+    const size_t rows = size_t(w.n_out) + (Mixed ? second.n_out : 0);
+    strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<
+        dpct_kernel_name<class Qwen4PackedProjection16, dpct_kernel_scalar<Input>, dpct_kernel_scalar<Columns>,
+                         dpct_kernel_scalar<Threads>, dpct_kernel_scalar<Pair>, dpct_kernel_scalar<Mixed>>>(
+        sycl::nd_range<2>{{Pair && !Mixed ? 2u : 1u, rows * Width}, local},
+        [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(Width)]] {
+            const size_t global_row = item.get_global_id(1) / Width;
+            const bool use_second = Mixed ? global_row >= size_t(w.n_out) : Pair && item.get_group(0) != 0;
+            const auto& matrix = use_second ? second : w;
+            const auto* codes = reinterpret_cast<const sycl::int4*>(matrix.qs);
+            const auto sg = item.get_sub_group();
+            const int lane = sg.get_local_linear_id(), half = lane % 2;
+            const size_t row = Mixed && use_second ? global_row - size_t(w.n_out) : global_row;
+            float sum[2][Columns]{};
+            // Keep the original SIMD32 accumulation chains independent. Fold
+            // them together at the first step of the existing FP32 reduction.
+#pragma unroll
+            for (int group = 0; group < 2; ++group) {
+#pragma unroll
+                for (int block = lane / 2 + group * (Width / 2); block < Blocks; block += Width) {
+                    const size_t i = row * Blocks + block;
+                    const Wide32Q8::W weight{codes[2 * i + half], float(matrix.d[i]), half};
+#pragma unroll
+                    for (int c = 0; c < Columns; ++c)
+                        sum[group][c] += Wide32Q8::apply(weight, x + c * Blocks + block);
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < Columns; ++c) {
+                float value = sum[0][c] + sum[1][c];
+#pragma unroll
+                for (int offset = Width / 2; offset > 0; offset /= 2)
+                    value += sycl::permute_group_by_xor(sg, value, offset);
+                if (lane == 0) {
+                    (use_second ? y2 : y)[size_t(c) * matrix.n_out + row] = value;
+                }
+            }
+        });
+}
+
+// The K/V and shared gate/up GEMVs have only 512 output rows. One workgroup
+// computes a complete row, with a subgroup for each original set of sixteen
+// Q8 blocks. Keep the four FP32 terms of every lane in their reference order.
+template <int NCOLS, bool Pair = false, bool GateOutput = false>
+void qwen4_packed_launch(const Q8Packed& w, const Q81Block* x, float* y, sycl::queue* s,
+                         Q8Packed second = {}, float* y2 = nullptr, const float* gate = nullptr) {
+    if constexpr (!GateOutput && NCOLS >= 2) {
+        if (w.n_in == 2048 && w.n_out == 512) {
+            qwen4_packed_simd16<2048, NCOLS, 256, Pair>(w, x, y, s, second, y2);
+            return;
+        }
+        if constexpr (!Pair) {
+            if (w.n_in == 4096 && w.n_out == 2048) {
+                qwen4_packed_simd16<4096, NCOLS, 256, Pair>(w, x, y, s, second, y2);
+                return;
+            }
+            if (NCOLS >= 3 && w.n_in == 2048 && w.n_out == 8192) {
+                qwen4_packed_simd16<2048, NCOLS, 128, Pair>(w, x, y, s, second, y2);
+                return;
+            }
+        }
+    }
+    const unsigned groups = (unsigned(w.n_out) + WARPS - 1) / WARPS;
+    const sycl::range<3> local(1, WARPS, WARP);
+    strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<
+        dpct_kernel_name<class Qwen4PackedProjection, dpct_kernel_scalar<NCOLS>, dpct_kernel_scalar<Pair>, dpct_kernel_scalar<GateOutput>>>(
+        sycl::nd_range<3>(sycl::range<3>(Pair ? 2 : 1, 1, groups) * local, local),
+        [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(32)]] {
+            const bool use_second = Pair && item.get_group(0) != 0;
+            const auto& matrix = use_second ? second : w;
+            native_mmvq_wide32_kernel<PackedWide32Q8, NCOLS, GateOutput>(
+                reinterpret_cast<const sycl::int4*>(matrix.qs), x, use_second ? y2 : y, w.n_in, w.n_out, matrix.d, gate);
+        });
+}
+
 template <int NCOLS>
 void q8_packed_launch(const Q8Packed &w, const Q81Block *x, float *y,
                       dpct::queue_ptr s) {
+    if ((strata::qwen4_bmg::moe() || strata::qwen4_bmg::qsa() || strata::qwen4_bmg::dense_gdn()) && strata::qwen4_bmg::verify(s->get_device())) {
+        qwen4_packed_launch<NCOLS>(w, x, y, s);
+        return;
+    }
     const bool persist = w.n_in <= Q8P_PERSIST_MAX_IN;
     const int grid = persist ? (std::min)(w.n_out, Q8P_PERSIST_GRID) : w.n_out;
     if (s26_tsum_on())
@@ -3401,6 +3690,82 @@ void q6_planar_launch(const Q6Planar& w, const Q81Block* x, float* y, dpct::queu
         });
 }
 
+template <int MAX_NC>
+void native_mmvq_q6k_planar_wide_kernel(const uint8_t* __restrict__ qlp, const uint8_t* __restrict__ qhp,
+                                        const uint8_t* __restrict__ scp, const sycl::half* __restrict__ dp,
+                                        const Q81Block* __restrict__ x, float* __restrict__ y,
+                                        int n_in, int n_out, int nc) {
+    auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int lane = int(item.get_local_id(2)), warp = int(item.get_local_id(1));
+    const int row = int(item.get_group(2)) * WARPS + warp;
+    if (row >= n_out) return;
+    const int blocks_per_row = n_in / QK, x_stride = n_in / Q8K;
+    const int g = lane & 7, sub = lane >> 3;
+    const int vh_shift = 2 * ((g & 3) >> 1);
+    const int qh4_idx = 2 * (g >> 2) + (g & 1);
+    const int bq8_offset = 4 * (g >> 2) + ((g & 3) >> 1);
+    const int u_int4 = g & 1;
+    float acc[MAX_NC];
+#pragma unroll
+    for (int j = 0; j < MAX_NC; ++j) acc[j] = 0.0f;
+    for (int kbx = sub; kbx < blocks_per_row; kbx += WARP / 8) {
+        const int kby = kbx * (QK / Q8K);
+        const std::size_t bi = std::size_t(row) * blocks_per_row + kbx;
+        const sycl::int4 ql4 = reinterpret_cast<const sycl::int4*>(qlp + bi * 128)[g];
+        const sycl::int4 qh4 = reinterpret_cast<const sycl::int4*>(qhp + bi * 64)[qh4_idx];
+        const uint16_t s2 = reinterpret_cast<const uint16_t*>(scp + bi * 16)[g];
+        const float d = dp[bi];
+        const float dsc0 = d * (float) (int8_t) (s2 & 0xff), dsc1 = d * (float) (int8_t) (s2 >> 8);
+        const int vl[4] = {ql4.x(), ql4.y(), ql4.z(), ql4.w()};
+        const int vh[4] = {qh4.x() >> vh_shift, qh4.y() >> vh_shift, qh4.z() >> vh_shift, qh4.w() >> vh_shift};
+        int vi0[4], vi1[4];
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            vi0[p] = q6_sub32((vl[p] & 0x0f0f0f0f) | ((vh[p] << 4) & 0x30303030));
+            vi1[p] = q6_sub32(((vl[p] >> 4) & 0x0f0f0f0f) | (((vh[p] >> 4) << 4) & 0x30303030));
+        }
+#pragma unroll
+        for (int j = 0; j < MAX_NC; ++j) {
+            if (j < nc) {
+                const Q81Block* xb = x + std::size_t(j) * x_stride + kby + bq8_offset;
+                const sycl::int4 u0 = ld_i4_a4(reinterpret_cast<const int*>(xb[0].qs) + 4 * u_int4);
+                const sycl::int4 u1 = ld_i4_a4(reinterpret_cast<const int*>(xb[2].qs) + 4 * u_int4);
+                const float ds0 = xb[0].ds[0], ds1 = xb[2].ds[0];
+                int s0 = 0, s1 = 0;
+                s0 = strata::dp4a(vi0[0], u0.x(), s0); s0 = strata::dp4a(vi0[1], u0.y(), s0);
+                s0 = strata::dp4a(vi0[2], u0.z(), s0); s0 = strata::dp4a(vi0[3], u0.w(), s0);
+                s1 = strata::dp4a(vi1[0], u1.x(), s1); s1 = strata::dp4a(vi1[1], u1.y(), s1);
+                s1 = strata::dp4a(vi1[2], u1.z(), s1); s1 = strata::dp4a(vi1[3], u1.w(), s1);
+                acc[j] += ds0 * dsc0 * (float) s0 + ds1 * dsc1 * (float) s1;
+            }
+        }
+    }
+    auto sg = item.get_sub_group();
+#pragma unroll
+    for (int j = 0; j < MAX_NC; ++j) {
+        if (j < nc) {
+            float v = acc[j];
+#pragma unroll
+            for (int o = WARP / 2; o > 0; o >>= 1) v += sycl::permute_group_by_xor(sg, v, o);
+            if (lane == 0) y[std::size_t(j) * n_out + row] = v;
+        }
+    }
+}
+
+template <int MAX_NC>
+void q6_planar_wide_launch(const Q6Planar& w, const Q81Block* x, float* y, int nc, dpct::queue_ptr s) {
+    const unsigned blocks = unsigned((std::size_t(w.n_out) + WARPS - 1) / WARPS);
+    const uint8_t *ql = w.ql, *qh = w.qh, *sc = w.sc;
+    const sycl::half* d = w.d;
+    const int n_in = w.n_in, n_out = w.n_out;
+    strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_q6k_planar_wide_grf256, dpct_kernel_scalar<MAX_NC>>>(
+        sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, WARPS, WARP), sycl::range(1, WARPS, WARP)),
+        sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
+        [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+            native_mmvq_q6k_planar_wide_kernel<MAX_NC>(ql, qh, sc, d, x, y, n_in, n_out, nc);
+        });
+}
+
 // every registered matrix is served here whatever the column count (more than 8: in chunks of 8), so a converted matrix is
 // never read through a GGUF-layout kernel
 bool q6_planar_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
@@ -3414,6 +3779,16 @@ bool q6_planar_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
     validate_stream(stream);
     const auto s = strata::q_of(stream);
     const std::size_t x_col = std::size_t(n_in / Q8K);   // Q8_1 blocks per column
+    if (ncols > 8 && strata::kqp_b70::enabled(s->get_device())) {
+        for (int c0 = 0; c0 < ncols; c0 += 32) {
+            const int nc = std::min(32, ncols - c0);
+            const auto* x = static_cast<const Q81Block*>(x_q8_1) + std::size_t(c0) * x_col;
+            float* yy = y + std::size_t(c0) * n_out;
+            q6_planar_wide_launch<32>(found->second, x, yy, nc, s);
+        }
+        launch_check();
+        return true;
+    }
     for (int c0 = 0; c0 < ncols; c0 += 8) {
         const int nc = std::min(8, ncols - c0);
         const auto* x = static_cast<const Q81Block*>(x_q8_1) + std::size_t(c0) * x_col;
@@ -3459,6 +3834,8 @@ bool native_q8_0_packed_enabled() {
 }
 
 bool native_q8_0_packed_eligible(int n_in, int n_out) {
+    if (((n_in == 2048 && n_out == 512) || (n_in == 512 && n_out == 2048)) &&
+        strata::qwen4_bmg::moe() && strata::qwen4_bmg::verify(dpct::get_in_order_queue().get_device())) return true;
     return n_in > 0 && n_in % 32 == 0 && n_in / 32 >= 2 * WARPS * WARP / 8 && n_in <= Q8P_PERSIST_MAX_IN &&
            n_out >= 2048;
 }
@@ -3486,6 +3863,10 @@ void native_q8_0_packed_register(const void* gguf_weights, const void* packed, i
 }
 
 void native_q8_0_packed_unregister(const void* gguf_weights) { q8_packed_registry().erase(gguf_weights); }
+
+bool native_q8_0_packed_registered(const void* gguf_weights) {
+    return q8_packed_registry().count(gguf_weights) != 0;
+}
 
 bool native_q6_k_packed_enabled() {
     static const bool enabled = [] {
@@ -3788,18 +4169,40 @@ void native_q6_k_mmvq_stride224(const void* weights, const void* x_q8_1, float* 
 bool native_mmvq_multi_exact() { return g_multi_exact; }
 
 std::size_t native_q8_1_bytes(int n_in, int ncols) {
-    validate_shape(n_in, ncols);
+    validate_shape_quant(n_in, ncols);
     return std::size_t(ncols) * std::size_t(n_in / Q8K) * sizeof(Q81Block);
 }
 
+void native_qsa_gate_quantize_q8_1(const float* attn, const float* query_gate, void* image,
+                                   int heads, int head_dim, int tokens, void* stream) {
+    const int count = heads * head_dim * tokens;
+    if (heads <= 0 || head_dim <= 0 || tokens <= 0 || (heads * head_dim) % Q8K != 0)
+        throw std::invalid_argument("native_qsa_gate_quantize_q8_1: expected complete Q8_1 rows");
+    auto* queue = strata::q_of(stream);
+    const sycl::range<3> local{1, 1, QUANT_THREADS};
+    strata::kprof::kp(queue, __FILE__, __func__, __LINE__)->parallel_for(
+        sycl::nd_range<3>{sycl::range<3>{1, 1, (size_t(count) + QUANT_THREADS - 1) / QUANT_THREADS} * local, local},
+        [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+            native_quantize_q8_1_kernel<true>(attn, static_cast<Q81Block*>(image), count, query_gate, head_dim);
+        });
+}
+
+bool b70_esimd_quantize_q8_1(const float* x, void* x_q8_1, int n_total, void* stream);
+bool b70_esimd_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1, int n_total, void* stream);
+
 void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stream) {
-    validate_shape(n_in, ncols);
+    validate_shape_quant(n_in, ncols);
     validate_pointer(x);
     validate_pointer(x_q8_1);
     validate_stream(stream);
     // Columns are contiguous and n_in is a multiple of 32, so ncols columns quantize as one vector of
     // ncols * n_in elements: every 32-element block stays inside one column.
     const int n_total = n_in * ncols;
+    if (n_total >= 4096 && strata::kqp_b70::enabled(strata::q_of(stream)->get_device()) &&
+        b70_esimd_quantize_q8_1(x, x_q8_1, n_total, stream)) {
+        launch_check();
+        return;
+    }
     const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
     {
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
@@ -3819,12 +4222,17 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
 
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream) {
-    validate_shape(n_in, ncols);
+    validate_shape_quant(n_in, ncols);
     validate_pointer(gate);
     validate_pointer(up);
     validate_pointer(x_q8_1);
     validate_stream(stream);
     const int n_total = n_in * ncols;
+    if (n_total >= 4096 && strata::kqp_b70::enabled(strata::q_of(stream)->get_device()) &&
+        b70_esimd_swiglu_quantize_q8_1(gate, up, x_q8_1, n_total, stream)) {
+        launch_check();
+        return;
+    }
     const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
     {
         dpct::has_capability_or_fail(
@@ -3845,6 +4253,57 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
                     });
     }
     launch_check();
+}
+
+bool native_qwen4_prepare_gdn_q5(const void* x_q8_1, void* scratch, size_t scratch_bytes,
+                                 int n_in, int qkv_rows, int gate_rows, int ncols, void* stream) {
+    if (n_in != 2048 || qkv_rows != kQwen4GdnQkvRows || gate_rows != kQwen4GdnGateRows || ncols < 1 || ncols > 8 ||
+        !x_q8_1 || !scratch || !stream || scratch_bytes < size_t(ncols) * sizeof(Qwen4GdnQ5Input) ||
+        reinterpret_cast<uintptr_t>(scratch) % alignof(Qwen4GdnQ5Input) != 0 ||
+        !wide_k() || std::getenv("STRATA_MMVQ_WIDE_K_RPW")) return false;
+    auto* q = strata::q_of(stream);
+    if (!strata::qwen4_bmg::dense_gdn() || !strata::qwen4_bmg::verify(q->get_device())) return false;
+    auto* out = static_cast<Qwen4GdnQ5Input*>(scratch);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    strata::kprof::kp(q, __FILE__, __func__, __LINE__)->parallel_for(
+        sycl::range<1>(ncols * 64), [=](sycl::id<1> id) {
+            const int j = id[0] / 64, slot = id[0] % 64;
+            const auto v = WideQ4K::act(x + j * 64 + (slot / 8) * 8, slot % 8);
+            out[j].low[slot] = v.ua; out[j].high[slot] = v.uc;
+            out[j].low_scale[slot] = v.da; out[j].high_scale[slot] = v.dc;
+            const sycl::int4 ones(0x01010101);
+            out[j].low_sum[slot] = dp4a4(ones, v.ua, 0);
+            out[j].high_sum[slot] = dp4a4(ones, v.uc, 0);
+        });
+    return true;
+}
+
+template<bool Paired>
+static void dispatch_qwen4_gdn_q5(const void* prepared, Qwen4GdnQ5Projection first, Qwen4GdnQ5Projection second,
+                                 int ncols, void* stream) {
+    auto* q = strata::q_of(stream);
+    const auto* x = static_cast<const Qwen4GdnQ5Input*>(prepared);
+    switch (ncols) {
+        case 1: qwen4_gdn_q5_project<1, Paired>(q, x, first, second); break;
+        case 2: qwen4_gdn_q5_project<2, Paired>(q, x, first, second); break;
+        case 3: qwen4_gdn_q5_project<3, Paired>(q, x, first, second); break;
+        case 4: qwen4_gdn_q5_project<4, Paired>(q, x, first, second); break;
+        case 5: qwen4_gdn_q5_project<5, Paired>(q, x, first, second); break;
+        case 6: qwen4_gdn_q5_project<6, Paired>(q, x, first, second); break;
+        case 7: qwen4_gdn_q5_project<7, Paired>(q, x, first, second); break;
+        case 8: qwen4_gdn_q5_project<8, Paired>(q, x, first, second); break;
+        default: throw std::invalid_argument("invalid Qwen4 GDN Q5_K verifier width");
+    }
+}
+
+void native_qwen4_gdn_q5_mmvq(const void* weights, const void* prepared, float* y, int n_out, int ncols, void* stream) {
+    dispatch_qwen4_gdn_q5<false>(prepared, {static_cast<const Q5KBlock*>(weights), y, n_out}, {}, ncols, stream);
+}
+
+void native_qwen4_gdn_q5_pair(const void* qkv_weights, const void* gate_weights, const void* prepared,
+                             float* qkv, float* gate, int ncols, void* stream) {
+    dispatch_qwen4_gdn_q5<true>(prepared, {static_cast<const Q5KBlock*>(qkv_weights), qkv, kQwen4GdnQkvRows},
+                              {static_cast<const Q5KBlock*>(gate_weights), gate, kQwen4GdnGateRows}, ncols, stream);
 }
 
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
@@ -4506,6 +4965,146 @@ void q8_0_pair_launch(const Q80Block *w1, const Q80Block *w2, const Q81Block *x,
     }
 }
 
+static bool qwen4_shared_down_impl(const void* weights, const float* x, const uint16_t* gate_weights,
+                              const float* gate, const float* up, void* hidden_q8, float* gate_logits,
+                              float* output, int width, int hidden, int columns, void* stream, Qwen4SharedDown* defer) {
+    if (width != 2048 || hidden != 512 || columns < 1 || columns > 8 || (columns > 1 && !g_multi_exact)) return false;
+    if (!x || !gate_weights || !gate || !up || !hidden_q8 || !gate_logits || (!output && !defer) ||
+        (reinterpret_cast<uintptr_t>(x) & 7u) || (reinterpret_cast<uintptr_t>(gate_weights) & 3u)) return false;
+    const auto& registry = q8_packed_registry();
+    const auto found = registry.find(weights);
+    auto* q = strata::q_of(stream);
+    if (found == registry.end() || found->second.n_in != hidden || found->second.n_out != width ||
+        !strata::qwen4_bmg::moe() || !strata::qwen4_bmg::verify(q->get_device())) return false;
+
+    // The two 256-thread groups per hidden row use the ordinary SwiGLU
+    // quantizer. An extra group per token computes the scalar shared gate with
+    // the same 256-thread partition and ordered FP32 FMAs as the BF16 MMVF.
+    const int quant_groups = columns * 2;
+    auto* image = static_cast<Q81Block*>(hidden_q8);
+    strata::kprof::kp(q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> partials(8, h);
+        h.parallel_for(sycl::nd_range<3>{{1, 1, size_t(quant_groups + columns) * 256}, {1, 1, 256}},
+                [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int group = it.get_group(2), tid = it.get_local_id(2);
+            if (group < quant_groups) {
+                native_swiglu_quantize_q8_1_kernel(gate, up, image, columns * 512);
+                return;
+            }
+            const int token = group - quant_groups;
+            const auto* input = x + token * 2048;
+            float sum = 0.f;
+#pragma unroll
+            for (int i = tid * 2; i < 2048; i += 512) {
+                sum = sycl::fma(sycl::bit_cast<float>(uint32_t(gate_weights[i]) << 16), input[i], sum);
+                sum = sycl::fma(sycl::bit_cast<float>(uint32_t(gate_weights[i + 1]) << 16), input[i + 1], sum);
+            }
+            sum = warp_sum(sum);
+            if (!(tid % 32)) partials[tid / 32] = sum;
+            it.barrier(sycl::access::fence_space::local_space);
+            if (tid < 32) {
+                sum = warp_sum(tid < 8 ? float(partials[tid]) : 0.f);
+                if (!tid) gate_logits[token] = sum;
+            }
+        });
+    });
+    if (defer) {
+        *defer = {found->second.qs, found->second.d, hidden_q8, gate_logits};
+        return true;
+    }
+    auto run = [&]<int C>() {
+        qwen4_packed_launch<C, false, true>(found->second, image, output, q, {}, nullptr, gate_logits);
+    };
+    switch (columns) {
+        case 1: run.template operator()<1>(); break;
+        case 2: run.template operator()<2>(); break;
+        case 3: run.template operator()<3>(); break;
+        case 4: run.template operator()<4>(); break;
+        case 5: run.template operator()<5>(); break;
+        case 6: run.template operator()<6>(); break;
+        case 7: run.template operator()<7>(); break;
+        case 8: run.template operator()<8>(); break;
+    }
+    launch_check();
+    return true;
+}
+
+bool native_qwen4_shared_down(const void* weights, const float* x, const uint16_t* gate_weights,
+                              const float* gate, const float* up, void* hidden_q8, float* gate_logits,
+                              float* output, int width, int hidden, int columns, void* stream) {
+    return qwen4_shared_down_impl(weights, x, gate_weights, gate, up, hidden_q8, gate_logits, output,
+                                  width, hidden, columns, stream, nullptr);
+}
+bool qwen4_shared_prepare(const float* x, const void* xq, const uint16_t* scalar_weight,
+                          const void* gate_weight, const void* up_weight, const void* down_weight,
+                          float* gate, float* up, void* hidden, float* scalar, int tokens,
+                          Qwen4SharedDown& result, void* stream) {
+    const auto& reg = q8_packed_registry();
+    const auto down = reg.find(down_weight);
+    if (down == reg.end() || down->second.n_in != 512 || down->second.n_out != 2048 ||
+        !native_q8_0_packed_pair(gate_weight, up_weight, xq, gate, up, 2048, 512, tokens, stream)) return false;
+    return qwen4_shared_down_impl(down_weight, x, scalar_weight, gate, up, hidden, scalar, nullptr,
+                                  2048, 512, tokens, stream, &result);
+}
+
+bool native_q8_0_packed_pair(const void* w1, const void* w2, const void* xq, float* y1, float* y2,
+                             int n_in, int n_out, int ncols, void* stream) {
+    if (n_in != 2048 || n_out != 512 || ncols < 1 || ncols > 8 || (ncols > 1 && !g_multi_exact)) return false;
+    auto& reg = q8_packed_registry();
+    auto first = reg.find(w1), second = reg.find(w2);
+    if (first == reg.end() || second == reg.end() || first->second.n_in != n_in || first->second.n_out != n_out ||
+        second->second.n_in != n_in || second->second.n_out != n_out) return false;
+    auto* q = strata::q_of(stream);
+    if (!(strata::qwen4_bmg::moe() || strata::qwen4_bmg::qsa()) || !strata::qwen4_bmg::verify(q->get_device())) return false;
+    auto run = [&]<int Columns>() {
+        qwen4_packed_launch<Columns, true>(first->second, static_cast<const Q81Block*>(xq), y1, q, second->second, y2);
+    };
+    switch (ncols) {
+        case 1: run.template operator()<1>(); break;
+        case 2: run.template operator()<2>(); break;
+        case 3: run.template operator()<3>(); break;
+        case 4: run.template operator()<4>(); break;
+        case 5: run.template operator()<5>(); break;
+        case 6: run.template operator()<6>(); break;
+        case 7: run.template operator()<7>(); break;
+        default: run.template operator()<8>(); break;
+    }
+    launch_check();
+    return true;
+}
+
+bool native_qwen4_gdn_q8_pair(const void* wqkv, const void* wgate, const void* xq,
+                              float* qkv, float* gate, int ncols, void* stream) {
+    const bool enabled = strata::qwen4_bmg::dense_gdn();
+    if (!enabled || ncols < 1 || ncols > 8 || (ncols > 1 && !g_multi_exact)) return false;
+    const auto& registry = q8_packed_registry();
+    const auto first = registry.find(wqkv), second = registry.find(wgate);
+    if (first == registry.end() || second == registry.end()) return false;
+    const auto& a = first->second;
+    const auto& b = second->second;
+    if (a.n_in != 2048 || a.n_out != 8192 || b.n_in != 2048 || b.n_out != 4096) return false;
+    auto* q = strata::q_of(stream);
+    if (!strata::qwen4_bmg::dense_gdn() || !strata::qwen4_bmg::verify(q->get_device())) return false;
+    const auto run = [&]<int Columns>() {
+        // The grid joins at a work-group boundary. Each projection retains
+        // the original FP32 order and its own output stride.
+        qwen4_packed_simd16<2048, Columns, 128, true, true>(
+            a, static_cast<const Q81Block*>(xq), qkv, q, b, gate);
+    };
+    switch (ncols) {
+        case 1: run.template operator()<1>(); break;
+        case 2: run.template operator()<2>(); break;
+        case 3: run.template operator()<3>(); break;
+        case 4: run.template operator()<4>(); break;
+        case 5: run.template operator()<5>(); break;
+        case 6: run.template operator()<6>(); break;
+        case 7: run.template operator()<7>(); break;
+        default: run.template operator()<8>(); break;
+    }
+    launch_check();
+    return true;
+}
+
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream) {
     using F = SmallTraits<Q80Block, 8>;
@@ -4534,6 +5133,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 }
 
 void b60_mtp_q8_multi_soa_probe(const void*,const void*,float*,int,int,int,void*);
+bool b60_mtp_q8_wide_soa_probe(const void*,const void*,float*,int,int,int,void*);
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
     if(b60_mtp_q8_cache_requested() && ncols >= 1 &&
@@ -4545,6 +5145,7 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                 b60_mtp_q8_multi_soa_probe(cached,x_q8_1,y,n_in,n_out,ncols,stream);return;
             }
         } else if (const void* cached=b60_cached_mtp_q8_weight(weights,n_out,n_in,8,device)) {
+            if (b60_mtp_q8_wide_soa_probe(cached, x_q8_1, y, n_in, n_out, ncols, stream)) return;
             const size_t x_col_bytes = (size_t) (n_in / 32) * sizeof(Q81Block);
             for (int c0 = 0; c0 < ncols; c0 += 8) {
                 const int m = std::min(8, ncols - c0);
@@ -4621,9 +5222,54 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     return row_bytes * std::size_t(n_out);
 }
 
+bool b70_q8_xmx_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+bool b70_q6k_xmx_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+bool b70_esimd_q4k_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+bool b70_esimd_q5k_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+bool b70_esimd_iq4xs_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+static int g_b70_xmx_dense_override = -1;
+void b70_set_xmx_dense_override(int mode) { g_b70_xmx_dense_override = mode; }
+
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
     strata::workload_trace::Scope trace("decode.mmvq", stream, ncols, n_out, n_in, n_in, n_out, ggml_type);
+    const bool b70_dense_req = g_b70_xmx_dense_override >= 0
+                                   ? (g_b70_xmx_dense_override != 0)
+                                   : (strata::kqp_b70::enabled(strata::q_of(stream)->get_device()) && [] {
+                                         static const bool xmx_dense_on = [] {
+                                             const char* e = std::getenv("STRATA_KQP_B70_XMX_DENSE");
+                                             return e == nullptr || std::atoi(e) != 0;
+                                         }();
+                                         return xmx_dense_on;
+                                     }());
+    if (ncols >= 2 && b70_dense_req) {
+        if (ggml_type == 12 && b70_esimd_q4k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;
+        if (ggml_type == 13 && b70_esimd_q5k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;
+        if (ggml_type == 23 && b70_esimd_iq4xs_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;
+    }
+    if (ncols >= 4 && b70_dense_req) {
+        if (ggml_type == 8) {
+            // For B60-cached Q8_0 matrices (already repacked in 16-row SoA), use the faster contiguous block_load
+            // SoA XMX path (0-ULP to stock off); for raw uncached Q8_0 matrices use direct ESIMD XMX.
+            if (b60_has_mtp_q8_cache(weights)) {
+                native_q8_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+                return;
+            }
+            if (b70_q8_xmx_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;
+        }
+        if (ggml_type == 14 && b70_q6k_xmx_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;
+    }
+    if (ncols > MAX_NCOLS) {
+        const std::size_t x_col_bytes = std::size_t(n_in / Q8K) * sizeof(Q81Block);
+        for (int c0 = 0; c0 < ncols; c0 += MAX_NCOLS) {
+            const int cn = std::min(MAX_NCOLS, ncols - c0);
+            native_mmvq(ggml_type, weights,
+                        static_cast<const uint8_t*>(x_q8_1) + std::size_t(c0) * x_col_bytes,
+                        y + std::size_t(c0) * std::size_t(n_out),
+                        n_in, n_out, cn, stream);
+        }
+        return;
+    }
     switch (ggml_type) {
     case 2: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 6: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
@@ -6356,16 +7002,24 @@ void b60_mtp_q8_soa_probe(const void*w,const void*x,float*y,int K,int N,void*str
 }
 
 namespace {
-template<int NT,int KB>class MtpQ8MultiSoAInt8;
-template<int NT,int KB>
-void mtp_q8_multi_soa_launch(const uint8_t* weights,const Q81Block* acts,float* y,int N,sycl::queue* q,int T_actual=NT){
+template<int NT,int KB,bool Pair>class MtpQ8MultiSoAInt8;
+template<int NT,int KB,bool Pair=false>
+void mtp_q8_multi_soa_launch(const uint8_t* weights,const Q81Block* acts,float* y,int N,sycl::queue* q,int T_actual=NT,
+                             const uint8_t* w2=nullptr,float* y2=nullptr,int N2=0){
 #pragma clang fp contract(off)
-    static_assert(NT==4||NT==8);constexpr int WG=8,RB=KB*34;
-    q->parallel_for<MtpQ8MultiSoAInt8<NT,KB>>(sycl::nd_range<1>(size_t((N+15)/16)*WG,WG),
+    static_assert(NT==1||NT==2||NT==4||NT==8);constexpr int WG=8,RB=KB*34;
+    constexpr int Tile=NT<4?NT:4;
+    q->parallel_for<MtpQ8MultiSoAInt8<NT,KB,Pair>>(sycl::nd_range<1>(size_t((N+(Pair?N2:0)+15)/16)*WG,WG),
         [=](sycl::nd_item<1> it)[[intel::sycl_explicit_simd]]{
             i4e::slm_init<16*NT*16*4>();
-            const int sid=it.get_local_linear_id(),base=it.get_group_linear_id()*16;
-            i4e::simd<uint32_t,16> row(base,1);auto valid=row<uint32_t(N);
+            const int sid=it.get_local_linear_id(),first=it.get_group_linear_id()*16;
+            // Split only on a complete 16-row group. The reduction order,
+            // activation packing and strides match the two individual calls.
+            const bool second=Pair && first>=N;
+            const int base=second?first-N:first,rows=second?N2:N;
+            const auto* matrix=second?w2:weights;
+            auto* dst=second?y2:y;
+            i4e::simd<uint32_t,16> row(base,1);auto valid=row<uint32_t(rows);
             i4e::simd<float,16> acc[2][2][NT];
 #pragma unroll
             for(int branch=0;branch<2;++branch){
@@ -6379,16 +7033,16 @@ void mtp_q8_multi_soa_launch(const uint8_t* weights,const Q81Block* acts,float* 
             for(int branch=0;branch<2;++branch){
                 const int sub=sid+branch*8;
                 for(int kb=sub;kb<KB;kb+=16){
-                    const uint8_t* block=weights+size_t(base)*RB+kb*544;
+                    const uint8_t* block=matrix+size_t(base)*RB+kb*544;
                     auto dh=i4e::block_load<uint16_t,16>(reinterpret_cast<const uint16_t*>(block));
                     i4e::simd<float,16> d=dh.template bit_cast_view<sycl::half>().read();
                     auto bytes=i4e::block_load<uint64_t,64>(reinterpret_cast<const uint64_t*>(block+32));
                     i4e::simd<int8_t,512> B=bytes.template bit_cast_view<int8_t>();
 #pragma unroll
-                    for(int e0=0;e0<NT;e0+=4){
-                        i4e::simd<int32_t,64> aw=0;i4e::simd<float,4> activation_scale=0.f;
+                    for(int e0=0;e0<NT;e0+=Tile){
+                        i4e::simd<int32_t,16*Tile> aw=0;i4e::simd<float,Tile> activation_scale=0.f;
 #pragma unroll
-                        for(int e=0;e<4;++e){
+                        for(int e=0;e<Tile;++e){
                             if(e0+e<T_actual){
                                 const uint8_t* raw=reinterpret_cast<const uint8_t*>(acts+(e0+e)*KB+kb);
                                 i4e::simd<uint32_t,8> offsets(4,4);
@@ -6399,11 +7053,11 @@ void mtp_q8_multi_soa_launch(const uint8_t* weights,const Q81Block* acts,float* 
                                 i4e::simd<float,1> dsvalue=dsbits.template bit_cast_view<sycl::half>().read();activation_scale[e]=dsvalue[0];
                             }
                         }
-                        i4e::simd<int8_t,256> A=aw.template bit_cast_view<int8_t>();
-                        i4e::simd<int32_t,128> zero=0;
-                        auto dots=i4e::xmx::dpas<8,8,int32_t>(zero,B,A);
+                        i4e::simd<int8_t,64*Tile> A=aw.template bit_cast_view<int8_t>();
+                        i4e::simd<int32_t,32*Tile> zero=0;
+                        auto dots=i4e::xmx::dpas<8,2*Tile,int32_t>(zero,B,A);
 #pragma unroll
-                        for(int e=0;e<4;++e){
+                        for(int e=0;e<Tile;++e){
                             const float ds=activation_scale[e];const i4e::simd<float,16> factor=d*ds;
 #pragma unroll
                             for(int half=0;half<2;++half){
@@ -6432,11 +7086,178 @@ void mtp_q8_multi_soa_launch(const uint8_t* weights,const Q81Block* acts,float* 
 #pragma unroll
                     for(int v=0;v<off;++v)partial[v]+=partial[v+off];
                 }
-                i4e::scatter<float,16>(y,(row+uint32_t(sid)*uint32_t(N))*4u,partial[0],valid);
+                i4e::scatter<float,16>(dst,(row+uint32_t(sid)*uint32_t(rows))*4u,partial[0],valid);
+            }
+        });
+}
+// STRATA_KQP_B70=1: Single-launch 2D-grid NT=16 WG=16 SoA INT8 XMX (block_load<uint64_t,64>, 0-ULP to mtp_q8_multi_soa_launch!)
+template<int KB> class MtpQ8WideSoaInt8;
+template<int KB>
+void mtp_q8_wide_soa_launch(const uint8_t* weights, const Q81Block* acts, float* y, int N, int ncols, sycl::queue* q) {
+#pragma clang fp contract(off)
+    constexpr int NT = 16, WG = 16, RB = KB * 34;
+    const size_t t_tiles = (size_t) ((ncols + NT - 1) / NT);
+    const size_t n_tiles = (size_t) ((N + 15) / 16);
+    q->parallel_for<MtpQ8WideSoaInt8<KB>>(
+        sycl::nd_range<2>({t_tiles, n_tiles * WG}, {1, WG}),
+        [=](sycl::nd_item<2> it) [[intel::sycl_explicit_simd]] {
+            i4e::slm_init<32 * NT * 16 * 4>();
+            const int t0 = (int) it.get_group(0) * NT;
+            const int T_actual = (t0 + NT <= ncols) ? NT : (ncols - t0);
+            const int sid = (int) it.get_local_id(1);
+            const int base = (int) it.get_group(1) * 16;
+            i4e::simd<uint32_t, 16> row(base, 1);
+            auto valid = row < uint32_t(N);
+            i4e::simd<float, 16> acc[2][NT];
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+#pragma unroll
+                for (int e = 0; e < NT; ++e) acc[half][e] = 0.f;
+            }
+            for (int kb = sid; kb < KB; kb += 16) {
+                const uint8_t* block = weights + size_t(base) * RB + kb * 544;
+                auto dh = i4e::block_load<uint16_t, 16>(reinterpret_cast<const uint16_t*>(block));
+                i4e::simd<float, 16> d = dh.template bit_cast_view<sycl::half>().read();
+                auto bytes = i4e::block_load<uint64_t, 64>(reinterpret_cast<const uint64_t*>(block + 32));
+                i4e::simd<int8_t, 512> B = bytes.template bit_cast_view<int8_t>();
+#pragma unroll
+                for (int e0 = 0; e0 < NT; e0 += 4) {
+                    i4e::simd<int32_t, 64> aw = 0;
+                    i4e::simd<float, 4> activation_scale = 0.f;
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        if (e0 + e < T_actual) {
+                            const uint8_t* raw = reinterpret_cast<const uint8_t*>(acts + (size_t) (t0 + e0 + e) * KB + kb);
+                            i4e::simd<uint32_t, 8> offsets(4, 4);
+                            auto u = i4e::gather<int32_t, 8>(reinterpret_cast<const int32_t*>(raw), offsets);
+                            aw.template select<4, 1>(e * 16) = u.template select<4, 1>(0);
+                            aw.template select<4, 1>(e * 16 + 12) = u.template select<4, 1>(4);
+                            i4e::simd<uint16_t, 1> dsbits = reinterpret_cast<const uint16_t*>(raw)[0];
+                            i4e::simd<float, 1> dsvalue = dsbits.template bit_cast_view<sycl::half>().read();
+                            activation_scale[e] = dsvalue[0];
+                        }
+                    }
+                    i4e::simd<int8_t, 256> A = aw.template bit_cast_view<int8_t>();
+                    i4e::simd<int32_t, 128> zero = 0;
+                    auto dots = i4e::xmx::dpas<8, 8, int32_t>(zero, B, A);
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const float ds = activation_scale[e];
+                        const i4e::simd<float, 16> factor = d * ds;
+#pragma unroll
+                        for (int half = 0; half < 2; ++half) {
+                            i4e::simd<int32_t, 16> ci = dots.template select<16, 1>(e * 32 + half * 16);
+                            i4e::simd<float, 16> dot = ci;
+                            i4e::simd<float, 16> term = factor * dot;
+                            term.merge(0.f, !valid);
+                            const i4e::simd<float, 16> next = acc[half][e0 + e] + term;
+                            acc[half][e0 + e].merge(next, valid);
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+#pragma unroll
+                for (int e = 0; e < NT; ++e)
+                    i4e::slm_block_store<float, 16>(((sid * 2 + half) * NT + e) * 64, acc[half][e]);
+            }
+            i4e::barrier();
+            if (sid < T_actual) {
+                i4e::simd<float, 16> partial[16];
+#pragma unroll
+                for (int v = 0; v < 16; ++v)
+                    partial[v] = i4e::slm_block_load<float, 16>((v * NT + sid) * 64) +
+                                 i4e::slm_block_load<float, 16>(((v + 16) * NT + sid) * 64);
+#pragma unroll
+                for (int off = 8; off; off /= 2) {
+#pragma unroll
+                    for (int v = 0; v < off; ++v) partial[v] += partial[v + off];
+                }
+                float* yt = y + (size_t) (t0 + sid) * (size_t) N;
+                i4e::scatter<float, 16>(yt, row * 4u, partial[0], valid);
             }
         });
 }
 }
+
+bool b60_mtp_q8_wide_soa_probe(const void* w, const void* x, float* y, int K, int N, int T, void* stream) {
+    if (T <= 8 || N % 16 != 0 || N <= 0) return false;
+    auto* q = strata::q_of(stream);
+    const auto* weights = static_cast<const uint8_t*>(w);
+    const auto* acts = static_cast<const Q81Block*>(x);
+    if (K == 2560) { mtp_q8_wide_soa_launch<80>(weights, acts, y, N, T, q); return true; }
+    if (K == 6144) { mtp_q8_wide_soa_launch<192>(weights, acts, y, N, T, q); return true; }
+    if (K == 640)  { mtp_q8_wide_soa_launch<20>(weights, acts, y, N, T, q); return true; }
+    if (K == 2048) { mtp_q8_wide_soa_launch<64>(weights, acts, y, N, T, q); return true; }
+    if (K == 4096) { mtp_q8_wide_soa_launch<128>(weights, acts, y, N, T, q); return true; }
+    if (K == 512)  { mtp_q8_wide_soa_launch<16>(weights, acts, y, N, T, q); return true; }
+    return false;
+}
+
+#ifdef STRATA_Q4S_BMG_AOT
+bool q4s_prompt_q8(const void* weight, int rows, int cols, uint16_t* out, void* stream) {
+    if (rows <= 0 || rows % 16 || cols <= 0 || cols % 256 || !out ||
+        reinterpret_cast<uintptr_t>(out) % alignof(sycl::half4)) return false;
+    auto* q = strata::q_of(stream);
+    const auto* packed = static_cast<const uint8_t*>(
+        b60_cached_mtp_q8_weight(weight, rows, cols, 1, int(dpct::get_device_id(q->get_device()))));
+    if (!packed) return false;
+    // The verifier reads 16 rows of four codes each. Keep those reads
+    // contiguous, then transpose 16 x 8 blocks in SLM for contiguous FP16
+    // writes. One work-group covers 16 rows and 256 columns.
+    constexpr int width = 8, threads = 16 * width;
+    const int blocks = cols / 32;
+    strata::kprof::kp(q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
+        sycl::local_accessor<sycl::half4, 1> tile(threads * 9, h);
+        h.parallel_for(sycl::nd_range<1>(size_t(rows) * blocks, threads),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const int tid = int(it.get_local_linear_id()), lane = tid & 15;
+            const int first = int(it.get_group_linear_id()) * width;
+            const auto* src = packed + size_t(first + tid / 16) * 544;
+            const auto* codes = reinterpret_cast<const sycl::vec<int8_t, 4>*>(src + 32);
+            const float d = float(reinterpret_cast<const sycl::half*>(src)[lane]);
+#pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const auto v = codes[16 * p + lane].convert<float>() * d;
+                tile[(lane * width + tid / 16) * 9 + p] = v.convert<sycl::half, sycl::rounding_mode::rte>();
+            }
+            sycl::group_barrier(it.get_group());
+            const int r = tid / 64, c = tid % 64;
+            auto* dst = out + size_t(16 * (first / blocks) + r) * cols + (first % blocks) * 32;
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                reinterpret_cast<sycl::half4*>(dst + size_t(i * 2) * cols)[c] =
+                    tile[((r + i * 2) * width + c / 8) * 9 + c % 8];
+        });
+    });
+    return true;
+}
+
+bool q4s_q8_pair(const void* w0, const void* w1, const void* x, float* y0, float* y1,
+                 int cols, int rows0, int rows1, int tokens, void* stream) {
+    if (cols != 2048 || rows0 <= 0 || rows1 <= 0 || (rows0 | rows1) % 16 ||
+        tokens < 1 || tokens > 8 || !b60_mtp_q8_cache_requested()) return false;
+    auto* q = strata::q_of(stream);
+    const int device = int(dpct::get_device_id(q->get_device()));
+    const auto* a = static_cast<const uint8_t*>(b60_cached_mtp_q8_weight(w0, rows0, cols, tokens, device));
+    const auto* b = static_cast<const uint8_t*>(b60_cached_mtp_q8_weight(w1, rows1, cols, tokens, device));
+    if (!a || !b) return false;
+    static const bool trace = std::getenv("STRATA_TRACE") != nullptr;
+    if (trace)
+        std::fprintf(stderr, "strata trace: Q4S paired Q8_0 projections %d + %d, %d tokens\n", rows0, rows1, tokens);
+    const auto* acts = static_cast<const Q81Block*>(x);
+    if (tokens == 1)
+        mtp_q8_multi_soa_launch<1,64,true>(a, acts, y0, rows0, q, tokens, b, y1, rows1);
+    else if (tokens == 2)
+        mtp_q8_multi_soa_launch<2,64,true>(a, acts, y0, rows0, q, tokens, b, y1, rows1);
+    else if (tokens <= 4)
+        mtp_q8_multi_soa_launch<4,64,true>(a, acts, y0, rows0, q, tokens, b, y1, rows1);
+    else
+        mtp_q8_multi_soa_launch<8,64,true>(a, acts, y0, rows0, q, tokens, b, y1, rows1);
+    return true;
+}
+#endif
 
 void b60_mtp_q8_multi_soa_probe(const void*w,const void*x,float*y,int K,int N,int T,void*stream){
  if(T==1){b60_mtp_q8_soa_probe(w,x,y,K,N,stream);return;}
@@ -6449,6 +7270,39 @@ void b60_mtp_q8_multi_soa_probe(const void*w,const void*x,float*y,int K,int N,in
  else if(K==4096){if(T<=4)mtp_q8_multi_soa_launch<4,128>(weights,acts,y,N,q,T);else mtp_q8_multi_soa_launch<8,128>(weights,acts,y,N,q,T);}
  else if(K==512){if(T<=4)mtp_q8_multi_soa_launch<4,16>(weights,acts,y,N,q,T);else mtp_q8_multi_soa_launch<8,16>(weights,acts,y,N,q,T);}
  else throw std::invalid_argument("MTP multi Q8 SoA columns");
+}
+
+// ================================ STRATA_KQP_B70=1: 0-ULP Direct Raw-Weight ESIMD INT8 XMX ================================
+// Implemented in pure-ESIMD TU src/kernels/cuda/b70_xmx_esimd.dp.cpp for clean Xe2 AOT SPIR-V splitting.
+bool b70_esimd_q8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+bool b70_esimd_q6k_raw_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+bool b70_esimd_q6k_planar_mmvq(const uint8_t* ql, const uint8_t* qh, const uint8_t* sc, const void* d_half,
+                               int n_in, int n_out, const void* x_q8_1, float* y, int ncols, void* stream);
+
+bool b70_q8_xmx_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    return b70_esimd_q8_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+}
+
+bool b70_q6k_xmx_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    if (ncols <= 8 || n_out <= 0 || n_in <= 0 || (n_in % 512) != 0) return false;
+    const auto& preg = q6_planar_registry();
+    if (!preg.empty()) {
+        const auto found = preg.find(weights);
+        if (found != preg.end()) {
+            if (found->second.n_in != n_in || found->second.n_out != n_out) return false;
+            const auto s = strata::q_of(stream);
+            const std::size_t x_col = std::size_t(n_in / Q8K);
+            for (int c0 = 0; c0 < ncols; c0 += 32) {
+                const int nc = std::min(32, ncols - c0);
+                const auto* x = static_cast<const Q81Block*>(x_q8_1) + std::size_t(c0) * x_col;
+                float* yy = y + std::size_t(c0) * n_out;
+                q6_planar_wide_launch<32>(found->second, x, yy, nc, s);
+            }
+            launch_check();
+            return true;
+        }
+    }
+    return b70_esimd_q6k_raw_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
 } // namespace strata::kernels

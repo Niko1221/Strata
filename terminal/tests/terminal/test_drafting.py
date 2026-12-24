@@ -6,6 +6,7 @@ from __future__ import annotations
 import http.server
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -15,7 +16,7 @@ from unittest import mock
 
 from strata_cli.launch import settings as S
 from strata_cli.launch.runner import derive_config
-from strata_control import acquisition, drafting, drafting_fetch
+from strata_control import acquisition, drafting, drafting_fetch, glimmer_family, glimmer_fit
 from tests.terminal.launch_support import run_cli
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -445,6 +446,31 @@ class EngineArguments(unittest.TestCase):
         self.assertIn("--draft", args, "Auto on an Intel launcher still gets a drafter decision")
         self.assertEqual(args[args.index("--draft") + 1], "dflash2", "the check read the binary, not the launcher script")
 
+    def test_the_intel_binary_is_found_from_the_checkout_root(self):
+        """#9691: strata-sycl.sh lives at <checkout>/engine/sycl/serve/strata-sycl.sh and runs STRATA_SYCL_BIN from
+        <checkout>. Both the default docs build (build-sycl-aot/strata) and setup_intel.py's engine/build-sycl-aot/strata
+        must resolve to the binary so Auto selects DFlash2."""
+        from serve.server import engine_args
+        self.pack()
+        self.layer()
+        script = self.data / "engine" / "sycl" / "serve" / "strata-sycl.sh"
+        script.parent.mkdir(parents=True)
+        script.write_text("#!/bin/sh\n", encoding="utf-8")
+        payload = (b"MZ\x00\x00 strata generate: --draft dflash2 drafts without the MTP layer and needs "
+                   b"--draft-model PACK, --spec 2 or more and --mtp-draft-vocab FILE (or --mtp DIR) "
+                   b"\x00--draft-fallback\x00")
+        for rel, env in (("build-sycl-aot/strata", {}), ("engine/build-sycl-aot/strata", {"STRATA_SYCL_BIN": "engine/build-sycl-aot/strata"})):
+            with self.subTest(rel), mock.patch.dict(os.environ, {}, clear=False), \
+                 mock.patch("serve.server.drafting_vram_mib", return_value=None), \
+                 mock.patch.object(drafting, "data_dir_of", return_value=self.data):
+                os.environ.pop("STRATA_SYCL_BIN", None)
+                binary = self.data / rel
+                binary.parent.mkdir(parents=True, exist_ok=True)
+                binary.write_bytes(payload)
+                args = engine_args(self.cfg(env=env), exe=str(script))
+                self.assertIn("--draft", args)
+                self.assertEqual(args[args.index("--draft") + 1], "dflash2")
+
     def test_data_folder_of_an_argument_list(self):
         self.assertEqual(drafting.data_dir_of(["--pack", "/d/packs/x"]), Path("/d"))
         self.assertEqual(drafting.data_dir_of(["--mtp", "/d/mtp/rt"]), Path("/d"))
@@ -759,6 +785,16 @@ class WhatTheEngineSaid(unittest.TestCase):
         self.assertEqual(drafting.engine_info(["--spec", "4"]), {"drafting": "off", "drafting_note": ""})
         self.assertEqual(drafting.engine_info(["--draft", "dfly", "--draft-max", "4"])["drafting"], "dfly")
         self.assertEqual(drafting.engine_info(["--draft", "dfly", "--draft-max", "0"])["drafting"], "off")
+
+    def test_glimmer_names_its_drafter_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model, draft = Path(tmp) / "GSQ-RCO-IQ3_XXS.gguf", Path(tmp) / glimmer_family.DFLASH_FILE
+            model.touch()
+            draft.touch()
+            for wanted, drafter in ((True, "dflash2"), (False, "off")):
+                args = glimmer_fit.launch_plan(model, 16.0, 32.0, build="GSQ-RCO-IQ3_XXS", draft_path=draft, draft=wanted)
+                self.assertEqual("--draft" in args, wanted)
+                self.assertEqual(drafting.engine_info(args), {"drafting": drafter, "drafting_note": ""})
 
     def test_summary_line(self):
         self.assertEqual(drafting.summary_line(drafting.Decision("auto", "mtp")), "Drafting: MTP")

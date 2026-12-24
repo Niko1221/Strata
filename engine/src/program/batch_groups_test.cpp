@@ -13,6 +13,7 @@
 #include "strata/program/batch_groups.hpp"
 #include "strata/core/batch_rows.hpp"
 
+#include <climits>
 #include <cstdio>
 
 namespace bg = strata::program::batch_groups;
@@ -38,6 +39,13 @@ int main() {
           "pipeline request respects explicit self-commit");
     check(bg::mtp_fallback_rows(16, 2, 8, 16) == 16 && bg::mtp_fallback_rows(32, 2, 8, 16) == 16 &&
           bg::mtp_fallback_rows(4, 1, 8, 16) == 8, "fallback verifier capacity");
+    check(bg::slot_drafter_rows(4, false, 8) == 4 && bg::slot_drafter_rows(8, false, 8) == 8 && bg::slot_drafter_rows(16, false, 8) == 8 &&
+          bg::slot_drafter_rows(4, true, 8) == 8 && bg::slot_drafter_rows(16, true, 8) == 8, "slot drafter rows: never above the narrow window");
+    {
+        const bg::SoloWindows cut = bg::fit_solo_windows({16, 12, 4}, 8), same = bg::fit_solo_windows({6, 0, 4}, 8);
+        check(cut.spec == 8 && cut.lookup_max_t == 8 && cut.mtp_max_t == 4 && same.spec == 6 && same.lookup_max_t == 0 && same.mtp_max_t == 4,
+              "a request's own windows: cut to the verifier's rows, else unchanged");
+    }
     int rows[16]; int64_t pos[16] = {};
     for (int i = 0; i < 16; ++i) rows[i] = i;
     const int fallback = bg::mtp_fallback_rows(16, 2, 8, 16);
@@ -333,6 +341,32 @@ int main() {
           !bg::df2_canonical_slot_order(true, false, true, 16, 8) &&
           !bg::df2_canonical_slot_order(false, false, true, 4, 8),
           "df2 backoff: canonical ascending slot order when all active slots fit in one window");
+
+    // STRATA_BATCH_MTP_CANONICAL_PACK=1 (opt-in, default off): native batch-MTP canonical slot packing
+    check(bg::batch_start_slot(false, false, false, true, false, 4, 8, 1) == 1,
+          "batch_mtp canonical pack default-off: keeps legacy next_slot rotation");
+    check(bg::batch_start_slot(false, false, false, true, true, 4, 8, 1) == 0,
+          "batch_mtp canonical pack (=1): 4 active slots (<= 8/2) starts at slot 0");
+    check(bg::batch_start_slot(false, false, false, true, true, 2, 8, 3) == 0,
+          "batch_mtp canonical pack (=1): tail 2 active slots (<= 8/2) starts at slot 0");
+    check(bg::batch_start_slot(false, false, false, true, true, 8, 16, 5) == 0,
+          "batch_mtp canonical pack (=1): wide16 8 active slots (<= 16/2) starts at slot 0");
+    check(bg::batch_start_slot(false, false, false, true, true, 8, 8, 4) == 4,
+          "batch_mtp canonical pack (=1): 8 active slots (> 8/2) keeps round-robin next_slot");
+    check(bg::batch_start_slot(false, false, false, true, true, 1, 1, 2) == 2,
+          "batch_mtp canonical pack (=1): win_cap 1 cannot fit 2-row slot");
+    check(bg::batch_start_slot(false, false, false, true, true, INT_MAX, 8, 3) == 3,
+          "batch_mtp canonical pack (=1): INT_MAX active slots does not overflow");
+    check(bg::batch_start_slot(true, false, false, true, true, 4, 8, 2) == 2,
+          "batch_df2 narrow no-backoff with batch_mtp=true: keeps next_slot (no mtp override)");
+    check(bg::batch_start_slot(true, false, true, false, false, 8, 8, 2) == 0,
+          "batch_df2 backoff canonical pack: preserved with mtp_canonical_pack=false");
+    check(bg::batch_start_slot(true, true, false, true, false, 4, 16, 2) == 0,
+          "wide DF2 canonical pack: unchanged with mtp_canonical_pack=false");
+    check(bg::batch_start_slot(false, false, false, false, true, 4, 8, 2) == 2,
+          "plain batch: keeps next_slot");
+    check(bg::batch_start_slot(false, false, false, true, true, 0, 8, 2) == 2,
+          "batch_mtp canonical pack (=1): zero active slots leaves next_slot");
 
     std::printf("%s\n", g_fail == 0 ? "batch_groups_test: all passed" : "batch_groups_test: FAILED");
     return g_fail == 0 ? 0 : 1;

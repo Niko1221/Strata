@@ -33,7 +33,7 @@ SCHEMA = 1
 EXTENSIONS = (".gguf", ".strata", ".safetensors")
 MAX_FILES = 5000
 SHARD = re.compile(r"^(?P<base>.+)-(?P<no>\d{5})-of-(?P<count>\d{5})\.gguf$", re.I)
-KNOWN_ARCHS = {"qwen4exp", "qwen35moe", "hy_v4_flash", "inkling2", "inkling2_loop", "qwen3vl_moe", "qwen3moe", "bailing_moe_v3"}
+KNOWN_ARCHS = {"qwen4exp", "qwen35moe", "hy_v4_flash", "inkling2", "inkling2_loop", "qwen3vl_moe", "qwen3moe", "bailing_moe_v3", "muse-glimmer"}
 PLE_TENSOR = re.compile(r"per_layer_token_embd|ple_embd|ngram", re.I)
 MTP_TENSOR = re.compile(r"(^|\.)mtp\.|nextn|eh_proj", re.I)
 
@@ -84,6 +84,7 @@ def _read_gguf(path: Path) -> dict:
     arch = meta.get("general.architecture")
     return {"format": "gguf", "version": version, "arch": arch, "name": meta.get("general.name") or meta.get("general.basename"),
             "file_type": meta.get("general.file_type"), "split_no": meta.get("split.no"), "split_count": meta.get("split.count"),
+            "split_tensors_count": meta.get("split.tensors.count"),
             "projector": meta.get("clip.projector_type"), "tensors": int(tensors), "tensor_names": names}
 
 
@@ -236,13 +237,18 @@ def build_sets(setup=None) -> list[dict]:
                 {"role": "shard1", "pins": [gp("shard1")], "optional": False},
                 {"role": "shard2", "pins": ple_pins, "optional": False},
                 # the picture reader: the pinned Unsloth file, or the kquants' own copy (the same tensors under another header: qwen4_family.KQ_MMPROJ_ALT), never downloaded
-                {"role": "mmproj", "pins": [gp("mmproj", True), _pin(*q4.KQ_MMPROJ_ALT, fam, build, "mmproj", True, f"Hugging Face {q4.KQ_REPO}")], "optional": True},
+                # GGUF_MMPROJ_F16_ALT skips name fallback because the shared F16 name alone belongs to other families too
+                {"role": "mmproj", "pins": [
+                    gp("mmproj", True),
+                    _pin(*q4.KQ_MMPROJ_ALT, fam, build, "mmproj", True, f"Hugging Face {q4.KQ_REPO}"),
+                    {**_pin(*q4.GGUF_MMPROJ_F16_ALT, fam, build, "mmproj", True, f"Hugging Face {q4.GGUF_REPO}"), "no_name_fallback": True},
+                ], "optional": True},
                 {"role": "mtp", "pins": [gp("mtp", True)], "optional": True, "built": True}],
                 "prepared": [{"what": "model view for the engine", "name": q4.gguf_trunk_view(build), "bytes": int(quant.get("trunk_view") or 0)},
                              {"what": "expert table", "name": q4.GGUF_PROFILE_FILE, "bytes": 81_944}]})
     except Exception:                                     # noqa: BLE001
         pass
-    for modname, fam_attr in (("hy4_gguf", "FAMILY"), ("ling32_family", "FAMILY"), ("inkling_family", "FAMILY")):
+    for modname, fam_attr in (("hy4_gguf", "FAMILY"), ("ling32_family", "FAMILY"), ("inkling_family", "FAMILY"), ("nemochonk_family", "FAMILY"), ("glimmer_family", "FAMILY")):
         try:
             mod = __import__(f"strata_control.{modname}", fromlist=["x"])
             fam = getattr(mod, fam_attr, None) or modname
@@ -254,6 +260,12 @@ def build_sets(setup=None) -> list[dict]:
             elif modname == "ling32_family":
                 builds = [mod.BUILD]
                 names_of = lambda b: mod.files_of(b)
+            elif modname == "nemochonk_family":
+                builds = list(mod.BUILDS)
+                names_of = lambda b: mod.files_of(b, True, True)
+            elif modname == "glimmer_family":
+                builds = list(mod.ALL_BUILDS)
+                names_of = lambda b: mod.files_of(b, True, True)
             else:
                 builds = [b for b in mod.BUILD_ABOUT if mod.is_offered(b)] or list(mod.BUILD_ABOUT)
                 names_of = lambda b: mod.files_of(b, True)
@@ -262,11 +274,19 @@ def build_sets(setup=None) -> list[dict]:
                 for n in names_of(b):
                     size = mod.size_of(n)
                     low = n.lower()
-                    role = "vision" if ("vision" in low or "mmproj" in low) else "mtp" if re.search(r"[-_.]mtp[-_.]", low) else "model"
+                    role = "vision" if ("vision" in low or "mmproj" in low) else "mtp" if (re.search(r"[-_.]d?mtp5?[-_.]", low) or low.startswith("dflash-")) else "model"
+                    sha = (mod.pin_of(n)[1] if mod.pin_of(n) else None) if hasattr(mod, "pin_of") else mod.sha256_of(n)
+                    src_label = (f"Hugging Face {mod.build_repo(b)[0]}" if role == "model" else f"Hugging Face {mod.gsq_repo()}") if modname == "glimmer_family" else (
+                        f"Hugging Face {mod.CHIPS_REPO}" if (modname == "nemochonk_family" and role == "model" and mod.is_chips_build(b)) else "Strata files"
+                    )
                     slots.append({"role": role, "optional": role != "model",
-                                  "pins": [_pin(n, size, mod.sha256_of(n), fam, b, role, role != "model", "Strata files")]})
+                                  "pins": [_pin(n, size, sha, fam, b, role, role != "model", src_label)]})
                 if slots:
-                    sets.append({"family": fam, "model": b, "title": f"{fam} {b}", "slots": slots, "prepared": []})
+                    prepared = []
+                    if modname == "nemochonk_family":         # the tokenizer folder (tekken.json for the engine, tokenizer.json + chat_template.jinja for serve): beside the pack, else setup fetches it (pinned)
+                        prepared = [{"what": "tokenizer files (fetched when tokenizer/ is not beside the model)", "name": mod.TOKENIZER_DIR + "/",
+                                     "bytes": sum(int((mod.TOKENIZER_FILES.get(n) or (0,))[0] or 0) for n in mod.TOKENIZER_NEEDED)}]
+                    sets.append({"family": fam, "model": b, "title": f"{fam} {b}", "slots": slots, "prepared": prepared})
         except Exception:                                 # noqa: BLE001
             continue
     setup = setup if setup is not None else _load_setup()
@@ -310,7 +330,8 @@ class Registry:
         for p in self.pins + self.generic:
             if p["size"]:
                 self.by_size.setdefault(p["size"], []).append(p)
-            self.by_name.setdefault(p["name"].lower(), []).append(p)
+            if not p.get("no_name_fallback"):
+                self.by_name.setdefault(p["name"].lower(), []).append(p)
 
     def match(self, name: str, size: int, role_hint: str) -> tuple[dict | None, str]:
         """(the pin a file is, how it was found). By exact size first (a file that was renamed is still its pin), the name breaks ties; a file with
@@ -447,6 +468,7 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
             result["ok"] = False
             result["problems"].append(f"No model files (.gguf or .strata) in {folder}.")
         return result
+    setup = setup if setup is not None else _load_setup()
     reg = registry or Registry(setup)
     cache = _cache_read()
     dirty = False
@@ -543,7 +565,7 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
                        "can_start": not any(not m["optional"] for m in missing), "files": have, "missing": missing, "optional_missing": optional_missing,
                        "download_gb": _gb(sum(m["bytes"] or 0 for m in missing)), "prepared": prepared})
     # (before the "other" list below: a PLE file that is shard N of a split set is part of that set, not a stray companion)
-    generic = _generic_sets(rows, reg, write_to, used) if not builds else []
+    generic = _generic_sets(rows, reg, write_to, used, setup) if not builds else []
     builds += generic
     for r in rows:
         if r["path"] in used:
@@ -570,7 +592,25 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
     return result
 
 
-def _generic_sets(rows: list[dict], reg: Registry, write_to: Path, used: set) -> list[dict]:
+def _generic_catalog_choice(setup, members: list[dict], count: int) -> tuple[str, str] | None:
+    """Resolve repository pins to the catalog choice accepted by the installer."""
+    first = members[0]
+    choose = getattr(setup, "gguf_choice", None)
+    choice = choose(first["pinned_name"]) if choose and first.get("pinned_name") else None
+    if not choice:
+        return None
+    family, model = choice
+    cfg = setup.FAMILIES[family]
+    repo = _repo_of(setup.model_hf(cfg, model))
+    if count != setup.model_shards(cfg, model):
+        return None
+    if all(r["family"] == repo and r["pinned_name"] == setup.model_file(cfg, model, int(SHARD.match(r["name"])["no"]))
+           for r in members):
+        return choice
+    return None
+
+
+def _generic_sets(rows: list[dict], reg: Registry, write_to: Path, used: set, setup) -> list[dict]:
     """Split GGUF sets Strata pins file by file (Flash-Next and the like): the set is the shards that share a base name; a shard that is not here is
     listed with its pinned size when setup pins it."""
     groups: dict[str, list[dict]] = {}
@@ -595,20 +635,23 @@ def _generic_sets(rows: list[dict], reg: Registry, write_to: Path, used: set) ->
         count = int(count)
         members.sort(key=lambda r: int(SHARD.match(r["name"]).group("no")))
         have_no = {int(SHARD.match(r["name"]).group("no")) for r in members}
+        first = members[0]
+        family, model = first.get("family") or "", first.get("build") or base
+        if "/" in family:
+            family, model = _generic_catalog_choice(setup, members, count) or ("", model)
+        mismatch = any(r["verified"] == "mismatch" for r in members)
         pins = {p["name"].lower(): p for p in reg.generic}
         missing = []
         for i in range(1, count + 1):
             if i in have_no:
                 continue
             name = f"{base}-{i:05d}-of-{count:05d}.gguf"
-            pin = pins.get(name.lower())
+            pin = None if mismatch else pins.get(name.lower())
             missing.append({"name": name, "bytes": pin["size"] if pin else None, "role": "model", "optional": False,
                             "source": pin["source"] if pin else "", "to": str(write_to / name), "key": f"generic|{name}"})
-        first = members[0]
-        # A set with a per-layer shard of the person's own is not a catalog build: Start would post an install with an empty family. It is a custom set
-        # (the app offers "Use as my own build", which opens Control's import plan, where these shards are accepted).
-        own_set = any(r["role"] == "ple" for r in members) or not first.get("family")          # (no family: Start would post an install with an empty family, "Family must be one of ... (got '')", #8363)
-        build = {"family": first.get("family") or "", "model": first.get("build") or base, "title": base, "state": "complete" if not missing else "partial",
+        # A non-catalog set uses Control's own-files import plan instead of Start (#8363).
+        own_set = mismatch or not family or any(r["role"] == "ple" for r in members)
+        build = {"family": family, "model": model, "title": base, "state": "complete" if not missing else "partial",
                  "can_start": not missing and not own_set,
                  "files": [{"role": "ple" if r["role"] == "ple" else "model", "name": r["name"], "path": r["path"], "bytes": r["bytes"], "verified": r["verified"]} for r in members],
                  "missing": missing, "optional_missing": [], "download_gb": _gb(sum(m["bytes"] or 0 for m in missing)), "prepared": []}

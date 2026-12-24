@@ -58,7 +58,9 @@ int main(int argc, char** argv) {
     if (!gemm.init(st, 0, err)) { std::printf("FAIL: %s\n", err.c_str()); return 1; }
     // the shapes the route takes and its first T for each (gemm.cu, dense_f32_min_t)
     const Shape shapes[] = {{"gdn qkv", 10240, 2560, 256}, {"qsa query", 12288, 2560, 256}, {"gdn gate", 6144, 2560, 512},
-                            {"gdn out", 2560, 6144, 4096}, {"qsa out", 2560, 4096, 4096}};
+                            {"gdn out", 2560, 6144, 4096}, {"qsa out", 2560, 4096, 4096},
+                            // Qwen4-35B-A3B (q4_lite, n_embd 2048): the shapes dense_f32_min_t now lists
+                            {"qwen4 qkv", 8192, 2048, 2048}, {"qwen4 gate", 4096, 2048, 4096}};
     const int64_t TMAX = 8192;
     unsigned* cnt = nullptr;
     if (!ok(cudaMalloc((void**) &cnt, 4), "counter")) return 1;

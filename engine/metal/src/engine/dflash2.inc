@@ -104,20 +104,23 @@ struct Window::Df2 {
     int64_t rebuilt_rows = 0, rebuilds = 0;
     bool fuse_h = true;                         // the producers write the half operand themselves (STRATA_DF2_FUSE_H=0: df2_f16 dispatches)
     int64_t floor = 0;                          // first ring position that belongs to the current request (a restarted lineage)
+    int64_t ring_hi = 0;                        // highest committed position currently written in the KV ring
     int ndraft = DF2_DRAFTS;                    // DF-04: candidates the head, top-k and selector work on (the verify prefix)
     mtl::Buffer pack, wq;                       // pack: the f32 / bf16 tensors; wq: the Q8_0 matrices repacked (int8 [rows][K], then half [rows][K / 32])
     std::map<std::string, gguf::Tensor> ten;    // offset = into wq for a matrix, into pack otherwise
     std::map<std::string, uint64_t> scoff;      // a matrix's scales in wq
     uint64_t total = 0;
     int L = 5, NH = 32, NKV = 8, I = 7680, window = 2048, group = 16, rank = 256, mask_token = 0;
+    bool causal = false;
     float theta = 10000.0f, eps = 1e-6f;
     std::vector<int> taps;
     // the head over the draft vocabulary
     int64_t nd = 0;
     const mtl::Buffer* head_buf = nullptr;   // STRATA_DF2_HEAD=native: the target's own rows (Q6_K ...) through the engine's GEMV
     gguf::Tensor head_t;
-    mtl::Buffer own_head, vmap, hq, hsc;     // hq / hsc: the draft head requantized to Q8_0 (int8 [nd][2560], half [nd][80])
+    mtl::Buffer own_head, vmap, hq, hsc;     // hq / hsc: the draft head requantized to Q4_0 (default) or Q8_0 in fragment order
     bool head_q8 = true;
+    bool head_q4 = false;
     bool use_map = false;
     // state and activations
     mtl::Buffer kring[8], vring[8];
@@ -127,6 +130,8 @@ struct Window::Df2 {
     std::vector<float> mask_emb;
     std::vector<mtl::Dispatch> list[DF2_ROWS + 1];
     bool built[DF2_ROWS + 1] = {};
+    std::vector<mtl::Dispatch> list_blk[5];     // block-only cached graphs indexed by start_row (0..4) for 2-block / overlap chaining
+    bool built_blk[5] = {};
     bool loaded = false, bound = false;
     uint64_t bytes = 0;
     double gpu_ms = 0;
@@ -194,6 +199,12 @@ bool Window::df2_open(const std::string& path, std::string& err) {
     auto geti = [&](const char* k, int def) { auto it = cfg.find(k); return it == cfg.end() ? def : std::atoi(it->second.c_str()); };
     d->L = geti("layers", 5); d->NH = geti("heads", 32); d->NKV = geti("kv_heads", 8); d->I = geti("inter", 7680);
     d->window = geti("window", 2048); d->group = geti("conv_group", 16); d->rank = geti("rank", 256); d->mask_token = geti("mask_token", 0);
+    {
+        const char* mode = std::getenv("STRATA_DF2_ATTN_MODE");
+        if (mode && *mode) d->causal = strata::core::dflash2_causal_attention(mode, strata::core::kGeometryName);
+        else if (cfg.count("causal")) d->causal = geti("causal", 0) != 0;
+        else d->causal = strata::core::dflash2_causal_attention("", strata::core::kGeometryName);
+    }
     if (cfg.count("rope_theta")) d->theta = (float) std::atof(cfg["rope_theta"].c_str());
     if (cfg.count("eps")) d->eps = (float) std::atof(cfg["eps"].c_str());
     if (geti("hidden", 0) != N || d->NH < 4 || (d->NH % 4) != 0 || d->NKV < 1 || ((d->NH / 4) % d->NKV) != 0 ||
@@ -336,15 +347,81 @@ bool Window::df2_bind(const std::string& vocab_file, std::string& err) {
     const gguf::Tensor& out_t = T("output.weight");
     {
         const char* hm = std::getenv("STRATA_DF2_HEAD");
-        d.head_q8 = !(hm && std::string(hm) == "native");
+        const std::string hms = hm ? std::string(hm) : std::string();
+        d.head_q8 = (hms != "native");
+        d.head_q4 = d.head_q8 && (hms == "q4");
         // STRATA_DF2_HEAD=native: the target's own head, whole (the community drafter's): no draft vocabulary, no gathered copy, the engine's GEMV on the target's rows
         if (!d.head_q8) vocab.clear();
+        if (const char* sl = std::getenv("STRATA_DF2_SHORTLIST"); sl && sl[0] && !vocab.empty()) {
+            const size_t cap = (size_t) std::max(4096, std::atoi(sl));
+            if (vocab.size() > cap) vocab.resize(cap);
+        }
     }
     d.nd = vocab.empty() ? n_vocab_ : (int64_t) vocab.size();
     d.use_map = !vocab.empty();
     d.vmap = A(vocab.empty() ? 16 : 4 * vocab.size());
     if (!vocab.empty()) std::memcpy(d.vmap.ptr, vocab.data(), 4 * vocab.size());
-    if (d.head_q8) {
+    if (d.head_q4) {
+        // Fast Q4_0 fragment-order draft head (df2_mma4_2_4): half the bandwidth and memory of Q8_0 (~0.21 ms vs 0.42 ms)
+        const size_t rb = ref::row_bytes(out_t.type, N);
+        const uint64_t nrow = (uint64_t) d.nd, nb = N / 32;
+        const uint64_t nrt = (nrow + 7) / 8;
+        d.hq = A(nrt * nb * 32 * 4 + 4096);       // fragment order: [row tile][block][lane] uint32 (8 nibbles)
+        d.hsc = A(nrt * nb * 8 * 2 + 4096);       // half scales [row tile][block][8 rows]
+        std::vector<std::thread> th;
+        const unsigned nth = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+        uint32_t* qw = d.hq.as<uint32_t>();
+        uint16_t* sc = d.hsc.as<uint16_t>();
+        for (unsigned k = 0; k < nth; ++k)
+            th.emplace_back([&, k] {
+                std::vector<float> tile_w(8u * (size_t) N, 0.0f);
+                uint8_t q4_codes[8][32];
+                for (uint64_t rt = k; rt < nrt; rt += nth) {
+                    const uint64_t r0 = rt * 8u;
+                    for (uint64_t fmr = 0; fmr < 8u; ++fmr) {
+                        const uint64_t i = r0 + fmr;
+                        if (i < nrow) {
+                            const uint64_t tok = vocab.empty() ? i : (uint64_t) vocab[i];
+                            ref::dequant(out_t.type, (const uint8_t*) W_.ptr + out_t.offset + tok * rb, tile_w.data() + fmr * (size_t) N, N);
+                        }
+                    }
+                    for (uint64_t b = 0; b < nb; ++b) {
+                        for (uint64_t fmr = 0; fmr < 8u; ++fmr) {
+                            const uint64_t i = r0 + fmr;
+                            if (i >= nrow) {
+                                sc[(rt * nb + b) * 8u + fmr] = 0u;
+                                std::memset(q4_codes[fmr], 8, 32);
+                                continue;
+                            }
+                            const float* wb = tile_w.data() + fmr * (size_t) N + b * 32u;
+                            float mn = 0.0f, mx = 0.0f;
+                            for (int j = 0; j < 32; ++j) {
+                                if (wb[j] < mn) mn = wb[j];
+                                if (wb[j] > mx) mx = wb[j];
+                            }
+                            const float d32 = std::max(-mn / 8.0f, mx / 7.0f);
+                            const uint16_t dh = ref::f32_to_f16(d32);
+                            const float dq = ref::f16_to_f32(dh);
+                            sc[(rt * nb + b) * 8u + fmr] = dh;
+                            const float inv = dq > 0.0f ? (1.0f / dq) : 0.0f;
+                            for (int j = 0; j < 32; ++j) {
+                                const int q = dq > 0.0f ? std::max(-8, std::min(7, (int) std::lrintf(wb[j] * inv))) : 0;
+                                q4_codes[fmr][j] = (uint8_t) (q + 8);
+                            }
+                        }
+                        uint32_t* dst = qw + (rt * nb + b) * 32u;
+                        for (int lane = 0; lane < 32; ++lane) {
+                            const int qid = lane >> 2, fm = (qid & 4) + ((lane >> 1) & 3), fn = (qid & 2) * 2 + (lane & 1) * 2;
+                            uint32_t w = 0u;
+                            for (int s2 = 0; s2 < 4; ++s2)
+                                for (int e = 0; e < 2; ++e) w |= (uint32_t) q4_codes[fm][8 * s2 + fn + e] << (4 * (2 * s2 + e));
+                            dst[lane] = w;
+                        }
+                    }
+                }
+            });
+        for (auto& x : th) x.join();
+    } else if (d.head_q8) {
         // the head rows of the draft vocabulary requantized to Q8_0 (the target's Q6_K / ... rows dequantized first) in df2_mm's layout: 3x fewer
         // cycles per round than the engine's GEMV on the Q6_K rows (STRATA_DF2_HEAD=native keeps those).  The logits differ by the Q8_0 rounding.
         const size_t rb = ref::row_bytes(out_t.type, N);
@@ -568,8 +645,8 @@ void Window::df2_kv_list(std::vector<mtl::Dispatch>& ds, int n, const mtl::Buffe
     }
 }
 
-// the block: 8 rows (the anchor + 7 masks), h already holds their embeddings
-void Window::df2_block_list(std::vector<mtl::Dispatch>& ds) {
+// the block: 8 rows (the anchor + 7 masks, or n_prefix tokens + masks), h already holds their embeddings
+void Window::df2_block_list(std::vector<mtl::Dispatch>& ds, int start_row) {
     Df2& d = *df2_;
     const int B = DF2_ROWS;
     const uint32_t q_dim = (uint32_t) (d.NH * 128);
@@ -614,7 +691,7 @@ void Window::df2_block_list(std::vector<mtl::Dispatch>& ds) {
             push(ds, kd);
         }
         {
-            struct AttnArgs { uint32_t ring, window, n_heads, n_kv_heads; } aa{(uint32_t) DF2_RING, (uint32_t) d.window, (uint32_t) d.NH, (uint32_t) d.NKV};
+            struct AttnArgs { uint32_t ring, window, n_heads, n_kv_heads, causal; } aa{(uint32_t) DF2_RING, (uint32_t) d.window, (uint32_t) d.NH, (uint32_t) d.NKV, d.causal ? 1u : 0u};
             mtl::Dispatch ap, am;
             ap.p = P(ldf2_, "df2_attn_part", {}, "df2_attn_part");
             ap.args = {mtl::Arg::B(d.qn), mtl::Arg::B(d.kring[l]), mtl::Arg::B(d.vring[l]), mtl::Arg::B(d.kblk), mtl::Arg::B(d.v),
@@ -663,7 +740,8 @@ void Window::df2_block_list(std::vector<mtl::Dispatch>& ds) {
             }
             struct MmaQArgs { uint32_t K, rows, y_stride, x_stride; } ha{(uint32_t) N, (uint32_t) d.nd, (uint32_t) d.nd, (uint32_t) N};
             mtl::Dispatch h8;
-            h8.p = P(ldf2_, "df2_mma8_2_4", {}, "df2_mma8_2_4");
+            const char* hfn = d.head_q4 ? "df2_mma4_2_4" : "df2_mma8_2_4";
+            h8.p = P(ldf2_, hfn, {}, hfn);
             h8.args = {mtl::Arg::B(d.hq), mtl::Arg::B(d.hsc), mtl::Arg::B(d.xh, d.fuse_h ? (size_t) N * 2 : 0), mtl::Arg::B(d.logits), mtl::Arg::V(ha)};
             h8.grid[0] = (((uint32_t) d.nd + 7) / 8 + 7) / 8;
             h8.tg[0] = 4 * 32;
@@ -695,7 +773,7 @@ void Window::df2_block_list(std::vector<mtl::Dispatch>& ds) {
     // the selector's hidden projection over the same 7 rows (it reads rows 1..7 of fn)
     df2_mmn(ds, "candidate_selector.hidden_projection.weight", d.fn, (size_t) N * 4, N, d.hsel, 256, ND, d.head_q8);   // (the head just rounded rows 1..ND to half)
     {
-        struct SelArgs { uint32_t rank, rows; } sa{(uint32_t) d.rank, (uint32_t) ND};
+        struct SelArgs { uint32_t rank, rows, start_row; } sa{(uint32_t) d.rank, (uint32_t) ND, (uint32_t) start_row};
         mtl::Dispatch sd;
         {   // the selector's tables: BF16 rows (the incoai pack) or Q4_0 rows (the community GGUF: 8 blocks of 18 bytes a row)
             const gguf::Tensor& cbt = d.ten.at("candidate_selector.predecessor_codebook");
@@ -734,6 +812,7 @@ bool Window::df2_context(const mtl::Buffer& taps, size_t taps_off, int64_t n, in
         static const bool st2 = std::getenv("STRATA_DF2_STATS") != nullptr;
         if (st2 && nb > 16) std::fprintf(stderr, "strata metal: DFlash2 context graph of %d rows: %zu dispatches, built in %.1f ms, run %.1f ms\n", nb, ds.size(), tg0 - tc0, now_ms() - tg0);
     }
+    d.ring_hi = std::max<int64_t>(d.ring_hi, pos0 + n);
     if (!d.dump_path.empty()) df2_dump_rows(taps, taps_off, n, pos0);
     return true;
 }
@@ -772,9 +851,14 @@ void Window::df2_dump_write(int64_t s, int32_t anchor) {
 bool Window::df2_draft(int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err) {
     Df2& d = *df2_;
     if (!d.bound) { err = "dflash2: not bound"; return false; }
-    if (n_new < 1 || n_new > DF2_ROWS) { err = "dflash2: draft rows out of range"; return false; }
+    if (n_new < 1 || n_new > MAXT) { err = "dflash2: draft rows out of range"; return false; }
+    if (n_new > DF2_ROWS) {
+        if (!df2_context(tap_dec_, 0, n_new, pos0, err)) return false;
+        return df2_draft_block_only(pos0 + n_new, anchor, drafts, probs, err);
+    }
     const double t0 = now_ms();
     const int64_t s = pos0 + n_new;
+    d.ring_hi = std::max<int64_t>(d.ring_hi, s);
     int32_t* dp = d.dpos.as<int32_t>();
     int32_t* bp = d.bpos.as<int32_t>();
     for (int i = 0; i < 8; ++i) { dp[i] = (int32_t) (pos0 + std::min(i, n_new - 1)); bp[i] = (int32_t) (s + i); }
@@ -801,7 +885,7 @@ bool Window::df2_draft(int n_new, int64_t pos0, int32_t anchor, int32_t* drafts,
         const double tb = now_ms();
         nb_ = false;
         df2_ctx_list(d.list[n_new], tap_dec_, 0, n_new, d.dpos, 0, d.rtd, 0);
-        df2_block_list(d.list[n_new]);
+        df2_block_list(d.list[n_new], 0);
         d.built[n_new] = true;
         d.last_build_ms = now_ms() - tb;   // the list and its pipelines (compiled on first use) - once per window size, not a per-round cost
         d.build_ms += d.last_build_ms;
@@ -827,6 +911,63 @@ bool Window::df2_draft(int n_new, int64_t pos0, int32_t anchor, int32_t* drafts,
     ++d.rounds;
     (void) t0;
     return true;
+}
+
+bool Window::df2_draft_block_overlap(int64_t s_start, const int32_t* prefix_toks, int n_prefix,
+                                     int32_t* drafts, float* probs, int& n_out, std::string& err) {
+    Df2& d = *df2_;
+    if (!d.bound) { err = "dflash2: not bound"; return false; }
+    if (n_prefix < 1 || n_prefix > 5) { err = "dflash2: overlap prefix out of range"; return false; }
+    const int sr = n_prefix - 1;
+    const int max_out = std::max(0, d.ndraft - sr);
+    n_out = max_out;
+    if (max_out <= 0) return true;
+
+    const double t0 = now_ms();
+    int32_t* bp = d.bpos.as<int32_t>();
+    for (int i = 0; i < 8; ++i) bp[i] = (int32_t) (s_start + i);
+    int32_t* an = d.anchor.as<int32_t>();
+    an[0] = prefix_toks[n_prefix - 1];
+    an[1] = (int32_t) std::min<int64_t>(s_start, d.ring_hi);   // attend ONLY committed KV ring rows (0 KV mutation, 0 rollback)
+    an[2] = (int32_t) d.floor;
+    df2_rope_rows(bp, 8, d.theta, d.rtb.as<float>());
+    float* h = d.h.as<float>();
+    {
+        const gguf::Tensor& te = T("token_embd.weight");
+        const size_t rb = ref::row_bytes(te.type, N);
+        for (int i = 0; i < n_prefix; ++i)
+            ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) prefix_toks[i] * rb, h + (size_t) i * N, N);
+        for (int i = n_prefix; i < DF2_ROWS; ++i)
+            std::memcpy(h + (size_t) i * N, d.mask_emb.data(), (size_t) N * 4);
+    }
+    d.last_build_ms = 0;
+    if (!d.built_blk[sr]) {
+        const double tb = now_ms();
+        nb_ = false;
+        df2_block_list(d.list_blk[sr], sr);
+        d.built_blk[sr] = true;
+        d.last_build_ms = now_ms() - tb;
+        d.build_ms += d.last_build_ms;
+    }
+    int32_t* ot = d.outbuf.as<int32_t>();
+    for (int i = 0; i < DF2_DRAFTS; ++i) ot[i] = -1;
+    const double g = cx_->run_graph(d.list_blk[sr]);
+    d.gpu_ms += 1000.0 * g;
+    for (int i = 0; i < max_out; ++i) {
+        drafts[i] = ot[i];
+        if (probs) probs[i] = d.outbuf.as<float>()[16 + i];
+    }
+    for (int i = max_out; i < DF2_DRAFTS; ++i) {
+        drafts[i] = 0;
+        if (probs) probs[i] = 0.0f;
+    }
+    (void) t0;
+    return true;
+}
+
+bool Window::df2_draft_block_only(int64_t s, int32_t anchor, int32_t* drafts, float* probs, std::string& err) {
+    int n_out = 0;
+    return df2_draft_block_overlap(s, &anchor, 1, drafts, probs, n_out, err);
 }
 
 
@@ -899,8 +1040,9 @@ void Window::df2_set_cap(int n) {
     if (df2_ == nullptr || n == df2_->ndraft) return;
     df2_->ndraft = n;
     for (int i = 0; i <= DF2_ROWS; ++i) { df2_->built[i] = false; df2_->list[i].clear(); }
+    for (int i = 0; i < 5; ++i) { df2_->built_blk[i] = false; df2_->list_blk[i].clear(); }
 }
-void Window::df2_set_floor(int64_t pos) { if (df2_) df2_->floor = pos; }
+void Window::df2_set_floor(int64_t pos) { if (df2_) { df2_->floor = pos; if (df2_->ring_hi < pos) df2_->ring_hi = pos; } }
 int64_t Window::df2_floor() const { return df2_ ? df2_->floor : 0; }
 
 // A restored or edited conversation: the drafter's current lineage (token history cur_hist, rows up to cur_hi) is stashed with its row log, and a
@@ -1010,6 +1152,7 @@ int64_t Window::df2_restore_lineage(const std::vector<int32_t>& cur_hist, int64_
         std::fprintf(stderr, "strata metal: DFlash2 rebuild check: %lld of %lld ring rows (K/V x layers x positions) differ from the original update%s", (long long) bad, (long long) tot, "\n");
     }
     d.floor = from;
+    d.ring_hi = r_end;
     d.rebuilt_rows += r_end - from;
     ++d.rebuilds;
     static const bool st = std::getenv("STRATA_DF2_STATS") != nullptr;
@@ -1137,6 +1280,27 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
     return true;
 }
 
+bool Dflash2Drafter::draft_block_only(int64_t s, int32_t anchor, int32_t* drafts, float* probs, std::string& err) {
+    strata::metal_engine::Window* w = strata::metal_engine::g_window;
+    if (w == nullptr || !bound_) { err = "dflash2: not bound"; return false; }
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!w->df2_draft_block_only(s, anchor, drafts, probs, err)) return false;
+    ms_draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() - w->df2_last_build_ms();
+    ms_gpu = w->df2_gpu_ms();
+    return true;
+}
+
+bool Dflash2Drafter::draft_block_overlap(int64_t s_start, const int32_t* prefix_toks, int n_prefix,
+                                         int32_t* drafts, float* probs, int& n_out, std::string& err) {
+    strata::metal_engine::Window* w = strata::metal_engine::g_window;
+    if (w == nullptr || !bound_) { err = "dflash2: not bound"; return false; }
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!w->df2_draft_block_overlap(s_start, prefix_toks, n_prefix, drafts, probs, n_out, err)) return false;
+    ms_draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() - w->df2_last_build_ms();
+    ms_gpu = w->df2_gpu_ms();
+    return true;
+}
+
 bool Dflash2Drafter::prepare(const float*, std::string& err) {
     strata::metal_engine::Window* w = strata::metal_engine::g_window;
     if (w == nullptr || !bound_) { err = "dflash2: not bound"; return false; }
@@ -1196,7 +1360,7 @@ uint64_t Dflash2Drafter::ring_stash_bytes() const { return 0; }
 // feature (a layer split); Metal has one card and no batch slot drafts (generate.cpp does not ask for them on Metal).  The calls answer plainly.
 bool Dflash2Drafter::clone_alloc(const Dflash2Drafter&, std::string& err) { err = "dflash2: batch slot drafters are not on Metal"; return false; }
 bool Dflash2Drafter::clone_bind(const Dflash2Drafter&, std::string& err) { err = "dflash2: batch slot drafters are not on Metal"; return false; }
-float* Dflash2Drafter::defer_rows(int64_t, int, std::string& err) { err = "dflash2: deferred rows are not on Metal"; return nullptr; }
+float* Dflash2Drafter::defer_rows(int64_t, int, std::string& err, bool) { err = "dflash2: deferred rows are not on Metal"; return nullptr; }
 bool Dflash2Drafter::catch_up(int64_t, std::string&) { return true; }
 bool Dflash2Drafter::draft_launch(const float*, int, int64_t, int32_t, std::string& err) { err = "dflash2: the split draft is not on Metal"; return false; }
 bool Dflash2Drafter::draft_finish(int32_t*, float*, std::string& err) { err = "dflash2: the split draft is not on Metal"; return false; }
@@ -1211,7 +1375,9 @@ bool Dflash2Drafter::debug_rows(std::vector<float>& rows, std::string& err) {
 }
 
 void Dflash2Drafter::set_tree_mode(bool, bool) {}
+void Dflash2Drafter::shortlist_observe_tokens(const int32_t*, int64_t) {}
 void Dflash2Drafter::last_tree(strata::spec::TreePlan& plan) const { plan = {}; }
+const int32_t* Dflash2Drafter::stage_qsa_row(const int32_t* sel_row_dev, int) { return sel_row_dev; }
 
 }  // namespace strata::core
 

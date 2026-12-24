@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
@@ -469,6 +470,15 @@ has_capability_or_fail(const sycl::device &dev,
 }
 
 /// dpct device extension
+/// Runtime override for SYCL queue profiling (-1 = default DPCT_PROFILING_ENABLED, 0 = off, 1 = on).
+inline std::atomic<int> &queue_profiling_override() {
+  static std::atomic<int> v{-1};
+  return v;
+}
+inline void set_queue_profiling(bool on) {
+  queue_profiling_override().store(on ? 1 : 0, std::memory_order_relaxed);
+}
+
 class device_ext : public sycl::device {
   typedef std::mutex mutex_type;
 
@@ -687,9 +697,22 @@ private:
     if (enable_exception_handler) {
       eh = exception_handler;
     }
-    // STRATA_KPROF=1 (include/strata/kprof.hpp): every queue profiles, whatever this translation unit defined
-    static const bool kprof_on = [] { const char* v = std::getenv("STRATA_KPROF"); return v != nullptr && v[0] != '0'; }();
-    if (kprof_on) {
+    // Respect explicit STRATA_QUEUE_PROFILING, known GPU-event profiling env vars, and runtime
+    // dpct::set_queue_profiling() (used by strata main() to avoid a ~7.3x per-launch tax on oneAPI
+    // 2026.2 + L0 V2 while keeping standalone benches/tests and --stage-timing/--gpu-stages intact).
+    const bool prof_on = [] {
+      if (const char* qp = std::getenv("STRATA_QUEUE_PROFILING"); qp != nullptr && qp[0] != '\0')
+        return qp[0] != '0';
+      if (const char* kp = std::getenv("STRATA_KPROF"); kp != nullptr && kp[0] != '\0' && kp[0] != '0')
+        return true;
+      if (std::getenv("STRATA_PREFILL_TIMING") != nullptr) return true;
+      if (const char* q6t = std::getenv("STRATA_Q6P_SELFTEST"); q6t != nullptr && (q6t[0] == '1' || q6t[0] == '2'))
+        return true;
+      const int ov = queue_profiling_override().load(std::memory_order_relaxed);
+      if (ov >= 0) return ov != 0;
+      return true;  // preserve DPCT default for standalone benches/tests
+    }();
+    if (prof_on) {
       _queues.push_back(std::make_shared<sycl::queue>(
           _ctx, *this, eh,
           sycl::property_list(sycl::property::queue::enable_profiling(), properties...)));
@@ -697,11 +720,7 @@ private:
     }
     _queues.push_back(std::make_shared<sycl::queue>(
         _ctx, *this, eh,
-        sycl::property_list(
-#ifdef DPCT_PROFILING_ENABLED
-            sycl::property::queue::enable_profiling(),
-#endif
-            properties...)));
+        sycl::property_list(properties...)));
 
     return _queues.back().get();
   }

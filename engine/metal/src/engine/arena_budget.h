@@ -45,6 +45,8 @@ struct ArenaMem {
     double arena_gb = -1;     // STRATA_METAL_ARENA_GB (< 0: unset)
     double leave_share = -1;  // STRATA_METAL_LEAVE_SHARE: the share of the RAM a big Mac leaves to macOS (< 0: kLeaveShare)
     bool from_avail = false;  // STRATA_METAL_ARENA_FROM_AVAIL=1: a Mac under kBigMac plans from the free memory too (the old rule)
+    bool elastic = false;     // the arena follows memory (STRATA_METAL_ARENA_ELASTIC): only its live part is held
+    double gpu_reserve = 0;   // bytes kept out of working_set for WindowServer / other apps (--vram-reserve-mib, #11259)
 };
 
 constexpr double kGB = 1e9;
@@ -82,19 +84,24 @@ inline double arena_keep(const ArenaMem& m) {
     return m.keep_gb >= 0 ? m.keep_gb * kGB : std::max(7.0 * kGB, 0.15 * m.phys);
 }
 
+/// Effective Metal working-set ceiling for this process after leaving `gpu_reserve` for WindowServer and other GPU apps (#11259).
+inline double working_set_cap(const ArenaMem& m) {
+    return std::max(0.0, m.working_set - std::max(0.0, m.gpu_reserve));
+}
+
 /// The most the engine may hold as anonymous memory, all counted (arena + Metal buffers + host memory).
 inline double footprint_cap(const ArenaMem& m) {
     const double share = m.leave_share >= 0 ? m.leave_share : kLeaveShare;
     double leave = arena_keep(m);
     if (m.phys >= kBigMac) leave = std::max({leave, share * m.phys, m.filecache_min > 0 ? m.filecache_min + kFileCacheHeadroom : 0.0});
-    return std::min(m.working_set, m.phys - leave);
+    return std::min(working_set_cap(m), m.phys - leave);
 }
 
 /// The most a resident pack (its mapped bytes + the engine's buffers) may hold.
 inline double resident_cap(const ArenaMem& m) {
     double leave = arena_keep(m);
     if (m.phys >= kBigMac) leave = std::max(leave, kResidentLeaveShare * m.phys);
-    return std::min(m.working_set, m.phys - leave);
+    return std::min(working_set_cap(m), m.phys - leave);
 }
 
 /// What the engine holds before the arena: the Metal buffers (alloc + wrap) or, when the process holds more, all of it
@@ -112,7 +119,11 @@ inline double arena_ple_reserve(const ArenaMem& m) { return m.ple_mapped > 0 ? m
 /// The arena's bytes (at least 1 GB: a smaller arena still runs, at a low hit rate).
 inline double arena_budget(const ArenaMem& m) {
     if (m.arena_gb >= 0) return m.arena_gb * kGB;
-    const double gpu = m.working_set - footprint_base(m) - 1.0 * kGB;
+    const double gpu = working_set_cap(m) - footprint_base(m) - 1.0 * kGB;
+    // An elastic arena holds only what free memory allows at each moment (mem_spare, which also keeps macOS's file-cache
+    // floor: that moves, 6-23 GB on a 64 GB Mac), so its plan is the RAM less what macOS needs (arena_keep) and the
+    // engine's other memory: the whole model when that fits
+    if (m.elastic) return std::max(1.0 * kGB, std::min(gpu, m.phys - arena_keep(m) - footprint_base(m) - arena_ple_reserve(m)));
     const double foot = footprint_cap(m) - footprint_base(m) - arena_ple_reserve(m);   // the whole footprint under the cap
     // A Mac under kBigMac plans from the footprint cap alone (#7849: 'available now' moves 4.8-14 GB run to run with the file cache of the
     // model's own pages, and a 32 GB M1 Max planned 4.84 GB of a 19.2 GB cap: decode 13.5 tok/s against 41.3 with every expert resident).  The
@@ -140,10 +151,11 @@ inline FootprintPlan footprint_plan(const ArenaMem& m, double arena) {
 
 /// A pack that stays resident (no SSD streaming) holds its mapped bytes plus `overhead` (the prompt buffers, KV, the draft
 /// layer, ...): does that fit under the resident cap?  (stream.cpp: ExpertStream::wanted)
-inline bool resident_fits(double phys, double working_set, double model_bytes, double overhead) {
+inline bool resident_fits(double phys, double working_set, double model_bytes, double overhead, double gpu_reserve = 0.0) {
     ArenaMem m;
     m.phys = phys;
     m.working_set = working_set;
+    m.gpu_reserve = gpu_reserve;
     return model_bytes + overhead <= resident_cap(m);
 }
 
@@ -166,8 +178,9 @@ inline double arena_shrink(const ArenaMem& m, double planned, double available_n
 inline bool arena_grow(const ArenaMem& m, double available_now, double step, double unfilled = 0) {
     if (m.arena_gb >= 0) return true;
     if (m.phys >= kBigMac || m.from_avail) return available_now + unfilled - step >= arena_keep(m) + arena_ple_reserve(m);
-    const double floor = std::max(2.0 * kGB, 0.0625 * m.phys) + arena_ple_reserve(m);
-    return available_now + unfilled - step >= floor && available_now >= 1.0 * kGB;
+    const double res = std::max(0.0, m.gpu_reserve);
+    const double floor = std::max({2.0 * kGB, 0.0625 * m.phys, res}) + arena_ple_reserve(m);
+    return available_now + unfilled - step >= floor && available_now >= std::max(1.0 * kGB, res);
 }
 
 /// The fill as a plan, for the test: the pairs' bytes in rank order, steps of `step` bytes, `avail(filled)` the free

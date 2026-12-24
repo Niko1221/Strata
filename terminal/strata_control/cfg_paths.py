@@ -13,8 +13,9 @@ One resolver, used by both sides:
 * ``repair(configs)`` (runtime.start calls it for the profile being started and every saved profile): the same, written once into the file, one plain
   line for each file it changed.
 
-Only paths in Strata's own folders are touched (``components/control``, ``components/engine``), and only when the version folder they
-name is GONE; a path the person typed themselves, a model or pack folder, or a version folder that still exists is left exactly as it is.  A path whose
+Only paths in Strata's own folders are touched (``components/control``, ``components/engine``, ``components/shapes/<shape>/engine``), and only when the version folder they
+name is GONE, or still there but has lost the FILE the path names (0.2.34) and the current version has it; a path the person typed themselves, a model or pack folder, or a path to a
+file that exists is left exactly as it is.  A path whose
 file is nowhere in the current version either is not guessed: ``unresolved`` names it.
 """
 from __future__ import annotations
@@ -26,6 +27,8 @@ from pathlib import Path
 
 _SEP = r"[\\/]"
 _COMPONENT = re.compile(rf"^(?P<head>.*?{_SEP}components{_SEP})(?P<kind>control|engine){_SEP}(?P<ver>[^\\/]+)(?P<rest>(?:{_SEP}.*)?)$", re.S)
+# an engine package of a model shape: <components>/shapes/<shape>/engine/<version>-<platform>-<backend>[-<variant>] (QA0234 GHV-N-10033: a removed one in `cwd` stopped every start)
+_SHAPE_COMPONENT = re.compile(rf"^(?P<head>.*?{_SEP}components{_SEP}shapes{_SEP}(?P<shape>[^\\/]+){_SEP})engine{_SEP}(?P<ver>[^\\/]+)(?P<rest>(?:{_SEP}.*)?)$", re.S)
 _VERSION = re.compile(r"^\d+(?:\.\d+)+")
 SKIP_KEYS = ("log",)                      # paths the engine writes, not reads
 SKIP_FLAGS = ("--expert-profile-save",)
@@ -70,18 +73,56 @@ def resolve_path(value: str) -> tuple[str, bool] | None:
     if not isinstance(value, str) or len(value) < 8 or "\n" in value:
         return None
     m = _COMPONENT.match(value)
-    if not m:
+    shape = None
+    if m:
+        old = Path(m["head"] + m["kind"] + os.sep + m["ver"])
+    else:
+        m = _SHAPE_COMPONENT.match(value)
+        if not m:
+            from strata_control import control_paths
+            if control_paths.is_ephemeral_mount(value):
+                if os.path.exists(value):
+                    return None
+                target = _active_control(_components() / "control") or control_paths.this_control()
+                repointed = control_paths.repoint_value(value, target)
+                if repointed != value:
+                    return (repointed, True)
+                return (value, False)
+            return None
+        shape = m["shape"]
+        old = Path(m["head"] + "engine" + os.sep + m["ver"])
+    if not _VERSION.match(m["ver"]):
         return None
-    old = Path(m["head"] + m["kind"] + os.sep + m["ver"])
-    if old.exists() or not _VERSION.match(m["ver"]):
-        return None
-    root = _components() / m["kind"]
-    current = _active_control(root) if m["kind"] == "control" else _newest(root, _kind_of(m["ver"]))
     rest = m["rest"].lstrip("\\/")
+    if old.exists():
+        # The version folder is still there: a path into it that exists is left as it is. One that has LOST its file (an update replaced the files of a folder it kept, QA0234 GHV-N-10067) is pointed at the
+        # same file in the current version when that has it; when it has not, nothing is guessed (the start says what is missing).
+        if not rest or (old / rest).exists():
+            return None
+        found = _current(m, shape, rest)
+        return (str(found), True) if found is not None and found != old / rest else None
+    current = _current_folder(m, shape)
     if current is None:
         return value, False
     new = current / rest if rest else current
     return (str(new), True) if new.exists() else (value, False)
+
+
+def _current_folder(m, shape: str | None) -> Path | None:
+    """The current folder of the kind the matched path names: the active Control, or the newest engine package of the same kind (platform, backend, variant) of the Strata engine or of the shape."""
+    comps = _components()
+    if shape is not None:
+        return _newest(comps / "shapes" / shape / "engine", _kind_of(m["ver"]))
+    root = comps / m["kind"]
+    return _active_control(root) if m["kind"] == "control" else _newest(root, _kind_of(m["ver"]))
+
+
+def _current(m, shape: str | None, rest: str) -> Path | None:
+    cur = _current_folder(m, shape)
+    if cur is None:
+        return None
+    new = cur / rest
+    return new if new.exists() else None
 
 
 def _walk(obj, found: list, lost: list, key: str = ""):

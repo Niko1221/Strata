@@ -108,8 +108,8 @@ class Needed(unittest.TestCase):
     def test_setup_repairs_on_every_route(self):
         src = (HERE.parent / "setup.py").read_text(encoding="utf-8")
         self.assertEqual(src.count("qwen4_main_repairs_drafter(mtp_mode, own, vram_gib, True, model, \"metal\")"), 1)          # install_qwen4_metal
-        self.assertEqual(src.count("qwen4_main_repairs_drafter(mtp_mode, own, vram_gib, unified, model, backend, (gpu or {}).get(\"name\"))"), 1)     # install_qwen4 (strata-q4-lite)
-        self.assertEqual(src.count("say(QWEN4_MTP_REPAIR_LINE.format("), 3)                                                     # main, Metal, q4-lite each say it
+        self.assertEqual(src.count("qwen4_main_repairs_drafter(mtp_mode, own, vram_gib, unified, model, backend, (gpu or {}).get(\"name\"))"), 0)     # install_qwen4's strata-q4-lite install is gone (0.2.34)
+        self.assertEqual(src.count("say(QWEN4_MTP_REPAIR_LINE.format("), 2)                                                     # main and Metal each say it (the q4-lite install is gone, 0.2.34)
 
     def test_the_size_is_the_pinned_file(self):
         self.assertAlmostEqual(Q.mtp_gb(), F.FILES[F.MTP_FILE][0] / 1e9)
@@ -175,6 +175,37 @@ class TerminalStart(unittest.TestCase):
                 self.assertEqual(R.Runner.repair_qwen4_mtp(me, base), base)
             self.assertEqual(said[-1], (Q.FAILED_LINE, "warn"))
 
+    def test_a_first_pass_that_leaves_the_layer_out_is_followed_by_a_second_before_the_start_goes_on_without(self):
+        """QA0234 LNX-11 (fresh install, first start): the first repair pass wrote a config without the layer although MTP.strata was on the disk; the next launch's pass built it. One more pass."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            base = root / "strata-qwen4.json"
+            base.write_text(json.dumps(main_config(root)), encoding="utf-8")
+            without = root / "strata-qwen4-1.json"
+            without.write_text(json.dumps(main_config(root)), encoding="utf-8")
+            fixed = root / "strata-qwen4-2.json"
+            fixed.write_text(json.dumps(main_config(root, **{F.MTP_CONFIG_KEY: str(converted_layer(root)), F.MTP_MODE_KEY: "auto"})), encoding="utf-8")
+            passes = [without, fixed]
+            me, said = self.fake(lambda: passes.pop(0))
+            with mock.patch("strata_control.drafting.card_vram_mib", return_value=BIG * 1024):
+                got = R.Runner.repair_qwen4_mtp(me, base)
+            self.assertEqual(got, fixed)
+            self.assertEqual(passes, [])
+            self.assertNotIn((Q.FAILED_LINE, "warn"), said, "the layer came with the second pass: no 'could not be downloaded'")
+
+    def test_two_passes_without_the_layer_say_so_once_and_go_on(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            base = root / "strata-qwen4.json"
+            base.write_text(json.dumps(main_config(root)), encoding="utf-8")
+            calls = []
+            me, said = self.fake(lambda: (calls.append(1), base)[1])
+            with mock.patch("strata_control.drafting.card_vram_mib", return_value=BIG * 1024):
+                self.assertEqual(R.Runner.repair_qwen4_mtp(me, base), base)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual([s for s in said if s == (Q.FAILED_LINE, "warn")], [(Q.FAILED_LINE, "warn")])
+            self.assertFalse(me._qwen4_mtp_repair)
+
     def test_nothing_runs_when_it_is_not_needed(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -188,7 +219,8 @@ class TerminalStart(unittest.TestCase):
     def test_the_start_calls_it_for_qwen4_and_setup_does_not_skip_the_model(self):
         src = (HERE.parent / "strata_cli" / "launch" / "runner.py").read_text(encoding="utf-8")
         self.assertIn("return self.repair_qwen4_mtp(base_path) if self.is_qwen4() else base_path", src)
-        self.assertIn('and not getattr(self, "_layer_fetch", False) and not getattr(self, "_qwen4_mtp_repair", False):', src)
+        flat = " ".join(src.split())                                   # the condition may wrap over lines (#9303 split it)
+        self.assertIn('and not getattr(self, "_layer_fetch", False) and not getattr(self, "_qwen4_mtp_repair", False)', flat)
 
 
 class RepairedStart(unittest.TestCase):

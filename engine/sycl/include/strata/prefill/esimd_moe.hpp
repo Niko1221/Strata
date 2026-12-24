@@ -91,4 +91,13 @@ void swiglu_quantize(const float* GU, const Layout& lo, int n_ff, int8_t* Hq, fl
 bool down(int d_type, const uint8_t* const* blob, size_t down_off, int n_embd, const Layout& lo, int n_ff, const int8_t* Hq,
           const float* dh, float* Dm, void* stream);
 
+/// All-resident Battlemage GPU-grouped ESIMD INT8 DPAS projection across all experts in one pass
+/// gu_f32 is scratch. With fuse enabled on supported Qwen4 layouts, the gate/up
+/// kernel writes the quantized SwiGLU result directly to the down input.
+bool device_project_all(int gu_type, int d_type,
+                        const uint8_t* const* weights_dev, const int32_t* offsets_dev, const int32_t* tokens_dev,
+                        int n_experts, int n_tokens, int n_entries,
+                        size_t up_off, size_t down_off, int n_embd, int n_ff,
+                        const float* mixed_f32, float* gu_f32, float* dm_f32, void* stream, bool fuse = false);
+
 }  // namespace strata::prefill::i8

@@ -28,6 +28,12 @@ const char* const kLoopSuffix[kLoopT] = {"linear_attn.in_proj_qkv", "linear_attn
                                          "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj",
                                          "mlp.shared_expert.down_proj", "(dual attn)", "(dual mlp)"};
 std::string g_loop_coda = "universal";   // --loop-coda (strata_dual_coda_loop_v1 only): universal | compact
+// --loop-pullback: after the last pass, R = h_T + c_s * (h_T - h_{T-1}) per hc stream s at the coda's entry ("B2+", HanaLLM/looped-qwen4-b2plus-notes:
+// fixed T = 2 with OLS-fitted c < 0 matched T = 3 on AIME 2025 at -31% wall time).  Empty: off.
+std::string g_loop_pullback;
+// the B2+ preset: the four per-stream coefficients the notes fit on Looped-Qwen4-35B-A3B ckpt_best_alesha_v3 at T = 2 (E_stream_t2)
+constexpr float kLoopB2Plus[4] = {-0.380894f, -0.435584f, -0.400372f, -0.216942f};
+constexpr const char* kLoopB2PlusName = "b2plus";
 
 // a number after "key": in the JSON text (the checkpoint's flat loop_config); false when absent or not a number
 bool loop_json_num(const std::string& s, const char* key, double& v) {
@@ -59,6 +65,7 @@ void loop_adapter_set(const char* path, int passes) {
 }
 bool loop_adapter_wanted() { return !g_loop_path.empty(); }
 void loop_coda_set(const char* sel) { g_loop_coda = sel ? sel : "universal"; }
+void loop_pullback_set(const char* spec) { g_loop_pullback = spec ? spec : ""; }
 
 struct Window::LoopA {
     // strata_dual_coda_loop_v1 (Qwen4-35B-A3B-Loop.safetensors, trainer 03_train_dual_coda_loop.py): attn / mlp LoRAs (scale 0.25) on the
@@ -71,6 +78,10 @@ struct Window::LoopA {
     int T = 1, core_start = 0, core_end = 0, coda = 0, t_max = kLoopDefTMax;
     float alpha = kLoopDefAlpha;
     bool per_pass = true;
+    bool drm = false;                      // delta_rms_match (Looped-Qwen4 v4 contract): the low-rank deltas RMS-matched per stream, tanh gates
+    bool pull = false;                     // --loop-pullback on
+    float pull_c[4] = {0, 0, 0, 0};
+    int zero_loras = 0;                    // LoRA pairs whose B is all zero (Phase-A checkpoints): not hooked, no work
     int ngc = 0, nqc = 0;                  // GDN / QSA layers in the core
     int entry_rank = 0, mixer_rank = 0, hooks = 0;
     int lib = -1;
@@ -80,8 +91,8 @@ struct Window::LoopA {
     static int64_t key(int pass, int l, int t) { return ((int64_t) pass * 256 + l) * kLoopT + t; }
     size_t we_ns = 0, we_na = 0, we_a = 0, we_b = 0;
     std::vector<size_t> we_gs, we_gm;      // per extra pass [hc_dim] (gs tanh-folded)
-    struct Mix { size_t norm = 0, a = 0, b = 0; std::vector<size_t> g, dk; };
-    std::vector<Mix> mix;                  // per core step
+    struct Mix { bool on = false; size_t norm = 0, a = 0, b = 0; std::vector<size_t> g, dk; };
+    std::vector<Mix> mix;                  // per core step (on: false where the checkpoint has no mixer: alesha-v3 keeps the QSA steps' only)
     // scratch: the anchor (core input on pass 0), m_prev (core output of the last pass), the entry's normed rows
     mtl::Buffer anchor, mprev, ns, na, rms, tmp;
     const Lora* find(int pass, int l, int t) const {
@@ -118,6 +129,8 @@ bool Window::loop_open(std::string& err) {
             if (loop_json_num(js, "coda_lora_layers", v)) L.coda = (int) v;
             if (loop_json_num(js, "lora_alpha", v)) L.alpha = (float) v;
             if (loop_json_num(js, "t_max", v)) L.t_max = (int) v;
+            if (loop_json_num(js, "T_max", v)) L.t_max = (int) v;
+            if (loop_json_num(js, "delta_rms_match", v)) L.drm = v != 0;
             if (loop_json_num(js, "per_pass_conditioning", v)) L.per_pass = v != 0;
             if (!loop_json_str_is(js, "mode", "gated_workspace")) { err = "loop adapter: only mode gated_workspace is implemented"; return false; }
         }
@@ -130,6 +143,20 @@ bool Window::loop_open(std::string& err) {
     }
     if (L.core_start < 1 || L.core_end <= L.core_start || L.core_end > G_NL) { err = "loop adapter: core range outside the model"; return false; }
     L.coda = std::max(0, std::min(L.coda, G_NL - L.core_end));
+    if (!g_loop_pullback.empty()) {
+        if (HC != 4) { err = "loop adapter: --loop-pullback needs the model's 4 hc streams"; return false; }
+        if (g_loop_pullback == kLoopB2PlusName) std::copy(kLoopB2Plus, kLoopB2Plus + 4, L.pull_c);
+        else {
+            char extra = 0;
+            if (std::sscanf(g_loop_pullback.c_str(), "%f,%f,%f,%f %c", &L.pull_c[0], &L.pull_c[1], &L.pull_c[2], &L.pull_c[3], &extra) != 4 ||
+                !std::all_of(L.pull_c, L.pull_c + 4, [](float c) { return std::isfinite(c); })) {
+                err = std::string("loop adapter: --loop-pullback is ") + kLoopB2PlusName + " or four finite numbers c0,c1,c2,c3";
+                return false;
+            }
+        }
+        if (L.T != 2) { err = "loop adapter: --loop-pullback was fitted for --loop-passes 2 (it extrapolates pass 2 against pass 1)"; return false; }
+        L.pull = true;
+    }
     for (int l = L.core_start; l < L.core_end; ++l) (l % G_QI == G_QI - 1 ? L.nqc : L.ngc)++;
     const int64_t HD = (int64_t) HC * N;
     const int extra = L.T - 1;
@@ -239,6 +266,7 @@ bool Window::loop_open(std::string& err) {
             fold_pass("workspace_entry.g_state_pass", "workspace_entry.g_state_rem", gs, p - 1, L.T - 1 - p);
             fold_pass("workspace_entry.g_mix_pass", "workspace_entry.g_mix_rem", gm, p - 1, L.T - 1 - p);
             for (float& x : gs) x = std::tanh(x);
+            if (L.drm) for (float& x : gm) x = std::tanh(x);
             L.we_gs.push_back(put(gs));
             L.we_gm.push_back(put(gm));
         }
@@ -248,21 +276,25 @@ bool Window::loop_open(std::string& err) {
         const std::string pf = "core_steps." + std::to_string(i) + ".mixer.";
         std::vector<float> nw, ma, mb, gm, dk;
         std::vector<int64_t> sa;
+        if (!sf.tensors.count(pf + "norm.weight")) { L.mix.emplace_back(); continue; }   // no mixer at this step: R passes through
         if (!need(pf + "norm.weight", nw, HD)) return false;
         if (!get(pf + "mix_a", ma, &sa) || sa.size() != 2 || sa[1] != HD || sa[0] > kLoopMaxRank) { err = "loop adapter: " + pf + "mix_a missing or of the wrong shape"; return false; }
         L.mixer_rank = (int) sa[0];
         if (!need(pf + "mix_b", mb, HD * L.mixer_rank) || !need(pf + "gamma", gm, HD) || !need(pf + "delta_kappa", dk, HD)) return false;
         LoopA::Mix m;
+        m.on = true;
         m.norm = put(nw); m.a = put(ma); m.b = put(mb);
         for (int p = 1; p < L.T; ++p) {
             std::vector<float> g = gm, d = dk;
             fold_pass(pf + "gamma_pass", pf + "gamma_rem", g, p - 1, L.T - 1 - p);
             fold_pass(pf + "dkappa_pass", pf + "dkappa_rem", d, p - 1, L.T - 1 - p);
+            if (L.drm) { for (float& x : g) x = std::tanh(x); for (float& x : d) x = std::tanh(x); }
             m.g.push_back(put(g));
             m.dk.push_back(put(d));
         }
         L.mix.push_back(std::move(m));
     }
+    if (std::none_of(L.mix.begin(), L.mix.end(), [](const LoopA::Mix& m) { return m.on; })) { err = "loop adapter: no cross-pass mixer in core_steps"; return false; }
     // 3. the LoRAs: B scaled by alpha / rank and the per-pass rank gate (1 + pass_delta + rem_delta)
     auto add_lora = [&](const std::string& pfx, int pass, int l, int t, int p_idx, int rem_idx) -> bool {
         std::vector<float> A, B;
@@ -273,6 +305,7 @@ bool Window::loop_open(std::string& err) {
             return false;
         }
         const int rank = (int) sa[0];
+        if (std::all_of(B.begin(), B.end(), [](float v) { return v == 0.0f; })) { ++L.zero_loras; return true; }   // a zero delta: nothing to run
         std::vector<float> gate((size_t) rank, 1.0f);
         if (p_idx >= 0) fold_pass(pfx + ".pass_delta", pfx + ".rem_delta", gate, p_idx, rem_idx);
         const float scale = L.alpha > 0.0f ? L.alpha / (float) rank : 1.0f;
@@ -325,9 +358,11 @@ bool Window::loop_open(std::string& err) {
     std::memset(L.flag.ptr, 0, (size_t) 4 * MAXT);
     L.lib = cx_->compile(strata_metal::lib_loop(engine_msl_dir()).files, strata_metal::lib_loop(engine_msl_dir()).prelude);
     if (L.lib < 0) { err = "loop adapter: loop.metal did not compile"; return false; }
-    std::fprintf(stderr, "strata metal: loop adapter %s: T=%d core=[%d,%d) coda=%d hooks=%d entry rank %d mixer rank %d (%.1f MB)\n",
-                 g_loop_path.c_str(), L.T, L.core_start, L.core_end, L.coda, L.hooks, L.entry_rank, L.mixer_rank,
-                 (double) blob.size() * 4 / 1e6);
+    const int n_mix = (int) std::count_if(L.mix.begin(), L.mix.end(), [](const LoopA::Mix& m) { return m.on; });
+    std::fprintf(stderr, "strata metal: loop adapter %s: T=%d core=[%d,%d) coda=%d hooks=%d (zero LoRAs skipped %d) mixers %d entry rank %d mixer rank %d "
+                 "delta_rms_match=%d pullback=%s (%.1f MB)\n",
+                 g_loop_path.c_str(), L.T, L.core_start, L.core_end, L.coda, L.hooks, L.zero_loras, n_mix, L.entry_rank, L.mixer_rank,
+                 (int) L.drm, L.pull ? g_loop_pullback.c_str() : "off", (double) blob.size() * 4 / 1e6);
     lp_ = lp.release();
     return true;
 }
@@ -450,6 +485,11 @@ void Window::loop_entry(std::vector<mtl::Dispatch>& ds, int p, int ntok) {
     d1.args = {mtl::Arg::B(L.ns), mtl::Arg::B(L.na), mtl::Arg::B(L.W, L.we_a), mtl::Arg::B(L.tmp), mtl::Arg::V(a)};
     d1.grid[0] = (uint32_t) L.entry_rank; d1.grid[1] = (uint32_t) ntok; d1.tg[0] = 256;
     push(ds, d1);
+    if (L.drm) {   // acc = tmp . B into na (free after loop_ws_a), RMS-matched to the anchor's stream RMS (L.rms), then combined
+        loop_proj_b(ds, L.we_b, L.entry_rank, L.na, ntok);
+        loop_rm_comb(ds, 0, L.anchor, L.ns, L.we_gs[(size_t) p - 1], L.we_gm[(size_t) p - 1], ntok);
+        return;
+    }
     d2.p = P(L.lib, "loop_ws_comb", {}, "loop_ws_comb");
     d2.args = {mtl::Arg::B(L.anchor), mtl::Arg::B(L.ns), mtl::Arg::B(L.rms), mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, L.we_b),
                mtl::Arg::B(L.W, L.we_gs[(size_t) p - 1]), mtl::Arg::B(L.W, L.we_gm[(size_t) p - 1]), mtl::Arg::B(R_), mtl::Arg::V(a)};
@@ -487,6 +527,7 @@ void Window::loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int nto
         push(ds, d2);
         return;
     }
+    if (!m.on) return;
     nb_ = false;
     loop_gnorm(ds, L.mprev, m.norm, L.ns, false, ntok);
     mtl::Dispatch d1, d2;
@@ -495,11 +536,51 @@ void Window::loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int nto
     d1.args = {mtl::Arg::B(L.ns), mtl::Arg::B(L.W, m.a), mtl::Arg::B(L.tmp), mtl::Arg::V(la)};
     d1.grid[0] = (uint32_t) L.mixer_rank; d1.grid[1] = (uint32_t) ntok; d1.tg[0] = 256;
     push(ds, d1);
+    if (L.drm) {   // acc RMS-matched to R's own stream RMS
+        loop_proj_b(ds, m.b, L.mixer_rank, L.na, ntok);
+        loop_rm_comb(ds, 1, R_, L.ns, m.g[(size_t) p - 1], m.dk[(size_t) p - 1], ntok);
+        return;
+    }
     d2.p = P(L.lib, "loop_mix_comb", {}, "loop_mix_comb");
     d2.args = {mtl::Arg::B(R_), mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, m.b), mtl::Arg::B(L.W, m.g[(size_t) p - 1]),
                mtl::Arg::B(L.W, m.dk[(size_t) p - 1]), mtl::Arg::B(R_), mtl::Arg::V(a)};
     d2.grid[0] = (uint32_t) (HC * N + 255) / 256; d2.grid[1] = (uint32_t) ntok; d2.tg[0] = 256;
     push(ds, d2);
+}
+// acc[t, j] = tmp[t] . B[j] (rank r) into out                    (delta_rms_match)
+void Window::loop_proj_b(std::vector<mtl::Dispatch>& ds, size_t b_off, int rank, const mtl::Buffer& out, int ntok) {
+    LoopA& L = *lp_;
+    struct { uint32_t in_dim, out_dim, rank, x_stride, y_stride; } a{0, (uint32_t) (HC * N), (uint32_t) rank, 0, (uint32_t) (HC * N)};
+    mtl::Dispatch d;
+    d.p = P(L.lib, "loop_proj_b", {}, "loop_proj_b");
+    d.args = {mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, b_off), mtl::Arg::B(out), mtl::Arg::V(a)};
+    d.grid[0] = (uint32_t) (HC * N + 255) / 256; d.grid[1] = (uint32_t) ntok; d.tg[0] = 256;
+    push(ds, d);
+}
+// one threadgroup per (stream, token): acc (in L.na) scaled by rms_target / rms(acc), then
+//   mode 0 (entry):  R = base + g1 * (ns * rms_base - base) + g2 * acc      (base: the anchor, rms_base: L.rms)
+//   mode 1 (mixer):  R = base + g2 * base + g1 * acc                        (base: R itself, its RMS computed here)
+void Window::loop_rm_comb(std::vector<mtl::Dispatch>& ds, uint32_t mode, const mtl::Buffer& base, const mtl::Buffer& ns, size_t g1, size_t g2, int ntok) {
+    LoopA& L = *lp_;
+    struct { uint32_t n_embd, hc, hc_dim, rank; float eps; } a{N, HC, (uint32_t) (HC * N), 0, eps_};
+    mtl::Dispatch d;
+    d.p = P(L.lib, "loop_rm_comb", {}, "loop_rm_comb");
+    d.args = {mtl::Arg::B(base), mtl::Arg::B(ns), mtl::Arg::B(L.rms), mtl::Arg::B(L.na), mtl::Arg::B(L.W, g1), mtl::Arg::B(L.W, g2),
+              mtl::Arg::B(R_), mtl::Arg::V(a), mtl::Arg::V(mode)};
+    d.grid[0] = HC; d.grid[1] = (uint32_t) ntok; d.tg[0] = 256;
+    push(ds, d);
+}
+// --loop-pullback at the coda's entry: R += c_s * (R - m_prev), m_prev the previous pass's core exit
+void Window::loop_pullback(std::vector<mtl::Dispatch>& ds, int ntok) {
+    LoopA& L = *lp_;
+    struct { uint32_t n_embd, hc, hc_dim, rank; float eps; } a{N, HC, (uint32_t) (HC * N), 0, eps_};
+    struct { float c[4]; } c{{L.pull_c[0], L.pull_c[1], L.pull_c[2], L.pull_c[3]}};
+    mtl::Dispatch d;
+    d.p = P(L.lib, "loop_pullback", {}, "loop_pullback");
+    d.args = {mtl::Arg::B(R_), mtl::Arg::B(L.mprev), mtl::Arg::V(a), mtl::Arg::V(c)};
+    d.grid[0] = (uint32_t) (HC * N + 255) / 256; d.grid[1] = (uint32_t) ntok; d.tg[0] = 256;
+    nb_ = false;
+    push(ds, d);
 }
 
 // layers 1..NL-1 of a window, looped: prelude and core pass 0, the extra core passes, the coda
@@ -526,6 +607,7 @@ void Window::loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0) {
             loop_materialize(ds, l, Tn);
         }
     }
+    if (L.pull) loop_pullback(ds, Tn);
     pass_ = 0;
     for (int l = L.core_end; l < G_NL; ++l) layer(ds, l, Tn, pos0);
 }

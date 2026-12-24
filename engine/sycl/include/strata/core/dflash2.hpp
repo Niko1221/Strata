@@ -1,4 +1,4 @@
-// sycl/include/strata/core/dflash2.hpp - the DFlash2 drafter for Qwen3.8-Flash-Next on an Intel GPU (SYCL).  Port of include/strata/core/dflash2.hpp; see that
+// sycl/include/strata/core/dflash2.hpp - the DFlash2 drafter for Qwen3.8-Flash-Next and Qwen4 on an Intel GPU (SYCL).  Port of include/strata/core/dflash2.hpp; see that
 // file for the model.  Differences:
 //   * Q4_0 pack only; no MTP beside it (--draft-fallback none) and no shared head.
 //   * One in-order queue (no context/block fork).  The round is one sycl graph (per context-row count n = 1..8) of compute kernels only; the host stages the
@@ -24,15 +24,20 @@ namespace strata::core {
 class NativeHead;
 
 class Dflash2Drafter {
+    friend struct Dflash2RingProbe;
 public:
     static constexpr int kRows = 8;           ///< block rows: the anchor + 7 masks
     static constexpr int kDrafts = kRows - 1;
+    static constexpr int kMaxCtxRows = 16;    ///< max captured context rows per draft() call (covers deep spec / lookup-chain T <= 16)
     static constexpr int kRing = 2064;        ///< K/V slots per layer: the 2048 window + slack for rows written ahead of a rejection
 
     Dflash2Drafter() = default;
     ~Dflash2Drafter();
     Dflash2Drafter(const Dflash2Drafter&) = delete;
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
+
+    /// Request larger prompt panels before loading a native Qwen4 drafter.
+    void enable_q4s_prompt() { q4s_prompt_ = true; }
 
     /// Reads the pack (tools/dflash2_pack.py --q4_0) to the GPU `device` and allocates the ring and the buffers (about 0.5 GB of weights, 0.1 GB of buffers).
     bool load(const std::string& pack_path, int device, std::string& err);
@@ -47,6 +52,8 @@ public:
 
     /// A new request: the ring is empty again.
     void reset();
+    /// Drop the live ring while preserving the parked lineage stash (#9924).
+    void discard_live();
     /// Serve: a request starts with prompt `ids` (n tokens) and the session continues at `resume`.  The drafter keeps the token history of the rows its ring was
     /// filled for and (RING LOG) the activation rows those K/V rows were made from; the part of the first draft's window [n - 2047, n - 1) below `resume` is not read
     /// again by the prompt, so the ring slots a later, longer turn overwrote (the ring wraps every 2064 positions) are rebuilt from the log; a parked lineage is
@@ -97,13 +104,20 @@ public:
     int64_t rounds = 0;
 
 private:
-    struct Tensor { std::string name, dtype; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
+    struct Tensor {
+        std::string name, dtype;
+        int64_t rows = 0, cols = 0;
+        uint64_t off = 0, bytes = 0;
+        uint8_t* prompt_panel = nullptr;
+    };
     int conv_stride() const { return 4 * (N_ / group_); }
     const Tensor& find(const std::string& name) const;
     const float* f32(const std::string& name) const { return reinterpret_cast<const float*>(blob_ + find(name).off); }
     void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, const uint8_t* xq, const float* xd);
-    bool record_context(const float* taps, int n, std::string& err);
-    bool record_kv(int n, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err);
+    bool record_context(const float* taps, int n, std::string& err,
+                        const int32_t* pos = nullptr, const float* rope = nullptr, int offset = -1);
+    bool record_kv(int n, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err,
+                   const float* rope = nullptr);
     bool record_block(std::string& err);
     bool capture(int n, const float* taps, std::string& err);
     bool alloc(std::string& err);
@@ -118,6 +132,7 @@ private:
     uint64_t vram_ = 0;
     int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
     bool cb_q4_ = false;
+    bool causal_ = false;
     float theta_ = 10000.0f, eps_ = 1e-6f;
     std::vector<int> taps_;
     int64_t vocab_ = 0;
@@ -132,13 +147,14 @@ private:
     bool bound_ = false;
 
     // device buffers
-    int32_t* d_meta_ = nullptr;     ///< ints [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [18] epoch, [24..31] block tokens; then 16 rope tables of 128 floats
+    int32_t* d_meta_ = nullptr;     ///< ints [0..15] context positions, [16..23] block positions, [24] anchor token, [25] anchor position, [26] epoch, [32..39] block tokens; then 24 rope tables of 128 floats
     int32_t* h_meta_ = nullptr;     ///< host staging of d_meta_ (the engine's uncached host memory: only memcpy touches it)
-    float* rt_ctx_ = nullptr;       ///< d_meta_ + 32 (as floats); rt_blk_ = rt_ctx_ + 8 * 128
+    float* rt_ctx_ = nullptr;       ///< d_meta_ + kMetaInts (as floats); rt_blk_ = rt_ctx_ + kMaxCtxRows * 128
     float* rt_blk_ = nullptr;
     int32_t* d_out_ = nullptr;      ///< the select kernel's 7 picks, then 9 pad, then 7 probabilities
     int32_t* h_out_ = nullptr;
-    float *kring_[8] = {}, *vring_[8] = {};
+    uint8_t *kring_[8] = {}, *vring_[8] = {};
+    bool ring_bf16_ = false;
     uint8_t* xq_ = nullptr;         ///< the head's q8_1 activations
     uint8_t* xqp_ = nullptr;        ///< planar activations of the drafter's own GEMMs (kernels/dflash2.hpp)
     float* xdp_ = nullptr;
@@ -150,8 +166,10 @@ private:
     float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr;
     int32_t* toptok_ = nullptr;
     uint32_t* topscratch_ = nullptr;
-    dpct::experimental::command_graph_exec_ptr exec_[kRows + 1] = {};
+    dpct::experimental::command_graph_exec_ptr exec_[kMaxCtxRows + 1] = {};
     const float* graph_taps_ = nullptr;
+    bool q4s_prompt_ = false;
+    static constexpr int kPanel = 64;
     int ndraft_ = kDrafts;          ///< drafts a window can use (set_max_drafts)
     int64_t have_ctx_ = 0;
     // ---- ring log (see begin_request)
@@ -169,8 +187,8 @@ private:
     std::deque<Lineage> stash_;                           ///< parked lineages, newest last
     bool log_on_ = true;
     uint64_t stash_budget_ = 256ull << 20;
-    int8_t* h_logq_ = nullptr;      ///< host (cached USM): the last update's codes [8][2560] ...
-    float* h_logd_ = nullptr;       ///< ... and scales [8][80], copied from the device after the update
+    int8_t* h_logq_ = nullptr;      ///< host (cached USM): the last update's codes [staged rows][N] ...
+    float* h_logd_ = nullptr;       ///< ... and scales [staged rows][N/32], copied from the device after the update
     int64_t pend_pos0_ = -1;        ///< positions the update in flight will leave in h_log*
     int pend_n_ = 0;
     int64_t slot_pos_[kRing] = {};  ///< host shadow of the device ring tags: (epoch << 32 | position) of the row each slot holds, -1 none

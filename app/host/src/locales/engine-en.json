@@ -43,5 +43,10 @@
  "et42": "Choose an engine from the list.",
  "et43": "A newer engine is already on this computer. Update switches to it; nothing is downloaded.",
  "et44": "{0} runs on engine {1} from its next start. Your models and settings stay as they are. You can switch back at any time.",
- "et45": "Your model is downloaded, but the engine for this PC isn't ready yet. Open Settings > About to install it."
+ "et45": "Your model is downloaded, but the engine for this PC isn't ready yet. Open Settings > About to install it.",
+ "et46": "The installed engine is damaged (a file is missing or changed), so it was not started.",
+ "et47": "Open Settings, About and press Update engine: Strata downloads a clean copy from its signed feed, checks it and replaces the damaged one. Your models and settings are kept.",
+ "et48": "This model’s word-table shard (per_layer_token_embd.weight) is stored in a format the engine cannot read.",
+ "et49": "Open Details to see the format and the ones the engine accepts, then use a shard of the model in one of those formats for that table (the official shard works).",
+ "et50": "Family default"
 }

@@ -8,7 +8,9 @@ json_schema is checked against its schema when the package is installed - withou
 JSON object, and the server says so once.
 """
 import json
+import re
 import threading
+from urllib.parse import unquote
 
 
 class StructuredOutputError(RuntimeError):
@@ -106,11 +108,21 @@ def _only_objects(node, root, refs=()):
     ref = node.get("$ref")
     if isinstance(ref, str) and ref.startswith("#") and ref not in refs:
         target = root
-        for part in ref[1:].split("/")[1:]:
+        # Decode the URI fragment before following the JSON Pointer (RFC 6901).
+        for part in unquote(ref[1:], errors="strict").split("/")[1:]:
             part = part.replace("~1", "/").replace("~0", "~")
-            if not isinstance(target, dict) or part not in target:
+            if isinstance(target, list):
+                try:
+                    index = int(part)
+                except ValueError:
+                    return False
+                if str(index) != part or not 0 <= index < len(target):
+                    return False
+                target = target[index]
+            elif isinstance(target, dict) and part in target:
+                target = target[part]
+            else:
                 return False
-            target = target[part]
         return _only_objects(target, root, refs + (ref,))
     for key in ("anyOf", "oneOf"):
         branches = node.get(key)
@@ -120,7 +132,25 @@ def _only_objects(node, root, refs=()):
     return isinstance(branches, list) and any(_only_objects(b, root, refs) for b in branches)
 
 
-def prepare_format(response_format, messages, with_tools=False):
+def format_schema(response_format):
+    """The schema a model that takes its response schema natively (NemoChonk's `[MODEL_SETTINGS]` `json_schema`) is given, as mistral_common's Tekken v15 builds it: the request's
+    own `json_schema.schema` UNCHANGED (name, description and strict are not part of it), or for `json_object` {"anyOf": [{"type": "object"}, {"type": "array"}]}.  None for no format or
+    text.  Call it after prepare_format has accepted the format."""
+    if not isinstance(response_format, dict):
+        return None
+    kind = response_format.get("type")
+    if kind == "json_object":
+        return {"anyOf": [{"type": "object"}, {"type": "array"}]}
+    if kind == "json_schema":
+        spec = response_format.get("json_schema")
+        schema = spec.get("schema") if isinstance(spec, dict) else None
+        return schema if isinstance(schema, dict) else None
+    return None
+
+
+def prepare_format(response_format, messages, with_tools=False, *, inject_prompt: bool = True):
+    """The messages (with the format's directive written into the system turn) and the validator of the reply.  `inject_prompt=False` (a model that takes the schema natively, see
+    format_schema): the format is checked and the validator built, the messages come back as they are."""
     if response_format is None:
         return messages, None
     if not isinstance(response_format, dict):
@@ -171,6 +201,10 @@ def prepare_format(response_format, messages, with_tools=False):
             validator = cls(schema, registry=Registry(retrieve=no_remote))
         except SchemaError as exc:
             raise ValueError(f"invalid response_format schema: {exc.message}") from exc
+    if not inject_prompt:
+        if response_format.get("repair_latex_escapes") is True:
+            validator = _Repairing(validator)
+        return messages, validator
     directive = ("OUTPUT FORMAT REQUIREMENT: Return exactly one JSON object matching the JSON Schema below. "
                  "No Markdown, headings, code fences, commentary, or text outside the JSON. "
                  "Use every required field, correct types, and only allowed fields. "
@@ -204,9 +238,11 @@ def extract_json(text: str) -> str:
     if s.startswith("```"):
         first = s.find("\n")
         if first != -1:
-            end = s.find("```", first + 1)
-            if end != -1:
-                s = s[first + 1:end].strip()
+            # Backticks inside a JSON string are data. A closing fence starts its own line.
+            body = s[first + 1:]
+            end = re.search(r"^[ \t]*```", body, re.MULTILINE)
+            if end:
+                s = body[:end.start()].strip()
     start = s.find("{")
     if start == -1:
         return s

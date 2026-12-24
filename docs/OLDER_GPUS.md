@@ -181,14 +181,14 @@ GP100 (P100, PH402) is the one Pascal chip without `__dp4a`. Its dense projectio
   chunk's attention at 43.3 -> 30.8 ms per QSA layer at 26K context on one GP100 die, and 2-3% less time on 8K-150K token prompts
   on four dies; we have not measured it here, and nobody has measured compute capability 6.1. `qsa_pattn_parity` (built with the
   tests in this build) checks the bytes on random data.
-- **`STRATA_SELECT_LONG=1`** (decode, CUDA build with `STRATA_EXPERIMENTAL_SM60`, compute capability 6.x by default): past
+- **`STRATA_SELECT_LONG=1`** (decode, any CUDA build; its two halves are on by default on compute capability 6.x): past
   `STRATA_SELECT_LONG_AT` cells (default 65,536) a decode window's QSA select runs a top-k over several CTAs a query (six kernels)
   and a decode block scorer without warp shuffles, in place of one CTA a query. They return the same ids and the same score bits
   (`qsa_select_long_parity` checks this on random data). Each costs a few more kernels a call, which only a long context pays
   back, so the verifier keeps a second set of window graphs for it: expect some more VRAM for graphs, and nothing changes below
   the threshold. `STRATA_TOPK_MULTI=0` and `STRATA_SCORES_DX=0` turn one half off. The author measured, on four GP100 dies with
   every expert resident and `--pipeline-windows 3`, 51.0 -> 52.5 tok/s (+2.9%) decoding 400 tokens at 115K context, and no change
-  below 64K; we have not measured it. A build without the sm_6x kernels ignores the switch with a warning.
+  below 64K; we have not measured it. A HIP build, which has no such kernels, ignores the switch with a warning.
 
 None of these changes is measured on compute capability 6.1, which has `__dp4a`. Two practical notes for GP100 cards: the default
 application clock is 759 MHz and a layer split leaves each die idle most of a window, so lock the clocks
@@ -272,7 +272,7 @@ Profiling switches: `STRATA_PREFILL_TIMING=1`, `STRATA_DECODE_TIMING=1`, `STRATA
 
 ## Quadro RTX 8000 and other Turing cards
 
-Turing (sm_75) has FP16 tensor cores but no native BF16 or TF32 tensor cores. Two existing, opt-in switches are worth comparing
+Turing (sm_75) has FP16 tensor cores but no native BF16 or TF32 tensor cores. Three existing, opt-in switches are worth comparing
 on your own workload:
 
 - `STRATA_BF16_TC=1` converts BF16 projection operands to FP16 and uses FP16 tensor cores with FP32 accumulation. Default on sm_75
@@ -280,6 +280,8 @@ on your own workload:
   differently.
 - `STRATA_SELECT_SIMT=1` uses the tiled FP32 QSA block scorer on the pre-sm_80 CUDA path instead of the warp scorer. `=0` keeps
   the warp scorer. It does not enable TF32 and its summation order differs.
+- `STRATA_Q8_V70=1` runs the dense Q8_0 GEMV of 2-4 columns (speculative decoding's verify windows) with its block loop
+  unrolled, as on a V100 ([NVIDIA_V100.md](NVIDIA_V100.md)). Bitwise the default kernel. Not taken with `STRATA_TSUM=1`.
 
 Set the variables before starting the engine, or in the model config's `env` object, then restart. Merge these fields into the
 existing config; this is not a complete run config:

@@ -27,7 +27,57 @@
 
 ## モデル
 
-まず **ISTA-DASLab** をおすすめします。次に **Unsloth** などの提供元です。メモリに収まる互換モデルがある場合に選べます。
+<details>
+<summary><img src="../media/models/deepseek.svg" width="22" alt="" align="middle"> &nbsp;<b>DeepSeek-V4.1-Flash-1214</b></summary>
+
+| 提供元 | 選択肢 |
+| --- | --- |
+| **ISTA-DASLab · GSQ-RCO** | IQ1\_S (1.50 bpw, 96.71 GiB), IQ1\_M (1.75 bpw, 112.73 GiB), IQ2\_XXS (2.00 bpw, 129.27 GiB) |
+
+組み込みサイドカー: **DSpark-3 MoE ドラフター**（7.92 GiB、デフォルトで適応的オン）、**Engram テーブル**（IQ4\_NL GGUF 103.0 GiB、Q8\_0 GGUF、または公式 1214 MXFP8 safetensors 189.1 GiB）、**Vision**（`mmproj-Q8_0` 0.48 GiB / `mmproj-BF16` 0.91 GiB）。
+
+NVIDIA、AMD、Intel Arc、Apple Silicon の **12 GiB 以上のグラフィックスカード**で GGUF から直接動作し、自動 RAM オーバーフローとホットエキスパート VRAM プールを備えます。
+
+[DeepSeek-V4.1-Flash-1214 モデルカード](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) · [ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)
+
+</details>
+
+<details>
+<summary><img src="../media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse-Glimmer 1.5 30B</b></summary>
+
+| 提供元 | 選択肢 |
+| --- | --- |
+| **ISTA-DASLab · おすすめ** | GSQ-RCO IQ2\_XS (10.23 GiB), IQ2\_S (10.99 GiB), IQ3\_XXS (11.76 GiB), IQ3\_S (12.52 GiB) |
+| **Unsloth** | NVFP4 (15.24 GiB), UD-Q4\_K\_XL (14.61 GiB), UD-IQ4\_XS, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0, BF16 |
+| **Meta** | INT4-Q4\_K (14.61 GiB) |
+
+組み込みサイドカー: **DFlash-2 ドラフター**（1.53 GiB）、**Vision**（1.91 GiB）。
+
+NVIDIA、AMD、Intel Arc、Apple Silicon に対応し、11〜32 GiB のグラフィックスカードに収まります。より小容量のカードでも RAM 併用で起動できます。
+
+**資料の言語が回答に混ざる場合**は、回答に使う言語と原文を残す箇所を指定してみてください。たとえば、中国語のエラー文をそのまま引用し、対処法を日本語で説明してほしいときは、依頼の末尾に次の指示を加えます。
+
+> 見出しと本文は日本語で書いてください。外国語の資料は自然な日本語に訳し、原文を併記しないでください。引用を求めた箇所、製品名、コマンドはそのまま残してください。
+
+[ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) · [Unsloth GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) · [Meta GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)
+
+</details>
+
+<details>
+<summary><img src="../media/models/mistral.svg" width="22" alt="" align="middle"> &nbsp;<b>Mistral 5 NemoChonk Nano</b></summary>
+
+| パック | サイズ | 対象 |
+| --- | --- | --- |
+| **Strata Ultra** | 47.22 GiB | フル品質（VRAM + RAM 合計 47 GiB） |
+| **Strata Compact** | 35.53 GiB | 小さめの構成（VRAM + RAM 合計 40 GiB） |
+
+オプションファイル: **DMTP-5 ドラフター**（1.00 GiB）、**Vision**（1.62 GiB）。
+
+8 GiB のグラフィックスカードから RAM や SSD の併用で起動でき、メモリが多いほど高速に動きます。
+
+[Hugging Face の Strata パック](https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata) · [エンジンガイド](../NEMOCHONK.md)
+
+</details>
 
 <details>
 <summary><img src="../media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
@@ -41,6 +91,24 @@
 **Unsloth:** UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS。
 
 どのパックも、6 GiB のグラフィックスカードまたは 16 GiB の Mac で起動でき、メモリが多いほど高速に動きます。
+
+**Qwen4で日本語の回答に別の言語が混ざるとき**は、翻訳や文案作成に次のシステム指示と会話例を併せて試してください。Qwen4-35B-A3B GSQ-RCO Q4_K_S（思考オフ、温度0）で50問を試したところ、他の言語が意図せず混ざる回答は減りましたが、完全には防げませんでした。
+
+```text
+あなたは日本語の編集者です。質問には直接答え、文案を求められたら、そのまま使える完成文だけを返します。不要な題名、前置き、総括は省きます。
+資料が外国語の場合、内容を理解してから日本の読者に自然な語彙と漢字で伝えます。原文の併記は求められた場合だけにします。引用の指定、固有名詞、製品名、識別子、コマンド、単位を守ります。
+日時、数量、条件、予定、否定の意味を変えません。書かれていない原因や処理状況を事実として付け加えません。提案は提案として示します。指定の文数・項目数・形式を優先します。
+見出しや表も含め、日本語で簡潔に書いてください。
+```
+
+APIで会話例を渡す場合は、システム指示の後に次の順で入れ、最後に実際の質問を追加します。
+
+- `user` 「服务已恢复，原因仍在调查中。」を利用者向けに一文で伝えてください。
+- `assistant` サービスは復旧しましたが、原因は引き続き調査中です。
+- `user` 「点検は完了していません」から分かることを簡潔にまとめてください。
+- `assistant` 点検はまだ終わっていません。点検を始めたかどうかや、異常の有無は不明です。
+
+翻訳後は、日付や条件が変わっていないか、見出しや本文に原文の語句が残っていないかを確認してください。たとえば、メールの「草稿箱」は「下書きフォルダー」と訳すと自然です。原文の併記が必要な場合は、依頼の中で明示してください。別の言語で回答させる場合は、このシステム指示と会話例を外してください。
 
 [Hugging Face の Strata パック](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)
 
@@ -72,6 +140,21 @@
 名前の数字は、そのパックが想定しているメモリ容量 (RAM) です。
 
 [Hugging Face の Hy4-Flash パック](https://huggingface.co/strata-engine/Hy4-Flash-Strata)
+
+</details>
+
+<details>
+<summary><img src="../media/models/ling.svg" width="22" alt="" align="middle"> &nbsp;<b>Ling 3.2 Air</b></summary>
+
+| パック | サイズ | 対象 |
+| --- | --- | --- |
+| **SQ-96** | 80.88 GiB | 96 GiB 以上の RAM、または 128 GiB のユニファイドメモリ |
+
+オプションファイル: **MTP ドラフター**（0.92 GiB）、**Vision**（0.81 GiB）。
+
+1つのパックで対応するすべてのパソコンで動作し、必要に応じてエキスパートをグラフィックスカード、RAM、SSD に配置します。
+
+[Hugging Face の Ling-3.2-Air パック](https://huggingface.co/strata-engine/Ling-3.2-Air-Strata)
 
 </details>
 
@@ -115,7 +198,7 @@ SQ-20 は 24 GiB、SQ-15 は 16 GiB、SQ-10 は 12 GiB のグラフィックス�
 
 アプリをインストールし、モデルを選んで、チャットを始めましょう。インストーラーはシステムごとに1つです。初回起動時に、アプリがお使いのグラフィックスカード用のエンジンをダウンロードします。[インストーラーのヘルプ](../INSTALL.md#the-app)。
 
-<sub>ファイル: `Strata-0.2.33-windows-x64-setup.exe` · `Strata-0.2.33-linux-x86_64.AppImage` · `Strata-0.2.33-macos-arm64.dmg`</sub>
+<sub>ファイル: `Strata-0.2.42-windows-x64-setup.exe` · `Strata-0.2.42-linux-x86_64.AppImage` · `Strata-0.2.42-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="../media/app-chat.png" width="900" alt="チャットとライブのコードプレビューを並べて表示した Strata デスクトップアプリ">
@@ -168,13 +251,14 @@ strata launch
 
 | 対応ハードウェア | ガイド |
 | --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 シリーズ** | [NVIDIA のセットアップ](../INSTALL.md#what-you-need) |
-| **AMD Radeon RX 7700 / 7800 / 7900、RX 9060 / 9070、AI PRO R9700** | [AMD のセットアップ](../AMD_HIP.md) |
-| **AMD Radeon RX 6800 / 6900 · 試験的** | [RX 6000 のセットアップ](../AMD_HIP.md#rdna2-gfx1030) |
-| **Intel Arc · Linux** | [Intel のセットアップ](../INTEL_ARC.md) |
-| **Apple Silicon · M1 以降** | [Mac のセットアップ](../MAC.md) |
-| **AMD Ryzen AI Max · Strix Halo** | [Strix Halo のセットアップ](../STRIX_HALO.md) |
-| **NVIDIA DGX Spark · Linux** | [DGX Spark のセットアップ](../DGX_SPARK_LINUX.md) |
+| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 シリーズ** · Windows & Linux | [NVIDIA のセットアップ](../INSTALL.md#what-you-need) |
+| **NVIDIA GTX 10 (Pascal)、Tesla P40、Tesla V100** · Windows & Linux | [旧世代の NVIDIA GPU](../OLDER_GPUS.md) · [V100](../NVIDIA_V100.md) |
+| **AMD Radeon RX 9060 / 9070 & AI PRO R9700 (RDNA 4)、RX 7600 / 7700 / 7800 / 7900 (RDNA 3)** · Windows & Linux | [AMD のセットアップ](../AMD_HIP.md) |
+| **AMD Radeon RX 6700 / 6800 / 6900 (RDNA 2)** · Windows & Linux | [RX 6000 のセットアップ](../AMD_HIP.md#rdna2-gfx1030) |
+| **AMD Ryzen AI Max · Strix Halo** · Windows & Linux | [Strix Halo のセットアップ](../STRIX_HALO.md) |
+| **Intel Arc Pro B70 / B シリーズ** · [Maxsun](https://www.maxsun.com/) · Windows & Linux | [Intel のセットアップ](../INTEL_ARC.md) |
+| **Apple Silicon · M1 以降** · macOS | [Mac のセットアップ](../MAC.md) |
+| **NVIDIA DGX Spark** · Linux ARM64 | [DGX Spark のセットアップ](../DGX_SPARK_LINUX.md) |
 
 <a id="using-it"></a>
 
@@ -200,6 +284,8 @@ strata launch
 <p align="center">
   <a href="https://heylinger.com"><picture><source media="(prefers-color-scheme: dark)" srcset="../media/sponsors/linger-logo-white.svg"><img src="../media/sponsors/linger-logo-color.svg" alt="Linger" title="Linger" width="130" align="middle"></picture></a>
   &nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://www.maxsun.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="../media/sponsors/maxsun-logo-white.png"><img src="../media/sponsors/maxsun-logo-color.png" alt="Maxsun" title="Maxsun" width="140" align="middle"></picture></a>
+  &nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://www.olares.com/one"><picture><source media="(prefers-color-scheme: dark)" srcset="../media/sponsors/olares-logo-white.svg"><img src="../media/sponsors/olares-logo-color.svg" alt="Olares" title="Olares" width="130" align="middle"></picture></a>
 </p>
 
@@ -223,6 +309,7 @@ Strata を支えてくださるすべての方に感謝します。
 <a href="https://github.com/Daisame"><img src="https://images.weserv.nl/?url=github.com/Daisame.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="Daisame" title="Daisame"></a>
 <a href="https://github.com/monta42"><img src="https://images.weserv.nl/?url=github.com/monta42.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="monta42" title="monta42"></a>
 <a href="https://github.com/sudocarlos"><img src="https://images.weserv.nl/?url=github.com/sudocarlos.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="sudocarlos" title="sudocarlos"></a>
+<a href="https://github.com/dronemapper-io"><img src="https://images.weserv.nl/?url=github.com/dronemapper-io.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="dronemapper-io" title="dronemapper-io"></a>
 
 <a href="https://github.com/ryan4yin"><img src="https://images.weserv.nl/?url=github.com/ryan4yin.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ryan4yin" title="ryan4yin"></a>
 <a href="https://github.com/themactep"><img src="https://images.weserv.nl/?url=github.com/themactep.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="themactep" title="themactep"></a>
@@ -238,6 +325,16 @@ Strata を支えてくださるすべての方に感謝します。
 <a href="https://github.com/chaitanyaprem"><img src="https://images.weserv.nl/?url=github.com/chaitanyaprem.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="chaitanyaprem" title="chaitanyaprem"></a>
 <a href="https://github.com/kazoob"><img src="https://images.weserv.nl/?url=github.com/kazoob.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="kazoob" title="kazoob"></a>
 <a href="https://github.com/ProPatte"><img src="https://images.weserv.nl/?url=github.com/ProPatte.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ProPatte" title="ProPatte"></a>
+<a href="https://github.com/gladkos"><img src="https://images.weserv.nl/?url=github.com/gladkos.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="gladkos" title="gladkos"></a>
+<a href="https://github.com/rafaelcpalmeida"><img src="https://images.weserv.nl/?url=github.com/rafaelcpalmeida.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="rafaelcpalmeida" title="rafaelcpalmeida"></a>
+<a href="https://github.com/sourcy"><img src="https://images.weserv.nl/?url=github.com/sourcy.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="sourcy" title="sourcy"></a>
+<a href="https://github.com/Airton2Junior"><img src="https://images.weserv.nl/?url=github.com/Airton2Junior.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="Airton2Junior" title="Airton2Junior"></a>
+<a href="https://github.com/Pyros32"><img src="https://images.weserv.nl/?url=github.com/Pyros32.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="Pyros32" title="Pyros32"></a>
+<a href="https://github.com/estokes"><img src="https://images.weserv.nl/?url=github.com/estokes.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="estokes" title="estokes"></a>
+<a href="https://github.com/dauphinas365"><img src="https://images.weserv.nl/?url=github.com/dauphinas365.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="dauphinas365" title="dauphinas365"></a>
+<a href="https://github.com/deepthinker2001"><img src="https://images.weserv.nl/?url=github.com/deepthinker2001.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="deepthinker2001" title="deepthinker2001"></a>
+<a href="https://github.com/Baztan64"><img src="https://images.weserv.nl/?url=github.com/Baztan64.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="Baztan64" title="Baztan64"></a>
+<a href="https://github.com/GillesN-68"><img src="https://images.weserv.nl/?url=github.com/GillesN-68.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="GillesN-68" title="GillesN-68"></a>
 <!-- supporters:end -->
 
 すべての支援者と Strata の支援方法は [SUPPORTERS.md](../../SUPPORTERS.md) をご覧ください。

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import copy
 import http.client
 import io
 import json
@@ -14,12 +15,13 @@ import sys
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import responses  # noqa: E402
-from serve.frontend import ChatTemplate  # noqa: E402
-from serve.responses import (ENCRYPTED_PREFIX, ResponsesError, collect, input_messages, prompt_made,  # noqa: E402
+from serve.frontend import ChatTemplate, Event, ToolCall  # noqa: E402
+from serve.responses import (Assembler, ENCRYPTED_PREFIX, ResponsesError, collect, input_messages, prompt_made,  # noqa: E402
                              prompt_tools, request_tools, client_found_tools, template_kwargs, text_format,
                              thread_title_events)
 from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
@@ -257,7 +259,7 @@ def tools_of(req):
 
 class CodexCompaction(unittest.TestCase):
     def setUp(self):
-        responses._kept_prompt_tools = (None, None)
+        responses._reset_kept_prompt_tools()
 
     def test_a_compaction_prompt_starts_as_its_conversations_last_prompt(self):
         turn = codex_request("turn", tools=TOOLS)
@@ -273,17 +275,21 @@ class CodexCompaction(unittest.TestCase):
         self.assertEqual(tools_of(req)[1], request_tools(turn)[0])   # a compaction leaves the entry as it was
 
     def test_another_conversation_never_gets_these_tools(self):
-        tools_of(codex_request("turn", A, TOOLS))
+        a = tools_of(codex_request("turn", A, TOOLS))[1]
         b = tools_of(codex_request("turn", B, OTHER_TOOLS))[1]
-        self.assertIsNone(tools_of(codex_request("compaction", A))[1])    # one entry, B's: A reads again
+        self.assertEqual(tools_of(codex_request("compaction", A))[1], a)  # parallel conversations keep their own tools
         self.assertEqual(tools_of(codex_request("compaction", B))[1], b)
         for other in (("019a-b", "019a-sub"),            # a sub-agent: the root's session, its own thread
                       ("019a-fork", "019a-fork")):        # a fork, or an ephemeral fork (same prompt_cache_key)
             self.assertIsNone(tools_of(codex_request("compaction", other))[1])
-        self.assertEqual(tools_of(codex_request("compaction", B))[1], b)  # and they changed nothing
-        tools_of(codex_request("turn", A, TOOLS))
-        self.assertIsNone(tools_of(codex_request("compaction", B))[1])    # A's turn came last: B reads again
-        self.assertEqual(tools_of(codex_request("compaction", A))[1], request_tools({"tools": TOOLS})[0])
+        self.assertEqual(tools_of(codex_request("compaction", A))[1], a)  # and they changed nothing
+        self.assertEqual(tools_of(codex_request("compaction", B))[1], b)
+        tools_of(codex_request("turn", A, OTHER_TOOLS))
+        self.assertEqual(tools_of(codex_request("compaction", A))[1], b)  # A updated its own tools ...
+        self.assertEqual(tools_of(codex_request("compaction", B))[1], b)  # ... without disturbing B
+        tools_of(codex_request("turn", A))
+        self.assertIsNone(tools_of(codex_request("compaction", A))[1])    # A's no-tools turn clears only A's entry
+        self.assertEqual(tools_of(codex_request("compaction", B))[1], b)
 
     def test_requests_that_are_not_a_codex_compaction_are_rendered_as_sent(self):
         tools_of(codex_request("turn", tools=TOOLS))
@@ -351,6 +357,102 @@ class CodexCompaction(unittest.TestCase):
                                                     "thread_id": "019a-a"})}
         self.assertEqual(tools_of(codex_request("compaction", meta=odd)), (None, None))   # not a compaction: as sent
 
+    def test_compaction_cache_evicts_oldest_beyond_limit(self):
+        limit = responses._KEPT_PROMPT_TOOLS_MAX
+        expected = {}
+        for i in range(limit):
+            conv = (f"019a-lru-{i}", f"019a-lru-{i}")
+            t = [{"type": "function", "name": f"tool_{i}", "description": f"Tool {i}.", "strict": False,
+                  "parameters": {"type": "object", "properties": {}}}]
+            expected[conv] = tools_of(codex_request("turn", conv, t))[1]
+        first = ("019a-lru-0", "019a-lru-0")
+        second = ("019a-lru-1", "019a-lru-1")
+        # Touching the oldest entry promotes it so the second-oldest is evicted instead.
+        self.assertEqual(tools_of(codex_request("compaction", first))[1], expected[first])
+        extra = (f"019a-lru-{limit}", f"019a-lru-{limit}")
+        extra_t = [{"type": "function", "name": f"tool_{limit}", "description": "Extra.", "strict": False,
+                    "parameters": {"type": "object", "properties": {}}}]
+        expected[extra] = tools_of(codex_request("turn", extra, extra_t))[1]
+        self.assertEqual(len(responses._kept_prompt_tools_lru), limit)
+        self.assertIsNone(tools_of(codex_request("compaction", second))[1])
+        self.assertEqual(tools_of(codex_request("compaction", first))[1], expected[first])
+        self.assertEqual(tools_of(codex_request("compaction", extra))[1], expected[extra])
+        for i in range(2, limit):
+            conv = (f"019a-lru-{i}", f"019a-lru-{i}")
+            self.assertEqual(tools_of(codex_request("compaction", conv))[1], expected[conv])
+
+    def test_compaction_cache_evicts_oldest_when_byte_budget_exceeded(self):
+        c0 = ("019a-bytes-0", "019a-bytes-0")
+        c1 = ("019a-bytes-1", "019a-bytes-1")
+        c2 = ("019a-bytes-2", "019a-bytes-2")
+        make_tools = lambda i: [{"type": "function", "name": f"btool_{i}", "description": "x" * 120, "strict": False,
+                                 "parameters": {"type": "object", "properties": {}}}]
+        sample_bytes = len(json.dumps(request_tools({"tools": make_tools(0)})[0]).encode("utf-8"))
+        # Budget fits 2 entries, not 3.
+        with mock.patch.object(responses, "_KEPT_PROMPT_TOOLS_MAX_BYTES", sample_bytes * 2 + 16):
+            t0 = tools_of(codex_request("turn", c0, make_tools(0)))[1]
+            t1 = tools_of(codex_request("turn", c1, make_tools(1)))[1]
+            # Touch c0 so c1 becomes the LRU entry before inserting c2.
+            self.assertEqual(tools_of(codex_request("compaction", c0))[1], t0)
+            t2 = tools_of(codex_request("turn", c2, make_tools(2)))[1]
+            self.assertIsNone(tools_of(codex_request("compaction", c1))[1])
+            self.assertEqual(tools_of(codex_request("compaction", c0))[1], t0)
+            self.assertEqual(tools_of(codex_request("compaction", c2))[1], t2)
+            self.assertLessEqual(responses._kept_prompt_tools_bytes, sample_bytes * 2 + 16)
+            self.assertEqual(len(responses._kept_prompt_tools_lru), 2)
+
+    def test_compaction_cache_skips_oversized_entry_without_evicting_others(self):
+        small_a = [{"type": "function", "name": "small_a", "description": "ok", "strict": False,
+                    "parameters": {"type": "object", "properties": {}}}]
+        small_b = [{"type": "function", "name": "small_b", "description": "ok", "strict": False,
+                    "parameters": {"type": "object", "properties": {}}}]
+        huge = [{"type": "function", "name": "huge", "description": "z" * 1024, "strict": False,
+                 "parameters": {"type": "object", "properties": {}}}]
+        c = ("019a-c", "019a-c")
+        small_bytes = len(json.dumps(request_tools({"tools": small_a})[0]).encode("utf-8"))
+        with mock.patch.object(responses, "_KEPT_PROMPT_TOOLS_MAX_BYTES", small_bytes * 3):
+            tools_of(codex_request("turn", A, small_a))
+            want_b = tools_of(codex_request("turn", B, small_b))[1]
+            # Oversized entry for C is skipped without evicting A or B.
+            tools_of(codex_request("turn", c, huge))
+            self.assertIsNone(tools_of(codex_request("compaction", c))[1])
+            self.assertEqual(tools_of(codex_request("compaction", B))[1], want_b)
+            # Oversized update for A drops A's stale entry without evicting B.
+            tools_of(codex_request("turn", A, huge))
+            self.assertIsNone(tools_of(codex_request("compaction", A))[1])
+            self.assertEqual(tools_of(codex_request("compaction", B))[1], want_b)
+            self.assertEqual(responses._kept_prompt_tools_bytes, len(json.dumps(want_b).encode("utf-8")))
+
+    def test_compaction_cache_concurrent_access_preserves_isolation(self):
+        """Concurrent prompt_made/prompt_tools calls across distinct conversations stay consistent and isolated."""
+        n_threads = 8
+        barrier = threading.Barrier(n_threads)
+        errors = []
+
+        def worker(idx):
+            conv = (f"019a-mt-{idx}", f"019a-mt-{idx}")
+            t = [{"type": "function", "name": f"mt_tool_{idx}", "description": f"Thread {idx}.", "strict": False,
+                  "parameters": {"type": "object", "properties": {}}}]
+            want = request_tools({"tools": t})[0]
+            try:
+                barrier.wait(timeout=5.0)
+                for _ in range(100):
+                    prompt_made(codex_request("turn", conv, t), want)
+                    got = prompt_tools(codex_request("compaction", conv), None)
+                    if got != want:
+                        errors.append((idx, got, want))
+                        return
+            except Exception as exc:
+                errors.append((idx, repr(exc)))
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=10.0)
+            self.assertFalse(th.is_alive())
+        self.assertEqual(errors, [])
+
 
 class NoLeakedSampler(unittest.TestCase):
     """Test isolation: a stopped server stops its hardware sampler.  Every Service these tests started used to leave one
@@ -395,7 +497,7 @@ class Server(unittest.TestCase):
                           headers={"Content-Type": "application/json", **(headers or {})})
                 r = self.response = c.getresponse()
                 raw = r.read().decode()
-            if r.getheader("Content-Type") == "text/event-stream":
+            if (r.getheader("Content-Type") or "").startswith("text/event-stream"):
                 events = []
                 for block in raw.split("\n\n"):
                     lines = block.strip().splitlines()
@@ -1129,7 +1231,7 @@ class CodexCompactionOverHttp(Server):
 
     def setUp(self):
         super().setUp()
-        responses._kept_prompt_tools = (None, None)
+        responses._reset_kept_prompt_tools()
         self.svc.codex_compaction_cache = True       # opt-in (#924)
         self.parser_tools = []
         run = self.svc.run
@@ -1322,6 +1424,145 @@ class ServerCancel(Server):
         self.assertNotIn("malformed", log)
         self.assertNotIn("Traceback", log)
         self.assertEqual(state, "error")                 # the 503 nobody reads: known, and named in the pull request
+
+
+class AssemblerSnapshots(unittest.TestCase):
+    """Bounded shallow cloning in Assembler produces the exact same event stream and isolation as copy.deepcopy."""
+
+    @staticmethod
+    def _sample_request():
+        tools = [
+            *TOOLS,
+            {"type": "custom", "name": "apply_patch", "description": "Edit files."},
+            {"type": "tool_search", "execution": "client", "description": "Find tools."},
+            *[{"type": "function", "name": f"fn_{i}", "description": f"Function {i}.", "strict": False,
+               "parameters": {"type": "object", "properties": {"arg": {"type": "string", "enum": ["a", "b"]}}}}
+              for i in range(8)],
+        ]
+        return {
+            "model": "m",
+            "instructions": "You are helpful.",
+            "reasoning": {"effort": "medium", "summary": None},
+            "tools": tools,
+            "metadata": {"session": "s1"},
+            "text": {"format": {"type": "text"}},
+            "temperature": 0.2,
+            "top_p": 0.9,
+            "max_output_tokens": 512,
+        }
+
+    @staticmethod
+    def _run_sequence(asm_cls, mode: str):
+        req = AssemblerSnapshots._sample_request()
+        names = {
+            "exec_command": (None, "exec_command", "function"),
+            "apply_patch": (None, "apply_patch", "custom"),
+            "tool_search": (None, "tool_search", "tool_search"),
+        }
+        seq = {"n": 0}
+
+        def fixed_id(prefix):
+            seq["n"] += 1
+            return f"{prefix}_{seq['n']}"
+
+        with mock.patch.object(responses, "new_id", side_effect=fixed_id), \
+                mock.patch.object(responses.time, "time", return_value=1700000000):
+            asm = asm_cls(req, "m", 120, names, encrypted=True)
+            events = []
+            events += asm.start()
+            events.append(asm.in_progress())
+            events += asm.feed(Event("reasoning", "plan "))
+            events += asm.feed(Event("reasoning", "step"))
+            events += asm.feed(Event("content", "Hello "))
+            events += asm.feed(Event("content", "world"))
+            fc = ToolCall("exec_command", {"cmd": "ls"}, id="call_fc_1")
+            events += asm.feed(Event("tool_start", call=fc))
+            events += asm.feed(Event("tool_args", text='{"cmd":', call=fc))
+            events += asm.feed(Event("tool_args", text='"ls"}', call=fc))
+            events += asm.feed(Event("tool_call", call=fc))
+            ctc = ToolCall("apply_patch", {"input": "*** Begin Patch\n"}, id="call_ctc_1")
+            events += asm.feed(Event("tool_start", call=ctc))
+            events += asm.feed(Event("tool_call", call=ctc))
+            tsc = ToolCall("tool_search", {"query": "read", "paths": ["a/b.py"]}, id="call_tsc_1")
+            events += asm.feed(Event("tool_start", call=tsc))
+            events += asm.feed(Event("tool_call", call=tsc))
+            done = {"finish": "length" if mode == "incomplete" else "stop",
+                    "prompt_tokens": 120, "reused": 80, "completion_tokens": 45, "reasoning_tokens": 12}
+            if mode == "failed":
+                events.append(asm.failed("engine interrupted", "server_error"))
+            else:
+                events += asm.finish(done)
+        return asm, events
+
+    def test_event_stream_matches_deepcopy_baseline(self):
+        class DeepCopyAssembler(Assembler):
+            @staticmethod
+            def _clone_part(part: dict) -> dict:
+                return copy.deepcopy(part)
+
+            @classmethod
+            def _clone_item(cls, item: dict) -> dict:
+                return copy.deepcopy(item)
+
+            def snapshot(self) -> dict:
+                return copy.deepcopy(self.response)
+
+        for mode in ("completed", "incomplete", "failed"):
+            with self.subTest(mode=mode):
+                _, shallow_events = self._run_sequence(Assembler, mode)
+                _, deep_events = self._run_sequence(DeepCopyAssembler, mode)
+                self.assertEqual(shallow_events, deep_events)
+
+    def test_emitted_snapshots_and_items_stay_isolated_after_subsequent_mutations(self):
+        asm, events = self._run_sequence(Assembler, "completed")
+        created = events[0]
+        self.assertEqual(created["type"], "response.created")
+        self.assertEqual(created["response"]["status"], "in_progress")
+        self.assertEqual(created["response"]["output"], [])
+        self.assertIsNone(created["response"]["usage"])
+        self.assertNotIn("completed_at", created["response"])
+
+        keepalive = events[2]
+        self.assertEqual(keepalive["type"], "response.in_progress")
+        self.assertEqual(keepalive["response"]["output"], [])
+
+        added_items = [e for e in events if e["type"] == "response.output_item.added"]
+        done_items = [e for e in events if e["type"] == "response.output_item.done"]
+        self.assertEqual(len(added_items), 5)
+        self.assertEqual(len(done_items), 5)
+        # Reasoning item: added snapshot stays in_progress with empty text and no encrypted_content.
+        self.assertEqual(added_items[0]["item"]["status"], "in_progress")
+        self.assertEqual(added_items[0]["item"]["content"][0]["text"], "")
+        self.assertNotIn("encrypted_content", added_items[0]["item"])
+        self.assertEqual(done_items[0]["item"]["status"], "completed")
+        self.assertEqual(done_items[0]["item"]["content"][0]["text"], "plan step")
+        self.assertTrue(done_items[0]["item"]["encrypted_content"].startswith(ENCRYPTED_PREFIX))
+        # Message item & content part: added snapshots remain empty after streaming & closing.
+        self.assertEqual(added_items[1]["item"]["status"], "in_progress")
+        self.assertEqual(added_items[1]["item"]["content"], [])
+        part_added = next(e for e in events if e["type"] == "response.content_part.added")
+        part_done = next(e for e in events if e["type"] == "response.content_part.done")
+        self.assertEqual(part_added["part"]["text"], "")
+        self.assertEqual(part_done["part"]["text"], "Hello world")
+        # Function / custom / tool_search calls: added snapshots keep empty payloads.
+        self.assertEqual(added_items[2]["item"]["arguments"], "")
+        self.assertEqual(done_items[2]["item"]["arguments"], '{"cmd":"ls"}')
+        self.assertEqual(added_items[3]["item"]["input"], "")
+        self.assertEqual(done_items[3]["item"]["input"], "*** Begin Patch\n")
+        self.assertEqual(added_items[4]["item"]["arguments"], {})
+        self.assertEqual(done_items[4]["item"]["arguments"], {"query": "read", "paths": ["a/b.py"]})
+
+        # Caller mutation of the final response snapshot must not leak back into Assembler or earlier events.
+        final_resp = events[-1]["response"]
+        final_resp["output"][1]["content"][0]["text"] = "mutated"
+        final_resp["output"][1]["content"][0]["annotations"].append({"x": 1})
+        final_resp["output"][4]["arguments"]["paths"].append("mutated.py")
+        final_resp["usage"]["input_tokens_details"]["cached_tokens"] = 999
+        self.assertEqual(asm.response["output"][1]["content"][0]["text"], "Hello world")
+        self.assertEqual(asm.response["output"][1]["content"][0]["annotations"], [])
+        self.assertEqual(asm.response["output"][4]["arguments"]["paths"], ["a/b.py"])
+        self.assertEqual(asm.response["usage"]["input_tokens_details"]["cached_tokens"], 80)
+        self.assertEqual(done_items[1]["item"]["content"][0]["text"], "Hello world")
 
 
 if __name__ == "__main__":

@@ -13,6 +13,8 @@
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/kernels/native_router.hpp"
+#include "../qwen4_bmg.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +27,64 @@ namespace k = strata::kernels;
 
 namespace {
 void ck(dpct::err0 e, const char *w) {
+}
+// The fused launch must leave every word exactly as the existing two launches do,
+// including the unused tail of larger verification windows and the missing-slot error.
+bool qwen4_route_plan(sycl::queue& q) {
+    if (!strata::qwen4_bmg::verify(q.get_device())) return true;
+    strata::qwen4_bmg::resident_serving.store(true, std::memory_order_relaxed);
+    struct Result {
+        alignas(8) int32_t plan[640];
+        int32_t ids[64];
+        float weights[64];
+        uint32_t error;
+    };
+    struct Fixture {
+        Result separate, fused;
+        float logits[8 * 256];
+        int32_t residency[256];
+        unsigned long long offsets[256];
+        uint8_t cache[256 * 64];
+    };
+    auto* f = sycl::malloc_shared<Fixture>(1, q);
+    if (!f) return false;
+    bool ok = true;
+    for (int rows = 1; rows <= 8; ++rows) {
+        const int capacity = rows % 2 ? rows * 8 : 64;
+        for (int distribution = 0; distribution < 3; ++distribution) {
+            for (bool missing : {false, true}) {
+                std::memset(&f->separate, 0xab, sizeof(Result));
+                f->separate.error = 0;
+                f->fused = f->separate;
+                for (int i = 0; i < 256; ++i) {
+                    for (int row = 0; row < rows; ++row)
+                        f->logits[256 * row + i] = distribution == 0 ? 0.f : distribution == 1 ?
+                            float(((i + row) * 23) % 61) : float(i % 32 == row);
+                    f->residency[i] = missing ? -1 : (i * 37 + 11) % 256;
+                    f->offsets[i] = (255 - i) * 64;
+                }
+                const auto* offsets = distribution == 1 ? nullptr : f->offsets;
+                auto& a = f->separate;
+                k::native_router_topk(f->logits, a.ids, a.weights, 256, 8, rows, &q);
+                k::resident_plan(a.ids, rows * 8, 8, f->residency, 256, f->cache, offsets, 64,
+                                 a.plan, capacity, nullptr, 0, &q, &a.error);
+                auto& b = f->fused;
+                k::Qwen4RoutePlan plan{f->residency, f->cache, offsets, 64, b.plan, capacity, &b.error};
+                if (rows == 1) k::native_router_plan_one(f->logits, b.ids, b.weights, plan, &q);
+                else k::native_router_plan_many(f->logits, b.ids, b.weights, rows, plan, &q);
+                q.wait_and_throw();
+                if (std::memcmp(a.plan, b.plan, sizeof(a.plan)) || std::memcmp(a.ids, b.ids, sizeof(a.ids)) ||
+                    std::memcmp(a.weights, b.weights, sizeof(a.weights)) || a.error != b.error ||
+                    b.error != unsigned(missing)) {
+                    std::fprintf(stderr, "Qwen4 fused route/plan mismatch: rows=%d logits=%d missing=%d\n",
+                                 rows, distribution, int(missing));
+                    ok = false;
+                }
+            }
+        }
+    }
+    sycl::free(f, q);
+    return ok;
 }
 }  // namespace
 
@@ -221,7 +281,7 @@ int main() {
     }
 
     std::printf("resident_plan: %d cases, %d failures\n", cases, bad);
-    if (bad) return 1;
+    if (bad || !qwen4_route_plan(dpct::get_in_order_queue())) return 1;
     std::printf("resident_plan_parity OK\n");
     return 0;
 }

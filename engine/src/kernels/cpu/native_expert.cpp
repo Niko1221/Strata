@@ -286,7 +286,7 @@ bool iq256_supported(int type) noexcept {
     return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23;
 }
 
-bool kq256_supported(int type) noexcept { return type == 12 || type == 7 || type == 8; }
+bool kq256_supported(int type) noexcept { return type == 12 || type == 14 || type == 7 || type == 8; }
 bool kq512_supported(int type) noexcept { return type == 12 || type == 13 || type == 14 || type == 7 || type == 8; }
 // STRATA_RDNA23's int8 CPU expert (kq_avx512.cpp i8_cpu_avx512_*): those kernels are compiled for AVX-512 F/BW/VL/DQ/VNNI/VBMI, so the CPU must
 // have all of them (cpu_avx512_ok(); VNNI alone, as on a Cascade Lake with STRATA_VNNI_TIER=1, is not enough), and the answer comes from here,
@@ -435,10 +435,16 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         err = "native experts: " STRATA_POOL_LIB " cannot quantize an activation for this layer";
         return false;
     }
-    if ((tq_g ? n_embd % kTqBlock : n_embd % blck_size_of(gu_type)) ||
-        (tq_d ? n_ff % kTqBlock : n_ff % blck_size_of(d_type)) ||
-        n_embd % blck_size_of(vdt_g) || n_ff % blck_size_of(vdt_d)) {
-        err = "native experts: expert geometry is not whole blocks";
+    const int64_t b_g = tq_g ? kTqBlock : (int64_t) blck_size_of(gu_type);
+    const int64_t b_d = tq_d ? kTqBlock : (int64_t) blck_size_of(d_type);
+    const int64_t b_ag = (int64_t) blck_size_of(vdt_g);
+    const int64_t b_ad = (int64_t) blck_size_of(vdt_d);
+    if (n_embd <= 0 || n_ff <= 0 || b_g <= 0 || b_d <= 0 || b_ag <= 0 || b_ad <= 0 ||
+        (n_embd % b_g) != 0 || (n_ff % b_d) != 0 || (n_embd % b_ag) != 0 || (n_ff % b_ad) != 0) {
+        err = "native experts: expert geometry (" + std::to_string(n_embd) + "x" + std::to_string(n_ff) +
+              ") is not whole blocks for types " + std::to_string(gu_type) + "/" + std::to_string(d_type) +
+              " (block sizes " + std::to_string(b_g) + "/" + std::to_string(b_d) +
+              "; check that the engine binary matches this model family)";
         return false;
     }
     f.gu_type = gu_type;
@@ -781,7 +787,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         return;
     }
     // KQ matches the ggml AVX2/FMA dot; other builds keep their own singleton arithmetic.
-    if (kq && f.gu_type == 12 && nt >= 2 &&
+    if (kq && (f.gu_type == 12 || f.gu_type == 14) && nt >= 2 &&
         (Arithmetic == NativeArithmetic::Default || (flavour_avx2()))) {   // one token: ggml's own dot below (the same bits, less overhead)
         kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
@@ -802,6 +808,10 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
             if (avx512 && flavour_avx2() &&
                 (f.gu_type == 18 || f.gu_type == 21 || f.gu_type == 22) && iq512_reference_ok(f.gu_type)) {
                 iq512_reference_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+                return;
+            }
+            if (avx2 && flavour_avx2() && !flavour_avx512() && f.tail_off == 0 && iq256x_supported(f.gu_type)) {
+                iq256x_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
                 return;
             }
 #endif
@@ -867,6 +877,11 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         for (; r + 4 <= r1; r += 4) {
             const uint8_t* gr = blob + (size_t) r * f.gu_row;
             const uint8_t* ur = blob + f.up_off + (size_t) r * f.gu_row;
+            if (pf_rows > 0 && r + pf_rows < r1) {
+                const int pf_n = std::min(4, r1 - (r + pf_rows));
+                row_prefetch_range(gr + (size_t) pf_rows * f.gu_row, (size_t) pf_n * f.gu_row, pf_hint);
+                row_prefetch_range(ur + (size_t) pf_rows * f.gu_row, (size_t) pf_n * f.gu_row, pf_hint);
+            }
             for (int t = 0; t < nt; ++t) {
                 float g4[4], u4[4];
                 x4->fn(n, g4, gr, f.gu_row, act[t]);
@@ -896,8 +911,13 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
             float g = 0.f, u = 0.f;
             dot.dot(n, &g, gr, act[t]);
             dot.dot(n, &u, ur, act[t]);
+#if defined(__aarch64__) || defined(_M_ARM64)
             const float gs = *static_cast<volatile const float*>(&g) * sg;
             const float us = *static_cast<volatile const float*>(&u) * su;
+#else
+            const float gs = g * sg;
+            const float us = u * su;
+#endif
             ff[t][r] = (gs / (1.f + std::exp(-gs))) * us;
         }
     }
@@ -941,8 +961,8 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         kq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1, rdna23_cpu);
         return;
     }
-    if (cpu_avx2_ok() && kq && nt >= 2 && (f.d_type == 7 || f.d_type == 8) &&
-        (Arithmetic == NativeArithmetic::Default || (flavour_avx2()))) {   // Q5_1 / Q8_0 down: bit-exact, any group size
+    if (cpu_avx2_ok() && kq && nt >= 2 && (f.d_type == 7 || f.d_type == 8 || f.d_type == 14) &&
+        (Arithmetic == NativeArithmetic::Default || (flavour_avx2()))) {   // Q5_1 / Q8_0 / Q6_K down: bit-exact, any group size
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
@@ -966,6 +986,42 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         }
 #endif
     }
+#if defined(__x86_64__) || defined(_M_X64)
+    // R18: AVX-512 VNNI multi-token IQ down rows (IQ2_XXS/IQ2_XS/IQ3_XXS/IQ3_S/IQ2_S).
+    // STRATA_IQ512_DOWN=1: iq512x_rows (bit-exact with ggml-cpu dot at any nt >= STRATA_IQ512_DOWN_MIN, default 2).
+    // STRATA_IQ512_DOWN=2: iq512_rows (16-lane AVX-512, nt >= STRATA_IQ512_DOWN_MIN, default 2).
+    static const int iq512_down_mode = [] {
+        if (!cpu_avx512_ok()) return 0;
+        const char* v = std::getenv("STRATA_IQ512_DOWN");
+        return v ? std::atoi(v) : 0;
+    }();
+    static const int iq512_down_min = [] {
+        const char* v = std::getenv("STRATA_IQ512_DOWN_MIN");
+        return v ? std::atoi(v) : 2;
+    }();
+    if (iq512_down_mode > 0 && f.tail_off == 0 && nt >= iq512_down_min && f.d_type > 0 && f.d_type < 32 &&
+        (f.d_type == 16 || f.d_type == 17 || f.d_type == 18 || f.d_type == 21 || f.d_type == 22)) {
+        if (iq512_down_mode == 2 && Arithmetic == NativeArithmetic::Default && iq512_supported(f.d_type)) {
+            iq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+            return;
+        }
+        if (iq512_down_mode == 1 && iq512x_supported(f.d_type)) {
+            static std::atomic<int> x512_down_cache[32] = {
+                -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+                -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+            };
+            int ok = x512_down_cache[f.d_type].load(std::memory_order_acquire);
+            if (ok < 0) {
+                ok = x512_one_ok(f.d_type) ? 1 : 0;
+                x512_down_cache[f.d_type].store(ok, std::memory_order_release);
+            }
+            if (ok == 1) {
+                iq512x_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+                return;
+            }
+        }
+    }
+#endif
     // the older-CPU tier: IQ4_NL and Q2_0 down rows in 128-bit (ggml-cpu's dots for both are scalar here)
     static const bool avx1 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("STRATA_NO_IQ128") == nullptr;
     if (avx1 && iq128_down_supported(f.d_type)) {
@@ -987,6 +1043,21 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     }
     const Tr dot = traits(f.d_type);
 #if defined(STRATA_OWN_CPU_QUANT)
+    // Bit-exact multi-token down rows (e.g., IQ3_S): decodes each weight block once per 4-token tile (1.5x-2.0x over 1-token opt, 2.8x-3.8x over baseline).
+    if (nt >= 2 && (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
+        if (const strata::quant::DotMtKernel* mt =
+                strata::quant::dot_mt_kernel((strata::quant::Type) f.d_type, strata::quant::Arith::Avx2)) {
+            mt->fn(n, blob + f.down_off, f.d_row, hq, nt, out, r0, r1, sd);
+            return;
+        }
+    }
+    static const bool avx2_iq_down = cpu_avx2_ok() && std::getenv("STRATA_NO_IQ256") == nullptr;
+    if (avx2_iq_down && nt >= 2 && f.tail_off == 0 &&
+        (Arithmetic == NativeArithmetic::Default || (flavour_avx2() && !flavour_avx512())) &&
+        iq256x_supported(f.d_type)) {
+        iq256x_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        return;
+    }
     static const int x4_mode = strata::quant::dot_x4_mode(std::getenv("STRATA_DOT_X4"), std::getenv("STRATA_NO_DOT_X4"));   // see native_gu_rows_impl
     const strata::quant::DotX4Kernel* x4 =
         (strata::quant::dot_x4_enabled(x4_mode, nt) && (Arithmetic == NativeArithmetic::Default || flavour_avx2()))
@@ -1003,6 +1074,10 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     if (x4 != nullptr) {
         for (; r + 4 <= r1; r += 4) {
             const uint8_t* dr = blob + f.down_off + (size_t) r * f.d_row;
+            if (pf_rows > 0 && r + pf_rows < r1) {
+                const int pf_n = std::min(4, r1 - (r + pf_rows));
+                row_prefetch_range(dr + (size_t) pf_rows * f.d_row, (size_t) pf_n * f.d_row, pf_hint);
+            }
             for (int t = 0; t < nt; ++t) {
                 float s4[4];
                 x4->fn(n, s4, dr, f.d_row, hq[t]);

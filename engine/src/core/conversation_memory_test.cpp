@@ -1,7 +1,10 @@
 #include "strata/core/conversation_memory.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <sstream>
@@ -112,6 +115,49 @@ void evict_for_ram_cases() {
                                              need + floor, (uint64_t) 1 * GiB);
         check(!ur.cannot_help && ur.evicted == 1, "#2253: an unknown reading is not taken for a shortfall");
     }
+    {   // #9664: make_room's victims are still with the SSD writer; their memory is back once each is written
+        size_t settles = 0;
+        // `writing`: the writer's images, given back one per settle() in order (false once none is left)
+        auto run9664 = [&](FakeRam& m, std::vector<uint64_t> writing) {
+            uint64_t evictable = 0, settling = 0;
+            for (size_t b : m.parked) evictable += b;
+            for (uint64_t b : writing) settling += b;
+            return evict_for_ram([&] { return m.admit(need, floor); }, [&] { return m.last; }, [&] { return m.evict(); }, 4,
+                                 need + floor, evictable, settling, [&, writing]() mutable {
+                                     if (writing.empty()) return false;
+                                     ++settles;
+                                     m.avail += writing.front();
+                                     writing.erase(writing.begin());
+                                     return true;
+                                 });
+        };
+        FakeRam m{4 * GiB, {}, 1.0, {}};   // short by 1 GiB, nothing parked, 1 GiB and 512 MiB being written
+        const EvictForRam r = run9664(m, {GiB, 512 * MiB});
+        check(r.fits && r.evicted == 0 && !r.cannot_help && settles == 1,
+              "#9664: a shortfall the writer's bytes cover waits for the writer and fits");
+        check(settles == 1, "#9664: it admits once the first image is back, without waiting for the second");
+        settles = 0;
+        FakeRam s{4 * GiB, {}, 1.0, {}};   // short by 1 GiB, 512 MiB being written: waiting cannot make it
+        const EvictForRam x = run9664(s, {512 * MiB});
+        check(!x.fits && x.cannot_help && x.short_by == GiB && settles == 0,
+              "#9664: a shortfall beyond the writer's bytes is refused at once, without waiting");
+        settles = 0;
+        FakeRam e{4 * GiB, {GiB, GiB}, 1.0, {}};   // what is parked covers it: the eviction loop runs as before
+        const EvictForRam y = run9664(e, {GiB});
+        check(y.fits && y.evicted == 1 && settles == 0, "#9664: a shortfall the parked ones cover evicts as before");
+        settles = 0;
+        // short by 1.5 GiB, 1 GiB parked, 512 MiB being written: the writer's bytes first, then one eviction for the rest
+        FakeRam w{3 * GiB + 512 * MiB, {GiB}, 1.0, {}};
+        const EvictForRam z = run9664(w, {512 * MiB});
+        check(z.fits && z.evicted == 1 && !z.cannot_help && settles == 1 && w.parked.empty(),
+              "#9664: the writer and the parked ones together cover it: wait, then evict, and it fits");
+        settles = 0;
+        // short by 1.5 GiB, 1 GiB parked, 2 x 1 GiB being written: the writer alone makes it, the parked one stays
+        FakeRam k{3 * GiB + 512 * MiB, {GiB}, 1.0, {}};
+        const EvictForRam q = run9664(k, {GiB, GiB});
+        check(q.fits && q.evicted == 0 && settles == 2 && k.parked.size() == 1,
+              "#9664: what the writer gives back is used before any parked conversation is evicted");
+    }
     {   // an unknown reading never fits and never counts as no-progress
         FakeRam m{4 * GiB, {GiB}, 1.0, {}};
         const EvictForRam r = evict_for_ram([&] { m.last.reset(); return false; }, [&] { return m.last; }, [&] { return m.evict(); }, 4);
@@ -139,6 +185,16 @@ int main() {
     std::istringstream broken("MemAvailable: 123 kB\n");
     broken.setstate(std::ios::badbit);
     check(!conversation_mem_available(broken), "I/O failure declines admission");
+    // CMA pages per zone (Kexec HandOver's scratch on Ubuntu's 7.0 kernels: meminfo's CmaTotal 0, the zones 17.4 GiB on a 121 GiB PC)
+    std::istringstream kho("Node 0, zone    DMA32\n  pages free     681679\n        managed  684277\n        cma      209408\n"
+                           "    nr_free_cma  209408\nNode 0, zone   Normal\n  pages free     30367181\n        cma      4357632\n"
+                           "    nr_free_cma  4243026\n");
+    check(cma_pages_from_zoneinfo(kho) == 209408ULL + 4357632ULL, "every zone's cma pages are summed (nr_free_cma is not)");
+    std::istringstream no_cma("Node 0, zone   Normal\n  pages free     30367181\n        managed  31152435\n");
+    check(cma_pages_from_zoneinfo(no_cma) == 0, "no cma line (a kernel without CMA): 0");
+    std::istringstream bad_cma("        cma      12x\n");
+    check(cma_pages_from_zoneinfo(bad_cma) == 0, "a malformed cma line: 0");
+    check(cma_total_bytes("/no/such/zoneinfo", "/no/such/meminfo") == 0, "no files (not Linux): 0");
     check(!conversation_memory_admit({}, 0, 0), "unknown fails closed even with zero floor");
     check(conversation_memory_admit(100, 40, 60), "exact allocation plus floor fits");
     check(!conversation_memory_admit(99, 40, 60), "one byte below required memory rejected");
@@ -171,6 +227,40 @@ int main() {
     check(GlobalMemoryStatusEx(&physical) != 0, "Windows physical-memory API is available");
     check(available.has_value() && *available <= physical.ullTotalPhys,
           "Windows provider returns a known, physically bounded sample");
+#endif
+#if defined(__linux__)
+    {
+        namespace fs = std::filesystem;
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const fs::path tmp = fs::temp_directory_path() / ("strata-conv-mem-cg-" + std::to_string(stamp));
+        const fs::path sys_cg = tmp / "sys_cg";
+        const fs::path colab_cg = tmp / "colab_cg";
+        fs::create_directories(sys_cg);
+        fs::create_directories(colab_cg);
+        std::ofstream(tmp / "meminfo") << "MemTotal: 134217728 kB\nMemAvailable: 104857600 kB\n";
+        std::ofstream(tmp / "cgroup") << "0::/../../jupyter-children\n";
+        std::ofstream(colab_cg / "memory.max") << std::to_string(GiB(48)) << "\n";
+        std::ofstream(colab_cg / "memory.current") << std::to_string(GiB(16)) << "\n";
+        std::ofstream(colab_cg / "memory.stat")
+            << "inactive_file " << std::to_string(GiB(4)) << "\nfile_dirty 0\nfile_writeback 0\n";
+        MemoryProbePaths paths;
+        paths.meminfo = (tmp / "meminfo").string();
+        paths.self_cgroup = (tmp / "cgroup").string();
+        paths.cgroup_root = sys_cg.string();
+        paths.zfs_arcstats = (tmp / "no_arcstats").string();
+        paths.self_status = (tmp / "no_status").string();
+        check(!sample_host_memory(paths, 0).has_value() ||
+                  sample_host_memory(paths, 0)->source == MemorySource::meminfo,
+              "Colab escaping cgroup without mountinfo falls back to meminfo");
+        std::ofstream(tmp / "mountinfo")
+            << "1069 1068 0:27 / " << sys_cg.generic_string() << " ro - cgroup2 cgroup rw\n"
+            << "1080 1074 0:27 /../../jupyter-children " << colab_cg.generic_string() << " ro - cgroup2 cgroup2 rw\n";
+        const auto reading = sample_host_memory(paths, 0);
+        check(reading.has_value() && reading->source == MemorySource::cgroup && reading->limit == GiB(48),
+              "Colab escaping cgroup resolves limit via cgroup2 mountinfo");
+        std::error_code ignored;
+        fs::remove_all(tmp, ignored);
+    }
 #endif
     std::printf("conversation_memory_test: %d checks passed\n", checks);
 }

@@ -407,6 +407,42 @@ class StartScreen(Base):
         if not it or it.key[0] != "preset":
             return
         name = it.key[1]
+        preset = next((p for p in self.presets if p.name == name), None)
+        disk_plan = None
+        if preset is not None and preset.family and preset.model:
+            try:
+                from strata_control import model_delete
+                tag = self.ctx.catalog.tag_of(preset.family, preset.model, getattr(preset, "custom_id", None))
+                cfg = self.ctx.catalog.installed_config(tag)
+                if cfg is not None:
+                    cand = model_delete.plan_delete(Path(cfg))
+                    if cand.get("can_delete_disk"):
+                        disk_plan = cand
+            except Exception:                                # noqa: BLE001 - best-effort lookup; preset deletion still works
+                disk_plan = None
+
+        def done_disk(choice: str | None) -> None:
+            if choice != "confirm_disk" or disk_plan is None:
+                return
+            from strata_control import model_delete
+            try:
+                res = model_delete.apply_delete(disk_plan, delete_files=True)
+            except model_delete.ModelDeleteError as e:
+                self.say(str(e), True)
+                return
+            try:
+                store.delete(name)
+            except store.PresetError as e:
+                self.say(str(e), True)
+                return
+            try:
+                self.ctx.rows = self.ctx.catalog.rows(self.ctx.computer.raw)
+                self.ctx.refresh_disk()
+            except Exception:                                # noqa: BLE001
+                pass
+            self.reload()
+            freed = model_delete.format_bytes(int(res.get("bytes_freed") or 0))
+            self.say(f"Deleted preset '{name}' and its local model files ({freed} freed).")
 
         def done(choice: str | None) -> None:
             if choice == "yes":
@@ -416,10 +452,28 @@ class StartScreen(Base):
                     self.say(str(e), True)
                 self.reload()
                 self.say(f"Deleted '{name}'. Models and tuning results were not touched.")
+            elif choice == "disk" and disk_plan is not None:
+                from strata_control import model_delete
+                size_str = model_delete.format_bytes(int(disk_plan["disk_bytes"]))
+                where = ", ".join(disk_plan["display_paths"][:2]) or str(disk_plan["config"])
+                self.app.push_screen(
+                    ConfirmScreen(
+                        f"Delete local model files for '{name}' from disk?",
+                        f"Removes {where} ({size_str}). Shared files (drafters, other models) are never touched.",
+                        [("no", "Cancel (keep everything)"),
+                         ("confirm_disk", f"Delete preset and model files (frees {size_str})")],
+                    ),
+                    done_disk,
+                )
 
+        options = [("yes", "Delete it"), ("no", "Keep it")]
+        if disk_plan is not None:
+            from strata_control import model_delete
+            size_str = model_delete.format_bytes(int(disk_plan["disk_bytes"]))
+            options.append(("disk", f"Delete preset and local model files (frees {size_str})"))
         self.app.push_screen(ConfirmScreen(f"Delete the preset '{name}'?",
                                            "Only the saved choices go. The model files and tuning results stay.",
-                                           [("yes", "Delete it"), ("no", "Keep it")]), done)
+                                           options), done)
 
     def action_back(self) -> None:
         self.app.exit(None)
@@ -478,7 +532,15 @@ class ModelScreen(Base):
     help_text = ("Pick the model. 'Needs' is the RAM + graphics memory the model's files take (the app's figure; the n-gram table stays on your SSD and is not counted). 'fits' means they fit the RAM and "
                  "the graphics memory together; 'may run slower' means part streams directly from your NVMe SSD (GPU + SSD or CPU + SSD with a bounded RAM ring and 0 swap). Neither is a block: you can still try it.")
 
-    BINDINGS = Base.BINDINGS + [Binding("o", "own", "Own files", show=False), Binding("u", "update_model", "Update to v3", show=False)]
+    BINDINGS = Base.BINDINGS + [Binding("o", "own", "Own files", show=False), Binding("u", "update_model", "Update to v3", show=False),
+                                Binding("d", "delete_model", "Delete model", show=False), Binding("delete", "delete_model", "Delete model", show=False)]
+
+    def hints_text(self) -> str:
+        text = self.hints
+        r = self.update_row()
+        if r is not None and r.installed:
+            text = text.replace("   Esc back", "   d delete   Esc back")
+        return text.replace("↑↓", self.g.updown)
 
     def body(self) -> ComposeResult:
         yield Static("", id="question", markup=False)
@@ -499,7 +561,7 @@ class ModelScreen(Base):
         w = self.width()
         longest = max((len(r.title) for r in getattr(self, "rows", [])), default=0) + 2      # T4: the longest name and a gap, so name and size never touch
         if w >= 100:
-            return [("Model", min(max(42, longest), 52)), ("Download", 10), ("Needs (RAM + VRAM)", 20), ("On this computer", 0)]
+            return [("Model", min(max(42, longest), 56)), ("Download", 10), ("Needs (RAM + VRAM)", 20), ("On this computer", 0)]
         return [("Model", min(max(41, longest), 43)), ("Size", 8), ("Needs", 7), ("Fits?", 0)]      # 80 columns: the verdict column keeps room (the long words are below the list)
 
     def build_menu(self, initial: bool = False) -> None:
@@ -515,7 +577,10 @@ class ModelScreen(Base):
         room = (m.size.width or self.width()) - 2 - sum(w for _t, w in cols[:-1])     # what is left of the line for the verdict (a scrollbar takes two cells: S2)
         for i, r in enumerate(self.rows):
             col = {"fits": "", "slower": WARN, "tight": WARN, "no": BAD, "disk": WARN}[r.verdict]
-            tag = (" (recommended)" if r.recommended else "") + (" (installed)" if r.installed else "") + (" [experimental]" if r.experimental else "") + ("" if r.offered else " [no longer offered]") + (" [update available]" if r.update else "")
+            gsq_tag = ""
+            if r.family == "nemochonk" and not r.custom and r.model.startswith("GSQ-RCO-"):
+                gsq_tag = " [Smartest GGUF]" if r.model == "GSQ-RCO-IQ3_S" else " [Smallest GGUF]" if r.model == "GSQ-RCO-IQ2_XXS" else " [Recommended GGUF]"
+            tag = gsq_tag + (" (recommended)" if r.recommended else "") + (" (installed)" if r.installed else "") + (" [experimental]" if r.experimental else "") + ("" if r.offered else " [no longer offered]") + (" [update available]" if r.update else "")
             if r.custom:                                     # the person's own build: its name, a Custom marker and the size of its files (no download)
                 tag = f" [{CUSTOM_BADGE}]"
                 tag += " (installed)" if r.installed else ""
@@ -642,6 +707,65 @@ class ModelScreen(Base):
                                            + f"About {self.update_words(r, engine)} are downloaded next to the file you have, checked, and put in place; the old file is deleted last. "
                                            "If anything fails, nothing is changed. Stop the model first if it is running." + (f" {r.update_hint}" if r.update_hint else ""),
                                            [("go", "Update now"), ("no", "Later")]), done)
+
+    def action_delete_model(self) -> None:
+        """#10925: delete an installed model's Strata entry and (when Strata-managed) its local files from disk."""
+        if self.input_open():
+            return
+        r = self.update_row()
+        if r is None or not r.installed:
+            self.say("This model is not installed on this computer.")
+            return
+        cfg = self.ctx.catalog.installed_config(r.id)
+        if cfg is None:
+            self.say("This model's run settings were not found, so it cannot be deleted from here.", True)
+            return
+        from strata_control import model_delete
+        try:
+            plan = model_delete.plan_delete(Path(cfg))
+        except model_delete.ModelDeleteError as e:
+            self.say(str(e), True)
+            return
+
+        def done(choice: str | None) -> None:
+            if choice not in ("config", "disk"):
+                return
+            delete_files = choice == "disk"
+            try:
+                res = model_delete.apply_delete(plan, delete_files=delete_files)
+            except model_delete.ModelDeleteError as e:
+                self.say(str(e), True)
+                return
+            try:
+                self.ctx.rows = self.ctx.catalog.rows(self.ctx.computer.raw)
+                self.rows = self.ctx.rows
+                self.ctx.refresh_disk()
+                self.build_menu()
+            except Exception:                                # noqa: BLE001 - the list is read again at the next start
+                pass
+            if delete_files:
+                freed = model_delete.format_bytes(int(res.get("bytes_freed") or 0))
+                self.say(f"Deleted {r.title} from disk ({freed} freed).")
+            else:
+                self.say(f"Removed {r.title} from Strata. Model files stay on disk.")
+
+        if plan["can_delete_disk"]:
+            size_str = model_delete.format_bytes(int(plan["disk_bytes"]))
+            where = ", ".join(plan["display_paths"][:2]) or str(plan["config"])
+            detail = f"Files: {where} ({size_str}). Shared files (drafters, other models) are never touched."
+            options = [
+                ("no", "Cancel (keep everything)"),
+                ("config", "Remove from Strata only (keep model files on disk)"),
+                ("disk", f"Delete model files from disk (frees {size_str})"),
+            ]
+            self.app.push_screen(ConfirmScreen(f"Delete {r.title}?", detail, options), done)
+        else:
+            detail = "Only Strata's run settings are removed. Your own model files on disk are not touched."
+            options = [
+                ("no", "Cancel (keep everything)"),
+                ("config", "Remove from Strata (keep model files on disk)"),
+            ]
+            self.app.push_screen(ConfirmScreen(f"Remove {r.title} from Strata?", detail, options), done)
 
     def start_update(self, r, cfg: Path) -> None:
         import threading
@@ -1158,16 +1282,18 @@ class ContextScreen(Base):
         s, cat = self.ctx.settings, self.ctx.catalog
         items = []
         sel = 0
+        trained = S.trained_context(s)
+        trained_limit = trained if trained is not None else 262144        # a family with no declared maximum keeps the shared table's 256K rule
         sizes = cat.contexts_for(s.family, s.model)
         for i, c in enumerate(sizes):
             kvgb = self._kv_gb(c)
             note, style = "", ""
             if c == self.rec:
                 note = "recommended"
-            elif c > max(self.rec * 2, 131072) and c <= 262144:
+            elif c > max(self.rec * 2, 131072) and c <= trained_limit:
                 note, style = "tight on this computer", WARN
-            elif c > 262144:
-                note, style = "experimental: rope scaling", WARN
+            elif c > trained_limit:
+                note, style = ("experimental: rope scaling" if trained is None else "past what the model was trained on"), WARN
             items.append(Item([S.context_label(c), S.words_for(c), f"+{kvgb:.1f} GB", Cell(note, style)], key=c))
             if c == s.context:
                 sel = i
@@ -1223,8 +1349,10 @@ class ContextScreen(Base):
         cur = self.menu().current if self.menu() else None
         out = Text("More context lets agents read bigger projects. It uses more memory and the first reply of a long chat is slower. "
                    "The memory shown is only the extra for the conversation itself.", style=MUTE)
-        if cur is not None and isinstance(cur.key, int) and cur.key > 262144:
-            out.append("\nThis is past what the model was trained on; setup adds rope scaling and answers may get less reliable.", style=WARN)
+        trained = S.trained_context(self.ctx.settings)
+        trained_limit = trained if trained is not None else 262144        # a family with no declared maximum keeps the shared table's 256K rule
+        if cur is not None and isinstance(cur.key, int) and cur.key > trained_limit:
+            out.append("\nThis is past what the model was trained on" + ("; setup adds rope scaling and answers may get less reliable." if trained is None else "."), style=WARN)
         return out
 
     def action_memory(self) -> None:

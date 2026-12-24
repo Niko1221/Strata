@@ -43,7 +43,7 @@ class ContextOverflow(unittest.TestCase):
             body[budget_key] = max_tokens
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         try:
-            with mock.patch.object(self.svc, "encode_prompt", return_value=[ord("x")] * prompt_tokens):
+            with mock.patch.object(self.svc, "_encode_prompt", return_value=([ord("x")] * prompt_tokens, False)):
                 c.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
                 r = c.getresponse()
                 return r.status, r.getheader("Content-Type"), json.loads(r.read())
@@ -65,7 +65,7 @@ class ContextOverflow(unittest.TestCase):
                             status, content_type, body = self.post(path, key, prompt, budget, stream)
                         generate.assert_not_called()
                         self.assertEqual(status, 400, body)
-                        self.assertIn("application/json", content_type)
+                        self.assertEqual(content_type, "application/json; charset=utf-8")
                         error = body["error"]
                         self.assertEqual(error["type"], "invalid_request_error")
                         message = error["message"]
@@ -182,7 +182,7 @@ class ContextOverflow(unittest.TestCase):
             self.svc.fit_max_tokens = fit
             for budget in (None, 0, -1, 1, room, room + 1):
                 with self.subTest(fit=fit, budget=budget), \
-                        mock.patch.object(self.svc, "encode_prompt", return_value=ids):
+                        mock.patch.object(self.svc, "_encode_prompt", return_value=(ids, False)):
                     if budget == room + 1 and not fit:
                         with self.assertRaises(ValueError):
                             self.svc.prepare([], None, {}, budget)

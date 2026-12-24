@@ -18,6 +18,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +28,18 @@ namespace strata::program::batch_groups {
 /// If piped drafting is unavailable, admissions may still run a plain batch window across all slots.
 inline int mtp_fallback_rows(int slots, int groups, int narrow, int wide) {
     return groups > 1 ? std::max(narrow, std::min(slots, wide)) : narrow;
+}
+
+/// The rows a slot's MTP drafter is loaded for.  MtpDrafter takes at most `narrow`, and --lookup-max-t can make --spec wider than that.
+/// `wide_read` (STRATA_SLOT_READ_WIDE in the pipelined groups): the drafter catches up a whole narrow window.
+inline int slot_drafter_rows(int spec, bool wide_read, int narrow) { return wide_read ? narrow : std::min(spec, narrow); }
+
+/// A request's own windows on a verifier of `rows` rows: --spec, --lookup-max-t and the MTP's width, none above it.
+struct SoloWindows {
+    int spec = 0, lookup_max_t = 0, mtp_max_t = 0;
+};
+inline SoloWindows fit_solo_windows(SoloWindows w, int rows) {
+    return {std::min(w.spec, rows), std::min(w.lookup_max_t, rows), std::min(w.mtp_max_t, rows)};
 }
 
 /// Opt-in wide DFlash2 can fill the whole verifier window; native MTP keeps its existing reservation.
@@ -87,6 +100,18 @@ inline bool df2_collect_taps(bool backoff, bool& skipped, Drafter& drafter) {
 /// Pack active slots in canonical ascending slot order when they fit in one window so CUDA graphs reuse 100%.
 inline bool df2_canonical_slot_order(bool batch_df2, bool wide_df2, bool df2_backoff, int active_slots, int win_cap) {
     return batch_df2 && (wide_df2 || df2_backoff) && active_slots > 0 && active_slots <= win_cap;
+}
+
+/// Starting slot for batch window packing: preserves `df2_canonical_slot_order(...)` for DFlash2,
+/// and when `STRATA_BATCH_MTP_CANONICAL_PACK=1` is opted in for native batch-MTP with all active slots
+/// fitting in one window (`nact_all <= win_cap / 2`), packs in canonical ascending slot order (0, 1, ...)
+/// so captured CUDA graphs are reused.
+inline std::size_t batch_start_slot(bool batch_df2, bool batch_wide_df2, bool df2_backoff, bool batch_mtp,
+                                    bool mtp_canonical_pack, int nact_all, int win_cap, std::size_t next_slot) {
+    if (df2_canonical_slot_order(batch_df2, batch_wide_df2, df2_backoff, nact_all, win_cap)) return 0;
+    if (batch_mtp && !batch_df2 && mtp_canonical_pack && nact_all > 0 && win_cap > 0 && nact_all <= win_cap / 2)
+        return 0;
+    return next_slot;
 }
 
 

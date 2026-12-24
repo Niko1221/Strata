@@ -64,6 +64,14 @@ class ConfigureLine(unittest.TestCase):
         self.assertEqual([a for a in got if "GGML" in a], [])   # no ggml option reaches a release configure line
         self.assertEqual([a for a in got if "MMQ" in a], [])   # 0.2.16: no MMQ option exists any more
 
+    def test_the_window_a_build_names_goes_into_build_json(self):
+        # release 0.2.34 X4: a W=128 q4_lite package says "verify_max_t": 128; a default build says nothing (its BUILD.json is as before)
+        self.assertEqual(B.window_rows(["-DSTRATA_GEOMETRY=q4_lite", "-DSTRATA_WINDOW_MAX_T=128"]), 128)
+        self.assertEqual(B.window_rows(["-DSTRATA_WINDOW_MAX_T:STRING=64"]), 64)
+        self.assertIsNone(B.window_rows([]))
+        self.assertIsNone(B.window_rows(["-DSTRATA_WINDOW_MAX_T=auto"]))
+        self.assertIsNone(B.window_rows(["-DSTRATA_WINDOW_MAX_T=16", "-DSTRATA_WINDOW_MAX_T=auto"]))   # the last one wins, as in CMake
+
     def test_an_arch_override_keeps_ptx_for_the_last(self):
         self.assertEqual(B.parse_archs("120"), (120,))
         self.assertEqual(B.parse_archs("86; 89,120"), (86, 89, 120))

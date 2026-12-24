@@ -3,12 +3,12 @@ the owner's .strata builds Compact / Balanced / Ultra).  A run config names the 
 or "component:strata-q4-lite/strata-q4-lite".
 
 What these tests pin:
-  * expand: the second program is resolved from the same folder after the component's hashes and signature are checked; a package without it is the plain "needs a newer engine"
-    refusal (ShapeEngineMissing, exit 5); the plain reference and the other components are unchanged; a bad program name never reaches the disk;
+  * expand: the second program is resolved from the same folder after the component's hashes and signature are checked; a package that lacks it is skipped for an older installed package that holds it,
+    and when none holds it the refusal names the missing program (ShapeEngineMissing, exit 5); the plain reference and the other components are unchanged; a bad program name never reaches the disk;
   * parsing: split_reference / reference_component / reference_program / program_reference, `.exe` dropped, a plain reference byte for byte; the updater reads the component of both;
   * the install test start asks the second program for `--version` and wants its own name first (Ling's pattern); a package without it still installs;
   * qwen4_family: exe_reference by build, program_of, engine_has_program (and QWEN4_STRATA_ENGINE_MIN), the catalog row's engine_has_program;
-  * setup writes the exe by source; a package with only `strata` keeps the GGUF build working and a .strata build says it needs a newer engine.
+  * setup writes the exe by source; a package with only `strata` keeps the GGUF build working and a .strata build names the missing program.
 """
 from __future__ import annotations
 
@@ -37,6 +37,27 @@ PLAIN = "component:strata-q4-lite"
 HOST = "component:strata-q4-lite/strata-q4-lite"
 CUDA = {"backend": "cuda"}
 
+# ---- the 0.2.33 AMD route table (LITE-OUT, 0.2.34): a .strata tier on hip ran on the standalone strata-q4-lite.  No route reaches that host since 0.2.34 (owner 2026-12-16: one engine on AMD
+# too); the cases below pin the host's own behaviour, which a saved config that is not moved yet can still reach, so the module runs with the old table put back.
+_Q4LITE_LEGACY: list = []
+
+
+def setUpModule():
+    from unittest import mock as _mock
+    from strata_control import qwen4_family as _F
+    _Q4LITE_LEGACY[:] = [_mock.patch.object(_F, "Q4LITE_BACKENDS", ("hip",)),
+                         _mock.patch.dict(_F.PROGRAM_BY_SOURCE_BACKEND, {("strata", "hip"): _F.STRATA_PROGRAM}),
+                         _mock.patch.dict(_F.PACKAGE_PROGRAMS, {"hip": (_F.GGUF_PROGRAM, _F.STRATA_PROGRAM)}),
+                         _mock.patch.object(_F, "main_route_default", lambda build=None, backend=None, **kw: build in _F.BUILDS and str(backend or "cuda").strip().lower() in ("cuda", "sycl"))]
+    for p in _Q4LITE_LEGACY:
+        p.start()
+
+
+def tearDownModule():
+    for p in reversed(_Q4LITE_LEGACY):
+        p.stop()
+    _Q4LITE_LEGACY.clear()
+
 
 def build_two(parent: Path, version: str, key: dict, *, second: bool = True) -> Path:
     """A signed q4_lite package: `strata` always, `strata-q4-lite` when `second`."""
@@ -60,9 +81,9 @@ def build_two(parent: Path, version: str, key: dict, *, second: bool = True) -> 
 class Installed(TS.Base):
     def setUp(self):
         super().setUp()
-        patch = mock.patch.dict(os.environ, {"STRATA_QWEN4_ON_MAIN": "0"})       # these tests are about the standalone host: the route default (it reads this PC's card) stays out
-        patch.start()
-        self.addCleanup(patch.stop)
+        for patch in (mock.patch.dict(shape_engine.PROGRAM_TITLES, {"q4_lite": "Qwen4-35B-A3B"}),):      # (TS.Base pins the geometry name in its own lines by clearing the titles; the sentences here name the model)
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def put(self, second: bool = True, version: str = "0.2.30") -> Path:
         """The package copied into <components>/shapes/q4_lite/engine/ (what the install leaves); returns its folder."""
@@ -95,7 +116,19 @@ class Expand(Installed):
             ec.expand(PLAIN, CUDA)                                                             # the manifest covers the file, whichever program is asked for
         self.assertEqual(Path(ec.expand(HOST, CUDA, full=False)), host)                       # the quick look checks sizes only
 
-    def test_a_package_without_the_second_program_says_it_needs_a_newer_engine(self):
+    def test_a_package_damaged_after_install_reports_the_integrity_error_for_both_references(self):
+        folder = self.put()
+        (folder / SECOND_FILE).unlink()                                                       # the manifest still lists the program: the install is damaged
+        for ref in (PLAIN, HOST):
+            with self.assertRaises(ec.EngineIntegrityError, msg=ref):
+                ec.expand(ref, CUDA)
+        shutil.rmtree(folder)
+        self.put(second=False, version="0.2.31")                                              # a healthy package that never held the program: the missing-program refusal
+        with self.assertRaises(shape_engine.ShapeEngineMissing) as caught:
+            ec.expand(HOST, CUDA)
+        self.assertIn("does not have the strata-q4-lite program", str(caught.exception))
+
+    def test_a_package_without_the_second_program_names_the_missing_program(self):
         self.put(second=False)
         self.assertTrue(Path(ec.expand(PLAIN, CUDA)).is_file())                                # the GGUF build keeps working
         with self.assertRaises(shape_engine.ShapeEngineMissing) as caught:
@@ -103,14 +136,24 @@ class Expand(Installed):
         exc = caught.exception
         self.assertIsInstance(exc, ec.EngineMissing)
         self.assertEqual(exc.exit_code, 5)
-        self.assertIn("needs a newer engine", str(exc))
+        self.assertIn("does not have the strata-q4-lite program", str(exc))
+        self.assertNotIn("needs a newer engine", str(exc))
         self.assertIn("Qwen4-35B-A3B", str(exc))
         self.assertIn("strata update", str(exc))
+        self.assertIn("strata components use", str(exc))
         self.assertNotIn("q4_lite", str(exc))
-        self.assertEqual(str(exc), shape_engine.needs_newer_words("q4_lite"))
+        self.assertEqual(str(exc), shape_engine.missing_program_words("q4_lite", None, SECOND))
         with self.assertRaises(shape_engine.ShapeEngineMissing) as titled:                    # a title in the config does not change the Qwen4 sentence
             ec.expand(HOST, {**CUDA, "shape_title": "Some Title"})
         self.assertIn("Qwen4-35B-A3B", str(titled.exception))
+
+    def test_an_installed_package_that_still_has_the_program_is_used_when_the_newest_lacks_it(self):
+        older = self.put(second=True, version="0.2.29")
+        newest = self.put(second=False, version="0.2.30")
+        self.assertFalse((newest / SECOND_FILE).is_file())
+        host = Path(ec.expand(HOST, CUDA))
+        self.assertEqual(host, older / SECOND_FILE)                                           # the newest package without the program is skipped
+        self.assertEqual(Path(ec.expand(PLAIN, CUDA)), newest / TS.EXE)                        # the GGUF build still takes the newest package
 
     def test_no_engine_installed_is_still_the_old_plain_refusal(self):
         with self.assertRaises(shape_engine.ShapeEngineMissing) as caught:
@@ -291,7 +334,7 @@ class SetupWritesTheProgram(unittest.TestCase):
         start = text.index("def install_qwen4(")
         strata = text[start:text.index("\ndef ", start + 1)]          # the whole function (a fixed window broke when the function grew)
         self.assertNotIn('SHAPE_ENGINE["program"]', gguf)
-        self.assertIn('SHAPE_ENGINE["program"] = qwen4_family.STRATA_PROGRAM', strata)
+        self.assertNotIn('SHAPE_ENGINE["program"] = qwen4_family.STRATA_PROGRAM', strata)          # 0.2.34: the standalone install is gone; a tier installs on the main route
 
     def test_the_title_reaches_a_config_that_names_the_program(self):
         with tempfile.TemporaryDirectory() as td:
@@ -300,32 +343,6 @@ class SetupWritesTheProgram(unittest.TestCase):
             with mock.patch.dict(setup.SHAPE_ENGINE, {"shape": "q4_lite", "title": "Qwen Qwen4-35B-A3B"}, clear=True):
                 setup.write_setup_config(path, cfg)
             self.assertEqual(cfg.get("shape_title"), "Qwen Qwen4-35B-A3B")
-
-
-class OnlyStrataInThePackage(Installed):
-    """A package with only `strata`: the GGUF build runs, the .strata builds say they need a newer engine."""
-
-    def test_the_gguf_build_keeps_working_and_a_strata_build_says_why(self):
-        from serve import qwen4_kind
-        folder = self.put(second=False)
-        gguf_exe = ec.expand(F.exe_reference(F.GGUF_BUILD), CUDA)
-        self.assertEqual(Path(gguf_exe), folder / TS.EXE)
-        self.assertFalse(qwen4_kind.is_strata_q4_exe(gguf_exe))                                # the GGUF build's start is the generic one
-        with self.assertRaises(shape_engine.ShapeEngineMissing) as caught:
-            ec.expand(F.exe_reference("Compact", "hip"), CUDA)
-        self.assertIn("needs a newer engine", str(caught.exception))
-
-    def test_with_both_the_resolved_path_is_the_standalone_program(self):
-        from serve import qwen4_kind
-        self.put(second=True)
-        host = ec.expand(F.exe_reference("Compact", "hip"), CUDA)
-        self.assertTrue(qwen4_kind.is_strata_q4_exe(host))                                    # serve's q4s_engine detection by program name works on the resolved path
-        self.assertFalse(qwen4_kind.is_strata_q4_exe(ec.expand(F.exe_reference(F.GGUF_BUILD), CUDA)))
-        cfg = {"exe": F.exe_reference("Compact", "hip"), "args": ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata"], "model_name": "qwen4-35b-a3b-compact"}
-        self.assertTrue(qwen4_kind.is_qwen4(cfg))
-        self.assertTrue(qwen4_kind.is_qwen4({"exe": PLAIN}))
-        self.assertTrue(qwen4_kind.is_qwen4({"exe": HOST}))
-        self.assertFalse(qwen4_kind.is_qwen4({"exe": "component:strata-hy4"}))
 
 
 if __name__ == "__main__":

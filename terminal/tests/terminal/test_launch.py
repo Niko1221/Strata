@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -150,7 +151,8 @@ class CatalogRules(unittest.TestCase):
             self.assertEqual(set(rows) - kq, {"Q2_0", "IQ3_XXS", "IQ3_S", "Gyro-S", "Gyro-M", "UD-IQ1_M",
                                 "UD-Q2_0", "UD-IQ2_XS", "UD-Q2_K_XL", "UD-IQ3_XXS", "UD-Q3_K_XL", "UD-IQ4_XS-v31", "UD-Q4_K_XL", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL",
                                 "SQ-64", "SQ-96", "SQ-128",
-                                "SQ-20", "SQ-15", "SQ-10", "GSQ-RCO-IQ3_S",
+                                "SQ-20", "SQ-15", "SQ-10", "GSQ-RCO-IQ3_S", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_XXS-abliterated",
+                                "GSQ-RCO-Q4_K_S-abliterated", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S",
                                 "Compact", "Balanced", "Ultra", "UD-IQ4_XS", "UD-Q4_K_M"})   # 0.2.26: Qwen4-35B-A3B's tiers and its UD-IQ4_XS (released); UD-Q4_K_M (#7902) as UD-Q4_K_XL; Unsloth's sets + Hy4-Flash + Inkling-2-Mini's offered builds on Mac (UD-Q4_K_XL is both Qwen's Unsloth size and Inkling's); the other Inkling quants are not offered
             self.assertLessEqual(kq, set(rows))
             self.assertEqual([r.model for r in rows.values() if r.recommended], ["Q2_0"])
@@ -295,6 +297,23 @@ class Advanced(unittest.TestCase):
         self.assertFalse(rows["--prefil"].known)
         self.assertIn("not in this engine's list", rows["--prefil"].description)
 
+    def test_vram_reserve_flags_recognized_for_main_engine_help_11256(self):
+        """#11256: shipped main engines omit --vram-reserve-mib / --vram-reserve-later-mib from --help despite parsing them."""
+        help_text = self.HELP + "  --vram-elastic       --serve (#533, opt-in, NVIDIA): segmented expert cache\n"
+        rows = {r.name: r for r in params.build_rows(
+            help_text,
+            ["--vram-reserve-mib", "1536", "--vram-reserve-later-mib", "512"],
+            None, {}, {},
+            {"--vram-reserve-mib": "1536", "--vram-resrve-mib": "512"},
+        )}
+        self.assertTrue(rows["--vram-reserve-mib"].known)
+        self.assertNotIn("typing mistake", rows["--vram-reserve-mib"].description)
+        self.assertTrue(rows["--vram-reserve-later-mib"].known)
+        self.assertNotIn("typing mistake", rows["--vram-reserve-later-mib"].description)
+        # Genuine typos are still flagged.
+        self.assertFalse(rows["--vram-resrve-mib"].known)
+        self.assertIn("not in this engine's list", rows["--vram-resrve-mib"].description)
+
     def test_extra_becomes_argv_and_env(self):
         a, e = S.as_argv_changes({"--prefill": "65536", "--kv-grow": "", "--spec": "off", "STRATA_PIN_BY_NEED": "1"}, frozenset({"--kv-grow"}))
         self.assertEqual(a, {"--prefill": "65536", "--kv-grow": True, "--spec": None})
@@ -345,6 +364,25 @@ class RunConfig(unittest.TestCase):
 
     Q4_BASE = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-compact", "port": 8095, "env": {}, "drafting": "off",
                "args": ["--model", "Qwen4-35B-A3B-Compact.strata", "--max-ctx", "32768", "--kv", "int8"], "effort": "high", "thinking": "on"}
+
+    def test_qwen4_vision_cpu_starts_the_installed_reader_without_gpu(self):
+        from serve.server import Vision
+
+        vision = {"exe": "/fixture/strata-vision", "mmproj": "/fixture/vision.gguf",
+                  "model": "/fixture/Compact.gguf", "gpu": True, "max_tokens": 640}
+        base = {**self.Q4_BASE, "vision": vision}
+        for cpu_exe in (None, "/fixture/strata-vision-cpu"):
+            with self.subTest(cpu_exe=cpu_exe):
+                installed = {**vision, **({"cpu_exe": cpu_exe} if cpu_exe else {})}
+                cfg = derive_config({**base, "vision": installed}, S.LaunchSettings(vision="cpu"), bool_flags=frozenset())
+                argv = Vision.reader_args(cfg["vision"])
+                self.assertIs(cfg["vision"]["gpu"], False)
+                self.assertEqual(Path(argv[0]).name, Path(cpu_exe or vision["exe"]).name)
+                self.assertNotIn("--gpu", argv)
+                self.assertEqual(argv[argv.index("--max-tokens") + 1], "640")
+                self.assertIs(installed["gpu"], True)
+        default = derive_config(base, S.LaunchSettings(), bool_flags=frozenset())
+        self.assertEqual(default["vision"], vision)
 
     def test_thinking_level_survives_a_bare_launch_and_a_restart(self):
         # `strata launch --effort off` ran with Off; the next `strata launch` (no flag, or a preset without one) rebuilds the config from the installed one
@@ -433,6 +471,17 @@ class RunConfig(unittest.TestCase):
         self.assertFalse(desc_matches({**d, "images": "cpu"}, S.LaunchSettings(context=32768, vision="off")))
         self.assertFalse(desc_matches(d, S.LaunchSettings(context=32768, kv="q4_0")))
 
+    def test_explicit_q36_kv_only_reuses_an_installed_matching_format(self):
+        for context in (8192, 32768):
+            for requested, stored in (("int8", "fp8"), ("q4_0", "fp4"), ("fp16", "fp16")):
+                with self.subTest(context=context, requested=requested):
+                    settings = S.LaunchSettings(family="qwen36", context=context, kv=requested)
+                    desc = {"context": context, "images": "off"}
+                    self.assertFalse(desc_matches(desc, settings))
+                    self.assertTrue(desc_matches({**desc, "kv": stored}, settings))
+                    self.assertTrue(desc_matches({**desc, "kv": requested}, settings))
+                    self.assertFalse(desc_matches({**desc, "kv": "fp32"}, settings))
+
     def test_tune_words(self):
         self.assertEqual(tune_words({"outcome": "improved", "gain_pct": 4.2})[0], "faster")
         self.assertEqual(tune_words({"outcome": "default_confirmed"})[0], "already fastest")
@@ -455,6 +504,38 @@ class SetupArgs(unittest.TestCase):
         values.update(kw)
         with Home():
             return Runner(S.LaunchSettings(**values), catalog=catalog(HW_12)).setup_args()
+
+    def test_custom_qwen4_keeps_the_selected_trunk_and_ple_file(self):
+        inconsistent = {}
+
+        def identity(path):
+            index = 0 if "-00001-" in path.name else 1
+            names = ["per_layer_token_embd.weight"] if index else ["blk.0.attn_q.weight"]
+            return {"format": "gguf", "arch": None if index else "qwen4exp", "split_no": index, "split_count": 2,
+                    "tensor_names": names, "tensors": 1, "split_tensors_count": inconsistent.get(path, 2)}
+
+        def mappings(source):
+            args = self.args_for(family="qwen4-35b-a3b", model="UD-IQ4_XS", model_path=str(source), custom_label="Local Qwen")
+            return [args[i + 1] for i, word in enumerate(args) if word == "--gguf-file"]
+
+        with tempfile.TemporaryDirectory() as root, mock.patch("strata_control.model_scan.identity", side_effect=identity):
+            folder = Path(root)
+            first, second = (folder / f"My own build-{index:05d}-of-00002.gguf" for index in (1, 2))
+            for path in (first, second):
+                path.touch()
+            expected = [f"shard1={first}", f"shard2={second}"]
+            for source in (folder, first, second):
+                with self.subTest(source=source):
+                    self.assertEqual(mappings(source), expected)
+            for index in (1, 2):
+                (folder / f"Another build-{index:05d}-of-00002.gguf").touch()
+            self.assertEqual(mappings(folder), [])
+            self.assertEqual(mappings(second), expected)
+            different_split = folder / "My own build-00001-of-00003.gguf"
+            different_split.touch()
+            self.assertEqual(mappings(different_split), [])
+            inconsistent[second] = 3
+            self.assertEqual(mappings(first), [])
 
     def test_a_lower_case_tag_from_a_saved_preset_reaches_setup_as_its_key(self):
         """#4209: a preset keeps "model": "iq3_xxs", and setup's --model choices are the table's own keys
@@ -592,10 +673,11 @@ class SetupArgs(unittest.TestCase):
         self.assertIn("--set-default-data-dir", a)             # a folder the person chose is the remembered one (the app and the next start use it)
 
     def test_a_mac_gets_only_the_options_its_setup_knows(self):
-        with mock.patch.object(sys, "platform", "darwin"):
+        from strata_control import drafting
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(drafting, "detect_hardware", return_value=("metal", [])):
             a = self.runner(data_dir="/d", gpus=[0])
-        self.assertEqual(a, ["--yes", "--no-start", "--family", "qwen", "--model", "IQ3_XXS", "--context", "32768", "--vision", "no", "--data-dir", "/d",
-                             "--set-default-data-dir"])
+        self.assertEqual(a, ["--yes", "--no-start", "--family", "qwen", "--model", "IQ3_XXS", "--context", "32768", "--vision", "no", "--drafter", "dflash2",
+                             "--data-dir", "/d", "--set-default-data-dir"])
 
 
 class AdoptRules(unittest.TestCase):
@@ -966,6 +1048,15 @@ GIT_BASH_ENV = {"MSYSTEM": "MINGW64", "CI": "", "STRATA_NO_PROMPT": ""}
 class FlagsCommand(unittest.TestCase):
     """Every `strata launch` flag, run through the real parser with the computer faked and nothing installed."""
 
+    def test_explicit_vram_reserve_reaches_the_launch_plan(self):
+        for value in ("8192", "0"):
+            with self.subTest(value=value):
+                plan = self.plan("--family", "qwen4-35b-a3b", "--model", "Ultra", "--vram-reserve-mib", value)
+                self.assertEqual(plan["settings"]["extra"]["--vram-reserve-mib"], value)
+        code, out, err = run_cli(["launch", "--plan", "--vram-reserve-mib", "-1"])
+        self.assertEqual(code, 2)
+        self.assertIn("non-negative whole number of MiB", out + err)
+
     def setUp(self):
         self.home = Home().__enter__()
         self.addCleanup(self.home.__exit__, None, None, None)
@@ -1048,8 +1139,10 @@ class FlagsCommand(unittest.TestCase):
     def test_vision_help_says_the_picture_rule(self):
         code, out, err = run_cli(["launch", "--help"])
         text = " ".join(out.split())
-        self.assertIn("CPU reader under 24 GB", text)
-        self.assertIn("GPU reader from 24 GB", text)
+        self.assertIn("NemoChonk: CPU under 40 GB discrete", text)
+        self.assertIn("GPU on 40 GB+ and unified memory", text)
+        self.assertIn("CPU under 24 GB", text)
+        self.assertIn("GPU from 24 GB", text)
         self.assertIn("off turns pictures off", text)
         self.assertNotIn("for NVIDIA and AMD", text)
 
@@ -1625,16 +1718,14 @@ class GpuRolesFlag(unittest.TestCase):
         self.assertEqual(cfg["gpu"], 0)
         self.assertNotIn("--peer-device", cfg["args"])
 
-    def test_q36_kv_in_apply_choices_uses_its_own_widths_not_flash_nexts(self):
-        # Flash-Next's int8 default (and q4_0/k8v4) are not q36 --kv values; the preview must not write them.
+    def test_q36_kv_in_apply_choices_uses_its_own_widths(self):
         from strata_cli.launch.runner import apply_choices
         cfg = {"exe": "/x/strata", "arch": "qwen35moe", "args": ["--native", "/m.gguf", "--max-context", "65536"]}
-        out = apply_choices(cfg, S.LaunchSettings(family="qwen36", model="Q8_0", context=65536))
-        self.assertNotIn("--kv", out["args"])                       # no --kv asked: none written (the engine's own fp32 default)
-        out = apply_choices(cfg, S.LaunchSettings(family="qwen36", model="Q8_0", context=65536, kv="fp16"))
-        self.assertEqual(out["args"][out["args"].index("--kv") + 1], "fp16")
-        out = apply_choices(cfg, S.LaunchSettings(family="qwen36", model="Q8_0", context=65536, kv="int8"))
-        self.assertNotIn("--kv", out["args"])                       # a Flash-Next value: not q36's, so not written
+        for requested, expected in ((None, []), ("fp16", ["--kv", "fp16"]), ("int8", ["--kv", "fp8"]),
+                                    ("q4_0", ["--kv", "fp4"]), ("k8v4", [])):
+            with self.subTest(requested=requested):
+                settings = S.LaunchSettings(family="qwen36", model="Q8_0", context=65536, kv=requested)
+                self.assertEqual(apply_choices(cfg, settings)["args"], cfg["args"] + expected)
 
 
 if __name__ == "__main__":

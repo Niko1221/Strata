@@ -72,6 +72,8 @@ constant bool QSA_MROPE [[function_constant(24)]];
 constant bool qsa_mrope = is_function_constant_defined(QSA_MROPE) && QSA_MROPE;
 constant bool QSA_ROWS_C [[function_constant(30)]];
 constant bool qsa_rows = is_function_constant_defined(QSA_ROWS_C) && QSA_ROWS_C;
+constant uint QSA_RING_MASK [[function_constant(31)]];
+constant uint qsa_ring_mask = is_function_constant_defined(QSA_RING_MASK) ? QSA_RING_MASK : 0u;
 // QSA_ROWS (function constant 30): the rows of the window are DIFFERENT sequences (batch slots), one token each, each at its own
 // cell and in its own slot of the caches.  A buffer rinfo (uint) carries the strides between the slots' caches, in elements:
 // [0] kq / vq (chars), [1] ksc / vsc (halves), [2] tail, [3] dead, [4] pooled (floats), [5] GDN state (floats), [6] conv history
@@ -97,7 +99,8 @@ static inline float tg_sum256(float v, threadgroup float* part, ushort sg, ushor
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float t = 0.0f;
     for (int i = 0; i < nsg; ++i) t += part[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // norm_rope stores its row and barriers immediately after this helper, which also protects
+    // these partials from being reused by the next reduction.
     return t;
 }
 
@@ -133,7 +136,7 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
                      device float* qcur [[buffer(10)]], device float* qidx [[buffer(11)]],
                      device char* kq [[buffer(12)]], device char* vq [[buffer(13)]], device half* ksc [[buffer(14)]],
                      device half* vsc [[buffer(15)]], device float* tail [[buffer(16)]], device float* dead [[buffer(17)]],
-                     device float* pooled [[buffer(18)]], constant QsaArgs& a [[buffer(19)]],
+                     device half* pooled [[buffer(18)]], constant QsaArgs& a [[buffer(19)]],
                      device const int* mtab [[buffer(20)]],
                      device const uint* rinfo [[buffer(21), function_constant(qsa_rows)]],
                      uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
@@ -145,9 +148,10 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
     if (r == QSA_KEYS_ROW) {
         // the indexer keys, every window token in order (only threadgroup (32, 0) works)
         if (tg.y != 0) return;
+        if (qsa_rows && a.max_cells <= 1024u) return;   // sliding-ring MTP layer has no indexer
         for (int t = 0; t < int(a.n_tok); ++t) {
             uint cell = a.pos0 + uint(t);
-            device float* tail_t = tail; device float* dead_t = dead; device float* pooled_t = pooled;
+            device float* tail_t = tail; device float* dead_t = dead; device half* pooled_t = pooled;
             device const int* mt = mtab;
             if (qsa_rows) {
                 const ulong sl = rinfo[8 + 4 * t];
@@ -156,18 +160,19 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
                 mt = mtab + rinfo[8 + 4 * t + 3];
             }
             const float x = tid < ID ? ikraw[t * ID + tid] : 0.0f;
-            if (tid < ID) tail_t[(cell & 3) * ID + tid] = x;
+            if (tid < ID) tail_t[(cell & 31u) * ID + tid] = x;
             threadgroup_barrier(mem_flags::mem_device);
             if (cell == 0) {
                 const float o = norm_rope(x, 0.0f, ikn, row, part, tid, sg, lane, ID, a.eps, cs, 0, false, mt);
                 if (tid < ID) dead_t[tid] = o;
             }
             if ((cell & 3) == 3) {
+                const uint b0 = cell & 28u;
                 float m = 0.0f;
-                if (tid < ID) m = (((tail_t[tid] + tail_t[ID + tid]) + tail_t[2 * ID + tid]) + tail_t[3 * ID + tid]) * 0.25f;
+                if (tid < ID) m = (((tail_t[(b0 + 0) * ID + tid] + tail_t[(b0 + 1) * ID + tid]) + tail_t[(b0 + 2) * ID + tid]) + tail_t[(b0 + 3) * ID + tid]) * 0.25f;
                 const uint b = cell >> 2;
                 const float o = norm_rope(m, 0.0f, ikn, row, part, tid, sg, lane, ID, a.eps, cs, a.pos_base + 4 * b, true, mt);
-                if (tid < ID) pooled_t[b * ID + tid] = o;
+                if (tid < ID) pooled_t[b * ID + tid] = half(o);
             }
             threadgroup_barrier(mem_flags::mem_device);
         }
@@ -201,7 +206,9 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
         const float sf = float(sh);
         int q = 0;
         if (sf > 0.0f) q = clamp(int(rint(x / sf)), -127, 127);
-        const uint rowi = cell * QKV + uint(h);
+        const uint wcell = qsa_ring_mask ? (cell & qsa_ring_mask)
+                         : ((qsa_rows && a.max_cells > 0u && a.max_cells <= 1024u) ? (cell % a.max_cells) : cell);
+        const uint rowi = wcell * QKV + uint(h);
         (isv ? vqr : kqr)[rowi * QD + tid] = char(q);
         if ((tid & 63) == 0) (isv ? vscr : kscr)[rowi * 4 + g] = sh;
     } else {
@@ -213,7 +220,7 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
 }
 
 // scores [n_tok][max_blocks]; grid (ceil(max_blocks / 8), n_tok), 256 threads: a simdgroup per block.
-kernel void qsa_score(device const float* qidx [[buffer(0)]], device const float* pooled [[buffer(1)]],
+kernel void qsa_score(device const float* qidx [[buffer(0)]], device const half* pooled [[buffer(1)]],
                       device const float* dead [[buffer(2)]], device float* scores [[buffer(3)]],
                       constant QsaArgs& a [[buffer(4)]],
                       device const uint* rinfo [[buffer(5), function_constant(qsa_rows)]],
@@ -223,11 +230,15 @@ kernel void qsa_score(device const float* qidx [[buffer(0)]], device const float
     const uint n_kv = (qsa_rows ? rinfo[8 + 4 * t + 1] : a.pos0 + uint(t)) + 1, n_bid = n_kv >> 2;
     const uint b = tg.x * 8 + sg;
     if (b > n_bid) return;
-    device const float* pooled_s = pooled; device const float* dead_s = dead;
+    device const half* pooled_s = pooled; device const float* dead_s = dead;
     if (qsa_rows) { const ulong sl = rinfo[8 + 4 * t]; pooled_s = pooled + sl * rinfo[4]; dead_s = dead + sl * rinfo[3]; }
-    device const float* key = b == n_bid ? dead_s : pooled_s + b * ID;
     float k[4];
-    for (int i = 0; i < 4; ++i) k[i] = key[lane + 32 * i];
+    if (b == n_bid) {
+        for (int i = 0; i < 4; ++i) k[i] = dead_s[lane + 32 * i];
+    } else {
+        device const half* key = pooled_s + b * ID;
+        for (int i = 0; i < 4; ++i) k[i] = float(key[lane + 32 * i]);
+    }
     float s = 0.0f;
     for (int h = 0; h < IH; ++h) {
         float d = 0.0f;
@@ -237,6 +248,40 @@ kernel void qsa_score(device const float* qidx [[buffer(0)]], device const float
     }
     if (b == n_bid && (n_kv & 3) != 0) s += 1e9f;
     if (lane == 0) scores[uint(t) * (a.max_cells / 4 + 2) + b] = s;
+}
+
+// qsa_score for a window's rows at once: a simdgroup per block reads the block's key ONCE and scores it for
+// every row of the window (qsa_score read the whole pooled table once a row).  Each (row, block) score is qsa_score's own
+// arithmetic in the same order, so the scores are bitwise the same.  grid (ceil(max blocks / 8), 1), 256 threads.  Not for
+// the batch rows (rinfo: a slot's own pooled table per row): those keep qsa_score.
+kernel void qsa_score_t(device const float* qidx [[buffer(0)]], device const half* pooled [[buffer(1)]],
+                        device const float* dead [[buffer(2)]], device float* scores [[buffer(3)]],
+                        constant QsaArgs& a [[buffer(4)]],
+                        uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                        ushort lane [[thread_index_in_simdgroup]]) {
+    const uint b = tg.x * 8 + sg;
+    const uint nt = a.n_tok, last_bid = (a.pos0 + nt) >> 2;   // the last row's n_bid: no row scores a block past it
+    if (b > last_bid) return;
+    float kp[4] = {0.0f, 0.0f, 0.0f, 0.0f}, kd[4];
+    if (b < last_bid)   // some row reads block b from the pooled table
+        for (int i = 0; i < 4; ++i) kp[i] = float(pooled[b * ID + lane + 32 * i]);
+    if (b >= ((a.pos0 + 1) >> 2))   // some row's tail block (the dead key): only the last few blocks
+        for (int i = 0; i < 4; ++i) kd[i] = dead[lane + 32 * i];
+    const uint stride = a.max_cells / 4 + 2;
+    for (uint t = 0; t < nt; ++t) {
+        const uint n_kv = a.pos0 + t + 1, n_bid = n_kv >> 2;
+        if (b > n_bid) continue;
+        const bool tail = b == n_bid;
+        float s = 0.0f;
+        for (int h = 0; h < IH; ++h) {
+            float d = 0.0f;
+            for (int i = 0; i < 4; ++i) d = fma(qidx[(t * IH + h) * ID + lane + 32 * i], tail ? kd[i] : kp[i], d);
+            d = simd_sum(d);
+            s += max(d, 0.0f);
+        }
+        if (tail && (n_kv & 3) != 0) s += 1e9f;
+        if (lane == 0) scores[t * stride + b] = s;
+    }
 }
 
 // ids [n_tok][QBUDGET], ascending.  One threadgroup of 1024 threads per token.  Order key of a float: larger score =
@@ -340,10 +385,14 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
                      device const uint* rinfo [[buffer(8), function_constant(qsa_rows)]],
                      uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-    constexpr int HPG = QH / QKV;   // 12 query heads per kv head
-    threadgroup float qs[HPG][QD];
+    constexpr int HPG = QH / QKV;   // query heads per kv head
+    static_assert(QH % QKV == 0 && QH / QKV <= 16, "heads per kv head: at most 16 (tile rows / simdgroup lanes)");
+    // qs swizzled as [HPG][8][32] so lane reads qs[h][slot][lane] with zero bank conflicts; ks/vs staged once per chunk
+    threadgroup float qs[HPG][8][32];
     threadgroup float s[HPG][QCH];
     threadgroup int cid[QCH];
+    threadgroup float ks[QCH][4];
+    threadgroup float vs[QCH][4];
     const int chunk = int(tg.x), g = int(tg.y), t = int(tg.z);
     const uint n_kv = (qsa_rows ? rinfo[8 + 4 * t + 1] : a.pos0 + uint(t)) + 1, width = min(n_kv, uint(QBUDGET));
     if (qsa_rows) { const ulong sl = rinfo[8 + 4 * t]; kq += sl * rinfo[0]; vq += sl * rinfo[0]; ksc += sl * rinfo[1]; vsc += sl * rinfo[1]; }
@@ -357,19 +406,35 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
         return;
     }
     const int nc = min(QCH, int(width) - c0);
-    for (int h = 0; h < HPG; ++h) qs[h][tid] = qcur[(t * QH + g * HPG + h) * QD + tid];
-    if (tid < QCH) cid[tid] = tid < nc ? ids[t * QBUDGET + c0 + tid] : 0;
+    // Map tid -> (slot, qlane) where lane l owns dims 4*l..4*l+3 (slots 0..3) and 128+4*l..128+4*l+3 (slots 4..7)
+    const int q_slot = ((tid >> 7) << 2) | (tid & 3);
+    const int q_lane = (tid & 127) >> 2;
+    for (int h = 0; h < HPG; ++h) qs[h][q_slot][q_lane] = qcur[(t * QH + g * HPG + h) * QD + tid];
+    for (int i = tid; i < QCH * 4; i += 256) {
+        const int c = i >> 2, sb = i & 3;
+        const int id = c < nc ? ids[t * QBUDGET + c0 + c] : 0;
+        if (sb == 0) cid[c] = id;
+        const uint rowi = uint(id) * QKV + uint(g);
+        ks[c][sb] = float(ksc[rowi * 4 + sb]);
+        vs[c][sb] = float(vsc[rowi * 4 + sb]);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // scores: 12 x 64 dots of 256; simdgroup sg takes cells sg, sg + 8, ...; lanes split the 256 dims (8 each)
+    // scores: simdgroup sg takes cells sg, sg + 8, ...; each lane loads two coalesced char4 vectors (0..127 and 128..255)
+    const int ksb0 = lane >> 4, ksb1 = 2 + (lane >> 4);
     for (int c = sg; c < nc; c += 8) {
         const uint rowi = uint(cid[c]) * QKV + uint(g);
         device const char* kr = kq + rowi * QD;
-        float kv[8];
-        const float scl = float(ksc[rowi * 4 + (lane >> 3)]);
-        for (int i = 0; i < 8; ++i) kv[i] = float(kr[lane * 8 + i]) * scl;
+        const float4 k0 = float4(*(device const char4*)(kr + lane * 4)) * ks[c][ksb0];
+        const float4 k1 = float4(*(device const char4*)(kr + 128 + lane * 4)) * ks[c][ksb1];
         for (int h = 0; h < HPG; ++h) {
-            float d = 0.0f;
-            for (int i = 0; i < 8; ++i) d = fma(qs[h][lane * 8 + i], kv[i], d);
+            float d = fma(qs[h][0][lane], k0.x, 0.0f);
+            d = fma(qs[h][1][lane], k0.y, d);
+            d = fma(qs[h][2][lane], k0.z, d);
+            d = fma(qs[h][3][lane], k0.w, d);
+            d = fma(qs[h][4][lane], k1.x, d);
+            d = fma(qs[h][5][lane], k1.y, d);
+            d = fma(qs[h][6][lane], k1.z, d);
+            d = fma(qs[h][7][lane], k1.w, d);
             d = simd_sum(d);
             if (lane == 0) s[h][c] = d * 0.0625f;
         }
@@ -391,12 +456,31 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
         if (lane == 0) { mh[h] = m; lh[h] = l; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // acc[h][j] = sum_c p[h][c] v[c][j]: thread = dim j
+    // acc[h][j] = sum_c p[h][c] v[c][j]: thread = dim j; unrolled x4 to overlap vq loads & use staged vs
+    const int vsb = tid >> 6;
     float acc[HPG];
     for (int h = 0; h < HPG; ++h) acc[h] = 0.0f;
-    for (int c = 0; c < nc; ++c) {
+    int c = 0;
+    for (; c + 3 < nc; c += 4) {
+        const uint r0 = uint(cid[c]) * QKV + uint(g);
+        const uint r1 = uint(cid[c + 1]) * QKV + uint(g);
+        const uint r2 = uint(cid[c + 2]) * QKV + uint(g);
+        const uint r3 = uint(cid[c + 3]) * QKV + uint(g);
+        const float v0 = float(vq[r0 * QD + tid]) * vs[c][vsb];
+        const float v1 = float(vq[r1 * QD + tid]) * vs[c + 1][vsb];
+        const float v2 = float(vq[r2 * QD + tid]) * vs[c + 2][vsb];
+        const float v3 = float(vq[r3 * QD + tid]) * vs[c + 3][vsb];
+        for (int h = 0; h < HPG; ++h) {
+            const float4 sv = *(threadgroup const float4*)(&s[h][c]);
+            acc[h] = fma(sv.x, v0, acc[h]);
+            acc[h] = fma(sv.y, v1, acc[h]);
+            acc[h] = fma(sv.z, v2, acc[h]);
+            acc[h] = fma(sv.w, v3, acc[h]);
+        }
+    }
+    for (; c < nc; ++c) {
         const uint rowi = uint(cid[c]) * QKV + uint(g);
-        const float v = float(vq[rowi * QD + tid]) * float(vsc[rowi * 4 + (tid >> 6)]);
+        const float v = float(vq[rowi * QD + tid]) * vs[c][vsb];
         for (int h = 0; h < HPG; ++h) acc[h] = fma(s[h][c], v, acc[h]);
     }
     for (int h = 0; h < HPG; ++h) {
@@ -410,21 +494,34 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
 kernel void qsa_merge(device const float* part [[buffer(0)]], device const float* qfull [[buffer(1)]],
                       device float* xp [[buffer(2)]], constant QsaArgs& a [[buffer(3)]],
                       device const uint* rinfo [[buffer(4), function_constant(qsa_rows)]],
-                      uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+                      uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int MAXCHUNKS = (QBUDGET + QCH - 1) / QCH;
+    threadgroup float2 ebuf[8][MAXCHUNKS];
     threadgroup float msum[256];
     const int h = int(tg.x), t = int(tg.y);
     const int nchunks = (QBUDGET + QCH - 1) / QCH;
     const uint n_kv = (qsa_rows ? rinfo[8 + 4 * t + 1] : a.pos0 + uint(t)) + 1, width = min(n_kv, uint(QBUDGET));
     const int nc = int((width + QCH - 1) / QCH);
     device const float* pp = part + (uint(t) * nchunks * QH + uint(h)) * (QD + 2);
+    // One lane per chunk computes exp(chunk_max - M); the subgroup shares those exact values
+    // between the serial denominator and the per-dimension output accumulation.
     float M = -INFINITY;
-    for (int k = 0; k < nc; ++k) M = max(M, pp[k * QH * (QD + 2) + QD]);
-    float L = 0.0f, o = 0.0f;
+    for (int k = int(lane); k < nc; k += 32) M = max(M, pp[k * QH * (QD + 2) + QD]);
+    M = simd_max(M);
+    for (int k = int(lane); k < nc; k += 32) {
+        device const float* q = pp + k * QH * (QD + 2);
+        ebuf[sg][k] = float2(exp(q[QD] - M), q[QD + 1]);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    float L = 0.0f;
+    if (lane == 0)
+        for (int k = 0; k < nc; ++k) L = fma(ebuf[sg][k].y, ebuf[sg][k].x, L);
+    L = simd_shuffle(L, 0);
+    float o = 0.0f;
     for (int k = 0; k < nc; ++k) {
         device const float* q = pp + k * QH * (QD + 2);
-        const float e = exp(q[QD] - M);
-        L = fma(q[QD + 1], e, L);
-        o = fma(q[tid], e, o);
+        o = fma(q[tid], ebuf[sg][k].x, o);
     }
     // An empty row leaves M at -INFINITY (the sentinel qsa_attn writes for a chunk with no cells), so every e and L
     // are NaN; a bare divide then writes a canonical qNaN into xp and from there into the residual stream.  Nothing

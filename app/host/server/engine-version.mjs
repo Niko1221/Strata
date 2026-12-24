@@ -36,6 +36,9 @@ export function markEngine(catalog, engine) {
 /** The plain sentence for a refused install or load, or null when the engine is new enough. */
 export function engineRefusal(catalog, modelId, engine) {
   const size = catalog?.families?.flatMap(f => f.sizes ?? []).find(s => s.id === modelId);
+  if (size?.nemochonk && (size.offered === false || size.nemochonk.shipped === false)) return size.offered_note || size.nemochonk.backend_words || 'NemoChonk-Nano-95B-A7B has no engine for this computer in this release yet.';   // nemochonk_family.SHIPPED_BACKENDS
+  if (size?.glimmer && (size.offered === false || size.glimmer.shipped === false)) return size.offered_note || size.glimmer.backend_words || 'Meta Muse-Glimmer 1.5 30B has no engine for this computer in this release yet.';   // glimmer_family.SHIPPED_BACKENDS
+  if (size?.dsv41 && (size.offered === false || size.dsv41.shipped === false)) return size.offered_note || size.dsv41.backend_words || 'DeepSeek-V4.1-Flash-1214 has no engine for this computer in this release yet.';   // dsv41_family.SHIPPED_BACKENDS
   if (!size?.needsNewerEngine) return null;
   if (lacksProgram(size)) return `This model needs a newer engine: ${size.model} runs on a program the installed engine does not have yet. Update the engine in Settings, then try again.`;
   return `This model needs a newer engine: ${size.model} needs engine ${size.engine_min} or newer, and this one is ${engine?.version}. Update the engine in Settings, then try again.`;

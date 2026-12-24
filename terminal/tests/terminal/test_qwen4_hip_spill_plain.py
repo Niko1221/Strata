@@ -1,4 +1,5 @@
-"""Qwen4 on AMD (hip, strata-q4-lite): Auto starts a .strata tier plain where its experts spill out of the card's video memory (qwen4_fit.HIP_SPILL_PLAIN_WHY).
+"""Qwen4 on AMD (hip): the switch qwen4_fit.HIP_SPILL_PLAIN.  Auto starts a .strata tier plain where its experts spill out of the card's video memory (qwen4_fit.HIP_SPILL_PLAIN_WHY), except on the
+RX 6000 class since 0.2.34 (measured on the main route: Rdna2OnTheMainRoute below).  The runner of these tests shows no AMD card, so the rule is on for the classes that pin it.
 
 Measured 2026-12-15 (AMD-ONE, boxia RX 6700 XT 12 GB, Compact v3, the Control's own argv): MTP --spec 2 x1.02 at a short chat, x0.97 at a 4K prompt, and greedy ids at 4K differed from plain in 2 of 3
 rounds.  The fit number is the Control's own (qwen4_fit.vram_need_gib at 128K, int8 K/V, with the draft layer).  Drafting MTP by name (or --mtp on) still starts the drafter; a card that holds the tier, a unified
@@ -8,6 +9,8 @@ pool (Strix Halo), a card whose memory could not be read, the GGUF builds and th
 from __future__ import annotations
 
 import unittest
+
+from unittest import mock
 
 from strata_control import drafting, qwen4_fit
 
@@ -23,6 +26,7 @@ def cfg(name, mode="auto"):
             "args": ["--model", f"/m/{name}.strata", "--max-ctx", "131072", "--kv", "int8", "--mtp", "/m/Qwen4-35B-A3B-MTP.strata", "--spec", "2"]}
 
 
+@mock.patch.object(qwen4_fit, "HIP_SPILL_PLAIN", True)
 class TheRule(unittest.TestCase):
     def test_a_spilled_tier_is_plain_under_auto(self):
         for b in TIERS:
@@ -66,6 +70,7 @@ class TheRule(unittest.TestCase):
         self.assertIn("--mtp on", note)
 
 
+@mock.patch.object(qwen4_fit, "HIP_SPILL_PLAIN", True)
 class StartDecision(unittest.TestCase):
     def test_auto_starts_a_spilled_compact_plain(self):
         c = cfg("Qwen4-35B-A3B-Compact")
@@ -87,6 +92,27 @@ class StartDecision(unittest.TestCase):
         self.assertEqual(d.drafter, "mtp")
         self.assertIn("--mtp", c["args"])
 
+
+class Rdna2OnTheMainRoute(unittest.TestCase):
+    """0.2.34: the rule is off for the RX 6000 class (HIP_SPILL_PLAIN_OFF_ARCHS), measured on the main route (boxia RX 6700 XT 12 GB, Compact v3, 0.1.83, plain vs MTP --spec 3, 3 rounds): d0 x1.42,
+    d4k x1.10, d16k x1.08, p4k x1.02, ids the same 12 / 12.  RDNA3 too (owner 2026-12-17: quality is the gate): an RX 7900 XT with Balanced (spills) was faster with MTP (d0 x1.60,
+    d4k x1.34, d16k x1.37) and its golden against BF16 equals plain's (top-1 0.97483 / KL 0.015729 vs 0.97656 / 0.015502), although its ids differ from plain.  RDNA4 keeps the rule."""
+
+    def test_a_spilled_tier_keeps_the_draft_layer_on_an_rx_6000_and_an_rx_7000_card(self):
+        self.assertTrue(qwen4_fit.HIP_SPILL_PLAIN)
+        for b in TIERS:
+            for gib in (8.0, 12.0, need(b) - 0.5):
+                for arch in ("gfx1031", "gfx1100", "gfx1101", "gfx1102"):
+                    self.assertIsNone(qwen4_fit.mtp_auto_off_build(b, gib, "hip", archs=[arch]), (b, gib, arch))
+                self.assertEqual(qwen4_fit.mtp_auto_off_build(b, gib, "hip", archs=["gfx1201"]), qwen4_fit.HIP_SPILL_PLAIN_WHY, (b, gib))
+
+    def test_auto_starts_the_drafter_on_a_12_gb_rx_6700_xt(self):
+        from strata_control import qwen4_family
+        c = cfg("Qwen4-35B-A3B-Compact")
+        with mock.patch.object(qwen4_family, "_hip_archs_detected", return_value=["gfx1031"]):
+            d = drafting.apply(c, backend="hip", vram_mib=12272.0)
+        self.assertEqual(d.drafter, "mtp")
+        self.assertIn("--mtp", c["args"])
 
 if __name__ == "__main__":
     unittest.main()

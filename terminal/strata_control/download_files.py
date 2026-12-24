@@ -33,13 +33,17 @@ def urls_for(setup, spec: dict, f: dict) -> list[str]:
         if own:
             base = own["mmproj_hf"] if role == "mmproj" and own.get("mmproj_hf") else own["hf"]
             return [base + name]
-        for modname in ("ling32_family", "inkling_family", "hy4_family"):
+        for modname in ("ling32_family", "inkling_family", "hy4_family", "nemochonk_family"):
             mod = __import__(f"strata_control.{modname}", fromlist=["x"])
             if getattr(mod, "FAMILY", None) == family:
                 out = []
-                for src in mod.sources():
+                srcs = mod.sources_for_file(name) if hasattr(mod, "sources_for_file") else mod.sources()
+                for src in srcs:
                     out += mod.urls_for(name, src)
                 return out
+        if family == "glimmer":
+            from strata_control import glimmer_family
+            return glimmer_family.urls_for(name)
         if family == "hy4-flash":
             from strata_control import hy4_gguf
             return [hy4_gguf.url_of(name)]

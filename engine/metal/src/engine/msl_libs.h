@@ -23,9 +23,14 @@ struct MslLib {
 inline const char* kNoQuantHeader = "#define NO_GGML_COMMON 1\n";
 
 // the decode window
-inline MslLib lib_core(bool f16, const std::string& kq) {
-    return {{"quant.metal", "units.metal", "moe.metal", "gemv.metal", "router.metal", "gr.metal", "gr2.metal", "glue.metal"},
-            geo::prelude() + (f16 ? std::string("#define STRATA_METAL_F16 1\n") : std::string()) + kq};
+// (decode_once: gemv.metal's GEMV_DECODE_ONCE)
+inline MslLib lib_core(bool f16, const std::string& kq, bool kqp_metal = false, bool decode_once = false) {
+    std::vector<std::string> files = {"quant.metal", "units.metal", "moe.metal", "gemv.metal", "router.metal", "gr.metal", "gr2.metal", "glue.metal"};
+    if (kqp_metal) files.push_back("vhead_bitplane.metal");
+    return {std::move(files),
+            geo::prelude() + (f16 ? std::string("#define STRATA_METAL_F16 1\n") : std::string()) +
+                (decode_once ? std::string("#define GEMV_DECODE_ONCE 1\n") : std::string()) +
+                (kqp_metal ? std::string("#define STRATA_KQP_METAL_ON 1\n#include <metal_simdgroup_matrix>\n") : std::string()) + kq};
 }
 inline MslLib lib_gdn() { return {{"gdn.metal"}, kNoQuantHeader}; }
 inline MslLib lib_qsa() { return {{"qsa.metal", "qsa2.metal"}, geo::prelude() + kNoQuantHeader}; }
