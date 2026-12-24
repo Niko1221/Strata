@@ -888,7 +888,19 @@ void linear_batch(LinearContext& ctx, const RawTensor& w, const float* bias,
     if (use_gpu && !accum_init && vision_cuda_env_allowed() && w.data != nullptr) {
         bool gpu_ok = false;
         if (vision_cuda::has_cached_weight(w.data)) {
+#if defined(STRATA_GLIMMER_HIP)
+            if (w.qtype == 8 && (K & 31) == 0) {
+                gpu_ok = vision_cuda::linear_q8_0(w.data, nullptr, K, N, x, y, T, x_staged);
+            } else {
+                gpu_ok = vision_cuda::linear_bf16(w.data, nullptr, K, N, x, y, T, x_staged);
+            }
+#else
             gpu_ok = vision_cuda::linear_bf16(w.data, nullptr, K, N, x, y, T, x_staged);
+#endif
+#if defined(STRATA_GLIMMER_HIP)
+        } else if (w.qtype == 8 && (K & 31) == 0) {
+            gpu_ok = vision_cuda::linear_q8_0(w.data, w.data, K, N, x, y, T, x_staged);
+#endif
         } else if (w.qtype == 30 && w.row_bytes == static_cast<size_t>(K) * 2u) {
             gpu_ok = vision_cuda::linear_bf16(
                 w.data, reinterpret_cast<const uint16_t*>(w.data), K, N, x, y, T, x_staged);
@@ -1843,11 +1855,28 @@ bool GlimmerVision::encode_image_file_traced(const std::string& image_path, Visi
         layer_norm_batch_mt(pool, x.data(), Impl::as_f32(lw.ln2_w, "ln2_w"),
                             Impl::as_f32(lw.ln2_b, "ln2_b"),
                             norm.data(), n_patches, H, impl_->eps);
-        linear_batch(ctx, lw.ffn_up_w, Impl::as_f32(lw.ffn_up_b, "ffn_up_b"), norm.data(), ffn.data(), n_patches, gpu_on);
-        if (ctx.check_cancel()) { err = "cancelled"; return false; }
-        gelu_batch_mt(pool, simd_ops, ffn.data(), ffn.size());
-        linear_batch(ctx, lw.ffn_down_w, Impl::as_f32(lw.ffn_down_b, "ffn_down_b"), ffn.data(), branch.data(), n_patches, gpu_on);
-        if (ctx.check_cancel()) { err = "cancelled"; return false; }
+        bool ffn_fused = false;
+#if defined(STRATA_VISION_CUDA) && defined(STRATA_GLIMMER_HIP)
+        if (gpu_on && vision_cuda_env_allowed() && lw.ffn_up_w.data != nullptr &&
+            lw.ffn_up_w.qtype == 8 && (lw.ffn_up_w.n_in & 31) == 0 &&
+            lw.ffn_down_w.qtype == 8 && (lw.ffn_down_w.n_in & 31) == 0) {
+            ffn_fused = vision_cuda::linear_q8_0_gelu_stage(
+                lw.ffn_up_w.data, lw.ffn_up_w.data, Impl::as_f32(lw.ffn_up_b, "ffn_up_b"),
+                lw.ffn_up_w.n_in, lw.ffn_up_w.n_out, norm.data(), n_patches);
+            if (ffn_fused) { ++ctx.total_ops; ++ctx.gpu_ops; }
+        }
+#endif
+        if (ffn_fused) {
+            if (ctx.check_cancel()) { err = "cancelled"; return false; }
+            linear_batch(ctx, lw.ffn_down_w, Impl::as_f32(lw.ffn_down_b, "ffn_down_b"), nullptr, branch.data(), n_patches, gpu_on, true);
+            if (ctx.check_cancel()) { err = "cancelled"; return false; }
+        } else {
+            linear_batch(ctx, lw.ffn_up_w, Impl::as_f32(lw.ffn_up_b, "ffn_up_b"), norm.data(), ffn.data(), n_patches, gpu_on);
+            if (ctx.check_cancel()) { err = "cancelled"; return false; }
+            gelu_batch_mt(pool, simd_ops, ffn.data(), ffn.size());
+            linear_batch(ctx, lw.ffn_down_w, Impl::as_f32(lw.ffn_down_b, "ffn_down_b"), ffn.data(), branch.data(), n_patches, gpu_on);
+            if (ctx.check_cancel()) { err = "cancelled"; return false; }
+        }
         add_inplace_mt(pool, x.data(), branch.data(), x.size());
 
         if (trace) {
