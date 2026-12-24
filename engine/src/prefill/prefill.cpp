@@ -2193,6 +2193,7 @@ void Prefill::reset() {
     release();
     impl_.reset(new Impl);
     stats_ = PrefillStats{};
+    last_chunk_ = false;
 }
 
 void Prefill::release() {
@@ -3969,6 +3970,25 @@ bool split_help_env() {
     static const bool v = [] { const char* e = std::getenv("STRATA_PREFILL_HELP"); return e != nullptr && std::atoi(e) != 0; }();
     return v;
 }
+// STRATA_PREFILL_HELP_P2P=1 (opt-in, with STRATA_PREFILL_HELP=1): the helped stage sends the chunk's activations to the
+// helper card and takes its rows back with peer copies (NVLink or another direct path) instead of mapped host memory.
+// Used only when the pair passes core::enable_p2p_pair's copy test; otherwise help stays off with one line saying why
+// (upstream #6001/#7203/#7843).
+bool split_help_p2p_env() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_PREFILL_HELP_P2P"); return e != nullptr && std::atoi(e) != 0; }();
+    return v;
+}
+// STRATA_PREFILL_HELP_FIRST=1 / STRATA_PREFILL_HELP_LAST=1 (opt-in, with STRATA_PREFILL_HELP=1): help the first
+// stage's first chunk (by the next stage, idle until its hand-off) and the last stage's last chunk (by the first
+// stage, which has handed every chunk on and waits in drain_pipeline) of a prompt read in several chunks.
+bool split_help_first_env() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_PREFILL_HELP_FIRST"); return e != nullptr && std::atoi(e) != 0; }();
+    return v;
+}
+bool split_help_last_env() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_PREFILL_HELP_LAST"); return e != nullptr && std::atoi(e) != 0; }();
+    return v;
+}
 // The share of a stage's streamed experts the idle stage's GPU takes for a one-chunk prompt of T tokens (0: none).
 // The streamed bytes are the same at any T; the hand-over (the activations there, the rows back) grows with T and is
 // paid per layer whatever the share.  Measured on 2x RTX 3090 (UD-Q4_K_XL, PCIe 4.0 x16 each, no P2P), fixed shares
@@ -4014,6 +4034,17 @@ bool Prefill::set_stage_helper(Prefill* helper, std::string& err) {
     pp->peer = nullptr;   // stream-only: it holds no experts, it streams a share of this stage's
     pp->compact = true;
     pp->p2p = false;      // the mapped host route, whether or not the cards could reach each other (measured there)
+    if (split_help_p2p_env()) {   // opt-in: card-to-card copies (NVLink); no working direct path -> no help
+        std::string why;
+        if (!core::enable_p2p_pair(m.device, h.device, why)) {
+            std::fprintf(stderr, "strata prefill: layer-split prompt help, CUDA%d -> CUDA%d: off (STRATA_PREFILL_HELP_P2P: %s)\n",
+                         h.device, m.device, why.c_str());
+            return true;
+        }
+        pp->p2p = true;
+        std::fprintf(stderr, "strata prefill: layer-split prompt help, CUDA%d -> CUDA%d: peer copies (STRATA_PREFILL_HELP_P2P)\n",
+                     h.device, m.device);
+    }
     pp->out_pipe = true;
     bool ok;
     {
@@ -5258,23 +5289,34 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const bool pipe_chunked = hand_in_ == nullptr ? (forced > 0 ? forced_planned : planned_C > 0 && C < std::min(n, m.T))
                                                   : pipe_chunked_;
 #ifdef STRATA_WITH_LOOP
-    const bool helped = single_chunk && cyc_vis_ == nullptr && bind_stage_helper(n);
+    const bool single_helped = single_chunk && cyc_vis_ == nullptr;
 #else
-    const bool helped = single_chunk && bind_stage_helper(n);
+    const bool single_helped = single_chunk;
 #endif
+    // only the last stage: its helper is the first stage (set_stage_helper pairs stage i with i + 1, wrapping), which
+    // has handed everything on; a middle stage's helper may still be reading that stage's previous chunk
+    const bool last_of_many = hand_in_ != nullptr && next_ == nullptr && !single_chunk && last_chunk_ && split_help_last_env();
+    // the first stage's first chunk: its helper is the next stage (set_stage_helper pairs i with i + 1), idle until then
+    const bool first_of_many = hand_in_ == nullptr && next_ != nullptr && helper_ == next_ && !single_chunk &&
+                               split_help_first_env();
+    const bool helped = ((single_helped || last_of_many) && bind_stage_helper(n)) ||
+                        (first_of_many && bind_stage_helper(std::min(C, n)));
     if (helped) std::swap(m.pp, m.help_pp);
     struct HelpScope {
         Impl& m;
         bool on;
-        ~HelpScope() {
+        void end() {
             if (!on) return;
+            on = false;
             const core::OnDevice d(m.pp->dev);   // its work is done before the stage hands over; settle its streams
             cudaStreamSynchronize(m.pp->s_cp);
             cudaStreamSynchronize(m.pp->s_out);
             cudaStreamSynchronize(m.pp->s);
             std::swap(m.pp, m.help_pp);
         }
+        ~HelpScope() { end(); }
     } help_scope{m, helped};
+    bool first_helped = helped && first_of_many;   // ended before the first hand-off (below)
     PfTimer pt;
     PeTimer pe;
     if (m.pp) pe.dev = m.pp->dev; else pe.on = false;
@@ -10467,27 +10509,26 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
 #endif
         if (next_ != nullptr) {
+            if (first_helped) {   // STRATA_PREFILL_HELP_FIRST: next stage gets its own buffers back before hand-off
+                if (pe.on) {
+                    int pd = 0; cudaGetDevice(&pd); cudaSetDevice(pe.dev); cudaStreamSynchronize(m.pp->s); pe.fold(); cudaSetDevice(pd);
+                    pe.on = false;
+                }
+                help_scope.end();
+                first_helped = false;
+            }
             // The current hand-off slot was used two chunks ago.
             float* h = m.hand[hand_buf_];
             const int hp = m.hand_pieces;
             bool p2p_stage = false;
             if (hp == 0 && detail::mmq_tier_sort_requested() && next_->impl_ != nullptr && next_->impl_->device != m.device &&
                 next_->impl_->R != nullptr && T <= next_->impl_->T) {
-                int can01 = 0, can10 = 0;
-                if (cudaDeviceCanAccessPeer(&can01, m.device, next_->impl_->device) == cudaSuccess &&
-                    cudaDeviceCanAccessPeer(&can10, next_->impl_->device, m.device) == cudaSuccess && can01 && can10) {
-                    int prevd = 0;
-                    cudaGetDevice(&prevd);
-                    cudaSetDevice(m.device);
-                    cudaError_t pe0 = cudaDeviceEnablePeerAccess(next_->impl_->device, 0);
-                    if (pe0 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
-                    cudaSetDevice(next_->impl_->device);
-                    cudaError_t pe1 = cudaDeviceEnablePeerAccess(m.device, 0);
-                    if (pe1 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
-                    cudaSetDevice(prevd);
-                    p2p_stage = (pe0 == cudaSuccess || pe0 == cudaErrorPeerAccessAlreadyEnabled) &&
-                                (pe1 == cudaSuccess || pe1 == cudaErrorPeerAccessAlreadyEnabled);
-                }
+                // ordered, race-free enable + one copy test each way (#2666, #7203/#7843); rolls back on failure
+                std::string why;
+                p2p_stage = core::enable_p2p_pair(m.device, next_->impl_->device, why);
+                if (!p2p_stage)
+                    std::fprintf(stderr, "strata prefill: layer-split P2P hand-off CUDA%d -> CUDA%d: off (%s)\n",
+                                 m.device, next_->impl_->device, why.c_str());
             }
             if (hp > 0) {
                 // STRATA_HANDOFF_PIPE: the pieces' downloads stay queued; the host waits for the chunk's work only (the
@@ -10549,6 +10590,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                      : (p2p_stage ? static_cast<const void*>(&m.p2p_ev) : nullptr);
             next_->hand_pieces_ = hp;
             next_->single_chunk_ = single_chunk;
+            next_->last_chunk_ = c0 + T >= n;
             next_->pipe_chunked_ = pipe_chunked;
 #ifdef STRATA_WITH_LOOP
             next_->loop_cd_in_thinking_ = chunk_think_before;

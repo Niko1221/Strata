@@ -5964,6 +5964,25 @@ int main(int argc, char** argv) {
         for (const int d : split_devs) devs += (devs.empty() ? "" : ",") + std::to_string(d);
         std::fprintf(stderr, "strata generate: layer split across %zu GPUs: CUDA0, then CUDA%s (split %s)\n",
                      split_devs.size() + 1, devs.c_str(), o.layer_split.c_str());
+        // NVLink/P2P startup report (opt-in switches): probe every pair of participating CUDA devices with the
+        // ordered copy test so a 4-card NVLink mesh shows which links the engine can use before any prompt runs.
+        auto env_on = [](const char* name) {
+            const char* v = std::getenv(name);
+            return v != nullptr && std::atoi(v) != 0;
+        };
+        if (env_on("STRATA_PREFILL_HELP_P2P") || env_on("STRATA_MMQ_TIER_SORT")) {
+            std::vector<int> p2p_devs{0};
+            for (const int d : split_devs)
+                if (d >= 0 && std::find(p2p_devs.begin(), p2p_devs.end(), d) == p2p_devs.end())
+                    p2p_devs.push_back(d);
+            for (size_t a = 0; a < p2p_devs.size(); ++a)
+                for (size_t b = a + 1; b < p2p_devs.size(); ++b) {
+                    std::string why;
+                    const bool ok = strata::core::enable_p2p_pair(p2p_devs[a], p2p_devs[b], why);
+                    std::fprintf(stderr, "strata: P2P CUDA%d <-> CUDA%d: %s%s\n", p2p_devs[a], p2p_devs[b],
+                                 ok ? "ok (direct GPU-to-GPU copies)" : "unavailable: ", ok ? "" : why.c_str());
+                }
+        }
     }
 #if defined(STRATA_USE_HIP)
     {

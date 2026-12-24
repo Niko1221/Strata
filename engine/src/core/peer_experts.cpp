@@ -53,61 +53,73 @@ struct On {
     ~On() { int cur = 0; cudaGetDevice(&cur); if (cur != prev) cudaSetDevice(prev); }
 };
 
-/// #2666: `cudaDeviceCanAccessPeer` said yes and `cudaDeviceEnablePeerAccess` succeeded, and on a pair of GPUs behind a host bridge
-/// (2x RTX A4000, "PHB" in nvidia-smi topo) `cudaMemcpyPeerAsync` then returned success having moved nothing: the peer's input rows
-/// were zeros and the rows it sent back never arrived, so the first prompt's MoE output was garbage and the logits NaN.  Without
-/// peer access enabled the same copies are right (the driver stages them).  So the pair is asked once, with a small copy each way,
-/// whether the direct path really carries data.  true = both ways exact (or nothing could be tested: the old trust is kept).
-/// Unified PCIe P2P + Linux strict-IOMMU topology gate lives in strata/core/p2p_safe.hpp (`strata::core::p2p_topology_safe`).
-
-bool p2p_copies_data(int device) {
-    constexpr size_t kN = 1 << 14;   // floats
+/// #2666: a host bridge can report peer access and enable it while a peer copy moves nothing. #7203/#7843:
+/// a test running beside expert-fill traffic must not race its own memset/copy or use a timing limit.  All test
+/// copies here are synchronous and ordered per device, and a failure never enables a half-working mapping.
+bool p2p_copies_data(int a, int b, std::string& why) {
+    constexpr size_t kN = 1 << 14;   // 64 KiB of floats each way
     std::vector<float> h(kN), back(kN);
-    for (size_t i = 0; i < kN; ++i) h[i] = 1.0f + (float) ((i * 2654435761u) % 4093u);
-    float* d[2] = {nullptr, nullptr};
-    cudaStream_t st[2] = {nullptr, nullptr};
-    const int dev[2] = {primary_device(), device};
-    bool ok = true, tested = true;
-    for (int k = 0; k < 2 && tested; ++k) {
-        On on(dev[k]);
-        if (cudaMalloc((void**) &d[k], kN * 4) != cudaSuccess ||
-            cudaStreamCreateWithFlags(&st[k], cudaStreamNonBlocking) != cudaSuccess) {
-            cudaGetLastError();
-            tested = false;
-        }
+    for (size_t i = 0; i < kN; ++i) {
+        const uint32_t x = (uint32_t) (i * 2654435761u) ^ 0x9e3779b9u;
+        h[i] = (float) (int32_t) (x ^ (x >> 16)) * 0.0001220703125f;
     }
-    double copy_ms = 0.0;
-    for (int dir = 0; dir < 2 && tested && ok; ++dir) {   // 0: primary -> peer, 1: peer -> primary
-        const int from = dir == 0 ? 0 : 1, to = 1 - from;
+    const int dev[2] = {a, b};
+    float* d[2] = {nullptr, nullptr};
+    bool alloc_ok = true;
+    for (int k = 0; k < 2 && alloc_ok; ++k) {
+        On on(dev[k]);
+        if (cudaMalloc((void**) &d[k], kN * 4) != cudaSuccess) { cudaGetLastError(); alloc_ok = false; }
+    }
+    bool ok = alloc_ok;
+    if (!alloc_ok) why = "a test buffer allocation failed";
+    for (int from = 0; from < 2 && ok; ++from) {
+        const int to = 1 - from;
         {
             On on(dev[from]);
-            if (cudaMemcpy(d[from], h.data(), kN * 4, cudaMemcpyHostToDevice) != cudaSuccess) { tested = false; break; }
+            if (cudaMemcpy(d[from], h.data(), kN * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaDeviceSynchronize() != cudaSuccess) {
+                cudaGetLastError();
+                why = "uploading the P2P test pattern failed";
+                ok = false;
+                break;
+            }
         }
         {
             On on(dev[to]);
-            // the memset runs on this device's stream and the peer copy on another: without the wait it can land after
-            // the copy (HIP, gfx1100 pair: every test copy into the peer read back as zeros) and fake a broken P2P path
+            // keep the zeroing ordered before the peer copy (the #7843 stream-race failure)
             if (cudaMemset(d[to], 0, kN * 4) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
-                tested = false;
+                cudaGetLastError();
+                why = "clearing the P2P test buffer failed";
+                ok = false;
                 break;
             }
-            const auto t0 = std::chrono::steady_clock::now();
-            if (cudaMemcpyPeerAsync(d[to], dev[to], d[from], dev[from], kN * 4, st[to]) != cudaSuccess ||
-                cudaStreamSynchronize(st[to]) != cudaSuccess) { tested = false; break; }
-            copy_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            if (cudaMemcpy(back.data(), d[to], kN * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { tested = false; break; }
         }
-        ok = std::memcmp(back.data(), h.data(), kN * 4) == 0;
-        if (copy_ms > 5.0) break;
+        // synchronous copy: no host-side timeout and no outstanding stream work to reorder it
+        if (cudaMemcpyPeer(d[to], dev[to], d[from], dev[from], kN * 4) != cudaSuccess) {
+            cudaGetLastError();
+            why = "a test copy between the cards failed";
+            ok = false;
+            break;
+        }
+        {
+            On on(dev[to]);
+            if (cudaMemcpy(back.data(), d[to], kN * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                cudaGetLastError();
+                why = "reading back the P2P test pattern failed";
+                ok = false;
+            }
+        }
+        if (std::memcmp(back.data(), h.data(), kN * 4) != 0) {
+            why = "a test copy between the cards arrived wrong";
+            ok = false;
+        }
     }
-    for (int k = 0; k < 2; ++k) {
-        On on(dev[k]);
-        if (st[k] != nullptr) cudaStreamDestroy(st[k]);
-        if (d[k] != nullptr) cudaFree(d[k]);
-    }
-    if (!tested) { cudaGetLastError(); return false; }
-    if (!ok) return false;
-    return copy_ms <= 2.0;   // reject stalling PCIe host-bridge P2P (~98 ms/copy) in favor of portable host staging
+    for (int k = 0; k < 2; ++k)
+        if (d[k] != nullptr) {
+            On on(dev[k]);
+            cudaFree(d[k]);
+        }
+    return ok;
 }
 
 bool ck(cudaError_t e, const char* what, std::string& err) {
@@ -117,6 +129,49 @@ bool ck(cudaError_t e, const char* what, std::string& err) {
 }
 
 }  // namespace
+
+bool enable_p2p_pair(int a, int b, std::string& why) {
+    why.clear();
+    if (a == b) { why = "same CUDA device"; return false; }
+    if (a < 0 || b < 0) { why = "invalid CUDA device"; return false; }
+    int ab = 0, ba = 0;
+    if (cudaDeviceCanAccessPeer(&ab, a, b) != cudaSuccess || cudaDeviceCanAccessPeer(&ba, b, a) != cudaSuccess) {
+        cudaGetLastError();
+        why = "cudaDeviceCanAccessPeer failed";
+        return false;
+    }
+    if (!ab || !ba) { why = "the cards report no peer access"; return false; }
+    int prev = 0;
+    cudaGetDevice(&prev);
+    const int dev[2] = {a, b};
+    bool newly[2] = {false, false};
+    bool ok = true;
+    for (int k = 0; k < 2 && ok; ++k) {
+        On on(dev[k]);
+        const cudaError_t e = cudaDeviceEnablePeerAccess(dev[1 - k], 0);
+        if (e == cudaSuccess) newly[k] = true;
+        else if (e == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+        else {
+            cudaGetLastError();
+            why = "cudaDeviceEnablePeerAccess on CUDA" + std::to_string(dev[k]) + " failed";
+            ok = false;
+        }
+    }
+    if (ok) ok = p2p_copies_data(a, b, why);
+    if (!ok) {
+        for (int k = 0; k < 2; ++k)
+            if (newly[k]) {
+                On on(dev[k]);
+                cudaDeviceDisablePeerAccess(dev[1 - k]);
+                cudaGetLastError();
+            }
+    }
+    cudaGetLastError();
+    int cur = 0;
+    cudaGetDevice(&cur);
+    if (cur != prev) cudaSetDevice(prev);
+    return ok;
+}
 
 PeerExperts::~PeerExperts() { close(); }
 
@@ -202,33 +257,22 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     src_ = &src;
     res_.assign((size_t) (n_layers * n_expert), kNotResident);
     {   // direct access both ways (NVLink or another P2P path): the prompt path copies activations and results over it
-        int a = 0, b = 0;
-        cudaDeviceCanAccessPeer(&a, primary_device(), device);
-        cudaDeviceCanAccessPeer(&b, device, primary_device());
-        if (const char* np = std::getenv("STRATA_PEER_NO_P2P"); np != nullptr && std::atoi(np) != 0) a = 0;   // test knob: pretend the pair has no P2P
-        p2p_ = a && b;
+        p2p_ = true;
+        if (const char* np = std::getenv("STRATA_PEER_NO_P2P"); np != nullptr && std::atoi(np) != 0)
+            p2p_ = false;   // test knob: pretend the pair has no P2P
+        // Unified PCIe P2P + Linux strict-IOMMU topology gate lives in strata/core/p2p_safe.hpp
         if (p2p_ && !p2p_topology_safe(primary_device(), device)) {
             std::fprintf(stderr, "strata: peer GPU %d: GPUs sit behind a PCIe host bridge (PHB/SYS, no shared PCIe switch or NVLink); "
                                  "using portable host-pinned staging instead of P2P (STRATA_PEER_NO_P2P=0 overrides)\n", device);
             p2p_ = false;
         }
         if (p2p_) {
-            On on0(primary_device());
-            cudaError_t e0 = cudaDeviceEnablePeerAccess(device, 0);
-            if (e0 == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); e0 = cudaSuccess; }
-            On on1(device);
-            cudaError_t e1 = cudaDeviceEnablePeerAccess(primary_device(), 0);
-            if (e1 == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); e1 = cudaSuccess; }
-            p2p_ = e0 == cudaSuccess && e1 == cudaSuccess;
-            // recommend, never force: the direct path is used only if a test copy each way arrives exact (#2666)
-            if (p2p_ && !p2p_copies_data(device)) {
-                std::fprintf(stderr, "strata: peer GPU %d: peer access is enabled but a test copy between the two GPUs arrived wrong "
-                                     "(a host bridge between them, no real P2P): the prompt path takes the host route instead "
-                                     "(STRATA_PEER_NO_P2P=1 does that by hand)\n", device);
-                { On q0(primary_device()); cudaDeviceDisablePeerAccess(device); cudaGetLastError(); }
-                { On q1(device); cudaDeviceDisablePeerAccess(primary_device()); cudaGetLastError(); }
-                p2p_ = false;
-            }
+            // ordered, race-free enable + one copy test each way (#2666, #7203/#7843); rolls back on failure
+            std::string why;
+            p2p_ = enable_p2p_pair(primary_device(), device, why);
+            if (!p2p_)
+                std::fprintf(stderr, "strata: peer GPU %d: %s: the prompt path takes the host route instead "
+                                     "(STRATA_PEER_NO_P2P=1 does that by hand)\n", device, why.c_str());
         }
     }
     On on(device);
