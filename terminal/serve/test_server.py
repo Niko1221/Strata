@@ -1111,6 +1111,42 @@ class TokenizeEndpoint(unittest.TestCase):
         self.assertEqual(s2, 200, b2)
         self.assertEqual(b["count"], b2["usage"]["prompt_tokens"])
 
+    def test_deepseek_counts_the_same_image_spans_as_chat(self):
+        import base64
+        from PIL import Image
+        from serve import ds_pictures, dsml
+
+        def picture(width, height):
+            b = io.BytesIO()
+            Image.new("RGB", (width, height)).save(b, "PNG")
+            url = "data:image/png;base64," + base64.b64encode(b.getvalue()).decode()
+            return {"type": "image_url", "image_url": {"url": url}}
+
+        tok = ByteTokenizer()
+        tok.SPECIALS = [*tok.SPECIALS, "<｜deepseek_image｜>"]
+        marker, = tok.encode("<｜deepseek_image｜>", parse_special=True)
+        engine = MockEngine(tok, "ok", max_context=CTX)
+        with tempfile.TemporaryDirectory() as tmp:
+            vision = ds_pictures.DsPictures(image_token=marker, tmp_dir=tmp)
+            svc = Service(engine, tok, ChatTemplate(dsml.FIXTURE_TEMPLATE), vision=vision)
+            svc.set_family("deepseek41")
+            self.addCleanup(svc.set_family, None)
+            httpd = serve(svc, port=0)
+            self.addCleanup(httpd.server_close)
+            self.addCleanup(httpd.shutdown)
+            self.base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            parts = [picture(84, 42), {"type": "text", "text": "Compare"}, picture(42, 126)]
+            body = {"messages": [{"role": "user", "content": parts}], "max_tokens": 2}
+            status, counted = self.post("/tokenize", body)
+            self.assertEqual(status, 200, counted)
+            self.assertEqual(counted["tokens"].count(marker), 5 + 8)
+            self.assertFalse(engine.last_prompt)
+            self.assertFalse(list(Path(tmp).iterdir()))
+            status, answer = self.post("/v1/chat/completions", body)
+            self.assertEqual(status, 200, answer)
+            self.assertEqual(counted["tokens"], engine.last_prompt)
+            self.assertEqual(counted["count"], answer["usage"]["prompt_tokens"])
+
     def test_tools_are_counted(self):
         s, b = self.post("/tokenize", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
         tool = {"type": "function", "function": {"name": "weather", "description": "the weather",

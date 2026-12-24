@@ -297,6 +297,23 @@ class Advanced(unittest.TestCase):
         self.assertFalse(rows["--prefil"].known)
         self.assertIn("not in this engine's list", rows["--prefil"].description)
 
+    def test_vram_reserve_flags_recognized_for_main_engine_help_11256(self):
+        """#11256: shipped main engines omit --vram-reserve-mib / --vram-reserve-later-mib from --help despite parsing them."""
+        help_text = self.HELP + "  --vram-elastic       --serve (#533, opt-in, NVIDIA): segmented expert cache\n"
+        rows = {r.name: r for r in params.build_rows(
+            help_text,
+            ["--vram-reserve-mib", "1536", "--vram-reserve-later-mib", "512"],
+            None, {}, {},
+            {"--vram-reserve-mib": "1536", "--vram-resrve-mib": "512"},
+        )}
+        self.assertTrue(rows["--vram-reserve-mib"].known)
+        self.assertNotIn("typing mistake", rows["--vram-reserve-mib"].description)
+        self.assertTrue(rows["--vram-reserve-later-mib"].known)
+        self.assertNotIn("typing mistake", rows["--vram-reserve-later-mib"].description)
+        # Genuine typos are still flagged.
+        self.assertFalse(rows["--vram-resrve-mib"].known)
+        self.assertIn("not in this engine's list", rows["--vram-resrve-mib"].description)
+
     def test_extra_becomes_argv_and_env(self):
         a, e = S.as_argv_changes({"--prefill": "65536", "--kv-grow": "", "--spec": "off", "STRATA_PIN_BY_NEED": "1"}, frozenset({"--kv-grow"}))
         self.assertEqual(a, {"--prefill": "65536", "--kv-grow": True, "--spec": None})

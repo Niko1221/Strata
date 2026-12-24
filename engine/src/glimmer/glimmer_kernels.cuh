@@ -765,7 +765,8 @@ __global__ void __launch_bounds__(256) k_gqa_attention_fp16_w(
     const __half* __restrict__ cache_k, const __half* __restrict__ cache_v,
     float* __restrict__ out,
     const int* __restrict__ d_pos, int n_head, int n_kv, int head_dim,
-    int sw_win, int kv_cap, bool causal, float scale) {
+    int sw_win, int kv_cap, bool causal, float scale,
+    const int* __restrict__ d_min_pos = nullptr) {
     constexpr int kWarps = 8, kWidth = 128;
     const int pos0 = *d_pos;
     const int h = blockIdx.x;
@@ -773,7 +774,11 @@ __global__ void __launch_bounds__(256) k_gqa_attention_fp16_w(
     const int kv_h = h / (n_head / n_kv);
     const int q_pos = pos0 + row;
     const int end_p = causal ? (q_pos + 1) : pos0;
-    const int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
+    int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
+    if (!causal && d_min_pos != nullptr) {
+        const int mp = min(*d_min_pos, max(0, end_p - 1));
+        if (mp > p0) p0 = mp;
+    }
     const int n_pos = end_p - p0;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -1665,7 +1670,7 @@ __global__ void __launch_bounds__(256) k_gqa4_attention_fp16_split_s1(
     float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
     const int* __restrict__ d_kv_len, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, float scale, int num_splits,
-    int split_stride = 0) {
+    int split_stride = 0, const int* __restrict__ d_min_pos = nullptr) {
     constexpr int kWarps = 8, kWidth = 128, kRowTile = 2, kTileP = 32;
     constexpr float kLog2e = 1.4426950408889634074f;
     constexpr float kLn2   = 0.6931471805599453094f;
@@ -1685,7 +1690,11 @@ __global__ void __launch_bounds__(256) k_gqa4_attention_fp16_split_s1(
     const bool row_ok = (row < T);
     const int kv_mask = sw_pow2_mask(kv_cap);
 
-    const int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
+    int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
+    if (d_min_pos != nullptr) {
+        const int mp = min(*d_min_pos, max(0, end_p - 1));
+        if (mp > p0) p0 = mp;
+    }
     const int n_pos = max(0, end_p - p0);
     const int chunk_sz = (n_pos + num_splits - 1) / num_splits;
     const int sp_start = sp * chunk_sz;

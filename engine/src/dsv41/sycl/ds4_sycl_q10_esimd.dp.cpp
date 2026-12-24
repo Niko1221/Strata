@@ -109,54 +109,91 @@ Q10_FN void mac_tile_q8(es::simd<float, 16 * R>& acc,
                         const es::simd<uint64_t, R> xq_ptrs,
                         const es::simd<uint64_t, R> xd_ptrs,
                         int pair, bool second_valid) {
-    es::simd<int8_t, 256 * R> q;
-    es::simd<float, 8 * R> da;
-    urange<R>([&](auto r) Q10_LAMBDA {
-        const uint8_t* xqp = reinterpret_cast<const uint8_t*>((uintptr_t)(uint64_t)xq_ptrs[r]) + (size_t)pair * 256u;
-        const uint8_t* xdp = reinterpret_cast<const uint8_t*>((uintptr_t)(uint64_t)xd_ptrs[r]) + (size_t)pair * 32u;
-        if (second_valid) {
-            es::simd<uint32_t, 64> qw = ld_act<uint32_t, 64>(xqp);
-            q.template select<256, 1>(256 * r) = qw.template bit_cast_view<int8_t>();
-            da.template select<8, 1>(8 * r) = ld_act<float, 8>(xdp);
-        } else {
-            es::simd<uint32_t, 32> qw = ld_act<uint32_t, 32>(xqp);
-            q.template select<128, 1>(256 * r) = qw.template bit_cast_view<int8_t>();
-            q.template select<128, 1>(256 * r + 128) = int8_t(0);
-            da.template select<4, 1>(8 * r) = ld_act<float, 4>(xdp);
-            da.template select<4, 1>(8 * r + 4) = 0.0f;
-        }
-    });
-    urange<2>([&](auto b) Q10_LAMBDA {
-        es::simd<float, 16 * R> t;
-        urange<4>([&](auto s) Q10_LAMBDA {
-            constexpr int sb = 4 * b + s;
-            es::simd<uint32_t, 16> nw = ~es::simd<uint32_t, 16>(bits.template select<16, 1>(16 * sb));
-            es::simd<uint32_t, 32> w;
-            w.template select<16, 1>(0) = (nw << 1) | 0x55555555u;
-            w.template select<16, 1>(16) = nw | 0x55555555u;
-            es::simd<int8_t, 32 * R> a;
-            urange<R>([&](auto r) Q10_LAMBDA {
-                es::simd<int8_t, 32> raw_q = q.template select<32, 1>(256 * r + 32 * sb);
-                a.template select<16, 1>(32 * r)      = raw_q.template select<16, 2>(0);
-                a.template select<16, 1>(32 * r + 16) = raw_q.template select<16, 2>(1);
-            });
-            es::simd<float, 16 * R> f = dpas_s2<R>(w, a);
-            urange<R>([&](auto r) Q10_LAMBDA {
-                const float d = da[8 * r + sb];
-                if constexpr (s == 0) t.template select<16, 1>(16 * r) = f.template select<16, 1>(16 * r) * d;
-                else                  t.template select<16, 1>(16 * r) += f.template select<16, 1>(16 * r) * d;
-            });
-        });
+    if constexpr (R <= 4) {
+        es::simd<int8_t, 256 * R> q;
+        es::simd<float, 8 * R> da;
         urange<R>([&](auto r) Q10_LAMBDA {
-            acc.template select<16, 1>(16 * r) += dw.template select<16, 1>(16 * b) * t.template select<16, 1>(16 * r);
+            const uint8_t* xqp = reinterpret_cast<const uint8_t*>((uintptr_t)(uint64_t)xq_ptrs[r]) + (size_t)pair * 256u;
+            const uint8_t* xdp = reinterpret_cast<const uint8_t*>((uintptr_t)(uint64_t)xd_ptrs[r]) + (size_t)pair * 32u;
+            if (second_valid) {
+                es::simd<uint32_t, 64> qw = ld_act<uint32_t, 64>(xqp);
+                q.template select<256, 1>(256 * r) = qw.template bit_cast_view<int8_t>();
+                da.template select<8, 1>(8 * r) = ld_act<float, 8>(xdp);
+            } else {
+                es::simd<uint32_t, 32> qw = ld_act<uint32_t, 32>(xqp);
+                q.template select<128, 1>(256 * r) = qw.template bit_cast_view<int8_t>();
+                q.template select<128, 1>(256 * r + 128) = int8_t(0);
+                da.template select<4, 1>(8 * r) = ld_act<float, 4>(xdp);
+                da.template select<4, 1>(8 * r + 4) = 0.0f;
+            }
         });
-    });
+        urange<2>([&](auto b) Q10_LAMBDA {
+            es::simd<float, 16 * R> t;
+            urange<4>([&](auto s) Q10_LAMBDA {
+                constexpr int sb = 4 * b + s;
+                es::simd<uint32_t, 16> nw = ~es::simd<uint32_t, 16>(bits.template select<16, 1>(16 * sb));
+                es::simd<uint32_t, 32> w;
+                w.template select<16, 1>(0) = (nw << 1) | 0x55555555u;
+                w.template select<16, 1>(16) = nw | 0x55555555u;
+                es::simd<int8_t, 32 * R> a;
+                urange<R>([&](auto r) Q10_LAMBDA {
+                    es::simd<int8_t, 32> raw_q = q.template select<32, 1>(256 * r + 32 * sb);
+                    a.template select<16, 1>(32 * r)      = raw_q.template select<16, 2>(0);
+                    a.template select<16, 1>(32 * r + 16) = raw_q.template select<16, 2>(1);
+                });
+                es::simd<float, 16 * R> f = dpas_s2<R>(w, a);
+                urange<R>([&](auto r) Q10_LAMBDA {
+                    const float d = da[8 * r + sb];
+                    if constexpr (s == 0) t.template select<16, 1>(16 * r) = f.template select<16, 1>(16 * r) * d;
+                    else                  t.template select<16, 1>(16 * r) += f.template select<16, 1>(16 * r) * d;
+                });
+            });
+            urange<R>([&](auto r) Q10_LAMBDA {
+                acc.template select<16, 1>(16 * r) += dw.template select<16, 1>(16 * b) * t.template select<16, 1>(16 * r);
+            });
+        });
+    } else {
+        // Wave-2 R=8 streamed activation path: loads 32 B/token per sub-block (4 GRFs instead of 32 GRFs -> 0 B spill on GRF128!)
+        urange<2>([&](auto b) Q10_LAMBDA {
+            if constexpr (b == 1) {
+                if (!second_valid) return;
+            }
+            es::simd<float, 16 * R> t;
+            urange<4>([&](auto s) Q10_LAMBDA {
+                constexpr int sb = 4 * b + s;
+                es::simd<uint32_t, 16> nw = ~es::simd<uint32_t, 16>(bits.template select<16, 1>(16 * sb));
+                es::simd<uint32_t, 32> w;
+                w.template select<16, 1>(0) = (nw << 1) | 0x55555555u;
+                w.template select<16, 1>(16) = nw | 0x55555555u;
+                es::simd<int8_t, 32 * R> a;
+                es::simd<float, R> da_sb;
+                urange<R>([&](auto r) Q10_LAMBDA {
+                    const uint8_t* xqp = reinterpret_cast<const uint8_t*>((uintptr_t)(uint64_t)xq_ptrs[r]) + (size_t)pair * 256u + (size_t)sb * 32u;
+                    const float* xdp = reinterpret_cast<const float*>((uintptr_t)(uint64_t)xd_ptrs[r]) + (size_t)pair * 8u + sb;
+                    es::simd<uint32_t, 8> qw = ld_act<uint32_t, 8>(xqp);
+                    es::simd<int8_t, 32> raw_q = qw.template bit_cast_view<int8_t>();
+                    a.template select<16, 1>(32 * r)      = raw_q.template select<16, 2>(0);
+                    a.template select<16, 1>(32 * r + 16) = raw_q.template select<16, 2>(1);
+                    da_sb[r] = *xdp;
+                });
+                es::simd<float, 16 * R> f = dpas_s2<R>(w, a);
+                urange<R>([&](auto r) Q10_LAMBDA {
+                    const float d = da_sb[r];
+                    if constexpr (s == 0) t.template select<16, 1>(16 * r) = f.template select<16, 1>(16 * r) * d;
+                    else                  t.template select<16, 1>(16 * r) += f.template select<16, 1>(16 * r) * d;
+                });
+            });
+            urange<R>([&](auto r) Q10_LAMBDA {
+                acc.template select<16, 1>(16 * r) += dw.template select<16, 1>(16 * b) * t.template select<16, 1>(16 * r);
+            });
+        });
+    }
 }
 
 template <int R>
 struct RawChunk {
-    static constexpr int blocks = (R <= 2) ? 14 : 6;
-    static constexpr int bytes  = (R <= 2) ? 256 : 128;
+    static constexpr int blocks = (R <= 2) ? 14 : ((R <= 4) ? 6 : 2);
+    static constexpr int bytes  = (R <= 2) ? 256 : ((R <= 4) ? 128 : 64);
 };
 
 template <int R, bool Odd, bool Edge>
@@ -574,23 +611,39 @@ bool q10_mv_esimd(sycl::queue& q, int dev,
                   float* y, size_t ycs, const float* bias, float alpha,
                   int N, int K, int ncol) {
     if (!q10_esimd_enabled(dev) || !w || !xq || !xd || !y) return false;
-    if (N <= 0 || K <= 0 || (K % kBlockW) != 0 || ncol <= 0 || ncol > 4) return false;
+    if (N <= 0 || K <= 0 || (K % kBlockW) != 0 || ncol <= 0) return false;
     const size_t min_ld = static_cast<size_t>(K / kBlockW) * kBlockB;
     if (ld < min_ld || static_cast<size_t>(N) * ld < 256u) return false;
     if ((reinterpret_cast<uintptr_t>(w) & 3u) != 0u) return false;
     const bool odd = ((ld & 3u) != 0u) || (((K / kBlockW) & 1) != 0);
     const int nt = (N + 15) / 16;
     const bool use_split4 = (nt < 512) && ((K / kBlockW) >= 8);
-    if (ncol == 1) {
-        if (!odd && use_split4)      launch_mv_t<1, false, 4>(q, w, ld, xq, xd, y, ycs, bias, alpha, N, K, ncol);
-        else if (!odd)               launch_mv_t<1, false, 1>(q, w, ld, xq, xd, y, ycs, bias, alpha, N, K, ncol);
-        else if (use_split4)         launch_mv_t<1, true,  4>(q, w, ld, xq, xd, y, ycs, bias, alpha, N, K, ncol);
-        else                         launch_mv_t<1, true,  1>(q, w, ld, xq, xd, y, ycs, bias, alpha, N, K, ncol);
-    } else {
-        if (!odd && use_split4)      launch_mv_t<4, false, 4>(q, w, ld, xq, xd, y, ycs, bias, alpha, N, K, ncol);
-        else if (!odd)               launch_mv_t<4, false, 1>(q, w, ld, xq, xd, y, ycs, bias, alpha, N, K, ncol);
-        else if (use_split4)         launch_mv_t<4, true,  4>(q, w, ld, xq, xd, y, ycs, bias, alpha, N, K, ncol);
-        else                         launch_mv_t<4, true,  1>(q, w, ld, xq, xd, y, ycs, bias, alpha, N, K, ncol);
+    const size_t nb32 = static_cast<size_t>(K / 32);
+    for (int c0 = 0; c0 < ncol; ) {
+        const int rem = ncol - c0;
+        const int8_t* xqc = xq + static_cast<size_t>(c0) * static_cast<size_t>(K);
+        const float* xdc  = xd + static_cast<size_t>(c0) * nb32;
+        float* yc         = y  + static_cast<size_t>(c0) * ycs;
+        if (rem == 1) {
+            if (!odd && use_split4)      launch_mv_t<1, false, 4>(q, w, ld, xqc, xdc, yc, ycs, bias, alpha, N, K, 1);
+            else if (!odd)               launch_mv_t<1, false, 1>(q, w, ld, xqc, xdc, yc, ycs, bias, alpha, N, K, 1);
+            else if (use_split4)         launch_mv_t<1, true,  4>(q, w, ld, xqc, xdc, yc, ycs, bias, alpha, N, K, 1);
+            else                         launch_mv_t<1, true,  1>(q, w, ld, xqc, xdc, yc, ycs, bias, alpha, N, K, 1);
+            c0 += 1;
+        } else if (rem <= 4) {
+            if (!odd && use_split4)      launch_mv_t<4, false, 4>(q, w, ld, xqc, xdc, yc, ycs, bias, alpha, N, K, rem);
+            else if (!odd)               launch_mv_t<4, false, 1>(q, w, ld, xqc, xdc, yc, ycs, bias, alpha, N, K, rem);
+            else if (use_split4)         launch_mv_t<4, true,  4>(q, w, ld, xqc, xdc, yc, ycs, bias, alpha, N, K, rem);
+            else                         launch_mv_t<4, true,  1>(q, w, ld, xqc, xdc, yc, ycs, bias, alpha, N, K, rem);
+            c0 += rem;
+        } else {
+            const int take = (rem >= 8) ? 8 : rem;
+            if (!odd && use_split4)      launch_mv_t<8, false, 4>(q, w, ld, xqc, xdc, yc, ycs, bias, alpha, N, K, take);
+            else if (!odd)               launch_mv_t<8, false, 1>(q, w, ld, xqc, xdc, yc, ycs, bias, alpha, N, K, take);
+            else if (use_split4)         launch_mv_t<8, true,  4>(q, w, ld, xqc, xdc, yc, ycs, bias, alpha, N, K, take);
+            else                         launch_mv_t<8, true,  1>(q, w, ld, xqc, xdc, yc, ycs, bias, alpha, N, K, take);
+            c0 += take;
+        }
     }
     return true;
 }
@@ -612,11 +665,16 @@ bool q10_moe_gu_esimd(sycl::queue& q, int dev,
         else if (!odd)               launch_moe_gu_t<1, false, 1>(q, plan_ptr, grp_ptr, grp_start, grp_ent, n_groups, tr0, tr1, groups, n_embd, n_ff, limit, xq, xd, h);
         else if (use_split4)         launch_moe_gu_t<1, true,  4>(q, plan_ptr, grp_ptr, grp_start, grp_ent, n_groups, tr0, tr1, groups, n_embd, n_ff, limit, xq, xd, h);
         else                         launch_moe_gu_t<1, true,  1>(q, plan_ptr, grp_ptr, grp_start, grp_ent, n_groups, tr0, tr1, groups, n_embd, n_ff, limit, xq, xd, h);
-    } else {
+    } else if (ne_max <= 4) {
         if (!odd && use_split4)      launch_moe_gu_t<4, false, 4>(q, plan_ptr, grp_ptr, grp_start, grp_ent, n_groups, tr0, tr1, groups, n_embd, n_ff, limit, xq, xd, h);
         else if (!odd)               launch_moe_gu_t<4, false, 1>(q, plan_ptr, grp_ptr, grp_start, grp_ent, n_groups, tr0, tr1, groups, n_embd, n_ff, limit, xq, xd, h);
         else if (use_split4)         launch_moe_gu_t<4, true,  4>(q, plan_ptr, grp_ptr, grp_start, grp_ent, n_groups, tr0, tr1, groups, n_embd, n_ff, limit, xq, xd, h);
         else                         launch_moe_gu_t<4, true,  1>(q, plan_ptr, grp_ptr, grp_start, grp_ent, n_groups, tr0, tr1, groups, n_embd, n_ff, limit, xq, xd, h);
+    } else {
+        if (!odd && use_split4)      launch_moe_gu_t<8, false, 4>(q, plan_ptr, grp_ptr, grp_start, grp_ent, n_groups, tr0, tr1, groups, n_embd, n_ff, limit, xq, xd, h);
+        else if (!odd)               launch_moe_gu_t<8, false, 1>(q, plan_ptr, grp_ptr, grp_start, grp_ent, n_groups, tr0, tr1, groups, n_embd, n_ff, limit, xq, xd, h);
+        else if (use_split4)         launch_moe_gu_t<8, true,  4>(q, plan_ptr, grp_ptr, grp_start, grp_ent, n_groups, tr0, tr1, groups, n_embd, n_ff, limit, xq, xd, h);
+        else                         launch_moe_gu_t<8, true,  1>(q, plan_ptr, grp_ptr, grp_start, grp_ent, n_groups, tr0, tr1, groups, n_embd, n_ff, limit, xq, xd, h);
     }
     return true;
 }
@@ -638,11 +696,16 @@ bool q10_moe_dn_esimd(sycl::queue& q, int dev,
         else if (!odd)               launch_moe_dn_t<1, false, 1>(q, plan_ptr, grp_ptr, grp_start, grp_ent, n_groups, tr2, groups, n_embd, n_ff, hq, hd, part_out);
         else if (use_split4)         launch_moe_dn_t<1, true,  4>(q, plan_ptr, grp_ptr, grp_start, grp_ent, n_groups, tr2, groups, n_embd, n_ff, hq, hd, part_out);
         else                         launch_moe_dn_t<1, true,  1>(q, plan_ptr, grp_ptr, grp_start, grp_ent, n_groups, tr2, groups, n_embd, n_ff, hq, hd, part_out);
-    } else {
+    } else if (ne_max <= 4) {
         if (!odd && use_split4)      launch_moe_dn_t<4, false, 4>(q, plan_ptr, grp_ptr, grp_start, grp_ent, n_groups, tr2, groups, n_embd, n_ff, hq, hd, part_out);
         else if (!odd)               launch_moe_dn_t<4, false, 1>(q, plan_ptr, grp_ptr, grp_start, grp_ent, n_groups, tr2, groups, n_embd, n_ff, hq, hd, part_out);
         else if (use_split4)         launch_moe_dn_t<4, true,  4>(q, plan_ptr, grp_ptr, grp_start, grp_ent, n_groups, tr2, groups, n_embd, n_ff, hq, hd, part_out);
         else                         launch_moe_dn_t<4, true,  1>(q, plan_ptr, grp_ptr, grp_start, grp_ent, n_groups, tr2, groups, n_embd, n_ff, hq, hd, part_out);
+    } else {
+        if (!odd && use_split4)      launch_moe_dn_t<8, false, 4>(q, plan_ptr, grp_ptr, grp_start, grp_ent, n_groups, tr2, groups, n_embd, n_ff, hq, hd, part_out);
+        else if (!odd)               launch_moe_dn_t<8, false, 1>(q, plan_ptr, grp_ptr, grp_start, grp_ent, n_groups, tr2, groups, n_embd, n_ff, hq, hd, part_out);
+        else if (use_split4)         launch_moe_dn_t<8, true,  4>(q, plan_ptr, grp_ptr, grp_start, grp_ent, n_groups, tr2, groups, n_embd, n_ff, hq, hd, part_out);
+        else                         launch_moe_dn_t<8, true,  1>(q, plan_ptr, grp_ptr, grp_start, grp_ent, n_groups, tr2, groups, n_embd, n_ff, hq, hd, part_out);
     }
     return true;
 }
@@ -652,22 +715,38 @@ bool q10_single_gu_esimd(sycl::queue& q, int dev,
                          const int8_t* xq, const float* xd, float* hid,
                          int FF, int D, int T, float limit) {
     if (!q10_esimd_enabled(dev) || !w1 || !w3 || !xq || !xd || !hid) return false;
-    if (FF <= 0 || D <= 0 || (D % kBlockW) != 0 || T <= 0 || T > 4) return false;
+    if (FF <= 0 || D <= 0 || (D % kBlockW) != 0 || T <= 0) return false;
     const size_t min_ld = static_cast<size_t>(D / kBlockW) * kBlockB;
     if (ld < min_ld || static_cast<size_t>(FF) * ld < 256u) return false;
     if ((reinterpret_cast<uintptr_t>(w1) & 3u) != 0u || (reinterpret_cast<uintptr_t>(w3) & 3u) != 0u) return false;
     const bool odd = ((ld & 3u) != 0u) || (((D / kBlockW) & 1) != 0);
     const bool use_split4 = (((FF + 15) / 16) < 512) && ((D / kBlockW) >= 8);
-    if (T == 1) {
-        if (!odd && use_split4)      launch_single_gu_t<1, false, 4>(q, w1, w3, ld, xq, xd, hid, FF, D, T, limit);
-        else if (!odd)               launch_single_gu_t<1, false, 1>(q, w1, w3, ld, xq, xd, hid, FF, D, T, limit);
-        else if (use_split4)         launch_single_gu_t<1, true,  4>(q, w1, w3, ld, xq, xd, hid, FF, D, T, limit);
-        else                         launch_single_gu_t<1, true,  1>(q, w1, w3, ld, xq, xd, hid, FF, D, T, limit);
-    } else {
-        if (!odd && use_split4)      launch_single_gu_t<4, false, 4>(q, w1, w3, ld, xq, xd, hid, FF, D, T, limit);
-        else if (!odd)               launch_single_gu_t<4, false, 1>(q, w1, w3, ld, xq, xd, hid, FF, D, T, limit);
-        else if (use_split4)         launch_single_gu_t<4, true,  4>(q, w1, w3, ld, xq, xd, hid, FF, D, T, limit);
-        else                         launch_single_gu_t<4, true,  1>(q, w1, w3, ld, xq, xd, hid, FF, D, T, limit);
+    const size_t nb32 = static_cast<size_t>(D / 32);
+    for (int t0 = 0; t0 < T; ) {
+        const int rem = T - t0;
+        const int8_t* xqt = xq + static_cast<size_t>(t0) * static_cast<size_t>(D);
+        const float* xdt  = xd + static_cast<size_t>(t0) * nb32;
+        float* hidt       = hid + static_cast<size_t>(t0) * static_cast<size_t>(FF);
+        if (rem == 1) {
+            if (!odd && use_split4)      launch_single_gu_t<1, false, 4>(q, w1, w3, ld, xqt, xdt, hidt, FF, D, 1, limit);
+            else if (!odd)               launch_single_gu_t<1, false, 1>(q, w1, w3, ld, xqt, xdt, hidt, FF, D, 1, limit);
+            else if (use_split4)         launch_single_gu_t<1, true,  4>(q, w1, w3, ld, xqt, xdt, hidt, FF, D, 1, limit);
+            else                         launch_single_gu_t<1, true,  1>(q, w1, w3, ld, xqt, xdt, hidt, FF, D, 1, limit);
+            t0 += 1;
+        } else if (rem <= 4) {
+            if (!odd && use_split4)      launch_single_gu_t<4, false, 4>(q, w1, w3, ld, xqt, xdt, hidt, FF, D, rem, limit);
+            else if (!odd)               launch_single_gu_t<4, false, 1>(q, w1, w3, ld, xqt, xdt, hidt, FF, D, rem, limit);
+            else if (use_split4)         launch_single_gu_t<4, true,  4>(q, w1, w3, ld, xqt, xdt, hidt, FF, D, rem, limit);
+            else                         launch_single_gu_t<4, true,  1>(q, w1, w3, ld, xqt, xdt, hidt, FF, D, rem, limit);
+            t0 += rem;
+        } else {
+            const int take = (rem >= 8) ? 8 : rem;
+            if (!odd && use_split4)      launch_single_gu_t<8, false, 4>(q, w1, w3, ld, xqt, xdt, hidt, FF, D, take, limit);
+            else if (!odd)               launch_single_gu_t<8, false, 1>(q, w1, w3, ld, xqt, xdt, hidt, FF, D, take, limit);
+            else if (use_split4)         launch_single_gu_t<8, true,  4>(q, w1, w3, ld, xqt, xdt, hidt, FF, D, take, limit);
+            else                         launch_single_gu_t<8, true,  1>(q, w1, w3, ld, xqt, xdt, hidt, FF, D, take, limit);
+            t0 += take;
+        }
     }
     return true;
 }

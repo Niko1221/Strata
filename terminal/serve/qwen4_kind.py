@@ -442,10 +442,13 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                         spec_k = int(group[1])
             min_p = cfg.get(qwen4_family.MTP_MIN_P_CONFIG_KEY)                      # the config's --spec-min-p (gguf_spec_args falls back to 0.5 unless it is a number in [0, 1])
             mtp_q4 = cfg.get(qwen4_family.MTP_Q4_CONFIG_KEY)                        # the config's --mtp-q4 word (head | proj | all), if any
+            resolved_exe = _resolve_exe_path(exe, cfg) if main_conv else None
+            main_deep = (qwen4_family.main_spec_deep_backend(be, archs=engine_card_archs(cfg) if be == "hip" else None, exe=resolved_exe)
+                         if resolved_exe else qwen4_family.main_spec_deep_backend(be, archs=engine_card_archs(cfg) if be == "hip" else None)) if main_conv else None
             args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf, spec_k=spec_k if isinstance(spec_k, int) and not isinstance(spec_k, bool) else None, metal=metal,
                                                  mac_gguf=bool(gguf) and be == "metal", sycl=bool(gguf) and be == "sycl", main=main_conv,
                                                  min_p=min_p if isinstance(min_p, (int, float)) and not isinstance(min_p, bool) else None, mtp_q4=mtp_q4 if isinstance(mtp_q4, str) else None,
-                                                 main_deep=qwen4_family.main_spec_deep_backend(be, archs=engine_card_archs(cfg) if be == "hip" else None) if main_conv else None)
+                                                 main_deep=main_deep)
             # Generic drafting can be off while the Qwen4 GGUF sidecar is on (#8700).
             if gguf and "--batch-mtp" not in args:
                 from strata_control import user_args
