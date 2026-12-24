@@ -32,7 +32,9 @@
 namespace strata::hy4_flash::cpu::own_rows {
 
 /// GGUF type ids of the weight formats the Hy4 experts use.
-inline constexpr int kTypeQ8_0 = 8, kTypeQ4_K = 12, kTypeQ6_K = 14, kTypeIQ4_NL = 20, kTypeIQ3_S = 21, kTypeIQ2_S = 22;
+inline constexpr int kTypeQ8_0 = 8, kTypeQ2_K = 10, kTypeQ3_K = 11, kTypeQ4_K = 12, kTypeQ5_K = 13, kTypeQ6_K = 14,
+                     kTypeIQ2_XXS = 16, kTypeIQ2_XS = 17, kTypeIQ3_XXS = 18, kTypeIQ4_NL = 20, kTypeIQ3_S = 21,
+                     kTypeIQ2_S = 22, kTypeIQ4_XS = 23;
 /// Tokens (activation rows) one kernel call shares a weight row between; more are handled in chunks of this many.
 inline constexpr int kMaxTokens = 8;
 

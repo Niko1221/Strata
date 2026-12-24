@@ -37,11 +37,27 @@ bool type_supported(int type) {
 }
 int block_elems(int type) {
     return (type == kTypeQ8_0 || type == kTypeIQ4_NL) ? 32 :
-           (type == kTypeQ4_K || type == kTypeQ6_K || type == kTypeIQ3_S || type == kTypeIQ2_S) ? 256 : 0;
+           (type == kTypeQ2_K || type == kTypeQ3_K || type == kTypeQ4_K || type == kTypeQ5_K || type == kTypeQ6_K ||
+            type == kTypeIQ2_XXS || type == kTypeIQ2_XS || type == kTypeIQ3_XXS || type == kTypeIQ3_S ||
+            type == kTypeIQ2_S || type == kTypeIQ4_XS) ? 256 : 0;
 }
 std::size_t block_bytes(int type) {
-    return type == kTypeQ8_0 ? 34 : type == kTypeQ4_K ? 144 : type == kTypeQ6_K ? 210 :
-           type == kTypeIQ4_NL ? 18 : type == kTypeIQ3_S ? 110 : type == kTypeIQ2_S ? 82 : 0;
+    switch (type) {
+        case kTypeQ8_0:     return 34;
+        case kTypeQ2_K:     return 84;
+        case kTypeQ3_K:     return 110;
+        case kTypeQ4_K:     return 144;
+        case kTypeQ5_K:     return 176;
+        case kTypeQ6_K:     return 210;
+        case kTypeIQ2_XXS:  return 66;
+        case kTypeIQ2_XS:   return 74;
+        case kTypeIQ3_XXS:  return 98;
+        case kTypeIQ4_NL:   return 18;
+        case kTypeIQ3_S:    return 110;
+        case kTypeIQ2_S:    return 82;
+        case kTypeIQ4_XS:   return 136;
+        default:            return 0;
+    }
 }
 std::size_t row_bytes(int type, std::int64_t k) {
     const int be = block_elems(type);

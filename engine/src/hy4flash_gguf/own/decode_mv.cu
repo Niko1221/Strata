@@ -565,7 +565,22 @@ bool launch_type(int type, int nc_max, const DArgs& a, int cap, cudaStream_t s) 
 
 int block_elems(int type) { return (type == kTypeQ8_0 || type == 20) ? 32 : 256; }
 int block_bytes(int type) {
-    return type == kTypeQ8_0 ? 34 : type == kTypeQ4_K ? 144 : type == 20 ? 18 : type == 21 ? 110 : type == 22 ? 82 : 210;
+    switch (type) {
+        case kTypeQ8_0: return 34;
+        case 10:        return 84;   // Q2_K
+        case 11:        return 110;  // Q3_K
+        case kTypeQ4_K: return 144;
+        case 13:        return 176;  // Q5_K
+        case kTypeQ6_K: return 210;
+        case 16:        return 66;   // IQ2_XXS
+        case 17:        return 74;   // IQ2_XS
+        case 18:        return 98;   // IQ3_XXS
+        case 20:        return 18;   // IQ4_NL
+        case 21:        return 110;  // IQ3_S
+        case 22:        return 82;   // IQ2_S
+        case 23:        return 136;  // IQ4_XS
+        default:        return 210;
+    }
 }
 
 void check_shape(const char* who, int type, int n_in, int n_out, int ncols, const void* s) {
@@ -653,11 +668,18 @@ std::size_t mmvq_weight_bytes(int type, int n_in, int n_out) {
         case kTypeF16:
         case kTypeBF16: return (std::size_t) n_in * n_out * 2;
         case kTypeQ8_0:
+        case 10:  // Q2_K
+        case 11:  // Q3_K
         case kTypeQ4_K:
+        case 13:  // Q5_K
         case kTypeQ6_K:
+        case 16:  // IQ2_XXS
+        case 17:  // IQ2_XS
+        case 18:  // IQ3_XXS
         case 20:  // IQ4_NL
         case 21:  // IQ3_S
         case 22:  // IQ2_S
+        case 23:  // IQ4_XS
             if (n_in % block_elems(type) != 0) throw std::invalid_argument("mmvq_weight_bytes: n_in is not a whole number of blocks");
             return (std::size_t) (n_in / block_elems(type)) * block_bytes(type) * (std::size_t) n_out;
         default: throw std::invalid_argument("mmvq_weight_bytes: unsupported weight type " + std::to_string(type));
