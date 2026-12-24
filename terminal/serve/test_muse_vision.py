@@ -136,7 +136,7 @@ class MuseGlimmerServingVision(unittest.TestCase):
             sidecar = _Sidecar(tmp)
             (Path(tmp) / "img.sve").write_bytes(b"\x00" * 16)
             svc = server.Service(_Eng(), _Tok(), _Tpl(), model_name="muse-glimmer", vision=sidecar)
-            svc.encode_prompt = lambda messages, tools, kwargs: [1, vision.PATCH, 2]
+            svc._encode_prompt = lambda messages, tools, kwargs: ([1, vision.PATCH, 2], False)
             ids, _, max_new = svc.prepare(
                 [{"role": "user", "content": [{"type": "image", "source": src}]}],
                 None, {}, max_new=64,
@@ -162,7 +162,7 @@ class MuseGlimmerServingVision(unittest.TestCase):
         class _Tpl:
             source = ""
         svc = server.Service(_Eng(), _Tok(), _Tpl(), model_name="muse-glimmer")
-        svc.encode_prompt = lambda messages, tools, kwargs: [1, vision.PATCH, 2]
+        svc._encode_prompt = lambda messages, tools, kwargs: ([1, vision.PATCH, 2], False)
         ids, _, max_new = svc.prepare(
             [{"role": "user", "content": [{"type": "image", "source": src}]}],
             None, {}, max_new=None,

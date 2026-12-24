@@ -483,6 +483,7 @@ class KAttnGateQuantQ81;
 class KSwigluInplace;
 class KSwigluQuantQ81;
 template <KvCacheFmt FMT, bool STACKED, bool PAGED> class KQkNormRopeKv;
+template <bool STACKED> class KQkNormRopeOnly;
 template <KvCacheFmt FMT> class KGqaSplitS1;
 class KGqaSplitReduce;
 template <KvCacheFmt FMT> class KGqaFlashPrefill;
@@ -586,6 +587,7 @@ void launch_copy_tap_2d(sycl::queue& q, float* taps_dst, int tap_idx, const floa
 
 void launch_rmsnorm(sycl::queue& q, const float* x, const float* w, float* y, int T, int n_embd, float eps) {
     if (T <= 0 || n_embd <= 0) return;
+    if (launch_w2_rmsnorm_q8_1(q, x, w, y, nullptr, T, n_embd, eps)) return;
     constexpr int kWg = 256;
     constexpr int kWarps = kWg / 32;
     q.submit([&](sycl::handler& h) {
@@ -625,6 +627,7 @@ void launch_rmsnorm(sycl::queue& q, const float* x, const float* w, float* y, in
 void launch_rmsnorm_q8_1(sycl::queue& q, const float* x, const float* w, float* y,
                          Q81BlockRaw* y_q8, int T, int n_embd, float eps) {
     if (T <= 0 || n_embd <= 0) return;
+    if (launch_w2_rmsnorm_q8_1(q, x, w, y, y_q8, T, n_embd, eps)) return;
     if ((n_embd & 31) != 0) {
         launch_rmsnorm(q, x, w, y, T, n_embd, eps);
         return;
@@ -674,6 +677,7 @@ void launch_residual_rmsnorm(sycl::queue& q, float* res, const float* branch,
                              const float* post_w, const float* next_w, float* out_norm,
                              int T, int n_embd, float post_eps, float pre_eps) {
     if (T <= 0 || n_embd <= 0) return;
+    if (launch_w2_residual_rmsnorm_q8_1(q, res, branch, post_w, next_w, out_norm, nullptr, T, n_embd, post_eps, pre_eps)) return;
     constexpr int kWg = 256;
     constexpr int kWarps = kWg / 32;
     q.submit([&](sycl::handler& h) {
@@ -733,6 +737,7 @@ void launch_residual_rmsnorm_q8_1(sycl::queue& q, float* res, const float* branc
                                   const float* post_w, const float* next_w, float* out_norm,
                                   Q81BlockRaw* out_q8, int T, int n_embd, float post_eps, float pre_eps) {
     if (T <= 0 || n_embd <= 0) return;
+    if (launch_w2_residual_rmsnorm_q8_1(q, res, branch, post_w, next_w, out_norm, out_q8, T, n_embd, post_eps, pre_eps)) return;
     if ((n_embd & 31) != 0) {
         launch_residual_rmsnorm(q, res, branch, post_w, next_w, out_norm, T, n_embd, post_eps, pre_eps);
         return;
@@ -798,6 +803,7 @@ void launch_residual_rmsnorm_q8_1(sycl::queue& q, float* res, const float* branc
 
 void launch_quantize_q8_1(sycl::queue& q, const float* x, Q81BlockRaw* y, int n_total) {
     if (n_total <= 0) return;
+    if (launch_w2_quantize_q8_1(q, x, y, n_total)) return;
     constexpr int kWg = 256;
     const size_t n_wgs = (static_cast<size_t>(n_total) + kWg - 1) / kWg;
     q.parallel_for<KQuantizeQ81>(sycl::nd_range<1>(n_wgs * kWg, kWg),
@@ -825,6 +831,7 @@ void launch_attn_gate(sycl::queue& q, float* attn_out, const float* gate, int n_
 void launch_attn_gate_quant_q8_1(sycl::queue& q, const float* attn_out, const float* gate,
                                  Q81BlockRaw* y_q8, int n_total) {
     if (n_total <= 0) return;
+    if (launch_w2_attn_gate_quant_q8_1(q, attn_out, gate, y_q8, n_total)) return;
     constexpr int kWg = 256;
     const size_t n_wgs = (static_cast<size_t>(n_total) + kWg - 1) / kWg;
     q.parallel_for<KAttnGateQuantQ81>(sycl::nd_range<1>(n_wgs * kWg, kWg),
@@ -856,6 +863,7 @@ void launch_swiglu_inplace(sycl::queue& q, float* gate_io, const float* up, int 
 void launch_swiglu_quant_q8_1(sycl::queue& q, float* gate_io, const float* up,
                               Q81BlockRaw* y_q8, int n_total, bool write_f32) {
     if (n_total <= 0) return;
+    if (launch_w2_swiglu_quant_q8_1(q, gate_io, up, y_q8, n_total, write_f32)) return;
     constexpr int kWg = 256;
     const size_t n_wgs = (static_cast<size_t>(n_total) + kWg - 1) / kWg;
     q.parallel_for<KSwigluQuantQ81>(sycl::nd_range<1>(n_wgs * kWg, kWg),
@@ -1048,6 +1056,66 @@ void launch_qk_norm_rope_kv(sycl::queue& q, KvCacheFmt fmt,
     };
     if (kv_stacked) dispatch(std::true_type{});
     else dispatch(std::false_type{});
+}
+
+void launch_qk_norm_rope_only(sycl::queue& q, float* q_buf, float* k_buf, bool kv_stacked,
+                              const float* q_norm, const float* k_norm,
+                              const int* d_pos, int T, int n_head, int n_kv, int head_dim,
+                              float eps, float rope_base, bool use_rope, bool interleaved_rope) {
+    if (T <= 0) return;
+    auto run_t = [&](auto stacked_tag) {
+        constexpr bool STACKED = decltype(stacked_tag)::value;
+        const int n_blocks_h = (q_buf != nullptr ? n_head : 0) + n_kv;
+        const size_t wg = static_cast<size_t>(head_dim >> 1);
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> warp_sq(2, h);
+            h.parallel_for<KQkNormRopeOnly<STACKED>>(
+                sycl::nd_range<2>({static_cast<size_t>(T), static_cast<size_t>(n_blocks_h) * wg}, {1, wg}),
+                [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(32)]] {
+                    auto sg = it.get_sub_group();
+                    const int row = static_cast<int>(it.get_group(0));
+                    const int h_idx = static_cast<int>(it.get_group(1));
+                    const int tid = static_cast<int>(it.get_local_id(1));
+                    const int lane = tid & 31;
+                    const int warp = tid >> 5;
+                    const int abs_pos = (*d_pos) + row;
+                    const bool is_q = (q_buf != nullptr && h_idx < n_head);
+                    const int kv_h = (q_buf != nullptr) ? (h_idx - n_head) : h_idx;
+                    const int kv_dim = n_kv * head_dim;
+                    const int half_d = head_dim >> 1;
+                    const int i0 = interleaved_rope ? (2 * tid) : tid;
+                    const int i1 = interleaved_rope ? (2 * tid + 1) : (tid + half_d);
+
+                    float* ptr = is_q
+                        ? (q_buf + (static_cast<size_t>(row) * n_head + h_idx) * head_dim)
+                        : (STACKED
+                            ? (k_buf + static_cast<size_t>(row) * (2u * kv_dim) + static_cast<size_t>(kv_h) * head_dim)
+                            : (k_buf + (static_cast<size_t>(row) * n_kv + kv_h) * head_dim));
+                    float x0 = ptr[i0], x1 = ptr[i1];
+                    float sq = sg32_sum(sg, x0 * x0 + x1 * x1);
+                    if (lane == 0) warp_sq[warp] = sq;
+                    it.barrier(sycl::access::fence_space::local_space);
+                    if (tid == 0) warp_sq[0] = sycl::rsqrt((warp_sq[0] + warp_sq[1]) / static_cast<float>(head_dim) + eps);
+                    it.barrier(sycl::access::fence_space::local_space);
+                    const float inv = warp_sq[0];
+                    const float* nw = is_q ? q_norm : k_norm;
+                    x0 = x0 * inv * nw[i0];
+                    x1 = x1 * inv * nw[i1];
+                    if (use_rope) {
+                        const float freq = rope_inv_freq(tid, head_dim, rope_base);
+                        float sn = 0.0f, cs = 1.0f;
+                        rope_sincos(abs_pos, freq, sn, cs);
+                        const float rx0 = x0 * cs - x1 * sn;
+                        const float rx1 = x0 * sn + x1 * cs;
+                        x0 = rx0; x1 = rx1;
+                    }
+                    ptr[i0] = x0;
+                    ptr[i1] = x1;
+                });
+        });
+    };
+    if (kv_stacked) run_t(std::true_type{});
+    else run_t(std::false_type{});
 }
 
 void launch_qk_norm_rope_kv_paged(sycl::queue& q, KvCacheFmt fmt,

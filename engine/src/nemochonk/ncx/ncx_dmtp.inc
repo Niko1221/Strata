@@ -63,6 +63,11 @@ bool Engine::load_dmtp(const std::string& path) {
         m.W_mtp = wp2;
     }
 
+    struct RestorePackPtr {
+        ncx::Pack*& slot;
+        ncx::Pack* orig;
+        ~RestorePackPtr() { slot = orig; }
+    } restore_p{P, &pack};
     P = &m.pack;
     m.norm_e = up_bf16("mtp_norm_e.weight", 1, H);
     m.norm_h = up_bf16("mtp_norm_h.weight", 1, H);
