@@ -734,6 +734,16 @@ struct Engine {
                || arch.cls == ncx::ArchClass::VOLTA || arch.cls == ncx::ArchClass::RDNA4 || arch.cls == ncx::ArchClass::RDNA3 || arch.cls == ncx::ArchClass::RDNA2;
     }
     int idx_tile() const {
+        // NCX_IDX_TILE=N: override the score-row tile (defaults: 8 @ >=512k ctx, 16 @ >=256k, else IDX_TILE).
+        // At 1M ctx the default tile (8) makes dyn_tile ~15 mid-prefill, which is BELOW the fast indexer
+        // kernel's T>=8 gate -> the second half of a 534k prefill fell back to the fused nc_dsa_indexer_topk
+        // path (dsa_fused 0.176 ms/token). A 32-row tile keeps fit >= 32 up to 1M ctx (needs 128 MB scores
+        // scratch instead of 32 MB).
+        static const int ov = []() {
+            const char* e = getenv("NCX_IDX_TILE");
+            return e ? atoi(e) : 0;
+        }();
+        if (ov > 0) return ov;
         if (max_ctx >= 524288) return 8;
         if (max_ctx >= 262144) return 16;
         return IDX_TILE;
@@ -5030,16 +5040,28 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             const bool did_fast_idx = det_topk && idx_fast &&
                 ncx::launch_dsa_indexer_scores_fast(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
                                                     d.ikc, d_idx_scores, p0 + t0, tc, IDX_HEADS, IDX_HD, smv, st);
+            if (did_fast_idx) pmark("dsa_scores");   // NCX_PROF: split dsa_idx into scores / topk
             if (!did_fast_idx) {
                 nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc, d_idx_scores,
                                     d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
                                     smv >= 80, det_topk);
+                pmark("dsa_fused");
             }
             if (det_topk) {
                 if (topk_fast && T <= 8 && ncx::launch_topk_par(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK,
                                                                 d_idx_topk_scratch, idx_topk_scratch_words, st)) {}
-                else if (topk_fast) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
-                else ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                else if (topk_fast) {
+                    // NCX_TOPK_MB=1: multi-block radix top-k for small T (decode / spec verify) — splits each
+                    // row over 16 blocks; the single-block kernel is latency-bound at long ctx (5.9-7.5 ms/token
+                    // @534k depth). Bitwise-identical selection; falls back for T>4 or short ctx.
+                    static const bool topk_mb = std::getenv("NCX_TOPK_MB") && std::atoi(std::getenv("NCX_TOPK_MB")) != 0;
+                    const bool mb_ok = topk_mb && tc <= 4 && (p0 + t0) >= DSA_TOPK &&
+                        ncx::launch_topk_det_fast_mb(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                    if (!mb_ok) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                } else {
+                    ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                }
+                pmark("dsa_topk");
             }
         }
         if (!det_topk) ncx::launch_sort_topk_rows(d_idx_topk, T, DSA_TOPK, st);
