@@ -15457,7 +15457,7 @@ struct Model::Impl {
     std::vector<std::string> info_lines() const {
         std::vector<std::string> v;
         int nh = 0;
-        for (const Layer& l : L) nh += l.n_exp - l.n_vram;
+        for (const Layer& l : L) if (!l.mtp) nh += l.n_exp - l.n_vram;   // (the drafter's layers are not part of g.nl * g.n_exp)
         char b[512];
         // kv=fp4: DeepSeek's own cache layout (the compressed KV and the index keys FP4, the window FP8)
         std::snprintf(b, sizeof b, "INFO context=%lld kv=fp4 kv_resident=%lld expert_slots=%d engine_kind=ds4 "
