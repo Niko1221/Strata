@@ -3,12 +3,17 @@
 
 #include "resource_path.h"
 
+#include <filesystem>
 #include <string>
 
 namespace strata::dsv41::metal_host {
 
-inline std::string engine_msl(const char* file) {
-    return strata_metal::resource("STRATA_METAL_ENGINE_KERNELS", "engine-msl", STRATA_METAL_ENGINE_KERNELS_DEFAULT) + "/" + file;
+// The runtime resolves relative paths inside metal/kernels. Engine shaders live in a separate directory.
+inline std::string engine_msl(const char* name) {
+    const char* env = "STRATA_METAL_ENGINE_KERNELS";
+    const char* value = std::getenv(env);
+    const auto dir = strata_metal::resource(value && *value ? env : nullptr, "engine-msl", STRATA_METAL_ENGINE_KERNELS_DEFAULT);
+    return (std::filesystem::absolute(dir) / name).string();
 }
 
 }  // namespace strata::dsv41::metal_host
