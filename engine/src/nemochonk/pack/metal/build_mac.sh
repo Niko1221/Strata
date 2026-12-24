@@ -53,7 +53,8 @@ fi
 
 # Metal library
 xcrun -sdk macosx metal -std=metal4.0 -O2 -fno-fast-math ${NC_METAL_FLAGS:-} -c "$SCRIPT_DIR/nc_kernels.metal" -o "$OBJ_DIR/nc_kernels.air"
-xcrun -sdk macosx metallib "$OBJ_DIR/nc_kernels.air" -o "$OUT_DIR/nc_kernels.metallib"
+xcrun -sdk macosx metal -std=metal4.0 -O2 -fno-fast-math -c "$SCRIPT_DIR/nc_dflash2.metal" -o "$OBJ_DIR/nc_dflash2.air"
+xcrun -sdk macosx metallib "$OBJ_DIR/nc_kernels.air" "$OBJ_DIR/nc_dflash2.air" -o "$OUT_DIR/nc_kernels.metallib"
 
 clang++ -mcpu=apple-m1 -std=c++20 -O2 -fobjc-arc -x objective-c++ \
     -Wno-deprecated-declarations \
