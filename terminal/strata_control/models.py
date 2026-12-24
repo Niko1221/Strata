@@ -743,7 +743,6 @@ ISSUE_WORDS = {
     "unsupported_or_incomplete_tokenizer_metadata": "the file has no usable tokenizer",
     "missing_or_unexpected_expert_quantization": "its quantization is not one Strata knows",
     "hy4_flash_gguf_needs_nvidia": HY4_GGUF_NEEDS_NVIDIA,
-    "hy4_flash_gguf_needs_cuda13": hy4_flash.NO_GGUF_CUDA12,
     "nemochonk_gguf_unsupported": nemochonk_family.GGUF_UNSUPPORTED_WORDS,
 }
 # the checker's own sentences about one file, in words
@@ -1345,10 +1344,6 @@ def plan_import(raw_path: str) -> dict:
             candidate = None
             issues.append("hy4_flash_gguf_needs_nvidia")
             messages.append(HY4_GGUF_NEEDS_GPU + ".")
-        elif candidate is not None and hy4_flash.cuda12_without_gguf():
-            candidate = None
-            issues.append("hy4_flash_gguf_needs_cuda13")
-            messages.append(hy4_flash.NO_GGUF_CUDA12 + ".")
         elif candidate is not None:
             candidate["launch_only"] = True
             messages.append(f'Hy4.1-Flash GGUF ({candidate["model"]}) ready: strata launch --family hy4-flash --model-path "{shards[0]}"')
@@ -1375,7 +1370,7 @@ def plan_import(raw_path: str) -> dict:
                                 f"{candidate['model']}, so Strata uses them as that model. Check a few answers before you rely on them.")
     if "multiple_model_groups" in issues:
         candidate = None                                  # nothing is chosen for the person
-    if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set", "hy4_flash_gguf_needs_nvidia", "hy4_flash_gguf_needs_cuda13", "nemochonk_gguf_unsupported"} & set(issues):
+    if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set", "hy4_flash_gguf_needs_nvidia", "nemochonk_gguf_unsupported"} & set(issues):
         issues.append("unrecognized_or_unsupported_model_variant")
     elif candidate is not None and metadata is not None and candidate.get("basis") not in ("inkling2_gguf", "nemochonk_gguf"):
         expected = set(candidate["expected_expert_types"] or ())

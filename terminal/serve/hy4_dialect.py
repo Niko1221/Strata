@@ -301,6 +301,11 @@ def template_kwargs(kwargs: dict, *, tools=None, allow_max: bool = True) -> dict
         out.pop("reasoning_effort", None)
     if out.get("reasoning_effort") == "no_think":
         out["enable_thinking"] = False
+    if "preserved_thinking" not in out:
+        for _pk in ("preserve_reasoning", "preserve_thinking"):
+            if _pk in out:
+                out["preserved_thinking"] = bool(out[_pk])
+                break
     if tools is not None and "preserved_thinking" not in out:
         out["preserved_thinking"] = preserved_thinking_default(tools, out.get("reasoning_effort") or DEFAULT_REASONING_EFFORT)
     return out

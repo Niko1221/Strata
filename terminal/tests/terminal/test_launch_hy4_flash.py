@@ -270,7 +270,7 @@ def test_dfly_selects_external_worker_and_budgets_its_weights(tmp_path):
     with mock.patch.object(hy4_flash, "model_file", return_value=draft), mock.patch.object(hy4_flash, "missing_pack", return_value=[]):
         cfg = hy4_flash.config(s, tmp_path)
     hy4_flash.apply_runtime_defaults(cfg, s, computer())
-    assert cfg["args"][-6:] == ["--draft", "dfly", "--draft-model", str(draft), "--draft-max", "3"]
+    assert cfg["args"][-8:] == ["--draft", "dfly", "--draft-model", str(draft), "--draft-max", "3", "--draft-window", "confidence"]
     assert cfg["env"]["STRATA_HY4_FLASH_WINDOW"] == "1" and cfg["env"]["STRATA_HY4_FLASH_MTP_GRAPH"] == "0"
     assert S.LaunchSettings.from_dict(s.to_dict()).dfly_model == str(draft)
     s.draft_tokens = 5
@@ -400,17 +400,21 @@ def h20_computer():
 def test_measured_runtime_defaults_and_recomputation():
     s = S.LaunchSettings(family="hy4-flash", mtp="on", gpus=[0], model_path="fixture")
     cfg = {"exe": "fixture", "backend": "cuda", "env": hy4_flash.serving_environment(True)}
+    default_on = tuple(k for k in hy4_flash.RUNTIME_KEYS if k != "STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS")
     with mock.patch.object(hy4_flash, "runtime_capabilities", return_value={"sample", "window", "draft", "conditional"}), \
          mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(True, 512)):
         hy4_flash.apply_runtime_defaults(cfg, s, h20_computer())
-        assert all(cfg["env"][k] == "1" for k in hy4_flash.RUNTIME_KEYS)
+        assert all(cfg["env"][k] == "1" for k in default_on)
+        assert cfg["env"]["STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS"] == "0"
         hy4_flash.apply_runtime_defaults(cfg, s, h20_computer())
-        assert all(cfg["env"][k] == "1" for k in hy4_flash.RUNTIME_KEYS)
+        assert all(cfg["env"][k] == "1" for k in default_on)
+        assert cfg["env"]["STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS"] == "0"
         # Changing a card recomputes card-specific defaults: SKIP_EMPTY is an H20 tuning.
         s.gpus = [1]
         hy4_flash.apply_runtime_defaults(cfg, s, h20_computer())
         assert cfg["env"]["STRATA_HY4_FLASH_WINDOW_SKIP_EMPTY"] == "0"
-        assert all(cfg["env"][k] == "1" for k in hy4_flash.RUNTIME_KEYS if k != "STRATA_HY4_FLASH_WINDOW_SKIP_EMPTY")
+        assert cfg["env"]["STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS"] == "0"
+        assert all(cfg["env"][k] == "1" for k in default_on if k != "STRATA_HY4_FLASH_WINDOW_SKIP_EMPTY")
         # A card without CUDA engine features keeps none of them.
         cfg["backend"] = "vulkan"
         hy4_flash.apply_runtime_defaults(cfg, s, h20_computer())
@@ -423,19 +427,21 @@ def test_measured_runtime_defaults_and_recomputation():
      {"GPU_SAMPLE", "MTP_GRAPH", "MTP_CACHE_ONLY"}),
     # The default CPU cap yields to an engine without CPU verify windows.
     ("on", {}, True, {"sample", "draft", "window", "conditional"},
-     {"GPU_SAMPLE", "MTP_GRAPH", "MTP_CACHE_ONLY", "WINDOW", "WINDOW_GRAPH", "WINDOW_COMPACT_ROWS", "WINDOW_SKIP_EMPTY"}),
+     {"GPU_SAMPLE", "MTP_GRAPH", "MTP_CACHE_ONLY", "WINDOW", "WINDOW_GRAPH", "WINDOW_SKIP_EMPTY"}),
     ("on", {"STRATA_HY4_FLASH_CPU_MISS_MAX": "8"}, True, {"sample", "draft", "window", "conditional", "window_cpu"},
+     {"GPU_SAMPLE", "MTP_GRAPH", "MTP_CACHE_ONLY", "WINDOW", "WINDOW_GRAPH", "WINDOW_SKIP_EMPTY"}),
+    ("on", {"STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS": "1"}, True, {"sample", "draft", "window", "conditional"},
      {"GPU_SAMPLE", "MTP_GRAPH", "MTP_CACHE_ONLY", "WINDOW", "WINDOW_GRAPH", "WINDOW_COMPACT_ROWS", "WINDOW_SKIP_EMPTY"}),
     ("on", {"STRATA_HY4_FLASH_PREFILL_BORROW": "1"}, True, {"window", "draft", "window_cpu"},
      {"MTP_GRAPH", "MTP_CACHE_ONLY"}),
     ("on", {"STRATA_HY4_FLASH_PREFILL_BORROW": "1"}, True, {"window", "draft", "window_cpu", "window_borrow"},
-     {"MTP_GRAPH", "MTP_CACHE_ONLY", "WINDOW", "WINDOW_GRAPH", "WINDOW_COMPACT_ROWS"}),
+     {"MTP_GRAPH", "MTP_CACHE_ONLY", "WINDOW", "WINDOW_GRAPH"}),
     ("on", {"STRATA_HY4_FLASH_GPU_SAMPLE": "0", "STRATA_HY4_FLASH_WINDOW": "0"}, True,
      {"sample", "draft", "window", "conditional"}, {"MTP_GRAPH", "MTP_CACHE_ONLY"}),
     ("on", {}, False, {"sample", "draft", "window", "conditional"}, {"GPU_SAMPLE"}),
     ("on", {}, True, set(), set()),
     ("on", {}, True, {"sample", "draft", "window"},
-     {"GPU_SAMPLE", "MTP_GRAPH", "MTP_CACHE_ONLY", "WINDOW", "WINDOW_GRAPH", "WINDOW_COMPACT_ROWS"}),
+     {"GPU_SAMPLE", "MTP_GRAPH", "MTP_CACHE_ONLY", "WINDOW", "WINDOW_GRAPH"}),
 ])
 def test_runtime_capability_and_explicit_overrides(mtp, extra, model_ok, caps, expected):
     s = S.LaunchSettings(family="hy4-flash", mtp=mtp, gpus=[0], model_path="fixture", extra=extra)
@@ -490,7 +496,9 @@ def test_runner_default_config_matches_plan_and_keeps_overrides():
         assert cfg["env"]["STRATA_HY4_FLASH_CPU_NATIVE_Q8K"] == "1"
         assert plan["hy4_flash_runtime"] == {k: cfg["env"][k] for k in hy4_flash.RUNTIME_KEYS}
         assert cfg["env"]["STRATA_HY4_FLASH_WINDOW_SKIP_EMPTY"] == "0"
-        assert all(cfg["env"][k] == "1" for k in hy4_flash.RUNTIME_KEYS if k != "STRATA_HY4_FLASH_WINDOW_SKIP_EMPTY")
+        assert cfg["env"]["STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS"] == "0"
+        assert all(cfg["env"][k] == "1" for k in hy4_flash.RUNTIME_KEYS
+                   if k not in ("STRATA_HY4_FLASH_WINDOW_SKIP_EMPTY", "STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS"))
         assert cfg["env"].get("STRATA_HY4_FLASH_WINDOW_GROUPED", "0") == "0"
 
 
@@ -798,8 +806,12 @@ def test_default_context_is_128k_and_the_plan_sizes_the_pool_for_it(gb, avail, c
 def test_a_context_the_person_names_is_never_changed():
     small = _plan_for(24, 23.4, context=4096)              # --context 4096 still works: a bigger pool, not 128K
     assert small.context == 4096 and small.expert_vram == pytest.approx(12.41, abs=0.02)
-    huge = _plan_for(12, 11.4, context=131072)             # asked for 128K on a card that cannot hold it: kept, with an empty pool
-    assert huge.context == 131072 and huge.expert_vram == 0
+    # B5: asking for 128K on a 12 GB card that cannot fit dense + KV refuses cleanly (naming a fitting context/quant)
+    # instead of silently clamping negative pool to 0 and OOMing at launch; explicit --expert-vram 0 overrides.
+    with pytest.raises(ValueError, match=r"--context 65536.*IQ2_CH.*--expert-vram 0"):
+        _plan_for(12, 11.4, context=131072)
+    forced = _plan_for(12, 11.4, context=131072, expert_vram=0)
+    assert forced.context == 131072 and forced.expert_vram == 0
 
 
 def test_the_launch_catalog_starts_hy4_flash_gguf_at_128k_like_every_model():

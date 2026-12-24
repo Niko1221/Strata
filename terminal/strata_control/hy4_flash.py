@@ -85,11 +85,6 @@ NO_SUPPORTED_GPU = ("Hy4.1-Flash (GGUF) requires a supported GPU (NVIDIA CUDA, A
 NO_NVIDIA_GPU = NO_SUPPORTED_GPU
 
 
-#: the installed NVIDIA engine is the cuda12 package (Pascal / Volta, older drivers), which is built without the Hy4 GGUF engine (an MSVC + CUDA 12.9
-#: header problem in the sm_120 pass); the CUDA 13 engine has it
-NO_GGUF_CUDA12 = "Hy4-Flash GGUF is in the CUDA 13 engine: update the NVIDIA driver to 580 or newer, then run the update"
-
-
 def engine_variant(exe) -> str:
     """"cuda12" / "cuda13" / "" for the engine program of an installed engine package (its manifest's variant, else the CUDA version in its build id);
     "" for anything else (a source build has no manifest)."""
@@ -103,17 +98,17 @@ def engine_variant(exe) -> str:
 
 
 def gguf_refusal(exe) -> str | None:
-    """Why this engine program cannot run a Hy4-Flash GGUF, or None when it carries the Hy4 GGUF engine. The installed cuda12 engine gets the
-    CUDA 13 words; any other engine without it (HIP, SYCL, Metal, CPU, an old build) the generic NVIDIA-only words."""
+    """Why this engine program cannot run a Hy4-Flash GGUF, or None when it carries the Hy4 GGUF engine.
+    Both CUDA 12 and CUDA 13 release engines build with -DSTRATA_BUILD_HY4_FLASH=ON, so any engine build
+    missing the capability marker gets the standard update/rebuild message."""
     if "gguf" in runtime_capabilities(str(exe)):
         return None
-    return NO_GGUF_CUDA12 if engine_variant(exe) == "cuda12" else NO_GGUF_ENGINE.format(exe=exe)
+    return NO_GGUF_ENGINE.format(exe=exe)
 
 
 def cuda12_without_gguf() -> bool:
-    """The engine installed for this computer is the cuda12 package and lacks the Hy4 GGUF engine (what plan_import must say before it offers a candidate)."""
-    exe = installed_engine()
-    return exe is not None and gguf_refusal(exe) == NO_GGUF_CUDA12
+    """CUDA 12 release engines now build Hy4-Flash GGUF (-DSTRATA_BUILD_HY4_FLASH=ON), so CUDA 12 is no longer refused."""
+    return False
 
 
 def require_gguf_engine(s, src) -> None:
@@ -192,18 +187,19 @@ def fit_default_context(s, card, vram: float | None, pictures: bool, *, vision_m
 
 
 def prefill_loan_profile(s, card, available: float):
-    """Return (chunk, minimum pool, reserve credit) for measured ordinary 4090 plans."""
-    if (not card or not is_48g_4090(card) or s.resident_experts
+    """Return (chunk, minimum pool, reserve credit) for discrete NVIDIA GPUs with layer-major prompt loan.
+    Disabled on unified memory (UMA) or split/exclusive GPU storage (`--resident-experts`)."""
+    if (not card or card.get("vendor") != "nvidia" or card.get("uma") or s.resident_experts
             or str(s.extra.get("STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR", "1")) != "1"
             or str(s.extra.get("STRATA_HY4_FLASH_PREFILL_BORROW", "1")) != "1"):
         return None
     # Smaller cards need room for the largest layer plus the chosen chunk inside
     # the loan. At 16 GiB (no draft) 832 MiB of the legacy reserve is reusable.
-    if 15 <= available <= 16.0625 and s.mtp == "off":
+    if 15 <= available <= 16.5 and s.mtp == "off":
         profile = (1024, 4.9, 0.8125)
-    elif 23 <= available <= 24.0625:
+    elif 22 <= available <= 24.5:
         profile = (2048, 7.4, 0.0)
-    elif 31 <= available <= 32.0625:
+    elif 30 <= available <= 32.5:
         profile = (2048, 7.4, 0.0)
     elif available >= 47:
         profile = (4096, 13.0, 0.0)
@@ -249,7 +245,7 @@ def apply_runtime_defaults(cfg: dict, s, computer) -> None:
     mtp_shape_ok = mtp and "draft" in caps and mtp_model_layout(s.model_path)[0]
     chunk_key = "STRATA_HY4_FLASH_PREFILL_CHUNK"
     borrow_key = "STRATA_HY4_FLASH_PREFILL_BORROW"
-    available = available_vram_gib(card) if ada_4090 and "window_borrow" in caps else 0
+    available = available_vram_gib(card) if card is not None and "window_borrow" in caps else 0
     profile = prefill_loan_profile(s, card, available)
     if profile and s.expert_vram is not None and s.expert_vram >= profile[1]:
         chunk, _, credit = profile
@@ -296,7 +292,7 @@ def apply_runtime_defaults(cfg: dict, s, computer) -> None:
                   (not on("STRATA_HY4_FLASH_PREFILL_BORROW") or "window_borrow" in caps))
     default("STRATA_HY4_FLASH_WINDOW", compatible and "window" in caps)
     default("STRATA_HY4_FLASH_WINDOW_GRAPH", compatible and on("STRATA_HY4_FLASH_WINDOW") and on("STRATA_HY4_FLASH_GRAPHS"))
-    default("STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS", compatible and on("STRATA_HY4_FLASH_WINDOW"))
+    default("STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS", False)
     default("STRATA_HY4_FLASH_MTP_GRAPH", mtp_shape_ok and not on("STRATA_DF_PDL"))
     default("STRATA_HY4_FLASH_MTP_CACHE_ONLY", mtp_shape_ok)
     default("STRATA_HY4_FLASH_WINDOW_SKIP_EMPTY", h20 and "conditional" in caps and on("STRATA_HY4_FLASH_WINDOW_GRAPH"))
@@ -437,7 +433,7 @@ def defaults(s, computer, src: Path | None = None):
     if "STRATA_HY4_FLASH_EXPERT_HOST_GIB" in s.extra or "STRATA_HY4_FLASH_EXPERT_HOST_GIB" in os.environ:
         raise ValueError("Remove STRATA_HY4_FLASH_EXPERT_HOST_GIB and select the hy4-flash storage mode with --resident-experts.")
     advanced = {"--temp", "--top-k", "--top-p", "--repeat-penalty", "--repeat-last", "--seed", "--greedy",
-                "--conversation-cache-mib", "--conversation-cache-slots", "--vision-mode"}
+                "--conversation-cache-mib", "--conversation-cache-slots", "--vision-mode", "--draft-window"}
     for flag in s.extra:
         if flag.startswith("--") and flag not in advanced:
             raise ValueError(f"hy4-flash launch does not support --set {flag}; use its named launch options or hy4-flash environment settings.")
@@ -480,12 +476,16 @@ def defaults(s, computer, src: Path | None = None):
     supported, expert_count = mtp_model_layout(s.model_path) if s.model_path and resolve_layout else (False, 0)
     reap25 = supported and expert_count == 384
     if auto_mtp and supported:
-        # Under tight budgets host drafts slowed decode. Enable speculative decode by default
-        # when the GPU can hold both the draft and the trunk pool.
-        trunk_pool = MIN_EXPERT_VRAM_GIB if s.expert_vram is None else s.expert_vram
-        mtp = (not mtp_host_experts(s) and
-               vram - reserve - draft_reserve
-               - mtp_weight_bytes(model_file(s.model_path)) / 2**30 >= trunk_pool)
+        # Compare expected decode cost with vs without GPU-resident MTP so tight cards do not lose speed
+        # by starving their hot expert pool to hold the ~3.7 GiB draft layer.
+        mtp_gib = mtp_weight_bytes(model_file(s.model_path)) / 2**30
+        if s.expert_vram is not None:
+            mtp = (not mtp_host_experts(s) and vram - reserve - draft_reserve - mtp_gib >= s.expert_vram)
+        else:
+            pool_no_mtp = vram - reserve - dfly_reserve_gib(s)
+            pool_with_mtp = pool_no_mtp - draft_reserve - mtp_gib
+            mtp = (not mtp_host_experts(s) and
+                   mtp_worth_enabling(pool_no_mtp, pool_with_mtp, build=build, expert_count=expert_count))
     s.parallel = int(s.parallel) if s.parallel is not None else DEFAULT_PARALLEL
     s.vision, s.mtp, s.drafting, s.split_engine = (vmode if (pictures and s.vision in ("cpu", "gpu")) else ("on" if pictures else "off")), "on" if mtp else "off", "mtp" if mtp else "off", "off"
     if s.dfly_model:
@@ -505,13 +505,16 @@ def defaults(s, computer, src: Path | None = None):
                 # A 12 GiB card cannot also hold the draft experts: map them from host memory.
                 s.extra[host_key] = "1"
             reserve += mtp_weight_bytes(model_file(s.model_path), host_experts=mtp_host_experts(s)) / 2**30
-        pool = vram - reserve - dfly_reserve_gib(s)
+        need = reserve + dfly_reserve_gib(s)
+        pool = vram - need
         profile = prefill_loan_profile(s, card, vram)
         if profile and pool + wide_reserve + profile[2] >= profile[1]:
             exe = find_engine(s, src or Path(__file__).resolve().parents[1])
             if exe is not None and "window_borrow" in runtime_capabilities(str(exe)):
                 pool += wide_reserve + profile[2]
-        s.expert_vram = round(max(0, pool), 2)
+        if pool < 0:
+            raise ValueError(_vram_fit_refusal(s, card, vram, need, vis_vram, wide_reserve, build))
+        s.expert_vram = round(pool, 2)
     if not math.isfinite(s.expert_vram) or s.expert_vram < 0:
         raise ValueError("--expert-vram must be a finite, non-negative GiB budget.")
 
@@ -726,8 +729,66 @@ def mtp_weight_bytes(path: Path, *, host_experts: bool = False) -> int:
 
 # Headroom above the measured peak for allocator fragmentation and other processes.
 VRAM_MARGIN_GIB = 0.25
-# Below this trunk pool, draft experts move to host memory (measured: GPU drafts win at 24 GiB).
+# Minimum trunk expert pool floor (GiB) used for context fitting and host-mapped explicit MTP fallback.
 MIN_EXPERT_VRAM_GIB = 2.0
+# Routed expert bank sizes (GiB) for B1 cost-based MTP vs no-draft decision.
+EXPERT_BANK_GIB: dict[str, float] = {
+    "IQ2_CH": 53.0,
+    "IQ2_AH": 61.5,
+    "Q3_K": 71.0,
+    "Q4_K_M": 95.0,
+}
+
+
+def mtp_worth_enabling(pool_no_mtp: float, pool_with_mtp: float, *,
+                       build: str | None = None, expert_count: int = 0) -> bool:
+    """Cost/coverage-aware MTP gate (B1): enable GPU-resident MTP only when expected ms/tok beats plain decode
+    by at least 2% after accounting for the expert-pool reduction and verify-window miss amplification."""
+    if pool_with_mtp < MIN_EXPERT_VRAM_GIB or pool_no_mtp <= 0.0:
+        return False
+    bank = EXPERT_BANK_GIB.get(str(build or "").upper(), 95.0)
+    reap = expert_count == 384
+    if 0 < expert_count < 512:
+        bank *= expert_count / 512.0
+    hit_no = min(1.0, max(0.0, pool_no_mtp / bank)) ** 0.45
+    hit_mtp = min(1.0, max(0.0, pool_with_mtp / bank)) ** 0.45
+    t_base, t_miss = 10.0, 50.0
+    t_plain = t_base + t_miss * (1.0 - hit_no)
+    retained = pool_with_mtp / pool_no_mtp
+    thrash = 1.0 + max(0.0, 0.60 - retained) * 1.1
+    e_tok = 1.45 if reap else 1.85
+    miss_mult = (1.20 if reap else 1.50) * thrash
+    t_draft = 2.5 if reap else 4.0
+    t_mtp = (t_base * 1.15 + t_draft + t_miss * miss_mult * (1.0 - hit_mtp)) / e_tok
+    return t_mtp <= t_plain * 0.98
+
+
+def _largest_fitting_context(vram: float, kv: str, build: str | None, extra_reserve: float) -> int | None:
+    for ctx in (131072, 65536, 32768, 16384, 8192, 4096):
+        if vram - (trunk_reserve_gib(ctx, kv, build=build, vram_gib=vram) + extra_reserve) >= 0.0:
+            return ctx
+    return None
+
+
+def _vram_fit_refusal(s, card, vram: float, need: float, vis_vram: float, wide_reserve: float, build: str | None) -> str:
+    """Helpful refusal when dense trunk + KV + reserve exceed free GPU VRAM (B5)."""
+    extra = vis_vram + measured_extra_reserve_gib(card) + wide_reserve + dfly_reserve_gib(s)
+    label = build or "hy4-flash"
+    ctx_same = _largest_fitting_context(vram, s.kv or "fp16", build, extra)
+    ctx_int8 = _largest_fitting_context(vram, "int8", build, extra) if (s.kv or "fp16") != "int8" else None
+    ctx_iq2 = _largest_fitting_context(vram, "int8", "IQ2_CH", extra)
+    hints: list[str] = []
+    if ctx_same is not None:
+        hints.append(f"use --context {ctx_same} (largest context that fits {label} on this GPU)")
+    elif ctx_int8 is not None:
+        hints.append(f"use --kv int8 --context {ctx_int8}")
+    if ctx_iq2 is not None and (ctx_same is None or (build or "").upper() != "IQ2_CH"):
+        hints.append(f"smallest quant that fits: IQ2_CH with --kv int8 --context {ctx_iq2}")
+    if not hints:
+        hints.append("this GPU needs at least ~6 GiB free VRAM for the smallest build (IQ2_CH at --context 4096)")
+    return (f"hy4-flash ({label}, --context {s.context}, --kv {s.kv}) needs ~{need:.2f} GiB VRAM, "
+            f"exceeding {vram:.2f} GiB available on this GPU. " + "; ".join(hints) +
+            ". Pass --expert-vram 0 to force launch anyway.")
 # `--kv` -> the engine's STRATA_HY4_FLASH_KV. With 30x512 SWA ring KV compaction:
 # 12 full-history sparse layers grow linearly with context (12 * 1152 = 13,824 B/tok FP16 vs 12 * 672 = 8,064 B/tok Q8_0),
 # while the 30 SWA layers stay fixed at 512 ring slots (17.7 MB FP16 / 10.3 MB Q8_0):
@@ -912,7 +973,7 @@ TUNING_VERSION = "hy41-v1"
 #: Flags controlled by Strata's Hy4.1-Flash auto-tuner vs explicit user overrides.
 _AUTO_TUNED_FLAGS = frozenset({
     "--context", "--expert-vram", "--vision-mode", "--draft", "--draft-model", "--draft-max",
-    "--mtp", "--draft-tokens", "--resident-experts", "--prefill-chunk",
+    "--draft-window", "--mtp", "--draft-tokens", "--resident-experts", "--prefill-chunk",
 })
 
 
@@ -1129,7 +1190,8 @@ def config(s, src: Path) -> dict:
             vision_args +
             (["--resident-experts"] if s.resident_experts else []) +
             (["--mtp", "--draft-tokens", str(s.draft_tokens or 3)] if mtp else []) +
-            (["--draft", draft_kind, "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens)] if s.dfly_model else []))
+            (["--draft", draft_kind, "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens),
+              "--draft-window", str(s.extra.get("--draft-window") or "confidence")] if s.dfly_model else []))
     user_args = _extract_user_args(s)
     auto_args = [a for a in args if a not in user_args]
     build = detect_build(s)

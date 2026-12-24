@@ -262,8 +262,9 @@ class AppConfig(unittest.TestCase):
 
 
 class EngineWords(unittest.TestCase):
-    def test_the_installed_engine_without_the_marker_is_named_in_the_setup_refusal(self):
-        self.assertIn("CUDA 13", hy4_flash.NO_GGUF_CUDA12)
+    def test_cuda12_is_no_longer_refused_with_stale_cuda13_message(self):
+        self.assertFalse(hy4_flash.cuda12_without_gguf())
+        self.assertFalse(hasattr(hy4_flash, "NO_GGUF_CUDA12"))
 
 
 if __name__ == "__main__":
