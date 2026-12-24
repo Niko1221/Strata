@@ -21,6 +21,8 @@ import json
 import math
 import re
 
+from serve.frontend import strict_json
+
 MSG = "<|message|>"
 EOM, EOT = "<|eom|>", "<|eot|>"
 LEAD = " to="
@@ -113,7 +115,7 @@ def _typed(value: str):
         return None
     if s[:1] in ("[", "{"):
         try:
-            return json.loads(s)
+            return strict_json(s)
         except ValueError:
             pass
     return value
@@ -197,7 +199,7 @@ def _coerced(value: str, want: str | None):
         return text == "true" if text in ("true", "false") else value
     if want in ("object", "array"):
         try:
-            return json.loads(text)
+            return strict_json(text)
         except ValueError:
             return value
     if want in ("number", "integer"):

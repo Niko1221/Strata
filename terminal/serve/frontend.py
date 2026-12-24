@@ -2031,6 +2031,18 @@ def json_tool_call(body: str, schemas: dict) -> ToolCall | None:
     return ToolCall(name=obj["name"], arguments=args) if isinstance(args, dict) else None
 
 
+def _finite(text: str) -> float:
+    n = float(text)
+    if not math.isfinite(n):
+        raise ValueError("not a JSON number")
+    return n
+
+
+def strict_json(text: str):
+    """json.loads, but ValueError for NaN, Infinity and 1e999 at any depth: written back they are not JSON (#11144)."""
+    return json.loads(text, parse_float=_finite, parse_constant=_finite)
+
+
 LENIENT_MAX = 1 << 20           # the longest value lenient_json will try (it is a python loop)
 
 
@@ -2103,7 +2115,7 @@ class _Lenient:
         self.i = m.end()
         if m.group() in self._WORDS:
             return self._WORDS[m.group()]
-        return json.loads(m.group())            # a number, or ValueError
+        return (json.loads if self.cut_ok else strict_json)(m.group())            # a number, or ValueError
 
     def obj(self, depth: int):
         self.i += 1
@@ -2248,7 +2260,7 @@ def coerce_value(value: str, declared, notes: list | None = None):
     if declared is not None and not _declares(declared, "string") and (not s or s.lower() in ("null", "none")):
         return None if _declares(declared, "null") else _SKIP
     try:
-        v = json.loads(value)
+        v = strict_json(value)
     except ValueError:
         if not _declares(declared, "string"):
             # Python-form numbers JSON refuses (+10, 010, .5) are the declared integer / number
@@ -2267,11 +2279,9 @@ def coerce_value(value: str, declared, notes: list | None = None):
         if notes is not None:
             notes.append("a damaged JSON " + ("array" if isinstance(v, list) else "object") + " argument was read as written")
         return v
-    if isinstance(v, float) and not math.isfinite(v):
-        return value                    # #11144: json.loads reads NaN, Infinity and 1e999, which are not JSON when written back
     if isinstance(v, str) and (_declares(declared, "array") or _declares(declared, "object")) and v.lstrip().startswith(("[", "{")):
         try:
-            return json.loads(v)
+            return strict_json(v)
         except ValueError:
             return coerce_value(v, declared, notes)
     return v

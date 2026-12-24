@@ -256,6 +256,13 @@ class MuseArgumentTest(unittest.TestCase):
                     body = self.opener + f'<atem:parameter name="{key}">{text}</atem:parameter></atem:invoke>'
                     self.assertEqual(json.dumps(self.parse(body, {"id": {"type": "number"}}, [])[0][key]), want)
 
+    def test_a_list_or_object_with_a_number_that_is_not_json_stays_text(self):
+        props = {"list": {"type": "array"}, "data": {"type": "object"}}
+        for key, text in (("list", "[NaN]"), ("data", '{"x": 1e999}'), ("data", '{"x": [-Infinity]}'), ("undeclared", "[NaN]")):
+            with self.subTest(key=key, text=text):
+                body = self.opener + f'<atem:parameter name="{key}">{text}</atem:parameter></atem:invoke>'
+                self.assertEqual(self.parse(body, props, []), [{key: text}])
+
 
 class ParserTest(unittest.TestCase):
     def test_muse_template_bos_is_scoped_to_muse(self):
