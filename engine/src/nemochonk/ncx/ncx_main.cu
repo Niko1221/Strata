@@ -226,9 +226,9 @@ static bool pp_dp4a_requested(bool arch_default = false) {
 #endif
 }
 
-static bool pp_x16_requested() {
+static bool pp_x16_requested(ncx::ArchClass cls) {
     const char* value = std::getenv("NCX_PP_X16");
-    return !value || std::atoi(value) != 0;
+    return value ? std::atoi(value) != 0 : cls != ncx::ArchClass::PASCAL;
 }
 
 // DP4A reuses the BF16 dequant buffer. Size it for the widest input.
@@ -1466,7 +1466,7 @@ struct Engine {
         sc += 8.0 * 12288 * 4 + (double)NEXP * 24 + (double)Tmax * TOPK * 4;
 #if !defined(STRATA_USE_HIP)
         const bool will_dp4a = Tmax >= 32 && pp_dp4a_requested(arch_ready && acfg.pp_dp4a);
-        if (will_dp4a) wsc_elems = std::max(wsc_elems, (double)pp_scratch_elems(Tmax, pp_x16_requested()));
+        if (will_dp4a) wsc_elems = std::max(wsc_elems, (double)pp_scratch_elems(Tmax, pp_x16_requested(arch.cls)));
         const char* ppe = std::getenv("NCX_PP_TRUNK");
         const bool will_pp = !will_dp4a && Tmax >= 32 && !(ppe && std::atoi(ppe) == 0) && (!arch_ready || arch.sm >= 75);
         if (will_pp) sc += 2.0 * T * 12288 + (double)T * 12288 / 128 * 4;
@@ -1920,7 +1920,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     wscratch_elems = std::max<size_t>(wscratch_elems, 1);
 #if !defined(STRATA_USE_HIP)
     use_pp_dp4a = Tmax >= 32 && arch.sm >= 61 && pp_dp4a_requested(acfg.pp_dp4a);
-    pp_dp4a_x16 = pp_x16_requested();
+    pp_dp4a_x16 = pp_x16_requested(arch.cls);
     if (use_pp_dp4a) wscratch_elems = std::max(wscratch_elems, pp_scratch_elems(Tmax, pp_dp4a_x16));
     bf16_f32_stream = (arch.sm < 70 && acfg.bf16_f32) ? st : nullptr;
     if (f16tc) {
