@@ -14,6 +14,8 @@ What it covers (standard library only, no network):
     Windows only for the Hakua fork);
   * every installer file name (Strata-<version>-windows-x64-setup.exe, ...-linux-x86_64.AppImage, ...-macos-arm64.dmg)
     in a current page: the version must be the manifest's, and the file must be in the release's asset list;
+  * a GitHub release published under an optional "release_tag" (an immutable-release recovery tag such as v0.13.7b
+    carrying product 0.13.7 builds) accepts download URLs at that tag when the installer is named for product_version;
   * the version lines of the pages listed in LINES below.
 Release notes, measurement logs and docs/history/ keep the versions they were written with; tools/doc_pages.py says which
 pages are archived.  To bump a release: change the version sources, edit docs/data/release.json, run --write, run --check.
@@ -203,6 +205,9 @@ def check(manifest, families=()):
             problems.append("public_version must use the app build's version and a preview letter")
     if manifest["tag"] != "v" + public:
         problems.append("tag %s does not match release version %s" % (manifest["tag"], public))
+    release_tag = manifest.get("release_tag", manifest["tag"])
+    if release_tag != manifest["tag"] and not re.fullmatch(re.escape("v" + manifest["product_version"]) + r"[a-z]", release_tag):
+        problems.append("release_tag %s does not name product version %s" % (release_tag, manifest["product_version"]))
     for where, (found, key) in code_versions().items():
         want = manifest.get(key, manifest["product_version"]) if key == "terminal_version" else manifest[key]
         if where == "CMakeLists.txt (engine)" and "upstream" in manifest:
@@ -249,7 +254,9 @@ def check(manifest, families=()):
         for link in re.finditer(r"https://github\.com/[^\s/]+/Strata/releases/download/v([0-9.]+[a-z]?)/(?P<asset>Strata-[^\s)`]+)", text):
             installer = INSTALLER_RE.match(link.group('asset'))
             if installer and installer.group(1) != link.group(1):
-                problems.append("%s: installer version differs from its immutable download tag" % rel_path)
+                # An immutable-release recovery tag (product 0.13.7 published as v0.13.7b) keeps product-version installer names.
+                if not ("v" + link.group(1) == release_tag and installer.group(1) == manifest["product_version"]):
+                    problems.append("%s: installer version differs from its immutable download tag" % rel_path)
     for page, regex, keys in LINES:
         text = read(page)
         matches = list(re.finditer(regex, text, re.M))

@@ -177,6 +177,21 @@ class ReleaseManifest(unittest.TestCase):
         with patch.object(rm, 'read', side_effect=lambda page: original(page) + (f'\nhttps://github.com/zapabob/Strata/releases/download/v9.9.9/{asset}\n' if page == 'README.md' else '')):
             self.assertIn('immutable download tag', '\n'.join(rm.check(rm.load())))
 
+    def test_an_immutable_recovery_release_tag_accepts_product_version_installer_links(self):
+        """0.13.7b: a release tag may carry another letter after the immutable release of v0.13.7 retired that tag."""
+        from unittest.mock import patch
+        manifest = copy.deepcopy(rm.load())
+        manifest['release_tag'] = 'v' + manifest['product_version'] + 'b'
+        asset = next(name for name in manifest['assets'] if rm.INSTALLER_RE.fullmatch(name))
+        original = rm.read
+        added = f'\nhttps://github.com/zapabob/Strata/releases/download/{manifest["release_tag"]}/{asset}\n'
+        with patch.object(rm, 'read', side_effect=lambda page: original(page) + (added if page == 'README.md' else '')):
+            self.assertEqual(rm.check(manifest), [])
+        manifest['release_tag'] = 'v9.9.9b'
+        problems = '\n'.join(rm.check(manifest))
+        self.assertIn('release_tag v9.9.9b does not name product version', problems)
+        self.assertIn('immutable download tag', problems)
+
     def test_control_is_checked_independently_of_the_engine(self):
         manifest = copy.deepcopy(rm.load())
         manifest['control_version'] = '9.9.9'

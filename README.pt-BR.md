@@ -1,6 +1,6 @@
 ﻿# Hakua / Strata
 
-**Versão:** [v0.13.7](https://github.com/zapabob/Strata/releases/tag/v0.13.7) · base upstream: [Niko1221/Strata v0.2.40](https://github.com/Niko1221/Strata/releases/tag/v0.2.40) (`715c2c3b1`) · [English](README.md) · [日本語](README.ja.md)
+**Versão:** [v0.13.7b](https://github.com/zapabob/Strata/releases/tag/v0.13.7bb) · base upstream: [Niko1221/Strata v0.2.40](https://github.com/Niko1221/Strata/releases/tag/v0.2.40) (`715c2c3b1`) · [English](README.md) · [日本語](README.ja.md)
 
 [English](README.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Español](README.es.md) · [Français](README.fr.md) · [Polski](README.pl.md) · [Português (Brasil)](README.pt-BR.md) · [简体中文](README.zh-CN.md)
 
@@ -17,7 +17,7 @@ Hakua é um fork do Strata para Windows com modelos locais, distribuição multi
 ## Instalação e verificação
 
 - [Guia de instalação para Windows](docs/HAKUA_INSTALL.md) · [Lista de modelos](docs/MODELS.md) · [Notas da versão](_docs/RELEASE_NOTES_v0.13.7.md)
-- **Instalador do Windows não assinado:** [Strata-0.13.7-windows-x64-setup.exe](https://github.com/zapabob/Strata/releases/download/v0.13.7/Strata-0.13.7-windows-x64-setup.exe) (NSIS 3.13, 130.567.120 bytes, SHA-256 `85b0ee039375c0ab3bd72836ecb3eab60d960fe3cae8a7730774df9fcf58b100`) e [SHA256SUMS](https://github.com/zapabob/Strata/releases/download/v0.13.7/SHA256SUMS).
+- **Instalador do Windows não assinado:** [Strata-0.13.7-windows-x64-setup.exe](https://github.com/zapabob/Strata/releases/download/v0.13.7b/Strata-0.13.7-windows-x64-setup.exe) (NSIS 3.13, 130.567.120 bytes, SHA-256 `85b0ee039375c0ab3bd72836ecb3eab60d960fe3cae8a7730774df9fcf58b100`) e [SHA256SUMS](https://github.com/zapabob/Strata/releases/download/v0.13.7b/SHA256SUMS).
 - Esta versão é **não assinada**. Verifique os downloads antes de executar com `Get-FileHash -Algorithm SHA256` contra o `SHA256SUMS` e não ignore avisos do SmartScreen.
 - Faça backup das configurações e conversas antes de sobrescrever manualmente; modelos e conversas ficam fora das pastas do programa.
 

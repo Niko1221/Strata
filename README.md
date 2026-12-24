@@ -2,7 +2,7 @@
 
 ![Strata Hakua / はくあ v0.13.7 · DeepSeek-V4.1 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
-**Release:** [v0.13.7](https://github.com/zapabob/Strata/releases/tag/v0.13.7) · upstream base: [Niko1221/Strata v0.2.40](https://github.com/Niko1221/Strata/releases/tag/v0.2.40) (`715c2c3b1`) · [release notes](_docs/RELEASE_NOTES_v0.13.7.md) · [日本語](README.ja.md)
+**Release:** [v0.13.7b](https://github.com/zapabob/Strata/releases/tag/v0.13.7bb) · upstream base: [Niko1221/Strata v0.2.40](https://github.com/Niko1221/Strata/releases/tag/v0.2.40) (`715c2c3b1`) · [release notes](_docs/RELEASE_NOTES_v0.13.7.md) · [日本語](README.ja.md)
 
 > Windows x64 builds are **unsigned manual builds**. Check the SHA-256 of any downloaded file before running it. Model weights are not included.
 
@@ -40,7 +40,7 @@ v0.13.7 merges the upstream **v0.2.40** catalog list, model picker and Advanced-
 
 Start with the [Windows install guide](docs/HAKUA_INSTALL.md). This PC's existing desktop installation is at `C:\Strata\Apps\Strata-app-0.13.1-stage97`; the v0.13.7 Host, Control and desktop shell are built from this tree and overwritten into that folder. Restart Strata from the desktop shortcut after an update.
 
-- **Upstream installers** remain on [Niko1221/Strata](https://github.com/Niko1221/Strata/releases). This fork's unsigned Windows release assets are on [zapabob/Strata releases](https://github.com/zapabob/Strata/releases): [Strata-0.13.7-windows-x64-setup.exe](https://github.com/zapabob/Strata/releases/download/v0.13.7/Strata-0.13.7-windows-x64-setup.exe) (NSIS 3.13, 130,567,120 bytes, SHA-256 `85b0ee039375c0ab3bd72836ecb3eab60d960fe3cae8a7730774df9fcf58b100`) and [SHA256SUMS](https://github.com/zapabob/Strata/releases/download/v0.13.7/SHA256SUMS). The installer carries the app shell, Host, Control, Harness, Node and notices; GPU engines are separate components.
+- **Upstream installers** remain on [Niko1221/Strata](https://github.com/Niko1221/Strata/releases). This fork's unsigned Windows release assets are on [zapabob/Strata releases](https://github.com/zapabob/Strata/releases): [Strata-0.13.7-windows-x64-setup.exe](https://github.com/zapabob/Strata/releases/download/v0.13.7b/Strata-0.13.7-windows-x64-setup.exe) (NSIS 3.13, 130,567,120 bytes, SHA-256 `85b0ee039375c0ab3bd72836ecb3eab60d960fe3cae8a7730774df9fcf58b100`) and [SHA256SUMS](https://github.com/zapabob/Strata/releases/download/v0.13.7b/SHA256SUMS). The installer carries the app shell, Host, Control, Harness, Node and notices; GPU engines are separate components.
 - Verify a downloaded archive or installer with PowerShell `Get-FileHash -Algorithm SHA256`. Compare the full value against the release's `SHA256SUMS`. An unsigned installer has no Authenticode publisher check; do not bypass SmartScreen warnings.
 - Back up settings and chats before a manual overwrite. Model files and chats live outside the program files.
 - See [release notes](_docs/RELEASE_NOTES_v0.13.7.md) for what this release builds and what was verified on this PC.
@@ -159,7 +159,7 @@ This tree is **[zapabob/Strata](https://github.com/zapabob/Strata)** (`main`). I
 
 | Topic | Upstream | Hakua |
 | --- | --- | --- |
-| Release | [v0.2.40](https://github.com/Niko1221/Strata/releases/tag/v0.2.40) | **[v0.13.7](https://github.com/zapabob/Strata/releases/tag/v0.13.7)** (unsigned manual Windows build) |
+| Release | [v0.2.40](https://github.com/Niko1221/Strata/releases/tag/v0.2.40) | **[v0.13.7b](https://github.com/zapabob/Strata/releases/tag/v0.13.7bb)** (unsigned manual Windows build) |
 | Catalog | v0.2.40 families and rows | Same rows + `muse-glimmer`, `deepseek41`, `universal`, MoE-4 and role splits |
 | Model picker | Shared chat picker, Models page rows | Same picker + Muse MoE / DeepSeek V4.1 entry and GPU placement panel |
 | Advanced settings | `adv.*` engine fields + model serving fields | Same fields + GPU roles, serving policy, QSA / Engram, steering, memory switches |

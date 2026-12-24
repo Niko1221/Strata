@@ -1,6 +1,8 @@
 {
   "_about": "Hakua 0.13.7 unsigned Windows x64 test candidate. Upstream and historical records are independent.",
   "tag": "v0.13.7",
+  "release_tag": "v0.13.7b",
+  "_release_tag_about": "GitHub immutability retired the v0.13.7 release and tag; the product 0.13.7 build is published under v0.13.7b with product-version installer names.",
   "product_version": "0.13.7",
   "control_version": "0.13.7",
   "engine_version": "0.13.7",

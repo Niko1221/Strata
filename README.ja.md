@@ -2,7 +2,7 @@
 
 ![Strata Hakua / はくあ v0.13.7 · DeepSeek-V4.1 · Muse-Glimmer 30B MoE-4 · CUDA 13.5 · Multi-GPU](docs/assets/strata_hakua_v0_13_2_banner.png)
 
-**リリース:** [v0.13.7](https://github.com/zapabob/Strata/releases/tag/v0.13.7) · 上流ベース: [Niko1221/Strata v0.2.40](https://github.com/Niko1221/Strata/releases/tag/v0.2.40)（`715c2c3b1`） · [リリースノート](_docs/RELEASE_NOTES_v0.13.7.md) · [English](README.md)
+**リリース:** [v0.13.7b](https://github.com/zapabob/Strata/releases/tag/v0.13.7bb) · 上流ベース: [Niko1221/Strata v0.2.40](https://github.com/Niko1221/Strata/releases/tag/v0.2.40)（`715c2c3b1`） · [リリースノート](_docs/RELEASE_NOTES_v0.13.7.md) · [English](README.md)
 
 > Windows x64 版は**署名なしの手動ビルド**です。ダウンロードしたファイルは実行前に SHA-256 を確認してください。モデルの重みは含まれません。
 
@@ -40,7 +40,7 @@ v0.13.7 は、上流 **v0.2.40** のカタログリスト、モデルピッカ�
 
 まず [Windows インストールガイド](docs/HAKUA_INSTALL.md) を参照してください。この PC の既存インストール先は `C:\Strata\Apps\Strata-app-0.13.1-stage97` で、このツリーからビルドした v0.13.7 の Host / Control / デスクトップシェルを上書き配置しています。更新後はデスクトップのショートカットから Strata を再起動してください。
 
-- 上流のインストーラーは [Niko1221/Strata](https://github.com/Niko1221/Strata/releases) にあります。このフォークの署名なし Windows 版アセットは [zapabob/Strata releases](https://github.com/zapabob/Strata/releases) にあり、[Strata-0.13.7-windows-x64-setup.exe](https://github.com/zapabob/Strata/releases/download/v0.13.7/Strata-0.13.7-windows-x64-setup.exe)（NSIS 3.13、130,567,120 バイト、SHA-256 `85b0ee039375c0ab3bd72836ecb3eab60d960fe3cae8a7730774df9fcf58b100`）と [SHA256SUMS](https://github.com/zapabob/Strata/releases/download/v0.13.7/SHA256SUMS) を公開しています。インストーラーはアプリシェル、Host、Control、Harness、Node、notices を含みます。GPU エンジンは別コンポーネントです。
+- 上流のインストーラーは [Niko1221/Strata](https://github.com/Niko1221/Strata/releases) にあります。このフォークの署名なし Windows 版アセットは [zapabob/Strata releases](https://github.com/zapabob/Strata/releases) にあり、[Strata-0.13.7-windows-x64-setup.exe](https://github.com/zapabob/Strata/releases/download/v0.13.7b/Strata-0.13.7-windows-x64-setup.exe)（NSIS 3.13、130,567,120 バイト、SHA-256 `85b0ee039375c0ab3bd72836ecb3eab60d960fe3cae8a7730774df9fcf58b100`）と [SHA256SUMS](https://github.com/zapabob/Strata/releases/download/v0.13.7b/SHA256SUMS) を公開しています。インストーラーはアプリシェル、Host、Control、Harness、Node、notices を含みます。GPU エンジンは別コンポーネントです。
 - ダウンロードしたアーカイブやインストーラーは PowerShell の `Get-FileHash -Algorithm SHA256` で確認し、リリースの `SHA256SUMS` と完全一致するか照合してください。署名なしのインストーラーには Authenticode の配布者確認がありません。SmartScreen の警告を無理に回避しないでください。
 - 手動上書きの前に設定とチャット履歴をバックアップしてください。モデルファイルとチャットはプログラムフォルダー外にあります。
 - このリリースでビルドしたものと、この PC で検証した結果は [リリースノート](_docs/RELEASE_NOTES_v0.13.7.md) にあります。
@@ -159,7 +159,7 @@ python tools\check --only host-build
 
 | 項目 | 上流 | Hakua |
 | --- | --- | --- |
-| リリース | [v0.2.40](https://github.com/Niko1221/Strata/releases/tag/v0.2.40) | **[v0.13.7](https://github.com/zapabob/Strata/releases/tag/v0.13.7)**（署名なし手動 Windows ビルド） |
+| リリース | [v0.2.40](https://github.com/Niko1221/Strata/releases/tag/v0.2.40) | **[v0.13.7b](https://github.com/zapabob/Strata/releases/tag/v0.13.7bb)**（署名なし手動 Windows ビルド） |
 | カタログ | v0.2.40 のファミリと行 | 同じ行 + `muse-glimmer`、`deepseek41`、`universal`、MoE-4 / ロール分割 |
 | モデルピッカー | 共通チャットピッカーと Models ページ | 同じピッカー + Muse MoE / DeepSeek V4.1 項目と GPU 配置パネル |
 | 上級設定 | `adv.*` エンジン設定 + モデル別サービング設定 | 同じ設定 + GPU 役割、サービングポリシー、QSA / Engram、ステアリング、メモリ設定 |

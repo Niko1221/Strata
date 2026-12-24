@@ -1,4 +1,6 @@
-# Hakua Strata v0.13.7
+# Hakua Strata v0.13.7b
+
+Product version remains **0.13.7**. The GitHub Release is published under tag **v0.13.7b**: GitHub immutable releases retired the earlier `v0.13.7` release and its tag, so that tag name cannot be reused. Every binary and installer file keeps the 0.13.7 product version.
 
 Upstream **v0.2.40** (`715c2c3b1`) catalog list, model picker and Advanced-mode feature settings merged into Hakua 0.13.6b without dropping any Hakua-only feature or setting.
 
@@ -27,7 +29,7 @@ Upstream **v0.2.40** (`715c2c3b1`) catalog list, model picker and Advanced-mode 
 
 - Product, Control and engine versions bumped to **0.13.7** (`tools/bump_hakua_product_version.py --check` green).
 - README rewritten (EN/JA full, DE/ES/FR/PL/PT-BR/ZH-CN summaries), `docs/HAKUA_INSTALL.md` and `docs/HAKUA_RELEASE.md` updated for 0.13.7.
-- `docs/data/release.json` declares `v0.13.7` installer names and historical `v0.13.6a` for old stage logs.
+- `docs/data/release.json` declares `v0.13.7` installer names, `release_tag` `v0.13.7b` for the published GitHub Release, and historical `v0.13.6a` for old stage logs. `tools/release_manifest.py --check` accepts product-version installers downloaded from that recovery tag.
 
 ## Verify on this PC
 
@@ -45,7 +47,7 @@ python tools\check --only host-build
 
 ## Windows installer (unsigned)
 
-- `Strata-0.13.7-windows-x64-setup.exe` (NSIS 3.13, LZMA, **130,567,120 bytes**, SHA-256 `85b0ee039375c0ab3bd72836ecb3eab60d960fe3cae8a7730774df9fcf58b100`) is attached to `v0.13.7` together with `SHA256SUMS`. It has no Windows Authenticode signature; verify the hash before running it.
+- `Strata-0.13.7-windows-x64-setup.exe` (NSIS 3.13, LZMA, **130,567,120 bytes**, SHA-256 `85b0ee039375c0ab3bd72836ecb3eab60d960fe3cae8a7730774df9fcf58b100`) is attached to the [v0.13.7b release](https://github.com/zapabob/Strata/releases/tag/v0.13.7b) together with `SHA256SUMS` ([direct setup download](https://github.com/zapabob/Strata/releases/download/v0.13.7b/Strata-0.13.7-windows-x64-setup.exe), [SHA256SUMS](https://github.com/zapabob/Strata/releases/download/v0.13.7b/SHA256SUMS)). It has no Windows Authenticode signature; verify the hash before running it. GitHub reports both assets as uploaded with matching SHA-256 digests (`sha256:85b0ee03...b100` for the installer and `sha256:147b96d8...6df94` for `SHA256SUMS`), and `isDraft=false`, `immutable=true` on the published release.
 - Built with Tauri CLI 2.12.3 (`tauri build --bundles nsis --features native-only`). The standard release gate (`verify-release.mjs` in `beforeBuildCommand` / `beforeBundleCommand`) requires a staged Windows `engine-bundle` component for the current engine version and was deferred through a temporary build config because the 0.13.7 engine rebuild failed (below). Instead, the built installer was extracted with 7-Zip 25.01 and all **27,585 payload files** were SHA-256 compared with the staged source tree: **0 missing, 0 extra, 0 differing**. Inside the installer `control/VERSION` is 0.13.7, `host/package.json` is 0.13.7, `control/BUNDLE.json` has `hakua-memory` 0.5.1, `harness/BUNDLE.json` is commit `571902028a75c64c1d767f4ae5fd099485f0ddf0`, `strata-desktop.exe` reports ProductVersion / FileVersion 0.13.7, and the bundled Control Python prints `strata 0.13.7 (build 0.13.7; python 3.12.15 ...)`.
 - This installer carries the app shell, Host, Control, Harness, Node and notices only; GPU engines are separate, unsigned components.
 
