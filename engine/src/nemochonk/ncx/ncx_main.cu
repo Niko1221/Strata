@@ -2598,7 +2598,7 @@ void Engine::setup_experts() {
     const size_t scratch_bytes = (size_t)tier.nscratch * tier.slot_bytes;
     const size_t hot_bytes = pool_bytes - scratch_bytes;
     {
-        const int min_full = std::min<int>(std::max(0, neq - tier.nscratch), 16);
+        const int min_full = std::min<int>(std::max(0, neq - tier.nscratch), pack.is_gguf ? 64 : 16);
         size_t off = pool_elastic ? scratch_bytes : 0;
         const size_t hot_limit = off + hot_bytes;
         int nh = 0, nfull = 0;
@@ -4193,7 +4193,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         for (int e : resident) protect[(size_t)tier.res[(size_t)(base_g + e)]] = 1;
         pp.grp.clear();
         pp.tmp_scratch.clear();
-        for (int e : missing) {
+        for (size_t mi = 0; mi < missing.size(); ) {
+            const int e = missing[mi];
             const int g = base_g + e;
             const uint32_t bytes_g = pack.experts[(size_t)g].bytes;
             const int s = pool_heat ? pick_victim_heat(protect, bytes_g) : pick_victim(protect, true, bytes_g);
@@ -4206,7 +4207,23 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                     pp.tmp_scratch.push_back(ss);
                     ++tier.misses;
                     pp.grp.push_back(e);
+                    ++mi;
                     continue;
+                }
+                if (!pp.grp.empty()) {
+                    // Flush current overlap batch into compute stream and recycle tmp_scratch instead of deadlocking
+                    CK(cudaEventRecord(ev_copy, stc));
+                    CK(cudaStreamWaitEvent(st, ev_copy, 0));
+                    run_group(pp.grp);
+                    CK(cudaStreamSynchronize(st));
+                    for (int ts : pp.tmp_scratch) {
+                        const int tg = tier.slot_g[(size_t)ts];
+                        if (tg >= 0) tier.res[(size_t)tg] = -1;
+                        tier.slot_g[(size_t)ts] = -1;
+                    }
+                    pp.tmp_scratch.clear();
+                    pp.grp.clear();
+                    continue;  // retry missing[mi] with fresh scratch slots
                 }
                 std::fprintf(stderr, "expert pool deadlock (overlap)\n");
                 std::exit(7);
@@ -4224,6 +4241,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                         pp.tmp_scratch.push_back(ss);
                         ++tier.misses;
                         pp.grp.push_back(e);
+                        ++mi;
                         continue;
                     }
                 }
@@ -4241,6 +4259,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             tier.last[(size_t)s] = tier.clock++;
             ++tier.misses;
             pp.grp.push_back(e);
+            ++mi;
         }
         if (!pp.grp.empty()) CK(cudaEventRecord(ev_copy, stc));
         // Enqueue async background promotions for hot CPU-computed misses AFTER ev_copy so they never stall phase 2!
