@@ -1020,3 +1020,18 @@ tokens in a load test without stalls. llama.cpp (3cf0325, ROCm) on the same mach
 **Community gfx1150 (890M).** Prompts 3.6K tokens 124 -> 216 tok/s and 7K 130 -> 226 tok/s with the table, decode unchanged.
 
 **gfx1151 table (100400).** `hip_prefill_hipblaslt_gemm` passes (`launches=4 fallbacks=0`); HIP ctest 61 of 62.
+
+## Install tiers (Qwen4-35B-A3B on a gfx1100 card)
+
+`python setup.py --install-tier exact|balanced|max` writes extra engine settings and `--prefill 8192` into the run config; `--install-tier none` removes them.  Off unless asked; any other model or card is left as it is.  `exact` keeps the arithmetic; `balanced` and `max` may change an answer's bytes.
+
+Measured 2026-12-24 on an RX 7900 XT (20 GB, ROCm 10.2, Linux), engine v0.2.41, UD-IQ4_XS, `strata_bench.py --runs 2`, one session per column; "default" is the same config with `--prefill 4096` and no tier:
+
+| median | default | exact | balanced | max |
+|---|---|---|---|---|
+| prompt 4K, tok/s | 2443 | 2719 | 2740 | 2836 |
+| prompt 16K, tok/s | 2793 | 3754 | 3712 | 3973 |
+| decode, short chat, tok/s | 126 | 136 | 137 | 140 |
+| decode, agent follow-ups, tok/s | 131 | 143 | 148 | 144 |
+
+`--prefill 8192` alone gives 3396 tok/s at 16K and no gain at 4K.  Decode varies widely between runs, so differences of a few percent there are not resolved.
