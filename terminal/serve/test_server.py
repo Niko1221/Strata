@@ -9325,7 +9325,7 @@ class OpenAIModelReasoningMetadata(unittest.TestCase):
 
 
 class OpenAIModelReasoningFamilies(unittest.TestCase):
-    """Each family advertises only the levels its server path can distinguish, not every word it accepts."""
+    """Each family advertises the reasoning levels its server path publishes, not every word it accepts."""
 
     def metadata_for(self, family, template, effort=None):
         tok = ByteTokenizer()
