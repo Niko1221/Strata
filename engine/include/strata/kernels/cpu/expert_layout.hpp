@@ -75,6 +75,10 @@ struct ExpertLayout {
 /// Plan v0.3 P6: whether this CPU (and its OS) runs the AVX-512 kernels (F, BW, VL, VNNI, VBMI).  Probed in a
 /// file compiled without AVX-512, so asking is safe everywhere; STRATA_FORCE_AVX2=1 answers no (for tests).
 bool cpu_avx512_ok();
+// Whether the OS saves the AVX-512 register state of a thread, given XCR0. macOS on x86_64 turns that state on lazily, at the first
+// AVX-512 instruction of a process (XCR0 reads 0x7 until then and 0xe7 after), so there the answer comes from the kernel's flags
+// (hw.optional.avx512f / bw / vl / dq) and not from XCR0. Elsewhere it is the XCR0 test.
+bool os_saves_avx512_state(unsigned long long xcr0);
 /// The same probes with VBMI required only (the multishift unpack and other byte-permute shuffles): a CPU may run
 /// every other feature the kernels use and miss it (Cascade Lake Xeon).
 bool cpu_vbmi_ok();

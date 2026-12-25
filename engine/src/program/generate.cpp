@@ -6836,6 +6836,13 @@ int main(int argc, char** argv) {
                             : "ggml-cpu (older-CPU build)")
                      : ::strata::program::RuntimeConfig::value("STRATA_NO_IQ256") == nullptr ? "AVX-2" : "ggml-cpu (STRATA_NO_IQ256 set)");
 #endif
+#if defined(__APPLE__) && defined(__x86_64__)
+    // macOS on x86_64: the branch above stays silent on a VNNI CPU; say which tier it runs (the probe asks the kernel's hw.optional.avx512*
+    // flags there, as macOS turns the AVX-512 state on lazily)
+    if (strata::kernels::cpu::cpu_vnni_ok())
+        std::fprintf(stderr, "strata generate: CPU expert kernels: %s\n",
+                     strata::kernels::cpu::cpu_avx512_ok() ? "AVX-512 (VNNI, VBMI)" : "AVX-512 VNNI (STRATA_VNNI_TIER)");
+#endif
     // the compiled shape; a native model's file replaces it below with its own metadata (read_geometry), which a
     // pruned variant (GSQ-RCO Coder, fewer than 512 experts) differs from
     strata::core::ModelGeometry g = strata::core::kCompiledGeometry;
