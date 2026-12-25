@@ -323,9 +323,12 @@ int ExpertStream::victim(int ci) {
     Cls& k = cls_[(size_t) ci];
     // Not evictable: a slot with a read queued or running (state != 0, its bytes are being written), and a slot the
     // GPU was handed within the last fence_lag_ + 1 handshakes (stream.h: set_fence_lag).
+    // Nor a slot of a layer held whole (hold()): the window may have dropped that layer's host turn (skip()), so nothing
+    // would read the expert back and the GPU would compute with a missing one, without any error.
     for (int s = k.tail; s >= 0; s = slots_[(size_t) s].prev)
         if (slots_[(size_t) s].state.load() == 0 && slots_[(size_t) s].pin + (uint64_t) fence_lag_ < stamp_.load(std::memory_order_relaxed)) {
             Slot& x = slots_[(size_t) s];
+            if (x.layer >= 0 && hold_[(size_t) x.layer]) continue;
             if (x.layer >= 0) {
                 const int key = x.layer * NE + x.e;
                 where_[(size_t) key] = -1;
@@ -1156,10 +1159,16 @@ uint8_t* ExpertStream::region(uint64_t bytes) {
         }
         {   // a class left with fewer slots than a prompt chunk's layer can use (NE) would stop with "no free slot": a small
             // arena (a Mac with little free memory at start) gets the prompt's buffers as their own allocation instead
-            std::vector<int> stolen(cls_.size(), 0);
-            for (int s : region_slots_) ++stolen[(size_t) cls_of(s)];
+            // (counted from the LRU lists, not from cls_[i].n: slots retired or shed when the fill stopped early are in no
+            // list and can never be a victim)
+            std::vector<uint8_t> in_region(slots_.size(), 0);
+            for (int s : region_slots_) in_region[(size_t) s] = 1;
             bool tight = false;
-            for (size_t i = 0; i < cls_.size(); ++i) tight = tight || (cls_[i].n > 0 && cls_[i].n - stolen[i] < ne_);
+            for (size_t i = 0; i < cls_.size(); ++i) {
+                int left = 0;
+                for (int s = cls_[i].n > 0 ? cls_[i].head : -1; s >= 0; s = slots_[(size_t) s].next) left += !in_region[(size_t) s];
+                tight = tight || (cls_[i].n > 0 && left < ne_);
+            }
             tight = tight || full_ || extra0_ >= 0;   // a full arena keeps every expert through a prompt; an elastic one
                                                       // may release the chunk the region would use
             if (tight) return standalone_region(bytes);
