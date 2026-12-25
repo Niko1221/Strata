@@ -50,6 +50,17 @@ inline std::atomic<bool> resident_serving{false};
 inline bool resident() {
     return resident_serving.load(std::memory_order_relaxed);
 }
+inline bool prompt_xmx() {
+#ifdef STRATA_XMX_SG16
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_SYCL_QWEN4_PROMPT_XMX");
+        return !v || v[0] != '0';
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
 inline bool hc() {
     static const bool enabled = [] {
         const char* value = std::getenv("STRATA_SYCL_QWEN4_HC");

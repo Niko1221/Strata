@@ -31,14 +31,15 @@ export const KNOWN_KEYS = new Set([
   'codex_thread_titles', 'expert_profile_save', 'expert_profile_save_every', 'images', 'vision', 'mmproj', 'draft_vocab', 'ui_resource_profile',
   'thinking', 'engine_ready_s', 'nemochonk_dmtp5', 'nemochonk_vision', 'nemochonk_vision_device', 'vision_device', 'ling32_mtp', 'ling32_spec_block', 'qwen4_mtp', 'qwen4_mtp_mode', 'qwen4_loop', 'loop_direct_t1', 'state_epoch', 'custom', 'display_name', 'base_family', 'base_model', 'custom_bytes', 'custom_source', 'own_gguf_dir', 'own_gguf_files', 'qwen4_mtp_spec', 'qwen4_mtp_min_p', 'qwen4_mtp_q4', 'qwen4_draft_vocab', 'qwen4_ple', 'qwen4_mtp_sidecar',  /* qwen4_ple: the word table (PLE) choice of a kquants build or GSQ-RCO-IQ3_S (Control 0.1.81+, read by setup and the Models screen); qwen4_mtp_sidecar: the draft layer's own sidecar file */  /* what setup writes for a custom build and for the person's own folder (#8588) */ 'ui_vision_enabled', 'ui_vision_chosen', 'ui_context_chosen', 'ui_budget_work_gib', 'shape_title', 'component', 'native', 'uma', 'remote_expert_opt', 'diffusion_model', 'llm', 'vae', 'quant', 'type', 'url', 'timeout_s',
   'family', 'nemochonk_plan', 'nemochonk_vision_ram_gib', 'nemochonk_tier', 'glimmer_mmproj', 'glimmer_draft', 'glimmer_vision_device',
-  'dsv41_engram', 'dsv41_dspark', 'dsv41_mmproj', 'dsv41_vision_device',
+  'dsv41_engram', 'dsv41_dspark', 'dsv41_mmproj', 'dsv41_vision_device', 'opencc',
+  'hy4_gguf_build', 'hy4_engram', 'hy4_vision', 'hy4_dfly', 'vision_mode',
 ]);
 
 const BOOLS = new Set(['open_browser', 'prevent_sleep', 'elastic', 'env_to_user', 'gpus_asked', 'batch_telemetry', 'tool_call_recovery', 'think_eos_ban', 'reasoning_loop_recovery', 'inkling_budget_cap']);
 const NUMBERS = { port: [1, 65535], max_queue: [0, 1e6], queue_timeout: [0, 1e6], threads: [1, 4096], elastic_idle_s: [0, 1e7], min_free_vram_mib: [0, 1e7], inkling_thinking_budget: [0, 1e7] };
 const REASONING = ['low', 'medium', 'high', 'none', 'off'];
 const INKLING_REASONING = ['low', 'medium', 'high', 'none', 'off'];   // Inkling-2-Mini thinks (0.2.21): the same levels as the other local models; none / off turn it off
-const HY4_REASONING = ['none', 'off', 'high', 'max'];
+const HY4_REASONING = ['none', 'off', 'no_think', 'high', 'max'];
 const NEMOCHONK_REASONING = ['none', 'off', 'low', 'medium', 'high', 'xhigh', 'max'];   // NemoChonk-Nano-95B-A7B: low / high / max, none or off leaves the model-settings block out; medium goes to high, xhigh to max
 const GLIMMER_REASONING = ['low', 'medium', 'high', 'xhigh', 'max', 'none', 'off'];   // Meta Muse-Glimmer 1.5: low (8) / medium (32) / high (256) / xhigh (512, default)
 const DSV41_REASONING = ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];   // DeepSeek-V4.1-Flash-1214: none (chat) / low / medium / high (default) / max
@@ -126,7 +127,7 @@ export function checkRunConfig(text, { known = KNOWN_KEYS } = {}) {
       const maxVal = (key === 'parallel' && (isInkling(config) || isGlimmer(config))) ? 64 : f.max;
       if (f.type === 'number' && (typeof value !== 'number' || !Number.isInteger(value) || value < f.min || value > maxVal)) add('error', 'whole-range', key, { key, min: f.min, max: maxVal, value: show(value) }, `"${key}" must be a whole number from ${f.min} to ${maxVal}, not ${show(value)}.`);
       else if (f.type === 'boolean' && typeof value !== 'boolean') add('error', 'bool', key, { key, value: show(value) }, `"${key}" must be true or false, not ${show(value)}.`);
-      else if (f.type === 'enum' && !(key === 'drafting' && ((value === 'dfly2' && isHy4(config)) || (value === 'dspark' && isInkling(config)))) && !f.choices.includes(value)) add('error', 'choice', key, { key, choices: f.choices.join(', '), value: show(value) }, `"${key}" must be one of ${f.choices.join(', ')}, not ${show(value)}.`);
+      else if (f.type === 'enum' && !(key === 'drafting' && (((value === 'dfly2' || value === 'dfly2.1' || value === 'dfly') && isHy4(config)) || (value === 'dspark' && isInkling(config)))) && !f.choices.includes(value)) add('error', 'choice', key, { key, choices: f.choices.join(', '), value: show(value) }, `"${key}" must be one of ${f.choices.join(', ')}, not ${show(value)}.`);
       else if (f.type === 'string' && (typeof value !== 'string' || value.length > 256)) add('error', 'text', key, { key }, `"${key}" must be text of at most 256 characters.`);
       else if (f.type === 'array') {
         const list = typeof value === 'string' ? value.split(',').map(v => v.trim()).filter(Boolean) : value;
@@ -152,6 +153,8 @@ export function checkRunConfig(text, { known = KNOWN_KEYS } = {}) {
       if (typeof value !== 'string' || !value) add('error', 'text', key, { key }, `"${key}" must be the path of the companion GGUF/shard file, in quotes.`);
     } else if (key === 'nemochonk_vision_device' || key === 'glimmer_vision_device' || key === 'dsv41_vision_device' || key === 'vision_device') {   // Where the pictures are read (cpu | gpu; user-overridable)
       if (!['cpu', 'gpu'].includes(value)) add('error', 'choice', key, { key, choices: 'cpu, gpu', value: show(value) }, `"${key}" must be one of cpu, gpu, not ${show(value)}.`);
+    } else if (key === 'vision_mode') {   // Hy4.1-Flash Vision encoder device (auto | cpu | gpu)
+      if (!['auto', 'cpu', 'gpu'].includes(value)) add('error', 'choice', key, { key, choices: 'auto, cpu, gpu', value: show(value) }, `"${key}" must be one of auto, cpu, gpu, not ${show(value)}.`);
     } else if (key === 'effort') {   // Qwen4-35B-A3B: how hard a request that says nothing thinks
       if (!['off', 'low', 'high', 'xhigh'].includes(value)) add('error', 'choice', key, { key, choices: 'off, low, high, xhigh', value: show(value) }, `"effort" must be one of off, low, high, xhigh, not ${show(value)}.`);
     } else if (key === 'loop_direct_t1') {   // the server's own Loop option (requests with Effort Off send loop_passes=1)

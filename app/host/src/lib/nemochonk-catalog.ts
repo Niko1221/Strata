@@ -6,16 +6,69 @@
  */
 export const NEMOCHONK_FAMILY_ID = 'nemochonk';
 
-/** GSQ-RCO GGUF builds (unified ncx runtime; single metadata mirror of terminal/strata_control/nemochonk_family.py). */
-export const NEMOCHONK_GSQRCO_MODELS = ['GSQ-2.75', 'GSQ-3.0', 'GSQ-3.25'] as const;
-export const NEMOCHONK_GSQRCO_RELEASED = false;
-export const NEMOCHONK_GSQRCO_META = {
-  'GSQ-2.75': { file: 'NemoChonk-Nano-95B-A7B-GSQ-RCO-2.75.gguf', bytes: 34_051_706_368, gib: 31.71, trunkGib: 2.36, embdRamGib: 1.50, expertsGib: 27.86 },
-  'GSQ-3.0': { file: 'NemoChonk-Nano-95B-A7B-GSQ-RCO-3.0.gguf', bytes: 37_009_231_360, gib: 34.47, trunkGib: 2.48, embdRamGib: 1.50, expertsGib: 30.49 },
-  'GSQ-3.25': { file: 'NemoChonk-Nano-95B-A7B-GSQ-RCO-3.25.gguf', bytes: 39_965_122_048, gib: 37.22, trunkGib: 2.56, embdRamGib: 1.50, expertsGib: 33.16 },
+/** Kujirachan CHiPS-Abliterated .strata packs (exact same sizes as official Ultra/Compact; share DMTP5, Vision, and tokenizer). */
+export const NEMOCHONK_CHIPS_MODELS = ['CHiPS-Ultra', 'CHiPS-Compact'] as const;
+export const NEMOCHONK_CHIPS_META = {
+  'CHiPS-Ultra': { file: 'NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Ultra.strata', bytes: 50_699_124_736, gib: 47.22 },
+  'CHiPS-Compact': { file: 'NemoChonk-Nano-95B-A7B-CHiPS-Abliterated-Compact.strata', bytes: 38_153_666_560, gib: 35.53 },
 } as const;
+export const isNemochonkChipsModel = (model: string | null | undefined): boolean =>
+  !!model && (NEMOCHONK_CHIPS_MODELS as readonly string[]).includes(model);
+export function nemochonkVersionLabel(model: string): string {
+  const m = String(model);
+  if (/^CHiPS-/i.test(m)) return `Kujirachan CHiPS · ${m.replace(/^CHiPS-/i, '')}`;
+  const gsq = (NEMOCHONK_GSQRCO_META as Record<string, { label: string }>)[m];
+  if (gsq) return gsq.label;
+  if (/^GSQ-RCO-/i.test(m)) return `GSQ-RCO · ${m.replace(/^GSQ-RCO-/i, '')}`;
+  return m;
+}
+
+/** Official ISTA-DASLab GSQ-RCO GGUF builds (unified ncx runtime; single metadata mirror of terminal/strata_control/nemochonk_family.py). */
+export const NEMOCHONK_GSQRCO_MODELS = [
+  'GSQ-RCO-IQ3_S',
+  'GSQ-RCO-IQ3_XXS',
+  'GSQ-RCO-IQ2_S',
+  'GSQ-RCO-IQ2_XS',
+  'GSQ-RCO-IQ2_XXS',
+] as const;
+export const NEMOCHONK_GSQRCO_RELEASED = true;
+export const NEMOCHONK_GSQRCO_META = {
+  'GSQ-RCO-IQ3_S': { file: 'NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf', bytes: 39_965_122_144, gib: 37.22, trunkGib: 2.56, embdRamGib: 1.50, expertsGib: 33.16, bpw: '3.25', label: 'GSQ-RCO · IQ3_S', badge: 'Smartest GGUF', hint: 'Recommended · 99.9% base quality' },
+  'GSQ-RCO-IQ3_XXS': { file: 'NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf', bytes: 37_009_231_456, gib: 34.47, trunkGib: 2.48, embdRamGib: 1.50, expertsGib: 30.49, bpw: '3.00', label: 'GSQ-RCO · IQ3_XXS', badge: 'Recommended', hint: 'Near-lossless · 99.8% base quality' },
+  'GSQ-RCO-IQ2_S': { file: 'NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf', bytes: 34_051_706_464, gib: 31.71, trunkGib: 2.36, embdRamGib: 1.50, expertsGib: 27.86, bpw: '2.75', label: 'GSQ-RCO · IQ2_S', badge: 'Balanced', hint: 'Balanced · 98.7% quality (~95% in 32 GB VRAM)' },
+  'GSQ-RCO-IQ2_XS': { file: 'NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XS.gguf', bytes: 31_086_095_968, gib: 28.95, trunkGib: 2.20, embdRamGib: 1.50, expertsGib: 25.25, bpw: '2.50', label: 'GSQ-RCO · IQ2_XS', badge: 'Recommended', hint: 'Compact · fits 32 GB VRAM' },
+  'GSQ-RCO-IQ2_XXS': { file: 'NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf', bytes: 28_141_301_344, gib: 26.21, trunkGib: 2.18, embdRamGib: 1.50, expertsGib: 22.54, bpw: '2.25', label: 'GSQ-RCO · IQ2_XXS', badge: 'Smallest GGUF', hint: 'Recommended · 26.2 GiB, fits 32 GB VRAM easily' },
+} as const;
+export const NEMOCHONK_ORDER = [
+  ...NEMOCHONK_GSQRCO_MODELS,
+  'Ultra',
+  'Compact',
+  'CHiPS-Ultra',
+  'CHiPS-Compact',
+] as const;
 export const isNemochonkGsqrcoModel = (model: string | null | undefined): boolean =>
   !!model && (NEMOCHONK_GSQRCO_MODELS as readonly string[]).includes(model);
+export const nemochonkVersionBadge = (model: string | null | undefined): string | null =>
+  (model && (NEMOCHONK_GSQRCO_META as Record<string, { badge: string }>)[model]?.badge) || null;
+export const nemochonkVersionHint = (model: string | null | undefined): string | null => {
+  if (!model) return null;
+  const gsq = (NEMOCHONK_GSQRCO_META as Record<string, { hint: string }>)[model];
+  if (gsq) return gsq.hint;
+  if (/^CHiPS-Ultra$/i.test(model)) return 'Kujirachan CHiPS · Abliterated full-quality pack';
+  if (/^CHiPS-Compact$/i.test(model)) return 'Kujirachan CHiPS · Abliterated compact pack';
+  if (/^Ultra$/i.test(model)) return 'Highest quality Strata pack (MXFP4)';
+  if (/^Compact$/i.test(model)) return 'Smaller Strata pack';
+  return null;
+};
+export function nemochonkRank(model: string, offered?: boolean): number {
+  if (offered === false) return 30;
+  const i = (NEMOCHONK_ORDER as readonly string[]).indexOf(model);
+  return i >= 0 ? i : 20;
+}
+export function orderNemochonkSizes<T extends { model: string; offered?: boolean; custom?: boolean }>(sizes: T[]): T[] {
+  const rank = (s: T) => (s.custom ? 40 : nemochonkRank(s.model, s.offered));
+  return sizes.map((s, i) => ({ s, i })).sort((a, b) => rank(a.s) - rank(b.s) || a.i - b.i).map(x => x.s);
+}
 
 export const NEMOCHONK_ROW_KEYS = [
   'tier', 'tier_word', 'placement', 'mode', 'words', 'recommended', 'unified', 'context', 'warnings', 'feasible', 'need_more_gb', 'vision', 'dmtp5', 'kv', 'elastic', 'resident_pct',

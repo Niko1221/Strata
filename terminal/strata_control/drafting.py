@@ -2630,12 +2630,17 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
                 conf_val = qwen4_conf_for(backend, archs, vram_mib, held)
                 win_val = qwen4_window_for(backend, archs, vram_mib, held)
                 flags[flags.index("--draft-conf") + 1] = kept_conf if kept_conf is not None else f"{conf_val:g}"
-                flags[flags.index("--spec") + 1] = str(win_val)
-                if _flag_value(mine, "--spec") is None:
+                kept_spec = _flag_value(mine, "--spec")
+                if kept_spec is None:
+                    flags[flags.index("--spec") + 1] = str(win_val)
                     base = _without_flag(base, "--spec")
-                else:
+                elif _flag_value(base, "--spec") == kept_spec:
                     i = flags.index("--spec")
                     del flags[i:i + 2]
+                else:
+                    # #11127: apply the user's --spec pin even when base has no --spec (or a stale one).
+                    base = _without_flag(base, "--spec")
+                    flags[flags.index("--spec") + 1] = kept_spec
                 cfg["args"] = base + flags
                 return decision
             cfg["args"] = clean_args
@@ -2700,12 +2705,17 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         tuned_here = Path(pack) == tuned_path(data_dir, tuned_variant(backend, name)) and not fallback_tuned
         card_conf = big_blackwell_conf_for(backend, name, archs, vram_mib, held) if tuned_here else None      # large-VRAM Blackwell, IQ3_S, tuned pack: the measured 0.55; Strix keeps 0.35 and only widens the window
         flags[flags.index("--draft-conf") + 1] = kept_conf if kept_conf is not None else f"{tuned_conf if tuned_conf is not None else card_conf if card_conf is not None else conf_for(backend, held):g}"
-        flags[flags.index("--spec") + 1] = str(window_for(backend, archs, vram_mib, held))
-        if _flag_value(mine, "--spec") is None:
+        kept_spec = _flag_value(mine, "--spec")
+        if kept_spec is None:
+            flags[flags.index("--spec") + 1] = str(window_for(backend, archs, vram_mib, held))
             base = _without_flag(base, "--spec")              # the DFlash2 window; the person's own --spec stays
-        else:
+        elif _flag_value(base, "--spec") == kept_spec:
             i = flags.index("--spec")
             del flags[i:i + 2]
+        else:
+            # #11127: apply the user's --spec pin even when base has no --spec (or a stale one).
+            base = _without_flag(base, "--spec")
+            flags[flags.index("--spec") + 1] = kept_spec
         cfg["args"] = base + flags
     return decision
 
@@ -2785,7 +2795,7 @@ def take_note() -> str:
 
 def engine_info(args: list[Any], log_text: str = "", note: str = "") -> dict[str, str]:
     """The facts of one engine start for /metrics and the apps: ``drafting`` (mtp | dflash2 | dspark | off) and ``drafting_note`` (plain words, or ""): the one drafter this
-    start loads (``--draft dflash2`` without ``--mtp``, ``--draft dspark``, ``--mtp`` without ``--draft``), and why it is not the one asked for. The engine's own log wins over the choice."""
+    start loads (``--draft dflash2`` without ``--mtp``, Glimmer's ``--draft FILE.gguf``, ``--draft dspark``, ``--mtp`` without ``--draft``), and why it is not the one asked for. The engine's own log wins over the choice."""
     items = [str(a) for a in args]
     if ("--draft", "dfly") in zip(items, items[1:]):
         disabled = ("--draft-max", "0") in zip(items, items[1:])
@@ -2794,7 +2804,8 @@ def engine_info(args: list[Any], log_text: str = "", note: str = "") -> dict[str
     asked_dspark = any(items[i] == "--draft" and i + 1 < len(items) and items[i + 1] == "dspark" for i in range(len(items)))
     fell_back = fallback_note(log_text) if asked_dflash2 else ""
     drafter = "mtp" if "--mtp" in items else "off"
-    if asked_dflash2 and not fell_back:
+    glimmer_file = any(flag == "--draft" and value.lower().endswith(".gguf") for flag, value in zip(items, items[1:]))   # Glimmer names its DFlash-2 file here; a file it cannot load ends the start
+    if glimmer_file or (asked_dflash2 and not fell_back):
         drafter = "dflash2"
     elif asked_dspark and "Skipping DSpark drafter" not in str(log_text or ""):
         drafter = "dspark"

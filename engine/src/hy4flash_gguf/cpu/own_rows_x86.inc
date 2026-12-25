@@ -20,11 +20,25 @@ namespace strata::hy4_flash::cpu::own_rows {
 using own::ActBlock;
 namespace {
 
+namespace iqtab {
+#define GGML_COMMON_IMPL_CPP
+#include "strata/quant/strata-quant-common.h"
+}  // namespace iqtab
+
 static_assert(sizeof(ActBlock) == 40, "the gathers below assume a 10-float stride");
 
 inline int imin(int a, int b) { return a < b ? a : b; }   // (not std::min: no weak symbol from a TU with wider ISA flags)
 inline const ActBlock* ab(const void* p) { return static_cast<const ActBlock*>(p); }
 inline std::uint16_t rd16(const std::uint8_t* p) { return static_cast<std::uint16_t>(p[0] | (p[1] << 8)); }
+inline std::uint32_t rd32(const std::uint8_t* p) {
+    return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+           (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+}
+inline int q3k_scale_x86(const std::uint8_t* sc, int is) {
+    const int lo = is < 8 ? (sc[is] & 15) : (sc[is - 8] >> 4);
+    const int hi = (sc[8 + (is & 3)] >> (2 * (is >> 2))) & 3;
+    return (lo | (hi << 4)) - 32;
+}
 inline float h2f(std::uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h))); }
 inline __m256i load256(const void* p) { return _mm256_loadu_si256(static_cast<const __m256i*>(p)); }
 
@@ -296,6 +310,169 @@ void q8_0_rows(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void
                 out[t0 + t][r] = butterfly_x4(_mm256_loadu_ps(lane), _mm256_loadu_ps(lane + 8), _mm256_loadu_ps(lane + 16),
                                               _mm256_loadu_ps(lane + 24));
             }
+        }
+    }
+}
+
+// ---- Q3_K ------------------------------------------------------------------------------------------------------------
+// Lane = 8 * (superblock mod 4) + ib (ib = 0..7). Exact int32 half dots scaled by s0/s1, single fma per sub-block.
+void q3k_rows(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0, int r1,
+              float* const* out) {
+    const int nsb = static_cast<int>(k / 256);
+    const __m256i idx_da = _mm256_setr_epi32(0, 10, 20, 30, 40, 50, 60, 70);
+    const __m256i m3 = _mm256_set1_epi8(3), m1 = _mm256_set1_epi8(1), c4 = _mm256_set1_epi8(4);
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = imin(kMaxTokens, nt - t0);
+        for (int r = r0; r < r1; ++r) {
+            __m256 acc[kMaxTokens][4];
+            for (int t = 0; t < nn; ++t)
+                for (int i = 0; i < 4; ++i) acc[t][i] = _mm256_setzero_ps();
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            for (int sb = 0; sb < nsb; ++sb) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 110;
+                const float d = h2f(rd16(blk + 108));
+                const __m256 dv = _mm256_set1_ps(d);
+                const __m256i hm = load256(blk);
+                const __m256i qs0 = load256(blk + 32), qs1 = load256(blk + 64);
+                __m256i qv[8], aw[8];
+                int sc0[8], sc1[8];
+                for (int ib = 0; ib < 8; ++ib) {
+                    const int n = ib >> 2, qj = ib & 3;
+                    const __m256i qs = n == 0 ? qs0 : qs1;
+                    const __m256i ql = _mm256_and_si256(_mm256_srli_epi16(qs, 2 * qj), m3);
+                    const __m256i hb = _mm256_and_si256(_mm256_srli_epi16(hm, 4 * n + qj), m1);
+                    const __m256i neg = _mm256_sub_epi8(m1, hb);
+                    qv[ib] = _mm256_sub_epi8(ql, _mm256_slli_epi16(neg, 2));
+                    aw[ib] = _mm256_abs_epi8(qv[ib]);
+                    sc0[ib] = q3k_scale_x86(blk + 96, 8 * n + 2 * qj);
+                    sc1[ib] = q3k_scale_x86(blk + 96, 8 * n + 2 * qj + 1);
+                }
+                const __m256i s0v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc0));
+                const __m256i s1v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc1));
+                const int k_sbl = sb & 3;
+                for (int t = 0; t < nn; ++t) {
+                    const ActBlock* a = ab(act[t0 + t]) + 8 * sb;
+                    __m256i v[8];
+                    for (int ib = 0; ib < 8; ++ib)
+                        v[ib] = dot_u8s8(aw[ib], _mm256_sign_epi8(load256(a[ib].q), qv[ib]));
+                    const __m256i hh0 = half_sums4(v[0], v[1], v[2], v[3]);
+                    const __m256i hh1 = half_sums4(v[4], v[5], v[6], v[7]);
+                    const __m256i p0 = _mm256_permute2x128_si256(hh0, hh1, 0x20);
+                    const __m256i p1 = _mm256_permute2x128_si256(hh0, hh1, 0x31);
+                    const __m256i isum = _mm256_add_epi32(_mm256_mullo_epi32(s0v, p0), _mm256_mullo_epi32(s1v, p1));
+                    const __m256 da = _mm256_i32gather_ps(reinterpret_cast<const float*>(a), idx_da, 4);
+                    acc[t][k_sbl] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(isum), _mm256_mul_ps(dv, da), acc[t][k_sbl]);
+                }
+            }
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly_x4(acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
+        }
+    }
+    (void) c4;
+}
+
+// ---- IQ2_XXS ---------------------------------------------------------------------------------------------------------
+// Lane = 8 * (superblock mod 4) + ib. Uses ksigns64 + iq2xxs_grid, exact int32 dot * sc, single fma per sub-block.
+void iq2_xxs_rows(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0, int r1,
+                  float* const* out) {
+    const int nsb = static_cast<int>(k / 256);
+    const __m256i idx_da = _mm256_setr_epi32(0, 10, 20, 30, 40, 50, 60, 70);
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = imin(kMaxTokens, nt - t0);
+        for (int r = r0; r < r1; ++r) {
+            __m256 acc[kMaxTokens][4];
+            for (int t = 0; t < nn; ++t)
+                for (int i = 0; i < 4; ++i) acc[t][i] = _mm256_setzero_ps();
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            for (int sb = 0; sb < nsb; ++sb) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 66;
+                volatile float deff_s = h2f(rd16(blk)) * 0.125f;
+                const __m256 deff = _mm256_set1_ps(deff_s);
+                __m256i mag[8], sgn_b[8];
+                int sc_a[8];
+                for (int ib = 0; ib < 8; ++ib) {
+                    const std::uint8_t* qp = blk + 2 + 8 * ib;
+                    const std::uint32_t aux = rd32(qp + 4);
+                    sc_a[ib] = 2 * static_cast<int>(aux >> 28) + 1;
+                    alignas(32) std::uint64_t g4[4], m4[4];
+                    for (int l = 0; l < 4; ++l) {
+                        g4[l] = iqtab::iq2xxs_grid[qp[l]];
+                        // byte mask 0x01 for positive, 0xff (-1) for negative -> _mm256_sign_epi8 applies exact sign
+                        m4[l] = iqtab::ksigns64[(aux >> (7 * l)) & 127u] | 0x0101010101010101ull;
+                    }
+                    mag[ib] = _mm256_load_si256(reinterpret_cast<const __m256i*>(g4));
+                    sgn_b[ib] = _mm256_load_si256(reinterpret_cast<const __m256i*>(m4));
+                }
+                const __m256i scv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc_a));
+                const int k_sbl = sb & 3;
+                for (int t = 0; t < nn; ++t) {
+                    const ActBlock* a = ab(act[t0 + t]) + 8 * sb;
+                    __m256i v[8];
+                    for (int ib = 0; ib < 8; ++ib)
+                        v[ib] = dot_u8s8(mag[ib], _mm256_sign_epi8(load256(a[ib].q), sgn_b[ib]));
+                    const __m256i hh0 = half_sums4(v[0], v[1], v[2], v[3]);
+                    const __m256i hh1 = half_sums4(v[4], v[5], v[6], v[7]);
+                    const __m256i p0 = _mm256_permute2x128_si256(hh0, hh1, 0x20);
+                    const __m256i p1 = _mm256_permute2x128_si256(hh0, hh1, 0x31);
+                    const __m256i isum = _mm256_mullo_epi32(_mm256_add_epi32(p0, p1), scv);
+                    const __m256 da = _mm256_i32gather_ps(reinterpret_cast<const float*>(a), idx_da, 4);
+                    acc[t][k_sbl] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(isum), _mm256_mul_ps(deff, da), acc[t][k_sbl]);
+                }
+            }
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly_x4(acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
+        }
+    }
+}
+
+// ---- IQ3_XXS ---------------------------------------------------------------------------------------------------------
+// Lane = 8 * (superblock mod 4) + ib. Uses ksigns64 + iq3xxs_grid, exact int32 dot * sc, single fma per sub-block.
+void iq3_xxs_rows(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0, int r1,
+                  float* const* out) {
+    const int nsb = static_cast<int>(k / 256);
+    const __m256i idx_da = _mm256_setr_epi32(0, 10, 20, 30, 40, 50, 60, 70);
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = imin(kMaxTokens, nt - t0);
+        for (int r = r0; r < r1; ++r) {
+            __m256 acc[kMaxTokens][4];
+            for (int t = 0; t < nn; ++t)
+                for (int i = 0; i < 4; ++i) acc[t][i] = _mm256_setzero_ps();
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            for (int sb = 0; sb < nsb; ++sb) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 98;
+                volatile float deff_s = h2f(rd16(blk)) * 0.25f;
+                const __m256 deff = _mm256_set1_ps(deff_s);
+                const std::uint8_t* qs = blk + 2;
+                __m256i mag[8], sgn_b[8];
+                int sc_a[8];
+                for (int ib = 0; ib < 8; ++ib) {
+                    const std::uint32_t aux = rd32(qs + 64 + 4 * ib);
+                    sc_a[ib] = 2 * static_cast<int>(aux >> 28) + 1;
+                    alignas(32) std::uint32_t g8[8];
+                    alignas(32) std::uint64_t m4[4];
+                    for (int l = 0; l < 4; ++l) {
+                        g8[2 * l] = iqtab::iq3xxs_grid[qs[8 * ib + 2 * l]];
+                        g8[2 * l + 1] = iqtab::iq3xxs_grid[qs[8 * ib + 2 * l + 1]];
+                        m4[l] = iqtab::ksigns64[(aux >> (7 * l)) & 127u] | 0x0101010101010101ull;
+                    }
+                    mag[ib] = _mm256_load_si256(reinterpret_cast<const __m256i*>(g8));
+                    sgn_b[ib] = _mm256_load_si256(reinterpret_cast<const __m256i*>(m4));
+                }
+                const __m256i scv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc_a));
+                const int k_sbl = sb & 3;
+                for (int t = 0; t < nn; ++t) {
+                    const ActBlock* a = ab(act[t0 + t]) + 8 * sb;
+                    __m256i v[8];
+                    for (int ib = 0; ib < 8; ++ib)
+                        v[ib] = dot_u8s8(mag[ib], _mm256_sign_epi8(load256(a[ib].q), sgn_b[ib]));
+                    const __m256i hh0 = half_sums4(v[0], v[1], v[2], v[3]);
+                    const __m256i hh1 = half_sums4(v[4], v[5], v[6], v[7]);
+                    const __m256i p0 = _mm256_permute2x128_si256(hh0, hh1, 0x20);
+                    const __m256i p1 = _mm256_permute2x128_si256(hh0, hh1, 0x31);
+                    const __m256i isum = _mm256_mullo_epi32(_mm256_add_epi32(p0, p1), scv);
+                    const __m256 da = _mm256_i32gather_ps(reinterpret_cast<const float*>(a), idx_da, 4);
+                    acc[t][k_sbl] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(isum), _mm256_mul_ps(deff, da), acc[t][k_sbl]);
+                }
+            }
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly_x4(acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
         }
     }
 }

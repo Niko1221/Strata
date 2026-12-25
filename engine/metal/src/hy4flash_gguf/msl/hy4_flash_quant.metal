@@ -20,6 +20,7 @@
 #define T_Q4_K 12
 #define T_Q6_K 14
 #define T_IQ2_XXS 16
+#define T_IQ3_XXS 18
 #define T_BF16 30
 
 // A half at an even byte address of a weight block (every block of these formats starts on an even address).
@@ -42,8 +43,10 @@ template <> struct fmt<T_Q6_K> { enum { QK = 256, BB = 210, UNIT = 32, TAB = 1 }
 template <> struct fmt<T_Q3_K> { enum { QK = 256, BB = 110, UNIT = 32, TAB = 1 }; };
 // IQ2_XXS: 16 values a unit (two runs of 8); the grid is 256 rows x 8 byte values = 512 words
 template <> struct fmt<T_IQ2_XXS> { enum { QK = 256, BB = 66, UNIT = 16, TAB = 512 }; };
+// IQ3_XXS: 16 values a unit (two runs of 8); the grid is 256 rows x 4 byte values = 256 words
+template <> struct fmt<T_IQ3_XXS> { enum { QK = 256, BB = 98, UNIT = 16, TAB = 256 }; };
 
-// (HY4_IQ2XXS_GRID: hy4_flash_iq2xxs_grid.metal, listed before this file in hy4_flash_kernel_files())
+// (HY4_IQ2XXS_GRID / HY4_IQ3XXS_GRID: listed before this file in hy4_flash_kernel_files())
 
 // Fills the format's threadgroup table; every thread of the group calls it (tid = the thread's index, n = the group's thread
 // count); the caller's barrier afterwards makes it visible.
@@ -54,6 +57,10 @@ inline void load_tab(threadgroup uint* tab, ushort tid, int n) {
 template <>
 inline void load_tab<T_IQ2_XXS>(threadgroup uint* tab, ushort tid, int n) {
     for (int i = int(tid); i < 512; i += n) tab[i] = HY4_IQ2XXS_GRID[i];
+}
+template <>
+inline void load_tab<T_IQ3_XXS>(threadgroup uint* tab, ushort tid, int n) {
+    for (int i = int(tid); i < 256; i += n) tab[i] = HY4_IQ3XXS_GRID[i];
 }
 
 template <int F>
@@ -93,4 +100,29 @@ inline float deq<T_IQ2_XXS>(device const uchar* b, int u, thread float* q, threa
         }
     }
     return rdh(b) * (0.5f + float(w1 >> 28)) * 0.25f;
+}
+
+// IQ3_XXS: 98 B per 256 weights: d(f16) + qs[64] + scales_and_signs[8 x u32].
+// Unit u (0..15) = group g = u >> 1, runs l = 2*(u & 1) + {0, 1}; each run uses two 8-bit grid indices (4 magnitudes
+// each) and an 8-bit even-parity sign byte unpacked from aux32.  BB = 98 is 2-byte aligned, so aux32 is read as ushort2.
+template <>
+inline float deq<T_IQ3_XXS>(device const uchar* b, int u, thread float* q, threadgroup const uint* tab) {
+    const int g = u >> 1;
+    device const ushort* sp = (device const ushort*)(b + 66 + 4 * g);
+    const uint aux32 = uint(sp[0]) | (uint(sp[1]) << 16);
+    device const uchar* qs = b + 2 + 8 * g;
+    for (int r = 0; r < 2; ++r) {
+        const int l = 2 * (u & 1) + r;
+        const uint v = (aux32 >> (7 * l)) & 127u;
+        const uint s = v | ((popcount(v) & 1u) << 7);
+        const uint g0 = tab[qs[2 * l]];
+        const uint g1 = tab[qs[2 * l + 1]];
+        for (int j = 0; j < 4; ++j) {
+            const float m0 = float((g0 >> (8 * j)) & 255u);
+            const float m1 = float((g1 >> (8 * j)) & 255u);
+            q[8 * r + j] = ((s >> j) & 1u) ? -m0 : m0;
+            q[8 * r + 4 + j] = ((s >> (4 + j)) & 1u) ? -m1 : m1;
+        }
+    }
+    return rdh(b) * (0.5f + float(aux32 >> 28)) * 0.5f;
 }
