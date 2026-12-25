@@ -101,11 +101,12 @@ class KujirachanGlimmerTests(unittest.TestCase):
 class KujirachanNemochonkTests(unittest.TestCase):
     def test_chips_strata_sources_remote_mapping_and_gsqrco_gate(self):
         data = json.loads(nemochonk_family.SOURCES_FILE.read_text(encoding="utf-8"))
-        # Gate check: ISTA-DASLab NemoChonk GSQ-RCO remains hidden!
-        self.assertIs(data["gsqrco_released"], False)
-        self.assertEqual(data["gsqrco_sources"], [])
-        self.assertFalse(nemochonk_family.gsqrco_released())
-        self.assertFalse(nemochonk_family.gsqrco_shown(env={}))
+        # Official ISTA-DASLab NemoChonk GSQ-RCO GGUFs are now public and released (0.2.42)
+        self.assertIs(data["gsqrco_released"], True)
+        self.assertEqual(len(data["gsqrco_sources"]), 1)
+        self.assertIn("ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF", data["gsqrco_sources"][0]["base"])
+        self.assertTrue(nemochonk_family.gsqrco_released())
+        self.assertTrue(nemochonk_family.gsqrco_shown(env={}))
 
         # Kujirachan CHiPS-Abliterated .strata packs ARE public and routed to Kujirachan's HF repo
         self.assertTrue(nemochonk_family.chips_released())

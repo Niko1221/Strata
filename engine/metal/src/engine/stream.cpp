@@ -838,6 +838,16 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
                 trimmed += (old_b - keep_b);
             }
         }
+        // Advise macOS that any non-tail retired slots inside earlier chunks can be reclaimed without wiring (#11259).
+        for (int s = 0; s < base; ++s) {
+            if (!retired_[(size_t) s]) continue;
+            const int ci = at[(size_t) s].first;
+            const uint64_t off_b = at[(size_t) s].second * PAGE;
+            const uint64_t len_b = cls_[(size_t) cls_of(s)].pages * PAGE;
+            if (off_b + len_b <= chunks_[(size_t) ci].bytes) {
+                (void) madvise(chunks_[(size_t) ci].as<uint8_t>() + off_b, (size_t) len_b, MADV_FREE_REUSABLE);
+            }
+        }
     }
     fill_.assign(fill.begin(), fill.begin() + (long) done);
     if (stopped)
@@ -1269,42 +1279,56 @@ bool ExpertStream::release() {
     return true;
 }
 
-bool ExpertStream::refill() {
+bool ExpertStream::refill(const std::function<bool(uint64_t)>& grow) {
     if (!released_) return false;
     const double t0 = now_ms();
     const uint64_t b0 = bytes_read_.load();
     for (const auto& c : chunks_) madvise(c.ptr, c.bytes, MADV_FREE_REUSE);
+    uint64_t step = 1536ull << 20;
+    if (const char* e = std::getenv("STRATA_METAL_ARENA_STEP_GB")) step = std::max<uint64_t>(64ull << 20, (uint64_t) (std::atof(e) * 1e9));
     std::vector<int> slot_of(fill_.size(), -1);
-    {
-        std::lock_guard<std::mutex> g(mu_);
-        // file order within the ranked set (sequential reads), each pair into a free slot of its size class
-        std::vector<size_t> order(fill_.size());
-        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    size_t done = 0;
+    bool stopped = false;
+    while (done < fill_.size()) {
+        size_t j = done;
+        uint64_t sb = 0;
+        while (j < fill_.size() && (sb < step || j == done)) sb += cls_[(size_t) lay_[(size_t) fill_[j++].first].cls].pages * PAGE;
+        // Stop stepped refill before driving macOS / WindowServer back into IOGPU OOM (#11259).
+        if (grow && !grow(sb)) { stopped = true; break; }
+        std::vector<size_t> order(j - done);
+        for (size_t k = 0; k < order.size(); ++k) order[k] = done + k;
         std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
             const auto& x = fill_[a]; const auto& y = fill_[b];
             return lay_[(size_t) x.first].g + (uint64_t) x.second * lay_[(size_t) x.first].gs <
                    lay_[(size_t) y.first].g + (uint64_t) y.second * lay_[(size_t) y.first].gs;
         });
-        for (size_t i : order) {
-            const int s = victim(lay_[(size_t) fill_[i].first].cls);
-            if (s < 0) continue;
-            submit(s, fill_[i].first, fill_[i].second, true);
-            slot_of[i] = s;
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            for (size_t i : order) {
+                const int s = victim(lay_[(size_t) fill_[i].first].cls);
+                if (s < 0) continue;
+                submit(s, fill_[i].first, fill_[i].second, true);
+                slot_of[i] = s;
+            }
         }
+        cv_.notify_all();
+        {
+            std::unique_lock<std::mutex> g(mu_);
+            done_cv_.wait(g, [&] { return outstanding_ == 0; });
+        }
+        done = j;
     }
-    cv_.notify_all();
     {
         std::unique_lock<std::mutex> g(mu_);
-        done_cv_.wait(g, [&] { return outstanding_ == 0; });
-        for (size_t i = fill_.size(); i-- > 0;)   // the LRU order = the rank order (best at the front)
+        for (size_t i = done; i-- > 0;)   // the LRU order = the rank order (best at the front)
             if (slot_of[i] >= 0) lru_front(slot_of[i]);
     }
     // not wired again: the wiring keeps an idle arena out of the compressor, and with the idle release an idle arena
     // is given back instead (mlock of 20 GB costs ~1.6 s here, half of the refill)
     released_ = false;
     const double s = (now_ms() - t0) / 1e3;
-    std::fprintf(stderr, "strata metal stream: resume: the arena refilled (%.1f GB from the SSD) in %.2f s\n",
-                 (bytes_read_.load() - b0) / 1e9, s);
+    std::fprintf(stderr, "strata metal stream: resume: the arena refilled (%.1f GB from the SSD%s) in %.2f s\n",
+                 (bytes_read_.load() - b0) / 1e9, stopped ? ", stopped early at macOS memory reserve" : "", s);
     return true;
 }
 

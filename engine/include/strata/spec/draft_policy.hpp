@@ -241,6 +241,9 @@ public:
     /// STRATA_SPEC_COST: a round time far above what is known for that width (the first use of a width captures its graph; a stalled
     /// round) counts as a tenth of a sample, so one capture cannot price a width out of use.  Off: the cost EMA as it always was.
     void set_robust(bool on) { robust_ = on; }
+    /// On (the default): a lookup size whose price keeps it out is tried again after a few rounds, then at doubling intervals while the
+    /// rounds confirm the price, and a retry that is cheaper replaces it.  Off: again after 300 rounds, averaged in at a tenth.
+    void set_lookup_retry(bool on) { lookup_retry_ = on; }
 
     /// Fixed costs for `bucket` (round ms of the windows of 1..n rows): they replace whatever was measured, and from now on no round time
     /// changes any cost, no size is probed for its cost and no size goes stale (see the file comment).  Call once per bucket that has a table;
@@ -388,6 +391,12 @@ private:
     static constexpr int kPBuckets = 8;
     std::array<double, kPBuckets> pa_ok_{}, pa_n_{};       // MTP drafts reached / accepted by probability bucket (decayed)
     detail::HeapBox<std::array<std::array<double, kMaxT + 1>, kCtxBuckets>> last_{};   // the round at which each size was last measured
+    bool lookup_retry_ = true;
+    bool unsettled(int t) const;                           // the early retry applies to this size's price
+    double retry_rounds(int t) const;                      // rounds without a measurement after which a lookup tries the size again
+    bool lookup_stale(int t) const;
+    bool reprice(int t, double ms);                        // a retried lookup size's round: its next interval; true = the price is now `ms`
+    detail::HeapBox<std::array<std::array<double, kMaxT + 1>, kCtxBuckets>> retry_{};      // by size: that interval (0: the first)
     // Untimed lookups and gated proposals (observe_committed / defer_cost / apply_costs).
     detail::HeapBox<std::array<std::array<double, kMaxT + 1>, kCtxBuckets>> tried_{};      // lookup windows of that size run with no time yet
     detail::HeapBox<std::array<std::array<double, kMaxT + 1>, kCtxBuckets>> delayed_n_{};  // of cost_n_: times applied by apply_costs (not new probes)

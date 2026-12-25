@@ -6,10 +6,17 @@
 // Isolated in a pure-ESIMD translation unit (matching esimd_moe.dp.cpp) for clean Xe2 AOT SPIR-V splitting and fast builds.
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
+#if __has_include(<sycl/ext/intel/experimental/grf_size_properties.hpp>)
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#define B70_W2_GRF_PROP 1
+#else
+#define B70_W2_GRF_PROP 0
+#endif
 #include "strata/sycl_queue.hpp"
 
 #include <cstdint>
 #include <cstdlib>
+#include <utility>
 
 namespace strata::kernels {
 namespace {
@@ -980,7 +987,516 @@ void launch_moe_q2k(unsigned groups, sycl::queue* s, const unsigned long long* g
 
 #undef B70_REDUCE_AND_STORE_8
 
+// =========================================================================
+// 4. Cleanroom Wave-2 GRF128 (0 B spills) Verify GEMM (Q4_K, Q5_K, IQ4_XS),
+//    1-Pass ESIMD Q8_1 Quantizers & 1-Pass ESIMD Weighted RMSNorm
+// =========================================================================
+namespace w2 {
+
+#define B70W2_FN inline __attribute__((always_inline)) SYCL_ESIMD_FUNCTION
+#define B70W2_LAMBDA SYCL_ESIMD_FUNCTION
+namespace sx = sycl::ext::oneapi::experimental;
+
+constexpr int kBiasBits = 0x4B400000;
+constexpr float kBiasVal = 12582912.0f;
+constexpr float kHalfMax = 65504.0f;
+
+inline bool enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_W2_B70");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
+
+template <class F, int... I>
+B70W2_FN void urange_(F&& f, std::integer_sequence<int, I...>) {
+    (f(std::integral_constant<int, I>{}), ...);
+}
+template <int N, class F>
+B70W2_FN void urange(F&& f) {
+    urange_(f, std::make_integer_sequence<int, N>{});
+}
+
+template <class T, int N, int Al = 4>
+B70W2_FN es::simd<T, N> ld_cached(const uint8_t* p) {
+    constexpr sx::properties h{
+        es::cache_hint_L1<es::cache_hint::cached>,
+        es::cache_hint_L2<es::cache_hint::cached>,
+        es::alignment<Al>};
+    return es::block_load<T, N>(reinterpret_cast<const T*>(p), h);
+}
+
+template <class T, int N, int Al = 4>
+B70W2_FN es::simd<T, N> ld_past(const uint8_t* p) {
+    constexpr sx::properties h{
+        es::cache_hint_L1<es::cache_hint::uncached>,
+        es::cache_hint_L2<es::cache_hint::cached>,
+        es::alignment<Al>};
+    return es::block_load<T, N>(reinterpret_cast<const T*>(p), h);
+}
+
+template <class T, int N, int Al = 4>
+B70W2_FN void st_vec(uint8_t* p, es::simd<T, N> v) {
+    constexpr sx::properties h{es::alignment<Al>};
+    es::block_store<T, N>(reinterpret_cast<T*>(p), v, h);
+}
+
+template <int N>
+B70W2_FN es::simd<float, N> mul_add(es::simd<float, N> a, es::simd<float, N> b, es::simd<float, N> c) {
+    return es::simd<float, N>(__builtin_elementwise_fma(a.data(), b.data(), c.data()));
+}
+
+template <int N>
+B70W2_FN es::simd<float, N> fp16_to_f32(es::simd<uint16_t, N> d16) {
+    es::simd<uint32_t, N> h = d16;
+    es::simd<uint32_t, N> m = h & 0x7FFFu;
+    es::simd<uint32_t, N> sub = m | 0x3F000000u;
+    es::simd<float, N> fs = es::simd<float, N>(sub.template bit_cast_view<float>()) - 0.5f;
+    es::simd<uint32_t, N> bits = (m << 13) + 0x38000000u;
+    bits.merge(es::simd<uint32_t, N>(fs.template bit_cast_view<uint32_t>()), m < 0x400u);
+    bits = bits | ((h & 0x8000u) << 16);
+    return es::simd<float, N>(bits.template bit_cast_view<float>());
+}
+
+B70W2_FN float half_bits_to_f32(uint16_t h) {
+    es::simd<uint16_t, 1> v(h);
+    es::simd<float, 1> f = v.template bit_cast_view<sycl::half>().read();
+    return f[0];
+}
+
+template <class T>
+B70W2_FN T sum32_tree(es::simd<T, 32> v) {
+    es::simd<T, 16> s16 = es::simd<T, 16>(v.template select<16, 1>(0)) + es::simd<T, 16>(v.template select<16, 1>(16));
+    es::simd<T, 8>  s8  = es::simd<T, 8>(s16.template select<8, 1>(0)) + es::simd<T, 8>(s16.template select<8, 1>(8));
+    es::simd<T, 4>  s4  = es::simd<T, 4>(s8.template select<4, 1>(0))  + es::simd<T, 4>(s8.template select<4, 1>(4));
+    return (static_cast<T>(s4[0]) + static_cast<T>(s4[1])) + (static_cast<T>(s4[2]) + static_cast<T>(s4[3]));
+}
+
+B70W2_FN uint16_t f32_to_half_clamped(float x) {
+    if (x > kHalfMax) x = kHalfMax;
+    else if (x < -kHalfMax) x = -kHalfMax;
+    es::simd<sycl::half, 1> h(x);
+    return static_cast<uint16_t>(h.template bit_cast_view<uint16_t>().read()[0]);
+}
+
+template <int R, bool WUnsigned>
+B70W2_FN es::simd<int, 16 * R> dpas_i8_bias(es::simd<uint32_t, 128> w, es::simd<int8_t, 32 * R> a) {
+    using T = es::xmx::dpas_argument_type;
+    if constexpr (WUnsigned) {
+        return es::xmx::dpas<8, R, int, int, uint32_t, int8_t, T::u8, T::s8>(es::simd<int, 16 * R>(kBiasBits), w, a);
+    } else {
+        return es::xmx::dpas<8, R, int, int, uint32_t, int8_t, T::s8, T::s8>(es::simd<int, 16 * R>(kBiasBits), w, a);
+    }
+}
+
+B70W2_FN void k4_sc_min_v16(int ib, es::simd<uint32_t, 16> w0, es::simd<uint32_t, 16> w1, es::simd<uint32_t, 16> w2,
+                            es::simd<float, 16>& sc_f, es::simd<float, 16>& mn_f) {
+    es::simd<uint32_t, 16> sc, mn;
+    if (ib < 4) {
+        const uint32_t sh = static_cast<uint32_t>(8 * ib);
+        sc = (w0 >> sh) & 0x3Fu;
+        mn = (w1 >> sh) & 0x3Fu;
+    } else {
+        const uint32_t sh = static_cast<uint32_t>(8 * (ib & 3));
+        es::simd<uint32_t, 16> b0 = (w0 >> sh) & 0xFFu;
+        es::simd<uint32_t, 16> b1 = (w1 >> sh) & 0xFFu;
+        es::simd<uint32_t, 16> b2 = (w2 >> sh) & 0xFFu;
+        sc = (b2 & 0x0Fu) | ((b0 >> 6) << 4);
+        mn = (b2 >> 4) | ((b1 >> 6) << 4);
+    }
+    sc_f = es::simd<int, 16>(sc);
+    mn_f = es::simd<int, 16>(mn);
+}
+
+B70W2_FN void store_rows16(float* y, es::simd<float, 16> v, int r0, int N) {
+    if (r0 + 16 <= N) {
+        st_vec<float, 16, 4>(reinterpret_cast<uint8_t*>(y + r0), v);
+    } else {
+        urange<16>([&](auto i) B70W2_LAMBDA {
+            if (r0 + i.value < N) y[r0 + i.value] = v[i.value];
+        });
+    }
+}
+
+// ---- Wave-2 Verify GEMM: Q4_K (TY=12), Q5_K (TY=13), IQ4_XS (TY=23) ----
+template <int TY, int R, int S> class KW2VerifyDense;
+
+template <int TY, int R, int S>
+void launch_w2_verify_dense(sycl::queue& q, const uint8_t* w, const Q81BlockRaw* acts,
+                            float* y, int N, int K, int ncols) {
+    static_assert(TY == 12 || TY == 13 || TY == 23);
+    static_assert(R == 4 || R == 8);
+    static_assert(S == 1 || S == 4);
+    constexpr uint32_t kBlkB = (TY == 12) ? 144u : ((TY == 13) ? 176u : 136u);
+    const int nb256 = K >> 8;
+    const int nb32 = K >> 5;
+    const size_t ld = static_cast<size_t>(nb256) * kBlkB;
+    const size_t n_tiles = static_cast<size_t>((N + 15) >> 4);
+    const size_t t_tiles = static_cast<size_t>((ncols + R - 1) / R);
+#if B70_W2_GRF_PROP
+    auto props = sx::properties{sycl::ext::intel::experimental::grf_size<128>};
+#endif
+    q.parallel_for<KW2VerifyDense<TY, R, S>>(
+        sycl::nd_range<2>({t_tiles, n_tiles * static_cast<size_t>(S)}, {1, static_cast<size_t>(S)}),
+#if B70_W2_GRF_PROP
+        props,
+#endif
+        [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+            if constexpr (S > 1) es::slm_init<S * R * 16 * 4>();
+            const int t0 = static_cast<int>(it.get_group(0)) * R;
+            const int T_tile = (t0 + R <= ncols) ? R : (ncols - t0);
+            const int r0 = static_cast<int>(it.get_group(1)) * 16;
+            const int part = static_cast<int>(it.get_local_id(1));
+            const int sb0 = (nb256 * part) / S;
+            const int sb1 = (nb256 * (part + 1)) / S;
+
+            es::simd<float, 16 * R> acc(0.0f);
+
+            for (int sb = sb0; sb < sb1; ++sb) {
+                const size_t sb_off = static_cast<size_t>(sb) * kBlkB;
+                if constexpr (TY == 12 || TY == 13) {
+                    es::simd<uint16_t, 16> dh, mh;
+                    es::simd<uint32_t, 16> w0, w1, w2;
+                    urange<16>([&](auto i) B70W2_LAMBDA {
+                        const int rr = (r0 + i.value < N) ? (r0 + i.value) : (N - 1);
+                        es::simd<uint32_t, 4> hdr = ld_past<uint32_t, 4, 4>(w + static_cast<size_t>(rr) * ld + sb_off);
+                        const uint32_t dm = hdr[0];
+                        dh[i.value] = static_cast<uint16_t>(dm & 0xFFFFu);
+                        mh[i.value] = static_cast<uint16_t>(dm >> 16);
+                        w0[i.value] = hdr[1];
+                        w1[i.value] = hdr[2];
+                        w2[i.value] = hdr[3];
+                    });
+                    es::simd<float, 16> d = fp16_to_f32<16>(dh);
+                    es::simd<float, 16> dmin = fp16_to_f32<16>(mh);
+
+                    es::simd<uint32_t, 128> qh_all;
+                    if constexpr (TY == 13) {
+                        urange<16>([&](auto i) B70W2_LAMBDA {
+                            const int rr = (r0 + i.value < N) ? (r0 + i.value) : (N - 1);
+                            es::simd<uint32_t, 8> qhv = ld_past<uint32_t, 8, 4>(w + static_cast<size_t>(rr) * ld + sb_off + 16u);
+                            urange<8>([&](auto k) B70W2_LAMBDA {
+                                qh_all[16 * k.value + i.value] = qhv[k.value];
+                            });
+                        });
+                    }
+
+                    constexpr uint32_t kQsBase = (TY == 13) ? 48u : 16u;
+                    for (int p = 0; p < 4; ++p) {
+                        es::simd<uint32_t, 128> qs_pair;
+                        urange<16>([&](auto i) B70W2_LAMBDA {
+                            const int rr = (r0 + i.value < N) ? (r0 + i.value) : (N - 1);
+                            es::simd<uint32_t, 8> qv = ld_past<uint32_t, 8, 4>(
+                                w + static_cast<size_t>(rr) * ld + sb_off + kQsBase + static_cast<size_t>(p) * 32u);
+                            urange<8>([&](auto k) B70W2_LAMBDA {
+                                qs_pair[16 * k.value + i.value] = qv[k.value];
+                            });
+                        });
+
+                        urange<2>([&](auto hi) B70W2_LAMBDA {
+                            const int ib = 2 * p + hi.value;
+                            const uint32_t qsh = static_cast<uint32_t>(hi.value * 4);
+                            es::simd<float, 16> sc_f, mn_f;
+                            k4_sc_min_v16(ib, w0, w1, w2, sc_f, mn_f);
+                            es::simd<float, 16> sw = d * sc_f;
+                            es::simd<float, 16> mw = dmin * mn_f;
+
+                            es::simd<uint32_t, 128> bw;
+                            if constexpr (TY == 12) {
+                                bw = (qs_pair >> qsh) & 0x0F0F0F0Fu;
+                            } else {
+                                bw = ((qs_pair >> qsh) & 0x0F0F0F0Fu) |
+                                     (((qh_all >> static_cast<uint32_t>(ib)) & 0x01010101u) << 4);
+                            }
+
+                            es::simd<int8_t, 32 * R> av(0);
+                            es::simd<float, R> da(0.0f);
+                            es::simd<float, R> sumq(0.0f);
+                            const int kb = sb * 8 + ib;
+                            urange<R>([&](auto r) B70W2_LAMBDA {
+                                if (r.value < T_tile) {
+                                    const Q81BlockRaw* bq8 = acts + static_cast<size_t>(t0 + r.value) * static_cast<size_t>(nb32) + static_cast<size_t>(kb);
+                                    da[r.value] = half_bits_to_f32(bq8->ds[0]);
+                                    es::simd<uint32_t, 8> q8w = ld_cached<uint32_t, 8, 4>(reinterpret_cast<const uint8_t*>(bq8->qs));
+                                    es::simd<int8_t, 32> q8b = q8w.template bit_cast_view<int8_t>();
+                                    av.template select<32, 1>(32 * r.value) = q8b;
+                                    sumq[r.value] = static_cast<float>(sum32_tree<int>(es::simd<int, 32>(q8b)));
+                                }
+                            });
+
+                            es::simd<int, 16 * R> raw = dpas_i8_bias<R, true>(bw, av);
+                            es::simd<float, 16 * R> bf = raw.template bit_cast_view<float>();
+                            urange<R>([&](auto r) B70W2_LAMBDA {
+                                const float dar = da[r.value];
+                                const float dsq = dar * sumq[r.value];
+                                es::simd<float, 16> cur = acc.template select<16, 1>(16 * r.value);
+                                es::simd<float, 16> dot = es::simd<float, 16>(bf.template select<16, 1>(16 * r.value)) - kBiasVal;
+                                cur = mul_add<16>(dot, sw * dar, mul_add<16>(-mw, es::simd<float, 16>(dsq), cur));
+                                acc.template select<16, 1>(16 * r.value) = cur;
+                            });
+                        });
+                    }
+                } else {  // TY == 23 (IQ4_XS)
+                    es::simd<uint16_t, 16> dh;
+                    es::simd<uint32_t, 16> sh, sl;
+                    urange<16>([&](auto i) B70W2_LAMBDA {
+                        const int rr = (r0 + i.value < N) ? (r0 + i.value) : (N - 1);
+                        es::simd<uint32_t, 2> hdr = ld_past<uint32_t, 2, 4>(w + static_cast<size_t>(rr) * ld + sb_off);
+                        dh[i.value] = static_cast<uint16_t>(hdr[0] & 0xFFFFu);
+                        sh[i.value] = hdr[0] >> 16;
+                        sl[i.value] = hdr[1];
+                    });
+                    es::simd<float, 16> d = fp16_to_f32<16>(dh);
+
+                    for (int ib = 0; ib < 8; ++ib) {
+                        es::simd<uint32_t, 16> ls = ((sl >> static_cast<uint32_t>(4 * ib)) & 0x0Fu) |
+                                                    (((sh >> static_cast<uint32_t>(2 * ib)) & 3u) << 4);
+                        es::simd<float, 16> sw = d * es::simd<float, 16>(es::simd<int, 16>(ls) - 32);
+
+                        es::simd<uint32_t, 64> packed;
+                        urange<16>([&](auto i) B70W2_LAMBDA {
+                            const int rr = (r0 + i.value < N) ? (r0 + i.value) : (N - 1);
+                            es::simd<uint32_t, 4> qv = ld_past<uint32_t, 4, 4>(
+                                w + static_cast<size_t>(rr) * ld + sb_off + 8u + static_cast<size_t>(ib) * 16u);
+                            urange<4>([&](auto k) B70W2_LAMBDA {
+                                packed[16 * k.value + i.value] = qv[k.value];
+                            });
+                        });
+                        es::simd<uint32_t, 128> bw;
+                        bw.template select<64, 1>(0)  = iq4_lut<64>(packed & 0x0F0F0F0Fu);
+                        bw.template select<64, 1>(64) = iq4_lut<64>((packed >> 4) & 0x0F0F0F0Fu);
+
+                        es::simd<int8_t, 32 * R> av(0);
+                        es::simd<float, R> da(0.0f);
+                        const int kb = sb * 8 + ib;
+                        urange<R>([&](auto r) B70W2_LAMBDA {
+                            if (r.value < T_tile) {
+                                const Q81BlockRaw* bq8 = acts + static_cast<size_t>(t0 + r.value) * static_cast<size_t>(nb32) + static_cast<size_t>(kb);
+                                da[r.value] = half_bits_to_f32(bq8->ds[0]);
+                                es::simd<uint32_t, 8> q8w = ld_cached<uint32_t, 8, 4>(reinterpret_cast<const uint8_t*>(bq8->qs));
+                                av.template select<32, 1>(32 * r.value) = q8w.template bit_cast_view<int8_t>();
+                            }
+                        });
+
+                        es::simd<int, 16 * R> raw = dpas_i8_bias<R, false>(bw, av);
+                        es::simd<float, 16 * R> bf = raw.template bit_cast_view<float>();
+                        urange<R>([&](auto r) B70W2_LAMBDA {
+                            const float dar = da[r.value];
+                            es::simd<float, 16> cur = acc.template select<16, 1>(16 * r.value);
+                            es::simd<float, 16> dot = es::simd<float, 16>(bf.template select<16, 1>(16 * r.value)) - kBiasVal;
+                            acc.template select<16, 1>(16 * r.value) = mul_add<16>(dot, sw * dar, cur);
+                        });
+                    }
+                }
+            }
+
+            if constexpr (S == 1) {
+                urange<R>([&](auto r) B70W2_LAMBDA {
+                    if (r.value < T_tile) {
+                        store_rows16(y + static_cast<size_t>(t0 + r.value) * static_cast<size_t>(N),
+                                     es::simd<float, 16>(acc.template select<16, 1>(16 * r.value)), r0, N);
+                    }
+                });
+            } else {
+                urange<R>([&](auto r) B70W2_LAMBDA {
+                    es::slm_block_store<float, 16>(static_cast<uint32_t>((part * R + r.value) * 64),
+                                                   es::simd<float, 16>(acc.template select<16, 1>(16 * r.value)));
+                });
+                es::barrier();
+                if (part == 0) {
+                    urange<R>([&](auto r) B70W2_LAMBDA {
+                        if (r.value < T_tile) {
+                            es::simd<float, 16> s = es::slm_block_load<float, 16>(static_cast<uint32_t>(r.value * 64));
+                            urange<S - 1>([&](auto p) B70W2_LAMBDA {
+                                s += es::slm_block_load<float, 16>(static_cast<uint32_t>(((p.value + 1) * R + r.value) * 64));
+                            });
+                            store_rows16(y + static_cast<size_t>(t0 + r.value) * static_cast<size_t>(N), s, r0, N);
+                        }
+                    });
+                }
+            }
+        });
+}
+
+template <int TY>
+bool dispatch_w2_verify(const void* weights, const void* x_q8_1, float* y,
+                        int n_in, int n_out, int ncols, void* stream) {
+    if (!enabled() || ncols < 2 || n_out <= 0 || n_in <= 0 || (n_in & 255) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(weights) & 3u) != 0) return false;
+    auto* q = strata::q_of(stream);
+    const auto* w = static_cast<const uint8_t*>(weights);
+    const auto* acts = static_cast<const Q81BlockRaw*>(x_q8_1);
+    const int nb256 = n_in >> 8;
+    const int n_tiles = (n_out + 15) >> 4;
+    const int R_pick = (ncols <= 4) ? 4 : 8;
+    const int t_tiles = (ncols + R_pick - 1) / R_pick;
+    const bool use_s4 = (n_tiles * t_tiles < 512) && (nb256 >= 8);
+    if (R_pick == 4) {
+        if (use_s4) launch_w2_verify_dense<TY, 4, 4>(*q, w, acts, y, n_out, n_in, ncols);
+        else        launch_w2_verify_dense<TY, 4, 1>(*q, w, acts, y, n_out, n_in, ncols);
+    } else {
+        if (use_s4) launch_w2_verify_dense<TY, 8, 4>(*q, w, acts, y, n_out, n_in, ncols);
+        else        launch_w2_verify_dense<TY, 8, 1>(*q, w, acts, y, n_out, n_in, ncols);
+    }
+    return true;
+}
+
+// ---- Wave-2 1-Pass ESIMD GRF128 Q8_1 Quantizers ----
+B70W2_FN void quant32_q81_exact(es::simd<float, 32> v, Q81BlockRaw* dst) {
+    const float amax = es::hmax<float>(es::abs(v));
+    const float sum = sum32_tree<float>(v);
+    float d = amax / 127.0f;
+    if (d > kHalfMax) d = kHalfMax;
+    es::simd<int8_t, 32> qb(0);
+    if (amax > 0.0f && d > 0.0f) {
+        es::simd<float, 32> y = v / d;
+        es::simd<float, 32> adj(0.5f);
+        adj.merge(es::simd<float, 32>(-0.5f), y < 0.0f);
+        es::simd<int, 32> qi = es::convert<int>(y + adj);
+        qi = es::max<int>(es::min<int>(qi, 127), -127);
+        qb = es::convert<int8_t>(qi);
+    }
+    dst->ds[0] = f32_to_half_clamped(d);
+    dst->ds[1] = f32_to_half_clamped(sum);
+    st_vec<uint32_t, 8, 4>(reinterpret_cast<uint8_t*>(dst->qs),
+                           es::simd<uint32_t, 8>(qb.template bit_cast_view<uint32_t>()));
+}
+
+class KW2QuantQ81;
+class KW2SwigluQ81;
+class KW2RmsNormW;
+
+B70W2_FN es::simd<float, 256> ld256_f32(const float* p) {
+    es::simd<float, 256> v;
+    urange<4>([&](auto i) B70W2_LAMBDA {
+        v.template select<64, 1>(64 * i.value) = ld_cached<float, 64, 4>(reinterpret_cast<const uint8_t*>(p + 64 * i.value));
+    });
+    return v;
+}
+
+B70W2_FN void st256_f32(float* p, es::simd<float, 256>& v) {
+    urange<4>([&](auto i) B70W2_LAMBDA {
+        st_vec<float, 64, 4>(reinterpret_cast<uint8_t*>(p + 64 * i.value),
+                             es::simd<float, 64>(v.template select<64, 1>(64 * i.value)));
+    });
+}
+
+}  // namespace w2
 }  // namespace
+
+bool b70_esimd_q4k_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    return w2::dispatch_w2_verify<12>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+}
+
+bool b70_esimd_q5k_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    return w2::dispatch_w2_verify<13>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+}
+
+bool b70_esimd_iq4xs_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    return w2::dispatch_w2_verify<23>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+}
+
+bool b70_esimd_quantize_q8_1(const float* x, void* x_q8_1, int n_total, void* stream) {
+    if (!w2::enabled() || !x || !x_q8_1 || n_total < 4096 || (n_total & 31) != 0) return false;
+    auto* q = strata::q_of(stream);
+    const size_t n_blks = static_cast<size_t>(n_total >> 5);
+    constexpr size_t WG = 32;
+    const size_t gs = ((n_blks + WG - 1u) / WG) * WG;
+    auto* dst = static_cast<Q81BlockRaw*>(x_q8_1);
+#if B70_W2_GRF_PROP
+    auto props = w2::sx::properties{sycl::ext::intel::experimental::grf_size<128>};
+#endif
+    q->parallel_for<w2::KW2QuantQ81>(
+        sycl::nd_range<1>(gs, WG),
+#if B70_W2_GRF_PROP
+        props,
+#endif
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            const size_t b = it.get_global_id(0);
+            if (b >= n_blks) return;
+            es::simd<float, 32> v = w2::ld_cached<float, 32, 4>(reinterpret_cast<const uint8_t*>(x + b * 32u));
+            w2::quant32_q81_exact(v, dst + b);
+        });
+    return true;
+}
+
+bool b70_esimd_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1, int n_total, void* stream) {
+    if (!w2::enabled() || !gate || !up || !x_q8_1 || n_total < 4096 || (n_total & 31) != 0) return false;
+    auto* q = strata::q_of(stream);
+    const size_t n_blks = static_cast<size_t>(n_total >> 5);
+    constexpr size_t WG = 32;
+    const size_t gs = ((n_blks + WG - 1u) / WG) * WG;
+    auto* dst = static_cast<Q81BlockRaw*>(x_q8_1);
+#if B70_W2_GRF_PROP
+    auto props = w2::sx::properties{sycl::ext::intel::experimental::grf_size<128>};
+#endif
+    q->parallel_for<w2::KW2SwigluQ81>(
+        sycl::nd_range<1>(gs, WG),
+#if B70_W2_GRF_PROP
+        props,
+#endif
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            const size_t b = it.get_global_id(0);
+            if (b >= n_blks) return;
+            es::simd<float, 32> g = w2::ld_cached<float, 32, 4>(reinterpret_cast<const uint8_t*>(gate + b * 32u));
+            es::simd<float, 32> u = w2::ld_cached<float, 32, 4>(reinterpret_cast<const uint8_t*>(up + b * 32u));
+            es::simd<float, 32> v = (g / (1.0f + es::exp(-g))) * u;
+            w2::quant32_q81_exact(v, dst + b);
+        });
+    return true;
+}
+
+bool b70_esimd_rms_norm_weighted(const float* input, const float* gamma, float* output,
+                                 int n_cols, int n_rows, int n_tok, float epsilon, void* stream) {
+    if (!w2::enabled() || !input || !gamma || !output || n_cols < 256 || (n_cols & 255) != 0) return false;
+    const int nb = n_cols >> 8;
+    if (nb < 1 || nb > 64 || n_rows <= 0 || n_tok <= 0) return false;
+    auto* q = strata::q_of(stream);
+#if B70_W2_GRF_PROP
+    auto props = w2::sx::properties{sycl::ext::intel::experimental::grf_size<128>};
+#endif
+    q->parallel_for<w2::KW2RmsNormW>(
+        sycl::nd_range<2>({static_cast<size_t>(n_tok), static_cast<size_t>(n_rows) * static_cast<size_t>(nb)},
+                          {1, static_cast<size_t>(nb)}),
+#if B70_W2_GRF_PROP
+        props,
+#endif
+        [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+            es::slm_init<64 * 16>();
+            const int tok = static_cast<int>(it.get_group(0));
+            const int r = static_cast<int>(it.get_group(1));
+            const int b = static_cast<int>(it.get_local_id(1));
+            const size_t row = static_cast<size_t>(tok) * static_cast<size_t>(n_rows) + static_cast<size_t>(r);
+            const size_t off = row * static_cast<size_t>(n_cols) + static_cast<size_t>(b) * 256u;
+            const size_t goff = static_cast<size_t>(r) * static_cast<size_t>(n_cols) + static_cast<size_t>(b) * 256u;
+
+            es::simd<float, 256> v = w2::ld256_f32(input + off);
+            es::simd<float, 16> sq(0.0f);
+            w2::urange<16>([&](auto i) B70W2_LAMBDA {
+                es::simd<float, 16> s = v.template select<16, 1>(16 * i.value);
+                sq = w2::mul_add<16>(s, s, sq);
+            });
+            es::simd<float, 4> p4 =
+                es::simd<float, 4>(sq.template select<4, 1>(0)) +
+                es::simd<float, 4>(sq.template select<4, 1>(4)) +
+                es::simd<float, 4>(sq.template select<4, 1>(8)) +
+                es::simd<float, 4>(sq.template select<4, 1>(12));
+            es::slm_block_store<float, 4>(static_cast<uint32_t>(b * 16), p4);
+            es::barrier();
+            es::simd<float, 4> all(0.0f);
+            for (int i = 0; i < nb; ++i) all += es::slm_block_load<float, 4>(static_cast<uint32_t>(i * 16));
+            const float mean = ((static_cast<float>(all[0]) + static_cast<float>(all[1])) +
+                                (static_cast<float>(all[2]) + static_cast<float>(all[3]))) / static_cast<float>(n_cols);
+            es::simd<float, 1> rv(mean + epsilon);
+            rv = es::inv(es::simd<float, 1>(es::sqrt(rv)));
+            const float scale = static_cast<float>(rv[0]);
+            es::simd<float, 256> gv = w2::ld256_f32(gamma + goff);
+            v = (scale * v) * gv;
+            w2::st256_f32(output + off, v);
+        });
+    return true;
+}
 
 bool b70_esimd_q8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     if (ncols < 4 || n_out <= 0 || n_in <= 0 || (n_in % 64) != 0) return false;

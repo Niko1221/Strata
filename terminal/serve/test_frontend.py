@@ -637,3 +637,42 @@ class InvisibleToolNameNormalization(unittest.TestCase):
         evs = p.feed(raw) + p.finish("stop")
         calls = [e.call for e in evs if e.kind == "tool_call"]
         self.assertEqual([(c.name, c.arguments) for c in calls], [("write", {"x": '{"k": 1}'})])
+
+
+class PromptClosedThinking(unittest.TestCase):
+    def service(self, suffix):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "chat_template.jinja"
+            path.write_text("{{ messages[0].content }}<|im_start|>assistant\n" + suffix, encoding="utf-8")
+            template = ChatTemplate(path)
+        tok = ByteTokenizer()
+        return Service(MockEngine(tok, "Hello", max_context=4096), tok, template)
+
+    messages = [{"role": "user", "content": "hi"}]
+
+    def test_preclosed_prompt_emits_answer(self):
+        svc = self.service("<think>\n\n</think>\n\n")
+        _, thinking, _ = svc.prepare(self.messages, None, {}, 64)
+        parser = svc.parser_cls(thinking=thinking)
+        events = parser.feed("Hello") + parser.finish()
+        self.assertEqual([(e.kind, e.text) for e in events], [("content", "Hello")])
+
+    def test_open_prompt_keeps_thinking(self):
+        svc = self.service("<think>\n")
+        self.assertTrue(svc.prepare(self.messages, None, {}, 64)[1])
+
+    def test_forced_call_follows_closed_prompt(self):
+        svc = self.service("<think></think>\n")
+        ids, thinking, _ = svc.prepare(self.messages, None, {}, 64, force="<tool_call>")
+        self.assertFalse(thinking)
+        self.assertTrue(svc.tok.decode(ids).endswith("<tool_call>"))
+
+    def test_json_template_without_thinking_markers(self):
+        from serve.frontend import JsonOutputParser
+        svc = self.service('{% if tools %}<tool_call>{"name":"example"}</tool_call>{% endif %}')
+        self.assertIs(svc.parser_cls, JsonOutputParser)
+        self.assertFalse(svc.prepare(self.messages, None, {}, 64)[1])
+
+    def test_trailing_whitespace_is_independent_of_token_count(self):
+        svc = self.service("<think></think>" + " " * 32)
+        self.assertFalse(svc.prepare(self.messages, None, {}, 64)[1])

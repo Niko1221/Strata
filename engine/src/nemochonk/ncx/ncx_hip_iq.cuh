@@ -122,6 +122,23 @@ __device__ __forceinline__ void dec8_i8(const uint8_t* sb, int lane, int& w0, in
         const uint32_t raw = blk->qs[lane];
         w0 = static_cast<int>(__builtin_amdgcn_perm(0x00000907u, 0x01FFF9F7u, raw & 0x07070707u));
         w1 = static_cast<int>(__builtin_amdgcn_perm(0x00000907u, 0x01FFF9F7u, (raw >> 4) & 0x07070707u));
+    } else if constexpr (CODE == DC_R4_IQ1_32) {
+        const auto* blk = reinterpret_cast<const HipR4Block*>(sb);
+        wsc = blk->d_super * static_cast<float>(blk->sc[ib]);
+        const uint32_t raw = blk->qs[lane];
+        w0 = static_cast<int>(__builtin_amdgcn_perm(0x00000907u, 0x01FFF9F7u, raw & 0x07070707u));
+        w1 = static_cast<int>(__builtin_amdgcn_perm(0x00000907u, 0x01FFF9F7u, (raw >> 4) & 0x07070707u));
+    } else if constexpr (CODE == DC_IQ1_S) {
+        const float d = iq_fp16(rd16_a2(sb));
+        const uint16_t hw = rd16_a2(sb + 34 + ib * 2);
+        wsc = d * static_cast<float>(2u * ((hw >> 12) & 7u) + 1u) * 0.125f;
+        const uint32_t idx = static_cast<uint32_t>(__ldg(sb + 2 + ib * 4 + l)) |
+                             (((static_cast<uint32_t>(hw) >> (3 * l)) & 7u) << 8);
+        const bool neg = (hw & 0x8000u) != 0u;
+        const uint32_t g = iqtab::iq1s_grid_gpu[idx];
+        const uint32_t tbl = neg ? 0x0007FFF7u : 0x000901F9u;
+        w0 = static_cast<int>(__builtin_amdgcn_perm(tbl, tbl, g & 0x03030303u));
+        w1 = static_cast<int>(__builtin_amdgcn_perm(tbl, tbl, (g >> 4) & 0x03030303u));
     } else if constexpr (CODE == DC_IQ1_M) {
         const uint16_t s0 = rd16_a2(sb + 48), s1 = rd16_a2(sb + 50), s2 = rd16_a2(sb + 52), s3 = rd16_a2(sb + 54);
         const uint16_t d_bits = static_cast<uint16_t>((s0 >> 12) | ((s1 >> 8) & 0x00F0u) | ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u));
@@ -259,8 +276,8 @@ template <int CODE, int MT, int RW, bool ACT, typename OutT>
 __global__ void __launch_bounds__(256) k_gemv_iq_hip(
     const uint8_t* __restrict__ raw, const __nv_bfloat16* __restrict__ x,
     int M, int N, int K, float cs, OutT* __restrict__ y) {
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_16) ? 144 :
-                        (CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
+    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
+                        (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
                          CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
                          CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
     // Stage 2 superblocks (512 elements) per tile -> 4.5 KiB LDS even at MT=8!
@@ -362,6 +379,7 @@ template <bool ACT, typename OutT>
 inline bool launch_gemv_iq_hip(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, float cs, OutT* y, cudaStream_t st) {
     if (M < 1 || M > 8 || (K & 255) != 0) return false;
     switch (code) {
+        case DC_IQ1_S:     dispatch_gemv_iq_mt<DC_IQ1_S,     ACT, OutT>(raw, x, M, N, K, cs, y, st); return true;
         case DC_IQ1_M:     dispatch_gemv_iq_mt<DC_IQ1_M,     ACT, OutT>(raw, x, M, N, K, cs, y, st); return true;
         case DC_IQ2_XXS:   dispatch_gemv_iq_mt<DC_IQ2_XXS,   ACT, OutT>(raw, x, M, N, K, cs, y, st); return true;
         case DC_IQ2_XS:    dispatch_gemv_iq_mt<DC_IQ2_XS,    ACT, OutT>(raw, x, M, N, K, cs, y, st); return true;
@@ -376,6 +394,7 @@ inline bool launch_gemv_iq_hip(int code, const uint8_t* raw, const __nv_bfloat16
         case DC_R4_IQ2_32: dispatch_gemv_iq_mt<DC_R4_IQ2_32, ACT, OutT>(raw, x, M, N, K, cs, y, st); return true;
         case DC_R4_IQ2_16: dispatch_gemv_iq_mt<DC_R4_IQ2_16, ACT, OutT>(raw, x, M, N, K, cs, y, st); return true;
         case DC_R4_IQ1_16: dispatch_gemv_iq_mt<DC_R4_IQ1_16, ACT, OutT>(raw, x, M, N, K, cs, y, st); return true;
+        case DC_R4_IQ1_32: dispatch_gemv_iq_mt<DC_R4_IQ1_32, ACT, OutT>(raw, x, M, N, K, cs, y, st); return true;
         default: return false;
     }
 }
@@ -412,6 +431,7 @@ inline bool launch_decode_r4(int code, const uint8_t* src, int rows, int cols, O
         case DC_R4_IQ2_32: k_decode_r4_mat<DC_R4_IQ2_32, OutT><<<grid, 256, 0, st>>>(src, n_sb, out); return true;
         case DC_R4_IQ2_16: k_decode_r4_mat<DC_R4_IQ2_16, OutT><<<grid, 256, 0, st>>>(src, n_sb, out); return true;
         case DC_R4_IQ1_16: k_decode_r4_mat<DC_R4_IQ1_16, OutT><<<grid, 256, 0, st>>>(src, n_sb, out); return true;
+        case DC_R4_IQ1_32: k_decode_r4_mat<DC_R4_IQ1_32, OutT><<<grid, 256, 0, st>>>(src, n_sb, out); return true;
         default: return false;
     }
 }
@@ -472,8 +492,8 @@ __global__ void __launch_bounds__(256) k_expert_iq_w1_hip(
     const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
     const __nv_bfloat16* __restrict__ zb, int K10, float clamp_scale, float* __restrict__ hbuf) {
     constexpr int COLS = 768;
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_16) ? 144 :
-                        (CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
+    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
+                        (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
                          CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
                          CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
     alignas(16) __shared__ int8_t s_xq[COLS];
@@ -546,8 +566,8 @@ __global__ void __launch_bounds__(256) k_expert_iq_w2_hip(
     const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
     const float* __restrict__ hbuf, float* __restrict__ y) {
     constexpr int ROWS = 768;
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_16) ? 144 :
-                        (CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
+    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
+                        (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
                          CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
                          CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
     alignas(16) __shared__ int8_t s_xq[4096];
@@ -603,8 +623,8 @@ __global__ void __launch_bounds__(256) k_expert_iq_w1_dedup_hip(
     const int* __restrict__ it_p, const int* __restrict__ n_it,
     const __nv_bfloat16* __restrict__ zb, int K10, float clamp_scale, float* __restrict__ hbuf) {
     constexpr int COLS = 768;
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_16) ? 144 :
-                        (CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
+    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
+                        (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
                          CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
                          CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
     const int it = static_cast<int>(blockIdx.y);
@@ -685,8 +705,8 @@ __global__ void __launch_bounds__(256) k_expert_iq_w2_dedup_hip(
     const int* __restrict__ it_p, const int* __restrict__ n_it,
     const float* __restrict__ hbuf, float* __restrict__ y) {
     constexpr int ROWS = 768, COLS = 4096, KT = 1024;
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_16) ? 144 :
-                        (CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
+    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
+                        (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
                          CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
                          CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
     const int it = static_cast<int>(blockIdx.y);
@@ -793,8 +813,8 @@ __global__ void __launch_bounds__(256) k_expert_iq_w1_wmma_hip(
     const __nv_bfloat16* __restrict__ zb, int K10, float* __restrict__ h) {
 #if defined(NCX_HAVE_WMMA)
     constexpr int ROWS = 4096, COLS = 768, GM = 16 * NT_M;
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_16) ? 144 :
-                        (CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
+    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
+                        (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
                          CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
                          CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
     const int it = static_cast<int>(blockIdx.y);
@@ -920,8 +940,8 @@ __global__ void __launch_bounds__(256) k_expert_iq_w2_wmma_hip(
     const int8_t* __restrict__ aq, const float* __restrict__ asc, float* __restrict__ y) {
 #if defined(NCX_HAVE_WMMA)
     constexpr int ROWS = 768, COLS = 4096, KT = 512, GM = 16 * NT_M;
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_16) ? 144 :
-                        (CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
+    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
+                        (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
                          CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
                          CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
     const int it = static_cast<int>(blockIdx.y);
@@ -1052,8 +1072,8 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w1_r2_hip(
     const __nv_bfloat16* __restrict__ zb, int K10, float* __restrict__ h) {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))
     constexpr int ROWS = 4096, COLS = 768, GM = 8, RW = 2;
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_16) ? 144 :
-                        (CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
+    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
+                        (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
                          CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
                          CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
     const int it = static_cast<int>(blockIdx.y);
@@ -1126,8 +1146,8 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w2_r2_hip(
     const int8_t* __restrict__ aq, const float* __restrict__ asc, float* __restrict__ y) {
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))
     constexpr int ROWS = 768, COLS = 4096, KT = 512, GM = 8, RW = 2;
-    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_16) ? 144 :
-                        (CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
+    constexpr int SBB = (CODE >= DC_R4_IQ3S && CODE <= DC_R4_IQ1_32) ? 144 :
+                        (CODE == DC_IQ1_S ? 50 : CODE == DC_IQ1_M ? 56 : CODE == DC_IQ2_XXS ? 66 : CODE == DC_IQ2_XS ? 74 :
                          CODE == DC_IQ2_S ? 82 : CODE == DC_IQ3_XXS ? 98 : CODE == DC_IQ3_S ? 110 :
                          CODE == DC_IQ4_XS ? 136 : CODE == DC_Q4_K ? 144 : 272);
     const int it = static_cast<int>(blockIdx.y);
@@ -1289,6 +1309,7 @@ __global__ void k_group_pairs_iq_bkt2_hip(
 
 #define NCX_HIPIQ_SWITCH_ALL(CODE_VAR, FN, ...)           \
     switch (CODE_VAR) {                                   \
+        case DC_IQ1_S:     FN<DC_IQ1_S>(__VA_ARGS__);     break; \
         case DC_IQ1_M:     FN<DC_IQ1_M>(__VA_ARGS__);     break; \
         case DC_IQ2_XXS:   FN<DC_IQ2_XXS>(__VA_ARGS__);   break; \
         case DC_IQ2_XS:    FN<DC_IQ2_XS>(__VA_ARGS__);    break; \
@@ -1303,11 +1324,13 @@ __global__ void k_group_pairs_iq_bkt2_hip(
         case DC_R4_IQ2_32: FN<DC_R4_IQ2_32>(__VA_ARGS__); break; \
         case DC_R4_IQ2_16: FN<DC_R4_IQ2_16>(__VA_ARGS__); break; \
         case DC_R4_IQ1_16: FN<DC_R4_IQ1_16>(__VA_ARGS__); break; \
+        case DC_R4_IQ1_32: FN<DC_R4_IQ1_32>(__VA_ARGS__); break; \
         default: return false;                            \
     }
 
 #define NCX_HIPIQ_SWITCH_NOWMMA_Q4K(CODE_VAR, FN, ...)    \
     switch (CODE_VAR) {                                   \
+        case DC_IQ1_S:     FN<DC_IQ1_S>(__VA_ARGS__);     break; \
         case DC_IQ1_M:     FN<DC_IQ1_M>(__VA_ARGS__);     break; \
         case DC_IQ2_XXS:   FN<DC_IQ2_XXS>(__VA_ARGS__);   break; \
         case DC_IQ2_XS:    FN<DC_IQ2_XS>(__VA_ARGS__);    break; \
@@ -1321,6 +1344,7 @@ __global__ void k_group_pairs_iq_bkt2_hip(
         case DC_R4_IQ2_32: FN<DC_R4_IQ2_32>(__VA_ARGS__); break; \
         case DC_R4_IQ2_16: FN<DC_R4_IQ2_16>(__VA_ARGS__); break; \
         case DC_R4_IQ1_16: FN<DC_R4_IQ1_16>(__VA_ARGS__); break; \
+        case DC_R4_IQ1_32: FN<DC_R4_IQ1_32>(__VA_ARGS__); break; \
         default: return false;                            \
     }
 
