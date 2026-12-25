@@ -60,6 +60,7 @@ kernel void mtp_pick(device const float* lg [[buffer(0)]], device const float* p
         float t = 0.0f;
         for (int k = 0; k < 32; ++k) t += part[k];
         dout[a.j] = a.use_map ? vmap[di] : di;
+        dout[a.j + 16] = di;
         dprob[a.j] = 1.0f / t;
     }
 }
@@ -142,6 +143,7 @@ kernel void mtp_pick_batch(device const float* lg [[buffer(0)]], device const in
         float t = 0.0f;
         for (int k = 0; k < 32; ++k) t += part[k];
         dout[a.j * a.stride + r] = a.use_map ? vmap[di] : di;
+        dout[(4u + a.j) * a.stride + r] = di;
         dprob[a.j * a.stride + r] = 1.0f / t;
     }
 }

@@ -3,6 +3,7 @@
 #include "stream.h"
 
 #include "arena_budget.h"
+#include "ref_quant.h"
 
 #include <sys/sysctl.h>
 
@@ -230,7 +231,6 @@ bool ExpertStream::load_dense(gguf::File& f, mtl::Context& cx, const std::vector
                               std::string& err) {
     const double t0 = now_ms();
     std::vector<gguf::Tensor*> ts;
-    uint64_t tot = 0;
     for (auto& kv : f.tensors) {
         gguf::Tensor& t = kv.second;
         if (t.name.find("_exps") != std::string::npos) continue;
@@ -239,16 +239,72 @@ bool ExpertStream::load_dense(gguf::File& f, mtl::Context& cx, const std::vector
         if (t.name == "per_layer_token_embd.weight") continue;
         if (std::find(skip.begin(), skip.end(), t.name) != skip.end()) { t.offset = 0; continue; }
         ts.push_back(&t);
-        tot += (t.bytes + 255) / 256 * 256;
     }
-    out = cx.alloc((tot + PAGE - 1) / PAGE * PAGE);
-    std::vector<uint64_t> src(ts.size()), dst(ts.size());
-    uint64_t o = 0;
+    // Lossless BF16 narrowing for zero-extended F32 router weights (ffn_gate_inp.weight & ffn_gate_inp_shexp.weight):
+    // saves ~40.2 MiB unified memory and halves router + read-ahead prediction bandwidth with bit-identical math.
+    // STRATA_METAL_ROUTER_BF16=0 keeps legacy F32.
+    const bool router_bf16 = env_int("STRATA_METAL_ROUTER_BF16", 1) != 0;
+    auto is_router_f32_candidate = [](const gguf::Tensor& t) -> bool {
+        if (t.type != ref::F32 || t.bytes < 4 || (t.bytes % 4) != 0) return false;
+        if (t.shape.empty() || (t.shape[0] % 16) != 0) return false;
+        auto ends_with = [&](const char* suf) {
+            const size_t sl = std::strlen(suf);
+            return t.name.size() >= sl && t.name.compare(t.name.size() - sl, sl, suf) == 0;
+        };
+        return ends_with(".ffn_gate_inp.weight") || ends_with(".ffn_gate_inp_shexp.weight");
+    };
+    std::vector<std::vector<uint16_t>> narrowed(ts.size());
+    std::vector<size_t> cand_idx;
+    if (router_bf16) {
+        for (size_t i = 0; i < ts.size(); ++i)
+            if (is_router_f32_candidate(*ts[i])) cand_idx.push_back(i);
+    }
+    if (!cand_idx.empty()) {
+        std::atomic<size_t> cnext{0};
+        std::atomic<bool> cok{true};
+        std::vector<std::thread> cth;
+        for (int k = 0; k < 4; ++k)
+            cth.emplace_back([&] {
+                std::vector<uint32_t> tmp;
+                for (;;) {
+                    const size_t ci = cnext++;
+                    if (ci >= cand_idx.size()) break;
+                    const size_t i = cand_idx[ci];
+                    const gguf::Tensor& t = *ts[i];
+                    const size_t n = (size_t) (t.bytes / 4);
+                    tmp.resize(n);
+                    if (!read(tmp.data(), t.bytes, t.offset)) { cok = false; break; }
+                    bool exact_bf16 = true;
+                    for (size_t j = 0; j < n; ++j) {
+                        if ((tmp[j] & 0xFFFFu) != 0u) { exact_bf16 = false; break; }
+                    }
+                    if (exact_bf16) {
+                        std::vector<uint16_t> b16(n);
+                        for (size_t j = 0; j < n; ++j) b16[j] = (uint16_t) (tmp[j] >> 16);
+                        narrowed[i] = std::move(b16);
+                    }
+                }
+            });
+        for (auto& x : cth) x.join();
+        if (!cok) { err = "metal stream: reading router tensors for BF16 narrowing failed"; return false; }
+    }
+    uint64_t tot = 0;
+    size_t narrowed_cnt = 0;
+    uint64_t saved_bytes = 0;
+    std::vector<uint64_t> src(ts.size()), dst(ts.size()), store_bytes(ts.size());
     for (size_t i = 0; i < ts.size(); ++i) {
         src[i] = ts[i]->offset;
-        dst[i] = o;
-        o += (ts[i]->bytes + 255) / 256 * 256;
+        dst[i] = tot;
+        if (!narrowed[i].empty()) {
+            store_bytes[i] = ts[i]->bytes / 2;
+            saved_bytes += ts[i]->bytes - store_bytes[i];
+            ++narrowed_cnt;
+        } else {
+            store_bytes[i] = ts[i]->bytes;
+        }
+        tot += (store_bytes[i] + 255) / 256 * 256;
     }
+    out = cx.alloc((tot + PAGE - 1) / PAGE * PAGE);
     std::atomic<size_t> next{0};
     std::atomic<bool> ok{true};
     std::vector<std::thread> th;
@@ -257,13 +313,29 @@ bool ExpertStream::load_dense(gguf::File& f, mtl::Context& cx, const std::vector
             for (;;) {
                 const size_t i = next++;
                 if (i >= ts.size()) break;
-                if (!read(out.as<uint8_t>() + dst[i], ts[i]->bytes, src[i])) ok = false;
+                if (!narrowed[i].empty()) {
+                    std::memcpy(out.as<uint8_t>() + dst[i], narrowed[i].data(), (size_t) store_bytes[i]);
+                    narrowed[i].clear();
+                    narrowed[i].shrink_to_fit();
+                } else if (!read(out.as<uint8_t>() + dst[i], store_bytes[i], src[i])) {
+                    ok = false;
+                }
             }
         });
     for (auto& x : th) x.join();
     if (!ok) { err = "metal stream: reading the dense tensors failed"; return false; }
-    for (size_t i = 0; i < ts.size(); ++i) dense_reads_.push_back({dst[i], ts[i]->bytes, src[i]});
-    for (size_t i = 0; i < ts.size(); ++i) ts[i]->offset = dst[i];
+    for (size_t i = 0; i < ts.size(); ++i) {
+        const bool nb = store_bytes[i] != ts[i]->bytes;
+        if (nb) {
+            ts[i]->type = ref::BF16;
+            ts[i]->bytes = store_bytes[i];
+        }
+        dense_reads_.push_back({dst[i], store_bytes[i], src[i], nb});
+        ts[i]->offset = dst[i];
+    }
+    if (narrowed_cnt > 0)
+        std::fprintf(stderr, "strata metal stream: narrowed %zu F32 router tensors to native BF16 (saved %.2f MiB; STRATA_METAL_ROUTER_BF16=0 disables)\n",
+                     narrowed_cnt, (double) saved_bytes / 1048576.0);
     std::fprintf(stderr, "strata metal stream: %zu dense tensors read into memory (%.2f GB, %.1f s; %zu left out)\n", ts.size(),
                  tot / 1e9, (now_ms() - t0) / 1e3, skip.size());
     return true;
@@ -275,8 +347,19 @@ bool ExpertStream::reload_dense(uint8_t* base) {
     std::vector<std::thread> th;
     for (int k = 0; k < 4; ++k)
         th.emplace_back([&] {
-            for (size_t i; (i = next++) < dense_reads_.size();)
-                if (!read(base + dense_reads_[i].dst, dense_reads_[i].len, dense_reads_[i].src)) ok = false;
+            std::vector<uint32_t> tmp;
+            for (size_t i; (i = next++) < dense_reads_.size();) {
+                const DenseRead& dr = dense_reads_[i];
+                if (dr.narrow_bf16) {
+                    const size_t n = (size_t) (dr.len / 2);
+                    tmp.resize(n);
+                    if (!read(tmp.data(), dr.len * 2, dr.src)) { ok = false; continue; }
+                    uint16_t* dst = (uint16_t*) (base + dr.dst);
+                    for (size_t j = 0; j < n; ++j) dst[j] = (uint16_t) (tmp[j] >> 16);
+                } else {
+                    if (!read(base + dr.dst, dr.len, dr.src)) ok = false;
+                }
+            }
         });
     for (auto& x : th) x.join();
     return ok;

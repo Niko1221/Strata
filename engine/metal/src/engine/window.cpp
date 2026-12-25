@@ -1078,8 +1078,73 @@ private:
         const int32_t* src = live != nullptr && live->mrope.bytes > 0 ? live->mrope.as<int32_t>() : g_mrope_host;
         if (b > a) std::memcpy(mrope_.as<int32_t>() + a * 3, src + a * 3, (size_t) (b - a) * 12);
     }
-    mtl::Constants qsa_c() const { return mrope_on() ? mtl::Constants().b(24, true) : mtl::Constants(); }
-    std::string qsa_k() const { return mrope_on() ? "qsa_prep#mrope" : "qsa_prep"; }
+    bool kv_nvfp4_ = false;   // STRATA_METAL_KV_NVFP4=1: native QAT NVFP4-G16 KV (144 B/head, -45.5% KV RAM)
+    size_t kq_row_bytes() const { return kv_nvfp4_ ? 144u : (size_t) G_QD; }
+    size_t kq_buf_bytes(size_t cells) const { return cells * G_QKV * kq_row_bytes(); }
+    size_t sc_buf_bytes(size_t cells) const { return kv_nvfp4_ ? 64u : 2 * cells * G_QKV * 4; }
+    mtl::Constants qsa_c(bool allow_nvfp4 = true) const {
+        mtl::Constants c;
+        if (mrope_on()) c.b(24, true);
+        if (allow_nvfp4 && kv_nvfp4_) c.b(29, true);
+        return c;
+    }
+    std::string qsa_k(bool allow_nvfp4 = true) const {
+        std::string k = "qsa_prep";
+        if (mrope_on()) k += "#mrope";
+        if (allow_nvfp4 && kv_nvfp4_) k += "#nvfp4";
+        return k;
+    }
+    static const char* qsa_attn_fn() {
+        static const bool use_v3 = [] {
+            const char* e = std::getenv("STRATA_METAL_QSA_ATTN");
+            return e != nullptr && std::string(e) == "3";
+        }();
+        return use_v3 ? "qsa_attn3" : "qsa_attn";
+    }
+    mtl::Constants qsa_attn_c(bool rw = false) const {
+        mtl::Constants c;
+        if (rw) c.b(30, true);
+        if (kv_nvfp4_) c.b(29, true);
+        return c;
+    }
+    std::string qsa_attn_k(bool rw = false) const {
+        std::string k = qsa_attn_fn();
+        if (rw) k += "#rows";
+        if (kv_nvfp4_) k += "#nvfp4";
+        return k;
+    }
+    // On-demand token_embd.weight streaming (saves ~0.9 GB in W_ on 24 GiB Mac):
+    // memb_tab_ holds only the active dvocab_ rows for single-CB GPU MTP + fast CPU lookup;
+    // rare tokens outside dvocab_ fall back to F_NOCACHE pread via st_->read().
+    bool te_stream_ = false;
+    uint64_t te_off_ = 0;
+    int te_type_ = 0;
+    size_t te_rb_ = 0;
+    mtl::Buffer memb_tab_;
+    std::vector<int32_t> dvocab_inv_;
+    void dequant_embd_row(int32_t tok, float* dst) const {
+        if (!te_stream_) {
+            const gguf::Tensor& te = T("token_embd.weight");
+            ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tok * ref::row_bytes(te.type, N), dst, N);
+            return;
+        }
+        if (memb_tab_.ptr && tok >= 0 && (size_t) tok < dvocab_inv_.size()) {
+            const int32_t idx = dvocab_inv_[(size_t) tok];
+            if (idx >= 0) {
+                ref::dequant(te_type_, (const uint8_t*) memb_tab_.ptr + (size_t) idx * te_rb_, dst, N);
+                return;
+            }
+        }
+        uint8_t raw[8192];
+        if (te_rb_ <= sizeof(raw) && st_ && st_->read(raw, te_rb_, te_off_ + (uint64_t) tok * te_rb_)) {
+            ref::dequant(te_type_, raw, dst, N);
+        } else {
+            std::vector<uint8_t> buf(te_rb_);
+            if (st_ && st_->read(buf.data(), te_rb_, te_off_ + (uint64_t) tok * te_rb_))
+                ref::dequant(te_type_, buf.data(), dst, N);
+            else std::memset(dst, 0, (size_t) N * 4);
+        }
+    }
     int m5_layout_ = -1;   // the M5's matmul2d layout (coop_k4), asked once: the M4's tiles differ
     bool m5_layout() { if (m5_layout_ < 0) m5_layout_ = coop_k4() ? 1 : 0; return m5_layout_ == 1; }
     bool pc_setup(int C);
@@ -1309,6 +1374,12 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
 
     const int MAXC = (int) std::max<int64_t>(4096, (max_cells + 64) / 4 * 4 + 64), MB = MAXC / 4 + 2;
     max_cells_ = MAXC;
+    {
+        const char* e = std::getenv("STRATA_METAL_KV_NVFP4");
+        kv_nvfp4_ = e && std::string(e) == "1";
+        if (kv_nvfp4_)
+            std::fprintf(stderr, "strata metal: KV cache format = NVFP4-G16 (144 B/head, -45.5%% KV RAM, %d cells)\n", MAXC);
+    }
     auto A = [&](size_t bytes) { return cx_->alloc(bytes); };
     R_ = A(4 * MAXT * HC * N); bo_ = A(4 * MAXT * N); inj_[0] = A(4 * MAXT * HC); inj_[1] = A(4 * MAXT * HC);
     xn_ = A(4 * MAXT * HC * N); lo_ = A(4 * MAXT * LR); qkv_ = A(4 * MAXT * G_CONV); z_ = A(4 * MAXT * G_ZV);
@@ -1338,8 +1409,8 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     bigs_ok_ = g_slot_cap > 0;
     const size_t NSET = 1 + (size_t) std::max(0, g_slot_cap);
     auto R256 = [](size_t b) { return (b + 255) / 256 * 256; };
-    st_gst_ = R256(GST_B); st_hist_ = R256(HIST_B); st_kq_ = R256((size_t) MAXC * G_QKV * G_QD);
-    st_sc_ = R256(2 * (size_t) MAXC * G_QKV * 4); st_tail_ = R256(TAIL_B); st_dead_ = R256(DEAD_B);
+    st_gst_ = R256(GST_B); st_hist_ = R256(HIST_B); st_kq_ = R256(kq_buf_bytes((size_t) MAXC));
+    st_sc_ = R256(sc_buf_bytes((size_t) MAXC)); st_tail_ = R256(TAIL_B); st_dead_ = R256(DEAD_B);
     st_pooled_ = R256(2 * (size_t) MB * G_ID); st_ple_ = R256(PLEH_B);
     // the set-0 view of a new buffer of `bytes` per set (or a plain buffer when there are no batch slots)
     auto SV = [&](std::vector<mtl::Buffer>& bigs, size_t bytes, size_t stride, size_t per = 1, size_t which = 0,
@@ -1461,10 +1532,10 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
             ghist_[0].push_back(SV(hbBig_, HIST_B, st_hist_, 2, 0));   // [set][parity]: the two parities side by side
             ghist_[1].push_back(SV(hbBig_, HIST_B, st_hist_, 2, 1));
         } else {
-            kq_.push_back(SV(kqBig_, (size_t) MAXC * G_QKV * G_QD, st_kq_, 1, 0, true));
-            vq_.push_back(SV(vqBig_, (size_t) MAXC * G_QKV * G_QD, st_kq_, 1, 0, true));
-            ksc_.push_back(SV(kscBig_, 2 * (size_t) MAXC * G_QKV * 4, st_sc_, 1, 0, true));
-            vsc_.push_back(SV(vscBig_, 2 * (size_t) MAXC * G_QKV * 4, st_sc_, 1, 0, true));
+            kq_.push_back(SV(kqBig_, kq_buf_bytes((size_t) MAXC), st_kq_, 1, 0, true));
+            vq_.push_back(SV(vqBig_, kq_buf_bytes((size_t) MAXC), st_kq_, 1, 0, true));
+            ksc_.push_back(SV(kscBig_, sc_buf_bytes((size_t) MAXC), st_sc_, 1, 0, true));
+            vsc_.push_back(SV(vscBig_, sc_buf_bytes((size_t) MAXC), st_sc_, 1, 0, true));
             tail_.push_back(SV(tailBig_, TAIL_B, st_tail_));
             dead_.push_back(SV(deadBig_, DEAD_B, st_dead_));
             pooled_.push_back(SV(pooledBig_, 2 * (size_t) MB * G_ID, st_pooled_, 1, 0, true));
@@ -1476,10 +1547,10 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         ghist_[1].push_back(SV(hbBig_, HIST_B, st_hist_, 2, 1));
     }
     for (int k = 0; k < loop_extra_qsa(); ++k) {
-        kq_.push_back(SV(kqBig_, (size_t) MAXC * G_QKV * G_QD, st_kq_));
-        vq_.push_back(SV(vqBig_, (size_t) MAXC * G_QKV * G_QD, st_kq_));
-        ksc_.push_back(SV(kscBig_, 2 * (size_t) MAXC * G_QKV * 4, st_sc_));
-        vsc_.push_back(SV(vscBig_, 2 * (size_t) MAXC * G_QKV * 4, st_sc_));
+        kq_.push_back(SV(kqBig_, kq_buf_bytes((size_t) MAXC), st_kq_));
+        vq_.push_back(SV(vqBig_, kq_buf_bytes((size_t) MAXC), st_kq_));
+        ksc_.push_back(SV(kscBig_, sc_buf_bytes((size_t) MAXC), st_sc_));
+        vsc_.push_back(SV(vscBig_, sc_buf_bytes((size_t) MAXC), st_sc_));
         tail_.push_back(SV(tailBig_, TAIL_B, st_tail_));
         dead_.push_back(SV(deadBig_, DEAD_B, st_dead_));
         pooled_.push_back(SV(pooledBig_, 2 * (size_t) MB * G_ID, st_pooled_));
@@ -1541,6 +1612,16 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         std::vector<std::string> skip;   // the BF16 originals of the Q8_0 HC copies are not read again
         if (hc_q8_)
             for (const auto& kv : q8off_) skip.push_back(kv.first);
+        const bool stream_embd = !(std::getenv("STRATA_METAL_STREAM_EMBD") && std::atoi(std::getenv("STRATA_METAL_STREAM_EMBD")) == 0);
+        if (stream_embd) {
+            if (const gguf::Tensor* te = f_.find("token_embd.weight")) {
+                te_stream_ = true;
+                te_off_ = te->offset;
+                te_type_ = te->type;
+                te_rb_ = ref::row_bytes(te->type, N);
+                skip.push_back("token_embd.weight");
+            }
+        }
         if (!st_->load_dense(f_, *cx_, skip, W_, err)) return false;
         const char* e = std::getenv("STRATA_METAL_PREFETCH");
         st_pred_ = !(e && std::atoi(e) <= 0);
@@ -2287,8 +2368,10 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         const mtl::Buffer& DD = rw ? deadBig_[(size_t) qi] : dead_[(size_t) qi];
         const mtl::Buffer& PL = rw ? pooledBig_[(size_t) qi] : pooled_[(size_t) qi];
         // (pictures in batch slots: each row reads its own slot's M-RoPE table in mropeBig_)
-        const mtl::Constants rcm = mrope_on() ? mtl::Constants().b(30, true).b(24, true) : rc;
-        d.p = rw ? P(lqsa_, "qsa_prep", rcm, mrope_on() ? "qsa_prep#rows#mrope" : "qsa_prep#rows")
+        mtl::Constants rcm = mrope_on() ? mtl::Constants().b(30, true).b(24, true) : rc;
+        std::string rcm_k = mrope_on() ? "qsa_prep#rows#mrope" : "qsa_prep#rows";
+        if (kv_nvfp4_) { rcm.b(29, true); rcm_k += "#nvfp4"; }
+        d.p = rw ? P(lqsa_, "qsa_prep", rcm, rcm_k)
                  : P(lqsa_, "qsa_prep", qsa_c(), qsa_k());
         d.args = {mtl::Arg::B(qfull_), mtl::Arg::B(kcur_), mtl::Arg::B(vcur_), mtl::Arg::B(iqr_),
                   save_ikr ? mtl::Arg::B(ikrL_, o_ikr) : mtl::Arg::B(ikr_),
@@ -2349,7 +2432,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
         }
         mtl::Dispatch at;
-        at.p = rw ? P(lqsa_, "qsa_attn", rc, "qsa_attn#rows") : P(lqsa_, "qsa_attn", {}, "qsa_attn");
+        at.p = P(lqsa_, qsa_attn_fn(), qsa_attn_c(rw), qsa_attn_k(rw));
         at.args = {mtl::Arg::B(qcur_), mtl::Arg::B(KQ), mtl::Arg::B(VQ), mtl::Arg::B(KS),
                    mtl::Arg::B(VS), mtl::Arg::B(qids_), mtl::Arg::B(part_), mtl::Arg::V(a)};
         if (rw) at.args.push_back(mtl::Arg::B(rinfo_));
@@ -2828,12 +2911,10 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     loop_flags(tokens, Tn, pos0);   // (the dual-coda loop: the rows' after-</think> flags; nothing otherwise)
     const double t0 = now_ms();
     // ---- the embeddings (CPU dequant of the token rows straight into the shared buffer), broadcast to the streams
-    const gguf::Tensor& te = T("token_embd.weight");
-    const size_t rb = ref::row_bytes(te.type, N);
     for (int t = 0; t < Tn; ++t) {
         float* r = R_.as<float>() + (size_t) t * HC * N;
         if (const float* img = img_row(pos0 + t)) std::memcpy(r, img, (size_t) N * 4);
-        else ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[t] * rb, r, N);
+        else dequant_embd_row(tokens[t], r);
         for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
     }
     // ---- the PLE rows (the table read is the shared host code's), projected on the GPU
@@ -3831,10 +3912,10 @@ void Window::alloc_set(SeqSet& o, bool real, int idx) {
             o.gh1.push_back(view_of(hbBig_[i], ((size_t) idx * 2 + 1) * st_hist_, HIST_B));
         }
         for (size_t j = 0; j < kq_.size(); ++j) {
-            o.kq.push_back(view_of(kqBig_[j], (size_t) idx * st_kq_, MAXC * G_QKV * G_QD));
-            o.vq.push_back(view_of(vqBig_[j], (size_t) idx * st_kq_, MAXC * G_QKV * G_QD));
-            o.ksc.push_back(view_of(kscBig_[j], (size_t) idx * st_sc_, 2 * MAXC * G_QKV * 4));
-            o.vsc.push_back(view_of(vscBig_[j], (size_t) idx * st_sc_, 2 * MAXC * G_QKV * 4));
+            o.kq.push_back(view_of(kqBig_[j], (size_t) idx * st_kq_, kq_buf_bytes(MAXC)));
+            o.vq.push_back(view_of(vqBig_[j], (size_t) idx * st_kq_, kq_buf_bytes(MAXC)));
+            o.ksc.push_back(view_of(kscBig_[j], (size_t) idx * st_sc_, sc_buf_bytes(MAXC)));
+            o.vsc.push_back(view_of(vscBig_[j], (size_t) idx * st_sc_, sc_buf_bytes(MAXC)));
             o.tail.push_back(view_of(tailBig_[j], (size_t) idx * st_tail_, TAIL_B));
             o.dead.push_back(view_of(deadBig_[j], (size_t) idx * st_dead_, DEAD_B));
             o.pooled.push_back(view_of(pooledBig_[j], (size_t) idx * st_pooled_, 2 * MB * G_ID));
@@ -3850,10 +3931,10 @@ void Window::alloc_set(SeqSet& o, bool real, int idx) {
         o.gh1.push_back(A(HIST_B));
     }
     for (size_t j = 0; j < kq_.size(); ++j) {
-        o.kq.push_back(A(MAXC * G_QKV * G_QD));
-        o.vq.push_back(A(MAXC * G_QKV * G_QD));
-        o.ksc.push_back(A(2 * MAXC * 2 * 4));
-        o.vsc.push_back(A(2 * MAXC * 2 * 4));
+        o.kq.push_back(A(kq_buf_bytes(MAXC)));
+        o.vq.push_back(A(kq_buf_bytes(MAXC)));
+        o.ksc.push_back(A(sc_buf_bytes(MAXC)));
+        o.vsc.push_back(A(sc_buf_bytes(MAXC)));
         o.tail.push_back(A(TAIL_B));
         o.dead.push_back(A(DEAD_B));
         o.pooled.push_back(A(2 * MB * G_ID));
@@ -3993,10 +4074,12 @@ bool Window::slot_copy(bool into_slot, int b, int64_t upto, bool kv_only, std::s
     }
     }
     for (size_t j = 0; j < kq_.size(); ++j) {
-        cp(kq_[j], o.kq[j], cells * G_QKV * G_QD);
-        cp(vq_[j], o.vq[j], cells * G_QKV * G_QD);
-        cp(ksc_[j], o.ksc[j], cells * G_QKV * 8);
-        cp(vsc_[j], o.vsc[j], cells * G_QKV * 8);
+        cp(kq_[j], o.kq[j], kq_buf_bytes(cells));
+        cp(vq_[j], o.vq[j], kq_buf_bytes(cells));
+        if (!kv_nvfp4_) {
+            cp(ksc_[j], o.ksc[j], cells * G_QKV * 8);
+            cp(vsc_[j], o.vsc[j], cells * G_QKV * 8);
+        }
         cp(pooled_[j], o.pooled[j], ((cells + 3) / 4 + 2) * G_ID * 2);
         if (kv_only) continue;
         cp(tail_[j], o.tail[j], tail_[j].bytes);
@@ -4013,11 +4096,20 @@ namespace { strata::core::QsaState* g_draft_state = nullptr; }   // the drafter'
 
 static void bind_qsa(strata::core::QsaState& st, const mtl::Buffer& kq, const mtl::Buffer& vq, const mtl::Buffer& ksc,
                      const mtl::Buffer& vsc, const mtl::Buffer* pooled, const mtl::Buffer* tail, const mtl::Buffer* dead,
-                     int64_t cells) {
+                     int64_t cells, bool kv_nvfp4 = false) {
     const int64_t page = strata::kernels::qsa_real_shapes().page_size;
-    st.kv_int8 = true; st.kv_q4 = false; st.kv_hybrid = false; st.kv_rot = false;
-    st.k_q = (int8_t*) kq.ptr; st.v_q = (int8_t*) vq.ptr;
-    st.k_scale = (uint16_t*) ksc.ptr; st.v_scale = (uint16_t*) vsc.ptr;
+    st.kv_hybrid = false; st.kv_rot = false;
+    if (kv_nvfp4) {
+        st.kv_int8 = false; st.kv_q4 = true;
+        st.k_q4 = (uint8_t*) kq.ptr; st.v_q4 = (uint8_t*) vq.ptr;
+        st.k_q = nullptr; st.v_q = nullptr;
+        st.k_scale = nullptr; st.v_scale = nullptr;
+    } else {
+        st.kv_int8 = true; st.kv_q4 = false;
+        st.k_q = (int8_t*) kq.ptr; st.v_q = (int8_t*) vq.ptr;
+        st.k_q4 = nullptr; st.v_q4 = nullptr;
+        st.k_scale = (uint16_t*) ksc.ptr; st.v_scale = (uint16_t*) vsc.ptr;
+    }
     st.k_pool = nullptr; st.v_pool = nullptr;
     st.kv_mode = 0;
     st.n_pages = cells / page; st.n_slots = st.n_pages;
@@ -4033,7 +4125,7 @@ void Window::bind_session(strata::core::SessionState& ss) {
     if (n != (int64_t) (G_NL / G_QI) || o != 0) return;   // a carved session: not this window's whole model (the looped core's extra slots stay the window's own)
     for (int64_t j = 0; j < n; ++j)
         bind_qsa(ss.qsa_states[(size_t) (o + j)], kq_[(size_t) j], vq_[(size_t) j], ksc_[(size_t) j], vsc_[(size_t) j],
-                 &pooled_[(size_t) j], &tail_[(size_t) j], &dead_[(size_t) j], max_cells_);
+                 &pooled_[(size_t) j], &tail_[(size_t) j], &dead_[(size_t) j], max_cells_, kv_nvfp4_);
 }
 
 void Window::bind_draft(strata::core::QsaState& st) {
@@ -4381,42 +4473,69 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
     mtp_on_ = true;
     if (g_draft_state) bind_draft(*g_draft_state);
     {
-        const int ty = T("token_embd.weight").type;
+        const int ty = te_stream_ ? te_type_ : T("token_embd.weight").type;
         const int ok_types[] = {30, 8, 2, 6, 20, 23, 42, 21, 11, 12, 13, 14, 18};
         const char* e = std::getenv("STRATA_METAL_MTP_CHAIN");
         chain_ = !(e && std::string(e) == "0") && std::find(std::begin(ok_types), std::end(ok_types), ty) != std::end(ok_types);
+        if (te_stream_ && !dvocab_.empty()) {
+            // Compact GPU embedding table for active draft vocabulary only (~115 MB vs ~1.02 GB full table).
+            const double t_eb = now_ms();
+            memb_tab_ = A(dvocab_.size() * te_rb_ + 4096);
+            dvocab_inv_.assign((size_t) n_vocab_, -1);
+            for (size_t i = 0; i < dvocab_.size(); ++i) dvocab_inv_[(size_t) dvocab_[i]] = (int32_t) i;
+            const unsigned nth = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+            std::atomic<bool> ok{true};
+            std::vector<std::thread> th;
+            for (unsigned k = 0; k < nth; ++k)
+                th.emplace_back([&, k] {
+                    uint8_t* dst_base = memb_tab_.as<uint8_t>();
+                    for (size_t i = k; i < dvocab_.size(); i += nth) {
+                        if (!st_->read(dst_base + i * te_rb_, te_rb_, te_off_ + (uint64_t) dvocab_[i] * te_rb_)) ok = false;
+                    }
+                });
+            for (auto& t : th) t.join();
+            if (!ok) { err = "metal mtp: failed reading compact token_embd subset"; return false; }
+            std::fprintf(stderr, "strata metal: compact token_embd subset loaded (%.1f MB for %zu draft tokens in %.0f ms; saved %.1f MB vs full table)\n",
+                         (dvocab_.size() * te_rb_) / 1e6, dvocab_.size(), now_ms() - t_eb,
+                         ((double) ((size_t) n_vocab_ - dvocab_.size()) * te_rb_) / 1e6);
+        } else if (te_stream_ && dvocab_.empty()) {
+            chain_ = false;
+        }
         if (chain_) {
             {
                 const strata_metal::MslLib L = strata_metal::lib_mtp_chain(engine_msl_dir());
                 lchain_ = cx_->compile(L.files, L.prelude);
             }
-            dout_ = A(4 * MAXT); dprob_ = A(4 * MAXT); posv_ = A(4 * N);
+            dout_ = A(4 * 32); dprob_ = A(4 * MAXT); posv_ = A(4 * N);
             for (int i = 0; i < N; ++i) posv_.as<float>()[i] = (float) i;
             dmap_ = A(4 * std::max<size_t>(1, dvocab_.size()));
             if (!dvocab_.empty()) std::memcpy(dmap_.as<int32_t>(), dvocab_.data(), 4 * dvocab_.size());
             // parity: a few tokens' embeddings, GPU vs the host's dequant (the per-step path's)
-            const gguf::Tensor& te = T("token_embd.weight");
-            const size_t rb = ref::row_bytes(te.type, N);
+            const size_t rb = te_stream_ ? te_rb_ : ref::row_bytes(ty, N);
+            const bool use_compact = te_stream_ && memb_tab_.handle != nullptr;
             constexpr int kProbeN = 8;
-            const int32_t probe[kProbeN] = {0, 1, 271, 760, 6511, 11751, 100000, (int32_t) n_vocab_ - 1};
+            const int32_t probe_full[kProbeN] = {0, 1, 271, 760, 6511, 11751, 100000, (int32_t) n_vocab_ - 1};
             double worst = 0.0;
             std::vector<float> ref_row(N);
             for (int k = 0; k < kProbeN; ++k) {
-                dout_.as<int32_t>()[0] = probe[k];
+                const int32_t idx = use_compact ? (int32_t) ((size_t) k * (dvocab_.size() - 1) / (kProbeN - 1)) : probe_full[k];
+                const int32_t tok_id = use_compact ? dvocab_[(size_t) idx] : idx;
+                dout_.as<int32_t>()[use_compact ? 16 : 0] = idx;
                 std::vector<mtl::Dispatch> ds;
                 nb_ = false;
                 mtl::Dispatch d;
                 d.p = P(lchain_, "mtp_embed_" + std::to_string(ty), {}, "mtp_embed_" + std::to_string(ty));
                 struct EmbArgs { uint32_t n, row_bytes, j; } ea{(uint32_t) N, (uint32_t) rb, 0};
-                d.args = {mtl::Arg::B(W_, te.offset), mtl::Arg::B(dout_), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
+                if (use_compact) d.args = {mtl::Arg::B(memb_tab_, 0), mtl::Arg::B(dout_, 16 * 4), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
+                else d.args = {mtl::Arg::B(W_, T("token_embd.weight").offset), mtl::Arg::B(dout_), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
                 d.tg[0] = 256;
                 push(ds, d);
                 cx_->run_graph(ds);
-                ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) probe[k] * rb, ref_row.data(), N);
+                dequant_embd_row(tok_id, ref_row.data());
                 for (int i = 0; i < N; ++i) worst = std::max(worst, (double) std::fabs(ref_row[i] - memb_.as<float>()[i]));
             }
-            std::fprintf(stderr, "strata metal: MTP draft round in one command buffer (embedding type %d on the GPU: max "
-                                 "|GPU - host| %.3g over %d rows)\n", ty, worst, kProbeN);
+            std::fprintf(stderr, "strata metal: MTP draft round in one command buffer (embedding type %d on the GPU%s: max "
+                                 "|GPU - host| %.3g over %d rows)\n", ty, use_compact ? " [compact]" : "", worst, kProbeN);
             if (worst > 1e-6) {
                 std::fprintf(stderr, "strata metal: the GPU embedding differs from the host's: a command buffer per step\n");
                 chain_ = false;
@@ -4477,12 +4596,9 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
     struct XpArgs { uint32_t n, n_tok, plane_tok, stride, kind; int32_t k16; };
     struct CombArgs { uint32_t n, hc, n_tok, h_stride; };
     // ---- the embedding rows (host tokens: dequantized on the CPU into the shared buffer)
-    const gguf::Tensor& te = T("token_embd.weight");
-    const size_t rb = ref::row_bytes(te.type, N);
     if (tokens)
         for (int i = 0; i < n; ++i)
-            ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[i] * rb,
-                         (membp_ ? *membp_ : memb_).as<float>() + (size_t) (erow + i) * N, N);
+            dequant_embd_row(tokens[i], (membp_ ? *membp_ : memb_).as<float>() + (size_t) (erow + i) * N);
     const std::string L = "mtp.layers.0.";
     auto rms = [&](const mtl::Buffer& x, size_t xo, const std::string& w, mtl::Buffer& y, int width, int rows) {
         mtl::Dispatch d;
@@ -4566,8 +4682,8 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
     QsaArgs qa{(uint32_t) cell0, 0, (uint32_t) max_cells_, (uint32_t) n, eps_};
     {
         mtl::Dispatch d;
-        mtl::Constants mq_c = qsa_c();
-        std::string mq_k = qsa_k();
+        mtl::Constants mq_c = qsa_c(false);
+        std::string mq_k = qsa_k(false);
         if (mtp_ring_mask_) { mq_c.u(31, mtp_ring_mask_); mq_k += "#ring"; }
         d.p = P(lqsa_, "qsa_prep", mq_c, mq_k);
         d.args = {mtl::Arg::B(qfull_), mtl::Arg::B(kcur_), mtl::Arg::B(vcur_), mtl::Arg::B(midx_), mtl::Arg::B(midx_, G_IQR * 4),
@@ -4786,12 +4902,16 @@ void Window::mtp_pick(std::vector<mtl::Dispatch>& ds, int j, bool embed) {
     d.tg[0] = 1024;
     push(ds, d);
     if (!embed) return;
-    const gguf::Tensor& te = T("token_embd.weight");
-    struct EmbArgs { uint32_t n, row_bytes, j; } ea{(uint32_t) N, (uint32_t) ref::row_bytes(te.type, N), (uint32_t) j};
+    const int ty = te_stream_ ? te_type_ : T("token_embd.weight").type;
+    const size_t rb = te_stream_ ? te_rb_ : ref::row_bytes(ty, N);
+    struct EmbArgs { uint32_t n, row_bytes, j; } ea{(uint32_t) N, (uint32_t) rb, (uint32_t) j};
     mtl::Dispatch e;
-    const std::string fn = "mtp_embed_" + std::to_string(te.type);
+    const std::string fn = "mtp_embed_" + std::to_string(ty);
     e.p = P(lchain_, fn, {}, fn);
-    e.args = {mtl::Arg::B(W_, te.offset), mtl::Arg::B(dout_), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
+    if (te_stream_ && memb_tab_.handle != nullptr)
+        e.args = {mtl::Arg::B(memb_tab_, 0), mtl::Arg::B(dout_, 16 * 4), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
+    else
+        e.args = {mtl::Arg::B(W_, T("token_embd.weight").offset), mtl::Arg::B(dout_), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
     e.tg[0] = 256;
     push(ds, e);
 }
@@ -4903,7 +5023,7 @@ bool Window::ensure_mtp_ring(std::string& err) {
     mR_in_ = A(4 * (size_t) MAXT * HC * N);
     const int64_t nv = dvocab_.empty() ? n_vocab_ : (int64_t) dvocab_.size();
     mlm_b_ = A(4 * (size_t) MAXT * (size_t) nv);
-    dout_b_ = A(4 * (size_t) kMtpBatchMaxSteps * MAXT);
+    dout_b_ = A(4 * 2 * (size_t) kMtpBatchMaxSteps * MAXT);
     dprob_b_ = A(4 * (size_t) kMtpBatchMaxSteps * MAXT);
     mtp_slot_floor_.assign(sets_.size(), -1);
     mtp_ring_init_ = true;
@@ -4917,12 +5037,9 @@ void Window::mtp_encode_batch(std::vector<mtl::Dispatch>& ds, const mtl::Buffer&
     struct RmsArgs { uint32_t n; float eps; };
     struct XpArgs { uint32_t n, n_tok, plane_tok, stride; };
     struct CombArgs { uint32_t n, hc, n_tok, h_stride; };
-    const gguf::Tensor& te = T("token_embd.weight");
-    const size_t rb = ref::row_bytes(te.type, N);
     if (tokens)
         for (int i = 0; i < n; ++i)
-            ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[i] * rb,
-                         memb_.as<float>() + (size_t) i * N, N);
+            dequant_embd_row(tokens[i], memb_.as<float>() + (size_t) i * N);
     const std::string L = "mtp.layers.0.";
     auto rms = [&](const mtl::Buffer& x, size_t xo, const std::string& w, mtl::Buffer& y, int width, int rows) {
         mtl::Dispatch d;
@@ -5262,9 +5379,10 @@ bool Window::mtp_draft_slots(int A, const int* slots, const int* first_row, cons
         std::memcpy(mR_in_.as<uint8_t>() + (size_t) i * r_row_bytes,
                     R_.as<uint8_t>() + (size_t) (first_row[i] + keep[i] - 1) * r_row_bytes, r_row_bytes);
     const int64_t nv = dvocab_.empty() ? n_vocab_ : (int64_t) dvocab_.size();
-    const gguf::Tensor& te = T("token_embd.weight");
-    const uint32_t rb = (uint32_t) ref::row_bytes(te.type, N);
-    const std::string emb_fn = "mtp_embed_batch_" + std::to_string(te.type);
+    const int te_ty = te_stream_ ? te_type_ : T("token_embd.weight").type;
+    const uint32_t rb = (uint32_t) (te_stream_ ? te_rb_ : ref::row_bytes(te_ty, N));
+    const std::string emb_fn = "mtp_embed_batch_" + std::to_string(te_ty);
+    const bool use_compact_b = te_stream_ && memb_tab_.handle != nullptr;
     struct PickBatchArgs { uint32_t nv, j, use_map, stride; };
     struct EmbBatchArgs { uint32_t n, row_bytes, j, stride; };
     for (int j = 0; j < steps; ++j) {
@@ -5281,7 +5399,10 @@ bool Window::mtp_draft_slots(int A, const int* slots, const int* first_row, cons
             mtl::Dispatch em;
             em.p = P(lchain_, emb_fn, {}, emb_fn);
             EmbBatchArgs ea{(uint32_t) N, rb, (uint32_t) j, (uint32_t) MAXT};
-            em.args = {mtl::Arg::B(W_, te.offset), mtl::Arg::B(dout_b_), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
+            if (use_compact_b)
+                em.args = {mtl::Arg::B(memb_tab_, 0), mtl::Arg::B(dout_b_, (size_t) kMtpBatchMaxSteps * MAXT * 4), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
+            else
+                em.args = {mtl::Arg::B(W_, T("token_embd.weight").offset), mtl::Arg::B(dout_b_), mtl::Arg::B(posv_), mtl::Arg::B(memb_), mtl::Arg::V(ea)};
             em.grid[0] = (uint32_t) A;
             em.tg[0] = 256;
             push(ds, em);
@@ -5385,7 +5506,7 @@ bool Window::prompt_gemm_init(std::string& err) {
     p.gu_v3 = p.dn_v3 = eg ? std::string(eg) == "v3" : p.k4;
     if (T("blk.0.ffn_gate_exps.weight").type >= 144) p.gu_v3 = p.dn_v3 = false;   // the trellis experts have the v2 kernels only
     const char* eq = std::getenv("STRATA_METAL_PROMPT_QSA");       // v1 | flash (default: flash with the M5's layout)
-    p.flash = eq ? std::string(eq) == "flash" : p.k4;
+    p.flash = kv_nvfp4_ ? false : (eq ? std::string(eq) == "flash" : p.k4);
     const size_t MT = (size_t) C;
     p.maxrows = C * TOPK + nexp_ * p.TM;
     p.nblk_max = (C * TOPK + 1023) / 1024;
@@ -5474,13 +5595,11 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     const int T = Tn;
     // ---- the embeddings into every stream, the PLE rows
     {
-        const gguf::Tensor& te = TN("token_embd.weight");
-        const size_t rb = ref::row_bytes(te.type, N);
         mrope_sync(pos0, T);
         for (int t = 0; t < T; ++t) {
             float* r = p.R.as<float>() + (size_t) t * HC * N;
             if (const float* img = img_row(pos0 + t)) std::memcpy(r, img, (size_t) N * 4);
-            else ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[t] * rb, r, N);
+            else dequant_embd_row(tokens[t], r);
             for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
         }
     }
@@ -5643,7 +5762,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                 for (int t0 = 0; t0 < T; t0 += p.QS) {
                     const int ns = std::min(p.QS, T - t0);
                     QsaArgs as{(uint32_t) (pos0 + t0), 0, (uint32_t) max_cells_, (uint32_t) ns, eps_};
-                    D(PP(p.lqsa, "qsa_attn"), {mtl::Arg::B(p.qcur, (size_t) t0 * G_QOUT * 4), mtl::Arg::B(kq_[(size_t) qi]),
+                    D(PP(p.lqsa, qsa_attn_fn(), qsa_attn_c(false), qsa_attn_k(false)), {mtl::Arg::B(p.qcur, (size_t) t0 * G_QOUT * 4), mtl::Arg::B(kq_[(size_t) qi]),
                                                mtl::Arg::B(vq_[(size_t) qi]), mtl::Arg::B(ksc_[(size_t) qi]), mtl::Arg::B(vsc_[(size_t) qi]),
                                                mtl::Arg::B(p.qids, (size_t) t0 * G_BUD * 4), mtl::Arg::B(p.part), mtl::Arg::V(as)},
                       G_QCHUNKS, G_QKV, 256, (uint32_t) ns);
