@@ -19778,7 +19778,7 @@ int main(int argc, char** argv) {
             if (use_df2) {
                 std::vector<int32_t> tk((size_t) T);
                 for (int64_t t = 0; t < T; ++t) tk[(size_t) t] = (int32_t) cur[(size_t) (p0 + t)];
-                df2.note_rows(tk.data(), T, p0);
+                df2.note_rows(tk.data(), T, p0, req_imgs);
             }
 #endif
             if (use_mtp && ::strata::program::RuntimeConfig::value("STRATA_SNAPSHOT_VERIFY") != nullptr)
@@ -29406,7 +29406,7 @@ int main(int argc, char** argv) {
             if (use_df2) {   // the drafter's ring goes on from the live conversation, or starts over (a parked or edited one)
                 std::vector<int32_t> idv(ids.begin(), ids.end());
                 bool cold = false;
-                df2.begin_request(idv.data(), (int64_t) idv.size(), reread_to > 0 ? 0 : resume, &cold);
+                df2.begin_request(idv.data(), (int64_t) idv.size(), reread_to > 0 ? 0 : resume, &cold, req_imgs);
                 if (df2.last_rebuilt > 0)
                     std::fprintf(stderr, "strata serve: DFlash2: %s%lld context rows of the window rebuilt from the drafter's log in %.1f ms%s\n",
                                  df2.last_swapped ? "a parked conversation came back: " : "", (long long) df2.last_rebuilt, df2.last_ms,
@@ -29777,7 +29777,7 @@ int main(int argc, char** argv) {
                     if (use_df2) {
                         const float* tp = df2_win_taps((int) T, e);
                         if (tp == nullptr || !df2.context(tp, T, q, e)) return false;
-                        df2.note_rows(win.data(), T, q);
+                        df2.note_rows(win.data(), T, q, req_imgs);
                     }
 #endif
                     q += T;

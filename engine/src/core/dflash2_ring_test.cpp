@@ -51,7 +51,8 @@ float tap_value(uint32_t lineage, int64_t pos, int i) {
 // feeds the rows [from, to) of `lineage` (tokens: token_of(lineage, pos)) as context updates, 256 rows a call, and notes the tokens
 int32_t token_of(uint32_t lineage, int64_t pos) { return (int32_t) (1000 + ((uint32_t) pos * 7919u + lineage * 104729u) % 50000u); }
 
-bool feed(Dflash2Drafter& d, float* dev, uint32_t lineage, int64_t from, int64_t to, std::string& err) {
+bool feed(Dflash2Drafter& d, float* dev, uint32_t lineage, int64_t from, int64_t to, std::string& err,
+          const std::vector<strata::core::ConversationImageKey>& images = {}) {
     const int tap_w = d.n_taps() * d.n_embd();
     std::vector<float> h((size_t) 256 * (size_t) tap_w);
     for (int64_t p0 = from; p0 < to; p0 += 256) {
@@ -61,8 +62,8 @@ bool feed(Dflash2Drafter& d, float* dev, uint32_t lineage, int64_t from, int64_t
         if (cudaMemcpy(dev, h.data(), (size_t) n * (size_t) tap_w * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "upload"; return false; }
         if (!d.context(dev, n, p0, err)) return false;
         std::vector<int32_t> tk((size_t) n);
-        for (int64_t r = 0; r < n; ++r) tk[(size_t) r] = token_of(lineage, p0 + r);
-        d.note_rows(tk.data(), n, p0);
+        for (int64_t r = 0; r < n; ++r) tk[(size_t) r] = token_of(images.empty() ? lineage : 1, p0 + r);
+        d.note_rows(tk.data(), n, p0, images);
     }
     return true;
 }
@@ -146,6 +147,20 @@ int main(int argc, char** argv) {
         // the ring must go on working: feed the prompt's remaining rows and a decode row, no stray tags
         if (!feed(d, dev, 1, P, N, err)) return 2;
     }
+    {   // Identical placeholder tokens, different image order. Keep the token and tap inputs fixed to isolate history selection.
+        Dflash2Drafter d;
+        if (!fresh(d)) return 2;
+        const std::vector<strata::core::ConversationImageKey> xy{{73, 11}, {860, 22}}, yx{{73, 22}, {860, 11}};
+        const auto ids = ids_of(1, 1665);
+        if (!feed(d, dev, 1, 0, 1661, err, xy)) return 2;
+        bool cold = false;
+        d.begin_request(ids.data(), 1665, 1661, &cold, yx);
+        check(cold && !d.last_swapped, "a live image mismatch cannot reuse the old rows");
+        if (!log_off_run) {
+            d.begin_request(ids.data(), 1665, 1661, &cold, xy);
+            check(!cold && d.last_swapped && d.last_rebuilt == 1661, "the matching image lineage is restored");
+        }
+    }
     if (log_off_run) {
         std::printf(g_fail == 0 ? "dflash2_ring_test: ok\n" : "dflash2_ring_test: FAILED\n");
         return g_fail == 0 ? 0 : 1;
@@ -196,6 +211,28 @@ int main(int argc, char** argv) {
         check(d.ring_stats.stash_hits >= 1, "the old branch was kept (copy on write) and came back");
         check(bad == 0, "the old branch's rows are bitwise the original update's, not the new branch's");
         check(!cold, "not cold");
+    }
+    {   // Park two histories with the same IDs but distinct images and tap rows. Skip the newer wrong one.
+        Dflash2Drafter d;
+        if (!fresh(d)) return 2;
+        const std::vector<strata::core::ConversationImageKey> xy{{73, 11}, {860, 22}}, yx{{73, 22}, {860, 11}};
+        const auto ids = ids_of(1, 1665);
+        bool cold = false;
+        if (!feed(d, dev, 1, 0, 1661, err, xy)) return 2;
+        std::vector<float> original;
+        std::vector<int64_t> tags;
+        if (!d.debug_ring(original, tags, err)) return 2;
+        d.begin_request(ids.data(), 1665, 0, &cold, yx);
+        if (!feed(d, dev, 2, 0, 1661, err, yx)) return 2;
+        d.begin_request(ids.data(), 1665, 0, &cold);
+        if (!feed(d, dev, 3, 0, 256, err)) return 2;
+        d.begin_request(ids.data(), 1665, 1661, &cold, xy);
+        int wrong = 0;
+        check(!cold && d.last_swapped && d.last_rebuilt == 1661, "skip the newer image history with equal IDs");
+        check(count_bad(d, original, 0, 1661, &wrong) == 0, "all restored image K/V rows match the original bits");
+        d.reset();
+        d.begin_request(ids.data(), 1665, 1661, &cold, xy);
+        check(cold && !d.last_swapped, "reset discards image history");
     }
     {   // ---- 5 evicted
         std::printf("5 evicted (stash budget 0)\n");
