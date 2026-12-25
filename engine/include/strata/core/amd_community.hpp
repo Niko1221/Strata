@@ -3,7 +3,7 @@
 // Five changes, one switch.  STRATA_AMD_COMMUNITY_TUNING is on unless it is set to 0 (or "off"/"false"/"no").  Each change
 // is limited to the card or the exact library build it was made for, so nothing here touches any other card:
 //
-//   1. gfx1010 (RX 5700 / 5700 XT) integer dot product: the SDWA byte-select sequence gfx1012 already used instead of the portable
+//   1. gfx1010 (RX 5700 / 5700 XT) integer dot product: the SDWA byte-select sequence instead of the portable
 //      shift-and-mask loop (#4855, Keoian).  Same arithmetic (four signed byte products, accumulated modulo 2^32).  It is
 //      device code, so its switch is the BUILD option -DSTRATA_AMD_COMMUNITY_TUNING=OFF (cmake), which compiles the portable loop
 //      for gfx1010 again; the environment variable cannot change an already compiled kernel, and the engine says so when it is
