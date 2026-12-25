@@ -126,6 +126,11 @@ __device__ __forceinline__ std::uint32_t ld16(const std::uint8_t* p) {
 __device__ __forceinline__ float h2f_b(const std::uint8_t* p) {
     return __half2float(__ushort_as_half(static_cast<unsigned short>(p[0] | (unsigned(p[1]) << 8))));
 }
+__device__ __forceinline__ std::uint32_t su32_2(const std::uint32_t* wr, int off) {
+    const int wi = off >> 2;
+    return (off & 2) ? __funnelshift_r(wr[wi], wr[wi + 1], 16) : wr[wi];
+}
+
 __device__ __forceinline__ std::uint32_t ld_u32_unaligned(const std::uint8_t* p) {
     return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
            (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
@@ -159,8 +164,7 @@ template <int TYPE>
 __device__ __forceinline__ std::uint32_t wword(const std::uint32_t* wr, int kb, int widx) {
     const std::uint8_t* blk = reinterpret_cast<const std::uint8_t*>(wr);
     if constexpr (TYPE == kTypeQ8_0) {
-        const int off = kb * 34 + 2 + 4 * widx;   // byte offset in the raw row-stage; even blocks start 2 bytes into a word
-        return __funnelshift_r(wr[off >> 2], wr[(off >> 2) + 1], (off & 2) << 3);
+        return su32_2(wr, kb * 34 + 2 + 4 * widx);
     } else if constexpr (TYPE == kTypeQ4_K) {
         const std::uint32_t raw = wr[4 + 8 * (kb >> 1) + widx];
         return (raw >> (4 * (kb & 1))) & 0x0f0f0f0fu;

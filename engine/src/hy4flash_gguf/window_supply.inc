@@ -374,7 +374,19 @@ void window_loop() {
             flag_store(&m.plan_ready,epoch);
             pcie_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-branch_t0).count();
             if(trace)std::fprintf(stderr,"WINDOW plan layer=%d jobs=%zu\n",a.block,jobs.size());
+            static const bool skip_idle_miss=[] {
+                const char* e=std::getenv("STRATA_HY4_FLASH_SKIP_IDLE_MISS");
+                return e&&std::atoi(e)!=0;
+            }();
             for(int ph=0;ph<phases;++ph) {
+                const int first=ph*kWindowStage, end=std::min((ph+1)*kWindowStage,(int)jobs.size());
+                if(skip_idle_miss && first>=end) {
+                    // Empty miss phase transfers zero bytes and writes no staging slots:
+                    // publish ready immediately without waiting on m.consumed[ph-1].
+                    flag_store(&m.ready[ph],epoch);
+                    if(trace)std::fprintf(stderr,"WINDOW ready layer=%d phase=%d (idle-skip)\n",a.block,ph);
+                    continue;
+                }
                 if(ph) {
                     const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(30);
                     while(flag_load(&m.consumed[ph-1])!=epoch) {
@@ -385,7 +397,6 @@ void window_loop() {
                 }
                 const auto copy_t0=std::chrono::steady_clock::now();
                 { OffloadNvtx range("hy4-flash.window_h2d");
-                const int first=ph*kWindowStage, end=std::min((ph+1)*kWindowStage,(int)jobs.size());
                 if (first<end) {
                     if (exclusive) {
                         const std::vector<Miss> batch(jobs.begin()+first,jobs.begin()+end);
@@ -537,8 +548,8 @@ bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float cla
                 const auto* up=file.info(blk(il)+roles[1]);
                 const auto* down=file.info(blk(il)+roles[2]);
                 std::string why;
-                if(gate->type!=up->type || !CpuExperts::make_format(gate->type,down->type,expert_dim,expert_ff,clamp,a->cpu_fmt,why,
-                                                                     cpu_gpu_quant))return false;
+                if(!CpuExperts::make_format(gate->type,up->type,down->type,expert_dim,expert_ff,clamp,a->cpu_fmt,why,
+                                            cpu_gpu_quant))return false;
                 a->device.cpu_input=c->device;
                 a->device.cpu_parts=c->device+c->input_elements;
             }

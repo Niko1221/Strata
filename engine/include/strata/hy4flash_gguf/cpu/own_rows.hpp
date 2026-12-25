@@ -3,8 +3,8 @@
 // Clean-room: written from the model's maths, FORMAT-SPEC.md (block layouts) and act_format.hpp (RULE E, the shared
 // activation block).  No ggml / llama.cpp code, linked or derived.
 //
-// What a "row" is here: one weight row (K values, K/256 Q4_K or Q6_K superblocks, or K/32 Q8_0 blocks, read in place in
-// their GGUF layout) times one RULE-D activation row (K/32 ActBlocks of 40 bytes, own/act_format.hpp).  The result is
+// What a "row" is here: one weight row (K values in any of the 14 supported GGUF quant formats, read in place in its
+// GGUF layout) times one RULE-E activation row (K/32 ActBlocks of 40 bytes, own/act_format.hpp).  The result is
 // one float.  Integer sums are exact (int32) in every tier.  The float part is the same fixed sequence of IEEE-754
 // binary32 operations in every tier, THE REDUCTION CONTRACT OF THE GPU DECODE KERNELS (own_decode.hpp, own/decode_mv.cu),
 // so that a CPU row and a GPU row of the same expert are the same float, bit for bit (which experts run where depends on
@@ -20,6 +20,10 @@
 //          a = fma(isum0, (d sc_2g) da_2g, a);  a = fma(-(dmin m_2g), sa_2g, a);  a = fma(isum1, (d sc_2g+1) da_2g+1, a);  a = fma(-(dmin m_2g+1), sa_2g+1, a)
 //   Q6_K   lane = 16 (sb mod 2) + 8 n + u, n = the 128-half, u = 0..7 owns values 4u..4u+3 of each of the four 32-runs p of that half;
 //          per run p in order: a = fma(float(sc * isum_4), d * da, a), sc = the scale of the 16-run the lane's values lie in
+//   256-elem PR #11407 formats (Q2_K, Q3_K, Q5_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS):
+//          lane = 8 (sb mod 4) + ib, ib = 0..7 (32-value sub-block of superblock sb); Q5_K uses ActBlock::s for its min term
+//   MXFP4 / NVFP4:
+//          lane = b mod 32 (one 32-value MXFP4 block or one 64-value NVFP4 block per warp iteration; NVFP4 h = 0 then h = 1)
 // So a token's row is bit for bit the same alone, in a window of any width, in any job order, on any worker, in every
 // tier (scalar, AVX2, AVX-512 VNNI) of the same build, and as the GPU decode kernels' row.
 //
@@ -31,7 +35,7 @@
 
 namespace strata::hy4_flash::cpu::own_rows {
 
-/// GGUF type ids of the weight formats the Hy4 experts use (full 15-format coverage).
+/// GGUF type ids of the weight formats the Hy4 experts use.
 inline constexpr int kTypeQ8_0 = 8, kTypeQ2_K = 10, kTypeQ3_K = 11, kTypeQ4_K = 12, kTypeQ5_K = 13, kTypeQ6_K = 14,
                      kTypeIQ2_XXS = 16, kTypeIQ2_XS = 17, kTypeIQ3_XXS = 18, kTypeIQ4_NL = 20, kTypeIQ3_S = 21,
                      kTypeIQ2_S = 22, kTypeIQ4_XS = 23, kTypeMXFP4 = 39, kTypeNVFP4 = 40;
@@ -47,53 +51,93 @@ std::size_t row_bytes(int type, std::int64_t k);
 enum class Tier { Scalar = 0, Avx2 = 1, Vnni = 2, Neon = 3 };
 
 /// out[t][r] = (weight row r) . (activation row act[t]) for r in [r0, r1), t in [0, nt).  `w` is the first row of the
-/// matrix, row r starts at w + r * row_bytes.  `k` is a multiple of 256 (Q3_K, Q4_K, Q6_K, IQ2_XXS, IQ3_XXS) or 32 (Q8_0).
-/// `act[t]` points at k/32 ActBlocks.  Any `nt` >= 1.
+/// matrix, row r starts at w + r * row_bytes.  `k` is a multiple of `block_elems(type)` (256 for K-/IQ-quants, 64 for
+/// NVFP4, 32 for Q8_0/MXFP4).  `act[t]` points at k/32 ActBlocks.  Any `nt` >= 1.
 using DotRowsFn = void (*)(const std::uint8_t* w, std::size_t row_bytes, std::int64_t k, const void* const* act, int nt,
                            int r0, int r1, float* const* out);
 /// Rule E: k floats (a multiple of 32) -> k/32 ActBlocks at `out`.
 using QuantFn = void (*)(const float* x, std::int64_t k, void* out);
 
-/// Scalar fallback dispatcher for extended quant formats (Q2_K, Q5_K, IQ2_XS, IQ2_S, IQ3_S, IQ4_NL, IQ4_XS, MXFP4, NVFP4).
-DotRowsFn extra_rows_scalar(int type);
+DotRowsFn iq2_xxs_rows_fn();
+DotRowsFn iq2_xs_rows_fn();
+DotRowsFn iq2_s_rows_fn();
+DotRowsFn iq3_s_rows_fn();
+DotRowsFn iq3_xxs_rows_fn();
+DotRowsFn iq4_xs_rows_fn();
+DotRowsFn q2_k_rows_fn();
+DotRowsFn q3_k_rows_fn();
+DotRowsFn q5_k_rows_fn();
+DotRowsFn mxfp4_rows_fn();
+DotRowsFn nvfp4_rows_fn();
 
 struct Kernels {
     Tier tier;
     const char* name;
     QuantFn quant;
-    DotRowsFn q4k, q6k, q8_0, q3k, iq2_xxs, iq3_xxs;
-    DotRowsFn for_type(int type) const {
+    DotRowsFn q4k, q6k, q8_0;
+    DotRowsFn q2k = nullptr, q3k = nullptr, q5k = nullptr;
+    DotRowsFn iq2_xxs = nullptr, iq2_xs = nullptr, iq2_s = nullptr, iq3_xxs = nullptr, iq3_s = nullptr, iq4_xs = nullptr;
+    DotRowsFn mxfp4 = nullptr, nvfp4 = nullptr;
+
+    /// Direct lookup of this tier's row-dot kernel for `type`, or nullptr if `type` is unsupported.
+    DotRowsFn for_type_tier(int type) const noexcept {
         switch (type) {
-            case kTypeQ3_K: return q3k;
-            case kTypeQ4_K: return q4k;
-            case kTypeQ6_K: return q6k;
-            case kTypeQ8_0: return q8_0;
+            case kTypeQ8_0:    return q8_0;
+            case kTypeQ2_K:    return q2k;
+            case kTypeQ3_K:    return q3k;
+            case kTypeQ4_K:    return q4k;
+            case kTypeQ5_K:    return q5k;
+            case kTypeQ6_K:    return q6k;
             case kTypeIQ2_XXS: return iq2_xxs;
+            case kTypeIQ2_XS:  return iq2_xs;
+            case kTypeIQ2_S:   return iq2_s;
             case kTypeIQ3_XXS: return iq3_xxs;
-            default:
-                if (DotRowsFn fn = extra_rows_scalar(type)) return fn;
-                return q8_0;
+            case kTypeIQ3_S:   return iq3_s;
+            case kTypeIQ4_XS:  return iq4_xs;
+            case kTypeMXFP4:   return mxfp4;
+            case kTypeNVFP4:   return nvfp4;
+            default:           return nullptr;
         }
     }
+
+    /// Runtime dispatch: Q4_K, Q6_K, Q8_0, Q3_K, IQ2_XXS and IQ3_XXS always use this tier; the 8 extended formats
+    /// (Q2_K, Q5_K, IQ2_XS, IQ2_S, IQ3_S, IQ4_XS, MXFP4, NVFP4) use this tier when STRATA_HY4_FLASH_CPU_IQ_SIMD=1
+    /// (opt-in, default OFF -> scalar fallback); IQ4_NL uses the scalar fallback.
+    DotRowsFn for_type(int type) const noexcept;
 };
+
+/// Whether opt-in x86 SIMD kernels for the 11 PR #11407 quant formats are enabled (`STRATA_HY4_FLASH_CPU_IQ_SIMD=1`).
+bool iq_simd_enabled() noexcept;
 
 /// Whether this CPU (and OS) can run the tier and this build contains it.
 bool available(Tier tier);
 /// The exact tier; throws std::runtime_error when it is not available.
 const Kernels& kernels(Tier tier);
-/// The fastest available tier, or the one STRATA_HY4_FLASH_CPU_TIER names (scalar | avx2 | vnni | neon) when available.
+/// The fastest available tier, or the one STRATA_HY4_FLASH_CPU_TIER names (scalar | avx2 | vnni) when it is available.
 const Kernels& best();
+
+/// Read-only accessors to the canonical GGUF quant codebooks defined once in own_rows.cpp.
+namespace tables {
+const std::uint64_t* iq2xxs_grid() noexcept;
+const std::uint64_t* iq2xs_grid() noexcept;
+const std::uint64_t* iq2s_grid() noexcept;
+const std::uint32_t* iq3xxs_grid() noexcept;
+const std::uint32_t* iq3s_grid() noexcept;
+const std::uint8_t* ksigns_iq2xs() noexcept;
+const std::int8_t* kvalues_iq4nl() noexcept;
+const std::int8_t* kvalues_fp4() noexcept;
+}  // namespace tables
 
 /// binary16 -> binary32, exact (subnormals included).
 float half_to_float(std::uint16_t h);
 
-// Tier entry points (own_rows.cpp, own_rows_avx2.cpp, own_rows_vnni.cpp, own_rows_neon.cpp); tests may call them directly.
+// Tier entry points (own_rows.cpp, own_rows_avx2.cpp, own_rows_vnni.cpp); tests may call them directly.
 const Kernels& scalar_kernels();
 #if defined(STRATA_OWN_ROWS_X86)   // set by cmake/hy4_flash_gguf.cmake for x86-64 builds
 const Kernels& avx2_kernels();
 const Kernels& vnni_kernels();
 #endif
-#if defined(STRATA_OWN_ROWS_ARM64)   // set by cmake/hy4_flash_gguf.cmake for aarch64 builds (e.g. DGX Spark GB10)
+#if defined(STRATA_OWN_ROWS_ARM64)   // set by cmake/hy4_flash_gguf.cmake for aarch64 builds
 const Kernels& neon_kernels();
 #endif
 

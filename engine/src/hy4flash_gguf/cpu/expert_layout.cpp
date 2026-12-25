@@ -86,28 +86,52 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             continue;
         }
         std::istringstream ss(line);
-        long long l = -1, gt = -1, dt = -1;
+        long long l = -1, gt = -1, ut = -1, dt = -1;
+        std::string gu_tok;
         unsigned long long off = 0, blob = 0, go = 0, uo = 0, dox = 0;
-        if (!(ss >> l >> gt >> dt >> off >> blob) || l < 0 || l >= n_layers) {
+        if (!(ss >> l >> gu_tok >> dt >> off >> blob) || l < 0 || l >= n_layers) {
             err = "native_experts.txt: a malformed line: " + line;
             return false;
         }
+        auto parse_type_int = [](const std::string& s, long long& out_v) -> bool {
+            if (s.empty()) return false;
+            char* end = nullptr;
+            const long long v = std::strtoll(s.c_str(), &end, 10);
+            if (!end || *end != '\0' || v < 0) return false;
+            out_v = v;
+            return true;
+        };
+        const size_t gu_comma = gu_tok.find(',');
+        if (gu_comma == std::string::npos) {
+            if (!parse_type_int(gu_tok, gt)) {
+                err = "native_experts.txt: a malformed gate/up type: " + line;
+                return false;
+            }
+            ut = gt;
+        } else {
+            if (gu_tok.find(',', gu_comma + 1) != std::string::npos ||
+                !parse_type_int(gu_tok.substr(0, gu_comma), gt) ||
+                !parse_type_int(gu_tok.substr(gu_comma + 1), ut)) {
+                err = "native_experts.txt: a malformed gate,up type pair: " + line;
+                return false;
+            }
+        }
         NativeFmt f;
-        if (gpu_only_from >= 0 && l >= gpu_only_from && gt == 30 && dt == 30) {
+        if (gpu_only_from >= 0 && l >= gpu_only_from && gt == 30 && ut == 30 && dt == 30) {
             // hy4-flash's BF16 draft experts run on the GPU. Validate their stored
             // planes without claiming that they fit the quantized CPU pool.
-            f.gu_type = f.d_type = 30;
+            f.gu_type = f.up_type = f.d_type = 30;
             f.n_embd = L.n_embd; f.n_ff = L.n_ff;
-            f.gu_row = (size_t) L.n_embd * 2;
+            f.gu_row = f.up_row = (size_t) L.n_embd * 2;
             f.d_row = (size_t) L.n_ff * 2;
             f.up_off = f.gu_row * (size_t) L.n_ff;
             f.down_off = 2 * f.up_off;
             f.bytes = f.down_off + f.d_row * (size_t) L.n_embd;
-        } else if (!native_fmt((int) gt, (int) dt, L.n_embd, L.n_ff, f, err)) return false;
+        } else if (!native_fmt((int) gt, (int) ut, (int) dt, L.n_embd, L.n_ff, f, err)) return false;
         // The Q2_0 gate/up rows run on thread-local buffers sized by the COMPILED FF (pool.cpp), so a Q2_0
         // layer wider than that would write past them. Q2_0 packs are the compiled geometry's, so this cannot
         // happen today; refusing it here keeps it that way rather than leaving the overrun to be found later.
-        if (q2_native_kernels(f.gu_type) && f.n_ff > FF) {
+        if ((q2_native_kernels(f.gu_type) || q2_native_kernels(f.effective_up_type())) && f.n_ff > FF) {
             err = "native_experts.txt: layer " + std::to_string(l) + " has Q2_0 gate/up of " +
                   std::to_string(f.n_ff) + " rows, and the Q2_0 row buffers hold " + std::to_string(FF);
             return false;

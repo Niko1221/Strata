@@ -787,6 +787,11 @@ bool kv_cache_init_swa(KvCache& c, int n_blocks, int kv_lora, int n_rot, int max
             fill_i32_k<<<(cap + 255) / 256, 256>>>(c.ring_kv_pos[(std::size_t) b], cap, KvCache::kInvalidPos);
         }
     }
+    if (cudaStreamSynchronize(0) != cudaSuccess) {
+        err = "kv_cache_init: clear sync failed";
+        free_cache_buffers(c);
+        return false;
+    }
     if (c.q8) std::fprintf(stderr, "HY4_FLASH_KV_Q8 enabled: %d blocks x %d positions\n", n_blocks, max_tokens);
     else if (format == kKvQ5 || format == kKvQ4 || format == kKvNvfp4)
         std::fprintf(stderr, "HY4_FLASH_KV_%s enabled: %d blocks x %d positions\n", kv_format_name(format), n_blocks, max_tokens);

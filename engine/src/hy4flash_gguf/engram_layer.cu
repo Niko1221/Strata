@@ -294,7 +294,9 @@ void engram_layer(const float* x, const float* rows, const float* valid, const E
                r, w.lookup_norm, valid, head_dim, columns, r);
 
     // One fused key/value projection of the flattened lookup, then its bias.
-    const MatIn look = mat_stage(mc, r, q8, head_dim * columns, n_tok, stream, kSiteEngramKV);
+    const MatIn look = (own::fused_norm_quant_enabled() && (w.kv_type == 0 || w.kv_type == 30))
+                           ? mat_staged(mc, r, nullptr, head_dim * columns, n_tok, stream, kSiteEngramKV)
+                           : mat_stage(mc, r, q8, head_dim * columns, n_tok, stream, kSiteEngramKV);
     mat_apply(look, w.kv_type, w.kv, kv, head_dim * columns, n_embd * (hc + 1), n_tok, stream,
               kSiteEngramKV);
     launch_pdl(add_kv_bias_k, grid_for((long long) n_embd * (hc + 1) * n_tok), kBlock, 0,

@@ -72,7 +72,7 @@ void swiglu_clamp_quantize_act_masked(const float* gate, const float* up, void* 
 /// R never changes any output bit.
 void mmvq_set_rows_per_warp(int r);
 
-/// Q4_K, Q6_K, Q8_0.
+/// Supported quantised weight types (Q8_0, Q2_K..Q6_K, IQ2_XXS..IQ4_XS, IQ4_NL, MXFP4, NVFP4).
 bool mmvq_supported(int type) noexcept;
 /// Bytes of an [n_out, n_in] weight matrix of `type` (quantised types and F32 / F16 / BF16). Throws on other types.
 std::size_t mmvq_weight_bytes(int type, int n_in, int n_out);
@@ -126,15 +126,43 @@ bool mmvq_window_striped_pair(int type, const void* gate, std::size_t gs, const 
 bool mmvq_window_striped(int type, const void* w, std::size_t ws, const void* x, std::size_t xs, float* y, int ni,
                          int no, int entries, void* stream, const int32_t* ids, int stripes);
 
+/// Opt-in gate for the fused gate+up+SwiGLU+Rule-E activation quantiser (STRATA_HY4_FLASH_FUSED_GU_SWIGLU=1, default 0).
+bool fused_gu_swiglu_enabled() noexcept;
+
+/// Fused gate + up + (optional clamped) SwiGLU + Rule-E decode activation quantiser: 0-ULP bit-exact with
+/// mmvq_pair / mmvq_grouped_pair / mmvq_window_pair followed by swiglu[_clamp]_quantize_act[_masked], eliminating
+/// intermediate gate/up DRAM writes and reads. Writes decode images into `y_q8` (row stride `act_row_size(n_out)`).
+/// `clamp > 0`: gate = min(gate, clamp), up = clamp(up, -clamp, clamp); `clamp <= 0`: unclamped.
+/// Negative `w_index`/`indices` entries leave `y_q8` untouched. Requires `n_out % 32 == 0` and `mmvq_supported(type)`.
+bool mmvq_pair_swiglu_quant(int type, const void* w_gate, const void* w_up, const void* x, void* y_q8,
+                            int n_in, int n_out, int ncols, float clamp, void* stream);
+bool mmvq_grouped_pair_swiglu_quant(int type, const void* w_gate, std::size_t gate_stride,
+                                    const void* w_up, std::size_t up_stride,
+                                    const void* x, std::size_t x_stride, void* y_q8,
+                                    int n_in, int n_out, int n_group, float clamp,
+                                    const int32_t* w_index, void* stream, int grid_cap = 65535);
+bool mmvq_window_pair_swiglu_quant(int type, const void* w_gate, std::size_t gate_stride,
+                                   const void* w_up, std::size_t up_stride,
+                                   const void* x, std::size_t x_stride, void* y_q8,
+                                   int n_in, int n_out, int entries, float clamp,
+                                   const int32_t* indices, int tokens, void* stream);
+
 /// out[t][e] = sum over j < k of parts[t][j][e] * weights[t][j], then + shared[t][e] when `shared`; the first product
 /// rounds, the others accumulate with fma in expert order. parts [n_tok][k][n_embd].
 void moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output, std::int64_t n_embd,
                        std::int64_t k, int n_tok, void* stream);
 
-/// Rows [row0, row0 + rows) of a [?, cols] weight matrix of `type` as F32 (Q4_K, Q6_K, Q8_0, F32, F16, BF16).
+/// Rows [row0, row0 + rows) of a [?, cols] weight matrix of `type` as F32 (all supported quant types plus F32, F16, BF16).
 /// Bitwise the float32 value of the exact formula of FORMAT-SPEC. False (nothing launched) for another type.
 bool dequant_f32(int type, const void* blocks, std::int64_t row0, std::int64_t rows, std::int64_t cols, float* out,
                  void* stream);
+
+/// Gather `n_tok` rows (`d_row_ids[t]` on device, or `single_row` when `d_row_ids == nullptr && n_tok == 1`),
+/// dequantise each row of `cols` values from `type` to F32, and broadcast into `hc` streams of `out` ([cols, hc, n_tok]).
+/// 0-ULP bit-exact with per-token `dequant_f32` + broadcast. False (nothing launched) for unsupported type/shape.
+bool dequant_f32_gather_broadcast(int type, const void* blocks, const std::int32_t* d_row_ids,
+                                  std::int64_t single_row, int n_tok, std::int64_t cols, int hc,
+                                  float* out, void* stream);
 
 /// y[c][o] = sum_i x[c][i] * bf16(w[o][i]) in fp32 (one fma chain a lane, fixed tree), c < ncols. n_in even.
 void bf16_gemv(const float* x, const std::uint16_t* w, float* y, std::int64_t n_in, std::int64_t n_out, void* stream);

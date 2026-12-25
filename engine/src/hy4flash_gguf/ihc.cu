@@ -199,10 +199,20 @@ void hc_pre(const float* x, const void* fn, const float* scale, const float* bas
     float* norm = static_cast<float*>(scratch);
     void* q8 = static_cast<void*>(norm + (std::size_t) hc_width * n_tok);
 
-    // The norm in F32, then the activation image from it (two launches; the fused rms + quantise of the old
-    // kernels is gone with the code it was written against).
-    hc_flat_rms(x, norm, hc_width, n_tok, rms_eps, stream);
-    own::quantize_act(norm, q8, hc_width, n_tok, stream);
+    // The norm in F32, then the activation image from it. Under STRATA_HY4_FLASH_FUSED_NORM_QUANT=1:
+    // - F32 (0) / BF16 (30) hc_*_fn never reads q8 (mat.cu), eliminating 85 dead quantize_act(12288) launches/tok.
+    // - Quantised hc_*_fn fuses RMS norm + Rule-E quantisation into a single 0-ULP bit-exact launch.
+    if (own::fused_norm_quant_enabled()) {
+        if (fn_type == 0 || fn_type == 30) {
+            hc_flat_rms(x, norm, hc_width, n_tok, rms_eps, stream);
+            q8 = nullptr;
+        } else {
+            own::rms_norm_quantize_act(x, nullptr, norm, q8, n_tok, hc_width, rms_eps, stream);
+        }
+    } else {
+        hc_flat_rms(x, norm, hc_width, n_tok, rms_eps, stream);
+        own::quantize_act(norm, q8, hc_width, n_tok, stream);
+    }
     float* normed = norm;
     // The shared pair, not a matvec of our own: Q4_K is type 12 in the engine's stable-id table. The Q8_1
     // came from the fused kernel above, so only the FP16 image is made here.
