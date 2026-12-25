@@ -18,6 +18,7 @@
 #endif
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -363,8 +364,9 @@ struct Kv5Lanes {
     constexpr void step() { if (++head == hg) { head = 0; ++token; } }
 };
 
-template <int D_, int W_, int L_>
+template <int D_, int W_, int L_, bool Gqa16_>
 struct Kv5Cfg {
+    static constexpr bool Gqa16 = Gqa16_;
     static constexpr int D = D_, W = W_, L = L_, B = D / 32;
     static constexpr int NB = W / L, CR = NB * 32;
     static constexpr int VT = L * B, S = W / VT;
@@ -407,6 +409,23 @@ KV5_FN Kv5Win kv5_lane_window(const Kv5Args& a, int tile) {
     return w;
 }
 
+// Quantize a single 32-channel block identically for both query layouts.
+KV5_FN es::simd<uint32_t, 16> kv5_query_block(const float* input, float qs, float& scale) {
+    es::simd<float, 32> x = ld_cached<float, 32>(reinterpret_cast<const uint8_t*>(input));
+    const float amax = es::hmax<float>(es::simd<float, 32>(es::abs(x)));
+    es::simd<float, 1> d(amax * (1.0f / 32767.0f)), id(0.0f);
+    if (amax > 1e-30f) id = es::inv(d);
+    else d = 0.0f;
+    es::simd<int, 32> q = es::rnde<float>(es::simd<float, 32>(x * static_cast<float>(id[0])));
+    es::simd<int8_t, 32> hi = es::simd<int, 32>(q >> 8);
+    es::simd<uint8_t, 32> lo = es::simd<int, 32>(q & 255);
+    scale = static_cast<float>(d[0]) * qs;
+    es::simd<uint32_t, 16> pack;
+    pack.template select<8, 1>(0) = hi.template bit_cast_view<uint32_t>();
+    pack.template select<8, 1>(8) = lo.template bit_cast_view<uint32_t>();
+    return pack;
+}
+
 template <class C>
 KV5_FN void kv5_pack_queries(const Kv5Args& a, int g, int tile, int lt, int b) {
     es::simd<uint32_t, 256> w(0u);
@@ -415,24 +434,35 @@ KV5_FN void kv5_pack_queries(const Kv5Args& a, int g, int tile, int lt, int b) {
     Kv5Lanes n(a, tile);
     urange<16>([&](auto i) KV5_LAMBDA {
         if (n.tok() >= 0) {
-            es::simd<float, 32> x = ld_cached<float, 32>(
-                reinterpret_cast<const uint8_t*>(a.q + ((static_cast<size_t>(n.token) * a.H + g * n.hg + n.head) * C::D) + b * 32));
-            const float amax = es::hmax<float>(es::simd<float, 32>(es::abs(x)));
-            es::simd<float, 1> d(amax * (1.0f / 32767.0f)), id(0.0f);
-            if (amax > 1e-30f) id = es::inv(d);
-            else d = 0.0f;
-            es::simd<int, 32> q = es::rnde<float>(es::simd<float, 32>(x * static_cast<float>(id[0])));
-            es::simd<int8_t, 32> hi = es::simd<int, 32>(q >> 8);
-            es::simd<uint8_t, 32> lo = es::simd<int, 32>(q & 255);
-            w.template select<8, 16>(i) = hi.template bit_cast_view<uint32_t>();
-            w.template select<8, 16>(128 + i) = lo.template bit_cast_view<uint32_t>();
-            dq.template select<1, 1>(i) = es::simd<float, 1>(d * qs);
+            const auto* q = a.q + (static_cast<size_t>(n.token) * a.H + g * n.hg + n.head) * C::D;
+            float scale;
+            w.template select<16, 16>(i) = kv5_query_block(q + b * 32, qs, scale);
+            dq[i] = scale;
         }
         n.step();
     });
     const uint32_t at = static_cast<uint32_t>(C::QRY + lt * C::QB);
     slm_put<256>(at + static_cast<uint32_t>(b * C::QS), w);
     slm_put_f32<16>(at + static_cast<uint32_t>(C::B * C::QS + b * 64), dq);
+}
+
+// All 16 heads in this tile belong to one token. Use all 32 work items
+// to fill the same SLM layout as kv5_pack_queries. Each work item packs
+// one 32-channel block for two heads.
+template <class C>
+KV5_FN void kv5_pack_gqa16(const Kv5Args& a, int g, int row, int id) {
+    static_assert(C::D == 128 && C::W == 32 && C::L == 1);
+    const int block = id % 4;
+    const auto* q = a.q + (static_cast<size_t>(row) * a.H + g * 16) * C::D;
+    urange<2>([&](auto i) KV5_LAMBDA {
+        const int head = (id / 4) * 2 + i;
+        float scale;
+        auto pack = kv5_query_block(q + head * C::D + block * 32, a.scale * 1.44269504f, scale);
+        const uint32_t col = C::QRY + block * C::QS + head * 4;
+        es::slm_scatter<uint32_t, 16>(es::simd<uint32_t, 16>(col, 64), pack);
+        es::slm_block_store<float, 1>(C::QRY + C::B * C::QS + block * 64 + head * 4,
+                                      es::simd<float, 1>(scale));
+    });
 }
 
 template <class C>
@@ -455,7 +485,8 @@ KV5_FN void kv5_scores(es::simd<float, 512>& s, const uint8_t* tile, int lt, es:
         const uint32_t at = static_cast<uint32_t>(C::QRY + lt * C::QB);
         es::simd<uint32_t, 256> qw = slm_run<256>(at + static_cast<uint32_t>(b * C::QS));
         es::simd<float, 16> dq = slm_f32<16>(at + static_cast<uint32_t>(C::B * C::QS + b * 64)) * kUnit;
-        constexpr bool Once = (C::L == 1);
+        // Neighboring query rows reuse the same compressed K and V blocks.
+        constexpr bool Once = (C::L == 1 && !C::Gqa16);
         es::simd<float, 32> sk = Kv5Codec::to_float(ld_run<16, Once>(tile + scales_at(b)));
         Kv5Codec::Codes codes = ld_run<kCodesB / 4, Once>(tile + codes_at(C::D, b));
         urange<2>([&](auto h) KV5_LAMBDA {
@@ -589,15 +620,15 @@ KV5_FN es::simd<float, 16> kv5_norm(es::simd<float, 16> sum) {
     return n;
 }
 
-template <int D>
-KV5_FN void kv5_emit(const Kv5Args& a, int g, int tile, int dv0, es::simd<float, 512> acc, es::simd<float, 16> norm) {
+template <int D, int Width = 32>
+KV5_FN void kv5_emit(const Kv5Args& a, int g, int tile, int dv0, es::simd<float, 16 * Width> acc, es::simd<float, 16> norm) {
     Kv5Lanes n(a, tile);
     urange<16>([&](auto i) KV5_LAMBDA {
         if (n.tok() >= 0) {
-            es::simd<float, 32> r = acc.template select<32, 16>(i);
+            es::simd<float, Width> r = acc.template select<Width, 16>(i);
             const float f = norm[i];
-            st_vec<float, 32>(reinterpret_cast<uint8_t*>(a.y + (static_cast<size_t>(n.token) * a.H + g * n.hg + n.head) * D + dv0),
-                              es::simd<float, 32>(r * f));
+            st_vec<float, Width>(reinterpret_cast<uint8_t*>(a.y + (static_cast<size_t>(n.token) * a.H + g * n.hg + n.head) * D + dv0),
+                                 es::simd<float, Width>(r * f));
         }
         n.step();
     });
@@ -607,37 +638,54 @@ KV5_FN uint8_t* kv5_part_ptr(const Kv5Args& a, int D, int L, int g, int tile, in
     return a.part + ((static_cast<size_t>(g * kv5_lane_groups(a, L) * L + tile)) * a.splits + split) * kv5_part_stride(D);
 }
 
-template <int D, int L>
+template <int D, int L, int Width = 32>
 KV5_FN void kv5_merge_unit(const Kv5Args& a, int g, int tile, int b) {
     es::simd<float, 16> ref(kNone), sum(0.0f);
     for (int s = 0; s < a.splits; ++s) raise<16>(ref, ld_shared<float, 16>(kv5_part_ptr(a, D, L, g, tile, s)));
-    es::simd<float, 512> acc(0.0f);
+    es::simd<float, 16 * Width> acc(0.0f);
     for (int s = 0; s < a.splits; ++s) {
         const uint8_t* p = kv5_part_ptr(a, D, L, g, tile, s);
         es::simd<float, 32> h = ld_shared<float, 32>(p);
         es::simd<float, 16> f = es::exp2(es::simd<float, 16>(es::simd<float, 16>(h.template select<16, 1>(0)) - ref));
         sum += es::simd<float, 16>(h.template select<16, 1>(16)) * f;
-        urange<8>([&](auto i) KV5_LAMBDA {
-            es::simd<float, 64> x = ld_shared<float, 64>(p + 128 + b * 2048 + 256 * i);
+        urange<Width / 4>([&](auto i) KV5_LAMBDA {
+            es::simd<float, 64> x = ld_shared<float, 64>(p + 128 + b * Width * 64 + 256 * i);
             urange<4>([&](auto j) KV5_LAMBDA {
                 acc.template select<16, 1>(64 * i + 16 * j) += es::simd<float, 16>(x.template select<16, 1>(16 * j)) * f;
             });
         });
     }
-    kv5_emit<D>(a, g, tile, b * 32, acc, kv5_norm(sum));
+    kv5_emit<D, Width>(a, g, tile, b * Width, acc, kv5_norm(sum));
 }
 
-template <int D, int W, int L> class KW2Kv5Attn;
+// For GQA-16, finish the segments on the same in-order queue. Each
+// work item handles a disjoint set of channels in single-row split order.
+class KW2Kv5Merge;
+inline void launch_kv5_merge(sycl::queue& q, const Kv5Args& a) {
+    constexpr int Width = 4, blocks = 128 / Width;
+    const size_t n = static_cast<size_t>(a.HKV) * a.M * blocks;
+    q.parallel_for<KW2Kv5Merge>(sycl::nd_range<1>(n, 8),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            const int id = static_cast<int>(it.get_global_linear_id());
+            const int pair = id / blocks;
+            kv5_merge_unit<128, 1, Width>(a, pair % a.HKV, pair / a.HKV, id % blocks);
+        });
+}
+
+template <int D, int W, int L, bool Gqa16> class KW2Kv5Attn;
 class KW2Kv5Append;
 
-template <int D, int W, int L>
+template <int D, int W, int L, bool Gqa16>
 inline void launch_kv5_attn_t(sycl::queue& q, const Kv5Args& a) {
-    using C = Kv5Cfg<D, W, L>;
+    using C = Kv5Cfg<D, W, L, Gqa16>;
+    // splits_for produces powers of two. Keep the 64-bit products when
+    // computing segment boundaries, even for long contexts.
+    const int split_shift = std::countr_zero(static_cast<unsigned>(a.splits));
     const size_t n_groups = static_cast<size_t>(a.HKV) * static_cast<size_t>(kv5_lane_groups(a, L)) * static_cast<size_t>(a.splits);
 #if GLIMMER_KV5_GRF_PROPS
     auto props = sx::properties{sycl::ext::intel::experimental::grf_size<128>};
 #endif
-    q.parallel_for<KW2Kv5Attn<D, W, L>>(
+    q.parallel_for<KW2Kv5Attn<D, W, L, Gqa16>>(
         sycl::nd_range<1>(n_groups * static_cast<size_t>(W), static_cast<size_t>(W)),
 #if GLIMMER_KV5_GRF_PROPS
         props,
@@ -647,34 +695,48 @@ inline void launch_kv5_attn_t(sycl::queue& q, const Kv5Args& a) {
             const int wg = static_cast<int>(it.get_group(0));
             const int id = static_cast<int>(it.get_local_id(0));
             constexpr int B = C::B, NB = C::NB, VT = C::VT, S = C::S;
-            const int nlg = kv5_lane_groups(a, L);
+            const int nlg = Gqa16 ? a.M : kv5_lane_groups(a, L);
             const int lg = wg % nlg;
-            const int split = (wg / nlg) % a.splits;
-            const int g = wg / nlg / a.splits;
+            const int split = (wg / nlg) & (a.splits - 1);
+            const int g = (wg / nlg) >> split_shift;
             const int tile0 = lg * L, lt = id / NB, kb = id % NB;
 
-            for (int u = id; u < L * B; u += W) kv5_pack_queries<C>(a, g, tile0 + u / B, u / B, u % B);
-            Kv5Win w = kv5_lane_window(a, tile0 + lt);
-            if (kb == 0) {
-                es::simd<int, 4> r(0);
-                r.template select<1, 1>(0) = w.first;
-                r.template select<1, 1>(1) = w.last;
-                slm_put<4>(static_cast<uint32_t>(C::WIN + lt * 16), es::simd<uint32_t, 4>(r.template bit_cast_view<uint32_t>()));
-            }
-            es::barrier();
+            Kv5Win w;
+            int first, last;
+            if constexpr (Gqa16) {
+                kv5_pack_gqa16<C>(a, g, tile0, id);
+                last = a.pos0 + tile0 + 1;
+                first = a.sw_win > 0 && last > a.sw_win ? last - a.sw_win : 0;
+                w.first = w.lo_max = first;
+                w.last = w.hi_min = last;
+                w.lo = first;
+                w.hi = last;
+                es::barrier();
+            } else {
+                for (int u = id; u < L * B; u += W) kv5_pack_queries<C>(a, g, tile0 + u / B, u / B, u % B);
+                w = kv5_lane_window(a, tile0 + lt);
+                if (kb == 0) {
+                    es::simd<int, 4> r(0);
+                    r.template select<1, 1>(0) = w.first;
+                    r.template select<1, 1>(1) = w.last;
+                    slm_put<4>(static_cast<uint32_t>(C::WIN + lt * 16), es::simd<uint32_t, 4>(r.template bit_cast_view<uint32_t>()));
+                }
+                es::barrier();
 
-            int first = 0x7FFFFFFF, last = 0;
-            for (int t = 0; t < L; ++t) {
-                es::simd<uint32_t, 4> r = slm_run<4>(static_cast<uint32_t>(C::WIN + t * 16));
-                const int lo = static_cast<int>(static_cast<uint32_t>(r[0]));
-                const int hi = static_cast<int>(static_cast<uint32_t>(r[1]));
-                first = lo < first ? lo : first;
-                last  = hi > last  ? hi : last;
+                first = 0x7FFFFFFF;
+                last = 0;
+                for (int t = 0; t < L; ++t) {
+                    es::simd<uint32_t, 4> r = slm_run<4>(static_cast<uint32_t>(C::WIN + t * 16));
+                    const int lo = static_cast<int>(static_cast<uint32_t>(r[0]));
+                    const int hi = static_cast<int>(static_cast<uint32_t>(r[1]));
+                    first = lo < first ? lo : first;
+                    last  = hi > last  ? hi : last;
+                }
             }
             const int t0 = first < last ? first / 32 : 0;
             const int nt = first < last ? (last + 31) / 32 - t0 : 0;
-            const int c0 = t0 + static_cast<int>(static_cast<int64_t>(nt) * split / a.splits);
-            const int c1 = t0 + static_cast<int>(static_cast<int64_t>(nt) * (split + 1) / a.splits);
+            const int c0 = t0 + static_cast<int>((static_cast<int64_t>(nt) * split) >> split_shift);
+            const int c1 = t0 + static_cast<int>((static_cast<int64_t>(nt) * (split + 1)) >> split_shift);
             const uint8_t* k = a.k + static_cast<size_t>(g) * head_stride(D, a.cap);
             const uint8_t* v = a.v + static_cast<size_t>(g) * head_stride(D, a.cap);
             const int s = id / VT, vt = id % VT, b = vt % B, lv = vt / B;
@@ -703,7 +765,7 @@ inline void launch_kv5_attn_t(sycl::queue& q, const Kv5Args& a) {
                     sum += es::simd<float, 16>(r.template select<16, 1>(16)) * e;
                     if (!(es::hmax<float>(e) > kNothing)) continue;
                     const uint8_t* tile = v + static_cast<size_t>(c + j) * tile_bytes(D);
-                    Kv5Codec::Codes codes = ld_run<kCodesB / 4, L == 1>(tile + codes_at(D, b));
+                    Kv5Codec::Codes codes = ld_run<kCodesB / 4, L == 1 && !Gqa16>(tile + codes_at(D, b));
                     Kv5Weights x = kv5_weights(ld_cached<uint32_t, 16>(tile + scales_at(b)),
                                                static_cast<uint32_t>(C::P + (lv * NB + j) * 1024),
                                                static_cast<uint32_t>(C::MAG + j * 128));
@@ -750,8 +812,9 @@ inline void launch_kv5_attn_t(sycl::queue& q, const Kv5Args& a) {
                 urange<8>([&](auto i) KV5_LAMBDA {
                     st_shared<float, 64>(p + 128 + b * 2048 + 256 * i, es::simd<float, 64>(acc.template select<64, 1>(64 * i)));
                 });
-                fence_shared();
+                if constexpr (!Gqa16) fence_shared();
             }
+            if constexpr (Gqa16) return;
             es::barrier();
             int32_t* done = a.done + g * nlg + lg;
             if (id == 0) {
@@ -893,7 +956,8 @@ inline bool launch_kv5_solo_attention(sycl::queue& q,
     // Match the one-token split count so verification uses the same FP32
     // merge order regardless of the number of proposals.
     constexpr int min_cells = 512;
-    const bool decode = T <= 64 && n_head == 16 * n_kv;
+    const bool gqa16 = n_head == 16 * n_kv;
+    const bool decode = T <= 64 && gqa16;
     const int groups = decode ? n_kv : n_kv * kv5_lane_groups(a, L);
     auto splits_for = [&](int end) {
         const int cells = sw_win > 0 ? std::min(end, sw_win) : end;
@@ -908,8 +972,9 @@ inline bool launch_kv5_solo_attention(sycl::queue& q,
         // and two KV heads). Smaller batches preserve each row's split count.
         if (decode) a.M = std::min(T, 16);
         Kv5Scratch& sc = scratch_of(dev);
+        // Only the in-kernel merge needs a last-arrival counter.
         while (!sc.ensure(q, kv5_part_bytes(a, L, head_dim),
-                          static_cast<size_t>(n_kv) * kv5_lane_groups(a, L))) {
+                          gqa16 ? 0 : static_cast<size_t>(n_kv) * kv5_lane_groups(a, L))) {
             if (!decode || a.M == 1) return false;
             a.M /= 2;
         }
@@ -929,7 +994,12 @@ inline bool launch_kv5_solo_attention(sycl::queue& q,
             // A window of at most 64 tokens can cross just one boundary.
             if (a.splits < max_splits) a.M = std::min(a.M, min_cells * max_splits - a.pos0 - 1);
         }
-        launch_kv5_attn_t<128, W, L>(q, a);
+        if (gqa16) {
+            launch_kv5_attn_t<128, W, L, true>(q, a);
+            if (a.splits > 1) launch_kv5_merge(q, a);
+        } else {
+            launch_kv5_attn_t<128, W, L, false>(q, a);
+        }
     }
     return true;
 }

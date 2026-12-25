@@ -213,10 +213,11 @@ void test_kv5_causal(sycl::queue& q) {
     auto* kc = sycl::aligned_alloc_device<uint8_t>(256, bytes, q);
     auto* vc = sycl::aligned_alloc_device<uint8_t>(256, bytes, q);
     auto alloc = [&](size_t n) { return sycl::aligned_alloc_device<float>(256, n, q); };
-    auto* queries = alloc(max_rows * q_stride);
+    constexpr int prefill = 65; // First chunk beyond the verification range.
+    auto* queries = alloc(2 * prefill * q_stride);
     auto* keys = alloc(cap * kv_stride);
     auto* values = alloc(cap * kv_stride);
-    auto* output = alloc(max_rows * q_stride);
+    auto* output = alloc(2 * prefill * q_stride);
     if (!kc || !vc || !queries || !keys || !values || !output) throw std::bad_alloc();
     std::mt19937 rng(10236);
     std::vector<float> tmp(cap * kv_stride);
@@ -277,6 +278,35 @@ void test_kv5_causal(sycl::queue& q) {
             const auto single = attn(pos, t, true);
             diff(single, attn(pos, t, false), "kv5_t" + std::to_string(t) + "_pos" + std::to_string(pos));
         }
+    }
+    // Duplicate every group of 16 queries to exercise the generic GQA-32
+    // kernel on identical inputs. At position 4096 the split count for
+    // a single query is eight in both paths. Prefill uses one split.
+    constexpr int group = 16 * D;
+    std::vector<float> input(prefill * q_stride), twice(2 * input.size());
+    for (auto& x : input) x = (static_cast<int>(rng() % 20001) - 10000) * 0.00017f;
+    for (size_t i = 0; i < input.size(); i += group) {
+        std::copy_n(input.data() + i, group, twice.data() + 2 * i);
+        std::copy_n(input.data() + i, group, twice.data() + 2 * i + group);
+    }
+    auto run = [&](int rows, int heads, const std::vector<float>& x) {
+        std::vector<float> y(rows * heads * D);
+        q.memcpy(queries, x.data(), y.size() * sizeof(float));
+        q.memset(output, heads == H ? 0x55 : 0xaa, y.size() * sizeof(float));
+        if (!launch_w2_kv5_solo_attention(q, queries, kc, vc, output, 4096, rows, heads, HKV, D,
+                                           0, cap, 1.0f / std::sqrt(float(D))))
+            throw std::runtime_error("Q5_0 attention did not dispatch");
+        q.memcpy(y.data(), output, y.size() * sizeof(float)).wait_and_throw();
+        return y;
+    };
+    for (int rows : {1, prefill}) {
+        const auto result = run(rows, H, input);
+        const auto ref = run(rows, 2 * H, twice);
+        bool ok = true;
+        for (size_t i = 0; i < result.size(); i += group)
+            for (int copy = 0; copy < 2; ++copy)
+                ok &= std::memcmp(result.data() + i, ref.data() + 2 * i + copy * group, group * sizeof(float)) == 0;
+        report(rows == 1 ? "kv5_gqa16_split" : "kv5_gqa16_prefill", ok);
     }
     for (auto* p : {queries, keys, values, output}) sycl::free(p, q);
     sycl::free(kc, q);
