@@ -79,7 +79,7 @@ class MetadataAndReleaseGate(unittest.TestCase):
         data = json.loads(F.SOURCES_FILE.read_text(encoding="utf-8"))
         self.assertIs(data["gsqrco_released"], True)
         self.assertEqual(len(data["gsqrco_sources"]), 1)
-        self.assertIn("ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/113bcf6123acaa456a3cba0e9427f029387358e4", data["gsqrco_sources"][0]["base"])
+        self.assertIn("ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/e91443894077fb5c48c426c242fe05e277bf9137", data["gsqrco_sources"][0]["base"])
         self.assertTrue(F.gsqrco_released())
         srcs = F.gsqrco_sources(env={})
         self.assertEqual(len(srcs), 1)
