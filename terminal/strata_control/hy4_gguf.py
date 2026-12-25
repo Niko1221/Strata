@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import time
 from pathlib import Path
 
 FAMILY = "hy4-flash"
@@ -189,11 +190,23 @@ def default_vision_mode(vram_gib: float | None, *, unified: bool = False) -> str
     return "gpu" if float(vram_gib) >= VISION_GPU_VRAM_MIN_GIB else "cpu"
 
 
+# runs_here is asked at every look at the model tables (hundreds of times in one `strata launch`), and on AMD each probe runs rocminfo (about a second with two
+# cards): the answer is kept this long.  Another STRATA backend variable or saved choice asks again at once.
+PROBE_SECONDS = 60.0
+_PROBED: tuple | None = None                             # (what the answer depends on, when it was asked, the backend)
+
+
 def runs_here() -> bool:
     """Whether Hy4.1-Flash GGUF can run on this computer: supported across all 4 GPU vendors (CUDA, HIP, Metal, SYCL)."""
     from strata_control import engine_component as ec
+    global _PROBED
     try:
-        return ec.detect_backend()[0] in SUPPORTED_BACKENDS
+        key = (ec.detect_backend, os.environ.get(ec.ENV_BACKEND), ec.saved_backend(os.environ))
+        now = time.monotonic()
+        if _PROBED is None or _PROBED[0] != key or now - _PROBED[1] > PROBE_SECONDS:
+            backend = ec.detect_backend()[0]
+            _PROBED = (key, time.monotonic(), backend)
+        return _PROBED[2] in SUPPORTED_BACKENDS
     except Exception:                                    # noqa: BLE001 - a probe that fails means backend not confirmed
         return False
 

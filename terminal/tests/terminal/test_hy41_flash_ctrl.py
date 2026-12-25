@@ -343,6 +343,19 @@ class FourVendorAndSwaFitTests(unittest.TestCase):
             with mock.patch.object(ec, "detect_backend", return_value=(bad, "test")):
                 self.assertFalse(hy4_gguf.runs_here(), bad)
 
+    def test_runs_here_asks_the_gpu_tool_once_not_at_every_look(self):
+        with mock.patch.object(ec, "detect_backend", return_value=("hip", "rocminfo")) as probe, \
+                mock.patch.object(ec, "saved_backend", return_value=None):
+            for _ in range(50):
+                self.assertTrue(hy4_gguf.runs_here())
+            self.assertEqual(probe.call_count, 1)
+            with mock.patch.dict("os.environ", {ec.ENV_BACKEND: "cuda"}):          # another word: asked again at once
+                hy4_gguf.runs_here()
+            self.assertEqual(probe.call_count, 2)
+            with mock.patch.object(hy4_gguf, "PROBE_SECONDS", -1.0):                # an old answer: asked again
+                hy4_gguf.runs_here()
+            self.assertEqual(probe.call_count, 3)
+
     def test_swa_ring_kv_exact_budget_and_metal_cap_lifted(self):
         kv_fp16 = hy4_fit.swa_ring_kv_gib(131072, "fp16")
         kv_q8 = hy4_fit.swa_ring_kv_gib(131072, "int8")
