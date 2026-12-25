@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace strata::core {
 
@@ -68,6 +69,68 @@ inline int64_t kv_ensure_pick_cold_victim(const KvColdCandidate* cold, size_t n,
 /// `#2090`'s earlier-loan fallback must stay at or above `kvg_top` so prompt buffers never relayout into unmapped VMM pages.
 inline int64_t kv_lend_min_first(int64_t lend_keep, bool kvg_from_cache, int64_t kvg_lo, int64_t kvg_top) {
     return (kvg_from_cache && kvg_lo < kvg_top) ? std::max<int64_t>(lend_keep, kvg_top) : lend_keep;
+}
+
+/// Whether `kvg_trim` should move a tail slot's current occupant back into a reclaimed front slot (`m.src`):
+/// only when the tail slot is strictly larger than the front slot (`dst_room > src_room`, avoiding wasted D2D
+/// copies on uniform-layer models and preventing capacity downgrades across repeated grow/trim cycles) and the
+/// current occupant's blob fits inside the reclaimed front slot.
+inline bool kv_trim_should_undo_move(uint64_t src_room, uint64_t dst_room, uint64_t occupant_blob_bytes) {
+    return dst_room > src_room && occupant_blob_bytes > 0 && occupant_blob_bytes <= src_room;
+}
+
+// A partial trim can put small experts in large slots without a matching recorded move.
+// Once every slot is mapped, fill remaining holes by moving residents into smaller slots.
+// A negative source means a load from the expert source. Replay in order on one stream.
+struct KvRefillMove {
+    int32_t expert, src, dst;
+};
+
+template<class Room, class Bytes>
+std::vector<KvRefillMove> kv_full_refill(const std::vector<int32_t>& resident, int64_t slots,
+                                         Room room, Bytes bytes) {
+    std::vector<KvRefillMove> plan;
+    if (slots != (int64_t) resident.size() ||
+        std::none_of(resident.begin(), resident.end(), [](int32_t s) { return s < 0; })) return plan;
+
+    std::vector<int32_t> owner(resident.size(), -1);
+    std::vector<uint8_t> placed(resident.size(), 0);
+    for (size_t i = 0; i < resident.size(); ++i) {
+        const int32_t s = resident[i];
+        if (s < 0) continue;
+        if (s >= slots || owner[s] >= 0) return {};
+        owner[s] = (int32_t) i;
+    }
+    for (int32_t hole = 0; hole < slots; ++hole) {
+        if (owner[hole] >= 0) continue;
+        int32_t dst = hole;
+        for (;;) {
+            const uint64_t cap = room(dst);
+            // Each hop strictly increases capacity. Stop as soon as a missing expert fits.
+            int32_t fit = -1;
+            for (size_t i = 0; i < resident.size(); ++i) {
+                if (resident[i] >= 0 || placed[i] || !bytes(i) || bytes(i) > cap) continue;
+                if (fit < 0 || bytes(i) > bytes(fit)) fit = (int32_t) i;
+            }
+            if (fit >= 0) {
+                plan.push_back({fit, -1, dst});
+                owner[dst] = fit;
+                placed[fit] = 1;
+                break;
+            }
+            int32_t donor = -1;
+            for (int32_t s = 0; s < slots; ++s) {
+                if (owner[s] < 0 || room(s) <= cap || (donor >= 0 && room(s) <= room(donor))) continue;
+                if (kv_trim_should_undo_move(cap, room(s), bytes(owner[s]))) donor = s;
+            }
+            if (donor < 0) return {};
+            plan.push_back({owner[donor], donor, dst});
+            owner[dst] = owner[donor];
+            owner[donor] = -1;
+            dst = donor;
+        }
+    }
+    return plan;
 }
 
 }  // namespace strata::core
