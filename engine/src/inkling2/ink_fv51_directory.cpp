@@ -72,6 +72,9 @@ Directory Directory::read(std::span<const uint8_t> header, uint64_t file_size) {
         if (kind == "array" || kind == "const") {
             entry.dtype = fields[3].str();
             entry.metadata = fields[4];
+        } else if (fields.a.size() > 3 && fields[3].t == JVal::OBJ) {
+            // side_v51 / vocab entries carry their descriptor object in fields[3]
+            entry.metadata = fields[3];
         }
         auto key = std::make_pair(fields[0].str(), fields[1].str());
         if (!result.entries_.emplace(std::move(key), std::move(entry)).second) {

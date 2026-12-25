@@ -27,12 +27,6 @@ struct Expert {
 
 class Directory {
 public:
-    static Directory read(std::span<const uint8_t> header, uint64_t file_size);
-    Expert expert(std::span<const uint8_t> mapped_file, unsigned layer,
-                  bool gate_up, unsigned expert_id) const;
-    size_t entry_count() const noexcept { return entries_.size(); }
-
-private:
     struct Entry {
         std::string kind;
         std::string dtype;
@@ -40,6 +34,22 @@ private:
         JVal metadata;
     };
 
+    static Directory read(std::span<const uint8_t> header, uint64_t file_size);
+    Expert expert(std::span<const uint8_t> mapped_file, unsigned layer,
+                  bool gate_up, unsigned expert_id) const;
+    size_t entry_count() const noexcept { return entries_.size(); }
+    uint64_t file_size() const noexcept { return file_size_; }
+
+    // Direct access for the native FV51 model source (ink_fv51_source.cpp): any
+    // manifest entry by section/name, without the expert-shape checks above.
+    const Entry& entry(const std::string& section, const std::string& name) const {
+        return get(section, name);
+    }
+    bool has_entry(const std::string& section, const std::string& name) const {
+        return entries_.find({section, name}) != entries_.end();
+    }
+
+private:
     const Entry& get(const std::string& section, const std::string& name) const;
     uint64_t file_size_ = 0;
     std::map<std::pair<std::string, std::string>, Entry> entries_;

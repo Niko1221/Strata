@@ -120,7 +120,7 @@ add_library(strata_inkling_core STATIC
 )
 option(STRATA_INK_EXPERIMENTAL_FV51 "Build experimental FV51 inspection and projection primitives" OFF)
 if(STRATA_INK_EXPERIMENTAL_FV51)
-  target_sources(strata_inkling_core PRIVATE ink_fv51_directory.cpp ink_fv51_host.cpp)
+  target_sources(strata_inkling_core PRIVATE ink_fv51_directory.cpp ink_fv51_host.cpp ink_fv51_source.cpp)
 endif()
 target_include_directories(strata_inkling_core PUBLIC
   ${_ink_engine_root}/include
