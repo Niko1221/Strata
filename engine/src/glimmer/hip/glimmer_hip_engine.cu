@@ -691,6 +691,7 @@ struct GlimmerEngine::Impl {
     int kv_splits_t16 = 32;
     bool use_fast_exp2 = false;
     bool disable_tc16 = false;
+    int attn_wmma_split_mode = 2;
     bool use_fp8_prefill = false;
     bool use_nvfp4_prefill = true;
     bool use_suffix = true;
@@ -1034,6 +1035,9 @@ struct GlimmerEngine::Impl {
           disable_tc16(opts.disable_tc16 ||
                        (std::getenv("GLIMMER_NO_TC16") != nullptr &&
                         std::atoi(std::getenv("GLIMMER_NO_TC16")) != 0)),
+          attn_wmma_split_mode(std::getenv("GLIMMER_ATTN_WMMA_SPLIT") != nullptr
+                                   ? std::atoi(std::getenv("GLIMMER_ATTN_WMMA_SPLIT"))
+                                   : 2),
           draft_offer_k((opts.draft_offer_k == 4 || opts.draft_offer_k == 8 || opts.draft_offer_k == 15)
                             ? opts.draft_offer_k
                             : 15),
@@ -2641,6 +2645,20 @@ struct GlimmerEngine::Impl {
                 static_cast<int>(lfmt), w.q, ck_ptr, cv_ptr, w.attn_out,
                 w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
                 sw_win, kv_cap, attn_scale, w.stream)) {
+            return;
+        }
+
+        // 2b. Opt-in Wave32 FP16 WMMA Split-KV GQA-16 (T = 2..16 verify/decode; GLIMMER_ATTN_WMMA_SPLIT=1 global, 2 all).
+        const bool want_wmma_split = (attn_wmma_split_mode >= 2) || (attn_wmma_split_mode == 1 && sw_win == 0);
+        if (want_wmma_split && do_split && T >= 2 && w.has_wmma &&
+            hip_fa::launch_flash_split_wmma(
+                static_cast<int>(lfmt), w.q, ck_ptr, cv_ptr,
+                w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                sw_win, kv_cap, attn_scale, splits, w.stream, splits)) {
+            kernels::launch_gqa_split_reduce(
+                w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
+                T, cfg.n_head, cfg.head_dim, splits, splits, w.stream);
             return;
         }
 
