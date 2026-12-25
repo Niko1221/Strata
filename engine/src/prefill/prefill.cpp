@@ -10051,7 +10051,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const bool dual_coda_m = false;
 #endif
                         const bool steered_m = strata::kernels::cvec().covers(l);
-                        const bool fuse_m = !gr_unfused() && !loop_mat_m && next_ex_m && !(nl_m == 1 && ple_on) && !steered_m;
+                        const bool fuse_m = !gr_unfused() && !loop_mat_m && next_ex_m && !(nl_m == 1 && ple_on) && (!steered_m || cvec_fuse());
                         auto ranges_overlap = [](const void* a, size_t asz, const void* b, size_t bsz) -> bool {
                             if (!a || !b || asz == 0 || bsz == 0) return false;
                             const uintptr_t a0 = reinterpret_cast<uintptr_t>(a), a1 = a0 + asz;
@@ -10171,7 +10171,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
                         !xf16;
 #endif
-                    if (!cv_fused && !m.xn16_lo && xf16_ok && !pf_hcdown() && pf_fuse_inject_mode() > 0 && T >= 64 && inj_alt != nullptr) {
+                    if (!m.xn16_lo && xf16_ok && !pf_hcdown() && pf_fuse_inject_mode() > 0 && T >= 64 && inj_alt != nullptr) {
                         const core::WeightRef* cand = need(vn, half == 0 ? "hc_ffn_inject.weight" : "hc_attn_inject.weight", err);
                         if (!cand) return false;
                         if (cand->kind == core::WeightKind::Bf16InF32 && cand->data && cand->q8_scale == nullptr &&
@@ -10214,10 +10214,46 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                      std::memcmp(a.data(), b.data(), a.size() * 4) ? "DIFFERS" : "identical",
                                      std::memcmp(ra.data(), rb.data(), ra.size() * 4) ? "DIFFERS" : "identical",
                                      std::memcmp(xa.data(), xb.data(), xa.size() * 2) ? "DIFFERS" : "identical");
-                    } else
-                    gr_write_cvec_norm_rs(m.R, m.bo, inj_cur, HC, cv_dir + l * N, cv_s + l, cv_on,
-                                          strata::kernels::cvec().mode, (const float*) wnn->data, EPS, m.grs, m.xn16,
-                                          T, m.cs, m.xn16_lo, ldx, xf16);
+                    } else {
+                        bool wrote_cv = false;
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                        if (half == 1 && moe_combine_deferred) {
+                            if (win) {
+                                wrote_cv = gr_combine_f32_write_cvec_norm_rs_inject(
+                                    m.R, m.Dm, m.slot_dev, m.w, m.shared, m.sg, inj_cur, HC,
+                                    cv_dir + l * N, cv_s + l, cv_on, strata::kernels::cvec().mode,
+                                    (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs, m.xn16,
+                                    inj_alt, T, m.cs, m.xn16_lo, ldx, xf16, moe_combine_dm16);
+                                if (wrote_cv) { std::swap(inj_cur, inj_alt); inj_ready = true; }
+                            }
+                            if (!wrote_cv) {
+                                wrote_cv = gr_combine_f32_write_cvec_norm_rs(
+                                    m.R, m.Dm, m.slot_dev, m.w, m.shared, m.sg, inj_cur, HC,
+                                    cv_dir + l * N, cv_s + l, cv_on, strata::kernels::cvec().mode,
+                                    (const float*) wnn->data, EPS, m.grs, m.xn16,
+                                    T, m.cs, m.xn16_lo, ldx, xf16, moe_combine_dm16);
+                            }
+                            if (!wrote_cv) {
+                                if (moe_combine_dm16)
+                                    moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
+                                else
+                                    moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, nullptr);
+                            }
+                        }
+                        if (!wrote_cv && win) {
+                            wrote_cv = gr_write_cvec_norm_rs_inject(
+                                m.R, m.bo, inj_cur, HC, cv_dir + l * N, cv_s + l, cv_on, strata::kernels::cvec().mode,
+                                (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs, m.xn16,
+                                inj_alt, T, m.cs, m.xn16_lo, ldx, xf16);
+                            if (wrote_cv) { std::swap(inj_cur, inj_alt); inj_ready = true; }
+                        }
+#endif
+                        if (!wrote_cv) {
+                            gr_write_cvec_norm_rs(m.R, m.bo, inj_cur, HC, cv_dir + l * N, cv_s + l, cv_on,
+                                                  strata::kernels::cvec().mode, (const float*) wnn->data, EPS, m.grs, m.xn16,
+                                                  T, m.cs, m.xn16_lo, ldx, xf16);
+                        }
+                    }
                     normed = true;
                 } else if (wnn) {
                     bool wrote = false;

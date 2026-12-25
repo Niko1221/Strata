@@ -475,7 +475,7 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
 // - Fuses next-half HC inject dot product (xn16 @ w_inj^T) when FUSE_INJ=true (0 atomics, 0 memsets, 0 xn16 re-read).
 // Reloads xv from xs[N] (already in SMEM for exact scalar ss order) after block_sum to keep regs <= 48 and STACK:0.
 // Built on CUDA and on HIP; the HIP launches are R9700-only (STRATA_R9700_Q4=1 on gfx1201), with DM16 and BF16 R16 support.
-template <bool FUSE_INJ, bool FUSE_COMBINE, bool DM16 = false, bool R16 = false>
+template <bool FUSE_INJ, bool FUSE_COMBINE, bool DM16 = false, bool R16 = false, bool FUSE_CVEC = false>
 #if defined(__HIPCC__) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700))
 __global__ void __launch_bounds__(256) gr_write_norm_rs_tok_kernel(
 #else
@@ -496,7 +496,11 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
     uint16_t* __restrict__ xn16,
     uint16_t* __restrict__ xn16_lo,
     float* __restrict__ inj_out,
-    int64_t ldx, int f16img) {
+    int64_t ldx, int f16img,
+    const float* __restrict__ v_l = nullptr,
+    const float* __restrict__ s_l = nullptr,
+    const int* __restrict__ cv_on = nullptr,
+    int cv_mode = 0) {
     static_assert((N & 3) == 0, "gr_write_norm_rs_tok_kernel requires N % 4 == 0");
     constexpr int N4 = N / 4;
     __shared__ float sh[32];
@@ -604,6 +608,9 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
 #pragma unroll
         for (int j = 0; j < HC; ++j) inj_acc[j] = 0.0f;
     }
+    const float cv_s = FUSE_CVEC ? *s_l : 0.0f;
+    const bool cv_steer = FUSE_CVEC && (*cv_on != 0 && cv_s != 0.0f);
+    const float4* cv_v4 = FUSE_CVEC ? reinterpret_cast<const float4*>(v_l) : nullptr;
 
 #pragma unroll 1
     for (int c = 0; c < HC; ++c) {
@@ -654,23 +661,81 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
                     }
                     float4 xv = make_float4(fmaf(bo_v[k].x, sc, rv.x), fmaf(bo_v[k].y, sc, rv.y),
                                             fmaf(bo_v[k].z, sc, rv.z), fmaf(bo_v[k].w, sc, rv.w));
-                    if constexpr (R16) {
-                        const uint16_t b0 = bf(xv.x), b1 = bf(xv.y), b2 = bf(xv.z), b3 = bf(xv.w);
-                        r2[d4] = make_uint2((uint32_t) b0 | ((uint32_t) b1 << 16), (uint32_t) b2 | ((uint32_t) b3 << 16));
-                        xv = make_float4(__uint_as_float((uint32_t) b0 << 16), __uint_as_float((uint32_t) b1 << 16),
-                                         __uint_as_float((uint32_t) b2 << 16), __uint_as_float((uint32_t) b3 << 16));
+                    if constexpr (FUSE_CVEC) {
+                        xv_reg[k] = xv;
                     } else {
-                        r4[d4] = xv;
-                    }
-                    xv_reg[k] = xv;
+                        if constexpr (R16) {
+                            const uint16_t b0 = bf(xv.x), b1 = bf(xv.y), b2 = bf(xv.z), b3 = bf(xv.w);
+                            r2[d4] = make_uint2((uint32_t) b0 | ((uint32_t) b1 << 16), (uint32_t) b2 | ((uint32_t) b3 << 16));
+                            xv = make_float4(__uint_as_float((uint32_t) b0 << 16), __uint_as_float((uint32_t) b1 << 16),
+                                             __uint_as_float((uint32_t) b2 << 16), __uint_as_float((uint32_t) b3 << 16));
+                        } else {
+                            r4[d4] = xv;
+                        }
+                        xv_reg[k] = xv;
 #if defined(__HIPCC__)
-                    ss = fmaf(xv.x, xv.x, ss);
-                    ss = fmaf(xv.y, xv.y, ss);
-                    ss = fmaf(xv.z, xv.z, ss);
-                    ss = fmaf(xv.w, xv.w, ss);
+                        ss = fmaf(xv.x, xv.x, ss);
+                        ss = fmaf(xv.y, xv.y, ss);
+                        ss = fmaf(xv.z, xv.z, ss);
+                        ss = fmaf(xv.w, xv.w, ss);
 #else
-                    reinterpret_cast<float4*>(xs)[d4] = xv;
+                        reinterpret_cast<float4*>(xs)[d4] = xv;
 #endif
+                    }
+                }
+            }
+            if constexpr (FUSE_CVEC) {
+                if (cv_steer) {
+                    if (cv_mode == 0) {
+                        float dot = 0.0f;
+#pragma unroll
+                        for (int k = 0; k < GRW_PER4; ++k) {
+                            const int d4 = V8 ? (2 * tid + k) : (tid + k * 256);
+                            if (d4 < N4) {
+                                const float4 vv = __ldg(cv_v4 + d4);
+                                dot = fmaf(xv_reg[k].x, vv.x, dot);
+                                dot = fmaf(xv_reg[k].y, vv.y, dot);
+                                dot = fmaf(xv_reg[k].z, vv.z, dot);
+                                dot = fmaf(xv_reg[k].w, vv.w, dot);
+                            }
+                        }
+                        const float ds = block_sum(dot, sh) * cv_s;
+#pragma unroll
+                        for (int k = 0; k < GRW_PER4; ++k) {
+                            const int d4 = V8 ? (2 * tid + k) : (tid + k * 256);
+                            if (d4 < N4) {
+                                const float4 vv = __ldg(cv_v4 + d4);
+                                xv_reg[k] = make_float4(fmaf(-ds, vv.x, xv_reg[k].x), fmaf(-ds, vv.y, xv_reg[k].y),
+                                                        fmaf(-ds, vv.z, xv_reg[k].z), fmaf(-ds, vv.w, xv_reg[k].w));
+                            }
+                        }
+                    } else {
+#pragma unroll
+                        for (int k = 0; k < GRW_PER4; ++k) {
+                            const int d4 = V8 ? (2 * tid + k) : (tid + k * 256);
+                            if (d4 < N4) {
+                                const float4 vv = __ldg(cv_v4 + d4);
+                                xv_reg[k] = make_float4(xv_reg[k].x + vv.x, xv_reg[k].y + vv.y,
+                                                        xv_reg[k].z + vv.z, xv_reg[k].w + vv.w);
+                            }
+                        }
+                    }
+                }
+#pragma unroll
+                for (int k = 0; k < GRW_PER4; ++k) {
+                    const int d4 = V8 ? (2 * tid + k) : (tid + k * 256);
+                    if (d4 < N4) {
+                        const float4 xv = xv_reg[k];
+                        r4[d4] = xv;
+#if defined(__HIPCC__)
+                        ss = fmaf(xv.x, xv.x, ss);
+                        ss = fmaf(xv.y, xv.y, ss);
+                        ss = fmaf(xv.z, xv.z, ss);
+                        ss = fmaf(xv.w, xv.w, ss);
+#else
+                        reinterpret_cast<float4*>(xs)[d4] = xv;
+#endif
+                    }
                 }
             }
         }
@@ -5675,6 +5740,77 @@ bool gr_combine_f32_write_norm_rs_inject(float* R, const float* Dm, const int32_
             eps, rs, xn16, nullptr, inj_next_out, eff_ldx, f16img ? 1 : 0);
     }
     check("gr_combine_f32_write_norm_rs_inject");
+    return true;
+}
+bool gr_write_cvec_norm_rs_inject(float* R, const float* bo, const float* inj, int64_t inj_ld,
+                                  const float* v_l, const float* s_l, const int* on, int mode,
+                                  const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
+                                  uint16_t* xn16, float* inj_next_out, int64_t T, void* stream,
+                                  uint16_t* xn16_lo, int64_t ldx, bool f16img) {
+#if !defined(__HIPCC__)
+    if (f16img) return false;
+#endif
+    if (T <= 0 || w_inj_next == nullptr || inj_next_out == nullptr || xn16_lo != nullptr || v_l == nullptr) return false;
+    const int64_t eff_ldx = ldx ? ldx : D;
+    if constexpr ((N & 3) != 0) return false;
+    if ((eff_ldx & 3) != 0 || (((uintptr_t) R | (uintptr_t) bo | (uintptr_t) w_norm_next | (uintptr_t) v_l) & 15u) != 0 ||
+        (((uintptr_t) xn16 | (uintptr_t) w_inj_next) & 7u) != 0) return false;
+    gr_write_norm_rs_tok_kernel<true, false, false, false, true><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+        R, bo, nullptr, nullptr, nullptr, nullptr, nullptr, inj, inj_ld, w_norm_next, w_inj_next,
+        eps, rs, xn16, nullptr, inj_next_out, eff_ldx, f16img ? 1 : 0, v_l, s_l, on, mode);
+    check("gr_write_cvec_norm_rs_inject");
+    return true;
+}
+bool gr_combine_f32_write_cvec_norm_rs(float* R, const float* Dm, const int32_t* slot, const float* w,
+                                       const float* shared, const float* sg, const float* inj, int64_t inj_ld,
+                                       const float* v_l, const float* s_l, const int* on, int mode,
+                                       const float* w_norm_next, float eps, float* rs, uint16_t* xn16,
+                                       int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx,
+                                       bool f16img, bool dm16) {
+    if (T <= 0 || xn16_lo != nullptr || v_l == nullptr) return false;
+    const int64_t eff_ldx = ldx ? ldx : D;
+    if constexpr ((N & 3) != 0) return false;
+    if ((eff_ldx & 3) != 0 ||
+        (((uintptr_t) R | (uintptr_t) shared | (uintptr_t) w_norm_next | (uintptr_t) v_l) & 15u) != 0 ||
+        (((uintptr_t) Dm) & (dm16 ? 7u : 15u)) != 0 || (((uintptr_t) xn16) & 7u) != 0) return false;
+    if (dm16) {
+        gr_write_norm_rs_tok_kernel<false, true, true, false, true><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+            R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, nullptr,
+            eps, rs, xn16, nullptr, nullptr, eff_ldx, f16img ? 1 : 0, v_l, s_l, on, mode);
+    } else {
+        gr_write_norm_rs_tok_kernel<false, true, false, false, true><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+            R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, nullptr,
+            eps, rs, xn16, nullptr, nullptr, eff_ldx, f16img ? 1 : 0, v_l, s_l, on, mode);
+    }
+    check("gr_combine_f32_write_cvec_norm_rs");
+    return true;
+}
+bool gr_combine_f32_write_cvec_norm_rs_inject(float* R, const float* Dm, const int32_t* slot, const float* w,
+                                              const float* shared, const float* sg, const float* inj, int64_t inj_ld,
+                                              const float* v_l, const float* s_l, const int* on, int mode,
+                                              const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
+                                              uint16_t* xn16, float* inj_next_out, int64_t T, void* stream,
+                                              uint16_t* xn16_lo, int64_t ldx, bool f16img, bool dm16) {
+#if !defined(__HIPCC__)
+    if (f16img) return false;
+#endif
+    if (T <= 0 || w_inj_next == nullptr || inj_next_out == nullptr || xn16_lo != nullptr || v_l == nullptr) return false;
+    const int64_t eff_ldx = ldx ? ldx : D;
+    if constexpr ((N & 3) != 0) return false;
+    if ((eff_ldx & 3) != 0 ||
+        (((uintptr_t) R | (uintptr_t) shared | (uintptr_t) w_norm_next | (uintptr_t) v_l) & 15u) != 0 ||
+        (((uintptr_t) Dm) & (dm16 ? 7u : 15u)) != 0 ||
+        (((uintptr_t) xn16 | (uintptr_t) w_inj_next) & 7u) != 0) return false;
+    if (dm16) {
+        gr_write_norm_rs_tok_kernel<true, true, true, false, true><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+            R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, w_inj_next,
+            eps, rs, xn16, nullptr, inj_next_out, eff_ldx, f16img ? 1 : 0, v_l, s_l, on, mode);
+    } else {
+        gr_write_norm_rs_tok_kernel<true, true, false, false, true><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+            R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, w_inj_next,
+            eps, rs, xn16, nullptr, inj_next_out, eff_ldx, f16img ? 1 : 0, v_l, s_l, on, mode);
+    }
+    check("gr_combine_f32_write_cvec_norm_rs_inject");
     return true;
 }
 bool gr_combine_f16_write_norm_rs(float* R, const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared,
