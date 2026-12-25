@@ -637,7 +637,7 @@ struct Engine {
         return IDX_TILE;
     }
     void alloc_row_scratch(size_t T);
-    int pp_begin(int n_tokens, int tmax);  // returns the chunk size the caller should use for a prefill of n_tokens rows (Tmax when the borrow is not possible / not useful)
+    int pp_begin(int n_tokens, int tmax, bool allow_super = false, int super_cap = 0);  // returns the chunk size the caller should use for a prefill of n_tokens rows (Tmax when the borrow is not possible / not useful)
     void pp_end();
     void fetch_experts_batch(const int* gs, const int* slots, int count, cudaStream_t cs);
     void prefill_super(const int* ids, int M_tot, bool want_last_logits);
@@ -3251,7 +3251,7 @@ bool Engine::ensure_kv_for(int tokens) {
 
 // sp-pp-pool + Milestone 1: borrow the row scratch + layer-major super-batch buffers + static ExpDesc staging plan
 // from the coldest hot expert slots. Returns the per-chunk size C (Tmax when borrow is not possible / not useful).
-int Engine::pp_begin(int n_tokens, int tmax) {
+int Engine::pp_begin(int n_tokens, int tmax, bool allow_super, int super_cap) {
     if (pp_on) return pp_T;
     tmax = ncx::clamp_prefill_tmax(tmax, Tmax);
     if (kv_elastic && pos + n_tokens <= max_ctx) {
@@ -3259,7 +3259,10 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     }
     if (std::getenv("NCX_PP_CHUNK") && pp_max <= 0) return tmax;
     if (!std::getenv("NCX_PP_CHUNK") && (double)arch.vram_bytes < 7.5 * 1073741824.0) return tmax;
-    if (tmax <= 8 || !pp_cls_ok("NCX_PP_CHUNK") || tier.full || peer || !taps_dir.empty() || sub_cb || tier.nhot_active < 8) return tmax;
+    const char* peer_pp = std::getenv("NCX_PEER_PP");
+    const bool peer_pp_on = peer && peer_pool && allow_super && peer_pp && std::strcmp(peer_pp, "1") == 0;
+    if (peer && (!peer_pp_on || prof || n_tokens < tmax + 9)) return tmax;
+    if (tmax <= 8 || (!peer_pp_on && !pp_cls_ok("NCX_PP_CHUNK")) || tier.full || !taps_dir.empty() || sub_cb || tier.nhot_active < 8) return tmax;
     if (n_tokens <= tmax && pp_max <= tmax) return tmax;
     if (n_tokens < 2048 && n_tokens <= tmax) return tmax;
     const bool small_vram = (double)arch.vram_bytes < 10.5 * 1073741824.0;
@@ -3270,7 +3273,9 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     const int default_stage = small_vram ? std::min(16, std::max(8, tier.nhot_active / 24)) : 64;
     const int stage_n = std::getenv("NCX_PP_STAGE") ? std::atoi(std::getenv("NCX_PP_STAGE")) : default_stage;
     const size_t extra = (size_t)std::max(0, stage_n) * tier.slot_bytes;
-    int T = std::min(std::max(pp_max, tmax), n_tokens);
+    // Peer transport and expert scratch hold at most tmax rows, even for larger super-batches.
+    const int eff_pp_max = peer_pp_on ? tmax : pp_max;
+    int T = std::min(std::max(eff_pp_max, tmax), n_tokens);
     // Align chunk size T to multiple of 64 when > tmax
     if (T > tmax && T < n_tokens) T = std::max(tmax, T & ~63);
     size_t row_need = 0;
@@ -3287,7 +3292,17 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     }
     pp_aliasing = false;
     { size_t i = 0; row_ptrs([&](auto& q) { q = (std::remove_reference_t<decltype(q)>)pp_saved[i++]; }); }
-    if ((double)(row_need + extra) > frac * (double)hot_span) return tmax;
+    const auto fallback = [&](const char* reason) {
+        if (peer_pp_on) {
+            // Keep repeated requests quiet after the first failed plan.
+            static const int reported = std::fprintf(stderr,
+                "[pp-pool] NCX_PEER_PP=1: using regular prefill (%s, tokens=%d T=%d hot_slots=%d)\n",
+                reason, n_tokens, T, tier.nhot_active);
+            (void)reported;
+        }
+        return tmax;
+    };
+    if ((double)(row_need + extra) > frac * (double)hot_span) return fallback("row scratch exceeds NCX_PP_FRAC budget");
 
     // Layer-major multi-chunk super-batch sizing (S = 1..max_S chunks of T tokens)
     const bool lm_env = !std::getenv("NCX_PP_LM") || std::atoi(std::getenv("NCX_PP_LM")) != 0;
@@ -3300,13 +3315,16 @@ int Engine::pp_begin(int n_tokens, int tmax) {
     const size_t zacc_s1_need = (size_t)T * LAT * 4 + 256;
 
     int super_T = T;
+    int plan_cap = T;
     if (lm_env && n_tokens > T) {
         const double hot_gib = (double)hot_span / 1073741824.0;
         int default_cap = (hot_gib >= 18.0) ? 65536 : (hot_gib >= 10.0 ? 32768 : 16384);
         if (const char* v = std::getenv("NCX_PP_LM_MAX")) default_cap = std::max(T, std::atoi(v));
+        else if (super_cap > 0) default_cap = std::min(default_cap, std::max(T, super_cap));
         const double lm_frac = std::getenv("NCX_PP_LM_FRAC") ? std::atof(std::getenv("NCX_PP_LM_FRAC")) : 0.35;
         const size_t max_borrow = (size_t)(std::min(frac, lm_frac) * (double)hot_span);
-        int cand = std::min(n_tokens, default_cap);
+        plan_cap = std::min(n_tokens, default_cap);
+        int cand = plan_cap;
         while (cand > T) {
             const size_t lm_bytes = (size_t)cand * per_tok_lm + 4096;
             if (row_need + extra + tab_need + lm_bytes <= max_borrow) { super_T = cand; break; }
@@ -3314,13 +3332,19 @@ int Engine::pp_begin(int n_tokens, int tmax) {
         }
     }
     const bool use_multi = (super_T > T);
+    if (peer_pp_on) {
+        if (!lm_env) return fallback("NCX_PP_LM disabled");
+        if (plan_cap <= T) return fallback("super-batch cap allows only one chunk");
+        if (!use_multi) return fallback("multi-chunk scratch exceeds NCX_PP_LM_FRAC or NCX_PP_FRAC budget");
+        if (nscr_total < 2) return fallback("need at least 2 scratch slots");
+    }
     const size_t lm_need = use_multi ? ((size_t)super_T * per_tok_lm + 4096) : zacc_s1_need;
     const size_t need = row_need + extra + tab_need + lm_need;
 
     int k = tier.nhot_active - 1;
     while (k > 0 && hot_end - ((tier.slot_off[(size_t)k] + 255) & ~(size_t)255) < need) --k;
     const size_t start = (tier.slot_off[(size_t)k] + 255) & ~(size_t)255;
-    if (hot_end - start < need) return tmax;
+    if (hot_end - start < need) return fallback("insufficient contiguous hot slots");
 
     const double t0 = now_s();
     CK(cudaStreamSynchronize(st));
@@ -3369,7 +3393,9 @@ int Engine::pp_begin(int n_tokens, int tmax) {
             const size_t g = m * NEXP + (size_t)e;
             ncx::ExpDesc d = h_tab_meta[g];
             const int r = tier.res[g];
-            if (r >= 0 && r < tier.nhot_active) {
+            if (peer && peer_own1[g]) {
+                d.base = nullptr;
+            } else if (r >= 0 && r < tier.nhot_active) {
                 d.base = tier.d_pool + tier.slot_off[(size_t)r];
             } else {
                 d.base = nullptr;
@@ -3659,15 +3685,18 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
             const int Tc = std::min(C, M_tot - off);
             d_streams = d_lm_streams + (size_t)off * R * H;
             nc_wide_read_rmsnorm(d_streams, l.sc_read, l.sc_norm, d_shortcut, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
-            nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, Tc, NEXP, H, st);
+            bf16_linear(d_shortcut, l.gate, d_router, Tc, NEXP, H);
             nc_moe_router_topk(d_router, l.router_bias, d_lm_ids + (size_t)off * TOPK, d_lm_wts + (size_t)off * TOPK, Tc, NEXP, TOPK, ROUTED_SCALE, true, st);
-            nc_bf16_linear(cb, d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H, st);
+            bf16_linear(d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H);
+            if (peer) peer->dispatch(l.moe_slot, Tc, d_lm_ids + (size_t)off * TOPK, d_lm_latent + (size_t)off * LAT, CLAMP, st);
             if (l.mixer) {
                 nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
                 if (l.mixer == 1) run_gdp(l, Tc, true);
                 else run_dsa(l.dsa, pos + off, Tc, true);
                 qlin_write(l.mixer == 1 ? l.gdp.wo : l.dsa.wo, (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o), Tc, false, l.a_write, l.a_ret, d_mixer, nullptr);
             }
+            if (peer) peer->combine_accum(l.moe_slot, Tc, d_lm_ids + (size_t)off * TOPK, d_lm_wts + (size_t)off * TOPK,
+                                          d_lm_zacc + (size_t)off * LAT, true, st);
         }
         // B2 = routed experts: resident first, then each off-card staging group ONCE across all S chunks!
 #if defined(STRATA_USE_HIP)
@@ -3684,7 +3713,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
             ncx::set_expert_rows(Tc);
             ncx::launch_expert_pairs(d_tab_res, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
             ncx::launch_expert_combine_accum(d_tab_res, d_lm_ids + (size_t)off * TOPK, xs.y, d_lm_wts + (size_t)off * TOPK,
-                                             Tc, TOPK, d_lm_zacc + (size_t)off * LAT, true, st);
+                                             Tc, TOPK, d_lm_zacc + (size_t)off * LAT, /*first_group=*/!peer, st);
         }
 #if defined(STRATA_USE_HIP)
         if (next_stg == 0) { issue_stg(); issue_stg(); }
@@ -3715,7 +3744,7 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
             d_streams = d_lm_streams + (size_t)off * R * H;
             ncx::launch_f32_to_bf16(d_lm_zacc + (size_t)off * LAT, d_zroute, (size_t)Tc * LAT, st);
             nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, Tc, LAT, EPS, st);
-            nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, Tc, H, LAT, st);
+            bf16_linear(d_znorm, l.up, d_routed_out, Tc, H, LAT);
             nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
             qlin(l.sh_w1, d_ffn_in, Tc, d_shared_inter);
             qlin_act(l.sh_w2, d_shared_inter, Tc, d_shared_out);
@@ -3736,12 +3765,21 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
 
 void Engine::prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_last_logits) {
     tmax = ncx::clamp_prefill_tmax(tmax, Tmax);
-    const int ppc = pp_begin(n_tokens, tmax);
+    const int ppc = pp_begin(n_tokens, tmax, /*allow_super=*/!prof);
     if (pp_on && pp_lm_on && !prof) {
         const int step_cap = std::max(pp_T, pp_super_T);
-        for (int o = 0; o < n_tokens; o += step_cap) {
-            const int step = std::min(step_cap, n_tokens - o);
-            prefill_super(ids + o, step, want_last_logits && (o + step == n_tokens));
+        int o = 0;
+        while (o < n_tokens) {
+            int step = std::min(step_cap, n_tokens - o);
+            const int tail = step % pp_T;
+            if (step > pp_T && tail > 0 && tail <= 8) step -= tail;
+            if (step <= 8) {
+                forward(ids + o, step);
+                if (want_last_logits && o + step == n_tokens) logits(step - 1, 1);
+            } else {
+                prefill_super(ids + o, step, want_last_logits && (o + step == n_tokens));
+            }
+            o += step;
         }
         return;
     }
