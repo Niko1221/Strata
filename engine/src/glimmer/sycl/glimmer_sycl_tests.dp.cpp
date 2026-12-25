@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include <random>
 #include <string>
 #include <vector>
@@ -115,6 +116,88 @@ void fill_random_quant_weights(int qtype, int N, int K, std::vector<uint8_t>& ou
         }
     }
 }
+
+// Verify the same inputs as a window and one row at a time. Check FP32
+// outputs too, since a rounded residual is reused by the following layer.
+void test_verify_activations(sycl::queue& q) {
+    constexpr int max_rows = 64, H = 6656, F = 19968, capacity = max_rows * F;
+    constexpr float eps = 1e-5f;
+    std::mt19937 rng(19669);
+    std::vector<float> input(capacity), other(capacity);
+    for (auto* data : {&input, &other}) {
+        for (auto& v : *data) v = (static_cast<int>(rng() % 20001) - 10000) * 0.00021f;
+    }
+    // Near a Q8_1 half step. Using the reciprocal to form the scale can
+    // change one code even when inputs and the stored half scale agree.
+    input[0] = 4.5f;
+    input[1] = 0.19488189f;
+    other[0] = other[1] = 0.0f;
+    auto* x = sycl::aligned_alloc_device<float>(256, capacity, q);
+    auto* b = sycl::aligned_alloc_device<float>(256, capacity, q);
+    auto* y = sycl::aligned_alloc_device<float>(256, capacity, q);
+    auto* q8 = sycl::aligned_alloc_device<Q81BlockRaw>(256, capacity / 32, q);
+    if (!x || !b || !y || !q8) throw std::bad_alloc();
+    q.memcpy(b, other.data(), capacity * sizeof(float)).wait_and_throw();
+
+    auto check = [&](const char* name, int width, bool residual, bool norm, bool quant, auto launch) {
+        auto run = [&](int rows, bool verify) {
+            const int n = rows * width;
+            q.memcpy(x, input.data(), n * sizeof(float));
+            if (norm) q.memset(y, verify ? 0x55 : 0xaa, n * sizeof(float));
+            if (quant) q.memset(q8, verify ? 0x55 : 0xaa, (n / 32) * sizeof(Q81BlockRaw));
+            const int batch = verify ? rows : 1;
+            for (int off = 0; off < n; off += batch * width) {
+                launch(x + off, b + off, y + off, q8 + off / 32, batch, VerifyWindow{verify ? rows : 0});
+            }
+            std::vector<uint8_t> out;
+            auto append = [&](const void* src, size_t bytes) {
+                const size_t offset = out.size();
+                out.resize(offset + bytes);
+                q.memcpy(out.data() + offset, src, bytes).wait_and_throw();
+            };
+            if (residual) append(x, n * sizeof(float));
+            if (norm) append(y, n * sizeof(float));
+            if (quant) append(q8, (n / 32) * sizeof(Q81BlockRaw));
+            return out;
+        };
+        int first_diff = 0;
+        for (int t : {2, 3, 4, 5, 7, 8, 9, 16, 32, 64}) {
+            const auto single = run(t, false);
+            if (run(t, true) != single && !first_diff) first_diff = t;
+        }
+        report(name, !first_diff, first_diff ? "first mismatch at T=" + std::to_string(first_diff) : "");
+    };
+
+    for (bool quant : {false, true}) {
+        check(quant ? "verify_rms_q8" : "verify_rms", H, false, true, quant,
+              [&](float* a, float*, float* out, Q81BlockRaw* dst, int t, VerifyWindow v) {
+                  if (quant) launch_rmsnorm_q8_1(q, a, b, out, dst, t, H, eps, v);
+                  else launch_rmsnorm(q, a, b, out, t, H, eps, v);
+              });
+        check(quant ? "verify_residual_q8" : "verify_residual", H, true, true, quant,
+              [&](float* a, float* br, float* out, Q81BlockRaw* dst, int t, VerifyWindow v) {
+                  if (quant) launch_residual_rmsnorm_q8_1(q, a, br, b, b + H, out, dst, t, H, eps, eps, v);
+                  else launch_residual_rmsnorm(q, a, br, b, b + H, out, t, H, eps, eps, v);
+              });
+    }
+    check("verify_quant", H, false, false, true,
+          [&](float* a, float*, float*, Q81BlockRaw* dst, int t, VerifyWindow v) {
+              launch_quantize_q8_1(q, a, dst, t * H, v);
+          });
+    check("verify_attn_gate", 4096, false, false, true,
+          [&](float* a, float* gate, float*, Q81BlockRaw* dst, int t, VerifyWindow v) {
+              launch_attn_gate_quant_q8_1(q, a, gate, dst, t * 4096, v);
+          });
+    for (int width : {8192, F}) {
+        check(width == F ? "verify_swiglu" : "verify_swiglu_slice", width, false, false, true,
+              [&](float* a, float* up, float*, Q81BlockRaw* dst, int t, VerifyWindow v) {
+                  launch_swiglu_quant_q8_1(q, a, up, dst, t * width, false, v);
+              });
+    }
+    for (auto* p : {x, b, y}) sycl::free(p, q);
+    sycl::free(q8, q);
+}
+
 
 void test_all_quant_formats(sycl::queue& q, const sycl_rt::SyclIqTables& tbl) {
     const int qtypes[] = {2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 39, 40, 42};
@@ -629,6 +712,7 @@ int main(int argc, char** argv) {
     auto& q = sycl_rt::queue_of(0);
     const auto& tbl = sycl_rt::iq_tables_of(0);
 
+    test_verify_activations(q);
     test_all_quant_formats(q, tbl);
     test_dense_xmx_gemm(q);
     test_bitplane_head(q, tbl);

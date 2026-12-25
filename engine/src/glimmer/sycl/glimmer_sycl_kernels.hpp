@@ -21,23 +21,37 @@ void launch_f32_to_f16(sycl::queue& q, const float* src, uint16_t* dst, int64_t 
 void launch_interleave_kv_rows(sycl::queue& q, const float* k, const float* v, float* kv_out, int T, int kv_dim);
 void launch_copy_tap_2d(sycl::queue& q, float* taps_dst, int tap_idx, const float* res_src, int T, int H);
 
-void launch_rmsnorm(sycl::queue& q, const float* x, const float* w, float* y, int T, int n_embd, float eps);
+// A target verification window must use the same reductions and rounding
+// as one decode row. Prefill and the draft model still dispatch on the full
+// batch. Full-width SwiGLU already qualifies for Wave-2 with just one row.
+inline constexpr int kW2QuantMinElements = 16384;
+struct VerifyWindow {
+    int rows = 0;
+    bool allow_w2_quant(int elements) const {
+        return rows == 0 || elements / rows >= kW2QuantMinElements;
+    }
+};
+
+void launch_rmsnorm(sycl::queue& q, const float* x, const float* w, float* y, int T, int n_embd, float eps,
+                    VerifyWindow verify = {});
 void launch_rmsnorm_q8_1(sycl::queue& q, const float* x, const float* w, float* y,
-                         Q81BlockRaw* y_q8, int T, int n_embd, float eps);
+                         Q81BlockRaw* y_q8, int T, int n_embd, float eps, VerifyWindow verify = {});
 void launch_residual_rmsnorm(sycl::queue& q, float* res, const float* branch,
                              const float* post_w, const float* next_w, float* out_norm,
-                             int T, int n_embd, float post_eps, float pre_eps);
+                             int T, int n_embd, float post_eps, float pre_eps,
+                             VerifyWindow verify = {});
 void launch_residual_rmsnorm_q8_1(sycl::queue& q, float* res, const float* branch,
                                   const float* post_w, const float* next_w, float* out_norm,
-                                  Q81BlockRaw* out_q8, int T, int n_embd, float post_eps, float pre_eps);
+                                  Q81BlockRaw* out_q8, int T, int n_embd, float post_eps, float pre_eps,
+                                  VerifyWindow verify = {});
 
-void launch_quantize_q8_1(sycl::queue& q, const float* x, Q81BlockRaw* y, int n_total);
+void launch_quantize_q8_1(sycl::queue& q, const float* x, Q81BlockRaw* y, int n_total, VerifyWindow verify = {});
 void launch_attn_gate(sycl::queue& q, float* attn_out, const float* gate, int n_total);
 void launch_attn_gate_quant_q8_1(sycl::queue& q, const float* attn_out, const float* gate,
-                                 Q81BlockRaw* y_q8, int n_total);
+                                 Q81BlockRaw* y_q8, int n_total, VerifyWindow verify = {});
 void launch_swiglu_inplace(sycl::queue& q, float* gate_io, const float* up, int n_total);
 void launch_swiglu_quant_q8_1(sycl::queue& q, float* gate_io, const float* up,
-                              Q81BlockRaw* y_q8, int n_total, bool write_f32);
+                              Q81BlockRaw* y_q8, int n_total, bool write_f32, VerifyWindow verify = {});
 
 // ---- QK-Norm + RoPE + KV Writers (Solo, Stacked, Paged; All 6 KV Formats) ----
 
