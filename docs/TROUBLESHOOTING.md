@@ -232,6 +232,45 @@ carries Python; a missing system Python is not a reason to install a compiler fo
   Use CUDA 12.8 or 13.x instead. Setup takes the newest toolkit it finds; `STRATA_NVCC=/usr/local/cuda-12.8/bin/nvcc
   ./setup.sh` makes it use that one (only that one).
 
+**Linux: a systemd service stops at once with `status=203/EXEC` (SELinux hosts such as EL10, Fedora, RHEL).**
+`203/EXEC` alone has several causes (missing interpreter, wrong permissions, a broken shebang); check
+`systemctl status` and `journalctl -u <unit>` first. On an SELinux host, an `avc: denied` line in the audit log
+(`ausearch -m avc -ts recent`, or `/var/log/audit/audit.log`) naming the interpreter with
+`tcontext=...:user_home_t` and `tclass=lnk_file` (or `file`) means systemd's type (`init_t`) cannot read a
+symlink under `/home` — usual when a system unit's `ExecStart` points at a venv under `/home`. Either install the
+venv and the engine outside `/home`, or run the server as a **user** unit and enable linger so it starts at boot:
+
+```sh
+mkdir -p ~/.config/systemd/user
+# example paths: adjust directory, interpreter, config path, port
+cat > ~/.config/systemd/user/strata.service <<'EOF'
+[Unit]
+Description=Strata server
+After=network-online.target
+
+[Service]
+WorkingDirectory=/home/me/strata/terminal
+Environment=HOME=/home/me
+Environment=PYTHONPATH=.
+Environment=LD_LIBRARY_PATH=/home/me/cuda-13.4/lib
+ExecStart=/home/me/venv/bin/python -m serve.server --engine strata --config /home/me/lane.json --port 18453
+Restart=always
+RestartSec=15
+TimeoutStopSec=45
+KillMode=mixed
+
+[Install]
+WantedBy=default.target
+EOF
+systemctl --user enable --now strata.service
+loginctl enable-linger "$USER"
+```
+
+A user unit runs as the user's SELinux context, not `init_t`, which is what makes the `/home` symlink readable.
+`LD_LIBRARY_PATH` is only needed when the dynamic loader cannot find the CUDA runtime (`libcudart.so.13` comes
+with the CUDA 13 toolkit). While diagnosing, `Restart=always` can hide the failure in a restart loop:
+`systemctl --user stop` first, then start it by hand.
+
 ## While it answers
 
 **It is slow and the disk light keeps blinking.**
