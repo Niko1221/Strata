@@ -359,8 +359,15 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
 
 namespace strata::dsv41k {
 struct SamplerParams;
+struct SpecList;
 /// Tree-aware sampled target draw: exact same filter chain & Philox stream as sample_tokens, using counter + h_depths[t]
 /// for row t so visited tree path nodes consume identical RNG draws to sequential T=1 decode.
 void sample_tree_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                         const SamplerParams& p, const int* h_depths, int* out, void* stream);
+/// Tree-aware exact Primary-Leviathan + Residual-Fork verification: for each node t, tests draft[t] against q[t] with
+/// exact probability min(1, p(d)/q(d)) and draws from normalized residual max(0, p - q) on rejection (or plain target
+/// draw when q[t].n == 0 / draft[t] < 0), using Philox counter + h_depths[t].
+void sample_verify_tree(const float* logits, int n_tokens, int n_vocab, const SamplerParams& p, const SpecList* q,
+                        const int* draft, const int* h_depths, int* out, void* stream, const int* history = nullptr,
+                        int history_len = 0);
 }  // namespace strata::dsv41k

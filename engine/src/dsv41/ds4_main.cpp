@@ -409,7 +409,7 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
             (void) tl_init;
             tl_gate(true);
             const unsigned long long rs0 = rt_seq();
-            if (!m.draft_tree_candidates(tok, cand, err)) return false;
+            if (!m.draft_tree_candidates(tok, cand, err, temperature, top_p, top_k, min_p, seed, counter)) return false;
             draft_dt = rt_now() - rt0;
             g_rt.draft += draft_dt;
             tl_gate(false);
@@ -1696,7 +1696,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 }
                 d_off += off;
                 d_acc += acc;
-                cool = try_spec && m.draft_block() > 0 && off == 0 && (r.draft_tree < 0 ? !g_tree_cfg.enabled() : r.draft_tree == 0);
+                cool = try_spec && m.draft_block() > 0 && off == 0;
                 std::reverse(got.begin(), got.end());
                 dump_rows();
             }
@@ -1898,8 +1898,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             } else {
                 a.d_off += off;
                 a.d_acc += acc;
-                a.cool = try_spec && m.draft_block() > 0 && off == 0 &&
-                         (a.r.draft_tree < 0 ? !g_tree_cfg.enabled() : a.r.draft_tree == 0);
+                a.cool = try_spec && m.draft_block() > 0 && off == 0;
                 std::reverse(a.got.begin(), a.got.end());
                 a.tok = a.got.back();
                 a.got.pop_back();

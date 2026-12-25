@@ -1440,8 +1440,10 @@ struct Model::Impl {
     // verify()'s rule - a point at the draft for the drafter's argmax; and the chain they were drawn with (verify()
     // checks it is its own)
     strata::dsv41k::SpecList* d_specq = nullptr;
+    strata::dsv41k::SpecList* d_tree_specq = nullptr;   // per-tree-node SpecList (12 KB, allocated only when draft_tree > 0)
     std::vector<strata::dsv41k::SpecList> h_specq = std::vector<strata::dsv41k::SpecList>(kWin);
     bool drafts_q = false;
+    int dq_n_spine = 0;
     float dq_temp = 0.0f, dq_top_p = 1.0f, dq_min_p = 0.0f;
     int dq_top_k = 0;
     uint64_t dq_seed = 0, dq_counter = 0;
@@ -3611,8 +3613,9 @@ struct Model::Impl {
             if (o.draft_tree > 0 && (int) di == head_dev) {
                 const size_t n_slots = (size_t) (kWin + 4) * kTreeTopK;
                 if (!dalloc(d, d_tree_tok, n_slots, err) || !dalloc(d, d_tree_prob, n_slots, err) ||
-                    !dalloc(d, d_tree_fconf, 8, err) || !halloc(h_tree_tok, n_slots, err) ||
-                    !halloc(h_tree_prob, n_slots, err) || !halloc(h_tree_fconf, 8, err))
+                    !dalloc(d, d_tree_fconf, 8, err) || !dalloc(d, d_tree_specq, kWin, err) ||
+                    !halloc(h_tree_tok, n_slots, err) || !halloc(h_tree_prob, n_slots, err) ||
+                    !halloc(h_tree_fconf, 8, err))
                     return false;
             }
             CK(cudaEventCreateWithFlags(&d.ev_out, cudaEventDisableTiming));
@@ -11826,9 +11829,14 @@ struct Model::Impl {
         return true;
     }
 
-    // Opt-in hybrid tree drafting: ONE DSpark-3 forward pass + single-stream spine Top-4 softmax +
-    // Markov-conditioned neural fork continuations on free hd.logits[T..T+3] rows, with ONE host sync total.
-    bool draft_tree_candidates(int y, DsparkTreeCand& out, std::string& err) {
+    // Opt-in hybrid tree drafting: ONE DSpark-3 forward pass + single-stream deterministic argmax-first spine Top-4
+    // softmax + highest-value Markov-conditioned neural fork continuation on free hd.logits[T], with ONE host sync.
+    // Deterministic argmax-first proposals preserve DSpark's calibrated confidence head and pair with exact one-hot
+    // Leviathan + residual-fork tree verification (q(c0)=1.0) on sampled requests (achieving exact sum_{c} p(c)).
+    bool draft_tree_candidates(int y, DsparkTreeCand& out, std::string& err, float temperature = 0.0f,
+                               float top_p = 1.0f, int top_k = 0, float min_p = 0.0f, uint64_t seed = 0,
+                               uint64_t counter = 0) {
+        (void) temperature; (void) top_p; (void) top_k; (void) min_p; (void) seed; (void) counter;
         out = DsparkTreeCand{};
         if (o.draft_tree <= 0 || d_tree_tok == nullptr) return true;
         const double t0 = now_ms();
@@ -11836,6 +11844,7 @@ struct Model::Impl {
         const int64_t p0 = pos;
         if (g.n_mtp == 0 || T < 1 || T > kWin || p0 + T > o.max_context) return true;
         drafts_q = false;
+        dq_n_spine = 0;
         int tk[kWin];
         tk[0] = y;
         for (int t = 1; t < T; ++t) tk[t] = g.d_noise;
@@ -11884,19 +11893,12 @@ struct Model::Impl {
             if (!head_share(e, m, e.ao, T, err, true)) return false;
         }
         cudaSetDevice(hd.id);
-        // Save base (pre-Markov) logit rows 1 and 2 into free scratch rows hd.logits[T..T+3] (< 2 us D2D, 0 extra VRAM)
-        const bool do_fork_conts = (T >= 2 && T + 4 <= kWin && V >= 4);
+        // Save base (pre-Markov) logit row 1 into free scratch row hd.logits[T] (< 1 us D2D, 0 extra VRAM)
+        // for the highest-value fork continuation (d=0, r=1) -> d=1 without extra VRAM bandwidth drag.
+        const bool do_fork_conts = (T >= 2 && T + 1 <= kWin && V >= 4);
         if (do_fork_conts) {
-            CK(cudaMemcpyAsync(hd.logits + (size_t) (T + 0) * V, hd.logits + (size_t) 1 * V, (size_t) V * 4,
+            CK(cudaMemcpyAsync(hd.logits + (size_t) T * V, hd.logits + (size_t) 1 * V, (size_t) V * 4,
                                cudaMemcpyDeviceToDevice, hd.st));
-            CK(cudaMemcpyAsync(hd.logits + (size_t) (T + 3) * V, hd.logits + (size_t) 1 * V, (size_t) V * 4,
-                               cudaMemcpyDeviceToDevice, hd.st));
-            if (T >= 3) {
-                CK(cudaMemcpyAsync(hd.logits + (size_t) (T + 1) * V, hd.logits + (size_t) 2 * V, (size_t) V * 4,
-                                   cudaMemcpyDeviceToDevice, hd.st));
-                CK(cudaMemcpyAsync(hd.logits + (size_t) (T + 2) * V, hd.logits + (size_t) 2 * V, (size_t) V * 4,
-                                   cudaMemcpyDeviceToDevice, hd.st));
-            }
         }
         auto add_markov = [&](float* row, const int* prev_tok_ptr) {
             if (d_mk_head_q8 != nullptr) markov_add_q8(row, d_mk_embed, d_mk_head_q8, prev_tok_ptr, V, R, hd.st);
@@ -11914,36 +11916,13 @@ struct Model::Impl {
 
         int n_extra_rows = 0;
         if (do_fork_conts) {
-            // Slot T+0: (d=0, r=1) -> depth 1 continuation
+            // Single highest-value fork continuation: (d=0, r=1) -> depth 1 continuation
             const int* alt0_r1 = d_tree_tok + 1;
-            add_markov(hd.logits + (size_t) (T + 0) * V, alt0_r1);
-            dspark_top4_softmax(hd.logits + (size_t) (T + 0) * V, V, d_tree_tok + (size_t) (T + 0) * kTreeTopK,
-                                d_tree_prob + (size_t) (T + 0) * kTreeTopK, nullptr, hd.st);
+            add_markov(hd.logits + (size_t) T * V, alt0_r1);
+            dspark_top4_softmax(hd.logits + (size_t) T * V, V, d_tree_tok + (size_t) T * kTreeTopK,
+                                d_tree_prob + (size_t) T * kTreeTopK, nullptr, hd.st);
             confidence_one(hd.x + (size_t) 1 * D, d_mk_embed, alt0_r1, d_conf, D, R, d_tree_fconf + 0, hd.st);
-
-            // Slot T+3: (d=0, r=2) -> depth 1 continuation
-            const int* alt0_r2 = d_tree_tok + 2;
-            add_markov(hd.logits + (size_t) (T + 3) * V, alt0_r2);
-            dspark_top4_softmax(hd.logits + (size_t) (T + 3) * V, V, d_tree_tok + (size_t) (T + 3) * kTreeTopK,
-                                d_tree_prob + (size_t) (T + 3) * kTreeTopK, nullptr, hd.st);
-            confidence_one(hd.x + (size_t) 1 * D, d_mk_embed, alt0_r2, d_conf, D, R, d_tree_fconf + 3, hd.st);
-            n_extra_rows = 4;
-
-            if (T >= 3) {
-                // Slot T+1: (d=0, r=1) -> depth 1 cont1 -> depth 2 cont2
-                const int* cont0_1 = d_tree_tok + (size_t) (T + 0) * kTreeTopK;
-                add_markov(hd.logits + (size_t) (T + 1) * V, cont0_1);
-                dspark_top4_softmax(hd.logits + (size_t) (T + 1) * V, V, d_tree_tok + (size_t) (T + 1) * kTreeTopK,
-                                    d_tree_prob + (size_t) (T + 1) * kTreeTopK, nullptr, hd.st);
-                confidence_one(hd.x + (size_t) 2 * D, d_mk_embed, cont0_1, d_conf, D, R, d_tree_fconf + 1, hd.st);
-
-                // Slot T+2: (d=1, r=1) -> depth 2 continuation
-                const int* alt1_r1 = d_tree_tok + (size_t) 1 * kTreeTopK + 1;
-                add_markov(hd.logits + (size_t) (T + 2) * V, alt1_r1);
-                dspark_top4_softmax(hd.logits + (size_t) (T + 2) * V, V, d_tree_tok + (size_t) (T + 2) * kTreeTopK,
-                                    d_tree_prob + (size_t) (T + 2) * kTreeTopK, nullptr, hd.st);
-                confidence_one(hd.x + (size_t) 2 * D, d_mk_embed, alt1_r1, d_conf, D, R, d_tree_fconf + 2, hd.st);
-            }
+            n_extra_rows = 1;
         }
 #if defined(STRATA_METAL)
         ds4_metal_flush();
@@ -11953,7 +11932,7 @@ struct Model::Impl {
         CK(cudaMemcpyAsync(h_tree_prob, d_tree_prob, n_copy * sizeof(float), cudaMemcpyDeviceToHost, hd.st));
         CK(cudaMemcpyAsync(h_w, d_confv, (size_t) T * sizeof(float), cudaMemcpyDeviceToHost, hd.st));
         if (n_extra_rows > 0)
-            CK(cudaMemcpyAsync(h_tree_fconf, d_tree_fconf, 4 * sizeof(float), cudaMemcpyDeviceToHost, hd.st));
+            CK(cudaMemcpyAsync(h_tree_fconf, d_tree_fconf, sizeof(float), cudaMemcpyDeviceToHost, hd.st));
         CK(cudaStreamSynchronize(hd.st));
 
         const int eff_T = (max_drafts > 0 && max_drafts < T) ? max_drafts : T;
@@ -11966,39 +11945,13 @@ struct Model::Impl {
             }
         }
         if (do_fork_conts && eff_T >= 2) {
-            // (d=0, r=1) -> d=1 (+ optional d=2)
             DsparkForkCont& fc0 = out.fork_conts[out.n_fork_conts++];
             fc0.parent_depth = 0;
             fc0.parent_rank = 1;
-            fc0.cont1_tok = h_tree_tok[(size_t) (T + 0) * kTreeTopK];
-            fc0.cont1_prob = h_tree_prob[(size_t) (T + 0) * kTreeTopK];
+            fc0.cont1_tok = h_tree_tok[(size_t) T * kTreeTopK];
+            fc0.cont1_prob = h_tree_prob[(size_t) T * kTreeTopK];
             fc0.cont1_conf = h_tree_fconf[0];
-            if (eff_T >= 3) {
-                fc0.cont2_tok = h_tree_tok[(size_t) (T + 1) * kTreeTopK];
-                fc0.cont2_prob = h_tree_prob[(size_t) (T + 1) * kTreeTopK];
-                fc0.cont2_conf = h_tree_fconf[1];
-            }
             fc0.valid = fc0.cont1_tok >= 0;
-
-            // (d=1, r=1) -> d=2
-            if (eff_T >= 3) {
-                DsparkForkCont& fc1 = out.fork_conts[out.n_fork_conts++];
-                fc1.parent_depth = 1;
-                fc1.parent_rank = 1;
-                fc1.cont1_tok = h_tree_tok[(size_t) (T + 2) * kTreeTopK];
-                fc1.cont1_prob = h_tree_prob[(size_t) (T + 2) * kTreeTopK];
-                fc1.cont1_conf = h_tree_fconf[2];
-                fc1.valid = fc1.cont1_tok >= 0;
-            }
-
-            // (d=0, r=2) -> d=1
-            DsparkForkCont& fc2 = out.fork_conts[out.n_fork_conts++];
-            fc2.parent_depth = 0;
-            fc2.parent_rank = 2;
-            fc2.cont1_tok = h_tree_tok[(size_t) (T + 3) * kTreeTopK];
-            fc2.cont1_prob = h_tree_prob[(size_t) (T + 3) * kTreeTopK];
-            fc2.cont1_conf = h_tree_fconf[3];
-            fc2.valid = fc2.cont1_tok >= 0;
         }
         st.draft_ms += now_ms() - t0;
         ++st.drafts_rounds;
@@ -12621,6 +12574,29 @@ struct Model::Impl {
             const int* hr = pen_rows(p0 + 1, T, sp, h);
             if (sp.greedy) {
                 strata::dsv41k::sample_tokens(hd.logits, T, V, hr, h, sp, d_ints + 16, hd.st);
+            } else if (d_tree_specq != nullptr) {
+                // Exact one-hot Leviathan verification matching stock verify() bit-for-bit on linear chains
+                // (q(c0)=1.0 on draft positions, q.n=0 plain target draw on leaf bonus in one single kernel launch).
+                int depths[kWin];
+                int v_draft[kWin];
+                for (int u = 0; u < T; ++u) {
+                    depths[u] = u;
+                    if (u + 1 < T) {
+                        h_specq[(size_t) u].n = 1;
+                        h_specq[(size_t) u].ids[0] = plan.tok[u + 1];
+                        h_specq[(size_t) u].p[0] = 1.0;
+                        v_draft[u] = plan.tok[u + 1];
+                    } else {
+                        h_specq[(size_t) u].n = 0;
+                        v_draft[u] = -1;
+                    }
+                }
+                CK(cudaMemcpyAsync(d_tree_specq, h_specq.data(), (size_t) T * sizeof(strata::dsv41k::SpecList),
+                                   cudaMemcpyHostToDevice, hd.st));
+                std::memcpy(h_idx, v_draft, (size_t) T * sizeof(int));
+                CK(cudaMemcpyAsync(d_ints + 32, h_idx, (size_t) T * sizeof(int), cudaMemcpyHostToDevice, hd.st));
+                strata::dsv41k::sample_verify_tree(hd.logits, T, V, sp, d_tree_specq, d_ints + 32, depths,
+                                                   d_ints + 16, hd.st, hr, h);
             } else {
                 int depths[kWin];
                 for (int i = 0; i < T; ++i) depths[i] = i;
@@ -12668,6 +12644,36 @@ struct Model::Impl {
         const int* hr = pen_rows_tree(plan, sp, h);
         if (sp.greedy) {
             strata::dsv41k::sample_tokens(hd.logits, T, V, hr, h, sp, d_ints + 16, hd.st);
+        } else if (d_tree_specq != nullptr) {
+            // Exact argmax-first one-hot Leviathan + Residual-Fork tree coupling:
+            // Each node u with children tests its first child c0 with q(c0)=1.0 (accept prob p(c0)),
+            // and on rejection draws x ~ p / (1 - p(c0)); if x matches any forked sibling c_i, verify_tree_direct
+            // rescues onto c_i, achieving exact theoretical upper bound sum_{c in children(u)} p(c) with 0 loss!
+            int v_draft[kWin];
+            for (int u = 0; u < T; ++u) {
+                if (plan.child_count[u] > 0) {
+                    int primary = plan.children[u][0];
+                    for (int ci = 0; ci < plan.child_count[u]; ++ci) {
+                        if (plan.is_primary_spine[plan.children[u][ci]]) {
+                            primary = plan.children[u][ci];
+                            break;
+                        }
+                    }
+                    h_specq[(size_t) u].n = 1;
+                    h_specq[(size_t) u].ids[0] = plan.tok[primary];
+                    h_specq[(size_t) u].p[0] = 1.0;
+                    v_draft[u] = plan.tok[primary];
+                } else {
+                    h_specq[(size_t) u].n = 0;
+                    v_draft[u] = -1;
+                }
+            }
+            CK(cudaMemcpyAsync(d_tree_specq, h_specq.data(), (size_t) T * sizeof(strata::dsv41k::SpecList),
+                               cudaMemcpyHostToDevice, hd.st));
+            std::memcpy(h_idx, v_draft, (size_t) T * sizeof(int));
+            CK(cudaMemcpyAsync(d_ints + 32, h_idx, (size_t) T * sizeof(int), cudaMemcpyHostToDevice, hd.st));
+            strata::dsv41k::sample_verify_tree(hd.logits, T, V, sp, d_tree_specq, d_ints + 32, plan.depth,
+                                               d_ints + 16, hd.st, hr, h);
         } else {
             strata::dsv41k::sample_tree_tokens(hd.logits, T, V, hr, h, sp, plan.depth, d_ints + 16, hd.st);
         }
@@ -16567,8 +16573,9 @@ int Model::draft_tree_budget() const {
     cfg.draft_tree = p_->o.draft_tree;
     return cfg.max_budget();
 }
-bool Model::draft_tree_candidates(int y, DsparkTreeCand& out, std::string& err) {
-    return p_->draft_tree_candidates(y, out, err);
+bool Model::draft_tree_candidates(int y, DsparkTreeCand& out, std::string& err, float t, float tp, int tk, float mp,
+                                  uint64_t seed, uint64_t counter) {
+    return p_->draft_tree_candidates(y, out, err, t, tp, tk, mp, seed, counter);
 }
 bool Model::verify_tree(const TreePlan16& plan, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter,
                         int& accepted, int& next, std::vector<int>& out_tokens, TreeVerifyMeta& meta, std::string& err) {
