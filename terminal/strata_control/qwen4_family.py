@@ -474,7 +474,7 @@ def tier_engine_ready(build=None, backend=None, components=None, *, env: dict | 
         from strata_control import shape_engine
         if not shape_engine.installed(SHAPE, components):
             return None
-        return engine_declares(ENGINE_CAPABILITY_FLAGS["strata_on_main"], components)
+        return engine_declares(ENGINE_CAPABILITY_FLAGS["strata_on_main"], components, backend=be)
     except Exception:                                        # noqa: BLE001 - not judged
         return None
 
@@ -692,7 +692,7 @@ def engine_declares_for(flag: str, components=None, backend=None, *, exe=None) -
         if exe is not None:
             return engine_declares(flag, components, exe=exe)
         if shape_engine.installed(SHAPE, components):
-            return engine_declares(flag, components)
+            return engine_declares(flag, components, backend=backend)
         return flag in planned_features(components, backend)
     except Exception:                                        # noqa: BLE001
         return False
@@ -746,19 +746,25 @@ def _active_installed(have, components=None):
     return have[-1]
 
 
-def engine_declares(flag: str, components=None, *, exe=None) -> bool:
+def engine_declares(flag: str, components=None, backend=None, *, exe=None) -> bool:
     """Does the active (resolved `exe`, pinned, or newest installed) q4_lite engine declare the capability word `flag` in its engine-component.json ("features": a list of words or a {word: 1} object)?
+    With `backend`: the newest engine of THAT backend --
+    a PC can hold engines for several graphics cards, and a decision about one card is the one of its own backend (a package that names no backend counts for every one).
     With NO q4_lite engine installed yet: what the engine this Control installs declares (PLANNED_ENGINE_FEATURES), so a fresh install judges pictures, the draft layer and the route like the installed one will;
     the install flow reads the real manifest as soon as the engine is in (setup.install_qwen4 installs it first).  False when the manifest has none.  Never raises."""
     try:
-        from strata_control import shape_engine
+        from strata_control import engine_component as ec, shape_engine
         have = shape_engine.installed(SHAPE, components)
         if exe is not None:
             raw = _manifest_for_exe(exe, have)
             if raw is not None:
                 return _features_declares(raw.get("features"), flag)
+        if backend:
+            family, _variant = ec.split_backend(backend)
+            mine = [item for item in have if getattr(item, "backend", None) == family]
+            have = mine or have                        # no engine of that backend (or one that names none): the newest installed, as before
         if not have:
-            return flag in planned_features(components)
+            return flag in planned_features(components, backend)
         chosen = _active_installed(have, components)
         features = (getattr(chosen, "raw", None) or {}).get("features")
         return _features_declares(features, flag)

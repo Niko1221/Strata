@@ -352,6 +352,19 @@ class PlannedEngine(unittest.TestCase):
             self.assertTrue(F.engine_declares("strata_on_main"))                       # no feed kept: the engine of this Control's generation
             self.assertFalse(F.engine_declares("strata_tiers"))                        # the port's own word is never assumed
 
+    def test_a_decision_about_one_backend_reads_the_engine_of_that_backend(self):
+        """A PC can hold q4_lite engines for several graphics cards: what ONE card's engine declares is its own backend's newest, not the newest of every backend (the route and the Models page ask per card)."""
+        cuda = SimpleNamespace(version="0.1.77", exe=Path("/e/strata"), raw={"features": []}, backend="cuda")
+        hip = SimpleNamespace(version="0.1.79", exe=Path("/e/strata"), raw={"features": ["strata_on_main"]}, backend="hip")
+        with mock.patch("strata_control.shape_engine.installed", return_value=[cuda, hip]):
+            self.assertFalse(F.engine_declares("strata_on_main", backend="cuda"))      # the cuda engine is older and holds no word
+            self.assertTrue(F.engine_declares("strata_on_main", backend="hip"))        # the hip engine is newer and holds it
+            self.assertTrue(F.engine_declares("strata_on_main"))                       # no backend asked: the newest installed, as before
+            self.assertFalse(F.engine_declares_for("strata_on_main", backend="cuda"))
+            self.assertTrue(F.engine_declares_for("strata_on_main", backend="hip"))
+            self.assertFalse(F.tier_engine_ready("Compact", "cuda"))                   # the Models page: the cuda tier says "needs a newer engine"
+            self.assertTrue(F.tier_engine_ready("Compact", "hip"))
+
     def test_the_route_preview_and_the_pictures_answer_before_the_engine_is_installed(self):
         import os
         os.environ.pop(F.QWEN4_ON_MAIN_ENV, None)
