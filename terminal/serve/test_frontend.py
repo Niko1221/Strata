@@ -883,4 +883,3 @@ class PromptClosedThinking(unittest.TestCase):
     def test_trailing_whitespace_is_independent_of_token_count(self):
         svc = self.service("<think></think>" + " " * 32)
         self.assertFalse(svc.prepare(self.messages, None, {}, 64)[1])
-
