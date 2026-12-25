@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <string>
 #include <vector>
@@ -58,15 +59,18 @@ static void test_suffix_matcher_and_root_pld() {
     CHECK(nc >= 10 && match_n == 5 && !from_gen, "prompt-zone 5-gram match found");
     CHECK(cont[0] == 1015 && cont[1] == 1016 && cont[5] == 1020, "prompt-zone continuation exact");
 
-    // Now test build_root_suffix_plan: should emit a deep strictly linear chain > 8 nodes
+    // Now test build_root_suffix_plan: after sustained verbatim hits (pld_consec_hits >= 2) and 7-gram prompt copy
+    int32_t gen_echo7[7] = {1008, 1009, 1010, 1011, 1012, 1013, 1014};
+    for (int i = 0; i < 7; ++i) m.set_anchor_token(40 + i, gen_echo7[i]);
     InkVerifyCostModel cost;
     cost.determ = true;
-    cost.ema_neural_rate = 0.20;
+    cost.ema_neural_rate = 0.16;
+    cost.pld_consec_hits = 3;
     InkHybridPlan plan{};
     int32_t first_c = -1;
     bool fg = false;
-    bool ok = build_root_suffix_plan(m, cost, 1014, 44, 16, 15, false, plan, first_c, fg);
-    CHECK(ok, "root suffix plan triggers on locked 5-gram copy");
+    bool ok = build_root_suffix_plan(m, cost, 1014, 46, 16, 15, false, plan, first_c, fg);
+    CHECK(ok, "root suffix plan triggers on sustained 7-gram copy");
     CHECK(plan.used_root_suffix && plan.is_linear() && plan.M >= 8 && plan.validate(15), "root suffix plan is deep, linear, valid");
     CHECK(first_c == 1015 && plan.tok[1] == 1015 && plan.source[1] == InkDraftSource::SUFFIX_SPINE, "root suffix provenance exact");
 
@@ -162,17 +166,15 @@ static void test_df2_hybrid_tree_and_post_fork_graft() {
     build_hybrid_tree_df2(tc, matcher, cost, cfg, 10, 33, 16, 15, false, 1.0, plan);
     CHECK(plan.validate(15), "DFlash-2 hybrid plan valid");
     CHECK(!plan.is_linear(), "high-entropy depth-0 produces branching hybrid tree");
-    bool has_fork = false, has_post_fork_suffix = false, has_spine_suffix = false;
+    bool has_fork = false, has_post_fork_suffix = false;
     for (int i = 1; i < plan.M; ++i) {
         if (plan.source[i] == InkDraftSource::DFLASH2_FORK && plan.tok[i] == 99) has_fork = true;
         if (plan.source[i] == InkDraftSource::POST_FORK_SUFFIX && plan.tok[i] == 801) has_post_fork_suffix = true;
-        if (plan.source[i] == InkDraftSource::SUFFIX_SPINE && plan.tok[i] == 501) has_spine_suffix = true;
     }
     CHECK(has_fork, "runner-up fork 99 included in tree");
     CHECK(has_post_fork_suffix, "post-fork suffix-echo graft 801 attached off runner-up fork 99");
-    CHECK(has_spine_suffix, "spine-tail suffix-echo 501 extended past depth 7");
 
-    // Case 2: Locked high-confidence spine -> stays strictly linear (zero wasted fork slots!)
+    // Case 2: Locked high-confidence spine -> stays strictly linear + extends past depth 7 via spine-tail suffix-echo!
     InkDf2TreeCand tc_lin = tc;
     for (int d = 0; d < 7; ++d) {
         tc_lin.conf[d] = 0.97f;
@@ -182,7 +184,12 @@ static void test_df2_hybrid_tree_and_post_fork_graft() {
     tc_lin.n_forks = 0;
     InkHybridPlan plan_lin{};
     build_hybrid_tree_df2(tc_lin, matcher, cost, cfg, 10, 33, 16, 15, false, 1.0, plan_lin);
+    bool has_spine_suffix = false;
+    for (int i = 1; i < plan_lin.M; ++i) {
+        if (plan_lin.source[i] == InkDraftSource::SUFFIX_SPINE && plan_lin.tok[i] == 501) has_spine_suffix = true;
+    }
     CHECK(plan_lin.validate(15) && plan_lin.is_linear() && plan_lin.M >= 8, "locked spine stays strictly linear and deep");
+    CHECK(has_spine_suffix, "locked spine-tail suffix-echo 501 extended past depth 7");
 }
 
 static void test_dspark_hybrid_tree() {
@@ -218,14 +225,22 @@ static void test_dspark_hybrid_tree() {
 }
 
 static void test_cost_model_online_adaptation() {
-    InkVerifyCostModel cm;
-    cm.determ = false;
-    const double init_slope = cm.verify_slope_ms;
+    InkVerifyCostModel cm_steep;
+    cm_steep.determ = false;
+    const double init_slope = cm_steep.verify_slope_ms;
     for (int i = 0; i < 30; ++i) {
-        cm.observe_timing(1, 512, false, 0.0, 12.0);
-        cm.observe_timing(8, 512, false, 2.0, 26.0);  // steep slope ~2.0 ms/row
+        cm_steep.observe_timing(1, 512, false, 0.0, 12.0);
+        cm_steep.observe_timing(8, 512, false, 2.0, 56.0);  // steep slope ~6.3 ms/row
     }
-    CHECK(cm.verify_slope_ms > init_slope + 0.5, "online cost model adapts to steep-slope GPU");
+    CHECK(cm_steep.verify_slope_ms > init_slope + 1.0, "online cost model adapts up to steep-slope GPU");
+
+    InkVerifyCostModel cm_flat;
+    cm_flat.determ = false;
+    for (int i = 0; i < 30; ++i) {
+        cm_flat.observe_timing(1, 512, false, 0.0, 8.0);
+        cm_flat.observe_timing(8, 512, false, 1.5, 13.5);  // flat slope ~0.8 ms/row
+    }
+    CHECK(cm_flat.verify_slope_ms < 1.3, "online cost model adapts down to flat-slope GPU");
 
     InkVerifyCostModel cm_det;
     cm_det.determ = true;

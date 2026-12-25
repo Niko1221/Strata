@@ -474,13 +474,19 @@ private:
 };
 
 // ---- Hardware-Adaptive Online Verify Cost & Calibration Model ----
+// Models the empirical verify latency curve across sparse-MoE looped-transformer depths:
+//   verify_ms(M) = base_ms + row_slope_ms * (M - 1) + ctx_term(M, pos) + sampled_head(M)
+// Fits (base_ms, row_slope_ms) online via regularized least squares across observed M buckets,
+// automatically adapting to any GPU (sm_70..sm_120) with strictly monotonic marginal cost.
 struct InkVerifyCostModel {
     bool   determ = false;
-    double draft_ms = 2.2;            // EWMA neural draft latency (ms)
-    double plain_base_ms = 8.5;       // EWMA M=1 verify latency (ms)
-    double verify_slope_ms = 0.85;    // marginal cost per extra verify row (ms)
-    double sampled_head_ms = 1.40;    // extra head_logits + topk cost in sampled mode
-    double ctx_kv_ms_per_1k = 0.045;  // KV read cost per 1K context tokens
+    double draft_ms = 3.0;            // EWMA neural draft latency (ms)
+    double trunk_base_ms = 12.5;      // M=1 verify intercept (ms)
+    double moe_scale_ms = 2.85;       // marginal verify cost per extra node (ms/node)
+    double plain_base_ms = 12.5;      // EWMA M=1 verify latency (ms)
+    double verify_slope_ms = 2.85;    // marginal verify cost per extra node (ms/node)
+    double sampled_head_ms = 0.80;    // extra head_logits + topk cost in sampled mode
+    double ctx_kv_ms_per_1k = 0.35;   // KV read cost per 1K context tokens
     double obs_verify_ms[kInkHybridMaxTree + 1] = {};
     uint32_t obs_verify_cnt[kInkHybridMaxTree + 1] = {};
 
@@ -488,18 +494,18 @@ struct InkVerifyCostModel {
     double obs_acc_ema = 0.72;
     double obs_pred_ema = 0.72;
     double cal_gamma = 1.00;
-    double ema_neural_rate = 0.25;
-    double pld_gen_p = 0.90;
-    double pld_prompt_p = 0.82;
+    double ema_neural_rate = 0.16;
+    double pld_gen_p = 0.92;
+    double pld_prompt_p = 0.88;
     int    pld_consec_hits = 0;
 
     void reset_request() noexcept {
         obs_acc_ema = 0.72;
         obs_pred_ema = 0.72;
         cal_gamma = 1.00;
-        ema_neural_rate = 0.20;
-        pld_gen_p = 0.90;
-        pld_prompt_p = 0.82;
+        ema_neural_rate = 0.16;
+        pld_gen_p = 0.92;
+        pld_prompt_p = 0.88;
         pld_consec_hits = 0;
     }
 
@@ -515,17 +521,47 @@ struct InkVerifyCostModel {
 
     double verify_ms(int m, int anchor_pos, bool sampled) const noexcept {
         if (m <= 1) return plain_ms(anchor_pos, sampled);
-        double base = 0.0;
-        if (!determ && m <= kInkHybridMaxTree && obs_verify_cnt[m] >= 2 && obs_verify_ms[m] > 0.5) {
-            base = obs_verify_ms[m];
-        } else {
-            // Sub-linear MoE expert sharing curve blended with linear row slope:
-            // 128 experts, top-8 -> unique experts grow as 1 - (15/16)^M
-            const double moe_share = 1.0 - std::pow(15.0 / 16.0, (double)m);
-            const double moe_m1 = 1.0 / 16.0;
-            base = plain_base_ms + verify_slope_ms * (double)(m - 1) * (0.65 + 0.35 * (moe_share / (moe_m1 * (double)m)));
+        // Smooth, strictly monotonic linear cost curve fitted online by refit_moe_curve()
+        const double base = plain_base_ms + verify_slope_ms * (double)(m - 1);
+        return base + (sampled ? sampled_head_ms * (1.0 + 0.05 * (double)(m - 1)) : 0.0) + ctx_term_ms(m, anchor_pos);
+    }
+
+    void refit_moe_curve() noexcept {
+        // Weighted ridge regression of y = plain_base_ms + verify_slope_ms * (m - 1) over observed buckets
+        // with gentle prior anchor so 1-2 buckets never diverge.
+        constexpr double prior_w = 1.00;
+        constexpr double x_p1 = 0.0, y_p1 = 12.5;
+        constexpr double x_p8 = 7.0, y_p8 = 12.5 + 2.85 * 7.0;
+        double sw = 2.0 * prior_w;
+        double sx = prior_w * (x_p1 + x_p8);
+        double sy = prior_w * (y_p1 + y_p8);
+        double sxx = prior_w * (x_p1 * x_p1 + x_p8 * x_p8);
+        double sxy = prior_w * (x_p1 * y_p1 + x_p8 * y_p8);
+        int n_obs_buckets = 0;
+        for (int m = 1; m <= kInkHybridMaxTree; ++m) {
+            if (obs_verify_cnt[m] == 0 || obs_verify_ms[m] <= 0.5) continue;
+            const double w = std::min(8.0, (double)obs_verify_cnt[m]);
+            const double x = (double)(m - 1);
+            const double y = obs_verify_ms[m];
+            sw += w;
+            sx += w * x;
+            sy += w * y;
+            sxx += w * x * x;
+            sxy += w * x * y;
+            ++n_obs_buckets;
         }
-        return base + (sampled ? sampled_head_ms * (1.0 + 0.08 * (double)(m - 1)) : 0.0) + ctx_term_ms(m, anchor_pos);
+        if (n_obs_buckets == 0) return;
+        const double det = sw * sxx - sx * sx;
+        if (det > 1e-6) {
+            const double a = (sxx * sy - sx * sxy) / det;
+            const double b = (sw * sxy - sx * sy) / det;
+            if (std::isfinite(a) && std::isfinite(b)) {
+                plain_base_ms = std::max(1.5, std::min(120.0, a));
+                verify_slope_ms = std::max(0.15, std::min(12.0, b));
+                trunk_base_ms = plain_base_ms;
+                moe_scale_ms = verify_slope_ms;
+            }
+        }
     }
 
     void observe_timing(int m, int anchor_pos, bool sampled, double measured_draft_ms, double measured_verify_ms) noexcept {
@@ -535,16 +571,11 @@ struct InkVerifyCostModel {
         }
         if (measured_verify_ms > 0.2 && measured_verify_ms < 2000.0 && m >= 1 && m <= kInkHybridMaxTree) {
             const double adj = std::max(0.5, measured_verify_ms - ctx_term_ms(m, anchor_pos)
-                                        - (sampled ? sampled_head_ms * (1.0 + 0.08 * (double)(m - 1)) : 0.0));
-            if (m == 1) {
-                plain_base_ms = 0.85 * plain_base_ms + 0.15 * adj;
-            } else {
-                if (obs_verify_cnt[m] == 0) obs_verify_ms[m] = adj;
-                else obs_verify_ms[m] = 0.82 * obs_verify_ms[m] + 0.18 * adj;
-                ++obs_verify_cnt[m];
-                const double est_slope = std::max(0.10, std::min(8.0, (adj - plain_base_ms) / (double)(m - 1)));
-                verify_slope_ms = 0.90 * verify_slope_ms + 0.10 * est_slope;
-            }
+                                        - (sampled ? sampled_head_ms * (1.0 + 0.05 * (double)(m - 1)) : 0.0));
+            if (obs_verify_cnt[m] == 0) obs_verify_ms[m] = adj;
+            else obs_verify_ms[m] = 0.80 * obs_verify_ms[m] + 0.20 * adj;
+            ++obs_verify_cnt[m];
+            refit_moe_curve();
         }
     }
 
@@ -557,8 +588,8 @@ struct InkVerifyCostModel {
             tp = std::max(0.28, 0.82 * tp + 0.18 * 0.08);
             pld_consec_hits = 0;
         } else {
-            if (n_acc >= 4) ++pld_consec_hits;
-            else if (n_acc <= 1) pld_consec_hits = 0;
+            if (n_acc >= 6) ++pld_consec_hits;
+            else pld_consec_hits = 0;
             const double trials = (double)n_acc + ((n_acc < n_draft) ? 1.0 : 0.0);
             if (trials > 0.0) {
                 const double ph = (double)n_acc / trials;
@@ -586,19 +617,20 @@ struct InkVerifyCostModel {
         if (spine_tested > 0) {
             const double ac = std::max(0.18, std::min(0.95, obs_acc_ema));
             const double pc = std::max(0.18, std::min(0.94, obs_pred_ema));
-            cal_gamma = std::max(0.85, std::min(1.45, std::log(ac) / std::log(pc)));
+            cal_gamma = std::max(0.85, std::min(1.06, std::log(ac) / std::log(pc)));
         }
         const double step_ms = (plan.used_root_suffix ? 0.0 : draft_ms) + verify_ms(plan.M, anchor_pos, sampled);
         const double rate = (double)n_emit / std::max(0.5, step_ms);
         ema_neural_rate = 0.82 * ema_neural_rate + 0.18 * rate;
-        if (plan.M >= 9 && n_emit - 1 >= 6) ++pld_consec_hits;
-        else if (plan.M >= 9 && n_emit - 1 <= 2) pld_consec_hits = 0;
+        // Confirm sustained verbatim-copy regime only after full-block neural accepts (n_emit - 1 >= 7)
+        if (n_emit - 1 >= 7) ++pld_consec_hits;
+        else if (n_emit - 1 <= 4) pld_consec_hits = 0;
     }
 };
 
 // ---- Graph-friendly bucket snapping ----
 inline bool is_graph_bucket(int m) noexcept {
-    return (m <= 6) || (m == 8) || (m == 10) || (m == 12) || (m == 16) || (m == 20) || (m == 24);
+    return (m <= 8) || (m == 10) || (m == 12) || (m == 16) || (m == 20) || (m == 24);
 }
 
 // ---- Choice A: Zero-Draft Root Suffix-Echo Linear Spine (high-copy edit acceleration) ----
@@ -615,8 +647,11 @@ inline bool build_root_suffix_plan(
     bool& out_from_gen) noexcept {
     out_first_cont = -1;
     out_from_gen = false;
+    // Skip neural drafting ONLY once consecutive full-block accepts confirm a sustained verbatim-copy block
+    // (prevents blind suffix misses at code/agentic/edit divergence sites where DFlash-2 sees the edit in hidden taps!).
+    if (cost.pld_consec_hits < 2) return false;
     const auto& hist = matcher.history();
-    if (anchor_pos < 6 || (int)hist.size() <= anchor_pos || max_nodes < 4 || max_depth < 3) return false;
+    if (anchor_pos < 8 || (int)hist.size() <= anchor_pos || max_nodes < 4 || max_depth < 3) return false;
 
     const int klen = std::min(8, anchor_pos + 1);
     int32_t rkey[8];
@@ -625,20 +660,21 @@ inline bool build_root_suffix_plan(
         if (tv < 0) return false;
         rkey[j] = tv;
     }
-    const int cap_k = std::min(max_depth, std::min(max_nodes - 1, 15));
+    // Cap root suffix-echo at M <= 8 initially (zero-spill k_ink_flash_gqa_splitk + zero draft ms),
+    // expanding to M <= 10/12 only on sustained verbatim streaks where linear marginal verify cost still wins.
+    const int prog_cap = (cost.pld_consec_hits >= 5) ? 11 : ((cost.pld_consec_hits >= 3) ? 9 : 7);
+    const int cap_k = std::min(max_depth, std::min(max_nodes - 1, prog_cap));
     if (cap_k < 3) return false;
 
     int32_t cont[24] = {};
     int match_n = 0;
     bool from_gen = false;
-    const int min_gen = (cost.pld_consec_hits >= 1) ? 3 : 4;
-    const int min_pr  = (cost.pld_consec_hits >= 1) ? 4 : 5;
-    const int nc = matcher.find_continuation(rkey, klen, anchor_pos, min_gen, min_pr, cap_k, cont, &match_n, &from_gen);
-    if (nc < 3) return false;
+    const int nc = matcher.find_continuation(rkey, klen, anchor_pos, 6, 7, cap_k, cont, &match_n, &from_gen);
+    if (nc < 6) return false;
 
     const double base_p = from_gen ? cost.pld_gen_p : cost.pld_prompt_p;
-    const double boost = (match_n >= 6) ? 1.05 : ((match_n == 5) ? 1.02 : 0.99);
-    const double p_step = std::max(0.30, std::min(0.965, base_p * boost));
+    double p_step = (match_n >= 7 && base_p >= 0.65) ? std::max(base_p * 1.06, 0.965) : (base_p * 1.03);
+    p_step = std::max(0.30, std::min(0.980, p_step));
 
     double best_rate = -1.0;
     int best_m = 4;
@@ -649,12 +685,13 @@ inline bool build_root_suffix_plan(
         e_tok += cum;
         const int m = 1 + k;
         if (m < 4) continue;
-        if (!is_graph_bucket(m) && k < nc) continue;
+        if (!is_graph_bucket(m)) continue;
         const double r = e_tok / std::max(0.5, cost.verify_ms(m, anchor_pos, sampled));  // zero draft ms!
         if (r > best_rate) { best_rate = r; best_m = m; }
     }
+    if (best_rate < 0.0) return false;
     const double ref_rate = std::max(1.0 / std::max(0.5, cost.plain_ms(anchor_pos, sampled)), cost.ema_neural_rate);
-    if (best_rate < ref_rate * 1.02) return false;
+    if (best_rate < ref_rate * 0.98) return false;
 
     out_plan.init_root(anchor_tok);
     out_plan.used_root_suffix = true;
@@ -771,7 +808,7 @@ inline void finalize_knapsack_plan(
     double best_rate = -1.0;
     const int start_m = allow_plain_m1 ? 1 : std::min(K, 2);
     for (int m = start_m; m <= K; ++m) {
-        if (m > 1 && !is_graph_bucket(m) && m != K) continue;
+        if (m > 1 && !is_graph_bucket(m)) continue;
         // For M == 1 after neural draft already ran, remaining time is just plain_ms(anchor_pos)
         const double step_ms = (m == 1)
             ? cost.plain_ms(anchor_pos, sampled)
@@ -920,11 +957,11 @@ inline void build_hybrid_tree_df2(
         cands.push_back(cn);
     }
 
-    // 2. High-confidence spine-tail suffix-echo extension (extends past depth 7 up to max_depth!)
+    // 2. High-confidence spine-tail suffix-echo extension (only when DFlash-2 confirms all 7 spine tokens!)
     if (max_depth > kInkDf2DraftSteps && spine_idx[kInkDf2DraftSteps] > 0 &&
-        cands[spine_idx[kInkDf2DraftSteps]].reach_prob >= 0.12f) {
+        cands[spine_idx[kInkDf2DraftSteps]].reach_prob >= 0.55f) {
         attach_suffix_extension_to_cand(matcher, cost, anchor_pos, cands, spine_idx[kInkDf2DraftSteps],
-                                        max_depth, max_depth - kInkDf2DraftSteps, InkDraftSource::SUFFIX_SPINE, true);
+                                        max_depth, std::min(5, max_depth - kInkDf2DraftSteps), InkDraftSource::SUFFIX_SPINE, true);
     }
 
     // Check locked-spine linear protection: if primary spine top-1 prob is near 1.0 everywhere early, skip forks
