@@ -3865,6 +3865,26 @@ template <NcQuantType QT, bool SWIGLU_UP = false>
 void launch_glimmer_gemv_q8_1_t(const uint8_t* W, const Q81Block* X, float* Y,
                                 int T, int N, int K, cudaStream_t stream) {
     const int nb32 = K >> 5;
+    if (T == 5) {
+        if (N <= 512 && K >= 1024) {
+            if constexpr (iq_has_large_smem_ct<QT>()) {
+                pdl::launch(k_glimmer_gemv_q8_1_ksplit_ldg<QT, 5, 8, SWIGLU_UP>, dim3(static_cast<unsigned>(N)), dim3(256), 0, stream, W, X, Y, 5, N, K);
+            } else {
+                pdl::launch(k_glimmer_gemv_q8_1_ksplit<QT, 5, 8, SWIGLU_UP>, dim3(static_cast<unsigned>(N)), dim3(256), 0, stream, W, X, Y, 5, N, K);
+            }
+        } else if (N <= 1024 && K >= 1024) {
+            if constexpr (iq_has_large_smem_ct<QT>()) {
+                pdl::launch(k_glimmer_gemv_q8_1_ksplit_ldg<QT, 5, 4, SWIGLU_UP>, dim3(static_cast<unsigned>(N)), dim3(128), 0, stream, W, X, Y, 5, N, K);
+            } else {
+                pdl::launch(k_glimmer_gemv_q8_1_ksplit<QT, 5, 4, SWIGLU_UP>, dim3(static_cast<unsigned>(N)), dim3(128), 0, stream, W, X, Y, 5, N, K);
+            }
+        } else if (N >= 8192) {
+            pdl::launch(k_glimmer_gemv_q8_1<QT, 5, 1, 8, SWIGLU_UP>, dim3(static_cast<unsigned>((N + 7) / 8)), dim3(256), 0, stream, W, X, Y, 5, N, K);
+        } else {
+            pdl::launch(k_glimmer_gemv_q8_1<QT, 5, 1, 4, SWIGLU_UP>, dim3(static_cast<unsigned>((N + 3) / 4)), dim3(128), 0, stream, W, X, Y, 5, N, K);
+        }
+        return;
+    }
     for (int t0 = 0; t0 < T; t0 += 3) {
         const int tc = (T - t0 < 3) ? (T - t0) : 3;
         const Q81Block* xt = X + static_cast<size_t>(t0) * nb32;
@@ -3919,6 +3939,10 @@ template <NcQuantType QT>
 void launch_glimmer_ffn_homo_t(const uint8_t* Wg, const uint8_t* Wu, const Q81Block* X, float* Y,
                                int T, int N, int K, cudaStream_t stream) {
     const int nb32 = K >> 5;
+    if (T == 5) {
+        pdl::launch(k_glimmer_ffn_swiglu_homo<QT, 5, 4>, dim3(static_cast<unsigned>((N + 3) / 4)), dim3(128), 0, stream, Wg, Wu, X, Y, 5, N, K);
+        return;
+    }
     for (int t0 = 0; t0 < T; t0 += 3) {
         const int tc = (T - t0 < 3) ? (T - t0) : 3;
         const Q81Block* xt = X + static_cast<size_t>(t0) * nb32;
@@ -3941,6 +3965,10 @@ void launch_glimmer_ffn_homo_q81_t(const uint8_t* Wg, const uint8_t* Wu, const Q
     const int nb32 = K >> 5;
     const int nb32_out = N >> 5;
     const unsigned blocks = static_cast<unsigned>(nb32_out);
+    if (T == 5) {
+        pdl::launch(k_glimmer_ffn_swiglu_homo_q81<QT, 5>, dim3(blocks), dim3(256), 0, stream, Wg, Wu, X, Y_q8_1, 5, N, K);
+        return;
+    }
     for (int t0 = 0; t0 < T; t0 += 3) {
         const int tc = (T - t0 < 3) ? (T - t0) : 3;
         const Q81Block* xt = X + static_cast<size_t>(t0) * nb32;
@@ -3959,6 +3987,10 @@ void launch_glimmer_ffn_up_q81_t(const uint8_t* Wu, const Q81Block* X, const flo
     const int nb32 = K >> 5;
     const int nb32_out = N >> 5;
     const unsigned blocks = static_cast<unsigned>(nb32_out);
+    if (T == 5) {
+        pdl::launch(k_glimmer_ffn_swiglu_up_q81<QT, 5>, dim3(blocks), dim3(256), 0, stream, Wu, X, Y_gate_f32, Y_q8_1, 5, N, K);
+        return;
+    }
     for (int t0 = 0; t0 < T; t0 += 3) {
         const int tc = (T - t0 < 3) ? (T - t0) : 3;
         const Q81Block* xt = X + static_cast<size_t>(t0) * nb32;
@@ -3976,6 +4008,18 @@ template <NcQuantType QT>
 void launch_glimmer_gemv_pair_q8_1_t(const uint8_t* W0, const uint8_t* W1, const Q81Block* X,
                                      float* Y0, float* Y1, int T, int N0, int N1, int K, cudaStream_t stream) {
     const int nb32 = K >> 5;
+    if (T == 5) {
+        if (N0 == N1) {
+            const int N = N0;
+            const unsigned g = static_cast<unsigned>((N + 3) / 4);
+            pdl::launch(k_glimmer_gemv_pair_homo_q8_1<QT, 5, 4>, dim3(g), dim3(128), 0, stream, W0, W1, X, Y0, Y1, 5, N, K);
+        } else {
+            const int g0 = (N0 + 3) / 4;
+            const int g1 = (N1 + 3) / 4;
+            pdl::launch(k_glimmer_gemv_pair_split_q8_1<QT, 5, 1, 4>, dim3(static_cast<unsigned>(g0 + g1)), dim3(128), 0, stream, W0, W1, X, Y0, Y1, 5, N0, N1, g0, K);
+        }
+        return;
+    }
     for (int t0 = 0; t0 < T; t0 += 3) {
         const int tc = (T - t0 < 3) ? (T - t0) : 3;
         const Q81Block* xt = X + static_cast<size_t>(t0) * nb32;
@@ -4010,6 +4054,10 @@ void launch_glimmer_gemv_triple_q8_1_t(const uint8_t* Wq, const uint8_t* Wkv, co
     const int nb32 = K >> 5;
     const int g_qg = (N_qg + 3) / 4;
     const unsigned g = static_cast<unsigned>(g_qg + N_kv);
+    if (T == 5) {
+        pdl::launch(k_glimmer_gemv_triple_homo_q8_1<QT, 5, 4>, dim3(g), dim3(128), 0, stream, Wq, Wkv, Wg, X, Yq, Ykv, Yg, 5, N_qg, N_kv, g_qg, K);
+        return;
+    }
     for (int t0 = 0; t0 < T; t0 += 3) {
         const int tc = (T - t0 < 3) ? (T - t0) : 3;
         const Q81Block* xt = X + static_cast<size_t>(t0) * nb32;

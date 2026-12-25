@@ -187,6 +187,246 @@ inline void cpu_dflash_selector_chain15(
         anchor_id, rank, vocab, cand_cnt, 15);
 }
 
+struct DraftTreePlan {
+    int size = 1;
+    int32_t ids[32] = {};
+    int8_t parent[32] = {};
+    int8_t depth[32] = {};
+    uint32_t mask[32] = {};
+    int max_depth_used = 0;
+    float root_top1_prob = 0.0f;
+};
+
+// Fast pre-gated BF16 bilinear row scorer: computes pg[k] = pred[k] * gate[k] ONCE per parent
+// (instead of 16x), then dots pg[0..rank-1] against each candidate's succ[0..rank-1].
+template <typename CandT>
+inline int cpu_dflash_score_row_pregated(
+    const uint16_t* pred_row,
+    const uint16_t* h_sel_succ,
+    const float* gate_row,
+    const CandT* row_cand,
+    int row_cnt,
+    int rank,
+    int vocab,
+    float* out_scores,
+    int32_t* out_ids,
+    float dot_scale = 1.0f) noexcept {
+    if (!row_cand || row_cnt <= 0) return 0;
+    if (row_cnt > 16) row_cnt = 16;
+    float pg[256];
+    const bool use_dot = (pred_row != nullptr && h_sel_succ != nullptr && gate_row != nullptr && rank > 0 && rank <= 256);
+    if (use_dot) {
+        for (int k = 0; k < rank; ++k) {
+            pg[k] = cpu_bf16_to_f32(pred_row[k]) * gate_row[k];
+        }
+    }
+    int valid_n = 0;
+    for (int c = 0; c < row_cnt; ++c) {
+        const CandT& succ = row_cand[c];
+        if (succ.id < 0 || succ.id >= vocab || std::isnan(succ.score)) continue;
+        float dot = 0.0f;
+        if (use_dot) {
+            const uint16_t* srow = h_sel_succ + static_cast<size_t>(succ.id) * static_cast<size_t>(rank);
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+            int k = 0;
+            for (; k + 7 < rank; k += 8) {
+                a0 = std::fmaf(pg[k + 0], cpu_bf16_to_f32(srow[k + 0]), a0);
+                a1 = std::fmaf(pg[k + 1], cpu_bf16_to_f32(srow[k + 1]), a1);
+                a2 = std::fmaf(pg[k + 2], cpu_bf16_to_f32(srow[k + 2]), a2);
+                a3 = std::fmaf(pg[k + 3], cpu_bf16_to_f32(srow[k + 3]), a3);
+                a4 = std::fmaf(pg[k + 4], cpu_bf16_to_f32(srow[k + 4]), a4);
+                a5 = std::fmaf(pg[k + 5], cpu_bf16_to_f32(srow[k + 5]), a5);
+                a6 = std::fmaf(pg[k + 6], cpu_bf16_to_f32(srow[k + 6]), a6);
+                a7 = std::fmaf(pg[k + 7], cpu_bf16_to_f32(srow[k + 7]), a7);
+            }
+            dot = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+            for (; k < rank; ++k) {
+                dot = std::fmaf(pg[k], cpu_bf16_to_f32(srow[k]), dot);
+            }
+        }
+        out_scores[valid_n] = succ.score + dot_scale * dot;
+        out_ids[valid_n] = succ.id;
+        ++valid_n;
+    }
+    return valid_n;
+}
+
+// Globally optimal best-first confidence tree builder (maximizes E[accepted] = sum_{v in T} P(path to v)).
+// Smoothly morphs from a 15-deep chain on high-confidence code to a wide confidence-weighted tree on prose.
+template <typename CandT>
+inline void cpu_dflash_selector_tree(
+    const uint16_t* h_sel_pred,
+    const uint16_t* h_sel_succ,
+    const CandT* cand,
+    const float* gate,
+    int32_t anchor_id,
+    int rank,
+    int vocab,
+    const uint8_t* cand_cnt,
+    int head_rows,
+    int max_nodes,
+    float temp,
+    int max_branch,
+    DraftTreePlan& out,
+    const int32_t* suffix_tokens = nullptr,
+    int suffix_len = 0,
+    float depth_decay = 0.0f,
+    int root_max_branch = 0,
+    float dot_scale = 1.0f) noexcept {
+    if (max_nodes < 2) max_nodes = 2;
+    if (max_nodes > 32) max_nodes = 32;
+    if (head_rows < 1) head_rows = 1;
+    if (head_rows > 15) head_rows = 15;
+    if (temp <= 1e-4f) temp = 1e-4f;
+    if (max_branch < 1) max_branch = 1;
+    if (max_branch > 16) max_branch = 16;
+    const int eff_root_branch = (root_max_branch > 0) ? std::min(16, root_max_branch) : max_branch;
+
+    const int32_t safe_anchor = (anchor_id >= 0 && anchor_id < vocab) ? anchor_id : 0;
+    out.size = 1;
+    out.ids[0] = safe_anchor;
+    out.parent[0] = -1;
+    out.depth[0] = 0;
+    out.mask[0] = 1u;
+    out.max_depth_used = 0;
+    out.root_top1_prob = 0.0f;
+
+    struct FrontierItem {
+        int8_t parent;
+        int8_t depth;
+        int32_t id;
+        float logp;
+    };
+    FrontierItem frontier[512];
+    int f_cnt = 0;
+
+    const float inv_t = 1.0f / temp;
+    auto expand_node = [&](int p_slot, int d, float p_logp) {
+        if (d >= head_rows || p_slot < 0 || p_slot >= out.size) return;
+        const int row_cnt = cand_cnt ? static_cast<int>(cand_cnt[d]) : 16;
+        const int32_t pid = out.ids[p_slot];
+        const uint16_t* pred_row = (h_sel_pred && rank > 0 && pid >= 0 && pid < vocab)
+            ? (h_sel_pred + static_cast<size_t>(pid) * static_cast<size_t>(rank))
+            : nullptr;
+        const float* gate_row = (gate && rank > 0)
+            ? (gate + static_cast<size_t>(d) * static_cast<size_t>(rank))
+            : nullptr;
+        float sc[16];
+        int32_t ids[16];
+        const int n = cpu_dflash_score_row_pregated(
+            pred_row, h_sel_succ, gate_row, cand + d * 16, row_cnt, rank, vocab, sc, ids, dot_scale);
+        if (n <= 0) return;
+
+        // Compute log-softmax with temperature tau.
+        float max_s = sc[0];
+        for (int i = 1; i < n; ++i) {
+            if (sc[i] > max_s) max_s = sc[i];
+        }
+        float sum_e = 0.0f;
+        for (int i = 0; i < n; ++i) {
+            sum_e += std::exp((sc[i] - max_s) * inv_t);
+        }
+        const float log_z = max_s * inv_t + std::log(sum_e > 1e-30f ? sum_e : 1e-30f);
+
+        // Partial selection of top `take` children by score (tie-break lower token id).
+        int order[16];
+        for (int i = 0; i < n; ++i) order[i] = i;
+        const int take = std::min(n, (d == 0) ? eff_root_branch : max_branch);
+        for (int i = 0; i < take; ++i) {
+            int best = i;
+            for (int j = i + 1; j < n; ++j) {
+                const int a = order[j], b = order[best];
+                if (sc[a] > sc[b] || (sc[a] == sc[b] && ids[a] < ids[b])) best = j;
+            }
+            std::swap(order[i], order[best]);
+            const int idx = order[i];
+            const float lp = sc[idx] * inv_t - log_z - ((d > 0) ? depth_decay : 0.0f);
+            if (p_slot == 0 && i == 0) {
+                out.root_top1_prob = std::exp(lp);
+            }
+            if (f_cnt < 512) {
+                frontier[f_cnt++] = FrontierItem{
+                    static_cast<int8_t>(p_slot),
+                    static_cast<int8_t>(d + 1),
+                    ids[idx],
+                    p_logp + lp
+                };
+            }
+        }
+    };
+
+    expand_node(0, 0, 0.0f);
+
+    // Optional high-confidence suffix branch injection (merges with existing nodes if prefix matches!).
+    if (suffix_tokens != nullptr && suffix_len > 0) {
+        int cur_p = 0;
+        const int lim = std::min(suffix_len, std::min(head_rows, max_nodes - 1));
+        for (int s = 0; s < lim && out.size < max_nodes; ++s) {
+            const int32_t st = suffix_tokens[s];
+            if (st < 0 || st >= vocab) break;
+            // Check if already in frontier under cur_p; if so boost it, else push directly.
+            int slot = out.size++;
+            out.ids[slot] = st;
+            out.parent[slot] = static_cast<int8_t>(cur_p);
+            out.depth[slot] = static_cast<int8_t>(s + 1);
+            out.mask[slot] = out.mask[cur_p] | (1u << slot);
+            if (s + 1 > out.max_depth_used) out.max_depth_used = s + 1;
+            // Remove duplicate from frontier if present.
+            for (int i = 0; i < f_cnt; ++i) {
+                if (frontier[i].parent == cur_p && frontier[i].id == st) {
+                    frontier[i] = frontier[--f_cnt];
+                    break;
+                }
+            }
+            cur_p = slot;
+        }
+    }
+
+    while (out.size < max_nodes && f_cnt > 0) {
+        int best = 0;
+        for (int i = 1; i < f_cnt; ++i) {
+            const auto& a = frontier[i];
+            const auto& b = frontier[best];
+            if (a.logp > b.logp ||
+                (a.logp == b.logp && (a.depth < b.depth ||
+                 (a.depth == b.depth && (a.parent < b.parent ||
+                  (a.parent == b.parent && a.id < b.id)))))) {
+                best = i;
+            }
+        }
+        const FrontierItem it = frontier[best];
+        frontier[best] = frontier[--f_cnt];
+
+        // Guard against duplicate token under same parent (e.g. if suffix injected).
+        bool dup = false;
+        for (int s = 1; s < out.size; ++s) {
+            if (out.parent[s] == it.parent && out.ids[s] == it.id) { dup = true; break; }
+        }
+        if (dup) continue;
+
+        const int slot = out.size++;
+        out.ids[slot] = it.id;
+        out.parent[slot] = it.parent;
+        out.depth[slot] = it.depth;
+        out.mask[slot] = out.mask[it.parent] | (1u << slot);
+        if (it.depth > out.max_depth_used) out.max_depth_used = it.depth;
+
+        if (out.size < max_nodes && it.depth < head_rows) {
+            expand_node(slot, it.depth, it.logp);
+        }
+    }
+
+    // Pad any unused slots up to max_nodes so HIP Graph width W is always exact.
+    while (out.size < max_nodes) {
+        const int slot = out.size++;
+        out.ids[slot] = 0;
+        out.parent[slot] = 0;
+        out.depth[slot] = 1;
+        out.mask[slot] = (1u | (1u << slot));
+    }
+}
+
 // Lightweight stateful Host-RAM selector holding non-owning or owned BF16 tables.
 class HostDFlashSelector {
 public:
@@ -227,10 +467,33 @@ public:
         int32_t* out_ids,
         float* out_cand_q,
         int32_t anchor_id,
-        const uint8_t* cand_cnt = nullptr) const noexcept {
-        cpu_dflash_selector_chain15<CandT>(
+        const uint8_t* cand_cnt = nullptr,
+        int n_steps = 15) const noexcept {
+        cpu_dflash_selector_chain<CandT>(
             pred_, succ_, cand, gate, out_ids, out_cand_q,
-            anchor_id, rank_, vocab_, cand_cnt);
+            anchor_id, rank_, vocab_, cand_cnt, n_steps);
+    }
+
+    template <typename CandT>
+    void select_tree(
+        const CandT* cand,
+        const float* gate,
+        int32_t anchor_id,
+        const uint8_t* cand_cnt,
+        int head_rows,
+        int max_nodes,
+        float temp,
+        int max_branch,
+        DraftTreePlan& out,
+        const int32_t* suffix_tokens = nullptr,
+        int suffix_len = 0,
+        float depth_decay = 0.0f,
+        int root_max_branch = 0,
+        float dot_scale = 1.0f) const noexcept {
+        cpu_dflash_selector_tree<CandT>(
+            pred_, succ_, cand, gate, anchor_id, rank_, vocab_,
+            cand_cnt, head_rows, max_nodes, temp, max_branch, out,
+            suffix_tokens, suffix_len, depth_decay, root_max_branch, dot_scale);
     }
 
 private:
