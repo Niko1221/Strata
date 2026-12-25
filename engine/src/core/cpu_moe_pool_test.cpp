@@ -270,6 +270,29 @@ int main() {
         CHECK(pool.current_pcie_frac() >= 0.40 && pool.current_pcie_frac() <= 0.75);
     }
 
+    // 13. #11304: Severe CPU miss stall (e.g. 2.6 tok/s on RX 6800 XT, ~500 ms/win) triggers fast DMA switch
+    //     after 3 windows (~1.5 s) instead of waiting 12 windows / 240 jobs (~48 s).
+    {
+        CpuMoeActivationInput in;
+        in.pool_frac = 0.85;
+        in.link_gbs = 22.0;
+        in.cpu_workers = 16;
+        in.hip_build = true;
+        auto plan = plan_cpu_moe_activation(in);
+        CpuMoeMissPool pool;
+        pool.configure(plan, 22.0, 2.0e6, /*batch_slots=*/0, /*staging_cap=*/16,
+                       /*discrete=*/true, /*defaults_026=*/false, /*k_rule_on=*/true, /*force_cpu_on=*/false);
+        double tc = 0.0, rate = 0.0;
+        bool dma_won = false;
+        double nf = -1.0;
+        for (int w = 1; w <= 3; ++w) {
+            nf = pool.on_window(w * 600.0, w * 12, pool.current_pcie_frac(), &tc, &rate, &dma_won, 1);
+        }
+        CHECK(near(nf, 1.0));
+        CHECK(dma_won);
+        CHECK(!pool.calibrating());
+    }
+
     if (fails == 0) std::printf("cpu_moe_pool_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

@@ -247,15 +247,21 @@ double CpuMoeMissPool::on_window(double ms_run, int64_t jobs, double cur_frac,
     ++acc_win_;
 
     // Fast initial convergence: 8 windows in batch mode (high misses/window) or 12 in C1; then 36 / 48.
+    // #11304: If the CPU pool is severely stalled (>= 1.5s spent across >= 3 windows and >= 32 jobs on the
+    // very first calibration pass, e.g. contended/pagefile-bound host CPU at 2-8 tok/s), evaluate immediately
+    // instead of forcing ~48 seconds of stall before switching to PCIe DMA.
     const int first_win = (batch_slots_ >= 2 || active_batch_rows >= 4) ? 8 : 12;
     const int later_win = (batch_slots_ >= 2 || active_batch_rows >= 4) ? 32 : 48;
     const int need_win = (updates_ == 0) ? first_win : later_win;
-    if (acc_win_ < need_win) return -1.0;
+    const bool cpu_stalling = (updates_ == 0 && acc_win_ >= 3 && acc_jobs_ >= 32 && acc_ms_ >= 1500.0);
+    if (!cpu_stalling) {
+        if (acc_win_ < need_win) return -1.0;
 
-    // Require enough missed experts to get a clean CPU throughput reading.
-    if (acc_jobs_ < 240) {
-        if (acc_win_ >= 2000) calib_on_ = false;
-        return -1.0;
+        // Require enough missed experts to get a clean CPU throughput reading.
+        if (acc_jobs_ < 240) {
+            if (acc_win_ >= 2000) calib_on_ = false;
+            return -1.0;
+        }
     }
 
     const double tc_us = acc_ms_ * 1000.0 / (double) acc_jobs_;
