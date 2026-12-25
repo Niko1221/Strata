@@ -18047,6 +18047,27 @@ int main(int argc, char** argv) {
                     peer.bind_verifier_buffers(1, ver_b.h_seq(), ver_b.h_flag(), ver_b.h_x(), ver_b.h_ids(), ver_b.h_ymiss());
             }
         }
+        {
+            const char* ev = std::getenv("STRATA_PLE_VRAM");
+            if (ev != nullptr && std::atoi(ev) != 0 && !strata::kernels::ple_vram_active() &&
+                ss.ple.table != nullptr && ss.ple.table->is_iq4nl_in_mem()) {
+                const char* pr = std::getenv("STRATA_PLE_PEER_RESERVE_MIB");
+                const char* lr = std::getenv("STRATA_PLE_PRI_RESERVE_MIB");
+                const uint64_t peer_res_mib = (pr != nullptr && pr[0] != '\0') ? (uint64_t) std::strtoull(pr, nullptr, 10) : 3584ull;
+                const uint64_t pri_res_mib = (lr != nullptr && lr[0] != '\0') ? (uint64_t) std::strtoull(lr, nullptr, 10) : 2048ull;
+                std::string ple_err;
+                if (strata::kernels::ple_vram_init(ss.ple.table->raw_data(), ss.ple.table->rows(),
+                                                   strata::core::primary_device(),
+                                                   peer.valid() ? peer.device() : -1,
+                                                   peer.valid() && peer.p2p(),
+                                                   peer_res_mib, pri_res_mib, ple_err)) {
+                    static bool atexit_reg = false;
+                    if (!atexit_reg) { atexit_reg = true; std::atexit(strata::kernels::ple_vram_free); }
+                } else {
+                    std::fprintf(stderr, "strata ple: STRATA_PLE_VRAM=1 fallback to host RAM (%s)\n", ple_err.c_str());
+                }
+            }
+        }
 #if defined(STRATA_HAVE_DFLASH2)
 #if defined(STRATA_HAVE_DFLASH2)
         // DFlash2 prompt taps on a layer split.  Every stage's prompt path taps the requested layers it runs into its own staging and hands them to its
@@ -37155,6 +37176,27 @@ int main(int argc, char** argv) {
                 peer.bind_verifier_p2p_buffers(0, ver.p2p_seq(), ver.p2p_flag(), ver.p2p_x(), ver.p2p_ids(), ver.p2p_ymiss());
             else
                 peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
+        }
+        {
+            const char* ev = std::getenv("STRATA_PLE_VRAM");
+            if (ev != nullptr && std::atoi(ev) != 0 && !strata::kernels::ple_vram_active() &&
+                ss.ple.table != nullptr && ss.ple.table->is_iq4nl_in_mem()) {
+                const char* pr = std::getenv("STRATA_PLE_PEER_RESERVE_MIB");
+                const char* lr = std::getenv("STRATA_PLE_PRI_RESERVE_MIB");
+                const uint64_t peer_res_mib = (pr != nullptr && pr[0] != '\0') ? (uint64_t) std::strtoull(pr, nullptr, 10) : 3584ull;
+                const uint64_t pri_res_mib = (lr != nullptr && lr[0] != '\0') ? (uint64_t) std::strtoull(lr, nullptr, 10) : 2048ull;
+                std::string ple_err;
+                if (strata::kernels::ple_vram_init(ss.ple.table->raw_data(), ss.ple.table->rows(),
+                                                   strata::core::primary_device(),
+                                                   peer.valid() ? peer.device() : -1,
+                                                   peer.valid() && peer.p2p(),
+                                                   peer_res_mib, pri_res_mib, ple_err)) {
+                    static bool atexit_reg = false;
+                    if (!atexit_reg) { atexit_reg = true; std::atexit(strata::kernels::ple_vram_free); }
+                } else {
+                    std::fprintf(stderr, "strata ple: STRATA_PLE_VRAM=1 fallback to host RAM (%s)\n", ple_err.c_str());
+                }
+            }
         }
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
