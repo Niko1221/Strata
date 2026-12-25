@@ -31537,6 +31537,90 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_DRAFT_TREE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/ink_spec_tree.h",
+     "line": 68,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling CUDA: opt-in lossless hybrid linear+tree speculative decoding (0 = off [default]; 1 = adaptive up to 24 nodes; 2..24 = explicit node cap); the same as --draft-tree.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_DRAFT_TREE_ADAPT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/ink_spec_tree.h",
+     "line": 74,
+     "backend": "cuda-hip",
+     "fn": "env_falsy_explicit"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling CUDA: adaptive branch-pruning toggle inside --draft-tree (default on; 0 forces branching for stress/parity testing); has no effect unless STRATA_INK_DRAFT_TREE / --draft-tree is on.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_DRAFT_TREE_DETERM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/ink_spec_tree.h",
+     "line": 75,
+     "backend": "cuda-hip",
+     "fn": "env_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling CUDA: deterministic cost-model toggle inside --draft-tree (default off; 1 freezes online verify-latency regression for reproducible shapes); has no effect unless STRATA_INK_DRAFT_TREE / --draft-tree is on.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_DYNAMIC_PINNED_MIB",
    "backends": [
     "cuda-hip"
@@ -93036,6 +93120,34 @@
    "status": "opt-in",
    "owner": "core",
    "note": "[auto] documented for users (docs/DETAILS.md:597)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SPEC_STATS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/ink_spec_tree.h",
+     "line": 76,
+     "backend": "cuda-hip",
+     "fn": "env_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling CUDA: emit per-request [SPEC_STATS] JSON speculative decoding telemetry summary to stderr (default off; 1 enables); the same as --spec-stats.",
    "retire_after": "",
    "retired_in": ""
   },

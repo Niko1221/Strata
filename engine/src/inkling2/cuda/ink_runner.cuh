@@ -3098,6 +3098,7 @@ struct InkCudaRunner {
     int8_t  *d_sconv_lag = nullptr;   // [32 * 3]
     uint8_t *d_tree_anc = nullptr;    // [32 * 8]
     uint8_t *d_tree_anc32 = nullptr;  // [32 * 32] opt-in deep tree (depth <= 31)
+    bool     want_deep_tree = false;  // set by backend when opt-in --draft-tree is enabled (default OFF)
     uint8_t *d_tree_dep = nullptr;    // [32]
     int32_t *h_meta_pin = nullptr;    // 64-slot ring buffer
     size_t   meta_ring_stride = 0;
@@ -3824,7 +3825,7 @@ struct InkCudaRunner {
             al(d_img_emb, (m.all_sf4_vram ? 1ull : MB) * kInkHidden);
             al(d_sconv_lag, kInkMaxTree * 3);
             al(d_tree_anc, kInkMaxTree * kInkMaxTreeDepth);
-            if (rtx5090::deep_tree_on()) al(d_tree_anc32, kInkMaxTree * kInkMaxTree);   // deep verify tree (RTX 50 fast mode)
+            if (rtx5090::deep_tree_on() || want_deep_tree) al(d_tree_anc32, kInkMaxTree * kInkMaxTree);   // deep verify tree (RTX 50 fast mode or opt-in --draft-tree)
             al(d_tree_dep, kInkMaxTree);
         };
         if (use_slab) {
@@ -5927,7 +5928,7 @@ struct InkCudaRunner {
                         kv_desc[visit], slot0, d_pos,
                         d_k, d_v, d_tree_anc32, d_tree_dep,
                         d_attn_pm, d_attn_pl, d_attn_po, M, n_sp);
-                } else if (mode == 2 && d_tree_anc32 != nullptr) {
+                } else if (mode == 2 && d_tree_anc32 != nullptr && M > kInkMaxTreeDepth) {
                     if (dpol_short_kv) { n_sp = 8; gsp = dim3(kInkKVHeads, n_sp, M); }
                     rtx5090::k_ink_flash_gqa_splitk_deep<<<gsp, 128, 0, st>>>(
                         d_q, d_rel_table, d_sinks,
@@ -7590,7 +7591,7 @@ struct InkCudaRunner {
                     dpol_short_kv = false;
                     return;
                 }
-                const size_t gcap = (max_slots == 1 && ink_5090_draftpol_on(m.primary_gpu)) ? 36u : 8u;
+                const size_t gcap = ((max_slots == 1 && ink_5090_draftpol_on(m.primary_gpu)) || want_deep_tree) ? 36u : 8u;
                 if (m.all_sf4_vram && graph_cache.size() >= gcap) {
                     if (graph_cache.front().exec) cudaGraphExecDestroy(graph_cache.front().exec);
                     graph_cache.erase(graph_cache.begin());
@@ -8201,8 +8202,8 @@ struct InkCudaRunner {
         fr_act(d_kv_desc_arr); fr_act(d_sconv_pool_arr); fr_act(d_acc_path);
         fr_act(d_x_bf16); fr_act(d_w_scratch); fr(d_logits); fr_act(d_xq8); fr_act(d_xs8);
         fr_act(d_dot_hat); fr_act(d_h_norm2); fr_act(d_max_lb); fr_act(d_cand_ids); fr_act(d_cand_cnt); fr_act(d_argmax);
-        fr_act(d_tok_ids); fr_act(d_slots); fr_act(d_pos); fr_act(d_is_img); fr_act(d_img_emb); fr_act(d_sconv_lag); fr_act(d_tree_anc); fr_act(d_tree_dep);
-        fr(d_rtx_qkv_pool); fr(d_rtx_ctrl_pool); fr(d_rtx_rel_proj_pool); fr(d_tree_anc32);
+        fr_act(d_tok_ids); fr_act(d_slots); fr_act(d_pos); fr_act(d_is_img); fr_act(d_img_emb); fr_act(d_sconv_lag); fr_act(d_tree_anc); fr_act(d_tree_dep); fr_act(d_tree_anc32);
+        fr(d_rtx_qkv_pool); fr(d_rtx_ctrl_pool); fr(d_rtx_rel_proj_pool);
         if (h_meta_pin) { cudaFreeHost(h_meta_pin); h_meta_pin = nullptr; }
         if (ev_p0) { cudaEventDestroy(ev_p0); ev_p0 = nullptr; }
         if (ev_p1) { cudaEventDestroy(ev_p1); ev_p1 = nullptr; }
