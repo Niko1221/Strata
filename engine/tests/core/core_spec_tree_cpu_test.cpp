@@ -466,12 +466,30 @@ void test_adaptive_policy_and_multislot_safety() {
               "extended linear spine uses zero-overhead native linear path");
     }
 
-    // 4) Spike rejection in observe_round
+    // 4) Spike rejection & steep-slope Volta-style online regression in observe_round
     {
         pol.observe_round(6, 10.0, 3, 3.0, true);
         const double before = pol.ms_tree[6];
         pol.observe_round(6, 45.0, 3, 3.0, true); // graph capture spike
         check(std::abs(pol.ms_tree[6] - before) < 1e-9, "capture spike rejected from latency EWMA");
+
+        CoreSpecTreePolicy steep{};
+        // Simulate a steep-slope GPU (~1.55 ms/row, +0.9 ms tree overhead): T=2 -> 11.5ms, T=3 -> 13.05ms
+        for (int i = 0; i < 4; ++i) {
+            steep.observe_round(2, 11.5, 1, 1.0, false);
+            steep.observe_round(3, 13.05, 2, 2.0, false);
+        }
+        check(steep.est_lin(5) > steep.est_lin(3) + 2.5, "steep linear slope extrapolates unobserved T=5 accurately");
+        check(steep.est_tree(5) > steep.est_lin(5) + 0.5, "unobserved T=5 tree never priced below T=5 linear");
+        // Verify T=3 2-way fork bucket is allowed when runner-up beats T=3 linear
+        TreePlan16 t3{};
+        t3.T = 3;
+        t3.tok[0] = 1; t3.parent[0] = -1; t3.depth[0] = 0; t3.reach[0] = 1.0f;
+        t3.tok[1] = 10; t3.parent[1] = 0; t3.depth[1] = 1; t3.reach[1] = 0.45f;
+        t3.tok[2] = 20; t3.parent[2] = 0; t3.depth[2] = 1; t3.reach[2] = 0.42f;
+        const float lp2[2] = {0.45f, 0.20f};
+        const auto c3 = steep.decide(t3, 8, lp2, 3, false, true);
+        check(c3.use_tree && c3.T_tree == 3, "steep-slope GPU picks crisp T=3 2-way fork when profitable");
     }
 
     // 5) Multi-slot safety invariant

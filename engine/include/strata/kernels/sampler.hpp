@@ -122,13 +122,16 @@ bool spec_draft_sample_select(const float* logits, int nv, const int32_t* sub_to
                               float* out_prob, int32_t* qrows, int32_t* m_out, float* m_prob, int gate_pick,
                               float tscale, void* stream, const MtpCondTail* cond = nullptr);
 // Greedy fused argmax + top-1 softmax probability + optional R_src -> R_dst copy + mapped publish + optional
-// MtpCondTail conditional gate in a single launch (sm_90+ 8-CTA cluster with 32-CTA fallback; bit-exact with
-// mtp_greedy_select_prob). Returns false where unavailable (HIP).
+// MtpCondTail conditional gate + optional fused top-4 token/probability extraction in a single launch
+// (sm_90+ 8-CTA cluster when top4 is off; 32-CTA fused fallback; bit-exact with mtp_greedy_select_prob).
+// Returns false where unavailable (HIP).
 bool mtp_greedy_select_prob_cond(const float* logits, int n_vocab, const int32_t* dvocab,
                                  const float* R_src, int64_t R_stride, const int32_t* row_dev,
                                  float* R_dst, int32_t* out_ids, float* out_probs,
                                  int32_t* tok_dst, int32_t* m_out, int j, float* m_prob,
-                                 void* scratch, const MtpCondTail* cond, void* stream);
+                                 void* scratch, const MtpCondTail* cond, void* stream,
+                                 int32_t* m_top4_tok = nullptr, float* m_top4_prob = nullptr,
+                                 void* top4_scratch = nullptr);
 // CUDA 12.4+ conditional graph helper (STRATA_MTP_COND_GRAPH=1): adds a 1-thread kernel node to `graph` depending on
 // `dep_node` that updates running cumulative probability in `cum_dev[0]` from `probs_dev[0]`, sets conditional handle
 // `handle_bits` (0 or 1) using runtime thresholds `(min_p, cum_tau)` from mapped `m_gate[0..1]` (or pre-staged

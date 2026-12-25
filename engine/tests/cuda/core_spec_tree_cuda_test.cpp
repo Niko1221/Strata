@@ -17,6 +17,7 @@
 #include "strata/kernels/gdn_pairing.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/tree_verify_kernels.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 #include "strata/spec/core_spec_tree.hpp"
 #include "strata/spec/ubtree.hpp"
 
@@ -461,6 +462,64 @@ void test_mtp_top4_prob_64cta() {
         check(std::abs((double) got_p[k] - exp_p[k]) < 1e-4, "mtp_top4_prob exact softmax probability");
     }
 
+    // Also verify fused top-4 inside mtp_greedy_select_prob_cond and mtp_greedy_select_prob (with & without dvocab)
+    void* d_arg_scr = nullptr;
+    int32_t* d_out_id = nullptr;
+    float* d_out_pr = nullptr;
+    int32_t* d_m_out = nullptr;
+    float* d_m_pr = nullptr;
+    int32_t* d_dvocab = nullptr;
+    ck(cudaMalloc(&d_arg_scr, argmax_rows_scratch_bytes(1)), "arg_scr");
+    ck(cudaMemset(d_arg_scr, 0, argmax_rows_scratch_bytes(1)), "zero arg_scr");
+    ck(cudaMalloc(&d_out_id, 4 * sizeof(int32_t)), "out_id");
+    ck(cudaMalloc(&d_out_pr, 4 * sizeof(float)), "out_pr");
+    ck(cudaMalloc(&d_m_out, 4 * sizeof(int32_t)), "m_out");
+    ck(cudaMalloc(&d_m_pr, 4 * sizeof(float)), "m_pr");
+    std::vector<int32_t> h_dv(V);
+    for (int i = 0; i < V; ++i) h_dv[i] = i + 100000;
+    ck(cudaMalloc(&d_dvocab, V * sizeof(int32_t)), "dvocab");
+    ck(cudaMemcpy(d_dvocab, h_dv.data(), V * sizeof(int32_t), cudaMemcpyHostToDevice), "cp dv");
+
+    // 1) mtp_greedy_select_prob_cond fused top-4 (no dvocab)
+    ck(cudaMemset(d_t4, 0, 4 * sizeof(int32_t)), "z t4");
+    ck(cudaMemset(d_p4, 0, 4 * sizeof(float)), "z p4");
+    const bool cond_ok = mtp_greedy_select_prob_cond(
+        d_lg, V, nullptr, nullptr, 0, nullptr, nullptr, d_out_id, d_out_pr, nullptr,
+        d_m_out, 0, d_m_pr, d_arg_scr, nullptr, nullptr, d_t4, d_p4, d_scr);
+    check(cond_ok, "mtp_greedy_select_prob_cond fused top4 supported");
+    ck(cudaDeviceSynchronize(), "sync fused cond");
+    int32_t f_t[4] = {};
+    float f_p[4] = {};
+    int32_t f_m0 = -1;
+    float f_mp0 = 0.0f;
+    ck(cudaMemcpy(f_t, d_t4, sizeof f_t, cudaMemcpyDeviceToHost), "d2h ft");
+    ck(cudaMemcpy(f_p, d_p4, sizeof f_p, cudaMemcpyDeviceToHost), "d2h fp");
+    ck(cudaMemcpy(&f_m0, d_m_out, sizeof f_m0, cudaMemcpyDeviceToHost), "d2h fm0");
+    ck(cudaMemcpy(&f_mp0, d_m_pr, sizeof f_mp0, cudaMemcpyDeviceToHost), "d2h fmp0");
+    check(f_m0 == 1234 && f_t[0] == 1234 && f_t[1] == 9876 && f_t[2] == 22222 && f_t[3] == 42,
+          "fused cond top-4 exact ids");
+    for (int k = 0; k < 4; ++k) {
+        check(std::abs((double) f_p[k] - exp_p[k]) < 1e-4, "fused cond top-4 exact prob");
+    }
+    check(std::abs(f_p[0] - f_mp0) < 1e-6f, "fused cond top-1 matches m_prob");
+
+    // 2) mtp_greedy_select_prob fused top-4 (with dvocab remap)
+    ck(cudaMemset(d_t4, 0, 4 * sizeof(int32_t)), "z t4 2");
+    ck(cudaMemset(d_p4, 0, 4 * sizeof(float)), "z p4 2");
+    mtp_greedy_select_prob(
+        d_lg, V, d_dvocab, nullptr, 0, nullptr, nullptr, d_out_id, d_out_pr, nullptr,
+        d_m_out, 0, d_m_pr, d_arg_scr, nullptr, d_t4, d_p4, d_scr);
+    ck(cudaDeviceSynchronize(), "sync fused pick");
+    ck(cudaMemcpy(f_t, d_t4, sizeof f_t, cudaMemcpyDeviceToHost), "d2h ft2");
+    ck(cudaMemcpy(f_p, d_p4, sizeof f_p, cudaMemcpyDeviceToHost), "d2h fp2");
+    check(f_t[0] == 101234 && f_t[1] == 109876 && f_t[2] == 122222 && f_t[3] == 100042,
+          "fused pick top-4 exact dvocab-remapped ids");
+    for (int k = 0; k < 4; ++k) {
+        check(std::abs((double) f_p[k] - exp_p[k]) < 1e-4, "fused pick top-4 exact prob");
+    }
+
+    cudaFree(d_arg_scr); cudaFree(d_out_id); cudaFree(d_out_pr);
+    cudaFree(d_m_out); cudaFree(d_m_pr); cudaFree(d_dvocab);
     cudaFree(d_lg); cudaFree(d_t4); cudaFree(d_p4); cudaFree(d_scr);
     std::printf("PASS test_mtp_top4_prob_64cta\n");
 }

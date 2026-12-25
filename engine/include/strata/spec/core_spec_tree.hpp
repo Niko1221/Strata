@@ -537,6 +537,8 @@ struct CoreSpecTreePolicy {
     int    obs_tree[kMaxT + 1] = {};
     int    consec_high_lin[kMaxT + 1] = {};
     int    consec_high_tree[kMaxT + 1] = {};
+    double tree_overhead_ms = 0.80; ///< online EWMA of (tree_ms(T) - est_lin(T)) on this GPU
+    int    obs_tree_total = 0;
     double tree_cal = 0.92;
     double lin_cal  = 0.96;
     double hyst_margin = 0.035;  ///< require >= 3.5% projected tok/ms gain over linear to branch
@@ -545,23 +547,82 @@ struct CoreSpecTreePolicy {
 
     void reset() {
         for (int t = 0; t <= kMaxT; ++t) {
-            // Hardware-grounded initial round-time prior (propose + verify; online EWMA replaces
-            // within ~3 rounds): ~0.65 ms/row marginal cost + ~0.75 ms tree-kernel vs linear-fusion delta.
-            ms_lin[t]  = 8.20 + 0.65 * std::max(0, t - 1);
-            ms_tree[t] = 8.95 + 0.72 * std::max(0, t - 1);
+            // Hardware-grounded initial round-time prior (propose + verify; online regression + EWMA
+            // adapts automatically to each GPU's per-row slope and tree-kernel overhead within ~3 rounds).
+            ms_lin[t]  = 8.20 + 0.75 * std::max(0, t - 1);
+            ms_tree[t] = 9.00 + 0.80 * std::max(0, t - 1);
             obs_lin[t] = 0;
             obs_tree[t] = 0;
             consec_high_lin[t] = 0;
             consec_high_tree[t] = 0;
         }
+        tree_overhead_ms = 0.80;
+        obs_tree_total = 0;
         tree_cal = 0.92;
         lin_cal = 0.96;
     }
 
     static bool is_tree_graph_bucket(int t, int lim) noexcept {
-        // Discrete CUDA Graph buckets cap tree-graph VRAM footprint to <= 3 graphs for auto
-        // (T=4, 6, 8 -> ~66 MiB total VRAM) while still allowing 12/16 on explicit --spec-tree 12|16.
-        return t == lim || t == 4 || t == 6 || t == 8 || t == 12 || t == 16;
+        // Discrete CUDA Graph buckets cap tree-graph VRAM footprint while supporting crisp T=3
+        // 2-way forks (for steep-slope GPUs / --spec 2) as well as T=4, 6, 8 (and 12, 16 if opted in).
+        return t == lim || t == 3 || t == 4 || t == 6 || t == 8 || t == 12 || t == 16;
+    }
+
+    /// Online linear cost regression `base + slope * (t - 1)` anchored to observed linear widths.
+    /// Automatically tracks steep-slope GPUs (e.g. ~1.5 ms/row) and flat-slope GPUs (~0.6 ms/row)
+    /// so unobserved wider widths are never falsely priced below observed narrow widths.
+    void fit_lin_model(double& out_base, double& out_slope) const noexcept {
+        int n_obs = 0;
+        double sx = 0.0, sy = 0.0;
+        for (int t = 1; t <= kMaxT; ++t) {
+            if (obs_lin[t] > 0) {
+                const double x = (double) (t - 1);
+                sx += x;
+                sy += ms_lin[t];
+                ++n_obs;
+            }
+        }
+        if (n_obs == 0) {
+            out_base = 8.20;
+            out_slope = 0.75;
+            return;
+        }
+        const double mx = sx / (double) n_obs;
+        const double my = sy / (double) n_obs;
+        if (n_obs == 1) {
+            out_slope = 0.85;
+            out_base = std::max(1.0, my - out_slope * mx);
+            return;
+        }
+        double num = 0.0, den = 0.0;
+        for (int t = 1; t <= kMaxT; ++t) {
+            if (obs_lin[t] > 0) {
+                const double dx = (double) (t - 1) - mx;
+                num += dx * (ms_lin[t] - my);
+                den += dx * dx;
+            }
+        }
+        out_slope = (den > 1e-6) ? std::clamp(num / den, 0.35, 3.00) : 0.85;
+        out_base = std::max(1.0, my - out_slope * mx);
+    }
+
+    double est_lin(int t) const noexcept {
+        const int u = std::clamp(t, 1, kMaxT);
+        double base = 8.20, slope = 0.75;
+        fit_lin_model(base, slope);
+        const double reg = std::max(1.0, base + slope * (double) (u - 1));
+        if (obs_lin[u] >= 2) return ms_lin[u];
+        if (obs_lin[u] == 1) return 0.5 * ms_lin[u] + 0.5 * reg;
+        return reg;
+    }
+
+    double est_tree(int t) const noexcept {
+        const int u = std::clamp(t, 1, kMaxT);
+        const double lin_u = est_lin(u);
+        const double pred = lin_u + tree_overhead_ms;
+        if (obs_tree[u] >= 2) return std::max(ms_tree[u], lin_u + 0.15 * tree_overhead_ms);
+        if (obs_tree[u] == 1) return std::max(0.5 * ms_tree[u] + 0.5 * pred, lin_u + 0.25 * tree_overhead_ms);
+        return pred;
     }
 
     void observe_round(int T, double round_ms, int accepted, double predicted_acc, bool was_tree) {
@@ -571,7 +632,8 @@ struct CoreSpecTreePolicy {
         int* hi_arr = was_tree ? consec_high_tree : consec_high_lin;
         // Reject one-off CUDA Graph capture / OS pause spikes, with a 3-consecutive-high
         // escape hatch so genuine long-context latency regime shifts never lock out updates.
-        const bool is_spike = (obs_arr[T] >= 1 && round_ms > 1.75 * ms_arr[T]);
+        const double ref_ms = was_tree ? est_tree(T) : est_lin(T);
+        const bool is_spike = (obs_arr[T] >= 1 && round_ms > 1.75 * std::max(ms_arr[T], ref_ms));
         if (is_spike && ++hi_arr[T] < 3) {
             // Transient spike: ignore latency sample.
         } else {
@@ -580,10 +642,13 @@ struct CoreSpecTreePolicy {
             const double alpha = (obs_arr[T] < 4 || regime_shift) ? 0.35 : 0.12;
             ms_arr[T] = (obs_arr[T] == 0 || regime_shift) ? round_ms : ((1.0 - alpha) * ms_arr[T] + alpha * round_ms);
             ++obs_arr[T];
-            for (int u = 2; u <= kMaxT; ++u) {
-                if (obs_arr[u] == 0 && ms_arr[u] < ms_arr[u - 1] + 0.10) {
-                    ms_arr[u] = ms_arr[u - 1] + 0.10;
-                }
+            if (was_tree) {
+                const double delta = std::clamp(round_ms - est_lin(T), 0.0, 4.0);
+                const double oa = (obs_tree_total < 4 || regime_shift) ? 0.35 : 0.15;
+                tree_overhead_ms = (obs_tree_total == 0 || regime_shift)
+                                       ? delta
+                                       : ((1.0 - oa) * tree_overhead_ms + oa * delta);
+                ++obs_tree_total;
             }
         }
         if (T >= 2 && accepted >= 0 && predicted_acc > 0.05) {
@@ -624,7 +689,7 @@ struct CoreSpecTreePolicy {
             }
         }
         c.exp_lin_acc = lin_acc * lin_cal;
-        const double lin_rate = (1.0 + c.exp_lin_acc) / std::max(0.5, ms_lin[lt]);
+        const double lin_rate = (1.0 + c.exp_lin_acc) / std::max(0.5, est_lin(lt));
 
         double sum_reach = 0.0;
         int best_t = 1;
@@ -637,7 +702,7 @@ struct CoreSpecTreePolicy {
             const bool lin_pfx = tree.is_linear_prefix(t);
             if (!lin_pfx && !is_tree_graph_bucket(t, lim)) continue;
             const double ea = sum_reach * (lin_pfx ? lin_cal : tree_cal);
-            const double denom = lin_pfx ? ms_lin[t] : ms_tree[t];
+            const double denom = lin_pfx ? est_lin(t) : est_tree(t);
             const double rate = (1.0 + ea) / std::max(0.5, denom);
             if (rate > best_rate) {
                 best_rate = rate;
@@ -652,10 +717,12 @@ struct CoreSpecTreePolicy {
         if (tree.is_linear_prefix(best_t)) {
             // Pure linear spine (e.g. MTP spine + grafted suffix tail): run via zero-overhead native linear path!
             // Under STRATA_SPEC_PROB=1, keep stock linear `spec_q` path so root Leviathan law stays exact.
+            // Require strong tail reach (>= 0.40) and calibrated rate margin (+3%) so linear extension
+            // never overrides a cost-aware linear controller (e.g. STRATA_SPEC_COST=1) on weak guesses.
             c.use_tree = false;
             c.use_linear_from_tree = (!is_prob_req && best_t > lt &&
-                                      tree.reach[best_t - 1] >= 0.25f &&
-                                      best_rate > lin_rate * (1.0 + 0.02));
+                                      tree.reach[best_t - 1] >= 0.40f &&
+                                      best_rate > lin_rate * (1.0 + 0.03));
             return c;
         }
         if (!adaptive) {

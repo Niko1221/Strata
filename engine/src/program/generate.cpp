@@ -35565,14 +35565,15 @@ int main(int argc, char** argv) {
                     const double pred_a = srv_round_tree ? srv_core_choice.exp_tree_acc : srv_core_choice.exp_lin_acc;
                     srv_core_tree_policy.observe_round(T, core_rm, a, pred_a, srv_round_tree);
                 }
-                if (spec_cost && use_mtp && timed_round && !from_sfx && !win_forced) policy.observe_probs(dwin_s.data(), T_mtp - 1, a);
+                if (spec_cost && use_mtp && timed_round && !from_sfx && !win_forced && !srv_round_tree)
+                    policy.observe_probs(dwin_s.data(), T_mtp - 1, a);
                 if (dc_learning || dc_calib) policy.set_busy_age(std::chrono::duration<double>(Clock::now() - dc_busy_since).count());
-                if (timed_round && !eos && chain_n == 0 && ((sfx_pad > 0 && from_sfx) || win_forced))   // a window run for its size's sake: its time only
+                if (timed_round && !eos && !srv_round_tree && chain_n == 0 && ((sfx_pad > 0 && from_sfx) || win_forced))   // a window run for its size's sake: its time only
                     policy.observe_forced(T, std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
-                else if (timed_round && !eos && chain_n == 0)
+                else if (timed_round && !eos && !srv_round_tree && chain_n == 0)
                     policy.observe(from_sfx, T, a, sfx_match,
                                    std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
-                else if (timed_round && !eos)   // a chained window: its MTP part, its chain, its cost
+                else if (timed_round && !eos && !srv_round_tree)   // a chained window: its MTP part, its chain, its cost
                     policy.observe_chain(T_mtp, chain_n, a, cm,
                                          std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
                 if (eos) { finish = "stop"; break; }
@@ -38864,7 +38865,7 @@ int main(int argc, char** argv) {
                 t_cycle_ms[(size_t) T] += round_ms;
                 ++t_cycle_n[(size_t) T];
             }
-            if (spec_cost && use_mtp && timed_round && !from_sfx) policy.observe_probs(dwin.data(), T_mtp - 1, a);
+            if (spec_cost && use_mtp && timed_round && !from_sfx && !round_is_core_tree) policy.observe_probs(dwin.data(), T_mtp - 1, a);
             if (o.bw_deep_spec && spec_uses_df2 && timed_round) {
                 cli_bw_spec.observe_verify(T, std::max(0.1, round_ms - cli_bw_draft_ms));
                 double pb1 = 0.0, pb2 = 0.0, sv = 1.0;
@@ -38878,8 +38879,8 @@ int main(int argc, char** argv) {
                 df2.shortlist_observe_tokens(outv.data(), a + 1);
 #endif
             }
-            if (timed_round && chain_n == 0) policy.observe(from_sfx, T, a, sfx_match, round_ms);
-            else if (timed_round) policy.observe_chain(T_mtp, chain_n, a, cm, round_ms);
+            if (timed_round && !round_is_core_tree && chain_n == 0) policy.observe(from_sfx, T, a, sfx_match, round_ms);
+            else if (timed_round && !round_is_core_tree) policy.observe_chain(T_mtp, chain_n, a, cm, round_ms);
             if (rounds % 64 == 0)
                 std::fprintf(stderr, "strata generate: position %lld, %lld tokens, %lld rounds\n", (long long) p,
                              (long long) produced.size(), (long long) rounds);
