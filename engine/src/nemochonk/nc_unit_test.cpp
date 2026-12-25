@@ -270,7 +270,7 @@ static bool test_fp8_block32_linear() {
         float f; std::memcpy(&f, &bits, 4); return f;
     };
     auto e8m0_f32 = [](uint8_t e) -> float {
-        if (e == 0) return 0.0f;
+        if (e == 0 || e == 255) return 0.0f;
         uint32_t bits = (uint32_t)e << 23;
         float f; std::memcpy(&f, &bits, 4); return f;
     };
@@ -1299,7 +1299,7 @@ static bool test_mxfp4_w1_grouped_non_mult16() {
        -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
     };
     auto e8m0_f = [](uint8_t e) -> float {
-        if (e == 0) return 0.0f;
+        if (e == 0 || e == 255) return 0.0f;
         uint32_t bits = (uint32_t)e << 23;
         float v; std::memcpy(&v, &bits, 4);
         return v;
@@ -1718,8 +1718,8 @@ static bool test_mxfp4_tc_grouped_parity() {
     std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on HIP (nvcuda::wmma kernels are CUDA-only)\n");
     return true;
 #endif
-    if (!nc_device_has_bf16_tc(0)) {
-        std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on sm_%d (< sm_80)\n", nc_device_sm_version(0));
+    if (nc_device_sm_version(0) < 70) {
+        std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on sm_%d (< sm_70, no fp16 WMMA branch)\n", nc_device_sm_version(0));
         return true;
     }
     const int T = 32, L = 768, I = 768;
@@ -1780,19 +1780,24 @@ static bool test_mxfp4_tc_grouped_parity() {
     cudaMemset(d_acc_tc, 0, (size_t)T * L * 4);
     nc_mxfp4_experts_gpu_grouped(d_lat, d_grp_ref, (int)hgrp_ref.size(), d_toks, d_wts, d_inter, d_acc_ref, L, I, clamp_s, nullptr, false);
     nc_mxfp4_experts_gpu_grouped(d_lat, d_grp, 1, d_toks, d_wts, d_inter, d_acc_tc, L, I, clamp_s, nullptr, true);
-    cudaDeviceSynchronize();
+    bool cuda_ok = (cudaGetLastError() == cudaSuccess) && (cudaDeviceSynchronize() == cudaSuccess);
     cudaFree(d_grp_ref);
 
     std::vector<float> ref((size_t)T * L), tc((size_t)T * L);
-    cudaMemcpy(ref.data(), d_acc_ref, (size_t)T * L * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(tc.data(), d_acc_tc, (size_t)T * L * 4, cudaMemcpyDeviceToHost);
-    double dot = 0, na = 0, nb = 0;
+    cuda_ok = cuda_ok && (cudaMemcpy(ref.data(), d_acc_ref, (size_t)T * L * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+    cuda_ok = cuda_ok && (cudaMemcpy(tc.data(), d_acc_tc, (size_t)T * L * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+    double dot = 0, na = 0, nb = 0, diff2 = 0;
+    bool parity_finite = true;
     for (size_t i = 0; i < ref.size(); ++i) {
-        dot += (double)ref[i] * tc[i];
-        na  += (double)ref[i] * ref[i];
-        nb  += (double)tc[i] * tc[i];
+        if (!std::isfinite(ref[i]) || !std::isfinite(tc[i])) parity_finite = false;
+        dot   += (double)ref[i] * tc[i];
+        na    += (double)ref[i] * ref[i];
+        nb    += (double)tc[i] * tc[i];
+        double d = (double)ref[i] - (double)tc[i];
+        diff2 += d * d;
     }
     double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
+    double rel_l2  = std::sqrt(diff2 / (na + 1e-12));
     cudaEvent_t ev0, ev1, ev2;
     cudaEventCreate(&ev0); cudaEventCreate(&ev1); cudaEventCreate(&ev2);
     // Warmup + saturated benchmark (64 groups x 32 tokens, L=3072, I=1024)
@@ -1849,13 +1854,117 @@ static bool test_mxfp4_tc_grouped_parity() {
     cudaFree(dw1p_s); cudaFree(dw1s_s); cudaFree(dw2p_s); cudaFree(dw2s_s);
     cudaFree(d_lat_s); cudaFree(d_inter_s); cudaFree(d_acc_s); cudaFree(d_toks_s); cudaFree(d_wts_s);
     cudaFree(d_grp_tc_s); cudaFree(d_grp_ref_s);
-    std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC (T=%d, L=%d, I=%d): cos=%.7f | 64x32-tok (L=3072,I=1024): ref=%.3fms tc=%.3fms (%.2fx)\n",
-                T, L, I, cos_sim, ref_ms * 0.2f, tc_ms * 0.2f, ref_ms / (tc_ms + 1e-6f));
+    std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC (T=%d, L=%d, I=%d): cos=%.7f rel_l2=%.6f | 64x32-tok (L=3072,I=1024): ref=%.3fms tc=%.3fms (%.2fx)\n",
+                T, L, I, cos_sim, rel_l2, ref_ms * 0.2f, tc_ms * 0.2f, ref_ms / (tc_ms + 1e-6f));
+
+    const int sm = nc_device_sm_version(0);
+    auto run_tc_checked = [&](std::vector<float>& out_vec) -> bool {
+        if (cudaMemset(d_acc_tc, 0, (size_t)T * L * 4) != cudaSuccess) return false;
+        nc_mxfp4_experts_gpu_grouped(d_lat, d_grp, 1, d_toks, d_wts, d_inter, d_acc_tc, L, I, clamp_s, nullptr, true);
+        if (cudaGetLastError() != cudaSuccess) return false;
+        if (cudaDeviceSynchronize() != cudaSuccess) return false;
+        return cudaMemcpy(out_vec.data(), d_acc_tc, (size_t)T * L * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+    };
+
+    // Case 1: E8M0 e=255 zero-block semantics (exercises GPU TC on all sm >= 70 incl. sm_120a, plus host/CPU helpers).
+    bool e255_ok = (nc_dq::e8m0_to_f32(255) == 0.0f) && (nc_dq::e8m0_to_f32(0) == 0.0f);
+    {
+        std::fill(h_w1p.begin(), h_w1p.end(), (uint8_t)0x35);
+        std::fill(h_w2p.begin(), h_w2p.end(), (uint8_t)0x35);
+        std::fill(h_w1s.begin(), h_w1s.end(), (uint8_t)255);
+        std::fill(h_w2s.begin(), h_w2s.end(), (uint8_t)255);
+        std::fill(h_lat_bf16.begin(), h_lat_bf16.end(), f32_to_bf16(1.0f));
+        std::fill(h_lat_f32.begin(), h_lat_f32.end(), 1.0f);
+        CpuMxfp4Pool cpu_pool(2);
+        CpuExpertTask ctask{h_w1p.data(), h_w1s.data(), h_w2p.data(), h_w2s.data(), h_lat_f32.data(), 0.5f, 0};
+        std::vector<float> cpu_zero(L, 1.0f);
+        cpu_pool.run_tasks(&ctask, 1, cpu_zero.data(), 1, L, I, clamp_s);
+        // run_tasks accumulates into cpu_zero; verify e=255 adds exact 0.0f
+        for (float v : cpu_zero) { if (v != 1.0f) { e255_ok = false; break; } }
+
+        e255_ok = e255_ok
+            && (cudaMemcpy(dw1p, h_w1p.data(), h_w1p.size(), cudaMemcpyHostToDevice) == cudaSuccess)
+            && (cudaMemcpy(dw2p, h_w2p.data(), h_w2p.size(), cudaMemcpyHostToDevice) == cudaSuccess)
+            && (cudaMemcpy(dw1s, h_w1s.data(), h_w1s.size(), cudaMemcpyHostToDevice) == cudaSuccess)
+            && (cudaMemcpy(dw2s, h_w2s.data(), h_w2s.size(), cudaMemcpyHostToDevice) == cudaSuccess)
+            && (cudaMemcpy(d_lat, h_lat_bf16.data(), h_lat_bf16.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess)
+            && run_tc_checked(tc);
+        for (float v : tc) { if (v != 0.0f) { e255_ok = false; break; } }
+    }
+    std::printf("[%s] MXFP4 E8M0=255 zero-block guard (GPU TC sm_%d + CPU + host helper)\n",
+                e255_ok ? "PASS/CHECK" : "FAIL", sm);
+
+    // Case 2: W-overflow (finite A with 0.0f + 1.0f, E8M0=143 -> weight > 65504 before fp16 clamp).
+    bool w_ovf_ok = true;
+    {
+        std::fill(h_w1p.begin(), h_w1p.end(), (uint8_t)0x20); // even=0.0, odd=+1.0
+        std::fill(h_w2p.begin(), h_w2p.end(), (uint8_t)0x20);
+        std::fill(h_w1s.begin(), h_w1s.end(), (uint8_t)143);  // 2^16 = 65536 > fp16 max
+        std::fill(h_w2s.begin(), h_w2s.end(), (uint8_t)143);
+        for (size_t i = 0; i < h_lat_bf16.size(); ++i)
+            h_lat_bf16[i] = f32_to_bf16((i & 1u) ? 1.0f : 0.0f);
+        w_ovf_ok = (cudaMemcpy(dw1p, h_w1p.data(), h_w1p.size(), cudaMemcpyHostToDevice) == cudaSuccess)
+            && (cudaMemcpy(dw2p, h_w2p.data(), h_w2p.size(), cudaMemcpyHostToDevice) == cudaSuccess)
+            && (cudaMemcpy(dw1s, h_w1s.data(), h_w1s.size(), cudaMemcpyHostToDevice) == cudaSuccess)
+            && (cudaMemcpy(dw2s, h_w2s.data(), h_w2s.size(), cudaMemcpyHostToDevice) == cudaSuccess)
+            && (cudaMemcpy(d_lat, h_lat_bf16.data(), h_lat_bf16.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess)
+            && run_tc_checked(tc);
+        float max_abs = 0.0f;
+        for (float v : tc) {
+            if (!std::isfinite(v)) { w_ovf_ok = false; break; }
+            max_abs = std::max(max_abs, std::fabs(v));
+        }
+        w_ovf_ok = w_ovf_ok && (max_abs > 0.0f);
+    }
+
+    // Case 3: A-overflow regression guard (normal weights with 0.0 and +1.0 nibbles, A = +70000.0f).
+    // Without A clamping on sm_70/75, __floats2half2_rn(70000) -> +Inf and 0.0 * (+Inf) = NaN collapses
+    // d_clamped_relu2() to 0.0f across all outputs; with clamping, outputs stay finite and strictly positive.
+    bool a_ovf_ok = true;
+    {
+        std::fill(h_w1p.begin(), h_w1p.end(), (uint8_t)0x20); // even=0.0, odd=+1.0
+        std::fill(h_w2p.begin(), h_w2p.end(), (uint8_t)0x22); // all +1.0
+        std::fill(h_w1s.begin(), h_w1s.end(), (uint8_t)127);  // scale = 1.0
+        std::fill(h_w2s.begin(), h_w2s.end(), (uint8_t)127);
+        std::fill(h_lat_bf16.begin(), h_lat_bf16.end(), f32_to_bf16(70000.0f));
+        a_ovf_ok = (cudaMemcpy(dw1p, h_w1p.data(), h_w1p.size(), cudaMemcpyHostToDevice) == cudaSuccess)
+            && (cudaMemcpy(dw2p, h_w2p.data(), h_w2p.size(), cudaMemcpyHostToDevice) == cudaSuccess)
+            && (cudaMemcpy(dw1s, h_w1s.data(), h_w1s.size(), cudaMemcpyHostToDevice) == cudaSuccess)
+            && (cudaMemcpy(dw2s, h_w2s.data(), h_w2s.size(), cudaMemcpyHostToDevice) == cudaSuccess)
+            && (cudaMemcpy(d_lat, h_lat_bf16.data(), h_lat_bf16.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess)
+            && run_tc_checked(tc);
+        float max_abs = 0.0f;
+        for (float v : tc) {
+            if (!std::isfinite(v)) { a_ovf_ok = false; break; }
+            max_abs = std::max(max_abs, std::fabs(v));
+        }
+        a_ovf_ok = a_ovf_ok && (max_abs > 1.0f);
+    }
+
+    // Case 4: Negative overflow / -0.0f / NaN A inputs stay finite on sm_70/75 fp16 clamp path.
+    bool neg_nan_ok = true;
+    if (sm < 80) {
+        const uint16_t bf16_nan = 0x7FC0u;
+        for (size_t i = 0; i < h_lat_bf16.size(); ++i) {
+            if ((i & 3u) == 0u)      h_lat_bf16[i] = f32_to_bf16(-70000.0f);
+            else if ((i & 3u) == 1u) h_lat_bf16[i] = f32_to_bf16(-0.0f);
+            else if ((i & 3u) == 2u) h_lat_bf16[i] = bf16_nan;
+            else                     h_lat_bf16[i] = f32_to_bf16(1.0f);
+        }
+        neg_nan_ok = (cudaMemcpy(d_lat, h_lat_bf16.data(), h_lat_bf16.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess)
+            && run_tc_checked(tc);
+        for (float v : tc) { if (!std::isfinite(v)) { neg_nan_ok = false; break; } }
+    }
+    std::printf("[%s] MXFP4 Grouped WMMA TC overflow guard (sm_%d: %s, w_ovf=%d a_ovf=%d neg_nan=%d)\n",
+                (w_ovf_ok && a_ovf_ok && neg_nan_ok) ? "PASS/CHECK" : "FAIL",
+                sm, (sm < 80) ? "fp16 clamp active" : "bf16/native path; fp16 clamp not compiled on this arch",
+                (int)w_ovf_ok, (int)a_ovf_ok, (int)neg_nan_ok);
 
     cudaFree(dw1p); cudaFree(dw1s); cudaFree(dw2p); cudaFree(dw2s);
     cudaFree(d_lat); cudaFree(d_inter); cudaFree(d_acc_ref); cudaFree(d_acc_tc);
     cudaFree(d_toks); cudaFree(d_wts); cudaFree(d_grp);
-    return cos_sim > 0.999;
+    return cuda_ok && parity_finite && (na > 0.0) && (cos_sim > 0.999) && (rel_l2 < 0.02)
+        && e255_ok && w_ovf_ok && a_ovf_ok && neg_nan_ok;
 }
 
 static bool test_mmproj_gguf() {

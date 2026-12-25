@@ -32,6 +32,22 @@ static inline bool nc_tc_ok(int sm) {
 #endif
 }
 
+// Opt-in FP16 WMMA TC path for grouped MXFP4 experts on Volta/Turing (sm_70 / sm_75).
+// sm_80+ keeps its existing default BF16/native MMA TC path via nc_tc_ok(); on sm_70..79,
+// STRATA_NC_FP16_TC=1 opts into the fp16 WMMA grouped kernels (default 0: generic path unchanged).
+static inline bool nc_mxfp4_tc_ok(int sm) {
+#if defined(STRATA_USE_HIP)
+    (void)sm; return false;
+#else
+    if (nc_tc_ok(sm)) return true;
+    static const int env_fp16_tc = []() {
+        const char* e = std::getenv("STRATA_NC_FP16_TC");
+        return (e && *e) ? std::atoi(e) : 0;
+    }();
+    return env_fp16_tc != 0 && sm >= 70;
+#endif
+}
+
 
 #define NC_CUDA_CHECK(call)                                                     \
     do {                                                                        \
@@ -2557,8 +2573,8 @@ struct NcEngine::Impl {
             const bool mxfp4_tc_shape = (!m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
                                          (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
             const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
-            const size_t max_gpu_g  = (T >= 32 && nc_tc_ok(g.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
-            const size_t max_peer_g = (T >= 32 && peer.active() && nc_tc_ok(peer.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
+            const size_t max_gpu_g  = (T >= 32 && nc_mxfp4_tc_ok(g.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
+            const size_t max_peer_g = (T >= 32 && peer.active() && nc_mxfp4_tc_ok(peer.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
 
             GpuGroupPacket* hgp = nullptr;
             GpuGroupPacket* php = nullptr;
@@ -2771,7 +2787,7 @@ struct NcEngine::Impl {
                         peer.d_latent_in, p_grps, plan.n_peer_groups,
                         p_toks, p_wts, peer.d_moe_inter, peer.d_latent_accum,
                         L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream,
-                        (T >= 32 && nc_tc_ok(peer.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                        (T >= 32 && nc_mxfp4_tc_ok(peer.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
                 }
             }
             if (peer_direct_signal) {
@@ -2852,7 +2868,7 @@ struct NcEngine::Impl {
                     g.d_latent_in, dg_grps, plan.n_gpu_groups,
                     dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream,
-                    (T >= 32 && nc_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                    (T >= 32 && nc_mxfp4_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
             }
         }
 
