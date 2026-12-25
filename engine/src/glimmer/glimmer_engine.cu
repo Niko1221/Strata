@@ -1166,6 +1166,7 @@ struct DeviceWorkspace {
     int32_t*  d_tree_keep = nullptr;      // [1]
     int32_t*  d_tree_chain_floor = nullptr; // [1]
     int32_t*  d_tree_branch_grafts = nullptr; // [12] up to 2 x {trigger, len, c0..c3}
+    float*    d_tree_top1_prob = nullptr; // [kMaxDraft] allocated only when GLIMMER_SPEC_STATS=1
     kernels::TreeKvLayerDesc* d_tree_kv_descs = nullptr; // [n_layers_on_dev]
     int tree_kv_layer_count = 0;
 
@@ -1458,6 +1459,7 @@ struct GlimmerEngine::Impl {
     bool use_ze_spec = false;
     int draft_offer_k = 15;
     int draft_tree_nodes = 0;       // 0 = disabled (default); 2..16 = lossless tree verify active
+    bool spec_stats = false;        // GLIMMER_SPEC_STATS=1: emit [SPEC_STATS] JSON on stderr
     bool active_tree_verify = false; // scoped true only inside forward_target_tree()
     int tc16_bm_mode = 0;
     bool prof_ops = false;
@@ -1615,6 +1617,7 @@ struct GlimmerEngine::Impl {
     PinnedBuf<int32_t>  h_tree_branch_grafts;
     PinnedBuf<int32_t>  h_tree_win_slots;
     PinnedBuf<int32_t>  h_tree_keep;
+    PinnedBuf<float>    h_tree_top1_prob;
     cudaGraphExec_t graph_draft_tree_base = nullptr;
     uint8_t graph_draft_tree_base_state = 0;
     cudaGraphExec_t graph_tree_greedy_taps = nullptr;
@@ -1882,6 +1885,7 @@ struct GlimmerEngine::Impl {
             kv_splits_t16 = std::clamp(flags.kv_splits_t16, 1, DeviceWorkspace::kMaxKvSplits);
         }
         use_ze_spec = flags.ze_spec();
+        spec_stats = flags.spec_stats;
         tc16_bm_mode = flags.tc16_bm_mode;
 
         // 1. Probe CUDA devices & Host RAM for whole-PC placement planning.
@@ -2885,6 +2889,9 @@ struct GlimmerEngine::Impl {
                     wd.d_tree_suf_toks      = wd.alloc<int32_t>(kMaxDraft);
                     wd.d_tree_chain_floor   = wd.alloc<int32_t>(1);
                     wd.d_tree_branch_grafts = wd.alloc<int32_t>(12);
+                    if (spec_stats) {
+                        wd.d_tree_top1_prob = wd.alloc<float>(kMaxDraft);
+                    }
                 }
                 if (is_dd || is_td) {
                     wd.d_tree_drawn   = wd.alloc<int32_t>(kMaxDraft);
@@ -2928,6 +2935,7 @@ struct GlimmerEngine::Impl {
             h_tree_branch_grafts.alloc(12);
             h_tree_win_slots.alloc(kMaxDraft);
             h_tree_keep.alloc(1);
+            if (spec_stats) h_tree_top1_prob.alloc(kMaxDraft);
         } else if (draft_tree_nodes >= 2) {
             draft_tree_nodes = 0;
         }
@@ -3163,6 +3171,7 @@ struct GlimmerEngine::Impl {
         h_tree_branch_grafts.reset();
         h_tree_win_slots.reset();
         h_tree_keep.reset();
+        h_tree_top1_prob.reset();
         if (d_pen_rows || d_pen_ids || d_pen_cnts || d_pen_rep || d_pen_freq || d_pen_pres) {
             cudaSetDevice(model.num_gpus - 1);
             if (d_pen_rows) { cudaFree(d_pen_rows); d_pen_rows = nullptr; }
@@ -7019,7 +7028,8 @@ struct GlimmerEngine::Impl {
     SpecTreeVerifyResult finish_tree_verify_single_sync(int eff_nodes, const SampleOptions& opts,
                                                         bool greedy_fast, bool use_ze,
                                                         uint64_t ze_seed, int pos0,
-                                                        std::mt19937_64& rng, uint32_t step_idx) {
+                                                        std::mt19937_64& rng, uint32_t step_idx,
+                                                        SpecTree* out_tree_for_metrics = nullptr) {
         auto& w = ws[0];
         const int vocab = model.cfg.vocab_size;
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
@@ -7062,6 +7072,16 @@ struct GlimmerEngine::Impl {
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_tree_from_suf.get(), w.d_tree_from_suf,
                                            static_cast<size_t>(eff_nodes) * sizeof(uint8_t),
                                            cudaMemcpyDeviceToHost, w.stream));
+        if (out_tree_for_metrics != nullptr) {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_tree_depth.get(), w.d_tree_depth,
+                                               static_cast<size_t>(eff_nodes) * sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost, w.stream));
+            if (w.d_tree_top1_prob && h_tree_top1_prob.get()) {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_tree_top1_prob.get(), w.d_tree_top1_prob,
+                                                   static_cast<size_t>(eff_nodes) * sizeof(float),
+                                                   cudaMemcpyDeviceToHost, w.stream));
+            }
+        }
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.argmax_ids,
                                            static_cast<size_t>(eff_nodes) * sizeof(int32_t),
                                            cudaMemcpyDeviceToHost, w.stream));
@@ -7075,7 +7095,14 @@ struct GlimmerEngine::Impl {
             tree.token_id[static_cast<size_t>(i)]    = h_tree_tokens.get()[i];
             tree.parent[static_cast<size_t>(i)]      = h_tree_parent.get()[i];
             tree.from_suffix[static_cast<size_t>(i)] = h_tree_from_suf.get()[i];
+            if (out_tree_for_metrics != nullptr) {
+                tree.depth[static_cast<size_t>(i)] = h_tree_depth.get()[i];
+                if (w.d_tree_top1_prob && h_tree_top1_prob.get()) {
+                    tree.top1_prob[static_cast<size_t>(i)] = h_tree_top1_prob.get()[i];
+                }
+            }
         }
+        if (out_tree_for_metrics != nullptr) *out_tree_for_metrics = tree;
         return walk_spec_tree(tree, h_out_ids.get());
     }
 
@@ -7255,7 +7282,8 @@ struct GlimmerEngine::Impl {
                 nullptr, 0, 0,
                 tw.df_ids, tw.d_tree_parent, tw.d_tree_depth, tw.d_tree_mask,
                 tw.d_tree_drawn, nullptr, nullptr, nullptr, tw.d_tree_n_nodes,
-                0, tw.d_tree_chain_floor);
+                0, tw.d_tree_chain_floor, nullptr, 0,
+                spec_stats ? tw.d_tree_top1_prob : nullptr);
         };
         auto emit_verify = [&]() {
             target_verify_tree16_body_gpu();
@@ -7299,7 +7327,9 @@ struct GlimmerEngine::Impl {
         cb.draft_sw_win = draft_sw_win;
         cb.max_ctx = max_ctx;
         cb.d_tree_parent = tw.d_tree_parent;
+        cb.d_tree_depth = tw.d_tree_depth;
         cb.d_tree_n_nodes = tw.d_tree_n_nodes;
+        cb.d_tree_top1_prob = spec_stats ? tw.d_tree_top1_prob : nullptr;
         cb.d_tree_win_slots = tw.d_tree_win_slots;
         cb.d_tree_keep = tw.d_tree_keep;
         cb.d_tree_chain_floor = tw.d_tree_chain_floor;
@@ -7771,7 +7801,8 @@ struct GlimmerEngine::Impl {
             w.df_ids, w.d_tree_parent, w.d_tree_depth, w.d_tree_mask,
             w.d_tree_drawn, w.d_tree_q_ids, w.d_tree_q_probs,
             w.d_tree_from_suf, w.d_tree_n_nodes, min_chain_len, nullptr,
-            copy_br > 0 ? w.d_tree_branch_grafts : nullptr, copy_br);
+            copy_br > 0 ? w.d_tree_branch_grafts : nullptr, copy_br,
+            spec_stats ? w.d_tree_top1_prob : nullptr);
     }
 
     SpecTree draft_propose_tree(int32_t anchor_id, int df_pos,
@@ -7924,7 +7955,8 @@ struct GlimmerEngine::Impl {
             w.df_ids, w.d_tree_parent, w.d_tree_depth, w.d_tree_mask,
             w.d_tree_drawn, w.d_tree_q_ids, w.d_tree_q_probs,
             w.d_tree_from_suf, w.d_tree_n_nodes, min_chain_len, nullptr,
-            copy_br > 0 ? w.d_tree_branch_grafts : nullptr, copy_br);
+            copy_br > 0 ? w.d_tree_branch_grafts : nullptr, copy_br,
+            spec_stats ? w.d_tree_top1_prob : nullptr);
 
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_tree_n_nodes.get(), w.d_tree_n_nodes, sizeof(int32_t),
                                            cudaMemcpyDeviceToHost, w.stream));
@@ -7946,6 +7978,11 @@ struct GlimmerEngine::Impl {
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_tree_from_suf.get(), w.d_tree_from_suf,
                                            static_cast<size_t>(eff_nodes) * sizeof(uint8_t),
                                            cudaMemcpyDeviceToHost, w.stream));
+        if (spec_stats && w.d_tree_top1_prob && h_tree_top1_prob.get()) {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_tree_top1_prob.get(), w.d_tree_top1_prob,
+                                               static_cast<size_t>(eff_nodes) * sizeof(float),
+                                               cudaMemcpyDeviceToHost, w.stream));
+        }
 
         if (model.num_gpus == 2) {
             const int other = 1 - model.draft_device;
@@ -7988,6 +8025,9 @@ struct GlimmerEngine::Impl {
             tree.tree_mask[static_cast<size_t>(i)]   = h_tree_mask.get()[i];
             tree.drawn_slot[static_cast<size_t>(i)]  = h_tree_drawn.get()[i];
             tree.from_suffix[static_cast<size_t>(i)] = h_tree_from_suf.get()[i];
+            if (spec_stats && w.d_tree_top1_prob && h_tree_top1_prob.get()) {
+                tree.top1_prob[static_cast<size_t>(i)] = h_tree_top1_prob.get()[i];
+            }
         }
         return tree;
     }
@@ -9702,6 +9742,40 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     int tree_suffix_wins = 0;
     int tree_ema_acc_q8 = 4 * 256;
     int tree_prev_acc = 0;
+    const bool collect_spec_stats = impl_->spec_stats;
+    SpecMetrics spec_metrics{};
+    auto fold_cond_loop_metrics = [&](const condloop::CondLoopState& cs) {
+        if (!collect_spec_stats || cs.metrics.enabled == 0u) return;
+        const auto& m = cs.metrics;
+        const uint64_t r = static_cast<uint64_t>(cs.rounds);
+        spec_metrics.verify_rounds += r;
+        spec_metrics.cond_loop_rounds += r;
+        spec_metrics.draft_tokens_proposed += static_cast<uint64_t>(cs.offered_total);
+        spec_metrics.draft_tokens_accepted += static_cast<uint64_t>(m.linear_accepted + m.tree_accepted);
+        spec_metrics.linear_rounds += m.linear_rounds;
+        spec_metrics.tree_rounds += m.tree_rounds;
+        spec_metrics.linear_accepted += m.linear_accepted;
+        spec_metrics.tree_accepted += m.tree_accepted;
+        for (int i = 0; i < 17; ++i) {
+            spec_metrics.exact_streak_counts[static_cast<size_t>(i)] += m.streak_counts[i];
+            spec_metrics.reject_depth_hist[static_cast<size_t>(i)] += m.reject_depth_hist[i];
+        }
+        if (m.max_streak > spec_metrics.max_accept_streak) spec_metrics.max_accept_streak = m.max_streak;
+        spec_metrics.sum_tree_nodes += m.sum_tree_nodes;
+        spec_metrics.sum_tree_depth += m.sum_tree_depth;
+        spec_metrics.sum_branch_children += m.sum_branch_children;
+        spec_metrics.sum_internal_nodes += m.sum_internal_nodes;
+        if (m.max_branch_width > spec_metrics.max_branching_width) spec_metrics.max_branching_width = m.max_branch_width;
+        spec_metrics.primary_spine_accepted += m.primary_spine_accepted;
+        spec_metrics.fork_branch_accepted += m.fork_branch_accepted;
+        spec_metrics.fork_rescue_rounds += m.fork_rescue_rounds;
+        spec_metrics.fork_rescue_bonus_tokens += m.fork_rescue_bonus_tokens;
+        spec_metrics.accepted_dflash += (m.primary_spine_accepted + m.fork_branch_accepted);
+        spec_metrics.sum_top1_prob_accepted += static_cast<double>(m.sum_top1_prob_acc);
+        spec_metrics.cnt_top1_prob_accepted += m.cnt_top1_prob_acc;
+        spec_metrics.sum_top1_prob_rejected += static_cast<double>(m.sum_top1_prob_rej);
+        spec_metrics.cnt_top1_prob_rejected += m.cnt_top1_prob_rej;
+    };
 
     if (use_dflash) {
         const int df_verify_w = use_tree_spec
@@ -9815,6 +9889,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                         cs.max_rounds = suffix_active ? ((suffix_miss_streak >= 2) ? 12 : 4) : 0;
                         cs.ema_acc_q8 = tree_ema_acc_q8;
                         cs.prev_acc = tree_prev_acc;
+                        cs.metrics.enabled = collect_spec_stats ? 1u : 0u;
                         bool user_cancelled = false;
                         std::vector<int32_t> burst_toks;
                         if (suffix_active) burst_toks.reserve(192u);
@@ -9844,6 +9919,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                             tree_fork_wins += cs.tree_fork_wins;
                             tree_ema_acc_q8 = cs.ema_acc_q8;
                             tree_prev_acc = cs.prev_acc;
+                            fold_cond_loop_metrics(cs);
                             if (suffix_active && !burst_toks.empty()) {
                                 impl_->suffix.commit(static_cast<int>(burst_toks.size()), burst_toks.data(), -1);
                                 impl_->suffix.tick_dflash_round();
@@ -9871,6 +9947,9 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
 
                 int W = df_verify_w;
                 double t1 = 0.0;
+                const double ts0 = collect_spec_stats ? now_sec() : 0.0;
+                double ts1 = 0.0, ts2 = 0.0;
+                SpecTree metrics_tree;
                 SpecTreeVerifyResult vr;
                 if (can_tree_single_sync && !prof) {
                     // Fast Path B: single-GPU pipelined single-sync tree round (draft -> D2D -> verify -> single sync).
@@ -9880,13 +9959,16 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                         tree_seed, static_cast<uint32_t>(stats.rounds),
                         graft_ptr, graft_len, chain_floor, max_suf_graft,
                         n_branch_grafts > 0 ? branch_graft_buf : nullptr, n_branch_grafts);
+                    if (collect_spec_stats) ts1 = now_sec();
                     impl_->forward_target_tree_gpu_ids(
                         df_verify_w, pos,
                         greedy_fast ? LogitMode::AllGreedyArgmax : LogitMode::AllRaw,
                         /*capture_taps=*/true);
                     vr = impl_->finish_tree_verify_single_sync(
                         df_verify_w, opts, greedy_fast, impl_->use_ze_spec,
-                        ze_seed, pos, rng, static_cast<uint32_t>(stats.rounds));
+                        ze_seed, pos, rng, static_cast<uint32_t>(stats.rounds),
+                        collect_spec_stats ? &metrics_tree : nullptr);
+                    if (collect_spec_stats) ts2 = now_sec();
                 } else {
                     SpecTree tree = impl_->draft_propose_tree(
                         tok, pos, df_verify_w, tree_stoch, tree_temp,
@@ -9895,6 +9977,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                         n_branch_grafts > 0 ? branch_graft_buf : nullptr, n_branch_grafts);
                     W = tree.n_nodes;
                     t1 = prof ? now_sec() : 0.0;
+                    if (collect_spec_stats) ts1 = now_sec();
 
                     impl_->ensure_kv_mapped(pos + W);
                     impl_->forward_target_tree(tree, pos,
@@ -9915,6 +9998,10 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                             vr = impl_->verify_tree_tokens_leviathan(tree, opts, rng, static_cast<uint32_t>(stats.rounds));
                         }
                     }
+                    if (collect_spec_stats) {
+                        ts2 = now_sec();
+                        metrics_tree = tree;
+                    }
                 }
 
                 const int accepted = vr.accepted_drafts;
@@ -9926,6 +10013,13 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                     impl_->ingest_draft_taps_16_graph(pos);
                 } else {
                     impl_->ingest_draft_taps(commit_n, pos);
+                }
+                if (collect_spec_stats) {
+                    const double ts3 = now_sec();
+                    spec_metrics.propose_s += (ts1 - ts0);
+                    spec_metrics.verify_s += (ts2 - ts1);
+                    spec_metrics.commit_s += (ts3 - ts2);
+                    ++spec_metrics.timed_rounds;
                 }
                 if (prof) {
                     cudaSetDevice(impl_->model.draft_device);
@@ -9961,6 +10055,9 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 }
                 stats.drafts_offered += offer_cap;
                 stats.drafts_accepted += retained_accepted;
+                if (collect_spec_stats) {
+                    spec_metrics.record_tree_round(metrics_tree, vr, offer_cap, /*from_cond_loop=*/false);
+                }
                 if (suffix_active && !step_tokens.empty()) {
                     bool aligned_with_root_suffix = false;
                     if (sp.has_draft() && sp.tentative_cursor >= 0 &&
@@ -10066,6 +10163,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                     cs.sw_win = impl_->draft_sw_win;
                     cs.min_remaining_round = 2;
                     cs.max_rounds = suffix_active ? ((suffix_miss_streak >= 2) ? 12 : 4) : 0;
+                    cs.metrics.enabled = collect_spec_stats ? 1u : 0u;
                     bool user_cancelled = false;
                     std::vector<int32_t> burst_toks;
                     if (suffix_active) burst_toks.reserve(192u);
@@ -10091,6 +10189,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                         stats.rounds += cs.rounds;
                         stats.drafts_accepted += cs.accepted_total;
                         stats.drafts_offered += cs.offered_total;
+                        fold_cond_loop_metrics(cs);
                         if (suffix_active && !burst_toks.empty()) {
                             impl_->suffix.commit(static_cast<int>(burst_toks.size()), burst_toks.data(), -1);
                             impl_->suffix.tick_dflash_round();
@@ -10101,6 +10200,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                     }
                 }
             }
+            const double ts0_lin = collect_spec_stats ? now_sec() : 0.0;
             if (!from_suffix) {
                 draft_ids = impl_->draft_propose(tok, pos);
                 if (static_cast<int>(draft_ids.size()) > df_verify_w) {
@@ -10109,6 +10209,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             }
             const int W = static_cast<int>(draft_ids.size());
             const double t1 = prof ? now_sec() : 0.0;
+            const double ts1_lin = collect_spec_stats ? now_sec() : 0.0;
 
             impl_->ensure_kv_mapped(pos + W);
             impl_->forward_target(draft_ids.data(), W, pos,
@@ -10146,6 +10247,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             }
 
             const double t2 = prof ? now_sec() : 0.0;
+            const double ts2_lin = collect_spec_stats ? now_sec() : 0.0;
             const int commit_n = accepted + 1;
             if (((W == Impl::kMaxDraft && ada_sm89::is_ada_sm89(impl_->ws[0].sm_major, impl_->ws[0].sm_minor)) ||
                  (use_tree_spec && W >= Impl::kMaxDraft && pos + Impl::kMaxDraft <= impl_->max_ctx)) &&
@@ -10155,6 +10257,15 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 impl_->ingest_draft_taps_16_graph(pos);
             } else {
                 impl_->ingest_draft_taps(commit_n, pos);
+            }
+            if (collect_spec_stats) {
+                const double ts3_lin = now_sec();
+                spec_metrics.propose_s += (ts1_lin - ts0_lin);
+                spec_metrics.verify_s += (ts2_lin - ts1_lin);
+                spec_metrics.commit_s += (ts3_lin - ts2_lin);
+                ++spec_metrics.timed_rounds;
+                spec_metrics.record_linear_round(W, std::min(W - 1, std::max(0, max_tokens - static_cast<int>(generated.size()))),
+                                                 accepted, from_suffix, /*from_cond_loop=*/false);
             }
             if (prof) {
                 cudaSetDevice(impl_->model.draft_device);
@@ -10357,6 +10468,10 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             std::fprintf(stderr, "[PROFILE] tree_rounds=%d/%d tree_fork_wins=%d tree_suffix_wins=%d\n",
                          tree_rounds, r, tree_fork_wins, tree_suffix_wins);
         }
+    }
+    if (collect_spec_stats && spec_metrics.verify_rounds > 0) {
+        std::fprintf(stderr, "[SPEC_STATS] %s\n",
+                     spec_metrics.format_json(stats.tok_s, stats.pp_s * 1000.0).c_str());
     }
 
     if (cache_prefix_override != nullptr) {

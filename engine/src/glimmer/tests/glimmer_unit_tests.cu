@@ -5462,12 +5462,17 @@ static void test_spec_tree_cuda(const cudaDeviceProp& prop) {
         cs.kv_mapped_limit = 256;
         cs.max_rounds = 4;
         cs.ema_acc_q8 = 4 * 256;
+        cs.metrics.enabled = 1u;
         std::vector<int32_t> emitted;
         std::string rerr;
         CHECK_TRUE(runner.run(cs, st, [&](int32_t t) { emitted.push_back(t); return true; }, {}, &rerr),
                    "TreeCondLoop run failed: " + rerr);
         CHECK_EQ(cs.rounds, 4, "TreeCondLoop completed 4 rounds");
         CHECK_EQ(cs.tree_fork_wins, 4, "TreeCondLoop recorded 4 non-linear fork wins");
+        CHECK_EQ(cs.metrics.tree_rounds, 4u, "TreeCondLoop metrics tree_rounds == 4");
+        CHECK_EQ(cs.metrics.fork_rescue_rounds, 4u, "TreeCondLoop metrics fork_rescue_rounds == 4");
+        CHECK_EQ(cs.metrics.fork_branch_accepted, 8u, "TreeCondLoop metrics fork_branch_accepted == 8");
+        CHECK_EQ(cs.metrics.streak_counts[2], 4u, "TreeCondLoop metrics streak_counts[2] == 4");
         CHECK_EQ(cs.accepted_total, 8, "TreeCondLoop accepted 2 drafts x 4 rounds");
         CHECK_EQ(static_cast<int>(emitted.size()), 12, "TreeCondLoop emitted 3 tokens x 4 rounds");
         CHECK_EQ(cs.pos, 22, "TreeCondLoop advanced pos by 12");

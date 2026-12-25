@@ -288,6 +288,7 @@ struct GlimmerRuntimeFlags {
     int prefill_chunk = 0;                    // GLIMMER_PREFILL_CHUNK (0=auto, else 64..8192)
     bool suffix = true;                       // GLIMMER_SUFFIX
     int draft_tree = 0;                       // GLIMMER_DRAFT_TREE (0=off, 1/true=16, or 2..16 nodes)
+    bool spec_stats = false;                  // GLIMMER_SPEC_STATS (0=off, 1=emit [SPEC_STATS] JSON on stderr)
     bool bf16_prefill = false;                // GLIMMER_BF16_PREFILL
     bool prefill_mxfp8 = false;               // GLIMMER_PREFILL_MXFP8
     int prefill_mxfp8_override = -1;          // GLIMMER_PREFILL_MXFP8 (-1=auto, 0=off, 1=on)
@@ -426,6 +427,7 @@ struct GlimmerRuntimeFlags {
                                                 kMinPrefillChunk, kMaxPrefillChunk, 0);
         f.suffix = parse_env_bool(lookup("GLIMMER_SUFFIX"), true);
         f.draft_tree = parse_draft_tree_nodes(lookup("GLIMMER_DRAFT_TREE"));
+        f.spec_stats = parse_env_bool(lookup("GLIMMER_SPEC_STATS"), false);
         f.bf16_prefill = (lookup("GLIMMER_BF16_PREFILL") != nullptr);
         f.prefill_mxfp8_override = parse_env_tristate(lookup("GLIMMER_PREFILL_MXFP8"));
         f.prefill_mxfp8 = (f.prefill_mxfp8_override == 1);

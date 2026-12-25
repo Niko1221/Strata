@@ -17,8 +17,10 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <random>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -56,6 +58,7 @@ struct SpecTree {
     std::array<std::array<int32_t, kSpecTreeTopK>, kMaxSpecTreeNodes> q_ids{};
     std::array<std::array<float, kSpecTreeTopK>, kMaxSpecTreeNodes> q_probs{};
     std::array<uint8_t, kMaxSpecTreeNodes> from_suffix{};
+    std::array<float, kMaxSpecTreeNodes> top1_prob{};
 
     void clear() noexcept {
         n_nodes = 0;
@@ -66,6 +69,7 @@ struct SpecTree {
         drawn_slot.fill(-1);
         q_cnt.fill(0u);
         from_suffix.fill(0u);
+        top1_prob.fill(0.0f);
         for (int i = 0; i < kMaxSpecTreeNodes; ++i) {
             q_ids[static_cast<size_t>(i)].fill(-1);
             q_probs[static_cast<size_t>(i)].fill(0.0f);
@@ -361,6 +365,7 @@ inline SpecTree build_dflash_spec_tree(
             f.probs[static_cast<size_t>(i)] = static_cast<float>(static_cast<double>(f.probs[static_cast<size_t>(i)]) * inv_sum);
             if (f.probs[static_cast<size_t>(i)] > max_p) max_p = f.probs[static_cast<size_t>(i)];
         }
+        tree.top1_prob[static_cast<size_t>(u)] = max_p;
         f.count = uniq;
 
         if (opt.stochastic && uniq >= 2) {
@@ -745,5 +750,278 @@ inline void compact_tree_kv_rows_inplace(
         kv_rows[dst] = kv_rows[src];
     }
 }
+
+// Lightweight, zero-allocation per-request speculative decoding metrics (emitted as single-line
+// JSON on stderr only when GLIMMER_SPEC_STATS=1; zero overhead when disabled).
+struct SpecMetrics {
+    uint64_t verify_rounds = 0;
+    uint64_t draft_tokens_proposed = 0;
+    uint64_t draft_tokens_accepted = 0;
+    std::array<uint64_t, 65> exact_streak_counts{}; // [0..63], [64] = 64+
+    uint32_t max_accept_streak = 0;
+
+    uint64_t linear_rounds = 0;
+    uint64_t tree_rounds = 0;
+    uint64_t cond_loop_rounds = 0;
+    uint64_t linear_accepted = 0;
+    uint64_t tree_accepted = 0;
+
+    uint64_t sum_tree_nodes = 0;
+    uint64_t sum_tree_depth = 0;
+    uint64_t sum_branch_children = 0;
+    uint64_t sum_internal_nodes = 0;
+    uint32_t max_branching_width = 0;
+
+    uint64_t primary_spine_accepted = 0;
+    uint64_t fork_branch_accepted = 0;
+    uint64_t fork_rescue_rounds = 0;
+    uint64_t fork_rescue_bonus_tokens = 0;
+
+    uint64_t accepted_dflash = 0;
+    uint64_t accepted_suffix_spine = 0;
+    uint64_t accepted_post_fork_suffix_graft = 0;
+
+    std::array<uint64_t, 17> reject_depth_hist{}; // [0..15], [16] = 16+
+    double sum_top1_prob_accepted = 0.0;
+    uint64_t cnt_top1_prob_accepted = 0;
+    double sum_top1_prob_rejected = 0.0;
+    uint64_t cnt_top1_prob_rejected = 0;
+
+    uint64_t timed_rounds = 0;
+    double propose_s = 0.0;
+    double verify_s = 0.0;
+    double commit_s = 0.0;
+
+    void record_streak(int accepted) noexcept {
+        const int a = std::max(0, accepted);
+        const int bin = std::min(a, 64);
+        ++exact_streak_counts[static_cast<size_t>(bin)];
+        if (static_cast<uint32_t>(a) > max_accept_streak) {
+            max_accept_streak = static_cast<uint32_t>(a);
+        }
+    }
+
+    void record_linear_round(int width, int offered, int accepted, bool from_suffix, bool from_cond_loop) noexcept {
+        const int acc = std::max(0, accepted);
+        const int off = std::max(0, offered);
+        ++verify_rounds;
+        ++linear_rounds;
+        if (from_cond_loop) ++cond_loop_rounds;
+        draft_tokens_proposed += static_cast<uint64_t>(off);
+        draft_tokens_accepted += static_cast<uint64_t>(acc);
+        linear_accepted += static_cast<uint64_t>(acc);
+        record_streak(acc);
+
+        const int nodes = std::max(1, width);
+        const int depth = std::max(0, nodes - 1);
+        sum_tree_nodes += static_cast<uint64_t>(nodes);
+        sum_tree_depth += static_cast<uint64_t>(depth);
+        if (depth > 0) {
+            sum_branch_children += static_cast<uint64_t>(depth);
+            sum_internal_nodes += static_cast<uint64_t>(depth);
+            if (max_branching_width < 1u) max_branching_width = 1u;
+        }
+        primary_spine_accepted += static_cast<uint64_t>(acc);
+        if (from_suffix) {
+            accepted_suffix_spine += static_cast<uint64_t>(acc);
+        } else {
+            accepted_dflash += static_cast<uint64_t>(acc);
+        }
+        if (acc < depth) {
+            ++reject_depth_hist[static_cast<size_t>(std::min(acc, 16))];
+        }
+    }
+
+    void record_tree_round(const SpecTree& tree, const SpecTreeVerifyResult& vr,
+                           int offered, bool from_cond_loop) noexcept {
+        const int n = std::clamp(tree.n_nodes, 1, kMaxSpecTreeNodes);
+        const int acc = std::max(0, vr.accepted_drafts);
+        const int off = std::max(0, offered);
+
+        std::array<uint8_t, kMaxSpecTreeNodes> child_cnt{};
+        std::array<int8_t, kMaxSpecTreeNodes> first_child{};
+        first_child.fill(-1);
+        int max_d = 0;
+        for (int i = 1; i < n; ++i) {
+            const int p = tree.parent[static_cast<size_t>(i)];
+            if (p >= 0 && p < i) {
+                ++child_cnt[static_cast<size_t>(p)];
+                if (first_child[static_cast<size_t>(p)] < 0) {
+                    first_child[static_cast<size_t>(p)] = static_cast<int8_t>(i);
+                }
+            }
+            if (tree.depth[static_cast<size_t>(i)] > max_d) {
+                max_d = tree.depth[static_cast<size_t>(i)];
+            }
+        }
+        uint32_t max_bw = 0;
+        uint32_t internal_n = 0;
+        uint32_t total_ch = 0;
+        for (int u = 0; u < n; ++u) {
+            const uint32_t c = child_cnt[static_cast<size_t>(u)];
+            if (c > 0) {
+                ++internal_n;
+                total_ch += c;
+                if (c > max_bw) max_bw = c;
+            }
+        }
+        const bool is_branched = (max_bw > 1u);
+
+        ++verify_rounds;
+        if (from_cond_loop) ++cond_loop_rounds;
+        if (is_branched) {
+            ++tree_rounds;
+            tree_accepted += static_cast<uint64_t>(acc);
+        } else {
+            ++linear_rounds;
+            linear_accepted += static_cast<uint64_t>(acc);
+        }
+        draft_tokens_proposed += static_cast<uint64_t>(off);
+        draft_tokens_accepted += static_cast<uint64_t>(acc);
+        record_streak(acc);
+
+        sum_tree_nodes += static_cast<uint64_t>(n);
+        sum_tree_depth += static_cast<uint64_t>(max_d);
+        sum_branch_children += static_cast<uint64_t>(total_ch);
+        sum_internal_nodes += static_cast<uint64_t>(internal_n);
+        if (max_bw > max_branching_width) max_branching_width = max_bw;
+
+        bool forked = false;
+        const int keep = static_cast<int>(vr.winning_slots.size());
+        for (int step = 1; step < keep; ++step) {
+            const int prev_u = vr.winning_slots[static_cast<size_t>(step - 1)];
+            const int cur_v = vr.winning_slots[static_cast<size_t>(step)];
+            if (prev_u >= 0 && prev_u < n) {
+                if (!forked && first_child[static_cast<size_t>(prev_u)] != cur_v) {
+                    forked = true;
+                    ++fork_rescue_rounds;
+                }
+                const float tp = tree.top1_prob[static_cast<size_t>(prev_u)];
+                if (tp > 0.0f) {
+                    sum_top1_prob_accepted += static_cast<double>(tp);
+                    ++cnt_top1_prob_accepted;
+                }
+            }
+            const bool is_suf = (cur_v >= 0 && cur_v < n && tree.from_suffix[static_cast<size_t>(cur_v)] != 0u);
+            if (!forked) {
+                ++primary_spine_accepted;
+                if (is_suf) ++accepted_suffix_spine;
+                else ++accepted_dflash;
+            } else {
+                ++fork_branch_accepted;
+                ++fork_rescue_bonus_tokens;
+                if (is_suf) ++accepted_post_fork_suffix_graft;
+                else ++accepted_dflash;
+            }
+        }
+        if (keep > 0) {
+            const int term_u = vr.winning_slots[static_cast<size_t>(keep - 1)];
+            if (term_u >= 0 && term_u < n && child_cnt[static_cast<size_t>(term_u)] > 0) {
+                ++reject_depth_hist[static_cast<size_t>(std::min(acc, 16))];
+                const float tp = tree.top1_prob[static_cast<size_t>(term_u)];
+                if (tp > 0.0f) {
+                    sum_top1_prob_rejected += static_cast<double>(tp);
+                    ++cnt_top1_prob_rejected;
+                }
+            }
+        }
+    }
+
+    int streak_percentile(double q) const noexcept {
+        if (verify_rounds == 0) return 0;
+        const uint64_t target = static_cast<uint64_t>(std::ceil(q * static_cast<double>(verify_rounds)));
+        uint64_t cum = 0;
+        for (int i = 0; i < 65; ++i) {
+            cum += exact_streak_counts[static_cast<size_t>(i)];
+            if (cum >= target) return i;
+        }
+        return 64;
+    }
+
+    std::string format_json(double tok_s, double ttft_ms) const {
+        const double vr = (verify_rounds > 0) ? static_cast<double>(verify_rounds) : 1.0;
+        const double mean_acc = (verify_rounds > 0) ? static_cast<double>(draft_tokens_accepted) / vr : 0.0;
+        const double acc_rate = (draft_tokens_proposed > 0)
+                                    ? static_cast<double>(draft_tokens_accepted) / static_cast<double>(draft_tokens_proposed)
+                                    : 0.0;
+        const double mean_lin = (linear_rounds > 0) ? static_cast<double>(linear_accepted) / static_cast<double>(linear_rounds) : 0.0;
+        const double mean_tree = (tree_rounds > 0) ? static_cast<double>(tree_accepted) / static_cast<double>(tree_rounds) : 0.0;
+        const double mean_nodes = (verify_rounds > 0) ? static_cast<double>(sum_tree_nodes) / vr : 0.0;
+        const double mean_depth = (verify_rounds > 0) ? static_cast<double>(sum_tree_depth) / vr : 0.0;
+        const double mean_bf = (sum_internal_nodes > 0)
+                                   ? static_cast<double>(sum_branch_children) / static_cast<double>(sum_internal_nodes)
+                                   : 0.0;
+        const double mean_p_acc = (cnt_top1_prob_accepted > 0)
+                                      ? sum_top1_prob_accepted / static_cast<double>(cnt_top1_prob_accepted)
+                                      : 0.0;
+        const double mean_p_rej = (cnt_top1_prob_rejected > 0)
+                                      ? sum_top1_prob_rejected / static_cast<double>(cnt_top1_prob_rejected)
+                                      : 0.0;
+        const double tr = (timed_rounds > 0) ? static_cast<double>(timed_rounds) : 1.0;
+        const double avg_prop_ms = (timed_rounds > 0) ? (propose_s * 1000.0 / tr) : 0.0;
+        const double avg_ver_ms = (timed_rounds > 0) ? (verify_s * 1000.0 / tr) : 0.0;
+        const double avg_com_ms = (timed_rounds > 0) ? (commit_s * 1000.0 / tr) : 0.0;
+
+        auto sum_range = [&](int lo, int hi) -> uint64_t {
+            uint64_t s = 0;
+            for (int i = lo; i <= hi && i < 65; ++i) s += exact_streak_counts[static_cast<size_t>(i)];
+            return s;
+        };
+
+        char buf[2048];
+        int n = std::snprintf(
+            buf, sizeof(buf),
+            "{\"verify_rounds\":%llu,\"draft_tokens_proposed\":%llu,\"draft_tokens_accepted\":%llu,"
+            "\"mean_accepted_per_round\":%.4f,\"acceptance_rate\":%.4f,"
+            "\"mean_accept_streak\":%.4f,\"p50_accept_streak\":%d,\"p90_accept_streak\":%d,\"max_accept_streak\":%u,"
+            "\"streak_hist\":{\"0\":%llu,\"1\":%llu,\"2\":%llu,\"3\":%llu,\"4-5\":%llu,\"6-8\":%llu,\"9-12\":%llu,\"13-15\":%llu,\"16+\":%llu},"
+            "\"linear_rounds\":%llu,\"tree_rounds\":%llu,\"cond_loop_rounds\":%llu,"
+            "\"mean_accepted_linear_round\":%.4f,\"mean_accepted_tree_round\":%.4f,"
+            "\"mean_tree_nodes\":%.3f,\"mean_tree_depth\":%.3f,\"mean_branching_factor\":%.4f,\"max_branching_width\":%u,"
+            "\"primary_spine_accepted\":%llu,\"fork_branch_accepted\":%llu,"
+            "\"fork_rescue_rounds\":%llu,\"fork_rescue_bonus_tokens\":%llu,"
+            "\"accepted_dflash\":%llu,\"accepted_suffix_spine\":%llu,\"accepted_post_fork_suffix_graft\":%llu,"
+            "\"mean_top1_prob_accepted\":%.4f,\"mean_top1_prob_rejected\":%.4f,"
+            "\"timed_rounds\":%llu,\"avg_propose_ms\":%.3f,\"avg_verify_ms\":%.3f,\"avg_commit_ms\":%.3f,"
+            "\"tok_s\":%.3f,\"ttft_ms\":%.3f,\"reject_depth_hist\":[",
+            static_cast<unsigned long long>(verify_rounds),
+            static_cast<unsigned long long>(draft_tokens_proposed),
+            static_cast<unsigned long long>(draft_tokens_accepted),
+            mean_acc, acc_rate,
+            mean_acc, streak_percentile(0.50), streak_percentile(0.90), max_accept_streak,
+            static_cast<unsigned long long>(exact_streak_counts[0]),
+            static_cast<unsigned long long>(exact_streak_counts[1]),
+            static_cast<unsigned long long>(exact_streak_counts[2]),
+            static_cast<unsigned long long>(exact_streak_counts[3]),
+            static_cast<unsigned long long>(sum_range(4, 5)),
+            static_cast<unsigned long long>(sum_range(6, 8)),
+            static_cast<unsigned long long>(sum_range(9, 12)),
+            static_cast<unsigned long long>(sum_range(13, 15)),
+            static_cast<unsigned long long>(sum_range(16, 64)),
+            static_cast<unsigned long long>(linear_rounds),
+            static_cast<unsigned long long>(tree_rounds),
+            static_cast<unsigned long long>(cond_loop_rounds),
+            mean_lin, mean_tree,
+            mean_nodes, mean_depth, mean_bf, max_branching_width,
+            static_cast<unsigned long long>(primary_spine_accepted),
+            static_cast<unsigned long long>(fork_branch_accepted),
+            static_cast<unsigned long long>(fork_rescue_rounds),
+            static_cast<unsigned long long>(fork_rescue_bonus_tokens),
+            static_cast<unsigned long long>(accepted_dflash),
+            static_cast<unsigned long long>(accepted_suffix_spine),
+            static_cast<unsigned long long>(accepted_post_fork_suffix_graft),
+            mean_p_acc, mean_p_rej,
+            static_cast<unsigned long long>(timed_rounds),
+            avg_prop_ms, avg_ver_ms, avg_com_ms,
+            tok_s, ttft_ms);
+        std::string out(buf, (n > 0) ? static_cast<size_t>(std::min<int>(n, static_cast<int>(sizeof(buf) - 1))) : 0u);
+        for (int i = 0; i < 17; ++i) {
+            if (i > 0) out.push_back(',');
+            out += std::to_string(reject_depth_hist[static_cast<size_t>(i)]);
+        }
+        out += "]}";
+        return out;
+    }
+};
 
 } // namespace strata::glimmer

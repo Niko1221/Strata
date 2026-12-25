@@ -68,6 +68,32 @@ inline bool draft_ring_cap_valid(int draft_kv_ring_cap, int draft_sw_win, int ma
     return draft_kv_ring_cap >= draft_sw_win + kMinDraftRingHeadroom;
 }
 
+// Compact device-side speculative metrics accumulated inside CondLoop/TreeCondLoop with
+// ZERO extra host-device syncs (read back once in CondLoopState at burst end; zero cost when enabled == 0).
+struct CondLoopMetrics {
+    uint32_t enabled = 0;
+    uint32_t linear_rounds = 0;
+    uint32_t tree_rounds = 0;
+    uint32_t linear_accepted = 0;
+    uint32_t tree_accepted = 0;
+    uint32_t streak_counts[17] = {};      // exact accepted draft count [0..15], [16] = 16+
+    uint32_t reject_depth_hist[17] = {};  // depth of first rejection [0..15], [16] = 16+
+    uint32_t max_streak = 0;
+    uint32_t sum_tree_nodes = 0;
+    uint32_t sum_tree_depth = 0;
+    uint32_t sum_branch_children = 0;
+    uint32_t sum_internal_nodes = 0;
+    uint32_t max_branch_width = 0;
+    uint32_t primary_spine_accepted = 0;
+    uint32_t fork_branch_accepted = 0;
+    uint32_t fork_rescue_rounds = 0;
+    uint32_t fork_rescue_bonus_tokens = 0;
+    float sum_top1_prob_acc = 0.0f;
+    float sum_top1_prob_rej = 0.0f;
+    uint32_t cnt_top1_prob_acc = 0;
+    uint32_t cnt_top1_prob_rej = 0;
+};
+
 // Persistent device-side state updated once per speculative round inside the CUDA 13 While loop.
 struct alignas(64) CondLoopState {
     int32_t pos = 0;                 // current target KV write position
@@ -91,6 +117,7 @@ struct alignas(64) CondLoopState {
     int32_t ema_acc_q8 = 4 * 256;    // Q8 fixed-point EMA of accepted drafts for adaptive tree chain floor
     int32_t prev_acc = 0;            // last round's accepted draft count
     int32_t tree_fork_wins = 0;      // diagnostic count of non-linear tree wins inside this run()
+    CondLoopMetrics metrics{};       // opt-in device-side speculative telemetry (GLIMMER_SPEC_STATS=1)
 };
 
 // Host-GPU shared control block allocated in pinned mapped memory.
@@ -147,7 +174,9 @@ struct CondLoopCaptureBindings {
 // Device buffer bindings for CondLoopRunner::build_tree_from_capture() (zero-sync greedy tree-16 While loop).
 struct CondLoopTreeCaptureBindings : CondLoopCaptureBindings {
     const int32_t* d_tree_parent = nullptr;    // [16] tree parent indices produced by k_dflash_selector_tree
+    const int32_t* d_tree_depth = nullptr;     // [16] optional node depths (for GLIMMER_SPEC_STATS=1)
     const int32_t* d_tree_n_nodes = nullptr;   // [1] active tree node count produced by k_dflash_selector_tree
+    const float* d_tree_top1_prob = nullptr;   // [16] optional per-node top-1 prob (for GLIMMER_SPEC_STATS=1)
     int32_t* d_tree_win_slots = nullptr;       // [16] winning slot path written for k_compact_tree_kv/taps
     int32_t* d_tree_keep = nullptr;            // [1] compaction count (0 when linear -> instant no-op)
     int32_t* d_tree_chain_floor = nullptr;     // [1] adaptive primary chain floor fed into k_dflash_selector_tree
@@ -283,6 +312,22 @@ __global__ void __launch_bounds__(32) k_cond_verify_and_publish(
         state->accepted_total += retained_acc;
         state->offered_total += offer_cap;
         if (hit_stop) state->stopped = 1;
+        if (state->metrics.enabled != 0u) {
+            const uint32_t a = static_cast<uint32_t>((acc < 0) ? 0 : ((acc > kDraftOffer) ? kDraftOffer : acc));
+            state->metrics.linear_rounds += 1u;
+            state->metrics.linear_accepted += a;
+            state->metrics.streak_counts[a] += 1u;
+            if (a > state->metrics.max_streak) state->metrics.max_streak = a;
+            state->metrics.sum_tree_nodes += static_cast<uint32_t>(kBlockSize);
+            state->metrics.sum_tree_depth += static_cast<uint32_t>(kDraftOffer);
+            state->metrics.sum_branch_children += static_cast<uint32_t>(kDraftOffer);
+            state->metrics.sum_internal_nodes += static_cast<uint32_t>(kDraftOffer);
+            if (state->metrics.max_branch_width < 1u) state->metrics.max_branch_width = 1u;
+            state->metrics.primary_spine_accepted += a;
+            if (a < static_cast<uint32_t>(kDraftOffer)) {
+                state->metrics.reject_depth_hist[a] += 1u;
+            }
+        }
 
         // Flush emitted token writes to system memory before publishing updated count to host.
         __threadfence_system();
@@ -347,7 +392,9 @@ __global__ void __launch_bounds__(32) k_cond_tree_verify_and_publish(
     CondLoopState* __restrict__ state,
     const int32_t* __restrict__ d_df_ids,
     const int32_t* __restrict__ d_tree_parent,
+    const int32_t* __restrict__ d_tree_depth,
     const int32_t* __restrict__ d_tree_n_nodes,
+    const float* __restrict__ d_tree_top1_prob,
     const int32_t* __restrict__ d_argmax_ids,
     int32_t* __restrict__ d_tree_win_slots,
     int32_t* __restrict__ d_tree_keep,
@@ -365,6 +412,8 @@ __global__ void __launch_bounds__(32) k_cond_tree_verify_and_publish(
 
     __shared__ int32_t s_win_slots[kBlockSize];
     __shared__ int32_t s_win_toks[kBlockSize];
+    __shared__ uint8_t s_child_cnt[kBlockSize];
+    __shared__ int8_t  s_first_child[kBlockSize];
     int32_t commit_n = 0;
     int32_t cur = 0;
 
@@ -449,6 +498,88 @@ __global__ void __launch_bounds__(32) k_cond_tree_verify_and_publish(
         state->ema_acc_q8 = (3 * state->ema_acc_q8 + clamped_acc * 256 + 2) >> 2;
         state->prev_acc = clamped_acc;
         if (hit_stop) state->stopped = 1;
+
+        if (state->metrics.enabled != 0u) {
+            for (int i = 0; i < kBlockSize; ++i) {
+                s_child_cnt[i] = 0u;
+                s_first_child[i] = -1;
+            }
+            uint32_t max_d = 0u;
+            for (int i = 1; i < n_nodes; ++i) {
+                const int32_t p = d_tree_parent[i];
+                if (p >= 0 && p < i) {
+                    s_child_cnt[p] += 1u;
+                    if (s_first_child[p] < 0) s_first_child[p] = static_cast<int8_t>(i);
+                }
+                if (d_tree_depth != nullptr) {
+                    const uint32_t di = static_cast<uint32_t>(d_tree_depth[i] > 0 ? d_tree_depth[i] : 0);
+                    if (di > max_d) max_d = di;
+                }
+            }
+            if (d_tree_depth == nullptr) max_d = static_cast<uint32_t>(n_nodes > 0 ? n_nodes - 1 : 0);
+            uint32_t max_bw = 0u, internal_n = 0u, total_ch = 0u;
+            for (int u = 0; u < n_nodes; ++u) {
+                const uint32_t c = s_child_cnt[u];
+                if (c > 0u) {
+                    ++internal_n;
+                    total_ch += c;
+                    if (c > max_bw) max_bw = c;
+                }
+            }
+            const uint32_t a = static_cast<uint32_t>(clamped_acc);
+            if (max_bw > 1u) {
+                state->metrics.tree_rounds += 1u;
+                state->metrics.tree_accepted += a;
+            } else {
+                state->metrics.linear_rounds += 1u;
+                state->metrics.linear_accepted += a;
+            }
+            state->metrics.streak_counts[a] += 1u;
+            if (a > state->metrics.max_streak) state->metrics.max_streak = a;
+            state->metrics.sum_tree_nodes += static_cast<uint32_t>(n_nodes);
+            state->metrics.sum_tree_depth += max_d;
+            state->metrics.sum_branch_children += total_ch;
+            state->metrics.sum_internal_nodes += internal_n;
+            if (max_bw > state->metrics.max_branch_width) state->metrics.max_branch_width = max_bw;
+
+            bool forked = false;
+            for (int32_t step = 1; step < commit_n; ++step) {
+                const int32_t prev_u = s_win_slots[step - 1];
+                const int32_t cur_v = s_win_slots[step];
+                if (prev_u >= 0 && prev_u < n_nodes) {
+                    if (!forked && static_cast<int32_t>(s_first_child[prev_u]) != cur_v) {
+                        forked = true;
+                        state->metrics.fork_rescue_rounds += 1u;
+                    }
+                    if (d_tree_top1_prob != nullptr) {
+                        const float tp = d_tree_top1_prob[prev_u];
+                        if (tp > 0.0f) {
+                            state->metrics.sum_top1_prob_acc += tp;
+                            state->metrics.cnt_top1_prob_acc += 1u;
+                        }
+                    }
+                }
+                if (!forked) {
+                    state->metrics.primary_spine_accepted += 1u;
+                } else {
+                    state->metrics.fork_branch_accepted += 1u;
+                    state->metrics.fork_rescue_bonus_tokens += 1u;
+                }
+            }
+            if (commit_n > 0) {
+                const int32_t term_u = s_win_slots[commit_n - 1];
+                if (term_u >= 0 && term_u < n_nodes && s_child_cnt[term_u] > 0u) {
+                    state->metrics.reject_depth_hist[a] += 1u;
+                    if (d_tree_top1_prob != nullptr) {
+                        const float tp = d_tree_top1_prob[term_u];
+                        if (tp > 0.0f) {
+                            state->metrics.sum_top1_prob_rej += tp;
+                            state->metrics.cnt_top1_prob_rej += 1u;
+                        }
+                    }
+                }
+            }
+        }
 
         __threadfence_system();
         dev_store_release_sys(&out_ctrl->count, static_cast<uint32_t>(next_prod));
@@ -978,8 +1109,8 @@ public:
                 d_state_, b.d_df_ids, b.d_tok_ids, b.d_pos);
             emit_verify();
             detail::k_cond_tree_verify_and_publish<<<1, 32, 0, cap_stream>>>(
-                d_state_, b.d_df_ids, b.d_tree_parent, b.d_tree_n_nodes, b.d_argmax_ids,
-                b.d_tree_win_slots, b.d_tree_keep, b.d_pos, p_tap_pos, d_ctrl_, repeat_handle);
+                d_state_, b.d_df_ids, b.d_tree_parent, b.d_tree_depth, b.d_tree_n_nodes, b.d_tree_top1_prob,
+                b.d_argmax_ids, b.d_tree_win_slots, b.d_tree_keep, b.d_pos, p_tap_pos, d_ctrl_, repeat_handle);
             if (emit_compact_and_tap_ingest) {
                 emit_compact_and_tap_ingest();
             }
@@ -1064,6 +1195,9 @@ public:
         state_io.offered_total = 0;
         state_io.stopped = 0;
         state_io.tree_fork_wins = 0;
+        const uint32_t m_en = state_io.metrics.enabled;
+        state_io.metrics = CondLoopMetrics{};
+        state_io.metrics.enabled = m_en;
         state_io.max_output_tokens = out_tok_cap_;
         state_io.out_tokens = d_tokens_;
 

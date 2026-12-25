@@ -9297,7 +9297,8 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree(
     int min_chain_len = 0,
     const int32_t* __restrict__ d_chain_floor = nullptr,
     const int32_t* __restrict__ d_branch_grafts = nullptr,
-    int n_branch_grafts = 0) {
+    int n_branch_grafts = 0,
+    float* __restrict__ out_top1_prob = nullptr) {
     constexpr int kMaxN = 16;
     constexpr int kTopK = 16;
     const int tid = static_cast<int>(threadIdx.x);
@@ -9738,6 +9739,14 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree(
         out_mask[tid]   = (tid < n_out) ? s_mask[tid] : 1u;
         out_drawn[tid]  = (tid < n_out) ? s_drawn_slot[tid] : -1;
         if (out_from_suffix) out_from_suffix[tid] = (tid < n_out) ? s_from_suf[tid] : 0u;
+        if (out_top1_prob) {
+            float tp = 0.0f;
+            if (tid < n_out) {
+                const int cnt = s_cand_cnt[tid];
+                for (int k = 0; k < cnt; ++k) tp = fmaxf(tp, s_cand_prob[tid][k]);
+            }
+            out_top1_prob[tid] = tp;
+        }
     }
     if (out_q_ids && out_q_probs && warp < kMaxN && lane < kTopK) {
         const bool valid_q = (warp < n_out && s_drawn_slot[warp] >= 0 && lane < s_cand_cnt[warp] && s_cand_q[warp][lane] > 0.0f);

@@ -759,6 +759,64 @@ void test_adaptive_chain_floor_and_sampled_suffix_chi_squared() {
     }
 }
 
+void test_spec_metrics_and_json() {
+    // Verify GLIMMER_SPEC_STATS env flag parsing.
+    {
+        auto lookup_on = [](const char* k) -> const char* {
+            return (std::string(k) == "GLIMMER_SPEC_STATS") ? "1" : nullptr;
+        };
+        auto lookup_off = [](const char*) -> const char* { return nullptr; };
+        CHECK_TRUE(GlimmerRuntimeFlags::from_env(lookup_on).spec_stats, "GLIMMER_SPEC_STATS=1 parsed");
+        CHECK_TRUE(!GlimmerRuntimeFlags::from_env(lookup_off).spec_stats, "GLIMMER_SPEC_STATS defaults OFF");
+    }
+
+    // Build a branched 5-node tree:
+    //   0 -> 1 (primary, dflash) -> 3 (dflash)
+    //   0 -> 2 (fork rescue, dflash) -> 4 (post-fork suffix graft!)
+    SpecTree tree;
+    tree.add_root(10);
+    const int n1 = tree.add_child(0, 11, false);
+    const int n2 = tree.add_child(0, 22, false);
+    const int n3 = tree.add_child(n1, 12, false);
+    const int n4 = tree.add_child(n2, 33, true);
+    (void)n3; (void)n4;
+    tree.top1_prob[0] = 0.60f;
+    tree.top1_prob[n2] = 0.85f;
+    tree.top1_prob[n4] = 0.40f;
+
+    // Target chooses 22 at root (fork rescue!) -> 33 at n2 (post-fork suffix graft!) -> 99 at n4 (leaf bonus).
+    const std::array<int32_t, 5> chosen = {22, 0, 33, 0, 99};
+    const SpecTreeVerifyResult vr = walk_spec_tree(tree, chosen.data());
+    CHECK_EQ(vr.accepted_drafts, 2, "fork + post-fork suffix graft accepts 2 drafts");
+    CHECK_TRUE(!vr.is_linear && vr.suffix_hit, "non-linear fork rescue with suffix hit");
+
+    SpecMetrics m;
+    m.record_tree_round(tree, vr, 4, false);
+    m.record_linear_round(16, 15, 14, true, false); // high-copy suffix linear round
+    m.record_linear_round(16, 15, 0, false, true);  // 0-accept cond_loop linear round
+    CHECK_EQ(m.verify_rounds, 3u, "3 total verify rounds");
+    CHECK_EQ(m.tree_rounds, 1u, "1 branched tree round");
+    CHECK_EQ(m.linear_rounds, 2u, "2 linear rounds");
+    CHECK_EQ(m.cond_loop_rounds, 1u, "1 cond_loop round");
+    CHECK_EQ(m.fork_rescue_rounds, 1u, "1 fork rescue round");
+    CHECK_EQ(m.fork_branch_accepted, 2u, "2 tokens accepted on rescued fork");
+    CHECK_EQ(m.accepted_dflash, 1u, "1 dflash token (slot 2)");
+    CHECK_EQ(m.accepted_post_fork_suffix_graft, 1u, "1 post-fork suffix graft token (slot 4)");
+    CHECK_EQ(m.accepted_suffix_spine, 14u, "14 linear suffix spine tokens");
+    CHECK_EQ(m.max_accept_streak, 14u, "max streak 14");
+    CHECK_EQ(m.streak_percentile(0.50), 2, "p50 streak == 2 among {0, 2, 14}");
+    CHECK_EQ(m.streak_percentile(0.90), 14, "p90 streak == 14 among {0, 2, 14}");
+    CHECK_EQ(m.max_branching_width, 2u, "max branching width 2");
+    CHECK_EQ(m.cnt_top1_prob_accepted, 2u, "2 accepted nodes recorded top1_prob");
+
+    const std::string js = m.format_json(250.5, 42.1);
+    CHECK_TRUE(js.find("\"fork_rescue_rounds\":1") != std::string::npos, "JSON has fork_rescue_rounds");
+    CHECK_TRUE(js.find("\"accepted_post_fork_suffix_graft\":1") != std::string::npos, "JSON has post-fork suffix graft");
+    CHECK_TRUE(js.find("\"p50_accept_streak\":2") != std::string::npos, "JSON has p50_accept_streak");
+    CHECK_TRUE(js.find("\"reject_depth_hist\":[") != std::string::npos, "JSON has reject_depth_hist");
+    std::printf("[PASS] test_spec_metrics_and_json\n");
+}
+
 } // namespace
 
 int main() {
@@ -770,7 +828,8 @@ int main() {
         test_lossless_stochastic_chi_squared();
         test_kv_compaction_and_multiturn_coherence();
         test_adaptive_chain_floor_and_sampled_suffix_chi_squared();
-        std::printf("[glimmer_spec_tree_cpu_test] ALL 7 TESTS PASSED\n");
+        test_spec_metrics_and_json();
+        std::printf("[glimmer_spec_tree_cpu_test] ALL 8 TESTS PASSED\n");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[glimmer_spec_tree_cpu_test] %s\n", e.what());
