@@ -1622,6 +1622,7 @@ struct Engine {
         if (!cpool || (cpu_max_pinned <= 0 && cpu_max_pageable <= 0)) return false;
         const char* cpu_env = std::getenv("NCX_CPU_EXPERTS");
         if (cpu_threads > 0 || (cpu_env && std::atoi(cpu_env) > 0)) return true;
+        if (cpu_max_pageable > 0 && tier.pageable_bytes > 0) return true;
         const double link_cut = acfg.cpu_off_link_gbs > 0.f ? (double)acfg.cpu_off_link_gbs : 18.0;
         return link_gbs > 0.0 && link_gbs < link_cut;
     }
@@ -2827,6 +2828,28 @@ void Engine::setup_experts() {
     CK(cudaEventCreateWithFlags(&ev_copy, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&ev_ids, cudaEventDisableTiming));
     for (int i = 0; i < 2; ++i) { CK(cudaEventCreateWithFlags(&ev_cp[i], cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&ev_comp[i], cudaEventDisableTiming)); }
+    int fast_link_pageable_thr = 0;
+    auto init_cpool = [&](int nthr) {
+        const size_t cpu_t = (size_t)std::max(1, std::min(Tmax, 8));  // CPU experts only run on decode_like (T <= 8): saves ~60 MiB VRAM vs sizing to Tmax=2048
+        cpool.reset(new ncx::NcxCpuExpertPool(nthr, pack.e8p));
+        h_lat.assign(cpu_t * LAT, 0);
+        h_zf.assign(cpu_t * LAT, 0.f);
+        h_ycpu.assign(cpu_t * TOPK * LAT, 0.f);
+        // P13 (#11142): pin h_lat and h_ycpu on BOTH CUDA and HIP so async D2H/H2D never stalls the host thread.
+        (void)cudaHostRegister(h_lat.data(), h_lat.size() * 2, cudaHostRegisterPortable);
+        (void)cudaHostRegister(h_ycpu.data(), h_ycpu.size() * 4, cudaHostRegisterPortable);
+        d_ycpu = dalloc<float>(cpu_t * TOPK * LAT);
+        d_cpidx = dalloc<int>(cpu_t * TOPK);
+        if (cpu_mapped) {
+            const size_t nm = (size_t)8 * TOPK;
+            if (cudaHostAlloc((void**)&h_ycpu_m, nm * LAT * 4, cudaHostAllocMapped) != cudaSuccess || cudaHostGetDevicePointer((void**)&d_ycpu_m, h_ycpu_m, 0) != cudaSuccess ||
+                cudaHostAlloc((void**)&h_cpidx_m, nm * 4, cudaHostAllocMapped) != cudaSuccess || cudaHostGetDevicePointer((void**)&d_cpidx_m, h_cpidx_m, 0) != cudaSuccess) {
+                (void)cudaGetLastError();
+                cpu_mapped = false;
+            }
+        }
+        std::fprintf(stderr, "[ncx] CPU experts: %d threads (%s), misses of decode steps are computed in place from RAM; promotion after %d misses\n", nthr, cpool->isa(), cpu_admit);
+    };
     {
         int thr = cpu_threads;
         if (thr < 0) {
@@ -2862,6 +2885,7 @@ void Engine::setup_experts() {
                     const bool fast_link = gbs >= cut;
                     // #10876: calibrate CPU expert compute vs PCIe slab copy on fast AMD links unless the arch explicitly disables CPU experts on fast links (RDNA4: +22-26% plain decode & bit-exact parity).
                     if (fast_link && (acfg.cpu_off_on_fast_link || (std::getenv("NCX_CPU_CALIB") && std::atoi(std::getenv("NCX_CPU_CALIB")) == 0))) {
+                        if (acfg.cpu_off_on_fast_link && !(std::getenv("NCX_CPU_CALIB") && std::atoi(std::getenv("NCX_CPU_CALIB")) == 0)) fast_link_pageable_thr = thr;
                         thr = 0;
                         cpu_max_pinned = 0;
                         cpu_max_pageable = 0;
@@ -2906,6 +2930,7 @@ void Engine::setup_experts() {
                     const bool fast_link = link_gbs >= acfg.cpu_off_link_gbs;
                     // sp-itl: a fast link times CPU experts against copies, unless the arch explicitly disables CPU experts on fast links (RDNA4: +22-26% plain decode & bit-exact parity).
                     if (fast_link && (acfg.cpu_off_on_fast_link || (std::getenv("NCX_CPU_CALIB") && std::atoi(std::getenv("NCX_CPU_CALIB")) == 0))) {
+                        if (acfg.cpu_off_on_fast_link && !(std::getenv("NCX_CPU_CALIB") && std::atoi(std::getenv("NCX_CPU_CALIB")) == 0)) fast_link_pageable_thr = thr;
                         thr = 0;
                         cpu_max_pinned = 0;
                         cpu_max_pageable = 0;
@@ -2925,27 +2950,7 @@ void Engine::setup_experts() {
         }
         if (cpu_env) thr = std::atoi(cpu_env);
         if (const char* v = std::getenv("NCX_CPU_ADMIT")) cpu_admit = std::max(1, std::atoi(v));
-        if (thr > 0) {
-            const size_t cpu_t = (size_t)std::max(1, std::min(Tmax, 8));  // CPU experts only run on decode_like (T <= 8): saves ~60 MiB VRAM vs sizing to Tmax=2048
-            cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p));
-            h_lat.assign(cpu_t * LAT, 0);
-            h_zf.assign(cpu_t * LAT, 0.f);
-            h_ycpu.assign(cpu_t * TOPK * LAT, 0.f);
-            // P13 (#11142): pin h_lat and h_ycpu on BOTH CUDA and HIP so async D2H/H2D never stalls the host thread.
-            (void)cudaHostRegister(h_lat.data(), h_lat.size() * 2, cudaHostRegisterPortable);
-            (void)cudaHostRegister(h_ycpu.data(), h_ycpu.size() * 4, cudaHostRegisterPortable);
-            d_ycpu = dalloc<float>(cpu_t * TOPK * LAT);
-            d_cpidx = dalloc<int>(cpu_t * TOPK);
-            if (cpu_mapped) {
-                const size_t nm = (size_t)8 * TOPK;
-                if (cudaHostAlloc((void**)&h_ycpu_m, nm * LAT * 4, cudaHostAllocMapped) != cudaSuccess || cudaHostGetDevicePointer((void**)&d_ycpu_m, h_ycpu_m, 0) != cudaSuccess ||
-                    cudaHostAlloc((void**)&h_cpidx_m, nm * 4, cudaHostAllocMapped) != cudaSuccess || cudaHostGetDevicePointer((void**)&d_cpidx_m, h_cpidx_m, 0) != cudaSuccess) {
-                    (void)cudaGetLastError();
-                    cpu_mapped = false;
-                }
-            }
-            std::fprintf(stderr, "[ncx] CPU experts: %d threads (%s), misses of decode steps are computed in place from RAM; promotion after %d misses\n", thr, cpool->isa(), cpu_admit);
-        }
+        if (thr > 0) init_cpool(thr);
 #if !defined(STRATA_USE_HIP)
         {
             // P10/P20: disable IQ verify dedup by default on BW_BIG/ADA/AMPERE/GB10, fast-link BW_SMALL (>=18 GB/s), and IQ2_XXS;
@@ -3153,6 +3158,10 @@ void Engine::setup_experts() {
     // Split concurrent CPU miss compute + async background VRAM promotion calibration:
     // keep cpool alive on fast links so pageable/PACK misses (and optionally 1-2 cold pinned misses) compute in place
     // overlapped with GPU resident experts + mixer instead of stalling on staging copies or PCIe.
+    if (!cpool && fast_link_pageable_thr > 0 && tier.pageable_bytes > 0) {
+        init_cpool(fast_link_pageable_thr);
+        cpu_calib = true;
+    }
     if (cpool) {
         const bool slow_link = (link_gbs > 0.0 && link_gbs < acfg.cpu_off_link_gbs) || !cpu_calib;
         if (cpu_calib) {
