@@ -40,7 +40,13 @@ struct Hy4FlashAttnArgs {
     uint sc_stride;    // floats between (token, head) rows of the score scratch
     uint window;       // sliding window; 0 = the whole causal prefix
     float kq_scale;
+    uint kv_ring;      // 0 = linear cache, >0 = sliding ring capacity (row = pos % kv_ring)
+    int kv_base;       // subtracted from logical position when kv_ring == 0 (prefill SWA stage)
 };
+
+static inline ulong hy4_flash_kv_phys(int s, constant Hy4FlashAttnArgs& a) {
+    return a.kv_ring != 0u ? ulong(uint(s) % a.kv_ring) : ulong(s - a.kv_base);
+}
 
 // function constant 43 (hy4_flash_norm.metal explains the range): true = the attended cells come from the indexer's
 // selection buffer, false = the contiguous range the position and the window give.
@@ -144,7 +150,7 @@ kernel void hy4_flash_mla_qk_t(HY4_FLASH_ATTN_ARGS) {
     const int i = i0 + int(tid);
     if (i >= r.n) return;
     const int s = hy4_flash_attn_sel ? sel[(ulong)t * a.sel_stride + i] : r.lo + i;
-    device const half* kr = kv + (ulong)s * a.kv_stride;
+    device const half* kr = kv + hy4_flash_kv_phys(s, a) * a.kv_stride;
     float acc[HB];
     for (int j = 0; j < HB; ++j) acc[j] = 0.0f;
     // U half4 loads are issued before the arithmetic that consumes them, so a thread waits for one memory latency
@@ -236,8 +242,10 @@ kernel void hy4_flash_mla_pv_t(HY4_FLASH_ATTN_ARGS) {
             const int j = x / cn, i = x - j * cn;
             ws[i * HB + j] = h0 + uint(j) < a.n_head ? scr[(ulong)j * a.sc_stride + c0 + i] : 0.0f;
         }
-        for (int x = tid; x < cn; x += PV_TG)
-            ss[x] = hy4_flash_attn_sel ? sel[(ulong)t * a.sel_stride + c0 + x] : r.lo + c0 + x;
+        for (int x = tid; x < cn; x += PV_TG) {
+            const int s = hy4_flash_attn_sel ? sel[(ulong)t * a.sel_stride + c0 + x] : r.lo + c0 + x;
+            ss[x] = int(hy4_flash_kv_phys(s, a));
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (d0 < a.d_v) {
             // U keys' cache rows are loaded before the arithmetic that consumes them (one memory latency per U keys
@@ -424,6 +432,8 @@ struct Hy4FlashKvFinishArgs {
     // 3 * mrope_section[1] and 3 * mrope_section[2].  Zero on the text path.
     uint pos_stride;
     uint mlen1, mlen2;
+    uint kv_ring;      // 0 = linear (cache already offset at p0), >0 = ring at (p0 + t) % kv_ring
+    uint p0;           // sequence position of t=0 when kv_ring > 0
 };
 static inline half hy4_flash_store_guard(float v, device atomic_uint* bad) {
     const bool ok = isfinite(v) && fabs(v) <= 65504.0f;
@@ -439,7 +449,8 @@ kernel void hy4_flash_kv_finish_t(device float* kvp [[buffer(0)]], device const 
                           ushort lane [[thread_index_in_simdgroup]]) {
     const uint t = tgp.x;
     device float* xr = kvp + (ulong)t * a.row;
-    device half* cr = cache + (ulong)t * a.row;
+    const ulong slot = a.kv_ring != 0u ? ulong((a.p0 + t) % a.kv_ring) : ulong(t);
+    device half* cr = cache + slot * a.row;
     // the tail (hy4_flash_rope_norm, one pair a thread; the loop STRIDES, so a tail wider than 2 * HY4_FLASH_TG is covered
     // instead of silently truncated.  Each pair rebuilds its own angle from pos[t], so what a pair computes does
     // not depend on the stride or on how many pairs a thread takes.)
@@ -475,3 +486,27 @@ kernel void hy4_flash_kv_finish_t(device float* kvp [[buffer(0)]], device const 
 
 template [[host_name("hy4_flash_kv_finish")]] kernel decltype(hy4_flash_kv_finish_t<false>) hy4_flash_kv_finish_t<false>;
 template [[host_name("hy4_flash_kv_finish_mrope")]] kernel decltype(hy4_flash_kv_finish_t<true>) hy4_flash_kv_finish_t<true>;
+
+// ---- SWA ring staging helpers for prefill chunks (T > kMaxWindow) --------------------------------------------------
+struct Hy4FlashSwaCopyArgs {
+    uint row;        // halves per cache row (576)
+    uint kv_ring;    // ring capacity (e.g. 528)
+    uint p0;         // logical position of row 0 in this copy
+    uint n_rows;     // number of rows to copy
+};
+
+// Copy n_rows from ring[(p0 + r) % kv_ring] into contiguous stage[r]
+kernel void hy4_flash_swa_ring_load(device const half* ring [[buffer(0)]], device half* stage [[buffer(1)]],
+                                    constant Hy4FlashSwaCopyArgs& a [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= a.row || gid.y >= a.n_rows) return;
+    const ulong src = ulong((a.p0 + gid.y) % a.kv_ring);
+    stage[(ulong)gid.y * a.row + gid.x] = ring[src * a.row + gid.x];
+}
+
+// Copy n_rows from contiguous stage[r] into ring[(p0 + r) % kv_ring]
+kernel void hy4_flash_swa_ring_store(device const half* stage [[buffer(0)]], device half* ring [[buffer(1)]],
+                                     constant Hy4FlashSwaCopyArgs& a [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= a.row || gid.y >= a.n_rows) return;
+    const ulong dst = ulong((a.p0 + gid.y) % a.kv_ring);
+    ring[dst * a.row + gid.x] = stage[(ulong)gid.y * a.row + gid.x];
+}

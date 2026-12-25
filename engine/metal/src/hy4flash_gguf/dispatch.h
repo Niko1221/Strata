@@ -694,9 +694,14 @@ struct MoeMmTile { int tm = 64, tn = 32, sgm = 4, sgn = 1; bool half = true; boo
 class MoeMmF32 {
 public:
     using Tile = MoeMmTile;
+    static bool supports(int gu_type, int d_type) {
+        const bool gu_ok = gu_type == 16 /* IQ2_XXS */ || gu_type == 12 /* Q4_K */ || gu_type == 11 /* Q3_K */;
+        const bool dn_ok = d_type == 12 /* Q4_K */ || d_type == 18 /* IQ3_XXS */ || d_type == 14 /* Q6_K */;
+        return gu_ok && dn_ok;
+    }
     MoeMmF32() = default;
     MoeMmF32(mtl::Context& cx, int lib, uint32_t n_latent, uint32_t n_ff, Tile gu = {}, Tile dn = {},
-             const mtl::Constants& probe = {})
+             const mtl::Constants& probe = {}, int gu_type = 16, int d_type = 12)
         : n_latent_(n_latent), n_ff_(n_ff), gu_(gu), dn_(dn) {
         if (gu.tm != dn.tm) throw std::runtime_error("MoeMmF32: gate/up and down share one tile list, so one TM");
         // The K loop steps by TK and mm_stage_x reads whole float4s / whole quant blocks, so a width that is not a
@@ -704,16 +709,18 @@ public:
         // silently wrong.
         if (n_latent % (uint32_t) gu.tk != 0 || n_ff % (uint32_t) dn.tk != 0)
             throw std::runtime_error("MoeMmF32: TK must divide n_latent and n_ff");
-        auto nm = [](const char* k, const Tile& t) {
+        auto nm = [](const char* k, int fmt, int legacy_fmt, const Tile& t) {
             const std::string ty = t.half ? "_half" : "_float";
+            const std::string fs = fmt == legacy_fmt ? std::string() : ("_f" + std::to_string(fmt));
             if (t.mpp)
-                return std::string("hy4_flash_mm2_") + k + "_" + std::to_string(t.tm) + "_" + std::to_string(t.tn) + "_" +
-                       std::to_string(t.sgm * t.sgn) + ty + (t.tk == 32 ? "" : "_k" + std::to_string(t.tk));
-            return std::string("hy4_flash_mm_") + k + "_" + std::to_string(t.tm) + "_" + std::to_string(t.tn) + "_" +
-                   std::to_string(t.sgm) + "_" + std::to_string(t.sgn) + ty;
+                return std::string("hy4_flash_mm2_") + k + fs + "_" + std::to_string(t.tm) + "_" +
+                       std::to_string(t.tn) + "_" + std::to_string(t.sgm * t.sgn) + ty +
+                       (t.tk == 32 ? "" : "_k" + std::to_string(t.tk));
+            return std::string("hy4_flash_mm_") + k + fs + "_" + std::to_string(t.tm) + "_" + std::to_string(t.tn) +
+                   "_" + std::to_string(t.sgm) + "_" + std::to_string(t.sgn) + ty;
         };
-        p_gu_ = cx.pipeline(lib, nm("gu", gu), probe);
-        p_dn_ = cx.pipeline(lib, nm("down", dn), probe);
+        p_gu_ = cx.pipeline(lib, nm("gu", gu_type, 16, gu), probe);
+        p_dn_ = cx.pipeline(lib, nm("down", d_type, 12, dn), probe);
     }
     int tm() const { return gu_.tm; }
     const std::string& gu_name() const { return p_gu_.name; }

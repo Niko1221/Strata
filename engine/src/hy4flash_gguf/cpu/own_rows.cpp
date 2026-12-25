@@ -30,9 +30,22 @@
 namespace strata::hy4_flash::cpu::own_rows {
 using own::ActBlock;
 
-bool type_supported(int type) { return type == kTypeQ8_0 || type == kTypeQ4_K || type == kTypeQ6_K; }
-int block_elems(int type) { return type == kTypeQ8_0 ? 32 : (type == kTypeQ4_K || type == kTypeQ6_K) ? 256 : 0; }
-std::size_t block_bytes(int type) { return type == kTypeQ8_0 ? 34 : type == kTypeQ4_K ? 144 : type == kTypeQ6_K ? 210 : 0; }
+bool type_supported(int type) {
+    return type == kTypeQ8_0 || type == kTypeQ3_K || type == kTypeQ4_K || type == kTypeQ6_K ||
+           type == kTypeIQ2_XXS || type == kTypeIQ3_XXS;
+}
+int block_elems(int type) { return type == kTypeQ8_0 ? 32 : type_supported(type) ? 256 : 0; }
+std::size_t block_bytes(int type) {
+    switch (type) {
+        case kTypeQ8_0: return 34;
+        case kTypeQ3_K: return 110;
+        case kTypeQ4_K: return 144;
+        case kTypeQ6_K: return 210;
+        case kTypeIQ2_XXS: return 66;
+        case kTypeIQ3_XXS: return 98;
+        default: return 0;
+    }
+}
 std::size_t row_bytes(int type, std::int64_t k) {
     const int be = block_elems(type);
     return be == 0 ? 0 : static_cast<std::size_t>(k / be) * block_bytes(type);
@@ -63,8 +76,22 @@ float half_to_float(std::uint16_t h) {
 
 namespace {
 
+namespace iqtab {
+#define GGML_COMMON_IMPL_CPP
+#include "strata/quant/strata-quant-common.h"
+}  // namespace iqtab
+
 inline const ActBlock* ab(const void* p) { return static_cast<const ActBlock*>(p); }
 inline std::uint16_t rd16(const std::uint8_t* p) { return static_cast<std::uint16_t>(p[0] | (p[1] << 8)); }
+inline std::uint32_t rd32(const std::uint8_t* p) {
+    return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+           (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+}
+inline int q3k_scale_host(const std::uint8_t* sc, int is) {
+    const int lo = is < 8 ? (sc[is] & 15) : (sc[is - 8] >> 4);
+    const int hi = (sc[8 + (is & 3)] >> (2 * (is >> 2))) & 3;
+    return (lo | (hi << 4)) - 32;
+}
 
 /// The 32 lane partials -> one float: the xor-butterfly 16, 8, 4, 2, 1 of the GPU decode kernels (own/decode_mv.cu), lane 0.
 /// (Every lane ends with the same bits: the two operands of each add are the same pair.)
@@ -241,7 +268,134 @@ void q8_0_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, con
     }
 }
 
-const Kernels g_scalar = {Tier::Scalar, "scalar", quant_scalar, q4k_rows_scalar, q6k_rows_scalar, q8_0_rows_scalar};
+// Q3_K: lane = 8 * (sb mod 4) + ib (ib = 0..7, 32-value sub-block). Exact int32 dot of each 16-value half,
+// combined as isum = s0 * i0 + s1 * i1, then a = fma(float(isum), d * da, a). Matches GPU own/decode_mv.cu bit-for-bit.
+void q3k_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
+                     int r1, float* const* out) {
+    const int nsb = static_cast<int>(k / 256);
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = std::min(kMaxTokens, nt - t0);
+        for (int r = r0; r < r1; ++r) {
+            float lane[kMaxTokens][32] = {};
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            for (int sb = 0; sb < nsb; ++sb) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 110;
+                const float d = half_to_float(rd16(blk + 108));
+                const int sbl = sb & 3;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const int n = ib >> 2, qj = ib & 3;
+                    const int s0 = q3k_scale_host(blk + 96, 8 * n + 2 * qj);
+                    const int s1 = q3k_scale_host(blk + 96, 8 * n + 2 * qj + 1);
+                    const std::uint8_t* qs = blk + 32 + 32 * n;
+                    std::int8_t q[32];
+                    for (int l = 0; l < 32; ++l) {
+                        const int ql = (qs[l] >> (2 * qj)) & 3;
+                        const int hm = (blk[l] >> (4 * n + qj)) & 1;
+                        q[l] = static_cast<std::int8_t>(ql - (hm ? 0 : 4));
+                    }
+                    for (int t = 0; t < nn; ++t) {
+                        const ActBlock& a = ab(act[t0 + t])[8 * sb + ib];
+                        int i0 = 0, i1 = 0;
+                        for (int l = 0; l < 16; ++l) i0 += static_cast<int>(q[l]) * static_cast<int>(a.q[l]);
+                        for (int l = 16; l < 32; ++l) i1 += static_cast<int>(q[l]) * static_cast<int>(a.q[l]);
+                        const int isum = s0 * i0 + s1 * i1;
+                        float& acc = lane[t][8 * sbl + ib];
+                        acc = std::fmaf(static_cast<float>(isum), d * a.d, acc);
+                    }
+                }
+            }
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly32(lane[t]);
+        }
+    }
+}
+
+// IQ2_XXS: lane = 8 * (sb mod 4) + ib. Exact int32 dot over the 32 signed codebook weights, then
+// a = fma(float(isum * sc), (d * 0.125f) * da, a). Matches GPU own/decode_mv.cu bit-for-bit.
+void iq2_xxs_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
+                         int r1, float* const* out) {
+    const int nsb = static_cast<int>(k / 256);
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = std::min(kMaxTokens, nt - t0);
+        for (int r = r0; r < r1; ++r) {
+            float lane[kMaxTokens][32] = {};
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            for (int sb = 0; sb < nsb; ++sb) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 66;
+                const float deff = half_to_float(rd16(blk)) * 0.125f;
+                const int sbl = sb & 3;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const std::uint8_t* qp = blk + 2 + 8 * ib;
+                    const std::uint32_t aux = rd32(qp + 4);
+                    const int sc = 2 * static_cast<int>(aux >> 28) + 1;
+                    std::int8_t q[32];
+                    for (int l = 0; l < 4; ++l) {
+                        const std::uint64_t g64 = iqtab::iq2xxs_grid[qp[l]];
+                        const std::uint8_t sg = iqtab::ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+                        for (int j = 0; j < 8; ++j) {
+                            const int mag = static_cast<int>((g64 >> (8 * j)) & 0xffu);
+                            q[8 * l + j] = static_cast<std::int8_t>(((sg >> j) & 1u) ? -mag : mag);
+                        }
+                    }
+                    for (int t = 0; t < nn; ++t) {
+                        const ActBlock& a = ab(act[t0 + t])[8 * sb + ib];
+                        int isum = 0;
+                        for (int j = 0; j < 32; ++j) isum += static_cast<int>(q[j]) * static_cast<int>(a.q[j]);
+                        float& acc = lane[t][8 * sbl + ib];
+                        acc = std::fmaf(static_cast<float>(isum * sc), deff * a.d, acc);
+                    }
+                }
+            }
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly32(lane[t]);
+        }
+    }
+}
+
+// IQ3_XXS: lane = 8 * (sb mod 4) + ib. Exact int32 dot over the 32 signed codebook weights, then
+// a = fma(float(isum * sc), (d * 0.25f) * da, a). Matches GPU own/decode_mv.cu bit-for-bit.
+void iq3_xxs_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
+                         int r1, float* const* out) {
+    const int nsb = static_cast<int>(k / 256);
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = std::min(kMaxTokens, nt - t0);
+        for (int r = r0; r < r1; ++r) {
+            float lane[kMaxTokens][32] = {};
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            for (int sb = 0; sb < nsb; ++sb) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(sb) * 98;
+                const float deff = half_to_float(rd16(blk)) * 0.25f;
+                const std::uint8_t* qs = blk + 2;
+                const int sbl = sb & 3;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const std::uint32_t aux = rd32(qs + 64 + 4 * ib);
+                    const int sc = 2 * static_cast<int>(aux >> 28) + 1;
+                    std::int8_t q[32];
+                    for (int l = 0; l < 4; ++l) {
+                        const std::uint32_t g0 = iqtab::iq3xxs_grid[qs[8 * ib + 2 * l]];
+                        const std::uint32_t g1 = iqtab::iq3xxs_grid[qs[8 * ib + 2 * l + 1]];
+                        const std::uint8_t sg = iqtab::ksigns_iq2xs[(aux >> (7 * l)) & 127u];
+                        for (int j = 0; j < 4; ++j) {
+                            const int m0 = static_cast<int>((g0 >> (8 * j)) & 0xffu);
+                            const int m1 = static_cast<int>((g1 >> (8 * j)) & 0xffu);
+                            q[8 * l + j] = static_cast<std::int8_t>(((sg >> j) & 1u) ? -m0 : m0);
+                            q[8 * l + 4 + j] = static_cast<std::int8_t>(((sg >> (j + 4)) & 1u) ? -m1 : m1);
+                        }
+                    }
+                    for (int t = 0; t < nn; ++t) {
+                        const ActBlock& a = ab(act[t0 + t])[8 * sb + ib];
+                        int isum = 0;
+                        for (int j = 0; j < 32; ++j) isum += static_cast<int>(q[j]) * static_cast<int>(a.q[j]);
+                        float& acc = lane[t][8 * sbl + ib];
+                        acc = std::fmaf(static_cast<float>(isum * sc), deff * a.d, acc);
+                    }
+                }
+            }
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly32(lane[t]);
+        }
+    }
+}
+
+const Kernels g_scalar = {Tier::Scalar, "scalar", quant_scalar, q4k_rows_scalar, q6k_rows_scalar,
+                          q8_0_rows_scalar, q3k_rows_scalar, iq2_xxs_rows_scalar, iq3_xxs_rows_scalar};
 
 #if defined(STRATA_OWN_ROWS_X86)
 struct CpuFeatures {
@@ -307,6 +461,9 @@ bool available(Tier tier) {
     if (tier == Tier::Avx2) return features().avx2 && features().f16c;
     if (tier == Tier::Vnni) return features().avx2 && features().f16c && features().vnni;
 #endif
+#if defined(STRATA_OWN_ROWS_ARM64)
+    if (tier == Tier::Neon) return true;
+#endif
     return false;
 }
 
@@ -317,20 +474,24 @@ const Kernels& kernels(Tier tier) {
         case Tier::Avx2: return avx2_kernels();
         case Tier::Vnni: return vnni_kernels();
 #endif
+#if defined(STRATA_OWN_ROWS_ARM64)
+        case Tier::Neon: return neon_kernels();
+#endif
         default: return g_scalar;
     }
 }
 
 const Kernels& best() {
     static const Kernels* chosen = [] {
-        Tier want = Tier::Vnni;
         if (const char* e = std::getenv("STRATA_HY4_FLASH_CPU_TIER")) {
             const std::string s(e);
-            if (s == "scalar") want = Tier::Scalar;
-            else if (s == "avx2") want = Tier::Avx2;
+            if (s == "scalar") return &g_scalar;
+            if (s == "avx2" && available(Tier::Avx2)) return &kernels(Tier::Avx2);
+            if (s == "vnni" && available(Tier::Vnni)) return &kernels(Tier::Vnni);
+            if (s == "neon" && available(Tier::Neon)) return &kernels(Tier::Neon);
         }
-        for (Tier t : {Tier::Vnni, Tier::Avx2, Tier::Scalar})
-            if (static_cast<int>(t) <= static_cast<int>(want) && available(t)) return &kernels(t);
+        for (Tier t : {Tier::Vnni, Tier::Avx2, Tier::Neon, Tier::Scalar})
+            if (available(t)) return &kernels(t);
         return &g_scalar;
     }();
     return *chosen;

@@ -322,6 +322,48 @@ class Install(unittest.TestCase):
             self.assertTrue((home_dir / "strata-nemochonk-compact.json").is_file())
             self.assertFalse((home_dir / "strata-nemochonk-ultra.json").exists())
 
+    def test_p01_short_gsqrco_names_route_to_exact_build(self):
+        nv = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vram_gb": 31.4, "arch": "120"}
+        for short_name, want_build in (("IQ2_XS", "GSQ-RCO-IQ2_XS"), ("IQ3_XXS", "GSQ-RCO-IQ3_XXS"), ("IQ2_S", "GSQ-RCO-IQ2_S")):
+            with tempfile.TemporaryDirectory(prefix="strata-nemo-short-") as td:
+                home_dir = Path(td)
+                folder = home_dir / "models" / F.FAMILY
+                (folder / "tokenizer").mkdir(parents=True)
+                fname = F.GSQRCO_MODEL_FILES[want_build]
+                for n in (fname, F.VISION_FILE, F.DMTP5_FILE):
+                    with open(folder / n, "wb") as f:
+                        sparse_sized(f, F.ALL_FILES[n][0])
+                for n in F.TOKENIZER_NEEDED:
+                    (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
+                a = ns(models_dir=str(home_dir / "models"), model=short_name, context=65536)
+                with mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True):
+                    self.assertEqual(self.run_install(a, nv, 64.0, home_dir), 0, short_name)
+                cfg_path = home_dir / f"strata-nemochonk-{want_build.lower()}.json"
+                self.assertTrue(cfg_path.is_file(), f"expected {cfg_path.name} for --model {short_name}")
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertEqual(cfg["model_name"], f"nemochonk-{want_build.lower()}")
+
+    def test_p04_rtx5070_and_busy_desktop_4090_load_drafter_by_total_vram(self):
+        busy_5070 = {"index": 0, "name": "NVIDIA GeForce RTX 5070", "vram_gb": 11.94, "free_gb": 10.5, "arch": "120"}
+        busy_4090 = {"index": 0, "name": "NVIDIA GeForce RTX 4090", "vram_gb": 23.5, "free_gb": 19.0, "arch": "89"}
+        for nv in (busy_5070, busy_4090):
+            with tempfile.TemporaryDirectory(prefix="strata-nemo-p04-") as td:
+                home_dir = Path(td)
+                folder = home_dir / "models" / F.FAMILY
+                (folder / "tokenizer").mkdir(parents=True)
+                fname = F.GSQRCO_MODEL_FILES["GSQ-RCO-IQ2_S"]
+                for n in (fname, F.VISION_FILE, F.DMTP5_FILE):
+                    with open(folder / n, "wb") as f:
+                        sparse_sized(f, F.ALL_FILES[n][0])
+                for n in F.TOKENIZER_NEEDED:
+                    (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
+                a = ns(models_dir=str(home_dir / "models"), model="GSQ-RCO-IQ2_S", context=65536)
+                with mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True):
+                    self.assertEqual(self.run_install(a, nv, 64.0, home_dir), 0, nv["name"])
+                cfg = json.loads((home_dir / "strata-nemochonk-gsq-rco-iq2_s.json").read_text(encoding="utf-8"))
+                self.assertIn("--dmtp5", cfg["args"], nv["name"])
+                self.assertEqual(cfg[F.DMTP5_CONFIG_KEY], str(folder / F.DMTP5_FILE), nv["name"])
+
 
 class OwnPackFolder(unittest.TestCase):
     """Live 0.2.35 (live-qa-lin B3): a pack in the person's own folder (--model-path / --gguf-dir) had no tokenizer and no Vision shard: the engine stopped ("the model's tokenizer is missing").

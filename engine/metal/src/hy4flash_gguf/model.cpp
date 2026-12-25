@@ -1,6 +1,7 @@
 // engine/metal/src/hy4flash_gguf/model.cpp - see model.h.
 #include "model.h"
 
+#include "engine/sysmem.h"
 #include "own_quant.h"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/hy4flash_gguf/geometry.hpp"
@@ -13,6 +14,8 @@
 #include <cstring>
 #include <exception>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace strata::hy4_flash {
 
@@ -143,6 +146,30 @@ bool Model::tensor_bytes(const std::string& name, uint64_t at, uint64_t len, voi
     return true;
 }
 
+bool should_quant_dense_bf16(const Model& m) {
+    if (const char* e = std::getenv("STRATA_METAL_DENSE_Q8"); e != nullptr && *e != '\0')
+        return std::atoi(e) != 0;
+    // Tight-RAM Macs (< 52 GiB physical, e.g. 32/36/48 GB): quantize non-critical BF16 dense trunk projections to
+    // Q8_0 at load time to reclaim ~4.7 GiB for hot Zipf experts. Keep 64/96/128+ GB Macs in native BF16 by default.
+    const double phys = metal_engine::sys_phys();
+    return phys > 0.0 && phys < 52.0e9 && m.dense_plan_bytes > (6ull << 30);
+}
+
+// Strict FP32/BF16 keep list (matching PR #50903 _keep_in_fp32_modules_strict + enable_lm_head_fp32):
+// never quantize lm_head, router gate, hyper-connections, attention sinks, indexer key_compressor, or Engram.
+bool dense_q8_eligible(const gguf::Tensor& t) {
+    if (t.type != hy4q::BF16 || t.shape.size() < 2) return false;
+    if (t.shape[0] < 64 || (t.shape[0] % 32) != 0) return false;
+    const std::string& n = t.name;
+    if (n == "output.weight" || n == "token_embd.weight") return false;
+    if (n.find("ffn_gate_inp") != std::string::npos) return false;
+    if (n.find("hc_") != std::string::npos || n.find("_hc") != std::string::npos) return false;
+    if (n.find("sinks") != std::string::npos) return false;
+    if (n.find("idx_") != std::string::npos || n.find("indexer") != std::string::npos) return false;
+    if (n.find("engram") != std::string::npos) return false;
+    return true;
+}
+
 std::string load_dense(Model& m, mtl::Context& cx) {
     std::string err;
     if (!m.stream.open_file(m.shard1_path, err)) return err;
@@ -153,6 +180,84 @@ std::string load_dense(Model& m, mtl::Context& cx) {
     if (m.dense.bytes < m.dense_bytes)
         return "the dense buffer is " + std::to_string(m.dense.bytes) + " B, less than the " +
                std::to_string(m.dense_bytes) + " B the header planned";
+
+    if (should_quant_dense_bf16(m)) {
+        // Repack m.dense into a tighter buffer with eligible BF16 dense matrices quantized to Q8_0 (preserving
+        // lm_head, router, hc_*, sinks, key_compressor, and all 1D/F32 tensors untouched).
+        struct RepackItem {
+            gguf::Tensor* t;
+            uint64_t old_off;
+            uint64_t new_off;
+            uint64_t new_bytes;
+            bool quant_q8;
+        };
+        std::vector<RepackItem> items;
+        uint64_t new_total = 0;
+        int n_q = 0;
+        uint64_t saved = 0;
+        for (auto& kv : m.tensors.tensors) {
+            gguf::Tensor& t = kv.second;
+            if (t.name.find("_exps") != std::string::npos) continue;
+            if (t.name == "per_layer_token_embd.weight") continue;
+            if (std::find(m.skipped.begin(), m.skipped.end(), t.name) != m.skipped.end()) continue;
+            const bool q8 = dense_q8_eligible(t);
+            uint64_t nb = t.bytes;
+            if (q8) {
+                uint64_t rows = 1;
+                for (size_t i = 1; i < t.shape.size(); ++i) rows *= t.shape[i];
+                nb = (uint64_t) hy4q::row_bytes(hy4q::Q8_0, (size_t) t.shape[0]) * rows;
+                if (t.bytes > nb) saved += (t.bytes - nb);
+                ++n_q;
+            }
+            new_total = (new_total + 255ull) & ~255ull;
+            items.push_back({&t, t.offset, new_total, nb, q8});
+            new_total += nb;
+        }
+        if (n_q > 0 && saved > (64ull << 20)) {
+            const uint64_t alloc_bytes = (new_total + 16383ull) & ~16383ull;
+            mtl::Buffer packed = cx.alloc((size_t) alloc_bytes);
+            const uint8_t* src_base = (const uint8_t*) m.dense.ptr;
+            uint8_t* dst_base = (uint8_t*) packed.ptr;
+            const unsigned hw = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+            for (const RepackItem& it : items) {
+                if (!it.quant_q8) {
+                    std::memcpy(dst_base + it.new_off, src_base + it.old_off, (size_t) it.new_bytes);
+                } else {
+                    const size_t n_in = (size_t) it.t->shape[0];
+                    size_t rows = 1;
+                    for (size_t i = 1; i < it.t->shape.size(); ++i) rows *= (size_t) it.t->shape[i];
+                    const size_t q8_rb = hy4q::row_bytes(hy4q::Q8_0, n_in);
+                    const uint16_t* sbf = (const uint16_t*) (src_base + it.old_off);
+                    uint8_t* dq8 = dst_base + it.new_off;
+                    const unsigned nt = (unsigned) std::min<size_t>(hw, rows);
+                    std::vector<std::thread> th;
+                    th.reserve(nt);
+                    for (unsigned tid = 0; tid < nt; ++tid) {
+                        const size_t r0 = tid * rows / nt, r1 = (tid + 1) * rows / nt;
+                        th.emplace_back([&, r0, r1] {
+                            std::vector<float> tmp(n_in);
+                            for (size_t r = r0; r < r1; ++r) {
+                                const uint16_t* sr = sbf + r * n_in;
+                                for (size_t c = 0; c < n_in; ++c) tmp[c] = hy4q::bf16_to_f32(sr[c]);
+                                hy4q::quantize_q8_0(tmp.data(), n_in, dq8 + r * q8_rb);
+                            }
+                        });
+                    }
+                    for (auto& x : th) x.join();
+                    it.t->type = hy4q::Q8_0;
+                    it.t->bytes = it.new_bytes;
+                }
+                it.t->offset = it.new_off;
+            }
+            m.dense = std::move(packed);
+            m.dense_bytes = new_total;
+            std::fprintf(stderr,
+                         "strata_hy4_flash_metal: tight-RAM BF16->Q8_0 dense quantization (%d tensors): %.2f -> %.2f GiB (freed %.2f GiB for hot experts)\n",
+                         n_q, (double) m.dense_plan_bytes / (double) (1ull << 30),
+                         (double) m.dense_bytes / (double) (1ull << 30),
+                         (double) saved / (double) (1ull << 30));
+        }
+    }
     return {};
 }
 

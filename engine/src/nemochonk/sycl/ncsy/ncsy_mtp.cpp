@@ -18,6 +18,7 @@ struct MtpState::Graphs {
     std::optional<sx::command_graph<sx::graph_state::executable>> g_step0;
     std::optional<sx::command_graph<sx::graph_state::executable>> g_chain_ab;
     std::optional<sx::command_graph<sx::graph_state::executable>> g_chain_ba;
+    std::optional<sx::command_graph<sx::graph_state::executable>> g_tail[2];  // chained tail after step0: 1 step (d=2) or 2 steps (d=2..3) in ONE graph!
 };
 
 MtpState::MtpState() : graphs(std::make_unique<Graphs>()) {}
@@ -117,14 +118,22 @@ float* upload_mtp_f32(Engine& E, const ncx::Pack& pk, const std::string& name) {
 }
 
 // Single-row (N=1) MTP step body — 100% capturable by SYCL command_graph!
-void mtp_step_body(Engine& E, const float* h_in, float* h_out) {
+// When `use_gpu_emb` is true, embeds directly from `te.dev` (if non-null) or `m.d_draft_emb` using device index `d_emb_idx`.
+void mtp_step_body(Engine& E, const float* h_in, float* h_out, MtpProxyResult* d_out,
+                   bool use_gpu_emb = false, const int32_t* d_emb_idx = nullptr) {
     MtpState& m = E.mtp;
     const int D = E.D;
     const Tensor& te = E.T("tok_embeddings.weight");
     const Tensor& lm = E.T("output.weight");
 
-    if (te.dev) embed_rows(E.q, te.code, te.dev, m.tok_d, m.emb, 1, D, E.e8p);
-    else embed_rows(E.q, te.code, m.emb_raw_d, nullptr, m.emb, 1, D, E.e8p);
+    if (use_gpu_emb && d_emb_idx != nullptr) {
+        const uint8_t* emb_tbl = te.dev ? te.dev : m.d_draft_emb;
+        embed_rows(E.q, te.code, emb_tbl, d_emb_idx, m.emb, 1, D, E.e8p);
+    } else if (te.dev) {
+        embed_rows(E.q, te.code, te.dev, m.tok_d, m.emb, 1, D, E.e8p);
+    } else {
+        embed_rows(E.q, te.code, m.emb_raw_d, nullptr, m.emb, 1, D, E.e8p);
+    }
     if (te.fwht) fwht128(E.q, m.emb, static_cast<size_t>(D / 128));
 
     // Split W_e / W_h: u0 = W_e(norm_e(emb)) + W_h(norm_h(h_in))
@@ -175,7 +184,7 @@ void mtp_step_body(Engine& E, const float* h_in, float* h_out) {
     mtp_res3_rmsnorm(E.q, m.u1, m.sh_out, m.routed_out, m.norm_out, h_out, 1, D, 1e-5f);
     mtp_proxy_head(E.q, h_out, lm.fwht, lm.code, lm.dev, E.V, m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales,
                    MtpState::PROXY_TILES, m.d_proxy_xrot, m.d_proxy_act, m.d_proxy_tm, m.d_proxy_tz,
-                   m.d_proxy_cval, m.d_proxy_crow, m.d_proxy_out, E.iq_tbl.iq3s_grid);
+                   m.d_proxy_cval, m.d_proxy_crow, d_out, E.iq_tbl.iq3s_grid);
 }
 
 }  // namespace
@@ -212,6 +221,12 @@ bool mtp_load(Engine& E, const std::string& dmtp5_path) {
     if (const char* v = std::getenv("NCSY_MTP_TOPK")) m.topk = std::max(1, std::min(10, std::atoi(v)));
     if (const char* v = std::getenv("NCSY_MTP_DEPTH")) m.max_depth = std::max(1, std::min(3, std::atoi(v)));
     if (const char* v = std::getenv("NCSY_MTP_DCUT")) m.dcut = static_cast<float>(std::atof(v));
+    if (const char* v = std::getenv("NCSY_SPEC_MTPGATE")) {
+        m.mtp_gate = std::atof(v);
+        m.mtp_gate_sampled = m.mtp_gate;
+    }
+    if (const char* v = std::getenv("NCSY_SPEC_PROBE")) m.mtp_probe_every = std::max(1, std::atoi(v));
+    if (const char* v = std::getenv("NCSY_SPEC_MARGIN")) m.margin = std::atof(v);
     if (E.o.mtp_depth > 0) m.max_depth = std::max(1, std::min(3, E.o.mtp_depth));
     if (E.o.dcut >= 0.f) m.dcut = E.o.dcut;
     m.graph_on = std::getenv("NCSY_MTP_NO_GRAPH") == nullptr;
@@ -371,8 +386,8 @@ bool mtp_load(Engine& E, const std::string& dmtp5_path) {
         m.d_ctx_toks = E.dalloc<int32_t>(MtpState::PROXY_CTX);
         m.h_ctx_rows = static_cast<int32_t*>(sycl::malloc_host(MtpState::PROXY_CTX * sizeof(int32_t), E.q));
         m.h_ctx_toks = static_cast<int32_t*>(sycl::malloc_host(MtpState::PROXY_CTX * sizeof(int32_t), E.q));
-        m.d_proxy_out = E.dalloc<MtpProxyResult>(1);
-        m.h_proxy_out = static_cast<MtpProxyResult*>(sycl::malloc_host(sizeof(MtpProxyResult), E.q));
+        m.d_proxy_out = E.dalloc<MtpProxyResult>(4);
+        m.h_proxy_out = static_cast<MtpProxyResult*>(sycl::malloc_host(4 * sizeof(MtpProxyResult), E.q));
 
         E.q.memset(m.d_dvocab + MtpState::PROXY_BASE, 0xFF, MtpState::PROXY_CTX * sizeof(int32_t));
         int32_t* d_base = sycl::malloc_device<int32_t>(MtpState::PROXY_BASE, E.q);
@@ -381,6 +396,30 @@ bool mtp_load(Engine& E, const std::string& dmtp5_path) {
                             m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, E.iq_tbl.iq3s_grid);
         E.q.wait();
         sycl::free(d_base, E.q);
+
+        // GPU-readable draft embeddings (16,896 proxy rows, ~104 MiB BF16) enabling single-wait chained draft graphs!
+        const Tensor& te = E.T("tok_embeddings.weight");
+        if (!te.dev && E.emb_row_bytes > 0 && (E.emb_row_bytes % 4) == 0 && E.free_gib() >= 10.0 && !std::getenv("NCSY_NO_DRAFT_EMB")) {
+            try {
+                const size_t total_eb = static_cast<size_t>(MtpState::PROXY_ROWS) * E.emb_row_bytes;
+                m.d_draft_emb = E.dalloc<uint8_t>(total_eb);
+                m.d_ctx_emb = E.dalloc<uint8_t>(static_cast<size_t>(MtpState::PROXY_CTX) * E.emb_row_bytes);
+                m.h_ctx_emb = static_cast<uint8_t*>(sycl::malloc_host(static_cast<size_t>(MtpState::PROXY_CTX) * E.emb_row_bytes, E.q));
+                std::vector<uint8_t> h_base(static_cast<size_t>(MtpState::PROXY_BASE) * E.emb_row_bytes, 0);
+                for (int r = 0; r < MtpState::PROXY_BASE; ++r) {
+                    const int32_t tid = base_toks[static_cast<size_t>(r)];
+                    if (tid >= 0 && tid < E.V) {
+                        std::memcpy(h_base.data() + static_cast<size_t>(r) * E.emb_row_bytes,
+                                    te.host + static_cast<size_t>(tid) * E.emb_row_bytes, E.emb_row_bytes);
+                    }
+                }
+                E.q.memcpy(m.d_draft_emb, h_base.data(), h_base.size()).wait();
+            } catch (...) {
+                m.d_draft_emb = nullptr;
+                m.d_ctx_emb = nullptr;
+                m.h_ctx_emb = nullptr;
+            }
+        }
     }
 
     // Scratch buffers for batched KV-only catch-up (scratch_rows = 128) & single-row graph draft
@@ -478,8 +517,9 @@ static void look_append(MtpState& m, const int32_t* toks, int n) {
     }
 }
 
-// 4-gram exact history match: proposes up to 4 tokens on 4-gram match, or up to 6-7 on 5+ gram match (zero false-positive 3-gram bloat!)
-static int look_propose(const MtpState& m, int32_t y_cur, int max_k, int32_t* out) {
+// 4-gram exact history match: proposes up to 4 tokens on 4-gram match, or up to 6-7 on 5+ gram match
+static int look_propose(const MtpState& m, int32_t y_cur, int max_k, int32_t* out, int& match_len_out) {
+    match_len_out = 0;
     if (!m.look_on || max_k <= 0) return 0;
     const size_t sz = m.look_toks.size();
     if (sz < 5 || m.look_toks[sz - 1] != y_cur) return 0;
@@ -490,9 +530,13 @@ static int look_propose(const MtpState& m, int32_t y_cur, int max_k, int32_t* ou
         m.look_toks[static_cast<size_t>(p - 2)] != b ||
         m.look_toks[static_cast<size_t>(p - 1)] != c ||
         m.look_toks[static_cast<size_t>(p)] != d) return 0;
-    // Check if 5-gram also matches -> allow wider window (up to 7); on 4-gram only cap at 3 (T=4 single-pass R=4 GEMV!)
-    const bool match5 = (p >= 4 && sz >= 6 && m.look_toks[static_cast<size_t>(p - 4)] == m.look_toks[sz - 5]);
-    const int cap_k = std::min(max_k, match5 ? 7 : 3);
+    int L = 4;
+    while (L < 32 && p - L >= 0 && sz > static_cast<size_t>(L) &&
+           m.look_toks[static_cast<size_t>(p - L)] == m.look_toks[sz - 1 - static_cast<size_t>(L)]) {
+        ++L;
+    }
+    match_len_out = L;
+    const int cap_k = std::min(max_k, L >= 5 ? 7 : 3);
     int k = 0;
     const size_t avail = sz - 1 - static_cast<size_t>(p);
     const int lim = std::min<int>(cap_k, static_cast<int>(avail));
@@ -504,10 +548,97 @@ static int look_propose(const MtpState& m, int32_t y_cur, int max_k, int32_t* ou
     return k;
 }
 
+// Cost-model helpers ported from MIT ncx_spec2.inc
+static inline double bin_q(const MtpState::CostBin& b, double prior, double n0 = 6.0) {
+    return (b.acc + prior * n0) / (b.dr + n0);
+}
+static inline int prob_bin(float p) {
+    static const float edges[MtpState::P_BINS - 1] = {0.25f, 0.45f, 0.65f, 0.78f, 0.88f, 0.94f, 0.975f};
+    int b = 0;
+    while (b < MtpState::P_BINS - 1 && p >= edges[b]) ++b;
+    return b;
+}
+static inline double mp_prior(int d, int b) {
+    static const double pr[2][MtpState::P_BINS] = {
+        {0.16, 0.36, 0.56, 0.72, 0.84, 0.91, 0.96, 0.985},
+        {0.12, 0.32, 0.52, 0.68, 0.80, 0.89, 0.94, 0.975},
+    };
+    return pr[d == 0 ? 0 : 1][std::max(0, std::min(MtpState::P_BINS - 1, b))];
+}
+static inline double mp_q(const MtpState& m, bool sampled, int d, int b) {
+    const int dg = (d == 0) ? 0 : 1;
+    const auto& tbl = sampled ? m.mp_s : m.mp;
+    return bin_q(tbl[dg][b], mp_prior(dg, b), 8.0);
+}
+static inline double best_chain_q(const MtpState& m, bool sampled) {
+    double hi = 0.0;
+    for (int b = 0; b < MtpState::P_BINS; ++b) hi = std::max(hi, mp_q(m, sampled, 1, b));
+    return hi;
+}
+static inline int look_bin(int L) { return L < 5 ? 0 : (L < 8 ? 1 : (L < 14 ? 2 : 3)); }
+static inline double look_prior(int b) {
+    static const double pr[4] = {0.42, 0.72, 0.88, 0.95};
+    return pr[std::max(0, std::min(3, b))];
+}
+static inline bool cost_fresh(const MtpState& m, int t) {
+    return t >= 1 && t <= MtpState::HIST_SLOTS && m.cn[t] >= 2 && (m.cost_tick - m.last_t[t]) < 96;
+}
+static double cost_est(const MtpState& m, int t) {
+    t = std::max(1, std::min(MtpState::HIST_SLOTS, t));
+    if (cost_fresh(m, t)) return m.cw[t];
+    int lo = 0, hi = 0, below = 0;
+    for (int u = 1; u <= MtpState::HIST_SLOTS; ++u) {
+        if (u == t || !cost_fresh(m, u)) continue;
+        if (u < t) { below = lo; lo = u; }
+        else if (hi == 0) hi = u;
+    }
+    if (lo > 0 && hi > 0) return m.cw[lo] + (m.cw[hi] - m.cw[lo]) * static_cast<double>(t - lo) / static_cast<double>(hi - lo);
+    if (lo > 0 && below > 0) {
+        const double slope = std::max(m.cw[1] * 0.04, (m.cw[lo] - m.cw[below]) / static_cast<double>(lo - below));
+        return m.cw[lo] + slope * static_cast<double>(t - lo);
+    }
+    const double c1 = m.cn[1] >= 1 ? m.cw[1] : 13.0;
+    if (lo > 0) return m.cw[lo] + c1 * m.rho0 * static_cast<double>(t - lo);
+    if (hi > 0) return std::max(c1 * 0.5, m.cw[hi] - c1 * m.rho0 * static_cast<double>(hi - t));
+    return c1 * (1.0 + m.rho0 * static_cast<double>(t - 1));
+}
+static void cost_measured(MtpState& m, int t, double ms) {
+    t = std::max(1, std::min(MtpState::HIST_SLOTS, t));
+    if (m.seen[t] < (t == 1 ? 1 : 1)) { ++m.seen[t]; return; }
+    const double alpha = (m.cn[t] == 0) ? 1.0 : ((m.cost_tick - m.last_t[t] >= 96) ? 0.5 : 0.25);
+    m.cw[t] = (1.0 - alpha) * m.cw[t] + alpha * ms;
+    ++m.cn[t];
+    m.last_t[t] = m.cost_tick;
+}
+static double best_look_k(const MtpState& m, double q, int avail, int kmax, int& k_out) {
+    double best = 0.0, E = 1.0, run = 1.0;
+    k_out = 0;
+    for (int k = 1; k <= std::min(avail, kmax); ++k) {
+        run *= q;
+        E += run;
+        const double r = E / cost_est(m, k + 1);
+        if (r > best) { best = r; k_out = k; }
+    }
+    return best;
+}
+
 void mtp_begin_request(Engine& E, const int32_t* prompt, int n) {
     MtpState& m = E.mtp;
     if (!m.loaded) return;
     look_reset(m, prompt, n);
+    // Reset per-request rate ratio and recalibrate c1 when context depth shifts significantly
+    m.mtp_rate_ratio = std::max(1.06, std::max(m.mtp_gate, m.mtp_gate_sampled) + 0.08);
+    m.since_mtp = 0;
+    if (m.last_req_ctx < 0 || std::abs(n - m.last_req_ctx) > 2048) {
+        m.cost_tick += 128;
+        for (int t = 1; t <= MtpState::HIST_SLOTS; ++t) { m.cn[t] = 0; m.seen[t] = 0; }
+        m.cal_plain_left = 3;  // 1 cold + 2 measured plain steps to anchor exact c1 at this context depth
+    } else if (!cost_fresh(m, 1)) {
+        m.cal_plain_left = 2;
+    } else {
+        m.cal_plain_left = 0;
+    }
+    m.last_req_ctx = n;
     for (int i = 0; i < MtpState::PROXY_CTX; ++i) {
         if (m.ctx_ids[static_cast<size_t>(i)] >= 0) {
             m.in_sub[static_cast<size_t>(m.ctx_ids[static_cast<size_t>(i)])] = 0;
@@ -558,6 +689,18 @@ void mtp_flush_ctx(Engine& E) {
     E.q.memcpy(m.d_ctx_toks, m.h_ctx_toks, static_cast<size_t>(n) * sizeof(int32_t));
     mtp_proxy_pack_rows(E.q, lm.code, lm.dev, E.V, m.d_ctx_rows, m.d_ctx_toks, n,
                         m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, E.iq_tbl.iq3s_grid);
+    if (m.d_draft_emb && m.d_ctx_emb && m.h_ctx_emb) {
+        const Tensor& te = E.T("tok_embeddings.weight");
+        for (int i = 0; i < n; ++i) {
+            const int32_t tid = m.pend_toks[static_cast<size_t>(i)];
+            if (tid >= 0 && tid < E.V) {
+                std::memcpy(m.h_ctx_emb + static_cast<size_t>(i) * E.emb_row_bytes,
+                            te.host + static_cast<size_t>(tid) * E.emb_row_bytes, E.emb_row_bytes);
+            }
+        }
+        E.q.memcpy(m.d_ctx_emb, m.h_ctx_emb, static_cast<size_t>(n) * E.emb_row_bytes);
+        mtp_scatter_emb_rows(E.q, m.d_ctx_emb, m.d_ctx_rows, n, E.emb_row_bytes, m.d_draft_emb);
+    }
     m.pend_rows.clear();
     m.pend_toks.clear();
 }
@@ -662,7 +805,7 @@ MtpProxyResult mtp_draft_step(Engine& E, int32_t tok, int cell_pos, int step_kin
                 E.q.wait();
                 sx::command_graph<sx::graph_state::modifiable> g(E.q.get_context(), E.q.get_device());
                 g.begin_recording(E.q);
-                mtp_step_body(E, h_in, h_out);
+                mtp_step_body(E, h_in, h_out, m.d_proxy_out);
                 g.end_recording();
                 gslot.emplace(g.finalize());
             } catch (const std::exception& ex) {
@@ -673,79 +816,223 @@ MtpProxyResult mtp_draft_step(Engine& E, int32_t tok, int cell_pos, int step_kin
         if (m.graph_on && gslot.has_value()) {
             E.q.ext_oneapi_graph(*gslot);
         } else {
-            mtp_step_body(E, h_in, h_out);
+            mtp_step_body(E, h_in, h_out, m.d_proxy_out);
         }
     } else {
-        mtp_step_body(E, h_in, h_out);
+        mtp_step_body(E, h_in, h_out, m.d_proxy_out);
     }
 
     E.q.memcpy(m.h_proxy_out, m.d_proxy_out, sizeof(MtpProxyResult)).wait();
     return *m.h_proxy_out;
 }
 
-// One lossless speculative decode cycle: tries zero-cost 3-gram LOOK first (up to 7 drafts), else chains DMTP-5
-// depth 1..max_depth with adaptive cost gating, runs ONE batched trunk verify with skipped full-accept GDP rollback,
-// emits exact greedy tokens (accepted drafts + bonus token), and keeps MTP 8K KV ring + LOOK + context arena synced!
-int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& emitted, bool& stop) {
+// Chained tail graph AFTER step 0 (executes steps 2..1+tail_steps on GPU with GPU-resident draft embeddings, ZERO intermediate waits!)
+// Precondition: step 0 just ran, leaving its output hidden in m.out, its result in m.d_proxy_out[0], and d_ring_meta->pos == p0.
+static bool mtp_draft_tail_graph(Engine& E, int tail_steps, MtpProxyResult* out_res) {
+    MtpState& m = E.mtp;
+    const Tensor& te = E.T("tok_embeddings.weight");
+    if (tail_steps < 1 || tail_steps > 2 || !m.graph_on || (!te.dev && !m.d_draft_emb)) return false;
+
+    auto& gslot = m.graphs->g_tail[tail_steps - 1];
+    if (!gslot.has_value()) {
+        try {
+            E.q.wait();
+            sx::command_graph<sx::graph_state::modifiable> g(E.q.get_context(), E.q.get_device());
+            g.begin_recording(E.q);
+            for (int s = 1; s <= tail_steps; ++s) {
+                mtp_ring_step(E.q, m.d_ring_meta, m.W_mtp);
+                const float* hin = (s & 1) ? m.out : m.out_b;
+                float* hout = (s & 1) ? m.out_b : m.out;
+                const int32_t* d_idx = te.dev ? &m.d_proxy_out[s - 1].tok : &m.d_proxy_out[s - 1].row;
+                mtp_step_body(E, hin, hout, m.d_proxy_out + s, true, d_idx);
+            }
+            g.end_recording();
+            gslot.emplace(g.finalize());
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "[ncsy] chained MTP tail graph unavailable (%s); falling back\n", ex.what());
+            return false;
+        }
+    }
+    E.q.ext_oneapi_graph(*gslot);
+    E.q.memcpy(m.h_proxy_out + 1, m.d_proxy_out + 1, static_cast<size_t>(tail_steps) * sizeof(MtpProxyResult)).wait();
+    for (int s = 0; s < tail_steps; ++s) out_res[s] = m.h_proxy_out[1 + s];
+    return true;
+}
+
+// One lossless speculative decode cycle: measured per-window-size cost model + calibrated acceptance + OFF state
+// with periodic probe (ported from MIT ncx_spec2.inc + P03 Step 5 fix). Supports both greedy (sample_row == nullptr)
+// and bit-exact sampled drafting (prep_sampler + sample_row).
+int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& emitted, bool& stop,
+                   const std::function<void(int)>& prep_sampler,
+                   const std::function<int(int)>& sample_row) {
     MtpState& m = E.mtp;
     constexpr int32_t EOS = 2;
+    const bool sampled = static_cast<bool>(sample_row);
     emitted.clear();
     stop = false;
     ++m.cycles;
+    ++m.cost_tick;
+
+    const double c1 = (m.cn[1] >= 1) ? m.cw[1] : 13.0;
+    const double plain_rate = 1.0 / c1;
+    const double eff_gate = sampled ? m.mtp_gate_sampled : m.mtp_gate;
 
     const double td0 = now_s();
     const int max_win = std::min(MtpState::HIST_SLOTS - 1, std::max(0, budget - 1));
-    int eff_max_d = std::max(1, std::min(m.max_depth, std::max(1, max_win)));
-    // Adaptive cost gate: scale DMTP-5 chain depth and confidence threshold with acceptance and VRAM residency
-    // so high-acceptance prompts (code/JSON/prose) keep full speedups while low-acceptance or tight-VRAM runs back off cleanly!
-    const bool tight_vram = !E.ents.empty() && (static_cast<size_t>(E.n_resident) * 5u < E.ents.size() * 3u);
-    if (m.ewma_ver[4] > 0.0 && m.ewma_ver[2] > 0.0 && m.ewma_ver[4] > 1.45 * m.ewma_ver[2] && m.ewma_acc < 0.42) {
-        eff_max_d = std::min(eff_max_d, 2);
-    }
-    if (E.is_gguf && m.cycles >= 4) {
-        if (m.ewma_acc < 0.28 || (tight_vram && m.ewma_acc < 0.36)) eff_max_d = std::min(eff_max_d, 1);
-        else if (m.ewma_acc < 0.40 || tight_vram) eff_max_d = std::min(eff_max_d, 2);
-    }
-
     int32_t chain[MtpState::HIST_SLOTS];
     int K = 0;
-    bool used_look = false;
-    if (budget > 1 && max_win > 0) {
-        const int k_look = look_propose(m, y_cur, max_win, chain);
-        if (k_look >= 2 || (k_look == 1 && eff_max_d == 1)) {
-            K = k_look;
-            used_look = true;
-            ++m.look_cycles;
-            m.look_drafted += static_cast<uint64_t>(K);
-        } else {
-            ++m.mtp_cycles;
+    int src = 0;  // 0=plain, 1=LOOK, 2=DMTP-5
+    int look_b = 0;
+    bool mtp_cell_done = false;
+    m.last_mtp_len = 0;
+
+    const bool calibrating = (m.cal_plain_left > 0);
+    if (calibrating) --m.cal_plain_left;
+
+    // 1. Evaluate zero-cost history LOOK candidate
+    int32_t look_ch[MtpState::HIST_SLOTS];
+    int look_k = 0, look_L = 0;
+    double look_rate = 0.0;
+    if (!calibrating && budget > 1 && max_win > 0) {
+        const int avail = look_propose(m, y_cur, max_win, look_ch, look_L);
+        if (avail > 0) {
+            look_b = look_bin(look_L);
+            const double q_look = bin_q(m.lb[look_b], look_prior(look_b));
+            const double r = best_look_k(m, q_look, avail, max_win, look_k);
+            if (look_k > 0 && r > plain_rate * (1.0 + m.margin)) {
+                look_rate = r;
+            } else {
+                look_k = 0;
+            }
+        }
+    }
+    const bool look_strong = (look_k >= 3 && look_L >= 5 && look_rate >= plain_rate * 1.35) ||
+                             (look_k >= 4 && look_L >= 8);
+
+    if (look_strong) {
+        K = look_k;
+        for (int i = 0; i < K; ++i) chain[i] = look_ch[i];
+        src = 1;
+        ++m.look_cycles;
+        m.look_drafted += static_cast<uint64_t>(K);
+    } else if (!calibrating && budget > 1 && max_win > 0) {
+        ++m.since_mtp;
+        if (m.mtp_rate_ratio >= eff_gate || m.since_mtp >= m.mtp_probe_every) {
+            m.since_mtp = 0;
+            const double tm0 = now_s();
+            int32_t ch[MtpState::HIST_SLOTS];
+            float pr[MtpState::HIST_SLOTS];
+            int ch_n = 0;
+
             const int p0 = m.mpos;
+            const int max_d = std::max(1, std::min({m.max_depth, max_win, 3}));
             const MtpProxyResult pr1 = mtp_draft_step(E, y_cur, p0, 0);
             m.mpos = p0 + 1;
-            const bool skip_low_conf = E.is_gguf && (
-                (tight_vram && pr1.prob < 0.55f) ||
-                (m.cycles >= 6 && m.ewma_acc < 0.28 && pr1.prob < 0.58f) ||
-                (m.cycles >= 8 && m.ewma_acc < 0.34 && pr1.prob < 0.42f));
-            if (!skip_low_conf) {
-                chain[K++] = pr1.tok;
-                MtpProxyResult prev = pr1;
-                const int d_lim = (pr1.prob >= 0.72f && !tight_vram) ? std::max(eff_max_d, std::min(m.max_depth, std::max(1, max_win))) : eff_max_d;
-                for (int d = 2; d <= d_lim; ++d) {
-                    const float cut = (d >= 4) ? m.dcut_hi : m.dcut;
-                    if (prev.tok == EOS || prev.prob < cut) break;
-                    const MtpProxyResult pr = mtp_draft_step(E, prev.tok, p0 + d - 1, d);
-                    chain[K++] = pr.tok;
-                    prev = pr;
+            mtp_cell_done = true;
+            ch[ch_n] = pr1.tok;
+            pr[ch_n] = pr1.prob;
+            ++ch_n;
+
+            const int b0 = prob_bin(pr1.prob);
+            double run_cur = mp_q(m, sampled, 0, b0);
+            double E_cur = 1.0 + run_cur;
+            const double q_hi = best_chain_q(m, sampled);
+
+            if (max_d >= 2 && pr1.tok != EOS && pr1.prob >= m.dcut) {
+                const double spent_ms = 1e3 * (now_s() - tm0);
+                const double r_cur = E_cur / (cost_est(m, 2) + spent_ms);
+                const double r_next = (E_cur + run_cur * q_hi) / (cost_est(m, 3) + spent_ms + m.mtp_step_ms);
+                const bool probe_sz = !cost_fresh(m, 3) && (run_cur >= 0.45);
+                if (r_next > r_cur || probe_sz) {
+                    // Decide whether to chain 2 tail steps (d=2..3) in ONE graph (when step 1 is strong) or 1 tail step (d=2)
+                    const double r_d3 = (E_cur + run_cur * q_hi * (1.0 + q_hi)) / (cost_est(m, 4) + spent_ms + 2.0 * m.mtp_step_ms);
+                    const bool want_tail2 = (max_d >= 3) && (pr1.prob >= 0.62f || (!cost_fresh(m, 4) && run_cur >= 0.55) || r_d3 > r_next);
+                    const int tail_n = want_tail2 ? 2 : 1;
+                    MtpProxyResult tail_res[2];
+                    const double ts = now_s();
+                    if (mtp_draft_tail_graph(E, tail_n, tail_res)) {
+                        const double t_tail = 1e3 * (now_s() - ts);
+                        m.mtp_step_ms = 0.8 * m.mtp_step_ms + 0.2 * (t_tail / static_cast<double>(tail_n));
+                        for (int s = 0; s < tail_n; ++s) {
+                            if (s > 0 && (ch[ch_n - 1] == EOS || pr[ch_n - 1] < m.dcut)) break;
+                            ch[ch_n] = tail_res[s].tok;
+                            pr[ch_n] = tail_res[s].prob;
+                            ++ch_n;
+                        }
+                    } else {
+                        for (int d = 1; d < max_d; ++d) {
+                            if (ch[ch_n - 1] == EOS || pr[ch_n - 1] < m.dcut) break;
+                            const double sp = 1e3 * (now_s() - tm0);
+                            const double rc = E_cur / (cost_est(m, d + 1) + sp);
+                            const double rn = (E_cur + run_cur * q_hi) / (cost_est(m, d + 2) + sp + m.mtp_step_ms);
+                            const bool ps = !cost_fresh(m, d + 2) && (run_cur >= 0.45);
+                            if (rn <= rc && !ps) break;
+                            const double t1 = now_s();
+                            const MtpProxyResult prd = mtp_draft_step(E, ch[ch_n - 1], p0 + d, d + 1);
+                            m.mtp_step_ms = 0.8 * m.mtp_step_ms + 0.2 * (1e3 * (now_s() - t1));
+                            ch[ch_n] = prd.tok;
+                            pr[ch_n] = prd.prob;
+                            ++ch_n;
+                            const int bd = prob_bin(prd.prob);
+                            run_cur *= mp_q(m, sampled, d, bd);
+                            E_cur += run_cur;
+                        }
+                    }
                 }
-                m.mtp_drafted += static_cast<uint64_t>(K);
             }
+
+            const double dt = 1e3 * (now_s() - tm0);
+            m.mtp_draft_ms = 0.8 * m.mtp_draft_ms + 0.2 * dt;
+
+            // Pick k_best maximizing total cycle rate E / (cost(k + 1) + dt) including already-spent draft time dt
+            const double plain_with_dt = 1.0 / (c1 + dt);
+            double E_acc = 1.0, run_acc = 1.0, best = 0.0;
+            int k_best = 0;
+            for (int k = 1; k <= ch_n && k <= max_win; ++k) {
+                const int idx = k - 1;
+                const int b = prob_bin(pr[idx]);
+                m.last_b[idx] = b;
+                const double qk = mp_q(m, sampled, idx, b);
+                run_acc *= qk;
+                E_acc += run_acc;
+                const double r = E_acc / (cost_est(m, k + 1) + dt);
+                if (r > best) { best = r; k_best = k; }
+            }
+            if (k_best > 0 && k_best < ch_n && k_best < max_win && !cost_fresh(m, k_best + 2)) {
+                double jprob = 1.0;
+                for (int i = 0; i <= k_best; ++i) jprob *= mp_q(m, sampled, i, m.last_b[i]);
+                if (jprob >= 0.55) ++k_best;
+            }
+
+            if (look_k > 0 && look_rate > best && look_rate > plain_rate * (1.0 + m.margin)) {
+                K = look_k;
+                for (int i = 0; i < K; ++i) chain[i] = look_ch[i];
+                src = 1;
+                ++m.look_cycles;
+                m.look_drafted += static_cast<uint64_t>(K);
+            } else if (k_best > 0 && best > plain_with_dt) {
+                K = k_best;
+                for (int i = 0; i < K; ++i) chain[i] = ch[i];
+                src = 2;
+                m.last_mtp_len = k_best;
+                ++m.mtp_cycles;
+                m.mtp_drafted += static_cast<uint64_t>(K);
+            } else {
+                // P03 Step 5 fix: count drafts that were paid for but dropped so the OFF gate closes cleanly!
+                const double ratio = c1 / (c1 + dt);
+                m.mtp_rate_ratio = 0.90 * m.mtp_rate_ratio + 0.10 * ratio;
+            }
+        } else if (look_k > 0) {
+            K = look_k;
+            for (int i = 0; i < K; ++i) chain[i] = look_ch[i];
+            src = 1;
+            ++m.look_cycles;
+            m.look_drafted += static_cast<uint64_t>(K);
         }
     }
     m.drafted += static_cast<uint64_t>(K);
     const double tv0 = now_s();
-    const double dt_draft = tv0 - td0;
-    m.t_draft += dt_draft;
-    if (!used_look && K > 0) m.ewma_draft = 0.85 * m.ewma_draft + 0.15 * (dt_draft / static_cast<double>(K));
+    m.t_draft += tv0 - td0;
 
     // Batched lossless trunk verification: [y_cur, chain[0..K-1]]
     int32_t vt[MtpState::HIST_SLOTS];
@@ -758,24 +1045,32 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
     E.prefill_chunk(vt, T, true, T);
     E.record_hist = false;
 
-    argmax_rows(E.q, E.logits, E.V, E.am_d, T);
-    E.q.memcpy(E.am_h, E.am_d, static_cast<size_t>(T) * sizeof(int32_t)).wait();
-
+    int32_t am[MtpState::HIST_SLOTS];
     int n_acc = 0;
-    while (n_acc < K && E.am_h[n_acc] == chain[n_acc]) ++n_acc;
-    for (int j = 0; j < n_acc; ++j) if (chain[j] == EOS) { n_acc = j; break; }
+    if (sampled) {
+        if (prep_sampler) prep_sampler(T);
+        for (int r = 0; r <= K; ++r) {
+            am[r] = sample_row(r);
+            if (r < K && am[r] == chain[r] && chain[r] != EOS) {
+                ++n_acc;
+            } else {
+                break;
+            }
+        }
+    } else {
+        argmax_rows(E.q, E.logits, E.V, E.am_d, T);
+        E.q.memcpy(E.am_h, E.am_d, static_cast<size_t>(T) * sizeof(int32_t)).wait();
+        for (int r = 0; r < T; ++r) am[r] = E.am_h[r];
+        while (n_acc < K && am[n_acc] == chain[n_acc]) ++n_acc;
+        for (int j = 0; j < n_acc; ++j) if (chain[j] == EOS) { n_acc = j; break; }
+    }
     if (n_acc > budget - 1) n_acc = std::max(0, budget - 1);
 
     const double tp0 = now_s();
     const double dt_ver = tp0 - tv0;
     m.t_verify += dt_ver;
-    if (T >= 1 && T <= MtpState::HIST_SLOTS) {
-        m.ewma_ver[T] = (m.ewma_ver[T] > 0.0) ? (0.85 * m.ewma_ver[T] + 0.15 * dt_ver) : dt_ver;
-    }
-    if (K > 0) {
-        const double rate = static_cast<double>(n_acc) / static_cast<double>(K);
-        m.ewma_acc = 0.85 * m.ewma_acc + 0.15 * rate;
-    }
+    const bool warm_ver = (m.seen[T] >= 1) && (dt_ver * 1e3 < 2.8 * c1);
+    cost_measured(m, T, dt_ver * 1e3);
 
     // 1-launch GPU rollback of all 32 GDP layers to post-token slot n_acc (skipped on 100% accept!) + rewind DSA KV position!
     if (K > 0 && n_acc < K) gdp_rollback_all(E.q, m.d_rb, m.n_rb, n_acc, m.rb_max);
@@ -787,21 +1082,40 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
         emitted.push_back(chain[j]);
         if (chain[j] == EOS) stop = true;
     }
-    const int32_t bonus = E.am_h[n_acc];
+    const int32_t bonus = am[n_acc];
     if (!stop && static_cast<int>(emitted.size()) < budget) {
         emitted.push_back(bonus);
         if (bonus == EOS) stop = true;
     }
     m.accepted += static_cast<uint64_t>(n_acc);
-    if (used_look) m.look_accepted += static_cast<uint64_t>(n_acc);
-    else m.mtp_accepted += static_cast<uint64_t>(n_acc);
     m.emitted += static_cast<uint64_t>(emitted.size());
+    if (K == 0) {
+        ++m.plain_cycles;
+    } else if (src == 1) {
+        m.look_accepted += static_cast<uint64_t>(n_acc);
+        m.lb[look_b].acc = 0.98 * m.lb[look_b].acc + static_cast<double>(n_acc);
+        m.lb[look_b].dr = 0.98 * m.lb[look_b].dr + static_cast<double>(std::min(K, n_acc + 1));
+    } else if (src == 2) {
+        m.mtp_accepted += static_cast<uint64_t>(n_acc);
+        auto& tbl = sampled ? m.mp_s : m.mp;
+        for (int k = 0; k < m.last_mtp_len; ++k) {
+            if (k > n_acc) break;
+            auto& b = tbl[k == 0 ? 0 : 1][m.last_b[k]];
+            b.acc = 0.98 * b.acc + (k < n_acc ? 1.0 : 0.0);
+            b.dr = 0.98 * b.dr + 1.0;
+        }
+        if (warm_ver) {
+            const double cyc_ms = dt_ver * 1e3 + m.mtp_draft_ms;
+            const double ratio = (static_cast<double>(emitted.size()) / cyc_ms) / plain_rate;
+            m.mtp_rate_ratio = 0.90 * m.mtp_rate_ratio + 0.10 * ratio;
+        }
+    }
 
     // Update LOOK history + dynamic context arena + sync MTP 8K KV ring + save h_prev
     if (n_acc > 0) mtp_note_tokens(E, chain, n_acc);
     mtp_note_tokens(E, &bonus, 1);
-    if (used_look) {
-        // LOOK skipped mtp_draft_step(y_cur, p0, 0), so append (y_cur, h_prev) first to keep m.mpos 100% synced!
+    if (!mtp_cell_done) {
+        // When LOOK, calibrating, or paused OFF skipped mtp_draft_step(y_cur), append (y_cur, h_prev) to keep m.mpos 100% synced!
         mtp_forward_batch(E, &y_cur, m.h_prev, 1, true);
     }
     if (n_acc > 0) mtp_forward_batch(E, chain, E.hfin_raw, n_acc, true);

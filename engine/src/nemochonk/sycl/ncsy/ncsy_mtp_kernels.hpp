@@ -42,6 +42,32 @@ struct GdpRollbackDesc {
     uint32_t pad;
 };
 
+// Advance device MtpRingMeta by 1 position in-graph for chained multi-step drafting (zero CPU waits!)
+inline void mtp_ring_step(sycl::queue& q, MtpRingMeta* d_meta, int W_mtp) {
+    q.single_task([=]() {
+        const int p = d_meta->pos + 1;
+        d_meta->pos = p;
+        const int lo = p + 1 - W_mtp;
+        if (lo > d_meta->pos_lo) d_meta->pos_lo = lo;
+    });
+}
+
+// Scatter-update `n` raw embedding rows into GPU-resident draft embedding table d_draft_emb[PROXY_ROWS][row_bytes]
+inline void mtp_scatter_emb_rows(sycl::queue& q, const uint8_t* src_rows, const int32_t* dst_idx,
+                                 int n, size_t row_bytes, uint8_t* d_draft_emb) {
+    if (n <= 0 || row_bytes == 0) return;
+    const size_t n4 = row_bytes / 4;
+    q.parallel_for(sycl::range<2>(static_cast<size_t>(n), n4), [=](sycl::id<2> id) {
+        const int i = static_cast<int>(id[0]);
+        const size_t k = id[1];
+        const int row = dst_idx[i];
+        if (row < 0) return;
+        const uint32_t* s = reinterpret_cast<const uint32_t*>(src_rows + static_cast<size_t>(i) * row_bytes);
+        uint32_t* d = reinterpret_cast<uint32_t*>(d_draft_emb + static_cast<size_t>(row) * row_bytes);
+        d[k] = s[k];
+    });
+}
+
 // -----------------------------------------------------------------------------
 // 1. Resident-masked top-K router for Hot-64 MXFP4 MTP experts (E = 512, K <= 10)
 // -----------------------------------------------------------------------------

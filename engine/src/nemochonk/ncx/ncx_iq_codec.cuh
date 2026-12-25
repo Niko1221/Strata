@@ -86,14 +86,17 @@ namespace iqtab {
 #if defined(__CUDACC__) || defined(STRATA_USE_HIP)
 
 __device__ __forceinline__ uint16_t iq_rd16(const uint8_t* p) {
-    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+    return *reinterpret_cast<const uint16_t*>(p);
 }
 
 __device__ __forceinline__ uint32_t iq_rd32(const uint8_t* p) {
-    return static_cast<uint32_t>(p[0]) |
-           (static_cast<uint32_t>(p[1]) << 8) |
-           (static_cast<uint32_t>(p[2]) << 16) |
-           (static_cast<uint32_t>(p[3]) << 24);
+    const uint16_t* q = reinterpret_cast<const uint16_t*>(p);
+    return static_cast<uint32_t>(q[0]) | (static_cast<uint32_t>(q[1]) << 16);
+}
+
+// 100% bit-exact parity sign byte for 7-bit IQ2/IQ3 sign index (replaces ksigns_iq2xs[s7] LUT load).
+__device__ __forceinline__ uint8_t iq_sign_byte(uint32_t s7) {
+    return static_cast<uint8_t>(s7 | ((__popc(s7) & 1u) << 7));
 }
 
 __device__ __forceinline__ float iq_fp16(uint16_t bits) {
@@ -436,7 +439,7 @@ __device__ __forceinline__ void iq_decode_lane(const uint8_t* __restrict__ sb, i
         const uint32_t aux = iq_rd32(gidx + 4);
         out.s0 = d * (0.5f + static_cast<float>(aux >> 28)) * 0.25f;
         const uint64_t gval = __ldg(&iqtab::iq2xxs_grid[gidx[sub]]);
-        const uint8_t sgn = __ldg(&iqtab::ksigns_iq2xs[(aux >> (7 * sub)) & 127u]);
+        const uint8_t sgn = iq_sign_byte((aux >> (7 * sub)) & 127u);
         out.w0 = static_cast<int>(iq_neg_bytes(static_cast<uint32_t>(gval), iq_sign_mask4(sgn & 0xFu)));
         out.w1 = static_cast<int>(iq_neg_bytes(static_cast<uint32_t>(gval >> 32), iq_sign_mask4(sgn >> 4)));
     } else if constexpr (CODE == DC_IQ2_XS) {
@@ -445,7 +448,7 @@ __device__ __forceinline__ void iq_decode_lane(const uint8_t* __restrict__ sb, i
         out.s0 = d * (0.5f + static_cast<float>((sub < 2) ? (scb & 0x0Fu) : (scb >> 4))) * 0.25f;
         const uint16_t qw = iq_rd16(sb + 2 + lane * 2);
         const uint64_t gval = __ldg(&iqtab::iq2xs_grid[qw & 511u]);
-        const uint8_t sgn = __ldg(&iqtab::ksigns_iq2xs[qw >> 9]);
+        const uint8_t sgn = iq_sign_byte(qw >> 9);
         out.w0 = static_cast<int>(iq_neg_bytes(static_cast<uint32_t>(gval), iq_sign_mask4(sgn & 0xFu)));
         out.w1 = static_cast<int>(iq_neg_bytes(static_cast<uint32_t>(gval >> 32), iq_sign_mask4(sgn >> 4)));
     } else if constexpr (CODE == DC_IQ2_S) {
@@ -462,7 +465,7 @@ __device__ __forceinline__ void iq_decode_lane(const uint8_t* __restrict__ sb, i
         const float d = iq_fp16(iq_rd16(sb));
         const uint32_t aux = iq_rd32(sb + 66 + ib * 4);
         out.s0 = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
-        const uint8_t sgn = __ldg(&iqtab::ksigns_iq2xs[(aux >> (7 * sub)) & 127u]);
+        const uint8_t sgn = iq_sign_byte((aux >> (7 * sub)) & 127u);
         const uint32_t g0 = __ldg(&iqtab::iq3xxs_grid[sb[2 + lane * 2 + 0]]);
         const uint32_t g1 = __ldg(&iqtab::iq3xxs_grid[sb[2 + lane * 2 + 1]]);
         out.w0 = static_cast<int>(iq_neg_bytes(g0, iq_sign_mask4(sgn & 0xFu)));
