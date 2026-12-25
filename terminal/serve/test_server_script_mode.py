@@ -41,7 +41,9 @@ class ScriptMode(unittest.TestCase):
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         with tempfile.TemporaryDirectory() as d:
-            p = subprocess.Popen([sys.executable, str(SERVER), "--engine", "mock", "--host", "127.0.0.1", "--port", str(port)], cwd=d, env=clean_env(),
+            # Own the server PID directly. Terminating the Windows venv launcher leaves the server holding d open.
+            python = getattr(sys, "_base_executable", sys.executable) if os.name == "nt" else sys.executable
+            p = subprocess.Popen([python, str(SERVER), "--engine", "mock", "--host", "127.0.0.1", "--port", str(port)], cwd=d, env=clean_env(),
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             try:
                 status = None

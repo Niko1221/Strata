@@ -115,7 +115,11 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     conversation_cache_view,
     FATAL_PREFIXES,
     parallel_args as batch_parallel_args,
+    cpu_isa_words,
     engine_arch_note,
+    engine_crashed,
+    engine_exit_words,
+    start_exit_note,
     EngineClosing,
     EngineDied,
     HIP_IGPU_ARCHS,
@@ -834,82 +838,6 @@ def start_log_tail(log: str | None, offset: int, n: int = 20) -> str:
     if not lines:
         return ""
     return "\nthe engine log's last lines:\n" + "\n".join("  " + x for x in lines)
-
-
-# Windows NTSTATUS exit codes of a process the system ended (a crash, not an error the engine reported)
-_WIN_CRASH = {0xC000001D: "illegal instruction (the CPU lacks an instruction the program uses)",
-              0xC0000005: "access violation", 0xC0000409: "stack buffer overrun / fast-fail",
-              0xC0000135: "a DLL the program needs was not found", 0xC0000139: "entry point not found in a DLL",
-              0xC0000142: "a DLL failed to initialize", 0xC000007B: "bad image (32-bit / 64-bit mix-up)",
-              0xC00000FD: "stack overflow", 0xC0000094: "integer division by zero", 0xC0000096: "privileged instruction"}
-
-
-def engine_exit_words(rc: int | None) -> str:
-    """What a process's exit status says, in words: "killed by signal 4 (SIGILL, Illegal instruction)" (a negative status
-    on Linux / macOS), a Windows NTSTATUS crash code, or "exit code N".  "" when there is no status."""
-    if rc is None:
-        return ""
-    if rc < 0 and os.name != "nt":
-        try:
-            sig = signal.Signals(-rc)
-            return f"killed by signal {-rc} ({sig.name}, {signal.strsignal(sig) or sig.name})"
-        except (ValueError, AttributeError):
-            return f"killed by signal {-rc}"
-    code = rc & 0xFFFFFFFF
-    if code in _WIN_CRASH:
-        return f"exit code 0x{code:08X}: {_WIN_CRASH[code]}"
-    if 0xC0000000 <= code < 0xD0000000:
-        return f"exit code 0x{code:08X} (a system error status)"
-    return f"exit code {rc}"
-
-
-def engine_crashed(rc: int | None) -> bool:
-    """True when the engine process was ended by the system (an illegal instruction, a bad memory access, the
-    out-of-memory killer, a missing DLL ...) rather than leaving by itself: nothing a second try fixes."""
-    if rc is None:
-        return False
-    if rc < 0 and os.name != "nt":
-        return -rc in {int(getattr(signal, n)) for n in ("SIGILL", "SIGSEGV", "SIGBUS", "SIGFPE", "SIGKILL")
-                       if hasattr(signal, n)}
-    return 0xC0000000 <= (rc & 0xFFFFFFFF) < 0xD0000000      # an NTSTATUS error code
-
-
-def cpu_isa_words() -> tuple:
-    """(text, missing): the CPU's model and which of AVX / AVX2 / FMA / F16C it reports (Linux: /proc/cpuinfo), and the
-    ones of those it lacks.  ("", []) where it cannot be read."""
-    try:
-        text = Path("/proc/cpuinfo").read_text(errors="replace")
-    except OSError:
-        return "", []
-    model = next((x.split(":", 1)[1].strip() for x in text.splitlines() if x.lower().startswith("model name")), "")
-    flags = next((x.split(":", 1)[1].split() for x in text.splitlines() if x.lower().startswith("flags")), [])
-    have = ", ".join(f"{f} {'yes' if f in flags else 'NO'}" for f in ("avx", "avx2", "fma", "f16c", "avx512f"))
-    missing = [f for f in ("avx", "avx2", "fma", "f16c") if f not in flags]
-    return f"{model or 'this CPU'} ({have})", missing
-
-
-def start_exit_note(rc: int | None, exe=None) -> str:
-    """The sentence the start error carries about how the engine process ended (the engine log is silent when the
-    system ends it): "" without a status, else a line, with the CPU's AVX flags after an illegal instruction."""
-    words = engine_exit_words(rc)
-    if not words:
-        return ""
-    note = f"\nthe engine process ended: {words}"
-    try:                                            # 0xC0000135: say which DLL (the loader prints nothing)
-        from serve.loader_diag import missing_note
-        note += missing_note(rc, exe)
-    except Exception:
-        pass
-    if rc is not None and ((rc < 0 and os.name != "nt" and -rc == int(getattr(signal, "SIGILL", 4))) or
-                           (rc & 0xFFFFFFFF) == 0xC000001D):
-        isa, missing = cpu_isa_words()
-        note += "\n  An illegal instruction: the engine ran an instruction this CPU cannot execute"
-        if isa and missing:
-            note += f" ({', '.join(m.upper() for m in missing)} missing; {isa})"
-        elif isa:
-            note += f"; the CPU reports AVX, AVX2, FMA and F16C ({isa}), so this is a bug in the engine"
-        note += ".  Please report it with the CPU model (github.com/Niko1221/Strata/issues)."
-    return note
 
 
 def start_log_marks(log: str | None, offset: int) -> list:
@@ -2524,7 +2452,8 @@ class StrataEngine:
         keys += StrataEngine._penalty_keys(sampling)
         seed = sampling.get("seed")
         if isinstance(seed, int) and seed == -1:        # standard convention: -1 asks for a fresh seed
-            seed = time.time_ns() & 0x7fffffffffffffff or 1
+            # Consecutive requests can share a clock tick on Windows.
+            seed = secrets.randbelow((1 << 63) - 1) + 1
         if isinstance(seed, int) and seed > 0:
             keys += f" seed={seed}"
         if hy4 or inkling:
