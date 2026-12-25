@@ -14854,7 +14854,6 @@ static void fused_gr_q8_width_selftest(int dev) {
     int fail_t = 0;
     std::vector<uint32_t> ref_mix(N), ref_rs(HC), ref_inj(HC), cur_mix(N), cur_rs(HC), cur_inj(HC);
     for (int T = 1; T <= max_t && ok; ++T) {
-        if (T > kFusedGrMaxT && !fused_gr_q8_wide()) break;
         std::vector<FusedGrArgs> a((size_t) T);
         for (int k = 0; k < T; ++k) {
             a[(size_t) k].R = d_R_in + (size_t) k * D;
