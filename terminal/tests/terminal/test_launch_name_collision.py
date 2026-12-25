@@ -22,7 +22,7 @@ def test_a_launch_under_another_models_name_is_refused():
     text = str(raised.value)
     assert "qwen3.8-flash-next-unsloth-ud-iq4_xs" in text
     assert "qwen4-35b-a3b-ud-iq4-xs" in text
-    assert "--name" in text
+    assert "--save-preset" in text and "--name" not in text      # the option `strata launch` has (it has no --name)
 
 
 def test_the_same_model_may_reuse_its_own_name():
