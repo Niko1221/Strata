@@ -118,6 +118,9 @@ def config_effort(cfg: dict | None) -> str | None:
 #: An engine that does not take the key ignores it (unknown GEN keys are ignored) and prints no such fields: nothing is reported then, never an invented number.
 MAX_DRAFT = 16384
 
+#: The start of every ERR line the engine prints before it ends itself because its expert helper (--rhelper) is gone or silent (ncx_rh.cu, RhLead::fail).
+HELPER_LOST = "the expert helper"
+
 
 def prediction_text(req) -> str | None:
     """The text of a request's `prediction` (`{"type": "content", "content": "text" | [{"type": "text", "text": "..."}]}`), None when there is none; a ValueError (a 400) when it is malformed."""

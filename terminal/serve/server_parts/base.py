@@ -148,6 +148,8 @@ def check_service_tier(req) -> None:
 
 
 HOLD_KEY = "_strata_hold"
+#: the random draws a sampled request used before its engine was lost (set by the server, never by a client)
+RNG_SKIP_KEY = "_strata_rng_skip"
 KEEP_CKPT_KEY = "_strata_keep_ckpt"     # Inkling: a later pass of one request - the engine keeps the slot's prompt-end checkpoint (ckpt=0; the server sets it)
 
 

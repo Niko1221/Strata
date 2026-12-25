@@ -11,6 +11,8 @@ stdout: `INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=N
 stdin: `GEN <max_new> [temperature=|temp=] [top_p=] [min_p=] [top_k=] [seed=] [prefill=1] <id,id,...>`; an unknown key=value is ignored, as the real one ignores it; `STOP`, `QUIT` / `EXIT`.
 NEMOCHONK_MOCK_PREDICT=1 is the nc/fastmtp engine (ncx_serve.inc): it takes the GEN key `predict=<ids>` (greedy requests only) and its DONE is 12 numbers long:
 `... <finish> 0 0 <reused> <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>`.  Without it the mock is the PR engine (8 fields, `predict=` ignored like any unknown key).
+--lose-helper FILE: a JSON list, one entry per request in turn over all runs of the mock (FILE is rewritten): the tokens after which the expert helper is lost (0: while the prompt is read,
+null: not lost).  The engine then says so and exits with code 7, as ncx does.  With it, a prompt that ends with the start of the script gets the rest of the script, as from a real model.
 --script FILE is a JSON list of ids (or a list of such lists, one per request in turn, the last one repeating), --record FILE keeps every GEN line, --delay S waits between tokens (cancel tests).
 """
 from __future__ import annotations
@@ -26,7 +28,7 @@ KNOWN = {"--serve": 0, "--info": 0, "--bench": 0, "--version": 0, "--model": 1, 
          "--peer-device": 1, "--peer-direct": 1, "--peer-auto": 1, "--split": 1, "--ctx": 1, "--chunk": 1, "--vram-experts-gb": 1, "--vram-reserve-gb": 1, "--elastic": 1, "--kv-init": 1,
          "--kv": 1, "--promote": 1, "--expert-profile": 1, "--overlap": 1, "--cpu-threads": 1, "--temp": 1, "--top-p": 1, "--min-p": 1, "--top-k": 1, "--seed": 1, "--mtp": 1, "--mtp-dir": 1,
          "--mtp-gguf": 1, "--mtp-depth": 1, "--mtp-adaptive": 1, "--cuda-graph": 1, "--mtp-sample": 1, "--mmproj": 1, "--image": 1, "--lookup": 1, "--lookup-max-t": 1, "--dump-taps": 1,
-         "--pp": 1, "--tg": 1, "--repeats": 1, "--port": 1, "--host": 1, "--served-model-name": 1, "--script": 1, "--record": 1, "--delay": 1,
+         "--pp": 1, "--tg": 1, "--repeats": 1, "--port": 1, "--host": 1, "--served-model-name": 1, "--script": 1, "--record": 1, "--delay": 1, "--lose-helper": 1,
          # the flags of the ncx pack runtime (nc/cuda): memory (Computer use rule), pictures, drafting, prefix reuse
          "--ram-gib": 1, "--vram-gib": 1, "--vram-gib1": 1, "--dmtp5": 1, "--vision": 1, "--vision-mode": 1, "--prefix-cache": 1, "--max-ckpts": 1, "--cpu-experts": 1}
 EOS_ID = 2
@@ -187,6 +189,20 @@ def main(argv=None) -> int:
             say(f"RESUME {reused}")
         script = scripts[min(n_req, len(scripts) - 1)] if scripts else [ord("o"), ord("k"), EOS_ID]
         n_req += 1
+        lose = None
+        if "--lose-helper" in opts:
+            with open(opts["--lose-helper"], encoding="utf-8") as f:
+                left = json.load(f)
+            lose = left.pop(0) if left else None
+            with open(opts["--lose-helper"], "w", encoding="utf-8") as f:
+                json.dump(left, f)
+            script = script[next((k for k in range(min(len(script), len(ids)), 0, -1) if ids[-k:] == script[:k]), 0):]
+
+        def helper_lost() -> int:
+            say("ERR the expert helper (process 1) is gone")
+            return 7
+        if lose == 0:
+            return helper_lost()
         t0 = time.monotonic()
         done_to, stopped = reused, False
         while done_to < len(ids):
@@ -212,6 +228,8 @@ def main(argv=None) -> int:
                 break
             say(f"T {tok}")
             made += 1
+            if made == lose:
+                return helper_lost()
             if tok == EOS_ID:
                 finish = "stop"
                 break

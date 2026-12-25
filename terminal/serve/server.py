@@ -94,6 +94,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     FIT_MIN_ROOM,
     HIGH_EFFORT,
     HOLD_KEY,
+    RNG_SKIP_KEY,
     SERVICE_TIER_REPORTED,
     check_service_tier,
     IMAGE_PAD,
@@ -213,6 +214,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     EngineSilent,
     EngineStarting,
     EngineStuck,
+    ExpertHelperLost,
     FATAL_PREFIXES,
     GpuBusy,
     HIP_IGPU_ARCHS,
@@ -1548,7 +1550,13 @@ class StrataEngine:
             rc = self.exit_code()
         status = engine_exit_words(rc) if rc is not None else "process exited; status unavailable"
         tail = self._crash_tail()
-        return EngineDied(f"the engine stopped unexpectedly ({status})" + (f": {tail}" if tail else ""))
+        kind = ExpertHelperLost if self._helper_lost(proc) else EngineDied
+        return kind(f"the engine stopped unexpectedly ({status})" + (f": {tail}" if tail else ""))
+
+    def _helper_lost(self, proc=None) -> bool:
+        """The engine ended itself because its expert helper is gone (a request sent to it just then is lost the same way)."""
+        return (getattr(self, "nemochonk_engine", False) and (proc is None or proc is self.proc)
+                and str(getattr(self, "last_err", None) or "").startswith(nemochonk_kind.HELPER_LOST))
 
     def unload(self):
         """Release GPU/RAM between requests, retaining the spawn config for automatic reloading."""
@@ -1790,6 +1798,9 @@ class StrataEngine:
                 keys += f" seed={seed}"
             elif sampled and (seed is None or (isinstance(seed, int) and not isinstance(seed, bool) and seed <= 0)):
                 keys += f" seed={secrets.randbelow(0x7fffffff - 1) + 1}"
+            skip = sampling.get(RNG_SKIP_KEY)
+            if sampled and isinstance(skip, int) and skip > 0:
+                keys += f" rng_skip={skip}"
             predict = sampling.get("strata_predict")                            # a predicted output (OpenAI `prediction`): the engine's speculative decoding is greedy only, so a sampled request does not carry it
             if "temperature=" not in keys and isinstance(predict, list) and predict and all(isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in predict):
                 keys += " predict=" + ",".join(str(t) for t in predict)
@@ -3643,6 +3654,14 @@ class StrataEngine:
                 elif line.startswith("ERR"):
                     done = True
                     self._raise_if_fatal_gpu(line)
+                    if getattr(self, "nemochonk_engine", False) and line[4:].startswith(nemochonk_kind.HELPER_LOST):
+                        try:
+                            proc0.wait(timeout=20)        # it ends right after this line: the restart must not find it alive
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                        if self.proc is proc0:
+                            self.ended = True
+                        raise ExpertHelperLost(line[4:].strip())
                     self._swallow_trailing_done(lines_q)  # an engine that ended the request on ERR may still print its DONE
                     raise ValueError(self._err_message(line[4:].strip()))
         finally:
@@ -7959,6 +7978,9 @@ class Service:
         ltail = ""                                      # the last characters written (reasoning_soft_landing)
         answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
         nf_retried = False                              # #879: the request was sent again after non-finite logits
+        if sampling and RNG_SKIP_KEY in sampling:       # never a client's
+            sampling = {k: v for k, v in sampling.items() if k != RNG_SKIP_KEY}
+        helper_resumed, rng_skip = False, 0             # an expert helper was lost and the request went on once; the next pass's used draws
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
@@ -8122,6 +8144,8 @@ class Service:
                             for tid in ban_ids:
                                 merged_bias[tid] = -100.0
                             pass_sampling = {**(pass_sampling or {}), "logit_bias": merged_bias}
+                        if rng_skip:
+                            pass_sampling, rng_skip = {**(pass_sampling or {}), RNG_SKIP_KEY: rng_skip}, 0
                         pass_n += 1
                         pass_max = 1 if was_banned_step else (max_new - n)
                         if emb and self.inkling:
@@ -8132,6 +8156,7 @@ class Service:
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                         note = False                    # the landing note is due (reasoning_soft_landing)
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
+                        helper_lost = None              # the engine ended this pass because its expert helper is gone
                         opens = False                   # the thinking is over: write the forced call's opening
                         try:
                             # A value the frontend holds back (a tool call's array or object argument is sent
@@ -8250,6 +8275,12 @@ class Service:
                                         break
                         except EngineNonFinite:
                             nonfinite = True
+                        except ExpertHelperLost as e:
+                            if helper_resumed or par or emb:
+                                finish = "error"
+                                self._say_died(e)
+                                raise
+                            helper_lost = e
                         except EngineDied as e:
                             finish = "error"
                             self._say_died(e)
@@ -8278,6 +8309,27 @@ class Service:
                             segment_done = getattr(self.engine, "last", None)
                             if segment_done is not None and segment_done is not segment_before:
                                 segments.append(dict(segment_done, pass_n=pass_n))   # #7430: which pass of this request it is
+                        if helper_lost is not None:
+                            # Start the engine again (it runs without the helper when that is gone) and go on: the next pass's prompt is this one
+                            # plus the tokens written, as for a wrap-up.  The parser, the stop strings and the counts go on where they are.
+                            if cancel.is_set():
+                                break
+                            helper_resumed = True
+                            print(f"[strata] {helper_lost}: starting the engine again and going on with the request after {n} tokens", flush=True)
+                            yield "ping", None
+                            try:
+                                self.ensure_loaded()
+                            except Exception:
+                                finish = "error"
+                                raise
+                            if cancel.is_set():         # the client left while the engine started
+                                break
+                            if n >= max_new:
+                                break
+                            prompt = prompt + seg
+                            rng_skip = len(seg)
+                            ban_next_one = was_banned_step and not seg
+                            continue
                         if nonfinite and not cancel.is_set():
                             # #879: the engine emitted none of the poisoned window's tokens and reads its next prompt
                             # from token 0.  Nothing sent yet: the same request once more, unseen by the client
