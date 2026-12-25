@@ -787,7 +787,8 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         return;
     }
     // KQ matches the ggml AVX2/FMA dot; other builds keep their own singleton arithmetic.
-    if (kq && (f.gu_type == 12 || f.gu_type == 14) && nt >= 2 &&
+    static const bool kq_zen3 = [] { const char* v = std::getenv("STRATA_KQ256_ZEN3"); return v != nullptr && v[0] == '1'; }();
+    if (kq && f.tail_off == 0 && (f.gu_type == 12 || f.gu_type == 14 || (kq_zen3 && (f.gu_type == 10 || f.gu_type == 11))) && nt >= 2 &&
         (Arithmetic == NativeArithmetic::Default || (flavour_avx2()))) {   // one token: ggml's own dot below (the same bits, less overhead)
         kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
@@ -961,8 +962,10 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         kq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1, rdna23_cpu);
         return;
     }
-    if (cpu_avx2_ok() && kq && nt >= 2 && (f.d_type == 7 || f.d_type == 8 || f.d_type == 14) &&
-        (Arithmetic == NativeArithmetic::Default || (flavour_avx2()))) {   // Q5_1 / Q8_0 / Q6_K down: bit-exact, any group size
+    static const bool kq_zen3 = [] { const char* v = std::getenv("STRATA_KQ256_ZEN3"); return v != nullptr && v[0] == '1'; }();
+    if (cpu_avx2_ok() && kq && f.tail_off == 0 && nt >= 2 &&
+        (f.d_type == 7 || f.d_type == 8 || f.d_type == 14 || (kq_zen3 && (f.d_type == 10 || f.d_type == 11))) &&
+        (Arithmetic == NativeArithmetic::Default || (flavour_avx2()))) {   // Q5_1 / Q8_0 / Q6_K (+ Zen3 Q2_K / Q3_K) down: bit-exact, any group size
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }

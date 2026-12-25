@@ -89,6 +89,8 @@ void bf16_rows_dot(const uint16_t* w, int rows, int cols, const float* x, float*
 void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
     if (kqd::kq256_zen3_enabled()) {
+        if (type == 10) { kqd::q2k_gu_rows_zen3(blob, gu_row, up_off, n, act, nt, ff, r0, r1); return; }
+        if (type == 11) { kqd::q3k_gu_rows_zen3(blob, gu_row, up_off, n, act, nt, ff, r0, r1); return; }
         if (type == 12) { kqd::q4k_gu_rows_zen3(blob, gu_row, up_off, n, act, nt, ff, r0, r1); return; }
         if (type == 14) { kqd::q6k_gu_rows_zen3(blob, gu_row, up_off, n, act, nt, ff, r0, r1); return; }
     }
@@ -107,6 +109,8 @@ void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
     if (kqd::kq256_zen3_enabled()) {
+        if (type == 10) { kqd::q2k_rows_zen3(w, row_bytes, n, act, nt, out, r0, r1); return; }
+        if (type == 11) { kqd::q3k_rows_zen3(w, row_bytes, n, act, nt, out, r0, r1); return; }
         if (type == 12) { kqd::q4k_rows_zen3(w, row_bytes, n, act, nt, out, r0, r1); return; }
         if (type == 14) { kqd::q6k_rows_zen3(w, row_bytes, n, act, nt, out, r0, r1); return; }
     }

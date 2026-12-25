@@ -22,7 +22,7 @@ bool kq256_zen3_enabled() {
     }();
     return on;
 }
-static_assert(sizeof(block_q4_K) == 144 && sizeof(block_q6_K) == 210 && sizeof(block_q5_1) == 24 && sizeof(block_q8_0) == 34 && sizeof(block_q8_K) == 292 && sizeof(block_q8_1) == 36,
+static_assert(sizeof(block_q2_K) == 84 && sizeof(block_q3_K) == 110 && sizeof(block_q4_K) == 144 && sizeof(block_q6_K) == 210 && sizeof(block_q5_1) == 24 && sizeof(block_q8_0) == 34 && sizeof(block_q8_K) == 292 && sizeof(block_q8_1) == 36,
               "block layouts of the format spec");
 
 namespace {
@@ -58,6 +58,180 @@ inline __m256 acc_step(__m256 acc, float D, __m256i lanes) { return _mm256_fmadd
 //     madd loop stays inside AVX2's 16 YMM registers without spilling w[8]/scv[8]; FP32 acc_step order is unchanged.
 //   * Q5_1: single weight pass up to NT=8 (eliminates the stock t0 += 4 double weight read for nt=5..8).
 namespace {
+
+template<int NT>
+inline void q2k_dot_zen3_t(const uint8_t* xr, int nb, const void* const* act, float* res) {
+    const __m256i m3 = _mm256_set1_epi8(3);
+    const __m128i m4 = _mm_set1_epi8(0x0f);
+    const __m256i pick = _mm256_set_epi8(3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2,
+                                         1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0);
+    alignas(32) __m256 acc[NT];
+    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* xb = xr + (size_t)i * 84;
+        if (i + 4 < nb) {
+            _mm_prefetch((const char*)(xb + 4 * 84), _MM_HINT_T0);
+            _mm_prefetch((const char*)(xb + 4 * 84 + 64), _MM_HINT_T0);
+        }
+        const __m128i mins_and_scales = _mm_loadu_si128((const __m128i*)xb);
+        const __m256i mins = _mm256_cvtepi8_epi16(_mm_and_si128(_mm_srli_epi16(mins_and_scales, 4), m4));
+        alignas(32) int16_t sc16[16];
+        _mm256_store_si256((__m256i*)sc16, _mm256_cvtepi8_epi16(_mm_and_si128(mins_and_scales, m4)));
+
+        const float dw = h2f(ld16(xb + 80));
+        const float dm = h2f(ld16(xb + 82));
+        const size_t yoff = (size_t)i * 292;
+
+        // Match dot_q2_K_q8_K: accumulate dmin * bsums first, then d * sumi.
+        for (int t = 0; t < NT; ++t) {
+            const uint8_t* yb = (const uint8_t*)act[t] + yoff;
+            const float dmin = -ldf(yb) * dm;
+            const __m256i prod = _mm256_madd_epi16(mins, ld256(yb + 260));
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dmin), _mm256_cvtepi32_ps(prod), acc[t]);
+        }
+
+        __m256i s[NT];
+        for (int t = 0; t < NT; ++t) s[t] = _mm256_setzero_si256();
+
+        for (int j = 0; j < 2; ++j) {
+            const __m256i q2bits = ld256(xb + 16 + 32 * j);
+            const size_t base = yoff + 4 + (size_t)(128 * j);
+            {
+                const __m256i w0 = _mm256_and_si256(q2bits, m3);
+                int32_t pr; std::memcpy(&pr, &sc16[8 * j + 0], 4);
+                const __m256i sc = _mm256_shuffle_epi8(_mm256_set1_epi32(pr), pick);
+                for (int t = 0; t < NT; ++t)
+                    s[t] = _mm256_add_epi32(s[t], madd_group(w0, ld256((const uint8_t*)act[t] + base + 0), sc));
+            }
+            {
+                const __m256i w1 = _mm256_and_si256(_mm256_srli_epi16(q2bits, 2), m3);
+                int32_t pr; std::memcpy(&pr, &sc16[8 * j + 2], 4);
+                const __m256i sc = _mm256_shuffle_epi8(_mm256_set1_epi32(pr), pick);
+                for (int t = 0; t < NT; ++t)
+                    s[t] = _mm256_add_epi32(s[t], madd_group(w1, ld256((const uint8_t*)act[t] + base + 32), sc));
+            }
+            {
+                const __m256i w2 = _mm256_and_si256(_mm256_srli_epi16(q2bits, 4), m3);
+                int32_t pr; std::memcpy(&pr, &sc16[8 * j + 4], 4);
+                const __m256i sc = _mm256_shuffle_epi8(_mm256_set1_epi32(pr), pick);
+                for (int t = 0; t < NT; ++t)
+                    s[t] = _mm256_add_epi32(s[t], madd_group(w2, ld256((const uint8_t*)act[t] + base + 64), sc));
+            }
+            {
+                const __m256i w3 = _mm256_and_si256(_mm256_srli_epi16(q2bits, 6), m3);
+                int32_t pr; std::memcpy(&pr, &sc16[8 * j + 6], 4);
+                const __m256i sc = _mm256_shuffle_epi8(_mm256_set1_epi32(pr), pick);
+                for (int t = 0; t < NT; ++t)
+                    s[t] = _mm256_add_epi32(s[t], madd_group(w3, ld256((const uint8_t*)act[t] + base + 96), sc));
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            const float d = ldf((const uint8_t*)act[t] + yoff) * dw;
+            acc[t] = acc_step(acc[t], d, s[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = tree8(acc[t]);
+}
+
+template<int NT>
+inline void q3k_dot_zen3_t(const uint8_t* xr, int nb, const void* const* act, float* res) {
+    const __m256i m3 = _mm256_set1_epi8(3);
+    const __m128i m32 = _mm_set1_epi8(32);
+    const uint32_t kmask1 = 0x03030303u;
+    const uint32_t kmask2 = 0x0f0f0f0fu;
+    const __m256i pick = _mm256_set_epi8(3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2,
+                                         1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0);
+    alignas(32) __m256 acc[NT];
+    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* xb = xr + (size_t)i * 110;
+        if (i + 3 < nb) {
+            _mm_prefetch((const char*)(xb + 3 * 110), _MM_HINT_T0);
+            _mm_prefetch((const char*)(xb + 3 * 110 + 64), _MM_HINT_T0);
+        }
+        const uint32_t a0 = ld32(xb + 96), a1 = ld32(xb + 100), a2 = ld32(xb + 104);
+        __m128i scales128 = _mm_set_epi32(
+            (int)(((a1 >> 4) & kmask2) | (((a2 >> 6) & kmask1) << 4)),
+            (int)(((a0 >> 4) & kmask2) | (((a2 >> 4) & kmask1) << 4)),
+            (int)((a1 & kmask2) | (((a2 >> 2) & kmask1) << 4)),
+            (int)((a0 & kmask2) | (((a2 >> 0) & kmask1) << 4)));
+        scales128 = _mm_sub_epi8(scales128, m32);
+        alignas(32) int16_t sc16[16];
+        _mm256_store_si256((__m256i*)sc16, _mm256_cvtepi8_epi16(scales128));
+
+        const __m256i hbits = ld256(xb);
+        const size_t yoff = (size_t)i * 292;
+        __m256i s[NT];
+        for (int t = 0; t < NT; ++t) s[t] = _mm256_setzero_si256();
+
+        for (int j = 0; j < 2; ++j) {
+            const __m256i qb = ld256(xb + 32 + 32 * j);
+            const size_t base = yoff + 4 + (size_t)(128 * j);
+            for (int k = 0; k < 4; ++k) {
+                const int b = 4 * j + k;
+                const __m256i wl = _mm256_and_si256(_mm256_srli_epi16(qb, 2 * k), m3);
+                const __m256i hm = _mm256_andnot_si256(hbits, _mm256_set1_epi8((char)(1u << b)));
+                const __m256i wh = (b <= 2) ? _mm256_slli_epi16(hm, 2 - b) : _mm256_srli_epi16(hm, b - 2);
+                int32_t pr; std::memcpy(&pr, &sc16[2 * b], 4);
+                const __m256i sc = _mm256_shuffle_epi8(_mm256_set1_epi32(pr), pick);
+                const size_t aoff = base + (size_t)(32 * k);
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i q8 = ld256((const uint8_t*)act[t] + aoff);
+                    const __m256i p = _mm256_sub_epi16(_mm256_maddubs_epi16(wl, q8), _mm256_maddubs_epi16(wh, q8));
+                    s[t] = _mm256_add_epi32(s[t], _mm256_madd_epi16(sc, p));
+                }
+            }
+        }
+        const float dw = h2f(ld16(xb + 108));
+        for (int t = 0; t < NT; ++t) {
+            const float d = ldf((const uint8_t*)act[t] + yoff) * dw;
+            acc[t] = acc_step(acc[t], d, s[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = tree8(acc[t]);
+}
+
+template<int NT>
+inline void q2k_gu_chunk_zen3(const uint8_t* blob, size_t gu_row, size_t up_off, int nb, const void* const* act,
+                              float* const* ff, int r0, int r1) {
+    float g[NT], u[NT];
+    for (int r = r0; r < r1; ++r) {
+        q2k_dot_zen3_t<NT>(blob + (size_t)r * gu_row, nb, act, g);
+        q2k_dot_zen3_t<NT>(blob + up_off + (size_t)r * gu_row, nb, act, u);
+        for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+    }
+}
+
+template<int NT>
+inline void q2k_rows_chunk_zen3(const uint8_t* w, size_t row_bytes, int nb, const void* const* act,
+                                float* const* out, int r0, int r1) {
+    float s[NT];
+    for (int r = r0; r < r1; ++r) {
+        q2k_dot_zen3_t<NT>(w + (size_t)r * row_bytes, nb, act, s);
+        for (int t = 0; t < NT; ++t) out[t][r] = s[t];
+    }
+}
+
+template<int NT>
+inline void q3k_gu_chunk_zen3(const uint8_t* blob, size_t gu_row, size_t up_off, int nb, const void* const* act,
+                              float* const* ff, int r0, int r1) {
+    float g[NT], u[NT];
+    for (int r = r0; r < r1; ++r) {
+        q3k_dot_zen3_t<NT>(blob + (size_t)r * gu_row, nb, act, g);
+        q3k_dot_zen3_t<NT>(blob + up_off + (size_t)r * gu_row, nb, act, u);
+        for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+    }
+}
+
+template<int NT>
+inline void q3k_rows_chunk_zen3(const uint8_t* w, size_t row_bytes, int nb, const void* const* act,
+                                float* const* out, int r0, int r1) {
+    float s[NT];
+    for (int r = r0; r < r1; ++r) {
+        q3k_dot_zen3_t<NT>(w + (size_t)r * row_bytes, nb, act, s);
+        for (int t = 0; t < NT; ++t) out[t][r] = s[t];
+    }
+}
 
 template<int NT>
 inline void q4k_dot_zen3_t(const uint8_t* xr, int nb, const void* const* act, float* res) {
@@ -463,6 +637,78 @@ void q8_0_dot_nt(const block_q8_0* x, int nb, const void* const* act, int nt, fl
             }
         }
         for (int t = 0; t < n; ++t) res[t0 + t] = tree8(acc[t]);
+    }
+}
+
+void q2k_gu_rows_zen3(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
+                      float* const* ff, int r0, int r1) {
+    const int nb = n / QK_K;
+    for (int t0 = 0; t0 < nt; t0 += 8) {
+        const int m = (nt - t0) < 8 ? (nt - t0) : 8;
+        switch (m) {
+            case 1: q2k_gu_chunk_zen3<1>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
+            case 2: q2k_gu_chunk_zen3<2>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
+            case 3: q2k_gu_chunk_zen3<3>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
+            case 4: q2k_gu_chunk_zen3<4>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
+            case 5: q2k_gu_chunk_zen3<5>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
+            case 6: q2k_gu_chunk_zen3<6>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
+            case 7: q2k_gu_chunk_zen3<7>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
+            default: q2k_gu_chunk_zen3<8>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
+        }
+    }
+}
+
+void q2k_rows_zen3(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+                   int r0, int r1) {
+    const int nb = n / QK_K;
+    for (int t0 = 0; t0 < nt; t0 += 8) {
+        const int m = (nt - t0) < 8 ? (nt - t0) : 8;
+        switch (m) {
+            case 1: q2k_rows_chunk_zen3<1>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+            case 2: q2k_rows_chunk_zen3<2>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+            case 3: q2k_rows_chunk_zen3<3>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+            case 4: q2k_rows_chunk_zen3<4>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+            case 5: q2k_rows_chunk_zen3<5>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+            case 6: q2k_rows_chunk_zen3<6>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+            case 7: q2k_rows_chunk_zen3<7>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+            default: q2k_rows_chunk_zen3<8>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+        }
+    }
+}
+
+void q3k_gu_rows_zen3(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
+                      float* const* ff, int r0, int r1) {
+    const int nb = n / QK_K;
+    for (int t0 = 0; t0 < nt; t0 += 8) {
+        const int m = (nt - t0) < 8 ? (nt - t0) : 8;
+        switch (m) {
+            case 1: q3k_gu_chunk_zen3<1>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
+            case 2: q3k_gu_chunk_zen3<2>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
+            case 3: q3k_gu_chunk_zen3<3>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
+            case 4: q3k_gu_chunk_zen3<4>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
+            case 5: q3k_gu_chunk_zen3<5>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
+            case 6: q3k_gu_chunk_zen3<6>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
+            case 7: q3k_gu_chunk_zen3<7>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
+            default: q3k_gu_chunk_zen3<8>(blob, gu_row, up_off, nb, act + t0, ff + t0, r0, r1); break;
+        }
+    }
+}
+
+void q3k_rows_zen3(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+                   int r0, int r1) {
+    const int nb = n / QK_K;
+    for (int t0 = 0; t0 < nt; t0 += 8) {
+        const int m = (nt - t0) < 8 ? (nt - t0) : 8;
+        switch (m) {
+            case 1: q3k_rows_chunk_zen3<1>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+            case 2: q3k_rows_chunk_zen3<2>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+            case 3: q3k_rows_chunk_zen3<3>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+            case 4: q3k_rows_chunk_zen3<4>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+            case 5: q3k_rows_chunk_zen3<5>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+            case 6: q3k_rows_chunk_zen3<6>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+            case 7: q3k_rows_chunk_zen3<7>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+            default: q3k_rows_chunk_zen3<8>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+        }
     }
 }
 
