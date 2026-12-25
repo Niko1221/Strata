@@ -4722,7 +4722,28 @@ void Engine::forward(const int* ids, int T) {
         }
     };
     const bool direct_pin_ok = tier.direct_pin && T <= 8 && !pp_on && !peer && taps_dir.empty() && !sub_cb;
+    static const float cache_bias = []() {
+        const char* v = std::getenv("NCX_CACHE_BIAS");
+        const float b = v ? (float)std::atof(v) : 0.0f;
+        if (std::isfinite(b) && b > 0.0f) {
+            std::fprintf(stderr, "[ncx] cache_bias=%.4f (VRAM-resident router tie-break, decode T<=8)\n", b);
+            std::fflush(stderr);
+            return b;
+        }
+        return 0.0f;
+    }();
     auto run_layer = [&](Layer& l) {
+        auto route_topk = [&](cudaStream_t st_cur) {
+            if (cache_bias > 0.0f && T <= 8 && !tier.full) {
+                tab_flush(l.moe_slot);
+                const ncx::ExpDesc* tab_l = d_tab_all ? (d_tab_all + (size_t)l.moe_slot * NEXP) : nullptr;
+                const uint8_t* peer_l = (peer && peer->own1_device()) ? (peer->own1_device() + (size_t)l.moe_slot * NEXP) : nullptr;
+                static_assert(NEXP <= 512 && TOPK <= 16, "k_ncx_biased_router_topk assumes E <= 512 and K <= 16");
+                ncx::launch_biased_router_topk(d_router, l.router_bias, tab_l, peer_l, cache_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, st_cur);
+            } else {
+                nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st_cur);
+            }
+        };
         hts(0);
         sh_early_done = false;
         normed_ready = false;
@@ -4807,7 +4828,7 @@ void Engine::forward(const int* ids, int T) {
                         std::swap(st, st2);
                     }
                 }
-                nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
+                route_topk(st);
             } else {
             if (use_wstep) {
                 if (l.mixer != 0) {
@@ -4842,7 +4863,7 @@ void Engine::forward(const int* ids, int T) {
             }
             if (!(dbgp & 16)) {
             bf16_linear(d_shortcut, l.gate, d_router, T, NEXP, H);
-            nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
+            route_topk(st);
             }
             }
             pmark("moe_router");
