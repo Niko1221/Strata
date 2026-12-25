@@ -65,9 +65,15 @@ export function createTaskService({ read, write, run, notify = () => {}, now = D
     // A new run replaces the last one's problem (error and the note that something needed a yes) and its dismissal, so the board only ever shows the newest.
     t.status = 'running'; t.lastRunAt = new Date(now()).toISOString(); t.error = null; t.attention = null; t.ackedAt = null; t.lastLine = null; t.finishedAt = null; t.files = [];
     t.nextRunAt = t.enabled ? nextRun(t, now()) : null; save();
-    const timeout = setTimeout(() => controller.abort(), timeoutMs); timeout.unref?.();
+    const deadline = new Error('Run timed out.');
+    const timeout = setTimeout(() => controller.abort(deadline), timeoutMs); timeout.unref?.();
     try { const result = await run(t, controller.signal); t.output = result.text.slice(0, 100000); t.demo = result.demo; t.attention = result.attention ?? null; t.lastLine = lastLine(result.text); t.files = Array.isArray(result.files) ? result.files.slice(0, 30) : []; t.status = 'done'; }
-    catch (e) { t.status = controller.signal.aborted ? 'cancelled' : 'error'; t.error = controller.signal.aborted ? 'Run stopped.' : String(e.message ?? e); }
+    catch (e) {
+      t.status = controller.signal.aborted ? 'cancelled' : 'error';
+      t.error = controller.signal.aborted
+        ? (controller.signal.reason === deadline ? deadline.message : 'Run stopped.')
+        : String(e.message ?? e);
+    }
     finally { t.finishedAt = new Date(now()).toISOString(); clearTimeout(timeout); controllers.delete(id); save(); try { notify(t); } catch { /* a notification is a courtesy */ } }
   }
   function remove(id) {
