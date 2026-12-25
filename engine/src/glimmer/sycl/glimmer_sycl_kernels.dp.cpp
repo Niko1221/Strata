@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 namespace strata::glimmer::sycl_kernels {
 
@@ -733,6 +734,97 @@ void launch_residual_rmsnorm(sycl::queue& q, float* res, const float* branch,
     });
 }
 
+// 6656 = 26 columns per lane in the existing 256-work-item reduction.
+// Retain both reductions and the residual in FP32. For prefill the next
+// projection can consume BF16 directly. Small verification windows keep
+// FP32 and quantize all 32-element blocks in parallel.
+template <bool Bf16> class KBmgResidual6656;
+template <typename Output>
+static void launch_bmg_residual_6656(sycl::queue& q, float* res, const float* branch,
+                                     const float* post_w, const float* next_w,
+                                     Output* dst, int T, float post_eps, float pre_eps) {
+    // Keep the two output formats distinct at compile time. The FP32 path
+    // preloads the residual and weights before the two workgroup reductions.
+    static_assert(std::is_same_v<Output, float> || std::is_same_v<Output, uint16_t>);
+    constexpr bool Bf16 = std::is_same_v<Output, uint16_t>;
+    constexpr int H = 6656, WG = 256, Count = H / WG;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sums(16, h);
+        h.parallel_for<KBmgResidual6656<Bf16>>(sycl::nd_range<1>(static_cast<size_t>(T) * WG, WG),
+#if GLIMMER_HAVE_GRF_PROP
+            sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
+#endif
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                const auto sg = it.get_sub_group();
+                const int tid = it.get_local_linear_id();
+                const int row = it.get_group_linear_id() * H;
+                const int lane = tid & 31, warp = tid >> 5;
+                auto inv_rms = [&](float sum, float eps, int base) {
+                    sum = sg32_sum(sg, sum);
+                    if (lane == 0) sums[base + warp] = sum;
+                    it.barrier(sycl::access::fence_space::local_space);
+                    if (warp == 0) {
+                        float total = lane < 8 ? sums[base + lane] : 0.0f;
+                        total = sg32_sum(sg, total);
+                        if (lane == 0) sums[base] = sycl::rsqrt(total / H + eps);
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                    return float(sums[base]);
+                };
+                float old[Count], post[Count], next[Count], value[Count];
+                if constexpr (!Bf16) {
+#pragma unroll
+                    for (int j = 0; j < Count; ++j) {
+                        const int i = tid + j * WG;
+                        old[j] = res[row + i];
+                        post[j] = post_w[i];
+                        next[j] = next_w[i];
+                    }
+                }
+                float bsum = 0.0f;
+#pragma unroll
+                for (int j = 0; j < Count; ++j) {
+                    value[j] = branch[row + tid + j * WG];
+                    bsum = sycl::fma(value[j], value[j], bsum);
+                }
+                const float binv = inv_rms(bsum, post_eps, 0);
+                float rsum = 0.0f;
+#pragma unroll
+                for (int j = 0; j < Count; ++j) {
+                    if constexpr (Bf16) {
+                        const int i = tid + j * WG;
+                        value[j] = res[row + i] + value[j] * binv * post_w[i];
+                    } else {
+                        value[j] = old[j] + value[j] * binv * post[j];
+                    }
+                    res[row + tid + j * WG] = value[j];
+                    rsum = sycl::fma(value[j], value[j], rsum);
+                }
+                const float rinv = inv_rms(rsum, pre_eps, 8);
+#pragma unroll
+                for (int j = 0; j < Count; ++j) {
+                    if constexpr (Bf16) {
+                        const int i = tid + j * WG;
+                        dst[row + i] = f32_to_bf16_bits_dev(value[j] * rinv * next_w[i]);
+                    } else {
+                        dst[row + tid + j * WG] = value[j] * rinv * next[j];
+                    }
+                }
+        });
+    });
+}
+
+void launch_bmg_residual_bf16_6656(sycl::queue& q, float* res, const float* branch,
+                                    const float* post_w, const float* next_w, uint16_t* dst, float* scratch,
+                                    int T, float post_eps, float pre_eps) {
+    if (launch_w2_residual_rmsnorm_q8_1(q, res, branch, post_w, next_w, scratch, nullptr,
+                                         T, 6656, post_eps, pre_eps)) {
+        launch_f32_to_bf16(q, scratch, dst, static_cast<int64_t>(T) * 6656);
+        return;
+    }
+    launch_bmg_residual_6656(q, res, branch, post_w, next_w, dst, T, post_eps, pre_eps);
+}
+
 void launch_residual_rmsnorm_q8_1(sycl::queue& q, float* res, const float* branch,
                                   const float* post_w, const float* next_w, float* out_norm,
                                   Q81BlockRaw* out_q8, int T, int n_embd, float post_eps, float pre_eps) {
@@ -845,6 +937,20 @@ void launch_attn_gate_quant_q8_1(sycl::queue& q, const float* attn_out, const fl
             }
             q81_quant_sg32_write(it.get_sub_group(), v, i & 31, y_q8 + (i >> 5));
         });
+}
+
+class KSwigluBf16;
+void launch_swiglu_bf16(sycl::queue& q, const float* gate, const float* up, uint16_t* dst, int n_total) {
+    if (n_total <= 0) return;
+    constexpr size_t wg = 256;
+    const size_t gs = ((static_cast<size_t>(n_total) + wg - 1) / wg) * wg;
+    q.parallel_for<KSwigluBf16>(sycl::nd_range<1>(gs, wg), [=](sycl::nd_item<1> it) {
+        const int i = static_cast<int>(it.get_global_linear_id());
+        if (i < n_total) {
+            const float g = gate[i];
+            dst[i] = f32_to_bf16_bits_dev((g / (1.0f + sycl::exp(-g))) * up[i]);
+        }
+    });
 }
 
 void launch_swiglu_inplace(sycl::queue& q, float* gate_io, const float* up, int n_total) {
