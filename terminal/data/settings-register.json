@@ -9492,6 +9492,37 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DF2_ATTN_F16",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dflash2.cu",
+     "line": 578,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-23",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-25",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in HIP packed-FP16 DFlash2 attention kernel for RDNA2/3 (default 0=OFF).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DF2_ATTN_MODE",
    "backends": [
     "cuda-hip",
