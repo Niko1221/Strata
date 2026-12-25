@@ -24562,6 +24562,105 @@
      "fn": "getenv"
     },
     {
+      "name": "STRATA_HY4_FLASH_DFLY_NO_WINDOW",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/hy4flash_gguf/dfly_loop.cpp",
+          "line": 204,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": "off",
+      "code_default": "0",
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "b12a49ffc",
+      "first_date": "2026-12-24",
+      "since": "",
+      "last_commit": "b12a49ffc",
+      "last_date": "2026-12-24",
+      "status": "keep",
+      "owner": "hy4-flash",
+      "note": "opt-in bypass of offload verification window requirement for DFly2.1 on partial expert tiers",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_HY4_FLASH_PEER_PROMOTE_HITS",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/hy4flash_gguf/forward.cu",
+          "line": 1254,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": "on",
+      "code_default": "4",
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "4a31dcea1",
+      "first_date": "2026-12-24",
+      "since": "",
+      "last_commit": "4a31dcea1",
+      "last_date": "2026-12-24",
+      "status": "keep",
+      "owner": "hy4-flash",
+      "note": "consecutive CUDA1 peer hits before allowing a hot expert to promote back to CUDA0",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_HY4_FLASH_SKIP_LAST_FFN",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/hy4flash_gguf/forward.cu",
+          "line": 5362,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": "off",
+      "code_default": "0",
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "0f2296f81",
+      "first_date": "2026-12-24",
+      "since": "",
+      "last_commit": "0f2296f81",
+      "last_date": "2026-12-24",
+      "status": "keep",
+      "owner": "hy4-flash",
+      "note": "opt-in skip of non-final prompt token FFN/MoE on the last trunk layer in prefill",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
      "file": "engine/src/hy4flash_gguf/forward.cu",
      "line": 3706,
      "backend": "cuda-hip",
