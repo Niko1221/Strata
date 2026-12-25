@@ -3995,9 +3995,9 @@ __global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* _
 #endif
 #endif   // !__HIPCC__ || !STRATA_HIP_GFX906 for resident_plan_warp_kernel
 
-#if !defined(__HIPCC__)
+#if !defined(__HIPCC__) || !defined(STRATA_HIP_GFX906)
 // Opt-in single-launch 65-CTA 0-ULP fused router GEMV (+ aux CTA) + top-8 (+ optional all-resident plan)
-// for q4_lite (N=2048, NE=256, K=8, NT in {1, 5, 6, 7, 8}; STRATA_ROUTER_FUSED=1).
+// for q4_lite (N=2048, NE=256, K=8, NT in 1..8; STRATA_ROUTER_FUSED=1).
 // - R=4 rows/CTA -> 64 router CTAs + 1 aux CTA = 65 CTAs (64 if w_aux == nullptr); 4x less X L2 traffic.
 // - Per-group device counter `ctr_` is zero-initialized once and reset to 0 by the last CTA before Phase 2.
 // - Last CTA reads logits with __ldcg (coherent L2 bypass of SM L1) for 100% CUDA-graph replay safety.
@@ -4021,7 +4021,11 @@ __device__ __forceinline__ int32_t topk_256x8_warp_cg(const float* STRATA_PDL_RE
     float values[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
+#if defined(__HIPCC__)
+        const float v = *(const volatile float*) (logits + lane + i * 32);
+#else
         const float v = __ldcg(logits + lane + i * 32);
+#endif
         values[i] = __isnanf(v) ? -3.402823466e+38f : (FAST_MATH ? ar_fast_ftz(v) : v);
     }
     float sel_logit = -3.402823466e+38f;
@@ -4074,8 +4078,8 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
     const unsigned long long* slot_off, long long blob,
     int32_t* pl_, long long capx, volatile uint32_t* plan_err,
     uint32_t* ctr_) {
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 700)
-    static_assert(NT == 1 || (NT >= 5 && NT <= 8), "router_gemv_and_plan_256x8_kernel: NT in {1, 5..8}");
+#if defined(__HIPCC__) || !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 700)
+    static_assert(NT >= 1 && NT <= 8, "router_gemv_and_plan_256x8_kernel: NT in 1..8");
     static_assert(R == 4, "router_gemv_and_plan_256x8_kernel: R=4 (65 CTAs)");
 
     const float* STRATA_PDL_RESTRICT x = x_;
@@ -4347,7 +4351,7 @@ __global__ void __launch_bounds__(256) router_gemv_and_plan_256x8_kernel(
     (void) slot_off; (void) blob; (void) pl_; (void) capx; (void) plan_err; (void) ctr_;
 #endif
 }
-#endif   // !__HIPCC__ for router_gemv_and_plan_256x8_kernel
+#endif   // !__HIPCC__ || !STRATA_HIP_GFX906 for router_gemv_and_plan_256x8_kernel
 #endif   // STRATA_Q4_OPT
 
 template <int NT>
@@ -5184,92 +5188,6 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
     else dispatch_n(std::false_type{});
     check("route_and_plan_256x8");
 }
-
-static bool router_gemv_and_plan_256x8_arch_ok() {
-    if (!strata::core::q4_opt_enabled()) return false;
-    static std::atomic<int> per_dev[64]{};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    int cur = per_dev[dev].load(std::memory_order_acquire);
-    if (cur == 0) {
-        cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
-        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
-        int major = 0;
-        cudaFuncAttributes fa{};
-        const bool ok =
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            strata::cc_major_of(major) >= 7 &&
-            cudaFuncGetAttributes(&fa, router_gemv_and_plan_256x8_kernel<1, 4, true>) == cudaSuccess &&
-            fa.ptxVersion >= 70 && fa.binaryVersion >= 70;
-        if (!ok) (void) cudaGetLastError();
-        if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&prev_mode);
-        cur = ok ? 1 : -1;
-        per_dev[dev].store(cur, std::memory_order_release);
-    }
-    return cur > 0;
-}
-
-bool router_gemv_and_plan_256x8_enabled() {
-    const char* v = std::getenv("STRATA_ROUTER_FUSED");
-    if (v == nullptr || v[0] == '\0' || std::atoi(v) == 0) return false;
-    return router_gemv_and_plan_256x8_arch_ok();
-}
-
-bool router_gemv_and_plan_256x8(const float* x, int64_t ldx, const uint16_t* w, float* logits, int64_t ldy,
-                                const uint16_t* w_aux, float* y_aux, int64_t ldy_aux,
-                                int32_t* ids, float* weights, int n_tok, bool do_plan,
-                                const int32_t* res_layer, const uint8_t* cache_base,
-                                const unsigned long long* slot_off, long long blob, int32_t* plan,
-                                long long capx, uint32_t* plan_err, uint32_t* ctr, void* stream) {
-    if (!router_gemv_and_plan_256x8_enabled()) return false;
-    if (!(n_tok == 1 || (n_tok >= 5 && n_tok <= 8))) return false;
-    if (!x || !w || !logits || !ids || !weights || !ctr || !stream) return false;
-    if (n_tok > 1 && ldy < 256) return false;
-    if ((ldx & 1) != 0 || (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || (reinterpret_cast<uintptr_t>(w) & 3u) != 0) return false;
-    if (w_aux != nullptr && (y_aux == nullptr || (reinterpret_cast<uintptr_t>(w_aux) & 3u) != 0)) return false;
-    if (do_plan && (!res_layer || !plan || capx < (long long) n_tok * 8)) return false;
-
-    cudaStream_t st = (cudaStream_t) stream;
-    const dim3 grid(w_aux != nullptr ? 65u : 64u);
-    const dim3 block(256u);
-    auto dispatch_t = [&](auto plan_tag, auto fm_tag) {
-        (void) plan_tag;
-        (void) fm_tag;
-        constexpr bool P = decltype(plan_tag)::value;
-        constexpr bool FM = decltype(fm_tag)::value;
-        switch (n_tok) {
-            case 1: launch_pdl(router_gemv_and_plan_256x8_kernel<1, 4, P, FM>, grid, block, 0, st,
-                               x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
-                               res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
-            case 5: launch_pdl(router_gemv_and_plan_256x8_kernel<5, 4, P, FM>, grid, block, 0, st,
-                               x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
-                               res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
-            case 6: launch_pdl(router_gemv_and_plan_256x8_kernel<6, 4, P, FM>, grid, block, 0, st,
-                               x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
-                               res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
-            case 7: launch_pdl(router_gemv_and_plan_256x8_kernel<7, 4, P, FM>, grid, block, 0, st,
-                               x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
-                               res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
-            default: launch_pdl(router_gemv_and_plan_256x8_kernel<8, 4, P, FM>, grid, block, 0, st,
-                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
-                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
-        }
-    };
-    if (do_plan) {
-        if (strata::core::ar_router_use_fast_math(true, strata::core::ar_router_exact_mode())) {
-            dispatch_t(std::true_type{}, std::true_type{});
-        } else {
-            dispatch_t(std::true_type{}, std::false_type{});
-        }
-    } else {
-        dispatch_t(std::false_type{}, std::true_type{});
-    }
-    check("router_gemv_and_plan_256x8");
-    return true;
-}
 #elif defined(STRATA_Q4_OPT)   // HIP: fused route_and_plan_256x8 on the R9700 (t1 + w64 LPT / vsort) and on the other wave32 cards
                                 // q4_opt_enabled() switches on (t1 / m4 / m8 / w64, as on CUDA); the router_gemv kernels are CUDA-only
 void mtp_greedy_select_prob(const float*, int, const int32_t*, const float*, int64_t, const int32_t*,
@@ -5331,6 +5249,107 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
     (void)slot_off; (void)blob; (void)plan; (void)capx; (void)stream; (void)plan_err;
 #endif
 }
+#endif
+#if defined(STRATA_Q4_OPT) && (!defined(__HIPCC__) || !defined(STRATA_HIP_GFX906))
+static bool router_gemv_and_plan_256x8_arch_ok() {
+    if (!strata::core::q4_opt_enabled()) return false;
+#if defined(__HIPCC__)
+    return hip_wave32_route_plan();
+#else
+    static std::atomic<int> per_dev[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int cur = per_dev[dev].load(std::memory_order_acquire);
+    if (cur == 0) {
+        cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
+        int major = 0;
+        cudaFuncAttributes fa{};
+        const bool ok =
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            strata::cc_major_of(major) >= 7 &&
+            cudaFuncGetAttributes(&fa, router_gemv_and_plan_256x8_kernel<1, 4, true>) == cudaSuccess &&
+            fa.ptxVersion >= 70 && fa.binaryVersion >= 70;
+        if (!ok) (void) cudaGetLastError();
+        if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&prev_mode);
+        cur = ok ? 1 : -1;
+        per_dev[dev].store(cur, std::memory_order_release);
+    }
+    return cur > 0;
+#endif
+}
+
+bool router_gemv_and_plan_256x8_enabled() {
+    const char* v = std::getenv("STRATA_ROUTER_FUSED");
+    if (v == nullptr || v[0] == '\0' || std::atoi(v) == 0) return false;
+    return router_gemv_and_plan_256x8_arch_ok();
+}
+
+bool router_gemv_and_plan_256x8(const float* x, int64_t ldx, const uint16_t* w, float* logits, int64_t ldy,
+                                const uint16_t* w_aux, float* y_aux, int64_t ldy_aux,
+                                int32_t* ids, float* weights, int n_tok, bool do_plan,
+                                const int32_t* res_layer, const uint8_t* cache_base,
+                                const unsigned long long* slot_off, long long blob, int32_t* plan,
+                                long long capx, uint32_t* plan_err, uint32_t* ctr, void* stream) {
+    if (!router_gemv_and_plan_256x8_enabled()) return false;
+    if (n_tok < 1 || n_tok > 8) return false;
+    if (!x || !w || !logits || !ids || !weights || !ctr || !stream) return false;
+    if (n_tok > 1 && ldy < 256) return false;
+    if ((ldx & 1) != 0 || (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || (reinterpret_cast<uintptr_t>(w) & 3u) != 0) return false;
+    if (w_aux != nullptr && (y_aux == nullptr || (reinterpret_cast<uintptr_t>(w_aux) & 3u) != 0)) return false;
+    if (do_plan && (!res_layer || !plan || capx < (long long) n_tok * 8)) return false;
+
+    cudaStream_t st = (cudaStream_t) stream;
+    const dim3 grid(w_aux != nullptr ? 65u : 64u);
+    const dim3 block(256u);
+    auto dispatch_t = [&](auto plan_tag, auto fm_tag) {
+        (void) plan_tag;
+        (void) fm_tag;
+        constexpr bool P = decltype(plan_tag)::value;
+        constexpr bool FM = decltype(fm_tag)::value;
+        switch (n_tok) {
+            case 1: launch_pdl(router_gemv_and_plan_256x8_kernel<1, 4, P, FM>, grid, block, 0, st,
+                               x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                               res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
+            case 2: launch_pdl(router_gemv_and_plan_256x8_kernel<2, 4, P, FM>, grid, block, 0, st,
+                               x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                               res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
+            case 3: launch_pdl(router_gemv_and_plan_256x8_kernel<3, 4, P, FM>, grid, block, 0, st,
+                               x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                               res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
+            case 4: launch_pdl(router_gemv_and_plan_256x8_kernel<4, 4, P, FM>, grid, block, 0, st,
+                               x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                               res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
+            case 5: launch_pdl(router_gemv_and_plan_256x8_kernel<5, 4, P, FM>, grid, block, 0, st,
+                               x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                               res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
+            case 6: launch_pdl(router_gemv_and_plan_256x8_kernel<6, 4, P, FM>, grid, block, 0, st,
+                               x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                               res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
+            case 7: launch_pdl(router_gemv_and_plan_256x8_kernel<7, 4, P, FM>, grid, block, 0, st,
+                               x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                               res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
+            default: launch_pdl(router_gemv_and_plan_256x8_kernel<8, 4, P, FM>, grid, block, 0, st,
+                                x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, ids, weights,
+                                res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err, ctr); break;
+        }
+    };
+    if (do_plan) {
+        if (strata::core::ar_router_use_fast_math(true, strata::core::ar_router_exact_mode())) {
+            dispatch_t(std::true_type{}, std::true_type{});
+        } else {
+            dispatch_t(std::true_type{}, std::false_type{});
+        }
+    } else {
+        dispatch_t(std::false_type{}, std::true_type{});
+    }
+    check("router_gemv_and_plan_256x8");
+    return true;
+}
+#elif defined(STRATA_Q4_OPT)
 bool router_gemv_and_plan_256x8_enabled() { return false; }
 bool router_gemv_and_plan_256x8(const float*, int64_t, const uint16_t*, float*, int64_t, const uint16_t*, float*, int64_t,
                                 int32_t*, float*, int, bool, const int32_t*, const uint8_t*, const unsigned long long*,
