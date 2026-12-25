@@ -47,5 +47,6 @@
   "et46": "Il motore installato è danneggiato (un file manca o è stato modificato), quindi non è stato avviato.",
   "et47": "Apri Impostazioni, Informazioni e premi Aggiorna motore: Strata scarica una copia pulita dal suo feed firmato, la verifica e sostituisce quella danneggiata. I tuoi modelli e le impostazioni sono conservati.",
   "et48": "Lo shard della tabella delle parole di questo modello (per_layer_token_embd.weight) è salvato in un formato che il motore non sa leggere.",
-  "et49": "Apri Dettagli per vedere il formato e quelli accettati dal motore, poi usa uno shard del modello in uno di quei formati per quella tabella (lo shard ufficiale funziona)."
+  "et49": "Apri Dettagli per vedere il formato e quelli accettati dal motore, poi usa uno shard del modello in uno di quei formati per quella tabella (lo shard ufficiale funziona).",
+  "et50": "Predefinito della famiglia"
 }
