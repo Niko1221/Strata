@@ -6452,7 +6452,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: this CPU (%s) does not support AVX2 with FMA and F16C, which this engine's "
                              "CPU expert kernels need; Strata runs on Intel Haswell (2013), AMD Zen (2017) or newer. "
                              "Older CPUs are EXPERIMENTAL and slow: setup compiles an engine for them on this PC "
-                             "(STRATA_ISA_FLOOR, see \"Older CPUs\" in docs/INSTALL.md)\n",
+                             "(STRATA_ISA_FLOOR, see \"Older CPUs\" in docs/SOURCE_INSTALL.md)\n",
                      strata::kernels::cpu::cpu_name().c_str());
         return 2;
     }
