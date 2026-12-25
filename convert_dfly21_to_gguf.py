@@ -1,14 +1,11 @@
+import argparse
 import json
 import struct
 from pathlib import Path
 import numpy as np
 
-SAFETENSORS_PATH = Path(r"D:\StrataModels\Hy4.1\DFly2.1\model-00132-of-00132.safetensors")
-TARGET_GGUF_PATH = Path(r"D:\StrataModels\Hy4.1\Hy4.1-flash-IQ2_M-00001-of-00002.gguf")
-OUT_GGUF_PATH = Path(r"E:\StrataModels\Hy4.1\DFly2.1\dfly21-q8_0.gguf")
-
-GGML_TYPE_F32 = 0
-GGML_TYPE_Q8_0 = 8
+TENSOR_TYPE_F32 = 0
+TENSOR_TYPE_Q8_0 = 8
 GGUF_T_UINT32 = 4
 GGUF_T_FLOAT32 = 6
 GGUF_T_BOOL = 7
@@ -136,16 +133,23 @@ def quantize_q8_0(x: np.ndarray) -> bytes:
 
 
 def main():
-    meta = read_gguf_tokenizer_and_rope(TARGET_GGUF_PATH)
+    ap = argparse.ArgumentParser(description="Convert Hy4.1-flash DFly2.1 safetensors shard to GGUF v3 (Q8_0).")
+    ap.add_argument("--safetensors", type=Path, required=True, help="Path to DFly2.1 model-*.safetensors")
+    ap.add_argument("--target-gguf", type=Path, required=True, help="Path to target Hy4.1-flash shard 00001 GGUF")
+    ap.add_argument("--output", type=Path, required=True, help="Output path for dfly21-q8_0.gguf")
+    ap.add_argument("--mask-id", type=int, default=120009, help="dfly_mask_token_id (default: 120009)")
+    args = ap.parse_args()
+
+    meta = read_gguf_tokenizer_and_rope(args.target_gguf)
     tokens = meta["tokenizer.ggml.tokens"]
-    mask_id = 120009  # official dfly_mask_token_id from tencent/Hy4.1-flash config.json
+    mask_id = args.mask_id
     rope_base = float(meta.get("hy_v4_flash.rope.freq_base", 1000000.0))
     eps = float(meta.get("hy_v4_flash.attention.layer_norm_rms_epsilon", 1e-6))
     top_k = int(meta.get("hy_v4_flash.attention.indexer.top_k", 2048))
     ctx_len = int(meta.get("hy_v4_flash.context_length", 1048576))
     print(f"Loaded target meta: vocab={len(tokens)} mask_id={mask_id} rope_base={rope_base} eps={eps} top_k={top_k}")
 
-    with SAFETENSORS_PATH.open("rb") as sf:
+    with args.safetensors.open("rb") as sf:
         hdr_len = struct.unpack("<Q", sf.read(8))[0]
         hdr = json.loads(sf.read(hdr_len))
         data_base = 8 + hdr_len
@@ -162,12 +166,12 @@ def main():
         def add_f32(name: str, arr: np.ndarray, gguf_shape: list[int] | None = None):
             arr = np.ascontiguousarray(arr, dtype=np.float32)
             sh = gguf_shape if gguf_shape is not None else list(reversed(arr.shape))
-            tensors.append((name, sh, GGML_TYPE_F32, arr.tobytes()))
+            tensors.append((name, sh, TENSOR_TYPE_F32, arr.tobytes()))
 
         def add_q8(name: str, arr: np.ndarray, gguf_shape: list[int] | None = None):
             arr = np.ascontiguousarray(arr, dtype=np.float32)
             sh = gguf_shape if gguf_shape is not None else list(reversed(arr.shape))
-            tensors.append((name, sh, GGML_TYPE_Q8_0, quantize_q8_0(arr)))
+            tensors.append((name, sh, TENSOR_TYPE_Q8_0, quantize_q8_0(arr)))
 
         for i in range(5):
             p = f"model.dfly_layers.{i}."
@@ -267,8 +271,9 @@ def main():
         infos.append((name, sh, ttype, offset, pad, payload))
         offset += len(payload)
 
-    OUT_GGUF_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with OUT_GGUF_PATH.open("wb") as out:
+    out_path = args.output
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("wb") as out:
         out.write(b"GGUF")
         out.write(struct.pack("<IQQ", 3, len(infos), len(kvs)))
         for b in kvs:
@@ -286,7 +291,7 @@ def main():
                 out.write(b"\x00" * pad)
             out.write(payload)
 
-    print(f"Wrote {len(infos)} tensors to {OUT_GGUF_PATH} ({OUT_GGUF_PATH.stat().st_size / (1024**2):.1f} MiB)")
+    print(f"Wrote {len(infos)} tensors to {out_path} ({out_path.stat().st_size / (1024**2):.1f} MiB)")
 
 
 if __name__ == "__main__":
