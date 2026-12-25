@@ -47,7 +47,10 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
 void launch_expert_combine(const float* y, const float* wts, int T, int K10, __nv_bfloat16* z_out, cudaStream_t st);
 void launch_expert_combine_accum(const ExpDesc* tab, const int32_t* ids, const float* y, const float* wts, int T, int K10,
                                  float* z_acc, bool first_group, cudaStream_t st);
+void launch_expert_combine_accum_f64(const ExpDesc* tab, const int32_t* ids, const float* y, const float* wts, int T, int K10,
+                                     double* z_acc, bool first_group, cudaStream_t st);
 void launch_f32_to_bf16(const float* src, __nv_bfloat16* dst, size_t n, cudaStream_t st);
+void launch_f64_to_bf16(const double* src, __nv_bfloat16* dst, size_t n, cudaStream_t st);
 void launch_relayout_s8(const uint8_t* raw, size_t nsb, int8_t* q, float* sc, cudaStream_t st);
 void launch_xprep(const __nv_bfloat16* x, int M, int K, bool fwht, float* xh, cudaStream_t st);
 void launch_xprep_act(const __nv_bfloat16* x, int M, int K, bool fwht, float cs, float* xh, cudaStream_t st);
@@ -232,9 +235,13 @@ struct LogitCand { int32_t id; float val; };
 void launch_filter_logits(const float* logits, int vocab, const float* d_max_val, float offset, int32_t* d_cnt,
                           LogitCand* d_out, int max_out, cudaStream_t st,
                           int top_k = 0, uint32_t* d_hist = nullptr, float* d_cut = nullptr);
+void launch_filter_logits_batch(const float* logits, int n_rows, int vocab, float offset,
+                                float* d_max_vals, int32_t* d_cnts, LogitCand* d_out, int max_out_per_row,
+                                cudaStream_t st, int top_k = 0, uint32_t* d_hists = nullptr, float* d_cuts = nullptr);
 
 // GSQ-RCO GGUF IQ* / Q4_K / Q8_0 / R4 kernels
 void set_gguf_iq_experts(bool on);
+void set_iq_dedup(bool on);
 #if defined(STRATA_USE_HIP)
 void set_gguf_iq_layer_codes(int c1, int c2);
 void hip_iq_init_act_buf();

@@ -615,6 +615,19 @@ __global__ void k_expert_combine(const float* __restrict__ y, const float* __res
     }
 }
 
+__global__ void k_expert_combine_f64(const float* __restrict__ y, const float* __restrict__ wts, int K10,
+                                     __nv_bfloat16* __restrict__ out) {
+    const int t = blockIdx.x;
+    for (int j = threadIdx.x; j < 768; j += blockDim.x) {
+        double acc = 0.0;
+        for (int k = 0; k < K10; ++k) {
+            const float w = wts[t * K10 + k];
+            if (w != 0.f) acc += (double)y[((size_t)t * K10 + k) * 768 + j] * (double)w;
+        }
+        out[(size_t)t * 768 + j] = __float2bfloat16_rn((float)acc);
+    }
+}
+
 __global__ void k_expert_combine_accum(const ExpDesc* __restrict__ tab, const int32_t* __restrict__ ids,
                                        const float* __restrict__ y, const float* __restrict__ wts, int K10,
                                        float* __restrict__ z_acc, int first_group) {
@@ -629,9 +642,32 @@ __global__ void k_expert_combine_accum(const ExpDesc* __restrict__ tab, const in
     }
 }
 
+__global__ void k_expert_combine_accum_f64(const ExpDesc* __restrict__ tab, const int32_t* __restrict__ ids,
+                                           const float* __restrict__ y, const float* __restrict__ wts, int K10,
+                                           double* __restrict__ z_acc, int first_group) {
+    const int t = blockIdx.x;
+    for (int j = threadIdx.x; j < 768; j += blockDim.x) {
+        double acc = first_group ? 0.0 : z_acc[(size_t)t * 768 + j];
+        for (int k = 0; k < K10; ++k) {
+            const size_t p = (size_t)t * K10 + k;
+            if (tab[ids[p]].base != nullptr) {
+                const float w = wts[p];
+                if (w != 0.f) acc += (double)y[p * 768 + j] * (double)w;
+            }
+        }
+        z_acc[(size_t)t * 768 + j] = acc;
+    }
+}
+
 __global__ void k_f32_to_bf16(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t n) {
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
         dst[i] = __float2bfloat16_rn(src[i]);
+    }
+}
+
+__global__ void k_f64_to_bf16(const double* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t n) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+        dst[i] = __float2bfloat16_rn((float)src[i]);
     }
 }
 
@@ -699,6 +735,7 @@ void set_gguf_iq_experts(bool on) { g_gguf_iq_experts = on ? 1 : 0; }
 #if defined(STRATA_USE_HIP)
 #include "ncx_hip_iq_repack.cuh"
 #include "ncx_hip_iq.cuh"
+void set_iq_dedup(bool) {}
 void set_gguf_iq_layer_codes(int c1, int c2) { hipiq::set_layer_codes(c1, c2); }
 int hip_r4_code_for_iq(int code) { return hipiq::r4_code_for_iq(code); }
 int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st) {
@@ -706,6 +743,7 @@ int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, i
 }
 #else
 #include "ncx_iq_experts.cuh"
+void set_iq_dedup(bool on) { iqexp::g_iq_dedup_default = on ? 1 : 0; }
 #endif
 
 // Dedicated cleanroom GSQ-RCO IQ* / Q4_K / Q8_0 FP32 fallback (used only when sc.aq == nullptr or NCX_IQ_FP32=1)
@@ -868,16 +906,31 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
     if (g_probe) g_probe("x_w2");
 }
 void launch_expert_combine(const float* y, const float* wts, int T, int K10, __nv_bfloat16* z_out, cudaStream_t st) {
+#if !defined(STRATA_USE_HIP)
+    // P15: FP64 summation on prefill (T > 8) makes forward() and prefill_super() bit-identical regardless of VRAM pool order;
+    // decode/verify (T <= 8) keeps exact FP32 summation.
+    if (T > 8) k_expert_combine_f64<<<T, 256, 0, st>>>(y, wts, K10, z_out);
+    else       k_expert_combine<<<T, 256, 0, st>>>(y, wts, K10, z_out);
+#else
     k_expert_combine<<<T, 256, 0, st>>>(y, wts, K10, z_out);
+#endif
     if (g_probe) g_probe("x_combine");
 }
 void launch_expert_combine_accum(const ExpDesc* tab, const int32_t* ids, const float* y, const float* wts, int T, int K10,
                                  float* z_acc, bool first_group, cudaStream_t st) {
     k_expert_combine_accum<<<T, 256, 0, st>>>(tab, ids, y, wts, K10, z_acc, first_group ? 1 : 0);
 }
+void launch_expert_combine_accum_f64(const ExpDesc* tab, const int32_t* ids, const float* y, const float* wts, int T, int K10,
+                                     double* z_acc, bool first_group, cudaStream_t st) {
+    k_expert_combine_accum_f64<<<T, 256, 0, st>>>(tab, ids, y, wts, K10, z_acc, first_group ? 1 : 0);
+}
 void launch_f32_to_bf16(const float* src, __nv_bfloat16* dst, size_t n, cudaStream_t st) {
     const unsigned blocks = (unsigned)std::min<size_t>((n + 255) / 256, 65535);
     k_f32_to_bf16<<<blocks, 256, 0, st>>>(src, dst, n);
+}
+void launch_f64_to_bf16(const double* src, __nv_bfloat16* dst, size_t n, cudaStream_t st) {
+    const unsigned blocks = (unsigned)std::min<size_t>((n + 255) / 256, 65535);
+    k_f64_to_bf16<<<blocks, 256, 0, st>>>(src, dst, n);
 }
 void launch_routed_experts(const ExpDesc* tab, const int* d_ids, const float* d_wts, const __nv_bfloat16* z, int T,
                            int K10, float clamp_scale, const uint8_t* e8p, ExpertScratch& sc, __nv_bfloat16* z_out,
@@ -2111,6 +2164,112 @@ void launch_filter_logits(const float* logits, int vocab, const float* d_max_val
         return;
     }
     k_filter_logits<<<256, 256, 0, st>>>(logits, vocab, d_max_val, offset, d_cnt, d_out, max_out);
+}
+
+// P20: Single-pass multi-row batched logit filter for sampled speculative verify windows (R <= 8 rows).
+// Eliminates per-row GPU->CPU syncs while preserving 100% bit-exact candidate sets per row.
+__global__ void __launch_bounds__(256) k_row_max_batch_f32(const float* __restrict__ logits, int vocab, float* __restrict__ d_max_vals) {
+    const int r = blockIdx.x;
+    const float* row = logits + (size_t)r * vocab;
+    float mx = -1e30f;
+    for (int i = threadIdx.x; i < vocab; i += 256) {
+        const float v = row[i];
+        if (isfinite(v) && v > mx) mx = v;
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    __shared__ float sm[8];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) sm[warp] = mx;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? sm[lane] : -1e30f;
+        #pragma unroll
+        for (int o = 4; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+        if (lane == 0) d_max_vals[r] = v;
+    }
+}
+
+__global__ void __launch_bounds__(256) k_logit_hist_topk_batch(const float* __restrict__ logits, int vocab,
+                                                               const float* __restrict__ d_max_vals, uint32_t* __restrict__ d_hists) {
+    __shared__ uint32_t sh[256];
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) sh[i] = 0u;
+    __syncthreads();
+    const int r = blockIdx.y;
+    const float max_l = d_max_vals[r];
+    const float* row = logits + (size_t)r * vocab;
+    uint32_t* hist = d_hists + (size_t)r * 256u;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    for (int i = tid; i < vocab; i += stride) {
+        const float v = row[i];
+        if (!isfinite(v)) continue;
+        const float d = max_l - v;
+        if (d < 32.0f) {
+            int b = 255 - (int)(d * 8.0f);
+            if (b < 0) b = 0;
+            if (b > 255) b = 255;
+            atomicAdd(&sh[b], 1u);
+        }
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+        const uint32_t c = sh[i];
+        if (c) atomicAdd(&hist[i], c);
+    }
+}
+
+__global__ void k_hist_resolve_cut_batch(const uint32_t* __restrict__ d_hists, int top_k,
+                                         const float* __restrict__ d_max_vals, float min_off, float* __restrict__ d_cuts) {
+    const int r = blockIdx.x;
+    const float max_l = d_max_vals[r];
+    const uint32_t* hist = d_hists + (size_t)r * 256u;
+    uint32_t cum = 0u;
+    int chosen_b = 0;
+    for (int b = 255; b >= 0; --b) {
+        cum += hist[b];
+        if ((int)cum >= top_k) { chosen_b = b; break; }
+    }
+    const float topk_cut = (chosen_b > 0) ? (max_l - (float)(256 - chosen_b) * 0.125f - 1e-4f) : -1e30f;
+    const float minp_cut = (min_off > -1e29f) ? (max_l + min_off) : -1e30f;
+    d_cuts[r] = fmaxf(topk_cut, minp_cut);
+}
+
+__global__ void __launch_bounds__(256) k_filter_logits_batch(const float* __restrict__ logits, int vocab,
+                                                             const float* __restrict__ d_thr_base, float offset,
+                                                             int32_t* __restrict__ d_cnts, LogitCand* __restrict__ d_out, int max_out_per_row) {
+    const int r = blockIdx.y;
+    const float thr = d_thr_base[r] + offset;
+    const float* row = logits + (size_t)r * vocab;
+    LogitCand* out_r = d_out + (size_t)r * max_out_per_row;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    for (int i = tid; i < vocab; i += stride) {
+        const float v = row[i];
+        if (isfinite(v) && v >= thr) {
+            const int pos = atomicAdd(&d_cnts[r], 1);
+            if (pos < max_out_per_row) {
+                out_r[pos].id = i;
+                out_r[pos].val = v;
+            }
+        }
+    }
+}
+
+void launch_filter_logits_batch(const float* logits, int n_rows, int vocab, float offset,
+                                float* d_max_vals, int32_t* d_cnts, LogitCand* d_out, int max_out_per_row,
+                                cudaStream_t st, int top_k, uint32_t* d_hists, float* d_cuts) {
+    if (n_rows <= 0) return;
+    k_row_max_batch_f32<<<n_rows, 256, 0, st>>>(logits, vocab, d_max_vals);
+    cudaMemsetAsync(d_cnts, 0, (size_t)n_rows * sizeof(int32_t), st);
+    if (top_k > 0 && top_k <= max_out_per_row && d_hists && d_cuts) {
+        cudaMemsetAsync(d_hists, 0, (size_t)n_rows * 256u * sizeof(uint32_t), st);
+        k_logit_hist_topk_batch<<<dim3(64, n_rows), 256, 0, st>>>(logits, vocab, d_max_vals, d_hists);
+        k_hist_resolve_cut_batch<<<n_rows, 1, 0, st>>>(d_hists, top_k, d_max_vals, offset, d_cuts);
+        k_filter_logits_batch<<<dim3(128, n_rows), 256, 0, st>>>(logits, vocab, d_cuts, 0.0f, d_cnts, d_out, max_out_per_row);
+        return;
+    }
+    k_filter_logits_batch<<<dim3(128, n_rows), 256, 0, st>>>(logits, vocab, d_max_vals, offset, d_cnts, d_out, max_out_per_row);
 }
 
 // ------------------------------------------------------------------------------------------------

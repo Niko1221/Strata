@@ -534,7 +534,9 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
 
 // One cycle: y_cur (committed, not yet fed) -> emitted tokens (>= 1; the last one is the new y_cur). Returns false when nothing could be done.
 // `budget` = how many tokens may still be emitted. stop = an EOS was emitted.
-static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop, const std::function<int(int)>& sampler = nullptr) {
+static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop,
+                       const std::function<int(int)>& sampler = nullptr,
+                       const std::function<void(int)>& prepare_sampler = nullptr) {
     Engine& e = S.e;
     Engine::Mtp& m = e.mtp;
     const int EOS = 2;
@@ -665,13 +667,20 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     if (K == 0) {
         e.forward(vt.data(), 1);
         e.logits(0, 1);
-        am[0] = sampler ? sampler(0) : e.argmax_row0();
+        if (sampler) {
+            if (prepare_sampler) prepare_sampler(1);
+            am[0] = sampler(0);
+        } else {
+            am[0] = e.argmax_row0();
+        }
     } else {
         e.record_hist = true;
         e.forward(vt.data(), K + 1);
         e.record_hist = false;
         e.logits(0, K + 1);
         if (sampler) {
+            // P20: batch-filter all K+1 verify rows on GPU in ONE pass + ONE sync (zero RNG change), then sample sequentially.
+            if (prepare_sampler) prepare_sampler(K + 1);
             // Target Direct Sample Match: evaluate one target sample per verified row in sequence and stop at the
             // first mismatch or EOS so RNG consumption and emitted tokens match plain decode identically.
             for (int r = 0; r <= K; ++r) {

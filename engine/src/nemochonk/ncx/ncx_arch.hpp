@@ -180,9 +180,12 @@ inline ArchConfig arch_table(ArchClass c) {
             // 5090 152-174 -> 231, 5090 Ultra 135 -> 185 tok/s (tau 1.6); the default policy (rate-ratio gate, dcut 0.22) gave 196 / 195 / 161.
             k.spec_mtp = true;
             k.spec_gate = 0.0;
+            k.spec_sampled = true;
+            k.spec_gate_sampled = 0.0;
             k.spec_rho0 = 0.16;
             k.dcut = 0.20f;
             k.mtp_max_depth = 6;
+            k.cpu_off_on_fast_link = true;
             // GSQ-RCO GGUF (2.75.gguf): PRO 6000 96G (100% R4, W2P=4) PP4096 5624.3 / dec 240.37 tok/s (vs raw IQ 3805.7 / 197.88);
             // RTX 5090 32G (raw IQ, W2P=2) PP4096 3640.2 / plain 230.6 / DMTP-5 289.0 tok/s (code 340.6, 4/4 bit-exact, Golden-36 0.9202 / KL 0.0603).
             k.source = "RTX PRO 6000 / RTX 5090 Blackwell: dp4a experts + Full/Adaptive MTP (all-512 on >=22 GiB, 32K 2b proxy, dual-stream CUDA graph, depth 1-6)";
@@ -205,6 +208,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.spec_gate = 0.0;
             k.dcut = 0.25f;
             k.mtp_max_depth = 4;
+            k.cpu_off_on_fast_link = true;
             // GSQ-RCO GGUF (2.75.gguf): PRO 5000 72G (100% R4, W2P=4) PP4096 4791.1 / dec 216.72 (vs raw IQ 3820.0 / 196.60);
             // RTX 5060 Ti 16G (pool 5887 slots, 76.8% hit, AVX2 CPU misses) PP4096 1390.3 / dec 65.19 tok/s (0 SSD reads).
             k.source = "RTX 5080/5070 Ti/5070/5060 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links; dp4a experts + adaptive MTP";
@@ -219,6 +223,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.pp_x16 = 0;      // M2: 1-plane X8 trunk GEMM (4090 32K 5678 -> 6032 tok/s, gen8 6/8 bit-exact)
             k.trunk_dp = true;  // sp-fleet 12-19 (sp/moe 2b01da661b, each alone vs base, decode 400 tok): dp4a trunk GEMV +2..5% (3060 +5, 3090 +4, 4090 +4, 5080 +4, 5070 +2, 5060 Ti +3), golden prompt-path top-1/KL identical to base; NCX_TRUNK_DP=0 = off
             k.cpu_off_pool_frac = 0.35;  // 4090 (24 GiB): the pool holds 40% of the Compact experts and the copy path wins (93 vs 63 tok/s with CPU experts); its host-link probe varies 10-23 GB/s with the load of the shared host
+            k.cpu_off_on_fast_link = true;
             k.spec_mtp = true;
             k.spec_gate = 0.0;
             k.dcut = 0.22f;
@@ -237,6 +242,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.pp_x16 = 0;      // M2: Ampere 64x128x64 2-stage X8 trunk GEMM with kGrpM=8 swizzle + zero-I2F
             k.trunk_dp = true;  // sp-fleet 12-19 (sp/moe 2b01da661b, each alone vs base, decode 400 tok): dp4a trunk GEMV +2..5% (3060 +5, 3090 +4, 4090 +4, 5080 +4, 5070 +2, 5060 Ti +3), golden prompt-path top-1/KL identical to base; NCX_TRUNK_DP=0 = off
             k.cpu_off_pool_frac = 0.35;  // 3090 Compact: pool 40% of the experts, copy path 90.7 tok/s vs CPU experts 83.7-85.5
+            k.cpu_off_on_fast_link = true;
             k.w1_rows_per_warp = 2;
             k.w2_passes = 2;
             k.spec_mtp = true;
@@ -255,6 +261,12 @@ inline ArchConfig arch_table(ArchClass c) {
             k.default_tmax = 1024;     // 740 tok/s at 512, 884 at 1024
             // expert_int8 stays off: +4% decode (36.6 tok/s) but the greedy tokens change (4 prompts x 96 tokens differ), not golden-checked
             // graphs stay on: 35.1 vs 33.7 tok/s without
+            k.spec_mtp = true;         // P03: enable Fast Partial-MTP & sampled drafting on GB10 UMA
+            k.spec_gate = 0.0;
+            k.spec_sampled = true;
+            k.spec_gate_sampled = 0.0;
+            k.dcut = 0.25f;
+            k.mtp_max_depth = 4;
             k.drafting_default_on = false;  // DMTP-5 measured x1.0 to x1.06 here (cycle cost about 2 plain steps)
             k.source = "DGX Spark GB10 (48 SMs, UMA, 273 GB/s) 12-18: bench / longctx / golden (nc-spark)";
             break;
@@ -378,13 +390,28 @@ inline ArchConfig arch_table(ArchClass c) {
     return k;
 }
 
-// sp-fleet 07:36 prefill-chunk picks that depend on the card's VRAM inside a class (a bigger chunk takes expert slots from the pool: small cards lose decode)
-inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a) {
-    const double gib = (double)a.vram_bytes / 1073741824.0;
+// sp-fleet 07:36 prefill-chunk & per-VRAM policy rules (a bigger chunk / overlap / drafter takes pool slots: small cards protect decode)
+inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a, double vram_cap_gib = 0.0) {
+    double gib = (double)a.vram_bytes / 1073741824.0;
+    if (vram_cap_gib > 0.0 && vram_cap_gib < gib) gib = vram_cap_gib;
     switch (a.cls) {
-        case ArchClass::BW_SMALL: if (gib <= 12.5) k.default_tmax = 1024; break;
-        case ArchClass::ADA: if (gib >= 22.0) k.default_tmax = 4096; else if (gib <= 12.5) k.default_tmax = 1024; break;
-        case ArchClass::AMPERE: if (gib <= 8.5) k.default_tmax = 512; break;
+        case ArchClass::BW_SMALL:
+            if (gib <= 12.5) k.default_tmax = 1024;
+            if (gib >= 22.0) { k.spec_sampled = true; k.spec_gate_sampled = 0.0; }
+            else if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 1.0; }
+            break;
+        case ArchClass::ADA:
+            if (gib >= 22.0) { k.default_tmax = 4096; k.spec_sampled = true; k.spec_gate_sampled = 0.0; }
+            else if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 1.0; }
+            if (gib <= 12.5) k.default_tmax = 1024;
+            if (gib >= 15.5) k.shortcut_overlap = true;  // P10: +8.7% to +17.2% on 4090; keep OFF on <=12 GB / 8 GB (4060 regressed -3.2% to -4.2%)
+            break;
+        case ArchClass::AMPERE:
+            if (gib <= 8.5) k.default_tmax = 512;
+            if (gib >= 22.0) { k.spec_sampled = true; k.spec_gate_sampled = 0.0; }
+            else if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 1.0; }
+            if (gib >= 15.5) k.shortcut_overlap = true;  // P10: +8.7% to +16.0% on 3090; keep OFF on <=12 GB / 8 GB
+            break;
         case ArchClass::RDNA4: if (gib <= 16.5) k.default_tmax = 1024; if (gib >= 22.0) k.spec_sampled = true; break;
         case ArchClass::RDNA3: if (gib <= 12.5) k.default_tmax = 1024; break;
         case ArchClass::RDNA2: if (gib <= 8.5) k.default_tmax = 1024; break;
