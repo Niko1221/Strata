@@ -105,6 +105,14 @@
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/core/pf_alias.hpp"
+#include "strata/execution/engine_builder.hpp"
+#include "strata/execution/qwen4_engine.hpp"
+#include "strata/models/qwen4/descriptor.hpp"
+#if defined(STRATA_GPU_METAL)
+#include "../backends/metal/provider.hpp"
+#elif defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+#include "../backends/hip/provider.hpp"
+#endif
 #include "strata/prefill/moe_fp4_tc.hpp"
 #include "strata/quant/nvfp4_recipe.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -198,13 +206,200 @@
 #include "../backends/cuda/provider.hpp"
 using DraftControl = strata::spec::DraftController;
 using DraftReady = DraftControl::Readiness;
+
+namespace {
+struct SpecWinProv {
+    int b1 = 0;
+    int pre_dc = 0;
+    int b2 = 0;
+    int b3 = 0;
+    int tail = 0;
+    int tail_src = 0;
+    bool b2_skip = false;
+};
+
+// STRATA_SPEC_TRACE parser: 0=off (unset/""/"0"), 1=compact stderr per-window trace ("1"), 2=legacy file path.
+inline int spec_trace_mode(const char* tf) {
+    if (tf == nullptr || tf[0] == '\0' || (tf[0] == '0' && tf[1] == '\0')) return 0;
+    if (tf[0] == '1' && tf[1] == '\0') return 1;
+    return 2;
+}
+
+inline const char* spec_trace_src_name(int src) {
+    switch (src) {
+        case 1: return "raw";
+        case 2: return "num";
+        case 3: return "json_sh";
+        case 4: return "diff_sh";
+        case 5: return "line_sh";
+        case 6: return "dc_schema";
+        case 7: return "dc_src";
+        case 8: return "series_cnt";
+        default: return "none";
+    }
+}
+
+inline void spec_trace_emit(int64_t pos, int T, int acc, bool from_sfx, int sfx_src,
+                            const SpecWinProv& wp, double ms) {
+    const int first_reject = (acc < T - 1) ? acc : -1;
+    const char* reason = "all_acc";
+    int src = from_sfx ? sfx_src : wp.tail_src;
+    if (first_reject >= 0) {
+        if (from_sfx) {
+            reason = "sfx";
+        } else {
+            int cur = wp.b1;
+            if (first_reject < cur) {
+                reason = "b1";
+                src = 0;
+            } else if (first_reject < (cur += wp.pre_dc)) {
+                reason = "pre_dc";
+                src = wp.tail_src;
+            } else if (first_reject < (cur += wp.b2)) {
+                reason = "b2";
+                src = 0;
+            } else if (first_reject < (cur += wp.b3)) {
+                reason = "b3";
+                src = 0;
+            } else {
+                reason = "tail";
+                src = wp.tail_src;
+            }
+        }
+    }
+    const char* extra = wp.b2_skip ? " b2_skip=1" : "";
+    std::fprintf(stderr,
+                 "spec_trace: p=%lld T=%d b1=%d b2=%d b3=%d%s pre_dc=%d sfx=%d acc=%d first_reject=%d src=%s reason=%s tail=%d ms=%.2f\n",
+                 (long long) pos, T, from_sfx ? 0 : wp.b1, from_sfx ? 0 : wp.b2, from_sfx ? 0 : wp.b3, extra,
+                 from_sfx ? 0 : wp.pre_dc, from_sfx ? 1 : 0, acc, first_reject,
+                 spec_trace_src_name(src), reason, from_sfx ? 0 : wp.tail, ms);
+}
+}  // namespace
 #include "strata/spec/draft_source.hpp"
 #include "strata/execution/plan.hpp"
 #include "strata/spec/linear_draft_plan.hpp"
 #include "strata/spec/draft_ledger.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/spec/bw_deep_spec.hpp"
+#include "strata/spec/speculative_controller.hpp"
 #include "strata/spec/draft_copy.hpp"
+
+namespace {
+inline int sfx_raw_max_t_from_env() {
+    const char* v_cap = ::strata::program::RuntimeConfig::value("STRATA_SFX_RAW_MAX_T");
+    if (v_cap != nullptr && v_cap[0] != '\0') {
+        const int parsed = std::atoi(v_cap);
+        return parsed > 0 ? std::clamp(parsed, 2, 64) : 0;
+    }
+    const char* v_guard = ::strata::program::RuntimeConfig::value("STRATA_SFX_RAW_GUARD");
+    const bool guard_on = v_guard != nullptr && v_guard[0] != '\0' && v_guard[0] != '0';
+    return guard_on ? 16 : 0;
+}
+
+inline bool spec_ctrl_v2_from_env() {
+    const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_CTRL_V2");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+inline bool spec_dinkelbach_from_env() {
+    const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_DINKELBACH");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+inline bool spec_df2_nprefix4_from_env() {
+    const char* v = ::strata::program::RuntimeConfig::value("STRATA_DF2_NPREFIX4");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+inline bool spec_mid_splice_from_env() {
+    const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_MID_SPLICE");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+inline bool spec_series_counter_from_env() {
+    const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_SERIES_COUNTER");
+    return strata::spec::parse_series_counter_flag(v);
+}
+
+// Opt-in STRATA_SPEC_MID_SPLICE=1: mid-chain neural-confirmed suffix splice (Inkling2) +
+// 8-gram post-DFlash2 tail extension (NemoChonk). Strictly greedy token-exact (draft selection only).
+struct MidSpliceResult {
+    bool spliced = false;
+    int new_avail_k = 0;
+    int b1_keep = 0;
+    int added_k = 0;
+    int src = 0;
+    int match_len = 0;
+    bool dc_ok = false;
+};
+
+[[maybe_unused]] inline MidSpliceResult try_mid_chain_suffix_splice(
+    strata::spec::SuffixDrafter& sfx,
+    std::vector<int32_t>& drafts,
+    std::vector<float>& dprob,
+    int base_avail_k,
+    int max_k,
+    int raw_max_t,
+    int min_d = 1,
+    int max_d = 6) {
+    MidSpliceResult res{};
+    if (base_avail_k < 2 || max_k <= 2 || base_avail_k > (int) drafts.size() || max_k > (int) drafts.size()) {
+        return res;
+    }
+    double cum[strata::spec::SpeculativeController::kMaxTrackedT + 1] = {};
+    cum[0] = 1.0;
+    const int cum_lim = std::min(base_avail_k, strata::spec::SpeculativeController::kMaxTrackedT);
+    for (int i = 0; i < cum_lim; ++i) {
+        cum[i + 1] = cum[i] * std::clamp((double) dprob[(size_t) i], 0.0, 1.0);
+    }
+    const int hi_d = std::min(base_avail_k - 1, max_d);
+    const int lo_d = std::max(1, min_d);
+    for (int d = hi_d; d >= lo_d; --d) {
+        if (d <= cum_lim && cum[d] < 0.45) continue;
+        const int room = max_k - d;
+        if (room < 2) continue;
+        int32_t sp_buf[strata::spec::SpeculativeController::kMaxTrackedT];
+        int sp_m = 0, sp_src = 0;
+        int sp_k = sfx.propose_after(drafts.data(), d, room, sp_buf, &sp_m, &sp_src);
+        if (sp_k < 2 || sp_buf[0] != drafts[(size_t) d]) continue;
+        const bool dc_ok = (sp_src == strata::spec::kSourceDraftCopySchema ||
+                            sp_src == strata::spec::kSourceDraftCopySource ||
+                            sp_src == strata::spec::kSourceSeriesCounter ||
+                            sp_src == 2);
+        if (sp_src == 1) {
+            if (raw_max_t > 0) sp_k = std::min(sp_k, std::max(0, raw_max_t - 1 - d));
+            if (sp_k < 2 || !(sp_m >= 5 || (sp_m >= 4 && sp_k >= 4))) continue;
+        } else if (!dc_ok) {
+            if (sp_m < 5 || sp_k < 2) continue;
+        }
+        const bool extends = (d + sp_k > base_avail_k);
+        const bool repairs = (d + 1 < base_avail_k && dprob[(size_t) (d + 1)] < 0.70f &&
+                              sp_buf[1] != drafts[(size_t) (d + 1)] && (dc_ok || sp_m >= 6));
+        if (!extends && !repairs) continue;
+        const float sp_p = dc_ok ? 0.94f : ((sp_m >= 8) ? 0.93f : ((sp_m >= 5) ? 0.90f : 0.86f));
+        int m_keep = d;
+        for (int j = 0; j < sp_k; ++j) {
+            const int pos = d + j;
+            if (pos < base_avail_k && drafts[(size_t) pos] == sp_buf[j]) {
+                dprob[(size_t) pos] = std::max(dprob[(size_t) pos], sp_p);
+                if (m_keep == pos) ++m_keep;
+            } else {
+                drafts[(size_t) pos] = sp_buf[j];
+                dprob[(size_t) pos] = sp_p;
+            }
+        }
+        res.spliced = true;
+        res.new_avail_k = d + sp_k;
+        res.b1_keep = m_keep;
+        res.added_k = std::max(0, res.new_avail_k - m_keep);
+        res.src = sp_src;
+        res.match_len = sp_m;
+        res.dc_ok = dc_ok;
+        return res;
+    }
+    return res;
+}
+}  // namespace
 #include "strata/spec/pack_bpe_codec.hpp"
 #include "strata/spec/spec_start.hpp"
 #include "strata/program/bdone_drafts.hpp"
@@ -1904,8 +2099,19 @@ LookupMask lookup_size_mask(const Options& o) {
     LookupMask m;
     for (int t = 1; t <= s_mtp && t < 128; ++t) m.set(t);
     if (o.lookup_sizes.empty()) {
-        for (int t : {s_mtp + 1, s_mtp + 2, o.spec})
-            if (t <= o.spec && t < 128) m.set(t);
+        if (spec_ctrl_v2_from_env() && o.bw_deep_spec) {
+            for (int t : {12, 14, 16, 24, 32})
+                if (t <= o.spec && t < 128) m.set(t);
+        } else {
+            for (int t : {s_mtp + 1, s_mtp + 2, o.spec})
+                if (t <= o.spec && t < 128) m.set(t);
+            const int raw_max_t = sfx_raw_max_t_from_env();
+            if (raw_max_t > 0 && raw_max_t <= o.spec && raw_max_t < 128) m.set(raw_max_t);
+        }
+        if (spec_series_counter_from_env()) {
+            for (int t : {12, 16, 24, 32, 48, 64})
+                if (t <= o.spec && t < 128) m.set(t);
+        }
     } else {
         size_t at = 0;
         while (at < o.lookup_sizes.size()) {
@@ -6192,6 +6398,8 @@ int main(int argc, char** argv) {
         if (n > 0 && n < o.adapt_every && wr > 0) { o.adapt_warm_every = n; o.adapt_warm_rounds = wr; }
     }
     strata::core::layer_set_shared_early(!o.shared_late);
+    bool nvfp4_has_input_scale = true;
+    bool nvfp4_invalid_input_scale = false;
     if (!o.native_preset.empty()) {
         try {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native).  A missing shard is an error
@@ -6215,20 +6423,66 @@ int main(int argc, char** argv) {
                     size_t at = 0;
                     if (model.find("per_layer_token_embd.weight", &at) != nullptr) o.ple_gguf = o.native_shards[at];
                 }
-                // Guard Blackwell W4A4 against uncalibrated NVFP4 weights lacking `<stem>.input_scale`.
+                // Guard Blackwell W4A4 against uncalibrated or invalid NVFP4 `<stem>.input_scale` tensors.
                 bool any_nvfp4_exp = false;
                 bool missing_input_scale = false;
                 for (size_t si = 0; si < model.size(); ++si) {
                     for (const auto& t : model.shard(si).tensors()) {
                         if (t.type == static_cast<uint32_t>(strata::quant::Type::NVFP4) &&
+                            strata::quant::nvfp4_layer_is_sensitive(t.name)) {
+                            std::fprintf(stderr,
+                                         "strata generate: --native %s: sensitive tensor %s must not be NVFP4\n",
+                                         o.native_preset.c_str(), t.name.c_str());
+                            return 2;
+                        }
+                        if (t.type == static_cast<uint32_t>(strata::quant::Type::NVFP4) &&
                             strata::quant::nvfp4_layer_eligible(t.name)) {
                             any_nvfp4_exp = true;
-                            if (model.find_input_scale_for(t.name) == nullptr) missing_input_scale = true;
+                            size_t is_shard = 0;
+                            const auto* is_t = model.find_input_scale_for(t.name, &is_shard);
+                            if (is_t == nullptr) {
+                                missing_input_scale = true;
+                            } else if (is_t->type != 0) {
+                                nvfp4_invalid_input_scale = true;
+                                std::fprintf(stderr,
+                                             "strata generate: --native %s: unsupported non-F32 NVFP4 input_scale "
+                                             "tensor %s (type %u)\n",
+                                             o.native_preset.c_str(), is_t->name.c_str(), is_t->type);
+                            } else {
+                                const uint64_t nbytes = strata::tensor_payload_bytes(*is_t);
+                                if (nbytes == 0 || (nbytes % sizeof(float)) != 0 || !model.in_bounds(*is_t, is_shard)) {
+                                    nvfp4_invalid_input_scale = true;
+                                    std::fprintf(stderr, "strata generate: --native %s: invalid NVFP4 input_scale tensor %s\n",
+                                                 o.native_preset.c_str(), is_t->name.c_str());
+                                    return 2;
+                                }
+                                std::vector<float> vals(nbytes / sizeof(float));
+                                const auto& sh = model.shard(is_shard);
+                                if (!sh.pread_at(sh.data_start() + is_t->offset, vals.data(), (size_t) nbytes)) {
+                                    nvfp4_invalid_input_scale = true;
+                                    std::fprintf(stderr, "strata generate: --native %s: failed reading NVFP4 input_scale %s\n",
+                                                 o.native_preset.c_str(), is_t->name.c_str());
+                                    return 2;
+                                }
+                                for (float v : vals) {
+                                    if (strata::quant::classify_nvfp4_tensor(
+                                            static_cast<int>(t.type), 12, true, v) ==
+                                        strata::quant::Nvfp4Dispatch::InvalidScale) {
+                                        nvfp4_invalid_input_scale = true;
+                                        std::fprintf(stderr,
+                                                     "strata generate: --native %s: invalid non-finite or non-positive NVFP4 "
+                                                     "input_scale in %s\n",
+                                                     o.native_preset.c_str(), is_t->name.c_str());
+                                        return 2;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
                 if (any_nvfp4_exp) {
-                    strata::prefill::fp4_tc::set_model_has_input_scale(!missing_input_scale);
+                    nvfp4_has_input_scale = !missing_input_scale;
+                    strata::prefill::fp4_tc::set_model_has_input_scale(nvfp4_has_input_scale);
                 }
             }
         } catch (const std::exception& e) {
@@ -6570,6 +6824,263 @@ int main(int argc, char** argv) {
         return 2;
     }
     const auto& resolved_policy = *config;
+    strata::execution::CompiledEngine compiled_engine{};
+    {
+        strata::execution::Backend active_backend = strata::execution::Backend::cuda;
+        int reported_cc = 0;
+        int cuda_spec_expert_mode = 0;
+        bool cuda_spec_explicit_expert_mode = false;
+        bool cuda_spec_legacy_routes = false;
+        bool cuda_spec_nt512 = false;
+        std::optional<strata::backends::ProviderContract> active_provider;
+#if defined(STRATA_GPU_METAL)
+        active_backend = strata::execution::Backend::metal;
+        strata::metal_provider::DeviceSnapshot msnap{};
+        msnap.chip_name = "apple-silicon";
+        msnap.gpu_cores = 1;
+        msnap.phys_bytes = 16ull << 30;
+        msnap.working_set_bytes = 12ull << 30;
+        active_provider.emplace(strata::metal_provider::to_provider_contract(msnap));
+#elif defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+        active_backend = strata::execution::Backend::hip;
+        strata::hip_provider::DeviceSnapshot hsnap{};
+#if defined(_WIN32)
+        hsnap.linux_host = false;
+#else
+        hsnap.linux_host = true;
+#endif
+        cudaDeviceProp bld_dp{};
+        if (cudaGetDeviceProperties(&bld_dp, primary_device) == cudaSuccess) {
+            hsnap.gcn_arch = bld_dp.gcnArchName;
+            hsnap.name = bld_dp.name;
+            hsnap.processors = bld_dp.multiProcessorCount;
+            hsnap.warp_size = bld_dp.warpSize;
+            hsnap.memory_bytes = bld_dp.totalGlobalMem;
+            hsnap.integrated = (bld_dp.integrated != 0);
+            int parsed_gfx = 0;
+            const std::string_view arch_sv = hsnap.gcn_arch;
+            if (arch_sv.size() > 3 && arch_sv[0] == 'g' && arch_sv[1] == 'f' && arch_sv[2] == 'x') {
+                for (std::size_t i = 3; i < arch_sv.size(); ++i) {
+                    const char c = arch_sv[i];
+                    if (c == ':' || c < '0' || c > '9') break;
+                    if (parsed_gfx > 1000000) { parsed_gfx = 0; break; }
+                    parsed_gfx = parsed_gfx * 10 + (c - '0');
+                }
+            }
+            hsnap.reported_code = parsed_gfx > 0 ? parsed_gfx : (100 * bld_dp.major + bld_dp.minor);
+            hsnap.shared_per_block = bld_dp.sharedMemPerBlock;
+            reported_cc = hsnap.reported_code;
+        } else {
+            (void) cudaGetLastError();
+        }
+        active_provider.emplace(strata::hip_provider::to_provider_contract(hsnap));
+#elif !defined(CUDART_VERSION)
+        active_backend = strata::execution::Backend::cpu;
+        active_provider.emplace(strata::backends::ProviderContract{
+            strata::execution::Backend::cpu,
+            {
+                strata::execution::DeviceCapabilities{strata::execution::Backend::cpu, 0, {}, true},
+                "cpu", 0, 0, 0, 0, false, strata::backends::OptimizationTier::portable, {}
+            },
+            strata::backends::make_operations(
+                true, true, true, true, true, true,
+                strata::backends::OptimizationTier::portable,
+                strata::execution::Quality::bitwise, true)
+        });
+#else
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+        if (const auto* cp = cuda_providers.at(primary_device); cp != nullptr) {
+            active_provider.emplace(strata::cuda_provider::to_provider_contract(cp->profile()));
+            if (active_provider->profile.hardware_code != 0) {
+                reported_cc = active_provider->profile.hardware_code;
+            }
+            const int hw_cc = cp->profile().device.reported_code;
+            const auto pol = cp->policy();
+            cuda_spec_expert_mode = pol.expert_mode;
+            cuda_spec_explicit_expert_mode = pol.explicit_mode;
+            cuda_spec_legacy_routes = cuda_experts.legacy_routes || hw_cc != 120 ||
+                                      cuda_start.compatibility.emulate != 0;
+            cuda_spec_nt512 = cuda_experts.nt512 >= 0 ? cuda_experts.nt512 != 0
+                                                      : (hw_cc == 120 || hw_cc == 89);
+        }
+#endif
+        if (!active_provider) {
+            cudaDeviceProp bld_dp{};
+            strata::execution::DeviceLimits dlim{};
+            bool unified_mem = false;
+            if (cudaGetDeviceProperties(&bld_dp, primary_device) == cudaSuccess) {
+                reported_cc = 10 * bld_dp.major + bld_dp.minor;
+                dlim.processors = bld_dp.multiProcessorCount;
+                dlim.warps_per_processor = bld_dp.maxThreadsPerMultiProcessor / 32;
+                dlim.shared_per_processor = bld_dp.sharedMemPerMultiprocessor;
+                dlim.shared_per_block = bld_dp.sharedMemPerBlockOptin > bld_dp.sharedMemPerBlock
+                                            ? static_cast<std::size_t>(bld_dp.sharedMemPerBlockOptin)
+                                            : static_cast<std::size_t>(bld_dp.sharedMemPerBlock);
+                dlim.l2_bytes = static_cast<std::size_t>(bld_dp.l2CacheSize);
+                dlim.memory_bytes = bld_dp.totalGlobalMem;
+                dlim.graph_threads = bld_dp.maxThreadsPerBlock;
+                unified_mem = (bld_dp.integrated != 0);
+            } else {
+                (void) cudaGetLastError();
+            }
+            const strata::execution::DeviceCapabilities dev_caps{
+                strata::execution::Backend::cuda, reported_cc, dlim, unified_mem};
+            const auto cprof = strata::cuda_provider::snapshot(dev_caps, {false, 0});
+            active_provider.emplace(strata::cuda_provider::to_provider_contract(cprof));
+        }
+#endif
+        const bool all_res_hint = placement.eligible();
+        const auto quality = resolved_policy.prepared.exact() ? strata::execution::Quality::bitwise
+                                                              : strata::execution::Quality::bounded_drift;
+        strata::execution::ExecutionContract contract{};
+        contract.numerical = {quality, 0,
+            {active_backend, all_res_hint ? strata::execution::Placement::all_gpu : strata::execution::Placement::hybrid, 0}};
+        contract.acceptance.mode = strata::execution::Acceptance::greedy;
+        contract.acceptance.max_verify_rows = strata::kernels::kVerifyMaxT;
+        contract.acceptance.max_slots = std::max(1, int(o.batch));
+        contract.acceptance.indexed_slots = true;
+        contract.acceptance.residual_precision = strata::execution::Precision::fp32;
+        contract.acceptance.fixed_chunk = o.configured_chunk;
+        contract.evidence_required = quality == strata::execution::Quality::bitwise
+                                         ? strata::execution::EvidenceKind::bitwise_parity
+                                         : strata::execution::EvidenceKind::bounded_drift_gate;
+        contract.drift_limits = resolved_policy.prepared.contract;
+
+        strata::execution::SchedulerConfig bcfg{};
+        bcfg.placement_facts = placement;
+        bcfg.memory_policy = resolved_policy.memory;
+        bcfg.selector = resolved_policy.selector;
+        bcfg.prefill = resolved_policy.prefill;
+        bcfg.prepared = resolved_policy.prepared;
+        bcfg.schedule = resolved_policy.schedule;
+        bcfg.admission = resolved_policy.admission;
+        bcfg.drafter.spec = resolved_policy.spec;
+        bcfg.backend_caps = {active_backend, strata::kernels::kVerifyMaxT, std::max(1, int(o.batch)), true, true, 16};
+        bcfg.budget = {strata::kernels::kVerifyMaxT, 0, 0};
+        bcfg.dense_off = resolved_policy.dense_off;
+        bcfg.paired_q8 = resolved_policy.paired_q8;
+        bcfg.reported_device_code = reported_cc;
+
+        std::vector<strata::execution::SettingKV> kv_settings;
+        const char* pf_env = environment.get("STRATA_PREFILL_NVFP4");
+        if (pf_env && pf_env[0] != '\0') {
+            kv_settings.push_back({"STRATA_PREFILL_NVFP4", pf_env});
+        }
+        const char* dp_env = environment.get("STRATA_PF_DENSE_FP4");
+        if (dp_env && dp_env[0] != '\0') {
+            kv_settings.push_back({"STRATA_PF_DENSE_FP4", dp_env});
+        }
+
+        const auto& lay_b = strata::kernels::cpu::expert_layout();
+        const int kNvfp4Type = static_cast<int>(strata::quant::Type::NVFP4);
+        std::vector<strata::execution::LayerWeightFact> layer_facts;
+        if (lay_b.native) {
+            layer_facts.reserve(lay_b.fmt.size());
+            for (std::size_t li = 0; li < lay_b.fmt.size(); ++li) {
+                const auto& f = lay_b.fmt[li];
+                strata::execution::LayerWeightFact lf{};
+                lf.layer_index = static_cast<int>(li);
+                lf.gate_up_type = f.gu_type;
+                lf.down_type = f.d_type;
+                lf.gu_row_bytes = static_cast<int>(f.gu_row);
+                lf.down_row_bytes = static_cast<int>(f.d_row);
+                lf.up_off = f.up_off;
+                lf.down_off = f.down_off;
+                lf.tail_off = f.tail_off;
+                lf.blob_bytes = static_cast<std::size_t>(lay_b.blob_bytes(static_cast<int64_t>(li)));
+                const bool is_nv = (f.gu_type == kNvfp4Type || f.d_type == kNvfp4Type);
+                if (is_nv) {
+                    lf.scale_layout = (f.tail_off != 0) ? strata::quant::Nvfp4ScaleLayout::blob_tail_16b
+                                                        : strata::quant::Nvfp4ScaleLayout::inline_block;
+                    lf.calibration_state = nvfp4_invalid_input_scale
+                                               ? strata::quant::CalibrationState::invalid
+                                               : (nvfp4_has_input_scale
+                                                      ? strata::quant::CalibrationState::valid
+                                                      : strata::quant::CalibrationState::absent);
+                }
+                lf.had_gu = f.had_gu;
+                lf.had_down = f.had_d;
+                lf.had_block = (f.had_block != 0);
+                lf.fused_int8_supported = true;
+                layer_facts.push_back(lf);
+            }
+        }
+
+        strata::execution::EngineSpec spec{};
+        spec.settings = {kv_settings.data(), kv_settings.size()};
+        spec.provider = active_provider ? &*active_provider : nullptr;
+        const bool is_qwen4_geo = kv_geometry.n_embd == 2048 && kv_geometry.n_ff == 512 &&
+                                  kv_geometry.n_layers == 40 && kv_geometry.n_expert == 256;
+        if (is_qwen4_geo) {
+            spec.model = strata::models::qwen4::kDescriptor;
+        }
+        spec.contract = contract;
+        spec.scheduler = bcfg;
+        spec.layers = {layer_facts.data(), layer_facts.size()};
+        spec.native_pack = lay_b.native;
+#if !defined(STRATA_GPU_METAL) && (defined(CUDART_VERSION) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+        if (cudaSetDevice(primary_device) != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
+#endif
+        spec.fp4_tc_runnable = strata::prefill::fp4_tc::available();
+        spec.expert_mode = cuda_spec_expert_mode;
+        spec.explicit_expert_mode = cuda_spec_explicit_expert_mode;
+        spec.legacy_routes = cuda_spec_legacy_routes;
+        spec.nt512 = cuda_spec_nt512;
+        if (lay_b.native) {
+            spec.has_moe_geometry = true;
+            spec.moe_top_k = kv_geometry.n_expert_used;
+            spec.moe_hidden_dim = kv_geometry.n_embd;
+            spec.moe_intermediate_dim = kv_geometry.n_ff;
+            spec.moe_num_experts = kv_geometry.n_expert;
+        }
+
+        compiled_engine = strata::execution::compile_engine(spec);
+        if (!compiled_engine) {
+            std::fprintf(stderr, "strata generate: engine builder rejected plan: %s\n", compiled_engine.reason);
+            return 2;
+        }
+        auto read_knob_int = [](const char* name, int unset) {
+            const char* v = ::strata::program::RuntimeConfig::value(name);
+            return (v != nullptr && v[0] != '\0') ? std::atoi(v) : unset;
+        };
+        compiled_engine.knobs.q8_tc_exact_v2 = read_knob_int("STRATA_Q8_TC_EXACT_V2", -1);
+        compiled_engine.knobs.sh_q8_reuse = read_knob_int("STRATA_SH_Q8_REUSE", -1);
+        compiled_engine.knobs.gdn_pipe_t8 = read_knob_int("STRATA_GDN_PIPE_T8", -1);
+        compiled_engine.knobs.qsa_split_attn = read_knob_int("STRATA_QSA_SPLIT_ATTN", -1);
+        compiled_engine.knobs.select_f16_exact = read_knob_int("STRATA_SELECT_F16_EXACT", -1);
+        compiled_engine.knobs.pf_mxfp8_n512 = read_knob_int("STRATA_PF_MXFP8_N512", -1);
+        compiled_engine.knobs.pf_mxfp8_hcup = read_knob_int("STRATA_PF_MXFP8_HCUP", -1);
+        compiled_engine.knobs.nvfp4_dec_sm120 = read_knob_int("STRATA_NVFP4_DEC_SM120", 0);
+        if (compiled_engine.knobs.any_override()) {
+            const auto& k = compiled_engine.knobs;
+            std::fprintf(stderr,
+                         "strata generate: campaign knobs active (q8_tc_v2=%d sh_q8_reuse=%d gdn_pipe_t8=%d "
+                         "qsa_split=%d sel_f16_ex=%d pf_mx_n512=%d pf_mx_hcup=%d nvfp4_dec_sm120=%d)\n",
+                         k.q8_tc_exact_v2, k.sh_q8_reuse, k.gdn_pipe_t8, k.qsa_split_attn,
+                         k.select_f16_exact, k.pf_mxfp8_n512, k.pf_mxfp8_hcup, k.nvfp4_dec_sm120);
+        }
+        std::vector<const char*> seen_notice_codes;
+        for (const auto& note : compiled_engine.notices) {
+            if (note.severity != strata::execution::NoticeSeverity::warning) continue;
+            const char* code = note.code ? note.code : "";
+            bool already = false;
+            for (const char* prev : seen_notice_codes) {
+                if (std::strcmp(prev, code) == 0) {
+                    already = true;
+                    break;
+                }
+            }
+            if (!already) {
+                seen_notice_codes.push_back(code);
+                std::fprintf(stderr, "strata generate: [%s] %s\n", code, note.message ? note.message : "");
+            }
+        }
+        if (compiled_engine.any_nvfp4) {
+            strata::prefill::fp4_tc::set_model_has_input_scale(compiled_engine.all_layers_have_valid_input_scale);
+        }
+    }
     const int reference_slots = resolved_policy.memory.reference_slots;
     if (reference_slots) {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || !defined(CUDART_VERSION)
@@ -11034,17 +11545,24 @@ int main(int argc, char** argv) {
                         const bool bw_chain = bw_chain_env != nullptr && bw_chain_env[0] != '\0' && bw_chain_env[0] != '0';
                         if (bw_deep >= 17 && strata::spec::BwDeepSpec::enabled_env() && o.draft_cap == 0) {
                             o.bw_deep_spec = true;
+                            const int bw_max_t = bw_chain
+                                ? std::min<int>((int) strata::kernels::kWindowMaxT, strata::spec::SpeculativeController::kMaxTrackedT)
+                                : ((spec_ctrl_v2_from_env() && bw_deep == 17) ? 16 : bw_deep);
                             const int df2_base_cap = strata::core::dflash2_auto_cap(uma, cc_major, cc_minor, card_bytes);
                             if (!bw_chain) {
                                 // Keep DFlash2's S_mtp at the measured card sweet spot (--spec 6..8) while widening
                                 // SuffixDrafter LOOK windows and LOOK tail extensions up to T=17 (K=16 drafts).
                                 if (o.mtp_max_t == 0) o.mtp_max_t = (df2_base_cap > 0) ? std::min(o.spec, df2_base_cap) : o.spec;
-                                if (o.suffix_draft > 0 && o.lookup_max_t < bw_deep) o.lookup_max_t = bw_deep;
                             }
-                            if (o.spec < bw_deep) o.spec = bw_deep;
+                            if (o.suffix_draft > 0 && o.lookup_max_t < bw_max_t) o.lookup_max_t = bw_max_t;
+                            if (spec_series_counter_from_env() && o.suffix_draft > 0) {
+                                const int sc_max_t = std::min<int>(o.spec, std::min<int>((int) strata::kernels::kVerifyLongT, strata::spec::DraftPolicy::kMaxT));
+                                if (o.lookup_max_t < sc_max_t) o.lookup_max_t = sc_max_t;
+                            }
+                            if (o.spec < bw_max_t) o.spec = bw_max_t;
                             strata::spec::SuffixDrafter::set_v3_default(true);
                             std::fprintf(stderr, "strata generate: --draft dflash2: Blackwell adaptive deep speculation active (S_mtp=%d, LOOK T<=%d, DFlash2+LOOK%s)\n",
-                                         o.mtp_max_t > 0 ? o.mtp_max_t : o.spec, bw_deep, bw_chain ? "+chain" : "");
+                                         o.mtp_max_t > 0 ? o.mtp_max_t : o.spec, bw_max_t, bw_chain ? "+chain" : "");
                         }
 #endif
                         const int cap = o.draft_cap > 0 ? o.draft_cap
@@ -11052,7 +11570,11 @@ int main(int argc, char** argv) {
                             : (strata::core::kqp_metal_enabled() && o.spec > 8 ? (int) strata::kernels::kVerifyLongT
                                : strata::core::dflash2_auto_cap(uma, cc_major, cc_minor, card_bytes));
 #else
-                            : (o.bw_deep_spec ? strata::spec::BwDeepSpec::kMaxT
+                            : (o.bw_deep_spec
+                                   ? (spec_series_counter_from_env() && o.suffix_draft > 0
+                                          ? std::max(std::min<int>((int) strata::kernels::kWindowMaxT, strata::spec::SpeculativeController::kMaxTrackedT),
+                                                     std::min<int>(o.lookup_max_t, std::min<int>((int) strata::kernels::kVerifyLongT, strata::spec::DraftPolicy::kMaxT)))
+                                          : std::min<int>((int) strata::kernels::kWindowMaxT, strata::spec::SpeculativeController::kMaxTrackedT))
                                : (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_CHAIN", strata::kernels::kWindowMaxT >= 16) && o.spec > 8 ? (int) strata::kernels::kWindowMaxT
                                   : ((strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2", true) || strata::core::kqp_amd_active()) ? 8
                                      : strata::core::dflash2_auto_cap(uma, cc_major, cc_minor, card_bytes))));
@@ -11204,6 +11726,7 @@ int main(int argc, char** argv) {
     strata::core::NativeHead native_head;
     if (!metal_window_slim && !o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
+        native_head.set_max_rows(o.spec);
         if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device)) {
             std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str());
             return 1;
@@ -12631,16 +13154,31 @@ int main(int argc, char** argv) {
     }
 #if !defined(STRATA_GPU_METAL)
     // STRATA_PF_OWN_CHUNK (opt-in, default off): when --prefill auto fell back to 2048 because no --expert-profile
-    // (or --no-prefill-borrow) disabled slot lending, check free VRAM left after the expert cache and reserve.
-    // If idle VRAM comfortably holds a larger owned chunk (leaving >= 4 GiB free for MXFP8 slab + verify + KV),
-    // raise o.prefill_chunk without lending a single cache slot. Set =1 for auto (up to o.prefill_auto_max), or
-    // =N (>= 2048) to cap the chunk size.
+    // (or --no-prefill-borrow) disabled slot lending, check free VRAM left after the expert cache, reserve, and
+    // non-prefill post-cache needs (draft head + late allocs). Note: KV for o.max_context is already allocated
+    // before device_free_bytes() unless elastic KV (--kv-grow) is active, so default keep_mib is 2560 MiB on top
+    // of reserve + non-prefill post-cache (4096 MiB when elastic KV will grow later). STRATA_PF_OWN_KEEP_MIB
+    // overrides keep_mib explicitly. Set STRATA_PF_OWN_CHUNK=1 for auto (up to o.prefill_auto_max), or =N (>= 2048)
+    // to cap the chunk size.
     if (o.prefill_own_from_auto && !pf_borrow && !multi_gpu && stages.empty() && !peer_on(o) &&
         std::none_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; })) {
         const char* env_own = ::strata::program::RuntimeConfig::value("STRATA_PF_OWN_CHUNK");
         const int64_t env_val = (env_own != nullptr && env_own[0] != '\0') ? std::atoll(env_own) : 0;
         if (env_val > 0) {
-            constexpr int64_t kOwnChunkKeepMib = 4096;
+            const bool kv_elastic = strata::core::qsa_kv_elastic() || slot_kv_elastic || slot_gdn_elastic;
+            int64_t keep_mib = kv_elastic ? 4096 : 2560;
+            bool keep_from_env = false;
+            if (const char* env_keep = ::strata::program::RuntimeConfig::value("STRATA_PF_OWN_KEEP_MIB");
+                env_keep != nullptr && env_keep[0] != '\0') {
+                char* endp = nullptr;
+                errno = 0;
+                const long long v = std::strtoll(env_keep, &endp, 10);
+                if (endp != env_keep && *endp == '\0' && v >= 0) {
+                    constexpr int64_t kMaxKeepMib = int64_t{1} << 30;
+                    keep_mib = (errno == ERANGE || v > kMaxKeepMib) ? kMaxKeepMib : (int64_t) v;
+                    keep_from_env = true;
+                }
+            }
             uint64_t cache_b = 0;
             if (!sized_slots.empty()) {
                 for (const int64_t sb : sized_slots)
@@ -12650,10 +13188,9 @@ int main(int argc, char** argv) {
                           (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nibble_max_slot_bytes(), slot_guard);
             }
             const size_t fb = strata::core::device_free_bytes();
-            const int64_t room_mib =
-                fb > cache_b ? (int64_t) ((fb - cache_b) >> 20) - o.vram_reserve_mib - (int64_t) (pipe_first >> 20) -
-                                   (int64_t) (post_cache_non_pf_b >> 20)
-                             : 0;
+            const int64_t free_after_cache_mib = fb > cache_b ? (int64_t) ((fb - cache_b) >> 20) : 0;
+            const int64_t non_pf_mib = (int64_t) (pipe_first >> 20) + (int64_t) (post_cache_non_pf_b >> 20);
+            const int64_t room_mib = free_after_cache_mib - o.vram_reserve_mib - non_pf_mib;
             int64_t ctx_cap = o.max_context > 0 ? std::min<int64_t>(o.prefill_auto_max, o.max_context) : o.prefill_auto_max;
             if (o.prefill_auto_cap > 0) ctx_cap = std::min<int64_t>(ctx_cap, o.prefill_auto_cap);
             int64_t top_c = (env_val == 1) ? ctx_cap : std::min<int64_t>(ctx_cap, env_val);
@@ -12664,25 +13201,39 @@ int main(int argc, char** argv) {
             const int64_t cands[] = {top_c, 16384, 8192, 4096};
             int64_t picked = o.prefill_chunk;
             int64_t picked_mib = 0;
+            int64_t top_own_mib = 0;
             for (int64_t c : cands) {
                 if (c > top_c || c <= picked) continue;
                 const int64_t own_mib =
                     ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, c, srcp != nullptr) >> 20) + 64;
-                if (room_mib >= own_mib + kOwnChunkKeepMib) {
+                if (c == top_c) top_own_mib = own_mib;
+                if (room_mib >= own_mib + keep_mib) {
                     picked = c;
                     picked_mib = own_mib;
                     break;
                 }
             }
+            const char* keep_tag = keep_from_env ? ", env" : (kv_elastic ? ", elastic-kv" : "");
             if (picked > o.prefill_chunk) {
                 std::fprintf(stderr,
-                             "strata generate: STRATA_PF_OWN_CHUNK: raising owned prefill chunk %lld -> %lld "
-                             "(%lld MiB buffers, %lld MiB free after cache + %d MiB reserve, %lld MiB kept free)\n",
-                             (long long) o.prefill_chunk, (long long) picked, (long long) picked_mib,
-                             (long long) room_mib, o.vram_reserve_mib, (long long) kOwnChunkKeepMib);
+                             "strata generate: STRATA_PF_OWN_CHUNK: chunk %lld -> %lld "
+                             "(free_after_cache=%lld MiB, room=%lld MiB, own=%lld MiB, keep=%lld MiB [reserve=%d non_pf=%lld%s])\n",
+                             (long long) o.prefill_chunk, (long long) picked, (long long) free_after_cache_mib,
+                             (long long) room_mib, (long long) picked_mib, (long long) keep_mib,
+                             o.vram_reserve_mib, (long long) non_pf_mib, keep_tag);
                 o.prefill_chunk = picked;
                 o.no_prefill_borrow = true;
                 if (auto_cache) post_cache_extra_b = (picked_mib << 20) + post_cache_non_pf_b;
+            } else {
+                if (top_own_mib == 0 && top_c > 0) {
+                    top_own_mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, top_c, srcp != nullptr) >> 20) + 64;
+                }
+                std::fprintf(stderr,
+                             "strata generate: STRATA_PF_OWN_CHUNK: keeping chunk %lld "
+                             "(free_after_cache=%lld MiB, room=%lld MiB, own(%lld)=%lld MiB, keep=%lld MiB [reserve=%d non_pf=%lld%s])\n",
+                             (long long) o.prefill_chunk, (long long) free_after_cache_mib, (long long) room_mib,
+                             (long long) top_c, (long long) top_own_mib, (long long) keep_mib,
+                             o.vram_reserve_mib, (long long) non_pf_mib, keep_tag);
             }
         }
     }
@@ -14436,7 +14987,7 @@ int main(int argc, char** argv) {
     strata::spec::PackBpeCodec cli_bpe_codec;
     if (!o.serve && o.spec >= 2 && (o.suffix_draft > 0 || o.lookup_chain > 0) && !o.pack.empty()) {
         const char* se = ::strata::program::RuntimeConfig::value("STRATA_SUFFIX_SHADOW");
-        if (se != nullptr ? se[0] != '0' : (g_nv8211_main || strata::spec::SuffixDrafter::draft_copy_default())) {
+        if (se != nullptr ? se[0] != '0' : (g_nv8211_main || strata::spec::SuffixDrafter::draft_copy_default() || strata::spec::SuffixDrafter::series_counter_default())) {
             std::string bpe_err;
             if (cli_bpe_codec.load(o.pack, bpe_err)) (void) cli_bpe_codec.preload_merges();
         }
@@ -16633,7 +17184,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: the prompt path reads the experts a helper cache holds from that "
                                  "cache (STRATA_PREFILL_HELPER_SOURCE)\n");
         }
-        strata::prefill::Prefill sp(resolved_policy);
+        strata::prefill::Prefill sp(compiled_engine);
         // 149-prefetch STRATA_RAM_ADAPT2=1 (with STRATA_RAM_ADAPT=n, the promotions staged per window): see the window loop
         struct RamAdapt2 {
             bool on = false;
@@ -17420,6 +17971,7 @@ int main(int argc, char** argv) {
                 st.sp.set_ring_room(room_here ? mtp_room_slots : 0);
                 st.sp.set_ring_room_base(room_here ? mtp.experts_base() : nullptr, room_here ? mtp.experts_bytes() : 0);
                 if (share_pool) st.sp.set_cpu_pool(&pool);   // one stage at a time takes it for a chunk (prefill.cpp)
+                st.sp.bind_compiled_engine(compiled_engine);
                 if (!st.sp.init(st.wt, g, st.ss, srcp, &st.cache, host_res.data(), o.prefill_chunk, (void*) st.stream,
                                 err, sb, sbb, o.prefill_head_alias)) {
                     err = "layer split, CUDA" + std::to_string(st.dev) + " prompt path: " + err;
@@ -17871,6 +18423,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
                     ver_same.bind_providers(cuda_providers);
 #endif
+                    ver_same.bind_compiled_engine(&compiled_engine);
                     ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)), err);
                 } else {
                     GpuStage& gs = *stages[(size_t) st - 1];
@@ -17892,6 +18445,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
                     gs.ver.bind_providers(cuda_providers);
 #endif
+                    gs.ver.bind_compiled_engine(&compiled_engine);
                     ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, batch_max_t(), err);
                     split_drive.cache_base[st] = gs.cache.device_slot(0);
                     split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
@@ -17949,6 +18503,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
                 gs.ver_b.bind_providers(cuda_providers);
 #endif
+                gs.ver_b.bind_compiled_engine(&compiled_engine);
                 if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, o.spec, err)) {
                     std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA%d (stage %d): %s "
                                          "(raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n",
@@ -17974,6 +18529,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
             ver_b.bind_providers(cuda_providers);
 #endif
+            ver_b.bind_compiled_engine(&compiled_engine);
             if (!ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
                 std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA0 (the first card): "
                                      "%s (raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n", err.c_str());
@@ -18016,6 +18572,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
         ver.bind_providers(cuda_providers);
 #endif
+        ver.bind_compiled_engine(&compiled_engine);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -18208,6 +18765,38 @@ int main(int argc, char** argv) {
                                           " stage), the other stages' taps are gathered onto it").c_str() : "");
             }
         }
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+        bool df2_serve_overlap_ctx = false;
+        {
+            const char* ov_env = ::strata::program::RuntimeConfig::value("STRATA_DF2_OVERLAP_CTX");
+            if (ov_env != nullptr && ov_env[0] == '1' && use_df2 && !multi_gpu && !batch_df2 && !serve_ubtree_ready &&
+                ver.tapping() && df2.device() == ver.device()) {
+                std::string ov_err;
+                if (df2.prepare_spec_ctx(ver.tap_dev(), ov_err) && ver.enable_taps_ready_event(ov_err)) {
+                    df2_serve_overlap_ctx = true;
+                    ver.set_taps_launch_cb([&df2, ev = ver.taps_ready_event()](int T_win, int64_t pos0_win) {
+                        df2.spec_ctx_launch(ev, T_win, pos0_win);
+                    });
+                    std::fprintf(stderr, "strata serve: STRATA_DF2_OVERLAP_CTX=1 active (speculative DFlash2 context overlapped, T<=%d)\n",
+                                 strata::core::Dflash2Drafter::kSpecCtxMaxRows);
+                } else {
+                    std::fprintf(stderr, "strata serve: STRATA_DF2_OVERLAP_CTX=1 inactive (%s)\n", ov_err.c_str());
+                }
+            }
+        }
+        struct Df2ServeOverlapCleanup {
+            bool active;
+            strata::core::Verifier& v;
+            strata::core::Dflash2Drafter& d;
+            ~Df2ServeOverlapCleanup() {
+                if (active) {
+                    v.set_taps_launch_cb({});
+                    if (d.spec_ctx_in_flight()) (void) v.release_gpu_waits(5000);
+                    d.spec_ctx_cancel();
+                }
+            }
+        } df2_serve_overlap_cleanup{df2_serve_overlap_ctx, ver, df2};
+#endif
         // the taps of the window just run (rows 0..rows-1), where the drafter reads them: the verifier's own buffer on one card; on a layer split every
         // stage's share landed on the drafter's card (Verifier::gather_taps; the drafter's stream waits on the copies)
         auto df2_win_taps = [&](int rows, std::string& e) -> const float* {
@@ -22065,7 +22654,7 @@ int main(int argc, char** argv) {
         static const auto get_shadow_codec = [](const std::string& pack_dir) -> strata::spec::ShadowCodec {
             static const bool shadow_on = [] {
                 const char* e = ::strata::program::RuntimeConfig::value("STRATA_SUFFIX_SHADOW");
-                return e != nullptr ? e[0] != '0' : (g_nv8211_main || strata::spec::SuffixDrafter::draft_copy_default());
+                return e != nullptr ? e[0] != '0' : (g_nv8211_main || strata::spec::SuffixDrafter::draft_copy_default() || strata::spec::SuffixDrafter::series_counter_default());
             }();
             if (!shadow_on || pack_dir.empty()) return {};
             static strata::spec::PackBpeCodec codec;
@@ -22082,6 +22671,9 @@ int main(int argc, char** argv) {
         if (shadow_codec.encode != nullptr) sfx.set_shadow_codec(shadow_codec);
         if (sfx.draft_copy_enabled())
             std::fprintf(stderr, "strata spec: STRATA_DRAFT_COPY=1 active (causal schema + source-offset proposer, shadow_codec=%s)\n",
+                         shadow_codec.encode != nullptr ? "on" : "off");
+        if (sfx.series_counter_enabled())
+            std::fprintf(stderr, "strata spec: STRATA_SPEC_SERIES_COUNTER=1 active (repeating-series/counter proposer, shadow_codec=%s)\n",
                          shadow_codec.encode != nullptr ? "on" : "off");
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         strata::spec::DraftPolicy policy_idle(S);   // --draft auto: the other drafter's learned costs; swapped in with it when a request uses the other drafter
@@ -23993,7 +24585,7 @@ int main(int argc, char** argv) {
                         batch_sfx_policy.set_context(q.p);
                         const int t_df2 = 1+(q.draft_ready?df2_snapped:std::min(df2_max,(int)strata::core::Dflash2Drafter::kDrafts));
                         const auto offer=DraftControl::offer(batch_sfx_policy,
-                            {sfx_tok,sfx_n,sfx_m,sfx_src,batch_sfx[(size_t)b].draft_copy_enabled()},
+                            {sfx_tok,sfx_n,sfx_m,sfx_src,batch_sfx[(size_t)b].draft_copy_enabled() || batch_sfx[(size_t)b].series_counter_enabled()},
                             {t_df2,q.draft_ready?DraftReady::ready:DraftReady::deferred,q.draft_ready?&q.draft[0]:nullptr,may_skip},
                             snap_slot_extra(sfx_n,max_sfx));
                         if (offer.pick.lookup) {
@@ -30829,17 +31421,37 @@ int main(int argc, char** argv) {
 #endif
                         // Opt-in Layer-39 terminal dead-row pruning: the target stores KV for every
                         // prompt row; only the drafter reads the terminal hidden rows.
-                        const bool single = !multi_gpu && q==0 && o.batch<=1 && o.prompt_cache==0 &&
-                            pp_next_check==INT64_MAX && req_imgs.empty() && co_set.empty()
+                        // STRATA_PF_PRUNE_L39=1 unlocks serve mode whenever !use_mtp && !multi_gpu:
+                        // sp.on_chunk never reads R_rows when !use_mtp (DFlash2 taps run on BlockInput
+                        // before L39 QSA projections; prompt-cache checkpoints copy KV/GDN/PLE only),
+                        // so default o.prompt_cache=6, pp_next_check, q>0, o.batch>1, and req_imgs do not block it.
+                        const char* prune_l39_env = ::strata::program::RuntimeConfig::value("STRATA_PF_PRUNE_L39");
+                        const bool prune_l39_on = prune_l39_env != nullptr && prune_l39_env[0] != '\0' && std::strcmp(prune_l39_env, "0") != 0;
+                        const bool single_base = !multi_gpu && q==0 && o.batch<=1 && o.prompt_cache==0 &&
+                            pp_next_check==INT64_MAX && req_imgs.empty() && co_set.empty();
+                        const bool single = single_base
 #if defined(STRATA_HAVE_DFLASH2)
                             && !use_df2
 #endif
                             ;
-                        const auto first = !single ? 0 : !use_mtp ? int64_t(r) :
-                            (active_mtp().window()==32768 && active_mtp().cell_floor()==0 ?
-                                active_mtp().first_needed() : int64_t(0));
+                        const bool prune_l39_serve = prune_l39_on && !use_mtp && !multi_gpu;
+                        const auto first = prune_l39_serve ? int64_t(r)
+                            : (!single ? 0 : !use_mtp ? int64_t(r) :
+                               (active_mtp().window()==32768 && active_mtp().cell_floor()==0 ?
+                                   active_mtp().first_needed() : int64_t(0)));
                         const char* term_prune_env = ::strata::program::RuntimeConfig::value("STRATA_PF_TERMINAL_PRUNE");
-                        const bool term_prune_on = term_prune_env != nullptr && term_prune_env[0] != '\0' && std::strcmp(term_prune_env, "0") != 0;
+                        const bool term_prune_on =
+                            (term_prune_env != nullptr && term_prune_env[0] != '\0' && std::strcmp(term_prune_env, "0") != 0);
+                        if (prune_l39_on) {
+                            static bool l39_serve_logged = false;
+                            if (!l39_serve_logged) {
+                                l39_serve_logged = true;
+                                std::fprintf(stderr,
+                                    "strata serve: STRATA_PF_PRUNE_L39=1 terminal_first=%lld (r=%lld q=%lld use_mtp=%d multi_gpu=%d prompt_cache=%d pp_next_check=%s batch=%d)\n",
+                                    (long long) first, (long long) r, (long long) q, (int) use_mtp, (int) multi_gpu,
+                                    o.prompt_cache, pp_next_check == INT64_MAX ? "none" : "set", o.batch);
+                            }
+                        }
                         strata::prefill::TerminalRead consumer(&sp, first, term_prune_on);
                         run_ok = sp.run(ids.data() + q, r - q, q, e, admit_slot < 0);
                     }
@@ -32358,10 +32970,17 @@ int main(int argc, char** argv) {
             }
             std::vector<int32_t> drafts(DS, 0), window(WS), outv(WS);
             std::vector<float> dprob(DS, 0.0f);
-            std::array<float, 8> dwin_s{};   // the probabilities the current window was chosen from (STRATA_SPEC_COST)
-            // STRATA_SPEC_TRACE=<file> in serve (bench only, off by default): per round "R p T a sfx ms k match | probs | drafts | lookup draft | committed tokens"
-            static std::FILE* const df2_trace = [] { const char* tf = ::strata::program::RuntimeConfig::value("STRATA_SPEC_TRACE"); return tf != nullptr && tf[0] != '\0' ? std::fopen(tf, "a") : nullptr; }();
+            std::array<float, strata::kernels::kWindowMaxT> dwin_s{};   // the probabilities the current window was chosen from (STRATA_SPEC_COST)
+            // STRATA_SPEC_TRACE=1 prints one compact per-window line to stderr (0-ULP bit-exact diagnostic);
+            // STRATA_SPEC_TRACE=<file> appends legacy per-round trace; unset/"0" has zero overhead.
+            static const int srv_spec_trace_mode = spec_trace_mode(::strata::program::RuntimeConfig::value("STRATA_SPEC_TRACE"));
+            static const bool srv_spec_trace_stderr = (srv_spec_trace_mode == 1);
+            static std::FILE* const df2_trace = [] {
+                const char* tf = ::strata::program::RuntimeConfig::value("STRATA_SPEC_TRACE");
+                return spec_trace_mode(tf) == 2 ? std::fopen(tf, "a") : nullptr;
+            }();
             static const bool trace_nopick = ::strata::program::RuntimeConfig::value("STRATA_SPEC_TRACE_NOPICK") != nullptr;   // the lookup draft is logged but never taken
+            SpecWinProv srv_bw_prov{};
             std::array<int32_t, 8> tr_d{};
             std::array<int32_t, 16> tr_s{};
             int tr_k = 0, tr_match = 0;
@@ -32385,6 +33004,7 @@ int main(int argc, char** argv) {
 #endif
             if (sfx_on) {
                 sfx.reset();
+                policy.reset_lookup_ema();
                 if (sfx.sam_mode() && !ids.empty()) {
                     std::vector<int32_t> ids32(ids.size());
                     for (size_t i = 0; i < ids.size(); ++i) ids32[i] = (int32_t) ids[i];
@@ -32853,7 +33473,7 @@ int main(int argc, char** argv) {
                     const int k = sfx.propose(2 * S - 1, pl_sbuf.data());
                     const int match = sfx.last_match();
                     const int sfx_src = sfx.last_source();
-                    const auto pk=DraftControl::offer(policy,{pl_sbuf.data(),k,match,sfx_src,sfx.draft_copy_enabled()},
+                    const auto pk=DraftControl::offer(policy,{pl_sbuf.data(),k,match,sfx_src,sfx.draft_copy_enabled() || sfx.series_counter_enabled()},
                                                       {w.T,DraftReady::ready,chain0},S-1).pick;
                     if (!pk.lookup) return;
                     w.T = pk.t;
@@ -33427,6 +34047,11 @@ int main(int argc, char** argv) {
                 }
                 return sfx_cached_k;
             };
+            static const int srv_sfx_raw_max_t = sfx_raw_max_t_from_env();
+            static const bool srv_spec_ctrl_v2 = spec_ctrl_v2_from_env();
+            static const bool srv_spec_dinkelbach = spec_dinkelbach_from_env();
+            [[maybe_unused]] static const bool srv_df2_nprefix4 = spec_df2_nprefix4_from_env();
+            [[maybe_unused]] static const bool srv_mid_splice_on = spec_mid_splice_from_env();
 #if defined(STRATA_HAVE_DFLASH2)
 #if defined(STRATA_GPU_METAL)
             const int df2_skip_min = strata::spec::df2_lookup_skip_min(8);
@@ -33536,8 +34161,57 @@ int main(int argc, char** argv) {
             int64_t tr_sam_skip = 0, tr_sam_skip_acc = 0;
             int64_t tr_hist[33] = {};
             double tr_b1_ms = 0.0, tr_b2_ms = 0.0;
-            strata::spec::BwDeepSpec srv_bw_spec{};
-            int srv_bw_avail_k = 0, srv_bw_b1_n = 0, srv_bw_b2_n = 0;
+            static const bool srv_bw_chain_on = [] {
+                const char* v = ::strata::program::RuntimeConfig::value("STRATA_BW_DF2_CHAIN");
+                return v != nullptr && v[0] != '\0' && v[0] != '0';
+            }();
+            static const bool srv_spec_b3_on = [] {
+                const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_BLOCK3");
+                return v != nullptr && v[0] != '\0' && v[0] != '0';
+            }();
+            static const bool srv_b2_rope_fix = [] {
+                const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_B2_ROPE_FIX");
+                return v != nullptr && v[0] != '\0' && v[0] != '0';
+            }();
+            static const bool srv_dc_chain_b2 = [] {
+                const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_DC_CHAIN_B2");
+                return v != nullptr && v[0] != '\0' && v[0] != '0';
+            }();
+            static const bool srv_spec_snap_wide = [] {
+                const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_SNAP_WIDE");
+                return v == nullptr || v[0] == '\0' || v[0] != '0';
+            }();
+            static const double srv_spec_b2_ev_gain = [] {
+                const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_B2_EV_GAIN");
+                const double g = (v != nullptr && v[0] != '\0') ? std::atof(v) : 1.02;
+                return (g > 0.0) ? g : 1.02;
+            }();
+            static const double srv_spec_b3_ev_gain = [] {
+                const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_B3_EV_GAIN");
+                const double g = (v != nullptr && v[0] != '\0') ? std::atof(v) : srv_spec_b2_ev_gain;
+                return (g > 0.0) ? g : srv_spec_b2_ev_gain;
+            }();
+            static const int srv_sfx_tail_min_match = [] {
+                const char* v = ::strata::program::RuntimeConfig::value("STRATA_SFX_TAIL_MIN_MATCH");
+                return (v != nullptr && v[0] != '\0') ? std::clamp(std::atoi(v), 2, 16) : 8;
+            }();
+            strata::spec::SpeculativeController srv_bw_spec([&] {
+                strata::spec::SpecControllerConfig c{};
+                c.max_window_t = std::min<int>({o.spec, (int) strata::kernels::kWindowMaxT, strata::spec::SpeculativeController::kMaxTrackedT});
+                c.bw_chain_enabled = srv_bw_chain_on;
+                c.chain_block3_enabled = srv_spec_b3_on;
+                c.snap_wide_buckets = srv_spec_snap_wide;
+                c.min_block2_ev_gain = srv_spec_b2_ev_gain;
+                c.min_block3_ev_gain = srv_spec_b3_ev_gain;
+                c.draft_copy_enabled = sfx.draft_copy_enabled();
+                c.ctrl_v2 = srv_spec_ctrl_v2;
+                c.dinkelbach_enabled = srv_spec_dinkelbach;
+                c.df2_skip_min = df2_skip_min;
+                c.shadow_skip_min = shadow_skip_min;
+                c.draft_conf = o.draft_conf;
+                return c;
+            }());
+            int srv_bw_avail_k = 0, srv_bw_b1_n = 0, srv_bw_b2_n = 0, srv_bw_b3_n = 0;
             double srv_bw_draft_ms = 0.0;
             auto copy_tree8_to_16 = [](const strata::spec::TreePlan& t8, strata::spec::TreePlan16& t16) {
                 t16 = {};
@@ -33549,7 +34223,16 @@ int main(int argc, char** argv) {
             };
             // the next round's drafts from the committed rows' taps (DFlash2), as the CLI loop does
             auto run_df2_chain = [&](int64_t base_s, const int32_t* dd_in, const float* pp_in) {
-                for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd_in[i]; dprob[i] = pp_in[i]; }
+                for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) {
+                    drafts[i] = dd_in[i];
+                    dprob[i] = pp_in[i];
+                }
+                srv_bw_prov = {};
+                srv_bw_b1_n = std::min<int>((int) drafts.size(), strata::core::Dflash2Drafter::kDrafts);
+                srv_bw_prov.b1 = srv_bw_b1_n;
+                srv_bw_b2_n = 0;
+                srv_bw_b3_n = 0;
+                srv_bw_avail_k = srv_bw_b1_n;
 #if defined(STRATA_GPU_METAL)
                 static const bool metal_df2_chain = [] {
                     const char* v = ::strata::program::RuntimeConfig::value("STRATA_METAL_DF2_CHAIN");
@@ -33593,60 +34276,260 @@ int main(int argc, char** argv) {
                     return;
                 }
 #endif
-                srv_bw_b1_n = std::min<int>((int) drafts.size(), strata::core::Dflash2Drafter::kDrafts);
-                srv_bw_b2_n = 0;
-                srv_bw_avail_k = srv_bw_b1_n;
                 if (o.bw_deep_spec && !srv_have_tree && drafts.size() > (size_t) strata::core::Dflash2Drafter::kDrafts) {
                     static const bool bw_chain = [] {
                         const char* v = ::strata::program::RuntimeConfig::value("STRATA_BW_DF2_CHAIN");
                         return v != nullptr && v[0] != '\0' && v[0] != '0';
                     }();
-                    const int max_k = std::min<int>((int) drafts.size(), strata::spec::BwDeepSpec::kMaxK);
-                    if (bw_chain && srv_bw_spec.should_chain_block2(pp_in, srv_bw_b1_n, max_k)) {
-                        const Clock::time_point tb2_0 = Clock::now();
+                    const int max_k = std::min<int>((int) drafts.size(), std::min<int>((int) strata::kernels::kWindowMaxT, strata::spec::SpeculativeController::kMaxTrackedT) - 1);
+                    const int base_avail_k = srv_bw_avail_k;
+                    // Evaluate CPU suffix + stateless DraftCopyEngine::propose_on_tail BEFORE launching GPU B2.
+                    int32_t ltail_pre[strata::spec::SpeculativeController::kMaxTrackedT];
+                    int lk_pre = 0, lm_pre = 0, lsrc_pre = 0;
+                    bool pre_dc_ok = false, pre_valid = false, skip_gpu_b2 = false;
+                    if (o.suffix_draft > 0 && base_avail_k >= 2 && base_avail_k < max_k) {
+                        lk_pre = sfx.propose_after(drafts.data(), base_avail_k, max_k - base_avail_k, ltail_pre, &lm_pre, &lsrc_pre);
+                        if (srv_sfx_raw_max_t > 0 && lsrc_pre == 1) {
+                            lk_pre = std::min(lk_pre, std::max(0, srv_sfx_raw_max_t - 1 - base_avail_k));
+                        }
+                        pre_dc_ok = (lsrc_pre == strata::spec::kSourceDraftCopySchema ||
+                                     lsrc_pre == strata::spec::kSourceDraftCopySource ||
+                                     lsrc_pre == strata::spec::kSourceSeriesCounter ||
+                                     lsrc_pre == 2);
+                        pre_valid = lk_pre > 0 && ((pre_dc_ok && lk_pre >= 2) || lm_pre >= srv_sfx_tail_min_match);
+                        skip_gpu_b2 = !srv_dc_chain_b2 && (lk_pre >= 4) && (pre_dc_ok || lm_pre >= srv_sfx_tail_min_match);
+                    }
+                    if (skip_gpu_b2) {
+                        for (int i = 0; i < lk_pre; ++i) {
+                            drafts[(size_t) (base_avail_k + i)] = ltail_pre[i];
+                            dprob[(size_t) (base_avail_k + i)] = 0.92f;
+                        }
+                        srv_bw_avail_k = base_avail_k + lk_pre;
+                        srv_bw_prov.pre_dc = lk_pre;
+                        srv_bw_prov.tail_src = lsrc_pre;
+                        srv_bw_prov.b2_skip = true;
+                        for (size_t i = (size_t) srv_bw_avail_k; i < drafts.size(); ++i) { drafts[i] = 0; dprob[i] = 0.0f; }
+                        return;
+                    }
+                    // Opt-in STRATA_SPEC_MID_SPLICE=1: mid-chain neural-confirmed suffix splice when full B1 tail misses.
+                    if (srv_mid_splice_on && o.suffix_draft > 0 && !pre_valid && base_avail_k >= 2 && base_avail_k < max_k) {
+                        const MidSpliceResult ms = try_mid_chain_suffix_splice(
+                            sfx, drafts, dprob, base_avail_k, max_k, srv_sfx_raw_max_t);
+                        if (ms.spliced) {
+                            srv_bw_b1_n = ms.b1_keep;
+                            srv_bw_prov.b1 = ms.b1_keep;
+                            srv_bw_avail_k = ms.new_avail_k;
+                            srv_bw_prov.pre_dc = ms.added_k;
+                            srv_bw_prov.tail_src = ms.src;
+                            if ((!srv_dc_chain_b2 && ms.added_k >= 4) || srv_bw_avail_k >= max_k || ms.added_k >= 12) {
+                                srv_bw_prov.b2_skip = true;
+                                for (size_t i = (size_t) srv_bw_avail_k; i < drafts.size(); ++i) { drafts[i] = 0; dprob[i] = 0.0f; }
+                                return;
+                            }
+                        }
+                    }
+                    // STRATA_SPEC_DC_CHAIN_B2=1 (opt-in): prepend pre_dc immediately after B1, and only skip GPU B2
+                    // when pre_dc already fills >= 12 tokens or hits max_k; otherwise condition GPU B2 on pre_dc's tail!
+                    if (srv_dc_chain_b2 && pre_valid && base_avail_k < max_k) {
+                        const int take_pre = std::min(lk_pre, max_k - base_avail_k);
+                        for (int i = 0; i < take_pre; ++i) {
+                            drafts[(size_t) (base_avail_k + i)] = ltail_pre[i];
+                            dprob[(size_t) (base_avail_k + i)] = pre_dc_ok ? 0.94f : 0.92f;
+                        }
+                        srv_bw_avail_k = base_avail_k + take_pre;
+                        srv_bw_prov.pre_dc = take_pre;
+                        srv_bw_prov.tail_src = lsrc_pre;
+                        if (srv_bw_avail_k >= max_k || take_pre >= 12) {
+                            srv_bw_prov.b2_skip = true;
+                            for (size_t i = (size_t) srv_bw_avail_k; i < drafts.size(); ++i) { drafts[i] = 0; dprob[i] = 0.0f; }
+                            return;
+                        }
+                    }
+                    strata::spec::DraftContext srv_dctx{};
+                    srv_dctx.df2_active = true;
+                    srv_dctx.b1_count = srv_bw_avail_k;
+                    srv_dctx.pre_dc_count = srv_bw_prov.pre_dc;
+                    srv_dctx.b1_probs = (srv_bw_prov.pre_dc > 0) ? dprob.data() : pp_in;
+                    srv_dctx.max_draft_k = max_k;
+                    const bool want_b2 = bw_chain && srv_bw_avail_k >= 2 && srv_bw_avail_k < max_k &&
+                                         srv_bw_spec.plan_draft(srv_dctx).chain_block2;
+                    if (want_b2) {
+                        const int np2 = (srv_df2_nprefix4 && srv_bw_avail_k >= 4) ? 4 : 2;
+                        const int rope_off = (np2 > 2) ? (np2 - 1) : ((srv_b2_rope_fix || srv_bw_prov.pre_dc > 0) ? 1 : 2);
+                        int32_t pfx2[4] = {};
+                        for (int i = 0; i < np2; ++i) pfx2[i] = drafts[(size_t) (srv_bw_avail_k - np2 + i)];
+                        const int64_t s2_start = base_s + srv_bw_avail_k - rope_off;
                         int32_t dd2[strata::core::Dflash2Drafter::kDrafts];
                         float pp2[strata::core::Dflash2Drafter::kDrafts];
                         int b2_nout = 0;
-                        const int32_t pfx2[2] = {dd_in[strata::core::Dflash2Drafter::kDrafts - 2], dd_in[strata::core::Dflash2Drafter::kDrafts - 1]};
-                        bool b2_ok = df2.draft_block_overlap(base_s + strata::core::Dflash2Drafter::kDrafts - 2, pfx2, 2, dd2, pp2, b2_nout, err);
-                        if (!b2_ok || b2_nout <= 0) {
-                            b2_ok = df2.draft_block_only(base_s + strata::core::Dflash2Drafter::kDrafts, dd_in[strata::core::Dflash2Drafter::kDrafts - 1], dd2, pp2, err);
-                            b2_nout = b2_ok ? strata::core::Dflash2Drafter::kDrafts : 0;
-                        }
-                        const double b2m = std::chrono::duration<double, std::milli>(Clock::now() - tb2_0).count();
-                        srv_bw_spec.observe_draft(0.0, b2m);
-                        srv_bw_draft_ms += b2m;
-                        if (b2_ok && b2_nout > 0) {
-                            const int take = std::min<int>(b2_nout, max_k - srv_bw_b1_n);
-                            for (int i = 0; i < take; ++i) {
-                                drafts[(size_t) (srv_bw_b1_n + i)] = dd2[i];
-                                dprob[(size_t) (srv_bw_b1_n + i)] = pp2[i];
+                        const bool allow_fused_b23 = !srv_df2_nprefix4 &&
+                                                     !(srv_dc_chain_b2 && o.suffix_draft > 0 && sfx.draft_copy_enabled()) &&
+                                                     srv_bw_prov.pre_dc == 0;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+                        if (allow_fused_b23 && srv_bw_b1_n + 6 < max_k && srv_bw_spec.should_pipeline_block3(pp_in, srv_bw_b1_n, max_k)) {
+                            const Clock::time_point tb23_0 = Clock::now();
+                            int32_t dd3[strata::core::Dflash2Drafter::kDrafts];
+                            float pp3[strata::core::Dflash2Drafter::kDrafts];
+                            int b3_nout = 0;
+                            const bool b23_ok = df2.draft_block_overlap_b2_b3(s2_start, pfx2, np2, dd2, pp2, b2_nout, dd3, pp3, b3_nout, err);
+                            const double b23_ms = std::chrono::duration<double, std::milli>(Clock::now() - tb23_0).count();
+                            srv_bw_spec.observe_draft(0.0, b23_ms * 0.5, b23_ms * 0.5);
+                            srv_bw_draft_ms += b23_ms;
+                            if (b23_ok && b2_nout > 0) {
+                                const int take = std::min<int>(b2_nout, max_k - srv_bw_avail_k);
+                                for (int i = 0; i < take; ++i) {
+                                    drafts[(size_t) (srv_bw_avail_k + i)] = dd2[i];
+                                    dprob[(size_t) (srv_bw_avail_k + i)] = pp2[i];
+                                }
+                                srv_bw_b2_n = take;
+                                srv_bw_prov.b2 = take;
+                                srv_bw_avail_k += take;
+                                if (b3_nout > 0 && srv_bw_avail_k < max_k) {
+                                    const int take3 = std::min<int>(b3_nout, max_k - srv_bw_avail_k);
+                                    for (int i = 0; i < take3; ++i) {
+                                        drafts[(size_t) (srv_bw_avail_k + i)] = dd3[i];
+                                        dprob[(size_t) (srv_bw_avail_k + i)] = pp3[i];
+                                    }
+                                    srv_bw_b3_n = take3;
+                                    srv_bw_prov.b3 = take3;
+                                    srv_bw_avail_k += take3;
+                                }
                             }
-                            srv_bw_b2_n = take;
-                            srv_bw_avail_k = srv_bw_b1_n + take;
+                        } else
+#endif
+                        {
+                            const Clock::time_point tb2_0 = Clock::now();
+                            bool b2_ok = df2.draft_block_overlap(s2_start, pfx2, np2, dd2, pp2, b2_nout, err);
+                            if (!b2_ok || b2_nout <= 0) {
+                                b2_ok = df2.draft_block_only(base_s + srv_bw_avail_k, drafts[(size_t) (srv_bw_avail_k - 1)], dd2, pp2, err);
+                                b2_nout = b2_ok ? strata::core::Dflash2Drafter::kDrafts : 0;
+                            }
+                            const double b2m = std::chrono::duration<double, std::milli>(Clock::now() - tb2_0).count();
+                            srv_bw_spec.observe_draft(0.0, b2m);
+                            srv_bw_draft_ms += b2m;
+                            if (b2_ok && b2_nout > 0) {
+                                const int take = std::min<int>(b2_nout, max_k - srv_bw_avail_k);
+                                for (int i = 0; i < take; ++i) {
+                                    drafts[(size_t) (srv_bw_avail_k + i)] = dd2[i];
+                                    dprob[(size_t) (srv_bw_avail_k + i)] = pp2[i];
+                                }
+                                srv_bw_b2_n = take;
+                                srv_bw_prov.b2 = take;
+                                srv_bw_avail_k += take;
+                                // Optional intermediate DC/suffix bridge between B2 and B3 under STRATA_SPEC_DC_CHAIN_B2=1.
+                                if (srv_dc_chain_b2 && o.suffix_draft > 0 && srv_bw_avail_k < max_k) {
+                                    int32_t lmid[strata::spec::SpeculativeController::kMaxTrackedT];
+                                    int lmm = 0, lmsrc = 0;
+                                    int lmk = sfx.propose_after(drafts.data(), srv_bw_avail_k, max_k - srv_bw_avail_k, lmid, &lmm, &lmsrc);
+                                    if (srv_sfx_raw_max_t > 0 && lmsrc == 1) {
+                                        lmk = std::min(lmk, std::max(0, srv_sfx_raw_max_t - 1 - srv_bw_avail_k));
+                                    }
+                                    const bool mid_dc_ok = (lmsrc == strata::spec::kSourceDraftCopySchema ||
+                                                            lmsrc == strata::spec::kSourceDraftCopySource ||
+                                                            lmsrc == strata::spec::kSourceSeriesCounter ||
+                                                            lmsrc == 2);
+                                    if (lmk > 0 && ((mid_dc_ok && lmk >= 2) || lmm >= srv_sfx_tail_min_match)) {
+                                        for (int i = 0; i < lmk; ++i) {
+                                            drafts[(size_t) (srv_bw_avail_k + i)] = lmid[i];
+                                            dprob[(size_t) (srv_bw_avail_k + i)] = mid_dc_ok ? 0.94f : 0.92f;
+                                        }
+                                        srv_bw_avail_k += lmk;
+                                        srv_bw_prov.tail += lmk;
+                                        srv_bw_prov.tail_src = lmsrc;
+                                    }
+                                }
+                                const bool want_b3 =
+                                    srv_bw_b2_n >= 2 && srv_bw_avail_k < max_k &&
+                                    srv_bw_spec.should_chain_block3(dprob.data(), srv_bw_b1_n,
+                                                                    dprob.data() + srv_bw_b1_n,
+                                                                    srv_bw_avail_k - srv_bw_b1_n,
+                                                                    srv_bw_avail_k, max_k);
+                                if (want_b3) {
+                                    const Clock::time_point tb3_0 = Clock::now();
+                                    int32_t dd3[strata::core::Dflash2Drafter::kDrafts];
+                                    float pp3[strata::core::Dflash2Drafter::kDrafts];
+                                    int b3_nout = 0;
+                                    const int np3 = (srv_df2_nprefix4 && srv_bw_avail_k >= 4) ? 4 : 2;
+                                    const int rope_off3 = (np3 > 2) ? (np3 - 1) : ((srv_b2_rope_fix || srv_bw_prov.pre_dc > 0) ? 1 : 2);
+                                    int32_t pfx3[4] = {};
+                                    for (int i = 0; i < np3; ++i) pfx3[i] = drafts[(size_t) (srv_bw_avail_k - np3 + i)];
+                                    bool b3_ok = df2.draft_block_overlap(base_s + srv_bw_avail_k - rope_off3, pfx3, np3, dd3, pp3, b3_nout, err);
+                                    if (!b3_ok || b3_nout <= 0) {
+                                        b3_ok = df2.draft_block_only(base_s + srv_bw_avail_k, drafts[(size_t) (srv_bw_avail_k - 1)], dd3, pp3, err);
+                                        b3_nout = b3_ok ? strata::core::Dflash2Drafter::kDrafts : 0;
+                                    }
+                                    const double b3m = std::chrono::duration<double, std::milli>(Clock::now() - tb3_0).count();
+                                    srv_bw_spec.observe_draft(0.0, 0.0, b3m);
+                                    srv_bw_draft_ms += b3m;
+                                    if (b3_ok && b3_nout > 0) {
+                                        const int take3 = std::min<int>(b3_nout, max_k - srv_bw_avail_k);
+                                        for (int i = 0; i < take3; ++i) {
+                                            drafts[(size_t) (srv_bw_avail_k + i)] = dd3[i];
+                                            dprob[(size_t) (srv_bw_avail_k + i)] = pp3[i];
+                                        }
+                                        srv_bw_b3_n = take3;
+                                        srv_bw_prov.b3 = take3;
+                                        srv_bw_avail_k += take3;
+                                    }
+                                }
+                            }
                         }
                     }
-                    // Dual-table SuffixDrafter LOOK tail extension up to K=16 (T=17) when drafted suffix enters history!
+                    // Dual-table SuffixDrafter / DraftCopy tail extension when drafted suffix enters history.
                     if (o.suffix_draft > 0) {
-                        const int tail_base = bw_chain ? srv_bw_avail_k : std::min(srv_bw_b1_n, S_mtp - 1);
-                        if (tail_base >= 2 && tail_base < max_k) {
-                            int32_t ltail[strata::spec::BwDeepSpec::kMaxK];
-                            int lm = 0;
-                            const int lk = sfx.propose_after(drafts.data(), tail_base, max_k - tail_base, ltail, &lm);
-                            if (lk > 0 && lm >= 8) {
+                        const int tail_base = (bw_chain || srv_bw_prov.pre_dc > 0) ? srv_bw_avail_k : std::min(base_avail_k, S_mtp - 1);
+                        if (tail_base == base_avail_k && srv_bw_prov.pre_dc == 0 && pre_valid) {
+                            for (int i = 0; i < lk_pre; ++i) {
+                                drafts[(size_t) (tail_base + i)] = ltail_pre[i];
+                                dprob[(size_t) (tail_base + i)] = 0.92f;
+                            }
+                            srv_bw_avail_k = tail_base + lk_pre;
+                            srv_bw_prov.pre_dc = lk_pre;
+                            srv_bw_prov.tail_src = lsrc_pre;
+                        } else if (tail_base >= 2 && tail_base < max_k) {
+                            int32_t ltail[strata::spec::SpeculativeController::kMaxTrackedT];
+                            int lm = 0, lsrc = 0;
+                            int lk = sfx.propose_after(drafts.data(), tail_base, max_k - tail_base, ltail, &lm, &lsrc);
+                            if (srv_sfx_raw_max_t > 0 && lsrc == 1) {
+                                lk = std::min(lk, std::max(0, srv_sfx_raw_max_t - 1 - tail_base));
+                            }
+                            const bool dc_ok = (lsrc == strata::spec::kSourceDraftCopySchema ||
+                                                lsrc == strata::spec::kSourceDraftCopySource ||
+                                                lsrc == strata::spec::kSourceSeriesCounter ||
+                                                lsrc == 2);
+                            bool mid_tail_ok = false;
+                            if (srv_mid_splice_on && lk > 0 && lm >= 5) {
+                                double joint_s = 1.0;
+                                for (int i = 0; i < tail_base; ++i) joint_s *= std::clamp((double) dprob[(size_t) i], 0.0, 1.0);
+                                mid_tail_ok = (lm >= 8) || (joint_s >= 0.45);
+                            }
+                            if (lk > 0 && ((dc_ok && lk >= 2) || lm >= srv_sfx_tail_min_match || mid_tail_ok)) {
                                 for (int i = 0; i < lk; ++i) {
                                     drafts[(size_t) (tail_base + i)] = ltail[i];
-                                    dprob[(size_t) (tail_base + i)] = 0.92f;
+                                    dprob[(size_t) (tail_base + i)] = dc_ok ? 0.94f : ((lm >= 8) ? 0.93f : 0.92f);
                                 }
                                 srv_bw_avail_k = tail_base + lk;
+                                srv_bw_prov.tail += lk;
+                                srv_bw_prov.tail_src = lsrc;
+                            } else if (srv_mid_splice_on && tail_base > srv_bw_b1_n + 2) {
+                                const MidSpliceResult ms2 = try_mid_chain_suffix_splice(
+                                    sfx, drafts, dprob, tail_base, max_k, srv_sfx_raw_max_t,
+                                    std::max(srv_bw_b1_n, tail_base - 3), tail_base - 1);
+                                if (ms2.spliced) {
+                                    srv_bw_avail_k = ms2.new_avail_k;
+                                    srv_bw_prov.tail += ms2.added_k;
+                                    srv_bw_prov.tail_src = ms2.src;
+                                } else if (!bw_chain) {
+                                    srv_bw_avail_k = tail_base;
+                                }
                             } else if (!bw_chain) {
                                 srv_bw_avail_k = tail_base;
                             }
                         } else if (!bw_chain) {
                             srv_bw_avail_k = tail_base;
                         }
-                    } else if (!bw_chain) {
-                        srv_bw_avail_k = std::min(srv_bw_b1_n, S_mtp - 1);
+                    } else if (!bw_chain && srv_bw_prov.pre_dc == 0) {
+                        srv_bw_avail_k = std::min(base_avail_k, S_mtp - 1);
                     }
                     for (size_t i = (size_t) srv_bw_avail_k; i < drafts.size(); ++i) { drafts[i] = 0; dprob[i] = 0.0f; }
                     return;
@@ -33853,7 +34736,7 @@ int main(int argc, char** argv) {
                         if (!df2.draft_block_2branch(root_s, pfx0, root_s, pfx1, 3, subA, subB, err, /*refresh_sparse_kv=*/true)) return false;
                         const double b1m_srv = std::chrono::duration<double, std::milli>(Clock::now() - tb1_0).count();
                 tr_b1_ms += b1m_srv;
-                if (o.bw_deep_spec) { srv_bw_spec.observe_draft(b1m_srv); srv_bw_draft_ms = b1m_srv; }
+                if (o.bw_deep_spec || srv_spec_ctrl_v2 || srv_spec_dinkelbach) { srv_bw_spec.observe_draft(b1m_srv); srv_bw_draft_ms = b1m_srv; }
                         strata::core::r9700_merge_2branch_d2_tree32(root_tk, mtp_t4[0], mtp_p4[0],
                                                                     mtp_t4[4], mtp_p4[4], subA, mtp_t4[5], mtp_p4[5], subB,
                                                                     mtp_t4 + 1, mtp_p4 + 1, 3, mtp_t4 + 6, mtp_p4 + 6, 2, srv_tree16);
@@ -33863,7 +34746,7 @@ int main(int argc, char** argv) {
                         if (!df2.draft_block_2branch(root_s, pfx0, root_s, pfx1, 2, subA, subB, err, /*refresh_sparse_kv=*/true)) return false;
                         const double b1m_srv = std::chrono::duration<double, std::milli>(Clock::now() - tb1_0).count();
                 tr_b1_ms += b1m_srv;
-                if (o.bw_deep_spec) { srv_bw_spec.observe_draft(b1m_srv); srv_bw_draft_ms = b1m_srv; }
+                if (o.bw_deep_spec || srv_spec_ctrl_v2 || srv_spec_dinkelbach) { srv_bw_spec.observe_draft(b1m_srv); srv_bw_draft_ms = b1m_srv; }
                         strata::core::r9700_merge_2branch_tree32(root_tk, mtp_t4[0], mtp_p4[0], subA, mtp_t4[1], mtp_p4[1], subB,
                                                                  mtp_t4 + 2, mtp_p4 + 2, 2, srv_tree16);
                     }
@@ -33919,7 +34802,7 @@ int main(int argc, char** argv) {
                 }
                 const double b1m_srv = std::chrono::duration<double, std::milli>(Clock::now() - tb1_0).count();
                 tr_b1_ms += b1m_srv;
-                if (o.bw_deep_spec) { srv_bw_spec.observe_draft(b1m_srv); srv_bw_draft_ms = b1m_srv; }
+                if (o.bw_deep_spec || srv_spec_ctrl_v2 || srv_spec_dinkelbach) { srv_bw_spec.observe_draft(b1m_srv); srv_bw_draft_ms = b1m_srv; }
                 srv_have_tree = false;
                 if (srv_ubtree_req && df2.tree16_mode()) {
                     df2.last_tree16(srv_tree16);
@@ -34277,14 +35160,18 @@ int main(int argc, char** argv) {
                     } else {
                         const int kd = sfx_propose_once(S_look - 1);
                         const int md = sfx_cached_match;
-                        const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
+                        const int kd_cap = (srv_sfx_raw_max_t > 0 && sfx_cached_src == 1)
+                            ? std::min(kd, std::max(0, srv_sfx_raw_max_t - 1)) : kd;
+                        const strata::spec::DraftPolicy::Pick pk = kd_cap > 0 ? policy.choose(S_mtp, kd_cap, md) : strata::spec::DraftPolicy::Pick{};
                         // the taps this round reads: on a layer split every stage's rows are gathered onto the drafter's
                         // card, and a bare ver.tap_dev() is one verifier's buffer - null on a stage that holds none of the
                         // tapped layers, which the drafter could only report as "the taps buffer moved after capture"
                         const float* tpd = df2_win_taps(dfr_n, err);
                         if (tpd == nullptr) { std::printf("ERR %s%c", err.c_str(), 10); return 1; }
-                        if (kd > 0 && pk.lookup && !trace_nopick) {
-                            dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
+                        if (kd_cap > 0 && pk.lookup && !trace_nopick) {
+                            dfr_lookup = true;
+                            dfr_T = (srv_sfx_raw_max_t > 0 && sfx_cached_src == 1) ? std::min(pk.t, srv_sfx_raw_max_t) : pk.t;
+                            dfr_match = md;
                             if (solo_df2_defer && n_stages == 1) {
                                 if (solo_dfr_cnt + dfr_n > 2000 && !flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                                 const int off0 = (int) (dfr_pos % 2048);
@@ -34306,7 +35193,9 @@ int main(int argc, char** argv) {
                             float pp[strata::core::Dflash2Drafter::kDrafts];
                             const Clock::time_point tb1_d0 = Clock::now();
                             if (!df2.draft(tpd, dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                            tr_b1_ms += std::chrono::duration<double, std::milli>(Clock::now() - tb1_d0).count();
+                            const double b1m_dfr = std::chrono::duration<double, std::milli>(Clock::now() - tb1_d0).count();
+                            tr_b1_ms += b1m_dfr;
+                            if (o.bw_deep_spec || srv_spec_ctrl_v2 || srv_spec_dinkelbach) { srv_bw_spec.observe_draft(b1m_dfr); srv_bw_draft_ms = b1m_dfr; }
                             srv_have_tree = false;
                             if (srv_ubtree_req && df2.tree16_mode()) { df2.last_tree16(srv_tree16); srv_have_tree = (srv_tree16.T >= 2); }
                             else if (srv_ubtree_req && df2.tree_mode()) { strata::spec::TreePlan t8{}; df2.last_tree(t8); copy_tree8_to_16(t8, srv_tree16); srv_have_tree = (srv_tree16.T >= 2); }
@@ -34337,9 +35226,24 @@ int main(int argc, char** argv) {
                         wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
                         T = strata::spec::choose_window(wr);
                     }
-                    if (o.bw_deep_spec && req_df2 && req_draft_on && !first_window && !srv_have_tree && srv_bw_avail_k > S_mtp - 1) {
-                        const int bw_room = (int) std::min<int64_t>({(int64_t) S, (int64_t) strata::spec::BwDeepSpec::kMaxT, o.max_context - p});
-                        T = std::max(T, srv_bw_spec.choose_t(dprob.data(), srv_bw_avail_k, srv_bw_b1_n, srv_bw_b2_n, bw_room, srv_bw_draft_ms));
+                    const bool srv_use_bw_ctrl =
+                        req_df2 && req_draft_on && !first_window && !srv_have_tree &&
+                        ((o.bw_deep_spec && (srv_bw_avail_k > S_mtp - 1 || srv_bw_b2_n > 0 || srv_bw_avail_k > 7)) ||
+                         (srv_spec_dinkelbach && srv_bw_avail_k > 0));
+                    if (srv_use_bw_ctrl) {
+                        const int bw_room = (int) std::min<int64_t>({(int64_t) S, (int64_t) strata::kernels::kWindowMaxT,
+                                                                     (int64_t) strata::spec::SpeculativeController::kMaxTrackedT, o.max_context - p});
+                        strata::spec::CandidateSet bw_cs{};
+                        bw_cs.dprob = dprob.data();
+                        bw_cs.avail_k = srv_bw_avail_k;
+                        bw_cs.n_b1 = srv_bw_b1_n;
+                        bw_cs.n_pre_dc = srv_bw_prov.pre_dc;
+                        bw_cs.n_b2 = srv_bw_b2_n;
+                        bw_cs.n_b3 = srv_bw_b3_n;
+                        bw_cs.room_t = bw_room;
+                        bw_cs.from_lookup = false;
+                        bw_cs.first_window = first_window;
+                        T = srv_bw_spec.choose_window(bw_cs).chosen_t;
                     }
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
@@ -34365,10 +35269,16 @@ int main(int argc, char** argv) {
                         const bool probabilistic = use_mtp && !req_df2 && !solo_mtp_oom_skip && active_mtp().prob();   // DFlash2's candidates are not draws from the MTP's q
                         const bool sam_tree_handles_raw = sfx.sam_mode() && srv_ubtree_req && !probabilistic && req_draft_on &&
                             sfx_cached_src == 1 && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SUFFIX_GRAFT", true);
+                        const bool cap_raw_sfx = (srv_sfx_raw_max_t > 0 && sfx_cached_src == 1);
+                        const int k_offer = sam_tree_handles_raw ? 0
+                            : (cap_raw_sfx ? std::min(k, std::max(0, srv_sfx_raw_max_t - 1)) : k);
+                        const int pad_offer = dc_learning
+                            ? (cap_raw_sfx ? std::min(S_look - 1, std::max(0, srv_sfx_raw_max_t - 1)) : (S_look - 1))
+                            : 0;
                         const auto candidate=DraftControl::offer(probabilistic?source_policy:policy,
-                            {sbuf.data(),k,sfx_match,sfx_cached_src,sfx.draft_copy_enabled()},
+                            {sbuf.data(),k,sfx_match,sfx_cached_src,sfx.draft_copy_enabled() || sfx.series_counter_enabled()},
                             {probabilistic?S_mtp:T,probabilistic?DraftReady::probabilistic:req_draft_on?DraftReady::ready:DraftReady::none,
-                             drafts.data()},sam_tree_handles_raw?0:k,dc_learning?S_look-1:0);
+                             drafts.data()},k_offer,pad_offer);
                         if (candidate.eligible) {
                             // a learning stretch may run a longer window than the proposal to time that size: the extra rows repeat the proposal's last
                             // token, which the verifier rejects (a deterministic proposal only: a probabilistic window keeps its own draws)
@@ -34416,7 +35326,7 @@ int main(int argc, char** argv) {
                         T = t;
                     }
                 }
-                std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) std::min<size_t>(dprob.size(), 8), dwin_s.begin());
+                std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) std::min<size_t>(dprob.size(), dwin_s.size()), dwin_s.begin());
                 if (df2_trace != nullptr) std::copy(drafts.begin(), drafts.begin() + (std::ptrdiff_t) std::min<size_t>(drafts.size(), 8), tr_d.begin());
                 // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
                 int chain_n = 0, cm = 0;
@@ -35193,6 +36103,14 @@ int main(int argc, char** argv) {
                     if (a >= 0 && a <= 32) ++tr_hist[a];
                     if (a >= 7) { ++tr_b1_d7_hit; tr_b2_tok_acc += (a - 7); }
                 if (from_sfx && sfx_on) sfx.observe(std::max(0, T - 1 - sfx_pad), a);
+                else if (sfx_on && !first_window) {
+                    if (sfx.series_counter_enabled() && srv_bw_prov.tail_src == strata::spec::kSourceSeriesCounter) {
+                        const int sc_off = srv_bw_prov.pre_dc > 0 ? srv_bw_prov.b1 : (srv_bw_prov.b1 + srv_bw_prov.b2 + srv_bw_prov.b3);
+                        const int sc_prop = srv_bw_prov.pre_dc > 0 ? srv_bw_prov.pre_dc : srv_bw_prov.tail;
+                        if (sc_prop > 0 && a >= sc_off) sfx.observe(sc_prop, std::min(sc_prop, a - sc_off), strata::spec::kSourceSeriesCounter);
+                    }
+                    sfx.tick_raw_guard_round();
+                }
 #if defined(STRATA_HAVE_DFLASH2)
                     if (sam_fast_skip_round) {
                         tr_sam_skip_acc += a;
@@ -35311,6 +36229,18 @@ int main(int argc, char** argv) {
                     }
                     return ok;
                 };
+                const SpecWinProv srv_win_prov_snap = srv_bw_prov;
+                const int srv_win_sfx_src_snap = sfx_cached_src;
+#if defined(STRATA_HAVE_DFLASH2)
+                if (req_df2) {
+                    srv_bw_draft_ms = 0.0;
+                    srv_bw_b1_n = 0;
+                    srv_bw_b2_n = 0;
+                    srv_bw_b3_n = 0;
+                    srv_bw_avail_k = 0;
+                    srv_bw_prov = {};
+                }
+#endif
                 bool drafted = !draft_on || solo_mtp_oom_skip || eos || produced_n >= cap_now() ||
                                (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : draft_mtp_only());
                 if (!drafted && !req_df2 && strata::core::shared_kv_is_pool_oom_error(err) &&
@@ -35378,6 +36308,10 @@ int main(int argc, char** argv) {
                 if (gated_proposal && !eos && !initial_round && timed_round)   // after the next draft: its counters too
                     source_policy.defer_cost(std::max<int64_t>(p + T - 1, p + a + 1 + S_mtp), T,
                                              std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                if (srv_spec_trace_stderr && timed_round && !merged) {
+                    spec_trace_emit(p, T, a, from_sfx, srv_win_sfx_src_snap, srv_win_prov_snap,
+                                    std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                }
                 if (df2_trace != nullptr && timed_round) {
                     std::fprintf(df2_trace, "R %lld %d %d %d %.3f %d %d |", (long long) p, T, a, from_sfx ? 1 : 0,
                                  std::chrono::duration<double, std::milli>(Clock::now() - round0).count(), tr_k, tr_match);
@@ -35420,15 +36354,17 @@ int main(int argc, char** argv) {
                         const double r_rate = (double) (a + 1) / r_ms;
                         srv_ub_ema_rate = (srv_ub_ema_rate <= 0.0) ? r_rate : (0.85 * srv_ub_ema_rate + 0.15 * r_rate);
                         if (req_df2 && !merged) srv_dink.observe(T, sam_fast_skip_round ? (r_ms + (df2.sparse_kv_enabled() ? 1.48 : 1.25)) : r_ms);
-                        if (o.bw_deep_spec && req_df2 && !merged) {
-                            srv_bw_spec.observe_verify(T, std::max(0.1, r_ms - srv_bw_draft_ms));
+                        if ((o.bw_deep_spec || srv_spec_ctrl_v2 || srv_spec_dinkelbach) && req_df2 && !merged) {
                             double pb1 = 0.0, pb2 = 0.0, sv = 1.0;
-                            const int n1 = std::min(T - 1, srv_bw_b1_n);
+                            const int max_dwin = (int) dwin_s.size();
+                            const int n1 = std::min({T - 1, srv_win_prov_snap.b1, max_dwin});
                             for (int i = 0; i < n1; ++i) { sv *= std::clamp((double) dwin_s[(size_t) i], 0.0, 1.0); pb1 += sv; }
-                            const int n2 = std::max(0, std::min(T - 1 - n1, srv_bw_b2_n));
+                            const int b2_off = std::min(max_dwin, n1 + srv_win_prov_snap.pre_dc);
+                            const int n2 = std::max(0, std::min({T - 1 - b2_off, srv_win_prov_snap.b2, max_dwin - b2_off}));
                             double sv2 = 1.0;
-                            for (int i = 0; i < n2; ++i) { sv2 *= std::clamp((double) dwin_s[(size_t) (n1 + i)], 0.0, 1.0); pb2 += sv2; }
-                            srv_bw_spec.observe_outcome(T - 1, a, from_sfx, pb1, n1, pb2, n2);
+                            for (int i = 0; i < n2; ++i) { sv2 *= std::clamp((double) dwin_s[(size_t) (b2_off + i)], 0.0, 1.0); pb2 += sv2; }
+                            srv_bw_spec.observe_verify(T, std::max(0.1, r_ms - srv_bw_draft_ms), a, T - 1, n1, n2, from_sfx,
+                                                       pb1, pb2, from_sfx ? nullptr : dwin_s.data(), b2_off);
                             srv_bw_draft_ms = 0.0;
                         }
 #ifdef STRATA_RTX30_CUDA
@@ -36536,7 +37472,7 @@ int main(int argc, char** argv) {
     // then starts at the last prompt position, whose prediction is the first generated token.
     int64_t pos_start = 0;
     int64_t spec_pos = strata::spec::kSpecNotStarted;   // plan v0.3 P6: where the speculative loop starts (0 is a real position: a 1-token prompt on a native pack)
-    strata::prefill::Prefill prefill(resolved_policy);
+    strata::prefill::Prefill prefill(compiled_engine);
     if (!multi_gpu && o.batch <= 0)   // STRATA_SWITCH_POINT: before any bytes_needed, like the share
         strata::prefill::Prefill::set_card_expert_share((int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert), xcache.slots() > 0 ? (double) xcache.bytes() / (double) xcache.slots() / 1e6 : 0.0, o.pcie_probe_gbps, pool.workers());
     // #1595: not by default when the cache holds every expert (nothing to take)
@@ -37134,6 +38070,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
         ver.bind_providers(cuda_providers);
 #endif
+        ver.bind_compiled_engine(&compiled_engine);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -37781,14 +38718,17 @@ int main(int argc, char** argv) {
                 if (*q == ',') ++q;
             }
         }
-        // STRATA_SPEC_TRACE=<file> (bench only, off by default): one line per round, "T a sfx ms p1 p2 ..." (window rows, drafts accepted,
-        // lookup window, round ms, the MTP draft probabilities), for offline window-length policy studies
+        // STRATA_SPEC_TRACE=1 prints one compact per-window line to stderr (0-ULP bit-exact diagnostic);
+        // STRATA_SPEC_TRACE=<file> writes legacy per-round trace; unset/"0" has zero overhead.
         // STRATA_SPEC_COST=1 (A/B arm, bench): the MTP window by expected tokens per ms at this machine's measured row costs
         // (DraftPolicy::keep_draft, step by step) instead of "draft probability >= --spec-min-p"
         const bool spec_cost = [] { const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_COST"); return v != nullptr && v[0] == '1'; }();
         std::vector<float> dwin((size_t) o.spec, 0.0f);   // the draft probabilities this round's window was chosen from
-        std::FILE* spec_trace = nullptr;
-        if (const char* tf = ::strata::program::RuntimeConfig::value("STRATA_SPEC_TRACE"); tf != nullptr && tf[0] != '\0') spec_trace = std::fopen(tf, "w");
+        const char* cli_tf = ::strata::program::RuntimeConfig::value("STRATA_SPEC_TRACE");
+        const int cli_spec_trace_mode = spec_trace_mode(cli_tf);
+        const bool cli_spec_trace_stderr = (cli_spec_trace_mode == 1);
+        std::FILE* spec_trace = (cli_spec_trace_mode == 2) ? std::fopen(cli_tf, "w") : nullptr;
+        SpecWinProv cli_bw_prov{};
         std::vector<double> t_cycle_ms((size_t) o.spec + 1, 0.0);
         std::vector<int64_t> t_cycle_n((size_t) o.spec + 1, 0), t_cycle_seen((size_t) o.spec + 1, 0);
         // plan v0.3 P6: with a native pack the first window is the last prompt token alone (it produces the first
@@ -37833,6 +38773,9 @@ int main(int argc, char** argv) {
         if (cli_bpe_codec.ready()) sfx.set_shadow_codec(cli_bpe_codec.shadow_codec());
         if (sfx.draft_copy_enabled())
             std::fprintf(stderr, "strata spec: STRATA_DRAFT_COPY=1 active (causal schema + source-offset proposer, shadow_codec=%s)\n",
+                         cli_bpe_codec.ready() ? "on" : "off");
+        if (sfx.series_counter_enabled())
+            std::fprintf(stderr, "strata spec: STRATA_SPEC_SERIES_COUNTER=1 active (repeating-series/counter proposer, shadow_codec=%s)\n",
                          cli_bpe_codec.ready() ? "on" : "off");
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
         auto source_policy = policy;   // this generation's: committed outcomes only (observe_committed)
@@ -37953,17 +38896,74 @@ int main(int argc, char** argv) {
         double ub_ema_rate = 0.70;
         double ub_warm_tok = 0.0, ub_warm_ms = 0.0;
         int ub_warm_n = 0;
-        strata::spec::BwDeepSpec cli_bw_spec{};
-        int cli_bw_avail_k = 0, cli_bw_b1_n = 0, cli_bw_b2_n = 0;
+        static const bool cli_bw_chain_on = [] {
+            const char* v = ::strata::program::RuntimeConfig::value("STRATA_BW_DF2_CHAIN");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        static const bool cli_spec_b3_on = [] {
+            const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_BLOCK3");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        static const bool cli_b2_rope_fix = [] {
+            const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_B2_ROPE_FIX");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        static const bool cli_dc_chain_b2 = [] {
+            const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_DC_CHAIN_B2");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        static const bool cli_spec_snap_wide = [] {
+            const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_SNAP_WIDE");
+            return v == nullptr || v[0] == '\0' || v[0] != '0';
+        }();
+        static const double cli_spec_b2_ev_gain = [] {
+            const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_B2_EV_GAIN");
+            const double g = (v != nullptr && v[0] != '\0') ? std::atof(v) : 1.02;
+            return (g > 0.0) ? g : 1.02;
+        }();
+        static const double cli_spec_b3_ev_gain = [] {
+            const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPEC_B3_EV_GAIN");
+            const double g = (v != nullptr && v[0] != '\0') ? std::atof(v) : cli_spec_b2_ev_gain;
+            return (g > 0.0) ? g : cli_spec_b2_ev_gain;
+        }();
+        static const int cli_sfx_tail_min_match = [] {
+            const char* v = ::strata::program::RuntimeConfig::value("STRATA_SFX_TAIL_MIN_MATCH");
+            return (v != nullptr && v[0] != '\0') ? std::clamp(std::atoi(v), 2, 16) : 8;
+        }();
+        static const int cli_sfx_raw_max_t = sfx_raw_max_t_from_env();
+        static const bool cli_spec_ctrl_v2 = spec_ctrl_v2_from_env();
+        static const bool cli_spec_dinkelbach = spec_dinkelbach_from_env();
+        [[maybe_unused]] static const bool cli_df2_nprefix4 = spec_df2_nprefix4_from_env();
+        [[maybe_unused]] static const bool cli_mid_splice_on = spec_mid_splice_from_env();
+        strata::spec::SpeculativeController cli_bw_spec([&] {
+            strata::spec::SpecControllerConfig c{};
+            c.max_window_t = std::min<int>({o.spec, (int) strata::kernels::kWindowMaxT, strata::spec::SpeculativeController::kMaxTrackedT});
+            c.bw_chain_enabled = cli_bw_chain_on;
+            c.chain_block3_enabled = cli_spec_b3_on;
+            c.snap_wide_buckets = cli_spec_snap_wide;
+            c.min_block2_ev_gain = cli_spec_b2_ev_gain;
+            c.min_block3_ev_gain = cli_spec_b3_ev_gain;
+            c.draft_copy_enabled = sfx.draft_copy_enabled();
+            c.ctrl_v2 = cli_spec_ctrl_v2;
+            c.dinkelbach_enabled = cli_spec_dinkelbach;
+            c.df2_skip_min = df2_skip_min;
+            c.shadow_skip_min = shadow_skip_min;
+            c.draft_conf = o.draft_conf;
+            return c;
+        }());
+        int cli_bw_avail_k = 0, cli_bw_b1_n = 0, cli_bw_b2_n = 0, cli_bw_b3_n = 0;
         double cli_bw_draft_ms = 0.0;
         // the next round's drafts after a commit: the MTP chain, or the DFlash2 block from the committed rows' taps
         auto draft_next = [&](int T_, int a_) -> bool {
 #if defined(STRATA_HAVE_DFLASH2)
             if (use_df2) {
+                cli_bw_draft_ms = 0.0;
+                cli_bw_prov = {};
                 if (o.suffix_draft > 0 && (df2_skip_min > 0 || shadow_skip_min != 0) && !first_window) {   // a long suffix or ShadowSam match: no draft now (spec/window_rule.hpp); the next round decides
                     const int ks = sfx_propose_once(o.spec - 1);
                     if (strata::spec::skip_draft_for_shadow_lookup(true, df2_skip_min, shadow_skip_min, ks, sfx_cached_match, sfx_cached_src)) {
                         df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
+                        cli_bw_b1_n = 0; cli_bw_b2_n = 0; cli_bw_b3_n = 0; cli_bw_avail_k = 0;
                         return true;
                     }
                 }
@@ -37982,7 +38982,9 @@ int main(int argc, char** argv) {
 #endif
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 cli_bw_b1_n = std::min<int>((int) drafts.size(), strata::core::Dflash2Drafter::kDrafts);
+                cli_bw_prov.b1 = cli_bw_b1_n;
                 cli_bw_b2_n = 0;
+                cli_bw_b3_n = 0;
                 cli_bw_avail_k = cli_bw_b1_n;
 #if defined(STRATA_GPU_METAL)
                 static const bool metal_df2_chain_cli = [] {
@@ -38033,52 +39035,250 @@ int main(int argc, char** argv) {
                         const char* v = ::strata::program::RuntimeConfig::value("STRATA_BW_DF2_CHAIN");
                         return v != nullptr && v[0] != '\0' && v[0] != '0';
                     }();
-                    const int max_k = std::min<int>((int) drafts.size(), strata::spec::BwDeepSpec::kMaxK);
-                    if (bw_chain && cli_bw_spec.should_chain_block2(pp, cli_bw_b1_n, max_k)) {
-                        const Clock::time_point tb2_0 = Clock::now();
-                        int32_t dd2[strata::core::Dflash2Drafter::kDrafts];
-                        float pp2[strata::core::Dflash2Drafter::kDrafts];
-                        int b2_nout = 0;
-                        const int64_t base_s = p + (a_ + 1);
-                        const int32_t pfx2[2] = {dd[strata::core::Dflash2Drafter::kDrafts - 2], dd[strata::core::Dflash2Drafter::kDrafts - 1]};
-                        bool b2_ok = df2.draft_block_overlap(base_s + strata::core::Dflash2Drafter::kDrafts - 2, pfx2, 2, dd2, pp2, b2_nout, err);
-                        if (!b2_ok || b2_nout <= 0) {
-                            b2_ok = df2.draft_block_only(base_s + strata::core::Dflash2Drafter::kDrafts, dd[strata::core::Dflash2Drafter::kDrafts - 1], dd2, pp2, err);
-                            b2_nout = b2_ok ? strata::core::Dflash2Drafter::kDrafts : 0;
+                    const int max_k = std::min<int>((int) drafts.size(), std::min<int>((int) strata::kernels::kWindowMaxT, strata::spec::SpeculativeController::kMaxTrackedT) - 1);
+                    const int64_t base_s = p + (a_ + 1);
+                    const int base_avail_k = cli_bw_avail_k;
+                    int32_t ltail_pre[strata::spec::SpeculativeController::kMaxTrackedT];
+                    int lk_pre = 0, lm_pre = 0, lsrc_pre = 0;
+                    bool pre_dc_ok = false, pre_valid = false, skip_gpu_b2 = false;
+                    if (o.suffix_draft > 0 && base_avail_k >= 2 && base_avail_k < max_k) {
+                        lk_pre = sfx.propose_after(drafts.data(), base_avail_k, max_k - base_avail_k, ltail_pre, &lm_pre, &lsrc_pre);
+                        if (cli_sfx_raw_max_t > 0 && lsrc_pre == 1) {
+                            lk_pre = std::min(lk_pre, std::max(0, cli_sfx_raw_max_t - 1 - base_avail_k));
                         }
-                        const double b2_ms = std::chrono::duration<double, std::milli>(Clock::now() - tb2_0).count();
-                        cli_bw_spec.observe_draft(0.0, b2_ms);
-                        cli_bw_draft_ms += b2_ms;
-                        if (b2_ok && b2_nout > 0) {
-                            const int take = std::min<int>(b2_nout, max_k - cli_bw_b1_n);
-                            for (int i = 0; i < take; ++i) {
-                                drafts[(size_t) (cli_bw_b1_n + i)] = dd2[i];
-                                dprob[(size_t) (cli_bw_b1_n + i)] = pp2[i];
+                        pre_dc_ok = (lsrc_pre == strata::spec::kSourceDraftCopySchema ||
+                                     lsrc_pre == strata::spec::kSourceDraftCopySource ||
+                                     lsrc_pre == strata::spec::kSourceSeriesCounter ||
+                                     lsrc_pre == 2);
+                        pre_valid = lk_pre > 0 && ((pre_dc_ok && lk_pre >= 2) || lm_pre >= cli_sfx_tail_min_match);
+                        skip_gpu_b2 = !cli_dc_chain_b2 && (lk_pre >= 4) && (pre_dc_ok || lm_pre >= cli_sfx_tail_min_match);
+                    }
+                    bool chain_done_pre = false;
+                    // Opt-in STRATA_SPEC_MID_SPLICE=1: mid-chain neural-confirmed suffix splice when full B1 tail misses.
+                    if (cli_mid_splice_on && o.suffix_draft > 0 && !pre_valid && !skip_gpu_b2 &&
+                        base_avail_k >= 2 && base_avail_k < max_k) {
+                        const MidSpliceResult ms = try_mid_chain_suffix_splice(
+                            sfx, drafts, dprob, base_avail_k, max_k, cli_sfx_raw_max_t);
+                        if (ms.spliced) {
+                            cli_bw_b1_n = ms.b1_keep;
+                            cli_bw_prov.b1 = ms.b1_keep;
+                            cli_bw_avail_k = ms.new_avail_k;
+                            cli_bw_prov.pre_dc = ms.added_k;
+                            cli_bw_prov.tail_src = ms.src;
+                            if ((!cli_dc_chain_b2 && ms.added_k >= 4) || cli_bw_avail_k >= max_k || ms.added_k >= 12) {
+                                cli_bw_prov.b2_skip = true;
+                                chain_done_pre = true;
                             }
-                            cli_bw_b2_n = take;
-                            cli_bw_avail_k = cli_bw_b1_n + take;
                         }
                     }
-                    if (o.suffix_draft > 0) {
-                        const int tail_base = bw_chain ? cli_bw_avail_k : std::min(cli_bw_b1_n, S_mtp - 1);
-                        if (tail_base >= 2 && tail_base < max_k) {
-                            int32_t ltail[strata::spec::BwDeepSpec::kMaxK];
-                            int lm = 0;
-                            const int lk = sfx.propose_after(drafts.data(), tail_base, max_k - tail_base, ltail, &lm);
-                            if (lk > 0 && lm >= 8) {
+                    if (cli_dc_chain_b2 && pre_valid && base_avail_k < max_k) {
+                        const int take_pre = std::min(lk_pre, max_k - base_avail_k);
+                        for (int i = 0; i < take_pre; ++i) {
+                            drafts[(size_t) (base_avail_k + i)] = ltail_pre[i];
+                            dprob[(size_t) (base_avail_k + i)] = pre_dc_ok ? 0.94f : 0.92f;
+                        }
+                        cli_bw_avail_k = base_avail_k + take_pre;
+                        cli_bw_prov.pre_dc = take_pre;
+                        cli_bw_prov.tail_src = lsrc_pre;
+                        if (cli_bw_avail_k >= max_k || take_pre >= 12) {
+                            cli_bw_prov.b2_skip = true;
+                            chain_done_pre = true;
+                        }
+                    }
+                    if (!skip_gpu_b2 && !chain_done_pre) {
+                        strata::spec::DraftContext cli_dctx{};
+                        cli_dctx.df2_active = true;
+                        cli_dctx.b1_count = cli_bw_avail_k;
+                        cli_dctx.pre_dc_count = cli_bw_prov.pre_dc;
+                        cli_dctx.b1_probs = (cli_bw_prov.pre_dc > 0) ? dprob.data() : pp;
+                        cli_dctx.max_draft_k = max_k;
+                        const bool want_b2 = bw_chain && cli_bw_avail_k >= 2 && cli_bw_avail_k < max_k &&
+                                             cli_bw_spec.plan_draft(cli_dctx).chain_block2;
+                        if (want_b2) {
+                            const int np2 = (cli_df2_nprefix4 && cli_bw_avail_k >= 4) ? 4 : 2;
+                            const int rope_off = (np2 > 2) ? (np2 - 1) : ((cli_b2_rope_fix || cli_bw_prov.pre_dc > 0) ? 1 : 2);
+                            int32_t pfx2[4] = {};
+                            for (int i = 0; i < np2; ++i) pfx2[i] = drafts[(size_t) (cli_bw_avail_k - np2 + i)];
+                            const int64_t s2_start = base_s + cli_bw_avail_k - rope_off;
+                            int32_t dd2[strata::core::Dflash2Drafter::kDrafts];
+                            float pp2[strata::core::Dflash2Drafter::kDrafts];
+                            int b2_nout = 0;
+                            const bool allow_fused_b23 = !cli_df2_nprefix4 &&
+                                                         !(cli_dc_chain_b2 && o.suffix_draft > 0 && sfx.draft_copy_enabled()) &&
+                                                         cli_bw_prov.pre_dc == 0;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+                            if (allow_fused_b23 && cli_bw_b1_n + 6 < max_k && cli_bw_spec.should_pipeline_block3(pp, cli_bw_b1_n, max_k)) {
+                                const Clock::time_point tb23_0 = Clock::now();
+                                int32_t dd3[strata::core::Dflash2Drafter::kDrafts];
+                                float pp3[strata::core::Dflash2Drafter::kDrafts];
+                                int b3_nout = 0;
+                                const bool b23_ok = df2.draft_block_overlap_b2_b3(s2_start, pfx2, np2, dd2, pp2, b2_nout, dd3, pp3, b3_nout, err);
+                                const double b23_ms = std::chrono::duration<double, std::milli>(Clock::now() - tb23_0).count();
+                                cli_bw_spec.observe_draft(0.0, b23_ms * 0.5, b23_ms * 0.5);
+                                cli_bw_draft_ms += b23_ms;
+                                if (b23_ok && b2_nout > 0) {
+                                    const int take = std::min<int>(b2_nout, max_k - cli_bw_avail_k);
+                                    for (int i = 0; i < take; ++i) {
+                                        drafts[(size_t) (cli_bw_avail_k + i)] = dd2[i];
+                                        dprob[(size_t) (cli_bw_avail_k + i)] = pp2[i];
+                                    }
+                                    cli_bw_b2_n = take;
+                                    cli_bw_prov.b2 = take;
+                                    cli_bw_avail_k += take;
+                                    if (b3_nout > 0 && cli_bw_avail_k < max_k) {
+                                        const int take3 = std::min<int>(b3_nout, max_k - cli_bw_avail_k);
+                                        for (int i = 0; i < take3; ++i) {
+                                            drafts[(size_t) (cli_bw_avail_k + i)] = dd3[i];
+                                            dprob[(size_t) (cli_bw_avail_k + i)] = pp3[i];
+                                        }
+                                        cli_bw_b3_n = take3;
+                                        cli_bw_prov.b3 = take3;
+                                        cli_bw_avail_k += take3;
+                                    }
+                                }
+                            } else
+#endif
+                            {
+                                const Clock::time_point tb2_0 = Clock::now();
+                                bool b2_ok = df2.draft_block_overlap(s2_start, pfx2, np2, dd2, pp2, b2_nout, err);
+                                if (!b2_ok || b2_nout <= 0) {
+                                    b2_ok = df2.draft_block_only(base_s + cli_bw_avail_k, drafts[(size_t) (cli_bw_avail_k - 1)], dd2, pp2, err);
+                                    b2_nout = b2_ok ? strata::core::Dflash2Drafter::kDrafts : 0;
+                                }
+                                const double b2_ms = std::chrono::duration<double, std::milli>(Clock::now() - tb2_0).count();
+                                cli_bw_spec.observe_draft(0.0, b2_ms);
+                                cli_bw_draft_ms += b2_ms;
+                                if (b2_ok && b2_nout > 0) {
+                                    const int take = std::min<int>(b2_nout, max_k - cli_bw_avail_k);
+                                    for (int i = 0; i < take; ++i) {
+                                        drafts[(size_t) (cli_bw_avail_k + i)] = dd2[i];
+                                        dprob[(size_t) (cli_bw_avail_k + i)] = pp2[i];
+                                    }
+                                    cli_bw_b2_n = take;
+                                    cli_bw_prov.b2 = take;
+                                    cli_bw_avail_k += take;
+                                    if (cli_dc_chain_b2 && o.suffix_draft > 0 && cli_bw_avail_k < max_k) {
+                                        int32_t lmid[strata::spec::SpeculativeController::kMaxTrackedT];
+                                        int lmm = 0, lmsrc = 0;
+                                        int lmk = sfx.propose_after(drafts.data(), cli_bw_avail_k, max_k - cli_bw_avail_k, lmid, &lmm, &lmsrc);
+                                        if (cli_sfx_raw_max_t > 0 && lmsrc == 1) {
+                                            lmk = std::min(lmk, std::max(0, cli_sfx_raw_max_t - 1 - cli_bw_avail_k));
+                                        }
+                                        const bool mid_dc_ok = (lmsrc == strata::spec::kSourceDraftCopySchema ||
+                                                                lmsrc == strata::spec::kSourceDraftCopySource ||
+                                                                lmsrc == strata::spec::kSourceSeriesCounter ||
+                                                                lmsrc == 2);
+                                        if (lmk > 0 && ((mid_dc_ok && lmk >= 2) || lmm >= cli_sfx_tail_min_match)) {
+                                            for (int i = 0; i < lmk; ++i) {
+                                                drafts[(size_t) (cli_bw_avail_k + i)] = lmid[i];
+                                                dprob[(size_t) (cli_bw_avail_k + i)] = mid_dc_ok ? 0.94f : 0.92f;
+                                            }
+                                            cli_bw_avail_k += lmk;
+                                            cli_bw_prov.tail += lmk;
+                                            cli_bw_prov.tail_src = lmsrc;
+                                        }
+                                    }
+                                    const bool want_b3 =
+                                        cli_bw_b2_n >= 2 && cli_bw_avail_k < max_k &&
+                                        cli_bw_spec.should_chain_block3(dprob.data(), cli_bw_b1_n,
+                                                                        dprob.data() + cli_bw_b1_n,
+                                                                        cli_bw_avail_k - cli_bw_b1_n,
+                                                                        cli_bw_avail_k, max_k);
+                                    if (want_b3) {
+                                        const Clock::time_point tb3_0 = Clock::now();
+                                        int32_t dd3[strata::core::Dflash2Drafter::kDrafts];
+                                        float pp3[strata::core::Dflash2Drafter::kDrafts];
+                                        int b3_nout = 0;
+                                        const int np3 = (cli_df2_nprefix4 && cli_bw_avail_k >= 4) ? 4 : 2;
+                                        const int rope_off3 = (np3 > 2) ? (np3 - 1) : ((cli_b2_rope_fix || cli_bw_prov.pre_dc > 0) ? 1 : 2);
+                                        int32_t pfx3[4] = {};
+                                        for (int i = 0; i < np3; ++i) pfx3[i] = drafts[(size_t) (cli_bw_avail_k - np3 + i)];
+                                        bool b3_ok = df2.draft_block_overlap(base_s + cli_bw_avail_k - rope_off3, pfx3, np3, dd3, pp3, b3_nout, err);
+                                        if (!b3_ok || b3_nout <= 0) {
+                                            b3_ok = df2.draft_block_only(base_s + cli_bw_avail_k, drafts[(size_t) (cli_bw_avail_k - 1)], dd3, pp3, err);
+                                            b3_nout = b3_ok ? strata::core::Dflash2Drafter::kDrafts : 0;
+                                        }
+                                        const double b3_ms = std::chrono::duration<double, std::milli>(Clock::now() - tb3_0).count();
+                                        cli_bw_spec.observe_draft(0.0, 0.0, b3_ms);
+                                        cli_bw_draft_ms += b3_ms;
+                                        if (b3_ok && b3_nout > 0) {
+                                            const int take3 = std::min<int>(b3_nout, max_k - cli_bw_avail_k);
+                                            for (int i = 0; i < take3; ++i) {
+                                                drafts[(size_t) (cli_bw_avail_k + i)] = dd3[i];
+                                                dprob[(size_t) (cli_bw_avail_k + i)] = pp3[i];
+                                            }
+                                            cli_bw_b3_n = take3;
+                                            cli_bw_prov.b3 = take3;
+                                            cli_bw_avail_k += take3;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (skip_gpu_b2) {
+                        for (int i = 0; i < lk_pre; ++i) {
+                            drafts[(size_t) (base_avail_k + i)] = ltail_pre[i];
+                            dprob[(size_t) (base_avail_k + i)] = 0.92f;
+                        }
+                        cli_bw_avail_k = base_avail_k + lk_pre;
+                        cli_bw_prov.pre_dc = lk_pre;
+                        cli_bw_prov.tail_src = lsrc_pre;
+                        cli_bw_prov.b2_skip = true;
+                    } else if (!chain_done_pre && o.suffix_draft > 0) {
+                        const int tail_base = (bw_chain || cli_bw_prov.pre_dc > 0) ? cli_bw_avail_k : std::min(base_avail_k, S_mtp - 1);
+                        if (tail_base == base_avail_k && cli_bw_prov.pre_dc == 0 && pre_valid) {
+                            for (int i = 0; i < lk_pre; ++i) {
+                                drafts[(size_t) (tail_base + i)] = ltail_pre[i];
+                                dprob[(size_t) (tail_base + i)] = 0.92f;
+                            }
+                            cli_bw_avail_k = tail_base + lk_pre;
+                            cli_bw_prov.pre_dc = lk_pre;
+                            cli_bw_prov.tail_src = lsrc_pre;
+                        } else if (tail_base >= 2 && tail_base < max_k) {
+                            int32_t ltail[strata::spec::SpeculativeController::kMaxTrackedT];
+                            int lm = 0, lsrc = 0;
+                            int lk = sfx.propose_after(drafts.data(), tail_base, max_k - tail_base, ltail, &lm, &lsrc);
+                            if (cli_sfx_raw_max_t > 0 && lsrc == 1) {
+                                lk = std::min(lk, std::max(0, cli_sfx_raw_max_t - 1 - tail_base));
+                            }
+                            const bool dc_ok = (lsrc == strata::spec::kSourceDraftCopySchema ||
+                                                lsrc == strata::spec::kSourceDraftCopySource ||
+                                                lsrc == strata::spec::kSourceSeriesCounter ||
+                                                lsrc == 2);
+                            bool mid_tail_ok = false;
+                            if (cli_mid_splice_on && lk > 0 && lm >= 5) {
+                                double joint_s = 1.0;
+                                for (int i = 0; i < tail_base; ++i) joint_s *= std::clamp((double) dprob[(size_t) i], 0.0, 1.0);
+                                mid_tail_ok = (lm >= 8) || (joint_s >= 0.45);
+                            }
+                            if (lk > 0 && ((dc_ok && lk >= 2) || lm >= cli_sfx_tail_min_match || mid_tail_ok)) {
                                 for (int i = 0; i < lk; ++i) {
                                     drafts[(size_t) (tail_base + i)] = ltail[i];
-                                    dprob[(size_t) (tail_base + i)] = 0.92f;
+                                    dprob[(size_t) (tail_base + i)] = dc_ok ? 0.94f : ((lm >= 8) ? 0.93f : 0.92f);
                                 }
                                 cli_bw_avail_k = tail_base + lk;
+                                cli_bw_prov.tail += lk;
+                                cli_bw_prov.tail_src = lsrc;
+                            } else if (cli_mid_splice_on && tail_base > cli_bw_b1_n + 2) {
+                                const MidSpliceResult ms2 = try_mid_chain_suffix_splice(
+                                    sfx, drafts, dprob, tail_base, max_k, cli_sfx_raw_max_t,
+                                    std::max(cli_bw_b1_n, tail_base - 3), tail_base - 1);
+                                if (ms2.spliced) {
+                                    cli_bw_avail_k = ms2.new_avail_k;
+                                    cli_bw_prov.tail += ms2.added_k;
+                                    cli_bw_prov.tail_src = ms2.src;
+                                } else if (!bw_chain) {
+                                    cli_bw_avail_k = tail_base;
+                                }
                             } else if (!bw_chain) {
                                 cli_bw_avail_k = tail_base;
                             }
                         } else if (!bw_chain) {
                             cli_bw_avail_k = tail_base;
                         }
-                    } else if (!bw_chain) {
-                        cli_bw_avail_k = std::min(cli_bw_b1_n, S_mtp - 1);
+                    } else if (!bw_chain && !chain_done_pre && cli_bw_prov.pre_dc == 0) {
+                        cli_bw_avail_k = std::min(base_avail_k, S_mtp - 1);
                     }
                     for (size_t i = (size_t) cli_bw_avail_k; i < drafts.size(); ++i) { drafts[i] = 0; dprob[i] = 0.0f; }
                 } else if (drafts.size() > (size_t) strata::core::Dflash2Drafter::kDrafts &&
@@ -38155,19 +39355,32 @@ int main(int argc, char** argv) {
                 df2_deferred = false;
                 const int kd = sfx_propose_once(o.spec - 1);
                 const int md = sfx_cached_match;
-                const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
-                if (kd > 0 && pk.lookup) {
-                    dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
+                const int kd_cap = (cli_sfx_raw_max_t > 0 && sfx_cached_src == 1)
+                    ? std::min(kd, std::max(0, cli_sfx_raw_max_t - 1)) : kd;
+                const strata::spec::DraftPolicy::Pick pk = kd_cap > 0 ? policy.choose(S_mtp, kd_cap, md) : strata::spec::DraftPolicy::Pick{};
+                if (kd_cap > 0 && pk.lookup) {
+                    dfr_lookup = true;
+                    dfr_T = (cli_sfx_raw_max_t > 0 && sfx_cached_src == 1) ? std::min(pk.t, cli_sfx_raw_max_t) : pk.t;
+                    dfr_match = md;
                     if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
                 } else {
+                    const Clock::time_point tb1_dfr0 = Clock::now();
                     int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                     float pp[strata::core::Dflash2Drafter::kDrafts];
                     if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+                    const double b1_dfr_ms = std::chrono::duration<double, std::milli>(Clock::now() - tb1_dfr0).count();
+                    cli_bw_spec.observe_draft(b1_dfr_ms);
+                    cli_bw_draft_ms = b1_dfr_ms;
 #if !defined(STRATA_GPU_METAL)
                     if (ubtree_mode > 0 && ubtree_mode != 4 && df2.tree_mode()) { df2.last_tree(cur_tree); have_tree = true; }
                     else { have_tree = false; }
 #endif
                     for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
+                    cli_bw_prov = {};
+                    cli_bw_b1_n = std::min<int>((int) drafts.size(), strata::core::Dflash2Drafter::kDrafts);
+                    cli_bw_prov.b1 = cli_bw_b1_n;
+                    cli_bw_b2_n = 0; cli_bw_b3_n = 0;
+                    cli_bw_avail_k = cli_bw_b1_n;
 #if defined(STRATA_GPU_METAL)
                     for (size_t i = (size_t) strata::core::Dflash2Drafter::kDrafts; i < drafts.size(); ++i) { drafts[i] = 0; dprob[i] = 0.0f; }
 #endif
@@ -38200,9 +39413,24 @@ int main(int argc, char** argv) {
                 wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
                 T = strata::spec::choose_window(wr);
             }
-            if (o.bw_deep_spec && spec_uses_df2 && draft_on && !first_window && !have_tree && cli_bw_avail_k > S_mtp - 1) {
-                const int bw_room = (int) std::min<int64_t>({(int64_t) o.spec, (int64_t) strata::spec::BwDeepSpec::kMaxT, o.max_context - p});
-                T = std::max(T, cli_bw_spec.choose_t(dprob.data(), cli_bw_avail_k, cli_bw_b1_n, cli_bw_b2_n, bw_room, cli_bw_draft_ms));
+            const bool cli_use_bw_ctrl =
+                spec_uses_df2 && draft_on && !first_window && !have_tree &&
+                ((o.bw_deep_spec && (cli_bw_avail_k > S_mtp - 1 || cli_bw_b2_n > 0 || cli_bw_avail_k > 7)) ||
+                 (cli_spec_dinkelbach && cli_bw_avail_k > 0));
+            if (cli_use_bw_ctrl) {
+                const int bw_room = (int) std::min<int64_t>({(int64_t) o.spec, (int64_t) strata::kernels::kWindowMaxT,
+                                                             (int64_t) strata::spec::SpeculativeController::kMaxTrackedT, o.max_context - p});
+                strata::spec::CandidateSet bw_cs{};
+                bw_cs.dprob = dprob.data();
+                bw_cs.avail_k = cli_bw_avail_k;
+                bw_cs.n_b1 = cli_bw_b1_n;
+                bw_cs.n_pre_dc = cli_bw_prov.pre_dc;
+                bw_cs.n_b2 = cli_bw_b2_n;
+                bw_cs.n_b3 = cli_bw_b3_n;
+                bw_cs.room_t = bw_room;
+                bw_cs.from_lookup = false;
+                bw_cs.first_window = first_window;
+                T = cli_bw_spec.choose_window(bw_cs).chosen_t;
             }
 #ifdef STRATA_Q4_OPT   // qwen4-opt: no drafter at all on the q4_lite shape = one-token windows (a lookup draft below can still widen it)
             if (first_window || (!draft_on && strata::core::q4_opt_enabled())) T = 1;
@@ -38217,10 +39445,12 @@ int main(int argc, char** argv) {
                 // a probabilistic window must not condition the source on the draw: the policy copy fixed at the start chooses, and the
                 // lookup is taken without asking whether the MTP's first guess agrees
                 const bool probabilistic = use_mtp && !spec_uses_df2 && mtp.prob();   // DFlash2's candidates are not draws from the MTP's q
+                const int k_offer = (cli_sfx_raw_max_t > 0 && sfx_cached_src == 1)
+                    ? std::min(k, std::max(0, cli_sfx_raw_max_t - 1)) : k;
                 const auto pick=DraftControl::offer(probabilistic?source_policy:policy,
-                    {sbuf.data(),k,sfx_match,sfx_cached_src,sfx.draft_copy_enabled()},
+                    {sbuf.data(),k,sfx_match,sfx_cached_src,sfx.draft_copy_enabled() || sfx.series_counter_enabled()},
                     {probabilistic?S_mtp:T,probabilistic?DraftReady::probabilistic:draft_on?DraftReady::ready:DraftReady::none,
-                     drafts.data()},k).pick;
+                     drafts.data()},k_offer).pick;
                 if (pick.lookup) {T=pick.t;from_sfx=true;}
             }
             }
@@ -38450,7 +39680,17 @@ int main(int argc, char** argv) {
             drafts_ok += a;
             ++accepted_hist[(size_t) a];
             const auto before_emit=produced.size();
+            const SpecWinProv cli_win_prov_snap = cli_bw_prov;
+            const int cli_win_sfx_src_snap = sfx_cached_src;
             if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; if (sfx_on) sfx.observe(T - 1, a); }
+            else if (sfx_on && !first_window) {
+                if (sfx.series_counter_enabled() && cli_win_prov_snap.tail_src == strata::spec::kSourceSeriesCounter) {
+                    const int sc_off = cli_win_prov_snap.pre_dc > 0 ? cli_win_prov_snap.b1 : (cli_win_prov_snap.b1 + cli_win_prov_snap.b2 + cli_win_prov_snap.b3);
+                    const int sc_prop = cli_win_prov_snap.pre_dc > 0 ? cli_win_prov_snap.pre_dc : cli_win_prov_snap.tail;
+                    if (sc_prop > 0 && a >= sc_off) sfx.observe(sc_prop, std::min(sc_prop, a - sc_off), strata::spec::kSourceSeriesCounter);
+                }
+                sfx.tick_raw_guard_round();
+            }
             if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
             bool eos = false;
             for (int i = 0; i <= a && (int64_t) produced.size() < max_new && !eos; ++i) {
@@ -38471,7 +39711,11 @@ int main(int argc, char** argv) {
             }
             if (eos) {
                 if (adapt_thr.joinable()) adapt_thr.join();
-                total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                const double eos_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                total_ms += eos_ms;
+                if (cli_spec_trace_stderr && timed_round) {
+                    spec_trace_emit(p, T, a, from_sfx, cli_win_sfx_src_snap, cli_win_prov_snap, eos_ms);
+                }
                 break;
             }
             generation = {};
@@ -38494,6 +39738,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
             }
+            const int64_t win_p = p;
             x = outv[(size_t) a];
             p += a + 1;
             const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -38511,6 +39756,9 @@ int main(int argc, char** argv) {
             if (gated_proposal && !initial_round) source_policy.observe_committed(from_sfx, from_sfx ? T : std::min(S_mtp, room), a, sfx_match);
             if (gated_proposal && !initial_round && timed_round)   // p has advanced: the window was p - a - 1 ..
                 source_policy.defer_cost(std::max<int64_t>(p - a - 2 + T, p + S_mtp), T, round_ms);
+            if (cli_spec_trace_stderr && timed_round) {
+                spec_trace_emit(win_p, T, a, from_sfx, cli_win_sfx_src_snap, cli_win_prov_snap, round_ms);
+            }
             if (spec_trace != nullptr && timed_round) {
                 std::fprintf(spec_trace, "%d %d %d %.3f", T, a, from_sfx ? 1 : 0, round_ms);
                 for (int i = 0; i < o.spec - 1; ++i) std::fprintf(spec_trace, " %.4f", (double) dwin[(size_t) i]);
@@ -38521,18 +39769,23 @@ int main(int argc, char** argv) {
                 ++t_cycle_n[(size_t) T];
             }
             if (spec_cost && use_mtp && timed_round && !from_sfx) policy.observe_probs(dwin.data(), T_mtp - 1, a);
-            if (o.bw_deep_spec && spec_uses_df2 && timed_round) {
-                cli_bw_spec.observe_verify(T, std::max(0.1, round_ms - cli_bw_draft_ms));
+            if ((o.bw_deep_spec || cli_spec_ctrl_v2 || cli_spec_dinkelbach) && spec_uses_df2 && timed_round) {
                 double pb1 = 0.0, pb2 = 0.0, sv = 1.0;
-                const int n1 = std::min(T - 1, cli_bw_b1_n);
+                const int max_dwin = (int) dwin.size();
+                const int n1 = std::min({T - 1, cli_win_prov_snap.b1, max_dwin});
                 for (int i = 0; i < n1; ++i) { sv *= std::clamp((double) dwin[(size_t) i], 0.0, 1.0); pb1 += sv; }
-                const int n2 = std::max(0, std::min(T - 1 - n1, cli_bw_b2_n));
+                const int b2_off = std::min(max_dwin, n1 + cli_win_prov_snap.pre_dc);
+                const int n2 = std::max(0, std::min({T - 1 - b2_off, cli_win_prov_snap.b2, max_dwin - b2_off}));
                 double sv2 = 1.0;
-                for (int i = 0; i < n2; ++i) { sv2 *= std::clamp((double) dwin[(size_t) (n1 + i)], 0.0, 1.0); pb2 += sv2; }
-                cli_bw_spec.observe_outcome(T - 1, a, from_sfx, pb1, n1, pb2, n2);
+                for (int i = 0; i < n2; ++i) { sv2 *= std::clamp((double) dwin[(size_t) (b2_off + i)], 0.0, 1.0); pb2 += sv2; }
+                cli_bw_spec.observe_verify(T, std::max(0.1, round_ms - cli_bw_draft_ms), a, T - 1, n1, n2, from_sfx,
+                                           pb1, pb2, from_sfx ? nullptr : dwin.data(), b2_off);
+                cli_bw_draft_ms = 0.0;
 #if defined(STRATA_HAVE_DFLASH2)
                 df2.shortlist_observe_tokens(outv.data(), a + 1);
 #endif
+            } else {
+                cli_bw_draft_ms = 0.0;
             }
             if (timed_round && chain_n == 0) policy.observe(from_sfx, T, a, sfx_match, round_ms);
             else if (timed_round) policy.observe_chain(T_mtp, chain_n, a, cm, round_ms);

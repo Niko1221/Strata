@@ -19,6 +19,7 @@
 
 #include "strata/core/session.hpp"
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 #include <cuda_runtime.h>
 #include "strata/core/green_ctx.hpp"
@@ -42,6 +43,10 @@ class Dflash2Drafter {
 public:
     static constexpr int kRows = 8;           ///< block rows: the anchor + 7 masks
     static constexpr int kDrafts = kRows - 1;
+    static constexpr int kSpecCtxMaxRows = (strata::kernels::kWindowMaxT < 32) ? strata::kernels::kWindowMaxT : 32; ///< max rows for speculative context overlap graphs (STRATA_DF2_OVERLAP_CTX=1)
+    static constexpr int kSpecCtxMetaEpochIdx = kSpecCtxMaxRows;
+    static constexpr int kSpecCtxMetaInts =
+        (((kSpecCtxMaxRows + 4 + 15) / 16) * 16) < 32 ? 32 : (((kSpecCtxMaxRows + 4 + 15) / 16) * 16);
     static constexpr int kRing2048 = 2048;    ///< positions the deferred-rows buffer holds
     static constexpr int kRing = 2064;        ///< K/V slots per layer: the 2048 window + slack for rows written ahead of a rejection
 
@@ -231,6 +236,12 @@ public:
     void spec_ctx_cancel(int timeout_ms = 5000);
     bool spec_ctx_ready() const { return spec_ctx_ready_; }
     bool spec_ctx_in_flight() const { return spec_ctx_in_flight_; }
+    /// Non-blocking overlap block launch/finish and pipelined B2->B3 chaining without intermediate cudaStreamSynchronize.
+    bool draft_block_overlap_launch(int64_t s_start, const int32_t* prefix_toks, int n_prefix, std::string& err);
+    bool draft_block_overlap_finish(int n_prefix, int32_t* drafts, float* probs, int& n_out, std::string& err);
+    bool draft_block_overlap_b2_b3(int64_t s2_start, const int32_t* pfx2, int n_prefix2,
+                                   int32_t* dd2, float* pp2, int& n2_out,
+                                   int32_t* dd3, float* pp3, int& n3_out, std::string& err);
 #endif
 
     /// The most drafts a window will use (the engine's widest window - 1, 1..kDrafts; default kDrafts).  The head, the top-k and the selector's walk run for that
@@ -247,6 +258,22 @@ public:
     bool tree16_mode() const { return tree16_mode_; }
     /// Populate `plan` (T<=16) from the most recent draft() / draft_block_only() when tree16_mode() is enabled.
     void last_tree16(strata::spec::TreePlan16& plan) const;
+    /// Opt-in zero-GEMM 2nd-branch fork extracted from precomputed pair_sc_ (STRATA_DF2_FORK_2ND=1).
+    struct Fork2nd {
+        int32_t fork_step = -1;     ///< primary draft index (0 or 1) where runner-up diverges; -1 = none
+        int32_t alt_tok = -1;       ///< runner-up token id at fork_step
+        float   alt_prob = 0.0f;    ///< conditional probability of alt_tok given primary prefix
+        int32_t next_tok = -1;      ///< conditioned continuation token at fork_step + 1 (0 GEMMs)
+        float   next_prob = 0.0f;   ///< conditional probability of next_tok given alt_tok
+        int32_t next2_tok = -1;     ///< conditioned continuation token at fork_step + 2 (0 GEMMs)
+        float   next2_prob = 0.0f;  ///< conditional probability of next2_tok given next_tok
+    };
+    bool fork_2nd_enabled() const { return fork_2nd_on_; }
+#if defined(STRATA_GPU_METAL)
+    void last_fork_2nd(Fork2nd& out) const { out = {}; }
+#else
+    void last_fork_2nd(Fork2nd& out) const;
+#endif
 
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
@@ -278,7 +305,8 @@ private:
     /// planar Q8 matrices (1..3 of them, same input width) times the planar activations in xqp_ / xdp_ (ncols columns)
     void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd, bool prefer_tc = false);
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true,
-                        const int32_t* pos_dev = nullptr, const int32_t* epoch_dev = nullptr);
+                        const int32_t* pos_dev = nullptr, const int32_t* epoch_dev = nullptr,
+                        bool defer_log_join = false);
     bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
     void select_head(const float* logits, int count, cudaStream_t stream);
     bool split_head_ = false;
@@ -292,7 +320,10 @@ private:
     int head_done_ = 0;
     bool capture(int n, const float* taps, std::string& err);
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    bool ensure_ctx_meta(std::string& err);
     bool capture_spec_ctx(int n, const float* taps, std::string& err);
+    bool capture_blk_dev(std::string& err);
+    bool capture_b2_b3(std::string& err);
     cudaError_t clear_ring_tags_gpu(int64_t pos0, int count, cudaStream_t cs);
     void spec_ctx_cancel_impl(int timeout_ms, cudaStream_t extra_drain);
 #endif
@@ -448,12 +479,19 @@ private:
     int attn_chunks_ = kernels::kDf2MaxChunks;
     bool kv_fuse_ = false;
     bool kv_fuse_q4_ = false;
+    int kv_fuse_max_rows_ = kRows;
+    bool fork_2nd_on_ = false;
     kernels::Df2KvLayerDesc* d_kv_desc_ = nullptr;
     float* kc_all_ = nullptr;
     float* vc_all_ = nullptr;
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
-    // Opt-in STRATA_DF2_OVERLAP_CTX=1 speculative context overlap state
-    cudaGraphExec_t ctx_exec_[kRows + 1] = {};
+    // Opt-in STRATA_DF2_OVERLAP_CTX=1 speculative context overlap & STRATA_DF2_WIDE_COMMIT_GRAPH=1 state
+    cudaGraphExec_t ctx_exec_[kSpecCtxMaxRows + 1] = {};
+    cudaGraphExec_t exec_blk_dev_ = nullptr;
+    cudaGraphExec_t exec_b2_b3_ = nullptr;
+    cudaStream_t cs_log_ = nullptr;
+    cudaEvent_t ev_log_fork_ = nullptr, ev_log_done_ = nullptr;
+    bool log_join_pending_ = false;
     int32_t* d_ctx_meta_ = nullptr;
     int32_t* h_ctx_meta_ = nullptr;
     int32_t* m_ctx_meta_ = nullptr;

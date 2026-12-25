@@ -208,12 +208,31 @@ bool bf16_as_q8_0(const strata::TensorInfo& tensor, const WeightRef& ref) {
            ref.ne0 > 0 && ref.ne0 <= INT_MAX && ref.ne1 > 0 && ref.ne1 <= INT_MAX && ref.ne0 % 32 == 0 &&
            tensor.shape[0] == (uint64_t) ref.ne0 && tensor.shape[1] == (uint64_t) ref.ne1;
 }
+// Shared-expert weights are read as raw 34-byte Q8_0 blocks by moe_sh9_q4.cuh; keep them raw under STRATA_Q8_SOA_SM120.
+[[maybe_unused]] bool is_shexp_weight(const std::string& name) {
+    return name.ends_with(".ffn_gate_shexp.weight") ||
+           name.ends_with(".ffn_up_shexp.weight") ||
+           name.ends_with(".ffn_down_shexp.weight");
+}
+bool q8_soa_sm120_wants_inplace(const strata::TensorInfo& tensor, int n_in, int n_out) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    return tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" && !is_shexp_weight(tensor.name) &&
+           strata::kernels::native_q8_0_soa_sm120_enabled() &&
+           strata::kernels::native_q8_0_soa_sm120_eligible(n_in, n_out);
+#else
+    (void) tensor;
+    (void) n_in;
+    (void) n_out;
+    return false;
+#endif
+}
 // The arena needs a second slice only when decode keeps a separate packed copy.
 bool arena_packed_copy(const strata::TensorInfo& tensor, int n_in, int n_out) {
     return tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&
            strata::kernels::native_q8_0_packed_enabled() &&
            !(strata::kernels::native_q8_0_inplace_enabled() &&
              strata::kernels::native_q8_0_inplace_eligible(n_in, n_out)) &&
+           !q8_soa_sm120_wants_inplace(tensor, n_in, n_out) &&
            strata::kernels::native_q8_0_packed_eligible(n_in, n_out);
 }
 struct DeviceFree { void operator()(void* p) const { if (p) cudaFree(p); } };
@@ -227,6 +246,7 @@ struct Pending {
     void* packed_ptr;
     DevicePtr packed;   // STRATA_Q8_PACKED=1 copy, or null
     bool inplace_packed = false;
+    bool soa_sm120_inplace = false;
 };
 }
 
@@ -590,12 +610,16 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 const auto bytes = strata::kernels::native_mmvq_weight_bytes(
                     tensor.type, (int) ref.ne0, (int) ref.ne1);
-                const bool do_inplace = tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&
-                                        strata::kernels::native_q8_0_inplace_enabled() &&
-                                        strata::kernels::native_q8_0_inplace_eligible((int) ref.ne0, (int) ref.ne1);
+                const bool want_legacy_inplace = tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&
+                                                 strata::kernels::native_q8_0_inplace_enabled() &&
+                                                 strata::kernels::native_q8_0_inplace_eligible((int) ref.ne0, (int) ref.ne1);
+                const bool want_soa_inplace = q8_soa_sm120_wants_inplace(tensor, (int) ref.ne0, (int) ref.ne1);
                 void* data_ptr = nullptr;
                 DevicePtr data;
                 auto status = alloc_weight(bytes, data_ptr, data);
+                const bool ptr_aligned16 = (reinterpret_cast<std::uintptr_t>(data_ptr) & 15u) == 0u;
+                const bool do_soa_inplace = (status == cudaSuccess) && want_soa_inplace && ptr_aligned16;
+                const bool do_inplace = want_legacy_inplace || do_soa_inplace;
                 if (status == cudaSuccess) {
                     if (do_inplace) {
                         std::vector<uint8_t> host(bytes);
@@ -684,7 +708,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::core::manifest::instance().tensors("dense", strata::gguf_type_name((uint32_t) tensor.type), 1, bytes);
                     if (packed_ptr) strata::core::manifest::instance().tensors("dense_packed_copy", "Q8_0", 1, bytes);
                 }
-                pending.push_back(Pending{&ref, (int) tensor.type, bytes, data_ptr, std::move(data), packed_ptr, std::move(packed), do_inplace});
+                pending.push_back(Pending{&ref, (int) tensor.type, bytes, data_ptr, std::move(data), packed_ptr,
+                                          std::move(packed), do_inplace, do_soa_inplace});
             }
             if (strata::core::manifest::enabled()) {
                 const char* v = std::getenv("STRATA_HC_Q8");
@@ -820,8 +845,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         } else {
             weights_.reserve(weights_.size() + pending.size());
         }
-        uint64_t packed_bytes = 0, inplace_bytes = 0;
-        size_t packed_count = 0, inplace_count = 0;
+        uint64_t packed_bytes = 0, inplace_bytes = 0, soa_inplace_bytes = 0;
+        size_t packed_count = 0, inplace_count = 0, soa_inplace_count = 0;
         for (auto& item : pending) {
             item.ref->native_data = item.data_ptr;
             item.ref->native_type = item.type;
@@ -831,8 +856,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 strata::kernels::native_q8_0_packed_register(item.data_ptr, item.data_ptr, (int) item.ref->ne0,
                                                              (int) item.ref->ne1);
                 packed_keys_.push_back(item.data_ptr);
-                inplace_bytes += item.bytes;
-                ++inplace_count;
+                if (item.soa_sm120_inplace) {
+                    soa_inplace_bytes += item.bytes;
+                    ++soa_inplace_count;
+                } else {
+                    inplace_bytes += item.bytes;
+                    ++inplace_count;
+                }
             } else if (item.packed_ptr || item.packed) {
                 void* pp = item.packed_ptr ? item.packed_ptr : item.packed.get();
                 if (item.type == 14) {
@@ -855,6 +885,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         if (packed_count)
             std::fprintf(stderr, "native dense: packed %zu decode matrices (Q8_0/Q6_K/Q5_K/Q4_K/IQ4_XS, +%.1f MiB)\n",
                          packed_count, packed_bytes / 1048576.0);
+        if (soa_inplace_count)
+            std::fprintf(stderr, "native dense: STRATA_Q8_SOA_SM120 packed %zu Q8_0 matrices in-place (%.1f MiB, +0.0 MiB VRAM, shexp excluded)\n",
+                         soa_inplace_count, soa_inplace_bytes / 1048576.0);
         if (inplace_count)
             std::fprintf(stderr, "native dense: STRATA_Q8_INPLACE=1 packed %zu Q8_0 matrices in-place (%.1f MiB, +0.0 MiB VRAM)\n",
                          inplace_count, inplace_bytes / 1048576.0);

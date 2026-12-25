@@ -706,6 +706,13 @@ void DraftPolicy::reset_learning() {
     forced_.fill(0);
 }
 
+void DraftPolicy::reset_lookup_ema() {
+    ok_.fill(0.0);
+    bad_.fill(0.0);
+    cok_.fill(0.0);
+    cbad_.fill(0.0);
+}
+
 void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
     // A shared batch window has no per-slot time. Count its lookup once, just
     // like a committed proposal, without adding a sample to the cost model.

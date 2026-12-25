@@ -69,6 +69,7 @@
 namespace strata::prefill::fp4_tc {
 bool available();
 bool wanted();
+bool model_has_input_scale();
 }  // namespace strata::prefill::fp4_tc
 #endif
 
@@ -4183,14 +4184,16 @@ bool native_supported(int gu_type, int d_type) {
     if (gu_type == T_NVFP4 || d_type == T_NVFP4) {
 #if !defined(STRATA_FUSED_GEO_N_EMBD)
         const bool fp4_avail = strata::prefill::fp4_tc::available();
+        const bool has_input_scale = strata::prefill::fp4_tc::model_has_input_scale();
 #else
         constexpr bool fp4_avail = false;
+        constexpr bool has_input_scale = true;
 #endif
         bool degraded = false;
         // This branch requires explicit STRATA_PF_FUSED=1 below. Prefer its W4A8 kernels on a non-FP4
         // device even if an MMQ build is present; fp16 still explicitly selects the reference path.
         const bool mode_ok = strata::prefill::nvfp4_fused_covers(std::getenv("STRATA_PREFILL_NVFP4"), fp4_avail,
-                                                                 false, &degraded);
+                                                                 false, &degraded, has_input_scale);
         const DevInfo& d = dev_info();
         const bool dev_covers = fp4_avail || (d.ok && d.nvfp4);
         const bool takes = gu_type == T_NVFP4 && d_type == T_NVFP4 && env_set == 1 && mode_ok && dev_covers &&
@@ -4512,8 +4515,19 @@ __attribute__((noinline)) static void hip_launch_w11(unsigned grid, const Batch&
 #endif
 
 void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
-                    const int32_t* src, void* ha, float* dm, void* stream) {
+                    const int32_t* src, void* ha, float* dm, void* stream, bool want_dm16, bool* dm16_out) {
+    const bool req_dm16 = want_dm16 || g_dm16_want;
+    bool dm16_used = false;
     g_dm16_used = false;
+    if (dm16_out != nullptr) *dm16_out = false;
+    struct Dm16OutGuard {
+        bool& used;
+        bool* out;
+        ~Dm16OutGuard() {
+            g_dm16_used = used;
+            if (out != nullptr) *out = used;
+        }
+    } dm16_guard{dm16_used, dm16_out};
     g_p1a_used = false;
     if (b.e1 <= b.e0 || n <= 0) return;
     const DevInfo& d = dev_info();
@@ -4522,7 +4536,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         if (d.kqp_active && strata::core::kqp_cuda_fast()) {
             const KqpStageCaps caps = kqp_stage_caps(d, g.gu_type, g.d_type);
             if (caps.ok()) {
-                experts_native_kqp(d, caps, b, g, n_expert, n, scratch, xa, src, ha, dm, stream, g_dm16_want, g_dm16_used);
+                experts_native_kqp(d, caps, b, g, n_expert, n, scratch, xa, src, ha, dm, stream, req_dm16, dm16_used);
                 return;
             }
         }
@@ -4558,11 +4572,11 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     {
         const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
         // STRATA_PF_P1A=1 (gfx11 WMMA; p1a_input set only then): gate/up and down on moe_p1a.cu's kernels, H as FP16 in `ha`, the down rows as FP16 in `dm`
-        if (g_p1a_x16 != nullptr && g_dm16_want && !g_rot_on && d.g11_wmma && p1a::takes(g.gu_type, g.d_type, p1a_l2()) && tiles <= 65535 &&
+        if (g_p1a_x16 != nullptr && req_dm16 && !g_rot_on && d.g11_wmma && p1a::takes(g.gu_type, g.d_type, p1a_l2()) && tiles <= 65535 &&
             (size_t) n * kMoeFF * 2 <= g_p1a_h_bytes) {
             p1a::gate_up(b, g, tb.ts, tb.tiles, tb.off, tiles, g_p1a_x16, src, ha, s);
             p1a::down(b, g, tb.ts, tb.tiles, tb.off, tiles, ha, dm, s);
-            g_dm16_used = true;
+            dm16_used = true;
             g_p1a_used = true;
             ck(cudaGetLastError(), "experts_native (P1A)");
             return;
@@ -4575,8 +4589,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             const int64_t gp_d_items = (tiles / 2 + (b.e1 - b.e0)) * (D_ROWS_N / NW_ROWS);
             const uint8_t* xa8 = (const uint8_t*) xa;
             uint8_t* ha8 = (uint8_t*) ha;
-            const bool d16_h = g_dm16_want;
-            g_dm16_used = d16_h;
+            const bool d16_h = req_dm16;
+            dm16_used = d16_h;
 #define STRATA_NW12_GU(T) hip_launch_w12p<T, true, false>((unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nw12_blocks_wgp<T, true, false>()), b, g, tb, xa8, src, ha8, nullptr, s)
             switch (g.gu_type) {
                 case T_IQ1_M:   STRATA_NW12_GU(T_IQ1_M);   break;
@@ -4632,8 +4646,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             _Float16* h16 = (_Float16*) ha;
             const bool exact_moe = (strata::core::kqp_r9700_exact() && kqp_r9700_h12p_wanted()) || r9700_exact_moe_on() ||
                 (strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_UNPACK", false));
-            const bool d16_h = g_dm16_want && !exact_moe;
-            g_dm16_used = d16_h;
+            const bool d16_h = req_dm16 && !exact_moe;
+            dm16_used = d16_h;
             static const bool bk32_on = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_H12P_BK32", true);
             static const bool t64_on = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_H12P_T64", false);
             static const bool dirb_on = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_H12P_DIRB", false);
@@ -4712,8 +4726,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             const int64_t items_d = (tiles / PC::TPI + (b.e1 - b.e0)) * (D_ROWS_N / PC::BMr);
             const _Float16* x16 = (const _Float16*) g_p1a_x16;
             _Float16* h16 = (_Float16*) ha;
-            const bool d16_h = g_dm16_want;
-            g_dm16_used = d16_h;
+            const bool d16_h = req_dm16;
+            dm16_used = d16_h;
             hip_launch_pp890<PC, true, false>((unsigned) std::min<int64_t>(items_gu, (int64_t) d.sms * pp890_blocks<PC, true, false>()), b, g, tb, x16, src, h16, nullptr, s);
             if (d16_h) hip_launch_pp890<PC, false, true>((unsigned) std::min<int64_t>(items_d, (int64_t) d.sms * pp890_blocks<PC, false, true>()), b, g, tb, h16, src, nullptr, dm, s);
             else hip_launch_pp890<PC, false, false>((unsigned) std::min<int64_t>(items_d, (int64_t) d.sms * pp890_blocks<PC, false, false>()), b, g, tb, h16, src, nullptr, dm, s);
@@ -4728,8 +4742,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             const int64_t gp_d_items = (tiles / 2 + (b.e1 - b.e0)) * (D_ROWS_N / NW_ROWS);
             const _Float16* x16 = (const _Float16*) g_p1a_x16;
             _Float16* h16 = (_Float16*) ha;
-            const bool d16_h = g_dm16_want;
-            g_dm16_used = d16_h;
+            const bool d16_h = req_dm16;
+            dm16_used = d16_h;
 #define STRATA_NH_GU(T) hip_launch_h11p<T, true, false>((unsigned) std::min<int64_t>(gp_gu_items, (int64_t) d.sms * nh_blocks_wgp<T, true, false>()), b, g, tb, x16, src, h16, nullptr, s)
             switch (g.gu_type) {
                 case T_IQ1_M: STRATA_NH_GU(T_IQ1_M); break;
@@ -4787,8 +4801,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             uint8_t* ha8 = (uint8_t*) ha;
             const unsigned g_rd_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / 128), (int64_t) d.sms * 8);
             const unsigned g_rd_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / 128), (int64_t) d.sms * 8);
-            const bool d16_rd = g_dm16_want;
-            g_dm16_used = d16_rd;
+            const bool d16_rd = req_dm16;
+            dm16_used = d16_rd;
             if (g.gu_type == T_Q6_K)
                 k_gfx1151_regdirect_wmma_q6k_t<true, false><<<g_rd_gu, 128, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr);
             else
@@ -4838,8 +4852,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         const bool f16_q8d = !f16 && g.d_type == T_Q8_0 && q8d_f16_default(d);   // (the Q8_0 down only)
         const bool f16_wide = f16::pick_bn(n, n_expert) == 2 * kTileRows;
         // STRATA_PF_DM16 (the prompt path asks per call): when this layer's down runs on an F16 kernel its rows go to `dm` as FP16 (moe_combine16 reads them)
-        const bool d16 = g_dm16_want && ((f16 && (f16kq::covers_down(g.d_type) || f16_d(g.d_type))) || f16_q8d);
-        g_dm16_used = d16;
+        const bool d16 = req_dm16 && ((f16 && (f16kq::covers_down(g.d_type) || f16_d(g.d_type))) || f16_q8d);
+        dm16_used = d16;
 #define STRATA_F16_LAUNCH(T, GU, NFB, ACT, OUT, DM) do { \
     const unsigned grid_f = (unsigned) std::max<int64_t>(1, tiles * (NFB)); \
     if (d16 && !(GU)) { \
@@ -4932,7 +4946,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         w.e0 = b.e0;
         w.e1 = b.e1;
         std::copy(b.blob, b.blob + (b.e1 - b.e0), w.blob);
-        experts_native(w, g, n_expert, n, scratch, xa, src, ha, dm, stream);
+        experts_native(w, g, n_expert, n, scratch, xa, src, ha, dm, stream, req_dm16, dm16_out);
+        if (dm16_out != nullptr) dm16_used = *dm16_out;
         return;
     }
     // the launch's gate/up kernel is a staging instance: the tile rule then takes 128 rows (the gate/up is about two thirds of the layer; a down that is not staged, Q2_0 or Q8_0 or Q5_0,
@@ -4973,10 +4988,10 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         if constexpr (kKqDownGeo) {
             if (kqd_down) {   // a K-quant down row is walked in 256-value super-blocks (two a row at K = 512), reading the code sums the gate/up epilogue stored in H's spare bytes
                 const unsigned kk = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * (g.d_type == T_Q5_K ? d.occ_kqd5 : d.occ_kqd6));
-                const bool d16 = g_dm16_want && (g.d_type == T_Q5_K ? d.dm16_q5k : d.dm16_q6k);
+                const bool d16 = req_dm16 && (g.d_type == T_Q5_K ? d.dm16_q5k : d.dm16_q6k);
                 if (g.d_type == T_Q5_K) launch<T_Q5_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s, d16);
                 else launch<T_Q6_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s, d16);
-                if (d16) g_dm16_used = true;
+                if (d16) dm16_used = true;
                 dbg_sync(s, "down", b, g.gu_type, g.d_type, n, n_expert, ww, kk);
                 ck(cudaGetLastError(), "experts_native");
                 return;
@@ -5058,15 +5073,15 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         if constexpr (kKqDownGeo) {
             if (g.d_type == T_Q4_K) {   // UD-IQ4_XS: an IQ4_XS gate/up (whose epilogue wrote the code sums) with a Q4_K down (kqd_pair checked d.kqd4 above)
                 const unsigned g4 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kqd4);
-                const bool d16 = g_dm16_want && d.dm16_q4k;
+                const bool d16 = req_dm16 && d.dm16_q4k;
                 launch<T_Q4_K, false>(ww, g4, b, g, tb, ha, src, nullptr, dm, s, d16);
-                if (d16) g_dm16_used = true;
+                if (d16) dm16_used = true;
                 kq_done = true;
             } else if (g.d_type == T_Q6_K) {   // a Q6_K gate/up (UD-Q6_K_XL) with a Q6_K down (kqd_pair checked d.kqd above): the K-quant set's Q6_K down instance and occupancy
                 const unsigned g6 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kqd6);
-                const bool d16 = g_dm16_want && d.dm16_q6k;
+                const bool d16 = req_dm16 && d.dm16_q6k;
                 launch<T_Q6_K, false>(ww, g6, b, g, tb, ha, src, nullptr, dm, s, d16);
-                if (d16) g_dm16_used = true;
+                if (d16) dm16_used = true;
                 kq_done = true;
             }
         }
@@ -5093,8 +5108,10 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 bool native_wide() { const DevInfo& d = dev_info(); return d.occ_nt > 0 || d.ws; }
 
 void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
-                    const int32_t* src, void* ha, float* dm, void* stream) {
+                    const int32_t* src, void* ha, float* dm, void* stream, bool want_dm16, bool* dm16_out) {
+    (void) want_dm16;
     g_dm16_used = false;
+    if (dm16_out != nullptr) *dm16_out = false;
     if (b.e1 <= b.e0 || n <= 0) return;
     const DevInfo& d = dev_info();
 #if !defined(__HIPCC__)

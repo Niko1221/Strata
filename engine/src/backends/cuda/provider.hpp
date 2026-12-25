@@ -9,6 +9,7 @@
 #pragma push_macro("max")
 #undef min
 #undef max
+#include "strata/backends/provider.hpp"
 #include "strata/operations/moe_block.hpp"
 #include "strata/operations/prepared_prefill.hpp"
 #include "strata/operations/prefill_schedule.hpp"
@@ -33,9 +34,9 @@ struct ScheduleLimits {
     std::size_t shared;
 };
 constexpr operations::PrefillSchedule qualify_schedule(operations::PrefillSchedule r, ScheduleLimits d) noexcept {
-    if(!d.single || d.emulated || d.cc!=120 || d.sms!=170 || d.toolkit!=13000) return {};
+    if(!d.single || d.emulated || d.cc<120 || d.sms<160 || d.toolkit<13000) return {};
     r.routed_whole_stage &= d.shared>=101376;
-    r.gdn_inline_double_stage &= !d.gdn_alias && d.shared>=100464;
+    r.gdn_inline_double_stage &= d.shared>=100464;
     return r;
 }
 
@@ -158,6 +159,7 @@ constexpr ProviderPolicy resolve_policy(PolicyInputs in) noexcept {
 struct ExpertDefaults {
     int requested = -1, table = -1, nt512 = -1;
     bool legacy_routes = false;
+    bool nvfp4_dec_sm120 = false;
     bool malformed = false;
     bool p100 = true, p40 = true, volta = false, turing = true, gb10 = true;
 };
@@ -199,7 +201,7 @@ struct CudaExecutionConfig {
     Tier ceiling;
 };
 
-enum class RoutedPath { legacy_passthrough, fused_gu_m8, split_m0, split_m4, turing_m4_d0 };
+enum class RoutedPath { legacy_passthrough, fused_gu_m8, split_m0, split_m4, turing_m4_d0, nvfp4_subwarp_m8, nvfp4_tc_sm120 };
 struct RoutedCall {
     const operations::MoEBlockDesc& op;
     std::int64_t capacity, grid;
@@ -215,7 +217,9 @@ struct PreparedRoutedOp {
     bool claimed() const noexcept { return path != RoutedPath::legacy_passthrough; }
     bool direct() const noexcept {
         return (path == RoutedPath::fused_gu_m8 && threads == 512) ||
-               (path == RoutedPath::split_m0 && threads == 256);
+               (path == RoutedPath::split_m0 && threads == 256) ||
+               (path == RoutedPath::nvfp4_subwarp_m8 && threads == 256) ||
+               (path == RoutedPath::nvfp4_tc_sm120 && threads == 256);
     }
 };
 
@@ -290,7 +294,7 @@ class Provider {
     ProviderPolicy policy_;
     int toolkit_;
     int routes_;
-    bool vector_default_, wide_, nt512_, legacy_routes_;
+    bool vector_default_, wide_, nt512_, legacy_routes_, nvfp4_dec_sm120_;
     // Only these two already-linked reference implementations may run
     // without a qualification. No public API accepts a stock key.
     struct Reference {
@@ -425,23 +429,32 @@ public:
         if(!p.valid())return {};
         return p;
     }
-    constexpr Provider(Profile profile, ProviderPolicy policy, int toolkit, int routes, bool vector_default, bool wide, bool nt512 = false, bool legacy_routes = false)
+    constexpr Provider(Profile profile, ProviderPolicy policy, int toolkit, int routes, bool vector_default, bool wide, bool nt512 = false, bool legacy_routes = false, bool nvfp4_dec_sm120 = false)
         : profile_(profile), policy_(policy), toolkit_(toolkit), routes_(routes),
-          vector_default_(vector_default), wide_(wide), nt512_(nt512), legacy_routes_(legacy_routes) {}
+          vector_default_(vector_default), wide_(wide), nt512_(nt512), legacy_routes_(legacy_routes), nvfp4_dec_sm120_(nvfp4_dec_sm120) {}
     const Profile& profile() const noexcept { return profile_; }
     ProviderPolicy policy() const noexcept { return policy_; }
     PreparedRoutedOp prepare_routed(const RoutedCall& call, int bench = -1) const noexcept {
         const auto& op = call.op;
         const auto& shape = op.geometry;
+        const bool is_kq = (op.gate_up_type == 12 && (op.down_type == 13 || op.down_type == 14)) ||
+                           (op.gate_up_type == 13 && op.down_type == 14);
+        const bool is_nvfp4 = op.gate_up_type == 40 && op.down_type == 40;
         if (legacy_routes_ || profile_.tuning == Tuning::unsupported ||
             !op.contract.accepts(profile_.device.backend, op.all_resident) ||
             op.contract.quality != execution::Quality::bitwise || op.contract.reference || !op.max_active_groups() ||
             !op.shared.valid() || shape.routes != 8 || shape.hidden != 2048 || shape.intermediate != 512 ||
             call.capacity != std::int64_t(op.rows) * shape.routes || (op.all_resident && !call.vram) ||
-            !((op.gate_up_type == 12 && (op.down_type == 13 || op.down_type == 14)) ||
-              (op.gate_up_type == 13 && op.down_type == 14))) return {};
+            (!is_kq && !is_nvfp4)) return {};
         const auto mode = predict_route(policy_, profile_.policy_code, call.capacity, call.grid, bench);
         if (!mode.supported) return {};
+        if (is_nvfp4) {
+            if (mode.gate != 8 || call.strided() || 256 > profile_.graph_threads) return {};
+            const auto nv_path = (nvfp4_dec_sm120_ && op.rows >= 2)
+                ? RoutedPath::nvfp4_tc_sm120
+                : RoutedPath::nvfp4_subwarp_m8;
+            return {nv_path, 8, 8, 256, 40, 40, call.capacity, call.grid, false};
+        }
         RoutedPath path = RoutedPath::legacy_passthrough;
         if (mode.gate == 8) path = RoutedPath::fused_gu_m8;
         if (mode.gate == 0) path = RoutedPath::split_m0;
@@ -488,7 +501,54 @@ inline std::optional<Provider> make_cuda_provider(const CudaExecutionConfig& cfg
     const int reported = cfg.device.reported_code;
     const auto policy = resolve_experts(reported, profile.policy_code, knobs, cfg.ceiling);
     const bool nt512 = knobs.nt512 >= 0 ? knobs.nt512 != 0 : (reported == 120 || reported == 89);
-    return Provider(profile, policy, cfg.toolkit, cfg.routes, cfg.nv8211, cfg.wide, nt512, knobs.legacy_routes);
+    return Provider(profile, policy, cfg.toolkit, cfg.routes, cfg.nv8211, cfg.wide, nt512, knobs.legacy_routes, knobs.nvfp4_dec_sm120);
+}
+
+// Non-breaking conformance adapters from cuda_provider types to the backend-neutral
+// strata::backends contract. Existing cuda_provider APIs and defaults are unchanged.
+constexpr backends::OptimizationTier to_optimization_tier(Tier tier) noexcept {
+    switch (tier) {
+    case Tier::portable: return backends::OptimizationTier::portable;
+    case Tier::family:   return backends::OptimizationTier::family;
+    case Tier::device:   return backends::OptimizationTier::device;
+    }
+    return backends::OptimizationTier::portable;
+}
+
+constexpr backends::BackendProfile to_backend_profile(const Profile& p,
+                                                      std::string_view arch_name = {}) noexcept {
+    const bool ready = p.device.backend == execution::Backend::cuda &&
+                       p.tuning != Tuning::unsupported;
+    const auto max_tier = (!ready || p.emulated)
+        ? backends::OptimizationTier::portable
+        : backends::OptimizationTier::device;
+    const bool bw_mxf4 = ready && !p.emulated && (p.hardware_code == 120 || p.hardware_code == 121);
+    const bool sm80_plus = ready && p.hardware_code >= 80 && p.policy_code >= 80;
+    const backends::Nvfp4Capabilities nvfp4{ready, sm80_plus, bw_mxf4, false, bw_mxf4};
+    return {
+        p.device,
+        arch_name,
+        p.hardware_code,
+        p.policy_code,
+        p.graph_threads,
+        p.shared_per_block,
+        p.emulated,
+        max_tier,
+        nvfp4,
+    };
+}
+
+constexpr backends::ProviderContract to_provider_contract(const Profile& p,
+                                                          std::string_view arch_name = {}) noexcept {
+    const auto bp = to_backend_profile(p, arch_name);
+    const bool ready = p.device.backend == execution::Backend::cuda &&
+                       p.tuning != Tuning::unsupported;
+    return {
+        backends::BackendKind::cuda,
+        bp,
+        backends::make_operations(ready, ready, ready, ready, ready, ready,
+                                  bp.max_tier, execution::Quality::bitwise, ready),
+    };
 }
 } // namespace strata::cuda_provider
 

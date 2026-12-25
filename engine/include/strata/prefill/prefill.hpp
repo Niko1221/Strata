@@ -10,6 +10,7 @@
 // Requires the native weights (`--native`): every quantized projection must carry its GGUF blocks.
 #pragma once
 #include "strata/execution/runtime_policy.hpp"
+#include "strata/execution/qwen4_engine.hpp"
 
 #include <array>
 
@@ -64,6 +65,9 @@ class Prefill {
     operations::PrefillSchedule schedule_{};
     operations::PreparedPrefill prepared_;
     operations::SelectorOp selector_op_{};
+    execution::CompiledEngine compiled_engine_{};
+    bool compiled_nvfp4_w4a4_for(int layer) const noexcept;
+    void sync_compiled_overrides() noexcept;
 public:
     /// E-9: the draft layer's K/V for prompt cells [cell0, cell0 + n) from their final residual rows `R_rows`
     /// (device) and `next_tokens` (host: the token at cell+1), in batches through this path's GEMMs and its idle
@@ -79,6 +83,17 @@ public:
         schedule_=policy.schedule;
         prepared_=policy.prepared;
         selector_op_=policy.selector;
+    }
+    explicit Prefill(const execution::CompiledEngine& engine) : Prefill(engine.plan.runtime_policy) {
+        bind_compiled_engine(engine);
+    }
+    void bind_compiled_engine(const execution::CompiledEngine& engine) {
+        prefill_policy_ = engine.plan.runtime_policy.prefill;
+        schedule_ = engine.plan.runtime_policy.schedule;
+        prepared_ = engine.plan.runtime_policy.prepared;
+        selector_op_ = engine.plan.runtime_policy.selector;
+        compiled_engine_ = engine;
+        sync_compiled_overrides();
     }
     ~Prefill();
     Prefill(const Prefill&) = delete;

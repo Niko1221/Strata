@@ -252,7 +252,6 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PLE_COPY_STREAM", "1"},
             {"STRATA_PF_FUSED_KQ", "1"},
             {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
-            {"STRATA_PREFILL_NVFP4", "w4a4"},
             {"STRATA_HC_BF16TC", "1"},
             {"STRATA_K256_CPASYNC", "1"},
             {"STRATA_PF_GEMM_W8A8", "1"},
@@ -305,6 +304,10 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             t.push_back({"STRATA_PF_DM16", "1"});
             t.push_back({"STRATA_PF_FUSE_COMBINE_WRITE", "1"});
             t.push_back({"STRATA_DF_PDL", "1"});
+            // Full-VRAM BW_BIG without --expert-profile: raise owned prefill chunk from 2048 to 8192 (headroom-checked, >= 4 GiB kept free).
+            t.push_back({"STRATA_PF_OWN_CHUNK", "8192"});
+            // CUDA 13.0 sm_120 (170 SMs): double-stage fused GDN conv+scan (strictly guarded by qualify_schedule).
+            if (cudart_version >= 13000) t.push_back({"STRATA_PF_GDN_DOUBLE_STAGE", "1"});
         }
 #ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled()) {
