@@ -2210,4 +2210,109 @@ void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1
     const int tot = n0 + n1 + n2 + n3 + n4 + n5;
     k_pack_6_bf16<<<dim3((tot + 255) / 256, T), 256, 0, st>>>(a0, n0, a1, n1, a2, n2, a3, n3, a4, n4, a5, n5, dst, T);
 }
+// ------------------------------------------------------------------------------------------------
+// Cache-biased router top-k (opt-in NCX_CACHE_BIAS): prefers VRAM-resident experts on near ties
+// while keeping routed weights equal to true sigmoid(logits + bias).
+// ------------------------------------------------------------------------------------------------
+__device__ __forceinline__ bool ncx_b_better(float va, int ia, float vb, int ib) {
+    const bool a = (ia != 0x7FFFFFFF);
+    const bool b = (ib != 0x7FFFFFFF);
+    if (a != b) return a;
+    if (!a) return false;
+    return (va > vb) || (va == vb && ia < ib);
+}
+__device__ __forceinline__ float ncx_b_sanitize(float v) {
+    const unsigned bits = __float_as_uint(v);
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) return -FLT_MAX;
+    if ((bits & 0x7F800000u) == 0x7F800000u) return (bits & 0x80000000u) ? -FLT_MAX : FLT_MAX;
+    return v;
+}
+__device__ __forceinline__ float ncx_b_sigmoid(float lg) {
+    const unsigned bits = __float_as_uint(lg);
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) return 0.0f;
+    if ((bits & 0x7F800000u) == 0x7F800000u) return (bits & 0x80000000u) ? 0.0f : 1.0f;
+    if (lg <= -88.0f) return 0.0f;
+    if (lg >= 88.0f) return 1.0f;
+    const float s = 1.0f / (1.0f + expf(-lg));
+    return ((__float_as_uint(s) & 0x7F800000u) != 0x7F800000u) ? s : 0.0f;
+}
+__global__ void __launch_bounds__(256) k_ncx_biased_router_topk(
+    const float* __restrict__ logits, const float* __restrict__ biases,
+    const ExpDesc* __restrict__ tab_layer, const uint8_t* __restrict__ peer_own_layer,
+    float cache_bias, int32_t* __restrict__ topk_ids, float* __restrict__ topk_weights,
+    int E, int K, float routed_scale) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5, lane = tid & 31;
+    const float* l_row = logits + (int64_t)t * E;
+    const int e0 = tid, e1 = tid + 256;
+    int32_t id0 = (e0 < E) ? e0 : 0x7FFFFFFF;
+    int32_t id1 = (e1 < E) ? e1 : 0x7FFFFFFF;
+    float ky0 = -FLT_MAX, sc0 = 0.0f;
+    float ky1 = -FLT_MAX, sc1 = 0.0f;
+    if (e0 < E) {
+        const float lg = l_row[e0];
+        sc0 = ncx_b_sigmoid(lg);
+        float b0 = biases ? biases[e0] : 0.0f;
+        if ((__float_as_uint(b0) & 0x7FFFFFFFu) > 0x7F800000u) b0 = 0.0f;
+        const bool in_vram = (tab_layer && tab_layer[e0].base != nullptr) || (peer_own_layer && peer_own_layer[e0] != 0);
+        ky0 = ncx_b_sanitize(sc0 + b0 + (in_vram ? cache_bias : 0.0f));
+    }
+    if (e1 < E) {
+        const float lg = l_row[e1];
+        sc1 = ncx_b_sigmoid(lg);
+        float b1 = biases ? biases[e1] : 0.0f;
+        if ((__float_as_uint(b1) & 0x7FFFFFFFu) > 0x7F800000u) b1 = 0.0f;
+        const bool in_vram = (tab_layer && tab_layer[e1].base != nullptr) || (peer_own_layer && peer_own_layer[e1] != 0);
+        ky1 = ncx_b_sanitize(sc1 + b1 + (in_vram ? cache_bias : 0.0f));
+    }
+    __shared__ float s_val[2][8];
+    __shared__ int32_t s_idx[2][8];
+    __shared__ float s_sc[2][8];
+    __shared__ float s_out_w[16];
+    float sum_w = 0.0f;
+    int32_t* ids = topk_ids + (int64_t)t * K;
+    float* wts = topk_weights + (int64_t)t * K;
+    for (int k = 0; k < K; ++k) {
+        float bv = ky0; int32_t bi = id0; float bs = sc0;
+        if (ncx_b_better(ky1, id1, bv, bi)) { bv = ky1; bi = id1; bs = sc1; }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            const float os = __shfl_xor_sync(0xFFFFFFFFu, bs, off);
+            if (ncx_b_better(ov, oi, bv, bi)) { bv = ov; bi = oi; bs = os; }
+        }
+        const int buf = k & 1;
+        if (lane == 0) { s_val[buf][wid] = bv; s_idx[buf][wid] = bi; s_sc[buf][wid] = bs; }
+        __syncthreads();
+        float wv = s_val[buf][0]; int32_t wi = s_idx[buf][0]; float ws = s_sc[buf][0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            const float ov = s_val[buf][w]; const int32_t oi = s_idx[buf][w];
+            if (ncx_b_better(ov, oi, wv, wi)) { wv = ov; wi = oi; ws = s_sc[buf][w]; }
+        }
+        if (tid == 0) {
+            const bool valid_win = (wi >= 0 && wi < E);
+            ids[k] = valid_win ? wi : 0;
+            const float safe_ws = valid_win ? ws : 0.0f;
+            s_out_w[k] = safe_ws;
+            sum_w += safe_ws;
+        }
+        const int32_t win = wi;
+        if (id0 == win) { id0 = 0x7FFFFFFF; ky0 = -FLT_MAX; sc0 = 0.0f; }
+        if (id1 == win) { id1 = 0x7FFFFFFF; ky1 = -FLT_MAX; sc1 = 0.0f; }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        const float inv = (sum_w > 0.0f) ? (routed_scale / sum_w) : 0.0f;
+        for (int k = 0; k < K; ++k) wts[k] = s_out_w[k] * inv;
+    }
+}
+void launch_biased_router_topk(const float* router_logits, const float* router_biases, const ExpDesc* tab_layer,
+                               const uint8_t* peer_own_layer, float cache_bias, int32_t* topk_ids, float* topk_weights,
+                               int T, int E, int K, float routed_scale, cudaStream_t st) {
+    k_ncx_biased_router_topk<<<T, 256, 0, st>>>(router_logits, router_biases, tab_layer, peer_own_layer,
+                                                cache_bias, topk_ids, topk_weights, E, K, routed_scale);
+}
 }  // namespace ncx

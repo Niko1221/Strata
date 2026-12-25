@@ -55,6 +55,7 @@ public:
     bool p2p() const { return p2p_; }
     int dev0() const { return dev0_; }
     int dev1() const { return dev1_; }
+    const uint8_t* own1_device() const { return d_own1_; }
     uint64_t shard_bytes(int r) const { return shard_bytes_[r]; }
     double peer_wait_ms() const { return 0; }
 
