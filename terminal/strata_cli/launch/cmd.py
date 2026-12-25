@@ -1230,7 +1230,7 @@ def run_launch(a: argparse.Namespace) -> int:
             runner.look_up_feed = True                       # the plan asks the signed feed whether the small tuned drafter is listed (it lists the size the launch fetches)
             plan = runner.plan()
             notes = drop_disk_notice_when_nothing_to_download(notes, (plan.get("download") or {}).get("gb"))
-            plan["warnings"] = [n.line() for n in notes]
+            plan["warnings"] = list(dict.fromkeys([n.line() for n in notes] + plan["warnings"]))
             if machine:
                 print(json.dumps({"schema_version": 1, "ok": True, "plan": plan}))
             else:
@@ -1248,8 +1248,8 @@ def run_launch(a: argparse.Namespace) -> int:
                 tune_word = "built-in" if s.family in ("hy4-flash", "inkling-2-mini") else s.tune if s.tune == "skip" or runner.tuning_applies() else "skipped (no tuning settings)"
                 _say(f"  tuning    {tune_word}    access {S.ACCESS_WORDS[s.access]}, port {s.port}"
                      + ("    API key on" if s.api_key else ""))
-                for n in notes:
-                    _say(f"  [!] {n.line()}")
+                for warning in plan["warnings"]:
+                    _say(f"  [!] {warning}")
                 line = roles_line(s, catalog)
                 if line:
                     _say(f"  cards     {line}")

@@ -1183,6 +1183,28 @@ class FlagsCommand(unittest.TestCase):
         self.assertNotIn("--pool-cores", p["settings"]["extra"])
         self.assertTrue(any("pool-cores" in w for w in p["warnings"]))
 
+    def test_launch_plan_keeps_preflight_and_cli_warnings(self):
+        install = self.home.base / "install"
+        install.mkdir(exist_ok=True)
+        config = install / "strata-q2_0.json"
+        saved = '{"arch":"qwen","backend":"cuda","port":8097,"args":{}}'
+        config.write_text(saved, encoding="utf-8")
+        data_dir = self.home.base / "new-models"
+        feed = self.home.base / "feed"
+        feed.mkdir()
+        args = ["--model", "q2_0", "--vision", "off", "--data-dir", str(data_dir), "--feed", str(feed),
+                "--pool-cores", "two,four", "--access", "lan", "--no-api-key"]
+        with mock.patch.dict(os.environ, {"STRATA_DATA_DIR": str(data_dir)}):
+            os.environ.pop("STRATA_INSTALL_DIR", None)
+            warnings = self.plan(*args)["warnings"]
+            code, out, err = run_cli(["launch", "--plan", *args])
+        self.assertEqual(code, 0, err or out)
+        self.assertIn("--pool-cores", warnings[0])
+        self.assertEqual(sum(w.startswith("No API key:") for w in warnings), 1, warnings)
+        self.assertTrue(any(f"earlier install in {install.resolve()}" in w for w in warnings), warnings)
+        self.assertEqual([line.removeprefix("  [!] ") for line in out.splitlines() if line.startswith("  [!] ")], warnings)
+        self.assertEqual(config.read_text(encoding="utf-8"), saved)
+
     def test_api_key_flags(self):
         p = self.plan("--model", "q2_0", "--access", "lan", "--api-key", "sk-mine")
         self.assertEqual(p["settings"]["api_key"], "set")
