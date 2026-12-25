@@ -30,6 +30,7 @@ struct NcEngineOpts {
     int split_block = -1;               // -1 = auto balanced split across gpu_ids
     int max_ctx = 8192;                 // max KV context length
     int max_chunk = 0;                  // max prefill chunk size (0 = auto: 256..4096 based on VRAM headroom)
+    bool prefill_pipeline = false;       // overlap prompt chunks across layer-split P2P GPUs
     double vram_reserve_gib = 0.375;    // safety VRAM headroom per GPU (384 MiB)
     double vram_experts_cap_gib = -1.0; // <0 = use all remaining VRAM after dense+KV+scratch
     int cpu_threads = 0;                // 0 = auto
@@ -373,6 +374,8 @@ public:
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
     int max_chunk() const { return opts_.max_chunk; }
+    // Bound a serving call so stop/progress and prefix checkpoints still get serviced.
+    int prefill_window() const { return opts_.max_chunk * (opts_.prefill_pipeline ? 8 : 1); }
 
 private:
     bool step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,

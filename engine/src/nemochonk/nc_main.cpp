@@ -120,6 +120,7 @@ void print_usage() {
         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
         "  --ctx N                Max KV context length (default: 8192)\n"
         "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
+        "  --prefill-pipeline 0|1 Overlap prefill chunks over layer-split P2P GPUs (default: 0)\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
@@ -377,7 +378,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             std::mt19937_64 rng(has_seed ? seed : nc_random_seed());
             std::vector<float> logits;
             int next_id = 0;
-            const int step_chunk = std::max(1, eng.max_chunk());
+            const int prefill_window = eng.prefill_window();
             bool prefill_err = false;
             bool stopped_prefill = false;
             int reused = 0;
@@ -520,7 +521,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                             stopped_prefill = true;
                             break;
                         }
-                        const int chunk = std::min(op.len - op_off, step_chunk);
+                        const int chunk = std::min(op.len - op_off, prefill_window);
                         const bool is_last = (oi + 1 == ops.size()) && (op_off + chunk == op.len);
                         const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
                         int* greedy_ptr = (is_last && max_new > 0) ? &next_id : nullptr;
@@ -574,7 +575,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         stopped_prefill = true;
                         break;
                     }
-                    int chunk = std::min(delta - off, step_chunk);
+                    int chunk = std::min(delta - off, prefill_window);
                     if (split_pos > reused + off && reused + off + chunk > split_pos) {
                         chunk = split_pos - (reused + off);
                     }
@@ -796,6 +797,14 @@ int main(int argc, char** argv) {
         else if (a == "--split") opts.split_block = std::atoi(nx().c_str());
         else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
         else if (a == "--chunk") opts.max_chunk = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--prefill-pipeline") {
+            const std::string v = nx();
+            if (v != "0" && v != "1") {
+                std::fprintf(stderr, "ERROR: --prefill-pipeline expects 0 or 1\n");
+                return 2;
+            }
+            opts.prefill_pipeline = (v == "1");
+        }
         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());
         else if (a == "--vram-reserve-gb") opts.vram_reserve_gib = std::atof(nx().c_str());
         else if (a == "--elastic") {
