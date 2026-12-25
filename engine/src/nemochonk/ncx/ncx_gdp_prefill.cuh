@@ -1429,5 +1429,299 @@ static void launch_gdp_commit_impl(const ncx::GdpCommitDesc* d_descs, int n_laye
     k_gdp_commit<<<n_layers * H, 256, 0, st>>>(d_descs, n_commit, H, decay_lower_bound);
 }
 
+// ---- Hybrid tree speculative verify (0-ULP heavy-child-last 2-slot DFS, STACK:0 LOCAL:0) ----
+// Total static SMEM: s_q(256B) + s_k(768B) + s_v(384B) + s_ssm_stack[2][128][8](8192B) = 9.6 KiB.
+// Zero conv-state stacking: reads parent/grandparent/great-grandparent directly from desc.ver_fused or pre-tree conv state.
+__global__ void __launch_bounds__(128, 4) k_gdp_verify_tree_ro(
+    ncx::GdpCommitDesc desc,
+    const ncx::spectree::GdpTreeSchedule* __restrict__ d_sched,
+    __nv_bfloat16* __restrict__ out,
+    int H, float decay_lower_bound) {
+    const int h = blockIdx.x;
+    const int by = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int dv0 = by * 8 + wid * 2;
+
+    __shared__ __align__(16) __nv_bfloat16 s_q[128];
+    __shared__ __align__(16) __nv_bfloat16 s_k[384];
+    __shared__ __align__(16) __nv_bfloat16 s_v[192];
+    __shared__ __align__(16) float s_ssm_stack[ncx::spectree::MAX_DFS_STACK][128][8];
+
+    const int qc = h * 128 + tid;
+    const float4 qw = ld_bf16x4(desc.conv_w + (size_t)qc * 4);
+    const __nv_bfloat16* qst = desc.q_conv + (size_t)qc * 3;
+    const float q_pre0 = bf2f_u(qst[0]), q_pre1 = bf2f_u(qst[1]), q_pre2 = bf2f_u(qst[2]);
+
+    float4 kw[3];
+    float k_pre0[3], k_pre1[3], k_pre2[3];
+    #pragma unroll
+    for (int u = 0; u < 3; ++u) {
+        const int kc = (h * 3 + u) * 128 + tid;
+        kw[u] = ld_bf16x4(desc.conv_w + (size_t)(K_OFF + kc) * 4);
+        const __nv_bfloat16* kst = desc.k_conv + (size_t)kc * 3;
+        k_pre0[u] = bf2f_u(kst[0]); k_pre1[u] = bf2f_u(kst[1]); k_pre2[u] = bf2f_u(kst[2]);
+    }
+
+    float4 vw[3];
+    float v_pre0[3], v_pre1[3], v_pre2[3];
+    if (tid < 64) {
+        #pragma unroll
+        for (int u = 0; u < 3; ++u) {
+            const int vc = (h * 3 + u) * 64 + tid;
+            vw[u] = ld_bf16x4(desc.conv_w + (size_t)(V_OFF + vc) * 4);
+            const __nv_bfloat16* vst = desc.v_conv + (size_t)vc * 3;
+            v_pre0[u] = bf2f_u(vst[0]); v_pre1[u] = bf2f_u(vst[1]); v_pre2[u] = bf2f_u(vst[2]);
+        }
+    }
+
+    const float4* head_state4 = reinterpret_cast<const float4*>(desc.ssm + (size_t)h * 64 * 128);
+    float4 s0 = head_state4[(size_t)dv0 * 32 + lane];
+    float4 s1 = head_state4[(size_t)(dv0 + 1) * 32 + lane];
+
+    const float neg_exp_a = -fm_expf(desc.A_log[h]);
+    const float bias_h = desc.dt_bias[h];
+    const float q_scale = fm_rsqrtf(128.0f);
+    const int T = d_sched->T;
+
+    for (int st_i = 0; st_i < T; ++st_i) {
+        const ncx::spectree::GdpTreeStep step = d_sched->steps[st_i];
+        const int node = (int)step.node;
+        const int p1 = (int)step.p1;
+        const int p2 = (int)step.p2;
+        const int p3 = (int)step.p3;
+
+        if (step.load_slot >= 0) {
+            const float* src = &s_ssm_stack[(int)step.load_slot][tid][0];
+            s0.x = src[0]; s0.y = src[1]; s0.z = src[2]; s0.w = src[3];
+            s1.x = src[4]; s1.y = src[5]; s1.z = src[6]; s1.w = src[7];
+        }
+
+        const __nv_bfloat16* row = desc.ver_fused + (size_t)node * FUSED_STRIDE;
+        const __nv_bfloat16* r1 = (p1 >= 0) ? (desc.ver_fused + (size_t)p1 * FUSED_STRIDE) : nullptr;
+        const __nv_bfloat16* r2 = (p2 >= 0) ? (desc.ver_fused + (size_t)p2 * FUSED_STRIDE) : nullptr;
+        const __nv_bfloat16* r3 = (p3 >= 0) ? (desc.ver_fused + (size_t)p3 * FUSED_STRIDE) : nullptr;
+
+        // Exact depth-matched 4-tap conv1d inputs (bit-identical to sequential shift register!)
+        const float qx = bf2f_u(row[Q_OFF + qc]);
+        const float c_q0 = (p3 >= 0) ? bf2f_u(r3[Q_OFF + qc]) : ((p2 >= 0) ? q_pre2 : ((p1 >= 0) ? q_pre1 : q_pre0));
+        const float c_q1 = (p2 >= 0) ? bf2f_u(r2[Q_OFF + qc]) : ((p1 >= 0) ? q_pre2 : q_pre1);
+        const float c_q2 = (p1 >= 0) ? bf2f_u(r1[Q_OFF + qc]) : q_pre2;
+        const float qy = fmaf(c_q0, qw.x, fmaf(c_q1, qw.y, fmaf(c_q2, qw.z, qx * qw.w)));
+        s_q[tid] = f2bf_u(fm_silu(qy));
+
+        #pragma unroll
+        for (int u = 0; u < 3; ++u) {
+            const int kc = (h * 3 + u) * 128 + tid;
+            const float kx = bf2f_u(row[K_OFF + kc]);
+            const float c_k0 = (p3 >= 0) ? bf2f_u(r3[K_OFF + kc]) : ((p2 >= 0) ? k_pre2[u] : ((p1 >= 0) ? k_pre1[u] : k_pre0[u]));
+            const float c_k1 = (p2 >= 0) ? bf2f_u(r2[K_OFF + kc]) : ((p1 >= 0) ? k_pre2[u] : k_pre1[u]);
+            const float c_k2 = (p1 >= 0) ? bf2f_u(r1[K_OFF + kc]) : k_pre2[u];
+            const float ky = fmaf(c_k0, kw[u].x, fmaf(c_k1, kw[u].y, fmaf(c_k2, kw[u].z, kx * kw[u].w)));
+            s_k[u * 128 + tid] = f2bf_u(fm_silu(ky));
+        }
+        if (tid < 64) {
+            #pragma unroll
+            for (int u = 0; u < 3; ++u) {
+                const int vc = (h * 3 + u) * 64 + tid;
+                const float vx = bf2f_u(row[V_OFF + vc]);
+                const float c_v0 = (p3 >= 0) ? bf2f_u(r3[V_OFF + vc]) : ((p2 >= 0) ? v_pre2[u] : ((p1 >= 0) ? v_pre1[u] : v_pre0[u]));
+                const float c_v1 = (p2 >= 0) ? bf2f_u(r2[V_OFF + vc]) : ((p1 >= 0) ? v_pre2[u] : v_pre1[u]);
+                const float c_v2 = (p1 >= 0) ? bf2f_u(r1[V_OFF + vc]) : v_pre2[u];
+                const float vy = fmaf(c_v0, vw[u].x, fmaf(c_v1, vw[u].y, fmaf(c_v2, vw[u].z, vx * vw[u].w)));
+                s_v[u * 64 + tid] = f2bf_u(fm_silu(vy));
+            }
+        }
+        __syncthreads();
+
+        const float d_in = bf2f_u(row[D_OFF + h]) + bias_h;
+        const float decay_f = fm_expf(fmaxf(neg_exp_a * fm_softplus(d_in), decay_lower_bound));
+        s0.x *= decay_f; s0.y *= decay_f; s0.z *= decay_f; s0.w *= decay_f;
+        s1.x *= decay_f; s1.y *= decay_f; s1.z *= decay_f; s1.w *= decay_f;
+
+        #pragma unroll
+        for (int u = 0; u < 3; ++u) {
+            const float4 kv = ld_bf16x4(s_k + u * 128 + lane * 4);
+            const float kinv = fm_rsqrtf(wsum32(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w) + 1e-6f);
+            const float kx = kv.x * kinv, ky = kv.y * kinv, kz = kv.z * kinv, kw_ = kv.w * kinv;
+
+            const float kv0 = wsum32(s0.x * kx + s0.y * ky + s0.z * kz + s0.w * kw_);
+            const float kv1 = wsum32(s1.x * kx + s1.y * ky + s1.z * kz + s1.w * kw_);
+            const float beta_f = fm_sigmoid(bf2f_u(row[B_OFF + h * 3 + u]));
+            const float v0 = bf2f_u(s_v[u * 64 + dv0]);
+            const float v1 = bf2f_u(s_v[u * 64 + dv0 + 1]);
+            const float d0 = (v0 - kv0) * beta_f;
+            const float d1 = (v1 - kv1) * beta_f;
+
+            s0.x = fmaf(d0, kx, s0.x); s0.y = fmaf(d0, ky, s0.y); s0.z = fmaf(d0, kz, s0.z); s0.w = fmaf(d0, kw_, s0.w);
+            s1.x = fmaf(d1, kx, s1.x); s1.y = fmaf(d1, ky, s1.y); s1.z = fmaf(d1, kz, s1.z); s1.w = fmaf(d1, kw_, s1.w);
+        }
+
+        const float4 qv = ld_bf16x4(s_q + lane * 4);
+        const float qinv = fm_rsqrtf(wsum32(qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w) + 1e-6f) * q_scale;
+        const float qx_ = qv.x * qinv, qy_ = qv.y * qinv, qz_ = qv.z * qinv, qw_ = qv.w * qinv;
+        const float o0 = wsum32(s0.x * qx_ + s0.y * qy_ + s0.z * qz_ + s0.w * qw_);
+        const float o1 = wsum32(s1.x * qx_ + s1.y * qy_ + s1.z * qz_ + s1.w * qw_);
+        if (lane == 0) {
+            __nv_bfloat16* op = out + ((size_t)node * H + h) * 64 + dv0;
+            op[0] = f2bf_u(o0);
+            op[1] = f2bf_u(o1);
+        }
+
+        if (step.save_slot >= 0) {
+            float* dst = &s_ssm_stack[(int)step.save_slot][tid][0];
+            dst[0] = s0.x; dst[1] = s0.y; dst[2] = s0.z; dst[3] = s0.w;
+            dst[4] = s1.x; dst[5] = s1.y; dst[6] = s1.z; dst[7] = s1.w;
+        }
+        __syncthreads();
+    }
+}
+
+// Single-launch race-free multi-layer tree commit: replays ver_fused[path.idx[0..n_commit-1]] into live GDP state (STACK:0 LOCAL:0).
+__global__ void __launch_bounds__(256, 2) k_gdp_commit_tree(
+    const ncx::GdpCommitDesc* __restrict__ descs,
+    int n_commit, uint64_t idx_packed, int H, float decay_lower_bound) {
+    const int li = blockIdx.x / H;
+    const int h = blockIdx.x - li * H;
+    const ncx::GdpCommitDesc desc = descs[li];
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int dv0 = wid * 8;
+
+    __shared__ __align__(16) __nv_bfloat16 s_k[384];
+    __shared__ __align__(16) __nv_bfloat16 s_v[192];
+
+    __nv_bfloat16 qs0{}, qs1{}, qs2{};
+    float4 kw[3];
+    float ks0[3], ks1[3], ks2[3];
+    if (tid < 128) {
+        const int qc = h * 128 + tid;
+        const __nv_bfloat16* qst = desc.q_conv + (size_t)qc * 3;
+        qs0 = qst[0]; qs1 = qst[1]; qs2 = qst[2];
+        #pragma unroll
+        for (int u = 0; u < 3; ++u) {
+            const int kc = (h * 3 + u) * 128 + tid;
+            kw[u] = ld_bf16x4(desc.conv_w + (size_t)(K_OFF + kc) * 4);
+            const __nv_bfloat16* kst = desc.k_conv + (size_t)kc * 3;
+            ks0[u] = bf2f_u(kst[0]); ks1[u] = bf2f_u(kst[1]); ks2[u] = bf2f_u(kst[2]);
+        }
+    }
+
+    float4 vw[3];
+    float vs0[3], vs1[3], vs2[3];
+    if (tid < 64) {
+        #pragma unroll
+        for (int u = 0; u < 3; ++u) {
+            const int vc = (h * 3 + u) * 64 + tid;
+            vw[u] = ld_bf16x4(desc.conv_w + (size_t)(V_OFF + vc) * 4);
+            const __nv_bfloat16* vst = desc.v_conv + (size_t)vc * 3;
+            vs0[u] = bf2f_u(vst[0]); vs1[u] = bf2f_u(vst[1]); vs2[u] = bf2f_u(vst[2]);
+        }
+    }
+
+    float4* head_state4 = reinterpret_cast<float4*>(desc.ssm + (size_t)h * 64 * 128);
+    float4 s[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) s[r] = head_state4[(size_t)(dv0 + r) * 32 + lane];
+
+    const float neg_exp_a = -fm_expf(desc.A_log[h]);
+    const float bias_h = desc.dt_bias[h];
+
+    for (int step = 0; step < n_commit; ++step) {
+        const int row_idx = (int)((idx_packed >> (step << 3)) & 0xFFu);
+        const __nv_bfloat16* row = desc.ver_fused + (size_t)row_idx * FUSED_STRIDE;
+
+        if (tid < 128) {
+            const int qc = h * 128 + tid;
+            qs0 = qs1; qs1 = qs2; qs2 = row[Q_OFF + qc];
+            #pragma unroll
+            for (int u = 0; u < 3; ++u) {
+                const int kc = (h * 3 + u) * 128 + tid;
+                const float kx = bf2f_u(row[K_OFF + kc]);
+                const float ky = fmaf(ks0[u], kw[u].x, fmaf(ks1[u], kw[u].y, fmaf(ks2[u], kw[u].z, kx * kw[u].w)));
+                s_k[u * 128 + tid] = f2bf_u(fm_silu(ky));
+                ks0[u] = ks1[u]; ks1[u] = ks2[u]; ks2[u] = kx;
+            }
+        }
+        if (tid < 64) {
+            #pragma unroll
+            for (int u = 0; u < 3; ++u) {
+                const int vc = (h * 3 + u) * 64 + tid;
+                const float vx = bf2f_u(row[V_OFF + vc]);
+                const float vy = fmaf(vs0[u], vw[u].x, fmaf(vs1[u], vw[u].y, fmaf(vs2[u], vw[u].z, vx * vw[u].w)));
+                s_v[u * 64 + tid] = f2bf_u(fm_silu(vy));
+                vs0[u] = vs1[u]; vs1[u] = vs2[u]; vs2[u] = vx;
+            }
+        }
+        __syncthreads();
+
+        const float d_in = bf2f_u(row[D_OFF + h]) + bias_h;
+        const float decay_f = fm_expf(fmaxf(neg_exp_a * fm_softplus(d_in), decay_lower_bound));
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            s[r].x *= decay_f; s[r].y *= decay_f; s[r].z *= decay_f; s[r].w *= decay_f;
+        }
+
+        #pragma unroll
+        for (int u = 0; u < 3; ++u) {
+            const float4 kv = ld_bf16x4(s_k + u * 128 + lane * 4);
+            const float kinv = fm_rsqrtf(wsum32(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w) + 1e-6f);
+            const float kx = kv.x * kinv, ky = kv.y * kinv, kz = kv.z * kinv, kw_ = kv.w * kinv;
+            const float beta_f = fm_sigmoid(bf2f_u(row[B_OFF + h * 3 + u]));
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const float kv_r = wsum32(s[r].x * kx + s[r].y * ky + s[r].z * kz + s[r].w * kw_);
+                const float v_r = bf2f_u(s_v[u * 64 + dv0 + r]);
+                const float d_r = (v_r - kv_r) * beta_f;
+                s[r].x = fmaf(d_r, kx, s[r].x);
+                s[r].y = fmaf(d_r, ky, s[r].y);
+                s[r].z = fmaf(d_r, kz, s[r].z);
+                s[r].w = fmaf(d_r, kw_, s[r].w);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) head_state4[(size_t)(dv0 + r) * 32 + lane] = s[r];
+
+    if (tid < 128) {
+        const int qc = h * 128 + tid;
+        __nv_bfloat16* qst = desc.q_conv + (size_t)qc * 3;
+        qst[0] = qs0; qst[1] = qs1; qst[2] = qs2;
+        #pragma unroll
+        for (int u = 0; u < 3; ++u) {
+            const int kc = (h * 3 + u) * 128 + tid;
+            __nv_bfloat16* kst = desc.k_conv + (size_t)kc * 3;
+            kst[0] = f2bf_u(ks0[u]); kst[1] = f2bf_u(ks1[u]); kst[2] = f2bf_u(ks2[u]);
+        }
+    }
+    if (tid < 64) {
+        #pragma unroll
+        for (int u = 0; u < 3; ++u) {
+            const int vc = (h * 3 + u) * 64 + tid;
+            __nv_bfloat16* vst = desc.v_conv + (size_t)vc * 3;
+            vst[0] = f2bf_u(vs0[u]); vst[1] = f2bf_u(vs1[u]); vst[2] = f2bf_u(vs2[u]);
+        }
+    }
+}
+
+static void launch_gdp_verify_tree_ro_impl(const ncx::GdpCommitDesc& desc,
+                                           const ncx::spectree::GdpTreeSchedule* d_sched,
+                                           const __nv_bfloat16* o_norm_w, __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
+                                           int T, int H, float decay_lower_bound, float eps, cudaStream_t st) {
+    k_gdp_verify_tree_ro<<<dim3(H, 8), 128, 0, st>>>(desc, d_sched, d_o, H, decay_lower_bound);
+    k_gdp_onorm_gated_strided_exact<<<T * H, 64, 0, st>>>(d_o, desc.ver_fused, o_norm_w, d_onorm, H, eps);
+}
+
+static void launch_gdp_commit_tree_impl(const ncx::GdpCommitDesc* d_descs, int n_layers,
+                                        const ncx::spectree::GdpTreePath& path,
+                                        int H, float decay_lower_bound, cudaStream_t st) {
+    if (n_layers <= 0 || path.n_commit <= 0) return;
+    k_gdp_commit_tree<<<n_layers * H, 256, 0, st>>>(d_descs, path.n_commit, path.idx_packed, H, decay_lower_bound);
+}
+
 }  // namespace gdppp
 }  // namespace ncx

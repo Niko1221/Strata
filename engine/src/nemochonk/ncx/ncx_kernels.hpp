@@ -4,6 +4,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include "ncx_spec_tree.hpp"
 
 namespace ncx {
 
@@ -164,6 +165,24 @@ struct GdpCommitDesc {
 void launch_gdp_verify_ro(const GdpCommitDesc& desc, const __nv_bfloat16* o_norm_w, __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
                           int T, int H, float decay_lower_bound, float eps, cudaStream_t st);
 void launch_gdp_commit(const GdpCommitDesc* d_descs, int n_layers, int n_commit, int H, float decay_lower_bound, cudaStream_t st);
+// Hybrid tree speculative verify (0-ULP heavy-child-last 2-slot DFS, CUDA-Graph-compatible) + tree commit
+void launch_gdp_verify_tree_ro(const GdpCommitDesc& desc, const spectree::GdpTreeSchedule* d_sched,
+                               const __nv_bfloat16* o_norm_w, __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
+                               int T, int H, float decay_lower_bound, float eps, cudaStream_t st);
+void launch_gdp_commit_tree(const GdpCommitDesc* d_descs, int n_layers, const spectree::GdpTreePath& path,
+                            int H, float decay_lower_bound, cudaStream_t st);
+// DSA tree indexer masking + boundary short-topk fill + in-place non-linear branch KV compaction
+struct DsaCompactDesc {
+    void* kc;
+    void* vc;
+    __nv_bfloat16* ikc;
+};
+void launch_dsa_mask_tree_scores(float* scores, int score_stride, int pos_start,
+                                 const spectree::TreeAttnMeta& meta, cudaStream_t st);
+void launch_dsa_tree_fill_short_topk(int32_t* topk_out, int pos_start, int topk,
+                                     const spectree::TreeAttnMeta& meta, cudaStream_t st);
+void launch_dsa_kv_compact_tree(const DsaCompactDesc* d_descs, int n_layers, int pos_start,
+                                size_t kv_row_bytes, int idx_dim, const spectree::GdpTreePath& path, cudaStream_t st);
 // Fused wide-residual write + 0/1/2 wide-read+RMSNorm in one PDL-overlapped launch (R=3, H%4==0, bit-exact with nc_wide_write + nc_wide_read_rmsnorm)
 void launch_wide_step(float* streams,
                       const __nv_bfloat16* update, const __nv_bfloat16* extra_update,
@@ -188,10 +207,12 @@ struct MtpActBlk32 {
     float s;          // d * sum(q)
 };
 struct MtpProxyResult {
-    int32_t tok;      // exact argmax token id in [0..VOCAB-1]
-    float prob;       // calibrated top-1 softmax probability
-    float logit;      // exact logit of best token
-    int32_t row;      // proxy row index
+    int32_t tok;          // exact argmax token id in [0..VOCAB-1]
+    float prob;           // calibrated top-1 softmax probability
+    float logit;          // exact logit of best token
+    int32_t row;          // proxy row index
+    int32_t top_tok[4];   // exact top-4 rescored token IDs (-1 if unavailable)
+    float top_prob[4];    // calibrated softmax probabilities for top-4
 };
 struct MtpLmHeadView {
     int code = 0;                // C_S8_K, C_S4_K, C_S3_K, C_MXFP4, or 0 (BF16)
