@@ -345,13 +345,18 @@ def _recover_stale(name: str, *, wait: float) -> bool:
         if not _lock_file(descriptor, exclusive=True):
             raise ProfileError("this profile already has a live managed runtime", 6)
         marker = _child_marker(name, state["token"])
+        details = None
+        child = None
         try:
             details = marker.lstat()
             if not stat.S_ISREG(details.st_mode) or not _is_private(details, marker) or details.st_size > 4096:
                 raise ValueError("invalid owner marker")
             child = json.loads(marker.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            raise ProfileError("lost host has no valid child ownership record; inspect before recovery", 6) from None
+            child = None      # no valid ownership record: #4896 — the orphan path below proves the host is gone before anything moves
+        if child is None:
+            _quarantine_orphan(name, state, state_path, socket_path)
+            return True
         if not isinstance(child, dict) or child.get("host_token") != state["token"]:
             raise ProfileError("lost host child launch is unverified; inspect before recovery", 6)
         # #4250: the owner writes {"phase": "no_child"} before it publishes its state, and "launching" before it starts a server. A host
@@ -416,16 +421,105 @@ def _recover_stale(name: str, *, wait: float) -> bool:
             if not stat.S_ISREG(details.st_mode) or not _is_private(details, snapshot):
                 raise ProfileError("lost-host config snapshot is not private; inspect before recovery", 6)
             snapshot.unlink()
-        marker.unlink()
         if WINDOWS:                    # an open file cannot be deleted on Windows: release the lease first
             _unlock_file(descriptor)
             os.close(descriptor)
             descriptor = -1
+        # State first, marker second (#4896): an interruption between the two can now only leave an
+        # orphan marker, and recovery runs only when a state file exists — an orphan blocks nothing.
+        # The old order (marker first) could leave a state file without its marker: the pair that
+        # refuses the next start with exit 6. A failing state unlink keeps the marker, so the pair
+        # stays intact and the recovery can be retried.
         state_path.unlink()
+        marker.unlink(missing_ok=True)
         return True
     finally:
         if descriptor >= 0:
             os.close(descriptor)
+
+
+def _profile_proc_records(name: str) -> list[dict]:
+    """The launch records of this profile under procs/ — the same evidence ``end_leftovers`` works from.
+    A record that cannot be read claims nothing about a live process and is skipped, as everywhere else."""
+    try:
+        directory = procs.procs_dir(create=False)
+        if not directory.is_dir():
+            return []
+        found = []
+        for path in sorted(directory.glob("*.json")):
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(record, dict) and record.get("profile") == name:
+                found.append(record)
+        return found
+    except OSError:
+        return []
+
+
+def _quarantine_orphan(name: str, state: dict, state_path: Path, socket_path: Path) -> None:
+    """A valid state file whose ownership record is gone (#4896): prove the recorded runtime is really
+    orphaned, then quarantine the record instead of deleting it.
+
+    This never ignores a missing marker and never talks a live runtime out of its state: every proof
+    below must be a clean yes, and any proof that cannot be completed refuses with exit 6 and leaves
+    all files exactly where they are. The exclusive lease taken by the caller above is proof zero — a
+    live owner holds it for its whole lifetime and the kernel releases it even after SIGKILL, so a
+    free lease already says the recorded host is gone.
+
+    Quarantine = move into a timestamped private folder under runtime/quarantine/. Nothing is deleted,
+    the evidence stays readable, and the next start finds no state file and runs."""
+    token = state["token"]
+    host_pid = state.get("host_pid")
+    if type(host_pid) is not int or host_pid <= 0:            # proof 1: the recorded host process
+        raise ProfileError("lost host record names no usable host pid; inspect before recovery", 6)
+    if _pid_exists(host_pid):
+        command = procs.command_line(host_pid)
+        if command is None or any("strata" in part.lower() for part in command):
+            raise ProfileError("the recorded host process is still there; retry after it exits", 6)
+        # the number was reused by a process that is not Strata: the recorded host is gone, and the
+        # free lease above is the proof (a live host of this profile cannot exist without it)
+    for record in _profile_proc_records(name):                # proof 2: nothing this profile launched lives on
+        pid = record.get("pid")
+        if type(pid) is int and procs.is_same(pid, record.get("token"), record.get("cmd")):
+            raise ProfileError("a recorded server or engine of this profile is still running; end it first", 6)
+    if not owner_transport.WINDOWS:                           # proof 3: nothing listens on the control socket
+        try:
+            details = Path(socket_path).lstat()
+            if not stat.S_ISSOCK(details.st_mode) or details.st_uid != os.getuid():
+                raise ProfileError("lost host socket is invalid; inspect before recovery", 6)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                probe.settimeout(0.2)
+                try:
+                    probe.connect(str(socket_path))
+                except OSError as exc:
+                    if exc.errno not in (errno.ECONNREFUSED, errno.ENOENT):
+                        raise ProfileError("lost host socket cannot be verified; inspect before recovery", 6) from None
+                else:
+                    raise ProfileError("a control listener still owns this socket; inspect before recovery", 6)
+        except FileNotFoundError:
+            pass
+    # Every proof passed. The state file moves first: an interruption between the moves can only
+    # leave harmless orphans behind, never a state file that blocks the next start.
+    try:
+        quarantine = _private_mkdir(runtime_dir() / "quarantine", parents=True, exist_ok=True)
+        folder = _private_mkdir(quarantine / f"{name}-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-{uuid.uuid4().hex[:8]}",
+                                exist_ok=False)
+        pattern = re.compile(re.escape(name) + r"-(?:" + re.escape(token) + r"(?:\.child\.json|-[0-9a-f]{32}\.rollback\.json)|[0-9a-f]{32}\.ready\.json)$")
+        moves = [state_path]
+        moves += sorted(path for path in runtime_dir().iterdir()
+                        if pattern.fullmatch(path.name) and path.is_file() and not path.is_symlink())
+        for path in moves:
+            path.rename(folder / path.name)
+    except OSError as exc:
+        raise ProfileError(f"lost host record could not be quarantined; inspect before recovery ({exc})", 6) from exc
+    if not owner_transport.WINDOWS:
+        try:
+            Path(socket_path).unlink(missing_ok=True)         # proven dead above; a stale socket file is not evidence
+        except OSError:
+            pass
+    print(f"[strata runtime] quarantined the orphaned record of lost host {host_pid} in {folder}", file=sys.stderr)
 
 
 def _write_new(path: Path, data: bytes) -> int:
@@ -1589,17 +1683,26 @@ class Host:
             self.starting = False
             self.phase = None
 
-    def _remove_own_state(self) -> None:
-        """A reader may briefly hold the state file open after the Windows lease closes."""
+    def _remove_own_state(self) -> str:
+        """A reader may briefly hold the state file open after the Windows lease closes.
+
+        Returns what became of this host's state file: "removed" (it was ours and is gone), "absent"
+        (there was none), "foreign" (another host's state is in its place — this host's marker is an
+        orphan and may go) or "kept" (the state file could not be read or removed: it stays, and so
+        must this host's marker — see serve(); a state file without its marker refuses the next start
+        with exit 6, while an orphan marker blocks nothing)."""
         deadline = time.monotonic() + 1.0
         while True:
             try:
                 current = _read_state(self.name)
-                if current and current.get("token") == self.token:
-                    self.state_path.unlink(missing_ok=True)
-                return
+                if current is None:
+                    return "absent"
+                if current.get("token") != self.token:
+                    return "foreign"
+                self.state_path.unlink(missing_ok=True)
+                return "removed"
             except ProfileError:
-                return
+                return "kept"
             except PermissionError as error:
                 if not WINDOWS or not private_files.is_sharing_violation(error) or time.monotonic() >= deadline:
                     raise
@@ -1688,7 +1791,7 @@ class Host:
                 _unlock_file(self.state_fd)
                 os.close(self.state_fd)
                 self.state_fd = None
-            self._remove_own_state()
+            state_outcome = self._remove_own_state()
             if not owner_transport.WINDOWS:
                 # POSIX leaves a socket file behind; Windows leaves nothing (the listener's close
                 # releases the port). `Listener.close()` already unlinks the POSIX path, so this is
@@ -1696,7 +1799,14 @@ class Host:
                 Path(self.socket_path).unlink(missing_ok=True)
             if self.ready_path is not None:
                 self.ready_path.unlink(missing_ok=True)
-            _child_marker(self.name, self.token).unlink(missing_ok=True)
+            if state_outcome == "kept":
+                # This host's state file survived and could not be read (#4896): keep the ownership
+                # record as the evidence trail. Dropping it here would leave exactly the pair that
+                # refuses the next start with exit 6; an orphan marker never blocks anything.
+                print(f"[strata runtime] state file {self.state_path} is unreadable; keeping the child "
+                      f"ownership record — inspect before the next start", file=sys.stderr)
+            else:
+                _child_marker(self.name, self.token).unlink(missing_ok=True)
             for snapshot in tuple(self.rollback_snapshots):
                 self._retire_snapshot(snapshot)
             if self.state_fd is not None:

@@ -1241,7 +1241,10 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(marker.exists())
         self.assertTrue(runtime.start("local", wait=60, shutdown_timeout=2)["ok"])
 
-    def test_a_missing_or_foreign_marker_still_refuses_recovery(self):                           # #4250
+    def test_a_missing_marker_is_quarantined_once_the_host_is_proved_gone(self):                # #4250 + #4896
+        """#4896: a state file without its ownership record is not refused outright any more — it is
+        proved orphaned (host pid gone, lease free, nothing recorded still running, no listener) and
+        then quarantined. A marker that is present but foreign still refuses, and stays refused."""
         state_path, socket_path, _ = runtime._paths("local")
         token = "a" * 64
         state = {"schema_version": 1, "profile": "local", "socket": "tcp:127.0.0.1:50000" if WINDOWS else str(socket_path),
@@ -1249,8 +1252,19 @@ class RuntimeTests(unittest.TestCase):
         lease = runtime._write_new(state_path, (json.dumps(state) + "\n").encode())
         runtime._unlock_file(lease)
         os.close(lease)
-        with self.assertRaisesRegex(profiles.ProfileError, "no valid child ownership record"):
-            runtime._recover_stale("local", wait=0)
+        with mock.patch.object(runtime, "_pid_exists", return_value=False), \
+                mock.patch.object(runtime, "_profile_proc_records", return_value=[]):
+            self.assertTrue(runtime._recover_stale("local", wait=0),
+                            "the proved-orphaned record was not recovered")
+        self.assertFalse(state_path.exists(), "the state file must leave the runtime dir")
+        quarantine = runtime.runtime_dir() / "quarantine"
+        folders = sorted(p for p in quarantine.glob("local-*") if p.is_dir())
+        self.assertEqual(len(folders), 1)
+        self.assertTrue((folders[0] / state_path.name).is_file(), "the state file was not quarantined")
+        # a marker that is present but foreign still refuses — and nothing moves
+        lease = runtime._write_new(state_path, (json.dumps(state) + "\n").encode())
+        runtime._unlock_file(lease)
+        os.close(lease)
         marker = runtime._child_marker("local", token)
         marker.write_text(json.dumps({"host_token": token, "phase": "no_child", "pid": os.getpid()}), encoding="utf-8")   # more than the exact record
         marker.chmod(0o600)
