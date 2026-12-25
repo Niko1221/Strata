@@ -151,7 +151,7 @@ class KW2SwigluQ81;
 class KW2AttnGateQ81;
 
 // 1-pass ESIMD GRF128 RMSNorm (+ optional Q8_1 output): 1 WG per token, 1 thread per 256 elements (nb <= 64).
-// Gated on T >= 8 (DFlash verify & prefill) so T=1..4 stays on the low-latency SG32 path.
+// Target verification bypasses this reduction to match single-row decode.
 inline bool try_launch_rmsnorm_q8_1(sycl::queue& q, const float* x, const float* w,
                                     float* y, Q81BlockRaw* y_q8, int T, int n_embd, float eps) {
     if (!w2_norm_enabled() || T < 8 || n_embd <= 0 || (n_embd & 255) != 0) return false;
@@ -237,7 +237,7 @@ inline bool try_launch_residual_rmsnorm_q8_1(sycl::queue& q, float* res, const f
 
 // Fast 1-pass ESIMD GRF128 Q8_1 Quantizer (1 thread = 1 block of 32 floats, zero subgroup shuffles!)
 inline bool try_launch_quantize_q8_1(sycl::queue& q, const float* x, Q81BlockRaw* y, int n_total) {
-    if (!w2_norm_enabled() || !x || !y || n_total < 16384 || (n_total & 31) != 0) return false;
+    if (!w2_norm_enabled() || !x || !y || n_total < kW2QuantMinElements || (n_total & 31) != 0) return false;
     const size_t n_blks = static_cast<size_t>(n_total >> 5);
     constexpr size_t WG = 32;
     const size_t gs = ((n_blks + WG - 1u) / WG) * WG;
@@ -261,7 +261,7 @@ inline bool try_launch_quantize_q8_1(sycl::queue& q, const float* x, Q81BlockRaw
 // Fast 1-pass ESIMD GRF128 SwiGLU + Q8_1 Quantizer
 inline bool try_launch_swiglu_quant_q8_1(sycl::queue& q, float* gate_io, const float* up,
                                          Q81BlockRaw* y_q8, int n_total, bool write_f32) {
-    if (!w2_norm_enabled() || !gate_io || !up || !y_q8 || n_total < 16384 || (n_total & 31) != 0) return false;
+    if (!w2_norm_enabled() || !gate_io || !up || !y_q8 || n_total < kW2QuantMinElements || (n_total & 31) != 0) return false;
     const size_t n_blks = static_cast<size_t>(n_total >> 5);
     constexpr size_t WG = 32;
     const size_t gs = ((n_blks + WG - 1u) / WG) * WG;
@@ -288,7 +288,7 @@ inline bool try_launch_swiglu_quant_q8_1(sycl::queue& q, float* gate_io, const f
 // Fast 1-pass ESIMD GRF128 AttnGate + Q8_1 Quantizer
 inline bool try_launch_attn_gate_quant_q8_1(sycl::queue& q, const float* attn_out, const float* gate,
                                             Q81BlockRaw* y_q8, int n_total) {
-    if (!w2_norm_enabled() || !attn_out || !gate || !y_q8 || n_total < 16384 || (n_total & 31) != 0) return false;
+    if (!w2_norm_enabled() || !attn_out || !gate || !y_q8 || n_total < kW2QuantMinElements || (n_total & 31) != 0) return false;
     const size_t n_blks = static_cast<size_t>(n_total >> 5);
     constexpr size_t WG = 32;
     const size_t gs = ((n_blks + WG - 1u) / WG) * WG;

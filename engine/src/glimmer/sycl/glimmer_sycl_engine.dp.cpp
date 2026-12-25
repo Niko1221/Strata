@@ -48,6 +48,7 @@ using sycl_kernels::KvCacheFmt;
 using sycl_kernels::Q81BlockRaw;
 using sycl_kernels::Q81Tile16;
 using sycl_kernels::Q81Tile16Split;
+using sycl_kernels::VerifyWindow;
 
 inline double now_sec() {
     using clk = std::chrono::steady_clock;
@@ -1383,7 +1384,7 @@ struct GlimmerEngine::Impl {
 
     // ---- Universal Linear Projection Dispatcher ----
     void project(SyclDeviceWorkspace& w, const GpuMatrix& mat, const float* x_f32, float* y_f32,
-                 int T, bool reuse_act) {
+                 int T, bool reuse_act, VerifyWindow verify = {}) {
         const int K = mat.n_in;
         const int N = mat.n_out;
         if (T <= 0 || K <= 0 || N <= 0) return;
@@ -1417,7 +1418,7 @@ struct GlimmerEngine::Impl {
             }
         } else if (T <= 64 && (K & 31) == 0) {
             if (!reuse_act || !w.q8_1_valid) {
-                sycl_kernels::launch_quantize_q8_1(*w.q, x_f32, w.q8_1, T * K);
+                sycl_kernels::launch_quantize_q8_1(*w.q, x_f32, w.q8_1, T * K, verify);
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
@@ -1528,7 +1529,8 @@ struct GlimmerEngine::Impl {
     }
 
     // ---- FFN Execution (GPU-only + Hybrid CPU+GPU Split for 12 GB B580) ----
-    void run_gpu_ffn_slice(SyclDeviceWorkspace& w, const GlimmerLayerWeights& lw, int T, int ff_dim) {
+    void run_gpu_ffn_slice(SyclDeviceWorkspace& w, const GlimmerLayerWeights& lw, int T, int ff_dim,
+                           VerifyWindow verify) {
         const int H = model.cfg.n_embd;
         prof_op_cat = 3;
 
@@ -1566,12 +1568,12 @@ struct GlimmerEngine::Impl {
         }
 
         const bool reuse_ffn_q8 = w.q8_1_valid;
-        project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_q8);
-        project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true);
+        project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_q8, verify);
+        project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true, verify);
 
         const bool can_fuse_dn = ((ff_dim & 31) == 0) && will_use_q8_1_proj(lw.wffn_down, T);
         if (can_fuse_dn) {
-            sycl_kernels::launch_swiglu_quant_q8_1(*w.q, w.ffn_g, w.ffn_u, w.q8_1, T * ff_dim, false);
+            sycl_kernels::launch_swiglu_quant_q8_1(*w.q, w.ffn_g, w.ffn_u, w.q8_1, T * ff_dim, false, verify);
             w.q8_1_valid = true;
             w.x_f16_fmt = ActBufFormat::Invalid;
         } else {
@@ -1580,27 +1582,27 @@ struct GlimmerEngine::Impl {
             w.x_f16_fmt = ActBufFormat::Invalid;
         }
         prof_op_cat = 4;
-        project(w, lw.wffn_down, w.ffn_act, w.branch, T, can_fuse_dn);
+        project(w, lw.wffn_down, w.ffn_act, w.branch, T, can_fuse_dn, verify);
         prof_op_cat = -1;
     }
 
     void run_ffn_and_post_norm(SyclDeviceWorkspace& w, int l, const GlimmerLayerWeights& lw,
-                               int T, const float* next_w, bool emit_next_q8) {
+                               int T, const float* next_w, bool emit_next_q8, VerifyWindow verify = {}) {
         const auto& cfg = model.cfg;
         const int H = cfg.n_embd;
 
         if (!lw.host_ffn.active()) {
-            run_gpu_ffn_slice(w, lw, T, cfg.n_ff);
+            run_gpu_ffn_slice(w, lw, T, cfg.n_ff, verify);
             if (emit_next_q8) {
                 sycl_kernels::launch_residual_rmsnorm_q8_1(
                     *w.q, w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm, w.q8_1,
-                    T, H, cfg.post_norm_eps, cfg.rms_eps);
+                    T, H, cfg.post_norm_eps, cfg.rms_eps, verify);
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             } else {
                 sycl_kernels::launch_residual_rmsnorm(
                     *w.q, w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
-                    T, H, cfg.post_norm_eps, cfg.rms_eps);
+                    T, H, cfg.post_norm_eps, cfg.rms_eps, verify);
                 w.q8_1_valid = false;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
@@ -1615,7 +1617,7 @@ struct GlimmerEngine::Impl {
         w.q->wait();
         sycl::event ev_d2h = w.copy_q->memcpy(w.h_ffn_x[slot].get(), w.x_norm, x_bytes);
         if (hf.gpu_ff > 0) {
-            run_gpu_ffn_slice(w, lw, T, hf.gpu_ff);
+            run_gpu_ffn_slice(w, lw, T, hf.gpu_ff, verify);
         }
         ev_d2h.wait();
 
@@ -1657,13 +1659,13 @@ struct GlimmerEngine::Impl {
         if (emit_next_q8) {
             sycl_kernels::launch_residual_rmsnorm_q8_1(
                 *w.q, w.res, branch_ptr, lw.post_ffw_norm.d_ptr, next_w, w.x_norm, w.q8_1,
-                T, H, cfg.post_norm_eps, cfg.rms_eps);
+                T, H, cfg.post_norm_eps, cfg.rms_eps, verify);
             w.q8_1_valid = true;
             w.x_f16_fmt = ActBufFormat::Invalid;
         } else {
             sycl_kernels::launch_residual_rmsnorm(
                 *w.q, w.res, branch_ptr, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
-                T, H, cfg.post_norm_eps, cfg.rms_eps);
+                T, H, cfg.post_norm_eps, cfg.rms_eps, verify);
             w.q8_1_valid = false;
             w.x_f16_fmt = ActBufFormat::Invalid;
         }
@@ -1688,6 +1690,7 @@ struct GlimmerEngine::Impl {
         const int H = cfg.n_embd;
         const bool all_rows = (logit_mode == LogitMode::AllRaw || logit_mode == LogitMode::AllGreedyArgmax);
         const int logit_rows = all_rows ? T : 1;
+        const VerifyWindow verify{all_rows && !is_batched_decode ? T : 0};
         const float* logit_x = w.x_norm + (all_rows ? 0 : static_cast<size_t>(T - 1) * static_cast<size_t>(H));
 
         if (use_bitplane_head && cfg.logit_scale > 0.0f &&
@@ -1695,7 +1698,7 @@ struct GlimmerEngine::Impl {
             int32_t* out_ids = is_batched_decode ? w.d_batch_argmax : w.argmax_ids;
             const bool have_q8 = (all_rows || T == 1) && w.q8_1_valid;
             if (!have_q8) {
-                sycl_kernels::launch_quantize_q8_1(*w.q, logit_x, w.q8_1, logit_rows * H);
+                sycl_kernels::launch_quantize_q8_1(*w.q, logit_x, w.q8_1, logit_rows * H, verify);
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
@@ -1721,7 +1724,7 @@ struct GlimmerEngine::Impl {
             repacked_ptrs_.count(model.output_weight_draft.d_ptr) > 0;
         const GpuMatrix& lm_mat = use_soa_draft_lm ? model.output_weight_draft : model.output_weight;
         prof_op_cat = 5;
-        project(w, lm_mat, logit_x, w.logits, logit_rows, reuse_lm_q8);
+        project(w, lm_mat, logit_x, w.logits, logit_rows, reuse_lm_q8, verify);
         prof_op_cat = -1;
 
         if (logit_mode == LogitMode::LastGreedyArgmax || logit_mode == LogitMode::AllGreedyArgmax) {
@@ -1744,18 +1747,21 @@ struct GlimmerEngine::Impl {
         const int kv_dim = cfg.n_kv * cfg.head_dim;
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
         const bool compute_logits = (logit_mode != LogitMode::None);
+        // Both DFlash and suffix verification request logits for every row.
+        const bool all_rows = logit_mode == LogitMode::AllRaw || logit_mode == LogitMode::AllGreedyArgmax;
+        const VerifyWindow verify{all_rows ? T : 0};
 
         sycl_rt::set_current_device(0);
         if (will_use_q8_1_proj(model.layers[0].wq, T)) {
             sycl_kernels::launch_rmsnorm_q8_1(
                 *ws[0].q, ws[0].res, model.layers[0].attn_norm.d_ptr, ws[0].x_norm, ws[0].q8_1,
-                T, H, cfg.rms_eps);
+                T, H, cfg.rms_eps, verify);
             ws[0].q8_1_valid = true;
             ws[0].x_f16_fmt = ActBufFormat::Invalid;
         } else {
             sycl_kernels::launch_rmsnorm(
                 *ws[0].q, ws[0].res, model.layers[0].attn_norm.d_ptr, ws[0].x_norm,
-                T, H, cfg.rms_eps);
+                T, H, cfg.rms_eps, verify);
             ws[0].q8_1_valid = false;
             ws[0].x_f16_fmt = ActBufFormat::Invalid;
         }
@@ -1773,12 +1779,12 @@ struct GlimmerEngine::Impl {
                 ws[1].q->memcpy(ws[1].res, h_stage_res.data(), bytes);
                 if (will_use_q8_1_proj(lw.wq, T)) {
                     sycl_kernels::launch_rmsnorm_q8_1(
-                        *ws[1].q, ws[1].res, lw.attn_norm.d_ptr, ws[1].x_norm, ws[1].q8_1, T, H, cfg.rms_eps);
+                        *ws[1].q, ws[1].res, lw.attn_norm.d_ptr, ws[1].x_norm, ws[1].q8_1, T, H, cfg.rms_eps, verify);
                     ws[1].q8_1_valid = true;
                     ws[1].x_f16_fmt = ActBufFormat::Invalid;
                 } else {
                     sycl_kernels::launch_rmsnorm(
-                        *ws[1].q, ws[1].res, lw.attn_norm.d_ptr, ws[1].x_norm, T, H, cfg.rms_eps);
+                        *ws[1].q, ws[1].res, lw.attn_norm.d_ptr, ws[1].x_norm, T, H, cfg.rms_eps, verify);
                     ws[1].q8_1_valid = false;
                     ws[1].x_f16_fmt = ActBufFormat::Invalid;
                 }
@@ -1800,10 +1806,10 @@ struct GlimmerEngine::Impl {
             if (last_layer && !compute_logits && !is_tap_layer) {
                 const bool reuse_q8 = w.q8_1_valid;
                 if (kv_stacked) {
-                    project(w, lw.wkv, w.x_norm, w.k_buf, T, reuse_q8);
+                    project(w, lw.wkv, w.x_norm, w.k_buf, T, reuse_q8, verify);
                 } else {
-                    project(w, lw.wk, w.x_norm, w.k_buf, T, reuse_q8);
-                    project(w, lw.wv, w.x_norm, w.v_buf, T, true);
+                    project(w, lw.wk, w.x_norm, w.k_buf, T, reuse_q8, verify);
+                    project(w, lw.wv, w.x_norm, w.v_buf, T, true, verify);
                 }
                 if (!use_rope && use_w2_kv5_global) {
                     sycl_kernels::launch_qk_norm_rope_only(
@@ -1827,14 +1833,14 @@ struct GlimmerEngine::Impl {
             prof_op_cat = 0;
             const bool reuse_q8 = w.q8_1_valid;
             if (kv_stacked) {
-                project(w, lw.wq, w.x_norm, w.q_buf, T, reuse_q8);
-                project(w, lw.wkv, w.x_norm, w.k_buf, T, true);
-                project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
+                project(w, lw.wq, w.x_norm, w.q_buf, T, reuse_q8, verify);
+                project(w, lw.wkv, w.x_norm, w.k_buf, T, true, verify);
+                project(w, lw.wgate, w.x_norm, w.attn_gate, T, true, verify);
             } else {
-                project(w, lw.wq, w.x_norm, w.q_buf, T, reuse_q8);
-                project(w, lw.wk, w.x_norm, w.k_buf, T, true);
-                project(w, lw.wv, w.x_norm, w.v_buf, T, true);
-                project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
+                project(w, lw.wq, w.x_norm, w.q_buf, T, reuse_q8, verify);
+                project(w, lw.wk, w.x_norm, w.k_buf, T, true, verify);
+                project(w, lw.wv, w.x_norm, w.v_buf, T, true, verify);
+                project(w, lw.wgate, w.x_norm, w.attn_gate, T, true, verify);
             }
 
             const bool time_attn = prof_ops_active && w.dev == 0 && T == prof_op_t_filter;
@@ -1878,7 +1884,7 @@ struct GlimmerEngine::Impl {
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             } else if (can_fuse_wo) {
-                sycl_kernels::launch_attn_gate_quant_q8_1(*w.q, w.attn_out, w.attn_gate, w.q8_1, T * q_dim);
+                sycl_kernels::launch_attn_gate_quant_q8_1(*w.q, w.attn_out, w.attn_gate, w.q8_1, T * q_dim, verify);
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             } else {
@@ -1893,19 +1899,19 @@ struct GlimmerEngine::Impl {
             }
 
             prof_op_cat = 2;
-            project(w, lw.wo, w.attn_out, w.branch, T, can_fuse_wo);
+            project(w, lw.wo, w.attn_out, w.branch, T, can_fuse_wo, verify);
 
             const bool ffn_in_q8 = !lw.host_ffn.active() && will_use_q8_1_proj(lw.wffn_gate, T);
             if (ffn_in_q8) {
                 sycl_kernels::launch_residual_rmsnorm_q8_1(
                     *w.q, w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm, w.q8_1,
-                    T, H, cfg.post_norm_eps, cfg.rms_eps);
+                    T, H, cfg.post_norm_eps, cfg.rms_eps, verify);
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             } else {
                 sycl_kernels::launch_residual_rmsnorm(
                     *w.q, w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm,
-                    T, H, cfg.post_norm_eps, cfg.rms_eps);
+                    T, H, cfg.post_norm_eps, cfg.rms_eps, verify);
                 w.q8_1_valid = false;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
@@ -1915,7 +1921,7 @@ struct GlimmerEngine::Impl {
                                              : (cross ? lw.post_ffw_norm.d_ptr : model.layers[l + 1].attn_norm.d_ptr);
             const bool emit_next_q8 = last_layer ? next_lm_wants_q8_1(T, logit_mode)
                                                  : (!cross && will_use_q8_1_proj(model.layers[l + 1].wq, T));
-            run_ffn_and_post_norm(w, l, lw, T, next_w, emit_next_q8);
+            run_ffn_and_post_norm(w, l, lw, T, next_w, emit_next_q8, verify);
 
             if (is_tap_layer) {
                 auto& tw = ws[model.draft_device];

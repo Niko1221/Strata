@@ -585,9 +585,11 @@ void launch_copy_tap_2d(sycl::queue& q, float* taps_dst, int tap_idx, const floa
 // RMSNorm, Residual+RMSNorm, Q8_1 Quantize, AttnGate, SwiGLU
 // ============================================================================
 
-void launch_rmsnorm(sycl::queue& q, const float* x, const float* w, float* y, int T, int n_embd, float eps) {
+void launch_rmsnorm(sycl::queue& q, const float* x, const float* w, float* y, int T, int n_embd, float eps,
+                    VerifyWindow verify) {
     if (T <= 0 || n_embd <= 0) return;
-    if (launch_w2_rmsnorm_q8_1(q, x, w, y, nullptr, T, n_embd, eps)) return;
+    if (verify.rows == 0 &&
+        launch_w2_rmsnorm_q8_1(q, x, w, y, nullptr, T, n_embd, eps)) return;
     constexpr int kWg = 256;
     constexpr int kWarps = kWg / 32;
     q.submit([&](sycl::handler& h) {
@@ -625,11 +627,12 @@ void launch_rmsnorm(sycl::queue& q, const float* x, const float* w, float* y, in
 }
 
 void launch_rmsnorm_q8_1(sycl::queue& q, const float* x, const float* w, float* y,
-                         Q81BlockRaw* y_q8, int T, int n_embd, float eps) {
+                         Q81BlockRaw* y_q8, int T, int n_embd, float eps, VerifyWindow verify) {
     if (T <= 0 || n_embd <= 0) return;
-    if (launch_w2_rmsnorm_q8_1(q, x, w, y, y_q8, T, n_embd, eps)) return;
+    if (verify.rows == 0 &&
+        launch_w2_rmsnorm_q8_1(q, x, w, y, y_q8, T, n_embd, eps)) return;
     if ((n_embd & 31) != 0) {
-        launch_rmsnorm(q, x, w, y, T, n_embd, eps);
+        launch_rmsnorm(q, x, w, y, T, n_embd, eps, verify);
         return;
     }
     constexpr int kWg = 256;
@@ -675,9 +678,11 @@ void launch_rmsnorm_q8_1(sycl::queue& q, const float* x, const float* w, float* 
 
 void launch_residual_rmsnorm(sycl::queue& q, float* res, const float* branch,
                              const float* post_w, const float* next_w, float* out_norm,
-                             int T, int n_embd, float post_eps, float pre_eps) {
+                             int T, int n_embd, float post_eps, float pre_eps,
+                             VerifyWindow verify) {
     if (T <= 0 || n_embd <= 0) return;
-    if (launch_w2_residual_rmsnorm_q8_1(q, res, branch, post_w, next_w, out_norm, nullptr, T, n_embd, post_eps, pre_eps)) return;
+    if (verify.rows == 0 &&
+        launch_w2_residual_rmsnorm_q8_1(q, res, branch, post_w, next_w, out_norm, nullptr, T, n_embd, post_eps, pre_eps)) return;
     constexpr int kWg = 256;
     constexpr int kWarps = kWg / 32;
     q.submit([&](sycl::handler& h) {
@@ -735,11 +740,13 @@ void launch_residual_rmsnorm(sycl::queue& q, float* res, const float* branch,
 
 void launch_residual_rmsnorm_q8_1(sycl::queue& q, float* res, const float* branch,
                                   const float* post_w, const float* next_w, float* out_norm,
-                                  Q81BlockRaw* out_q8, int T, int n_embd, float post_eps, float pre_eps) {
+                                  Q81BlockRaw* out_q8, int T, int n_embd, float post_eps, float pre_eps,
+                                  VerifyWindow verify) {
     if (T <= 0 || n_embd <= 0) return;
-    if (launch_w2_residual_rmsnorm_q8_1(q, res, branch, post_w, next_w, out_norm, out_q8, T, n_embd, post_eps, pre_eps)) return;
+    if (verify.rows == 0 &&
+        launch_w2_residual_rmsnorm_q8_1(q, res, branch, post_w, next_w, out_norm, out_q8, T, n_embd, post_eps, pre_eps)) return;
     if ((n_embd & 31) != 0) {
-        launch_residual_rmsnorm(q, res, branch, post_w, next_w, out_norm, T, n_embd, post_eps, pre_eps);
+        launch_residual_rmsnorm(q, res, branch, post_w, next_w, out_norm, T, n_embd, post_eps, pre_eps, verify);
         return;
     }
     constexpr int kWg = 256;
@@ -801,9 +808,10 @@ void launch_residual_rmsnorm_q8_1(sycl::queue& q, float* res, const float* branc
     });
 }
 
-void launch_quantize_q8_1(sycl::queue& q, const float* x, Q81BlockRaw* y, int n_total) {
+void launch_quantize_q8_1(sycl::queue& q, const float* x, Q81BlockRaw* y, int n_total, VerifyWindow verify) {
     if (n_total <= 0) return;
-    if (launch_w2_quantize_q8_1(q, x, y, n_total)) return;
+    if (verify.allow_w2_quant(n_total) &&
+        launch_w2_quantize_q8_1(q, x, y, n_total)) return;
     constexpr int kWg = 256;
     const size_t n_wgs = (static_cast<size_t>(n_total) + kWg - 1) / kWg;
     q.parallel_for<KQuantizeQ81>(sycl::nd_range<1>(n_wgs * kWg, kWg),
@@ -829,9 +837,10 @@ void launch_attn_gate(sycl::queue& q, float* attn_out, const float* gate, int n_
 }
 
 void launch_attn_gate_quant_q8_1(sycl::queue& q, const float* attn_out, const float* gate,
-                                 Q81BlockRaw* y_q8, int n_total) {
+                                 Q81BlockRaw* y_q8, int n_total, VerifyWindow verify) {
     if (n_total <= 0) return;
-    if (launch_w2_attn_gate_quant_q8_1(q, attn_out, gate, y_q8, n_total)) return;
+    if (verify.allow_w2_quant(n_total) &&
+        launch_w2_attn_gate_quant_q8_1(q, attn_out, gate, y_q8, n_total)) return;
     constexpr int kWg = 256;
     const size_t n_wgs = (static_cast<size_t>(n_total) + kWg - 1) / kWg;
     q.parallel_for<KAttnGateQuantQ81>(sycl::nd_range<1>(n_wgs * kWg, kWg),
@@ -861,9 +870,10 @@ void launch_swiglu_inplace(sycl::queue& q, float* gate_io, const float* up, int 
 }
 
 void launch_swiglu_quant_q8_1(sycl::queue& q, float* gate_io, const float* up,
-                              Q81BlockRaw* y_q8, int n_total, bool write_f32) {
+                              Q81BlockRaw* y_q8, int n_total, bool write_f32, VerifyWindow verify) {
     if (n_total <= 0) return;
-    if (launch_w2_swiglu_quant_q8_1(q, gate_io, up, y_q8, n_total, write_f32)) return;
+    if (verify.allow_w2_quant(n_total) &&
+        launch_w2_swiglu_quant_q8_1(q, gate_io, up, y_q8, n_total, write_f32)) return;
     constexpr int kWg = 256;
     const size_t n_wgs = (static_cast<size_t>(n_total) + kWg - 1) / kWg;
     q.parallel_for<KSwigluQuantQ81>(sycl::nd_range<1>(n_wgs * kWg, kWg),
