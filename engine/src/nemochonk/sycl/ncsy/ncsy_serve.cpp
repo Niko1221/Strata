@@ -11,6 +11,10 @@
 #include <memory>
 #include <random>
 
+// ncx_vision_img.cpp (linked via ncsy_vision_cpu): image file -> normalised [3,H,W] float for the Pixtral encoder.
+bool ncx_load_image_rgb(const std::string& path, int target_h, int target_w, std::vector<float>& chw,
+                        int* out_h = nullptr, int* out_w = nullptr, int max_side = 1540);
+
 namespace ncsy {
 
 namespace {
@@ -47,6 +51,18 @@ struct Ckpt {
 };
 
 constexpr size_t kSsm = 24 * 64 * 128, kPrev = 3 * 16896;
+
+// Image files arrive as percent-encoded paths (image=<path> in the GEN line); the wrapper writes uploads to files.
+static std::string pct_decode(const std::string& s) {
+    std::string o;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == (char)37 && i + 2 < s.size() && std::isxdigit((unsigned char)s[i + 1]) && std::isxdigit((unsigned char)s[i + 2])) {
+            o.push_back((char)std::strtol(s.substr(i + 1, 2).c_str(), nullptr, 16));
+            i += 2;
+        } else o.push_back(s[i]);
+    }
+    return o;
+}
 
 void ckpt_save(Engine& e, Ckpt& c, bool save_mtp) {
     const size_t n = e.gdp_S.size();
@@ -163,8 +179,8 @@ int run_serve(Engine& e, const ServeOpts& so) {
     const int V = e.V;
     const int tmax = e.CH;
     const bool serve_mtp = e.mtp.loaded && e.o.spec;
-    std::printf("INFO engine=ncsy-serve-0 arch=nemochonk backend=sycl gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=0 prefix_cache=%d\n",
-                V, tmax, e.n_resident, static_cast<int>(e.ents.size()), e.n_resident, static_cast<int>(e.ents.size()), static_cast<int>((e.ram_bytes + e.page_bytes) >> 20), serve_mtp ? 1 : 0, so.prefix_cache ? 1 : 0);
+    std::printf("INFO engine=ncsy-serve-0 arch=nemochonk backend=sycl gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d\n",
+                V, tmax, e.n_resident, static_cast<int>(e.ents.size()), e.n_resident, static_cast<int>(e.ents.size()), static_cast<int>((e.ram_bytes + e.page_bytes) >> 20), serve_mtp ? 1 : 0, e.has_vision() ? 1 : 0, so.prefix_cache ? 1 : 0);
     std::printf("READY %d stop\n", e.o.max_ctx);
     std::fflush(stdout);
 
@@ -173,13 +189,14 @@ int run_serve(Engine& e, const ServeOpts& so) {
     uint64_t clock = 0;
     e.reset();
     std::vector<float> row(static_cast<size_t>(V));
+    bool no_ckpt = false;  // per-request: image requests neither reuse nor save checkpoints (v1)
     auto prune = [&]() {
         for (size_t i = 0; i < cks.size();) {
             if (lcp(cks[i].toks, live, cks[i].toks.size()) < cks[i].toks.size()) cks.erase(cks.begin() + static_cast<long>(i)); else ++i;
         }
     };
     auto add_ckpt = [&](bool save_mtp) {
-        if (!so.prefix_cache || e.past < 16) return;
+        if (no_ckpt || !so.prefix_cache || e.past < 16) return;
         for (auto& c : cks) {
             if (c.toks.size() == static_cast<size_t>(e.past) && lcp(c.toks, live, c.toks.size()) == c.toks.size()) {
                 if (save_mtp && !c.has_mtp) ckpt_save(e, c, true);
@@ -223,6 +240,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
             uint64_t seed = 0;
             bool has_seed = false;
             bool prefill_only = false, has_img = false;
+            std::vector<std::string> image_paths;
             std::string tok, csv;
             while (iss >> tok) {
                 const size_t eq = tok.find('=');
@@ -238,7 +256,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
                     if (endp != v.c_str() && *endp == '\0') { seed = static_cast<uint64_t>(uv); has_seed = true; }
                 }
                 else if (k == "prefill") prefill_only = std::atoi(v.c_str()) != 0;
-                else if (k == "image") has_img = true;
+                else if (k == "image") { has_img = true; image_paths.push_back(pct_decode(v)); }
                 // predict= (a draft source of the verify loop in the CUDA engine) is ignored: this engine does not draft
             }
             if (prefill_only) max_new = 0;
@@ -260,7 +278,48 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 for (int t : ids) if (t < 0 || t >= V) { bad = true; break; }
                 if (bad) { std::printf("ERR bad_token\n"); std::fflush(stdout); continue; }
             }
-            if (has_img) { std::printf("ERR images_not_enabled\n"); std::fflush(stdout); continue; }
+            std::vector<uint16_t> img_emb_storage;
+            bool has_new_img = false;
+            no_ckpt = false;
+            e.img_rows = nullptr; e.img_total = 0; e.img_next = 0;
+            if (has_img) {
+                if (!e.vis) { std::printf("ERR images_not_enabled (start with --vision PACK)\n"); std::fflush(stdout); continue; }
+                size_t total_new = 0;
+                bool bad = false;
+                for (const std::string& path : image_paths) {
+                    std::vector<float> chw;
+                    int ih = 0, iw = 0;
+                    double vms[4];
+                    std::string verr;
+                    std::vector<uint16_t> emb;
+                    try {
+                        if (!ncx_load_image_rgb(path, 0, 0, chw, &ih, &iw) || !e.vis->encode(chw.data(), ih, iw, emb, vms, verr)) {
+                            std::printf("ERR image_failed %s\n", verr.c_str());
+                            bad = true;
+                            break;
+                        }
+                    } catch (const std::exception& ex) {
+                        std::printf("ERR image_failed %s\n", ex.what());
+                        bad = true;
+                        break;
+                    }
+                    total_new += emb.size() / static_cast<size_t>(e.D);
+                    img_emb_storage.insert(img_emb_storage.end(), emb.begin(), emb.end());
+                }
+                if (bad) { std::fflush(stdout); continue; }
+                size_t n_img_tok = 0;
+                for (int t : ids) if (t == 10) ++n_img_tok;  // [IMG] placeholders (image_token_id 10)
+                if (n_img_tok != total_new) {
+                    std::printf("ERR image_token_count %zu placeholders vs %zu image tokens\n", n_img_tok, total_new);
+                    std::fflush(stdout);
+                    continue;
+                }
+                e.img_rows = img_emb_storage.data();
+                e.img_total = total_new;
+                e.img_next = 0;
+                has_new_img = total_new > 0;
+                no_ckpt = has_new_img;  // v1: image requests neither reuse nor save checkpoints
+            }
             if (static_cast<int>(ids.size()) >= e.o.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
             std::mt19937_64 rng(has_seed ? seed : ncsy_random_seed());
             const long h0 = e.n_hit, m0 = e.n_miss;
@@ -268,7 +327,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
             // ---- choose the checkpoint to resume from ----
             int reused = 0;
             const Ckpt* best = nullptr;
-            if (so.prefix_cache) {
+            if (so.prefix_cache && !has_new_img) {
                 for (auto& c : cks) {
                     const size_t pc = c.toks.size();
                     if (pc >= ids.size()) continue;
@@ -293,7 +352,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
 
             // ---- prefill ----
             const int n = static_cast<int>(ids.size());
-            const bool use_spec_req = serve_mtp && (temp <= 0.f);
+            const bool use_spec_req = serve_mtp && (temp <= 0.f) && !has_new_img;
             bool mtp_have_prev = false;
             if (use_spec_req) {
                 e.mtp.reset_stats();

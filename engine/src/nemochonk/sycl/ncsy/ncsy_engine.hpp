@@ -10,6 +10,7 @@
 #include "ncsy_xmx_i8.hpp"
 #include "ncsy_cpu_moe.hpp"
 #include "ncsy_mtp.hpp"
+#include "../../ncx/ncx_vision_cpu.hpp"  // ncxv::CpuVision: CPU Pixtral encoder shared with ncx (host-only)
 
 #include <atomic>
 #include <chrono>
@@ -127,7 +128,8 @@ struct MappedFile {
 };
 
 struct Opts {
-    std::string pack, idx, dmtp5;
+    std::string pack, idx, dmtp5, vision;
+    bool vision_gpu = false;    // --vision-mode gpu requested (ncsy implements CPU vision only; falls back with a warning)
     int max_ctx = 32768;
     int chunk = 1024;
     double ram_gib = -1;          // pinned RAM tier for non-resident experts (-1: auto)
@@ -434,6 +436,16 @@ public:
     uint8_t* emb_raw_d = nullptr;
     uint8_t* emb_raw_h = nullptr;  // pinned [CH * emb_row_bytes]
     void gather_embed(const int32_t* ids, int n, float* dst_emb);
+
+    // CPU Pixtral vision (optional, --vision PACK): encoder + per-request embedding splice state.
+    // img_rows are consumed in order by gather_embed at [IMG] (token 10) positions of the prompt
+    // being forwarded; serve sets them per image request and disables prefix-cache reuse and
+    // speculative decode for such requests (v1 semantics, mirrors ncx).
+    std::unique_ptr<ncxv::CpuVision> vis;
+    const uint16_t* img_rows = nullptr;
+    size_t img_total = 0, img_next = 0;
+    std::vector<float> img_stage;  // persistent staging for the splice copies (async memcpy sources must outlive the queue work)
+    bool has_vision() const { return vis != nullptr; }
 
     // activation buffers
     int CH = 1024;

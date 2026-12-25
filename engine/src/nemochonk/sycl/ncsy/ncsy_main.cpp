@@ -711,11 +711,13 @@ static int strata_entry(int argc, char** argv) {
         else if (a == "--max-ckpts") so.max_ckpts = std::max(1, std::atoi(nx().c_str()));
         else if (a == "--dmtp5") { o.dmtp5 = nx(); o.spec = true; spec_set = true; }
         else if (a == "--spec") { o.spec = std::atoi(nx().c_str()) != 0; spec_set = true; }
+        else if (a == "--vision") o.vision = nx();
+        else if (a == "--vision-mode") o.vision_gpu = (nx() == "gpu");
         else if (a == "--mtp-depth") o.mtp_depth = std::atoi(nx().c_str());
         else if (a == "--dcut") o.dcut = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--prof") o.prof = true;
         else {
-            // flags of the CUDA engine that this one has no use for (vision, drafter, second card, CPU experts ...): accepted and ignored, said on stderr
+            // flags of the CUDA engine that this one has no use for (drafter flags beyond --dmtp5/--spec, second card, CPU experts ...): accepted and ignored, said on stderr
             std::string val;
             if (i + 1 < argc && std::string(argv[i + 1]).rfind("--", 0) != 0) val = argv[++i];
             std::fprintf(stderr, "[ncsy] ignoring %s %s (not used by the SYCL engine)\n", a.c_str(), val.c_str());
@@ -770,6 +772,8 @@ int main(int argc, char** argv) {
         else if (a == "--idx") o.idx = nx();
         else if (a == "--dmtp5") { o.dmtp5 = nx(); o.spec = true; spec_set = true; }
         else if (a == "--spec") { o.spec = std::atoi(nx().c_str()) != 0; spec_set = true; }
+        else if (a == "--vision") o.vision = nx();
+        else if (a == "--vision-mode") o.vision_gpu = (nx() == "gpu");
         else if (a == "--mtp-depth") o.mtp_depth = std::atoi(nx().c_str());
         else if (a == "--dcut") o.dcut = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--prompts") prompts = nx();
