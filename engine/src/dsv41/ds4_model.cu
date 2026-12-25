@@ -767,9 +767,10 @@ struct Dev {
     uint8_t* tail = nullptr;
     size_t tail_bytes = 0, tail_step = 0;
     int tail_k = 0;
-    // Host RAM backup of lent tail region so borrow_end() restores via fast PCIe DMA instead of slow disk reads
+    // Host RAM backup of lent tail region (1:1 offset mirror of d.tail) so borrow_end() and flow_push() use pinned DMA
     uint8_t* tail_bak = nullptr;
-    size_t tail_bak_cap = 0, tail_bak_b0 = 0, tail_bak_len = 0;
+    size_t tail_bak_cap = 0, tail_bak_b0 = 0, tail_bak_len = 0, tail_bak_valid_b0 = 0;
+    bool tail_bak_pinned = false;
     // (--parallel) a multi step's new compressed rows of each row's conversation gathered for the other groups' readers:
     // kWin ckv rows, then kWin index-key rows
     uint8_t* mstage = nullptr;
@@ -2152,9 +2153,14 @@ struct Model::Impl {
             }
         for (Dev& d : devs) {
             if (d.tail_bak != nullptr) {
+                if (d.tail_bak_pinned) {
+                    cudaSetDevice(d.id);
+                    (void) cudaHostUnregister(d.tail_bak);
+                    d.tail_bak_pinned = false;
+                }
                 os::anon_free(d.tail_bak, d.tail_bak_cap);
                 d.tail_bak = nullptr;
-                d.tail_bak_cap = d.tail_bak_b0 = d.tail_bak_len = 0;
+                d.tail_bak_cap = d.tail_bak_b0 = d.tail_bak_len = d.tail_bak_valid_b0 = 0;
             }
         }
         quit.store(true);
@@ -4975,7 +4981,8 @@ struct Model::Impl {
         it.e = e;
         it.v = v;
         bool in_ram = !l.ram.empty() && l.ram[(size_t) e] >= 0;
-        const uint8_t* store_blob = nullptr;   // (the RAM store or lent tail RAM backup holds it: copied into staging, zero disk read!)
+        const uint8_t* store_blob = nullptr;   // (the RAM store or lent tail RAM backup holds it: zero disk read!)
+        bool store_pinned = false;
         if (!in_ram && store && l.nm == 1) {
             const int ss = store->find(l.il, e);
             if (ss >= 0) {
@@ -4983,21 +4990,26 @@ struct Model::Impl {
                 in_ram = true;
             }
         }
-        if (!in_ram && l.nm == 1 && l.slot[(size_t) e] >= l.pv_n && l.dev >= 0 && l.dev < (int) devs.size()) {
+        if (!in_ram && l.nm == 1 && l.slot[(size_t) e] >= l.pv_n && l.slot[(size_t) e] >= l.n_main && l.dev >= 0 &&
+            l.dev < (int) devs.size()) {
             const Dev& dl = devs[(size_t) l.dev];
             if (dl.tail_bak != nullptr && dl.tail_bak_len > 0 && l.xbase != nullptr && dl.tail != nullptr) {
                 const size_t t_off = (size_t) (l.xbase - dl.tail) + (size_t) (l.slot[(size_t) e] - l.n_main) * dl.tail_step;
-                if (t_off >= dl.tail_bak_b0 && t_off + l.blob <= dl.tail_bak_b0 + dl.tail_bak_len) {
-                    store_blob = dl.tail_bak + (t_off - dl.tail_bak_b0);
+                if (dl.tail_bak_valid_b0 <= dl.tail_bak_b0 && t_off >= dl.tail_bak_valid_b0 &&
+                    t_off + l.blob <= dl.tail_bytes) {
+                    store_blob = dl.tail_bak + t_off;
+                    store_pinned = dl.tail_bak_pinned;
                     in_ram = true;
                 }
             }
         }
-        if (in_ram && ram_pinned && store_blob == nullptr) {   // (DMA'd from where it lies)
-            const uint8_t* p = copy_mode ? ram_part[(size_t) l.ram[(size_t) e]][0]
-                                         : ram_slots[(size_t) l.ram[(size_t) e]];
+        if (in_ram && ((ram_pinned && store_blob == nullptr) || store_pinned)) {   // (DMA'd from where it lies)
+            const uint8_t* p = store_pinned ? store_blob
+                             : copy_mode    ? ram_part[(size_t) l.ram[(size_t) e]][0]
+                                            : ram_slots[(size_t) l.ram[(size_t) e]];
             for (int r = 0; r < 3; ++r)
-                it.src[r] = p + (copy_mode ? cp_lay[(size_t) l.il][(size_t) r] : l.lay.trellis[r]) + mx_read_off(l, mi, r);
+                it.src[r] = p + (!store_pinned && copy_mode ? cp_lay[(size_t) l.il][(size_t) r] : l.lay.trellis[r]) +
+                            mx_read_off(l, mi, r);
             ++c.it_ram;
             return;
         }
@@ -6042,6 +6054,13 @@ struct Model::Impl {
                         for (auto& th : tf) th.join();
                         d.tail_bak = p;
                         d.tail_bak_cap = cap;
+                        d.tail_bak_valid_b0 = cap;
+                        cudaSetDevice(d.id);
+                        if (cudaHostRegister(p, cap, cudaHostRegisterPortable) == cudaSuccess) {
+                            d.tail_bak_pinned = true;
+                        } else {
+                            (void) cudaGetLastError();
+                        }
                     }
                 }
             }
@@ -9945,10 +9964,24 @@ struct Model::Impl {
                 }
                 l.rc_fill[(size_t) v] = e;
                 l.rc_gen[(size_t) v] = now;
+                tail_bak_invalidate_slot(l, l.rc_base + v);
                 jobs.push_back({l.il, v, e, now});
                 ++started;
                 ++rc_fills_started;
             }
+        }
+    }
+    // Shrink each device's valid tail_bak mirror suffix [tail_bak_valid_b0, tail_bytes) past any mutated tail slot.
+    void tail_bak_invalidate_slot(const Layer& l, int slot) {
+        if (slot < l.n_main) return;
+        for (int m = 0; m < l.nm; ++m) {
+            const Layer& x = member(l, m);
+            if (x.dev < 0 || x.dev >= (int) devs.size() || x.xbase == nullptr) continue;
+            Dev& d = devs[(size_t) x.dev];
+            if (d.tail == nullptr || d.tail_bak == nullptr) continue;
+            const size_t mut_end =
+                (size_t) (x.xbase - d.tail) + (size_t) (slot - l.n_main) * d.tail_step + align256(unit(x));
+            if (d.tail_bak_valid_b0 < mut_end) d.tail_bak_valid_b0 = std::min(d.tail_bytes, mut_end);
         }
     }
     // the swaps under way waited for and switched in: before a run of chunks lends the tail its slots (a swap's copy
@@ -10005,6 +10038,7 @@ struct Model::Impl {
                 ram_free.push_back(l.ram[(size_t) sw.in]);
                 l.ram[(size_t) sw.in] = -1;
             }
+            tail_bak_invalidate_slot(l, l.spare_vram);
             l.slot[(size_t) sw.in] = l.spare_vram;
             if (!l.zc.empty() && l.zc[(size_t) sw.in]) {   // (VRAM's now: not the store's to compute any more)
                 l.zc[(size_t) sw.in] = 0;
@@ -10803,6 +10837,7 @@ struct Model::Impl {
             if (v < 0 || l.rc_stamp[(size_t) i] < l.rc_stamp[(size_t) v]) v = i;
         }
         if (v < 0) return 0ull;
+        tail_bak_invalidate_slot(l, l.rc_base + v);
         l.rc_land[(size_t) v] = e;
         l.rc_lseq[(size_t) v] = seq;
         l.rc_lq[(size_t) v] = q;
@@ -13443,14 +13478,25 @@ struct Model::Impl {
             // Save the lent tail region into pre-faulted host RAM backup so borrow_end() restores via fast PCIe DMA
             // (~250-350 ms) instead of re-reading 1,400+ experts from disk (up to 5.0 s on 32K prefill!).
             d.tail_bak_len = 0;
-            if (d.tail_bak != nullptr && d.tail_bak_cap >= lend_len && lend_len > 0) {
-                if (cudaMemcpyAsync(d.tail_bak, d.tail + b0, lend_len, cudaMemcpyDeviceToHost, d.st) == cudaSuccess) {
-                    d.tail_bak_b0 = b0;
-                    d.tail_bak_len = lend_len;
+            size_t new_valid = d.tail_bak_valid_b0;
+            bool bak_ok = false;
+            if (d.tail_bak != nullptr && d.tail_bak_cap >= d.tail_bytes && lend_len > 0) {
+                const size_t valid = std::min(d.tail_bak_valid_b0, d.tail_bytes);
+                bak_ok = true;
+                if (b0 < valid) {
+                    bak_ok = cudaMemcpyAsync(d.tail_bak + b0, d.tail + b0, valid - b0, cudaMemcpyDeviceToHost, d.st) ==
+                             cudaSuccess;
+                    if (bak_ok) new_valid = b0;
+                    else (void) cudaGetLastError();
                 }
             }
             CK(cudaMemsetAsync(d.tail + b0, 0, lend_len, d.st));
             CK(cudaStreamSynchronize(d.st));
+            if (bak_ok) {
+                d.tail_bak_valid_b0 = new_valid;
+                d.tail_bak_b0 = b0;
+                d.tail_bak_len = lend_len;
+            }
             for (Layer& l : L) {
                 if (l.dev != (int) di || l.mtp || l.n_main >= l.n_slots) continue;
                 const size_t off = (size_t) (l.xbase - d.tail), u = align256(unit(l));
@@ -13488,6 +13534,8 @@ struct Model::Impl {
             while (l.n_main + keep < l.n_slots && off + (size_t) keep * d.tail_step + u <= b0) ++keep;
             l.pv_n = l.n_main + keep;
         }
+        d.tail_bak_len = 0;
+        d.tail_bak_valid_b0 = d.tail_bytes;
         lent = true;
         base = d.tail + b0;
         if (o.verbose) std::fprintf(stderr, "ds4: the picture tower takes %.0f MiB of device 0's expert slots for this picture turn\n", bytes / 1048576.0);
@@ -13510,15 +13558,21 @@ struct Model::Impl {
             if (d.tail_bak != nullptr && d.tail_bak_len > 0) {
                 const double tr = now_ms();
                 cudaSetDevice(d.id);
-                if (cudaMemcpyAsync(d.tail + d.tail_bak_b0, d.tail_bak, d.tail_bak_len, cudaMemcpyHostToDevice, d.st) == cudaSuccess &&
+                if (cudaMemcpyAsync(d.tail + d.tail_bak_b0, d.tail_bak + d.tail_bak_b0, d.tail_bak_len,
+                                    cudaMemcpyHostToDevice, d.st) == cudaSuccess &&
                     cudaStreamSynchronize(d.st) == cudaSuccess) {
                     restored_dev[di] = 1;
                     lent_ms += now_ms() - tr;
                     if (o.verbose)
                         std::fprintf(stderr, "ds4: the prompt path's room handed back from RAM backup: %.2f GB restored to CUDA%d in %.0f ms\n",
                                      d.tail_bak_len / 1e9, d.id, now_ms() - tr);
+                } else {
+                    (void) cudaGetLastError();
+                    d.tail_bak_valid_b0 = d.tail_bytes;
                 }
                 d.tail_bak_len = 0;
+            } else if (d.tail_bak != nullptr) {
+                d.tail_bak_valid_b0 = d.tail_bytes;
             }
         }
         struct Job {
