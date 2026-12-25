@@ -162,8 +162,8 @@ struct GdpCommitDesc {
     float* ssm;
 };
 void launch_gdp_verify_ro(const GdpCommitDesc& desc, const __nv_bfloat16* o_norm_w, __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
-                          int T, int H, float decay_lower_bound, float eps, cudaStream_t st);
-void launch_gdp_commit(const GdpCommitDesc* d_descs, int n_layers, int n_commit, int H, float decay_lower_bound, cudaStream_t st);
+                          int T, int H, float decay_lower_bound, float eps, cudaStream_t st, uint64_t tree_parent = 0);
+void launch_gdp_commit(const GdpCommitDesc* d_descs, int n_layers, int n_commit, int H, float decay_lower_bound, cudaStream_t st, uint64_t path_pack = 0);
 // Fused wide-residual write + 0/1/2 wide-read+RMSNorm in one PDL-overlapped launch (R=3, H%4==0, bit-exact with nc_wide_write + nc_wide_read_rmsnorm)
 void launch_wide_step(float* streams,
                       const __nv_bfloat16* update, const __nv_bfloat16* extra_update,
@@ -192,6 +192,8 @@ struct MtpProxyResult {
     float prob;       // calibrated top-1 softmax probability
     float logit;      // exact logit of best token
     int32_t row;      // proxy row index
+    int32_t top_tok[4];   // top-4 exact rescored token ids
+    float top_prob[4];    // calibrated softmax probabilities for top-4
 };
 struct MtpLmHeadView {
     int code = 0;                // C_S8_K, C_S4_K, C_S3_K, C_MXFP4, or 0 (BF16)

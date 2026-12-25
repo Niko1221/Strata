@@ -1149,9 +1149,10 @@ __device__ __forceinline__ float fm_softplus(float x) { return (x <= 20.0f) ? lo
 
 // ---- Milestone 4: Zero-history speculative verify (read-only) + single-launch multi-layer commit ----
 // Saves ~208 MiB VRAM by eliminating ssm_hist and q/k/v_hist snapshots; bit-identical to sequential T=1 decode.
+template <bool TREE>
 __global__ void __launch_bounds__(128, 4) k_gdp_verify_ro(
     ncx::GdpCommitDesc desc, __nv_bfloat16* __restrict__ out,
-    int T, int H, float decay_lower_bound) {
+    int T, int H, float decay_lower_bound, uint64_t tree_parent = 0) {
     const int h = blockIdx.x;
     const int by = blockIdx.y;
     const int tid = threadIdx.x;
@@ -1198,7 +1199,32 @@ __global__ void __launch_bounds__(128, 4) k_gdp_verify_ro(
     const float bias_h = desc.dt_bias[h];
     const float q_scale = fm_rsqrtf(128.0f);
 
+    float4 bs0{}, bs1{}, bs0_1{}, bs1_1{};
+    float bqs0 = 0.f, bqs1 = 0.f, bqs2 = 0.f, bqs0_1 = 0.f, bqs1_1 = 0.f, bqs2_1 = 0.f;
+    float bks0[3] = {}, bks1[3] = {}, bks2[3] = {}, bks0_1[3] = {}, bks1_1[3] = {}, bks2_1[3] = {};
+    float bvs0[3] = {}, bvs1[3] = {}, bvs2[3] = {}, bvs0_1[3] = {}, bvs1_1[3] = {}, bvs2_1[3] = {};
+
     for (int t = 0; t < T; ++t) {
+        if constexpr (TREE) {
+            const uint32_t par = (uint32_t)((tree_parent >> (8 * t)) & 0xFFu);
+            if (t > 1 && par == 0u) {
+                s0 = bs0; s1 = bs1;
+                qs0 = bqs0; qs1 = bqs1; qs2 = bqs2;
+                #pragma unroll
+                for (int u = 0; u < 3; ++u) {
+                    ks0[u] = bks0[u]; ks1[u] = bks1[u]; ks2[u] = bks2[u];
+                    vs0[u] = bvs0[u]; vs1[u] = bvs1[u]; vs2[u] = bvs2[u];
+                }
+            } else if (t > 2 && par == 1u) {
+                s0 = bs0_1; s1 = bs1_1;
+                qs0 = bqs0_1; qs1 = bqs1_1; qs2 = bqs2_1;
+                #pragma unroll
+                for (int u = 0; u < 3; ++u) {
+                    ks0[u] = bks0_1[u]; ks1[u] = bks1_1[u]; ks2[u] = bks2_1[u];
+                    vs0[u] = bvs0_1[u]; vs1[u] = bvs1_1[u]; vs2[u] = bvs2_1[u];
+                }
+            }
+        }
         const __nv_bfloat16* row = desc.ver_fused + (size_t)t * FUSED_STRIDE;
 
         const float qx = bf2f_u(row[Q_OFF + qc]);
@@ -1259,6 +1285,25 @@ __global__ void __launch_bounds__(128, 4) k_gdp_verify_ro(
             op[0] = f2bf_u(o0);
             op[1] = f2bf_u(o1);
         }
+        if constexpr (TREE) {
+            if (t == 0) {
+                bs0 = s0; bs1 = s1;
+                bqs0 = qs0; bqs1 = qs1; bqs2 = qs2;
+                #pragma unroll
+                for (int u = 0; u < 3; ++u) {
+                    bks0[u] = ks0[u]; bks1[u] = ks1[u]; bks2[u] = ks2[u];
+                    bvs0[u] = vs0[u]; bvs1[u] = vs1[u]; bvs2[u] = vs2[u];
+                }
+            } else if (t == 1) {
+                bs0_1 = s0; bs1_1 = s1;
+                bqs0_1 = qs0; bqs1_1 = qs1; bqs2_1 = qs2;
+                #pragma unroll
+                for (int u = 0; u < 3; ++u) {
+                    bks0_1[u] = ks0[u]; bks1_1[u] = ks1[u]; bks2_1[u] = ks2[u];
+                    bvs0_1[u] = vs0[u]; bvs1_1[u] = vs1[u]; bvs2_1[u] = vs2[u];
+                }
+            }
+        }
         __syncthreads();
     }
 }
@@ -1266,7 +1311,7 @@ __global__ void __launch_bounds__(128, 4) k_gdp_verify_ro(
 // Single-launch race-free multi-layer commit: 1 CTA (256 threads = 8 warps) owns 1 entire (layer, head).
 // Each warp owns 8 dv rows (64 rows total), and the same CTA updates q/k/v_conv in-place with zero cross-CTA races.
 __global__ void __launch_bounds__(256, 2) k_gdp_commit(
-    const ncx::GdpCommitDesc* __restrict__ descs, int n_commit, int H, float decay_lower_bound) {
+    const ncx::GdpCommitDesc* __restrict__ descs, int n_commit, int H, float decay_lower_bound, uint64_t path_pack = 0) {
     const int li = blockIdx.x / H;
     const int h = blockIdx.x - li * H;
     const ncx::GdpCommitDesc desc = descs[li];
@@ -1315,7 +1360,8 @@ __global__ void __launch_bounds__(256, 2) k_gdp_commit(
     const float bias_h = desc.dt_bias[h];
 
     for (int t = 0; t < n_commit; ++t) {
-        const __nv_bfloat16* row = desc.ver_fused + (size_t)t * FUSED_STRIDE;
+        const int ridx = path_pack ? (int)((path_pack >> (8 * t)) & 0xFFu) : t;
+        const __nv_bfloat16* row = desc.ver_fused + (size_t)ridx * FUSED_STRIDE;
 
         if (tid < 128) {
             const int qc = h * 128 + tid;
@@ -1418,15 +1464,17 @@ __global__ void __launch_bounds__(64, 8) k_gdp_onorm_gated_strided_exact(
 
 static void launch_gdp_verify_ro_impl(const ncx::GdpCommitDesc& desc, const __nv_bfloat16* o_norm_w,
                                       __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
-                                      int T, int H, float decay_lower_bound, float eps, cudaStream_t st) {
-    k_gdp_verify_ro<<<dim3(H, 8), 128, 0, st>>>(desc, d_o, T, H, decay_lower_bound);
+                                      int T, int H, float decay_lower_bound, float eps, cudaStream_t st,
+                                      uint64_t tree_parent = 0) {
+    if (tree_parent) k_gdp_verify_ro<true><<<dim3(H, 8), 128, 0, st>>>(desc, d_o, T, H, decay_lower_bound, tree_parent);
+    else k_gdp_verify_ro<false><<<dim3(H, 8), 128, 0, st>>>(desc, d_o, T, H, decay_lower_bound, 0);
     k_gdp_onorm_gated_strided_exact<<<T * H, 64, 0, st>>>(d_o, desc.ver_fused, o_norm_w, d_onorm, H, eps);
 }
 
 static void launch_gdp_commit_impl(const ncx::GdpCommitDesc* d_descs, int n_layers, int n_commit,
-                                   int H, float decay_lower_bound, cudaStream_t st) {
+                                   int H, float decay_lower_bound, cudaStream_t st, uint64_t path_pack = 0) {
     if (n_layers <= 0 || n_commit <= 0) return;
-    k_gdp_commit<<<n_layers * H, 256, 0, st>>>(d_descs, n_commit, H, decay_lower_bound);
+    k_gdp_commit<<<n_layers * H, 256, 0, st>>>(d_descs, n_commit, H, decay_lower_bound, path_pack);
 }
 
 }  // namespace gdppp
