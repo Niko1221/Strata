@@ -192,7 +192,7 @@ public:
     /// Row t of the last window (a batch window: each slot's own rows) held a non-finite logit.
     bool nonfinite_in(int t) const {
         if (next_ != nullptr && !last_stage()) return next_->nonfinite_in(t);
-        return t >= 0 && t < 32 && ((nf_mask_ >> t) & 1u) != 0;
+        return t >= 0 && t < strata::kernels::kVerifyMaxT && nf_rows_[t] != 0;
     }
     static bool nan_guard_on();
     /// The most tokens one window holds (`init`'s `max_t`; 0 before it).
@@ -1035,10 +1035,10 @@ private:
     std::vector<float> tap_split_host_;           ///< [max_t][all taps][n_embd]
     void tap_write(int T, const int32_t* tokens, int64_t pos0);
     uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyMaxT * kNonfiniteBlocks flags
-    int nf_row_ = -1;                     ///< nonfinite_row()
-    int64_t nf_pos_ = -1;                 ///< nonfinite_pos()
-    uint32_t nf_mask_ = 0;                ///< nonfinite_in(): bit t = row t
-    void note_nonfinite(int T, const int64_t* pos_b);   ///< the window's flags (+ STRATA_NAN_INJECT) -> nf_row_
+    int nf_row_ = -1;                                          ///< nonfinite_row()
+    int64_t nf_pos_ = -1;                                      ///< nonfinite_pos()
+    uint8_t nf_rows_[strata::kernels::kVerifyMaxT] = {};       ///< nonfinite_in(): 1 per row (A20, supports >32 rows)
+    void note_nonfinite(int T, const int64_t* pos_b);          ///< the window's flags (+ STRATA_NAN_INJECT) -> nf_row_
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k
     float* h_w_ = nullptr;       float* m_w_ = nullptr;         // T * k

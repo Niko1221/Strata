@@ -363,6 +363,7 @@ private:
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
     std::array<double, kBuckets> cok_{}, cbad_{};          // chained lookup drafts, the same (reached rounds only)
+    mutable std::array<int, kBuckets> declined_{};         // D3 (#8501): consecutive declined lookup offers per match bucket
     double rounds_ = 0;                                    // rounds observed so far
     bool robust_ = false;
     bool fixed_ = false;                                   // set_fixed_costs: no round time changes a cost

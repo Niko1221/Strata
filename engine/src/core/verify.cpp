@@ -6738,8 +6738,8 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
 // cannot carry the fact.  The rows stand in unified memory after the window (window_logits): read the same fact
 // from the host before the serve loop emits anything.  The test is the CUDA kernel's, bit for bit: a value whose
 // exponent is all ones (NaN, +inf, -inf) marks the row.
-static uint32_t metal_scan_rows(void* metal, int T, int64_t n_vocab) {
-    uint32_t mask = 0;
+static bool metal_scan_rows(void* metal, int T, int64_t n_vocab, uint8_t* rows_out) {
+    bool any = false;
     const int lim = T < (int) strata::kernels::kVerifyMaxT ? T : (int) strata::kernels::kVerifyMaxT;
     for (int t = 0; t < lim; ++t) {
         const float* row = strata::metal_engine::window_logits(metal, t);
@@ -6752,19 +6752,20 @@ static uint32_t metal_scan_rows(void* metal, int T, int64_t n_vocab) {
             const int64_t i1 = i0 + 4096 < n_vocab ? i0 + 4096 : n_vocab;
             uint32_t hit = 0;
             for (int64_t i = i0; i < i1; ++i) hit |= (uint32_t) ((u[i] & 0x7f800000u) == 0x7f800000u);
-            if (hit) { mask |= 1u << t; break; }
+            if (hit) { rows_out[t] = 1; any = true; break; }
         }
     }
-    return mask;
+    return any;
 }
 // fold a scan's rows into the note_nonfinite fact (the first flagged row wins, as the CUDA mask reads it)
-static inline void metal_fold_nf(uint32_t nf_mask, uint32_t scan, int T, const int64_t* pos_b, int64_t pos0,
-                                 uint32_t& mask_out, int& row_out, int64_t& pos_out) {
-    if (scan == 0) return;
-    mask_out |= scan;
+static inline void metal_fold_nf(const uint8_t* scan_rows, bool scan_any, int T, const int64_t* pos_b, int64_t pos0,
+                                 uint8_t* rows_out, int& row_out, int64_t& pos_out) {
+    if (!scan_any) return;
+    const int lim = T < (int) strata::kernels::kVerifyMaxT ? T : (int) strata::kernels::kVerifyMaxT;
+    for (int t = 0; t < lim; ++t) rows_out[t] |= scan_rows[t];
     row_out = -1;
-    for (int t = 0; t < T && row_out < 0; ++t)
-        if ((mask_out >> t) & 1u) row_out = t;
+    for (int t = 0; t < lim && row_out < 0; ++t)
+        if (rows_out[t]) row_out = t;
     if (row_out >= 0) pos_out = pos_b != nullptr ? pos_b[row_out] : pos0 + row_out;
 }
 #endif
@@ -6816,8 +6817,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // honours the guard switch; the fold adds the scan's rows after it.
     last_pos0_ = pos0;   // (before note_nonfinite: its position of a flagged row is last_pos0_ + row, as on CUDA)
     note_nonfinite(T, nullptr);
-    const uint32_t nf_scan = nan_guard_on() && last_stage() ? metal_scan_rows(metal_, T, n_vocab_) : 0u;
-    metal_fold_nf(nf_mask_, nf_scan, T, nullptr, pos0, nf_mask_, nf_row_, nf_pos_);
+    uint8_t nf_scan[strata::kernels::kVerifyMaxT] = {};
+    const bool nf_any = nan_guard_on() && last_stage() && metal_scan_rows(metal_, T, n_vocab_, nf_scan);
+    metal_fold_nf(nf_scan, nf_any, T, nullptr, pos0, nf_rows_, nf_row_, nf_pos_);
     progress_at("decode");   // (as the CUDA / HIP path's end of run(): a finished window is progress for the serve watchdog)
     progress_beat();
     return true;
@@ -10247,16 +10249,27 @@ bool Verifier::nan_guard_on() {
 }
 
 namespace {
-// STRATA_NAN_INJECT=<n>[,<n>...] (debug): the windows (counted from 1 over the process) the guard reports as non-finite
-const std::vector<long long>& nan_inject_list() {
-    static const std::vector<long long> list = [] {
-        std::vector<long long> v;
+// STRATA_NAN_INJECT=<n>[:<row>][,<n>[:<row>]...] (debug, A20): the windows (counted from 1 over the process)
+// the guard reports as non-finite, optionally naming the specific row (default row 0).
+struct NanInjectEntry {
+    long long window = 0;
+    int row = 0;
+};
+const std::vector<NanInjectEntry>& nan_inject_list() {
+    static const std::vector<NanInjectEntry> list = [] {
+        std::vector<NanInjectEntry> v;
         if (const char* e = std::getenv("STRATA_NAN_INJECT"))
             for (const char* q = e; *q != 0;) {
                 char* end = nullptr;
                 const long long n = std::strtoll(q, &end, 10);
                 if (end == q) break;
-                if (n > 0) v.push_back(n);
+                int row = 0;
+                if (*end == ':') {
+                    char* rend = nullptr;
+                    row = (int) std::strtol(end + 1, &rend, 10);
+                    if (rend != end + 1) end = rend;
+                }
+                if (n > 0) v.push_back(NanInjectEntry{n, row});
                 q = *end == ',' ? end + 1 : end;
             }
         return v;
@@ -10269,7 +10282,7 @@ std::atomic<long long> g_nf_windows{0};
 void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
     nf_row_ = -1;
     nf_pos_ = -1;
-    nf_mask_ = 0;
+    std::memset(nf_rows_, 0, sizeof(nf_rows_));
 #if defined(STRATA_GPU_METAL)
     // the Metal port has no device flags (h_nf_ stays null: its rows are scanned on the host after this, metal_scan_rows);
     // STRATA_NAN_INJECT below still applies, so the #879 path can be tested on a Mac (#3287)
@@ -10277,22 +10290,33 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
 #else
     if (!nan_guard_on() || h_nf_ == nullptr || !last_stage()) return;   // (a stage without the head checks nothing)
 #endif
+    const int lim = T < strata::kernels::kVerifyMaxT ? T : strata::kernels::kVerifyMaxT;
+    bool any_nf = false;
     if (h_nf_ != nullptr) {
         const volatile uint32_t* f = h_nf_;
-        for (int t = 0; t < T && t < strata::kernels::kVerifyMaxT; ++t)
+        for (int t = 0; t < lim; ++t)
             for (int b = 0; b < strata::kernels::kNonfiniteBlocks; ++b)
-                if (f[t * strata::kernels::kNonfiniteBlocks + b] != 0) { nf_mask_ |= 1u << t; break; }
+                if (f[t * strata::kernels::kNonfiniteBlocks + b] != 0) { nf_rows_[t] = 1; any_nf = true; break; }
     }
-    const std::vector<long long>& inject = nan_inject_list();
+    const std::vector<NanInjectEntry>& inject = nan_inject_list();
     if (!inject.empty()) {
         const long long k = g_nf_windows.fetch_add(1) + 1;
-        if (nf_mask_ == 0 && std::find(inject.begin(), inject.end(), k) != inject.end()) {
-            nf_mask_ = 1u;
-            std::fprintf(stderr, "strata verify: STRATA_NAN_INJECT: window %lld reported as non-finite\n", k);
+        if (!any_nf) {
+            for (const auto& entry : inject) {
+                if (entry.window == k) {
+                    const int r = entry.row >= 0 && entry.row < lim ? entry.row : 0;
+                    if (lim > 0) {
+                        nf_rows_[r] = 1;
+                        any_nf = true;
+                        std::fprintf(stderr, "strata verify: STRATA_NAN_INJECT: window %lld row %d reported as non-finite\n", k, r);
+                    }
+                    break;
+                }
+            }
         }
     }
-    for (int t = 0; t < T && nf_row_ < 0; ++t)
-        if ((nf_mask_ >> t) & 1u) nf_row_ = t;
+    for (int t = 0; t < lim && nf_row_ < 0; ++t)
+        if (nf_rows_[t]) nf_row_ = t;
     if (nf_row_ >= 0) nf_pos_ = pos_b != nullptr ? pos_b[nf_row_] : last_pos0_ + nf_row_;
 }
 

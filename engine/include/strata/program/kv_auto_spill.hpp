@@ -336,7 +336,10 @@ inline AutoKvSpillResult plan_auto_kv_spill(const AutoKvSpillInput& in,
         const int64_t min_slots = kve3_auto::estimate_expert_slots(min_avail, in.avg_expert_blob, in.total_experts);
         const bool rescues_oom = full_avail < 0 && min_avail > full_avail && min_slots > 0;
         const bool rescues_floor = full_oom_or_starved && min_slots > full_slots;
-        const bool big_gain = (min_slots - full_slots) >= in.min_partial_gain_slots;
+        // A7: below 64K solo context, automatic KV streaming costs more in prefill than the small slot gain pays;
+        // only activate below 64K when rescuing OOM or cache-floor starvation.
+        const bool big_gain = (in.max_context >= 65536 || in.batch >= 2) &&
+                              (min_slots - full_slots) >= in.min_partial_gain_slots;
         if (rescues_oom || rescues_floor || big_gain) {
             // For C1 (solo), prefer 16384 (<=12 GiB free) or 32768 (>12 GiB free) when it still stays
             // within 128 experts of max recovery and avoids OOM/starvation; for batch (>=2), pick the
