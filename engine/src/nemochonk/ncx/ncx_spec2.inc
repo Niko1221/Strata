@@ -102,7 +102,7 @@ struct SuffixDrafter {
     void note_committed(const std::vector<int>& h, int tok) {
         if (cur_pos >= 0 && cur_pos + 1 < (int)h.size() && h[(size_t)cur_pos] == tok) {
             ++cur_pos;
-            cur_len = std::min(64, cur_len + 1);
+            ++cur_len;
             return;
         }
         cur_pos = -1;
@@ -233,12 +233,16 @@ struct Spec2 {
     Bin pb[3], lb[4], mp[2][P_BINS];  // mp[0=depth0, 1=chained][prob_bin 0..7]: fine-grained confidence calibration
     int last_b[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     int last_mtp_len = 0;
+    std::vector<int> cw_draft;            // copy windows (ncx_copy_window.inc): the drafts of the next one,
+    double cw_toks = 200, cw_ends = 0.5;  // copied tokens and ends of copied passages in this answer, decayed
+    int cw_src = -1, cw_at = 0;           // the text that is being copied (0 = prediction, 1 = history) and its next token
+    int cw_run = 0;                       // tokens copied from it so far, see cw_follow
     double mtp_rate_ratio = 1.0;  // EMA of (MTP cycle tokens per ms) / (plain tokens per ms)
     int since_mtp = 0;
     struct Stats {
         uint64_t cycles = 0, emitted = 0;
         uint64_t used[3] = {0, 0, 0}, drafted[3] = {0, 0, 0}, accepted[3] = {0, 0, 0};
-        uint64_t plain = 0, look_try = 0, look_found = 0, look_minlen = 0, look_Lsum = 0;
+        uint64_t copy_windows = 0, plain = 0, look_try = 0, look_found = 0, look_minlen = 0, look_Lsum = 0;
         double t_draft = 0, t_verify = 0;
     } st;
 
@@ -273,6 +277,10 @@ struct Spec2 {
         prun = 0;
         if (pcur == 0) note_token(y0, true);
         st = Stats();
+        cw_toks = 200;
+        cw_ends = 0.5;
+        cw_src = -1;
+        cw_run = 0;
     }
     // the cursor follows the committed tokens; first==true is the request's first token
     void note_token(int t, bool first) {
@@ -532,6 +540,10 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
     }
 }
 
+#if !defined(STRATA_USE_HIP)
+#include "ncx_copy_window.inc"
+#endif
+
 // One cycle: y_cur (committed, not yet fed) -> emitted tokens (>= 1; the last one is the new y_cur). Returns false when nothing could be done.
 // `budget` = how many tokens may still be emitted. stop = an EOS was emitted.
 static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop, const std::function<int(int)>& sampler = nullptr) {
@@ -540,6 +552,13 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     const int EOS = 2;
     emitted.clear();
     stop = false;
+#if !defined(STRATA_USE_HIP)
+    if (g_copy_window > 0) {
+        const int cs = cw_pick(S, budget);
+        if (cs >= 0) return cw_cycle(S, y_cur, cs, emitted, stop, sampler);
+        if (S.cw_src >= 0 && S.cw_run < cw_start(S)) budget = std::min(budget, cw_start(S) - S.cw_run);  // a long window begins at the same token in every run
+    }
+#endif
     const bool have_mtp = m.loaded && S.cfg.use_mtp;
     const double c1 = S.cn[1] ? S.cw[1] : 7.5;
     const double plain_rate = 1.0 / c1;
@@ -727,7 +746,14 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         }
     }
     // the next position: history, cursors, SuffixDrafter + MTP dynamic context arena + catch-up
-    for (int t : emitted) { S.H.push_back(t); S.note_token(t, false); S.look.note_committed(S.H, t); }
+    for (int t : emitted) {
+        S.H.push_back(t);
+        S.note_token(t, false);
+        S.look.note_committed(S.H, t);
+#if !defined(STRATA_USE_HIP)
+        if (g_copy_window > 0) cw_follow(S);
+#endif
+    }
     if (have_mtp && !emitted.empty()) e.mtp_note_tokens(emitted.data(), (int)emitted.size());
     if (S.pcur < 0) S.realign();
     // feed back: the trunk consumed y_cur + n_acc drafts; the hidden of the last consumed row is the next h_prev.
