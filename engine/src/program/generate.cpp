@@ -18037,12 +18037,12 @@ int main(int argc, char** argv) {
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
             if (ver.peer_nvlink_active())
-                peer.bind_verifier_p2p_buffers(0, ver.m_seq(), ver.m_flag(), ver.m_x(), ver.m_ids(), ver.m_ymiss());
+                peer.bind_verifier_p2p_buffers(0, ver.p2p_seq(), ver.p2p_flag(), ver.p2p_x(), ver.p2p_ids(), ver.p2p_ymiss());
             else
                 peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
             if (pipe) {
                 if (ver_b.peer_nvlink_active())
-                    peer.bind_verifier_p2p_buffers(1, ver_b.m_seq(), ver_b.m_flag(), ver_b.m_x(), ver_b.m_ids(), ver_b.m_ymiss());
+                    peer.bind_verifier_p2p_buffers(1, ver_b.p2p_seq(), ver_b.p2p_flag(), ver_b.p2p_x(), ver_b.p2p_ids(), ver_b.p2p_ymiss());
                 else
                     peer.bind_verifier_buffers(1, ver_b.h_seq(), ver_b.h_flag(), ver_b.h_x(), ver_b.h_ids(), ver_b.h_ymiss());
             }
@@ -37152,7 +37152,7 @@ int main(int argc, char** argv) {
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
             if (ver.peer_nvlink_active())
-                peer.bind_verifier_p2p_buffers(0, ver.m_seq(), ver.m_flag(), ver.m_x(), ver.m_ids(), ver.m_ymiss());
+                peer.bind_verifier_p2p_buffers(0, ver.p2p_seq(), ver.p2p_flag(), ver.p2p_x(), ver.p2p_ids(), ver.p2p_ymiss());
             else
                 peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
         }

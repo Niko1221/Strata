@@ -569,6 +569,7 @@ bool PeerExperts::init_dense_tp(const WeightTable& wt, const ModelGeometry& g, s
 void PeerExperts::free_tp_resources() {
     if (device_ >= 0 && (tp_stream_ || tp_rel_peer_ || tp_arena_ || tp_xq_ || tp_xil_ || tp_seq_[0] || tp_seq_[1])) {
         On on1(device_);
+        if (tp_rel_peer_) cudaStreamSynchronize(tp_rel_peer_);
         if (tp_stream_) cudaStreamSynchronize(tp_stream_);
         clear_tp_graphs();
         if (tp_arena_) cudaFree(tp_arena_);
@@ -580,6 +581,7 @@ void PeerExperts::free_tp_resources() {
     }
     if (tp_y0_ || tp_y1_ || tp_flag_[0] || tp_flag_[1] || tp_rel_primary_) {
         On on0(primary_device());
+        if (tp_rel_primary_) cudaStreamSynchronize(tp_rel_primary_);
         if (tp_y0_) cudaFree(tp_y0_);
         if (tp_y1_) cudaFree(tp_y1_);
         for (int p = 0; p < 2; ++p) if (tp_flag_[p]) cudaFree(tp_flag_[p]);
@@ -707,6 +709,22 @@ void PeerExperts::release_tp_waits(int par) {
         cudaMemcpyAsync(tp_seq_[par], &kMaxSeq, sizeof(uint32_t), cudaMemcpyHostToDevice, tp_rel_peer_);
         (void) cudaStreamQuery(tp_rel_peer_);
     }
+}
+
+bool PeerExperts::wait_release_drained(int timeout_ms) {
+    if (device_ < 0) return true;
+    On on1(device_);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (cudaStream_t s : {stream_, tp_stream_}) {
+        if (s == nullptr) continue;
+        while (cudaStreamQuery(s) == cudaErrorNotReady) {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0).count();
+            if (ms > timeout_ms) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    return true;
 }
 
 bool PeerExperts::has_tp_graph(int par, int sel_long, int ar_off, int T) const {

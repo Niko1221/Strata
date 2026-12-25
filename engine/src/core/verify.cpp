@@ -918,6 +918,13 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
+    if (peer_nvlink_ && peer_ != nullptr && peer_->valid()) {
+        const int rem_ms = std::max(100, timeout_ms - (int) ms_since(t0));
+        if (!peer_->wait_release_drained(rem_ms)) {
+            trace_ev("RELEASE-NOT-DRAINED", -1, -1, (int64_t) ms_since(t0));
+            return false;
+        }
+    }
     trace_ev("RELEASE-DRAINED", -1, -1, (int64_t) ms_since(t0));   // aux: ms the GPU took to finish once released
     return true;
 }
@@ -1104,11 +1111,13 @@ Verifier::~Verifier() {
     if (df_fork_) cudaEventDestroy(df_fork_);
     for (cudaEvent_t e : df_join_)
         if (e) cudaEventDestroy(e);
+    if (p2p_rel_primary_) cudaStreamSynchronize(p2p_rel_primary_);
     if (p2p_ymiss_) cudaFree(p2p_ymiss_);
     if (p2p_flag_) cudaFree(p2p_flag_);
     if (p2p_rel_primary_) cudaStreamDestroy(p2p_rel_primary_);
     if (p2p_peer_dev_ >= 0 && (p2p_x_ || p2p_ids_ || p2p_seq_ || p2p_rel_peer_)) {
         const OnDevice on_p(p2p_peer_dev_);
+        if (p2p_rel_peer_) cudaStreamSynchronize(p2p_rel_peer_);
         if (p2p_x_) cudaFree(p2p_x_);
         if (p2p_ids_) cudaFree(p2p_ids_);
         if (p2p_seq_) cudaFree(p2p_seq_);
@@ -1562,7 +1571,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const char* e = std::getenv("STRATA_PEER_NVLINK");
         return e != nullptr && std::atoi(e) != 0;
     }();
-    if (peer_nvlink_env && peer_autonomous_ && peer_ != nullptr && peer_->valid() && peer_->p2p()) {
+    if (peer_nvlink_env && peer_autonomous_ && !all_resident_ && peer_ != nullptr && peer_->valid() && peer_->p2p()) {
         const int pdev = peer_->device();
         bool pok = true;
         {
@@ -1588,11 +1597,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (pok) {
             peer_nvlink_ = true;
             p2p_peer_dev_ = pdev;
-            m_x_ = p2p_x_;
-            m_ids_ = p2p_ids_;
-            m_seq_ = p2p_seq_;
-            m_ymiss_ = p2p_ymiss_;
-            m_flag_ = p2p_flag_;
             std::fprintf(stderr, "strata peer: STRATA_PEER_NVLINK=1: P2P VRAM doorbell/payload buffers active "
                                  "(primary GPU %d <-> peer GPU %d)\n", device_, pdev);
         } else {
@@ -5043,23 +5047,27 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                               plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
                               ring, cs, nullptr, peer_autonomous_);
+            const bool use_p2p_db = peer_nvlink_ && peer_autonomous_ && !batch_rec_ && !ar_on();
+            uint32_t* const r_seq = use_p2p_db ? p2p_seq_ : m_seq_;
+            float* const r_x = use_p2p_db ? p2p_x_ : m_x_;
+            int32_t* const r_ids = use_p2p_db ? p2p_ids_ : m_ids_;
 #if defined(STRATA_USE_HIP)
             if (g_doorbell_store && !dev_pcie)   // #649 A/B: the step's ring stored, not incremented over PCIe
-                doorbell_publish_value(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
-                                       m_ids_ + tb * K, m_w_ + tb * K, m_seq_, ring, cs);
+                doorbell_publish_value(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, r_x + tb * N,
+                                       r_ids + tb * K, m_w_ + tb * K, r_seq, ring, cs);
             else
 #endif
             // #578: the helper GPUs reduce with the routing weights - publish them; set_always_publish: the rows
             // whatever the device's residency table says (pipelined windows)
             if (dev_pcie) {
                 doorbell_publish_skip(xm, ids_ + tb * K, (int64_t) n * N, (int64_t) n * K,
-                                      m_x_ + tb * N, m_ids_ + tb * K, m_seq_, skip_ + grp, ring, cs);
+                                      r_x + tb * N, r_ids + tb * K, r_seq, skip_ + grp, ring, cs);
             } else if (remote_opt_ || always_publish_)
-                doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
-                                 m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
+                doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, r_x + tb * N,
+                                 r_ids + tb * K, m_w_ + tb * K, r_seq, cs);
             else {
                 doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
-                                     m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
+                                     r_x + tb * N, r_ids + tb * K, r_seq, cs);
             }
             if (sh_fork_late) {
                 note_prio_fork(cs);
@@ -5372,29 +5380,32 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 note_prio_tail(sh_cs_, -1);
                 cudaEventRecord(ev_join_, sh_cs_);
             }
+            const bool use_p2p_db = peer_nvlink_ && peer_autonomous_ && !batch_rec_ && !ar_on();
+            uint32_t* const r_flag = use_p2p_db ? p2p_flag_ : m_flag_;
+            float* const r_ymiss = use_p2p_db ? p2p_ymiss_ : m_ymiss_;
             const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
             const bool combine_hits_ok = !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
                                          native_moe_combine_enabled() && (((uintptr_t) hit_out) & 15u) == 0;
-            const bool zc_here = zero_copy_combine_on() && combine_hits_ok && m_ymiss_ != nullptr && !fuse_rows &&
-                                 native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
+            const bool zc_here = zero_copy_combine_on() && combine_hits_ok && r_ymiss != nullptr && !fuse_rows &&
+                                 native_moe_combine_hits_supported(r_ymiss + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             hits_in_combine = zc_here ||
                               (fuse_hits_on() && combine_hits_ok && n <= lfuse_max_n &&
                                native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n));
-            if (!fuse_rows) wait_flag_ge(m_flag_, ring, cs);
+            if (!fuse_rows) wait_flag_ge(r_flag, ring, cs);
             stamp(l, 23, grp);
             if (zc_here) {
-                // zero-copy combine: combine_k10_vec4_hits reads CPU misses directly from m_ymiss_ and GPU hits from hit_out
+                // zero-copy combine: combine_k10_vec4_hits reads CPU misses directly from r_ymiss and GPU hits from hit_out
             } else if (fuse_rows)
-                copy_rows_from_mapped_after(m_flag_, ring, parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
+                copy_rows_from_mapped_after(r_flag, ring, parts_out, r_ymiss + (size_t) tb * K * N, (int64_t) n * K, N,
                                             p_dst, p_counts + 1, cs);
             else if (dec_batch)
-                copy_rows_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
+                copy_rows_from_mapped(parts_out, r_ymiss + (size_t) tb * K * N, (int64_t) n * K, N,
                                       p_dst, p_counts + 1, cs);
             else
-                copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
+                copy_from_mapped(parts_out, r_ymiss + (size_t) tb * K * N, (int64_t) n * K * N, cs);
             strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld, zero copy=%ld", (long) fuse_rows, (long) hits_in_combine, (long) zc_here);
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
-            if (zc_here) parts_out = m_ymiss_ + (size_t) tb * K * N;
+            if (zc_here) parts_out = r_ymiss + (size_t) tb * K * N;
         } else {
             const bool use_skip = device_plan_ || dev_pcie;
             if (dev_pcie)
@@ -5503,49 +5514,52 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 note_prio_tail(sh_cs_, -1);
                 cudaEventRecord(ev_join_, sh_cs_);
             }
+            const bool use_p2p_db = peer_nvlink_ && peer_autonomous_ && !batch_rec_ && !ar_on();
+            uint32_t* const r_flag = use_p2p_db ? p2p_flag_ : m_flag_;
+            float* const r_ymiss = use_p2p_db ? p2p_ymiss_ : m_ymiss_;
             // 143-amdk: the add of the GPU's hit rows is done by the combine that follows (one launch fewer)
             const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;   // 143-amdk
             const bool combine_hits_ok = !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
                                          native_moe_combine_enabled() && (((uintptr_t) hit_out) & 15u) == 0;
-            const bool zc_here = zero_copy_combine_on() && combine_hits_ok && m_ymiss_ != nullptr &&
+            const bool zc_here = zero_copy_combine_on() && combine_hits_ok && r_ymiss != nullptr &&
                                  !(use_skip && !peer_autonomous_) && !fuse_rows &&
-                                 native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
+                                 native_moe_combine_hits_supported(r_ymiss + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             hits_in_combine = zc_here ||
                               (fuse_hits_on() && combine_hits_ok && n <= lfuse_max_n &&
                                native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n));
             if (use_skip && !peer_autonomous_) {   // no CPU share when the device planned the group: its rows are zeros
-                wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
-                copy_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
+                wait_flag_ge_or(r_flag, ring, skip_ + grp, cs);
+                copy_or_zero_from_mapped(parts_out, r_ymiss + (size_t) tb * K * N, (long long) n * K * N,
                                          skip_ + grp, ring, cs);
             } else {
                 if (!fuse_rows) {
                     if (m_bal_ != nullptr)   // set_pcie_balance: ... and ends as it waits for the CPU's rows
 #ifdef STRATA_WITH_LOOP
-                        wait_flag_ge_stamped(m_flag_, ring, m_bal_ + ((int64_t) sidx * 2 + grp) * 4 + 2, nullptr, cs);
+                        wait_flag_ge_stamped(r_flag, ring, m_bal_ + ((int64_t) sidx * 2 + grp) * 4 + 2, nullptr, cs);
 #else
-                        wait_flag_ge_stamped(m_flag_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 2, nullptr, cs);
+                        wait_flag_ge_stamped(r_flag, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 2, nullptr, cs);
 #endif
                     else
-                        wait_flag_ge(m_flag_, ring, cs);           // the CPU's share is in the mapped rows
+                        wait_flag_ge(r_flag, ring, cs);           // the CPU's share is in the mapped rows
                 }
                 stamp(l, 23, grp);
                 if (zc_here) {
-                    // zero-copy combine: combine_k10_vec4_hits reads CPU misses directly from m_ymiss_ and GPU hits from hit_out
+                    // zero-copy combine: combine_k10_vec4_hits reads CPU misses directly from r_ymiss and GPU hits from hit_out
                 } else if (remote_opt_)   // #578: the helper's rows come back reduced; skip them as well
-                    remote_opt_->copy_rows(parts_out, m_ymiss_ + (size_t) tb * K * N, tb, n, p_dst, p_counts + 1, cs);
+                    remote_opt_->copy_rows(parts_out, r_ymiss + (size_t) tb * K * N, tb, n, p_dst, p_counts + 1, cs);
                 else if (fuse_rows)   // the wait folded into the copy's blocks
-                    copy_rows_from_mapped_after(m_flag_, ring, parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
+                    copy_rows_from_mapped_after(r_flag, ring, parts_out, r_ymiss + (size_t) tb * K * N, (int64_t) n * K, N,
                                                 p_dst, p_counts + 1, cs);
                 else if (dec_batch)   // only the CPU rows cross PCIe (p_dst[0, counts[1]) = the GPU's own rows)
-                    copy_rows_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
+                    copy_rows_from_mapped(parts_out, r_ymiss + (size_t) tb * K * N, (int64_t) n * K, N,
                                           p_dst, p_counts + 1, cs);
                 else
-                    copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
+                    copy_from_mapped(parts_out, r_ymiss + (size_t) tb * K * N, (int64_t) n * K * N, cs);
             }
             if (pc_side) cudaStreamWaitEvent(cs, ev_pc_join_, 0);
             strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld, zero copy=%ld", (long) fuse_rows, (long) hits_in_combine, (long) zc_here);
             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
-            if (zc_here) parts_out = m_ymiss_ + (size_t) tb * K * N;
+            if (zc_here) parts_out = r_ymiss + (size_t) tb * K * N;
         }
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
         // actually ran (a wait on an event never recorded is a no-op, but saying it outright reads better).
@@ -7023,7 +7037,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             });
         }
         const int G_launch = has_active_tree() ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
-        if (peer_ != nullptr && peer_->valid() && peer_autonomous_) {
+        if (!ar_on() && peer_ != nullptr && peer_->valid() && peer_autonomous_) {
             if (peer_nvlink_ && !reset_p2p_doorbells(err)) return false;
             if (!peer_->launch_window(parity_, lb_, le_, T, (int) ss_->k, 1, G_launch)) {
                 err = "verify: peer autonomous window launch failed";
@@ -7054,7 +7068,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #else
         strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
         const int G_launch = has_active_tree() ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
-        if (peer_ != nullptr && peer_->valid() && peer_autonomous_) {
+        if (!ar_on() && peer_ != nullptr && peer_->valid() && peer_autonomous_) {
             if (peer_nvlink_ && !reset_p2p_doorbells(err)) return false;
             if (!peer_->launch_window(parity_, lb_, le_, T, (int) ss_->k, 1, G_launch)) {
                 err = "verify: peer autonomous window launch failed";
@@ -10532,7 +10546,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
         strata_store_fence();
         fl_ple_ = false;
     }
-    if (peer_ != nullptr && peer_->valid() && peer_autonomous_) {
+    if (!ar && peer_ != nullptr && peer_->valid() && peer_autonomous_) {
         if (peer_nvlink_ && !reset_p2p_doorbells(err)) return false;
         if (!peer_->launch_window(parity_, lb_, le_, T, (int) ss.k, 1, G)) {
             err = "verify: peer autonomous window launch failed";
@@ -10610,7 +10624,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
                 (void) cudaStreamQuery(cs_);
             }
             if (now - fl_since_ms_ > 20000.0) {
-                err = "verify: autonomous window timed out";
+                err = "verify: autonomous window timed out" + released_note(release_gpu_waits(5000));
                 return -1;
             }
             return 0;

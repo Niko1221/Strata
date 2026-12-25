@@ -125,6 +125,7 @@ public:
     void clear_tp_graphs();
     bool reset_tp_doorbells(int par);
     void release_tp_waits(int par);
+    bool wait_release_drained(int timeout_ms);
     bool launch_tp_window(int par, int sel_long, int ar_off, int T);
     bool can_tp_gdn_qkvz(int64_t layer) const;
     bool can_tp_qsa_q(int64_t layer) const;

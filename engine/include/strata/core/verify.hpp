@@ -131,6 +131,11 @@ public:
     float* m_x() const { return m_x_; }
     int32_t* m_ids() const { return m_ids_; }
     float* m_ymiss() const { return m_ymiss_; }
+    uint32_t* p2p_seq() const { return p2p_seq_; }
+    uint32_t* p2p_flag() const { return p2p_flag_; }
+    float* p2p_x() const { return p2p_x_; }
+    int32_t* p2p_ids() const { return p2p_ids_; }
+    float* p2p_ymiss() const { return p2p_ymiss_; }
     bool peer_nvlink_active() const { return peer_nvlink_; }
     void set_peer(PeerExperts* peer, int parity = 0);
     bool peer_autonomous() const { return peer_autonomous_; }
