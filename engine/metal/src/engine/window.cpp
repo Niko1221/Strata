@@ -1297,8 +1297,8 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     {
         using namespace strata_metal;
         auto cc = [&](const MslLib& L) { return cx_->compile(L.files, L.prelude); };
-        const bool m1 = cx_->has_family_apple(7) && !cx_->has_family_apple(8);
-        lib_ = cc(lib_core(metal_f16(), kq_down_prelude(f_), kqp_metal_on_, m1));
+        const bool decode_once = cx_->has_family_apple(7) && !cx_->has_family_apple(9);   // M1 (Apple7) and M2 (Apple8): avoid *_add weight re-decode
+        lib_ = cc(lib_core(metal_f16(), kq_down_prelude(f_), kqp_metal_on_, decode_once));
         lgdn_ = cc(lib_gdn());
         lqsa_ = cc(lib_qsa());
         lsmp_ = cc(lib_sample());
