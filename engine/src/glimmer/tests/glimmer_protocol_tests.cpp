@@ -186,6 +186,24 @@ void test_dflash_rollback_and_swa_ring_policy() {
     run_turn(5000, 8800, 8, kPrefix); // ends at 23,008 -> target_swa_oldest=16,864 > earliest_target(18,000)=15,953
     run_turn(200,  8900, 8, 0);       // target SWA truly evicted -> safe miss 0
 
+    // #11615 3-task A -> B -> C rollback with 4096 SWA ring and 2-slot host-RAM SWA checkpoint:
+    {
+        constexpr int kRing4k = 4096;
+        SwaCheckpointRange ckpt0{18500, 18500 - (kTargetSw + 1024)}; // [15428..18500)
+        const int64_t ring_oldest = 24300 - kRing4k;
+        auto pA = make_prompt(6300, 1000);
+        auto pB = make_prompt(500, 2000);
+        auto pC = make_prompt(500, 3000);
+        CHECK(match_target_prefix_ids(pA, pB, true, nullptr, kTargetSw, kRing4k, ring_oldest) == 0,
+              "live 4K ring alone must reject 6300-token rollback");
+        const int rawB = match_target_prefix_raw(pA, pB, true, nullptr);
+        CHECK(rawB == kPrefix && ckpt0.covers(rawB, kTargetSw),
+              "Task B must hit 18,000 via host SWA checkpoint");
+        const int rawC = match_target_prefix_raw(pA, pC, true, nullptr);
+        CHECK(rawC == kPrefix && ckpt0.covers(rawC, kTargetSw),
+              "Task C must still hit 18,000 via retained base SWA checkpoint");
+    }
+
     // Continuation validation checks
     CHECK(validate_explicit_continuation(100, 120, 1000, true, 100, 2048, 4096, 0) != nullptr,
           "corrupted KV must reject pos0 > 0");

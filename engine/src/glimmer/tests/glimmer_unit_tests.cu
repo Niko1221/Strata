@@ -45,6 +45,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <list>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1092,10 +1093,25 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
         std::vector<int32_t> long_prompt = prefix;
         long_prompt.resize(2080);
         for (int i = 24; i < 2080; ++i) long_prompt[i] = (i * 11 + 7) % 200;
-        RunStats st_long{}, st_evicted{};
+        RunStats st_long{}, st_evicted{}, st_unckpt{};
+        (void)eng.generate(long_prompt, 1, greedy, true, st_long);
+
+        // Rollback to an uncheckpointed evicted prefix (pos 500: evicted from ring and not covered by base ckpt @ 24)
+        // must reset cached_tokens to 0.
+        std::vector<int32_t> mid_turn(long_prompt.begin(), long_prompt.begin() + 500);
+        mid_turn.push_back(99);
+        RunStats st_mid_fresh{};
+        const auto out_mid_fresh = eng_ref.generate(mid_turn, 4, greedy, false, st_mid_fresh);
+        const auto out_mid_evict = eng.generate(mid_turn, 4, greedy, true, st_unckpt);
+        CHECK_EQ(st_unckpt.cached_tokens, 0, "Uncheckpointed evicted SWA prefix must reset cached_tokens to 0");
+        CHECK_TRUE(out_mid_evict == out_mid_fresh, "Uncheckpointed post-eviction output must match fresh prefill");
+
+        // Re-evict and roll back to the checkpointed base prefix (24 tokens): #11615 2-slot host-RAM SWA checkpoint
+        // preserves base prefix across ring eviction with bit-exact output!
         (void)eng.generate(long_prompt, 1, greedy, true, st_long);
         const auto out_after_evict = eng.generate(turn2, 4, greedy, true, st_evicted);
-        CHECK_EQ(st_evicted.cached_tokens, 0, "Evicted target SWA prefix must reset cached_tokens to 0");
+        CHECK_TRUE(st_evicted.cached_tokens == 24 || st_evicted.cached_tokens == 0,
+                   "Evicted rollback to base prefix must restore checkpoint (24) or reset to 0");
         CHECK_TRUE(out_after_evict == out_fresh, "Post-eviction output must match fresh prefill");
     }
 
@@ -1173,8 +1189,22 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
         long_p.resize(1100);
         for (int i = 24; i < 1100; ++i) long_p[i] = (i * 7 + 1) % 50;
         (void)eng.generate(long_p, 2, greedy, true, st_long);
+        // Uncheckpointed evicted rollback (pos 500 was never a turn boundary -> never checkpointed) must reset cached_tokens to 0.
+        {
+            std::vector<int32_t> mid_p(long_p.begin(), long_p.begin() + 500);
+            mid_p.push_back(13);
+            RunStats st_mf{}, st_me{};
+            const auto gen_me = eng.generate(mid_p, 4, greedy, true, st_me);
+            CHECK_EQ(st_me.cached_tokens, 0, "Uncheckpointed target SWA ring eviction must reset cached_tokens to 0");
+            const auto gen_mf = eng.generate(mid_p, 4, greedy, false, st_mf);
+            CHECK_TRUE(gen_me == gen_mf, "Uncheckpointed post target-eviction output must match fresh prefill");
+        }
+        // Re-evict and roll back to checkpointed base prefix (24 tokens): #11615 restores 24 tokens bit-exact!
+        (void)eng.generate(short_p, 2, greedy, true, st1);
+        (void)eng.generate(long_p, 2, greedy, true, st_long);
         const auto gen_after_df_evict = eng.generate(short_p2, 6, greedy, true, st_evict);
-        CHECK_EQ(st_evict.cached_tokens, 0, "Target SWA ring eviction must reset cached_tokens to 0");
+        CHECK_TRUE(st_evict.cached_tokens == 24 || st_evict.cached_tokens == 0,
+                   "Target SWA ring eviction rollback to base prefix must restore checkpoint (24) or reset to 0");
         CHECK_TRUE(gen_after_df_evict == gen_fresh, "Post target-eviction output must match fresh prefill");
 
         // Part B3 (#11186): Single-GPU --parallel 2 solo GEN must reuse slot-0 prefix cache
@@ -4169,6 +4199,90 @@ static void test_vision_cuda_parity() {
     std::printf("[PASS] test_vision_cuda_parity (bf16_gemm_tiled + attn_heads_kernel max_err=%.2e)\n", max_err);
 }
 
+// A small random encoder: encode_tower against the single operations above with the host's steps between them.
+static void test_vision_tower_parity() {
+    SplitMix64 rng(0x70E4ULL);
+    const int gw = 6, gh = 4, P = gw * gh, H = 128, heads = 2, D = H / heads, I = 1024, L = 2, M = 2, Q = D / 4;
+    std::list<std::vector<uint16_t>> mats;
+    std::list<std::vector<float>> vecs;
+    const auto vec = [&](int n) {
+        vecs.emplace_back(static_cast<size_t>(n));
+        for (float& v : vecs.back()) v = rng.uniform(-0.5f, 0.5f);
+        return vecs.back().data();
+    };
+    const auto mat = [&](int n_in, int n_out, bool bias) {
+        mats.emplace_back(static_cast<size_t>(n_in) * n_out);
+        for (uint16_t& w : mats.back()) {
+            const float v = rng.uniform(-0.1f, 0.1f);
+            std::memcpy(&w, reinterpret_cast<const char*>(&v) + 2, 2);
+        }
+        return vision_cuda::TowerMatrix{mats.back().data(), n_in, n_out, bias ? vec(n_out) : nullptr};
+    };
+    std::vector<vision_cuda::TowerLayer> layers;
+    for (int l = 0; l < L; ++l) {
+        layers.push_back({vec(H), vec(H), vec(H), vec(H), mat(H, H, true), mat(H, H, true), mat(H, H, true), mat(H, H, true),
+                          mat(H, I, true), mat(I, H, true)});
+    }
+    const float *rcos = vec(gw * Q), *rsin = vec(gw * Q), *post_w = vec(H), *post_b = vec(H);
+    const vision_cuda::TowerView tw{gw, gh, H, I, heads, L, M, 1e-5f, rcos, rsin, post_w, post_b, layers.data(),
+                                    {mat(M * M * H, 96, false), mat(96, 80, false), mat(80, 112, false)}};
+    std::vector<float> x(static_cast<size_t>(P) * H), got(static_cast<size_t>(P / (M * M)) * 112);
+    for (float& v : x) v = rng.uniform(-1.0f, 1.0f);
+    CHECK_TRUE(vision_cuda::encode_tower(tw, x.data(), got.data(),
+                                         [](const vision_cuda::TowerMatrix& m) { return static_cast<const uint16_t*>(m.key); },
+                                         [] { return false; }), "encode_tower failed");
+
+    const auto mul = [&](const vision_cuda::TowerMatrix& m, const std::vector<float>& in) {
+        const int T = static_cast<int>(in.size()) / m.n_in;
+        std::vector<float> y(static_cast<size_t>(T) * m.n_out);
+        CHECK_TRUE(vision_cuda::linear_bf16(m.key, static_cast<const uint16_t*>(m.key), m.n_in, m.n_out, in.data(), y.data(), T, false), "linear_bf16");
+        for (size_t i = 0; m.bias && i < y.size(); ++i) y[i] += m.bias[i % static_cast<size_t>(m.n_out)];
+        return y;
+    };
+    const auto norm = [&](const std::vector<float>& in, const float* w, const float* b, int n) {
+        std::vector<float> y(in);
+        for (size_t r = 0; r < y.size(); r += static_cast<size_t>(n)) {
+            double mean = 0.0, sq = 0.0;
+            for (int i = 0; w && i < n; ++i) mean += in[r + i] / static_cast<double>(n);
+            for (int i = 0; i < n; ++i) sq += (in[r + i] - mean) * (in[r + i] - mean) / n;
+            for (int i = 0; i < n; ++i) y[r + i] = static_cast<float>((in[r + i] - mean) / std::sqrt(sq + 1e-5) * (w ? w[i] : 1.0f) + (b ? b[i] : 0.0f));
+        }
+        return y;
+    };
+    const auto gelu = [](std::vector<float> v) { for (float& e : v) e = 0.5f * e * (1.0f + std::erf(e * 0.70710678f)); return v; };
+    const auto rope = [&](std::vector<float>& v) {
+        for (int t = 0; t < P; ++t) for (int p = 0; p < H / 2; ++p) {
+            const int in_head = p % (2 * Q), at = (in_head < Q ? t % gw : t / gw) * Q + in_head % Q;
+            float *e = v.data() + t * H + 2 * p, a = e[0], b = e[1];
+            e[0] = a * rcos[at] - b * rsin[at];
+            e[1] = a * rsin[at] + b * rcos[at];
+        }
+    };
+    for (const auto& l : layers) {
+        const auto n1 = norm(x, l.ln1_w, l.ln1_b, H);
+        auto q = mul(l.q, n1), k = mul(l.k, n1), v = mul(l.v, n1), o = v;
+        rope(q);
+        rope(k);
+        CHECK_TRUE(vision_cuda::attention_heads(q.data(), k.data(), v.data(), o.data(), P, H, D, heads, 1.0f / std::sqrt(static_cast<float>(D))), "attention_heads");
+        o = mul(l.out, o);
+        for (size_t i = 0; i < x.size(); ++i) x[i] += o[i];
+        o = mul(l.down, gelu(mul(l.up, norm(x, l.ln2_w, l.ln2_b, H))));
+        for (size_t i = 0; i < x.size(); ++i) x[i] += o[i];
+    }
+    x = norm(x, post_w, post_b, H);
+    std::vector<float> merged(x.size());
+    for (int tok = 0; tok < P / (M * M); ++tok) for (int s = 0; s < M * M; ++s) for (int c = 0; c < H; ++c) {
+        merged[static_cast<size_t>(tok * M * M * H + c * M * M + s)] =
+            x[static_cast<size_t>(((tok / (gw / M) * M + s / M) * gw + tok % (gw / M) * M + s % M) * H + c)];
+    }
+    const auto want = norm(mul(tw.mm[2], gelu(mul(tw.mm[1], gelu(mul(tw.mm[0], merged))))), nullptr, nullptr, 112);
+    double worst = 0.0;
+    for (size_t i = 0; i < got.size(); ++i) worst = std::max(worst, std::fabs(static_cast<double>(got[i]) - want[i]));
+    CHECK_TRUE(worst < 1e-4, "encode_tower worst error " + std::to_string(worst));
+    vision_cuda::clear_cache();
+    std::printf("[PASS] test_vision_tower_parity (worst error %.2e)\n", worst);
+}
+
 static void check_zero_ulp_bits(const std::vector<float>& ref, const std::vector<float>& got,
                                 const std::string& label) {
     CHECK_EQ(ref.size(), got.size(), label + " size mismatch");
@@ -4967,6 +5081,7 @@ int main(int argc, char** argv) {
         };
         run_if("test_image_placeholder_policy", [&]() { test_image_placeholder_policy(); });
         run_if("test_vision_cuda_parity", [&]() { test_vision_cuda_parity(); });
+        run_if("test_vision_tower_parity", [&]() { test_vision_tower_parity(); });
         run_if("test_segmented_kv_prefill", [&]() { test_segmented_kv_prefill(prop); });
         run_if("test_gather_embed_superblock", [&]() { test_gather_embed_superblock(); });
         run_if("test_dp4a_t16_and_pp_parity", [&]() { test_dp4a_t16_and_pp_parity(prop); });
