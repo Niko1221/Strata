@@ -27,6 +27,7 @@ inline constexpr int kGlimmerFfnGroups = 78;
 inline constexpr int kGlimmerKvHeads = 2;
 inline constexpr int kGlimmerHeadDim = 128;
 inline constexpr int kGlimmerSwaWindow = 2048;
+inline constexpr int kGlimmerSlotPiece = 1024;   // largest prompt piece with several slots
 inline constexpr int kGlimmerGlobalPageTokens = 64;
 
 inline constexpr uint64_t kMiB = 1024ull * 1024ull;
@@ -534,7 +535,9 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
 
     // 8b. Dynamic single-sequence prefill chunk scaling based on real VRAM headroom.
     // Cuts weight dequant passes by 4x-8x on 16-128 GB GPUs while keeping 8-12 GB cards at chunk=256.
-    if (plan.parallel == 1) {
+    // With 2-15 slots every slot's window ring grows with the piece.
+    if (plan.parallel < 16) {
+        const bool slots = plan.parallel > 1;
         const uint64_t base_need = fixed_vram + sum_ffn + plan.global_kv_total_bytes;
         const uint64_t base_headroom = (total_usable_vram > base_need) ? (total_usable_vram - base_need) : 0ull;
         constexpr int kCandidates[4] = {4096, 2048, 1024, 256};
@@ -544,15 +547,15 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
                            : (plan.arch == GlimmerArchClass::Rdna2) ? 256
                                                                     : 512;
         }
-        int chosen_chunk = 256;
+        int chosen_chunk = slots ? plan.prefill_chunk : 256;   // several slots: as before when no large piece fits
         for (int cand : kCandidates) {
-            if (cand > wddm_chunk_cap) continue;
+            if (cand > wddm_chunk_cap || (slots && (cand > kGlimmerSlotPiece || cand < 512))) continue;
             const uint64_t min_headroom =
                 (cand == 4096) ? ((plan.arch == GlimmerArchClass::Ampere) ? (6ull * kGiB) : (10ull * kGiB)) :
                 (cand == 2048) ? (6ull * kGiB)  :
                 (cand == 1024) ? (2560ull * kMiB) : 0ull;
             if (base_headroom < min_headroom) continue;
-            const uint64_t cand_swa = estimate_swa_kv_bytes(kGlimmerSwaWindow + cand, 1, plan.swa_kv_format);
+            const uint64_t cand_swa = estimate_swa_kv_bytes(kGlimmerSwaWindow + cand, plan.parallel, plan.swa_kv_format);
             const uint64_t cand_scratch = estimate_prefill_scratch_bytes(cand);
             const uint64_t cand_need = fixed_no_swa_scratch + cand_swa + cand_scratch +
                                        sum_ffn + plan.global_kv_total_bytes;
