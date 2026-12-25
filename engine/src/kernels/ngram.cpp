@@ -67,6 +67,21 @@ inline void prefetch_row_lines(const uint8_t* p, size_t rb) {
     (void) rb;
 #endif
 }
+
+#if !defined(_WIN32)
+// Ask the kernel to read the pages of a mapped table's rows ahead, all at once. For a table that was touched at open but
+// is NOT locked (RLIMIT_MEMLOCK too small): its pages are reclaimable, and a cache-line prefetch of an evicted page does
+// nothing, so each row of the window was a blocking major fault, one after another (5 tokens = 80 rows, 68% evicted, NVMe:
+// 14 ms; with these hints 0.5 ms, 0.04 ms when all pages are present). A hint cannot change a value.
+inline void hint_row_pages(const uint8_t* data, uint64_t n_rows, size_t rb, const uint32_t* rows, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (rows[i] >= n_rows) continue;
+        const uintptr_t r0 = (uintptr_t) (data + (size_t) rows[i] * rb);
+        const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+        (void) madvise((void*) p0, (size_t) (r0 + rb - p0), MADV_WILLNEED);
+    }
+}
+#endif
 }  // namespace
 
 void ple_prefetch_enable(bool on) { g_ple_prefetch = on; }
@@ -724,6 +739,12 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
         return;
     }
     if (impl_->data != nullptr && (impl_->locked || impl_->faulted)) {
+#if !defined(_WIN32)
+        if (g_ple_prefetch && !impl_->locked) {
+            hint_row_pages(impl_->data, impl_->n_rows, impl_->rb, rows16, (size_t) PLE_N_HEADS);
+            return;
+        }
+#endif
         for (int h = 0; h < PLE_N_HEADS; ++h) {
             if (rows16[h] < impl_->n_rows)
                 prefetch_row_lines(impl_->data + (size_t) rows16[h] * impl_->rb, impl_->rb);
@@ -1111,6 +1132,9 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         const uint64_t n_rows = impl_->n_rows;
         const size_t rb = impl_->rb;
         uint64_t valid_rows = 0;
+#if !defined(_WIN32)
+        if (g_ple_prefetch && !impl_->locked) hint_row_pages(data, n_rows, rb, rows, n);
+#endif
         const size_t pf = n >= 64 ? 16 : 4;
         for (size_t i = 0; i < n; ++i) {
             if (i + pf < n && rows[i + pf] < n_rows)
