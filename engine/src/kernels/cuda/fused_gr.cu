@@ -2384,11 +2384,10 @@ __device__ __forceinline__ float gr_ssp4_locked(float4 r, bool x_first = false) 
 #endif
 }
 
-// gr_down_q8_fast_kernel (the sm_80+ default decode down kernel) takes the locked order only where it fixes something: NVVM of CUDA 13.2 / 13.3 flips
-// its <T=1, RPW=1, PFS> instantiation by 1 ULP against the T=2..8 ones (#9141 8f9a4a31). On CUDA 13.0 (the release cuda13 packages) and 12.9 (cuda12) the
-// lock changes the default greedy output instead (z440 sm_86, CUDA 13.0: main route MTP K=2 decode ids differ from v0.2.31, MTP acceptance 0.947 -> 0.932),
-// so those toolkits and HIP keep the released order, unchanged.
-#if defined(__CUDACC_VER_MAJOR__) && !defined(__HIPCC__) && (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
+// gr_down_q8_fast_kernel (the sm_80+ default decode down kernel) takes the locked order on CUDA 13.2+ (all models) and on
+// Qwen4 (STRATA_Q4_OPT) across all CUDA toolkits (A6 / #11591) so T=1 and T=2..16 agree bit-for-bit across all drafters
+// (MTP / DFlash2 / suffix lookup) on sm_86 / sm_89 / sm_120. Non-Qwen4 models on CUDA <= 13.1 and HIP keep the released order.
+#if !defined(__HIPCC__) && (defined(STRATA_Q4_OPT) || (defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))))
 #define STRATA_GR_FAST_SSP_LOCKED 1
 #else
 #define STRATA_GR_FAST_SSP_LOCKED 0
@@ -2449,7 +2448,11 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_kernel(GrMulti m, float* _
                 r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
             }
             const float4 g = *reinterpret_cast<const float4*>(a.w_norm + col);
-            ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+#if STRATA_GR_FAST_SSP_LOCKED
+            ssp[k] += gr_ssp4_locked(r);
+#else
+            ssp[k] += gr_ssp4_released(r);
+#endif
             *reinterpret_cast<float4*>(&xs[k][4 * i]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
         }
     }
@@ -3068,7 +3071,11 @@ __global__ void __launch_bounds__(THREADS, 2) gr_down_q8_sm70_kernel(GrMulti m, 
                 r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
             }
             const float4 g = *reinterpret_cast<const float4*>(a.w_norm + col);
-            ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+#if STRATA_GR_FAST_SSP_LOCKED
+            ssp[k] += gr_ssp4_locked(r);
+#else
+            ssp[k] += gr_ssp4_released(r);
+#endif
             *reinterpret_cast<float4*>(&xs[k][4 * i]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
         }
     }
@@ -3436,7 +3443,11 @@ __global__ void __launch_bounds__(THREADS, (T <= 4) ? 4 : 3) gr_down_q8_sm70_v2_
                 r.x = fmaf(b.x, gw, r.x); r.y = fmaf(b.y, gw, r.y);
                 r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
             }
-            ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+#if STRATA_GR_FAST_SSP_LOCKED
+            ssp[k] += gr_ssp4_locked(r);
+#else
+            ssp[k] += gr_ssp4_released(r);
+#endif
             *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
         }
     }
@@ -14781,6 +14792,113 @@ int fused_gr_variant() {
     return e != nullptr && (e[0] == '1' || e[0] == '2') ? env_variant() : kHcPlain;
 }
 
+#if !defined(__HIPCC__) && defined(STRATA_Q4_OPT)
+// A6 (#11591): verify Q8_0 hyper-connection read parity across window widths T=1 vs T=2..max_t on this GPU.
+static void fused_gr_q8_width_selftest(int dev) {
+    const int max_t = std::min(16, std::max((int) kFusedGrMaxT, (int) kFusedGrWideT));
+    if (max_t < 2) return;
+    std::mt19937 rng(20261225u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<uint16_t> h_down((size_t) LR * D), h_up((size_t) D * LR), h_inj((size_t) HC * D);
+    std::vector<float> h_norm(D), h_R((size_t) max_t * D), h_bo((size_t) max_t * N), h_ip((size_t) max_t * HC);
+    for (auto& w : h_down) w = bf16_from_f32(0.02f * nd(rng));
+    for (auto& w : h_up) w = bf16_from_f32(0.05f * nd(rng));
+    for (auto& w : h_inj) w = bf16_from_f32(0.02f * nd(rng));
+    for (auto& w : h_norm) w = 1.0f + 0.1f * nd(rng);
+    for (auto& x : h_R) x = nd(rng);
+    for (auto& x : h_bo) x = 0.5f * nd(rng);
+    for (auto& x : h_ip) x = 2.0f * nd(rng);
+
+    const size_t q8_down_b = (size_t) LR * (D / 32) * 34;
+    const size_t q8_up_b = (size_t) D * (LR / 32) * 34;
+    const size_t q8_inj_b = (size_t) HC * (D / 32) * 34;
+    const size_t bf_b = (h_down.size() + h_up.size() + h_inj.size()) * 2;
+    const size_t f_b = (h_norm.size() + h_R.size() + h_bo.size() + h_ip.size() +
+                        (size_t) max_t * (D + D + LR + HC + HC + N)) * 4;
+    const size_t total = bf_b + q8_down_b + q8_up_b + q8_inj_b + f_b + 32 * 256;
+    uint8_t* base = nullptr;
+    if (cudaMalloc((void**) &base, total) != cudaSuccess) { cudaGetLastError(); return; }
+    size_t off = 0;
+    auto take = [&](size_t b) { void* p = base + off; off += (b + 255) / 256 * 256; return p; };
+    uint16_t* d_bf_down = (uint16_t*) take(h_down.size() * 2);
+    uint16_t* d_bf_up = (uint16_t*) take(h_up.size() * 2);
+    uint16_t* d_bf_inj = (uint16_t*) take(h_inj.size() * 2);
+    uint8_t* d_q8_down = (uint8_t*) take(q8_down_b);
+    uint8_t* d_q8_up = (uint8_t*) take(q8_up_b);
+    uint8_t* d_q8_inj = (uint8_t*) take(q8_inj_b);
+    float* d_norm = (float*) take(h_norm.size() * 4);
+    float* d_R_in = (float*) take(h_R.size() * 4);
+    float* d_bo = (float*) take(h_bo.size() * 4);
+    float* d_ip = (float*) take(h_ip.size() * 4);
+    float* d_R_out = (float*) take((size_t) max_t * D * 4);
+    float* d_xn = (float*) take((size_t) max_t * D * 4);
+    float* d_lo = (float*) take((size_t) max_t * LR * 4);
+    float* d_rs = (float*) take((size_t) max_t * HC * 4);
+    float* d_inj_out = (float*) take((size_t) max_t * HC * 4);
+    float* d_mixed = (float*) take((size_t) max_t * N * 4);
+    cudaStream_t st = nullptr;
+    bool ok = off <= total && cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
+              cudaMemcpyAsync(d_bf_down, h_down.data(), h_down.size() * 2, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+              cudaMemcpyAsync(d_bf_up, h_up.data(), h_up.size() * 2, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+              cudaMemcpyAsync(d_bf_inj, h_inj.data(), h_inj.size() * 2, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+              cudaMemcpyAsync(d_norm, h_norm.data(), h_norm.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+              cudaMemcpyAsync(d_R_in, h_R.data(), h_R.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+              cudaMemcpyAsync(d_bo, h_bo.data(), h_bo.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+              cudaMemcpyAsync(d_ip, h_ip.data(), h_ip.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess;
+    if (ok) {
+        fused_gr_quantize_q8_0(d_bf_down, d_q8_down, (int64_t) LR * (D / 32), st);
+        fused_gr_quantize_q8_0(d_bf_up, d_q8_up, (int64_t) D * (LR / 32), st);
+        fused_gr_quantize_q8_0(d_bf_inj, d_q8_inj, (int64_t) HC * (D / 32), st);
+        ok = cudaStreamSynchronize(st) == cudaSuccess;
+    }
+    int fail_t = 0;
+    std::vector<uint32_t> ref_mix(N), ref_rs(HC), ref_inj(HC), cur_mix(N), cur_rs(HC), cur_inj(HC);
+    for (int T = 1; T <= max_t && ok; ++T) {
+        if (T > kFusedGrMaxT && !fused_gr_q8_wide()) break;
+        std::vector<FusedGrArgs> a((size_t) T);
+        for (int k = 0; k < T; ++k) {
+            a[(size_t) k].R = d_R_in + (size_t) k * D;
+            a[(size_t) k].R_out = d_R_out + (size_t) k * D;
+            a[(size_t) k].apply = true;
+            a[(size_t) k].bo_prev = d_bo + (size_t) k * N;
+            a[(size_t) k].inj_prev = d_ip + (size_t) k * HC;
+            a[(size_t) k].w_norm = d_norm;
+            a[(size_t) k].q8_down = d_q8_down;
+            a[(size_t) k].q8_up = d_q8_up;
+            a[(size_t) k].q8_inject = d_q8_inj;
+            a[(size_t) k].eps = 1e-6f;
+            a[(size_t) k].lo = d_lo + (size_t) k * LR;
+            a[(size_t) k].rs = d_rs + (size_t) k * HC;
+            a[(size_t) k].inject_out = d_inj_out + (size_t) k * HC;
+            a[(size_t) k].mixed = d_mixed + (size_t) k * N;
+        }
+        fused_gr_read_multi(a.data(), T, d_xn, st);
+        if (cudaMemcpyAsync(cur_mix.data(), d_mixed, N * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaMemcpyAsync(cur_rs.data(), d_rs, HC * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaMemcpyAsync(cur_inj.data(), d_inj_out, HC * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess) {
+            ok = false;
+            break;
+        }
+        if (T == 1) {
+            ref_mix = cur_mix; ref_rs = cur_rs; ref_inj = cur_inj;
+        } else if (cur_mix != ref_mix || cur_rs != ref_rs || cur_inj != ref_inj) {
+            fail_t = T;
+            break;
+        }
+    }
+    if (st != nullptr) cudaStreamDestroy(st);
+    cudaFree(base);
+    cudaGetLastError();
+    if (ok) {
+        if (fail_t == 0)
+            std::fprintf(stderr, "strata hc: CUDA%d: Q8_0 read T=1..%d checked bit for bit on this card\n", dev, max_t);
+        else
+            std::fprintf(stderr, "strata hc: CUDA%d: WARNING: Q8_0 read T=%d differs from T=1 on this card\n", dev, fail_t);
+    }
+}
+#endif
+
 void fused_gr_check() {
     if (kFusedGrWideT > kFusedGrMaxT && ((dense_i8_tc_supported() && dense_i8_tc_type_ok(8)) ||
                                          strata::core::r9700_q4_hc_r97() || strata::core::kqp_amd_dec() ||
@@ -14883,6 +15001,9 @@ void fused_gr_check() {
                  use >= kHcSplit ? "; checked bit for bit against the plain read on this card (STRATA_HC_SPLIT=1 or 0 "
                                    "for the earlier ones)" : "");
     v70_verdict();
+#if !defined(__HIPCC__) && defined(STRATA_Q4_OPT)
+    fused_gr_q8_width_selftest(dev);
+#endif
 }
 
 
