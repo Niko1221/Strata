@@ -27,7 +27,7 @@ __global__ void k_hy4_arch_probe(int* p) {
 #endif
 
 #ifndef HY4_VERSION
-#define HY4_VERSION "0.1.83"  // the engine numbering of the 0.2.21 release (engines: 0.1.67; app and Terminal: 0.2.21)
+#define HY4_VERSION "0.1.95"
 #endif
 
 // `strata-hy4 --export-tokenizer FILE.{strata|gguf} DIR`: exports tokenizer + chat_template to DIR.
@@ -460,7 +460,11 @@ int main(int argc, char** argv) {
         else if (a == "--mpi-experts") mpi_experts = true;
 #endif
         else if (a == "--model" || a == "--native" || a == "--gguf") model = nxt();
-        else if (a == "--max-context") max_ctx = atoi(nxt().c_str());
+        else if (a == "--max-context" || a == "--context") max_ctx = atoi(nxt().c_str());
+        else if (a == "--pack" || a == "--draft-window") (void)nxt();
+        else if (a == "--resident-experts") { /* accepted for CLI parity with CUDA */ }
+        else if (a == "--parallel") { (void)nxt(); }
+        else if (a == "--mtp") { draft = "mtp"; }
         else if (a == "--gpu") gpu = atoi(nxt().c_str());
         else if (a == "--gpus" || a == "--devices") gpus_csv = nxt();
         else if (a == "--layer-split") layer_split = nxt();
@@ -469,7 +473,7 @@ int main(int argc, char** argv) {
         else if (a == "--dfly-override") dfly_override = nxt();
         else if (a == "--decode-graphs") hy4_setenv("HY4_CUDA_GRAPH", "1", 1);
         else if (a == "--no-decode-graphs") hy4_setenv("HY4_CUDA_GRAPH", "0", 1);
-        else if (a == "--spec-k") scfg.K = atoi(nxt().c_str());
+        else if (a == "--spec-k" || a == "--draft-max" || a == "--draft-tokens") scfg.K = atoi(nxt().c_str());
         else if (a == "--spec-fixed") scfg.adaptive = false;
         else if (a == "--spec-cut") scfg.cut = (float)atof(nxt().c_str());
         else if (a == "--spec-debug") scfg.debug = true;
@@ -509,7 +513,7 @@ int main(int argc, char** argv) {
         else if (a == "--conversation-cache-dir") cc_dir = nxt();
         else if (a == "--conversation-cache-gib") cc_gib = atof(nxt().c_str());
         else if (a == "--conversation-cache-min-tokens") cc_min = atoi(nxt().c_str());
-        else if (a == "--vision") vision_path = nxt();           // HY4-VISION: mmproj GGUF or Vision shard; loaded on the first request that carries a picture
+        else if (a == "--vision" || a == "--vision-shard" || a == "--mmproj") vision_path = nxt();           // HY4-VISION: mmproj GGUF or Vision shard; loaded on the first request that carries a picture
         else if (a == "--vision-mode") {
             const std::string vm = nxt();
             if (!parse_vision_mode(vm, vision_mode)) {
@@ -520,7 +524,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--image") image_files.push_back(nxt());  // HY4-VISION (offline runs): a picture file per image-pad token of --tokens, in order (the engine expands each pad)
         else if (a == "--image-max-pixels") image_max_pixels = atoll(nxt().c_str());
-        else if (a == "--vram-experts-gb") {
+        else if (a == "--vram-experts-gb" || a == "--expert-vram") {
             const std::string v = nxt();
             vram_experts_gb = atof(v.c_str());
         }

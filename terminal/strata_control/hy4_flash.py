@@ -63,11 +63,15 @@ def _read_capabilities(exe: str) -> set[str]:
                 ("draft", b"HY4_FLASH_MTP_GRAPH captured"),
                 ("conditional", b"window conditional body capture failed"),
                 ("vision", b"hy4-flash requires a hy_v4_flash mmproj GGUF"),
+                ("vision", b"arch=hy4flash-vision format=gguf"),
+                ("vision", b"images=1 version="),
                 ("kv_q8", b"HY4_FLASH_KV_Q8 enabled"),
                 # the engine's own text, present only in a build with the Hy4-Flash GGUF engine (CUDA: -DSTRATA_BUILD_HY4_FLASH=ON,
-                # Metal: -DSTRATA_BUILD_HY4_FLASH_METAL=ON); a build without it has neither string
+                # Metal: -DSTRATA_BUILD_HY4_FLASH_METAL=ON, HIP: hy4_main.hip.cpp, SYCL: sy_main.cpp); a build without it has none
                 ("gguf", b"HY4_FLASH_EXPERT_HOST mode="),
                 ("gguf", b"hy4-flash requires a hy_v4_flash mmproj GGUF"),
+                ("gguf", b"arch=hy4flash format=gguf"),
+                ("gguf", b"formats=gguf"),
                 ("metal", b"STRATA_METAL_ARENA_GB"),
                 ("dfly5", b"dfly: --draft-max exceeds the GGUF block size minus the anchor"),
                 ("dfly21", b"dfly2.1"),
@@ -554,15 +558,23 @@ def _metal_defaults(s, src: Path | None) -> None:
 
 def _source_builds(src: Path) -> list[Path]:
     """The engine programs a source checkout may hold (the names carry .exe on Windows, and a Visual Studio build sits in Release/)."""
-    names = ("strata.exe", "strata") if os.name == "nt" else ("strata",)
+    names = ("strata-hy4.exe", "strata-hy4", "strata.exe", "strata") if os.name == "nt" else ("strata-hy4", "strata")
     folders = (src.parent / "engine/build", src.parent / "build", src / "build", src / "build/Release",
                src.parent / "engine/build/Release", src / "build-4090", src / "build-local-h20")
     return [folder / name for folder in folders for name in names]
 
 
 def installed_engine() -> Path | None:
-    """The engine of the installed engine component for this computer (the one every other model starts: strata_control/engine_component.py,
-    Windows strata.exe and Linux strata), or None when none is installed or none fits this computer. Never downloads."""
+    """The installed Hy4.1-Flash engine program for this computer: prefers the dedicated `strata-hy4` shape engine
+    component (`shape_engine.HY4_SHAPE`) when installed, falling back to `strata-engine` (`strata.exe`/`strata`)
+    for local/unified builds. Never downloads."""
+    try:
+        from strata_control import shape_engine as se
+        exe = se.find(se.HY4_SHAPE).exe
+        if exe.is_file():
+            return exe
+    except Exception:                                    # noqa: BLE001 - fall back to main engine component
+        pass
     try:
         from strata_control import engine_component as ec
         exe = ec.resolve().exe

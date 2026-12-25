@@ -173,13 +173,16 @@ int main(int argc, char** argv) {
         if (a == "--serve") continue;
         else if (a == "--native" || a == "--model" || a == "--gguf") model = nxt();
         else if (a == "--draft-model") draft_model = nxt();
-        else if (a == "--max-context") max_ctx = atoi(nxt().c_str());
+        else if (a == "--max-context" || a == "--context") max_ctx = atoi(nxt().c_str());
+        else if (a == "--pack" || a == "--draft-window") (void)nxt();
+        else if (a == "--resident-experts") { /* accepted for CLI parity with CUDA */ }
+        else if (a == "--mtp") { draft = "mtp"; }
         else if (a == "--session-reuse") session_reuse = atoi(nxt().c_str()) != 0;
         else if (a == "--gpu") {
             gpu_arg = atoi(nxt().c_str());
         } else if (a == "--gpus" || a == "--devices") {
             gpus_spec = nxt();
-        } else if (a == "--vision" || a == "--mmproj") {
+        } else if (a == "--vision" || a == "--vision-shard" || a == "--mmproj") {
             vision_path = nxt();
             vision_requested = true;
         } else if (a == "--vision-mode") {
@@ -192,7 +195,7 @@ int main(int argc, char** argv) {
                 fflush(stdout);
                 return 2;
             }
-        } else if (a == "--vram-experts-gb") vram_experts_gb = atof(nxt().c_str());
+        } else if (a == "--vram-experts-gb" || a == "--expert-vram") vram_experts_gb = atof(nxt().c_str());
         else if (a == "--ram-experts-gb") ram_experts_gb = atof(nxt().c_str());
         else if (a == "--engram-cache-mib") (void)nxt();
         else if (a == "--cpu-hi") hi_act = true;
@@ -241,7 +244,7 @@ int main(int argc, char** argv) {
         else if (a == "--prof") prof = true;
         else if (a == "--prof2") prof2 = true;
         else if (a == "--draft") draft = nxt();  // off | dfly2 | dfly21 | mtp | auto
-        else if (a == "--spec-k") { scfg.K = atoi(nxt().c_str()); spec_k_explicit = true; }
+        else if (a == "--spec-k" || a == "--draft-max" || a == "--draft-tokens") { scfg.K = atoi(nxt().c_str()); spec_k_explicit = true; }
         else if (a == "--spec-fixed") scfg.adaptive = false;
         else if (a == "--spec-cut") scfg.cut = (float)atof(nxt().c_str());
         else if (a == "--spec-debug") scfg.debug = true;

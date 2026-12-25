@@ -324,7 +324,15 @@ void usage(const char* exe) {
 
 }  // namespace
 
+#ifndef STRATA_ENGINE_VERSION
+#define STRATA_ENGINE_VERSION "0.1.95"
+#endif
+
 int main(int argc, char** argv) {
+    if (has_flag(argc, argv, "--version")) {
+        std::printf("strata-hy4 %s\n", STRATA_ENGINE_VERSION);
+        return 0;
+    }
     if (argc < 2 || has_flag(argc, argv, "--help") || has_flag(argc, argv, "-h")) {
         usage(argv[0]);
         return argc < 2 ? 2 : 0;
