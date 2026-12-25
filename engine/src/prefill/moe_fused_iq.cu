@@ -95,6 +95,7 @@ void dbg_sync(cudaStream_t s, const char* stage, const B& b, int gu_type, int d_
     if (!sync_debug()) return;
     std::vector<int> kind;   // the blobs' memory kinds are asked before the synchronize: after a fault the context answers nothing
     for (int i = b.e0; i < b.e1; ++i) {
+        if (b.blob[i - b.e0] == nullptr) { kind.push_back(-2); continue; }
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
         hipPointerAttribute_t pa{};   // the HIP build has no mapping for the CUDA names (fnx_hip.h maps the same two)
         if (hipPointerGetAttributes(&pa, b.blob[i - b.e0]) == hipSuccess) kind.push_back((int) pa.type);
@@ -3876,6 +3877,7 @@ bool staged_blobs_ok(const Batch& b, const NativeGeom& g) {
     } else {
         for (int e = b.e0; e < b.e1; ++e) {
             const uint8_t* p = b.blob[e - b.e0];
+            if (p == nullptr) continue;
             cudaPointerAttributes pa{};
             ft::BlobMem m = ft::BlobMem::kUnknown;
             if (cudaPointerGetAttributes(&pa, p) != cudaSuccess) cudaGetLastError();   // (not a pointer the driver knows: the launch's own error says so)

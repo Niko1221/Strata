@@ -81,6 +81,7 @@
         if ((row0 - tb.off[e]) % TR != 0) continue;              // a 64-row tile inside an earlier item's TR rows
         const int nrows = min(TR, tb.off[e + 1] - row0);
         const uint8_t* blob = b.blob[e - b.e0];
+        if (blob == nullptr) continue;
         const int rbase = fb * WR;
         // NVFP4: the expert's weight_scale_2 values, the blob's 16-byte tail {s_gate, s_up, s_down, 0} behind the down matrix (cpu::NativeFmt::tail_off = down_off + d_row n_embd), go on the
         // FP32 products: gate by s_gate and up by s_up before the SwiGLU, down by s_down as the rows are written.  Each scale stays on its own projection (NVFP4.md, "Where the global

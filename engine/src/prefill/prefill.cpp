@@ -906,6 +906,13 @@ int64_t g_ring_small_max = 0;
 // 1,512 / 1,605, 32K 2,485 / 2,660 (both chunk 8192), 128K with KV streaming 2,346 / 2,392 (the chunk falls from
 // 8192 to 6144, but more experts stay resident).  A native pack likewise when the native kernels (moe_fused_iq.hpp)
 // take any of its layers: IQ2_XS, 4K / 32K, their first version at 384 slots -3% / -6% against MMQ, at 512 +8% / 0%.
+inline bool pf_peer_fused_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PF_PEER_FUSED");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
 inline bool fused_ring_impl(bool allow_mxf) {
     if (const int ov = strata::prefill::pf_fused_override().load(std::memory_order_relaxed); ov == 0 || ov == strata::prefill::kPfFusedKernelsOnly)
         return false;   // the small-card prompt path decided on MMQ's layout
@@ -1640,6 +1647,10 @@ struct PeerPrefill {
     void *Xq_g = nullptr, *Hq_g = nullptr;
     void* fr_xq = nullptr;                // OWN-I8: peer's per-token q8_1 activations (T_max * (N/32) * 36)
     uint8_t* i8_rec = nullptr;            // OWN-I8: device launch record (i8grp::kRecBytes)
+    void *pf_xq = nullptr, *pf_gu = nullptr, *pf_h = nullptr;
+    int32_t* pf_src = nullptr;
+    size_t pf_xq_bytes = 0, pf_gu_bytes = 0, pf_src_bytes = 0, pf_h_bytes = 0;
+    bool pf_fused_ok = false;
     float *GU_g = nullptr, *H_g = nullptr, *Dm_b[2] = {};
     cudaEvent_t ev_dm[2] = {};
     bool dm_live[2] = {};
@@ -4227,6 +4238,24 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
             pp->fr_xq = take((size_t) m.T_max * (size_t) (N / 32) * 36);
             pp->i8_rec = (uint8_t*) take(strata::prefill::i8grp::kRecBytes);
         }
+        bool pf_fused_peer = pf_peer_fused_on() && pp->p2p && lay.native && !lay.fmt.empty() && !fused::native_wide();
+        if (pf_fused_peer) {
+            bool any_cov = false;
+            for (const auto& f : lay.fmt)
+                if (!f.tail_off && !f.had_gu && !f.had_d && fused::native_supported(f.gu_type, f.d_type)) { any_cov = true; break; }
+            pf_fused_peer = any_cov;
+        }
+        if (pf_fused_peer) {
+            pp->pf_xq_bytes = fused::act_bytes(m.T_max, N);
+            pp->pf_gu_bytes = fused::group_bytes(m.T_max * K, (int) m.g->n_expert);
+            pp->pf_src_bytes = (size_t) m.T_max * K * sizeof(int32_t);
+            pp->pf_h_bytes = fused::act_bytes(m.T_max * K, kFF);
+            pp->pf_xq = take(pp->pf_xq_bytes);
+            pp->pf_gu = take(pp->pf_gu_bytes);
+            pp->pf_src = (int32_t*) take(pp->pf_src_bytes);
+            pp->pf_h = take(pp->pf_h_bytes);
+            pp->pf_fused_ok = ok && pp->pf_xq && pp->pf_gu && pp->pf_src && pp->pf_h;
+        }
         pp->GU_g = (float*) take((size_t) Gr * kFF2 * 4);
         pp->Dm_b[0] = (float*) take((size_t) Gr * N * 4);
         pp->Dm_b[1] = (float*) take((size_t) Gr * N * 4);
@@ -4237,7 +4266,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
         // tokens or more in non-finite logits (also over the host route, STRATA_PEER_NO_P2P=1); with STRATA_PF_PEER_STREAM=0 the answers
         // were bit-identical to the build without the peer prompt path.
         const double ps_default = (kPfOwnOnlyBuild && any_peer_i8) ? 0.0 : 0.35;
-        pp->ps_frac = fs ? std::atof(fs) : ps_default;
+        pp->ps_frac = pp->pf_fused_ok ? 0.0 : (fs ? std::atof(fs) : ps_default);
         if (pp->ps_frac > 0.0 && all_peer_layers && m.T_max >= stream_all_min()) {
             pp->RP = 48;
             if (const char* pr = std::getenv("STRATA_PF_PEER_RING"); pr != nullptr) pp->RP = std::atoi(pr);
@@ -4333,13 +4362,13 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
     cudaSetDevice(prev);
     if (!ok) { err = "prefill peer: the peer's buffers do not fit (raise --peer-reserve-mib or lower --peer-prefill-rows)"; return false; }
     std::fprintf(stderr, "strata prefill: peer GPU %d computes its experts' rows of each prompt chunk (up to %lld rows per "
-                         "layer%s%s); %zu MiB left free on it\n", pp->dev, (long long) pp->cap_rows,
+                         "layer%s%s%s); %zu MiB left free on it\n", pp->dev, (long long) pp->cap_rows,
                  pp->p2p ? "" : (pp->sums ? (pp->f16 ? ", no P2P: through mapped host memory in FP16, one weighted sum per token back"
                                                      : ", no P2P: through mapped host memory, one weighted sum per token back")
                                           : ", no P2P: through mapped host memory"),
                  pp->compact ? (pp->ps_frac > 0.0 ? (", compact group buffers, streams " + std::to_string((int) (pp->ps_frac * 100 + 0.5)) +
                                                     "% of the primary's streamed experts through a " + std::to_string(pp->RP) + "-slot ring").c_str()
-                                                 : ", compact group buffers") : "", fb >> 20);
+                                                 : ", compact group buffers") : "", pp->pf_fused_ok ? ", fused P2P MoE" : "", fb >> 20);
     // APR: this path rotates on the peer too (peer_had_signs), but no P2P pair has run it end to end with a
     // Hadamard-folded pack yet (the validated two-GPU runs had no P2P, so their prompts stayed on the first GPU)
     if (strata::kernels::cpu::hadamard_spec().any())
@@ -7586,7 +7615,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const bool fold_ok = had_block == 128 && ((mmq_gt == 145 && mmq_dt == 146) || (mmq_gt == 144 && mmq_dt == 144)) &&
                                          (!had_gu || m.Xr != nullptr);
                     const bool fp8_supported = lay.native && !had_gu && !had_d && !lay.fmt[(size_t) l].tail_off && fp8_mxf_prefill_wanted(mmq_gt, mmq_dt);
-                    const bool fused_nat = (use_mmq || fused_only) && stream_all && no_peer && lay.native &&
+                    const bool peer_fused = pf_peer_fused_on() && m.pp && m.pp->p2p && m.pp->pf_fused_ok && m.pp->peer != nullptr &&
+                                            lay.native && stream_all && !had_gu && !had_d && !lay.fmt[(size_t) l].tail_off &&
+                                            !fp8_supported && !fused::native_wide() &&
+                                            fused::act_bytes(T, N) <= m.pp->pf_xq_bytes &&
+                                            fused::group_bytes(T * K, (int) m.g->n_expert) <= m.pp->pf_gu_bytes &&
+                                            (size_t) T * K * sizeof(int32_t) <= m.pp->pf_src_bytes &&
+                                            fused::act_bytes(T * K, kFF) <= m.pp->pf_h_bytes &&
+                                            fused::native_supported(mmq_gt, mmq_dt);
+                    const bool fused_nat = (use_mmq || fused_only) && stream_all && (no_peer || peer_fused) && lay.native &&
                                            ((((!had_gu && !had_d) || fold_ok) && fused::native_supported(mmq_gt, mmq_dt)) || fp8_supported);
 #if defined(STRATA_PF_OWN_ONLY)
                     const bool fused_l = ((use_mmq || fused_only) && stream_all && no_peer && !lay.native && fused::enabled()) || fused_nat;
@@ -7681,6 +7718,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (fused_nat && !fp4_nat && !fp8_nat) fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
                         bool p1a_layer = false;
                         fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
+                        if (peer_fused) {
+                            cudaEventRecord(m.pp->ev_in, m.cs);
+                            int prevd = 0;
+                            cudaGetDevice(&prevd);
+                            cudaSetDevice(m.pp->dev);
+                            cudaStreamWaitEvent(m.pp->s, m.pp->ev_in, 0);
+                            pe.mark(kPeMoeIn, m.pp->s);
+                            cudaMemcpyPeerAsync(m.pp->pf_xq, m.pp->dev, m.Xq, prevd, fused::act_bytes(T, N), m.pp->s);
+                            cudaMemcpyPeerAsync(m.pp->pf_gu, m.pp->dev, m.GU, prevd,
+                                                fused::group_bytes(T * K, (int) m.g->n_expert), m.pp->s);
+                            cudaMemcpyPeerAsync(m.pp->pf_src, m.pp->dev, m.src_dev, prevd,
+                                                (size_t) T * K * sizeof(int32_t), m.pp->s);
+                            cudaSetDevice(prevd);
+                        }
                         // launches over the experts in id order, each at most kMaxBatch experts (STRATA_PF_BATCH: below)
                         // of which at most a third of the ring streamed: the next batch's blobs arrive while one computes.
                         // An expert the routing did not pick has no tiles; its ring slot is given back with its batch.
@@ -7701,62 +7752,86 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const int n = v ? std::atoi(v) : 0;
                             return n > 0 ? std::min(n, fused::kBatchRoom) : fused::kMaxBatch;
                         }();
-                        const bool wide = fused_nat && !fp4_nat && !fp8_nat && pf_batch > fused::kMaxBatch && fused::native_wide();
+                        const bool wide = !peer_fused && fused_nat && !fp4_nat && !fp8_nat && pf_batch > fused::kMaxBatch && fused::native_wide();
                         const int per_launch = wide ? pf_batch : std::min(pf_batch, fused::kMaxBatch);
                         for (int32_t e = 0; e < m.g->n_expert;) {
                             fused::Batch b;
+                            fused::Batch b_peer{};
+                            bool prim_any = false, peer_any = false;
                             std::optional<fused::WideBatch> wb;   // wide: the launch's pointers (b keeps e0 / e1)
                             if (wide) wb.emplace();
                             const uint8_t** blob = wb ? wb->blob : b.blob;
                             b.e0 = e;
                             const size_t k0 = k;
                             for (; e < m.g->n_expert && e - b.e0 < per_launch; ++e) {
-                                if (k < kend && seq[k].e == e) {
+                                if (peer_fused && m.pp->peer->has(l, e)) {
+                                    blob[e - b.e0] = nullptr;
+                                    b_peer.blob[e - b.e0] = m.pp->peer->slot_ptr(l, e);
+                                    peer_any = true;
+                                } else if (k < kend && seq[k].e == e) {
                                     if (k - k0 == per) break;
                                     blob[e - b.e0] = m.stage_dev[k % (size_t) m.ring];
                                     ++k;
+                                    prim_any = true;
                                 } else {                  // not streamed: resident (the walk streams all others)
                                     blob[e - b.e0] = m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]);
+                                    prim_any = true;
                                     // counted whether routed or not (the routing stays on the GPU): at a streamed
                                     // chunk's size (>= 1024 tokens x 10 of 512) nearly every expert is routed
                                     ++stats_.experts_resident;
                                 }
                             }
                             b.e1 = e;
+                            b_peer.e0 = b.e0;
+                            b_peer.e1 = b.e1;
                             if (k > k0) {
                                 // one copy stream, in order: the batch's last blob covers the others
                                 pt.mark(kPfWaitCopy, cs);
                                 wait_issued(k - 1);
                                 wait_copied(k - 1, (k - 1) % (size_t) m.ring);
                             }
+                            if (peer_fused && peer_any) {
+                                int prevd = 0;
+                                cudaGetDevice(&prevd);
+                                cudaSetDevice(m.pp->dev);
+                                pe.mark(kPeMoeGemm, m.pp->s);
+                                fused::want_dm_f16(false);
+                                const auto& f = lay.fmt[(size_t) l];
+                                const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                                fused::experts_native(b_peer, ng, (int) m.g->n_expert, T * K, m.pp->pf_gu, m.pp->pf_xq,
+                                                      m.pp->pf_src, m.pp->pf_h, m.Dm, m.pp->s);
+                                cudaSetDevice(prevd);
+                            }
                             pt.mark(kPfGemmGU, cs);
-                            if (fp4_nat) {
-                                const auto& f = lay.fmt[(size_t) l];
-                                const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
-                                fp4_tc::experts(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
-                            } else if (fp8_nat) {
-                                fp8_mxf_tc::want_dm_f16(pf_dm16() && rows_cpu == 0 && !peer_now && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
-                                const auto& f = lay.fmt[(size_t) l];
-                                const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
-                                fp8_mxf_tc::experts(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
-                                dm16_used = fp8_mxf_tc::dm_f16_used();
-                            } else if (fused_nat) {
-                                fused::want_dm_f16(pf_dm16() && rows_cpu == 0 && !peer_now && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
-                                const auto& f = lay.fmt[(size_t) l];
-                                const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
-                                if (wb) {
-                                    wb->e0 = b.e0;
-                                    wb->e1 = b.e1;
-                                    fused::experts_native(*wb, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev,
-                                                          m.H, m.Dm, m.cs);
+                            if (!peer_fused || prim_any) {
+                                if (fp4_nat) {
+                                    const auto& f = lay.fmt[(size_t) l];
+                                    const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                                    fp4_tc::experts(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                                } else if (fp8_nat) {
+                                    fp8_mxf_tc::want_dm_f16(pf_dm16() && rows_cpu == 0 && !peer_now && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
+                                    const auto& f = lay.fmt[(size_t) l];
+                                    const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                                    fp8_mxf_tc::experts(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                                    dm16_used = fp8_mxf_tc::dm_f16_used();
+                                } else if (fused_nat) {
+                                    fused::want_dm_f16(!peer_fused && pf_dm16() && rows_cpu == 0 && !peer_now && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
+                                    const auto& f = lay.fmt[(size_t) l];
+                                    const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                                    if (wb) {
+                                        wb->e0 = b.e0;
+                                        wb->e1 = b.e1;
+                                        fused::experts_native(*wb, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev,
+                                                              m.H, m.Dm, m.cs);
+                                    } else {
+                                        fused::experts_native(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
+                                                              m.Dm, m.cs);
+                                    }
+                                    dm16_used = !peer_fused && fused::dm_f16_used();
+                                    p1a_layer = p1a_layer || fused::p1a_used();
                                 } else {
-                                    fused::experts_native(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
-                                                          m.Dm, m.cs);
+                                    fused::experts(b, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                                 }
-                                dm16_used = fused::dm_f16_used();
-                                p1a_layer = p1a_layer || fused::p1a_used();
-                            } else {
-                                fused::experts(b, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                             }
                             // One event releases the batch's slots (the grouped flush idiom at the flush below):
                             // give_back hands them back together and the consumer waited on the batch's last copy
@@ -7781,6 +7856,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 consumed = k;
                                 give_back(consumed);
                             }
+                        }
+                        if (peer_fused) {
+                            int prevd = 0;
+                            cudaGetDevice(&prevd);
+                            cudaSetDevice(m.pp->dev);
+                            pe.mark(kPeIdle, m.pp->s);
+                            cudaEventRecord(m.pp->ev_done, m.pp->s);
+                            cudaSetDevice(prevd);
+                            cudaStreamWaitEvent(m.cs, m.pp->ev_done, 0);
                         }
                         if (fused_nat && had_d) fused::set_down_rotation(false, nullptr);
                         if (fused_nat && fused::p1a_wanted()) {
