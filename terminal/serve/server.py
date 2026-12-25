@@ -1321,6 +1321,7 @@ class StrataEngine:
             self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
             self.arrivals = collections.deque(maxlen=64)   # monotonic times of the last requests that came for the control lines (STRATA_COALESCE_*)
             self.ctl_epoch = 0                          # how often the control lines were taken
+            self._encode_pending = 0                    # prompts currently being rendered/tokenized for this engine
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
@@ -2692,6 +2693,19 @@ class StrataEngine:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
                     solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
+                if solo and not has_muse_images and getattr(self, "muse_engine", False) and self.batch > 1:
+                    # Muse burst grace: requests arriving together encode prompts a few ms apart.  Let the
+                    # others register as waiting before choosing the solo path; otherwise the first request
+                    # starts GEN and is then promoted to a BGEN slot, re-prefilling its prompt a second time.
+                    # Another encode in flight (or a waiting/active slot) is already proof of a burst.
+                    if getattr(self, "_encode_pending", 0) <= 0:
+                        time.sleep(0.05)
+                        with self.slot_cv:
+                            alone = not any(self.slot_busy) and self.waiting == 0
+                        solo = (alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
+                                and getattr(self, "_encode_pending", 0) <= 0)
+                    else:
+                        solo = False
                 if solo:
                     arrival = None   # a promotion from solo is a continuation
                     if getattr(self, "inkling_engine", False) and self.batch:
@@ -5635,6 +5649,9 @@ class Service:
         self.instance_id = uuid.uuid4().hex
         self.status_lock = threading.Lock()
         self.admission_changed = threading.Condition(self.status_lock)
+        # Tokenizers/templates are not thread-safe under concurrent HTTP requests; encode one prompt at a
+        # time and publish pending encodes on the engine so the batched admission path can detect a burst.
+        self._encode_lock = threading.Lock()
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
         self.offline = False                             # no image URL fetch or MCP subprocess in strict local mode
         self.telemetry_key = ""                         # optional read-only key, valid only on /v1/telemetry
@@ -7087,6 +7104,19 @@ class Service:
         return self._encode_prompt(messages, tools, kwargs, store)[0]
 
     def _encode_prompt(self, messages, tools, kwargs, store=True) -> tuple[list[int], bool]:
+        """Serialize rendering/tokenization across concurrent requests and track pending encodes."""
+        engine = getattr(self, "engine", None)
+        counter_owner = engine if engine is not None and hasattr(engine, "_encode_pending") else self
+        if not hasattr(counter_owner, "_encode_pending"):
+            counter_owner._encode_pending = 0
+        counter_owner._encode_pending += 1
+        try:
+            with self._encode_lock:
+                return self._encode_prompt_locked(messages, tools, kwargs, store)
+        finally:
+            counter_owner._encode_pending = max(0, counter_owner._encode_pending - 1)
+
+    def _encode_prompt_locked(self, messages, tools, kwargs, store=True) -> tuple[list[int], bool]:
         """Return prompt IDs and whether the template already closed reasoning."""
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         if getattr(self, "nemochonk", False):                # a tool's or a schema's KEY spelled like a control token is text as well (mark_think_literals marks values only)
