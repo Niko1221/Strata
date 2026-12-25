@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["strata-gguf-preflight"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.96"
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused = { level = "deny", priority = -1 }
+
+[profile.release]
+codegen-units = 1
+lto = true
+strip = true
