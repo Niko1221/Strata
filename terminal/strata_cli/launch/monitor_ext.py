@@ -37,6 +37,9 @@ def connect_palette(theme: str, color: bool):
 
 
 class LaunchMonitor(MonitorApp):
+    def _shown_connection(self) -> str:
+        return self.info.get("lan_url") or super()._shown_connection()
+
     def __init__(self, endpoint, snapshot, *, info: dict, ask_quit: bool = True, **kw) -> None:
         super().__init__(endpoint, snapshot, **kw)
         self.info = info
