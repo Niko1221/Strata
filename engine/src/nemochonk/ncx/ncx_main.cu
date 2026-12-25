@@ -1090,7 +1090,38 @@ struct Engine {
 #endif
         return nullptr;
     }
-    void bf16_linear(const bf16* x, const bf16* w, bf16* y, int M, int N, int K) {
+    void bf16_linear(const bf16* x, const bf16* w, bf16* y, int M, int N, int K, int ld_y = 0, int y_off = 0) {
+#if defined(STRATA_USE_HIP)
+        static const bool hip_f16_bf = !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
+        if (hip_f16_bf && arch.cls == ncx::ArchClass::RDNA2 && M > 8 && M <= Tcap && xs.h && (K & 7) == 0 && (size_t)N * (size_t)K <= wscratch_elems) {
+            if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)N * (size_t)K));
+            const size_t h_cap = (size_t)Tcap * TOPK * IDIM;
+            const size_t a16_off = ((((size_t)M * (size_t)K + 1u) / 2u) + 15u) & ~(size_t)15u;
+            if (a16_off < h_cap) {
+                __half* a16 = reinterpret_cast<__half*>(xs.h);
+                __half* c16 = reinterpret_cast<__half*>(xs.h + a16_off);
+                const size_t c16_cap = (h_cap - a16_off) * 2u;
+                __half* w16 = reinterpret_cast<__half*>(d_wscratch);
+                ncx::launch_bf16_to_h(w, w16, (size_t)N * (size_t)K, st);
+                ncx::launch_bf16_to_h(x, a16, (size_t)M * (size_t)K, st);
+                cublasSetStream(cb, st);
+                const float one = 1.0f, zero = 0.0f;
+                const int nsl = (int)std::min<size_t>((size_t)N, (c16_cap / (size_t)M) & ~(size_t)7);
+                const int out_stride = ld_y > 0 ? ld_y : N;
+                if (nsl > 0) {
+                    for (int n0 = 0; n0 < N; n0 += nsl) {
+                        const int nn = std::min(nsl, N - n0);
+                        const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, K, &one, w16 + (size_t)n0 * K, CUDA_R_16F, K, a16, CUDA_R_16F, K, &zero,
+                                                              c16, CUDA_R_16F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                        if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 bf16_linear GEMM failed (%d)\n", (int)s); std::exit(2); }
+                        ncx::launch_slice_out_h_bf16(c16, M, nn, out_stride, y_off + n0, y, st);
+                    }
+                    return;
+                }
+            }
+        }
+#endif
+        (void)ld_y; (void)y_off;
         nc_bf16_linear(cb, x, w, y, M, N, K, st, bf16_f32_scratch(w, M, N, K, true));
     }
     void bf16_linear(const bf16* x, const bf16* w, float* y, int M, int N, int K) {
@@ -1103,10 +1134,34 @@ struct Engine {
     __half* d_a16 = nullptr;        // [Tmax, 12288] activation rows as FP16
     float* d_c32 = nullptr;         // GEMM tile of the output (FP32), sliced over N when M * N does not fit
     size_t c32_elems = 0;
-    bool trunk_f16(const QLin& w, const bf16* x, int M, bf16* yb, float* yf, void* wscr) {
+    bool trunk_f16(const QLin& w, const bf16* x, int M, bf16* yb, float* yf, void* wscr, int ld_y = 0, int y_off = 0, bool x_already_h = false) {
 #if defined(STRATA_USE_HIP)
-        (void)w; (void)x; (void)M; (void)yb; (void)yf; (void)wscr;
-        return false;
+        static const bool hip_f16_on = !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
+        if (!hip_f16_on || arch.cls != ncx::ArchClass::RDNA2 || !w.is_iq() || !xs.h || !wscr || M <= 8 || M > Tcap || w.K > 12288 || (w.K & 7))
+            return false;
+        const size_t h_cap = (size_t)Tcap * TOPK * IDIM;
+        const size_t a16_off = ((((size_t)M * (size_t)w.K + 1u) / 2u) + 15u) & ~(size_t)15u;
+        if (a16_off >= h_cap) return false;
+        __half* a16 = reinterpret_cast<__half*>(xs.h);
+        __half* c16 = reinterpret_cast<__half*>(xs.h + a16_off);
+        const size_t c16_cap = (h_cap - a16_off) * 2u;
+        __half* w16 = reinterpret_cast<__half*>(wscr);
+        ncx::launch_decode_iq_h(w.code, w.raw, w.N, w.K, w16, st);
+        if (!x_already_h) ncx::launch_bf16_to_h(x, a16, (size_t)M * w.K, st);
+        cublasSetStream(cb, st);
+        const float one = 1.0f, zero = 0.0f;
+        const int nsl = (int)std::min<size_t>((size_t)w.N, (c16_cap / (size_t)M) & ~(size_t)7);
+        const int out_stride = ld_y > 0 ? ld_y : w.N;
+        if (nsl <= 0) return false;
+        for (int n0 = 0; n0 < w.N; n0 += nsl) {
+            const int nn = std::min(nsl, w.N - n0);
+            const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, w.K, &one, w16 + (size_t)n0 * w.K, CUDA_R_16F, w.K, a16, CUDA_R_16F, w.K, &zero,
+                                                  c16, CUDA_R_16F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 trunk GEMM failed (%d)\n", (int)s); std::exit(2); }
+            if (yb) ncx::launch_slice_out_h_bf16(c16, M, nn, out_stride, y_off + n0, yb, st);
+            else ncx::launch_slice_out_h_f32(c16, M, nn, out_stride, y_off + n0, yf, st);
+        }
+        return true;
 #else
         __half* a16 = xs.a ? reinterpret_cast<__half*>(xs.a) : d_a16;
         float* c32 = xs.h ? xs.h : d_c32;
@@ -4099,8 +4154,11 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             if (source_home(g) == HOME_PINNED) pinned_miss.push_back(e);
             else non_pinned.push_back(e);
         }
-        // Coldest misses compute in place on CPU (zero PCIe stall); overflow hottest misses (if any) go to GPU copy+compute.
+        // Coldest single-token misses compute in place on CPU (minimal CPU work, zero PCIe stall);
+        // multi-token shared misses & hotter misses go to GPU PCIe copy+compute (1 PCIe copy serves 2..4 tokens!).
         std::sort(pinned_miss.begin(), pinned_miss.end(), [&](int a, int b) {
+            const size_t ca = by_e[(size_t)a].size(), cb = by_e[(size_t)b].size();
+            if (ca != cb) return ca < cb;
             return tier.heat[(size_t)(base_g + a)] < tier.heat[(size_t)(base_g + b)];
         });
         for (int e : non_pinned) {
@@ -4450,7 +4508,6 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
     pmark("g_pre");
     auto run_in = [&](bf16* dst) {
         if (g.split_in) {
-#if !defined(STRATA_USE_HIP)
             if (T <= 8 && g.w_in_parts[0].is_iq() && g.w_in_parts[1].is_iq() && g.w_in_parts[2].is_iq() &&
                 g.w_in_parts[3].is_iq() && g.w_in_parts[4].bf && g.w_in_parts[5].bf) {
                 const int codes[4] = {g.w_in_parts[0].code, g.w_in_parts[1].code, g.w_in_parts[2].code, g.w_in_parts[3].code};
@@ -4458,7 +4515,6 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
                 const int ns[4] = {DQ, DK, DV, DG};
                 ncx::launch_gdp_in_iq6(codes, raws, ns, g.w_in_parts[4].bf, DD, g.w_in_parts[5].bf, DB, d_normed, T, H, dst, st);
             } else
-#endif
             if (T == 1) {
                 qlin(g.w_in_parts[0], d_normed, 1, dst);
                 qlin(g.w_in_parts[1], d_normed, 1, dst + DQ);
@@ -4467,6 +4523,22 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
                 qlin(g.w_in_parts[4], d_normed, 1, dst + DQ + DK + DV + DG);
                 qlin(g.w_in_parts[5], d_normed, 1, dst + DQ + DK + DV + DG + DD);
             } else {
+#if defined(STRATA_USE_HIP)
+                if (arch.cls == ncx::ArchClass::RDNA2 && T > 8 && T <= Tcap && xs.h &&
+                    g.w_in_parts[0].is_iq() && g.w_in_parts[1].is_iq() && g.w_in_parts[2].is_iq() &&
+                    g.w_in_parts[3].is_iq() && g.w_in_parts[4].bf && g.w_in_parts[5].bf) {
+                    if (!d_wscratch) d_wscratch = dalloc<bf16>(wscratch_elems);
+                    const int ld_f = DQ + DK + DV + DG + DD + DB;
+                    if (trunk_f16(g.w_in_parts[0], d_normed, T, dst, nullptr, d_wscratch, ld_f, 0, false) &&
+                        trunk_f16(g.w_in_parts[1], d_normed, T, dst, nullptr, d_wscratch, ld_f, DQ, true) &&
+                        trunk_f16(g.w_in_parts[2], d_normed, T, dst, nullptr, d_wscratch, ld_f, DQ + DK, true) &&
+                        trunk_f16(g.w_in_parts[3], d_normed, T, dst, nullptr, d_wscratch, ld_f, DQ + DK + DV, true)) {
+                        bf16_linear(d_normed, g.w_in_parts[4].bf, dst, T, DD, H, ld_f, DQ + DK + DV + DG);
+                        bf16_linear(d_normed, g.w_in_parts[5].bf, dst, T, DB, H, ld_f, DQ + DK + DV + DG + DD);
+                        return;
+                    }
+                }
+#endif
                 qlin(g.w_in_parts[0], d_normed, T, d_gdp_q);
                 qlin(g.w_in_parts[1], d_normed, T, d_gdp_k);
                 qlin(g.w_in_parts[2], d_normed, T, d_gdp_v);
@@ -4645,7 +4717,7 @@ void Engine::forward(const int* ids, int T) {
     int bi = 0;
     static const int dbgp = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;  // timing probes: 4 = no GDP layers, 8 = no shared experts, 16 = no router/down/up of the routed branch
     static const bool wstep_env = !std::getenv("NCX_WIDE_STEP") || std::atoi(std::getenv("NCX_WIDE_STEP")) != 0;
-    const bool use_wstep = !pack.is_gguf && wstep_env && T <= 8 && R == 3 && (H & 3) == 0 && taps_dir.empty() && !tap_cb && !sub_cb && !fuse_decode_ok(T) && dbgp == 0 && !spec_on;
+    const bool use_wstep = wstep_env && T <= 8 && R == 3 && (H & 3) == 0 && taps_dir.empty() && !tap_cb && !sub_cb && !fuse_decode_ok(T) && dbgp == 0 && !spec_on;
     struct PendingWrite {
         const bf16* u0 = nullptr;
         const bf16* u1 = nullptr;
@@ -4661,7 +4733,7 @@ void Engine::forward(const int* ids, int T) {
     auto flush_wstep = [&](const float* rp0, const bf16* nw0, bf16* out0,
                            const float* rp1, const bf16* nw1, bf16* out1) {
         ncx::launch_wide_step(d_streams, pw.u0, pw.u1, pw.wp, pw.rp, MAX_FORGET,
-                              rp0, nw0, out0, rp1, nw1, out1, T, H, EPS, st);
+                              rp0, nw0, out0, rp1, nw1, out1, T, H, EPS, st, pack.is_gguf);
         pw = {};
     };
     bool rd_wait = false;
@@ -4678,7 +4750,7 @@ void Engine::forward(const int* ids, int T) {
         if (use_wstep && fuse_ffn_read) {
             qlin(wo, m_in, T, d_mixer);
             ncx::launch_wide_step(d_streams, d_mixer, nullptr, l.a_write, l.a_ret, MAX_FORGET,
-                                  l.f_read, l.ffn_norm, d_ffn_in, nullptr, nullptr, nullptr, T, H, EPS, st);
+                                  l.f_read, l.ffn_norm, d_ffn_in, nullptr, nullptr, nullptr, T, H, EPS, st, pack.is_gguf);
             ffn_in_ready = true;
         } else if (use_wstep && l.ffn == 0) {
             qlin(wo, m_in, T, d_mixer);
