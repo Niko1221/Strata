@@ -665,13 +665,14 @@ constexpr int kGuRW = 1, kDnRW = 2;   // rows a warp: gate / up (n_embd 5120: 10
 
 // grid (n_ff / (8 RW), groups): RW rows of the gate and of the up a warp, NE of the group's entries a pass (each
 // sub-block decoded once for them) -> h = the clamped swiglu
-template <int T, int NE, int RW = kGuRW>
+template <int T, int NE, int RW = kGuRW, bool lean = false>
 __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int groups) {
     constexpr int LPR = 32 / RW;
     constexpr int kBPS = kSB<T>, kStep = LPR / kBPS;   // sub-blocks a block; blocks a lane steps
     static_assert(LPR % kBPS == 0, "a lane keeps one sub-block position");
     __shared__ __align__(16) uint32_t tab[kTabWords<T>];
     __shared__ int es[NE], xr[NE];
+    int local[NE];
     bool loaded = false;   // (the codebook once a block, when its first live item comes: a block of empty groups leaves at once)
     const int lane32 = threadIdx.x & 31;
     const size_t rb = row_bytes_t<T>(a.n_embd);
@@ -682,9 +683,15 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
     const uint8_t* blob;
     int m0, m1;
     if (!group(a, grp, blob, m0, m1)) continue;   // (uniform)
-    if (!loaded) { load_tab_fast<T>(tab); loaded = true; }
+    if (!loaded) { load_tab_fast<T>(tab); if constexpr (lean) __syncthreads(); loaded = true; }
     for (int mm = m0; mm < m1; mm += NE) {
         const int ne = min(NE, m1 - mm);
+        if constexpr (lean) {
+            // Uniform reads, no block barrier per item. The codebook is immutable.
+            #pragma unroll
+            for (int u=0; u<NE; ++u)
+                local[u] = u < ne ? a.grp_ent[mm + u] : 0;
+        } else {
         __syncthreads();
         if ((int) threadIdx.x < ne) {
             const int e = a.grp_ptr != nullptr ? a.grp_ent[mm + threadIdx.x] : mm + threadIdx.x;
@@ -692,6 +699,7 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
             xr[threadIdx.x] = a.grp_ptr != nullptr ? e >> 3 : 0;
         }
         __syncthreads();
+        }
         {
             const int row = (tile * kWarps + (threadIdx.x >> 5)) * RW + lane32 / LPR, lane = lane32 % LPR;
             const int ib0 = lane & (kBPS - 1), blk0 = lane / kBPS;
@@ -709,9 +717,9 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
 #pragma unroll
                 for (int i = 0; i < NE; ++i)
                     if (i < ne) {
-                        const int4* xp = (const int4*) (a.xq + (size_t) xr[i] * a.n_embd + (size_t) kb * 32);
+                        const int4* xp = (const int4*) (a.xq + (size_t) (lean ? (local[i] >> 3) : xr[i]) * a.n_embd + (size_t) kb * 32);
                         const int4 xa = xp[0], xb = xp[1];
-                        const float dx = a.xd[(size_t) xr[i] * nsb + kb];
+                        const float dx = a.xd[(size_t) (lean ? (local[i] >> 3) : xr[i]) * nsb + kb];
                         ag[i] = fmaf(dx, sub_dot<T>(sg, xa, xb), ag[i]);
                         au[i] = fmaf(dx, sub_dot<T>(su, xa, xb), au[i]);
                     }
@@ -720,7 +728,7 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
             for (int i = 0; i < NE; ++i)
                 if (i < ne) {
                     const float gv = lanes_sum<RW>(ag[i]), uv = lanes_sum<RW>(au[i]);
-                    if (lane == 0) a.h[(size_t) es[i] * a.n_ff + row] = swiglu(gv, uv, a.limit);
+                    if (lane == 0) a.h[(size_t) (lean ? local[i] : es[i]) * a.n_ff + row] = swiglu(gv, uv, a.limit);
                 }
         }
     }
@@ -728,13 +736,14 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
 }
 
 // grid (n_embd / (8 RW), groups): RW rows of the down a warp for NE entries a pass, against their int8 h -> part
-template <int T, int NE, int RW = kDnRW>
+template <int T, int NE, int RW = kDnRW, bool lean = false>
 __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups) {
     constexpr int LPR = 32 / RW;
     constexpr int kBPS = kSB<T>, kStep = LPR / kBPS;   // sub-blocks a block; blocks a lane steps
     static_assert(LPR % kBPS == 0, "a lane keeps one sub-block position");
     __shared__ __align__(16) uint32_t tab[kTabWords<T>];
     __shared__ int es[NE];
+    int local[NE];
     bool loaded = false;
     const int lane32 = threadIdx.x & 31;
     const int nsb = a.n_ff / 32, nblk = nsb / kBPS;
@@ -744,12 +753,19 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
     const uint8_t* blob;
     int m0, m1;
     if (!group(a, grp, blob, m0, m1)) continue;
-    if (!loaded) { load_tab_fast<T>(tab); loaded = true; }
+    if (!loaded) { load_tab_fast<T>(tab); if constexpr (lean) __syncthreads(); loaded = true; }
     for (int mm = m0; mm < m1; mm += NE) {
         const int ne = min(NE, m1 - mm);
+        if constexpr (lean) {
+            // Uniform reads, no block barrier per item. The codebook is immutable.
+            #pragma unroll
+            for (int u=0; u<NE; ++u)
+                local[u] = u < ne ? a.grp_ent[mm + u] : 0;
+        } else {
         __syncthreads();
         if ((int) threadIdx.x < ne) es[threadIdx.x] = a.grp_ptr != nullptr ? a.grp_ent[mm + threadIdx.x] : mm + threadIdx.x;
         __syncthreads();
+        }
         {
             const int row = (tile * kWarps + (threadIdx.x >> 5)) * RW + lane32 / LPR, lane = lane32 % LPR;
             const int ib0 = lane & (kBPS - 1), blk0 = lane / kBPS;
@@ -764,16 +780,16 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
 #pragma unroll
                 for (int i = 0; i < NE; ++i)
                     if (i < ne) {
-                        const int4* hp = (const int4*) (a.hq + (size_t) es[i] * a.n_ff + (size_t) kb * 32);
+                        const int4* hp = (const int4*) (a.hq + (size_t) (lean ? local[i] : es[i]) * a.n_ff + (size_t) kb * 32);
                         const int4 ha = hp[0], hb = hp[1];
-                        ad[i] = fmaf(a.hd[(size_t) es[i] * nsb + kb], sub_dot<T>(sd, ha, hb), ad[i]);
+                        ad[i] = fmaf(a.hd[(size_t) (lean ? local[i] : es[i]) * nsb + kb], sub_dot<T>(sd, ha, hb), ad[i]);
                     }
             }
 #pragma unroll
             for (int i = 0; i < NE; ++i)
                 if (i < ne) {
                     const float v = lanes_sum<RW>(ad[i]);
-                    if (lane == 0) a.part[(size_t) es[i] * a.n_embd + row] = v;
+                    if (lane == 0) a.part[(size_t) (lean ? local[i] : es[i]) * a.n_embd + row] = v;
                 }
         }
     }
@@ -1433,24 +1449,28 @@ int resident_ctas() {   // (a static a kernel: the occupancy differs by the code
 // they share all the blocks, and a block loads its codebook once.  HIP: a block an item (the full grid).
 template <int T>
 inline int items_grid(int items, int resident) { return std::max(1, std::min(items, resident)); }
-template <int T, int NE>
+template <int T, int NE, bool lean = false>
 void launch_gu(const Args& a, int groups, cudaStream_t s) {
     const int tiles = a.n_ff / (kWarps * kGuRW);
     if constexpr (kPersist<T>)
-        strata_ds4_launch(gate_up_kernel<T, NE>, items_grid<T>(groups * tiles, resident_ctas<gate_up_kernel<T, NE, kGuRW>>()), kThreads, 0, s, a, groups);
+        strata_ds4_launch(gate_up_kernel<T, NE, kGuRW, lean>, items_grid<T>(groups * tiles, resident_ctas<gate_up_kernel<T, NE, kGuRW, lean>>()), kThreads, 0, s, a, groups);
     else
-        strata_ds4_launch(gate_up_kernel<T, NE>, dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
+        strata_ds4_launch(gate_up_kernel<T, NE, kGuRW, lean>, dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
 }
-template <int T, int NE>
+template <int T, int NE, bool lean = false>
 void launch_dn(const Args& a, int groups, cudaStream_t s) {
     const int tiles = a.n_embd / (kWarps * kDnRW);
     if constexpr (kPersist<T>)
-        strata_ds4_launch(down_kernel<T, NE>, items_grid<T>(groups * tiles, resident_ctas<down_kernel<T, NE, kDnRW>>()), kThreads, 0, s, a, groups);
+        strata_ds4_launch(down_kernel<T, NE, kDnRW, lean>, items_grid<T>(groups * tiles, resident_ctas<down_kernel<T, NE, kDnRW, lean>>()), kThreads, 0, s, a, groups);
     else
-        strata_ds4_launch(down_kernel<T, NE>, dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
+        strata_ds4_launch(down_kernel<T, NE, kDnRW, lean>, dim3((unsigned) tiles, (unsigned) groups), kThreads, 0, s, a, groups);
 }
 template <int T>
 void gu_ne(const Args& a, int groups, int ne, cudaStream_t s) {
+    if constexpr (T == kQ1_0 || T == kIQ1_S || T == kIQ1_M || T == kIQ2_XS || T == kIQ2_XXS) {
+        if (a.grp_ptr && a.pack == 1) return launch_gu<T, 1, true>(a, groups, s);
+        if (a.grp_ptr && a.pack == 2) return launch_gu<T, 2, true>(a, groups, s);
+    }
     if (ne <= 1) launch_gu<T, 1>(a, groups, s);
     else if (ne <= 4) launch_gu<T, 4>(a, groups, s);
     else if (ne <= 8) launch_gu<T, 8>(a, groups, s);
@@ -1458,6 +1478,10 @@ void gu_ne(const Args& a, int groups, int ne, cudaStream_t s) {
 }
 template <int T>
 void dn_ne(const Args& a, int groups, int ne, cudaStream_t s) {
+    if constexpr (T == kQ1_0 || T == kIQ1_S || T == kIQ1_M || T == kIQ2_XS || T == kIQ2_XXS) {
+        if (a.grp_ptr && a.pack == 1) return launch_dn<T, 1, true>(a, groups, s);
+        if (a.grp_ptr && a.pack == 2) return launch_dn<T, 2, true>(a, groups, s);
+    }
     if (ne <= 1) launch_dn<T, 1>(a, groups, s);
     else if (ne <= 4) launch_dn<T, 4>(a, groups, s);
     else if (ne <= 8) launch_dn<T, 8>(a, groups, s);

@@ -51,6 +51,7 @@ const char* name(int type);
 /// ..], entry e's input row e >> 3).  x / h as int8 rows with an F32 scale per 32 (xq, xd: rows of n_embd; hq, hd: row e
 /// = entry e, rows of n_ff).
 struct Args {
+    int pack = 0; // optional entries per expert pass for TP4 windows
     const unsigned long long* plan_ptr = nullptr;
     const unsigned long long* grp_ptr = nullptr;
     const int *grp_start = nullptr, *grp_ent = nullptr, *n_groups = nullptr;

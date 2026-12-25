@@ -724,6 +724,19 @@ __global__ void __launch_bounds__(128) mx_combine_kernel(const CombArgs a) {
                 a.sh_out != nullptr ? a.sh_out[(size_t) t * a.n_embd + r] : 0.0f);
 }
 
+// Six resident experts, with the plan order and FP32 roundings of combine().
+__global__ void __launch_bounds__(128) combine6(const CombArgs a) {
+    int t = blockIdx.y, r = blockIdx.x * 128 + threadIdx.x;
+    if (r >= a.n_embd) return;
+    float v = 0.0f;
+    #pragma unroll
+    for (int j=0; j<6; ++j) {
+        int e = t*8 + j;
+        v = __fmaf_rn(a.plan_w[e], a.part[(size_t)e*a.n_embd + r], v);
+    }
+    a.out[(size_t)t*a.out_stride + r] = __fadd_rn(v, a.sh_out[(size_t)t*a.n_embd + r]);
+}
+
 __global__ void mx_wait_kernel(const unsigned* p, unsigned v) {
     if (threadIdx.x != 0) return;
     while (*(volatile const unsigned*) p != v) {
@@ -1561,7 +1574,7 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     check("moe_down");
 }
 
-bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
+bool win_experts(const x3::WinArgs& a, cudaStream_t s, int tune) {
     if (a.T < 1 || a.T > kMaxEnt || !mx_geometry("win_experts", a.k, a.n_embd, a.n_ff) || a.h == nullptr ||
         a.part == nullptr || a.out == nullptr) {
         std::fprintf(stderr, "ds4 gguf win_experts: not covered (T %d)\n", a.T);
@@ -1587,6 +1600,7 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
     iq::Args ia;
     if (!mx) {   // low-bit experts: ds4_iq's kernels on the same groups and scratch
         if (!iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "win_experts")) return false;
+        ia.pack = (tune >> 7) & 3;
         ia.grp_ptr = a.grp_ptr;
         ia.grp_start = a.grp_start;
         ia.grp_ent = a.grp_ent;
@@ -1641,7 +1655,10 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
     if (!::strata::dsv41::metal_host::mx_combine(c.plan_ptr, c.plan_w, c.part, c.cpu_part, c.cpu_stride,
                                                  c.cpu_flag, c.sh_out, c.out, c.out_stride, a.T, c.k, c.n_embd))
 #endif
-    strata_ds4_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), (unsigned) a.T), 128, 0, s, c);
+    if ((tune & 64) && a.k == 6 && !a.cpu_flag && a.sh_out)
+        strata_ds4_launch(combine6, dim3((a.n_embd + 127)/128, a.T), 128, 0, s, c);
+    else
+        strata_ds4_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), (unsigned) a.T), 128, 0, s, c);
     check("win_experts");
     return true;
 }
