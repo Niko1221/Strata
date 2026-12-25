@@ -750,6 +750,22 @@ bool zero_copy_combine_on() {
     return on;
 }
 
+bool peer_fast_moe_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PEER_FAST_MOE");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+bool peer_nvlink_ptx_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PEER_NVLINK_PTX");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 bool one_token_self_commit() {
 #if defined(STRATA_USE_HIP)
     static const bool on = [] {
@@ -3575,7 +3591,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // fallback batch paths pass no q8_1 destination (#1139) and quantize here as without QFUSE.
                 if (!(batch_rec_ ? gdn_q_done : gdn_qfuse)) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 else il_ready = false;
-                mm(wout, bo_ + tb * N, (int) ZV, (int) N);
+                const bool peer_tp_gdn_out = peer_ != nullptr && peer_->valid() && peer_->dense_tp_active() &&
+                                             peer_->tp_recording() &&
+                                             !batch_rec_ && !tree_rec_ &&
+#ifdef STRATA_WITH_LOOP
+                                             !loop_on && !has_gdn_l &&
+#endif
+                                             n >= 1 && n <= strata::kernels::kVerifyMaxT && peer_->can_tp_gdn_out(l);
+                if (peer_tp_gdn_out) {
+                    peer_->run_tp_gdn_out(l, xq_, xil_, il_ready, g_mmvq_il(), bo_ + tb * N, n, cs);
+                } else {
+                    mm(wout, bo_ + tb * N, (int) ZV, (int) N);
+                }
 #ifdef STRATA_WITH_LOOP
                 if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
 #endif
@@ -4154,7 +4181,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                !loop_on && !has_qsa_l &&
 #endif
                                                n >= 1 && n <= strata::kernels::kVerifyMaxT && peer_->can_tp_qsa_q(l);
-                        if (ns == cs && peer_tp_q)
+                        if (ns == cs && !side_proj && peer_tp_q && peer_->can_tp_qsa_kv(l)) {
+                            peer_->run_tp_qsa_qkv(l, xq_, xil_, il_ready, g_mmvq_il(),
+                                                  qfull_ + tb * NH * 2 * HD,
+                                                  kcur_ + tb * NKV * HD,
+                                                  vcur_ + tb * NKV * HD, n, cs);
+                            qsa_qkv_fused = true;
+                        } else if (ns == cs && peer_tp_q)
                             peer_->run_tp_qsa_q(l, xq_, xil_, il_ready, g_mmvq_il(), qfull_ + tb * NH * 2 * HD, n, cs);
                         else if (ns == cs) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
                         else if (q_il) strata::kernels::native_mmvq_il(wq->native_type, wq->native_data, xq_, xil_,
@@ -4694,7 +4727,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 14, grp);
                 if (gate_quantized) il_ready = false;
                 else if (!qsa_gated_q8_done && !qsa_fused_gq) quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
-                mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
+                const bool peer_tp_qsa_o = peer_ != nullptr && peer_->valid() && peer_->dense_tp_active() &&
+                                           peer_->tp_recording() &&
+                                           !batch_rec_ && !tree_rec_ &&
+#ifdef STRATA_WITH_LOOP
+                                           !loop_on && !has_qsa_l &&
+#endif
+                                           n >= 1 && n <= strata::kernels::kVerifyMaxT && peer_->can_tp_qsa_o(l);
+                if (peer_tp_qsa_o) {
+                    peer_->run_tp_qsa_o(l, xq_, xil_, il_ready, g_mmvq_il(), bo_ + tb * N, n, cs);
+                } else {
+                    mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
+                }
 #ifdef STRATA_WITH_LOOP
                 if (has_qsa_l)
                     loop_lora_add(attn32_ + (size_t) tb * NH * HD, (int) (NH * HD), bo_ + (size_t) tb * N, (int) N,
@@ -5013,6 +5057,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             route_tail_renorm(ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n, (int) K, (int) g.n_expert,
                               strata::core::tail_skip_rank(), cs);
         }
+        const bool use_p2p_db_top = peer_nvlink_ && peer_autonomous_ && !batch_rec_ && !ar_on();
+        const bool peer_all_vram = peer_fast_moe_on() && use_p2p_db_top && device_plan_ && !dev_hits && !dev_pcie &&
+                                   !layer_ar_here && hits_.d_res != nullptr && hits_.cache_base != nullptr &&
+                                   remote_opt_ == nullptr && m_bal_ == nullptr;
         if (layer_ar_here) {
 #ifdef STRATA_Q4_OPT
             if (!plan_fused)
@@ -5032,7 +5080,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #ifdef STRATA_WITH_LOOP
             layer_res = doorbell_res_ptr(layer_res, loop_on, pass, fetch_admit_active_);
 #endif
-            if (dev_hits)
+            if (dev_hits || peer_all_vram)
                 resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                                    hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                                    plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);
@@ -5047,7 +5095,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                               hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                               plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
                               ring, cs, nullptr, peer_autonomous_);
-            const bool use_p2p_db = peer_nvlink_ && peer_autonomous_ && !batch_rec_ && !ar_on();
+            const bool use_p2p_db = use_p2p_db_top;
             uint32_t* const r_seq = use_p2p_db ? p2p_seq_ : m_seq_;
             float* const r_x = use_p2p_db ? p2p_x_ : m_x_;
             int32_t* const r_ids = use_p2p_db ? p2p_ids_ : m_ids_;
@@ -5065,7 +5113,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             } else if (remote_opt_ || always_publish_)
                 doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, r_x + tb * N,
                                  r_ids + tb * K, m_w_ + tb * K, r_seq, cs);
-            else {
+            else if (peer_all_vram) {
+                doorbell_publish_res_val(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
+                                         r_x + tb * N, r_ids + tb * K, r_seq, ring, cs, peer_nvlink_ptx_on());
+            } else {
                 doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
                                      r_x + tb * N, r_ids + tb * K, r_seq, cs);
             }
@@ -5329,6 +5380,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
         };
         bool hits_in_combine = false;
+        const bool use_p2p_db_bot = peer_nvlink_ && peer_autonomous_ && !batch_rec_ && !ar_on();
+        const bool peer_all_vram_bot = peer_fast_moe_on() && use_p2p_db_bot && device_plan_ && !dev_hits && !dev_pcie &&
+                                       !layer_ar_here && hits_.d_res != nullptr && hits_.cache_base != nullptr &&
+                                       remote_opt_ == nullptr && m_bal_ == nullptr;
         if (layer_ar_here) {
             strata::dispatch::note(ar_on()
                 ? "experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)"
@@ -5366,7 +5421,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!ac_ran) grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
             }
             stamp(l, 20, grp);
-        } else if (dev_hits) {
+        } else if (dev_hits || peer_all_vram_bot) {
             strata::dispatch::note("experts layer: partial residency, device_hits_plan (--pcie-frac 0: no flagA/flagB spins, no PCIe staging)");
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
@@ -5380,10 +5435,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 note_prio_tail(sh_cs_, -1);
                 cudaEventRecord(ev_join_, sh_cs_);
             }
-            const bool use_p2p_db = peer_nvlink_ && peer_autonomous_ && !batch_rec_ && !ar_on();
+            const bool use_p2p_db = use_p2p_db_bot;
             uint32_t* const r_flag = use_p2p_db ? p2p_flag_ : m_flag_;
             float* const r_ymiss = use_p2p_db ? p2p_ymiss_ : m_ymiss_;
-            const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
+            const bool fuse_rows = !(use_p2p_db && zero_copy_combine_on()) &&
+                                   fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
             const bool combine_hits_ok = !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
                                          native_moe_combine_enabled() && (((uintptr_t) hit_out) & 15u) == 0;
             const bool zc_here = zero_copy_combine_on() && combine_hits_ok && r_ymiss != nullptr && !fuse_rows &&
@@ -5391,7 +5447,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             hits_in_combine = zc_here ||
                               (fuse_hits_on() && combine_hits_ok && n <= lfuse_max_n &&
                                native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n));
-            if (!fuse_rows) wait_flag_ge(r_flag, ring, cs);
+            if (!fuse_rows) {
+                if (use_p2p_db && peer_nvlink_ptx_on()) wait_flag_ge_ptx(r_flag, ring, cs);
+                else wait_flag_ge(r_flag, ring, cs);
+            }
             stamp(l, 23, grp);
             if (zc_here) {
                 // zero-copy combine: combine_k10_vec4_hits reads CPU misses directly from r_ymiss and GPU hits from hit_out
@@ -5539,6 +5598,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
                         wait_flag_ge_stamped(r_flag, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 2, nullptr, cs);
 #endif
+                    else if (use_p2p_db && peer_nvlink_ptx_on())
+                        wait_flag_ge_ptx(r_flag, ring, cs);
                     else
                         wait_flag_ge(r_flag, ring, cs);           // the CPU's share is in the mapped rows
                 }

@@ -36,6 +36,14 @@ static bool g_peer_portable = false;
 void set_peer_portable(bool on) { g_peer_portable = on; }
 bool peer_portable() { return g_peer_portable; }
 
+static bool nvlink_ptx_db_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_PEER_NVLINK_PTX");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
 namespace {
 
 constexpr int64_t H = strata::kernels::cpu::H;
@@ -473,11 +481,20 @@ bool PeerExperts::init_dense_tp(const WeightTable& wt, const ModelGeometry& g, s
     const int64_t HK = g.ssm_k_heads, HV = g.ssm_v_heads, SS = g.ssm_state_size;
     const int64_t C = 2 * HK * SS + HV * SS;
     const int64_t ZV = HV * SS;
-    const int64_t NH = g.n_head, HD = g.head_dim;
+    const int64_t NH = g.n_head, NKV = g.n_head_kv, HD = g.head_dim;
     const int64_t NQ = NH * 2 * HD;
+    const int64_t NK = NKV * HD;
     constexpr int kMaxT = (int) strata::kernels::kVerifyMaxT;
-    const int max_in = (int) N;
-    const int max_y = (int) std::max<int64_t>(C, NQ);
+    const bool tp_out_on = [] {
+        const char* e = std::getenv("STRATA_PEER_TP_OUT");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    const bool tp_kv_on = [] {
+        const char* e = std::getenv("STRATA_PEER_TP_KV");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    const int max_in = (int) std::max<int64_t>({N, tp_out_on ? ZV : 0, tp_out_on ? (NH * HD) : 0});
+    const int max_y = (int) std::max<int64_t>({C, NQ, N});
     auto align256 = [](uint64_t b) { return (b + 255u) & ~255ull; };
     auto check_bytes = [](const WeightRef* w, int n_in, int rows) -> uint64_t {
         if (!w || !w->native_data || w->native_bytes == 0 || rows <= 0) return 0;
@@ -507,15 +524,53 @@ bool PeerExperts::init_dense_tp(const WeightTable& wt, const ModelGeometry& g, s
                 total += align256(zb);
                 n_slices += 2;
             }
+            if (tp_out_on) {
+                const WeightRef* wout = v.get("ssm_out.weight");
+                const int o0_rows = (int) ((N / 2) & ~255);
+                const uint64_t ob0 = check_bytes(wout, (int) ZV, o0_rows);
+                const uint64_t ob1 = check_bytes(wout, (int) ZV, (int) (N - o0_rows));
+                if (ob0 > 0 && ob1 > 0 && ob0 + ob1 == wout->native_bytes) {
+                    copies.push_back({static_cast<const uint8_t*>(wout->native_data) + ob0, total, ob1});
+                    tl.gdn_out = {wout->native_type, (int) ZV, o0_rows, (int) (N - o0_rows), wout->native_data, (const void*) (uintptr_t) total};
+                    total += align256(ob1);
+                    ++n_slices;
+                }
+            }
         } else {
             const WeightRef* wq = v.get("attn_q.weight");
-            const int q0_rows = (int) ((NQ * 53 / 100) & ~255);
+            const WeightRef* wk = tp_kv_on ? v.get("attn_k.weight") : nullptr;
+            const WeightRef* wv = tp_kv_on ? v.get("attn_v.weight") : nullptr;
+            const uint64_t kb = tp_kv_on ? check_bytes(wk, (int) N, (int) NK) : 0;
+            const uint64_t vb = tp_kv_on ? check_bytes(wv, (int) N, (int) NK) : 0;
+            const bool kv_ok = tp_kv_on && kb > 0 && kb == wk->native_bytes && vb > 0 && vb == wv->native_bytes;
+            const int q0_rows = kv_ok ? (int) (((NQ + 2 * NK) / 2) & ~255) : (int) ((NQ * 53 / 100) & ~255);
             const uint64_t qb0 = check_bytes(wq, (int) N, q0_rows), qb1 = check_bytes(wq, (int) N, (int) (NQ - q0_rows));
             if (qb0 > 0 && qb1 > 0 && qb0 + qb1 == wq->native_bytes) {
                 copies.push_back({static_cast<const uint8_t*>(wq->native_data) + qb0, total, qb1});
                 tl.qsa_q = {wq->native_type, (int) N, q0_rows, (int) (NQ - q0_rows), wq->native_data, (const void*) (uintptr_t) total};
                 total += align256(qb1);
                 ++n_slices;
+                if (kv_ok) {
+                    copies.push_back({wk->native_data, total, kb});
+                    tl.qsa_k = {wk->native_type, (int) N, 0, (int) NK, nullptr, (const void*) (uintptr_t) total};
+                    total += align256(kb);
+                    copies.push_back({wv->native_data, total, vb});
+                    tl.qsa_v = {wv->native_type, (int) N, 0, (int) NK, nullptr, (const void*) (uintptr_t) total};
+                    total += align256(vb);
+                    n_slices += 2;
+                }
+            }
+            if (tp_out_on) {
+                const WeightRef* wo = v.get("attn_output.weight");
+                const int o0_rows = (int) ((N / 2) & ~255);
+                const uint64_t ob0 = check_bytes(wo, (int) (NH * HD), o0_rows);
+                const uint64_t ob1 = check_bytes(wo, (int) (NH * HD), (int) (N - o0_rows));
+                if (ob0 > 0 && ob1 > 0 && ob0 + ob1 == wo->native_bytes) {
+                    copies.push_back({static_cast<const uint8_t*>(wo->native_data) + ob0, total, ob1});
+                    tl.qsa_o = {wo->native_type, (int) (NH * HD), o0_rows, (int) (N - o0_rows), wo->native_data, (const void*) (uintptr_t) total};
+                    total += align256(ob1);
+                    ++n_slices;
+                }
             }
         }
     }
@@ -550,7 +605,10 @@ bool PeerExperts::init_dense_tp(const WeightTable& wt, const ModelGeometry& g, s
         }
         if (ok) {
             auto rebase = [&](TpSlice& s) { if (s.type >= 0) s.w1 = base + (uintptr_t) s.w1; };
-            for (auto& tl : layers) { rebase(tl.gdn_qkv); rebase(tl.gdn_z); rebase(tl.qsa_q); }
+            for (auto& tl : layers) {
+                rebase(tl.gdn_qkv); rebase(tl.gdn_z); rebase(tl.gdn_out);
+                rebase(tl.qsa_q); rebase(tl.qsa_k); rebase(tl.qsa_v); rebase(tl.qsa_o);
+            }
         }
     }
     if (!ok) {
@@ -643,14 +701,24 @@ bool PeerExperts::end_tp_record(int par, int sel_long, int ar_off, int T, bool o
         };
         for (const TpStep& st : tp_rec_steps_) {
             const TpLayer& tl = tp_layers_[(size_t) st.layer];
-            strata::kernels::wait_flag_ge(tp_seq_[par], st.seq, tp_stream_);
+            if (nvlink_ptx_db_on()) strata::kernels::wait_flag_ge_ptx(tp_seq_[par], st.seq, tp_stream_);
+            else strata::kernels::wait_flag_ge(tp_seq_[par], st.seq, tp_stream_);
             if (st.kind == 0) {
                 mm_peer(tl.gdn_qkv, st.use_il1, st.dst1, st.n);
                 mm_peer(tl.gdn_z, st.use_il2, st.dst2, st.n);
-            } else {
+            } else if (st.kind == 1) {
                 mm_peer(tl.qsa_q, st.use_il1, st.dst1, st.n);
+            } else if (st.kind == 2) {
+                mm_peer(tl.gdn_out, st.use_il1, st.dst1, st.n);
+            } else if (st.kind == 3) {
+                mm_peer(tl.qsa_o, st.use_il1, st.dst1, st.n);
+            } else if (st.kind == 4) {
+                mm_peer(tl.qsa_q, st.use_il1, st.dst1, st.n);
+                mm_peer(tl.qsa_k, st.use_il2, st.dst2, st.n);
+                mm_peer(tl.qsa_v, st.use_il3, st.dst3, st.n);
             }
-            strata::kernels::signal_stream_done(tp_flag_[par], st.seq, tp_stream_);
+            if (nvlink_ptx_db_on()) strata::kernels::signal_stream_done_ptx(tp_flag_[par], st.seq, tp_stream_);
+            else strata::kernels::signal_stream_done(tp_flag_[par], st.seq, tp_stream_);
         }
         const cudaError_t ee = cudaStreamEndCapture(tp_stream_, &gr);
         ce = (ee == cudaSuccess && gr != nullptr) ? cudaGraphInstantiate(&exec, gr, nullptr, nullptr, 0) : ee;
@@ -757,9 +825,26 @@ bool PeerExperts::can_tp_gdn_qkvz(int64_t layer) const {
            tp_layers_[(size_t) layer].gdn_qkv.type >= 0 && tp_layers_[(size_t) layer].gdn_z.type >= 0;
 }
 
+bool PeerExperts::can_tp_gdn_out(int64_t layer) const {
+    return tp_ready_ && layer >= 0 && (size_t) layer < tp_layers_.size() &&
+           tp_layers_[(size_t) layer].gdn_out.type >= 0;
+}
+
 bool PeerExperts::can_tp_qsa_q(int64_t layer) const {
     return tp_ready_ && layer >= 0 && (size_t) layer < tp_layers_.size() &&
            tp_layers_[(size_t) layer].qsa_q.type >= 0;
+}
+
+bool PeerExperts::can_tp_qsa_kv(int64_t layer) const {
+    return tp_ready_ && layer >= 0 && (size_t) layer < tp_layers_.size() &&
+           tp_layers_[(size_t) layer].qsa_q.type >= 0 &&
+           tp_layers_[(size_t) layer].qsa_k.type >= 0 &&
+           tp_layers_[(size_t) layer].qsa_v.type >= 0;
+}
+
+bool PeerExperts::can_tp_qsa_o(int64_t layer) const {
+    return tp_ready_ && layer >= 0 && (size_t) layer < tp_layers_.size() &&
+           tp_layers_[(size_t) layer].qsa_o.type >= 0;
 }
 
 void PeerExperts::run_tp_gdn_qkvz(int64_t layer, const void* xq0, void* xil0, bool& il_ready, bool use_il,
@@ -779,13 +864,40 @@ void PeerExperts::run_tp_gdn_qkvz(int64_t layer, const void* xq0, void* xil0, bo
     const size_t xil_bytes = ((il_q1 || il_z) && n >= 2) ? strata::kernels::native_q8_1_il_bytes(sq.n_in, n) : 0;
     const uint32_t seq = ++tp_rec_seq_;
     float* const q1_dst = (n == 1) ? (qkv_dev0 + sq.rows0) : tp_y1_;
-    strata::kernels::push_q8_and_signal(xq0, tp_xq_, xq_bytes, xil0, tp_xil_, xil_bytes, tp_seq_[tp_rec_par_], seq, cs0);
-    tp_rec_steps_.push_back({seq, n, 0, layer, il_q1, il_z, q1_dst, z_dev0});
+    if (nvlink_ptx_db_on()) strata::kernels::push_q8_and_signal_ptx(xq0, tp_xq_, xq_bytes, xil0, tp_xil_, xil_bytes, tp_seq_[tp_rec_par_], seq, cs0);
+    else strata::kernels::push_q8_and_signal(xq0, tp_xq_, xq_bytes, xil0, tp_xil_, xil_bytes, tp_seq_[tp_rec_par_], seq, cs0);
+    tp_rec_steps_.push_back({seq, n, 0, layer, il_q1, il_z, false, q1_dst, z_dev0, nullptr});
     float* const q0_dst = (n == 1) ? qkv_dev0 : tp_y0_;
     if (il_q0) strata::kernels::native_mmvq_il(sq.type, sq.w0, xq0, xil0, q0_dst, sq.n_in, sq.rows0, n, cs0);
     else strata::kernels::native_mmvq(sq.type, sq.w0, xq0, q0_dst, sq.n_in, sq.rows0, n, cs0);
-    strata::kernels::wait_flag_ge(tp_flag_[tp_rec_par_], seq, cs0);
+    if (nvlink_ptx_db_on()) strata::kernels::wait_flag_ge_ptx(tp_flag_[tp_rec_par_], seq, cs0);
+    else strata::kernels::wait_flag_ge(tp_flag_[tp_rec_par_], seq, cs0);
     if (n > 1) strata::kernels::concat_halves_f32(qkv_dev0, tp_y0_, tp_y1_, n, sq.rows0, sq.rows1, cs0);
+}
+
+void PeerExperts::run_tp_gdn_out(int64_t layer, const void* xq0, void* xil0, bool& il_ready, bool use_il,
+                                 float* out_dev0, int n, void* stream0) {
+    const TpSlice& s = tp_layers_[(size_t) layer].gdn_out;
+    auto cs0 = static_cast<cudaStream_t>(stream0);
+    const bool il0 = use_il && strata::kernels::native_mmvq_il_supported(s.type, n, s.rows0);
+    const bool il1 = use_il && strata::kernels::native_mmvq_il_supported(s.type, n, s.rows1);
+    if ((il0 || il1) && !il_ready && n >= 2) {
+        strata::kernels::native_q8_1_interleave(xq0, xil0, s.n_in, n, cs0);
+        il_ready = true;
+    }
+    const size_t xq_bytes = strata::kernels::native_q8_1_bytes(s.n_in, n);
+    const size_t xil_bytes = (il1 && n >= 2) ? strata::kernels::native_q8_1_il_bytes(s.n_in, n) : 0;
+    const uint32_t seq = ++tp_rec_seq_;
+    float* const p1_dst = (n == 1) ? (out_dev0 + s.rows0) : tp_y1_;
+    if (nvlink_ptx_db_on()) strata::kernels::push_q8_and_signal_ptx(xq0, tp_xq_, xq_bytes, xil0, tp_xil_, xil_bytes, tp_seq_[tp_rec_par_], seq, cs0);
+    else strata::kernels::push_q8_and_signal(xq0, tp_xq_, xq_bytes, xil0, tp_xil_, xil_bytes, tp_seq_[tp_rec_par_], seq, cs0);
+    tp_rec_steps_.push_back({seq, n, 2, layer, il1, false, false, p1_dst, nullptr, nullptr});
+    float* const p0_dst = (n == 1) ? out_dev0 : tp_y0_;
+    if (il0) strata::kernels::native_mmvq_il(s.type, s.w0, xq0, xil0, p0_dst, s.n_in, s.rows0, n, cs0);
+    else strata::kernels::native_mmvq(s.type, s.w0, xq0, p0_dst, s.n_in, s.rows0, n, cs0);
+    if (nvlink_ptx_db_on()) strata::kernels::wait_flag_ge_ptx(tp_flag_[tp_rec_par_], seq, cs0);
+    else strata::kernels::wait_flag_ge(tp_flag_[tp_rec_par_], seq, cs0);
+    if (n > 1) strata::kernels::concat_halves_f32(out_dev0, tp_y0_, tp_y1_, n, s.rows0, s.rows1, cs0);
 }
 
 void PeerExperts::run_tp_qsa_q(int64_t layer, const void* xq0, void* xil0, bool& il_ready, bool use_il,
@@ -802,12 +914,69 @@ void PeerExperts::run_tp_qsa_q(int64_t layer, const void* xq0, void* xil0, bool&
     const size_t xil_bytes = (il1 && n >= 2) ? strata::kernels::native_q8_1_il_bytes(s.n_in, n) : 0;
     const uint32_t seq = ++tp_rec_seq_;
     float* const p1_dst = (n == 1) ? (out_dev0 + s.rows0) : tp_y1_;
-    strata::kernels::push_q8_and_signal(xq0, tp_xq_, xq_bytes, xil0, tp_xil_, xil_bytes, tp_seq_[tp_rec_par_], seq, cs0);
-    tp_rec_steps_.push_back({seq, n, 1, layer, il1, false, p1_dst, nullptr});
+    if (nvlink_ptx_db_on()) strata::kernels::push_q8_and_signal_ptx(xq0, tp_xq_, xq_bytes, xil0, tp_xil_, xil_bytes, tp_seq_[tp_rec_par_], seq, cs0);
+    else strata::kernels::push_q8_and_signal(xq0, tp_xq_, xq_bytes, xil0, tp_xil_, xil_bytes, tp_seq_[tp_rec_par_], seq, cs0);
+    tp_rec_steps_.push_back({seq, n, 1, layer, il1, false, false, p1_dst, nullptr, nullptr});
     float* const p0_dst = (n == 1) ? out_dev0 : tp_y0_;
     if (il0) strata::kernels::native_mmvq_il(s.type, s.w0, xq0, xil0, p0_dst, s.n_in, s.rows0, n, cs0);
     else strata::kernels::native_mmvq(s.type, s.w0, xq0, p0_dst, s.n_in, s.rows0, n, cs0);
-    strata::kernels::wait_flag_ge(tp_flag_[tp_rec_par_], seq, cs0);
+    if (nvlink_ptx_db_on()) strata::kernels::wait_flag_ge_ptx(tp_flag_[tp_rec_par_], seq, cs0);
+    else strata::kernels::wait_flag_ge(tp_flag_[tp_rec_par_], seq, cs0);
+    if (n > 1) strata::kernels::concat_halves_f32(out_dev0, tp_y0_, tp_y1_, n, s.rows0, s.rows1, cs0);
+}
+
+void PeerExperts::run_tp_qsa_qkv(int64_t layer, const void* xq0, void* xil0, bool& il_ready, bool use_il,
+                                 float* q_dev0, float* k_dev0, float* v_dev0, int n, void* stream0) {
+    const TpLayer& tl = tp_layers_[(size_t) layer];
+    const TpSlice& sq = tl.qsa_q;
+    const TpSlice& sk = tl.qsa_k;
+    const TpSlice& sv = tl.qsa_v;
+    auto cs0 = static_cast<cudaStream_t>(stream0);
+    const bool il_q0 = use_il && strata::kernels::native_mmvq_il_supported(sq.type, n, sq.rows0);
+    const bool il_q1 = use_il && strata::kernels::native_mmvq_il_supported(sq.type, n, sq.rows1);
+    const bool il_k = use_il && strata::kernels::native_mmvq_il_supported(sk.type, n, sk.rows1);
+    const bool il_v = use_il && strata::kernels::native_mmvq_il_supported(sv.type, n, sv.rows1);
+    if ((il_q0 || il_q1 || il_k || il_v) && !il_ready && n >= 2) {
+        strata::kernels::native_q8_1_interleave(xq0, xil0, sq.n_in, n, cs0);
+        il_ready = true;
+    }
+    const size_t xq_bytes = strata::kernels::native_q8_1_bytes(sq.n_in, n);
+    const size_t xil_bytes = ((il_q1 || il_k || il_v) && n >= 2) ? strata::kernels::native_q8_1_il_bytes(sq.n_in, n) : 0;
+    const uint32_t seq = ++tp_rec_seq_;
+    float* const q1_dst = (n == 1) ? (q_dev0 + sq.rows0) : tp_y1_;
+    if (nvlink_ptx_db_on()) strata::kernels::push_q8_and_signal_ptx(xq0, tp_xq_, xq_bytes, xil0, tp_xil_, xil_bytes, tp_seq_[tp_rec_par_], seq, cs0);
+    else strata::kernels::push_q8_and_signal(xq0, tp_xq_, xq_bytes, xil0, tp_xil_, xil_bytes, tp_seq_[tp_rec_par_], seq, cs0);
+    tp_rec_steps_.push_back({seq, n, 4, layer, il_q1, il_k, il_v, q1_dst, k_dev0, v_dev0});
+    float* const q0_dst = (n == 1) ? q_dev0 : tp_y0_;
+    if (il_q0) strata::kernels::native_mmvq_il(sq.type, sq.w0, xq0, xil0, q0_dst, sq.n_in, sq.rows0, n, cs0);
+    else strata::kernels::native_mmvq(sq.type, sq.w0, xq0, q0_dst, sq.n_in, sq.rows0, n, cs0);
+    if (nvlink_ptx_db_on()) strata::kernels::wait_flag_ge_ptx(tp_flag_[tp_rec_par_], seq, cs0);
+    else strata::kernels::wait_flag_ge(tp_flag_[tp_rec_par_], seq, cs0);
+    if (n > 1) strata::kernels::concat_halves_f32(q_dev0, tp_y0_, tp_y1_, n, sq.rows0, sq.rows1, cs0);
+}
+
+void PeerExperts::run_tp_qsa_o(int64_t layer, const void* xq0, void* xil0, bool& il_ready, bool use_il,
+                               float* out_dev0, int n, void* stream0) {
+    const TpSlice& s = tp_layers_[(size_t) layer].qsa_o;
+    auto cs0 = static_cast<cudaStream_t>(stream0);
+    const bool il0 = use_il && strata::kernels::native_mmvq_il_supported(s.type, n, s.rows0);
+    const bool il1 = use_il && strata::kernels::native_mmvq_il_supported(s.type, n, s.rows1);
+    if ((il0 || il1) && !il_ready && n >= 2) {
+        strata::kernels::native_q8_1_interleave(xq0, xil0, s.n_in, n, cs0);
+        il_ready = true;
+    }
+    const size_t xq_bytes = strata::kernels::native_q8_1_bytes(s.n_in, n);
+    const size_t xil_bytes = (il1 && n >= 2) ? strata::kernels::native_q8_1_il_bytes(s.n_in, n) : 0;
+    const uint32_t seq = ++tp_rec_seq_;
+    float* const p1_dst = (n == 1) ? (out_dev0 + s.rows0) : tp_y1_;
+    if (nvlink_ptx_db_on()) strata::kernels::push_q8_and_signal_ptx(xq0, tp_xq_, xq_bytes, xil0, tp_xil_, xil_bytes, tp_seq_[tp_rec_par_], seq, cs0);
+    else strata::kernels::push_q8_and_signal(xq0, tp_xq_, xq_bytes, xil0, tp_xil_, xil_bytes, tp_seq_[tp_rec_par_], seq, cs0);
+    tp_rec_steps_.push_back({seq, n, 3, layer, il1, false, false, p1_dst, nullptr, nullptr});
+    float* const p0_dst = (n == 1) ? out_dev0 : tp_y0_;
+    if (il0) strata::kernels::native_mmvq_il(s.type, s.w0, xq0, xil0, p0_dst, s.n_in, s.rows0, n, cs0);
+    else strata::kernels::native_mmvq(s.type, s.w0, xq0, p0_dst, s.n_in, s.rows0, n, cs0);
+    if (nvlink_ptx_db_on()) strata::kernels::wait_flag_ge_ptx(tp_flag_[tp_rec_par_], seq, cs0);
+    else strata::kernels::wait_flag_ge(tp_flag_[tp_rec_par_], seq, cs0);
     if (n > 1) strata::kernels::concat_halves_f32(out_dev0, tp_y0_, tp_y1_, n, s.rows0, s.rows1, cs0);
 }
 
@@ -859,7 +1028,8 @@ bool PeerExperts::launch_window(int par, int64_t lb, int64_t le, int T, int k, u
 
             const auto& f = lay.fmt[(size_t) l];
 
-            strata::kernels::wait_flag_ge(d_seq, want, s);
+            if (nvlink_ptx_db_on()) strata::kernels::wait_flag_ge_ptx(d_seq, want, s);
+            else strata::kernels::wait_flag_ge(d_seq, want, s);
 
             PeerPlanDevice* pl = d_plans_ + (step % 256);
             strata::kernels::peer_plan(

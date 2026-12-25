@@ -128,10 +128,19 @@ public:
     bool wait_release_drained(int timeout_ms);
     bool launch_tp_window(int par, int sel_long, int ar_off, int T);
     bool can_tp_gdn_qkvz(int64_t layer) const;
+    bool can_tp_gdn_out(int64_t layer) const;
     bool can_tp_qsa_q(int64_t layer) const;
+    bool can_tp_qsa_kv(int64_t layer) const;
+    bool can_tp_qsa_o(int64_t layer) const;
     void run_tp_gdn_qkvz(int64_t layer, const void* xq0, void* xil0, bool& il_ready, bool use_il,
                          float* qkv_dev0, float* z_dev0, int n, void* stream0);
+    void run_tp_gdn_out(int64_t layer, const void* xq0, void* xil0, bool& il_ready, bool use_il,
+                        float* out_dev0, int n, void* stream0);
     void run_tp_qsa_q(int64_t layer, const void* xq0, void* xil0, bool& il_ready, bool use_il,
+                      float* out_dev0, int n, void* stream0);
+    void run_tp_qsa_qkv(int64_t layer, const void* xq0, void* xil0, bool& il_ready, bool use_il,
+                        float* q_dev0, float* k_dev0, float* v_dev0, int n, void* stream0);
+    void run_tp_qsa_o(int64_t layer, const void* xq0, void* xil0, bool& il_ready, bool use_il,
                       float* out_dev0, int n, void* stream0);
     bool launch_window(int par, int64_t lb, int64_t le, int T, int k, uint32_t want_flag_start, int G = 1);    bool autonomous() const { return autonomous_; }
     void set_autonomous(bool on) { autonomous_ = on; }
@@ -213,14 +222,15 @@ private:
         const void* w1 = nullptr;
     };
     struct TpLayer {
-        TpSlice gdn_qkv, gdn_z, qsa_q;
+        TpSlice gdn_qkv, gdn_z, gdn_out;
+        TpSlice qsa_q, qsa_k, qsa_v, qsa_o;
     };
     struct TpStep {
         uint32_t seq = 0;
-        int n = 0, kind = 0;   // 0=gdn_qkvz, 1=qsa_q
+        int n = 0, kind = 0;   // 0=gdn_qkvz, 1=qsa_q, 2=gdn_out, 3=qsa_o, 4=qsa_qkv
         int64_t layer = 0;
-        bool use_il1 = false, use_il2 = false;
-        float *dst1 = nullptr, *dst2 = nullptr;
+        bool use_il1 = false, use_il2 = false, use_il3 = false;
+        float *dst1 = nullptr, *dst2 = nullptr, *dst3 = nullptr;
     };
     struct TpGraphEntry {
         int par = 0, sel_long = 0, ar_off = 0, T = 0;
