@@ -222,8 +222,7 @@ class _MockServerHarness:
                     raise RuntimeError(f"server exited early ({self.proc.returncode}):\n{out}")
                 time.sleep(0.1)
         self.__exit__(None, None, None)
-        out = self.proc.stdout.read() if self.proc.stdout else ""
-        raise RuntimeError(f"server did not become healthy in time:\n{out}")
+        raise RuntimeError(f"server did not become healthy in time:\n{self.output}")
 
     def __exit__(self, *_exc):
         if self.proc is None:
@@ -235,13 +234,11 @@ class _MockServerHarness:
         finally:
             if self.proc.poll() is None:
                 self.proc.terminate()
-                try:
-                    self.proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    self.proc.kill()
-                    self.proc.wait(timeout=5)
-            if self.proc.stdout is not None and self.healthy:
-                self.proc.stdout.close()
+            try:
+                self.output, _ = self.proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.output, _ = self.proc.communicate(timeout=5)
 
 
 
