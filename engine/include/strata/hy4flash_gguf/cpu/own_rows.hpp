@@ -31,8 +31,10 @@
 
 namespace strata::hy4_flash::cpu::own_rows {
 
-/// GGUF type ids of the weight formats the Hy4 experts use.
-inline constexpr int kTypeQ8_0 = 8, kTypeQ3_K = 11, kTypeQ4_K = 12, kTypeQ6_K = 14, kTypeIQ2_XXS = 16, kTypeIQ3_XXS = 18;
+/// GGUF type ids of the weight formats the Hy4 experts use (full 15-format coverage).
+inline constexpr int kTypeQ8_0 = 8, kTypeQ2_K = 10, kTypeQ3_K = 11, kTypeQ4_K = 12, kTypeQ5_K = 13, kTypeQ6_K = 14,
+                     kTypeIQ2_XXS = 16, kTypeIQ2_XS = 17, kTypeIQ3_XXS = 18, kTypeIQ4_NL = 20, kTypeIQ3_S = 21,
+                     kTypeIQ2_S = 22, kTypeIQ4_XS = 23, kTypeMXFP4 = 39, kTypeNVFP4 = 40;
 /// Tokens (activation rows) one kernel call shares a weight row between; more are handled in chunks of this many.
 inline constexpr int kMaxTokens = 8;
 
@@ -52,6 +54,9 @@ using DotRowsFn = void (*)(const std::uint8_t* w, std::size_t row_bytes, std::in
 /// Rule E: k floats (a multiple of 32) -> k/32 ActBlocks at `out`.
 using QuantFn = void (*)(const float* x, std::int64_t k, void* out);
 
+/// Scalar fallback dispatcher for extended quant formats (Q2_K, Q5_K, IQ2_XS, IQ2_S, IQ3_S, IQ4_NL, IQ4_XS, MXFP4, NVFP4).
+DotRowsFn extra_rows_scalar(int type);
+
 struct Kernels {
     Tier tier;
     const char* name;
@@ -62,9 +67,12 @@ struct Kernels {
             case kTypeQ3_K: return q3k;
             case kTypeQ4_K: return q4k;
             case kTypeQ6_K: return q6k;
+            case kTypeQ8_0: return q8_0;
             case kTypeIQ2_XXS: return iq2_xxs;
             case kTypeIQ3_XXS: return iq3_xxs;
-            default: return q8_0;
+            default:
+                if (DotRowsFn fn = extra_rows_scalar(type)) return fn;
+                return q8_0;
         }
     }
 };

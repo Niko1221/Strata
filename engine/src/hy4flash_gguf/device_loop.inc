@@ -144,8 +144,12 @@ bool forward_device_loop(DenseResidency& dense,KvCache& cache,const Geometry& g,
                     if(!engram_row_ids(hp,r.host->token,pos,r.host->previous,nullptr,T,ids,valid,error))throw std::runtime_error(error);
                     auto* rows=r.pinned+(size_t)il*T*cols*dim;auto* val=r.pinned+row_count+(size_t)il*T*cols;
                     std::copy(valid.begin(),valid.end(),val);
-                    for(int j=0;j<T*cols;++j){const auto* raw=static_cast<const uint8_t*>(gg.at(gg.data_start()+table->offset+(uint64_t)ids[j]*dim,dim));
-                        if(!raw)throw std::runtime_error("loop Engram mapping unavailable");dequant_f8_e4m3_row(raw,dim,rows+j*dim);}
+                    const size_t engram_rb=(table->type==43)?size_t(dim):(table->type==20)?size_t(dim/32)*18:size_t(dim/32)*34;
+                    for(int j=0;j<T*cols;++j){const auto* raw=static_cast<const uint8_t*>(gg.at(gg.data_start()+table->offset+(uint64_t)ids[j]*engram_rb,engram_rb));
+                        if(!raw)throw std::runtime_error("loop Engram mapping unavailable");
+                        if(table->type==43)dequant_f8_e4m3_row(raw,dim,rows+j*dim);
+                        else if(table->type==20)dequant_iq4_nl_row(raw,dim,rows+j*dim);
+                        else dequant_q8_0_row(raw,dim,rows+j*dim);}
                     ck(cudaMemcpyAsync(w.async_engram_rows[il].p,rows,(size_t)T*cols*dim*4,cudaMemcpyHostToDevice,r.copy));
                     ck(cudaMemcpyAsync(w.async_engram_valid[il].p,val,(size_t)T*cols*4,cudaMemcpyHostToDevice,r.copy));
                 }
