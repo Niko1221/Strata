@@ -15,6 +15,10 @@
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "../prefill/qsa_prefill_batch.hpp"
+#ifdef STRATA_FN_QSA_12
+#include "strata/kernels/qsa_prompt_attn_esimd.hpp"
+#include "strata/sycl_queue.hpp"
+#endif
 #ifdef STRATA_SYCL_TLA_ATTN
 #include "strata/prefill/kernels.hpp"
 #include "strata/kernels/rope_scaling.hpp"
@@ -135,7 +139,7 @@ bool pipeline_parity(const k::QsaShapes& shapes, const k::QsaAttnPools& pools,
 }
 #endif
 
-int run(int fmt, int64_t ctx, int64_t nq, int reps, bool bmg_default = false, bool pipeline = false) {   // fmt 1 int8, 0 fp16, 2 q4_0
+int run(int fmt, int64_t ctx, int64_t nq, int reps, bool bmg_default = false, bool pipeline = false, bool esimd_order = false) {   // fmt 1 int8, 0 fp16, 2 q4_0
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
     if (fmt == 2) {   // mode 4 (Q4_0 KV) runs on sm_80 and newer only: below that the dispatcher keeps the old kernel
         int dev = 0, major = 0;
@@ -180,6 +184,12 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps, bool bmg_default = false, bo
         for (auto& x : vq) x = (int8_t) code(rng);
         for (auto& x : ks) x = f2h(sc(rng));
         for (auto& x : vs) x = f2h(sc(rng));
+        // Make some V channels coherent across cells. With uniform random
+        // signs the high dot rarely reaches the FP32 rounding boundary.
+        if (esimd_order) {
+            for (auto& x : kq) x /= 8;
+            for (size_t i = 0; i < vq.size(); i += 16) vq[i] = 120 + i / HD % 8;
+        }
     } else {
         kh.resize(rows * HD); vh.resize(rows * HD);
         for (auto& x : kh) x = f2h(nd(rng) * 1.5f);
@@ -317,6 +327,40 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps, bool bmg_default = false, bo
     const int32_t* d_ids = up(ids);
     const int32_t* d_steps = up(steps);
     const float* d_q = up(q);
+#ifdef STRATA_FN_QSA_12
+    if (esimd_order) {
+        auto& queue = dpct::get_in_order_queue();
+        std::vector<float> reference(q.size()), paired(q.size());
+        float* result = sycl::malloc_device<float>(q.size(), queue);
+        auto evaluate = [&](const char* debug, std::vector<float>& dest) {
+            // A nonzero debug setting keeps the generic implementation.
+            // Bit 0 does not change its arithmetic or its load path.
+#ifdef _WIN32
+            if (_putenv_s("STRATA_ESIMD_DBG", debug)) return false;
+#else
+            if (setenv("STRATA_ESIMD_DBG", debug, 1)) return false;
+#endif
+            queue.memset(result, 0xff, dest.size() * sizeof(float));
+            if (!k::qsa_prompt_attn_esimd(d_q, pl, d_ids, d_steps, cap, s, result, nq, &queue)) return false;
+            queue.memcpy(dest.data(), result, dest.size() * sizeof(float)).wait_and_throw();
+            return std::all_of(dest.begin(), dest.end(), [](float x) { return std::isfinite(x); });
+        };
+        const bool ran = result && evaluate("1", reference) && evaluate("0", paired);
+        queue.wait_and_throw();
+        const bool same = ran && !std::memcmp(reference.data(), paired.data(), q.size() * sizeof(float));
+        std::printf("ESIMD FP32 output, %zu values, %s\n", q.size(), same ? "identical" : "FAILED");
+        sycl::free(result, queue);
+        sycl::free((void*)d_q, queue);
+        sycl::free((void*)d_ids, queue);
+        sycl::free((void*)d_steps, queue);
+        sycl::free((void*)pl.page_table, queue);
+        sycl::free((void*)pl.k_q, queue);
+        sycl::free((void*)pl.v_q, queue);
+        sycl::free((void*)pl.k_scale, queue);
+        sycl::free((void*)pl.v_scale, queue);
+        return same ? 0 : 1;
+    }
+#endif
     float *d_old = nullptr, *d_new = nullptr, *scratch = nullptr;
     const int64_t batch = 32;
     ck(DPCT_CHECK_ERROR(d_old = (float *)sycl::malloc_device(
@@ -563,6 +607,13 @@ int main(int argc, char** argv) {
     const int64_t nq = argc > 2 ? std::atoll(argv[2]) : 2048;
     const int reps = argc > 3 ? std::atoi(argv[3]) : 5;
     const bool int8_only = argc > 4 && std::strcmp(argv[4], "--int8-only") == 0;
+#ifdef STRATA_FN_QSA_12
+    if (argc > 4 && std::strcmp(argv[4], "--esimd-order") == 0) {
+        const auto dev = dpct::get_in_order_queue().get_device();
+        if (strata::intel_gpu_gen(dev) != strata::IntelGpuGen::Battlemage || strata::intel_gpu_xe3(dev)) return 77;
+        return run(1, ctx, nq, reps, false, false, true);
+    }
+#endif
     if (bmg_default) {
 #ifdef STRATA_SYCL_TLA_ATTN
         auto& queue = dpct::get_in_order_queue();
