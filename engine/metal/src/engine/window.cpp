@@ -755,6 +755,8 @@ private:
     uint64_t split_hit_layers_ = 0, split_miss_layers_ = 0;
     mtl::Buffer predL_, predL2_;     // 48 x MAXT x 512: layer l + 1's (l + 2's) router logits from layer l's FFN input
     int seg_T_ = 0;
+    ArenaMem arena_mem_{};
+    bool arena_mem_valid_ = false;
     bool stream_arena(std::string& err);
     double run_ds(Cached& c);
     double run_segs(const std::vector<mtl::Dispatch>& ds, const std::vector<int>& cuts);
@@ -772,7 +774,7 @@ public:
     int prompt_chunk_rows() const;
     void prompt_region(bool hold) { if (stream_ && st_ && st_->ready()) st_->hold_region(hold); }
     bool stream_release() { return st_ ? st_->release() : resident_release(); }
-    bool stream_refill() { return st_ ? st_->refill() : resident_refill(); }
+    bool stream_refill();
     ExpertStream* arena() { return stream_ && st_ && st_->ready() ? st_.get() : nullptr; }
     // A resident model is the GGUF's own file pages (wrapped without a copy), so giving them back writes nothing.
     // STRATA_METAL_RESIDENT_RELEASE_GB=N gives back the last N GB of the file (0 or unset: all); the refill reads that
@@ -3266,6 +3268,8 @@ namespace {
 Window* g_stream_window = nullptr;
 std::string g_expert_profile;
 std::string g_expert_profile_save;
+int g_vram_reserve_mib = 0;
+bool g_vram_reserve_given = false;
 // What the process holds now, all of it (task_info TASK_VM_INFO): phys_footprint is its anonymous + wired + compressed memory
 // (not the clean file pages it only maps), resident_size is the RSS (those pages too).  Bytes; 0 when the call fails.
 struct ProcMem {
@@ -3349,6 +3353,18 @@ bool Window::stream_arena(std::string& err) {
     am.from_avail = std::getenv("STRATA_METAL_ARENA_FROM_AVAIL") && std::atoi(std::getenv("STRATA_METAL_ARENA_FROM_AVAIL")) != 0;   // the old plan for a Mac under 64 GB (arena_budget.h)
     if (const char* e = std::getenv("STRATA_METAL_LEAVE_SHARE")) am.leave_share = std::atof(e);   // for measuring; the default is kLeaveShare
     am.elastic = arena_elastic_on();
+    // #11259: honor --vram-reserve-mib (and keep 2 GiB default WindowServer/compositor accelerator headroom on
+    // <= 32 GiB unified memory Macs unless --vram-reserve-mib 0 was explicitly requested) so total system IOGPU
+    // allocations never hit recommendedMaxWorkingSetSize and trigger WindowServer OOM / screen flicker.
+    if (g_vram_reserve_given) {
+        am.gpu_reserve = (double) std::max(0, g_vram_reserve_mib) * 1048576.0;
+    } else if ((double) phys < kBigMac) {
+        am.gpu_reserve = 2.0 * 1073741824.0;
+    } else if (g_vram_reserve_mib > 0) {
+        am.gpu_reserve = (double) g_vram_reserve_mib * 1048576.0;
+    }
+    arena_mem_ = am;
+    arena_mem_valid_ = true;
     const double keep = arena_keep(am);
     const double avail = am.available;
     double budget = arena_budget(am);
@@ -3372,10 +3388,10 @@ bool Window::stream_arena(std::string& err) {
         // reserve, against the cap (arena_budget.h: footprint_cap)
         const FootprintPlan fp = footprint_plan(am, budget);
         std::fprintf(stderr, "strata metal stream: planned resident footprint %.1f GB = arena %.1f + %.1f held before it + %.1f "
-                             "reserved for the n-gram table; cap %.1f GB = the lesser of the GPU working set %.1f GB and the RAM "
+                             "reserved for the n-gram table; cap %.1f GB = the lesser of the GPU working set %.1f GB (less %.1f GB reserve) and the RAM "
                              "%.1f GB less %.1f GB left to macOS and its file cache%s\n",
                      fp.total / gb, fp.arena / gb, fp.base / gb, fp.ple / gb, fp.cap / gb, cx_->recommended_working_set() / gb,
-                     phys / gb, (am.phys - fp.cap) / gb,
+                     am.gpu_reserve / gb, phys / gb, (am.phys - fp.cap) / gb,
                      am.arena_gb >= 0 && fp.over() ? " - STRATA_METAL_ARENA_GB is above the cap: kept as set (your choice), but "
                                                      "a Mac that runs short of memory can freeze (watchdog panics seen at 90+ GB "
                                                      "resident of 128)" : "");
@@ -3407,6 +3423,23 @@ bool Window::stream_arena(std::string& err) {
     g_stream_window = this;
     std::atexit(stream_atexit);
     return true;
+}
+
+bool Window::stream_refill() {
+    if (!st_) return resident_refill();
+    if (!arena_mem_valid_) return st_->refill();
+    const ArenaMem am = arena_mem_;
+    auto avail_now = [&]() -> double {
+        vm_statistics64_data_t vs;
+        mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+        if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &cnt) == KERN_SUCCESS) {
+            const double pg = (double) vm_page_size;
+            return arena_avail(vs.free_count * pg, vs.purgeable_count * pg, vs.inactive_count * pg, vs.speculative_count * pg,
+                               vs.external_page_count * pg);
+        }
+        return am.phys - (double) cx_->allocated();
+    };
+    return st_->refill([&](uint64_t step) { return arena_grow(am, avail_now(), (double) step, 0.0); });
 }
 
 void Window::logpos(int Tn, const int32_t* tokens, int64_t pos0, bool head) {
@@ -5931,6 +5964,10 @@ bool mtp_load_pending(Window* w, std::string& err);
 void set_model_shard(const char* shard1) { g_shard1 = shard1 ? shard1 : ""; }
 void set_expert_profile(const char* path) { g_expert_profile = path ? path : ""; }
 void set_expert_profile_save(const char* path) { g_expert_profile_save = path ? path : ""; }
+void set_vram_reserve_mib(int mib, bool given) {
+    g_vram_reserve_mib = mib > 0 ? mib : 0;
+    g_vram_reserve_given = given;
+}
 void save_expert_profile();
 void flush_stream_exit();
 void set_batch_slots(int n) {

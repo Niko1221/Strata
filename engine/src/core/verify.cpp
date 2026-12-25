@@ -1794,7 +1794,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         d_tree_anc_ = b.take<uint32_t>(kTreeCap);
         step_tree_attn_ = b.take<int32_t>(kTreeCap * strata::kernels::kStepCount);
         d_tree_commit_ = b.take<int32_t>(64);
-        hist_snap_ = b.take<float>(T * HS);
+        hist_snap_ = b.take<float>((T + 1) * HS);   // + the history before the window (drop_window)
         if (head_union) {
             // STRATA_PF_ALIAS=1: union non-commit per-layer scratch (Phase A) against head_logits_ (Phase B).
             // All commit-live buffers (qkv_L_, h_L_, gate_L_, beta_L_, idx_raw_L_, tail_snap_, hist_snap_,
@@ -2778,6 +2778,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (grp == 0) {
                 if (ar_on()) wait_flag_ge(m_flag_, 1, cs);
                 copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
+                if (!batch_rec_ && !self_commit) copy_from_mapped(hist_snap_ + (size_t) max_t_ * HS, ss.ple.hist, HS, cs);   // drop_window
             }
             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());
             static const bool ple_batch_env = [] {
@@ -2961,7 +2962,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // above, into mixed_) and before any attention kernel - the Qwen4/RadixArk tap.  The default style taps the layer's completed output
         // in post() instead (df2_tap_gr); each style writes the layer's own tap slot only, so neither can overwrite the other.
 #if defined(STRATA_HAVE_DFLASH2)
+#ifdef STRATA_WITH_LOOP
+        if (tap_on_ && tap_block_ && (!batch_rec_ || tap_batch_) && l >= 0 && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0 &&
+            loop_tap_pass(stp, loop_adapter(), bypass_loaded_)) {
+#else
         if (tap_on_ && tap_block_ && (!batch_rec_ || tap_batch_) && l >= 0 && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
+#endif
             const int64_t nt = (int64_t) tap_layers_.size();
             strata::kernels::df2_tap_rows(mixed_ + (size_t) tb * N, tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N,
                                           nt * N, N, 1, n, cs);
@@ -8115,6 +8121,35 @@ bool Verifier::commit_deferred() const {
         ? batch_self_commits(last_rows_, last_t_)
         : (last_t_ == 1 && !always_publish_ && one_token_self_commit() && !STRATA_QFUSE_BLOCKS_SELF_COMMIT());   // as commit() above
     return !self && (next_ == nullptr || next_->commit_deferred());
+#endif
+}
+
+bool Verifier::drop_window(std::string& err) {
+#if defined(STRATA_GPU_METAL)
+    err = "verify: a Metal window is never dropped";   // commit_deferred() is false there
+    return false;
+#else
+    using namespace strata::kernels;
+    const OnDevice on_device(device_);
+    SessionState& ss = *ss_;
+    const ModelGeometry& g = *g_;
+    const QsaShapes s = shapes_of(g);
+    const int64_t TS = (s.idx_block - 1) * g.idx_key_dim, HS = (int64_t) NG_HIST * NG_HC_DIM;
+    auto tail_back = [&](int64_t qi) { copy_from_mapped(ss.qsa_states[qi].idx_tail, tail_snap_ + (size_t) qi * TS, TS, cs_); };
+#ifdef STRATA_WITH_LOOP   // the commit's own plan
+    for (const LoopStep& stp : cyclic() && !bypass_loaded_ ? cyc_owner_steps() : build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, bypass_loaded_))
+        if (is_qsa_layer(g, stp.layer)) tail_back(stp.qsa_slot);
+#else
+    for (int64_t l = 0, qi = 0; l < le_; ++l) {
+        if (!is_qsa_layer(g, l)) continue;
+        if (l >= lb_) tail_back(qi);
+        ++qi;
+    }
+#endif
+    if (ss.ple.ready() && ple_stage()) copy_from_mapped(ss.ple.hist, hist_snap_ + (size_t) max_t_ * HS, HS, cs_);
+    const cudaError_t e = cudaStreamSynchronize(cs_);
+    if (e != cudaSuccess) { err = std::string("verify: drop window: ") + cudaGetErrorString(e); return false; }
+    return next_ == nullptr || next_->drop_window(err);
 #endif
 }
 

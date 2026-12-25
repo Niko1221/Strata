@@ -10,7 +10,7 @@
 # building for a pre-Ampere arch would produce a binary that runs and is wrong about its own performance, which is
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
-project(strata VERSION 0.1.93 LANGUAGES CXX)
+project(strata VERSION 0.1.94 LANGUAGES CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.
@@ -249,6 +249,18 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(conversation_split_failure_test src/core/conversation_split_failure_test.cpp)
   target_include_directories(conversation_split_failure_test PRIVATE include)
   add_test(NAME conversation_split_failure_test COMMAND conversation_split_failure_test)
+  add_executable(cgroup_mount_test tests/core/cgroup_mount_test.cpp)
+  target_include_directories(cgroup_mount_test PRIVATE include)
+  target_compile_features(cgroup_mount_test PRIVATE cxx_std_17)
+  add_test(NAME cgroup_mount_test COMMAND cgroup_mount_test)
+  add_executable(hc_pad_policy_test tests/prefill/hc_pad_policy_test.cpp)
+  target_include_directories(hc_pad_policy_test PRIVATE include)
+  target_compile_features(hc_pad_policy_test PRIVATE cxx_std_17)
+  add_test(NAME hc_pad_policy_test COMMAND hc_pad_policy_test)
+  add_executable(hip_ttm_budget_test tests/core/hip_ttm_budget_test.cpp)
+  target_include_directories(hip_ttm_budget_test PRIVATE include)
+  target_compile_features(hip_ttm_budget_test PRIVATE cxx_std_17)
+  add_test(NAME hip_ttm_budget_test COMMAND hip_ttm_budget_test)
   add_executable(conversation_memory_test src/core/conversation_memory_test.cpp src/core/conversation_memory.cpp)
   target_include_directories(conversation_memory_test PRIVATE include)
   add_test(NAME conversation_memory_test COMMAND conversation_memory_test)

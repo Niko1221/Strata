@@ -1948,20 +1948,25 @@ inline void gdp_prep(sycl::queue& q, const float* co, const float* proj, int pro
 // v values: co[t][12288 + (h*3+p)*64 + v]; output out[t][h][v]
 inline void gdp_scan(sycl::queue& q, float* S, const float* qn, const float* kn, const float* co, const float* beta, const float* decay, float* out, int T) {
     if (T >= 16) {
-        constexpr int BT = 8;
+        // 48 work-groups (2 per head x 24 heads) x 256 threads (16 SGs = 32 V-rows/WG) saturates all 32 Xe2 cores on B70!
+        // Each V-row is completely independent -> 100% mathematically bit-exact to 24x512!
+        constexpr int BT = 16;
         q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> sm_k(sycl::range<1>(BT * 3 * 128), h);
             sycl::local_accessor<float, 1> sm_q(sycl::range<1>(BT * 128), h);
-            sycl::local_accessor<float, 1> sm_v(sycl::range<1>(BT * 3 * 64), h);
+            sycl::local_accessor<float, 1> sm_v(sycl::range<1>(BT * 3 * 32), h);
             sycl::local_accessor<float, 1> sm_b(sycl::range<1>(BT * 3), h);
             sycl::local_accessor<float, 1> sm_d(sycl::range<1>(BT), h);
-            h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(24) * 512, 512), [=](sycl::nd_item<1> it) NCSY_SG16 {
+            h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(48) * 256, 256), [=](sycl::nd_item<1> it) NCSY_SG16 {
                 auto sg = it.get_sub_group();
-                const int hh = static_cast<int>(it.get_group(0));
+                const int gid = static_cast<int>(it.get_group(0));
+                const int hh = gid >> 1;
+                const int vh = gid & 1;         // 0: V-rows 0..31, 1: V-rows 32..63
                 const int tid = static_cast<int>(it.get_local_id(0));
-                const int sgid = tid >> 4;  // 0..31
+                const int sgid = tid >> 4;      // 0..15
                 const int l = static_cast<int>(sg.get_local_linear_id());
-                const int v0 = sgid * 2, v1 = sgid * 2 + 1;
+                const int vl0 = sgid * 2, vl1 = sgid * 2 + 1;
+                const int v0 = vh * 32 + vl0, v1 = vh * 32 + vl1;
                 float s0[8], s1[8];
                 float* Sr0 = S + static_cast<size_t>(hh * 64 + v0) * 128;
                 float* Sr1 = S + static_cast<size_t>(hh * 64 + v1) * 128;
@@ -1972,17 +1977,18 @@ inline void gdp_scan(sycl::queue& q, float* S, const float* qn, const float* kn,
                 }
                 for (int t0 = 0; t0 < T; t0 += BT) {
                     const int cnt = sycl::min(BT, T - t0);
-                    for (int idx = tid; idx < cnt * 3 * 128; idx += 512) {
+                    for (int idx = tid; idx < cnt * 3 * 128; idx += 256) {
                         const int tt = idx / 384, rem = idx % 384;
                         sm_k[idx] = kn[(static_cast<size_t>(t0 + tt) * 72 + hh * 3) * 128 + rem];
                     }
-                    for (int idx = tid; idx < cnt * 128; idx += 512) {
+                    for (int idx = tid; idx < cnt * 128; idx += 256) {
                         const int tt = idx >> 7, d = idx & 127;
                         sm_q[idx] = qn[(static_cast<size_t>(t0 + tt) * 24 + hh) * 128 + d];
                     }
-                    for (int idx = tid; idx < cnt * 192; idx += 512) {
-                        const int tt = idx / 192, rem = idx % 192;
-                        sm_v[idx] = co[static_cast<size_t>(t0 + tt) * 16896 + 12288 + hh * 192 + rem];
+                    for (int idx = tid; idx < cnt * 96; idx += 256) {
+                        const int tt = idx / 96, rem = idx % 96;
+                        const int pp = rem >> 5, vl = rem & 31;
+                        sm_v[idx] = co[static_cast<size_t>(t0 + tt) * 16896 + 12288 + hh * 192 + pp * 64 + vh * 32 + vl];
                     }
                     if (tid < cnt * 3) {
                         const int tt = tid / 3, pp = tid % 3;
@@ -2006,8 +2012,8 @@ inline void gdp_scan(sycl::queue& q, float* S, const float* qn, const float* kn,
                             p0 = sycl::reduce_over_group(sg, p0, sycl::plus<float>());
                             p1 = sycl::reduce_over_group(sg, p1, sycl::plus<float>());
                             const float bt = sm_b[tt * 3 + p];
-                            const float d0 = (sm_v[tt * 192 + p * 64 + v0] - p0) * bt;
-                            const float d1 = (sm_v[tt * 192 + p * 64 + v1] - p1) * bt;
+                            const float d0 = (sm_v[tt * 96 + p * 32 + vl0] - p0) * bt;
+                            const float d1 = (sm_v[tt * 96 + p * 32 + vl1] - p1) * bt;
 #pragma unroll
                             for (int e = 0; e < 8; ++e) { s0[e] += d0 * kv[e]; s1[e] += d1 * kv[e]; }
                         }

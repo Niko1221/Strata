@@ -477,6 +477,7 @@ void set_expert_profile_save(const char* path);  // metal/src/engine/window.cpp:
 void save_expert_profile();                      // metal/src/engine/window.cpp: periodic/exit save
 void flush_stream_exit();                        // metal/src/engine/window.cpp: flush before _Exit(0)
 void set_batch_slots(int n);   // metal/src/engine/window.cpp: how many --batch slots the window keeps state for
+void set_vram_reserve_mib(int mib, bool given);   // metal/src/engine/window.cpp: --vram-reserve-mib (#11259)
 #if defined(STRATA_GPU_METAL)  // loop-metal
 void loop_adapter_set(const char* path, int passes);   // metal/src/engine/loop.inc: --loop-adapter
 void loop_coda_set(const char* sel);                  // metal/src/engine/loop.inc: --loop-coda universal|compact
@@ -1852,6 +1853,10 @@ void usage() {
                  "                       if that branch is revisited)\n"
                  "  --session-min-free-mib N  --serve: disk space a SAVE must leave free (default 4096; 0 = no check)\n"
                  "  --session-save-reclaim  --serve: reclaim unpinned host caches if SAVE needs RAM (opt-in)\n"
+                 "  --vram-reserve-mib N  VRAM (MiB) kept free for other programs, graphs, and the head (default 700;\n"
+                 "                       auto-adjusted on low-VRAM and WDDM cards)\n"
+                 "  --vram-reserve-later-mib N  VRAM reserve (MiB) on later cards of a layer split (default: inherits\n"
+                 "                       --vram-reserve-mib when unset)\n"
                  "  --vram-elastic       --serve (#533, opt-in, NVIDIA): the expert cache in segments (--vram-segment-mib,\n"
                  "                       default 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\n"
                  "                       give VRAM back to other programs between requests and take it back later\n"
@@ -5432,8 +5437,19 @@ int main(int argc, char** argv) {
                     strata::core::nv_default_env(m0, n0, strata::qwen_defaults_026(), main_vram, CUDART_VERSION, main_sm75_tc, main_sms));
 #endif
                 strata::core::apply_nv_defaults(m0, n0, main_vram, CUDART_VERSION, main_sm75_tc, main_sms);
+#elif defined(STRATA_HIP_GFX906)
+                // The gfx906 HIP compat build takes no NVIDIA per-arch table: HIP reports gfx906's compute capability as 9.0, which
+                // classify_nv_arch reads as Hopper (sm_90), and that table is measured on NVIDIA cards (STRATA_SIDE_MIXER=2 alone
+                // cost ~20% decode on a Radeon Pro VII; STRATA_SM90_PERF=0 was the workaround before this guard).  The table's one
+                // switch that measured faster on gfx906 is kept: STRATA_DQ_FAST=1 dequantizes Q6_K / IQ4_XS rows faster for the
+                // prompt (+2.5% prefill), bitwise the same values.  A value the user set is kept.
+                if (std::getenv("STRATA_DQ_FAST") == nullptr) {
+#if defined(_WIN32)
+                    _putenv_s("STRATA_DQ_FAST", "1");
 #else
-                strata::core::apply_nv_defaults(m0, n0, main_vram, 0, main_sm75_tc, main_sms);
+                    setenv("STRATA_DQ_FAST", "1", 0);
+#endif
+                }
 #endif
                 if (!user_device_hits_env) {
                     const char* dh_after = std::getenv("STRATA_VERIFY_DEVICE_HITS");
@@ -6669,6 +6685,7 @@ int main(int argc, char** argv) {
     if (o.kv_given && o.kv != "int8")
         std::fprintf(stderr, "strata generate: --kv %s: the Metal engine stores the KV cache as int8 only (10,560 B per Qwen4 token); running int8\n", o.kv.c_str());
     strata::metal_engine::set_batch_slots(o.batch);
+    strata::metal_engine::set_vram_reserve_mib(o.vram_reserve_mib, o.vram_reserve_given);
 #if defined(STRATA_GPU_METAL)  // loop-metal
     if (o.loop_adapter.empty() && !o.loop_pullback.empty()) { std::fprintf(stderr, "strata generate: --loop-pullback needs --loop-adapter\n"); return 2; }
     if (!o.loop_adapter.empty()) {
@@ -10570,8 +10587,8 @@ int main(int argc, char** argv) {
                    ? (int) strata::kernels::kVerifyNarrowT : rows;
     };
     auto pm_drafter_rows = [&]() -> int {
-        return piped_mtp && pm_read_wide && o.batch_groups > 1 ? std::max<int>(o.spec, strata::kernels::kVerifyNarrowT)
-                                                               : o.spec;
+        return strata::program::batch_groups::slot_drafter_rows(o.spec, piped_mtp && pm_read_wide && o.batch_groups > 1,
+                                                                strata::kernels::kVerifyNarrowT);
     };
     // The verifiers' window: the solo path's drafts (--spec rows), the plain batch windows (the slots) and, with
     // STRATA_PIPED_MTP, a group's rows: its slots, each its token and its proposals ((slots) * (1 + proposals), one slot
@@ -18563,6 +18580,13 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             return 1;
         }
+        // the slots' drafts keep the verifier at kVerifyNarrowT rows (batch_max_t): a wider --lookup-max-t ended the server on its first wide window
+        if (ver.max_t() < o.spec) {
+            std::fprintf(stderr, "strata serve: the batch slots' drafts keep the windows at %d tokens (%d asked for: --spec or --lookup-max-t)\n", ver.max_t(), o.spec);
+            const auto w = strata::program::batch_groups::fit_solo_windows({o.spec, o.lookup_max_t, o.mtp_max_t}, ver.max_t());
+            o.spec = w.spec, o.lookup_max_t = w.lookup_max_t, o.mtp_max_t = w.mtp_max_t;
+            if (!o.lookup_sizes.empty()) o.lookup_sizes += "," + std::to_string(o.spec);   // (the listed sizes may all be wider)
+        }
         if (prefill_head_alias_bound && use_mtp) mtp.set_window_R(ver.final_R_all());
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
@@ -19284,24 +19308,22 @@ int main(int argc, char** argv) {
                 if (p.parent_path().filename() == "packs") root = p.parent_path().parent_path() / "conversation-spill";
             }
             std::string why;
-            uint64_t cap = 0;
+            uint64_t cap = 0, avail = 0;
+            bool disk_ok = false;
+            const uint64_t floor = (uint64_t) std::max<int64_t>(o.session_min_free_mib, 0) << 20;
             if (root.empty()) {
                 why = "no data folder (--pack is not under <data>/packs; --conversation-spill-dir sets one)";
             } else {
                 std::error_code ec;
                 std::filesystem::create_directories(root, ec);
                 const std::filesystem::space_info sp = std::filesystem::space(root, ec);
-                const uint64_t floor = (uint64_t) std::max<int64_t>(o.session_min_free_mib, 0) << 20;
                 if (ec) why = "its disk cannot be read (" + ec.message() + ")";
-                else if (o.conversation_spill_mib > 0) cap = std::min<uint64_t>((uint64_t) o.conversation_spill_mib << 20,
-                                                                                 sp.available > floor ? sp.available - floor : 0);
-                else cap = strata::core::spill_default_budget(sp.available, floor);
-                if (!ec && cap < (uint64_t(64) << 20)) { why = "the disk is full"; cap = 0; }
+                else { avail = sp.available; disk_ok = true; }
             }
             size_t cleaned = 0;
             size_t adopted = 0;
             std::optional<strata::core::SessionFileIdentity> persist_id;
-            if (cap > 0 && o.conversation_spill_persist) {   // the stable folder is named by the model's fingerprint: known before the first spill
+            if (disk_ok && o.conversation_spill_persist) {   // the stable folder is named by the model's fingerprint: known before the first spill
                 try {
                     std::string e;
                     strata::core::SessionFileIdentity id;
@@ -19310,7 +19332,10 @@ int main(int argc, char** argv) {
                                               "a folder of this process is used\n", e.c_str());
                 } catch (...) {}
             }
-            if (cap > 0 && !spill.open(root, cap, why, &cleaned, persist_id ? &*persist_id : nullptr, &adopted)) cap = 0;
+            // sizing, the 64 MiB minimum and (persistent) the credit of the tier's own files: spill_start
+            if (disk_ok)
+                cap = strata::core::spill_start(spill, root, avail, o.conversation_spill_mib, floor,
+                                                persist_id ? &*persist_id : nullptr, why, &cleaned, &adopted);
             if (cap > 0) {
                 std::fprintf(stderr, "strata serve: conversation cache: SSD tier in %s, up to %llu MiB%s%s\n", spill.dir().string().c_str(),
                              (unsigned long long) (cap >> 20),
@@ -35910,6 +35935,11 @@ int main(int argc, char** argv) {
                 // from it.  One flag read per window; a request that ends by its cap or EOS never sets the flag.
                 if (stop_skip && stop_req.load() &&
                     strata::core::serve_skip_stopped_window(true, true, merged, first_window, ver.commit_deferred())) {
+                    if (!ver.drop_window(err)) {
+                        exit_if_gpu_fatal(err);
+                        std::printf("ERR %s\n", err.c_str());
+                        return 1;
+                    }
                     finish = "cancel";
                     break;
                 }

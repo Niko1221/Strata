@@ -2,6 +2,8 @@
 // native_expert_grouped on the same synthetic blobs and the same q8_1 activations.  GPU, no model.
 //
 //     build/native_i8_parity              the checks (a ctest)
+//     STRATA_EXPERT_I8=1 STRATA_EXPERT_I8_KQUANTS=1 build/native_i8_parity --q3k
+//     build/native_i8_parity --q3k-off    require rejection in both roles
 //
 // Both paths compute the same quantized dot (int8 weights x q8_1 activations, the formats' own scales): they differ only where the grouped
 // kernels truncate an integer division inside the dot (IQ2_XS / IQ2_S / IQ2_XXS / IQ3_XXS: `/ 8`, `/ 4`, `/ 2`) and in the order of the float
@@ -22,6 +24,7 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace k = strata::kernels;
@@ -60,6 +63,8 @@ const char* name_of(int t) {
         case 29: return "IQ1_M";
         case 6: return "Q5_0";
         case 8: return "Q8_0";
+        case 10: return "Q2_K";
+        case 11: return "Q3_K";
         case 12: return "Q4_K";
         case 13: return "Q5_K";
         case 14: return "Q6_K";
@@ -81,8 +86,25 @@ std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& r
             for (int i = 0; i < 4; ++i) w[o + 48 + 2 * i + 1] = (uint8_t) ((w[o + 48 + 2 * i + 1] & 0x0F) | (((h >> (4 * i)) & 15) << 4));
             continue;
         }
-        if (t == 14) {   // Q6_K: d is the block's last two bytes (offset 208); the ql / qh / int8 scale bytes stay random
-            std::memcpy(&w[o + 208], &h, 2);
+        if (t == 10) {   // Q2_K puts half d and half dmin at bytes 80..83 (the end of the 84-byte super-block).
+            if (o % (32 * rb) < 2 * bs) {
+                // Adversarial scales/minima: alternating 15/0 across 16-value halves so a wrong 32-value sum fails loudly.
+                for (int j = 0; j < 16; ++j) w[o + j] = (j & 1) ? 0x0Fu : 0xF0u;
+                for (int j = 16; j < 80; ++j) w[o + j] = (uint8_t) ((j & 3) * 0x55);
+            }
+            const uint16_t h2 = (uint16_t) ((sgn(rng) ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));
+            std::memcpy(&w[o + bs - 4], &h, 2);
+            std::memcpy(&w[o + bs - 2], &h2, 2);
+            continue;
+        }
+        if (t == 11 || t == 14) {   // Q3_K and Q6_K put d at the end of the block.
+            if (t == 11 && o % (32 * rb) < 2 * bs) {
+                // Both alignments, all mask planes and low codes, alternating -32 and +31 scales.
+                for (int j = 0; j < 32; ++j) w[o + j] = (uint8_t) ((j & 4) ? 0x55 : 0xaa);
+                for (int j = 0; j < 64; ++j) w[o + 32 + j] = (uint8_t) ((j & 3) * 0x55);
+                for (int j = 0; j < 12; ++j) w[o + 96 + j] = (j & 1) ? 255 : 0;
+            }
+            std::memcpy(&w[o + bs - 2], &h, 2);
             continue;
         }
         std::memcpy(&w[o], &h, 2);
@@ -124,6 +146,11 @@ struct Setup {
         std::normal_distribution<float> nd(0.f, 1.f);
         std::vector<float> x((size_t) T * H);
         for (auto& v : x) v = nd(rng);
+        if (gu == 10 || dt == 10 || gu == 11 || dt == 11) std::fill_n(x.begin(), H, 0.f);
+        if ((gu == 10 || dt == 10) && T > 1) {
+            // Opposing 16-value halves (sum0 = +max, sum1 = -max, sum0 + sum1 = 0) to catch any broken 32-value min sum.
+            for (int64_t c = 0; c < H; ++c) x[(size_t) H + (size_t) c] = (c & 31) < 16 ? 1.f : -1.f;
+        }
         float* dx = dalloc<float>(x.size());
         ck(cudaMemcpyAsync(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice, s), "x");
         xq = dalloc<uint8_t>((size_t) T * (H / 32) * 36);
@@ -278,7 +305,7 @@ void check_carved(const Setup& S, int64_t H, int64_t FF, cudaStream_t s, std::mt
                 if (ua != 0xFFFFFFFFu || ur != 0xFFFFFFFFu) { std::printf("  carved tm %d: row %d of the CPU's block was written  FAIL\n", tm, r); fail = true; break; }
                 continue;
             }
-            if (!std::isfinite(got[0][i])) { std::printf("  carved tm %d: row %d col %lld is not finite  FAIL\n", tm, r, (long long) col); fail = true; break; }
+            if (!std::isfinite(got[0][i]) || !std::isfinite(ref_h[i])) { std::printf("  carved tm %d: row %d col %lld is not finite  FAIL\n", tm, r, (long long) col); fail = true; break; }
             const double d = (double) got[0][i] - (double) ref_h[i];
             e2 += d * d;
             r2 += (double) ref_h[i] * (double) ref_h[i];
@@ -292,6 +319,7 @@ void check_carved(const Setup& S, int64_t H, int64_t FF, cudaStream_t s, std::mt
 }
 
 void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& rng) {
+    const bool kquant = gu == 10 || dt == 10 || gu == 11 || dt == 11;
     const int tokens = 40, kpt = 8;   // cap 320 entries
     // A pair the device does not cover (its smallest tile does not fit the shared memory per block, or the layout is out of range) is skipped, not an error;
     // the earlier pass of another pair may have left a pretended limit in the environment, so ask with the device's own.
@@ -302,6 +330,7 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
 #endif
     if (!k::native_expert_i8_supported(k::native_expert_layout(gu, dt, H, FF))) {
         std::printf("%-8s/%-7s %5lld x %4lld  skipped: not covered on this device\n", name_of(gu), name_of(dt), (long long) H, (long long) FF);
+        if (kquant) ++g_fail;   // every requested Q2_K / Q3_K row is required
         ++g_skipped;
         return;
     }
@@ -320,7 +349,9 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
     double worst = 0;
     // (tile code, shared-memory limit to pretend: 0 = the device's own).  Tile code 8 is variant B (128 entries); with a 48 KB limit (a Pascal card) the
     // call must fall to a tile that fits, or the format is unsupported there (then the pass is skipped).
-    for (const auto& tl : std::vector<std::pair<int, int>>{{2, 0}, {3, 0}, {4, 0}, {8, 0}, {8, 49152}, {4, 49152}}) {
+    std::vector<std::pair<int, int>> tiles{{2, 0}, {3, 0}, {4, 0}, {8, 0}, {8, 49152}, {4, 49152}};
+    if (kquant) tiles.emplace_back(5, 0);
+    for (const auto& tl : tiles) {
         const int tm = tl.first;
 #ifdef _WIN32
         _putenv_s("STRATA_I8_TM", std::to_string(tm).c_str());
@@ -329,7 +360,11 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
         setenv("STRATA_I8_TM", std::to_string(tm).c_str(), 1);
         setenv("STRATA_I8_SMEM_LIMIT", std::to_string(tl.second).c_str(), 1);
 #endif
-        if (tl.second && !k::native_expert_i8_supported(S.L)) continue;
+        if (tl.second && !k::native_expert_i8_supported(S.L)) {
+            if (kquant) ++bad;
+            continue;
+        }
+        bool checked_launch = false;
         for (const int base : {0, 9}) {
             for (const auto& sizes : plans) {
                 int total = 0;
@@ -344,7 +379,23 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
                 ++calls;
                 bool fail = false;
                 if (hash_bits(a) != hash_bits(b) || hash_bits(a) != hash_bits(c)) { std::printf("  tm %d base %d: the bits changed between runs  FAIL\n", tm, base); fail = true; }
-                if (tm <= 4) {   // tile codes 2-4 also run as 8-entry slices (STRATA_I8_N8=1): the same terms in the same order, so the same bits
+                if (kquant && total && !checked_launch) {
+                    checked_launch = true;
+                    const auto launch = k::native_expert_i8_last_launch();
+                    const size_t limit = k::native_expert_i8_smem_limit();
+                    std::printf("  requested %d limit %zu -> tile %d gu %zu (%d) down %zu (%d)\n", tm, limit,
+                                launch.tile, launch.gu_bytes, launch.gu_err, launch.down_bytes, launch.down_err);
+                    // All required pairs fit tile 3 in 48 KiB. Tile 4 needs 49,168 B
+                    // for Q3_K without activation sums, or 51,216 B when either side has activation sums (Q2_K / Q4_K / Q5_K / Q5_1).
+                    const bool has_min = gu == 10 || dt == 10 || gu == 12 || dt == 12 || gu == 13 || dt == 13 || dt == 7;
+                    const int expected = tm <= 3 ? tm : limit >= (has_min ? 51216u : 49168u) ? 4 : 3;
+                    if (launch.tile != expected || launch.gu_err || launch.down_err ||
+                        launch.gu_bytes > limit || launch.down_bytes > limit) {
+                        std::printf("  expected tile %d within %zu bytes  FAIL\n", expected, limit);
+                        fail = true;
+                    }
+                }
+                if (tm <= 4 || kquant) {   // tile codes 2-4 also run as 8-entry slices (STRATA_I8_N8=1): the same terms in the same order, so the same bits
                     set_env("STRATA_I8_N8", "1");
                     const auto d8 = S.result(true, 0x7F, s);
                     set_env("STRATA_I8_N8", "0");
@@ -362,7 +413,7 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
                             if (ua != 0xFFFFFFFFu) { std::printf("  tm %d: row %d (no entry) was written  FAIL\n", tm, r); fail = true; break; }
                             continue;
                         }
-                        if (!std::isfinite(a[i])) { std::printf("  tm %d: row %d col %lld is not finite  FAIL\n", tm, r, (long long) col); fail = true; break; }
+                        if (!std::isfinite(a[i]) || !std::isfinite(ref[i])) { std::printf("  tm %d: row %d col %lld is not finite  FAIL\n", tm, r, (long long) col); fail = true; break; }
                         const double d = (double) a[i] - (double) ref[i];
                         e2 += d * d;
                         r2 += (double) ref[i] * (double) ref[i];
@@ -397,9 +448,96 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
     g_fail += bad;
 }
 
+// Test support before the usual skip logic. These are the new pairs from the
+// Q3_K and Q4_K_S packs whose other projection already has a decoder.
+int check_q3k(bool enabled, bool prompt, cudaStream_t s, std::mt19937& rng) {
+    const auto layout = [](int gu, int dt) { return k::native_expert_layout(gu, dt, 2048, 512); };
+    const auto reject = [](const k::NativeExpertLayout& l) {
+        if (k::native_expert_i8_supported(l)) {
+            std::fprintf(stderr, "unexpected support for %d/%d at %lld x %lld\n", l.gu_type, l.d_type, (long long) l.n_embd, (long long) l.n_ff);
+            ++g_fail;
+        }
+    };
+    reject(layout(10, 11));
+    reject(layout(11, 10));
+    reject(k::native_expert_layout(11, 42, 2560, 512));
+    auto partial = layout(42, 11);
+    partial.n_ff = 640;   // do not ask the layout builder to form a partial block
+    reject(partial);
+    auto special = layout(11, 11);
+    special.gu_nib = true;
+    reject(special);
+    special.gu_nib = false;
+    special.tail_off = 1;
+    reject(special);
+    special.tail_off = 0;
+    special.had_block = 32;
+    reject(special);
+    special.had_block = 0;
+    special.bytes = size_t(1) << 32;
+    reject(special);
+    const bool q4_down = k::native_expert_i8_supported(layout(42, 12));
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+    if (enabled && !q4_down) {
+        std::fprintf(stderr, "missing CUDA Q4_K down control\n");
+        ++g_fail;
+    }
+#endif
+    for (const auto& pair : std::vector<std::pair<int, int>>{{11, 11}, {11, 12}, {11, 42}, {11, 23}, {23, 11}, {42, 11}}) {
+        const auto l = layout(pair.first, pair.second);
+        const bool want = enabled && (pair.second != 12 || q4_down);
+        const bool supported = k::native_expert_i8_supported(l);
+        const bool routed = k::native_expert_i8_prompt(l, 256);
+        std::printf("Q3_K %d/%d support %d prompt %d expected %d/%d\n", pair.first, pair.second, supported, routed, want, want && prompt);
+        if (supported != want || routed != (want && prompt) || k::native_expert_i8_prompt(l, 255)) ++g_fail;
+        if (want && prompt && supported) check(pair.first, pair.second, 2048, 512, s, rng);
+    }
+    std::printf("native_i8_parity Q3_K: %s (%d rows, %d skipped)\n", g_fail ? "FAILED" : "all ok", g_run, g_skipped);
+    return g_fail ? 1 : 0;
+}
+
+// Test Q2_K (+ Q3_K) support and parity under STRATA_EXPERT_I8_KQUANTS=2.
+int check_q2k(bool enabled, bool prompt, cudaStream_t s, std::mt19937& rng) {
+    const auto layout = [](int gu, int dt) { return k::native_expert_layout(gu, dt, 2048, 512); };
+    const auto reject = [](const k::NativeExpertLayout& l) {
+        if (k::native_expert_i8_supported(l)) {
+            std::fprintf(stderr, "unexpected support for %d/%d at %lld x %lld\n", l.gu_type, l.d_type, (long long) l.n_embd, (long long) l.n_ff);
+            ++g_fail;
+        }
+    };
+    reject(k::native_expert_layout(10, 42, 2560, 512));
+    auto partial = layout(42, 10);
+    partial.n_ff = 640;   // do not ask the layout builder to form a partial block
+    reject(partial);
+    auto special = layout(10, 10);
+    special.gu_nib = true;
+    reject(special);
+    special.gu_nib = false;
+    special.tail_off = 1;
+    reject(special);
+    special.tail_off = 0;
+    special.had_block = 32;
+    reject(special);
+    special.had_block = 0;
+    special.bytes = size_t(1) << 32;
+    reject(special);
+    const bool q4_down = k::native_expert_i8_supported(layout(42, 12));
+    for (const auto& pair : std::vector<std::pair<int, int>>{{10, 10}, {10, 11}, {11, 10}, {13, 10}, {42, 10}, {10, 12}, {10, 23}, {11, 23}, {11, 11}}) {
+        const auto l = layout(pair.first, pair.second);
+        const bool want = enabled && (pair.second != 12 || q4_down);
+        const bool supported = k::native_expert_i8_supported(l);
+        const bool routed = k::native_expert_i8_prompt(l, 256);
+        std::printf("Q2_K %d/%d support %d prompt %d expected %d/%d\n", pair.first, pair.second, supported, routed, want, want && prompt);
+        if (supported != want || routed != (want && prompt) || k::native_expert_i8_prompt(l, 255)) ++g_fail;
+        if (want && prompt && supported) check(pair.first, pair.second, 2048, 512, s, rng);
+    }
+    std::printf("native_i8_parity Q2_K: %s (%d rows, %d skipped)\n", g_fail ? "FAILED" : "all ok", g_run, g_skipped);
+    return g_fail ? 1 : 0;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("no GPU device: skipped\n"); return 77; }
     {   // for the log: what the device reports (the call's own limit is one of its own to find: i8_smem_limit)
@@ -426,6 +564,15 @@ int main() {
     cudaStream_t s;
     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
     std::mt19937 rng(20261112);
+    if (argc > 1) {
+        if (!std::strcmp(argv[1], "--q3k")) return check_q3k(true, true, s, rng);
+        if (!std::strcmp(argv[1], "--q3k-off")) return check_q3k(false, false, s, rng);
+        if (!std::strcmp(argv[1], "--q3k-prompt-off")) return check_q3k(true, false, s, rng);
+        if (!std::strcmp(argv[1], "--q2k")) return check_q2k(true, true, s, rng);
+        if (!std::strcmp(argv[1], "--q2k-off")) return check_q2k(false, false, s, rng);
+        if (!std::strcmp(argv[1], "--q2k-prompt-off")) return check_q2k(true, false, s, rng);
+        return 2;
+    }
     for (const int gu : {16, 17, 18, 21, 22})
         for (const int dt : {20, 42}) {
             check(gu, dt, 512, 256, s, rng);

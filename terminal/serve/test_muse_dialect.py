@@ -887,5 +887,75 @@ class UnclosedTagBoundaryTest(unittest.TestCase):
                 got = "".join(e.text for e in ev if e.kind == "content")
                 self.assertEqual(got, text, f"size={size} sample={text!r}")
 
+    def test_number_parameters_preserve_integers_and_reject_non_finite_floats(self):
+        """#11144: declared `number` preserves exact integers (no float precision loss) and keeps NaN/Infinity/1e999 as text."""
+        cases = (
+            ("1234567890123456789", 1234567890123456789),
+            ("5", 5),
+            ("-42", -42),
+            ("3.5", 3.5),
+            ("nan", "nan"),
+            ("NaN", "NaN"),
+            ("Infinity", "Infinity"),
+            ("-Infinity", "-Infinity"),
+            ("inf", "inf"),
+            ("1e999", "1e999"),
+            ("", ""),
+            ("null", "null"),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                got = D._coerced(raw, "number")
+                self.assertEqual(got, expected)
+                self.assertIs(type(got), type(expected))
+                json.dumps({"id": got}, allow_nan=False)
+
+        # End-to-end streamed & non-streamed tool_call event through MuseOutputParser (including frontend re-coercion)
+        schema = {"name": "lookup", "parameters": {"type": "object", "properties": {"id": {"type": "number"}}}}
+        for raw, expected in (("1234567890123456789", 1234567890123456789), ("5", 5), ("NaN", "NaN"),
+                              ("Infinity", "Infinity"), ("1e999", "1e999"), ("nan", "nan")):
+            text = (
+                ' to=lookup' + MSG + '<atem:function_calls>\n<atem:invoke name="lookup">\n'
+                f'<atem:parameter name="id">{raw}</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>'
+            )
+            for stream_tools in (False, True):
+                for step in (1, 7, len(text)):
+                    with self.subTest(raw=raw, stream=stream_tools, step=step):
+                        p = MuseOutputParser(declared_only=True, tools=[schema], stream_tools=stream_tools)
+                        ev = []
+                        for i in range(0, len(text), step):
+                            ev += p.feed(text[i:i + step])
+                        ev += p.finish("stop")
+                        calls = [e.call.arguments for e in ev if e.kind == "tool_call"]
+                        self.assertEqual(calls, [{"id": expected}])
+                        self.assertIs(type(calls[0]["id"]), type(expected))
+                        json.dumps(calls[0], allow_nan=False)
+
+    def test_prose_xml_function_element_is_not_rewritten_as_tool_call_11237(self):
+        """#11237: normal XML <function name="...">prose</function> with no parameters stays untouched text."""
+        cases = (
+            (None, 'The XML is <function name="add">adds two numbers</function> in the docs.'),
+            ([{"name": "get_weather", "parameters": {"type": "object", "properties": {}}}],
+             'In the XML, <function name="get_weather">returns the forecast</function> is the entry.'),
+        )
+        for tools, body in cases:
+            raw = " to=user" + MSG + body + "<|eot|>"
+            for step in (1, 7, len(raw)):
+                with self.subTest(tools=bool(tools), step=step):
+                    p = MuseOutputParser(declared_only=True, tools=tools)
+                    ev = []
+                    for i in range(0, len(raw), step):
+                        ev += p.feed(raw[i:i + step])
+                    ev += p.finish("stop")
+                    self.assertEqual("".join(e.text for e in ev if e.kind == "content"), body)
+                    self.assertEqual([e.call for e in ev if e.kind == "tool_call"], [])
+
+        # Zero-argument empty calls remain valid tool calls.
+        zero_arg_tool = [{"name": "get_time", "parameters": {"type": "object", "properties": {}}}]
+        p = MuseOutputParser(declared_only=True, tools=zero_arg_tool)
+        ev = p.feed(' to=get_time' + MSG + '<function name="get_time"></function><|eot|>') + p.finish("stop")
+        self.assertEqual([(e.call.name, e.call.arguments) for e in ev if e.kind == "tool_call"], [("get_time", {})])
+
+
 if __name__ == "__main__":
     unittest.main()
