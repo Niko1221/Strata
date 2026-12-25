@@ -1180,6 +1180,7 @@ struct Engine {
         chain_ids = false;
         memset([CONVALL contents], 0, [CONVALL length]);
         memset([RECALL contents], 0, [RECALL length]);
+        df_rewind(0);
     }
 
     id<MTLComputePipelineState> P(const char* name) {
@@ -1542,6 +1543,7 @@ struct Engine {
                     if (!is_gguf) fwht(X, XH, 3072, T, false);
                 }
                 x_ready = false;
+                if (i > 0) df_capture(int(i) - 1, T);
                 if (has(pf + "attention.w_gdp_in.weight") || has(pf + "attention.wgate.weight")) { if (!skip_g) encode_gdp(lid, T); }
                 else { if (!skip_a) encode_dsa(lid, T, pos0); }
                 if (has_ffn && (fuse_wr & 1)) {
@@ -1594,6 +1596,10 @@ struct Engine {
         if (a != Sa) { /* streams ended in Sb: keep pointer */ }
         final_a = a;
         // final norm + lm head
+        if (df.ok) {
+            wide_read_rms(a, 0, "wide_residual_readout.read_logit", "norm.weight", X, 0, T);
+            df_capture(int(lids.size()) - 1, T);
+        }
         if (save_h) {
             wide_read_rms(a, 0, "wide_residual_readout.read_logit", "norm.weight", X, 0, T);
             copy_rows(X, 0, HFINP, 0, T * 3072 / 4);
@@ -2568,6 +2574,7 @@ struct Engine {
             } else if (cur == b) {
                 std::swap(a, b);
             }
+            df_capture(int(i), T);
             ++nblk;
             trace_flush(a, T);
             if (nblk >= max_blocks) return;
@@ -2661,6 +2668,16 @@ struct Engine {
     bool save_h = false;      // prefill: keep the final-normed hidden rows of every token (for the drafter)
     bool spec_rows = false;   // verify: logits + argmax for every row, hidden rows copied to HROWS, GDP state history
     bool hist_on = false;
+
+    void alloc_history() {
+        if (RHIST) return;
+        HROWS = nb(16 * 3072 * 4); IDSM = nb(size_t(TMAX) * 4); MBUF = nb(16);
+        RHIST = nb(size_t(8) * 32 * 196608 * 4);
+        CHIST = nb(size_t(8) * 32 * 16896 * 3 * 4);
+        if (MBUF) ((uint32_t*)[MBUF contents])[0] = 0xFFFFFFFFu;
+    }
+
+#include "nc_dflash2.inc"
 
     void swap_pack() {
         std::swap(sec1, mtp.sec1);
@@ -2778,9 +2795,8 @@ struct Engine {
         }
         const size_t T = TMAX;
         PAIR = nb(T * 6144 * 4); PAIRH = nb(T * 6144 * 4); U0 = nb(T * 3072 * 4); U1 = nb(T * 3072 * 4); HM = nb(T * 3072 * 4);
-        HROWS = nb(16 * 3072 * 4); HFINP = nb(T * 3072 * 4); DLG = nb(32768 * 4); IDSM = nb(T * 4); MBUF = nb(16); DTOKS = nb(16 * 4);
-        RHIST = nb(size_t(8) * 32 * 196608 * 4);
-        CHIST = nb(size_t(8) * 32 * 16896 * 3 * 4);
+        HFINP = nb(T * 3072 * 4); DLG = nb(32768 * 4); DTOKS = nb(16 * 4);
+        alloc_history();
         // Bounded symmetric-INT8 NoPE KV ring (~8.1 MiB @ 16K, replaces ~160 MiB @ 128K full FP16+indexer cache)
         MTP_KC = nb(size_t(mtp_W) * 256u);
         MTP_VC = nb(size_t(mtp_W) * 256u);
@@ -3302,6 +3318,7 @@ struct Engine {
     // Uses D-Cut calibrated confidence gating when max_k >= 2 && mtp_dcut > 0 && mtp_use_proxy;
     // otherwise fuses catch-up + drafts + verify into a single zero-sync command buffer!
     uint32_t run_spec_round(uint32_t Tc, uint32_t Lm, uint32_t pos, uint32_t max_k, int eos_id = 2) {
+        if (df.ok) return df_round(Tc, Lm, pos, max_k);
         max_k = std::max(1u, std::min(max_k, 3u));
         const bool adaptive = (max_k >= 2u && mtp_dcut > 0.0f && mtp_use_proxy && PROXY_CODES != nil);
         if (!adaptive) {
@@ -3404,6 +3421,7 @@ struct Engine {
             cur_cb = [q commandBuffer];
             E = new_encoder();
             encode_forward_fast(1, pos0, 0, 1, true);
+            df_absorb(1, pos0);
             [E endEncoding];
             E = nil;
             chain_ids = false;
@@ -3420,6 +3438,7 @@ struct Engine {
             E = new_encoder();
             if (T <= fuse_max_t) encode_forward_fast(T, pos0, lrow0, nlog, want_argmax);
             else encode_forward(T, pos0, lrow0, nlog, want_argmax);
+            df_absorb(T, pos0);
             [E endEncoding];
             E = nil;
             const double t0 = now_s();
@@ -3568,10 +3587,10 @@ static void run_spec(Engine& eng, const std::string& name, const std::vector<int
         memcpy([eng.IDS contents], ids.data() + pos, T * 4);
         const bool last = (pos + T == n);
         const uint32_t chunk_end = last ? (pos + T - 1u) : (pos + T);
-        const bool need_mtp = (chunk_end > first_cell) || last;
+        const bool need_mtp = !eng.df.ok && ((chunk_end > first_cell) || last);
         eng.save_h = need_mtp;
         eng.run(T, pos, last ? T - 1 : 0, last ? 1 : 0, last);
-        if (chunk_end > first_cell) {
+        if (need_mtp && chunk_end > first_cell) {
             const uint32_t run_beg = std::max(pos, first_cell);
             const uint32_t run_end = chunk_end;
             const uint32_t Tm = run_end - run_beg;
@@ -3581,7 +3600,7 @@ static void run_spec(Engine& eng, const std::string& name, const std::vector<int
                 eng.run_cb([&]() { eng.encode_mtp(Tm, run_beg, eng.HFINP, h_off, true); });
             }
         }
-        if (last) eng.run_cb([&]() { eng.copy_rows(eng.HFINP, size_t(T - 1) * 3072 * 4, eng.HROWS, 0, 3072 / 4); });
+        if (need_mtp && last) eng.run_cb([&]() { eng.copy_rows(eng.HFINP, size_t(T - 1) * 3072 * 4, eng.HROWS, 0, 3072 / 4); });
         pos += T;
     }
     eng.save_h = false;
@@ -3594,7 +3613,7 @@ static void run_spec(Engine& eng, const std::string& name, const std::vector<int
     const double tp = now_s() - t0;
     fprintf(stderr, "[%s] prefill (main + drafter) %u tokens in %.2fs (%.1f tok/s)\n", name.c_str(), n, tp, n / tp);
     if (eng.prof) eng.pagg.clear();
-    uint32_t Lm = n - 1, ppos = n, Tc = 1;
+    uint32_t Lm = eng.df.ok ? n : n - 1, ppos = n, Tc = eng.df.ok ? 0 : 1;
     ((int*)[eng.IDSM contents])[0] = cur;
     ((uint32_t*)[eng.MBUF contents])[0] = 0xFFFFFFFFu;
     int rounds = 0, acc_total = 0, drafted_total = 0;
@@ -3607,7 +3626,7 @@ static void run_spec(Engine& eng, const std::string& name, const std::vector<int
         const int* d = (const int*)[eng.IDS contents];
         uint32_t m = 0;
         while (m < ak && d[m + 1] == g[m]) ++m;
-        if (getenv("NC_SPEC_DEBUG")) {
+        if (!eng.df.ok && getenv("NC_SPEC_DEBUG")) {
             const float* hm = (const float*)[eng.HM contents];
             const float* u0 = (const float*)[eng.U0 contents];
             const float* u1 = (const float*)[eng.U1 contents];
@@ -4023,7 +4042,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                 conv_cache_mib, conv_cache_slots, conv_min_tokens);
     }
     printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=metal gpus=1 blocks=%zu vocab=262144 chunk=%u vram_experts=14336/14336 mtp=%d spec=%s pack=%s prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d\n",
-           eng.lids.size(), eng.TMAX, (spec_on && !spec_force_off) ? 1 : 0, (spec_on && !spec_force_off) ? "dmtp5-k1-greedy" : "off", pack_name.c_str(),
+           eng.lids.size(), eng.TMAX, (spec_on && !spec_force_off) ? 1 : 0, (spec_on && !spec_force_off) ? (eng.df.ok ? "dflash2" : "dmtp5-k1-greedy") : "off", pack_name.c_str(),
            prefix_cache ? 1 : 0, conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0);
     printf("READY %u stop hold\n", ctx);
     fflush(stdout);
@@ -4232,6 +4251,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
             best_parked->used = ++park_clock;
             park_live(best_parked);
             const double tr0 = now_s();
+            eng.df_rewind(0);
             const size_t cp_bytes = metal_park_restore(eng, *best_parked, best_parked_ck, ss_);
             reused = uint32_t(best_parked_len);
             cached.assign(best_parked->toks.begin(), best_parked->toks.begin() + long(reused));
@@ -4258,6 +4278,11 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
             live_prompt_len = 0;
             ss_.valid = false;
         }
+        if (eng.df.ok) {
+            if (ss_.valid && ss_.next == reused) eng.df_catch_up(ss_.Tc, ss_.Lm);
+            eng.df_rewind(reused);
+            ss_ = {true, reused, 0, reused};
+        }
         // drafting needs the drafter's cache in step with the conversation cache (fresh request, or a resume right after a
         // spec request); sampled requests and requests that do not fit the verify rows run plain
         const bool use_spec = spec_on && !spec_force_off && greedy && !prefill_only && max_new > 0 &&
@@ -4278,7 +4303,8 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
             ((int*)[eng.IDSM contents])[ss_.Tc - 1] = ids[reused];
             eng.run_cb([&]() { eng.encode_mtp(ss_.Tc, ss_.Lm, eng.HROWS, 0, true); });
         }
-        if (use_spec) { eng.fuse_max_t = 0; }
+        const bool use_mtp = use_spec && !eng.df.ok;
+        if (use_mtp) { eng.fuse_max_t = 0; }
         live_prompt_len = int(n);
         uint32_t pre_tail = 0;
         if (prefix_cache && n >= 18) {
@@ -4297,9 +4323,9 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
             memcpy([eng.IDS contents], ids.data() + pos, T * 4);
             const bool last = (pos + T == n);
             const uint32_t chunk_end = last ? (pos + T - 1u) : (pos + T);
-            eng.save_h = use_spec && ((chunk_end > first_cell) || last);
+            eng.save_h = use_mtp && ((chunk_end > first_cell) || last);
             eng.run(T, pos, last ? T - 1 : 0, last ? 1 : 0, last);
-            if (use_spec) {
+            if (use_mtp) {
                 if (chunk_end > first_cell) {
                     const uint32_t run_beg = std::max(pos, first_cell);
                     const uint32_t Tm = chunk_end - run_beg;
@@ -4325,6 +4351,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
             eng.save_h = false;
             eng.fuse_max_t = saved_fuse;
             if (stopped) { ss_.valid = true; ss_.Lm = pos; ss_.Tc = 0; ss_.next = pos; }  // whole chunks only: every pair is in
+            else if (eng.df.ok) { ss_.valid = true; ss_.Lm = n; ss_.Tc = 0; ss_.next = n; }
             else { ss_.valid = true; ss_.Lm = n - 1; ss_.Tc = 1; ss_.next = n; }          // last pair waits for its next token
         }
         const double prompt_ms = (now_s() - t0) * 1e3;
@@ -4399,7 +4426,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                 const uint32_t k = spec_k;
                 if (reused == 0) eng.mtp_begin_request(ids.data(), n);
                 else eng.mtp_note_tokens(ids.data() + reused, n - reused);
-                uint32_t Lm = n - 1, ppos = n, Tc = 1;
+                uint32_t Lm = ss_.Lm, ppos = n, Tc = ss_.Tc;
                 ((int*)[eng.IDSM contents])[0] = cur;
                 eng.mtp_note_tokens(&cur, 1u);
                 bool fin = emit(cur);
@@ -4462,6 +4489,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                                    acc_total, drafted, rounds ? 1.0 + double(acc_total) / rounds : 0.0, rounds ? tr_sum / rounds * 1e3 : 0.0, backoff ? 1 : 0);
                 if (backoff) {
                     ss_.valid = false;  // plain steps do not feed the drafter
+                    eng.df_catch_up(Tc, Lm);
                     run_plain(cur, pos);
                 }
             }
@@ -4499,7 +4527,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
 }
 
 int main(int argc, char** argv) {
-    std::string model, metallib, prompts, outf;
+    std::string model, metallib, prompts, outf, dflash2;
     int gen = 16;
     uint32_t ctx = 32768;
     bool all_logits = false;
@@ -4508,7 +4536,7 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         auto nx = [&]() { return std::string(argv[++i]); };
         if (a == "--version") { printf("strata-nemochonk %s (metal)\n", NEMOCHONK_VERSION); return 0; }
-        else if (a == "--help" || a == "-h") { printf("strata-nemochonk %s (metal)\nusage: strata-nemochonk --model PACK [--metallib LIB] (--serve | --prompts FILE) [--gen N] [--ctx N]\n  --serve  the line protocol of serve/server.py on stdin / stdout\n", NEMOCHONK_VERSION); return 0; }
+        else if (a == "--help" || a == "-h") { printf("strata-nemochonk %s (metal)\nusage: strata-nemochonk --model PACK [--metallib LIB] (--serve | --prompts FILE) [--gen N] [--ctx N] [--dflash2 DIR]\n  --serve  the line protocol of serve/server.py on stdin / stdout\n  --dflash2 DIR  GGUF: draft with a DFlash2DraftModel folder\n", NEMOCHONK_VERSION); return 0; }
         else if (a == "--model") model = nx();
         else if (a == "--metallib") metallib = nx();
         else if (a == "--prompts") prompts = nx();
@@ -4531,6 +4559,7 @@ int main(int argc, char** argv) {
         else if (a == "--golden-out") golden_out = nx();
         else if (a == "--no-mpp") no_mpp = true;
         else if (a == "--spec-pack") spec_pack = nx();
+        else if (a == "--dflash2") dflash2 = nx();
         else if (a == "--draft-k") draft_k = uint32_t(atoi(nx().c_str()));
         else if (a == "--prefix-cache") prefix_cache_arg = atoi(nx().c_str());
         else if (a == "--max-ckpts") max_ckpts_arg = atoi(nx().c_str());
@@ -4580,7 +4609,8 @@ int main(int argc, char** argv) {
     if (!trace_path.empty()) eng.trace_f = fopen(trace_path.c_str(), "wb");
     if (!bench_name.empty()) { bench_matrix(eng, bench_name, bench_m, 20); return 0; }
     if (!golden_in.empty()) { run_golden(eng, golden_in, golden_out); return 0; }
-    if (!spec_pack.empty() && !eng.load_mtp(spec_pack, err)) {
+    if (!dflash2.empty() && !eng.load_dflash2(dflash2, err)) { fprintf(stderr, "drafter load failed: %s\n", err.c_str()); return 1; }
+    if (!eng.df.ok && !spec_pack.empty() && !eng.load_mtp(spec_pack, err)) {
         fprintf(stderr, "[nc] WARNING: drafter failed to load (%s: %s); continuing without speculative drafting\n",
                 spec_pack.c_str(), err.c_str());
         eng.mtp_ok = false;
@@ -4590,7 +4620,7 @@ int main(int argc, char** argv) {
         eng.mtp.tens.clear();
         if (eng.mtp_map) { munmap(eng.mtp_map, eng.mtp_len); eng.mtp_map = nullptr; eng.mtp_len = 0; }
     }
-    if (serve) return run_serve_protocol(eng, eng.maxctx, eos_id, std::filesystem::path(model).filename().string(), eng.mtp_ok, std::min<uint32_t>(draft_k > 0 ? draft_k : 2u, 3u), prefix_cache_arg != 0, max_ckpts_arg, conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg);
+    if (serve) return run_serve_protocol(eng, eng.maxctx, eos_id, std::filesystem::path(model).filename().string(), eng.mtp_ok || eng.df.ok, std::min<uint32_t>(draft_k > 0 ? draft_k : 2u, eng.df.ok ? Engine::Dflash2::kMaxDrafts : 3u), prefix_cache_arg != 0, max_ckpts_arg, conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg);
     std::ifstream pf_file;
     if (!serve) pf_file.open(prompts);
     std::istream& pf = serve ? std::cin : static_cast<std::istream&>(pf_file);
@@ -4604,7 +4634,7 @@ int main(int argc, char** argv) {
         std::vector<int> ids;
         int v;
         while (ss >> v) ids.push_back(v);
-        if (eng.mtp_ok) { run_spec(eng, name, ids, gen, draft_k, fo); continue; }
+        if (eng.mtp_ok || eng.df.ok) { run_spec(eng, name, ids, gen, draft_k, fo); continue; }
         eng.reset();
         const uint32_t n = uint32_t(ids.size());
         std::vector<PosOut> outs;
