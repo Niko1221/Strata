@@ -102,4 +102,10 @@ bool q4s_attention_int8(const float* q, const QsaAttnPools& pools, const int32_t
                         int64_t cap, const QsaShapes& s, float* scratch, float* out, int64_t nq, void* stream);
 #endif
 
+#if defined(__HIPCC__)   // PORT q4dec-pa8 entry (see qsa_decode_attn.cu)
+bool qsa_prompt_attn_rdna2(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                           int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream,
+                           void* q16_scratch, size_t q16_bytes);
+#endif
+
 }  // namespace strata::kernels

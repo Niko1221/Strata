@@ -1716,6 +1716,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         if (rows <= 0) { std::fprintf(stderr, "prefill gemm: scratch too small for K=%lld\n", (long long) K); std::exit(1); }
         for (int64_t r0 = 0; r0 < N; r0 += rows) {
             const int64_t n = std::min(rows, N - r0);
+            strata_dense_i8_time_convert(stream_);   // E1174 STRATA_DENSE_I8_TIMING (debug; no-op when off)
             bf16_to_f16_rows<<<1024, 256, 0, (cudaStream_t) stream_>>>(W + r0 * K, (__half*) scratch_, n * K);
             f16_inplace(X, scratch_, Y + r0, T, n, K, ldy, true);   // the weight is this call's, in the scratch
         }
@@ -2187,7 +2188,11 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
         StrataUpmixArgs ua{};
         if (um) ua = {upmix_.R, upmix_.rs, upmix_.w, upmix_.mixed, upmix_.mixed16, upmix_.mixed_h, upmix_.n_embd};
         upmix_set_ = false;   // one product only, taken or not
-        done = strata_dense_i8_f16o(X, const_cast<uint16_t*>(W), Y, T, N, K, ldy, b, stream_, f32o && !um, um ? &ua : nullptr);
+        StrataDenseI8Act pre{act_xq_, act_sx_};   // E1178 act_i8_once (not with the debug passes that read X)
+        const bool use_pre = act_xq_ != nullptr && ref == nullptr;
+        done = strata_dense_i8_f16o(X, const_cast<uint16_t*>(W), Y, T, N, K, ldy, b, stream_, f32o && !um, um ? &ua : nullptr,
+                                    use_pre ? &pre : nullptr);
+        if (done && use_pre) act_used_ = true;
         if (done && ref != nullptr) strata_dense_i8_check_report(ci, ref, Y, rr, T, N, K, ldy, stream_);
         if (done && um) { upmixed_ = true; return; }
         if (done && f32o) return;   // already FP32

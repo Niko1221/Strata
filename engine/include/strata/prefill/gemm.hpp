@@ -107,6 +107,10 @@ public:
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
 
+    /// E1178 (STRATA_HC_QF): the next int8 product's activations are already rotated and quantized (T x K int8, row
+    /// stride K, T scales; quant_rows_v2's bytes); take_act_i8_used says whether a product used them and clears the request
+    void act_i8_once(const int8_t* xq, const float* sx) { act_xq_ = xq; act_sx_ = sx; act_used_ = false; }
+    bool take_act_i8_used() { const bool u = act_used_; act_xq_ = nullptr; act_sx_ = nullptr; act_used_ = false; return u; }
     /// STRATA_DEQUANT_SIDE=1 (gemm_dequant_side): a second dequant scratch of scratch_elems() elements, caller-owned
     /// like the first.  native() then dequantizes on a side stream into the two in turn, so a weight's dequant runs
     /// while the kernels queued ahead of its GEMM do; events order every write and read of each scratch, so the
@@ -213,6 +217,9 @@ private:
                      float beta, bool bf16);
     // below sm_80: FP16 (Pascal: fp32) copies of a BF16 product's weight and activation slice (Gemm::bf16);
     // RDNA2: FP32 copies of the weight and an activation slice (Gemm::rdna2_sgemm)
+    const int8_t* act_xq_ = nullptr;   // E1178 act_i8_once
+    const float* act_sx_ = nullptr;
+    bool act_used_ = false;
     uint16_t* tc_w_ = nullptr;
     int64_t tc_w_elems_ = 0;
     uint16_t* tc_x_ = nullptr;
