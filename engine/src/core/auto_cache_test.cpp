@@ -45,6 +45,14 @@ int main() {
     check(cap_auto_cache_slots(14357, 10240, 10240) == 10240, "loaded full profile equals model cap");
     check(cap_auto_cache_slots(14357, 0, 0) == 14357, "unknown/zero model expert count leaves slots uncapped");
     check(cap_auto_cache_slots(0, 0, 10240) == 0 && cap_auto_cache_slots(-5, 0, 10240) == 0, "non-positive slots clamp to 0");
+    // Profile-sized Q4S slots depend on rank matching the order of admission.
+    const std::vector<std::pair<int32_t, int32_t>> ranked{{1, 1}, {0, 1}, {0, 0}, {1, 0}};
+    check(auto_cache_complete_profile(ranked, 2, 2), "full profile in heat order");
+    check(!auto_cache_complete_profile(ranked, 2, 3), "partial profile");
+    check(!auto_cache_complete_profile({}, 2, 2), "no profile");
+    check(!auto_cache_complete_profile({{0, 0}, {0, 0}}, 1, 2), "a duplicate would shift admission");
+    check(!auto_cache_complete_profile({{0, 0}, {0, 2}}, 1, 2), "expert out of range");
+    check(!auto_cache_complete_profile({{-1, 0}}, 1, 1), "layer out of range");
     std::printf("auto_cache_test: %d checks passed\n", checks);
     return 0;
 }
