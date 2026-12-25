@@ -6997,21 +6997,36 @@ template<int SG> struct DotG<18, SG> { __device__ static __forceinline__ float f
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
         const int2 grid_pos = make_int2(grid[q3[l0 + 0]], grid[q3[l0 + 1]]);
-        const uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
         const int u0 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 0);
         const int u1 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 1);
+#if defined(STRATA_HIP_GFX906) && !STRATA_IQ_W32
         if constexpr (SG == 1) {
-            const int m0 = nib_mask(signs), m1 = nib_mask(signs >> 4);
-            sumi = ggml_cuda_dp4a(grid_pos.x ^ m0, u0, sumi);
-            sumi = ggml_cuda_dp4a(grid_pos.y ^ m1, u1, sumi);
-            sumi -= ggml_cuda_dp4a(m1, u1, ggml_cuda_dp4a(m0, u0, 0));
-        } else {
-            const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-            const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
-            const int signs1 = __vcmpne4(signs & 0x80402010, 0);
-            const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
-            sumi = ggml_cuda_dp4a(grid_l, u0, sumi);
-            sumi = ggml_cuda_dp4a(grid_h, u1, sumi);
+            // gfx906: read the two 4-byte sign masks of the 7-bit sign field from grid[256 + v] / grid[384 + v]
+            // (stage_iq3xxs_masks, as the down kernel's Split<18>::load<true> does) instead of unpacking them
+            // per weight block: 2 lookups + 2 dp4a instead of unpack_ksigns + 2 nib_mask + 4 dp4a.  Every
+            // iq3xxs_grid byte is >= 4, so (g ^ ml) + (ml & 0x01010101) negates a byte without carrying into
+            // the next one: the same bytes as (g ^ m) - m below, the same order, bitwise the same sum.
+            const uint32_t v = (aux32 >> (7 * l0 / 2)) & 0x7Fu;
+            const uint32_t ml = grid[256 + v], mh = grid[384 + v];
+            sumi = ggml_cuda_dp4a((int) ((grid_pos.x ^ ml) + (ml & 0x01010101u)), u0, sumi);
+            sumi = ggml_cuda_dp4a((int) ((grid_pos.y ^ mh) + (mh & 0x01010101u)), u1, sumi);
+        } else
+#endif
+        {
+            const uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
+            if constexpr (SG == 1) {
+                const int m0 = nib_mask(signs), m1 = nib_mask(signs >> 4);
+                sumi = ggml_cuda_dp4a(grid_pos.x ^ m0, u0, sumi);
+                sumi = ggml_cuda_dp4a(grid_pos.y ^ m1, u1, sumi);
+                sumi -= ggml_cuda_dp4a(m1, u1, ggml_cuda_dp4a(m0, u0, 0));
+            } else {
+                const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+                const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
+                const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+                const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
+                sumi = ggml_cuda_dp4a(grid_l, u0, sumi);
+                sumi = ggml_cuda_dp4a(grid_h, u1, sumi);
+            }
         }
     }
     const int ls = aux32 >> 28;
@@ -7137,13 +7152,21 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
                                                             float* __restrict__ gate, float* __restrict__ up) {
     using GT = typename GridOf<TG>::T;
     using F = Fmt<TG>;
-    __shared__ GT sgrid[GridOf<TG>::N];
+#if defined(STRATA_HIP_GFX906) && !STRATA_IQ_W32
+    // IQ3_XXS with one token per lane (SG = 1): DotG<18, 1> reads the sign-mask tables that
+    // stage_iq3xxs_masks writes right after the 256 codebook words (the down kernel's Split<18> layout).
+    constexpr bool kStageSigns = (TG == 18 && SG == 1);
+#else
+    constexpr bool kStageSigns = false;
+#endif
+    __shared__ GT sgrid[GridOf<TG>::N + (kStageSigns ? 256 : 0)];
     extern __shared__ int sx_raw[];   // LDS_NT tokens x xb blocks of q8_1 (36 bytes = 9 ints each)
     const int g = blockIdx.y;
     if (g >= *n_groups) return;       // uniform over the block
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const GT* gsrc = GridOf<TG>::src();
     for (int i = tid; i < GridOf<TG>::N; i += 256) sgrid[i] = gsrc[i];
+    if constexpr (kStageSigns) stage_iq3xxs_masks((uint32_t*) sgrid, tid, 256);
     const uint8_t* blob = (const uint8_t*) grp_ptr[g];
     const int nb = (int) (L.n_embd / F::qk), xb = (int) (L.n_embd / 32);
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
@@ -10191,7 +10214,17 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
             case 16: STRATA_DOWN_LDS_IQ(16); break;
             case 17: STRATA_DOWN_LDS_IQ(17); break;
-            case 18: STRATA_DOWN_LDS_IQ(18); break;
+            case 18:
+#if defined(STRATA_HIP_GFX906)
+                // gfx906: the 8-lane sub-warp rows (NV16_SUB8) are ~25% faster than the 16-lane rows on the
+                // IQ3_XXS down kernel; the per-row sums are the same in the same order (bitwise equal:
+                // native_grouped_parity).  STRATA_DOWN_SUB8=0 restores the 16-lane rows.
+                if ([] { const char* v = std::getenv("STRATA_DOWN_SUB8"); return v != nullptr && v[0] == '0'; }()) STRATA_DOWN_LDS_IQ(18);
+                else launch_pdl(native_down_lds_kernel<18, 256, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const int32_t*) nullptr);
+#else
+                STRATA_DOWN_LDS_IQ(18);
+#endif
+                break;
             case 20: STRATA_DOWN_LDS_PDL(20); break;
             case 21: {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
