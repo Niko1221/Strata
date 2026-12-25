@@ -1134,6 +1134,244 @@ struct Df2Fork5090 {
     float   next_conf;
 };
 
+// Portable multi-depth top-4 + conditioned 4-fork selector output (matches ink2::InkDf2TreeCand layout)
+struct Df2TreeCand {
+    int32_t ids[kDraft];
+    float   conf[kDraft];
+    int32_t top_ids[kDraft][4];
+    float   top_probs[kDraft][4];
+    int32_t n_forks;
+    int32_t fork_step[4];
+    int32_t fork_alt_id[4];
+    float   fork_alt_prob[4];
+    int32_t fork_next1_id[4];
+    float   fork_next1_prob[4];
+    int32_t fork_next2_id[4];
+    float   fork_next2_prob[4];
+};
+
+// Portable (sm_70..sm_120, STACK:0 LOCAL:0) hybrid tree bilinear selector:
+//   Pass 1: computes the exact same bit-identical primary spine as k_df2_select plus exact top-4 (id, prob) at all 7 depths.
+//   Pass 2: runs up to 2 conditioned bilinear continuation steps for the top 4 highest-reach runner-up forks (0 extra GEMMs).
+__global__ void __launch_bounds__(512) k_df2_select_tree(
+    const int32_t* __restrict__ meta, const int32_t* __restrict__ cand,
+    const float* __restrict__ tail, const float* __restrict__ g,
+    const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ, int n_drafts,
+    int nv, float cap, int32_t* __restrict__ ids_out, float* __restrict__ conf_out,
+    Df2TreeCand* __restrict__ tree_out) {
+    INK_PDL_WAIT();
+    __shared__ __align__(16) float pg[kRank];
+    __shared__ float sc_sh[kTopK];
+    __shared__ int32_t prev_s;
+    __shared__ float cum_s;
+    __shared__ int32_t fk_step_s[4];
+    __shared__ int32_t fk_alt_s[4];
+    __shared__ float fk_prob_s[4];
+    __shared__ float fk_ev_s[4];
+    __shared__ int32_t fk_cnt_s;
+
+    const int s = blockIdx.x;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    if (tid == 0) {
+        cum_s = 1.0f;
+        fk_cnt_s = 0;
+        for (int i = 0; i < 4; ++i) {
+            fk_step_s[i] = -1;
+            fk_alt_s[i] = -1;
+            fk_prob_s[i] = 0.0f;
+            fk_ev_s[i] = -1.0f;
+        }
+    }
+    __syncthreads();
+
+    auto score_step = [&](int d_idx, int32_t prev_tok) {
+        const int r = s * n_drafts + d_idx;
+        if (tid < kRank) {
+            pg[tid] = (prev_tok >= 0 && prev_tok < nv)
+                ? df2_bf16f(pred[(size_t)prev_tok * kRank + tid]) * g[((size_t)s * kBlock + 1 + d_idx) * kRank + tid]
+                : 0.0f;
+        }
+        __syncthreads();
+        const int32_t id = cand[(size_t)r * 2 * kTopK + warp];
+        float dot = 0.0f;
+        if (id >= 0 && id < nv) {
+            const uint4 sv = *(reinterpret_cast<const uint4*>(succ + (size_t)id * kRank) + lane);
+            const float4 p0 = reinterpret_cast<const float4*>(pg)[2 * lane];
+            const float4 p1 = reinterpret_cast<const float4*>(pg)[2 * lane + 1];
+            dot += p0.x * df2_bf16f((uint16_t)(sv.x & 0xffffu));
+            dot += p0.y * df2_bf16f((uint16_t)(sv.x >> 16));
+            dot += p0.z * df2_bf16f((uint16_t)(sv.y & 0xffffu));
+            dot += p0.w * df2_bf16f((uint16_t)(sv.y >> 16));
+            dot += p1.x * df2_bf16f((uint16_t)(sv.z & 0xffffu));
+            dot += p1.y * df2_bf16f((uint16_t)(sv.z >> 16));
+            dot += p1.z * df2_bf16f((uint16_t)(sv.w & 0xffffu));
+            dot += p1.w * df2_bf16f((uint16_t)(sv.w >> 16));
+            dot = warp_sum(dot);
+        }
+        if (lane == 0) sc_sh[warp] = __int_as_float(cand[(size_t)r * 2 * kTopK + kTopK + warp]) + dot;
+        __syncthreads();
+    };
+
+    // Pass 1: Primary spine (exact parity with k_df2_select) + top-4 extraction + top-4 runner-up fork selection
+    for (int d = 0; d < n_drafts; ++d) {
+        const int r = s * n_drafts + d;
+        const int32_t prev = (d == 0) ? meta[s * 4 + 3] : prev_s;
+        score_step(d, prev);
+
+        if (warp == 0) {
+            const int32_t my_id = (lane < kTopK) ? cand[(size_t)r * 2 * kTopK + lane] : 0x7fffffff;
+            const float my_sc   = (lane < kTopK) ? sc_sh[lane] : -INFINITY;
+
+            // Find top-1 and exact softcapped denominator
+            float bv = my_sc;
+            int32_t bi = my_id;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (df2_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+            }
+            const float top = df2_softcap(bv, cap);
+            float m_ref = top, tail_term = 0.0f;
+            const float m_t = tail[2 * r];
+            const float l_t = tail[2 * r + 1];
+            if (isfinite(m_t) && l_t > 0.0f) {
+                m_ref = fmaxf(top, m_t);
+                tail_term = l_t * __expf(m_t - m_ref);
+            }
+            const float my_cap = (lane < kTopK) ? df2_softcap(my_sc, cap) : -INFINITY;
+            const float z16 = warp_sum((lane < kTopK) ? __expf(my_cap - m_ref) : 0.0f);
+            const float denom = z16 + tail_term;
+            const float p1 = (denom > 0.0f) ? (__expf(top - m_ref) / denom) : 0.0f;
+
+            if (lane == 0) {
+                ids_out[s * n_drafts + d] = bi;
+                conf_out[s * n_drafts + d] = p1;
+                if (tree_out != nullptr && d < kDraft) {
+                    tree_out[s].ids[d] = bi;
+                    tree_out[s].conf[d] = p1;
+                    tree_out[s].top_ids[d][0] = bi;
+                    tree_out[s].top_probs[d][0] = p1;
+                }
+                prev_s = bi;
+            }
+
+            // Extract ranks 1..3 cleanly via warp shuffles (zero local arrays)
+            bool alive = (lane < kTopK) && (my_id != bi) && (my_id >= 0) && (my_id < nv);
+#pragma unroll
+            for (int rk = 1; rk < 4; ++rk) {
+                float rv = alive ? my_sc : -INFINITY;
+                int32_t ri = alive ? my_id : 0x7fffffff;
+#pragma unroll
+                for (int o = 8; o > 0; o >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, rv, o);
+                    const int32_t oi = __shfl_xor_sync(0xffffffffu, ri, o);
+                    if (df2_better(ov, oi, rv, ri)) { rv = ov; ri = oi; }
+                }
+                if (my_id == ri) alive = false;
+                if (lane == 0 && tree_out != nullptr && d < kDraft) {
+                    const bool valid = (ri >= 0 && ri < nv && isfinite(rv) && denom > 0.0f);
+                    const float pr = valid ? (__expf(df2_softcap(rv, cap) - m_ref) / denom) : 0.0f;
+                    tree_out[s].top_ids[d][rk] = valid ? ri : -1;
+                    tree_out[s].top_probs[d][rk] = pr;
+                    // Candidate for conditioned neural continuation (d <= 4, rk in {1, 2})
+                    if (valid && d <= 4 && d + 1 < n_drafts && rk <= 2 && p1 <= 0.94f && pr >= 0.04f) {
+                        const float ev = cum_s * pr;
+                        int pos = fk_cnt_s;
+                        if (pos < 4) {
+                            fk_cnt_s = pos + 1;
+                        } else if (ev > fk_ev_s[3]) {
+                            pos = 3;
+                        } else {
+                            pos = -1;
+                        }
+                        if (pos >= 0) {
+                            while (pos > 0 && ev > fk_ev_s[pos - 1]) {
+                                fk_step_s[pos] = fk_step_s[pos - 1];
+                                fk_alt_s[pos]  = fk_alt_s[pos - 1];
+                                fk_prob_s[pos] = fk_prob_s[pos - 1];
+                                fk_ev_s[pos]   = fk_ev_s[pos - 1];
+                                --pos;
+                            }
+                            fk_step_s[pos] = d;
+                            fk_alt_s[pos]  = ri;
+                            fk_prob_s[pos] = pr;
+                            fk_ev_s[pos]   = ev;
+                        }
+                    }
+                }
+            }
+            if (lane == 0) cum_s *= p1;
+        }
+        __syncthreads();
+    }
+
+    // Pass 2: Up to 2 conditioned bilinear continuation steps for each of the top 4 forks
+    if (tree_out != nullptr) {
+        const int nf = fk_cnt_s;
+        if (tid == 0) {
+            tree_out[s].n_forks = nf;
+            for (int i = 0; i < 4; ++i) {
+                tree_out[s].fork_step[i]       = (i < nf) ? fk_step_s[i] : -1;
+                tree_out[s].fork_alt_id[i]     = (i < nf) ? fk_alt_s[i]  : -1;
+                tree_out[s].fork_alt_prob[i]   = (i < nf) ? fk_prob_s[i] : 0.0f;
+                tree_out[s].fork_next1_id[i]   = -1;
+                tree_out[s].fork_next1_prob[i] = 0.0f;
+                tree_out[s].fork_next2_id[i]   = -1;
+                tree_out[s].fork_next2_prob[i] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        for (int f = 0; f < nf; ++f) {
+            const int fd = fk_step_s[f];
+            int32_t cur_prev = fk_alt_s[f];
+            for (int c = 1; c <= 2; ++c) {
+                const int d_next = fd + c;
+                if (d_next >= n_drafts || cur_prev < 0 || cur_prev >= nv) break;
+                score_step(d_next, cur_prev);
+                if (warp == 0) {
+                    const int r = s * n_drafts + d_next;
+                    float bv = (lane < kTopK) ? sc_sh[lane] : -INFINITY;
+                    int32_t bi = (lane < kTopK) ? cand[(size_t)r * 2 * kTopK + lane] : 0x7fffffff;
+                    const float my_sc = bv;
+#pragma unroll
+                    for (int o = 8; o > 0; o >>= 1) {
+                        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                        const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                        if (df2_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+                    }
+                    const float top = df2_softcap(bv, cap);
+                    float m_ref = top, tail_term = 0.0f;
+                    const float m_t = tail[2 * r];
+                    const float l_t = tail[2 * r + 1];
+                    if (isfinite(m_t) && l_t > 0.0f) {
+                        m_ref = fmaxf(top, m_t);
+                        tail_term = l_t * __expf(m_t - m_ref);
+                    }
+                    const float my_cap = (lane < kTopK) ? df2_softcap(my_sc, cap) : -INFINITY;
+                    const float z16 = warp_sum((lane < kTopK) ? __expf(my_cap - m_ref) : 0.0f);
+                    const float denom = z16 + tail_term;
+                    const float pc = (denom > 0.0f) ? (__expf(top - m_ref) / denom) : 0.0f;
+                    if (lane == 0) {
+                        const int32_t out_tok = (bi >= 0 && bi < nv) ? bi : -1;
+                        if (c == 1) {
+                            tree_out[s].fork_next1_id[f] = out_tok;
+                            tree_out[s].fork_next1_prob[f] = (out_tok >= 0) ? pc : 0.0f;
+                        } else {
+                            tree_out[s].fork_next2_id[f] = out_tok;
+                            tree_out[s].fork_next2_prob[f] = (out_tok >= 0) ? pc : 0.0f;
+                        }
+                        prev_s = out_tok;
+                    }
+                }
+                __syncthreads();
+                cur_prev = prev_s;
+            }
+        }
+    }
+}
+
 // RTX 5090 extended bilinear selector: computes the exact same 7-step greedy chain as k_df2_select,
 // plus extracts the highest-EV early runner-up fork (d in {0, 1}) and runs 1 conditioned bilinear step
 // for its continuation token (~1.5 us extra, 0 extra GEMMs).
@@ -1378,6 +1616,7 @@ inline void register_pdl_kernels() {
     pdl::add_named("df2::k_df2_top16_merge", k_df2_top16_merge);
     pdl::add_named("df2::k_df2_select", k_df2_select);
     pdl::add_named("df2::k_df2_select_5090", k_df2_select_5090);
+    pdl::add_named("df2::k_df2_select_tree", k_df2_select_tree);
 }
 
 }  // namespace df2

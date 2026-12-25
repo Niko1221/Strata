@@ -235,6 +235,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
 
     double t_dec0 = now_s();
     int total_gen = 0;
+    backend->reset_spec_stats();
     if (use_dspark && P == 1) {
         int cur_pos = prompt_len;
         while (total_gen < gen_len && cur_pos < eff_ctx) {
@@ -376,6 +377,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
     printf("[bench] backend=%s format=%s parallel=%d gpus=%d kv=%s prompt=%d gen=%d | prefill=%.1f ppts (%.2fs) | decode=%.1f tps agg (%.1f tps/slot, %.2fs)\n",
            backend->backend_name(), source_kind_name(mf.kind), P, bo.gpus, kv_dtype_name(backend->stats().kv_dtype),
            prompt_len, gen_len, ppts, pf_s, tps_agg, tps_agg / P, dec_s);
+    backend->flush_spec_stats(tps_agg, pf_s * 1000.0);
     return 0;
 }
 
@@ -897,6 +899,8 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
     // (b) the speculative loop, the way ink_serve.h drives it
     {
         if (!prefill()) return 1;
+        backend->reset_spec_stats();
+        const double t_spec0 = now_s();
         int32_t next = argmax_f32(logits.data(), V);
         b.assign(1, next);
         int pos = P;
@@ -967,6 +971,8 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
         }
         printf("\n[spec-check] steps=%ld (fused %ld, draft+verify %ld, single %ld), drafted %ld, emitted %ld\n", steps, spec_steps,
                draft_steps, single_steps, drafted_sum, emitted_sum);
+        const double spec_s = std::max(1e-9, now_s() - t_spec0);
+        backend->flush_spec_stats(static_cast<double>(b.size()) / spec_s, 0.0);
         if (const char* e = std::getenv("STRATA_SPEC_CHECK_IDS"); e && e[0] == '1') {   // the generated ids, for a quality check of the answer text
             printf("[spec-check] IDS plain:");
             for (size_t i = 0; i < a1.size(); ++i) printf("%c%d", i ? ',' : ' ', a1[i]);
@@ -1183,6 +1189,10 @@ int main(int argc, char** argv) {
             cfg.bopts.spec_adapt = true;
         } else if (a == "--draft-plain") {
             cfg.bopts.spec_plain = std::atof(next().c_str());
+        } else if (a == "--draft-tree") {
+            cfg.bopts.draft_tree = std::atoi(next().c_str());
+        } else if (a == "--spec-stats") {
+            cfg.bopts.spec_stats = true;
         } else if (a == "--dspark") {
             cfg.bopts.dspark_path = next();
         } else if (a == "--vram-experts-gb") {

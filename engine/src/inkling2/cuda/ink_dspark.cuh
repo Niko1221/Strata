@@ -2471,12 +2471,9 @@ struct InkDSpark {
         out_tree.build();
     }
 
-    // Draft True W=2..4 Multi-Branch Bayes-Optimal Connected Tree (M <= 16..32 nodes, CUDA Graph captured!)
-    // When adaptive_moe_ratio > 0, dynamically picks M* in {4, 6, 8, 10, 12, 16} maximizing E[emit(M)] / (1 + ratio*(1-(15/16)^M))!
-    void draft_beam_tree(int32_t anchor_tok, int apos, int beam_w, int max_nodes, InkTreeSpec& out_tree, float adaptive_moe_ratio = 0.0f, float plain_margin = 0.0f) {
-        if (df2) { draft_chain_tree_df2(anchor_tok, apos, max_nodes, out_tree, adaptive_moe_ratio, plain_margin); return; }
+    // Execute CUDA-Graphed DSpark beam pool (populates h_pool_cnt/tok/parent/depth/logp) and return node count (>= 1).
+    int draft_beam_pool(int32_t anchor_tok, int apos, int beam_w) {
         beam_w = std::max(1, std::min(kInkMaxBeam, beam_w));
-        max_nodes = std::max(2, std::min(r.tree_cap, max_nodes));
         const int B = kInkDsparkBlock;  // 8
         h_meta_pin[0] = anchor_tok;
         h_meta_pin[1] = apos;
@@ -2529,8 +2526,15 @@ struct InkDSpark {
         INK_CK(cudaMemcpyAsync(h_pool_depth,  d_pool_depth,  kInkBeamPoolCap, cudaMemcpyDeviceToHost, r.st));
         INK_CK(cudaMemcpyAsync(h_pool_logp,   d_pool_logp,   kInkBeamPoolCap * 4, cudaMemcpyDeviceToHost, r.st));
         INK_CK(cudaStreamSynchronize(r.st));
+        return std::min(kInkBeamPoolCap, std::max(1, *h_pool_cnt));
+    }
 
-        const int cnt = std::min(kInkBeamPoolCap, std::max(1, *h_pool_cnt));
+    // Draft True W=2..4 Multi-Branch Bayes-Optimal Connected Tree (M <= 16..32 nodes, CUDA Graph captured!)
+    // When adaptive_moe_ratio > 0, dynamically picks M* in {4, 6, 8, 10, 12, 16} maximizing E[emit(M)] / (1 + ratio*(1-(15/16)^M))!
+    void draft_beam_tree(int32_t anchor_tok, int apos, int beam_w, int max_nodes, InkTreeSpec& out_tree, float adaptive_moe_ratio = 0.0f, float plain_margin = 0.0f) {
+        if (df2) { draft_chain_tree_df2(anchor_tok, apos, max_nodes, out_tree, adaptive_moe_ratio, plain_margin); return; }
+        max_nodes = std::max(2, std::min(r.tree_cap, max_nodes));
+        const int cnt = draft_beam_pool(anchor_tok, apos, beam_w);
         int ord[kInkBeamPoolCap];
         int n_cand = cnt - 1;
         for (int i = 0; i < n_cand; ++i) ord[i] = i + 1;

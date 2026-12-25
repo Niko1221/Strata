@@ -782,6 +782,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
     auto finish_req = [&](ActiveReq& rq, const char* reason) {
         const double dec_ms = (rq.decode_t0 > 0.0) ? (now_s() - rq.decode_t0) * 1000.0 : 0.0;
+        const double tok_s = (dec_ms > 0.0 && rq.generated > 0) ? (static_cast<double>(rq.generated) * 1000.0 / dec_ms) : 0.0;
+        backend.flush_spec_stats(tok_s, rq.prompt_ms);
         if (rq.is_solo) {
             // Emit full 9-field DONE line so server.py _parse_done() records drafts_accepted, drafts_offered, reused (#6633, #6627)!
             proto("DONE %d %d %.1f %.1f %s %d %d %d",
@@ -825,6 +827,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         rq.t_start = now_s();
         rq.prompt_ms = 0.0;
         rq.decode_t0 = 0.0;
+        if (rq.slot == 0) backend.reset_spec_stats();
         rq.gen_ids.clear();
         rq.img_embeds.clear();
         rq.prompt_img_idx.clear();
@@ -1257,11 +1260,11 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 }
             }
             // 2a-sampled. Optional on-GPU lossless stochastic tree speculative step (temperature > 0, no penalties)
-            if (spec_tree && !rq.s.greedy() && !rq.s.penalties() && backend.supports_sampled_spec() && rq.cur_pos + 16 < eff_max_ctx) {
-                int32_t emitted[16]{};
+            if (spec_tree && !rq.s.greedy() && !rq.s.penalties() && backend.supports_sampled_spec() && rq.cur_pos + 12 < eff_max_ctx) {
+                int32_t emitted[32]{};
                 int drafted = 0;
                 std::string serr;
-                const int max_emit = std::min(rq.max_new - rq.generated, std::max(1, eff_max_ctx - rq.cur_pos - 1));
+                const int max_emit = std::min(rq.max_new - rq.generated, std::max(1, eff_max_ctx - rq.cur_pos - 2));
                 const double gov_t0 = now_s();
                 const uint64_t rng_seed = rq.s.seed ? rq.s.seed : rq.rng();
                 const uint64_t rng_off = static_cast<uint64_t>(rq.cur_pos) * 65537ULL + static_cast<uint64_t>(rq.generated) * 131ULL;
@@ -1373,8 +1376,11 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         backend.rollback_slot(rq.slot, rq.cur_pos + accepted);
                     }
                     rq.cur_pos += accepted;
-                    if (spec_adapt) gov_step(rq, accepted, (now_s() - gov_b0) * 1000.0);
+                    const double step_ms = (now_s() - gov_b0) * 1000.0;
+                    backend.record_external_spec_round(nd, accepted, step_ms);
+                    if (spec_adapt) gov_step(rq, accepted, step_ms);
                 } else if (fin) {
+                    backend.record_external_spec_round(nd, accepted, (now_s() - gov_b0) * 1000.0);
                     finish_req(rq, fin);
                 }
                 continue;
