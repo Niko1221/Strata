@@ -44,6 +44,9 @@ void set_expert_rows(int t);  // rows of the forward call about to launch expert
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st);
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
                          const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st);
+bool launch_expert_super_i8(const ExpDesc* tab, const int* d_ids, const float* d_wts, const __nv_bfloat16* d_latent,
+                            int M_tot, int K10, int pair_cap, int max_active_exp, float clamp_scale, const uint8_t* e8p,
+                            ExpertScratch& sc, float* d_zacc, bool prep_z, cudaStream_t st);
 void launch_expert_combine(const float* y, const float* wts, int T, int K10, __nv_bfloat16* z_out, cudaStream_t st);
 void launch_expert_combine_accum(const ExpDesc* tab, const int32_t* ids, const float* y, const float* wts, int T, int K10,
                                  float* z_acc, bool first_group, cudaStream_t st);

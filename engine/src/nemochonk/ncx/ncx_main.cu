@@ -3677,14 +3677,19 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
         }
 #endif
         const ncx::ExpDesc* d_tab_res = d_pp_res_tab + (size_t)l.moe_slot * NEXP;
-        for (int c = 0; c < S; ++c) {
-            const int off = c * C;
-            const int Tc = std::min(C, M_tot - off);
-            ncx::launch_expert_prep(d_lm_latent + (size_t)off * LAT, Tc, xs, st);
-            ncx::set_expert_rows(Tc);
-            ncx::launch_expert_pairs(d_tab_res, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
-            ncx::launch_expert_combine_accum(d_tab_res, d_lm_ids + (size_t)off * TOPK, xs.y, d_lm_wts + (size_t)off * TOPK,
-                                             Tc, TOPK, d_lm_zacc + (size_t)off * LAT, true, st);
+        const int pair_cap = C * TOPK;
+        const bool super_i8 = ncx::launch_expert_super_i8(d_tab_res, d_lm_ids, d_lm_wts, d_lm_latent, M_tot, TOPK, pair_cap,
+                                                          NEXP, CLAMP, d_e8p, xs, d_lm_zacc, true, st);
+        if (!super_i8) {
+            for (int c = 0; c < S; ++c) {
+                const int off = c * C;
+                const int Tc = std::min(C, M_tot - off);
+                ncx::launch_expert_prep(d_lm_latent + (size_t)off * LAT, Tc, xs, st);
+                ncx::set_expert_rows(Tc);
+                ncx::launch_expert_pairs(d_tab_res, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
+                ncx::launch_expert_combine_accum(d_tab_res, d_lm_ids + (size_t)off * TOPK, xs.y, d_lm_wts + (size_t)off * TOPK,
+                                                 Tc, TOPK, d_lm_zacc + (size_t)off * LAT, true, st);
+            }
         }
 #if defined(STRATA_USE_HIP)
         if (next_stg == 0) { issue_stg(); issue_stg(); }
@@ -3696,14 +3701,19 @@ void Engine::prefill_super(const int* ids, int M_tot, bool want_last_logits) {
             const int h = pp_stg_groups[(size_t)gi].half;
             CK(cudaStreamWaitEvent(st, ev_cp[h], 0));
             const ncx::ExpDesc* d_tab_g = d_pp_stg_tabs + (size_t)gi * NEXP;
-            for (int c = 0; c < S; ++c) {
-                const int off = c * C;
-                const int Tc = std::min(C, M_tot - off);
-                ncx::launch_expert_prep(d_lm_latent + (size_t)off * LAT, Tc, xs, st);
-                ncx::set_expert_rows(Tc);
-                ncx::launch_expert_pairs(d_tab_g, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
-                ncx::launch_expert_combine_accum(d_tab_g, d_lm_ids + (size_t)off * TOPK, xs.y, d_lm_wts + (size_t)off * TOPK,
-                                                 Tc, TOPK, d_lm_zacc + (size_t)off * LAT, false, st);
+            if (super_i8) {
+                ncx::launch_expert_super_i8(d_tab_g, d_lm_ids, d_lm_wts, d_lm_latent, M_tot, TOPK, pair_cap,
+                                            (int)pp_stg_groups[(size_t)gi].gs.size(), CLAMP, d_e8p, xs, d_lm_zacc, false, st);
+            } else {
+                for (int c = 0; c < S; ++c) {
+                    const int off = c * C;
+                    const int Tc = std::min(C, M_tot - off);
+                    ncx::launch_expert_prep(d_lm_latent + (size_t)off * LAT, Tc, xs, st);
+                    ncx::set_expert_rows(Tc);
+                    ncx::launch_expert_pairs(d_tab_g, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
+                    ncx::launch_expert_combine_accum(d_tab_g, d_lm_ids + (size_t)off * TOPK, xs.y, d_lm_wts + (size_t)off * TOPK,
+                                                     Tc, TOPK, d_lm_zacc + (size_t)off * LAT, false, st);
+                }
             }
             CK(cudaEventRecord(ev_comp[h], st));
             issue_stg();  // inter-layer prefetch: immediately queues gi+2 (next group of this layer or layer l+1)
