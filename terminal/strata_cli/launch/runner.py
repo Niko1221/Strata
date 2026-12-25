@@ -3460,14 +3460,8 @@ class Runner:
 
     # ---- 4. tuning
     def tuning_applies(self) -> bool:
-        """The launch can run "strata tune auto" for this model: the standard engines and the Qwen4 GGUF builds (UD-IQ3_XXS ...; the same tune works on their profile).
-        Not Hy4-Flash, Inkling-2-Mini, Ling or the Qwen4 .strata builds: they have no tuning settings."""
-        if S.is_hy4_gguf(self.s):
-            return False
-        if self.is_qwen4():
-            from strata_control import qwen4_family
-            return qwen4_family.is_gguf_build(self.s.model)
-        return not self.is_native_strata_family()
+        """The launch can run "strata tune auto" for this model choice."""
+        return S.tuning_applies(self.s.family, self.s.model)
 
     def tune(self) -> None:
         s = self.s

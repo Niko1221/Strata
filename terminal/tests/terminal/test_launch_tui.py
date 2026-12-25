@@ -634,6 +634,38 @@ class PicturesParallelTuning(Base):
             self.assertIn("Fit to my graphics card (3)", text_of(app))
         self.run_app(case, ctx=make_ctx(HW_24))
 
+    def test_native_qwen4_skips_the_tuning_step_and_describes_unavailability(self):
+        settings = S.LaunchSettings(family="qwen4-35b-a3b", model="Compact", tune="thorough", context=32768)
+
+        async def case(app, pilot, ctx):
+            app.goto("parallel")
+            await pilot.pause()
+            await press(pilot, "enter")
+            self.assertEqual(app.current, "advanced")
+            app.goto("save")
+            await pilot.pause()
+            summary = flat(app)
+            self.assertIn("Tuning not available for this build", summary)
+            self.assertNotIn("It tunes first", summary)
+            self.assertNotIn("thorough (up to 2 h)", summary)
+            self.assertEqual(ctx.settings.tune, "thorough")
+
+        self.run_app(case, ctx=make_ctx(HW_24, settings))
+
+    def test_reported_qwen4_gguf_keeps_the_tuning_step(self):
+        settings = S.LaunchSettings(family="qwen4-35b-a3b", model="GSQ-RCO-IQ3_XXS", context=32768)
+
+        async def case(app, pilot, ctx):
+            app.goto("parallel")
+            await pilot.pause()
+            await press(pilot, "enter")
+            self.assertEqual(app.current, "tuning")
+            self.assertIn("Thorough", text_of(app))
+            await press(pilot, "up", "enter")
+            self.assertEqual(ctx.settings.tune, "thorough")
+
+        self.run_app(case, ctx=make_ctx(HW_24, settings))
+
     def test_tuning_choices_and_the_answer_changing_tick(self):
         async def case(app, pilot, ctx):
             await press(pilot, *self.reach_pictures(), "enter", "enter")
