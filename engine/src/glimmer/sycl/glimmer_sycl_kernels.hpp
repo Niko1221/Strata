@@ -27,6 +27,9 @@ void launch_rmsnorm_q8_1(sycl::queue& q, const float* x, const float* w, float* 
 void launch_residual_rmsnorm(sycl::queue& q, float* res, const float* branch,
                              const float* post_w, const float* next_w, float* out_norm,
                              int T, int n_embd, float post_eps, float pre_eps);
+void launch_bmg_residual_bf16_6656(sycl::queue& q, float* res, const float* branch,
+                                    const float* post_w, const float* next_w, uint16_t* dst, float* scratch,
+                                    int T, float post_eps, float pre_eps);
 void launch_residual_rmsnorm_q8_1(sycl::queue& q, float* res, const float* branch,
                                   const float* post_w, const float* next_w, float* out_norm,
                                   Q81BlockRaw* out_q8, int T, int n_embd, float post_eps, float pre_eps);
@@ -35,6 +38,7 @@ void launch_quantize_q8_1(sycl::queue& q, const float* x, Q81BlockRaw* y, int n_
 void launch_attn_gate(sycl::queue& q, float* attn_out, const float* gate, int n_total);
 void launch_attn_gate_quant_q8_1(sycl::queue& q, const float* attn_out, const float* gate,
                                  Q81BlockRaw* y_q8, int n_total);
+void launch_swiglu_bf16(sycl::queue& q, const float* gate, const float* up, uint16_t* dst, int n_total);
 void launch_swiglu_inplace(sycl::queue& q, float* gate_io, const float* up, int n_total);
 void launch_swiglu_quant_q8_1(sycl::queue& q, float* gate_io, const float* up,
                               Q81BlockRaw* y_q8, int n_total, bool write_f32);
@@ -172,10 +176,15 @@ bool launch_esimd_dequant_tile_bf16_vnni(sycl::queue& q, int qtype, const void* 
                                          int row0, int tile_n, int K, const sycl_rt::SyclIqTables& tbl);
 void launch_xmx_dense_gemm_bf16_vnni(sycl::queue& q, const uint16_t* W_vnni,
                                      const uint16_t* X, int ldx, float* Y, int ldy,
-                                     int N, int T, int K, float alpha, float beta);
+                                     int N, int T, int K, float alpha, float beta, bool prefetch_x = false);
 
 void launch_pack_q8_1_tiles(sycl::queue& q, const Q81BlockRaw* X_q8_1,
                             Q81Tile16* dst_tiles, Q81Tile16Split* dst_split, int T, int nb32);
+
+// Project K and V into the same row layout as a stacked KV weight.
+// The input tile is the query projection's BF16 activation.
+void launch_bmg_q4k_kv_prefill(sycl::queue& q, const void* wk, const void* wv, const uint16_t* x,
+                               uint16_t* tile, float* kv, int T);
 
 // Pure-ESIMD Xe2 INT8 DPAS (8x16x32) quantized projection on SOA-16 repacked weights (T=1..64, 1-pass up to T=32!).
 bool launch_esimd_xmx_q8_1_soa16(sycl::queue& q, int qtype, const void* W_soa16,
@@ -188,6 +197,7 @@ bool launch_esimd_xmx_q8_1(sycl::queue& q, int qtype, const void* W, const Q81Bl
                            float* Y_f32, int K, int N, int T, const sycl_rt::SyclIqTables& tbl);
 
 // Wave-2 native ESIMD INT8 XMX DPAS prefill v2 directly on SOA-16 tiles (GRF128, 0 B spill)
+bool w2_prefill_active() noexcept;
 size_t w2_q8k_act2_bytes(int M, int K) noexcept;
 bool launch_w2_quantize_q8k(sycl::queue& q, const float* x_f32, void* act2_buf, size_t act2_cap_bytes,
                             int M, int K);
