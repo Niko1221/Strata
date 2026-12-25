@@ -1590,6 +1590,9 @@ struct Engine {
     void fetch_expert(int g, int slot, cudaStream_t s = nullptr);
     void fetch_prefill_readahead(const int* experts, int count, int base_g, int slot0);
     void pool_group(const std::vector<int>& experts, const std::vector<std::vector<int>>& by_e, int base_g, int T);
+#if defined(STRATA_USE_HIP)
+    double time_miss_copy_path(int layer, int n);
+#endif
     int pick_victim(const std::vector<char>& protect, bool hot_region, uint32_t need);
     int pick_victim_heat(const std::vector<char>& protect, uint32_t need);
     void enqueue_async_promos(Layer& l, const std::vector<int>& candidates, std::vector<char>& protect);
@@ -3046,13 +3049,21 @@ void Engine::setup_experts() {
                 std::sort(ts1.begin(), ts1.end());
                 const double t_cpu3 = ts3[ts3.size() / 2];
                 const double t_cpu1 = ts1[ts1.size() / 2];
-                const double t_copy3 = bytes / (link_gbs * 1e9);
+                double t_copy3 = bytes / (link_gbs * 1e9);
+                bool copy_timed = false;
+#if defined(STRATA_USE_HIP)
+                // The copied experts also have to run on the GPU, and small copies do not reach link_gbs: time the real path.
+                if (const double t = time_miss_copy_path(pick[0] / NEXP, NJ); t > 0) {
+                    t_copy3 = t;
+                    copy_timed = true;
+                }
+#endif
                 const bool fast_cpu = t_cpu3 <= cpu_calib_ratio * t_copy3;
                 cpu_max_pageable = 4;
                 cpu_max_pinned = fast_cpu ? 4 : 0;
                 promo_budget = 2;
-                std::fprintf(stderr, "[ncx] CPU expert timing: 1 job %.0f us, %d jobs %.0f us vs %d slab copies %.0f us (%.1f MiB at %.1f GB/s): split cpu_max_pinned=%d cpu_max_pageable=%d\n",
-                             1e6 * t_cpu1, NJ, 1e6 * t_cpu3, NJ, 1e6 * t_copy3, bytes / 1048576.0, link_gbs, cpu_max_pinned, cpu_max_pageable);
+                std::fprintf(stderr, "[ncx] CPU expert timing: 1 job %.0f us, %d jobs %.0f us vs %d slab copies %.0f us (%s, %.1f MiB, link %.1f GB/s): split cpu_max_pinned=%d cpu_max_pageable=%d\n",
+                             1e6 * t_cpu1, NJ, 1e6 * t_cpu3, NJ, 1e6 * t_copy3, copy_timed ? "timed with their GPU compute" : "estimated", bytes / 1048576.0, link_gbs, cpu_max_pinned, cpu_max_pageable);
             } else {
                 cpu_max_pinned = 0;
                 cpu_max_pageable = 4;
@@ -4000,6 +4011,44 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
     ncx::set_expert_rows(T);
     ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, npairs, TOPK, CLAMP, d_e8p, xs, st);
 }
+
+#if defined(STRATA_USE_HIP)
+// Load-time timing for the CPU-expert policy: median seconds to copy n pinned experts of one MoE layer into scratch slots and run
+// them on the GPU for one decode row, as a miss does. Returns 0 if the layer has fewer than n pinned experts.
+double Engine::time_miss_copy_path(int layer, int n) {
+    const int base_g = layer * NEXP;
+    std::vector<int> es;
+    for (int e = 0; e < NEXP && (int)es.size() < n; ++e)
+        if (tier.pin_off[(size_t)(base_g + e)] >= 0 && pack.experts[(size_t)(base_g + e)].bytes > 0) es.push_back(e);
+    if ((int)es.size() < n || n > tier.nscratch || n > TOPK) return 0;
+    std::vector<std::vector<int>> by_e((size_t)NEXP);
+    std::vector<int32_t> ids((size_t)TOPK, 0);
+    std::vector<uint16_t> z((size_t)LAT);
+    for (int i = 0; i < LAT; ++i) z[(size_t)i] = f2bf(0.01f * (float)(i % 37 - 18));
+    for (int k = 0; k < n; ++k) {
+        ids[(size_t)k] = es[(size_t)k];
+        by_e[(size_t)es[(size_t)k]].push_back(k);
+        tier.res[(size_t)(base_g + es[(size_t)k])] = tier.nhot + k;
+    }
+    CK(cudaMemcpy(d_topk_ids, ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_latent, z.data(), z.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    ncx::launch_expert_prep(d_latent, 1, xs, st);
+    std::vector<double> ts;
+    for (int rep = 0; rep < 24; ++rep) {
+        CK(cudaStreamSynchronize(st));
+        const double t0 = now_s();
+        for (int k = 0; k < n; ++k) fetch_expert(base_g + es[(size_t)k], tier.nhot + k, stc);
+        CK(cudaEventRecord(ev_copy, stc));
+        CK(cudaStreamWaitEvent(st, ev_copy, 0));
+        pool_group(es, by_e, base_g, 1);
+        CK(cudaStreamSynchronize(st));
+        if (rep >= 8) ts.push_back(now_s() - t0);
+    }
+    for (int e : es) tier.res[(size_t)(base_g + e)] = -1;
+    std::sort(ts.begin(), ts.end());
+    return ts[ts.size() / 2];
+}
+#endif
 
 void Engine::run_moe_pool(Layer& l, int T, int phase) {
     if (phase == 2) {  // finish of a decode step whose copies were issued by phase 3: wait for them, run the experts, collect the CPU experts, combine
