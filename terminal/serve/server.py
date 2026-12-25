@@ -7776,8 +7776,12 @@ class Service:
                 # before the engine queue.  The wait is the queue's own kind of wait: queue_timeout bounds it (the
                 # same 429 when it expires) and a client that hangs up ends it (ClientGone, like a prepared request
                 # whose client left).  The cancel Event carries the key's identity, stamped when it was watched.
-                gate.acquire(getattr(cancel, "_strata_key", None), cancel=cancel,
-                             deadline=None if self.queue_timeout_s is None else time.monotonic() + self.queue_timeout_s)
+                # A keep-alive goes out every QUEUE_BEAT_S, as in the engine queue (#1619): a client with a stream
+                # idle timeout must not abort a healthy waiting request.
+                deadline = None if self.queue_timeout_s is None else time.monotonic() + self.queue_timeout_s
+                while not gate.acquire(getattr(cancel, "_strata_key", None), cancel=cancel, deadline=deadline,
+                                       beat=QUEUE_BEAT_S):
+                    yield "ping", None
                 counted = True
             reasoning, content, calls = [], [], []
             for item in self._run_opencc(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
@@ -11217,11 +11221,13 @@ class KeyLimits:
             reach = min(reach, pol["max_concurrent"])
         return self.held[name] < reach
 
-    def acquire(self, key, cancel=None, deadline=None) -> None:
-        """Wait until this key's figures leave room, then count the request.  Raises QueueWaitExpired when
-        `deadline` runs out (the handler turns it into the same 429 the engine queue's wait gets) and ClientGone
-        when `cancel` says the client already left."""
+    def acquire(self, key, cancel=None, deadline=None, beat=None) -> bool:
+        """Wait until this key's figures leave room, then count the request: True.  With `beat`, False after that
+        many seconds without room, nothing counted: the caller sends a keep-alive and asks again.  Raises
+        QueueWaitExpired when `deadline` runs out (the handler turns it into the same 429 the engine queue's wait
+        gets) and ClientGone when `cancel` says the client already left."""
         pol, name = self._row(key)
+        pause = None if beat is None else time.monotonic() + beat
         with self.cv:
             while not self._room(pol, name):
                 if cancel is not None and cancel.is_set():
@@ -11230,8 +11236,11 @@ class KeyLimits:
                 if left is not None and left <= 0:
                     raise QueueWaitExpired(f"the inference queue wait deadline expired while {name} was at its "
                                            "api_keys limit; retry later")
+                if pause is not None and time.monotonic() >= pause:
+                    return False
                 self.cv.wait(0.25 if left is None else min(0.25, left))
             self.held[name] += 1
+            return True
 
     def release(self, key) -> None:
         pol, name = self._row(key)
