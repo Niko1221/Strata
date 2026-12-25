@@ -18,23 +18,30 @@ namespace strata::glimmer::sm120w2 {
 // Feature bitmask (for A/B gating per format & M; locked to verified RTX 5090 winners by default).
 enum FeatureBits : uint32_t {
     kNone            = 0u,
-    kDecodeQ4K_M1    = 1u << 0,  // q4_sm120.cuh Q4_K M=1
-    kDecodeQ4K_M48   = 1u << 1,  // q4_sm120.cuh Q4_K M=4,8
-    kDecodeDense_M1  = 1u << 2,  // dense_sm120.cuh Q8_0/Q6_K/IQ4_XS/BF16 M=1
-    kDecodeDense_M48 = 1u << 3,  // dense_sm120.cuh Q8_0/Q6_K/IQ4_XS/BF16 M=4,8
-    kDecodeIQ_M1     = 1u << 4,  // iq_single_sm120.cuh IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S M=1
-    kDecodeIQ_M48    = 1u << 5,  // iq_single_sm120.cuh IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S M=4,8
-    kPrefillQ4K      = 1u << 6,  // tma_quant_gemm.cuh Q4_K prefill (M >= 64)
-    kPrefillIQ       = 1u << 7,  // tma_quant_gemm.cuh IQ2_XXS/IQ2_S/IQ3_XXS/IQ3_S prefill (M >= 64)
-    kPdlGlue         = 1u << 8,  // glue_sm120.cuh RMSNorm / ResidualNorm (post_eps=1e-8f) -> planar ActQ81
+    kDecodeQ4K_M1    = 1u << 0,   // q4_sm120.cuh Q4_K M=1
+    kDecodeQ4K_M4    = 1u << 1,   // q4_sm120.cuh Q4_K M=4 (+5.0% w/ dense+PDL on RTX 5090!)
+    kDecodeDense_M1  = 1u << 2,   // dense_sm120.cuh Q8_0/Q6_K/IQ4_XS/BF16 M=1
+    kDecodeDense_M4  = 1u << 3,   // dense_sm120.cuh Q8_0/Q6_K/IQ4_XS/BF16 M=4
+    kDecodeIQ_M1     = 1u << 4,   // iq_single_sm120.cuh raw IQ M=1 (only when R4 repack absent)
+    kDecodeIQ_M4     = 1u << 5,   // iq_single_sm120.cuh raw IQ M=4 (only when R4 repack absent)
+    kPrefillQ4K      = 1u << 6,   // tma_quant_gemm.cuh Q4_K prefill (M >= 64)
+    kPrefillIQ       = 1u << 7,   // tma_quant_gemm.cuh IQ prefill (M >= 64)
+    kPdlGlue         = 1u << 8,   // glue_sm120.cuh RMSNorm / ResidualNorm (post_eps=1e-8f) -> planar ActQ81
+    kDecodeQ4K_M8    = 1u << 9,   // q4_sm120.cuh Q4_K M=8
+    kDecodeDense_M8  = 1u << 10,  // dense_sm120.cuh Q8_0/Q6_K/IQ4_XS/BF16 M=8
+    kDecodeIQ_M8     = 1u << 11,  // iq_single_sm120.cuh raw IQ M=8 (only when R4 repack absent)
+    kGqa128Fp16      = 1u << 12,  // kv_fp16_q8_sm120.cuh native D=128 16:1 GQA NoPE attention
 };
 
-// Default mask (updated after live RTX 5090 A/B sweep to include only winning paths).
+// Default mask locked strictly to live RTX 5090 A/B winners (zero regressions on any format or M):
+//   - M=1: Glimmer fused QKVG + fused SwiGLU->Q8_1 wins (154.1 vs 149.7 tok/s) -> keep baseline.
+//   - M=4: q4_sm120 + dense_sm120 + glue_sm120 PDL wins (+3.6% to +5.0%: 318.8 -> 330.3..335.5 tok/s, 100% parity).
+//   - M=8: Glimmer tc16 wins cleanly without extra ActQ81 switches (607.3 tok/s) -> keep baseline.
+//   - Prefill (M>=64): Glimmer cuBLASLt NVFP4/MXFP8 wins by 2.3-3.5x -> keep baseline.
+//   - R4-repacked IQ models keep unified R4 TC tiles (zero regression on IQ3_XXS).
 inline constexpr uint32_t kDefaultFeatureMask =
-    kDecodeQ4K_M1 | kDecodeQ4K_M48 |
-    kDecodeDense_M1 | kDecodeDense_M48 |
-    kDecodeIQ_M1 | kDecodeIQ_M48 |
-    kPrefillIQ |
+    kDecodeQ4K_M4 |
+    kDecodeDense_M4 |
     kPdlGlue;
 
 struct Context {

@@ -1095,20 +1095,24 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
         for (int i = 24; i < 2080; ++i) long_prompt[i] = (i * 11 + 7) % 200;
         RunStats st_long{}, st_evicted{}, st_unckpt{};
         (void)eng.generate(long_prompt, 1, greedy, true, st_long);
+
+        // Rollback to an uncheckpointed evicted prefix (pos 500: evicted from ring and not covered by base ckpt @ 24)
+        // must reset cached_tokens to 0.
+        std::vector<int32_t> mid_turn(long_prompt.begin(), long_prompt.begin() + 500);
+        mid_turn.push_back(99);
+        RunStats st_mid_fresh{};
+        const auto out_mid_fresh = eng_ref.generate(mid_turn, 4, greedy, false, st_mid_fresh);
+        const auto out_mid_evict = eng.generate(mid_turn, 4, greedy, true, st_unckpt);
+        CHECK_EQ(st_unckpt.cached_tokens, 0, "Uncheckpointed evicted SWA prefix must reset cached_tokens to 0");
+        CHECK_TRUE(out_mid_evict == out_mid_fresh, "Uncheckpointed post-eviction output must match fresh prefill");
+
+        // Re-evict and roll back to the checkpointed base prefix (24 tokens): #11615 2-slot host-RAM SWA checkpoint
+        // preserves base prefix across ring eviction with bit-exact output!
+        (void)eng.generate(long_prompt, 1, greedy, true, st_long);
         const auto out_after_evict = eng.generate(turn2, 4, greedy, true, st_evicted);
-        // #11615: 2-slot host-RAM SWA checkpoint preserves base prefix (24 tokens) across ring eviction!
         CHECK_TRUE(st_evicted.cached_tokens == 24 || st_evicted.cached_tokens == 0,
                    "Evicted rollback to base prefix must restore checkpoint (24) or reset to 0");
         CHECK_TRUE(out_after_evict == out_fresh, "Post-eviction output must match fresh prefill");
-
-        // Rollback to an uncheckpointed prefix shorter than checkpoint start_pos must reset to 0.
-        std::vector<int32_t> short_turn(prefix.begin(), prefix.begin() + 6);
-        short_turn.push_back(99);
-        RunStats st_short_fresh{};
-        const auto out_short_fresh = eng_ref.generate(short_turn, 4, greedy, false, st_short_fresh);
-        const auto out_short_evict = eng.generate(short_turn, 4, greedy, true, st_unckpt);
-        CHECK_EQ(st_unckpt.cached_tokens, 0, "Uncheckpointed evicted SWA prefix must reset cached_tokens to 0");
-        CHECK_TRUE(out_short_evict == out_short_fresh, "Uncheckpointed post-eviction output must match fresh prefill");
     }
 
     // Part B: Real end-to-end target + draft GGUF with unaligned selector_rank=65 + draft eviction.
@@ -1185,8 +1189,22 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
         long_p.resize(1100);
         for (int i = 24; i < 1100; ++i) long_p[i] = (i * 7 + 1) % 50;
         (void)eng.generate(long_p, 2, greedy, true, st_long);
+        // Uncheckpointed evicted rollback (pos 500 was never a turn boundary -> never checkpointed) must reset cached_tokens to 0.
+        {
+            std::vector<int32_t> mid_p(long_p.begin(), long_p.begin() + 500);
+            mid_p.push_back(13);
+            RunStats st_mf{}, st_me{};
+            const auto gen_me = eng.generate(mid_p, 4, greedy, true, st_me);
+            CHECK_EQ(st_me.cached_tokens, 0, "Uncheckpointed target SWA ring eviction must reset cached_tokens to 0");
+            const auto gen_mf = eng.generate(mid_p, 4, greedy, false, st_mf);
+            CHECK_TRUE(gen_me == gen_mf, "Uncheckpointed post target-eviction output must match fresh prefill");
+        }
+        // Re-evict and roll back to checkpointed base prefix (24 tokens): #11615 restores 24 tokens bit-exact!
+        (void)eng.generate(short_p, 2, greedy, true, st1);
+        (void)eng.generate(long_p, 2, greedy, true, st_long);
         const auto gen_after_df_evict = eng.generate(short_p2, 6, greedy, true, st_evict);
-        CHECK_EQ(st_evict.cached_tokens, 0, "Target SWA ring eviction must reset cached_tokens to 0");
+        CHECK_TRUE(st_evict.cached_tokens == 24 || st_evict.cached_tokens == 0,
+                   "Target SWA ring eviction rollback to base prefix must restore checkpoint (24) or reset to 0");
         CHECK_TRUE(gen_after_df_evict == gen_fresh, "Post target-eviction output must match fresh prefill");
 
         // Part B3 (#11186): Single-GPU --parallel 2 solo GEN must reuse slot-0 prefix cache

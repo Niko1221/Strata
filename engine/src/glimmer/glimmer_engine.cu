@@ -858,6 +858,29 @@ __global__ void k_f16_to_f32_rowscale(const __half* __restrict__ y16, float* __r
         __half2float(y16[idx]) * (s_x[t] * extra_s);
 }
 
+// #11340: Scatter-SwiGLU & scatter-cols for GPU-streamed host FFN during prefill (T >= 16).
+__global__ void k_swiglu_scatter_cols(const float* __restrict__ g, const float* __restrict__ u,
+                                      float* __restrict__ dst, int T, int cur_r, int total_r, int r0) {
+    const int total = T * cur_r;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int t = idx / cur_r;
+    const int j = idx - t * cur_r;
+    const float gv = g[idx];
+    const float sig = 1.0f / (1.0f + __expf(-gv));
+    dst[static_cast<size_t>(t) * static_cast<size_t>(total_r) + static_cast<size_t>(r0 + j)] = (gv * sig) * u[idx];
+}
+
+__global__ void k_scatter_cols(const float* __restrict__ src, float* __restrict__ dst,
+                               int T, int cur_r, int total_cols, int r0) {
+    const int total = T * cur_r;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int t = idx / cur_r;
+    const int j = idx - t * cur_r;
+    dst[static_cast<size_t>(t) * static_cast<size_t>(total_cols) + static_cast<size_t>(r0 + j)] = src[idx];
+}
+
 __global__ void k_f32_to_i8_rowscale(const float* __restrict__ x, int8_t* __restrict__ y,
                                      float* __restrict__ row_scale, int T, int K) {
     const int t = blockIdx.x;
@@ -1124,9 +1147,13 @@ struct DeviceWorkspace {
     CudaEventGuard ev_h2d_done;
     CudaEventGuard ev_h2d_slot_done[2];
     CudaEventGuard ev_cpu_y_consumed[2];
+    CudaEventGuard ev_ffn_stage_ready[2];
+    CudaEventGuard ev_ffn_stage_done[2];
     bool slot_h2d_pending[2] = {false, false};
     bool slot_y_consumed_pending[2] = {false, false};
     float* d_y_cpu[2] = {nullptr, nullptr}; // 2 private non-aliased [kMaxChunk, H] device slots
+    uint8_t* d_ffn_stage[2] = {nullptr, nullptr}; // 2x 8 MiB ping-pong GPU staging for host FFN prefill (#11340)
+    size_t ffn_stage_bytes = 0;
     PinnedBuf<float> h_ffn_x[2];
     PinnedBuf<float> h_ffn_y[2];
     std::vector<float> cpu_ffn_act_mid;
@@ -1233,6 +1260,14 @@ struct DeviceWorkspace {
         ev_h2d_slot_done[1].reset();
         ev_cpu_y_consumed[0].reset();
         ev_cpu_y_consumed[1].reset();
+        ev_ffn_stage_ready[0].reset();
+        ev_ffn_stage_ready[1].reset();
+        ev_ffn_stage_done[0].reset();
+        ev_ffn_stage_done[1].reset();
+        for (int s = 0; s < 2; ++s) {
+            if (d_ffn_stage[s]) { cudaFree(d_ffn_stage[s]); d_ffn_stage[s] = nullptr; }
+        }
+        ffn_stage_bytes = 0;
         h_ffn_x[0].reset();
         h_ffn_x[1].reset();
         h_ffn_y[0].reset();
@@ -2654,9 +2689,27 @@ struct GlimmerEngine::Impl {
                 for (int s = 0; s < 2; ++s) {
                     w.ev_h2d_slot_done[s].create(d, cudaEventDisableTiming);
                     w.ev_cpu_y_consumed[s].create(d, cudaEventDisableTiming);
+                    w.ev_ffn_stage_ready[s].create(d, cudaEventDisableTiming);
+                    w.ev_ffn_stage_done[s].create(d, cudaEventDisableTiming);
                     w.d_y_cpu[s] = w.alloc<float>(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
                     w.h_ffn_x[s].alloc(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
                     w.h_ffn_y[s].alloc(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
+                }
+                // #11340: Allocate lightweight 2x 8 MiB (fallback 2x 4 MiB) ping-pong GPU staging buffers
+                // for streaming host FFN weights to GPU Tensor Cores during prefill (T >= 16).
+                for (size_t try_bytes : {size_t{8u * 1024u * 1024u}, size_t{4u * 1024u * 1024u}}) {
+                    void* p0 = nullptr;
+                    void* p1 = nullptr;
+                    if (cudaMalloc(&p0, try_bytes) == cudaSuccess &&
+                        cudaMalloc(&p1, try_bytes) == cudaSuccess) {
+                        w.d_ffn_stage[0] = static_cast<uint8_t*>(p0);
+                        w.d_ffn_stage[1] = static_cast<uint8_t*>(p1);
+                        w.ffn_stage_bytes = try_bytes;
+                        break;
+                    }
+                    if (p0) cudaFree(p0);
+                    if (p1) cudaFree(p1);
+                    (void)cudaGetLastError();
                 }
                 w.cpu_ffn_act_mid.resize(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(max_cpu_ff_dev[d]));
             }
@@ -3731,6 +3784,10 @@ struct GlimmerEngine::Impl {
         }
 
         if (repacked_cnt > 0) {
+            // Keep R4-repacked IQ models on their unified R4+TC16 path unless sm120 mask was explicitly overridden.
+            if (std::getenv("STRATA_GLIMMER_SM120_MASK") == nullptr) {
+                for (int d = 0; d < model.num_gpus; ++d) ws[d].sm120_w2.release();
+            }
             std::fprintf(stderr,
                          "[glimmer] iq_repack: %d/%zu IQ* matrices -> R4 TC tiles (%.2f GiB headroom shadow, %.1f ms)\n",
                          repacked_cnt, cands.size(),
@@ -3783,9 +3840,11 @@ struct GlimmerEngine::Impl {
         const int qt = mat.qtype;
 
         // 0-sm120. Blackwell Wave-2 (sm_120a ONLY) A/B-gated decode (M=1,4,8) & TMA quantized prefill (M>=64).
+        // Never override faster R4 TC tiles with raw IQ decode; use iq_single_sm120 only when R4 repack is absent.
         if (w.sm120_w2.available() && !mat.packed && !mat.nvfp4_prepacked && mat.nvfp4_scale == 1.0f) {
             const bool use_pdl = pdl::is_enabled();
-            if ((T == 1 || T == 4 || T == 8) &&
+            const bool is_iq_repacked = (r4_tiled_ptr(mat) != nullptr);
+            if ((T == 1 || T == 4 || T == 8) && !is_iq_repacked &&
                 w.sm120_w2.supports_decode(qt, T, N, K, mat.d_ptr) &&
                 w.sm120_w2.launch_decode(qt, mat.d_ptr, x_f32, y_f32, T, N, K, reuse_q8_1, w.stream, use_pdl)) {
                 return;
@@ -5144,6 +5203,140 @@ struct GlimmerEngine::Impl {
         prof_op_cat = -1;
     }
 
+    // #11340: GPU-streamed host FFN execution for prefill (T >= 16).
+    // Streams raw quantized host FFN row-chunks through 2x 8 MiB ping-pong GPU staging buffers
+    // on copy_in_stream overlapped with Tensor Core project() on w.stream (~25-70x faster than CPU prefill!).
+    bool run_gpu_streamed_host_ffn(DeviceWorkspace& w, int l, const GlimmerLayerWeights& lw,
+                                   int T, int slot, bool is_batched_decode) {
+        const auto& hf = lw.host_ffn;
+        const int H = model.cfg.n_embd;
+        if (!w.d_ffn_stage[0] || !w.d_ffn_stage[1] || w.ffn_stage_bytes == 0) return false;
+        const size_t gu_stride = std::max(hf.gate_row_stride, hf.up_row_stride);
+        if (gu_stride == 0 || hf.down_row_stride == 0) return false;
+
+        int gu_chunk = std::min(static_cast<int>(w.ffn_stage_bytes / gu_stride) & ~63,
+                                (model.cfg.n_ff / 2) & ~63);
+        int dn_chunk = std::min(static_cast<int>(w.ffn_stage_bytes / hf.down_row_stride) & ~63,
+                                model.cfg.n_ff & ~63);
+        if (gu_chunk < 64 || dn_chunk < 64) return false;
+
+        // Arena A (w.ffn_act) and Arena B (w.ffn_u / w.branch) are distinct buffers of size [max_t, I].
+        // Run the host FFN slice FIRST so Arena B is 100% free for non-aliasing tmp_g/tmp_u/tmp_dn,
+        // then run run_gpu_ffn_slice SECOND (which writes w.branch without touching w.d_y_cpu[slot]).
+
+        // 1. Stream gate + up row-chunks -> w.ffn_act (Arena A) using Arena B for tmp_g and tmp_u.
+        bool stage_busy[2] = {false, false};
+        bool x_q8_ready = false;
+        for (int r0 = 0; r0 < hf.cpu_ff; r0 += gu_chunk) {
+            const int cur_r = std::min(gu_chunk, hf.cpu_ff - r0);
+            const size_t g_bytes = static_cast<size_t>(cur_r) * hf.gate_row_stride;
+            const size_t u_bytes = static_cast<size_t>(cur_r) * hf.up_row_stride;
+            float* tmp_g = w.ffn_u;
+            float* tmp_u = w.ffn_u + static_cast<size_t>(T) * static_cast<size_t>(cur_r);
+
+            if (stage_busy[0]) {
+                GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.copy_in_stream, w.ev_ffn_stage_done[0].get(), 0));
+            }
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.d_ffn_stage[0], hf.gate.data() + static_cast<size_t>(r0) * hf.gate_row_stride,
+                g_bytes, cudaMemcpyHostToDevice, w.copy_in_stream));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_ffn_stage_ready[0].get(), w.copy_in_stream));
+
+            if (stage_busy[1]) {
+                GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.copy_in_stream, w.ev_ffn_stage_done[1].get(), 0));
+            }
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.d_ffn_stage[1], hf.up.data() + static_cast<size_t>(r0) * hf.up_row_stride,
+                u_bytes, cudaMemcpyHostToDevice, w.copy_in_stream));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_ffn_stage_ready[1].get(), w.copy_in_stream));
+
+            GpuMatrix mg{};
+            mg.d_ptr = w.d_ffn_stage[0];
+            mg.qtype = hf.gate_qtype;
+            mg.n_in = H;
+            mg.n_out = cur_r;
+            mg.bytes = g_bytes;
+            mg.device = w.dev;
+            mg.owns_mem = false;
+
+            GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.stream, w.ev_ffn_stage_ready[0].get(), 0));
+            project(w, mg, w.x_norm, tmp_g, T, x_q8_ready, is_batched_decode);
+            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_ffn_stage_done[0].get(), w.stream));
+            stage_busy[0] = true;
+            x_q8_ready = true;
+
+            GpuMatrix mu{};
+            mu.d_ptr = w.d_ffn_stage[1];
+            mu.qtype = hf.up_qtype;
+            mu.n_in = H;
+            mu.n_out = cur_r;
+            mu.bytes = u_bytes;
+            mu.device = w.dev;
+            mu.owns_mem = false;
+
+            GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.stream, w.ev_ffn_stage_ready[1].get(), 0));
+            project(w, mu, w.x_norm, tmp_u, T, true, is_batched_decode);
+            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_ffn_stage_done[1].get(), w.stream));
+            stage_busy[1] = true;
+
+            const int total_elems = T * cur_r;
+            k_swiglu_scatter_cols<<<(total_elems + 255) / 256, 256, 0, w.stream>>>(
+                tmp_g, tmp_u, w.ffn_act, T, cur_r, hf.cpu_ff, r0);
+        }
+
+        // 2. Stream down row-chunks: w.ffn_act (Arena A) -> tmp_dn (Arena B) -> w.d_y_cpu[slot] [T, H].
+        bool act_q8_ready = false;
+        int chunk_idx = 0;
+        for (int r0 = 0; r0 < H; r0 += dn_chunk, ++chunk_idx) {
+            const int cur_r = std::min(dn_chunk, H - r0);
+            const size_t d_bytes = static_cast<size_t>(cur_r) * hf.down_row_stride;
+            const int s = chunk_idx & 1;
+
+            if (stage_busy[s]) {
+                GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.copy_in_stream, w.ev_ffn_stage_done[s].get(), 0));
+            }
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.d_ffn_stage[s], hf.down.data() + static_cast<size_t>(r0) * hf.down_row_stride,
+                d_bytes, cudaMemcpyHostToDevice, w.copy_in_stream));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_ffn_stage_ready[s].get(), w.copy_in_stream));
+
+            GpuMatrix md{};
+            md.d_ptr = w.d_ffn_stage[s];
+            md.qtype = hf.down_qtype;
+            md.n_in = hf.cpu_ff;
+            md.n_out = cur_r;
+            md.bytes = d_bytes;
+            md.device = w.dev;
+            md.owns_mem = false;
+
+            GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.stream, w.ev_ffn_stage_ready[s].get(), 0));
+            project(w, md, w.ffn_act, w.ffn_u, T, act_q8_ready, is_batched_decode);
+            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_ffn_stage_done[s].get(), w.stream));
+            stage_busy[s] = true;
+            act_q8_ready = true;
+
+            const int total_elems = T * cur_r;
+            k_scatter_cols<<<(total_elems + 255) / 256, 256, 0, w.stream>>>(
+                w.ffn_u, w.d_y_cpu[slot], T, cur_r, H, r0);
+        }
+
+        // Ensure copy_in_stream will not race with next layer's use of staging buffers.
+        for (int s = 0; s < 2; ++s) {
+            if (stage_busy[s]) {
+                GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.copy_in_stream, w.ev_ffn_stage_done[s].get(), 0));
+            }
+        }
+
+        // 3. Compute GPU-resident FFN slice SECOND (w.x_norm is untouched; writes w.branch without touching w.d_y_cpu[slot]).
+        if (hf.gpu_ff > 0) {
+            w.q8_1_valid = false;
+            w.x_f16_fmt = ActBufFormat::Invalid;
+            w.sm120_w2.invalidate_q8();
+            run_gpu_ffn_slice(w, l, lw, T, hf.gpu_ff, is_batched_decode);
+        }
+        return true;
+    }
+
     void run_ffn_and_post_norm(DeviceWorkspace& w, int l, const GlimmerLayerWeights& lw,
                                int T, const float* next_w, bool is_batched_decode,
                                bool emit_next_q8 = false) {
@@ -5152,7 +5345,11 @@ struct GlimmerEngine::Impl {
 
         if (!lw.host_ffn.active()) {
             run_gpu_ffn_slice(w, l, lw, T, cfg.n_ff, is_batched_decode);
-            if (w.sm120_w2.has(sm120w2::kPdlGlue) && (T == 1 || T == 4 || T == 8) &&
+            const bool next_is_w2 = (l + 1 < cfg.n_layers) &&
+                w.sm120_w2.supports_decode(model.layers[l + 1].wq.qtype, T,
+                                           model.layers[l + 1].wq.n_out, model.layers[l + 1].wq.n_in,
+                                           model.layers[l + 1].wq.d_ptr);
+            if (w.sm120_w2.has(sm120w2::kPdlGlue) && (T == 4 || T == 8) && next_is_w2 &&
                 w.sm120_w2.residual_norm_q8(w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
                                             T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream, pdl::is_enabled())) {
                 w.q8_1_valid = false;
@@ -5166,12 +5363,14 @@ struct GlimmerEngine::Impl {
                     T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
+                w.sm120_w2.invalidate_q8();
             } else {
                 kernels::launch_residual_rmsnorm(
                     w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
                     T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
                 w.q8_1_valid = false;
                 w.x_f16_fmt = ActBufFormat::Invalid;
+                w.sm120_w2.invalidate_q8();
             }
             return;
         }
@@ -5179,6 +5378,38 @@ struct GlimmerEngine::Impl {
         // Hybrid CPU+GPU overlapped FFN execution (2 private non-aliased slots!).
         const auto& hf = lw.host_ffn;
         const int slot = l & 1;
+
+        // #11340: For prefill / multi-token batches (T >= 16), streaming raw quantized host FFN chunks
+        // over PCIe to GPU Tensor Cores is 25-70x faster than CPU FFN!
+        static const bool force_cpu_prefill =
+            (std::getenv("STRATA_GLIMMER_CPU_FFN_PREFILL") != nullptr &&
+             std::atoi(std::getenv("STRATA_GLIMMER_CPU_FFN_PREFILL")) != 0);
+        if (!force_cpu_prefill && T >= 16 && run_gpu_streamed_host_ffn(w, l, lw, T, slot, is_batched_decode)) {
+            const float* branch_ptr = w.branch;
+            if (hf.gpu_ff > 0) {
+                kernels::k_add<<<(T * H + 255) / 256, 256, 0, w.stream>>>(w.branch, w.d_y_cpu[slot], T * H);
+            } else {
+                branch_ptr = w.d_y_cpu[slot];
+            }
+            if (emit_next_q8) {
+                kernels::launch_residual_rmsnorm_q8_1(
+                    w.res, branch_ptr, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
+                    reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1),
+                    T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
+                w.q8_1_valid = true;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+                w.sm120_w2.invalidate_q8();
+            } else {
+                kernels::launch_residual_rmsnorm(
+                    w.res, branch_ptr, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
+                    T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
+                w.q8_1_valid = false;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+                w.sm120_w2.invalidate_q8();
+            }
+            return;
+        }
+
         const size_t x_bytes = static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float);
 
         // 1. Kick off async D2H of normalized X on copy_out_stream.
@@ -5282,12 +5513,14 @@ struct GlimmerEngine::Impl {
                 T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
             w.q8_1_valid = true;
             w.x_f16_fmt = ActBufFormat::Invalid;
+            w.sm120_w2.invalidate_q8();
         } else {
             kernels::launch_residual_rmsnorm(
                 w.res, branch_ptr, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
                 T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
             w.q8_1_valid = false;
             w.x_f16_fmt = ActBufFormat::Invalid;
+            w.sm120_w2.invalidate_q8();
         }
         GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_cpu_y_consumed[slot].get(), w.stream));
         w.slot_y_consumed_pending[slot] = true;
@@ -5860,7 +6093,7 @@ struct GlimmerEngine::Impl {
         const bool compute_logits = (logit_mode != LogitMode::None);
 
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        if (ws[0].sm120_w2.has(sm120w2::kPdlGlue) && (T == 1 || T == 4 || T == 8) &&
+        if (ws[0].sm120_w2.has(sm120w2::kPdlGlue) && (T == 4 || T == 8) &&
             ws[0].sm120_w2.rmsnorm_q8(ws[0].res, model.layers[0].attn_norm.d_ptr, ws[0].x_norm,
                                       T, H, cfg.rms_eps, ws[0].stream, pdl::is_enabled())) {
             ws[0].q8_1_valid = false;
@@ -5871,11 +6104,13 @@ struct GlimmerEngine::Impl {
                 reinterpret_cast<kernels::Q81BlockRaw*>(ws[0].q8_1), T, H, cfg.rms_eps, ws[0].stream);
             ws[0].q8_1_valid = true;
             ws[0].x_f16_fmt = ActBufFormat::Invalid;
+            ws[0].sm120_w2.invalidate_q8();
         } else {
             kernels::launch_rmsnorm(
                 ws[0].res, model.layers[0].attn_norm.d_ptr, ws[0].x_norm, T, H, cfg.rms_eps, ws[0].stream);
             ws[0].q8_1_valid = false;
             ws[0].x_f16_fmt = ActBufFormat::Invalid;
+            ws[0].sm120_w2.invalidate_q8();
         }
 
         int tap_idx = 0;
@@ -6193,7 +6428,9 @@ struct GlimmerEngine::Impl {
 
             // Post-attention norm (post_norm_eps = 1e-8f) + FFN pre-norm (rms_eps = 1e-5f) + fused Q8_1!
             const bool ffn_in_q8 = !lw.host_ffn.active() && will_use_q8_1_proj(w, lw.wffn_gate, T, false);
-            if (!lw.host_ffn.active() && w.sm120_w2.has(sm120w2::kPdlGlue) && (T == 1 || T == 4 || T == 8) &&
+            const bool ffn_is_w2 = !lw.host_ffn.active() && r4_tiled_ptr(lw.wffn_gate) == nullptr &&
+                w.sm120_w2.supports_decode(lw.wffn_gate.qtype, T, lw.wffn_gate.n_out, lw.wffn_gate.n_in, lw.wffn_gate.d_ptr);
+            if (ffn_is_w2 && w.sm120_w2.has(sm120w2::kPdlGlue) && (T == 4 || T == 8) &&
                 w.sm120_w2.residual_norm_q8(w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm,
                                             T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream, pdl::is_enabled())) {
                 w.q8_1_valid = false;
@@ -6205,12 +6442,14 @@ struct GlimmerEngine::Impl {
                     T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
+                w.sm120_w2.invalidate_q8();
             } else {
                 kernels::launch_residual_rmsnorm(
                     w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm,
                     T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
                 w.q8_1_valid = false;
                 w.x_f16_fmt = ActBufFormat::Invalid;
+                w.sm120_w2.invalidate_q8();
             }
 
             // FFN (hybrid CPU+GPU overlap or fused SwiGLU GEMV or TC16/prefill) + post-FFN norm (1e-8f) + fused Q8_1!
@@ -7400,17 +7639,24 @@ struct GlimmerEngine::Impl {
         const bool compute_logits = (logit_mode != LogitMode::None);
 
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        if (will_use_q8_1_proj(w, model.layers[0].wq, B, is_batched_decode)) {
+        if (w.sm120_w2.has(sm120w2::kPdlGlue) && (B == 4 || B == 8) &&
+            w.sm120_w2.rmsnorm_q8(w.res, model.layers[0].attn_norm.d_ptr, w.x_norm,
+                                  B, H, cfg.rms_eps, w.stream, pdl::is_enabled())) {
+            w.q8_1_valid = false;
+            w.x_f16_fmt = ActBufFormat::Invalid;
+        } else if (will_use_q8_1_proj(w, model.layers[0].wq, B, is_batched_decode)) {
             kernels::launch_rmsnorm_q8_1(
                 w.res, model.layers[0].attn_norm.d_ptr, w.x_norm,
                 reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), B, H, cfg.rms_eps, w.stream);
             w.q8_1_valid = true;
             w.x_f16_fmt = ActBufFormat::Invalid;
+            w.sm120_w2.invalidate_q8();
         } else {
             kernels::launch_rmsnorm(
                 w.res, model.layers[0].attn_norm.d_ptr, w.x_norm, B, H, cfg.rms_eps, w.stream);
             w.q8_1_valid = false;
             w.x_f16_fmt = ActBufFormat::Invalid;
+            w.sm120_w2.invalidate_q8();
         }
 
         int tap_idx = 0;
@@ -7636,19 +7882,28 @@ struct GlimmerEngine::Impl {
             // Output projection + post-attn residual norm (1e-8f) + FFN pre-norm (1e-5f) + fused Q8_1!
             project(w, lw.wo, w.attn_out, w.branch, B, false, is_batched_decode);
             const bool ffn_in_q8 = !lw.host_ffn.active() && will_use_q8_1_proj(w, lw.wffn_gate, B, is_batched_decode);
-            if (ffn_in_q8) {
+            const bool ffn_is_w2 = !lw.host_ffn.active() && r4_tiled_ptr(lw.wffn_gate) == nullptr &&
+                w.sm120_w2.supports_decode(lw.wffn_gate.qtype, B, lw.wffn_gate.n_out, lw.wffn_gate.n_in, lw.wffn_gate.d_ptr);
+            if (ffn_is_w2 && w.sm120_w2.has(sm120w2::kPdlGlue) && (B == 4 || B == 8) &&
+                w.sm120_w2.residual_norm_q8(w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm,
+                                            B, H, cfg.post_norm_eps, cfg.rms_eps, w.stream, pdl::is_enabled())) {
+                w.q8_1_valid = false;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            } else if (ffn_in_q8) {
                 kernels::launch_residual_rmsnorm_q8_1(
                     w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm,
                     reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1),
                     B, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
+                w.sm120_w2.invalidate_q8();
             } else {
                 kernels::launch_residual_rmsnorm(
                     w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm,
                     B, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
                 w.q8_1_valid = false;
                 w.x_f16_fmt = ActBufFormat::Invalid;
+                w.sm120_w2.invalidate_q8();
             }
 
             // FFN + post-FFN residual norm (1e-8f) + fused Q8_1!

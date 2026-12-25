@@ -258,12 +258,14 @@ bool Context::supports_decode(int qtype, int M, int N, int K, const void* w_ptr)
     if (M != 1 && M != 4 && M != 8) return false;
     if (M > impl->max_m || K > impl->max_k) return false;
 
-    const bool m1 = (M == 1);
+    const uint32_t q4_bit    = (M == 1) ? kDecodeQ4K_M1    : (M == 4 ? kDecodeQ4K_M4    : kDecodeQ4K_M8);
+    const uint32_t dense_bit = (M == 1) ? kDecodeDense_M1  : (M == 4 ? kDecodeDense_M4  : kDecodeDense_M8);
+    const uint32_t iq_bit    = (M == 1) ? kDecodeIQ_M1     : (M == 4 ? kDecodeIQ_M4     : kDecodeIQ_M8);
     if (qtype == 12) {
-        return has(m1 ? kDecodeQ4K_M1 : kDecodeQ4K_M48) && aligned_to(w_ptr, 16);
+        return has(q4_bit) && aligned_to(w_ptr, 16);
     }
     if (qtype == 8 || qtype == 14 || qtype == 23 || qtype == 30) {
-        if (!has(m1 ? kDecodeDense_M1 : kDecodeDense_M48) || !aligned_to(w_ptr, 16)) return false;
+        if (!has(dense_bit) || !aligned_to(w_ptr, 16)) return false;
         const dense::Fmt f = (qtype == 30) ? dense::Fmt::BF16
                            : (qtype == 8)  ? dense::Fmt::Q8_0
                            : (qtype == 14) ? dense::Fmt::Q6_K
@@ -272,7 +274,7 @@ bool Context::supports_decode(int qtype, int M, int N, int K, const void* w_ptr)
     }
     const int sidx = single_book_idx(qtype);
     if (sidx >= 0) {
-        return has(m1 ? kDecodeIQ_M1 : kDecodeIQ_M48) &&
+        return has(iq_bit) &&
                impl->single_books_ok[sidx] &&
                K <= 16384 &&
                aligned_to(w_ptr, 2);
