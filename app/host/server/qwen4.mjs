@@ -306,6 +306,7 @@ export function qwen4RamReserveArgs(config, profile, ramGib, userGib = null, rea
  *  - The person's own "GPU memory for other apps" number always wins.
  *  - Stale strata-q4-lite `--vram-reserve` is always stripped so the main `strata` engine never sees an unknown flag.
  *  Mirrors qwen4_family.py VRAM_RESERVE_WORK_MIB = 1536 (the host test pins the two). */
+export const QWEN4_VRAM_RESERVE_WORK_SMALL_MIB = 1024;
 export const QWEN4_VRAM_RESERVE_WORK_MIB = 1536;
 export const QWEN4_VRAM_RESERVE_WORK_LARGE_MIB = 1024;
 export const QWEN4_VRAM_RESERVE_FLAG = '--vram-reserve-mib';
@@ -329,11 +330,16 @@ export const qwen4VramReserveMib = (profile, userMib = null, hardware = null, co
   if (headless || shared) return 0;
   const mem = placed.map(g => Number(g?.vram_gb)).filter(n => Number.isFinite(n) && n > 0);
   const minVram = mem.length ? Math.min(...mem) : null;
+  const tierMib = minVram !== null && minVram <= 8.5
+    ? QWEN4_VRAM_RESERVE_WORK_SMALL_MIB
+    : minVram !== null && minVram > 16
+      ? QWEN4_VRAM_RESERVE_WORK_LARGE_MIB
+      : QWEN4_VRAM_RESERVE_WORK_MIB;
   if (String(profile ?? '').toLowerCase() === 'work') {
-    return minVram !== null && minVram > 16 ? QWEN4_VRAM_RESERVE_WORK_LARGE_MIB : QWEN4_VRAM_RESERVE_WORK_MIB;
+    return tierMib;
   }
   if (backend === 'hip' && minVram !== null && minVram <= 16) {
-    return QWEN4_VRAM_RESERVE_WORK_MIB;
+    return minVram <= 8.5 ? QWEN4_VRAM_RESERVE_WORK_SMALL_MIB : QWEN4_VRAM_RESERVE_WORK_MIB;
   }
   return 0;
 };

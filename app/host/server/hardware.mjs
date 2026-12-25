@@ -7,7 +7,7 @@
  */
 import os from 'node:os';
 import { readFile } from 'node:fs/promises';
-import { parseCpuTopology, parseWindowsProcessors, parseNvidiaDevices, detectDrmGpus } from './device-probes.mjs';
+import { parseCpuTopology, parseWindowsProcessors, parseNvidiaDevices, detectDrmGpus, detectAmdX3dTopology, readLinuxL3Domains, detectAmdGpuBackend } from './device-probes.mjs';
 import { CONTEXT_TOKENS, VARIANTS, footprint } from './catalog.mjs';
 import { MODELS_DIR, diskFreeGb, diskTotalGb } from './store.mjs';
 import { probe, round } from './util.mjs';
@@ -112,6 +112,8 @@ export async function availableMemoryGb(platform) {
 async function detectCpu(platform) {
   const logical = os.cpus(), threads = logical.length || 1;
   let model = logical[0]?.model?.trim() ?? 'Unknown processor', ghz=round((logical[0]?.speed??0)/1000,2), processors=[];
+  let l3Domains = [];
+  const logicalToCore = new Map();
   if(platform==='darwin') {
     const [brand,physical,threadCount,packages]=await Promise.all([
       probe('sysctl',['-n','machdep.cpu.brand_string']),probe('sysctl',['-n','hw.physicalcpu']),probe('sysctl',['-n','hw.logicalcpu']),probe('sysctl',['-n','hw.packages'])
@@ -126,13 +128,26 @@ async function detectCpu(platform) {
       const fields=Object.fromEntries(block.split('\n').filter(l=>l.includes(':')).map(l=>{const i=l.indexOf(':');return [l.slice(0,i).trim(),l.slice(i+1).trim()];}));
       if(fields['physical id']&&fields['model name'])names.set(fields['physical id'],fields['model name']);
     }}catch{}
-    processors=parseCpuTopology(raw,model,process.arch,ghz,names);
+    const parsed=parseCpuTopology(raw,model,process.arch,ghz,names);
+    for(const p of parsed){
+      if(p.logicalToCore)for(const [k,v] of p.logicalToCore)logicalToCore.set(k,v);
+    }
+    processors=parsed.map(({logicalToCore: _map, ...rest})=>rest);
+    const allLogical=processors.flatMap(p=>p.logicalIds??[]);
+    if(allLogical.length)l3Domains=await readLinuxL3Domains(allLogical);
   } else if(platform==='win32') {
-    const raw=await probe('powershell.exe',['-NoProfile','-NonInteractive','-Command',utf8Script('Get-CimInstance Win32_Processor | Select-Object DeviceID,SocketDesignation,Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed | ConvertTo-Json -Compress')]);
+    const raw=await probe('powershell.exe',['-NoProfile','-NonInteractive','-Command',utf8Script('Get-CimInstance Win32_Processor | Select-Object DeviceID,SocketDesignation,Name,NumberOfCores,NumberOfLogicalProcessors,L3CacheSize,MaxClockSpeed | ConvertTo-Json -Compress')]);
     processors=parseWindowsProcessors(raw,process.arch);
   }
   const names=[...new Set(processors.map(p=>p.model))];
-  return {model:names.length===1?names[0]:names.length>1?names.join(' + '):model,cores:processors.length?processors.reduce((n,p)=>n+p.cores,0):threads,threads:processors.length?processors.reduce((n,p)=>n+p.threads,0):threads,arch:process.arch,ghz,processors,topologyKnown:!!processors.length};
+  const resolvedModel=names.length===1?names[0]:names.length>1?names.join(' + '):model;
+  const resolvedCores=processors.length?processors.reduce((n,p)=>n+p.cores,0):threads;
+  const resolvedThreads=processors.length?processors.reduce((n,p)=>n+p.threads,0):threads;
+  const x3d=detectAmdX3dTopology({model:resolvedModel,cores:resolvedCores,threads:resolvedThreads,l3Domains,logicalToCore});
+  return {
+    model:resolvedModel,cores:resolvedCores,threads:resolvedThreads,arch:process.arch,ghz,processors,topologyKnown:!!processors.length,
+    ...(x3d.x3d?{x3d:true,asymmetricCcd:x3d.asymmetricCcd,vcacheCores:x3d.vcacheCores,frequencyCores:x3d.frequencyCores,vcachePhysicalCpuIds:x3d.vcachePhysicalCpuIds}:{}),
+  };
 }
 
 async function detectGpus(platform, totalGb) {
@@ -192,7 +207,7 @@ async function detectGpus(platform, totalGb) {
       const parsed=JSON.parse(raw);
       const rows=(Array.isArray(parsed)?parsed:[parsed]).filter(row=>row?.Name&&!(/nvidia/i.test(row.Name)&&gpus.some(g=>g.vendor==='nvidia')));
       const dx=rows.length?parseDxAdapters(await probe('powershell.exe',['-NoProfile','-NonInteractive','-Command',DX_ADAPTERS_SCRIPT],8000)):[];
-      for(const card of windowsOtherGpus(rows,dx))gpus.push({...card,index:gpus.length,unified:false,backend:'vulkan'});
+      for(const card of windowsOtherGpus(rows,dx))gpus.push({...card,index:gpus.length,unified:false,backend:detectAmdGpuBackend(card.vendor,card.name,card.vramGb,Boolean(card.integrated))});
     }catch{}
   }
   gpus.forEach((g,i)=>{g.index=i;});
@@ -203,7 +218,7 @@ async function detectGpus(platform, totalGb) {
 function pickAccelerator(gpus, cpu, totalGb) {
   const best = [...gpus]
     .filter((g) => g.backend !== 'cpu')
-    .sort((a, b) => b.vramGb - a.vramGb)[0];
+    .sort((a, b) => Number(Boolean(a.integrated)) - Number(Boolean(b.integrated)) || b.vramGb - a.vramGb)[0];
   if (best) {
     return {
       backend: best.backend,

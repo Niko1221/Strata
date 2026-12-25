@@ -71,6 +71,16 @@ export function windowsOtherGpus(videoRows, dx) {
     }
     out.push(card);
   }
+  const hasDiscreteAmd = out.some(c => c.vendor === 'amd' && c.vramGb >= 4);
+  for (const card of out) {
+    if (card.vendor !== 'amd') continue;
+    const isBigUma = /gfx1151|strix\s*halo|\b80[456]0s\b/i.test(card.name) || card.vramGb >= 32;
+    const isSmallIgpu = !isBigUma && (
+      (/raphael|granite\s*ridge|phoenix|hawk\s*point|radeon\(tm\)\s*graphics\b/i.test(card.name) && card.vramGb <= 4)
+      || (hasDiscreteAmd && card.vramGb > 0 && card.vramGb <= 2.5)
+    );
+    if (isSmallIgpu) card.integrated = true;
+  }
   return out;
 }
 
@@ -80,10 +90,13 @@ export function d3dkmtTemperatureC(deci) {
   return Number.isFinite(c) && c > 0 && c <= 150 ? Math.round(c) : null;
 }
 
-/** One counter line: "G <luid> <load percent> <dedicated bytes in use> [<temperature in tenths of a degree>]". */
+/** One counter line: "G <luid> <load percent> <dedicated bytes in use> [<temperature in tenths of a degree>] [<shared bytes in use>]". */
 export function parseGpuCounterLine(line) {
-  const m = /^G\s+(luid_0x[0-9a-f]+_0x[0-9a-f]+)\s+(\d+(?:\.\d+)?)\s+(\d+)(?:\s+(-?\d+))?\s*$/i.exec(String(line));
-  return m ? { luid: m[1].toLowerCase(), utilizationPct: Math.max(0, Math.min(100, Number(m[2]))), memoryUsedGb: Number(m[3]) / 1024 ** 3, temperatureC: d3dkmtTemperatureC(m[4]) } : null;
+  const m = /^G\s+(luid_0x[0-9a-f]+_0x[0-9a-f]+)\s+(\d+(?:\.\d+)?)\s+(\d+)(?:\s+(-?\d+))?(?:\s+(\d+))?\s*$/i.exec(String(line));
+  if (!m) return null;
+  const out = { luid: m[1].toLowerCase(), utilizationPct: Math.max(0, Math.min(100, Number(m[2]))), memoryUsedGb: Number(m[3]) / 1024 ** 3, temperatureC: d3dkmtTemperatureC(m[4]) };
+  if (m[5] !== undefined) out.sharedUsedGb = Number(m[5]) / 1024 ** 3;
+  return out;
 }
 
 /** The C# that asks D3DKMT (KMTQAITYPE_ADAPTERPERFDATA = 62, 64-byte D3DKMT_ADAPTER_PERFDATA, Temperature at byte 56) for one LUID; -1 = no answer. */
@@ -97,7 +110,7 @@ export function createWindowsGpuReader({ spawnFn, intervalSec = 4, maxStarts = 3
     `$e=@(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine);$m=@(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory);` +
     `$u=@{};foreach($r in $e){if($r.Name -match '(luid_0x[0-9A-Fa-f]+_0x[0-9A-Fa-f]+)_phys_\\d+_eng_\\d+_engtype_(\\w+)'){$k=$matches[1].ToLower()+'|'+$matches[2];$u[$k]=[double]$u[$k]+[double]$r.UtilizationPercentage}};` +
     `$b=@{};foreach($k in $u.Keys){$l=$k.Split('|')[0];if(-not $b.ContainsKey($l) -or $u[$k] -gt $b[$l]){$b[$l]=$u[$k]}};` +
-    `foreach($r in $m){if($r.Name -match '(luid_0x[0-9A-Fa-f]+_0x[0-9A-Fa-f]+)'){$l=$matches[1].ToLower();$d=-1;if($t){try{$p=$l.Split('_');$d=[StrataGpuTemp]::Read([Convert]::ToInt32($p[1].Substring(2),16),[Convert]::ToUInt32($p[2].Substring(2),16))}catch{}};[Console]::Out.WriteLine('G '+$l+' '+[math]::Round([double]$b[$l],0)+' '+$r.DedicatedUsage+' '+$d)}};` +
+    `foreach($r in $m){if($r.Name -match '(luid_0x[0-9A-Fa-f]+_0x[0-9A-Fa-f]+)'){$l=$matches[1].ToLower();$d=-1;if($t){try{$p=$l.Split('_');$d=[StrataGpuTemp]::Read([Convert]::ToInt32($p[1].Substring(2),16),[Convert]::ToUInt32($p[2].Substring(2),16))}catch{}};[Console]::Out.WriteLine('G '+$l+' '+[math]::Round([double]$b[$l],0)+' '+$r.DedicatedUsage+' '+$d+' '+[uint64]$r.SharedUsage)}};` +
     `[Console]::Out.Flush();Start-Sleep -Seconds ${intervalSec}}`);
   const loop = createPowerShellLoop({ script, spawnFn, maxStarts, onLine: line => {
     const parsed = parseGpuCounterLine(line);

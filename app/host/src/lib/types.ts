@@ -23,9 +23,9 @@ export interface HardwareCheck {
   value?: string;
 }
 
-export interface ProcessorInfo { id:string; socket:string; model:string; cores:number; threads:number; arch:string; ghz:number; logicalIds?:number[] }
+export interface ProcessorInfo { id:string; socket:string; model:string; cores:number; threads:number; arch:string; ghz:number; logicalIds?:number[]; l3CacheKb?:number }
 export interface CpuReading { id:string; utilizationPct:number|null }
-export interface GpuReading { id:string; temperatureC:number|null; utilizationPct:number|null; memoryUsedGb:number|null; /** The engine's own total for this device (hardware.gpus[].mem_total), when it reports one. */ memoryTotalGb?:number|null; source:string; sampledAt:string; powerW?:number|null; powerLimitW?:number|null; pcieGen?:number|null; pcieGenMax?:number|null; pcieWidth?:number|null; pcieRxMbs?:number|null; fanPct?:number|null; clockMhz?:number|null }
+export interface GpuReading { id:string; temperatureC:number|null; utilizationPct:number|null; memoryUsedGb:number|null; /** The engine's own total for this device (hardware.gpus[].mem_total), when it reports one. */ memoryTotalGb?:number|null; gttUsedGb?:number|null; gttTotalGb?:number|null; sharedUsedGb?:number|null; source:string; sampledAt:string; powerW?:number|null; powerLimitW?:number|null; pcieGen?:number|null; pcieGenMax?:number|null; pcieWidth?:number|null; pcieRxMbs?:number|null; fanPct?:number|null; clockMhz?:number|null }
 
 export interface GpuInfo {
   id?: string;
@@ -35,7 +35,10 @@ export interface GpuInfo {
   vramGb: number;
   freeVramGb?: number;
   unified: boolean;
-  backend: 'metal' | 'cuda' | 'rocm' | 'vulkan' | 'cpu';
+  integrated?: boolean;
+  drives_display?: boolean;
+  rebarEnabled?: boolean;
+  backend: 'metal' | 'cuda' | 'hip' | 'rocm' | 'vulkan' | 'cpu';
   driver?: string;
 }
 
@@ -43,7 +46,7 @@ export interface Hardware {
   probedAt: string;
   host: { name: string; platform: string; release: string; arch: string; app: string };
   processors?: ProcessorInfo[];
-  cpu: { topologyKnown?:boolean; model: string; cores: number; threads: number; arch: string; ghz: number };
+  cpu: { topologyKnown?:boolean; model: string; cores: number; threads: number; arch: string; ghz: number; x3d?: boolean; asymmetricCcd?: boolean; vcacheCores?: number; frequencyCores?: number; vcachePhysicalCpuIds?: number[] };
   memory: { totalGb: number; freeGb: number; usedGb: number; pressure: 'low' | 'medium' | 'high' };
   disk: { path: string; totalGb: number; freeGb: number; modelsDir: string };
   gpus: GpuInfo[];
