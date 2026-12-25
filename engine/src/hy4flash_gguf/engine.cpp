@@ -43,6 +43,16 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 // The profiler range `--verify-bench` brackets for `nsys --capture-range=cudaProfilerApi`. Declared here
 // because this toolkit ships libcudart's two symbols without cuda_profiler_api.h.
 extern "C" cudaError_t cudaProfilerStart(void);
@@ -593,6 +603,9 @@ int run(int argc, char** argv) {
 
 namespace {
 int run_impl(int argc, char** argv) {
+#if defined(_WIN32)
+    SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+#endif
     const char* path = model_path(argc, argv);
     if (path == nullptr) {
         std::fprintf(stderr, "hy4_flash: no --model / --native; this path is only reached with one\n");

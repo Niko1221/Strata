@@ -318,7 +318,20 @@ EngramIo engram_io_mode() {
             if (std::strcmp(v, "mmap") == 0) return EngramIo::Mmap;
             if (std::strcmp(v, "async") == 0 || std::strcmp(v, "ssd") == 0) return EngramIo::AsyncSsd;
         }
-        // Always prefer overlapped AsyncSsd by default: uses OS page cache when RAM is plentiful
+        // When the host has ample RAM (>= 80 GiB), mmap hits the OS page cache directly
+        // (~2.3 ms/tok vs ~9.5 ms/tok for synchronous IOCP AsyncSsd in async decode).
+        uint64_t total_ram = 0;
+#ifdef _WIN32
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) total_ram = (uint64_t) ms.ullTotalPhys;
+#else
+        const long pages = sysconf(_SC_PHYS_PAGES);
+        const long page_sz = sysconf(_SC_PAGESIZE);
+        if (pages > 0 && page_sz > 0) total_ram = (uint64_t) pages * (uint64_t) page_sz;
+#endif
+        if (total_ram >= (uint64_t(80) << 30)) return EngramIo::Mmap;
+        // Otherwise prefer overlapped AsyncSsd: avoids page-cache thrash on smaller-RAM hosts
         // and overlaps cold SSD preads across layers 1->11->21->31 without stalling decode.
         return EngramIo::AsyncSsd;
     }();
