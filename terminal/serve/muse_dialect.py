@@ -10,7 +10,8 @@ token, a stop for serve); `<|eom|>` is one channel's end and the next channel fo
 (parameters: scalars as written, booleans true/false, lists and objects as JSON).
 
 `MuseDialect.feed_channels()` turns the stream into typed chunks, ("reasoning", text) and ("content", text); a whole tool call is a content chunk in the XML form OutputParser reads,
-`<tool_call>\\n<function=NAME>\\n<arguments>{json}</arguments>\\n</function>\\n</tool_call>`, and the chunks of one call are held until `</atem:function_calls>` (a half-written call is never run).
+`<tool_call>\\n<function=NAME>\\n<arguments>{json}</arguments>\\n</function>\\n</tool_call>`, and the chunks of one call are held until `</atem:function_calls>` (a half-written call is never run;
+one that ends right after a whole JSON value, with only the closing tags left out, is read: `_emit_unclosed_call`).
 The model also writes calls inside the answer channel, as `<tool_call><function=NAME><arguments>{json}</arguments></function></tool_call>` (or `<parameter=K>V</parameter>`
 children), with or without a channel header at all; the content pass translates those too, so a client declaring tools sees them wherever the pack spells them.
 A literal ` to=...<|message|>` that is not at a channel boundary is text: the dialect only reads a header after the start of the reply or after a `<|eom|>`.
@@ -434,6 +435,17 @@ def _header_ok(b: str) -> bool:
     return h == "" or "to=".startswith(h) or h.startswith("to=") or "assistant".startswith(h) or h.startswith("assistant")
 
 
+def _is_whole_json(value: str, declared_type: str) -> bool:
+    """`value` is a complete JSON array or object, as declared.  Other types cannot show that they are complete."""
+    expected = {"array": list, "object": dict}.get(declared_type)
+    if expected is None:
+        return False
+    try:
+        return isinstance(json.loads(value), expected)
+    except (ValueError, RecursionError):
+        return False
+
+
 class MuseDialect:
     """Stateful: one per reply."""
 
@@ -481,7 +493,7 @@ class MuseDialect:
         while self._step(out, final=final):
             pass
         if final:
-            self._flush(out)
+            self._flush(out, reason)
         return [(k, t) for k, t in out if t or k == "boundary"]
 
     def feed_channels(self, text: str = "", final: bool = False, reason=None) -> list[tuple[str, str]]:
@@ -712,10 +724,16 @@ class MuseDialect:
             self.buf = self.buf[i:]
             return True
         j = self._block_end(CALLS_CLOSE, len(CALLS_OPEN))
-        if j < 0:
-            if k >= 0 and tag == EOM:                          # unclosed wrapper ended at channel boundary
+        channel_end = max(k, self.buf.find(EOM))               # an `<|eot|>` before the `<|eom|>` is a value's text
+        channel_ended_first = channel_end >= 0 and (j < 0 or channel_end < j)
+        if channel_ended_first:                                # a close after it is a later call's
+            if self._emit_unclosed_call(out, self.buf[:channel_end]):
+                self.buf = self.buf[channel_end:]              # the next step reads the channel's end
+                return True
+            if tag == EOM:                                     # unclosed wrapper ended at channel boundary
                 self._boundary_out(out, k, tag)
                 return True
+        if j < 0:
             return False                                       # half-written: waits (through EOT too: finish() flushes it)
         body = self.buf[:j + len(CALLS_CLOSE)]
         self.buf = self.buf[j + len(CALLS_CLOSE):]
@@ -724,6 +742,34 @@ class MuseDialect:
             self._emit_content(out, c)
         if not calls:
             self._emit_content(out, body, kind="literal")    # rejected call block: never enter recovery
+        return True
+
+    def _emit_unclosed_call(self, out: list, block: str) -> bool:
+        """#11397: emit the call of a block that ends right after a whole JSON value.  False: the call may not be whole.
+
+        Muse Glimmer 1.5 often ends a call at `...}]`, without `</atem:parameter></atem:invoke></atem:function_calls>`.
+        The closing bracket of a declared array or object shows that its value is whole.  A string or a number shows no
+        such thing, and with a second opener the values could belong to either call: those stay text."""
+        tool_names = [next(filter(None, groups)) for groups in _OPENS.findall(block)]
+        if not block.startswith(CALLS_OPEN) or len(tool_names) != 1:
+            return False
+        params = list(_scan(block))
+        if not params:
+            return False
+        for (_, end, *_), (next_start, *_) in zip(params, params[1:]):
+            if block[end:next_start].strip():
+                return False                                   # text in between: a tag written in a value cut it short
+        start, _, key, value, closed = params[-1]
+        if closed or not block.startswith("<atem:parameter", start):
+            return False
+        declared_type = _declares(_lookup_tool_types(self.types, tool_names[0]), key) or ""
+        if not _is_whole_json(value, declared_type.removeprefix("nullable ")):
+            return False
+        calls = calls_in(block + "</atem:parameter>\n</atem:invoke>\n" + CALLS_CLOSE, self.types)
+        if not calls:
+            return False
+        out.append(("boundary", ""))                           # an unpaired backtick before the call must not quote it
+        self._emit_content(out, calls[0])
         return True
 
     def _bare_call(self, out: list) -> bool:
@@ -1009,7 +1055,7 @@ class MuseDialect:
             self._emit_content(out, block, kind="literal")   # rejected block: bypass frontend recovery
         return True
 
-    def _flush(self, out: list) -> None:
+    def _flush(self, out: list, reason: str | None = None) -> None:
         if self._pending_ws:
             self._emit_content(out, self._pending_ws)
             self._pending_ws = ""
@@ -1019,7 +1065,10 @@ class MuseDialect:
             self.state = "end"
             return
         text = self.buf.replace(EOT, "").replace(EOM, "")    # the turn's and the channel's end tokens are never text
-        self.buf = ""
+        block, self.buf = self.buf.removesuffix(EOT), ""     # a call keeps an `<|eot|>` written inside a value
+        # serve never feeds the end token's text: `reason` tells the model's own end from a token limit or a cancel
+        if self.state == "tool" and reason in (None, "stop") and self._emit_unclosed_call(out, block):
+            text = ""
         if text:
             if self.state == "reasoning":
                 out.append(("reasoning", text))

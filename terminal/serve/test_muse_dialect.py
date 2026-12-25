@@ -957,5 +957,88 @@ class UnclosedTagBoundaryTest(unittest.TestCase):
         self.assertEqual([(e.call.name, e.call.arguments) for e in ev if e.kind == "tool_call"], [("get_time", {})])
 
 
+class CallEndedAfterItsJsonTest(unittest.TestCase):
+    """#11397: Muse Glimmer 1.5 often ends a call right after the last value's `]` and leaves the closing tags out."""
+
+    HEAD = " to=edit" + MSG + D.CALLS_OPEN + "\n"
+    NEXT = "<|eom|><|start|>assistant"
+    CLOSE = "</atem:parameter>\n</atem:invoke>\n" + D.CALLS_CLOSE
+    EDITS_A = '[{"oldText": "a1", "newText": "a2"}]'
+    EDITS_B = '[{"oldText": "b1", "newText": "b2"}]'
+    EDITS_WITH_EOT = '[{"oldText": "x<|eot|>y"}]'
+    TOOLS = [{"name": "edit", "parameters": {"type": "object", "properties": {
+        "path": {"type": "string"}, "edits": {"type": "array"}, "tags": {"type": ["array", "null"]},
+        "options": {"type": "object"}, "note": {"type": "string"}, "line": {"type": "integer"}}}}]
+
+    def unclosed_call(self, path, value, key="edits"):
+        return self.HEAD + (f'<atem:invoke name="edit">\n<atem:parameter name="path">{path}</atem:parameter>\n'
+                            f'<atem:parameter name="{key}">{value}')
+
+    def check_every_split(self, text, want, reason="stop"):
+        """The same calls by character, whole and at every split; a call that is not read stays in the answer."""
+        cuts = [list(text)] * 2 + [[text]] * 2 + [[text[:i], text[i:]] for i in range(1, len(text))]
+        for n, pieces in enumerate(cuts):
+            p = MuseOutputParser(tools=self.TOOLS, stream_tools=bool(n % 2))
+            ev = [e for piece in pieces for e in p.feed(piece)] + p.finish(reason)
+            self.assertEqual([e.call.arguments for e in ev if e.kind == "tool_call"], want, pieces[0])
+            self.assertEqual("<atem:" in "".join(e.text for e in ev if e.kind == "content"), not want, pieces[0])
+
+    def test_a_call_that_ends_after_its_json_is_read(self):
+        unclosed_a, unclosed_b = self.unclosed_call("a.py", self.EDITS_A), self.unclosed_call("b.py", self.EDITS_B)
+        with_eot = self.unclosed_call("a.py", self.EDITS_WITH_EOT)
+        expected_a = {"path": "a.py", "edits": json.loads(self.EDITS_A)}
+        expected_b = {"path": "b.py", "edits": json.loads(self.EDITS_B)}
+        expected_with_eot = {"path": "a.py", "edits": json.loads(self.EDITS_WITH_EOT)}
+        cases = (
+            ("an array", unclosed_a, [expected_a]),
+            ("an array that may be null", self.unclosed_call("a.py", "[1]", "tags"), [{"path": "a.py", "tags": [1]}]),
+            ("an object", self.unclosed_call("a.py", '{"k": 1}', "options"), [{"path": "a.py", "options": {"k": 1}}]),
+            ("another spelling of the call", unclosed_a.replace('<atem:invoke name="edit">', "<function=edit>"), [expected_a]),
+            ("two calls", unclosed_a + self.NEXT + unclosed_b, [expected_a, expected_b]),
+            ("two calls, the second closed", unclosed_a + self.NEXT + unclosed_b + self.CLOSE, [expected_a, expected_b]),
+            ("a backtick before the calls", unclosed_a.replace(MSG, MSG + "Use `x: ") + self.NEXT + unclosed_b + self.CLOSE,
+             [expected_a, expected_b]),
+            ("nothing after the end of the turn", unclosed_a + "<|eot|><|start|>assistant" + unclosed_b, [expected_a]),
+            ("an end tag in the value", with_eot + "<|eot|>", [expected_with_eot]),
+            ("an end tag in the value, two calls", with_eot + self.NEXT + unclosed_b + self.CLOSE,
+             [expected_with_eot, expected_b]),
+            ("a closed call keeps both tags", self.unclosed_call("a.py", '["x<|eot|>y<|eom|>z"]') + self.CLOSE,
+             [{"path": "a.py", "edits": ["x<|eot|>y<|eom|>z"]}]),
+        )
+        for label, text, want in cases:
+            with self.subTest(label=label):
+                self.check_every_split(text, want)
+        self.check_every_split(unclosed_a, [expected_a], reason=None)   # a caller that gives no reason
+
+    def test_a_call_that_may_not_be_whole_stays_text(self):
+        unclosed_a = self.unclosed_call("a.py", self.EDITS_A)
+        cases = (
+            ("the value is cut", unclosed_a[:-2]),
+            ("a number may be cut", self.unclosed_call("a.py", "12", "line")),
+            ("a string may be cut", self.unclosed_call("a.py", "[1, 2]", "note")),
+            ("an object is no array", self.unclosed_call("a.py", "{}")),
+            ("the tool declares no such argument", self.unclosed_call("a.py", "[1]", "other")),
+            ("a tag written in an earlier value cut it",
+             self.unclosed_call("a</atem:parameter></atem:invoke>b", self.EDITS_A)),
+            ("the value is closed, the call is not", unclosed_a + "</atem:parameter>"),
+            ("the arguments as JSON", self.HEAD + '<function=edit><arguments>{"path": "a.py", "edits": []}'),
+            ("two calls in one block", unclosed_a + unclosed_a[len(self.HEAD):]),
+            ("the only opener is text in the value", self.HEAD + '<atem:parameter name="edits">["<function=edit>"]'),
+            ("no wrapper around the call", unclosed_a.replace(D.CALLS_OPEN, "")),
+            ("a call in the answer", unclosed_a.replace("to=edit", "to=user")),
+        )
+        for label, text in cases:
+            with self.subTest(label=label):
+                self.check_every_split(text, [])
+        for reason in ("length", "cancel"):   # cut short: a later parameter may be missing
+            with self.subTest(reason=reason):
+                self.check_every_split(unclosed_a, [], reason)
+
+    def test_json_nested_too_deep_to_parse_stays_text(self):
+        p = MuseOutputParser(tools=self.TOOLS)
+        ev = p.feed(self.unclosed_call("a.py", "[" * 100_000)) + p.finish("stop")
+        self.assertEqual({e.kind for e in ev}, {"content"})
+
+
 if __name__ == "__main__":
     unittest.main()
