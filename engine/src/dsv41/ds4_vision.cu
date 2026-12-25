@@ -24,6 +24,7 @@
 #include <cfloat>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <thread>
 
@@ -59,6 +60,30 @@ __device__ __forceinline__ uint16_t to16(float f, int fp16) {
 #else
     (void) fp16;
     return bfr(f);
+#endif
+}
+
+__device__ __forceinline__ float vis_expf(float x) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && defined(__CUDA_ARCH__)
+    return __expf(x);
+#else
+    return expf(x);
+#endif
+}
+
+__device__ __forceinline__ float vis_fdivf(float a, float b) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && defined(__CUDA_ARCH__)
+    return __fdividef(a, b);
+#else
+    return a / b;
+#endif
+}
+
+__device__ __forceinline__ void vis_sincosf(float x, float* sn, float* cs) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && defined(__CUDA_ARCH__)
+    __sincosf(x, sn, cs);
+#else
+    sincosf(x, sn, cs);
 #endif
 }
 
@@ -161,18 +186,47 @@ __global__ void patchify_kernel(const uint8_t* __restrict__ rgb, int width, int 
     if (e >= 3 * pp) return;
     const int c = e / pp, r = e % pp, y = (i / gw) * p + r / p, x = (i % gw) * p + r % p;
     const float u = (float) rgb[((size_t) y * width + x) * 3 + c];
-    out[(size_t) i * 3 * pp + e] = to16(__fdiv_rn(__fsub_rn(__fdiv_rn(u, 255.0f), 0.5f), 0.5f), fp16);
+    out[(size_t) i * 3 * pp + e] = to16(fmaf(u, 2.0f / 255.0f, -1.0f), fp16);
 }
 
 // x[r] += y[r] (y null: nothing) + bias
 __global__ void add_rows_kernel(float* __restrict__ x, const float* __restrict__ y, int ldy,
                                 const uint16_t* __restrict__ bias, int dim) {
     const int r = blockIdx.x;
+    float* xr = x + (size_t) r * dim;
+    const float* yr = y != nullptr ? (y + (size_t) r * ldy) : nullptr;
+    if (((dim & 3) == 0) && (yr == nullptr || (ldy & 3) == 0) &&
+        (((uintptr_t) xr & 15u) == 0u) && (yr == nullptr || ((uintptr_t) yr & 15u) == 0u) &&
+        (bias == nullptr || ((uintptr_t) bias & 7u) == 0u)) {
+        const int dim4 = dim >> 2;
+        float4* x4 = reinterpret_cast<float4*>(xr);
+        const float4* y4 = reinterpret_cast<const float4*>(yr);
+        const uint2* b4 = reinterpret_cast<const uint2*>(bias);
+        for (int e4 = threadIdx.x; e4 < dim4; e4 += blockDim.x) {
+            float4 v = x4[e4];
+            if (y4 != nullptr) {
+                const float4 yv = y4[e4];
+                v.x += yv.x;
+                v.y += yv.y;
+                v.z += yv.z;
+                v.w += yv.w;
+            }
+            if (b4 != nullptr) {
+                const uint2 bv = b4[e4];
+                v.x += bf((uint16_t) (bv.x & 0xffffu));
+                v.y += bf((uint16_t) (bv.x >> 16));
+                v.z += bf((uint16_t) (bv.y & 0xffffu));
+                v.w += bf((uint16_t) (bv.y >> 16));
+            }
+            x4[e4] = v;
+        }
+        return;
+    }
     for (int e = threadIdx.x; e < dim; e += blockDim.x) {
-        float v = x[(size_t) r * dim + e];
-        if (y != nullptr) v += y[(size_t) r * ldy + e];
+        float v = xr[e];
+        if (yr != nullptr) v += yr[e];
         if (bias != nullptr) v += bf(bias[e]);
-        x[(size_t) r * dim + e] = v;
+        xr[e] = v;
     }
 }
 
@@ -180,11 +234,42 @@ __global__ void rmsnorm_kernel(const float* __restrict__ x, const uint16_t* __re
                                uint16_t* __restrict__ out, int fp16) {
     const int r = blockIdx.x;
     const float* xr = x + (size_t) r * dim;
+    uint16_t* orow = out + (size_t) r * dim;
+    const bool vec4 = ((dim & 3) == 0) && (((uintptr_t) xr & 15u) == 0u) &&
+                      (((uintptr_t) w & 7u) == 0u) && (((uintptr_t) orow & 7u) == 0u);
     float ss = 0.0f;
-    for (int e = threadIdx.x; e < dim; e += blockDim.x) ss += xr[e] * xr[e];
+    if (vec4) {
+        const int dim4 = dim >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        for (int e4 = threadIdx.x; e4 < dim4; e4 += blockDim.x) {
+            const float4 v = x4[e4];
+            ss = fmaf(v.x, v.x, ss);
+            ss = fmaf(v.y, v.y, ss);
+            ss = fmaf(v.z, v.z, ss);
+            ss = fmaf(v.w, v.w, ss);
+        }
+    } else {
+        for (int e = threadIdx.x; e < dim; e += blockDim.x) ss += xr[e] * xr[e];
+    }
     ss = block_reduce(ss, false);
-    const float rs = rsqrtf(ss / (float) dim + eps);
-    for (int e = threadIdx.x; e < dim; e += blockDim.x) out[(size_t) r * dim + e] = to16(bf(w[e]) * (xr[e] * rs), fp16);
+    const float rs = rsqrtf(vis_fdivf(ss, (float) dim) + eps);
+    if (vec4) {
+        const int dim4 = dim >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        const uint2* w4 = reinterpret_cast<const uint2*>(w);
+        uint2* o4 = reinterpret_cast<uint2*>(orow);
+        for (int e4 = threadIdx.x; e4 < dim4; e4 += blockDim.x) {
+            const float4 v = x4[e4];
+            const uint2 wv = w4[e4];
+            const uint32_t o0 = to16(bf((uint16_t) (wv.x & 0xffffu)) * (v.x * rs), fp16);
+            const uint32_t o1 = to16(bf((uint16_t) (wv.x >> 16)) * (v.y * rs), fp16);
+            const uint32_t o2 = to16(bf((uint16_t) (wv.y & 0xffffu)) * (v.z * rs), fp16);
+            const uint32_t o3 = to16(bf((uint16_t) (wv.y >> 16)) * (v.w * rs), fp16);
+            o4[e4] = make_uint2(o0 | (o1 << 16), o2 | (o3 << 16));
+        }
+    } else {
+        for (int e = threadIdx.x; e < dim; e += blockDim.x) orow[e] = to16(bf(w[e]) * (xr[e] * rs), fp16);
+    }
 }
 
 // a piece's rows of wqkv's output (+ bias, rounded to BF16/FP16 as the reference's linear) into qkv, q and k rotated: the
@@ -200,7 +285,7 @@ __global__ void qkv_rope_kernel(const float* __restrict__ y, const uint16_t* __r
         const float x1 = bf(bfr(yr[base + d] + bf(bias[base + d])));
         const float x2 = bf(bfr(yr[base + d + half] + bf(bias[base + d + half])));
         float sn, cs;
-        sincosf((float) (d < nf ? row : col) * inv_freq[d % nf], &sn, &cs);
+        vis_sincosf((float) (d < nf ? row : col) * inv_freq[d % nf], &sn, &cs);
         o[base + d] = to16(x1 * cs - x2 * sn, fp16);
         o[base + d + half] = to16(x2 * cs + x1 * sn, fp16);
     }
@@ -223,10 +308,10 @@ __global__ void __launch_bounds__(kSmT) softmax_kernel(const float* __restrict__
 #pragma unroll
     for (int k = 0; k < kSmPer; ++k) {
         const int e = threadIdx.x + k * kSmT;
-        v[k] = e < n ? expf(v[k] - m) : 0.0f;
+        v[k] = e < n ? vis_expf(v[k] - m) : 0.0f;
         sum += v[k];
     }
-    const float inv = 1.0f / block_reduce(sum, false);
+    const float inv = vis_fdivf(1.0f, block_reduce(sum, false));
 #pragma unroll
     for (int k = 0; k < kSmPer; ++k) {
         const int e = threadIdx.x + k * kSmT;
@@ -239,7 +324,7 @@ __global__ void silu_mul_kernel(const float* __restrict__ y, int inter, uint16_t
     const int r = blockIdx.y, e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= inter) return;
     const float gt = bf(bfr(y[(size_t) r * 2 * inter + e])), up = bf(bfr(y[(size_t) r * 2 * inter + inter + e]));
-    mid[(size_t) r * inter + e] = to16(bf(bfr(gt / (1.0f + expf(-gt)))) * up, fp16);
+    mid[(size_t) r * inter + e] = to16(bf(bfr(vis_fdivf(gt, 1.0f + vis_expf(-gt)))) * up, fp16);
 }
 
 // the aligner's input: block (bi, bj) of the m x m patches as one row, value c * m * m + kh * m + kw (F.unfold's
