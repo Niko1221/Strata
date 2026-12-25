@@ -3,6 +3,7 @@
 // is due (--prompt-cache-every).  Header-only; generate.cpp's single-card path and a layer split's per-stage parts use
 // the same rule, so the parts of one checkpoint are saved at the same positions.
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 
@@ -20,6 +21,17 @@ inline int64_t next_periodic_checkpoint(int64_t anchor, int64_t done, int64_t ev
     const int64_t k = done < anchor ? 1 : (done - anchor) / every + 1;
     if (k > (kNone - anchor) / every) return kNone;
     return anchor + k * every;
+}
+
+// Space at most four extra saves over the unread history. Round up so the
+// grid cannot add another save just before the end. Leave room for the
+// oldest and latest checkpoints in the existing count limit.
+inline int64_t history_checkpoint_interval(int64_t begin, int64_t end, int64_t cap) {
+    constexpr int64_t min_interval = 1024;
+    if (cap < 3 || begin < 0 || end <= begin || end - begin < 2 * min_interval) return 0;
+    const int64_t span = end - begin;
+    const int64_t parts = std::min(int64_t(5), cap - 1);
+    return std::max(min_interval, span / parts + (span % parts != 0));
 }
 
 }  // namespace strata::core
