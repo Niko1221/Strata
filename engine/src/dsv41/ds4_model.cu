@@ -719,7 +719,62 @@ std::vector<float> rope_freqs(int dim, int original, double base, double factor,
 }
 
 // ------------------------------------------------------------------ devices, layers
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+// Each device worker owns its own instances. Capture only the stationary
+// FFN, never attention, communication counters, mailbox calls or host I/O.
+struct FfnGraph {
+    cudaGraphExec_t exec = nullptr;
+    const float* input = nullptr;
+    int mask = -1;
+    bool disabled = false;
+    template<class Launch>
+    bool run(cudaStream_t stream, const float* h, int mode, int device, int il, int rows,
+             Launch& launch, std::string& err) {
+        if (disabled) return launch();
+        if (input != h || mask != mode) {
+            if (exec) cudaGraphExecDestroy(exec);
+            exec = nullptr;
+            input = h;
+            mask = mode;
+            return launch(); // first-use allocation and dispatch initialization
+        }
+        if (!exec) {
+            cudaGraph_t graph = nullptr;
+            auto status = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
+            if (status == cudaSuccess) {
+                const bool ok = launch();
+                status = cudaStreamEndCapture(stream, &graph);
+                if (!ok) {
+                    if (graph) cudaGraphDestroy(graph);
+                    return false;
+                }
+                if (status == cudaSuccess)
+                    status = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+                if (graph) cudaGraphDestroy(graph);
+            }
+            if (status != cudaSuccess) {
+                disabled = true;
+                cudaGetLastError();
+                std::fprintf(stderr,"ds4: FFN graph fallback GPU=%d layer=%d T=%d %s\n",
+                             device, il, rows, cudaGetErrorString(status));
+                return launch();
+            }
+            if (il == 0)
+                std::fprintf(stderr,"ds4: FFN graph ready GPU=%d T=%d mask=%d\n", device, rows, mode);
+        }
+        const auto status = cudaGraphLaunch(exec, stream);
+        if (status == cudaSuccess) return true;
+        err = std::string("FFN graph launch: ") + cudaGetErrorString(status);
+        return false;
+    }
+};
+#endif
+
 struct Dev {
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    std::map<std::pair<int,int>, FfnGraph> ffn_graphs;
+    unsigned long long graph_launches = 0;
+#endif
     int id = 0;
     cudaStream_t st = nullptr;
     cudaEvent_t ev = nullptr, ev2 = nullptr;   // (ev2: the lookahead's guesses are on the host)
@@ -2203,6 +2258,15 @@ struct Model::Impl {
         warm_end();
         eg_io.stop();   // (its threads write into h_eg)
         for (auto& w : workers) w->stop();
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        for (auto& d : devs) if (!d.ffn_graphs.empty()) {
+            cudaSetDevice(d.id);
+            cudaStreamSynchronize(d.st);
+            for (auto& item : d.ffn_graphs)
+                if (item.second.exec) cudaGraphExecDestroy(item.second.exec);
+            std::fprintf(stderr, "ds4: GPU=%d FFN graph launches=%llu\n", d.id, d.graph_launches);
+        }
+#endif
         for (size_t i = 0; i < chunks.size(); ++i)
             if (chunks[i] && chunks[i]->blas) {
                 cudaSetDevice(devs[i].id);
@@ -4217,7 +4281,7 @@ struct Model::Impl {
                 std::all_of(L.begin(), L.end(), [](const Layer& l) {
                     return l.n_exp > 0 && l.n_vram == l.n_exp && l.n_main == l.n_exp && l.vram_tab;
                 });
-            if (auto* v = std::getenv("DS4_DECODE")) decode_mask = std::atoi(v) & 31;
+            if (auto* v = std::getenv("DS4_DECODE")) decode_mask = std::atoi(v) & 511;
             std::fprintf(stderr,"ds4: decode mask=%d resident=%d ahead=%d\n",decode_mask,(int)resident4,ahead_mode);
         }
 #endif
@@ -15086,151 +15150,166 @@ struct Model::Impl {
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
         dump_sub(d, "h_attn", l.il, p0, T, d.h, (size_t) T * H * D * 4);
         prof_mark(d, 1);
-        // the MoE
+        const int tune = wp.resident_route && paired && !wp.vl ? decode_mask : 0;
+        auto ffn = [&]() -> bool {
+            // the MoE
 #if defined(STRATA_METAL)
-        hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hcf_scale, l.hcf_base, H,
-                     g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, s);
+            hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hcf_scale, l.hcf_base, H,
+                         g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, s);
 #else
-        if (paired) {
-            hc_mix(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, s);
-            split_norm4(d.h, d.a_pre, l.ffn_norm, T, g.eps, d.x, d.mix, l.hcf_scale, l.hcf_base,
-                        g.sinkhorn, g.hc_eps, d.pre, d.f_post, d.f_comb, s);
-        } else
-        hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps,
-                     d.f_pre, d.f_post, d.f_comb, s);
+            if (paired) {
+                hc_mix(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, s);
+                split_norm4(d.h, d.a_pre, l.ffn_norm, T, g.eps, d.x, d.mix, l.hcf_scale, l.hcf_base,
+                            g.sinkhorn, g.hc_eps, d.pre, d.f_post, d.f_comb, s);
+            } else
+            hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps,
+                         d.f_pre, d.f_post, d.f_comb, s);
 #endif
-        if (!paired) hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
-        dump_sub(d, "f_pre", l.il, p0, T, d.f_pre, (size_t) T * 8 * 4);
-        dump_sub(d, "f_post", l.il, p0, T, d.f_post, (size_t) T * 8 * 4);
-        dump_sub(d, "f_comb", l.il, p0, T, d.f_comb, (size_t) T * 64 * 4);
-        dump_sub(d, "ffn_x", l.il, p0, T, d.x, (size_t) T * D * 4);
+            if (!paired) hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
+            dump_sub(d, "f_pre", l.il, p0, T, d.f_pre, (size_t) T * 8 * 4);
+            dump_sub(d, "f_post", l.il, p0, T, d.f_post, (size_t) T * 8 * 4);
+            dump_sub(d, "f_comb", l.il, p0, T, d.f_comb, (size_t) T * 64 * 4);
+            dump_sub(d, "ffn_x", l.il, p0, T, d.x, (size_t) T * D * 4);
+            if (wp.async) {
+                // the routing goes to the service thread through the mailbox (a group's lead publishes it, the members
+                // make the same plan) while the device runs the shared expert and the VRAM experts (from the plan the
+                // router made), and waits for the answer only before the experts' sum
+                gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
+                const unsigned sq = wp.seq[l.il];
+                const int slot = (int) (sq % kRing);
+                // With all experts permanently resident the mailbox would
+                // publish an empty CPU job. No sequence is reserved for it.
+                const bool lead = mi == 0 && !wp.resident_route;
+                int na[2] = {0, 0};   // lookahead: the next layers' guesses (their gate on this FFN input), published below
+                for (int a = 1; lead && a <= std::min(2, ahead_mode); ++a) {
+                    const Layer* nx = ahead_layer(L0, a);
+                    if (nx == nullptr) break;
+                    const int m = a == 1 ? std::max(1, std::min(kAhead1, nx->k_exp + ahead_extra)) : std::min(kPicks, nx->k_exp);
+                    float* gl = d.glog_a + (size_t) (a - 1) * kWin * 1024;
+                    gemv_f32(nx->gate_w, d.x, nx->n_exp, D, T, gl, 1024, s);   // (normed with the next layer's FFN
+                                                                             // weights instead: the same hit rate)
+                    route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, reqs + slot, (a - 1) * kAhead1, s);
+                    na[a - 1] = m;
+                }
+                route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
+                              d.plan_ptr, lead ? reqs + slot : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, na[0],
+                              na[1]);
+                if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
+                swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
+                if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
+                prof_mark(d, 2);
+                const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
+                if (T == 1 && moe_token_path) {
+                    x3::MoeArgs ma;
+                    ma.plan_ptr = d.plan_ptr;
+                    ma.plan_w = d.rw;
+                    ma.cpu_part = lead ? resps[slot].part[0] : nullptr;
+                    ma.cpu_flag = lead ? &resps[slot].cpu[0] : nullptr;
+                    ma.lay = lay;
+                    ma.k = l.k_exp;
+                    ma.n_embd = D;
+                    ma.n_ff = FF;
+                    ma.limit = g.lim;
+                    const bool mx = lay.fmt == gg::kFmtMXFP4;
+                    if (zc_stage_buf != nullptr && l.zc_tab != nullptr)   // (the store's experts copied to VRAM at the PCIe rate first)
+                        zc_stage(d.plan_ptr, d.ridx, l.zc_tab, l.k_exp, zc_stage_buf, zc_stride, l.blob, s);
+                    // DS4_TLOG2: the expert stage's three host spans (gate/up issue, the CPU-lane wait, down issue)
+                    static const bool tlog2 = ds4_dbg("DS4_TLOG2");
+                    static double t_moe_gu = 0, t_moe_wait = 0, t_moe_dn = 0; static long t_moe_n = 0; static bool t_moe_reg = false;
+                    if (tlog2 && !t_moe_reg) {
+                        t_moe_reg = true;
+                        std::atexit([] {
+                            std::fprintf(stderr, "tlog2: %ld stages | host ms a stage: gate_up %.2f  cpu_wait %.2f  down %.2f\n",
+                                         t_moe_n, t_moe_n ? t_moe_gu / (double) t_moe_n : 0.0,
+                                         t_moe_n ? t_moe_wait / (double) t_moe_n : 0.0,
+                                         t_moe_n ? t_moe_dn / (double) t_moe_n : 0.0);
+                        });
+                    }
+                    const double m0 = tlog2 ? now_ms() : 0.0;
+                    if (mx) gg::moe_gate_up(ma, d.x, d.xg, s);
+                    else x3::moe_gate_up(ma, d.x, d.xg, s);
+                    const double m1 = tlog2 ? now_ms() : 0.0;
+                    prof_mark(d, 3);
+                    // the PCIe lane (a layer that streams): the experts the host reads for it pulled into this GPU's slots as
+                    // they land, into the plan, their gate / up - all while the CPU lane computes - their down with the VRAM
+                    // ones' below
+                    const int lc = lead && nm == 1 && mx ? lane_class(l.il) : -1;
+                    if (lc >= 0) {
+                        const LaneDev& LD = ln_dev[(size_t) l.dev];
+                        pcie::stream_fetch(ln_pull + slot, sq, LD.dflag, LD.vram, LD.stride, lane_mats(l), !LD.direct,
+                                           d.plan_ptr, LD.plan2, l.k_exp, LD.blocks, s);
+                        x3::MoeArgs m2 = ma;
+                        m2.plan_ptr = LD.plan2;
+                        gg::moe_gate_up(m2, d.x, d.xg, s);
+                    }
+                    if (lead) wait_seq(&resps[slot].seq, sq, s);
+                    const double m2 = tlog2 ? now_ms() : 0.0;
+                    prof_mark(d, 4);
+                    if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
+                    else x3::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
+                    if (tlog2) { t_moe_gu += m1 - m0; t_moe_wait += m2 - m1; t_moe_dn += now_ms() - m2; ++t_moe_n; }
+                } else {   // each distinct expert read once for the window's tokens
+                    // the PCIe lane (a layer that streams, ln_win): the window's experts the host streams pulled into this
+                    // GPU's slots, their entries into the plan - the grouping below takes them as VRAM ones
+                    const int lc = ln_win && T <= kWin && lead && nm == 1 && lay.fmt == gg::kFmtMXFP4 ? lane_class(l.il) : -1;
+                    if (lc >= 0) {
+                        const LaneDev& LD = ln_dev[(size_t) l.dev];
+                        pcie::stream_fetch_win(ln_pull + slot, sq, LD.dflag, LD.vram, LD.stride, lane_mats(l), !LD.direct,
+                                               d.plan_ptr, T, LD.blocks, s);
+                    }
+                    gf::MoeWin mw;
+                    mw.plan_ptr = d.plan_ptr;
+                    mw.T = T;
+                    mw.k = l.k_exp;
+                    mw.grp_ptr = d.grp_ptr;
+                    mw.grp_start = d.grp_start;
+                    mw.grp_ent = d.grp_ent;
+                    mw.n_groups = d.n_groups;
+                    gf::moe_win_group(mw, s, (tune & 64) != 0);
+                    x3::WinArgs wa;
+                    wa.grp_ptr = d.grp_ptr;
+                    wa.grp_start = d.grp_start;
+                    wa.grp_ent = d.grp_ent;
+                    wa.n_groups = d.n_groups;
+                    wa.plan_ptr = d.plan_ptr;
+                    wa.plan_w = d.rw;
+                    wa.cpu_part = lead ? &resps[slot].part[0][0] : nullptr;
+                    wa.cpu_stride = kMaxDim;
+                    wa.cpu_flag = lead ? resps[slot].cpu : nullptr;
+                    wa.wait_ptr = lead ? &resps[slot].seq : nullptr;
+                    wa.wait_val = sq;
+                    wa.x = d.x;
+                    wa.x_stride = (size_t) D;
+                    wa.h = d.xg;
+                    wa.part = d.ed;
+                    wa.sh_out = d.sh_out;
+                    wa.out = d.moe_out;
+                    wa.out_stride = (size_t) D;
+                    wa.lay = lay;
+                    wa.T = T;
+                    wa.k = l.k_exp;
+                    wa.n_embd = D;
+                    wa.n_ff = FF;
+                    wa.limit = g.lim;
+                    if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s, tune) : x3::win_experts(wa, s))) {
+                        err = "exl3 win_experts failed";
+                        return false;
+                    }
+                }
+                if (lead) st.experts += (int64_t) T * l.k_exp;
+            }
+            return true;
+        };
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if ((tune & 32) && !prof_on && !zc_stage_buf && !dump_s && !dump_l && !ds4_dbg("DS4_TLOG2")) {
+            auto& entry = d.ffn_graphs[{l.il, T}];
+            if (!entry.run(s, d.h, tune, d.id, l.il, T, ffn, err)) return false;
+            if (entry.exec && ++d.graph_launches == 256)
+                std::fprintf(stderr, "ds4: GPU=%d FFN graph replay confirmed\n",d.id);
+        } else
+#endif
+        if (!ffn()) return false;
         if (wp.async) {
-            // the routing goes to the service thread through the mailbox (a group's lead publishes it, the members
-            // make the same plan) while the device runs the shared expert and the VRAM experts (from the plan the
-            // router made), and waits for the answer only before the experts' sum
-            gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
-            const unsigned sq = wp.seq[l.il];
-            const int slot = (int) (sq % kRing);
-            // With all experts permanently resident the mailbox would
-            // publish an empty CPU job. No sequence is reserved for it.
-            const bool lead = mi == 0 && !wp.resident_route;
-            int na[2] = {0, 0};   // lookahead: the next layers' guesses (their gate on this FFN input), published below
-            for (int a = 1; lead && a <= std::min(2, ahead_mode); ++a) {
-                const Layer* nx = ahead_layer(L0, a);
-                if (nx == nullptr) break;
-                const int m = a == 1 ? std::max(1, std::min(kAhead1, nx->k_exp + ahead_extra)) : std::min(kPicks, nx->k_exp);
-                float* gl = d.glog_a + (size_t) (a - 1) * kWin * 1024;
-                gemv_f32(nx->gate_w, d.x, nx->n_exp, D, T, gl, 1024, s);   // (normed with the next layer's FFN
-                                                                         // weights instead: the same hit rate)
-                route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, reqs + slot, (a - 1) * kAhead1, s);
-                na[a - 1] = m;
-            }
-            route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
-                          d.plan_ptr, lead ? reqs + slot : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, na[0],
-                          na[1]);
-            if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
-            swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
-            if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
-            prof_mark(d, 2);
-            const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
-            if (T == 1 && moe_token_path) {
-                x3::MoeArgs ma;
-                ma.plan_ptr = d.plan_ptr;
-                ma.plan_w = d.rw;
-                ma.cpu_part = lead ? resps[slot].part[0] : nullptr;
-                ma.cpu_flag = lead ? &resps[slot].cpu[0] : nullptr;
-                ma.lay = lay;
-                ma.k = l.k_exp;
-                ma.n_embd = D;
-                ma.n_ff = FF;
-                ma.limit = g.lim;
-                const bool mx = lay.fmt == gg::kFmtMXFP4;
-                if (zc_stage_buf != nullptr && l.zc_tab != nullptr)   // (the store's experts copied to VRAM at the PCIe rate first)
-                    zc_stage(d.plan_ptr, d.ridx, l.zc_tab, l.k_exp, zc_stage_buf, zc_stride, l.blob, s);
-                // DS4_TLOG2: the expert stage's three host spans (gate/up issue, the CPU-lane wait, down issue)
-                static const bool tlog2 = ds4_dbg("DS4_TLOG2");
-                static double t_moe_gu = 0, t_moe_wait = 0, t_moe_dn = 0; static long t_moe_n = 0; static bool t_moe_reg = false;
-                if (tlog2 && !t_moe_reg) {
-                    t_moe_reg = true;
-                    std::atexit([] {
-                        std::fprintf(stderr, "tlog2: %ld stages | host ms a stage: gate_up %.2f  cpu_wait %.2f  down %.2f\n",
-                                     t_moe_n, t_moe_n ? t_moe_gu / (double) t_moe_n : 0.0,
-                                     t_moe_n ? t_moe_wait / (double) t_moe_n : 0.0,
-                                     t_moe_n ? t_moe_dn / (double) t_moe_n : 0.0);
-                    });
-                }
-                const double m0 = tlog2 ? now_ms() : 0.0;
-                if (mx) gg::moe_gate_up(ma, d.x, d.xg, s);
-                else x3::moe_gate_up(ma, d.x, d.xg, s);
-                const double m1 = tlog2 ? now_ms() : 0.0;
-                prof_mark(d, 3);
-                // the PCIe lane (a layer that streams): the experts the host reads for it pulled into this GPU's slots as
-                // they land, into the plan, their gate / up - all while the CPU lane computes - their down with the VRAM
-                // ones' below
-                const int lc = lead && nm == 1 && mx ? lane_class(l.il) : -1;
-                if (lc >= 0) {
-                    const LaneDev& LD = ln_dev[(size_t) l.dev];
-                    pcie::stream_fetch(ln_pull + slot, sq, LD.dflag, LD.vram, LD.stride, lane_mats(l), !LD.direct,
-                                       d.plan_ptr, LD.plan2, l.k_exp, LD.blocks, s);
-                    x3::MoeArgs m2 = ma;
-                    m2.plan_ptr = LD.plan2;
-                    gg::moe_gate_up(m2, d.x, d.xg, s);
-                }
-                if (lead) wait_seq(&resps[slot].seq, sq, s);
-                const double m2 = tlog2 ? now_ms() : 0.0;
-                prof_mark(d, 4);
-                if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
-                else x3::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
-                if (tlog2) { t_moe_gu += m1 - m0; t_moe_wait += m2 - m1; t_moe_dn += now_ms() - m2; ++t_moe_n; }
-            } else {   // each distinct expert read once for the window's tokens
-                // the PCIe lane (a layer that streams, ln_win): the window's experts the host streams pulled into this
-                // GPU's slots, their entries into the plan - the grouping below takes them as VRAM ones
-                const int lc = ln_win && T <= kWin && lead && nm == 1 && lay.fmt == gg::kFmtMXFP4 ? lane_class(l.il) : -1;
-                if (lc >= 0) {
-                    const LaneDev& LD = ln_dev[(size_t) l.dev];
-                    pcie::stream_fetch_win(ln_pull + slot, sq, LD.dflag, LD.vram, LD.stride, lane_mats(l), !LD.direct,
-                                           d.plan_ptr, T, LD.blocks, s);
-                }
-                gf::MoeWin mw;
-                mw.plan_ptr = d.plan_ptr;
-                mw.T = T;
-                mw.k = l.k_exp;
-                mw.grp_ptr = d.grp_ptr;
-                mw.grp_start = d.grp_start;
-                mw.grp_ent = d.grp_ent;
-                mw.n_groups = d.n_groups;
-                gf::moe_win_group(mw, s);
-                x3::WinArgs wa;
-                wa.grp_ptr = d.grp_ptr;
-                wa.grp_start = d.grp_start;
-                wa.grp_ent = d.grp_ent;
-                wa.n_groups = d.n_groups;
-                wa.plan_ptr = d.plan_ptr;
-                wa.plan_w = d.rw;
-                wa.cpu_part = lead ? &resps[slot].part[0][0] : nullptr;
-                wa.cpu_stride = kMaxDim;
-                wa.cpu_flag = lead ? resps[slot].cpu : nullptr;
-                wa.wait_ptr = lead ? &resps[slot].seq : nullptr;
-                wa.wait_val = sq;
-                wa.x = d.x;
-                wa.x_stride = (size_t) D;
-                wa.h = d.xg;
-                wa.part = d.ed;
-                wa.sh_out = d.sh_out;
-                wa.out = d.moe_out;
-                wa.out_stride = (size_t) D;
-                wa.lay = lay;
-                wa.T = T;
-                wa.k = l.k_exp;
-                wa.n_embd = D;
-                wa.n_ff = FF;
-                wa.limit = g.lim;
-                if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s) : x3::win_experts(wa, s))) {
-                    err = "exl3 win_experts failed";
-                    return false;
-                }
-            }
-            if (lead) st.experts += (int64_t) T * l.k_exp;
             reduce_post(d.moe_out, d.f_post, d.f_comb);
             std::swap(d.h, d.h2);
             if (!paired) CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
