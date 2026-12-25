@@ -8,7 +8,7 @@ Run an AI model on your PC, ask questions in **Chat**, and watch memory use and 
 
 ## Choose a Windows x64 package
 
-The v0.14.1 desktop preview is unsigned. Back up chats and settings before updating. Check the [hardware requirements](docs/AI_REFERENCE.md) and [model sizes](docs/MODELS.md) first. The planned All-in-One ZIP bundles the Flash Next and Q4 Lite CUDA 13.5 engines for NVIDIA GPUs. Install the GPU driver separately. All packages require a separate model download.
+The v0.14.1 desktop preview is unsigned. Back up chats and settings before updating. Check the [hardware requirements](docs/AI_REFERENCE.md) and [model sizes](docs/MODELS.md) first. The All-in-One ZIP bundles the Flash Next and Q4 Lite CUDA 13.5 engines for NVIDIA GPUs. Install the GPU driver separately. All packages require a separate model download.
 
 | Package | How to start |
 | --- | --- |
@@ -26,7 +26,7 @@ Get-FileHash .\Strata-0.14.1-windows-x64-portable.zip -Algorithm SHA256
 
 ## Ubuntu 24.04 x86_64
 
-The planned All-in-One archive includes the browser UI, Node, Control and both CUDA 13.5 engines. Install a compatible NVIDIA driver and download the archive and `SHA256SUMS` from the same release. Run these commands in your download folder.
+Ubuntu packages are not included in the v0.14.1 release; build them on Ubuntu 24.04 with `tools/release/build_ubuntu.py`. An Ubuntu All-in-One archive includes the browser UI, Node, Control and both CUDA 13.5 engines. Install a compatible NVIDIA driver and download the archive and `SHA256SUMS` from the same release. Run these commands in your download folder.
 
 ```sh
 archive=Strata-All-in-One-v0.14.1-ubuntu-x86_64-cuda135.tar.gz

@@ -6,7 +6,7 @@ Hakua は、手元の PC で AI モデルを動かすデスクトップアプリ
 
 ## Windows x64 版の選び方
 
-v0.14.1 は未署名のデスクトッププレビューです。更新前にチャットと設定をバックアップしてください。配布予定のオールインワン版には NVIDIA GPU 用の CUDA 13.5 エンジン（Flash Next・Q4 Lite）を同梱します。GPU ドライバーとモデルの重みは別途用意してください。先に[対応ハードウェア](docs/AI_REFERENCE.md)と[モデルの容量](docs/MODELS.md)を確認してください。
+v0.14.1 は未署名のデスクトッププレビューです。更新前にチャットと設定をバックアップしてください。オールインワン版には NVIDIA GPU 用の CUDA 13.5 エンジン（Flash Next・Q4 Lite）を同梱しています。GPU ドライバーとモデルの重みは別途用意してください。先に[対応ハードウェア](docs/AI_REFERENCE.md)と[モデルの容量](docs/MODELS.md)を確認してください。
 
 | 配布ファイル | 起動方法 |
 | --- | --- |
@@ -24,7 +24,7 @@ Get-FileHash .\Strata-0.14.1-windows-x64-portable.zip -Algorithm SHA256
 
 ## Ubuntu 24.04 x86_64 版
 
-配布予定のオールインワン版にはブラウザー用 GUI、Node、Control、CUDA 13.5 の両エンジンを同梱します。対応する NVIDIA ドライバーをインストールし、同じリリースからアーカイブと `SHA256SUMS` を入手してください。ダウンロード先で次のコマンドを実行します。
+Ubuntu 版は v0.14.1 のリリースに含まれていません。Ubuntu 24.04 上で `tools/release/build_ubuntu.py` を使ってビルドします。Ubuntu 用オールインワン版にはブラウザー用 GUI、Node、Control、CUDA 13.5 の両エンジンが含まれます。対応する NVIDIA ドライバーをインストールし、同じリリースからアーカイブと `SHA256SUMS` を入手してください。ダウンロード先で次のコマンドを実行します。
 
 ```sh
 archive=Strata-All-in-One-v0.14.1-ubuntu-x86_64-cuda135.tar.gz
