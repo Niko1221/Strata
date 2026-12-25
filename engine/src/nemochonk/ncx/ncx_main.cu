@@ -18,6 +18,7 @@
 #include "ncx_cpu_expert.hpp"
 #include "ncx_kernels.hpp"
 #include "ncx_kvarena.hpp"
+#include "ncx_kv_stream.hpp"
 #include "ncx_pack.hpp"
 #include "ncx_elastic_hip.hpp"
 #include "ncx_peer.hpp"
@@ -322,6 +323,7 @@ struct Dsa {
     bf16 *qn_w = nullptr, *qn_b = nullptr, *kn_w = nullptr, *kn_b = nullptr;
     void *kc = nullptr, *vc = nullptr;
     bf16 *ikc = nullptr;
+    ncx::KvStreamLayer kv_stream;  // populated when --kv-resident streamed host-pinned DSA KV is active
 };
 struct Layer {
     int lid = 0, mixer = 0 /*0 none,1 gdp,2 dsa*/, ffn = 0 /*0 none,1 dense,2 moe*/, moe_slot = -1;
@@ -479,10 +481,17 @@ struct Engine {
     int max_ctx = 8192, Tmax = 512;
     bool tmax_explicit = false;
     size_t idx_topk_scratch_words = 0;
-    ncx::KvArena kv_arena;      // elastic KV (auto on <=24.5 GiB or ctx > 131072 or NCX_ELASTIC_KV=1): mapped as the context grows, unmapped by reset()
+    ncx::KvArena kv_arena;      // elastic KV (--kv-grow; auto on <=24.5 GiB or ctx > 131072 or NCX_ELASTIC_KV=1): mapped as the context grows, unmapped by reset()
     ncx::PoolArena pool_arena;  // VMM backing for tier.d_pool when kv_elastic is on: unmaps tail hot slots to feed long-ctx KV growth
     bool kv_elastic = false;
     bool pool_elastic = false;
+    int kv_resident_arg = -1;   // --kv-resident <cells>: -1=auto, 0=off, >0=VRAM resident cells
+    int kv_grow_arg = -1;       // --kv-grow / --no-kv-grow: -1=auto, 0=off, 1=force on
+    bool kv_stream_on = false;  // true when --kv-resident streamed host-pinned DSA KV is active
+    int kv_resident_cells = 0;  // compact VRAM resident cell count when kv_stream_on is true
+    bool kv_host_dma = false;   // bulk stream-ordered prompt DMA unstage (CUDA default ON, HIP opt-in via NCX_KV_HOST_DMA=1)
+    size_t kv_stream_host_bytes = 0;
+    ncx::KvStreamStage kv_stage;
     NcKvType kv_type = parse_kv_type();
     bool kv_pinned = (std::getenv("NCX_KV_TYPE") != nullptr && std::getenv("NCX_KV_TYPE")[0] != '\0');
     const char* kv_source = (std::getenv("NCX_KV_TYPE") != nullptr && std::getenv("NCX_KV_TYPE")[0] != '\0') ? "from NCX_KV_TYPE" : "default";
@@ -1607,11 +1616,17 @@ struct Engine {
 #if defined(STRATA_USE_HIP)
         const bool elastic_plan = elastic_kv;
 #else
-        const bool elastic_plan = kv_elastic || want_elastic_kv_budget(budget, max_ctx);
+        const bool elastic_plan = kv_elastic || (kv_grow_arg > 0) || (kv_grow_arg != 0 && !kv_stream_on && want_elastic_kv_budget(budget, max_ctx));
 #endif
         p.elastic_kv = elastic_plan;
         p.kv_max = kv_full_bytes / GIB;
-        if (!elastic_plan) state += kv_full_bytes;  // elastic KV is mapped as the context grows (and trades tail hot pool slots if needed)
+        if (kv_stream_on) {
+            // Only the compact VRAM resident cells + tiny one-layer staging pool live in VRAM!
+            const double res_kv_bytes = (double)n_dsa * (double)kv_resident_cells * (2.0 * (double)kv_rb + (double)IDX_HD * 2.0);
+            state += res_kv_bytes + (double)std::max(Tmax, pp_max) * (2.0 * (double)kv_rb + (double)IDX_HD * 2.0);
+        } else if (!elastic_plan) {
+            state += kv_full_bytes;  // elastic KV is mapped as the context grows (and trades tail hot pool slots if needed)
+        }
         const double T = Tmax;
         double sc = 0;
         sc += T * R * H * 4 + T * 4;
@@ -1774,9 +1789,31 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         size_t fb_init = 0, tb_init = 0;
         ncx_mem_info(&fb_init, &tb_init);
         const double eff_budget_gib = vram_cap_gib > 0 ? std::min(vram_cap_gib, tb_init / 1073741824.0) : tb_init / 1073741824.0;
-        if (want_elastic_kv_budget(eff_budget_gib, ctx)) {
+        int is_uma = 0;
+        (void)cudaDeviceGetAttribute(&is_uma, cudaDevAttrIntegrated, 0);
+        if (kv_resident_arg < 0) {
+            if (const char* kr = std::getenv("NCX_KV_RESIDENT")) kv_resident_arg = std::atoi(kr);
+        }
+        if (kv_grow_arg < 0) {
+            if (const char* kg = std::getenv("NCX_KV_GROW")) kv_grow_arg = std::atoi(kg) != 0 ? 1 : 0;
+        }
+        const uint64_t host_pin_cap = ncx::kv_host_pin_ceiling_bytes();
+        const size_t kv_rb_init = nc_kv_row_bytes(ATT_HD, kv_type);
+        const ncx::KvStreamDecision ksd = ncx::kv_stream_plan(eff_budget_gib, ctx, kv_rb_init, 8, is_uma != 0, host_pin_cap,
+                                                              kv_resident_arg, kv_grow_arg);
+        if (ksd.enabled) {
+            kv_stream_on = true;
+            kv_resident_cells = ksd.resident_cells;
+            kv_host_dma = ncx::kv_host_dma_on(std::getenv("NCX_KV_HOST_DMA"), /*backend_default=*/true);
+            std::fprintf(stderr,
+                         "[ncx] streamed DSA KV ON (%s): full %d cells in pinned host RAM (%.2f GiB, pin cap %.2f GiB) + "
+                         "%d VRAM resident cells (%.1f MiB), bulk prompt DMA %s, kv=%s\n",
+                         ksd.reason, ctx, ksd.full_host_bytes / 1073741824.0, host_pin_cap / 1073741824.0,
+                         kv_resident_cells, ksd.vram_res_bytes / 1048576.0, kv_host_dma ? "ON" : "off",
+                         nc_kv_type_name(kv_type));
+        } else if (kv_grow_arg > 0 || (kv_grow_arg != 0 && want_elastic_kv_budget(eff_budget_gib, ctx))) {
             kv_elastic = kv_arena.init(0, (size_t)ctx);
-            std::fprintf(stderr, "[ncx] elastic KV %s (granule %.1f MiB, ctx=%d, kv=%s%s%s)\n",
+            std::fprintf(stderr, "[ncx] elastic KV (--kv-grow) %s (granule %.1f MiB, ctx=%d, kv=%s%s%s)\n",
                          kv_elastic ? "ON" : "unavailable: CUDA VMM not supported here, using a fixed allocation",
                          kv_arena.granule() / 1048576.0, ctx, nc_kv_type_name(kv_type),
                          kv_pinned ? " " : "", kv_pinned ? kv_source : "");
@@ -1785,8 +1822,32 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         }
     }
 #else
-    if (kv_type != NcKvType::BF16 || kv_pinned) {
-        std::fprintf(stderr, "[ncx] KV cache type: %s (%s)\n", nc_kv_type_name(kv_type), kv_source);
+    {
+        size_t fb_init = 0, tb_init = 0;
+        ncx_mem_info(&fb_init, &tb_init);
+        const double eff_budget_gib = vram_cap_gib > 0 ? std::min(vram_cap_gib, tb_init / 1073741824.0) : tb_init / 1073741824.0;
+        int is_uma = 0;
+        (void)cudaDeviceGetAttribute(&is_uma, cudaDevAttrIntegrated, 0);
+        if (kv_resident_arg < 0) {
+            if (const char* kr = std::getenv("NCX_KV_RESIDENT")) kv_resident_arg = std::atoi(kr);
+        }
+        const uint64_t host_pin_cap = ncx::kv_host_pin_ceiling_bytes();
+        const size_t kv_rb_init = nc_kv_row_bytes(ATT_HD, kv_type);
+        const ncx::KvStreamDecision ksd = ncx::kv_stream_plan(eff_budget_gib, ctx, kv_rb_init, 8, is_uma != 0, host_pin_cap,
+                                                              kv_resident_arg, kv_grow_arg);
+        if (ksd.enabled) {
+            kv_stream_on = true;
+            kv_resident_cells = ksd.resident_cells;
+            kv_host_dma = ncx::kv_host_dma_on(std::getenv("NCX_KV_HOST_DMA"), /*backend_default=*/false);
+            std::fprintf(stderr,
+                         "[ncx] streamed DSA KV ON (%s): full %d cells in pinned host RAM (%.2f GiB, pin cap %.2f GiB) + "
+                         "%d VRAM resident cells (%.1f MiB), bulk prompt DMA %s, kv=%s\n",
+                         ksd.reason, ctx, ksd.full_host_bytes / 1073741824.0, host_pin_cap / 1073741824.0,
+                         kv_resident_cells, ksd.vram_res_bytes / 1048576.0, kv_host_dma ? "ON" : "off",
+                         nc_kv_type_name(kv_type));
+        } else if (kv_type != NcKvType::BF16 || kv_pinned) {
+            std::fprintf(stderr, "[ncx] KV cache type: %s (%s)\n", nc_kv_type_name(kv_type), kv_source);
+        }
     }
 #endif
     if (!pack.open(path, err)) {
@@ -1991,7 +2052,31 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 d.kn_b = up_bf16(p + "attention.indexer.k_norm.bias", 1, IDX_HD);
                 d.idx_wp = up_bf16(p + "attention.indexer.weights_proj.weight", IDX_HEADS, H);
                 const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
-                if (kv_elastic) {
+                if (kv_stream_on) {
+                    if (!d.kv_stream.init(max_ctx, kv_resident_cells, kv_rb, &bytes_state, &kv_stream_host_bytes)) {
+                        // Graceful non-fatal fallback if host pinning fails mid-load
+                        std::fprintf(stderr, "[ncx] streamed DSA KV: host pin allocation failed; falling back to VRAM KV\n");
+                        for (auto& prev_l : L) if (prev_l.mixer == 2) prev_l.dsa.kv_stream.release();
+                        kv_stream_on = false;
+                        kv_resident_cells = 0;
+                        kv_stream_host_bytes = 0;
+                        kv_stage.release();
+                        for (auto& prev_l : L) {
+                            if (prev_l.mixer == 2) {
+                                prev_l.dsa.kc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
+                                prev_l.dsa.vc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
+                                prev_l.dsa.ikc = kv_alloc((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
+                            }
+                        }
+                        d.kc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
+                        d.vc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
+                        d.ikc = kv_alloc((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
+                    } else {
+                        d.kc = d.kv_stream.d_kc_host;
+                        d.vc = d.kv_stream.d_vc_host;
+                        d.ikc = (bf16*)d.kv_stream.d_ikc_host;
+                    }
+                } else if (kv_elastic) {
                     d.kc = kv_arena.add(kv_rb);
                     d.vc = kv_arena.add(kv_rb);
                     d.ikc = (bf16*)kv_arena.add((size_t)IDX_HD * 2);
@@ -2089,6 +2174,13 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     if (!ncx::reserve_gdp_halo(std::max(Tmax, pp_max))) {
         std::fprintf(stderr, "ncx: gdp halo alloc failed\n");
         std::abort();
+    }
+    if (kv_stream_on && kv_host_dma) {
+        const int stg_rows = std::max(Tmax, pp_max > 0 ? pp_max : Tmax);
+        if (!kv_stage.init(stg_rows, nc_kv_row_bytes(ATT_HD, kv_type), &bytes_state)) {
+            std::fprintf(stderr, "[ncx] streamed DSA KV: VRAM staging pool alloc failed; falling back to direct mapped stores\n");
+            kv_host_dma = false;
+        }
     }
     ncx::prealloc_verify_scratch();
     idx_scores_elems = (size_t)std::min(Tmax, idx_tile()) * (size_t)max_ctx;
@@ -4924,7 +5016,11 @@ void Engine::reset() {
     kv_trim();
     if (kv_elastic) {  // the context is empty again: give the KV memory back and restore any trimmed hot-pool chunks
         const size_t before = kv_arena.mapped_bytes();
-        kv_arena.shrink(0);
+        if (pool_elastic && tier.nhot_active < tier.nhot) {
+            kv_arena.shrink_with(0, [&](auto h) { return pool_arena.give_chunk(h); });
+        } else {
+            kv_arena.shrink(0);
+        }
         kv_logged = 0;
         restore_hot_pool_after_kv();
         if (before > 0) {
@@ -5061,9 +5157,35 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     bf16_linear(d_normed, d.wk, d_dsa_k, T, ATT_HD, H);
     bf16_linear(d_normed, d.wv, d_dsa_v, T, ATT_HD, H);
     bf16_linear(d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H);
-    nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, kv_type);
     nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
-    nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
+    void* eff_kc = d.kc;
+    void* eff_vc = d.vc;
+    bf16* eff_ikc = d.ikc;
+    if (kv_stream_on && d.kv_stream.h_kc) {
+        if (kv_host_dma && kv_stage.valid() && T > 1 && T <= kv_stage.cap_rows) {
+            // Fast VRAM staging append + single stream-ordered bulk DMA unstage to pinned host RAM (kv_host_dma)
+            nc_kv_cache_append(d_dsa_k, d_dsa_v, kv_stage.d_kc, kv_stage.d_vc, 0, T, ATT_HD, st, kv_type);
+            nc_idx_k_cache_append(d_idx_kn, (bf16*)kv_stage.d_ikc, 0, T, IDX_HD, st);
+            kv_stage.unstage_to_host(d.kv_stream, p0, T, st);
+        } else {
+            nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, kv_type);
+            nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
+            if (p0 < d.kv_stream.res_cells) {
+                const int rT = std::min(T, d.kv_stream.res_cells - p0);
+                nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kv_stream.d_res_kc, d.kv_stream.d_res_vc, p0, rT, ATT_HD, st, kv_type);
+                nc_idx_k_cache_append(d_idx_kn, (bf16*)d.kv_stream.d_res_ikc, p0, rT, IDX_HD, st);
+            }
+        }
+        // Serve short chats (<= kv_resident_cells) 100% out of VRAM resident cache with zero PCIe traffic!
+        if (p0 + T <= d.kv_stream.res_cells) {
+            eff_kc = d.kv_stream.d_res_kc;
+            eff_vc = d.kv_stream.d_res_vc;
+            eff_ikc = (bf16*)d.kv_stream.d_res_ikc;
+        }
+    } else {
+        nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kc, d.vc, p0, T, ATT_HD, st, kv_type);
+        nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
+    }
     const int32_t* sparse = nullptr;
     if (p0 + T > DSA_TOPK) {
         bf16_linear(d_normed, d.idx_wp, d_idx_w, T, IDX_HEADS, H);
@@ -5084,15 +5206,15 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             const int tc = std::min(dyn_tile, T - t0);
             if (det_topk && idx_fast && tc >= 16 && p0 + t0 + tc >= 65536 &&
                 ncx::launch_dsa_indexer_topk_filtered(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
-                                                      d.ikc, d_idx_scores, idx_scores_elems,
+                                                      eff_ikc, d_idx_scores, idx_scores_elems,
                                                       d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st)) {
                 continue;
             }
             const bool did_fast_idx = det_topk && idx_fast &&
                 ncx::launch_dsa_indexer_scores_fast(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
-                                                    d.ikc, d_idx_scores, p0 + t0, tc, IDX_HEADS, IDX_HD, smv, st);
+                                                    eff_ikc, d_idx_scores, p0 + t0, tc, IDX_HEADS, IDX_HD, smv, st);
             if (!did_fast_idx) {
-                nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, d.ikc, d_idx_scores,
+                nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, eff_ikc, d_idx_scores,
                                     d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
                                     smv >= 80, det_topk);
             }
@@ -5109,14 +5231,14 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     pmark("dsa_idx");
     if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
     static const bool mqa_wr = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
-    if (!(mqa_wr && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)d.kc, (const bf16*)d.vc, sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
+    if (!(mqa_wr && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)eff_kc, (const bf16*)eff_vc, sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
         const size_t need_split_slots = (T <= 8) ? (size_t)T * 32 : ((T <= 16 && p0 + T >= 512) ? (size_t)T * 4 : (size_t)T);
         if (!d_split_o || !d_split_ml || need_split_slots > split_slots_cap) {
             std::fprintf(stderr, "[ncx] FATAL: MQA fallback split scratch insufficient (T=%d, p0=%d, pp_on=%d, need=%zu, cap=%zu, ptrs=%p/%p)\n",
                          T, p0, pp_on ? 1 : 0, need_split_slots, split_slots_cap, (void*)d_split_o, (void*)d_split_ml);
             std::exit(2);
         }
-        nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
+        nc_mqa_attention(d_dsa_q, eff_kc, eff_vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
                          kv_type, nc_device_sm_version(0) >= 80);
     }
     pmark("dsa_mqa");
@@ -5833,6 +5955,7 @@ int main(int argc, char** argv) {
     NcKvType kv_arg = NcKvType::BF16;
     int gpus_arg = -1;
     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
+    int kv_resident_cli = -1, kv_grow_cli = -1;
     bool tmax_arg_set = false;
     double vram_cap = 0, ram_gib_arg = -1, plan_total = 0, vram_cap1 = 0, peer_share0_arg = -1;
     int peer_dev_arg = -1;
@@ -5877,6 +6000,9 @@ int main(int argc, char** argv) {
         else if (a == "--max-prompts") max_prompts = std::atoi(nx().c_str());
         else if (a == "--first-prompt") first = std::atoi(nx().c_str());
         else if (a == "--ctx") ctx = std::atoi(nx().c_str());
+        else if (a == "--kv-resident") kv_resident_cli = std::atoi(nx().c_str());
+        else if (a == "--kv-grow") kv_grow_cli = 1;
+        else if (a == "--no-kv-grow") kv_grow_cli = 0;
         else if (a == "--tmax") { tmax = std::atoi(nx().c_str()); tmax_arg_set = true; }
         else if (a == "--vram-gib") vram_cap = std::atof(nx().c_str());
         else if (a == "--gpu-total-gib") plan_total = std::atof(nx().c_str());
@@ -5948,6 +6074,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     Engine e;
+    e.kv_resident_arg = kv_resident_cli;
+    e.kv_grow_arg = kv_grow_cli;
     if (kv_arg_set) {
         e.kv_type = kv_arg;
         e.kv_pinned = true;

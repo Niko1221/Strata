@@ -17,7 +17,9 @@ public:
     size_t granule() const { return 0; }
     void* add(size_t) { return nullptr; }
     bool ensure(size_t) { return true; }
+    template <class TakeFn> bool ensure_with(size_t, TakeFn&&) { return true; }
     void shrink(size_t) {}
+    template <class GiveFn> void shrink_with(size_t, GiveFn&&) {}
     size_t mapped_bytes() const { return 0; }
     size_t reserved_bytes() const { return 0; }
     size_t bytes_for(size_t) const { return 0; }
@@ -30,8 +32,11 @@ public:
     uint8_t* base() const { return nullptr; }
     size_t mapped_bytes() const { return 0; }
     size_t reserved_bytes() const { return 0; }
+    size_t granule() const { return 0; }
     size_t trim_to(size_t) { return 0; }
     size_t grow_to(size_t) { return 0; }
+    bool give_chunk(uint64_t) { return false; }
+    uint64_t take_chunk(size_t) { return 0; }
     void release_all() {}
 };
 }  // namespace ncx
@@ -78,8 +83,10 @@ public:
         return (void*)r.va;
     }
 
-    // map physical memory so that the first `tokens` rows of every tensor are backed; false when the GPU is out of memory
-    bool ensure(size_t tokens) {
+    // map physical memory so that the first `tokens` rows of every tensor are backed; false when the GPU is out of memory.
+    // Optional take_chunk callback (for --kv-grow) borrows a 1-granule physical handle directly from PoolArena without driver churn.
+    template <class TakeFn>
+    bool ensure_with(size_t tokens, TakeFn&& take_chunk) {
         const auto& a = strata::nemochonk::NcVmmApi::get();
         for (auto& r : regions_) {
             const size_t need = round_up(tokens * r.bytes_per_token);
@@ -89,26 +96,42 @@ public:
             const size_t step = r.mapped == 0 ? gran_ : std::max<size_t>(gran_, (size_t)4 << 20);
             size_t target = std::min(r.reserved, std::max<size_t>(need, r.mapped + step));
             target = round_up(target);
-            const size_t add = target - r.mapped;
-            CUmemAllocationProp prop{};
-            prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-            prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-            prop.location.id = dev_;
-            CUmemGenericAllocationHandle h;
-            if (a.create(&h, add, &prop, 0) != CUDA_SUCCESS) return false;
-            if (a.map(r.va + r.mapped, add, 0, h, 0) != CUDA_SUCCESS) { a.release(h); return false; }
-            CUmemAccessDesc d{};
-            d.location = prop.location;
-            d.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-            if (a.access(r.va + r.mapped, add, &d, 1) != CUDA_SUCCESS) { a.unmap(r.va + r.mapped, add); a.release(h); return false; }
-            r.chunks.push_back({h, r.mapped, add});
-            r.mapped = target;
+            while (r.mapped < target) {
+                CUmemGenericAllocationHandle h = 0;
+                size_t add = target - r.mapped;
+                if (add >= gran_) {
+                    CUmemGenericAllocationHandle borrowed = take_chunk();
+                    if (borrowed != 0) {
+                        h = borrowed;
+                        add = gran_;
+                    }
+                }
+                CUmemAllocationProp prop{};
+                prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+                prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                prop.location.id = dev_;
+                if (h == 0) {
+                    if (a.create(&h, add, &prop, 0) != CUDA_SUCCESS) return false;
+                }
+                if (a.map(r.va + r.mapped, add, 0, h, 0) != CUDA_SUCCESS) { a.release(h); return false; }
+                CUmemAccessDesc d{};
+                d.location = prop.location;
+                d.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+                if (a.access(r.va + r.mapped, add, &d, 1) != CUDA_SUCCESS) { a.unmap(r.va + r.mapped, add); a.release(h); return false; }
+                r.chunks.push_back({h, r.mapped, add});
+                r.mapped += add;
+            }
         }
         return true;
     }
 
-    // give back every chunk that lies wholly beyond the first `tokens` rows
-    void shrink(size_t tokens) {
+    bool ensure(size_t tokens) {
+        return ensure_with(tokens, []() -> CUmemGenericAllocationHandle { return 0; });
+    }
+
+    // give back every chunk that lies wholly beyond the first `tokens` rows (optionally returning 1-granule handles to PoolArena)
+    template <class GiveFn>
+    void shrink_with(size_t tokens, GiveFn&& give_chunk) {
         const auto& a = strata::nemochonk::NcVmmApi::get();
         for (auto& r : regions_) {
             const size_t keep = round_up(tokens * r.bytes_per_token);
@@ -116,10 +139,18 @@ public:
                 const auto c = r.chunks.back();
                 r.chunks.pop_back();
                 a.unmap(r.va + c.off, c.size);
-                a.release(c.h);
+                if (c.size == gran_ && give_chunk(c.h)) {
+                    // ownership transferred back to PoolArena
+                } else {
+                    a.release(c.h);
+                }
                 r.mapped = c.off;
             }
         }
+    }
+
+    void shrink(size_t tokens) {
+        shrink_with(tokens, [](CUmemGenericAllocationHandle) { return false; });
     }
 
     size_t mapped_bytes() const {
@@ -224,6 +255,36 @@ public:
             mapped_ += add;
         }
         return mapped_;
+    }
+
+    // Return a previously borrowed 1-granule handle directly to the top of PoolArena (for --kv-grow reset)
+    bool give_chunk(CUmemGenericAllocationHandle h) {
+        if (!va_ || h == 0 || mapped_ + gran_ > reserved_) return false;
+        const auto& a = strata::nemochonk::NcVmmApi::get();
+        if (a.map(va_ + mapped_, gran_, 0, h, 0) != CUDA_SUCCESS) return false;
+        CUmemAccessDesc d{};
+        d.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        d.location.id = dev_;
+        d.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        if (a.access(va_ + mapped_, gran_, &d, 1) != CUDA_SUCCESS) {
+            a.unmap(va_ + mapped_, gran_);
+            return false;
+        }
+        chunks_.push_back({h, mapped_, gran_});
+        mapped_ += gran_;
+        return true;
+    }
+
+    // Unmap and transfer ownership of the topmost 1-granule handle (if chunk size == gran_) for --kv-grow
+    CUmemGenericAllocationHandle take_chunk(size_t floor_bytes) {
+        if (!va_ || chunks_.empty()) return 0;
+        const Chunk c = chunks_.back();
+        if (c.size != gran_ || c.off < round_up(floor_bytes)) return 0;
+        chunks_.pop_back();
+        const auto& a = strata::nemochonk::NcVmmApi::get();
+        a.unmap(va_ + c.off, c.size);
+        mapped_ = c.off;
+        return c.h;
     }
 
     void release_all() {
