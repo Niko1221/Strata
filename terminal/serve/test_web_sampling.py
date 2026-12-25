@@ -30,8 +30,10 @@ class WebSampling(unittest.TestCase):
     def setUpClass(cls):
         src = APP.read_text(encoding="utf-8")
         cls.defaults = slice_between(src, "const DEFAULTS", "let settings")
+        cls.thinking = slice_between(src, "function thinkingForFamily", "// the texts that depend")
         cls.shared = slice_between(src, "function sharedDefaults", "async function saveShared")
         cls.body = slice_between(src, "  if (!(settings.temperature > 0)) {", "  if (settings.seed)")
+        cls.effort_body = slice_between(src, "  if (!finishing) {", "  if (!(settings.temperature > 0)) {")
 
     def run_js(self, settings: dict, pieces: str):
         js = (self.defaults + "function projectionLoaded() { return false; }\n" + self.shared +
@@ -73,6 +75,42 @@ class WebSampling(unittest.TestCase):
         self.assertIn("OLD_DEFAULT_TEMPERATURE = 0.6", src)
         self.assertRegex(src, r"if \(!settings\.samplingVersion && \+settings\.temperature === OLD_DEFAULT_TEMPERATURE")
         self.assertIsNone(re.search(r"temperature: 0\.6", src))
+
+    def test_muse_thinking_exposes_max_and_sends_xhigh(self):
+        js = (
+            "let health = {family: 'muse'};\n"
+            "const buttons = ['none', 'low', 'medium', 'high', 'max'].map(v => ({dataset: {v}, hidden: false}));\n"
+            "const seg = {children: buttons, classList: {toggle() {}}};\n"
+            "const $ = id => id === 's-thinking' ? seg : {hidden: false};\n"
+            "function projectionLoaded() { return false; }\n"
+            + self.defaults + self.thinking + self.shared +
+            "\nsyncThinkingUI();\n"
+            "const visible = buttons.filter(b => !b.hidden).map(b => b.dataset.v);\n"
+            "const map = {};\n"
+            "for (const v of ['none', 'low', 'medium', 'high', 'max', 'xhigh', '']) map[v] = thinkingForFamily(v, 'muse');\n"
+            "const finishing = false;\n"
+            "const settings = {thinking: 'max', temperature: 1.0, top_p: 0.95, top_k: 20, max: '', seed: '', esp: true};\n"
+            "const body = {};\n"
+            + self.effort_body +
+            "\nconst shared = sharedDefaults(settings);\n"
+            "const sharedLow = sharedDefaults({...settings, thinking: 'none'});\n"
+            "const qwenMax = thinkingForFamily('max', 'qwen');\n"
+            "const hy4Max = thinkingForFamily('max', 'hy4');\n"
+            "console.log(JSON.stringify({visible, map, body, shared, sharedLow, qwenMax, hy4Max}));\n"
+        )
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        res = json.loads(out.stdout)
+        self.assertEqual(res["visible"], ["low", "medium", "high", "max"])
+        self.assertEqual(res["map"], {
+            "none": "low", "low": "low", "medium": "medium",
+            "high": "high", "max": "max", "xhigh": "max", "": "max",
+        })
+        self.assertEqual(res["body"], {"reasoning_effort": "xhigh"})
+        self.assertEqual(res["shared"], {"reasoning_effort": "xhigh"})
+        self.assertEqual(res["sharedLow"], {"reasoning_effort": "low"})
+        self.assertEqual(res["qwenMax"], "high")
+        self.assertEqual(res["hy4Max"], "max")
 
 
 if __name__ == "__main__":

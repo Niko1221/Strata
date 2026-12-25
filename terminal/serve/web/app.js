@@ -234,12 +234,18 @@ function thinkingForFamily(v, family = health && health.family) {
     if (v === "max" || v === "xhigh") return "max";
     return "high";
   }
+  if (family === "muse") {
+    if (v === "none" || v === "off" || v === "low") return "low";
+    if (v === "medium" || v === "high") return v;
+    return "max";
+  }
   if (family === "inkling2") return v === "max" ? "high" : (v || "low");     // the model's own levels: none (0), low (0.2), medium (0.7), high (0.9)
   return v === "max" ? "high" : (v || "high");
 }
 function syncThinkingUI() {
   const fam = health && health.family;
   const isHy4 = fam === "hy4";
+  const isMuse = fam === "muse";
   if ($("thinking-field")) $("thinking-field").hidden = false;
   if ($("show-thinking-row")) $("show-thinking-row").hidden = false;
   const seg = $("s-thinking");
@@ -247,8 +253,13 @@ function syncThinkingUI() {
     seg.classList.toggle("seg--3", isHy4);
     for (const b of seg.children) {
       const v = b.dataset.v;
-      if (v === "low" || v === "medium") b.hidden = isHy4;
-      else if (v === "max") b.hidden = !isHy4;
+      if (isMuse) {
+        b.hidden = (v === "none");
+      } else {
+        if (v === "low" || v === "medium") b.hidden = isHy4;
+        else if (v === "max") b.hidden = !isHy4;
+        else b.hidden = false;
+      }
     }
   }
 }
@@ -275,6 +286,8 @@ async function loadHealth() {
     health = {...result, model:result.model || "strata"};
     // Inkling-2-Mini: a page that never saved a thinking level starts at the server's own default level (low), not at the Qwen default (high)
     if (health.family === "inkling2" && typeof settings !== "undefined" && !(store.get("sampling", {}) || {}).thinking) settings.thinking = "low";
+    // Muse-Glimmer: default to max/xhigh (Reasoning strength 512) until the user explicitly chooses a level for muse
+    if (health.family === "muse" && typeof settings !== "undefined" && !(store.get("sampling", {}) || {}).museThinkingExplicit) settings.thinking = "max";
     renderEmptyChat();
     syncThinkingUI();
     if (!$("scrim").hidden) {
@@ -1982,7 +1995,10 @@ async function generateReply(opts = {}) {
 
   const body = {model: health.model, messages: finishing ? finishMessages(m) : apiMessages(), stream: true,
                 reasoning_effort: finishing ? "none" : settings.thinking};
-  if (!finishing) body.reasoning_effort = thinkingForFamily(settings.thinking);
+  if (!finishing) {
+    const tf = thinkingForFamily(settings.thinking);
+    body.reasoning_effort = (health && health.family === "muse" && tf === "max") ? "xhigh" : tf;
+  }
   if (!(settings.temperature > 0)) {
     body.temperature = 0;
   } else if (!samplingUntouched(settings)) {
@@ -2557,7 +2573,10 @@ function sharedDefaults(s) {
   const eff = fam === "hy4"
     ? (s.thinking === "none" || s.thinking === "no_think" || s.thinking === "off" ? "none"
        : (s.thinking === "max" || s.thinking === "xhigh") ? "max" : "high")
-    : (s.thinking === "max" ? "high" : s.thinking);
+    : fam === "muse"
+      ? ((s.thinking === "none" || s.thinking === "off" || s.thinking === "low") ? "low"
+         : (s.thinking === "medium" || s.thinking === "high") ? s.thinking : "xhigh")
+      : (s.thinking === "max" ? "high" : s.thinking);
   const d = {reasoning_effort: eff};
   if (!(+s.temperature > 0)) d.temperature = 0;
   else if (!samplingUntouched(s)) Object.assign(d, {temperature: +s.temperature, top_p: +s.top_p, top_k: +s.top_k});
@@ -2627,13 +2646,14 @@ for (const id of ["s-temp", "s-topp", "s-topk"]) $(id).oninput = outputs;
 for (const id of ["s-math", "s-show", "s-esp", "s-mcp", "s-share", "s-list", "s-edit"]) {
   $(id).onclick = () => $(id).setAttribute("aria-checked", String($(id).getAttribute("aria-checked") !== "true"));
 }
-$("s-reset").onclick = () => loadDrawer(DEFAULTS);
+$("s-reset").onclick = () => loadDrawer((health && health.family === "muse") ? {...DEFAULTS, thinking: "max"} : DEFAULTS);
 $("s-apply").onclick = async () => {
   if (chatsLoading || !$("s-max").reportValidity() || !$("s-seed").reportValidity()) return;
   const prev = settings;
   // the list and the edit controls change the messages on the screen: not while an answer is written or something is open
   const locked = !!busy || !!panel;
-  settings = {thinking: segValue("s-thinking") || "high", temperature: +$("s-temp").value, top_p: +$("s-topp").value,
+  settings = {thinking: segValue("s-thinking") || (health && health.family === "muse" ? "max" : "high"), temperature: +$("s-temp").value, top_p: +$("s-topp").value,
+              museThinkingExplicit: (health && health.family === "muse") ? true : !!settings.museThinkingExplicit,
               top_k: +$("s-topk").value, max: $("s-max").value.trim(), seed: $("s-seed").value.trim(),
               math: checked("s-math"), show: checked("s-show"), esp: checked("s-esp"), mcp: checked("s-mcp"),
               chatList: locked ? !!prev.chatList : checked("s-list"), chatEdit: locked ? !!prev.chatEdit : checked("s-edit"),
