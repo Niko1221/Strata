@@ -63,6 +63,7 @@ struct Context::Impl {
     std::uint32_t* d_progress = nullptr;
     std::size_t progress_words_cap = 0;
     bool q8_valid = false;
+    const float* q8_src = nullptr;
     int q8_m = 0;
     int q8_k = 0;
 
@@ -196,7 +197,10 @@ bool Context::available() const noexcept { return impl != nullptr; }
 uint32_t Context::mask() const noexcept { return impl ? impl->mask : 0u; }
 bool Context::q8_valid() const noexcept { return impl && impl->q8_valid; }
 void Context::invalidate_q8() noexcept {
-    if (impl) impl->q8_valid = false;
+    if (impl) {
+        impl->q8_valid = false;
+        impl->q8_src = nullptr;
+    }
 }
 
 bool Context::rmsnorm_q8(const float* x, const float* gamma, float* out_f,
@@ -206,6 +210,7 @@ bool Context::rmsnorm_q8(const float* x, const float* gamma, float* out_f,
     const glue::Out<std::int8_t> out{out_f, impl->d_q8_q, impl->d_q8_meta};
     if (glue::launch_rmsnorm<std::int8_t>(x, gamma, out, M, K, eps, stream, pdl) != cudaSuccess) return false;
     impl->q8_valid = true;
+    impl->q8_src = out_f;
     impl->q8_m = M;
     impl->q8_k = K;
     return true;
@@ -231,6 +236,7 @@ bool Context::residual_norm_q8(float* res, const float* branch, const float* pos
     const glue::Out<std::int8_t> out{out_f, impl->d_q8_q, impl->d_q8_meta};
     if (glue::launch_residual_norm<std::int8_t>(rn, out, M, stream, pdl) != cudaSuccess) return false;
     impl->q8_valid = true;
+    impl->q8_src = out_f;
     impl->q8_m = M;
     impl->q8_k = K;
     return true;
@@ -241,6 +247,7 @@ bool Context::quantize_q8(const float* x, int M, int K, cudaStream_t stream, boo
     if (!aligned_to(x, 16)) return false;
     if (act::launch_quantize<std::int8_t>(x, impl->d_q8_q, impl->d_q8_meta, M, K, stream, pdl) != cudaSuccess) return false;
     impl->q8_valid = true;
+    impl->q8_src = x;
     impl->q8_m = M;
     impl->q8_k = K;
     return true;
@@ -295,7 +302,7 @@ bool Context::launch_decode(int qtype, const void* w_ptr, const float* x_f32, fl
     }
 
     // Ensure planar ActQ81 is ready for (M, K).
-    if (!reuse_q8 || !impl->q8_valid || impl->q8_m != M || impl->q8_k != K) {
+    if (!reuse_q8 || !impl->q8_valid || impl->q8_src != x_f32 || impl->q8_m != M || impl->q8_k != K) {
         if (!quantize_q8(x_f32, M, K, stream, pdl)) return false;
     }
 
@@ -347,7 +354,7 @@ bool Context::supports_prefill(int qtype, int M, int N, int K, const void* w_ptr
 bool Context::launch_prefill(int qtype, const void* w_ptr, const float* x_f32, float* y_f32,
                              int M, int N, int K, bool reuse_q8, cudaStream_t stream, bool pdl) {
     if (!supports_prefill(qtype, M, N, K, w_ptr) || !aligned_to(y_f32, 8)) return false;
-    if (!reuse_q8 || !impl->q8_valid || impl->q8_m != M || impl->q8_k != K) {
+    if (!reuse_q8 || !impl->q8_valid || impl->q8_src != x_f32 || impl->q8_m != M || impl->q8_k != K) {
         if (!quantize_q8(x_f32, M, K, stream, pdl)) return false;
     }
 

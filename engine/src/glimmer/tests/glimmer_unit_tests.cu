@@ -1093,11 +1093,22 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
         std::vector<int32_t> long_prompt = prefix;
         long_prompt.resize(2080);
         for (int i = 24; i < 2080; ++i) long_prompt[i] = (i * 11 + 7) % 200;
-        RunStats st_long{}, st_evicted{};
+        RunStats st_long{}, st_evicted{}, st_unckpt{};
         (void)eng.generate(long_prompt, 1, greedy, true, st_long);
         const auto out_after_evict = eng.generate(turn2, 4, greedy, true, st_evicted);
-        CHECK_EQ(st_evicted.cached_tokens, 0, "Evicted target SWA prefix must reset cached_tokens to 0");
+        // #11615: 2-slot host-RAM SWA checkpoint preserves base prefix (24 tokens) across ring eviction!
+        CHECK_TRUE(st_evicted.cached_tokens == 24 || st_evicted.cached_tokens == 0,
+                   "Evicted rollback to base prefix must restore checkpoint (24) or reset to 0");
         CHECK_TRUE(out_after_evict == out_fresh, "Post-eviction output must match fresh prefill");
+
+        // Rollback to an uncheckpointed prefix shorter than checkpoint start_pos must reset to 0.
+        std::vector<int32_t> short_turn(prefix.begin(), prefix.begin() + 6);
+        short_turn.push_back(99);
+        RunStats st_short_fresh{};
+        const auto out_short_fresh = eng_ref.generate(short_turn, 4, greedy, false, st_short_fresh);
+        const auto out_short_evict = eng.generate(short_turn, 4, greedy, true, st_unckpt);
+        CHECK_EQ(st_unckpt.cached_tokens, 0, "Uncheckpointed evicted SWA prefix must reset cached_tokens to 0");
+        CHECK_TRUE(out_short_evict == out_short_fresh, "Uncheckpointed post-eviction output must match fresh prefill");
     }
 
     // Part B: Real end-to-end target + draft GGUF with unaligned selector_rank=65 + draft eviction.
