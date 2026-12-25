@@ -1646,17 +1646,40 @@ bool rdna2_grow(uint16_t*& p, int64_t& have_u16, int64_t want_f32) {
     have_u16 = want;
     return true;
 }
+// the same for a count of 16-bit elements (the FP16 copies: two bytes each)
+bool rdna2_grow_u16(uint16_t*& p, int64_t& have_u16, int64_t want) {
+    if (have_u16 >= want) return true;
+    if (p) cudaFree(p);
+    p = nullptr;
+    have_u16 = 0;
+    if (cudaMalloc((void**) &p, (size_t) want * 2) != cudaSuccess) { (void) cudaGetLastError(); p = nullptr; return false; }
+    have_u16 = want;
+    return true;
+}
 constexpr int64_t kRdna2SliceF32 = 32ll << 20;   // 128 MiB of FP32 activations per slice
 }  // namespace
 
 // Y^T[N, T] (+)= W[N, K] . X^T[K, T] as SGEMMs on FP32 copies; false: not this card / shape, or no buffers (the caller
 // runs its native GEMM, nothing was written)
 bool Gemm::rdna2_sgemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
-                       float beta, bool bf16) {
-    if (K <= 0 || !rdna2_sgemm_on(N)) return false;
+                       float beta, bool bf16, bool force) {
+    if (K <= 0 || T <= 0 || N <= 0 || !(force || rdna2_sgemm_on(N))) return false;
     const int64_t rows = std::max<int64_t>(1, std::min<int64_t>(T, kRdna2SliceF32 / K));
-    // growing frees a buffer an earlier GEMM on this stream may still read (as the sm_60 FP32 route does)
-    if (tc_w_elems_ < 2 * N * K || tc_x_elems_ < 2 * rows * K) (void) hipStreamSynchronize((hipStream_t) stream_);
+    const bool grow_w = tc_w_elems_ < 2 * N * K;
+    const bool grow_x = tc_x_elems_ < 2 * rows * K;
+    if (grow_w || grow_x) {
+        // the widened copies are persistent (released at the end of a prompt): when they would grow, skip the
+        // GEMM (the caller runs its native one, nothing written) if the free memory would drop too far
+        if (force) {
+            const int64_t w_more = grow_w ? (2 * N * K - tc_w_elems_) * 2 : 0;
+            const int64_t x_more = grow_x ? (2 * rows * K - tc_x_elems_) * 2 : 0;
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+            if ((int64_t) free_b < w_more + x_more + (16ll << 20)) return false;
+        }
+        // growing frees a buffer an earlier GEMM on this stream may still read (as the sm_60 FP32 route does)
+        (void) hipStreamSynchronize((hipStream_t) stream_);
+    }
     if (!rdna2_grow(tc_w_, tc_w_elems_, N * K) || !rdna2_grow(tc_x_, tc_x_elems_, rows * K)) return false;
     float* const wf = reinterpret_cast<float*>(tc_w_);
     float* const xf = reinterpret_cast<float*>(tc_x_);
@@ -1666,11 +1689,79 @@ bool Gemm::rdna2_sgemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
         const int64_t n = std::min<int64_t>(rows, T - t0);
         rdna2_widen(X + t0 * K, xf, n * K, bf16, (cudaStream_t) stream_);
         // every slice is a disjoint block of Y, so each gets the caller's beta
-        ck(hipblasSgemm((hipblasHandle_t) handle_, HIPBLAS_OP_T, HIPBLAS_OP_N, (int) N, (int) n, (int) K, &alpha, wf,
-                        (int) K, xf, (int) K, &beta, Y + t0 * ldy, (int) ldy),
-           "hipblasSgemm (RDNA2)");
+        const hipblasStatus_t st = hipblasSgemm((hipblasHandle_t) handle_, HIPBLAS_OP_T, HIPBLAS_OP_N, (int) N, (int) n,
+                                                (int) K, &alpha, wf, (int) K, xf, (int) K, &beta, Y + t0 * ldy, (int) ldy);
+        if (st != HIPBLAS_STATUS_SUCCESS) {
+            if (force && t0 == 0) return false;   // nothing written yet: the caller runs its native GEMM
+            ck(st, "hipblasSgemm (RDNA2)");
+        }
     }
     return true;
+}
+
+// STRATA_GFX906_HC_F32 (gfx906 opt-in): the hyper-connection read's down and up BF16 projections forced through the
+// SGEMM route above.  The rocBLAS of ROCm 7.14 has no tuned BF16 GEMM on gfx906 (the native products run at
+// ~3-5 TFLOPS); measured on a Radeon Pro VII over a 13K-token prompt (chunks of 3261): HC up 878 -> 558 ms, HC
+// down 1345 -> 1387 ms (this rocBLAS's SGEMM is flat from n = 2560 to 4096, so the down projection breaks even).
+bool Gemm::bf16_sgemm_f32(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                          int64_t ldy, float beta, int64_t ldx) {
+    if (f16_io_ || (ldx != 0 && ldx != K)) return false;
+    if (ldy <= 0) ldy = N;
+    if (ldy < N) return false;
+    return rdna2_sgemm(X, W, Y, T, N, K, ldy, beta, true, true);
+}
+// STRATA_GFX906_HC_F16 (gfx906 opt-in): the hyper-connection read's down and up BF16 projections through the
+// prompt path's FP16-in / FP16-out GEMM (Gemm::f16_inplace: rocBLAS FP16 in and out, FP32 compute, the
+// STRATA_ROCBLAS_TUNING table's solution for the shape when it has a row).  The BF16 weight and activation are
+// converted to FP16 into the tc_ buffers (exact for BF16 values inside FP16's range; bf16_to_f16_rows saturates
+// and keeps NaN); f16_inplace rounds each output row to FP16 and widens it to FP32 in place.  Measured on a
+// Radeon Pro VII at T = 3261: down 1.44 ms against 3.15 ms for the FP32 SGEMM route, up 1.18 ms against 1.74 ms;
+// the FP16-rounded products are 2.1e-4 relative RMS from the FP32 ones.
+bool Gemm::bf16_f16o_f32(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                         int64_t ldy, int64_t ldx) {
+    if (f16_io_ || (ldx != 0 && ldx != K)) return false;
+    if (T <= 0 || N <= 0 || K <= 0) return false;
+    if (ldy <= 0) ldy = N;
+    if (ldy < N) return false;
+    const int64_t rows = std::max<int64_t>(1, std::min<int64_t>(T, kRdna2SliceF32 / K));
+    const bool grow_w = tc_w_elems_ < N * K;
+    const bool grow_x = tc_x_elems_ < rows * K;
+    if (grow_w || grow_x) {
+        // the same free-memory guard as rdna2_sgemm: skip the GEMM (the caller runs its native one) when the
+        // scratch would leave too little for the rest of the prompt
+        const int64_t w_more = grow_w ? (N * K - tc_w_elems_) * 2 : 0;
+        const int64_t x_more = grow_x ? (rows * K - tc_x_elems_) * 2 : 0;
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        if ((int64_t) free_b < w_more + x_more + (16ll << 20)) return false;
+        (void) hipStreamSynchronize((hipStream_t) stream_);   // growing frees a buffer an earlier GEMM may read
+    }
+    if (!rdna2_grow_u16(tc_w_, tc_w_elems_, N * K) || !rdna2_grow_u16(tc_x_, tc_x_elems_, rows * K)) return false;
+    bf16_to_f16_rows<<<1024, 256, 0, (cudaStream_t) stream_>>>(W, reinterpret_cast<__half*>(tc_w_), N * K);
+    for (int64_t t0 = 0; t0 < T; t0 += rows) {
+        const int64_t n = std::min<int64_t>(rows, T - t0);
+        bf16_to_f16_rows<<<1024, 256, 0, (cudaStream_t) stream_>>>(X + t0 * K, reinterpret_cast<__half*>(tc_x_), n * K);
+        f16_inplace(tc_x_, tc_w_, Y + t0 * ldy, n, N, K, ldy);
+    }
+    return true;
+}
+void Gemm::release_sgemm_scratch() {
+    if (tc_w_ == nullptr && tc_x_ == nullptr) return;
+    (void) hipStreamSynchronize((hipStream_t) stream_);
+    if (tc_w_ != nullptr) { (void) cudaFree(tc_w_); tc_w_ = nullptr; tc_w_elems_ = 0; }
+    if (tc_x_ != nullptr) { (void) cudaFree(tc_x_); tc_x_ = nullptr; tc_x_elems_ = 0; }
+}
+#else
+bool Gemm::bf16_sgemm_f32(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                          int64_t ldy, float beta, int64_t ldx) {
+    (void) X; (void) W; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta; (void) ldx;
+    return false;
+}
+void Gemm::release_sgemm_scratch() {}
+bool Gemm::bf16_f16o_f32(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                         int64_t ldy, int64_t ldx) {
+    (void) X; (void) W; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) ldx;
+    return false;
 }
 #endif
 

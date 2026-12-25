@@ -49,6 +49,25 @@ public:
     /// shape (so the caller falls back to bf16(), with the same ldx).
     bool bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K);
 
+    /// STRATA_GFX906_HC_F32: the BF16 product Y[T, N] = X[T, K] . W[N, K]^T as an FP32 SGEMM on widened copies
+    /// (the RDNA2 route of gemm.cu, taken regardless of STRATA_RDNA2_SGEMM).  Widening BF16 to FP32 is exact and
+    /// SGEMM accumulates in FP32 like the native call (the products differ only in summation order).  false
+    /// (nothing written): not a HIP build, the FP16 prompt image, or a padded X row stride (`ldx` must be 0 or K).
+    bool bf16_sgemm_f32(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                        int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0);
+
+    /// Frees the widened copies bf16_sgemm_f32 keeps (tc_w_ / tc_x_, up to 134 MiB for a 4096-row slice);
+    /// they grow back on the next call.  Called at the end of a prompt so the memory goes back to the cache.
+    void release_sgemm_scratch();
+
+    /// STRATA_GFX906_HC_F16: the BF16 product Y[T, N] = X[T, K] . W[N, K]^T as the prompt path's FP16-in /
+    /// FP16-out rocBLAS GEMM with FP32 compute (Gemm::f16_inplace, the STRATA_ROCBLAS_TUNING table's solution
+    /// when the shape has a row) on FP16 copies of the weight and the activation.  Each output row is rounded to
+    /// FP16 and widened to FP32 in place (2.1e-4 relative RMS from the FP32 product).  false (nothing written):
+    /// not a HIP build, the FP16 prompt image, or a padded X row stride (`ldx` must be 0 or K).
+    bool bf16_f16o_f32(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                       int64_t ldy = 0, int64_t ldx = 0);
+
 #if defined(STRATA_HALO_Q4_BUILD)
     // Opt-in gfx1151 HC inject. Only the four-column BF16 projection calls this.
     enum class Inject { skip, ready, error };
@@ -150,7 +169,7 @@ private:
     std::vector<W16Entry> w16_;
     struct WCatEntry { const void *p1, *p2; int t1, t2; int64_t n1, n2, k; uint16_t* d; const void *p3 = nullptr; const void *p4 = nullptr; int64_t n3 = 0, n4 = 0; };
     std::vector<WCatEntry> wcat_;
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     // Persistent row-scaled W8A8 weight cache (STRATA_PF_GEMM_W8A8=1): caches (int8_t* wi8, float* wsc) once per
     // dense weight matrix while keeping safe VRAM headroom, plus shared X_i8 activation reuse within each HC step.
     struct W8A8Entry { const void* p; int type; int64_t n, k; int8_t* wi8; float* wsc; size_t bytes; };
@@ -203,7 +222,7 @@ private:
     int f16_algo_n_ = 0;
     // RDNA2 (gfx103x, HIP): the product as an SGEMM on FP32 copies (tc_w_, tc_x_); false: the native call runs (gemm.cu)
     bool rdna2_sgemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
-                     float beta, bool bf16);
+                     float beta, bool bf16, bool force = false);
     // below sm_80: FP16 (Pascal: fp32) copies of a BF16 product's weight and activation slice (Gemm::bf16);
     // RDNA2: FP32 copies of the weight and an activation slice (Gemm::rdna2_sgemm)
     uint16_t* tc_w_ = nullptr;
