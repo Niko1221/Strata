@@ -35,6 +35,19 @@ class PicturesOfFollowUps(unittest.TestCase):
             text = t.render(conversation(), reasoning_effort=effort)
             self.assertEqual(text.count("[IMG]"), 2, effort)
 
+    def test_a_tool_result_picture_gets_its_img_too(self):
+        # #10650: a tool result with pictures (Claude Code's Read of a picture, Codex's view_image) reached the
+        # template as a content list, and the template wrote it as JSON with no [IMG]: every such request was a
+        # 400 "the prompt and its pictures do not match (0 [IMG] for N pictures)".
+        messages = [{"role": "user", "content": "shot it"},
+                    {"role": "tool", "_call_id": "c1", "content": [{"type": "text", "text": "here"},
+                                                                   {"type": "image", "source": "A"},
+                                                                   {"type": "image", "source": "B"}]}]
+        text = ChatTemplate(TEMPLATE).render(messages)
+        self.assertIn("[TOOL_RESULTS]here[IMG][IMG][/TOOL_RESULTS]", text)
+        self.assertEqual(text.count("[IMG]"), 2)
+        self.assertEqual(images_of(messages), ["A", "B"])
+
 
 if __name__ == "__main__":
     unittest.main()
