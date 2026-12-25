@@ -13,6 +13,7 @@
 #include "glimmer_host_dequant.hpp"
 #include "glimmer_model.hpp"
 #include "glimmer_sycl_kernels.hpp"
+#include "glimmer_sycl_sampling.hpp"
 #include "glimmer_sycl_tables.hpp"
 #include "sycl_rt.hpp"
 
@@ -24,6 +25,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <string>
 #include <vector>
@@ -523,6 +525,43 @@ void test_dflash_selector_parity(sycl::queue& q) {
     report("dflash_selector_chain15_bit_exact", exact);
 }
 
+void test_sampling_top_k() {
+    using namespace strata::glimmer::sycl_sampling;
+    std::mt19937 rng(20261224);
+    std::vector<float> logits(202048);
+    std::iota(logits.begin(), logits.end(), -100000.0f);
+    std::shuffle(logits.begin(), logits.end(), rng);
+    const int n = static_cast<int>(logits.size());
+    std::vector<Candidate> fast;
+    bool exact = true;
+    for (int k : {1, 20, 64, 256}) {
+        for (float inv_t : {0.25f, 1.0f, 1.5f}) {
+            if (!shortlist(logits.data(), n, k, inv_t, fast) || static_cast<int>(fast.size()) != k) {
+                exact = false;
+                continue;
+            }
+            const auto full = select_logits(logits.data(), n, 0, inv_t);
+            for (int i = 0; i < k; ++i) {
+                if (fast[i].id != full[i].id || fast[i].p != full[i].p) exact = false;
+            }
+        }
+    }
+    report("sampling_top_k_exact", exact);
+
+    // Both a tied winner and a tie created by subtracting the maximum can
+    // affect nth_element's choice or the order of equal probabilities.
+    const float tied[] = {7.f, 7.f, 5.f, 5.f, 1.f};
+    const float rounded[] = {1.e10f, 2.f, 1.f};
+    const float boundary[] = {7.f, 5.f, 5.f, 1.f};
+    report("sampling_top_k_fallback",
+           !shortlist(tied, 5, 3, 1.f, fast) &&
+           !shortlist(rounded, 3, 2, 1.f, fast) &&
+           !shortlist(boundary, 4, 2, 1.f, fast) &&
+           !shortlist(logits.data(), n, 0, 1.f, fast) &&
+           !shortlist(logits.data(), n, 257, 1.f, fast) &&
+           !shortlist(logits.data(), 16, 16, 1.f, fast));
+}
+
 void test_esimd_flash_prefill(sycl::queue& q) {
     const int n_head = 32, n_kv = 2, head_dim = 128;
     const int T = 96;
@@ -633,6 +672,7 @@ int main(int argc, char** argv) {
     test_dense_xmx_gemm(q);
     test_bitplane_head(q, tbl);
     test_dflash_selector_parity(q);
+    test_sampling_top_k();
     test_esimd_flash_prefill(q);
 
     if (do_spills) {
