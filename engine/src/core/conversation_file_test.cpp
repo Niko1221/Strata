@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <new>
 #include <utility>
 #include <vector>
@@ -57,8 +58,7 @@ std::vector<uint8_t> bytes_of(size_t n, uint8_t seed) {
     return v;
 }
 
-ConversationCheckpoint checkpoint(size_t tokens, uint8_t seed) {
-    ConversationCheckpoint c;
+ConversationCheckpoint checkpoint(size_t tokens, uint8_t seed) {    ConversationCheckpoint c;
     for (size_t i = 0; i < tokens; ++i) c.ids.push_back(int32_t(1000 + i));
     c.imgs = {{3, 0x1234567890abcdefull ^ seed}};
     c.gdn = bytes_of(4099, seed);
@@ -68,6 +68,28 @@ ConversationCheckpoint checkpoint(size_t tokens, uint8_t seed) {
     c.block_pos = bytes_of(8, seed + 4);
     c.used = 42 + seed;
     return c;
+}
+
+// v2 fixtures: attach exactly one stage part per stage-table entry (identity follows the parent, the
+// split/merge rule), and compare a checkpoint including its parts (parts carry no parts of their own)
+void attach_parts(ConversationCheckpoint& c, size_t stages) {
+    for (size_t k = 0; k < stages; ++k) {
+        ConversationCheckpoint part;
+        part.ids = c.ids; part.imgs = c.imgs; part.used = c.used + uint64_t(k);
+        part.gdn = bytes_of(999, uint8_t(21 + k)); part.ple = bytes_of(7, uint8_t(31 + k));
+        part.tails = bytes_of(11, uint8_t(41 + k)); part.dead = bytes_of(3, uint8_t(51 + k));
+        part.block_pos = bytes_of(2, uint8_t(61 + k));
+        c.stage_parts.push_back(std::move(part));
+    }
+}
+bool same_deep(const ConversationCheckpoint& a, const ConversationCheckpoint& b) {
+    if (a.ids != b.ids || a.imgs != b.imgs || a.gdn != b.gdn || a.ple != b.ple || a.tails != b.tails ||
+        a.dead != b.dead || a.block_pos != b.block_pos || a.used != b.used ||
+        a.stage_parts.size() != b.stage_parts.size())
+        return false;
+    for (size_t i = 0; i < a.stage_parts.size(); ++i)
+        if (!same_deep(a.stage_parts[i], b.stage_parts[i])) return false;
+    return true;
 }
 
 SavedConversation sample() {
@@ -93,13 +115,14 @@ SavedConversation sample() {
     return s;
 }
 
-// format v1 golden: the file the fixed sample() gives (size and session_hash64 of all bytes, seed 0)
+// format v1 golden (the frozen predecessor): the fixed sample gave these exact bytes under version 1; the v2
+// golden below is this sample plus its stage-table fields, pinned by the same test.
 constexpr size_t kGoldenSize = 17878535;
 constexpr uint64_t kGoldenHash = 0x70f812b350360d09ull;
+constexpr uint64_t kGoldenV2Hash = 0xf80ccf8cf1b579f2ull;
 
 bool same_checkpoint(const ConversationCheckpoint& a, const ConversationCheckpoint& b) {
-    return a.ids == b.ids && a.imgs == b.imgs && a.gdn == b.gdn && a.ple == b.ple && a.tails == b.tails &&
-           a.dead == b.dead && a.block_pos == b.block_pos && a.used == b.used && b.stage_parts.empty();
+    return same_deep(a, b);
 }
 
 bool same(const SavedConversation& a, const SavedConversation& b) {
@@ -171,7 +194,7 @@ int main() {
         auto u32 = [&](size_t o) { uint32_t v = 0; for (int i = 3; i >= 0; --i) v = v << 8 | uint8_t(g[o + i]); return v; };
         auto u64 = [&](size_t o) { uint64_t v = 0; for (int i = 7; i >= 0; --i) v = v << 8 | uint8_t(g[o + i]); return v; };
         check(g.size() >= 80 && std::memcmp(g.data(), "STRSESS\x01", 8) == 0, "golden: magic");
-        check(u32(8) == 1 && u32(12) == 64, "golden: version 1, header 64 bytes (little-endian)");
+        check(u32(8) == 2 && u32(12) == 64, "golden: version 2, header 64 bytes (little-endian)");
         check(u64(16) == id.model && u64(24) == id.config, "golden: fingerprints at offsets 16 and 24");
         check(u64(32) == g.size() - 64 - 16, "golden: payload length at offset 32");
         check(u64(40) == 0 && u64(48) == 0, "golden: reserved fields are zero");
@@ -179,7 +202,8 @@ int main() {
         const uint64_t h = session_hash64(g.data(), g.size(), 0);
         const char* golden = std::getenv("STRATA_SESSION_GOLDEN_PRINT");
         if (golden) std::printf("golden size %zu hash %016llx\n", g.size(), (unsigned long long)h);
-        check(g.size() == kGoldenSize && h == kGoldenHash, "golden: the fixed sample's file bytes are unchanged");
+        check(g.size() == kGoldenSize + 8 + 3 * 8 && h == kGoldenV2Hash,
+              "golden: the fixed sample's v2 bytes are the v1 bytes plus the stage-table count and one parts-count per checkpoint");
     }
     check(written == fs::file_size(good), "write reports the file size");
     check(no_temp(dir), "no temporary left behind");
@@ -244,16 +268,24 @@ int main() {
     // wrong version: header field patched and header hash recomputed so only the version differs
     {
         auto d = image;
-        uint32_t v = 2; std::memcpy(d.data() + 8, &v, 4);
+        uint32_t v = 3; std::memcpy(d.data() + 8, &v, 4);
         const uint64_t h = session_hash64(d.data(), 56, 0); std::memcpy(d.data() + 56, &h, 8);
         const fs::path p = dir / "ver.bin"; spit(p, d);
         check(rejects(p, id, "version"), "unknown version rejected");
     }
+    // format v2 refuses the frozen v1 file: header patched down to version 1 with the header hash recomputed
+    {
+        auto d = image;
+        uint32_t v = 1; std::memcpy(d.data() + 8, &v, 4);
+        const uint64_t h = session_hash64(d.data(), 56, 0); std::memcpy(d.data() + 56, &h, 8);
+        const fs::path p = dir / "ver1.bin"; spit(p, d);
+        check(rejects(p, id, "version"), "a v1 file is refused by a v2 engine");
+    }
     // a corrupted element count with a recomputed payload hash must fail on bounds, not allocate
     {
         auto d = image;
-        // payload starts at 64: geometry 18*8, layer_lo, layer_hi, cvec = 21*8 bytes, then live.ids count
-        const size_t at = 64 + 21 * 8;
+        // payload starts at 64: geometry 18*8, layer_lo, layer_hi, cvec, stage-table count = 22*8 bytes, then live.ids count
+        const size_t at = 64 + 22 * 8;
         uint64_t huge = 0x0fffffffffffffffull; std::memcpy(d.data() + at, &huge, 8);
         uint64_t payload = 0; std::memcpy(&payload, d.data() + 32, 8);
         const uint64_t h = session_hash64(d.data() + 64, payload, 0);
@@ -270,12 +302,13 @@ int main() {
         check(!session_file_read((dir / "absent.bin").string(), id, keep, b, error), "missing read fails");
         check(same(keep, original), "failed read does not modify the destination");
     }
-    // layer-split images are not written; no file appears
+    // v2 stage consistency, checked before any disk access: a live checkpoint's stage parts must match the
+    // stage table - this sample's table is empty, so a stray part is refused and no file appears
     {
         SavedConversation split = sample();
         split.live.stage_parts.push_back(checkpoint(1, 9));
         const fs::path p = dir / "split.bin";
-        check(!session_file_write(p.string(), split, id, written, error), "layer-split image refused");
+        check(!session_file_write(p.string(), split, id, written, error), "stage parts outside the stage table are refused");
         check(!fs::exists(p) && no_temp(dir), "refused write leaves no file");
     }
     // a write into a missing directory fails cleanly
@@ -418,6 +451,206 @@ int main() {
         check(session_file_read(good.string(), id, back, n, error, l) && admitted && same(back, original),
               "admitted file reads");
     }
+    // format v2: the stage table round-trips, and the live layout must match the file's before anything is read
+    {
+        SavedConversation with_table = original;
+        with_table.stage_table = {{12, 47, 9, 2, false}, {48, 60, 3, 1, true}};
+        attach_parts(with_table.live, with_table.stage_table.size());
+        for (auto& c : with_table.checkpoints) attach_parts(c, with_table.stage_table.size());
+        const fs::path p = dir / "table.bin";
+        check(session_file_write(p.string(), with_table, id, written, error), "stage table: written");
+        SavedConversation back;
+        size_t n = 0;
+        check(session_file_read(p.string(), id, back, n, error) && back.stage_table == with_table.stage_table &&
+              same(back, with_table), "stage table: round trip keeps the geometry and the state");
+        SessionReadLimits l;
+        l.stages = with_table.stage_table;                        // a live engine with the same split
+        check(session_file_read(p.string(), id, back, n, error, l) && back.stage_table == with_table.stage_table,
+              "stage table: a matching live layout reads");
+        l.stages = {SessionStageGeom{12, 40, 9, 2, false}};       // a different split
+        check(rejects(p, id, "split", l), "stage table: another live split refused");
+        l.stages = std::vector<SessionStageGeom>{};               // a single-device runtime (an ENGAGED empty vector:
+        // an optional reset would skip the comparison, and `= {}` can mean either — engines must assign the vector)
+        check(rejects(p, id, "split", l), "stage table: a split file on a single-device runtime refused");
+        l.stages = {SessionStageGeom{12, 47, 9, 2, false}};       // one live stage, two in the file
+        check(rejects(p, id, "split", l), "stage table: a shorter live split refused");
+        l.stages = with_table.stage_table;                        // a single-device file on a split runtime
+        check(rejects(good, id, "split", l), "stage table: a single-device file on a split runtime refused");
+        l = {};
+        l.max_stages = 1;                                         // fewer stages than the engine will allow
+        check(rejects(p, id, "limit", l), "stage table: more stages than the runtime limit refused");
+    }
+    // format v2: every checkpoint carries exactly one stage part per table entry; the count and nesting are
+    // checked on both sides, and parts' state arrays are bounded per stage
+    {
+        SavedConversation split = original;
+        split.stage_table = {{12, 47, 9, 2, false}, {48, 60, 3, 1, true}};
+        attach_parts(split.live, split.stage_table.size());
+        for (auto& c : split.checkpoints) attach_parts(c, split.stage_table.size());
+        const fs::path sp = dir / "parts.bin";
+        check(session_file_write(sp.string(), split, id, written, error), "stage parts: written with a matching table");
+        SavedConversation back;
+        size_t n = 0;
+        SessionReadLimits l;
+        l.stages = split.stage_table;
+        check(session_file_read(sp.string(), id, back, n, error, l) && back.stage_table == split.stage_table &&
+              same_deep(back.live, split.live) && back.checkpoints.size() == split.checkpoints.size() &&
+              same_deep(back.checkpoints[0], split.checkpoints[0]) &&
+              same_deep(back.checkpoints[1], split.checkpoints[1]),
+              "stage parts: round trip keeps every part");
+
+        auto bad = split; bad.live.stage_parts.pop_back();
+        check(!session_file_write((dir / "bad.bin").string(), bad, id, written, error) &&
+              error.find("stage parts") != std::string::npos && !fs::exists(dir / "bad.bin") && no_temp(dir),
+              "stage parts: a checkpoint disagreeing with the table is refused at the write, no file left");
+        auto bad2 = split; bad2.stage_table.pop_back();
+        check(!session_file_write((dir / "bad2.bin").string(), bad2, id, written, error) &&
+              !fs::exists(dir / "bad2.bin") && no_temp(dir), "stage parts: an extra table entry refused too");
+        auto nested = split; nested.live.stage_parts[0].stage_parts.push_back(checkpoint(1, 77));
+        check(!session_file_write((dir / "nest.bin").string(), nested, id, written, error) &&
+              error.find("nested") != std::string::npos && !fs::exists(dir / "nest.bin") && no_temp(dir),
+              "stage parts: nesting is refused at the write");
+
+        // reader: the live checkpoint's parts count tampered down, payload hash recomputed
+        {
+            auto d = slurp(sp);
+            const size_t live_cp = 64 + 22 * 8 + 2 * 40;         // header, 22 u64s, the two stage-table entries
+            const size_t at = live_cp + 8 + 1000 * 4 + 8 + 1 * 16 + (8 + 4099) + (8 + 77) + (8 + 301) + (8 + 64) +
+                              (8 + 8) + 8;                        // ...used, then the stage-parts count field
+            uint64_t was = 0; std::memcpy(&was, d.data() + at, 8);
+            check(was == 2, "stage parts: test offset finds the parts count");
+            was = 1; std::memcpy(d.data() + at, &was, 8);
+            uint64_t payload = 0; std::memcpy(&payload, d.data() + 32, 8);
+            const uint64_t h = session_hash64(d.data() + 64, payload, 0); std::memcpy(d.data() + 64 + payload, &h, 8);
+            const fs::path tp = dir / "tamper.bin"; spit(tp, d);
+            check(rejects(tp, id, "stage parts", l), "stage parts: a count disagreeing with the table is refused");
+        }
+        // reader: a part's own parts count field set to 1 is refused as nesting
+        {
+            auto d = slurp(sp);
+            const size_t live_cp = 64 + 22 * 8 + 2 * 40;
+            const size_t parent_count = live_cp + 8 + 1000 * 4 + 8 + 1 * 16 + (8 + 4099) + (8 + 77) + (8 + 301) +
+                                        (8 + 64) + (8 + 8) + 8;  // the parent's stage-parts count field
+            const size_t at = parent_count + 8 + 8 + 1000 * 4 + 8 + 1 * 16 + (8 + 999) + (8 + 7) + (8 + 11) +
+                              (8 + 3) + (8 + 2) + 8;             // first part: record, then its own count field
+            uint64_t was = 0; std::memcpy(&was, d.data() + at, 8);
+            check(was == 0, "stage parts: test offset finds the part's own count");
+            was = 1; std::memcpy(d.data() + at, &was, 8);
+            uint64_t payload = 0; std::memcpy(&payload, d.data() + 32, 8);
+            const uint64_t h = session_hash64(d.data() + 64, payload, 0); std::memcpy(d.data() + 64 + payload, &h, 8);
+            const fs::path tp = dir / "nesttamper.bin"; spit(tp, d);
+            check(rejects(tp, id, "nested", l), "stage parts: a tampered part nesting is refused");
+        }
+        // per-stage bounds: exact limits read, one byte less refuses, before any allocation
+        {
+            SessionReadLimits l2;
+            l2.stages = split.stage_table;
+            l2.max_stage_state_bytes = {{999, 7, 11, 3, 2}, {999, 7, 11, 3, 2}};
+            check(session_file_read(sp.string(), id, back, n, error, l2) && same_deep(back.live, split.live),
+                  "stage parts: exact per-stage limits read");
+            l2.max_stage_state_bytes[1][0] = 998;
+            check(rejects(sp, id, "limit", l2), "stage parts: a part state array over its stage limit refused");
+        }
+        // review battery: every new v2 section is inside the payload hash, and every structural field has
+        // its own check - a raw byte flip fails the hash, a rehashed flip fails the structure.
+        {
+            auto rehash = [](std::vector<char>& d) {
+                uint64_t payload = 0; std::memcpy(&payload, d.data() + 32, 8);
+                const uint64_t h = session_hash64(d.data() + 64, payload, 0);
+                std::memcpy(d.data() + 64 + payload, &h, 8);
+            };
+            const size_t live_cp = 64 + 22 * 8 + 2 * 40;                 // the live checkpoint's record
+            const size_t parts_at = live_cp + 8 + 1000 * 4 + 8 + 1 * 16 + (8 + 4099) + (8 + 77) + (8 + 301) +
+                                    (8 + 64) + (8 + 8) + 8;              // ...used, then its parts count
+            const size_t part_len = 8 + 1000 * 4 + 8 + 1 * 16 + (8 + 999) + (8 + 7) + (8 + 11) + (8 + 3) +
+                                    (8 + 2) + 8 + 8;                     // a part: arrays, used, own count
+            auto arrays = [](size_t rec) {                               // a part record's data arrays
+                return std::vector<std::pair<const char*, size_t>>{
+                    {"ids",       rec + 8 + 4},
+                    {"imgs",      rec + 8 + 1000 * 4 + 8 + 4},
+                    {"gdn",       rec + 8 + 1000 * 4 + 8 + 16 + 8 + 10},
+                    {"ple",       rec + 8 + 1000 * 4 + 8 + 16 + (8 + 999) + 8 + 3},
+                    {"tails",     rec + 8 + 1000 * 4 + 8 + 16 + (8 + 999) + (8 + 7) + 8 + 5},
+                    {"dead",      rec + 8 + 1000 * 4 + 8 + 16 + (8 + 999) + (8 + 7) + (8 + 11) + 8 + 1},
+                    {"block_pos", rec + 8 + 1000 * 4 + 8 + 16 + (8 + 999) + (8 + 7) + (8 + 11) + (8 + 3) + 8 + 1},
+                };
+            };
+            const fs::path sp2 = dir / "battery.bin";
+            check(session_file_write(sp2.string(), split, id, written, error), "battery: fixture written");
+            auto flip = [&](size_t at, const char* name, const char* needle, const SessionReadLimits& lim) {
+                auto d = slurp(sp2);
+                d[at] ^= 0x40;
+                const fs::path tp = dir / name; spit(tp, d);
+                return rejects(tp, id, needle, lim);
+            };
+            // raw flips: every new section is caught - the stage table first by the live-layout comparison
+            // (a wall in front of the hash), the checkpoint arrays and K/V bytes by the payload hash
+            check(flip(64 + 22 * 8 + 4, "bat-table.bin", "split", l),
+                  "battery: a stage table byte is caught by the layout comparison");
+            for (size_t p = 0; p < 2; ++p) {
+                const size_t rec = parts_at + 8 + p * part_len;
+                for (const auto& [what, at] : arrays(rec)) {
+                    const std::string nm = std::string("bat-") + (p ? "p1-" : "p0-") + what + ".bin";
+                    check(flip(at, nm.c_str(), "checksum", l), ("battery: a byte in part " + std::to_string(p) + " " + what +
+                                                                " is hashed").c_str());
+                }
+            }
+            {
+                uint64_t payload = 0; std::memcpy(&payload, slurp(sp2).data() + 32, 8);
+                // the last kv entry (layer 2): ... v_scale count(8)+data(512), pooled count(8)+data(0)
+                check(flip(64 + payload - 8 - 256, "bat-kvlast.bin", "checksum", l),
+                      "battery: the last K/V bytes of the last stage group are hashed");
+            }
+            // rehashed flips: the structural checks stand on their own
+            {   // a stage table entry grown past the live layout: the layout comparison refuses
+                auto d = slurp(sp2);
+                uint64_t cells = 0; std::memcpy(&cells, d.data() + 64 + 22 * 8 + 16, 8);
+                check(cells == 9, "battery: offset finds the stage QSA carve size");
+                cells += 1; std::memcpy(d.data() + 64 + 22 * 8 + 16, &cells, 8);
+                rehash(d);
+                const fs::path tp = dir / "bat-table-h.bin"; spit(tp, d);
+                check(rejects(tp, id, "split", l), "battery: a rehashed stage table mismatch is refused");
+            }
+            {   // a chain checkpoint's parts count trimmed: the parts-vs-table rule refuses
+                const size_t cp0 = parts_at + 8 + 2 * part_len + 8;     // the checkpoint-array count field
+                uint64_t n0 = 0; std::memcpy(&n0, slurp(sp2).data() + cp0, 8);
+                check(n0 == 10, "battery: offset finds the first chain checkpoint's ids count");
+                const size_t at = cp0 + 8 + 10 * 4 + 8 + 1 * 16 + (8 + 4099) + (8 + 77) + (8 + 301) + (8 + 64) +
+                                  (8 + 8) + 8;
+                auto d = slurp(sp2);
+                uint64_t cnt = 0; std::memcpy(&cnt, d.data() + at, 8);
+                check(cnt == 2, "battery: offset finds a chain checkpoint's parts count");
+                cnt = 1; std::memcpy(d.data() + at, &cnt, 8);
+                rehash(d);
+                const fs::path tp = dir / "bat-chain-h.bin"; spit(tp, d);
+                check(rejects(tp, id, "stage parts", l),
+                      "battery: a rehashed chain checkpoint parts mismatch is refused");
+            }
+            {   // a part's array count grown past its stage limit: the per-stage bound refuses
+                SessionReadLimits l3;
+                l3.stages = split.stage_table;
+                l3.max_stage_state_bytes = {{999, 7, 11, 3, 2}, {999, 7, 11, 3, 2}};
+                auto d = slurp(sp2);
+                const size_t at = parts_at + 8 + 8 + 1000 * 4 + 8 + 16;   // part 0's gdn count field
+                uint64_t n = 0; std::memcpy(&n, d.data() + at, 8);
+                check(n == 999, "battery: offset finds a part array's count");
+                n = 1001; std::memcpy(d.data() + at, &n, 8);
+                rehash(d);
+                const fs::path tp = dir / "bat-grown-h.bin"; spit(tp, d);
+                check(rejects(tp, id, "limit", l3),
+                      "battery: a rehashed grown part array is refused by the stage limit");
+            }
+            // a refused read admission is typed memory (the engine's RAM-floor refusal path)
+            {
+                SessionReadLimits lm;
+                lm.admit = [](uint64_t, std::string& why) { why = "not enough RAM to read it (test)"; return false; };
+                SavedConversation out; size_t bytes = 0; std::string error; SessionStatus st;
+                check(!session_file_read(sp2.string(), id, out, bytes, error, lm, &st) &&
+                      st.error == SessionError::memory && error.find("not enough RAM") != std::string::npos,
+                      "battery: a refused read admission is typed memory");
+            }
+        }
+    }
     // free-space reserve: an impossible reserve refuses the write and leaves the existing file untouched
     {
         const fs::path p = dir / "reserve.bin";
@@ -524,6 +757,7 @@ int main() {
         auto exact = [&] {
             SessionReadLimits l;
             l.max_tokens = 1000; l.max_checkpoints = 2; l.max_kv_layers = 3;
+            l.max_stages = 0;   // v2 stage table: this sample is single-device
             l.geometry = original.geometry;
             l.layer_range = std::make_pair(original.layer_lo, original.layer_hi);
             l.max_state_bytes = {4099, 77, 301, 64, 8};
@@ -553,7 +787,7 @@ int main() {
         // a huge count in a state array with a recomputed hash: refused by the bound, nothing allocated
         auto d = image;
         // live: ids count (8) + 1000*4, imgs count (8) + 1*16, then the gdn byte count
-        const size_t at = 64 + 21 * 8 + 8 + 1000 * 4 + 8 + 16;
+        const size_t at = 64 + 22 * 8 + 8 + 1000 * 4 + 8 + 16;
         uint64_t was = 0; std::memcpy(&was, d.data() + at, 8);
         check(was == 4099, "limits: test offset finds the GDN count");
         uint64_t huge = 3ull << 30; std::memcpy(d.data() + at, &huge, 8);
@@ -678,6 +912,133 @@ int main() {
         check(session_phase_limit_s(0) == 60 && session_phase_limit_s(1198691396) == 60 + (1198691396 >> 22) &&
               session_phase_limit_s(UINT64_MAX) == 3600, "phase limit: 60 s + 1 s per 4 MiB, at most an hour");
     }
+    // the pipeline witness: the OS write of a full block must begin while a source read is still running.
+    // A serialized copy->write loop cannot produce this: its writes happen strictly between reads, never during one.
+    {
+        auto ns = []() {
+            return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        };
+        SavedConversation meta = original;
+        meta.kv.clear();
+        std::vector<SessionKvSource> src(1);
+        src[0].format = 2; src[0].cells = 4096; src[0].heads = 2; src[0].head_dim = 256;
+        src[0].page_size = 64; src[0].pooled_rows = 0; src[0].idx_dim = 0;
+        src[0].sizes = {32u << 20, 16u << 20, 0, 0, 0};
+        std::vector<std::pair<uint64_t, uint64_t>> reads;   // every source-read window [begin_ns, end_ns]
+        src[0].read = [&](size_t, size_t, void* d, size_t c) {
+            const uint64_t t0 = ns();
+            std::memset(d, 0x5a, c);
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));   // a device copy's worth of time
+            reads.push_back({t0, ns()});
+            return true;
+        };
+        std::vector<std::tuple<uint64_t, uint64_t, uint64_t>> spans;   // (byte_end, begin_ns, end_ns) per full block
+        std::vector<uint64_t> seen;                                    // progress reports
+        SessionWriteOptions opt;
+        opt.block_span = [&](uint64_t byte_end, uint64_t b, uint64_t e) { spans.emplace_back(byte_end, b, e); };
+        opt.progress = [&](uint64_t done, uint64_t) { seen.push_back(done); };
+        const fs::path p = dir / "pipeline.bin";
+        check(session_file_write(p.string(), meta, src, id, written, error, opt), "pipeline: 48 MiB streamed write");
+        check(spans.size() == 3, "pipeline: three full 16 MiB blocks written");
+        // the witness is a write BEGAN while a read was still running: a serialized loop's writes always sit
+        // strictly between reads (its start can never fall inside a read window), a pipelined one's do
+        bool overlap = false;
+        for (const auto& sp : spans)
+            for (const auto& w : reads)
+                if (w.first <= std::get<1>(sp) && std::get<1>(sp) < w.second) overlap = true;
+        if (!overlap) {
+            for (const auto& w : reads) std::fprintf(stderr, "read window [%llu..%llu]\n", w.first, w.second);
+            for (const auto& sp : spans) std::fprintf(stderr, "block span end %llu: [%llu..%llu]\n",
+                                                       std::get<0>(sp), std::get<1>(sp), std::get<2>(sp));
+        }
+        check(overlap, "pipeline: a block's OS write began during a source read");
+        // the bytes stay the ordinary streamed-write bytes: a captured-image twin must write the identical file
+        SavedConversation twin = original;
+        twin.kv.clear();
+        ConversationKv kv;
+        kv.format = 2; kv.cells = 4096; kv.heads = 2; kv.head_dim = 256;
+        kv.page_size = 64; kv.pooled_rows = 0; kv.idx_dim = 0;
+        auto flat = [](size_t n) {
+            ConversationBuffer b;
+            b.resize(n);
+            b.visit(0, n, [](uint8_t* q, size_t c, size_t) { std::memset(q, 0x5a, c); return true; });
+            return b;
+        };
+        kv.k = flat(32u << 20);
+        kv.v = flat(16u << 20);
+        twin.kv.push_back(std::move(kv));
+        const fs::path t = dir / "pipeline-twin.bin";
+        check(session_file_write(t.string(), twin, id, written, error), "pipeline: captured-image twin write");
+        check(slurp(p) == slurp(t), "pipeline: the streamed file is the captured-image file, byte for byte");
+        SavedConversation back;
+        size_t read = 0;
+        check(session_file_read(p.string(), id, back, read, error), "pipeline: the file reads back");
+        check(back.kv.size() == 1 && back.kv[0].k.size() == (32u << 20) && back.kv[0].v.size() == (16u << 20),
+              "pipeline: the K/V parts round trip their sizes");
+        bool monotonic = !seen.empty() && seen.front() == 0;
+        for (size_t i = 1; i < seen.size(); ++i) monotonic = monotonic && seen[i] > seen[i - 1];
+        check(monotonic && seen.back() == written, "pipeline: progress never goes back and ends at the file size");
+    }
+    // a block write failing mid-pipeline: the writer latches, the producer stops, and the error/cleanup channel
+    // is the same one the serialized loop used (the test completes at once: no writer to outwait)
+    {
+        SavedConversation meta = original;
+        meta.kv.clear();
+        std::vector<SessionKvSource> src(1);
+        src[0].format = 2; src[0].cells = 8192; src[0].heads = 2; src[0].head_dim = 256;
+        src[0].page_size = 64; src[0].pooled_rows = 0; src[0].idx_dim = 0;
+        src[0].sizes = {(64u << 20) + 4096, 0, 0, 0, 0};
+        src[0].read = [](size_t, size_t, void* d, size_t c) { std::memset(d, 0x33, c); return true; };
+        SessionWriteOptions opt;
+        opt.fault = [](const char* step) { return std::string(step) == "write" ? EIO : 0; };
+        SessionStatus st;
+        const fs::path q = dir / "writer-fault.bin";
+        check(!session_file_write(q.string(), meta, src, id, written, error, opt, &st), "writer fault: the save fails");
+        check(error.find("session file:") != std::string::npos && error.find("failed") != std::string::npos,
+              "writer fault: the error channel is unchanged");
+        check(!st.published, "writer fault: nothing was published");
+        check(!fs::exists(q) && no_temp(dir), "writer fault: no file and no temporary left behind");
+    }
+    // writer-thread starvation (tests seam: fault step "writer_thread"): the save must still complete,
+    // serialized like the un-pipelined FileSink was - and the pipeline witness must NOT appear
+    {
+        auto ns = []() {
+            return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        };
+        SavedConversation meta = original;
+        meta.kv.clear();
+        std::vector<SessionKvSource> src(1);
+        src[0].format = 2; src[0].cells = 4096; src[0].heads = 2; src[0].head_dim = 256;
+        src[0].page_size = 64; src[0].pooled_rows = 0; src[0].idx_dim = 0;
+        src[0].sizes = {32u << 20, 16u << 20, 0, 0, 0};
+        std::vector<std::pair<uint64_t, uint64_t>> reads;
+        src[0].read = [&](size_t, size_t, void* d, size_t c) {
+            const uint64_t t0 = ns();
+            std::memset(d, 0x5a, c);
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            reads.push_back({t0, ns()});
+            return true;
+        };
+        std::vector<std::tuple<uint64_t, uint64_t, uint64_t>> spans;
+        SessionWriteOptions opt;
+        opt.fault = [](const char* step) { return std::string(step) == "writer_thread" ? EAGAIN : 0; };
+        opt.block_span = [&](uint64_t byte_end, uint64_t b, uint64_t e) { spans.emplace_back(byte_end, b, e); };
+        const fs::path p = dir / "writer-starved.bin";
+        error.clear();
+        check(session_file_write(p.string(), meta, src, id, written, error, opt), "starved writer: the save still completes");
+        check(error.empty(), "starved writer: no error text");
+        check(spans.size() == 3, "starved writer: all three full blocks still written");
+        bool witnessed = false;
+        for (const auto& sp : spans)
+            for (const auto& w : reads)
+                if (w.first <= std::get<1>(sp) && std::get<1>(sp) < w.second) witnessed = true;
+        check(!witnessed, "starved writer: blocks drained in the caller's thread, never during a read");
+        SavedConversation back;
+        size_t read = 0;
+        check(session_file_read(p.string(), id, back, read, error), "starved writer: the file reads back");
+    }
     // A: the SAVE's RAM preflight comes BEFORE the checkpoint is copied
     {
         std::vector<ConversationCheckpoint> chain;
@@ -695,9 +1056,9 @@ int main() {
             check(session_deepest_checkpoint(chain) == &chain[1], "save: no pin, the deepest as before");
         }
         const uint64_t need = session_save_peak_bytes(&chain[1], live);
-        check(need >= 2 * (uint64_t) chain[1].bytes() + 5000 + 4000 + (16u << 20) &&
-              need <= 2 * (uint64_t) chain[1].bytes() + 5000 + 4000 + (18u << 20),
-              "save: the peak counts two checkpoint copies, the live state, tokens and the buffer");
+        check(need >= 2 * (uint64_t) chain[1].bytes() + 5000 + 4000 + (32u << 20) &&
+              need <= 2 * (uint64_t) chain[1].bytes() + 5000 + 4000 + (34u << 20),
+              "save: the peak counts two checkpoint copies, the live state, tokens and the two pipelined buffers");
         SessionSaveLive huge = live;
         huge.state_bytes = UINT64_MAX;
         check(session_save_peak_bytes(&chain[1], huge) == UINT64_MAX, "save: the peak saturates");
@@ -818,6 +1179,297 @@ int main() {
         check(::stat(link.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600, "the session file is mode 0600");
     }
 #endif
+
+    // ---- the streaming read (spec 2026-12-18-session-streaming-design.md §1) ----------------
+    {
+        // The sample's real bounds: state arrays 4099/77/301/64/8, ids 1000x4, one image key;
+        // three K/V layers — layer 0's k spans several 16 MiB segments, layer 1 has no k_scale,
+        // layer 2 is the draft row (pooled_rows 0, no pooled part).
+        SessionReadLimits lim;
+        lim.max_tokens = 1000;
+        lim.max_checkpoints = 2;
+        lim.max_kv_layers = 3;
+        lim.max_stages = 1;
+        lim.max_state_bytes = {4099, 77, 301, 64, 8};
+        lim.max_stage_state_bytes = {{999, 7, 11, 3, 2}};
+        lim.max_kv_bytes.assign(3, {18ull << 20, 8192, 1024, 1024, 8192});
+        struct FakeAdmit {
+            int calls = 0;
+            uint64_t last_need = 0;
+            uint64_t budget = UINT64_MAX;
+            bool operator()(uint64_t need, std::string& why) {
+                ++calls;
+                last_need = need;
+                if (need > budget) {
+                    why = "fake admission: need " + std::to_string(need);
+                    return false;
+                }
+                return true;
+            }
+        } fake;
+        lim.admit = [&fake](uint64_t need, std::string& why) { return fake(need, why); };
+
+        // parity: the streaming read + the collected layers reassemble the written image exactly
+        SavedConversation small;
+        std::vector<ConversationKv> collected;
+        std::vector<uint64_t> order;
+        size_t read = 0;
+        SessionStatus status;
+        std::string serr;
+        check(session_file_read_streaming(good.string(), id, small,
+                [&](const ConversationKv& kv, uint64_t j) {
+                    collected.push_back(kv);
+                    order.push_back(j);
+                    return true;
+                },
+                read, serr, lim, &status),
+              "streaming: the sample reads");
+        check(serr.empty() && status.error == SessionError::none, "streaming: no error");
+        check(read == fs::file_size(good), "streaming: the size reports");
+        check(fake.calls == 1, "streaming: ONE admission for the bounded peak");
+        check(fake.last_need != 0 && fake.last_need != UINT64_MAX, "streaming: the need is closed");
+        check(small.kv.empty(), "streaming: the image carries no whole-image kv");
+        check(order.size() == 3 && order[0] == 0 && order[1] == 1 && order[2] == 2,
+              "streaming: the layers arrive in file order");
+        SavedConversation rebuilt = small;
+        rebuilt.kv = std::move(collected);
+        check(same(original, rebuilt), "streaming: the reassembled image is identical");
+
+        // The file-size cap (the review's finding): a small file's streaming restore is not charged
+        // the full-window worst-case bound — the need is capped at the file size + the read buffer,
+        // a true upper bound on the host peak (the small parts and the one assembled layer are both
+        // subsets of the file).  Large closed caps would otherwise demand ~1.6 GiB for a 17 MiB
+        // file — more than the whole-image need — and the streaming path would refuse the small
+        // files the whole-image path serves, inverting the chain's promise.
+        {
+            SessionReadLimits biglim;
+            biglim.max_tokens = 262144;
+            biglim.max_checkpoints = 8;
+            biglim.max_kv_layers = 4;
+            biglim.max_stages = 0;
+            biglim.max_state_bytes = {64ull << 20, 8ull << 20, 4ull << 20, 1ull << 20, 1ull << 20};
+            biglim.max_kv_bytes.assign(4, {256ull << 20, 256ull << 20, 32ull << 20, 32ull << 20, 256ull << 20});
+            FakeAdmit bigfake;
+            biglim.admit = [&bigfake](uint64_t need, std::string& w) { return bigfake(need, w); };
+            SavedConversation smallb;
+            size_t readb = 0;
+            SessionStatus stb;
+            std::string serrb;
+            check(session_file_read_streaming(good.string(), id, smallb,
+                    [](const ConversationKv&, uint64_t) { return true; },
+                    readb, serrb, biglim, &stb),
+                  "cap: the small file streams under large closed limits");
+            const uint64_t file = (uint64_t) fs::file_size(good);
+            check(bigfake.last_need != 0 && bigfake.last_need != UINT64_MAX &&
+                  bigfake.last_need <= file + (17ull << 20) && bigfake.last_need < (100ull << 20),
+                  "cap: the need is the file size + buffer, not the full-window bound");
+        }
+
+        // the small parts are in `small` BEFORE the first callback: the handler validates them
+        // before the first pool write (spec §1 — a malformed checkpoint fails before a pool cell)
+        {
+            SavedConversation peek;
+            bool saw_geometry = false, kv_empty = true;
+            std::vector<int32_t> seen_ids;
+            size_t read_peek = 0;
+            SessionStatus st_peek;
+            std::string serr_peek;
+            check(session_file_read_streaming(good.string(), id, peek,
+                    [&](const ConversationKv&, uint64_t j) {
+                        if (j == 0) {
+                            saw_geometry = !peek.geometry.empty();
+                            kv_empty = peek.kv.empty();
+                            seen_ids = peek.live.ids;
+                        }
+                        return true;
+                    },
+                    read_peek, serr_peek, lim, &st_peek),
+                  "streaming: the small parts precede the first layer");
+            check(saw_geometry && kv_empty && seen_ids == original.live.ids,
+                  "streaming: the callback sees geometry, the live ids and an empty kv");
+        }
+
+        // the callback aborts the stream: layer 1 refuses, the read fails, layer 2 never arrives
+        SavedConversation small2;
+        std::vector<ConversationKv> got2;
+        size_t read2 = 0;
+        SessionStatus st2;
+        std::string serr2;
+            check(!session_file_read_streaming(good.string(), id, small2,
+                    [&](const ConversationKv& kv, uint64_t j) {
+                        got2.push_back(kv);
+                        return j == 0;   // accept layer 0, refuse layer 1
+                    },
+                    read2, serr2, lim, &st2),
+                  "streaming: a refusing callback fails the read");
+        check(got2.size() == 2, "streaming: the abort stops at the refusing layer");
+
+        // corruption injections (spec §1: full validation before the pools are written): a flipped
+        // byte inside the K/V section fails the read at the trailer's payload hash — every layer
+        // before the check did arrive (the contract: the read failed, `small` must not be used) —
+        // and a truncated file fails the header's size check before any parse.
+        {
+            std::vector<char> bad = slurp(good);
+            bad[bad.size() - 16 - 200] ^= 0xFF;   // inside the last layer's payload
+            const fs::path flipped = dir / "flipped.bin";
+            spit(flipped, bad);
+            SavedConversation smallf;
+            std::vector<ConversationKv> gotf;
+            size_t readf = 0;
+            SessionStatus stf;
+            std::string serrf;
+            check(!session_file_read_streaming(flipped.string(), id, smallf,
+                    [&](const ConversationKv& kv, uint64_t j) {
+                        gotf.push_back(kv);
+                        return true;
+                    },
+                    readf, serrf, lim, &stf),
+                  "streaming: a flipped K/V byte fails the read");
+            check(serrf.find("checksum") != std::string::npos,
+                  "streaming: the refusal is the payload hash");
+            check(gotf.size() == 3, "streaming: the layers all arrived — the read still refuses (small unusable)");
+        }
+        {
+            const std::vector<char> bytes = slurp(good);
+            const fs::path cut = dir / "cut.bin";
+            spit(cut, std::vector<char>(bytes.begin(), bytes.begin() + (bytes.size() - 4096)));
+            SavedConversation smallt;
+            int layerst = 0;
+            size_t readt = 0;
+            SessionStatus stt;
+            std::string serrt;
+            check(!session_file_read_streaming(cut.string(), id, smallt,
+                    [&](const ConversationKv&, uint64_t) { ++layerst; return true; },
+                    readt, serrt, lim, &stt),
+                  "streaming: a truncated file fails the read");
+            check(layerst == 0 && stt.error == SessionError::invalid,
+                  "streaming: the truncation refuses before any layer");
+        }
+
+        // small parts first: a refusal in the live record delivers no layer at all
+        SessionReadLimits lim0 = lim;
+        lim0.max_tokens = 0;
+        int layers0 = 0;
+        SavedConversation small3;
+        size_t read3 = 0;
+        SessionStatus st3;
+        std::string serr3;
+        check(!session_file_read_streaming(good.string(), id, small3,
+                [&](const ConversationKv&, uint64_t) { ++layers0; return true; },
+                read3, serr3, lim0, &st3),
+              "streaming: a small-parts refusal fails the read");
+        check(layers0 == 0, "streaming: small parts first — no layer was delivered");
+
+        // the bounded admission refuses below the need, before any parse
+        FakeAdmit tight;
+        tight.budget = 1024;
+        lim.admit = [&tight](uint64_t need, std::string& why) { return tight(need, why); };
+        SavedConversation small4;
+        size_t read4 = 0;
+        SessionStatus st4;
+        int layers4 = 0;
+        std::string serr4;
+        check(!session_file_read_streaming(good.string(), id, small4,
+                [&](const ConversationKv&, uint64_t) { ++layers4; return true; },
+                read4, serr4, lim, &st4),
+              "streaming: a refused admission fails the read");
+        check(tight.calls == 1 && layers4 == 0 && st4.error == SessionError::memory,
+              "streaming: the refusal is the admission's, before any parse");
+
+        // open bounds fail closed: the peak is UINT64_MAX and the admit is asked exactly that
+        SessionReadLimits openlim;   // every bound open
+        FakeAdmit openfake;
+        openfake.budget = 1;
+        openlim.admit = [&openfake](uint64_t need, std::string& why) { return openfake(need, why); };
+        SavedConversation small5;
+        size_t read5 = 0;
+        SessionStatus st5;
+        std::string serr5;
+        check(!session_file_read_streaming(good.string(), id, small5,
+                [&](const ConversationKv&, uint64_t) { return true; },
+                read5, serr5, openlim, &st5),
+              "streaming: open bounds fail closed");
+        check(openfake.calls == 1 && openfake.last_need == UINT64_MAX,
+              "streaming: the open peak is UINT64_MAX, asked once");
+
+        // a missing admit refuses rather than materializes
+        SessionReadLimits noadmit = lim;
+        noadmit.admit = nullptr;
+        SavedConversation small6;
+        size_t read6 = 0;
+        SessionStatus st6;
+        std::string serr6;
+        check(!session_file_read_streaming(good.string(), id, small6,
+                [&](const ConversationKv&, uint64_t) { return true; },
+                read6, serr6, noadmit, &st6),
+              "streaming: a missing admit refuses");
+        check(st6.error == SessionError::memory, "streaming: the missing admit is a memory refusal");
+
+        // a genuine v3 header refuses the streaming path with the format named (the whole-image
+        // path serves v3 until the v3 walker streams)
+        {
+            const fs::path v3 = dir / "v3-shaped.bin";
+            std::vector<char> b(64 + 4096 + 16, 0);
+            std::memcpy(b.data(), "STRSESS\x01", 8);   // the magic carries the format generation byte
+            const uint32_t version = 3;
+            std::memcpy(b.data() + 8, &version, 4);
+            const uint32_t hsize = 64;
+            std::memcpy(b.data() + 12, &hsize, 4);
+            const uint64_t model = id.model, config = id.config;
+            std::memcpy(b.data() + 16, &model, 8);
+            std::memcpy(b.data() + 24, &config, 8);
+            const uint64_t root = session_hash64(b.data(), 32, 0);
+            std::memcpy(b.data() + 32, &root, 8);
+            spit(v3, b);
+            SavedConversation small7;
+            size_t read7 = 0;
+            SessionStatus st7;
+            std::string serr7;
+            check(!session_file_read_streaming(v3.string(), id, small7,
+                    [&](const ConversationKv&, uint64_t) { return true; },
+                    read7, serr7, lim, &st7),
+                  "streaming: a v3-shaped file refuses");
+            check(st7.error == SessionError::invalid && serr7.find("v3") != std::string::npos,
+                  "streaming: the refusal names the format");
+        }
+    }
+
+    // ---- the save preflight's components (spec 2026-12-18 §3b): the four groups the need sums,
+    // and the scaling harness the window measures at 16k vs 100k+ (the verdict is the window's;
+    // this pins the harness — the fixture's running state is geometry-fixed, so the state group
+    // grows only by the token list, and the checkpoint copies carry the ids)
+    {
+        const ConversationCheckpoint small = checkpoint(16000, 1);
+        const ConversationCheckpoint big = checkpoint(100000, 1);   // the same geometry, the grown conversation
+        SessionSaveLive live_small;
+        live_small.state_bytes = 4099 + 77 + 301 + 64 + 8;   // the fixture's arrays: block structures
+        live_small.tokens = 16000;
+        live_small.images = 1;
+        live_small.kv_layers = 3;
+        SessionSaveLive live_big = live_small;
+        live_big.tokens = 100000;
+
+        const auto c_small = session_save_peak_components(&small, live_small);
+        const auto c_big = session_save_peak_components(&big, live_big);
+        check(c_small.total == session_save_peak_bytes(&small, live_small) &&
+              c_big.total == session_save_peak_bytes(&big, live_big),
+              "save peak: the components sum to the need exactly");
+        check(c_small.buffers == c_big.buffers && c_small.buffers == 2 * (16ull << 20) + (1ull << 20),
+              "save peak: the buffers are the fixed pipelined pair + the small vectors");
+        check(c_small.state == live_small.state_bytes + live_small.tokens * 4 + live_small.images * 16 &&
+              c_big.state == live_big.state_bytes + live_big.tokens * 4 + live_big.images * 16,
+              "save peak: the state group is the live state + its token and image lists");
+        check(c_small.directory == 3 * (sizeof(SessionKvSource) + 256) && c_big.directory == c_small.directory,
+              "save peak: the directory is per K/V source, not per token");
+        check(c_small.checkpoints == 2 * small.bytes() && c_big.checkpoints == 2 * big.bytes() &&
+              c_big.checkpoints > c_small.checkpoints,
+              "save peak: the checkpoints are the deepest's two copies, growing with the conversation");
+        check(big.gdn == small.gdn && big.ple == small.ple && big.tails == small.tails &&
+              big.dead == small.dead && big.block_pos == small.block_pos,
+              "save peak: the fixture's running state is geometry-fixed (the harness's premise)");
+        check(c_big.state - c_small.state == (100000 - 16000) * 4,
+              "save peak: the state group grows by the token list alone");
+    }
 
     fs::remove_all(dir);
     std::printf("conversation_file_test: %d checks passed\n", checks);

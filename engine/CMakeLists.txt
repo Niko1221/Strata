@@ -169,10 +169,25 @@ if(STRATA_Q6K_EXPERTS)
 endif()
 # Opt-in target-specific optimizations (default OFF: upstream default builds stay bit-identical).
 option(STRATA_CPU_OPT_ZNVER3 "Opt-in AMD Zen 3 (Ryzen 5000) tuning for AVX2 CPU kernels (znver3 scheduling, BMI2, FMA)" OFF)
-if(STRATA_ENABLE_CUDA AND STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
+option(STRATA_HYBRID "Compile the shared kernels for CUDA and HIP and dispatch by device" OFF)
+if(STRATA_ENABLE_CUDA AND STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906 AND NOT STRATA_HYBRID)
   message(FATAL_ERROR "STRATA_ENABLE_CUDA and STRATA_ENABLE_HIP are separate backends; enable only one")
 endif()
-if(STRATA_ENABLE_HIP)
+if(STRATA_HYBRID AND NOT STRATA_ENABLE_CUDA)
+  message(FATAL_ERROR "STRATA_HYBRID keeps the CUDA host path and adds a HIP device path")
+endif()
+if(STRATA_HYBRID)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    message(FATAL_ERROR "STRATA_HYBRID is Linux x86-64 only. The host trampoline is System V amd64 and the runtime shim uses dlopen.")
+  endif()
+  if(STRATA_HIP_GFX906)
+    message(FATAL_ERROR "STRATA_HYBRID cannot be combined with STRATA_HIP_GFX906")
+  endif()
+  if(STRATA_ENABLE_HIP)
+    message(FATAL_ERROR "STRATA_HYBRID keeps STRATA_ENABLE_HIP off and adds the HIP devices itself")
+  endif()
+endif()
+if(STRATA_ENABLE_HIP AND NOT STRATA_HYBRID)
   include(cmake/hip_backend.cmake)
 endif()
 # Tests are on by default when the build can run them.  What they need: their sources (src/**/*_test.cpp, tests/core,
@@ -267,6 +282,9 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(conversation_file_test src/core/conversation_file_test.cpp src/core/conversation_file.cpp)
   target_include_directories(conversation_file_test PRIVATE include)
   add_test(NAME conversation_file_test COMMAND conversation_file_test)
+  add_executable(conversation_append_test src/core/conversation_append_test.cpp src/core/conversation_file.cpp)
+  target_include_directories(conversation_append_test PRIVATE include)
+  add_test(NAME conversation_append_test COMMAND conversation_append_test)
   add_executable(session_save_reclaim_test src/core/session_save_reclaim_test.cpp src/core/conversation_file.cpp)
   target_include_directories(session_save_reclaim_test PRIVATE include)
   add_test(NAME session_save_reclaim_test COMMAND session_save_reclaim_test)
@@ -274,6 +292,31 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   target_include_directories(e12_decode_test PRIVATE include)
   target_compile_features(e12_decode_test PRIVATE cxx_std_17)
   add_test(NAME e12_decode_test COMMAND e12_decode_test)
+  # the incremental-save watermark: pure host bookkeeping on SessionState, no device
+  add_executable(session_watermark_test src/core/session_watermark_test.cpp)
+  target_include_directories(session_watermark_test PRIVATE include)
+  add_test(NAME session_watermark_test COMMAND session_watermark_test)
+  # the session streaming staging: the pinned ring + the knob (injected allocator and join
+  # hooks; a fake OS counts the calls, the segment-pool test's pattern)
+  add_executable(session_stream_test src/core/session_stream_test.cpp src/core/session_stream.cpp)
+  target_include_directories(session_stream_test PRIVATE include)
+  add_test(NAME session_stream_test COMMAND session_stream_test)
+  # The streaming restore's abort-to-watermark primitives (spec 2026-12-18-session-streaming §2):
+  # the mark capture/abort + the restore lifecycle, CPU-only.  The link set is session_restore_mark.cpp
+  # (device-free by charter) + shared_kv_pool.cpp (the abort's shared_kv_truncate); the arena's
+  # CUDA entry points are stubbed in the test itself — with a null binding they are never reached.
+  add_executable(session_stream_abort_test src/core/session_stream_abort_test.cpp
+                                                src/core/session_restore_mark.cpp src/core/shared_kv_pool.cpp)
+  target_include_directories(session_stream_abort_test PRIVATE include)
+  add_test(NAME session_stream_abort_test COMMAND session_stream_abort_test)
+  # The streaming restore's RAM ladder (spec §3 / task 4): the admit boundary with the streaming
+  # composition, the reclaim cascade running at most once per restore, and the refusal's wording.
+  # The ladder's own TU keeps the abort test's link set (shared_kv_pool + the CUDA stubs) out.
+  add_executable(session_stream_admit_test src/core/session_stream_admit_test.cpp
+                                                src/core/session_read_admit.cpp src/core/conversation_memory.cpp
+                                                src/core/conversation_file.cpp)
+  target_include_directories(session_stream_admit_test PRIVATE include)
+  add_test(NAME session_stream_admit_test COMMAND session_stream_admit_test)
   if(STRATA_WITH_LOOP_BUILD)
     add_executable(loop_adapter_test src/kernels/loop_adapter_test.cpp src/core/conversation_file.cpp)
     target_include_directories(loop_adapter_test PRIVATE include)
@@ -1455,4 +1498,17 @@ endif()
 option(STRATA_BUILD_DSV41 "Build strata-dsv41: DeepSeek-V4.1-Flash-1214 cleanroom CUDA/HIP + AVX2/AVX-512 engine" OFF)
 if(STRATA_BUILD_DSV41 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41/CMakeLists.txt")
   add_subdirectory(src/dsv41 dsv41)
+endif()
+
+# The hybrid patching is target surgery on targets the whole file creates: hybrid.cmake
+# adds definitions, sources, link options and the wrapped HIP archive to strata_core,
+# strata_kernels, strata_engine, strata_prefill, strata_qwen35 and strata_spec (GPU
+# runtime via strata_gpu_engine(), CPU kernels via strata_cpu_kernels()) and to the
+# strata/strata-device binaries.  Before 0.2.16 the chain included it beside
+# hip_backend.cmake - a setup-only file - which worked because those targets were defined
+# at top level earlier in the file.  Include it last: every guarded target lookup then
+# sees the finished graph, exactly like the 0.2.12-era include at the tail of the GPU
+# section.
+if(STRATA_HYBRID)
+  include(cmake/hybrid.cmake)
 endif()
