@@ -1860,9 +1860,11 @@ struct GlimmerEngine::Impl {
                     *w.q, w.k_buf, w.v_buf, kv_stacked,
                     w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
                     T, cfg.n_kv, cfg.head_dim, max_ctx, pos0);
-                sycl_kernels::launch_w2_kv5_solo_attention(
-                    *w.q, w.q_buf, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
-                    w.attn_out, pos0, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, max_ctx, attn_scale);
+                if (!sycl_kernels::launch_w2_kv5_solo_attention(
+                        *w.q, w.q_buf, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
+                        w.attn_out, pos0, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, max_ctx, attn_scale)) {
+                    throw std::runtime_error("SYCL packed Q5_0 attention could not launch");
+                }
             } else {
                 sycl_kernels::launch_qk_norm_rope_kv(
                     *w.q, lfmt, w.q_buf, w.k_buf, w.v_buf, kv_stacked,
