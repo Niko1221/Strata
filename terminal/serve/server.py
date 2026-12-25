@@ -5540,11 +5540,277 @@ class RawCompletionParser:
         return []
 
 
+try:
+    import xxhash as _xxhash_mod
+except Exception:
+    _xxhash_mod = None
+
+
+def _memo_hash_text(text: str) -> bytes:
+    data = text.encode("utf-8")
+    if _xxhash_mod is not None:
+        return _xxhash_mod.xxh3_128_digest(data)
+    return hashlib.blake2b(data, digest_size=16).digest()
+
+
+class _PrefixTokenMemo:
+    """Thread-safe LRU memoization of full prompts and split-safe special-token prefixes.
+
+    Prefix splitting is restricted to special tokens that do not appear as a substring of any
+    longer special token (and is bypassed when `plain` spans or `nfc=True` normalization are
+    active), guaranteeing `encode(prefix + suffix) == encode(prefix) + encode(suffix)` bit-for-bit.
+
+    Full-prompt and sibling-prefix hits avoid scanning the prompt with the special-token regex:
+    they probe the 128-bit digest of the full text first, then check only previously cached
+    safe-prefix lengths guarded by an O(1) trailing-character prefilter.
+    """
+
+    def __init__(self, tok=None, *, max_entries: int = 256, max_tokens: int = 2_000_000):
+        self.max_entries = max(1, int(max_entries))
+        self.max_tokens = max(1024, int(max_tokens))
+        self._lock = threading.Lock()
+        # key -> (ids_tuple, is_safe_prefix, trailing_boundary_char)
+        self._entries: collections.OrderedDict[
+            tuple[bytes, int], tuple[tuple[int, ...], bool, str]
+        ] = collections.OrderedDict()
+        self._prefix_lens: dict[int, int] = {}
+        self._prefix_end_chars: dict[int, collections.Counter] = {}
+        self._total_tokens = 0
+        self.full_hits = 0
+        self.prefix_hits = 0
+        self.misses = 0
+        self._tok = None
+        self._special_re = None
+        self._safe_specials: frozenset[str] = frozenset()
+        self._bind_locked(tok)
+
+    def _bind_locked(self, tok) -> None:
+        self._tok = tok
+        self._entries.clear()
+        self._prefix_lens.clear()
+        self._prefix_end_chars.clear()
+        self._total_tokens = 0
+        self._special_re = None
+        self._safe_specials = frozenset()
+        if tok is None or getattr(tok, "nfc", False):
+            return
+        sp_map = getattr(tok, "special_tokens", None)
+        if not isinstance(sp_map, dict) or not sp_map:
+            return
+        keys = [k for k in sp_map if isinstance(k, str) and k]
+        if not keys:
+            return
+        # Under leftmost longest-first special matching, a boundary right after `tok_s` is
+        # invariant to any appended suffix iff no longer special token contains `tok_s`.
+        sorted_desc = sorted(keys, key=len, reverse=True)
+        safe = set()
+        for i, tok_s in enumerate(sorted_desc):
+            if not any(tok_s in other for other in sorted_desc[:i]):
+                safe.add(tok_s)
+        if not safe:
+            return
+        pat = getattr(tok, "_special_re", None)
+        if pat is None:
+            pat = re.compile("|".join(re.escape(s) for s in sorted_desc))
+        self._special_re = pat
+        self._safe_specials = frozenset(safe)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._prefix_lens.clear()
+            self._prefix_end_chars.clear()
+            self._total_tokens = 0
+
+    def forget(self, ids: list[int]) -> None:
+        target = tuple(ids)
+        with self._lock:
+            drop_keys = [k for k, (val, is_pref, _ch) in self._entries.items() if not is_pref and val == target]
+            for k in drop_keys:
+                ev_ids, ev_is_prefix, ev_ch = self._entries.pop(k)
+                self._total_tokens = max(0, self._total_tokens - len(ev_ids))
+                if ev_is_prefix:
+                    self._drop_prefix_meta_locked(k[1], ev_ch)
+
+    def _drop_prefix_meta_locked(self, length: int, end_ch: str) -> None:
+        cnt = self._prefix_lens.get(length, 0) - 1
+        if cnt <= 0:
+            self._prefix_lens.pop(length, None)
+            self._prefix_end_chars.pop(length, None)
+        else:
+            self._prefix_lens[length] = cnt
+            chars = self._prefix_end_chars.get(length)
+            if chars is not None and end_ch:
+                chars[end_ch] -= 1
+                if chars[end_ch] <= 0:
+                    del chars[end_ch]
+
+    def _put_locked(self, key: tuple[bytes, int], ids_tuple: tuple[int, ...], *,
+                    is_prefix: bool = False, end_ch: str = "") -> None:
+        n = len(ids_tuple)
+        if n > self.max_tokens:
+            return
+        old = self._entries.pop(key, None)
+        if old is not None:
+            old_ids, old_is_prefix, old_ch = old
+            self._total_tokens = max(0, self._total_tokens - len(old_ids))
+            if old_is_prefix:
+                self._drop_prefix_meta_locked(key[1], old_ch)
+            if old_is_prefix and not is_prefix:
+                is_prefix = True
+                end_ch = old_ch
+        self._entries[key] = (ids_tuple, is_prefix, end_ch)
+        self._total_tokens += n
+        if is_prefix:
+            self._prefix_lens[key[1]] = self._prefix_lens.get(key[1], 0) + 1
+            if end_ch:
+                self._prefix_end_chars.setdefault(key[1], collections.Counter())[end_ch] += 1
+        while self._entries and (len(self._entries) > self.max_entries or self._total_tokens > self.max_tokens):
+            ev_key, (ev_ids, ev_is_prefix, ev_ch) = self._entries.popitem(last=False)
+            self._total_tokens = max(0, self._total_tokens - len(ev_ids))
+            if ev_is_prefix:
+                self._drop_prefix_meta_locked(ev_key[1], ev_ch)
+
+    @staticmethod
+    def _find_safe_offsets(text: str, pat, safe_specials: frozenset[str], *,
+                           base_off: int = 0, full_len: int | None = None) -> list[int]:
+        if pat is None or not safe_specials or not text:
+            return []
+        limit = len(text) if full_len is None else (full_len - base_off)
+        offs: list[int] = []
+        for m in pat.finditer(text):
+            end = m.end()
+            if end < limit and m.group(0) in safe_specials:
+                offs.append(base_off + end)
+        return offs
+
+    @staticmethod
+    def _select_store_offsets(offs: list[int]) -> list[int]:
+        """Keep at most 3 high-value boundaries per prompt (first >=64 chars + last 2) to prevent LRU thrash."""
+        if not offs:
+            return []
+        picked: list[int] = []
+        seen: set[int] = set()
+        first = next((o for o in offs if o >= 64), offs[0])
+        picked.append(first)
+        seen.add(first)
+        for o in offs[-2:]:
+            if o not in seen:
+                picked.append(o)
+                seen.add(o)
+        return picked
+
+    def encode(self, tok, text: str, prompts=None, store: bool = True) -> list[int]:
+        with self._lock:
+            if tok is not self._tok:
+                self._bind_locked(tok)
+            pat = self._special_re
+            safe_specials = self._safe_specials
+
+        text_len = len(text)
+        full_key = (_memo_hash_text(text), text_len)
+
+        # Full-prompt hit check and candidate prefix lengths snapshot (zero regex scan).
+        cand_lens: list[tuple[int, frozenset[str]]] = []
+        with self._lock:
+            if tok is self._tok:
+                exact = self._entries.get(full_key)
+                if exact is not None:
+                    self._entries.move_to_end(full_key)
+                    self.full_hits += 1
+                    return list(exact[0])
+                if self._prefix_lens and safe_specials:
+                    for L_p in sorted(self._prefix_lens, reverse=True):
+                        if 0 < L_p < text_len:
+                            chars = self._prefix_end_chars.get(L_p)
+                            cand_lens.append((L_p, frozenset(chars) if chars else frozenset()))
+
+        # Sibling prefix hit probe: O(1) trailing-char prefilter, then hash only matching lengths.
+        hit_prefix: tuple[int, tuple[int, ...]] | None = None
+        for L_p, end_chars in cand_lens:
+            if end_chars and text[L_p - 1] not in end_chars:
+                continue
+            b_key = (_memo_hash_text(text[:L_p]), L_p)
+            with self._lock:
+                if tok is self._tok:
+                    ent = self._entries.get(b_key)
+                    if ent is not None and ent[1]:
+                        self._entries.move_to_end(b_key)
+                        self.prefix_hits += 1
+                        hit_prefix = (L_p, ent[0])
+                        break
+
+        if hit_prefix is not None:
+            b_end, pref_ids = hit_prefix
+            tail = text[b_end:]
+            tail_marks: list[tuple[int, int]] | None = None
+            if hasattr(tok, "encode_marked"):
+                tail_ids, tail_marks = tok.encode_marked(tail, parse_special=True)
+            else:
+                tail_ids = tok.encode(tail, parse_special=True)
+            ids = list(pref_ids)
+            ids.extend(tail_ids)
+            if store:
+                mark_map: dict[int, int] = {}
+                if tail_marks:
+                    base_tok = len(pref_ids)
+                    for t_off, t_cnt in tail_marks:
+                        mark_map[b_end + t_off] = base_tok + t_cnt
+                tail_offs = self._find_safe_offsets(tail, pat, safe_specials, base_off=b_end, full_len=text_len)
+                new_prefixes = []
+                for b_pos in self._select_store_offsets(tail_offs[-2:]):
+                    cnt = mark_map.get(b_pos)
+                    if cnt is not None and 0 < cnt <= len(ids):
+                        new_prefixes.append(((_memo_hash_text(text[:b_pos]), b_pos), tuple(ids[:cnt]), text[b_pos - 1]))
+                with self._lock:
+                    if tok is self._tok:
+                        for b_key, p_ids, end_ch in new_prefixes:
+                            self._put_locked(b_key, p_ids, is_prefix=True, end_ch=end_ch)
+                        self._put_locked(full_key, tuple(ids), is_prefix=False)
+            return ids
+
+        # Cold miss: delegate to PromptEncoder when present, else encode_marked / encode.
+        mark_map = {}
+        if prompts is not None:
+            ids = prompts.encode(text, (), store)
+            if store and safe_specials:
+                plock = getattr(prompts, "lock", None)
+                if plock is not None:
+                    with plock:
+                        for ent in getattr(prompts, "entries", ()):
+                            if ent[0] == text and not ent[1]:
+                                mark_map = dict(zip(ent[3], ent[4]))
+                                break
+        elif hasattr(tok, "encode_marked"):
+            ids, marks = tok.encode_marked(text, parse_special=True)
+            if store and marks:
+                mark_map = dict(marks)
+        else:
+            ids = tok.encode(text, parse_special=True)
+
+        new_prefixes = []
+        if store and safe_specials and mark_map:
+            offs = self._find_safe_offsets(text, pat, safe_specials, base_off=0, full_len=text_len)
+            for b_pos in self._select_store_offsets(offs):
+                cnt = mark_map.get(b_pos)
+                if cnt is not None and 0 < cnt <= len(ids):
+                    new_prefixes.append(((_memo_hash_text(text[:b_pos]), b_pos), tuple(ids[:cnt]), text[b_pos - 1]))
+
+        with self._lock:
+            self.misses += 1
+            if store and tok is self._tok:
+                for b_key, p_ids, end_ch in new_prefixes:
+                    self._put_locked(b_key, p_ids, is_prefix=True, end_ch=end_ch)
+                self._put_locked(full_key, tuple(ids), is_prefix=False)
+        return ids
+
+
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        self._prefix_memo = _PrefixTokenMemo(tokenizer)
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
         # the thinking of the latest replies, by their answer's text, each beside the end of the prompt it answered
         # (_restore_reasoning)
@@ -6610,6 +6876,9 @@ class Service:
             time.sleep(0.25)
 
     def _clear_prompt_caches(self) -> None:
+        memo = getattr(self, "_prefix_memo", None)
+        if memo is not None:
+            memo.clear()
         prompts = getattr(self, "prompts", None)
         if prompts is not None:
             lock = getattr(prompts, "lock", None)
@@ -7113,6 +7382,9 @@ class Service:
         plain = ()
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
+        memo = getattr(self, "_prefix_memo", None)
+        if memo is not None and not plain:
+            return memo.encode(self.tok, prompt, prompts=self.prompts, store=store), closed
         if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
             return self.prompts.encode(prompt, plain, store), closed
         ids = self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
@@ -7257,6 +7529,9 @@ class Service:
         return fetched
 
     def forget_prompt(self, ids):
+        memo = getattr(self, "_prefix_memo", None)
+        if memo is not None:
+            memo.forget(ids)
         if self.prompts is not None:
             self.prompts.forget(ids)
 
