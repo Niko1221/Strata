@@ -850,7 +850,7 @@ class Assembler:
         elif kind == "content":
             if not ev.text:
                 return out
-            if self.json_mode:                       # sent once it is checked (finish)
+            if self.json_mode and not self.called:   # sent once it is checked (finish)
                 out += self.close()
                 self.json_text.append(ev.text)
                 return out
@@ -939,12 +939,10 @@ class Assembler:
         # a call still open was cut off (its tool_call never came, #211): incomplete, whatever the finish
         unfinished = self.item is not None and self.item["type"] in CALL_ITEMS
         out = self.close("incomplete" if length or unfinished else "completed")
-        if self.json_mode:
+        if self.json_mode and not self.called:
             text = "".join(self.json_text)
             self.json_text = []
-            if self.called:
-                out += self._release(text)           # beside a tool call: as written (#782)
-            elif length:
+            if length:
                 out += self._release(text, "incomplete")   # cut short: the check takes only finish stop, so ended as plain text is
             else:
                 out += self._release(validate(text, done.get("finish")))
