@@ -2146,6 +2146,59 @@ inline bool try_launch_expert_pairs_iq_hip(
     return true;
 }
 
+// P18: Single-pass HIP GGUF IQ/R4 -> (int8_t wq[N, K], float wsc[N, K/64]) decoder for direct INT8 WMMA prompt GEMM.
+template <int CODE>
+__global__ void __launch_bounds__(256) k_decode_iq_to_q8_64_hip(
+    const uint8_t* __restrict__ src, int n_sb, int8_t* __restrict__ wq, float* __restrict__ wsc) {
+    constexpr int SBB = sb_bytes_const(CODE);
+    const int sb_idx = (static_cast<int>(blockIdx.x) * 8) + (static_cast<int>(threadIdx.x) >> 5);
+    if (sb_idx >= n_sb) return;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    int w0 = 0, w1 = 0;
+    float sc = 0.0f, mn = 0.0f;
+    dec8_i8<CODE>(src + static_cast<size_t>(sb_idx) * static_cast<size_t>(SBB), lane, w0, w1, sc, mn);
+    float v[8];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float a = static_cast<float>(static_cast<int8_t>((w0 >> (8 * k)) & 0xFF));
+        const float b = static_cast<float>(static_cast<int8_t>((w1 >> (8 * k)) & 0xFF));
+        if constexpr (CODE == DC_Q4_K) {
+            v[k]     = fmaf(sc, a, -mn);
+            v[k + 4] = fmaf(sc, b, -mn);
+        } else {
+            v[k]     = sc * a;
+            v[k + 4] = sc * b;
+        }
+        amax = fmaxf(amax, fmaxf(fabsf(v[k]), fabsf(v[k + 4])));
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    const float sc64 = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+    const float inv  = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    uint32_t p0 = 0u, p1 = 0u;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int q0 = max(-127, min(127, __float2int_rn(v[k] * inv)));
+        const int q1 = max(-127, min(127, __float2int_rn(v[k + 4] * inv)));
+        p0 |= (static_cast<uint32_t>(q0 & 0xFF) << (8 * k));
+        p1 |= (static_cast<uint32_t>(q1 & 0xFF) << (8 * k));
+    }
+    *reinterpret_cast<uint2*>(wq + static_cast<size_t>(sb_idx) * 256u + static_cast<size_t>(lane) * 8u) = make_uint2(p0, p1);
+    if ((lane & 7) == 0) wsc[static_cast<size_t>(sb_idx) * 4u + static_cast<size_t>(lane >> 3)] = sc64;
+}
+
+template <int CODE>
+inline void launch_decode_q8_64_one(const uint8_t* src, int n_sb, int8_t* wq, float* wsc, cudaStream_t st) {
+    k_decode_iq_to_q8_64_hip<CODE><<<dim3(static_cast<unsigned>((n_sb + 7) / 8)), 256, 0, st>>>(src, n_sb, wq, wsc);
+}
+
+inline bool launch_decode_iq_to_q8_64_hip(int code, const uint8_t* src, int n_sb, int8_t* wq, float* wsc, cudaStream_t st) {
+    NCX_HIPIQ_SWITCH_ALL(code, launch_decode_q8_64_one, src, n_sb, wq, wsc, st);
+    return true;
+}
+
 #undef NCX_HIPIQ_SWITCH_ALL
 #undef NCX_HIPIQ_SWITCH_NOWMMA_Q4K
 

@@ -562,7 +562,8 @@ struct Engine {
     // sp-moe: per MoE layer table of the experts resident in the pool (base == nullptr: not resident). The decode kernels skip the pairs of absent experts, so the resident
     // experts of a layer are launched right after the router, BEFORE the host has the ids: the host round trip (D2H ids, classify, table / pair copies) is only on the path of the misses.
     ncx::ExpDesc* d_tab_all = nullptr;
-    bool spec_on = std::getenv("NCX_SPEC_TAIL") != nullptr && std::atoi(std::getenv("NCX_SPEC_TAIL")) != 0;  // opt-in: queued-ahead routed tail (md5-identical, no measurable gain on a 5090: best runs 233.9 with and without, the step is GPU-throughput bound once the mixer and the experts overlap)
+    bool spec_on = std::getenv("NCX_SPEC_TAIL") != nullptr && std::atoi(std::getenv("NCX_SPEC_TAIL")) != 0;  // P16: auto-engaged on near-resident pools (>=85%) unless NCX_SPEC_TAIL=0
+    bool spec_env_set = std::getenv("NCX_SPEC_TAIL") != nullptr;
     // sp-moe: NCX_TL=1 timeline of the mixer / routed chains of a decode layer (GPU events: fork, mixer end on the 2nd stream, routed end, layer end)
     bool tl_on = std::getenv("NCX_TL") != nullptr;
     std::vector<cudaEvent_t> tl_ev;
@@ -638,6 +639,9 @@ struct Engine {
     }
     ncx::ExpDesc* d_pp_res_tab = nullptr;
     ncx::ExpDesc* d_pp_stg_tabs = nullptr;
+    uint8_t* d_pp_r4_stg = nullptr;         // P19: reusable R4 staging buffer inside borrowed arena (unpack once per super-batch round)
+    ncx::ExpDesc* d_pp_r4_tabs = nullptr;   // P19: prebuilt R4 ExpDesc tables for staged groups [n_stg * NEXP]
+    size_t pp_r4_cap_slots = 0;
     std::vector<PPStgGroup> pp_stg_groups;
     std::vector<int> pp_layer_g0, pp_layer_gn;
     struct SuperChunk {
@@ -813,6 +817,7 @@ struct Engine {
     bool use_graph = std::getenv("NCX_NO_GRAPH") == nullptr;
     bool use_fused = std::getenv("NCX_NO_FUSED") == nullptr;
     bool use_pp = false;  // sp-pp-trunk: INT8 tensor-core prefill GEMM for the S8_K trunk (M >= 9 rows); NCX_PP_TRUNK=0 = the dequant + cuBLAS path
+    bool iq_pp_int8 = false;  // P18: direct INT8 prompt GEMM for GGUF IQ* shared trunk projections (NCX_IQ_PP_INT8=0|1)
     bool use_pp_dp4a = false, pp_dp4a_x16 = true;
     bool dp4a_ready(int M, int K) const {
         return use_pp_dp4a && M >= 32 && K % 128 == 0 && d_wscratch != nullptr &&
@@ -1317,11 +1322,37 @@ struct Engine {
         }
         return true;
     }
+    // P18: direct INT8 prompt GEMM for GGUF IQ* shared trunk projections (eliminates BF16 dequant + cuBLAS/hipBLAS detour).
+    // Uses existing d_wscratch (1.0625 * N * K bytes <= 2 * N * K bytes of BF16 scratch -> 0 extra VRAM).
+    bool qlin_iq_int8(const QLin& w, const bf16* x, int M, bool act, bf16* y) {
+        if (!iq_pp_int8 || M < 64 || (w.K % 256) != 0 || (w.N % 128) != 0) return false;
+#if defined(STRATA_USE_HIP)
+        if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)w.N * w.K));
+        int8_t* wq = reinterpret_cast<int8_t*>(d_wscratch);
+        const size_t sc_off = (((size_t)w.N * (size_t)w.K) + 255u) & ~size_t{255};
+        float* wsc = reinterpret_cast<float*>(wq + sc_off);
+        ncx::launch_decode_iq_to_q8_64(w.code, w.raw, w.N, w.K, wq, wsc, st);
+        if (act) return ncx::launch_gemm_q8_wmma_act_bf16(wq, wsc, x, M, w.N, w.K, false, CLAMP, y, st);
+        return ncx::launch_gemm_q8_wmma_bf16(wq, wsc, x, M, w.N, w.K, false, y, st);
+#else
+        if (!use_pp) return false;
+        const int step = ncx::pp_trunk_ready(M, w.K) ? M : ncx::pp_trunk_tile_rows(M, w.K);
+        if (step <= 0) return false;
+        if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)w.N * w.K));
+        int8_t* wq = reinterpret_cast<int8_t*>(d_wscratch);
+        const size_t sc_off = (((size_t)w.N * (size_t)w.K) + 255u) & ~size_t{255};
+        float* wsc = reinterpret_cast<float*>(wq + sc_off);
+        ncx::launch_decode_iq_to_q8_64(w.code, w.raw, w.N, w.K, wq, wsc, st);
+        ncx::launch_pp_gemm_bf16(wq, wsc, x, M, w.N, w.K, false, act, CLAMP, y, st);
+        return true;
+#endif
+    }
     // y[M,N] (bf16) = W x[M,K]
     void qlin(const QLin& w, const bf16* x, int M, bf16* y) {
         if (w.bf) { bf16_linear(x, w.bf, y, M, w.N, w.K); return; }
         if (w.is_iq()) {
             if (M <= 8) { ncx::launch_gemv_iq_bf16(w.code, w.raw, x, M, w.N, w.K, false, CLAMP, y, st); return; }
+            if (qlin_iq_int8(w, x, M, false, y)) return;
             if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)w.N * w.K));
             if (trunk_f16(w, x, M, y, nullptr, d_wscratch)) return;
             ncx::launch_decode_bf16(w.code, w.raw, w.N, w.K, false, nullptr, d_wscratch, st);
@@ -1366,6 +1397,7 @@ struct Engine {
     void qlin_act(const QLin& w, bf16* x, int M, bf16* y) {
         if (w.is_iq()) {
             if (M <= 8) { ncx::launch_gemv_iq_bf16(w.code, w.raw, x, M, w.N, w.K, true, CLAMP, y, st); return; }
+            if (qlin_iq_int8(w, x, M, true, y)) return;
             nc_clamped_relu2_inplace(x, (int64_t)M * w.K, CLAMP, st);
             qlin(w, x, M, y);
             return;
@@ -2206,11 +2238,25 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     {
         const char* ppe = std::getenv("NCX_PP_TRUNK");
         const char* ppx = std::getenv("NCX_PP_X16");
-        if (!pack.is_gguf && !use_pp_dp4a && Tmax >= 16 && !(ppe && std::atoi(ppe) == 0)) use_pp = ncx::pp_trunk_init(Tmax, 12288, ppx ? std::atoi(ppx) : acfg.pp_x16);
+        const char* iqppe = std::getenv("NCX_IQ_PP_INT8");
+        if (pack.is_gguf) {
+            iq_pp_int8 = iqppe ? (std::atoi(iqppe) != 0) : (arch.sm >= 80);
+            if (iq_pp_int8 && !use_pp_dp4a && Tmax >= 16 && !(ppe && std::atoi(ppe) == 0))
+                use_pp = ncx::pp_trunk_init(Tmax, 12288, ppx ? std::atoi(ppx) : acfg.pp_x16);
+        } else if (!use_pp_dp4a && Tmax >= 16 && !(ppe && std::atoi(ppe) == 0)) {
+            use_pp = ncx::pp_trunk_init(Tmax, 12288, ppx ? std::atoi(ppx) : acfg.pp_x16);
+        }
     }
     // On sm_75+ with use_pp && pp_tile active, every S8_K prefill GEMM (M >= 9) runs directly from int8 weights without dequant scratch (saves ~109 MiB VRAM).
-    if (Tmax > 8 && (use_pp_dp4a || bf16_f32_stream != nullptr || !use_pp || !pp_tile || f16tc)) d_wscratch = dalloc<bf16>(wscratch_elems);
+    if (Tmax > 8 && (use_pp_dp4a || bf16_f32_stream != nullptr || !use_pp || !pp_tile || f16tc || pack.is_gguf)) d_wscratch = dalloc<bf16>(wscratch_elems);
 #else
+    {
+        const char* iqppe = std::getenv("NCX_IQ_PP_INT8");
+        if (pack.is_gguf) {
+            const bool def_iq_pp = (arch.cls == ncx::ArchClass::RDNA4 || arch.cls == ncx::ArchClass::RDNA35 || arch.cls == ncx::ArchClass::RDNA3);
+            iq_pp_int8 = iqppe ? (std::atoi(iqppe) != 0) : def_iq_pp;
+        }
+    }
     // On HIP with native WMMA/fdot2 trunk GEMM active, prefill GEMMs never use d_wscratch (saves ~108 MiB VRAM; lazy fallback in qlin() remains).
     if (Tmax > 8 && !acfg.wmma_gemm) d_wscratch = dalloc<bf16>(wscratch_elems);
     ncx::hip_iq_init_act_buf();
@@ -3686,6 +3732,9 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     pp_layer_gn.assign(n_moe, 0);
     d_pp_res_tab = nullptr;
     d_pp_stg_tabs = nullptr;
+    d_pp_r4_stg = nullptr;
+    d_pp_r4_tabs = nullptr;
+    pp_r4_cap_slots = 0;
     d_lm_streams = nullptr;
     d_lm_latent = nullptr;
     d_lm_zacc = nullptr;
@@ -3760,6 +3809,54 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
                 }
             }
             CK(cudaMemcpy(d_pp_stg_tabs, h_stg.data(), h_stg.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+#if !defined(STRATA_USE_HIP)
+            // P19: unpack each staged raw IQ expert ONCE to R4 per super-batch round when S >= 2 and spare arena slack fits!
+            static const int r4_pp_env = std::getenv("NCX_PP_UNPACK_R4") ? std::atoi(std::getenv("NCX_PP_UNPACK_R4")) : 1;
+            if (r4_pp_env != 0 && pack.is_gguf && use_multi && n_stg > 0) {
+                constexpr size_t R4_MAT_B = (size_t)(IDIM * LAT / 256) * 144u;
+                constexpr size_t R4_SLAB_B = 2u * R4_MAT_B;
+                size_t max_grp = 0;
+                bool any_raw_iq = false;
+                for (const auto& grp : pp_stg_groups) {
+                    if (grp.gs.size() > max_grp) max_grp = grp.gs.size();
+                    if (!any_raw_iq) {
+                        for (int g : grp.gs) {
+                            const auto& dm = h_tab_meta[(size_t)g];
+                            if (ncx::r4_code_for(dm.c1) || ncx::r4_code_for(dm.c2)) { any_raw_iq = true; break; }
+                        }
+                    }
+                }
+                const size_t r4_stg_bytes = max_grp * R4_SLAB_B;
+                const size_t r4_tab_bytes = n_stg * NEXP * sizeof(ncx::ExpDesc);
+                const size_t spare = (arena_cap > arena_used + 512u) ? (arena_cap - arena_used - 512u) : 0u;
+                if (any_raw_iq && max_grp > 0 && r4_stg_bytes + r4_tab_bytes <= spare) {
+                    d_pp_r4_stg = dalloc<uint8_t>(r4_stg_bytes);
+                    d_pp_r4_tabs = dalloc<ncx::ExpDesc>(n_stg * NEXP);
+                    pp_r4_cap_slots = max_grp;
+                    std::vector<ncx::ExpDesc> h_r4(n_stg * NEXP, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
+                    for (size_t gi = 0; gi < n_stg; ++gi) {
+                        const PPStgGroup& grp = pp_stg_groups[gi];
+                        for (size_t j = 0; j < grp.gs.size(); ++j) {
+                            const int g = grp.gs[j];
+                            const int e = g % NEXP;
+                            ncx::ExpDesc d = h_tab_meta[(size_t)g];
+                            const uint8_t rc1 = ncx::r4_code_for(d.c1);
+                            const uint8_t rc2 = ncx::r4_code_for(d.c2);
+                            if (rc1 || rc2) {
+                                d.base = d_pp_r4_stg + j * R4_SLAB_B;
+                                d.w2off = (uint32_t)R4_MAT_B;
+                                if (rc1) d.c1 = rc1;
+                                if (rc2) d.c2 = rc2;
+                            } else {
+                                d.base = tier.d_pool + tier.slot_off[(size_t)grp.slots[j]];
+                            }
+                            h_r4[gi * NEXP + (size_t)e] = d;
+                        }
+                    }
+                    CK(cudaMemcpy(d_pp_r4_tabs, h_r4.data(), h_r4.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+                }
+            }
+#endif
         }
     }
     dmode = 0;
@@ -3796,6 +3893,9 @@ void Engine::pp_end() {
     d_arena = nullptr;
     d_pp_res_tab = nullptr;
     d_pp_stg_tabs = nullptr;
+    d_pp_r4_stg = nullptr;
+    d_pp_r4_tabs = nullptr;
+    pp_r4_cap_slots = 0;
     d_lm_streams = nullptr;
     d_lm_latent = nullptr;
     d_lm_zacc = nullptr;
@@ -4150,11 +4250,32 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         const int gn = pp_layer_gn[(size_t)l.moe_slot];
         size_t off_cnt = 0;
         for (int gi = g0; gi < g0 + gn; ++gi) {
-            off_cnt += pp_stg_groups[(size_t)gi].gs.size();
+            const PPStgGroup& grp = pp_stg_groups[(size_t)gi];
+            off_cnt += grp.gs.size();
             while (next_stg <= gi) issue_stg();
-            const int h = pp_stg_groups[(size_t)gi].half;
+            const int h = grp.half;
             CK(cudaStreamWaitEvent(st, ev_cp[h], 0));
             const ncx::ExpDesc* d_tab_g = d_pp_stg_tabs + (size_t)gi * NEXP;
+#if !defined(STRATA_USE_HIP)
+            if (d_pp_r4_stg && d_pp_r4_tabs && S >= 2 && grp.gs.size() <= pp_r4_cap_slots) {
+                constexpr size_t R4_MAT_B = (size_t)(IDIM * LAT / 256) * 144u;
+                constexpr size_t R4_SLAB_B = 2u * R4_MAT_B;
+                for (size_t j = 0; j < grp.gs.size(); ++j) {
+                    const int g = grp.gs[j];
+                    const ncx::ExpDesc& dm = h_tab_meta[(size_t)g];
+                    const uint8_t rc1 = ncx::r4_code_for(dm.c1);
+                    const uint8_t rc2 = ncx::r4_code_for(dm.c2);
+                    if (!rc1 && !rc2) continue;
+                    const uint8_t* src = tier.d_pool + tier.slot_off[(size_t)grp.slots[j]];
+                    uint8_t* dst = d_pp_r4_stg + j * R4_SLAB_B;
+                    if (rc1) ncx::launch_repack_iq_to_r4(dm.c1, src, dst, (int64_t)(IDIM * LAT / 256), st);
+                    else CK(cudaMemcpyAsync(dst, src, dm.w2off, cudaMemcpyDeviceToDevice, st));
+                    if (rc2) ncx::launch_repack_iq_to_r4(dm.c2, src + dm.w2off, dst + R4_MAT_B, (int64_t)(IDIM * LAT / 256), st);
+                    else CK(cudaMemcpyAsync(dst + R4_MAT_B, src + dm.w2off, pack.experts[(size_t)g].bytes - dm.w2off, cudaMemcpyDeviceToDevice, st));
+                }
+                d_tab_g = d_pp_r4_tabs + (size_t)gi * NEXP;
+            }
+#endif
             for (int c = 0; c < S; ++c) {
                 const int off = chunks[(size_t)c].off;
                 const int Tc = chunks[(size_t)c].len;
@@ -4631,6 +4752,34 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     }
     const double ht_b = prof ? now_s() : 0;
     const int base_g = l.moe_slot * NEXP;
+    // P16 fast path: on phase 5 (spec_tail), if every routed expert is already resident in VRAM and pp.early already ran them,
+    // return immediately without scanning/rebuilding by_e or touching missing/cpu_list!
+    if (phase == 5 && pp.early && !peer) {
+        bool any_miss = false;
+        for (int p = 0; p < P; ++p) {
+            if (tier.res[(size_t)(base_g + h_ids[p])] < 0) { any_miss = true; break; }
+        }
+        if (!any_miss) {
+            if (decode_like && (pool_heat || async_promo)) {
+                if (l.moe_slot == 0) {
+                    heat_rows += T;
+                    if (heat_rows >= 64) { for (float& h : tier.heat) h *= 0.75f; heat_rows = 0; }
+                }
+                for (int p = 0; p < P; ++p) {
+                    const int g = base_g + h_ids[p];
+                    tier.heat[(size_t)g] += 1.0f;
+                    const int rs = tier.res[(size_t)g];
+                    tier.last[(size_t)rs] = tier.clock++;
+                    vlru.touch(rs, g);
+                    ++tier.hits;
+                }
+            } else {
+                tier.hits += (size_t)P;
+            }
+            pp.redo = false;
+            return;
+        }
+    }
     // pairs per expert
     std::vector<std::vector<int>>& by_e = pp.by_e;  // persistent: only the experts touched by the previous layer are cleared
     if (by_e.empty()) by_e.resize(NEXP);
@@ -5371,7 +5520,10 @@ void Engine::forward(const int* ids, int T) {
         // beside the router / host id round trip / experts / up projection (BW-big entry of the arch table; NCX_OVERLAP=0 turns it off)
         const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= 8 && !prof && !sub_cb && !peer && ((!tier.full && !direct_pin_ok) || overlap_in_graphs);
         const bool defer_pool = l.ffn == 2 && !tier.full && !direct_pin_ok && pool_overlap && !ov && (T <= 8 || (pp_defer && pp_cls_ok("NCX_PP_DEFER") && (std::getenv("NCX_PP_DEFER") || (double)arch.vram_bytes >= 7.5 * 1073741824.0))) && taps_dir.empty() && !sub_cb && !peer;
-        const bool spec_tail = spec_on && ov && !tier.full && !direct_pin_ok && early_on && d_tab_all && taps_dir.empty();
+        const bool near_res_p16 = !tier.full && !direct_pin_ok && tier.nhot_active > 0 && !pack.experts.empty() &&
+                                  ((double)tier.nhot_active / (double)pack.experts.size() >= 0.85);
+        const bool spec_active = spec_env_set ? spec_on : near_res_p16;
+        const bool spec_tail = spec_active && ov && !tier.full && !direct_pin_ok && early_on && d_tab_all && taps_dir.empty();
         const bool fuse_mix_ffn = use_wstep && l.mixer != 0 && ((ov && sh_early_on) || (!ov && (l.ffn == 1 || l.ffn == 2)));
         // sp-trunk: L2 warm-up of the next layer's weights on a side stream (decode only), joined at the end of this layer
         const bool pfw = use_pf && T == 1 && !prof && !sub_cb && !peer;
