@@ -257,7 +257,7 @@ endif()
 set(_ncx_cpuexp_srcs ncx/ncx_cpu_expert.cpp)
 if(_nc_is_x86)
   list(APPEND _ncx_cpuexp_srcs ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp ncx/ncx_cpu_expert_avx512.cpp
-       ncx/ncx_cpu_expert_avx512vnni.cpp ncx/ncx_cpu_expert_iq_avx2.cpp ncx/ncx_cpu_expert_iq_avx512.cpp)
+       ncx/ncx_cpu_expert_avx512vnni.cpp ncx/ncx_cpu_expert_iq_avx2.cpp ncx/ncx_cpu_expert_iq_r4_avx2.cpp ncx/ncx_cpu_expert_iq_avx512.cpp)
 endif()
 add_library(ncx_cpuexp STATIC ${_ncx_cpuexp_srcs})
 target_include_directories(ncx_cpuexp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${_engine_root}/include)
@@ -265,14 +265,38 @@ target_compile_features(ncx_cpuexp PUBLIC cxx_std_20)
 target_link_libraries(ncx_cpuexp PUBLIC Threads::Threads)
 if(_nc_is_x86)
   target_compile_definitions(ncx_cpuexp PRIVATE NCX_CPUX_HAVE_X86=1)
+  include(CheckCXXSourceCompiles)
+  set(_ncx_saved_req_flags "${CMAKE_REQUIRED_FLAGS}")
   if(MSVC)
-    set_source_files_properties(ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp ncx/ncx_cpu_expert_iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set(CMAKE_REQUIRED_FLAGS "/arch:AVX2")
+  else()
+    set(CMAKE_REQUIRED_FLAGS "-mavx2 -mfma -mf16c")
+  endif()
+  check_cxx_source_compiles([=[
+#include <immintrin.h>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avxvnni")))
+#endif
+static __m256i ncx_dot(__m256i a, __m256i b) {
+    return _mm256_dpwssd_avx_epi32(_mm256_dpbusd_avx_epi32(a, a, b), a, b);
+}
+int main() {
+    volatile int x = 1;
+    return _mm256_extract_epi32(ncx_dot(_mm256_set1_epi32(x), _mm256_set1_epi32(x)), 0) == 0;
+}
+]=] NCX_CPUX_AVXVNNI_INTRINSICS)
+  set(CMAKE_REQUIRED_FLAGS "${_ncx_saved_req_flags}")
+  if(NCX_CPUX_AVXVNNI_INTRINSICS)
+    target_compile_definitions(ncx_cpuexp PRIVATE NCX_CPUX_HAVE_AVXVNNI=1)
+  endif()
+  if(MSVC)
+    set_source_files_properties(ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp ncx/ncx_cpu_expert_iq_avx2.cpp ncx/ncx_cpu_expert_iq_r4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(ncx/ncx_cpu_expert_avx512.cpp ncx/ncx_cpu_expert_avx512vnni.cpp ncx/ncx_cpu_expert_iq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
   else()
     set_source_files_properties(ncx/ncx_cpu_expert_avx512vnni.cpp PROPERTIES
                                 COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c;-mbmi2")
     target_compile_options(ncx_cpuexp PRIVATE -O3)
-    set_source_files_properties(ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp ncx/ncx_cpu_expert_iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    set_source_files_properties(ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp ncx/ncx_cpu_expert_iq_avx2.cpp ncx/ncx_cpu_expert_iq_r4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(ncx/ncx_cpu_expert_avx512.cpp ncx/ncx_cpu_expert_iq_avx512.cpp PROPERTIES
                                 COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c;-mbmi2")
   endif()
