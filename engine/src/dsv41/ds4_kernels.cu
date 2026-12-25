@@ -1276,7 +1276,14 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_wmma_kernel(const float*
     __syncthreads();
     auto stage = [&](int t0, int n) {   // the tile's n rows into ks (BF16 rows -> FP16)
         const int sr = tid >> 4, part = tid & 15;
-        if (sr >= n) return;
+        uint16_t* dst = ks + sr * kFaLd + part * 32;
+        if (sr >= n) {
+            // Zero-fill unused rows in partial tiles (n < 16): value WMMA reads all 16 rows
+            // of ks, and 0 * NaN / 0 * Inf from uninitialized LDS produces NaN (#11671).
+#pragma unroll
+            for (int i = 0; i < 32; ++i) dst[i] = 0;
+            return;
+        }
         const uint8_t* row = rows[sr];
         uint16_t tmp[32];
         if (t0 + sr < n_win) {
@@ -1289,7 +1296,6 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_wmma_kernel(const float*
         } else {
             unpack32(row, part, (uint4*) tmp);
         }
-        uint16_t* dst = ks + sr * kFaLd + part * 32;
 #pragma unroll
         for (int i = 0; i < 32; ++i) dst[i] = __builtin_bit_cast(uint16_t, (_Float16) bf16f(tmp[i]));
     };
