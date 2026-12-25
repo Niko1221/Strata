@@ -793,6 +793,26 @@ ninja -C build-906 strata
 | IQ4 table lookup | llama.cpp's `v_perm_b32` sequence | none |
 | QSA prompt attention | The FP32 kernel | none |
 
+**16 GB cards: partial residency.**  A 40-layer Qwen4-35B-A3B pack does not fit a 16 GB card, so the expert cache holds
+part of the pairs and the prompt path lends cache slots (the lend-coverage line above: `FileExpertSource: N of M of the
+prompt path's lendable slots keep their experts in RAM too`).  Measured on one MI50 16 GB (ROCm 7.14, engine 0.1.94,
+Qwen4-35B-A3B GSQ-RCO Q4_K_S, `--expert-cache 10240`, `--kv int8 --kv-resident 4096`, `--spec 6`, 7,363 cache slots of
+11.32 GiB):
+
+- **`--pcie-frac 0`**: every missed expert is computed by the CPU pool and none is fetched over PCIe.  Short-prompt
+  decode 89.5 -> 92.1 tok/s (runs 1 / 2: 89.5 / 89.5 against 91.0 / 93.1), 8K-token prompt 1,076 -> 1,141 tok/s, decode
+  hit rate unchanged (99.5 %).  The card's PCIe link is the slow side here; the native-pack default (0.55) spends most
+  misses on a copy the CPU pool finishes sooner.
+- **`--prefill` and the RAM lend budget**: a 4096-token prompt chunk lends 1,028 cache slots, and the RAM budget covers
+  1,011 of them on a 16 GB-RAM host (6.03 GiB budget after the ranked experts): the startup line `WARNING: 17 of 1028
+  lendable slots (2%) will read their experts from the pack during a long prompt` says so.  At `--prefill 3584` the
+  lend region is 943 slots and all of them fit.  Free RAM for the automatic RAM copy, or lower `--prefill`, until the
+  line reads N of N.
+- **`--vram-reserve-mib`**: the request-start line `... MiB of the card's memory are free at the start of this request`
+  warns below 512 MiB (the driver can move GPU memory to system RAM and decode can then fall to a few tokens a second).
+  With `--vram-reserve-mib 640` the line appeared at 45 MiB free; raise the reserve or lower `--max-context` if decode
+  drops.
+
 **Two cards: try `--pipeline-windows 2` (off by default on gfx906).** The first card starts the next verify window while the
 second still verifies this one ([MULTI_GPU.md](MULTI_GPU.md)). Add `--trim-stage-weights` with the explicit `--layer-split`.
 In the config: `"args": [ ..., "--pipeline-windows", "2", "--trim-stage-weights" ]`. `--pipeline-windows 0` is the plain loop.
