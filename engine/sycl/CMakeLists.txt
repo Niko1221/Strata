@@ -992,7 +992,19 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
     set_tests_properties(esimd_moe_iq2xxs_${down_type} PROPERTIES
       ENVIRONMENT "STRATA_SYCL_IQ2_XXS_I8=1;SYCL_CACHE_PERSISTENT=0"
       SKIP_REGULAR_EXPRESSION "SKIP \\(no ESIMD")
+
+    # Exercise the non-work-group down reads with an independent IQ3_XXS gate/up.
+    add_test(NAME esimd_moe_down_no_wg_${down_type} COMMAND esimd_moe_parity 60 8 2 1 18 ${down_type})
+    set_tests_properties(esimd_moe_down_no_wg_${down_type} PROPERTIES
+      ENVIRONMENT "STRATA_I8_WG=0;SYCL_CACHE_PERSISTENT=0"
+      SKIP_REGULAR_EXPRESSION "SKIP \\(no ESIMD")
   endforeach()
+  if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+    add_test(NAME esimd_moe_q8_0_no_wg COMMAND esimd_moe_parity 60 8 2 1 8 8)
+    set_tests_properties(esimd_moe_q8_0_no_wg PROPERTIES
+      ENVIRONMENT "STRATA_I8_WG=0;SYCL_CACHE_PERSISTENT=0"
+      SKIP_REGULAR_EXPRESSION "SKIP \\(no ESIMD")
+  endif()
   add_executable(esimd_iq2xxs_optin_test ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/esimd_iq2xxs_optin_test.cpp)
   target_link_libraries(esimd_iq2xxs_optin_test PRIVATE strata_prefill)
   add_test(NAME esimd_iq2xxs_unset COMMAND ${CMAKE_COMMAND} -E env --unset=STRATA_SYCL_IQ2_XXS_I8 $<TARGET_FILE:esimd_iq2xxs_optin_test> 0)
