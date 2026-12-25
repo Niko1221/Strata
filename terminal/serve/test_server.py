@@ -3526,6 +3526,29 @@ class LearnedProfile(unittest.TestCase):
         cfg = {"args": ["--native", "x"], "expert_profile_save": "learned.bin"}
         self.assertEqual(engine_args(cfg), ["--native", "x", "--expert-profile-save", "learned.bin"])
 
+    def test_profile_shape_rejects_bad_version_zero_dims_and_rank_overflow(self):
+        import struct
+        from serve.server_parts.engines import profile_shape
+
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            # Zeroed header (version=0, nl=0, ne=0) must return None, not (0, 0).
+            p_zero = folder / "zero.bin"
+            p_zero.write_bytes(b"STRP" + bytes(20))
+            self.assertIsNone(profile_shape(str(p_zero)))
+            # Unsupported version must be rejected (matches read_expert_profile).
+            p_ver = folder / "v2.bin"
+            p_ver.write_bytes(b"STRP" + struct.pack("<5I", 2, 4, 8, 4, 4) + bytes(16))
+            self.assertIsNone(profile_shape(str(p_ver)))
+            # n_ranked > slots must be rejected (matches read_expert_profile).
+            p_over = folder / "over.bin"
+            p_over.write_bytes(b"STRP" + struct.pack("<5I", 1, 4, 8, 2, 4) + bytes(16))
+            self.assertIsNone(profile_shape(str(p_over)))
+            # Valid version-1 profile returns (nl, ne).
+            p_ok = folder / "ok.bin"
+            self.write(p_ok, nl=4, ne=8, n=4)
+            self.assertEqual(profile_shape(str(p_ok)), (4, 8))
+
 
 class DraftCosts(unittest.TestCase):
     """Repeatable output: the engine is told where this computer's draft cost table lives (--draft-costs), in its own folder beside the saved
