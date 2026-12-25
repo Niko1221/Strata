@@ -6023,6 +6023,18 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us\n");
         return 2;
     }
+    if (const char* value = std::getenv("STRATA_QSA_SWA_SIZE")) {
+        const auto& g = strata::core::kCompiledGeometry;
+        const char* end = value + std::strlen(value);
+        int tokens = 0;
+        const auto parsed = std::from_chars(value, end, tokens);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || tokens < 0 || tokens > g.idx_top_k || tokens % g.idx_block != 0) {
+            std::fprintf(stderr, "STRATA_QSA_SWA_SIZE='%s' must be a multiple of %d from 0 to %d tokens\n",
+                         value, (int) g.idx_block, (int) g.idx_top_k);
+            return 2;
+        }
+        strata::kernels::qsa_swa_blocks = tokens / g.idx_block;
+    }
     if (o.kv == "q4") o.kv = "q4_0";
 #if defined(STRATA_KV_FP8)
     // --kv fp8 (lane Q4-KV, kv_fp8.hpp): the INT8 pools' layout with E4M3 bytes; the same process-wide switch every kernel reads

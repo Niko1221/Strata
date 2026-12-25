@@ -104,7 +104,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
 
 /// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.
-void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+void qsa_block_topk(float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream,
                     int64_t active_blocks = -1);   ///< > 0: no query of the call has more than this many blocks (n_bid + 1;
                                                    ///< the same contract as qsa_block_scores's). The register kernel is
@@ -138,7 +138,7 @@ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, i
 /// qsa_block_scores_long: qsa_block_scores's bits; a call of <= 8 queries with no active count runs
 /// block_scores_dx_kernel (STRATA_SCORES_DX=0 off, =1 on any card, default compute capability 6.x); otherwise it is
 /// qsa_block_scores.
-void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+void qsa_block_topk_long(float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                          const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, int32_t* multi_scratch);
 void qsa_block_scores_long(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
@@ -302,7 +302,7 @@ inline void qsa_block_scores_window_paged(int begin, int end, Keys keys, const f
 namespace strata::kernels {
 void qsa_block_scores(const operations::SelectorOp&,const float*,const float*,const float*,const int32_t*,
                       int64_t,int64_t,const QsaShapes&,float*,void*,int64_t=-1);
-void qsa_block_topk(const operations::SelectorOp&,const float*,const int32_t*,int64_t,int64_t,int64_t,
+void qsa_block_topk(const operations::SelectorOp&,float*,const int32_t*,int64_t,int64_t,int64_t,
                     const QsaShapes&,int32_t*,void*,int64_t=-1);
 bool qsa_block_scores_slot_groups(const operations::SelectorOp&,const QsaScoreGroups&,const float*,
                                   const int32_t*,int64_t,const QsaShapes&,float*,void*);

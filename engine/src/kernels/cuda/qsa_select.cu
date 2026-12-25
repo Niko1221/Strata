@@ -5237,12 +5237,23 @@ bool qsa_try_split_topk(const float* scores, const int32_t* steps, int64_t nq, i
 }
 #endif
 
-void qsa_block_topk(const ::strata::operations::SelectorOp& dispatch_policy, const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+static __global__ void bias_recent_blocks(float* scores, const int32_t* steps, int64_t max_blocks, int blocks) {
+    const int64_t q = blockIdx.x;
+    const int32_t* st = steps + q * kStepCount;
+    if (st[kStepNKv] <= st[kStepWidth]) return;
+    const int end = st[kStepNBid];
+    for (int i = threadIdx.x; i < blocks && i < end; i += blockDim.x)
+        scores[q * max_blocks + end - 1 - i] += 1e9f;
+}
+
+void qsa_block_topk(const ::strata::operations::SelectorOp& dispatch_policy, float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
     // keys in registers when every query's blocks fit (contexts up to ~135K cells), else (CUDA) the same threads
     // reading them from memory; the same ids. STRATA_TOPK_OLD=1: the original kernel
     const bool old=dispatch_policy.old;
     if (nq <= 0) return;
+    if (qsa_swa_blocks > 0)
+        bias_recent_blocks<<<(unsigned) nq, 128, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, qsa_swa_blocks);
 #if !defined(__HIPCC__)
     // sm_90+: a cluster of CL_N CTAs per query for the calls of a few queries (decode windows); the same ids.
     // STRATA_QSA_CLUSTER=0: the one-CTA kernels below
@@ -5544,12 +5555,12 @@ int64_t qsa_topk_multi_scratch_ints(int64_t nq) {
 #endif
 }
 
-void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+void qsa_block_topk_long(float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                          const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, int32_t* multi_scratch) {
 #if STRATA_SELECT_LONG_BUILT
     // several CTAs per query through the caller's scratch (decode calls: no active count, a few queries)
     static const bool old = std::getenv("STRATA_TOPK_OLD") != nullptr;
-    if (nq > 0 && multi_scratch != nullptr && !old && active_blocks <= 0 && nq <= MT_MAXQ && s.idx_block == R &&
+    if (nq > 0 && multi_scratch != nullptr && !old && qsa_swa_blocks == 0 && active_blocks <= 0 && nq <= MT_MAXQ && s.idx_block == R &&
         cap >= qsa_selection_width(kTopkMaxCells, s)) {
         const int mode = topk_multi_mode();
         if ((mode == 1 || (mode == 2 && max_blocks > (int64_t) TK_T * TK_PER)) &&
@@ -8098,6 +8109,7 @@ int qsa_two_pass_f16_mode() {
 bool qsa_two_pass_f16_on() { return qsa_two_pass_f16_mode() > 0; }
 
 bool qsa_two_pass_on() {
+    if (qsa_swa_blocks > 0) return false;
     static two_pass::RequestStatus status_tp(std::getenv("STRATA_SELECT_TWO_PASS"));
     two_pass::RequestStatus& status_f16 = tp_f16_status();
     if (status_f16.requested()) {
@@ -9921,6 +9933,7 @@ bool qsa_block_select_lsa(const float* pooled, const float* dead, const float* q
                           void* stream, int64_t active_blocks, void* scratch, uint64_t scratch_bytes,
                           int64_t pooled_prep_blocks) {
     if (nq <= 0) return true;
+    if (qsa_swa_blocks > 0) return false;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R ||
         cap < qsa_selection_width(kTopkMaxCells, s) || !pooled || !dead || !q_idx || !steps || !ids) {
         return false;
@@ -12043,7 +12056,7 @@ void qsa_block_scores(const float* w,const float* d,const float* q,const int32_t
                       const QsaShapes& s,float* out,void* stream,int64_t active) {
     qsa_block_scores(execution::PolicyBinding::get().selector,w,d,q,st,n,b,s,out,stream,active);
 }
-void qsa_block_topk(const float* in,const int32_t* st,int64_t n,int64_t b,int64_t cap,
+void qsa_block_topk(float* in,const int32_t* st,int64_t n,int64_t b,int64_t cap,
                     const QsaShapes& s,int32_t* out,void* stream,int64_t active) {
     qsa_block_topk(execution::PolicyBinding::get().selector,in,st,n,b,cap,s,out,stream,active);
 }

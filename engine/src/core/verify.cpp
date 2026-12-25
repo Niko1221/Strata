@@ -335,6 +335,7 @@ inline int64_t select_long_at() {
 // Called for a single stage. Check the opt-in threshold and pins before querying the device.
 inline int64_t adaptive_split_topk_at(int device, int64_t capacity) {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    if (strata::kernels::qsa_swa_blocks > 0) return 0;
     const char* value = std::getenv("STRATA_TOPK_SPLIT_AT");
     if (!value || !strata::core::q4_opt_enabled() || strata::emulated_cc()) return 0;
     const int64_t at = qsa_split_threshold(value, capacity, std::getenv("STRATA_TOPK_SPLIT"),

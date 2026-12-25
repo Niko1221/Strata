@@ -280,7 +280,7 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
 /// the row's score onto its cells.  The reference's Relu is PER HEAD, so the dots cannot be summed first.
 __global__ void qsa_index_kernel(const float* __restrict__ pooled,
                                  const float* __restrict__ q_idx, const float* __restrict__ bias,
-                                 int idx_n_head, int idx_dim, long long r,
+                                 int idx_n_head, int idx_dim, long long r, int swa_blocks,
                                  const int32_t* __restrict__ step, float* __restrict__ cell_scores) {
     const long long n_bid = (long long) __ldg(step + kStepNBid);
     const long long n_kv = (long long) __ldg(step + kStepNKv);
@@ -316,6 +316,7 @@ __global__ void qsa_index_kernel(const float* __restrict__ pooled,
     // a finite +1e9 bias before top-k.  Read the current step on every replay:
     // the spare row becomes an ordinary block as soon as its fourth cell arrives.
     float sc = (float) score;
+    if (b < n_bid && b >= n_bid - swa_blocks) sc += 1e9f;
     if (b == n_bid && n_kv % r != 0) sc += 1e9f;
     for (long long j = lo; j < hi; ++j) cell_scores[j] = sc;
 }
@@ -669,7 +670,7 @@ void qsa_index_step(const float* pooled, const float* q_idx, const float* bias, 
     // `b > n_bid`, so the surplus blocks cost a launch and nothing else.
     const int threads = 32 * (int) s.idx_n_head;
     qsa_index_kernel<<<(unsigned) max_blocks, threads, 0, (cudaStream_t) stream>>>(
-        pooled, q_idx, bias, (int) s.idx_n_head, (int) s.idx_dim, s.idx_block, step, cell_scores);
+        pooled, q_idx, bias, (int) s.idx_n_head, (int) s.idx_dim, s.idx_block, qsa_swa_blocks, step, cell_scores);
     check_launch("qsa_index");
     if (stream == nullptr) check_sync("qsa_index");
 }
