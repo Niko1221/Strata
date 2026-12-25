@@ -10,7 +10,7 @@
  * route change while idle), never a way to implement Stop.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { externalEnvironment } from '../external-env.mjs';
 import { utf8Script } from '../powershell-utf8.mjs';
@@ -78,6 +78,12 @@ export function resolveHarness({ env = process.env, componentsDir = null, bundle
     return { ok: true, dir, bin, version };
   }
   return { ok: false, reason: `The agent component was not found at ${candidates.join(' or ')}. Install or repair it.` };
+}
+
+// Windows Node 24.12.0 can leave non-ASCII paths behind after rmSync (Strata #7633).
+// These records are files. A direct unlink tolerates only an already missing record.
+export function removeRecordFile(path) {
+  try { unlinkSync(path); } catch (error) { if (error?.code !== 'ENOENT') throw error; }
 }
 
 export class HarnessProcess {
@@ -154,7 +160,7 @@ export class HarnessProcess {
       setTimeout(() => { if (!this.exited) child.kill('SIGKILL'); }, graceMs).unref();
     }
     await Promise.race([done, new Promise(r => setTimeout(r, graceMs + 2000))]);
-    if (this.pidFile) rmSync(this.pidFile, { force: true });
+    if (this.pidFile) removeRecordFile(this.pidFile);
   }
 }
 
@@ -178,7 +184,7 @@ export function stopStaleAgent(pidFile) {
   if (!existsSync(pidFile)) return null;
   let pid = null;
   try { pid = Number(JSON.parse(readFileSync(pidFile, 'utf8')).pid); } catch { /* unreadable record */ }
-  rmSync(pidFile, { force: true });
+  removeRecordFile(pidFile);
   const cmd = commandLineOf(pid);
   if (!cmd || !/lib[\\/]bin\.js/.test(cmd) || !/--profile web/.test(cmd)) return null;
   if (process.platform === 'win32') taskkillTree(pid);
