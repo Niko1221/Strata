@@ -8579,6 +8579,8 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
         : 0;
 
     int chunk_cap = impl_->solo_prefill_chunk_cap();
+    CudaEventGuard pp2_done[2];
+    int pp2_chunks = -1;
     if (impl_->model.num_gpus == 2 && !impl_->paged_batch_active &&
         impl_->ws[0].sm_major == 8 && impl_->ws[0].sm_minor == 6) {
         // Pipeline-parallel 2x GPU overlap: micro-chunk at 1024 when >= 2048 prompt tokens remain.
@@ -8586,6 +8588,9 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
         const int rem_prompt = n_prompt - (pos0_override >= 0 ? 0 : cached);
         if (rem_prompt >= 2 * kPp2MicroChunk) {
             chunk_cap = std::min(chunk_cap, kPp2MicroChunk);
+            pp2_done[0].create(1, cudaEventDisableTiming);
+            pp2_done[1].create(1, cudaEventDisableTiming);
+            pp2_chunks = 0;
         }
     }
     bool prefill_argmax_ready = false;
@@ -8625,7 +8630,18 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                     impl_->h_out_ids.get(), impl_->ws[td].argmax_ids,
                     sizeof(int32_t), cudaMemcpyDeviceToHost, impl_->ws[td].stream));
             }
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[td].stream));
+            int done = off + chunk;
+            if (pp2_chunks >= 0 && !is_last && (!need_taps || impl_->model.draft_device == td)) {
+                // Wait one chunk behind: a full sync here would idle GPU 0 while GPU 1 finishes this chunk.
+                GLIMMER_CUDA_CHECK(cudaEventRecord(pp2_done[pp2_chunks & 1].get(), impl_->ws[td].stream));
+                if (pp2_chunks > 0) {
+                    GLIMMER_CUDA_CHECK(cudaEventSynchronize(pp2_done[(pp2_chunks - 1) & 1].get()));
+                }
+                ++pp2_chunks;
+                done = off;
+            } else {
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[td].stream));
+            }
             if (is_last && greedy_fast) {
                 prefill_argmax_tok = impl_->h_out_ids.get()[0];
                 prefill_argmax_ready = true;
@@ -8635,7 +8651,11 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[impl_->model.draft_device].stream));
             }
             const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
-            if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
+            if (!on_prefill(done, n_prompt, elapsed_ms)) {
+                if (pp2_chunks > 0) {
+                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[0].stream));
+                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[1].stream));
+                }
                 stats.pp_s = now_sec() - t_setup_done;
                 stats.wall_s = now_sec() - t_start;
                 return {};
