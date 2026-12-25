@@ -384,7 +384,7 @@ def kq_backends(build, components=None) -> tuple:
 
 def offered_builds(backend=None, components=None, ram_gb=None, *, env: dict | None = None) -> tuple:
     """The builds this backend's engine can run, in the order the lists show them: the .strata tiers whose program the package holds, then the UD GGUF builds (their program, `strata`, is in every package)."""
-    ggufs = tuple(g for g in GGUF_BUILDS if not gsq_hidden(g, backend, components))          # the GSQ-RCO builds: only where the engine's kernels take their types
+    ggufs = tuple(g for g in GGUF_BUILDS if GGUF_QUANTS.get(g, {}).get("menu", True) is not False and not gsq_hidden(g, backend, components))          # C1: hidden ("menu": False) rows are known/adoptable but not added to menus
     if str(backend or "").lower() == "metal" and not engine_has("metal_q5_q8", components):
         ggufs = tuple(g for g in ggufs if g not in METAL_NEW_ENGINE_QUANTS and not metal_ud_hidden(g, backend, ram_gb, components))          # the released Metal engine: Q8_K_XL gives NaN, Q5 / Q6 and a quant that streams stop (0.1.74.1 fixes both)
     tiers = tuple(b for b in BUILDS if package_has_program(program_for(b, backend, env=env, components=components), backend, components))
@@ -1943,6 +1943,37 @@ GGUF_QUANTS = {
                                    "ple_extra": ("BF16",), "ple_options": ("BF16",), "credit": "abliterated by Abiray from ISTA-DASLab GSQ-RCO Q4_K_S",
                                    "shard1": ("Qwen4-35B-A3B-Uncensored-GSQ-RCO-Q4_K_S-00001-of-00002.gguf", 21_058_601_312, "de83b22e482e4c86be8ced560180c8e177bca1e5a4c06b07ba148cc7d8d47c89"),
                                    "remote": "Qwen4-35B-A3B-Uncensored-GSQ-RCO-Q4_K_S-00001-of-00002.gguf"},
+    # C1 (Wave 1): 15 additional official Unsloth builds at GGUF_REVISION 252c8a4e (menu: False so menus stay compact; known/adoptable via --model / --gguf-dir).
+    "UD-IQ1_S": {"title": "UD-IQ1_S (Unsloth GGUF)", "hint": "ultra-compact 1-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 11.6, "extra_gb": 11.0, "ple": "IQ4_NL", "backends": ("cuda", "hip", "sycl"),
+                 "shard1": ("Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", 9_752_076_384, "4356054864a5999aabbf931e13198f0c05bc3e9a65f95ab625caa412a2ce25ee")},
+    "UD-IQ1_M": {"title": "UD-IQ1_M (Unsloth GGUF)", "hint": "compact 1-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 12.5, "extra_gb": 12.0, "ple": "IQ4_NL",
+                 "shard1": ("Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf", 10_825_818_208, "0853d8fb30bf39283ae641ace1a882db3525618c7a3e08c0dd56c9d4655810fe")},
+    "UD-IQ2_XXS": {"title": "UD-IQ2_XXS (Unsloth GGUF)", "hint": "compact 2-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 13.5, "extra_gb": 13.5, "ple": "IQ4_NL",
+                   "shard1": ("Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf", 11_876_524_128, "a3279790ac5ed52479275f9d7877f473f98261620541184d51a46d4414e2cc3b")},
+    "UD-IQ2_XS": {"title": "UD-IQ2_XS (Unsloth GGUF)", "hint": "compact 2-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 14.6, "extra_gb": 14.5, "ple": "IQ4_NL",
+                  "shard1": ("Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf", 12_954_108_000, "790e2aa968be66f52fd0a0c0d34d41f7f4c1695e63bdb6e72212027076a2b155")},
+    "UD-IQ2_S": {"title": "UD-IQ2_S (Unsloth GGUF)", "hint": "2-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 15.6, "extra_gb": 15.5, "ple": "IQ4_NL",
+                 "shard1": ("Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf", 14_020_075_616, "b3564a9210e118b22a3062d741ab28a8e1038f6a94ae9b8e0ae3217cb368f8c4")},
+    "UD-IQ2_M": {"title": "UD-IQ2_M (Unsloth GGUF)", "hint": "2-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 16.5, "extra_gb": 16.5, "ple": "IQ4_NL",
+                 "shard1": ("Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf", 15_092_736_096, "8d1e8959bfc6d8311ddb67caf71b3334fccff0d74550abccf89b92babd1327cd")},
+    "UD-Q2_K_XL": {"title": "UD-Q2_K_XL (Unsloth GGUF)", "hint": "2-bit K-quant Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 17.5, "extra_gb": 17.5, "ple": "IQ4_NL",
+                   "shard1": ("Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf", 16_161_538_144, "f24fad17c2c44302e95b501338790ab60b71da283e91460c4222a420cf01d406")},
+    "UD-IQ3_S": {"title": "UD-IQ3_S (Unsloth GGUF)", "hint": "3-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 19.5, "extra_gb": 19.5, "ple": "IQ4_NL",
+                 "shard1": ("Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf", 18_288_935_008, "f90fbe8b2910dab37fb5302320f68282c760370834011f3b914f07641f02380b")},
+    "UD-Q3_K_XL": {"title": "UD-Q3_K_XL (Unsloth GGUF)", "hint": "3-bit K-quant Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 20.5, "extra_gb": 21.0, "ple": "IQ4_NL",
+                   "shard1": ("Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf", 19_360_743_520, "8f74f0d5a9dda914c5dc2046249002d529cdbb84155559514921779d68b61810")},
+    "UD-IQ4_NL": {"title": "UD-IQ4_NL (Unsloth GGUF)", "hint": "4-bit IQ4_NL Unsloth build (#8340)", "menu": False, "top1": None, "kl": None, "vram_min_gib": 22.5, "extra_gb": 23.0, "ple": "IQ4_NL",
+                  "shard1": ("Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf", 21_581_766_752, "4bf992f33edca0846495fd2ca4cf2ebd1bebca039447bebeb0d990d816b6d119")},
+    "UD-Q4_K_S": {"title": "UD-Q4_K_S (Unsloth GGUF)", "hint": "4-bit K-quant Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 23.5, "extra_gb": 24.0, "ple": "IQ4_NL",
+                  "shard1": ("Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf", 22_655_508_576, "abc32169ddeeec56f2a246a9372d2456ffe03073b5ef0fd901a9f38fe77f3080")},
+    "UD-Q5_K_S": {"title": "UD-Q5_K_S (Unsloth GGUF)", "hint": "5-bit K-quant Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 26.2, "extra_gb": 27.5, "ple": "Q5_1",
+                  "shard1": ("Qwen4-35B-A3B-UD-Q5_K_S-00001-of-00002.gguf", 25_898_205_792, "e65c5fe755ffb60147fd533a185d310a0a25d09237537dd8081a0d8595401f46")},
+    "UD-Q5_K_M": {"title": "UD-Q5_K_M (Unsloth GGUF)", "hint": "5-bit K-quant Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 27.4, "extra_gb": 28.5, "ple": "Q5_1",
+                  "shard1": ("Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf", 27_017_822_816, "c771c1adb2327a9948a272853e727b2e416a2e8f05b1f2dd4dfc73a9cb05db5d")},
+    "UD-Q6_K": {"title": "UD-Q6_K (Unsloth GGUF)", "hint": "6-bit K-quant Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 29.1, "extra_gb": 31.0, "ple": "Q8_0",
+                "shard1": ("Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf", 29_186_981_984, "7a514ffeccea084e8e3713aac9b63f0df1d14c39b2aa806b845ae2645d4d550a")},
+    "Q8_0": {"title": "Q8_0 (Unsloth GGUF)", "hint": "8-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 37.5, "extra_gb": 40.5, "ple": "Q8_0",
+             "shard1": ("Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf", 38_232_743_776, "6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04")},
 }
 #: the PLE tables an ISTA build also reads (row key "ple_extra"): name -> (bytes, sha256, the path in ISTA's repo).  The engine takes BF16 (engine/src/kernels/ngram.cpp kPleFormats); Strata never downloads it.
 GGUF_PLE_EXTRA = {"BF16": ("Qwen4-35B-A3B-ngram-BF16.gguf", 40_960_917_696, "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49", "ngram/Qwen4-35B-A3B-ngram-BF16.gguf")}

@@ -47,8 +47,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: backends-${{ github.ref }}
-  cancel-in-progress: true
+  group: backends-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || 'pr' }}
+  cancel-in-progress: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
 
 env:
   CCACHE_DIR: ${{ github.workspace }}/.ccache
