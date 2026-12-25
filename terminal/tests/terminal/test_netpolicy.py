@@ -406,8 +406,7 @@ class TunnelReuse(Base):
     def test_two_consecutive_requests_set_tunnel_once(self):
         tunnel_calls = []
         pool = N._reuse_pool()
-        host = "origin.example.com"
-        pool.pop(host, None)
+        pool.clear()
         try:
             mixin = N._ReuseMixin()
             mixin._debuglevel = 0
@@ -424,7 +423,112 @@ class TunnelReuse(Base):
             self.assertEqual(tunnel_calls, ["proxy.example.com"],
                              "the tunnel is set up once (first request), not re-set on the reused established connection")
         finally:
-            pool.pop(host, None)
+            pool.clear()
+
+    def test_different_tunnel_targets_behind_same_proxy_do_not_share_connection(self):
+        """Regression for #11494: HTTPS 302 redirects behind HTTPS_PROXY share req.host (the proxy)
+        while changing req._tunnel_host (github.com -> release-assets.githubusercontent.com). Each
+        tunnel target must get its own pooled connection while repeated requests to the same target
+        still reuse it."""
+        tunnel_calls = []
+        dispatched = []
+
+        class _Resp:
+            url = "https://example.invalid/f"; reason = "OK"; status = 200
+            def read(self, *a):
+                return b"body"
+
+        class FakeConn:
+            def __init__(self, host=None, timeout=None, **k):
+                self.host = host
+                self.sock = None
+                self.timeout = timeout
+                self.tunnel_target = None
+            def set_tunnel(self, host, headers=None):
+                tunnel_calls.append(host)
+                self.tunnel_target = host
+                self.sock = object()
+            def set_debuglevel(self, level):
+                pass
+            def request(self, method, selector, *a, **k):
+                dispatched.append((self.host, self.tunnel_target, selector))
+            def getresponse(self):
+                return _Resp()
+
+        pool = N._reuse_pool()
+        pool.clear()
+        try:
+            mixin = N._ReuseMixin()
+            mixin._debuglevel = 0
+
+            req1 = urllib.request.Request("https://github.com/Niko1221/Strata/releases/download/v0.2.42/strata-feed.json")
+            req1.set_proxy("127.0.0.1:7897", "https")
+            req1._tunnel_host = "github.com:443"
+            req1.timeout = 10.0
+            r1 = mixin.do_open(FakeConn, req1)
+            r1.close()
+
+            req2 = urllib.request.Request("https://release-assets.githubusercontent.com/asset/123")
+            req2.set_proxy("127.0.0.1:7897", "https")
+            req2._tunnel_host = "release-assets.githubusercontent.com:443"
+            req2.timeout = 10.0
+            r2 = mixin.do_open(FakeConn, req2)
+            r2.close()
+
+            req3 = urllib.request.Request("https://github.com/Niko1221/Strata/releases/download/v0.2.42/strata-feed.json.sig")
+            req3.set_proxy("127.0.0.1:7897", "https")
+            req3._tunnel_host = "github.com:443"
+            req3.timeout = 10.0
+            r3 = mixin.do_open(FakeConn, req3)
+            r3.close()
+
+            self.assertEqual(tunnel_calls, ["github.com:443", "release-assets.githubusercontent.com:443"])
+            self.assertEqual(dispatched, [
+                ("127.0.0.1:7897", "github.com:443", "/Niko1221/Strata/releases/download/v0.2.42/strata-feed.json"),
+                ("127.0.0.1:7897", "release-assets.githubusercontent.com:443", "/asset/123"),
+                ("127.0.0.1:7897", "github.com:443", "/Niko1221/Strata/releases/download/v0.2.42/strata-feed.json.sig"),
+            ])
+        finally:
+            pool.clear()
+
+    def test_http_and_https_to_same_host_do_not_share_connection(self):
+        created = []
+
+        class _Resp:
+            url = "http://example.invalid/f"; reason = "OK"; status = 200
+            def read(self, *a):
+                return b"body"
+
+        def make_conn(label):
+            class FakeConn:
+                def __init__(self, host=None, timeout=None, **k):
+                    created.append((label, host))
+                    self.sock = object()
+                    self.timeout = timeout
+                def set_debuglevel(self, level):
+                    pass
+                def request(self, *a, **k):
+                    pass
+                def getresponse(self):
+                    return _Resp()
+            return FakeConn
+
+        pool = N._reuse_pool()
+        pool.clear()
+        try:
+            mixin = N._ReuseMixin()
+            mixin._debuglevel = 0
+            r_http = urllib.request.Request("http://example.com:8080/a")
+            r_http.timeout = 10.0
+            mixin.do_open(make_conn("http"), r_http).close()
+
+            r_https = urllib.request.Request("https://example.com:8080/b")
+            r_https.timeout = 10.0
+            mixin.do_open(make_conn("https"), r_https).close()
+
+            self.assertEqual(created, [("http", "example.com:8080"), ("https", "example.com:8080")])
+        finally:
+            pool.clear()
 
 
 if __name__ == "__main__":
