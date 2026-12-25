@@ -794,6 +794,50 @@ void test_sampling_top_k() {
            !shortlist(logits.data(), 16, 16, 1.f, fast));
 }
 
+void test_bmg_draft_conv(sycl::queue& q) {
+    constexpr int H = 6656, T = 16, M = (T + 1) * H;
+    std::vector<float> source(5 * M);
+    std::mt19937 gen(1224);
+    for (float& v : source) v = (static_cast<int>(gen() % 4096) - 2048) / 1024.0f;
+    auto* x = sycl::aligned_alloc_device<float>(256, source.size(), q);
+    auto* delta = x + M;
+    auto* base = delta + M;
+    auto* w = base + M;
+    auto* res = w + M;
+    auto* dst = sycl::aligned_alloc_device<float>(256, M, q);
+    auto* q8 = sycl::aligned_alloc_device<Q81BlockRaw>(256, M / 32, q);
+    // Row 17 selects the fallback. The convolution reads only current and
+    // preceding rows, so the first 16 results must be unchanged.
+    auto run = [&](int rows, int stage) {
+        q.memcpy(x, source.data(), source.size() * sizeof(float));
+        q.memset(dst, 0xff, M * sizeof(float));
+        q.memset(q8, 0xff, M / 32 * sizeof(Q81BlockRaw));
+        const int first = stage == 2 ? 1 : 0;
+        if (stage == 0) {
+            launch_dflash_conv_q8_1(q, x, delta, base, nullptr, q8, rows, H, 0);
+        } else {
+            launch_dflash_conv_add_rmsnorm_q8_1(q, res, x, delta, base, w, dst, first ? q8 : nullptr,
+                                                 rows, H, 1, 1e-6f, first);
+        }
+        const size_t before = T * H * sizeof(float);
+        const size_t after = (T - first) * H * sizeof(float);
+        const size_t packed = (T - first) * H / 32 * sizeof(Q81BlockRaw);
+        std::vector<uint8_t> out(before + after + packed);
+        q.memcpy(out.data(), res, before);
+        q.memcpy(out.data() + before, dst, after);
+        q.memcpy(out.data() + before + after, q8, packed).wait_and_throw();
+        return out;
+    };
+    for (int stage : {0, 1, 2}) {
+        const auto ref = run(T + 1, stage);
+        report(stage == 0 ? "draft_conv_q8_exact" : stage == 1 ? "draft_conv_add_norm_exact" :
+               "draft_conv_add_norm_q8_exact", run(T, stage) == ref);
+    }
+    sycl::free(q8, q);
+    sycl::free(dst, q);
+    sycl::free(x, q);
+}
+
 void test_solo_attention(sycl::queue& q) {
     const int n_head = 32, head_dim = 128;
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
@@ -1015,6 +1059,7 @@ int main(int argc, char** argv) {
     test_bitplane_head(q, tbl);
     test_dflash_selector_parity(q);
     test_sampling_top_k();
+    test_bmg_draft_conv(q);
     test_solo_attention(q);
 
     if (do_spills) {

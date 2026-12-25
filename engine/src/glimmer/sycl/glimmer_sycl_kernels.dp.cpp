@@ -2183,10 +2183,15 @@ void launch_dflash_conv_q8_1(sycl::queue& q, const float* x, const float* delta,
     constexpr int kWarps = 8;
     constexpr int kWg = kWarps * 32;
     const int n_blks = H >> 5;
-    q.parallel_for<KDflashConvQ81>(sycl::nd_range<1>(static_cast<size_t>(rows) * kWg, kWg),
+    // The quantization blocks are independent. Let each workgroup handle
+    // eight blocks of a row instead of serializing all 208 in the same group.
+    const int parts = H == 6656 && rows == 16 && out_q8_1 && !out_f32 &&
+                      sycl_rt::device_info(sycl_rt::current_device()).is_bmg ? 26 : 1;
+    q.parallel_for<KDflashConvQ81>(sycl::nd_range<1>(static_cast<size_t>(rows) * kWg * parts, kWg),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
             auto sg = it.get_sub_group();
-            const int b = static_cast<int>(it.get_group(0));
+            const int group = it.get_group_linear_id();
+            const int b = group / parts;
             const int tid = static_cast<int>(it.get_local_id(0));
             const int warp = tid >> 5;
             const int lane = tid & 31;
@@ -2196,7 +2201,7 @@ void launch_dflash_conv_q8_1(sycl::queue& q, const float* x, const float* delta,
             const float* bk_prev = bk_cur + H;
             const bool emit_q8 = (out_q8_1 != nullptr && (H & 31) == 0);
 
-            for (int blk = warp; blk < n_blks; blk += kWarps) {
+            for (int blk = (group % parts) * kWarps + warp; blk < n_blks; blk += parts * kWarps) {
                 const int c = (blk << 5) + lane;
                 const int g = c >> 4;
                 const float a = (bk_cur[c] + delta_b[g]) * x[row_off + c];
@@ -2208,11 +2213,79 @@ void launch_dflash_conv_q8_1(sycl::queue& q, const float* x, const float* delta,
         });
 }
 
+// Preserve the eight subgroup sums and both the residual and
+// normalization order. Reuse the updated residual in registers.
+class KBmgDraftConvNorm;
+static void launch_bmg_draft_conv_norm(sycl::queue& q, float* res, const float* branch, const float* delta,
+                                        const float* base, const float* norm_w, float* out, Q81BlockRaw* q8,
+                                        int rows, int side, float eps, int first) {
+    constexpr int H = 6656, WG = 256, Count = H / WG;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sums(8, h);
+        h.parallel_for<KBmgDraftConvNorm>(sycl::nd_range<1>(static_cast<size_t>(rows) * WG, WG),
+#if GLIMMER_HAVE_GRF_PROP
+            sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
+#endif
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                const auto sg = it.get_sub_group();
+                const int tid = it.get_local_linear_id();
+                const int row = it.get_group_linear_id();
+                const int lane = tid & 31, warp = tid >> 5;
+                const float* coeff = delta + row * 1664 + side * 832;
+                const float* w = base + side * 2 * H;
+                float tmp[Count], old[Count], weight[Count];
+#pragma unroll
+                for (int j = 0; j < Count; ++j) {
+                    const int c = tid + j * WG;
+                    old[j] = res[row * H + c];
+                }
+                float ss = 0.0f;
+#pragma unroll
+                for (int j = 0; j < Count; ++j) {
+                    const int c = tid + j * WG;
+                    const int i = row * H + c;
+                    const float a = (w[c] + coeff[c / 16]) * branch[i];
+                    const float p = row ? (w[H + c] + coeff[416 + c / 16]) * branch[i - H] : 0.0f;
+                    const float v = old[j] + (a + p);
+                    tmp[j] = v;
+                    res[i] = v;
+                    ss = sycl::fma(v, v, ss);
+                }
+                if (row < first) return;
+                // Load the scale after consuming old[] to keep the two vectors' live ranges disjoint.
+#pragma unroll
+                for (int j = 0; j < Count; ++j) weight[j] = norm_w[tid + j * WG];
+                ss = sg32_sum(sg, ss);
+                if (lane == 0) sums[warp] = ss;
+                it.barrier(sycl::access::fence_space::local_space);
+                if (warp == 0) {
+                    float sum = lane < 8 ? sums[lane] : 0.0f;
+                    sum = sg32_sum(sg, sum);
+                    if (lane == 0) sums[0] = sycl::rsqrt(sum / H + eps);
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                const float inv = sums[0];
+#pragma unroll
+                for (int j = 0; j < Count; ++j) {
+                    const int c = tid + j * WG;
+                    out[(row - first) * H + c] = tmp[j] * inv * weight[j];
+                }
+            });
+    });
+    if (q8) launch_quantize_q8_1_sg32(q, out, q8, (rows - first) * H);
+}
+
 void launch_dflash_conv_add_rmsnorm_q8_1(sycl::queue& q, float* res_io, const float* branch,
                                          const float* delta, const float* base, const float* norm_w,
                                          float* out_norm, Q81BlockRaw* out_q8_1,
                                          int rows, int H, int side, float eps, int norm_row_start) {
     if (rows <= 0 || H <= 0) return;
+    if (rows == 16 && H == 6656 && side == 1 && norm_w && out_norm &&
+        (norm_row_start == 0 || norm_row_start == 1) && sycl_rt::device_info(sycl_rt::current_device()).is_bmg) {
+        launch_bmg_draft_conv_norm(q, res_io, branch, delta, base, norm_w, out_norm, out_q8_1,
+                                   rows, side, eps, norm_row_start);
+        return;
+    }
     constexpr int kWarps = 8;
     constexpr int kWg = kWarps * 32;
     const int n_blks = H >> 5;
