@@ -121,6 +121,100 @@ __global__ void __launch_bounds__(kThreads) bf16_mv_kernel(const BfJobs J) {
         }
 }
 
+// Multi-column BF16 GEMV (NC >= 2, VEC): stages KT*256 activations per CTA into bank-conflict-free shared memory
+// and computes NR output rows per warp (each row unpacks its 8 BF16 weights once across all NC columns).
+template <int NC, int NR, int KT>
+__global__ void __launch_bounds__(kThreads) bf16_mv_sm_kernel(const BfJobs J) {
+    constexpr int STEP = KT * 256;
+    const BfJob& b = J.j[blockIdx.y];
+    const int row_base = blockIdx.x * (kWarps * NR);
+    if (row_base >= b.n) return;
+    __shared__ __align__(16) float4 sm_x[NC][KT * 2][34];
+
+    const int tid = (int) threadIdx.x;
+    const int wp = tid >> 5, lane = tid & 31;
+    const int row0 = row_base + wp * NR;
+
+    float acc[NR][NC];
+#pragma unroll
+    for (int r = 0; r < NR; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
+
+    for (int i0 = 0; i0 < b.k; i0 += STEP) {
+        const int rem_f4 = min(STEP >> 2, (b.k - i0) >> 2);
+        if (KT == 2 && rem_f4 == 128) {
+            const int tot = b.ncol * 128;
+            for (int idx = tid; idx < tot; idx += kThreads) {
+                const int c = idx >> 7, f = idx & 127;
+                sm_x[c][(f >> 6) * 2 + (f & 1)][(f & 63) >> 1] =
+                    __ldg((const float4*) (b.x + (size_t) c * b.xcs + i0) + f);
+            }
+        } else if (rem_f4 == 64) {
+            const int tot = b.ncol * 64;
+            for (int idx = tid; idx < tot; idx += kThreads) {
+                const int c = idx >> 6, f = idx & 63;
+                sm_x[c][f & 1][f >> 1] = __ldg((const float4*) (b.x + (size_t) c * b.xcs + i0) + f);
+            }
+        } else {
+            const int tot = b.ncol * rem_f4;
+            for (int idx = tid; idx < tot; idx += kThreads) {
+                const int c = idx / rem_f4, f = idx - c * rem_f4;
+                sm_x[c][(f >> 6) * 2 + (f & 1)][(f & 63) >> 1] =
+                    __ldg((const float4*) (b.x + (size_t) c * b.xcs + i0) + f);
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int kt = 0; kt < KT; ++kt) {
+            const int i = i0 + kt * 256 + lane * 8;
+            if (i < b.k) {
+#pragma unroll
+                for (int r = 0; r < NR; ++r) {
+                    const int row = row0 + r;
+                    if (row < b.n) {
+                        const uint4 q = __ldg((const uint4*) ((const uint16_t*) b.w + (size_t) row * b.ld + i));
+                        const float wf[8] = {__uint_as_float(q.x << 16), __uint_as_float(q.x & 0xffff0000u),
+                                             __uint_as_float(q.y << 16), __uint_as_float(q.y & 0xffff0000u),
+                                             __uint_as_float(q.z << 16), __uint_as_float(q.z & 0xffff0000u),
+                                             __uint_as_float(q.w << 16), __uint_as_float(q.w & 0xffff0000u)};
+#pragma unroll
+                        for (int c = 0; c < NC; ++c)
+                            if (c < b.ncol) {
+                                const float4 x0 = sm_x[c][kt * 2][lane];
+                                const float4 x1 = sm_x[c][kt * 2 + 1][lane];
+                                float a = acc[r][c];
+                                a = fmaf(wf[0], x0.x, a);
+                                a = fmaf(wf[1], x0.y, a);
+                                a = fmaf(wf[2], x0.z, a);
+                                a = fmaf(wf[3], x0.w, a);
+                                a = fmaf(wf[4], x1.x, a);
+                                a = fmaf(wf[5], x1.y, a);
+                                a = fmaf(wf[6], x1.z, a);
+                                a = fmaf(wf[7], x1.w, a);
+                                acc[r][c] = a;
+                            }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        const int row = row0 + r;
+        if (row >= b.n) continue;
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c < b.ncol) {
+                const float v = warp_sum(acc[r][c]);
+                if (lane == 0) b.y[(size_t) c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+            }
+    }
+}
+
 
 __global__ void q8_rows_kernel(const uint8_t* __restrict__ w, size_t ld, int k, int n, uint16_t* __restrict__ dst,
                                bool bf16) {
@@ -499,6 +593,105 @@ __global__ void __launch_bounds__(kThreads) q8_mv_kernel(const BfJobs J) {
         }
 }
 
+// Multi-column Q8_0 GEMV (NC >= 2, staged): CTA-shared bank-conflict-free sm_xq/sm_xd + single pipelined Fetch<34>
+// across NR output rows per warp (keeps register count <= 64 and eliminates redundant global/L1 activation loads).
+template <int NC, int NR>
+__global__ void __launch_bounds__(kThreads) q8_mv_sm_kernel(const BfJobs J) {
+    const BfJob& b = J.j[blockIdx.y];
+    const int row_base = blockIdx.x * (kWarps * NR);
+    if (row_base >= b.n) return;
+    __shared__ __align__(16) uint32_t stage[kWarps][32 * kQ8Bytes / 4];
+    __shared__ __align__(16) int4 sm_xq[NC][2][34];
+    __shared__ float sm_xd[NC][32];
+
+    const int tid = (int) threadIdx.x;
+    const int wp = tid >> 5, lane = tid & 31;
+    const int row0 = row_base + wp * NR;
+    const int nb = b.k / 32;
+
+    float acc[NR][NC];
+#pragma unroll
+    for (int r = 0; r < NR; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
+
+    Fetch<kQ8Bytes> F;
+    if (nb > 0 && row0 < b.n) F.load((const uint8_t*) b.w + (size_t) row0 * b.ld, 0, min(32, nb));
+
+    for (int b0 = 0; b0 < nb; b0 += 32) {
+        const int nbk = min(32, nb - b0);
+        if (nbk == 32) {
+            const int tot = b.ncol * 64;
+            for (int idx = tid; idx < tot; idx += kThreads) {
+                const int c = idx >> 6, f = idx & 63;
+                sm_xq[c][f & 1][f >> 1] = __ldg((const int4*) (b.xq + (size_t) c * b.k + (size_t) b0 * 32) + f);
+            }
+            const int totd = b.ncol * 32;
+            for (int idx = tid; idx < totd; idx += kThreads) {
+                const int c = idx >> 5, f = idx & 31;
+                sm_xd[c][f] = __ldg(b.xd + (size_t) c * nb + b0 + f);
+            }
+        } else {
+            const int n_i4 = nbk * 2, tot = b.ncol * n_i4;
+            for (int idx = tid; idx < tot; idx += kThreads) {
+                const int c = idx / n_i4, f = idx - c * n_i4;
+                sm_xq[c][f & 1][f >> 1] = __ldg((const int4*) (b.xq + (size_t) c * b.k + (size_t) b0 * 32) + f);
+            }
+            const int totd = b.ncol * nbk;
+            for (int idx = tid; idx < totd; idx += kThreads) {
+                const int c = idx / nbk, f = idx - c * nbk;
+                sm_xd[c][f] = __ldg(b.xd + (size_t) c * nb + b0 + f);
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            const int row = row0 + r;
+            if (row < b.n) {
+                F.store(stage[wp]);
+                if (r + 1 < NR && row + 1 < b.n) {
+                    F.load((const uint8_t*) b.w + (size_t) (row + 1) * b.ld, b0, nbk);
+                } else if (b0 + 32 < nb && row0 < b.n) {
+                    F.load((const uint8_t*) b.w + (size_t) row0 * b.ld, b0 + 32, min(32, nb - b0 - 32));
+                }
+                if (lane < nbk) {
+                    int v[8];
+                    const float dw = q8_words_s(stage[wp], lane, v);
+#pragma unroll
+                    for (int c = 0; c < NC; ++c)
+                        if (c < b.ncol) {
+                            const int4 xa = sm_xq[c][0][lane];
+                            const int4 xb = sm_xq[c][1][lane];
+                            int sum = __dp4a(v[0], xa.x, 0);
+                            sum = __dp4a(v[1], xa.y, sum);
+                            sum = __dp4a(v[2], xa.z, sum);
+                            sum = __dp4a(v[3], xa.w, sum);
+                            sum = __dp4a(v[4], xb.x, sum);
+                            sum = __dp4a(v[5], xb.y, sum);
+                            sum = __dp4a(v[6], xb.z, sum);
+                            sum = __dp4a(v[7], xb.w, sum);
+                            acc[r][c] = fmaf(dw * sm_xd[c][lane], (float) sum, acc[r][c]);
+                        }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        const int row = row0 + r;
+        if (row >= b.n) continue;
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c < b.ncol) {
+                const float v = warp_sum(acc[r][c]);
+                if (lane == 0) b.y[(size_t) c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+            }
+    }
+}
+
 // grid (max rows / 8, jobs): bf16_mv_kernel for MXFP4 (Q8 false) or Q8_0 (Q8 true) matrices - a lane a 32-value block
 // a step, dequantised once for the job's activations
 template <int NC, bool VEC, bool Q8>
@@ -544,6 +737,224 @@ __global__ void __launch_bounds__(kThreads) mx_mv_kernel(const BfJobs J) {
             const float v = warp_sum(acc[c]);
             if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
         }
+}
+
+// Exact register E2M1 decode via FP16 high bytes (every kvalue in {0,+-1,+-2,+-3,+-4,+-6,+-8,+-12} has low byte 0x00
+// in binary16): tmp0 = [l0, h0, l1, h1], tmp1 = [l2, h2, l3, h3], then exact conversion to float2.
+__device__ __forceinline__ void mx_e2m1_x8_raw(uint32_t q4, uint32_t& tmp0, uint32_t& tmp1) {
+    const uint32_t t0 = 0x42403C00u, t1 = 0x4A484644u, t2 = 0xC2C0BC00u, t3 = 0xCAC8C6C4u;
+    const uint32_t sel = 0x32103210u | ((q4 & 0x88888888u) >> 1);
+    const uint32_t idx0 = q4 & 0x7777u;
+    tmp0 = __byte_perm(__byte_perm(t0, t1, idx0), __byte_perm(t2, t3, idx0), sel);
+    const uint32_t idx1 = (q4 >> 16) & 0x7777u;
+    tmp1 = __byte_perm(__byte_perm(t0, t1, idx1), __byte_perm(t2, t3, idx1), sel >> 16);
+}
+__device__ __forceinline__ void mx_e2m1_unpack_f4(uint32_t tmp0, uint32_t tmp1, int hi, float2& f01, float2& f23) {
+    const uint32_t perm = hi ? 0x3414u : 0x2404u;
+    const uint32_t u01 = __byte_perm(tmp0, 0u, perm);
+    const uint32_t u23 = __byte_perm(tmp1, 0u, perm);
+    __half2 h01, h23;
+    std::memcpy(&h01, &u01, 4);
+    std::memcpy(&h23, &u23, 4);
+    f01 = __half22float2(h01);
+    f23 = __half22float2(h23);
+}
+
+// Coalesced exact-F32 MXFP4 GEMV (4-byte aligned rows, (k/32)%4 == 0, 16-byte aligned activations):
+// half-warp = 16 blocks (512 floats) per K-step, 2 half-warps/warp * NR rows/half-warp = 16*NR rows/CTA,
+// XOR-swizzled bank-conflict-free CTA-shared sm_x[NC][8][16] + coalesced uint32 weight staging.
+template <int NC, int NR>
+__global__ void __launch_bounds__(kThreads) mx_mv_hw_kernel(const BfJobs J) {
+    const BfJob& b = J.j[blockIdx.y];
+    const int row_base = blockIdx.x * (kWarps * 2 * NR);
+    if (row_base >= b.n) return;
+    __shared__ __align__(16) uint32_t stage[kWarps][2][16 * kMxBytes / 4];   // 68 uint32 per half-warp
+    __shared__ __align__(16) float4 sm_x[NC][8][16];                         // XOR-swizzled: 0 store & 0 load conflicts
+
+    const int tid = (int) threadIdx.x;
+    const int wp = tid >> 5, lane = tid & 31;
+    const int hw = lane >> 4, hl = lane & 15;
+    const int rbase = row_base + (wp * 2 + hw) * NR;
+    const int nb = b.k / kMxBlock;
+
+    float acc[NR][NC];
+#pragma unroll
+    for (int r = 0; r < NR; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
+
+    if constexpr (NC == 1 && NR == 1) {
+        const bool rok = rbase < b.n;
+        const uint8_t* w = rok ? (const uint8_t*) b.w + (size_t) rbase * b.ld : nullptr;
+        auto load_hw = [&](int b0, int nbk, uint32_t rbuf[5]) {
+            const uint32_t* src = (const uint32_t*) (w + (size_t) b0 * kMxBytes);
+            const int nw = nbk * kMxBytes / 4;
+#pragma unroll
+            for (int j = 0; j < 5; ++j) {
+                const int i = hl + 16 * j;
+                rbuf[j] = (rok && i < nw) ? __ldg(src + i) : 0u;
+            }
+        };
+        auto store_hw = [&](int nbk, const uint32_t rbuf[5]) {
+            const int nw = nbk * kMxBytes / 4;
+            uint32_t* st = stage[wp][hw];
+            __syncwarp();
+#pragma unroll
+            for (int j = 0; j < 5; ++j) {
+                const int i = hl + 16 * j;
+                if (rok && i < nw) st[i] = rbuf[j];
+            }
+            __syncwarp();
+        };
+        uint32_t pref[5];
+        if (nb > 0) load_hw(0, min(16, nb), pref);
+        for (int b0 = 0; b0 < nb; b0 += 16) {
+            const int nbk = min(16, nb - b0);
+            const int n_f4 = nbk * 8;
+            if (tid < n_f4) {
+                const int q = tid & 7, h = tid >> 3;
+                sm_x[0][q][h ^ q] = __ldg((const float4*) (b.x + (size_t) b0 * kMxBlock) + tid);
+            }
+            __syncthreads();
+            store_hw(nbk, pref);
+            if (b0 + 16 < nb) load_hw(b0 + 16, min(16, nb - b0 - 16), pref);
+            if (rok && hl < nbk) {
+                uint4 qv;
+                const float d = e8m0_half(mx_words_s(stage[wp][hw], hl, qv));
+                float dot = 0.0f;
+                const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    uint32_t t0, t1;
+                    mx_e2m1_x8_raw(qw[j], t0, t1);
+                    float2 l01, l23, h01, h23;
+                    mx_e2m1_unpack_f4(t0, t1, 0, l01, l23);
+                    mx_e2m1_unpack_f4(t0, t1, 1, h01, h23);
+                    const float4 xa = sm_x[0][j][hl ^ j];
+                    const float4 xb = sm_x[0][4 + j][hl ^ (4 + j)];
+                    dot = fmaf(l01.x, xa.x, dot);
+                    dot = fmaf(l01.y, xa.y, dot);
+                    dot = fmaf(l23.x, xa.z, dot);
+                    dot = fmaf(l23.y, xa.w, dot);
+                    dot = fmaf(h01.x, xb.x, dot);
+                    dot = fmaf(h01.y, xb.y, dot);
+                    dot = fmaf(h23.x, xb.z, dot);
+                    dot = fmaf(h23.y, xb.w, dot);
+                }
+                acc[0][0] = fmaf(d, dot, acc[0][0]);
+            }
+            __syncthreads();
+        }
+    } else {
+        for (int b0 = 0; b0 < nb; b0 += 16) {
+            const int nbk = min(16, nb - b0);
+            if (nbk == 16) {
+                const int total_f4 = b.ncol * 128;
+                for (int idx = tid; idx < total_f4; idx += kThreads) {
+                    const int c = idx >> 7, f = idx & 127;
+                    const int q = f & 7, h = f >> 3;
+                    sm_x[c][q][h ^ q] = __ldg((const float4*) (b.x + (size_t) c * b.xcs + (size_t) b0 * kMxBlock) + f);
+                }
+            } else {
+                const int n_f4 = nbk * 8, total_f4 = b.ncol * n_f4;
+                for (int idx = tid; idx < total_f4; idx += kThreads) {
+                    const int c = idx / n_f4, f = idx - c * n_f4;
+                    const int q = f & 7, h = f >> 3;
+                    sm_x[c][q][h ^ q] = __ldg((const float4*) (b.x + (size_t) c * b.xcs + (size_t) b0 * kMxBlock) + f);
+                }
+            }
+            const int nwords = nbk * kMxBytes / 4;
+            uint32_t buf[NR][5];
+#pragma unroll
+            for (int r = 0; r < NR; ++r) {
+                const int row = rbase + r;
+                const bool ok = row < b.n;
+                const uint32_t* src =
+                    ok ? (const uint32_t*) ((const uint8_t*) b.w + (size_t) row * b.ld + (size_t) b0 * kMxBytes) : nullptr;
+#pragma unroll
+                for (int j = 0; j < 5; ++j) {
+                    const int i = hl + 16 * j;
+                    buf[r][j] = (ok && i < nwords) ? __ldg(src + i) : 0u;
+                }
+            }
+            __syncthreads();
+
+            uint4 qv[NR];
+            float dv[NR];
+            uint32_t* st = stage[wp][hw];
+#pragma unroll
+            for (int r = 0; r < NR; ++r) {
+                const bool ok = (rbase + r) < b.n;
+                __syncwarp();
+#pragma unroll
+                for (int j = 0; j < 5; ++j) {
+                    const int i = hl + 16 * j;
+                    if (ok && i < nwords) st[i] = buf[r][j];
+                }
+                __syncwarp();
+                if (ok && hl < nbk) dv[r] = e8m0_half(mx_words_s(st, hl, qv[r]));
+                else {
+                    dv[r] = 0.0f;
+                    qv[r] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+
+            if (hl < nbk) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    uint32_t t0[NR], t1[NR];
+#pragma unroll
+                    for (int r = 0; r < NR; ++r) {
+                        const uint32_t word = (j == 0) ? qv[r].x : (j == 1) ? qv[r].y : (j == 2) ? qv[r].z : qv[r].w;
+                        mx_e2m1_x8_raw(word, t0[r], t1[r]);
+                    }
+#pragma unroll
+                    for (int hi = 0; hi < 2; ++hi) {
+                        float2 w01[NR], w23[NR];
+#pragma unroll
+                        for (int r = 0; r < NR; ++r) {
+                            mx_e2m1_unpack_f4(t0[r], t1[r], hi, w01[r], w23[r]);
+                            w01[r].x *= dv[r];
+                            w01[r].y *= dv[r];
+                            w23[r].x *= dv[r];
+                            w23[r].y *= dv[r];
+                        }
+                        const int q = hi * 4 + j;
+                        const int h_sw = hl ^ q;
+#pragma unroll
+                        for (int c = 0; c < NC; ++c)
+                            if (c < b.ncol) {
+                                const float4 xv = sm_x[c][q][h_sw];
+#pragma unroll
+                                for (int r = 0; r < NR; ++r) {
+                                    float a = acc[r][c];
+                                    a = fmaf(w01[r].x, xv.x, a);
+                                    a = fmaf(w01[r].y, xv.y, a);
+                                    a = fmaf(w23[r].x, xv.z, a);
+                                    a = fmaf(w23[r].y, xv.w, a);
+                                    acc[r][c] = a;
+                                }
+                            }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        const int row = rbase + r;
+        if (row >= b.n) continue;
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c < b.ncol) {
+                float v = acc[r][c];
+#pragma unroll
+                for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                if (hl == 0) b.y[(size_t) c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+            }
+    }
 }
 
 // a token's experts (grp_ptr null: group i = expert i of the plan, plan_ptr[i] its blob or 0 off the device, its one
@@ -1206,7 +1617,7 @@ bool iq_args(const x3::ExpertLayout& lay, int n_embd, int n_ff, float limit, iq:
     return true;
 }
 template <int NC>
-void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t s) {
+void mv_launch(int f, const BfJobs& J, int nj, int max_n, int max_k, bool vec, cudaStream_t s) {
     const dim3 grid((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
     if (f == 1) {
 #if defined(STRATA_METAL)
@@ -1214,32 +1625,64 @@ void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t
         if (max_n > 0 && nj > 0 &&
             ::strata::dsv41::metal_host::mx_mv((const void*) &J, nj, max_n, sizeof(BfJob), 1)) return;
 #endif
-        if (vec) strata_ds4_launch(mx_mv_kernel<NC, true, false>, grid, kThreads, 0, s, J);
-        else strata_ds4_launch(mx_mv_kernel<NC, false, false>, grid, kThreads, 0, s, J);
+        if (vec) {
+            constexpr int NR = (NC >= 2 && NC <= 8) ? 2 : 1;
+            constexpr int kRows = kWarps * 2 * NR;
+            const dim3 gmx((unsigned) ((max_n + kRows - 1) / kRows), (unsigned) nj);
+            strata_ds4_launch(mx_mv_hw_kernel<NC, NR>, gmx, kThreads, 0, s, J);
+        } else {
+            strata_ds4_launch(mx_mv_kernel<NC, false, false>, grid, kThreads, 0, s, J);
+        }
     } else if (f == 2) {   // (vec here: every row 4-byte aligned, so staged)
 #if defined(STRATA_METAL)
         if (max_n > 0 && nj > 0 &&
             ::strata::dsv41::metal_host::mx_mv((const void*) &J, nj, max_n, sizeof(BfJob), 2)) return;
 #endif
-        if (vec) strata_ds4_launch(q8_mv_kernel<NC, true>, grid, kThreads, 0, s, J);
-        else strata_ds4_launch(q8_mv_kernel<NC, false>, grid, kThreads, 0, s, J);
+        if (vec) {
+            if constexpr (NC >= 2 && NC <= 8) {
+                if ((int64_t) max_n * nj >= 3072) {
+                    const dim3 gq8((unsigned) ((max_n + kWarps * 2 - 1) / (kWarps * 2)), (unsigned) nj);
+                    strata_ds4_launch(q8_mv_sm_kernel<NC, 2>, gq8, kThreads, 0, s, J);
+                } else {
+                    strata_ds4_launch(q8_mv_sm_kernel<NC, 1>, grid, kThreads, 0, s, J);
+                }
+            } else if constexpr (NC > 8) {
+                strata_ds4_launch(q8_mv_sm_kernel<NC, 1>, grid, kThreads, 0, s, J);
+            } else {
+                strata_ds4_launch(q8_mv_kernel<NC, true>, grid, kThreads, 0, s, J);
+            }
+        } else {
+            strata_ds4_launch(q8_mv_kernel<NC, false>, grid, kThreads, 0, s, J);
+        }
     } else {
 #if defined(STRATA_METAL)
         // the BF16 matvec (vec: the rows and activations 16-byte aligned, so the 8-value step is safe)
         if (vec && max_n > 0 && nj > 0 &&
             ::strata::dsv41::metal_host::mx_mv((const void*) &J, nj, max_n, sizeof(BfJob), 0)) return;
 #endif
-        if (vec) strata_ds4_launch(bf16_mv_kernel<NC, true>, grid, kThreads, 0, s, J);
-        else strata_ds4_launch(bf16_mv_kernel<NC, false>, grid, kThreads, 0, s, J);
+        if (vec) {
+            if constexpr (NC >= 2 && NC <= 8) {
+                const dim3 gbf((unsigned) ((max_n + kWarps * 2 - 1) / (kWarps * 2)), (unsigned) nj);
+                if (max_k > 2048) strata_ds4_launch(bf16_mv_sm_kernel<NC, 2, 2>, gbf, kThreads, 0, s, J);
+                else strata_ds4_launch(bf16_mv_sm_kernel<NC, 2, 1>, gbf, kThreads, 0, s, J);
+            } else if constexpr (NC > 8) {
+                strata_ds4_launch(bf16_mv_sm_kernel<NC, 1, 1>, grid, kThreads, 0, s, J);
+            } else {
+                strata_ds4_launch(bf16_mv_kernel<NC, true>, grid, kThreads, 0, s, J);
+            }
+        } else {
+            strata_ds4_launch(bf16_mv_kernel<NC, false>, grid, kThreads, 0, s, J);
+        }
     }
 }
-void mv_set(int f, const BfJobs& J, int nj, int max_n, int max_c, bool vec, cudaStream_t s) {
+void mv_set(int f, const BfJobs& J, int nj, int max_n, int max_k, int max_c, bool vec, cudaStream_t s) {
     if (nj == 0) return;
-    if (max_c <= 1) mv_launch<1>(f, J, nj, max_n, vec, s);
-    else if (max_c <= 2) mv_launch<2>(f, J, nj, max_n, vec, s);
-    else if (max_c <= 4) mv_launch<4>(f, J, nj, max_n, vec, s);
-    else if (max_c <= 8) mv_launch<8>(f, J, nj, max_n, vec, s);
-    else mv_launch<16>(f, J, nj, max_n, vec, s);
+    if (max_c <= 1) mv_launch<1>(f, J, nj, max_n, max_k, vec, s);
+    else if (max_c <= 2) mv_launch<2>(f, J, nj, max_n, max_k, vec, s);
+    else if (max_c <= 4) mv_launch<4>(f, J, nj, max_n, max_k, vec, s);
+    else if (max_c <= 6) mv_launch<6>(f, J, nj, max_n, max_k, vec, s);
+    else if (max_c <= 8) mv_launch<8>(f, J, nj, max_n, max_k, vec, s);
+    else mv_launch<16>(f, J, nj, max_n, max_k, vec, s);
 }
 }  // namespace
 
@@ -1273,7 +1716,7 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
     }
 #endif
     BfJobs J[3] = {};   // the BF16 jobs, the MXFP4 ones, the Q8_0 ones: a launch each
-    int nj[3] = {0, 0, 0}, max_n[3] = {0, 0, 0}, max_c[3] = {1, 1, 1};
+    int nj[3] = {0, 0, 0}, max_n[3] = {0, 0, 0}, max_k[3] = {0, 0, 0}, max_c[3] = {1, 1, 1};
     bool vec[3] = {true, true, true};
     iq::MvJob IJ[x3::kMaxMvJobs];   // the low-bit ones (ds4_iq: a launch a type)
     int nij = 0;
@@ -1332,6 +1775,7 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
         b.n = m.n;
         b.ncol = q.ncol;
         max_n[f] = std::max(max_n[f], m.n);
+        max_k[f] = std::max(max_k[f], m.k);
         max_c[f] = std::max(max_c[f], q.ncol);
         const bool xa = ((uintptr_t) b.x & 15u) == 0 && (q.ncol == 1 || b.xcs % 4 == 0);
         if (f == 2) {   // the activations rounded to int8 first (each job its own rows of the scratch)
@@ -1345,12 +1789,14 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
             b.xq = QI.q[qi];
             b.xd = QI.d[qi];
             vec[f] = vec[f] && b.ld % 4 == 0 && ((uintptr_t) b.w & 3u) == 0 && (m.k / 32) % 2 == 0;
+        } else if (f == 1) {
+            vec[f] = vec[f] && xa && b.ld % 4 == 0 && ((uintptr_t) b.w & 3u) == 0 && (m.k / kMxBlock) % 4 == 0;
         } else {
-            vec[f] = vec[f] && xa && (f != 0 || (m.k % 8 == 0 && b.ld % 8 == 0 && ((uintptr_t) b.w & 15u) == 0));
+            vec[f] = vec[f] && xa && m.k % 8 == 0 && b.ld % 8 == 0 && ((uintptr_t) b.w & 15u) == 0;
         }
     }
     quant_flush(QI, s);
-    for (int f = 0; f < 3; ++f) mv_set(f, J[f], nj[f], max_n[f], max_c[f], vec[f], s);
+    for (int f = 0; f < 3; ++f) mv_set(f, J[f], nj[f], max_n[f], max_k[f], max_c[f], vec[f], s);
 #if defined(STRATA_METAL)
     if (ds4_dbg("DS4_DBG_Q8") && nj[2] > 0) {   // DBG: the Q8_0 matvec's first job against a host recompute
         ds4_metal_flush();
@@ -1561,9 +2007,9 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     check("moe_down");
 }
 
-bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
+bool win_experts_compute(const x3::WinArgs& a, cudaStream_t s, bool quant_x) {
     if (a.T < 1 || a.T > kMaxEnt || !mx_geometry("win_experts", a.k, a.n_embd, a.n_ff) || a.h == nullptr ||
-        a.part == nullptr || a.out == nullptr) {
+        a.part == nullptr) {
         std::fprintf(stderr, "ds4 gguf win_experts: not covered (T %d)\n", a.T);
         return false;
     }
@@ -1598,7 +2044,7 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
         ia.hq = sc->hq;
         ia.hd = sc->hd;
     }
-    (mx_experts(a.lay) ? q8_quant : iq_act_quant)(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
+    if (quant_x) (mx ? q8_quant : iq_act_quant)(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
     if (mx) {
 #if defined(STRATA_METAL)
         // mx_gate_up_kernel on the Metal dispatch; the launch below is the fallback
@@ -1609,7 +2055,7 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
     } else {
         iq::gate_up(ia, groups, a.T, s);
     }
-    (mx_experts(a.lay) ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);   // (rows of picks not on the device: unused)
+    (mx ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);   // (rows of picks not on the device: unused)
     if (mx) {
 #if defined(STRATA_METAL)
         // mx_down_kernel on the Metal dispatch; the launch below is the fallback
@@ -1620,6 +2066,12 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
     } else {
         iq::down(ia, groups, a.T, s);
     }
+    check("win_experts_compute");
+    return true;
+}
+
+void win_experts_finish(const x3::WinArgs& a, cudaStream_t s) {
+    if (a.T < 1 || a.out == nullptr) return;
 #if !defined(STRATA_METAL)
     // (this port's dispatches are synchronous and nothing is published to wait for: ds4_kernels.cu's wait_seq)
     if (a.wait_ptr != nullptr) strata_ds4_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val);
@@ -1642,7 +2094,16 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
                                                  c.cpu_flag, c.sh_out, c.out, c.out_stride, a.T, c.k, c.n_embd))
 #endif
     strata_ds4_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), (unsigned) a.T), 128, 0, s, c);
-    check("win_experts");
+    check("win_experts_finish");
+}
+
+bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
+    if (a.out == nullptr) {
+        std::fprintf(stderr, "ds4 gguf win_experts: not covered (T %d)\n", a.T);
+        return false;
+    }
+    if (!win_experts_compute(a, s, true)) return false;
+    win_experts_finish(a, s);
     return true;
 }
 

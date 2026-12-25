@@ -250,6 +250,57 @@ __global__ void __launch_bounds__(kThreads) finish_kernel(float* x, int len, lon
     }
 }
 
+// Fast bit-exact in-place RoPE-only path (f.w == nullptr && f.quant == 0 && f.dst == nullptr && f.pdst == nullptr):
+// touches only the rotated tail [len - f.rd, len) instead of reading/writing all `len` values (8x less traffic on d=512, rd=64).
+__global__ void __launch_bounds__(kThreads) finish_rope_only_kernel(float* __restrict__ x, int n_vec, int len,
+                                                                    long long stride, Finish f) {
+    const int pairs = f.rd >> 1;
+    const long long idx = (long long) blockIdx.x * kThreads + threadIdx.x;
+    const long long vec = idx / pairs;
+    if (vec >= n_vec) return;
+    const int i = (int) (idx - vec * pairs);
+    const int pos = f.pos + (int) (vec / f.vpp) * f.pos_step;
+    const float ang = (float) pos * f.freqs[i];
+    const float c = cosf(ang);
+    const float sn = f.inverse ? -sinf(ang) : sinf(ang);
+    float2* p = (float2*) (x + vec * stride + (len - f.rd) + 2 * i);
+    const float2 v = *p;
+    *p = make_float2(v.x * c - v.y * sn, v.x * sn + v.y * c);
+}
+
+// Fast bit-exact in-place len == 512 path for optional RoPE + FP8 (quant == 1), zero stack frame/spills.
+__global__ void __launch_bounds__(kThreads) finish_512_q1_kernel(float* __restrict__ x, long long stride, Finish f) {
+    float* v = x + (long long) blockIdx.x * stride;
+    float r[2];
+    r[0] = v[threadIdx.x];
+    r[1] = v[threadIdx.x + kThreads];
+    if (f.rd > 0) {
+        const int r0 = 512 - f.rd;
+        const int pos = f.pos + (int) (blockIdx.x / f.vpp) * f.pos_step;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int e = threadIdx.x + j * kThreads;
+            const float other = __shfl_xor_sync(0xffffffffu, r[j], 1);
+            if (e >= r0) {
+                const int i = (e - r0) >> 1;
+                const float ang = (float) pos * f.freqs[i];
+                const float c = cosf(ang);
+                const float sn = f.inverse ? -sinf(ang) : sinf(ang);
+                if (((e - r0) & 1) == 0) r[j] = r[j] * c - other * sn;
+                else r[j] = other * sn + r[j] * c;
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const float a = warp_max(fabsf(r[j]));
+        const float s = pow2_ceil(fmaxf(a, 1e-4f) * (1.0f / 448.0f));
+        r[j] = fp8_rt(fminf(fmaxf(r[j] / s, -448.0f), 448.0f)) * s;
+    }
+    v[threadIdx.x] = r[0];
+    v[threadIdx.x + kThreads] = r[1];
+}
+
 // ---------------------------------------------------------------- hyper-connections
 __global__ void __launch_bounds__(kThreads) hc_mix_kernel(const float* __restrict__ h, const float* __restrict__ fn,
                                                           int hcdim, float eps, float* __restrict__ mixes) {
@@ -1313,7 +1364,266 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_wmma_kernel(const float*
             out[((size_t) t * heads + hb + h) * kFaD + dm] = o[f][i] / dv;
         }
 }
-#endif   // STRATA_USE_HIP
+#elif !defined(STRATA_METAL)
+constexpr int kFaHeads = 16;   // heads a tile (the matrix's rows)
+constexpr int kFaKeys = 16;    // keys a tile
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+constexpr int kFaD = 512;      // the head dim
+constexpr int kFaLd = 520;     // halves a tile row (512 + 8: zero bank conflicts on ldmatrix)
+constexpr int kFaPLd = 24;     // halves a P tile row (16 + 8: zero bank conflicts on ldmatrix)
+__device__ __forceinline__ uint32_t fa_f2h2_bits(float a, float b) {
+    const __half2 h = __floats2half2_rn(a, b);
+    uint32_t r;
+    std::memcpy(&r, &h, 4);
+    return r;
+}
+__device__ __forceinline__ uint32_t fa_bf16x2_to_f16x2(uint32_t w) {
+    return fa_f2h2_bits(__uint_as_float(w << 16), __uint_as_float(w & 0xffff0000u));
+}
+// Unpack 32 kKvFp4 values (two 16-value E4M3 scale groups) directly to FP16 in __half2 SIMD (bit-exact across all
+// 16 E2M1 nibbles x all 254 finite E4M3 scales: product <= 6 * 448 = 2688, min normal >= 0.5 * 2^-9 = 2^-10).
+__device__ __forceinline__ void fa_unpack32_f16(uint4 cw, uint16_t sc2, uint4* dst) {
+    const __half h_k0 = __half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (sc2 & 0xffu), __NV_E4M3));
+    const __half h_k1 = __half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (sc2 >> 8), __NV_E4M3));
+    const __half2 k0_2 = __half2half2(h_k0);
+    const __half2 k1_2 = __half2half2(h_k1);
+    const __half2 c16384 = __half2half2(__ushort_as_half(0x7400u));   // 2^14 exact in FP16
+    const uint32_t wv[4] = {cw.x, cw.y, cw.z, cw.w};
+    uint32_t o[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const uint32_t b = wv[i >> 2] >> (8 * (i & 3));
+        const uint32_t lo_h = ((b & 8u) << 12) | ((b & 7u) << 9);
+        const uint32_t hi_h = (((b >> 4) & 8u) << 12) | (((b >> 4) & 7u) << 9);
+        const uint32_t pair_bits = lo_h | (hi_h << 16);
+        __half2 h2;
+        std::memcpy(&h2, &pair_bits, 4);
+        h2 = __hmul2(__hmul2(h2, c16384), i < 8 ? k0_2 : k1_2);
+        std::memcpy(&o[i], &h2, 4);
+    }
+    dst[0] = make_uint4(o[0], o[1], o[2], o[3]);
+    dst[1] = make_uint4(o[4], o[5], o[6], o[7]);
+    dst[2] = make_uint4(o[8], o[9], o[10], o[11]);
+    dst[3] = make_uint4(o[12], o[13], o[14], o[15]);
+}
+__device__ __forceinline__ void fa_mma_m16n8k16(float d[4], const uint32_t a[4], const uint32_t b[2], const float c[4]) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(b[0]), "r"(b[1]),
+          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
+}
+__device__ __forceinline__ void fa_ldmatrix_x4(uint32_t r[4], const void* smem_ptr) {
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(addr));
+}
+__device__ __forceinline__ void fa_ldmatrix_x4_trans(uint32_t r[4], const void* smem_ptr) {
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(addr));
+}
+#endif
+
+// CUDA sm_80+ Tensor Core sparse attention (FP16 inputs -> FP32 accumulators via mma.m16n8k16 + ldmatrix.x4[.trans]).
+// Holds Q[16][64] per warp and O[16][64] per warp completely in registers (25.2 KB SMEM -> 3 blocks/SM on sm_86),
+// overlaps 1-tile ckv prefetch with Tensor Core math, and matches HIP sparse_attn_wmma_kernel's FP16->FP32 arithmetic.
+__global__ void __launch_bounds__(kThreads, 3) sparse_attn_wmma_cuda_kernel(const float* __restrict__ q,
+                                                                            const uint16_t* __restrict__ win,
+                                                                            const uint8_t* __restrict__ ckv,
+                                                                            const int* __restrict__ sel, int sel_stride,
+                                                                            AttnRows ar, const float* __restrict__ sink,
+                                                                            int heads, float scale, float* __restrict__ out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) uint16_t ks[kFaKeys * kFaLd];
+    __shared__ __align__(8) float part[8][kFaHeads][kFaKeys];
+    __shared__ __align__(16) uint16_t ps[kFaHeads][kFaPLd];
+    __shared__ float m_run[kFaHeads], den[kFaHeads], ts[kFaHeads];
+
+    const int tid = (int) threadIdx.x;
+    const int wp = tid >> 5, lane = tid & 31;
+    const int gid = lane >> 2, tid4 = lane & 3;
+    const int t = blockIdx.y, hb = blockIdx.x * kFaHeads;
+    int n_win, n_sel, w0;
+    if (ar.gen) {
+        const long long ta = ar.t0 + t, pa = ar.p0 + ta;
+        const long long first = max((long long) ar.win - ar.p0, ta + 1);
+        w0 = (int) first;
+        n_win = (int) (ar.win + ta - first + 1);
+        n_sel = ar.R > 0 ? (int) min((long long) ar.kcap, (pa + 1) / ar.R) : 0;
+    } else {
+        n_win = ar.nwin[t], n_sel = ar.nsel[t], w0 = ar.win0[t];
+    }
+    const uint16_t* wbase = win + (size_t) w0 * kFaD;
+    const int* sl = sel + (size_t) t * sel_stride;
+    const size_t crow = kv_row_bytes(kKvFp4, kFaD);
+
+    // Load this warp's 16x64 Q slice permanently into registers (16 uint32_t regs, zero qs SMEM).
+    uint32_t q_frag[4][4];
+    const int k0 = wp * 64;
+    const float* qr0 = q + ((size_t) t * heads + hb + gid) * kFaD + k0;
+    const float* qr1 = q + ((size_t) t * heads + hb + gid + 8) * kFaD + k0;
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const int off0 = s * 16 + tid4 * 2;
+        const int off1 = off0 + 8;
+        const float2 v0 = *(const float2*) (qr0 + off0);
+        const float2 v1 = *(const float2*) (qr1 + off0);
+        const float2 v2 = *(const float2*) (qr0 + off1);
+        const float2 v3 = *(const float2*) (qr1 + off1);
+        q_frag[s][0] = fa_f2h2_bits(v0.x, v0.y);
+        q_frag[s][1] = fa_f2h2_bits(v1.x, v1.y);
+        q_frag[s][2] = fa_f2h2_bits(v2.x, v2.y);
+        q_frag[s][3] = fa_f2h2_bits(v3.x, v3.y);
+    }
+
+    if (tid < kFaHeads) {
+        m_run[tid] = -1e30f;
+        den[tid] = 0.0f;
+    }
+    float o_acc[8][4];
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        o_acc[m][0] = 0.0f;
+        o_acc[m][1] = 0.0f;
+        o_acc[m][2] = 0.0f;
+        o_acc[m][3] = 0.0f;
+    }
+
+    const int sr = tid >> 4, part_id = tid & 15;
+    const int k_ld_row = (lane & 7) + ((lane >> 4) * 8);
+    const int k_ld_col_off = ((lane >> 3) & 1) * 8;
+    const int v_ld_row = lane & 15;
+    const int v_ld_col_off = (lane >> 4) * 8;
+    const int total = n_win + n_sel;
+
+    uint4 pf_cw = make_uint4(0u, 0u, 0u, 0u);
+    uint16_t pf_sc = 0u;
+    if (sr < total && sr >= n_win) {
+        const uint8_t* rr = ckv + (size_t) sl[sr - n_win] * crow;
+        pf_cw = *(const uint4*) (rr + part_id * 16);
+        pf_sc = *(const uint16_t*) (rr + 256 + part_id * 2);
+    }
+
+    for (int t0 = 0; t0 < total; t0 += kFaKeys) {
+        const int nt = min(kFaKeys, total - t0);
+        uint4* dst = (uint4*) (ks + sr * kFaLd + part_id * 32);
+        if (sr < nt) {
+            const int j = t0 + sr;
+            if (j < n_win) {
+                const uint4* src = (const uint4*) (wbase + (size_t) j * kFaD + part_id * 32);
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const uint4 w = src[u];
+                    dst[u] = make_uint4(fa_bf16x2_to_f16x2(w.x), fa_bf16x2_to_f16x2(w.y),
+                                        fa_bf16x2_to_f16x2(w.z), fa_bf16x2_to_f16x2(w.w));
+                }
+            } else {
+                fa_unpack32_f16(pf_cw, pf_sc, dst);
+            }
+        } else {
+            const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+            dst[0] = z;
+            dst[1] = z;
+            dst[2] = z;
+            dst[3] = z;
+        }
+        __syncthreads();
+
+        // Prefetch next tile's ckv slice into registers while Tensor Cores compute Q@K^T and P@V.
+        const int jn = t0 + kFaKeys + sr;
+        if (jn < total && jn >= n_win) {
+            const uint8_t* rr = ckv + (size_t) sl[jn - n_win] * crow;
+            pf_cw = *(const uint4*) (rr + part_id * 16);
+            pf_sc = *(const uint16_t*) (rr + 256 + part_id * 2);
+        }
+
+        // Q @ K^T: 8 warps each cover 64 dims -> 16x16 partial scores.
+        float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            uint32_t b4[4];
+            fa_ldmatrix_x4(b4, ks + k_ld_row * kFaLd + k0 + s * 16 + k_ld_col_off);
+            fa_mma_m16n8k16(acc0, q_frag[s], &b4[0], acc0);
+            fa_mma_m16n8k16(acc1, q_frag[s], &b4[2], acc1);
+        }
+        *(float2*) &part[wp][gid][tid4 * 2] = make_float2(acc0[0], acc0[1]);
+        *(float2*) &part[wp][gid + 8][tid4 * 2] = make_float2(acc0[2], acc0[3]);
+        *(float2*) &part[wp][gid][8 + tid4 * 2] = make_float2(acc1[0], acc1[1]);
+        *(float2*) &part[wp][gid + 8][8 + tid4 * 2] = make_float2(acc1[2], acc1[3]);
+        __syncthreads();
+
+        // Sum 8 partial slices + online softmax in 16-lane sub-warps (one thread per (head, key)).
+        {
+            const int h = tid >> 4, k = tid & 15;
+            float a = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) a += part[w][h][k];
+            const float sc_val = (t0 + k < total) ? a * scale : -INFINITY;
+            float m = sc_val;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+            const float mo = m_run[h], mn = fmaxf(mo, m);
+            const float p = expf(sc_val - mn);
+            const __half ph = __float2half_rn(p);
+            uint16_t ph_bits;
+            std::memcpy(&ph_bits, &ph, 2);
+            ps[h][k] = ph_bits;
+            float sum = p;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            if (k == 0) {
+                const float rscale = expf(mo - mn);
+                ts[h] = rscale;
+                den[h] = den[h] * rscale + sum;
+                m_run[h] = mn;
+            }
+        }
+        __syncthreads();
+
+        // Rescale o_acc in registers and accumulate P @ V (each warp owns 64 output dims).
+        const float ts0 = ts[gid], ts1 = ts[gid + 8];
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            o_acc[m][0] *= ts0;
+            o_acc[m][1] *= ts0;
+            o_acc[m][2] *= ts1;
+            o_acc[m][3] *= ts1;
+        }
+        uint32_t p_frag[4];
+        fa_ldmatrix_x4(p_frag, &ps[v_ld_row][v_ld_col_off]);
+#pragma unroll
+        for (int f = 0; f < 4; ++f) {
+            uint32_t v4[4];
+            fa_ldmatrix_x4_trans(v4, ks + v_ld_row * kFaLd + k0 + f * 16 + v_ld_col_off);
+            fa_mma_m16n8k16(o_acc[2 * f], p_frag, &v4[0], o_acc[2 * f]);
+            fa_mma_m16n8k16(o_acc[2 * f + 1], p_frag, &v4[2], o_acc[2 * f + 1]);
+        }
+        if (t0 + kFaKeys < total) __syncthreads();
+    }
+
+    const float inv0 = 1.0f / (den[gid] + expf(sink[hb + gid] - m_run[gid]));
+    const float inv1 = 1.0f / (den[gid + 8] + expf(sink[hb + gid + 8] - m_run[gid + 8]));
+    float* out0 = out + ((size_t) t * heads + hb + gid) * kFaD + k0;
+    float* out1 = out + ((size_t) t * heads + hb + gid + 8) * kFaD + k0;
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        const int col = m * 8 + tid4 * 2;
+        *(float2*) (out0 + col) = make_float2(o_acc[m][0] * inv0, o_acc[m][1] * inv0);
+        *(float2*) (out1 + col) = make_float2(o_acc[m][2] * inv1, o_acc[m][3] * inv1);
+    }
+#else
+    (void) q; (void) win; (void) ckv; (void) sel; (void) sel_stride;
+    (void) ar; (void) sink; (void) heads; (void) scale; (void) out;
+#endif
+}
+#endif   // STRATA_USE_HIP / !STRATA_METAL
 
 // the ring's rows are kKvFp8: E4M3 codes, a UE8M0 scale per 32 (decoded: exactly the BF16 values they were made from)
 __global__ void ring_to_ext_kernel(const uint8_t* __restrict__ ring, uint16_t* __restrict__ ext, long long p0, int n,
@@ -2080,13 +2390,53 @@ int cdiv(int a, int b) { return (a + b - 1) / b; }
 namespace {
 
 // ---- the split-KV attention's scratch: a device allocation a (device, stream), made on first use and kept
-constexpr int kSplitG = 4, kSplitR = 40, kSplitCap = 24, kSplitMaxT = 5;
+constexpr int kSplitG = 4, kSplitR = 40, kSplitR1 = 32, kSplitCap = 24, kSplitMaxT = 6;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+bool device_cuda_sm80_plus() {
+    static std::atomic<int> cache[64];   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int c = cache[dev].load(std::memory_order_relaxed);
+    if (c == 0) {
+        int maj = 0;
+        cudaFuncAttributes attr{};
+        const bool yes = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                         maj >= 8 &&
+                         cudaFuncGetAttributes(&attr, sparse_attn_wmma_cuda_kernel) == cudaSuccess &&
+                         attr.binaryVersion >= 80;
+        if (!yes) (void) cudaGetLastError();
+        c = yes ? 2 : 1;
+        cache[dev].store(c, std::memory_order_relaxed);
+    }
+    return c == 2;
+}
+bool device_cuda_discrete_sm80_plus() {
+    static std::atomic<int> cache[64];   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int c = cache[dev].load(std::memory_order_relaxed);
+    if (c == 0) {
+        int maj = 0, integrated = 1;
+        const bool yes = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                         cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess &&
+                         maj >= 8 && integrated == 0;
+        c = yes ? 2 : 1;
+        cache[dev].store(c, std::memory_order_relaxed);
+    }
+    return c == 2;
+}
+#endif
 bool split_enabled() {
-    static const bool on = [] {
+    static const int env = [] {
         const char* e = std::getenv("DS4_ATTN_SPLIT");
-        return e != nullptr && std::atoi(e) != 0;   // opt-in: no gain measured on 4x R9700 (21.8 vs 21.9 tok/s)
+        return e == nullptr ? -1 : (std::atoi(e) != 0 ? 1 : 0);
     }();
-    return on;
+    if (env >= 0) return env != 0;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    return !strata::ds4::defaults_026() && device_cuda_discrete_sm80_plus();
+#else
+    return false;   // opt-in on HIP/Metal/integrated: no gain measured on 4x R9700 (21.8 vs 21.9 tok/s)
+#endif
 }
 // DS4_FAST_ATTN: the chunked prompt's packed-KV attention on the matrix cores (sparse_attn_wmma_kernel).  The
 // QK/PV sums are the matrix cores' order, so the outputs differ from the scalar kernel's in the last places (the owner
@@ -2157,6 +2507,9 @@ bool fast_attn_enabled() {
 #else
     return strata::ds4::fast_attn_default(env, device_is_gfx12(), false, strata::ds4::defaults_026(), device_is_gfx1100());
 #endif
+#elif !defined(STRATA_METAL)
+    if (!device_cuda_sm80_plus()) return false;
+    return strata::ds4::fast_attn_default(env, true, false, strata::ds4::defaults_026());
 #else
     return strata::ds4::fast_attn_default(env, false, false, strata::ds4::defaults_026());
 #endif
@@ -2307,6 +2660,18 @@ void finish(float* x, int n_vec, int len, long long stride, const Finish& f, cud
         const auto& mf = *reinterpret_cast<const strata::dsv41::metal_host::FinishIn*>(&f);
         if (strata::dsv41::metal_host::finish(x, n_vec, len, stride, mf)) return;   // the ported MSL kernel
 #endif
+        if (f.w == nullptr && f.dst == nullptr) {
+            if (f.quant == 0 && f.rd > 0 && (f.rd & 1) == 0 && f.rd <= len && ((len - f.rd) & 1) == 0 && (stride & 1) == 0) {
+                const long long total_pairs = (long long) n_vec * (f.rd >> 1);
+                const int blocks = (int) ((total_pairs + kThreads - 1) / kThreads);
+                strata_ds4_launch(finish_rope_only_kernel, blocks, kThreads, 0, s, x, n_vec, len, stride, f);
+                return;
+            }
+            if (f.quant == 1 && len == 512 && (f.rd == 0 || (f.rd > 0 && (f.rd & 1) == 0 && f.rd <= 512))) {
+                strata_ds4_launch(finish_512_q1_kernel, n_vec, kThreads, 0, s, x, stride, f);
+                return;
+            }
+        }
         strata_ds4_launch(finish_kernel<false>, n_vec, kThreads, 0, s, x, len, stride, f);
     }
 }
@@ -2543,8 +2908,12 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         if (total_max > 0 && total_max <= kSplitCap * kSplitR) {
             const attnsplit::AttnSplitScratch sc = split_scratch(s, heads);
             if (sc.part != nullptr) {
-                attnsplit::sparse_attn_split<kSplitG, kSplitR>(q, win, (const uint8_t*) ckv, kv_row_bytes(kKvFp4, d), sel,
-                                                               sel_stride, a, sink, heads, T, scale, out, sc, total_max, s);
+                if (T == 1 && total_max <= kSplitCap * kSplitR1)
+                    attnsplit::sparse_attn_split<kSplitG, kSplitR1>(q, win, (const uint8_t*) ckv, kv_row_bytes(kKvFp4, d), sel,
+                                                                    sel_stride, a, sink, heads, T, scale, out, sc, total_max, s);
+                else
+                    attnsplit::sparse_attn_split<kSplitG, kSplitR>(q, win, (const uint8_t*) ckv, kv_row_bytes(kKvFp4, d), sel,
+                                                                   sel_stride, a, sink, heads, T, scale, out, sc, total_max, s);
                 return;
             }
         }
@@ -2575,6 +2944,12 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
     if (fast_attn_enabled() && a.gen != 0 && T >= kFaKeys && heads % kFaHeads == 0) {
         strata_ds4_launch(sparse_attn_wmma_kernel, dim3(heads / kFaHeads, T), kThreads, 0, s, q, win, (const uint8_t*) ckv, sel, sel_stride,
                                                                               a, sink, heads, scale, out);
+        return;
+    }
+#elif !defined(STRATA_METAL)
+    if (fast_attn_enabled() && a.gen != 0 && T >= kFaKeys && heads % kFaHeads == 0) {
+        strata_ds4_launch(sparse_attn_wmma_cuda_kernel, dim3(heads / kFaHeads, T), kThreads, 0, s, q, win, (const uint8_t*) ckv, sel, sel_stride,
+                                                                                   a, sink, heads, scale, out);
         return;
     }
 #endif
