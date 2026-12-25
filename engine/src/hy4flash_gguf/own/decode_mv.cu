@@ -32,6 +32,7 @@
 #include <string>
 
 #include "own/act_quant.cuh"
+#include "own/sm120_backend.hpp"
 #include "own/swiglu_math.hpp"
 
 namespace strata::hy4_flash::own {
@@ -1965,7 +1966,9 @@ __global__ void __launch_bounds__(64, 8) q8_1col_dual_nw2_k(
 
 void mmvq_set_rows_per_warp(int r) { g_rows_override.store(r, std::memory_order_relaxed); }
 
-void prepare_decode_mv_device() {}
+void prepare_decode_mv_device() {
+    sm120_prepare_device();
+}
 
 bool mmvq_supported(int type) noexcept {
     return type == kTypeQ8_0 || type == 10 || type == 11 || type == kTypeQ4_K || type == 13 || type == kTypeQ6_K ||
@@ -2000,6 +2003,7 @@ std::size_t mmvq_weight_bytes(int type, int n_in, int n_out) {
 }
 
 void mmvq(int type, const void* weights, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
+    if (sm120_dense_q8_act(type, weights, x, y, n_in, n_out, ncols, stream)) return;
     run_grouped("mmvq", type, weights, 0, nullptr, 0, x, 0, y, nullptr, n_in, n_out, 1, ncols, stream, nullptr,
                 kMaxGridY, true);
 }
@@ -2027,6 +2031,8 @@ bool mmvq_grouped_supported(int type, int ncols) { return mmvq_supported(type) &
 void mmvq_grouped_context(int type, const void* weights, std::size_t w_stride_bytes, const void* x,
                           std::size_t x_stride_bytes, float* y, int n_in, int n_out, int n_group, void* stream,
                           const int32_t* w_index, int) {
+    if (sm120_moe_grouped(type, weights, w_stride_bytes, x, x_stride_bytes, y, n_in, n_out, n_group, w_index, stream))
+        return;
     run_grouped("mmvq_grouped", type, weights, w_stride_bytes, nullptr, 0, x, x_stride_bytes, y, nullptr, n_in, n_out,
                 n_group, 1, stream, w_index, kMaxGridY, true);
 }

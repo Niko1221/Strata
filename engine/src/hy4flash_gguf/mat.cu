@@ -2,6 +2,7 @@
 #include "strata/hy4flash_gguf/mat.hpp"
 
 #include "strata/hy4flash_gguf/own_decode.hpp"
+#include "own/sm120_backend.hpp"
 #include "pgemm/dense_gemm.hpp"
 #include "pgemm/prompt_gemm.hpp"
 
@@ -481,6 +482,9 @@ static bool mat_sgemm(MatCtx* mc, const float* w, const float* x, float* y, std:
 void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int64_t n_in,
                std::int64_t n_out, int T, void* stream, unsigned site) {
     if (decode_equivalent && T>1 && T<=8 && ggml_type!=30 && ggml_type!=0) {
+        if (ggml_type == own::kTypeQ8_0 && x.f32 != nullptr &&
+            own::sm120_dense_q8_f32(w, x.f32, y, (int)n_in, (int)n_out, T, stream))
+            return;
         // The own matvec gives every column the bits of a single-column call (the multi-column contract), so the
         // T columns are one launch.
         own::mmvq(ggml_type,w,x.q8,y,(int)n_in,(int)n_out,T,stream);
@@ -509,6 +513,9 @@ void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int6
         return;
     }
     if (!gemm_ok || (x.f16 == nullptr && x.f32 == nullptr)) {
+        if (ggml_type == own::kTypeQ8_0 && x.f32 != nullptr &&
+            own::sm120_dense_q8_f32(w, x.f32, y, (int) n_in, (int) n_out, T, stream))
+            return;
         own::mmvq(ggml_type, w, x.q8, y, (int) n_in, (int) n_out, T, stream);
         return;
     }

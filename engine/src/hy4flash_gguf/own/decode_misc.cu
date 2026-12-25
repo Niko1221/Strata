@@ -12,6 +12,7 @@
 #include <string>
 
 #include "own/act_quant.cuh"
+#include "own/sm120_backend.hpp"
 #include "own/swiglu_math.hpp"
 
 namespace strata::hy4_flash::own {
@@ -574,6 +575,7 @@ void bf16_gemv(const float* x, const std::uint16_t* w, float* y, std::int64_t n_
 
 void bf16_gemv_cols(const float* x, const std::uint16_t* w, float* y, std::int64_t n_in, std::int64_t n_out, int ncols,
                     void* stream) {
+    if (sm120_bf16_gemv(x, w, y, static_cast<int>(n_in), static_cast<int>(n_out), ncols, stream)) return;
     bf16_gemv_grouped(x, w, 0, y, n_in, n_out, 1, ncols, stream);
 }
 
