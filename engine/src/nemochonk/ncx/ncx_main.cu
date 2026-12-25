@@ -3218,7 +3218,8 @@ void Engine::setup_experts() {
                 for (size_t i = 0; i < zt.size(); ++i) zt[i] = 0.01f * (float)((int)(i % 37) - 18);
                 std::vector<double> ts3, ts1;
                 double bytes = 0;
-                for (int rep = 0; rep < 24; ++rep) {
+                // Issue #11546: 12 warmup reps + 20 timed reps using 25th-percentile (robust to Windows scheduler spikes).
+                for (int rep = 0; rep < 32; ++rep) {
                     std::vector<ncx::NcxCpuExpertJob> js;
                     bytes = 0;
                     for (int k = 0; k < NJ; ++k) {
@@ -3241,12 +3242,12 @@ void Engine::setup_experts() {
                     const double t01 = now_s();
                     cpool->run(js.data(), 1);
                     const double dt1 = now_s() - t01;
-                    if (rep >= 8) { ts3.push_back(dt3); ts1.push_back(dt1); }
+                    if (rep >= 12) { ts3.push_back(dt3); ts1.push_back(dt1); }
                 }
                 std::sort(ts3.begin(), ts3.end());
                 std::sort(ts1.begin(), ts1.end());
-                const double t_cpu3 = ts3[ts3.size() / 2];
-                const double t_cpu1 = ts1[ts1.size() / 2];
+                const double t_cpu3 = ts3[ts3.size() / 4];
+                const double t_cpu1 = ts1[ts1.size() / 4];
                 const double t_copy3 = bytes / (link_gbs * 1e9);
                 const bool fast_cpu = t_cpu3 <= cpu_calib_ratio * t_copy3;
                 cpu_max_pageable = 4;
@@ -4940,7 +4941,8 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
     pmark("g_pre");
     auto run_in = [&](bf16* dst) {
         if (g.split_in) {
-            static const bool gdp6_on = !std::getenv("NCX_HIP_GDP6") || std::atoi(std::getenv("NCX_HIP_GDP6")) != 0;
+            static const bool gdp6_on = (!std::getenv("NCX_HIP_GDP6") || std::atoi(std::getenv("NCX_HIP_GDP6")) != 0) &&
+                                        (!std::getenv("NCX_HIP_IQ") || std::atoi(std::getenv("NCX_HIP_IQ")) != 0);
             if (gdp6_on && T <= 8 && g.w_in_parts[0].is_iq() && g.w_in_parts[1].is_iq() && g.w_in_parts[2].is_iq() &&
                 g.w_in_parts[3].is_iq() && g.w_in_parts[4].bf && g.w_in_parts[5].bf) {
                 const int codes[4] = {g.w_in_parts[0].code, g.w_in_parts[1].code, g.w_in_parts[2].code, g.w_in_parts[3].code};

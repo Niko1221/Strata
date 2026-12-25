@@ -520,6 +520,18 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     std::vector<std::unique_ptr<NcxParkedConv>> parked;
     size_t parked_bytes = 0;
     uint64_t park_clock = 0, park_evictions = 0;
+    // Bounded host-RAM LRU cache of encoded image embeddings keyed by (file_hash, file_bytes) so retries / multi-turn
+    // re-sends after a client timeout or context compaction do not re-encode on CPU from scratch (#11394).
+    struct NcxImgEmbEntry {
+        uint64_t hash = 0, bytes = 0, used = 0;
+        int n_tokens = 0;
+        std::vector<uint16_t> emb;
+    };
+    std::vector<NcxImgEmbEntry> img_emb_cache;
+    size_t img_emb_cache_bytes = 0;
+    uint64_t img_emb_clock = 0;
+    constexpr size_t IMG_EMB_CACHE_MAX_BYTES = 128ull << 20;
+    constexpr size_t IMG_EMB_CACHE_MAX_ITEMS = 16;
     e.reset();
     std::vector<float> row(VOCAB);
     auto prune = [&]() {
@@ -763,22 +775,51 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             std::vector<uint16_t> all;
             size_t total_new = 0;
             bool bad = false;
+            bool cancelled_img = false;
             for (size_t k = img_skip; k < image_paths.size(); ++k) {
+                if (stop_req()) { cancelled_img = true; break; }
+                // Check in-engine encoded embedding cache first (#11394)
+                bool cache_hit = false;
+                if (req_img_h[k] != 0 && req_img_b[k] != 0) {
+                    for (auto& ce : img_emb_cache) {
+                        if (ce.hash == req_img_h[k] && ce.bytes == req_img_b[k]) {
+                            ce.used = ++img_emb_clock;
+                            total_new += (size_t)ce.n_tokens;
+                            all.insert(all.end(), ce.emb.begin(), ce.emb.end());
+                            new_live_imgs.push_back(NcxImgSig{req_img_h[k], req_img_b[k], ce.n_tokens});
+                            cache_hit = true;
+                            break;
+                        }
+                    }
+                }
+                if (cache_hit) continue;
                 std::vector<float> chw;
                 int ih = 0, iw = 0, gh = 0, gw = 0;
                 std::string verr;
                 std::vector<uint16_t> emb;
                 try {
-                    if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw) || !vis->encode(chw.data(), ih, iw, emb, gh, gw, verr)) {
+                    if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw)) {
+                        std::printf("ERR image_failed cannot_load_image\n");
+                        bad = true;
+                        break;
+                    }
+                    if (!vis->encode(chw.data(), ih, iw, emb, gh, gw, verr, stop_req)) {
+                        (void)cudaGetLastError();  // Issue #11586: clear sticky CUDA/HIP error
+                        if (verr == "cancelled" || stop_req()) {
+                            cancelled_img = true;
+                            break;
+                        }
                         std::printf("ERR image_failed %s\n", verr.c_str());
                         bad = true;
                         break;
                     }
                 } catch (const std::bad_alloc&) {
+                    (void)cudaGetLastError();
                     std::printf("ERR image_failed out_of_memory\n");
                     bad = true;
                     break;
                 } catch (const std::exception& ex) {
+                    (void)cudaGetLastError();
                     std::printf("ERR image_failed %s\n", ex.what());
                     bad = true;
                     break;
@@ -787,8 +828,27 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 total_new += (size_t)nt;
                 all.insert(all.end(), emb.begin(), emb.end());
                 new_live_imgs.push_back(NcxImgSig{req_img_h[k], req_img_b[k], nt});
+                // Insert into LRU image embedding cache if valid file signature and within budget
+                const size_t eb = emb.size() * sizeof(uint16_t);
+                if (req_img_h[k] != 0 && req_img_b[k] != 0 && eb <= IMG_EMB_CACHE_MAX_BYTES) {
+                    while (img_emb_cache.size() >= IMG_EMB_CACHE_MAX_ITEMS || img_emb_cache_bytes + eb > IMG_EMB_CACHE_MAX_BYTES) {
+                        size_t vic = 0;
+                        for (size_t ci = 1; ci < img_emb_cache.size(); ++ci)
+                            if (img_emb_cache[ci].used < img_emb_cache[vic].used) vic = ci;
+                        img_emb_cache_bytes -= img_emb_cache[vic].emb.size() * sizeof(uint16_t);
+                        img_emb_cache.erase(img_emb_cache.begin() + (long)vic);
+                    }
+                    img_emb_cache.push_back(NcxImgEmbEntry{req_img_h[k], req_img_b[k], ++img_emb_clock, nt, std::move(emb)});
+                    img_emb_cache_bytes += eb;
+                }
             }
-            if (bad) { std::fflush(stdout); continue; }
+            if (cancelled_img) {
+                (void)cudaGetLastError();
+                std::printf("DONE 0 0 0 0 0 0 stopped\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (bad) { (void)cudaGetLastError(); std::fflush(stdout); continue; }
             size_t n10_tail = 0;
             for (size_t i = chosen_pc; i < ids.size(); ++i) n10_tail += (ids[i] == 10);
             if (n10_tail != total_new) {

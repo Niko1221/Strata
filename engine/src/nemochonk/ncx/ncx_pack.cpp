@@ -597,7 +597,12 @@ bool Pack::open_gguf(std::string& err) {
     const uint64_t data_start = ((pos + alignment - 1) / alignment) * alignment;
     for (auto& t : raws) {
         t.off = data_start + t.rel_off;
-        if (t.code == 0) { err = "unsupported gguf dtype " + std::to_string(t.gtype) + " for " + t.name; return false; }
+        if (t.code == 0) {
+            err = "unsupported gguf dtype " + std::to_string(t.gtype) + " for " + t.name +
+                  " (accepted GGUF dtypes: F32, BF16, Q8_0, Q4_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS; "
+                  "use official GSQ-RCO IQ GGUFs or .strata Ultra/Compact packs)";
+            return false;
+        }
         uint64_t cols = t.dims.empty() ? 1 : t.dims[0];
         uint64_t rows = 1;
         for (size_t d = 1; d < t.dims.size(); ++d) rows *= t.dims[d];

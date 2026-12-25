@@ -905,18 +905,27 @@ void Engine::load(const Opts& op) {
     const int default_stage_pinned = 1;
 #endif
     const char* env_stage_pinned = std::getenv("NCSY_STAGE_PINNED");
-    const int stage_pinned = env_stage_pinned ? std::atoi(env_stage_pinned) : default_stage_pinned;
+    const char* env_cpu_moe = std::getenv("NCSY_CPU_MOE");
     const bool all_in_vram = !ents.empty() && (n_resident == static_cast<int>(ents.size()));
+    // Issue #11668: on tight-VRAM Intel Arc cards (e.g., 12 GB Arc B580 where <45% of experts fit in VRAM and the rest
+    // sit in pinned host RAM), streaming misses directly over PCIe in no-sync GPU mode stalls decode (~7 tok/s);
+    // auto-enabling CPU MoE + pinned staging lifts B580 3x (~21 tok/s) while keeping 32 GB Arc Pro B70 untouched.
+    const bool low_vram_host_spill = !ents.empty() && !all_in_vram &&
+                                     (static_cast<size_t>(n_resident) * 100u < ents.size() * 45u) &&
+                                     !std::getenv("NCSY_FORCE_ASYNC");
+    const int stage_pinned = env_stage_pinned ? std::atoi(env_stage_pinned)
+                                              : (low_vram_host_spill && (!env_cpu_moe || std::atoi(env_cpu_moe) != 0) ? 1 : default_stage_pinned);
     // On Linux, safely enable async_ok + graph replay when 100% of experts fit in VRAM (zero pinned-host PCIe reads);
     // keep safe stage_pinned=1 default for mixed VRAM+pinned on Linux unless NCSY_FORCE_ASYNC is explicitly set.
     async_ok = uniform_flags && !ents.empty() && !std::getenv("NCSY_NO_ASYNC") &&
                (!stage_pinned || (all_in_vram && !env_stage_pinned) || std::getenv("NCSY_FORCE_ASYNC") != nullptr);
     for (size_t i = 0; async_ok && i < ents.size(); ++i) if (!exp_dev[i] && !exp_host[i]) async_ok = false;
-    if (const char* cm = std::getenv("NCSY_CPU_MOE")) {
-        cpu_moe_on = std::atoi(cm) != 0;
+    if (env_cpu_moe) {
+        cpu_moe_on = std::atoi(env_cpu_moe) != 0;
         if (cpu_moe_on) async_ok = false;
     } else {
-        cpu_moe_on = !async_ok;
+        cpu_moe_on = !async_ok || low_vram_host_spill;
+        if (cpu_moe_on) async_ok = false;
     }
     if (is_gguf && async_ok) {
         // Pre-transpose Tier-1 pinned slabs to their active GPU layout (SOA-16 or R4_SOA16) in-place!
