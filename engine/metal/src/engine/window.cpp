@@ -1297,8 +1297,9 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     {
         using namespace strata_metal;
         auto cc = [&](const MslLib& L) { return cx_->compile(L.files, L.prelude); };
-        const bool m1 = cx_->has_family_apple(7) && !cx_->has_family_apple(8);
-        lib_ = cc(lib_core(metal_f16(), kq_down_prelude(f_), kqp_metal_on_, m1));
+        // Enable GEMV_DECODE_ONCE on both Apple7 (M1) and Apple8 (M2) (#10989, #11345, #11348).
+        const bool decode_once = cx_->has_family_apple(7) && !cx_->has_family_apple(9);
+        lib_ = cc(lib_core(metal_f16(), kq_down_prelude(f_), kqp_metal_on_, decode_once));
         lgdn_ = cc(lib_gdn());
         lqsa_ = cc(lib_qsa());
         lsmp_ = cc(lib_sample());
@@ -1588,7 +1589,7 @@ void Window::vhead_init() {
     if (const char* e = std::getenv("STRATA_METAL_VHEAD"); e && std::string(e) == "0") return;
     uint64_t phys = 0; size_t plen = sizeof(phys);
     sysctlbyname("hw.memsize", &phys, &plen, nullptr, 0);
-    if (phys < (24ull << 30)) return;   // preserve 16 GB Mac memory headroom (#9767)
+    if (phys <= (24ull << 30)) return;   // preserve 16/24 GB Mac memory headroom (#9767, #10839)
     const gguf::Tensor& ot = T("output.weight");
     const int ty = ot.type;
     if (ty != ref::Q6_K && ty != ref::Q8_0 && ty != ref::Q4_K && ty != ref::Q5_K) return;
@@ -1734,7 +1735,7 @@ void Window::fq8_init() {
     if (const char* e = std::getenv("STRATA_METAL_MMA_DENSE"); e && std::string(e) == "0") return;
     uint64_t phys = 0; size_t plen = sizeof(phys);
     sysctlbyname("hw.memsize", &phys, &plen, nullptr, 0);
-    if (phys < (24ull << 30)) return;   // preserve 16 GB Mac memory headroom (#9767)
+    if (phys <= (24ull << 30)) return;   // preserve 16/24 GB Mac memory headroom (#9767, #10839)
 
     const double t0 = now_ms();
     auto up256 = [](size_t x) -> size_t { return (x + 255u) & ~size_t(255u); };
@@ -2626,7 +2627,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
                           mtl::Arg::B(pbuf), mtl::Arg::V(a), mtl::Arg::B(XF_.b, XF_.plane_bytes() * 4)};
                 for (int c = -1; c < 3; ++c)
                     g.args.push_back(c < 0 ? (is_miss ? mtl::Arg::B(smap_miss_, 0) : mtl::Arg::B(st_->smap(), (size_t) l * 512 * 4))
-                                           : mtl::Arg::B(st_->chunk(c + 1)));
+                                           : mtl::Arg::B(st_->table()));
                 g.tg[0] = 32 * gs;
                 g.indirect = &pbuf;
                 g.ind_off = P_IGU * 4;
@@ -2638,7 +2639,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
                 dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(pbuf), mtl::Arg::V(a), mtl::Arg::B(h_)};
                 for (int c = -1; c < 3; ++c)
                     dd.args.push_back(c < 0 ? (is_miss ? mtl::Arg::B(smap_miss_, 0) : mtl::Arg::B(st_->smap(), (size_t) l * 512 * 4))
-                                           : mtl::Arg::B(st_->chunk(c + 1)));
+                                           : mtl::Arg::B(st_->table()));
                 dd.tg[0] = 32 * ds_;
                 dd.indirect = &pbuf;
                 dd.ind_off = P_IDN * 4;
@@ -3402,7 +3403,7 @@ bool Window::stream_arena(std::string& err) {
     for (int tries = 0;; ++tries) {
         const double planned = budget;
         std::function<uint64_t()> recheck = [&]() -> uint64_t { return (uint64_t) arena_shrink(am, planned, avail_now()); };
-        if (st_->make_arena(*cx_, (uint64_t) budget, prof, pg_on ? 576 : 64, err, minimal ? std::function<uint64_t()>() : recheck,
+        if (st_->make_arena(*cx_, (uint64_t) budget, prof, pg_on ? (nexp_ + 64) : 64, err, minimal ? std::function<uint64_t()>() : recheck,
                             [&](uint64_t step) { return arena_grow(am, avail_now(), (double) step, addback ? (double) st_->arena_unfilled() : 0.0); }))
             break;
         if (st_->shrink_to() == 0 || tries == 4) return false;
@@ -4437,7 +4438,7 @@ void Window::gr_read_m(std::vector<mtl::Dispatch>& ds, const std::string& pre, m
     const gguf::Tensor& tup = TQ(pre + ".input_mix_weight_up.weight");
     const gguf::Tensor& tin = final_ ? tdn : TQ(pre + ".block_inject_weight.weight");
     const bool q8 = tdn.type == ref::Q8_0 && tup.type == ref::Q8_0 && tin.type == ref::Q8_0;
-    const mtl::Buffer& WB = q8 ? mq8_ : Wm_;
+    const mtl::Buffer& WB = mq8t_.count(pre + ".input_mix_weight_down.weight") ? mq8_ : Wm_;
     GrArgs a{N, HC, LR, (uint32_t) ntok, apply ? 1u : 0u, eps_};
     mtl::Dispatch d1;
     d1.p = P(lib_, k_norm(), {}, k_norm());
@@ -5995,12 +5996,15 @@ Window* g_the_window = nullptr;
 // STRATA_METAL_IDLE_RELEASE_MS)
 bool idle_release() { return g_the_window != nullptr && g_the_window->stream_release(); }
 bool idle_refill() { return g_the_window != nullptr && g_the_window->stream_refill(); }
-// Another process needs memory: the wired total grew by STRATA_METAL_PRESSURE_RELEASE_GB over its low point since the
-// last request (another model loading onto the GPU), or macOS reports critical pressure. Not "warn": a resident model
-// alone holds a 64 GB Mac at warn, which would release it after every reply.
+// Another process needs memory: macOS reports critical pressure (level >= 4), or macOS is at warn+ (level >= 2)
+// AND the wired total grew by STRATA_METAL_PRESSURE_RELEASE_GB (default 1.0 GB; 0 disables the wired-growth trigger
+// while keeping critical-pressure release active).  Level 1 (normal) never triggers an idle release (#11396: Strata's
+// own wired memory fluctuates by 1-2.4 GB while idle, which evicted an 82.5 GB resident model for +0.0 GB freed).
 bool idle_pressure(uint64_t& wired_low) {
-    const double grow = 1.0;   // GB over the low point
-    if (grow <= 0) return false;
+    static const double grow = [] {
+        const char* e = std::getenv("STRATA_METAL_PRESSURE_RELEASE_GB");
+        return (e && *e) ? std::atof(e) : 1.0;
+    }();
     int level = 0;
     size_t len = sizeof level;
     sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &len, nullptr, 0);
@@ -6009,7 +6013,8 @@ bool idle_pressure(uint64_t& wired_low) {
     host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &v, &c);
     const uint64_t wired = (uint64_t) v.wire_count * vm_page_size;
     wired_low = std::min(wired_low, wired);
-    const bool hit = level >= 4 || wired > wired_low + (uint64_t) (grow * 1e9);
+    const bool wired_hit = (grow > 0.0) && (level >= 2) && (wired > wired_low + (uint64_t) (grow * 1e9));
+    const bool hit = (level >= 4) || wired_hit;
     if (hit) std::fprintf(stderr, "strata metal: memory wanted elsewhere (pressure level %d, wired %.1f GB, %.1f GB over its low)\n",
                           level, wired / 1e9, ((double) wired - (double) wired_low) / 1e9);
     return hit;

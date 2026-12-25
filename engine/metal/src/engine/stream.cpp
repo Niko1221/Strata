@@ -323,10 +323,17 @@ int ExpertStream::victim(int ci) {
     Cls& k = cls_[(size_t) ci];
     // Not evictable: a slot with a read queued or running (state != 0, its bytes are being written), and a slot the
     // GPU was handed within the last fence_lag_ + 1 handshakes (stream.h: set_fence_lag).
-    for (int s = k.tail; s >= 0; s = slots_[(size_t) s].prev)
-        if (slots_[(size_t) s].state.load() == 0 && slots_[(size_t) s].pin + (uint64_t) fence_lag_ < stamp_.load(std::memory_order_relaxed)) {
+    // Pass 1 protects held-whole layers (hold_[l]) so skipped layers never silently lose experts (#10835, #10792);
+    // Pass 2 falls back only if every unpinned slot is held, clearing skip_[l] so correctness stays airtight.
+    const uint64_t cur_stamp = stamp_.load(std::memory_order_relaxed);
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int s = k.tail; s >= 0; s = slots_[(size_t) s].prev) {
             Slot& x = slots_[(size_t) s];
+            if (x.state.load() != 0 || x.pin + (uint64_t) fence_lag_ >= cur_stamp) continue;
+            const bool is_held = x.layer >= 0 && (size_t) x.layer < hold_.size() && hold_[(size_t) x.layer] != 0;
+            if (pass == 0 && is_held) continue;
             if (x.layer >= 0) {
+                if (is_held && (size_t) x.layer < skip_.size()) skip_[(size_t) x.layer] = 0;
                 const int key = x.layer * NE + x.e;
                 where_[(size_t) key] = -1;
                 smap_.as<uint32_t>()[key] = 0xFFFFFFFFu;
@@ -334,6 +341,7 @@ int ExpertStream::victim(int ci) {
             x.layer = x.e = -1;
             return s;
         }
+    }
     return -1;
 }
 
@@ -1154,12 +1162,17 @@ uint8_t* ExpertStream::region(uint64_t bytes) {
             const uint64_t sz = cls_[(size_t) cls_of(s)].pages * PAGE;
             if (h + sz > lo && h < end) { region_slots_.push_back(s); first = std::min(first, (uint8_t*) h); }
         }
-        {   // a class left with fewer slots than a prompt chunk's layer can use (NE) would stop with "no free slot": a small
-            // arena (a Mac with little free memory at start) gets the prompt's buffers as their own allocation instead
-            std::vector<int> stolen(cls_.size(), 0);
-            for (int s : region_slots_) ++stolen[(size_t) cls_of(s)];
+        {   // a class left with fewer LIVE LRU slots than a prompt chunk's layer can use (ne_) would stop with "no free slot":
+            // count only non-retired/non-shed slots actually in each class's LRU outside region_slots_ (#10835).
+            std::vector<uint8_t> in_region(slots_.size(), 0);
+            for (int s : region_slots_) in_region[(size_t) s] = 1;
             bool tight = false;
-            for (size_t i = 0; i < cls_.size(); ++i) tight = tight || (cls_[i].n > 0 && cls_[i].n - stolen[i] < ne_);
+            for (size_t i = 0; i < cls_.size(); ++i) {
+                int live_left = 0;
+                for (int s = cls_[i].head; s >= 0; s = slots_[(size_t) s].next)
+                    if (!in_region[(size_t) s]) ++live_left;
+                tight = tight || (cls_[i].n > 0 && live_left < ne_);
+            }
             tight = tight || full_ || extra0_ >= 0;   // a full arena keeps every expert through a prompt; an elastic one
                                                       // may release the chunk the region would use
             if (tight) return standalone_region(bytes);
