@@ -18,7 +18,7 @@ PICTURE_FORMATS = ("JPEG", "PNG", "GIF", "BMP", "WEBP", "TIFF", "AVIF")
 PATCH = 14
 MERGE = 3
 MAX_TOKENS = 1024
-MIN_PIXELS = 0
+MIN_PIXELS = 544 * 544   # DeepSeek's vision_config.min_pixels: a smaller picture is enlarged to this area, aspect kept
 OFF_WORDS = ("off", "no", "false", "0")
 
 
