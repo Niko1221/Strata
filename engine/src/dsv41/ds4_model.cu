@@ -1358,6 +1358,7 @@ struct Model::Impl {
     int fed_n = 0;   // the last feed's tokens read (fewer than it was given: a yield)
     static constexpr const char* kHalted = "stopped";
     std::atomic<bool> chunk_aborted{false};
+    std::atomic<bool> chunk_poison_claimed{false};
     bool chunk_host_wait(const unsigned* flag, unsigned seq, std::string& em) const {
         if (!strata::ds4::chunk_unwind::host_wait_at_least_abortable(flag, seq, chunk_aborted)) {
             if (em.empty()) em = strata::ds4::chunk_unwind::kPeerAbortErr;
@@ -1367,6 +1368,7 @@ struct Model::Impl {
     }
     void poison_chunk_sync_flags() noexcept {
         chunk_aborted.store(true, std::memory_order_release);
+        if (!strata::ds4::chunk_unwind::claim_poison_writer(chunk_poison_claimed)) return;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
         for (const auto& cp : chunks) {
             if (!cp) continue;
@@ -1379,26 +1381,63 @@ struct Model::Impl {
             strata::ds4::chunk_unwind::poison_flag_words(sr.x_flag1, 32u);
             strata::ds4::chunk_unwind::poison_flag_words(sr.x_ack, 2u * devs.size() * 32u);
         }
+        for (const Group& G : groups) {
+            if (G.arb.nm > 1) strata::ds4::chunk_unwind::poison_flag_words(G.arb.flags, (size_t) G.arb.nm * G.arb.slots * 32u);
+            if (G.arb.nm > 2)
+                strata::ds4::chunk_unwind::poison_flag_words(G.arb.bflags,
+                                                             (size_t) 2 * G.arb.nm * G.arb.slots * kArBlocks * 8u);
+            if (G.ar.nm > 1) {
+                strata::ds4::chunk_unwind::poison_flag_words(G.lg_flag, (size_t) 2 * (G.ar.nm - 1) * 32u);
+                strata::ds4::chunk_unwind::poison_flag_words(G.lg_ack, (size_t) 2 * 32u);
+            }
+        }
         std::atomic_thread_fence(std::memory_order_release);
 #endif
     }
     void reset_poisoned_chunk_flags() noexcept {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-        for (const Dev& d : devs) {
-            (void) cudaSetDevice(d.id);
-            (void) cudaStreamSynchronize(d.st);
+        for (size_t di = 0; di < devs.size(); ++di) {
+            (void) cudaSetDevice(devs[di].id);
+            (void) cudaStreamSynchronize(devs[di].st);
+            if (di < chunks.size() && chunks[di] != nullptr && chunks[di]->cs != nullptr)
+                (void) cudaStreamSynchronize(chunks[di]->cs);
             (void) cudaGetLastError();
         }
         for (auto& cp : chunks) {
             if (!cp) continue;
-            if (cp->hand_flag[0] != nullptr) std::memset(cp->hand_flag[0], 0, 32u * sizeof(unsigned));
-            if (cp->hand_flag[1] != nullptr) std::memset(cp->hand_flag[1], 0, 32u * sizeof(unsigned));
-            if (cp->hand_ack != nullptr) std::memset(cp->hand_ack, 0, 2u * 8u * 32u * sizeof(unsigned));
+            strata::ds4::chunk_unwind::reset_flag_words(cp->hand_flag[0], 32u);
+            strata::ds4::chunk_unwind::reset_flag_words(cp->hand_flag[1], 32u);
+            strata::ds4::chunk_unwind::reset_flag_words(cp->hand_ack, 2u * 8u * 32u);
         }
         for (Src& sr : srcs) {
-            if (sr.x_flag != nullptr) std::memset(sr.x_flag, 0, 32u * sizeof(unsigned));
-            if (sr.x_flag1 != nullptr) std::memset(sr.x_flag1, 0, 32u * sizeof(unsigned));
-            if (sr.x_ack != nullptr) std::memset(sr.x_ack, 0, 2u * devs.size() * 32u * sizeof(unsigned));
+            strata::ds4::chunk_unwind::reset_flag_words(sr.x_flag, 32u);
+            strata::ds4::chunk_unwind::reset_flag_words(sr.x_flag1, 32u);
+            strata::ds4::chunk_unwind::reset_flag_words(sr.x_ack, 2u * devs.size() * 32u);
+        }
+        for (Group& G : groups) {
+            if (G.arb.nm > 1) strata::ds4::chunk_unwind::reset_flag_words(G.arb.flags, (size_t) G.arb.nm * G.arb.slots * 32u);
+            if (G.arb.nm > 2)
+                strata::ds4::chunk_unwind::reset_flag_words(G.arb.bflags,
+                                                            (size_t) 2 * G.arb.nm * G.arb.slots * kArBlocks * 8u);
+            if (G.ar.nm > 1) {
+                strata::ds4::chunk_unwind::reset_flag_words(G.lg_flag, (size_t) 2 * (G.ar.nm - 1) * 32u);
+                strata::ds4::chunk_unwind::reset_flag_words(G.lg_ack, (size_t) 2 * 32u);
+            }
+        }
+        // Align per-device chunk all-reduce and head gather sequence counters across group members so a retry
+        // after a mid-run failure starts from the same sequence number on every peer.
+        for (const Group& G : groups) {
+            unsigned max_arb = 0;
+            unsigned max_head = 0;
+            for (int m : G.mem) {
+                if ((size_t) m < chunks.size() && chunks[(size_t) m] != nullptr)
+                    max_arb = std::max(max_arb, chunks[(size_t) m]->arb_seq);
+                if ((size_t) m < devs.size()) max_head = std::max(max_head, devs[(size_t) m].head_seq);
+            }
+            for (int m : G.mem) {
+                if ((size_t) m < chunks.size() && chunks[(size_t) m] != nullptr) chunks[(size_t) m]->arb_seq = max_arb;
+                if ((size_t) m < devs.size()) devs[(size_t) m].head_seq = max_head;
+            }
         }
         std::atomic_thread_fence(std::memory_order_release);
 #endif
@@ -13876,6 +13915,7 @@ struct Model::Impl {
         halt.store(false);
         yielding.store(false);
         chunk_aborted.store(false, std::memory_order_release);
+        chunk_poison_claimed.store(false, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(halt_mu);
             halt_k = INT_MAX;
@@ -13888,7 +13928,7 @@ struct Model::Impl {
                 std::string e;
                 if (!run_dev_chunks((int) di, run, e)) {
                     errs[di] = e.empty() ? "a device's thread failed" : e;
-                    if (e != kHalted) poison_chunk_sync_flags();
+                    if (e != kHalted && e != strata::ds4::chunk_unwind::kPeerAbortErr) poison_chunk_sync_flags();
                 }
             });
         size_t reported = 0;
@@ -13920,7 +13960,9 @@ struct Model::Impl {
             if (all) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
-        if (chunk_aborted.exchange(false, std::memory_order_acq_rel)) reset_poisoned_chunk_flags();
+        const bool was_aborted = chunk_aborted.exchange(false, std::memory_order_acq_rel);
+        const bool was_poisoned = chunk_poison_claimed.exchange(false, std::memory_order_acq_rel);
+        if (was_aborted || was_poisoned) reset_poisoned_chunk_flags();
         {
             const std::string primary_err = strata::ds4::chunk_unwind::pick_primary_chunk_error(
                 errs, kHalted, strata::ds4::chunk_unwind::kPeerAbortErr);
