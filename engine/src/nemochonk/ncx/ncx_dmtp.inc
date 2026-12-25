@@ -40,6 +40,7 @@ bool Engine::load_dmtp(const std::string& path) {
     Mtp& m = mtp;
     std::string err;
     if (!m.pack.open(path, err)) { std::fprintf(stderr, "dmtp5 open: %s\n", err.c_str()); return false; }
+    if (m.pack.is_gguf && m.pack.gguf_kind != ncx::Pack::GGUF_MTP) { std::fprintf(stderr, "dmtp5 open: %s is not an MTP draft layer file\n", path.c_str()); return false; }
     if (!m.pack.read_sec1(err)) { std::fprintf(stderr, "dmtp5 read: %s\n", err.c_str()); return false; }
     if (m.pack.have_e8p && !pack.have_e8p && d_e8p) {
         CK(cudaMemcpy(d_e8p, m.pack.e8p, 2048, cudaMemcpyHostToDevice));
@@ -50,7 +51,7 @@ bool Engine::load_dmtp(const std::string& path) {
     const size_t used_before = tb_before - fb_before;
 
     const double budget_gib = (vram_cap_gib > 0 ? std::min(vram_cap_gib, tb_before / 1073741824.0) : tb_before / 1073741824.0);
-    m.hot_experts = default_mtp_hot_experts(budget_gib);
+    m.hot_experts = default_mtp_hot_experts(budget_gib, m.pack.is_gguf);
     m.router_mode = std::getenv("NCX_MTP_ROUTER_MODE") ? std::atoi(std::getenv("NCX_MTP_ROUTER_MODE")) : 0;
     m.topk = std::getenv("NCX_MTP_TOPK") ? std::max(1, std::min(TOPK, std::atoi(std::getenv("NCX_MTP_TOPK"))))
                                          : ((m.hot_experts >= NEXP || m.router_mode == 1) ? TOPK : 6);
@@ -161,7 +162,7 @@ bool Engine::load_dmtp(const std::string& path) {
                 const int e = keep[k];
                 const ncx::Expert& x = m.pack.experts[(size_t)e];
                 hb.resize(x.bytes);
-                if (!m.pack.pread_all(hb.data(), x.off, x.bytes)) { std::fprintf(stderr, "dmtp5 hot expert read failed\n"); return false; }
+                if (!m.pack.pread_expert(x, hb.data())) { std::fprintf(stderr, "dmtp5 hot expert read failed\n"); return false; }
                 CK(cudaMemcpy(m.d_sec4 + offs[k], hb.data(), x.bytes, cudaMemcpyHostToDevice));
                 uint16_t fl = x.flags;
                 if (x.c1 == ncx::C_MXFP4) fl &= (uint16_t)~1u;
@@ -182,7 +183,13 @@ bool Engine::load_dmtp(const std::string& path) {
             mtp_exp_bytes = (size_t)n4;
             const size_t CH = 128ull << 20;
             std::vector<uint8_t> hb;
-            for (uint64_t o = 0; o < n4; o += CH) {
+            uint64_t gguf_slab = m.pack.is_gguf ? n4 / (uint64_t)NEXP : 0;  // GGUF experts: equal slabs, up and down matrices joined at read time
+            for (size_t i = 0; gguf_slab && i < (size_t)NEXP; ++i) {
+                hb.resize((size_t)gguf_slab);
+                if (!m.pack.pread_expert(m.pack.experts[i], hb.data())) { std::fprintf(stderr, "dmtp5 expert read failed\n"); return false; }
+                CK(cudaMemcpy(m.d_sec4 + i * gguf_slab, hb.data(), hb.size(), cudaMemcpyHostToDevice));
+            }
+            for (uint64_t o = 0; !gguf_slab && o < n4; o += CH) {
                 const size_t n = (size_t)std::min<uint64_t>(CH, n4 - o);
                 hb.resize(n);
                 if (!m.pack.pread_all(hb.data(), m.pack.sec_off[4] + o, n)) { std::fprintf(stderr, "dmtp5 expert read failed\n"); return false; }
@@ -193,7 +200,7 @@ bool Engine::load_dmtp(const std::string& path) {
                 uint16_t fl = x.flags;
                 if (x.c1 == ncx::C_MXFP4) fl &= (uint16_t)~1u;
                 if (x.c2 == ncx::C_MXFP4) fl &= (uint16_t)~2u;
-                tab[i].base = m.d_sec4 + (x.off - m.pack.sec_off[4]);
+                tab[i].base = m.d_sec4 + (gguf_slab ? i * gguf_slab : x.off - m.pack.sec_off[4]);
                 tab[i].w2off = x.w2off;
                 tab[i].c1 = x.c1;
                 tab[i].c2 = x.c2;
@@ -276,6 +283,7 @@ bool Engine::load_dmtp(const std::string& path) {
         CK(cudaFree(d_base_toks));
     }
     m.pack.release_sec1();
+    m.pack.release_synth();
     m.scratch_rows = std::max(8, std::min(Tmax, 128));
     const size_t T = (size_t)m.scratch_rows;
     m.pe = dalloc<bf16>(T * H);

@@ -137,6 +137,10 @@ struct Pack {
     // Section 1 is read once, sequentially, into RAM (read_sec1) instead of being faulted in page by page
     uint8_t* sec1buf = nullptr;
     bool is_gguf = false;
+    // What a .gguf file holds: the model itself, or one of its two companion files (llama.cpp layout: mtp-*.gguf, mmproj-*.gguf).
+    // A companion is presented under the tensor names of the DMTP5 / Vision .strata packs, so both loaders read either file.
+    enum GgufKind : uint8_t { GGUF_MODEL = 0, GGUF_MTP = 1, GGUF_VISION = 2 };
+    GgufKind gguf_kind = GGUF_MODEL;
     std::vector<std::vector<uint8_t>> synth_bufs;
     const uint8_t* ptr(const Tensor& t) const {
         if (t.synth_idx >= 0) return synth_bufs[(size_t)t.synth_idx].data();
@@ -151,6 +155,7 @@ struct Pack {
     bool pread_expert(const Expert& x, void* dst) const;
     const Expert& expert(int moe_slot, int e) const { return experts[(size_t)moe_slot * (size_t)n_experts + (size_t)e]; }
     bool open_gguf(std::string& err);
+    void release_synth() { std::vector<std::vector<uint8_t>>().swap(synth_bufs); }  // after the last ptr() of a companion file
 };
 
 }  // namespace ncx

@@ -245,12 +245,27 @@ static constexpr size_t gdp_history_bytes(size_t ngdp) {
 }
 // Auto-select MTP resident experts: full all-512 on >=22 GiB cards (24 GB 3090/4090, 32 GB 5090, 96 GB PRO 6000) for +45% acceptance;
 // Hot-64 on <=16 GiB tight-VRAM cards to protect the main model's expert pool. NCX_MTP_HOT_EXPERTS always overrides.
-static int default_mtp_hot_experts(double budget_gib) {
+// An mtp-*.gguf file has no routing prior to pick the hot ones by, so all of its experts are resident unless the variable says otherwise.
+static int default_mtp_hot_experts(double budget_gib, bool gguf) {
     if (const char* v = std::getenv("NCX_MTP_HOT_EXPERTS")) {
         const int n = std::atoi(v);
         return (n <= 0 || n >= NEXP) ? NEXP : n;
     }
-    return (budget_gib >= 22.0) ? NEXP : 64;
+    return (gguf || budget_gib >= 22.0) ? NEXP : 64;
+}
+static bool file_is_gguf(const std::string& path) {
+    char magic[4] = {};
+    if (FILE* f = std::fopen(path.c_str(), "rb")) {
+        if (std::fread(magic, 1, 4, f) != 4) magic[0] = 0;
+        std::fclose(f);
+    }
+    return std::memcmp(magic, "GGUF", 4) == 0;
+}
+// VRAM of the draft layer: a DMTP5 pack holds most of its experts in 2 bits, an mtp-*.gguf file holds all of them in MXFP4
+static double mtp_plan_gib(double budget_gib, const std::string& path) {
+    const bool gguf = file_is_gguf(path);
+    const int hot = default_mtp_hot_experts(budget_gib, gguf);
+    return (hot > 0 && hot < NEXP) ? 0.36 : gguf ? 1.80 : 1.07;
 }
 
 // Per-layer non-uniform slot priority weights for the 28 MoE layers: layers 0..5 receive ~1.3-1.4x priority
@@ -1628,6 +1643,11 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
 #endif
     if (!pack.open(path, err)) {
         std::fprintf(stderr, "open %s: %s\n", path.c_str(), err.c_str());
+        return false;
+    }
+    if (pack.is_gguf && pack.gguf_kind != ncx::Pack::GGUF_MODEL) {
+        std::fprintf(stderr, "%s is a companion file (%s), not a model: give it with %s\n", path.c_str(),
+                     pack.gguf_kind == ncx::Pack::GGUF_MTP ? "MTP draft layer" : "vision projector", pack.gguf_kind == ncx::Pack::GGUF_MTP ? "--dmtp5" : "--vision");
         return false;
     }
     if (!pack.have_e8p && !pack.is_gguf) {
@@ -5367,8 +5387,7 @@ int main(int argc, char** argv) {
         pe.want_hist = spec_arg > 0 || !dmtp_path.empty();  // DMTP loads history even with --spec 0; a plain dry-run stays unchanged
         if (!dmtp_path.empty()) {
             const double p_bud = vram_cap > 0 ? std::min(plan_total > 0 ? plan_total : 94.97, vram_cap) : (plan_total > 0 ? plan_total : 94.97);
-            const int hot_req = default_mtp_hot_experts(p_bud);
-            pe.mtp_gib_plan = (hot_req > 0 && hot_req < NEXP) ? 0.36 : 1.07;  // excludes GDP rollback history (counted in want_hist)
+            pe.mtp_gib_plan = mtp_plan_gib(p_bud, dmtp_path);  // excludes GDP rollback history (counted in want_hist)
         }
         Engine::Plan p = pe.plan(plan_total > 0 ? plan_total : 94.97, vram_cap);
         std::printf("{\"context_gib\":%.3f,\"trunk_gib\":%.3f,\"state_gib\":%.3f,\"kv_max_gib\":%.3f,\"kv_elastic\":%s,\"scratch_gib\":%.3f,\"experts_gib\":%.3f,\"expert_mode\":\"%s\",\"pool_slots\":%d,\"planned_start_vram_gib\":%.3f,\"budget_gib\":%.2f}\n",
@@ -5444,10 +5463,9 @@ int main(int argc, char** argv) {
         size_t fb_m = 0, tb_m = 0;
         ncx_mem_info(&fb_m, &tb_m);
         const double m_bud = (vram_cap > 0 ? std::min(vram_cap, tb_m / 1073741824.0) : tb_m / 1073741824.0);
-        const int hot_req = default_mtp_hot_experts(m_bud);
         // Adaptive MTP: all-512 (~1.07 GiB) on >=22 GiB cards; Hot-64 (~0.36 GiB) on <=16 GiB cards.
         // GDP verify-window history (~9 MiB ver_fused) is reserved separately via want_hist / history_reserve.
-        e.mtp_gib_plan = (hot_req > 0 && hot_req < NEXP) ? 0.36 : 1.07;
+        e.mtp_gib_plan = mtp_plan_gib(m_bud, dmtp_path);
     }
     if (cmd == "longctx") {
         // Reserve decode headroom when a requested checkpoint size equals --ctx (e.g. --ids 524288,1048576 --ctx 1048576 --gen 32).
