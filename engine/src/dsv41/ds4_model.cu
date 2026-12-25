@@ -4568,28 +4568,108 @@ struct Model::Impl {
     // the chunked prompt's dense GEMM is 11.1 s of a 4K prompt at the library's rate.  Same operands and the same values (the
     // k order differs, so it is rounding-level: the quality gate and the acceptance gate cover it); STRATA_DENSE_PFGEMM=0 keeps
     // hipBLAS for an A/B.
+    // Temporary FP16 weight cache carved from Chunk's dead FFN scratch buffers (c.y, c.sg, c.su, c.sh16, plus non-Metal
+    // c.h16) during the Engram, indexer, and attention slab loops before MoE overwrites them on the same stream.
+    // Preserves the exact `cols` column-chunking and 256-byte alignment of `gemm()` so every GEMM dispatch is 0-ULP identical.
+    struct DeadFfnPool {
+        struct Reg {
+            uint8_t* ptr = nullptr;
+            size_t cap = 0, off = 0;
+        };
+        Reg reg[5];
+        int n = 0;
+        void add(void* ptr, size_t bytes) {
+            if (ptr != nullptr && bytes >= 256 && n < 5) reg[n++] = {static_cast<uint8_t*>(ptr), bytes, 0};
+        }
+        uint16_t* alloc(size_t elems) {
+            if (elems == 0 || elems > (SIZE_MAX - 256) / sizeof(uint16_t)) return nullptr;
+            const size_t bytes = align256(elems * sizeof(uint16_t));
+            for (int i = 0; i < n; ++i) {
+                if (bytes <= reg[i].cap && reg[i].off <= reg[i].cap - bytes) {
+                    uint16_t* out = reinterpret_cast<uint16_t*>(reg[i].ptr + reg[i].off);
+                    reg[i].off += bytes;
+                    return out;
+                }
+            }
+            return nullptr;
+        }
+    };
+    struct CachedMat {
+        static constexpr int kMaxSlices = 32;
+        uint16_t* slice[kMaxSlices] = {};
+        int cols = 0, n_slices = 0;
+    };
+    static int gemm_cols(const Chunk& c, const x3::Mat& m) {
+        if (m.n <= 0 || m.k <= 0) return 128;
+        return std::max(128, (int) std::min<size_t>((size_t) m.n, c.w16_elems / (size_t) m.k) / 128 * 128);
+    }
+    static void dequant_mat(Dev& d, const x3::Mat& m, int c0, int nc, uint16_t* dst) {
+        if (m.fmt != 0) gg::rows(nc == m.n ? m : gg::view(m, c0, nc), dst, false, d.st);   // (a GGUF's)
+        else x3::reconstruct_rows(nc == m.n ? m : x3::view(m, c0, nc), dst, false, d.st);
+    }
+    DeadFfnPool make_dead_ffn_pool(const Chunk& c) const {
+        DeadFfnPool pool;
+        const size_t rows = (size_t) std::max(0, std::min(c.C, chunk));
+        if (rows == 0) return pool;
+        pool.add(c.y, rows * (size_t) g.dim * sizeof(float));
+        pool.add(c.sg, rows * (size_t) c.FF * sizeof(float));
+        pool.add(c.su, rows * (size_t) c.FF * sizeof(float));
+        pool.add(c.sh16, rows * (size_t) c.FF * sizeof(uint16_t));
+#if !defined(STRATA_METAL)
+        // CUDA/HIP/SYCL use kH16Pad == 0 and fully overwrite c.h16 in MoE; Metal reserves kH16Pad == 16 trailing rows.
+        pool.add(c.h16, rows * (size_t) c.FF * sizeof(uint16_t));
+#endif
+        return pool;
+    }
+    CachedMat cache_mat(Dev& d, const Chunk& c, const x3::Mat& m, DeadFfnPool& pool) const {
+        CachedMat cm;
+        if (m.n <= 0 || m.k <= 0) return cm;
+        cm.cols = gemm_cols(c, m);
+        const int ns = (m.n + cm.cols - 1) / cm.cols;
+        if (ns > CachedMat::kMaxSlices) return cm;
+        cm.n_slices = ns;
+        if (uint16_t* full = pool.alloc((size_t) m.n * (size_t) m.k)) {
+            dequant_mat(d, m, 0, m.n, full);
+            for (int si = 0; si < ns; ++si) cm.slice[si] = full + (size_t) si * (size_t) cm.cols * (size_t) m.k;
+            return cm;
+        }
+        for (int si = 0; si < ns; ++si) {
+            const int c0 = si * cm.cols, nc = std::min(cm.cols, m.n - c0);
+            if (uint16_t* dst = pool.alloc((size_t) nc * (size_t) m.k)) {
+                dequant_mat(d, m, c0, nc, dst);
+                cm.slice[si] = dst;
+            }
+        }
+        return cm;
+    }
+
     bool gemm(Dev& d, Chunk& c, const x3::Mat& m, const uint16_t* x16, int ldx, int rows, float* y, int ldy, float beta,
-              std::string& err) {
+              std::string& err, const CachedMat* cached = nullptr) {
         if (rows <= 0) return true;
 #if defined(STRATA_USE_HIP)   // (wmma_gemm.cu is part of the AMD builds only: a CUDA build has no such kernel and keeps cuBLAS)
         static const bool pf = strata::ds4::dense_pfgemm_default(env_tri("STRATA_DENSE_PFGEMM"), defaults_026());
 #endif
-        const int cols = std::max(128, (int) std::min<size_t>((size_t) m.n, c.w16_elems / (size_t) m.k) / 128 * 128);
-        for (int c0 = 0; c0 < m.n; c0 += cols) {
+        const int cols = gemm_cols(c, m);
+        int si = 0;
+        for (int c0 = 0; c0 < m.n; c0 += cols, ++si) {
             const int nc = std::min(cols, m.n - c0);
-            if (m.fmt != 0) gg::rows(nc == m.n ? m : gg::view(m, c0, nc), c.w16, false, d.st);   // (a GGUF's)
-            else x3::reconstruct_rows(nc == m.n ? m : x3::view(m, c0, nc), c.w16, false, d.st);
+            const uint16_t* w16 =
+                (cached != nullptr && si < cached->n_slices && cached->cols == cols) ? cached->slice[si] : nullptr;
+            if (w16 == nullptr) {
+                dequant_mat(d, m, c0, nc, c.w16);
+                w16 = c.w16;
+            }
 #if defined(STRATA_USE_HIP)
             if (pf && rows >= 64 && ((uintptr_t) x16 & 15u) == 0 &&
-                strata_pf_gemm_f16_ld(x16, ldx, c.w16, m.k, y + c0, rows, nc, m.k, ldy, beta, d.st))
+                strata_pf_gemm_f16_ld(x16, ldx, w16, m.k, y + c0, rows, nc, m.k, ldy, beta, d.st))
                 continue;
 #else
             if (gg::iq::use_wmma_dense_gemm() && rows >= 32 &&
-                gg::iq::gemm_f16_f32_wmma(c.w16, m.k, x16, ldx, y + c0, ldy, rows, nc, m.k, beta, d.st))
+                gg::iq::gemm_f16_f32_wmma(w16, m.k, x16, ldx, y + c0, ldy, rows, nc, m.k, beta, d.st))
                 continue;
 #endif
             const float one = 1.0f;
-            if (!gemm_f16_ex(c, nc, rows, m.k, one, c.w16, m.k, x16, ldx, beta, y + c0, ldy, err)) return false;
+            if (!gemm_f16_ex(c, nc, rows, m.k, one, w16, m.k, x16, ldx, beta, y + c0, ldy, err)) return false;
         }
         return true;
     }
@@ -12202,11 +12282,18 @@ struct Model::Impl {
             uint8_t* host = c.eg_host[slot] + (size_t) l.eg * c.C * per;
             CK(cudaMemcpyAsync(c.eg_rows, host, (size_t) T * per, cudaMemcpyHostToDevice, s));
             CK(cudaEventRecord(c.eg_ev[slot], s));
+            CachedMat eg_w16;
+            if (T > 256) {
+                DeadFfnPool pool = make_dead_ffn_pool(c);
+                eg_w16 = cache_mat(d, c, l.eg_wkv, pool);
+            }
             for (int s0 = 0; s0 < T; s0 += 256) {
                 const int ns = std::min(256, T - s0);
                 engram_dequant_tok(c.eg_rows + (size_t) s0 * per, per, cols, ns, ehd, c.eg_x, s, (int) eg_fmt[(size_t) l.eg], eg_rb);
                 x3::rows_f16(c.eg_x, cols * ehd, nullptr, ns, cols * ehd, c.eg_x16, s);
-                if (!gemm(d, c, l.eg_wkv, c.eg_x16, cols * ehd, ns, c.eg_kv, (H + 1) * D, 0.0f, err)) return false;
+                if (!gemm(d, c, l.eg_wkv, c.eg_x16, cols * ehd, ns, c.eg_kv, (H + 1) * D, 0.0f, err,
+                          eg_w16.n_slices > 0 ? &eg_w16 : nullptr))
+                    return false;
                 engram_gate(c.h + (size_t) s0 * H * D, c.eg_kv, l.eg_w, H, D, ns, g.eps, s);
             }
         }
@@ -12319,11 +12406,16 @@ struct Model::Impl {
                     if (!gemm_f16w(c, l.i_wproj, g.ix_heads, D, c.x16, D, T,
                                    1.0f / std::sqrt((float) g.ix_hd) / std::sqrt((float) g.ix_heads), c.iw, 64, err))
                         return false;
+                    CachedMat iq_w16;
+                    if (T > c.AI) {
+                        DeadFfnPool pool = make_dead_ffn_pool(c);
+                        iq_w16 = cache_mat(d, c, l.i_wq_b, pool);
+                    }
                     for (int a0 = 0; a0 < T; a0 += c.AI) {
                         const int na = std::min(c.AI, T - a0);
                         const int64_t pa = p0 + a0;
                         if (!gemm(d, c, l.i_wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.iq,
-                                  g.ix_heads * g.ix_hd, 0.0f, err))
+                                  g.ix_heads * g.ix_hd, 0.0f, err, iq_w16.n_slices > 0 ? &iq_w16 : nullptr))
                             return false;
                         Finish fi;
                         fi.rd = g.rd;
@@ -12403,9 +12495,18 @@ struct Model::Impl {
         prof_mark(d, 7);
         // the attention in slabs: q, the sparse attention, wo_a, wo_b (this member's share) into acc
         if (NHL == 0) CK(cudaMemsetAsync(c.acc, 0, (size_t) T * D * sizeof(*c.acc), s));   // (no heads)
+        CachedMat wq_b_w16, wo_b_w16, wo_a_w16[16];
+        if (NHL > 0 && T > c.A) {
+            DeadFfnPool pool = make_dead_ffn_pool(c);
+            wq_b_w16 = cache_mat(d, c, l.wq_b, pool);
+            wo_b_w16 = cache_mat(d, c, l.wo_b, pool);
+            for (int gi = 0; gi < OG && gi < 16; ++gi) wo_a_w16[gi] = cache_mat(d, c, l.wo_a[gi], pool);
+        }
         for (int a0 = 0; a0 < T && NHL > 0; a0 += c.A) {
             const int na = std::min(c.A, T - a0);
-            if (!gemm(d, c, l.wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.q, HQ, 0.0f, err)) return false;
+            if (!gemm(d, c, l.wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.q, HQ, 0.0f, err,
+                      wq_b_w16.n_slices > 0 ? &wq_b_w16 : nullptr))
+                return false;
             Finish fr;
             fr.rd = g.rd;
             fr.pos = (int) (p0 + a0);
@@ -12438,10 +12539,13 @@ struct Model::Impl {
             const int per = HQ / OG;
             for (int gi = 0; gi < OG; ++gi)
                 if (!gemm(d, c, l.wo_a[gi], c.o16 + (size_t) gi * per, HQ, na, c.oa + (size_t) gi * g.o_lora,
-                          OG * g.o_lora, 0.0f, err))
+                          OG * g.o_lora, 0.0f, err,
+                          (gi < 16 && wo_a_w16[gi].n_slices > 0) ? &wo_a_w16[gi] : nullptr))
                     return false;
             x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora, c.oa16, s);
-            if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err)) return false;
+            if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err,
+                      wo_b_w16.n_slices > 0 ? &wo_b_w16 : nullptr))
+                return false;
             if (a0 == 0 && na == T) dump_sub(d, "ao", l.il, p0, T, c.acc, (size_t) T * D * 4);
         }
         if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
