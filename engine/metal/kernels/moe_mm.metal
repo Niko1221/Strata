@@ -730,6 +730,7 @@ kernel void mm_down2(device const uchar* W [[buffer(0)]], device const half* HS 
 }
 #endif
 
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 template <int F, int TM, int TN, int TK, int SG>
 kernel void mm_gu2(device const uchar* W [[buffer(0)]], device const half* XS [[buffer(1)]],
                    device half* HS [[buffer(2)]], device const int2* tiles [[buffer(3)]], constant MmArgs& a [[buffer(4)]],
@@ -766,6 +767,7 @@ kernel void mm_down2(device const uchar* W [[buffer(0)]], device const half* HS 
         mm_down2_tile<F, TM, TN, TK, SG>(W, HS, YE, a, smap, W1, W2, W3, tl.x, tl.y, d0, tid, wd, tab);
     }
 }
+#endif
 
 #define MMGU2_(F, M, N, K, S) template [[host_name("mm_gu2_" #F "_" #M "_" #N "_" #K "_" #S)]] kernel decltype(mm_gu2<F, M, N, K, S>) mm_gu2<F, M, N, K, S>;
 #define MMDN2_(F, M, N, K, S) template [[host_name("mm_down2_" #F "_" #M "_" #N "_" #K "_" #S)]] kernel decltype(mm_down2<F, M, N, K, S>) mm_down2<F, M, N, K, S>;
@@ -2041,7 +2043,7 @@ MM6_DN(T_Q5_1) MM6_DN(T_Q8_0)
 #define MM6_DN1(F) MMDN6(F, 4, 32, 32, 4)
 // Q6_K (for example Qwen4 UD-Q6_K_XL experts): larger groups, an expert's 65..128 rows in one tile (STRATA_PROMPT_V6=5..8)
 MMGU6(T_Q6_K, 2, 16, 32, 4) MMGU6(T_Q6_K, 5, 16, 32, 4) MMGU6(T_Q6_K, 6, 16, 32, 4) MMGU6(T_Q6_K, 8, 16, 32, 4)
-MM6_GU1(T_Q2_K) MM6_GU1(T_Q3_K) MM6_GU1(T_Q6_K) MM6_GU1(T_Q8_0) MM6_GU1(T_IQ3_XXS) MM6_GU1(T_IQ2_S) MM6_GU1(T_IQ4_XS) MM6_GU1(T_IQ3_S) MM6_GU1(T_IQ2_XS) MM6_GU1(T_IQ2_XXS) MM6_GU1(T_NVFP4)
+MM6_GU1(T_Q2_K) MM6_GU1(T_Q3_K) MM6_GU1(T_Q6_K) MM6_GU1(T_Q8_0) MM6_GU1(T_IQ3_XXS) MM6_GU1(T_IQ2_S) MM6_GU1(T_IQ4_XS) MM6_GU1(T_IQ3_S) MM6_GU1(T_IQ2_XS) MM6_GU1(T_IQ2_XXS) MM6_GU1(T_IQ1_M) MM6_GU1(T_NVFP4)
 MM6_GU1(T_Q2_0)   // the kquants' Q2_0 gate/up layers (GSQ-RCO-Q3_K / Q3_K_XXS): without it one such layer sent the whole prompt chain to the v3 tiles
 MM6_DN1(T_Q5_0) MM6_DN1(T_IQ4_NL) MM6_DN1(T_Q2_0) MM6_DN1(T_IQ3_XXS) MM6_DN1(T_NVFP4)
 MM6_DN1(T_IQ2_XXS) MM6_DN1(T_IQ2_XS) MM6_DN1(T_IQ2_S)   // the GSQ-RCO Qwen4 packs' IQ2 downs
@@ -2172,7 +2174,7 @@ kernel void mm_down7(device const uchar* W [[buffer(0)]], device const half* HS 
 #define MM7_GU_SET(F) MMGU7(F, 4, 32) MMGU7(F, 8, 32) MMGU7(F, 8, 64)
 #define MM7_DN_SET(F) MMDN7(F, 4, 64) MMDN7(F, 8, 64)
 MM7_GU_SET(T_IQ4_XS) MM7_GU_SET(T_Q4_K) MM7_GU_SET(T_IQ3_S) MM7_GU_SET(T_Q3_K) MM7_GU_SET(T_Q2_K) MM7_GU_SET(T_Q5_K) MM7_GU_SET(T_Q8_0)
-MM7_GU_SET(T_IQ3_XXS) MM7_GU_SET(T_IQ2_S) MM7_GU_SET(T_IQ2_XS) MM7_GU_SET(T_IQ2_XXS) MM7_GU_SET(T_Q2_0)
+MM7_GU_SET(T_IQ3_XXS) MM7_GU_SET(T_IQ2_S) MM7_GU_SET(T_IQ2_XS) MM7_GU_SET(T_IQ2_XXS) MM7_GU_SET(T_IQ1_M) MM7_GU_SET(T_Q2_0)
 MM7_DN_SET(T_Q8_0) MM7_DN_SET(T_Q5_0) MM7_DN_SET(T_Q5_1) MM7_DN_SET(T_IQ4_NL) MM7_DN_SET(T_IQ3_XXS) MM7_DN_SET(T_IQ2_S) MM7_DN_SET(T_IQ2_XS) MM7_DN_SET(T_IQ2_XXS) MM7_DN_SET(T_Q2_0)
 #ifdef STRATA_KQ_DOWN
 MMGU7(T_Q6_K, 4, 16) MMGU7(T_Q6_K, 4, 32) MMGU7(T_Q6_K, 8, 16) MMGU7(T_Q6_K, 8, 32)

@@ -6146,7 +6146,7 @@ std::atomic<bool> g_wmma_failed{false};
 int pa_halo_mode(int dev) {
     static const int env = [] {
         const char* e = std::getenv("STRATA_HALO_Q4");
-        if (!strata::core::halo_env_truthy(e)) return 0;
+        if (e != nullptr && e[0] != '\0' && !strata::core::halo_env_truthy(e)) return 0;
         const char* x = std::getenv("STRATA_HALO_Q4_EXACT");
         return strata::core::halo_env_truthy(x) ? 1 : 2;
     }();

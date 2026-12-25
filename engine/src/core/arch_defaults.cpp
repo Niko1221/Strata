@@ -254,6 +254,7 @@ std::vector<std::pair<std::string, std::string>> igpu_default_env(const char* gc
         {"STRATA_PF_GEMM", "1"},       // the prompt's FP16 projections on the 128 x 256 WMMA GEMM
         {"STRATA_PA_FAST", "1"},       // the prompt attention with single FP16 q and p
         {"STRATA_SELECT_WMMA", "1"},   // the block scorer on matrix cores
+        {"STRATA_SELECT_ALT_MIN_TOKENS", "28672"},
         {"STRATA_HC_UPMIX", "1"},      // the hyper-connection up projection with its epilogue
     };
     // gfx1151 (Strix Halo) on Windows: SELECT_WMMA is in since 0.2.9 (x1.008 at 8K, x1.037 at 32K, x1.077 at 64K), and PF_FUSED (the
@@ -269,6 +270,7 @@ std::vector<std::pair<std::string, std::string>> igpu_default_env(const char* gc
             {"STRATA_PF_FUSED", "1"},
             {"STRATA_SELECT_WMMA", "1"},   // 0.2.9: the block scorer on matrix cores; not bitwise (about 10 of 2,051 selected cells flip at the cutoff
                                            // for queries past ~5K tokens), x1.008 at 8K, x1.037 at 32K, x1.077 at 64K (STRIX-Q-RESULTS.md)
+            {"STRATA_SELECT_ALT_MIN_TOKENS", "28672"},
             // 0.2.19 (RDNA3 Wave-2): upgrade gfx1151 Windows prompt experts to native_h11p_kernel (STRATA_PF_F16=2, 128-tok FP16 WMMA),
             // cover Q5_K/Q8_0 layers with STRATA_PF_P1A_L2=1, and enable Wave32 WMMA DFlash2 (2.78x) + rdna_gr/rdna_mmvq (HIP_FAST_DEC=1).
             // Live Strix Halo IQ3_S: +7.5% decode (62.68 -> 67.41 tps), +2.9% pp4k, +1.7% pp8k, +7.6% short pp, KL 4.2e-11..7.6e-7, top1 EXACT.

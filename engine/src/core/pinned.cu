@@ -1193,20 +1193,36 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
         // Linux AMDGPU/TTM limits total pinned GTT pages via /sys/module/ttm/parameters/pages_limit (4 KiB pages).
         // Deduct host KV bytes already pinned for long contexts (#11266) so arena registration never exceeds 85%
         // of ttm.pages_limit and pushes the host into swap thrashing / KFD eviction stalls.
+        // #11607: When ample free RAM is available (>= bytes + 8 GiB headroom) and no host KV is pinned (unless
+        // STRATA_HIP_TTM_CAP=1 forces the cap), try whole-arena registration first and fall back to the 85% TTM
+        // slice ceiling only if the driver refuses.
+        const bool force_ttm_cap = [] {
+            const char* v = std::getenv("STRATA_HIP_TTM_CAP");
+            return v != nullptr && v[0] == '1';
+        }();
+        uint64_t ttm_fallback_cap = 0;
+        std::string ttm_fallback_why;
         if (env_gib != 0) {
             const uint64_t ttm_pages = strata::core::hip_linux_read_ttm_pages_limit();
             if (ttm_pages > 0) {
                 const uint64_t kv_pinned = strata::core::hip_ttm_kv_pinned_bytes().load(std::memory_order_relaxed);
                 const uint64_t ttm_cap = strata::core::hip_ttm_remaining_pin_bytes(ttm_pages, kv_pinned);
+                const uint64_t avail_ram = strata::core::hip_linux_read_mem_available_bytes();
+                constexpr uint64_t kRamHeadroom = 8ull << 30;
+                const bool ample_ram = !force_ttm_cap && kv_pinned == 0 && avail_ram > 0 &&
+                                       bytes <= avail_ram && (avail_ram - bytes) >= kRamHeadroom;
                 if (ttm_cap == 0) {
                     skip_ttm_register = true;
                     cap = 0;
-                    cap_why = "by Linux AMDGPU ttm.pages_limit (already filled by pinned host KV; using pageable RAM)";
+                    cap_why = "by Linux AMDGPU ttm.pages_limit (already filled by pinned host KV; using pageable RAM; set STRATA_ARENA_PIN_GIB=0 to override)";
+                } else if (ample_ram && ttm_cap < bytes) {
+                    ttm_fallback_cap = ttm_cap;
+                    ttm_fallback_why = "Linux AMDGPU ttm.pages_limit (85% safe cap; set STRATA_ARENA_PIN_GIB=0 to override)";
                 } else if (cap == 0 || ttm_cap < cap) {
                     cap = ttm_cap;
                     cap_why = kv_pinned > 0
-                        ? "by Linux AMDGPU ttm.pages_limit net of pinned host KV (85% safe cap; overflow uses pageable RAM)"
-                        : "by Linux AMDGPU ttm.pages_limit (85% safe cap; overflow uses pageable RAM)";
+                        ? "by Linux AMDGPU ttm.pages_limit net of pinned host KV (85% safe cap; overflow uses pageable RAM; set STRATA_ARENA_PIN_GIB=0 to override)"
+                        : "by Linux AMDGPU ttm.pages_limit (85% safe cap; overflow uses pageable RAM; set STRATA_ARENA_PIN_GIB=0 to override)";
                 }
             }
         }
@@ -1231,6 +1247,12 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
             // budget, for a PC where the full sliced pin leaves WDDM refusing later allocations.  Not the default: a
             // 64 GB PC pins 30 GiB past that budget without trouble, and capping it at 26 cost ~20% prompt speed.
             if (!capped && env_gib == -2) limited = sliced_pin_limit(limit, limit_why);
+#elif defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+            if (!capped && ttm_fallback_cap > 0) {
+                limited = true;
+                limit = ttm_fallback_cap;
+                limit_why = ttm_fallback_why;
+            }
 #endif
             for (size_t i = 0; i + 1 < bounds.size(); ++i) {
                 const uint64_t off = bounds[i], n = bounds[i + 1] - bounds[i];

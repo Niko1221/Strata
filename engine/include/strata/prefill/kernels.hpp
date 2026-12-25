@@ -277,14 +277,14 @@ void df2_tap_rows_bf16(const uint16_t* src_bf16, float* dst, int64_t dst_stride,
 void df2_tap_rows_strided_bf16(const uint16_t* src_bf16, float* dst, int64_t dst_stride, int64_t N, int n_rows,
                                int64_t row_stride, void* stream);
 
-/// R9700 (gfx1201, STRATA_R9700_Q4=1): shared-KV Q_BLK=8 block-union WMMA QSA prompt attention (INT8 KV -> BF16 gated out).
+/// R9700 (gfx1201, STRATA_R9700_Q4=1): shared-KV Q_BLK=8 block-union WMMA QSA prompt attention (INT8 KV -> FP16 or BF16 gated out).
 bool qsa_prompt_attn_q8_r9700(const float* q, const strata::kernels::QsaAttnPools& pools, const int32_t* ids,
                               const int32_t* steps, int64_t cap, const strata::kernels::QsaShapes& s,
                               const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q, int64_t max_kv,
-                              void* scratch_attn, void* stream);
+                              void* scratch_attn, void* stream, bool* out_bf16 = nullptr);
 bool qsa_prompt_attn_q4_r9700(const float* q, const strata::kernels::QsaAttnPools& pools, const int32_t* ids,
                               const int32_t* steps, int64_t cap, const strata::kernels::QsaShapes& s,
                               const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q, int64_t max_kv,
-                              void* scratch_attn, void* stream);
+                              void* scratch_attn, void* stream, bool* out_bf16 = nullptr);
 
 }  // namespace strata::prefill

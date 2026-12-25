@@ -614,8 +614,25 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 const auto bytes = strata::kernels::native_mmvq_weight_bytes(
                     tensor.type, (int) ref.ne0, (int) ref.ne1);
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+                // #11641: On <= 20 GiB discrete HIP cards (e.g., 16 GB RX 9060 XT / RX 9070 / RX 6800 XT),
+                // duplicating Q8_0 matrices for STRATA_Q8_PACKED consumes ~1.9 GiB (~658 expert cache slots).
+                // Pack eligible Q8_0 matrices in-place (+0.0 MiB VRAM, bitwise-identical decode) unless
+                // STRATA_Q8_INPLACE=0 explicitly opts out.
+                static const int hip_tight_q8_inplace_flag = [] {
+                    const char* v = std::getenv("STRATA_Q8_INPLACE");
+                    if (v && v[0] == '0') return 0;
+                    size_t fb = 0, tb = 0;
+                    if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); return 0; }
+                    return (tb > 0 && tb <= (20ull << 30)) ? 1 : 0;
+                }();
+                const bool hip_tight_q8_inplace = hip_tight_q8_inplace_flag != 0;
+#else
+                const bool hip_tight_q8_inplace = false;
+#endif
                 const bool want_legacy_inplace = tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&
-                                                 strata::kernels::native_q8_0_inplace_enabled() &&
+                                                 (strata::kernels::native_q8_0_inplace_enabled() ||
+                                                  (hip_tight_q8_inplace && strata::kernels::native_q8_0_packed_enabled())) &&
                                                  strata::kernels::native_q8_0_inplace_eligible((int) ref.ne0, (int) ref.ne1);
                 const bool want_soa_inplace = q8_soa_sm120_wants_inplace(tensor, (int) ref.ne0, (int) ref.ne1);
                 void* data_ptr = nullptr;

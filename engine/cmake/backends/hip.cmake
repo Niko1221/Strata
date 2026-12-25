@@ -20,6 +20,10 @@ macro(strata_hip_gfx906_toolchain)
   set(CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
   include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
   add_compile_definitions(STRATA_HIP_GFX906=1)
+  # nvcc includes cuda_runtime.h in every CUDA translation unit; clang's HIP mode does not, so headers like
+  # kv_fp8.hpp see __forceinline__ before cuda_runtime.h is included. Force-include the compat shim so
+  # HIP_DISABLE_WARP_SYNC_BUILTINS is defined before hip/hip_runtime.h (#11564).
+  string(APPEND CMAKE_HIP_FLAGS " -include cuda_runtime.h")
   message(STATUS "Strata: HIP (gfx906 compat) enabled, arch ${CMAKE_HIP_ARCHITECTURES}")
   set(_strata_gpu_runtime_target CUDA::cudart)
   set(_strata_gpu_blas_target CUDA::cublas)

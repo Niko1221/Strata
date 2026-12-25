@@ -1654,9 +1654,9 @@ constexpr int64_t kRdna2SliceF32 = 32ll << 20;   // 128 MiB of FP32 activations 
 
 // Y^T[N, T] (+)= W[N, K] . X^T[K, T] as SGEMMs on FP32 copies; false: not this card / shape, or no buffers (the caller
 // runs its native GEMM, nothing was written)
-bool Gemm::rdna2_sgemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
-                       float beta, bool bf16) {
-    if (K <= 0 || !rdna2_sgemm_on(N)) return false;
+bool Gemm::hip_sgemm_copy(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                          float beta, bool bf16) {
+    if (K <= 0) return false;
     const int64_t rows = std::max<int64_t>(1, std::min<int64_t>(T, kRdna2SliceF32 / K));
     // growing frees a buffer an earlier GEMM on this stream may still read (as the sm_60 FP32 route does)
     if (tc_w_elems_ < 2 * N * K || tc_x_elems_ < 2 * rows * K) (void) hipStreamSynchronize((hipStream_t) stream_);
@@ -1671,9 +1671,15 @@ bool Gemm::rdna2_sgemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
         // every slice is a disjoint block of Y, so each gets the caller's beta
         ck(hipblasSgemm((hipblasHandle_t) handle_, HIPBLAS_OP_T, HIPBLAS_OP_N, (int) N, (int) n, (int) K, &alpha, wf,
                         (int) K, xf, (int) K, &beta, Y + t0 * ldy, (int) ldy),
-           "hipblasSgemm (RDNA2)");
+           "hipblasSgemm (FP32 copy)");
     }
     return true;
+}
+
+bool Gemm::rdna2_sgemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                       float beta, bool bf16) {
+    if (K <= 0 || !rdna2_sgemm_on(N)) return false;
+    return hip_sgemm_copy(X, W, Y, T, N, K, ldy, beta, bf16);
 }
 #endif
 
@@ -2068,10 +2074,30 @@ void Gemm::f16_impl(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, i
     }
     ck(st, "cublasGemmEx f16");
 #else
-    ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
-                    CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &beta, Y, CUDA_R_32F, (int) ldy,
-                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-       "cublasGemmEx f16");
+    const int64_t shape = ((int64_t) K << 32) | (uint32_t) N;
+    bool use_sgemm_fallback = false;
+    for (int i = 0; i < f16_algo_n_; ++i)
+        if (f16_algo_shape_[i] == shape) { use_sgemm_fallback = true; break; }
+    if (use_sgemm_fallback && hip_sgemm_copy(X, W, Y, T, N, K, ldy, beta, false)) return;
+    const cublasStatus_t st = cublasGemmEx(
+        (cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
+        CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &beta, Y, CUDA_R_32F, (int) ldy,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    const hipError_t he = hipPeekAtLastError();
+    if (st != CUBLAS_STATUS_SUCCESS || he == hipErrorInvalidDeviceFunction) {
+        (void) hipGetLastError();
+        if (f16_algo_n_ < kF16AlgoSlots && !use_sgemm_fallback) f16_algo_shape_[f16_algo_n_++] = shape;
+        static bool logged_f16_fb = false;
+        if (!logged_f16_fb) {
+            logged_f16_fb = true;
+            std::fprintf(stderr,
+                         "prefill gemm: hipBLAS f16 GEMM unavailable (st=%d, hip=%d, N=%lld, K=%lld, T=%lld); "
+                         "falling back to hipblasSgemm on FP32 copies (#11654)\n",
+                         (int) st, (int) he, (long long) N, (long long) K, (long long) T);
+        }
+        if (hip_sgemm_copy(X, W, Y, T, N, K, ldy, beta, false)) return;
+    }
+    ck(st, "cublasGemmEx f16");
 #endif
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx f16");
 }

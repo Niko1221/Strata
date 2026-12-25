@@ -661,7 +661,7 @@ const int32_t* Dflash2Drafter::stage_qsa_row(const int32_t* sel_row_dev, int sel
     if (sel_row_dev == nullptr) return nullptr;
     const int n = (sel_cap < 2064) ? sel_cap : 2064;
     if (n <= 0) return nullptr;
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     hipPointerAttribute_t at{};
     const bool known = (hipPointerGetAttributes(&at, sel_row_dev) == cudaSuccess);
     const int pdev = known ? (int) at.device : -1;
@@ -926,11 +926,13 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
             }
             std::fclose(vf);
         }
-        // R9700 L3-resident Q4_0 draft head vocab cap (default 49152 + specials ~= 55.1 MiB fits in 64 MiB L3,
-        // halving native_mmvq 0.340->0.169ms and accelerating all 4 classes incl. multilingual; set =0 for full vocab).
+        // #11301: Keep the full multilingual draft vocabulary by default on R9700 (capping at 49152 truncated
+        // CJK/Japanese tokens and cost ~5 pt Japanese acceptance while preventing DF-05 head sharing with MTP).
+        // Users who want the L3-resident 49152-token subset for English-only workloads can still set
+        // STRATA_R9700_Q4_DF2_VOCAB=49152.
         if (!vocab.empty() && !strata::core::kqp_strix_active() && (r9700_q4_draft_active() || strata::core::kqp_r9700_active())) {
             const char* ve = std::getenv("STRATA_R9700_Q4_DF2_VOCAB");
-            const int cap = (ve && ve[0]) ? std::atoi(ve) : 49152;
+            const int cap = (ve && ve[0]) ? std::atoi(ve) : 0;
             if (cap >= 8192 && (size_t) cap < vocab.size()) {
                 std::vector<int32_t> pruned;
                 pruned.reserve((size_t) cap + 512);
