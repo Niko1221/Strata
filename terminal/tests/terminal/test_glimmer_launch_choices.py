@@ -70,9 +70,41 @@ class GlimmerDescribeConfigTests(unittest.TestCase):
         cfg_path.write_text(json.dumps({**base, "args": [*base["args"], "--mmproj", str(mmproj), "--vision-mode", "cpu"]}),
                             encoding="utf-8")
         desc = cat.strata.describe_config(cfg_path)
-        self.assertEqual(desc["images"], "on")
+        self.assertEqual(desc["images"], "cpu")                    # the installed --vision-mode, so --vision gpu can tell it apart
         self.assertFalse(R.desc_matches(desc, glimmer(vision="off")))
         self.assertTrue(R.desc_matches(desc, glimmer(vision="on")))
+
+        cfg_path.write_text(json.dumps({**base, "args": [*base["args"], "--mmproj", str(mmproj), "--vision-mode", "auto"]}),
+                            encoding="utf-8")
+        desc = cat.strata.describe_config(cfg_path)
+        self.assertEqual(desc["images"], "on")                     # auto: on, device left to the engine
+        self.assertTrue(R.desc_matches(desc, glimmer(vision="on")))
+        self.assertFalse(R.desc_matches(desc, glimmer(vision="cpu")))
+
+    def test_switching_the_picture_device_reruns_setup_and_then_matches(self) -> None:
+        # an install made with --vision cpu, then `strata launch --vision gpu` (and back): the launcher must not skip setup,
+        # and the run config setup then writes must match the new choice (no setup on every launch)
+        cat = catalog(HW_24)
+        cfg_dir = Path(self.home.env["STRATA_INSTALL_DIR"])
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        m_dir = self.home.base / "m"
+        m_dir.mkdir(parents=True, exist_ok=True)
+        model = m_dir / "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
+        mmproj = m_dir / "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"
+        for p in (model, mmproj):
+            p.write_bytes(b"x")
+        cfg_path = cfg_dir / "strata-glimmer-ud-q4_k_xl.json"
+
+        def installed(device: str) -> dict:
+            args = glimmer_fit.launch_plan(model, 24.0, 64.0, build="UD-Q4_K_XL", mmproj_path=mmproj, vision_mode=device)
+            self.assertEqual(args[args.index("--vision-mode") + 1], device)
+            cfg_path.write_text(json.dumps({"exe": "component:strata-glimmer", "arch": "muse-glimmer",
+                                            "model_name": "glimmer-ud-q4_k_xl", "args": args}), encoding="utf-8")
+            return cat.strata.describe_config(cfg_path)
+
+        for have, want in (("cpu", "gpu"), ("gpu", "cpu")):
+            self.assertFalse(R.desc_matches(installed(have), glimmer(vision=want)), f"{have} -> {want} must run setup")
+            self.assertTrue(R.desc_matches(installed(want), glimmer(vision=want)), f"{want} after setup must match")
 
 
 class GlimmerLaunchPlanVisionTests(unittest.TestCase):
