@@ -284,7 +284,12 @@ def desc_matches(desc: dict, s: S.LaunchSettings, *, arch: str | None = None) ->
     if q36_kv is not None:
         if own_path_fit.kv_format(desc.get("kv")) != q36_kv:
             return False
-    elif s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b", "glimmer"):
+    elif s.family == "glimmer":
+        from strata_control import glimmer_family as GF
+        want_kv = str(s.kv or "").lower()
+        if want_kv in GF.KV_FORMATS and str(desc.get("kv") or GF.DEFAULT_KV).lower() != want_kv:
+            return False                                     # --kv names another Muse-Glimmer memory format than the installed one: setup runs again (it takes these, setup_args)
+    elif s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
         want_kv = s.kv or ("int8" if (s.context or 32768) > 8192 else "fp16")
         if desc.get("kv") not in (None, want_kv) and (s.context or 32768) > 8192:
             return False
