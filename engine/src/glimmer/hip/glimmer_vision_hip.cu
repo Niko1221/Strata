@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // engine/src/glimmer/hip/glimmer_vision_hip.cu - Cleanroom zero-BLAS AMD HIP Vision encoder kernels
 // Persistent BF16 weight cache (high-VRAM) + automatic low-VRAM streaming mode +
-// 64x64 register-tiled BF16 GEMM + single-pass online-softmax ViT multi-head attention,
+// 64x64 register-tiled BF16 GEMM (plus opt-in Wave32 WMMA via GLIMMER_VISION_WMMA=1) +
+// 16-key LDS-tiled single-pass online-softmax ViT multi-head attention,
 // with strict OOM/WDDM-budget fallback to the CPU path.
 
 #include "../glimmer_vision_cuda.hpp"
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -241,6 +243,16 @@ size_t query_free_vram() {
     return free_b;
 }
 
+// Opt-in BF16-input Wave32 WMMA path (default OFF to keep FP32 activation precision in bf16_gemm_tiled).
+bool vision_wmma_enabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("GLIMMER_VISION_WMMA");
+        if (!v || !*v) return false;
+        return std::atoi(v) != 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0;
+    }();
+    return enabled;
+}
+
 bool grow_f32_buf(float*& p, size_t& cap, size_t need, size_t reserve_bytes) {
     if (need <= cap) return true;
     const size_t bytes = need * sizeof(float);
@@ -416,18 +428,20 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
         }
 
         bool launched_wmma = false;
-        static const bool dev_wmma = strata::glimmer::hip_wmma::device_has_wmma(0);
-        if (dev_wmma && grow_u16_buf(g_x_bf16, g_x_bf16_cap, xn, kStreamReserveBytes)) {
-            if (!g_x_bf16_valid) {
-                const unsigned blocks = static_cast<unsigned>((xn + 255u) / 256u);
-                hipLaunchKernelGGL(k_f32_to_bf16_vis, dim3(blocks), dim3(256), 0, 0, g_xd, g_x_bf16, xn);
-                if (hipGetLastError() != hipSuccess) return false;
-                g_x_bf16_valid = true;
+        if (vision_wmma_enabled()) {
+            static const bool dev_wmma = strata::glimmer::hip_wmma::device_has_wmma(0);
+            if (dev_wmma && grow_u16_buf(g_x_bf16, g_x_bf16_cap, xn, kStreamReserveBytes)) {
+                if (!g_x_bf16_valid) {
+                    const unsigned blocks = static_cast<unsigned>((xn + 255u) / 256u);
+                    hipLaunchKernelGGL(k_f32_to_bf16_vis, dim3(blocks), dim3(256), 0, 0, g_xd, g_x_bf16, xn);
+                    if (hipGetLastError() != hipSuccess) return false;
+                    g_x_bf16_valid = true;
+                }
+                launched_wmma = strata::glimmer::hip_wmma::gemm_bf16(
+                    reinterpret_cast<const __hip_bfloat16*>(g_x_bf16),
+                    reinterpret_cast<const __hip_bfloat16*>(d_w),
+                    g_yd, cur_t, n_out, n_in, n_out, 1.0f, nullptr, true);
             }
-            launched_wmma = strata::glimmer::hip_wmma::gemm_bf16(
-                reinterpret_cast<const __hip_bfloat16*>(g_x_bf16),
-                reinterpret_cast<const __hip_bfloat16*>(d_w),
-                g_yd, cur_t, n_out, n_in, n_out, 1.0f, nullptr, true);
         }
         if (!launched_wmma) {
             const dim3 grid(static_cast<unsigned>((cur_t + 63) / 64),
