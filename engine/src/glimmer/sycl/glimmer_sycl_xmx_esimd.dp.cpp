@@ -275,12 +275,13 @@ void launch_plain_16(sycl::queue& q, const uint16_t* W, int lda, const uint16_t*
 
 // Zero-transpose Xe2 ESIMD BF16 XMX GEMM consuming pre-VNNI B tiles [N/16, K/16, 128 u32]:
 //   - 32M x 32N per thread (MT=4, NT=2 -> 8 DPAS/step, 16.0 FLOPs/B, ONLY ~88 GRFs -> grf_size<128> FULL 8-thread/XVE!)
-//   - 128M x 128N per WG (WGM=4, WGN=4 = 16 threads, 4-way L1 sharing of A and B!)
+//   - 64M x 128N per WG (WGM=2, WGN=4, 8 threads sharing 32-row A tiles across N).
 //   - ZERO 2D hardware transpose on B: 100% contiguous 256B block_load<uint32_t, 64>!
-class KEsFastVnniBf16;
+template <bool PrefetchX, int Ahead, bool Share, bool Sliced> class KEsFastVnniBf16;
 
+template <bool PrefetchX, int Ahead = 0, bool Share = false, bool Sliced = false>
 void launch_esimd_fast_vnni_bf16(sycl::queue& q, const uint16_t* W_vnni, const uint16_t* X, int ldx,
-                                 float* Y, int ldy, int N, int Tn, int K, float alpha, float beta) {
+                                 float* Y, int ldy, int N, int Tn, int K, float alpha, float beta, bool resume = false) {
     constexpr int MT = 4, NT = 2;
     constexpr int TM = MT * 8, TN = NT * 16;     // 32M x 32N per thread
     constexpr int WGM = 2, WGN = 4, WG = WGM * WGN;
@@ -299,10 +300,10 @@ void launch_esimd_fast_vnni_bf16(sycl::queue& q, const uint16_t* W_vnni, const u
     const unsigned y_h = static_cast<unsigned>(Tn) - 1u;
     const unsigned y_p = static_cast<unsigned>(ldy) * 4u - 1u;
 #if STRATA_HAVE_GRF_PROPS
-    auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+    auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<Ahead ? 256 : 128>};
 #endif
     q.submit([&](sycl::handler& h) {
-        h.parallel_for<KEsFastVnniBf16>(
+        h.parallel_for<KEsFastVnniBf16<PrefetchX, Ahead, Share, Sliced>>(
             sycl::nd_range<1>(static_cast<size_t>(nbm) * static_cast<size_t>(nbn) * WG, WG),
 #if STRATA_HAVE_GRF_PROPS
             props,
@@ -337,59 +338,126 @@ void launch_esimd_fast_vnni_bf16(sycl::queue& q, const uint16_t* W_vnni, const u
                 const uint32_t* bp0 = Bu + static_cast<size_t>(nt0) * static_cast<size_t>(nk16) * 128u;
                 const uint32_t* bp1 = Bu + static_cast<size_t>(nt1) * static_cast<size_t>(nk16) * 128u;
 
+                const uint32_t* ptr[NT];
+                if constexpr (Ahead) {
+#pragma unroll
+                    for (int col = 0; col < NT; ++col) {
+                        const int ncol = n0 + 16 * col < N ? n0 + 16 * col : n0;
+                        ptr[col] = Bu + static_cast<size_t>(ncol >> 4) * nk16 * 128u;
+                    }
+                }
                 simd<float, 128> acc[MT][NT];
 #pragma unroll
                 for (int i = 0; i < MT; ++i)
 #pragma unroll
-                    for (int j = 0; j < NT; ++j) acc[i][j] = 0.0f;
+                    for (int j = 0; j < NT; ++j) {
+                        acc[i][j] = 0.0f;
+                        if constexpr (Sliced) {
+                            if (resume)
+                                acc[i][j] = load_2d<float, 16, 8, 1, false, false>(
+                                    Y, y_w, y_h, y_p, n0 + 16 * j, m0 + 8 * i);
+                        }
+                    }
 
                 sycl::ext::oneapi::experimental::properties pfp{
                     cache_hint_L1<cache_hint::cached>, cache_hint_L2<cache_hint::cached>};
 
-                for (int kb = 0; kb < nk16; ++kb) {
-                    const int kd = kb * 8;
-                    const size_t boff = static_cast<size_t>(kb) * 128u;
-                    simd<uint32_t, 128> a0 = load_2d<uint32_t, 8, 16, 1, false, false>(Au, a_w, a_h, a_p, kd, m0);
-                    simd<uint32_t, 128> a1 = load_2d<uint32_t, 8, 16, 1, false, false>(Au, a_w, a_h, a_p, kd, m0 + 16);
-                    simd<uint32_t, 128> bw0, bw1;
-                    bw0.template select<64, 1>(0)  = block_load<uint32_t, 64>(bp0 + boff);
-                    bw0.template select<64, 1>(64) = block_load<uint32_t, 64>(bp0 + boff + 64u);
-                    bw1.template select<64, 1>(0)  = block_load<uint32_t, 64>(bp1 + boff);
-                    bw1.template select<64, 1>(64) = block_load<uint32_t, 64>(bp1 + boff + 64u);
-                    if (kb + 4 < nk16) {
-                        const size_t pf_off = static_cast<size_t>(kb + 4) * 128u;
-                        prefetch<uint32_t, 64>(bp0 + pf_off, pfp);
-                        prefetch<uint32_t, 64>(bp0 + pf_off + 64u, pfp);
-                        prefetch<uint32_t, 64>(bp1 + pf_off, pfp);
-                        prefetch<uint32_t, 64>(bp1 + pf_off + 64u, pfp);
+                // Unrolling two DPAS steps is worthwhile for short blocks and
+                // full tiles with enough concurrent rows. Keep K order unchanged.
+                if constexpr (Ahead) {
+#pragma unroll 2
+                    for (int kb = 0; kb < nk16; ++kb) {
+                        const size_t boff = static_cast<size_t>(kb) * 128u;
+                        simd<int, 64> av[MT];
+                        simd<int, 128> bv[NT];
+#pragma unroll
+                        for (int i = 0; i < MT / 2; ++i) {
+                            auto x = load_2d<uint32_t, 8, 16, 1, false, false>(Au, a_w, a_h, a_p, kb * 8, m0 + 16 * i);
+                            av[2 * i] = x.template bit_cast_view<int>().template select<64, 1>(0);
+                            av[2 * i + 1] = x.template bit_cast_view<int>().template select<64, 1>(64);
+                        }
+#pragma unroll
+                        for (int j = 0; j < NT; ++j) {
+                            simd<uint32_t, 128> w;
+                            w.template select<64, 1>(0) = block_load<uint32_t, 64>(ptr[j] + boff);
+                            w.template select<64, 1>(64) = block_load<uint32_t, 64>(ptr[j] + boff + 64u);
+                            bv[j] = w.template bit_cast_view<int>();
+                        }
+                        if (kb + Ahead < nk16) {
+                            prefetch_2d<uint32_t, 8, 8, 1>(Au, a_w, a_h, a_p, (kb + Ahead) * 8, m0 + tn * 8, pfp);
+#pragma unroll
+                            for (int j = 0; j < NT; ++j) {
+                                const auto* wp = ptr[j] + static_cast<size_t>(kb + Ahead) * 128u;
+                                if constexpr (Share) {
+                                    prefetch<uint32_t, 64>(wp + tm * 64, pfp);
+                                } else {
+                                    prefetch<uint32_t, 64>(wp, pfp);
+                                    prefetch<uint32_t, 64>(wp + 64, pfp);
+                                }
+                            }
+                        }
+#pragma unroll
+                        for (int j = 0; j < NT; ++j) {
+#pragma unroll
+                            for (int i = 0; i < MT; ++i)
+                                acc[i][j] = xmx::dpas<8, 8, float, float, int, int, PA, PA>(acc[i][j], bv[j], av[i]);
+                        }
                     }
-                    simd<uint32_t, 64> au0 = a0.template select<64, 1>(0);
-                    simd<uint32_t, 64> au1 = a0.template select<64, 1>(64);
-                    simd<uint32_t, 64> au2 = a1.template select<64, 1>(0);
-                    simd<uint32_t, 64> au3 = a1.template select<64, 1>(64);
-                    simd<int, 64> ai0 = au0.template bit_cast_view<int>();
-                    simd<int, 64> ai1 = au1.template bit_cast_view<int>();
-                    simd<int, 64> ai2 = au2.template bit_cast_view<int>();
-                    simd<int, 64> ai3 = au3.template bit_cast_view<int>();
-                    simd<int, 128> bi0 = bw0.template bit_cast_view<int>();
-                    simd<int, 128> bi1 = bw1.template bit_cast_view<int>();
-                    acc[0][0] = xmx::dpas<8, 8, float, float, int, int, PA, PA>(acc[0][0], bi0, ai0);
-                    acc[1][0] = xmx::dpas<8, 8, float, float, int, int, PA, PA>(acc[1][0], bi0, ai1);
-                    acc[2][0] = xmx::dpas<8, 8, float, float, int, int, PA, PA>(acc[2][0], bi0, ai2);
-                    acc[3][0] = xmx::dpas<8, 8, float, float, int, int, PA, PA>(acc[3][0], bi0, ai3);
-                    acc[0][1] = xmx::dpas<8, 8, float, float, int, int, PA, PA>(acc[0][1], bi1, ai0);
-                    acc[1][1] = xmx::dpas<8, 8, float, float, int, int, PA, PA>(acc[1][1], bi1, ai1);
-                    acc[2][1] = xmx::dpas<8, 8, float, float, int, int, PA, PA>(acc[2][1], bi1, ai2);
-                    acc[3][1] = xmx::dpas<8, 8, float, float, int, int, PA, PA>(acc[3][1], bi1, ai3);
+                } else {
+                    for (int kb = 0; kb < nk16; ++kb) {
+                        const int kd = kb * 8;
+                        const size_t boff = static_cast<size_t>(kb) * 128u;
+                        simd<uint32_t, 128> a0 = load_2d<uint32_t, 8, 16, 1, false, false>(Au, a_w, a_h, a_p, kd, m0);
+                        simd<uint32_t, 128> a1 = load_2d<uint32_t, 8, 16, 1, false, false>(Au, a_w, a_h, a_p, kd, m0 + 16);
+                        simd<uint32_t, 128> bw0, bw1;
+                        bw0.template select<64, 1>(0)  = block_load<uint32_t, 64>(bp0 + boff);
+                        bw0.template select<64, 1>(64) = block_load<uint32_t, 64>(bp0 + boff + 64u);
+                        bw1.template select<64, 1>(0)  = block_load<uint32_t, 64>(bp1 + boff);
+                        bw1.template select<64, 1>(64) = block_load<uint32_t, 64>(bp1 + boff + 64u);
+                        constexpr int ahead = PrefetchX ? 2 : 4;
+                        if (kb + ahead < nk16) {
+                            // The four N threads share the activation tile. Fetch
+                            // eight rows each, keeping the original DPAS order.
+                            if constexpr (PrefetchX)
+                                prefetch_2d<uint32_t, 8, 8, 1>(Au, a_w, a_h, a_p, (kb + ahead) * 8, m0 + tn * 8, pfp);
+                            const size_t pf_off = static_cast<size_t>(kb + ahead) * 128u;
+                            prefetch<uint32_t, 64>(bp0 + pf_off, pfp);
+                            prefetch<uint32_t, 64>(bp0 + pf_off + 64u, pfp);
+                            prefetch<uint32_t, 64>(bp1 + pf_off, pfp);
+                            prefetch<uint32_t, 64>(bp1 + pf_off + 64u, pfp);
+                        }
+                        simd<uint32_t, 64> au0 = a0.template select<64, 1>(0);
+                        simd<uint32_t, 64> au1 = a0.template select<64, 1>(64);
+                        simd<uint32_t, 64> au2 = a1.template select<64, 1>(0);
+                        simd<uint32_t, 64> au3 = a1.template select<64, 1>(64);
+                        simd<int, 64> ai0 = au0.template bit_cast_view<int>();
+                        simd<int, 64> ai1 = au1.template bit_cast_view<int>();
+                        simd<int, 64> ai2 = au2.template bit_cast_view<int>();
+                        simd<int, 64> ai3 = au3.template bit_cast_view<int>();
+                        simd<int, 128> bi0 = bw0.template bit_cast_view<int>();
+                        simd<int, 128> bi1 = bw1.template bit_cast_view<int>();
+                        acc[0][0] = xmx::dpas<8, 8, float, float, int, int, PA, PA>(acc[0][0], bi0, ai0);
+                        acc[1][0] = xmx::dpas<8, 8, float, float, int, int, PA, PA>(acc[1][0], bi0, ai1);
+                        acc[2][0] = xmx::dpas<8, 8, float, float, int, int, PA, PA>(acc[2][0], bi0, ai2);
+                        acc[3][0] = xmx::dpas<8, 8, float, float, int, int, PA, PA>(acc[3][0], bi0, ai3);
+                        acc[0][1] = xmx::dpas<8, 8, float, float, int, int, PA, PA>(acc[0][1], bi1, ai0);
+                        acc[1][1] = xmx::dpas<8, 8, float, float, int, int, PA, PA>(acc[1][1], bi1, ai1);
+                        acc[2][1] = xmx::dpas<8, 8, float, float, int, int, PA, PA>(acc[2][1], bi1, ai2);
+                        acc[3][1] = xmx::dpas<8, 8, float, float, int, int, PA, PA>(acc[3][1], bi1, ai3);
+                    }
                 }
 #pragma unroll
                 for (int i = 0; i < MT; ++i)
 #pragma unroll
                     for (int j = 0; j < NT; ++j) {
-                        simd<float, 128> v = acc[i][j] * alpha;
-                        if (beta != 0.0f) {
-                            simd<float, 128> o = load_2d<float, 16, 8, 1, false, false>(Y, y_w, y_h, y_p, n0 + 16 * j, m0 + 8 * i);
-                            v += o * beta;
+                        simd<float, 128> v = acc[i][j];
+                        if constexpr (!Sliced) {
+                            v *= alpha;
+                            if (beta != 0.0f) {
+                                simd<float, 128> o = load_2d<float, 16, 8, 1, false, false>(
+                                    Y, y_w, y_h, y_p, n0 + 16 * j, m0 + 8 * i);
+                                v += o * beta;
+                            }
                         }
                         store_2d<float, 16, 8>(Y, y_w, y_h, y_p, n0 + 16 * j, m0 + 8 * i, v);
                     }
@@ -1834,11 +1902,12 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE void deq_block32_to_bf16_slm(
     }
 }
 
-template <int QT, bool kVnni = false> class KDeqTileBf16Esimd;
+template <int QT, bool kVnni, bool Sliced, bool Paired> class KDeqTileBf16Esimd;
 
-template <int QT, bool kVnni = false>
+template <int QT, bool kVnni = false, bool Sliced = false, bool Paired = false>
 void launch_deq_bf16_esimd_typed(sycl::queue& q, const uint8_t* W_soa16, uint16_t* dst_bf16,
-                                 int row0, int tile_n, int K) {
+                                 int row0, int tile_n, int K, int full_k = 0, int start = 0,
+                                 const uint8_t* up = nullptr) {
     constexpr uint32_t kSbBytes = QtSbBytes<QT>::kBytes;
     constexpr uint32_t kTileSbBytes = 16u * kSbBytes;
     constexpr int kWg = kVnni ? 16 : 8;
@@ -1846,9 +1915,15 @@ void launch_deq_bf16_esimd_typed(sycl::queue& q, const uint8_t* W_soa16, uint16_
     const int nsb = K / 256;
     const int t0 = row0 / 16;
     const int n_tiles = tile_n / 16;
-    const size_t total_jobs = static_cast<size_t>(n_tiles) * static_cast<size_t>(nsb);
+    const size_t per_matrix = static_cast<size_t>(n_tiles) * static_cast<size_t>(nsb);
+    const size_t total_jobs = Paired ? 2 * per_matrix : per_matrix;
     const size_t n_wgs = (total_jobs + kWg - 1u) / kWg;
-    const uint8_t* w_base = W_soa16 + static_cast<size_t>(t0) * static_cast<size_t>(nsb) * kTileSbBytes;
+    // A submatrix occupies a contiguous strip in each repacked 16-row tile.
+    static_assert(!(Sliced && Paired));
+    static_assert(!(Sliced || Paired) || (QT == 12 && kVnni));
+    const size_t stride = Sliced ? full_k / 256 : nsb;
+    const size_t base = static_cast<size_t>(t0) * stride + (Sliced ? start / 256 : 0);
+    const uint8_t* w_base = W_soa16 + base * kTileSbBytes;
     const size_t k_half = static_cast<size_t>(K >> 1);
     uint32_t* dst_base_u32 = reinterpret_cast<uint32_t*>(dst_bf16);
 
@@ -1856,7 +1931,7 @@ void launch_deq_bf16_esimd_typed(sycl::queue& q, const uint8_t* W_soa16, uint16_
     auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
 #endif
 
-    q.parallel_for<KDeqTileBf16Esimd<QT, kVnni>>(
+    q.parallel_for<KDeqTileBf16Esimd<QT, kVnni, Sliced, Paired>>(
         sycl::nd_range<1>(n_wgs * kWg, kWg),
 #if STRATA_HAVE_GRF_PROPS
         props,
@@ -1871,7 +1946,16 @@ void launch_deq_bf16_esimd_typed(sycl::queue& q, const uint8_t* W_soa16, uint16_
             const es::simd<uint32_t, 16> r_off(0u, 68u);
             const size_t t = job / static_cast<size_t>(nsb);
             const size_t sb = job % static_cast<size_t>(nsb);
-            const uint8_t* tile_u8 = w_base + job * kTileSbBytes;
+            const uint8_t* tile_u8;
+            if constexpr (Paired) {
+                const bool second = job >= per_matrix;
+                const size_t index = base + (second ? job - per_matrix : job);
+                tile_u8 = (second ? up : W_soa16) + index * kTileSbBytes;
+            } else if constexpr (Sliced) {
+                tile_u8 = w_base + (t * stride + sb) * kTileSbBytes;
+            } else {
+                tile_u8 = w_base + job * kTileSbBytes;
+            }
             uint32_t* out_sb_u32 = kVnni
                 ? (dst_base_u32 + job * 2048u)
                 : (dst_base_u32 + (t * 16u) * k_half + sb * 128u);
@@ -2442,9 +2526,35 @@ void launch_xmx_dense_gemm_bf16(sycl::queue& q, const uint16_t* W, int lda,
 
 void launch_xmx_dense_gemm_bf16_vnni(sycl::queue& q, const uint16_t* W_vnni,
                                      const uint16_t* X, int ldx, float* Y, int ldy,
-                                     int N, int T, int K, float alpha, float beta) {
+                                     int N, int T, int K, float alpha, float beta, bool prefetch_x) {
     if (N <= 0 || T <= 0 || K <= 0) return;
-    launch_esimd_fast_vnni_bf16(q, W_vnni, X, ldx, Y, ldy, N, T, K, alpha, beta);
+#if STRATA_HAVE_GRF_PROPS
+    // Target Q, gate and output. A partial final workgroup may lack
+    // the second row thread, so keep full prefetch for its short tile.
+    if (prefetch_x && ((K == 6656 && ldy == 4096) || (K == 4096 && ldy == 6656))) {
+        if (T <= 512)
+            return launch_esimd_fast_vnni_bf16<true, 3>(q, W_vnni, X, ldx, Y, ldy, N, T, K, alpha, beta);
+        if (T > 640 && ((T + 31) / 32) % 2 == 0)
+            return launch_esimd_fast_vnni_bf16<true, 3, true>(q, W_vnni, X, ldx, Y, ldy, N, T, K, alpha, beta);
+    }
+    if (prefetch_x && ((K == 6656 && ldy == 19968) || (K == 19968 && ldy == 6656))) {
+        // Each 64-row group has two 32-row tiles. If only one is present,
+        // the inactive thread cannot prefetch its half of the weight tile.
+        const bool both_rows = ((T + 31) / 32) % 2 == 0;
+        if (T <= 256 || (K == 6656 && T <= 512 && both_rows))
+            return launch_esimd_fast_vnni_bf16<true, 3>(q, W_vnni, X, ldx, Y, ldy, N, T, K, alpha, beta);
+        if (T > 640) {
+            if (K == 19968)
+                return launch_esimd_fast_vnni_bf16<true, 2>(q, W_vnni, X, ldx, Y, ldy, N, T, K, alpha, beta);
+            if (both_rows)
+                return launch_esimd_fast_vnni_bf16<true, 3, true>(q, W_vnni, X, ldx, Y, ldy, N, T, K, alpha, beta);
+        }
+    }
+#endif
+    if (prefetch_x)
+        launch_esimd_fast_vnni_bf16<true>(q, W_vnni, X, ldx, Y, ldy, N, T, K, alpha, beta);
+    else
+        launch_esimd_fast_vnni_bf16<false>(q, W_vnni, X, ldx, Y, ldy, N, T, K, alpha, beta);
 }
 
 void launch_xmx_dense_gemm_f16(sycl::queue& q, const uint16_t* W, int lda,
@@ -2680,6 +2790,16 @@ void launch_pack_q8_1_tiles(sycl::queue& q, const Q81BlockRaw* X_q8_1,
     });
 }
 
+// Project K and V into the same row layout as a stacked KV weight.
+// The input tile is the query projection's BF16 activation.
+void launch_bmg_q4k_kv_prefill(sycl::queue& q, const void* wk, const void* wv, const uint16_t* x,
+                               uint16_t* tile, float* kv, int T) {
+    constexpr int K = 6656, N = 256;
+    launch_deq_bf16_esimd_typed<12, true, false, true>(q, static_cast<const uint8_t*>(wk), tile, 0,
+                                                       N, K, 0, 0, static_cast<const uint8_t*>(wv));
+    launch_esimd_fast_vnni_bf16<true, 2>(q, tile, x, K, kv, 2 * N, 2 * N, T, K, 1.0f, 0.0f);
+}
+
 bool launch_esimd_xmx_q8_1_soa16(sycl::queue& q, int qtype, const void* W_soa16,
                                  const Q81BlockRaw* X_q8_1, const Q81Tile16* X_tiles,
                                  const Q81Tile16Split* X_split,
@@ -2751,6 +2871,10 @@ bool launch_esimd_xmx_q8_1(sycl::queue& q, int qtype, const void* W, const Q81Bl
                            float* Y_f32, int K, int N, int T, const sycl_rt::SyclIqTables& tbl) {
     (void)q; (void)qtype; (void)W; (void)X_q8_1; (void)Y_f32; (void)K; (void)N; (void)T; (void)tbl;
     return false;
+}
+
+bool w2_prefill_active() noexcept {
+    return w2::w2_prefill_enabled() && sycl_rt::device_info(sycl_rt::current_device()).is_xe2_plus;
 }
 
 size_t w2_q8k_act2_bytes(int M, int K) noexcept {
