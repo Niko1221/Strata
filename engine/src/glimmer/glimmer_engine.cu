@@ -1436,6 +1436,7 @@ struct GlimmerEngine::Impl {
     bool use_fp8_prefill = false;
     bool use_sm86_fast_prefill = false;
     bool use_nvfp4_prefill = true;
+    bool use_nvfp4_bwsmall_hybrid = false;
     bool use_suffix = true;
     bool use_ze_spec = false;
     int draft_offer_k = 15;
@@ -1652,7 +1653,8 @@ struct GlimmerEngine::Impl {
             return false;
         }
         if (mat.qtype == 42 && ((mat.n_in & 63) != 0)) return false;
-        return (T >= 64) && (mat.n_out >= 1024 || !is_batched_decode);
+        const int min_nvfp4_t = use_nvfp4_bwsmall_hybrid ? 2048 : 64;
+        return (T >= min_nvfp4_t) && (mat.n_out >= 1024 || !is_batched_decode);
     }
 
     bool will_use_mxfp8_lt(const DeviceWorkspace& w, const GpuMatrix& mat, int T,
@@ -1956,6 +1958,9 @@ struct GlimmerEngine::Impl {
             kMaxChunk = std::clamp(plan.prefill_chunk, min_auto_chunk, 4096);
             if (parallel_slots == 1 && tight_vram && plan.total_cpu_ffn_bytes > 0 && kMaxChunk > 128) {
                 kMaxChunk = 128; // Saves ~180 MiB activation scratch on 12 GB spilled cards
+            } else if (plan.arch == GlimmerArchClass::BwSmall && parallel_slots == 1 &&
+                       !tight_vram && plan.total_cpu_ffn_bytes == 0 && kMaxChunk < 2048) {
+                kMaxChunk = 2048; // +40% pp4K/pp16K at 0 MiB extra VRAM on RTX 5080
             }
         }
         kMaxChunk = std::min(kMaxChunk, std::max(64, max_ctx));
@@ -1992,6 +1997,9 @@ struct GlimmerEngine::Impl {
                             ((flags.prefill_mxfp8_override >= 0)
                                  ? (flags.prefill_mxfp8_override == 0)
                                  : default_nvfp4);
+        use_nvfp4_bwsmall_hybrid = use_nvfp4_prefill &&
+                                   (plan.arch == GlimmerArchClass::BwSmall) &&
+                                   (flags.prefill_mxfp8_override < 0);
 
         // Host-RAM DFlash-2 selector & CPU FFN load options.
         GlimmerLoadOptions load_opts{};
