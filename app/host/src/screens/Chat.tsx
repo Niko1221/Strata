@@ -845,7 +845,8 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
             const target = textareaRef.current;
             if (!target) return;
             const nextCap = composerCap(window.innerHeight);
-            if (target.scrollHeight > target.clientHeight) {
+            // At fractional zoom, WebKit can report 1px of overflow even when the text fits.
+            if (target.scrollHeight > target.clientHeight + 1) {
                 target.style.height = `${Math.min(nextCap, target.scrollHeight)}px`;
                 return;
             }
