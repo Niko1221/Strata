@@ -6,27 +6,45 @@
 #include <vector>
 
 namespace strata::hy4_flash {
-// Exact online counts, lazily halved by processed-token age. Single host owner.
-// Only route IDs already observed by plan_slots contribute; no offline profile.
+// Exact online dual-timescale counts, lazily halved by processed-token age (Plan 3 Y2).
+// Single host owner. Only route IDs already observed by plan_slots contribute; no offline profile.
 class ExpertHeat {
-    struct Entry { uint16_t count = 0; uint64_t epoch = 0; };
+    struct Entry {
+        uint16_t slow = 0;
+        uint16_t fast = 0;
+        uint64_t epoch_slow = 0;
+        uint64_t epoch_fast = 0;
+    };
     std::vector<Entry> entries_;
     uint64_t tokens_ = 0;
+    void refresh(Entry& e) const {
+        const uint64_t es = tokens_ / decay_tokens;
+        const uint64_t age_s = es - e.epoch_slow;
+        if (age_s) { e.slow = age_s >= 16 ? 0 : uint16_t(e.slow >> age_s); e.epoch_slow = es; }
+        const uint64_t ef = tokens_ / decay_fast;
+        const uint64_t age_f = ef - e.epoch_fast;
+        if (age_f) { e.fast = age_f >= 16 ? 0 : uint16_t(e.fast >> age_f); e.epoch_fast = ef; }
+    }
 public:
     static constexpr uint64_t decay_tokens = 100;
+    static constexpr uint64_t decay_fast = 3;
+    static constexpr uint32_t fast_weight = 6;
     static constexpr int sample_slots = 32;
     void reset(std::size_t keys) { entries_.assign(keys, {}); tokens_ = 0; }
     void advance_tokens(uint64_t count) { tokens_ += count; }
     uint16_t score(std::size_t key) {
         Entry& e = entries_[key];
-        const uint64_t epoch = tokens_ / decay_tokens;
-        const uint64_t age = epoch - e.epoch;
-        if (age) { e.count = age >= 16 ? 0 : uint16_t(e.count >> age); e.epoch = epoch; }
-        return e.count;
+        refresh(e);
+        const uint32_t combined = uint32_t(e.slow) + fast_weight * uint32_t(e.fast);
+        return combined > std::numeric_limits<uint16_t>::max()
+            ? std::numeric_limits<uint16_t>::max()
+            : uint16_t(combined);
     }
     void observe(std::size_t key) {
-        (void) score(key);
-        if (entries_[key].count != std::numeric_limits<uint16_t>::max()) ++entries_[key].count;
+        Entry& e = entries_[key];
+        refresh(e);
+        if (e.slow != std::numeric_limits<uint16_t>::max()) ++e.slow;
+        if (e.fast != std::numeric_limits<uint16_t>::max()) ++e.fast;
     }
     // Return a pool-local victim only if admission beats its frequency. Never
     // touch ownership, CLOCK bits, or the current group's protected readers.

@@ -39,6 +39,7 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #endif
 #include "strata/hy4flash_gguf/prefill_moe.hpp"
 #include "strata/hy4flash_gguf/cpu_experts.hpp"
+#include "strata/hy4flash_gguf/cpu/pool.hpp"
 #include "strata/hy4flash_gguf/engram.hpp"
 #include "strata/hy4flash_gguf/geometry.hpp"
 #include "strata/hy4flash_gguf/ihc.hpp"
@@ -1266,7 +1267,7 @@ struct ExpertSlices {
     static bool direct_swap_enabled() {
         static const bool on = [] {
             const char* v = std::getenv("STRATA_HY4_FLASH_DIRECT_SWAP");
-            return v != nullptr && std::atoi(v) != 0;
+            return v == nullptr || std::atoi(v) != 0;
         }();
         return on;
     }
@@ -1569,11 +1570,13 @@ struct ExpertSlices {
 
     bool enqueue_device_map() {
         if(!async_device_plan)return true;
+        if(!async_map_dirty)return true;
         if(!async_device_slots || !async_map_pinned || async_map_count!=slot_of.size())return false;
         OffloadNvtx mark("hy4-flash.async_map_h2d");
         const std::size_t bytes=async_map_count*sizeof(int32_t);
         std::memcpy(async_map_pinned,slot_of.data(),bytes);
         if(cudaMemcpyAsync(async_device_slots,async_map_pinned,bytes,cudaMemcpyHostToDevice,copy)!=cudaSuccess)return false;
+        async_map_dirty=false;
         async_map_bytes+=bytes;++async_map_uploads;
         return true;
     }
@@ -1659,7 +1662,7 @@ struct ExpertSlices {
                 if (slot >= 0) {
                     const int32_t old = key_of[(std::size_t)(q.g0+slot)];
                     outgoing_key = old;
-                    if (old >= 0 && (std::size_t)old < slot_of.size()) { slot_of[(std::size_t)old] = -1; ++evictions; }
+                    if (old >= 0 && (std::size_t)old < slot_of.size()) { slot_of[(std::size_t)old] = -1; async_map_dirty = true; ++evictions; }
                 }
             }
             if (slot < 0) {
@@ -1668,6 +1671,7 @@ struct ExpertSlices {
             } else {
                 const std::size_t key = (std::size_t)block_id * n_expert + ids[j];
                 slot_of[key] = slot; key_of[(std::size_t)(q.g0+slot)] = (int32_t)key;
+                async_map_dirty = true;
                 used[(std::size_t)(q.g0+slot)] = 1; claimed[(std::size_t)(q.g0+slot)] = group_mark;
             }
             indices[j] = slot; missing.push_back({ids[j],slot,(int)missing.size(),outgoing_key});
@@ -2017,6 +2021,13 @@ struct ExpertSlices {
                      double(peer.exp_bytes) / double(1ull << 30));
     }
     void cpu_loop() {
+        const char* pin_env = std::getenv("STRATA_HY4_FLASH_PIN_THREADS");
+        const int hw = (int) std::thread::hardware_concurrency();
+        struct ScopedPin {
+            cpu::ThreadAffinity prev;
+            explicit ScopedPin(int core) : prev(core >= 0 ? cpu::pin_current_thread(core) : cpu::ThreadAffinity{}) {}
+            ~ScopedPin() { cpu::restore_thread_affinity(prev); }
+        } pin_guard((!pin_env || std::atoi(pin_env) != 0) && hw >= 4 ? hw - 2 : -1);
         if(cudaSetDevice(async_device)!=cudaSuccess){async_fail(20,"CPU worker cudaSetDevice");return;}
         for(;;) {
             AsyncLayer* a;uint32_t epoch,mask;int ids[kWays];
@@ -2151,6 +2162,13 @@ struct ExpertSlices {
     }
 
     void async_loop() {
+        const char* pin_env = std::getenv("STRATA_HY4_FLASH_PIN_THREADS");
+        const int hw = (int) std::thread::hardware_concurrency();
+        struct ScopedPin {
+            cpu::ThreadAffinity prev;
+            explicit ScopedPin(int core) : prev(core >= 0 ? cpu::pin_current_thread(core) : cpu::ThreadAffinity{}) {}
+            ~ScopedPin() { cpu::restore_thread_affinity(prev); }
+        } pin_guard((!pin_env || std::atoi(pin_env) != 0) && hw >= 4 ? hw - 1 : -1);
         if(cudaSetDevice(async_device)!=cudaSuccess) {async_fail(1,"worker cudaSetDevice");async_started.store(true);return;}
         async_started.store(true,std::memory_order_release);
         std::vector<int32_t> indices;std::vector<uint8_t> hit;std::vector<Miss> missing;
@@ -2202,7 +2220,7 @@ struct ExpertSlices {
             }
             static const bool skip_idle_miss = [] {
                 const char* e = std::getenv("STRATA_HY4_FLASH_SKIP_IDLE_MISS");
-                return e && std::atoi(e) != 0;
+                return !e || std::atoi(e) != 0;
             }();
             const bool inject=async_abort_layer==a.block && request==async_abort_epoch;
             const bool idle_miss_pub = skip_idle_miss && !fast && !inject && missing.empty();
@@ -3045,20 +3063,35 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
             }))) {
             const auto& q = pools[pool_of[block_id]];
             const bool direct_ram = direct_ram_base() != nullptr;
+            if (!direct_ram) {
+                std::atomic<bool> ram_missing{false};
+                for (int r = 0; r < 3; ++r) {
+                    const std::size_t per = stride[r];
+                    pool->run(n, [&](int i) {
+                        if (ram_missing.load(std::memory_order_relaxed)) return;
+                        const int key = block_id * n_expert + want[i];
+                        if (slot_of[key] >= 0) return;
+                        const void* src = ram_plane(key, r);
+                        if (!src) { ram_missing.store(true, std::memory_order_relaxed); return; }
+                        auto* stage = static_cast<char*>(pring.pin[r]) + size_t(i) * pring.stride_r[r];
+                        std::memcpy(stage, src, per);
+                    });
+                    if (ram_missing.load(std::memory_order_relaxed)) {
+                        err = "prefill ring: missing RAM expert"; return false;
+                    }
+                }
+            }
             for (int r = 0; r < 3; ++r) for (int i = 0; i < n; ++i) {
                 const int key = block_id * n_expert + want[i];
                 const int slot = slot_of[key];
                 const void* src = nullptr;
                 if (slot >= 0) {
                     src = static_cast<const char*>(tier.p) + q.plane[r] + size_t(slot) * q.stride_r[r];
-                } else {
+                } else if (direct_ram) {
                     src = ram_plane(key, r);
                     if (!src) { err = "prefill ring: missing RAM expert"; return false; }
-                    if (!direct_ram) {
-                        auto* stage = static_cast<char*>(pring.pin[r]) + size_t(i) * pring.stride_r[r];
-                        std::memcpy(stage, src, stride[r]);
-                        src = stage;
-                    }
+                } else {
+                    src = static_cast<char*>(pring.pin[r]) + size_t(i) * pring.stride_r[r];
                 }
                 auto* dst = static_cast<char*>(pring.dev) + pring.plane[r] + size_t(i) * pring.stride_r[r];
                 const cudaError_t copy_rc = (slot >= 0)
@@ -4617,14 +4650,47 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
             if (!file.pin_expert_ranges(pin_ranges))
                 std::fprintf(stderr, "HY4_FLASH_PIN_EXPERT_MMAP initialization unavailable; using staged copies\n");
         }
-        // Touch remaining unpinned mapped file pages once, without allocating a second copy of the GGUF.
+        // Touch remaining unpinned mapped file pages once if they fit safely in available RAM (Plan 3 S6).
         std::sort(tensors.begin(), tensors.end(), [](auto* a, auto* b) { return a->offset < b->offset; });
+        std::size_t unpinned_warm_bytes = 0;
+        if (file.mapped()) {
+            for (const auto* t : tensors) {
+                const uint64_t from = file.data_start() + t->offset;
+                const size_t size = tensor_payload_bytes(*t);
+                if (!file.is_shadow_pinned(from, size)) unpinned_warm_bytes += size;
+            }
+        }
+        bool skip_warm = false;
+        uint64_t avail_ram = 0;
+        if (file.mapped() && unpinned_warm_bytes > 0) {
+            const char* fw = std::getenv("STRATA_HY4_FLASH_FORCE_WARM");
+            const bool force_warm = fw != nullptr && std::atoi(fw) != 0;
+            HostMemory hm{};
+            if (host_available_memory(hm) && hm.available > 0) avail_ram = hm.available;
+#if !defined(_WIN32)
+            if (avail_ram == 0) {
+                if (FILE* mf = std::fopen("/proc/meminfo", "r")) {
+                    char line[256];
+                    while (std::fgets(line, sizeof(line), mf)) {
+                        unsigned long long kb = 0;
+                        if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                            avail_ram = kb * 1024ull;
+                            break;
+                        }
+                    }
+                    std::fclose(mf);
+                }
+            }
+#endif
+            if (!force_warm && avail_ram > 0 && unpinned_warm_bytes + (4ull << 30) > avail_ram)
+                skip_warm = true;
+        }
         std::vector<uint8_t> scratch;
         for (const auto* t : tensors) {
             const uint64_t from = file.data_start() + t->offset;
             const size_t size = tensor_payload_bytes(*t);
             if (file.mapped()) {
-                if (file.is_shadow_pinned(from, size)) {
+                if (file.is_shadow_pinned(from, size) || skip_warm) {
                     res.host_bytes += size;
                     continue;
                 }
@@ -4643,8 +4709,15 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
             }
             res.host_bytes += size;
         }
-        std::fprintf(stderr, "HY4_FLASH_EXPERT_HOST mode=full tensors=%zu warmed_bytes=%zu\n",
-                     tensors.size(), res.host_bytes);
+        if (skip_warm) {
+            std::fprintf(stderr, "HY4_FLASH_EXPERT_HOST mode=full tensors=%zu warmed_bytes=0 "
+                         "(skipped S6: unpinned=%.1f GiB, avail=%.1f GiB)\n",
+                         tensors.size(), double(unpinned_warm_bytes) / double(1ull << 30),
+                         double(avail_ram) / double(1ull << 30));
+        } else {
+            std::fprintf(stderr, "HY4_FLASH_EXPERT_HOST mode=full tensors=%zu warmed_bytes=%zu\n",
+                         tensors.size(), res.host_bytes);
+        }
         return true;
     }
 
@@ -4711,13 +4784,7 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
                         return std::atoi(v3) != 0;
                     if (const char* value = std::getenv("STRATA_HY4_FLASH_RESIDENT_PLANE_STREAMS"))
                         return std::atoi(value) != 0;
-                    const int device = strata::hy4_flash::own::engine_device();
-                    cudaDeviceProp props{};
-                    if (cudaGetDeviceProperties(&props, device) != cudaSuccess)
-                        return false;
-                    constexpr size_t gib = size_t(1) << 30;
-                    return std::strstr(props.name, "RTX 4090") != nullptr &&
-                           props.totalGlobalMem >= 45 * gib && props.totalGlobalMem <= 50 * gib;
+                    return true;
                 }();
                 if (overlap) {
                     for (auto& stream : s.plane_streams)
@@ -4752,7 +4819,7 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
     }
     const bool unified_startup_opt = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_UNIFIED_STARTUP");
-        return v != nullptr && std::atoi(v) != 0;
+        return v == nullptr || std::atoi(v) != 0;
     }();
     std::vector<int> next(s.n_pools);
     bool ran_unified = false;

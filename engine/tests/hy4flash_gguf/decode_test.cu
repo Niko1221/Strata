@@ -680,7 +680,7 @@ void test_mmvq_all() {
             }
         // narrow Q8_0 shapes: split over 2 warps a row (n_out <= 1024, K >= 2048) and the neighbours that are not
         if (type == own::kTypeQ8_0)
-            for (const auto sh : {std::pair<int, int>{3072, 576}, {3072, 575}, {3072, 1024}, {3072, 1025}, {2048, 1024}, {2048, 33}, {1536, 576}, {3072, 128}, {8192, 16}, {4096, 1}})
+            for (const std::pair<int, int> sh : std::initializer_list<std::pair<int, int>>{{3072, 576}, {3072, 575}, {3072, 1024}, {3072, 1025}, {2048, 1024}, {2048, 33}, {1536, 576}, {3072, 128}, {8192, 16}, {4096, 1}})
                 for (int ncols : {1, 2, 3, 4, 8, 16}) { test_mmvq_case(type, sh.first, sh.second, ncols, 7500 + sh.second + ncols); ++cases; }
         // wide matrices (the Hy4 widths): big n_out only with the cheaper K
         for (int ncols : {1, 4}) {

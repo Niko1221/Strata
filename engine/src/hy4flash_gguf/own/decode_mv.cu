@@ -2093,7 +2093,7 @@ bool mmvq_window_striped(int type, const void* w, std::size_t ws, const void* x,
 bool fused_gu_swiglu_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_FUSED_GU_SWIGLU");
-        return v != nullptr && std::atoi(v) != 0;
+        return v == nullptr || std::atoi(v) != 0;
     }();
     return on;
 }

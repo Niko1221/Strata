@@ -376,7 +376,7 @@ void window_loop() {
             if(trace)std::fprintf(stderr,"WINDOW plan layer=%d jobs=%zu\n",a.block,jobs.size());
             static const bool skip_idle_miss=[] {
                 const char* e=std::getenv("STRATA_HY4_FLASH_SKIP_IDLE_MISS");
-                return e&&std::atoi(e)!=0;
+                return !e||std::atoi(e)!=0;
             }();
             for(int ph=0;ph<phases;++ph) {
                 const int first=ph*kWindowStage, end=std::min((ph+1)*kWindowStage,(int)jobs.size());

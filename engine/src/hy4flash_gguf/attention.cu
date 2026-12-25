@@ -51,7 +51,7 @@ namespace {
 bool fused_gu_swiglu_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_FUSED_GU_SWIGLU");
-        return v != nullptr && *v != '\0' && *v != '0';
+        return v == nullptr || (*v != '\0' && *v != '0');
     }();
     return on;
 }
@@ -420,7 +420,7 @@ void quantize_cols(const float* x, void* out, int n_in, int n_cols, void* stream
 bool attn_fuse_decode_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_ATTN_FUSE_DECODE");
-        return v != nullptr && *v != '\0' && *v != '0';
+        return v == nullptr || (*v != '\0' && *v != '0');
     }();
     return on;
 }

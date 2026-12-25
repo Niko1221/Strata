@@ -165,7 +165,7 @@ void window_experts(const float* input,float* parts,const LatentMoeWeights& w,
     static const bool compact=[] {const char* e=std::getenv("STRATA_HY4_FLASH_WINDOW_COMPACT");return e&&std::atoi(e)!=0;}();
     static const bool compact_rows=[] {const char* e=std::getenv("STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS");return e&&std::atoi(e)!=0;}();
     static const int stripes=[] {const char* e=std::getenv("STRATA_HY4_FLASH_WINDOW_STRIPES");return e?std::max(0,std::min(32,std::atoi(e))):0;}();
-    static const bool skip_idle_miss=[] {const char* e=std::getenv("STRATA_HY4_FLASH_SKIP_IDLE_MISS");return e&&std::atoi(e)!=0;}();
+    static const bool skip_idle_miss=[] {const char* e=std::getenv("STRATA_HY4_FLASH_SKIP_IDLE_MISS");return !e||std::atoi(e)!=0;}();
     for(int ph=0;ph<=batches;++ph) {
         const int32_t* index=d.index+ph*kWindowEntries;
         WindowConditional conditional;

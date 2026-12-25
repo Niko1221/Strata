@@ -100,7 +100,7 @@ __global__ void confidence_k(const float* h, const float* w, const float* b, flo
 bool dfly_fuse_lc_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_DFLY_FUSE_LC");
-        return v != nullptr && std::atoi(v) != 0;
+        return v == nullptr || std::atoi(v) != 0;
     }();
     return on;
 }
@@ -108,7 +108,7 @@ bool dfly_fuse_lc_on() {
 bool dfly_draft_graph_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_DFLY_DRAFT_GRAPH");
-        if (v == nullptr || std::atoi(v) == 0) return false;
+        if (v != nullptr && std::atoi(v) == 0) return false;
         const char* g = std::getenv("STRATA_HY4_FLASH_GRAPHS");
         if (g != nullptr && std::atoi(g) == 0) return false;
         for (const char* diag : {"STRATA_HY4_FLASH_SEL_DIAG", "STRATA_HY4_FLASH_SPLIT_CHECK",

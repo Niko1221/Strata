@@ -122,7 +122,7 @@ __global__ void rms_norm_quant_k(const float* x, const float* w, float* out_f32,
 bool fused_norm_quant_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_FUSED_NORM_QUANT");
-        return v != nullptr && std::atoi(v) != 0;
+        return v == nullptr || std::atoi(v) != 0;
     }();
     return on;
 }
@@ -130,7 +130,7 @@ bool fused_norm_quant_enabled() noexcept {
 bool fused_launch_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_FUSED_LAUNCH");
-        return v != nullptr && std::atoi(v) != 0;
+        return v == nullptr || std::atoi(v) != 0;
     }();
     return on;
 }
