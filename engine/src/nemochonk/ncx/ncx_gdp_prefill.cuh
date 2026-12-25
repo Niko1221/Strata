@@ -1103,7 +1103,7 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
     } else
 #else
     (void)wy_ws; (void)wy_ws_bytes;
-    if (scan_mode == 0 && hip_grouped_arch_gen() == 10) {  // RDNA2: the chunk's system in registers; NCX_GDP_SCAN=2 = k_gdp_scan_prompt
+    if (scan_mode == 0 && hip_grouped_arch_gen() >= 10) {  // RDNA2 and newer: the chunk's system in registers; NCX_GDP_SCAN=2 = k_gdp_scan_prompt
         k_gdp_scan_wave<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
     } else
 #endif

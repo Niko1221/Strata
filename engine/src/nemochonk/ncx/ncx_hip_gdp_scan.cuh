@@ -1,4 +1,4 @@
-// ncx_hip_gdp_scan.cuh - GDP prompt scan for RDNA2, the recurrence of k_gdp_scan_prompt with the per-chunk system kept in registers.
+// ncx_hip_gdp_scan.cuh - GDP prompt scan for RDNA2 and newer, the recurrence of k_gdp_scan_prompt with the per-chunk system kept in registers.
 // Included by ncx_gdp_prefill.cuh (inside ncx::gdppp, HIP only).
 //
 // k_gdp_scan_prompt reduces one dot product at a time and solves the 24 x 24 triangular system with 8 lanes through LDS: a chain of dependent LDS
