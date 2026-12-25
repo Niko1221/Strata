@@ -15,6 +15,9 @@
 
 #include <cstdint>
 #include <cstring>
+#if defined(__HIPCC__) && !defined(__forceinline__)  // __forceinline__ fallback: HIP runtime headers not yet included in some TUs
+#define __forceinline__ inline __attribute__((always_inline))
+#endif
 
 #if defined(__CUDACC__) && !defined(__HIPCC__)
 #include <cuda_fp16.h>
