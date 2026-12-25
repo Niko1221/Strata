@@ -58,6 +58,7 @@ option(STRATA_BUILD_HY4_FLASH_METAL "Build the HY4-Flash GGUF Metal engine (opt-
 file(GLOB STRATA_METAL_TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp)
 list(REMOVE_ITEM STRATA_METAL_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_hello.cpp
      ${CMAKE_CURRENT_SOURCE_DIR}/tests/shared_kv_gate_test.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/cvec_host_test.cpp
      ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_own_quant_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_quant_gpu_test.cpp)
 enable_testing()
 foreach(src ${STRATA_METAL_TESTS})
@@ -78,6 +79,18 @@ foreach(src ${STRATA_METAL_TESTS})
     add_test(NAME prompt_v6_types COMMAND prompt_v6_types_test)
   endif()
 endforeach()
+
+# cvec_host_test / cvec_metal_test: control-vector host state and Metal cvec_apply numerical parity
+add_executable(cvec_host_test tests/cvec_host_test.cpp src/engine/cvec.cpp)
+target_include_directories(cvec_host_test PRIVATE ${STRATA_ROOT}/include)
+add_test(NAME cvec_host COMMAND cvec_host_test)
+
+add_executable(cvec_metal_test tests/cvec_metal_test.mm)
+target_compile_options(cvec_metal_test PRIVATE -fobjc-arc)
+target_compile_definitions(cvec_metal_test PRIVATE STRATA_METAL_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/kernels")
+target_link_libraries(cvec_metal_test PRIVATE "-framework Metal" "-framework Foundation")
+add_test(NAME cvec_metal COMMAND cvec_metal_test)
+set_tests_properties(cvec_metal PROPERTIES SKIP_RETURN_CODE 77)
 
 # tqp_parity: the TQP5/6/7 pair trellis against the agention fork's CPU reference, compiled straight out of
 # the fork's ggml-quants.c (STRATA_FORK_GGML_SRC = the fork checkout's ggml/src) - no fork ggml build; without

@@ -448,11 +448,14 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         rot16(b.mixh, N);
         cur_inj = 1 - cur_inj;
     };
+    if (strata::kernels::cvec().loaded()) cvec_sync();
     const int hp = hp_;
     int gi = 0, qi = 0;
+    bool pc_r_live = false;
     for (int l = 0; l < G_NL; ++l) {
         const std::string bl = "blk." + std::to_string(l) + ".";
-        hc_read(bl + "hc_attn", l > 0 && !(l == 1 && ple_on_));
+        hc_read(bl + "hc_attn", l > 0 && !(l == 1 && ple_on_) && !pc_r_live);
+        pc_r_live = false;
         if (taps_on_ && tap_block_input_ && tap_slot_[l] >= 0) tap_block_dispatch(ds, l, b.mixed, N, tap_pro_buf(b.C + MAXT), nT);   // DFlash2 block-input
         if (l % G_QI != G_QI - 1) {
             dq(T(bl + "ssm_out.weight"), b.Wout, 0, 0, true);
@@ -812,6 +815,10 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         D(P_(b.lib, "moe_out"), {mtl::Arg::B(b.yr), mtl::Arg::B(b.ys), mtl::Arg::B(b.sgv), mtl::Arg::B(b.bo), mtl::Arg::V(oa)},
           (nT * N + 255) / 256, 1, 256);
         if (taps_on_ && !tap_block_input_ && tap_slot_[l] >= 0) tap_dispatch(ds, l, b.R, b.bo, b.inj[cur_inj], tap_pro_buf(b.C + MAXT), nT);   // DFlash2
+        if (strata::kernels::cvec().covers(l)) {
+            cvec_dispatch(ds, lib_, "", l, b.R, b.bo, b.inj[cur_inj], nT, true);
+            pc_r_live = true;
+        }
         if (l == 0 && ple_on_) {
             // layer 0's FFN write applied to R, then the PLE block (as the window: msl/ple.metal over nT rows)
             GrArgs a{N, HC, LR, (uint32_t) nT, 1u, eps_};
@@ -839,7 +846,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     }
     // every row's final residual (the last write applied): the drafter's prompt rows
     {
-        GrArgs a{N, HC, LR, (uint32_t) nT, 1u, eps_};
+        GrArgs a{N, HC, LR, (uint32_t) nT, pc_r_live ? 0u : 1u, eps_};
         D(P_(b.lib, "gr_norm"), {mtl::Arg::B(b.R), mtl::Arg::B(b.bo), mtl::Arg::B(b.inj[cur_inj]),
                                 mtl::Arg::B(W_, T("output_hc_norm.weight").offset), mtl::Arg::B(b.xn), mtl::Arg::V(a)}, HC, nT, 256);
     }
@@ -1080,10 +1087,13 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
         cur_inj = 1 - cur_inj;
     };
 
+    if (strata::kernels::cvec().loaded()) cvec_sync();
     int gi = 0, qi = 0;
+    bool pc_r_live = false;
     for (int l = 0; l < G_NL; ++l) {
         const std::string bl = "blk." + std::to_string(l) + ".";
-        hc_read(bl + "hc_attn", l > 0 && !(l == 1 && ple_on_));
+        hc_read(bl + "hc_attn", l > 0 && !(l == 1 && ple_on_) && !pc_r_live);
+        pc_r_live = false;
         if (l % G_QI != G_QI - 1) {
             dq(T(bl + "ssm_out.weight"), b.Wout);
             if (b.fused) {
@@ -1311,6 +1321,10 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
         const uint32_t oa[2] = {(uint32_t) nT, N};
         D(P_(b.lib, "moe_out"), {mtl::Arg::B(b.yr), mtl::Arg::B(b.ys), mtl::Arg::B(b.sgv), mtl::Arg::B(b.bo), mtl::Arg::V(oa)},
           (nT * N + 255) / 256, 1, 256);
+        if (strata::kernels::cvec().covers(l)) {
+            cvec_dispatch(ds, lib_, "", l, b.R, b.bo, b.inj[cur_inj], nT, true);
+            pc_r_live = true;
+        }
         if (l == 0 && ple_on_) {
             GrArgs a{N, HC, LR, (uint32_t) nT, 1u, eps_};
             D(P_(b.lib, "gr_norm"), {mtl::Arg::B(b.R), mtl::Arg::B(b.bo), mtl::Arg::B(b.inj[cur_inj]),
@@ -1339,7 +1353,7 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
         }
     }
     {
-        GrArgs a{N, HC, LR, (uint32_t) nT, 1u, eps_};
+        GrArgs a{N, HC, LR, (uint32_t) nT, pc_r_live ? 0u : 1u, eps_};
         D(P_(b.lib, "gr_norm"), {mtl::Arg::B(b.R), mtl::Arg::B(b.bo), mtl::Arg::B(b.inj[cur_inj]),
                                 mtl::Arg::B(W_, T("output_hc_norm.weight").offset), mtl::Arg::B(b.xn), mtl::Arg::V(a)}, HC, nT, 256);
     }
