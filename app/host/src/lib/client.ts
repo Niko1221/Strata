@@ -1,4 +1,5 @@
 import { userError } from './format';
+import { hostFetch } from './host-token';
 /** Thin HTTP client for the Strata host. Zero deps, works in browser and Electron renderer. */
 
 const BASE = (globalThis as { __STRATA_HOST__?: string }).__STRATA_HOST__ ?? '';
@@ -15,7 +16,7 @@ export class ApiError extends Error {
 }
 
 async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(`${BASE}${path}`, {
+  const res = await hostFetch(`${BASE}${path}`, {
     method,
     signal,
     headers: body === undefined ? undefined : { 'content-type': 'application/json' },
@@ -86,7 +87,7 @@ export async function streamPost(
   onFrame: (frame: Record<string, unknown>) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const res = await fetch(`${BASE}${path}`, {
+  const res = await hostFetch(`${BASE}${path}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),

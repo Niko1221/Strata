@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { tr } from '../lib/i18n';
+import { hostFetch } from '../lib/host-token';
 import { Btn, Dialog } from './ui';
 
 /**
@@ -13,7 +14,7 @@ export function QuitStrataDialog({ open, onClose }: { open: boolean; onClose: ()
     setState('stopping');
     try {
       // the header is what a web page on another site cannot send; the host also refuses any request that does not come from this computer
-      const response = await fetch('/api/app/quit', { method: 'POST', headers: { 'x-strata-client': 'ui' } });
+      const response = await hostFetch('/api/app/quit', { method: 'POST', headers: { 'x-strata-client': 'ui' } });
       setState(response.ok ? 'stopped' : 'failed');
     } catch { setState('failed'); }
   }
