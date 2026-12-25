@@ -126,6 +126,29 @@ if [ ${#KPDIRS[@]} -gt 0 ]; then
   done
   st "kpack: $nkp blas_lib archives copied to kpack/ from ${KPDIRS[0]}"
 fi
+# #11482 / #11502: record ROCm Core SDK version and HIP runtime SONAME axes separately in BUILD.json.
+HIP_SONAME=""
+for _hf in "$STAGE"/libamdhip64.so*; do
+  if [ -f "$_hf" ] && [ ! -L "$_hf" ]; then
+    HIP_SONAME=$(readelf -d "$_hf" 2>/dev/null | sed -n 's/.*SONAME.*\[\([^]]*\)\].*/\1/p' | head -n 1)
+    [ -n "$HIP_SONAME" ] && break
+  fi
+done
+ROCM_CORE_VER=""
+for _vf in "$CORE/.info/version" "$HP/.info/version"; do
+  if [ -f "$_vf" ]; then ROCM_CORE_VER=$(tr -d '\r\n' < "$_vf"); break; fi
+done
+python3 - "$STAGE/BUILD.json" "$ROCM_CORE_VER" "$HIP_SONAME" <<'PY'
+import json, sys
+p, core_v, hip_sn = sys.argv[1], sys.argv[2], sys.argv[3]
+meta = json.load(open(p, encoding="utf-8"))
+if core_v:
+    meta["rocm_core_version"] = core_v
+if hip_sn:
+    meta["hip_soname"] = hip_sn
+open(p, "w", encoding="utf-8").write(json.dumps(meta) + "\n")
+PY
+st "rocm_core_version=${ROCM_CORE_VER:-unknown} hip_soname=${HIP_SONAME:-unknown}"
 cp "$OUT/b/strata" "$OUT/bv/bin/strata-vision" "$OUT/bh/bin/strata-vision-hip" "$STAGE/"
 # the all-cards split engines (tools/packaging/build_split_hip.sh: strata-split-2/3/4-amd, RUNPATH $ORIGIN) ride in the package when SPLIT_DIR names the folder holding them (--tree takes them)
 [ -n "${SPLIT_DIR:-}" ] && cp "$SPLIT_DIR"/strata-split-*-amd "$STAGE/"

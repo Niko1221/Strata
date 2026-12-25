@@ -62,7 +62,7 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
 
   const fileOf = id => join(root, `${id}.json`);
   const bytesOf = text => Buffer.byteLength(text, 'utf8');
-  const entryOf = (id, rev, session, bytes) => ({ id, rev, createdAt: session?.createdAt ?? null, updatedAt: session?.updatedAt ?? null, bytes, title: typeof session?.title === 'string' ? session.title.slice(0, 200) : '' });
+  const entryOf = (id, rev, session, bytes) => ({ id, rev, createdAt: session?.createdAt ?? null, updatedAt: session?.updatedAt ?? null, bytes, title: typeof session?.title === 'string' ? session.title.slice(0, 200) : '', archived: Boolean(session?.archived) });
 
   // A chain, so saves of one host never overlap: the file, the index and the conflicts folder change one save at a time.
   let chain = Promise.resolve();
@@ -88,7 +88,7 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
     for (const id of files) {
       const known = saved?.get(id);
       if (known && Number.isFinite(known.rev)) {
-        try { const st = statSync(fileOf(id)); if (st.mtimeMs < indexMs && st.size === known.bytes) { map.set(id, known); continue; } } catch { /* read below */ }
+        try { const st = statSync(fileOf(id)); if (st.mtimeMs <= indexMs && st.size === known.bytes) { map.set(id, known); continue; } } catch { /* read below */ }
       }
       try {
         const parsed = JSON.parse(readFileSync(fileOf(id), 'utf8'));
@@ -136,10 +136,14 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
 
   return {
     root,
-    /** The chats, newest first. */
-    list() {
-      const chats = [...index.values()].sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')) || a.id.localeCompare(b.id));
-      return { v: CHAT_FORMAT, chats, damaged: [...damaged], newer: [...newer] };
+    /** The chats, newest first. Optional { limit, offset } paginates metadata for large chat folders (#11424). */
+    list({ limit = null, offset = 0 } = {}) {
+      const all = [...index.values()].sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')) || a.id.localeCompare(b.id));
+      const start = Number.isInteger(offset) && offset > 0 ? offset : 0;
+      if (Number.isInteger(limit) && limit >= 0) {
+        return { v: CHAT_FORMAT, total: all.length, offset: start, limit, chats: all.slice(start, start + limit), damaged: [...damaged], newer: [...newer] };
+      }
+      return { v: CHAT_FORMAT, chats: all, damaged: [...damaged], newer: [...newer] };
     },
     has: id => index.has(id),
     rev: id => index.get(id)?.rev ?? 0,
