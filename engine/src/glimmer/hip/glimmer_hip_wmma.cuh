@@ -1167,6 +1167,176 @@ __device__ __forceinline__ void eval_sb256_lds(
     }
 }
 
+#if !GLIMMER_HIP_IS_GFX12
+// ---------------------------------------------------------------------------
+// Q4_K verify kernel (T<=16): weights live in registers, no shared weight tile.
+// Each lane pair (lane, lane^16) owns one output row; each lane loads half of
+// each Q4_K group and exchanges it with __shfl_xor, so both lanes receive the
+// full 8-word group without a shared-memory round trip.
+// ---------------------------------------------------------------------------
+template <int XS32_R>
+__device__ __forceinline__ void load_q4k_row_regs(
+    const uint8_t* rowp, size_t off, int hi,
+    uint32_t (&h)[4], uint4 (&q)[4]) {
+    uint4 hh = make_uint4(0u, 0u, 0u, 0u);
+    if (hi == 0) hh = __ldg(reinterpret_cast<const uint4*>(rowp + off));
+    const uint32_t sh = (hi ? 16u : 0u);
+    q[0] = __ldg(reinterpret_cast<const uint4*>(rowp + off + 16u + 0u * 32u + sh));
+    q[1] = __ldg(reinterpret_cast<const uint4*>(rowp + off + 16u + 1u * 32u + sh));
+    q[2] = __ldg(reinterpret_cast<const uint4*>(rowp + off + 16u + 2u * 32u + sh));
+    q[3] = __ldg(reinterpret_cast<const uint4*>(rowp + off + 16u + 3u * 32u + sh));
+    const uint32_t x0 = __shfl_xor_sync(0xffffffffu, hh.x, 16);
+    const uint32_t x1 = __shfl_xor_sync(0xffffffffu, hh.y, 16);
+    const uint32_t x2 = __shfl_xor_sync(0xffffffffu, hh.z, 16);
+    const uint32_t x3 = __shfl_xor_sync(0xffffffffu, hh.w, 16);
+    h[0] = hi ? x0 : hh.x;
+    h[1] = hi ? x1 : hh.y;
+    h[2] = hi ? x2 : hh.z;
+    h[3] = hi ? x3 : hh.w;
+}
+
+template <int NT, int XS32_R>
+__device__ __forceinline__ void eval_q4k_reg_rows(
+    const uint32_t (&h)[4], const uint4 (&qraw)[4],
+    f32x8_t (&acc)[NT],
+    const int8_t (&s_xq)[NT * 16][kXqRowBytes],
+    const float (&s_dx)[8][NT * 16],
+    const float (&s_xs32)[XS32_R][NT * 16],
+    int l16, int hi) {
+    const float d = __half2float(__ushort_as_half(static_cast<uint16_t>(h[0] & 0xFFFFu)));
+    const float ndmin = -__half2float(__ushort_as_half(static_cast<uint16_t>(h[0] >> 16)));
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const uint32_t a0 = qraw[g].x, a1 = qraw[g].y, a2 = qraw[g].z, a3 = qraw[g].w;
+        const uint32_t b0 = __shfl_xor_sync(0xffffffffu, a0, 16);
+        const uint32_t b1 = __shfl_xor_sync(0xffffffffu, a1, 16);
+        const uint32_t b2 = __shfl_xor_sync(0xffffffffu, a2, 16);
+        const uint32_t b3 = __shfl_xor_sync(0xffffffffu, a3, 16);
+        const uint32_t q00 = hi ? b0 : a0, q01 = hi ? b1 : a1;
+        const uint32_t q02 = hi ? b2 : a2, q03 = hi ? b3 : a3;
+        const uint32_t q10 = hi ? a0 : b0, q11 = hi ? a1 : b1;
+        const uint32_t q12 = hi ? a2 : b2, q13 = hi ? a3 : b3;
+        const uint32_t sh = static_cast<uint32_t>(g & 1) * 16u;
+        const uint32_t x0 = h[1] >> sh;
+        const uint32_t x1 = h[2] >> sh;
+        uint32_t sc0, sc1, m0, m1;
+        if (g < 2) {
+            sc0 = x0 & 0x3Fu; sc1 = (x0 >> 8) & 0x3Fu;
+            m0 = x1 & 0x3Fu; m1 = (x1 >> 8) & 0x3Fu;
+        } else {
+            const uint32_t x2 = h[3] >> sh;
+            sc0 = (x2 & 0x0Fu) | (((x0 >> 6) & 3u) << 4);
+            sc1 = ((x2 >> 8) & 0x0Fu) | (((x0 >> 14) & 3u) << 4);
+            m0 = ((x2 >> 4) & 0x0Fu) | (((x1 >> 6) & 3u) << 4);
+            m1 = ((x2 >> 12) & 0x0Fu) | (((x1 >> 14) & 3u) << 4);
+        }
+        accum_sub32<NT, true>(acc, s_xq, s_dx, s_xs32, 2 * g + 0, l16, hi,
+            WmmaS8::pack(q00 & 0x0F0F0F0Fu, q01 & 0x0F0F0F0Fu, q02 & 0x0F0F0F0Fu, q03 & 0x0F0F0F0Fu, hi),
+            WmmaS8::pack(q10 & 0x0F0F0F0Fu, q11 & 0x0F0F0F0Fu, q12 & 0x0F0F0F0Fu, q13 & 0x0F0F0F0Fu, hi),
+            d * static_cast<float>(sc0), ndmin * static_cast<float>(m0));
+        accum_sub32<NT, true>(acc, s_xq, s_dx, s_xs32, 2 * g + 1, l16, hi,
+            WmmaS8::pack((q00 >> 4) & 0x0F0F0F0Fu, (q01 >> 4) & 0x0F0F0F0Fu,
+                         (q02 >> 4) & 0x0F0F0F0Fu, (q03 >> 4) & 0x0F0F0F0Fu, hi),
+            WmmaS8::pack((q10 >> 4) & 0x0F0F0F0Fu, (q11 >> 4) & 0x0F0F0F0Fu,
+                         (q12 >> 4) & 0x0F0F0F0Fu, (q13 >> 4) & 0x0F0F0F0Fu, hi),
+            d * static_cast<float>(sc1), ndmin * static_cast<float>(m1));
+    }
+}
+
+template <int NWAVES, bool SPLIT_K>
+__global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q4k_verify16(
+    const uint8_t* __restrict__ weights,
+    const Q81Block* __restrict__ xq,
+    float* __restrict__ y,
+    int K, int N, int T, int n_splits) {
+    constexpr int T_TILE = 16;
+    constexpr int BN = NWAVES * 16;
+    constexpr int BBYTES = 144;
+    constexpr int XS32_R = Quant256Traits<12>::kNeedsXs32 ? 8 : 1;
+    const int chunks = K >> 8;
+    const int nb32 = K >> 5;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    const int n0 = static_cast<int>(blockIdx.x) * BN + wave * 16;
+    const int row = n0 + l16;
+    const bool valid = row < N;
+    const int split_id = SPLIT_K ? static_cast<int>(blockIdx.y) : 0;
+    const int ch_start = SPLIT_K ? ((chunks * split_id) / n_splits) : 0;
+    const int ch_end = SPLIT_K ? ((chunks * (split_id + 1)) / n_splits) : chunks;
+    const size_t rbytes = static_cast<size_t>(chunks) * BBYTES;
+    const uint8_t* rowp = weights + static_cast<size_t>(min(row, N - 1)) * rbytes;
+    const int T_cur = min(T_TILE, T);
+    __shared__ alignas(8) int8_t s_xq[2][T_TILE][kXqRowBytes];
+    __shared__ float s_dx[2][8][T_TILE];
+    __shared__ float s_xs32[2][XS32_R][T_TILE];
+    f32x8_t acc[1] = {f32x8_t{0, 0, 0, 0, 0, 0, 0, 0}};
+    constexpr int THREADS = NWAVES * 32;
+    constexpr int XQ_ITERS = (T_TILE * 8) / THREADS;
+    auto stage_xq = [&](int buf, int ch_idx) {
+#pragma unroll
+        for (int it = 0; it < XQ_ITERS; ++it) {
+            const int idx = it * THREADS + tid;
+            const int tk = idx >> 3;
+            const int b = idx & 7;
+            const bool tk_ok = (tk < T_cur);
+            const int tk_clamped = tk_ok ? tk : (T_cur - 1);
+            const Q81Block& blk = xq[static_cast<size_t>(tk_clamped) * nb32 + ch_idx * 8 + b];
+            const __half2 ds = __ldg(&blk.ds);
+            const float dx = tk_ok ? __low2float(ds) : 0.0f;
+            s_dx[buf][b][tk] = dx;
+            if constexpr (Quant256Traits<12>::kNeedsXs32) s_xs32[buf][b][tk] = tk_ok ? __high2float(ds) : 0.0f;
+            const uint32_t* s32 = reinterpret_cast<const uint32_t*>(blk.qs);
+            const uint32_t x0 = __ldg(s32 + 0), x1 = __ldg(s32 + 1), x2 = __ldg(s32 + 2), x3 = __ldg(s32 + 3);
+            const uint32_t x4 = __ldg(s32 + 4), x5 = __ldg(s32 + 5), x6 = __ldg(s32 + 6), x7 = __ldg(s32 + 7);
+            uint2* dst2 = reinterpret_cast<uint2*>(&s_xq[buf][tk][b * 32]);
+            dst2[0] = make_uint2(x0, x1); dst2[1] = make_uint2(x2, x3);
+            dst2[2] = make_uint2(x4, x5); dst2[3] = make_uint2(x6, x7);
+            if constexpr (Quant256Traits<12>::kNeedsXs16) {
+                int q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x0), 0);
+                q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x1), q0);
+                q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x2), q0);
+                q0 = hip_dev::dp4a(0x01010101, static_cast<int>(x3), q0);
+                int q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x4), 0);
+                q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x5), q1);
+                q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x6), q1);
+                q1 = hip_dev::dp4a(0x01010101, static_cast<int>(x7), q1);
+                (void)q0; (void)q1;
+            }
+        }
+    };
+    if (ch_start < ch_end) {
+        stage_xq(0, ch_start);
+        hip_dev::lds_barrier();
+        int cur = 0;
+        for (int ch = ch_start; ch < ch_end; ++ch) {
+            uint32_t h[4];
+            uint4 qraw[4];
+            load_q4k_row_regs<XS32_R>(rowp, static_cast<size_t>(ch) * BBYTES, hi, h, qraw);
+            eval_q4k_reg_rows<1, XS32_R>(h, qraw, acc, s_xq[cur], s_dx[cur], s_xs32[cur], l16, hi);
+            if (ch + 1 < ch_end) {
+                const int nxt = cur ^ 1;
+                stage_xq(nxt, ch + 1);
+                hip_dev::lds_barrier();
+                cur = nxt;
+            }
+        }
+    }
+    if (valid) {
+        float* dst_base = SPLIT_K ? (y + static_cast<size_t>(split_id) * static_cast<size_t>(T) * static_cast<size_t>(N)) : y;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int out_t = wmma_d_row(i, hi);
+            if (out_t < T) {
+                dst_base[static_cast<size_t>(out_t) * static_cast<size_t>(N) + row] = acc[0][i];
+            }
+        }
+    }
+}
+#endif
+
 template <int QT, int NT, int NWAVES, bool SPLIT_K, bool FusedSiLUMul>
 __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q256(
     const uint8_t* __restrict__ weights,
@@ -2036,6 +2206,34 @@ inline bool launch_q256(const uint8_t* W, const Q81Block* X, float* Y,
                 n_splits >>= 1;
             }
         }
+#if !GLIMMER_HIP_IS_GFX12
+        if constexpr (QT == 12) {
+            if (!FusedSiLUMul) {
+                if (N <= 512) {
+                    if (n_splits > 1) {
+                        const dim3 grid(static_cast<unsigned>((N + 15) / 16), static_cast<unsigned>(n_splits));
+                        k_hip_wmma_q4k_verify16<1, true><<<grid, 32, 0, stream>>>(W, X, splitk_scratch, K, N, T, n_splits);
+                        k_hip_splitk_reduce<<<static_cast<unsigned>((total + 255) / 256), 256, 0, stream>>>(
+                            splitk_scratch, Y, static_cast<int>(total), n_splits);
+                    } else {
+                        const dim3 grid(static_cast<unsigned>((N + 15) / 16));
+                        k_hip_wmma_q4k_verify16<1, false><<<grid, 32, 0, stream>>>(W, X, Y, K, N, T, 1);
+                    }
+                    return true;
+                }
+                if (n_splits > 1) {
+                    const dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>(n_splits));
+                    k_hip_wmma_q4k_verify16<4, true><<<grid, 128, 0, stream>>>(W, X, splitk_scratch, K, N, T, n_splits);
+                    k_hip_splitk_reduce<<<static_cast<unsigned>((total + 255) / 256), 256, 0, stream>>>(
+                        splitk_scratch, Y, static_cast<int>(total), n_splits);
+                } else {
+                    const dim3 grid(static_cast<unsigned>((N + 63) / 64));
+                    k_hip_wmma_q4k_verify16<4, false><<<grid, 128, 0, stream>>>(W, X, Y, K, N, T, 1);
+                }
+                return true;
+            }
+        }
+#endif
         if (N <= 512) {
             if (n_splits > 1) {
                 const dim3 grid(static_cast<unsigned>((N + 15) / 16), static_cast<unsigned>(n_splits));
