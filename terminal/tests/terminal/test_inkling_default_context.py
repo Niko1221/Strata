@@ -214,6 +214,192 @@ class TheLaunchUsesTheSameRule(unittest.TestCase):
             self.assertEqual(len(errors), 1)
             self.assertIn("128K of context", errors[0].text)
 
+    def test_family_only_launch_keeps_inkling_and_recommends_build(self):
+        import argparse
+        from strata_cli.launch import cmd as C
+        hw8 = {"ram_gb": 32.0, "os": "Test OS", "disk_free_gb": 500.0, "cpu": {"avx2": True, "name": "test cpu"},
+               "gpus": [{"index": 0, "name": "NVIDIA GeForce RTX 4060 Laptop GPU", "vram_gb": 8.0, "usable": True, "vendor": "nvidia"}]}
+        hw_mix = {"ram_gb": 64.0, "os": "Test OS", "disk_free_gb": 500.0, "cpu": {"avx2": True, "name": "test cpu"},
+                  "gpus": [{"index": 0, "name": "NVIDIA GeForce RTX 4090", "vram_gb": 24.0, "usable": True, "vendor": "nvidia"},
+                           {"index": 1, "name": "NVIDIA GeForce RTX 3070", "vram_gb": 8.0, "usable": True, "vendor": "nvidia"}]}
+        hw_mix_low_ram = {"ram_gb": 6.0, "os": "Test OS", "disk_free_gb": 500.0, "cpu": {"avx2": True, "name": "test cpu"},
+                          "gpus": [{"index": 0, "name": "NVIDIA GeForce RTX 4090", "vram_gb": 24.0, "usable": True, "vendor": "nvidia"},
+                                   {"index": 1, "name": "NVIDIA GeForce RTX 3070", "vram_gb": 8.0, "usable": True, "vendor": "nvidia"}]}
+        hw_uma = {"ram_gb": 24.0, "os": "Linux", "disk_free_gb": 500.0, "cpu": {"avx2": True, "name": "test cpu"},
+                  "gpus": [{"index": 0, "name": "AMD Integrated UMA", "vram_gb": 24.0, "unified": True, "usable": True, "vendor": "amd"}]}
+        hw_igpu = {"ram_gb": 64.0, "os": "Linux", "disk_free_gb": 500.0, "cpu": {"avx2": True, "name": "test cpu"},
+                   "gpus": [{"index": 0, "name": "AMD Radeon 780M", "vram_gb": 4.0, "integrated": True, "usable": True, "vendor": "amd"}]}
+        parser = argparse.ArgumentParser()
+        C.add_parsers(parser.add_subparsers(dest="cmd"))
+        with Home():
+            for hw, argv, want in (
+                (hw8, ["launch", "--family", "inkling-2-mini", "--plan"], ("inkling-2-mini", "SQ-10")),
+                (HW_24, ["launch", "--family", "inkling-2-mini", "--plan"], ("inkling-2-mini", "SQ-20")),
+                (self.MAC16, ["launch", "--family", "inkling-2-mini", "--plan"], ("inkling-2-mini", "SQ-10")),
+                (hw_uma, ["launch", "--family", "inkling-2-mini", "--plan"], ("inkling-2-mini", "SQ-15")),
+                (hw_igpu, ["launch", "--family", "inkling-2-mini", "--plan"], ("inkling-2-mini", "SQ-10")),
+                (hw_mix, ["launch", "--family", "inkling-2-mini", "--gpu", "1", "--plan"], ("inkling-2-mini", "SQ-10")),
+                (HW_24, ["launch", "--family", "inkling-2-mini", "--model", "SQ-10", "--plan"], ("inkling-2-mini", "SQ-10")),
+            ):
+                with self.subTest(argv=argv):
+                    cat = catalog(hw)
+                    args = parser.parse_args(argv)
+                    s, _ = C.settings_from_args(args, cat)
+                    s, _ = C.apply_defaults(s, cat)
+                    self.assertEqual((s.family, s.model), want)
+
+            # Selected smaller GPU on mixed setup also governs Inkling context sizing
+            cat_mix = catalog(hw_mix_low_ram)
+            args = parser.parse_args(["launch", "--family", "inkling-2-mini", "--gpu", "1", "--plan"])
+            s, _ = C.settings_from_args(args, cat_mix)
+            s, notes = C.apply_defaults(s, cat_mix)
+            self.assertEqual((s.family, s.model), ("inkling-2-mini", "SQ-10"))
+            self.assertLess(s.context, 131072)
+
+            # Invalid or partially invalid --gpu selection reports an error and does not fall back to another family
+            for bad_gpu in ("9", "0,9"):
+                with self.subTest(bad_gpu=bad_gpu):
+                    cat_bad = catalog(HW_24)
+                    args = parser.parse_args(["launch", "--family", "inkling-2-mini", "--gpu", bad_gpu, "--plan"])
+                    s, _ = C.settings_from_args(args, cat_bad)
+                    s, notes = C.apply_defaults(s, cat_bad)
+                    self.assertEqual(s.family, "inkling-2-mini")
+                    self.assertIsNone(s.model)
+                    self.assertTrue(any(n.level == "error" and "card 9" in n.text for n in notes))
+
+            # unified_memory flag is honored identically by both build recommendation and inkling_context()
+            hw_umem = {"ram_gb": 16.0, "os": "Linux", "disk_free_gb": 500.0, "cpu": {"avx2": True, "name": "test cpu"},
+                       "gpus": [{"index": 0, "name": "UMA GPU", "vram_gb": 16.0, "unified_memory": True, "usable": True, "vendor": "amd"}]}
+            cat_umem = catalog(hw_umem)
+            args = parser.parse_args(["launch", "--family", "inkling-2-mini", "--plan"])
+            s, _ = C.settings_from_args(args, cat_umem)
+            s, notes = C.apply_defaults(s, cat_umem)
+            self.assertEqual((s.family, s.model), ("inkling-2-mini", "SQ-10"))
+            self.assertTrue(any(n.level == "warn" and "streams from the SSD" in n.text for n in notes))
+
+            # Explicit --model-path is preserved without overwriting with generic recommendation
+            cat_path = catalog(HW_24)
+            args = parser.parse_args(["launch", "--family", "inkling-2-mini", "--model-path", "/tmp/custom-inkling.strata", "--plan"])
+            s, _ = C.settings_from_args(args, cat_path)
+            s, _ = C.apply_defaults(s, cat_path)
+            self.assertEqual(s.family, "inkling-2-mini")
+            self.assertEqual(Path(s.model_path).name, "custom-inkling.strata")
+
+    def test_family_only_inkling_honors_gpu_roles(self):
+        import argparse
+        from unittest import mock
+        from strata_cli.launch import cmd as C
+        from strata_control import inkling_fit
+        hw_24_8_low = {"ram_gb": 6.0, "os": "Test OS", "disk_free_gb": 500.0, "cpu": {"avx2": True, "name": "test cpu"},
+                       "gpus": [{"index": 0, "name": "NVIDIA GeForce RTX 4090", "vram_gb": 24.0, "usable": True, "vendor": "nvidia"},
+                                {"index": 1, "name": "NVIDIA GeForce RTX 3070", "vram_gb": 8.0, "usable": True, "vendor": "nvidia"}]}
+        hw_8_24 = {"ram_gb": 64.0, "os": "Test OS", "disk_free_gb": 500.0, "cpu": {"avx2": True, "name": "test cpu"},
+                   "gpus": [{"index": 0, "name": "NVIDIA GeForce RTX 3070", "vram_gb": 8.0, "usable": True, "vendor": "nvidia"},
+                            {"index": 1, "name": "NVIDIA GeForce RTX 4090", "vram_gb": 24.0, "usable": True, "vendor": "nvidia"}]}
+        hw_uma_off_disc_main = {
+            "ram_gb": 32.0, "os": "Linux", "disk_free_gb": 500.0, "cpu": {"avx2": True, "name": "test cpu"},
+            "gpus": [{"index": 0, "name": "AMD UMA GPU", "vram_gb": 24.0, "unified_memory": True, "usable": True, "vendor": "amd"},
+                     {"index": 1, "name": "AMD Radeon RX 7600", "vram_gb": 8.0, "usable": True, "vendor": "amd"}],
+        }
+        parser = argparse.ArgumentParser()
+        C.add_parsers(parser.add_subparsers(dest="cmd"))
+        with Home():
+            # 1. GPU0 24 GB off, GPU1 8 GB main -> matches --gpu 1 (SQ-10 + stepped-down context on 6 GB RAM)
+            cat1 = catalog(hw_24_8_low)
+            args1 = parser.parse_args(["launch", "--family", "inkling-2-mini", "--gpu-roles", "0=off,1=main", "--plan"])
+            s1, _ = C.settings_from_args(args1, cat1)
+            s1, _ = C.apply_defaults(s1, cat1)
+            self.assertEqual((s1.family, s1.model), ("inkling-2-mini", "SQ-10"))
+            self.assertLess(s1.context, 131072)
+
+            # 2. GPU0 8 GB helper, GPU1 24 GB main -> main VRAM 24.0, helper extra_vram_gib 8.0 (Main first, not helper)
+            cat2 = catalog(hw_8_24)
+            args2 = parser.parse_args(["launch", "--family", "inkling-2-mini", "--gpu-roles", "0=helper,1=main", "--plan"])
+            s2, _ = C.settings_from_args(args2, cat2)
+            with mock.patch.object(inkling_fit, "recommend", wraps=inkling_fit.recommend) as rec_spy:
+                s2, _ = C.apply_defaults(s2, cat2)
+            self.assertEqual((s2.family, s2.model), ("inkling-2-mini", "SQ-20"))
+            self.assertEqual(rec_spy.call_args_list[0].args[0], 24.0)
+            self.assertEqual(rec_spy.call_args_list[0].kwargs["extra_vram_gib"], 8.0)
+
+            # 3. GPU0 UMA off, GPU1 discrete 8 GB main -> unified=False, main VRAM 8.0
+            cat3 = catalog(hw_uma_off_disc_main)
+            args3 = parser.parse_args(["launch", "--family", "inkling-2-mini", "--gpu-roles", "0=off,1=main", "--plan"])
+            s3, _ = C.settings_from_args(args3, cat3)
+            with mock.patch.object(inkling_fit, "recommend", wraps=inkling_fit.recommend) as rec_spy:
+                s3, _ = C.apply_defaults(s3, cat3)
+            self.assertEqual((s3.family, s3.model), ("inkling-2-mini", "SQ-10"))
+            self.assertEqual(rec_spy.call_args_list[0].args[0], 8.0)
+            self.assertFalse(rec_spy.call_args_list[0].args[2])
+
+            # 4. Non-existent main index -> error notice, keeps inkling-2-mini without generic fallback
+            cat4 = catalog(hw_8_24)
+            args4 = parser.parse_args(["launch", "--family", "inkling-2-mini", "--gpu-roles", "0=off,9=main", "--plan"])
+            s4, _ = C.settings_from_args(args4, cat4)
+            s4, notes4 = C.apply_defaults(s4, cat4)
+            self.assertEqual(s4.family, "inkling-2-mini")
+            self.assertIsNone(s4.model)
+            card9_errors = [n for n in notes4 if n.level == "error" and "card 9" in n.text]
+            self.assertEqual(len(card9_errors), 1)
+
+            # 5. All cards off (discrete) -> vram=0.0 (no fallback to 24 GB GPU), picks SQ-10 instead of SQ-20
+            cat5 = catalog(hw_8_24)
+            args5 = parser.parse_args(["launch", "--family", "inkling-2-mini", "--gpu-roles", "0=off,1=off", "--plan"])
+            s5, _ = C.settings_from_args(args5, cat5)
+            with mock.patch.object(inkling_fit, "recommend", wraps=inkling_fit.recommend) as rec_spy:
+                s5, _ = C.apply_defaults(s5, cat5)
+            self.assertEqual((s5.family, s5.model), ("inkling-2-mini", "SQ-10"))
+            self.assertEqual(rec_spy.call_args_list[0].args[0], 0.0)
+            self.assertEqual(rec_spy.call_args_list[0].kwargs["extra_vram_gib"], 0.0)
+
+            # 6. Unusable card in active role -> error notice without fallback; off is allowed
+            hw_unusable = {
+                "ram_gb": 32,
+                "gpus": [
+                    {"index": 0, "name": "NVIDIA Tesla K80", "vendor": "nvidia", "vram_gb": 24, "usable": False},
+                    {"index": 1, "name": "NVIDIA GeForce RTX 4060", "vendor": "nvidia", "vram_gb": 8, "usable": True},
+                ],
+            }
+            cat6 = catalog(hw_unusable)
+            args6_bad = parser.parse_args(["launch", "--family", "inkling-2-mini", "--gpu-roles", "0=helper,1=main", "--plan"])
+            s6_bad, _ = C.settings_from_args(args6_bad, cat6)
+            s6_bad, notes6_bad = C.apply_defaults(s6_bad, cat6)
+            self.assertEqual(s6_bad.family, "inkling-2-mini")
+            self.assertIsNone(s6_bad.model)
+            self.assertTrue(any(n.level == "error" and "Card 0" in n.text for n in notes6_bad))
+            args6_ok = parser.parse_args(["launch", "--family", "inkling-2-mini", "--gpu-roles", "0=off,1=main", "--plan"])
+            s6_ok, _ = C.settings_from_args(args6_ok, cat6)
+            s6_ok, notes6_ok = C.apply_defaults(s6_ok, cat6)
+            self.assertEqual((s6_ok.family, s6_ok.model), ("inkling-2-mini", "SQ-10"))
+            self.assertFalse(any(n.level == "error" for n in notes6_ok))
+
+            # 7. Dual 8 GB + 6 GB RAM: 0=helper,1=main passes extra_vram_gib to inkling_context (131072 vs <131072 single card)
+            hw_dual_8_low_ram = {
+                "ram_gb": 6,
+                "gpus": [
+                    {"index": 0, "name": "NVIDIA GeForce RTX 4060", "vendor": "nvidia", "vram_gb": 8},
+                    {"index": 1, "name": "NVIDIA GeForce RTX 4060", "vendor": "nvidia", "vram_gb": 8},
+                ],
+            }
+            cat7 = catalog(hw_dual_8_low_ram)
+            args7_pair = parser.parse_args(["launch", "--family", "inkling-2-mini", "--gpu-roles", "0=helper,1=main", "--plan"])
+            s7_pair, _ = C.settings_from_args(args7_pair, cat7)
+            s7_pair, _ = C.apply_defaults(s7_pair, cat7)
+            self.assertEqual(s7_pair.context, 131072)
+            args7_one = parser.parse_args(["launch", "--family", "inkling-2-mini", "--gpu-roles", "0=off,1=main", "--plan"])
+            s7_one, _ = C.settings_from_args(args7_one, cat7)
+            s7_one, _ = C.apply_defaults(s7_one, cat7)
+            self.assertLess(s7_one.context, 131072)
+
+            # 8. 24 GB helper + 8 GB main preserves Main order in inkling_context() instead of re-sorting by VRAM
+            cat8 = catalog(hw_24_8_low)
+            args8 = parser.parse_args(["launch", "--family", "inkling-2-mini", "--gpu-roles", "0=helper,1=main", "--plan"])
+            s8, _ = C.settings_from_args(args8, cat8)
+            with mock.patch.object(inkling_fit, "default_context", wraps=inkling_fit.default_context) as ctx_spy:
+                s8, _ = C.apply_defaults(s8, cat8)
+            self.assertEqual(ctx_spy.call_args_list[0].args[1], 7.25)
+            self.assertEqual(ctx_spy.call_args_list[0].kwargs["extra_vram_gib"], 24.0)
+
 
 if __name__ == "__main__":
     unittest.main()

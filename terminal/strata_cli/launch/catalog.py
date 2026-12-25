@@ -886,7 +886,8 @@ class Catalog:
             return self.inkling_context(str(model or ""), hw)["context"]       # 128K, or the largest size that fits this computer (inkling_fit.default_context)
         return default_context.pick(self.contexts_for(family, model))
 
-    def inkling_context(self, model: str, hw: dict | None = None, ctx: int | None = None) -> dict:
+    def inkling_context(self, model: str, hw: dict | None = None, ctx: int | None = None,
+                        *, explicit_gpus: bool = False) -> dict:
         """Inkling-2-Mini's start context on this computer (owner, 2026-12-02): with `ctx` None the default, 128K or the largest size of the bucket list that fits this machine's memory
         ({"context", "stepped", "note"}: the note is the one plain line saying why it stepped down); with `ctx` named by the person, the check that refuses it with the number that would fit
         ({"fits", "fits_at", "message"}). The same planner as setup's (strata_control/inkling_fit.py); a failed look keeps 128K and accepts the named size."""
@@ -895,9 +896,14 @@ class Catalog:
         try:
             hw = hw or self.hardware()
             comp = Computer(ram_gb=hw.get("ram_gb"), gpus=list(hw.get("gpus") or []), engine_vendor=self.engine_vendor(hw))
-            gpus = comp.usable_gpus
+            gpus = list(hw.get("gpus") or []) if explicit_gpus else comp.usable_gpus
             g0 = gpus[0] if gpus else {}
-            unified = bool(hw.get("mac") or g0.get("unified_gb") or g0.get("uma") or g0.get("unified"))
+            if explicit_gpus:
+                unified = bool(hw.get("mac") or any(
+                    g.get("unified_gb") or g.get("uma") or g.get("unified") or g.get("unified_memory") for g in gpus
+                ))
+            else:
+                unified = bool(hw.get("mac") or g0.get("unified_gb") or g0.get("uma") or g0.get("unified") or g0.get("unified_memory"))
             ram = float(comp.ram_gb or 0.0)
             vendor = str(comp.engine_vendor or "")
             backend = "metal" if hw.get("mac") else {"amd": "hip", "intel": "sycl"}.get(vendor, "cuda" if gpus else None)
@@ -906,7 +912,12 @@ class Catalog:
             if unified:
                 vram = None
             else:
-                vram = max(0.0, float(comp.main_vram_gb or 0.0) - 0.75)         # the driver and the desktop keep about 0.75 GiB (as the slot plan)
+                main_vram = float(g0.get("vram_gb") or 0.0) if explicit_gpus else float(comp.main_vram_gb or 0.0)
+                vram = max(0.0, main_vram - 0.75) if gpus else 0.0               # the driver and the desktop keep about 0.75 GiB (as the slot plan)
+                if explicit_gpus:
+                    extra_vram = sum(float(g.get("vram_gb") or 0.0) for g in gpus[1:])
+                    if extra_vram > 0:
+                        kw["extra_vram_gib"] = extra_vram
                 kw["desktop"] = True
                 if inkling_fit.engine_elastic_experts(self.installed_engine_root()):      # the installed engine says "elastic_experts": true in its BUILD.json
                     kw["elastic_experts"] = True
