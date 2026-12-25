@@ -3432,6 +3432,7 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
 }
 
 static std::size_t estimate_unloaded_dense_bytes(Gguf& gg, const Geometry& g, const DenseResidency* res) {
+    if (gg.dense_arena_ready()) return 0;
     static const char* const kDenseSuffixes[] = {
         "attn_gate.weight", "attn_k_b.weight", "attn_kv_a_mqa.weight", "attn_kv_a_norm.weight",
         "attn_norm.weight", "attn_output.weight", "attn_q_a.weight", "attn_q_a_norm.weight",
