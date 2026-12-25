@@ -199,6 +199,13 @@ class ServeParityTest(unittest.TestCase):
         self.assertIn("penalty_present=1.2", keys)
         self.assertIn("penalty_last_n=64", keys)
 
+    def test_cache_prompt_false_reaches_the_engine(self):
+        from serve import server
+        keys = lambda sampling: server.StrataEngine.sampling_keys(sampling, muse=True)
+        self.assertEqual(keys({"cache_prompt": False}), " cache_prompt=0")
+        for sampling in ({}, {"cache_prompt": True}, {"cache_prompt": None}):
+            self.assertEqual(keys(sampling), "")
+
     def test_executable_only_muse_config_sets_arch_and_avoids_qwen_defaults(self):
         from serve import server
         from serve.server_parts import http_api
