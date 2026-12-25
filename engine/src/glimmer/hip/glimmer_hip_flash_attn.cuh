@@ -114,6 +114,222 @@ __device__ __forceinline__ float load_kv_elem(
     }
 }
 
+// Loads 8 consecutive KV elements into LDS with one 4- or 8-byte read instead of one read per element.
+// Q5_0 / Q4_0 blocks are not 4-byte aligned, so they keep the element loader.
+template <int FMT>
+__device__ __forceinline__ void load_kv_vec8(
+    const void* __restrict__ cache, int slot, int kv_h, int grp, int sub, int n_kv,
+    int kt, _Float16 (&s_k)[32][136], _Float16 (&s_vt)[128][40], bool is_k) {
+    constexpr int D = 128;
+    const int d_grp = grp * 32;
+    if constexpr (FMT == 4) {
+        // Q4_1: 20 bytes/block (fp16 d, fp16 m, 16 B qs), 4-byte aligned!
+        const int stride = (n_kv * D / 32) * 20;
+        const uint8_t* blk = static_cast<const uint8_t*>(cache) + static_cast<size_t>(slot) * stride + (kv_h * 4 + grp) * 20;
+        const uint32_t dm = __ldg(reinterpret_cast<const uint32_t*>(blk));
+        const float sc = __half2float(__ushort_as_half(dm & 0xFFFFu));
+        const float mn = __half2float(__ushort_as_half(dm >> 16));
+        const uint32_t q4 = __ldg(reinterpret_cast<const uint32_t*>(blk + 4 + sub * 4));
+        const int d_lo = d_grp + sub * 4;
+        const int d_hi = d_lo + 16;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t qb = (q4 >> (j * 8)) & 0xFFu;
+            const _Float16 vlo = static_cast<_Float16>(static_cast<float>(qb & 0x0Fu) * sc + mn);
+            const _Float16 vhi = static_cast<_Float16>(static_cast<float>(qb >> 4) * sc + mn);
+            if (is_k) {
+                s_k[kt][d_lo + j] = vlo;
+                s_k[kt][d_hi + j] = vhi;
+            } else {
+                s_vt[d_lo + j][kt] = vlo;
+                s_vt[d_hi + j][kt] = vhi;
+            }
+        }
+    } else if constexpr (FMT == 1) {
+        // Q8_0: [n_kv*D int8 qs][n_kv*4 fp16 scales], 8-byte aligned qs!
+        const int stride = n_kv * D + (n_kv * D / 32) * 2;
+        const uint8_t* row = static_cast<const uint8_t*>(cache) + static_cast<size_t>(slot) * stride;
+        const float sc = __half2float(__ushort_as_half(
+            __ldg(reinterpret_cast<const uint16_t*>(row + n_kv * D + (kv_h * 4 + grp) * 2))));
+        const int d0 = d_grp + sub * 8;
+        const uint2 q8 = __ldg(reinterpret_cast<const uint2*>(row + kv_h * D + d0));
+        const uint32_t words[2] = {q8.x, q8.y};
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int8_t q = static_cast<int8_t>((words[w] >> (j * 8)) & 0xFFu);
+                const _Float16 v = static_cast<_Float16>(static_cast<float>(q) * sc);
+                if (is_k) s_k[kt][d0 + w * 4 + j] = v;
+                else      s_vt[d0 + w * 4 + j][kt] = v;
+            }
+        }
+    } else {
+        const int d0 = d_grp + sub * 8;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const _Float16 v = static_cast<_Float16>(load_kv_elem<FMT>(cache, slot, kv_h, d0 + j, n_kv));
+            if (is_k) s_k[kt][d0 + j] = v;
+            else      s_vt[d0 + j][kt] = v;
+        }
+    }
+}
+
+// Same attention as k_hip_flash_prefill_gqa16_wmma below, for 16 query rows per workgroup instead of 4:
+// one dequantized K/V tile in LDS serves 16 rows, so the KV cache is read a quarter as often.
+//   Grid: ((T + 15) / 16, n_kv), Block: 512 threads (16 waves, one query row x 16 Q heads each).
+//   Static LDS: s_k[32][136] (8.5 KiB) + s_vt[128][40] (10 KiB) + s_p[16][16][24] (12 KiB) = 30.5 KiB.
+// The softmax still advances in steps of 16 keys from the same start, so the result is bit-identical.
+template <int KV_FMT>
+__global__ void __launch_bounds__(512) k_hip_flash_prefill_gqa16_wmma_q16(
+    const float* __restrict__ q,
+    const void* __restrict__ cache_k,
+    const void* __restrict__ cache_v,
+    float* __restrict__ out,
+    const int* __restrict__ d_pos,
+    int T, int n_head, int n_kv, int kv_cap, int sw_mask, float scale) {
+#if GLIMMER_HIP_IS_GFX12
+    constexpr int D = 128;
+    constexpr int GQA = 16;
+    constexpr int Q_WAVES = 16;
+    constexpr int K_BATCH = 32;
+
+    const int pos0 = *d_pos;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int l16  = lane & 15;
+    const int hi   = lane >> 4;
+    const int k_sub = strata::glimmer::hip_wmma::detail::wmma_k_offset(hi);
+
+    const int row_base = static_cast<int>(blockIdx.x) * Q_WAVES;
+    const int row = row_base + wave;
+    const bool row_ok = (row < T);
+    const int kv_h = static_cast<int>(blockIdx.y);
+    const int h_base = kv_h * GQA;
+
+    __shared__ alignas(16) _Float16 s_k[K_BATCH][D + 8];
+    __shared__ alignas(16) _Float16 s_vt[D][K_BATCH + 8];
+    __shared__ alignas(16) _Float16 s_p[Q_WAVES][GQA][16 + 8];
+
+    f16_frag_t q_frag[8];
+    if (row_ok) {
+        const float* qr = q + (static_cast<size_t>(row) * static_cast<size_t>(n_head) +
+                               static_cast<size_t>(h_base + l16)) * D;
+#pragma unroll
+        for (int dk = 0; dk < 8; ++dk) {
+            const int d0 = dk * 16 + k_sub;
+            f16_frag_t qf;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) qf[j] = static_cast<_Float16>(__ldg(qr + d0 + j) * scale);
+            q_frag[dk] = qf;
+        }
+    } else {
+#pragma unroll
+        for (int dk = 0; dk < 8; ++dk) q_frag[dk] = WmmaF16::zero_frag();
+    }
+
+    float m_max[8];
+    float l_sum[8];
+    f32x8_t o_acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        m_max[i] = -1e30f;
+        l_sum[i] = 0.0f;
+        o_acc[i] = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+    }
+
+    const int my_abs = pos0 + row;
+    const int max_k_block = pos0 + min(T - 1, row_base + Q_WAVES - 1);
+
+    const int ld_kt  = tid >> 4;
+    const int ld_grp = (tid >> 2) & 3;
+    const int ld_sub = tid & 3;
+
+    for (int k0 = 0; k0 <= max_k_block; k0 += K_BATCH) {
+        const int kp = k0 + ld_kt;
+        if (kp <= max_k_block) {
+            const int slot = fa_sw_slot(kp, kv_cap, sw_mask);
+            load_kv_vec8<KV_FMT>(cache_k, slot, kv_h, ld_grp, ld_sub, n_kv, ld_kt, s_k, s_vt, true);
+            load_kv_vec8<KV_FMT>(cache_v, slot, kv_h, ld_grp, ld_sub, n_kv, ld_kt, s_k, s_vt, false);
+        } else {
+            const int d0 = ld_grp * 32 + ld_sub * 8;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                s_k[ld_kt][d0 + j]  = static_cast<_Float16>(0.0f);
+                s_vt[d0 + j][ld_kt] = static_cast<_Float16>(0.0f);
+            }
+        }
+        hip_dev::lds_barrier();
+
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const int kt_off = ks * 16;
+            const int k_cur  = k0 + kt_off;
+            if (row_ok && k_cur <= my_abs) {
+                f32x8_t s_vec = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+                for (int dk = 0; dk < 8; ++dk) {
+                    const f16_frag_t kf = WmmaF16::load_frag(&s_k[kt_off + l16][dk * 16 + k_sub]);
+                    s_vec = WmmaF16::mma(q_frag[dk], kf, s_vec);
+                }
+
+                const int kp_lane = k_cur + l16;
+                const bool k_valid = kp_lane <= my_abs;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int h = strata::glimmer::hip_wmma::detail::wmma_d_row(i, hi);
+                    const float sc = k_valid ? s_vec[i] : -1e30f;
+                    const float tile_m = dpp16_max(sc);
+                    const float new_m  = fmaxf(m_max[i], tile_m);
+                    const float alpha  = (m_max[i] > -1e29f) ? expf(m_max[i] - new_m) : 0.0f;
+                    const float p_val  = k_valid ? expf(sc - new_m) : 0.0f;
+                    const float tile_l = dpp16_sum(p_val);
+                    if (alpha != 1.0f) {
+#pragma unroll
+                        for (int dt = 0; dt < 8; ++dt) {
+                            o_acc[dt][i] *= alpha;
+                        }
+                    }
+                    l_sum[i] = l_sum[i] * alpha + tile_l;
+                    m_max[i] = new_m;
+                    s_p[wave][h][l16] = static_cast<_Float16>(p_val);
+                }
+
+                // Only this wave wrote s_p[wave], so waiting for its own LDS stores is enough.
+                asm volatile("s_wait_dscnt 0x0" ::: "memory");
+                __builtin_amdgcn_wave_barrier();
+
+                const f16_frag_t pf = WmmaF16::load_frag(&s_p[wave][l16][k_sub]);
+#pragma unroll
+                for (int dt = 0; dt < 8; ++dt) {
+                    const f16_frag_t vf = WmmaF16::load_frag(&s_vt[dt * 16 + l16][kt_off + k_sub]);
+                    o_acc[dt] = WmmaF16::mma(pf, vf, o_acc[dt]);
+                }
+            }
+        }
+        hip_dev::lds_barrier();
+    }
+
+    if (row_ok) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int h = strata::glimmer::hip_wmma::detail::wmma_d_row(i, hi);
+            const float inv_l = (l_sum[i] > 0.0f) ? (1.0f / l_sum[i]) : 0.0f;
+            float* out_r = out + (static_cast<size_t>(row) * static_cast<size_t>(n_head) +
+                                  static_cast<size_t>(h_base + h)) * D;
+#pragma unroll
+            for (int dt = 0; dt < 8; ++dt) {
+                out_r[dt * 16 + l16] = o_acc[dt][i] * inv_l;
+            }
+        }
+    }
+#else
+    (void)q; (void)cache_k; (void)cache_v; (void)out; (void)d_pos;
+    (void)T; (void)n_head; (void)n_kv; (void)kv_cap; (void)sw_mask; (void)scale;
+#endif
+}
+
 // Wave32 FP16 WMMA FlashAttention-2 Prefill:
 //   Grid: ((T + 3) / 4, n_kv), Block: 128 threads (4 waves = 4 query tokens x 16 Q heads each).
 //   Static LDS: s_k[16][136] (4.35 KiB) + s_vt[128][24] (6.14 KiB) + s_p[4][16][24] (3.07 KiB) = 13.6 KiB!
@@ -277,6 +493,13 @@ __global__ void __launch_bounds__(128) k_hip_flash_prefill_gqa16_wmma(
 #endif
 }
 
+inline bool device_is_rdna4() noexcept {
+    int dev = 0;
+    hipDeviceProp_t prop{};
+    return hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+           hip_compat::gcn_is_rdna4(prop.gcnArchName);
+}
+
 }  // namespace detail
 
 // Dispatch Wave32 FP16 WMMA FlashAttention-2 Prefill for GQA 16:1 (head_dim=128).
@@ -290,6 +513,27 @@ inline bool launch_flash_prefill_wmma(
         return false;
     }
     const int sw_mask = (kv_cap <= 0) ? -1 : (((kv_cap & (kv_cap - 1)) == 0) ? (kv_cap - 1) : 0);
+    // Global layers on RDNA4. Sliding-window layers start their key loop at a row-dependent position, so grouping
+    // 16 rows there would move the softmax steps and change the rounding.
+    if (T >= 256 && sw_win == 0 && detail::device_is_rdna4()) {
+        const dim3 grid16(static_cast<unsigned>((T + 15) / 16), static_cast<unsigned>(n_kv));
+        switch (kv_fmt) {
+            case 0:
+                detail::k_hip_flash_prefill_gqa16_wmma_q16<0><<<grid16, 512, 0, stream>>>(
+                    q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, kv_cap, sw_mask, scale);
+                return hipGetLastError() == hipSuccess;
+            case 1:
+                detail::k_hip_flash_prefill_gqa16_wmma_q16<1><<<grid16, 512, 0, stream>>>(
+                    q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, kv_cap, sw_mask, scale);
+                return hipGetLastError() == hipSuccess;
+            case 4:
+                detail::k_hip_flash_prefill_gqa16_wmma_q16<4><<<grid16, 512, 0, stream>>>(
+                    q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, kv_cap, sw_mask, scale);
+                return hipGetLastError() == hipSuccess;
+            default:
+                break;  // Q5_0 / Q4_0: 4-row kernel below
+        }
+    }
     const dim3 grid(static_cast<unsigned>((T + 3) / 4), static_cast<unsigned>(n_kv));
     switch (kv_fmt) {
         case 0:
