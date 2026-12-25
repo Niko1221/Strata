@@ -239,6 +239,43 @@ class ErrorEnvelope(unittest.TestCase):
         self.assertEqual(caught.exception.request_id, caught.exception.body["request_id"])
         self.assertIsNotNone(caught.exception.request_id)
 
+    def test_empty_messages_returns_400_without_loading_engine(self):
+        cases = (
+            {},
+            {"messages": []},
+            {"messages": None},
+            {"system": "Be brief.", "messages": []},
+            {"messages": [{"role": "user", "content": []}]},
+        )
+        for payload in cases:
+            with self.subTest(payload=payload), mock.patch("builtins.print"), \
+                    mock.patch.object(self.svc, "load", wraps=self.svc.load) as load_spy:
+                status, request_id, body = self.post("/v1/messages", payload)
+                self.assertEqual(status, 400, body)
+                self.assert_envelope(request_id, body, "invalid_request_error")
+                self.assertIn("messages must be a non-empty list", body["error"]["message"])
+                load_spy.assert_not_called()
+
+    def test_malformed_request_returns_400_without_loading_engine(self):
+        cases = (
+            {"messages": 5, "max_tokens": 4},
+            {"messages": [{"role": "user", "content": "hi"}], "max_tokens": "bad"},
+            {"messages": [{"role": "user", "content": "hi"}], "stop_sequences": "bad"},
+        )
+        for payload in cases:
+            with self.subTest(payload=payload), mock.patch("builtins.print"), \
+                    mock.patch.object(self.svc, "load", wraps=self.svc.load) as load_spy:
+                status, request_id, body = self.post("/v1/messages", payload)
+                self.assertEqual(status, 400, body)
+                self.assert_envelope(request_id, body, "invalid_request_error")
+                load_spy.assert_not_called()
+
+    def test_double_encoded_messages_still_succeeds(self):
+        payload = {"messages": json.dumps([{"role": "user", "content": "hi"}]), "max_tokens": 4}
+        status, _, body = self.post("/v1/messages", payload)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["type"], "message")
+
 
 if __name__ == "__main__":
     unittest.main()
