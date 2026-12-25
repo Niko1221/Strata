@@ -84,6 +84,7 @@ from strata_control import engine_component
 from strata_control import sysinfo
 from strata_control.discovery import in_trash
 from strata_control import user_args
+from strata_control import install_tiers
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT / "tools") not in sys.path:
@@ -13656,12 +13657,33 @@ def qwen4_effort(a) -> str:
     return qwen4_family.effort_of(getattr(a, "effort", None)) or qwen4_family.effort_of(getattr(a, "thinking", None)) or qwen4_family.DEFAULT_EFFORT
 
 
+def apply_install_tier(a, cfg: dict) -> None:
+    """--install-tier (strata_control/install_tiers.py), after the person's own options are in `cfg`."""
+    asked = getattr(a, "install_tier", None)
+    if not asked and install_tiers.KEY not in cfg:
+        return
+    cards = [g for g in amd_gpus() if amd_problem(g) is None] if cfg.get("backend") == "hip" else []
+    arch = cards[0].get("arch") if cards else None
+    table = ROOT / "tools" / "hip" / install_tiers.TABLE
+    ver = hipblaslt_version(cfg.get("lib_dirs") or [])
+    usable = table.is_file() and ver == install_tiers.TABLE_HIPBLASLT
+    person = list(cfg.get(user_args.USER_KEY) or []) + explicit_args(a)
+    line = install_tiers.apply(cfg, asked, arch, str(table) if usable else None, person)
+    if line:
+        say("  " + line)
+
+
 def write_qwen4_setup_config(a, tag: str, cfg: dict, adopted: Path | None, loop_on: bool, *, sidecar_used: bool = False) -> Path:
     """Keep the saved effort for this build unless this setup named a level."""
     cfg_path = home() / f"strata-{tag.lower()}.json"
     source = adopted if adopted is not None and adopted.name == cfg_path.name else None
     preserve_effort = getattr(a, "effort", None) is None and getattr(a, "thinking", None) is None
-    write_setup_config(cfg_path, cfg, source, explicit_args(a), after_carry=qwen4_off_cleaner(a, loop_on, sidecar_used=sidecar_used),
+    clean = qwen4_off_cleaner(a, loop_on, sidecar_used=sidecar_used)
+
+    def after_carry(c: dict) -> None:
+        clean(c)
+        apply_install_tier(a, c)
+    write_setup_config(cfg_path, cfg, source, explicit_args(a), after_carry=after_carry,
                        preserve_qwen4_effort=preserve_effort)
     return cfg_path
 
@@ -17687,6 +17709,9 @@ def main() -> int:
     ap.add_argument("--kv-streaming", choices=["auto", "on", "off"], default="auto",
                     help="from a 64K context: keep the KV cache in RAM and only the attention's window in VRAM (more "
                          "experts fit on the GPU); auto: when the RAM has room for it")
+    ap.add_argument("--install-tier", choices=[*install_tiers.TIERS, "none"],
+                    help="Qwen4-35B-A3B on a Radeon gfx1100: extra engine settings in the run config. exact = same arithmetic, "
+                         "balanced and max may change an answer's bytes; none removes an earlier one")
     ap.add_argument("--backend", choices=["cuda", "hip", "sycl"],
                     help="cuda = NVIDIA (default), hip = AMD RX 7900 / 7800 / 7700 XT, RX 9060 XT / 9070 / AI PRO R9700 on "
                          "Linux or Windows (chosen by itself when the PC has no NVIDIA card Strata can use), "
