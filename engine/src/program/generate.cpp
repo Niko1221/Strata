@@ -6101,7 +6101,7 @@ int main(int argc, char** argv) {
         ld.layer_split = !o.layer_split.empty(), ld.batch = o.batch > 1, ld.dflash2 = o.draft == "dflash2";
         ld.lookup_chain = o.lookup_chain > 0, ld.suffix_draft = o.suffix_draft > 0, ld.spec_at_least_2 = o.spec >= 2;
 #if defined(STRATA_GPU_METAL)
-        ld.metal_build = !strata::core::kqp_metal_enabled();
+        ld.metal_build = true;   // a Metal window holds no 12 rows in the 8-row build, with STRATA_KQP_METAL too (lookup_default.hpp)
 #endif
         o.lookup_max_t = strata::core::default_lookup_max_t(ld);
     }
