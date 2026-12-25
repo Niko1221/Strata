@@ -584,7 +584,7 @@ kernels for FP16-in / FP16-out GEMMs only; the prompt path's FP16-in / FP32-out 
 
 | Switch | Effect |
 | --- | --- |
-| `STRATA_HIP_PROMPT_F16=1` | Runs the 16-bit prompt GEMMs FP16 in and out. On by default on a Radeon 780M (gfx1103) under Linux and on the RX 6000 cards (gfx1030 / gfx1031 / gfx1032, from 0.2.16); `=0` turns it off there; every other card needs `=1`. RX 6700 XT, IQ2_XS, 16 prompts of 2K, against the exact FP32 products: KL 0.00549 against 0.00621 for the old route, prompts 11-14 % faster; 8K prompts not measured. Windows not measured by us (community runs on RX 6800 / 6900 XT used `=1`). Radeon 780M, Q2_0, prompt x1.11 / x1.15 / x1.19 / x1.25 at 300 / 1,000 / 2,048 / 8,192 tokens (x1.11 / x1.15 / x1.63 / x1.45 beside `STRATA_PF_FUSED=1`); forced-token KL against the FP16 path 0.00593 against 0.00543 for MMQ (24 prompts, 64 tokens each, ratio 1.09, 95% CI 0.97 to 1.23). On a Radeon AI PRO R9700 (gfx1201) the dense GEMMs are slower with it (x0.70 to x0.72), so it stays opt-in there. `STRATA_F16_RANGE=1` prints, per prompt, the largest value that entered or left FP16 (FP16 ends at 65504); `STRATA_DBG_NAN=1` counts non-finite FP16 outputs. Checks: [2026-10-04-rdna2-fp16-prompt](bench-results/2026-10-04-rdna2-fp16-prompt/README.md). |
+| `STRATA_HIP_PROMPT_F16=1` | Runs the 16-bit prompt GEMMs FP16 in and out. On by default on a Radeon 780M (gfx1103) under Linux and on the RX 6000 cards (gfx1030 / gfx1031 / gfx1032, from 0.2.16); `=0` turns it off there; every other card needs `=1` (on gfx906 it is opt-in, see the gfx906 section). RX 6700 XT, IQ2_XS, 16 prompts of 2K, against the exact FP32 products: KL 0.00549 against 0.00621 for the old route, prompts 11-14 % faster; 8K prompts not measured. Windows not measured by us (community runs on RX 6800 / 6900 XT used `=1`). Radeon 780M, Q2_0, prompt x1.11 / x1.15 / x1.19 / x1.25 at 300 / 1,000 / 2,048 / 8,192 tokens (x1.11 / x1.15 / x1.63 / x1.45 beside `STRATA_PF_FUSED=1`); forced-token KL against the FP16 path 0.00593 against 0.00543 for MMQ (24 prompts, 64 tokens each, ratio 1.09, 95% CI 0.97 to 1.23). On a Radeon AI PRO R9700 (gfx1201) the dense GEMMs are slower with it (x0.70 to x0.72), so it stays opt-in there. `STRATA_F16_RANGE=1` prints, per prompt, the largest value that entered or left FP16 (FP16 ends at 65504); `STRATA_DBG_NAN=1` counts non-finite FP16 outputs. Checks: [2026-10-04-rdna2-fp16-prompt](bench-results/2026-10-04-rdna2-fp16-prompt/README.md). |
 | `STRATA_RDNA2_SGEMM=1` | Widens both GEMM inputs to FP32 (exact) and runs SGEMM, no 65504 limit. `=all` forces it on any AMD card. With `STRATA_HIP_PROMPT_F16=1` the FP16 route runs first and SGEMM takes the products it leaves. Slower than the FP16 route. |
 | `STRATA_ROCBLAS_TUNING=<file or dir>` | A rocBLAS solution table for the FP16 route; setup points the engine at the directory when a table for the architecture exists. The log says `rocBLAS tuning enabled (... rows ...)` or why not. See [rocBLAS table](#rocblas-table-gfx103x). |
 | `STRATA_SELECT_SIMT=1` | QSA block scores on the FP32 tiled scorer instead of the warp kernel; helps long prompts (128K: +7.4%). Not bitwise the warp kernel. [Data](bench-results/2026-10-07-rdna2-qsa-select-simt/README.md). |
@@ -807,6 +807,22 @@ In the config: `"args": [ ..., "--pipeline-windows", "2", "--trim-stage-weights"
 | Without pipelining | 49.2 tok/s | 353 tok/s |
 | `--pipeline-windows 2` | 66.9 tok/s (+36%) | 353 tok/s |
 | plus `--trim-stage-weights` | +2% | 371 tok/s |
+
+**Prompt 16-bit GEMMs: `STRATA_HIP_PROMPT_F16=1` is opt-in on gfx906.**  rocBLAS 7.14 has no tuned BF16 GEMM for gfx906, so the
+default BF16 route runs at a few TFLOPS and the FP16 route (`f16_inplace`) is the faster GEMM per shape; end to end the two
+measurements disagree, so it is not a default:
+
+- 0.2.40-based build, expert arena in RAM (MI50 16 GB, Qwen4-35B-A3B IQ3_XXS, 3,258-token prompt, `--kv int8 --kv-resident 16384
+  --prefill 4096 --spec 6`): wall 3.65 s -> 3.16 s (892 -> 1,031 tok/s).  The gain was in the hyper-connection projections
+  (down+silu 308 -> 213 ms, up 218 -> 137 ms, inject 174 -> 100 ms); `gemm gate/up` did not move (878 vs 877 ms).
+- main 64056e7d (0.1.94), experts via mmap (a 15.5 GB host cannot hold the 11.28 GiB expert arena next to the 2.58 GiB pinned
+  KV; the gfx906 `--vram-elastic` port is a separate PR), same model, `--prefill 4096 --spec 6`: prompt 3K 836 -> 821 tok/s,
+  8K 911 -> 890, 17K 941 -> 912 (1.7-3.2 % slower, one run each), decode flat (97.2 / 100.9 / 99.8 against 100.4 / 100.5 /
+  99.7 tok/s, three runs each).
+
+The hyper-connection projections' own FP16 route (`STRATA_GFX906_HC_F16=1`, see the hyper-connection notes) is where the
+0.2.40 measurement's gain came from; it is opt-in as well.  `STRATA_HIP_PROMPT_F16=1` also rounds every 16-bit prompt GEMM's
+output to FP16, so answers can differ in the last bits.
 
 Not done on gfx906: setup detection and automatic build, Windows, images (`--vision`), MI60 and Radeon VII (same ISA, not run),
 a single-card run. Other measurements are under [History](#history--older-measurements).
