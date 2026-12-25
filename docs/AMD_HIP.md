@@ -421,6 +421,16 @@ Windows or other ROCm versions.
 | Paged host allocations (two R9700, ROCm 7.2, #750) | `"HSA_USERPTR_FOR_PAGED_MEM": "0"` |
 | `--mmap-experts` (RX 6800, ROCm 7.2.4, 31 GiB RAM, #920) | `"GPU_PINNED_MIN_XFER_SIZE": "1048576"` |
 
+**The same pressure seen from inside a guest with the card passed through.** The [2026-12-06 RX 6900 XT report](bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md)
+marks driver pauses on most runs of a 64 GB host whose pinned arena and PCIe KV streaming keep GPU-pinned pages moving; its
+serving setup cuts the pauses with `--kv-resident 40960` and `--conversation-cache-slots 0` (reported in that project's
+changelog, github.com/unixyo/strata-rdna2-gfx1030-recipe). A KVM/VFIO guest of a 2x gfx1030 32 GB split (96 GB RAM, system
+ROCm 7.14) froze on multi-second boundaries until its guest swap file was off, its ballooning off with fixed RAM, and its
+memlock unlimited with a never-pinned arena. The shared rule: give the GPU's pinned pages a home that never pages and is
+never reclaimed - on the host the two workarounds above, in a guest no swap file, fixed RAM, and enough memlock. A guest
+also needs its tuning table generated against the libraries the guest itself loads: the exact-build rule below makes a host-built
+table useless inside it.
+
 Merge the field into the existing config (this is not a complete run config), change one setting at a time, restart the
 engine, and remove it to go back. If the engine runs in a systemd unit, limit it with `MemoryMax`, never `MemoryHigh`:
 `MemoryHigh` counts the page cache that `--mmap-experts` reads from.
@@ -1006,6 +1016,9 @@ tok/s with the stream and 584-596 without; 30.4K tokens 855-863 against 553-600.
 **Lend coverage, RX 7900 XTX (gfx1100), v0.1.40.2, 50 GB RAM, 74K prompt (#1389).** 6201 of 6201 slots covered: `wait copy` 0.2%,
 2,583 tok/s. 5093 of 6202: 36.8%, 1,810 tok/s. Same reporter's other levers: `STRATA_PF_FUSED=1 STRATA_PF_GEMM=1
 STRATA_PF_SWITCH_MIN_T=4096` 925 -> 1,092 tok/s; `--resident-experts` 1,092 -> 2,503 tok/s; `--prefill auto:32768` +23% at 74K.
+That raise belongs to boxes that stream experts per chunk: on a fully VRAM-resident split of two gfx1030 32 GB cards,
+`auto:32768` measured **-24% at 16K prompt** (1,328.9 -> 1,006.8 tok/s, within-arm spread 0.3%) and flat at 4K - the chunk
+staging cost with no PCIe fetch to hide (engine 0.1.66, 2026-11-24).
 
 **RDNA2, other measurements.**
 
