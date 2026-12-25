@@ -4,6 +4,7 @@
 // 2. Verifies k_gemv_quant (T=1, T=4), k_mm_quant_64x16 (T=8, T=16), k_mm_quant_64x32 (T=32) vs FP64 reference
 // 3. Verifies mixed-type fused k_gemv_swiglu_pair (GSQ-RCO mixed pairs)
 // 4. Verifies k_dflash_selector_chain15 vs cpu_dflash_selector_chain15 bit-for-bit
+// 5. Verifies the CPU sampler's vocabulary scans against their plain definitions
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -13,12 +14,16 @@
 #include "glimmer_gguf.hpp"
 #include "glimmer_host_dequant.hpp"
 #include "glimmer_metal_ctx.h"
+#include "glimmer_metal_sampling.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
+#include <utility>
 #include <vector>
 
 using namespace strata::glimmer;
@@ -569,6 +574,79 @@ bool test_flash_attn_prefill_noncausal(MetalCtx& ctx) {
     return ok;
 }
 
+// logit_row_max, logit_row_top_k and exp_race_draw_row against a full sort and a plain scored loop.
+bool test_sampler_scans() {
+    constexpr float kInf = std::numeric_limits<float>::infinity();
+    constexpr float kTemps[] = {1e-5f, 0.1f, 0.7f, 1.0f, 3.0f, 100.0f};
+    constexpr float kMinP[] = {0.0f, 0.05f, 1e-7f, 0.99999994f};
+    std::mt19937_64 rng(31337);
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+    std::normal_distribution<float> normal(0.0f, 4.0f);
+    int rows = 0, bad = 0, from_tail = 0;
+    for (int c = 0; c < 6000; ++c) {
+        const bool heavy_tail = c % 30 == 29; // one high entry, the rest 12..14 scaled logits below: ~15 % of the mass
+        const float inv_t = 1.0f / kTemps[rng() % 6];
+        std::vector<float> lg(heavy_tail ? 60000 : 1 + rng() % 700);
+        for (float& x : lg) x = heavy_tail ? 20.0f - static_cast<float>(12.0 + 2.0 * uni(rng)) / inv_t : normal(rng);
+        if (heavy_tail) lg[rng() % lg.size()] = 20.0f;
+        if (c % 3 == 0) for (float& x : lg) x = std::round(x); // many ties
+        if (c % 7 == 0) std::sort(lg.begin(), lg.end()); // the limit of the top-k scan keeps rising
+        if (c % 5 == 0) for (float& x : lg) if (uni(rng) < 0.2) x = (rng() & 1u) ? std::nanf("") : -kInf;
+        const int n = static_cast<int>(lg.size());
+
+        float max_v = -kInf;
+        for (float x : lg) if (x > max_v) max_v = x;
+        bad += logit_row_max(lg.data(), n) != max_v;
+        if (max_v == -kInf) continue;
+        ++rows;
+
+        const float min_p = kMinP[rng() % 4], min_thresh = min_p > 0.0f ? max_v + std::log(min_p) / inv_t : -kInf;
+        const uint64_t seed = rng(), pos = rng() % 32768u;
+        std::vector<std::pair<float, int32_t>> want, got;
+        int32_t want_id = 0;
+        double sum = 0.0, best = -1e300;
+        for (int v = 0; v < n; ++v) {
+            if (!(lg[v] >= min_thresh)) continue;
+            want.emplace_back(lg[v], v);
+            sum += static_cast<double>(std::exp((lg[v] - max_v) * inv_t));
+        }
+        for (const auto& [x, v] : want) {
+            const double p = static_cast<double>(std::exp((x - max_v) * inv_t)) / sum;
+            const double score = p > 0.0 ? std::log(exp_race_u(seed, pos, static_cast<uint32_t>(v))) / p : -kInf;
+            if (score > best) { best = score; want_id = v; }
+        }
+        const int32_t id = exp_race_draw_row(lg.data(), n, max_v, inv_t, min_thresh, seed, pos);
+        bad += id != want_id;
+        from_tail += lg[id] < max_v - 12.0f / inv_t;
+
+        const int k = 1 + static_cast<int>(rng() % 200);
+        std::sort(want.begin(), want.end(), [](const auto& a, const auto& b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+        });
+        if (want.size() > static_cast<size_t>(k)) want.resize(static_cast<size_t>(k));
+        logit_row_top_k(lg.data(), n, k, min_thresh, got);
+        bad += got != want;
+    }
+    // Photo finish: entry j lies far below the maximum, has a hash close to 1 and wins by a hair. It must not be skipped.
+    for (uint64_t seed = 0; seed < 200; ++seed) {
+        std::vector<float> lg(4096, -kInf);
+        lg[0] = 0.0f;
+        uint32_t j = 32;
+        for (uint32_t v = 33; v < lg.size(); ++v) if (exp_race_u(seed, 0, v) > exp_race_u(seed, 0, j)) j = v;
+        lg[j] = 1e-5f + static_cast<float>(std::log(std::log(exp_race_u(seed, 0, j)) / std::log(exp_race_u(seed, 0, 0))));
+        bad += exp_race_draw_row(lg.data(), 4096, 0.0f, 1.0f, -kInf, seed, 0) != static_cast<int32_t>(j);
+    }
+    // The same with the largest hash below 1, where 1.0 - reach rounds to 1.
+    std::vector<float> last(64, -kInf);
+    last[0] = 0.0f;
+    last[40] = -36.45f;
+    bad += exp_race_draw_row(last.data(), 64, 0.0f, 1.0f, -kInf, 13785574834257357762ull, 0) != 40;
+
+    const bool ok = bad == 0 && from_tail >= 10; // the draw also has to reach entries far below the maximum
+    std::printf("[sampler] %d rows, %d drawn from the tail, mismatches=%d -> %s\n", rows, from_tail, bad, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -578,6 +656,7 @@ int main() {
     ok &= test_mixed_swiglu(ctx);
     ok &= test_dflash_selector(ctx);
     ok &= test_flash_attn_prefill_noncausal(ctx);
+    ok &= test_sampler_scans();
     std::printf("=== GLIMMER_METAL_TESTS: %s ===\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;
 }
