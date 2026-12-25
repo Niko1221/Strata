@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
@@ -311,6 +312,72 @@ void test_all_quant_formats(sycl::queue& q, const sycl_rt::SyclIqTables& tbl) {
     sycl::free(d_y_xmx1, q);
 }
 
+// The standalone quantizer can switch to Wave-2 at three 6656-wide rows,
+// before RMSNorm does. Compare with SG32 quantization one row at a time.
+void test_sg32_norm_q8(sycl::queue& q) {
+    const char* off = std::getenv("STRATA_GLIMMER_NO_W2_NORM");
+    const bool w2 = sycl_rt::device_info(0).is_xe2_plus && (!off || off[0] == '0');
+    constexpr int H = 6656;
+    const int cap = (w2 ? 64 : 1024) * H;
+    constexpr float eps = 1e-5f;
+    std::mt19937 rng(6656);
+    std::vector<float> input(cap), branch(cap), weight(H);
+    for (auto* data : {&input, &branch, &weight}) {
+        for (float& v : *data) v = (static_cast<int>(rng() % 20001) - 10000) * 0.0001f;
+    }
+    // Straddle 5.5 quantization steps relative to a 4.5 block maximum.
+    for (int i = 0; i < cap; i += H) {
+        input[i] = 4.5f;
+        input[i + 1] = 0.19488189f;
+        input[i + 2] = -std::nextafter(input[i + 1], 1.0f);
+        branch[i] = branch[i + 1] = branch[i + 2] = 0.0f;
+    }
+    weight[0] = weight[1] = weight[2] = 1.0f;
+
+    auto* x = sycl::aligned_alloc_device<float>(256, cap, q);
+    auto* b = sycl::aligned_alloc_device<float>(256, cap, q);
+    auto* w = sycl::aligned_alloc_device<float>(256, H, q);
+    auto* y = sycl::aligned_alloc_device<float>(256, cap, q);
+    auto* dst = sycl::aligned_alloc_device<Q81BlockRaw>(256, cap / 32, q);
+    if (!x || !b || !w || !y || !dst) throw std::bad_alloc();
+    q.memcpy(w, weight.data(), H * sizeof(float));
+    q.memcpy(b, branch.data(), cap * sizeof(float));
+    auto run = [&](bool residual, int rows, bool reference) {
+        const size_t fp = rows * H * sizeof(float);
+        const size_t packed = rows * H / 32 * sizeof(Q81BlockRaw);
+        q.memcpy(x, input.data(), fp);
+        q.memset(y, reference ? 0xaa : 0x55, fp);
+        q.memset(dst, reference ? 0xaa : 0x55, packed);
+        if (reference) {
+            for (int off = 0; off < rows * H; off += H) {
+                if (residual) launch_residual_rmsnorm(q, x + off, b + off, w, w, y + off, 1, H, eps, eps);
+                else launch_rmsnorm(q, x + off, w, y + off, 1, H, eps);
+                launch_quantize_q8_1(q, y + off, dst + off / 32, H);
+            }
+        } else if (residual) {
+            launch_residual_rmsnorm_q8_1(q, x, b, w, w, y, dst, rows, H, eps, eps);
+        } else {
+            launch_rmsnorm_q8_1(q, x, w, y, dst, rows, H, eps);
+        }
+        std::vector<uint8_t> bytes(2 * fp + packed);
+        q.memcpy(bytes.data(), x, fp);
+        q.memcpy(bytes.data() + fp, y, fp);
+        q.memcpy(bytes.data() + 2 * fp, dst, packed).wait_and_throw();
+        return bytes;
+    };
+    // Cover both sides of each split/fused boundary and a full prefill chunk.
+    for (int rows : {1, 5, 8, 9, 16, 32, 64, 109, 110, 120, 121, 128, 256, 512, 1024}) {
+        if (w2 && rows >= 8) continue; // Run with STRATA_GLIMMER_NO_W2_NORM=1 for these shapes.
+        for (bool residual : {false, true}) {
+            auto expected = run(residual, rows, true);
+            report(residual ? "sg32_residual_q8" : "sg32_rms_q8",
+                   run(residual, rows, false) == expected, "rows=" + std::to_string(rows));
+        }
+    }
+    for (float* p : {x, b, w, y}) sycl::free(p, q);
+    sycl::free(dst, q);
+}
+
 void test_dense_xmx_gemm(sycl::queue& q) {
     const int T = 128, N = 256, K = 512;
     std::mt19937 rng(777);
@@ -523,6 +590,50 @@ void test_dflash_selector_parity(sycl::queue& q) {
     report("dflash_selector_chain15_bit_exact", exact);
 }
 
+void test_bmg_draft_conv(sycl::queue& q) {
+    constexpr int H = 6656, T = 16, M = (T + 1) * H;
+    std::vector<float> source(5 * M);
+    std::mt19937 gen(1224);
+    for (float& v : source) v = (static_cast<int>(gen() % 4096) - 2048) / 1024.0f;
+    auto* x = sycl::aligned_alloc_device<float>(256, source.size(), q);
+    auto* delta = x + M;
+    auto* base = delta + M;
+    auto* w = base + M;
+    auto* res = w + M;
+    auto* dst = sycl::aligned_alloc_device<float>(256, M, q);
+    auto* q8 = sycl::aligned_alloc_device<Q81BlockRaw>(256, M / 32, q);
+    // Row 17 selects the fallback. The convolution reads only current and
+    // preceding rows, so the first 16 results must be unchanged.
+    auto run = [&](int rows, int stage) {
+        q.memcpy(x, source.data(), source.size() * sizeof(float));
+        q.memset(dst, 0xff, M * sizeof(float));
+        q.memset(q8, 0xff, M / 32 * sizeof(Q81BlockRaw));
+        const int first = stage == 2 ? 1 : 0;
+        if (stage == 0) {
+            launch_dflash_conv_q8_1(q, x, delta, base, nullptr, q8, rows, H, 0);
+        } else {
+            launch_dflash_conv_add_rmsnorm_q8_1(q, res, x, delta, base, w, dst, first ? q8 : nullptr,
+                                                 rows, H, 1, 1e-6f, first);
+        }
+        const size_t before = T * H * sizeof(float);
+        const size_t after = (T - first) * H * sizeof(float);
+        const size_t packed = (T - first) * H / 32 * sizeof(Q81BlockRaw);
+        std::vector<uint8_t> out(before + after + packed);
+        q.memcpy(out.data(), res, before);
+        q.memcpy(out.data() + before, dst, after);
+        q.memcpy(out.data() + before + after, q8, packed).wait_and_throw();
+        return out;
+    };
+    for (int stage : {0, 1, 2}) {
+        const auto ref = run(T + 1, stage);
+        report(stage == 0 ? "draft_conv_q8_exact" : stage == 1 ? "draft_conv_add_norm_exact" :
+               "draft_conv_add_norm_q8_exact", run(T, stage) == ref);
+    }
+    sycl::free(q8, q);
+    sycl::free(dst, q);
+    sycl::free(x, q);
+}
+
 void test_esimd_flash_prefill(sycl::queue& q) {
     const int n_head = 32, n_kv = 2, head_dim = 128;
     const int T = 96;
@@ -630,9 +741,11 @@ int main(int argc, char** argv) {
     const auto& tbl = sycl_rt::iq_tables_of(0);
 
     test_all_quant_formats(q, tbl);
+    test_sg32_norm_q8(q);
     test_dense_xmx_gemm(q);
     test_bitplane_head(q, tbl);
     test_dflash_selector_parity(q);
+    test_bmg_draft_conv(q);
     test_esimd_flash_prefill(q);
 
     if (do_spills) {
