@@ -360,6 +360,7 @@ public:
     int64_t vocab() const { return n_vocab_; }
     bool ready() const { return cx_ != nullptr; }
     bool streaming() const { return stream_; }
+    bool native_experts() const { return sx_on_; }
     // --serve's conversation checkpoints: the window's running state (the GDN recurrences and conv histories, the
     // PLE history, each QSA layer's indexer tail and tail-block key); the KV and pooled keys are positional
     bool checkpoint_save(strata::core::ConversationCheckpoint& c, std::string& err);
@@ -1538,8 +1539,8 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
                      names.size(), tot / 1e6, now_ms() - tq);
     }
     if (stream_) {
-        std::vector<std::string> skip;   // the BF16 originals of the Q8_0 HC copies are not read again
-        if (hc_q8_)
+        std::vector<std::string> skip;   // the BF16 originals of the Q8_0 HC copies are not read again (a native pack's prompt chain reads them)
+        if (hc_q8_ && !sx_on_)
             for (const auto& kv : q8off_) skip.push_back(kv.first);
         if (!st_->load_dense(f_, *cx_, skip, W_, err)) return false;
         const char* e = std::getenv("STRATA_METAL_PREFETCH");
@@ -3397,7 +3398,7 @@ bool Window::stream_arena(std::string& err) {
                                                      "resident of 128)" : "");
     }
     const char* epg = std::getenv("STRATA_METAL_PROMPT_GEMM");
-    const bool pg_on = !(epg && std::string(epg) == "0");
+    const bool pg_on = !(epg && std::string(epg) == "0") && !sx_on_;   // (a native pack's prompt takes the resident chain: prompt_run_rows)
     bool minimal = false;   // the arena's least layout (the min slots) is not shrunk further: it goes ahead, filled in steps
     for (int tries = 0;; ++tries) {
         const double planned = budget;
@@ -6372,8 +6373,11 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
     // chain and the prompt GEMMs have no extra passes yet - port prompt_chain.inc when long prompts matter
     const bool windows = windows_env || g_window->looped();
     static const int64_t min_rows = std::getenv("STRATA_METAL_PROMPT_MIN") ? std::atoll(std::getenv("STRATA_METAL_PROMPT_MIN")) : 32;
-    if (!windows && !g_window->streaming() && n >= min_rows) return g_window->prompt(tokens, n, pos0, on_chunk, err);
-    if (!windows && g_window->streaming()) {
+    // #8838: a native .strata pack's routed experts are never in the stream's arena (sx_open maps them; the GGUF holds zero
+    // placeholders), and prompt_chunk reads the arena: its prompt takes the resident chain, which reads sx4_ / sxd_
+    const bool chain = !g_window->streaming() || g_window->native_experts();
+    if (!windows && chain && n >= min_rows) return g_window->prompt(tokens, n, pos0, on_chunk, err);
+    if (!windows && !chain) {
         const char* e = std::getenv("STRATA_METAL_PROMPT_GEMM");
         const char* em = std::getenv("STRATA_METAL_PROMPT_GEMM_MIN");
         const int64_t mn = em ? std::atoll(em) : 64;
