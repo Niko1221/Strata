@@ -790,8 +790,9 @@ tables per token). The scaling is fixed for the whole run, because the KV cache 
   or not, may hold at most `parallel - reserved` at once, whether the reserved key is using its slots or not.
   A refused start names the entry (`api_keys entry 2`), never the key. What the gate does not do: it never cuts off
   a request already decoding - a reservation protects the next request, not the one in flight. A request waiting at
-  its key's limit waits inside the request: a stream that was already acknowledged with its headers stays silent
-  until the gate opens or the wait expires with the queue's own 429 (`queue_wait_timeout`), and the wait counts
+  its key's limit waits inside the request: a stream that was already acknowledged with its headers gets a keep-alive
+  every 10 seconds, as in the engine queue, until the gate opens or the wait expires (`queue_wait_timeout`: an HTTP
+  429, or an error event in a stream), and the wait counts
   `queue_timeout` per wait - a request that waits at its key and then in the engine queue can spend up to twice
   `queue_timeout` before that 429. `GET /status` counts a key's requests once they are admitted, not while they
   wait, and the gate's own expiries are not in the `queue_timeouts` metric. The reservation is checked against the
