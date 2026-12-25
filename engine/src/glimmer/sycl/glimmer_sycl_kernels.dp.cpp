@@ -52,7 +52,8 @@ inline float sg32_min(sycl::sub_group sg, float v) {
     return v;
 }
 
-inline void q81_quant_sg32_write(sycl::sub_group sg, float v, int lane, Q81BlockRaw* dst_blk) {
+template <typename Block>
+inline void q81_quant_sg32_write(sycl::sub_group sg, float v, int lane, Block* dst_blk, int row = 0) {
     float amax = sycl::fabs(v);
     float sum = v;
 #pragma unroll
@@ -72,10 +73,19 @@ inline void q81_quant_sg32_write(sycl::sub_group sg, float v, int lane, Q81Block
         const float qf = sycl::round(v * inv_d);
         q = static_cast<int8_t>(qf > 127.0f ? 127.0f : (qf < -127.0f ? -127.0f : qf));
     }
-    dst_blk->qs[lane] = q;
-    if (lane == 0) {
-        dst_blk->d_bits = f32_to_fp16_bits_dev(d);
-        dst_blk->s_bits = f32_to_fp16_bits_dev(q81_finite_clamp(sum));
+    if constexpr (std::is_same_v<Block, Q81Tile16>) {
+        reinterpret_cast<int8_t*>(dst_blk->qs)[row * 32 + lane] = q;
+        if (lane == 0) {
+            // Match both half-precision round trips in quantize + pack.
+            dst_blk->d[row] = fp16_bits_to_f32_dev(f32_to_fp16_bits_dev(d));
+            dst_blk->s[row] = fp16_bits_to_f32_dev(f32_to_fp16_bits_dev(q81_finite_clamp(sum)));
+        }
+    } else {
+        dst_blk->qs[lane] = q;
+        if (lane == 0) {
+            dst_blk->d_bits = f32_to_fp16_bits_dev(d);
+            dst_blk->s_bits = f32_to_fp16_bits_dev(q81_finite_clamp(sum));
+        }
     }
 }
 
@@ -765,6 +775,124 @@ void launch_residual_rmsnorm(sycl::queue& q, float* res, const float* branch,
     launch_residual_rmsnorm_q8_1(q, res, branch, post_w, next_w, out_norm, nullptr, T, n_embd, post_eps, pre_eps, verify);
 }
 
+// 6656 = 26 columns per lane in the existing 256-work-item reduction.
+// Retain both reductions and the residual in FP32. For prefill the next
+// projection can consume BF16 directly. Small verification windows keep
+// FP32 and quantize all 32-element blocks in parallel.
+template <bool Bf16> class KBmgResidual6656;
+template <typename Output>
+static void launch_bmg_residual_6656(sycl::queue& q, float* res, const float* branch,
+                                     const float* post_w, const float* next_w,
+                                     Output* dst, int T, float post_eps, float pre_eps) {
+    // Keep the two output formats distinct at compile time. The FP32 path
+    // preloads the residual and weights before the two workgroup reductions.
+    static_assert(std::is_same_v<Output, float> || std::is_same_v<Output, uint16_t>);
+    constexpr bool Bf16 = std::is_same_v<Output, uint16_t>;
+    constexpr int H = 6656, WG = 256, Count = H / WG;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sums(16, h);
+        h.parallel_for<KBmgResidual6656<Bf16>>(sycl::nd_range<1>(static_cast<size_t>(T) * WG, WG),
+#if GLIMMER_HAVE_GRF_PROP
+            sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
+#endif
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                const auto sg = it.get_sub_group();
+                const int tid = it.get_local_linear_id();
+                const int row = it.get_group_linear_id() * H;
+                const int lane = tid & 31, warp = tid >> 5;
+                auto inv_rms = [&](float sum, float eps, int base) {
+                    sum = sg32_sum(sg, sum);
+                    if (lane == 0) sums[base + warp] = sum;
+                    it.barrier(sycl::access::fence_space::local_space);
+                    if (warp == 0) {
+                        float total = lane < 8 ? sums[base + lane] : 0.0f;
+                        total = sg32_sum(sg, total);
+                        if (lane == 0) sums[base] = sycl::rsqrt(total / H + eps);
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                    return float(sums[base]);
+                };
+                float old[Count], post[Count], next[Count], value[Count];
+                if constexpr (!Bf16) {
+#pragma unroll
+                    for (int j = 0; j < Count; ++j) {
+                        const int i = tid + j * WG;
+                        old[j] = res[row + i];
+                        post[j] = post_w[i];
+                        next[j] = next_w[i];
+                    }
+                }
+                float bsum = 0.0f;
+#pragma unroll
+                for (int j = 0; j < Count; ++j) {
+                    value[j] = branch[row + tid + j * WG];
+                    bsum = sycl::fma(value[j], value[j], bsum);
+                }
+                const float binv = inv_rms(bsum, post_eps, 0);
+                float rsum = 0.0f;
+#pragma unroll
+                for (int j = 0; j < Count; ++j) {
+                    if constexpr (Bf16) {
+                        const int i = tid + j * WG;
+                        value[j] = res[row + i] + value[j] * binv * post_w[i];
+                    } else {
+                        value[j] = old[j] + value[j] * binv * post[j];
+                    }
+                    res[row + tid + j * WG] = value[j];
+                    rsum = sycl::fma(value[j], value[j], rsum);
+                }
+                const float rinv = inv_rms(rsum, pre_eps, 8);
+#pragma unroll
+                for (int j = 0; j < Count; ++j) {
+                    if constexpr (Bf16) {
+                        const int i = tid + j * WG;
+                        dst[row + i] = f32_to_bf16_bits_dev(value[j] * rinv * next_w[i]);
+                    } else {
+                        dst[row + tid + j * WG] = value[j] * rinv * next[j];
+                    }
+                }
+        });
+    });
+}
+
+// Q4_K reads only qs, d and s from a full 16-row tile. Map consecutive
+// subgroups to adjacent rows of the same tile and skip the raw Q8_1 store.
+template <bool Swi> class KBmgQ4KPack16;
+template <bool Swi>
+static void pack_q4k_16(sycl::queue& q, const float* input, const float* up, Q81Tile16* tiles) {
+    constexpr int K = Swi ? 19968 : 6656;
+    q.parallel_for<KBmgQ4KPack16<Swi>>(sycl::nd_range<1>(16 * K, 128),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int gid = it.get_global_linear_id();
+            const int row = (gid >> 5) & 15;
+            const int block = gid >> 9;
+            const int i = row * K + 32 * block + (gid & 31);
+            float v = input[i];
+            if constexpr (Swi) v = (v / (1.0f + sycl::exp(-v))) * up[i];
+            q81_quant_sg32_write(it.get_sub_group(), v, gid & 31, tiles + block, row);
+        });
+}
+
+void launch_bmg_q4k_pack16(sycl::queue& q, const float* input, const float* up, Q81Tile16* tiles,
+                           VerifyWindow verify) {
+    // Full-width SwiGLU qualifies for Wave-2 even at one row. The
+    // 6656-wide input to QKVG and Gate/Up uses subgroup rounding.
+    if (verify.allow_w2_quant(16 * (up ? 19968 : 6656)) &&
+        launch_w2_q4k_pack16(q, input, up, tiles)) return;
+    if (up) pack_q4k_16<true>(q, input, up, tiles);
+    else pack_q4k_16<false>(q, input, nullptr, tiles);
+}
+
+void launch_bmg_residual_f32_16(sycl::queue& q, float* res, const float* branch,
+                                const float* post_w, const float* next_w, float* dst,
+                                float post_eps, float pre_eps,
+                                VerifyWindow verify) {
+    if (verify.rows == 0 &&
+        launch_w2_residual_rmsnorm_q8_1(q, res, branch, post_w, next_w, dst, nullptr,
+                                        16, 6656, post_eps, pre_eps)) return;
+    launch_bmg_residual_6656(q, res, branch, post_w, next_w, dst, 16, post_eps, pre_eps);
+}
+
 void launch_residual_rmsnorm_q8_1(sycl::queue& q, float* res, const float* branch,
                                   const float* post_w, const float* next_w, float* out_norm,
                                   Q81BlockRaw* out_q8, int T, int n_embd, float post_eps, float pre_eps,
@@ -772,6 +900,11 @@ void launch_residual_rmsnorm_q8_1(sycl::queue& q, float* res, const float* branc
     if (T <= 0 || n_embd <= 0) return;
     if (verify.rows == 0 &&
         launch_w2_residual_rmsnorm_q8_1(q, res, branch, post_w, next_w, out_norm, out_q8, T, n_embd, post_eps, pre_eps)) return;
+    if (out_q8 && n_embd == 6656 && T <= 64 && sycl_rt::device_info(sycl_rt::current_device()).is_bmg) {
+        launch_bmg_residual_6656(q, res, branch, post_w, next_w, out_norm, T, post_eps, pre_eps);
+        launch_quantize_q8_1_sg32(q, out_norm, out_q8, T * n_embd);
+        return;
+    }
     // The residual path reaches the same crossover earlier than input RMSNorm.
     constexpr int kMaxSplitRows = 109;
     const bool pack = out_q8 && (n_embd & 31) == 0;
@@ -1207,6 +1340,44 @@ void launch_qk_norm_rope_kv_paged(sycl::queue& q, KvCacheFmt fmt,
 // ============================================================================
 
 namespace {
+
+// One subgroup writes a block of 32 activations. All its lanes see the
+// same split weights. Keep both reductions in increasing split order.
+template <int Splits> class KAttnTile16;
+template <int Splits>
+void launch_bmg_reduce_tile16(sycl::queue& q, const float* part_o, const float* part_m, const float* part_l,
+                              const float* gate, Q81Tile16* out) {
+    static_assert(Splits == 2 || Splits == 8);
+    q.parallel_for<KAttnTile16<Splits>>(sycl::nd_range<1>(16 * 4096, 128),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int i = it.get_global_linear_id();
+            const int row = i >> 12;
+            const int block = (i >> 5) & 127;
+            const int d = (block & 3) * 32 + (i & 31);
+            const int rh = row * 32 + (block >> 2);
+            const int base = rh * Splits;
+            float m[Splits], l[Splits];
+            float peak = -INFINITY;
+#pragma unroll
+            for (int s = 0; s < Splits; ++s) {
+                m[s] = part_m[base + s];
+                l[s] = part_l[base + s];
+                if (m[s] > -INFINITY && !sycl::isnan(m[s]) && l[s] > 0.0f)
+                    peak = sycl::fmax(peak, m[s]);
+            }
+            float sum = 0.0f, v = 0.0f;
+#pragma unroll
+            for (int s = 0; s < Splits; ++s) {
+                const float w = (peak > -INFINITY && m[s] > -INFINITY && !sycl::isnan(m[s]) && l[s] > 0.0f)
+                    ? sycl::exp(m[s] - peak) : 0.0f;
+                sum = sycl::fma(l[s], w, sum);
+                if (w != 0.0f) v = sycl::fma(part_o[(base + s) * 128 + d], w, v);
+            }
+            const float inv_sum = sum > 0.0f ? 1.0f / sum : 0.0f;
+            const float y = v * inv_sum * (1.0f / (1.0f + sycl::exp(-gate[rh * 128 + d])));
+            q81_quant_sg32_write(it.get_sub_group(), y, i & 31, out + block, row);
+        });
+}
 
 void launch_gqa_split_reduce_impl(sycl::queue& q,
                                   const float* part_o, const float* part_m, const float* part_l,
@@ -1946,7 +2117,7 @@ void launch_solo_attention(sycl::queue& q, KvCacheFmt fmt,
                            int sw_win, int kv_cap, float scale, int num_splits,
                            const float* fused_attn_gate,
                            Q81BlockRaw* fused_out_q8_1,
-                           float* stage, int first, int length) {
+                           float* stage, int first, int length, Q81Tile16* tiles) {
     if (T <= 0) return;
     // Support split-KV + fused attn_gate+Q8_1 all the way up to T=64 (Wide-32 & Wide-64 Suffix verify == bit-exact T=1!).
     if (T <= 64 && part_o != nullptr && num_splits >= 1) {
@@ -1994,8 +2165,15 @@ void launch_solo_attention(sycl::queue& q, KvCacheFmt fmt,
                 }
                 break;
         }
-        launch_gqa_split_reduce_impl(q, part_o, part_m, part_l, out, T, n_head, head_dim, sp,
-                                     fused_attn_gate, fused_out_q8_1);
+        if (tiles && fused_attn_gate && T == 16 && n_head == 32 && head_dim == 128 && (sp == 2 || sp == 8)) {
+            if (sp == 2)
+                launch_bmg_reduce_tile16<2>(q, part_o, part_m, part_l, fused_attn_gate, tiles);
+            else
+                launch_bmg_reduce_tile16<8>(q, part_o, part_m, part_l, fused_attn_gate, tiles);
+        } else {
+            launch_gqa_split_reduce_impl(q, part_o, part_m, part_l, out, T, n_head, head_dim, sp,
+                                         fused_attn_gate, fused_out_q8_1);
+        }
         return;
     }
     // Fast Xe2 ESIMD FP16 XMX FlashAttention-2 Prefill (T > 64, FP16 KV, GQA-16, head_dim=128)!
