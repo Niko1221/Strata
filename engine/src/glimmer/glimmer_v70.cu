@@ -38,6 +38,8 @@ struct Segs {
     size_t off[4];
 };
 
+void check_err(cudaError_t err, const char* what);
+
 // Reusable per-device deterministic split-K partial buffer (#11458: eliminates non-deterministic float atomicAdd).
 struct SplitScratch {
     float* ptr = nullptr;
