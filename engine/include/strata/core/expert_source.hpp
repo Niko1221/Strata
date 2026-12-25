@@ -1480,6 +1480,7 @@ public:
     double load_seconds() const { return load_seconds_; }
     double load_read_seconds() const { return load_read_s_; }
     double load_copy_seconds() const { return load_copy_s_; }
+    int load_readers() const { return load_readers_; }   ///< reader threads the last load ran with (STRATA_ARENA_READERS)
 
 private:
     void* arena_ = nullptr;          ///< the PinnedArena, owned
@@ -1498,6 +1499,7 @@ private:
     double load_seconds_ = 0.0;
     double load_read_s_ = 0.0;
     double load_copy_s_ = 0.0;
+    int load_readers_ = 0;
     uint64_t pinned_bytes_ = 0;
     // pin by need: set_pin_priority's pairs, and (after open) the registered ranges - sorted starts, ends and the
     // device alias of each start - plus pcie_layer's answer per layer.  `ranges_` false = the prefix rule above.

@@ -11865,6 +11865,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: loaded %.2f GiB at %.2f GiB/s\n",
                      (double) strata::kernels::cpu::expert_layout().total / (1024.0 * 1024 * 1024),
                      arena_src.load_gib_per_second());
+        if (arena_src.load_seconds() > 0.0)
+            std::fprintf(stderr, "strata generate: expert arena load split: read %.2f s, copy %.2f s summed over the %d "
+                                 "reader threads (wall %.2f s)\n",
+                         arena_src.load_read_seconds(), arena_src.load_copy_seconds(),
+                         arena_src.load_readers(), arena_src.load_seconds());
 #if defined(__linux__)
         // integrated gfx11 under Linux: the experts are in the arena now; the model files' cached pages are a second copy.  The reads of
         // experts.bin gave theirs back as they went (drop behind); this is the call after it, for every file the start read: the arena's expert files,

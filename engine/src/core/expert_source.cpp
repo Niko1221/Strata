@@ -7021,6 +7021,8 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
     std::atomic<bool> bad{false};
 #if defined(_WIN32)
     if (unbuffered) {
+        std::atomic<uint64_t> read_ns_sum{0};   // summed over the reader threads (see LoadStats)
+        std::atomic<uint64_t> copy_ns_sum{0};
         uint64_t max_chunk = 0;
         for (int64_t l = 0; l < lay.n_layers; ++l) {
             const auto& fm = lay.fmt[(size_t) l];
@@ -7076,16 +7078,23 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                         ov.OffsetHigh = (DWORD) (a0 >> 32);
                         DWORD got = 0;
                         // the window may run past the end of the file: only the tensor's own bytes have to arrive
-                        if (!ReadFile(h, buf, (DWORD) (a1 - a0), &got, &ov) || (uint64_t) got < src + done - a0 + n) {
+                        const auto rt0 = std::chrono::steady_clock::now();
+                        const bool rok = ReadFile(h, buf, (DWORD) (a1 - a0), &got, &ov);
+                        read_ns_sum += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - rt0).count();
+                        if (!rok || (uint64_t) got < src + done - a0 + n) {
                             fail("short unbuffered read of layer " + std::to_string(l) + " in " + name + " (error " +
                                  std::to_string((unsigned long long) GetLastError()) + ")");
                             break;
                         }
                         const uint8_t* q = buf + (src + done - a0);
+                        const auto ct0 = std::chrono::steady_clock::now();
                         for (uint64_t k = 0; k < n / per[r]; ++k) {
                             const uint64_t e = done / per[r] + k;
                             std::memcpy(dst + dst_blob(l, (int64_t) e) + at[r], q + k * per[r], (size_t) per[r]);
                         }
+                        copy_ns_sum += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - ct0).count();
                     }
                 }
             }
@@ -7104,11 +7113,15 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
         }
         st.bytes = lay.total;
         st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        st.read_seconds = (double) read_ns_sum.load() / 1e9;
+        st.copy_seconds = (double) copy_ns_sum.load() / 1e9;
         return st;
     }
 #else
     (void) unbuffered;
 #endif
+    std::atomic<uint64_t> read_ns_sum{0};
+    std::atomic<uint64_t> copy_ns_sum{0};
     auto worker = [&]() {
         // #230: `fread` on a `FILE*`, as load_experts_ranges (#89): MSVC's `std::ifstream::read` splits a request
         // into 4095-byte freads, which took this path to 0.02 GiB/s on a Windows install without experts.bin.
@@ -7145,11 +7158,17 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                     const uint64_t n = std::min<uint64_t>(chunk, total - done);
                     // 64-bit seek: a shard is tens of GB
                     if (STRATA_FSEEK64(f, src + done) != 0) { bad = true; return; }
+                    const auto rt0 = std::chrono::steady_clock::now();
                     if (std::fread(buf.data(), 1, (size_t) n, f) != (size_t) n) { bad = true; return; }
+                    read_ns_sum += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - rt0).count();
+                    const auto ct0 = std::chrono::steady_clock::now();
                     for (uint64_t k = 0; k < n / per[r]; ++k) {
                         const uint64_t e = done / per[r] + k;
                         std::memcpy(dst + dst_blob(l, (int64_t) e) + at[r], buf.data() + k * per[r], (size_t) per[r]);
                     }
+                    copy_ns_sum += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - ct0).count();
                 }
             }
         }
@@ -7166,6 +7185,8 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
     }
     st.bytes = lay.total;
     st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    st.read_seconds = (double) read_ns_sum.load() / 1e9;
+    st.copy_seconds = (double) copy_ns_sum.load() / 1e9;
     return st;
 }
 
@@ -7523,7 +7544,16 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     }
     std::string why;
     const bool unbuffered = experts_unbuffered(files, want + (uint64_t) blob, why);
-    const int readers = unbuffered ? std::max(threads, 16) : threads;   // 16 keep a PCIe 5 drive's queue full
+    // Unbuffered reader count: 16 keep a PCIe 5 drive's queue full, but some NVMe paths collapse past ~8
+    // concurrent unbuffered streams (measured 3.14 GiB/s at 4-8, 0.99 at 16 on a 970 EVO). STRATA_ARENA_READERS
+    // overrides the floor (the live config uses 8); unset keeps 16. Buffered loads keep `threads`.
+    int readers = unbuffered ? std::max(threads, 16) : threads;
+    if (unbuffered) {
+        if (const char* v = std::getenv("STRATA_ARENA_READERS"); v != nullptr && v[0] != '\0') {
+            const int n = std::atoi(v);
+            if (n >= 1) readers = n;
+        }
+    }
     LoadStats st;
     // A shared arena (--shared-expert-arena, the replicas): ONE engine reads the experts into it, the others wait and skip the
     // read.  The state word in the file's header says who: 0 nobody, a pid loading, ~0 filled.  An engine that finds a
@@ -7587,6 +7617,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
                                      /*drop_behind=*/strata::core::page_cache_drop::enabled());   // integrated gfx11 under Linux
     }
     if (reg.joinable()) reg.join();
+    load_readers_ = unbuffered ? readers : threads;
     std::fprintf(stderr, "strata generate: expert arena read %s (%s)\n", unbuffered ? "unbuffered" : "through the file cache",
                  why.c_str());
     if (!st.ok) {
