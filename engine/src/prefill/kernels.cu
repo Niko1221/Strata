@@ -455,8 +455,14 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
         const float x = fmaf(bo[t * N + d], sc, r[d]);
         r[d] = x;
         v[k] = x;
-        ss += x * x;
+        xs[d] = x;
     }
+    // Sum the squares from shared memory, as the vector path above and gr_norm_rs_kernel do: squaring the register
+    // copy inside the unrolled loop let ROCm clang (Windows wheels 10.2.0a20260930, gfx1103) contract it differently,
+    // so rs differed in the last bit for odd ldx (prefill_gr_write_norm_parity, ldx = 10241).
+    __syncthreads();
+#pragma unroll
+    for (int d = threadIdx.x; d < N; d += 256) ss += xs[d] * xs[d];
     const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
     if (threadIdx.x == 0) rs_out[row] = rs;
     k = 0;

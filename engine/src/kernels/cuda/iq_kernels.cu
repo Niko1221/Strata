@@ -8585,16 +8585,9 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
         iq_sync_lds_w32();
         if (warp < cn) {   // swiglu_entries_kernel + quantize_q8_1_kernel, one block of 32 h values per entry
             const float gg = res[warp][lane] * s_gate, uu = res[warp][32 + lane] * s_up;
-            float xi;
-            if constexpr (SUB16_64) {
-                xi = rdna23_swiglu_prod(gg, uu);
-            } else {
-#if defined(__HIPCC__)
-                xi = (gg / (1.0f + __expf(-gg))) * uu;
-#else
-                xi = __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
-#endif
-            }
+            // The product must not contract into the block sum's first add (q8_1_store's rule); rdna23_swiglu_prod is
+            // the same expression under contract(off), so mode 8's block sums match v1's on gfx1103.
+            const float xi = rdna23_swiglu_prod(gg, uu);
             const float amax = warp_max(fabsf(xi));
             const float sum = warp_sum(xi);
             const float d = q8_1_finite(amax / 127.0f);   // #606, as q8_1_store: finite blocks bit for bit
@@ -9649,7 +9642,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const int gu_rows = gu_sub16_rows ? 16 : GU_ROWS;
     const dim3 ggu((unsigned) ((2 * L.n_ff + gu_rows - 1) / gu_rows), (unsigned) gy);
 #if STRATA_EXP_LAYOUTS
-#if defined(STRATA_HIP_GFX906)
+#if defined(STRATA_HIP_GFX906) || defined(__HIPCC__)
+    // Every HIP card keeps its exp_mode for a striding call, as gfx906 did. The CUDA switch below is a timing choice;
+    // on a mode-8 RDNA card it made the result depend on grid_groups (native_grouped_parity, Radeon 780M: IQ4_XS down
+    // at n_ff 768 takes mode 8's 16-lane rows, whose 48-term sums round differently from mode 0's).
     const int em0 = exp_mode();
 #else
     // CUDA: the AMD layouts launch a block row per possible group, so a call that strides (a verify window's PCIe
