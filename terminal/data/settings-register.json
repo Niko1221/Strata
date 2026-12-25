@@ -61728,6 +61728,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_FUSED_IQD",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 3650,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "gfx12: an IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S, IQ4_XS or Q4_K expert down takes the fused int8 prompt kernel on any gfx12 card (without it only the R9700 switches do); n_ff a multiple of 256. Off by default: first-token KL about 0.0015 against the default route.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_FUSED_KQ",
    "backends": [
     "cuda",
