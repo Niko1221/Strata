@@ -10,7 +10,9 @@
 //
 // for l in [first, last].  `d` is the GGUF's `direction.<src>` times the file's scale (summed over files), with
 // src = l (per-layer) or one fixed layer (single:L, project mode only), exactly as llama.cpp's loader places it;
-// layer 0 has no direction.  Off unless a vector is loaded (--control-vector-scaled); a loaded one is switched
+// layer 0 has no direction.  Rank k (`--cvec-combine separate`, project mode): each file stays its own direction,
+// and layer l applies its k projections in order, h <- h - s_lj (h . v_lj) v_lj for j = 0 .. k-1 (rows l*k + j of
+// the tables); rank 1 is the layout and the arithmetic above.  Off unless a vector is loaded (--control-vector-scaled); a loaded one is switched
 // per request through a device flag, so the captured graphs are the same either way.  With the flag off the
 // result is bit-identical to the engine without a vector: the kernel then only applies the pending residual
 // write, with the fused read's own arithmetic.
@@ -23,10 +25,11 @@
 namespace strata::kernels {
 
 struct Cvec {
-    const float* dir = nullptr;   ///< device, n_layers * n_embd: project = the unit v_l, add = d_l; zero rows elsewhere
-    const float* s = nullptr;     ///< device, n_layers: project = s_l, add = 1; 0 = the layer is not steered
+    const float* dir = nullptr;   ///< device, n_layers * rank * n_embd: project = the unit v_lj, add = d_l; zero rows elsewhere
+    const float* s = nullptr;     ///< device, n_layers * rank: project = s_lj, add = 1; 0 = not steered (by that direction)
     const int* on = nullptr;      ///< device int: 0 = this request runs the stock model
     int mode = 0;                 ///< 0 = project, 1 = add
+    int rank = 1;                 ///< directions per layer (project only; >1 with --cvec-combine separate)
     int first = 0, last = -1;     ///< the steered layers, inclusive
     int64_t n_embd = 0, hc = 0;
     bool loaded() const { return dir != nullptr; }
@@ -39,9 +42,9 @@ struct Cvec {
 /// The loaded vector (empty until `cvec_upload`).
 const Cvec& cvec();
 
-/// Upload a vector built by the loader: `dir` is n_layers * n_embd, `s` n_layers (see `Cvec`).  Starts ON.
+/// Upload a vector built by the loader: `dir` is n_layers * rank * n_embd, `s` n_layers * rank (see `Cvec`).  Starts ON.
 bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last,
-                 int64_t n_embd, int64_t hc, std::string& err);
+                 int64_t n_embd, int64_t hc, std::string& err, int rank = 1);
 
 /// A layer split: put the loaded vector's tables on the CURRENT device too (cvec_apply uses the tables of the device
 /// it runs on).  No-op without a vector or when this device has them already.
@@ -53,7 +56,8 @@ void cvec_set_enabled(bool on);
 bool cvec_enabled();
 
 /// The CURRENT device's tables (dir n_layers x n_embd, s n_layers, the request flag), for a caller that applies the
-/// vector inside its own kernel (the prompt path's STRATA_CVEC_FUSE).  False without a vector on this device.
+/// vector inside its own kernel (the prompt path's STRATA_CVEC_FUSE).  False without a vector on this device, and for
+/// rank > 1 (that caller handles one direction per layer: it takes the unfused path, cvec_apply).
 bool cvec_tables(const float** dir, const float** s, const int** on);
 
 /// Layer `layer`'s vector on T tokens' residual stacks (`R + t * r_ld`, hc streams of n_embd).  With `write`, the

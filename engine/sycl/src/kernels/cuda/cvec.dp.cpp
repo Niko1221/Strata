@@ -187,7 +187,8 @@ cvec_kernel(float *__restrict__ R, const float *__restrict__ dir,
 const Cvec& cvec() { return g_cvec; }
 
 bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last,
-                 int64_t n_embd, int64_t hc, std::string& err) {
+                 int64_t n_embd, int64_t hc, std::string& err, int rank) {
+    if (rank != 1) { err = "control vector: --cvec-combine separate (rank > 1) is not ported to SYCL"; return false; }
     if (n_embd < 1 || n_embd > (int64_t) THREADS * MAXK) { err = "control vector: unsupported n_embd"; return false; }
     if (s.empty() || dir.size() != s.size() * (size_t) n_embd) { err = "control vector: bad table sizes"; return false; }
     int prev = 0;   // a new vector replaces the old one on every device

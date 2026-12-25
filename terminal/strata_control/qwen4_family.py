@@ -506,6 +506,9 @@ MTP_FILE = "Qwen4-35B-A3B-MTP.strata"
 VISION_FILE = "Qwen4-35B-A3B-Vision.strata"
 LOOP_FILE = "Qwen4-35B-A3B-Loop.safetensors"
 #: Loop (2 steps): the model's recurrent-depth adapter (147 MB).  When it is on, the engine runs a 2-step recurrent-depth pass (thinks each word twice: slower, a little closer to the original model).  OFF by
+#: EXPERIMENTAL, off by default: Qwen4-35B-A3B's experimental-speed-projection vector in data/experimental-speed-projection (setup offers it when the file ships; its JSON gives the profile)
+ESP_FILE = "Qwen4-35B-A3B-experimental-speed-projection.gguf"
+ESP_DEFAULT = {"mode": "project", "dir": "per-layer", "scale": 1.0, "layer_range": [8, 33]}     # a vector without a JSON beside it (the shipped JSON adds the second file: rank 2)
 #: default; optional and small: the file is fetched and handed to the engine ONLY when Loop is on.  Shown only for Qwen4 with Strata's own quant.  CLI: `--loop on|off`, run config key `qwen4_loop`.
 DEFAULT_LOOP = False
 LOOP_STEPS = 2
