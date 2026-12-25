@@ -1645,7 +1645,7 @@ struct Engine {
         ncx::MtpRingMeta* d_ring_meta = nullptr;
         ncx::MtpRingMeta* h_ring_meta = nullptr;
         // 2-Bit Unshrunk Proxy Draft Head (32,768 base + 512 dynamic context = 33,280 rows, ~30.5 MiB L2-resident)
-        static constexpr int PROXY_BASE = 32768;
+        static constexpr int PROXY_BASE = 65536;
         static constexpr int PROXY_CTX = 512;
         static constexpr int PROXY_PROMPT = 384;
         static constexpr int PROXY_ROWS = PROXY_BASE + PROXY_CTX;  // 33280
