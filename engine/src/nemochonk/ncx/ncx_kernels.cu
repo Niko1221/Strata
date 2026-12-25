@@ -2212,7 +2212,7 @@ void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1
 }
 // ------------------------------------------------------------------------------------------------
 // Cache-biased router top-k (opt-in NCX_CACHE_BIAS): prefers VRAM-resident experts on near ties
-// while keeping routed weights equal to true sigmoid(logits + bias).
+// while keeping routed weights equal to true sigmoid(logits) and ranking by sigmoid(logits) + router_bias + (in_vram ? cache_bias : 0).
 // ------------------------------------------------------------------------------------------------
 __device__ __forceinline__ bool ncx_b_better(float va, int ia, float vb, int ib) {
     const bool a = (ia != 0x7FFFFFFF);
