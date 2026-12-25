@@ -1302,6 +1302,28 @@ int main(int argc, char** argv) {
         }
     }
 
+#if defined(INKLING_ENABLE_HIP) && defined(_WIN32)
+    // On Windows ROCm, single-arch HIP builds (e.g. gfx1201-only windows-x86_64-hip-rdna4) register their
+    // fatbinary across all visible devices on first HIP initialization. When device 0 is an integrated Ryzen GPU
+    // (e.g. gfx1036) absent from the fatbinary, selecting a discrete card via `--gpu N` (N > 0) without
+    // HIP_VISIBLE_DEVICES succeeds in hipSetDevice/hipMalloc but fails every kernel launch with
+    // hipErrorInvalidDeviceFunction (200). Isolate the requested single GPU before the first HIP call.
+    if (!cfg.force_cpu && cfg.bopts.gpus == 1 && cfg.bopts.gpu_ids.size() <= 1) {
+        const int req_gpu = !cfg.bopts.gpu_ids.empty() ? cfg.bopts.gpu_ids[0] : cfg.bopts.gpu_index;
+        const char* hvd = std::getenv("HIP_VISIBLE_DEVICES");
+        const char* rvd = std::getenv("ROCR_VISIBLE_DEVICES");
+        if (req_gpu > 0 && (!hvd || !*hvd) && (!rvd || !*rvd)) {
+            const std::string ord = std::to_string(req_gpu);
+            if (_putenv_s("HIP_VISIBLE_DEVICES", ord.c_str()) == 0) {
+                cfg.bopts.gpu_index = 0;
+                if (!cfg.bopts.gpu_ids.empty()) cfg.bopts.gpu_ids[0] = 0;
+                fprintf(stderr, "[ink-hip] Windows single-GPU --gpu %d: isolating device via HIP_VISIBLE_DEVICES=%d\n",
+                        req_gpu, req_gpu);
+            }
+        }
+    }
+#endif
+
     // --turbo / --turbo-max: the preset goes through the same environment switch as STRATA_INK_TAIL_SKIP=turbo (a value the person set wins)
     if (!turbo_preset.empty()) {
         if (const char* have = std::getenv("STRATA_INK_TAIL_SKIP"); have && have[0]) {
