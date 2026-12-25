@@ -25,6 +25,41 @@
  ],
  "settings": [
   {
+   "name": "STRATA_A770_GDN16",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/qwen4_bmg.hpp",
+     "line": 89,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:345"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": "v0.2.42",
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "",
+   "note": "Arc A-series opt-in (A770/Alchemist q4_lite): selects the register-QK pair GDN prompt recurrence (variant 8) and the read-only GDN norm decode verify path; both kernels are bit-identical on the tested A770 and stay off by default (related issue #11243).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_A770_GR16",
    "backends": [
     "sycl"

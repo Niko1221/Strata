@@ -82,6 +82,15 @@ inline bool dense_gdn() {
     }();
     return enabled && resident();
 }
+// Arc A-series opt-in (STRATA_A770_GDN16=1): the q4_lite read-only norm path on Alchemist.
+// Default off; the caller still validates the tensor geometry.
+inline bool a770_gdn16(const sycl::device& device) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("STRATA_A770_GDN16");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled && intel_gpu_gen(device) == IntelGpuGen::Alchemist;
+}
 inline bool experts() {
     static const bool enabled = [] {
         const char* value = std::getenv("STRATA_SYCL_QWEN4_EXPERTS");

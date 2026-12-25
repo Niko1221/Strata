@@ -10,12 +10,13 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (799)
+## Switches you can turn on (800)
 
 Off unless you set them. The last column says where each one is described.
 
 | Setting | Value | Applies to | Described in |
 |---|---|---|---|
+| `STRATA_A770_GDN16` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_A770_GR16` | number | Intel Arc | - |
 | `STRATA_A770_Q4K` | on / off | Intel Arc | - |
 | `STRATA_AD102_B6_EXTRA` | on / off | NVIDIA and AMD | - |
