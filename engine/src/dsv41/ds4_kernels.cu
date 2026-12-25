@@ -1862,6 +1862,88 @@ __global__ void __launch_bounds__(kThreads) ar_rs_kernel(float* x, int n4, float
         if (q < c0 || q >= c1) x4[q] = ld_fresh(sum + q);
 }
 
+// TP4: a shard owner consumes its own contribution from device memory.
+__global__ void __launch_bounds__(kThreads) ar_local_kernel(float* x, int n4, float* rows, float* sums, size_t stride,
+                                                        unsigned* bflags, int nm, int mi, int slot, int slots,
+                                                        unsigned seq) {
+    float4* x4 = (float4*) x;
+    const int per = (n4 + (int) gridDim.x - 1) / (int) gridDim.x;
+    const int lo = blockIdx.x * per, hi = min(n4, lo + per), cs = (hi - lo + nm - 1) / nm;
+    auto rflag = [&](int m) { return bflags + (((size_t) m * slots + slot) * kArBlocks + blockIdx.x) * 8; };
+    auto sflag = [&](int m) {
+        return bflags + ((((size_t) nm + m) * slots + slot) * kArBlocks + blockIdx.x) * 8;
+    };
+    auto row = [&](int m) { return (float4*) (rows + ((size_t) m * slots + slot) * stride); };
+    float4* sum = (float4*) (sums + (size_t) slot * stride);
+    const int own0 = min(hi, lo + mi * cs), own1 = min(hi, own0 + cs);
+    for (int q = lo + threadIdx.x; q < hi; q += blockDim.x)
+        if (q < own0 || q >= own1) row(mi)[q] = x4[q];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *(volatile unsigned*) rflag(mi) = seq;
+    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(rflag(threadIdx.x), seq);
+    __syncthreads();
+    const int c0 = min(hi, lo + mi * cs), c1 = min(hi, c0 + cs);
+    for (int q = c0 + threadIdx.x; q < c1; q += blockDim.x) {
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int m = 0; m < nm; ++m) {
+            const float4 p = m == mi ? x4[q] : ld_fresh(row(m) + q);
+            if (m == 0) v = p;
+            else {
+                v.x = __fadd_rn(v.x, p.x);
+                v.y = __fadd_rn(v.y, p.y);
+                v.z = __fadd_rn(v.z, p.z);
+                v.w = __fadd_rn(v.w, p.w);
+            }
+        }
+        sum[q] = v;
+        x4[q] = v;
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *(volatile unsigned*) sflag(mi) = seq;
+    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(sflag(threadIdx.x), seq);
+    __syncthreads();
+    for (int q = lo + threadIdx.x; q < hi; q += blockDim.x)
+        if (q < c0 || q >= c1) x4[q] = ld_fresh(sum + q);
+}
+
+// Short windows trade additional reads for one fewer system fence and barrier.
+// Consecutive collectives on the same stream use different slots. Waiting for
+// all ranks in the next collective prevents premature reuse of this slot.
+__global__ void __launch_bounds__(kThreads) ar_once_kernel(float* x, int n4, float* rows, float* sums, size_t stride,
+                                                        unsigned* bflags, int nm, int mi, int slot, int slots,
+                                                        unsigned seq) {
+    float4* x4 = (float4*) x;
+    const int per = (n4 + (int) gridDim.x - 1) / (int) gridDim.x;
+    const int lo = blockIdx.x * per, hi = min(n4, lo + per);
+    auto rflag = [&](int m) { return bflags + (((size_t) m * slots + slot) * kArBlocks + blockIdx.x) * 8; };
+    auto row = [&](int m) { return (float4*) (rows + ((size_t) m * slots + slot) * stride); };
+    if (lo < hi) {
+        float4* mine = row(mi);
+        for (int q = lo + threadIdx.x; q < hi; q += blockDim.x) mine[q] = x4[q];
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *(volatile unsigned*) rflag(mi) = seq;
+    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(rflag(threadIdx.x), seq);
+    __syncthreads();
+    for (int q = lo + threadIdx.x; q < hi; q += blockDim.x) {
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int m = 0; m < nm; ++m) {
+            const float4 p = m == mi ? x4[q] : ld_fresh(row(m) + q);
+            if (m == 0) v = p;
+            else {
+                v.x = __fadd_rn(v.x, p.x);
+                v.y = __fadd_rn(v.y, p.y);
+                v.z = __fadd_rn(v.z, p.z);
+                v.w = __fadd_rn(v.w, p.w);
+            }
+        }
+        x4[q] = v;
+    }
+}
+
 // ar_rs_kernel with the rows and the sums in FP16 (DS4_AR_F16): half the bytes over PCIe.  Every member's partial is
 // rounded to FP16 (the owner's too), summed in F32 in member order, the sum rounded to FP16 - and every member, the
 // owner too, takes that rounded sum, so the members' copies of the stream stay the same
@@ -2764,6 +2846,14 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
         }();
         const int n4 = n / 4;
         const int blocks = std::max(1, std::min(kArBlocks, cdiv(n4, kThreads)));
+        if (a.tuned && a.nm == 4 && !f16 && a.slots >= 2) {
+            const int grid = n <= 16 * 5120 ? 8 : 16;
+            if (n <= 5 * 5120)
+                strata_ds4_launch(ar_once_kernel, grid, kThreads, 0, s, x, n4, a.data, a.sums, a.stride, a.bflags, a.nm, mi, slot, a.slots, seq);
+            else
+                strata_ds4_launch(ar_local_kernel, grid, kThreads, 0, s, x, n4, a.data, a.sums, a.stride, a.bflags, a.nm, mi, slot, a.slots, seq);
+            return;
+        }
         if (f16)
             strata_ds4_launch(ar_rs16_kernel, blocks, kThreads, 0, s, x, n4, a.data, a.sums, a.stride, a.bflags, a.nm, mi, slot, a.slots, seq);
         else
