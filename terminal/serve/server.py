@@ -3269,7 +3269,8 @@ class StrataEngine:
 
     def _shorter_waiting(self, plen: int, reader=None) -> bool:
         """Give way to a waiting request that reads at most half as many tokens as this one (`plen`) and can use a slot
-        (#656, #9741, #11324). The next turn of a conversation counts with what is new in it, not with its history."""
+        (#656, #9741, #11324). The next turn of a conversation counts with what is new in it, not with its history.
+        Not to a Glimmer picture request: it runs only when every slot is free, and the part read keeps one."""
         with self.slot_cv:
             if getattr(self, "_image_draining", 0):
                 return False
@@ -3277,7 +3278,7 @@ class StrataEngine:
             free = not all(self.slot_busy)
             if getattr(self, "nemochonk_engine", False):
                 return self._ncx_waiter(plen) is not None
-            return any((free or e[5] or getattr(e[4], "_strata_preslot", None) is not None)
+            return any(not getattr(e[4], "_strata_exclusive_image", False) and (free or e[5] or getattr(e[4], "_strata_preslot", None) is not None)
                        and (e[0] * 2 <= plen or self._waiter_reads(e, reader) * 2 <= plen) for e in self.wait_lens)
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
@@ -3329,7 +3330,7 @@ class StrataEngine:
         yielded_legs = []    # prompt reads that gave way before producing output
         handoff = None
         arrival = time.monotonic()
-        if ncx and exclusive_images:
+        if exclusive_images:
             cancel._strata_exclusive_image = True
         # ncx can yield to an inexpensive next turn even when the rendered history is long.
         waiting_prompt = prompt if ncx and not exclusive_images and not embeddings else None
@@ -3390,7 +3391,7 @@ class StrataEngine:
                             if not any(self.slot_busy):
                                 break
                             # A parked text read needs control to finish before an exclusive image can start.
-                            if ncx and any(live and live["state"] == "reading" for live in self.slot_live):
+                            if any(live and live["state"] == "reading" for live in self.slot_live):
                                 self.ctl.release()
                                 holding = False
                                 self.slot_cv.notify_all()
