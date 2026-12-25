@@ -16829,6 +16829,8 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
         cfg[glimmer_family.VISION_DEVICE_KEY] = pl.vision_mode
     if draft_path is not None:
         cfg[glimmer_family.DRAFT_CONFIG_KEY] = str(draft_path)
+    if own:
+        cfg["own_gguf_dir"] = str(folder)
     effort = getattr(a, "effort", None)
     if effort:
         cfg["reasoning_effort"] = glimmer_family.reasoning_level(effort)

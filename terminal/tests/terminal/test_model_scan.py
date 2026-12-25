@@ -439,6 +439,7 @@ class Odd(Base):
         self.assertIn("mmproj-F16.gguf", [p["name"] for p in pins])
 
     def test_the_real_tables_know_the_files(self):
+        from strata_control import glimmer_family as gl
         reg = model_scan.Registry()
         names = {p["name"] for p in reg.pins}
         self.assertIn(q4.PLE_FILES["Q8"], names)
@@ -446,6 +447,67 @@ class Odd(Base):
         self.assertTrue(any(s["family"] == q4.FAMILY and s["model"] == "Balanced" for s in reg.sets))
         # a file of exactly the published size of the Q8_0 PLE table is that table, whatever its name
         self.assertEqual(reg.match("x.gguf", q4.FILES[q4.PLE_FILES["Q8"]][0], "ple")[0]["name"], q4.PLE_FILES["Q8"])
+        # Meta Muse-Glimmer 1.5 30B (GSQ-RCO, Unsloth primary & extended, Meta official, and alternate companions)
+        for build in ("GSQ-RCO-IQ3_S", "UD-Q4_K_XL", "UD-IQ3_M", "INT4-Q4_K"):
+            self.assertTrue(any(s["family"] == gl.FAMILY and s["model"] == build for s in reg.sets), build)
+        for comp in (gl.DFLASH_FILE, "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+                     gl.MMPROJ_FILE, "mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"):
+            self.assertIn(comp, names, comp)
+
+
+class GlimmerFolder(Base):
+    """Meta Muse-Glimmer 1.5 30B local folder adoption (Unsloth, Meta, GSQ-RCO, and DFlash-2 drafter companions)."""
+
+    def test_dflash_drafter_is_a_companion_never_a_model(self):
+        dflash = gguf_bytes(arch="dflash", tensors=tuple((f"blk.{i}.attn_norm.weight", 0) for i in range(81)), name="Muse-Glimmer-1.5-30B-assistant")
+        self.put("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", dflash)
+        r = model_scan.scan(self.folder, registry=scaled_registry({}))
+        self.assertEqual(r["builds"], [])
+        self.assertEqual(r["files"][0]["role"], "mtp")
+        self.assertTrue(any("companion" in p for p in r["problems"]))
+
+    def test_unsloth_ud_q4_k_xl_with_unsloth_dflash_is_recognised_and_startable(self):
+        from strata_control import glimmer_family as gl
+        model_data = gguf_bytes(arch="muse-glimmer", name="Muse-Glimmer-1.5-30B", extra=b"q4xl")
+        dflash_data = gguf_bytes(arch="dflash", tensors=tuple((f"blk.{i}.attn_norm.weight", 0) for i in range(81)), name="Muse-Glimmer-1.5-30B-assistant", extra=b"df")
+        contents = {gl.MODEL_FILES["UD-Q4_K_XL"]: model_data, "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf": dflash_data}
+        for name, data in contents.items():
+            self.put(name, data)
+        before = self.snapshot()
+        r = model_scan.scan(self.folder, verify="sha", registry=scaled_registry(contents))
+        self.assertTrue(r["ok"])
+        self.assertEqual([(b["family"], b["model"]) for b in r["builds"]], [(gl.FAMILY, "UD-Q4_K_XL")])
+        b = r["builds"][0]
+        self.assertTrue(b["can_start"])
+        self.assertEqual({f["role"]: f["verified"] for f in b["files"]}, {"model": "yes", "mtp": "yes"})
+        self.assertEqual([m["role"] for m in b["missing"]], ["vision"])
+        self.assertEqual(b["missing"][0]["name"], gl.MMPROJ_FILE)
+        self.assertEqual(r["use"]["family"], gl.FAMILY)
+        self.assertEqual(r["use"]["model"], "UD-Q4_K_XL")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_meta_and_unsloth_extended_companions_verify_cleanly(self):
+        from strata_control import glimmer_family as gl
+        iq3 = gguf_bytes(arch="muse-glimmer", name="Muse-Glimmer-1.5-30B", extra=b"iq3m")
+        meta_df = gguf_bytes(arch="dflash", tensors=tuple((f"blk.{i}.attn_norm.weight", 0) for i in range(81)), name="Muse-Glimmer-1.5-30B-assistant", extra=b"meta_df")
+        unsloth_mm = gguf_bytes(arch="clip", name="mmproj", extra=b"unsloth_q4km_mm")
+        contents = {gl.MODEL_FILES["UD-IQ3_M"]: iq3, "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf": meta_df, "mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf": unsloth_mm}
+        for name, data in contents.items():
+            self.put(name, data)
+        r = model_scan.scan(self.folder, verify="sha", registry=scaled_registry(contents))
+        self.assertEqual([(b["family"], b["model"]) for b in r["builds"]], [(gl.FAMILY, "UD-IQ3_M")])
+        b = r["builds"][0]
+        self.assertTrue(b["can_start"])
+        self.assertEqual(b["missing"], [])
+        self.assertEqual({f["role"]: f["verified"] for f in b["files"]}, {"model": "yes", "mtp": "yes", "vision": "yes"})
+
+    def test_unsloth_mmproj_alt_sha_verifies_yes(self):
+        from strata_control import glimmer_family as gl
+        reg = model_scan.Registry()
+        gl_set = next(s for s in reg.sets if s["family"] == gl.FAMILY and s["model"] == "UD-Q4_K_XL")
+        vis_pins = next(slot["pins"] for slot in gl_set["slots"] if slot["role"] == "vision")
+        self.assertEqual(vis_pins[0]["name"], gl.MMPROJ_FILE)
+        self.assertIn(gl.COMPANION_ALT_SHAS[gl.MMPROJ_FILE][0], vis_pins[0]["alt_shas"])
 
 
 class OldCheckerSeesTheSameFolder(Base):

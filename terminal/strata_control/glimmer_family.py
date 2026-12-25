@@ -108,6 +108,13 @@ UNSLOTH_FILES = {
     "Muse-Glimmer-1.5-30B-UD-IQ2_M.gguf": (12_251_578_656, "83973dd66f8775abfddc37c5cf19c84be5e5834fd07ae50c1cfbe0dcfacd5043"),
     "Muse-Glimmer-1.5-30B-UD-IQ2_XS.gguf": (11_508_309_792, "156983ef904295d7f4d729ea319eb59c305b182d9c58dd7659a256675c2b8909"),
     "Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf": (10_740_580_128, "e47bd96abd79f277b86a73869b8cdcd29236b8a3a292940aff608cf5ea921339"),
+    "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf": (1_883_987_232, "06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9"),
+    "mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf": (1_664_293_824, "117d56155de6e58119cc05d29ec1a7a9870c27430ec519648c3323bd3179a629"),
+}
+#: Alternate SHA-256 digests from Unsloth's repo for companion files that share the same filename and byte size as ISTA-DASLab's pins.
+COMPANION_ALT_SHAS = {
+    "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf": ("c4710bf65bd1434e801932207a8912944b0b00153c748949fd76b266f7e5eb48",),
+    "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf": ("96ae317bb6741636efe642451abe709c223b6d435977b0ba3134e0483ad2f057",),
 }
 UNSLOTH_FILE_BYTES = {k: v[0] for k, v in UNSLOTH_FILES.items()}
 #: Friendly aliases (bpw shorthand 2.5/2.75/3.0/3.25, legacy GSQ-RCO-2.5..3.25, short IQ IDs, and Unsloth aliases)
