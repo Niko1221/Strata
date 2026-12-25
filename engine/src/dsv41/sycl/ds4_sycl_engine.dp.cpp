@@ -2022,6 +2022,7 @@ void markov_pick(const unsigned* slots, int nm, unsigned seq, int* tok, const ui
                     const int i = static_cast<int>(sl_mut[static_cast<size_t>(m) * 4 + 1]);
                     if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
                 }
+                if (bi == 0x7fffffff) bi = 0;   // all slots NaN or nm == 0: match argmax_share's fallback
                 pick[0] = bi;
                 *tok = bi;
             }
