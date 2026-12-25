@@ -999,6 +999,7 @@ class StrataEngine:
     CONTROL_WAIT_S = 300.0               # how long vram() / session_file() wait for the control lines of a batch engine
     DRAIN_TIMEOUT_S = 300.0              # how long an interrupted request waits, with no line from its engine, for DONE / BADM
     QUARANTINE_S = 600.0                 # ... and how long a slot or the control lines stay held after that with no line
+    _last_output_at = 0.0                # monotonic time of the last non-fatal stdout line from the current engine process
 
     # `last`: the figures of the engine's last DONE line.  With batch slots several requests run at once, each on its
     # own thread, so each one reads its own request's figures (Service.run records them); one at a time, the one dict.
@@ -1325,6 +1326,7 @@ class StrataEngine:
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
         self.wlock = threading.Lock()                   # stdin writes from several request threads
+        self._last_output_at = time.monotonic()
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
 
@@ -1392,6 +1394,8 @@ class StrataEngine:
                 except OSError:
                     pass
                 break                           # publish EOF, never the trailing DONE
+            if self.proc is proc:
+                self._last_output_at = time.monotonic()
             if line.startswith(("INFO expert_slots=", "INFO pcie_frac=")):
                 if self.proc is proc:
                     self._update_info(line)
@@ -3363,6 +3367,10 @@ class StrataEngine:
             stall_state: dict = {}
             err_text = None
             while True:
+                if self.gen == born and self._last_output_at > heard:
+                    heard = self._last_output_at
+                    if stall_state:
+                        stall_state.clear()
                 wait = 10.0
                 if allow > 0:
                     wait = min(wait, allow - (time.monotonic() - heard))
@@ -3375,6 +3383,10 @@ class StrataEngine:
                 except queue.Empty:
                     if cancel.is_set():
                         return
+                    if self.gen == born and self._last_output_at > heard:
+                        heard = self._last_output_at
+                        if stall_state:
+                            stall_state.clear()
                     if stall_s > 0:
                         try:
                             self._stall_check(heard, stall_state, stall_s)
@@ -3457,11 +3469,16 @@ class StrataEngine:
                         except (EngineDied, EngineClosing):
                             pass
                     if q is not None:
-                        wait_s = self.DRAIN_TIMEOUT_S
-                        end = time.monotonic() + wait_s
+                        wait_s = max(0.0, float(self.DRAIN_TIMEOUT_S))
+                        drain_heard = time.monotonic()
+                        # Bound the cancelled RID's drain even while sibling output keeps _last_output_at advancing.
+                        drain_deadline = drain_heard + 2.0 * wait_s
                         confirmed = False
                         while self.gen == born:
-                            left = end - time.monotonic()
+                            now = time.monotonic()
+                            if self._last_output_at > drain_heard:
+                                drain_heard = self._last_output_at
+                            left = min(wait_s - (now - drain_heard), drain_deadline - now)
                             if left <= 0:
                                 break
                             try:
@@ -3472,7 +3489,7 @@ class StrataEngine:
                                 continue
                             if line is None:
                                 break
-                            end = time.monotonic() + wait_s
+                            drain_heard = time.monotonic()
                             if line.startswith("DONE "):
                                 f = line.split()
                                 if len(f) >= 8 and f[1] == str(rid):
