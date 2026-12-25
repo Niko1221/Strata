@@ -431,15 +431,39 @@ class StrataFlagsComing(unittest.TestCase):
 
 
 class EffortStaysAtTheTop(unittest.TestCase):
-    """The app writes "effort_position": "end" for every Load; Qwen4's template writes the level as its FIRST system turn and the prompt must be exactly the template's, so serve never moves it."""
+    """The app writes effort_position=end for every Load; Qwen4 needs an explicit opt-in too."""
 
-    def test_a_qwen4_config_never_gets_the_tail_role_token(self):
+    def test_the_apps_end_setting_alone_keeps_the_level_at_the_top(self):
         for cfg in ({"arch": "qwen4exp_q4_lite", "exe": "component:strata-q4-lite", "effort_position": "end"},
                     {"exe": "component:strata-q4-lite/strata-q4-lite", "effort_position": "end"}):
             self.assertIsNone(server.effort_end_args(cfg, "C:/x/strata", None))
         # another model keeps its own behaviour: the Hy4 line (it returns None too) is not the point, an unknown value still raises
         with self.assertRaises(ValueError):
             server.effort_end_args({"arch": "qwen4exp_q4_lite", "effort_position": "sideways"}, "C:/x/strata", None)
+
+    def test_qwen4_needs_both_switches_a_gguf_and_engine_support(self):
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / "strata.exe"
+            exe.write_bytes(b"--tail-role-token")
+            tok = mock.Mock()
+            tok.encode.return_value = [8678]
+            opt = dict(effort_position="end", env={"STRATA_Q4_TAIL_EFFORT": "1"})
+            self.assertIsNone(server.effort_end_args(dict(GGUF, effort_position="end"), str(exe), tok))
+            self.assertIsNone(server.effort_end_args(dict(GGUF, env=opt["env"]), str(exe), tok))
+            self.assertIsNone(server.effort_end_args(dict(HIP_CFG, **opt), str(exe), tok))
+            self.assertEqual(server.effort_end_args(dict(GGUF, **opt), str(exe), tok), ["--tail-role-token", "8678"])
+            exe.write_bytes(b"--serve")
+            self.assertIsNone(server.effort_end_args(dict(GGUF, **opt), str(exe), tok))
+
+    def test_the_standalone_q4_lite_host_never_gets_the_tail_role_token(self):
+        """The .strata builds' own program (strata-q4-lite) is a different engine: the trailing effort turn is the GGUF build's only."""
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / "strata-q4-lite.exe"
+            exe.write_bytes(b"--tail-role-token")
+            tok = mock.Mock()
+            tok.encode.return_value = [8678]
+            opt = dict(effort_position="end", env={"STRATA_Q4_TAIL_EFFORT": "1"})
+            self.assertIsNone(server.effort_end_args(dict(GGUF, **opt), str(exe), tok))
 
 
 class StrataServe(unittest.TestCase):

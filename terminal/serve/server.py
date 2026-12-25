@@ -4561,8 +4561,14 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
         raise ValueError(f'"effort_position" must be "start" (the default) or "end", not {pos!r}')
     if pos == "start":
         return None
-    if qwen4_kind.is_qwen4(cfg):                 # Qwen4-35B-A3B: its template writes the level as the first system turn (`Reasoning effort is set to X.`, every level, default high) and the prompt must be exactly the template's, so the level never moves to the end
-        return None
+    q4 = qwen4_kind.is_qwen4(cfg)
+    if q4:
+        # the standalone strata-q4-lite host (the .strata builds' own program) is a different engine; this rewrite is for the GGUF build's
+        from strata_control import qwen4_family as _q4f
+        if ((cfg.get("env") or {}).get("STRATA_Q4_TAIL_EFFORT") != "1" or
+                "--native-dense-gguf" not in (cfg.get("args") or []) or
+                _q4f.program_of(exe) == _q4f.STRATA_PROGRAM):
+            return None  # The app sets end on every Load. Keep Qwen4's trained header unless explicitly requested.
     if cfg.get("arch") == "hy4-flash":           # the Hy4-Flash GGUF engine (inside the Strata engine, which does know the flag) has no trailing effort turn: the level stays where its template puts it
         return None
     try:
@@ -4584,8 +4590,11 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
         print("[strata] effort_position \"end\" needs engine 0.1.39 or newer (--tail-role-token): the reasoning "
               "effort stays at the top of the prompt", flush=True)
         return None
-    print("[strata] effort_position end: a request's non-default reasoning effort goes right before the answer, so "
-          "changing it keeps the cached conversation", flush=True)
+    if q4:
+        print("[strata] Qwen4: the effort moves to the end of long text prompts. This can change answers.", flush=True)
+    else:
+        print("[strata] effort_position end: a request's non-default reasoning effort goes right before the answer, so "
+              "changing it keeps the cached conversation", flush=True)
     return ["--tail-role-token", str(role[0])]
 
 
@@ -7024,8 +7033,11 @@ class Service:
             return self.template.render(messages, tools=tools, **ling32_dialect.template_kwargs(kwargs))
         if getattr(self, "nemochonk", False):         # NemoChonk: the template (frontend.ChatTemplate.render) always passes reasoning_effort (low / high / max, or none), serve/nemochonk_dialect.py
             return self.template.render(messages, tools=tools, **kwargs)
-        if getattr(self, "family", None) == "qwen4":   # Qwen4-35B-A3B: its own levels (serve/qwen4_dialect.py); the history is at the request's level, no effort-end rewrite
-            return self.template.render(messages, tools=tools, **qwen4_dialect.template_kwargs(kwargs))
+        if getattr(self, "family", None) == "qwen4":
+            rendered = self.template.render(messages, tools=tools, **qwen4_dialect.template_kwargs(kwargs))
+            if getattr(self, "effort_end", False) and not (messages and messages[-1].get("role") == "assistant"):
+                return qwen4_dialect.tail_effort(rendered)
+            return rendered
         if self.inkling:                               # Inkling-2-Mini: the request's thinking level reaches the template; level 0 skips the thinking turn at the prompt boundary (#6612, #6620, #6627)
             tk = inkling_dialect.template_kwargs(kwargs)
             on = bool(tk["enable_thinking"])
@@ -7543,7 +7555,7 @@ class Service:
             effort = kwargs.get("reasoning_effort")
             off = not thinking_enabled(kwargs)                # render_prompt's rule for #458's effort_end
             kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
-                  if self.effort_end and (self.inkling or off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))   # #7241: Inkling's history is always at the constant level
+                  if self.family != "qwen4" and self.effort_end and (self.inkling or off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))   # #7241: Inkling's history is always at the constant level
             kw["add_generation_prompt"] = False
             if self.inkling:
                 marked = inkling_dialect.prepare_messages(marked)
@@ -7551,6 +7563,11 @@ class Service:
             elif self.family == "qwen4":                      # (the template itself raises on medium / max and on a conflicting pair: render_prompt's rule)
                 kw = qwen4_dialect.template_kwargs(kw)
             text = self.template.render(marked, tools=marked_tools, **kw)
+            if self.family == "qwen4" and self.effort_end:
+                def starts_with(header):
+                    tokens = self.tok.encode(header, parse_special=True)
+                    return ids[:len(tokens)] == tokens
+                text = qwen4_dialect.tail_effort(text, starts_with=starts_with)
             cut = text.find(self.PREFIX_END)
             if cut >= 0:
                 text = text[:cut]
