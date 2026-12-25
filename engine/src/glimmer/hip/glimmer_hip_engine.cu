@@ -811,6 +811,142 @@ struct GlimmerEngine::Impl {
     int64_t draft_kv_oldest = 0;
     int64_t draft_kv_valid_from = 0;
 
+    // #11615: 2-slot host-RAM SWA tail checkpoints (0 B VRAM) so rollbacks past target_swa_ring_cap
+    // restore the live SWA window instead of wiping the entire prefix cache to 0.
+    struct SwaHostCheckpoint {
+        SwaCheckpointRange range{};
+        size_t row_bytes = 0;
+        std::vector<uint8_t> k_data;
+        std::vector<uint8_t> v_data;
+        void clear() { range = {}; row_bytes = 0; k_data.clear(); v_data.clear(); }
+        bool covers(int matched, int sw_win) const noexcept {
+            return !k_data.empty() && !v_data.empty() && range.covers(matched, sw_win);
+        }
+    };
+    SwaHostCheckpoint swa_ckpt[2];
+    bool swa_ckpt_allowed = false;
+
+    void clear_swa_checkpoints() {
+        swa_ckpt[0].clear();
+        swa_ckpt[1].clear();
+    }
+
+    bool can_restore_swa_checkpoint(int raw_matched) const noexcept {
+        if (!swa_ckpt_allowed || paged_batch_active || raw_matched <= 0) return false;
+        return swa_ckpt[1].covers(raw_matched, target_sw_win) ||
+               swa_ckpt[0].covers(raw_matched, target_sw_win);
+    }
+
+    void save_swa_checkpoint(int slot, int anchor_pos) {
+        if (!swa_ckpt_allowed || paged_batch_active || slot < 0 || slot > 1) return;
+        const int ring_cap = target_swa_ring_cap;
+        if (ring_cap <= 0 || ring_cap >= max_ctx || target_sw_win <= 0 || anchor_pos < target_sw_win) return;
+        const int rows = std::min(anchor_pos, std::min(ring_cap, target_sw_win + 1024));
+        const int oldest = anchor_pos - rows;
+        if (oldest < static_cast<int>(target_swa_oldest)) return;
+        const auto& cfg = model.cfg;
+        const size_t rb = kv_row_bytes_for_mode(swa_kv_mode, cfg.n_kv, cfg.head_dim);
+        int n_swa = 0;
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            if (cfg.sw_pattern[l] != 0) ++n_swa;
+        }
+        if (n_swa <= 0 || rb == 0) return;
+        for (int d = 0; d < model.num_gpus; ++d) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[d].stream));
+        }
+        auto& ck = swa_ckpt[slot];
+        const size_t layer_bytes = static_cast<size_t>(rows) * rb;
+        const size_t total_bytes = static_cast<size_t>(n_swa) * layer_bytes;
+        try {
+            ck.k_data.resize(total_bytes);
+            ck.v_data.resize(total_bytes);
+        } catch (...) {
+            ck.clear();
+            return;
+        }
+        const int s0 = oldest % ring_cap;
+        const int n1 = std::min(rows, ring_cap - s0);
+        const int n2 = rows - n1;
+        int sw_i = 0;
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            if (cfg.sw_pattern[l] == 0) continue;
+            const int d = model.layers[l].device;
+            auto& w = ws[d];
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            const uint8_t* dk = (swa_kv_mode == KvMode::Fp16)
+                                    ? reinterpret_cast<const uint8_t*>(w.cache_k[l])
+                                    : reinterpret_cast<const uint8_t*>(w.cache_k8[l]);
+            const uint8_t* dv = (swa_kv_mode == KvMode::Fp16)
+                                    ? reinterpret_cast<const uint8_t*>(w.cache_v[l])
+                                    : reinterpret_cast<const uint8_t*>(w.cache_v8[l]);
+            uint8_t* hk = ck.k_data.data() + static_cast<size_t>(sw_i) * layer_bytes;
+            uint8_t* hv = ck.v_data.data() + static_cast<size_t>(sw_i) * layer_bytes;
+            GLIMMER_CUDA_CHECK(cudaMemcpy(hk, dk + static_cast<size_t>(s0) * rb,
+                                          static_cast<size_t>(n1) * rb, cudaMemcpyDeviceToHost));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(hv, dv + static_cast<size_t>(s0) * rb,
+                                          static_cast<size_t>(n1) * rb, cudaMemcpyDeviceToHost));
+            if (n2 > 0) {
+                GLIMMER_CUDA_CHECK(cudaMemcpy(hk + static_cast<size_t>(n1) * rb, dk,
+                                              static_cast<size_t>(n2) * rb, cudaMemcpyDeviceToHost));
+                GLIMMER_CUDA_CHECK(cudaMemcpy(hv + static_cast<size_t>(n1) * rb, dv,
+                                              static_cast<size_t>(n2) * rb, cudaMemcpyDeviceToHost));
+            }
+            ++sw_i;
+        }
+        ck.row_bytes = rb;
+        ck.range = SwaCheckpointRange{anchor_pos, oldest};
+    }
+
+    bool restore_swa_checkpoint_for(int matched) {
+        if (!swa_ckpt_allowed || paged_batch_active || matched <= 0) return false;
+        const SwaHostCheckpoint* ck = nullptr;
+        if (swa_ckpt[1].covers(matched, target_sw_win)) ck = &swa_ckpt[1];
+        else if (swa_ckpt[0].covers(matched, target_sw_win)) ck = &swa_ckpt[0];
+        if (!ck) return false;
+        const int ring_cap = target_swa_ring_cap;
+        if (ring_cap <= 0 || ring_cap >= max_ctx) return false;
+        const int earliest = std::max(0, matched + 1 - target_sw_win);
+        const int rows = matched - earliest;
+        if (rows <= 0) return true;
+        const int ck_rows = ck->range.anchor_pos - ck->range.oldest_pos;
+        const int src_off = earliest - ck->range.oldest_pos;
+        const size_t rb = ck->row_bytes;
+        const size_t layer_bytes = static_cast<size_t>(ck_rows) * rb;
+        const int d0 = earliest % ring_cap;
+        const int n1 = std::min(rows, ring_cap - d0);
+        const int n2 = rows - n1;
+        const auto& cfg = model.cfg;
+        int sw_i = 0;
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            if (cfg.sw_pattern[l] == 0) continue;
+            const int d = model.layers[l].device;
+            auto& w = ws[d];
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            uint8_t* dk = (swa_kv_mode == KvMode::Fp16)
+                              ? reinterpret_cast<uint8_t*>(w.cache_k[l])
+                              : reinterpret_cast<uint8_t*>(w.cache_k8[l]);
+            uint8_t* dv = (swa_kv_mode == KvMode::Fp16)
+                              ? reinterpret_cast<uint8_t*>(w.cache_v[l])
+                              : reinterpret_cast<uint8_t*>(w.cache_v8[l]);
+            const uint8_t* hk = ck->k_data.data() + static_cast<size_t>(sw_i) * layer_bytes + static_cast<size_t>(src_off) * rb;
+            const uint8_t* hv = ck->v_data.data() + static_cast<size_t>(sw_i) * layer_bytes + static_cast<size_t>(src_off) * rb;
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(dk + static_cast<size_t>(d0) * rb, hk,
+                                               static_cast<size_t>(n1) * rb, cudaMemcpyHostToDevice, w.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(dv + static_cast<size_t>(d0) * rb, hv,
+                                               static_cast<size_t>(n1) * rb, cudaMemcpyHostToDevice, w.stream));
+            if (n2 > 0) {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(dk, hk + static_cast<size_t>(n1) * rb,
+                                                   static_cast<size_t>(n2) * rb, cudaMemcpyHostToDevice, w.stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(dv, hv + static_cast<size_t>(n1) * rb,
+                                                   static_cast<size_t>(n2) * rb, cudaMemcpyHostToDevice, w.stream));
+            }
+            ++sw_i;
+        }
+        target_swa_oldest = earliest;
+        return true;
+    }
+
     // Dual-GPU synchronization & staging
     PinnedBuf<float> h_stage_res;
     bool p2p_ok = false;
@@ -856,6 +992,7 @@ struct GlimmerEngine::Impl {
 
     void invalidate_cache() {
         cached_prompt.clear();
+        clear_swa_checkpoints();
         target_swa_oldest = 0;
         draft_kv_oldest = 0;
         draft_kv_valid_from = 0;
@@ -1346,6 +1483,7 @@ struct GlimmerEngine::Impl {
         const int max_write_t = std::max(kMaxChunk, kMaxDraft);
         target_sw_win = (cfg.sliding_window > 0) ? std::min(max_ctx, cfg.sliding_window) : 0;
         const bool ample_swa_headroom = (!has_cpu_ffn && kMaxChunk >= 256 && target_sw_win >= 256);
+        swa_ckpt_allowed = (parallel_slots == 1 && host_ram.usable_budget_bytes >= 8ull * kGiB);
         const int swa_slack = (ample_swa_headroom && parallel_slots == 1) ? std::max(max_write_t, 2048) : max_write_t;
         compute_compact_ring_caps(max_ctx, target_sw_win, swa_slack,
                                   target_swa_alloc_cap, target_swa_ring_cap);
@@ -4692,6 +4830,12 @@ int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids,
         impl_->cached_prompt, expanded_ids,
         !impl_->kv_corrupted && reuse_prefix, clamp_fn,
         impl_->target_sw_win, impl_->active_target_swa_ring_cap(), impl_->target_swa_oldest);
+    if (matched == 0 && !impl_->kv_corrupted && reuse_prefix && !impl_->paged_batch_active) {
+        const int raw = match_target_prefix_raw(impl_->cached_prompt, expanded_ids, true, clamp_fn);
+        if (raw > 0 && impl_->can_restore_swa_checkpoint(raw)) {
+            matched = raw;
+        }
+    }
     if (matched > 0 && impl_->paged_batch_active) {
         const int64_t need_pages = (static_cast<int64_t>(matched) + 63) / 64;
         if (impl_->kv_pool.active_pages[0] < need_pages) return 0;
@@ -5082,10 +5226,19 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
 
     int cached = 0;
     if (pos0_override < 0 && reuse_prefix) {
-        cached = match_cached_prefix(prompt_ids, true);
+        cached = match_target_prefix_ids(
+            impl_->cached_prompt, prompt_ids, !impl_->kv_corrupted, nullptr,
+            impl_->target_sw_win, impl_->active_target_swa_ring_cap(), impl_->target_swa_oldest);
+        if (cached == 0 && !impl_->kv_corrupted && !impl_->paged_batch_active) {
+            const int raw = match_target_prefix_raw(impl_->cached_prompt, prompt_ids, true, nullptr);
+            if (raw > 0 && impl_->restore_swa_checkpoint_for(raw)) {
+                cached = raw;
+            }
+        }
     }
     if (cached == 0 && start_pos == 0) {
         impl_->release_solo_paged_slot0();
+        impl_->clear_swa_checkpoints();
         impl_->target_swa_oldest = 0;
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;
@@ -5189,6 +5342,15 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
 #endif
     }
     if (cached == 0 && start_pos == 0) impl_->kv_corrupted = false;
+    // #11615: Capture host-RAM SWA tail checkpoints at prompt end (before generation can overwrite the SWA ring).
+    if (impl_->swa_ckpt_allowed && !impl_->paged_batch_active && pos >= impl_->target_sw_win && impl_->target_sw_win > 0) {
+        if (cached == 0 && start_pos == 0) {
+            impl_->save_swa_checkpoint(0, pos);
+            impl_->swa_ckpt[1].clear();
+        } else if (!impl_->swa_ckpt[0].covers(pos, impl_->target_sw_win) || pos != impl_->swa_ckpt[0].range.anchor_pos) {
+            impl_->save_swa_checkpoint(1, pos);
+        }
+    }
     if (use_dflash) {
         const int dd = impl_->model.draft_device;
         const int df_min = static_cast<int>(std::max<int64_t>(

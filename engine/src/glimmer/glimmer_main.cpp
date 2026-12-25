@@ -1578,9 +1578,32 @@ int main(int argc, char** argv) {
             } else if (a == "--model" && i + 1 < argc) {
                 opts.target_gguf = argv[++i];
             } else if (a == "--draft" && i + 1 < argc) {
-                opts.draft_gguf = argv[++i];
+                const std::string v = argv[++i];
+                if (v == "off" || v == "OFF" || v == "none" || v == "NONE" || v == "0") {
+                    opts.draft_gguf.clear();
+                } else {
+                    opts.draft_gguf = v;
+                }
+            } else if (a == "--drafting" && i + 1 < argc) {
+                const std::string v = argv[++i];
+                if (v == "off" || v == "OFF" || v == "none" || v == "NONE" || v == "0") {
+                    opts.draft_gguf.clear();
+                }
             } else if (a == "--mmproj" && i + 1 < argc) {
-                opts.mmproj_path = argv[++i];
+                const std::string v = argv[++i];
+                if (v == "off" || v == "OFF" || v == "none" || v == "NONE" || v == "0") {
+                    opts.mmproj_path.clear();
+                } else {
+                    opts.mmproj_path = v;
+                }
+            } else if (a == "--vision" && i + 1 < argc) {
+                const std::string v = argv[++i];
+                if (v == "off" || v == "OFF" || v == "none" || v == "NONE" || v == "0") {
+                    opts.mmproj_path.clear();
+                } else if (!parse_vision_mode(v, opts.vision_mode)) {
+                    std::cerr << "Unknown --vision value (expected auto, cpu, gpu, or off)\n";
+                    return 2;
+                }
             } else if (a == "--mmproj-ram" && i + 1 < argc) {
                 opts.mmproj_keep_ram = (std::stoi(argv[++i]) != 0);
             } else if (a == "--image-cache-mib" && i + 1 < argc) {
@@ -1592,8 +1615,11 @@ int main(int argc, char** argv) {
             } else if (a == "--image-cache-disk-days" && i + 1 < argc) {
                 opts.image_cache_disk_days = std::max(0, std::stoi(argv[++i]));
             } else if (a == "--vision-mode" && i + 1 < argc) {
-                if (!parse_vision_mode(argv[++i], opts.vision_mode)) {
-                    std::cerr << "Unknown --vision-mode value (expected auto, cpu, or gpu)\n";
+                const std::string v = argv[++i];
+                if (v == "off" || v == "OFF" || v == "none" || v == "NONE") {
+                    opts.mmproj_path.clear();
+                } else if (!parse_vision_mode(v, opts.vision_mode)) {
+                    std::cerr << "Unknown --vision-mode value (expected auto, cpu, gpu, or off)\n";
                     return 2;
                 }
             } else if (a == "--kv-spill-dir" && i + 1 < argc) {
