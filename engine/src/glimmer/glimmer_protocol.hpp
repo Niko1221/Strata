@@ -512,10 +512,13 @@ inline bool plan_patch_segments(const std::vector<int32_t>& ids,
 
 inline int cli_option_arity(const std::string& a) noexcept {
     if (a == "--export-tokenizer") return 2;
+    if (a == "--control-vector-layer-range") return 2;
     if (a == "--info" || a == "--model" || a == "--native" || a == "--draft" ||
         a == "--mmproj" || a == "--mmproj-ram" || a == "--image-cache-mib" ||
         a == "--image-cache-dir" || a == "--image-cache-disk-mib" ||
         a == "--image-cache-disk-days" || a == "--vision-mode" || a == "--kv-spill-dir" ||
+        a == "--control-vector" || a == "--control-vector-scaled" ||
+        a == "--cvec-mode" || a == "--cvec-dir" ||
         a == "--gpus" || a == "--gpu" || a == "--capacity" || a == "--ctx" ||
         a == "--max-context" || a == "--split-layer" || a == "--kv" || a == "--kv-swa" ||
         a == "--elastic" || a == "--kv-init" || a == "--parallel" || a == "--batch" ||

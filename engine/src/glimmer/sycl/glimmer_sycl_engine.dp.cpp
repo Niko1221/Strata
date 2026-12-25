@@ -681,6 +681,9 @@ struct GlimmerEngine::Impl {
 
         sycl_rt::ensure_sycl_env_init();
 
+        if (!opts.control_vectors.empty()) {
+            throw std::runtime_error("strata-glimmer SYCL: control vectors require the CUDA backend");
+        }
         if (opts.gpus != 1 && opts.gpus != 2) {
             throw std::runtime_error("strata-glimmer SYCL supports --gpus 1 or 2");
         }

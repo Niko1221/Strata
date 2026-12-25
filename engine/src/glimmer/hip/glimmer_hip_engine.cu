@@ -1042,6 +1042,9 @@ struct GlimmerEngine::Impl {
                     std::atoi(std::getenv("GLIMMER_PROFILE_OPS")) != 0)),
           prof_rounds(opts.profile_rounds || (std::getenv("GLIMMER_PROFILE") != nullptr)) {
 
+        if (!opts.control_vectors.empty()) {
+            throw std::runtime_error("strata-glimmer HIP: control vectors require the CUDA backend");
+        }
         if (opts.gpus != 1 && opts.gpus != 2) {
             throw std::runtime_error("strata-glimmer supports --gpus 1 or 2");
         }
