@@ -1872,12 +1872,31 @@ struct GlimmerEngine::Impl {
 
                 // Keep splits identical for T=1 and T=2..64 so plain decode, DF2, and Wide-32/64 Suffix verify are 100% bit-exact!
                 const int splits = (sw_win > 0 && sw_win <= 2048) ? 2 : kv_splits_t16;
+                // Decode can reuse the idle prefill workspace. The two FP32
+                // planes need 2 KiB per active position and at most 16 MiB.
+                float* stage = nullptr;
+                const int first = sw_win > 0 ? std::max(0, pos0 + 1 - sw_win) : 0;
+                const int length = pos0 + T - first;
+                if (!paged_batch_active && T <= 64 && lfmt == KvCacheFmt::Fp16 && cfg.n_head == 32 &&
+                    cfg.n_kv == 2 && cfg.head_dim == 128 && sycl_rt::device_info(w.dev).is_bmg) {
+                    const bool window = sw_win == 2048 && splits == 2 && (T == 1 || T == 16);
+                    const bool global = sw_win == 0 && splits == 8 && T == 16;
+                    if ((window || global) && length >= 128 && length <= 8192 &&
+                        static_cast<size_t>(length) * 2 * kv_dim * sizeof(float) <= w.tile_deq_bytes) {
+                        // The staged KV planes replace any cached Wave-2 activation.
+                        stage = reinterpret_cast<float*>(w.tile_deq_buf);
+                        w.w2_q8k_valid = false;
+                    } else if (T * splits < 64 && length >= (sw_win > 0 ? 128 : 256) && length <= 16384) {
+                        sycl_kernels::launch_bmg_prefetch_kv(*w.q, w.cache_k[static_cast<size_t>(l)],
+                            w.cache_v[static_cast<size_t>(l)], first, pos0 + T, kv_cap);
+                    }
+                }
                 sycl_kernels::launch_solo_attention(
                     *w.q, lfmt, w.q_buf, w.cache_k[static_cast<size_t>(l)], w.cache_v[static_cast<size_t>(l)],
                     w.attn_out, w.kv_part_o, w.kv_part_m, w.kv_part_l, w.d_pos,
                     T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale, splits,
                     fuse_in_reduce ? w.attn_gate : nullptr,
-                    fuse_in_reduce ? w.q8_1 : nullptr);
+                    fuse_in_reduce ? w.q8_1 : nullptr, stage, first, length);
             }
 
             if (fuse_in_reduce) {

@@ -2580,6 +2580,32 @@ bool launch_esimd_dequant_tile_bf16_vnni(sycl::queue& q, int qtype, const void* 
     return dispatch_esimd_dequant_tile_bf16_soa16<true>(q, qtype, W_soa16, dst_vnni, row0, tile_n, K);
 }
 
+// A subgroup scans a long KV span serially. Let independent threads fetch the
+// same FP16 lines into L2 first. Each slot holds two 128-wide heads per plane.
+class KBmgPrefetchKv;
+void launch_bmg_prefetch_kv(sycl::queue& q, const void* cache_k, const void* cache_v,
+                            int first, int end, int kv_cap) {
+    using namespace sycl::ext::intel::esimd;
+    if (end <= first) return;
+    const auto* k = static_cast<const uint32_t*>(cache_k);
+    const auto* v = static_cast<const uint32_t*>(cache_v);
+    const size_t count = static_cast<size_t>(end - first);
+    q.parallel_for<KBmgPrefetchKv>(sycl::nd_range<1>((count + 15) / 16 * 16, 16),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            const int p = first + static_cast<int>(it.get_global_linear_id());
+            if (p >= end) return;
+            const int slot = kv_cap > 0 ? p % kv_cap : p;
+            const size_t offset = static_cast<size_t>(slot) * 128;
+            sycl::ext::oneapi::experimental::properties hints{
+                cache_hint_L1<cache_hint::uncached>, cache_hint_L2<cache_hint::cached>};
+#pragma unroll
+            for (int i = 0; i < 128; i += 64) {
+                prefetch<uint32_t, 64>(k + offset + i, hints);
+                prefetch<uint32_t, 64>(v + offset + i, hints);
+            }
+        });
+}
+
 bool launch_esimd_flash_prefill_gqa16(sycl::queue& q, KvCacheFmt fmt,
                                       const float* q_buf, const void* cache_k, const void* cache_v,
                                       float* out, const int* d_pos, int T,
