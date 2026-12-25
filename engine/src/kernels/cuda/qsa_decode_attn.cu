@@ -40,6 +40,10 @@
 #include <cstdlib>
 #include <cstring>
 
+#if defined(STRATA_HIP_GFX906)
+#include "gfx906_qsa_pa.cuh"
+#endif
+
 namespace strata::kernels {
 namespace {
 
@@ -3457,6 +3461,17 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     cudaStream_t st = (cudaStream_t) stream;
     strata::dispatch::Stats::get().note(pools.k_q?"kv_decode_int8":
         pools.storage==memory::KvFormat::Bf16?"kv_decode_bf16":"kv_decode_fp16");
+#if defined(STRATA_HIP_GFX906)
+    // STRATA_GFX906_QSA_PA=1: INT8 prompt attention without chunk partials/merge (e/w/v kernels, gfx906_qsa_pa.cuh).
+    if (gfx906_qsa_pa::try_launch(q, pools, ids, steps, cap, s, scratch, attn, n_q, st)) {
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "qsa_decode_attn_batch (gfx906_pa): %s\n", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        return;
+    }
+#endif
 #if !defined(__HIPCC__)
     // Pascal GP100 (sm_60): HFMA2 FlashDecoding Split-K decode attention, opt-in STRATA_ATTN_SM60_HFMA2=1 (int8 K/V)
     // and STRATA_ATTN_SM60_HYBRID=1 (int8 K + Q4 V, implies HFMA2).  The geometry this was written and measured for
