@@ -1,7 +1,8 @@
 #pragma once
-// engine/src/glimmer/glimmer_vision_cuda.hpp - Zero-cuBLAS CUDA/HIP BF16 GEMM & ViT attention helper
+// engine/src/glimmer/glimmer_vision_cuda.hpp - CUDA/HIP helper for the picture encoder (matrix products, attention, all layers on the card)
 
 #include <cstdint>
+#include <functional>
 
 namespace strata::glimmer::vision_cuda {
 
@@ -23,6 +24,32 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
 bool attention_heads(const float* q_host, const float* k_host,
                      const float* v_host, float* out_host,
                      int P, int H, int D, int n_head, float scale);
+
+struct TowerMatrix {
+    const void* key = nullptr;   // the weight's identity in the card cache
+    int n_in = 0, n_out = 0;
+    const float* bias = nullptr;
+};
+
+struct TowerLayer {
+    const float *ln1_w = nullptr, *ln1_b = nullptr, *ln2_w = nullptr, *ln2_b = nullptr;
+    TowerMatrix q, k, v, out, up, down;
+};
+
+struct TowerView {
+    int grid_w = 0, grid_h = 0, n_embd = 0, n_ff = 0, n_head = 0, n_layers = 0, merge = 0;
+    float eps = 1e-5f;
+    const float *rope_cos = nullptr, *rope_sin = nullptr;   // [max(grid_w, grid_h), head_dim / 4]
+    const float *post_w = nullptr, *post_b = nullptr;
+    const TowerLayer* layers = nullptr;
+    TowerMatrix mm[3];
+};
+
+// All layers and the projector without leaving the card: x_host [patches, n_embd] after the first norm -> emb_host.
+// `host_rows` gives a matrix as BF16 when it is not on the card. False (no memory, error, stop): use the calls above.
+bool encode_tower(const TowerView& tw, const float* x_host, float* emb_host,
+                  const std::function<const uint16_t*(const TowerMatrix&)>& host_rows,
+                  const std::function<bool()>& stop);
 
 // Releases temporary streaming weight & staging buffers after an image encode completes
 // (preserves persistently cached weights when running on high-VRAM GPUs).
