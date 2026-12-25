@@ -4827,35 +4827,45 @@ bool FileExpertSource::pin_cache_complement(
                         if (offsets[i] < got && offsets[i] + b > got) { w = offsets[i]; break; }
                     }
                     if (w > 0) {
-                        const uint64_t reg_step = 2ull << 30;
+                        // TretiStrata: when STRATA_PCIE_PAGEABLE>=1, skip huge cudaHostRegister on the complement
+                        // so WSL2/WDDM's 1 GiB pin pool stays free for verify mapped staging & CUDA DMA bounce buffers;
+                        // otherwise step down below 2 GiB (to 512 MiB) instead of giving up at 0 GiB.
+                        const char* pp_env = std::getenv("STRATA_PCIE_PAGEABLE");
+                        const bool pp_skip_pin = pp_env != nullptr && std::atoi(pp_env) >= 1;
                         bool reg_ok = false;
-                        for (uint64_t want = w; want > 0; want = want > reg_step ? want - reg_step : 0) {
-                            uint64_t cw = want;
-                            for (size_t i = 0; i < offsets.size() && cw < bytes; ++i) {
-                                if (offsets[i] == kNoComplement) continue;
-                                const uint64_t b = layer_blob_bytes_[i / (size_t) n_expert_];
-                                if (offsets[i] < want && offsets[i] + b > want) { cw = offsets[i]; break; }
-                            }
-                            if (cw == 0) break;
-                            if (cudaHostRegister(arena, (size_t) cw, cudaHostRegisterMapped | cudaHostRegisterPortable) ==
-                                cudaSuccess) {
-                                void* alias = nullptr;
-                                if (cudaHostGetDevicePointer(&alias, arena, 0) == cudaSuccess && alias != nullptr) {
-                                    device = (const uint8_t*) alias;
-                                    partial_pin = cw;
-                                    reg_ok = true;
-                                    if (cw < w && stop == nullptr) stop = "the driver capped the page-locked prefix";
+                        if (pp_skip_pin) {
+                            stop = "skipped for STRATA_PCIE_PAGEABLE (keeping WDDM pin pool free for verify/DMA)";
+                        } else {
+                            for (uint64_t want = w; want >= (512ull << 20); ) {
+                                uint64_t cw = want;
+                                for (size_t i = 0; i < offsets.size() && cw < bytes; ++i) {
+                                    if (offsets[i] == kNoComplement) continue;
+                                    const uint64_t b = layer_blob_bytes_[i / (size_t) n_expert_];
+                                    if (offsets[i] < want && offsets[i] + b > want) { cw = offsets[i]; break; }
+                                }
+                                if (cw == 0) break;
+                                if (cudaHostRegister(arena, (size_t) cw, cudaHostRegisterMapped | cudaHostRegisterPortable) ==
+                                    cudaSuccess) {
+                                    void* alias = nullptr;
+                                    if (cudaHostGetDevicePointer(&alias, arena, 0) == cudaSuccess && alias != nullptr) {
+                                        device = (const uint8_t*) alias;
+                                        partial_pin = cw;
+                                        reg_ok = true;
+                                        if (cw < w && stop == nullptr) stop = "the driver capped the page-locked prefix";
+                                        break;
+                                    }
+                                    (void) cudaGetLastError();
+                                    (void) cudaHostUnregister(arena);
+                                    if (stop == nullptr) stop = "no device alias";
                                     break;
                                 }
                                 (void) cudaGetLastError();
-                                (void) cudaHostUnregister(arena);
-                                if (stop == nullptr) stop = "no device alias";
-                                break;
+                                const uint64_t step_down = want > (2ull << 30) ? (2ull << 30) : (512ull << 20);
+                                if (want <= step_down) break;
+                                want -= step_down;
                             }
-                            (void) cudaGetLastError();
-                            if (want <= reg_step) break;
+                            if (!reg_ok && stop == nullptr) stop = "the driver refused to page-lock it";
                         }
-                        if (!reg_ok && stop == nullptr) stop = "the driver refused to page-lock it";
                     }
                     lock_off = partial_pin;
                     char msg[240];
@@ -5749,10 +5759,32 @@ const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) con
     return complement_device_ + (size_t) complement_offsets_[index];
 }
 
+static int treti_pcie_pageable_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_PCIE_PAGEABLE");
+        return v != nullptr && v[0] != '\0' ? std::atoi(v) : 0;
+    }();
+    return mode;
+}
+
 bool FileExpertSource::pcie_layer(int64_t layer) const {
+    if (layer < 0 || layer >= n_layers_) return false;
     if (complement_ready_ && complement_pinned_ && complement_device_ != nullptr)
-        return layer >= 0 && layer < n_layers_;
+        return true;
+    const int pm = treti_pcie_pageable_mode();
+    if (pm >= 2 && base_ != nullptr) return true;
+    if (pm >= 1 && complement_ready_ && complement_host_ != nullptr) return true;
     return device_alias(layer, 0) != nullptr;
+}
+
+bool FileExpertSource::pcie_pinned(int64_t layer, int64_t expert) const {
+    if (pinned(layer, expert)) return true;
+    const int pm = treti_pcie_pageable_mode();
+    if (pm <= 0 || base_ == nullptr || layer < 0 || expert < 0 ||
+        layer >= n_layers_ || expert >= n_expert_) return false;
+    if (pm >= 2) return true;
+    const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    return complement_ready_ && resident_blob(index) != nullptr;
 }
 
 // ================================ THE ADAPTER ================================
@@ -6091,7 +6123,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int32_t e = ids[distinct[q]];   // a tail-skipped miss is not fetched
                 // (an unpinned blob cannot be fetched: under STRATA_PIN_BY_NEED a PCIe layer is pinned in part)
                 if (!skip_d[q] && e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
-                    d.src->pcie_pinned(d.layers, e))
+                    (P.pcie_mode == 0 ? d.src->pcie_pinned(d.layers, e) : d.src->device_alias(d.layers, e) != nullptr))
                     mq[nm++] = q;
             }
             std::stable_sort(mq, mq + nm, [&](int a, int b) { return use[ids[distinct[a]]] > use[ids[distinct[b]]]; });
@@ -6136,7 +6168,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     } else {
                         d.fs->note_miss(d.src, d.layers, e);
                         if ((fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
-                            const uint8_t* src = d.src->pcie_pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
+                            const bool can_pcie = P.pcie_mode == 0
+                                                      ? d.src->pcie_pinned(d.layers, e)
+                                                      : d.src->device_alias(d.layers, e) != nullptr;
+                            const uint8_t* src = can_pcie ? d.src->blob(d.layers, e) : nullptr;
                             if (src != nullptr) {
                                 kd = 1;
                                 dma_src[fetches] = src;
@@ -6148,7 +6183,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     }
                 } else {
                     if ((fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
-                        const uint8_t* src = d.src->pcie_pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
+                        const bool can_pcie = P.pcie_mode == 0
+                                                  ? d.src->pcie_pinned(d.layers, e)
+                                                  : d.src->device_alias(d.layers, e) != nullptr;
+                        const uint8_t* src = can_pcie ? d.src->blob(d.layers, e) : nullptr;
                         if (src != nullptr) {
                             kd = 1;
                             dma_src[fetches] = src;
