@@ -851,16 +851,16 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const double tg0 = now_s();
         unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
         unsigned long long mtp_drafted = 0, mtp_accepted = 0, mtp_used = 0, mtp_cycles = 0, mtp_emitted = 0;
-        // Speculative decode: greedy by default; opt-in sampled mode (NCX_SPEC_SAMPLED=1) via lossless Target Direct Sample Match.
+        // Speculative decode: lossless Target Direct Sample Match for sampled requests when enabled by arch default or NCX_SPEC_SAMPLED=1.
         // Lossless: each verified row calls the exact same target sampler/RNG as plain decode and stops at the first mismatch.
-        static const bool spec_sampled_on = std::getenv("NCX_SPEC_SAMPLED") && std::atoi(std::getenv("NCX_SPEC_SAMPLED")) != 0;
-        if (g_serve_spec && (temp <= 0.f || spec_sampled_on)) {
+        if (g_serve_spec && (temp <= 0.f || e.acfg.spec_sampled)) {
             static Spec2* sp_greedy = nullptr;   // keep greedy and sampled cost/acceptance calibration separate
             static Spec2* sp_sampled = nullptr;
             static float last_sampled_temp = -1.f;
             Spec2*& sp_slot = (temp <= 0.f) ? sp_greedy : sp_sampled;
             if (!sp_slot) sp_slot = new Spec2(e);
             Spec2& S = *sp_slot;
+            S.cfg.mtp_gate = temp > 0.f ? e.acfg.spec_gate_sampled : e.acfg.spec_gate;
             if (temp > 0.f) {
                 if (last_sampled_temp > 0.f && std::fabs(temp - last_sampled_temp) > 0.15f) {
                     S.mtp_rate_ratio = 1.0;
@@ -905,14 +905,14 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                     return ncx_sample_gpu_ptr(e, e.d_logits + (size_t)r * VOCAB, row, temp, top_p, min_p, top_k, rng);
                 };
             }
-            while (std::strcmp(finish, "length") == 0 && gen_cnt < max_new && e.pos + 2 < e.max_ctx) {
+            while (std::strcmp(finish, "length") == 0 && gen_cnt < max_new && e.pos + 1 < e.max_ctx) {
                 if (stop_req()) { finish = "stopped"; break; }
                 const int step_budget = (int)(strata::core::slot_cap(max_new, hold) - gen_cnt);
                 if (step_budget <= 0) {
                     if (strata::core::slot_hold_reached(hold, gen_cnt, max_new)) finish = "hold";
                     break;
                 }
-                S.cfg.max_t = std::max(1, std::min(e.acfg.spec_max_t, e.max_ctx - e.pos - 1));
+                S.cfg.max_t = std::max(1, std::min(std::min(e.acfg.spec_max_t, e.Tmax), e.max_ctx - e.pos - 1));
                 bool stop = false;
                 const int n = spec2_cycle(S, y, step_budget, emitted, stop, row_sampler);
                 live.push_back(y);  // y was fed

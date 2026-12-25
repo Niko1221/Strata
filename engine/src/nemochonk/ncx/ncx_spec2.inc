@@ -548,8 +548,9 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     const double td0 = now_s();
     Spec2::Cand c_pred, c_look;
     const bool calibrating = S.cn[1] < 4 && S.st.cycles <= 8;  // the first cycles run plain: they measure the cost of a step
-    if (!calibrating && budget > 1) c_pred = S.cand_pred(plain_rate);
-    if (!calibrating && budget > 1 && c_pred.src < 0) c_look = S.cand_look(plain_rate);
+    const bool can_draft = !calibrating && budget > 1 && S.cfg.max_t > 1;
+    if (can_draft) c_pred = S.cand_pred(plain_rate);
+    if (can_draft && c_pred.src < 0) c_look = S.cand_look(plain_rate);
     std::vector<int> chain;
     int src = -1, bin = 0;
     S.last_mtp_len = 0;
@@ -567,7 +568,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         chain = c_look.toks;
         src = c_look.src;
         bin = c_look.bin;
-    } else if (have_mtp && !calibrating && budget > 1) {
+    } else if (have_mtp && can_draft) {
         ++S.since_mtp;
         if (S.mtp_rate_ratio >= S.cfg.mtp_gate || S.since_mtp >= S.cfg.mtp_probe_every) {
             S.since_mtp = 0;
@@ -633,6 +634,9 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
                 chain.assign(ch.begin(), ch.begin() + k_best);
                 src = 2;
                 S.last_mtp_len = std::min(k_best, mtp_len);
+            } else {
+                const double ratio = c1 / (c1 + dt);
+                S.mtp_rate_ratio = 0.9 * S.mtp_rate_ratio + 0.1 * ratio;
             }
         }
     } else if (c_look.src >= 0) {

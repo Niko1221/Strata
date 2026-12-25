@@ -135,6 +135,8 @@ void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos
 bool launch_dsa_indexer_scores_fast(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                                     const __nv_bfloat16* idx_k_cache, float* scores,
                                     int pos_start, int T, int idx_heads, int idx_dim, int sm_ver, cudaStream_t st);
+bool launch_topk_par(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk,
+                     uint32_t* scratch, size_t scratch_words, cudaStream_t st);
 void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);
 bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                                   const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
@@ -165,7 +167,7 @@ void launch_wide_step(float* streams,
                       const float* write_param, const float* ret_param, float max_forget,
                       const float* read_param0, const __nv_bfloat16* norm_w0, __nv_bfloat16* out0,
                       const float* read_param1, const __nv_bfloat16* norm_w1, __nv_bfloat16* out1,
-                      int T, int H, float eps, cudaStream_t st);
+                      int T, int H, float eps, cudaStream_t st, bool prebaked = false);
 void launch_routed_experts(const ExpDesc* tab, const int* d_ids, const float* d_wts, const __nv_bfloat16* z, int T,
                            int K10, float clamp_scale, const uint8_t* e8p, ExpertScratch& sc, __nv_bfloat16* z_out,
                            cudaStream_t st);
@@ -235,6 +237,8 @@ void launch_filter_logits(const float* logits, int vocab, const float* d_max_val
 void set_gguf_iq_experts(bool on);
 #if defined(STRATA_USE_HIP)
 void set_gguf_iq_layer_codes(int c1, int c2);
+void hip_iq_init_act_buf();
+void hip_iq_dump_w2_zstat();
 int hip_r4_code_for_iq(int code);
 int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st);
 #else
@@ -243,11 +247,9 @@ void launch_decode_iq_h(int code, const uint8_t* src, int rows, int cols, __half
 #endif
 void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, bool act, float cs, __nv_bfloat16* y, cudaStream_t st);
 void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, float* y, cudaStream_t st);
-#if !defined(STRATA_USE_HIP)
 void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],
                        const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
                        const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st);
-#endif
 void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1, int n1,
                         const __nv_bfloat16* a2, int n2, const __nv_bfloat16* a3, int n3,
                         const __nv_bfloat16* a4, int n4, const __nv_bfloat16* a5, int n5,

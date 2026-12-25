@@ -75,12 +75,15 @@ struct ArchConfig {
     bool spec_mtp = false;       // serve: draft with the DMTP-5 chain (needs --dmtp5); NCX_SPEC_MTP=0|1
     int spec_max_t = 8;          // largest verify window (rows) of serve; NCX_SPEC_MAXT
     double spec_gate = 1.0;      // MTP is drafted every cycle while its measured rate ratio vs plain is >= this (0 = every cycle); NCX_SPEC_MTPGATE
+    bool spec_sampled = false;   // serve: also draft requests with temperature > 0 (lossless Target Direct Sample Match); NCX_SPEC_SAMPLED=0|1
+    double spec_gate_sampled = 0.0;  // for temperature > 0: pause MTP while measured speed ratio is below this
     double spec_rho0 = 0.29;     // prior cost of one more window row as a share of a plain step (the policy measures the real one); NCX_SPEC_RHO
     float dcut = 0.35f;
     int mtp_max_depth = 3;       // Fast Partial-MTP chained autoregressive draft depth (1..3); NCX_MTP_DEPTH
     int max_draft_slots = 4;
     // --- expert kernels, int8 dp4a path (ncx_sm86_experts.cuh): activation quantised per 128-block, weights decoded to packed int8 ---
     float cpu_off_link_gbs = 18.f;  // CPU-expert auto policy (nc-vast): off when the measured pinned H2D bandwidth is at least this (GB/s); 0 = no probe
+    bool cpu_off_on_fast_link = false;  // true: disable both pinned and pageable CPU experts automatically when pinned H2D >= cpu_off_link_gbs
     double cpu_off_pool_frac = 0;  // > 0: no CPU experts for the misses when the VRAM pool holds at least this share of all experts (user --cpu-experts / NCX_CPU_EXPERTS win)
     bool trunk_dp = false;      // dp4a single-token trunk GEMV with 16-bit activation planes (ncx_sm86_trunk.cuh)
     bool dm_global = true;      // sp-trunk: the dp4a trunk GEMV reads its activation planes from global memory (k_dm_prep + k_gemv_q8dg); false = the shared-memory kernel (NCX_DM_SMEM=1)
@@ -310,6 +313,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.spec_gate = 0.0;
             k.dcut = 0.35f;
             k.mtp_max_depth = 3;
+            k.cpu_off_on_fast_link = true;  // R9700 36 GB/s PCIe: disable both pinned & pageable CPU experts (+22-26% IQ3_S plain decode + bit-exact parity)
             k.shortcut_overlap = false; // R9700 A/B: overlap regressed 72.5 -> 61.1 tok/s vs defer_pool
             k.direct_pin = false;       // R9700 A/B: LRU pool beats static direct-pin (Compact 75.4/104.9 vs 71.1/68.7, Ultra 65.9/86.2 vs 49.3/39.0)
             k.measured = true;
@@ -344,6 +348,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.default_tmax = 4096;     // Strix Halo UMA FULL mode: tmax 4096 maximizes prefill with zero pool penalty
             k.spec_mtp = true;         // Fast Partial-MTP + dedup verify: Compact 33.9 -> 43.1, Ultra 31.7 -> 43.2 tok/s (4/4 identical)
             k.spec_gate = 0.0;
+            k.spec_sampled = true;     // Strix Halo A/B: +23-62% IQ3_S / +15-53% IQ2_XXS at T=1.0, 100% bit-exact (NCX_SPEC_SAMPLED=0 disables)
             k.dcut = 0.35f;
             k.mtp_max_depth = 3;
             k.shortcut_overlap = false; // Strix Halo A/B: overlap regressed 33.5 -> 29.4 tok/s
@@ -380,7 +385,7 @@ inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a) {
         case ArchClass::BW_SMALL: if (gib <= 12.5) k.default_tmax = 1024; break;
         case ArchClass::ADA: if (gib >= 22.0) k.default_tmax = 4096; else if (gib <= 12.5) k.default_tmax = 1024; break;
         case ArchClass::AMPERE: if (gib <= 8.5) k.default_tmax = 512; break;
-        case ArchClass::RDNA4: if (gib <= 16.5) k.default_tmax = 1024; break;
+        case ArchClass::RDNA4: if (gib <= 16.5) k.default_tmax = 1024; if (gib >= 22.0) k.spec_sampled = true; break;
         case ArchClass::RDNA3: if (gib <= 12.5) k.default_tmax = 1024; break;
         case ArchClass::RDNA2: if (gib <= 8.5) k.default_tmax = 1024; break;
         default: break;
@@ -410,7 +415,8 @@ inline void arch_apply_env(ArchConfig& k) {
     if (k.spec_max_t < 1) k.spec_max_t = 1;
     if (k.spec_max_t > 8) k.spec_max_t = 8;
     if (const char* v = std::getenv("NCX_SPEC_RHO")) k.spec_rho0 = std::atof(v);
-    if (const char* v = std::getenv("NCX_SPEC_MTPGATE")) k.spec_gate = std::atof(v);
+    if (const char* v = std::getenv("NCX_SPEC_SAMPLED")) k.spec_sampled = std::atoi(v) != 0;
+    if (const char* v = std::getenv("NCX_SPEC_MTPGATE")) { k.spec_gate = std::atof(v); k.spec_gate_sampled = k.spec_gate; }
     k.default_tmax = env_int("NCX_TMAX", k.default_tmax);
     k.expert_i8 = env_int("NCX_EXP_I8", k.expert_i8);
     if (const char* v = std::getenv("NCX_CPU_LINK_GBS")) k.cpu_off_link_gbs = (float)std::atof(v);
