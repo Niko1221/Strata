@@ -59,6 +59,7 @@ class SecondLaunchTests(unittest.TestCase):
                 with mock.patch("strata_control.profiles.list_profiles", return_value=[{"id": first.profile}]), \
                      mock.patch("strata_control.profiles.load", return_value=({"overrides": {"port": 8080}}, "rev")), \
                      mock.patch("strata_control.runtime.status", return_value={"state": "starting"}), \
+                     mock.patch("strata_control.runtime._rpc", return_value={"state": "starting"}), \
                      mock.patch("strata_control.runtime.stop"), \
                      mock.patch("strata_control.runtime.start", side_effect=load), \
                      mock.patch.object(Runner, "engine_alive", return_value=True), \
@@ -68,15 +69,36 @@ class SecondLaunchTests(unittest.TestCase):
                 self.assertIn("still loading", errors[0].text)
                 self.assertNotIn("different", errors[0].text)
 
-    def test_a_loaded_model_is_reused_before_its_first_check(self):
-        """The first window was closed during the load: the first status anybody asks for still says "starting"."""
+    def after_the_first_check(self, result):
+        """The first window was closed during the load: the one-token check runs only now, and ends with `result`."""
         r = self.runner()
         r.save_choices()
+        checking = {"state": "starting", "phase": "verifying_generation"}
         with mock.patch("strata_control.profiles.list_profiles", return_value=[{"id": r.profile}]), \
              mock.patch("strata_control.profiles.load", return_value=({"overrides": {"port": 8080}}, "rev")), \
-             mock.patch("strata_control.runtime.status", return_value={"state": "starting", "phase": "verifying_generation"}), \
+             mock.patch("strata_control.runtime.status", return_value=checking), \
+             mock.patch("strata_control.runtime._rpc", side_effect=[checking, checking, result]), \
              mock.patch.object(Runner, "engine_alive", return_value=True):
-            self.assertTrue(r.check_serving().reused)
+            return r.check_serving()
+
+    def test_a_loaded_model_is_reused_after_its_first_check(self):
+        self.assertTrue(self.after_the_first_check({"state": "ready"}).reused)
+
+    def test_a_loaded_model_that_fails_its_first_check_is_not_reused(self):
+        self.assertIsNone(self.after_the_first_check({"state": "failed", "error": "no token"}), "the launch goes on and starts it again")
+
+    def test_a_cancel_ends_when_the_model_cannot_be_stopped(self):
+        import threading
+        from strata_cli.launch import runner as R
+        r, release = self.runner(), threading.Event()
+        self.addCleanup(release.set)
+        r.cancel.set()
+        with mock.patch("strata_control.runtime.start", side_effect=lambda *a, **k: release.wait(30)), \
+             mock.patch("strata_control.runtime.stop", side_effect=RuntimeError("no answer")), mock.patch("strata_control.runtime.cleanup"), \
+             mock.patch.object(R, "CANCEL_BUDGET", 0.0), mock.patch.object(Runner, "check_port_free"):
+            self.assertRaises(R.Cancelled, r.start)
+        self.assertFalse(release.is_set())
+        self.assertIn("strata launch --stop", r.said[-1])
 
     def test_other_choices_without_screens_refuse_in_one_line(self):
         r = self.runner()

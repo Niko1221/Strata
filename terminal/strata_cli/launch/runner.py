@@ -1490,6 +1490,9 @@ def _elapsed(seconds: float) -> str:
     return f"{seconds} s" if seconds < 90 else f"{seconds // 60} min"
 
 
+CANCEL_BUDGET = 120.0          # seconds a cancelled start may take to stop its host
+
+
 class Runner:
     def __init__(self, s: S.LaunchSettings, *, catalog: Catalog | None = None, emit: Callable[[Event], None] | None = None,
                  cancel: threading.Event | None = None, feed: str | None = None, python: str | None = None,
@@ -3622,9 +3625,7 @@ class Runner:
             if not pid.startswith("launch-"):
                 continue
             try:
-                st = runtime.status(pid)
-                # loaded, the port is open: the host runs its one-token check only once somebody asks for the status
-                state = "ready" if st.get("phase") == "verifying_generation" else st.get("state")
+                state = runtime.status(pid).get("state")
                 if state not in ("ready", "starting"):
                     continue
                 prof, _rev = profiles.load(pid)
@@ -3680,6 +3681,15 @@ class Runner:
             self.checked()
             return None
         own = next((r for r in running if r["profile"] == self.profile), None)
+        if own and own.get("state") == "starting" and own["choices"] == self.choices():
+            # a loaded model is "starting" until its one-token check, which the host runs only once somebody asks for the status: wait for that answer
+            from strata_control import runtime
+            try:
+                own["state"] = runtime._await_start(self.profile, 1.0).get("state")
+            except Exception:                                # noqa: BLE001 - its host is gone
+                own["state"] = "failed"
+            if own["state"] == "failed":
+                own = None                                   # nothing to reuse: this launch starts it again
         same_port = [r for r in running if r["profile"] != self.profile and r["port"] == int(self.s.port)]
         beside = [r for r in running if r["profile"] != self.profile and r["port"] != int(self.s.port)]
         own_alive = self.engine_alive(own) if own else True        # #7586: a server whose engine crashed is not one to reuse
@@ -3815,10 +3825,13 @@ class Runner:
                 self.emit("start", f"Loading the model… {int(time.monotonic() - t0)} s", None)
         except (Cancelled, KeyboardInterrupt):               # Ctrl+C does not reach the background host: without a stop it goes on loading
             self.emit("start", "Stopping the model that was loading. This can take a minute…", None)
-            ended = False
+            ended, give_up = False, time.monotonic() + CANCEL_BUDGET
             while not ended:                                 # the host may not exist yet (the engine files are checked first): stop until the start itself has ended
                 ended = done.is_set()
                 self.end_failed_start()                      # before any wait: a second Ctrl+C ends this loop
+                if not ended and time.monotonic() >= give_up:
+                    self.emit("start", "The model that was loading could not be stopped. Stop it with `strata launch --stop`.", None, level="warn")
+                    break
                 done.wait(0.5)
             raise
         if "e" in box:
