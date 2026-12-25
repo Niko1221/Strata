@@ -521,6 +521,33 @@ void NativeHead::run_verify_split(const void* xq, void* xil, float* head_logits_
         strata::kernels::or_u32_rows(m_nf_row, nf1_, HT * strata::kernels::kNonfiniteBlocks, cs0);
 }
 
+void NativeHead::run_q8_split(const void* xq, float* logits_dev0, int T, void* stream0) const {
+    if (!is_split() || xq == nullptr || logits_dev0 == nullptr || T <= 0 || T > max_split_t_ ||
+        T > (int) strata::kernels::kVerifyMaxT)
+        throw std::runtime_error("run_q8_split: split head not active or invalid arguments");
+    auto cs0 = static_cast<cudaStream_t>(stream0);
+    auto ps = static_cast<cudaStream_t>(peer_stream_);
+    const size_t q8_bytes = (size_t) strata::kernels::native_q8_1_bytes(n_in_, T);
+
+    ck_cuda(cudaEventRecord((cudaEvent_t) ev_in_, cs0), "split q8 head ev_in");
+    {
+        ScopedDev on1(peer_device_);
+        ck_cuda(cudaStreamWaitEvent(ps, (cudaEvent_t) ev_in_, 0), "split q8 head peer wait");
+        ck_cuda(cudaMemcpyAsync(peer_xq_, xq, q8_bytes, cudaMemcpyDefault, ps), "split q8 head peer xq");
+        strata::kernels::native_mmvq(type_, peer_weights_, peer_xq_, peer_logits_, n_in_, split_rows1_, T, ps);
+        if (T == 1) {
+            ck_cuda(cudaMemcpyAsync(logits_dev0 + (size_t) split_rows0_, peer_logits_,
+                                    (size_t) split_rows1_ * sizeof(float), cudaMemcpyDefault, ps),
+                    "split q8 head pull logits");
+        }
+        ck_cuda(cudaEventRecord((cudaEvent_t) ev_done_, ps), "split q8 head ev_done");
+    }
+
+    strata::kernels::native_mmvq(type_, weights_, xq, logits_dev0, n_in_, split_rows0_, T, cs0);
+    ck_cuda(cudaStreamWaitEvent(cs0, (cudaEvent_t) ev_done_, 0), "split q8 head join ev_done");
+    if (T > 1) materialize_logits(logits_dev0, T, stream0);
+}
+
 void NativeHead::materialize_logits(float* head_logits_dev0, int T, void* stream0) const {
     if (!is_split() || head_logits_dev0 == nullptr || T <= 0 || T > max_split_t_) return;
     auto cs0 = static_cast<cudaStream_t>(stream0);
