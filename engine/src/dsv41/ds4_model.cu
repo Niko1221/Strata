@@ -2316,13 +2316,23 @@ struct Model::Impl {
         return true;
     }
     // a dense matrix in a ggml block type (x3::Mat fmt kFmtGG, row = k / 256 blocks): whole, or part of its rows / inputs
+    // A GGUF matrix stored with trailing size-1 axes, (in, out, 1) or (in, out, 1, 1), as some abliterated exports
+    // write it. Shapes here are outermost-first, so those axes lead: drop the leading ones only when every axis before
+    // the last two is 1. A leading axis that is not 1 is a real extra dimension and stays, so the checks below reject it.
+    static std::vector<int64_t> matrix_shape(const std::vector<int64_t>& shape) {
+        if (shape.size() <= 2) return shape;
+        for (size_t i = 0; i + 2 < shape.size(); ++i)
+            if (shape[i] != 1) return shape;
+        return {shape[shape.size() - 2], shape[shape.size() - 1]};
+    }
     bool mat_gg(Dev& d, const std::string& pre, const Tensor& t, int ggt, x3::Mat& m, std::string& err, size_t* acct, int part,
                 int np, bool cols) {
-        if (t.shape.size() != 2 || t.shape[1] % 256 != 0) {
+        const std::vector<int64_t> sh = matrix_shape(t.shape);
+        if (sh.size() != 2 || sh[1] % 256 != 0) {
             err = pre + ": a " + t.dtype + " tensor that is not a matrix of whole blocks";
             return false;
         }
-        int n = (int) t.shape[0], k = (int) t.shape[1];
+        int n = (int) sh[0], k = (int) sh[1];
         const size_t rb = gg::type_row_bytes(ggt, k), bb = rb / ((size_t) k / 256);
         std::vector<uint8_t> w((size_t) n * rb);
         if (t.bytes != w.size() || !pk.read(t, w.data())) {
@@ -2369,11 +2379,12 @@ struct Model::Impl {
         // a ggml K-quant dense matrix (Q4_K / Q5_K / Q6_K: 256 values a block; the GEMV path of ds4_iq)
         const int ggt = (t.dtype == "Q4_K" || t.dtype == "Q5_K" || t.dtype == "Q6_K") ? gg_type_of(t.dtype) : -1;
         if (ggt > 0) return mat_gg(d, pre, t, ggt, m, err, acct, part, np, cols);
-        if (t.shape.size() != 2 || (q8 && t.shape[1] % 32 != 0)) {
+        const std::vector<int64_t> sh = matrix_shape(t.shape);
+        if (sh.size() != 2 || (q8 && sh[1] % 32 != 0)) {
             err = pre + ": a " + t.dtype + " tensor that is not a matrix";
             return false;
         }
-        int n = (int) t.shape[0], k = (int) t.shape[1];
+        int n = (int) sh[0], k = (int) sh[1];
         // a row's bytes, and the bytes of v of its values (BF16: 2 each; Q8_0: 34 every 32)
         auto bytes_of = [&](size_t v) { return q8 ? v / 32 * gg::kQ8Bytes : v * 2; };
         std::vector<uint8_t> w((size_t) n * bytes_of((size_t) k));
