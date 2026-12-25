@@ -3692,5 +3692,10 @@
   "s9215": "„{0}“ aus Ihrer Bibliothek entfernen?",
   "s9216": "Im lokalen Netzwerk teilen",
   "s9217": "Zwischen installierten Engine-Versionen wechseln oder nicht mehr benötigte entfernen.",
-  "s9218": "Ein Modell wird ausgeführt. Entladen Sie es zuerst unter „Modelle“ und versuchen Sie es erneut."
+  "s9218": "Ein Modell wird ausgeführt. Entladen Sie es zuerst unter „Modelle“ und versuchen Sie es erneut.",
+  "s9219": "QR-Code anzeigen",
+  "s9220": "Scannen, um zu verbinden",
+  "s9221": "Scannen Sie diesen Code mit einem Telefon oder Tablet. Er enthält nur die Adresse.",
+  "s9222": "Scannen Sie diesen Code mit einem Telefon oder Tablet. Er enthält nur die Adresse; geben Sie Ihren API-Schlüssel in der App ein.",
+  "s9223": "Die App Strata Remote für Android liest diesen Code und trägt die Adresse für Sie ein."
 }

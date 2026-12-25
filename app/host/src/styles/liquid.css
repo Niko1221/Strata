@@ -6792,6 +6792,20 @@ input[type='checkbox']:checked,
   background: var(--st-accent);
   opacity: 1;
 }
+/* The QR stays white-on-black in both themes so any camera can read it. */
+.serving-qr-dialog .serving-qr {
+  display: flex;
+  justify-content: center;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--st-line);
+  background: #fff;
+}
+.serving-qr-dialog .serving-qr svg {
+  display: block;
+  width: 224px;
+  height: 224px;
+}
 
 .settings-update-notice {
   display: flex;
