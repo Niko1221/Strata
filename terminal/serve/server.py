@@ -1679,8 +1679,12 @@ class StrataEngine:
         if device is not None and reserve_mib is None:   # per-GPU (#533): a device only makes sense with an explicit reserve.
             raise ValueError("VRAM with a device needs an explicit reserve_mib")
         cmd = "VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}" + (f" {int(device)}" if device is not None else ""))
-        self.proc.stdin.write(cmd + "\n")
-        self.proc.stdin.flush()
+        try:                                             # a pipe that is gone (or a close() on another thread) is the engine ending, not a 500
+            with (getattr(self, "wlock", None) or contextlib.nullcontext()):
+                self.proc.stdin.write(cmd + "\n")
+                self.proc.stdin.flush()
+        except (OSError, ValueError, AttributeError):
+            raise EngineDied("the engine ended before the VRAM command") from None
         deadline = time.time() + timeout
         while True:
             try:
@@ -3774,9 +3778,10 @@ class StrataEngine:
         if action not in ("save", "restore") or any(c in path for c in "\r\n\0"):
             raise ValueError("invalid session command")
         try:
-            self.proc.stdin.write(f"{'SAVE' if action == 'save' else 'RESTORE'} {path}\n")
-            self.proc.stdin.flush()
-        except OSError:
+            with (getattr(self, "wlock", None) or contextlib.nullcontext()):
+                self.proc.stdin.write(f"{'SAVE' if action == 'save' else 'RESTORE'} {path}\n")
+                self.proc.stdin.flush()
+        except (OSError, ValueError, AttributeError):     # (ValueError / AttributeError: close() took the pipe on another thread)
             raise self._engine_died() from None
         silence = float(self.silence_s or 0)
         heard = time.monotonic()
