@@ -120,6 +120,11 @@ void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t 
                            const float* s_l, const int* on, int mode, const float* w_norm_next, float eps, float* rs,
                            uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false);
 /// lo16[t, k] = bf16(silu(lo[t, k] / hc))
+/// STRATA_GFX906_HC_INJECT (gfx906 opt-in): the four-column hyper-connection inject projection
+/// Y[T, 4] = X[T, 8192] . W[4, 8192]^T (BF16 in, FP32 out, no accumulate) by a gfx906 kernel: one workgroup of
+/// 256 threads per four tokens, each thread's 32 K values of the weight in registers, reused across the tokens.
+/// false (nothing written): not a gfx906 build, another shape, or misaligned operands (the caller runs the GEMM).
+bool gr_inject4(const uint16_t* xn16, int64_t ldx, const uint16_t* w_inj, float* y, int64_t T, void* stream);
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo = nullptr);
 /// The BF16-weight GEMMs' activation image (gr_* kernels, to_bf16) in FP16 instead of BF16, on the current device.
 void set_act_f16(bool on);

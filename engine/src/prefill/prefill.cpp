@@ -4906,6 +4906,72 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
     if (transient_w) gm.set_bf16_nocache(false);
     return true;
 }
+// STRATA_GFX906_HC_F32=1 (gfx906 opt-in): the hyper-connection read's down and up BF16 projections as FP32 SGEMMs
+// on widened copies (Gemm::bf16_sgemm_f32).  The rocBLAS of ROCm 7.14 has no tuned BF16 GEMM on gfx906 (the
+// native products run at ~3-5 TFLOPS); widening BF16 to FP32 is exact and SGEMM accumulates in FP32 like the
+// native call (the products differ only in summation order).  false: the caller runs bf16_proj.
+inline bool gfx906_hc_f32() {
+#if defined(STRATA_HIP_GFX906)
+    static const bool on = [] { const char* e = std::getenv("STRATA_GFX906_HC_F32"); return e != nullptr && e[0] == '1'; }();
+    return on;
+#else
+    return false;
+#endif
+}
+inline bool hc_sgemm_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, const uint16_t* X_lo, float* Y,
+                          int64_t T, int64_t N, int64_t K, int64_t ldx, bool x_f16) {
+    // below this chunk the native BF16 GEMM is as fast and the extra hipblasSgemm call costs host time
+    // (measured: T = 2127 down 2.74 ms native against 3.19 ms SGEMM; T = 4096 down 5.28 against 2.86)
+    if (T < 2560) return false;
+    if (!gfx906_hc_f32() || X_lo != nullptr || x_f16) return false;
+    if (w->q8_scale != nullptr || w->kind != core::WeightKind::Bf16InF32 || !w->data || w->ne1 != N || w->ne0 != K) return false;
+    if (ldx != 0 && ldx != K) return false;
+    return gm.bf16_sgemm_f32(X, (const uint16_t*) w->data, Y, T, N, K, 0, 0.0f, ldx);
+}
+// STRATA_GFX906_HC_F16=1 (gfx906 opt-in): the hyper-connection read's down and up BF16 projections through
+// Gemm::bf16_f16o_f32 (FP16 in / FP16 out rocBLAS with FP32 compute, the STRATA_ROCBLAS_TUNING table's solution
+// for the shape).  Measured on a Radeon Pro VII at T = 3261: down 1.44 ms against 3.15 ms for the FP32 SGEMM
+// route, up 1.18 ms against 1.74 ms; the FP16-rounded outputs are 2.1e-4 relative RMS from the FP32 ones.
+// false: the caller tries the next route.
+inline bool gfx906_hc_f16() {
+#if defined(STRATA_HIP_GFX906)
+    static const bool on = [] { const char* e = std::getenv("STRATA_GFX906_HC_F16"); return e != nullptr && e[0] == '1'; }();
+    return on;
+#else
+    return false;
+#endif
+}
+inline bool hc_f16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, const uint16_t* X_lo, float* Y,
+                        int64_t T, int64_t N, int64_t K, int64_t ldx, bool x_f16) {
+    if (T < 64) return false;   // below a small chunk the conversion and launch overhead outweigh the GEMM
+    if (!gfx906_hc_f16() || X_lo != nullptr || x_f16) return false;
+    if (w->q8_scale != nullptr || w->kind != core::WeightKind::Bf16InF32 || !w->data || w->ne1 != N || w->ne0 != K) return false;
+    if (ldx != 0 && ldx != K) return false;
+    return gm.bf16_f16o_f32(X, (const uint16_t*) w->data, Y, T, N, K, 0, ldx);
+}
+// STRATA_GFX906_HC_INJECT=1 (gfx906 opt-in): the four-column hyper-connection inject projection by the gfx906
+// kernel gr_inject4 (a workgroup per four tokens, the weight in registers).  false: the caller runs bf16_proj.
+inline bool gfx906_hc_inject() {
+#if defined(STRATA_HIP_GFX906)
+    static const bool on = [] { const char* e = std::getenv("STRATA_GFX906_HC_INJECT"); return e != nullptr && e[0] == '1'; }();
+    return on;
+#else
+    return false;
+#endif
+}
+inline bool hc_inject4_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, const uint16_t* X_lo, float* Y,
+                            int64_t T, int64_t ldx, bool x_f16, void* stream) {
+    (void) gm;
+#if defined(STRATA_HIP_GFX906)
+    if (!gfx906_hc_inject() || X_lo != nullptr || x_f16) return false;
+    if (w->q8_scale != nullptr || w->kind != core::WeightKind::Bf16InF32 || !w->data || w->ne0 != D || w->ne1 != HC) return false;
+    if (ldx < D) return false;
+    return gr_inject4(X, ldx, (const uint16_t*) w->data, Y, T, stream);
+#else
+    (void) w; (void) X; (void) X_lo; (void) Y; (void) T; (void) ldx; (void) x_f16; (void) stream;
+    return false;
+#endif
+}
 
 }  // namespace
 
@@ -6522,7 +6588,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
 #endif
                 if (!hdown_silu) {
-                    if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                    if (!hcd && !hdown &&
+                        !hc_f16_proj(m.gemm, wd, m.xn16, m.xn16_lo, m.lo, T, LR, D, ldx != D ? ldx : 0, xf16) &&
+                        !hc_sgemm_proj(m.gemm, wd, m.xn16, m.xn16_lo, m.lo, T, LR, D, ldx != D ? ldx : 0, xf16) &&
+                        !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                     gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                 }
                 pt.mark(kPfHcUp, cs);
@@ -6614,7 +6683,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                            m.grs, (const float*) wn->data, mixed_out, m.mixed_bf, mixed_h_out, T, m.cs, use_r16);
                     }
                 }
-                if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
+                if (!upmixed && !hc_f16_proj(m.gemm, wu, m.lo16, m.lo16_lo, m.gated, T, D, LR, 0, false) &&
+                    !hc_sgemm_proj(m.gemm, wu, m.lo16, m.lo16_lo, m.gated, T, D, LR, 0, false) &&
+                    !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
                 pt.mark(kPfHcInj, cs);
 #if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                 if (!hcd && inj_ready && pf_fuse_inject_mode() == 2 && inj_alt != nullptr) {
@@ -6652,7 +6723,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     inj_ready = status == Gemm::Inject::ready;
                 }
 #endif
-                if (!hcd && !inj_ready && !bf16_proj(m.gemm, wi, m.xn16, inj_cur, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                if (!hcd && !inj_ready && !hc_inject4_proj(m.gemm, wi, m.xn16, m.xn16_lo, inj_cur, T, ldx, xf16, m.cs) &&
+                    !bf16_proj(m.gemm, wi, m.xn16, inj_cur, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                 inj_ready = false;
                 pt.mark(kPfHcMix, cs);
                 if (upmixed) {
@@ -10821,6 +10893,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         std::fprintf(stderr, "strata prefill: GDN_HASH %s\n", line.c_str());
     }
+    // STRATA_GFX906_HC_F32 / STRATA_GFX906_HC_F16: the converted copies of the last GEMM are kept for this prompt
+    // only (a 4096-row FP32 slice holds 134 MiB, an FP16 one 67 MiB); give the memory back before the KV cache
+    // parks or an image arrives
+    if (gfx906_hc_f32() || gfx906_hc_f16()) m.gemm.release_sgemm_scratch();
     return true;
 }
 
@@ -11588,7 +11664,10 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
             }
             hcd = true;
         }
-        if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T_s, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, cs, xf16))
+        if (!hcd && !hdown &&
+            !hc_f16_proj(m.gemm, wd, m.xn16, m.xn16_lo, m.lo, T_s, LR, D, ldx != D ? ldx : 0, xf16) &&
+            !hc_sgemm_proj(m.gemm, wd, m.xn16, m.xn16_lo, m.lo, T_s, LR, D, ldx != D ? ldx : 0, xf16) &&
+            !bf16_proj(m.gemm, wd, m.xn16, m.lo, T_s, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, cs, xf16))
             return false;
         gr_silu(m.lo, m.lo16, T_s, cs, m.lo16_lo);
         bool upmixed = false;
@@ -11598,8 +11677,11 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
             upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, R_s, m.grs, (const float*) wn->data,
                                mixed_out, mixed_bf_out, mixed_h_out, T_s, cs);
         }
-        if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T_s, su, err, 0, m.lo16_lo, 0, cs)) return false;
-        if (!hcd && !bf16_proj(m.gemm, wi, m.xn16, inj_out, T_s, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, cs, xf16))
+        if (!upmixed && !hc_f16_proj(m.gemm, wu, m.lo16, m.lo16_lo, m.gated, T_s, D, LR, 0, false) &&
+            !hc_sgemm_proj(m.gemm, wu, m.lo16, m.lo16_lo, m.gated, T_s, D, LR, 0, false) &&
+            !bf16_proj(m.gemm, wu, m.lo16, m.gated, T_s, su, err, 0, m.lo16_lo, 0, cs)) return false;
+        if (!hcd && !hc_inject4_proj(m.gemm, wi, m.xn16, m.xn16_lo, inj_out, T_s, ldx, xf16, cs) &&
+            !bf16_proj(m.gemm, wi, m.xn16, inj_out, T_s, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, cs, xf16))
             return false;
         if (!upmixed) {
             if (gr_unfused()) gr_mix(m.xn, m.gated, mixed_out, mixed_bf_out, T_s, cs, mixed_h_out, mixed_bf_lo_out);

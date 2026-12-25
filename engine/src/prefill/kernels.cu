@@ -5987,6 +5987,105 @@ void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t 
         R, bo, inj, inj_ld, v_l, s_l, on, mode, w_norm_next, eps, rs, xn16, xn16_lo, ldx > 0 ? ldx : D, f16img ? 1 : 0);
     check("gr_write_cvec_norm_rs");
 }
+#if defined(STRATA_HIP_GFX906)
+namespace {
+// STRATA_GFX906_HC_INJECT: the hyper-connection inject projection (HC = 4, D = 8192) for gfx906, where rocBLAS's
+// BF16 GEMM runs at ~3-5 TFLOPS (no tuned BF16 kernel).  The kernel is bound by X's reads: a workgroup of 256
+// threads (4 waves of 64) owns 4 tokens; each thread owns 32 K values and reuses each weight vector across the
+// 4 tokens, so W comes from L2 once per 4 tokens.  Within a wave the 32 K values of lane l are the four
+// 16-byte vectors l + j * 64 (j = 0..3) of the wave's 256-vector slice, so every load instruction reads 64
+// consecutive vectors (1 KiB) coalesced.  Each (token, column) partial sum reduces over the 64 lanes of its
+// wave (__shfl_down width 64), then over the 4 waves in shared memory.  FP32 FMA accumulation: the
+// reference's products, summed in another order.  Measured (Radeon Pro VII): 0.42 ms for 13K tokens against
+// 8.9 ms for the native BF16 GEMM.
+constexpr int kInjTok = 4;   // tokens per workgroup
+__device__ __forceinline__ void inj4_acc(uint4 xv, const uint4 (&wv)[4], float (&acc)[4], int f16x) {
+    const uint32_t xu[4] = {xv.x, xv.y, xv.z, xv.w};
+    float xf[8];
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        if (f16x) {
+            // STRATA_HIP_PROMPT_F16=1: the prompt's 16-bit activation image is FP16 (g_act_f16), not BF16
+            xf[2 * b] = __half2float(__ushort_as_half((uint16_t) (xu[b] & 0xffffu)));
+            xf[2 * b + 1] = __half2float(__ushort_as_half((uint16_t) (xu[b] >> 16)));
+        } else {
+            xf[2 * b] = __uint_as_float(xu[b] << 16);
+            xf[2 * b + 1] = __uint_as_float(xu[b] & 0xffff0000u);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const uint32_t wu[4] = {wv[c].x, wv[c].y, wv[c].z, wv[c].w};
+        float a = acc[c];
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            a = __fmaf_rn(xf[2 * b], __uint_as_float(wu[b] << 16), a);
+            a = __fmaf_rn(xf[2 * b + 1], __uint_as_float(wu[b] & 0xffff0000u), a);
+        }
+        acc[c] = a;
+    }
+}
+// launch_bounds(256, 2): 2 waves/SIMD lets the compiler keep the accumulators in VGPRs (70 VGPRs, no scratch);
+// the default 64-VGPR target spills them and runs 6x slower.
+__global__ void __launch_bounds__(256, 2)
+gr_inject4_kernel(const uint16_t* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+                  float* __restrict__ y, int64_t T) {
+    const int tid = threadIdx.x;   // 0..255
+    const int lane = tid & 63, wave = tid >> 6;
+    const int f16x = g_act_f16 ? 1 : 0;   // the FP16 prompt path stores the activations as FP16
+    const int64_t u4 = (int64_t) wave * 256 + lane;   // uint4 index of this thread's first K vector
+    const int64_t t0 = (int64_t) blockIdx.x * kInjTok;
+    const int64_t tlast = T - 1;
+    float acc[kInjTok][4];
+#pragma unroll
+    for (int tt = 0; tt < kInjTok; ++tt)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) acc[tt][c] = 0.0f;
+    // one K vector of the four weight rows at a time, reused across the four tokens (keeps the live set small)
+#pragma unroll 1
+    for (int j = 0; j < 4; ++j) {
+        uint4 wv[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+            wv[c] = reinterpret_cast<const uint4*>(w + (size_t) c * 8192)[u4 + j * 64];
+#pragma unroll
+        for (int tt = 0; tt < kInjTok; ++tt) {
+            const int64_t tok = t0 + tt < T ? t0 + tt : tlast;   // tail tokens re-read a legal row; stores are skipped
+            const uint4 xv = reinterpret_cast<const uint4*>(x + tok * ldx)[u4 + j * 64];
+            inj4_acc(xv, wv, acc[tt], f16x);
+        }
+    }
+    __shared__ float part[4][kInjTok * 4];
+#pragma unroll
+    for (int i = 0; i < kInjTok * 4; ++i) {
+        float v = acc[i >> 2][i & 3];
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) v += __shfl_down(v, o, 64);
+        if (lane == 0) part[wave][i] = v;
+    }
+    __syncthreads();
+    if (tid < kInjTok * 4) {
+        const int tt = tid >> 2, c = tid & 3;
+        if (t0 + tt < T)
+            y[(t0 + tt) * 4 + c] = (part[0][tid] + part[1][tid]) + (part[2][tid] + part[3][tid]);
+    }
+}
+}  // namespace
+#endif  // STRATA_HIP_GFX906
+bool gr_inject4(const uint16_t* xn16, int64_t ldx, const uint16_t* w_inj, float* y, int64_t T, void* stream) {
+#if defined(STRATA_HIP_GFX906)
+    if (D != 8192 || HC != 4 || !xn16 || !w_inj || !y || T <= 0) return false;
+    if (ldx < 8192 || (ldx & 7) != 0) return false;   // uint4 rows
+    if ((((uintptr_t) xn16 | (uintptr_t) w_inj) & 15u) != 0) return false;
+    const unsigned blocks = (unsigned) ((T + kInjTok - 1) / kInjTok);
+    gr_inject4_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(xn16, ldx, w_inj, y, T);
+    check("gr_inject4");
+    return true;
+#else
+    (void) xn16; (void) ldx; (void) w_inj; (void) y; (void) T; (void) stream;
+    return false;
+#endif
+}
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {
     if (T <= 0) return;
     if constexpr ((LR & 3) == 0) {
