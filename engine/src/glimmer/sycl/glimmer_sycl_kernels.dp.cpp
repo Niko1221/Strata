@@ -585,11 +585,22 @@ void launch_copy_tap_2d(sycl::queue& q, float* taps_dst, int tap_idx, const floa
 // RMSNorm, Residual+RMSNorm, Q8_1 Quantize, AttnGate, SwiGLU
 // ============================================================================
 
-void launch_rmsnorm(sycl::queue& q, const float* x, const float* w, float* y, int T, int n_embd, float eps,
-                    VerifyWindow verify) {
-    if (T <= 0 || n_embd <= 0) return;
-    if (verify.rows == 0 &&
-        launch_w2_rmsnorm_q8_1(q, x, w, y, nullptr, T, n_embd, eps)) return;
+// The SG32 norm fallback must retain SG32 rounding even if the flattened
+// tensor is large enough for the standalone Wave-2 quantizer.
+static void launch_quantize_q8_1_sg32(sycl::queue& q, const float* x, Q81BlockRaw* y, size_t n_total) {
+    constexpr int kWg = 256;
+    const size_t n_wgs = (n_total + kWg - 1) / kWg;
+    q.parallel_for<KQuantizeQ81>(sycl::nd_range<1>(n_wgs * kWg, kWg),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const size_t i = it.get_global_id(0);
+            if ((i & ~size_t{31}) >= n_total) return;
+            const float xi = (i < n_total) ? x[i] : 0.0f;
+            q81_quant_sg32_write(it.get_sub_group(), xi, i & 31, y + (i >> 5));
+        });
+}
+
+static void launch_rmsnorm_sg32(sycl::queue& q, const float* x, const float* w, float* y,
+                                int T, int n_embd, float eps) {
     constexpr int kWg = 256;
     constexpr int kWarps = kWg / 32;
     q.submit([&](sycl::handler& h) {
@@ -626,13 +637,22 @@ void launch_rmsnorm(sycl::queue& q, const float* x, const float* w, float* y, in
     });
 }
 
+void launch_rmsnorm(sycl::queue& q, const float* x, const float* w, float* y, int T, int n_embd, float eps,
+                    VerifyWindow verify) {
+    launch_rmsnorm_q8_1(q, x, w, y, nullptr, T, n_embd, eps, verify);
+}
+
 void launch_rmsnorm_q8_1(sycl::queue& q, const float* x, const float* w, float* y,
                          Q81BlockRaw* y_q8, int T, int n_embd, float eps, VerifyWindow verify) {
     if (T <= 0 || n_embd <= 0) return;
     if (verify.rows == 0 &&
         launch_w2_rmsnorm_q8_1(q, x, w, y, y_q8, T, n_embd, eps)) return;
-    if ((n_embd & 31) != 0) {
-        launch_rmsnorm(q, x, w, y, T, n_embd, eps, verify);
+    // On 6656-wide rows, the second read stops paying for itself above 120 rows.
+    constexpr int kMaxSplitRows = 120;
+    const bool pack = y_q8 && (n_embd & 31) == 0;
+    if (!pack || T <= kMaxSplitRows) {
+        launch_rmsnorm_sg32(q, x, w, y, T, n_embd, eps);
+        if (pack) launch_quantize_q8_1_sg32(q, y, y_q8, static_cast<size_t>(T) * n_embd);
         return;
     }
     constexpr int kWg = 256;
@@ -676,13 +696,9 @@ void launch_rmsnorm_q8_1(sycl::queue& q, const float* x, const float* w, float* 
     });
 }
 
-void launch_residual_rmsnorm(sycl::queue& q, float* res, const float* branch,
-                             const float* post_w, const float* next_w, float* out_norm,
-                             int T, int n_embd, float post_eps, float pre_eps,
-                             VerifyWindow verify) {
-    if (T <= 0 || n_embd <= 0) return;
-    if (verify.rows == 0 &&
-        launch_w2_residual_rmsnorm_q8_1(q, res, branch, post_w, next_w, out_norm, nullptr, T, n_embd, post_eps, pre_eps)) return;
+static void launch_residual_rmsnorm_sg32(sycl::queue& q, float* res, const float* branch,
+                                         const float* post_w, const float* next_w, float* out_norm,
+                                         int T, int n_embd, float post_eps, float pre_eps) {
     constexpr int kWg = 256;
     constexpr int kWarps = kWg / 32;
     q.submit([&](sycl::handler& h) {
@@ -738,6 +754,13 @@ void launch_residual_rmsnorm(sycl::queue& q, float* res, const float* branch,
     });
 }
 
+void launch_residual_rmsnorm(sycl::queue& q, float* res, const float* branch,
+                             const float* post_w, const float* next_w, float* out_norm,
+                             int T, int n_embd, float post_eps, float pre_eps,
+                             VerifyWindow verify) {
+    launch_residual_rmsnorm_q8_1(q, res, branch, post_w, next_w, out_norm, nullptr, T, n_embd, post_eps, pre_eps, verify);
+}
+
 void launch_residual_rmsnorm_q8_1(sycl::queue& q, float* res, const float* branch,
                                   const float* post_w, const float* next_w, float* out_norm,
                                   Q81BlockRaw* out_q8, int T, int n_embd, float post_eps, float pre_eps,
@@ -745,8 +768,13 @@ void launch_residual_rmsnorm_q8_1(sycl::queue& q, float* res, const float* branc
     if (T <= 0 || n_embd <= 0) return;
     if (verify.rows == 0 &&
         launch_w2_residual_rmsnorm_q8_1(q, res, branch, post_w, next_w, out_norm, out_q8, T, n_embd, post_eps, pre_eps)) return;
-    if ((n_embd & 31) != 0) {
-        launch_residual_rmsnorm(q, res, branch, post_w, next_w, out_norm, T, n_embd, post_eps, pre_eps, verify);
+    // The residual path reaches the same crossover earlier than input RMSNorm.
+    constexpr int kMaxSplitRows = 109;
+    const bool pack = out_q8 && (n_embd & 31) == 0;
+    if (!pack || T <= kMaxSplitRows) {
+        launch_residual_rmsnorm_sg32(q, res, branch, post_w, next_w, out_norm,
+                                      T, n_embd, post_eps, pre_eps);
+        if (pack) launch_quantize_q8_1_sg32(q, out_norm, out_q8, static_cast<size_t>(T) * n_embd);
         return;
     }
     constexpr int kWg = 256;
@@ -812,15 +840,7 @@ void launch_quantize_q8_1(sycl::queue& q, const float* x, Q81BlockRaw* y, int n_
     if (n_total <= 0) return;
     if (verify.allow_w2_quant(n_total) &&
         launch_w2_quantize_q8_1(q, x, y, n_total)) return;
-    constexpr int kWg = 256;
-    const size_t n_wgs = (static_cast<size_t>(n_total) + kWg - 1) / kWg;
-    q.parallel_for<KQuantizeQ81>(sycl::nd_range<1>(n_wgs * kWg, kWg),
-        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
-            const int i = static_cast<int>(it.get_global_id(0));
-            if ((i & ~31) >= n_total) return;
-            const float xi = (i < n_total) ? x[i] : 0.0f;
-            q81_quant_sg32_write(it.get_sub_group(), xi, i & 31, y + (i >> 5));
-        });
+    launch_quantize_q8_1_sg32(q, x, y, n_total);
 }
 
 void launch_attn_gate(sycl::queue& q, float* attn_out, const float* gate, int n_total) {
