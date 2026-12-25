@@ -688,15 +688,10 @@ int run_impl(int argc, char** argv) {
         return 2;
     }
 
-    // Check the pack against the GGUF before loading weights.
+    // Check the pack against the GGUF when --pack is given; otherwise run directly from the GGUF.
     const char* pack = flag_value(argc, argv, "--pack");
-    if (pack == nullptr) {
-        std::fprintf(stderr, "\nhy4_flash: --pack DIR is needed to load the weights (build one with "
-                             "tools/iq_pack.py)\n");
-        return 2;
-    }
     std::string err;
-    {
+    if (pack != nullptr && *pack != '\0') {
         Loaded loaded;
         if (!load_pack(pack, path, g, loaded, err)) {
             std::fprintf(stderr, "\nhy4_flash: %s\n", err.c_str());
@@ -715,6 +710,9 @@ int run_impl(int argc, char** argv) {
                     (long long) cpu::expert_layout().n_layers,
                     (long long) cpu::expert_layout().block_base);
 
+    } else {
+        pack = "";
+        std::printf("  pack           direct GGUF (no .strata pack)\n");
     } // The validated loader weights are not consumed by forward_prefill.
 
     // Run a forward pass when input tokens are supplied.

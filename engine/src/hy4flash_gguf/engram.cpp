@@ -137,4 +137,108 @@ bool engram_token_map_load(const std::string& pack_dir, std::vector<int32_t>& ou
     return true;
 }
 
+bool engram_token_map_load_gguf(const std::string& gguf_path, std::vector<int32_t>& out, std::string& err) {
+    std::FILE* f = std::fopen(gguf_path.c_str(), "rb");
+    if (f == nullptr) {
+        err = "engram: cannot open GGUF " + gguf_path;
+        return false;
+    }
+    auto seek_rel = [&](int64_t delta) -> bool {
+#if defined(_WIN32)
+        return _fseeki64(f, delta, SEEK_CUR) == 0;
+#else
+        return fseeko(f, static_cast<off_t>(delta), SEEK_CUR) == 0;
+#endif
+    };
+    auto read_exact = [&](void* dst, size_t n) -> bool {
+        return n == 0 || std::fread(dst, 1, n, f) == n;
+    };
+    auto scalar_size = [](uint32_t t) -> int64_t {
+        switch (t) {
+            case 0: case 1: case 7: return 1;
+            case 2: case 3:         return 2;
+            case 4: case 5: case 6: return 4;
+            case 10: case 11: case 12: return 8;
+            default: return -1;
+        }
+    };
+    auto skip_str = [&]() -> bool {
+        uint64_t n = 0;
+        return read_exact(&n, 8) && seek_rel(static_cast<int64_t>(n));
+    };
+    auto read_str = [&](std::string& s) -> bool {
+        uint64_t n = 0;
+        if (!read_exact(&n, 8) || n > (1ull << 20)) return false;
+        s.resize(static_cast<size_t>(n));
+        return read_exact(s.data(), static_cast<size_t>(n));
+    };
+    auto skip_val = [&](uint32_t t) -> bool {
+        if (t == 8) return skip_str();
+        if (t == 9) {
+            uint32_t et = 0;
+            uint64_t cnt = 0;
+            if (!read_exact(&et, 4) || !read_exact(&cnt, 8)) return false;
+            if (et == 8) {
+                for (uint64_t i = 0; i < cnt; ++i)
+                    if (!skip_str()) return false;
+                return true;
+            }
+            const int64_t es = scalar_size(et);
+            return es > 0 && seek_rel(static_cast<int64_t>(cnt) * es);
+        }
+        const int64_t ss = scalar_size(t);
+        return ss > 0 && seek_rel(ss);
+    };
+
+    char magic[4] = {};
+    uint32_t version = 0;
+    uint64_t n_tensors = 0, n_kv = 0;
+    if (!read_exact(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0 ||
+        !read_exact(&version, 4) || (version != 2 && version != 3) ||
+        !read_exact(&n_tensors, 8) || !read_exact(&n_kv, 8)) {
+        std::fclose(f);
+        err = "engram: invalid GGUF header in " + gguf_path;
+        return false;
+    }
+
+    const std::string suffix = ".engram.token_map";
+    std::string key;
+    for (uint64_t i = 0; i < n_kv; ++i) {
+        uint32_t vtype = 0;
+        if (!read_str(key) || !read_exact(&vtype, 4)) {
+            std::fclose(f);
+            err = "engram: truncated GGUF metadata in " + gguf_path;
+            return false;
+        }
+        const bool match = key.size() >= suffix.size() &&
+                           key.compare(key.size() - suffix.size(), suffix.size(), suffix) == 0;
+        if (match && vtype == 9) {
+            uint32_t et = 0;
+            uint64_t cnt = 0;
+            if (!read_exact(&et, 4) || !read_exact(&cnt, 8) || (et != 4 && et != 5) || cnt == 0 || cnt > (1ull << 24)) {
+                std::fclose(f);
+                err = "engram: invalid " + key + " array in " + gguf_path;
+                return false;
+            }
+            out.resize(static_cast<size_t>(cnt));
+            const bool ok = read_exact(out.data(), static_cast<size_t>(cnt) * sizeof(int32_t));
+            std::fclose(f);
+            if (!ok) {
+                out.clear();
+                err = "engram: short read on " + key + " in " + gguf_path;
+                return false;
+            }
+            return true;
+        }
+        if (!skip_val(vtype)) {
+            std::fclose(f);
+            err = "engram: failed to skip metadata key " + key + " in " + gguf_path;
+            return false;
+        }
+    }
+    std::fclose(f);
+    err = "engram: *.engram.token_map metadata key not found in " + gguf_path;
+    return false;
+}
+
 }  // namespace strata::hy4_flash

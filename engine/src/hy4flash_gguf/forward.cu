@@ -4338,9 +4338,13 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
 
     // ---- the Engram token map, for the blocks that have a table
     std::vector<int32_t> own_tmap;
+    auto load_tmap = [&](std::vector<int32_t>& dst) {
+        return pack_dir.empty() ? engram_token_map_load_gguf(gguf_path, dst, err)
+                                : engram_token_map_load(pack_dir, dst, err);
+    };
     if (res != nullptr) {
-        if (res->token_map.empty() && !engram_token_map_load(pack_dir, res->token_map, err)) return false;
-    } else if (!engram_token_map_load(pack_dir, own_tmap, err)) {
+        if (res->token_map.empty() && !load_tmap(res->token_map)) return false;
+    } else if (!load_tmap(own_tmap)) {
         return false;
     }
     const std::vector<int32_t>& tmap = res != nullptr ? res->token_map : own_tmap;
