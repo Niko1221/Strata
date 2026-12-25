@@ -213,6 +213,34 @@ class Qwen4Wave1Tests(unittest.TestCase):
                     got = shape_engine.ensure("q4_lite", "https://example.invalid/feed.json", automatic=True)
                     self.assertEqual(got, fake_found.exe)
 
+    def test_a5_linux_packaging_window_and_build_info(self):
+        """A5 (#11491): Linux CUDA q4_lite defaults to -DSTRATA_WINDOW_MAX_T=128 and reads verify_max_t from --build-info."""
+        import shutil
+        import subprocess
+        pack = Path(__file__).resolve().parents[3] / "tools" / "packaging"
+        cuda_sh = pack / "build_cuda_linux.sh"
+        sycl_sh = pack / "build_sycl_linux.sh"
+        cuda_text = cuda_sh.read_text(encoding="utf-8")
+        sycl_text = sycl_sh.read_text(encoding="utf-8")
+        self.assertNotIn("\r", cuda_text)
+        self.assertNotIn("\r", sycl_text)
+        self.assertIn('q4lite_window_cmake="-DSTRATA_WINDOW_MAX_T=128"', cuda_text)
+        self.assertIn("$q4lite_window_cmake", cuda_text)
+        self.assertIn('q4_lite CUDA package requires verify_max_t >= 128', cuda_text)
+        self.assertIn("--build-info", cuda_text)
+        self.assertIn("--build-info", sycl_text)
+        self.assertIn(r'\"verify_max_t\": $wmax', cuda_text)
+        self.assertIn(r'\"verify_max_t\": $wmax', sycl_text)
+        # Ensure BUILD.json is written after collect_libs.py so LD_LIBRARY_PATH/--build-info works.
+        self.assertLess(cuda_text.index("collect_libs.py"), cuda_text.index("--build-info"))
+        self.assertLess(cuda_text.index("--build-info"), cuda_text.index("package_engine.py --src"))
+        self.assertLess(sycl_text.index("collect_libs.py"), sycl_text.index("--build-info"))
+        self.assertLess(sycl_text.index("--build-info"), sycl_text.index("package_engine.py --src"))
+        sh = shutil.which("sh")
+        if sh:
+            for script in (cuda_sh, sycl_sh):
+                self.assertEqual(subprocess.run([sh, "-n", str(script)], capture_output=True).returncode, 0, script.name)
+
 
 if __name__ == "__main__":
     unittest.main()
