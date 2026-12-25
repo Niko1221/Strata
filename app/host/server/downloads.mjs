@@ -45,7 +45,10 @@ export function createDownloads({ control, newId = () => Math.random().toString(
     scan(path, { verify = 'size', dest = null, pictures = true, draft = true, loop = false, onEvent = null, signal = null } = {}) {
       return need().scan(cleanPath(path, 'folder or file'), { verify: VERIFY.has(verify) ? verify : 'size', dest: dest ? cleanPath(dest) : null, pictures: pictures !== false, draft: draft !== false, loop: loop === true, onEvent, signal });
     },
-    async list() { return need().downloadsList(); },
+    async list() {
+      if (!control) return { items: [], active: 0, worker: false, available: false };
+      return { ...(await control.downloadsList()), available: true };
+    },
     /** Download the files a scan of `path` says are missing, into `dest` (default: beside the person's files). */
     add({ path, dest = null, optional = false, build = 0 }) {
       const n = Number(build);

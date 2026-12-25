@@ -3,6 +3,7 @@
 .files-list li { display: grid; grid-template-columns: 18px minmax(120px, 1.2fr) 64px minmax(0, 2fr) minmax(0, 1.2fr); align-items: center; gap: 10px; }
 .files-list li[data-verified='missing'] { color: var(--st-ink-soft, inherit); }
 .files-list li[data-verified='mismatch'] .files-list__state { font-weight: 600; }
+.files-list__role { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .files-list__size { text-align: right; font-variant-numeric: tabular-nums; }
 .files-list__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 720px) {
