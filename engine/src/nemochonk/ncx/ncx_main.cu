@@ -5082,6 +5082,12 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
         const int smv = nc_device_sm_version(0);
         for (int t0 = 0; t0 < T; t0 += dyn_tile) {
             const int tc = std::min(dyn_tile, T - t0);
+            if (det_topk && idx_fast && tc >= 16 && p0 + t0 + tc >= 65536 &&
+                ncx::launch_dsa_indexer_topk_filtered(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
+                                                      d.ikc, d_idx_scores, idx_scores_elems,
+                                                      d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st)) {
+                continue;
+            }
             const bool did_fast_idx = det_topk && idx_fast &&
                 ncx::launch_dsa_indexer_scores_fast(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
                                                     d.ikc, d_idx_scores, p0 + t0, tc, IDX_HEADS, IDX_HD, smv, st);

@@ -142,6 +142,10 @@ void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos
 bool launch_dsa_indexer_scores_fast(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                                     const __nv_bfloat16* idx_k_cache, float* scores,
                                     int pos_start, int T, int idx_heads, int idx_dim, int sm_ver, cudaStream_t st);
+bool launch_dsa_indexer_topk_filtered(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                                      const __nv_bfloat16* idx_k_cache, float* score_scratch, size_t score_scratch_elems,
+                                      int32_t* topk_out, int pos_start, int T, int idx_heads, int idx_dim, int topk,
+                                      cudaStream_t st);
 bool launch_topk_par(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk,
                      uint32_t* scratch, size_t scratch_words, cudaStream_t st);
 void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);
