@@ -3666,7 +3666,9 @@ struct GlimmerEngine::Impl {
         }
     }
 
-    std::vector<int32_t> draft_propose(int32_t anchor_id, int df_pos) {
+    std::vector<int32_t> draft_propose(int32_t anchor_id, int df_pos,
+                                       const SampleOptions* sample = nullptr,
+                                       std::mt19937_64* rng = nullptr) {
         const auto& dc = model.df_cfg;
         const int M = dc.block_size; // 16
         const int H = dc.n_embd;
@@ -3722,10 +3724,13 @@ struct GlimmerEngine::Impl {
                 cudaMemcpyDeviceToHost, w.stream));
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
 
+            const float draft_temperature =
+                (sample != nullptr && rng != nullptr && sample->temperature > 0.0f)
+                    ? sample->temperature * 0.85f : 0.0f;
             host_selector.select_chain15(
                 h_df_cands.get(), h_df_gate.get(),
                 h_df_ids_sel.get(), h_df_cand_q_sel.get(),
-                anchor_id, h_df_cand_cnt.get());
+                anchor_id, h_df_cand_cnt.get(), draft_temperature, rng, sample ? sample->top_p : 1.0f);
 
             const int td = model.num_gpus - 1;
             auto& tw = ws[td];
@@ -5366,7 +5371,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 }
             }
             if (!from_suffix) {
-                draft_ids = impl_->draft_propose(tok, pos);
+                draft_ids = impl_->draft_propose(tok, pos, &opts, &rng);
                 if (static_cast<int>(draft_ids.size()) > df_verify_w) {
                     draft_ids.resize(static_cast<size_t>(df_verify_w));
                 }
