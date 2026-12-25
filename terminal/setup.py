@@ -16780,7 +16780,15 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
     vision = getattr(a, "vision", None) not in ("no", "none")
     vis_choice = getattr(a, "vision_mode", None) or (getattr(a, "vision", None) if getattr(a, "vision", None) in ("cpu", "gpu") else None)
     mtp_arg = getattr(a, "mtp", None)
-    draft_choice = True if mtp_arg == "on" else False if mtp_arg == "off" else None
+    drafting_arg = str(getattr(a, "drafting", None) or "").strip().lower()
+    # --drafting dflash2/mtp explicitly asks for the DFlash-2 drafter; --drafting off turns it off.
+    # Previously only --mtp on/off set the plan, so --drafting dflash2 was silently ignored.
+    if drafting_arg in ("dflash2", "mtp", "on"):
+        draft_choice = True
+    elif drafting_arg == "off":
+        draft_choice = False
+    else:
+        draft_choice = True if mtp_arg == "on" else False if mtp_arg == "off" else None
     pl = glimmer_fit.plan(vram_gb, ram_gib, build=model, context=ctx, parallel=parallel, is_uma=is_uma, sm_major=sm_major, gpus=n_gpus,
                           draft=draft_choice, vision_mode=vis_choice, kv=kv_word)
     say(f"  memory plan: {pl.note}")
