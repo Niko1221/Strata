@@ -1291,6 +1291,13 @@ class StrataEngine:
         # slot_read=1): its windows leave an idle slot alone, so every slot keeps its conversation as elsewhere.
         groups_run = int(self.info.get("batch_groups") or groups)
         self.slot_gs = gs if groups > 1 and groups_run > 1 and not self.info.get("slot_read") else 0
+        # --slot-contexts (engine patch 2026-12-25): each slot's context length (0: unknown / the engine's context)
+        _sc = args[args.index("--slot-contexts") + 1] if "--slot-contexts" in args else ""
+        try:
+            _sc = [int(x) for x in _sc.split(",") if x.strip()]
+        except ValueError:
+            _sc = []
+        self.slot_ctx = [(_sc[b] if b < len(_sc) else 0) for b in range(self.batch)]
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
         self.slot_busy = [False] * self.batch
         # #1603: who owns a busy flag.  slot_claims: slots a request of this server picked or reserved and has not
@@ -2731,7 +2738,7 @@ class StrataEngine:
                         if (self._supports_byield() and reserved is None and not out and not embeddings
                                 and yields < self.YIELDS_MAX and self._shorter_waiting(len(prompt))):
                             with self.slot_cv:          # the slot the part read will wait in
-                                reserved = self.pick_slot(prompt)
+                                reserved = self.pick_slot(prompt, max_new=left)
                                 if reserved is not None:
                                     self.slot_busy[reserved] = True
                                     self.slot_claims.add(reserved)
@@ -2798,7 +2805,7 @@ class StrataEngine:
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                             patience = pick_t0 + self.OWN_SLOT_WAIT_S
                             with self.slot_cv:
-                                slot = self.pick_slot(prompt, patience_until=patience)
+                                slot = self.pick_slot(prompt, patience_until=patience, max_new=left)
                                 if slot is not None:
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
@@ -2820,7 +2827,7 @@ class StrataEngine:
                                 self.ctl.release()
                                 holding = False
                             with self.slot_cv:
-                                if self.pick_slot(prompt, patience_until=patience) is None:
+                                if self.pick_slot(prompt, patience_until=patience, max_new=left) is None:
                                     if (ENGINE_STALL_S or 0) > 0 and time.monotonic() - admit_since >= ENGINE_STALL_S:
                                         # the stall check of #1317 only watches a request on the control lines; one
                                         # waiting here is covered by looking for a slot nobody owns, and by saying so
@@ -2831,7 +2838,7 @@ class StrataEngine:
                                                   f"for a free slot (busy: {busy}, in use: {sorted(self.slot_claims)}, "
                                                   f"ending: {sorted(self.slot_releasing)}) (issue #1603)", flush=True)
                                     self._reap_orphan_slots()
-                                if self.pick_slot(prompt, patience_until=patience) is None:
+                                if self.pick_slot(prompt, patience_until=patience, max_new=left) is None:
                                     wait_remaining = deadline - time.monotonic() if deadline is not None else 1.0
                                     self.slot_cv.wait(timeout=min(1.0, max(0, wait_remaining)))
                             if cancel.is_set():
@@ -3215,10 +3222,12 @@ class StrataEngine:
         "dflash2" (drafting.engine_info), and the check for "dspark" alone silently turned the slot-0 preference off."""
         return bool(getattr(self, "inkling_engine", False) and (getattr(self, "info", None) or {}).get("drafting") in ("dspark", "dflash2"))
 
-    def pick_slot(self, prompt: list[int], patience_until: float | None = None) -> int | None:
+    def pick_slot(self, prompt: list[int], patience_until: float | None = None, max_new: int = 0) -> int | None:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
-        conversations other slots hold stay for their next turns.  None: every slot is busy."""
+        conversations other slots hold stay for their next turns.  With --slot-contexts (heterogeneous slots) only
+        slots whose context holds prompt + max_new are considered, and the smallest such slot is preferred so the
+        larger slots stay free for long prompts.  None: no fitting slot is free."""
         if patience_until is not None and getattr(self, "inkling_engine", False) and time.monotonic() < patience_until:
             # a second pass of a request (the thinking budget's wrap-up: the prompt plus what the first pass wrote plus the wrap-up) arrives while
             # the first pass's slot is still being released: it waits for that slot, instead of taking the only free one (the chat's) and wiping it
@@ -3229,6 +3238,15 @@ class StrataEngine:
         free = [b for b in self.slot_order if not self.slot_busy[b]]
         if not free:
             return None
+        ctxs = getattr(self, "slot_ctx", None)
+        if not ctxs or len(ctxs) != self.batch or not any(ctxs):
+            ctxs = None
+        if ctxs is not None:
+            need = len(prompt) + max(0, int(max_new or 0))
+            fit = [b for b in free if ctxs[b] <= 0 or need <= ctxs[b] - 8]
+            if not fit:
+                return None
+            free = fit
         gs = getattr(self, "slot_gs", 0)
         if gs > 1:
             # pipelined groups of several slots: the engine keeps no idle slot below a busy one as a conversation cache
@@ -3239,7 +3257,9 @@ class StrataEngine:
             def fills_hole(b):
                 g0 = b - b % gs
                 return any(self.slot_busy[x] for x in range(b + 1, g0 + gs))
-            return min(free, key=lambda b: (not fills_hole(b), self.slot_order.index(b)))
+            return min(free, key=lambda b: (not fills_hole(b),
+                                            ctxs[b] if ctxs is not None and ctxs[b] > 0 else 1 << 60,
+                                            self.slot_order.index(b)))
         agreed = {}
         held_prefix = lambda b: self._slot_prefix(b, prompt, agreed)
         best = max(free, key=held_prefix)
@@ -3259,7 +3279,8 @@ class StrataEngine:
         for b in range(self.batch):
             if self.slot_busy[b]:
                 busy_in[self.slot_group[b]] = busy_in.get(self.slot_group[b], 0) + 1
-        return min(free, key=lambda b: (busy_in.get(self.slot_group[b], 0) if self.slot_groups > 1 else 0,
+        return min(free, key=lambda b: (ctxs[b] if ctxs is not None and ctxs[b] > 0 else 1 << 60,
+                                        busy_in.get(self.slot_group[b], 0) if self.slot_groups > 1 else 0,
                                         bool(self.slot_held[b]),
                                         len(self.slot_held[b]) >= self.SIDE_REQUEST_MIN,
                                         self.slot_used[b]))
