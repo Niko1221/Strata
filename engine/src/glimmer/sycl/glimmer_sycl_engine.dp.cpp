@@ -14,6 +14,7 @@
 #include "nc_image_ids.hpp"
 
 #include "glimmer_sycl_kernels.hpp"
+#include "glimmer_sycl_sampling.hpp"
 #include "glimmer_sycl_tables.hpp"
 #include "sycl_rt.hpp"
 
@@ -318,24 +319,8 @@ int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& 
         }
         return best;
     }
-    struct Cand { int id; float p; };
-    std::vector<Cand> cands;
-    cands.reserve(opts.top_k > 0 ? std::min(opts.top_k, vocab) : 256);
-
-    float max_l = logits[0];
-    for (int i = 1; i < vocab; ++i) max_l = std::max(max_l, logits[i]);
-
     const float inv_t = 1.0f / opts.temperature;
-    for (int i = 0; i < vocab; ++i) {
-        cands.push_back({i, (logits[i] - max_l) * inv_t});
-    }
-    if (opts.top_k > 0 && opts.top_k < vocab) {
-        std::nth_element(cands.begin(), cands.begin() + opts.top_k, cands.end(),
-                         [](const Cand& a, const Cand& b) { return a.p > b.p; });
-        cands.resize(static_cast<size_t>(opts.top_k));
-    }
-    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.p > b.p; });
-
+    auto cands = sycl_sampling::select_logits(logits, vocab, opts.top_k, inv_t);
     double sum = 0.0;
     for (auto& c : cands) {
         c.p = std::exp(c.p);
@@ -375,19 +360,8 @@ int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& 
 // Compute filtered target probability vector on host (for lossless sampled speculative verification).
 void compute_filtered_probs(const float* logits, int vocab, const SampleOptions& opts, std::vector<float>& probs) {
     probs.assign(static_cast<size_t>(vocab), 0.0f);
-    float max_l = logits[0];
-    for (int i = 1; i < vocab; ++i) max_l = std::max(max_l, logits[i]);
     const float inv_t = 1.0f / std::max(1e-5f, opts.temperature);
-
-    struct Cand { int id; float p; };
-    std::vector<Cand> cands(static_cast<size_t>(vocab));
-    for (int i = 0; i < vocab; ++i) cands[static_cast<size_t>(i)] = {i, (logits[i] - max_l) * inv_t};
-    if (opts.top_k > 0 && opts.top_k < vocab) {
-        std::nth_element(cands.begin(), cands.begin() + opts.top_k, cands.end(),
-                         [](const Cand& a, const Cand& b) { return a.p > b.p; });
-        cands.resize(static_cast<size_t>(opts.top_k));
-    }
-    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.p > b.p; });
+    auto cands = sycl_sampling::select_logits(logits, vocab, opts.top_k, inv_t);
     double sum = 0.0;
     for (auto& c : cands) { c.p = std::exp(c.p); sum += c.p; }
     const double inv_sum = 1.0 / std::max(sum, 1e-30);
