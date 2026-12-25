@@ -530,7 +530,11 @@ print(r.choices[0].message.content)
   `/v1/responses`), and `/props` reports it as `n_predict`, so the published number and the applied one are the same.
   A request with thinking on and no cap of its own gets that cap too, so the `answer_room` rule takes its quarter
   from that cap rather than from the whole context. The `"max_tokens"` inside a `vision` block is a different key:
-  it caps the tokens of a picture, not the answer. `/props` exposes
+  it caps the tokens of a picture, not the answer. When the loaded model supports reasoning, the listing (including
+  aliases and `/v1/models/{id}`) also carries `supports_reasoning: true`, `capabilities.reasoning: true` with the
+  levels in `capabilities.reasoning_efforts`, `supported_parameters` (`reasoning`, `reasoning_effort`, and `tools`
+  when the template supports tool calls) and `meta.llamaswap.reasoning` (`supported`, `efforts`, `default`). The
+  image model entry and a model whose template has no reasoning support omit these fields. `/props` exposes
   the chat template, context limit, configured generation defaults, model path and engine version. `n_predict: -1` means no
   fixed output cap. `/slots` uses llama.cpp's names (`n_ctx`, `n_prompt_tokens`). `total_slots` is the number of `--batch` slots
   (1 without). These endpoints require the API key when one is configured and never load, unload or restart models.
@@ -551,6 +555,16 @@ in the chat page, in `chat.py` (`/think low`) or over the API:
 
 Without a setting the model uses its own default, **high** (Inkling-2-Mini: **low**, with its own numeric levels: [MODELS.md](MODELS.md#inkling-2-mini-thinking-levels)). `none` answers at once. The levels are instructions the model was
 trained with, not a hard token limit.
+
+`/v1/models` lists each family's reasoning levels in `meta.llamaswap.reasoning.efforts`: Qwen3.8-Flash-Next
+`none, low, medium, high`; Qwen4-35B-A3B `none, low, high, xhigh`; Hy4 `none, high, max`; Hy4-Flash
+`none, low, high, max`; Inkling-2-Mini `none, minimal, low, medium, high, max`; Ling-3.2-Air `none, high`;
+NemoChonk `none, low, high, max`; Muse-Glimmer `low, medium, high, xhigh`; DeepSeek-V4.1
+`none, low, medium, high, max`. Hy4-Flash `low` and DeepSeek-V4.1 `medium` currently render the same prompt
+as `high`. A template outside these families lists `none, low, medium, high` if it takes a level word, or
+`none, high` if it only switches thinking on and off. `meta.llamaswap.reasoning.default` is the level for a
+request without an effort: the shared Chat setting, then the config's `reasoning_effort`, then the model's
+own default.
 
 ### Going on with an unfinished reply
 

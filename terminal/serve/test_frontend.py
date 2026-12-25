@@ -7,8 +7,11 @@ from unittest import mock
 
 from jinja2.defaults import DEFAULT_FILTERS
 
+from serve import frontend
 from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages, require_messages
 from serve.server import ByteTokenizer, MockEngine, Service
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class LegacyTemplateFilters(unittest.TestCase):
@@ -637,3 +640,207 @@ class InvisibleToolNameNormalization(unittest.TestCase):
         evs = p.feed(raw) + p.finish("stop")
         calls = [e.call for e in evs if e.kind == "tool_call"]
         self.assertEqual([(c.name, c.arguments) for c in calls], [("write", {"x": '{"k": 1}'})])
+
+
+class ReasoningMetadataSources(unittest.TestCase):
+    """Reasoning metadata values are derived from each family's existing effort sources."""
+
+    def test_hy4_flash_keeps_low_that_hy4_collapses(self):
+        self.assertEqual(frontend.reasoning_levels("hy4-flash"), ("none", "low", "high", "max"))
+        self.assertEqual(frontend.reasoning_levels("hy4"), ("none", "high", "max"))
+
+    def test_every_family_levels_and_defaults(self):
+        from serve import inkling_dialect, ling32_dialect, nemochonk_dialect
+        old_ling = ling32_dialect.default_on()
+        old_nemo = nemochonk_dialect.default_effort()
+        try:
+            ling32_dialect.set_default("off")
+            nemochonk_dialect.set_default("high")
+            inkling = inkling_dialect.normalize_effort(None)
+            inkling = "max" if inkling == "xhigh" else inkling
+            if inkling not in ("none", "minimal", "low", "medium", "high", "max"):
+                inkling = "low"
+            cases = [
+                (None, ("none", "low", "medium", "high"), "high"),
+                ("qwen4", ("none", "low", "high", "xhigh"), "high"),
+                ("hy4", ("none", "high", "max"), "high"),
+                ("hy4-flash", ("none", "low", "high", "max"), "high"),
+                ("inkling2", ("none", "minimal", "low", "medium", "high", "max"), inkling),
+                ("ling32", ("none", "high"), "none"),
+                ("nemochonk", ("none", "low", "high", "max"), "high"),
+                ("muse", ("low", "medium", "high", "xhigh"), "xhigh"),
+                ("deepseek41", ("none", "low", "medium", "high", "max"), "high"),
+            ]
+            for family, levels, default in cases:
+                with self.subTest(family=family):
+                    self.assertEqual(frontend.reasoning_levels(family), levels)
+                    self.assertEqual(frontend.reasoning_default(family), default)
+            self.assertIsNone(frontend.reasoning_levels("unknown"))
+            self.assertIsNone(frontend.reasoning_default("unknown"))
+        finally:
+            ling32_dialect.set_default("on" if old_ling else "off")
+            nemochonk_dialect.set_default(old_nemo)
+
+    def test_generic_reasoning_metadata_depends_on_the_template(self):
+        # #7539: a template that writes a level word publishes low / medium / high; one that only toggles
+        # enable_thinking renders every "on" level the same, so it publishes none / high only.
+        word = ChatTemplate(ROOT / "serve/chat_template.jinja")               # Qwen form: enable_thinking + reasoning_effort
+        self.assertEqual(frontend.generic_reasoning_metadata(word), (("none", "low", "medium", "high"), "high"))
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "chat_template.jinja"
+            path.write_text("{%- if enable_thinking is defined and not enable_thinking %}off{% endif %}"
+                            "{{ messages[0].content }}", encoding="utf-8")
+            switch = ChatTemplate(path)
+        self.assertEqual(frontend.generic_reasoning_metadata(switch), (("none", "high"), "high"))
+
+    def test_effort_to_level_maps_a_configured_effort_to_what_it_runs(self):
+        # #7539: the /v1/models default reports the level a configured effort actually runs at, not the word
+        # written: hy4 runs "low" / "medium" at high and "xhigh" at max; Muse has no off switch; Ling-3.2-Air
+        # tells off from on only, so every "on" effort runs at high; the family-less Qwen form renames its
+        # template's xhigh to the published high.
+        self.addCleanup(frontend.use_family, None)
+        frontend.use_family("hy4")
+        self.assertEqual(frontend.effort_to_level("low"), "high")
+        self.assertEqual(frontend.effort_to_level("xhigh"), "max")
+        self.assertEqual(frontend.effort_to_level("none"), "none")
+        frontend.use_family("qwen4")
+        self.assertEqual(frontend.effort_to_level("medium"), "high")
+        self.assertEqual(frontend.effort_to_level("max"), "xhigh")
+        frontend.use_family("muse")
+        self.assertEqual(frontend.effort_to_level("none"), "low")
+        frontend.use_family("ling32")
+        for word in ("low", "medium", "high", "max"):
+            self.assertEqual(frontend.effort_to_level(word), "high", word)
+        self.assertEqual(frontend.effort_to_level("none"), "none")
+        frontend.use_family(None)
+        for word in ("high", "xhigh", "max"):
+            self.assertEqual(frontend.effort_to_level(word), "high", word)
+        self.assertEqual(frontend.effort_to_level("medium"), "medium")
+        self.assertEqual(frontend.effort_to_level("low"), "low")
+        self.assertEqual(frontend.effort_to_level("none"), "none")
+
+    def test_published_levels_give_distinct_requests(self):
+        # #7539: every level a family publishes must build a different set of template kwargs, so no published
+        # choice is a no-op or a duplicate of another at the request level.
+        families = [None, "qwen4", "hy4", "hy4-flash", "inkling2", "ling32", "nemochonk", "muse", "deepseek41"]
+        self.addCleanup(frontend.use_family, None)
+        for family in families:
+            with self.subTest(family=family):
+                frontend.use_family(family)
+                levels = frontend.reasoning_levels(family)
+                self.assertIsNotNone(levels)
+                kwargs = [tuple(sorted(frontend.effort_kwargs(level).items())) for level in levels]
+                self.assertEqual(len(set(kwargs)), len(kwargs),
+                                 f"{family}: levels {levels} built duplicate kwargs: {kwargs}")
+
+    def test_published_levels_render_distinct_prompts(self):
+        # #7539 review item 5: beyond building distinct kwargs, each published level must render a different
+        # prompt. Two families collapse a level inside the template, not in this server's request path, and the
+        # fix is outside this patch's four files — documented here so a fix has to update this test on purpose:
+        #   hy4-flash  low renders as high    (hy4_dialect.normalize_effort clamps low->high for every _is_hy4 template)
+        #   deepseek41 medium renders as high (the upstream template's effort_map gives medium and high the same budget)
+        cases = [
+            (None, "serve/chat_template.jinja", None),
+            ("qwen4", "tests/data/qwen4/chat_template.jinja", None),
+            ("hy4", "tests/data/hy4/chat_template.jinja", None),
+            ("inkling2", "tests/data/inkling/chat_template.jinja", None),
+            ("ling32", "tests/data/ling32/chat_template.jinja", None),
+            ("nemochonk", "tests/data/nemochonk/chat_template.jinja", None),
+            ("muse", "tests/data/muse/chat_template.jinja", None),
+            ("hy4-flash", "serve/fixtures/hy4_flash/chat_template.jinja", ("low", "high")),
+            ("deepseek41", "serve/fixtures/deepseek41/chat_template.jinja", ("medium", "high")),
+        ]
+        self.addCleanup(frontend.use_family, None)
+        for family, rel, collapse in cases:
+            with self.subTest(family=family):
+                path = ROOT / rel
+                self.assertTrue(path.is_file(), f"missing template fixture {rel}")
+                frontend.use_family(family)
+                template = ChatTemplate(path)
+                levels = frontend.reasoning_levels(family)
+                outs = {level: template.render([{"role": "user", "content": "Hi"}], tools=None,
+                                               add_generation_prompt=True, **frontend.effort_kwargs(level))
+                        for level in levels}
+                if collapse is None:
+                    self.assertEqual(len(set(outs.values())), len(levels),
+                                     f"{family}: levels {levels} rendered only {len(set(outs.values()))} distinct prompts")
+                    continue
+                self.assertEqual(outs[collapse[0]], outs[collapse[1]],
+                                 f"{family}: {collapse[0]} and {collapse[1]} are documented to render the same prompt")
+                groups: dict[str, list[str]] = {}
+                for level, out in outs.items():
+                    groups.setdefault(out, []).append(level)
+                duplicates = {frozenset(members) for members in groups.values() if len(members) > 1}
+                self.assertEqual(duplicates, {frozenset(collapse)},
+                                 f"{family}: the collapsing pair changed; levels {levels} now group as {sorted(duplicates)}")
+
+    def test_ling32_default_follows_dialect_state(self):
+        from serve import ling32_dialect
+        old = ling32_dialect.default_on()
+        try:
+            ling32_dialect.set_default("on")
+            self.assertEqual(frontend.reasoning_default("ling32"), "high")
+            ling32_dialect.set_default("off")
+            self.assertEqual(frontend.reasoning_default("ling32"), "none")
+        finally:
+            ling32_dialect.set_default("on" if old else "off")
+
+    def test_nemochonk_default_follows_dialect_state(self):
+        from serve import nemochonk_dialect
+        old = nemochonk_dialect.default_effort()
+        try:
+            nemochonk_dialect.set_default("low")
+            self.assertEqual(frontend.reasoning_default("nemochonk"), "low")
+            nemochonk_dialect.set_default("max")
+            self.assertEqual(frontend.reasoning_default("nemochonk"), "max")
+            nemochonk_dialect.set_default("off")
+            self.assertEqual(frontend.reasoning_default("nemochonk"), "none")
+        finally:
+            nemochonk_dialect.set_default(old)
+
+    def test_inkling_default_is_normalized_to_published_level(self):
+        from serve import inkling_dialect
+        with mock.patch.object(inkling_dialect, "DEFAULT_EFFORT", "xhigh"):
+            self.assertEqual(frontend.reasoning_default("inkling2"), "max")
+        with mock.patch.object(inkling_dialect, "DEFAULT_EFFORT", "not-a-level"):
+            self.assertEqual(frontend.reasoning_default("inkling2"), "low")
+
+    def test_levels_and_defaults_read_existing_family_modules(self):
+        from serve import hy4_dialect, nemochonk_dialect
+        from strata_control import dsv41_family, glimmer_family, qwen4_family
+        with mock.patch.object(qwen4_family, "EFFORTS", ("off", "max")), \
+                mock.patch.object(qwen4_family, "DEFAULT_EFFORT", "off"):
+            self.assertEqual(frontend.reasoning_levels("qwen4"), ("none", "max"))
+            self.assertEqual(frontend.reasoning_default("qwen4"), "none")
+        with mock.patch.object(glimmer_family, "REASONING_LEVELS", ("medium", "high")), \
+                mock.patch.object(glimmer_family, "DEFAULT_REASONING", "medium"):
+            self.assertEqual(frontend.reasoning_levels("muse"), ("medium", "high"))
+            self.assertEqual(frontend.reasoning_default("muse"), "medium")
+        with mock.patch.object(dsv41_family, "REASONING_LEVELS", ("low", "max")), \
+                mock.patch.object(dsv41_family, "DEFAULT_REASONING", "max"):
+            self.assertEqual(frontend.reasoning_levels("deepseek41"), ("low", "max"))
+            self.assertEqual(frontend.reasoning_default("deepseek41"), "max")
+        with mock.patch.object(hy4_dialect, "EFFORT", {"none": None, "low": "low", "high": "high"}):
+            self.assertEqual(frontend.reasoning_levels("hy4"), ("none", "low", "high"))
+        with mock.patch.object(nemochonk_dialect, "default_effort", return_value="low"):
+            self.assertEqual(frontend.reasoning_default("nemochonk"), "low")
+
+    def test_plain_template_has_no_reasoning_support(self):
+        # template_reasoning_family is gone (#7539 review A): metadata uses the family the request path runs
+        # (svc.family), and for a template the markers are the only signal.
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "chat_template.jinja"
+            path.write_text("{%- for m in messages %}{{ m.role }}: {{ m.content }}\n{%- endfor %}",
+                            encoding="utf-8")
+            template = ChatTemplate(path)
+        self.assertFalse(frontend.template_supports_reasoning(template))
+        self.assertFalse(frontend.template_supports_reasoning(None))
+
+    def test_reasoning_marker_templates_are_supported(self):
+        for rel in ("serve/chat_template.jinja", "tests/data/qwen4/chat_template.jinja",
+                    "tests/data/hy4/chat_template.jinja", "serve/fixtures/hy4_flash/chat_template.jinja",
+                    "tests/data/inkling/chat_template.jinja", "tests/data/ling32/chat_template.jinja",
+                    "tests/data/nemochonk/chat_template.jinja",
+                    "serve/fixtures/deepseek41/chat_template.jinja"):
+            with self.subTest(template=rel):
+                self.assertTrue(frontend.template_supports_reasoning(ChatTemplate(ROOT / rel)))

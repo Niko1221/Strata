@@ -371,6 +371,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             continuation_of, CONTINUE_KEY)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
+from serve import frontend  # noqa: E402
 from serve.hy4_flash_pictures import Hy4FlashPictures
 from serve import runconfig  # noqa: E402
 from serve import expert_heat  # noqa: E402
@@ -9152,6 +9153,39 @@ def body_limit() -> int:
     return mib << 20 if mib > 0 else CHUNKED_BODY_MAX
 
 
+# Reasoning levels each family's server path can tell apart come from each
+# family/dialect's own effort definitions through serve.frontend.
+def model_reasoning_metadata(svc: Service) -> dict | None:
+    """Reasoning capability and effort levels for /v1/models, or None when the model does not reason."""
+    template = getattr(svc, "template", None)
+    family = getattr(svc, "family", None)                    # the family the request path runs (set_family keeps frontend.use_family in step); never re-detected from the template
+    efforts = frontend.reasoning_levels(family) if family else None
+    if efforts is None:                                      # no family, or one this server does not know: the template's own markers decide
+        if not frontend.template_supports_reasoning(template):
+            return None
+        efforts, default = frontend.generic_reasoning_metadata(template)   # #7539: a word template tells low/medium/high apart; an enable_thinking-only one does not
+    else:
+        default = frontend.reasoning_default(family)
+    configured = svc.effort_default()                       # #7539: a config or shared Chat effort is the default a request with none gets, so it is what /v1/models reports
+    if configured:
+        try:
+            level = frontend.effort_to_level(configured)
+        except ValueError:
+            level = None
+        if level is not None and level in efforts:
+            default = level
+    caps = getattr(template, "caps", None) or {}
+    parameters = ["reasoning", "reasoning_effort"]
+    if caps.get("supports_tools") and caps.get("supports_tool_calls"):
+        parameters.append("tools")
+    return {
+        "supports_reasoning": True,
+        "capabilities": {"reasoning": True, "reasoning_efforts": list(efforts)},
+        "supported_parameters": parameters,
+        "meta": {"llamaswap": {"reasoning": {"supported": True, "efforts": list(efforts), "default": default}}},
+    }
+
+
 def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
         timeout = PEER_STALL_S
@@ -9814,6 +9848,10 @@ def make_handler(svc: Service):
                              "meta": {"n_ctx": ctx, "llamaswap": {"max_output_tokens": cap}},
                              "architecture": {"input_modalities": ["text", "image"] if svc.has_vision() else ["text"],
                                               "output_modalities": ["text"]}}
+                    reasoning = model_reasoning_metadata(svc)
+                    if reasoning:
+                        model["meta"]["llamaswap"].update(reasoning.pop("meta")["llamaswap"])
+                        model.update(reasoning)
                     if not loaded and (svc.idle_unload_s or getattr(svc.engine, "unloaded", False)):
                         model["status"] = {"value": "unloaded"}   # like llama-server's router: listed, loads on use
                         loaded = True
