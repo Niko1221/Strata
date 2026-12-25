@@ -2133,6 +2133,7 @@ void Engine::alloc_row_scratch(size_t T) {
 // Routed-expert storage: FULL (exact copy of Section 4 in VRAM) when the budget allows, else a POOL of uniform slots.
 // ---------------------------------------------------------------------------------------------
 void Engine::setup_experts() {
+    CK(ncx::reserve_expert_verify() ? cudaSuccess : cudaErrorMemoryAllocation);
     if (peer_dev >= 0) {
         setup_experts_peer();
         if (!peer_pool) return;
