@@ -40,11 +40,13 @@ import urllib.error
 import urllib.request
 
 from serve import lifeline
+from serve import tool_route
 
 PROTOCOL = "2025-06-18"               # the MCP revision Strata asks for; the server's answer is used as given
 # image_results: None = not set in the config, which means on when the loaded model has a picture reader (#2343, the owner's rule
 # that every picture-capable model reads pictures by default); true / false in the config decide it (resolve_image_results)
-DEFAULTS = {"timeout_s": 60.0, "max_result_chars": 20000, "max_rounds": 8, "start_timeout_s": 120.0, "image_results": None}
+DEFAULTS = {"timeout_s": 60.0, "max_result_chars": 20000, "max_rounds": 8, "start_timeout_s": 120.0, "image_results": None,
+            "tool_routing": "off"}   # auto: offer a turn only the servers it can use (serve/tool_route.py); off: all (default)
 
 
 def resolve_image_results(settings: dict, has_picture_reader: bool) -> bool:
@@ -597,6 +599,10 @@ class McpHub:
         self.servers = {name: McpServer(name, cfg, self.settings) for name, cfg in servers.items()}
         self.threads: list[threading.Thread] = []
         self._routes: dict[str, tuple[McpServer, str]] = {}
+        # per-conversation tool sets (serve/tool_route.py): a conversation keeps what it was already offered
+        self._route_state: collections.OrderedDict[str, set] = collections.OrderedDict()
+        self._route_lock = threading.Lock()
+        self._last_route: tuple[str, tuple[str, ...]] | None = None
 
     def start(self, wait: bool = False):
         """Start every server on its own thread (npx may download a package first: that must not delay the chat)."""
@@ -630,17 +636,35 @@ class McpHub:
         self._routes = out
         return out
 
-    def template_tools(self, exclude=()) -> list[dict]:
+    def template_tools(self, exclude=(), messages=None) -> list[dict]:
         """The tools in the chat template's form ({name, description, parameters}); `exclude`: names the request
-        brought itself (those win)."""
+        brought itself (those win).  `messages`: the conversation, so a turn with ``tool_routing: "auto"`` is offered
+        only the servers it can use (serve/tool_route.py); left out, or with routing off (the default), every server
+        is offered as before.  Per-conversation routing state is guarded by a lock (the HTTP server is threaded)."""
+        routes = self.routes()
+        mode = os.environ.get("STRATA_TOOL_ROUTING") or self.settings.get("tool_routing") or "off"
+        with self._route_lock:
+            allowed = tool_route.pick(list(self.servers), messages, mode, self._route_state)
+            kept = tuple(sorted({s.name for s, _t in routes.values() if s.name in allowed})) if allowed is not None else ()
+            state_key = (str(mode), kept) if allowed is not None else None
+            changed = allowed is not None and self._last_route != state_key
+            if changed:
+                self._last_route = state_key
         out = []
-        for name, (s, tool) in self.routes().items():
+        for name, (s, tool) in routes.items():
             if name in exclude:
+                continue
+            if allowed is not None and s.name not in allowed:
                 continue
             t = next(x for x in s.tools if x["name"] == tool)
             schema = t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {}
             out.append({"name": name, "description": str(t.get("description") or t.get("title") or ""),
                         "parameters": schema or {"type": "object", "properties": {}}})
+        if changed:
+            hidden = sorted({s.name for s, _t in routes.values()} - set(kept))
+            print(f"[strata] tool route: {len(out)} of {len(routes)} tools offered, servers "
+                  f"{', '.join(kept) or '(none)'}"
+                  + (f"; left out {', '.join(hidden)}" if hidden else ""), file=sys.stderr, flush=True)
         return out
 
     def openai_tools(self) -> list[dict]:
@@ -738,7 +762,7 @@ def servers_from(block, where: str) -> dict[str, dict]:
 
 
 def settings_from(cfg: dict) -> dict:
-    """The run config's optional `"mcp"` block: timeout_s, max_result_chars, max_rounds, start_timeout_s, image_results."""
+    """The run config's optional `"mcp"` block: timeout_s, max_result_chars, max_rounds, start_timeout_s, image_results, tool_routing."""
     out = {}
     for key, value in (cfg.get("mcp") or {}).items():
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
@@ -754,6 +778,10 @@ def settings_from(cfg: dict) -> dict:
             if not number or value != int(value) or value < 1:
                 raise SystemExit(f"[strata] config mcp.{key}={value!r}: expected a positive integer")
             out[key] = int(value)
+        elif key == "tool_routing":
+            if not isinstance(value, str) or value.strip().lower() not in ("auto", "off"):
+                raise SystemExit(f"[strata] config mcp.{key}={value!r}: expected 'auto' or 'off'")
+            out[key] = value.strip().lower()
         else:
             print(f"[strata] config mcp.{key}={value!r}: unknown key, ignored", flush=True)
     return out
