@@ -20,6 +20,8 @@
 #define NCX_CPU_PAUSE() _mm_pause()
 #if defined(_MSC_VER)
 #include <intrin.h>
+#elif defined(__GNUC__) || defined(__clang__)
+#include <cpuid.h>
 #endif
 #else
 #define NCX_CPU_PAUSE() std::this_thread::yield()
@@ -179,6 +181,14 @@ bool cpu_has(const char* what) {
         return avx2 && zmm && ((r7[1] >> 16) & 1) && ((r7[1] >> 30) & 1) && ((r7[1] >> 31) & 1) && ((r7[1] >> 17) & 1) &&
                ((r7[1] >> 8) & 1);
     if (!std::strcmp(what, "avx512vnni")) return cpu_has("avx512") && ((r7[2] >> 11) & 1) && ((r7[2] >> 1) & 1);
+    if (!std::strcmp(what, "avxvnni")) {
+        if (!avx2) return false;
+        int r0[4], r7_1[4];
+        __cpuid(r0, 0);
+        if (r0[0] < 7 || r7[0] < 1) return false;
+        __cpuidex(r7_1, 7, 1);
+        return ((r7_1[0] >> 4) & 1) != 0;
+    }
     return false;
 #elif defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
     __builtin_cpu_init();
@@ -191,6 +201,15 @@ bool cpu_has(const char* what) {
                __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
     if (!std::strcmp(what, "avx512vnni"))
         return cpu_has("avx512") && __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("avx512vbmi");
+    if (!std::strcmp(what, "avxvnni")) {
+        if (!cpu_has("avx2")) return false;
+        unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (__get_cpuid_max(0, nullptr) < 7) return false;
+        __cpuid_count(7, 0, eax, ebx, ecx, edx);
+        if (eax < 1) return false;
+        __cpuid_count(7, 1, eax, ebx, ecx, edx);
+        return ((eax >> 4) & 1u) != 0;
+    }
     return false;
 #else
     (void)what;
@@ -226,9 +245,10 @@ struct NcxCpuExpertPool::Impl {
     std::unique_ptr<std::atomic<int>[]> p1_left;   // per job
     int p1_cap = 0;
 
-    // int8 activation mode (S2_E8P / S3_K kernels that take QAct)
+    // int8 activation mode (S2_E8P / S3_K / MXFP4 kernels that take QAct)
     RowsDotQFn qdot = nullptr;
     bool use_q = false;
+    bool allow_avxvnni = true;
     uint8_t s3perm[64] = {};     // S3_K activation order of the active int8 kernels
     struct QBuf {
         std::vector<int8_t> qn, qs, qm;
@@ -390,6 +410,7 @@ NcxCpuExpertPool::NcxCpuExpertPool(int threads, const uint8_t* e8p) : p_(new Imp
     const char* force = std::getenv("NCX_CPU_ISA");
     if (!(force && force_isa(force))) {
         if (!force_isa("avx512") && !force_isa("avx2") && !force_isa("avx1")) force_isa("scalar");
+        if (I.dot == rows_dot_avx2) I.allow_avxvnni = true;
     }
     if (const char* s = std::getenv("NCX_CPU_INT8")) set_int8(std::atoi(s) != 0);
     if (const char* s = std::getenv("NCX_CPU_GROUP")) I.group = std::atoi(s) != 0;
@@ -413,10 +434,15 @@ bool NcxCpuExpertPool::force_isa(const char* name) {
     if (!std::strcmp(name, "scalar")) { I.dot = rows_dot_scalar; I.dotm = rows_dot_m_scalar; I.post = post128_scalar; I.isa_name = "scalar"; I.use_q = false; return true; }
 #if defined(NCX_CPUX_HAVE_X86)
     if (!std::strcmp(name, "avx2") && cpu_has("avx2")) {
-        I.dot = rows_dot_avx2; I.dotm = rows_dot_m_avx2; I.post = post128_avx2; I.isa_name = "avx2"; I.use_q = false; return true;
+        I.dot = rows_dot_avx2; I.dotm = rows_dot_m_avx2; I.post = post128_avx2; I.isa_name = "avx2"; I.use_q = false; I.allow_avxvnni = false; return true;
     }
+#if defined(NCX_CPUX_HAVE_AVXVNNI)
+    if (!std::strcmp(name, "avxvnni") && cpu_has("avxvnni")) {
+        I.dot = rows_dot_avx2; I.dotm = rows_dot_m_avx2; I.post = post128_avx2; I.isa_name = "avxvnni"; I.use_q = false; I.allow_avxvnni = true; return true;
+    }
+#endif
     if (!std::strcmp(name, "avx512") && cpu_has("avx512")) {
-        I.dot = rows_dot_avx512; I.dotm = rows_dot_m_avx512; I.post = post128_avx512; I.isa_name = "avx512"; return true;
+        I.dot = rows_dot_avx512; I.dotm = rows_dot_m_avx512; I.post = post128_avx512; I.isa_name = "avx512"; I.use_q = false; return true;
     }
     if ((!std::strcmp(name, "avx1") || !std::strcmp(name, "avx")) && cpu_has("avx1")) {
         I.dot = rows_dot_avx1; I.dotm = rows_dot_m_avx1; I.post = post128_avx1; I.isa_name = "avx1"; I.use_q = false; return true;
@@ -434,7 +460,14 @@ bool NcxCpuExpertPool::set_int8(bool on) {
         for (int p = 0; p < 64; ++p) I.s3perm[p] = (uint8_t)s3_perm_elem(p);
         I.use_q = true;
     } else if (on && I.dot == rows_dot_avx2) {
-        I.qdot = rows_dot_q_avx2;
+#if defined(NCX_CPUX_HAVE_AVXVNNI)
+        if (I.allow_avxvnni && cpu_has("avxvnni")) {
+            I.qdot = rows_dot_q_avxvnni;
+        } else
+#endif
+        {
+            I.qdot = rows_dot_q_avx2;
+        }
         for (int p = 0; p < 64; ++p) I.s3perm[p] = (uint8_t)s3_perm_elem_avx2(p);
         I.use_q = true;
     }

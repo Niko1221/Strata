@@ -132,9 +132,10 @@ void acc_err(Err& e, const float* y, const double* r) {
     e.maxrel_l2 = std::max(e.maxrel_l2, d > 0 ? std::sqrt(n / d) : 0.0);
 }
 
-// "avx512q" = avx512 + int8 activations
+// "avx512q" = avx512 + int8 activations; "avxvnniq" = avx2 + AVX-VNNI int8 activations
 bool select_isa(ncx::NcxCpuExpertPool& pool, const char* isa) {
     if (!std::strcmp(isa, "avx512q")) return pool.force_isa("avx512") && pool.set_int8(true);
+    if (!std::strcmp(isa, "avxvnniq")) return pool.force_isa("avxvnni") && pool.set_int8(true);
     if (!std::strcmp(isa, "avx2q")) return pool.force_isa("avx2") && pool.set_int8(true);
     pool.set_int8(false);
     return pool.force_isa(isa);
@@ -278,9 +279,9 @@ int main(int argc, char** argv) {
 
     // ---- accuracy per ISA ----
     int fails = 0;
-    const char* isas[] = {"scalar", "avx1", "avx2", "avx512", "avx2q", "avx512q"};
+    const char* isas[] = {"scalar", "avx1", "avx2", "avx512", "avx2q", "avxvnniq", "avx512q"};
     std::vector<float> ycpu((size_t)NA * L);
-    std::vector<float> ybest;
+    std::vector<float> ybest, yavx2q;
     std::string best_isa;
     {
         ncx::NcxCpuExpertPool pool(std::min(16, std::max(1, (int)std::thread::hardware_concurrency())), pk.e8p);
@@ -322,6 +323,14 @@ int main(int argc, char** argv) {
             }
             if (!qmode) ybest = ycpu;
             if (!qmode) best_isa = isa;
+            if (!std::strcmp(isa, "avx2q")) yavx2q = ycpu;
+            if (!std::strcmp(isa, "avxvnniq") && !yavx2q.empty()) {
+                size_t qdiff = 0;
+                for (size_t i = 0; i < ycpu.size(); ++i) if (std::memcmp(&ycpu[i], &yavx2q[i], 4) != 0) ++qdiff;
+                std::printf("%-8s bit-exact parity vs avx2q: %zu / %zu floats differ  %s\n", isa, qdiff, ycpu.size(),
+                            qdiff ? "FAIL" : "PASS");
+                if (qdiff) ++fails;
+            }
         }
         // stress: many small runs with random job subsets (pool hand-over races would show as wrong or missing y)
         if (stress > 0 && select_isa(pool, best_isa.c_str())) {
@@ -467,7 +476,7 @@ int main(int argc, char** argv) {
     std::printf("%-7s %3s %-10s %5s %10s %10s %10s\n", "isa", "thr", "mode", "n", "ms/run", "experts/s", "GiB/s");
     for (int T : thr) {
         ncx::NcxCpuExpertPool pool(T, pk.e8p);
-        for (const char* isa : {"avx512q", "avx512", "avx2q", "avx2", "avx1"}) {
+        for (const char* isa : {"avx512q", "avx512", "avxvnniq", "avx2q", "avx2", "avx1"}) {
             if (!select_isa(pool, isa)) continue;
             // whole bench set in one run()
             auto jobs = make_jobs(bench_ids, bench_ptr, zb.data(), L, yb.data());
