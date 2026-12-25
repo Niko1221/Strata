@@ -1326,6 +1326,7 @@ struct Options {
     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
     /// continues in slot <slot> of the batch windows (`BT <slot> <id>` lines, then `BDONE <slot> ...`).
     int batch = 0;
+    std::vector<int64_t> slot_contexts;   // --slot-contexts: per-slot contexts (implies --batch = size; empty = uniform --max-context)
     /// The --batch slots in this many groups pipelined through the stages of a layer split (stage k
     /// runs one group while stage k+1 runs another).  1 = every slot in one window, stage after stage.
     int batch_groups = 1;
@@ -4679,6 +4680,18 @@ int main(int argc, char** argv) {
         else if (a == "--spec") o.spec = std::atoi(next("--spec"));
         else if (a == "--batch") o.batch = std::atoi(next("--batch"));
         else if (a == "--slots") o.batch = std::atoi(next("--slots"));   // the same as --batch
+        else if (a == "--slot-contexts") {
+            o.slot_contexts.clear();
+            const std::string sv = next("--slot-contexts");
+            size_t sp = 0;
+            while (sp <= sv.size()) {
+                const size_t sq = sv.find(',', sp);
+                const std::string st = sv.substr(sp, sq == std::string::npos ? std::string::npos : sq - sp);
+                if (!st.empty()) o.slot_contexts.push_back(std::atoll(st.c_str()));
+                if (sq == std::string::npos) break;
+                sp = sq + 1;
+            }
+        }
         else if (a == "--trim-stage-weights") { o.trim_stage_weights = true; o.trim_stage_flag = 1; }
         else if (a == "--batch-groups") {
             const char* bgv = next("--batch-groups");
@@ -4948,6 +4961,14 @@ int main(int argc, char** argv) {
             return 2;
         }
         }
+    }
+    if (!o.slot_contexts.empty()) {
+        if (o.batch != 0 && o.batch != (int) o.slot_contexts.size())
+            std::fprintf(stderr, "strata generate: WARNING: --slot-contexts has %d entries, overriding --batch %d\n",
+                         (int) o.slot_contexts.size(), o.batch);
+        o.batch = (int) o.slot_contexts.size();
+        for (const int64_t c : o.slot_contexts)
+            if (c > o.max_context) o.max_context = c;
     }
     {   // --ram-keep-gib W (or STRATA_RAM_KEEP_GIB, for a program that cannot pass the flag; the flag wins): the RAM to leave free.  It also
         // raises the headroom of the explicit RAM modes (--resident-budget-gib, --resident-experts) to at least W, unless
@@ -10282,8 +10303,15 @@ int main(int argc, char** argv) {
                     total += strata::core::session_kv_host_bytes(g, o.max_context, stages[i]->lb, stages[i]->le);
                 return total;
             }();
-            const uint64_t slot_host = strata::program::batch_direct_slot::resolve_slot_host_kv_bytes(
+            uint64_t slot_host = strata::program::batch_direct_slot::resolve_slot_host_kv_bytes(
                 batch_direct_slot, (uint64_t) strata::core::qsa_kv_host_bytes(), analytic_slot_host);
+            // --slot-contexts: the slots' sessions pin their own context, so the average share of --max-context is the figure
+            if (!o.slot_contexts.empty() && o.max_context > 0 && o.batch > 0) {
+                int64_t ctx_sum = 0;
+                for (int b = 0; b < o.batch; ++b)
+                    ctx_sum += o.slot_contexts[(size_t) std::min(b, (int) o.slot_contexts.size() - 1)];
+                slot_host = (uint64_t) ((double) slot_host * (double) ctx_sum / ((double) o.max_context * (double) o.batch));
+            }
             strata::core::detail::HostMemory hm;
             if (reserve_gib > 0.0 && slot_host > 0 && strata::core::detail::host_available_memory(hm)) {
                 // (the arena holds every expert once: each layer's blobs at that layer's size)
@@ -10335,8 +10363,8 @@ int main(int argc, char** argv) {
             }
         }
         const char* slim_env = ::strata::program::RuntimeConfig::value("STRATA_SLOT_SLIM");
-        const bool slot_slim = strata::program::slot_slim_enabled(slim_env) ||
-                               ((slim_env == nullptr || slim_env[0] == '\0') && !batch_direct_slot && o.batch >= 2);
+        bool slot_slim = strata::program::slot_slim_enabled(slim_env) ||
+                         ((slim_env == nullptr || slim_env[0] == '\0') && !batch_direct_slot && o.batch >= 2);
         // STRATA_KQP_PARALLEL=1 (CUDA single-GPU): enable zero-copy D2D slot transfers + checkpoint pooling by default
         // (respecting explicit user overrides) so C8..C64 slot admissions never round-trip through host RAM.
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -10375,6 +10403,19 @@ int main(int argc, char** argv) {
             set_r97_dflt("STRATA_SLOT_CKPT_MOVE", "1");
         }
 #endif
+        auto slot_ctx_of = [&](int b) -> int64_t {
+            return (!o.slot_contexts.empty() && b < (int) o.slot_contexts.size()) ? o.slot_contexts[(size_t) b] : o.max_context;
+        };
+        if (!o.slot_contexts.empty() && (batch_direct_slot || slot_kv_elastic || slot_gdn_elastic || slot_slim)) {
+            std::fprintf(stderr, "strata generate: --slot-contexts turns off %s%s%s%s: every slot carves its own session\n",
+                         batch_direct_slot ? "STRATA_BATCH_DIRECT_SLOT " : "", slot_kv_elastic ? "STRATA_SLOT_KV_ELASTIC " : "",
+                         slot_gdn_elastic ? "STRATA_SLOT_GDN_ELASTIC " : "", slot_slim ? "STRATA_SLOT_SLIM " : "");
+            batch_direct_slot = false;
+            batch_direct_slot_skip_mtp_kv = false;
+            slot_kv_elastic = false;
+            slot_gdn_elastic = false;
+            slot_slim = false;
+        }
         uint64_t bytes0 = 0;
         struct SlotKvVmmScope {
             bool on = false;
@@ -10418,6 +10459,10 @@ int main(int argc, char** argv) {
                 slot_cfg.borrow_scratch = true;
                 slot_cfg.scratch_owner = nullptr;
                 slot_cfg_ptr = &slot_cfg;
+            }
+            if (!o.slot_contexts.empty() && use_shared_k) {
+                std::fprintf(stderr, "strata generate: WARNING: --slot-contexts is ignored: STRATA_SHARED_KV_POOL sizes every slot from the stage session\n");
+                o.slot_contexts.clear();
             }
             const uint64_t full_bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi, nullptr);
             const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi, slot_cfg_ptr);
@@ -10539,15 +10584,17 @@ int main(int argc, char** argv) {
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
-                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi, slot_cfg_ptr) == 0) {
+                const int64_t ctx_b = slot_ctx_of(b);
+                const uint64_t bytes_b = strata::core::session_bytes(g, ctx_b, K, lo, hi, slot_cfg_ptr);
+                if (cudaMalloc(&buf, bytes_b) != cudaSuccess || strata::core::session_init(g, ctx_b, K, buf, *u, lo, hi, slot_cfg_ptr) == 0) {
                     strata::core::session_release(*u);
                     cudaGetLastError();
                     if (buf != nullptr) cudaFree(buf);
                     size_t fb = 0, tb = 0;
                     cudaMemGetInfo(&fb, &tb);
                     std::fprintf(stderr, "strata generate: WARNING: --batch %d: slot %d's session does not fit on CUDA%d "
-                                         "(%.2f GiB each, %.2f GiB free); %d slot%s\n", o.batch, b, dev,
-                                 (double) bytes / 1073741824.0, (double) fb / 1073741824.0, b, b == 1 ? "" : "s");
+                                         "(%.2f GiB, ctx %lld, %.2f GiB free); %d slot%s\n", o.batch, b, dev,
+                                 (double) bytes_b / 1073741824.0, (long long) ctx_b, (double) fb / 1073741824.0, b, b == 1 ? "" : "s");
                     fit = b;
                     break;
                 }
@@ -10589,6 +10636,11 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: --batch: %d slot sessions on CUDA%d (%.2f GiB each); %.2f GiB free\n",
                              (int) bslot_ss[k].size(), dev, (double) bytes / 1073741824.0, (double) fb / 1073741824.0);
             }
+        if (k == 0 && !o.slot_contexts.empty()) {
+            std::fprintf(stderr, "strata generate: --batch %d: slot contexts", (int) std::max(fit, 0));
+            for (int b = 0; b < fit; ++b) std::fprintf(stderr, " %lld", (long long) slot_ctx_of(b));
+            std::fprintf(stderr, "\n");
+        }
         }
         auto release_bslot_tail = [&](size_t keep_n) {
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -10612,6 +10664,7 @@ int main(int argc, char** argv) {
             release_bslot_tail(0);
             if (batch_direct_slot) bslot_bufs.clear();
             bslot_ss.clear();
+            o.slot_contexts.clear();
             if (slot_kv_elastic || slot_gdn_elastic) {
                 slot_kv_elastic = false;
                 slot_gdn_elastic = false;
@@ -10630,12 +10683,15 @@ int main(int argc, char** argv) {
                 fit = n;
             }
             o.batch = fit;
+            if (!o.slot_contexts.empty() && (int) o.slot_contexts.size() > o.batch) o.slot_contexts.resize((size_t) o.batch);
             resolve_groups_auto();   // (the slots that fit may not be the ones asked for)
             if (o.batch_groups > 1 && o.batch % o.batch_groups != 0) o.batch_groups = 1;
             // the sessions' VRAM is the expert cache's: say what it costs (docs/BATCHING.md has the measured trade)
+            double slot_vram = 0.0;
+            for (int b = 0; b < o.batch; ++b)
+                slot_vram += (double) strata::core::session_bytes(g, slot_ctx_of(b), K, 0, multi_gpu ? split_at[0] : -1, nullptr);
             std::fprintf(stderr, "strata generate: --batch %d: the slot sessions take %.2f GiB of VRAM on CUDA0 that the "
-                                 "expert cache would otherwise hold\n", o.batch,
-                         (double) bytes0 * o.batch / 1073741824.0);
+                                 "expert cache would otherwise hold\n", o.batch, slot_vram / 1073741824.0);
         }
     }
     if (batch_direct_slot) {
@@ -22517,6 +22573,8 @@ int main(int argc, char** argv) {
 #endif  // STRATA_RTX30_CUDA
             uint64_t caps = 0;             ///< Verifier::graphs_made() then (a round across a capture is not timed)
             int64_t p = 0;                 ///< its position
+            int64_t ctx = 0;               ///< its context length (--slot-contexts; o.max_context when not given)
+            void reset() { const int64_t k = ctx; *this = BSlot{}; ctx = k; }   // clear the slot, keep its context
             int64_t produced = 0, max_new = 0;
             int64_t drafts_off = 0, drafts_acc = 0;   ///< --batch-mtp: the proposals its windows checked / kept since the admission (BDONE's drafts=, #5890)
             strata::core::SlotHold hold;   ///< GEN / BGEN hold=N:ID (the server's thinking budget): the slot ends with BDONE "hold" after N emitted tokens unless ID came first
@@ -22566,6 +22624,8 @@ int main(int argc, char** argv) {
             double rd_ms = 0.0;
         };
         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
+        for (size_t b = 0; b < bs.size(); ++b)
+            bs[b].ctx = (!o.slot_contexts.empty() && b < o.slot_contexts.size()) ? o.slot_contexts[b] : o.max_context;
         uint64_t next_batch_gen = 1;
         uint64_t slot_cache_clock = 0;
         // STRATA_BATCH_DF2_DEFER=0: every round drafts for every slot, spare rows or not (the first measurement's behaviour, for the A/B)
@@ -23915,7 +23975,7 @@ int main(int argc, char** argv) {
                         BSlot& q = bs[b];
                         const int room = (int) std::min<int64_t>(
                             std::max<int64_t>(0, strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1),
-                            std::max<int64_t>(0, (int64_t) o.max_context - q.p - 2));
+                            std::max<int64_t>(0, (int64_t) q.ctx - q.p - 2));
                         int ex = q.draft_ready ? std::min({per_slot_cap, q.n_drafts, room}) : 0;
                         if (batch_sfx_on && share >= 2 && room >= 2) {
                             const int max_sx = std::min({share, room, (int) q.draft.size() - 1});
@@ -23954,7 +24014,7 @@ int main(int argc, char** argv) {
                     const int share = spare / nact + (k < spare % nact ? 1 : 0);
                     const int room_cap = (int) std::min<int64_t>(
                         std::max<int64_t>(0, strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1),
-                        std::max<int64_t>(0, (int64_t) o.max_context - q.p - 2));
+                        std::max<int64_t>(0, (int64_t) q.ctx - q.p - 2));
                     const int max_sfx = std::min({share, room_cap, (int) q.draft.size() - 1});
 
                     // 1) Probe SuffixDrafter (reusing cached post-verdict probe when available -> 1 propose/round)
@@ -23972,7 +24032,7 @@ int main(int argc, char** argv) {
                     const int df2_max = q.df2_skipped ? 0 : strata::program::batch_groups::df2_extra_rows(
                         spare, nact, k, (int) strata::core::Dflash2Drafter::kDrafts, configured,
                         strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1,
-                        (int64_t) o.max_context - q.p - 2, df2_cap);
+                        (int64_t) q.ctx - q.p - 2, df2_cap);
                     int df2_want = df2_max;
 #if defined(STRATA_HAVE_DFLASH2)
                     if (q.draft_ready && !slot_df2[b]->ensure_drafts(df2_max, q.draft.data(), q.dprob.data(), err)) return false;
@@ -24131,7 +24191,7 @@ int main(int argc, char** argv) {
                 } else if (metal_spec_batch) {
                     extra = b < (int) (sizeof metal_extra / sizeof metal_extra[0]) ? metal_extra[b] : 0;
                 } else if (kqp_ring_batch_mtp) {
-                    const int64_t ctx_rem = std::max<int64_t>(0, (int64_t) o.max_context - q.p - 2);
+                    const int64_t ctx_rem = std::max<int64_t>(0, (int64_t) q.ctx - q.p - 2);
                     const int cap_e = (int) std::min<int64_t>(kqp_spec_budget, ctx_rem);
                     if (cap_e > 0 && q.draft_ready) {
                         extra = std::min(cap_e, std::max(1, q.n_drafts));
@@ -24148,7 +24208,7 @@ int main(int argc, char** argv) {
                 } else if (kqp_batch_sfx_on && kqp_spec_budget > 0) {
                     const int64_t rem_tok = std::min<int64_t>(
                         std::max<int64_t>(0, strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1),
-                        std::max<int64_t>(0, (int64_t) o.max_context - q.p - 2));
+                        std::max<int64_t>(0, (int64_t) q.ctx - q.p - 2));
                     const int cap_e = (int) std::min<int64_t>(kqp_spec_budget, rem_tok);
                     if (cap_e > 0) {
                         const BatchSfxProbe& pr = probe_batch_sfx(b, cap_e);
@@ -24750,7 +24810,7 @@ int main(int argc, char** argv) {
                     kp = slot_windows[(size_t) b].greedy({b, sl.req_gen, sl.p, sl.x}, verified, [&](int k) {
                         return !sl.stop &&
                             std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i+k-1]) == o.eos_ids.end() &&
-                            sl.produced+k+1 <= strata::core::slot_cap(sl.max_new, sl.hold) && sl.p+k+2 <= o.max_context;
+                            sl.produced+k+1 <= strata::core::slot_cap(sl.max_new, sl.hold) && sl.p+k+2 <= sl.ctx;
                     });
                     if (!kp) {
                         std::printf("ERR linear batch source or row count\n");
@@ -24758,7 +24818,7 @@ int main(int argc, char** argv) {
                     }
                 } else while ((batch_mtp || any_multi_row || metal_spec_batch) && kp < nrow[a] && outb[i + kp - 1] == tok[i + kp] && !sl.stop &&
                        std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i + kp - 1]) == o.eos_ids.end() &&
-                       sl.produced + kp + 1 <= strata::core::slot_cap(sl.max_new, sl.hold) && sl.p + kp + 2 <= o.max_context)
+                       sl.produced + kp + 1 <= strata::core::slot_cap(sl.max_new, sl.hold) && sl.p + kp + 2 <= sl.ctx)
                     ++kp;
                 keep[b] = kp;
             }
@@ -24904,7 +24964,7 @@ int main(int argc, char** argv) {
                     const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                     : strata::core::slot_hold_reached(sl.hold, sl.produced, sl.max_new) ? "hold"
-                                    : sl.p + 2 > o.max_context ? "length" : nullptr;
+                                    : sl.p + 2 > sl.ctx ? "length" : nullptr;
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
@@ -25589,7 +25649,7 @@ int main(int argc, char** argv) {
                 if (sl.fly > 0 && (left < 0 || sl.stop || (sl.rd_ck >= 0 && p1 >= sl.rd_ck))) return 0;
                 // (cap: the rows a window may hold for this slot, its first one included)
                 auto rd_rows = [&](int cap) -> int {
-                    int64_t f = std::min<int64_t>((int64_t) cap - 1, std::min<int64_t>(left, (int64_t) o.max_context - p1 - 2));
+                    int64_t f = std::min<int64_t>((int64_t) cap - 1, std::min<int64_t>(left, sl.ctx - p1 - 2));
                     if (sl.pen_n > 0) f = std::min<int64_t>(f, left - 1);
                     if (sl.rd_ck > p1) f = std::min<int64_t>(f, sl.rd_ck - p1 - 1);
                     return (int) std::max<int64_t>(0, f);
@@ -25605,7 +25665,7 @@ int main(int argc, char** argv) {
             if (dr < 0) return -1;
             const int room = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(
                 pmtp_rows_per_slot - 1, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
-                                                          o.max_context - sl.p - 2)));
+                                                          sl.ctx - sl.p - 2)));
             const int nd = dr == 1 && sl.draft_ready ? std::min(sl.n_drafts, room) : 0;
             if (plk && sl.lk_at != sl.p) {   // asked once a position (this runs every turn of the pump while it waits)
                 sl.lk_at = sl.p;
@@ -25823,7 +25883,7 @@ int main(int argc, char** argv) {
                     ++bt_rows;
                     ++pipe_rows;
                     const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
-                                    : sl.p + 1 > o.max_context ? "length" : nullptr;
+                                    : sl.p + 1 > sl.ctx ? "length" : nullptr;
                     if (fin != nullptr) {
                         ends(fin);
                         continue;
@@ -25844,7 +25904,7 @@ int main(int argc, char** argv) {
                     strata::core::slot_hold_emitted(sl.hold, (int64_t) y);
                     const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                     : strata::core::slot_hold_reached(sl.hold, sl.produced, sl.max_new) ? "hold"
-                                    : sl.p + 2 > o.max_context ? "length" : nullptr;
+                                    : sl.p + 2 > sl.ctx ? "length" : nullptr;
                     sl.ids.push_back(G.tok[blk.f + j]);
                     if (fin != nullptr) {
                         ends(fin);
@@ -25863,7 +25923,7 @@ int main(int argc, char** argv) {
                 // (it ended: no more drafts for it.  STRATA_SLOT_READ: its drafter still catches up on the rows this
                 // window kept, so the conversation's next turn - read in this slot - finds every cell of the draft
                 // layer's K/V; not at the context's end, where the chain's step would have no cell)
-                if (!sl.active && !(slot_read && blk.ended && G.pos[blk.f] + blk.n + 2 <= o.max_context)) continue;
+                if (!sl.active && !(slot_read && blk.ended && G.pos[blk.f] + blk.n + 2 <= sl.ctx)) continue;
                 const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) blk.b]->device());
                 sl.draft_ready = false;
                 // row t pairs with the token at the next position: the window's picks, or - prompt rows - the prompt's
@@ -26025,7 +26085,7 @@ int main(int argc, char** argv) {
                     const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                     : strata::core::slot_hold_reached(sl.hold, sl.produced, sl.max_new) ? "hold"
-                                    : sl.p + 2 > o.max_context ? "length" : nullptr;
+                                    : sl.p + 2 > sl.ctx ? "length" : nullptr;
                     sl.ids.push_back(sl.x);
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
@@ -26447,7 +26507,7 @@ int main(int argc, char** argv) {
                             // its drafts, as pmtp_plan decided them just above: the lookup's or the draft layer's
                             const int nd = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(
                                 sl.w_n, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
-                                                          o.max_context - sl.p - 2)));
+                                                          sl.ctx - sl.p - 2)));
                             for (int j = 0; j < nd; ++j) {
                                 G.rows[G.S] = b;
                                 G.tok[G.S] = sl.w_lk ? sl.lk_tok[(size_t) j] : sl.draft[(size_t) j];
@@ -27532,9 +27592,16 @@ int main(int argc, char** argv) {
             req_imgs.clear();
             if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
             // #6493: validate prompt + max_new before writing mrope_host (overflow-safe).
-            if (n < 0 || max_new < 0 || o.max_context < 8 || n > o.max_context - 8 || max_new > o.max_context - 8 - n) {
-                std::printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%lld)\n", (long long) n,
-                            (long long) max_new, (long long) o.max_context);
+            // --slot-contexts: a BGEN names its slot, whose session is only ctx cells long; the refusal says BGEN:
+            // so the server takes the slot back and retries the next one (issue #1994's refusal path).
+            const int64_t req_ctx = (admit_slot >= 0 && (size_t) admit_slot < bs.size()) ? bs[(size_t) admit_slot].ctx : o.max_context;
+            if (n < 0 || max_new < 0 || req_ctx < 8 || n > req_ctx - 8 || max_new > req_ctx - 8 - n) {
+                if (admit_slot >= 0)
+                    std::printf("ERR BGEN: slot %d: prompt (%lld tokens) + max_new (%lld) exceeds the slot's context (%lld)\n",
+                                admit_slot, (long long) n, (long long) max_new, (long long) req_ctx);
+                else
+                    std::printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%lld)\n", (long long) n,
+                                (long long) max_new, (long long) req_ctx);
                 continue;
             }
             if (geni || !mrope_identity) {
@@ -28031,7 +28098,7 @@ int main(int argc, char** argv) {
                     std::vector<int32_t> held = std::move(sl.ids);
                     held.resize((size_t) rd_from);
                     const bool held_cvec = sl.cvec;
-                    sl = BSlot{};
+                    sl.reset();
                     sl.pad_bias_free = req_bias.empty();
                     sl.ids = std::move(held);
                     sl.checks = std::move(kept);
@@ -28127,7 +28194,7 @@ int main(int argc, char** argv) {
                     std::vector<int32_t> held = std::move(sl.ids);
                     std::vector<ConvCheckpoint> kept = std::move(sl.checks);
                     const bool held_cvec = sl.cvec;
-                    sl = BSlot{};
+                    sl.reset();
                     sl.pad_bias_free = req_bias.empty();
                     sl.ids = std::move(held);
                     sl.checks = std::move(kept);
@@ -30578,7 +30645,7 @@ int main(int argc, char** argv) {
                     for (size_t fi = 0; fi < used.size(); ++fi) {
                         const CoReq* c = used[fi];
                         BSlot& sl = bs[(size_t) c->slot];
-                        sl = BSlot{};
+                        sl.reset();
                         sl.ids.assign(c->ids.begin(), c->ids.end() - 1);
                         sl.checks = std::move(kept_checks[fi]);
                         sl.cached = true;
@@ -30752,7 +30819,7 @@ int main(int argc, char** argv) {
                     }
                     for (const CoReq* c : used) {
                         BSlot& sl = bs[(size_t) c->slot];
-                        sl = BSlot{};
+                        sl.reset();
                         sl.ids.assign(c->ids.begin(), c->ids.end() - 1);
                         sl.cached = true;
                         sl.cached_tick = ++slot_cache_clock;
@@ -30975,7 +31042,7 @@ int main(int argc, char** argv) {
                     }
                     if (can && yielded_ok) {
                         BSlot& sl = bs[(size_t) ys];
-                        sl = BSlot{};
+                        sl.reset();
                         sl.ids = std::move(pre);
                         sl.cached = true;
                         sl.cached_tick = ++slot_cache_clock;
@@ -31845,7 +31912,7 @@ int main(int argc, char** argv) {
                                         fin, (long long) c.ids.size() - 1, (long long) sp.chunk());
                             if (cont) {
                                 BSlot& sl = bs[(size_t) b];
-                                sl = BSlot{};
+                                sl.reset();
                                 sl.pad_bias_free = true;
                                 sl.active = true;
                                 sl.cached_tick = ++slot_cache_clock;
@@ -32283,7 +32350,7 @@ int main(int argc, char** argv) {
                         if (co_ok) {
                             for (const CoReq* c : used) {
                                 BSlot& sl = bs[(size_t) c->slot];
-                                sl = BSlot{};
+                                sl.reset();
                                 sl.ids.assign(c->ids.begin(), c->ids.end() - 1);
                                 sl.cached = true;
                                 sl.cached_tick = ++slot_cache_clock;
@@ -35940,7 +36007,7 @@ int main(int argc, char** argv) {
                     BSlot& sl = bs[(size_t) admit_slot];
                     if (ckpt_pool.on())
                         for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
-                    sl = BSlot{};
+                    sl.reset();
                     sl.pad_bias_free = req_bias.empty();
                     const auto tc2 = Clock::now();   // (the slot's old checkpoints freed)
                     sl.active = true;
