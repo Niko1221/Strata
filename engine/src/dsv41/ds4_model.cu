@@ -55,6 +55,14 @@ extern "C" void ds4_busy_end();
 #include <mach/mach.h>
 #endif
 #include <algorithm>
+#ifdef __linux__
+#include <linux/mempolicy.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <sched.h>
+#include <pthread.h>
+#endif
 #include <array>
 #include <condition_variable>
 #include <deque>
@@ -1864,6 +1872,53 @@ struct Model::Impl {
     bool check_swaps = std::getenv("DS4_CHECK_SWAPS") != nullptr;
     std::vector<float> host_logits;
     std::vector<void*> host_allocs;
+#ifdef __linux__
+    std::vector<std::pair<void*, size_t>> comm_maps;
+    int comm_mode = 0;
+
+    // Require two adjacent GPU pairs on Linux NUMA nodes 0 and 1.
+    bool comm_topology(const Group& G) {
+        if (!uneven4 || G.mem.size() != 4 || g.dim != 5120) return false;
+        for (int i = 0; i < 4; i++) {
+            char bus[32] = {};
+            if (G.mem[i] != i || cudaDeviceGetPCIBusId(bus, sizeof bus, devs[i].id) != cudaSuccess) return false;
+            for (char& c : bus) if (c >= 'A' && c <= 'F') c += 'a' - 'A';
+            int node = -1;
+            std::ifstream(std::string("/sys/bus/pci/devices/") + bus + "/numa_node") >> node;
+            if (node != i / 2) return false;
+        }
+        return true;
+    }
+
+    bool comm_alloc(float*& ptr, size_t count, bool rows) {
+        size_t bytes = count * sizeof(float);
+        if (!bytes || bytes % (2 * sysconf(_SC_PAGESIZE))) return false;
+        auto* p = (char*)mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) return false;
+        // Bind before first touch. The two sender pairs own consecutive halves.
+        unsigned long n0 = 1, n1 = 2, both = 3;
+        bool ok = rows ? (!syscall(SYS_mbind, p, bytes/2, MPOL_BIND, &n0, 64UL, 0) &&
+                          !syscall(SYS_mbind, p + bytes/2, bytes/2, MPOL_BIND, &n1, 64UL, 0))
+                       : !syscall(SYS_mbind, p, bytes, MPOL_INTERLEAVE, &both, 64UL, 0);
+        if (ok) {
+            memset(p, 0, bytes);
+            if (cudaHostRegister(p, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {
+                void* mapped = nullptr;
+                if (cudaHostGetDevicePointer(&mapped, p, 0) == cudaSuccess && mapped == p) {
+                    comm_maps.emplace_back(p, bytes);
+                    ptr = (float*)p;
+                    return true;
+                }
+                cudaHostUnregister(p);
+            }
+            cudaGetLastError();
+        }
+        munmap(p, bytes);
+        return false;
+    }
+
+
+#endif
     std::FILE* dump_h = std::getenv("DS4_DUMP_H") ? std::fopen(std::getenv("DS4_DUMP_H"), "wb") : nullptr;
     // DS4_DUMP_L: (threads) every layer's residual streams as records [layer, p0, T, T x hc x dim floats], window or
     // chunk path (tests: where the two part)
@@ -2209,6 +2264,12 @@ struct Model::Impl {
             if (d.st) cudaStreamDestroy(d.st);
             if (d.ev) cudaEventDestroy(d.ev);
         }
+#ifdef __linux__
+        for (auto& m : comm_maps) {
+            cudaHostUnregister(m.first);
+            munmap(m.first, m.second);
+        }
+#endif
         for (void* p : host_allocs) cudaFreeHost(p);
         for (Layer& l : L)
             for (uint8_t* b : l.host)
@@ -3643,13 +3704,28 @@ struct Model::Impl {
         }
         for (Group& G : groups) {
             G.ar.nm = (int) G.mem.size();
+#ifdef __linux__
+            const char* env = std::getenv("DS4_NUMA_MODE");
+            if (env && groups.size() == 1 && comm_topology(G)) {
+                comm_mode = std::atoi(env) & 6;
+            }
+#endif
+            auto map_ar = [&](float*& dst, size_t count, bool rows) {
+#ifdef __linux__
+                if (comm_mode & 2) {
+                    if (comm_alloc(dst, count, rows)) return true;
+                    fprintf(stderr, "ds4: NUMA allocation fallback\n");
+                }
+#endif
+                return hmap(dst, count, err);
+            };
             G.ar.slots = 4;
             G.ar.stride = (size_t) kWin * g.dim;
-            if (G.ar.nm > 1 && (!hmap(G.ar.data, (size_t) G.ar.nm * G.ar.slots * G.ar.stride, err) ||
+            if (G.ar.nm > 1 && (!map_ar(G.ar.data, (size_t) G.ar.nm * G.ar.slots * G.ar.stride, true) ||
                                 !hmap(G.ar.flags, (size_t) G.ar.nm * G.ar.slots * 32, err)))
                 return false;
             // three members or more: the reduce-scatter's sums and its per-block flags (allreduce)
-            if (G.ar.nm > 2 && (!hmap(G.ar.sums, (size_t) G.ar.slots * G.ar.stride, err) ||
+            if (G.ar.nm > 2 && (!map_ar(G.ar.sums, (size_t) G.ar.slots * G.ar.stride, false) ||
                                 !hmap(G.ar.bflags, (size_t) 2 * G.ar.nm * G.ar.slots * kArBlocks * 8, err)))
                 return false;
             if (G.ar.nm > 1 && &G == &groups[(size_t) devs[(size_t) head_dev].grp] &&
@@ -3659,13 +3735,16 @@ struct Model::Impl {
             G.arb = G.ar;   // (a chunk's: two slots of chunk rows)
             G.arb.slots = 2;
             G.arb.stride = (size_t) chunk * g.dim;
-            if (chunk > 0 && G.arb.nm > 1 && (!hmap(G.arb.data, (size_t) G.arb.nm * G.arb.slots * G.arb.stride, err) ||
+            if (chunk > 0 && G.arb.nm > 1 && (!map_ar(G.arb.data, (size_t) G.arb.nm * G.arb.slots * G.arb.stride, true) ||
                                               !hmap(G.arb.flags, (size_t) G.arb.nm * G.arb.slots * 32, err)))
                 return false;
             if (chunk > 0 && G.arb.nm > 2 &&
-                (!hmap(G.arb.sums, (size_t) G.arb.slots * G.arb.stride, err) ||
+                (!map_ar(G.arb.sums, (size_t) G.arb.slots * G.arb.stride, false) ||
                  !hmap(G.arb.bflags, (size_t) 2 * G.arb.nm * G.arb.slots * kArBlocks * 8, err)))
                 return false;
+#ifdef __linux__
+            G.ar.tuned = G.arb.tuned = (comm_mode & 4) != 0;
+#endif
         }
         if (g.n_mtp > 0) {
             if (!halloc(h_taps, (size_t) tap_cap * g.d_targets.size() * g.dim, err)) return false;
