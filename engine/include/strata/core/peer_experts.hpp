@@ -29,6 +29,9 @@
 
 namespace strata::core {
 
+class WeightTable;
+struct ModelGeometry;
+
 /// multi-GPU: set once at startup when a peer device is configured (--peer-device N).  The mapped host buffers
 /// the peer card writes into are then allocated with cudaHostAllocPortable; without a peer the flag stays off.
 void set_peer_portable(bool on);
@@ -112,6 +115,21 @@ public:
                                    const float* d_x, const int32_t* d_ids, float* d_ymiss);
     /// Reset the bound doorbell sequence word to 0 on the peer stream and wait until visible before the primary launches.
     bool reset_seq_sync(int par);
+    /// Mirror row-parallel dense projection halves onto the peer GPU for NVLink TP=2 (STRATA_PEER_TP=1).
+    bool init_dense_tp(const WeightTable& wt, const ModelGeometry& g, std::string& err);
+    bool dense_tp_active() const { return tp_ready_; }
+    bool tp_recording() const { return tp_rec_active_; }
+    void begin_tp_record(int par);
+    bool end_tp_record(int par, int sel_long, int ar_off, int T, bool ok);
+    bool reset_tp_doorbells(int par);
+    void release_tp_waits(int par);
+    bool launch_tp_window(int par, int sel_long, int ar_off, int T);
+    bool can_tp_gdn_qkvz(int64_t layer) const;
+    bool can_tp_qsa_q(int64_t layer) const;
+    void run_tp_gdn_qkvz(int64_t layer, const void* xq0, void* xil0, bool& il_ready, bool use_il,
+                         float* qkv_dev0, float* z_dev0, int n, void* stream0);
+    void run_tp_qsa_q(int64_t layer, const void* xq0, void* xil0, bool& il_ready, bool use_il,
+                      float* out_dev0, int n, void* stream0);
     bool launch_window(int par, int64_t lb, int64_t le, int T, int k, uint32_t want_flag_start, int G = 1);    bool autonomous() const { return autonomous_; }
     void set_autonomous(bool on) { autonomous_ = on; }
     double gib() const { return cache_.gib(); }
@@ -183,6 +201,47 @@ private:
     };
     std::vector<GraphEntry> graphs_;
     void clear_graphs();
+    struct TpSlice {
+        int type = -1;
+        int n_in = 0;
+        int rows0 = 0;
+        int rows1 = 0;
+        const void* w0 = nullptr;
+        const void* w1 = nullptr;
+    };
+    struct TpLayer {
+        TpSlice gdn_qkv, gdn_z, qsa_q;
+    };
+    struct TpStep {
+        uint32_t seq = 0;
+        int n = 0, kind = 0;   // 0=gdn_qkvz, 1=qsa_q
+        int64_t layer = 0;
+        bool use_il1 = false, use_il2 = false;
+        float *dst1 = nullptr, *dst2 = nullptr;
+    };
+    struct TpGraphEntry {
+        int par = 0, sel_long = 0, ar_off = 0, T = 0;
+        cudaGraphExec_t exec = nullptr;
+    };
+    void free_tp_resources();
+    bool tp_ready_ = false;
+    bool tp_rec_active_ = false;
+    int tp_rec_par_ = 0;
+    uint32_t tp_rec_seq_ = 0;
+    std::vector<TpStep> tp_rec_steps_;
+    std::vector<TpGraphEntry> tp_graphs_;
+    void clear_tp_graphs();
+    void* tp_arena_ = nullptr;
+    std::vector<TpLayer> tp_layers_;
+    cudaStream_t tp_stream_ = nullptr;
+    cudaStream_t tp_rel_primary_ = nullptr;
+    cudaStream_t tp_rel_peer_ = nullptr;
+    uint32_t* tp_flag_[2] = {nullptr, nullptr};   // primary VRAM (polled by primary)
+    uint32_t* tp_seq_[2] = {nullptr, nullptr};    // peer VRAM (polled by peer)
+    void* tp_xq_ = nullptr;
+    void* tp_xil_ = nullptr;
+    float* tp_y0_ = nullptr;
+    float* tp_y1_ = nullptr;
 };
 
 }  // namespace strata::core

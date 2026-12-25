@@ -897,6 +897,7 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
             cudaMemcpyAsync(p2p_seq_, &kMaxSeq, sizeof(uint32_t), cudaMemcpyHostToDevice, p2p_rel_peer_);
             (void) cudaStreamQuery(p2p_rel_peer_);
         }
+        if (peer_ != nullptr && peer_->dense_tp_active()) peer_->release_tp_waits(parity_);
     }
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
@@ -1142,6 +1143,10 @@ bool Verifier::reset_p2p_doorbells(std::string& err) {
     }
     if (peer_ != nullptr && !peer_->reset_seq_sync(parity_)) {
         err = "verify: reset p2p peer seq failed";
+        return false;
+    }
+    if (peer_ != nullptr && peer_->dense_tp_active() && !peer_->reset_tp_doorbells(parity_)) {
+        err = "verify: reset p2p tp doorbells failed";
         return false;
     }
     return true;
@@ -3172,6 +3177,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 if (!q8_attn) quant_in(xm, (int) N);
                 bool gdn_qkvz_fused = false;
+                const bool peer_tp_gdn = peer_ != nullptr && peer_->valid() && peer_->dense_tp_active() &&
+                                         peer_->tp_recording() &&
+                                         !batch_rec_ && !tree_rec_ &&
+#ifdef STRATA_WITH_LOOP
+                                         !loop_on && !has_gdn_l &&
+#endif
+                                         n >= 1 && n <= strata::kernels::kVerifyMaxT;
+                if (peer_tp_gdn && peer_->can_tp_gdn_qkvz(l)) {
+                    peer_->run_tp_gdn_qkvz(l, xq_, xil_, il_ready, g_mmvq_il(),
+                                           qkv + (size_t) tb * C, z_ + (size_t) tb * ZV, n, cs);
+                    gdn_qkvz_fused = true;
+                }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && (STRATA_VERIFY_MAX_T > 16)
                 if (n > 16 && n <= 32 && wqkv->native_type == 8 && wg->native_type == 8) {
                     gdn_qkvz_fused = strata::kernels::native_t32_dense_exact_q8_multi(
@@ -4126,7 +4143,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                   strata::kernels::native_mmvq_il_supported(wq->native_type, n, (int) (NH * 2 * HD));
                 auto q_chain = [&](cudaStream_t ns) -> bool {
                     if (!qsa_qkv_fused) {
-                        if (ns == cs) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
+                        const bool peer_tp_q = peer_ != nullptr && peer_->valid() && peer_->dense_tp_active() &&
+                                               peer_->tp_recording() &&
+                                               !batch_rec_ && !tree_rec_ &&
+#ifdef STRATA_WITH_LOOP
+                                               !loop_on && !has_qsa_l &&
+#endif
+                                               n >= 1 && n <= strata::kernels::kVerifyMaxT && peer_->can_tp_qsa_q(l);
+                        if (ns == cs && peer_tp_q)
+                            peer_->run_tp_qsa_q(l, xq_, xil_, il_ready, g_mmvq_il(), qfull_ + tb * NH * 2 * HD, n, cs);
+                        else if (ns == cs) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
                         else if (q_il) strata::kernels::native_mmvq_il(wq->native_type, wq->native_data, xq_, xil_,
                                                                        qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), n, ns);
                         else native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
@@ -6124,6 +6150,9 @@ bool Verifier::capture(int T, std::string& err) {
 #endif
     std::string rerr;
     tree_rec_ = is_tree;
+    const bool tp_rec = !is_tree && peer_ != nullptr && peer_->valid() && peer_autonomous_ && peer_nvlink_ &&
+                        peer_->dense_tp_active();
+    if (tp_rec) peer_->begin_tp_record(parity_);
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
     const bool ok = record_window(T, cs_, rerr, moe_plan);
 #else
@@ -6132,6 +6161,7 @@ bool Verifier::capture(int T, std::string& err) {
     tree_rec_ = false;
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
+    if (tp_rec) peer_->end_tp_record(parity_, sel_long_, ar_off_ ? 1 : 0, T, ok && ce == cudaSuccess);
     if (!ok) {
         if (graph) cudaGraphDestroy(graph);
         err = rerr;
@@ -6989,6 +7019,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 err = "verify: peer autonomous window launch failed";
                 return false;
             }
+            if (!has_active_tree() && peer_->dense_tp_active())
+                peer_->launch_tp_window(parity_, sel_long_, ar_off_ ? 1 : 0, T);
         }
         cudaGraphExec_t run_exec = has_active_tree()
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
@@ -7013,6 +7045,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 err = "verify: peer autonomous window launch failed";
                 return false;
             }
+            if (!has_active_tree() && peer_->dense_tp_active())
+                peer_->launch_tp_window(parity_, sel_long_, ar_off_ ? 1 : 0, T);
         }
         cudaGraphExec_t run_exec = has_active_tree()
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
@@ -10484,6 +10518,8 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
             err = "verify: peer autonomous window launch failed";
             return false;
         }
+        if (peer_->dense_tp_active())
+            peer_->launch_tp_window(parity_, sl, ar_off_ ? 1 : 0, T);
     }
     fl_ar_ = ar;
     bp_state_.select_solo(/*is_tree=*/false, ar_off_, sl, T);

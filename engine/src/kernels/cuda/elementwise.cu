@@ -444,7 +444,45 @@ __global__ void __launch_bounds__(NT) peer_plan_kernel(
 __global__ void signal_done_kernel(uint32_t* __restrict__ ptr, uint32_t val) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         __threadfence_system();
-        *ptr = val;
+        *(volatile uint32_t*) ptr = val;
+        __threadfence_system();
+    }
+}
+__global__ void push_q8_and_signal_kernel(const uint8_t* __restrict__ xq_src, uint8_t* __restrict__ xq_dst, size_t xq_bytes,
+                                          const uint8_t* __restrict__ xil_src, uint8_t* __restrict__ xil_dst, size_t xil_bytes,
+                                          uint32_t* __restrict__ d_seq, uint32_t seq_val) {
+    const int tid = (int) threadIdx.x;
+    const int step = (int) blockDim.x;
+    if ((xq_bytes & 15u) == 0 && (((uintptr_t) xq_src | (uintptr_t) xq_dst) & 15u) == 0) {
+        const size_t n4 = xq_bytes >> 4;
+        const uint4* s4 = reinterpret_cast<const uint4*>(xq_src);
+        uint4* d4 = reinterpret_cast<uint4*>(xq_dst);
+        for (size_t i = (size_t) tid; i < n4; i += (size_t) step) d4[i] = s4[i];
+    } else {
+        const size_t nw = xq_bytes >> 2;
+        const uint32_t* sw = reinterpret_cast<const uint32_t*>(xq_src);
+        uint32_t* dw = reinterpret_cast<uint32_t*>(xq_dst);
+        for (size_t i = (size_t) tid; i < nw; i += (size_t) step) dw[i] = sw[i];
+        for (size_t i = (nw << 2) + (size_t) tid; i < xq_bytes; i += (size_t) step) xq_dst[i] = xq_src[i];
+    }
+    if (xil_src != nullptr && xil_dst != nullptr && xil_bytes > 0) {
+        if ((xil_bytes & 15u) == 0 && (((uintptr_t) xil_src | (uintptr_t) xil_dst) & 15u) == 0) {
+            const size_t n4 = xil_bytes >> 4;
+            const uint4* s4 = reinterpret_cast<const uint4*>(xil_src);
+            uint4* d4 = reinterpret_cast<uint4*>(xil_dst);
+            for (size_t i = (size_t) tid; i < n4; i += (size_t) step) d4[i] = s4[i];
+        } else {
+            const size_t nw = xil_bytes >> 2;
+            const uint32_t* sw = reinterpret_cast<const uint32_t*>(xil_src);
+            uint32_t* dw = reinterpret_cast<uint32_t*>(xil_dst);
+            for (size_t i = (size_t) tid; i < nw; i += (size_t) step) dw[i] = sw[i];
+            for (size_t i = (nw << 2) + (size_t) tid; i < xil_bytes; i += (size_t) step) xil_dst[i] = xil_src[i];
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        *(volatile uint32_t*) d_seq = seq_val;
         __threadfence_system();
     }
 }
@@ -453,6 +491,16 @@ void signal_stream_done(uint32_t* d_ptr, uint32_t val, void* stream) {
     if (d_ptr != nullptr) {
         signal_done_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(d_ptr, val);
     }
+}
+void push_q8_and_signal(const void* xq_src, void* xq_dst, size_t xq_bytes,
+                        const void* xil_src, void* xil_dst, size_t xil_bytes,
+                        uint32_t* d_seq, uint32_t seq_val, void* stream) {
+    if (d_seq == nullptr || xq_src == nullptr || xq_dst == nullptr) return;
+    push_q8_and_signal_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
+        static_cast<const uint8_t*>(xq_src), static_cast<uint8_t*>(xq_dst), xq_bytes,
+        static_cast<const uint8_t*>(xil_src), static_cast<uint8_t*>(xil_dst), xil_bytes,
+        d_seq, seq_val);
+    check_launch("push_q8_and_signal");
 }
 void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream) {
     if (n <= 0) return;
@@ -522,6 +570,33 @@ void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* ds
     copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
         (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count, (const volatile uint32_t*) flag, value);
 }
+__global__ void concat_halves_f32_kernel(float* __restrict__ dst, const float* __restrict__ a,
+                                         const float* __restrict__ b, int cols_a, int cols_b) {
+    const int r = (int) blockIdx.x;
+    const int tot = cols_a + cols_b;
+    float* const d = dst + (int64_t) r * tot;
+    const float* const sa = a + (int64_t) r * cols_a;
+    const float* const sb = b + (int64_t) r * cols_b;
+    if ((cols_a & 3) == 0 && (cols_b & 3) == 0 &&
+        (((uintptr_t) d | (uintptr_t) sa | (uintptr_t) sb) & 15) == 0) {
+        const int a4 = cols_a >> 2, b4 = cols_b >> 2, t4 = a4 + b4;
+        float4* const d4 = reinterpret_cast<float4*>(d);
+        const float4* const sa4 = reinterpret_cast<const float4*>(sa);
+        const float4* const sb4 = reinterpret_cast<const float4*>(sb);
+        for (int i = (int) threadIdx.x; i < t4; i += (int) blockDim.x)
+            d4[i] = i < a4 ? sa4[i] : sb4[i - a4];
+    } else {
+        for (int i = (int) threadIdx.x; i < tot; i += (int) blockDim.x)
+            d[i] = i < cols_a ? sa[i] : sb[i - cols_a];
+    }
+}
+
+void concat_halves_f32(float* dst, const float* a, const float* b, int n_rows, int cols_a, int cols_b, void* stream) {
+    if (n_rows <= 0 || cols_a <= 0 || cols_b <= 0) return;
+    concat_halves_f32_kernel<<<(unsigned) n_rows, 256, 0, (cudaStream_t) stream>>>(dst, a, b, cols_a, cols_b);
+    check_launch("concat_halves_f32");
+}
+
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;
     if ((n & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {

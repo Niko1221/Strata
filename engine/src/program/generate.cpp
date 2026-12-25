@@ -18004,6 +18004,7 @@ int main(int argc, char** argv) {
         }
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
+        if (peer.valid() && peer.p2p()) (void) peer.init_dense_tp(wt, g, err);
         if (peer.valid()) ver.set_peer(&peer, 0);
         if (green_part.active() && !multi_gpu && stages.empty()) ver.set_green_ctx(&green_part);
         if (strata::program::batch_window_planner::planner_enabled() && stages.empty() && o.batch > 0) {
@@ -37138,6 +37139,7 @@ int main(int argc, char** argv) {
         if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
+        if (peer.valid() && peer.p2p()) (void) peer.init_dense_tp(wt, g, err);
         if (peer.valid()) ver.set_peer(&peer, 0);
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
         ver.bind_providers(cuda_providers);
