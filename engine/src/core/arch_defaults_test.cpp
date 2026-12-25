@@ -549,8 +549,9 @@ int main() {
         CHECK(std::getenv("STRATA_PF_FUSED") == nullptr);       // unconfigured discrete (discrete RDNA3 is tested in gfx11_extra_test)
         apply_arch_defaults("gfx1103", false);
         CHECK(std::getenv("STRATA_PF_FUSED") == nullptr);       // a mixed box (iGPU + dGPU)
-        apply_arch_defaults("gfx1201", false);
-        CHECK(std::getenv("STRATA_PF_FUSED") == nullptr);
+        apply_arch_defaults("gfx1201", false);   // discrete RDNA4: its own WMMA prompt table sets it since 0.2.37 (gfx12_extra.hpp, gfx12_extra_test)
+        CHECK(std::getenv("STRATA_PF_FUSED") != nullptr && std::string(std::getenv("STRATA_PF_FUSED")) == "1");
+        unset("STRATA_PF_FUSED");
         apply_arch_defaults("gfx1152", true);
         CHECK(std::getenv("STRATA_PF_FUSED") == nullptr);
         apply_arch_defaults("gfx1103", true);
