@@ -284,7 +284,12 @@ def desc_matches(desc: dict, s: S.LaunchSettings, *, arch: str | None = None) ->
     if q36_kv is not None:
         if own_path_fit.kv_format(desc.get("kv")) != q36_kv:
             return False
-    elif s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b", "glimmer"):
+    elif s.family == "glimmer":
+        from strata_control import glimmer_family as GF
+        want_kv = str(s.kv or "").lower()
+        if want_kv in GF.KV_FORMATS and str(desc.get("kv") or GF.DEFAULT_KV).lower() != want_kv:
+            return False                                     # --kv names another Muse-Glimmer memory format than the installed one: setup runs again (it takes these, setup_args)
+    elif s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
         want_kv = s.kv or ("int8" if (s.context or 32768) > 8192 else "fp16")
         if desc.get("kv") not in (None, want_kv) and (s.context or 32768) > 8192:
             return False
@@ -294,7 +299,7 @@ def desc_matches(desc: dict, s: S.LaunchSettings, *, arch: str | None = None) ->
     want_off = s.vision in ("off", "no")
     if want_off != (images == "off"):
         return False
-    if s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b", "glimmer") and s.vision in ("gpu", "cpu") and images != s.vision:
+    if s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b") and s.vision in ("gpu", "cpu") and images != s.vision:
         return False
     return True
 
@@ -515,6 +520,21 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
             while "--draft" in args:
                 i = args.index("--draft")
                 del args[i:i + (2 if i + 1 < len(args) and not args[i + 1].startswith("--") else 1)]
+        drafting_word = str(s.drafting or "").strip().lower()
+        if drafting_word == "off":
+            cfg.pop(GF.DRAFT_CONFIG_KEY, None)
+            while "--draft" in args:
+                i = args.index("--draft")
+                del args[i:i + (2 if i + 1 < len(args) and not args[i + 1].startswith("--") else 1)]
+        elif drafting_word in ("dflash2", "mtp", "on") and s.mtp != "off":
+            draft_cfg = cfg.get(GF.DRAFT_CONFIG_KEY)
+            model_arg = s.model_path or next((args[i + 1] for i, a in enumerate(args[:-1]) if a == "--model"), None)
+            resolved = Path(draft_cfg) if draft_cfg and Path(draft_cfg).is_file() else None
+            if resolved is None:
+                resolved = GF.dflash_sidecar(model_arg, s.data_dir)
+            if resolved and resolved.is_file():
+                cfg[GF.DRAFT_CONFIG_KEY] = str(resolved)
+                put("--draft", str(resolved))
         if s.effort:
             cfg["reasoning_effort"] = GF.reasoning_level(s.effort)
         cfg["args"] = args
@@ -1313,6 +1333,8 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
     apply_user_defaults(cfg, base, defaults or {})            # #5858: the user's run-defaults.json, below everything else
     effort_asked = bool(getattr(s, "effort", None) or getattr(s, "thinking", None)) and not qwen4_effort_ignored
     carry_settings(cfg, prev, effort_asked=effort_asked, base=base)      # what the Settings view saved since the last start survives this launch (the thinking level too, unless --effort / --thinking name a supported one)
+    if s.family == "glimmer" or str(cfg.get("arch") or "").lower() == "muse-glimmer":
+        cfg = apply_choices(cfg, s)
     stamp = _effort_of(base)
     if stamp:
         cfg[EFFORT_BASE_KEY] = stamp                            # what the installed config said when this copy was made (effort_moved)

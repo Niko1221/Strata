@@ -16803,7 +16803,13 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
     vision = getattr(a, "vision", None) not in ("no", "none")
     vis_choice = getattr(a, "vision_mode", None) or (getattr(a, "vision", None) if getattr(a, "vision", None) in ("cpu", "gpu") else None)
     mtp_arg = getattr(a, "mtp", None)
-    draft_choice = True if mtp_arg == "on" else False if mtp_arg == "off" else None
+    drafting_arg = str(getattr(a, "drafting", None) or "").strip().lower()
+    if drafting_arg in ("dflash2", "mtp", "on"):
+        draft_choice = True
+    elif drafting_arg == "off":
+        draft_choice = False
+    else:
+        draft_choice = True if mtp_arg == "on" else False if mtp_arg == "off" else None
     pl = glimmer_fit.plan(vram_gb, ram_gib, build=model, context=ctx, parallel=parallel, is_uma=is_uma, sm_major=sm_major, gpus=n_gpus,
                           draft=draft_choice, vision_mode=vis_choice, kv=kv_word)
     say(f"  memory plan: {pl.note}")
@@ -16838,6 +16844,7 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
     args = glimmer_fit.launch_plan(
         path, vram_gb, ram_gib, build=model, context=ctx, parallel=parallel, is_uma=is_uma, sm_major=sm_major, gpus=n_gpus,
         draft_path=draft_path, mmproj_path=vis_path, draft=bool(draft_path), vision_mode=vis_choice or pl.vision_mode, kv=kv_word, data_dir=data,
+        vision=vision,
     )
     cfg = {
         "exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir),
