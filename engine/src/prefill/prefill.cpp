@@ -907,11 +907,15 @@ int64_t g_ring_small_max = 0;
 // 8192 to 6144, but more experts stay resident).  A native pack likewise when the native kernels (moe_fused_iq.hpp)
 // take any of its layers: IQ2_XS, 4K / 32K, their first version at 384 slots -3% / -6% against MMQ, at 512 +8% / 0%.
 inline bool pf_peer_fused_on() {
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL)
+    return false;
+#else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PF_PEER_FUSED");
         return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
     return on;
+#endif
 }
 inline bool fused_ring_impl(bool allow_mxf) {
     if (const int ov = strata::prefill::pf_fused_override().load(std::memory_order_relaxed); ov == 0 || ov == strata::prefill::kPfFusedKernelsOnly)
@@ -1650,6 +1654,7 @@ struct PeerPrefill {
     void *pf_xq = nullptr, *pf_gu = nullptr, *pf_h = nullptr;
     int32_t* pf_src = nullptr;
     size_t pf_xq_bytes = 0, pf_gu_bytes = 0, pf_src_bytes = 0, pf_h_bytes = 0;
+    std::vector<uint8_t> pf_fused_layer;
     bool pf_fused_ok = false;
     float *GU_g = nullptr, *H_g = nullptr, *Dm_b[2] = {};
     cudaEvent_t ev_dm[2] = {};
@@ -4241,8 +4246,14 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
         bool pf_fused_peer = pf_peer_fused_on() && pp->p2p && lay.native && !lay.fmt.empty() && !fused::native_wide();
         if (pf_fused_peer) {
             bool any_cov = false;
-            for (const auto& f : lay.fmt)
-                if (!f.tail_off && !f.had_gu && !f.had_d && fused::native_supported(f.gu_type, f.d_type)) { any_cov = true; break; }
+            pp->pf_fused_layer.assign(lay.fmt.size(), 0);
+            for (size_t li = 0; li < lay.fmt.size(); ++li) {
+                const auto& f = lay.fmt[li];
+                if (!f.tail_off && !f.had_gu && !f.had_d && fused::native_supported(f.gu_type, f.d_type)) {
+                    pp->pf_fused_layer[li] = 1;
+                    any_cov = true;
+                }
+            }
             pf_fused_peer = any_cov;
         }
         if (pf_fused_peer) {
@@ -4250,11 +4261,13 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
             pp->pf_gu_bytes = fused::group_bytes(m.T_max * K, (int) m.g->n_expert);
             pp->pf_src_bytes = (size_t) m.T_max * K * sizeof(int32_t);
             pp->pf_h_bytes = fused::act_bytes(m.T_max * K, kFF);
-            pp->pf_xq = take(pp->pf_xq_bytes);
-            pp->pf_gu = take(pp->pf_gu_bytes);
-            pp->pf_src = (int32_t*) take(pp->pf_src_bytes);
-            pp->pf_h = take(pp->pf_h_bytes);
-            pp->pf_fused_ok = ok && pp->pf_xq && pp->pf_gu && pp->pf_src && pp->pf_h;
+            if (pp->pf_xq_bytes > 0 && pp->pf_gu_bytes > 0 && pp->pf_src_bytes > 0 && pp->pf_h_bytes > 0) {
+                pp->pf_xq = take(pp->pf_xq_bytes);
+                pp->pf_gu = take(pp->pf_gu_bytes);
+                pp->pf_src = (int32_t*) take(pp->pf_src_bytes);
+                pp->pf_h = take(pp->pf_h_bytes);
+                pp->pf_fused_ok = ok && pp->pf_xq && pp->pf_gu && pp->pf_src && pp->pf_h;
+            }
         }
         pp->GU_g = (float*) take((size_t) Gr * kFF2 * 4);
         pp->Dm_b[0] = (float*) take((size_t) Gr * N * 4);
@@ -7616,6 +7629,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                          (!had_gu || m.Xr != nullptr);
                     const bool fp8_supported = lay.native && !had_gu && !had_d && !lay.fmt[(size_t) l].tail_off && fp8_mxf_prefill_wanted(mmq_gt, mmq_dt);
                     const bool peer_fused = pf_peer_fused_on() && m.pp && m.pp->p2p && m.pp->pf_fused_ok && m.pp->peer != nullptr &&
+                                            (size_t) l < m.pp->pf_fused_layer.size() && m.pp->pf_fused_layer[(size_t) l] != 0 &&
                                             lay.native && stream_all && !had_gu && !had_d && !lay.fmt[(size_t) l].tail_off &&
                                             !fp8_supported && !fused::native_wide() &&
                                             fused::act_bytes(T, N) <= m.pp->pf_xq_bytes &&
@@ -7725,12 +7739,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             cudaSetDevice(m.pp->dev);
                             cudaStreamWaitEvent(m.pp->s, m.pp->ev_in, 0);
                             pe.mark(kPeMoeIn, m.pp->s);
-                            cudaMemcpyPeerAsync(m.pp->pf_xq, m.pp->dev, m.Xq, prevd, fused::act_bytes(T, N), m.pp->s);
-                            cudaMemcpyPeerAsync(m.pp->pf_gu, m.pp->dev, m.GU, prevd,
-                                                fused::group_bytes(T * K, (int) m.g->n_expert), m.pp->s);
-                            cudaMemcpyPeerAsync(m.pp->pf_src, m.pp->dev, m.src_dev, prevd,
-                                                (size_t) T * K * sizeof(int32_t), m.pp->s);
+                            const cudaError_t cp0 = cudaMemcpyPeerAsync(m.pp->pf_xq, m.pp->dev, m.Xq, prevd, fused::act_bytes(T, N), m.pp->s);
+                            const cudaError_t cp1 = cudaMemcpyPeerAsync(m.pp->pf_gu, m.pp->dev, m.GU, prevd,
+                                                                        fused::group_bytes(T * K, (int) m.g->n_expert), m.pp->s);
+                            const cudaError_t cp2 = cudaMemcpyPeerAsync(m.pp->pf_src, m.pp->dev, m.src_dev, prevd,
+                                                                        (size_t) T * K * sizeof(int32_t), m.pp->s);
                             cudaSetDevice(prevd);
+                            if (cp0 != cudaSuccess || cp1 != cudaSuccess || cp2 != cudaSuccess) {
+                                err = "prefill peer fused: P2P input copy failed";
+                                return false;
+                            }
                         }
                         // launches over the experts in id order, each at most kMaxBatch experts (STRATA_PF_BATCH: below)
                         // of which at most a third of the ring streamed: the next batch's blobs arrive while one computes.

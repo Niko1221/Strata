@@ -3190,7 +3190,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     gdn_qkvz_fused = true;
                 }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && (STRATA_VERIFY_MAX_T > 16)
-                if (n > 16 && n <= 32 && wqkv->native_type == 8 && wg->native_type == 8) {
+                if (!gdn_qkvz_fused && n > 16 && n <= 32 && wqkv->native_type == 8 && wg->native_type == 8) {
                     gdn_qkvz_fused = strata::kernels::native_t32_dense_exact_q8_multi(
                         xq_, (int) N, n,
                         wqkv->native_data, qkv + (size_t) tb * C, (int) C,
@@ -6038,6 +6038,8 @@ void Verifier::invalidate_solo_graphs() {
         }
     }
     bp_state_.clear_solo_all();
+    std::memset(tp_exec_, 0, sizeof(tp_exec_));
+    if (peer_ != nullptr && peer_->dense_tp_active()) peer_->clear_tp_graphs();
     solo_layer_ar_captured_ = false;
     solo_layer_ar_active_ = false;
     solo_layer_ar_mask_ = 0;
@@ -6161,7 +6163,7 @@ bool Verifier::capture(int T, std::string& err) {
     tree_rec_ = false;
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
-    if (tp_rec) peer_->end_tp_record(parity_, sel_long_, ar_off_ ? 1 : 0, T, ok && ce == cudaSuccess);
+    const bool tp_ok = !tp_rec || peer_->end_tp_record(parity_, sel_long_, ar_off_ ? 1 : 0, T, ok && ce == cudaSuccess);
     if (!ok) {
         if (graph) cudaGraphDestroy(graph);
         err = rerr;
@@ -6169,6 +6171,11 @@ bool Verifier::capture(int T, std::string& err) {
     }
     if (ce != cudaSuccess) {
         err = std::string("verify: end capture: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    if (!tp_ok) {
+        if (graph) cudaGraphDestroy(graph);
+        err = "verify: peer TP graph capture failed";
         return false;
     }
 #if defined(STRATA_USE_HIP)   // 143-amdk: the same listing on HIP (kernel names by hipKernelNameRefByPtr); STRATA_VERIFY_NODES=2 also lists the first nodes in graph order
@@ -6300,6 +6307,7 @@ bool Verifier::capture(int T, std::string& err) {
                     *e = nullptr;
                 }
             launched_[1][t] = launched_nr_[1][t] = false;
+            tp_exec_[1][0][t] = tp_exec_[1][1][t] = false;
         }
         bp_state_.clear_solo_sel(1);
         split_topk_at_ = 0;
@@ -6309,6 +6317,8 @@ bool Verifier::capture(int T, std::string& err) {
         return capture(T, err);
     }
     if (!made) return false;
+    if (!is_tree && T >= 0 && T <= strata::kernels::kVerifyLongT)
+        tp_exec_[sel_long_][ar_off_ ? 1 : 0][T] = tp_rec && peer_->has_tp_graph(parity_, sel_long_, ar_off_ ? 1 : 0, T);
     if (last_rec_bitplane_ >= 0)
         bp_state_.record_solo(is_tree, ar_off_, sel_long_, T, last_rec_bitplane_ != 0);
     solo_layer_ar_captured_ = true;
@@ -7019,8 +7029,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 err = "verify: peer autonomous window launch failed";
                 return false;
             }
-            if (!has_active_tree() && peer_->dense_tp_active())
-                peer_->launch_tp_window(parity_, sel_long_, ar_off_ ? 1 : 0, T);
+            if (!has_active_tree() && peer_->dense_tp_active() &&
+                tp_exec_[sel_long_][ar_off_ ? 1 : 0][T] &&
+                !peer_->launch_tp_window(parity_, sel_long_, ar_off_ ? 1 : 0, T)) {
+                (void) release_gpu_waits(1000);
+                err = "verify: peer TP window launch failed";
+                return false;
+            }
         }
         cudaGraphExec_t run_exec = has_active_tree()
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
@@ -7045,8 +7060,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 err = "verify: peer autonomous window launch failed";
                 return false;
             }
-            if (!has_active_tree() && peer_->dense_tp_active())
-                peer_->launch_tp_window(parity_, sel_long_, ar_off_ ? 1 : 0, T);
+            if (!has_active_tree() && peer_->dense_tp_active() &&
+                tp_exec_[sel_long_][ar_off_ ? 1 : 0][T] &&
+                !peer_->launch_tp_window(parity_, sel_long_, ar_off_ ? 1 : 0, T)) {
+                (void) release_gpu_waits(1000);
+                err = "verify: peer TP window launch failed";
+                return false;
+            }
         }
         cudaGraphExec_t run_exec = has_active_tree()
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
@@ -10518,8 +10538,13 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
             err = "verify: peer autonomous window launch failed";
             return false;
         }
-        if (peer_->dense_tp_active())
-            peer_->launch_tp_window(parity_, sl, ar_off_ ? 1 : 0, T);
+        if (peer_->dense_tp_active() &&
+            tp_exec_[sl][ar_off_ ? 1 : 0][T] &&
+            !peer_->launch_tp_window(parity_, sl, ar_off_ ? 1 : 0, T)) {
+            (void) release_gpu_waits(1000);
+            err = "verify: peer TP window launch failed";
+            return false;
+        }
     }
     fl_ar_ = ar;
     bp_state_.select_solo(/*is_tree=*/false, ar_off_, sl, T);

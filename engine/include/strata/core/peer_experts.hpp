@@ -121,6 +121,8 @@ public:
     bool tp_recording() const { return tp_rec_active_; }
     void begin_tp_record(int par);
     bool end_tp_record(int par, int sel_long, int ar_off, int T, bool ok);
+    bool has_tp_graph(int par, int sel_long, int ar_off, int T) const;
+    void clear_tp_graphs();
     bool reset_tp_doorbells(int par);
     void release_tp_waits(int par);
     bool launch_tp_window(int par, int sel_long, int ar_off, int T);
@@ -230,7 +232,6 @@ private:
     uint32_t tp_rec_seq_ = 0;
     std::vector<TpStep> tp_rec_steps_;
     std::vector<TpGraphEntry> tp_graphs_;
-    void clear_tp_graphs();
     void* tp_arena_ = nullptr;
     std::vector<TpLayer> tp_layers_;
     cudaStream_t tp_stream_ = nullptr;

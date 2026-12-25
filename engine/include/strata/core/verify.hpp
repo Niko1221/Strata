@@ -1101,6 +1101,7 @@ private:
     float* p2p_ymiss_ = nullptr;
     cudaStream_t p2p_rel_primary_ = nullptr;
     cudaStream_t p2p_rel_peer_ = nullptr;
+    bool tp_exec_[2][2][strata::kernels::kVerifyLongT + 1] = {};
     bool reset_p2p_doorbells(std::string& err);
 
     // device

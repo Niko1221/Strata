@@ -459,6 +459,14 @@ bool PeerExperts::init_dense_tp(const WeightTable& wt, const ModelGeometry& g, s
         return e != nullptr && std::atoi(e) != 0;
     }();
     if (!want || !p2p_ || device_ < 0 || device_ == primary_device() || tp_ready_) return true;
+    static const bool nv_on = [] {
+        const char* e = std::getenv("STRATA_PEER_NVLINK");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    if (!autonomous_ || !nv_on) {
+        std::fprintf(stderr, "strata peer: STRATA_PEER_TP=1 requires STRATA_PEER_AUTONOMOUS=1 and STRATA_PEER_NVLINK=1; skipping\n");
+        return true;
+    }
     if (g.n_layers <= 0 || g.n_embd <= 0) return true;
 
     const int64_t N = g.n_embd;
@@ -587,7 +595,12 @@ void PeerExperts::free_tp_resources() {
 }
 
 void PeerExperts::clear_tp_graphs() {
-    for (auto& g : tp_graphs_) if (g.exec != nullptr) cudaGraphExecDestroy(g.exec);
+    if (tp_graphs_.empty()) return;
+    if (device_ >= 0) {
+        On on1(device_);
+        if (tp_stream_) cudaStreamSynchronize(tp_stream_);
+        for (auto& g : tp_graphs_) if (g.exec != nullptr) cudaGraphExecDestroy(g.exec);
+    }
     tp_graphs_.clear();
 }
 
@@ -601,7 +614,22 @@ void PeerExperts::begin_tp_record(int par) {
 bool PeerExperts::end_tp_record(int par, int sel_long, int ar_off, int T, bool ok) {
     const bool was_active = tp_rec_active_;
     tp_rec_active_ = false;
-    if (!was_active || !ok || par < 0 || par >= 2 || tp_rec_steps_.empty()) { tp_rec_steps_.clear(); return true; }
+    if (!was_active || !ok || par < 0 || par >= 2) { tp_rec_steps_.clear(); return true; }
+    if (tp_rec_steps_.empty()) {
+        for (size_t i = 0; i < tp_graphs_.size();) {
+            if (tp_graphs_[i].par == par && tp_graphs_[i].sel_long == sel_long &&
+                tp_graphs_[i].ar_off == ar_off && tp_graphs_[i].T == T) {
+                if (tp_graphs_[i].exec != nullptr) {
+                    On on1(device_);
+                    cudaGraphExecDestroy(tp_graphs_[i].exec);
+                }
+                tp_graphs_.erase(tp_graphs_.begin() + (ptrdiff_t) i);
+            } else {
+                ++i;
+            }
+        }
+        return true;
+    }
     On on1(device_);
     cudaGraph_t gr = nullptr;
     cudaGraphExec_t exec = nullptr;
@@ -681,8 +709,17 @@ void PeerExperts::release_tp_waits(int par) {
     }
 }
 
+bool PeerExperts::has_tp_graph(int par, int sel_long, int ar_off, int T) const {
+    if (!tp_ready_ || par < 0 || par >= 2) return false;
+    for (const auto& g : tp_graphs_) {
+        if (g.par == par && g.sel_long == sel_long && g.ar_off == ar_off && g.T == T && g.exec != nullptr)
+            return true;
+    }
+    return false;
+}
+
 bool PeerExperts::launch_tp_window(int par, int sel_long, int ar_off, int T) {
-    if (!tp_ready_ || par < 0 || par >= 2) return true;
+    if (!tp_ready_ || par < 0 || par >= 2) return false;
     for (const auto& g : tp_graphs_) {
         if (g.par == par && g.sel_long == sel_long && g.ar_off == ar_off && g.T == T && g.exec != nullptr) {
             On on1(device_);
@@ -693,7 +730,8 @@ bool PeerExperts::launch_tp_window(int par, int sel_long, int ar_off, int T) {
             return false;
         }
     }
-    return true;
+    std::fprintf(stderr, "strata peer: TP graph missing for par=%d sel_long=%d ar_off=%d T=%d\n", par, sel_long, ar_off, T);
+    return false;
 }
 
 bool PeerExperts::can_tp_gdn_qkvz(int64_t layer) const {
