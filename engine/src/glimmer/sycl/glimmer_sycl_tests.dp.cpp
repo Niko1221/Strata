@@ -627,6 +627,15 @@ void test_dense_xmx_gemm(sycl::queue& q) {
     q.wait();
     std::vector<float> h_yv(static_cast<size_t>(T) * N);
     q.memcpy(h_yv.data(), by, h_yv.size() * sizeof(float)).wait();
+    if (sycl_rt::device_info(0).is_bmg) {
+        // Exercise a partially filled activation tile and its 2D prefetch bounds.
+        const int rows = T - 5;
+        std::vector<float> warm(static_cast<size_t>(rows) * N);
+        q.memset(by, 0xff, warm.size() * sizeof(float));
+        launch_xmx_dense_gemm_bf16_vnni(q, bw, bx, K, by, N, N, rows, K, 1.0f, 0.0f, true);
+        q.memcpy(warm.data(), by, warm.size() * sizeof(float)).wait_and_throw();
+        report("vnni_prefetch_partial_exact", std::memcmp(warm.data(), h_yv.data(), warm.size() * sizeof(float)) == 0);
+    }
     float max_err_v = 0.0f;
     for (size_t i = 0; i < h_y.size(); ++i) {
         max_err_v = std::max(max_err_v, std::fabs(h_y[i] - h_yv[i]));
@@ -935,6 +944,45 @@ void test_bmg_draft_conv(sycl::queue& q) {
     sycl::free(x, q);
 }
 
+void test_bmg_kv_prefill(sycl::queue& q) {
+    constexpr int K = 6656, N = 256, MaxT = 1024;
+    constexpr size_t bytes = N * (K / 256) * 144;
+    std::vector<uint8_t> weights;
+    fill_random_quant_weights(12, 2 * N, K, weights, 2401);
+    auto* w = sycl::aligned_alloc_device<uint8_t>(256, weights.size(), q);
+    auto* tile = sycl::aligned_alloc_device<uint16_t>(256, 2 * K * N, q);
+    auto* x = sycl::aligned_alloc_device<uint16_t>(256, MaxT * K, q);
+    auto* y = sycl::aligned_alloc_device<float>(256, MaxT * 2 * N + 16, q);
+    std::mt19937 rng(2402);
+    std::vector<uint16_t> input(MaxT * K);
+    for (auto& v : input) v = f32_to_bf16_rne((static_cast<int>(rng() % 8193) - 4096) / 2048.0f);
+    q.memcpy(w, weights.data(), weights.size());
+    q.memcpy(x, input.data(), input.size() * sizeof(uint16_t));
+    bool ok = launch_repack_soa16(q, 12, w, tile, 4 * K * N, K, 2 * N);
+    for (const int t : {65, 155, 1024}) {
+        std::vector<float> ref(2 * N * t + 16), packed(ref.size());
+        const size_t size = ref.size() * sizeof(float);
+        q.memset(y, 0xff, size);
+        for (int j = 0; j != 2; ++j) {
+            ok &= launch_esimd_dequant_tile_bf16_vnni(q, 12, w + bytes * j, tile, 0, N, K, sycl_rt::iq_tables_of(0));
+            launch_xmx_dense_gemm_bf16_vnni(q, tile, x, K, y + j * N * t, N, N, t, K, 1.0f, 0.0f, true);
+        }
+        q.memcpy(ref.data(), y, size);
+        q.memset(y, 0xff, size);
+        launch_bmg_q4k_kv_prefill(q, w, w + bytes, x, tile, y, t);
+        q.memcpy(packed.data(), y, size).wait_and_throw();
+        for (int r = 0; r < t; ++r)
+            for (int j = 0; j < 2; ++j)
+                ok &= std::memcmp(&ref[(j * t + r) * N], &packed[(2 * r + j) * N], N * sizeof(float)) == 0;
+        ok &= std::memcmp(&ref[t * 2 * N], &packed[t * 2 * N], 16 * sizeof(float)) == 0;
+    }
+    report("q4k_joined_kv_prefill_exact", ok);
+    sycl::free(y, q);
+    sycl::free(x, q);
+    sycl::free(tile, q);
+    sycl::free(w, q);
+}
+
 void test_q4k_qkvg(sycl::queue& q) {
     constexpr int K = 6656, Q = 4096, KV = 256, N = 2 * (Q + KV);
     constexpr size_t row_bytes = K / 256 * 144;
@@ -1065,6 +1113,37 @@ void test_bmg_conversions(sycl::queue& q) {
             short_ok &= std::memcmp(single.data(), batch.data() + i * single.size(), single.size()) == 0;
     }
     report("residual_q81_short_rows_exact", short_ok);
+    auto* bf = sycl::aligned_alloc_device<uint16_t>(256, n, q);
+    std::vector<uint16_t> ref(n), actual(n);
+    q.memcpy(res, data.data(), 2 * n * sizeof(float));
+    launch_swiglu_inplace(q, res, branch, n);
+    launch_f32_to_bf16(q, res, bf, n);
+    q.memcpy(ref.data(), bf, n * sizeof(uint16_t));
+    q.memcpy(res, data.data(), n * sizeof(float));
+    q.memset(bf, 0xff, n * sizeof(uint16_t));
+    launch_swiglu_bf16(q, res, branch, bf, n);
+    q.memcpy(actual.data(), bf, n * sizeof(uint16_t)).wait_and_throw();
+    report("swiglu_bf16_exact", ref == actual);
+    ok = true;
+    for (int t : {65, 161}) {
+        const size_t count = t * H;
+        std::vector<float> plain(count), fused(count);
+        q.memcpy(res, data.data(), data.size() * sizeof(float));
+        launch_residual_rmsnorm(q, res, branch, post, next, out, t, H, 1e-5f, 1e-6f);
+        launch_f32_to_bf16(q, out, bf, count);
+        q.memcpy(ref.data(), bf, count * sizeof(uint16_t));
+        q.memcpy(plain.data(), res, count * sizeof(float));
+        q.memcpy(res, data.data(), count * sizeof(float));
+        q.memset(bf, 0xff, count * sizeof(uint16_t));
+        launch_bmg_residual_bf16_6656(q, res, branch, post, next, bf, out, t, 1e-5f, 1e-6f);
+        q.memcpy(actual.data(), bf, count * sizeof(uint16_t));
+        q.memcpy(fused.data(), res, count * sizeof(float)).wait_and_throw();
+        ok &= std::memcmp(plain.data(), fused.data(), count * sizeof(float)) == 0 &&
+              std::memcmp(ref.data(), actual.data(), count * sizeof(uint16_t)) == 0;
+    }
+    report("residual_bf16_6656_exact", ok);
+
+    sycl::free(bf, q);
     sycl::free(quant, q);
     sycl::free(out, q);
     sycl::free(res, q);
@@ -1312,6 +1391,7 @@ int main(int argc, char** argv) {
     test_bmg_tile_pack(q);
     test_bmg_draft_conv(q);
     test_q4k_qkvg(q);
+    test_bmg_kv_prefill(q);
     test_bmg_conversions(q);
     test_solo_attention(q);
 

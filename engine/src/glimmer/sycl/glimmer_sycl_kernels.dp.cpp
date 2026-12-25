@@ -893,6 +893,17 @@ void launch_bmg_residual_f32_16(sycl::queue& q, float* res, const float* branch,
     launch_bmg_residual_6656(q, res, branch, post_w, next_w, dst, 16, post_eps, pre_eps);
 }
 
+void launch_bmg_residual_bf16_6656(sycl::queue& q, float* res, const float* branch,
+                                    const float* post_w, const float* next_w, uint16_t* dst, float* scratch,
+                                    int T, float post_eps, float pre_eps) {
+    if (launch_w2_residual_rmsnorm_q8_1(q, res, branch, post_w, next_w, scratch, nullptr,
+                                         T, 6656, post_eps, pre_eps)) {
+        launch_f32_to_bf16(q, scratch, dst, static_cast<int64_t>(T) * 6656);
+        return;
+    }
+    launch_bmg_residual_6656(q, res, branch, post_w, next_w, dst, T, post_eps, pre_eps);
+}
+
 void launch_residual_rmsnorm_q8_1(sycl::queue& q, float* res, const float* branch,
                                   const float* post_w, const float* next_w, float* out_norm,
                                   Q81BlockRaw* out_q8, int T, int n_embd, float post_eps, float pre_eps,
@@ -1011,6 +1022,20 @@ void launch_attn_gate_quant_q8_1(sycl::queue& q, const float* attn_out, const fl
             }
             q81_quant_sg32_write(it.get_sub_group(), v, i & 31, y_q8 + (i >> 5));
         });
+}
+
+class KSwigluBf16;
+void launch_swiglu_bf16(sycl::queue& q, const float* gate, const float* up, uint16_t* dst, int n_total) {
+    if (n_total <= 0) return;
+    constexpr size_t wg = 256;
+    const size_t gs = ((static_cast<size_t>(n_total) + wg - 1) / wg) * wg;
+    q.parallel_for<KSwigluBf16>(sycl::nd_range<1>(gs, wg), [=](sycl::nd_item<1> it) {
+        const int i = static_cast<int>(it.get_global_linear_id());
+        if (i < n_total) {
+            const float g = gate[i];
+            dst[i] = f32_to_bf16_bits_dev((g / (1.0f + sycl::exp(-g))) * up[i]);
+        }
+    });
 }
 
 void launch_swiglu_inplace(sycl::queue& q, float* gate_io, const float* up, int n_total) {

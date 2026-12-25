@@ -1497,6 +1497,27 @@ struct GlimmerEngine::Impl {
                                                       : w.tile_deq_bytes;
             int tile_n = static_cast<int>(eff_tile_bytes / row_bytes_bf16);
             tile_n = std::max(16, (tile_n >= 128) ? (tile_n & ~127) : (tile_n & ~15));
+            // Short Q4_K chunks can dequantize more columns per launch. Keep the
+            // attention output projection at its original tile for intermediate lengths.
+            const bool bmg_q4 = T <= 1024 && is_soa && mat.qtype == 12 && sycl_rt::device_info(w.dev).is_bmg;
+            if (bmg_q4 && (K == 6656 || K == 4096) && N >= 1024 && (N & 127) == 0) {
+                int columns = 1024;
+                if (T <= 512) columns = 2048;
+                else if (T <= 640 || (K == 4096 && T <= 896)) columns = 1536;
+                if (w.tile_deq_bytes >= columns * row_bytes_bf16) tile_n = columns;
+            }
+            // After conversion the FP32 gate is dead. Its arena is separate
+            // from both the BF16 activations and the down-projection output.
+            auto* tile = w.tile_deq_buf;
+            if (bmg_q4 && K == 19968 && N == 6656 && x_f32 == w.ffn_act && y_f32 == w.branch) {
+                const int columns = T <= 384 ? 1664 : T <= 512 ? 1408 : T <= 640 ? 1152 : 1024;
+                const size_t bytes = static_cast<size_t>(kMaxChunk) * model.cfg.n_ff * sizeof(float);
+                if (bytes >= columns * row_bytes_bf16) {
+                    tile = reinterpret_cast<uint16_t*>(w.ffn_g);
+                    tile_n = columns;
+                }
+            }
+            const bool prefetch_x = bmg_q4 && (K == 6656 || K == 4096 || tile != w.tile_deq_buf);
             for (int row0 = 0; row0 < N; row0 += tile_n) {
                 const int cn = std::min(tile_n, N - row0);
                 // Fast zero-SLM, zero-transpose VNNI prefill path on Xe2+ for SOA-16 weights!
@@ -1505,20 +1526,20 @@ struct GlimmerEngine::Impl {
                                       ((reinterpret_cast<uintptr_t>(y_f32 + row0) & 63u) == 0u) &&
                                       ((N & 15) == 0);
                 if (use_vnni && sycl_kernels::launch_esimd_dequant_tile_bf16_vnni(
-                                    *w.q, mat.qtype, mat.d_ptr, w.tile_deq_buf, row0, cn, K, w.iq_tbl)) {
+                                    *w.q, mat.qtype, mat.d_ptr, tile, row0, cn, K, w.iq_tbl)) {
                     sycl_kernels::launch_xmx_dense_gemm_bf16_vnni(
-                        *w.q, w.tile_deq_buf, w.x_f16, K, y_f32 + row0, N, cn, T, K, alpha, 0.0f);
+                        *w.q, tile, w.x_f16, K, y_f32 + row0, N, cn, T, K, alpha, 0.0f, prefetch_x);
                 } else {
                     const bool ok_deq = is_soa
                         ? sycl_kernels::launch_dequant_tile_bf16_soa16(
-                              *w.q, mat.qtype, mat.d_ptr, w.tile_deq_buf, row0, cn, K, w.iq_tbl)
+                              *w.q, mat.qtype, mat.d_ptr, tile, row0, cn, K, w.iq_tbl)
                         : sycl_kernels::launch_dequant_tile_bf16(
-                              *w.q, mat.qtype, mat.d_ptr, w.tile_deq_buf, row0, cn, K, w.iq_tbl);
+                              *w.q, mat.qtype, mat.d_ptr, tile, row0, cn, K, w.iq_tbl);
                     if (!ok_deq) {
                         throw std::runtime_error("SYCL dequant_tile_bf16 unsupported qtype " + std::to_string(mat.qtype));
                     }
                     sycl_kernels::launch_xmx_dense_gemm_bf16(
-                        *w.q, w.tile_deq_buf, K, w.x_f16, K, y_f32 + row0, N, cn, T, K, alpha, 0.0f);
+                        *w.q, tile, K, w.x_f16, K, y_f32 + row0, N, cn, T, K, alpha, 0.0f);
                 }
             }
         }
@@ -1582,12 +1603,19 @@ struct GlimmerEngine::Impl {
             return;
         }
 
-        const bool reuse_ffn_q8 = w.q8_1_valid;
-        project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_q8, verify);
+        const bool reuse_ffn_act = w.q8_1_valid || w.x_f16_fmt == ActBufFormat::Bf16;
+        project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_act, verify);
         project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true, verify);
 
         const bool can_fuse_dn = ((ff_dim & 31) == 0) && will_use_q8_1_proj(lw.wffn_down, T);
-        if (can_fuse_dn) {
+        const bool down_bf16 = T > 64 && T <= 1024 && ff_dim == 19968 &&
+                               lw.wffn_down.qtype == 12 && sycl_rt::device_info(w.dev).is_bmg &&
+                               !sycl_kernels::w2_prefill_active();
+        if (down_bf16) {
+            sycl_kernels::launch_swiglu_bf16(*w.q, w.ffn_g, w.ffn_u, w.x_f16, T * ff_dim);
+            w.q8_1_valid = false;
+            w.x_f16_fmt = ActBufFormat::Bf16;
+        } else if (can_fuse_dn) {
             sycl_kernels::launch_swiglu_quant_q8_1(*w.q, w.ffn_g, w.ffn_u, w.q8_1, T * ff_dim, false, verify);
             w.q8_1_valid = true;
             w.x_f16_fmt = ActBufFormat::Invalid;
@@ -1597,7 +1625,7 @@ struct GlimmerEngine::Impl {
             w.x_f16_fmt = ActBufFormat::Invalid;
         }
         prof_op_cat = 4;
-        project(w, lw.wffn_down, w.ffn_act, w.branch, T, can_fuse_dn, verify);
+        project(w, lw.wffn_down, w.ffn_act, w.branch, T, can_fuse_dn || down_bf16, verify);
         prof_op_cat = -1;
     }
 
@@ -1620,6 +1648,14 @@ struct GlimmerEngine::Impl {
                     T, H, cfg.post_norm_eps, cfg.rms_eps, verify);
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
+            } else if (T > 64 && T <= 1024 && H == 6656 && sycl_rt::device_info(w.dev).is_bmg &&
+                       !sycl_kernels::w2_prefill_active() && l + 1 < cfg.n_layers &&
+                       model.layers[l + 1].device == w.dev && can_group_qkvg(model.layers[l + 1])) {
+                sycl_kernels::launch_bmg_residual_bf16_6656(
+                    *w.q, w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_f16, w.x_norm,
+                    T, cfg.post_norm_eps, cfg.rms_eps);
+                w.q8_1_valid = false;
+                w.x_f16_fmt = ActBufFormat::Bf16;
             } else {
                 sycl_kernels::launch_residual_rmsnorm(
                     *w.q, w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
@@ -1817,7 +1853,7 @@ struct GlimmerEngine::Impl {
             const int sw_win = use_rope ? target_sw_win : 0;
             const int kv_cap = use_rope ? target_swa_ring_cap : 0;
             const KvCacheFmt lfmt = use_rope ? swa_kv_fmt : global_kv_fmt;
-            const bool kv_stacked = (lw.wkv.d_ptr != nullptr && lw.wkv.n_out == 2 * kv_dim && lw.wkv.n_out <= 1024);
+            bool kv_stacked = (lw.wkv.d_ptr != nullptr && lw.wkv.n_out == 2 * kv_dim && lw.wkv.n_out <= 1024);
 
             const bool last_layer = (l == cfg.n_layers - 1);
             const bool is_tap_layer = capture_taps && model.df_cfg.enabled &&
@@ -1825,11 +1861,11 @@ struct GlimmerEngine::Impl {
                                       (l + 1) == model.df_cfg.target_layers[tap_idx];
 
             if (last_layer && !compute_logits && !is_tap_layer) {
-                const bool reuse_q8 = w.q8_1_valid;
+                const bool reuse_act = w.q8_1_valid || w.x_f16_fmt == ActBufFormat::Bf16;
                 if (kv_stacked) {
-                    project(w, lw.wkv, w.x_norm, w.k_buf, T, reuse_q8, verify);
+                    project(w, lw.wkv, w.x_norm, w.k_buf, T, reuse_act, verify);
                 } else {
-                    project(w, lw.wk, w.x_norm, w.k_buf, T, reuse_q8, verify);
+                    project(w, lw.wk, w.x_norm, w.k_buf, T, reuse_act, verify);
                     project(w, lw.wv, w.x_norm, w.v_buf, T, true, verify);
                 }
                 if (!use_rope && use_w2_kv5_global) {
@@ -1852,9 +1888,9 @@ struct GlimmerEngine::Impl {
             }
 
             prof_op_cat = 0;
-            const bool reuse_q8 = w.q8_1_valid;
+            const bool reuse_act = w.q8_1_valid || w.x_f16_fmt == ActBufFormat::Bf16;
             if (kv_stacked) {
-                project(w, lw.wq, w.x_norm, w.q_buf, T, reuse_q8, verify);
+                project(w, lw.wq, w.x_norm, w.q_buf, T, reuse_act, verify);
                 project(w, lw.wkv, w.x_norm, w.k_buf, T, true, verify);
                 project(w, lw.wgate, w.x_norm, w.attn_gate, T, true, verify);
             } else if (T > 8 && T <= 16 && (w.q8_1_valid || T == 16) && sycl_rt::device_info(w.dev).is_bmg &&
@@ -1869,9 +1905,19 @@ struct GlimmerEngine::Impl {
                     w.q8_1, w.q8_1_tiles, w.q8_1_split, w.q_buf, w.k_buf, w.v_buf, w.attn_gate, T);
                 projection_end(w, t0, 12, lw.wq.bytes + lw.wk.bytes + lw.wv.bytes + lw.wgate.bytes, 4);
             } else {
-                project(w, lw.wq, w.x_norm, w.q_buf, T, reuse_q8, verify);
-                project(w, lw.wk, w.x_norm, w.k_buf, T, true, verify);
-                project(w, lw.wv, w.x_norm, w.v_buf, T, true, verify);
+                project(w, lw.wq, w.x_norm, w.q_buf, T, reuse_act, verify);
+                if (T > 64 && T <= 1024 && kv_dim == 256 && can_group_qkvg(lw) &&
+                    !sycl_kernels::w2_prefill_active() &&
+                    w.x_f16_fmt == ActBufFormat::Bf16 && sycl_rt::device_info(w.dev).is_bmg) {
+                    const double t0 = projection_start(w, T);
+                    sycl_kernels::launch_bmg_q4k_kv_prefill(*w.q, lw.wk.d_ptr, lw.wv.d_ptr, w.x_f16,
+                                                           w.tile_deq_buf, w.k_buf, T);
+                    projection_end(w, t0, 12, lw.wk.bytes + lw.wv.bytes, 2);
+                    kv_stacked = true;
+                } else {
+                    project(w, lw.wk, w.x_norm, w.k_buf, T, true, verify);
+                    project(w, lw.wv, w.x_norm, w.v_buf, T, true, verify);
+                }
                 project(w, lw.wgate, w.x_norm, w.attn_gate, T, true, verify);
             }
 
@@ -1982,6 +2028,14 @@ struct GlimmerEngine::Impl {
                     T, H, cfg.post_norm_eps, cfg.rms_eps, verify);
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
+            } else if (T > 64 && T <= 1024 && H == 6656 && sycl_rt::device_info(w.dev).is_bmg &&
+                       !sycl_kernels::w2_prefill_active() && !lw.host_ffn.active() &&
+                       lw.wffn_gate.qtype == 12 && lw.wffn_up.qtype == 12) {
+                sycl_kernels::launch_bmg_residual_bf16_6656(
+                    *w.q, w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_f16, w.x_norm,
+                    T, cfg.post_norm_eps, cfg.rms_eps);
+                w.q8_1_valid = false;
+                w.x_f16_fmt = ActBufFormat::Bf16;
             } else {
                 sycl_kernels::launch_residual_rmsnorm(
                     *w.q, w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm,
