@@ -267,10 +267,11 @@ double CpuMoeMissPool::on_window(double ms_run, int64_t jobs, double cur_frac,
     acc_rows_ += std::max(1, active_batch_rows);
     ++acc_win_;
 
-    // Fast initial convergence: 8 windows in batch mode (high misses/window) or 12 in C1; then 36 / 48.
+    // Fast initial convergence: 8 windows in batch mode (high misses/window) or 12 in C1; confirm a first slow
+    // reading in another fast window (12/8) before switching to pure DMA; steady-state updates every 32/48.
     const int first_win = (batch_slots_ >= 2 || active_batch_rows >= 4) ? 8 : 12;
     const int later_win = (batch_slots_ >= 2 || active_batch_rows >= 4) ? 32 : 48;
-    const int need_win = dma_reprobe_trial_ ? 12 : ((updates_ == 0) ? first_win : later_win);
+    const int need_win = dma_reprobe_trial_ ? 12 : ((updates_ == 0 || slow_dma_streak_ == 1) ? first_win : later_win);
     if (acc_win_ < need_win) return -1.0;
 
     // Require enough missed experts to get a clean CPU throughput reading.

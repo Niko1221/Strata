@@ -162,7 +162,11 @@ bool aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) ==
 
 bool try_dense_q81_common(WeightFormat wf, const void* weights, const void* x_q8_1, float* y,
                           int n_in, int n_out, int ncols, void* stream) noexcept {
-    if (!supported_m(ncols) || !aligned16(weights) || !aligned16(y) || (n_in & 255) != 0) return false;
+    // Only dispatch to Wave-0 qwen4_sm120.cuh on large Qwen4 dense shapes (n_out >= 2048 && n_in >= 2048)
+    // proven faster than live native_mmvq in cold-cache RTX 5090 benchmarks (+11%..+71%; smaller shared-expert
+    // and KV shapes keep live native_mmvq which ties or beats on 1024x2048 / 2048x512).
+    if (n_out < 2048 || n_in < 2048 || !supported_m(ncols) || !aligned16(weights) || !aligned16(y) || (n_in & 255) != 0)
+        return false;
     const int d = cur_device();
     if (d < 0) return false;
     DevState& st = dev_state(d);
