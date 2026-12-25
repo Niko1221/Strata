@@ -1676,7 +1676,7 @@ __global__ void __launch_bounds__(256, 1) router_shared_coop_r97_kernel(
             if (active) {
                 const int32_t slot = a.res_layer[eid_s];
                 u.pl.s_grp_start[eid_s] = ent_start;
-                ptr[tid] = (unsigned long long) (a.cache_base + (a.slot_off ? (size_t) a.slot_off[slot] : (size_t) slot * (size_t) a.blob));
+                ptr[tid] = ((unsigned long long) a.cache_base + (a.slot_off ? (size_t) a.slot_off[slot] : (size_t) slot * (size_t) a.blob));
                 start[tid] = ent_start;
             }
             if (tid == 255) {

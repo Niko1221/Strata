@@ -5921,6 +5921,18 @@ void Verifier::invalidate_solo_graphs() {
     solo_layer_ar_mask_ = 0;
 }
 
+bool Verifier::tail_offsets(int64_t first, int64_t count, const uint64_t* offsets) {
+    if (!tail_capable() || first < 0 || count <= 0 || count > hits_.n_slots-first) return false;
+    auto* dst = slot_off_d_ + first;
+    const auto* src = offsets ? offsets : hits_.slot_off+first;
+    const auto bytes = (size_t)count*sizeof(uint64_t);
+    if (cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaStreamSynchronize(nullptr) != cudaSuccess) return false;
+    std::vector<uint64_t> check((size_t)count);
+    return cudaMemcpy(check.data(), dst, bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+           std::equal(check.begin(), check.end(), src);
+}
+
 // #871: is the zero-doorbell graph right for the next window?  Only while every expert of [lb_, le_) is in VRAM now
 // (the host table is the one the device copy was uploaded from; a loan, a VRAM shrink or a swap in flight has
 // marked some -1).  Not: the doorbell graph, which asks the pool for what the device does not hold.

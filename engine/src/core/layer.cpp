@@ -67,6 +67,8 @@
 #endif
 #include <memory>
 #include <vector>
+#include <atomic>
+#include "strata/core/kv_tail.hpp"
 namespace strata::core {
 namespace { bool g_shared_early = true; bool g_fused_gr = false; bool g_fast_attn = true; bool g_publish_kernel = true; bool g_fused_gdn = true; bool g_fast_select = true; }
 namespace {constexpr int Q8K_BYTES_PER_BLOCK = 292;
@@ -841,6 +843,7 @@ int64_t g_kv_elastic_init = 16384;
 bool g_slot_kv_elastic = false;
 int64_t g_slot_kv_elastic_init = 0;
 struct ElasticPool {
+    int tail_v = -1;  // code array index, negative outside supported linear pools
     strata::core::VmmRange range;
     std::vector<uint64_t> off, per_slot;   // each array's offset in the range (whole chunks) and bytes per page slot
     int64_t n_slots = 0, page_size = 0;
@@ -1031,6 +1034,25 @@ uint64_t qsa_slot_kv_elastic_mapped_bytes() {
         if (p && p->slot_mode) n += (uint64_t) p->range.mapped_count() * strata::core::vmm_granularity();
     return n;
 }
+static std::atomic<uint64_t> tail_epoch{0};
+uint64_t qsa_tail_epoch() { return tail_epoch.load(std::memory_order_relaxed); }
+
+std::vector<TailSpan> qsa_tail_spans() {
+    std::vector<TailSpan> spans;
+    if (!g_kv_elastic) return spans;
+    for (const auto& p : g_pools) {
+        if (!p) continue;
+        if (p->slot_mode || p->tail_v < 1 || p->page_size <= 0) return {};
+        for (int a : {0, p->tail_v}) {
+            if ((size_t)a >= p->off.size() || (size_t)a >= p->per_slot.size()) return {};
+            const uint64_t n = pool_array_mapped_chunks(*p, a);
+            spans.push_back({(uint64_t)(uintptr_t)p->range.base()+p->off[a],
+                             n*vmm_granularity(), p->per_slot[a], (uint64_t)p->page_size});
+        }
+    }
+    return spans;
+}
+
 int64_t qsa_kv_elastic_cells() {
     int64_t cells = std::numeric_limits<int64_t>::max();
     for (const auto& p : g_pools) if (p && !p->slot_mode) cells = std::min<int64_t>(cells, pool_slots_mapped(*p) * p->page_size);
@@ -1472,6 +1494,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         pool->per_slot = per;
         pool->n_slots = p.slots;
         pool->page_size = s.page_size;
+        if (ring_cells == 0 && p.slots == pages && !use_shared) pool->tail_v = st.kv_hybrid ? 2 : 1;
         std::vector<int64_t> init_fresh;
         if (!pool->range.reserve(at) || !pool_map_only(*pool, g_kv_elastic_init, [] { return (strata::core::VmmChunk) 0; }, init_fresh)) {
             std::fprintf(stderr, "strata: the elastic K/V could not reserve or map its pools\n");
@@ -1788,10 +1811,20 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     // faults in __amd_rocclr_fillBufferAligned; zero one mapped VMM chunk at a time.
     const ElasticPool* ep = pool_get(st.kv_elastic);
     if (ep != nullptr) {
+        auto* reset = ep->tail_v >= 0 ? active_tail_reset : nullptr;
+        if (ep->tail_v >= 0 && !reset) tail_epoch.fetch_add(1, std::memory_order_relaxed);
         const uint64_t G = strata::core::vmm_granularity();
-        for (int64_t c = 0; c < ep->range.chunks(); ++c)
-            if (ep->range.mapped(c))
-                cudaMemsetAsync(ep->range.base() + (uint64_t) c * G, 0, (size_t) G, cs);
+        for (int64_t c = 0; c < ep->range.chunks(); ++c) {
+            if (!ep->range.mapped(c)) continue;
+            auto* dst = ep->range.base() + (uint64_t)c * G;
+            if (!reset) {
+                cudaMemsetAsync(dst, 0, (size_t)G, cs);
+                continue;
+            }
+            reset->clear_chunk((uint64_t)(uintptr_t)dst, G, [&](uint64_t addr, uint64_t bytes) {
+                return cudaMemsetAsync((void*)(uintptr_t)addr, 0, (size_t)bytes, cs) == cudaSuccess;
+            });
+        }
         if (ep->slot_mode) {
             const size_t scale_rows = (size_t) st.n_slots * s.n_head_kv * s.page_size;
             if (scale_rows > 0) {
