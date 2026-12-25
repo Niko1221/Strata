@@ -144,6 +144,24 @@ __global__ void __launch_bounds__(256) k_iq_w1_single(
     }
 }
 
+template <int CODE>
+__device__ __forceinline__ bool iq_lane_x_nonzero(const int8_t* __restrict__ xq_sb,
+                                                  const float2* __restrict__ xd_sb, int lane) {
+    const int ib = lane >> 2;
+    if (xd_sb[ib].x == 0.0f) return false;
+    if constexpr (CODE == DC_Q4_K) {
+        return true;  // Q4_K subtracts w.s1 * xd.y (32-elem sub-block sum)
+    } else if constexpr (CODE >= DC_R4_IQ3S_32 && CODE <= DC_R4_IQ1_16) {
+        const int sub = lane & 3;
+        const int x0 = *reinterpret_cast<const int*>(xq_sb + ib * 32 + sub * 4);
+        const int x1 = *reinterpret_cast<const int*>(xq_sb + ib * 32 + 16 + sub * 4);
+        return (x0 | x1) != 0;
+    } else {
+        const int2 x01 = *reinterpret_cast<const int2*>(xq_sb + lane * 8);
+        return (x01.x | x01.y) != 0;
+    }
+}
+
 template <int CODE, int RW>
 __device__ __forceinline__ void w2_rows_1(const uint8_t* __restrict__ base, int r0, int lane,
                                           const int8_t* __restrict__ xq, const float2* __restrict__ xd,
@@ -151,12 +169,11 @@ __device__ __forceinline__ void w2_rows_1(const uint8_t* __restrict__ base, int 
     constexpr int SBB = (CODE == DC_IQ1_S) ? 50 : (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
                         (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 :
                         (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : 144;
-    const int ib = lane >> 2;
     #pragma unroll 1
     for (int sbi = 0; sbi < 16; ++sbi) {
-        const float dx = xd[sbi * 8 + ib].x;
-        if (!__any_sync(0xffffffffu, dx != 0.0f)) continue;
-        if (dx != 0.0f) {
+        const bool nz = iq_lane_x_nonzero<CODE>(xq + sbi * 256, xd + sbi * 8, lane);
+        if (!__any_sync(0xffffffffu, nz)) continue;
+        if (nz) {
             #pragma unroll
             for (int j = 0; j < RW; ++j) {
                 const uint8_t* sb = base + ((size_t)(r0 + j) * 16 + (size_t)sbi) * (size_t)SBB;
@@ -368,16 +385,15 @@ __device__ __forceinline__ void w2_stage_dedup(
     constexpr int SBB = (CODE == DC_IQ1_S) ? 50 : (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
                         (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 :
                         (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : 144;
-    const int ib = lane >> 2;
     #pragma unroll
     for (int u = 0; u < 4; ++u) {
-        bool any_lane = false;
+        unsigned qmask = 0u;
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
-            if (q < cnt && xd[q][u * 8 + ib].x != 0.0f) any_lane = true;
+            if (q < cnt && iq_lane_x_nonzero<CODE>(xq[q] + u * 256, xd[q] + u * 8, lane)) qmask |= (1u << q);
         }
-        if (!__any_sync(0xffffffffu, any_lane)) continue;
-        if (any_lane) {
+        if (!__any_sync(0xffffffffu, qmask != 0u)) continue;
+        if (qmask != 0u) {
             #pragma unroll
             for (int j = 0; j < RW; ++j) {
                 const uint8_t* sb = base + ((size_t)(r0 + j) * 16 + (size_t)(sb0 + u)) * (size_t)SBB;
@@ -385,7 +401,7 @@ __device__ __forceinline__ void w2_stage_dedup(
                 iq_decode_lane<CODE>(sb, lane, w);
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
-                    if (q < cnt && xd[q][u * 8 + ib].x != 0.0f) {
+                    if (qmask & (1u << q)) {
                         acc[j][q] += iq_lane_dot_q8<CODE>(w, xq[q] + u * 256, xd[q] + u * 8, lane);
                     }
                 }
