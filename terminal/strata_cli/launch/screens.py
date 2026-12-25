@@ -327,12 +327,13 @@ class StartScreen(Base):
         items: list[Item] = []
         for p in self.presets:
             sm = store.summary(p)
+            fam = str(sm.get("family") or p.family or "")
             is_hy4 = p.family == "hy4-flash"
             is_native_strata = p.family in ("hy4-flash", "inkling-2-mini")
             req = "1 request" if is_hy4 else ((f"{p.parallel} request" + ("s" if p.parallel != 1 else "")) if p.parallel else "fit to card")
             tuned = "built-in" if is_native_strata else (f"tuned {p.tuned_at[5:]}" if p.is_tuned and p.tuned_at else "not tuned")
             used = f"last used {p.last_used[5:10]}" if p.last_used else "not used yet"
-            cells = [p.name or "?", str(sm["model"]), S.context_label(p.context), req, Cell(tuned, MUTE if (not p.is_tuned and not is_native_strata) else ""), Cell(used, MUTE)]
+            cells = [p.name or "?", fam, str(sm["model"]), S.context_label(p.context), req, Cell(tuned, MUTE if (not p.is_tuned and not is_native_strata) else ""), Cell(used, MUTE)]
             items.append(Item(cells if with_used else cells[:-1], key=("preset", p.name)))
         items.append(Item([Cell("Set up from the beginning", "")], key=("new", None)))
         items.append(Item([Cell("Use model files I already have", "")], key=("own", None)))
@@ -345,7 +346,7 @@ class StartScreen(Base):
         """The preset row's columns for this window (0217 item 11: at 80 columns "tuned 10-16" and "last used 11-12" ran past the edge and ended in "not tu"): the name takes
         what is left, and "last used" is shown only where it fits whole."""
         room = self.width() - 2                          # (the two cells of the cursor)
-        fixed = [14, 7, 13, 13]                          # model, context, requests, tuned
+        fixed = [18, 14, 7, 13, 13]                      # family, model, context, requests, tuned
         used = 17
         if room - sum(fixed) - used >= 24:
             return [("", min(34, room - sum(fixed) - used)), *[("", w) for w in fixed], ("", 0)], True
