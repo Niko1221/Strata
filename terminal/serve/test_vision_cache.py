@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from serve import server
+from serve.fifo_lock import FifoLock
 from serve.frontend import ChatTemplate
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,7 +52,7 @@ class EncoderPipe:
 class TrackedLock:
     """Report the second request's lock attempt without changing Lock's acquisition/release behavior."""
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = FifoLock()
         self.attempted = threading.Event()
 
     def acquire(self, *args, **kwargs):
