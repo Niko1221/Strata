@@ -567,11 +567,17 @@ def _add_build_command(a, ctx, machine: bool, root: Path) -> int:
         added = local_engine.add_build(root, Path(a.folder), backend=a.backend, detected=None if a.backend else ctx.hardware.get("backend"))
     except local_engine.AddBuildError as exc:
         raise updater.UpdateError(str(exc), exc.exit_code) from None
-    out = lib.use_engine(ctx, lib.QWEN, added["folder"])
+    shape = added.get("shape")                           # a build of another model shape (`strata --geometry`): that shape's engine, switched in its own folder
+    out = lib.use_engine(ctx, lib.SHAPE_PREFIX + shape if shape else lib.QWEN, added["folder"])
     if machine:
         print(json.dumps({"schema_version": 1, "ok": True, "added": added, **out}, ensure_ascii=False))
         return 0
-    print(f"Engine {added['version']} from {Path(a.folder).expanduser()} is added as a local build ({added['folder']}) and is now in use.")
+    if shape:
+        from strata_control import shape_engine
+        print(f"Engine {added['version']} from {Path(a.folder).expanduser()} is added as a local build of the engine for {shape_engine.label(shape, backend=added['backend'])} ({added['folder']}) "
+              "and is now in use for that model. The Strata engine is unchanged.")
+    else:
+        print(f"Engine {added['version']} from {Path(a.folder).expanduser()} is added as a local build ({added['folder']}) and is now in use.")
     print("It is not signed by Strata: it runs because you chose it, and Strata never picks it by itself.")
     print("`strata components use newest` goes back to the released engines; `strata components remove "
           f"{added['folder']}` deletes it (after switching away from it).")
