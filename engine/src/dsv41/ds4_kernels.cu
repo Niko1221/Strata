@@ -406,6 +406,36 @@ __global__ void __launch_bounds__(1024) hc_pre_norm_kernel(const float* __restri
     for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) x[e] = w != nullptr ? r[n] * inv * w[e] : r[n];
 }
 
+__global__ void __launch_bounds__(1024) split_norm4_kernel(const float* __restrict__ h, const float* __restrict__ mix,
+                                                           const float* __restrict__ w, int dim, int hc, float eps,
+                                                           float* __restrict__ x, const float* mixes,
+                                                           const float* scale, const float* base, int iters, float hc_eps,
+                                                           float* pre, float* post, float* comb) {
+    const int t = blockIdx.x;
+    // The normalizer consumes the preceding pre weights. The next weights
+    // depend only on mixes, so their Sinkhorn iteration can run concurrently.
+    if (blockIdx.y) {
+        if (threadIdx.x < 32)
+            hc_split_body(mixes + (size_t)t * 32, t, threadIdx.x, scale, base, 4, iters, hc_eps, pre, post, comb);
+        return;
+    }
+    h += (size_t) t * hc * dim;
+    mix += (size_t) t * 8;
+    x += (size_t) t * dim;
+    float r[5];
+    float ss = 0.0f;
+    int n = 0;
+    for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) {
+        float a = 0.0f;
+        for (int s = 0; s < hc; ++s) a += mix[s] * h[(size_t) s * dim + e];
+        r[n] = a;
+        ss += a * a;
+    }
+    const float inv = rsqrtf(block_sum(ss) / (float) dim + eps);
+    n = 0;
+    for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) x[e] = w != nullptr ? r[n] * inv * w[e] : r[n];
+}
+
 __global__ void hc_post_kernel(const float* __restrict__ y, const float* __restrict__ res,
                                const float* __restrict__ post, const float* __restrict__ comb, int dim, int hc,
                                float* __restrict__ out) {
@@ -1944,6 +1974,77 @@ __global__ void __launch_bounds__(kThreads) ar_once_kernel(float* x, int n4, flo
     }
 }
 
+// TP4, D=5120, H=4. Each CTA publishes one stripe to a different mapped slot
+// each round. Only the next window reuses its input. No device peer accesses.
+template<int Scheme>
+__global__ void __launch_bounds__(256) ar4_post_kernel(
+    const float* __restrict__ x, const float* __restrict__ res, const float* __restrict__ post,
+    const float* __restrict__ comb, float* __restrict__ out, int n4, float* rows, size_t stride,
+    unsigned* flags, int mi, int slot, int slots, unsigned seq) {
+    constexpr int width = 1280;
+    int i = threadIdx.x, q = blockIdx.x * 256 + i;
+    auto flag = [&](int m) { return flags + (((size_t)m * slots + slot) * kArBlocks + blockIdx.x) * 8; };
+    auto row = [&](int m) { return (float4*)(rows + ((size_t)m * slots + slot) * stride); };
+    const int step = 256 * gridDim.x;
+    for (int j=q; j<n4; j+=step) row(mi)[j] = ((const float4*)x)[j];
+    __threadfence_system();
+    __syncthreads();
+    if (i == 0) *(volatile unsigned*)flag(mi) = seq;
+    // Issue independent residual reads while warp zero polls the other ranks.
+    float4 early[4];
+    if (Scheme && q<n4) {
+        #pragma unroll
+        for (int j=0; j<4; ++j) early[j] = ((const float4*)res)[q + (3*(q/width)+j)*width];
+    }
+    if (i < 4 && i != mi) wait_at_least(flag(i), seq);
+    __syncthreads();
+    for (int pos=q; pos<n4; pos+=step) {
+        int t = pos/width;
+        const int off = pos + 3*t*width;
+        float4 p[4], r[4];
+        #pragma unroll
+        for (int m=0; m<4; ++m)
+            p[m] = (m == mi) ? ((const float4*)x)[pos] : ld_fresh(row(m)+pos);
+        #pragma unroll
+        for (int j=0; j<4; ++j)
+            r[j] = (Scheme && pos==q) ? early[j] : ((const float4*)res)[off+j*width];
+        float4 v = p[0];
+        #pragma unroll
+        for (int m=1; m<4; ++m) {
+            v.x = __fadd_rn(v.x,p[m].x);
+            v.y = __fadd_rn(v.y,p[m].y);
+            v.z = __fadd_rn(v.z,p[m].z);
+            v.w = __fadd_rn(v.w,p[m].w);
+        }
+        #pragma unroll
+        for (int k=0; k<4; ++k) {
+            float a = post[t*8+k];
+            float4 y = make_float4(__fmul_rn(a,v.x), __fmul_rn(a,v.y), __fmul_rn(a,v.z), __fmul_rn(a,v.w));
+            #pragma unroll
+            for (int j=0; j<4; ++j) {
+                float c = comb[t*64+4*j+k];
+                y.x += c*r[j].x; y.y += c*r[j].y; y.z += c*r[j].z; y.w += c*r[j].w;
+            }
+            ((float4*)out)[off+k*width] = y;
+        }
+    }
+}
+
+// Independent consumers for the three remote shards. The host-mapped
+// producer flag still orders each shard and the caller keeps the slot ack.
+__global__ void gather4_kernel(float* dst, const float* src, const unsigned* flags,
+                               int rows, int cols, unsigned seq) {
+    const int m = blockIdx.y;
+    if (!threadIdx.x) wait_at_least(flags + 32*m, seq);
+    __syncthreads();
+    int w = cols / 4;
+    auto* from = (const float4*)src + (size_t)m * kWin * w;
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < rows*w; j += blockDim.x*gridDim.x) {
+        int r = j / w;
+        ((float4*)dst)[(r*3 + m + 1)*w + j] = ld_fresh(from + j);
+    }
+}
+
 // ar_rs_kernel with the rows and the sums in FP16 (DS4_AR_F16): half the bytes over PCIe.  Every member's partial is
 // rounded to FP16 (the owner's too), summed in F32 in member order, the sum rounded to FP16 - and every member, the
 // owner too, takes that rounded sum, so the members' copies of the stream stay the same
@@ -2837,6 +2938,26 @@ void set_flag(unsigned* flag, unsigned v, cudaStream_t s) {
     strata_ds4_launch(set_flag_kernel, 1, 1, 0, s, flag, v);
     win_submit(s);   // (the writer on another GPU waits for this acknowledgement before its next put - #384)
 }
+void fused_post4(const float* x, const float* res, const float* post, const float* comb, float* out,
+                 int T, const ArGroup& a, int mi, unsigned seq, bool prefetch, cudaStream_t s) {
+    const int grid = T == 1 ? 8 : T <= 3 ? 4 : T == 4 ? 8 : 12;
+    const int slot = (int)(seq % (unsigned)a.slots);
+    if (prefetch)
+        strata_ds4_launch(ar4_post_kernel<1>, grid, 256, 0, s, x, res, post, comb, out, T*1280, a.data, a.stride, a.bflags, mi, slot, a.slots, seq);
+    else
+        strata_ds4_launch(ar4_post_kernel<0>, grid, 256, 0, s, x, res, post, comb, out, T*1280, a.data, a.stride, a.bflags, mi, slot, a.slots, seq);
+}
+
+void split_norm4(const float* h, const float* prev, const float* w, int T, float eps, float* x,
+                 const float* mixes, const float* scale, const float* base, int iters, float hc_eps,
+                 float* pre, float* post, float* comb, cudaStream_t s) {
+    strata_ds4_launch(split_norm4_kernel, dim3(T,2), 1024, 0, s, h, prev, w, 5120, 4, eps, x, mixes, scale, base, iters, hc_eps, pre, post, comb);
+}
+
+void gather_head4(float* dst, const float* src, const unsigned* flags, int rows, int cols, unsigned seq, cudaStream_t s) {
+    strata_ds4_launch(gather4_kernel, dim3(16,3), 256, 0, s, dst, src, flags, rows, cols, seq);
+}
+
 void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s) {
     const int slot = (int) (seq % (unsigned) a.slots);
     if (a.nm > 2 && a.sums != nullptr && a.bflags != nullptr) {   // (the reduce-scatter: ar_rs_kernel)

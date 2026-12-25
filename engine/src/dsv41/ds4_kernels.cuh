@@ -319,6 +319,13 @@ struct ArGroup {
     bool tuned = false;
 };
 constexpr int kArBlocks = 64;
+void fused_post4(const float* x, const float* res, const float* post, const float* comb, float* out,
+                 int T, const ArGroup& a, int mi, unsigned seq, bool prefetch, cudaStream_t s);
+void split_norm4(const float* h, const float* prev, const float* w, int T, float eps, float* x,
+                 const float* mixes, const float* scale, const float* base, int iters, float hc_eps,
+                 float* pre, float* post, float* comb, cudaStream_t s);
+void gather_head4(float* dst, const float* src, const unsigned* flags, int rows, int cols, unsigned seq, cudaStream_t s);
+
 void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s);
 
 }  // namespace strata::ds4

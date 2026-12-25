@@ -1250,6 +1250,7 @@ struct WindowGraphs {
 // mailbox seq of each layer (async: the device publishes its routing), the indexer's selection sizes and the candidate
 // blocks as each layer sees them, the window's hand-off seq
 struct WinPlan {
+    bool resident_route = false;
     bool par = false, async = false;
     unsigned win = 0;
     int k = 0;              // (a run of chunks) the chunk's index: its hand-off slot k % 2
@@ -1288,6 +1289,8 @@ struct Model::Impl {
     std::vector<Src> srcs;
     std::vector<Group> groups;
     std::vector<std::unique_ptr<Worker>> workers;   // threads mode: one per device
+    int decode_mask = 0;
+    bool resident4 = false;
     bool uneven4 = false;             // opt-in for 9 aligned GGUF FFN blocks on four GPUs
     bool par = false;                 // threads mode (the windows: decode)
     mutable int all_gfx12 = -1;       // rdna4(): -1 not asked yet
@@ -4207,6 +4210,17 @@ struct Model::Impl {
                 workers.push_back(std::make_unique<Worker>());
                 workers.back()->start();
             }
+#ifdef __linux__
+        if (comm_mode == 6 && g.hc == 4 && g.dim == 5120 && g.vocab == 129280 &&
+            !std::getenv("DS4_AR_F16") && !dump_s && !dump_l && par) {
+            resident4 = peer_devs.empty() && !trace_f && ahead_mode == 0 &&
+                std::all_of(L.begin(), L.end(), [](const Layer& l) {
+                    return l.n_exp > 0 && l.n_vram == l.n_exp && l.n_main == l.n_exp && l.vram_tab;
+                });
+            if (auto* v = std::getenv("DS4_DECODE")) decode_mask = std::atoi(v) & 31;
+            std::fprintf(stderr,"ds4: decode mask=%d resident=%d ahead=%d\n",decode_mask,(int)resident4,ahead_mode);
+        }
+#endif
         tune_lane();   // (before calibrate_paths: its CPU-lane speed is the chosen pools')
         calibrate_paths();
         lane_setup();
@@ -11754,7 +11768,8 @@ struct Model::Impl {
         init_pre(d.pre, T, d.st);
         WinPlan dp;   // (window attention alone: the mailbox seqs)
         dp.async = !sync_decode && T <= async_max_t;
-        for (int i = 0; i < g.n_mtp && dp.async; ++i) {
+        dp.resident_route = (decode_mask & 2) && resident4;
+        for (int i = 0; i < g.n_mtp && dp.async && !dp.resident_route; ++i) {
             const int il = g.nl + i;
             dp.seq[il] = ++seq_issued;
             layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
@@ -11947,7 +11962,8 @@ struct Model::Impl {
         embed(d.emb_rows, NR, d.h, D, H, d.st);
         init_pre(d.pre, NR, d.st);
         dp.async = par || !sync_decode;   // (a multi step's rows always on the async path)
-        for (int i = 0; i < g.n_mtp && dp.async; ++i) {
+        dp.resident_route = (decode_mask & 2) && resident4;
+        for (int i = 0; i < g.n_mtp && dp.async && !dp.resident_route; ++i) {
             const int il = g.nl + i;
             dp.seq[il] = ++seq_issued;
             layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
@@ -14152,6 +14168,7 @@ struct Model::Impl {
     // the window's plan, in window order (the indexer's and the candidate source's sizes carry from window to window)
     // (wp.nrow > 0: a multi step's rows, row t at wp.rpos[t] - decoded tokens, never a picture's)
     void plan_window(int64_t p0, int T, WinPlan& wp) {
+        wp.resident_route = (decode_mask & 2) && resident4;
         wp.par = par;
         // (a multi step's rows always on the async path, whatever their count: its verify windows reach 16 rows, and the
         //  host-routed path's sums for them were not its own decode's; Project Maya #611)
@@ -14177,7 +14194,7 @@ struct Model::Impl {
                 }
                 for (int t = 0; t < T; ++t) wp.topk[il][t] = cur_topk_n[t];
             }
-            if (wp.async) {
+            if (wp.async && !wp.resident_route) {
                 wp.seq[il] = ++seq_issued;
                 layer_of[wp.seq[il] % kRing].store(il, std::memory_order_release);
             }
@@ -14237,6 +14254,11 @@ struct Model::Impl {
             x.dst[0] = stage(mi);
             x.bytes[0] = (size_t) rows * vn * 4;
             xfer_put(x, flag(mi), seq, d.xcnt, d.st);
+            return true;
+        }
+        if ((decode_mask & 8) && nm == 4 && vn == Vmax && 4*vn == V && vn % 4 == 0) {
+            gather_head4(d.logits, stage(1), flag(1), rows, vn, seq, d.st);
+            set_flag(G.lg_ack + (size_t) slot * 32, seq, d.st);
             return true;
         }
         for (int m = 1; m < nm; ++m) {
@@ -14897,6 +14919,16 @@ struct Model::Impl {
         const int nm = L0.nm;
         const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
         const ArGroup& ag = groups[(size_t) L0.grp].ar;
+        const bool fusion = (decode_mask & 1) && nm == 4 && T <= 6 && ag.tuned && ag.slots >= 2;
+        const bool paired = (decode_mask & 4) && wp.async;
+        auto reduce_post = [&](float* values, const float* post, const float* comb) {
+            if (fusion) {
+                fused_post4(values, d.h, post, comb, d.h2, T, ag, mi, ++d.ar_seq, (decode_mask & 16) != 0, s);
+            } else {
+                if (nm > 1) allreduce(values, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
+                hc_post(values, d.h, post, comb, D, H, T, d.h2, s);
+            }
+        };
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
         if (ds4_dbg("DS4_DBG_SLOTS") && l.il < 2 && l.lay.fmt == gg::kFmtMXFP4) {   // DBG: a resident expert's bytes against its file's
             ds4_metal_flush();
@@ -14982,6 +15014,11 @@ struct Model::Impl {
         hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hca_scale, l.hca_base, H,
                      g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, s);
 #else
+        if (paired) {
+            hc_mix(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, s);
+            split_norm4(d.h, d.pre, l.attn_norm, T, g.eps, d.x, d.mix, l.hca_scale, l.hca_base,
+                        g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, s);
+        } else
         hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps,
                      d.a_pre, d.a_post, d.a_comb, s);
 #endif
@@ -14989,7 +15026,7 @@ struct Model::Impl {
         dump_sub(d, "a_pre", l.il, p0, T, d.a_pre, (size_t) T * 8 * 4);
         dump_sub(d, "a_post", l.il, p0, T, d.a_post, (size_t) T * 8 * 4);
         dump_sub(d, "a_comb", l.il, p0, T, d.a_comb, (size_t) T * 64 * 4);
-        hc_pre_norm(d.h, d.pre, l.attn_norm, D, H, T, g.eps, d.x, s);
+        if (!paired) hc_pre_norm(d.h, d.pre, l.attn_norm, D, H, T, g.eps, d.x, s);
         dump_sub(d, "pre_in", l.il, p0, T, d.pre, (size_t) T * 8 * 4);
         dump_sub(d, "attn_x", l.il, p0, T, d.x, (size_t) T * D * 4);
         {
@@ -15044,8 +15081,7 @@ struct Model::Impl {
             if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
         dump_sub(d, "ao", l.il, p0, T, d.ao, (size_t) T * D * 4);
-        if (nm > 1) allreduce(d.ao, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
-        hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
+        reduce_post(d.ao, d.a_post, d.a_comb);
         std::swap(d.h, d.h2);
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
         dump_sub(d, "h_attn", l.il, p0, T, d.h, (size_t) T * H * D * 4);
@@ -15055,10 +15091,15 @@ struct Model::Impl {
         hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hcf_scale, l.hcf_base, H,
                      g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, s);
 #else
+        if (paired) {
+            hc_mix(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, s);
+            split_norm4(d.h, d.a_pre, l.ffn_norm, T, g.eps, d.x, d.mix, l.hcf_scale, l.hcf_base,
+                        g.sinkhorn, g.hc_eps, d.pre, d.f_post, d.f_comb, s);
+        } else
         hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps,
                      d.f_pre, d.f_post, d.f_comb, s);
 #endif
-        hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
+        if (!paired) hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
         dump_sub(d, "f_pre", l.il, p0, T, d.f_pre, (size_t) T * 8 * 4);
         dump_sub(d, "f_post", l.il, p0, T, d.f_post, (size_t) T * 8 * 4);
         dump_sub(d, "f_comb", l.il, p0, T, d.f_comb, (size_t) T * 64 * 4);
@@ -15070,7 +15111,9 @@ struct Model::Impl {
             gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
             const unsigned sq = wp.seq[l.il];
             const int slot = (int) (sq % kRing);
-            const bool lead = mi == 0;
+            // With all experts permanently resident the mailbox would
+            // publish an empty CPU job. No sequence is reserved for it.
+            const bool lead = mi == 0 && !wp.resident_route;
             int na[2] = {0, 0};   // lookahead: the next layers' guesses (their gate on this FFN input), published below
             for (int a = 1; lead && a <= std::min(2, ahead_mode); ++a) {
                 const Layer* nx = ahead_layer(L0, a);
@@ -15188,10 +15231,9 @@ struct Model::Impl {
                 }
             }
             if (lead) st.experts += (int64_t) T * l.k_exp;
-            if (nm > 1) allreduce(d.moe_out, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
-            hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
+            reduce_post(d.moe_out, d.f_post, d.f_comb);
             std::swap(d.h, d.h2);
-            CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
+            if (!paired) CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
             prof_mark(d, 5);
             return true;
         }
