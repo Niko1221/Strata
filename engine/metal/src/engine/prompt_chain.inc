@@ -95,7 +95,7 @@ bool Window::pc_setup(int C) {
         auto v7_gu_ok = [](int t) {
             return t == ref::Q6_K || t == ref::IQ4_XS || t == ref::Q4_K || t == ref::IQ3_S || t == ref::Q3_K ||
                    t == ref::Q2_K || t == ref::Q5_K || t == ref::Q8_0 || t == ref::IQ3_XXS || t == ref::IQ2_S ||
-                   t == ref::IQ2_XS || t == ref::IQ2_XXS || t == ref::Q2_0;
+                   t == ref::IQ2_XS || t == ref::IQ2_XXS || t == ref::IQ1_M || t == ref::Q2_0;
         };
         auto v7_dn_ok = [](int t) {
             return t == ref::Q6_K || t == ref::IQ4_XS || t == ref::Q4_K || t == ref::IQ3_S || t == ref::Q3_K ||

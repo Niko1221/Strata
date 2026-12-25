@@ -49,7 +49,18 @@ bool ExpertStream::wanted(const gguf::File& f, const mtl::Context& cx) {
     uint64_t phys = 0;
     size_t len = sizeof phys;
     sysctlbyname("hw.memsize", &phys, &len, nullptr, 0);
-    return !resident_fits((double) phys, (double) cx.recommended_working_set(), (double) all, 12.0 * (1ull << 30));
+    double phys_f = (double) phys;
+    double ws_f = (double) cx.recommended_working_set();
+    if (const char* pe = std::getenv("STRATA_METAL_PHYS_GB"); pe && *pe) {
+        phys_f = std::atof(pe) * 1.0737418e9;
+        ws_f = 0.78 * phys_f;
+    }
+    // U4: q4_lite (40L, N=2048, 10 QSA layers) needs ~5.5 GiB for prompt scratch, KV, and drafter (vs 12 GiB for 67B Flash-Next),
+    // letting 32 GB Macs keep Compact / Q3_K / Q3_K_XL / Q4_K_S resident instead of forcing SSD streaming.
+    constexpr double kOverhead = (strata_metal::geo::N <= 2048 && strata_metal::geo::NL <= 40)
+                                     ? (5.5 * (1ull << 30))
+                                     : (12.0 * (1ull << 30));
+    return !resident_fits(phys_f, ws_f, (double) all, kOverhead);
 }
 
 ExpertStream::~ExpertStream() {
