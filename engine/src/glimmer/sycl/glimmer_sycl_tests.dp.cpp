@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -114,6 +115,87 @@ void fill_random_quant_weights(int qtype, int N, int K, std::vector<uint8_t>& ou
             }
         }
     }
+}
+
+void test_kv5_causal(sycl::queue& q) {
+    if (!w2_kv5_active()) {
+        std::printf("[SKIP] Wave-2 Q5_0 attention is disabled\n");
+        return;
+    }
+    constexpr int H = 32, HKV = 2, D = 128, max_rows = 64, cap = 32768 + max_rows;
+    constexpr int q_stride = H * D, kv_stride = HKV * D;
+    const size_t bytes = w2_kv5_cache_bytes(HKV, D, cap);
+    auto* kc = sycl::aligned_alloc_device<uint8_t>(256, bytes, q);
+    auto* vc = sycl::aligned_alloc_device<uint8_t>(256, bytes, q);
+    auto alloc = [&](size_t n) { return sycl::aligned_alloc_device<float>(256, n, q); };
+    auto* queries = alloc(max_rows * q_stride);
+    auto* keys = alloc(cap * kv_stride);
+    auto* values = alloc(cap * kv_stride);
+    auto* output = alloc(max_rows * q_stride);
+    if (!kc || !vc || !queries || !keys || !values || !output) throw std::bad_alloc();
+    std::mt19937 rng(10236);
+    std::vector<float> tmp(cap * kv_stride);
+    auto upload = [&](float* ptr, int n, bool vary) {
+        // Give three of token 160's four V blocks a smaller relative scale.
+        for (int i = 0; i < n; ++i) {
+            tmp[i] = (static_cast<int>(rng() % 20001) - 10000) * 0.00017f;
+            if (vary && i / kv_stride == 160 && (i % D) >= 32) tmp[i] *= 0.1738f;
+        }
+        q.memcpy(ptr, tmp.data(), n * sizeof(float)).wait_and_throw();
+    };
+    upload(queries, max_rows * q_stride, false);
+    upload(keys, cap * kv_stride, false);
+    upload(values, cap * kv_stride, true);
+    q.memset(kc, 0, bytes);
+    q.memset(vc, 0, bytes);
+    auto append = [&](int pos, int n) {
+        launch_w2_kv5_append(q, keys + pos * kv_stride, values + pos * kv_stride, false,
+                             kc, vc, n, HKV, D, cap, pos);
+    };
+    auto attn = [&](int pos, int n, bool single) {
+        const int step = single ? 1 : n;
+        q.memset(output, single ? 0x55 : 0xaa, n * q_stride * sizeof(float));
+        for (int i = 0; i < n; i += step) {
+            if (!launch_w2_kv5_solo_attention(q, queries + i * q_stride, kc, vc, output + i * q_stride,
+                                               pos + i, step, H, HKV, D, 0, cap, 1.0f / std::sqrt(float(D))))
+                throw std::runtime_error("Q5_0 attention did not dispatch");
+            if (single) q.wait_and_throw();
+        }
+        std::vector<float> result(n * q_stride);
+        q.memcpy(result.data(), output, result.size() * sizeof(float)).wait_and_throw();
+        return result;
+    };
+    auto diff = [](const std::vector<float>& a, const std::vector<float>& b, const std::string& name) {
+        int count = 0, rows = 0;
+        for (size_t i = 0; i < a.size(); i += q_stride) {
+            if (std::memcmp(a.data() + i, b.data() + i, q_stride * sizeof(float))) ++rows;
+            for (size_t j = i; j < i + q_stride; ++j) {
+                if (!std::isfinite(a[j]) || !std::isfinite(b[j])) throw std::runtime_error("nonfinite");
+                if (std::memcmp(&a[j], &b[j], sizeof(float))) ++count;
+            }
+        }
+        report(name.c_str(), count == 0, "rows=" + std::to_string(rows) + " values=" + std::to_string(count));
+    };
+    // Append 15 masked tokens to the same physical tile. The query and
+    // every visible KV cell stay identical.
+    append(0, 161);
+    const auto prior = attn(160, 1, false);
+    append(161, 15);
+    const auto after = attn(160, 1, false);
+    diff(prior, after, "kv5_future_values");
+    diff(after, attn(160, 1, true), "kv5_repeat");
+    // Compare each complete window to single-token calls on the same
+    // cache, including windows that straddle a change in split count.
+    append(176, cap - 176);
+    for (int t : {5, 16, 32, 64}) {
+        for (int pos : {160, 1000, 1023, 2047, 4095, 8191, 16380, 32767}) {
+            const auto single = attn(pos, t, true);
+            diff(single, attn(pos, t, false), "kv5_t" + std::to_string(t) + "_pos" + std::to_string(pos));
+        }
+    }
+    for (auto* p : {queries, keys, values, output}) sycl::free(p, q);
+    sycl::free(kc, q);
+    sycl::free(vc, q);
 }
 
 void test_all_quant_formats(sycl::queue& q, const sycl_rt::SyclIqTables& tbl) {
@@ -629,6 +711,7 @@ int main(int argc, char** argv) {
     auto& q = sycl_rt::queue_of(0);
     const auto& tbl = sycl_rt::iq_tables_of(0);
 
+    test_kv5_causal(q);
     test_all_quant_formats(q, tbl);
     test_dense_xmx_gemm(q);
     test_bitplane_head(q, tbl);
