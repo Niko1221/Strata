@@ -629,7 +629,8 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q, const float* __restrict
                                   __half* __restrict__ cache_k, __half* __restrict__ cache_v,
                                   const int* __restrict__ d_pos, int max_seq, int n_head, int n_kv, int head_dim,
                                   float eps, float rope_base, bool use_rope, int sw_win,
-                                  bool interleaved_rope = true) {
+                                  bool interleaved_rope = true,
+                                  const int* __restrict__ d_row_depth = nullptr) {
     const int pos0 = *d_pos;
     const int h = blockIdx.x;
     const int row = blockIdx.y;
@@ -669,7 +670,8 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q, const float* __restrict
     if (use_rope) {
         const float freq = rope_inv_freq(tid, head_dim, rope_base);
         float sn, cs;
-        rope_sincos(pos0 + row, freq, sn, cs);
+        const int rope_pos = pos0 + (d_row_depth ? d_row_depth[row] : row);
+        rope_sincos(rope_pos, freq, sn, cs);
         const float rx0 = x0 * cs - x1 * sn;
         const float rx1 = x0 * sn + x1 * cs;
         x0 = rx0;
@@ -766,7 +768,9 @@ __global__ void __launch_bounds__(256) k_gqa_attention_fp16_w(
     float* __restrict__ out,
     const int* __restrict__ d_pos, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, bool causal, float scale,
-    const int* __restrict__ d_min_pos = nullptr) {
+    const int* __restrict__ d_min_pos = nullptr,
+    const int* __restrict__ d_row_depth = nullptr,
+    const uint32_t* __restrict__ d_row_mask = nullptr) {
     constexpr int kWarps = 8, kWidth = 128;
     const int pos0 = *d_pos;
     const int h = blockIdx.x;
@@ -774,12 +778,14 @@ __global__ void __launch_bounds__(256) k_gqa_attention_fp16_w(
     const int kv_h = h / (n_head / n_kv);
     const int q_pos = pos0 + row;
     const int end_p = causal ? (q_pos + 1) : pos0;
-    int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
+    const int swa_end = causal ? (pos0 + (d_row_depth ? d_row_depth[row] : row) + 1) : pos0;
+    int p0 = (sw_win > 0 && swa_end > sw_win) ? (swa_end - sw_win) : 0;
     if (!causal && d_min_pos != nullptr) {
         const int mp = min(*d_min_pos, max(0, end_p - 1));
         if (mp > p0) p0 = mp;
     }
     const int n_pos = end_p - p0;
+    const uint32_t my_mask = (d_row_mask != nullptr) ? d_row_mask[row] : 0xffffffffu;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
 
@@ -789,7 +795,9 @@ __global__ void __launch_bounds__(256) k_gqa_attention_fp16_w(
     const int kv_mask = sw_pow2_mask(kv_cap);
     float l = 0.0f, m = -INFINITY, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     for (int p = warp; p < n_pos; p += kWarps) {
-        const int slot = sw_slot_fast(p0 + p, kv_cap, kv_mask);
+        const int abs_k = p0 + p;
+        if (d_row_mask != nullptr && abs_k >= pos0 && (((my_mask >> (abs_k - pos0)) & 1u) == 0u)) continue;
+        const int slot = sw_slot_fast(abs_k, kv_cap, kv_mask);
         const size_t kv_off = (static_cast<size_t>(slot) * n_kv + kv_h) * head_dim + 4 * lane;
         const __half2 kh0 = *reinterpret_cast<const __half2*>(cache_k + kv_off);
         const __half2 kh1 = *reinterpret_cast<const __half2*>(cache_k + kv_off + 2);
@@ -1017,7 +1025,8 @@ __global__ void k_qk_norm_rope_kv8(
     int8_t* __restrict__ cache_k8, int8_t* __restrict__ cache_v8,
     const int* __restrict__ d_pos, int n_head, int n_kv, int head_dim,
     float eps, float rope_base, bool use_rope, int sw_win,
-    bool interleaved_rope = true) {
+    bool interleaved_rope = true,
+    const int* __restrict__ d_row_depth = nullptr) {
     const int pos0 = *d_pos;
     const int h = blockIdx.x;
     const int row = blockIdx.y;
@@ -1057,7 +1066,8 @@ __global__ void k_qk_norm_rope_kv8(
     if (use_rope) {
         const float freq = rope_inv_freq(tid, head_dim, rope_base);
         float sn, cs;
-        rope_sincos(pos0 + row, freq, sn, cs);
+        const int rope_pos = pos0 + (d_row_depth ? d_row_depth[row] : row);
+        rope_sincos(rope_pos, freq, sn, cs);
         const float rx0 = x0 * cs - x1 * sn;
         const float rx1 = x0 * sn + x1 * cs;
         x0 = rx0;
@@ -1125,7 +1135,9 @@ __global__ void k_gqa_attention_q8_w(
     const int8_t* __restrict__ cache_k8, const int8_t* __restrict__ cache_v8,
     float* __restrict__ out,
     const int* __restrict__ d_pos, int n_head, int n_kv, int head_dim,
-    int sw_win, int kv_cap, bool causal, float scale) {
+    int sw_win, int kv_cap, bool causal, float scale,
+    const int* __restrict__ d_row_depth = nullptr,
+    const uint32_t* __restrict__ d_row_mask = nullptr) {
     constexpr int kWarps = 8, kWidth = 128;
     const int pos0 = *d_pos;
     const int h = blockIdx.x;
@@ -1135,8 +1147,10 @@ __global__ void k_gqa_attention_q8_w(
     const int stride = kv8_stride(n_kv, head_dim);
     const int pos = pos0 + row;
     const int end_p = causal ? (pos + 1) : pos0;
-    const int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
+    const int swa_end = causal ? (pos0 + (d_row_depth ? d_row_depth[row] : row) + 1) : pos0;
+    const int p0 = (sw_win > 0 && swa_end > sw_win) ? (swa_end - sw_win) : 0;
     const int n_pos = end_p - p0;
+    const uint32_t my_mask = (d_row_mask != nullptr) ? d_row_mask[row] : 0xffffffffu;
     const size_t qoff = (static_cast<size_t>(row) * n_head + h) * head_dim;
     const float* qh = q + qoff;
     const int warp = threadIdx.x >> 5;
@@ -1150,7 +1164,9 @@ __global__ void k_gqa_attention_q8_w(
     const int g = (kvh * head_dim + 4 * lane) >> 5;
     const int kv_mask = sw_pow2_mask(kv_cap);
     for (int p = warp; p < n_pos; p += kWarps) {
-        const int c = sw_slot_fast(p0 + p, kv_cap, kv_mask);
+        const int abs_k = p0 + p;
+        if (d_row_mask != nullptr && abs_k >= pos0 && (((my_mask >> (abs_k - pos0)) & 1u) == 0u)) continue;
+        const int c = sw_slot_fast(abs_k, kv_cap, kv_mask);
         const int8_t* kcell = cache_k8 + static_cast<size_t>(c) * stride;
         const int8_t* kp = kcell + kvh * head_dim;
         const char4 kq = *reinterpret_cast<const char4*>(kp + 4 * lane);
@@ -1212,7 +1228,9 @@ __global__ void __launch_bounds__(256, 2) k_gqa_attention_q8_split_s1(
     float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
     const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, bool causal, float scale, int num_splits,
-    int split_stride = 0) {
+    int split_stride = 0,
+    const int* __restrict__ d_row_depth = nullptr,
+    const uint32_t* __restrict__ d_row_mask = nullptr) {
     constexpr int kWarps = 8, kWidth = 128, kHeadsPerWarp = 2, kTileP = 16;
     constexpr float kLog2e = 1.4426950408889634074f;
     constexpr float kLn2   = 0.6931471805599453094f;
@@ -1230,7 +1248,7 @@ __global__ void __launch_bounds__(256, 2) k_gqa_attention_q8_split_s1(
 
     const int nv = n_kv * head_dim; // 256
     const int stride = kv8_stride(n_kv, head_dim); // 272 (16-B aligned)
-    const int min_end_p = causal ? (pos0 + row0 + 1) : pos0;
+    const int min_end_p = causal ? (d_row_depth ? (pos0 + 1) : (pos0 + row0 + 1)) : pos0;
     const int max_end_p = causal ? (pos0 + row0 + tile_r) : pos0;
     const int min_p0 = (sw_win > 0 && min_end_p > sw_win) ? (min_end_p - sw_win) : 0;
     const int n_pos_tile = max(0, max_end_p - min_p0);
@@ -1318,9 +1336,12 @@ __global__ void __launch_bounds__(256, 2) k_gqa_attention_q8_split_s1(
             const float4 vf = *reinterpret_cast<const float4*>(&s_v[tp][4 * lane]);
 #pragma unroll
             for (int r = 0; r < kRowTile; ++r) {
+                if (r >= tile_r) continue;
                 const int end_p_r = causal ? (pos0 + row0 + r + 1) : pos0;
-                const int p0_r = (sw_win > 0 && end_p_r > sw_win) ? (end_p_r - sw_win) : 0;
-                if (r >= tile_r || abs_k < p0_r || abs_k >= end_p_r) continue;
+                const int swa_end_r = causal ? (pos0 + (d_row_depth ? d_row_depth[row0 + r] : (row0 + r)) + 1) : pos0;
+                const int p0_r = (sw_win > 0 && swa_end_r > sw_win) ? (swa_end_r - sw_win) : 0;
+                if (abs_k < p0_r || abs_k >= end_p_r) continue;
+                if (d_row_mask != nullptr && abs_k >= pos0 && (((d_row_mask[row0 + r] >> (abs_k - pos0)) & 1u) == 0u)) continue;
 #pragma unroll
                 for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
                     const float d = fmaf(qv[hq][r][0], kf.x,
@@ -1513,7 +1534,9 @@ __global__ void GLIMMER_GQA_SPLIT_LB k_gqa_attention_fp16_split_s1(
     float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
     const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, bool causal, float scale, int num_splits,
-    int split_stride = 0) {
+    int split_stride = 0,
+    const int* __restrict__ d_row_depth = nullptr,
+    const uint32_t* __restrict__ d_row_mask = nullptr) {
     constexpr int kWarps = 8, kWidth = 128, kHeadsPerWarp = 2, kTileP = 32;
     constexpr float kLog2e = 1.4426950408889634074f;
     constexpr float kLn2   = 0.6931471805599453094f;
@@ -1529,7 +1552,7 @@ __global__ void GLIMMER_GQA_SPLIT_LB k_gqa_attention_fp16_split_s1(
     const int lane = tid & 31;
     const int kv_mask = sw_pow2_mask(kv_cap);
 
-    const int min_end_p = causal ? (pos0 + row0 + 1) : pos0;
+    const int min_end_p = causal ? (d_row_depth ? (pos0 + 1) : (pos0 + row0 + 1)) : pos0;
     const int max_end_p = causal ? (pos0 + row0 + tile_r) : pos0;
     const int min_p0 = (sw_win > 0 && min_end_p > sw_win) ? (min_end_p - sw_win) : 0;
     const int n_pos_tile = max(0, max_end_p - min_p0);
@@ -1611,9 +1634,12 @@ __global__ void GLIMMER_GQA_SPLIT_LB k_gqa_attention_fp16_split_s1(
             const float2 vf1 = __half22float2(*reinterpret_cast<const __half2*>(&vu.y));
 #pragma unroll
             for (int r = 0; r < kRowTile; ++r) {
+                if (r >= tile_r) continue;
                 const int end_p_r = causal ? (pos0 + row0 + r + 1) : pos0;
-                const int p0_r = (sw_win > 0 && end_p_r > sw_win) ? (end_p_r - sw_win) : 0;
-                if (r >= tile_r || abs_k < p0_r || abs_k >= end_p_r) continue;
+                const int swa_end_r = causal ? (pos0 + (d_row_depth ? d_row_depth[row0 + r] : (row0 + r)) + 1) : pos0;
+                const int p0_r = (sw_win > 0 && swa_end_r > sw_win) ? (swa_end_r - sw_win) : 0;
+                if (abs_k < p0_r || abs_k >= end_p_r) continue;
+                if (d_row_mask != nullptr && abs_k >= pos0 && (((d_row_mask[row0 + r] >> (abs_k - pos0)) & 1u) == 0u)) continue;
 #pragma unroll
                 for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
                     const float d = fmaf(qv[hq][r][0], kf0.x,
@@ -1791,7 +1817,9 @@ __global__ void GLIMMER_GQA_SPLIT_LB k_gqa_attention_kvq_split_s1(
     float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
     const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, bool causal, float scale, int num_splits,
-    int split_stride = 0) {
+    int split_stride = 0,
+    const int* __restrict__ d_row_depth = nullptr,
+    const uint32_t* __restrict__ d_row_mask = nullptr) {
     constexpr int kWarps = 8, kWidth = 128, kHeadsPerWarp = 2, kTileP = 16;
     constexpr int BLK_BYTES = IS_Q5 ? 22 : 18;
     constexpr float kLog2e = 1.4426950408889634074f;
@@ -1810,7 +1838,7 @@ __global__ void GLIMMER_GQA_SPLIT_LB k_gqa_attention_kvq_split_s1(
 
     const int stride = kvq_stride(n_kv, head_dim, IS_Q5);
     const int blk_base = kvh * (head_dim >> 5);
-    const int min_end_p = causal ? (pos0 + row0 + 1) : pos0;
+    const int min_end_p = causal ? (d_row_depth ? (pos0 + 1) : (pos0 + row0 + 1)) : pos0;
     const int max_end_p = causal ? (pos0 + row0 + tile_r) : pos0;
     const int min_p0 = (sw_win > 0 && min_end_p > sw_win) ? (min_end_p - sw_win) : 0;
     const int n_pos_tile = max(0, max_end_p - min_p0);
@@ -1894,9 +1922,12 @@ __global__ void GLIMMER_GQA_SPLIT_LB k_gqa_attention_kvq_split_s1(
             const float4 vf = *reinterpret_cast<const float4*>(&s_v[tp][4 * lane]);
 #pragma unroll
             for (int r = 0; r < kRowTile; ++r) {
+                if (r >= tile_r) continue;
                 const int end_p_r = causal ? (pos0 + row0 + r + 1) : pos0;
-                const int p0_r = (sw_win > 0 && end_p_r > sw_win) ? (end_p_r - sw_win) : 0;
-                if (r >= tile_r || abs_k < p0_r || abs_k >= end_p_r) continue;
+                const int swa_end_r = causal ? (pos0 + (d_row_depth ? d_row_depth[row0 + r] : (row0 + r)) + 1) : pos0;
+                const int p0_r = (sw_win > 0 && swa_end_r > sw_win) ? (swa_end_r - sw_win) : 0;
+                if (abs_k < p0_r || abs_k >= end_p_r) continue;
+                if (d_row_mask != nullptr && abs_k >= pos0 && (((d_row_mask[row0 + r] >> (abs_k - pos0)) & 1u) == 0u)) continue;
 #pragma unroll
                 for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
                     const float d = fmaf(qv[hq][r][0], kf.x, fmaf(qv[hq][r][1], kf.y, fmaf(qv[hq][r][2], kf.z, qv[hq][r][3] * kf.w)));
@@ -2455,7 +2486,8 @@ __global__ void k_qk_norm_rope_kvq(
     uint8_t* __restrict__ cache_k, uint8_t* __restrict__ cache_v,
     const int* __restrict__ d_pos, int n_head, int n_kv, int head_dim,
     float eps, float rope_base, bool use_rope, int sw_win,
-    bool interleaved_rope = true) {
+    bool interleaved_rope = true,
+    const int* __restrict__ d_row_depth = nullptr) {
     const int pos0 = *d_pos;
     const int h = blockIdx.x;
     const int row = blockIdx.y;
@@ -2493,7 +2525,8 @@ __global__ void k_qk_norm_rope_kvq(
     if (use_rope) {
         const float freq = rope_inv_freq(tid, head_dim, rope_base);
         float sn, cs;
-        rope_sincos(pos0 + row, freq, sn, cs);
+        const int rope_pos = pos0 + (d_row_depth ? d_row_depth[row] : row);
+        rope_sincos(rope_pos, freq, sn, cs);
         const float rx0 = x0 * cs - x1 * sn;
         const float rx1 = x0 * sn + x1 * cs;
         x0 = rx0; x1 = rx1;
@@ -2573,7 +2606,9 @@ __global__ void k_gqa_attention_kvq_w(
     const uint8_t* __restrict__ cache_k, const uint8_t* __restrict__ cache_v,
     float* __restrict__ out,
     const int* __restrict__ d_pos, int n_head, int n_kv, int head_dim,
-    int sw_win, int kv_cap, bool causal, float scale) {
+    int sw_win, int kv_cap, bool causal, float scale,
+    const int* __restrict__ d_row_depth = nullptr,
+    const uint32_t* __restrict__ d_row_mask = nullptr) {
     constexpr int kWarps = 8, kWidth = 128;
     constexpr int BLK_BYTES = IS_Q5 ? 22 : 18;
     const int pos0 = *d_pos;
@@ -2584,8 +2619,10 @@ __global__ void k_gqa_attention_kvq_w(
     const int b_base = kvh * (head_dim >> 5);
     const int pos = pos0 + row;
     const int end_p = causal ? (pos + 1) : pos0;
-    const int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
+    const int swa_end = causal ? (pos0 + (d_row_depth ? d_row_depth[row] : row) + 1) : pos0;
+    const int p0 = (sw_win > 0 && swa_end > sw_win) ? (swa_end - sw_win) : 0;
     const int n_pos = end_p - p0;
+    const uint32_t my_mask = (d_row_mask != nullptr) ? d_row_mask[row] : 0xffffffffu;
     const size_t qoff = (static_cast<size_t>(row) * n_head + h) * head_dim;
     const float* qh = q + qoff;
     const int warp = threadIdx.x >> 5;
@@ -2600,7 +2637,9 @@ __global__ void k_gqa_attention_kvq_w(
     const int j0 = (4 * lane) & 31;
     const int kv_mask = sw_pow2_mask(kv_cap);
     for (int p = warp; p < n_pos; p += kWarps) {
-        const int c = sw_slot_fast(p0 + p, kv_cap, kv_mask);
+        const int abs_k = p0 + p;
+        if (d_row_mask != nullptr && abs_k >= pos0 && (((my_mask >> (abs_k - pos0)) & 1u) == 0u)) continue;
+        const int c = sw_slot_fast(abs_k, kv_cap, kv_mask);
         const uint8_t* kblk = cache_k + static_cast<size_t>(c) * stride + blk_idx * BLK_BYTES;
         float d = 0.0f;
 #pragma unroll
@@ -2987,7 +3026,8 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_q4_1(
     uint8_t* __restrict__ cache_k, uint8_t* __restrict__ cache_v,
     const int* __restrict__ d_pos, int n_head, int n_kv, int head_dim,
     float eps, float rope_base, bool use_rope, int sw_win,
-    bool interleaved_rope = true) {
+    bool interleaved_rope = true,
+    const int* __restrict__ d_row_depth = nullptr) {
     const int pos0 = *d_pos;
     const int h = static_cast<int>(blockIdx.x);
     const int row = static_cast<int>(blockIdx.y);
@@ -3026,7 +3066,8 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_q4_1(
     if (use_rope) {
         const float freq = rope_inv_freq(tid, head_dim, rope_base);
         float sn, cs;
-        rope_sincos(pos0 + row, freq, sn, cs);
+        const int rope_pos = pos0 + (d_row_depth ? d_row_depth[row] : row);
+        rope_sincos(rope_pos, freq, sn, cs);
         const float rx0 = x0 * cs - x1 * sn;
         const float rx1 = x0 * sn + x1 * cs;
         x0 = rx0; x1 = rx1;
@@ -3093,7 +3134,8 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_nvfp4(
     uint8_t* __restrict__ cache_k, uint8_t* __restrict__ cache_v,
     const int* __restrict__ d_pos, int n_head, int n_kv, int head_dim,
     float eps, float rope_base, bool use_rope, int sw_win,
-    bool interleaved_rope = true) {
+    bool interleaved_rope = true,
+    const int* __restrict__ d_row_depth = nullptr) {
     const int pos0 = *d_pos;
     const int h = static_cast<int>(blockIdx.x);
     const int row = static_cast<int>(blockIdx.y);
@@ -3132,7 +3174,8 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_nvfp4(
     if (use_rope) {
         const float freq = rope_inv_freq(tid, head_dim, rope_base);
         float sn, cs;
-        rope_sincos(pos0 + row, freq, sn, cs);
+        const int rope_pos = pos0 + (d_row_depth ? d_row_depth[row] : row);
+        rope_sincos(rope_pos, freq, sn, cs);
         const float rx0 = x0 * cs - x1 * sn;
         const float rx1 = x0 * sn + x1 * cs;
         x0 = rx0; x1 = rx1;
@@ -3193,7 +3236,9 @@ __global__ void __launch_bounds__(256) k_gqa_attention_q4_1_w(
     const uint8_t* __restrict__ cache_k, const uint8_t* __restrict__ cache_v,
     float* __restrict__ out,
     const int* __restrict__ d_pos, int n_head, int n_kv, int head_dim,
-    int sw_win, int kv_cap, bool causal, float scale) {
+    int sw_win, int kv_cap, bool causal, float scale,
+    const int* __restrict__ d_row_depth = nullptr,
+    const uint32_t* __restrict__ d_row_mask = nullptr) {
     constexpr int kWarps = 8, kWidth = 128;
     const int pos0 = *d_pos;
     const int h = static_cast<int>(blockIdx.x);
@@ -3203,8 +3248,10 @@ __global__ void __launch_bounds__(256) k_gqa_attention_q4_1_w(
     const int b_base = kvh * (head_dim >> 5);
     const int pos = pos0 + row;
     const int end_p = causal ? (pos + 1) : pos0;
-    const int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
+    const int swa_end = causal ? (pos0 + (d_row_depth ? d_row_depth[row] : row) + 1) : pos0;
+    const int p0 = (sw_win > 0 && swa_end > sw_win) ? (swa_end - sw_win) : 0;
     const int n_pos = end_p - p0;
+    const uint32_t my_mask = (d_row_mask != nullptr) ? d_row_mask[row] : 0xffffffffu;
     const size_t qoff = (static_cast<size_t>(row) * n_head + h) * head_dim;
     const float* qh = q + qoff;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -3216,7 +3263,9 @@ __global__ void __launch_bounds__(256) k_gqa_attention_q4_1_w(
     const int j0 = (4 * lane) & 31;
     const int kv_mask = sw_pow2_mask(kv_cap);
     for (int p = warp; p < n_pos; p += kWarps) {
-        const int c = sw_slot_fast(p0 + p, kv_cap, kv_mask);
+        const int abs_k = p0 + p;
+        if (d_row_mask != nullptr && abs_k >= pos0 && (((my_mask >> (abs_k - pos0)) & 1u) == 0u)) continue;
+        const int c = sw_slot_fast(abs_k, kv_cap, kv_mask);
         const uint8_t* kblk = cache_k + static_cast<size_t>(c) * stride + blk_idx * 20;
         const float4 kf = kv_q4_1_ld4(kblk, j0);
         const float d = fmaf(qv.x, kf.x, fmaf(qv.y, kf.y, fmaf(qv.z, kf.z, qv.w * kf.w)));
@@ -3266,7 +3315,9 @@ __global__ void __launch_bounds__(256) k_gqa_attention_nvfp4_w(
     const uint8_t* __restrict__ cache_k, const uint8_t* __restrict__ cache_v,
     float* __restrict__ out,
     const int* __restrict__ d_pos, int n_head, int n_kv, int head_dim,
-    int sw_win, int kv_cap, bool causal, float scale) {
+    int sw_win, int kv_cap, bool causal, float scale,
+    const int* __restrict__ d_row_depth = nullptr,
+    const uint32_t* __restrict__ d_row_mask = nullptr) {
     constexpr int kWarps = 8, kWidth = 128;
     const int pos0 = *d_pos;
     const int h = static_cast<int>(blockIdx.x);
@@ -3276,8 +3327,10 @@ __global__ void __launch_bounds__(256) k_gqa_attention_nvfp4_w(
     const int b_base = kvh * (head_dim >> 4);
     const int pos = pos0 + row;
     const int end_p = causal ? (pos + 1) : pos0;
-    const int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
+    const int swa_end = causal ? (pos0 + (d_row_depth ? d_row_depth[row] : row) + 1) : pos0;
+    const int p0 = (sw_win > 0 && swa_end > sw_win) ? (swa_end - sw_win) : 0;
     const int n_pos = end_p - p0;
+    const uint32_t my_mask = (d_row_mask != nullptr) ? d_row_mask[row] : 0xffffffffu;
     const size_t qoff = (static_cast<size_t>(row) * n_head + h) * head_dim;
     const float* qh = q + qoff;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -3289,7 +3342,9 @@ __global__ void __launch_bounds__(256) k_gqa_attention_nvfp4_w(
     const int j0 = (4 * lane) & 15;
     const int kv_mask = sw_pow2_mask(kv_cap);
     for (int p = warp; p < n_pos; p += kWarps) {
-        const int c = sw_slot_fast(p0 + p, kv_cap, kv_mask);
+        const int abs_k = p0 + p;
+        if (d_row_mask != nullptr && abs_k >= pos0 && (((my_mask >> (abs_k - pos0)) & 1u) == 0u)) continue;
+        const int c = sw_slot_fast(abs_k, kv_cap, kv_mask);
         const uint8_t* kblk = cache_k + static_cast<size_t>(c) * stride + blk_idx * 9;
         const float4 kf = kv_nvfp4_ld4(kblk, j0);
         const float d = fmaf(qv.x, kf.x, fmaf(qv.y, kf.y, fmaf(qv.z, kf.z, qv.w * kf.w)));
@@ -3343,7 +3398,9 @@ __global__ void GLIMMER_GQA_SPLIT_LB k_gqa_attention_q4_1_split_s1(
     float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
     const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, bool causal, float scale, int num_splits,
-    int split_stride = 0) {
+    int split_stride = 0,
+    const int* __restrict__ d_row_depth = nullptr,
+    const uint32_t* __restrict__ d_row_mask = nullptr) {
     constexpr int kWarps = 8, kWidth = 128, kHeadsPerWarp = 2, kTileP = 16;
     constexpr float kLog2e = 1.4426950408889634074f;
     constexpr float kLn2   = 0.6931471805599453094f;
@@ -3361,7 +3418,7 @@ __global__ void GLIMMER_GQA_SPLIT_LB k_gqa_attention_q4_1_split_s1(
 
     const int stride = kv_q4_1_stride(n_kv, head_dim);
     const int blk_base = kvh * (head_dim >> 5);
-    const int min_end_p = causal ? (pos0 + row0 + 1) : pos0;
+    const int min_end_p = causal ? (d_row_depth ? (pos0 + 1) : (pos0 + row0 + 1)) : pos0;
     const int max_end_p = causal ? (pos0 + row0 + tile_r) : pos0;
     const int min_p0 = (sw_win > 0 && min_end_p > sw_win) ? (min_end_p - sw_win) : 0;
     const int n_pos_tile = max(0, max_end_p - min_p0);
@@ -3442,9 +3499,12 @@ __global__ void GLIMMER_GQA_SPLIT_LB k_gqa_attention_q4_1_split_s1(
             const float4 vf = *reinterpret_cast<const float4*>(&s_v[tp][4 * lane]);
 #pragma unroll
             for (int r = 0; r < kRowTile; ++r) {
+                if (r >= tile_r) continue;
                 const int end_p_r = causal ? (pos0 + row0 + r + 1) : pos0;
-                const int p0_r = (sw_win > 0 && end_p_r > sw_win) ? (end_p_r - sw_win) : 0;
-                if (r >= tile_r || abs_k < p0_r || abs_k >= end_p_r) continue;
+                const int swa_end_r = causal ? (pos0 + (d_row_depth ? d_row_depth[row0 + r] : (row0 + r)) + 1) : pos0;
+                const int p0_r = (sw_win > 0 && swa_end_r > sw_win) ? (swa_end_r - sw_win) : 0;
+                if (abs_k < p0_r || abs_k >= end_p_r) continue;
+                if (d_row_mask != nullptr && abs_k >= pos0 && (((d_row_mask[row0 + r] >> (abs_k - pos0)) & 1u) == 0u)) continue;
 #pragma unroll
                 for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
                     const float d = fmaf(qv[hq][r][0], kf.x,
@@ -3501,7 +3561,9 @@ __global__ void GLIMMER_GQA_SPLIT_LB k_gqa_attention_nvfp4_split_s1(
     float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
     const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, bool causal, float scale, int num_splits,
-    int split_stride = 0) {
+    int split_stride = 0,
+    const int* __restrict__ d_row_depth = nullptr,
+    const uint32_t* __restrict__ d_row_mask = nullptr) {
     constexpr int kWarps = 8, kWidth = 128, kHeadsPerWarp = 2, kTileP = 16;
     constexpr float kLog2e = 1.4426950408889634074f;
     constexpr float kLn2   = 0.6931471805599453094f;
@@ -3519,7 +3581,7 @@ __global__ void GLIMMER_GQA_SPLIT_LB k_gqa_attention_nvfp4_split_s1(
 
     const int stride = kv_nvfp4_stride(n_kv, head_dim);
     const int blk_base = kvh * (head_dim >> 4);
-    const int min_end_p = causal ? (pos0 + row0 + 1) : pos0;
+    const int min_end_p = causal ? (d_row_depth ? (pos0 + 1) : (pos0 + row0 + 1)) : pos0;
     const int max_end_p = causal ? (pos0 + row0 + tile_r) : pos0;
     const int min_p0 = (sw_win > 0 && min_end_p > sw_win) ? (min_end_p - sw_win) : 0;
     const int n_pos_tile = max(0, max_end_p - min_p0);
@@ -3600,9 +3662,12 @@ __global__ void GLIMMER_GQA_SPLIT_LB k_gqa_attention_nvfp4_split_s1(
             const float4 vf = *reinterpret_cast<const float4*>(&s_v[tp][4 * lane]);
 #pragma unroll
             for (int r = 0; r < kRowTile; ++r) {
+                if (r >= tile_r) continue;
                 const int end_p_r = causal ? (pos0 + row0 + r + 1) : pos0;
-                const int p0_r = (sw_win > 0 && end_p_r > sw_win) ? (end_p_r - sw_win) : 0;
-                if (r >= tile_r || abs_k < p0_r || abs_k >= end_p_r) continue;
+                const int swa_end_r = causal ? (pos0 + (d_row_depth ? d_row_depth[row0 + r] : (row0 + r)) + 1) : pos0;
+                const int p0_r = (sw_win > 0 && swa_end_r > sw_win) ? (swa_end_r - sw_win) : 0;
+                if (abs_k < p0_r || abs_k >= end_p_r) continue;
+                if (d_row_mask != nullptr && abs_k >= pos0 && (((d_row_mask[row0 + r] >> (abs_k - pos0)) & 1u) == 0u)) continue;
 #pragma unroll
                 for (int hq = 0; hq < kHeadsPerWarp; ++hq) {
                     const float d = fmaf(qv[hq][r][0], kf.x,
@@ -5161,11 +5226,13 @@ __global__ void k_verify_leviathan(
     const float* __restrict__ logits,       // [count, vocab]
     const int32_t* __restrict__ draft_ids,  // [count]
     const DraftCand* __restrict__ cand_ids, // [15, 16] or nullptr
-    const float* __restrict__ cand_q,       // [15, 16] or nullptr
+    const float* __restrict__ cand_q,       // [15, 16] or [count, 16] in tree mode, or nullptr
     int32_t* __restrict__ out_ids,          // [count]
-    int32_t* __restrict__ out_accept,       // [count]
+    int32_t* __restrict__ out_accept,       // [count] or nullptr
     int vocab, float inv_temp, int top_k, float top_p, float min_p,
-    uint64_t seed, uint32_t step_idx) {
+    uint64_t seed, uint32_t step_idx,
+    const int32_t* __restrict__ tree_drawn_slot = nullptr,
+    const int32_t* __restrict__ tree_q_ids = nullptr) {
     const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const float* lr = logits + static_cast<size_t>(row) * vocab;
     __shared__ float s_buf[8];
@@ -5185,11 +5252,15 @@ __global__ void k_verify_leviathan(
     __shared__ DraftCand s_wtop[8][64];
     __shared__ float s_prob[64];
 
-    const bool has_draft = (draft_ids != nullptr && cand_ids != nullptr &&
-                            cand_q != nullptr && row < static_cast<int>(gridDim.x) - 1);
+    const int tree_ds = (tree_drawn_slot != nullptr) ? tree_drawn_slot[row] : -1;
+    const bool tree_mode = (tree_drawn_slot != nullptr);
+    const bool has_draft = tree_mode
+                               ? (tree_ds >= 0 && draft_ids != nullptr && tree_q_ids != nullptr && cand_q != nullptr)
+                               : (draft_ids != nullptr && cand_ids != nullptr &&
+                                  cand_q != nullptr && row < static_cast<int>(gridDim.x) - 1);
     if (tid < 16) {
-        s_q_id[tid]  = has_draft ? cand_ids[row * 16 + tid].id : -1;
-        s_q_val[tid] = has_draft ? cand_q[row * 16 + tid]      : 0.0f;
+        s_q_id[tid]  = has_draft ? (tree_mode ? tree_q_ids[row * 16 + tid] : cand_ids[row * 16 + tid].id) : -1;
+        s_q_val[tid] = has_draft ? cand_q[row * 16 + tid] : 0.0f;
     }
 
     auto lookup_q = [&](int32_t tok) {
@@ -5243,7 +5314,7 @@ __global__ void k_verify_leviathan(
             const float u_acc = u01_from_u32(r4.x);
             const float u_res = u01_from_u32(r4.y);
 
-            const int32_t x = has_draft ? draft_ids[row + 1] : -1;
+            const int32_t x = has_draft ? draft_ids[tree_mode ? tree_ds : (row + 1)] : -1;
             const float q_x = has_draft ? lookup_q(x) : 0.0f;
             float p_x = 0.0f;
             if (has_draft && x >= 0 && x < vocab) {
@@ -5490,7 +5561,7 @@ __global__ void k_verify_leviathan(
     const float u_acc = u01_from_u32(r4.x);
     const float u_res = u01_from_u32(r4.y);
 
-    const int32_t x = has_draft ? draft_ids[row + 1] : -1;
+    const int32_t x = has_draft ? draft_ids[tree_mode ? tree_ds : (row + 1)] : -1;
     const float q_x = has_draft ? lookup_q(x) : 0.0f;
     const float p_x = (has_draft && x >= 0 && x < vocab && is_kept(x, lr[x], cutoff, k_eq_id_lim))
         ? static_cast<float>(static_cast<double>(safe_logit_weight_f(lr[x], row_max, inv_temp)) * inv_z) : 0.0f;
@@ -5609,7 +5680,8 @@ __global__ void k_verify_exp_race(
     int32_t* __restrict__ out_ids,          // [count]
     int32_t* __restrict__ out_accept,       // [count] or nullptr
     int vocab, float inv_temp, int top_k, float top_p, float min_p,
-    uint64_t seed, uint64_t pos0) {
+    uint64_t seed, uint64_t pos0,
+    const int* __restrict__ d_row_depth = nullptr) {
     const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const float* lr = logits + static_cast<size_t>(row) * vocab;
     const bool has_draft = (draft_ids != nullptr && row < static_cast<int>(gridDim.x) - 1);
@@ -5671,7 +5743,7 @@ __global__ void k_verify_exp_race(
             }
             return;
         }
-        const uint64_t abs_pos = pos0 + static_cast<uint64_t>(row);
+        const uint64_t abs_pos = pos0 + static_cast<uint64_t>(d_row_depth ? d_row_depth[row] : row);
         const double inv_td = static_cast<double>(inv_temp);
         int bval = 0;
         double best_sc = -INFINITY;
@@ -5889,7 +5961,7 @@ __global__ void k_verify_exp_race(
         }
     }
 
-    const uint64_t abs_pos = pos0 + static_cast<uint64_t>(row);
+    const uint64_t abs_pos = pos0 + static_cast<uint64_t>(d_row_depth ? d_row_depth[row] : row);
     const double inv_td = static_cast<double>(inv_temp);
     int bval = 0;
     double best_sc = -INFINITY;
@@ -5982,7 +6054,7 @@ __global__ void k_dflash_selector_chain15(
         const int row_cnt = cand_cnt ? static_cast<int>(pdl::ld_act(cand_cnt + r)) : 16;
         const DraftCand* cp = cand + r * 16 + warp;
         const DraftCand succ{pdl::ld_act(&cp->score), pdl::ld_act(&cp->id)};
-        const bool real_cand = (warp < row_cnt && succ.id >= 0 && succ.id < vocab && !isnan(succ.score));
+        const bool real_cand = (warp < row_cnt && succ.id >= 0 && succ.id < vocab && isfinite(succ.score));
         float v = 0.0f;
         if (real_cand) {
             const __nv_bfloat16* p_row = pred_cb + static_cast<size_t>(pred_id) * rank;
@@ -6598,7 +6670,9 @@ __global__ void __launch_bounds__(256) k_gqa_attention_kvq_tc_split_s1(
     const uint8_t* __restrict__ cache_k, const uint8_t* __restrict__ cache_v,
     float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
     const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
-    int sw_win, int kv_cap, bool causal, float scale, int num_splits) {
+    int sw_win, int kv_cap, bool causal, float scale, int num_splits,
+    const int* __restrict__ d_row_depth = nullptr,
+    const uint32_t* __restrict__ d_row_mask = nullptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     static_assert(Q_TILE == 8, "Only Q_TILE=8 is instantiated");
     constexpr int K_TILE     = 32;
@@ -6626,7 +6700,7 @@ __global__ void __launch_bounds__(256) k_gqa_attention_kvq_tc_split_s1(
     const int tile_r = min(Q_TILE, T - row0);
     const int kv_mask = sw_pow2_mask(kv_cap);
 
-    const int min_end_p  = causal ? (pos0 + row0 + 1) : pos0;
+    const int min_end_p  = causal ? (d_row_depth ? (pos0 + 1) : (pos0 + row0 + 1)) : pos0;
     const int max_end_p  = causal ? (pos0 + row0 + tile_r) : pos0;
     const int min_p0     = (sw_win > 0 && min_end_p > sw_win) ? (min_end_p - sw_win) : 0;
     const int n_pos_tile = max(0, max_end_p - min_p0);
@@ -6668,7 +6742,9 @@ __global__ void __launch_bounds__(256) k_gqa_attention_kvq_tc_split_s1(
     float l0 = 0.0f, l1 = 0.0f;
 
     const int my_k_end = causal ? (pos0 + row + 1) : pos0;
-    const int my_k_beg = (sw_win > 0 && my_k_end > sw_win) ? (my_k_end - sw_win) : 0;
+    const int my_swa_end = causal ? (pos0 + ((row_ok && d_row_depth != nullptr) ? d_row_depth[row] : row) + 1) : pos0;
+    const int my_k_beg = (sw_win > 0 && my_swa_end > sw_win) ? (my_swa_end - sw_win) : 0;
+    const uint32_t my_mask = (row_ok && d_row_mask != nullptr) ? d_row_mask[row] : 0xffffffffu;
     const int sp_k_beg = min_p0 + sp_start;
     const int sp_k_end = min_p0 + sp_end;
     const int num_tiles = (sp_k_end - sp_k_beg + K_TILE - 1) / K_TILE;
@@ -6780,8 +6856,10 @@ __global__ void __launch_bounds__(256) k_gqa_attention_kvq_tc_split_s1(
                 const int c0 = nt * 8 + tig * 2;
                 const int t0_abs = kt0 + c0;
                 const int t1_abs = t0_abs + 1;
-                const bool ok0 = (c0 < kt_len) && (t0_abs >= my_k_beg) && (t0_abs < my_k_end);
-                const bool ok1 = (c0 + 1 < kt_len) && (t1_abs >= my_k_beg) && (t1_abs < my_k_end);
+                const bool ok0 = (c0 < kt_len) && (t0_abs >= my_k_beg) && (t0_abs < my_k_end) &&
+                                 (d_row_mask == nullptr || t0_abs < pos0 || (((my_mask >> (t0_abs - pos0)) & 1u) != 0u));
+                const bool ok1 = (c0 + 1 < kt_len) && (t1_abs >= my_k_beg) && (t1_abs < my_k_end) &&
+                                 (d_row_mask == nullptr || t1_abs < pos0 || (((my_mask >> (t1_abs - pos0)) & 1u) != 0u));
                 s_tile[nt][0] = ok0 ? (s_tile[nt][0] * scale2) : -INFINITY;
                 s_tile[nt][1] = ok1 ? (s_tile[nt][1] * scale2) : -INFINITY;
                 s_tile[nt][2] = ok0 ? (s_tile[nt][2] * scale2) : -INFINITY;
@@ -6986,7 +7064,8 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_stacked(
     int page_size,
     int n_head, int n_kv, int head_dim,
     float eps, float rope_base, bool is_local, int ring_cap,
-    bool interleaved_rope = true) {
+    bool interleaved_rope = true,
+    const int* __restrict__ d_row_depth = nullptr) {
     const int h = static_cast<int>(blockIdx.x);
     const int row = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
@@ -6994,13 +7073,17 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_stacked(
     const int kv_h = (q != nullptr) ? (h - n_head) : h;
 
     int abs_pos = 0;
+    int rope_pos = 0;
     int slot_id = 0;
     if constexpr (PAGED) {
         slot_id = d_slot_ids[row];
         abs_pos = d_slot_pos[row];
+        rope_pos = abs_pos;
         if (slot_id < 0 || abs_pos < 0) return;
     } else {
-        abs_pos = (*d_pos) + row;
+        const int pos0 = *d_pos;
+        abs_pos = pos0 + row;
+        rope_pos = pos0 + (d_row_depth ? d_row_depth[row] : row);
     }
 
     const int half_d = head_dim >> 1;
@@ -7038,7 +7121,7 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_stacked(
     if (is_local) {
         const float freq = rope_inv_freq(tid, head_dim, rope_base);
         float sn, cs;
-        rope_sincos(abs_pos, freq, sn, cs);
+        rope_sincos(rope_pos, freq, sn, cs);
         const float rx0 = x0 * cs - x1 * sn;
         const float rx1 = x0 * sn + x1 * cs;
         x0 = rx0;
@@ -7239,39 +7322,40 @@ inline void launch_qk_norm_rope_kv_stacked(
     void* cache_k, void* cache_v,
     const int* d_pos, int T, int n_head, int n_kv, int head_dim,
     float eps, float rope_base, bool is_local, int ring_cap,
-    cudaStream_t stream, bool interleaved_rope = true) {
+    cudaStream_t stream, bool interleaved_rope = true,
+    const int* d_row_depth = nullptr) {
     const dim3 grid(static_cast<unsigned>((q ? n_head : 0) + n_kv), static_cast<unsigned>(T));
     const unsigned blk = static_cast<unsigned>(head_dim >> 1);
     switch (fmt) {
         case KvCacheFmt::Fp16:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::Fp16, false><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_row_depth);
             break;
         case KvCacheFmt::Q8_0:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::Q8_0, false><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_row_depth);
             break;
         case KvCacheFmt::Q5_0:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::Q5_0, false><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_row_depth);
             break;
         case KvCacheFmt::Q4_0:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::Q4_0, false><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_row_depth);
             break;
         case KvCacheFmt::Q4_1:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::Q4_1, false><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_row_depth);
             break;
         case KvCacheFmt::NvFp4:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::NvFp4, false><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_row_depth);
             break;
     }
 }
@@ -9166,6 +9250,535 @@ inline void launch_gather_embed_one_f32(
     }
     pdl::launch(k_gather_embed_one_f32, dim3(1), dim3(512), 0, stream,
                 emb_table, emb_qtype, d_tok_id, out_f32, n_embd, vocab_size);
+}
+
+// ============================================================================
+// Lossless Tree Speculative Decoding Kernels (Tree-N <= 16):
+//   1. k_dflash_selector_tree: single-block 512-thread best-first tree builder
+//      using DFlash-2's pretrained bilinear selector + optional SuffixDrafter
+//      echo graft + optional lossless stochastic draw (for temp > 0 Leviathan).
+//   2. k_compact_tree_kv: in-place winning-path KV compaction across all layers
+//      (linear & compact SWA rings, all 6 KV formats, 0 extra VRAM).
+//   3. k_compact_tree_taps: column-sliced in-place winning-path tap compaction.
+// ============================================================================
+
+struct TreeKvLayerDesc {
+    void* k_ptr = nullptr;
+    void* v_ptr = nullptr;
+    int32_t row_bytes = 0;
+    int32_t kv_cap = 0; // 0 = linear, >0 = compact ring capacity
+};
+
+__global__ void __launch_bounds__(512) k_dflash_selector_tree(
+    const __nv_bfloat16* __restrict__ pred_cb,
+    const __nv_bfloat16* __restrict__ succ_cb,
+    const DraftCand* GLIMMER_PDL_RESTRICT cand,
+    const float* __restrict__ gate,
+    const int32_t* GLIMMER_PDL_RESTRICT d_anchor,
+    int rank, int vocab,
+    const uint8_t* GLIMMER_PDL_RESTRICT cand_cnt,
+    int max_nodes,
+    int stochastic,
+    float inv_draft_temp,
+    uint64_t rng_seed,
+    uint32_t step_idx,
+    const int32_t* __restrict__ d_suf_toks,
+    int suf_len,
+    int max_suf_graft,
+    int32_t* __restrict__ out_tokens,
+    int32_t* __restrict__ out_parent,
+    int32_t* __restrict__ out_depth,
+    uint32_t* __restrict__ out_mask,
+    int32_t* __restrict__ out_drawn,
+    int32_t* __restrict__ out_q_ids,
+    float* __restrict__ out_q_probs,
+    uint8_t* __restrict__ out_from_suffix,
+    int32_t* __restrict__ out_n_nodes,
+    int min_chain_len = 0,
+    const int32_t* __restrict__ d_chain_floor = nullptr,
+    const int32_t* __restrict__ d_branch_grafts = nullptr,
+    int n_branch_grafts = 0,
+    float* __restrict__ out_top1_prob = nullptr) {
+    constexpr int kMaxN = 16;
+    constexpr int kTopK = 16;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float    s_cur_score[kTopK];
+    __shared__ int32_t  s_cur_id[kTopK];
+    __shared__ uint8_t  s_cur_real[kTopK];
+
+    __shared__ int32_t  s_cand_id[kMaxN][kTopK];
+    __shared__ float    s_cand_prob[kMaxN][kTopK];
+    __shared__ uint8_t  s_cand_used[kMaxN][kTopK];
+    __shared__ int32_t  s_cand_cnt[kMaxN];
+    __shared__ float    s_reach[kMaxN];
+    __shared__ float    s_worth[kMaxN];
+    __shared__ int32_t  s_next_c[kMaxN];
+
+    __shared__ int32_t  s_tok[kMaxN];
+    __shared__ int32_t  s_parent[kMaxN];
+    __shared__ int32_t  s_depth[kMaxN];
+    __shared__ uint32_t s_mask[kMaxN];
+    __shared__ int32_t  s_drawn_slot[kMaxN];
+    __shared__ uint8_t  s_from_suf[kMaxN];
+    __shared__ int32_t  s_n_nodes;
+    __shared__ int32_t  s_expand_node;
+    __shared__ int32_t  s_phase;
+    __shared__ int32_t  s_chain_rem;
+    __shared__ int32_t  s_chain_cur;
+    __shared__ int32_t  s_spine_active;
+
+    pdl::wait();
+    pdl::trigger();
+
+    const int eff_max = max(1, min(kMaxN, max_nodes));
+    const int root_suf_cap = (d_suf_toks != nullptr && suf_len > 0 && eff_max >= 4)
+                                 ? min(suf_len, min(max_suf_graft, eff_max >> 1))
+                                 : 0;
+    const int branch_est = (d_branch_grafts != nullptr && n_branch_grafts > 0 && max_suf_graft > 0 && eff_max >= 4)
+                               ? min(2, max_suf_graft)
+                               : 0;
+    const int suf_cap = max(root_suf_cap, branch_est);
+    const int dflash_budget = max(2, eff_max - suf_cap);
+
+    if (tid == 0) {
+        int32_t anchor = pdl::ld_act(d_anchor);
+        if (anchor < 0 || anchor >= vocab) anchor = 0;
+        const int raw_cf = (d_chain_floor != nullptr) ? pdl::ld_act(d_chain_floor) : min_chain_len;
+        const int max_chain_avail = min(max(0, dflash_budget - 1), 15);
+        for (int u = 0; u < kMaxN; ++u) {
+            s_cand_cnt[u] = 0;
+            s_reach[u] = 0.0f;
+            s_worth[u] = 0.0f;
+            s_next_c[u] = -1;
+            s_tok[u] = 0;
+            s_parent[u] = -1;
+            s_depth[u] = 0;
+            s_mask[u] = 0u;
+            s_drawn_slot[u] = -1;
+            s_from_suf[u] = 0u;
+        }
+        s_n_nodes = 1;
+        s_tok[0] = anchor;
+        s_parent[0] = -1;
+        s_depth[0] = 0;
+        s_mask[0] = 1u;
+        s_reach[0] = 1.0f;
+        s_phase = 0;
+        s_chain_rem = max(0, min(raw_cf, max_chain_avail));
+        s_chain_cur = 0;
+        s_spine_active = 1;
+        s_expand_node = (eff_max > 1) ? 0 : -1;
+    }
+    __syncthreads();
+
+    const bool vec4_ok = ((rank & 3) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(pred_cb) & 7u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(succ_cb) & 7u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(gate) & 15u) == 0u);
+    const int rank4 = rank >> 2;
+
+    while (true) {
+        const int exp_u = s_expand_node;
+        if (exp_u < 0) break;
+
+        const int r = s_depth[exp_u];
+        const int32_t pred_id = s_tok[exp_u];
+        const int row_cnt = cand_cnt ? static_cast<int>(pdl::ld_act(cand_cnt + r)) : kTopK;
+        const DraftCand* cp = cand + r * kTopK + warp;
+        const DraftCand succ{pdl::ld_act(&cp->score), pdl::ld_act(&cp->id)};
+        const bool real_cand = (warp < row_cnt && succ.id >= 0 && succ.id < vocab && isfinite(succ.score));
+        float v = 0.0f;
+        if (real_cand) {
+            const __nv_bfloat16* p_row = pred_cb + static_cast<size_t>(pred_id) * rank;
+            const __nv_bfloat16* s_row = succ_cb + static_cast<size_t>(succ.id) * rank;
+            const float* g_row = gate + static_cast<size_t>(r) * rank;
+            if (vec4_ok) {
+                const uint2* p4 = reinterpret_cast<const uint2*>(p_row);
+                const uint2* s4 = reinterpret_cast<const uint2*>(s_row);
+                const float4* g4 = reinterpret_cast<const float4*>(g_row);
+                for (int k4 = lane; k4 < rank4; k4 += 32) {
+                    const uint2 pv = __ldg(p4 + k4);
+                    const uint2 sv = __ldg(s4 + k4);
+                    const float4 gv = __ldg(g4 + k4);
+                    const float px0 = __uint_as_float((pv.x & 0xFFFFu) << 16);
+                    const float px1 = __uint_as_float(pv.x & 0xFFFF0000u);
+                    const float px2 = __uint_as_float((pv.y & 0xFFFFu) << 16);
+                    const float px3 = __uint_as_float(pv.y & 0xFFFF0000u);
+                    const float sx0 = __uint_as_float((sv.x & 0xFFFFu) << 16);
+                    const float sx1 = __uint_as_float(sv.x & 0xFFFF0000u);
+                    const float sx2 = __uint_as_float((sv.y & 0xFFFFu) << 16);
+                    const float sx3 = __uint_as_float(sv.y & 0xFFFF0000u);
+                    v = fmaf(px0 * gv.x, sx0, v);
+                    v = fmaf(px1 * gv.y, sx1, v);
+                    v = fmaf(px2 * gv.z, sx2, v);
+                    v = fmaf(px3 * gv.w, sx3, v);
+                }
+            } else {
+                for (int k = lane; k < rank; k += 32) {
+                    const float a = glimmer_bf16_to_f32(__ldg(p_row + k)) * __ldg(g_row + k);
+                    v = fmaf(a, glimmer_bf16_to_f32(__ldg(s_row + k)), v);
+                }
+            }
+#pragma unroll
+            for (int d = 16; d > 0; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+        }
+        if (lane == 0) {
+            s_cur_score[warp] = real_cand ? (succ.score + v) : -INFINITY;
+            s_cur_id[warp] = real_cand ? succ.id : -1;
+            s_cur_real[warp] = real_cand ? 1u : 0u;
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            auto update_offer = [&](int u) {
+                s_next_c[u] = -1;
+                s_worth[u] = 0.0f;
+                const int cnt = s_cand_cnt[u];
+                if (cnt <= 0) return;
+                for (int k = 0; k < cnt; ++k) {
+                    if (s_cand_used[u][k]) continue;
+                    const float w = s_reach[u] * s_cand_prob[u][k];
+                    if (w > s_worth[u] ||
+                        (w == s_worth[u] && w > 0.0f && s_next_c[u] >= 0 &&
+                         s_cand_id[u][k] < s_cand_id[u][s_next_c[u]])) {
+                        s_worth[u] = w;
+                        s_next_c[u] = k;
+                    }
+                }
+            };
+
+            auto find_child = [&](int p, int32_t tok) -> int {
+                for (int i = p + 1; i < s_n_nodes; ++i) {
+                    if (s_parent[i] == p && s_tok[i] == tok) return i;
+                }
+                return -1;
+            };
+
+            auto spine_tip_confident = [&](int u) -> bool {
+                if (u < 0 || u >= s_n_nodes) return false;
+                const int cnt = s_cand_cnt[u];
+                if (cnt <= 0 || s_worth[u] <= 0.0f) return false;
+                float top1 = 0.0f, top2 = 0.0f;
+                for (int k = 0; k < cnt; ++k) {
+                    const float p = s_cand_prob[u][k];
+                    if (p >= top1) { top2 = top1; top1 = p; }
+                    else if (p > top2) { top2 = p; }
+                }
+                return (top1 >= 0.80f && top2 < 0.15f);
+            };
+
+            auto graft_suffix = [&]() {
+                int grafted_total = 0;
+                const int graft_budget = min(max_suf_graft, eff_max >> 1);
+                if (root_suf_cap > 0 && d_suf_toks) {
+                    int cur = 0;
+                    for (int i = 0; i < suf_len && grafted_total < root_suf_cap && s_n_nodes < eff_max; ++i) {
+                        if (s_depth[cur] >= 15) break;
+                        const int32_t tok = d_suf_toks[i];
+                        if (tok < 0 || tok >= vocab) break;
+                        const int existing = find_child(cur, tok);
+                        if (existing >= 0) {
+                            s_from_suf[existing] = 1u;
+                            cur = existing;
+                            continue;
+                        }
+                        const int idx = s_n_nodes++;
+                        s_tok[idx] = tok;
+                        s_parent[idx] = cur;
+                        s_depth[idx] = s_depth[cur] + 1;
+                        s_mask[idx] = s_mask[cur] | (1u << static_cast<unsigned>(idx));
+                        s_from_suf[idx] = 1u;
+                        cur = idx;
+                        ++grafted_total;
+                    }
+                }
+                if (d_branch_grafts != nullptr && n_branch_grafts > 0 && graft_budget > 0) {
+                    const int nb = min(n_branch_grafts, 2);
+                    for (int b = 0; b < nb && grafted_total < graft_budget && s_n_nodes < eff_max; ++b) {
+                        const int32_t trig = d_branch_grafts[b * 6 + 0];
+                        const int clen = max(0, min(4, d_branch_grafts[b * 6 + 1]));
+                        if (trig < 0 || trig >= vocab || clen <= 0) continue;
+                        const int v = find_child(0, trig);
+                        if (v < 0) continue;
+                        s_from_suf[v] = 1u;
+                        int cur = v;
+                        for (int i = 0; i < clen && grafted_total < graft_budget && s_n_nodes < eff_max; ++i) {
+                            if (s_depth[cur] >= 15) break;
+                            const int32_t tok = d_branch_grafts[b * 6 + 2 + i];
+                            if (tok < 0 || tok >= vocab) break;
+                            const int existing = find_child(cur, tok);
+                            if (existing >= 0) {
+                                s_from_suf[existing] = 1u;
+                                cur = existing;
+                                continue;
+                            }
+                            const int idx = s_n_nodes++;
+                            s_tok[idx] = tok;
+                            s_parent[idx] = cur;
+                            s_depth[idx] = s_depth[cur] + 1;
+                            s_mask[idx] = s_mask[cur] | (1u << static_cast<unsigned>(idx));
+                            s_from_suf[idx] = 1u;
+                            cur = idx;
+                            ++grafted_total;
+                        }
+                    }
+                }
+            };
+
+            // Populate frontier for exp_u from s_cur_*.
+            int uniq = 0;
+            for (int c = 0; c < kTopK; ++c) {
+                if (!s_cur_real[c] || !isfinite(s_cur_score[c])) continue;
+                const int32_t cid = s_cur_id[c];
+                int dup = -1;
+                for (int j = 0; j < uniq; ++j) {
+                    if (s_cand_id[exp_u][j] == cid) { dup = j; break; }
+                }
+                if (dup >= 0) {
+                    if (s_cur_score[c] > s_cand_prob[exp_u][dup]) s_cand_prob[exp_u][dup] = s_cur_score[c];
+                } else {
+                    s_cand_id[exp_u][uniq] = cid;
+                    s_cand_prob[exp_u][uniq] = s_cur_score[c];
+                    s_cand_used[exp_u][uniq] = 0u;
+                    ++uniq;
+                }
+            }
+            if (uniq > 0) {
+                float mx = s_cand_prob[exp_u][0];
+                for (int i = 1; i < uniq; ++i) mx = fmaxf(mx, s_cand_prob[exp_u][i]);
+                double sum_p = 0.0;
+                for (int i = 0; i < uniq; ++i) {
+                    const float w = expf((s_cand_prob[exp_u][i] - mx) * inv_draft_temp);
+                    s_cand_prob[exp_u][i] = w;
+                    sum_p += static_cast<double>(w);
+                }
+                if (sum_p > 0.0) {
+                    const double inv_sum = 1.0 / sum_p;
+                    for (int i = 0; i < uniq; ++i) {
+                        s_cand_prob[exp_u][i] =
+                            static_cast<float>(static_cast<double>(s_cand_prob[exp_u][i]) * inv_sum);
+                    }
+                    s_cand_cnt[exp_u] = uniq;
+                    update_offer(exp_u);
+                }
+            }
+
+            // Plant nodes until a new non-leaf node needs bilinear expansion, or tree is complete.
+            s_expand_node = -1;
+            while (true) {
+                if (s_phase == 0 && s_n_nodes >= dflash_budget) {
+                    graft_suffix();
+                    s_phase = 1;
+                }
+                if (s_n_nodes >= eff_max) break;
+
+                int best_u = -1;
+                float best_w = 0.0f;
+                float best_other_w = 0.0f;
+                if (s_phase == 0 && s_spine_active != 0 && s_chain_rem == 0) {
+                    for (int u = 0; u < s_n_nodes; ++u) {
+                        if (u != s_chain_cur && s_worth[u] > best_other_w) {
+                            best_other_w = s_worth[u];
+                        }
+                    }
+                }
+                const bool extend_spine =
+                    (s_phase == 0) && (s_spine_active != 0) && s_chain_cur >= 0 &&
+                    s_chain_cur < s_n_nodes && s_worth[s_chain_cur] > 0.0f &&
+                    (s_chain_rem > 0 || (spine_tip_confident(s_chain_cur) && best_other_w < 0.22f));
+                if (extend_spine) {
+                    best_u = s_chain_cur;
+                    best_w = s_worth[s_chain_cur];
+                } else {
+                    if (s_phase == 0) {
+                        s_spine_active = 0;
+                        s_chain_rem = 0;
+                    }
+                    for (int u = 0; u < s_n_nodes; ++u) {
+                        if (s_worth[u] > best_w) {
+                            best_w = s_worth[u];
+                            best_u = u;
+                        }
+                    }
+                }
+                if (best_u < 0 || best_w <= 0.0f) {
+                    if (s_phase == 0) {
+                        graft_suffix();
+                        s_phase = 1;
+                        s_spine_active = 0;
+                        s_chain_rem = 0;
+                        continue;
+                    }
+                    break;
+                }
+
+                (void)rng_seed;
+                (void)step_idx;
+                const int pick = s_next_c[best_u];
+                if (pick < 0 || pick >= s_cand_cnt[best_u]) {
+                    s_worth[best_u] = 0.0f;
+                    if (s_phase == 0 && best_u == s_chain_cur) { s_spine_active = 0; s_chain_rem = 0; }
+                    continue;
+                }
+
+                s_cand_used[best_u][pick] = 1u;
+                const int32_t tok = s_cand_id[best_u][pick];
+                const int existing = find_child(best_u, tok);
+                if (existing >= 0) {
+                    if (stochastic && s_drawn_slot[best_u] < 0) {
+                        s_drawn_slot[best_u] = existing;
+                    }
+                    update_offer(best_u);
+                    if (extend_spine) {
+                        s_chain_cur = existing;
+                        if (s_chain_rem > 0) --s_chain_rem;
+                    }
+                    continue;
+                }
+
+                const int child_slot = s_n_nodes++;
+                s_tok[child_slot] = tok;
+                s_parent[child_slot] = best_u;
+                s_depth[child_slot] = s_depth[best_u] + 1;
+                s_mask[child_slot] = s_mask[best_u] | (1u << static_cast<unsigned>(child_slot));
+                s_reach[child_slot] = s_reach[best_u] * s_cand_prob[best_u][pick];
+                s_from_suf[child_slot] = 0u;
+                if (stochastic && s_drawn_slot[best_u] < 0) s_drawn_slot[best_u] = child_slot;
+                update_offer(best_u);
+                if (extend_spine) {
+                    s_chain_cur = child_slot;
+                    if (s_chain_rem > 0) --s_chain_rem;
+                }
+
+                if (s_phase == 0 && s_n_nodes >= dflash_budget) {
+                    graft_suffix();
+                    s_phase = 1;
+                    s_spine_active = 0;
+                    s_chain_rem = 0;
+                }
+                if (s_n_nodes >= eff_max) break;
+                if (s_depth[child_slot] < 15) {
+                    s_expand_node = child_slot;
+                    break;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Write finalized tree arrays to global memory.
+    const int n_out = s_n_nodes;
+    if (tid == 0 && out_n_nodes) *out_n_nodes = n_out;
+    if (tid < kMaxN) {
+        out_tokens[tid] = (tid < n_out) ? s_tok[tid] : s_tok[0];
+        out_parent[tid] = (tid < n_out) ? s_parent[tid] : -1;
+        out_depth[tid]  = (tid < n_out) ? s_depth[tid] : 0;
+        out_mask[tid]   = (tid < n_out) ? s_mask[tid] : 1u;
+        out_drawn[tid]  = (tid < n_out) ? s_drawn_slot[tid] : -1;
+        if (out_from_suffix) out_from_suffix[tid] = (tid < n_out) ? s_from_suf[tid] : 0u;
+        if (out_top1_prob) {
+            float tp = 0.0f;
+            if (tid < n_out) {
+                const int cnt = s_cand_cnt[tid];
+                for (int k = 0; k < cnt; ++k) tp = fmaxf(tp, s_cand_prob[tid][k]);
+            }
+            out_top1_prob[tid] = tp;
+        }
+    }
+    if (out_q_ids && out_q_probs && warp < kMaxN && lane < kTopK) {
+        const int ds = (warp < n_out) ? s_drawn_slot[warp] : -1;
+        const bool valid_q = (ds >= 0 && ds < n_out && lane == 0);
+        out_q_ids[warp * kTopK + lane]   = valid_q ? s_tok[ds] : -1;
+        out_q_probs[warp * kTopK + lane] = valid_q ? 1.0f      : 0.0f;
+    }
+}
+
+// In-place winning-path KV compaction across all layers on a device (linear & compact SWA rings).
+// Topological order guarantees win_slots[i] >= i and strictly increasing, so ascending i=0..K-1
+// is 100% race-free in-place with zero temporary KV buffer.
+// Grid: (n_layers_on_dev, 2) [blockIdx.y=0 for K, 1 for V], Block: 128.
+__global__ void __launch_bounds__(128) k_compact_tree_kv(
+    const TreeKvLayerDesc* __restrict__ layers,
+    const int* __restrict__ d_pos,
+    const int32_t* __restrict__ d_win_slots,
+    const int32_t* __restrict__ d_keep) {
+    const int keep = *d_keep;
+    if (keep <= 1) return;
+    const TreeKvLayerDesc desc = layers[blockIdx.x];
+    uint8_t* base = static_cast<uint8_t*>((blockIdx.y == 0) ? desc.k_ptr : desc.v_ptr);
+    if (!base || desc.row_bytes <= 0) return;
+
+    const int pos0 = *d_pos;
+    const int kv_cap = desc.kv_cap;
+    const int kv_mask = sw_pow2_mask(kv_cap);
+    const int rb = desc.row_bytes;
+    const int tid = static_cast<int>(threadIdx.x);
+    const bool align16 = ((rb & 15) == 0) && ((reinterpret_cast<uintptr_t>(base) & 15u) == 0u);
+    const int n16 = rb >> 4;
+
+    for (int i = 0; i < keep; ++i) {
+        const int src_rel = d_win_slots[i];
+        if (src_rel != i) {
+            const int src_slot = sw_slot_fast(pos0 + src_rel, kv_cap, kv_mask);
+            const int dst_slot = sw_slot_fast(pos0 + i, kv_cap, kv_mask);
+            const uint8_t* src_p = base + static_cast<size_t>(src_slot) * static_cast<size_t>(rb);
+            uint8_t* dst_p       = base + static_cast<size_t>(dst_slot) * static_cast<size_t>(rb);
+            if (align16) {
+                const uint4* s4 = reinterpret_cast<const uint4*>(src_p);
+                uint4* d4 = reinterpret_cast<uint4*>(dst_p);
+                for (int c = tid; c < n16; c += blockDim.x) d4[c] = s4[c];
+            } else {
+                for (int c = tid; c < rb; c += blockDim.x) dst_p[c] = src_p[c];
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Column-sliced in-place winning-path tap compaction (taps[i] = taps[win_slots[i]] for i < *d_keep).
+// Disjoint column slices per block guarantee race-free in-place execution with zero global sync.
+// Grid: (32), Block: 256.
+__global__ void __launch_bounds__(256) k_compact_tree_taps(
+    float* __restrict__ taps,
+    int row_floats,
+    const int32_t* __restrict__ d_win_slots,
+    const int32_t* __restrict__ d_keep) {
+    const int keep = *d_keep;
+    if (keep <= 1 || !taps || row_floats <= 0) return;
+
+    const int n4 = row_floats >> 2;
+    const int cols_per_blk = (n4 + static_cast<int>(gridDim.x) - 1) / static_cast<int>(gridDim.x);
+    const int c0 = static_cast<int>(blockIdx.x) * cols_per_blk;
+    const int c1 = min(n4, c0 + cols_per_blk);
+    const int tid = static_cast<int>(threadIdx.x);
+    const bool vec4 = ((row_floats & 3) == 0) && ((reinterpret_cast<uintptr_t>(taps) & 15u) == 0u);
+
+    if (vec4) {
+        if (c0 >= c1) return;
+        float4* taps4 = reinterpret_cast<float4*>(taps);
+        for (int i = 0; i < keep; ++i) {
+            const int src_rel = d_win_slots[i];
+            if (src_rel != i) {
+                const float4* src = taps4 + static_cast<size_t>(src_rel) * static_cast<size_t>(n4);
+                float4* dst       = taps4 + static_cast<size_t>(i) * static_cast<size_t>(n4);
+                for (int c = c0 + tid; c < c1; c += blockDim.x) dst[c] = src[c];
+            }
+            __syncthreads();
+        }
+    } else if (blockIdx.x == 0) {
+        for (int i = 0; i < keep; ++i) {
+            const int src_rel = d_win_slots[i];
+            if (src_rel != i) {
+                const float* src = taps + static_cast<size_t>(src_rel) * static_cast<size_t>(row_floats);
+                float* dst       = taps + static_cast<size_t>(i) * static_cast<size_t>(row_floats);
+                for (int c = tid; c < row_floats; c += blockDim.x) dst[c] = src[c];
+            }
+            __syncthreads();
+        }
+    }
 }
 
 } // namespace strata::glimmer::kernels

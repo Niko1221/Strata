@@ -68,6 +68,32 @@ inline bool draft_ring_cap_valid(int draft_kv_ring_cap, int draft_sw_win, int ma
     return draft_kv_ring_cap >= draft_sw_win + kMinDraftRingHeadroom;
 }
 
+// Compact device-side speculative metrics accumulated inside CondLoop/TreeCondLoop with
+// ZERO extra host-device syncs (read back once in CondLoopState at burst end; zero cost when enabled == 0).
+struct CondLoopMetrics {
+    uint32_t enabled = 0;
+    uint32_t linear_rounds = 0;
+    uint32_t tree_rounds = 0;
+    uint32_t linear_accepted = 0;
+    uint32_t tree_accepted = 0;
+    uint32_t streak_counts[17] = {};      // exact accepted draft count [0..15], [16] = 16+
+    uint32_t reject_depth_hist[17] = {};  // depth of first rejection [0..15], [16] = 16+
+    uint32_t max_streak = 0;
+    uint32_t sum_tree_nodes = 0;
+    uint32_t sum_tree_depth = 0;
+    uint32_t sum_branch_children = 0;
+    uint32_t sum_internal_nodes = 0;
+    uint32_t max_branch_width = 0;
+    uint32_t primary_spine_accepted = 0;
+    uint32_t fork_branch_accepted = 0;
+    uint32_t fork_rescue_rounds = 0;
+    uint32_t fork_rescue_bonus_tokens = 0;
+    float sum_top1_prob_acc = 0.0f;
+    float sum_top1_prob_rej = 0.0f;
+    uint32_t cnt_top1_prob_acc = 0;
+    uint32_t cnt_top1_prob_rej = 0;
+};
+
 // Persistent device-side state updated once per speculative round inside the CUDA 13 While loop.
 struct alignas(64) CondLoopState {
     int32_t pos = 0;                 // current target KV write position
@@ -88,6 +114,10 @@ struct alignas(64) CondLoopState {
     int32_t max_rounds = 0;          // optional per-run round cap (> 0 enables burst mode alongside SuffixDrafter)
     int32_t max_output_tokens = 0;   // capacity of out_tokens buffer
     int32_t* out_tokens = nullptr;   // device-mapped pointer to pinned token output array
+    int32_t ema_acc_q8 = 4 * 256;    // Q8 fixed-point EMA of accepted drafts for adaptive tree chain floor
+    int32_t prev_acc = 0;            // last round's accepted draft count
+    int32_t tree_fork_wins = 0;      // diagnostic count of non-linear tree wins inside this run()
+    CondLoopMetrics metrics{};       // opt-in device-side speculative telemetry (GLIMMER_SPEC_STATS=1)
 };
 
 // Host-GPU shared control block allocated in pinned mapped memory.
@@ -139,6 +169,17 @@ struct CondLoopCaptureBindings {
     int draft_kv_ring_cap = 0;
     int draft_sw_win = 0;
     int max_ctx = 0;
+};
+
+// Device buffer bindings for CondLoopRunner::build_tree_from_capture() (zero-sync greedy tree-16 While loop).
+struct CondLoopTreeCaptureBindings : CondLoopCaptureBindings {
+    const int32_t* d_tree_parent = nullptr;    // [16] tree parent indices produced by k_dflash_selector_tree
+    const int32_t* d_tree_depth = nullptr;     // [16] optional node depths (for GLIMMER_SPEC_STATS=1)
+    const int32_t* d_tree_n_nodes = nullptr;   // [1] active tree node count produced by k_dflash_selector_tree
+    const float* d_tree_top1_prob = nullptr;   // [16] optional per-node top-1 prob (for GLIMMER_SPEC_STATS=1)
+    int32_t* d_tree_win_slots = nullptr;       // [16] winning slot path written for k_compact_tree_kv/taps
+    int32_t* d_tree_keep = nullptr;            // [1] compaction count (0 when linear -> instant no-op)
+    int32_t* d_tree_chain_floor = nullptr;     // [1] adaptive primary chain floor fed into k_dflash_selector_tree
 };
 
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
@@ -271,8 +312,274 @@ __global__ void __launch_bounds__(32) k_cond_verify_and_publish(
         state->accepted_total += retained_acc;
         state->offered_total += offer_cap;
         if (hit_stop) state->stopped = 1;
+        if (state->metrics.enabled != 0u) {
+            const uint32_t a = static_cast<uint32_t>((acc < 0) ? 0 : ((acc > kDraftOffer) ? kDraftOffer : acc));
+            state->metrics.linear_rounds += 1u;
+            state->metrics.linear_accepted += a;
+            state->metrics.streak_counts[a] += 1u;
+            if (a > state->metrics.max_streak) state->metrics.max_streak = a;
+            state->metrics.sum_tree_nodes += static_cast<uint32_t>(kBlockSize);
+            state->metrics.sum_tree_depth += static_cast<uint32_t>(kDraftOffer);
+            state->metrics.sum_branch_children += static_cast<uint32_t>(kDraftOffer);
+            state->metrics.sum_internal_nodes += static_cast<uint32_t>(kDraftOffer);
+            if (state->metrics.max_branch_width < 1u) state->metrics.max_branch_width = 1u;
+            state->metrics.primary_spine_accepted += a;
+            if (a < static_cast<uint32_t>(kDraftOffer)) {
+                state->metrics.reject_depth_hist[a] += 1u;
+            }
+        }
 
         // Flush emitted token writes to system memory before publishing updated count to host.
+        __threadfence_system();
+        dev_store_release_sys(&out_ctrl->count, static_cast<uint32_t>(next_prod));
+
+        const uint32_t cancelled = dev_load_acquire_sys(&out_ctrl->cancel);
+        const int32_t pos_limit = (state->kv_mapped_limit > 0 && state->kv_mapped_limit < state->max_ctx)
+                                      ? state->kv_mapped_limit
+                                      : state->max_ctx;
+        const int32_t min_rem = (state->min_remaining_round > 1) ? state->min_remaining_round : 1;
+        const bool rounds_ok = (state->max_rounds <= 0) || (state->rounds < state->max_rounds);
+        const bool keep_going =
+            (emitted > 0) &&
+            (state->stopped == 0) &&
+            (cancelled == 0u) &&
+            rounds_ok &&
+            (next_rem >= min_rem) &&
+            (next_prod < max_out) &&
+            (next_pos + kBlockSize <= pos_limit);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        cudaGraphSetConditional(repeat_handle, keep_going ? 1u : 0u);
+#else
+        (void)repeat_handle;
+        (void)keep_going;
+#endif
+    }
+}
+
+__device__ __forceinline__ int32_t dev_chain_floor(int32_t ema_acc_q8, int32_t prev_acc) {
+    const int32_t max_d = kBlockSize - 1;
+    if (ema_acc_q8 >= 1920 || prev_acc >= 11) return max_d; // >= 7.5 EMA or >= 11 -> pure linear
+    if (ema_acc_q8 >= 1152 || prev_acc >= 8)  return 13;    // >= 4.5 EMA or >= 8  -> deep 13-node spine
+    if (ema_acc_q8 >= 768)                    return 11;    // >= 3.0 EMA          -> 11-node spine
+    if (ema_acc_q8 >= 512)                    return 8;     // >= 2.0 EMA          -> 8-node spine
+    return 5;                                               // <  2.0 EMA (prose)  -> rich wide tree
+}
+
+// Tree Node 0: Prepare device scalars + adaptive chain floor for Tree Draft Propose child graph.
+// 0 register spills across SM70..SM121.
+__global__ void __launch_bounds__(32) k_cond_tree_draft_prep(
+    const CondLoopState* __restrict__ state,
+    int32_t* __restrict__ d_pos,
+    int32_t* __restrict__ d_df_kv_len,
+    int32_t* __restrict__ d_anchor_id,
+    int32_t* __restrict__ d_tree_chain_floor) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        const int32_t dp = state->df_pos;
+        *d_pos = dp;
+        *d_df_kv_len = dp + kBlockSize;
+        *d_anchor_id = state->anchor_id;
+        if (d_tree_chain_floor) {
+            *d_tree_chain_floor = dev_chain_floor(state->ema_acc_q8, state->prev_acc);
+        }
+    }
+}
+
+// Tree Node 4: Single-warp greedy verify-tree walk, winning-slot compaction setup,
+// live token publication, adaptive EMA update, and CUDA conditional While handle update.
+// Grid: (1), Block: (32). 0 register spills across SM70..SM121.
+__global__ void __launch_bounds__(32) k_cond_tree_verify_and_publish(
+    CondLoopState* __restrict__ state,
+    const int32_t* __restrict__ d_df_ids,
+    const int32_t* __restrict__ d_tree_parent,
+    const int32_t* __restrict__ d_tree_depth,
+    const int32_t* __restrict__ d_tree_n_nodes,
+    const float* __restrict__ d_tree_top1_prob,
+    const int32_t* __restrict__ d_argmax_ids,
+    int32_t* __restrict__ d_tree_win_slots,
+    int32_t* __restrict__ d_tree_keep,
+    int32_t* __restrict__ d_pos,
+    int32_t* __restrict__ d_tap_pos,
+    CondLoopControl* __restrict__ out_ctrl,
+    cudaGraphConditionalHandle repeat_handle) {
+    const int lane = static_cast<int>(threadIdx.x);
+    const int32_t my_tok = (lane < kBlockSize) ? d_df_ids[lane] : -1;
+    const int32_t my_par = (lane < kBlockSize) ? d_tree_parent[lane] : -1;
+    const int32_t my_arg = (lane < kBlockSize) ? d_argmax_ids[lane] : 0;
+    int32_t n_nodes = d_tree_n_nodes ? *d_tree_n_nodes : kBlockSize;
+    if (n_nodes < 1) n_nodes = 1;
+    if (n_nodes > kBlockSize) n_nodes = kBlockSize;
+
+    __shared__ int32_t s_win_slots[kBlockSize];
+    __shared__ int32_t s_win_toks[kBlockSize];
+    __shared__ uint8_t s_child_cnt[kBlockSize];
+    __shared__ int8_t  s_first_child[kBlockSize];
+    int32_t commit_n = 0;
+    int32_t cur = 0;
+
+    // Walk up to kBlockSize steps using warp-parallel child lookup (128 B shared, 0 stack/local).
+    for (int step = 0; step < kBlockSize; ++step) {
+        const int32_t y = __shfl_sync(0xFFFFFFFFu, my_arg, cur);
+        if (lane == 0) {
+            s_win_slots[commit_n] = cur;
+            s_win_toks[commit_n] = y;
+        }
+        ++commit_n;
+        const bool is_child = (lane > cur && lane < n_nodes && my_par == cur && my_tok == y);
+        const uint32_t cmask = __ballot_sync(0xFFFFFFFFu, is_child);
+        if (cmask == 0u) break;
+        const int32_t next_slot = __ffs(static_cast<int>(cmask)) - 1;
+        cur = next_slot;
+    }
+
+    if (lane == 0) {
+        const int32_t old_pos = state->pos;
+        const int32_t old_df_pos = state->df_pos;
+        const int32_t rem = state->remaining;
+        const int32_t prod = state->produced;
+        const int32_t max_out = state->max_output_tokens;
+        const int32_t acc = (commit_n > 0) ? (commit_n - 1) : 0;
+        const int32_t room = (max_out > prod) ? (max_out - prod) : 0;
+        int32_t limit = commit_n;
+        if (rem < limit) limit = rem;
+        if (room < limit) limit = room;
+        if (limit < 0) limit = 0;
+
+        int32_t* __restrict__ out_toks = state->out_tokens;
+        const int32_t eos_id = state->eos_id;
+        const int32_t eot_id = state->eot_id;
+
+        int32_t emitted = 0;
+        int32_t last_tok = state->anchor_id;
+        int32_t hit_stop = 0;
+        bool prefix_linear = true;
+        for (int32_t i = 0; i < limit; ++i) {
+            const int32_t tok = s_win_toks[i];
+            const int32_t slot = s_win_slots[i];
+            if (slot != i) prefix_linear = false;
+            d_tree_win_slots[i] = slot;
+            out_toks[prod + i] = tok;
+            last_tok = tok;
+            ++emitted;
+            if ((eos_id >= 0 && tok == eos_id) || (eot_id >= 0 && tok == eot_id)) {
+                hit_stop = 1;
+                break;
+            }
+        }
+        // Setting *d_tree_keep = 0 when the committed prefix is already linear turns
+        // k_compact_tree_kv and k_compact_tree_taps into instant 1-cycle no-ops.
+        *d_tree_keep = (prefix_linear || emitted <= 1) ? 0 : emitted;
+        if (!prefix_linear && emitted > 1) {
+            state->tree_fork_wins += 1;
+        }
+
+        // Point k_compact_tree_kv (*d_pos) and Child Graph 3 tap ingest (*d_tap_pos) at old_pos/old_df_pos.
+        *d_pos = old_pos;
+        if (d_tap_pos && d_tap_pos != d_pos) {
+            *d_tap_pos = old_df_pos;
+        }
+
+        const int32_t offer_cap = (rem > kDraftOffer) ? kDraftOffer : ((rem > 0) ? rem : 0);
+        const int32_t retained_acc = (acc < emitted) ? acc : emitted;
+
+        const int32_t next_pos = old_pos + emitted;
+        const int32_t next_prod = prod + emitted;
+        const int32_t next_rem = rem - emitted;
+
+        state->pos = next_pos;
+        state->df_pos = old_df_pos + emitted;
+        state->anchor_id = last_tok;
+        state->produced = next_prod;
+        state->remaining = next_rem;
+        state->rounds += 1;
+        state->accepted_total += retained_acc;
+        state->offered_total += offer_cap;
+        const int32_t clamped_acc = (acc < 0) ? 0 : ((acc > kDraftOffer) ? kDraftOffer : acc);
+        state->ema_acc_q8 = (3 * state->ema_acc_q8 + clamped_acc * 256 + 2) >> 2;
+        state->prev_acc = clamped_acc;
+        if (hit_stop) state->stopped = 1;
+
+        if (state->metrics.enabled != 0u) {
+            for (int i = 0; i < kBlockSize; ++i) {
+                s_child_cnt[i] = 0u;
+                s_first_child[i] = -1;
+            }
+            uint32_t max_d = 0u;
+            for (int i = 1; i < n_nodes; ++i) {
+                const int32_t p = d_tree_parent[i];
+                if (p >= 0 && p < i) {
+                    s_child_cnt[p] += 1u;
+                    if (s_first_child[p] < 0) s_first_child[p] = static_cast<int8_t>(i);
+                }
+                if (d_tree_depth != nullptr) {
+                    const uint32_t di = static_cast<uint32_t>(d_tree_depth[i] > 0 ? d_tree_depth[i] : 0);
+                    if (di > max_d) max_d = di;
+                }
+            }
+            if (d_tree_depth == nullptr) max_d = static_cast<uint32_t>(n_nodes > 0 ? n_nodes - 1 : 0);
+            uint32_t max_bw = 0u, internal_n = 0u, total_ch = 0u;
+            for (int u = 0; u < n_nodes; ++u) {
+                const uint32_t c = s_child_cnt[u];
+                if (c > 0u) {
+                    ++internal_n;
+                    total_ch += c;
+                    if (c > max_bw) max_bw = c;
+                }
+            }
+            const uint32_t a = static_cast<uint32_t>(clamped_acc);
+            if (max_bw > 1u) {
+                state->metrics.tree_rounds += 1u;
+                state->metrics.tree_accepted += a;
+            } else {
+                state->metrics.linear_rounds += 1u;
+                state->metrics.linear_accepted += a;
+            }
+            state->metrics.streak_counts[a] += 1u;
+            if (a > state->metrics.max_streak) state->metrics.max_streak = a;
+            state->metrics.sum_tree_nodes += static_cast<uint32_t>(n_nodes);
+            state->metrics.sum_tree_depth += max_d;
+            state->metrics.sum_branch_children += total_ch;
+            state->metrics.sum_internal_nodes += internal_n;
+            if (max_bw > state->metrics.max_branch_width) state->metrics.max_branch_width = max_bw;
+
+            bool forked = false;
+            for (int32_t step = 1; step < commit_n; ++step) {
+                const int32_t prev_u = s_win_slots[step - 1];
+                const int32_t cur_v = s_win_slots[step];
+                if (prev_u >= 0 && prev_u < n_nodes) {
+                    if (!forked && static_cast<int32_t>(s_first_child[prev_u]) != cur_v) {
+                        forked = true;
+                        state->metrics.fork_rescue_rounds += 1u;
+                    }
+                    if (d_tree_top1_prob != nullptr) {
+                        const float tp = d_tree_top1_prob[prev_u];
+                        if (tp > 0.0f) {
+                            state->metrics.sum_top1_prob_acc += tp;
+                            state->metrics.cnt_top1_prob_acc += 1u;
+                        }
+                    }
+                }
+                if (!forked) {
+                    state->metrics.primary_spine_accepted += 1u;
+                } else {
+                    state->metrics.fork_branch_accepted += 1u;
+                    state->metrics.fork_rescue_bonus_tokens += 1u;
+                }
+            }
+            if (commit_n > 0) {
+                const int32_t term_u = s_win_slots[commit_n - 1];
+                if (term_u >= 0 && term_u < n_nodes && s_child_cnt[term_u] > 0u) {
+                    state->metrics.reject_depth_hist[a] += 1u;
+                    if (d_tree_top1_prob != nullptr) {
+                        const float tp = d_tree_top1_prob[term_u];
+                        if (tp > 0.0f) {
+                            state->metrics.sum_top1_prob_rej += tp;
+                            state->metrics.cnt_top1_prob_rej += 1u;
+                        }
+                    }
+                }
+            }
+        }
+
         __threadfence_system();
         dev_store_release_sys(&out_ctrl->count, static_cast<uint32_t>(next_prod));
 
@@ -687,6 +994,147 @@ public:
         return true;
     }
 
+    // Builds and instantiates a zero-host-sync CUDA 12.4+/13.0 conditional While graph for greedy
+    // tree-16 speculative decoding (adaptive chain floor + tree verify + conditional KV/tap compaction
+    // + fixed T=16 draft tap ingest).
+    bool build_tree_from_capture(const CondLoopTreeCaptureBindings& b,
+                                 cudaStream_t cap_stream,
+                                 const std::function<void()>& emit_draft,
+                                 const std::function<void()>& emit_verify,
+                                 const std::function<void()>& emit_compact_and_tap_ingest,
+                                 std::string* err_out = nullptr,
+                                 int32_t initial_output_capacity = kDefaultOutputCapacity) {
+        reset();
+        auto fail = [&](const std::string& msg, cudaError_t err = cudaSuccess) -> bool {
+            if (err_out) {
+                if (err != cudaSuccess) {
+                    *err_out = msg + ": " + cudaGetErrorString(err);
+                } else {
+                    *err_out = msg;
+                }
+            }
+            (void)cudaGetLastError();
+            reset();
+            return false;
+        };
+
+        if (!cap_stream || !emit_draft || !emit_verify ||
+            !b.d_pos || !b.d_df_kv_len || !b.d_anchor_id ||
+            !b.d_df_ids || !b.d_tok_ids || !b.d_argmax_ids ||
+            !b.d_tree_parent || !b.d_tree_n_nodes ||
+            !b.d_tree_win_slots || !b.d_tree_keep) {
+            return fail("CondLoopRunner::build_tree_from_capture: missing required bindings or callbacks");
+        }
+        if (emit_compact_and_tap_ingest &&
+            !draft_ring_cap_valid(b.draft_kv_ring_cap, b.draft_sw_win, b.max_ctx)) {
+            return fail("CondLoopRunner::build_tree_from_capture: draft_kv_ring_cap must be >= draft_sw_win + 32");
+        }
+
+        cudaError_t ce = cudaSetDevice(b.device);
+        if (ce != cudaSuccess) {
+            return fail("CondLoopRunner::build_tree_from_capture: cudaSetDevice failed", ce);
+        }
+        if (!device_supported(b.device)) {
+            return fail("CondLoopRunner::build_tree_from_capture: requires compute capability >= 7.0 (Volta+)");
+        }
+        dev_ = b.device;
+
+        const int32_t cap = (std::max)(initial_output_capacity, static_cast<int32_t>(kBlockSize));
+        ce = cudaMalloc(&d_state_, sizeof(CondLoopState));
+        if (ce != cudaSuccess) {
+            return fail("CondLoopRunner::build_tree_from_capture: cudaMalloc(CondLoopState) failed", ce);
+        }
+        ce = cudaHostAlloc(reinterpret_cast<void**>(&h_ctrl_), sizeof(CondLoopControl), cudaHostAllocMapped);
+        if (ce == cudaSuccess) {
+            ce = cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_ctrl_), h_ctrl_, 0);
+        }
+        if (ce != cudaSuccess) {
+            return fail("CondLoopRunner::build_tree_from_capture: cudaHostAlloc(CondLoopControl) failed", ce);
+        }
+        h_ctrl_->count = 0u;
+        h_ctrl_->cancel = 0u;
+
+        if (!ensure_output_capacity_locked(cap)) {
+            return fail("CondLoopRunner::build_tree_from_capture: cudaHostAlloc(out_tokens) failed", cudaGetLastError());
+        }
+        ce = cudaEventCreateWithFlags(&done_ev_, cudaEventDisableTiming);
+        if (ce != cudaSuccess) {
+            return fail("CondLoopRunner::build_tree_from_capture: cudaEventCreateWithFlags failed", ce);
+        }
+
+        ce = cudaGraphCreate(&graph_, 0);
+        if (ce != cudaSuccess) {
+            return fail("CondLoopRunner::build_tree_from_capture: cudaGraphCreate failed", ce);
+        }
+        cudaGraphConditionalHandle repeat_handle = 0;
+        ce = cudaGraphConditionalHandleCreate(&repeat_handle, graph_, 1u, cudaGraphCondAssignDefault);
+        if (ce != cudaSuccess) {
+            return fail("CondLoopRunner::build_tree_from_capture: cudaGraphConditionalHandleCreate failed", ce);
+        }
+
+        cudaGraphNodeParams outer{};
+        outer.type = cudaGraphNodeTypeConditional;
+        outer.conditional.handle = repeat_handle;
+        outer.conditional.type = cudaGraphCondTypeWhile;
+        outer.conditional.size = 1u;
+        cudaGraphNode_t while_node = nullptr;
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
+        ce = cudaGraphAddNode(&while_node, graph_, nullptr, nullptr, 0u, &outer);
+#else
+        ce = cudaGraphAddNode(&while_node, graph_, nullptr, 0u, &outer);
+#endif
+        if (ce != cudaSuccess || !outer.conditional.phGraph_out || !outer.conditional.phGraph_out[0]) {
+            return fail("CondLoopRunner::build_tree_from_capture: cudaGraphAddNode(While) failed", ce);
+        }
+        cudaGraph_t body = outer.conditional.phGraph_out[0];
+
+        ce = cudaStreamBeginCaptureToGraph(
+            cap_stream, body, nullptr, nullptr, 0u, cudaStreamCaptureModeThreadLocal);
+        if (ce != cudaSuccess) {
+            return fail("CondLoopRunner::build_tree_from_capture: cudaStreamBeginCaptureToGraph failed", ce);
+        }
+
+        int32_t* p_tap_pos = b.d_tap_pos ? b.d_tap_pos : b.d_pos;
+        cudaGraph_t captured = nullptr;
+        try {
+            detail::k_cond_tree_draft_prep<<<1, 32, 0, cap_stream>>>(
+                d_state_, b.d_pos, b.d_df_kv_len, b.d_anchor_id, b.d_tree_chain_floor);
+            emit_draft();
+            detail::k_cond_verify_prep<<<1, 32, 0, cap_stream>>>(
+                d_state_, b.d_df_ids, b.d_tok_ids, b.d_pos);
+            emit_verify();
+            detail::k_cond_tree_verify_and_publish<<<1, 32, 0, cap_stream>>>(
+                d_state_, b.d_df_ids, b.d_tree_parent, b.d_tree_depth, b.d_tree_n_nodes, b.d_tree_top1_prob,
+                b.d_argmax_ids, b.d_tree_win_slots, b.d_tree_keep, b.d_pos, p_tap_pos, d_ctrl_, repeat_handle);
+            if (emit_compact_and_tap_ingest) {
+                emit_compact_and_tap_ingest();
+            }
+        } catch (const std::exception& e) {
+            (void)cudaStreamEndCapture(cap_stream, &captured);
+            return fail(std::string("CondLoopRunner::build_tree_from_capture: capture callback threw: ") + e.what());
+        } catch (...) {
+            (void)cudaStreamEndCapture(cap_stream, &captured);
+            return fail("CondLoopRunner::build_tree_from_capture: capture callback threw unknown exception");
+        }
+
+        ce = cudaStreamEndCapture(cap_stream, &captured);
+        if (ce != cudaSuccess) {
+            return fail("CondLoopRunner::build_tree_from_capture: cudaStreamEndCapture failed", ce);
+        }
+
+        ce = cudaGraphInstantiate(&exec_, graph_, nullptr, nullptr, 0);
+        if (ce != cudaSuccess || !exec_) {
+            return fail("CondLoopRunner::build_tree_from_capture: cudaGraphInstantiate failed", ce);
+        }
+        ce = cudaGraphUpload(exec_, cap_stream);
+        if (ce != cudaSuccess) {
+            return fail("CondLoopRunner::build_tree_from_capture: cudaGraphUpload failed", ce);
+        }
+
+        ready_ = true;
+        return true;
+    }
+
     // Launches the conditional While graph on `stream`, streams emitted tokens live to `on_token`
     // (returning false from `on_token` or true from `should_cancel` requests early clean exit),
     // synchronizes on completion, and returns the exact final CondLoopState in `state_io`.
@@ -741,6 +1189,10 @@ public:
         state_io.accepted_total = 0;
         state_io.offered_total = 0;
         state_io.stopped = 0;
+        state_io.tree_fork_wins = 0;
+        const uint32_t m_en = state_io.metrics.enabled;
+        state_io.metrics = CondLoopMetrics{};
+        state_io.metrics.enabled = m_en;
         state_io.max_output_tokens = out_tok_cap_;
         state_io.out_tokens = d_tokens_;
 
@@ -891,7 +1343,17 @@ public:
                             const std::function<void()>&,
                             std::string* err_out = nullptr,
                             int32_t = kDefaultOutputCapacity) {
-        if (err_out) *err_out = "CondLoopRunner requires CUDA 13.0+ conditional graphs";
+        if (err_out) *err_out = "CondLoopRunner requires CUDA 12.4+ conditional graphs";
+        return false;
+    }
+
+    bool build_tree_from_capture(const CondLoopTreeCaptureBindings&, cudaStream_t,
+                                 const std::function<void()>&,
+                                 const std::function<void()>&,
+                                 const std::function<void()>&,
+                                 std::string* err_out = nullptr,
+                                 int32_t = kDefaultOutputCapacity) {
+        if (err_out) *err_out = "CondLoopRunner requires CUDA 12.4+ conditional graphs";
         return false;
     }
 

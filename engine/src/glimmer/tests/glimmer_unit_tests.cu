@@ -56,6 +56,50 @@
 #include <unistd.h>
 #endif
 
+namespace tree_cond_mock {
+
+__global__ void k_mock_tree_cond_draft(
+    const int32_t* __restrict__ d_anchor,
+    int32_t* __restrict__ d_df_ids,
+    int32_t* __restrict__ d_tree_parent,
+    int32_t* __restrict__ d_tree_n_nodes) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        const int32_t a = *d_anchor;
+        for (int i = 0; i < 16; ++i) {
+            d_df_ids[i] = a;
+            d_tree_parent[i] = -1;
+        }
+        // Forked 4-node tree: 0(a) -> 1(a+1) [miss], 0(a) -> 2(a+10) [fork hit] -> 3(a+20) [hit].
+        d_df_ids[0] = a;      d_tree_parent[0] = -1;
+        d_df_ids[1] = a + 1;  d_tree_parent[1] = 0;
+        d_df_ids[2] = a + 10; d_tree_parent[2] = 0;
+        d_df_ids[3] = a + 20; d_tree_parent[3] = 2;
+        *d_tree_n_nodes = 4;
+    }
+}
+
+__global__ void k_mock_tree_cond_verify(
+    const int32_t* __restrict__ d_tok_ids,
+    int32_t* __restrict__ d_argmax_ids) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        const int32_t a = d_tok_ids[0];
+        for (int i = 0; i < 16; ++i) d_argmax_ids[i] = a + 99;
+        d_argmax_ids[0] = a + 10; // matches fork child slot 2
+        d_argmax_ids[2] = a + 20; // matches slot 3
+        d_argmax_ids[3] = a + 30; // bonus token -> next anchor
+    }
+}
+
+__global__ void k_mock_tree_cond_count_compact(
+    const int32_t* __restrict__ d_tree_keep,
+    int32_t* __restrict__ d_compact_sum) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        *d_compact_sum += *d_tree_keep;
+    }
+}
+
+} // namespace tree_cond_mock
+
 namespace {
 
 using namespace strata::glimmer;
@@ -4812,6 +4856,639 @@ static void test_sm86_tiled_kernels(const cudaDeviceProp& prop) {
     std::printf("[PASS] test_sm86_tiled_kernels (Q4_K/Q6_K/Q3_K/Q2_K/IQ4_XS + all 7 IQ*->R4Tiled + Hetero Pair/FFN + FP16/BF16/INT8)\n");
 }
 
+static void test_spec_tree_cuda(const cudaDeviceProp& prop) {
+    // 1. GPU k_dflash_selector_tree vs CPU build_dflash_spec_tree parity (greedy + stochastic + suffix graft).
+    {
+        constexpr int kVocab = 64;
+        constexpr int kRank = 64;
+        constexpr int kMaxN = 16;
+        std::vector<uint16_t> h_pred(static_cast<size_t>(kVocab * kRank));
+        std::vector<uint16_t> h_succ(static_cast<size_t>(kVocab * kRank));
+        for (int v = 0; v < kVocab; ++v) {
+            for (int k = 0; k < kRank; ++k) {
+                const float fp = 0.06f * static_cast<float>(((v * 7 + k * 3) % 11) - 5);
+                const float fs = 0.05f * static_cast<float>(((v * 5 + k * 11) % 9) - 4);
+                uint32_t up = 0, us = 0;
+                std::memcpy(&up, &fp, sizeof(up));
+                std::memcpy(&us, &fs, sizeof(us));
+                h_pred[static_cast<size_t>(v * kRank + k)] = static_cast<uint16_t>(up >> 16);
+                h_succ[static_cast<size_t>(v * kRank + k)] = static_cast<uint16_t>(us >> 16);
+            }
+        }
+        std::vector<kern::DraftCand> h_cands(15u * 16u);
+        std::vector<uint8_t> h_cnt(15u, 6u);
+        std::vector<float> h_gate(15u * kRank, 0.25f);
+        for (int r = 0; r < 15; ++r) {
+            for (int c = 0; c < 16; ++c) {
+                if (c < 6) {
+                    h_cands[static_cast<size_t>(r * 16 + c)] = {3.5f - 0.55f * c, (r * 5 + c * 3 + 1) % kVocab};
+                } else {
+                    h_cands[static_cast<size_t>(r * 16 + c)] = {-1e30f, -1};
+                }
+            }
+        }
+        std::vector<int32_t> h_suf = {40, 41, 42, 43};
+        const int32_t anchor = 3;
+
+        DeviceBuf<uint16_t> d_pred(h_pred.size());
+        DeviceBuf<uint16_t> d_succ(h_succ.size());
+        DeviceBuf<kern::DraftCand> d_cands(h_cands.size());
+        DeviceBuf<uint8_t> d_cnt(h_cnt.size());
+        DeviceBuf<float> d_gate(h_gate.size());
+        DeviceBuf<int32_t> d_anchor(1);
+        DeviceBuf<int32_t> d_suf(h_suf.size());
+        d_pred.upload(h_pred);
+        d_succ.upload(h_succ);
+        d_cands.upload(h_cands);
+        d_cnt.upload(h_cnt);
+        d_gate.upload(h_gate);
+        d_anchor.upload(std::vector<int32_t>{anchor});
+        d_suf.upload(h_suf);
+
+        DeviceBuf<int32_t> d_tok(kMaxN), d_par(kMaxN), d_dep(kMaxN), d_drawn(kMaxN), d_qids(kMaxN * 16), d_nn(1);
+        DeviceBuf<uint32_t> d_mask(kMaxN);
+        DeviceBuf<float> d_qprobs(kMaxN * 16);
+        DeviceBuf<uint8_t> d_from_suf(kMaxN);
+
+        HostDFlashSelector hsel;
+        hsel.bind(h_pred.data(), h_succ.data(), kRank, kVocab);
+
+        DeviceBuf<int32_t> d_chain_floor(1);
+        const std::vector<int32_t> h_br = {h_cands[1].id, 2, 55, 56, -1, -1};
+        DeviceBuf<int32_t> d_br(h_br.size());
+        d_br.upload(h_br);
+        for (int cf : {0, 6, 15}) {
+            d_chain_floor.upload(std::vector<int32_t>{cf});
+            for (int stoch = 0; stoch <= 1; ++stoch) {
+                const uint64_t seed = 0x9E3779B97F4A7C15ull;
+                const uint32_t step = 11u + static_cast<uint32_t>(cf);
+                const float dt = stoch ? 0.85f : 1.0f;
+                const int suf_graft = (cf >= 12) ? 0 : 4;
+                const int nbr = (cf == 0) ? 1 : 0;
+                kern::k_dflash_selector_tree<<<1, 512>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(d_pred.ptr),
+                    reinterpret_cast<const __nv_bfloat16*>(d_succ.ptr),
+                    d_cands.ptr, d_gate.ptr, d_anchor.ptr,
+                    kRank, kVocab, d_cnt.ptr,
+                    kMaxN, stoch, 1.0f / dt, seed, step,
+                    suf_graft > 0 ? d_suf.ptr : nullptr, suf_graft > 0 ? static_cast<int>(h_suf.size()) : 0, suf_graft,
+                    d_tok.ptr, d_par.ptr, d_dep.ptr, d_mask.ptr,
+                    d_drawn.ptr, d_qids.ptr, d_qprobs.ptr, d_from_suf.ptr, d_nn.ptr,
+                    (cf == 6) ? 0 : cf, (cf == 6) ? d_chain_floor.ptr : nullptr,
+                    nbr > 0 ? d_br.ptr : nullptr, nbr);
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+                const auto g_nn = d_nn.download();
+                const auto g_tok = d_tok.download();
+                const auto g_par = d_par.download();
+                const auto g_dep = d_dep.download();
+                const auto g_mask = d_mask.download();
+                const auto g_drawn = d_drawn.download();
+                const auto g_qids = d_qids.download();
+                const auto g_qprobs = d_qprobs.download();
+                const auto g_fsuf = d_from_suf.download();
+
+                SpecTree gtree;
+                gtree.clear();
+                gtree.n_nodes = g_nn[0];
+                for (int i = 0; i < gtree.n_nodes; ++i) {
+                    gtree.token_id[static_cast<size_t>(i)] = g_tok[static_cast<size_t>(i)];
+                    gtree.parent[static_cast<size_t>(i)] = g_par[static_cast<size_t>(i)];
+                    gtree.depth[static_cast<size_t>(i)] = g_dep[static_cast<size_t>(i)];
+                    gtree.tree_mask[static_cast<size_t>(i)] = g_mask[static_cast<size_t>(i)];
+                    gtree.drawn_slot[static_cast<size_t>(i)] = g_drawn[static_cast<size_t>(i)];
+                    gtree.from_suffix[static_cast<size_t>(i)] = g_fsuf[static_cast<size_t>(i)];
+                    uint8_t qc = 0;
+                    for (int k = 0; k < 16; ++k) {
+                        const float qp = g_qprobs[static_cast<size_t>(i * 16 + k)];
+                        if (qp > 0.0f) {
+                            gtree.q_ids[static_cast<size_t>(i)][qc] = g_qids[static_cast<size_t>(i * 16 + k)];
+                            gtree.q_probs[static_cast<size_t>(i)][qc] = qp;
+                            ++qc;
+                        }
+                    }
+                    gtree.q_cnt[static_cast<size_t>(i)] = qc;
+                }
+                CHECK_EQ(gtree.n_nodes, kMaxN, "GPU tree node count");
+                CHECK_TRUE(gtree.validate(), "GPU tree invariants");
+                if (cf == 15) {
+                    for (int i = 1; i < kMaxN; ++i) {
+                        CHECK_EQ(gtree.parent[static_cast<size_t>(i)], i - 1, "cf=15 GPU tree must be pure linear chain");
+                        CHECK_EQ(gtree.depth[static_cast<size_t>(i)], i, "cf=15 GPU tree depth == i");
+                    }
+                }
+
+                SpecTreeBuildOptions bopt{};
+                bopt.max_nodes = kMaxN;
+                bopt.stochastic = (stoch != 0);
+                bopt.draft_temp = dt;
+                bopt.max_suffix_graft = suf_graft;
+                bopt.min_chain_len = cf;
+                bopt.rng_seed = seed;
+                bopt.step_idx = step;
+                const SpecTree ctree = build_dflash_spec_tree(
+                    anchor,
+                    [&](int r, int32_t pred_tok, SpecTreeCand out[16]) -> int {
+                        return hsel.score_step_cands(r, pred_tok, h_cands.data(), h_gate.data(), h_cnt.data(), out);
+                    },
+                    bopt, suf_graft > 0 ? h_suf.data() : nullptr, suf_graft > 0 ? static_cast<int>(h_suf.size()) : 0,
+                    nbr > 0 ? h_br.data() : nullptr, nbr);
+                CHECK_EQ(gtree.n_nodes, ctree.n_nodes, "GPU vs CPU n_nodes");
+                for (int i = 0; i < kMaxN; ++i) {
+                    CHECK_EQ(gtree.token_id[static_cast<size_t>(i)], ctree.token_id[static_cast<size_t>(i)], "GPU vs CPU token_id");
+                    CHECK_EQ(gtree.parent[static_cast<size_t>(i)], ctree.parent[static_cast<size_t>(i)], "GPU vs CPU parent");
+                    CHECK_EQ(gtree.depth[static_cast<size_t>(i)], ctree.depth[static_cast<size_t>(i)], "GPU vs CPU depth");
+                    CHECK_EQ(gtree.tree_mask[static_cast<size_t>(i)], ctree.tree_mask[static_cast<size_t>(i)], "GPU vs CPU mask");
+                    CHECK_EQ(gtree.drawn_slot[static_cast<size_t>(i)], ctree.drawn_slot[static_cast<size_t>(i)], "GPU vs CPU drawn_slot");
+                    CHECK_EQ(gtree.from_suffix[static_cast<size_t>(i)], ctree.from_suffix[static_cast<size_t>(i)], "GPU vs CPU from_suffix");
+                    CHECK_EQ(gtree.q_cnt[static_cast<size_t>(i)], ctree.q_cnt[static_cast<size_t>(i)], "GPU vs CPU q_cnt");
+                    for (int k = 0; k < static_cast<int>(ctree.q_cnt[static_cast<size_t>(i)]); ++k) {
+                        CHECK_EQ(gtree.q_ids[static_cast<size_t>(i)][static_cast<size_t>(k)],
+                                 ctree.q_ids[static_cast<size_t>(i)][static_cast<size_t>(k)], "GPU vs CPU q_ids");
+                        const float diff = std::fabs(
+                            gtree.q_probs[static_cast<size_t>(i)][static_cast<size_t>(k)] -
+                            ctree.q_probs[static_cast<size_t>(i)][static_cast<size_t>(k)]);
+                        CHECK_TRUE(diff < 1e-4f, "GPU vs CPU q_probs mismatch");
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Tree-masked attention + RoPE (FP16 & Q8_0, global + SWA wrap-around) across sm_80+ fatc,
+    //    Volta sm_70 k_split_attention70, and universal fallback k_gqa_attention_*_split_s1.
+    {
+        constexpr int kNH = 32;
+        constexpr int kNKV = 2;
+        constexpr int kHD = 128;
+        constexpr int kT = 16;
+        constexpr int kSplits = 4;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(kHD));
+
+        SpecTree tree;
+        tree.add_root(10);
+        const int n1 = tree.add_child(0, 11);
+        const int n2 = tree.add_child(0, 12);
+        const int n3 = tree.add_child(n1, 13);
+        const int n4 = tree.add_child(n1, 14);
+        const int n5 = tree.add_child(n2, 15);
+        const int n6 = tree.add_child(n3, 16);
+        const int n7 = tree.add_child(n4, 17);
+        const int n8 = tree.add_child(n5, 18);
+        const int n9 = tree.add_child(n6, 19);
+        const int n10 = tree.add_child(n6, 20);
+        const int n11 = tree.add_child(n2, 21);
+        const int n12 = tree.add_child(n11, 22);
+        const int n13 = tree.add_child(n9, 23);
+        const int n14 = tree.add_child(n13, 24);
+        const int n15 = tree.add_child(n7, 25);
+        (void)n8; (void)n10; (void)n12; (void)n14; (void)n15;
+        CHECK_EQ(tree.n_nodes, kT, "16-node test tree");
+
+        std::vector<int32_t> h_depth(tree.depth.begin(), tree.depth.begin() + kT);
+        std::vector<uint32_t> h_mask(tree.tree_mask.begin(), tree.tree_mask.begin() + kT);
+        DeviceBuf<int32_t> d_depth(kT);
+        DeviceBuf<uint32_t> d_mask(kT);
+        d_depth.upload(h_depth);
+        d_mask.upload(h_mask);
+
+        std::vector<float> h_qn(kHD, 1.0f), h_kn(kHD, 1.0f);
+        DeviceBuf<float> d_qn(kHD), d_kn(kHD);
+        d_qn.upload(h_qn);
+        d_kn.upload(h_kn);
+
+        auto run_attn_case = [&](int pos0, int sw_win, int kv_cap, bool use_rope, bool is_q8, const char* label) {
+            std::mt19937 rng(777u + static_cast<uint32_t>(pos0) + (is_q8 ? 17u : 0u));
+            std::uniform_real_distribution<float> ud(-0.4f, 0.4f);
+
+            const int ring_sz = (kv_cap > 0) ? kv_cap : (pos0 + kT + 8);
+            const size_t q_elems = static_cast<size_t>(kT) * kNH * kHD;
+            const size_t kv_elems = static_cast<size_t>(kT) * kNKV * kHD;
+            std::vector<float> h_q_pref(static_cast<size_t>(pos0) * kNH * kHD, 0.0f);
+            std::vector<float> h_k_pref(static_cast<size_t>(pos0) * kNKV * kHD);
+            std::vector<float> h_v_pref(static_cast<size_t>(pos0) * kNKV * kHD);
+            for (float& x : h_k_pref) x = ud(rng);
+            for (float& x : h_v_pref) x = ud(rng);
+
+            std::vector<float> h_q_tree(q_elems), h_k_tree(kv_elems), h_v_tree(kv_elems);
+            for (float& x : h_q_tree) x = ud(rng);
+            for (float& x : h_k_tree) x = ud(rng);
+            for (float& x : h_v_tree) x = ud(rng);
+
+            const size_t fp16_cap_elems = static_cast<size_t>(ring_sz) * kNKV * kHD;
+            const size_t q8_stride = static_cast<size_t>(kern::kv8_stride(kNKV, kHD));
+            const size_t q8_cap_bytes = static_cast<size_t>(ring_sz) * q8_stride;
+
+            DeviceBuf<__half> d_ck16(is_q8 ? 1 : fp16_cap_elems), d_cv16(is_q8 ? 1 : fp16_cap_elems);
+            DeviceBuf<int8_t> d_ck8(is_q8 ? q8_cap_bytes : 1), d_cv8(is_q8 ? q8_cap_bytes : 1);
+            DeviceBuf<float> d_q(std::max(q_elems, h_q_pref.size()));
+            DeviceBuf<float> d_k(std::max(kv_elems, h_k_pref.size()));
+            DeviceBuf<float> d_v(std::max(kv_elems, h_v_pref.size()));
+            DeviceBuf<int> d_pos(1);
+            DeviceBuf<float> d_part_o(static_cast<size_t>(kT) * kNH * kSplits * kHD);
+            DeviceBuf<float> d_part_m(static_cast<size_t>(kT) * kNH * kSplits);
+            DeviceBuf<float> d_part_l(static_cast<size_t>(kT) * kNH * kSplits);
+            DeviceBuf<float> d_out_tree(q_elems);
+            DeviceBuf<float> d_out_fb(q_elems);
+
+            auto write_kv = [&](const std::vector<float>& hq, const std::vector<float>& hk, const std::vector<float>& hv,
+                                int start_pos, int rows, const int* depth_ptr) {
+                d_q.upload(hq);
+                d_k.upload(hk);
+                d_v.upload(hv);
+                d_pos.upload(std::vector<int>{start_pos});
+                const dim3 g(static_cast<unsigned>(kNH + kNKV), static_cast<unsigned>(rows));
+                if (is_q8) {
+                    kern::k_qk_norm_rope_kv8<<<g, kHD / 2>>>(
+                        d_q.ptr, d_k.ptr, d_v.ptr, d_qn.ptr, d_kn.ptr,
+                        d_ck8.ptr, d_cv8.ptr, d_pos.ptr,
+                        kNH, kNKV, kHD, 1e-6f, 10000.0f, use_rope, kv_cap, true, depth_ptr);
+                } else {
+                    kern::k_qk_norm_rope_kv<<<g, kHD / 2>>>(
+                        d_q.ptr, d_k.ptr, d_v.ptr, d_qn.ptr, d_kn.ptr,
+                        d_ck16.ptr, d_cv16.ptr, d_pos.ptr, ring_sz,
+                        kNH, kNKV, kHD, 1e-6f, 10000.0f, use_rope, kv_cap, true, depth_ptr);
+                }
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            };
+
+            // Prefill prefix [0..pos0-1], then write tree [0..kT-1] at pos0 with d_depth.
+            write_kv(h_q_pref, h_k_pref, h_v_pref, 0, pos0, nullptr);
+            write_kv(h_q_tree, h_k_tree, h_v_tree, pos0, kT, d_depth.ptr);
+
+            // Launch fallback Split-K tree attention (works on ALL CUDA arches including sm_70 & sm_86).
+            const dim3 g1(static_cast<unsigned>(kNKV), static_cast<unsigned>((kT + 1) / 2), static_cast<unsigned>(kSplits));
+            if (is_q8) {
+                kern::k_gqa_attention_q8_split_s1<2, false><<<g1, 256>>>(
+                    d_q.ptr, d_ck8.ptr, d_cv8.ptr, d_part_o.ptr, d_part_m.ptr, d_part_l.ptr,
+                    d_pos.ptr, kT, kNH, kNKV, kHD, sw_win, kv_cap, true, scale, kSplits,
+                    0, d_depth.ptr, d_mask.ptr);
+            } else {
+                kern::k_gqa_attention_fp16_split_s1<2, false><<<g1, 256>>>(
+                    d_q.ptr, d_ck16.ptr, d_cv16.ptr, d_part_o.ptr, d_part_m.ptr, d_part_l.ptr,
+                    d_pos.ptr, kT, kNH, kNKV, kHD, sw_win, kv_cap, true, scale, kSplits,
+                    0, d_depth.ptr, d_mask.ptr);
+            }
+            kern::launch_gqa_split_reduce(
+                d_part_o.ptr, d_part_m.ptr, d_part_l.ptr, d_out_fb.ptr,
+                kT, kNH, kHD, kSplits, kSplits, nullptr);
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto out_fb = d_out_fb.download();
+            check_all_finite(out_fb, label);
+
+            // Launch architecture-native Tensor-Core tree Split-K (sm_80+ fatc OR sm_70 Volta split70).
+            bool ran_tc = false;
+            if (prop.major >= 8) {
+                const int lfmt = is_q8 ? fatc::kKvQ8_0 : fatc::kKvFp16;
+                const void* ck_p = is_q8 ? static_cast<const void*>(d_ck8.ptr) : static_cast<const void*>(d_ck16.ptr);
+                const void* cv_p = is_q8 ? static_cast<const void*>(d_cv8.ptr) : static_cast<const void*>(d_cv16.ptr);
+                CHECK_TRUE(fatc::launch_gqa16_splitk_tc(
+                               lfmt, d_q.ptr, ck_p, cv_p,
+                               d_part_o.ptr, d_part_m.ptr, d_part_l.ptr,
+                               d_pos.ptr, kT, kNH, kNKV, kHD, sw_win, kv_cap, true, scale,
+                               kSplits, prop.major, nullptr, 0, d_depth.ptr, d_mask.ptr),
+                           "fatc::launch_gqa16_splitk_tc tree failed");
+                kern::launch_gqa_split_reduce(
+                    d_part_o.ptr, d_part_m.ptr, d_part_l.ptr, d_out_tree.ptr,
+                    kT, kNH, kHD, kSplits, kSplits, nullptr);
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                ran_tc = true;
+            } else if (prop.major == 7 && prop.minor == 0) {
+                const int smem = kern::split70::smem_bytes(8);
+                const dim3 g1_v70(static_cast<unsigned>((kT + 7) / 8), static_cast<unsigned>(kNKV), static_cast<unsigned>(kSplits));
+                if (is_q8) {
+                    GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+                        kern::k_split_attention70<true, 8, 16, true>,
+                        cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+                    kern::k_split_attention70<true, 8, 16, true><<<g1_v70, 256, smem>>>(
+                        d_q.ptr, d_ck8.ptr, d_cv8.ptr, d_part_o.ptr, d_part_m.ptr, d_part_l.ptr,
+                        d_pos.ptr, kT, kNH, kNKV, sw_win, kv_cap, scale, kSplits,
+                        d_depth.ptr, d_mask.ptr);
+                } else {
+                    GLIMMER_CUDA_CHECK(cudaFuncSetAttribute(
+                        kern::k_split_attention70<false, 8, 16, true>,
+                        cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+                    kern::k_split_attention70<false, 8, 16, true><<<g1_v70, 256, smem>>>(
+                        d_q.ptr, d_ck16.ptr, d_cv16.ptr, d_part_o.ptr, d_part_m.ptr, d_part_l.ptr,
+                        d_pos.ptr, kT, kNH, kNKV, sw_win, kv_cap, scale, kSplits,
+                        d_depth.ptr, d_mask.ptr);
+                }
+                kern::launch_gqa_split_reduce(
+                    d_part_o.ptr, d_part_m.ptr, d_part_l.ptr, d_out_tree.ptr,
+                    kT, kNH, kHD, kSplits, kSplits, nullptr);
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                ran_tc = true;
+            }
+            std::vector<float> out_tc;
+            if (ran_tc) {
+                out_tc = d_out_tree.download();
+                check_all_finite(out_tc, label);
+            }
+
+            // Compare leaf nodes on distinct forks against sequential linear KV + attention!
+            const std::array<int, 3> check_leaves = {14, 15, 12};
+            for (int leaf : check_leaves) {
+                std::vector<int> branch;
+                for (int u = leaf; u >= 0; u = tree.parent[static_cast<size_t>(u)]) branch.push_back(u);
+                std::reverse(branch.begin(), branch.end());
+                const int blen = static_cast<int>(branch.size());
+
+                std::vector<float> bq(static_cast<size_t>(blen) * kNH * kHD);
+                std::vector<float> bk(static_cast<size_t>(blen) * kNKV * kHD);
+                std::vector<float> bv(static_cast<size_t>(blen) * kNKV * kHD);
+                for (int b = 0; b < blen; ++b) {
+                    const int node = branch[static_cast<size_t>(b)];
+                    std::memcpy(&bq[static_cast<size_t>(b) * kNH * kHD], &h_q_tree[static_cast<size_t>(node) * kNH * kHD],
+                                static_cast<size_t>(kNH * kHD) * sizeof(float));
+                    std::memcpy(&bk[static_cast<size_t>(b) * kNKV * kHD], &h_k_tree[static_cast<size_t>(node) * kNKV * kHD],
+                                static_cast<size_t>(kNKV * kHD) * sizeof(float));
+                    std::memcpy(&bv[static_cast<size_t>(b) * kNKV * kHD], &h_v_tree[static_cast<size_t>(node) * kNKV * kHD],
+                                static_cast<size_t>(kNKV * kHD) * sizeof(float));
+                }
+                // Re-seed prefix + linear branch without tree mask.
+                write_kv(h_q_pref, h_k_pref, h_v_pref, 0, pos0, nullptr);
+                write_kv(bq, bk, bv, pos0, blen, nullptr);
+                DeviceBuf<float> d_out_seq(static_cast<size_t>(blen) * kNH * kHD);
+                const dim3 gs(static_cast<unsigned>(kNKV), static_cast<unsigned>((blen + 1) / 2), static_cast<unsigned>(kSplits));
+                if (is_q8) {
+                    kern::k_gqa_attention_q8_split_s1<2, false><<<gs, 256>>>(
+                        d_q.ptr, d_ck8.ptr, d_cv8.ptr, d_part_o.ptr, d_part_m.ptr, d_part_l.ptr,
+                        d_pos.ptr, blen, kNH, kNKV, kHD, sw_win, kv_cap, true, scale, kSplits);
+                } else {
+                    kern::k_gqa_attention_fp16_split_s1<2, false><<<gs, 256>>>(
+                        d_q.ptr, d_ck16.ptr, d_cv16.ptr, d_part_o.ptr, d_part_m.ptr, d_part_l.ptr,
+                        d_pos.ptr, blen, kNH, kNKV, kHD, sw_win, kv_cap, true, scale, kSplits);
+                }
+                kern::launch_gqa_split_reduce(
+                    d_part_o.ptr, d_part_m.ptr, d_part_l.ptr, d_out_seq.ptr,
+                    blen, kNH, kHD, kSplits, kSplits, nullptr);
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                const auto out_seq = d_out_seq.download();
+
+                double max_fb_err = 0.0, max_tc_err = 0.0;
+                const size_t leaf_off = static_cast<size_t>(leaf) * kNH * kHD;
+                const size_t seq_off = static_cast<size_t>(blen - 1) * kNH * kHD;
+                for (size_t i = 0; i < static_cast<size_t>(kNH * kHD); ++i) {
+                    const float ref = out_seq[seq_off + i];
+                    max_fb_err = std::max<double>(max_fb_err, std::fabs(out_fb[leaf_off + i] - ref));
+                    if (ran_tc) {
+                        max_tc_err = std::max<double>(max_tc_err, std::fabs(out_tc[leaf_off + i] - ref));
+                    }
+                }
+                CHECK_TRUE(max_fb_err < 1e-4, std::string("fallback tree attn mismatch in ") + label);
+                if (ran_tc) {
+                    CHECK_TRUE(max_tc_err < 3e-3, std::string("TC tree attn mismatch in ") + label);
+                }
+            }
+        };
+
+        run_attn_case(25, 0, 0, false, false, "fp16_global");
+        run_attn_case(25, 0, 0, false, true,  "q8_global");
+        run_attn_case(260, 0, 0, false, false, "fp16_global_multisplit");
+        run_attn_case(260, 0, 0, false, true,  "q8_global_multisplit");
+        run_attn_case(58, 32, 64, true, false, "fp16_swa_wrap");
+        run_attn_case(58, 32, 64, true, true,  "q8_swa_wrap");
+        run_attn_case(91, 32, 96, true, true,  "q8_swa_nonpow2_wrap");
+    }
+
+    // 3. GPU k_compact_tree_kv (multi-layer global + SWA wrap) and k_compact_tree_taps bit-exact parity.
+    {
+        constexpr int kCap = 64;
+        constexpr int kPos0 = 60;
+        constexpr int kRowBytes0 = 512; // FP16 KV row
+        constexpr int kRowBytes1 = 272; // Q8_0 KV row
+        const std::vector<int32_t> win = {0, 3, 7, 11, 14};
+        const int keep = static_cast<int>(win.size());
+
+        std::vector<uint8_t> h_k0(static_cast<size_t>(kCap) * kRowBytes0), h_v0(static_cast<size_t>(kCap) * kRowBytes0);
+        std::vector<uint8_t> h_k1(static_cast<size_t>(96) * kRowBytes1), h_v1(static_cast<size_t>(96) * kRowBytes1);
+        for (size_t i = 0; i < h_k0.size(); ++i) {
+            h_k0[i] = static_cast<uint8_t>((i * 13 + 7) & 0xFF);
+            h_v0[i] = static_cast<uint8_t>((i * 17 + 3) & 0xFF);
+        }
+        for (size_t i = 0; i < h_k1.size(); ++i) {
+            h_k1[i] = static_cast<uint8_t>((i * 19 + 5) & 0xFF);
+            h_v1[i] = static_cast<uint8_t>((i * 23 + 11) & 0xFF);
+        }
+        auto ref_k0 = h_k0, ref_v0 = h_v0, ref_k1 = h_k1, ref_v1 = h_v1;
+        for (int i = 0; i < keep; ++i) {
+            if (win[static_cast<size_t>(i)] == i) continue;
+            const int s0 = spec_tree_ring_slot(kPos0 + win[static_cast<size_t>(i)], kCap);
+            const int d0 = spec_tree_ring_slot(kPos0 + i, kCap);
+            std::memcpy(&ref_k0[static_cast<size_t>(d0) * kRowBytes0], &ref_k0[static_cast<size_t>(s0) * kRowBytes0], kRowBytes0);
+            std::memcpy(&ref_v0[static_cast<size_t>(d0) * kRowBytes0], &ref_v0[static_cast<size_t>(s0) * kRowBytes0], kRowBytes0);
+            const int s1 = kPos0 + win[static_cast<size_t>(i)];
+            const int d1 = kPos0 + i;
+            std::memcpy(&ref_k1[static_cast<size_t>(d1) * kRowBytes1], &ref_k1[static_cast<size_t>(s1) * kRowBytes1], kRowBytes1);
+            std::memcpy(&ref_v1[static_cast<size_t>(d1) * kRowBytes1], &ref_v1[static_cast<size_t>(s1) * kRowBytes1], kRowBytes1);
+        }
+
+        DeviceBuf<uint8_t> dk0(h_k0.size()), dv0(h_v0.size()), dk1(h_k1.size()), dv1(h_v1.size());
+        dk0.upload(h_k0); dv0.upload(h_v0); dk1.upload(h_k1); dv1.upload(h_v1);
+        std::vector<kern::TreeKvLayerDesc> descs = {
+            {dk0.ptr, dv0.ptr, kRowBytes0, kCap},
+            {dk1.ptr, dv1.ptr, kRowBytes1, 0},
+        };
+        DeviceBuf<kern::TreeKvLayerDesc> d_descs(descs.size());
+        DeviceBuf<int> d_pos(1);
+        DeviceBuf<int32_t> d_win(win.size()), d_keep(1);
+        d_descs.upload(descs);
+        d_pos.upload(std::vector<int>{kPos0});
+        d_win.upload(win);
+        d_keep.upload(std::vector<int32_t>{keep});
+
+        kern::k_compact_tree_kv<<<dim3(2, 2), 128>>>(d_descs.ptr, d_pos.ptr, d_win.ptr, d_keep.ptr);
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        CHECK_TRUE(dk0.download() == ref_k0, "k_compact_tree_kv SWA K bit-exact");
+        CHECK_TRUE(dv0.download() == ref_v0, "k_compact_tree_kv SWA V bit-exact");
+        CHECK_TRUE(dk1.download() == ref_k1, "k_compact_tree_kv global K bit-exact");
+        CHECK_TRUE(dv1.download() == ref_v1, "k_compact_tree_kv global V bit-exact");
+
+        // Compact taps [16, 5 * 256]
+        constexpr int kTapRow = 5 * 256;
+        std::vector<float> h_taps(16u * kTapRow);
+        for (size_t i = 0; i < h_taps.size(); ++i) h_taps[i] = static_cast<float>(i % 997) * 0.125f;
+        auto ref_taps = h_taps;
+        for (int i = 0; i < keep; ++i) {
+            if (win[static_cast<size_t>(i)] == i) continue;
+            std::memcpy(&ref_taps[static_cast<size_t>(i) * kTapRow],
+                        &ref_taps[static_cast<size_t>(win[static_cast<size_t>(i)]) * kTapRow],
+                        kTapRow * sizeof(float));
+        }
+        DeviceBuf<float> d_taps(h_taps.size());
+        d_taps.upload(h_taps);
+        kern::k_compact_tree_taps<<<32, 256>>>(d_taps.ptr, kTapRow, d_win.ptr, d_keep.ptr);
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        CHECK_TRUE(d_taps.download() == ref_taps, "k_compact_tree_taps bit-exact");
+    }
+
+    // 4. GPU k_verify_leviathan tree mode + k_verify_exp_race depth-keyed mode.
+    {
+        constexpr int kVocab = 128;
+        constexpr int kN = 4;
+        std::vector<float> h_logits(kN * kVocab, -10.0f);
+        for (int r = 0; r < kN; ++r) {
+            h_logits[static_cast<size_t>(r * kVocab + 5)] = 2.0f;
+            h_logits[static_cast<size_t>(r * kVocab + 9)] = 1.8f;
+            h_logits[static_cast<size_t>(r * kVocab + 13)] = 1.4f;
+        }
+        // Row 1 and Row 2 are siblings at depth=1 with identical logits: ZE must pick identical token as T=1 at pos0+1!
+        DeviceBuf<float> d_logits(h_logits.size());
+        DeviceBuf<int32_t> d_depth(kN), d_out_ze(kN), d_out_t1(1);
+        d_logits.upload(h_logits);
+        d_depth.upload(std::vector<int32_t>{0, 1, 1, 2});
+
+        kern::k_verify_exp_race<<<kN, 256>>>(
+            d_logits.ptr, nullptr, d_out_ze.ptr, nullptr,
+            kVocab, 1.0f, 16, 0.95f, 0.0f, 0x12345ull, 100ull, d_depth.ptr);
+        kern::k_verify_exp_race<<<1, 256>>>(
+            d_logits.ptr + kVocab, nullptr, d_out_t1.ptr, nullptr,
+            kVocab, 1.0f, 16, 0.95f, 0.0f, 0x12345ull, 101ull, nullptr);
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto ze_tree = d_out_ze.download();
+        const auto ze_t1 = d_out_t1.download();
+        CHECK_EQ(ze_tree[1], ze_t1[0], "ZE sibling 1 matches T=1 at pos0+1");
+        CHECK_EQ(ze_tree[2], ze_t1[0], "ZE sibling 2 matches T=1 at pos0+1");
+
+        // Leviathan tree mode: row 0 draws slot 2 (tok=5 with p>0.5, q=0.5 -> guaranteed accept with p/q >= 1!).
+        DeviceBuf<int32_t> d_tok(kN), d_drawn(kN), d_qids(kN * 16), d_out_lev(kN), d_acc(kN);
+        DeviceBuf<float> d_qprobs(kN * 16);
+        d_tok.upload(std::vector<int32_t>{1, 9, 5, 13});
+        d_drawn.upload(std::vector<int32_t>{2, -1, -1, -1});
+        std::vector<int32_t> qids(kN * 16, -1);
+        std::vector<float> qprobs(kN * 16, 0.0f);
+        qids[0] = 5;  qprobs[0] = 0.25f; // p(5) > 0.45 > q(5)=0.25 -> 100% deterministic acceptance!
+        qids[1] = 9;  qprobs[1] = 0.75f;
+        d_qids.upload(qids);
+        d_qprobs.upload(qprobs);
+
+        for (int tk : {16, 0}) {
+            kern::k_verify_leviathan<<<kN, 256>>>(
+                d_logits.ptr, d_tok.ptr, nullptr, d_qprobs.ptr,
+                d_out_lev.ptr, d_acc.ptr, kVocab, 1.0f, tk, 1.0f, 0.0f,
+                0xABCDEF0123456789ull, 3u, d_drawn.ptr, d_qids.ptr);
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto out_lev = d_out_lev.download();
+            const auto out_acc = d_acc.download();
+            CHECK_EQ(out_acc[0], 1, "Leviathan tree row 0 must accept when p(5) > q(5)");
+            CHECK_EQ(out_lev[0], 5, "Leviathan tree row 0 returns drawn token 5");
+            CHECK_EQ(out_acc[1], 0, "Leviathan tree row 1 (drawn_slot=-1) falls back cleanly");
+            CHECK_TRUE(out_lev[1] >= 0 && out_lev[1] < kVocab, "Leviathan fallback valid token");
+        }
+
+        // Leviathan tree rejection + residual sampling: draw token 99 (p(99) ~ 0, q(99) = 1.0 -> guaranteed reject!)
+        // Must reject and sample cleanly from residual target support {5, 9, 13}.
+        d_tok.upload(std::vector<int32_t>{1, 9, 99, 13});
+        qids.assign(kN * 16, -1);
+        qprobs.assign(kN * 16, 0.0f);
+        qids[0] = 99; qprobs[0] = 1.0f;
+        d_qids.upload(qids);
+        d_qprobs.upload(qprobs);
+        for (int tk : {16, 0}) {
+            kern::k_verify_leviathan<<<kN, 256>>>(
+                d_logits.ptr, d_tok.ptr, nullptr, d_qprobs.ptr,
+                d_out_lev.ptr, d_acc.ptr, kVocab, 1.0f, tk, 1.0f, 0.0f,
+                0x13579BDF2468ACE0ull, 5u, d_drawn.ptr, d_qids.ptr);
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto out_lev = d_out_lev.download();
+            const auto out_acc = d_acc.download();
+            CHECK_EQ(out_acc[0], 0, "Leviathan tree row 0 must reject when p(99) << q(99)=1");
+            CHECK_TRUE(out_lev[0] == 5 || out_lev[0] == 9 || out_lev[0] == 13,
+                       "Leviathan tree residual sample must draw from target support {5, 9, 13}");
+        }
+
+        // Pure independent sampling mode (used by lossless sampled SuffixDrafter wide-16/32/64).
+        for (int tk : {16, 0}) {
+            kern::k_verify_leviathan<<<kN, 256>>>(
+                d_logits.ptr, nullptr, nullptr, nullptr,
+                d_out_lev.ptr, nullptr, kVocab, 1.0f, tk, 1.0f, 0.0f,
+                0x2468ACE013579BDFull, 7u);
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto out_ind = d_out_lev.download();
+            for (int r = 0; r < kN; ++r) {
+                CHECK_TRUE(out_ind[static_cast<size_t>(r)] == 5 ||
+                           out_ind[static_cast<size_t>(r)] == 9 ||
+                           out_ind[static_cast<size_t>(r)] == 13,
+                           "Independent sampled suffix row must draw from target support");
+            }
+        }
+    }
+
+    // 5. Zero-sync CUDA Conditional Graph Tree While-loop (CondLoopRunner::build_tree_from_capture).
+    if (condloop::available() && condloop::device_supported(0)) {
+        cudaStream_t st = nullptr;
+        GLIMMER_CUDA_CHECK(cudaStreamCreate(&st));
+        DeviceBuf<int32_t> d_pos(1), d_df_kv_len(1), d_anchor(1);
+        DeviceBuf<int32_t> d_df_ids(16), d_tok_ids(16), d_argmax(16);
+        DeviceBuf<int32_t> d_par(16), d_nn(1), d_win(16), d_keep(1), d_cf(1), d_compact_sum(1);
+        d_compact_sum.upload(std::vector<int32_t>{0});
+
+        condloop::CondLoopTreeCaptureBindings b{};
+        b.device = 0;
+        b.d_pos = d_pos.ptr;
+        b.d_tap_pos = d_pos.ptr;
+        b.d_df_kv_len = d_df_kv_len.ptr;
+        b.d_anchor_id = d_anchor.ptr;
+        b.d_df_ids = d_df_ids.ptr;
+        b.d_tok_ids = d_tok_ids.ptr;
+        b.d_argmax_ids = d_argmax.ptr;
+        b.draft_kv_ring_cap = 0;
+        b.draft_sw_win = 0;
+        b.max_ctx = 256;
+        b.d_tree_parent = d_par.ptr;
+        b.d_tree_n_nodes = d_nn.ptr;
+        b.d_tree_win_slots = d_win.ptr;
+        b.d_tree_keep = d_keep.ptr;
+        b.d_tree_chain_floor = d_cf.ptr;
+
+        condloop::CondLoopRunner runner;
+        std::string cerr;
+        const bool built = runner.build_tree_from_capture(
+            b, st,
+            [&]() { tree_cond_mock::k_mock_tree_cond_draft<<<1, 1, 0, st>>>(d_anchor.ptr, d_df_ids.ptr, d_par.ptr, d_nn.ptr); },
+            [&]() { tree_cond_mock::k_mock_tree_cond_verify<<<1, 1, 0, st>>>(d_tok_ids.ptr, d_argmax.ptr); },
+            [&]() { tree_cond_mock::k_mock_tree_cond_count_compact<<<1, 1, 0, st>>>(d_keep.ptr, d_compact_sum.ptr); },
+            &cerr);
+        CHECK_TRUE(built, "TreeCondLoop build_tree_from_capture failed: " + cerr);
+
+        condloop::CondLoopState cs{};
+        cs.pos = 10;
+        cs.df_pos = 10;
+        cs.anchor_id = 100;
+        cs.remaining = 20;
+        cs.eos_id = -1;
+        cs.eot_id = -1;
+        cs.max_ctx = 256;
+        cs.kv_mapped_limit = 256;
+        cs.max_rounds = 4;
+        cs.ema_acc_q8 = 4 * 256;
+        cs.metrics.enabled = 1u;
+        std::vector<int32_t> emitted;
+        std::string rerr;
+        CHECK_TRUE(runner.run(cs, st, [&](int32_t t) { emitted.push_back(t); return true; }, {}, &rerr),
+                   "TreeCondLoop run failed: " + rerr);
+        CHECK_EQ(cs.rounds, 4, "TreeCondLoop completed 4 rounds");
+        CHECK_EQ(cs.tree_fork_wins, 4, "TreeCondLoop recorded 4 non-linear fork wins");
+        CHECK_EQ(cs.metrics.tree_rounds, 4u, "TreeCondLoop metrics tree_rounds == 4");
+        CHECK_EQ(cs.metrics.fork_rescue_rounds, 4u, "TreeCondLoop metrics fork_rescue_rounds == 4");
+        CHECK_EQ(cs.metrics.fork_branch_accepted, 8u, "TreeCondLoop metrics fork_branch_accepted == 8");
+        CHECK_EQ(cs.metrics.streak_counts[2], 4u, "TreeCondLoop metrics streak_counts[2] == 4");
+        CHECK_EQ(cs.accepted_total, 8, "TreeCondLoop accepted 2 drafts x 4 rounds");
+        CHECK_EQ(static_cast<int>(emitted.size()), 12, "TreeCondLoop emitted 3 tokens x 4 rounds");
+        CHECK_EQ(cs.pos, 22, "TreeCondLoop advanced pos by 12");
+        CHECK_EQ(cs.anchor_id, 220, "TreeCondLoop final anchor == 100 + 4*30");
+        const std::vector<int32_t> want = {110, 120, 130, 140, 150, 160, 170, 180, 190, 200, 210, 220};
+        CHECK_TRUE(emitted == want, "TreeCondLoop exact forked token sequence");
+        const auto csum = d_compact_sum.download();
+        CHECK_EQ(csum[0], 12, "TreeCondLoop triggered keep=3 compaction x 4 rounds");
+        runner.reset();
+        GLIMMER_CUDA_CHECK(cudaStreamDestroy(st));
+    }
+
+    std::printf("[PASS] test_spec_tree_cuda (sm_%d%d: adaptive selector + TC/Volta/fallback attn + KV/tap compact + Leviathan/ZE/ind + TreeCondLoop)\n",
+                prop.major, prop.minor);
+}
+
 // Segmented global KV prefill (stage + attend per key segment) must reproduce the single-shot path bit for bit.
 static void test_segmented_kv_prefill(const cudaDeviceProp& prop) {
     if (!fatc::available(prop.major, prop.minor)) {
@@ -4987,6 +5664,7 @@ int main(int argc, char** argv) {
         run_if("test_kvq_tc_split_s1_parity", [&]() { test_kvq_tc_split_s1_parity(prop); });
         run_if("test_batch_sync_consolidate_parity", [&]() { test_batch_sync_consolidate_parity(); });
         run_if("test_sm86_tiled_kernels", [&]() { test_sm86_tiled_kernels(prop); });
+        run_if("test_spec_tree_cuda", [&]() { test_spec_tree_cuda(prop); });
 
         if (!filter.empty() && ran == 0) {
             std::fprintf(stderr, "[glimmer_unit_tests] no tests matched --filter '%s'\n", filter.c_str());

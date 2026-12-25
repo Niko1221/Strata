@@ -233,6 +233,42 @@ public:
             anchor_id, rank_, vocab_, cand_cnt);
     }
 
+    // Score step `r` (0..14) candidates conditioned on predecessor token `pred_id`
+    // using the exact 32-lane FP32 butterfly dot product matching GPU k_dflash_selector_tree.
+    template <typename CandT, typename OutCandT>
+    int score_step_cands(
+        int r,
+        int32_t pred_id,
+        const CandT* cand,
+        const float* gate,
+        const uint8_t* cand_cnt,
+        OutCandT* out_cands) const noexcept {
+        if (!out_cands || !cand || r < 0 || r >= 15 || vocab_ <= 0) return 0;
+        if (pred_id < 0 || pred_id >= vocab_) pred_id = 0;
+        int row_cnt = cand_cnt ? static_cast<int>(cand_cnt[r]) : 16;
+        if (row_cnt < 0) row_cnt = 0;
+        if (row_cnt > 16) row_cnt = 16;
+        const uint16_t* pred_row = (pred_ && rank_ > 0)
+            ? (pred_ + static_cast<size_t>(pred_id) * static_cast<size_t>(rank_))
+            : nullptr;
+        const float* gate_row = (gate && rank_ > 0)
+            ? (gate + static_cast<size_t>(r) * static_cast<size_t>(rank_))
+            : nullptr;
+        int out_n = 0;
+        for (int c = 0; c < row_cnt; ++c) {
+            const CandT& succ = cand[r * 16 + c];
+            if (succ.id < 0 || succ.id >= vocab_ || std::isnan(succ.score)) continue;
+            const uint16_t* succ_row = (succ_ && rank_ > 0)
+                ? (succ_ + static_cast<size_t>(succ.id) * static_cast<size_t>(rank_))
+                : nullptr;
+            const float dot = cpu_dflash_bilinear_dot32(pred_row, succ_row, gate_row, rank_);
+            out_cands[out_n].score = succ.score + dot;
+            out_cands[out_n].id = succ.id;
+            ++out_n;
+        }
+        return out_n;
+    }
+
 private:
     std::vector<uint16_t> owned_pred_;
     std::vector<uint16_t> owned_succ_;
