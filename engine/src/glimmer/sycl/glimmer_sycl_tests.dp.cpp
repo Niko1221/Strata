@@ -532,6 +532,78 @@ void test_dflash_selector_parity(sycl::queue& q) {
     report("dflash_selector_chain15_bit_exact", exact);
 }
 
+void test_bmg_q4k_ffn(sycl::queue& q) {
+    constexpr int H = 6656, I = 19968, T = 1024;
+    constexpr size_t panel = static_cast<size_t>(T) * I;
+    const auto& tbl = sycl_rt::iq_tables_of(0);
+    auto* deq = sycl::aligned_alloc_device<uint16_t>(256, panel, q);
+    bool ok = true;
+    auto matrix = [&](int k, int n, uint32_t seed) {
+        std::vector<uint8_t> packed;
+        fill_random_quant_weights(12, n, k, packed, seed);
+        auto* w = sycl::aligned_alloc_device<uint8_t>(256, packed.size(), q);
+        q.memcpy(w, packed.data(), packed.size()).wait_and_throw();
+        ok &= launch_repack_soa16(q, 12, w, deq, panel * sizeof(uint16_t), k, n);
+        return w;
+    };
+    auto* gate = matrix(H, I, 42);
+    auto* up = matrix(H, I, 56);
+    auto* down = matrix(I, H, 79);
+    constexpr int guard = 128;
+    auto* act = sycl::aligned_alloc_device<uint16_t>(256, T * (H + I) + guard, q);
+    auto* a = sycl::aligned_alloc_device<float>(256, panel, q);
+    auto* b = sycl::aligned_alloc_device<float>(256, panel, q);
+    std::mt19937 gen(88);
+    std::vector<uint16_t> x(T * H);
+    for (auto& v : x) v = f32_to_bf16_bits_dev((static_cast<int>(gen() % 1024) - 512) / 2048.0f);
+    bool exact_mid = true, exact_out = true;
+    for (int t : {65, 96, 127, 128, 129, 144, 145, 155, 163, 168, 169, 192, 193, 255, 256, 257, 384, 385,
+                  448, 449, 512, 513, 641, 704, 705, 767, 768, 769, 896, 897, 960, 961, 992, 1023, 1024}) {
+        auto* hidden = act + t * H;
+        auto project = [&](const uint8_t* w, const uint16_t* input, int k, int n, float* out) {
+            for (int j = 0; j < n; j += 1024) {
+                int width = std::min(1024, n - j);
+                ok &= launch_esimd_dequant_tile_bf16_vnni(q, 12, w, deq, j, width, k, tbl);
+                launch_xmx_dense_gemm_bf16_vnni(q, deq, input, k, out + j, n, width, t, k, 1.0f, 0.0f, true);
+            }
+        };
+        q.memcpy(act, x.data(), t * H * sizeof(uint16_t));
+        project(gate, act, H, I, a);
+        project(up, act, H, I, b);
+        launch_swiglu_bf16(q, a, b, hidden, t * I);
+        // Leave a guard after the hidden and output buffers to catch excess stores.
+        std::vector<uint16_t> ref(t * I), mid(t * I + guard);
+        std::vector<float> out(t * H), check(t * H + guard);
+        q.memcpy(ref.data(), hidden, ref.size() * sizeof(uint16_t));
+        project(down, hidden, I, H, b);
+        q.memcpy(out.data(), b, out.size() * sizeof(float));
+        q.memset(hidden, 0xff, mid.size() * sizeof(uint16_t));
+        q.memset(b, 0xff, check.size() * sizeof(float));
+        launch_bmg_q4k_gate_up(q, gate, up, act, hidden, deq, a, t);
+        q.memcpy(mid.data(), hidden, mid.size() * sizeof(uint16_t));
+        launch_bmg_q4k_down(q, down, hidden, deq, b, t);
+        q.memcpy(check.data(), b, check.size() * sizeof(float)).wait_and_throw();
+        exact_mid &= std::equal(ref.begin(), ref.end(), mid.begin());
+        exact_out &= std::memcmp(out.data(), check.data(), out.size() * sizeof(float)) == 0;
+        for (size_t j = 0; j < out.size(); ++j) exact_out &= std::isfinite(check[j]);
+        for (int j = 0; j < guard; ++j) {
+            exact_mid &= mid[ref.size() + j] == 0xffffu;
+            uint32_t bits;
+            std::memcpy(&bits, &check[out.size() + j], sizeof(bits));
+            exact_out &= bits == 0xffffffffu;
+        }
+    }
+    report("ffn_q4k_gate_up_tile_exact", ok && exact_mid);
+    report("ffn_q4k_down_slice_exact", ok && exact_out);
+    sycl::free(a, q);
+    sycl::free(b, q);
+    sycl::free(act, q);
+    sycl::free(gate, q);
+    sycl::free(up, q);
+    sycl::free(down, q);
+    sycl::free(deq, q);
+}
+
 void test_bmg_kv_prefill(sycl::queue& q) {
     constexpr int K = 6656, N = 256, MaxT = 1024;
     constexpr size_t bytes = N * (K / 256) * 144;
@@ -729,6 +801,7 @@ int main(int argc, char** argv) {
     test_dense_xmx_gemm(q);
     test_bitplane_head(q, tbl);
     test_dflash_selector_parity(q);
+    test_bmg_q4k_ffn(q);
     test_bmg_kv_prefill(q);
     test_bmg_conversions(q);
     test_esimd_flash_prefill(q);
