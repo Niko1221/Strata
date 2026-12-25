@@ -43,13 +43,15 @@ struct SamplerParams {
 // recent tokens that row's pick follows, with any unused slots set to -1; only the last `p.penalty_last_n` of
 // each row are counted, and ids outside [0, n_vocab) are ignored.  Pass nullptr and 0 when no penalties apply.
 // A verify window's rows need DIFFERENT histories: row t follows the window's drafts 1..t (`penalty_rows`).
+// The target and draft graphs may lend their preallocated argmax buffer for the greedy pick.
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
-                   const SamplerParams& p, int* out, void* stream);
+                   const SamplerParams& p, int* out, void* stream,
+                   void* greedy_scratch = nullptr, uint64_t greedy_bytes = 0);
 
-// The greedy pick (no penalties) on a thread-block cluster of 8 CTAs per row (sm_90+, CUDA; S19): the same token as
-// sample_tokens' one-block argmax, which takes it unless STRATA_ARGMAX_MULTI=0.  False (nothing launched) where it
-// cannot run: HIP, a card or a build below sm_90.  Device pointers; capturable.
-bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream);
+// Split unpenalized rows across work-groups on Flash-Next BMG. The merge breaks ties in token
+// order. Returns false without launching if scratch is unavailable or the shape is unsupported.
+bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream,
+                           void* greedy_scratch = nullptr, uint64_t greedy_bytes = 0);
 
 // ---- COUPLED DRAFT SAMPLING (include/strata/core/coupled_draft.hpp, STRATA_SPEC_COUPLED=1).  Device pointers
 // throughout; every per-request / per-round value comes from device memory, so the calls can be captured.

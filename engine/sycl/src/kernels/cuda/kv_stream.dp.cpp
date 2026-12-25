@@ -7,6 +7,8 @@
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "fn_qsa_stream.hpp"
+#include "../../flash_next_options.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -122,6 +124,7 @@ inline int block_scan(int v, int *warp_sums, int &total) {
     return excl;
 }
 
+template<bool GroupFour>
 __dpct_inline__ void resolve_kernel(KvStreamMap m,
                                     const int32_t *__restrict__ ids,
                                     const int32_t *__restrict__ steps, int n_q,
@@ -146,26 +149,47 @@ auto &s_nmiss = *sycl::ext::oneapi::group_local_memory_for_overwrite<int>(
     item_ct1.barrier();
     // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2)
     int lookups = 0;
+    auto visit = [&](int b) {
+        ++lookups;
+        const int sl = m.page_table[b];
+        if (sl >= 0) {
+            m.slot_stamp[sl] = epoch;
+            m.slot_ref[sl] = 1;
+        } else if (sl == -1 && dpct::atomic_compare_exchange_strong<sycl::access::address_space::generic_space>(
+                                   &m.page_table[b], -1, -2) == -1) {
+            m.miss_block[dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(&s_nmiss, 1)] = b;
+        }
+    };
+    const int tid = int(item_ct1.get_local_id(2));
     for (int q = 0; q < n_q; ++q) {
         const int width = steps[q * kStepCount + kStepWidth];
         const int32_t* qi = ids + (long long) q * cap;
-        for (int i = item_ct1.get_local_id(2); i < width; i += RT) {
-            const int b = qi[i] / page_size;
-            if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
-            ++lookups;
-            const int sl = m.page_table[b];
-            if (sl >= 0) {
-                m.slot_stamp[sl] = epoch;
-                m.slot_ref[sl] = 1;
-            } else if (sl == -1 &&
-                       dpct::atomic_compare_exchange_strong<
-                           sycl::access::address_space::generic_space>(
-                           &m.page_table[b], -1, -2) == -1) {
-                m.miss_block[dpct::atomic_fetch_add<
-                    sycl::access::address_space::generic_space>(&s_nmiss, 1)] =
-                    b;
+        if constexpr (GroupFour) {
+            // Keep all lanes active on full pages. Sorted IDs with equal
+            // endpoint pages cannot contain a different page in between.
+            // A partial selection can shift every following page boundary.
+            for (int i = tid * 4; i < width; i += RT * 4) {
+                int last = qi[i] / 4;
+                if (!i || qi[i - 1] / 4 != last) visit(last);
+                if (qi[sycl::min(i + 3, width - 1)] / 4 == last) continue;
+#pragma unroll
+                for (int j = 1; j < 4; ++j) {
+                    if (i + j >= width) continue;
+                    const int b = qi[i + j] / 4;
+                    if (b != last) visit(b);
+                    last = b;
+                }
+            }
+        } else {
+            for (int i = tid; i < width; i += RT) {
+                const int b = qi[i] / page_size;
+                if (!i || qi[i - 1] / page_size != b) visit(b);
             }
         }
+    }
+    if constexpr (GroupFour) {
+        lookups = sycl::reduce_over_group(item_ct1.get_sub_group(), lookups, sycl::plus<int>());
+        if (tid & 31) lookups = 0;
     }
     if (lookups > 0)
         dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(
@@ -180,9 +204,18 @@ auto &s_nmiss = *sycl::ext::oneapi::group_local_memory_for_overwrite<int>(
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
     const int need = s_nmiss, n = (int) m.n_slots;
+    const auto advance = [n](int start, int delta) {
+        if constexpr (GroupFour) {
+            // The launch guard guarantees delta <= RT <= n, so one wrap suffices.
+            const unsigned pos = unsigned(start) + unsigned(delta);
+            return int(pos < unsigned(n) ? pos : pos - unsigned(n));
+        } else {
+            return int(((long long)start + delta) % n);
+        }
+    };
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
-        const int j = (int)(((long long)hand + item_ct1.get_local_id(2)) % n);
+        const int j = advance(hand, tid);
         const bool mine = m.slot_stamp[j] == epoch;
         const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
         int total = 0;
@@ -220,7 +253,7 @@ auto &s_nmiss = *sycl::ext::oneapi::group_local_memory_for_overwrite<int>(
             m.slot_ref[j] = 0;
         }
         got += total < want ? total : want;
-        hand = (int) (((long long) hand + cut) % n);
+        hand = advance(hand, cut);
         /*
         DPCT1118: SYCL group functions and algorithms must be encountered in
         converged control flow. You may need to adjust the code.
@@ -353,15 +386,20 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{};
 
-        strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
-            ->template parallel_for<dpct_kernel_name<class resolve_kernel_148a81>>(
-                sycl::nd_range<3>(sycl::range(1, 1, RT), sycl::range(1, 1, RT)),
-                exp_props,
-                [=](sycl::nd_item<3> item_ct1)
-                    [[sycl::reqd_sub_group_size(32)]] {
-                        resolve_kernel(m, ids, steps, (int)n_q, (int)cap,
-                                       (int)s.page_size);
-                    });
+        auto queue = strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__);
+        // Only the Flash-Next specialization assumes a four-cell page.
+        auto resolve = [&]<bool GroupFour>() {
+            queue->parallel_for(
+                sycl::nd_range<3>(sycl::range(1, 1, RT), sycl::range(1, 1, RT)), exp_props,
+                [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+                    resolve_kernel<GroupFour>(m, ids, steps, (int)n_q, (int)cap, GroupFour ? 4 : int(s.page_size));
+                });
+        };
+        if (flash_next::geometry && s.page_size == 4 && cap == 2051 && fmt == kKvInt8 && n_q <= 4 &&
+            fn_qsa::supported(*strata::q_of(stream)))
+            resolve.operator()<true>();
+        else
+            resolve.operator()<false>();
     }
     check("resolve");
     {

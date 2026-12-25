@@ -522,6 +522,17 @@ For a portable or Battlemage AOT build with Level Zero, `-DSTRATA_SYCL_TLA_EXPER
 
 The paired walk can borrow fewer expert-cache slots. For full host-mirror coverage, set `STRATA_LEND_MIRROR` to cover the loan reported at startup.
 
+### Flash-Next prefill and greedy decode on Battlemage
+
+The SYCL engine groups experts on 2,048–4,095 prompt rows and combines INT8 work for the same expert
+across two adjacent chunks. Decode consumes the last prompt token, so a 4,096-token prompt can use
+the grouped path. `STRATA_SYCL_F16_EXPERT_PAIR=1` retains the original FP16 pair schedule.
+
+On eligible Flash-Next requests, prefill and verification select sparse attention blocks in a streaming
+pass. Use `STRATA_TOPK_OLD` or `STRATA_TOPK_STREAM=0` to select the original implementation.
+Greedy sampling can split each vocabulary row across work-groups for the target and MTP.
+`STRATA_ARGMAX_MULTI=0` keeps one work-group per row.
+
 ## Switch reference
 
 All are environment variables for the engine. Put them in the config's `"env"` block. Defaults are for the current engine.
