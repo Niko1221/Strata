@@ -990,7 +990,8 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
 #endif
     if (!bind_raw(embed, hw, eff_head_type, head_rows, vocab, err)) return false;
     if (dhead_ != nullptr && !dhead_shared_ && head_type_ == 14 && kernels::native_q6_k_packed_enabled()) {
-        kernels::native_q6_k_pack(dhead_, (int) N_, (int) n_dvocab_, "dflash2 draft head");
+        if (kernels::native_q6_k_pack(dhead_, (int) N_, (int) n_dvocab_, "dflash2 draft head"))
+            vram_ += kernels::native_q6_k_packed_bytes((int) N_, (int) n_dvocab_);
     }
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
     // Dynamic Draft-Vocab Shortlist (base frequency vocab + 1,024 live prompt/output tokens) + fused INT8 MMA top-16 head.
