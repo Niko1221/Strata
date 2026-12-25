@@ -81,9 +81,11 @@ Caps probe() {
         cpuid(7, 1, r);
         c.avx_vnni = c.avx2 && ((r[0] >> 4) & 1);
     }
+    cpuid(0, 0, r);
+    c.gather_fast = c.avx_vnni && r[1] == 0x756e6547u && r[3] == 0x49656e69u && r[2] == 0x6c65746eu;   // "GenuineIntel"
     const int cap = isa_cap();
     if (cap < 3) c.avx512 = c.avx512_vnni = false;
-    if (cap < 2) c.avx2 = c.avx_vnni = c.bmi2 = false;
+    if (cap < 2) c.avx2 = c.avx_vnni = c.bmi2 = c.gather_fast = false;
     if (cap < 1) c.avx = false;
 #elif defined(STRATA_QUANT_ARM64)
     c.neon = true;
