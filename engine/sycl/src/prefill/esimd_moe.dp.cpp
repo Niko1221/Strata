@@ -420,6 +420,9 @@ template <int F, int MT, int G> struct TagDn;
 // ------------------------------------------------------------------------------------------------ gate/up
 template <int F, int MT, int G>
 void launch_gu(sycl::queue& q, const GArgs a, int nrowblocks) {
+    // On B70, both G31 AOT and JIT can misread fields spanning two dwords.
+    // Capture GArgs::lim separately so the second read cannot use GArgs::rowb.
+    const uint32_t last_dword = a.lim;
     auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<G>};
     constexpr bool IS_KQ = (F == T_Q4K || F == T_Q5K || F == T_Q6K || F == T_Q8_0 || F == T_Q5_1);
     constexpr int NS = (F == T_IQ2S || F == T_Q6K) ? 2 : 1;
@@ -471,7 +474,9 @@ void launch_gu(sycl::queue& q, const GArgs a, int nrowblocks) {
                     simd<float, 16> sw0 = 1.f, sw1 = 1.f, mw0 = 0.f;
                     if (!(a.dbg & 1)) {
                         if constexpr (IS_KQ) {
-                            decode_kq_ib<F>(We, ro, a.lim, sb, ib, d, dmin, w0, w1, w2, qh_sb, qs_pair, fr0, fr1, sw0, sw1, mw0);
+                            uint32_t limit = a.lim;
+                            if constexpr (F == T_Q8_0) limit = last_dword;  // 34-byte blocks
+                            decode_kq_ib<F>(We, ro, limit, sb, ib, d, dmin, w0, w1, w2, qh_sb, qs_pair, fr0, fr1, sw0, sw1, mw0);
                         } else if constexpr (F == T_IQ4XS) {
                             simd<uint32_t, 16> ls = ((w1 >> (4 * ib)) & 0xfu) | (((w0 >> (2 * ib)) & 3u) << 4);
                             sw0 = d * simd<float, 16>(simd<int, 16>(ls) - 32);
@@ -523,8 +528,8 @@ void launch_gu(sycl::queue& q, const GArgs a, int nrowblocks) {
                             // four seven-bit sign IDs and one four-bit scale.
                             // Clamp the redundant high dword load at the last
                             // up-matrix field; no padding beyond gate/up is needed.
-                            simd<uint32_t, 16> ids = ld32c(We, ro + (P + 2 + 8 * ib), a.lim);
-                            simd<uint32_t, 16> aux = ld32c(We, ro + (P + 6 + 8 * ib), a.lim);
+                            simd<uint32_t, 16> ids = ld32c(We, ro + (P + 2 + 8 * ib), last_dword);
+                            simd<uint32_t, 16> aux = ld32c(We, ro + (P + 6 + 8 * ib), last_dword);
                             sw0 = d * simd<float, 16>(simd<int, 16>((aux >> 28) * 2u + 1u)) * 0.125f;
 #pragma unroll
                             for (int il = 0; il < 4; ++il) {
@@ -618,6 +623,8 @@ void launch_gu(sycl::queue& q, const GArgs a, int nrowblocks) {
 // ------------------------------------------------------------------------------------------------ down
 template <int F, int MT, int G>
 void launch_dn(sycl::queue& q, const GArgs a, int nrowblocks) {
+    // Keep the clamped gather bound separate from GArgs, as in launch_gu.
+    const uint32_t last_dword = a.lim;
     auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<G>};
     constexpr bool IS_KQ = (F == T_Q4K || F == T_Q5K || F == T_Q6K || F == T_Q8_0 || F == T_Q5_1);
     constexpr int NS = (F == T_Q6K) ? 2 : 1;
@@ -649,7 +656,9 @@ void launch_dn(sycl::queue& q, const GArgs a, int nrowblocks) {
                     if constexpr (IS_KQ) {
                         const int sb = kb >> 3, ib = kb & 7;
                         if (ib == 0) load_kq_sb<F>(We, ro, a.lim, sb, d_sb, dmin_sb, w0_sb, w1_sb, w2_sb, qh_sb);
-                        decode_kq_ib<F>(We, ro, a.lim, sb, ib, d_sb, dmin_sb, w0_sb, w1_sb, w2_sb, qh_sb, qs_pair, fr0, fr1, sw0, sw1, mw0);
+                        uint32_t limit = a.lim;
+                        if constexpr (F == T_Q8_0) limit = last_dword;
+                        decode_kq_ib<F>(We, ro, limit, sb, ib, d_sb, dmin_sb, w0_sb, w1_sb, w2_sb, qh_sb, qs_pair, fr0, fr1, sw0, sw1, mw0);
                     } else if constexpr (F == T_IQ4XS) {
                         const int sb = kb >> 3, ib = kb & 7;
                         const uint32_t P = (uint32_t) sb * 136u;
@@ -676,7 +685,7 @@ void launch_dn(sycl::queue& q, const GArgs a, int nrowblocks) {
                         sw0 = half_of(ld16(We, ro + P));
 #pragma unroll
                         for (int j = 0; j < 4; ++j) {
-                            simd<uint32_t, 16> qd = ld32c(We, ro + (P + 2 + 4 * j), a.lim);
+                            simd<uint32_t, 16> qd = ld32c(We, ro + (P + 2 + 4 * j), last_dword);
                             // four byte-pair lookups (lo value in byte 0, hi value in byte 1), repacked into the two dwords
                             simd<uint32_t, 16> t0 = gather<uint32_t, 16>(T + O_IQ4, (qd & 0xffu) << 2);
                             simd<uint32_t, 16> t1 = gather<uint32_t, 16>(T + O_IQ4, ((qd >> 8) & 0xffu) << 2);
@@ -690,8 +699,8 @@ void launch_dn(sycl::queue& q, const GArgs a, int nrowblocks) {
                         const uint32_t P = (uint32_t) (kb >> 1) * 18;
                         const int hb = kb & 1;
                         sw0 = half_of(ld16(We, ro + P));
-                        simd<uint32_t, 16> q0 = ld32c(We, ro + (P + 2 + 8 * hb), a.lim);
-                        simd<uint32_t, 16> q1 = ld32c(We, ro + (P + 6 + 8 * hb), a.lim);
+                        simd<uint32_t, 16> q0 = ld32c(We, ro + (P + 2 + 8 * hb), last_dword);
+                        simd<uint32_t, 16> q1 = ld32c(We, ro + (P + 6 + 8 * hb), last_dword);
 #pragma unroll
                         for (int r = 0; r < 8; ++r) {
                             simd<uint32_t, 16> qb = ((r < 4 ? q0 : q1) >> (8 * (r & 3))) & 0xffu;

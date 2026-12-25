@@ -5,7 +5,8 @@
 //       activation quantization: only the float accumulation order differs),
 // for every gate/up x down type pair the kernels handle, and times both paths per expert.
 //   esimd_moe_parity [mean_rows=80] [experts=16] [reps=10] [seed=1] [gate_up_type down_type]
-//   types: gate/up 21 IQ3_S, 18 IQ3_XXS, 22 IQ2_S; down 20 IQ4_NL, 42 Q2_0.
+//   types: gate/up 21 IQ3_S, 18 IQ3_XXS, 22 IQ2_S, 16 IQ2_XXS; down 20 IQ4_NL, 42 Q2_0.
+//   The Qwen4 shape also accepts 8 Q8_0 for both projections.
 // Exit status 1 when (c) is off by more than 2e-5 of the largest value or (b) exceeds the int8 activation error budget.
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/iq_dequant_expert.hpp"
@@ -33,7 +34,7 @@ namespace i8 = strata::prefill::i8;
 static uint16_t f2h(float f) { return sycl::bit_cast<uint16_t>(sycl::half(f)); }
 static float h2f(uint16_t h) { return (float) sycl::bit_cast<sycl::half>(h); }
 
-static int block_bytes(int t) { return t == 16 ? 66 : t == 21 ? 110 : t == 18 ? 98 : t == 22 ? 82 : 18; }
+static int block_bytes(int t) { return t == 8 ? 34 : t == 16 ? 66 : t == 21 ? 110 : t == 18 ? 98 : t == 22 ? 82 : 18; }
 static int block_vals(int t) { return (t == 16 || t == 21 || t == 18 || t == 22) ? 256 : t == 42 ? 64 : 32; }
 
 // host decode of one row (K values) -> double
@@ -44,7 +45,9 @@ static void dec_row(int t, const uint8_t* row, int K, double* out) {
         uint16_t dh; std::memcpy(&dh, blk, 2);
         const double d = h2f(dh);
         double* o = out + (size_t) b * bv;
-        if (t == 16) {
+        if (t == 8) {
+            for (int j = 0; j < 32; ++j) o[j] = d * (int8_t) blk[2 + j];
+        } else if (t == 16) {
             // Scalar GGUF IQ2_XXS reference, independent of the ESIMD decoder.
             for (int ib = 0; ib < 8; ++ib) {
                 const uint8_t* q = blk + 2 + 8 * ib;
@@ -106,7 +109,8 @@ static void dec_row(int t, const uint8_t* row, int K, double* out) {
 struct Result { bool ok; double t_ref, t_fused; };
 
 static Result run_case(sycl::queue* q, dpct::blas::descriptor_ptr hd, int gt, int dt, int mean, int n, int reps, int seed) {
-    const int K = 2560, NFF = 640, NE = 2560;
+    const bool qwen4 = gt == 8 && dt == 8;
+    const int K = qwen4 ? 2048 : 2560, NFF = qwen4 ? 512 : 640, NE = K;
     std::mt19937 rng(seed);
     std::vector<int32_t> cnt(n);
     std::gamma_distribution<double> gd(1.5, mean / 1.5);
