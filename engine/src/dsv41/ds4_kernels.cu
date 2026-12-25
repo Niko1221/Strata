@@ -1505,6 +1505,7 @@ __global__ void markov_pick_kernel(const unsigned* slots, int nm, unsigned seq, 
             const int i = (int) *(volatile const unsigned*) (slots + (size_t) m * 4 + 1);
             if (v > bv || (v == bv && i < bi)) bv = v, bi = i;
         }
+        if (bi == 0x7fffffff) bi = 0;   // all slots NaN or nm == 0: match argmax_share_kernel's fallback
         pick = bi;
         *tok = bi;
     }
