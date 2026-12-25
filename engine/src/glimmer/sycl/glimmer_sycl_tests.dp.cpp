@@ -808,6 +808,19 @@ void test_solo_attention(sycl::queue& q) {
         {"esimd_flash_prefill_swa_odd_wrap", 282, 128, 288, 96, 0},
         {"esimd_flash_prefill_swa_partial_rows", 3069, 2048, 3072, 155, 0},
         {"esimd_flash_prefill_global_partial_rows", 1035, 0, 1280, 163, 0},
+        {"split_fp16_empty_splits", 0, 0, 64, 16, 8},
+        {"split_fp16_global", 4091, 0, 4160, 16, 8},
+        {"split_fp16_swa_partial", 351, 2048, 3072, 16, 2},
+        {"split_fp16_global_partial", 1487, 0, 1536, 13, 8},
+        {"split_fp16_global_eight", 4096, 0, 4160, 8, 8},
+        {"split_fp16_swa_wrap", 3069, 2048, 3072, 64, 2},
+        {"split_fp16_swa_verify", 4109, 2048, 3072, 16, 2},
+        {"split_fp16_swa_max_tail", 3069, 2048, 3072, 16, 2},
+        {"split_fp16_swa_short", 27, 2048, 3072, 16, 2},
+        {"split_fp16_draft_short", 3, 2048, 2080, 16, 8, true},
+        {"split_fp16_swa_far_wrap", 32741, 2048, 3072, 16, 2},
+        {"split_fp16_global_stage_limit", 8176, 0, 8192, 16, 8},
+        {"split_fp16_draft_wrap", 4239, 2048, 2080, 16, 8, true},
         {"esimd_flash_prefill_global_chunk", 3072, 0, 4096, 1024, 0},
         {"esimd_flash_prefill_swa_chunk", 3072, 2048, 3072, 1024, 0},
     };
@@ -863,6 +876,64 @@ void test_solo_attention(sycl::queue& q) {
                 sycl::free(flat_k, q);
                 sycl::free(flat_v, q);
             }
+        } else {
+            const size_t parts = static_cast<size_t>(T) * n_head * c.splits;
+            float* scratch = sycl::aligned_alloc_device<float>(256, parts * (head_dim + 2), q);
+            float* m = scratch + parts * head_dim;
+            auto run = [&](int row, int count) {
+                if (c.draft) {
+                    // DFlash attends to the entire block, even when testing rows one at a time.
+                    launch_dflash_attention_fp16(q, d_q + row * width, d_k, d_v, d_out + row * width,
+                                                 scratch, m, m + parts, d_pos, count, n_head, n_kv, head_dim,
+                                                 c.sw_win, c.kv_cap, scale, c.splits);
+                    return;
+                }
+                q.fill(d_pos, c.pos0 + row, 1);
+                launch_solo_attention(q, KvCacheFmt::Fp16, d_q + row * width, d_k, d_v, d_out + row * width,
+                                      scratch, m, m + parts, d_pos, count, n_head, n_kv, head_dim,
+                                      c.sw_win, c.sw_win ? c.kv_cap : 0, scale, c.splits);
+            };
+            if (!c.draft && sycl_rt::device_info(0).is_bmg) {
+                const int first = c.sw_win ? std::max(0, c.pos0 + 1 - c.sw_win) : 0;
+                launch_bmg_prefetch_kv(q, d_k, d_v, first, c.pos0 + T, c.sw_win ? c.kv_cap : 0);
+            }
+            run(0, T);
+            const size_t bytes = h_out.size() * sizeof(float);
+            q.memcpy(h_out.data(), d_out, bytes).wait_and_throw();
+            if (!c.draft && T == 16 && sycl_rt::device_info(0).is_bmg) {
+                const int cap = c.sw_win ? c.kv_cap : 0;
+                const int first = c.sw_win ? std::max(0, c.pos0 + 1 - c.sw_win) : 0;
+                const int length = c.pos0 + T - first;
+                const int span = length * 512;
+                auto* stage = sycl::aligned_alloc_device<float>(256, span + 16, q);
+                auto run_stage = [&](int count, const float* gate, Q81BlockRaw* raw) {
+                    q.fill(d_pos, c.pos0, 1);
+                    launch_solo_attention(q, KvCacheFmt::Fp16, d_q, d_k, d_v, d_out, scratch, m, m + parts,
+                                          d_pos, count, n_head, n_kv, head_dim, c.sw_win, cap, scale, c.splits,
+                                          gate, raw, stage, first, length - T + count);
+                };
+                std::vector<float> staged(h_out.size());
+                for (int count : {16, 1}) {
+                    if (count == 1 && !c.sw_win) continue;
+                    q.memset(d_out, 0xff, bytes);
+                    const int end = (length - T + count) * 512;
+                    q.fill(stage + end, 1234.0f, 16);
+                    run_stage(count, nullptr, nullptr);
+                    std::vector<float> sentinel(16);
+                    q.memcpy(sentinel.data(), stage + end, sentinel.size() * sizeof(float));
+                    q.memcpy(staged.data(), d_out, count * width * sizeof(float)).wait_and_throw();
+                    ran &= std::memcmp(h_out.data(), staged.data(), count * width * sizeof(float)) == 0;
+                    for (float v : sentinel) ran &= v == 1234.0f;
+                }
+                sycl::free(stage, q);
+            }
+            // Verifying a block must give the same values as decoding each row separately.
+            q.memset(d_out, 0xff, bytes);
+            for (int row = 0; row < T; ++row) run(row, 1);
+            std::vector<float> one(h_out.size());
+            q.memcpy(one.data(), d_out, bytes).wait_and_throw();
+            ran &= std::memcmp(one.data(), h_out.data(), bytes) == 0;
+            sycl::free(scratch, q);
         }
 
         float max_err = 0.0f;
