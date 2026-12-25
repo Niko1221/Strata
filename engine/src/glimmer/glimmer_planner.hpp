@@ -528,6 +528,17 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
             plan.global_kv_format = GlimmerKvFormat::Nvfp4; // Meta QAD-native on Blackwell
         } else {
             plan.global_kv_format = GlimmerKvFormat::Q4_1;
+            // Q4_1 (20 B per 32 values) can still be too large for the card at long context or high
+            // parallelism. Keep 1 GiB of headroom before picking it automatically (the fixed-cost
+            // estimates omit runtime allocations such as the CUDA context, draft model and graphs, so
+            // a plan that only just fits on paper spills global KV layers to host RAM at load time);
+            // otherwise use Q4_0, which is 10% smaller per layer. If Q4_0 is also too large the later
+            // spill logic handles it exactly as before.
+            const uint64_t full_need_q41 =
+                fixed_vram + sum_ffn + estimate_global_kv_bytes(plan.ctx, plan.parallel, GlimmerKvFormat::Q4_1);
+            if (total_usable_vram < full_need_q41 + 1ull * kGiB) {
+                plan.global_kv_format = GlimmerKvFormat::Q4_0;
+            }
         }
     }
     plan.global_kv_total_bytes = estimate_global_kv_bytes(plan.ctx, plan.parallel, plan.global_kv_format);
