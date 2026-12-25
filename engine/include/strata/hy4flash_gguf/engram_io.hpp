@@ -1,4 +1,5 @@
-// Read Engram rows through the engine's shared row reader.
+// Deterministic async Engram SSD prefetcher, 4 KiB page coalescing, clock row cache,
+// and strict Hy4.1 Shard-2 SHA-256 identity lock.
 #pragma once
 
 #include <cstddef>
@@ -11,39 +12,61 @@ struct ReaderStats;
 
 namespace strata::hy4_flash {
 
+/// Published SHA-256 digests for the 63,360,616,128-byte Engram Shard 2.
+/// Hy4.0 and Hy4.1 Shard-2 files have the EXACT same byte length but different payloads;
+/// the verifier explicitly rejects Hy4.0 mixups.
+inline constexpr const char* kHy41Shard2Sha256 =
+    "653156720fd560fea0f2c9b9cd5d25bef4b6946008d8624709e88bd3ad693ae3";
+inline constexpr const char* kHy40Shard2Sha256 =
+    "ecd6a0ecd7f258b1ee9211bf566261ae33efc1743ad40f58cb5004cf7b051839";
+inline constexpr uint64_t kHy41Shard2Bytes = 63360616128ULL;
+
 /// How a step's Engram rows reach the host.
 enum class EngramIo {
-    Mmap,     ///< through the GGUF mapping, so the page cache serves repeats. The engine's existing path.
-    Direct,   ///< `strata::ngram::PleReader`: O_DIRECT, one persistent I/O worker, bounded row cache,
-              ///< page deduplication, `max_inflight` queue depth and per-read latency percentiles.
+    Mmap,     ///< through the GGUF mapping (auto-selected only when surplus RAM >= 192 GiB or explicit override).
+    Direct,   ///< `strata::ngram::PleReader` O_DIRECT reader.
+    AsyncSsd, ///< deterministic async SSD prefetcher (Windows FILE_FLAG_OVERLAPPED + IOCP / Linux pread)
+              ///< with 4 KiB page coalescing, clock row cache and layer-priority (1->11->21->31) scheduling.
 };
 
-/// STRATA_HY4_FLASH_ENGRAM_IO selects mmap (default) or direct I/O.
+/// Automatic out-of-the-box mode (AsyncSsd by default; auto-promotes to Mmap only if available RAM >= 192 GiB).
+/// Optional override via STRATA_HY4_FLASH_ENGRAM_IO=async|direct|mmap.
 EngramIo engram_io_mode();
 
-/// Keep the file and reader workers alive across forward passes.
+/// Verify Shard-2 identity (fast fingerprint + sparse-file check always; full SHA-256 when `full_sha256` is true
+/// or STRATA_HY4_FLASH_VERIFY_SHARD2=1). Rejects Hy4.0 Shard-2 mixups and sparse zero placeholders.
+bool verify_engram_shard2(const std::string& path, bool full_sha256, std::string& err);
+
+/// Keep the file, async worker threads, and clock row cache alive across forward passes.
 class EngramRows {
 public:
+    static constexpr int kMaxPrioritySlots = 4;  ///< Hy4.1 Engram layers: 1, 11, 21, 31
+
     EngramRows();
     ~EngramRows();
     EngramRows(const EngramRows&) = delete;
     EngramRows& operator=(const EngramRows&) = delete;
 
-    /// `table_offset` is row 0's byte offset in `path`, `n_rows` the table's row count and `row_bytes` one
-    /// row (102 for this model's Q8_0 x 96). All three come from the GGUF directory, never hard-coded.
-    /// False with `err` leaves the caller on its mapping path, which is not an error.
+    /// Open Shard-2 for direct/async SSD reads and verify its identity.
     bool open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t row_bytes,
-              std::string& err);
+              std::string& err, bool verify_full_sha256 = false);
     bool is_open() const;
     void close();
 
-    /// `n` rows' raw bytes into `out`, which must hold `n * row_bytes`. `ids` are the global row numbers
-    /// `engram_row_ids` produced. An id outside `[0, n_rows)` yields zero bytes - the mapping's own
-    /// behaviour, and distinct from `engram.hpp`'s `valid[]` mask, which is about DEAD tokens.
+    /// Synchronous gather (coalesced 4 KiB pages + clock cache + overlapped/pread).
     bool gather(const int64_t* ids, std::size_t n, uint8_t* out, std::string& err);
 
-    /// The reader's own counters: requests, cache_hits, dedup_rows, reads, bytes, wait_us, percentiles.
-    /// Null when closed. Reported as the reader gives them; this path invents no metrics of its own.
+    /// Deterministic async prefetch submitted in consumption priority order (slot 0 = layer 1, ..., slot 3 = layer 31).
+    /// `out` must remain valid until `wait_layer(slot, err)` returns or `cancel_all()` is called.
+    bool prefetch_layer(int slot, const int64_t* ids, std::size_t n, uint8_t* out, std::string& err);
+
+    /// Block until the prefetched layer `slot` has completed into its destination buffer.
+    bool wait_layer(int slot, std::string& err);
+
+    /// Cancel any in-flight prefetch tickets cleanly (e.g. on speculative draft rewind).
+    void cancel_all();
+
+    /// The underlying PleReader stats when using Direct mode, or nullptr in AsyncSsd mode.
     const ngram::ReaderStats* stats() const;
 
 private:

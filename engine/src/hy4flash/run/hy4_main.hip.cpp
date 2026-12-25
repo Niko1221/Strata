@@ -27,24 +27,16 @@ __global__ void k_hy4_arch_probe(int* p) {
 #endif
 
 #ifndef HY4_VERSION
-#define HY4_VERSION "0.1.83"  // the engine numbering of the 0.2.21 release (engines: 0.1.67; app and Terminal: 0.2.21)
+#define HY4_VERSION "0.1.95"
 #endif
 
-// `strata-hy4 --export-tokenizer FILE.strata DIR`: Section 0's tokenizer_json and chat_template to DIR/tokenizer.hf.json and DIR/chat_template.jinja (Python builds serve's tokenizer
-// directory from them: terminal/tools/hy4_tokenizer.py convert_files), so Python needs no zstd.
+// `strata-hy4 --export-tokenizer FILE.{strata|gguf} DIR`: exports tokenizer + chat_template to DIR.
 static int export_tokenizer(const std::string& file, const std::string& dir) {
-    strata::artifact::StrataFileReader rd;
     std::string err;
-    if (!rd.open(file, err)) {
-        fprintf(stderr, "open: %s\n", err.c_str());
-        return 1;
-    }
-    Manifest m;
-    parse_manifest(rd.manifest_json(), m, true);
     auto put = [&](const std::string& name, const std::string& text) {
         std::string path = dir + "/" + name;
         FILE* f = fopen(path.c_str(), "wb");
-        if (!f || fwrite(text.data(), 1, text.size(), f) != text.size()) {
+        if (!f || (text.size() > 0 && fwrite(text.data(), 1, text.size(), f) != text.size())) {
             fprintf(stderr, "cannot write %s\n", path.c_str());
             if (f) fclose(f);
             return false;
@@ -52,15 +44,78 @@ static int export_tokenizer(const std::string& file, const std::string& dir) {
         fclose(f);
         return true;
     };
+    if (is_gguf_file(file)) {
+        GgufDoc doc;
+        if (!parse_gguf_file(file, doc, err, false)) {
+            fprintf(stderr, "open gguf: %s\n", err.c_str());
+            return 1;
+        }
+        const std::string tpl = doc.str_or("tokenizer.chat_template", "");
+        const int64_t eos = doc.i64_or("tokenizer.ggml.eos_token_id", 120020);
+        const int64_t bos = doc.i64_or("tokenizer.ggml.bos_token_id", 120000);
+        const bool add_bos = doc.u64_or("tokenizer.ggml.add_bos_token", 0) != 0;
+        const std::string tmodel = doc.str_or("tokenizer.ggml.model", "gpt2");
+        const std::string meta = "{\"format\":\"gguf\",\"model\":\"" + tmodel + "\",\"eos_token_id\":" + std::to_string(eos) +
+                                 ",\"bos_token_id\":" + std::to_string(bos) + ",\"add_bos_token\":" + (add_bos ? "true" : "false") + "}\n";
+        if (!put("chat_template.jinja", tpl) || !put("tokenizer_meta.json", meta)) return 1;
+        printf("gguf chat template: %zu bytes, eos=%lld, add_bos=%d\n", tpl.size(), (long long)eos, (int)add_bos);
+        return 0;
+    }
+    strata::artifact::StrataFileReader rd;
+    if (!rd.open(file, err)) {
+        fprintf(stderr, "open: %s\n", err.c_str());
+        return 1;
+    }
+    Manifest m;
+    parse_manifest(rd.manifest_json(), m, true);
     if (!put("tokenizer.hf.json", m.tokenizer_json) || !put("chat_template.jinja", m.chat_template)) return 1;
     printf("tokenizer: %zu bytes, chat template: %zu bytes\n", m.tokenizer_json.size(), m.chat_template.size());
     return 0;
 }
 
-// `strata-hy4 --info FILE.strata`: one line of key=value facts, no GPU needed
-static int print_info(const std::string& file, const std::string& vision) {
-    strata::artifact::StrataFileReader rd;
+// `strata-hy4 --info FILE.{strata|gguf}`: one line of key=value facts, no GPU needed
+static int print_info(const std::string& file, const std::string& vision, const std::string& draft_model) {
     std::string err;
+    if (is_gguf_file(file)) {
+        GgufDoc doc;
+        if (!parse_gguf_file(file, doc, err, false)) {
+            fprintf(stderr, "open gguf: %s\n", err.c_str());
+            return 1;
+        }
+        const std::string arch = doc.str_or("general.architecture", "");
+        if (arch == "clip") {
+            VisionShardInfo vi;
+            if (!vision_probe(file, vi, err)) {
+                fprintf(stderr, "vision mmproj: %s\n", err.c_str());
+                return 1;
+            }
+            printf("arch=hy4flash-vision format=gguf layers=%d hidden=%d out_hidden=%d patch=%d merge=%d tensors=%zu image_pad=%d\n",
+                   vi.c.layers, vi.c.hidden, vi.c.out_hidden, vi.c.patch, vi.c.merge, vi.T.size(), vi.c.image_token);
+            return 0;
+        }
+        const int n_layers = (int)doc.i64_or("hy_v4_flash.block_count", 42);
+        const int hidden = (int)doc.i64_or("hy_v4_flash.embedding_length", 3072);
+        const int experts = (int)doc.i64_or("hy_v4_flash.expert_count", 512);
+        const int eos = (int)doc.i64_or("tokenizer.ggml.eos_token_id", 120020);
+        const int add_bos = (int)(doc.u64_or("tokenizer.ggml.add_bos_token", 0) != 0);
+        const GgufTensor* embt = doc.get_tensor("token_embd.weight");
+        const int vocab = embt && embt->ndim >= 2 ? (int)embt->dims[1] : 120832;
+        const std::string df_path = !draft_model.empty() ? draft_model : find_companion_dfly21(file);
+        const bool has_mtp = doc.get_tensor("blk." + std::to_string(n_layers) + ".nextn.eh_proj.weight") != nullptr;
+        const char* drafter = !df_path.empty() ? "dfly2.1" : (has_mtp ? "mtp" : "none");
+        const std::string vpath = !vision.empty() ? vision : find_companion_mmproj(file);
+        int images = 0;
+        if (!vpath.empty()) {
+            VisionShardInfo vi;
+            std::string verr;
+            images = vision_probe(vpath, vi, verr) ? 1 : 0;
+            if (!images && !vision.empty()) fprintf(stderr, "vision mmproj: %s\n", verr.c_str());
+        }
+        printf("arch=hy4flash format=gguf layers=%d hidden=%d vocab=%d experts=%d eos=%d add_bos=%d drafter=%s images=%d image_pad=%d image_max_pixels=%d\n",
+               n_layers, hidden, vocab, experts, eos, add_bos, drafter, images, VitCfg().image_token, (int)VitCfg().max_pixels);
+        return 0;
+    }
+    strata::artifact::StrataFileReader rd;
     if (!rd.open(file, err)) {
         fprintf(stderr, "open: %s\n", err.c_str());
         return 1;
@@ -78,10 +133,7 @@ static int print_info(const std::string& file, const std::string& vision) {
     }
     Manifest m;
     parse_manifest(rd.manifest_json(), m, false);
-    // what this program CAN do (serve starts without what it cannot): drafter=none|dfly2 (the 5-layer DFly2 drafter in Section 1), images=0|1 (the Vision shard's SigLIP2 reader)
     const bool has_dfly = m.T.count("model.dfly_layers.0.self_attn.q_a_proj.weight") && m.T.count("model.dfly_layers.hidden_correction.gate_proj.weight");
-    // images=1: this engine build reads pictures (image= keys on GEN, started with --vision Hy4-Flash-Vision.strata). With `--vision FILE` given the key says whether THAT shard is usable
-    // (profile 3, the 441-tensor manifest parses): 0 when it is missing or damaged. Without --vision it is the program's capability (what serve asks before it knows the shard).
     int images = 1;
     if (!vision.empty()) {
         VisionShardInfo vi;
@@ -352,7 +404,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[gpu] volta-forever detected: setting CUDA_MODULE_LOADING=LAZY\n");
     }
 #endif
-    std::string model, engram, tok_path, out_dir = ".", vision_path, dfly_override;
+    std::string model, engram, tok_path, out_dir = ".", vision_path, draft_model, dfly_override;
+    VisionMode vision_mode = VisionMode::Auto;
     std::vector<std::string> image_files;
     std::string info_file;
     int64_t image_max_pixels = 4194304;
@@ -406,14 +459,21 @@ int main(int argc, char** argv) {
 #ifdef STRATA_HY4_DISTRIBUTED
         else if (a == "--mpi-experts") mpi_experts = true;
 #endif
-        else if (a == "--model" || a == "--native") model = nxt();
-        else if (a == "--max-context") max_ctx = atoi(nxt().c_str());
+        else if (a == "--model" || a == "--native" || a == "--gguf") model = nxt();
+        else if (a == "--max-context" || a == "--context") max_ctx = atoi(nxt().c_str());
+        else if (a == "--pack" || a == "--draft-window") (void)nxt();
+        else if (a == "--resident-experts") { /* accepted for CLI parity with CUDA */ }
+        else if (a == "--parallel") { (void)nxt(); }
+        else if (a == "--mtp") { draft = "mtp"; }
         else if (a == "--gpu") gpu = atoi(nxt().c_str());
         else if (a == "--gpus" || a == "--devices") gpus_csv = nxt();
         else if (a == "--layer-split") layer_split = nxt();
         else if (a == "--draft") draft = nxt();
+        else if (a == "--draft-model") draft_model = nxt();
         else if (a == "--dfly-override") dfly_override = nxt();
-        else if (a == "--spec-k") scfg.K = atoi(nxt().c_str());
+        else if (a == "--decode-graphs") hy4_setenv("HY4_CUDA_GRAPH", "1", 1);
+        else if (a == "--no-decode-graphs") hy4_setenv("HY4_CUDA_GRAPH", "0", 1);
+        else if (a == "--spec-k" || a == "--draft-max" || a == "--draft-tokens") scfg.K = atoi(nxt().c_str());
         else if (a == "--spec-fixed") scfg.adaptive = false;
         else if (a == "--spec-cut") scfg.cut = (float)atof(nxt().c_str());
         else if (a == "--spec-debug") scfg.debug = true;
@@ -453,10 +513,18 @@ int main(int argc, char** argv) {
         else if (a == "--conversation-cache-dir") cc_dir = nxt();
         else if (a == "--conversation-cache-gib") cc_gib = atof(nxt().c_str());
         else if (a == "--conversation-cache-min-tokens") cc_min = atoi(nxt().c_str());
-        else if (a == "--vision") vision_path = nxt();           // HY4-VISION: the Vision shard; loaded on the first request that carries a picture
+        else if (a == "--vision" || a == "--vision-shard" || a == "--mmproj") vision_path = nxt();           // HY4-VISION: mmproj GGUF or Vision shard; loaded on the first request that carries a picture
+        else if (a == "--vision-mode") {
+            const std::string vm = nxt();
+            if (!parse_vision_mode(vm, vision_mode)) {
+                printf("ERR --vision-mode %s: expected auto, cpu or gpu\n", vm.c_str());
+                fflush(stdout);
+                return 2;
+            }
+        }
         else if (a == "--image") image_files.push_back(nxt());  // HY4-VISION (offline runs): a picture file per image-pad token of --tokens, in order (the engine expands each pad)
         else if (a == "--image-max-pixels") image_max_pixels = atoll(nxt().c_str());
-        else if (a == "--vram-experts-gb") {
+        else if (a == "--vram-experts-gb" || a == "--expert-vram") {
             const std::string v = nxt();
             vram_experts_gb = atof(v.c_str());
         }
@@ -512,7 +580,7 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (!info_file.empty()) return print_info(info_file, vision_path);
+    if (!info_file.empty()) return print_info(info_file, vision_path, draft_model);
 #ifdef STRATA_HY4_DISTRIBUTED
     if (mpi_experts && (!serve || !gpus_csv.empty() || gpu > 0)) {
         fprintf(stderr, "--mpi-experts requires --serve and a single visible CUDA device per host\n");
@@ -580,8 +648,8 @@ int main(int argc, char** argv) {
             fflush(stdout);
             return 2;
         }
-        if (draft != "off" && draft != "dfly2" && draft != "auto") {
-            printf("ERR --draft %s: expected off, dfly2 or auto\n", draft.c_str());
+        if (draft != "off" && draft != "dfly2" && draft != "dfly2.1" && draft != "mtp" && draft != "auto") {
+            printf("ERR --draft %s: expected off, auto, dfly2, dfly2.1 or mtp\n", draft.c_str());
             fflush(stdout);
             return 2;
         }
@@ -600,8 +668,10 @@ int main(int argc, char** argv) {
         so.cc_min = cc_min;
         so.tail_skip = tail_skip_arg;
         so.draft = draft;
+        so.draft_model = draft_model;
         so.dfly_override = dfly_override;
         so.vision = vision_path;  // HY4-VISION
+        so.vision_mode = vision_mode;
         so.image_max_pixels = image_max_pixels;
         so.primary_gpu = primary_gpu;
         so.peer_devs = peer_devs;
@@ -678,11 +748,15 @@ int main(int argc, char** argv) {
         min_peer_tot = (min_peer_tot == 0) ? ptot : std::min(min_peer_tot, ptot);
     }
     if (!peer_devs.empty()) HCK(hipSetDevice(primary_gpu));
-    chunk = plan_memory(max_ctx > 0 ? max_ctx : 32768, chunk, tot, model, !peer_devs.empty(), !vision_path.empty(), (int)peer_devs.size(), min_peer_tot, fr, draft != "off");
+    if (vision_path.empty() && !image_files.empty() && is_gguf_file(model)) {
+        vision_path = find_companion_mmproj(model);
+    }
+    const bool cli_vision_gpu = !vision_path.empty() && !VisionEncoder::should_use_cpu(vision_mode);
+    chunk = plan_memory(max_ctx > 0 ? max_ctx : 32768, chunk, tot, model, !peer_devs.empty(), cli_vision_gpu, (int)peer_devs.size(), min_peer_tot, fr, draft != "off");
     GpuModel g;
     g.primary_gpu = primary_gpu;
     g.planned_chunk = chunk;
-    g.has_vision = !vision_path.empty();
+    g.has_vision = cli_vision_gpu;
     g.draft_enabled = (draft != "off");
     g.vram_experts_gb_cap = vram_experts_gb;
     g.ram_experts_gb_cap = ram_experts_gb;
@@ -730,8 +804,9 @@ int main(int argc, char** argv) {
     r.prof = prof;
     r.prof2 = prof2;
     r.tail_skip = tail_skip_arg;
-    r.det_mix = det_flag || draft == "dfly2";
-    const bool spec_mode = draft == "dfly2" && gen > 0 && !alloc_only;
+    const bool cli_draft_req = (draft == "dfly2" || draft == "dfly2.1" || draft == "mtp" || (!draft_model.empty() && draft != "off"));
+    r.det_mix = det_flag || cli_draft_req;
+    const bool spec_mode = cli_draft_req && gen > 0 && !alloc_only;
     std::string err;
     if (!r.init(no_engram ? std::string() : engram, err)) {
         fprintf(stderr, "init: %s\n", err.c_str());
@@ -742,22 +817,37 @@ int main(int argc, char** argv) {
     }
     tok.reserve(max_ctx + 8);
     DFly2 df(r);
-    if (draft == "dfly2") {
-        if (!df.init(err)) {
-            fprintf(stderr, "dfly2: %s\n", err.c_str());
-            return 1;
+    if (cli_draft_req) {
+        if (draft == "mtp") {
+            if (!df.init_mtp(model, err)) {
+                fprintf(stderr, "mtp: %s\n", err.c_str());
+                return 1;
+            }
+        } else {
+            std::string df_path = draft_model;
+            if (df_path.empty() && g.is_gguf) df_path = find_companion_dfly21(model);
+            if (!df_path.empty()) {
+                if (!df.init_gguf(df_path, err)) {
+                    fprintf(stderr, "dfly2.1: %s\n", err.c_str());
+                    return 1;
+                }
+            } else if (!df.init(err)) {
+                fprintf(stderr, "dfly2: %s\n", err.c_str());
+                return 1;
+            }
         }
     }
     // HY4-VISION: pictures of an offline run (--images): encode them now, the runner hooks do the rest
     VisionEncoder venc;
     VisionCtx vctx;
     if (!recs.empty()) {
-        r.vcache_release_vram(1280ull << 20);  // reclaim ~1.25 GiB from tail vcache slabs for vision weights + encode scratch
-        if (!venc.load(vision_path, err) || !vctx.setup(venc, r.st, tok, recs, r.Tc, err)) {
+        if (!VisionEncoder::should_use_cpu(vision_mode))
+            r.vcache_release_vram(1280ull << 20);  // reclaim ~1.25 GiB from tail vcache slabs only when Vision runs on GPU
+        if (!venc.load(vision_path, err, vision_mode) || !vctx.setup(venc, r.st, tok, recs, r.Tc, err)) {
             fprintf(stderr, "images: %s\n", err.c_str());
             return 1;
         }
-        fprintf(stderr, "[vision] %zu picture(s), %d image rows, encoded in %.2f s\n", recs.size(), vctx.n_rows, vctx.t_encode);
+        fprintf(stderr, "[vision] %zu picture(s), %d image rows, encoded in %.2f s%s\n", recs.size(), vctx.n_rows, vctx.t_encode, venc.cpu_mode ? " (CPU)" : "");
         venc.unload();
         r.vis = &vctx;
     }

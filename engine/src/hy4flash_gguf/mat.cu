@@ -196,17 +196,13 @@ MatCtx* mat_ctx(int chunk_max, std::int64_t widest_row, std::int64_t weight_elem
     if (slot != nullptr && slot->ok && !slot->gemm_deferred && slot->f16_elems >= want_f16 &&
         slot->wscratch_elems >= weight_elems) {
         if (slot->stream == stream) return slot.get();
-        // Destroy the old GEMM handle before rebinding the buffers to another stream.
+        // Rebind the existing cuBLAS handle to the new stream (zero cublasDestroy/cublasCreate overhead).
         MatCtx* mc = slot.get();
-        mc->gemm.reset();
-        auto g = std::make_unique<strata::hy4_flash::pgemm::DenseGemm>();
-        std::string gerr;
-        if (!g->init_external(stream, mc->wscratch, mc->wscratch_elems, mc->workspace, mc->ws_bytes, gerr)) {
-            err = "mat_ctx: DenseGemm::init_external on a new stream: " + gerr;
+        if (!mc->gemm || !mc->gemm->set_stream(stream)) {
+            err = "mat_ctx: DenseGemm::set_stream on a new stream failed";
             slot.reset();   // the context is unusable now; the caller falls back to the matvecs
             return nullptr;
         }
-        mc->gemm = std::move(g);
         mc->stream = stream;
         mc->f16_used = 0;
         return mc;
@@ -501,13 +497,17 @@ void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int6
             mat_f32(static_cast<const float*>(w), x.f32, y, (int)n_in, (int)n_out, T, stream);
         return;
     }
+    // Keep short decode projections on MMVQ / BF16 GEMV; route T > gemm_t() through Tensor-Core GEMM.
+    const bool gemm_ok = mat_gemm_path(x.mc, T, site) && stream == x.mc->stream;
     if (ggml_type == 30) {
         if (!x.f32) throw std::invalid_argument("BF16 projection needs its F32 activation");
+        if (gemm_ok) {
+            const std::uint16_t* f16 = x.f16 != nullptr ? x.f16 : prep(x.mc, x.f32, n_in, T, stream);
+            if (f16 != nullptr && x.mc->gemm->native(f16, ggml_type, w, y, T, n_out, n_in)) return;
+        }
         own::bf16_gemv_cols(x.f32, static_cast<const uint16_t*>(w), y, n_in, n_out, T, stream);
         return;
     }
-    // Keep short decode projections on MMVQ.
-    const bool gemm_ok = mat_gemm_path(x.mc, T, site) && stream == x.mc->stream;
     if (!gemm_ok || (x.f16 == nullptr && x.f32 == nullptr)) {
         own::mmvq(ggml_type, w, x.q8, y, (int) n_in, (int) n_out, T, stream);
         return;

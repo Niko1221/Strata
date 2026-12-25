@@ -6,6 +6,7 @@
 //   linear_h_ref: the straightforward reference kernels (any shape).
 #pragma once
 #include "skgemm.hip.h"
+#include "hy4_gguf_quant.hip.h"
 #include "skfast.hip.h"
 #if !HY4_CUDA
 #include "sk_rdna2.hip.h"
@@ -45,6 +46,7 @@ inline int& lin_dp4a() {
 }  // namespace skd
 
 inline void linear_h(hipStream_t s, int fmt, const void* W, int N, int K, const __half* X, float* Y, int M) {
+    if (is_gguf_fmt(fmt) || fmt == FMT_F32) { gq::linear_h_gguf(s, fmt, W, N, K, X, Y, M); return; }
     if (fmt == FMT_Q8ROW) linear_h_ref(s, fmt, W, N, K, X, Y, M);
     else if (M <= skd::lin_gemv_max_m() && M <= 16) {
 #if HY4_CUDA && HY4_MMA

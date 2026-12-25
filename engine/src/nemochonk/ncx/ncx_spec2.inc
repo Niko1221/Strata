@@ -534,7 +534,9 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
 
 // One cycle: y_cur (committed, not yet fed) -> emitted tokens (>= 1; the last one is the new y_cur). Returns false when nothing could be done.
 // `budget` = how many tokens may still be emitted. stop = an EOS was emitted.
-static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop, const std::function<int(int)>& sampler = nullptr) {
+static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop,
+                       const std::function<int(int)>& sampler = nullptr,
+                       const std::function<void(int)>& prepare_sampler = nullptr) {
     Engine& e = S.e;
     Engine::Mtp& m = e.mtp;
     const int EOS = 2;
@@ -548,8 +550,9 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     const double td0 = now_s();
     Spec2::Cand c_pred, c_look;
     const bool calibrating = S.cn[1] < 4 && S.st.cycles <= 8;  // the first cycles run plain: they measure the cost of a step
-    if (!calibrating && budget > 1) c_pred = S.cand_pred(plain_rate);
-    if (!calibrating && budget > 1 && c_pred.src < 0) c_look = S.cand_look(plain_rate);
+    const bool can_draft = !calibrating && budget > 1 && S.cfg.max_t > 1;
+    if (can_draft) c_pred = S.cand_pred(plain_rate);
+    if (can_draft && c_pred.src < 0) c_look = S.cand_look(plain_rate);
     std::vector<int> chain;
     int src = -1, bin = 0;
     S.last_mtp_len = 0;
@@ -567,7 +570,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         chain = c_look.toks;
         src = c_look.src;
         bin = c_look.bin;
-    } else if (have_mtp && !calibrating && budget > 1) {
+    } else if (have_mtp && can_draft) {
         ++S.since_mtp;
         if (S.mtp_rate_ratio >= S.cfg.mtp_gate || S.since_mtp >= S.cfg.mtp_probe_every) {
             S.since_mtp = 0;
@@ -633,6 +636,9 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
                 chain.assign(ch.begin(), ch.begin() + k_best);
                 src = 2;
                 S.last_mtp_len = std::min(k_best, mtp_len);
+            } else {
+                const double ratio = c1 / (c1 + dt);
+                S.mtp_rate_ratio = 0.9 * S.mtp_rate_ratio + 0.1 * ratio;
             }
         }
     } else if (c_look.src >= 0) {
@@ -661,13 +667,20 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     if (K == 0) {
         e.forward(vt.data(), 1);
         e.logits(0, 1);
-        am[0] = sampler ? sampler(0) : e.argmax_row0();
+        if (sampler) {
+            if (prepare_sampler) prepare_sampler(1);
+            am[0] = sampler(0);
+        } else {
+            am[0] = e.argmax_row0();
+        }
     } else {
         e.record_hist = true;
         e.forward(vt.data(), K + 1);
         e.record_hist = false;
         e.logits(0, K + 1);
         if (sampler) {
+            // P20: batch-filter all K+1 verify rows on GPU in ONE pass + ONE sync (zero RNG change), then sample sequentially.
+            if (prepare_sampler) prepare_sampler(K + 1);
             // Target Direct Sample Match: evaluate one target sample per verified row in sequence and stop at the
             // first mismatch or EOS so RNG consumption and emitted tokens match plain decode identically.
             for (int r = 0; r <= K; ++r) {

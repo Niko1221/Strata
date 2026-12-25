@@ -15,8 +15,17 @@ using namespace hy4s;
 #define HY4_VERSION "0.1.83"
 #endif
 
-// `strata-hy4 --export-tokenizer FILE.strata DIR`: Section 0's tokenizer_json and chat_template to DIR/tokenizer.hf.json and DIR/chat_template.jinja
+// `strata-hy4 --export-tokenizer FILE.{strata,gguf} DIR`: export tokenizer_json and chat_template
 static int export_tokenizer(const std::string& file, const std::string& dir) {
+    if (is_gguf_file(file)) {
+        std::string err;
+        if (!export_gguf_tokenizer(file, dir, err)) {
+            fprintf(stderr, "export-tokenizer: %s\n", err.c_str());
+            return 1;
+        }
+        printf("exported GGUF chat_template.jinja to %s\n", dir.c_str());
+        return 0;
+    }
     strata::artifact::StrataFileReader rd;
     std::string err;
     if (!rd.open(file, err)) {
@@ -41,16 +50,48 @@ static int export_tokenizer(const std::string& file, const std::string& dir) {
     return 0;
 }
 
-// `strata-hy4 --info [FILE.strata]`: one line of key=value facts, no GPU needed.
+// `strata-hy4 --info [FILE.{strata,gguf}]`: one line of key=value facts, no GPU needed.
 static int print_info(const std::string& file) {
     if (file.empty()) {
-        printf("arch=hy4flash engine=hy4-serve-sycl-0 backend=sycl drafter=dfly2 spec_tree=1 spec_prob=1 lcp_resume=1 images=1 version=%s\n", HY4_VERSION);
+        printf("arch=hy4flash engine=hy4-serve-sycl-0 backend=sycl formats=gguf,strata drafter=dfly2.1,dfly2,mtp42 spec_tree=1 spec_prob=1 lcp_resume=1 kv=fp16,q8_0,q4_0 images=1 version=%s\n", HY4_VERSION);
         return 0;
+    }
+    if (is_gguf_file(file)) {
+        try {
+            strata::GgufFile gf(file);
+            const auto* arch = gf.get("general.architecture");
+            const std::string a = arch ? arch->s : "";
+            if (a == "clip") {
+                printf("arch=hy4flash_vision format=gguf backend=sycl images=1 tensors=%zu\n", gf.tensors().size());
+                return 0;
+            }
+            if (a == "hy_v4_next_dfly") {
+                const auto* sv = gf.get("hy_v4_next_dfly.schema_version");
+                const auto* bs = gf.get("hy_v4_next_dfly.block_size");
+                printf("arch=hy_v4_next_dfly format=gguf schema_version=%llu block_size=%llu tensors=%zu backend=sycl\n",
+                       (unsigned long long)(sv ? sv->u : 0), (unsigned long long)(bs ? bs->u : 8), gf.tensors().size());
+                return 0;
+            }
+            hy4::Manifest m;
+            GgufModelInfo gi;
+            std::string err;
+            if (!parse_gguf_hy41_geometry(gf, m, gi, err)) {
+                fprintf(stderr, "gguf info: %s\n", err.c_str());
+                return 1;
+            }
+            printf("arch=hy4flash format=gguf quant=%s layers=%d hidden=%d vocab=%d experts=%d eos=%d drafter=%s images=1 backend=sycl\n",
+                   gi.quant_label.c_str(), m.c.n_layers, m.c.hidden, m.c.vocab, m.c.n_experts, m.c.eos,
+                   gi.has_blk42_mtp ? "dfly2.1,mtp42" : "dfly2.1");
+            return 0;
+        } catch (const std::exception& e) {
+            fprintf(stderr, "open: %s\n", e.what());
+            return 1;
+        }
     }
     std::string verr;
     hy4::VisionShardInfo vinfo;
     if (hy4::vision_probe(file, vinfo, verr)) {
-        printf("arch=hy4flash_vision backend=sycl images=1 tensors=%zu\n", vinfo.T.size());
+        printf("arch=hy4flash_vision format=strata backend=sycl images=1 tensors=%zu\n", vinfo.T.size());
         return 0;
     }
     strata::artifact::StrataFileReader rd;
@@ -61,7 +102,7 @@ static int print_info(const std::string& file) {
     }
     hy4::Manifest m;
     hy4::parse_manifest(rd.manifest_json(), m, false);
-    printf("arch=hy4flash layers=%d hidden=%d vocab=%d experts=%d eos=%d drafter=%s images=%d backend=sycl\n", m.c.n_layers, m.c.hidden, m.c.vocab, m.c.n_experts, m.c.eos,
+    printf("arch=hy4flash format=strata layers=%d hidden=%d vocab=%d experts=%d eos=%d drafter=%s images=%d backend=sycl\n", m.c.n_layers, m.c.hidden, m.c.vocab, m.c.n_experts, m.c.eos,
            manifest_has_drafter(m) ? "dfly2" : "none", 1);
     return 0;
 }
@@ -90,10 +131,13 @@ int main(int argc, char** argv) {
     if (!user_sel) {
         hy4s_setenv("ONEAPI_DEVICE_SELECTOR", want_ocl ? "opencl:gpu" : "level_zero:gpu", 1);
     }
-    std::string model, engram, tok_path, out_dir = ".", force_route, draft;
+    std::string model, engram, tok_path, out_dir = ".", force_route, draft, draft_model;
     std::string gpus_spec = std::getenv("HY4_GPUS") ? std::getenv("HY4_GPUS") : "";
     int gpu_arg = -1;
     SpecCfg scfg;
+    bool spec_k_explicit = false;
+    int kv_fmt = KV_FP16;
+    VisionMode vision_mode = VisionMode::Auto;
     int wincheck = 0, wincheck_skip = 0, detcheck = 0;
     bool detnotap = false;
     bool load_only = false, dbg = false, dump = false, all_logits = false, no_engram = false, no_index = false, prof = false, prof2 = false, warm = false, hi_act = false;
@@ -101,7 +145,7 @@ int main(int argc, char** argv) {
     std::string vision_path;
     int64_t image_max_pixels = 1048576;
     double vram_experts_gb = -1.0, ram_experts_gb = -1.0;
-    int kv_host_above = -1, gx_mb = 256, gx_min_t = 32, gen = 0, max_ctx = 0, chunk = 0, index_topk = 2048, threads = (int)std::max(2u, std::thread::hardware_concurrency() / 2), expert_act = 1;
+    int kv_host_above = -1, gx_mb = 256, gx_min_t = 32, gen = 0, max_ctx = 0, chunk = 0, index_topk = 2048, threads = (int)std::max(2u, std::thread::hardware_concurrency() / 2), expert_act = 1, parallel_slots = 1;
     for (int i = 1; i < argc; ++i)
         if (std::string(argv[i]) == "--serve") serve = true;
     for (int i = 1; i < argc; ++i) {
@@ -127,24 +171,41 @@ int main(int argc, char** argv) {
             return export_tokenizer(f, nxt());
         }
         if (a == "--serve") continue;
-        else if (a == "--native" || a == "--model") model = nxt();
-        else if (a == "--max-context") max_ctx = atoi(nxt().c_str());
+        else if (a == "--native" || a == "--model" || a == "--gguf") model = nxt();
+        else if (a == "--draft-model") draft_model = nxt();
+        else if (a == "--max-context" || a == "--context") max_ctx = atoi(nxt().c_str());
+        else if (a == "--pack" || a == "--draft-window") (void)nxt();
+        else if (a == "--resident-experts") { /* accepted for CLI parity with CUDA */ }
+        else if (a == "--mtp") { draft = "mtp"; }
         else if (a == "--session-reuse") session_reuse = atoi(nxt().c_str()) != 0;
         else if (a == "--gpu") {
             gpu_arg = atoi(nxt().c_str());
         } else if (a == "--gpus" || a == "--devices") {
             gpus_spec = nxt();
-        } else if (a == "--vision") {
+        } else if (a == "--vision" || a == "--vision-shard" || a == "--mmproj") {
             vision_path = nxt();
             vision_requested = true;
-        } else if (a == "--vram-experts-gb") vram_experts_gb = atof(nxt().c_str());
+        } else if (a == "--vision-mode") {
+            const std::string vm = nxt();
+            if (vm == "cpu") vision_mode = VisionMode::Cpu;
+            else if (vm == "gpu") vision_mode = VisionMode::Gpu;
+            else if (vm == "auto") vision_mode = VisionMode::Auto;
+            else {
+                printf("ERR --vision-mode %s: expected auto, cpu, or gpu\n", vm.c_str());
+                fflush(stdout);
+                return 2;
+            }
+        } else if (a == "--vram-experts-gb" || a == "--expert-vram") vram_experts_gb = atof(nxt().c_str());
         else if (a == "--ram-experts-gb") ram_experts_gb = atof(nxt().c_str());
         else if (a == "--engram-cache-mib") (void)nxt();
         else if (a == "--cpu-hi") hi_act = true;
         else if (a == "--kv") {
             const std::string kv = nxt();
-            if (kv != "fp16") {
-                printf("ERR --kv %s: only fp16\n", kv.c_str());
+            if (kv == "fp16" || kv == "f16") kv_fmt = KV_FP16;
+            else if (kv == "q8_0" || kv == "q8") kv_fmt = KV_Q8_0;
+            else if (kv == "q4_0" || kv == "q4") kv_fmt = KV_Q4_0;
+            else {
+                printf("ERR --kv %s: expected fp16, q8_0, or q4_0\n", kv.c_str());
                 fflush(stdout);
                 return 2;
             }
@@ -156,6 +217,12 @@ int main(int argc, char** argv) {
         else if (a == "--gen") gen = atoi(nxt().c_str());
         else if (a == "--ctx") max_ctx = atoi(nxt().c_str());
         else if (a == "--chunk") chunk = atoi(nxt().c_str());
+        else if (a == "--parallel") {
+            parallel_slots = std::max(1, atoi(nxt().c_str()));
+            if (parallel_slots > 1) {
+                fprintf(stderr, "[hy4-sycl] --parallel %d noted (C1 single-slot fast path active for max VRAM expert pool & DFly2.1)\n", parallel_slots);
+            }
+        }
         else if (a == "--threads") threads = atoi(nxt().c_str());
         else if (a == "--expert-act") expert_act = atoi(nxt().c_str());
         else if (a == "--warm") warm = true;
@@ -176,8 +243,8 @@ int main(int argc, char** argv) {
         else if (a == "--no-index") no_index = true;
         else if (a == "--prof") prof = true;
         else if (a == "--prof2") prof2 = true;
-        else if (a == "--draft") draft = nxt();  // off (CLI default) | dfly2
-        else if (a == "--spec-k") scfg.K = atoi(nxt().c_str());
+        else if (a == "--draft") draft = nxt();  // off | dfly2 | dfly21 | mtp | auto
+        else if (a == "--spec-k" || a == "--draft-max" || a == "--draft-tokens") { scfg.K = atoi(nxt().c_str()); spec_k_explicit = true; }
         else if (a == "--spec-fixed") scfg.adaptive = false;
         else if (a == "--spec-cut") scfg.cut = (float)atof(nxt().c_str());
         else if (a == "--spec-debug") scfg.debug = true;
@@ -214,24 +281,26 @@ int main(int argc, char** argv) {
     }
     if (serve) {
         if (model.empty()) {
-            printf("ERR --native FILE.strata is required\n");
+            printf("ERR --native / --gguf FILE is required\n");
             fflush(stdout);
             return 2;
         }
-        if (!draft.empty() && draft != "off" && draft != "dfly2" && draft != "auto") {
-            printf("ERR --draft %s: expected off, dfly2 or auto\n", draft.c_str());
+        if (!draft.empty() && draft != "off" && draft != "dfly2" && draft != "dfly21" && draft != "mtp" && draft != "auto") {
+            printf("ERR --draft %s: expected off, dfly2, dfly21, mtp, or auto\n", draft.c_str());
             fflush(stdout);
             return 2;
         }
         ServeOpts so;
         so.model = model;
         so.engram = engram;
+        so.draft_model = draft_model;
         so.max_ctx = max_ctx > 0 ? max_ctx : 131072;
         so.chunk = chunk > 0 ? chunk : (dev_caps().global_mem >= (11ull << 30) ? 4096 : 2048);
         so.index_topk = index_topk;
         so.threads = threads;
         so.gx_mb = gx_mb;
         so.kv_host_above = kv_host_above >= 0 ? kv_host_above : (dev_caps().global_mem >= (24ull << 30) ? 131072 : 24000);
+        so.kv_fmt = kv_fmt;
         so.vram_experts_gb = vram_experts_gb;
         so.ram_experts_gb = ram_experts_gb;
         so.hi_act = hi_act || (expert_act == 0);
@@ -239,8 +308,10 @@ int main(int argc, char** argv) {
         so.no_engram = no_engram;
         so.session_reuse = session_reuse;
         so.draft = draft.empty() ? "auto" : draft;
+        so.spec_k_explicit = spec_k_explicit;
         so.vision_requested = vision_requested;
         so.vision = vision_path;
+        so.vision_mode = vision_mode;
         so.image_max_pixels = image_max_pixels;
         so.primary_gpu = primary_gpu;
         so.peer_devs = peer_devs;
@@ -276,10 +347,13 @@ int main(int argc, char** argv) {
         const int T0 = (int)tok.size();
         if (max_ctx <= 0) max_ctx = std::max(T0 + gen + 16, 131072);
         const int Tc = chunk > 0 ? chunk : (caps.global_mem >= (11ull << 30) ? 4096 : 2048);
-        const bool spec_mode = draft == "dfly2" && gen > 0;
+        std::string resolved_dfly21 = draft_model;
+        if (g.is_gguf && resolved_dfly21.empty()) resolved_dfly21 = discover_dfly21_gguf(model);
+        const bool spec_mode = (draft == "dfly2" || draft == "dfly21" || (draft == "auto" && (!resolved_dfly21.empty() || (!g.is_gguf && manifest_has_drafter(g.man))))) && gen > 0;
         hy4::CpuExperts ucx;
         SyVramExpertCache vcache;
         SyPeerExperts peers;
+        SyGgufExperts gexp;
         Runner r(g, ucx, max_ctx, Tc, std::max(8, all_logits ? std::min(Tc, std::max(T0, 1)) : 8));
         r.dump = dump;
         r.dbg_layers = dbg;
@@ -290,30 +364,49 @@ int main(int argc, char** argv) {
         r.prof = prof;
         r.prof2 = prof2;
         r.expert_act = expert_act;
+        r.kv_fmt = kv_fmt;
         r.kv_host_above = kv_host_above >= 0 ? kv_host_above : (caps.global_mem >= (24ull << 30) ? 131072 : 24000);
-        if (!r.init(no_engram ? std::string() : engram, err)) {
+        const bool trace_init = std::getenv("HY4S_TRACE_INIT") != nullptr;
+        if (trace_init) fprintf(stderr, "[trace] before r.init (T0=%d max_ctx=%d Tc=%d)\n", T0, max_ctx, Tc);
+        if (!r.init(no_engram ? std::string("__NONE__") : engram, err)) {
             fprintf(stderr, "init: %s\n", err.c_str());
             return 1;
         }
+        if (trace_init) fprintf(stderr, "[trace] after r.init, before gexp.init\n");
         // Size VRAM expert cache + unified CPU expert pool BEFORE DFly2 (reserving 16 MiB for DFly2 in BOTH plain and DFly2)
         // so plain and DFly2 ALWAYS receive the exact same VRAM slot count -> 100% bitwise plain == DFly2 even with adaptive=1!
         if (scfg.check || wincheck > 0 || detcheck > 0) hy4s_setenv("HY4S_VRAM_STATIC", "1", 1);
-        const bool want_gx = (gx_mb > 0 && (load_only || T0 >= gx_min_t));
-        const size_t gx_reserve = (want_gx ? ((size_t)gx_mb * 2 / 3 + 220) * (1ull << 20) : 0) + (16ull << 20);
+        const bool want_gx = (!g.is_gguf && gx_mb > 0 && (load_only || T0 >= gx_min_t));
+        const size_t gx_reserve = (want_gx ? ((size_t)gx_mb * 2 / 3 + 220) * (1ull << 20) : 0) + (spec_mode && g.is_gguf ? (960ull << 20) : (16ull << 20));
         const size_t host_oh = r.kv_host_bytes + g.host_bytes_total + ((size_t)std::max(gx_mb, 0) << 20) + (640ull << 20);
-        if (!setup_experts_unified(model, threads, vram_experts_gb, ram_experts_gb, gx_reserve, host_oh, hi_act || (expert_act == 0), vcache, ucx, err, peer_devs, &peers)) {
-            fprintf(stderr, "experts: %s\n", err.c_str());
-            return 1;
-        }
-        r.vcache = vcache.active() ? &vcache : nullptr;
-        r.peers = peers.active() ? &peers : nullptr;
-        DFly2 df(r);
-        if (draft == "dfly2") {
-            if (!df.init(err)) {
-                fprintf(stderr, "dfly2: %s\n", err.c_str());
+        if (g.is_gguf) {
+            if (!gexp.init(g.gguf, threads, vram_experts_gb, ram_experts_gb, gx_reserve, host_oh, err, 1400)) {
+                fprintf(stderr, "gguf-experts: %s\n", err.c_str());
                 return 1;
             }
-            fprintf(stderr, "[dfly2] drafter ready (K=%d%s, rv=%d), device allocated %.2f GiB\n", scfg.K, scfg.adaptive ? " adaptive" : " fixed", scfg.rv, dev_bytes_allocated() / 1073741824.0);
+            r.gguf_exp = &gexp;
+        } else {
+            if (!setup_experts_unified(model, threads, vram_experts_gb, ram_experts_gb, gx_reserve, host_oh, hi_act || (expert_act == 0), vcache, ucx, err, peer_devs, &peers)) {
+                fprintf(stderr, "experts: %s\n", err.c_str());
+                return 1;
+            }
+            r.vcache = vcache.active() ? &vcache : nullptr;
+            r.peers = peers.active() ? &peers : nullptr;
+        }
+        DFly2 df(r);
+        if (spec_mode) {
+            const bool ok_df = (g.is_gguf && !resolved_dfly21.empty()) ? df.init_gguf(resolved_dfly21, err) : df.init(err);
+            if (!ok_df) {
+                fprintf(stderr, "dfly: %s\n", err.c_str());
+                return 1;
+            }
+            if (df.is_v21 && !spec_k_explicit) {
+                // RAM/SSD expert offload: K=3 avoids multiplying CPU/SSD miss I/O; VRAM-resident (>=70%): K=7!
+                const bool offload_heavy = gexp.active() && (gexp.vram_slots() * 10 < 7 * 41 * 512);
+                scfg.K = offload_heavy ? 3 : 7;
+            }
+            fprintf(stderr, "[%s] drafter ready (K=%d%s, rv=%d), device allocated %.2f GiB\n",
+                    df.is_v21 ? "dfly2.1" : "dfly2", scfg.K, scfg.adaptive ? " adaptive" : " fixed", scfg.rv, dev_bytes_allocated() / 1073741824.0);
         }
         (void)warm;
         if (load_only) return 0;
@@ -321,7 +414,7 @@ int main(int argc, char** argv) {
         tok.reserve(max_ctx + 8);
         r.prefetch_engram(tok.data(), 0, std::min(r.Tc, T0));
         GpuExperts gxe;
-        if (gx_mb > 0 && T0 >= gx_min_t) {
+        if (!g.is_gguf && gx_mb > 0 && T0 >= gx_min_t) {
             std::string gerr;
             try {
                 if (gxe.init_unified(model, &ucx, r.vcache, (size_t)gx_mb << 20, Tc, gerr, threads)) {
@@ -604,14 +697,30 @@ int main(int argc, char** argv) {
             std::ofstream f(out_dir + "/top5.txt");
             f << top_out;
         }
-        if (r.engram_ready) {
+        if (r.gguf_engram_ready) {
+            const auto& s = r.gguf_eng.stats();
+            fprintf(stderr, "[engram-gguf] lookups %llu ram %llu lru %llu page reads %llu (%.1f MB) io %.2f s\n",
+                    (unsigned long long)s.lookups, (unsigned long long)s.ram_hits, (unsigned long long)s.lru_hits,
+                    (unsigned long long)s.page_reads, s.bytes_read / 1e6, s.io_seconds);
+        } else if (r.engram_ready) {
             auto s = r.eio.stats();
             fprintf(stderr, "[engram] lookups %llu seed %llu lru %llu page reads %llu (%.1f MB) io %.2f s\n", (unsigned long long)s.lookups, (unsigned long long)s.seed_hits,
                     (unsigned long long)s.lru_hits, (unsigned long long)s.page_reads, s.bytes_read / 1e6, s.io_seconds);
         }
+        if (r.gguf_exp && r.gguf_exp->active()) {
+            const auto& gs = r.gguf_exp->stats();
+            const uint64_t tot = gs.vram_hits + gs.cpu_ram_hits + gs.cpu_ssd_hits;
+            fprintf(stderr, "[gguf-experts] vram %llu (%.1f%%) ram %llu ssd %llu (%.2f GB) promotions %llu gpu %.2f s cpu %.2f s\n",
+                    (unsigned long long)gs.vram_hits, tot ? 100.0 * gs.vram_hits / tot : 0.0,
+                    (unsigned long long)gs.cpu_ram_hits, (unsigned long long)gs.cpu_ssd_hits,
+                    gs.ssd_bytes / 1e9, (unsigned long long)gs.promotions, gs.gpu_seconds, gs.cpu_seconds);
+        }
     } catch (const sycl::exception& e) {
         fprintf(stderr, "SYCL exception: %s\n", e.what());
         return 4;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "Exception: %s\n", e.what());
+        return 5;
     }
     return 0;
 }

@@ -8,7 +8,11 @@
 #ifndef NCX_HIP_DPP
 #define NCX_HIP_DPP 1
 #endif
-#if NCX_HIP_DPP && defined(STRATA_USE_HIP) && defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))
+#if NCX_HIP_DPP && defined(STRATA_USE_HIP) && defined(__HIP_DEVICE_COMPILE__) && ( \
+    defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
+    defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || \
+    defined(__gfx1200__) || defined(__gfx1201__))
 namespace ncx_dpp {
 template <typename T>
 __device__ __forceinline__ T shfl_xor_sync(uint32_t mask, T value, int k, int width = 32) {
