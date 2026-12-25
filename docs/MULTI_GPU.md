@@ -146,6 +146,8 @@ restart. Defaults are off unless the table says otherwise.
 | `"split_skip_if_fits": true` (flag `--split-skip-if-fits`) | Runs on the first card alone when it holds every profiled expert plus the context's KV, the draft layer and the reserve. Otherwise the split stays. | Opt-in. Needs `--layer-split auto`. |
 | `STRATA_SPLIT_OWN=1` or `auto` | Gives every card its own prompt buffers. `auto` does it only where the buffers are at most 12% of each card's VRAM. | Output differs from the default's (stable and coherent). |
 | `STRATA_PREFILL_HELP=1` | The idle card computes a share of the streamed experts of a one-chunk prompt. `STRATA_PREFILL_HELP_FRAC=f` fixes the share. | Helps prompts up to about 3.3K tokens on slow links only; not bit-identical; native packs on the MMQ prompt path only. |
+| `STRATA_PREFILL_HELP_P2P=1` | With `STRATA_PREFILL_HELP=1`, the helper's activations and result rows cross the direct GPU-to-GPU path (NVLink/P2P) instead of mapped host memory; the pair must pass `core::enable_p2p_pair`'s ordered copy test, else help stays off with one reason line. | Needs a passing probe; a host bridge that claims P2P but copies nothing is rejected. |
+| `STRATA_PREFILL_HELP_FIRST=1` / `STRATA_PREFILL_HELP_LAST=1` | Extend help to the first and last chunks of a multi-chunk split prompt (the next stage helps the first chunk before its first hand-off; the first stage helps the last stage's final chunk while it drains). | Opt-in; same probe rules as `STRATA_PREFILL_HELP_P2P`. |
 | `STRATA_SPLIT_MTP_BATCH=1` | The last card fills the draft layer's prompt K/V in batches, as on one card. | Needs a `--native` pack and a paged or ring draft K/V; says why once if it declines. |
 | `--vram-reserve-later-mib N` | A separate VRAM reserve for the later cards (default: `--vram-reserve-mib`). Use it when the display sits on the last card. | `--vram-reserve-mib 300 --vram-reserve-later-mib 1800` gives the first card that VRAM. |
 | `--prefill-pipe R` (or `STRATA_PREFILL_PIPE=R`) | Reads each prompt in the chunk count with the least pipeline time for b/a = R tokens. `1` evens out today's chunk count. | Opt-in. `./setup.sh --calibrate` measures it per PC and writes it to the config. |
@@ -154,6 +156,18 @@ restart. Defaults are off unless the table says otherwise.
 | `STRATA_SPLIT_LINK_MIN=r` | The gap (fastest card's link / this card's) from which a slow link scales the auto split's miss cost (default 4). | A x8 beside a x2 slot is a gap of 3.9 and was left unscaled: auto put 24 layers on the x2 card. With `=3` the x2 card gets fewer layers. |
 | `STRATA_SPLIT_OVERLAP=1` | Overlapped hand-off between stages on different cards. | Helps AMD; no gain on NVIDIA. See [below](#overlapped-hand-off). |
 | `--split-device D1[,D2..]` | The later stages' devices (default: the next visible ones). `--layer-split K --split-device 0` runs both stages on one card; a bit-exact hand-off check, not a speed mode. | |
+
+**NVLink / P2P (opt-in).** On a pair with direct peer access (NVLink or a real P2P bridge), `STRATA_PREFILL_HELP_P2P=1`
+sends the helped chunk's activations to the helper card and its rows back with peer copies instead of mapped host
+memory, leaving both PCIe links to the streamed experts. Every direct path the engine takes -- the peer's expert
+streaming, the layer split's residual hand-off under `STRATA_MMQ_TIER_SORT`, and the prompt helper -- is gated by
+`core::enable_p2p_pair`: both directions' peer access enabled, then one ordered synchronous 64 KiB pattern copy each
+way (#2666, #7203/#7843); a pair that fails the probe rolls back and the host route stays. With a P2P switch on,
+startup logs every pair of participating CUDA devices (`strata: P2P CUDAa <-> CUDAb: ok / unavailable: reason`) so a
+4-card NVLink mesh is visible before any prompt runs. Measured on 4x Tesla V100-SXM2 (NVLink NV2 full mesh, Qwen4-35B-A3B,
+layer split auto over 4 GPUs): prompt reading 2K/4K/8K 2127/2752/3242 -> 2231/2987/3591 tok/s with the direct hand-off
+copies on, decode unchanged, greedy output byte-identical; at 512K context 61K/122K/245K prompts read at 9463/10806/11099
+tok/s with no OOM.
 
 **The resident RAM mode works on a split.** `--resident-experts` (the low-RAM mode) leaves out of the RAM copy the experts any
 card's cache holds. An adaptive swap copies the evicted expert back into RAM from the card that owns its layer. A RAM budget
