@@ -88,6 +88,9 @@ bool kv_cache_init_swa(KvCache& c, int n_blocks, int kv_lora, int n_rot, int max
 /// Reset logical length to 0 and mark all SWA ring slots invalid (safe before starting a fresh sequence).
 bool kv_cache_reset(KvCache& c, void* stream = nullptr);
 
+/// Mark any SWA ring slot holding logical position >= keep_len as invalid (safe prefix truncation within ring margin).
+bool kv_cache_swa_truncate(KvCache& c, int keep_len, void* stream = nullptr);
+
 /// Snapshot SWA ring slots [base, base + count) before speculative verification (count <= kSwaVerifyMargin).
 bool kv_cache_swa_snapshot(KvCache& c, int base, int count, void* stream);
 

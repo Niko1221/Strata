@@ -182,6 +182,7 @@ struct LayerMajorCall {
     int layer=0,loaded=-1;float* state=nullptr;
     Buf weights,identity;std::size_t weight_capacity=0;int identity_count=0;
     bool stream_experts = false;
+    bool borrow_eligible = false;
     // Own the super-chunk residual outside reusable/borrowed scratch. It stays live across every
     // layer and is released by the outer call before decode can start.
     Buf state_storage;
@@ -203,6 +204,14 @@ bool layer_major_state_device(std::size_t state_bytes = 0){
     return free_b > state_bytes + kHeadroom;
 }
 bool prefill_borrow_on(){static const bool on=[]{const char* v=std::getenv("STRATA_HY4_FLASH_PREFILL_BORROW");return v&&std::atoi(v)!=0;}();return on;}
+int prefill_borrow_min_tokens(){
+    static const int n=[]{
+        const char* v=std::getenv("STRATA_HY4_FLASH_PREFILL_BORROW_MIN_TOKENS");
+        const int parsed=v?std::atoi(v):1024;
+        return parsed>0?parsed:1024;
+    }();
+    return n;
+}
 thread_local bool g_auto_dispatch=false;
 thread_local int g_auto_chunk=0;
 bool auto_chunk_on(){
@@ -2950,8 +2959,37 @@ struct Scratch {
     }
 };
 
+// Visible-window KV extent for mla_attention_scratch_bytes (F4):
+// - Sliding-window (SWA) ring blocks only ever present at most max(swa_window + kSwaVerifyMargin, swa_window + nt) keys.
+// - Sparse blocks with compressed indexer + gathered fused tensor-core attention attend at most idx_top_k + idx_kpool keys.
+int attention_visible_kv(const Geometry& g, bool sliding, bool swa_ring, bool sparse_compact,
+                         int nt, int kv_stride) {
+    if (sliding) {
+        if (swa_ring && g.sliding_window > 0) {
+            const int swa_cap = std::max(g.sliding_window + KvCache::kSwaVerifyMargin,
+                                         g.sliding_window + nt);
+            return std::min(kv_stride, swa_cap);
+        }
+        return kv_stride;
+    }
+    static const bool gather_fused_ok = [] {
+        const char* fused = std::getenv("STRATA_HY4_FLASH_FUSED_ATTN");
+        const char* fchk = std::getenv("STRATA_HY4_FLASH_FUSED_CHECK");
+        const char* gather = std::getenv("STRATA_HY4_FLASH_ATTN_GATHER");
+        const bool fused_on = fused == nullptr || std::atoi(fused) != 0;
+        const bool fused_check = fchk != nullptr && std::atoi(fchk) != 0;
+        const bool gather_on = gather == nullptr || std::atoi(gather) != 0;
+        return fused_on && !fused_check && gather_on;
+    }();
+    if (sparse_compact && gather_fused_ok && g.idx_top_k > 0 && g.idx_kpool > 0) {
+        return std::min(kv_stride, g.idx_top_k + g.idx_kpool);
+    }
+    return kv_stride;
+}
+
 std::array<std::size_t,Scratch::kCount> prefill_workspace_plan(Gguf& gg, const Geometry& g,
-        int nt, int kv_stride, int base_pos, int head_rows, int mmq_slots, bool full_rows, int logit_rows) {
+        int nt, int kv_stride, int base_pos, int head_rows, int mmq_slots, bool full_rows, int logit_rows,
+        const KvCache* cache = nullptr) {
     std::array<std::size_t,Scratch::kCount> z{};
     const auto take=[&](int id,std::size_t n){z[id]=std::max(z[id],n);};
     const int d=g.hidden_dim,hc=g.hc_mult,kr=g.kv_lora_rank,qr=g.q_lora_rank,rot=g.rope_dim;
@@ -2969,16 +3007,26 @@ std::array<std::size_t,Scratch::kCount> prefill_workspace_plan(Gguf& gg, const G
     take(Scratch::kHeadSc,output_head_scratch_bytes(d,hc,g.vocab_size,head_rows));
     const auto info=[&](int il,const char* suffix){const auto* t=gg.info(blk(il)+suffix);
         if(!t)throw std::runtime_error("prefill loan: missing tensor "+blk(il)+suffix);return t;};
+    static const bool idx_on = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_INDEXER");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    const bool sparse_compact = idx_on && cache != nullptr && kv_format(*cache) != kKvF32 &&
+                                strata::hy4_flash::own::compute_major() >= 8;
     const int nb=(int)g.layers.size()-g.n_mtp_blocks;
     for(int il=0;il<nb;++il){
         const auto& l=g.layers[il];const int h=l.n_heads;
         const int qh=(int)info(il,"attn_q_b.weight")->shape[1]/h;
         const int vh=(int)info(il,"attn_v_b.weight")->shape[1];
-        const int sel=l.attention==Attention::Sliding?0:g.idx_top_k+g.idx_kpool;
+        const bool sliding = l.attention == Attention::Sliding;
+        const int sel=sliding?0:g.idx_top_k+g.idx_kpool;
+        const bool swa_ring = cache ? cache->block_is_ring(il)
+                                    : (sliding && g.sliding_window > 0 && kv_stride > g.sliding_window + KvCache::kSwaVerifyMargin);
+        const int attn_kv = attention_visible_kv(g, sliding, swa_ring, sparse_compact, nt, kv_stride);
         take(Scratch::kProjSc,mla_project_scratch_bytes(d,qr,kr,qh,rot,h,nt));
         take(Scratch::kAbsorbSc,mla_absorb_scratch_bytes(qh-rot,nt,h));
         take(Scratch::kAbsorbed,4ull*kr*nt*h);
-        take(Scratch::kAttnSc,mla_attention_scratch_bytes(kr,vh,h,nt,kv_stride,sel));
+        take(Scratch::kAttnSc,mla_attention_scratch_bytes(kr,vh,h,nt,attn_kv,sel));
         take(Scratch::kKqv,4ull*vh*h*nt);take(Scratch::kOutSc,mla_output_scratch_bytes(d,vh*h,nt));
         if(sel>0 && g.idx_kpool>0){
             const int max_nsel=g.idx_top_k+g.idx_kpool;
@@ -3333,7 +3381,7 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
                 // MTP prefill needs a hidden row per prompt token, including on a later layer.
                 const int head_rows=opt.hidden_all_rows?std::max(nt,kGemmT):kGemmT;
                 plan=prefill_workspace_plan(gg,g,nt,opt.cache->max_tokens,base_pos,head_rows,
-                    (int)(opt.expert_vram_bytes/smallest),true,kGemmT);
+                    (int)(opt.expert_vram_bytes/smallest),true,kGemmT,opt.cache);
                 plan[Scratch::kPos]=std::max(plan[Scratch::kPos],(std::size_t)opt.cache->max_tokens*4);
                 for(auto n:plan)scratch_need+=(n+255)&~std::size_t(255);
                 for(const auto& b:sizes)layer_need=std::max(layer_need,(b.per[0]+b.per[1]+b.per[2])*experts);
@@ -3542,6 +3590,16 @@ static void open_expert_tier(ExpertSlices& slices, Gguf& gg, const Geometry& g, 
         const std::size_t est = gg.estimate_dense_bytes(n_blocks);
         const std::size_t loaded = opt.dense ? opt.dense->bytes : 0;
         unloaded_dense = est > loaded ? est - loaded : 0;
+    }
+    // Subtract unloaded sparse indexer cache (~1.54 GiB at 1M ctx) from available expert VRAM headroom.
+    const char* idx_env = std::getenv("STRATA_HY4_FLASH_INDEXER");
+    const bool idx_enabled = idx_env == nullptr || std::atoi(idx_env) != 0;
+    if (idx_enabled && g.idx_kpool > 0 && opt.cache != nullptr &&
+        (!opt.dense || !opt.dense->work || !opt.dense->work->idx)) {
+        int n_sparse = 0;
+        for (int il = 0; il < n_blocks; ++il)
+            if (g.layers[(std::size_t) il].attention != Attention::Sliding) ++n_sparse;
+        unloaded_dense += indexer_cache_bytes(n_sparse, g.idx_key_dim, g.idx_kpool, opt.cache->max_tokens);
     }
     // Keyed by (block, expert) over the whole trunk, so a slot taken for block 7's expert 31 is not
     // confused with block 8's.
@@ -3760,12 +3818,78 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
     err = e.what(); return false;
 }
 
+// Cleanly restore KV cache, indexer, Engram, and any lent prefill expert pool after mid-prefill cancel.
+static bool cancel_prefill_restore(const Geometry& g, const ForwardOptions& opt, int original_len,
+                                   cudaStream_t stream, std::string& err) {
+    if (opt.dfly != nullptr) opt.dfly->valid = false;
+    if (opt.dense && opt.dense->work && opt.dense->work->engram)
+        opt.dense->work->engram->cancel_all();
+    if (stream != nullptr) {
+        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+            cudaGetLastError();
+            err = "prefill cancel: stream synchronization failed";
+            return false;
+        }
+    } else if (strata::hy4_flash::own::device_sync() != cudaSuccess) {
+        cudaGetLastError();
+        err = "prefill cancel: device synchronization failed";
+        return false;
+    }
+    if (opt.cache != nullptr) {
+        if (opt.cache->has_rings()) {
+            if (!kv_cache_reset(*opt.cache, nullptr)) {
+                err = "prefill cancel: SWA ring reset failed";
+                return false;
+            }
+        } else {
+            opt.cache->len = original_len;
+        }
+    }
+    if (opt.dense && opt.dense->work && opt.dense->work->idx) {
+        auto& idx = *opt.dense->work->idx;
+        const int target_len = opt.cache ? opt.cache->len : original_len;
+        std::string rerr;
+        if (target_len == 0) {
+            if (!indexer_force_reset(idx, rerr)) {
+                err = "prefill cancel: indexer reset failed: " + rerr;
+                return false;
+            }
+        } else if (!indexer_cache_rewind(idx, target_len)) {
+            if (!indexer_force_reset(idx, rerr)) {
+                err = "prefill cancel: indexer rewind/reset failed: " + rerr;
+                return false;
+            }
+            if (opt.cache) opt.cache->len = 0;
+        }
+    }
+    if (opt.dense && opt.dense->work) {
+        auto& wk = *opt.dense->work;
+        wk.auto_prompt_chunk = 0;
+        if (wk.borrow_phase == 1) {
+            cudaStream_t st = stream;
+            cudaStream_t tmp = nullptr;
+            if (st == nullptr && cudaStreamCreate(&tmp) == cudaSuccess) st = tmp;
+            std::string berr;
+            const bool ok = prefill_phase_transition(opt.dense, g, opt, false, 1, st, berr);
+            if (tmp != nullptr) cudaStreamDestroy(tmp);
+            if (!ok) {
+                err = "prefill cancel: expert pool restore failed: " + berr;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g, const std::string& pack_dir,
                      const std::vector<int32_t>& tokens, std::vector<float>& logits_out, std::string& err,
                      const ForwardOptions& opt) try {
     // A capture is only ever valid after a pass that finished; every early return below leaves it false.
     if (opt.dfly != nullptr) opt.dfly->valid = false;
-    const bool allow_borrow = prefill_borrow_on() && !opt.resident_experts;
+    const bool loan_active = opt.dense && opt.dense->work && opt.dense->work->borrow_phase == 1;
+    const bool borrow_len_ok = loan_active || (g_layer_major && g_layer_major->borrow_eligible) ||
+                               tokens.size() >= (std::size_t) prefill_borrow_min_tokens();
+    const bool allow_borrow = prefill_borrow_on() && !opt.resident_experts && borrow_len_ok;
     const bool lm_eligible = !opt.exact_columns && !opt.picture && opt.cache && opt.dense &&
                              (!opt.want_logits || opt.logits_last_only) &&
                              !opt.on_block && !opt.teacher_state && !opt.on_routing && !opt.poison_scratch;
@@ -3785,6 +3909,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if(original>0)history.assign(opt.history->begin(),opt.history->begin()+original);
         history.insert(history.end(),tokens.begin(),tokens.end());
         LayerMajorCall lm;float* host=nullptr;
+        lm.borrow_eligible=allow_borrow;
         lm.state_bytes=width*tokens.size()*sizeof(float);
         lm.state_device=layer_major_state_device(lm.state_bytes);
         if(!lm.state_device && cudaHostAlloc((void**)&host,lm.state_bytes,strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault))!=cudaSuccess){
@@ -3795,9 +3920,24 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         for(int il=0;il<nb;++il){
             lm.layer=il;
             for(std::size_t at=0;at<tokens.size();at+=(std::size_t)chunk){
+                if (opt.cancel && opt.cancel()) {
+                    lm.weights.reset();
+                    std::string cerr;
+                    if (!cancel_prefill_restore(g, opt, original, nullptr, cerr)) {
+                        err = cerr;
+                        logits_out.clear();
+                        return false;
+                    }
+                    if (opt.cancelled_out) *opt.cancelled_out = true;
+                    err = "prefill cancelled";
+                    logits_out.clear();
+                    return false;
+                }
                 const std::size_t n=std::min((std::size_t)chunk,tokens.size()-at);
                 std::vector<int32_t> part(tokens.begin()+at,tokens.begin()+at+n);
                 ForwardOptions co=opt;
+                co.cancel=nullptr;
+                co.cancelled_out=nullptr;
                 co.history=&history;
                 // Keep the baseline head's multi-column arithmetic for a <=8-token tail, then
                 // return only its last row to the superchunk caller.
@@ -4095,7 +4235,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     if (wk.slices.slot_bytes == 0) open_expert_tier(wk.slices, gg, g, opt);
 
     // Use one timestamp across all layers so layer-major prefill does not age early layers faster.
-    if (wk.slices.hot_cache && !(auto_chunk_on() && !g_auto_dispatch && nt>kGemmT) && (!g_layer_major || g_layer_major->layer==0)) wk.slices.heat.advance_tokens((uint64_t)nt);
+    // Defer speculative window heat until verification confirms the accepted rows.
+    const bool defer_window_heat = !opt.picture && expert_window_enabled() && opt.speculative &&
+        opt.decode_equivalent && nt > 1 && nt <= kWindowTokens && !g_layer_major && res &&
+        opt.cache && base_pos > 0 && !wk.slices.complete;
+    if (wk.slices.hot_cache && !defer_window_heat && !(auto_chunk_on() && !g_auto_dispatch && nt>kGemmT) && (!g_layer_major || g_layer_major->layer==0)) wk.slices.heat.advance_tokens((uint64_t)nt);
 
     // Preload all trunk experts when the tier can hold them.
     if (wk.slices.pools_full && !wk.slices.complete) {
@@ -4263,7 +4407,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             const int head_rows = opt.hidden_all_rows || (opt.hidden_out && !opt.logits_last_only)
                 ? std::max(ct,min_head_rows) : min_head_rows;
             const auto plan=prefill_workspace_plan(gg,g,ct,kv_stride,base_pos,head_rows,slots,
-                                                  layer_major_on() || wk.slices.complete,logit_rows);
+                                                  layer_major_on() || wk.slices.complete,logit_rows,opt.cache);
             // Scratch growth constructs the replacement before freeing the old slot. Account for
             // that transient as well as final growth, rather than silently exceeding the budget.
             std::size_t need=0,overlap=0;
@@ -4321,9 +4465,19 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         history.insert(history.end(),tokens.begin(),tokens.end());logits_out.clear();
         for(std::size_t at=0;at<tokens.size();at+=chosen){
+            if (opt.cancel && opt.cancel()) {
+                std::string cerr;
+                if (!cancel_prefill_restore(g, opt, base_pos, stream, cerr)) {
+                    err = cerr; logits_out.clear(); return false;
+                }
+                if (opt.cancelled_out) *opt.cancelled_out = true;
+                err = "prefill cancelled"; logits_out.clear(); return false;
+            }
             const std::size_t count=std::min((std::size_t)chosen,tokens.size()-at);
             std::vector<int32_t> part(tokens.begin()+at,tokens.begin()+at+count);std::vector<float> row;
             auto co=opt;co.history=&history;co.want_logits=opt.want_logits&&at+count==tokens.size();
+            bool child_cancelled=false;
+            co.cancelled_out=&child_cancelled;
             co.dfly = at + count == tokens.size() ? opt.dfly : nullptr;
             co.logits_last_only=opt.logits_last_only;
             if (opt.hidden_out) {
@@ -4332,7 +4486,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 else if (at + count != tokens.size())
                     co.hidden_out = nullptr;
             }
-            if(!forward_prefill(gguf_path,g,pack_dir,part,row,err,co)){logits_out.clear();return false;}
+            if(!forward_prefill(gguf_path,g,pack_dir,part,row,err,co)){
+                if (child_cancelled && opt.cancelled_out) *opt.cancelled_out = true;
+                logits_out.clear();return false;
+            }
             // Serving may return logits directly on the GPU. Only a host caller
             // has a vector to move; the callee already published the device view.
             if(co.want_logits && !opt.device_logits_out) logits_out=std::move(row);
@@ -4648,7 +4805,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         nt>=1 && nt<=kWindowTokens && !g_layer_major && res && opt.cache && base_pos>0 &&
         !wk.slices.complete && !opt.on_routing && !opt.on_block &&
         !opt.teacher_state && !pt && !opt.poison_scratch;
-    if(window_decode && !wk.slices.prepare_window(gg,nt,g.expert_dim,g.expert_ff,g.swiglu_clamp)) {
+    if(window_decode && !wk.slices.prepare_window(gg,nt,g.expert_dim,g.expert_ff,g.swiglu_clamp,opt.speculative && nt>1)) {
         err="window supply initialization failed (requires 32 staging slots per pool)";return false;
     }
     struct WindowPassGuard {
@@ -4982,6 +5139,18 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     const int first_layer=g_layer_major?g_layer_major->layer:0;
     const int end_layer=g_layer_major?first_layer+1:n_blocks;
     for (int il = first_layer; il < end_layer; ++il) {
+        if (!g_layer_major && nt > kGemmT && !token_capturing && !token_replay && opt.cancel && opt.cancel()) {
+            std::string cerr;
+            if (!cancel_prefill_restore(g, opt, base_pos, stream, cerr)) {
+                err = cerr;
+                logits_out.clear();
+                return false;
+            }
+            if (opt.cancelled_out) *opt.cancelled_out = true;
+            err = "prefill cancelled";
+            logits_out.clear();
+            return false;
+        }
         // Reuse the FP16 activation arena after each block finishes reading its inputs.
         mat_pass_begin(mc);
         const LayerSpec& spec = g.layers[(std::size_t) il];
@@ -5219,15 +5388,20 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                mla_per_query_supported(kv_lora, n_rot, n_head, opt.cache->fp16, kb.type, vb.type);
         const bool per_query = pq_merged || ((per_query_env || opt.exact_columns) && opt.cache != nullptr &&
                                              nt >= 2 && nt <= kGemmT);
-        // Sized by the RESERVED context, not by how long the sequence is now: a buffer that grows every
-        // token is a buffer that moves, and a captured graph holds the pointer it saw.
+        // Sized by visible window (SWA ring cap / sparse top-k) rather than full kv_stride, keeping
+        // graph scratch pointers stable while saving up to ~1.9 GB VRAM at 128K context.
+        const bool swa_ring_blk = opt.cache != nullptr && opt.cache->block_is_ring(il);
+        const bool sparse_compact = !sliding && wk.idx != nullptr && ix_k.p != nullptr &&
+                                    opt.cache != nullptr && kv_format(*opt.cache) != kKvF32 &&
+                                    strata::hy4_flash::own::compute_major() >= 8;
+        const int attn_kv = attention_visible_kv(g, sliding, swa_ring_blk, sparse_compact, nt, kv_stride);
         S at_sc = sc_pool.get(Scratch::kAttnSc,
-                              std::max(mla_attention_scratch_bytes(kv_lora, v_head, n_head, nt, kv_stride,
+                              std::max(mla_attention_scratch_bytes(kv_lora, v_head, n_head, nt, attn_kv,
                                                                    max_sel),
                                        pq_merged ? mla_attention_scratch_bytes(kv_lora, v_head, n_head, nt,
-                                                                               kv_stride, max_sel, true)
+                                                                               attn_kv, max_sel, true)
                                        : per_query ? mla_attention_scratch_bytes(kv_lora, v_head, n_head, 1,
-                                                                                 kv_stride, max_sel)
+                                                                                 attn_kv, max_sel)
                                                    : (std::size_t) 0));
         S kqv = sc_pool.get(Scratch::kKqv, (std::size_t) v_head * n_head * nt * 4);
         S o_sc = sc_pool.get(Scratch::kOutSc, mla_output_scratch_bytes(n_embd, v_head * n_head, nt));
@@ -5415,6 +5589,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                      "%d cells a token\n",
                                      base_pos, plan.n_top, (base_pos + nt) / g.idx_kpool, plan.n_sel);
                     }
+                } else if (sparse_compact && attn_kv < block_kv_stride) {
+                    // Before indexer engagement, live keys are strictly <= idx_top_k <= attn_kv;
+                    // match block_kv_stride to the visible-window scratch capacity.
+                    block_kv_stride = attn_kv;
                 }
             }
         }
@@ -5461,7 +5639,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                               sinks.as<float>(), vb.p, vb.type, kv_lora, n_rot, v_head, n_head, 1,
                               base_pos + j + 1, d_pos.as<int32_t>() + j, kv_pos, window,
                               1.0f / std::sqrt((float) qk_head),
-                              rk.as<float>() + (std::size_t) j * v_head * n_head, at_sc.p, stream, kv_stride,
+                              rk.as<float>() + (std::size_t) j * v_head * n_head, at_sc.p, stream, block_kv_stride,
                               nullptr, sel != nullptr ? sel + (std::size_t) j * n_sel : nullptr, n_sel, max_sel);
             }
             std::vector<uint32_t> ga(na), gk(nk), wa(na), wkq(nk);
@@ -6044,6 +6222,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     }
     if(window_decode && !slices.drain_window()){err="window supply failed; output not committed";logits_out.clear();return false;}
     window_guard.complete=true;
+    if (window_decode && slices.window_exec.defer_heat) slices.window_exec.pending_heat = true;
     if(g_layer_major){
         auto& lm=*g_layer_major;
         // Copy the FINAL state, not the initial kState pointer: Engram adds one ping-pong swap.
@@ -6185,12 +6364,22 @@ bool forward_prefill(const std::string& gguf_path, const Geometry& g, const std:
     }
     // A failed pass may already have written KV/indexer contents even if its host length was not
     // committed. Do not retry against those contents or publish a partially returned expert arena.
+    // A clean user cancel restores cache/indexer/expert-pool state and leaves the session usable.
+    bool clean_cancel = false;
+    ForwardOptions wopt = opt;
+    wopt.cancelled_out = &clean_cancel;
     try {
-        if(forward_prefill_impl(gguf_path,g,pack_dir,tokens,logits_out,err,opt)){
+        if(forward_prefill_impl(gguf_path,g,pack_dir,tokens,logits_out,err,wopt)){
             if(opt.want_logits && opt.dense && opt.dense->work)opt.dense->work->auto_prompt_chunk=0;
             return true;
         }
     } catch(const std::exception& e){err=e.what();}
+    if (clean_cancel) {
+        if (opt.cancelled_out) *opt.cancelled_out = true;
+        if (opt.dense && opt.dense->work) opt.dense->work->auto_prompt_chunk = 0;
+        logits_out.clear();
+        return false;
+    }
     if(opt.dense && opt.dense->work){opt.dense->work->borrow_failed=true;opt.dense->work->auto_prompt_chunk=0;}
     logits_out.clear();return false;
 }
@@ -6209,9 +6398,13 @@ void forward_commit_device(DenseResidency& dense,const RoundVerdict* verdict,voi
     if(!dense.work)throw std::runtime_error("target device commit: uninitialized residency");
     if(dense.work->idx)indexer_commit_device(*dense.work->idx,verdict,stream);
 }
+void forward_observe_window_heat(DenseResidency& dense, int accepted_rows) {
+    if (dense.work) dense.work->slices.observe_window_heat(accepted_rows);
+}
 void forward_commit_mirror(DenseResidency& dense,KvCache& cache,const RoundVerdict& verdict) {
     if(verdict.count<1||verdict.count>8||verdict.next_position>cache.len||verdict.next_position<0)
         throw std::runtime_error("target device commit: invalid verdict");
+    forward_observe_window_heat(dense, verdict.count);
     cache.len=verdict.next_position;
     if(dense.work && dense.work->idx) {
         auto& c=*dense.work->idx;c.valid_pos=cache.len;c.carry=cache.len%c.kpool;c.n_pool=cache.len/c.kpool;
@@ -6313,6 +6506,7 @@ bool dfly_rewind(DenseResidency& res, KvCache& cache, const DflyCapture& cap, in
             return false;
         }
     }
+    forward_observe_window_heat(res, new_len - cap.pos_begin);
     cache.len = new_len;
     return true;
 }
