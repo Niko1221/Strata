@@ -62,6 +62,35 @@ test('a settings file that names roles keeps them when the screen only suggests 
   } finally { await f.cleanup(); }
 });
 
+test('a conflicting GPU selection stays visible until the person explicitly chooses roles (#10912)', async () => {
+  const f = nativeFixture();
+  try {
+    await f.control.refresh(true);
+    const path = join(f.repo, 'strata-iq2_xs.json');
+    const saved = () => JSON.parse(readFileSync(path, 'utf8'));
+    const roles = { 0: 'helper', 1: 'main' };
+    writeFileSync(path, JSON.stringify({ ...saved(), gpu: 0, gpu_order: 'as_given', gpu_roles: roles, gpus_asked: true }));
+    const row = (await f.control.refresh(true)).installed.models.find(m => m.model === 'iq2_xs');
+    assert.equal(row.gpu, 0);
+    assert.equal(row.gpuOrder, 'as_given');
+    assert.deepEqual(row.gpuRoles, roles);
+
+    const kept = await load(f, { gpus: [0, 1], gpusFromRecommendation: true });
+    assert.equal(kept.state, 'done', kept.error);
+    assert.deepEqual(f.control.resolveInstance(kept.result.instanceId).gpus, [0]);
+    assert.equal(saved().gpu, 0);
+    assert.deepEqual(saved().gpu_roles, roles);
+    await f.control.unload(kept.result.instanceId);
+
+    const picked = await load(f, { gpuRoles: roles });
+    assert.equal(picked.state, 'done', picked.error);
+    assert.deepEqual(f.control.resolveInstance(picked.result.instanceId).gpus, [0, 1]);
+    assert.deepEqual(saved().gpu, [0, 1]);
+    assert.equal(saved().gpu_order, 'as_given');
+    assert.deepEqual(saved().gpu_roles, roles);
+  } finally { await f.cleanup(); }
+});
+
 test('roles that make no sense are refused with a plain line', async () => {
   const f = nativeFixture();
   try {
