@@ -1889,6 +1889,71 @@ static bool test_mmproj_gguf() {
     return pass;
 }
 
+#if !defined(STRATA_USE_HIP)
+// Test the score-only interface directly. A single nonzero BF16 component
+// per head gives an independent reference, including negative dot products.
+static bool test_dsa_score_tiles() {
+    if (!nc_device_has_bf16_tc(0)) return true;
+    constexpr int H = 4, D = 128, rows = 32, depth = 65537;
+    const float scale = 1.0f / std::sqrt(float(H * D));
+    std::vector<uint16_t> q(rows * H * D), w(rows * H), k(depth * D);
+    std::vector<float> scores(rows * depth);
+    for (int r = 0; r < rows; ++r) {
+        for (int h = 0; h < H; ++h) {
+            const int d = (r * 13 + h * 37) % D;
+            q[(r * H + h) * D + d] = f32_to_bf16(float((r + h) % 4 + 1));
+            w[r * H + h] = f32_to_bf16(float(h + 1) * (r % 2 ? -0.5f : 0.25f));
+        }
+    }
+    for (int c = 0; c < depth; ++c)
+        for (int d = 0; d < D; ++d)
+            k[c * D + d] = f32_to_bf16(float((c * 19 + d * 17) % 31 - 15) / 8.0f);
+
+    __nv_bfloat16 *dq = nullptr, *dw = nullptr, *dk = nullptr;
+    float* ds = nullptr;
+    bool ok = cudaMalloc(&dq, 2 * q.size()) == cudaSuccess &&
+              cudaMalloc(&dw, 2 * w.size()) == cudaSuccess &&
+              cudaMalloc(&dk, 2 * k.size()) == cudaSuccess &&
+              cudaMalloc(&ds, sizeof(float) * scores.size()) == cudaSuccess &&
+              cudaMemcpy(dq, q.data(), 2 * q.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(dw, w.data(), 2 * w.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(dk, k.data(), 2 * k.size(), cudaMemcpyHostToDevice) == cudaSuccess;
+    // Both sides of the grid-order boundary, plus partial query and key tiles.
+    const int cases[][2] = {{16, 16}, {17, 83}, {31, 4095}, {32, 65536}, {32, 65537}};
+    for (const auto& shape : cases) {
+        const int t = shape[0], ld = shape[1], start = ld - t;
+        const size_t bytes = size_t(t) * ld * sizeof(float);
+        if (!ok || cudaMemset(ds, 0xff, bytes) != cudaSuccess) { ok = false; break; }
+        nc_dsa_indexer_topk(dq, dw, dk, ds, nullptr, start, t, H, D, 2048,
+                            nullptr, nullptr, true, true);
+        if (cudaGetLastError() != cudaSuccess ||
+            cudaMemcpy(scores.data(), ds, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            ok = false;
+            break;
+        }
+        for (int r = 0; ok && r < t; ++r) {
+            for (int c = 0; c < ld; ++c) {
+                const float v = scores[size_t(r) * ld + c];
+                float expected = 0.0f;
+                for (int h = 0; h < H; ++h) {
+                    const int d = (r * 13 + h * 37) % D;
+                    const float dot = bf16_to_f32(q[(r * H + h) * D + d]) * bf16_to_f32(k[c * D + d]);
+                    expected = std::fma(bf16_to_f32(w[r * H + h]) * scale, std::max(dot, 0.0f), expected);
+                }
+                if (c > start + r ? !std::isnan(v) : (!std::isfinite(v) || std::abs(v - expected) > 3e-6f)) {
+                    std::fprintf(stderr, "DSA scores: T=%d ld=%d r=%d c=%d got=%g expected=%g\n", t, ld, r, c, v, expected);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+    cudaFree(ds); cudaFree(dk); cudaFree(dw); cudaFree(dq);
+    std::printf("[%s] DSA score-only BF16 reference and causal mask\n", ok ? "PASS/CHECK" : "FAIL");
+    return ok;
+}
+#endif
+
 static bool test_dsa_indexer_tc_parity() {
     int cc_major = 0;
     cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
@@ -3184,6 +3249,9 @@ int main() {
     ok &= test_gumbel_top_draw_clamp();
     ok &= test_mxfp4_tc_grouped_parity();
     ok &= test_mmproj_gguf();
+#if !defined(STRATA_USE_HIP)
+    ok &= test_dsa_score_tiles();
+#endif
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dense_bf16_prefill_cache();
     ok &= test_dsa_kv_quant_parity();
