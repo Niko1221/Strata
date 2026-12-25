@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <utility>
+#include <type_traits>
 
 namespace strata::glimmer::sycl_kernels::w2_norm {
 
@@ -81,8 +82,9 @@ W2N_FN float hsum32(es::simd<float, 32> v) {
     return static_cast<float>(d[0]) + static_cast<float>(d[1]);
 }
 
-// Quantize 32 floats in register -> 1 Q81BlockRaw (36 bytes: fp16 d, fp16 s, int8[32] qs)
-W2N_FN void quant32_store_q81(es::simd<float, 32> v, Q81BlockRaw* dst) {
+// Use the same Q8_1 arithmetic for raw blocks and Q4_K input tiles.
+template <typename Block>
+W2N_FN void quant32_store_q81(es::simd<float, 32> v, Block* dst, int row = 0) {
     const float amax = es::hmax<float>(es::abs(v));
     const float sum = hsum32(v);
     float d = amax * (1.0f / 127.0f);
@@ -97,10 +99,20 @@ W2N_FN void quant32_store_q81(es::simd<float, 32> v, Q81BlockRaw* dst) {
         qi = es::max<int>(es::min<int>(qi, 127), -127);
         qb = es::convert<int8_t>(qi);
     }
-    dst->d_bits = f32_to_fp16_clamped_bits(d);
-    dst->s_bits = f32_to_fp16_clamped_bits(sum);
-    st_vec<uint32_t, 8, 4>(reinterpret_cast<uint8_t*>(dst->qs),
-                           es::simd<uint32_t, 8>(qb.template bit_cast_view<uint32_t>()));
+    const auto db = f32_to_fp16_clamped_bits(d);
+    const auto sb = f32_to_fp16_clamped_bits(sum);
+    if constexpr (std::is_same_v<Block, Q81Tile16>) {
+        // Q4_K consumes only d, s and qs. Preserve the raw block's half round-trip.
+        dst->d[row] = static_cast<float>(sycl::bit_cast<sycl::half>(db));
+        dst->s[row] = static_cast<float>(sycl::bit_cast<sycl::half>(sb));
+        st_vec<uint32_t, 8, 4>(reinterpret_cast<uint8_t*>(dst->qs + row * 8),
+                               es::simd<uint32_t, 8>(qb.template bit_cast_view<uint32_t>()));
+    } else {
+        dst->d_bits = db;
+        dst->s_bits = sb;
+        st_vec<uint32_t, 8, 4>(reinterpret_cast<uint8_t*>(dst->qs),
+                               es::simd<uint32_t, 8>(qb.template bit_cast_view<uint32_t>()));
+    }
 }
 
 W2N_FN es::simd<float, 256> ld256_f32(const float* p) {

@@ -40,6 +40,13 @@ void launch_residual_rmsnorm(sycl::queue& q, float* res, const float* branch,
                              const float* post_w, const float* next_w, float* out_norm,
                              int T, int n_embd, float post_eps, float pre_eps,
                              VerifyWindow verify = {});
+// Target Q4_K only. The packed tile omits the half-block sums and split-16 storage.
+void launch_bmg_residual_f32_16(sycl::queue& q, float* res, const float* branch,
+                                const float* post_w, const float* next_w, float* dst,
+                                float post_eps, float pre_eps,
+                                VerifyWindow verify = {});
+void launch_bmg_q4k_pack16(sycl::queue& q, const float* input, const float* up, Q81Tile16* tiles,
+                           VerifyWindow verify = {});
 void launch_bmg_q4k_linear16(sycl::queue& q, const void* weights, const Q81Tile16* tiles,
                              float* out, int K, int N, const sycl_rt::SyclIqTables& tbl);
 
@@ -78,7 +85,7 @@ void launch_qk_norm_rope_kv_paged(sycl::queue& q, KvCacheFmt fmt,
 // ---- Attention Suite (Solo Split-KV Decode/Verify, Tiled Prefill, DFlash GQA-4, Paged C1..C64) ----
 
 // Optional BMG scratch holds two FP32 planes of length * 256 elements from
-// position first.
+// position first. Direct Q4_K tiles cover all 16 rows of a 4096-wide output.
 void launch_solo_attention(sycl::queue& q, KvCacheFmt fmt,
                            const float* q_buf, const void* cache_k, const void* cache_v,
                            float* out, float* part_o, float* part_m, float* part_l,
@@ -86,7 +93,7 @@ void launch_solo_attention(sycl::queue& q, KvCacheFmt fmt,
                            int sw_win, int kv_cap, float scale, int num_splits,
                            const float* fused_attn_gate = nullptr,
                            Q81BlockRaw* fused_out_q8_1 = nullptr,
-                           float* stage = nullptr, int first = 0, int length = 0);
+                           float* stage = nullptr, int first = 0, int length = 0, Q81Tile16* tiles = nullptr);
 
 void launch_dflash_attention_fp16(sycl::queue& q,
                                   const float* q_buf, const void* cache_k, const void* cache_v,
@@ -229,6 +236,7 @@ bool launch_w2_rmsnorm_q8_1(sycl::queue& q, const float* x, const float* w, floa
 bool launch_w2_residual_rmsnorm_q8_1(sycl::queue& q, float* res, const float* branch,
                                      const float* post_w, const float* next_w, float* out_norm,
                                      Q81BlockRaw* out_q8, int T, int n_embd, float post_eps, float pre_eps);
+bool launch_w2_q4k_pack16(sycl::queue& q, const float* input, const float* up, Q81Tile16* tiles);
 bool launch_w2_quantize_q8_1(sycl::queue& q, const float* x, Q81BlockRaw* y, int n_total);
 bool launch_w2_swiglu_quant_q8_1(sycl::queue& q, float* gate_io, const float* up,
                                  Q81BlockRaw* y_q8, int n_total, bool write_f32);

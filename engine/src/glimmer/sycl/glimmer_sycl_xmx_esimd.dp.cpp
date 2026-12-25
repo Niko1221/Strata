@@ -2928,6 +2928,28 @@ bool launch_w2_residual_rmsnorm_q8_1(sycl::queue& q, float* res, const float* br
     return w2_norm::try_launch_residual_rmsnorm_q8_1(q, res, branch, post_w, next_w, out_norm, out_q8, T, n_embd, post_eps, pre_eps);
 }
 
+bool launch_w2_q4k_pack16(sycl::queue& q, const float* input, const float* up, Q81Tile16* tiles) {
+    if (!w2_norm::w2_norm_enabled()) return false;
+    const int nblks = (up ? 19968 : 6656) / 32;
+    constexpr int WG = 32;
+    q.parallel_for<class KW2Q4KPack16>(sycl::nd_range<1>(16 * nblks, WG),
+#if GLIMMER_W2N_GRF_PROPS
+        sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>},
+#endif
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            const int id = it.get_global_linear_id();
+            const int row = id & 15, b = id >> 4;
+            const int i = (row * nblks + b) * 32;
+            auto v = w2_norm::ld_cached<float, 32>(reinterpret_cast<const uint8_t*>(input + i));
+            if (up) {
+                auto u = w2_norm::ld_cached<float, 32>(reinterpret_cast<const uint8_t*>(up + i));
+                v = (v / (1.0f + es::exp(-v))) * u;
+            }
+            w2_norm::quant32_store_q81(v, tiles + b, row);
+        });
+    return true;
+}
+
 bool launch_w2_quantize_q8_1(sycl::queue& q, const float* x, Q81BlockRaw* y, int n_total) {
     return w2_norm::try_launch_quantize_q8_1(q, x, y, n_total);
 }
