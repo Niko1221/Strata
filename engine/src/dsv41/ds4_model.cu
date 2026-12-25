@@ -1482,6 +1482,10 @@ struct Model::Impl {
     uint8_t* h_eg = nullptr;          // the window's Engram rows: [engram layer][token] of [cols][hd] then the scales
     // the Engram rows' reader (its own threads and file handles), the rows already fetched, the window's batches (one
     // an Engram layer: asked for when the window's tokens are known, collected right before that layer)
+    EgRamStore eg_ram;
+    std::vector<EgRamLayer> eg_ram_layers;
+    int eg_ram_mode = 0;        // 0=off (pread+cache), 1=lazy mmap, 2=eager anon NUMA+THP/1G, 3=eager file mmap prefault
+    bool eg_ram_locked = false; // true iff DS4_ENGRAM_MLOCK=1 succeeded
     EgReader eg_io;
     EgRowCache eg_cache;
     std::mutex eg_cache_mu;
@@ -2143,7 +2147,8 @@ struct Model::Impl {
         quit.store(true);
         if (warm_bg.joinable()) warm_bg.join();   // (the warm-up uses the BLAS handles destroyed below)
         warm_end();
-        eg_io.stop();   // (its threads write into h_eg)
+        eg_io.stop();   // (its threads write into h_eg and read eg_ram)
+        eg_ram.clear();
         for (auto& w : workers) w->stop();
         for (size_t i = 0; i < chunks.size(); ++i)
             if (chunks[i] && chunks[i]->blas) {
@@ -3771,9 +3776,135 @@ struct Model::Impl {
 #endif
             if (const char* e = std::getenv("DS4_ENGRAM_THREADS")) nth = std::max(1, std::atoi(e));
             const uint64_t avail = ram_avail();
-            uint64_t mb = avail == ~uint64_t{0} ? 64 : std::min<uint64_t>(256, std::max<uint64_t>(16, (avail >> 20) / 64));
-            if (const char* e = std::getenv("DS4_ENGRAM_CACHE_MB")) mb = std::strtoull(e, nullptr, 10);
-            eg_cache.init((size_t) ((mb << 20) / row), row);
+            int req_eg_ram = 0;
+            if (const char* e = std::getenv("DS4_ENGRAM_RAM")) req_eg_ram = std::atoi(e);
+            else if (const char* e = std::getenv("STRATA_DS4_ENGRAM_RAM")) req_eg_ram = std::atoi(e);
+            bool want_mlock = false;
+            if (const char* e = std::getenv("DS4_ENGRAM_MLOCK")) want_mlock = std::atoi(e) != 0;
+            else if (const char* e = std::getenv("STRATA_DS4_ENGRAM_MLOCK")) want_mlock = std::atoi(e) != 0;
+            double margin_gib = 32.0;
+            if (const char* e = std::getenv("DS4_ENGRAM_RAM_MARGIN_GB")) margin_gib = std::max(0.0, std::atof(e));
+            const uint64_t margin_bytes = (uint64_t) (margin_gib * (double) (1ull << 30));
+
+            eg_ram.clear();
+            eg_ram_layers.clear();
+            eg_ram_mode = 0;
+            eg_ram_locked = false;
+            if (req_eg_ram > 0) {
+                uint64_t total_eg_bytes = 0;
+                bool meta_ok = (size_t) pk.eg_layers == g.eg_layers.size() && (size_t) pk.eg_layers == eg_fmt.size();
+                for (int li = 0; li < pk.eg_layers && meta_ok; ++li) {
+                    const std::string P = "layers." + std::to_string(g.eg_layers[(size_t) li]) + ".engram.embed.";
+                    const Tensor* tw = pk.get(P + "weight");
+                    const int fmt = eg_fmt[(size_t) li];
+                    const Tensor* ts = fmt == 3 ? pk.get(P + "scale") : nullptr;
+                    if (tw == nullptr || tw->bytes == 0 || (fmt == 3 && (ts == nullptr || ts->bytes == 0))) {
+                        meta_ok = false;
+                        break;
+                    }
+                    total_eg_bytes += tw->bytes + (ts != nullptr ? ts->bytes : 0ull);
+                }
+                if (!meta_ok) {
+                    std::fprintf(stderr, "ds4: DS4_ENGRAM_RAM=%d skipped: missing Engram tensor metadata; falling back to pread + row cache\n",
+                                 req_eg_ram);
+                } else if (avail == ~uint64_t{0} || avail <= margin_bytes || avail - margin_bytes < total_eg_bytes) {
+                    std::fprintf(stderr, "ds4: DS4_ENGRAM_RAM=%d skipped: Engram tables %.2f GiB + %.0f GiB margin exceed %.2f GiB available RAM; falling back to pread + row cache\n",
+                                 req_eg_ram, (double) total_eg_bytes / (double) (1ull << 30), margin_gib,
+                                 avail == ~uint64_t{0} ? 0.0 : (double) avail / (double) (1ull << 30));
+                } else {
+                    std::string ram_err, lock_warn;
+                    bool map_ok = true;
+                    const bool anon_mode = (req_eg_ram == 2);
+                    bool anon_lock_ok = want_mlock;
+                    int anon_numa = 0;
+                    bool anon_thp = false;
+                    const int64_t t_ram0 = now_ns();
+                    eg_ram_layers.reserve((size_t) pk.eg_layers);
+                    for (int li = 0; li < pk.eg_layers && map_ok; ++li) {
+                        const std::string P = "layers." + std::to_string(g.eg_layers[(size_t) li]) + ".engram.embed.";
+                        const Tensor* tw = pk.get(P + "weight");
+                        const int fmt = eg_fmt[(size_t) li];
+                        const Tensor* ts = fmt == 3 ? pk.get(P + "scale") : nullptr;
+                        EgRamLayer lay;
+                        lay.fmt = fmt;
+                        lay.w_row_bytes = (uint32_t) (fmt == 0 ? pk.eg_hd / 32 * 33
+                                                    : fmt == 1 ? pk.eg_hd / 256 * 210
+                                                    : fmt == 2 ? pk.eg_hd / 32 * 18
+                                                    : fmt == 4 ? pk.eg_hd * 2
+                                                    : fmt == 5 ? pk.eg_hd / 32 * 34
+                                                               : pk.eg_hd);
+                        lay.s_row_bytes = fmt == 3 ? (uint32_t) (pk.eg_hd / 32) : 0u;
+                        lay.w_ptr = anon_mode
+                                        ? eg_ram.load_anon_range(pk.file_path((size_t) tw->file), tw->file, tw->off,
+                                                                 tw->bytes, nth, want_mlock, anon_lock_ok, lock_warn,
+                                                                 ram_err, &anon_numa, &anon_thp)
+                                        : eg_ram.map_range(pk.file_path((size_t) tw->file), tw->file, tw->off,
+                                                           tw->bytes, ram_err);
+                        lay.w_bytes = tw->bytes;
+                        if (lay.w_ptr == nullptr) { map_ok = false; break; }
+                        lay.n_rows = lay.w_row_bytes > 0 ? lay.w_bytes / lay.w_row_bytes : 0;
+                        if (fmt == 3) {
+                            bool s_thp = false;
+                            lay.s_ptr = anon_mode
+                                            ? eg_ram.load_anon_range(pk.file_path((size_t) ts->file), ts->file, ts->off,
+                                                                     ts->bytes, nth, want_mlock, anon_lock_ok, lock_warn,
+                                                                     ram_err, nullptr, &s_thp)
+                                            : eg_ram.map_range(pk.file_path((size_t) ts->file), ts->file, ts->off,
+                                                               ts->bytes, ram_err);
+                            lay.s_bytes = ts->bytes;
+                            if (lay.s_ptr == nullptr) { map_ok = false; break; }
+                            lay.n_rows = std::min(lay.n_rows, lay.s_row_bytes > 0 ? lay.s_bytes / lay.s_row_bytes : 0);
+                        }
+                        eg_ram_layers.push_back(lay);
+                    }
+                    if (!map_ok) {
+                        eg_ram.clear();
+                        eg_ram_layers.clear();
+                        std::fprintf(stderr, "ds4: DS4_ENGRAM_RAM=%d fallback (%s); using pread + row cache\n",
+                                     req_eg_ram, ram_err.c_str());
+                    } else if (anon_mode) {
+                        eg_ram_mode = 2;
+                        eg_ram_locked = anon_lock_ok;
+                        const double sec = std::max(1e-6, (double) (now_ns() - t_ram0) / 1e9);
+                        const double gib = (double) eg_ram.total_bytes() / (double) (1ull << 30);
+                        if (want_mlock && !lock_warn.empty()) {
+                            std::fprintf(stderr, "ds4: DS4_ENGRAM_MLOCK=1 warning (%s); continuing unlocked in RAM\n",
+                                         lock_warn.c_str());
+                        }
+                        std::fprintf(stderr, "ds4: Engram RAM active (DS4_ENGRAM_RAM=2 anon NUMA+THP, %.2f GiB across %zu ranges loaded in %.2fs @ %.2f GiB/s, numa=%d, asym=%zu, huge1g=%zu, thp=%s, mlock=%s, avail %.1f GiB, margin %.0f GiB)\n",
+                                     gib, eg_ram.range_count(), sec, gib / sec, anon_numa, eg_ram.numa_balanced_ranges(),
+                                     eg_ram.huge1g_ranges(), anon_thp ? "on" : "off", eg_ram_locked ? "on" : "off",
+                                     (double) avail / (double) (1ull << 30), margin_gib);
+                    } else {
+                        eg_ram_mode = req_eg_ram >= 3 ? 3 : 1;
+                        if (eg_ram_mode >= 3 || want_mlock) {
+                            double pf_sec = 0.0, pf_gibps = 0.0;
+                            int pf_numa = 0;
+                            eg_ram.prefault_and_lock(nth, want_mlock, eg_ram_locked, lock_warn, &pf_sec, &pf_gibps, &pf_numa);
+                            eg_ram_mode = 3;
+                            if (want_mlock && !lock_warn.empty()) {
+                                std::fprintf(stderr, "ds4: DS4_ENGRAM_MLOCK=1 warning (%s); continuing unlocked in RAM\n",
+                                             lock_warn.c_str());
+                            }
+                            std::fprintf(stderr, "ds4: Engram RAM active (DS4_ENGRAM_RAM=3 file-mmap prefault, %.2f GiB across %zu ranges resident in %.2fs @ %.2f GiB/s, numa_interleave=%d, mlock=%s, avail %.1f GiB, margin %.0f GiB)\n",
+                                         (double) eg_ram.total_bytes() / (double) (1ull << 30), eg_ram.range_count(),
+                                         pf_sec, pf_gibps, pf_numa, eg_ram_locked ? "on" : "off",
+                                         (double) avail / (double) (1ull << 30), margin_gib);
+                        } else {
+                            std::fprintf(stderr, "ds4: Engram RAM active (DS4_ENGRAM_RAM=1 mmap zero-syscall, %.2f GiB across %zu ranges, avail %.1f GiB, margin %.0f GiB)\n",
+                                         (double) eg_ram.total_bytes() / (double) (1ull << 30), eg_ram.range_count(),
+                                         (double) avail / (double) (1ull << 30), margin_gib);
+                        }
+                    }
+                }
+            }
+
+            uint64_t mb = 0;
+            if (eg_ram_mode == 0) {
+                mb = avail == ~uint64_t{0} ? 64 : std::min<uint64_t>(256, std::max<uint64_t>(16, (avail >> 20) / 64));
+                if (const char* e = std::getenv("DS4_ENGRAM_CACHE_MB")) mb = std::strtoull(e, nullptr, 10);
+                eg_cache.init((size_t) ((mb << 20) / row), row);
+            }
             std::vector<std::string> paths;
             paths.reserve(pk.files.size());
             for (size_t i = 0; i < pk.files.size(); ++i) paths.push_back(pk.file_path(i));
@@ -3783,7 +3914,7 @@ struct Model::Impl {
             // ones (off by default: -8% on a 4K prompt here; DS4_EG_DIRECT=1 turns it on)
             std::vector<char> eg_direct(pk.files.size(), 0);
 #if defined(_WIN32)
-            if (pk.gguf && std::getenv("DS4_EG_DIRECT") != nullptr && std::atoi(std::getenv("DS4_EG_DIRECT")) != 0) {
+            if (eg_ram_mode == 0 && pk.gguf && std::getenv("DS4_EG_DIRECT") != nullptr && std::atoi(std::getenv("DS4_EG_DIRECT")) != 0) {
                 std::vector<char> eg_file(pk.files.size(), 0), other(pk.files.size(), 0);
                 for (const auto& kt : pk.t)
                     if (kt.second.file >= 0 && (size_t) kt.second.file < pk.files.size())
@@ -3802,7 +3933,7 @@ struct Model::Impl {
 #endif
             eg_io.start(paths, nth, eg_direct);
             for (int li = 0; li < pk.eg_layers; ++li) eg_win.emplace_back(new EgBatch());
-            if (o.verbose)
+            if (o.verbose && eg_ram_mode == 0)
                 std::fprintf(stderr, "ds4: Engram rows read on %d threads, issued with the tokens, collected before "
                                      "their layer; row cache %llu MB (%zu rows, stride %zu B)\n",
                              nth, (unsigned long long) mb, eg_cache.capacity(), eg_rb);
@@ -8566,6 +8697,64 @@ struct Model::Impl {
         const int cols = (pk.eg_ngram - 1) * pk.eg_heads, hd = pk.eg_hd;
         const size_t per = (size_t) cols * (eg_rb + hd / 32);
         b.clear();
+        if (eg_ram_mode > 0 && (size_t) li < eg_ram_layers.size()) {
+            const EgRamLayer& lay = eg_ram_layers[(size_t) li];
+            uint8_t* dst_base = dst != nullptr ? dst : h_eg + (size_t) li * eg_cap * per;
+            const bool inline_now = (eg_ram_mode >= 2 && T <= 32);
+            const int64_t t_start = now_ns();
+            int64_t row_n = 0;
+            if (!inline_now) {
+                b.ram_mode = true;
+                b.ram_layer = &lay;
+                b.ram_dst = dst_base;
+                b.ram_per = per;
+                b.ram_eg_rb = eg_rb;
+                b.ram_cols = cols;
+                b.ram_hd = hd;
+                b.ram_ids.assign((size_t) T * (size_t) cols, -1);
+            }
+            for (int t = 0; t < T; ++t) {
+                const int64_t p = rows != nullptr ? rows->rpos[t] : p0 + t;
+                const std::vector<int32_t>& ct = rows != nullptr ? sqs[(size_t) rows->rseq[t]].ctoks : ctoks;
+                uint8_t* rd0 = dst_base + (size_t) t * per;
+                uint8_t* scales = rd0 + (size_t) cols * eg_rb;
+                if (ct[(size_t) p] < 0) {
+                    std::memset(rd0, 0, per);
+                    continue;
+                }
+                int64_t prod[8];
+                bool blocked = false;
+                for (int s = 0; s < pk.eg_ngram; ++s) {
+                    blocked = blocked || p < s || ct[(size_t) (p - s)] < 0;
+                    const int64_t tk = blocked ? pk.eg_pad : ct[(size_t) (p - s)];
+                    prod[s] = tk * pk.eg_mult[(size_t) li * pk.eg_ngram + s];
+                }
+                int64_t rolling = prod[0];
+                for (int n = 1; n < pk.eg_ngram; ++n) {
+                    rolling ^= prod[n];
+                    for (int h = 0; h < pk.eg_heads; ++h) {
+                        const int c = (n - 1) * pk.eg_heads + h;
+                        const int64_t id = rolling % pk.eg_primes[(size_t) li * cols + c] + pk.eg_off[(size_t) li * cols + c];
+                        ++row_n;
+                        if (inline_now) {
+                            eg_ram_copy_row(lay, id, rd0 + (size_t) c * eg_rb, scales + (size_t) c * (hd / 32), eg_rb, hd);
+                        } else {
+                            b.ram_ids[(size_t) t * (size_t) cols + (size_t) c] = id;
+                        }
+                    }
+                }
+            }
+            eg_rows_n += row_n;
+            eg_hits_n += row_n;
+            if (inline_now) {
+                eg_io_ns += now_ns() - t_start;
+                b.live = false;
+                b.post.store(2, std::memory_order_release);
+            } else {
+                eg_io.submit_ram(b);
+            }
+            return;
+        }
         b.reads.reserve((size_t) T * cols);
         const std::string P = "layers." + std::to_string(g.eg_layers[(size_t) li]) + ".engram.embed.";
         const Tensor* tw = pk.get(P + "weight");
@@ -8654,6 +8843,18 @@ struct Model::Impl {
         if (b.post.load(std::memory_order_acquire) == 2) return;
         const int64_t t0 = now_ns();
         eg_io.wait(b);
+        if (b.ram_mode) {
+            int want = 0;
+            if (b.post.compare_exchange_strong(want, 1, std::memory_order_acq_rel)) {
+                eg_io_ns += b.t1.load() - b.t0;
+                b.live = false;
+                b.post.store(2, std::memory_order_release);
+            } else {
+                while (b.post.load(std::memory_order_acquire) != 2) std::this_thread::yield();
+            }
+            eg_wait_ns += now_ns() - t0;
+            return;
+        }
         int want = 0;
         if (b.post.compare_exchange_strong(want, 1, std::memory_order_acq_rel)) {
             const int hd = pk.eg_hd;
