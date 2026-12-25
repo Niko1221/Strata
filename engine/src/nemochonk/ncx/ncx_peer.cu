@@ -355,7 +355,10 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
         PCK(cudaHostAlloc((void**)&h_ret_, sz_y_, cudaHostAllocPortable));
     }
     // direct-mode mailbox (pinned, mapped, visible to both cards) and the per-card call counters
-    direct_ = !pool;  // pool classification synchronizes the host, so never poll a mailbox
+    direct_ = !pool;  // pool classification synchronizes the host, so default off for pool; NCX_PEER_POOL_DIRECT=1 opts in
+    if (pool) {
+        if (const char* v = std::getenv("NCX_PEER_POOL_DIRECT")) if (std::atoi(v) != 0) direct_ = true;
+    }
     if (const char* v = std::getenv("NCX_PEER_DIRECT")) if (!std::atoi(v)) direct_ = false;
     if (tmax < kDirectMaxT) direct_ = false;
     timing_ = std::getenv("NCX_PEER_TIME") != nullptr;
