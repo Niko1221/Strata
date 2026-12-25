@@ -5698,6 +5698,7 @@ class Service:
             self.stop_ids = set(self.stop_ids) | dsv41_kind.end_ids(tokenizer)
             if isinstance(engine, StrataEngine):
                 engine._model_eos_ids = self.stop_ids.copy()
+            self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + dsv41_kind.literal_tags(tokenizer))
         if self.hy4:
             self.stop_ids |= hy4_kind.end_ids(tokenizer)
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + hy4_kind.literal_tags(tokenizer))
@@ -5751,6 +5752,7 @@ class Service:
             self.parser_cls = dsml.DsmlOutputParser
             self._force_text = dsml.to_dsml_force
             self.stop_ids = set(self.stop_ids) | dsv41_kind.end_ids(self.tok)
+            self.literals = literal_tags(list(getattr(self.tok, "control_tokens", ())) + dsv41_kind.literal_tags(self.tok))
         if family == "nemochonk":
             self.think_end = nemochonk_dialect.THINK_CLOSE
         import serve.frontend as _frontend

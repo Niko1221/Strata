@@ -154,6 +154,15 @@ def refuse(engine, req: dict) -> None:
         raise ValueError(REFUSED["logit_bias"])
 
 
+def literal_tags(tokenizer) -> list[str]:
+    """The texts of DeepSeek-V4.1's type-4 (user-defined) special tokens (`｜DSML｜`, `<dsml:`, `</dsml:`,
+    and on HF tokenizer.json loads `<｜User｜>`, `<｜Assistant｜>`, etc.): written inside a message they stay
+    plain text instead of injecting special token IDs."""
+    types = getattr(tokenizer, "token_types", None) or []
+    toks = getattr(tokenizer, "tokens", None) or []
+    return [toks[i] for i, ty in enumerate(types) if ty == 4 and i < len(toks)]
+
+
 def end_ids(tokenizer) -> set[int]:
     ids = {fam.EOS_ID}
     for text in END_TEXTS:
