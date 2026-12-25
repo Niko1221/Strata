@@ -7,7 +7,7 @@ const { code } = await transform(await readFile(new URL('../src/lib/chat-attach-
 const { uploadChatFile, FILE_ACCEPT } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
 
 test('the file dialog lists PDFs and text on Linux: the types sit next to the extensions (#3838)', () => {
-  for (const t of ['image/*', 'application/pdf', 'text/*', '.pdf', '.md']) assert.ok(FILE_ACCEPT.split(',').includes(t), t);
+  for (const t of ['image/*', 'application/pdf', 'text/*', '.pdf', '.md', '.rpy']) assert.ok(FILE_ACCEPT.split(',').includes(t), t);
 });
 test('a PDF is sent to the chat folder through the upload route and named back', async () => {
   let seen;
