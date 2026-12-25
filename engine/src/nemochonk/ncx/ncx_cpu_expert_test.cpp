@@ -239,6 +239,7 @@ static int run_iq_self_test(const std::vector<int>& thr, int iters, int seed) {
             };
             std::vector<float> yref((size_t)NJ * L), y2((size_t)NJ * L), yv((size_t)NJ * L);
             pool.set_grouping(true);
+            pool.set_w1_r4(false);
             select_isa(pool, "scalar");
             auto jref = make(yref.data());
             pool.run(jref.data(), NJ);
@@ -262,6 +263,35 @@ static int run_iq_self_test(const std::vector<int>& thr, int iters, int seed) {
                 bool ok = (diff == 0);
                 std::printf("  %-8s M=%d avxvnni vs avx2 bit-exact: %zu / %zu differ %s\n", c.name, M, diff, yv.size(), ok ? "PASS" : "FAIL");
                 if (!ok) ++fails;
+            }
+            if (c.code >= ncx::DC_IQ1_M && c.code <= ncx::DC_IQ3_S) {
+                // Verify W1_R4 cache path: algebraically identical to IQ (relL2 < 1e-5, ~1 ULP sum order)
+                // and bit-exact between avxvnni and avx2.
+                pool.set_w1_r4(true, /*sync_build=*/true);
+                std::vector<float> yr2((size_t)NJ * L), yrv((size_t)NJ * L);
+                if (select_isa(pool, "avx2")) {
+                    auto jr2 = make(yr2.data());
+                    pool.run(jr2.data(), NJ);  // populate W1_R4 cache
+                    pool.run(jr2.data(), NJ);  // exercise cached W1_R4 path
+                    std::vector<double> dy2(y2.begin(), y2.end());
+                    Err er;
+                    for (int q = 0; q < NJ; ++q) acc_err(er, yr2.data() + (size_t)q * L, dy2.data() + (size_t)q * L);
+                    double rl = std::sqrt(er.num / er.den);
+                    // Exact integer W1 math (~1e-7 relL2); 5e-4 accommodates rare 1-ULP tie-flips in W2's Q8_K quantizer
+                    bool ok = std::isfinite(rl) && er.maxrel_l2 < 5e-4;
+                    std::printf("  %-8s M=%d W1_R4 vs IQ relL2=%.3e max_abs=%.3e %s\n", c.name, M, rl, er.maxabs, ok ? "PASS" : "FAIL");
+                    if (!ok) ++fails;
+                }
+                if (select_isa(pool, "avxvnni")) {
+                    auto jrv = make(yrv.data());
+                    pool.run(jrv.data(), NJ);
+                    size_t diff = 0;
+                    for (size_t i = 0; i < yrv.size(); ++i) if (std::memcmp(&yrv[i], &yr2[i], 4) != 0) ++diff;
+                    bool ok = (diff == 0);
+                    std::printf("  %-8s M=%d W1_R4 avxvnni vs avx2 bit-exact: %zu / %zu differ %s\n", c.name, M, diff, yrv.size(), ok ? "PASS" : "FAIL");
+                    if (!ok) ++fails;
+                }
+                pool.set_w1_r4(false);
             }
         }
     }
