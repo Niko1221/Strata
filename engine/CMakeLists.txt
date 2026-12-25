@@ -1456,3 +1456,23 @@ option(STRATA_BUILD_DSV41 "Build strata-dsv41: DeepSeek-V4.1-Flash-1214 cleanroo
 if(STRATA_BUILD_DSV41 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41/CMakeLists.txt")
   add_subdirectory(src/dsv41 dsv41)
 endif()
+
+# ---- strata_grammar: --grammar on (tool calls and JSON replies held to their schema; CPU only) ----
+add_library(strata_grammar STATIC src/program/grammar/guard.cpp)
+target_include_directories(strata_grammar PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(strata_grammar PUBLIC cxx_std_17)
+target_link_libraries(strata_grammar PRIVATE strata_warnings)
+if(STRATA_BUILD_TESTS)
+  enable_testing()
+  foreach(_gt grammar_guard_test)
+    add_executable(${_gt} tests/program/${_gt}.cpp)
+    target_link_libraries(${_gt} PRIVATE strata_grammar strata_warnings)
+    add_test(NAME ${_gt} COMMAND ${_gt})
+  endforeach()
+endif()
+
+if(TARGET strata)
+  # --grammar: the serve loop's grammar guard (src/program/grammar); linked here so the GPU engine's
+  # cmake file stays upstream's
+  target_link_libraries(strata PRIVATE strata_grammar)
+endif()

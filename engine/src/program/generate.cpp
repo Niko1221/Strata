@@ -63,6 +63,7 @@
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/swarm_mtp.hpp"
 #include "strata/core/dma_batch.hpp"
+#include "strata/program/grammar/guard.hpp"   // --grammar on
 #include "strata/program/adaptive_range.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/core/device.hpp"
@@ -1504,6 +1505,8 @@ struct Options {
     /// --mtp-q4 (opt-in): the draft layer's projections and draft head from 4-bit copies (fewer bytes per draft
     /// step); head/all need the draft head's subset (--mtp-draft-vocab FILE or rt/draft_vocab.bin) and say so without one
     std::string mtp_q4;   ///< "" (off), all, proj (the projections only) or head (the draft head only)
+    /// --grammar on|off (--serve): a request's "grammar" key is enforced on its decode windows.
+    bool grammar = false;
     /// --mtp-draft-vocab FILE (opt-in): the draft head's token subset from FILE instead of <mtp>/draft_vocab.bin
     std::string mtp_draft_vocab;
     /// --draft dflash2 --draft-model PACK (opt-in, CUDA / HIP): the DFlash2 block drafter for Qwen3.8-Flash-Next (tools/dflash2_pack.py) drafts instead
@@ -4774,6 +4777,14 @@ int main(int argc, char** argv) {
         if (!parsed) {
         if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft")));
         else if (a == "--mtp-max-t") { o.mtp_max_t = std::max(0, std::atoi(next("--mtp-max-t"))); o.mtp_max_t_set = true; }
+        else if (a == "--grammar") {   // --grammar on
+            const std::string v = next("--grammar");
+            if (v != "on" && v != "off") { std::fprintf(stderr, "--grammar: on or off\n"); return 2; }
+            o.grammar = v == "on";
+#if defined(STRATA_GPU_METAL)
+            if (o.grammar) { std::fprintf(stderr, "--grammar on: not on Metal (no masked redraw of a window row)\n"); return 2; }
+#endif
+        }
         else if (a == "--lookup-max-t") o.lookup_max_t = std::max(0, std::atoi(next("--lookup-max-t")));
         else if (a == "--lookup-sizes") o.lookup_sizes = next("--lookup-sizes");
         else if (a == "--lookup-chain") o.lookup_chain = std::clamp(std::atoi(next("--lookup-chain")), 0, 7);
@@ -11201,6 +11212,28 @@ int main(int argc, char** argv) {
     if (wo == nullptr) { std::fprintf(stderr, "strata generate: output.weight is missing\n"); return 1; }
     const int64_t n_vocab = wo->ne1;
 #endif
+    // --grammar on: the token texts the grammar walks, read from the pack's
+    // tokenizer files.  Off (the default): nothing is read and grammar_vocab stays empty.
+    std::optional<strata::program::grammar::PackVocab> grammar_vocab;
+    if (o.serve && o.grammar) {
+        auto slurp = [&](const char* name, std::string& s) {
+            std::ifstream f(std::filesystem::path(o.pack) / "tokenizer" / name, std::ios::binary);
+            s.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+            return f.good() || f.eof();
+        };
+        std::string vj, tj, gerr;
+        std::vector<int32_t> ends;
+        for (int64_t e : o.eos_ids) ends.push_back((int32_t) e);
+        strata::program::grammar::PackVocab pv;
+        if (!slurp("vocab.json", vj) || vj.empty() || !slurp("token_type.json", tj) || tj.empty() ||
+            !strata::program::grammar::vocab_from_pack(vj, tj, (size_t) n_vocab, ends, pv, gerr)) {
+            std::fprintf(stderr, "strata generate: --grammar on: the pack's tokenizer files cannot be read%s%s\n",
+                         gerr.empty() ? "" : ": ", gerr.c_str());
+            return 1;
+        }
+        grammar_vocab = std::move(pv);
+        std::fprintf(stderr, "strata generate: --grammar on: requests with a grammar are held to it on every window\n");
+    }
     strata::core::NativeHead native_head;
     if (!metal_window_slim && !o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
@@ -22047,7 +22080,8 @@ int main(int argc, char** argv) {
             if (cudaGetDevice(&rdev) == cudaSuccess && strata::core::conversation_copy_stream_prewarm(rdev))
                 std::fprintf(stderr, "strata serve: conversation copy stream ready on GPU %d before the first request\n", rdev);
         }
-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+        std::printf("READY %lld stop hold holdb%s\n", (long long) o.max_context,
+                    grammar_vocab ? " grammar" : "");   // "grammar" = --grammar on   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -27293,6 +27327,7 @@ int main(int argc, char** argv) {
             int req_penalty_last_n = 0;
             long long req_pen_from = -1;   // pen_from=N: this request continues one that began at token N (the last token of the original prompt): the penalty window starts there
             std::string req_bias_text;
+            std::string req_grammar_text;   // grammar=<compact JSON> (--grammar on)
             bool req_bias_present = false;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
 #ifdef STRATA_WITH_LOOP
@@ -27398,6 +27433,7 @@ int main(int argc, char** argv) {
                     else if (key == "penalty_freq") req_penalty_freq = fv;
                     else if (key == "penalty_present") req_penalty_present = fv;
                     else if (key == "seed") req_seed = std::strtoull(tok.c_str() + eq + 1, nullptr, 10);
+                    else if (key == "grammar") req_grammar_text = tok.substr(eq + 1);   // --grammar on
                     else if (key == "pcie_frac") { req_pcie_frac = std::clamp((double) fv, 0.0, 1.0); req_pcie_set = true; }
                     else if (key == "spec_min_p") { req_spec_min_p = std::clamp((double) fv, 0.0, 1.0); req_min_p_set = true; }
                     else if (key == "draft") req_draft = tok.substr(eq + 1);
@@ -27489,6 +27525,25 @@ int main(int argc, char** argv) {
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
+            // grammar=<compact JSON> (--grammar on): the request's grammar,
+            // checked on every serial decode window's kept picks.  No key, or --grammar off: gguard stays null and nothing
+            // below changes.  --batch slots are refused (their windows are not checked); --pipeline-windows decodes such a
+            // request serially (pl_serial below).
+            std::unique_ptr<strata::program::grammar::Guard> gguard;
+            if (!req_grammar_text.empty() && grammar_vocab) {
+                std::string gerr;
+                if (o.batch != 0) gerr = "continuous batching is not supported";
+                else if (linear_on) gerr = "linear windows are not supported";
+                else {
+                    gguard = std::make_unique<strata::program::grammar::Guard>(*grammar_vocab);
+                    if (!gguard->begin(req_grammar_text, ids.data(), ids.size(), gerr) || !gguard->on()) gguard.reset();
+                }
+                if (!gerr.empty()) { std::printf("ERR grammar: %s\n", gerr.c_str()); continue; }
+            } else if (!req_grammar_text.empty()) {
+                std::fprintf(stderr, "strata grammar: the request has a grammar but this engine runs with --grammar off; ignored\n");
+            }
+            std::vector<float> grammar_bias;
+            int64_t grammar_resamples = 0;
             // --draft auto: this request's drafter.  Without the DFlash2 drafter loaded every request uses the MTP, as before.
             uint64_t bandit_key = 0;
             if (use_df2 && o.draft_auto) {
@@ -32586,7 +32641,8 @@ int main(int argc, char** argv) {
             const char* pl_serial = !pl_want ? nullptr
                                   : hist_n > 0 ? "repetition penalties (penalty_last_n)"
                                   : mtp.coupled() ? "coupled draft sampling"
-                                  : req_mask ? "a JSON response format (token mask)" : nullptr;
+                                  : req_mask ? "a JSON response format (token mask)"
+                                  : gguard != nullptr ? "a grammar (--grammar on)" : nullptr;
             if (pl_serial != nullptr) {   // said once per reason
                 static std::set<std::string> said;
                 if (said.insert(pl_serial).second)
@@ -33503,10 +33559,10 @@ int main(int argc, char** argv) {
             };
             strata::spec::TreePlan16 srv_tree16{};
             bool srv_have_tree = false;
-            const bool srv_mtp_tree = serve_ubtree_ready && !req_df2 && use_mtp && req_sp.greedy && req_sp.temperature <= 0.0f &&
+            const bool srv_mtp_tree = gguard == nullptr && serve_ubtree_ready && !req_df2 && use_mtp && req_sp.greedy && req_sp.temperature <= 0.0f &&
                                       hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr &&
                                       strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_TREE", true);
-            const bool srv_ubtree_req = !batch_direct_slot && serve_ubtree_ready && (req_df2 || srv_mtp_tree) && req_sp.greedy && req_sp.temperature <= 0.0f &&
+            const bool srv_ubtree_req = gguard == nullptr && !batch_direct_slot && serve_ubtree_ready && (req_df2 || srv_mtp_tree) && req_sp.greedy && req_sp.temperature <= 0.0f &&
                                         hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr;
             const bool srv_hybrid_mtp = srv_ubtree_req && req_df2 && use_mtp && df2.tree16_mode() &&
                                         strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_HYBRID_MTP", false);
@@ -35067,6 +35123,27 @@ int main(int argc, char** argv) {
                 }
                 if (gm_on) ver.set_token_mask(nullptr, 0);
                 a = strata::core::mask_cut_accepted(outv.data(), a, gm_cut);   // free window: nothing past </think>
+                if (gguard != nullptr && gguard->on()) {
+                    // --grammar on: the first kept pick the grammar refuses is drawn again under its mask, and the
+                    // window ends at that row - the same commit as a draft rejected at row + 1 (rows 0..row have the accepted
+                    // tokens as inputs).  A merged window's rows before T - 1 answer prompt tokens: only its last row is an output.
+                    const int g0 = merged ? T - 1 : 0;
+                    const int miss = gguard->scan(outv.data() + g0, a + 1 - g0);
+                    if (miss >= 0) {
+                        const int row = g0 + miss;
+                        gguard->mask_bias(req_bias, grammar_bias);
+                        int32_t gtok = 0;
+                        if (!ver.resample_row(row, p, grammar_bias, gtok, err)) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                        outv[(size_t) row] = gtok;
+                        a = row;
+                        if (!gguard->take(gtok))
+                            std::fprintf(stderr, "strata grammar: the masked draw at row %d of %d was token %d\n", row, T, (int) gtok);
+                        ++grammar_resamples;
+                    }
+                }
                 if (fol != nullptr && fol_lp != nullptr) {   // rows 0..a have valid logits (their inputs are the accepted tokens)
                     std::vector<int32_t> fol_tg((size_t) a + 1, -1);
                     for (int i = 0; i <= a; ++i) {
@@ -35875,6 +35952,10 @@ int main(int argc, char** argv) {
                     std::printf("T %d\n", (int) pending_token);
                     if (req_logprobs >= 0) print_lp_line(pending_logits, pending_token, req_logprobs, req_allowed);
                 }
+            if (gguard != nullptr)   // --grammar on: stderr only, the DONE line is upstream's
+                std::fprintf(stderr, "strata grammar: %lld windows checked, %lld masked resamples, %.3f ms in grammar code (%.2f us/window)\n",
+                             (long long) gguard->windows(), (long long) grammar_resamples, gguard->ms(),
+                             gguard->windows() > 0 ? gguard->ms() * 1000.0 / (double) gguard->windows() : 0.0);
                 if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
                 std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
                             "experts_streamed=%lld\n",
