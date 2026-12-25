@@ -313,6 +313,7 @@ For testing. All are off unless set; the defaults are described above.
 | `Q4M_DECODE_PAIR=1` | Experimental Qwen4 `.strata` routed experts: share weight unpacking between two tokens that select the same expert in a multi-token decode window |
 | `STRATA_METAL_FUSE=0`, `STRATA_METAL_LAZY_FOLD=0` | Turn off two decode fusions (same tokens, slower) |
 | `STRATA_METAL_GDN_REUSE=1` | Experimental single-sequence decode: retain the final GDN state from verification so a fully accepted window needs no recurrence replay. Uses one extra GDN state buffer per layer |
+| `GLIMMER_METAL_FD=1` | Experimental Muse-Glimmer decode: single-token matrix kernels for M1/M2 GPUs that read the weight codes as half denormals. Checked by a GPU probe when the model loads |
 | `STRATA_METAL_PROMPT_EXPERTS=v3` | The M5 layout for the prompt's expert GEMMs. Fails on an M1 Max, so it is off there (default v2) |
 | `STRATA_METAL_STREAM=1` / `=0` | Stream the experts from the SSD even when the pack fits / never (the default decides by size) |
 | `STRATA_METAL_CONTIG=0` | Streaming: read the model file even when the experts' copy is there |

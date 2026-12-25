@@ -240,8 +240,9 @@ struct MetalMat {
     float nvfp4_scale = 1.0f;
 };
 
-inline int metal_repack_target_qtype(int src_qt) noexcept {
+inline int metal_repack_target_qtype(int src_qt, bool fd) noexcept {
     switch (src_qt) {
+        case 11: return fd ? 55 : 0; // RP_Q3K (112 B/256), only for the T=1 field-denormal kernels
         case 19: case 29: return 50; // RP_Q2 (80 B/256)
         case 16: case 17: case 22: return 51; // RP_Q3 (108 B/256)
         case 21: return 52; // RP_Q4_IQ3S (136 B/256)
@@ -258,8 +259,26 @@ inline uint32_t metal_repack_row_bytes(int qt, int n_in) noexcept {
         case 51: return nsb * 108u;
         case 52: return nsb * 136u;
         case 53: return nsb * 136u;
+        case 55: return nsb * 112u;
         default: return 0u;
     }
+}
+
+// T=1 field-denormal kernels (k_gemv_fd, k_gemv_swiglu_fd): two simdgroups per threadgroup.
+constexpr int kFdSimdgroups = 2;
+constexpr int kFdPairRows = 2; // rows per simdgroup of k_gemv_swiglu_fd
+
+// Rows per simdgroup of k_gemv_fd, chosen by timing 2, 4 and 8 on M1 Pro and M2 Max. 0: matrix not covered.
+inline int metal_fd_rows(int qt, int n_in, int n_out) noexcept {
+    int rows = 0;
+    switch (qt) {
+        case 10: case 12: case 52: case 55: rows = 8; break;
+        case 51: case 53: rows = 4; break;
+        case 23: rows = 2; break;
+        default: return 0;
+    }
+    if (n_out <= 512) rows = 2; // narrow matrices: enough threadgroups for every GPU core
+    return (n_in > 0 && (n_in & 255) == 0 && n_out % rows == 0) ? rows : 0;
 }
 
 inline bool metal_supports_tile_q816(int src_qt) noexcept {
@@ -519,6 +538,7 @@ struct GlimmerEngine::Impl {
     size_t splitk_floats = 0;
     size_t max_w_f16_elems = 0;
     bool use_mps_prefill = false;
+    bool use_fd_gemv = false; // T=1 field-denormal kernels, see probe_fd_gemv
     std::unordered_map<uint64_t, MPSMatrixMultiplication*> mps_mm_cache;
     MetalBuf kv_part_o, kv_part_m, kv_part_l;
     MetalBuf logits_buf;
@@ -694,6 +714,7 @@ struct GlimmerEngine::Impl {
 
         // 3b. Priority-ordered lossless UMA-headroom IQ* -> zero-LUT block repacking (< 0.1s on GPU, 0 quality loss).
         target_gguf_path = opt.target_gguf;
+        use_fd_gemv = probe_fd_gemv();
         repack_iq_weights_on_gpu();
 
         slots.resize(static_cast<size_t>(n_batch_slots));
@@ -936,6 +957,31 @@ struct GlimmerEngine::Impl {
         }
     }
 
+    // GLIMMER_METAL_FD=1 turns the T=1 field-denormal kernels on, provided the GPU keeps half denormals and rounds as
+    // they need. Off by default.
+    bool probe_fd_gemv() {
+        const char* env = std::getenv("GLIMMER_METAL_FD");
+        if (!env || env[0] != '1') return false;
+        constexpr int kN = 1040;
+        MetalBuf bits = ctx.alloc_shared(kN * sizeof(uint16_t));
+        MetalBuf out = ctx.alloc_shared(kN * sizeof(float), true);
+        for (int i = 0; i < kN; ++i) static_cast<uint16_t*>(bits.cpu_ptr)[i] = static_cast<uint16_t>(i);
+        ctx.begin_cmd();
+        id<MTLComputeCommandEncoder> enc = ctx.encoder();
+        [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso("k_fd_probe"))];
+        [enc setBuffer:MetalCtx::as_buf(bits) offset:0 atIndex:0];
+        [enc setBuffer:MetalCtx::as_buf(out) offset:0 atIndex:1];
+        [enc dispatchThreads:MTLSizeMake(kN, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        ctx.commit_and_wait();
+        const float* v = static_cast<const float*>(out.cpu_ptr);
+        bool ok = true;
+        for (int i = 0; i < kN; ++i) ok &= v[i] == static_cast<float>(i < 1024 ? i : nemochonk::iq::kvalues_iq4nl[i & 15]);
+        ctx.free_buf(bits);
+        ctx.free_buf(out);
+        std::fprintf(stderr, "[glimmer-metal] T=1 field-denormal kernels: %s\n", ok ? "on" : "off (GPU probe failed)");
+        return ok;
+    }
+
     void repack_iq_weights_on_gpu() {
         const char* env_off = std::getenv("GLIMMER_IQ_REPACK");
         if (env_off && env_off[0] == '0') return;
@@ -969,7 +1015,7 @@ struct GlimmerEngine::Impl {
                 return;
             }
             if ((m.n_in & 255) != 0) return;
-            const int dst_qt = metal_repack_target_qtype(m.qtype);
+            const int dst_qt = metal_repack_target_qtype(m.qtype, use_fd_gemv);
             if (dst_qt == 0) return;
             const uint32_t rb = metal_repack_row_bytes(dst_qt, m.n_in);
             if (rb == 0) return;
@@ -1022,8 +1068,10 @@ struct GlimmerEngine::Impl {
                 ps.c->mat->buf = ps.dst;
                 ps.c->mat->qtype = ps.c->dst_qt;
                 ps.c->mat->row_bytes = ps.c->new_rb;
-                repacked_entries.push_back(MetalRepackEntry{
-                    ps.c->mat, ps.c->name, ps.old_qt, ps.old_rb, ps.old_bytes, ps.c->new_bytes, ps.c->priority});
+                if (ps.c->dst_qt != 55) { // evicting RP_Q3K would free next to nothing
+                    repacked_entries.push_back(MetalRepackEntry{
+                        ps.c->mat, ps.c->name, ps.old_qt, ps.old_rb, ps.old_bytes, ps.c->new_bytes, ps.c->priority});
+                }
                 ++total_repacked;
                 if (ps.c->is_tile) ++total_tiled;
                 total_delta += ps.c->delta_bytes;
@@ -1034,7 +1082,7 @@ struct GlimmerEngine::Impl {
         for (auto& c : cands) {
             // If TILE_Q8_16 exceeds budget on a medium-RAM Mac, try falling back to compact RP_* for IQ*
             if (c.delta_bytes > budget && c.is_tile && (c.mat->n_in & 255) == 0) {
-                const int rp_qt = metal_repack_target_qtype(c.mat->qtype);
+                const int rp_qt = metal_repack_target_qtype(c.mat->qtype, use_fd_gemv);
                 if (rp_qt != 0) {
                     const uint32_t rb = metal_repack_row_bytes(rp_qt, c.mat->n_in);
                     const size_t nb = static_cast<size_t>(rb) * static_cast<size_t>(c.mat->n_out);
@@ -1147,6 +1195,13 @@ struct GlimmerEngine::Impl {
             add_qt(lw.wgate.qtype); add_qt(lw.wo.qtype);
             add_qt(lw.wffn_gate.qtype); add_qt(lw.wffn_up.qtype); add_qt(lw.wffn_down.qtype);
             ctx.get_pso_fc3("k_gemv_swiglu_pair", lw.wffn_gate.qtype, lw.wffn_up.qtype, 1);
+            if (!use_fd_gemv) continue;
+            for (const MetalMat* m : std::initializer_list<const MetalMat*>{
+                     &lw.wq, &lw.wk, &lw.wv, &lw.wgate, &lw.wo, &lw.wffn_down, &output_weight}) {
+                const int rows = metal_fd_rows(m->qtype, m->n_in, m->n_out);
+                if (rows > 0) ctx.get_pso_fc3("k_gemv_fd", m->qtype, 0, rows);
+            }
+            if (fd_pair(lw.wffn_gate, lw.wffn_up)) ctx.get_pso_fc3("k_gemv_swiglu_fd", lw.wffn_gate.qtype, lw.wffn_up.qtype, kFdPairRows);
         }
         if (df_cfg.enabled) {
             for (const char* name : {
@@ -1353,6 +1408,18 @@ struct GlimmerEngine::Impl {
             return;
         }
 
+        const int fd_rows = (use_fd_gemv && !force_mm && T == 1) ? metal_fd_rows(W.qtype, W.n_in, W.n_out) : 0;
+        if (fd_rows > 0) {
+            id<MTLComputeCommandEncoder> enc = ctx.encoder();
+            [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc3("k_gemv_fd", W.qtype, 0, fd_rows))];
+            [enc setBuffer:MetalCtx::as_buf(W.buf) offset:0 atIndex:0];
+            [enc setBuffer:MetalCtx::as_buf(X) offset:x_byte_off atIndex:1];
+            [enc setBuffer:MetalCtx::as_buf(Y) offset:y_byte_off atIndex:2];
+            [enc setBytes:&a length:sizeof(a) atIndex:3];
+            dispatch_fd(enc, W.n_out, fd_rows);
+            return;
+        }
+
         if (!force_mm && T >= 1 && T <= 4) {
             id<MTLComputeCommandEncoder> enc = ctx.encoder();
             const size_t tgiq = tg_iq_bytes(W.qtype);
@@ -1468,11 +1535,23 @@ struct GlimmerEngine::Impl {
         prof_finish();
     }
 
+    static void dispatch_fd(id<MTLComputeCommandEncoder> enc, int n_out, int rows) {
+        const int tg_rows = rows * kFdSimdgroups;
+        [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>((n_out + tg_rows - 1) / tg_rows), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(kFdSimdgroups * 32, 1, 1)];
+    }
+
+    bool fd_pair(const MetalMat& Wg, const MetalMat& Wu) const {
+        return use_fd_gemv && metal_fd_rows(Wg.qtype, Wg.n_in, Wg.n_out) > 0 && metal_fd_rows(Wu.qtype, Wu.n_in, Wu.n_out) > 0;
+    }
+
     void enc_swiglu_pair_gemv(const MetalMat& Wg, const MetalMat& Wu,
                               const MetalBuf& X, const MetalBuf& Y, int T) {
         id<MTLComputeCommandEncoder> enc = ctx.encoder();
+        const bool fd = T == 1 && fd_pair(Wg, Wu);
         id<MTLComputePipelineState> pso = MetalCtx::as_pso(
-            ctx.get_pso_fc3("k_gemv_swiglu_pair", Wg.qtype, Wu.qtype, T));
+            fd ? ctx.get_pso_fc3("k_gemv_swiglu_fd", Wg.qtype, Wu.qtype, kFdPairRows)
+               : ctx.get_pso_fc3("k_gemv_swiglu_pair", Wg.qtype, Wu.qtype, T));
         SwigluMatArgs a{};
         a.n_in = static_cast<uint32_t>(Wg.n_in);
         a.n_out = static_cast<uint32_t>(Wg.n_out);
@@ -1489,6 +1568,10 @@ struct GlimmerEngine::Impl {
         [enc setBuffer:MetalCtx::as_buf(X) offset:0 atIndex:2];
         [enc setBuffer:MetalCtx::as_buf(Y) offset:0 atIndex:3];
         [enc setBytes:&a length:sizeof(a) atIndex:4];
+        if (fd) {
+            dispatch_fd(enc, Wg.n_out, kFdPairRows);
+            return;
+        }
         [enc setBuffer:MetalCtx::as_buf(ctx.iq_tables_buf()) offset:0 atIndex:5];
         [enc setThreadgroupMemoryLength:tg_iq_bytes(Wg.qtype) atIndex:0];
         const NSUInteger gx = static_cast<NSUInteger>((Wg.n_out + 3) / 4);

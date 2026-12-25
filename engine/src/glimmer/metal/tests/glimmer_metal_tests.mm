@@ -3,6 +3,7 @@
 // 1. Verifies ALL 25 GGUF quant decoders (decode_8_qt) bit-for-bit vs glimmer_host_dequant.hpp
 // 2. Verifies k_gemv_quant (T=1, T=4), k_mm_quant_64x16 (T=8, T=16), k_mm_quant_64x32 (T=32) vs FP64 reference
 // 3. Verifies mixed-type fused k_gemv_swiglu_pair (GSQ-RCO mixed pairs)
+//    and the T=1 field-denormal kernels (k_gemv_fd, k_gemv_swiglu_fd) vs FP64 reference, including lossless repacking
 // 4. Verifies k_dflash_selector_chain15 vs cpu_dflash_selector_chain15 bit-for-bit
 
 #import <Foundation/Foundation.h>
@@ -439,6 +440,136 @@ bool test_mixed_swiglu(MetalCtx& ctx) {
     return all_ok;
 }
 
+// Weight types of the T=1 field-denormal kernels: native ones (src == dst) and each source of a repacked one.
+struct FdType { int src, dst; uint32_t sb_bytes; };
+constexpr FdType kFdTypes[] = {{10, 10, 84}, {12, 12, 144}, {23, 23, 136}, {16, 51, 108}, {17, 51, 108},
+                               {22, 51, 108}, {21, 52, 136}, {18, 53, 136}, {11, 55, 112}};
+
+struct FdMat {
+    MetalBuf buf;
+    uint32_t row_bytes = 0;
+    std::vector<float> w; // host decode of the native rows
+};
+
+// Random native rows, repacked on the GPU when src != dst. bad = weights the GPU decodes differently afterwards.
+FdMat make_fd_mat(MetalCtx& ctx, const FdType& t, int n_in, int n_out, std::mt19937& rng, int& bad) {
+    const size_t rb = qtype_row_bytes(t.src, n_in), ne = static_cast<size_t>(n_in) * n_out;
+    std::vector<uint8_t> raw(rb * n_out);
+    fill_valid_quant_bytes(t.src, raw.data(), n_out, n_in, rng);
+    // The scale of a superblock can be negative: flip its sign in every second one.
+    const size_t sb = rb / static_cast<size_t>(n_in / 256), sign = t.src == 10 ? 81 : t.src == 11 ? 109 : 1;
+    for (size_t o = sign; o < raw.size(); o += 2 * sb) raw[o] ^= 0x80;
+    FdMat m;
+    m.w.resize(ne);
+    for (int r = 0; r < n_out; ++r) dequant_row(t.src, raw.data() + r * rb, m.w.data() + static_cast<size_t>(r) * n_in, n_in);
+    const uint32_t nsb = static_cast<uint32_t>(ne / 256), n_elems = static_cast<uint32_t>(ne);
+    const float scale = 1.0f;
+    MetalBuf native = ctx.upload_shared(raw.data(), raw.size()), deq = ctx.alloc_shared(ne * sizeof(float), true);
+    m.buf = t.src == t.dst ? native : ctx.alloc_shared(static_cast<size_t>(nsb) * t.sb_bytes, true);
+    m.row_bytes = static_cast<uint32_t>(n_in / 256) * t.sb_bytes;
+    ctx.begin_cmd();
+    id<MTLComputeCommandEncoder> enc = ctx.encoder();
+    if (t.src != t.dst) {
+        [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc1("k_repack_iq_to_rp", t.src))];
+        [enc setBuffer:MetalCtx::as_buf(native) offset:0 atIndex:0];
+        [enc setBuffer:MetalCtx::as_buf(m.buf) offset:0 atIndex:1];
+        [enc setBytes:&nsb length:sizeof(nsb) atIndex:2];
+        [enc setBuffer:MetalCtx::as_buf(ctx.iq_tables_buf()) offset:0 atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(nsb, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc1("k_test_dequant_row", t.dst))];
+    [enc setBuffer:MetalCtx::as_buf(m.buf) offset:0 atIndex:0];
+    [enc setBuffer:MetalCtx::as_buf(deq) offset:0 atIndex:1];
+    [enc setBytes:&n_elems length:sizeof(n_elems) atIndex:2];
+    [enc setBytes:&scale length:sizeof(scale) atIndex:3];
+    [enc setBuffer:MetalCtx::as_buf(ctx.iq_tables_buf()) offset:0 atIndex:4];
+    [enc dispatchThreads:MTLSizeMake(ne / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    ctx.commit_and_wait();
+    for (size_t i = 0; i < ne; ++i) bad += std::fabs(static_cast<const float*>(deq.cpu_ptr)[i] - m.w[i]) > 1e-6f;
+    if (t.src != t.dst) ctx.free_buf(native);
+    ctx.free_buf(deq);
+    return m;
+}
+
+// Runs one T=1 field-denormal kernel as the engine does, two simdgroups per threadgroup. The output buffer has room for
+// 16 rows after the last one; false if the kernel wrote there.
+template <class Args>
+bool run_fd(MetalCtx& ctx, const char* kernel, int qt, int qt2, int rows, std::initializer_list<const MetalBuf*> in, const MetalBuf& out, const Args& a) {
+    const int n_out = static_cast<int>(a.n_out);
+    float* y = static_cast<float*>(out.cpu_ptr);
+    std::fill_n(y, n_out + 16, 1e9f);
+    ctx.begin_cmd();
+    id<MTLComputeCommandEncoder> enc = ctx.encoder();
+    [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc3(kernel, qt, qt2, rows))];
+    NSUInteger at = 0;
+    for (const MetalBuf* b : in) [enc setBuffer:MetalCtx::as_buf(*b) offset:0 atIndex:at++];
+    [enc setBuffer:MetalCtx::as_buf(out) offset:0 atIndex:at++];
+    [enc setBytes:&a length:sizeof(a) atIndex:at];
+    [enc dispatchThreadgroups:MTLSizeMake((n_out + 2 * rows - 1) / (2 * rows), 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    ctx.commit_and_wait();
+    return std::all_of(y + n_out, y + n_out + 16, [](float v) { return v == 1e9f; });
+}
+
+bool test_fd_kernels(MetalCtx& ctx) {
+    // 27 superblocks per row; with 72 rows (70 for the pairs) the last threadgroup is only half full.
+    constexpr int kNIn = 6912, kNOut = 72, kPairRows = 2, kPairOut = kNOut - kPairRows;
+    std::mt19937 rng(5150);
+    std::normal_distribution<float> xdist(0.0f, 0.02f); // keeps the gates of the pairs out of saturation
+    std::vector<float> h_x(kNIn);
+    for (float& v : h_x) v = xdist(rng);
+    MetalBuf d_x = ctx.upload_shared(h_x.data(), h_x.size() * sizeof(float));
+    MetalBuf d_y = ctx.alloc_shared((kNOut + 16) * sizeof(float), true);
+    const float* y = static_cast<const float*>(d_y.cpu_ptr);
+    std::vector<FdMat> mats;
+    std::vector<std::vector<double>> ref; // FP64 W x
+    bool all_ok = true;
+    for (const FdType& t : kFdTypes) {
+        int bad = 0;
+        mats.push_back(make_fd_mat(ctx, t, kNIn, kNOut, rng, bad));
+        const FdMat& m = mats.back();
+        ref.emplace_back(kNOut, 0.0);
+        std::vector<double> norm(kNOut, 0.0); // |W_row| |x|
+        double xx = 0.0;
+        for (float v : h_x) xx += static_cast<double>(v) * v;
+        for (int r = 0; r < kNOut; ++r) {
+            for (int k = 0; k < kNIn; ++k) {
+                const double w = m.w[static_cast<size_t>(r) * kNIn + k];
+                ref.back()[r] += w * h_x[k];
+                norm[r] += w * w;
+            }
+            norm[r] = std::sqrt(norm[r] * xx);
+        }
+        double worst = 0.0;
+        for (int rows : {2, 4, 8}) {
+            const MatArgs a{kNIn, kNOut, 1, m.row_bytes, kNIn, kNOut, 1.0f, 0};
+            if (!run_fd(ctx, "k_gemv_fd", t.dst, 0, rows, {&m.buf, &d_x}, d_y, a)) worst = 1e9;
+            for (int r = 0; r < kNOut; ++r) worst = std::max(worst, std::isfinite(y[r]) ? std::fabs(y[r] - ref.back()[r]) / norm[r] : 1e9);
+        }
+        const bool ok = bad == 0 && worst < 1e-7;
+        std::printf("[fd] gemv %-8s as qt=%d: decode mismatches=%d err=%.2e -> %s\n", qtype_name(t.src), t.dst, bad, worst, ok ? "PASS" : "FAIL");
+        all_ok &= ok;
+    }
+    double worst = 0.0;
+    for (size_t g = 0; g < mats.size(); ++g) {
+        for (size_t u = 0; u < mats.size(); ++u) {
+            const SwigluMatArgs a{kNIn, kPairOut, 1, mats[g].row_bytes, mats[u].row_bytes, kNIn, kPairOut, 1.0f, 1.0f, 0};
+            if (!run_fd(ctx, "k_gemv_swiglu_fd", kFdTypes[g].dst, kFdTypes[u].dst, kPairRows, {&mats[g].buf, &mats[u].buf, &d_x}, d_y, a)) worst = 1e9;
+            double err = 0.0, mag = 0.0;
+            for (int r = 0; r < kPairOut; ++r) {
+                const double want = ref[g][r] / (1.0 + std::exp(-ref[g][r])) * ref[u][r];
+                err = std::max(err, std::isfinite(y[r]) ? std::fabs(y[r] - want) : 1e9);
+                mag = std::max(mag, std::fabs(want));
+            }
+            worst = std::max(worst, err / mag);
+        }
+    }
+    const bool ok = worst < 1e-5;
+    std::printf("[fd] swiglu, all %zu type pairs: err=%.2e -> %s\n", mats.size() * mats.size(), worst, ok ? "PASS" : "FAIL");
+    for (FdMat& m : mats) ctx.free_buf(m.buf);
+    ctx.free_buf(d_x); ctx.free_buf(d_y);
+    return all_ok && ok;
+}
+
 bool test_dflash_selector(MetalCtx& ctx) {
     constexpr int kVocab = 1024, kRank = 256, kSteps = 15;
     std::mt19937 rng(999);
@@ -576,6 +707,7 @@ int main() {
     bool ok = true;
     ok &= test_all_25_quants(ctx);
     ok &= test_mixed_swiglu(ctx);
+    ok &= test_fd_kernels(ctx);
     ok &= test_dflash_selector(ctx);
     ok &= test_flash_attn_prefill_noncausal(ctx);
     std::printf("=== GLIMMER_METAL_TESTS: %s ===\n", ok ? "ALL PASS" : "FAILED");
