@@ -46,8 +46,11 @@ async function startHost(extraEnv = {}, spawnOptions = {}) {
     cwd: root, stdio: 'ignore', ...spawnOptions,
     env: { ...process.env, STRATA_HOME: home, STRATA_MODELS_DIR: join(home, 'models'), STRATA_PORT: String(port), STRATA_SHARE_PORT: String(await freePort()), STRATA_TUNNEL_PORT: String(await freePort()), STRATA_REAL_ENGINE: '1', ...extraEnv },
   });
+  const exited = new Promise(r => host.once('exit', r));
   let up = false;
   for (let i = 0; i < 120 && !up; i++) { try { up = (await fetch(`http://127.0.0.1:${port}/api/health`)).ok; } catch { await delay(100); } }
+  // End a host that comes up late, or it keeps this test file from exiting.
+  if (!up) { host.kill('SIGKILL'); await exited; await rm(home, { recursive: true, force: true }).catch(() => {}); }
   assert.ok(up, 'host started');
   return { host, port, home, done: () => rm(home, { recursive: true, force: true }) };
 }

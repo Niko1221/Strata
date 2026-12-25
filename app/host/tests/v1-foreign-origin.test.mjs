@@ -27,10 +27,13 @@ async function startHost() {
   };
   const host = spawn(process.execPath, ['server/index.mjs'], { cwd: root, stdio: 'ignore', env });
   const exit = new Promise(r => host.once('exit', (code, signal) => r({ code, signal })));
+  const done = async () => { host.kill('SIGKILL'); await exit; await rm(home, { recursive: true, force: true }).catch(() => {}); };
   let up = false;
   for (let i = 0; i < 150 && !up; i++) { try { up = (await fetch(`http://127.0.0.1:${port}/api/health`)).ok; } catch { await delay(100); } }
+  // End a host that comes up late, or it keeps this test file from exiting.
+  if (!up) await done();
   assert.ok(up, 'host started');
-  return { port, sharePort, done: async () => { host.kill('SIGKILL'); await exit; await rm(home, { recursive: true, force: true }).catch(() => {}); } };
+  return { port, sharePort, done };
 }
 
 /** One HTTP/1.1 request on its own socket, headers exactly as given (an empty Origin included). Resolves { status, body }. */

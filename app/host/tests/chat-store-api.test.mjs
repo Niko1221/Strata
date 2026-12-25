@@ -23,11 +23,14 @@ async function startHost(home) {
   };
   const host = spawn(process.execPath, ['server/index.mjs'], { cwd: root, stdio: 'ignore', env });
   const exit = new Promise(r => host.once('exit', (code, signal) => r({ code, signal })));
+  const stop = async () => { host.kill('SIGKILL'); await exit; };
   let up = false;
   for (let i = 0; i < 150 && !up; i++) { try { up = (await fetch(`http://127.0.0.1:${port}/api/health`)).ok; } catch { await delay(100); } }
+  // End a host that comes up late, or it keeps this test file from exiting.
+  if (!up) await stop();
   assert.ok(up, 'host started');
   const base = `http://127.0.0.1:${port}`;
-  return { base, stop: async () => { host.kill('SIGKILL'); await exit; } };
+  return { base, stop };
 }
 const named = (window, extra = {}) => ({ 'x-strata-client': 'ui', 'x-strata-window': window, ...extra });
 const chat = (id, n, len) => ({ id, title: `Chat ${id}`, createdAt: '2026-11-04T10:00:00.000Z', updatedAt: '2026-11-04T10:00:01.000Z', messages: Array.from({ length: n }, (_, i) => ({ id: `${id}-${i}`, role: i % 2 ? 'assistant' : 'user', content: String.fromCharCode(97 + (i % 26)).repeat(len) })) });
