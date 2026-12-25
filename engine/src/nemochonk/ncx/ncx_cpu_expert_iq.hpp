@@ -73,4 +73,10 @@ inline uint16_t iq_u16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); re
 inline uint32_t iq_u32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
 inline uint64_t iq_u64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
 
+#if defined(NCX_CPUX_HAVE_X86)
+void quantize_q8k_avx2_pub(const float* x, int nsb, Q8KBlk* out);
+void rows_dot_iq_q_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const Q8KBlk* qx, float* out);
+void rows_dot_iq_qm_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const Q8KBlk* const* qx, int M, float* const* outs);
+#endif
+
 }  // namespace ncx::cpux
