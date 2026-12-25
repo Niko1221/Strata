@@ -93,13 +93,13 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE es::simd<int32_t, 16> q3_scale(const es::simd<u
     } while (0)
 
 // =========================================================================
-// 1. Q8_0 Dense / Shared / HC MMVQ (Wide32Q8 LPB=2 exact, 0-ULP FMA-matched)
+// 1. Q8_0 Dense / Shared / HC MMVQ (Wide32Q8 LPB=2)
 // =========================================================================
 template <int NT> class B70Q8XmxKernel;
 template <int NT>
 void launch_q8_xmx(const uint8_t* weights, const Q81BlockRaw* acts, float* y,
                    int KB, int N, int ncols, sycl::queue* q) {
-    // Match Wide32Q8 in native_mmvq.dp.cpp (default FP contraction ON -> mad) at 0-ULP.
+#pragma clang fp contract(off)
     // Fully unrolled NT=8/16 keeps acc[2][NT] 100% in Xe2 GRFs (zero scratch spill, 7.3x faster).
     static_assert(NT == 8 || NT == 16);
     constexpr int WG = 16;
@@ -179,8 +179,12 @@ void launch_q8_xmx(const uint8_t* weights, const Q81BlockRaw* acts, float* y,
                         for (int half = 0; half < 2; ++half) {
                             es::simd<int32_t, 16> ci = dots.template select<16, 1>(e * 32 + half * 16);
                             es::simd<float, 16> dot = ci;
-                            const es::simd<float, 16> next = acc[half][e0 + e] + factor * dot;
-                            acc[half][e0 + e].merge(next, valid);
+                            // Mask the product before accumulating. Masking the sum lets
+                            // the ESIMD backend fuse the multiply and add, while the
+                            // single-row Wide32Q8 path rounds the product first.
+                            es::simd<float, 16> term = factor * dot;
+                            term.merge(0.f, !valid);
+                            acc[half][e0 + e] += term;
                         }
                     }
                 }
