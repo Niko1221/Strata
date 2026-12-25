@@ -520,6 +520,8 @@ struct Engine {
     ncx::ExpDesc* d_exp = nullptr;  // [n_moe * 512]
     bool sm120_iq_on = false;       // Blackwell sm_120a Wave-2 IQ routed experts (NCX_SM120_IQ=0|1)
     bool sm120_zs_on = false;       // P24 / Task 19 surplus-VRAM column-ordered lossless W2 zero-skip (NCX_W2_COLSKIP=0|1)
+    std::vector<uint8_t> sm120_layer_ok;
+    std::vector<uint8_t> sm120_zs_layer;
     const uint8_t** d_sm120_w1_ptrs = nullptr;
     const uint8_t** d_sm120_w2_ptrs = nullptr;
     std::vector<uint8_t*> d_sm120_zs_layers;
@@ -2259,8 +2261,9 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     {
         const char* iqppe = std::getenv("NCX_IQ_PP_INT8");
         if (pack.is_gguf) {
-            const bool def_iq_pp = (arch.cls == ncx::ArchClass::RDNA4 || arch.cls == ncx::ArchClass::RDNA35 || arch.cls == ncx::ArchClass::RDNA3);
-            iq_pp_int8 = iqppe ? (std::atoi(iqppe) != 0) : def_iq_pp;
+            // Live RX 7900 XT (gfx1100) A/B: native rocBLAS/WMMA BF16 prefill beats Q8_0 WMMA by +0.8% and avoids 108 MiB d_wscratch;
+            // keep P18 INT8 prompt GEMM default ON on CUDA (sm >= 80, +3.2% measured on Blackwell) and opt-in via NCX_IQ_PP_INT8=1 on HIP.
+            iq_pp_int8 = iqppe ? (std::atoi(iqppe) != 0) : false;
         }
     }
     // On HIP with native WMMA/fdot2 trunk GEMM active, prefill GEMMs never use d_wscratch (saves ~108 MiB VRAM; lazy fallback in qlin() remains).
@@ -2694,19 +2697,41 @@ void Engine::setup_experts() {
 #else
         if (pack.is_gguf) {
             static const bool r4_exp_env = !std::getenv("NCX_R4_EXPERTS") || std::atoi(std::getenv("NCX_R4_EXPERTS")) != 0;
-            // Blackwell sm_120a Wave-2 IQ routed experts + Task 19 (P24) surplus-VRAM column-ordered W2 zero-skip
-            static const int sm120_env = std::getenv("NCX_SM120_IQ") ? std::atoi(std::getenv("NCX_SM120_IQ")) : 1;
-            static const int zs_env    = std::getenv("NCX_W2_COLSKIP") ? std::atoi(std::getenv("NCX_W2_COLSKIP")) : 1;
+            // Blackwell sm_120a Wave-2 IQ routed experts + Task 19 (P24) surplus-VRAM column-ordered W2 zero-skip.
+            // Live RTX PRO 6000 Blackwell A/B proved sm120a + Task 19 W2 zero-skip beats 100% R4 (+3.0%),
+            // whereas sm120a WITHOUT zero-skip loses to BF16-native nc_kernels (-5.8% IQ3_S, -11.8% IQ2_XXS);
+            // therefore OOTB engages sm120a strictly when surplus VRAM fits Task 19 W2 zero-skip (override: NCX_SM120_IQ=1|0).
+            const char* sm120_env_s = std::getenv("NCX_SM120_IQ");
+            const bool sm120_forced = sm120_env_s && std::atoi(sm120_env_s) != 0;
+            const bool sm120_disabled = sm120_env_s && std::atoi(sm120_env_s) == 0;
+            static const int zs_env = std::getenv("NCX_W2_COLSKIP") ? std::atoi(std::getenv("NCX_W2_COLSKIP")) : 1;
+            const size_t n_moe_l_chk = pack.moe_ids.size();
+            std::vector<uint8_t> sm120_l_ok(n_moe_l_chk, 0);
+            int sm120_n_ok = 0;
+            uint64_t zs_est_bytes = 0;
+            int zs_est_layers = 0;
             bool sm120_ready = false;
-            if (sm120_env != 0 && arch.sm >= 120 && ncx::sm120::init(0)) {
-                sm120_ready = true;
-                for (size_t i = 0; i < total_experts; ++i) {
-                    if (!ncx::sm120::supports_iq_code(pack.experts[i].c1) ||
-                        !ncx::sm120::supports_iq_code(pack.experts[i].c2)) {
-                        sm120_ready = false;
-                        break;
+            if (!sm120_disabled && arch.sm >= 120 && n_moe_l_chk > 0 && ncx::sm120::init(0)) {
+                for (size_t ms = 0; ms < n_moe_l_chk; ++ms) {
+                    const int c1 = pack.experts[ms * NEXP].c1;
+                    const int c2 = pack.experts[ms * NEXP].c2;
+                    if (!ncx::sm120::supports_iq_code(c1) || !ncx::sm120::supports_iq_code(c2)) continue;
+                    bool same = true;
+                    for (int e = 1; e < NEXP; ++e) {
+                        if (pack.experts[ms * NEXP + (size_t)e].c1 != c1 ||
+                            pack.experts[ms * NEXP + (size_t)e].c2 != c2) { same = false; break; }
+                    }
+                    if (same) {
+                        sm120_l_ok[ms] = 1;
+                        ++sm120_n_ok;
+                        if (zs_env != 0) {
+                            const size_t sb = ncx::sm120::zeroskip_w2_bytes(c2);
+                            if (sb > 0) { zs_est_bytes += (uint64_t)sb * (uint64_t)NEXP; ++zs_est_layers; }
+                        }
                     }
                 }
+                const bool zs_fits = (zs_env != 0 && zs_est_layers > 0 && n4 + zs_est_bytes + (4ull << 30) <= avail);
+                sm120_ready = (sm120_n_ok > 0) && (sm120_forced || zs_fits);
             }
             constexpr uint64_t R4_MAT_BYTES = (uint64_t)(IDIM * LAT / 256) * 144ull;  // 12288 * 144 = 1,769,472 B
             uint64_t r4_total = 0;
@@ -2723,7 +2748,9 @@ void Engine::setup_experts() {
                 r4_w2off[i] = b1;
                 r4_total += (uint64_t)b1 + (uint64_t)b2;
             }
-            const bool full_r4 = !sm120_ready && r4_exp_env && any_r4 && (r4_total + (2ull << 30) <= avail);
+            // Prefer sm120a Wave-2 + Task 19 zero-skip when all layers are sm120-capable (or when 100% R4 doesn't fit, e.g. 32 GB RTX 5090).
+            const bool sm120_all_layers = sm120_ready && ((size_t)sm120_n_ok == n_moe_l_chk);
+            const bool full_r4 = !sm120_all_layers && r4_exp_env && any_r4 && (r4_total + (2ull << 30) <= avail);
             if (full_r4) {
                 planned_bytes = used_now + r4_total;
                 d_sec4 = dalloc<uint8_t>((size_t)r4_total, &bytes_experts);
@@ -2785,24 +2812,25 @@ void Engine::setup_experts() {
             bool use_zs = false;
             const size_t n_moe_l = pack.moe_ids.size();
             std::vector<size_t> zs_stride(n_moe_l, 0);
+            std::vector<uint8_t> zs_l_ok(n_moe_l, 0);
             uint64_t zs_total_bytes = 0;
+            int zs_layers_cnt = 0;
             if (sm120_ready && zs_env != 0 && n_moe_l > 0) {
-                bool all_zs = true;
                 for (size_t ms = 0; ms < n_moe_l; ++ms) {
+                    if (!sm120_l_ok[ms]) continue;
                     const int c2 = pack.experts[ms * NEXP].c2;
                     const size_t sb = ncx::sm120::zeroskip_w2_bytes(c2);
-                    if (sb == 0) { all_zs = false; break; }
-                    for (int e = 1; e < NEXP; ++e) {
-                        if (pack.experts[ms * NEXP + (size_t)e].c2 != c2) { all_zs = false; break; }
-                    }
-                    if (!all_zs) break;
+                    if (sb == 0) continue;
                     zs_stride[ms] = sb;
+                    zs_l_ok[ms] = 1;
                     zs_total_bytes += (uint64_t)sb * (uint64_t)NEXP;
+                    ++zs_layers_cnt;
                 }
-                if (all_zs && n4 + zs_total_bytes + (4ull << 30) <= avail) {
+                if (zs_layers_cnt > 0 && n4 + zs_total_bytes + (4ull << 30) <= avail) {
                     d_sm120_zs_layers.assign(n_moe_l, nullptr);
                     bool alloc_ok = true;
                     for (size_t ms = 0; ms < n_moe_l; ++ms) {
+                        if (!zs_l_ok[ms]) continue;
                         if (cudaMalloc(&d_sm120_zs_layers[ms], zs_stride[ms] * (size_t)NEXP) != cudaSuccess) {
                             (void)cudaGetLastError();
                             alloc_ok = false;
@@ -2815,7 +2843,10 @@ void Engine::setup_experts() {
                     } else {
                         for (auto*& p : d_sm120_zs_layers) { if (p) { cudaFree(p); p = nullptr; } }
                         d_sm120_zs_layers.clear();
+                        std::fill(zs_l_ok.begin(), zs_l_ok.end(), 0);
                     }
+                } else {
+                    std::fill(zs_l_ok.begin(), zs_l_ok.end(), 0);
                 }
             }
             const int NT = use_zs ? 8 : 4;
@@ -2841,11 +2872,13 @@ void Engine::setup_experts() {
                         if (use_zs) {
                             const size_t ms = i / (size_t)NEXP;
                             const size_t e  = i % (size_t)NEXP;
-                            if (!ncx::sm120::zeroskip_repack_w2(x.c2, hb + x.w2off, zs_hb)) {
-                                std::fprintf(stderr, "zeroskip_repack_w2 failed\n");
-                                std::exit(8);
+                            if (zs_l_ok[ms]) {
+                                if (!ncx::sm120::zeroskip_repack_w2(x.c2, hb + x.w2off, zs_hb)) {
+                                    std::fprintf(stderr, "zeroskip_repack_w2 failed\n");
+                                    std::exit(8);
+                                }
+                                CK(cudaMemcpyAsync(d_sm120_zs_layers[ms] + e * zs_stride[ms], zs_hb, zs_stride[ms], cudaMemcpyHostToDevice, s2));
                             }
-                            CK(cudaMemcpyAsync(d_sm120_zs_layers[ms] + e * zs_stride[ms], zs_hb, zs_stride[ms], cudaMemcpyHostToDevice, s2));
                         }
                         CK(cudaStreamSynchronize(s2));
                     }
@@ -2862,7 +2895,7 @@ void Engine::setup_experts() {
                     const size_t ms = i / (size_t)NEXP;
                     const size_t e  = i % (size_t)NEXP;
                     h_w1[i] = d_sec4 + dst_off[i];
-                    h_w2[i] = use_zs ? (d_sm120_zs_layers[ms] + e * zs_stride[ms]) : (d_sec4 + dst_off[i] + pack.experts[i].w2off);
+                    h_w2[i] = (use_zs && zs_l_ok[ms]) ? (d_sm120_zs_layers[ms] + e * zs_stride[ms]) : (d_sec4 + dst_off[i] + pack.experts[i].w2off);
                 }
                 d_sm120_w1_ptrs = dalloc<const uint8_t*>(total_experts);
                 d_sm120_w2_ptrs = dalloc<const uint8_t*>(total_experts);
@@ -2870,11 +2903,14 @@ void Engine::setup_experts() {
                 CK(cudaMemcpy(d_sm120_w2_ptrs, h_w2.data(), total_experts * sizeof(const uint8_t*), cudaMemcpyHostToDevice));
                 sm120_iq_on = true;
                 sm120_zs_on = use_zs;
+                sm120_layer_ok = std::move(sm120_l_ok);
+                sm120_zs_layer = std::move(zs_l_ok);
                 d_exp = dalloc<ncx::ExpDesc>(tab.size());
                 CK(cudaMemcpy(d_exp, tab.data(), tab.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
                 ncx::set_iq_dedup(false);
-                std::fprintf(stderr, "[ncx] experts: FULL + sm120a Wave-2 PDL%s, %.2f GiB in VRAM, %.1fs\n",
-                             use_zs ? " + Task19 W2 zero-skip (28 split allocs)" : "",
+                std::fprintf(stderr, "[ncx] experts: FULL + sm120a Wave-2 PDL (%d/%zu layers)%s, %.2f GiB in VRAM, %.1fs\n",
+                             sm120_n_ok, n_moe_l,
+                             use_zs ? " + Task19 W2 zero-skip (split allocs)" : "",
                              bytes_experts / 1073741824.0, now_s() - t0);
                 return;
             }
@@ -5615,7 +5651,7 @@ void Engine::forward(const int* ids, int T) {
         const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= 8 && !prof && !sub_cb && !peer && ((!tier.full && !direct_pin_ok) || overlap_in_graphs);
         const bool defer_pool = l.ffn == 2 && !tier.full && !direct_pin_ok && pool_overlap && !ov && (T <= 8 || (pp_defer && pp_cls_ok("NCX_PP_DEFER") && (std::getenv("NCX_PP_DEFER") || (double)arch.vram_bytes >= 7.5 * 1073741824.0))) && taps_dir.empty() && !sub_cb && !peer;
         const bool near_res_p16 = !tier.full && !direct_pin_ok && tier.nhot_active > 0 && !pack.experts.empty() &&
-                                  ((double)tier.nhot_active / (double)pack.experts.size() >= 0.85);
+                                  ((double)tier.nhot_active / (double)pack.experts.size() >= 0.98);
         const bool spec_active = spec_env_set ? spec_on : near_res_p16;
         const bool spec_tail = spec_active && ov && !tier.full && !direct_pin_ok && early_on && d_tab_all && taps_dir.empty();
         const bool fuse_mix_ffn = use_wstep && l.mixer != 0 && ((ov && sh_early_on) || (!ov && (l.ffn == 1 || l.ffn == 2)));
@@ -5749,13 +5785,15 @@ void Engine::forward(const int* ids, int T) {
                 }
 #endif
                 bool ran_sm120 = false;
-                if (tier.full && sm120_iq_on && T <= 8 && d_sm120_w1_ptrs && d_sm120_w2_ptrs) {
+                if (tier.full && sm120_iq_on && T <= 8 && d_sm120_w1_ptrs && d_sm120_w2_ptrs &&
+                    (size_t)l.moe_slot < sm120_layer_ok.size() && sm120_layer_ok[(size_t)l.moe_slot]) {
                     const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
+                    const bool layer_zs = sm120_zs_on && (size_t)l.moe_slot < sm120_zs_layer.size() && sm120_zs_layer[(size_t)l.moe_slot];
                     ran_sm120 = ncx::sm120::launch_routed_experts(
                         dm.c1, dm.c2,
                         d_sm120_w1_ptrs + (size_t)l.moe_slot * NEXP,
                         d_sm120_w2_ptrs + (size_t)l.moe_slot * NEXP,
-                        sm120_zs_on, d_topk_ids, d_topk_wts, d_latent, T, d_zroute, st);
+                        layer_zs, d_topk_ids, d_topk_wts, d_latent, T, d_zroute, st);
                 }
                 if (!ran_sm120) {
                     ncx::launch_routed_experts(d_exp + (size_t)l.moe_slot * NEXP, d_topk_ids, d_topk_wts, d_latent, T, TOPK, CLAMP, d_e8p, xs,

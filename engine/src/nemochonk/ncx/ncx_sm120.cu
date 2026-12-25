@@ -275,7 +275,7 @@ bool launch_routed_experts(int c1, int c2,
         // so single-token decode and multi-token DMTP-5 verify execute identical arithmetic (0-ULP bit-exact!).
         sm::zeroskip::Config zc = sm::zeroskip::default_config(g_st.dev.card, zf, 1, 768, 4096, 10, /*fp32=*/false);
         if (lv) zc.levels = *lv;
-        zc.part_log2 = 0;
+        if (zc.part_log2 > 2) zc.part_log2 = 2;
         zc.scratch = g_st.d_zs_scratch;
         sm::GroupedGemv<sm::ActQ81> g2{};
         g2.experts = {d_w2_ptrs, d_ids, slots};

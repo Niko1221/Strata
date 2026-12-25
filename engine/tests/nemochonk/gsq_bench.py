@@ -103,12 +103,37 @@ def run_serve_case(
     if extra_env:
         env.update(extra_env)
     id_str = ",".join(str(x) for x in prompt_ids)
-    stdin_payload = f"GEN {gen} temperature=0 {id_str}\nQUIT\n"
-    p = subprocess.run(cmd, input=stdin_payload, capture_output=True, text=True, env=env, timeout=1800)
+    p = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        bufsize=1,
+    )
+    assert p.stdin is not None and p.stdout is not None and p.stderr is not None
+    out_lines: List[str] = []
+    sent = False
+    for line in p.stdout:
+        out_lines.append(line)
+        if not sent and line.startswith("READY "):
+            p.stdin.write(f"GEN {gen} temperature=0 {id_str}\n")
+            p.stdin.flush()
+            sent = True
+        elif line.startswith("DONE ") or line.startswith("ERR "):
+            p.stdin.write("QUIT\n")
+            p.stdin.flush()
+            break
+    p.stdin.close()
+    rest_out = p.stdout.read()
+    err_text = p.stderr.read()
+    p.wait(timeout=1800)
+    stdout_all = "".join(out_lines) + (rest_out or "")
     if p.returncode != 0:
-        raise RuntimeError(f"cmd failed rc={p.returncode}: {' '.join(cmd)}\nSTDERR:\n{p.stderr[-2000:]}")
-    toks, stats = parse_serve_output(p.stdout)
-    return toks, stats, p.stderr
+        raise RuntimeError(f"cmd failed rc={p.returncode}: {' '.join(cmd)}\nSTDERR:\n{err_text[-2000:]}")
+    toks, stats = parse_serve_output(stdout_all)
+    return toks, stats, err_text
 
 
 def main() -> int:
