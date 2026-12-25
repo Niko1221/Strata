@@ -993,6 +993,42 @@ class JsonFormatWithTools(Server):
         code, r = self.post(self.request())
         self.assertEqual((code, r["error"]["code"]), (502, "structured_output_failed"))
 
+    def test_text_between_and_after_multiple_tool_calls_keeps_order_and_streams(self):
+        asm = responses.Assembler(self.request(), "m", 10, {}, False, json_mode=True)
+        events = asm.start()
+        events += asm.feed(Event("content", "before1"))
+        events += asm.feed(Event("tool_start", call=ToolCall("exec_command", {}, id="c1")))
+        events += asm.feed(Event("tool_call", call=ToolCall("exec_command", {"cmd": "ls"}, id="c1")))
+        between_ev = asm.feed(Event("content", "between1and2"))
+        # Once a tool call has started, subsequent prose streams immediately rather than waiting for finish()
+        self.assertTrue(any(e["type"] == "response.output_text.delta" and e["delta"] == "between1and2" for e in between_ev), between_ev)
+        events += between_ev
+        events += asm.feed(Event("tool_start", call=ToolCall("exec_command", {}, id="c2")))
+        events += asm.feed(Event("tool_call", call=ToolCall("exec_command", {"cmd": "pwd"}, id="c2")))
+        events += asm.feed(Event("content", "after2"))
+        events += asm.finish({"finish": "stop", "completion_tokens": 5})
+        final = responses.collect(events)
+        summary = [(o["type"], o.get("name") or o["content"][0]["text"]) for o in final["output"]]
+        self.assertEqual(summary, [
+            ("message", "before1"),
+            ("function_call", "exec_command"),
+            ("message", "between1and2"),
+            ("function_call", "exec_command"),
+            ("message", "after2"),
+        ])
+
+    def test_text_after_tool_call_cut_by_length_marks_message_incomplete(self):
+        asm = responses.Assembler(self.request(), "m", 10, {}, False, json_mode=True)
+        events = asm.start()
+        events += asm.feed(Event("tool_start", call=ToolCall("exec_command", {}, id="c1")))
+        events += asm.feed(Event("tool_call", call=ToolCall("exec_command", {"cmd": "ls"}, id="c1")))
+        events += asm.feed(Event("content", "partial trailing text"))
+        events += asm.finish({"finish": "length", "completion_tokens": 5})
+        final = responses.collect(events)
+        self.assertEqual(final["status"], "incomplete")
+        self.assertEqual(final["output"][-1]["type"], "message")
+        self.assertEqual(final["output"][-1]["status"], "incomplete")
+
 
 class ForcingEngine(MockEngine):
     """Thinks, then answers in text - unless its prompt already opens a call (a forced tool_choice): then it finishes
