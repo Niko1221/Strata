@@ -5928,7 +5928,7 @@ struct InkCudaRunner {
                         kv_desc[visit], slot0, d_pos,
                         d_k, d_v, d_tree_anc32, d_tree_dep,
                         d_attn_pm, d_attn_pl, d_attn_po, M, n_sp);
-                } else if (mode == 2 && d_tree_anc32 != nullptr) {
+                } else if (mode == 2 && d_tree_anc32 != nullptr && M > kInkMaxTreeDepth) {
                     if (dpol_short_kv) { n_sp = 8; gsp = dim3(kInkKVHeads, n_sp, M); }
                     rtx5090::k_ink_flash_gqa_splitk_deep<<<gsp, 128, 0, st>>>(
                         d_q, d_rel_table, d_sinks,

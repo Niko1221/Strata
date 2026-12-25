@@ -2520,7 +2520,7 @@ public:
                 InkHybridPlan tel_plan{};
                 tel_plan.init_root(tr.tok[0]);
                 for (int i = 1; i < tr.M; ++i) {
-                    const bool on_sp = (tr.parent[i] == i - 1);
+                    const bool on_sp = (tr.parent[i] == i - 1) && (i == 1 || tel_plan.is_primary_spine[i - 1]);
                     const InkDraftSource src = used_pld_only
                         ? InkDraftSource::SUFFIX_SPINE
                         : (on_sp ? InkDraftSource::DFLASH2_SPINE : InkDraftSource::DFLASH2_FORK);
