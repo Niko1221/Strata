@@ -28,11 +28,11 @@ test('the banner counts each finished Retry against the connection it ends with,
   assert.ok(app.includes('offline && hostSeemsStopped(failedRetries) ? <p className="connbar__stopped" role="alert">'));
 });
 
-test('the line exists in all ten languages', () => {
+test('the line exists in all supported languages', () => {
   const en = JSON.parse(readFileSync(new URL('../src/locales/guic-en.json', import.meta.url), 'utf8'));
   const key = Object.keys(en).find(k => en[k] === LINE);
   assert.ok(key, 'the English key');
-  for (const l of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he']) {
+  for (const l of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'sv']) {
     const text = JSON.parse(readFileSync(new URL(`../src/locales/guic-${l}.json`, import.meta.url), 'utf8'))[key];
     assert.ok(text && text !== LINE, l);
   }

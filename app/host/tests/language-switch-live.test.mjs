@@ -6,7 +6,7 @@ import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { build } from 'esbuild';
 
-const LANGS = ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
+const LANGS = ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'sv'];
 const built = await build({ stdin: { contents: "export * from './src/lib/i18n'; export * from './src/lib/group-line';", resolveDir: process.cwd() }, bundle: true, write: false, format: 'esm', platform: 'node', loader: { '.json': 'json' } });
 const { tr, setTranslationLanguage, loadCatalog, groupSentence } = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
 for (const l of LANGS) await loadCatalog(l);
@@ -53,7 +53,10 @@ test('a switch from one language to another changes the sentence at once (no cac
   const de = groupSentence('Ran a command, edited a file');
   await setTranslationLanguage('he');
   const he = groupSentence('Ran a command, edited a file');
-  assert.equal(new Set([ja, de, he]).size, 3);
+  await setTranslationLanguage('sv');
+  const sv = groupSentence('Ran a command, edited a file');
+  assert.equal(new Set([ja, de, he, sv]).size, 4);
+  assert.equal(sv, 'Körde ett kommando, redigerade en fil');
   assert.equal(de, 'Befehl ausgeführt, Datei bearbeitet');
   assert.match(ja, /コマンド/);
   assert.match(he, /[֐-׿]/);

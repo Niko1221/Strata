@@ -2,13 +2,13 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {build} from 'esbuild';
-const languages=['en','zh','ja','de','es','ru','pt','ko','fr','he'];
+const languages=['en','zh','ja','de','es','ru','pt','ko','fr','he', 'sv'];
 const catalogs=Object.fromEntries(await Promise.all(languages.map(async language=>[language,JSON.parse(await readFile(`src/locales/${language}.json`,'utf8'))])));
 const english=catalogs.en;
 const slots=text=>[...text.matchAll(/\{\d+\}/g)].map(match=>match[0]).sort();
 const compiled=await build({stdin:{contents:"export * from './src/lib/i18n'; export * from './src/lib/native-catalog'; export * from './src/lib/session-title';",resolveDir:process.cwd()},bundle:true,write:false,platform:'node',format:'esm'});
 const {tr,setTranslationLanguage,currentLanguage,localeTag,nativeCatalogModels,catalogVersionLabel,sessionTitle,loadCatalog }=await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString('base64')}`);
-for (const l of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he']) await loadCatalog(l);  // the non-English catalogs load on first use (src/lib/i18n.ts loadCatalog); load them before the first tr()
+for (const l of ['zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'sv']) await loadCatalog(l);  // the non-English catalogs load on first use (src/lib/i18n.ts loadCatalog); load them before the first tr()
 test('every language covers every interface key and preserves interpolation slots',()=>{
  for(const language of languages){
   assert.deepEqual(Object.keys(catalogs[language]),Object.keys(english),language);
@@ -30,6 +30,7 @@ test('language switching translates static and formatted UI without changing sup
   assert.equal(tr('Qwen3.8-Flash-Next'),'Qwen3.8-Flash-Next');assert.equal(tr('/goal'),'/goal');
   assert.equal(tr('unrecognized user content Ω'),'unrecognized user content Ω');assert.equal(tr(42),42);assert.equal(tr(null),null);
   assert(!tr('Since {0}: {1} requests · {2} prompt tokens · {3} output tokens',['12:30',2,2048,100]).includes('{'));
+  if(language==='sv')assert.equal(tr('{0} file{1} skipped. Add up to 64 text files, with 256 KB of text in total. Photos and PDFs can be opened separately.',[2,'s were']), 'Överhoppade filer: 2. Lägg till upp till 64 textfiler, med totalt 256 KB text. Foton och PDF-filer kan öppnas separat.');
  }
  setTranslationLanguage('en');assert.equal(tr('Privacy &amp; security'),'Privacy & security');
 });

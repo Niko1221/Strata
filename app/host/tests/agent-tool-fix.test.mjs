@@ -36,7 +36,7 @@ test('the model reads what went wrong, which tools it has, and a close name only
   assert.equal(note.type, 'delta'); assert.equal(note.own, true); assert.equal(note.key, END_NOTE); assert.equal(note.text, `\n\n${END_NOTE}`);
 });
 
-test('the status line and the closing sentence are in the catalog in all nine languages', () => {
+test('the status line and the closing sentence are in the catalog in all supported languages', () => {
   const langs = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr'];
   const cat = Object.fromEntries(langs.map(l => [l, JSON.parse(readFileSync(new URL(`../src/locales/guic-${l}.json`, import.meta.url), 'utf8'))]));
   for (const text of [FIXING_STATUS, END_NOTE]) {
