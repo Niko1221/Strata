@@ -8,7 +8,7 @@ In addition to the official speed suite, needle-in-a-haystack recall (`32k`/`128
 
 - GPU and VRAM: NVIDIA GeForce RTX 4060 Ti 16 GB (AD106, `sm_89`); power limit 182.00 W.
 - PCIe link: **PCIe 3.0 x8** (`pcie.link.gen.max` 3, `width.max` 8; `gen3 x8` observed both near idle and under load via `nvidia-smi`; engine PCIe probe measured **6.1 GB/s** host-to-device).
-- CPU: Intel Xeon E5-2698B v3 @ 2.00 GHz (Haswell-EP, 16 physical cores / 32 threads, AVX2 only); installed RAM: 62.7 GiB DDR4 + 8 GiB zram/swap.
+- CPU: Intel Xeon E5-2698B v3 @ 2.00 GHz (Haswell-EP, 16 physical cores / 32 threads, AVX2 only); installed RAM: 62.7 GiB DDR3 + 8 GiB zram/swap.
 - Storage: NVMe SSD (`Colorful CN600 512GB`, DRAM-less NVMe; PLE table read with `--ple-io mmap`).
 - OS: Fedora Linux 45 (`Linux 7.3.10-300.fc45.x86_64`, x86_64); GPU driver `620.85.02`; CUDA version supported by driver: `13.5`.
 - Strata: CLI `0.2.41` (Control package `0.1.93`, release component install — not a git checkout); engine `strata-q4-lite` `0.1.93` (official release binary `0.1.93-linux-x86_64-cuda-cuda13`, stock defaults).
@@ -91,5 +91,5 @@ Agent cache summary: conversation cache hit over follow-up turns **70.8%**; earl
 - **Limitations**:
   - Speed suite is greedy (`temperature=0`) with thinking disabled by the tool; chat decode varies strongly by prompt (`94.5–148.7` across our three short prompts, pooled median `104.8`). Informal non-suite thinking-on decode is typically ~115–135 tok/s (not measured by this suite).
   - First fresh 4K (`1,667.2`) and 16K (`2,687.2`) runs were slower than runs 2–3 (`2,751.0/2,754.9` and `3,608.5/3,630.8`) as OS page cache / expert cache warmed after startup. All runs are reported unfiltered in ranges and `results.json`; 32K runs were all measured after those warm-ups (cold prompts with `reused=0`).
-  - PLE table is read via `mmap` (warm OS page cache after startup); `--ple-io direct` measured slower on this DRAM-less NVMe (~57 MB/s unbuffered 4K random reads). Results are specific to this PCIe 3.0 x8 + DDR4 AVX2 host.
+  - PLE table is read via `mmap` (warm OS page cache after startup); `--ple-io direct` measured slower on this DRAM-less NVMe (~57 MB/s unbuffered 4K random reads). Results are specific to this PCIe 3.0 x8 + DDR3 AVX2 host.
   - Golden-36 KLD / perplexity vs BF16: `not measured` (no model math or quantization changed; third-party `AD-Q4_K_M` GGUF unpacked into Strata native-experts pack without requantization). Cross-request greedy outputs are not guaranteed bit-identical with adaptive expert caching.
