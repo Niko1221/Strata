@@ -360,10 +360,16 @@ struct GpuVision {
         const int gh = hp / 2, gw = wp / 2, nt = gh * gw;
         const float eps = 1e-5f;
         const size_t E = sizeof(T);
-        // attention score chunk: heads per pass so that S (fp32) + P stay under ~1 GiB
+        // Attention runs in chunks of hc heads x rc query rows, so that S (fp32) + P stay under SP_MAX for every picture
+        // size, and the buffers that are never live together share memory: the FFN's a / b lie over the attention's
+        // k, v, ao / S, P, and the merger's buffers over both. A 1540 x 1540 picture needs 1.25 GiB instead of 2.5:
+        // on Windows with AMD the larger block was placed in system memory, and every chunk then crossed PCIe.
+        constexpr size_t SP_MAX = 640ull << 20;
         const size_t nn = (size_t)n * n;
-        int hc = (int)std::max<size_t>(1, std::min<size_t>(16, (size_t)(1ull << 30) / (nn * (4 + E))));
+        int hc = (int)std::max<size_t>(1, std::min<size_t>(16, SP_MAX / (nn * (4 + E))));
         while (16 % hc) --hc;
+        const int rc = hc > 1 ? n : (int)std::min<size_t>((size_t)n, std::max<size_t>(256, SP_MAX / ((size_t)n * (4 + E)) / 256 * 256));
+        const size_t sn = (size_t)n * rc;  // elements of S (and of P) per head and pass
         size_t off = 0;
         auto take = [&](size_t b) {
             size_t o = off;
@@ -372,10 +378,17 @@ struct GpuVision {
         };
         const size_t nd = (size_t)n * D * E, nf = (size_t)n * FF * E;
         const size_t o_img = take((size_t)3 * h * w * 4), o_pt = take((size_t)n * 588 * E), o_hid = take(nd), o_xn = take(nd),
-                     o_q = take(nd), o_k = take(nd), o_v = take(nd), o_ao = take(nd), o_a = take(nf), o_b = take(nf),
-                     o_s = take(nn * hc * 4), o_p = take(nn * hc * E), o_unf = take((size_t)nt * 4 * D * E),
-                     o_mg = take((size_t)nt * D * E), o_ai = take((size_t)nt * 3072 * E), o_yo = take((size_t)nt * 3072 * E),
-                     o_ob = take((size_t)nt * 3072 * 2);
+                     o_q = take(nd);
+        const size_t shared = off;
+        const size_t o_k = take(nd), o_v = take(nd), o_ao = take(nd), o_s = take(sn * hc * 4), o_p = take(sn * hc * E);
+        const size_t attn_end = off;
+        off = shared;
+        const size_t o_a = take(nf), o_b = take(nf);
+        const size_t ffn_end = off;
+        off = shared;
+        const size_t o_unf = take((size_t)nt * 4 * D * E), o_mg = take((size_t)nt * D * E), o_ai = take((size_t)nt * 3072 * E),
+                     o_yo = take((size_t)nt * 3072 * E), o_ob = take((size_t)nt * 3072 * 2);
+        off = std::max(off, std::max(attn_end, ffn_end));
         if (off > act_bytes) {
             if (act) cudaFree(act);
             act = nullptr;
@@ -408,13 +421,17 @@ struct GpuVision {
             k_rope<T><<<(n * 1024 + 255) / 256, 256, 0, st>>>(q, n, wp, d_fr);
             k_rope<T><<<(n * 1024 + 255) / 256, 256, 0, st>>>(k, n, wp, d_fr);
             for (int h0 = 0; h0 < 16; h0 += hc) {
-                VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, n, n, 128, &one, k + h0 * 128, dt, 2048, 128, q + h0 * 128,
-                                               dt, 2048, 128, &zero, S, CUDA_R_32F, n, (long long)nn, hc, ctype(),
-                                               CUBLAS_GEMM_DEFAULT));
-                k_softmax<T><<<(unsigned)(n * hc), 256, 0, st>>>(S, n, scale, P);
-                VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_N, CUBLAS_OP_N, 128, n, n, &one, v + h0 * 128, dt, 2048, 128, P, dt, n,
-                                               (long long)nn, &zero, ao + h0 * 128, dt, 2048, 128, hc, ctype(),
-                                               CUBLAS_GEMM_DEFAULT));
+                for (int r0 = 0; r0 < n; r0 += rc) {
+                    const int rows = std::min(rc, n - r0);
+                    const size_t at = (size_t)r0 * D + h0 * 128;
+                    VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, 128, &one, k + h0 * 128, dt, 2048, 128,
+                                                   q + at, dt, 2048, 128, &zero, S, CUDA_R_32F, n, (long long)sn, hc, ctype(),
+                                                   CUBLAS_GEMM_DEFAULT));
+                    k_softmax<T><<<(unsigned)(rows * hc), 256, 0, st>>>(S, n, scale, P);
+                    VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_N, CUBLAS_OP_N, 128, rows, n, &one, v + h0 * 128, dt, 2048, 128, P,
+                                                   dt, n, (long long)sn, &zero, ao + at, dt, 2048, 128, hc, ctype(),
+                                                   CUBLAS_GEMM_DEFAULT));
+                }
             }
             if (!qlinear<T>(L.wo, ao, n, q, err)) return false;
             k_add<T><<<g_nd, 256, 0, st>>>(hid, q, (size_t)n * D);
