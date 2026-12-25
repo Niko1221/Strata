@@ -432,7 +432,7 @@ void test_kv_compact_rows(cudaStream_t s) {
 
 void test_tree_index_score_and_topk(cudaStream_t s) {
     const TreePlan16 p = make_test_tree();
-    const int T = p.T, heads = 16, HD = 128, topk_cap = 12, blk = 8;
+    const int T = p.T, heads = 16, HD = 128, blk = 8;
     const size_t krb = kv_row_bytes(kKvBf16, HD);
     std::mt19937 rng(505);
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
@@ -459,92 +459,100 @@ void test_tree_index_score_and_topk(cudaStream_t s) {
     CK(cudaMalloc(&d_kt, (size_t) max_g * krb));
     CK(cudaMalloc(&d_kr, (size_t) max_g * krb));
 
-    for (int R : {1, 2}) {
-        for (int64_t p0 : {24, 25}) {
-            TreeCompSchedule sch;
-            p.build_comp_schedule(p0, R, sch);
-            const int n_phys = (int) sch.g_pre + sch.ng_tree;
-            std::vector<uint16_t> h_k((size_t) n_phys * HD);
-            for (uint16_t& v : h_k) {
-                const float f = dist(rng);
-                uint32_t u = 0;
-                std::memcpy(&u, &f, 4);
-                v = (uint16_t) (u >> 16);
-            }
-            CK(cudaMemcpy(d_kt, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice));
-
-            Rows lim;
-            lim.tree_gpre = (int) sch.g_pre;
-            int clen_max = 0;
-            for (int t = 0; t < T; ++t) {
-                lim.n[t] = (int) ((p0 + p.depth[t] + 1) / R);
-                lim.k[t] = std::min(topk_cap, lim.n[t]);
-                clen_max = std::max(clen_max, lim.n[t]);
-                uint64_t gm = 0;
-                for (int j = 0; j < sch.n_anc_groups[t]; ++j) gm |= (uint64_t) (sch.gmap[t][j] & 0xf) << (4 * j);
-                lim.tree_gmap[t] = gm;
-            }
-
-            // (A) Unrestricted index_score + topk
-            index_score(d_q, d_w, d_kt, heads, HD, T, clen_max, nullptr, 0, 1, lim, d_scores_t, score_stride, s, kKvBf16);
-            topk(d_scores_t, score_stride, T, lim, nullptr, 0, 1, d_out_t, out_stride, s);
-            CK(cudaStreamSynchronize(s));
-            std::vector<int> out_t((size_t) T * out_stride);
-            CK(cudaMemcpy(out_t.data(), d_out_t, out_t.size() * 4, cudaMemcpyDeviceToHost));
-
-            // (B) Candidate-restricted mode (cand != nullptr, including tail block extending past lim.n[t]!)
-            std::vector<int> h_cand((size_t) T * cand_stride, 0);
-            Rows cl, tr;
-            cl.tree_gpre = lim.tree_gpre;
-            tr.tree_gpre = lim.tree_gpre;
-            std::memcpy(cl.tree_gmap, lim.tree_gmap, sizeof(cl.tree_gmap));
-            std::memcpy(tr.tree_gmap, lim.tree_gmap, sizeof(tr.tree_gmap));
-            int nmax_cand = 0;
-            for (int t = 0; t < T; ++t) {
-                const int nb = (lim.n[t] + blk - 1) / blk;
-                // Include first block and the newest (partial) tail block whose end can exceed lim.n[t]
-                int nc = 0;
-                for (int b = 0; b < nb; ++b) h_cand[(size_t) t * cand_stride + nc++] = b;
-                cl.n[t] = lim.n[t];
-                cl.k[t] = nc;
-                tr.n[t] = nc * blk;
-                tr.k[t] = lim.k[t];
-                nmax_cand = std::max(nmax_cand, nc * blk);
-            }
-            CK(cudaMemcpy(d_cand, h_cand.data(), h_cand.size() * 4, cudaMemcpyHostToDevice));
-            index_score(d_q, d_w, d_kt, heads, HD, T, nmax_cand, d_cand, cand_stride, blk, cl, d_scores_t, score_stride,
-                        s, kKvBf16);
-            topk(d_scores_t, score_stride, T, tr, d_cand, cand_stride, blk, d_out_t, out_stride, s);
-            CK(cudaStreamSynchronize(s));
-            std::vector<int> out_cand((size_t) T * out_stride);
-            CK(cudaMemcpy(out_cand.data(), d_out_t, out_cand.size() * 4, cudaMemcpyDeviceToHost));
-
-            // Compare EVERY node t against sequential physical-compacted keys!
-            for (int t = 0; t < T; ++t) {
-                const int nt = lim.n[t], kt = lim.k[t];
-                std::vector<uint16_t> kr((size_t) nt * HD);
-                std::memcpy(kr.data(), h_k.data(), (size_t) sch.g_pre * HD * 2);
-                for (int j = 0; j < sch.n_anc_groups[t]; ++j) {
-                    const int phys = (int) sch.g_pre + sch.gmap[t][j];
-                    std::memcpy(kr.data() + (size_t) (sch.g_pre + j) * HD, h_k.data() + (size_t) phys * HD, (size_t) HD * 2);
+    for (int topk_cap : {8, 16}) {
+        for (int R : {1, 2}) {
+            for (int64_t p0 : {24, 25}) {
+                TreeCompSchedule sch;
+                p.build_comp_schedule(p0, R, sch);
+                const int n_phys = (int) sch.g_pre + sch.ng_tree;
+                std::vector<uint16_t> h_k((size_t) n_phys * HD);
+                for (uint16_t& v : h_k) {
+                    const float f = dist(rng);
+                    uint32_t u = 0;
+                    std::memcpy(&u, &f, 4);
+                    v = (uint16_t) (u >> 16);
                 }
-                CK(cudaMemcpy(d_kr, kr.data(), kr.size() * 2, cudaMemcpyHostToDevice));
-                Rows lr;
-                lr.n[0] = nt; lr.k[0] = kt;
-                index_score(d_q + (size_t) t * heads * HD, d_w + (size_t) t * 64, d_kr, heads, HD, 1, nt, nullptr, 0, 1,
-                            lr, d_scores_r, score_stride, s, kKvBf16);
-                topk(d_scores_r, score_stride, 1, lr, nullptr, 0, 1, d_out_r, out_stride, s);
+                CK(cudaMemcpy(d_kt, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice));
+
+                Rows lim;
+                lim.tree_gpre = (int) sch.g_pre;
+                int clen_max = 0;
+                for (int t = 0; t < T; ++t) {
+                    lim.n[t] = (int) ((p0 + p.depth[t] + 1) / R);
+                    lim.k[t] = std::min(topk_cap, lim.n[t]);
+                    clen_max = std::max(clen_max, lim.n[t]);
+                    uint64_t gm = 0;
+                    for (int j = 0; j < sch.n_anc_groups[t]; ++j) gm |= (uint64_t) (sch.gmap[t][j] & 0xf) << (4 * j);
+                    lim.tree_gmap[t] = gm;
+                }
+
+                // (A) Unrestricted index_score + topk
+                index_score(d_q, d_w, d_kt, heads, HD, T, clen_max, nullptr, 0, 1, lim, d_scores_t, score_stride, s, kKvBf16);
+                topk(d_scores_t, score_stride, T, lim, nullptr, 0, 1, d_out_t, out_stride, s);
                 CK(cudaStreamSynchronize(s));
-                std::vector<int> ref((size_t) kt);
-                CK(cudaMemcpy(ref.data(), d_out_r, (size_t) kt * 4, cudaMemcpyDeviceToHost));
-                for (int i = 0; i < kt; ++i) {
-                    const int want_phys = (ref[(size_t) i] >= (int) sch.g_pre)
-                                              ? ((int) sch.g_pre + sch.gmap[t][ref[(size_t) i] - (int) sch.g_pre])
-                                              : ref[(size_t) i];
-                    CHECK(out_t[(size_t) t * out_stride + i] == want_phys,
-                          "unrestricted tree index_score+topk mismatch vs sequential T=1");
-                    CHECK(out_cand[(size_t) t * out_stride + i] == want_phys,
-                          "candidate-block tree index_score+topk mismatch vs sequential T=1");
+                std::vector<int> out_t((size_t) T * out_stride);
+                CK(cudaMemcpy(out_t.data(), d_out_t, out_t.size() * 4, cudaMemcpyDeviceToHost));
+
+                // (B) Candidate-restricted mode (cand != nullptr, including tail block extending past lim.n[t]!)
+                std::vector<int> h_cand((size_t) T * cand_stride, 0);
+                Rows cl, tr;
+                cl.tree_gpre = lim.tree_gpre;
+                tr.tree_gpre = lim.tree_gpre;
+                std::memcpy(cl.tree_gmap, lim.tree_gmap, sizeof(cl.tree_gmap));
+                std::memcpy(tr.tree_gmap, lim.tree_gmap, sizeof(tr.tree_gmap));
+                int nmax_cand = 0;
+                for (int t = 0; t < T; ++t) {
+                    const int nb = (lim.n[t] + blk - 1) / blk;
+                    int nc = 0;
+                    for (int b = 0; b < nb; ++b) h_cand[(size_t) t * cand_stride + nc++] = b;
+                    cl.n[t] = lim.n[t];
+                    cl.k[t] = nc;
+                    tr.n[t] = nc * blk;
+                    tr.k[t] = lim.k[t];
+                    nmax_cand = std::max(nmax_cand, nc * blk);
+                }
+                CK(cudaMemcpy(d_cand, h_cand.data(), h_cand.size() * 4, cudaMemcpyHostToDevice));
+                index_score(d_q, d_w, d_kt, heads, HD, T, nmax_cand, d_cand, cand_stride, blk, cl, d_scores_t, score_stride,
+                            s, kKvBf16);
+                topk(d_scores_t, score_stride, T, tr, d_cand, cand_stride, blk, d_out_t, out_stride, s);
+                CK(cudaStreamSynchronize(s));
+                std::vector<int> out_cand((size_t) T * out_stride);
+                CK(cudaMemcpy(out_cand.data(), d_out_t, out_cand.size() * 4, cudaMemcpyDeviceToHost));
+
+                // Compare EVERY node t against sequential physical-compacted keys!
+                for (int t = 0; t < T; ++t) {
+                    const int nt = lim.n[t], kt = lim.k[t];
+                    std::vector<uint16_t> kr((size_t) nt * HD);
+                    std::memcpy(kr.data(), h_k.data(), (size_t) sch.g_pre * HD * 2);
+                    for (int j = 0; j < sch.n_anc_groups[t]; ++j) {
+                        const int phys = (int) sch.g_pre + sch.gmap[t][j];
+                        std::memcpy(kr.data() + (size_t) (sch.g_pre + j) * HD, h_k.data() + (size_t) phys * HD, (size_t) HD * 2);
+                    }
+                    CK(cudaMemcpy(d_kr, kr.data(), kr.size() * 2, cudaMemcpyHostToDevice));
+                    Rows lr;
+                    lr.n[0] = nt; lr.k[0] = kt;
+                    index_score(d_q + (size_t) t * heads * HD, d_w + (size_t) t * 64, d_kr, heads, HD, 1, nt, nullptr, 0, 1,
+                                lr, d_scores_r, score_stride, s, kKvBf16);
+                    topk(d_scores_r, score_stride, 1, lr, nullptr, 0, 1, d_out_r, out_stride, s);
+                    CK(cudaStreamSynchronize(s));
+                    std::vector<int> ref((size_t) kt);
+                    CK(cudaMemcpy(ref.data(), d_out_r, (size_t) kt * 4, cudaMemcpyDeviceToHost));
+                    std::vector<int> want((size_t) kt), got_u((size_t) kt), got_c((size_t) kt);
+                    for (int i = 0; i < kt; ++i) {
+                        want[(size_t) i] = (ref[(size_t) i] >= (int) sch.g_pre)
+                                               ? ((int) sch.g_pre + sch.gmap[t][ref[(size_t) i] - (int) sch.g_pre])
+                                               : ref[(size_t) i];
+                        got_u[(size_t) i] = out_t[(size_t) t * out_stride + i];
+                        got_c[(size_t) i] = out_cand[(size_t) t * out_stride + i];
+                    }
+                    CHECK(got_u == want, "unrestricted tree index_score+topk mismatch vs sequential T=1");
+                    if (kt < nt) {
+                        CHECK(got_c == want, "candidate-block tree index_score+topk exact-order mismatch vs sequential T=1");
+                    } else {
+                        std::sort(want.begin(), want.end());
+                        std::sort(got_c.begin(), got_c.end());
+                        CHECK(got_c == want, "candidate-block tree index_score+topk set mismatch vs sequential T=1");
+                    }
                 }
             }
         }

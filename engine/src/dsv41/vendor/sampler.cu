@@ -489,11 +489,12 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
             for (int i = 0; i < n_keep; ++i)
                 if (sel_ids[i] == d) { pd = w[i]; break; }
             const double qd = qof(d);
+            const uint64_t draw_off = kTreeDepth ? ((depth_nib >> (4 * t)) & 0xfull) : (uint64_t) t;
             int pick = -1;
             if (qd <= 0.0) {
-                pick = draw(philox_uniform(p.seed, p.counter + (uint64_t) t));   // not a draft from q: the plain draw
-            } else if ((double) philox_uniform(p.seed ^ kSpecAcceptKey, p.counter + (uint64_t) t) * qd < pd) {
-                pick = d;                                                        // kept: probability min(1, p(d)/q(d))
+                pick = draw(philox_uniform(p.seed, p.counter + draw_off));   // not a draft from q: the plain draw
+            } else if ((double) philox_uniform(p.seed ^ kSpecAcceptKey, p.counter + draw_off) * qd < pd) {
+                pick = d;                                                    // kept: probability min(1, p(d)/q(d))
             } else {
                 // rejected: a draw from max(0, p - q), renormalised - over p's kept list (p is 0 outside it)
                 double r[KMAX], z = 0.0;
@@ -502,7 +503,7 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
                     r[i] = x > 0.0 ? x : 0.0;
                     z += r[i];
                 }
-                const float u = philox_uniform(p.seed ^ kSpecResidKey, p.counter + (uint64_t) t);
+                const float u = philox_uniform(p.seed ^ kSpecResidKey, p.counter + draw_off);
                 if (z > 0.0) {
                     double cum = 0.0;
                     for (int i = 0; i < n_keep; ++i) {
@@ -809,6 +810,39 @@ void sample_tree_tokens(const float* logits, int n_tokens, int n_vocab, const in
     strata_ds4_launch((sampler_kernel<0, true>), (unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream, logits,
                       n_vocab, n_tokens, history, history_len, p, out, nullptr, nullptr, depth_nib);
     spec_launched("sample_tree_tokens", stream);
+}
+
+void sample_verify_tree(const float* logits, int n_tokens, int n_vocab, const SamplerParams& p, const SpecList* q,
+                        const int* draft, const int* h_depths, int* out, void* stream, const int* history,
+                        int history_len) {
+    if (n_tokens <= 0 || n_vocab <= 0) return;
+    if (p.greedy || p.temperature <= 0.0f || h_depths == nullptr || q == nullptr || draft == nullptr) {
+        sample_tree_tokens(logits, n_tokens, n_vocab, history, history_len, p, h_depths, out, stream);
+        return;
+    }
+    const bool pen = p.penalty_last_n > 0 && history != nullptr && history_len > 0;
+    spec_check("sample_verify_tree", n_tokens, n_vocab, p, pen);
+    if (n_tokens > 16) {
+        std::fprintf(stderr, "sample_verify_tree: n_tokens %d > 16\n", n_tokens);
+        std::exit(1);
+    }
+#if defined(STRATA_METAL)
+    for (int t = 0; t < n_tokens; ++t) {
+        SamplerParams pt = p;
+        pt.counter = p.counter + (uint64_t) h_depths[t];
+        const int* hrow = pen ? (history + (size_t) t * history_len) : nullptr;
+        host_sample<2>(logits + (size_t) t * n_vocab, 1, n_vocab, hrow, pen ? history_len : 0, pt, out + t,
+                       const_cast<SpecList*>(q + t), draft + t);
+    }
+    return;
+#endif
+    uint64_t depth_nib = 0ull;
+    for (int t = 0; t < n_tokens; ++t) depth_nib |= ((uint64_t) (h_depths[t] & 0xf)) << (4 * t);
+    const unsigned shmem = pen ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned) : 0;
+    strata_ds4_launch((sampler_kernel<2, true>), (unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream, logits,
+                      n_vocab, n_tokens, pen ? history : nullptr, pen ? history_len : 0, p, out,
+                      const_cast<SpecList*>(q), draft, depth_nib);
+    spec_launched("sample_verify_tree", stream);
 }
 
 }  // namespace strata::dsv41k

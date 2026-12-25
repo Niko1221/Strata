@@ -505,25 +505,30 @@ struct SuffixMatcher {
 // Online linear-slope cost estimator: models verify_ms(T, is_tree) = base_ms + slope_ms * (T - 1) + tree_ovh_ms * is_tree.
 // Automatically adapts across RTX 3090, Tesla V100, and different VRAM/RAM MoE ratios.
 struct SpecCostModel {
-    // Sensible cold-start priors for DeepSeek-V4.1-Flash-1214 MoE RAM-streaming decode:
-    // base T=1 ~38 ms, incremental cost per extra token ~3.2 ms (amortized via expert dedup), tree overhead ~0.35 ms.
-    double base_ms = 38.0;
-    double slope_ms = 3.2;
-    double tree_ovh_ms = 0.35;
-    double draft_ms = 4.0;
+    // Realistic warm priors for MoE RAM-streaming decode:
+    // base T=1 ~52 ms, incremental cost per extra sequential token ~16 ms, tree kernel overhead ~0.25 ms, draft ~18 ms.
+    double base_ms = 52.0;
+    double slope_ms = 16.0;
+    double tree_ovh_ms = 1.5;
+    double draft_ms = 18.0;
     double obs_t1 = 0.0;
     int obs_lin_n = 0;
     int obs_tree_n = 0;
     double sum_w = 0.0, sum_x = 0.0, sum_y = 0.0, sum_xx = 0.0, sum_xy = 0.0;
     int reg_n = 0;
 
-    double predict_verify_ms(int T, bool is_tree) const {
+    double predict_verify_ms(int T, bool is_tree, int n_forks = 0) const {
         const double t = std::max(1, T);
-        return std::max(1.0, base_ms + slope_ms * (t - 1.0) + (is_tree ? tree_ovh_ms : 0.0));
+        // MoE RAM-streaming marginal cost is slightly flatter at small T (GPU overlap) and full slope at large T.
+        const double raw_extra = std::max(0.0, t - 1.0);
+        const double small_extra = std::min(raw_extra, 3.0) * 0.90;
+        const double large_extra = std::max(0.0, raw_extra - 3.0) * 1.00;
+        const double eff_extra = std::max(0.0, small_extra + large_extra - 0.15 * (double) std::max(0, n_forks));
+        return std::max(1.0, base_ms + slope_ms * eff_extra + (is_tree ? tree_ovh_ms : 0.0));
     }
 
-    double predict_round_ms(int T, bool is_tree, bool has_draft) const {
-        return predict_verify_ms(T, is_tree) + (has_draft ? draft_ms : 0.0);
+    double predict_round_ms(int T, bool is_tree, bool has_draft, int n_forks = 0) const {
+        return predict_verify_ms(T, is_tree, n_forks) + (has_draft ? draft_ms : 0.0);
     }
 
     void observe_draft(double ms) {
@@ -535,13 +540,15 @@ struct SpecCostModel {
     void observe_verify(int T, bool is_tree, double ms) {
         if (T < 1 || T > kTreeMax || ms <= 0.1 || ms > 2000.0) return;
         const double x = (double) (T - 1);
+        // Reject severe cold-cache / page-fault spikes once warmed up so they never poison slope_ms.
+        if (obs_lin_n >= 4 && ms > (base_ms + slope_ms * x) * 2.5) return;
         if (!is_tree) {
             if (T == 1) {
                 obs_t1 = (obs_t1 <= 0.0) ? ms : (0.85 * obs_t1 + 0.15 * ms);
-                base_ms = obs_t1;
+                base_ms = 0.80 * base_ms + 0.20 * obs_t1;
             }
             // Online damped regression over linear rounds
-            constexpr double decay = 0.96;
+            constexpr double decay = 0.90;
             sum_w = sum_w * decay + 1.0;
             sum_x = sum_x * decay + x;
             sum_y = sum_y * decay + ms;
@@ -552,7 +559,7 @@ struct SpecCostModel {
             if (reg_n >= 6 && denom > 1.0) {
                 const double s = (sum_w * sum_xy - sum_x * sum_y) / denom;
                 const double b = (sum_y - s * sum_x) / sum_w;
-                if (b > 2.0 && b < 500.0 && s >= 0.05 && s < b * 0.8) {
+                if (b > 2.0 && b < 500.0 && s >= 0.05 && s < b * 0.85) {
                     base_ms = 0.80 * base_ms + 0.20 * b;
                     slope_ms = 0.80 * slope_ms + 0.20 * s;
                 }
@@ -570,7 +577,7 @@ struct SpecCostModel {
 // Confidence-shaped expected-gain knapsack builder:
 // Combines DSpark primary spine + suffix tail extension + sparse high-entropy runner-up forks +
 // Markov-conditioned neural fork continuations + post-fork suffix-echo chain grafting.
-// Strictly preserves linear fast path on high-confidence / copy-edit rounds.
+// Strictly preserves linear fast path on high-confidence / copy-edit rounds and never undercuts stock linear spine.
 inline TreePlan16 build_hybrid_spec_tree(int y, int room, const DsparkTreeCand& cand,
                                          const std::vector<int32_t>& hist, const SpecTreeConfig& cfg,
                                          const SpecCostModel& cost, float conf_min, float cum_min,
@@ -584,8 +591,8 @@ inline TreePlan16 build_hybrid_spec_tree(int y, int room, const DsparkTreeCand& 
     }
 
     const bool sampled = temperature > 0.0f;
-    // Softmax sharpness adjustment for sampled mode: higher temp spreads mass slightly onto runner-ups.
-    const float temp_boost = sampled ? std::min(1.45f, 1.0f + 0.35f * std::min(temperature, 1.2f)) : 1.0f;
+    // Use uninflated probabilities (exact softmax + calibrated confidence) so sampled mode never over-forks on low-mass tails.
+    const float temp_boost = 1.0f;
 
     // Candidate node pool (prefix-closed DAG/tree rooted at node 0).
     struct PoolNode {
@@ -620,7 +627,7 @@ inline TreePlan16 build_hybrid_spec_tree(int y, int room, const DsparkTreeCand& 
         n.src = src;
         n.prob = prob;
         n.conf = conf;
-        n.edge_p = std::max(0.01f, std::min(0.98f, edge_p));
+        n.edge_p = std::max(0.01f, std::min(0.99f, edge_p));
         n.reach = pool[(size_t) p_idx].reach * n.edge_p;
         n.on_spine = on_spine;
         pool.push_back(n);
@@ -631,23 +638,29 @@ inline TreePlan16 build_hybrid_spec_tree(int y, int room, const DsparkTreeCand& 
     std::vector<int> spine_pool_idx;
     std::vector<int> spine_path_toks;
     spine_path_toks.push_back(y);
+    int stock_lin_k = 1;   // number of nodes (incl. root) stock linear DSpark would propose
 
     if (has_dspark) {
         // 1. Primary DSpark spine (depth 1..cand.n_spine)
         int cur_p = 0;
         float cum_conf = 1.0f;
+        bool stock_alive = true;
         for (int d = 0; d < cand.n_spine && d < max_t - 1; ++d) {
             const int t0 = cand.spine_tok[d][0];
             if (t0 < 0) break;
             const float p0 = std::max(0.01f, std::min(0.99f, cand.spine_prob[d][0]));
             const float c0 = std::max(0.01f, std::min(0.99f, cand.spine_conf[d]));
             cum_conf *= c0;
-            // Blend DSpark's learned confidence head with exact softmax prob.
-            float edge = 0.55f * c0 + 0.45f * p0;
-            if (sampled) edge = std::max(0.05f, edge * (1.0f - 0.12f * std::min(temperature, 1.0f)));
-            // Keep candidate in pool even slightly below conf_min if knapsack wants it, but respect very low floor.
-            if (d > 0 && cfg.adapt && c0 < conf_min * 0.35f && p0 < 0.25f) break;
-            if (d > 0 && cfg.adapt && cum_min > 0.0f && cum_conf < cum_min * 0.35f) break;
+            if (stock_alive && c0 >= conf_min && (cum_min <= 0.0f || cum_conf >= cum_min)) {
+                ++stock_lin_k;
+            } else {
+                stock_alive = false;
+            }
+            // Blend DSpark's calibrated confidence head with exact softmax prob (no artificial sampled haircut).
+            const float edge = 0.60f * c0 + 0.40f * p0;
+            // Match stock DSpark spine cutoff on depth >= 1 (never bloat verify windows with sub-conf_min DSpark drafts;
+            // keep depth 0 even below conf_min only to evaluate sparse high-entropy rescue forks).
+            if (d > 0 && cfg.adapt && !stock_alive) break;
             const int idx = add_pool(cur_p, t0, SpecSource::DSPARK_SPINE, p0, c0, edge, true);
             if (idx < 0) break;
             spine_pool_idx.push_back(idx);
@@ -693,10 +706,10 @@ inline TreePlan16 build_hybrid_spec_tree(int y, int room, const DsparkTreeCand& 
                 const int ft = cand.spine_tok[d][r];
                 if (ft < 0) continue;
                 const float fp = cand.spine_prob[d][r];
-                if (cfg.adapt && fp < (sampled ? 0.04f : 0.06f)) continue;
+                if (cfg.adapt && fp < (sampled ? 0.18f : 0.20f)) continue;
                 const float rem_left = std::max(0.0f, rem_mass - used_rem);
                 const float edge_f = std::min(rem_left, std::min(rem_mass * 0.85f, fp * scale));
-                if (cfg.adapt && edge_f < 0.045f) continue;
+                if (cfg.adapt && edge_f < 0.16f) continue;
                 if (edge_f <= 0.0f) continue;
                 used_rem += edge_f;
 
@@ -731,12 +744,12 @@ inline TreePlan16 build_hybrid_spec_tree(int y, int room, const DsparkTreeCand& 
                     const auto& c = cand.fork_conts[fc];
                     if (!c.valid || c.parent_depth != d || c.parent_rank != r) continue;
                     if (c.cont1_tok >= 0) {
-                        const float ep1 = 0.55f * std::max(0.01f, c.cont1_conf) + 0.45f * std::max(0.01f, c.cont1_prob);
+                        const float ep1 = 0.60f * std::max(0.01f, c.cont1_conf) + 0.40f * std::max(0.01f, c.cont1_prob);
                         const int c1 = add_pool(fidx, c.cont1_tok, SpecSource::DSPARK_FORK_CONT, c.cont1_prob,
                                                 c.cont1_conf, ep1, false);
                         if (c1 >= 0 && c.cont2_tok >= 0 && !has_suffix_graft) {
                             const float ep2 =
-                                0.55f * std::max(0.01f, c.cont2_conf) + 0.45f * std::max(0.01f, c.cont2_prob);
+                                0.60f * std::max(0.01f, c.cont2_conf) + 0.40f * std::max(0.01f, c.cont2_prob);
                             add_pool(c1, c.cont2_tok, SpecSource::DSPARK_FORK_CONT, c.cont2_prob, c.cont2_conf, ep2,
                                      false);
                         }
@@ -761,22 +774,55 @@ inline TreePlan16 build_hybrid_spec_tree(int y, int room, const DsparkTreeCand& 
         }
     }
 
-    // 4. Greedy prefix-closed Expected-Gain Knapsack selection:
-    //    At each step k = 2..max_t, select the unselected node whose parent is already selected with max reach.
-    //    If cfg.adapt == false (stress/parity mode), ensure at least one non-spine fork is picked if available.
+    // 4. Lookahead prefix-closed Expected-Gain Knapsack selection:
+    //    Scores each eligible node i by max average reach/node across its descendant sub-chain (len 1..3),
+    //    so runner-up forks with high-confidence Markov continuations or post-fork suffix grafts are properly valued.
     std::vector<int> order;
     order.reserve((size_t) max_t);
     order.push_back(0);
     bool picked_fork = false;
 
+    auto chain_avg_gain = [&](int i, int rem_slots) -> float {
+        float best_avg = pool[(size_t) i].reach;
+        float sum = pool[(size_t) i].reach;
+        int cur = i;
+        for (int len = 2; len <= std::min(3, rem_slots); ++len) {
+            int best_ch = -1;
+            float best_ch_r = 0.0f;
+            for (int c = 1; c < (int) pool.size(); ++c) {
+                if (!pool[(size_t) c].selected && pool[(size_t) c].parent == cur && pool[(size_t) c].reach > best_ch_r) {
+                    best_ch_r = pool[(size_t) c].reach;
+                    best_ch = c;
+                }
+            }
+            if (best_ch < 0) break;
+            sum += best_ch_r;
+            best_avg = std::max(best_avg, sum / (float) len);
+            cur = best_ch;
+        }
+        return best_avg;
+    };
+
+    // Preserve the stock DSpark linear spine (conf >= conf_min) first when stock_lin_k >= 2 so we never
+    // undercut stock linear acceptance on code/agentic/edit workloads; then use remaining slots up to max_t
+    // for suffix tail extension and high-value sparse forks!
+    if (cfg.adapt && has_dspark && stock_lin_k >= 2) {
+        for (int s = 0; s < stock_lin_k - 1 && s < (int) spine_pool_idx.size() && (int) order.size() < max_t; ++s) {
+            const int idx = spine_pool_idx[(size_t) s];
+            pool[(size_t) idx].selected = true;
+            order.push_back(idx);
+        }
+    }
+
     while ((int) order.size() < max_t) {
+        const int rem_slots = max_t - (int) order.size();
         int best_i = -1;
         float best_r = -1.0f;
         for (int i = 1; i < (int) pool.size(); ++i) {
             const auto& nd = pool[(size_t) i];
             if (nd.selected) continue;
             if (!pool[(size_t) nd.parent].selected) continue;
-            float score = nd.reach;
+            float score = chain_avg_gain(i, rem_slots);
             if (!cfg.adapt && !picked_fork && !nd.on_spine && (int) order.size() >= 2) {
                 score += 10.0f;   // force at least one fork in non-adaptive parity/stress mode
             }
@@ -793,14 +839,15 @@ inline TreePlan16 build_hybrid_spec_tree(int y, int room, const DsparkTreeCand& 
 
     // Evaluate expected tok/ms for every prefix size k = 1..order.size(), plus pure-linear comparison.
     // DSpark draft_ms is already sunk for this round, so include has_dspark consistently for k = 1..max_t.
+    const double plain_rate = 1.0 / cost.predict_round_ms(1, false, has_dspark, 0);
     int best_k = 1;
-    double best_rate = 1.0 / cost.predict_round_ms(1, false, has_dspark);
+    double best_rate = plain_rate;
     double cum_exp = 1.0;
     bool prefix_has_fork = false;
+    int prefix_forks = 0;
 
-    // Also compute the best pure-linear prefix rate so a tree only wins if it strictly beats pure linear
-    // (accounting for tree_ovh_ms) when cfg.adapt == true!
-    double best_lin_rate = best_rate;
+    // Pure-linear prefix comparison (never undercutting stock_lin_k when stock_lin_k >= 2).
+    double best_lin_rate = plain_rate;
     int best_lin_k = 1;
     {
         double lin_exp = 1.0;
@@ -809,8 +856,15 @@ inline TreePlan16 build_hybrid_spec_tree(int y, int room, const DsparkTreeCand& 
             if (!pool[(size_t) i].on_spine) continue;
             lin_exp += (double) pool[(size_t) i].reach;
             ++lin_k;
-            const double r = lin_exp / cost.predict_round_ms(lin_k, false, has_dspark);
-            if (r > best_lin_rate) {
+            const double r = lin_exp / cost.predict_round_ms(lin_k, false, has_dspark, 0);
+            if (lin_k == stock_lin_k && stock_lin_k >= 2) {
+                // Anchor linear baseline at stock_lin_k so suffix tail extension competes fairly against it.
+                best_lin_rate = r;
+                best_lin_k = lin_k;
+            } else if (lin_k > stock_lin_k && r > best_lin_rate) {
+                best_lin_rate = r;
+                best_lin_k = lin_k;
+            } else if (stock_lin_k <= 1 && r > best_lin_rate) {
                 best_lin_rate = r;
                 best_lin_k = lin_k;
             }
@@ -820,18 +874,35 @@ inline TreePlan16 build_hybrid_spec_tree(int y, int room, const DsparkTreeCand& 
     for (int k = 2; k <= (int) order.size(); ++k) {
         const auto& nd = pool[(size_t) order[(size_t) (k - 1)]];
         cum_exp += (double) nd.reach;
-        if (!nd.on_spine) prefix_has_fork = true;
-        const double rate = cum_exp / cost.predict_round_ms(k, prefix_has_fork, has_dspark);
-        if (rate > best_rate) {
+        if (!nd.on_spine) {
+            prefix_has_fork = true;
+            ++prefix_forks;
+        }
+        const double rate = cum_exp / cost.predict_round_ms(k, prefix_has_fork, has_dspark, prefix_forks);
+        if (k >= stock_lin_k && rate > best_rate) {
             best_rate = rate;
             best_k = k;
         }
     }
 
-    // Adaptive edit / linear protection: if pure linear beats (or ties within 0.5%) the hybrid tree, emit pure linear!
+    // Low-confidence plain fallback discipline: when stock DSpark would skip (stock_lin_k <= 1),
+    // never emit a weak low-confidence linear chain; only override plain T=1 when a branched rescue tree
+    // strictly beats plain T=1 by >= 12% (or when suffix-only has a strong match).
     bool emit_pure_linear = false;
     if (cfg.adapt) {
-        if (best_lin_rate >= best_rate * 0.995) {
+        if (has_dspark && stock_lin_k <= 1) {
+            bool best_has_fork = false;
+            for (int k = 1; k < best_k; ++k) {
+                if (!pool[(size_t) order[(size_t) k]].on_spine) {
+                    best_has_fork = true;
+                    break;
+                }
+            }
+            if (!best_has_fork || best_rate < plain_rate * 1.08) {
+                best_k = 1;
+                emit_pure_linear = false;
+            }
+        } else if (best_lin_rate >= best_rate * 0.995) {
             emit_pure_linear = true;
         }
     } else if ((int) order.size() >= 3) {

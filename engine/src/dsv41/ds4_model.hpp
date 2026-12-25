@@ -183,7 +183,9 @@ public:
     /// draft_tree_candidates runs one DSpark-3 pass and extracts spine Top-4 + Markov-conditioned fork continuations
     /// in one sync; verify_tree verifies any TreePlan16 (bit-identical greedy & sampled) and commits the accepted path.
     int draft_tree_budget() const;
-    bool draft_tree_candidates(int y, DsparkTreeCand& out, std::string& err);
+    bool draft_tree_candidates(int y, DsparkTreeCand& out, std::string& err, float temperature = 0.0f,
+                               float top_p = 1.0f, int top_k = 0, float min_p = 0.0f, uint64_t seed = 0,
+                               uint64_t counter = 0);
     bool verify_tree(const TreePlan16& plan, float temperature, float top_p, int top_k, float min_p, uint64_t seed,
                      uint64_t counter, int& accepted, int& next, std::vector<int>& out_tokens, TreeVerifyMeta& meta,
                      std::string& err);
