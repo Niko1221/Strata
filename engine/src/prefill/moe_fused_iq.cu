@@ -3566,6 +3566,7 @@ bool gu_covered(int t) {
 #if defined(__HIPCC__)
            || (t == T_Q2_0 && dev_info().w12)   // gfx12: the native Q2_0 pack's gate/up on native_w11_kernel (64-value blocks)
            || ((t == T_Q4_K || t == T_Q5_K) && kq_on())   // the gfx11 kernels only
+           || ((t == T_Q2_K || t == T_Q3_K) && f16kq::covers(t) && dev_info().g11_wmma && !dev_info().w12 && f16::requested() && kq_on())
            || ((t == T_Q4_K || t == T_Q5_K) && dev_info().w12)   // gfx12: the native WMMA K-quant gate/up (STRATA_PF_FUSED=1)
            || ((t == T_TQK6 || t == T_TQ2_T) && tq_hip_device(dev_info()))   // STRATA_PF_FUSED_TQ=1 on gfx12; gfx1151 by fused_tq_hip.hpp
            || (t == T_Q8_0 && (((dev_info().w12 || (dev_info().g11_wmma && strata::core::rdna23_rx7900xt())) && q8gu_hip_requested()) || (dev_info().g1151 && strata::core::halo_q4_fast())))   // STRATA_PF_FUSED_Q8GU=1 on gfx12 / RX 7900 XT fast mode; STRATA_HALO_Q4=1 fast form on gfx1151
@@ -3716,6 +3717,7 @@ bool d_covered_on(int t, const DevInfo& d) {
     if (t == T_NVFP4) return d.g11_wmma && !d.w12 && h11p_wanted();   // gfx11 WMMA (STRATA_PF_F16=2): behind an NVFP4 gate/up only (native_supported)
     if (d.w12 && r9700_fused_moe_on() && r9700_d_ok(t)) return true;
     if (((d.w12 && kqp_r9700_pf_on()) || (d.g1151 && kqp_strix_pf_on())) && kqp_d_ok(t)) return true;
+    if ((t == T_Q2_K || t == T_Q3_K) && f16kq::covers_down(t) && d.g11_wmma && !d.w12 && f16::requested() && kq_on()) return true;
 #else
     if (iq_down_format(t)) return d.occ_iq_down > 0 && d.occ_nt <= 0 && !d.ws;
     if (t == T_Q5_0) return d.q50;   // STRATA_PF_FUSED_Q50=1 and its kernels set up (dev_info)

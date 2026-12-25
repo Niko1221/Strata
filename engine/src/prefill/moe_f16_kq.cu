@@ -40,7 +40,8 @@ namespace {
 
 using namespace f16;
 
-constexpr int T_Q4_K = (int) strata::quant::Type::Q4_K, T_Q5_K = (int) strata::quant::Type::Q5_K;
+constexpr int T_Q2_K = (int) strata::quant::Type::Q2_K, T_Q3_K = (int) strata::quant::Type::Q3_K,
+              T_Q4_K = (int) strata::quant::Type::Q4_K, T_Q5_K = (int) strata::quant::Type::Q5_K;
 constexpr int GU_NS = kMoeEmbd / 64, D_NS = kMoeFF / 64;   // stages of 64 values (the compiled geometry's: 40 and 10 for Flash-Next)
 constexpr int FEAT = 64;                             // features (gate rows = up rows) per gate/up item
 
@@ -303,19 +304,203 @@ __global__ void __launch_bounds__(THREADS) down_kernel(const Batch b, const Nati
 #endif
 }
 
+// Unaligned loads for 256-value K-quant blocks whose byte size is not 16-byte aligned (Q3_K: 110 B, Q2_K: 84 B).
+__device__ __forceinline__ uint32_t ld_u32(const uint8_t* p) {
+    uint32_t v;
+    __builtin_memcpy(&v, p, 4);
+    return v;
+}
+__device__ __forceinline__ uint16_t ld_u16(const uint8_t* p) {
+    uint16_t v;
+    __builtin_memcpy(&v, p, 2);
+    return v;
+}
+__device__ __forceinline__ uint4 ld_u4(const uint8_t* p) {
+    return make_uint4(ld_u32(p), ld_u32(p + 4), ld_u32(p + 8), ld_u32(p + 12));
+}
+
+// Q2_K / Q3_K fused FP16 WMMA kernel for both gate/up (GU=true) and down (GU=false).
+// Each stage covers 64 K values (two 32-value K blocks = four 16-value sub-blocks); one 256-value block spans 4 stages.
+template <int WT, bool GU, int BN, bool D16 = false>
+__global__ void __launch_bounds__(THREADS) kq23_kernel(const Batch b, const NativeGeom geo, const int32_t* __restrict__ ts,
+                                                       const int2* __restrict__ tiles, const int32_t* __restrict__ off,
+                                                       const uint8_t* __restrict__ act, const int32_t* __restrict__ src,
+                                                       uint8_t* __restrict__ out, float* __restrict__ dm_out) {
+#if STRATA_F16_DEVICE
+    constexpr bool Q3K = (WT == T_Q3_K);
+    constexpr int BLK_BYTES = Q3K ? 110 : 84;
+    constexpr int NFB = GU ? GU_NFB : D_NFB;
+    constexpr int NS = GU ? GU_NS : D_NS;
+    constexpr int CODE_BYTES = ROWS * 2 * 16;
+    constexpr int HMASK_BYTES = Q3K ? ROWS * 2 * 16 : 0;
+    constexpr int SCALE_BYTES = 4 * ROWS * 4;
+    constexpr int STAGE_BYTES = CODE_BYTES + HMASK_BYTES + SCALE_BYTES + ActStage<BN>::BYTES;
+    static_assert((GU ? GU_EPI_BYTES : D_EPI_BYTES) <= STAGE_BYTES, "the epilogue fits the stage");
+    __shared__ __attribute__((aligned(16))) uint8_t lds[STAGE_BYTES];
+    __shared__ int srow[BN];
+    auto* s_codes = reinterpret_cast<uint4*>(lds);
+    auto* s_hmask = reinterpret_cast<uint4*>(lds + CODE_BYTES);
+    auto* s_scale = reinterpret_cast<uint32_t*>(lds + CODE_BYTES + HMASK_BYTES);
+    auto* s_act = reinterpret_cast<uint4*>(lds + CODE_BYTES + HMASK_BYTES + SCALE_BYTES);
+
+    const int tid = threadIdx.x, wave = tid >> 5, sub_lane = tid & 15;
+    const int f_c = tid & 1;
+    const auto swizzle = [](int row, int c) { return row * 2 + (c ^ ((row >> 2) & 1)); };
+    const __half2 magic = __floats2half2_rn(-1024.0f, -1024.0f);
+
+    int fb, e, row0, nrows;
+    if (!work_item<BN, NFB>(b, ts, tiles, off, blockIdx.x, fb, e, row0, nrows)) return;
+    const int live_tiles = (nrows + 15) / 16;
+    const uint8_t* blob = b.blob[e - b.e0];
+    if (tid < BN) {
+        if constexpr (GU) srow[tid] = tid < nrows ? src[row0 + tid] : -1;
+        else srow[tid] = tid < nrows ? row0 + tid : -1;
+    }
+    __syncthreads();
+
+    const uint8_t* f_ptr = GU
+        ? (blob + ((tid >> 1) >= FEAT ? geo.up_off : 0) + (size_t) (fb * FEAT + ((tid >> 1) & (FEAT - 1))) * geo.gu_row)
+        : (blob + geo.down_off + (size_t) (fb * ROWS + (tid >> 1)) * geo.d_row);
+
+    uint4 q_cache[2] = {};
+    uint4 hm_cache = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t sc_words[4] = {};
+    uint32_t dm_raw = 0;
+    uint16_t d_raw = 0;
+    ActStage<BN> as;
+    as.init(act, GU ? GU_ACT_LD : H_LD, srow, tid);
+
+    const auto fetch_stage = [&](int s) {
+        if ((s & 3) == 0) {
+            const uint8_t* bp = f_ptr + (size_t) (s >> 2) * BLK_BYTES;
+            if constexpr (Q3K) {
+                hm_cache = ld_u4(bp + 16 * f_c);
+                q_cache[0] = ld_u4(bp + 32 + 16 * f_c);
+                q_cache[1] = ld_u4(bp + 64 + 16 * f_c);
+                const uint32_t a0 = ld_u32(bp + 96), a1 = ld_u32(bp + 100), a2 = ld_u32(bp + 104);
+                constexpr uint32_t km1 = 0x03030303U, km2 = 0x0F0F0F0FU;
+                sc_words[0] = (a0 & km2) | (((a2 >> 0U) & km1) << 4U);
+                sc_words[1] = (a1 & km2) | (((a2 >> 2U) & km1) << 4U);
+                sc_words[2] = ((a0 >> 4U) & km2) | (((a2 >> 4U) & km1) << 4U);
+                sc_words[3] = ((a1 >> 4U) & km2) | (((a2 >> 6U) & km1) << 4U);
+                d_raw = ld_u16(bp + 108);
+            } else {
+                sc_words[0] = ld_u32(bp + 0);
+                sc_words[1] = ld_u32(bp + 4);
+                sc_words[2] = ld_u32(bp + 8);
+                sc_words[3] = ld_u32(bp + 12);
+                q_cache[0] = ld_u4(bp + 16 + 16 * f_c);
+                q_cache[1] = ld_u4(bp + 48 + 16 * f_c);
+                dm_raw = ld_u32(bp + 80);
+            }
+        }
+        as.fetch(s);
+    };
+
+    const auto commit_stage = [&](int s) {
+        const int row = tid >> 1;
+        const int sub = s & 3;
+        s_codes[swizzle(row, f_c)] = (sub < 2) ? q_cache[0] : q_cache[1];
+        if constexpr (Q3K) s_hmask[swizzle(row, f_c)] = hm_cache;
+        const uint32_t w = sc_words[sub] >> (16U * (unsigned) f_c);
+        const uint32_t s0 = w & 0xFFU, s1 = (w >> 8U) & 0xFFU;
+        if constexpr (Q3K) {
+            const float d = __half2float(__ushort_as_half(d_raw));
+            const float sc0 = d * (float) ((int) s0 - 32);
+            const float sc1 = d * (float) ((int) s1 - 32);
+            s_scale[(f_c * 2 + 0) * ROWS + row] = __builtin_bit_cast(uint32_t, __floats2half2_rn(sc0, -4.0f * sc0));
+            s_scale[(f_c * 2 + 1) * ROWS + row] = __builtin_bit_cast(uint32_t, __floats2half2_rn(sc1, -4.0f * sc1));
+        } else {
+            const __half2 dm = __builtin_bit_cast(__half2, dm_raw);
+            const float d = __low2float(dm), dmin = __high2float(dm);
+            s_scale[(f_c * 2 + 0) * ROWS + row] =
+                __builtin_bit_cast(uint32_t, __floats2half2_rn(d * (float) (s0 & 0xFU), -dmin * (float) (s0 >> 4U)));
+            s_scale[(f_c * 2 + 1) * ROWS + row] =
+                __builtin_bit_cast(uint32_t, __floats2half2_rn(d * (float) (s1 & 0xFU), -dmin * (float) (s1 >> 4U)));
+        }
+        as.commit(s_act);
+    };
+
+    v8f acc[BN / 16];
+#pragma unroll
+    for (int j = 0; j < BN / 16; ++j) acc[j] = v8f{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    const auto compute_stage = [&](int s) {
+        const int sub = s & 3;
+        const int row = wave * 16 + sub_lane;
+        const uint4 raw0 = s_codes[swizzle(row, 0)], raw1 = s_codes[swizzle(row, 1)];
+        const uint32_t qwords[8] = {raw0.x, raw0.y, raw0.z, raw0.w, raw1.x, raw1.y, raw1.z, raw1.w};
+        uint32_t hmwords[8] = {};
+        if constexpr (Q3K) {
+            const uint4 hm0 = s_hmask[swizzle(row, 0)], hm1 = s_hmask[swizzle(row, 1)];
+            hmwords[0] = hm0.x; hmwords[1] = hm0.y; hmwords[2] = hm0.z; hmwords[3] = hm0.w;
+            hmwords[4] = hm1.x; hmwords[5] = hm1.y; hmwords[6] = hm1.z; hmwords[7] = hm1.w;
+        }
+#pragma unroll
+        for (int kb = 0; kb < 2; ++kb) {
+            const unsigned q_shift = 2U * (unsigned) ((sub & 1) * 2 + kb);
+            const unsigned hm_bit = (unsigned) (2 * sub + kb);
+            const __half2 sb0 = __builtin_bit_cast(__half2, s_scale[(kb * 2 + 0) * ROWS + row]);
+            const __half2 sb1 = __builtin_bit_cast(__half2, s_scale[(kb * 2 + 1) * ROWS + row]);
+            const __half2 sc0 = __low2half2(sb0), bi0 = __high2half2(sb0);
+            const __half2 sc1 = __low2half2(sb1), bi1 = __high2half2(sb1);
+            __half2 hh[16];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                uint32_t u = (qwords[i] >> q_shift) & 0x03030303U;
+                if constexpr (Q3K) u |= ((hmwords[i] >> hm_bit) & 0x01010101U) << 2U;
+                codes_to_halves(u, magic, i < 4 ? sc0 : sc1, i < 4 ? bi0 : bi1, hh[2 * i], hh[2 * i + 1]);
+            }
+            v16h a_lo, a_hi;
+            __builtin_memcpy(&a_lo, &hh[0], 32);
+            __builtin_memcpy(&a_hi, &hh[8], 32);
+            mma_tiles<BN>(acc, a_lo, a_hi, s_act, kb, sub_lane, live_tiles);
+        }
+    };
+
+    fetch_stage(0);
+    for (int s = 0; s < NS; ++s) {
+        commit_stage(s);
+        __syncthreads();
+        if (s + 1 < NS) fetch_stage(s + 1);
+        compute_stage(s);
+        __syncthreads();
+    }
+    if constexpr (GU) gu_epilogue<BN>(acc, lds, tid, live_tiles, nrows, row0, fb, out);
+    else down_epilogue<BN, D16>(acc, lds, tid, live_tiles, nrows, row0, fb, dm_out);
+#else
+    (void) b; (void) geo; (void) ts; (void) tiles; (void) off; (void) act; (void) src; (void) out; (void) dm_out;
+    __builtin_trap();
+#endif
+}
+
 }  // namespace
 
-bool covers(int gu_type) { return gu_type == T_Q4_K || gu_type == T_Q5_K; }
+bool covers(int gu_type) { return gu_type == T_Q4_K || gu_type == T_Q5_K || gu_type == T_Q2_K || gu_type == T_Q3_K; }
 
-bool covers_down(int d_type) { return d_type == (int) strata::quant::Type::Q5_1; }
+bool covers_down(int d_type) {
+    return d_type == (int) strata::quant::Type::Q5_1 ||
+           ((d_type == T_Q2_K || d_type == T_Q3_K) && (kMoeFF % 256 == 0));
+}
 
 void gate_up(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t n,
              int n_expert, int64_t work_bound, const uint8_t* act, const int32_t* src, uint8_t* out, cudaStream_t s) {
     // one block per work item, the grid the batch's bound (gufo's launch: the hardware balances the blocks; the items
     // of a tile are consecutive, so they meet its activations in L2)
     const unsigned grid = (unsigned) std::max<int64_t>(1, work_bound * GU_NFB);
+    const bool wide = pick_bn(n, n_expert) == 2 * kTileRows;
+    if (g.gu_type == T_Q3_K) {
+        if (wide) kq23_kernel<T_Q3_K, true, 2 * kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, act, src, out, nullptr);
+        else kq23_kernel<T_Q3_K, true, kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, act, src, out, nullptr);
+        return;
+    }
+    if (g.gu_type == T_Q2_K) {
+        if (wide) kq23_kernel<T_Q2_K, true, 2 * kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, act, src, out, nullptr);
+        else kq23_kernel<T_Q2_K, true, kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, act, src, out, nullptr);
+        return;
+    }
     const bool q5k = g.gu_type == T_Q5_K;
-    if (pick_bn(n, n_expert) == 2 * kTileRows) {
+    if (wide) {
         if (q5k) gate_up_kernel<T_Q5_K, 2 * kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, act, src, out);
         else gate_up_kernel<T_Q4_K, 2 * kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, act, src, out);
     } else {
@@ -327,7 +512,30 @@ void gate_up(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2*
 void down(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t n, int n_expert,
           int64_t work_bound, const uint8_t* h, float* dm, cudaStream_t s, bool d16) {
     const unsigned grid = (unsigned) std::max<int64_t>(1, work_bound * D_NFB);
-    if (pick_bn(n, n_expert) == 2 * kTileRows) {
+    const bool wide = pick_bn(n, n_expert) == 2 * kTileRows;
+    if constexpr (kMoeFF % 256 == 0) {
+        if (g.d_type == T_Q3_K) {
+            if (wide) {
+                if (d16) kq23_kernel<T_Q3_K, false, 2 * kTileRows, true><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, nullptr, nullptr, dm);
+                else kq23_kernel<T_Q3_K, false, 2 * kTileRows, false><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, nullptr, nullptr, dm);
+            } else {
+                if (d16) kq23_kernel<T_Q3_K, false, kTileRows, true><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, nullptr, nullptr, dm);
+                else kq23_kernel<T_Q3_K, false, kTileRows, false><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, nullptr, nullptr, dm);
+            }
+            return;
+        }
+        if (g.d_type == T_Q2_K) {
+            if (wide) {
+                if (d16) kq23_kernel<T_Q2_K, false, 2 * kTileRows, true><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, nullptr, nullptr, dm);
+                else kq23_kernel<T_Q2_K, false, 2 * kTileRows, false><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, nullptr, nullptr, dm);
+            } else {
+                if (d16) kq23_kernel<T_Q2_K, false, kTileRows, true><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, nullptr, nullptr, dm);
+                else kq23_kernel<T_Q2_K, false, kTileRows, false><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, nullptr, nullptr, dm);
+            }
+            return;
+        }
+    }
+    if (wide) {
         if (d16) down_kernel<2 * kTileRows, true><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);
         else down_kernel<2 * kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);
     } else {
