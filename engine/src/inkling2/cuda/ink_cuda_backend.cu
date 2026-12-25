@@ -5,6 +5,7 @@
 #include "ink_backend.h"
 #include "ink_batch.h"
 #include "ink_manifest.h"
+#include "ink_spec_tree.h"
 
 #include "ink_cuda.cuh"
 #include "ink_dspark.cuh"
@@ -439,6 +440,11 @@ public:
         if (opts.spec_plain >= 0.0) spec_cfg_.plain = (float)opts.spec_plain;
         spec_cfg_.beam = std::max(1, std::min(8, spec_cfg_.beam));
         spec_cfg_.log = std::getenv("STRATA_INK_SPEC_LOG") != nullptr;
+        spec_tree_cfg_ = InkSpecTreeConfig::resolve(opts.draft_tree, opts.spec_stats);
+        cost_model_.determ = spec_tree_cfg_.determ;
+        cost_model_.reset_request();
+        suffix_matcher_.reset();
+        spec_telem_.reset();
         cleanup();
         int n_dev = 0;
         cudaError_t ce = cudaGetDeviceCount(&n_dev);
@@ -799,6 +805,7 @@ public:
         int chunk_try = plan_prefill_chunk(plan_in, plan, model_.all_sf4_vram, model_.ls_active, led_loaded);
         for (;;) {
             runner_ = std::make_unique<strata::ink::InkCudaRunner>(model_);
+            runner_->want_deep_tree = spec_tree_cfg_.enabled();
             runner_->use_cuda_graph = vf_graph_ok && !model_.ep2_active && !model_.ls_active;
             if (const char* ng = std::getenv("STRATA_INK_NO_GRAPH"); ng && ng[0] == '1' && runner_->use_cuda_graph) {
                 // diagnostic: launch every kernel of a step eagerly, as the layer-split / EP2 paths always do
@@ -861,6 +868,14 @@ public:
             dspark_->adapt.on = strata::ink::sm120_cfg(gpu_id_).spec_adapt && !strata::ink::rtx5090::exact_mode_on();   // fast only; the exact form keeps the static window model
             try {
                 dspark_->init(eff_max_ctx_, 512);
+                if (spec_tree_cfg_.enabled() && dspark_->ready && dspark_->df2 != nullptr) {
+                    dspark_->df2->enable_tree_cand();
+                }
+                if (spec_tree_cfg_.enabled() && dspark_->ready) {
+                    std::fprintf(stderr, "[InkCUDA] opt-in hybrid linear+tree spec enabled (max_nodes=%d, drafter=%s, adapt=%d, spec_stats=%d)\n",
+                                 spec_tree_cfg_.max_nodes(), dspark_->df2 ? "dflash2" : "dspark",
+                                 spec_tree_cfg_.adapt ? 1 : 0, spec_tree_cfg_.spec_stats ? 1 : 0);
+                }
             } catch (const strata::ink::InkAllocFailure& ex) {
                 dspark_->free_all();
                 dspark_.reset();
@@ -962,7 +977,10 @@ public:
         if (slot < (int)prompt_ckpts_.size()) prompt_ckpts_[slot].valid = false;
         if (slot < (int)shared_ckpts_.size()) shared_ckpts_[slot].valid = false;
         if (slot >= 0 && slot < (int)slot_hists_.size()) slot_hists_[slot].clear();
-        if (slot == 0) { dspark_slot_ = -1; tree_snap_ready_ = false; pld_hist_.clear(); slot0_hist_.clear(); }
+        if (slot == 0) {
+            dspark_slot_ = -1; tree_snap_ready_ = false; pld_hist_.clear(); slot0_hist_.clear();
+            if (spec_tree_cfg_.enabled()) { suffix_matcher_.reset(); cost_model_.reset_request(); }
+        }
         if (bspec_) bspec_->reset_slot(slot);
     }
 
@@ -1141,7 +1159,10 @@ public:
         const auto& ck = ckpts[slot];
         if (!ck.valid || ck.seq_len != seq_len) return false;
         snap_active_[slot] = false;
-        if (slot == 0) tree_snap_ready_ = false;
+        if (slot == 0) {
+            tree_snap_ready_ = false;
+            if (spec_tree_cfg_.enabled()) { suffix_matcher_.truncate(seq_len); cost_model_.reset_request(); }
+        }
         // 1. Restore ShortConv state
         const size_t sc_elems = (size_t)strata::ink::kInkVisits * 3 * strata::ink::kInkSconvCh;
         if (model_.ls_active) {
@@ -1359,6 +1380,9 @@ public:
     void rollback_slot(int slot, int keep_len) override {
         if (slot == 0 && keep_len >= 0 && (size_t)keep_len < pld_hist_.size()) {
             pld_hist_.resize((size_t)keep_len);
+        }
+        if (slot == 0 && spec_tree_cfg_.enabled() && keep_len >= 0) {
+            suffix_matcher_.truncate(keep_len);
         }
         if (!initialized_ || slot < 0 || slot >= max_slots_ || model_.ls_active || !d_sconv_snap_) return;
         if (snap_active_[slot]) {
@@ -1713,6 +1737,9 @@ public:
                         ? runner_->forward_seq_allvram_macro(all_toks.data(), p0_all, total_m, slot, want_taps_lm, last_mc, tap_cb)
                         : runner_->forward_seq_layer_major(all_toks.data(), p0_all, total_m, slot, want_taps_lm, last_mc, tap_cb);
                     if (ok_lm && last_mc > 0) {
+                        if (spec_tree_cfg_.enabled() && slot == 0 && p0_all >= 0) {
+                            suffix_matcher_.sync_tokens(p0_all, all_toks.data(), total_m);
+                        }
                         const int base_off = total_m - last_mc;
                         std::vector<int> loc_idx, dst_rows;
                         for (int k = 0; k < last_mc; ++k) {
@@ -1756,6 +1783,15 @@ public:
                     runner_->has_img_step = false;
                 }
 
+                if (spec_tree_cfg_.enabled() && slot == 0 && p0 >= 0) {
+                    if (!any_img) {
+                        suffix_matcher_.sync_tokens(p0, toks.data(), M);
+                    } else {
+                        std::vector<int32_t> masked_toks(M);
+                        for (int k = 0; k < M; ++k) masked_toks[k] = is_img[k] ? -1 : toks[k];
+                        suffix_matcher_.sync_tokens(p0, masked_toks.data(), M);
+                    }
+                }
                 if (track_pld90_ && slot == 0 && !any_img && p0 >= 0) {   // only when the 5090-family drafting part is on (review finding: this copy ran for everyone)
                     const bool dpol_c1 = (runner_->max_slots == 1 && strata::ink::ink_5090_draftpol_on(gpu_id_));
                     if (p0 == 0 && dpol_c1) {
@@ -1960,6 +1996,273 @@ public:
         return strata::core::ink_draft_plain_step(draft_hybrid_now(), ctx_pos, draft_forced_, dev_cc_);
     }
 
+    void reset_spec_stats() override {
+        spec_telem_.reset();
+    }
+
+    void record_external_spec_round(int n_draft, int n_emit, double step_ms) override {
+        if (!spec_tree_cfg_.spec_stats) return;
+        InkHybridPlan p{};
+        p.init_root(0);
+        const bool is_df2 = (dspark_ && dspark_->df2 != nullptr);
+        const InkDraftSource src = is_df2 ? InkDraftSource::DFLASH2_SPINE : InkDraftSource::DSPARK_SPINE;
+        const int nd = std::max(0, std::min(kInkHybridMaxTree - 1, n_draft));
+        for (int k = 0; k < nd; ++k) {
+            p.add_node(k, k + 1, src, true, 0.0f, 0.0f);
+        }
+        int32_t path[kInkHybridMaxTree] = {};
+        const int ne = std::max(1, std::min(p.M, n_emit));
+        for (int k = 0; k < ne; ++k) path[k] = k;
+        spec_telem_.observe_round(p, ne, path, 0.0, step_ms, 0.0);
+    }
+
+    void flush_spec_stats(double tok_per_s, double ttft_ms) override {
+        if (!spec_tree_cfg_.spec_stats) return;
+        if (spec_telem_.verify_rounds == 0 && spec_telem_.plain_rounds == 0) return;
+        spec_telem_.emit_stderr(tok_per_s, ttft_ms);
+    }
+
+    bool supports_sampled_spec() const noexcept override {
+        return initialized_ && spec_tree_cfg_.enabled() && !model_.ls_active && dspark_ && dspark_->ready;
+    }
+
+    int dspark_spec_step_sampled(
+        int slot,
+        int32_t anchor_tok,
+        int anchor_pos,
+        int max_emit,
+        float temperature,
+        int top_k,
+        float top_p,
+        float min_p,
+        uint64_t rng_seed,
+        uint64_t rng_offset,
+        int32_t* out_emitted,
+        int* out_drafted,
+        std::string& err) override {
+        if (!spec_tree_cfg_.enabled()) return 0;
+        return spec_step_hybrid_tree(
+            true, slot, anchor_tok, anchor_pos, max_emit,
+            temperature, top_k, top_p, min_p, rng_seed, rng_offset,
+            out_emitted, out_drafted, err);
+    }
+
+    // Opt-in lossless hybrid linear+tree speculative step (greedy AND sampled, DFlash-2 AND DSpark, sm_70..sm_120)
+    int spec_step_hybrid_tree(
+        bool sampled,
+        int slot,
+        int32_t anchor_tok,
+        int anchor_pos,
+        int max_emit,
+        float temperature,
+        int top_k,
+        float top_p,
+        float min_p,
+        uint64_t rng_seed,
+        uint64_t rng_offset,
+        int32_t* out_emitted,
+        int* out_drafted,
+        std::string& /*err*/) {
+        if (!initialized_ || model_.ls_active || !dspark_ || !dspark_->ready || slot != 0 || dspark_slot_ != 0) return 0;
+        if (strata::core::ink_draft_plain_step(draft_hybrid_now(), anchor_pos, draft_forced_, dev_cc_)) return 0;
+
+        const int max_nodes = std::min(spec_tree_cfg_.max_nodes(), std::min(runner_->tree_cap, kInkHybridMaxDraftNodes));
+        if (max_nodes < 2 || max_emit < 1 || !out_emitted) return 0;
+        const bool deep_ok = (runner_->d_tree_anc32 != nullptr) && !runner_->elastic_kv.needs_eager_for_pos(anchor_pos + max_nodes);
+        const int max_depth = deep_ok
+            ? std::min(strata::ink::kInkDeepTreeDepth - 1, max_nodes - 1)
+            : std::min(strata::ink::kInkMaxTreeDepth - 1, max_nodes - 1);
+        const int need_pos = anchor_pos + max_depth + 2;
+        if (anchor_pos <= 0 || need_pos >= eff_max_ctx_ || need_pos >= dspark_->max_ctx) return 0;
+        if (!runner_->ensure_global_kv_cap(need_pos) || !dspark_->ensure_ctx_cap(need_pos)) return 0;
+        if (sampled && !topk_.ensure(max_nodes)) return 0;
+
+        auto sp_now = [] { return std::chrono::steady_clock::now(); };
+        auto sp_ms  = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        const bool want_timing = spec_tree_cfg_.spec_stats || !spec_tree_cfg_.determ;
+        const auto t0 = want_timing ? sp_now() : std::chrono::steady_clock::time_point{};
+
+        const int prev_gen_start = suffix_matcher_.gen_start_pos();
+        suffix_matcher_.begin_request(anchor_pos);
+        if (suffix_matcher_.gen_start_pos() != prev_gen_start) {
+            cost_model_.reset_request();
+        }
+        // Ensure anchor_tok is visible at anchor_pos in suffix history
+        if ((int)suffix_matcher_.history().size() <= anchor_pos || suffix_matcher_.history()[(size_t)anchor_pos] != anchor_tok) {
+            suffix_matcher_.set_anchor_token(anchor_pos, anchor_tok);
+        }
+
+        // 1. Propose hybrid linear+tree plan: Root Suffix-Echo -> else DFlash-2 or DSpark + Sparse Forks + Post-Fork Suffix Grafting
+        InkHybridPlan plan{};
+        int32_t root_suf_c0 = -1;
+        bool root_suf_gen = false;
+        const bool used_root_suf = build_root_suffix_plan(
+            suffix_matcher_, cost_model_, anchor_tok, anchor_pos, max_nodes, max_depth, sampled,
+            plan, root_suf_c0, root_suf_gen);
+
+        if (!used_root_suf) {
+            if (dspark_->df2 != nullptr) {
+                if (dspark_->df2_plain_ctx(anchor_pos)) {
+                    plan.init_root(anchor_tok);
+                    plan.used_dflash2 = true;
+                } else {
+                    static_assert(sizeof(InkDf2TreeCand) == sizeof(strata::ink::df2::Df2TreeCand),
+                                  "InkDf2TreeCand must match df2::Df2TreeCand layout");
+                    int32_t ids7[7] = {};
+                    float conf7[7] = {};
+                    strata::ink::df2::Df2TreeCand gpu_tc{};
+                    const int32_t slot0 = 0;
+                    if (!dspark_->df2->draft(1, &slot0, &anchor_tok, &anchor_pos, ids7, conf7, nullptr, nullptr, &gpu_tc)) {
+                        plan.init_root(anchor_tok);
+                        plan.used_dflash2 = true;
+                    } else {
+                        InkDf2TreeCand host_tc{};
+                        std::memcpy(&host_tc, &gpu_tc, sizeof(host_tc));
+                        build_hybrid_tree_df2(
+                            host_tc, suffix_matcher_, cost_model_, spec_tree_cfg_,
+                            anchor_tok, anchor_pos, max_nodes, max_depth, sampled,
+                            dspark_->df2->conf_pow, plan);
+                    }
+                }
+            } else {
+                const int cnt = dspark_->draft_beam_pool(anchor_tok, anchor_pos, spec_cfg_.beam);
+                InkDsparkPoolView pv{dspark_->h_pool_tok, dspark_->h_pool_parent, dspark_->h_pool_depth, dspark_->h_pool_logp, cnt};
+                build_hybrid_tree_dspark(
+                    pv, suffix_matcher_, cost_model_, spec_tree_cfg_,
+                    anchor_tok, anchor_pos, max_nodes, max_depth, sampled, plan);
+            }
+        }
+        const auto t1 = want_timing ? sp_now() : std::chrono::steady_clock::time_point{};
+        const double prop_ms = want_timing ? sp_ms(t0, t1) : 0.0;
+        const int V = model_.man.c.vocab_unpadded;
+
+        // 2. Fast M == 1 plain bypass (zero tree staging/commit overhead!)
+        if (plan.M <= 1) {
+            runner_->forward_seq(&anchor_tok, anchor_pos, 1, 0, true);
+            int32_t tok_next = 0;
+            if (!sampled) {
+                runner_->head_argmax_exact(1, &tok_next);
+            } else {
+                runner_->head_logits_full(1);
+                INK_CK(topk_.run(runner_->d_logits, 1, V, runner_->st));
+                INK_CK(cudaStreamSynchronize(runner_->st));
+                if (topk_.h_fin[0] == 0) return 0;
+                float cvals[strata::ink::kTopkCand];
+                int32_t cids[strata::ink::kTopkCand];
+                for (int j = 0; j < strata::ink::kTopkCand; ++j) {
+                    const uint64_t key = topk_.h_out[j];
+                    int32_t id = strata::ink::ink_topk_key_index(key);
+                    if (id < 0 || id >= V) id = 0;
+                    cvals[j] = strata::ink::ink_topk_key_value(key);
+                    cids[j] = id;
+                }
+                InkTreeSampleParams sp{temperature, top_k, top_p, min_p, rng_seed, static_cast<uint64_t>(anchor_pos)};
+                int32_t p1[1] = {0};
+                verify_tree_sampled_direct(plan, cvals, cids, strata::ink::kTopkCand, V, sp, 1, p1, &tok_next);
+            }
+            out_emitted[0] = tok_next;
+            if (dspark_->df2 != nullptr) dspark_->df2->ingest_seq(runner_->d_taps, 0, anchor_pos, 1);
+            else dspark_->ingest_taps(anchor_pos, 1);
+            const auto t2 = want_timing ? sp_now() : std::chrono::steady_clock::time_point{};
+            const double v_ms = want_timing ? sp_ms(t1, t2) : 0.0;
+            tree_snap_ready_ = false;
+            suffix_matcher_.record_anchor_and_emitted(anchor_pos, anchor_tok, out_emitted, 1);
+            cost_model_.observe_timing(1, anchor_pos, sampled, 0.0, v_ms);
+            if (spec_tree_cfg_.spec_stats) spec_telem_.observe_plain_round(v_ms);
+            if (out_drafted) *out_drafted = 0;
+            return 1;
+        }
+
+        // 3. Build InkTreeSpec + snapshot slot-0 ShortConv + run single CUDA-Graphed 48-visit verify!
+        strata::ink::InkTreeSpec tr{};
+        tr.M = plan.M;
+        for (int i = 0; i < plan.M; ++i) {
+            tr.tok[i] = plan.tok[i];
+            tr.parent[i] = plan.parent[i];
+            tr.depth[i] = plan.depth[i];
+        }
+        tr.build();
+
+        strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+            runner_->d_sconv_pool_arr, d_sconv_snap_, 0, runner_->max_slots, true);
+
+        runner_->forward_tree_verify(tr, anchor_pos, 0, true);
+
+        const int emit_cap = std::min(max_emit, std::min(kInkHybridMaxDraftNodes, max_nodes));
+        int32_t path[strata::ink::kInkMaxTree] = {};
+        int n_emit = 0;
+        if (!sampled) {
+            int32_t target_next[strata::ink::kInkMaxTree] = {};
+            runner_->head_argmax_exact(tr.M, target_next);
+            n_emit = verify_tree_greedy(plan, target_next, emit_cap, path, out_emitted);
+        } else {
+            runner_->head_logits_full(tr.M);
+            INK_CK(topk_.run(runner_->d_logits, tr.M, V, runner_->st));
+            INK_CK(cudaStreamSynchronize(runner_->st));
+            for (int r = 0; r < tr.M; ++r) {
+                if (topk_.h_fin[r] == 0) return 0;  // defer to ink_serve.h nonfinite handler without mutating state
+            }
+            const size_t n_cand = (size_t)tr.M * strata::ink::kTopkCand;
+            tree_cvals_.resize(n_cand);
+            tree_cids_.resize(n_cand);
+            for (size_t idx = 0; idx < n_cand; ++idx) {
+                const uint64_t key = topk_.h_out[idx];
+                int32_t id = strata::ink::ink_topk_key_index(key);
+                if (id < 0 || id >= V) id = 0;
+                tree_cvals_[idx] = strata::ink::ink_topk_key_value(key);
+                tree_cids_[idx] = id;
+            }
+            InkTreeSampleParams sp{temperature, top_k, top_p, min_p, rng_seed, static_cast<uint64_t>(anchor_pos)};
+            n_emit = verify_tree_sampled_direct(
+                plan, tree_cvals_.data(), tree_cids_.data(), strata::ink::kTopkCand, V, sp, emit_cap, path, out_emitted);
+        }
+        const auto t2 = want_timing ? sp_now() : std::chrono::steady_clock::time_point{};
+        const double ver_ms = want_timing ? sp_ms(t1, t2) : 0.0;
+
+        // 4. Commit ONLY the accepted tree path across all 48 visits (2 launches) + ingest accepted taps!
+        INK_CK(cudaMemcpyAsync(runner_->d_acc_path, path, (size_t)n_emit * 4, cudaMemcpyHostToDevice, runner_->st));
+        strata::ink::k_ink_commit_sconv_all48<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+            runner_->d_sconv_pool_arr, runner_->d_stage_sconv, runner_->d_acc_path, n_emit, 0, runner_->max_slots, runner_->tree_cap);
+        strata::ink::k_ink_commit_kv_all48<<<dim3(strata::ink::kInkVisits, strata::ink::kInkKVHeads), 128, 0, runner_->st>>>(
+            runner_->d_kv_desc_arr, runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, 0, runner_->tree_cap);
+        runner_->elastic_kv.commit_tier2_tree(
+            runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, 0, runner_->tree_cap, runner_->st);
+        if (dspark_->df2 != nullptr) {
+            int32_t ing_sl[strata::ink::kInkMaxTree] = {};
+            int32_t ing_ps[strata::ink::kInkMaxTree] = {};
+            for (int i = 0; i < n_emit; ++i) { ing_sl[i] = 0; ing_ps[i] = anchor_pos + i; }
+            dspark_->df2->ingest(runner_->d_taps, path, ing_sl, ing_ps, n_emit);
+        } else {
+            for (int t = 0; t < 4; ++t) {
+                strata::ink::k_ink_compact_taps<<<n_emit, 256, 0, runner_->st>>>(
+                    runner_->d_taps[t], runner_->d_taps_compact[t], runner_->d_acc_path, n_emit);
+            }
+            dspark_->ingest_taps_from(runner_->d_taps_compact, anchor_pos, n_emit);
+        }
+        const auto t3 = want_timing ? sp_now() : std::chrono::steady_clock::time_point{};
+        const double com_ms = want_timing ? sp_ms(t2, t3) : 0.0;
+
+        // 5. Update rollback snapshot, suffix history, adaptive cost model, and telemetry
+        tree_snap_ready_ = true;
+        tree_snap_p0_ = anchor_pos;
+        tree_snap_M_ = n_emit;
+        for (int i = 0; i < n_emit; ++i) tree_snap_path_[i] = path[i];
+        suffix_matcher_.record_anchor_and_emitted(anchor_pos, anchor_tok, out_emitted, n_emit);
+        cost_model_.observe_timing(plan.M, anchor_pos, sampled, used_root_suf ? 0.0 : prop_ms, ver_ms);
+        if (used_root_suf) {
+            cost_model_.observe_suffix_outcome(suffix_matcher_, anchor_tok, root_suf_c0, root_suf_gen, plan.M - 1, n_emit);
+        } else {
+            cost_model_.observe_neural_outcome(plan, n_emit, path, anchor_pos, sampled);
+        }
+        if (spec_tree_cfg_.spec_stats) {
+            spec_telem_.observe_round(plan, n_emit, path, prop_ms, ver_ms, com_ms);
+        }
+        if (out_drafted) *out_drafted = plan.M - 1;
+        return n_emit;
+    }
+
     int dspark_spec_step_greedy(
         int slot,
         int32_t anchor_tok,
@@ -1967,7 +2270,13 @@ public:
         int max_emit,
         int32_t* out_emitted,
         int* out_drafted,
-        std::string& /*err*/) override {
+        std::string& err) override {
+        if (spec_tree_cfg_.enabled()) {
+            return spec_step_hybrid_tree(
+                false, slot, anchor_tok, anchor_pos, max_emit,
+                0.0f, 64, 1.0f, 0.0f, 0ULL, 0ULL,
+                out_emitted, out_drafted, err);
+        }
         if (!initialized_ || model_.ls_active || !dspark_ || !dspark_->ready || slot != 0 || dspark_slot_ != 0) return 0;
         // the ONE drafter rule, principle 2 (strata/core/ink_draft_rule.hpp): on a hybrid card (experts in host memory) a step from kDraftPlainCtxHybrid tokens of context on is a plain step.
         // Per step, so it follows every request; `--draft on` turns it off; with all experts in VRAM the window governor decides alone.
@@ -2521,6 +2830,20 @@ public:
         }
         dspark_->ingest_taps_from(runner_->d_taps_compact, anchor_pos, n_emit);
 
+        if (spec_tree_cfg_.spec_stats) {
+            const auto st_t4 = sp_now();
+            InkHybridPlan sp_plan{};
+            sp_plan.init_root(tr.tok[0]);
+            const bool is_df2 = (dspark_ && dspark_->df2 != nullptr);
+            for (int i = 1; i < real_M; ++i) {
+                const bool on_sp = ((int)tr.parent[i] == i - 1) && (i == 1 || sp_plan.is_primary_spine[i - 1]);
+                const InkDraftSource src = is_df2
+                    ? (on_sp ? InkDraftSource::DFLASH2_SPINE : InkDraftSource::DFLASH2_FORK)
+                    : (on_sp ? InkDraftSource::DSPARK_SPINE : InkDraftSource::DSPARK_FORK);
+                sp_plan.add_node((int)tr.parent[i], tr.tok[i], src, on_sp, 0.0f, 0.0f);
+            }
+            spec_telem_.observe_round(sp_plan, n_emit, path, sp_ms(st_t0, st_t1), sp_ms(st_t1, st_t3), sp_ms(st_t3, st_t4));
+        }
         if (spec_cfg_.log) {
             INK_CK(cudaStreamSynchronize(runner_->st));
             auto st_t4 = sp_now();
@@ -3042,6 +3365,12 @@ private:
     strata::ink::Ink5090DraftPolicy dpol5090_;
     std::vector<int32_t> pld_hist_;  // Slot-0 token history for zero-cost PLD suffix lookup (5090-family drafting switch)
     std::vector<int32_t> slot0_hist_;
+    InkSpecTreeConfig    spec_tree_cfg_;
+    InkSuffixMatcher     suffix_matcher_;
+    InkVerifyCostModel   cost_model_;
+    InkSpecTelemetry     spec_telem_;
+    std::vector<float>   tree_cvals_;
+    std::vector<int32_t> tree_cids_;
     int dev_cc_ = 90;             // compute capability of the device (the drafter rule: emulated draft steps below sm_80)
     bool draft_forced_ = false;   // --draft on / STRATA_INK_DFLASH2_FORCE=1: the residency-first rule never vetoes the drafter (strata/core/ink_draft_rule.hpp)
     std::vector<std::vector<int32_t>> slot_hists_;

@@ -3098,6 +3098,7 @@ struct InkCudaRunner {
     int8_t  *d_sconv_lag = nullptr;   // [32 * 3]
     uint8_t *d_tree_anc = nullptr;    // [32 * 8]
     uint8_t *d_tree_anc32 = nullptr;  // [32 * 32] opt-in deep tree (depth <= 31)
+    bool     want_deep_tree = false;  // set by backend when opt-in --draft-tree is enabled (default OFF)
     uint8_t *d_tree_dep = nullptr;    // [32]
     int32_t *h_meta_pin = nullptr;    // 64-slot ring buffer
     size_t   meta_ring_stride = 0;
@@ -3824,7 +3825,7 @@ struct InkCudaRunner {
             al(d_img_emb, (m.all_sf4_vram ? 1ull : MB) * kInkHidden);
             al(d_sconv_lag, kInkMaxTree * 3);
             al(d_tree_anc, kInkMaxTree * kInkMaxTreeDepth);
-            if (rtx5090::deep_tree_on()) al(d_tree_anc32, kInkMaxTree * kInkMaxTree);   // deep verify tree (RTX 50 fast mode)
+            if (rtx5090::deep_tree_on() || want_deep_tree) al(d_tree_anc32, kInkMaxTree * kInkMaxTree);   // deep verify tree (RTX 50 fast mode or opt-in --draft-tree)
             al(d_tree_dep, kInkMaxTree);
         };
         if (use_slab) {
@@ -7590,7 +7591,7 @@ struct InkCudaRunner {
                     dpol_short_kv = false;
                     return;
                 }
-                const size_t gcap = (max_slots == 1 && ink_5090_draftpol_on(m.primary_gpu)) ? 36u : 8u;
+                const size_t gcap = ((max_slots == 1 && ink_5090_draftpol_on(m.primary_gpu)) || want_deep_tree) ? 36u : 8u;
                 if (m.all_sf4_vram && graph_cache.size() >= gcap) {
                     if (graph_cache.front().exec) cudaGraphExecDestroy(graph_cache.front().exec);
                     graph_cache.erase(graph_cache.begin());
