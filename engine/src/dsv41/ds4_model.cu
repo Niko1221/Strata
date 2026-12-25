@@ -20,6 +20,7 @@
 #include "ds4_experts_rule.hpp"
 #include "ds4_engram_io.hpp"
 #include "ds4_direct_gguf.hpp"
+#include "ds4_chunk_unwind.hpp"
 
 #include "ds4_gguf.cuh"
 #include "ds4_iq.cuh"
@@ -137,7 +138,7 @@ size_t align256(size_t n) { return (n + 255) & ~(size_t) 255; }
 // host sees the flag up, so the kernel finds it up and never spins.  A wait kernel spinning on a device while its
 // thread goes on queueing the layer stalled that thread's first cuBLAS call behind it, and with it the other
 // devices' (two H100s, the IQ2_XS pack on a layer split: both threads stopped in cublasSgemm, hc_mix_chunk).
-void host_wait_at_least(const unsigned* flag, unsigned seq) {
+[[maybe_unused]] void host_wait_at_least(const unsigned* flag, unsigned seq) {
     for (int spin = 0; (int) (*(volatile const unsigned*) flag - seq) < 0; ++spin) {
         if (spin < 1000) std::this_thread::yield();
         else std::this_thread::sleep_for(std::chrono::microseconds(20));
@@ -1356,6 +1357,52 @@ struct Model::Impl {
     bool run_yields = false;
     int fed_n = 0;   // the last feed's tokens read (fewer than it was given: a yield)
     static constexpr const char* kHalted = "stopped";
+    std::atomic<bool> chunk_aborted{false};
+    bool chunk_host_wait(const unsigned* flag, unsigned seq, std::string& em) const {
+        if (!strata::ds4::chunk_unwind::host_wait_at_least_abortable(flag, seq, chunk_aborted)) {
+            if (em.empty()) em = strata::ds4::chunk_unwind::kPeerAbortErr;
+            return false;
+        }
+        return true;
+    }
+    void poison_chunk_sync_flags() noexcept {
+        chunk_aborted.store(true, std::memory_order_release);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        for (const auto& cp : chunks) {
+            if (!cp) continue;
+            strata::ds4::chunk_unwind::poison_flag_words(cp->hand_flag[0], 32u);
+            strata::ds4::chunk_unwind::poison_flag_words(cp->hand_flag[1], 32u);
+            strata::ds4::chunk_unwind::poison_flag_words(cp->hand_ack, 2u * 8u * 32u);
+        }
+        for (const Src& sr : srcs) {
+            strata::ds4::chunk_unwind::poison_flag_words(sr.x_flag, 32u);
+            strata::ds4::chunk_unwind::poison_flag_words(sr.x_flag1, 32u);
+            strata::ds4::chunk_unwind::poison_flag_words(sr.x_ack, 2u * devs.size() * 32u);
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+#endif
+    }
+    void reset_poisoned_chunk_flags() noexcept {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        for (const Dev& d : devs) {
+            (void) cudaSetDevice(d.id);
+            (void) cudaStreamSynchronize(d.st);
+            (void) cudaGetLastError();
+        }
+        for (auto& cp : chunks) {
+            if (!cp) continue;
+            if (cp->hand_flag[0] != nullptr) std::memset(cp->hand_flag[0], 0, 32u * sizeof(unsigned));
+            if (cp->hand_flag[1] != nullptr) std::memset(cp->hand_flag[1], 0, 32u * sizeof(unsigned));
+            if (cp->hand_ack != nullptr) std::memset(cp->hand_ack, 0, 2u * 8u * 32u * sizeof(unsigned));
+        }
+        for (Src& sr : srcs) {
+            if (sr.x_flag != nullptr) std::memset(sr.x_flag, 0, 32u * sizeof(unsigned));
+            if (sr.x_flag1 != nullptr) std::memset(sr.x_flag1, 0, 32u * sizeof(unsigned));
+            if (sr.x_ack != nullptr) std::memset(sr.x_ack, 0, 2u * devs.size() * 32u * sizeof(unsigned));
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+#endif
+    }
     bool past_halt(int k) {   // a Stop or yield came and chunk k is one no device starts
         if (!halt.load(std::memory_order_acquire)) return false;
         std::lock_guard<std::mutex> lk(halt_mu);
@@ -12380,7 +12427,7 @@ struct Model::Impl {
                     const int slot = wp.k % 2;  // they took the chunk before last's)
                     if (wp.k >= 2)
                         for (int r : sr.readers) {
-                            host_wait_at_least(sr.x_ack + ((size_t) slot * devs.size() + r) * 32, wp.win - 2);
+                            if (!chunk_host_wait(sr.x_ack + ((size_t) slot * devs.size() + r) * 32, wp.win - 2, err)) return false;
                             wait_flags(sr.x_ack + ((size_t) slot * devs.size() + r) * 32, 1, 32, wp.win - 2, s);
                         }
                     Xfer x;
@@ -12928,6 +12975,10 @@ struct Model::Impl {
                     while (!(chunk_rec[(size_t) back].load(std::memory_order_acquire) &&
                              cudaEventQuery(chunk_done[(size_t) back]) == cudaSuccess)) {
                         if (past_halt(k)) break;
+                        if (chunk_aborted.load(std::memory_order_acquire)) {
+                            err = strata::ds4::chunk_unwind::kPeerAbortErr;
+                            return false;
+                        }
                         std::this_thread::sleep_for(std::chrono::microseconds(100));
                     }
             }
@@ -12976,7 +13027,7 @@ struct Model::Impl {
                         init_pre(c.pre, T, s);
                     } else {
                         Chunk& a = *chunks[(size_t) L[(size_t) il - 1].dev];
-                        host_wait_at_least(a.hand_flag[slot], wp.win);
+                        if (!chunk_host_wait(a.hand_flag[slot], wp.win, err)) return false;
                         xfer_get(chunk_xfer(a.hand[slot], c, T, false), a.hand_flag[slot], wp.win, s);
                         set_flag(a.hand_ack + ((size_t) slot * 8 + mi) * 32, wp.win, s);
                     }
@@ -13000,7 +13051,7 @@ struct Model::Impl {
                         x.bytes[x.n++] = (size_t) ng * ik_rb();
                     }
                     if (x.n > 0) {
-                        host_wait_at_least(sr.flag(slot), wp.win);
+                        if (!chunk_host_wait(sr.flag(slot), wp.win, err)) return false;
                         xfer_get(x, sr.flag(slot), wp.win, s);
                     }
                     set_flag(sr.x_ack + ((size_t) slot * devs.size() + di) * 32, wp.win, s);   // (taken, or none)
@@ -13023,7 +13074,7 @@ struct Model::Impl {
                     const int nnext = L[(size_t) il + 1].nm;
                     if (k >= 2) {
                         for (int m = 0; m < nnext; ++m)
-                            host_wait_at_least(c.hand_ack + ((size_t) slot * 8 + m) * 32, wp.win - 2);
+                            if (!chunk_host_wait(c.hand_ack + ((size_t) slot * 8 + m) * 32, wp.win - 2, err)) return false;
                         wait_flags(c.hand_ack + (size_t) slot * 8 * 32, nnext, 32, wp.win - 2, s);
                     }
                     xfer_put(chunk_xfer(c.hand[slot], c, T, true), c.hand_flag[slot], wp.win, d.xcnt, s);
@@ -13824,6 +13875,7 @@ struct Model::Impl {
         halted = false;
         halt.store(false);
         yielding.store(false);
+        chunk_aborted.store(false, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(halt_mu);
             halt_k = INT_MAX;
@@ -13834,7 +13886,10 @@ struct Model::Impl {
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, &run, &errs] {
                 std::string e;
-                if (!run_dev_chunks((int) di, run, e)) errs[di] = e.empty() ? "a device's thread failed" : e;
+                if (!run_dev_chunks((int) di, run, e)) {
+                    errs[di] = e.empty() ? "a device's thread failed" : e;
+                    if (e != kHalted) poison_chunk_sync_flags();
+                }
             });
         size_t reported = 0;
         for (;;) {
@@ -13865,11 +13920,15 @@ struct Model::Impl {
             if (all) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
-        for (const std::string& e : errs)   // (a device's failure first: a Stop's early end is not one)
-            if (!e.empty() && e != kHalted) {
-                err = e;
+        if (chunk_aborted.exchange(false, std::memory_order_acq_rel)) reset_poisoned_chunk_flags();
+        {
+            const std::string primary_err = strata::ds4::chunk_unwind::pick_primary_chunk_error(
+                errs, kHalted, strata::ds4::chunk_unwind::kPeerAbortErr);
+            if (!primary_err.empty()) {
+                err = primary_err;
                 return false;
             }
+        }
         const bool yielded = yielding.load(std::memory_order_acquire);
         for (const std::string& e : errs)
             if (e == kHalted && !yielded) {
