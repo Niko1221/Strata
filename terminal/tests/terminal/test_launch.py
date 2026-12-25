@@ -990,9 +990,16 @@ class AccessRules(unittest.TestCase):
         self.assertEqual(access.host_for("local"), "127.0.0.1")
         self.assertEqual(access.host_for("cloudflare"), "127.0.0.1")
         self.assertEqual(access.host_for("lan"), "0.0.0.0")
-        self.assertTrue(access.new_key().startswith("sk-strata-"))
-        self.assertNotIn(access.new_key(), access.mask_key(access.new_key()))
+        key = access.new_key()
+        self.assertTrue(key.startswith("sk-strata-"))
+        self.assertEqual(access.mask_key(key), "sk-strata-" + "•" * 8)
         self.assertEqual(access.mask_key(None), "off")
+
+    def test_custom_keys_are_fully_masked(self):
+        for key in ("0123456789abcdef" * 3, "short", "sk-strata-"):
+            with self.subTest(key=key):
+                self.assertEqual(access.mask_key(key), "•" * 8)
+                self.assertEqual(harness.mask("token=" + key, key), "token=" + "•" * 8)
 
     def test_private_ranges(self):
         for ip in ("10.1.2.3", "192.168.88.21", "172.16.0.9", "100.101.1.1"):

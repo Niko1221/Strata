@@ -22,6 +22,7 @@ from pathlib import Path
 from strata_cli.launch.settings import LaunchSettings
 
 TUNNEL_URL = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+KEY_PREFIX = "sk-strata-"
 WINDOWS = os.name == "nt"
 
 
@@ -365,7 +366,7 @@ def firewall_note(kind: str) -> str | None:
 
 def new_key() -> str:
     import secrets
-    return "sk-strata-" + secrets.token_urlsafe(24)
+    return KEY_PREFIX + secrets.token_urlsafe(24)
 
 
 def _config_key(path) -> str | None:
@@ -415,10 +416,10 @@ def kept_key(name: str | None = None) -> str | None:
         return None
 
 
-def mask_key(key: str | None) -> str:
+def mask_key(key: str | None, mask: str = "•" * 8) -> str:
     if not key:
         return "off"
-    return key[:10] + "•" * 8 if len(key) > 12 else "•" * 8
+    return KEY_PREFIX + mask if len(key) > 12 and key.startswith(KEY_PREFIX) else mask
 
 
 # ----------------------------------------------------------------------------------------------- the quick tunnel

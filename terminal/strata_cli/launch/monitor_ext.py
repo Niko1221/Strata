@@ -21,7 +21,7 @@ from rich.text import Text
 from textual.widgets import Static
 
 from strata_cli import nav
-from strata_cli.launch import check, harness
+from strata_cli.launch import access, check, harness
 from strata_cli.launch.screens import ConfirmScreen
 from strata_cli.launch.widgets import DARK, LIGHT, Glyphs
 from strata_cli.monitor import MonitorApp
@@ -384,7 +384,7 @@ class LaunchMonitor(MonitorApp):
         t.append("\n")
         t.append(g.rule * min(width, 100) + "\n", style=mute)
         key = self.info.get("key") or ""
-        shown = key if self.show_key else (key[:10] + g.mask * 4 if key else "off")
+        shown = key if self.show_key else access.mask_key(key, mask=g.mask * 4)
         if compact:
             t.append(self.fit(f"Connect an app  {self.info['url']}/v1  key {shown} (k {'hide' if self.show_key else 'show'})", width) + "\n", style=bold_accent)
         else:
