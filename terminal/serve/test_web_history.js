@@ -374,6 +374,56 @@ Object.assign(cases, {
   },
 });
 
+// The page's own generateReply() and saveChat(), cut out of app.js and chats-ui.js, with a stream the test feeds by hand.
+function page(messages) {
+  const cut = (name, from, to) => {
+    const src = require("node:fs").readFileSync(path.join(__dirname, "web", name), "utf8");
+    return src.slice(src.indexOf(from), src.indexOf(to, src.indexOf(from)));
+  };
+  const listeners = {}, chunks = [], nothing = () => {};
+  const events = {addEventListener: (k, f) => { listeners[k] = f; }, removeEventListener: (k) => { delete listeners[k]; }};
+  let feed = null;
+  const ctx = {messages, busy: null, chatsLoading: false, listOn: false, disk: [], H, window: events, document: events,
+    health: {family: "qwen4", model: "m"}, settings: {temperature: 0, mcp: false}, mcpInfo: {tools: 0}, thinkingForFamily: () => "high",
+    saveSingle(clean) { ctx.disk = JSON.parse(JSON.stringify(clean)); }, StrataHistory: H, AbortController, TextDecoder, performance,
+    appendReply: () => ({}), updateAssistant: nothing, refreshAfterReply: nothing, setBusy: nothing, paintLive: nothing, scrollDown: nothing,
+    settlePending: nothing, toast: nothing, projectionLoaded: () => false, headers: () => ({}), requestAnimationFrame: () => 1,
+    cancelAnimationFrame: nothing, fmt: String, tr: (_k, s) => s, userText: (m) => m.text,
+    fetch: async () => ({ok: true, body: {getReader: () => ({cancel: async () => {},
+      read: () => new Promise((r) => { chunks.length ? r(chunks.shift()) : (feed = r); })})}})};
+  require("node:vm").createContext(ctx);
+  require("node:vm").runInContext(cut("chats-ui.js", "function saveChat(", "function stillWriting()") +
+    cut("app.js", "const qwen4CacheReplies =", "function busyHint()") + cut("app.js", "const finishMessages =", "function finishFromThinking(") +
+    cut("app.js", "async function generateReply(", '$("composer").onsubmit'), ctx);
+  return {ctx, listeners, push(...events) {
+    const chunk = {value: new TextEncoder().encode(events.map((e) => `data: ${typeof e === "string" ? e : JSON.stringify(e)}\n`).join("")), done: false};
+    if (feed) { const f = feed; feed = null; f(chunk); } else chunks.push(chunk);
+    return wait();
+  }};
+}
+const delta = (content) => ({choices: [{delta: {content}}]});
+Object.assign(cases, {
+  async leaving_during_an_answer_saves_it_before_the_page_goes() {
+    const p = page([{role: "user", text: "q"}]), done = p.ctx.generateReply();
+    await p.push(delta("half an"));
+    p.listeners.beforeunload();
+    assert.deepEqual(p.ctx.disk.map((m) => [m.text, !!m.stopped]), [["q", false], ["half an", true]]);
+    assert.ok(!p.ctx.messages[1].stopped, "a page that stays after all goes on unmarked");
+    await p.push(delta(" answer"), "[DONE]"); await done;
+    assert.deepEqual([p.ctx.disk[1].text, !!p.ctx.disk[1].stopped], ["half an answer", false]);
+    assert.deepEqual(Object.keys(p.listeners), [], "nothing listens after the answer");
+  },
+  async leaving_before_a_finished_thinking_is_answered_still_offers_to_finish() {
+    const m = {role: "assistant", text: "", reasoning: "worked out", stopped: true};
+    const p = page([{role: "user", text: "q"}, m]), done = p.ctx.generateReply({into: m});
+    await p.push(delta(""));                                             // the server's first chunk: a role, no text yet
+    p.listeners.pagehide();                                              // a closed tab
+    assert.ok(H.canFinishFromThinking(p.ctx.disk, p.ctx.disk[1]));
+    await p.push({error: {message: "network error"}}); await done;       // a reload breaks the stream first
+    assert.ok(H.canFinishFromThinking(p.ctx.disk, p.ctx.disk[1]));
+  },
+});
+
 (async () => {
   const name = process.argv[2];
   const run = name ? [[name, cases[name]]] : Object.entries(cases);

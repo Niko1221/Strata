@@ -2015,6 +2015,7 @@ async function generateReply(opts = {}) {
     checkpointAt = Date.now();
   };
   const onHidden = () => { if (document.hidden) checkpoint(); };
+  window.addEventListener("beforeunload", checkpoint);   // pagehide is too late for the chat list: it reads before it writes
   window.addEventListener("pagehide", checkpoint);
   document.addEventListener("visibilitychange", onHidden);
   updateAssistant(el, m, true);
@@ -2104,6 +2105,7 @@ async function generateReply(opts = {}) {
       toast("error", tr("toast.requestFailed", "The request failed"), m.error, 6000);
     }
   } finally {
+    window.removeEventListener("beforeunload", checkpoint);
     window.removeEventListener("pagehide", checkpoint);
     document.removeEventListener("visibilitychange", onHidden);
   }
@@ -2133,7 +2135,7 @@ async function generateReply(opts = {}) {
   refreshAfterReply();
   if (frame) cancelAnimationFrame(frame);
   updateAssistant(el, m, false);
-  saveChat();
+  if (!finishing || !m.error || m.text.trim() || m.tools?.length) saveChat();   // nothing new: the stored reply still offers to finish
   scrollDown();
   settlePending(cut, streamDone && (!finishReason || ["stop", "length"].includes(finishReason)) && !m.stopped && !m.error && !m.limit);
 }

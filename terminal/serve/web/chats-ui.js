@@ -120,6 +120,7 @@ function saveChat({interrupted = false} = {}) {
   if (interrupted && busy && busy.msg === messages.at(-1)) {
     const m = clean.at(-1);
     if (!m.text && !m.reasoning && !m.tools?.length) clean.pop();
+    else if (m.fromThinking && !m.text.trim() && !m.tools?.length) { delete m.fromThinking; m.stopped = true; }  // still offers to finish
     else {
       m.stopped = m.interrupted = true;
       m.meta = tr("chat.interrupted", "Interrupted");
