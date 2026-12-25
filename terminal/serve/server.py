@@ -1748,7 +1748,7 @@ class StrataEngine:
     @staticmethod
     def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, nemochonk: bool = False, muse: bool = False) -> str:
         if muse:
-            keys = ""
+            keys = " cache_prompt=0" if sampling.get("cache_prompt") is False else ""      # false: read the prompt again (the engine's default is to reuse)
             t = sampling.get("temperature")
             if isinstance(t, (int, float)) and float(t) > 0.0:
                 keys += f" temperature={float(t)!r}"
