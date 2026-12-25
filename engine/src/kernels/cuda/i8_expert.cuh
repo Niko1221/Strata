@@ -982,6 +982,14 @@ __device__ __forceinline__ void i8_load_bp(I8P bp, int ib, uint32_t (&r)[I8NR<T>
 #pragma unroll
             for (int k = 0; k < 8; ++k) r[12 + k] = i8_ldw(bp + 16 + 4 * k);
         }
+    } else if constexpr (T == 11) {   // Q3_K: odd 110-byte blocks are only 2-byte aligned
+        const uint32_t par = (uint32_t) ib >> 2;
+        I8P q = bp + 32 + 32 * par;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) { r[k] = i8_ld32(q + 4 * k); r[8 + k] = i8_ld32(bp + 4 * k); }
+        r[16] = i8_ld16(bp + 96 + 2 * (ib & 3));
+        r[17] = i8_ld16(bp + 104 + 2 * (ib & 1));
+        r[18] = i8_ld16(bp + 108);
     } else if constexpr (T == 14) {
         const uint32_t h = (uint32_t) ib >> 2, k4 = (uint32_t) ib & 3u;
         I8P ql = bp + 64 * h + 32 * (k4 & 1u), qh = bp + 128 + 32 * h;
@@ -1376,7 +1384,7 @@ void i8_launch(int tm, const I8Args& a, cudaStream_t s) {
         if (tm == 5) { i8h_launch<T, GU>(a, s); return; }   // the Volta tensor-core form (native_expert_i8 takes tile 5 only on a compute capability 7.0 card)
     }
 #endif
-    if constexpr (T != 10 && T != 11) {
+    if constexpr (T != 10) {
         if (tm == 8) { i8b_launch<T, GU>(a, s); return; }
     }
     if (tm <= 2) i8_launch_tm<T, GU, 2>(a, s);
