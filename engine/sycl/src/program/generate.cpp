@@ -8090,13 +8090,24 @@ int main(int argc, char **argv) try {
 #endif
     }
     if (o.adapt_async && !src.complement_ready()) adapt_async_off("the resident RAM mode is not running");
+    const char* bmg_partial_env = std::getenv("STRATA_SYCL_QWEN4_BMG_PARTIAL");
+    const bool bmg_partial_ok = bmg_partial_env && bmg_partial_env[0] == '1';
+    const bool all_res_slots = !host_res.empty() &&
+        std::all_of(host_res.begin(), host_res.end(), [](int32_t slot) { return slot >= 0; });
+    const bool bmg_qwen4_ok = !multi_gpu && !o.batch && !o.vram_elastic && qwen4_gguf_experts() &&
+        !host_res.empty() && (all_res_slots || bmg_partial_ok) &&
+        strata::qwen4_bmg::verify(dpct::get_in_order_queue().get_device());
+    if (!o.serve && bmg_partial_ok && bmg_qwen4_ok) {
+        strata::qwen4_bmg::resident_serving.store(true, std::memory_order_relaxed);
+        std::fprintf(stderr, "strata: Qwen4 Battlemage fused paths enabled (%lld resident / %zu total expert slots)\n",
+                     (long long) xcache.slots(), host_res.size());
+    }
     if (o.serve) {
-        const bool resident_bmg = !multi_gpu && !o.batch && !o.vram_elastic && o.no_prefill_borrow && qwen4_gguf_experts() &&
-            !host_res.empty() && std::all_of(host_res.begin(), host_res.end(), [](int32_t slot) { return slot >= 0; }) &&
-            strata::qwen4_bmg::verify(dpct::get_in_order_queue().get_device());
+        const bool resident_bmg = (o.no_prefill_borrow || bmg_partial_ok) && bmg_qwen4_ok;
         strata::qwen4_bmg::resident_serving.store(resident_bmg, std::memory_order_relaxed);
         if (resident_bmg)
-            std::fprintf(stderr, "strata: Qwen4 Battlemage resident serving (%zu expert slots)\n", host_res.size());
+            std::fprintf(stderr, "strata: Qwen4 Battlemage resident serving (%lld resident / %zu total expert slots)\n",
+                         (long long) xcache.slots(), host_res.size());
         if (o.spec < 2 || o.prefill_chunk <= 0 ||
             (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
             std::fprintf(stderr, "strata serve: needs --spec T and --prefill CHUNK (and a fillable "
@@ -10571,7 +10582,7 @@ int main(int argc, char **argv) try {
             if (free > keep) ver.prepare_q4s_hc(free - keep);
         }
 #endif
-        if (!multi_gpu && xcache.slots() >= g.n_layers * g.n_expert) {
+        if (!multi_gpu && (xcache.slots() >= g.n_layers * g.n_expert || strata::qwen4_bmg::resident())) {
             const size_t reserve = size_t(std::max(0, o.vram_reserve_mib)) << 20;
             ver.pack_qwen4_hc_weights(reserve, o.no_prefill_borrow);
             ver.pack_qwen4_decode_weights(reserve);
@@ -15380,6 +15391,12 @@ int main(int argc, char **argv) try {
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             print_start_refusal("strata generate", err);
             return 1;
+        }
+        if (!multi_gpu && strata::qwen4_bmg::resident()) {
+            const size_t reserve = size_t(std::max(0, o.vram_reserve_mib)) << 20;
+            ver.pack_qwen4_hc_weights(reserve, o.no_prefill_borrow);
+            ver.pack_qwen4_decode_weights(reserve);
+            strata::kernels::b60_build_dense_q8_caches();
         }
         const bool use_mtp = !o.mtp.empty();
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
