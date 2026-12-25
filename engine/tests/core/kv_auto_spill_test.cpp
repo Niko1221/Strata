@@ -275,6 +275,37 @@ void test_4tier_host_ram_wddm_ttm_and_uma_guards() {
     }
 }
 
+void test_host_pin_ceiling_monotonic_across_full_arena_boundary() {
+    // Regression: on a 32 GiB Linux host where later_host_bytes + os_res is ~19 GiB, crossing just above
+    // full_arena_need (e.g. MemAvailable 18.4 -> 19.0 GiB) used to drop host_pin_ceiling from ~5.76 GiB
+    // down to ~0.01 GiB and falsely refuse auto KV-spill with host_ram_insufficient.
+    kas::HostKvCeilingInput h{};
+    h.host_mem_known = true;
+    h.total_phys_ram = 31ull * GiB;
+    h.later_host_bytes = 15ull * GiB;  // full_arena_need = 15 + 4 = 19 GiB
+
+    const uint64_t sweep_mib[] = {
+        6 * 1024, 10 * 1024, 18 * 1024, 18 * 1024 + 410, 19 * 1024 - 16,
+        19 * 1024, 19 * 1024 + 10, 19 * 1024 + 512, 20 * 1024, 24 * 1024, 30 * 1024
+    };
+    uint64_t prev = 0;
+    for (uint64_t mib : sweep_mib) {
+        h.avail_host_ram = mib * MiB;
+        const uint64_t cur = kas::compute_host_kv_pin_ceiling(h);
+        CHECK(cur >= prev);
+        prev = cur;
+    }
+
+    // Exact boundary: 19 GiB + 10 MiB available must not fall below the 19 GiB ceiling and must still
+    // allow C1 128K auto KV-spill on an 8 GB GPU.
+    auto in = make_q4_case(8, 131072, 0, 19, 31, 15, false, true);
+    in.host_ceiling.avail_host_ram = 19ull * GiB + 10ull * MiB;
+    auto res = kas::plan_auto_kv_spill(in, [&](int64_t w) { return mock_q4lite_total_sessions(131072, w, 0); });
+    CHECK(res.auto_enabled);
+    CHECK(res.host_pin_ceiling_bytes >= 5ull * GiB);
+    CHECK(res.chosen_kv_resident > 0 && res.chosen_kv_resident <= 16384);
+}
+
 }  // namespace
 
 int main() {
@@ -282,6 +313,7 @@ int main() {
     test_24gb_32gb_c8_c16_c32_and_512k_1m();
     test_dflash2_stream_opt_floor();
     test_4tier_host_ram_wddm_ttm_and_uma_guards();
+    test_host_pin_ceiling_monotonic_across_full_arena_boundary();
     std::printf("kv_auto_spill_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
