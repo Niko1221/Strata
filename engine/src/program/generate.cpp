@@ -7862,7 +7862,7 @@ int main(int argc, char** argv) {
 
     strata::core::NativeDense native_dense;
     if (!metal_window_slim && !o.native_dense_gguf.empty()) {
-        if (!native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key)) {
+        if (!native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key, 0, -1, /*defer_packed=*/!multi_gpu)) {
             std::fprintf(stderr, "strata generate: native dense projections: %s\n", err.c_str());
             return 1;
         }
@@ -13499,6 +13499,11 @@ int main(int argc, char** argv) {
         } else {
             std::fprintf(stderr, "                 PROFILE, ranked by routing frequency, no eviction.\n");
         }
+    }
+    if (!multi_gpu && !metal_window_slim) {
+        const bool all_experts_res = g.n_layers > 0 && g.n_expert > 0 &&
+                                     (int64_t) xcache.slots() >= g.n_layers * g.n_expert;
+        native_dense.materialize_packed_decode(all_experts_res, (uint64_t) std::max(o.vram_reserve_mib, 0) << 20);
     }
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     // integrated gfx11 (kfd_quiet.hpp, LOAD): the expert cache's GPU memory was just allocated (7.7 GiB on a 780M) and the kernel moves
