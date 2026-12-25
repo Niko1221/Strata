@@ -1133,13 +1133,15 @@ struct GlimmerEngine::Impl {
         swa_kv_fmt = kv_mode_to_kernel_fmt(swa_kv_mode);
 
         // Prefill chunk size (honor planner dynamic chunk 256/1024/2048/4096; always >= 64 for C64).
+        // Cap at 8192: all workspace arenas scale dynamically from kMaxChunk, and on a 24 GiB
+        // gfx1100 at --ctx 1048576 chunk=8192 leaves ~1.8 GiB free (chunk=16384 would leave ~0.1 GiB).
         if (opts.prefill_chunk > 0) {
-            kMaxChunk = std::clamp(opts.prefill_chunk, 64, 4096);
+            kMaxChunk = std::clamp(opts.prefill_chunk, 64, 8192);
         } else if (const char* e = std::getenv("GLIMMER_PREFILL_CHUNK"); e && *e) {
             kMaxChunk = std::clamp(std::atoi(e), 64, 8192);
         } else {
             const int min_auto_chunk = (parallel_slots > 1 && parallel_slots < 16) ? 256 : 64;
-            kMaxChunk = std::clamp(plan.prefill_chunk, min_auto_chunk, 4096);
+            kMaxChunk = std::clamp(plan.prefill_chunk, min_auto_chunk, 8192);
         }
         kMaxChunk = std::min(kMaxChunk, std::max(64, max_ctx));
         if (kMaxChunk < parallel_slots) kMaxChunk = std::max(64, batch_bucket(parallel_slots));
@@ -2239,16 +2241,37 @@ struct GlimmerEngine::Impl {
                 throw std::runtime_error("BF16 tile unpack pool too small for K=" + std::to_string(K));
             }
             const float alpha = nvfp4_s;
+            const bool time_sub = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter &&
+                                  std::getenv("GLIMMER_PROFILE_PREFILL") != nullptr;
+            cudaEvent_t sub0 = nullptr, sub1 = nullptr, sub2 = nullptr;
+            if (time_sub) {
+                cudaEventCreate(&sub0); cudaEventCreate(&sub1); cudaEventCreate(&sub2);
+            }
             for (int row0 = 0, ti = 0; row0 < N; row0 += max_tile_rows, ++ti) {
                 const int tile_n = std::min(max_tile_rows, N - row0);
                 auto* panel = reinterpret_cast<__nv_bfloat16*>(
                     w.tile_deq_buf + static_cast<size_t>(ti & 1) * w.tile_deq_panel_bytes);
+                if (time_sub) cudaEventRecord(sub0, w.stream);
                 if (!glimmer_dequant_tile_bf16(qt, mat.d_ptr, panel, row0, tile_n, K, w.stream)) {
                     throw std::runtime_error("glimmer_dequant_tile_bf16 failed for qtype=" + std::to_string(qt));
                 }
+                if (time_sub) cudaEventRecord(sub1, w.stream);
                 if (!hip_wmma::gemm_bf16(x_bf16, panel, y_f32 + row0, T, tile_n, K, N, alpha, w.stream, true)) {
                     throw CudaError("hip_wmma::gemm_bf16 tiled prefill failed qtype=" + std::to_string(qt));
                 }
+                if (time_sub) {
+                    cudaEventRecord(sub2, w.stream);
+                    cudaEventSynchronize(sub2);
+                    float d_ms = 0.0f, g_ms = 0.0f;
+                    cudaEventElapsedTime(&d_ms, sub0, sub1);
+                    cudaEventElapsedTime(&g_ms, sub1, sub2);
+                    op_stats[6].ms += d_ms; op_stats[6].calls += 1;
+                    op_stats[7].ms += g_ms; op_stats[7].calls += 1;
+                    op_stats[7].bytes += 2.0 * static_cast<double>(T) * tile_n * K;
+                }
+            }
+            if (time_sub) {
+                cudaEventDestroy(sub0); cudaEventDestroy(sub1); cudaEventDestroy(sub2);
             }
             return;
         }
@@ -5107,6 +5130,13 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
         : 0;
 
     const int chunk_cap = impl_->solo_prefill_chunk_cap();
+    const bool prof_pp_ops = (std::getenv("GLIMMER_PROFILE_PREFILL") != nullptr) && impl_->model.num_gpus == 1;
+    if (prof_pp_ops) {
+        for (auto& s : impl_->op_stats) s = {};
+        for (auto& s : impl_->qtype_stats) s = {};
+        impl_->prof_op_t_filter = chunk_cap;
+        impl_->prof_ops_active = true;
+    }
     for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt; off += chunk_cap) {
         const int chunk = std::min(chunk_cap, n_prompt - off);
         const bool is_last = (off + chunk == n_prompt);
@@ -5168,6 +5198,26 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             }
         }
 #endif
+    }
+    if (prof_pp_ops) {
+        impl_->prof_ops_active = false;
+        static const char* kPpNames[8] = {"qkvg", "attn", "wo", "ffn_gu", "ffn_dn", "lm_head", "deq_bf16", "gemm_bf16"};
+        double sum_ms = 0.0;
+        std::fprintf(stderr, "[PROF_PREFILL] n_prompt=%d chunk=%d\n", n_prompt, chunk_cap);
+        for (int i = 0; i < 8; ++i) {
+            const auto& s = impl_->op_stats[i];
+            if (s.calls == 0) continue;
+            if (i < 6) sum_ms += s.ms;
+            if (i == 7) {
+                const double tflops = (s.ms > 0.0) ? (s.bytes / (s.ms * 1e9)) : 0.0;
+                std::fprintf(stderr, "[PROF_PREFILL]   %-10s calls=%.0f ms=%.2f TFLOPS=%.2f\n",
+                             kPpNames[i], static_cast<double>(s.calls), s.ms, tflops);
+            } else {
+                std::fprintf(stderr, "[PROF_PREFILL]   %-10s calls=%.0f ms=%.2f\n",
+                             kPpNames[i], static_cast<double>(s.calls), s.ms);
+            }
+        }
+        std::fprintf(stderr, "[PROF_PREFILL]   total_cats=%.2fms\n", sum_ms);
     }
     if (cached == 0 && start_pos == 0) impl_->kv_corrupted = false;
     if (use_dflash) {
