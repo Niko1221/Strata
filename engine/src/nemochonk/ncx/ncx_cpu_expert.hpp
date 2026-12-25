@@ -53,6 +53,8 @@ public:
     // grouped and run through multi-RHS kernels that decode each weight once (default on; env NCX_CPU_GROUP=0 off).
     // Not used in int8 mode.
     void set_grouping(bool on);
+    // Toggle lazy async CPU-side bit-exact 4-bit R4 repack cache for GGUF IQ1_M..IQ3_S W1 matrices.
+    void set_w1_r4(bool on, bool sync_build = false);
 
     struct Impl;
 private:
