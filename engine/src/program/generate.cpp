@@ -17709,6 +17709,51 @@ int main(int argc, char** argv) {
                     stage_ver_p(st, par).set_always_publish(true);
                 }
         }
+        // STRATA_P2P_HANDOFF=1 (opt-in; #6023 did it whenever two cards can reach each other): the hand-off buffer sits in
+        // the next stage's VRAM and the stage before writes it over P2P; unset, it is pinned host memory as before
+        static const bool p2p_handoff = [] {
+            const char* v = ::strata::program::RuntimeConfig::value("STRATA_P2P_HANDOFF");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        auto alloc_handoff_buf = [&](int dev_from, int dev_to, size_t bytes, float*& h, const char* label) -> bool {
+            bool p2p_allocated = false;
+            if (p2p_handoff && !split_same && dev_from != dev_to) {
+                int can01 = 0, can10 = 0;
+                if (cudaDeviceCanAccessPeer(&can01, dev_from, dev_to) == cudaSuccess &&
+                    cudaDeviceCanAccessPeer(&can10, dev_to, dev_from) == cudaSuccess && can01 && can10) {
+                    cudaError_t e0 = cudaSuccess, e1 = cudaSuccess;
+                    {
+                        const strata::core::OnDevice on0(dev_from);
+                        e0 = cudaDeviceEnablePeerAccess(dev_to, 0);
+                        if (e0 == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); e0 = cudaSuccess; }
+                    }
+                    {
+                        const strata::core::OnDevice on1(dev_to);
+                        e1 = cudaDeviceEnablePeerAccess(dev_from, 0);
+                        if (e1 == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); e1 = cudaSuccess; }
+                    }
+                    if (e0 == cudaSuccess && e1 == cudaSuccess) {
+                        const strata::core::OnDevice on_dst(dev_to);
+                        if (cudaMalloc((void**) &h, bytes) == cudaSuccess && cudaMemset(h, 0, bytes) == cudaSuccess) {
+                            p2p_allocated = true;
+                        } else {
+                            cudaGetLastError();
+                            if (h != nullptr) { cudaFree(h); h = nullptr; }
+                        }
+                    }
+                }
+            }
+            if (!p2p_allocated) {
+                float* hh = nullptr;
+                if (cudaHostAlloc((void**) &hh, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                    cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
+                    std::fprintf(stderr, "strata serve: %s\n", label);
+                    return false;
+                }
+                std::memset(hh, 0, bytes);
+            }
+            return true;
+        };
         if (n_stages > 1) {
             // pipelined slot groups write their rows at hbase = group * rows-per-group, so with more than
             // kVerifyNarrowT slots in groups the hand-off holds one row per slot (otherwise kVerifyNarrowT, as before; a
@@ -17730,51 +17775,10 @@ int main(int argc, char** argv) {
             const size_t hb = (size_t) hrows * (size_t) strata::core::Verifier::handoff_floats(g) * sizeof(float);
             std::vector<float*> hand((size_t) n_stages - 1, nullptr);
             for (size_t si = 0; si < hand.size(); ++si) {
-                float*& h = hand[si];
                 const int dev_from = si == 0 ? strata::core::primary_device() : stages[si - 1]->dev;
                 const int dev_to = split_same ? dev_from : stages[si]->dev;
-                bool p2p_allocated = false;
-                // STRATA_P2P_HANDOFF=1 (opt-in; #6023 did it whenever two cards can reach each other): the hand-off buffer sits in
-                // the next stage's VRAM and the stage before writes it over P2P; unset, it is pinned host memory as before
-                static const bool p2p_handoff = [] {
-                    const char* v = ::strata::program::RuntimeConfig::value("STRATA_P2P_HANDOFF");
-                    return v != nullptr && v[0] != '\0' && v[0] != '0';
-                }();
-                if (p2p_handoff && !split_same && dev_from != dev_to) {
-                    int can01 = 0, can10 = 0;
-                    if (cudaDeviceCanAccessPeer(&can01, dev_from, dev_to) == cudaSuccess &&
-                        cudaDeviceCanAccessPeer(&can10, dev_to, dev_from) == cudaSuccess && can01 && can10) {
-                        cudaError_t e0 = cudaSuccess, e1 = cudaSuccess;
-                        {
-                            const strata::core::OnDevice on0(dev_from);
-                            e0 = cudaDeviceEnablePeerAccess(dev_to, 0);
-                            if (e0 == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); e0 = cudaSuccess; }
-                        }
-                        {
-                            const strata::core::OnDevice on1(dev_to);
-                            e1 = cudaDeviceEnablePeerAccess(dev_from, 0);
-                            if (e1 == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); e1 = cudaSuccess; }
-                        }
-                        if (e0 == cudaSuccess && e1 == cudaSuccess) {
-                            const strata::core::OnDevice on_dst(dev_to);
-                            if (cudaMalloc((void**) &h, hb) == cudaSuccess && cudaMemset(h, 0, hb) == cudaSuccess) {
-                                p2p_allocated = true;
-                            } else {
-                                cudaGetLastError();
-                                if (h != nullptr) { cudaFree(h); h = nullptr; }
-                            }
-                        }
-                    }
-                }
-                if (!p2p_allocated) {
-                    float* hh = nullptr;
-                    if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-                        cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
-                        std::fprintf(stderr, "strata serve: the layer-split hand-off allocation failed\n");
-                        return 1;
-                    }
-                    std::memset(hh, 0, hb);
-                }
+                if (!alloc_handoff_buf(dev_from, dev_to, hb, hand[si], "the layer-split hand-off allocation failed"))
+                    return 1;
             }
             // STRATA_SPLIT_OVERLAP=1 (opt-in; measured on 2x RX 7900 XTX only): a ready word per hand-off, raised by the
             // writing stage's GPU, so the next stage's window is launched early and the host never syncs between
@@ -17923,14 +17927,12 @@ int main(int argc, char** argv) {
             const size_t hb = (size_t) strata::kernels::kVerifyNarrowT *
                               (size_t) strata::core::Verifier::handoff_floats(g) * sizeof(float);
             std::vector<float*> hand_b((size_t) n_stages - 1, nullptr);   // the odd windows' hand-off per boundary
-            for (float*& h : hand_b) {
-                float* hh = nullptr;
-                if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-                    cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
-                    std::fprintf(stderr, "strata serve: --pipeline-windows: the second hand-off allocation failed\n");
+            for (size_t si = 0; si < hand_b.size(); ++si) {
+                const int dev_from = si == 0 ? strata::core::primary_device() : stages[si - 1]->dev;
+                const int dev_to = split_same ? dev_from : stages[si]->dev;
+                if (!alloc_handoff_buf(dev_from, dev_to, hb, hand_b[si],
+                                       "--pipeline-windows: the second hand-off allocation failed"))
                     return 1;
-                }
-                std::memset(hh, 0, hb);
             }
             ver_b.set_stage(0, split_at[0], nullptr, hand_b[0]);
             for (int st = 1; st < n_stages; ++st) {
@@ -18033,9 +18035,15 @@ int main(int argc, char** argv) {
         if (prefill_head_alias_bound && use_mtp) mtp.set_window_R(ver.final_R_all());
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
-            peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
+            if (ver.peer_nvlink_active())
+                peer.bind_verifier_p2p_buffers(0, ver.m_seq(), ver.m_flag(), ver.m_x(), ver.m_ids(), ver.m_ymiss());
+            else
+                peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
             if (pipe) {
-                peer.bind_verifier_buffers(1, ver_b.h_seq(), ver_b.h_flag(), ver_b.h_x(), ver_b.h_ids(), ver_b.h_ymiss());
+                if (ver_b.peer_nvlink_active())
+                    peer.bind_verifier_p2p_buffers(1, ver_b.m_seq(), ver_b.m_flag(), ver_b.m_x(), ver_b.m_ids(), ver_b.m_ymiss());
+                else
+                    peer.bind_verifier_buffers(1, ver_b.h_seq(), ver_b.h_flag(), ver_b.h_x(), ver_b.h_ids(), ver_b.h_ymiss());
             }
         }
 #if defined(STRATA_HAVE_DFLASH2)
@@ -37141,7 +37149,10 @@ int main(int argc, char** argv) {
         const bool use_mtp = !o.mtp.empty();
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
-            peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
+            if (ver.peer_nvlink_active())
+                peer.bind_verifier_p2p_buffers(0, ver.m_seq(), ver.m_flag(), ver.m_x(), ver.m_ids(), ver.m_ymiss());
+            else
+                peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
         }
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());

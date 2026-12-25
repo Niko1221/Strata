@@ -540,7 +540,11 @@ static int doorbell_fence_after() {
 #if defined(__HIPCC__)
     return 1;
 #else
-    static const int v = [] { const char* e = std::getenv("STRATA_PEER_AUTONOMOUS"); return (e != nullptr && std::atoi(e) != 0) ? 1 : 0; }();
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_PEER_AUTONOMOUS");
+        const char* n = std::getenv("STRATA_PEER_NVLINK");
+        return ((e != nullptr && std::atoi(e) != 0) || (n != nullptr && std::atoi(n) != 0)) ? 1 : 0;
+    }();
     return v;
 #endif
 }

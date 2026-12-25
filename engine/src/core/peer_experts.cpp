@@ -147,6 +147,7 @@ void PeerExperts::close() {
         On on(device_);
         if (stream_) cudaStreamSynchronize(stream_);
         if (refill_) cudaStreamSynchronize(refill_);
+        clear_graphs();
         cache_.close();
         if (d_x_) cudaFree(d_x_);
         if (d_out_) cudaFree(d_out_);
@@ -410,6 +411,40 @@ bool PeerExperts::bind_verifier_buffers(int par, volatile uint32_t* h_seq, volat
     return true;
 }
 
+bool PeerExperts::bind_verifier_p2p_buffers(int par, uint32_t* d_seq, uint32_t* d_flag,
+                                            const float* d_x, const int32_t* d_ids, float* d_ymiss) {
+    if (device_ < 0 || par < 0 || par >= 2 || !p2p_) return false;
+    if (!d_seq || !d_flag || !d_x || !d_ids || !d_ymiss) return false;
+    d_seq_[par] = d_seq;
+    d_target_flag_p_[par] = d_flag;
+    d_m_x_[par] = d_x;
+    d_m_ids_[par] = d_ids;
+    d_m_ymiss_[par] = d_ymiss;
+    if (par == 0) d_target_flag_ = d_flag;
+    return true;
+}
+
+bool PeerExperts::reset_seq_sync(int par) {
+    if (device_ < 0 || par < 0 || par >= 2 || d_seq_[par] == nullptr || stream_ == nullptr) return false;
+    On on(device_);
+    const cudaError_t e0 = cudaMemsetAsync(d_seq_[par], 0, sizeof(uint32_t), stream_);
+    const cudaError_t e1 = e0 == cudaSuccess ? cudaStreamSynchronize(stream_) : e0;
+    if (e1 != cudaSuccess) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "strata peer: reset_seq_sync failed for par=%d: %s\n", par, cudaGetErrorString(e1));
+        return false;
+    }
+    return true;
+}
+
+void PeerExperts::clear_graphs() {
+    for (auto& g : graphs_) {
+        if (g.exec != nullptr) cudaGraphExecDestroy(g.exec);
+        g.exec = nullptr;
+    }
+    graphs_.clear();
+}
+
 bool PeerExperts::launch_window(int par, int64_t lb, int64_t le, int T, int k, uint32_t want_flag_start, int G) {
     if (device_ < 0 || par < 0 || par >= 2 || !autonomous_) return false;
     uint32_t* const d_seq = d_seq_[par];
@@ -430,48 +465,110 @@ bool PeerExperts::launch_window(int par, int64_t lb, int64_t le, int T, int k, u
     // nothing is queued for a window the plan cannot hold: a refusal half way would leave the peer's wait kernels spinning
     if ((int64_t) (G == 2 ? (T + 1) / 2 : T) * k > kPeerPlanCap || (int64_t) (G == 2 ? (T + 1) / 2 : T) * k > CAP) return false;
     const int64_t total_steps = (le - lb) * G;
-    for (int64_t step = 0; step < total_steps; ++step) {
-        const int64_t l = lb + step / G;
-        const int grp = (int) (step % G);
-        const uint32_t want = want_flag_start + (uint32_t) step;
-        const int tb = G == 2 ? (grp == 0 ? 0 : (T + 1) / 2) : 0;
-        const int te = G == 2 ? (grp == 0 ? (T + 1) / 2 : T) : T;
-        const int n = te - tb;
-        const int n_entries = n * k;
-        if (n_entries > CAP || n_entries > kPeerPlanCap) return false;   // (the plan's arrays hold kPeerPlanCap entries)
 
-        const auto& f = lay.fmt[(size_t) l];
+    static const bool peer_graph_on = [] {
+        const char* g = std::getenv("STRATA_PEER_GRAPH");
+        if (g != nullptr && g[0] != '\0') return std::atoi(g) != 0;
+        const char* n = std::getenv("STRATA_PEER_NVLINK");
+        return n != nullptr && std::atoi(n) != 0;
+    }();
+    auto enqueue_steps = [&]() -> bool {
+        for (int64_t step = 0; step < total_steps; ++step) {
+            const int64_t l = lb + step / G;
+            const int grp = (int) (step % G);
+            const uint32_t want = want_flag_start + (uint32_t) step;
+            const int tb = G == 2 ? (grp == 0 ? 0 : (T + 1) / 2) : 0;
+            const int te = G == 2 ? (grp == 0 ? (T + 1) / 2 : T) : T;
+            const int n = te - tb;
+            const int n_entries = n * k;
+            if (n_entries > CAP || n_entries > kPeerPlanCap) return false;   // (the plan's arrays hold kPeerPlanCap entries)
 
-        strata::kernels::wait_flag_ge(d_seq, want, s);
+            const auto& f = lay.fmt[(size_t) l];
 
-        PeerPlanDevice* pl = d_plans_ + (step % 256);
-        strata::kernels::peer_plan(
-            d_ids_m + (size_t) tb * k, (int) n_entries, k,
-            d_res_peer_ + (size_t) l * (size_t) n_expert_, (int) n_expert_,
-            cache_.device_slot(0), d_slot_off_peer_, (long long) lay.blob_bytes(l),
-            pl->ptr, pl->start, pl->count, pl->dst, pl->tok, pl->out_row, s
-        );
+            strata::kernels::wait_flag_ge(d_seq, want, s);
 
-        const float* cur_x = d_x_m + (size_t) tb * H;
-        if (f.had_gu) {
-            strata::kernels::hadamard_rows(cur_x, d_x_, n, H, f.had_block, d_sx_, s);
-            strata::kernels::quantize_q8_1_rows(d_x_, n, H, d_q8_, s);
-        } else {
-            strata::kernels::quantize_q8_1_rows(cur_x, n, H, d_q8_, s);
+            PeerPlanDevice* pl = d_plans_ + (step % 256);
+            strata::kernels::peer_plan(
+                d_ids_m + (size_t) tb * k, (int) n_entries, k,
+                d_res_peer_ + (size_t) l * (size_t) n_expert_, (int) n_expert_,
+                cache_.device_slot(0), d_slot_off_peer_, (long long) lay.blob_bytes(l),
+                pl->ptr, pl->start, pl->count, pl->dst, pl->tok, pl->out_row, s
+            );
+
+            const float* cur_x = d_x_m + (size_t) tb * H;
+            if (f.had_gu) {
+                strata::kernels::hadamard_rows(cur_x, d_x_, n, H, f.had_block, d_sx_, s);
+                strata::kernels::quantize_q8_1_rows(d_x_, n, H, d_q8_, s);
+            } else {
+                strata::kernels::quantize_q8_1_rows(cur_x, n, H, d_q8_, s);
+            }
+
+            auto L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+            if (f.had_d) { L.had_block = f.had_block; L.d_signs = d_sh_; }
+            strata::kernels::native_expert_grouped(
+                L, pl->ptr, pl->start, pl->count, pl->dst, pl->tok,
+                CAP, CAP, d_q8_, d_scratch_, d_out_, s
+            );
+
+            strata::kernels::scatter_rows_and_signal_fixed_f32(
+                d_out_, d_ymiss_m + (size_t) tb * k * H, pl->out_row, pl->count + 1, (int) n_entries, H,
+                d_blocks_finished_arr_ + (step % 256), s, d_flag, want
+            );
         }
+        return true;
+    };
 
-        auto L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
-        if (f.had_d) { L.had_block = f.had_block; L.d_signs = d_sh_; }
-        strata::kernels::native_expert_grouped(
-            L, pl->ptr, pl->start, pl->count, pl->dst, pl->tok,
-            CAP, CAP, d_q8_, d_scratch_, d_out_, s
-        );
-
-        strata::kernels::scatter_rows_and_signal_fixed_f32(
-            d_out_, d_ymiss_m + (size_t) tb * k * H, pl->out_row, pl->count + 1, (int) n_entries, H,
-            d_blocks_finished_arr_ + (step % 256), s, d_flag, want
-        );
+    if (peer_graph_on) {
+        for (const auto& ge : graphs_) {
+            if (ge.par == par && ge.lb == lb && ge.le == le && ge.T == T && ge.k == k && ge.G == G &&
+                ge.want_flag_start == want_flag_start && ge.exec != nullptr) {
+                const cudaError_t le_err = cudaGraphLaunch(ge.exec, s);
+                if (le_err == cudaSuccess) {
+                    (void) cudaStreamQuery(s);
+                    return true;
+                }
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "strata peer: graph launch failed (%s), falling back to direct launch\n",
+                             cudaGetErrorString(le_err));
+                break;
+            }
+        }
+        cudaGraph_t gr = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        cudaError_t ce = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
+        bool ok_enq = false;
+        if (ce == cudaSuccess) {
+            ok_enq = enqueue_steps();
+            const cudaError_t ee = cudaStreamEndCapture(s, &gr);
+            if (ce == cudaSuccess && ok_enq && ee == cudaSuccess && gr != nullptr) {
+                ce = cudaGraphInstantiate(&exec, gr, nullptr, nullptr, 0);
+            } else if (ee != cudaSuccess) {
+                ce = ee;
+            }
+        }
+        if (gr != nullptr) cudaGraphDestroy(gr);
+        if (ok_enq && ce == cudaSuccess && exec != nullptr) {
+            graphs_.push_back({par, lb, le, T, k, G, want_flag_start, exec});
+            static bool logged_once = false;
+            if (!logged_once) {
+                logged_once = true;
+                std::fprintf(stderr, "strata peer: captured peer window CUDA graph (par=%d T=%d G=%d layers=%lld-%lld)\n",
+                             par, T, G, (long long) lb, (long long) (le - 1));
+            }
+            const cudaError_t le_err = cudaGraphLaunch(exec, s);
+            if (le_err == cudaSuccess) {
+                (void) cudaStreamQuery(s);
+                return true;
+            }
+            (void) cudaGetLastError();
+        } else {
+            (void) cudaGetLastError();
+            if (exec != nullptr) cudaGraphExecDestroy(exec);
+            std::fprintf(stderr, "strata peer: graph capture failed for T=%d G=%d (%s), using direct launch\n",
+                         T, G, cudaGetErrorString(ce));
+        }
     }
+    if (!enqueue_steps()) return false;
     (void) cudaStreamQuery(s);   // #2188: hand the window to the GPU now (WDDM batches a stream's work until a driver call)
     return true;
 }

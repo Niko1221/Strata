@@ -884,6 +884,20 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     if (peer_autonomous_ && h_seq_ != nullptr) *(volatile uint32_t*) h_seq_ = 0x40000000u;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     strata_store_fence();
+    if (peer_nvlink_) {
+        if (p2p_flag_ != nullptr && p2p_rel_primary_ != nullptr) {
+            const OnDevice on_p(device_);
+            static const uint32_t kMaxFlag = UINT32_MAX;
+            cudaMemcpyAsync(p2p_flag_, &kMaxFlag, sizeof(uint32_t), cudaMemcpyHostToDevice, p2p_rel_primary_);
+            (void) cudaStreamQuery(p2p_rel_primary_);
+        }
+        if (p2p_seq_ != nullptr && p2p_rel_peer_ != nullptr && p2p_peer_dev_ >= 0) {
+            const OnDevice on_q(p2p_peer_dev_);
+            static const uint32_t kMaxSeq = 0x40000000u;
+            cudaMemcpyAsync(p2p_seq_, &kMaxSeq, sizeof(uint32_t), cudaMemcpyHostToDevice, p2p_rel_peer_);
+            (void) cudaStreamQuery(p2p_rel_peer_);
+        }
+    }
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
     for (cudaStream_t s : {cs_, copy_}) {
@@ -1089,6 +1103,16 @@ Verifier::~Verifier() {
     if (df_fork_) cudaEventDestroy(df_fork_);
     for (cudaEvent_t e : df_join_)
         if (e) cudaEventDestroy(e);
+    if (p2p_ymiss_) cudaFree(p2p_ymiss_);
+    if (p2p_flag_) cudaFree(p2p_flag_);
+    if (p2p_rel_primary_) cudaStreamDestroy(p2p_rel_primary_);
+    if (p2p_peer_dev_ >= 0 && (p2p_x_ || p2p_ids_ || p2p_seq_ || p2p_rel_peer_)) {
+        const OnDevice on_p(p2p_peer_dev_);
+        if (p2p_x_) cudaFree(p2p_x_);
+        if (p2p_ids_) cudaFree(p2p_ids_);
+        if (p2p_seq_) cudaFree(p2p_seq_);
+        if (p2p_rel_peer_) cudaStreamDestroy(p2p_rel_peer_);
+    }
     if (arena_) cudaFree(arena_);
     if (d_host_alias_) cudaFree(d_host_alias_);
     if (skip_) cudaFree(skip_);
@@ -1103,6 +1127,24 @@ Verifier::~Verifier() {
 #endif
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
+}
+
+bool Verifier::reset_p2p_doorbells(std::string& err) {
+    if (!peer_nvlink_) return true;
+    {
+        const OnDevice on_primary(device_);
+        const cudaError_t e0 = cudaMemsetAsync(p2p_flag_, 0, sizeof(uint32_t), cs_);
+        const cudaError_t e1 = e0 == cudaSuccess ? cudaStreamSynchronize(cs_) : e0;
+        if (e1 != cudaSuccess) {
+            err = std::string("verify: reset p2p flag: ") + cudaGetErrorString(e1);
+            return false;
+        }
+    }
+    if (peer_ != nullptr && !peer_->reset_seq_sync(parity_)) {
+        err = "verify: reset p2p peer seq failed";
+        return false;
+    }
+    return true;
 }
 
 void Verifier::set_peer(PeerExperts* peer, int parity) {
@@ -1509,6 +1551,60 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
 #endif
     if (!ok) { err = "verify: mapped staging allocation failed " + strata::core::pin_exhausted_hint(); return false; }
+    // STRATA_PEER_NVLINK=1 (opt-in): place the autonomous peer doorbell and payload buffers in direct P2P VRAM
+    // instead of mapped pinned host RAM so both GPUs poll local VRAM and only pushed payloads cross NVLink.
+    static const bool peer_nvlink_env = [] {
+        const char* e = std::getenv("STRATA_PEER_NVLINK");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    if (peer_nvlink_env && peer_autonomous_ && peer_ != nullptr && peer_->valid() && peer_->p2p()) {
+        const int pdev = peer_->device();
+        bool pok = true;
+        {
+            const OnDevice on_primary(device_);
+            pok = pok &&
+                  cudaMalloc((void**) &p2p_ymiss_, (size_t) T * K * N * 4) == cudaSuccess &&
+                  cudaMemset(p2p_ymiss_, 0, (size_t) T * K * N * 4) == cudaSuccess &&
+                  cudaMalloc((void**) &p2p_flag_, 64) == cudaSuccess &&
+                  cudaMemset(p2p_flag_, 0, 64) == cudaSuccess &&
+                  cudaStreamCreateWithFlags(&p2p_rel_primary_, cudaStreamNonBlocking) == cudaSuccess;
+        }
+        {
+            const OnDevice on_peer(pdev);
+            pok = pok &&
+                  cudaMalloc((void**) &p2p_x_, (size_t) T * N * 4) == cudaSuccess &&
+                  cudaMemset(p2p_x_, 0, (size_t) T * N * 4) == cudaSuccess &&
+                  cudaMalloc((void**) &p2p_ids_, (size_t) T * K * 4) == cudaSuccess &&
+                  cudaMemset(p2p_ids_, 0, (size_t) T * K * 4) == cudaSuccess &&
+                  cudaMalloc((void**) &p2p_seq_, 64) == cudaSuccess &&
+                  cudaMemset(p2p_seq_, 0, 64) == cudaSuccess &&
+                  cudaStreamCreateWithFlags(&p2p_rel_peer_, cudaStreamNonBlocking) == cudaSuccess;
+        }
+        if (pok) {
+            peer_nvlink_ = true;
+            p2p_peer_dev_ = pdev;
+            m_x_ = p2p_x_;
+            m_ids_ = p2p_ids_;
+            m_seq_ = p2p_seq_;
+            m_ymiss_ = p2p_ymiss_;
+            m_flag_ = p2p_flag_;
+            std::fprintf(stderr, "strata peer: STRATA_PEER_NVLINK=1: P2P VRAM doorbell/payload buffers active "
+                                 "(primary GPU %d <-> peer GPU %d)\n", device_, pdev);
+        } else {
+            (void) cudaGetLastError();
+            if (p2p_ymiss_) { cudaFree(p2p_ymiss_); p2p_ymiss_ = nullptr; }
+            if (p2p_flag_) { cudaFree(p2p_flag_); p2p_flag_ = nullptr; }
+            if (p2p_rel_primary_) { cudaStreamDestroy(p2p_rel_primary_); p2p_rel_primary_ = nullptr; }
+            {
+                const OnDevice on_peer(pdev);
+                if (p2p_x_) { cudaFree(p2p_x_); p2p_x_ = nullptr; }
+                if (p2p_ids_) { cudaFree(p2p_ids_); p2p_ids_ = nullptr; }
+                if (p2p_seq_) { cudaFree(p2p_seq_); p2p_seq_ = nullptr; }
+                if (p2p_rel_peer_) { cudaStreamDestroy(p2p_rel_peer_); p2p_rel_peer_ = nullptr; }
+            }
+            std::fprintf(stderr, "strata peer: STRATA_PEER_NVLINK=1: P2P VRAM allocation failed; falling back to host-mapped buffers\n");
+        }
+    }
     if (h_mk_stall_ != nullptr) *h_mk_stall_ = 0u;
     if (g_megakernel() && mk_counters_ == nullptr) mk_counters_ = strata::kernels::mk_counters_alloc();
     // DFlash2 taps: set_taps (the drafter) or STRATA_TAP_FILE (the research dump); off, and nothing is allocated or captured, otherwise
@@ -6888,6 +6984,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         const int G_launch = has_active_tree() ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
         if (peer_ != nullptr && peer_->valid() && peer_autonomous_) {
+            if (peer_nvlink_ && !reset_p2p_doorbells(err)) return false;
             if (!peer_->launch_window(parity_, lb_, le_, T, (int) ss_->k, 1, G_launch)) {
                 err = "verify: peer autonomous window launch failed";
                 return false;
@@ -6911,6 +7008,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
         const int G_launch = has_active_tree() ? 1 : (groups_[T] > 0 ? groups_[T] : 1);
         if (peer_ != nullptr && peer_->valid() && peer_autonomous_) {
+            if (peer_nvlink_ && !reset_p2p_doorbells(err)) return false;
             if (!peer_->launch_window(parity_, lb_, le_, T, (int) ss_->k, 1, G_launch)) {
                 err = "verify: peer autonomous window launch failed";
                 return false;
@@ -10381,6 +10479,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
         fl_ple_ = false;
     }
     if (peer_ != nullptr && peer_->valid() && peer_autonomous_) {
+        if (peer_nvlink_ && !reset_p2p_doorbells(err)) return false;
         if (!peer_->launch_window(parity_, lb_, le_, T, (int) ss.k, 1, G)) {
             err = "verify: peer autonomous window launch failed";
             return false;
@@ -10408,7 +10507,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
     // 919 million passes before the host stalled inside one of those cudaSetDevice calls with both stages waiting
     // on it (0.1.41, Windows, an RTX 3060 + RTX 5070 Ti split).  The same answer as the loop below gives.
     if (peer_autonomous_) {
-        if (!fl_ple_ && *(volatile uint32_t*) h_seq_ < (uint32_t) fl_total_) {
+        if (!peer_nvlink_ && !fl_ple_ && *(volatile uint32_t*) h_seq_ < (uint32_t) fl_total_) {
             const double now = now_ms();
             if (now - fl_flush_ms_ <= 2.0 && now - fl_since_ms_ <= 20000.0) return 0;
         }
@@ -10440,7 +10539,10 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
     }
     if (peer_autonomous_) {
         if (fl_k_ == 0 && !gather_ple()) return -1;
-        if (*(volatile uint32_t*) h_seq_ < (uint32_t) fl_total_) {
+        const bool still_running = peer_nvlink_
+            ? (cudaEventQuery(ev_done_) == cudaErrorNotReady)
+            : (*(volatile uint32_t*) h_seq_ < (uint32_t) fl_total_);
+        if (still_running) {
             const double now = now_ms();
             if (now - fl_flush_ms_ > 2.0) {
                 fl_flush_ms_ = now;

@@ -108,6 +108,10 @@ public:
     bool signaled_target_flag() const { return signaled_target_flag_; }
     bool bind_verifier_buffers(int par, volatile uint32_t* h_seq, volatile uint32_t* h_flag,
                                const float* h_x, const int32_t* h_ids, float* h_ymiss);
+    bool bind_verifier_p2p_buffers(int par, uint32_t* d_seq, uint32_t* d_flag,
+                                   const float* d_x, const int32_t* d_ids, float* d_ymiss);
+    /// Reset the bound doorbell sequence word to 0 on the peer stream and wait until visible before the primary launches.
+    bool reset_seq_sync(int par);
     bool launch_window(int par, int64_t lb, int64_t le, int T, int k, uint32_t want_flag_start, int G = 1);    bool autonomous() const { return autonomous_; }
     void set_autonomous(bool on) { autonomous_ = on; }
     double gib() const { return cache_.gib(); }
@@ -170,6 +174,15 @@ private:
     cudaEvent_t res_ev_ = nullptr;        ///< recorded on refill_ after that upload; stream_ waits on it before a window's plan kernels
     bool res_ev_pending_ = false;
     void upload_device_table();           ///< res_ -> d_res_peer_ on refill_, then res_ev_
+    struct GraphEntry {
+        int par = 0;
+        int64_t lb = 0, le = 0;
+        int T = 0, k = 0, G = 1;
+        uint32_t want_flag_start = 1;
+        cudaGraphExec_t exec = nullptr;
+    };
+    std::vector<GraphEntry> graphs_;
+    void clear_graphs();
 };
 
 }  // namespace strata::core

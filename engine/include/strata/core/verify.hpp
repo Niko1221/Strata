@@ -126,6 +126,12 @@ public:
     float* h_x() const { return h_x_; }
     int32_t* h_ids() const { return h_ids_; }
     float* h_ymiss() const { return h_ymiss_; }
+    uint32_t* m_seq() const { return m_seq_; }
+    uint32_t* m_flag() const { return m_flag_; }
+    float* m_x() const { return m_x_; }
+    int32_t* m_ids() const { return m_ids_; }
+    float* m_ymiss() const { return m_ymiss_; }
+    bool peer_nvlink_active() const { return peer_nvlink_; }
     void set_peer(PeerExperts* peer, int parity = 0);
     bool peer_autonomous() const { return peer_autonomous_; }
 
@@ -1086,6 +1092,16 @@ private:
     PeerExperts* peer_ = nullptr;
     int parity_ = 0;
     bool peer_autonomous_ = false;
+    bool peer_nvlink_ = false;
+    int p2p_peer_dev_ = -1;
+    uint32_t* p2p_seq_ = nullptr;
+    float* p2p_x_ = nullptr;
+    int32_t* p2p_ids_ = nullptr;
+    uint32_t* p2p_flag_ = nullptr;
+    float* p2p_ymiss_ = nullptr;
+    cudaStream_t p2p_rel_primary_ = nullptr;
+    cudaStream_t p2p_rel_peer_ = nullptr;
+    bool reset_p2p_doorbells(std::string& err);
 
     // device
     void* arena_ = nullptr;
