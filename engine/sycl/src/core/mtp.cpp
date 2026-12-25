@@ -9,6 +9,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/core/mtp.hpp"
+#include "strata/spec/window_rule.hpp"
 #include "strata/core/mtp_geometry_error.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/on_device.hpp"
@@ -2019,8 +2020,11 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         pss->ple.table->prefetch_rows(rows16);
     };
 
+    // #11530: wire opt-in STRATA_MTP_CONF_TAU cumulative stop rule in SYCL MTP drafter (default 0 = off).
+    static const float conf_tau = strata::spec::parse_mtp_tau(std::getenv("STRATA_MTP_CONF_TAU"));
+    strata::spec::mtp_round_cum_tau() = conf_tau;
     int n = 0;
-    if (min_p <= 0.0f && max_steps > 0) {
+    if (min_p <= 0.0f && conf_tau <= 0.0f && max_steps > 0) {
         if (DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(
                 *(cp ? round_exec_c_[T] : round_exec_[T]))) != 0) {
             /*
@@ -2128,7 +2132,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         float pj = ((volatile float*) h_prob_)[0];
         if (probs) probs[0] = pj;
         n = 1;
-        for (int j = 1; j < max_steps && pj >= min_p; ++j) {
+        float cum_p = 1.0f;
+        for (int j = 1; j < max_steps && strata::spec::mtp_continue_draft(pj, min_p, conf_tau, cum_p); ++j) {
             if (DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(
                     *(cp ? step_exec_c_[j] : step_exec_[j]))) != 0) {
                 /*
