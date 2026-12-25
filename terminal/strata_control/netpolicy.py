@@ -425,10 +425,10 @@ class _ReuseResponse:
     instead of tearing the socket down. A response that was not read to the end (an aborted run)
     closes the connection instead, because leftover bytes would corrupt the next request on it."""
 
-    def __init__(self, resp, conn, host, pool):
+    def __init__(self, resp, conn, key, pool):
         self._resp = resp
         self._conn = conn
-        self._host = host
+        self._key = key
         self._pool = pool
         self._released = False
 
@@ -479,9 +479,9 @@ class _ReuseResponse:
         except Exception:
             finished = False
         if finished and getattr(self._conn, "sock", None) is not None and not getattr(self._resp, "will_close", False):
-            self._pool[self._host] = self._conn
+            self._pool[self._key] = self._conn
         else:
-            self._pool.pop(self._host, None)
+            self._pool.pop(self._key, None)
             try:
                 self._resp.close()
             except Exception:
@@ -493,8 +493,8 @@ class _ReuseResponse:
 
 
 class _ReuseMixin:
-    """do_open that reuses a per-thread, per-host connection rather than opening one per request
-    and closing it after the response (urllib's default)."""
+    """do_open that reuses a per-thread, per-(host, proxy-tunnel) connection rather than opening one
+    per request and closing it after the response (urllib's default)."""
 
     def do_open(self, http_class, req, **http_conn_args) -> Any:
         host = req.host
@@ -512,11 +512,17 @@ class _ReuseMixin:
                 tunnel[1][proxy_auth] = headers[proxy_auth]
                 del headers[proxy_auth]
 
-        conn = pool.get(host)
+        # The pool key carries the tunnel target, not just the proxy host: a reused connection
+        # still carries the CONNECT tunnel it was first opened for, so one pooled connection per
+        # proxy host sent every target host down the previous tunnel (github.com answered for
+        # release-assets.githubusercontent.com, and the releases/latest/download redirect chain
+        # then ended in a 404).
+        key = (host, req._tunnel_host)
+        conn = pool.get(key)
         if conn is None:
             conn = http_class(host, timeout=req.timeout, **http_conn_args)
             conn.set_debuglevel(self._debuglevel)
-            pool[host] = conn
+            pool[key] = conn
         else:
             conn.timeout = req.timeout
             if conn.sock is not None:                       # bound send + header wait like a connect phase
@@ -537,7 +543,7 @@ class _ReuseMixin:
             # A reused socket may have gone stale (the server closed it). Drop it so the next attempt
             # opens a fresh connection, and let netpolicy's own retry (its urlopen) drive the retry:
             # an extra retry here would double-count against netpolicy's connection budget.
-            pool.pop(host, None)
+            pool.pop(key, None)
             try:
                 conn.close()
             except Exception:
@@ -545,7 +551,7 @@ class _ReuseMixin:
             raise urllib.error.URLError(exc) from exc
         resp.url = req.get_full_url()
         resp.msg = resp.reason
-        return _ReuseResponse(resp, conn, host, pool)
+        return _ReuseResponse(resp, conn, key, pool)
 
 
 def _handlers(stall: float):
