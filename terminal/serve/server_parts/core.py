@@ -3,6 +3,7 @@ so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
 import codecs
+import json
 import os
 import re
 from serve.frontend import CALL_END, CALL_START, FUNC_END, FUNC_START, Event
@@ -215,7 +216,9 @@ def closest_declared(name: str, declared: list[str]) -> str | None:
 TOOL_RETRY_MIN_ROOM = 64     # (a): the retry runs only with this many output tokens left after its note
 
 
-_MARKUP_OPENER = re.compile(r"<tool_call>|<function=")
+_MARKUP_OPENER = re.compile(r"<tool_call>|<function=|\[TOOL_CALLS\]")
+_NEMO_CALL_OPEN = "[TOOL_CALLS]"
+_NEMO_ARGS_MARK = "[ARGS]"
 
 
 def _line_start(s: str, i: int) -> bool:
@@ -225,15 +228,32 @@ def _line_start(s: str, i: int) -> bool:
 
 def dead_markup_tail(text: str) -> tuple[int, str] | None:
     """The tool-call markup a reply's text ends in: (where the run of blocks at the end starts, "cut_off" | "unreadable"),
-    or None when the text does not end in one.  A block opens with `<tool_call>` (or a bare `<function=`) at a line
-    start, outside a ``` fence; "cut_off": the last block has no closer (`</tool_call>`, or `</function>` for a bare one),
-    "unreadable": it closed (the parser read it as no call).  Text after a block's closer means the reply went on: None."""
+    or None when the text does not end in one.  A block opens with `<tool_call>` (line-start or mid-line outside ``` fences,
+    #11596), a bare `<function=` at a line start, or NemoChonk's `[TOOL_CALLS]` (#11587), outside a ``` fence;
+    "cut_off": the last block has no closer, "unreadable": it closed (the parser read it as no call).
+    Text after a block's closer means the reply went on: None."""
     s = text.rstrip()
     start, reason, end = None, None, len(s)
     while True:
         part = s[:end]
-        iw = max((m.start() for m in re.finditer(re.escape(CALL_START), part) if _line_start(part, m.start())), default=-1)
+        iw = part.rfind(CALL_START)
         ib = max((m.start() for m in re.finditer(re.escape(FUNC_START), part) if _line_start(part, m.start())), default=-1)
+        inemo = part.rfind(_NEMO_CALL_OPEN)
+        if inemo > max(iw, ib) and s[:inemo].count("```") % 2 == 0:
+            body = part[inemo:]
+            if _NEMO_ARGS_MARK in body:
+                after_args = body.split(_NEMO_ARGS_MARK, 1)[1].strip()
+                # Malformed/unreadable JSON object or truncated args at tail.
+                if after_args.startswith("{"):
+                    try:
+                        _, pos = json.JSONDecoder().raw_decode(after_args)
+                        if after_args[pos:].strip():
+                            return inemo, "unreadable"
+                    except ValueError:
+                        return inemo, "unreadable" if after_args.endswith("}") else "cut_off"
+                else:
+                    return inemo, "cut_off"
+            return inemo, "cut_off"
         bare = ib > iw and (iw < 0 or CALL_END in part[iw:ib])
         i = ib if bare else iw
         if i < 0:
@@ -255,9 +275,13 @@ def dead_markup_tail(text: str) -> tuple[int, str] | None:
 
 
 def markup_names(text: str) -> list[str]:
-    """The names written in `<function=NAME>` or JSON `<tool_call>` openers of a piece of text."""
+    """The names written in `<function=NAME>`, JSON `<tool_call>`, or `[TOOL_CALLS]NAME[ARGS]` openers of a piece of text."""
     out = [m.group(1).strip() for m in re.finditer(r"<function=([^<>\n]+?)>", text)]
     for m in re.finditer(r"<tool_call>\s*\{[^{}]*?\"name\"\s*:\s*\"([^\"\\\n]+)\"", text, re.S):
+        name = m.group(1).strip()
+        if name and name not in out:
+            out.append(name)
+    for m in re.finditer(r"\[TOOL_CALLS\]\s*([^\[\s]+)\s*\[ARGS\]", text):
         name = m.group(1).strip()
         if name and name not in out:
             out.append(name)
@@ -273,6 +297,8 @@ def tool_retry_note(reason: str, names: list[str], declared: list[str], near: st
     hint = f" Did you mean `{near}`?" if near else ""
     if form == "json":
         example = f'{CALL_START}\n{{"name": "TOOL_NAME", "arguments": {{"PARAMETER_NAME": "value"}}}}\n{CALL_END}\n'
+    elif form == "nemochonk":
+        example = '[TOOL_CALLS]TOOL_NAME[ARGS]{"PARAMETER_NAME": "value"}\n'
     elif form == "inkling":
         example = 'TOOL_NAME<|content_invoke_tool_json|>{"name": "TOOL_NAME", "args": {"PARAMETER_NAME": "value"}}<|end_message|>\n'
     elif form == "hy4":
@@ -315,7 +341,13 @@ class ToolMarkupHold:
     def _opener(self, text: str) -> int:
         for m in _MARKUP_OPENER.finditer(text):
             seen = self.prev + text[:m.start()]
-            if _line_start(seen, len(seen)) and (self.fences + text[:m.start()].count("```")) % 2 == 0:
+            tok = m.group(0)
+            in_fence = (self.fences + text[:m.start()].count("```")) % 2 != 0
+            if in_fence:
+                continue
+            # #11596 / #11587: `<tool_call>` and `[TOOL_CALLS]` trigger mid-line too (outside code fences);
+            # bare `<function=` still requires line start to avoid matching HTML/prose.
+            if tok in (CALL_START, _NEMO_CALL_OPEN) or _line_start(seen, len(seen)):
                 return m.start()
         return -1
 

@@ -379,9 +379,25 @@ def calls_in(block: str, types_or_is_string=None) -> list[str]:
             if j >= 0 and (close_pos < 0 or j < close_pos):
                 close_pos = j
         if close_pos < 0:
+            # #11397: Muse-Glimmer sometimes stops right after complete JSON of the last ATEM parameter without closing tags.
+            # Recover ONLY when at least one parameter exists and the trailing JSON value closes cleanly at end-of-block.
+            tail_inner = inner.strip()
+            if m.group(1) is not None and inner_scanned and tail_inner.endswith(("}", "]")):
+                last_s, _last_e, _last_k, last_v, last_closed = inner_scanned[-1]
+                if not last_closed:
+                    cand_val = last_v.strip()
+                    if cand_val.startswith(("{", "[")):
+                        try:
+                            json.loads(cand_val)
+                            close_pos = len(inner)
+                        except ValueError:
+                            pass
+                else:
+                    close_pos = len(inner)
+        if close_pos < 0:
             continue                                          # incomplete invocation: text, never a call
         body_inner = inner[:close_pos]
-        has_param = any(closed and b <= close_pos for _, b, _, _, closed in inner_scanned)
+        has_param = any((closed and b <= close_pos) or (close_pos == len(inner) and b <= close_pos) for _, b, _, _, closed in inner_scanned)
         if not has_param and body_inner.strip():
             continue                                          # #11237: plain-text body with no parameter or <arguments> block is prose XML, not a tool call
         params = _params(body_inner, _lookup_tool_types(types, name.strip()), is_string=is_string, tool_name=name.strip())
