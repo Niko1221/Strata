@@ -822,8 +822,9 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
     }
     if ((n_dvocab_ + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096) { err = "dflash2: the head has too many rows for the top-k"; return false; }
     const size_t logits_rows = r9700_q4_draft_active() ? (size_t) (2 * kDrafts) : (size_t) kDrafts;
-    if (!logits_ && cudaMalloc((void**) &logits_, logits_rows * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
-    vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
+    const size_t logits_stride = (size_t) (dhead_planar_q4_rows_ > 0 ? dhead_planar_q4_rows_ : n_dvocab_);
+    if (!logits_ && cudaMalloc((void**) &logits_, logits_rows * logits_stride * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
+    vram_ += (uint64_t) kDrafts * (uint64_t) logits_stride * 4;
     bound_ = true;
     return true;
 }
@@ -953,35 +954,97 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     int eff_head_type = head->type();
     int64_t eff_row_bytes = row_bytes;
 #ifdef STRATA_DF2_Q4_HEAD
+    const char* df2_hq4_env = std::getenv("STRATA_DF2_HEAD_Q4");
+    const int df2_hq4_mode = (df2_hq4_env != nullptr && df2_hq4_env[0] != '\0') ? std::atoi(df2_hq4_env) : 0;
     if (!vocab.empty() && dhead_ != nullptr && !dhead_shared_ && eff_head_type != GGML_Q4_0 && (N_ % 32) == 0 &&
-        (r9700_q4_draft_part("STRATA_R9700_Q4_DF2_HEAD_Q4", true) || strata::core::kqp_amd_active())) {
+        (df2_hq4_mode != 0 || r9700_q4_draft_part("STRATA_R9700_Q4_DF2_HEAD_Q4", true) || strata::core::kqp_amd_active())) {
+        const bool want_planar = (df2_hq4_mode == 2) && ((N_ % 512) == 0);
         const size_t in_rb = (size_t) row_bytes;
         const size_t out_rb = (size_t) (N_ / 32) * 18;
         if (out_rb < in_rb) {
             std::vector<uint8_t> hsrc((size_t) head_rows * in_rb);
-            std::vector<uint8_t> hdst((size_t) head_rows * out_rb);
             if (cudaMemcpy(hsrc.data(), dhead_, hsrc.size(), cudaMemcpyDeviceToHost) == cudaSuccess) {
                 bool qok = true;
                 std::vector<float> frow((size_t) N_);
-                for (int64_t r = 0; r < head_rows; ++r) {
-                    if (!df2_to_float(eff_head_type, hsrc.data() + (size_t) r * in_rb, frow.data(), N_)) { qok = false; break; }
-                    df2_quant_q4_0(frow.data(), hdst.data() + (size_t) r * out_rb, N_);
-                }
-                if (qok) {
-                    uint8_t* q4_dev = nullptr;
-                    if (cudaMalloc((void**) &q4_dev, hdst.size()) == cudaSuccess &&
-                        cudaMemcpy(q4_dev, hdst.data(), hdst.size(), cudaMemcpyHostToDevice) == cudaSuccess) {
-                        cudaFree(dhead_);
-                        vram_ -= (uint64_t) hsrc.size();
-                        dhead_ = q4_dev;
-                        vram_ += (uint64_t) hdst.size();
-                        hw = dhead_;
-                        eff_head_type = GGML_Q4_0;
-                        eff_row_bytes = (int64_t) out_rb;
-                        std::fprintf(stderr, "strata dflash2: R9700 Q4_0 draft head over %lld tokens (%.1f MiB read/pass, was %.1f MiB)\n",
-                                     (long long) head_rows, (double) hdst.size() / 1048576.0, (double) hsrc.size() / 1048576.0);
-                    } else if (q4_dev != nullptr) {
-                        cudaFree(q4_dev);
+                if (want_planar) {
+                    const int64_t padded = (head_rows + 15) & ~15ll;
+                    const size_t nb = (size_t) (N_ / 32);
+                    const size_t q_bytes = (size_t) padded * (size_t) (N_ / 2);
+                    const size_t d_bytes = (size_t) padded * nb * 2;
+                    std::vector<uint8_t> hdst(q_bytes + d_bytes, 0);
+                    std::memset(hdst.data(), 0x88, q_bytes);
+                    uint8_t* q_plane = hdst.data();
+                    uint16_t* d_plane = reinterpret_cast<uint16_t*>(hdst.data() + q_bytes);
+                    std::vector<uint8_t> q4_row(out_rb);
+                    for (int64_t r_abs = 0; r_abs < head_rows; ++r_abs) {
+                        if (!df2_to_float(eff_head_type, hsrc.data() + (size_t) r_abs * in_rb, frow.data(), N_)) { qok = false; break; }
+                        df2_quant_q4_0(frow.data(), q4_row.data(), N_);
+                        const size_t row_g = (size_t) (r_abs & ~7ll);
+                        const size_t r = (size_t) (r_abs & 7ll);
+                        for (size_t b_abs = 0; b_abs < nb; ++b_abs) {
+                            const size_t st = b_abs >> 4;
+                            const size_t b = b_abs & 15;
+                            const uint8_t* blk = q4_row.data() + b_abs * 18;
+                            uint16_t d16;
+                            std::memcpy(&d16, blk, 2);
+                            d_plane[row_g * nb + st * 128 + r * 16 + b] = d16;
+                            const uint8_t* qs = blk + 2;
+                            // half 0 (elements 0..15 -> low nibbles of qs[0..15]), half 1 (elements 16..31 -> high nibbles of qs[0..15])
+                            for (size_t h = 0; h < 2; ++h) {
+                                const size_t lane = b * 2 + h;
+                                uint8_t* dst8 = q_plane + row_g * (size_t) (N_ / 2) + (st * 256 + r * 32 + lane) * 8;
+                                const int shift = (int) h * 4;
+                                for (size_t k = 0; k < 4; ++k) {
+                                    const uint8_t q0 = (qs[k] >> shift) & 0x0Fu;
+                                    const uint8_t q4 = (qs[k + 4] >> shift) & 0x0Fu;
+                                    const uint8_t q8 = (qs[k + 8] >> shift) & 0x0Fu;
+                                    const uint8_t q12 = (qs[k + 12] >> shift) & 0x0Fu;
+                                    dst8[k] = (uint8_t) (q0 | (q4 << 4));
+                                    dst8[k + 4] = (uint8_t) (q8 | (q12 << 4));
+                                }
+                            }
+                        }
+                    }
+                    if (qok) {
+                        uint8_t* q4_dev = nullptr;
+                        if (cudaMalloc((void**) &q4_dev, hdst.size()) == cudaSuccess &&
+                            cudaMemcpy(q4_dev, hdst.data(), hdst.size(), cudaMemcpyHostToDevice) == cudaSuccess) {
+                            cudaFree(dhead_);
+                            vram_ -= (uint64_t) hsrc.size();
+                            dhead_ = q4_dev;
+                            vram_ += (uint64_t) hdst.size();
+                            hw = dhead_;
+                            eff_head_type = GGML_Q4_0;
+                            eff_row_bytes = (int64_t) out_rb;
+                            dhead_planar_q4_rows_ = padded;
+                            std::fprintf(stderr, "strata dflash2: planar Q4_0 draft head over %lld tokens (padded %lld, %.1f MiB read/pass, was %.1f MiB)\n",
+                                         (long long) head_rows, (long long) padded, (double) hdst.size() / 1048576.0, (double) hsrc.size() / 1048576.0);
+                        } else if (q4_dev != nullptr) {
+                            cudaFree(q4_dev);
+                        }
+                    }
+                } else {
+                    std::vector<uint8_t> hdst((size_t) head_rows * out_rb);
+                    for (int64_t r = 0; r < head_rows; ++r) {
+                        if (!df2_to_float(eff_head_type, hsrc.data() + (size_t) r * in_rb, frow.data(), N_)) { qok = false; break; }
+                        df2_quant_q4_0(frow.data(), hdst.data() + (size_t) r * out_rb, N_);
+                    }
+                    if (qok) {
+                        uint8_t* q4_dev = nullptr;
+                        if (cudaMalloc((void**) &q4_dev, hdst.size()) == cudaSuccess &&
+                            cudaMemcpy(q4_dev, hdst.data(), hdst.size(), cudaMemcpyHostToDevice) == cudaSuccess) {
+                            cudaFree(dhead_);
+                            vram_ -= (uint64_t) hsrc.size();
+                            dhead_ = q4_dev;
+                            vram_ += (uint64_t) hdst.size();
+                            hw = dhead_;
+                            eff_head_type = GGML_Q4_0;
+                            eff_row_bytes = (int64_t) out_rb;
+                            std::fprintf(stderr, "strata dflash2: R9700 Q4_0 draft head over %lld tokens (%.1f MiB read/pass, was %.1f MiB)\n",
+                                         (long long) head_rows, (double) hdst.size() / 1048576.0, (double) hsrc.size() / 1048576.0);
+                        } else if (q4_dev != nullptr) {
+                            cudaFree(q4_dev);
+                        }
                     }
                 }
             }
@@ -1230,7 +1293,8 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         }
         if (has_eagle_proj_ && fn_save_ != nullptr)
             cudaMemcpyAsync(fn_save_, fn_, (size_t) B * (size_t) N_ * sizeof(float), cudaMemcpyDeviceToDevice, cs);
-        native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);   // rows 1..7, the head's format
+        if (dhead_planar_q4_rows_ == 0)
+            native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);   // rows 1..7, the head's format
         // Opt-in STRATA_DF2_KV_FUSE=1: layer L_-1's df2_conv_rms_quant already planar-quantized rows 0..7 of fn_
         // into xqp_/xdp_ bit-identically; reuse rows 1..ndraft_ at +N_ / +(N_/32) when xdp_ has >= 9 rows capacity.
         const size_t block_width_q = std::max({(size_t) N_, (size_t) NH_ * (size_t) HD_, (size_t) I_});
@@ -1261,6 +1325,13 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             }
 #endif
             if (!fused_short_done) {
+                if (dhead_planar_q4_rows_ > 0) {
+                    kernels::Df2Mat hm{head_w_, logits_, (int) dhead_planar_q4_rows_, true};
+                    kernels::df2_gemm(&hm, 1, sel_xq, sel_xd, (int) N_, ndraft_, cs, false);
+                    stamp("native_mmvq");
+                    df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs, (int) dhead_planar_q4_rows_);
+                    stamp("df2_topk");
+                } else {
                 // the verify window's head kernel (interleaved activations, rows a warp by the card's table): bitwise native_mmvq's output, so the drafts are the same
                 static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
                 if (il_on && native_mmvq_il_supported(head_type_, ndraft_, (int) n_dvocab_)) {
@@ -1271,6 +1342,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
                 stamp("native_mmvq");
                 df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs);
                 stamp("df2_topk");
+                }
             } else {
                 stamp("df2_head_i8_mma_topk");
             }
