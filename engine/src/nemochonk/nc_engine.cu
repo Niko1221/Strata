@@ -434,6 +434,10 @@ struct GpuCtx {
     int32_t*       d_cand_cnt = nullptr;
     float*         d_cand_val = nullptr;
     int32_t*       d_cand_id = nullptr;
+    int32_t*       h_cand_cnt = nullptr;
+    float*         h_cand_val = nullptr;
+    int32_t*       h_cand_id = nullptr;
+    float*         h_spec_logits = nullptr;
 
     // Elastic VRAM (--elastic): per-GPU VMM expert pool & DSA KV tracking
     NcVmmRange elastic_exp_vmm;
@@ -493,6 +497,10 @@ struct GpuCtx {
         free_host(h_task_pkt);
         free_host(h_group_pkt);
         free_host(h_router_d2h);
+        free_host(h_cand_cnt);
+        free_host(h_cand_val);
+        free_host(h_cand_id);
+        free_host(h_spec_logits);
         for (int i = 0; i < CPU_OUT_RING; ++i) {
             if (cpu_ring_ev[i]) { cudaEventDestroy(cpu_ring_ev[i]); cpu_ring_ev[i] = nullptr; }
             if (h_latent_cpu_ring[i]) { cudaFreeHost(h_latent_cpu_ring[i]); h_latent_cpu_ring[i] = nullptr; }
@@ -696,7 +704,6 @@ struct NcEngine::Impl {
         }
         return true;
     }
-    std::vector<float> h_spec_logits;      // one verify row of logits for MTP speculative sampling
     int fp8_linear_count = 0;
     int kquant_linear_count = 0;
     int kquant_expert_count = 0;
@@ -3739,6 +3746,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(gl.d_cand_cnt     = gl.dev_alloc<int32_t>(1, err))) return false;
         if (!(gl.d_cand_val     = gl.dev_alloc<float>(1024, err))) return false;
         if (!(gl.d_cand_id      = gl.dev_alloc<int32_t>(1024 + 64, err))) return false;
+        NC_CUDA_CHECK(cudaMallocHost(&gl.h_cand_cnt, sizeof(int32_t)));
+        NC_CUDA_CHECK(cudaMallocHost(&gl.h_cand_val, (size_t)1024 * sizeof(float)));
+        NC_CUDA_CHECK(cudaMallocHost(&gl.h_cand_id, (size_t)1024 * sizeof(int32_t)));
+        NC_CUDA_CHECK(cudaMallocHost(&gl.h_spec_logits, (size_t)cfg_.vocab_size * sizeof(float)));
 
         const bool embedded_mtp = cfg_.gguf_mtp_block >= 0 && opts.mtp_dir.empty();
         const bool use_gguf_mtp = impl_->has_mtp_gguf || embedded_mtp;
@@ -4432,78 +4443,37 @@ bool NcEngine::forward_and_sample(const int* token_ids, int T,
     }
 
     constexpr int MAX_CAND = 1024;
+    constexpr int INLINE_CAND = 64;
     nc_filter_logits_f32(gl.d_logits, V, temp, min_p, gl.d_argmax_val,
-                         gl.d_cand_cnt, gl.d_cand_val, gl.d_cand_id, MAX_CAND, gl.stream);
-    int32_t cnt = 0;
-    NC_CUDA_CHECK(cudaMemcpyAsync(&cnt, gl.d_cand_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+                         gl.d_cand_cnt, gl.d_cand_val, gl.d_cand_id, MAX_CAND, gl.stream, top_k);
+    NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_cnt, gl.d_cand_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+    NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_val, gl.d_cand_val, (size_t)INLINE_CAND * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
+    NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_id, gl.d_cand_id, (size_t)INLINE_CAND * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
     NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+    const int32_t cnt = *gl.h_cand_cnt;
 
-    std::vector<std::pair<float, int>> cands;
+    const NcSamplingParams sp_row{temp, top_p, min_p, top_k};
+    NcSamplingDist dist;
     if (cnt > 0 && cnt <= MAX_CAND) {
-        std::vector<float> vals((size_t)cnt);
-        std::vector<int32_t> ids((size_t)cnt);
-        NC_CUDA_CHECK(cudaMemcpyAsync(vals.data(), gl.d_cand_val, (size_t)cnt * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
-        NC_CUDA_CHECK(cudaMemcpyAsync(ids.data(), gl.d_cand_id, (size_t)cnt * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
-        NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+        if (cnt > INLINE_CAND) {
+            const int rem = cnt - INLINE_CAND;
+            NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_val + INLINE_CAND, gl.d_cand_val + INLINE_CAND,
+                                          (size_t)rem * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
+            NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_cand_id + INLINE_CAND, gl.d_cand_id + INLINE_CAND,
+                                          (size_t)rem * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream));
+            NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+        }
+        std::vector<std::pair<float, int>> cands;
         cands.reserve((size_t)cnt);
-        for (int i = 0; i < cnt; ++i) cands.push_back({vals[(size_t)i], ids[(size_t)i]});
+        for (int i = 0; i < cnt; ++i) cands.push_back({gl.h_cand_val[i], gl.h_cand_id[i]});
+        nc_sampling_dist_from_cands(cands, sp_row, dist);
     } else {
-        std::vector<float> logits((size_t)V);
-        NC_CUDA_CHECK(cudaMemcpyAsync(logits.data(), gl.d_logits, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
+        NC_CUDA_CHECK(cudaMemcpyAsync(gl.h_spec_logits, gl.d_logits, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, gl.stream));
         NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
-        float max_l = logits[0];
-        for (int i = 1; i < V; ++i) if (logits[(size_t)i] > max_l) max_l = logits[(size_t)i];
-        float cut = (min_p > 0.0f && min_p < 1.0f) ? (max_l + temp * std::log(min_p)) : -1e30f;
-        cands.reserve(4096);
-        for (int i = 0; i < V; ++i) {
-            if (logits[(size_t)i] >= cut) cands.push_back({logits[(size_t)i], i});
-        }
+        nc_sampling_dist(gl.h_spec_logits, V, sp_row, dist);
     }
-
-    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-    if (top_k > 0 && (int)cands.size() > top_k) cands.resize((size_t)top_k);
-
-    const float max_l = cands.empty() ? 0.0f : cands[0].first;
-    const float inv_t = 1.0f / temp;
-    std::vector<double> probs(cands.size());
-    double sum_p = 0.0;
-    for (size_t i = 0; i < cands.size(); ++i) {
-        double p = std::exp((double)(cands[i].first - max_l) * (double)inv_t);
-        probs[i] = p;
-        sum_p += p;
-    }
-    if (sum_p <= 0.0 || cands.empty()) { *out_id = cands.empty() ? 0 : cands[0].second; return true; }
-    for (double& p : probs) p /= sum_p;
-
-    if (min_p > 0.0f && min_p < 1.0f) {
-        double thr = (double)min_p * probs[0];
-        size_t keep = 1;
-        while (keep < probs.size() && probs[keep] >= thr) ++keep;
-        probs.resize(keep);
-        cands.resize(keep);
-    }
-    if (top_p > 0.0f && top_p < 1.0f) {
-        double cum = 0.0;
-        size_t keep = 0;
-        for (size_t i = 0; i < probs.size(); ++i) {
-            cum += probs[i];
-            keep = i + 1;
-            if (cum >= (double)top_p) break;
-        }
-        probs.resize(keep);
-        cands.resize(keep);
-    }
-
-    double tot = 0.0;
-    for (double p : probs) tot += p;
     std::mt19937_64 rgen(rng_seed);
-    std::uniform_real_distribution<double> u01(0.0, tot);
-    double r = u01(rgen), acc = 0.0;
-    for (size_t i = 0; i < probs.size(); ++i) {
-        acc += probs[i];
-        if (r <= acc) { *out_id = cands[i].second; return true; }
-    }
-    *out_id = cands.back().second;
+    *out_id = nc_sample_dist(dist, rgen);
     return true;
 }
 
@@ -4792,9 +4762,9 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     if ((!impl_->mtp.loaded || req_depth <= 0) && !have_lookup) {
         int nxt = 0;
         if (sp) {
-            std::vector<float> lg;
-            if (!forward_tokens(&last_token, 1, true, &lg, nullptr, err)) return false;
-            nxt = nc_sample_logits(lg.data(), (int)lg.size(), *sp, *rng);
+            if (!forward_and_sample(&last_token, 1, sp->temp, sp->top_p, sp->min_p, sp->top_k, (*rng)(), &nxt, err)) {
+                return false;
+            }
         } else if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) {
             return false;
         }
@@ -4829,9 +4799,9 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         if (!impl_->mtp.loaded || req_depth <= 0) {
             int nxt = 0;
             if (sp) {
-                std::vector<float> lg;
-                if (!forward_tokens(&last_token, 1, true, &lg, nullptr, err)) return false;
-                nxt = nc_sample_logits(lg.data(), (int)lg.size(), *sp, *rng);
+                if (!forward_and_sample(&last_token, 1, sp->temp, sp->top_p, sp->min_p, sp->top_k, (*rng)(), &nxt, err)) {
+                    return false;
+                }
             } else if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) {
                 return false;
             }
@@ -4908,20 +4878,49 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             out_tokens.push_back(target_ids[(size_t)draft_ids.size()]);
         }
     } else {
-        // Speculative sampling instead of greedy verification (nc_sampling.hpp). Logit rows are copied one at a time,
-        // so a rejected draft skips the rows behind it.
+        // Speculative sampling instead of greedy verification (nc_sampling.hpp). Filter each verify row on GPU
+        // (nc_filter_logits_f32) and copy only the surviving candidates into pinned host buffers (~256 B in one sync
+        // for >95% of tokens instead of 1 MiB pageable D2H + 262k CPU scan/sort); fall back to pinned full logits
+        // only on overflow (cnt > MAX_CAND) or empty GPU filter.
         const int V = cfg_.vocab_size;
-        std::vector<float>& row = impl_->h_spec_logits;
-        row.resize((size_t)V);
+        constexpr int MAX_CAND = 1024;
+        constexpr int INLINE_CAND = 64;
         std::string copy_err;
-        auto target_logits = [&](int i) -> const float* {
-            cudaError_t ce = cudaMemcpyAsync(row.data(), gl.d_logits + (size_t)i * V, (size_t)V * sizeof(float),
-                                             cudaMemcpyDeviceToHost, gl.stream);
+        std::vector<std::pair<float, int>> cands;
+        cands.reserve(256);
+        auto target_dist = [&](int i, NcSamplingDist& dist) -> bool {
+            const float* row_d = gl.d_logits + (size_t)i * V;
+            nc_filter_logits_f32(row_d, V, sp->temp, sp->min_p, gl.d_argmax_val,
+                                 gl.d_cand_cnt, gl.d_cand_val, gl.d_cand_id, MAX_CAND, gl.stream);
+            cudaError_t ce = cudaMemcpyAsync(gl.h_cand_cnt, gl.d_cand_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
+            if (ce == cudaSuccess) ce = cudaMemcpyAsync(gl.h_cand_val, gl.d_cand_val, (size_t)INLINE_CAND * sizeof(float), cudaMemcpyDeviceToHost, gl.stream);
+            if (ce == cudaSuccess) ce = cudaMemcpyAsync(gl.h_cand_id, gl.d_cand_id, (size_t)INLINE_CAND * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
             if (ce == cudaSuccess) ce = cudaStreamSynchronize(gl.stream);
-            if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return nullptr; }
-            return row.data();
+            if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return false; }
+
+            const int32_t cnt = *gl.h_cand_cnt;
+            if (cnt > 0 && cnt <= MAX_CAND) {
+                if (cnt > INLINE_CAND) {
+                    const int rem = cnt - INLINE_CAND;
+                    ce = cudaMemcpyAsync(gl.h_cand_val + INLINE_CAND, gl.d_cand_val + INLINE_CAND,
+                                         (size_t)rem * sizeof(float), cudaMemcpyDeviceToHost, gl.stream);
+                    if (ce == cudaSuccess) ce = cudaMemcpyAsync(gl.h_cand_id + INLINE_CAND, gl.d_cand_id + INLINE_CAND,
+                                                                (size_t)rem * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
+                    if (ce == cudaSuccess) ce = cudaStreamSynchronize(gl.stream);
+                    if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return false; }
+                }
+                cands.clear();
+                for (int k = 0; k < cnt; ++k) cands.push_back({gl.h_cand_val[k], gl.h_cand_id[k]});
+                nc_sampling_dist_from_cands(cands, *sp, dist);
+                return true;
+            }
+            ce = cudaMemcpyAsync(gl.h_spec_logits, row_d, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, gl.stream);
+            if (ce == cudaSuccess) ce = cudaStreamSynchronize(gl.stream);
+            if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return false; }
+            nc_sampling_dist(gl.h_spec_logits, V, *sp, dist);
+            return true;
         };
-        accepted = nc_spec_verify_drafts(draft_ids, V, *sp, target_logits, *rng, out_tokens);
+        accepted = nc_spec_verify_drafts_dist(draft_ids, target_dist, *rng, out_tokens);
         if (accepted < 0) {
             err = "MTP speculative sampling: logits copy failed: " + copy_err;
             return false;

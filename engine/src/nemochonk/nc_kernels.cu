@@ -4916,14 +4916,56 @@ void nc_sample_gumbel_f32(const float* logits, int V, float temp, float min_p, u
     k_argmax_f32_p2<<<1, 32, 0, stream>>>(d_out_val + 1, d_out_id + 1, blocks, d_out_id, d_out_val);
 }
 
+__global__ void k_logit_hist_topk_f32(const float* __restrict__ logits, int V,
+                                      const float* __restrict__ d_max_val,
+                                      uint32_t* __restrict__ d_hist) {
+    __shared__ uint32_t sh[256];
+    sh[threadIdx.x] = 0u;
+    __syncthreads();
+    const float max_l = d_max_val[0];
+    const int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    for (int i = gid; i < V; i += stride) {
+        const float l = logits[i];
+        if (!isfinite(l)) continue;
+        const float diff = max_l - l; // >= 0
+        int b = (diff >= 31.875f) ? 0 : (255 - (int)(diff * 8.0f)); // 0.125-wide bins over [max_l - 31.875, max_l]
+        if (b < 0) b = 0;
+        if (b > 255) b = 255;
+        atomicAdd(&sh[b], 1u);
+    }
+    __syncthreads();
+    if (sh[threadIdx.x] > 0u) atomicAdd(&d_hist[threadIdx.x], sh[threadIdx.x]);
+}
+
+__global__ void k_hist_resolve_cut_f32(const uint32_t* __restrict__ d_hist, int top_k,
+                                       const float* __restrict__ d_max_val, float min_log_cut_off,
+                                       float* __restrict__ d_cut_out) {
+    if (threadIdx.x != 0) return;
+    const float max_l = d_max_val[0];
+    uint32_t cum = 0u;
+    int chosen_b = 0;
+    for (int b = 255; b >= 0; --b) {
+        cum += d_hist[b];
+        if ((int)cum >= top_k) {
+            chosen_b = b;
+            break;
+        }
+    }
+    // Lower edge of chosen_b guarantees >= top_k elements satisfy logits[i] >= topk_cut
+    const float topk_cut = (chosen_b > 0) ? (max_l - (float)(256 - chosen_b) * 0.125f - 1e-4f) : -1e30f;
+    const float minp_cut = (min_log_cut_off > -1e29f) ? (max_l + min_log_cut_off) : -1e30f;
+    d_cut_out[0] = fmaxf(topk_cut, minp_cut);
+}
+
 __global__ void k_filter_logits_f32(const float* __restrict__ logits, int V,
-                                    const float* __restrict__ d_max_val, float min_log_cut_off,
+                                    const float* __restrict__ d_cut_val, float add_off,
                                     int32_t* __restrict__ d_cand_cnt,
                                     float* __restrict__ d_cand_val, int32_t* __restrict__ d_cand_id,
                                     int max_cands) {
     const int gid = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride = gridDim.x * blockDim.x;
-    const float cut = d_max_val[0] + min_log_cut_off;
+    const float cut = d_cut_val[0] + add_off;
     for (int i = gid; i < V; i += stride) {
         const float l = logits[i];
         if (l >= cut) {
@@ -4939,10 +4981,23 @@ __global__ void k_filter_logits_f32(const float* __restrict__ logits, int V,
 void nc_filter_logits_f32(const float* logits, int V, float temp, float min_p,
                           float* d_max_val, int32_t* d_cand_cnt,
                           float* d_cand_val, int32_t* d_cand_id, int max_cands,
-                          cudaStream_t stream) {
+                          cudaStream_t stream, int top_k) {
     nc_argmax_f32(logits, V, d_cand_id + max_cands, d_max_val, stream);
     cudaMemsetAsync(d_cand_cnt, 0, sizeof(int32_t), stream);
-    const float eff_min_p = (min_p > 0.0f && min_p < 1.0f) ? min_p : 1e-6f;
+    const bool has_min_p = (min_p > 0.0f && min_p < 1.0f);
+    if (top_k > 0 && top_k <= max_cands && max_cands >= 256) {
+        // Reuse d_cand_id[0..255] as temporary 256-bin histogram and d_max_val[1] as resolved cut (zero extra VRAM)
+        uint32_t* d_hist = reinterpret_cast<uint32_t*>(d_cand_id);
+        float* d_cut = d_max_val + 1;
+        cudaMemsetAsync(d_hist, 0, 256u * sizeof(uint32_t), stream);
+        k_logit_hist_topk_f32<<<32, 256, 0, stream>>>(logits, V, d_max_val, d_hist);
+        const float min_off = has_min_p ? (temp * logf(min_p)) : -1e30f;
+        k_hist_resolve_cut_f32<<<1, 1, 0, stream>>>(d_hist, top_k, d_max_val, min_off, d_cut);
+        k_filter_logits_f32<<<32, 256, 0, stream>>>(
+            logits, V, d_cut, 0.0f, d_cand_cnt, d_cand_val, d_cand_id, max_cands);
+        return;
+    }
+    const float eff_min_p = has_min_p ? min_p : 1e-6f;
     const float min_off = temp * logf(eff_min_p);
     k_filter_logits_f32<<<32, 256, 0, stream>>>(
         logits, V, d_max_val, min_off, d_cand_cnt, d_cand_val, d_cand_id, max_cands);
