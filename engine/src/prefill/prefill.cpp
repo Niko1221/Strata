@@ -2004,8 +2004,9 @@ struct Prefill::Impl {
     float* ple_emb_host[2] = {};             // pinned, double-buffered: the next chunk's rows are read while this
     cudaEvent_t ple_copied[2] = {};          // one runs; the event marks that buffer's upload done
     std::vector<uint32_t> ple_rows[2];
-    int ple_compact[2] = {0, 0};             // STRATA_PLE_COMPACT: 0=off, 1=IQ4_NL, 2=Q8_0, 3=BF16 raw rows in pinned buffer
+    int ple_compact[2] = {0, 0};             // STRATA_PLE_COMPACT: 0=off, 1=IQ4_NL, 2=Q8_0, 3=BF16, 4=VRAM-resident rows
     uint8_t* ple_raw_dev = nullptr;          // their device copy (cudaMalloc'd, the chunk's 16 rows a token)
+    uint32_t* ple_rows_dev = nullptr;        // STRATA_PLE_VRAM=1: row indices on device
     size_t ple_raw_row_cap = 0;              // the bytes per row ple_raw_dev was sized for (PLE_ROW_BYTES_BF16 when the table is BF16)
     cudaStream_t ple_copy = nullptr;         // STRATA_PLE_COPY_STREAM: the raw rows' upload stream (null: on cs)
     cudaEvent_t ple_raw_free = nullptr;      // cs has dequantized ple_raw_dev: the next chunk's upload may overwrite it
@@ -2218,6 +2219,7 @@ void Prefill::release() {
         if (impl_->ple_copied[b]) cudaEventDestroy(impl_->ple_copied[b]);
         if (impl_->ple_emb_host[b] && impl_->ple_pageable[b].empty()) cudaFreeHost(impl_->ple_emb_host[b]);
         if (b == 0 && impl_->ple_raw_dev) { (void) cudaFree(impl_->ple_raw_dev); impl_->ple_raw_dev = nullptr; impl_->ple_raw_row_cap = 0; }
+        if (b == 0 && impl_->ple_rows_dev) { (void) cudaFree(impl_->ple_rows_dev); impl_->ple_rows_dev = nullptr; }
     }
     if (impl_->p2p_ev) cudaEventDestroy(impl_->p2p_ev);
     if (impl_->copy) cudaStreamDestroy(impl_->copy);
@@ -3161,6 +3163,11 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         if (ple_compact_on() && m.ple_raw_dev == nullptr &&
             cudaMalloc((void**) &m.ple_raw_dev, (size_t) T * strata::kernels::PLE_N_HEADS * ple_raw_row_max) != cudaSuccess) {
             m.ple_raw_dev = nullptr;
+            (void) cudaGetLastError();
+        }
+        if ((strata::kernels::ple_vram_active() || (std::getenv("STRATA_PLE_VRAM") && std::atoi(std::getenv("STRATA_PLE_VRAM")) != 0)) && m.ple_rows_dev == nullptr &&
+            cudaMalloc((void**) &m.ple_rows_dev, (size_t) T * strata::kernels::PLE_N_HEADS * sizeof(uint32_t)) != cudaSuccess) {
+            m.ple_rows_dev = nullptr;
             (void) cudaGetLastError();
         }
         if (m.ple_raw_dev != nullptr && m.ple_raw_row_cap == 0) m.ple_raw_row_cap = ple_raw_row_max;
@@ -5321,6 +5328,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             pv[0] = pv[1];
             pv[1] = tok;
         }
+        // STRATA_PLE_VRAM=1: copy only row indices (64 B/tok) to pinned buffer; GPU gathers & dequants directly from VRAM.
+        if (strata::kernels::ple_vram_active() && m.ple_pageable[buf].empty() && m.ple_rows_dev != nullptr) {
+            std::memcpy(m.ple_emb_host[buf], m.ple_rows[buf].data(), (size_t) T * strata::kernels::PLE_N_HEADS * sizeof(uint32_t));
+            m.ple_compact[buf] = 4;
+            return true;
+        }
         // STRATA_PLE_COMPACT=1: raw IQ4_NL or Q8_0 rows into the same pinned buffer; ple_land uploads and dequantizes on GPU.
         if (ple_compact_on() && m.ple_pageable[buf].empty() && m.ple_raw_dev != nullptr) {
             if (ss.ple.table->gather_raw_iq4nl(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf])) {
@@ -5679,6 +5692,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
             // #1996: the pageable fallback (no RAM to pin) goes up through a pinned slot; the pinned buffers as before
             const int compact_fmt = m.ple_compact[ple_buf];
+            if (compact_fmt == 4) {
+                const size_t idx_bytes = (size_t) T * strata::kernels::PLE_N_HEADS * sizeof(uint32_t);
+                if (cudaMemcpyAsync(m.ple_rows_dev, m.ple_emb_host[ple_buf], idx_bytes, cudaMemcpyHostToDevice, m.cs) != cudaSuccess ||
+                    cudaEventRecord(m.ple_copied[ple_buf], m.cs) != cudaSuccess) {
+                    err = std::string("prefill: the PLE row index upload failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                strata::kernels::ple_vram_gather_iq4nl(m.ple_rows_dev, T * strata::kernels::PLE_N_HEADS, m.ple_emb, m.cs);
+            } else {
             const size_t raw_row_b = compact_fmt == 3   ? (size_t) strata::kernels::PLE_ROW_BYTES_BF16
                                      : compact_fmt == 2 ? (size_t) strata::kernels::PLE_ROW_BYTES_Q8_0
                                                         : (size_t) strata::kernels::PLE_ROW_BYTES;
@@ -5713,6 +5735,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
+            }
             }
             if (c0 + C < n) {
                 // the other buffer's upload (a chunk ago) is done before the SSD thread refills it
@@ -11678,12 +11701,24 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                 seg_prev[sl.seg_idx] = {pv[0], pv[1]};
             }
             int compact_fmt = 0;
-            if (ple_compact_on() && m.ple_pageable[0].empty() && m.ple_raw_dev != nullptr) {
+            if (strata::kernels::ple_vram_active() && m.ple_pageable[0].empty() && m.ple_rows_dev != nullptr) {
+                std::memcpy(m.ple_emb_host[0], m.ple_rows[0].data(), (size_t) T_tot * strata::kernels::PLE_N_HEADS * sizeof(uint32_t));
+                compact_fmt = 4;
+            } else if (ple_compact_on() && m.ple_pageable[0].empty() && m.ple_raw_dev != nullptr) {
                 if (m.ss->ple.table->gather_raw_iq4nl(m.ple_rows[0].data(), (size_t) T_tot, (uint8_t*) m.ple_emb_host[0]))
                     compact_fmt = 1;
                 else if (m.ss->ple.table->gather_raw_q8_0(m.ple_rows[0].data(), (size_t) T_tot, (uint8_t*) m.ple_emb_host[0]))
                     compact_fmt = 2;
             }
+            if (compact_fmt == 4) {
+                const size_t idx_bytes = (size_t) T_tot * strata::kernels::PLE_N_HEADS * sizeof(uint32_t);
+                if (cudaMemcpyAsync(m.ple_rows_dev, m.ple_emb_host[0], idx_bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess ||
+                    cudaEventRecord(m.ple_copied[0], cs) != cudaSuccess) {
+                    err = "prefill (suffix batch): PLE row index upload failed";
+                    return false;
+                }
+                strata::kernels::ple_vram_gather_iq4nl(m.ple_rows_dev, T_tot * strata::kernels::PLE_N_HEADS, m.ple_emb, cs);
+            } else {
             if (compact_fmt == 0 && !m.ss->ple.table->gather_batch(m.ple_rows[0].data(), (size_t) T_tot, m.ple_emb_host[0], err))
                 return false;
             const size_t raw_row_b = compact_fmt == 2 ? (size_t) strata::kernels::PLE_ROW_BYTES_Q8_0
@@ -11701,6 +11736,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
             }
             if (compact_fmt == 2) strata::kernels::ple_q8_0_dequant(m.ple_raw_dev, T_tot * strata::kernels::PLE_N_HEADS, m.ple_emb, cs);
             else if (compact_fmt == 1) strata::kernels::ple_iq4nl_dequant(m.ple_raw_dev, T_tot * strata::kernels::PLE_N_HEADS, m.ple_emb, cs);
+            }
         }
 
         // 2b. Upload QSA step records ONCE for the whole super-batch (eliminates per-layer/per-slice host syncs!).
