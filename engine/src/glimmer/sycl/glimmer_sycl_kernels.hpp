@@ -217,6 +217,13 @@ void launch_pack_q8_1_tiles(sycl::queue& q, const Q81BlockRaw* X_q8_1,
 void launch_bmg_q4k_kv_prefill(sycl::queue& q, const void* wk, const void* wv, const uint16_t* x,
                                uint16_t* tile, float* kv, int T);
 
+// BMG Q4_K FFN prefill, hidden size 6656, intermediate size 19968.
+// tmp is the existing T x 19968 FP32 gate workspace.
+void launch_bmg_q4k_gate_up(sycl::queue& q, const void* gate, const void* up,
+                            const uint16_t* input, uint16_t* hidden, uint16_t* deq, float* tmp, int T);
+void launch_bmg_q4k_down(sycl::queue& q, const void* weights, const uint16_t* hidden,
+                         uint16_t* deq, float* out, int T);
+
 // BMG target Q4_K, K=6656, widths 4096/256/256/4096, 9..16 tokens.
 void launch_bmg_q4k_qkvg(sycl::queue& q, const void* wq, const void* wk, const void* wv, const void* wg,
                           const Q81BlockRaw* x, const Q81Tile16* tiles, const Q81Tile16Split* split,

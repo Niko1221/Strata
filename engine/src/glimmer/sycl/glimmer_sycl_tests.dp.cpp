@@ -820,9 +820,52 @@ void test_bmg_q4k_ffn(sycl::queue& q) {
     auto* gate = matrix(H, I, 42);
     auto* up = matrix(H, I, 56);
     auto* down = matrix(I, H, 79);
+    constexpr int guard = 128;
+    auto* act = sycl::aligned_alloc_device<uint16_t>(256, T * (H + I) + guard, q);
     auto* a = sycl::aligned_alloc_device<float>(256, panel, q);
     auto* b = sycl::aligned_alloc_device<float>(256, panel, q);
     std::mt19937 gen(88);
+    std::vector<uint16_t> x(T * H);
+    for (auto& v : x) v = f32_to_bf16_bits_dev((static_cast<int>(gen() % 1024) - 512) / 2048.0f);
+    bool exact_mid = true, exact_out = true;
+    for (int t : {65, 96, 127, 128, 129, 144, 145, 155, 163, 168, 169, 192, 193, 255, 256, 257, 384, 385,
+                  448, 449, 512, 513, 641, 704, 705, 767, 768, 769, 896, 897, 960, 961, 992, 1023, 1024}) {
+        auto* hidden = act + t * H;
+        auto project = [&](const uint8_t* w, const uint16_t* input, int k, int n, float* out) {
+            for (int j = 0; j < n; j += 1024) {
+                int width = std::min(1024, n - j);
+                ok &= launch_esimd_dequant_tile_bf16_vnni(q, 12, w, deq, j, width, k, tbl);
+                launch_xmx_dense_gemm_bf16_vnni(q, deq, input, k, out + j, n, width, t, k, 1.0f, 0.0f, true);
+            }
+        };
+        q.memcpy(act, x.data(), t * H * sizeof(uint16_t));
+        project(gate, act, H, I, a);
+        project(up, act, H, I, b);
+        launch_swiglu_bf16(q, a, b, hidden, t * I);
+        // Leave a guard after the hidden and output buffers to catch excess stores.
+        std::vector<uint16_t> ref(t * I), mid(t * I + guard);
+        std::vector<float> out(t * H), check(t * H + guard);
+        q.memcpy(ref.data(), hidden, ref.size() * sizeof(uint16_t));
+        project(down, hidden, I, H, b);
+        q.memcpy(out.data(), b, out.size() * sizeof(float));
+        q.memset(hidden, 0xff, mid.size() * sizeof(uint16_t));
+        q.memset(b, 0xff, check.size() * sizeof(float));
+        launch_bmg_q4k_gate_up(q, gate, up, act, hidden, deq, a, t);
+        q.memcpy(mid.data(), hidden, mid.size() * sizeof(uint16_t));
+        launch_bmg_q4k_down(q, down, hidden, deq, b, t);
+        q.memcpy(check.data(), b, check.size() * sizeof(float)).wait_and_throw();
+        exact_mid &= std::equal(ref.begin(), ref.end(), mid.begin());
+        exact_out &= std::memcmp(out.data(), check.data(), out.size() * sizeof(float)) == 0;
+        for (size_t j = 0; j < out.size(); ++j) exact_out &= std::isfinite(check[j]);
+        for (int j = 0; j < guard; ++j) {
+            exact_mid &= mid[ref.size() + j] == 0xffffu;
+            uint32_t bits;
+            std::memcpy(&bits, &check[out.size() + j], sizeof(bits));
+            exact_out &= bits == 0xffffffffu;
+        }
+    }
+    report("ffn_q4k_gate_up_tile_exact", ok && exact_mid);
+    report("ffn_q4k_down_slice_exact", ok && exact_out);
 // Compare the scheduled 16-row FFN kernel against the generic Q4_K
     // projection with the same packed weights and the same activations.
     auto* raw = sycl::aligned_alloc_device<Q81BlockRaw>(256, 16 * I / 32, q);
@@ -848,6 +891,7 @@ void test_bmg_q4k_ffn(sycl::queue& q) {
 
     sycl::free(a, q);
     sycl::free(b, q);
+    sycl::free(act, q);
     sycl::free(gate, q);
     sycl::free(up, q);
     sycl::free(down, q);

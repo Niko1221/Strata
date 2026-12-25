@@ -1603,6 +1603,25 @@ struct GlimmerEngine::Impl {
             return;
         }
 
+        // The shared activation allocation covers 5 * H BF16 values per
+        // row for DFlash. The input and hidden panels together need 4 * H.
+        if (T > 64 && T <= 1024 &&
+            w.x_f16_fmt == ActBufFormat::Bf16 && can_tile_q4k_ffn(lw)) {
+            auto* hidden = w.x_f16 + static_cast<size_t>(T) * H;
+            const double t0 = projection_start(w, T);
+            sycl_kernels::launch_bmg_q4k_gate_up(*w.q, lw.wffn_gate.d_ptr, lw.wffn_up.d_ptr,
+                w.x_f16, hidden, w.tile_deq_buf, w.ffn_g, T);
+            projection_end(w, t0, 12, lw.wffn_gate.bytes + lw.wffn_up.bytes, 2);
+            prof_op_cat = 4;
+            const double td = projection_start(w, T);
+            sycl_kernels::launch_bmg_q4k_down(*w.q, lw.wffn_down.d_ptr, hidden, w.tile_deq_buf, w.branch, T);
+            projection_end(w, td, 12, lw.wffn_down.bytes);
+            w.q8_1_valid = false;
+            w.x_f16_fmt = ActBufFormat::Invalid;
+            prof_op_cat = -1;
+            return;
+        }
+
         const bool reuse_ffn_act = w.q8_1_valid || w.x_f16_fmt == ActBufFormat::Bf16;
         project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_act, verify);
         project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true, verify);
