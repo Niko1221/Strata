@@ -1302,11 +1302,14 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    return true;
   }catch(error){updateLog(`Control switch skipped: ${String(error?.message??error).slice(0,200)}`);return false;}
  }
+ const OUTSIDE_MODEL='A model that was not started from this app is running, so nothing was changed. Stop it, then update the engine again.';
  async function componentSteps(job,subject,args={}){
+  let outsideModel=false;
   const onEvent=event=>{
    if(event.event==='progress'){job.summary=`Downloading: ${event.percent}%`;job.result={install:{step:job.summary,download:{file:event.label,percent:event.percent}}};}
    else if(event.event==='phase'&&PHASE_TEXT[event.phase])job.summary=PHASE_TEXT[event.phase];
    else if(event.event==='waiting')job.summary='Waiting for the running model to stop…';
+   else if(event.event==='models'&&event.phase==='consent'&&event.models?.length&&!instances.size)outsideModel=true;
    emit();
   };
   updateLog(`${job.kind} started (app ${thisAppVersion()??'unknown'})`);
@@ -1317,7 +1320,14 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
       Whatever the result, the models it stopped are kept so the app offers to start them again, on the new engine or, after a failed update, on the old one. */
    const gate=args.stopModel===true&&instances.size?updateGate(job):null;
    try{/* force: the person pressed Update, so a version that failed its test start here earlier (held back for a day) is tried again (QAGUI-LIN 0213) */const done=await control.update({engine:true,control:false,force:true,stopModel:!!gate,onEvent:gate?e=>{onEvent(e);gate.event(e);}:onEvent,signal:job.abort.signal});gate?.finish(true);if(args.firstRun===true&&args.withControl===true&&!gate)await firstRunControl(job,onEvent);return {summary:updateSummary(done),result:done};}
-   catch(error){gate?.finish(false);if(gate?.refusal)throw Object.assign(new Error(gate.refusal),{details:`Running outside this app: ${gate.outside.join(', ')}`});throw error;}
+   catch(error){
+    gate?.finish(false);
+    if(gate?.refusal)throw Object.assign(new Error(gate.refusal),{details:`Running outside this app: ${gate.outside.join(', ')}`});
+    // Control can see a model even when Models is empty. The app cannot unload it.
+    if(!gate&&!args.firstRun&&outsideModel&&error?.exitCode===7&&error.code!=='update_busy'&&!UPDATE_LOCK_HELD.test(error.message))
+     throw Object.assign(new Error(OUTSIDE_MODEL),{details:error.message});
+    throw error;
+   }
   }
   if(job.kind==='update-strata'&&args.seamless===true){
    job.step='downloading';job.summary='Downloading update…';emit();
@@ -1455,7 +1465,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    const models=Array.isArray(e.models)?e.models:[],label=m=>mine.get(m.profile)?.label??m.name??'The model';
    if(e.phase==='consent'){
     const other=models.filter(m=>!mine.has(m.profile));
-    if(other.length){gate.refusal='A model that was not started from this app is running, so nothing was changed. Stop it, then update the engine again.';gate.outside=other.map(label);job.abort.abort();return;}
+    if(other.length){gate.refusal=OUTSIDE_MODEL;gate.outside=other.map(label);job.abort.abort();return;}
     job.step='getting-ready';job.models=models.map(label);job.summary=`Getting the new engine ready. ${job.models.join(' and ')} keeps running until it is ready.`;
    }
    else if(e.phase==='stopping'){for(const m of models){const i=mine.get(m.profile);if(i)i.status='unloading';}job.step='stopping';job.models=models.map(label);job.summary=`Stopping ${job.models.join(' and ')}. Answers in progress finish first.`;}
