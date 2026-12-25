@@ -1433,6 +1433,7 @@ struct GlimmerEngine::Impl {
     bool volta_tiles70 = true;
     int volta_target_blocks = v70::kDefaultTargetBlocks;
     int volta_tiles70_warps = tiles70::kDefaultWarps;
+    GlimmerArchClass arch_class = GlimmerArchClass::Unknown;
     bool use_fp8_prefill = false;
     bool use_sm86_fast_prefill = false;
     bool use_nvfp4_prefill = true;
@@ -1652,6 +1653,11 @@ struct GlimmerEngine::Impl {
             return false;
         }
         if (mat.qtype == 42 && ((mat.n_in & 63) != 0)) return false;
+        // #11367: On BwSmall (SM120 < 160 SMs, e.g. RTX 5080/5070 Ti), MXFP8 beats NVFP4 for
+        // short/medium chunks (T <= 1024: +45%..+92%), while NVFP4 beats MXFP8 for T >= 1536/2048/4096 (+25%..+28%).
+        if (arch_class == GlimmerArchClass::BwSmall && flags.prefill_mxfp8_override < 0 && T < 1536) {
+            return false;
+        }
         return (T >= 64) && (mat.n_out >= 1024 || !is_batched_decode);
     }
 
@@ -1733,6 +1739,16 @@ struct GlimmerEngine::Impl {
         }
         if (state < 2) {
             state = 2;
+#ifdef _WIN32
+            // #11509: Avoid pushing tight Windows WDDM cards into Shared GPU Memory thrashing during graph capture/upload.
+            {
+                size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < (768ull << 20)) {
+                    (void)cudaGetLastError();
+                    return false;
+                }
+            }
+#endif
             cudaGraph_t g = nullptr;
             if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
                 try {
@@ -1889,7 +1905,7 @@ struct GlimmerEngine::Impl {
                 preq.sm_count = prop.multiProcessorCount;
                 preq.is_uma = (prop.integrated != 0);
             }
-            const uint64_t res_b = glimmer_vram_safety_reserve(static_cast<uint64_t>(total_b), prop.integrated != 0);
+            const uint64_t res_b = glimmer_vram_safety_reserve(static_cast<uint64_t>(total_b), prop.integrated != 0, preq.is_windows);
             uint64_t eff_total = std::min<uint64_t>(
                 static_cast<uint64_t>(total_b),
                 static_cast<uint64_t>(free_b) + res_b);
@@ -1926,6 +1942,7 @@ struct GlimmerEngine::Impl {
         bool selector_bf16_ok = false;
         prescan_gguf_for_planner(opts.target_gguf, opts.draft_gguf, preq, selector_bf16_ok);
         const GlimmerPlacementPlan plan = plan_glimmer_placement(preq);
+        arch_class = plan.arch;
         kv_resident_layers = std::clamp(plan.kv_resident_layers, 0, kGlimmerGlobalLayers);
 
         // 2. Resolve final runtime options (honoring explicit user overrides over Auto).
@@ -2187,7 +2204,9 @@ struct GlimmerEngine::Impl {
         // 7. Compute compact modulo SWA & draft KV ring capacities (NO power-of-2 4096 rounding!).
         const int max_write_t = std::max(kMaxChunk, kMaxDraft);
         target_sw_win = (cfg.sliding_window > 0) ? std::min(max_ctx, cfg.sliding_window) : 0;
-        const bool ample_swa_headroom = (opts.prefill_chunk == 0 && !has_cpu_ffn && kMaxChunk >= 512 && target_sw_win >= 256);
+        // #11555: Keep target SWA rollback slack >= 2048 (+68 MiB) even at chunk=256 or explicit --prefill-chunk
+        // when no CPU FFN spill occurred, preventing tiny BPE rollbacks from wiping the entire prefix cache.
+        const bool ample_swa_headroom = (!has_cpu_ffn && kMaxChunk >= 256 && target_sw_win >= 256);
         const int swa_slack = (ample_swa_headroom && parallel_slots == 1) ? std::max(max_write_t, 2048) : max_write_t;
         compute_compact_ring_caps(max_ctx, target_sw_win, swa_slack,
                                   target_swa_alloc_cap, target_swa_ring_cap);
@@ -2197,7 +2216,8 @@ struct GlimmerEngine::Impl {
                                : 0;
             // Draft KV ring needs >= sliding_window + 32 (2080) for fixed-T=16 CondLoop tap ingest;
             // give up to 2048 rollback slack on ample-VRAM solo setups (#11186).
-            const int df_slack = (ample_swa_headroom && parallel_slots == 1 && draft_sw_win >= 256)
+            const bool ample_draft_headroom = (opts.prefill_chunk == 0 && !has_cpu_ffn && kMaxChunk >= 512 && draft_sw_win >= 256);
+            const int df_slack = (ample_draft_headroom && parallel_slots == 1)
                                      ? std::max(2 * kMaxDraft, std::min(2048, swa_slack))
                                      : (2 * kMaxDraft);
             compute_compact_ring_caps(max_ctx, draft_sw_win, df_slack,
@@ -6638,6 +6658,22 @@ struct GlimmerEngine::Impl {
         if (model.num_gpus != 1 || has_cpu_ffn || prof_ops || paged_batch_active || max_ctx < 256) return;
         auto& w = ws[0];
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        // #11509: Check actual free VRAM before pre-capturing multi-graph executables.
+        // On tight Windows WDDM cards (e.g. 12 GB RTX 4070 Ti with DFlash-2 loaded), uploading 6 full-model
+        // CUDA graphs overflows dedicated VRAM into 4+ GiB Shared GPU Memory and triggers VidMm packet stalls.
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return;
+        }
+#ifdef _WIN32
+        constexpr size_t kMinPrewarmBytes = 2048ull << 20;
+        constexpr size_t kMinSuffixPrewarmBytes = 3072ull << 20;
+#else
+        constexpr size_t kMinPrewarmBytes = 768ull << 20;
+        constexpr size_t kMinSuffixPrewarmBytes = 1536ull << 20;
+#endif
+        if (free_b < kMinPrewarmBytes) return;
         ensure_kv_mapped(std::min(max_ctx, 64));
         std::vector<int32_t> dummy_ids(64u, 0);
         if (model.df_cfg.enabled) {
@@ -6655,8 +6691,8 @@ struct GlimmerEngine::Impl {
                 ingest_draft_taps_16_graph(0);
                 ingest_draft_taps_16_graph(0);
             }
-            // Pre-capture suffix verify graphs (W=8, 32, 64) when suffix drafter is active
-            if (use_suffix && max_ctx >= 64) {
+            // Pre-capture suffix verify graphs (W=8, 32, 64) only when ample VRAM headroom remains
+            if (use_suffix && max_ctx >= 64 && free_b >= kMinSuffixPrewarmBytes) {
                 forward_target(dummy_ids.data(), 8, 0, LogitMode::AllGreedyArgmax, /*capture_taps=*/true);
                 forward_target(dummy_ids.data(), 8, 0, LogitMode::AllGreedyArgmax, /*capture_taps=*/true);
                 const int max_w = (use_bitplane_head && model.cfg.logit_scale > 0.0f)
@@ -8589,7 +8625,21 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     }
     bool prefill_argmax_ready = false;
     int32_t prefill_argmax_tok = 0;
-    for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt; off += chunk_cap) {
+    // #11431: With --gpus 2 in serve mode (on_prefill set), avoid draining GPU 1 after every micro-chunk.
+    // Instead pipeline with a 2-event ring on the tail GPU: wait on the PREVIOUS chunk's event while GPU 0
+    // is already running the CURRENT chunk, keeping 2x GPU pipeline overlap (~850 vs 546 tok/s) AND live
+    // per-chunk progress / cancellation.
+    const bool pp2_async_progress = (on_prefill && impl_->model.num_gpus > 1 && !prof);
+    CudaEventGuard pp_ev[2];
+    if (pp2_async_progress) {
+        const int td = impl_->model.num_gpus - 1;
+        pp_ev[0].create(td, cudaEventDisableTiming);
+        pp_ev[1].create(td, cudaEventDisableTiming);
+    }
+    int pp_chunk_idx = 0;
+    int pp_pending_slot = -1;
+    int pp_pending_done = 0;
+    for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt; off += chunk_cap, ++pp_chunk_idx) {
         const int chunk = std::min(chunk_cap, n_prompt - off);
         const bool is_last = (off + chunk == n_prompt);
         const bool need_taps = use_dflash && (pos + chunk > tap_start_pos);
@@ -8618,26 +8668,44 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
         if (on_prefill) {
             const int td = impl_->model.num_gpus - 1;
             GLIMMER_CUDA_CHECK(cudaSetDevice(td));
-            if (is_last && greedy_fast) {
-                // Piggyback the 4-byte argmax D2H onto the final chunk sync so we avoid a second WDDM round-trip.
-                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                    impl_->h_out_ids.get(), impl_->ws[td].argmax_ids,
-                    sizeof(int32_t), cudaMemcpyDeviceToHost, impl_->ws[td].stream));
-            }
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[td].stream));
-            if (is_last && greedy_fast) {
-                prefill_argmax_tok = impl_->h_out_ids.get()[0];
-                prefill_argmax_ready = true;
-            }
-            if (need_taps && impl_->model.draft_device != td && !is_last) {
-                GLIMMER_CUDA_CHECK(cudaSetDevice(impl_->model.draft_device));
-                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[impl_->model.draft_device].stream));
-            }
-            const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
-            if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
-                stats.pp_s = now_sec() - t_setup_done;
-                stats.wall_s = now_sec() - t_start;
-                return {};
+            if (pp2_async_progress && !is_last && !(need_taps && impl_->model.draft_device != td)) {
+                const int cur_slot = pp_chunk_idx & 1;
+                GLIMMER_CUDA_CHECK(cudaEventRecord(pp_ev[cur_slot].get(), impl_->ws[td].stream));
+                if (pp_pending_slot >= 0) {
+                    GLIMMER_CUDA_CHECK(cudaEventSynchronize(pp_ev[pp_pending_slot].get()));
+                    const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
+                    if (!on_prefill(pp_pending_done, n_prompt, elapsed_ms)) {
+                        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[td].stream));
+                        stats.pp_s = now_sec() - t_setup_done;
+                        stats.wall_s = now_sec() - t_start;
+                        return {};
+                    }
+                }
+                pp_pending_slot = cur_slot;
+                pp_pending_done = off + chunk;
+            } else {
+                if (is_last && greedy_fast) {
+                    // Piggyback the 4-byte argmax D2H onto the final chunk sync so we avoid a second WDDM round-trip.
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                        impl_->h_out_ids.get(), impl_->ws[td].argmax_ids,
+                        sizeof(int32_t), cudaMemcpyDeviceToHost, impl_->ws[td].stream));
+                }
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[td].stream));
+                pp_pending_slot = -1;
+                if (is_last && greedy_fast) {
+                    prefill_argmax_tok = impl_->h_out_ids.get()[0];
+                    prefill_argmax_ready = true;
+                }
+                if (need_taps && impl_->model.draft_device != td && !is_last) {
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(impl_->model.draft_device));
+                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[impl_->model.draft_device].stream));
+                }
+                const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
+                if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
+                    stats.pp_s = now_sec() - t_setup_done;
+                    stats.wall_s = now_sec() - t_start;
+                    return {};
+                }
             }
         }
     }
