@@ -11,6 +11,11 @@
 #include <vector>
 #include <algorithm>
 static void check(cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));}
+static void upload_h2d(void* dst, const void* src, std::size_t bytes) {
+    check(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice));
+    // GpuSampler uses cudaStreamNonBlocking, so ensure default-stream H2D DMA is visible on Windows WDDM.
+    check(cudaDeviceSynchronize());
+}
 static void set_sort_env(bool on) {
 #ifdef _WIN32
     _putenv_s("STRATA_HY4_FLASH_SORT_SAMPLE", on ? "1" : "0");
@@ -68,7 +73,7 @@ int main() try {
         for(auto& v:values){rng=rng*1664525+1013904223;v=(int(rng>>20)-2048)/256.f;}
         // Ties, signed zeros and a vocabulary wider than Qwen's shortlist.
         for(int i=0;i<n;i+=7)values[i]=i%2?0.f:-0.f;
-        check(cudaMemcpy(device,values.data(),n*4,cudaMemcpyHostToDevice));
+        upload_h2d(device,values.data(),n*4);
         for(uint64_t seed:{1ull,42ull,987654321ull})for(float temp:{0.f,.7f,1.f})for(int k:{0,1,50,1000000})for(float p:{.1f,.9f,1.f}) {
             SamplerConfig c;c.seed=seed;c.temperature=temp;c.top_k=k;c.top_p=p;c.repeat_penalty=1.2f;c.repeat_last=9;
             Sampler cpu(c);gpu.configure(c);std::vector<int32_t> history={0,0,n-1,3};
@@ -86,7 +91,7 @@ int main() try {
     for (int n : {1, 3, 65, 1024, 120832}) {
         std::vector<float> values(n);
         for (auto& v : values) { rng = rng * 1664525 + 1013904223; v = (int(rng >> 20) - 2048) / 256.f; }
-        check(cudaMemcpy(device, values.data(), n * 4, cudaMemcpyHostToDevice));
+        upload_h2d(device, values.data(), n * 4);
         for (uint64_t seed : {1ull, 42ull, 987654321ull}) for (float temp : {0.7f, 0.9f, 1.0f}) {
             SamplerConfig c; c.seed = seed; c.temperature = temp; c.top_k = 0; c.top_p = 1.0f;
             c.repeat_penalty = 1.15f; c.repeat_last = 9;
@@ -113,7 +118,7 @@ int main() try {
         constexpr int n = 16, draws = 20000;
         std::vector<float> logits(n);
         for (int i = 0; i < n; ++i) logits[i] = -1.5f + 0.25f * i + (i == 11 ? 1.8f : 0.f);
-        check(cudaMemcpy(device, logits.data(), n * 4, cudaMemcpyHostToDevice));
+        upload_h2d(device, logits.data(), n * 4);
         SamplerConfig c; c.seed = 20261224ull; c.temperature = 0.9f; c.top_k = 0; c.top_p = 1.0f;
         gpu.configure(c);
         std::vector<int> counts(n, 0);
@@ -142,7 +147,7 @@ int main() try {
         // Quick latency check at 120,832 vocab: unsorted vs radix-sort.
         std::vector<float> big(120832);
         for (int i = 0; i < 120832; ++i) big[i] = std::sin(i * 0.017f) * 3.f;
-        check(cudaMemcpy(device, big.data(), big.size() * 4, cudaMemcpyHostToDevice));
+        upload_h2d(device, big.data(), big.size() * 4);
         auto bench = [&](bool sort_on) {
             set_sort_env(sort_on);
             gpu.configure(c);
@@ -158,7 +163,7 @@ int main() try {
                     unsorted_checked, chi2, l1, us_unsorted, us_sorted, us_sorted / std::max(1.0, us_unsorted));
     }
     for(float bad:{std::numeric_limits<float>::infinity(),-std::numeric_limits<float>::infinity(),std::numeric_limits<float>::quiet_NaN()}) {
-        float x[]={0,bad,1};check(cudaMemcpy(device,x,sizeof x,cudaMemcpyHostToDevice));
+        float x[]={0,bad,1};upload_h2d(device,x,sizeof x);
         for(float t:{0.f,.7f}){SamplerConfig c;c.seed=42;c.temperature=t;gpu.configure(c);if(gpu.pick(device,3,{})!=-1)return 2;}
     }
     // Device acceptance must preserve sequential picks and the RNG state after
@@ -171,7 +176,7 @@ int main() try {
         for(int i=0;i<n*T;++i)values[i]=std::sin(i*.137f)*4.f;
         SamplerConfig c;c.seed=42;c.temperature=temp;c.repeat_penalty=penalty;c.repeat_last=20;c.top_p=top_p;
         GpuSampler ref;ref.configure(c);gpu.configure(c);
-        check(cudaMemcpy(device,values.data(),values.size()*4,cudaMemcpyHostToDevice));
+        upload_h2d(device,values.data(),values.size()*4);
         std::vector<int32_t> history={1,3,1},draft,picks,stop;
         auto hist=history;
         for(int row=0;row<T;++row) {
@@ -204,15 +209,15 @@ int main() try {
     indexer.verify_capacity=8;indexer.verify_vg.resize(1,nullptr);
     check(cudaMalloc(&indexer.verify_vg[0],2*128*12*4));
     std::vector<float> saved(2*128*12);for(size_t i=0;i<saved.size();++i)saved[i]=(float)i;
-    check(cudaMemcpy(indexer.verify_vg[0],saved.data(),saved.size()*4,cudaMemcpyHostToDevice));
+    upload_h2d(indexer.verify_vg[0],saved.data(),saved.size()*4);
     for(int base=4;base<8;++base)for(int keep=1;keep<=4;++keep) {
         const int n=65;std::vector<float> values(4*n,0);for(int r=0;r<4;++r)values[r*n+1]=2;
-        check(cudaMemcpy(device,values.data(),values.size()*4,cudaMemcpyHostToDevice));
+        upload_h2d(device,values.data(),values.size()*4);
         indexer.verify_base=base;indexer.verify_tokens=4;indexer.valid_pos=base+4;
         indexer.carry=(base+4)%4;indexer.n_pool=(base+4)/4;
         std::vector<float> vg(2*128*4,-7.f);
-        check(cudaMemcpy(indexer.vg[0],vg.data(),vg.size()*4,cudaMemcpyHostToDevice));
-        int cnt[2]={indexer.carry,indexer.n_pool};check(cudaMemcpy(indexer.counters,cnt,8,cudaMemcpyHostToDevice));
+        upload_h2d(indexer.vg[0],vg.data(),vg.size()*4);
+        int cnt[2]={indexer.carry,indexer.n_pool};upload_h2d(indexer.counters,cnt,8);
         SamplerConfig c;c.seed=42;gpu.configure(c);
         const auto* dv=gpu.begin_verify(device,n,{1,1,1},{},base,keep,{});
         indexer_commit_device(indexer,dv,gpu.stream());const auto verdict=gpu.finish_verify();
@@ -229,13 +234,13 @@ int main() try {
     for(int nan_row:{0,1,3}) {
         std::vector<float> values(4*65,0.f);for(int r=0;r<4;++r)values[r*65+1]=2;
         values[nan_row*65]=std::numeric_limits<float>::quiet_NaN();
-        check(cudaMemcpy(device,values.data(),values.size()*4,cudaMemcpyHostToDevice));
+        upload_h2d(device,values.data(),values.size()*4);
         SamplerConfig c;c.seed=42;c.temperature=.7f;GpuSampler ref;ref.configure(c);gpu.configure(c);
         // Force rejection in row zero whenever it is finite, making later NaNs unreachable.
         int id=nan_row?ref.pick(device,65,{}):-1;
         gpu.begin_verify(device,65,{(id+1)%65,1,1},{},0,4,{});const auto got=gpu.finish_verify();
         if(nan_row==0 ? (!got.nonfinite||got.count) : (got.nonfinite||got.count!=1||got.tokens[0]!=id))return 11;
-        std::vector<float> finite(65,1.f);check(cudaMemcpy(device,finite.data(),65*4,cudaMemcpyHostToDevice));
+        std::vector<float> finite(65,1.f);upload_h2d(device,finite.data(),65*4);
         for(int i=0;i<3;++i)if(ref.pick(device,65,{})!=gpu.pick(device,65,{}))return 12;
     }
     check(cudaFree(device));std::printf("PASS GPU/CPU picks=%d; nonfinite guard\n",checked_tokens);return 0;
