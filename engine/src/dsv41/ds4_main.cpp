@@ -386,13 +386,15 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
            strata::ds4::SpecTreeTelemetry* tel = nullptr) {
     out.clear();
     offered = accepted = 0;
-    room = (int) std::min<int64_t>(room, std::max<int64_t>(0, m.max_context() - m.pos()));
 
     // Opt-in lossless hybrid linear+tree speculative decoding (default OFF -> zero overhead)
     const int alloc_budget = m.draft_tree_budget();
     int eff_tree_opt = (req_draft_tree >= 0) ? req_draft_tree : g_tree_cfg.draft_tree;
     if (alloc_budget <= 0) eff_tree_opt = 0;
-    if (spec && room > 1 && eff_tree_opt > 0) {
+    const int tree_room = (eff_tree_opt > 0)
+                              ? (int) std::min<int64_t>(room, std::max<int64_t>(0, m.max_context() - m.pos()))
+                              : 0;
+    if (spec && tree_room > 1 && eff_tree_opt > 0) {
         strata::ds4::SpecTreeConfig cfg_eff = g_tree_cfg;
         cfg_eff.draft_tree = eff_tree_opt;
         const int budget = std::min(alloc_budget, cfg_eff.max_budget());
@@ -419,7 +421,7 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
 
         const bool allow_suffix = true;
         strata::ds4::TreePlan16 plan = strata::ds4::build_hybrid_spec_tree(
-            tok, room, cand, m.tokens(), cfg_eff, g_tree_cost, conf_min, cum_min, temperature, allow_suffix);
+            tok, tree_room, cand, m.tokens(), cfg_eff, g_tree_cost, conf_min, cum_min, temperature, allow_suffix);
         if (plan.T > 1) {
             int acc = 0, next = -1;
             strata::ds4::TreeVerifyMeta meta;

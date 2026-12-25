@@ -2,6 +2,9 @@
 // engine/src/dsv41/sycl/compat/sycl_preinclude.h
 // Force-included ONLY when compiling ds4_model.cu as C++ for Intel SYCL strata-dsv41.
 // Allows ds4_model.cu and ds4_pcie.cuh to compile verbatim with ZERO edits outside engine/src/dsv41/sycl/.
+#ifndef STRATA_DS4_SYCL
+#define STRATA_DS4_SYCL 1
+#endif
 
 // Include standard library headers BEFORE defining any compatibility macros so STL stays untouched.
 #include <algorithm>

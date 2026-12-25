@@ -3307,12 +3307,12 @@ struct Model::Impl {
                              why, kWin);
             }
         }
-#if defined(STRATA_METAL)
+#if defined(STRATA_METAL) || defined(STRATA_DS4_SYCL)
         if (o.draft_tree > 0) {
             o.draft_tree = 0;
             std::fprintf(stderr,
-                         "ds4: --draft-tree is not yet supported on Metal builds; falling back to linear speculative "
-                         "decoding\n");
+                         "ds4: --draft-tree is not yet supported on Metal/SYCL builds; falling back to linear "
+                         "speculative decoding\n");
         }
 #endif
 
@@ -11838,6 +11838,10 @@ struct Model::Impl {
                                uint64_t counter = 0) {
         (void) temperature; (void) top_p; (void) top_k; (void) min_p; (void) seed; (void) counter;
         out = DsparkTreeCand{};
+#if defined(STRATA_METAL) || defined(STRATA_DS4_SYCL)
+        (void) y; (void) err;
+        return true;
+#else
         if (o.draft_tree <= 0 || d_tree_tok == nullptr) return true;
         const double t0 = now_ms();
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank;
@@ -11956,6 +11960,7 @@ struct Model::Impl {
         st.draft_ms += now_ms() - t0;
         ++st.drafts_rounds;
         return true;
+#endif
     }
 
     // ---- --parallel: the drafter for n conversations in one pass (Model::draft_multi; Project Maya #611).  Each
@@ -12437,6 +12442,11 @@ struct Model::Impl {
 
     // Commit accepted tree path[0..n_keep-1] (0 = root) into rings, compressor state, compressed KV/IK, drafter, and history.
     bool commit_tree(int64_t p0, const TreePlan16& plan, const int* path, int n_keep, std::string& err) {
+#if defined(STRATA_METAL) || defined(STRATA_DS4_SYCL)
+        (void) p0; (void) plan; (void) path; (void) n_keep;
+        err = "commit_tree is not supported on Metal/SYCL builds";
+        return false;
+#else
         TreeCommitPath tc;
         tc.n_keep = n_keep;
         for (int k = 0; k < n_keep; ++k) tc.idx[k] = (int8_t) path[k];
@@ -12535,11 +12545,18 @@ struct Model::Impl {
         cache_tick(n_keep);
         slot_held = false;
         return true;
+#endif
     }
 
     bool verify_tree(const TreePlan16& plan, float temperature, float top_p, int top_k, float min_p, uint64_t seed,
                      uint64_t counter, int& accepted, int& next, std::vector<int>& out_tokens, TreeVerifyMeta& meta,
                      std::string& err) {
+#if defined(STRATA_METAL) || defined(STRATA_DS4_SYCL)
+        (void) plan; (void) temperature; (void) top_p; (void) top_k; (void) min_p; (void) seed; (void) counter;
+        (void) accepted; (void) next; (void) out_tokens; (void) meta;
+        err = "verify_tree is not supported on Metal/SYCL builds";
+        return false;
+#else
         if (!plan.validate()) {
             err = "verify_tree: invalid tree plan";
             return false;
@@ -12696,6 +12713,7 @@ struct Model::Impl {
             if (i < accepted) ++st.draft_kept[i];
         }
         return true;
+#endif
     }
 
     // ---- a window: T tokens at positions pos .. pos + T - 1 through every layer; the logits of its last `logits` rows
@@ -15079,8 +15097,11 @@ struct Model::Impl {
         }
         finish(kvr, T, HD, HD, fk, s);
         if (!l.mtp) {
+#if !defined(STRATA_METAL) && !defined(STRATA_DS4_SYCL)
             if (is_tree) ext_to_bak(d.ext, l.ring_bak, g.win, T, HD, s);
-            else ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr);
+            else
+#endif
+            ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr);
         }
         dump_sub(d, "kv_win", l.il, p0, T, d.ext + (size_t) g.win * HD, (size_t) T * HD * 4);
         dump_sub(d, "ext", l.il, p0, T, d.ext, ((size_t) g.win + T) * HD * 2);   // (BF16 rows: the ring's, then this window's)
@@ -15126,6 +15147,7 @@ struct Model::Impl {
                     finish(ckr, T, HD, HD, fc, s);
                     CK(cudaMemcpyAsync(d.latent, ckr, (size_t) T * HD * 4, cudaMemcpyDeviceToDevice, s));
                 } else if (is_tree) {
+#if !defined(STRATA_METAL) && !defined(STRATA_DS4_SYCL)
                     if (l.c_rows != nullptr) {
                         const size_t nr = (size_t) T * HD * 4;
                         CK(cudaMemcpyAsync(l.c_rows, ckr, nr, cudaMemcpyDeviceToDevice, s));
@@ -15149,6 +15171,10 @@ struct Model::Impl {
                         }
                         compress_win_tree(ckr, cgr, A.c_kv, A.c_score, R, HD, l.c_norm, g.eps, cp, d.latent, s);
                     }
+#else
+                    err = "compress_win_tree is not supported on Metal/SYCL builds";
+                    return false;
+#endif
                 } else {
                     if (spec_win && l.c_snap != nullptr) {   // to replay the accepted rows if drafts are rejected
                         const size_t ns = (size_t) R * HD * 4, nr = (size_t) T * HD * 4;
