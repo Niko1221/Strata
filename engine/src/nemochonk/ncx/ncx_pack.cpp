@@ -390,7 +390,11 @@ bool Pack::open(const std::string& p, std::string& err) {
     void* m = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
     if (m == MAP_FAILED) { err = "mmap failed"; return false; }
     map = (const uint8_t*)m;
+#if defined(POSIX_FADV_SEQUENTIAL)
     posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#elif defined(F_RDAHEAD)
+    (void)fcntl(fd, F_RDAHEAD, 1);
+#endif
 #endif
     if (size >= 32 && std::memcmp(map, "GGUF", 4) == 0) {
         return open_gguf(err);
