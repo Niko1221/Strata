@@ -41,11 +41,11 @@ bool qwen4_sm120_try_dense_bf16(const void* weights, const float* x_f32, float* 
 ///          3=qsa_attn_q_gated(8192x2048), 4=qsa_attn_kv(512x2048), 5=qsa_attn_o(2048x4096),
 ///          6=moe_shared_gate_up(1024x2048), 7=moe_shared_down(2048x512), 8=hc_down(256x8192),
 ///          9=hc_up(8192x256), 10=lm_head(248320x2048).
-/// `ggml_type`: 8=Q8_0, 12=Q4_K, 30=BF16.
-bool qwen4_sm120_bench_dense_f32(int op_id, int ggml_type, const void* weights,
+/// `quant_type`: 8=Q8_0, 12=Q4_K, 30=BF16.
+bool qwen4_sm120_bench_dense_f32(int op_id, int quant_type, const void* weights,
                                  const float* x_f32, float* y, int M, void* stream, bool pdl) noexcept;
 
-bool qwen4_sm120_bench_dense_q81(int op_id, int ggml_type, const void* weights,
+bool qwen4_sm120_bench_dense_q81(int op_id, int quant_type, const void* weights,
                                  const int8_t* x_q, const void* x_meta, float* y,
                                  int M, void* stream, bool pdl) noexcept;
 

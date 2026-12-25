@@ -156,7 +156,7 @@ cudaError_t dispatch_by_id(const models::Device& dev, int op_id, WeightFormat wf
     }
 }
 
-WeightFormat wf_from_ggml(int t) {
+WeightFormat wf_from_quant_type(int t) {
     switch (t) {
         case 8: return WeightFormat::Q8_0;
         case 12: return WeightFormat::Q4_K;
@@ -258,7 +258,7 @@ bool qwen4_sm120_try_dense_bf16(const void* weights, const float* x_f32, float* 
     return true;
 }
 
-bool qwen4_sm120_bench_dense_f32(int op_id, int ggml_type, const void* weights,
+bool qwen4_sm120_bench_dense_f32(int op_id, int quant_type, const void* weights,
                                  const float* x_f32, float* y, int M, void* stream, bool pdl) noexcept {
     const int d = cur_device();
     if (d < 0) return false;
@@ -270,12 +270,12 @@ bool qwen4_sm120_bench_dense_f32(int op_id, int ggml_type, const void* weights,
     g.y = y;
     g.M = M;
     g.shared_x = true;
-    const cudaError_t e = dispatch_by_id(st.dev, op_id, wf_from_ggml(ggml_type), g,
+    const cudaError_t e = dispatch_by_id(st.dev, op_id, wf_from_quant_type(quant_type), g,
                                          static_cast<cudaStream_t>(stream), pdl);
     return e == cudaSuccess;
 }
 
-bool qwen4_sm120_bench_dense_q81(int op_id, int ggml_type, const void* weights,
+bool qwen4_sm120_bench_dense_q81(int op_id, int quant_type, const void* weights,
                                  const int8_t* x_q, const void* x_meta, float* y,
                                  int M, void* stream, bool pdl) noexcept {
     const int d = cur_device();
@@ -288,7 +288,7 @@ bool qwen4_sm120_bench_dense_q81(int op_id, int ggml_type, const void* weights,
     g.y = y;
     g.M = M;
     g.shared_x = true;
-    const cudaError_t e = dispatch_by_id(st.dev, op_id, wf_from_ggml(ggml_type), g,
+    const cudaError_t e = dispatch_by_id(st.dev, op_id, wf_from_quant_type(quant_type), g,
                                          static_cast<cudaStream_t>(stream), pdl);
     return e == cudaSuccess;
 }
