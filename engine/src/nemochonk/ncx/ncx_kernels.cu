@@ -707,6 +707,13 @@ int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, i
 #else
 #include "ncx_iq_experts.cuh"
 #endif
+bool reserve_expert_verify() {
+#if defined(STRATA_USE_HIP)
+    return true;
+#else
+    return iqexp::ensure_vbuf() != nullptr;
+#endif
+}
 
 // Dedicated cleanroom GSQ-RCO IQ* / Q4_K / Q8_0 FP32 fallback (used only when sc.aq == nullptr or NCX_IQ_FP32=1)
 __global__ void k_expert_iq_w1(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,

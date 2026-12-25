@@ -343,6 +343,7 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
     (void)pool;
     PCK(cudaMalloc(&xs1_.aq, (size_t)tmax * 10 * 8192));
     PCK(cudaMalloc(&xs1_.as, (size_t)tmax * 10 * 32 * 4));
+    if (!reserve_expert_verify()) { err = "peer device: no memory for the expert verify buffers"; return false; }
     // ---- primary ----
     PCK(cudaSetDevice(dev0));
     PCK(cudaStreamCreateWithFlags(&s0c_, cudaStreamNonBlocking));
