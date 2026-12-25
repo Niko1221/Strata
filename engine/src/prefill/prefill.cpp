@@ -7311,12 +7311,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
                         qsa_o_bf16_ptr != nullptr && strata::core::r9700_pf_fast()) {
                         gated = qsa_prompt_attn_q4_r9700(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
-                                                         m.attn_h, ld_a > 0 ? ld_a : ZV, T, p0 + T, m.attn, m.cs);
+                                                         m.attn_h, ld_a > 0 ? ld_a : ZV, T, p0 + T, m.attn, m.cs, qsa_o_bf16_ptr);
                         if (!gated) {
                             gated = qsa_prompt_attn_q8_r9700(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
-                                                             m.attn_h, ld_a > 0 ? ld_a : ZV, T, p0 + T, m.attn, m.cs);
+                                                             m.attn_h, ld_a > 0 ? ld_a : ZV, T, p0 + T, m.attn, m.cs, qsa_o_bf16_ptr);
                         }
-                        if (gated) qsa_o_bf16 = true;
                     }
 #endif
                     if (pruned_rows) {

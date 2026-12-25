@@ -1213,35 +1213,34 @@ __global__ void __launch_bounds__(256, 2) block_scores_wmma_f16_r9700_kernel(
             }
         }
         const int64_t b = b0 + l16;
-        if (b < max_blocks && b < hi_nbid) {
+        const bool bv = b < max_blocks && b < hi_nbid;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int nb0 = __shfl_sync(0xffffffffu, nb_ql, 8 * g + i);
+            const int64_t qi0 = q0 + 8 * g + i;
+            if (bv && qi0 < nq && b < nb0) {
+                float score = 0.0f;
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) {
+                    const float d = acc0[h][i];
+                    score += d > 0.0f ? d : 0.0f;
+                }
+                out[qi0 * max_blocks + b] = score;
+            }
+        }
+        if (has_q1) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const int nb0 = __shfl_sync(0xffffffffu, nb_ql, 8 * g + i);
-                const int64_t qi0 = q0 + 8 * g + i;
-                if (qi0 < nq && b < nb0) {
+                const int nb1 = __shfl_sync(0xffffffffu, nb_ql, 16 + 8 * g + i);
+                const int64_t qi1 = q0 + 16 + 8 * g + i;
+                if (bv && qi1 < nq && b < nb1) {
                     float score = 0.0f;
 #pragma unroll
                     for (int h = 0; h < IDX_HEADS; ++h) {
-                        const float d = acc0[h][i];
+                        const float d = acc1[h][i];
                         score += d > 0.0f ? d : 0.0f;
                     }
-                    out[qi0 * max_blocks + b] = score;
-                }
-            }
-            if (has_q1) {
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const int nb1 = __shfl_sync(0xffffffffu, nb_ql, 16 + 8 * g + i);
-                    const int64_t qi1 = q0 + 16 + 8 * g + i;
-                    if (qi1 < nq && b < nb1) {
-                        float score = 0.0f;
-#pragma unroll
-                        for (int h = 0; h < IDX_HEADS; ++h) {
-                            const float d = acc1[h][i];
-                            score += d > 0.0f ? d : 0.0f;
-                        }
-                        out[qi1 * max_blocks + b] = score;
-                    }
+                    out[qi1 * max_blocks + b] = score;
                 }
             }
         }
@@ -9154,12 +9153,13 @@ block_scores_wmma_h16_r9700_kernel(const _Float16* __restrict__ pooled_f16, cons
                     *reinterpret_cast<uint32_t*>(&out[(qi0 + 16) * max_blocks + b]) = h1 | (h1_hi << 16);
                 }
             }
-        } else if (b < max_blocks && b < hi_nbid) {
+        } else {
+            const bool bv = b < max_blocks && b < hi_nbid;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int64_t qi0 = q0 + 8 * g + i;
                 const int nb0 = __shfl_sync(0xffffffffu, nb_eff_ql, 8 * g + i);
-                if (qi0 < nq && b < nb0) {
+                if (bv && qi0 < nq && b < nb0) {
                     float score = 0.0f;
 #pragma unroll
                     for (int h = 0; h < IDX_HEADS; ++h) {
@@ -9174,7 +9174,7 @@ block_scores_wmma_h16_r9700_kernel(const _Float16* __restrict__ pooled_f16, cons
                 for (int i = 0; i < 8; ++i) {
                     const int64_t qi1 = q0 + 16 + 8 * g + i;
                     const int nb1 = __shfl_sync(0xffffffffu, nb_eff_ql, 16 + 8 * g + i);
-                if (qi1 < nq && b < nb1) {
+                    if (bv && qi1 < nq && b < nb1) {
                         float score = 0.0f;
 #pragma unroll
                         for (int h = 0; h < IDX_HEADS; ++h) {
@@ -10056,11 +10056,17 @@ bool qsa_block_select_lsa(const float* pooled, const float* dead, const float* q
     }
 
     // Pass 3: 4-pass 8-bit radix cutoff on packed (ordered_fp32(score) << 32) | (~block_id)
+    // On HIP, always sort ids in ascending order (even for 1-7 row tails where hip_wmma_used is false)
+    // because downstream R9700 block-union kernels expect sorted per-query block lists.
+#if defined(__HIPCC__)
+    k_qsa_radix64_expand<true><<<(unsigned) nq, 256, 0, st>>>(d_shortlist, d_cnt, steps, cap, ids, d_fail);
+#else
     if (exact || hip_wmma_used) {
         k_qsa_radix64_expand<true><<<(unsigned) nq, 256, 0, st>>>(d_shortlist, d_cnt, steps, cap, ids, d_fail);
     } else {
         k_qsa_radix64_expand<false><<<(unsigned) nq, 256, 0, st>>>(d_shortlist, d_cnt, steps, cap, ids, d_fail);
     }
+#endif
 
     // Automatic on-GPU fallback for any query that overflowed/underflowed shortlist (0 D2H sync!)
     k_qsa_lsa_fallback<<<(unsigned) nq, 256, 0, st>>>(pooled, dead, q_idx, steps, max_blocks, cap, d_fail, ids);
