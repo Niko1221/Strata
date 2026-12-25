@@ -226,10 +226,16 @@ def _line_start(s: str, i: int) -> bool:
     return not head or head.endswith("\n")
 
 
+def _in_inline_code(s: str, i: int) -> bool:
+    """True when index `i` sits inside an inline backtick span on its line (e.g. ``Write `<tool_call>` to ...``)."""
+    line_start = s.rfind("\n", 0, i) + 1
+    return s[line_start:i].count("`") % 2 != 0
+
+
 def dead_markup_tail(text: str) -> tuple[int, str] | None:
     """The tool-call markup a reply's text ends in: (where the run of blocks at the end starts, "cut_off" | "unreadable"),
-    or None when the text does not end in one.  A block opens with `<tool_call>` (line-start or mid-line outside ``` fences,
-    #11596), a bare `<function=` at a line start, or NemoChonk's `[TOOL_CALLS]` (#11587), outside a ``` fence;
+    or None when the text does not end in one.  A block opens with `<tool_call>` (line-start or mid-line outside ``` fences
+    and inline backticks, #11596), a bare `<function=` at a line start, or NemoChonk's `[TOOL_CALLS]` (#11587), outside code;
     "cut_off": the last block has no closer, "unreadable": it closed (the parser read it as no call).
     Text after a block's closer means the reply went on: None."""
     s = text.rstrip()
@@ -237,9 +243,13 @@ def dead_markup_tail(text: str) -> tuple[int, str] | None:
     while True:
         part = s[:end]
         iw = part.rfind(CALL_START)
+        while iw >= 0 and (s[:iw].count("```") % 2 or _in_inline_code(s, iw)):
+            iw = part.rfind(CALL_START, 0, iw)
         ib = max((m.start() for m in re.finditer(re.escape(FUNC_START), part) if _line_start(part, m.start())), default=-1)
         inemo = part.rfind(_NEMO_CALL_OPEN)
-        if inemo > max(iw, ib) and s[:inemo].count("```") % 2 == 0:
+        while inemo >= 0 and (s[:inemo].count("```") % 2 or _in_inline_code(s, inemo)):
+            inemo = part.rfind(_NEMO_CALL_OPEN, 0, inemo)
+        if inemo > max(iw, ib):
             body = part[inemo:]
             if _NEMO_ARGS_MARK in body:
                 after_args = body.split(_NEMO_ARGS_MARK, 1)[1].strip()
@@ -345,9 +355,9 @@ class ToolMarkupHold:
             in_fence = (self.fences + text[:m.start()].count("```")) % 2 != 0
             if in_fence:
                 continue
-            # #11596 / #11587: `<tool_call>` and `[TOOL_CALLS]` trigger mid-line too (outside code fences);
+            # #11596 / #11587: `<tool_call>` and `[TOOL_CALLS]` trigger mid-line too (outside code fences and inline backticks);
             # bare `<function=` still requires line start to avoid matching HTML/prose.
-            if tok in (CALL_START, _NEMO_CALL_OPEN) or _line_start(seen, len(seen)):
+            if (tok in (CALL_START, _NEMO_CALL_OPEN) and not _in_inline_code(seen, len(seen))) or _line_start(seen, len(seen)):
                 return m.start()
         return -1
 
