@@ -1,0 +1,114 @@
+#pragma once
+// engine/src/glimmer/glimmer_sm120_wave2.hpp
+// Cleanroom NVIDIA Blackwell (sm_120a ONLY; strictly fenced from sm_121 GB10 and older arches)
+// Wave-2 kernel bridge for Muse-Glimmer 1.5:
+//   - Q4_K / Q8_0 / Q6_K / IQ4_XS / BF16 / exact-IQ (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S) decode (M=1,4,8)
+//   - TMA quantized prefill (Q4_K, IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S) via INT8 tensor cores
+//   - 52-layer PDL glue (RMSNorm + ResidualNorm with distinct post_eps=1e-8f / pre_eps=1e-5f -> planar ActQ81)
+//   - Native D=128 16:1 GQA NoPE attention (kv_fp16_q8_sm120.cuh)
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace strata::glimmer::sm120w2 {
+
+// Feature bitmask (for A/B gating per format & M; locked to verified RTX 5090 winners by default).
+enum FeatureBits : uint32_t {
+    kNone            = 0u,
+    kDecodeQ4K_M1    = 1u << 0,  // q4_sm120.cuh Q4_K M=1
+    kDecodeQ4K_M48   = 1u << 1,  // q4_sm120.cuh Q4_K M=4,8
+    kDecodeDense_M1  = 1u << 2,  // dense_sm120.cuh Q8_0/Q6_K/IQ4_XS/BF16 M=1
+    kDecodeDense_M48 = 1u << 3,  // dense_sm120.cuh Q8_0/Q6_K/IQ4_XS/BF16 M=4,8
+    kDecodeIQ_M1     = 1u << 4,  // iq_single_sm120.cuh IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S M=1
+    kDecodeIQ_M48    = 1u << 5,  // iq_single_sm120.cuh IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S M=4,8
+    kPrefillQ4K      = 1u << 6,  // tma_quant_gemm.cuh Q4_K prefill (M >= 64)
+    kPrefillIQ       = 1u << 7,  // tma_quant_gemm.cuh IQ2_XXS/IQ2_S/IQ3_XXS/IQ3_S prefill (M >= 64)
+    kPdlGlue         = 1u << 8,  // glue_sm120.cuh RMSNorm / ResidualNorm (post_eps=1e-8f) -> planar ActQ81
+};
+
+// Default mask (updated after live RTX 5090 A/B sweep to include only winning paths).
+inline constexpr uint32_t kDefaultFeatureMask =
+    kDecodeQ4K_M1 | kDecodeQ4K_M48 |
+    kDecodeDense_M1 | kDecodeDense_M48 |
+    kDecodeIQ_M1 | kDecodeIQ_M48 |
+    kPrefillIQ |
+    kPdlGlue;
+
+struct Context {
+    struct Impl;
+    Impl* impl = nullptr;
+
+    Context() = default;
+    ~Context();
+    Context(const Context&) = delete;
+    Context& operator=(const Context&) = delete;
+    Context(Context&& o) noexcept : impl(o.impl) { o.impl = nullptr; }
+    Context& operator=(Context&& o) noexcept {
+        if (this != &o) {
+            release();
+            impl = o.impl;
+            o.impl = nullptr;
+        }
+        return *this;
+    }
+
+    // Returns true iff compiled with SM120a support AND device is strictly sm_120 (major==12 && minor==0).
+    bool init(int device, int max_m, int max_k, int max_n, uint32_t feature_mask = kDefaultFeatureMask);
+    void release();
+
+    bool available() const noexcept;
+    uint32_t mask() const noexcept;
+    bool has(uint32_t bit) const noexcept { return available() && ((mask() & bit) != 0u); }
+
+    bool q8_valid() const noexcept;
+    void invalidate_q8() noexcept;
+
+    // 52-layer PDL glue (produces both FP32 out_f and planar ActQ81 in one launch).
+    bool rmsnorm_q8(const float* x, const float* gamma, float* out_f,
+                    int M, int K, float eps, cudaStream_t stream, bool pdl);
+    bool residual_norm_q8(float* res, const float* branch, const float* post_gamma,
+                          const float* pre_gamma, float* out_f,
+                          int M, int K, float post_eps, float pre_eps,
+                          cudaStream_t stream, bool pdl);
+    bool quantize_q8(const float* x, int M, int K, cudaStream_t stream, bool pdl);
+
+    // A/B-gated decode (M = 1, 4, 8): Q4_K, Q8_0, Q6_K, IQ4_XS, BF16, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S.
+    bool supports_decode(int qtype, int M, int N, int K, const void* w_ptr) const noexcept;
+    bool launch_decode(int qtype, const void* w_ptr, const float* x_f32, float* y_f32,
+                       int M, int N, int K, bool reuse_q8, cudaStream_t stream, bool pdl);
+
+    // A/B-gated TMA quantized prefill (M >= 64): Q4_K, IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S.
+    bool supports_prefill(int qtype, int M, int N, int K, const void* w_ptr) const noexcept;
+    bool launch_prefill(int qtype, const void* w_ptr, const float* x_f32, float* y_f32,
+                        int M, int N, int K, bool reuse_q8, cudaStream_t stream, bool pdl);
+
+    // Native D=128 16:1 GQA NoPE attention (head-major FP16 KV [kv_heads][cap][128]).
+    bool launch_gqa128_fp16(const __half* k_hm, const __half* v_hm,
+                            int cap, int len, int window, const int* d_slot,
+                            int M, int heads, int kv_heads, bool token_major,
+                            const float* q, float scale, float* out,
+                            cudaStream_t stream, bool pdl);
+};
+
+#if !defined(STRATA_GLIMMER_HAS_SM120_WAVE2) || !STRATA_GLIMMER_HAS_SM120_WAVE2
+inline Context::~Context() {}
+inline bool Context::init(int, int, int, int, uint32_t) { return false; }
+inline void Context::release() {}
+inline bool Context::available() const noexcept { return false; }
+inline uint32_t Context::mask() const noexcept { return 0u; }
+inline bool Context::q8_valid() const noexcept { return false; }
+inline void Context::invalidate_q8() noexcept {}
+inline bool Context::rmsnorm_q8(const float*, const float*, float*, int, int, float, cudaStream_t, bool) { return false; }
+inline bool Context::residual_norm_q8(float*, const float*, const float*, const float*, float*, int, int, float, float, cudaStream_t, bool) { return false; }
+inline bool Context::quantize_q8(const float*, int, int, cudaStream_t, bool) { return false; }
+inline bool Context::supports_decode(int, int, int, int, const void*) const noexcept { return false; }
+inline bool Context::launch_decode(int, const void*, const float*, float*, int, int, int, bool, cudaStream_t, bool) { return false; }
+inline bool Context::supports_prefill(int, int, int, int, const void*) const noexcept { return false; }
+inline bool Context::launch_prefill(int, const void*, const float*, float*, int, int, int, bool, cudaStream_t, bool) { return false; }
+inline bool Context::launch_gqa128_fp16(const __half*, const __half*, int, int, int, const int*, int, int, int, bool, const float*, float, float*, cudaStream_t, bool) { return false; }
+#endif
+
+}  // namespace strata::glimmer::sm120w2

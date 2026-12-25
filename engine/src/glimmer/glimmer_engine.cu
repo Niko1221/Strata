@@ -28,6 +28,7 @@
 #include "glimmer_kv_pool.hpp"
 #include "glimmer_mxfp8_prefill.cuh"
 #include "glimmer_nvfp4_prefill.cuh"
+#include "glimmer_sm120_wave2.hpp"
 #include "glimmer_planner.hpp"
 #include "glimmer_prefill70.cuh"
 #include "glimmer_protocol.hpp"
@@ -1079,6 +1080,7 @@ struct DeviceWorkspace {
     ada_sm89::Fp8LtAdaPlanCache fp8_ada_cache;
     mxfp8::MxFp8PlanCache mxfp8_cache;
     nvfp4lt::NvFp4PlanCache nvfp4_cache;
+    sm120w2::Context sm120_w2;
 
     // Dynamic tile dequantization pool (32 MiB tight GPUs, 96-160 MiB single-shot full-matrix Blackwell)
     uint8_t* tile_deq_buf = nullptr;
@@ -1221,6 +1223,7 @@ struct DeviceWorkspace {
         fp8_ada_cache.clear();
         mxfp8_cache.clear();
         nvfp4_cache.clear();
+        sm120_w2.release();
         ev_emb_h2d.reset();
         ev_tok_h2d.reset();
         ev_x_ready.reset();
@@ -2634,6 +2637,12 @@ struct GlimmerEngine::Impl {
             const size_t ffn_q8_rows = (w.sm_major >= 8) ? 64u : 3u;
             w.ffn_q8_1 = w.alloc<uint8_t>(ffn_q8_rows * ((static_cast<size_t>(I) + 31u) / 32u) * 36u);
 
+            // Blackwell Wave-2 sm_120a bridge (strictly sm_120; excludes sm_121 GB10 and pre-Blackwell).
+            if (w.sm_major == 12 && w.sm_minor == 0) {
+                const int max_n_w2 = std::max({H, I, cfg.vocab_size, cfg.n_head * cfg.head_dim});
+                w.sm120_w2.init(d, kMaxChunk, max_k, max_n_w2);
+            }
+
             // Hybrid CPU+GPU FFN per-device double-buffered copy streams & private d_y_cpu[2]
             if (max_cpu_ff_dev[d] > 0) {
                 w.has_hybrid_ffn = true;
@@ -3767,10 +3776,26 @@ struct GlimmerEngine::Impl {
         if (!reuse_q8_1) {
             w.q8_1_valid = false;
             w.x_f16_fmt = ActBufFormat::Invalid;
+            w.sm120_w2.invalidate_q8();
         }
         const int K = mat.n_in;
         const int N = mat.n_out;
         const int qt = mat.qtype;
+
+        // 0-sm120. Blackwell Wave-2 (sm_120a ONLY) A/B-gated decode (M=1,4,8) & TMA quantized prefill (M>=64).
+        if (w.sm120_w2.available() && !mat.packed && !mat.nvfp4_prepacked && mat.nvfp4_scale == 1.0f) {
+            const bool use_pdl = pdl::is_enabled();
+            if ((T == 1 || T == 4 || T == 8) &&
+                w.sm120_w2.supports_decode(qt, T, N, K, mat.d_ptr) &&
+                w.sm120_w2.launch_decode(qt, mat.d_ptr, x_f32, y_f32, T, N, K, reuse_q8_1, w.stream, use_pdl)) {
+                return;
+            }
+            if (T >= 64 &&
+                w.sm120_w2.supports_prefill(qt, T, N, K, mat.d_ptr) &&
+                w.sm120_w2.launch_prefill(qt, mat.d_ptr, x_f32, y_f32, T, N, K, reuse_q8_1, w.stream, use_pdl)) {
+                return;
+            }
+        }
 
         // 0. Volta (sm_70) 16-row tiled Q4_K / low-bit fast paths (credit: @merbanan, @cobra91).
         if (mat.packed) {
@@ -4652,6 +4677,7 @@ struct GlimmerEngine::Impl {
         }
         const bool can_fused_swiglu_gemv =
             (T >= 1 && T <= 3 &&
+             !w.sm120_w2.supports_decode(lw.wffn_gate.qtype, T, lw.wffn_gate.n_out, lw.wffn_gate.n_in, lw.wffn_gate.d_ptr) &&
              !d_ptr_is_tiled(lw.wffn_gate) &&
              !d_ptr_is_tiled(lw.wffn_up) &&
              !lw.wffn_gate.packed && !lw.wffn_up.packed && !lw.wffn_down.packed &&
@@ -4848,6 +4874,7 @@ struct GlimmerEngine::Impl {
         }
         // Zero-copy fused R4 Gate+Up -> SwiGLU -> Q8_1 -> Down (SM80+, T=4..32, eliminates FP32 HBM round-trip!).
         if (can_fuse_dn && allow_tc16(w) && w.sm_major >= 8 && T >= 4 && T <= 32 &&
+            !w.sm120_w2.supports_decode(lw.wffn_gate.qtype, T, lw.wffn_gate.n_out, lw.wffn_gate.n_in, lw.wffn_gate.d_ptr) &&
             w.ffn_q8_1 != nullptr &&
             lw.wffn_gate.sm86_tiled_kind != tiled86::kR4 && lw.wffn_up.sm86_tiled_kind != tiled86::kR4 &&
             lw.wffn_gate.d_repack != nullptr && lw.wffn_up.d_repack != nullptr &&
@@ -4938,6 +4965,7 @@ struct GlimmerEngine::Impl {
             }
         }
         if (can_fuse_dn && allow_tc16(w) && T >= 4 && T <= 32 &&
+            !w.sm120_w2.supports_decode(lw.wffn_gate.qtype, T, lw.wffn_gate.n_out, lw.wffn_gate.n_in, lw.wffn_gate.d_ptr) &&
             lw.wffn_gate.sm86_tiled_kind == tiled86::kNone && lw.wffn_up.sm86_tiled_kind == tiled86::kNone &&
             lw.wffn_gate.qtype == 12 && lw.wffn_up.qtype == 12 &&
             lw.wffn_gate.n_out == ff_dim && lw.wffn_up.n_out == ff_dim &&
@@ -5119,6 +5147,13 @@ struct GlimmerEngine::Impl {
 
         if (!lw.host_ffn.active()) {
             run_gpu_ffn_slice(w, l, lw, T, cfg.n_ff, is_batched_decode);
+            if (w.sm120_w2.has(sm120w2::kPdlGlue) && (T == 1 || T == 4 || T == 8) &&
+                w.sm120_w2.residual_norm_q8(w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
+                                            T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream, pdl::is_enabled())) {
+                w.q8_1_valid = false;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+                return;
+            }
             if (emit_next_q8) {
                 kernels::launch_residual_rmsnorm_q8_1(
                     w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
@@ -5820,7 +5855,12 @@ struct GlimmerEngine::Impl {
         const bool compute_logits = (logit_mode != LogitMode::None);
 
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        if (will_use_q8_1_proj(ws[0], model.layers[0].wq, T, false)) {
+        if (ws[0].sm120_w2.has(sm120w2::kPdlGlue) && (T == 1 || T == 4 || T == 8) &&
+            ws[0].sm120_w2.rmsnorm_q8(ws[0].res, model.layers[0].attn_norm.d_ptr, ws[0].x_norm,
+                                      T, H, cfg.rms_eps, ws[0].stream, pdl::is_enabled())) {
+            ws[0].q8_1_valid = false;
+            ws[0].x_f16_fmt = ActBufFormat::Invalid;
+        } else if (will_use_q8_1_proj(ws[0], model.layers[0].wq, T, false)) {
             kernels::launch_rmsnorm_q8_1(
                 ws[0].res, model.layers[0].attn_norm.d_ptr, ws[0].x_norm,
                 reinterpret_cast<kernels::Q81BlockRaw*>(ws[0].q8_1), T, H, cfg.rms_eps, ws[0].stream);
@@ -5995,6 +6035,7 @@ struct GlimmerEngine::Impl {
                     qtype_stats[12].ms += ms; qtype_stats[12].calls += ncalls; qtype_stats[12].bytes += btot;
                 }
             } else if (allow_tc16(w) && T >= 4 && T <= 32 &&
+                !w.sm120_w2.supports_decode(lw.wq.qtype, T, lw.wq.n_out, lw.wq.n_in, lw.wq.d_ptr) &&
                 lw.wq.sm86_tiled_kind == tiled86::kNone && lw.wk.sm86_tiled_kind == tiled86::kNone &&
                 lw.wv.sm86_tiled_kind == tiled86::kNone && lw.wgate.sm86_tiled_kind == tiled86::kNone &&
                 lw.wq.qtype == 12 && lw.wk.qtype == 12 &&
@@ -6034,6 +6075,7 @@ struct GlimmerEngine::Impl {
                     qtype_stats[12].ms += ms; qtype_stats[12].calls += 4; qtype_stats[12].bytes += btot;
                 }
             } else if (kv_stacked && T >= 1 && T <= 3 && !prof_ops_active &&
+                       !w.sm120_w2.supports_decode(lw.wq.qtype, T, lw.wq.n_out, lw.wq.n_in, lw.wq.d_ptr) &&
                        !d_ptr_is_tiled(lw.wq) && !d_ptr_is_tiled(lw.wkv) && !d_ptr_is_tiled(lw.wgate) &&
                        !lw.wq.packed && !lw.wkv.packed && !lw.wgate.packed &&
                        !lw.wq.nvfp4_prepacked && !lw.wkv.nvfp4_prepacked && !lw.wgate.nvfp4_prepacked &&
@@ -6141,7 +6183,12 @@ struct GlimmerEngine::Impl {
 
             // Post-attention norm (post_norm_eps = 1e-8f) + FFN pre-norm (rms_eps = 1e-5f) + fused Q8_1!
             const bool ffn_in_q8 = !lw.host_ffn.active() && will_use_q8_1_proj(w, lw.wffn_gate, T, false);
-            if (ffn_in_q8) {
+            if (!lw.host_ffn.active() && w.sm120_w2.has(sm120w2::kPdlGlue) && (T == 1 || T == 4 || T == 8) &&
+                w.sm120_w2.residual_norm_q8(w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm,
+                                            T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream, pdl::is_enabled())) {
+                w.q8_1_valid = false;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            } else if (ffn_in_q8) {
                 kernels::launch_residual_rmsnorm_q8_1(
                     w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm,
                     reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1),
