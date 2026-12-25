@@ -941,6 +941,34 @@ class AdoptRules(unittest.TestCase):
                 r.check_pictures(path)
             self.assertEqual(seen, [])
 
+    def test_glimmer_pictures_follow_the_installed_projector(self):
+        from strata_control import glimmer_fit
+
+        with Home() as h:
+            cat = catalog(HW_12)
+            path = h.base / "strata-glimmer-gsq-rco-iq3_xxs.json"
+            model = h.base / "model.gguf"
+            reader = h.base / "reader.gguf"
+            model.touch()
+            reader.touch()
+            for mode, enabled, expected in (("cpu", True, "cpu"), ("gpu", True, "gpu"), ("auto", True, "on"),
+                                            ("cpu", False, "off"), (None, True, "off")):
+                with self.subTest(mode=mode, enabled=enabled):
+                    args = glimmer_fit.launch_plan(model, 12, context=131072, draft=False,
+                                                   mmproj_path=reader if mode else None, vision_mode=mode)
+                    cfg = {"arch": "muse-glimmer", "exe": "component:strata-glimmer", "args": args}
+                    if not enabled:
+                        cfg["ui_vision_enabled"] = False
+                    path.write_text(json.dumps(cfg), encoding="utf-8")
+                    settings = S.LaunchSettings(family="glimmer", model="GSQ-RCO-IQ3_XXS", context=131072,
+                                                vision=mode if mode in ("cpu", "gpu") else "on")
+                    desc = cat.strata.describe_config(path)
+                    self.assertEqual(desc["images"], expected)
+                    self.assertEqual(desc_matches(desc, settings), expected != "off")
+                    runner = Runner(settings, catalog=cat)
+                    runner.check_pictures(path)
+                    self.assertEqual(bool(runner.notices), expected == "off")
+
     def test_tuning_that_found_the_standard_settings_fastest_is_not_run_again(self):
         # "already fastest" saves no tuning preset, only tuned_at: the next start (a container restart with TUNE=quick) must not measure for 20 minutes again
         with Home():
