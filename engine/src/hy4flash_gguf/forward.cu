@@ -2691,8 +2691,17 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
         // so halving on the first refusal throws away 42 GiB that was there.
         reserve_bytes = std::min(reserve_bytes, want);
         const char* pt_env_r = std::getenv("STRATA_HY4_FLASH_PEER_TIER");
-        const bool peer_dense_offloaded = (own::peer_device() >= 0) && (!pt_env_r || std::atoi(pt_env_r) != 0);
-        const std::size_t peer_headroom = peer_dense_offloaded ? (std::size_t(3950) << 20) : 0;
+        const char* pdtp_env_r = std::getenv("STRATA_HY4_FLASH_PEER_DENSE_TP");
+        const bool peer_dense_offloaded = (own::peer_device() >= 0) &&
+                                          (!pt_env_r || std::atoi(pt_env_r) != 0) &&
+                                          (!pdtp_env_r || std::atoi(pdtp_env_r) != 0);
+        // Reserve exact remaining GPU-0 dense weights (subtracting ~3 GiB already placed on GPU 1
+        // + ~1.3 GiB already allocated on GPU 0 for split wo0/lm0) plus 1.5 GiB scratch/ring headroom,
+        // with a 4800 MiB floor so Q8_0-dense quants (e.g. IQ2_M / IQ3_S) never OOM on block 41.
+        const std::size_t peer_est_rem = extra_reserve > (std::size_t(4300) << 20)
+            ? (extra_reserve - (std::size_t(4300) << 20) + (std::size_t(1536) << 20))
+            : (std::size_t(4800) << 20);
+        const std::size_t peer_headroom = peer_dense_offloaded ? std::max<std::size_t>(std::size_t(4800) << 20, peer_est_rem) : 0;
         const std::size_t eff_extra = peer_dense_offloaded ? std::size_t(0) : extra_reserve;
         if (!reuse.p && want > 0) {
             std::size_t free_b = 0, total_b = 0;
@@ -4207,7 +4216,7 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
                 std::size_t free_b = 0, total_b = 0;
                 if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
                     const std::size_t head_reserve = (wk.peer && (wk.peer->has_lm_head_tp() || wk.peer->has_attn_tp()))
-                        ? (std::size_t(512) << 20)
+                        ? (std::size_t(1024) << 20)
                         : (std::size_t(1536) << 20);
                     const std::size_t safe = free_b > head_reserve ? (free_b - head_reserve) : 0;
                     if (reserve > safe) {
@@ -4422,7 +4431,7 @@ static std::size_t clamp_expert_budget(std::size_t budget, bool peer_dense_tp = 
     if (budget == 0) return 0;
     std::size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return budget;
-    const std::size_t head_reserve = peer_dense_tp ? (std::size_t(512) << 20) : (std::size_t(1536) << 20);
+    const std::size_t head_reserve = peer_dense_tp ? (std::size_t(1024) << 20) : (std::size_t(1536) << 20);
     const std::size_t safe = free_b > head_reserve ? (free_b - head_reserve) : 0;
     if (budget > safe) {
         std::fprintf(stderr, "hy4_flash: clamping expert tier reserve %.2f GiB -> %.2f GiB (free %.2f GiB)\n",
@@ -8116,8 +8125,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             cudaStreamSynchronize(stream);
             opt.on_attn(il, kqv.as<float>(), opt.user);
         }
-        const bool fuse_att_post = (nt == 1 && hc == 4 && (n_embd & 3) == 0 && n_embd <= 4096);
-        if (use_peer_attn && fuse_att_post && !g_layer_major) {
+        const bool fuse_att_post = (nt >= 1 && nt <= 16 && !g_layer_major && hc == 4 && (n_embd & 3) == 0 && n_embd <= 4096);
+        if (use_peer_attn && nt == 1 && fuse_att_post) {
             char* op = static_cast<char*>(o_sc.p);
             op += ((std::size_t) v_head * n_head * nt * sizeof(float) + 15) & ~(std::size_t) 15;
             wk.peer->attn_wo_decode_fused(il, kqv.as<float>(), pan.as<float>(), state.as<float>(),
@@ -8125,14 +8134,18 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                           next.as<float>(), stream);
             probe("peer_attn_wo + hc_post_rms");
         } else if (use_peer_attn) {
-            if (!wk.peer->attn_wo_prefill(il, kqv.as<float>(), pan.as<float>(), nt, rms_eps,
+            if (!wk.peer->attn_wo_prefill(il, kqv.as<float>(), fuse_att_post ? nullptr : pan.as<float>(), nt, rms_eps,
                                           attn_out.as<float>(), o_sc.p, mc, stream)) {
                 err = "forward_prefill: peer attn_wo_prefill failed";
                 return false;
             }
             probe("peer_attn_wo_prefill");
-            hc_post(attn_out.as<float>(), state.as<float>(), post.as<float>(), n_embd, hc, nt, next.as<float>(),
-                    stream);
+            if (fuse_att_post)
+                hc_post_rms(attn_out.as<float>(), pan.as<float>(), state.as<float>(), post.as<float>(),
+                            n_embd, hc, nt, rms_eps, next.as<float>(), stream);
+            else
+                hc_post(attn_out.as<float>(), state.as<float>(), post.as<float>(), n_embd, hc, nt, next.as<float>(),
+                        stream);
             probe("hc_post (end of the attention half)");
         } else {
             mla_output(kqv.as<float>(), reduced.as<float>(), agate.p, agate.type, wo.p, wo.type,
@@ -8469,7 +8482,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             mw.up_shexp = us.p;     mw.up_shexp_type = us.type;
             mw.down_shexp = ds.p;   mw.down_shexp_type = ds.type;
             mw.post_norm = pfn.as<float>();
-            const bool fuse_moe_hc = (nt == 1 && hc == 4 && (n_embd & 3) == 0 && n_embd <= 4096 && opt.on_routing == nullptr);
+            const bool fuse_moe_hc = (nt >= 1 && nt <= 16 && !g_layer_major && hc == 4 && (n_embd & 3) == 0 && n_embd <= 4096 && opt.on_routing == nullptr);
             if (fuse_moe_hc) {
                 mw.hc_residual = state.as<float>();
                 mw.hc_post = post.as<float>();
@@ -8499,7 +8512,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             tick(spec.expert_ordinal < 0 ? pt->dense_ffn : pt->moe, t_ff);
         }
         probe("the MoE half (latent_moe)");
-        const bool moe_fused_done = (spec.expert_ordinal >= 0 && nt == 1 && hc == 4 && (n_embd & 3) == 0 && n_embd <= 4096 && opt.on_routing == nullptr);
+        const bool moe_fused_done = (spec.expert_ordinal >= 0 && nt >= 1 && nt <= 16 && !g_layer_major && hc == 4 && (n_embd & 3) == 0 && n_embd <= 4096 && opt.on_routing == nullptr);
         if (!moe_fused_done)
             hc_post(ffn_out.as<float>(), state.as<float>(), post.as<float>(), n_embd, hc, nt, next.as<float>(),
                     stream);

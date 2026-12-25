@@ -2864,6 +2864,12 @@ __global__ void __launch_bounds__(512) add_post_rms_streams_k(
     const float* __restrict__ post, float* __restrict__ hc_out,
     int hidden, float eps) {
     __shared__ float s_wsum[16];
+    const int t = static_cast<int>(blockIdx.x);
+    y += static_cast<long long>(t) * hidden;
+    shexp += static_cast<long long>(t) * hidden;
+    residual += static_cast<long long>(t) * 4 * hidden;
+    post += static_cast<long long>(t) * 4;
+    hc_out += static_cast<long long>(t) * 4 * hidden;
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
@@ -2928,9 +2934,10 @@ __global__ __launch_bounds__(128, 8) void f32_mv_warp_k(const float* __restrict_
     pdl_wait();
     const int row = static_cast<int>(blockIdx.x) * 4 + (threadIdx.x >> 5);
     if (row >= n_out) return;
+    const int t = static_cast<int>(blockIdx.y);
     const int lane = threadIdx.x & 31;
     const float4* w4 = reinterpret_cast<const float4*>(w + (long long) row * n_in);
-    const float4* x4 = reinterpret_cast<const float4*>(x);
+    const float4* x4 = reinterpret_cast<const float4*>(x + (long long) t * n_in);
     const int n4 = n_in >> 2;
     float acc = 0.0f;
     for (int i = lane; i < n4; i += 32) {
@@ -2942,7 +2949,7 @@ __global__ __launch_bounds__(128, 8) void f32_mv_warp_k(const float* __restrict_
     }
 #pragma unroll
     for (int m = 16; m > 0; m >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, m);
-    if (lane == 0) y[row] = acc;
+    if (lane == 0) y[(long long) t * n_out + row] = acc;
 }
 
 __global__ __launch_bounds__(kBlock) void f32_matvec_k(const float* __restrict__ w,
@@ -3107,9 +3114,9 @@ void latent_moe_route_sync_cost(double& secs, double& backlog, long& count) {
 }
 
 void mat_f32(const float* w, const float* x, float* y, int n_in, int n_out, int T, void* stream) {
-    if (T == 1 && n_out >= 64 && (n_in & 3) == 0 &&
+    if (T >= 1 && T <= 16 && n_out >= 64 && (n_in & 3) == 0 &&
         ((reinterpret_cast<std::uintptr_t>(w) | reinterpret_cast<std::uintptr_t>(x)) & 15u) == 0) {
-        launch_pdl(f32_mv_warp_k, dim3((unsigned)((n_out + 3) / 4)), 128, 0,
+        launch_pdl(f32_mv_warp_k, dim3((unsigned)((n_out + 3) / 4), (unsigned) T), 128, 0,
                    static_cast<cudaStream_t>(stream), w, x, y, n_in, n_out);
         return;
     }
@@ -3979,12 +3986,12 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
             static_cast<cudaEvent_t>(w.async_group->shared_join_event), 0) != cudaSuccess)
         throw std::runtime_error("latent_moe: async shared branch join");
     const bool fused_hc_out = w.hc_out != nullptr && w.hc_residual != nullptr && w.hc_post != nullptr &&
-                              w.hc_streams == 4 && n_tok == 1 && (n_embd & 3) == 0 && n_embd <= 4096 &&
+                              w.hc_streams == 4 && n_tok >= 1 && n_tok <= 16 && (n_embd & 3) == 0 && n_embd <= 4096 &&
                               (((reinterpret_cast<std::uintptr_t>(out) | reinterpret_cast<std::uintptr_t>(shexp) |
                                  reinterpret_cast<std::uintptr_t>(w.post_norm) | reinterpret_cast<std::uintptr_t>(w.hc_residual) |
                                  reinterpret_cast<std::uintptr_t>(w.hc_out)) & 15u) == 0);
     if (use_peer_shexp) {
-        if (fused_hc_out && trace == nullptr) {
+        if (fused_hc_out && n_tok == 1 && trace == nullptr) {
             w.peer_shexp->receive_post_rms(w.peer_shexp->ctx, w.peer_shexp->block, out, w.post_norm,
                                            w.hc_residual, w.hc_post, w.hc_out, rms_eps, stream);
         } else {
@@ -3992,7 +3999,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
                                           trace != nullptr ? shexp : nullptr, w.post_norm, rms_eps, stream);
         }
     } else if (fused_hc_out) {
-        add_post_rms_streams_k<<<1, 512, 0, static_cast<cudaStream_t>(stream)>>>(
+        add_post_rms_streams_k<<<static_cast<unsigned>(n_tok), 512, 0, static_cast<cudaStream_t>(stream)>>>(
             out, shexp, w.post_norm, w.hc_residual, w.hc_post, w.hc_out, n_embd, rms_eps);
     } else if (attn_fuse_decode_on()) {
         if (n_embd <= 256)

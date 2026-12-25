@@ -135,6 +135,9 @@ __global__ void __launch_bounds__(128, 8) hc_pre_partial_k(
     const float* __restrict__ x, const float* __restrict__ fn, float* __restrict__ partials,
     int hc_width, int n_out) {
     const int bid = blockIdx.x;
+    const int tok = blockIdx.y;
+    x += static_cast<long long>(tok) * hc_width;
+    partials += static_cast<long long>(tok) * kHcSplits * 9;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int wid = tid >> 5;
@@ -184,10 +187,18 @@ __global__ void __launch_bounds__(512) hc_pre_finish_norm_q8_k(
     const float* __restrict__ norm_w,
     float* __restrict__ mixes_out, float* __restrict__ post_out,
     float* __restrict__ reduced_out, char* __restrict__ q8_out,
-    int hidden, int hc, int n_out, float rms_eps, float hc_eps, float magnitude, size_t dsz) {
+    int hidden, int hc, int n_out, float rms_eps, float hc_eps, float magnitude,
+    size_t row_bytes, size_t dsz) {
     __shared__ float s_mx[9];
     __shared__ float s_pre[4];
     __shared__ float s_wsum[16];
+    const int tok = blockIdx.x;
+    x += static_cast<long long>(tok) * hidden * hc;
+    partials += static_cast<long long>(tok) * kHcSplits * 9;
+    if (mixes_out) mixes_out += static_cast<long long>(tok) * n_out;
+    if (post_out) post_out += static_cast<long long>(tok) * hc;
+    reduced_out += static_cast<long long>(tok) * hidden;
+    q8_out += static_cast<size_t>(tok) * row_bytes;
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
@@ -268,6 +279,11 @@ __global__ void __launch_bounds__(512) post_rms_streams_k(
     const float* __restrict__ residual, const float* __restrict__ post,
     float* __restrict__ out, int hidden, float eps) {
     __shared__ float s_wsum[16];
+    const int tok = blockIdx.x;
+    y += static_cast<long long>(tok) * hidden;
+    residual += static_cast<long long>(tok) * 4 * hidden;
+    post += static_cast<long long>(tok) * 4;
+    out += static_cast<long long>(tok) * 4 * hidden;
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
@@ -430,16 +446,17 @@ void hc_pre_norm_q8(const float* x, const void* fn, const float* scale, const fl
                     float hc_eps, float magnitude, void* scratch, float* mixes, float* pre,
                     float* post, float* reduced, void* q8_out, void* stream, MatCtx* mc, int fn_type) {
     const int hc_width = hidden * hc;
-    const bool ok_fused = n_tok == 1 && fn_type == 0 && hc == 4 && n_out == 8 &&
+    const bool ok_fused = n_tok >= 1 && n_tok <= 16 && fn_type == 0 && hc == 4 && n_out == 8 &&
                           (hidden & 31) == 0 && hidden <= 6144 && (hc_width & 3) == 0 &&
                           (((reinterpret_cast<std::uintptr_t>(x) | reinterpret_cast<std::uintptr_t>(fn)) & 15u) == 0);
     if (ok_fused) {
         const auto st = static_cast<cudaStream_t>(stream);
         float* partials = static_cast<float*>(scratch);
-        hc_pre_partial_k<<<kHcSplits, 128, 0, st>>>(x, static_cast<const float*>(fn), partials, hc_width, n_out);
-        hc_pre_finish_norm_q8_k<<<1, 512, 0, st>>>(
+        hc_pre_partial_k<<<dim3(kHcSplits, static_cast<unsigned>(n_tok)), 128, 0, st>>>(
+            x, static_cast<const float*>(fn), partials, hc_width, n_out);
+        hc_pre_finish_norm_q8_k<<<static_cast<unsigned>(n_tok), 512, 0, st>>>(
             x, partials, scale, base, norm_w, mixes, post, reduced, static_cast<char*>(q8_out),
-            hidden, hc, n_out, rms_eps, hc_eps, magnitude, own::row_dsz(hidden));
+            hidden, hc, n_out, rms_eps, hc_eps, magnitude, own::act_row_size(hidden), own::row_dsz(hidden));
         launched("hc_pre_norm_q8");
         return;
     }
@@ -450,11 +467,11 @@ void hc_pre_norm_q8(const float* x, const void* fn, const float* scale, const fl
 
 void hc_post_rms(const float* y, const float* norm_w, const float* residual, const float* post,
                  int hidden, int hc, int n_tok, float rms_eps, float* out, void* stream) {
-    const bool ok_fused = n_tok == 1 && hc == 4 && (hidden & 3) == 0 && hidden <= 4096 &&
+    const bool ok_fused = n_tok >= 1 && n_tok <= 16 && hc == 4 && (hidden & 3) == 0 && hidden <= 4096 &&
                           (((reinterpret_cast<std::uintptr_t>(y) | reinterpret_cast<std::uintptr_t>(norm_w) |
                              reinterpret_cast<std::uintptr_t>(residual) | reinterpret_cast<std::uintptr_t>(out)) & 15u) == 0);
     if (ok_fused) {
-        post_rms_streams_k<<<1, 512, 0, static_cast<cudaStream_t>(stream)>>>(
+        post_rms_streams_k<<<static_cast<unsigned>(n_tok), 512, 0, static_cast<cudaStream_t>(stream)>>>(
             y, norm_w, residual, post, out, hidden, rms_eps);
         launched("hc_post_rms");
         return;

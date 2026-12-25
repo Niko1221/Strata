@@ -346,10 +346,12 @@ __global__ void __launch_bounds__(256) peer_copy_f4_k(
     float4* __restrict__ d4 = reinterpret_cast<float4*>(dst);
     const int stride = gridDim.x * 256;
     for (int i = blockIdx.x * 256 + threadIdx.x; i < n4; i += stride) d4[i] = s4[i];
+    __threadfence_system();
 }
 
 __global__ void __launch_bounds__(32) peer_sig_done_k(PeerSignalMailbox* m) {
     if (threadIdx.x == 0) {
+        __threadfence_system();
         const uint32_t r = m->request;
         peer_st_rel_sys(&m->ready, r);
     }
@@ -380,6 +382,7 @@ __global__ void __launch_bounds__(512) peer_store_f4_signal_k(
 __global__ void __launch_bounds__(32) peer_wo_sig_and_wait_gate_k(
     PeerSignalMailbox* wo_mb, PeerSignalMailbox* gate_mb) {
     if (threadIdx.x == 0) {
+        __threadfence_system();
         const uint32_t wnext = wo_mb->request + 1u;
         peer_st_rel_sys(&wo_mb->request, wnext);
         const uint32_t gwant = gate_mb->request;
@@ -2201,7 +2204,7 @@ bool PeerExpertTier::init(int peer_dev, int primary_dev, const PeerReadFn& reade
     const std::size_t dense_pf_reserve = do_attn_tp ? (96u << 20) : 0u;   // DenseGemm 80M (attn pf buffers alias mmq_1k!)
     const std::size_t reserve_mib = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_PEER_RESERVE_MIB");
-        return v ? static_cast<std::size_t>(std::max(128, std::atoi(v))) : std::size_t(220);
+        return v ? static_cast<std::size_t>(std::max(128, std::atoi(v))) : std::size_t(448);
     }();
     const std::size_t reserve_b = mmq_1k + dense_pf_reserve + (reserve_mib << 20);
     std::size_t budget = free_b > (reserve_b + d1_dense_need) ? (free_b - reserve_b - d1_dense_need) : 0u;
