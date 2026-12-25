@@ -1171,7 +1171,7 @@ int main() {
             std::vector<std::vector<int32_t>> full(4);
             for (int c = 0; c < 4; ++c) {
                 for (int32_t t = 1; t <= 8; ++t) full[(size_t) c].push_back(c * 100 + t);
-                for (int32_t t : {21, 22, 23, 9, 31, 32, 41, 42, 43, 44, 9, 51, 52}) full[(size_t) c].push_back(c * 100 + t);
+                for (int32_t t : {21, 22, 23, 9, 31, 32, 41, 42, 43, 44, 9, 51, 52, 61}) full[(size_t) c].push_back(c * 100 + t);
             }
             auto st = [&](int c, size_t n) { return std::vector<int32_t>(full[(size_t) c].begin(), full[(size_t) c].begin() + (std::ptrdiff_t) n); };
             auto cp = [&](int c, size_t n) { ConversationCheckpoint k; k.ids = st(c, n); return k; };
