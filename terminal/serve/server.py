@@ -1408,6 +1408,11 @@ class StrataEngine:
                 continue
             if dsv41_multi and self._route_dsv41_multi(line, slot_q, slot_busy, dsv41_rids):
                 continue
+            if line.startswith("RID ") and slot_q:          # the slot has a new request: what waits there is the old one's
+                f = line.split()
+                if len(f) >= 3 and f[2].isdigit() and int(f[2]) < len(slot_q):
+                    while not slot_q[int(f[2])].empty():
+                        slot_q[int(f[2])].get_nowait()
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
                     b = int(line.split()[1])
@@ -1942,6 +1947,22 @@ class StrataEngine:
                 raise EngineClosing("this instance is draining; retry against the next instance") from None
             raise self._engine_died() from None
 
+    def _with_rid(self, head: str) -> str:
+        """The request line's head with a new id, for an engine that repeats it (`RID <id> <slot>`) before anything it writes for that
+        request (INFO rid=1).  Whoever reads the control lines next skips all before it (_control, generate): the lines of a request that
+        failed here while the engine went on with it.  Unchanged for an engine without it."""
+        if not self.info.get("rid"):
+            self._rid_want = None
+            return head
+        self._rid_last = getattr(self, "_rid_last", 0) + 1
+        self._rid_want = self._rid_last
+        return f"{head} rid={self._rid_want}"
+
+    @staticmethod
+    def _is_rid(line: str, want: int) -> bool:
+        f = line.split()
+        return len(f) >= 2 and f[0] == "RID" and f[1] == str(want)
+
     def _send_for(self, born: int, text: str):
         """#4451: a line meant for the engine process `born`.  After a restart the same slot number belongs to another
         request of the new process: a BSTOP or BYIELD that followed the old request would end that one."""
@@ -2000,6 +2021,7 @@ class StrataEngine:
         beat = time.monotonic()
         held = NO_LINE                               # a line read while looking for a token's LP line
         lines_q = self.lines if lines_q is None else lines_q   # #4451: the request's own engine's lines (a restart makes new ones)
+        rid = getattr(self, "_rid_want", None)       # nothing is this request's before the engine repeated its id
 
         def send_stop():
             if lines_q is self.lines:               # (a STOP to the engine that replaced this one would stop another request)
@@ -2025,6 +2047,10 @@ class StrataEngine:
             beat = time.monotonic()
             if line is None:
                 raise self._engine_died()
+            if rid is not None:
+                if self._is_rid(line, rid):
+                    rid = None
+                continue
             if not line.startswith(("PP ", "INFO")):
                 btrace("ctl<", self._ctl_mode, line.strip()[:60])
             if line.startswith("T "):
@@ -2549,8 +2575,8 @@ class StrataEngine:
         return bool(getattr(self, "muse_engine", False) or (getattr(self, "info", None) or {}).get("arch") == "muse-glimmer")
 
     def _supports_byield(self) -> bool:
-        """#10851: strata-glimmer does not implement BYIELD and replies ERR unknown command."""
-        return not self._is_glimmer_engine()
+        """#10851: a strata-glimmer without request ids (INFO rid=1) does not implement BYIELD and replies ERR unknown command."""
+        return not self._is_glimmer_engine() or bool((getattr(self, "info", None) or {}).get("rid"))
 
     _side_note_said = False      # the "--parallel 2 keeps it" line is printed once per server run
 
@@ -2580,11 +2606,13 @@ class StrataEngine:
             return 0
 
     def _shorter_waiting(self, plen: int) -> bool:
-        """Give way to a prompt at most half as long that can use a slot (#656, #9741)."""
+        """Give way to a prompt at most half as long that can use a slot (#656, #9741). Not to a Glimmer picture request: it runs
+        only when every slot is free, and the part read keeps one."""
         with self.slot_cv:
             # Parking this read won't free a slot. A coalesced follower can be assigned one while waiting.
             free = not all(self.slot_busy)
-            return any(length * 2 <= plen and (free or parked or getattr(request, "_strata_preslot", None) is not None)
+            return any(length * 2 <= plen and not getattr(request, "_strata_runs_alone", False)
+                       and (free or parked or getattr(request, "_strata_preslot", None) is not None)
                        for length, _, _, _, request, parked in self.wait_lens)
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
@@ -2601,6 +2629,8 @@ class StrataEngine:
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
         has_muse_images = bool(getattr(self, "muse_engine", False) and (sampling or {}).get("strata_hy4_images"))
+        if has_muse_images:
+            cancel._strata_runs_alone = True
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
                                    hy4=getattr(self, "hy4_engine", False),
                                    inkling=getattr(self, "inkling_engine", False),
@@ -2684,9 +2714,25 @@ class StrataEngine:
                         with self.slot_cv:
                             if not any(self.slot_busy):
                                 break
+                            parked = any(e[5] for e in self.wait_lens)
+                        if parked and holding:
+                            # A read that gave way keeps its slot and needs the control lines to end: waiting for its slot
+                            # with them would never end.
+                            self.ctl.release()
+                            holding = False
+                        elif not parked and not holding:
+                            ok = yield from self._take_control(cancel, len(prompt))
+                            if not ok:
+                                return
+                            holding = True
+                            continue
+                        with self.slot_cv:
+                            self.slot_cv.notify_all()
                             wait_t = min(1.0, max(0.0, deadline - time.monotonic())) if deadline is not None else 1.0
                             self.slot_cv.wait(timeout=wait_t)
                         yield None
+                    if not holding:
+                        continue                            # every slot is free, but others may have the control lines: from the start
                     solo = True
                 elif getattr(self, "inkling_engine", False) and self.batch > 1:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
@@ -2713,7 +2759,7 @@ class StrataEngine:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self.progress, self.progress_ms, self.reused = None, 0, 0
                     self.prefill_tok_s_mean = None
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self._send(f"{self._with_rid(head)} {','.join(str(int(t)) for t in prompt)}")
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
@@ -2890,7 +2936,7 @@ class StrataEngine:
                         self._coalesce(cancel, prompt)
                     self.progress, self.progress_ms, self.reused = None, 0, 0
                     self.prefill_tok_s_mean = None
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self._send(f"{self._with_rid(head)} {','.join(str(int(t)) for t in prompt)}")
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
@@ -3531,7 +3577,9 @@ class StrataEngine:
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
             head = "GEN 0 prefill=1"
-        line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
+        id_text = ",".join(str(int(t)) for t in ids)      # (a bad id stays the request's own ValueError)
+        line = f"{self._with_rid(head)} {id_text}\n"
+        rid = self._rid_want                              # nothing is this request's before the engine repeated its id
         try:
             self.proc.stdin.write(line)
             self.proc.stdin.flush()
@@ -3585,6 +3633,10 @@ class StrataEngine:
                     raise self._engine_died(proc0)
                 heard = time.monotonic()                  # any line is output: T, PP, RESUME, INFO ...
                 beat = heard
+                if rid is not None:
+                    if self._is_rid(line, rid):
+                        rid = None
+                    continue
                 if stall_state:
                     stall_state.clear()
                 if line.startswith("T "):
