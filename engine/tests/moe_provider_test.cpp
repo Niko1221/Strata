@@ -63,7 +63,7 @@ int main() {
         CHECK(!accepts(other, {13000, Image::family120f, true}));
         CHECK(!accepts(other, {13000, Image::portable, true}));
     }
-    for (int cc : {52, 60, 61, 70, 75, 80, 86, 89, 90, 100, 103, 120, 121}) {
+    for (int cc : {52, 60, 61, 70, 75, 80, 86, 89, 90, 100, 103, 110, 120, 121}) {
         const auto p = snapshot({Backend::cuda, cc, limits, false}, {});
         CHECK(p.tuning != Tuning::unsupported);
         CHECK(p.dp4a == (cc >= 61));
