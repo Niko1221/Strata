@@ -1923,9 +1923,49 @@ bool run_window(const char* who, int type, const void* w1, size_t ws1, const voi
     return w2 != nullptr ? launch_type<true, 1>(type, nc_max, a, kMaxGridY, s) : launch_type<false, 1>(type, nc_max, a, kMaxGridY, s);
 }
 
+__device__ __forceinline__ float dual_q8_butterfly(float v) {
+    v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 16));
+    v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 8));
+    v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 4));
+    v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 2));
+    v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 1));
+    return v;
+}
+
+/// 0-ULP fused dual-matrix single-token Q8_0 GEMV (e.g., attn_q_a [1024] + attn_kv_a [576] = 1600 rows).
+/// Requires n_out0 % 2 == 0 so every warp stays cleanly inside either w0 or w1 (zero warp divergence, 0-ULP).
+__global__ void __launch_bounds__(64, 8) q8_1col_dual_nw2_k(
+    const char* __restrict__ w0, const char* __restrict__ w1, const char* __restrict__ x,
+    float* __restrict__ y0, float* __restrict__ y1, int K, int N0, int N1) {
+    constexpr int R = 2;
+    const int lane = threadIdx.x & 31;
+    const int row_all = (static_cast<int>(blockIdx.x) * 2 + (threadIdx.x >> 5)) * R;
+    if (row_all >= N0 + N1) return;
+    const bool is1 = (row_all >= N0);
+    const char* w = is1 ? w1 : w0;
+    float* y = is1 ? y1 : y0;
+    const int row0 = is1 ? (row_all - N0) : row_all;
+    const int N = is1 ? N1 : N0;
+    const int nb = K / 32;
+    const size_t rb = static_cast<size_t>(nb) * 34;
+    const char* wr[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) wr[r] = w + static_cast<size_t>(min(row0 + r, N - 1)) * rb;
+    float acc[R][1] = {{0.0f}, {0.0f}};
+    row_q8_0<1, R>(wr, nb, x, 0, K, 1, lane, acc);
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r][0] = dual_q8_butterfly(acc[r][0]);
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) if (row0 + r < N) y[row0 + r] = acc[r][0];
+    }
+}
+
 }  // namespace
 
 void mmvq_set_rows_per_warp(int r) { g_rows_override.store(r, std::memory_order_relaxed); }
+
+void prepare_decode_mv_device() {}
 
 bool mmvq_supported(int type) noexcept {
     return type == kTypeQ8_0 || type == 10 || type == 11 || type == kTypeQ4_K || type == 13 || type == kTypeQ6_K ||
@@ -1962,6 +2002,18 @@ std::size_t mmvq_weight_bytes(int type, int n_in, int n_out) {
 void mmvq(int type, const void* weights, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
     run_grouped("mmvq", type, weights, 0, nullptr, 0, x, 0, y, nullptr, n_in, n_out, 1, ncols, stream, nullptr,
                 kMaxGridY, true);
+}
+
+bool mmvq_dual_q8(const void* w0, const void* w1, const void* x, float* y0, float* y1,
+                  int n_in, int n_out0, int n_out1, void* stream) {
+    if (!w0 || !w1 || !x || !y0 || !y1 || !stream) return false;
+    if (n_in < 512 || (n_in & 31) != 0 || n_out0 <= 0 || n_out1 <= 0 || (n_out0 & 1) != 0) return false;
+    const int n_tot = n_out0 + n_out1;
+    const dim3 grid(static_cast<unsigned>((n_tot + 3) / 4), 1, 1);
+    q8_1col_dual_nw2_k<<<grid, 64, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const char*>(w0), static_cast<const char*>(w1), static_cast<const char*>(x),
+        y0, y1, n_in, n_out0, n_out1);
+    return true;
 }
 
 bool mmvq_pair(int type, const void* w1, const void* w2, const void* x, float* y1, float* y2, int n_in, int n_out,

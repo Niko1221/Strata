@@ -160,6 +160,11 @@ void rms_norm_quantize_act(const float* x, const float* w, float* out_f32, void*
                    (long long) cols, act_row_size((int) cols), row_dsz((int) cols), eps);
 }
 
+void rms_norm_quant_block(const float* x, const float* w, float* out_f32, void* out_q8,
+                          std::int64_t rows, std::int64_t cols, float eps, void* stream) {
+    rms_norm_quantize_act(x, w, out_f32, out_q8, rows, cols, eps, stream);
+}
+
 void rms_norm_strided(const float* x, const float* w, float* out, std::int64_t rows, std::int64_t cols,
                       std::int64_t group_rows, std::int64_t src_group_stride_elems,
                       std::int64_t dst_group_stride_elems, float eps, void* stream) {

@@ -59,6 +59,10 @@ bool fused_launch_enabled() noexcept;
 void rms_norm_quantize_act(const float* x, const float* w, float* out_f32, void* out_q8,
                            std::int64_t rows, std::int64_t cols, float eps, void* stream);
 
+/// Alias for PeerDenseTP / Wave 8 callers (`rms_norm_quant_block` == `rms_norm_quantize_act`, 0-ULP identical).
+void rms_norm_quant_block(const float* x, const float* w, float* out_f32, void* out_q8,
+                          std::int64_t rows, std::int64_t cols, float eps, void* stream);
+
 /// Strided RMS norm over `rows` rows of `cols` floats arranged in contiguous groups of `group_rows` rows, where
 /// consecutive groups are separated by `src_group_stride_elems` (input) and `dst_group_stride_elems` (output) floats.
 /// 0-ULP bit-exact with per-group `rms_norm_block` calls.

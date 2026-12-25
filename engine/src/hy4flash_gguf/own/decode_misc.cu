@@ -43,38 +43,79 @@ void need_stream(const char* who, const void* stream) {
 
 // ------------------------------------------------------------------ activation quantisers
 
-template <bool VEC>
-__global__ void quant_k(const float* x, char* out, long long n_blocks, int nb, int K, size_t row, size_t dsz) {
-    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+// Warp-per-block (32 lanes = 1 Q8_1 block, 4 warps/block): 100% coalesced, zero stack spill, 0-ULP bit-exact.
+__global__ void __launch_bounds__(128) quant_warp_k(
+    const float* __restrict__ x, char* __restrict__ out,
+    long long n_blocks, int nb, int K, size_t row, size_t dsz) {
+    const long long i = ((long long) blockIdx.x << 2) + (threadIdx.x >> 5);
     if (i >= n_blocks) return;
-    float v[32];
-    load32<VEC>(x + i * 32, v);
-    store_dec_block(out, i, nb, K, row, dsz, v);
+    const int lane = threadIdx.x & 31;
+    const float v = __ldg(x + (i << 5) + lane);
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const bool live = amax >= kActFlush;
+    const float id = live ? __fdiv_rn(127.0f, amax) : 0.0f;
+    float rf = round_half_away_dev(__fmul_rn(v, id));
+    rf = fminf(127.0f, fmaxf(-127.0f, rf));
+    const int qi = static_cast<int>(rf);
+    int sum_q = qi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum_q += __shfl_xor_sync(0xffffffffu, sum_q, o);
+    const long long col = i / nb;
+    const long long b = i - col * nb;
+    char* dst = out + (size_t) col * row;
+    dst[(b << 5) + lane] = static_cast<char>(qi);
+    if (lane == 0) {
+        const float d = live ? __fdiv_rn(amax, 127.0f) : 0.0f;
+        reinterpret_cast<float*>(dst + K)[b] = d;
+        reinterpret_cast<float*>(dst + K + dsz)[b] = __fmul_rn(d, static_cast<float>(sum_q));
+    }
 }
 
 // own_silu: the exponential shared with the CPU expert rows (own/swiglu_math.hpp), so that both quantise the same h
 __device__ __forceinline__ float silu_dev(float g) { return own_silu(g); }
 
 /// CLAMP: gate bounded above by `limit` only, up at both ends. MASKED: columns with mask[col] < 0 are skipped.
-template <bool VEC, bool CLAMP, bool MASKED>
-__global__ void swiglu_quant_k(const float* gate, const float* up, char* out, long long n_blocks, int blocks_per_col, int K, size_t row, size_t dsz,
-                               float limit, const int32_t* mask) {
-    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+/// Warp-per-block (32 lanes = 1 Q8_1 block, 4 warps/block): 32x parallel silu, 0 stack spill, 0-ULP bit-exact.
+template <bool CLAMP, bool MASKED>
+__global__ void __launch_bounds__(128) swiglu_quant_warp_k(
+    const float* __restrict__ gate, const float* __restrict__ up, char* __restrict__ out,
+    long long n_blocks, int blocks_per_col, int K, size_t row, size_t dsz, float limit, const int32_t* __restrict__ mask) {
+    const long long i = ((long long) blockIdx.x << 2) + (threadIdx.x >> 5);
     if (i >= n_blocks) return;
-    if (MASKED && mask[i / blocks_per_col] < 0) return;
-    float g[32], u[32], h[32];
-    load32<VEC>(gate + i * 32, g);
-    load32<VEC>(up + i * 32, u);
-#pragma unroll
-    for (int e = 0; e < 32; ++e) {
-        float ge = g[e], ue = u[e];
-        if (CLAMP) {
-            ge = fminf(ge, limit);
-            ue = fminf(fmaxf(ue, -limit), limit);
-        }
-        h[e] = __fmul_rn(silu_dev(ge), ue);
+    const long long col = i / blocks_per_col;
+    if constexpr (MASKED) {
+        if (mask[col] < 0) return;
     }
-    store_dec_block(out, i, blocks_per_col, K, row, dsz, h);
+    const int lane = threadIdx.x & 31;
+    const long long idx = (i << 5) + lane;
+    float ge = __ldg(gate + idx);
+    float ue = __ldg(up + idx);
+    if constexpr (CLAMP) {
+        ge = fminf(ge, limit);
+        ue = fminf(fmaxf(ue, -limit), limit);
+    }
+    const float v = __fmul_rn(silu_dev(ge), ue);
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const bool live = amax >= kActFlush;
+    const float id = live ? __fdiv_rn(127.0f, amax) : 0.0f;
+    float rf = round_half_away_dev(__fmul_rn(v, id));
+    rf = fminf(127.0f, fmaxf(-127.0f, rf));
+    const int qi = static_cast<int>(rf);
+    int sum_q = qi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum_q += __shfl_xor_sync(0xffffffffu, sum_q, o);
+    const long long b = i - col * blocks_per_col;
+    char* dst = out + (size_t) col * row;
+    dst[(b << 5) + lane] = static_cast<char>(qi);
+    if (lane == 0) {
+        const float d = live ? __fdiv_rn(amax, 127.0f) : 0.0f;
+        reinterpret_cast<float*>(dst + K)[b] = d;
+        reinterpret_cast<float*>(dst + K + dsz)[b] = __fmul_rn(d, static_cast<float>(sum_q));
+    }
 }
 
 bool aligned16(const void* a, const void* b = nullptr) {
@@ -90,10 +131,8 @@ void swiglu_launch(const char* who, const float* gate, const float* up, void* ou
     const auto s = static_cast<cudaStream_t>(stream);
     auto* o = static_cast<char*>(out);
     const size_t row = act_row_size(n_in), dsz = row_dsz(n_in);
-    if (aligned16(gate, up))
-        swiglu_quant_k<true, CLAMP, MASKED><<<grid_for(nb), kThreads, 0, s>>>(gate, up, o, nb, n_in / 32, n_in, row, dsz, limit, mask);
-    else
-        swiglu_quant_k<false, CLAMP, MASKED><<<grid_for(nb), kThreads, 0, s>>>(gate, up, o, nb, n_in / 32, n_in, row, dsz, limit, mask);
+    const unsigned grid = static_cast<unsigned>(std::max<long long>(1, (nb + 3) / 4));
+    swiglu_quant_warp_k<CLAMP, MASKED><<<grid, 128, 0, s>>>(gate, up, o, nb, n_in / 32, n_in, row, dsz, limit, mask);
 }
 
 // ------------------------------------------------------------------ expert combine
@@ -476,10 +515,8 @@ void quantize_act(const float* x, void* out, int n_in, int ncols, void* stream) 
     if (n_in <= 0 || n_in % 32 != 0 || ncols < 1) throw std::invalid_argument("quantize_act: n_in must be a positive multiple of 32");
     const long long nb = (long long) ncols * (n_in / 32);
     const auto s = static_cast<cudaStream_t>(stream);
-    if (aligned16(x))
-        quant_k<true><<<grid_for(nb), kThreads, 0, s>>>(x, static_cast<char*>(out), nb, n_in / 32, n_in, act_row_size(n_in), row_dsz(n_in));
-    else
-        quant_k<false><<<grid_for(nb), kThreads, 0, s>>>(x, static_cast<char*>(out), nb, n_in / 32, n_in, act_row_size(n_in), row_dsz(n_in));
+    const unsigned grid = static_cast<unsigned>(std::max<long long>(1, (nb + 3) / 4));
+    quant_warp_k<<<grid, 128, 0, s>>>(x, static_cast<char*>(out), nb, n_in / 32, n_in, act_row_size(n_in), row_dsz(n_in));
 }
 
 void swiglu_quantize_act(const float* gate, const float* up, void* out, int n_in, int ncols, void* stream) {
