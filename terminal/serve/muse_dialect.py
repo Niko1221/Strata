@@ -74,8 +74,8 @@ EFFORT = {"none": "low", "off": "low", "minimal": "low", "disabled": "low", "fal
           "max": "xhigh", "maximum": "xhigh"}
 OFF_KWARGS = {"reasoning_effort": "low"}
 # What closes the reasoning channel and opens the answer channel when its budget is spent.
-WRAP_UP = EOM + LEAD + "user" + MSG
-WRAP_UP_SHORT = WRAP_UP
+WRAP_UP = EOM + _START + LEAD + "user" + MSG
+WRAP_UP_SHORT = EOM + LEAD + "user" + MSG
 
 
 def effort_kwargs(value) -> dict:
