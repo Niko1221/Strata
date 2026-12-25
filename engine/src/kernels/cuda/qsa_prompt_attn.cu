@@ -6141,8 +6141,7 @@ std::atomic<bool> g_wmma_failed{false};
 // FP32 kernel: FP32-level, not bitwise); the exact form keeps the FP32 kernel.  A STRATA_HIP_WMMA the user set wins.
 int pa_halo_mode(int dev) {
     static const int env = [] {
-        const char* e = std::getenv("STRATA_HALO_Q4");
-        if (!strata::core::halo_env_truthy(e)) return 0;
+        if (!strata::core::halo_q4_requested()) return 0;
         const char* x = std::getenv("STRATA_HALO_Q4_EXACT");
         return strata::core::halo_env_truthy(x) ? 1 : 2;
     }();
