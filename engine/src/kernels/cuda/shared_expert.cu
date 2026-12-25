@@ -1938,10 +1938,18 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_mmvq_il(nw.gate_type, nw.gate_data, x_q8_1, nw.q8_1_il, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq_il(nw.up_type, nw.up_data, x_q8_1, nw.q8_1_il, up, (int) n_embd, (int) n_ff, n_tok, stream);
     } else if (!(nw.gate_type == 8 && nw.up_type == 8 &&
-                 native_q8_0_tc_exact_v2_multi(x_q8_1, (int) n_embd, n_tok,
-                                               nw.gate_data, gate, (int) n_ff,
-                                               nw.up_data, up, (int) n_ff,
-                                               nullptr, nullptr, 0, stream)) &&
+                 (
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && (STRATA_VERIFY_MAX_T > 16)
+                  (n_tok > 16 && n_tok <= 32 &&
+                   native_t32_dense_exact_q8_multi(x_q8_1, (int) n_embd, n_tok,
+                                                   nw.gate_data, gate, (int) n_ff,
+                                                   nw.up_data, up, (int) n_ff,
+                                                   nullptr, nullptr, 0, stream)) ||
+#endif
+                  native_q8_0_tc_exact_v2_multi(x_q8_1, (int) n_embd, n_tok,
+                                                nw.gate_data, gate, (int) n_ff,
+                                                nw.up_data, up, (int) n_ff,
+                                                nullptr, nullptr, 0, stream))) &&
                !((pair
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
                   || ((strata::core::r9700_q4_mmvq_lds() || strata::core::kqp_amd_dec()) && n_tok <= 16)

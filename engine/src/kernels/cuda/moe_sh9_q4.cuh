@@ -4,7 +4,7 @@
 // Copyright (c) 2026 Strata contributors
 //
 // Folds the layer's Q8_0 shared expert (ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp; 40/40 layers on Qwen4-35B-A3B
-// UD-Q4_K_XL) into the routed MoE's two PDL launches at blockIdx.y == 0 (Wave 1, zero tail straggler):
+// UD-Q4_K_XL and NVFP4) into the routed MoE's two PDL launches at blockIdx.y == 0 (Wave 1, zero tail straggler):
 //   - Eliminates 4 low-occupancy shared-expert kernel launches (gate 32 CTAs, up 32 CTAs, swiglu_q8_1 16 CTAs,
 //     down 128 CTAs) + 1 redundant native_quantize_q8_1 + 2 sh_cs_ cross-stream event syncs per layer (= 200 launches
 //     + 80 stream forks/joins per verify step).
@@ -40,7 +40,7 @@ __device__ __forceinline__ int8_t sh9_q8_1_quant_fast(float xi, float d, float a
 
 // Launch 1: GU + SwiGLU + Q8_1 with 9th-route Q8_0 shared expert at blockIdx.y == 0.
 // Split-out parameters (no unused sh_down/sh_out) keep live register pressure <= 64 with STACK: 0!
-template<int TG>
+template<int TG, bool NVFP4_FAST = false>
 __global__ void __launch_bounds__(512, 2) native_gu_fused_sh9_kernel(const unsigned long long* grp_ptr_,
                                                                      const int32_t* grp_start_,
                                                                      const int32_t* n_groups_,
@@ -176,6 +176,7 @@ __global__ void __launch_bounds__(512, 2) native_gu_fused_sh9_kernel(const unsig
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     if (e0 >= e1) return;
     using F = Fmt<TG>;
+    constexpr bool kLoadFast = (TG == 40 && NVFP4_FAST);
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
     const int nb = 2048 / F::qk;
     const int n_items = nb * F::ipb;
@@ -198,33 +199,75 @@ __global__ void __launch_bounds__(512, 2) native_gu_fused_sh9_kernel(const unsig
             const uint8_t* w1 = wrow(i1);
             auto pass = [&](auto ntc) {
                 constexpr int NTC = decltype(ntc)::value;
-                float s0[NTC], s1[NTC];
-#pragma unroll
-                for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
-                for (int k = lane; k < n_items; k += 32) {
-                    const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                if constexpr (TG == 40) {
+                    // Process row i0 and row i1 sequentially so live float accumulators stay NTC (REG<=64, STACK:0).
                     {
-                        const auto rw0 = Split<TG>::template load<false>(w0, kbx, iqs, nullptr);
+                        float s0[NTC];
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) s0[j] = 0.0f;
+                        for (int k = lane; k < n_items; k += 32) {
+                            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                            const auto rw0 = Split<TG>::template load<kLoadFast>(w0, kbx, iqs, nullptr);
+#pragma unroll
+                            for (int j = 0; j < NTC; ++j) {
+                                const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
+                                s0[j] += Split<TG>::apply(rw0, xk, iqs);
+                            }
+                        }
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) {
-                            const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
-                            s0[j] += Split<TG>::apply(rw0, xk, iqs);
+                            const float a = warp_sum(s0[j]);
+                            if (lane == 0) res[j][i0] = a;
                         }
                     }
                     {
-                        const auto rw1 = Split<TG>::template load<false>(w1, kbx, iqs, nullptr);
+                        float s1[NTC];
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) s1[j] = 0.0f;
+                        for (int k = lane; k < n_items; k += 32) {
+                            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                            const auto rw1 = Split<TG>::template load<kLoadFast>(w1, kbx, iqs, nullptr);
+#pragma unroll
+                            for (int j = 0; j < NTC; ++j) {
+                                const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
+                                s1[j] += Split<TG>::apply(rw1, xk, iqs);
+                            }
+                        }
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) {
-                            const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
-                            s1[j] += Split<TG>::apply(rw1, xk, iqs);
+                            const float b = warp_sum(s1[j]);
+                            if (lane == 0) res[j][i1] = b;
                         }
                     }
-                }
+                } else {
+                    float s0[NTC], s1[NTC];
 #pragma unroll
-                for (int j = 0; j < NTC; ++j) {
-                    const float a = warp_sum(s0[j]);
-                    const float b = warp_sum(s1[j]);
-                    if (lane == 0) { res[j][i0] = a; res[j][i1] = b; }
+                    for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
+                    for (int k = lane; k < n_items; k += 32) {
+                        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                        {
+                            const auto rw0 = Split<TG>::template load<kLoadFast>(w0, kbx, iqs, nullptr);
+#pragma unroll
+                            for (int j = 0; j < NTC; ++j) {
+                                const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
+                                s0[j] += Split<TG>::apply(rw0, xk, iqs);
+                            }
+                        }
+                        {
+                            const auto rw1 = Split<TG>::template load<kLoadFast>(w1, kbx, iqs, nullptr);
+#pragma unroll
+                            for (int j = 0; j < NTC; ++j) {
+                                const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
+                                s1[j] += Split<TG>::apply(rw1, xk, iqs);
+                            }
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const float a = warp_sum(s0[j]);
+                        const float b = warp_sum(s1[j]);
+                        if (lane == 0) { res[j][i0] = a; res[j][i1] = b; }
+                    }
                 }
             };
             switch (cn) {
@@ -236,8 +279,14 @@ __global__ void __launch_bounds__(512, 2) native_gu_fused_sh9_kernel(const unsig
         }
         __syncthreads();
         if (warp < cn) {
-            const float gg = res[warp][lane];
-            const float uu = res[warp][32 + lane];
+            float gg = res[warp][lane];
+            float uu = res[warp][32 + lane];
+            if constexpr (TG == 40) {
+                if (L.tail_off) {
+                    gg *= ld_tail_f32(blob, L.tail_off, 0);
+                    uu *= ld_tail_f32(blob, L.tail_off, 1);
+                }
+            }
             const float xi = __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
             float amax = fabsf(xi), sum = xi;
 #pragma unroll
@@ -256,7 +305,7 @@ __global__ void __launch_bounds__(512, 2) native_gu_fused_sh9_kernel(const unsig
 }
 
 // Launch 2: Down projection with 9th-route Q8_0 shared expert at blockIdx.y == 0.
-template<int TD>
+template<int TD, bool NVFP4_FAST = false>
 __global__ void __launch_bounds__(512, 2) native_down_lds_sh9_kernel(const unsigned long long* grp_ptr_,
                                                                      const int32_t* grp_start_,
                                                                      const int32_t* n_groups_,
@@ -364,6 +413,62 @@ __global__ void __launch_bounds__(512, 2) native_down_lds_sh9_kernel(const unsig
     if (e0 >= e1) return;
     using F = Fmt<TD>;
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+    if constexpr (TD == 40) {
+        // NVFP4 down (n_ff = 512 -> n_items = 16): 64 sub-warps x 8 lanes = 512 threads, 1 pass for all 64 rows,
+        // 100% active lanes, 1 Split<40>::W live at once -> REG <= 64, STACK: 0, 0-ULP bit-exact to row_dot_20_sub8.
+        const int sub_row = tid >> 3;   // 0..63
+        const int slane = tid & 7;      // 0..7
+        const int r = (int) blockIdx.x * 64 + sub_row;
+        const uint8_t* w = blob + L.down_off + (size_t) r * L.d_row;
+        for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
+            const int cn = min(LDS_NT, e1 - c0);
+            __syncthreads();
+            {
+                const int* src = reinterpret_cast<const int*>(hq + (size_t) c0 * hb);
+                const int total_ints = cn * hb * 9;
+                for (int i = tid; i < total_ints; i += NT) sh_raw[i] = src[i];
+            }
+            __syncthreads();
+            auto pass8 = [&](auto ntc) {
+                constexpr int NTC = decltype(ntc)::value;
+                float s[NTC];
+                {
+                    const int k = slane;
+                    const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                    const auto rw = Split<40>::template load<NVFP4_FAST>(w, kbx, iqs, nullptr);
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const block_q8_1* xk = s_hq + (size_t) j * hb + kbx * (F::qk / 32);
+                        s[j] = __fadd_rn(0.0f, Split<40>::apply(rw, xk, iqs));
+                    }
+                }
+                {
+                    const int k = slane + 8;
+                    const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                    const auto rw = Split<40>::template load<NVFP4_FAST>(w, kbx, iqs, nullptr);
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const block_q8_1* xk = s_hq + (size_t) j * hb + kbx * (F::qk / 32);
+                        s[j] = __fadd_rn(s[j], Split<40>::apply(rw, xk, iqs));
+                    }
+                }
+                const float sd = L.tail_off ? ld_tail_f32(blob, L.tail_off, 2) : 1.0f;
+#pragma unroll
+                for (int j = 0; j < NTC; ++j) {
+                    float v = s[j];
+#pragma unroll
+                    for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                    if (slane == 0) out[(size_t) ent_dst[c0 + j] * 2048 + r] = v * sd;
+                }
+            };
+            switch (cn) {
+                case 1: pass8(std::integral_constant<int, 1>{}); break;
+                case 2: pass8(std::integral_constant<int, 2>{}); break;
+                case 3: pass8(std::integral_constant<int, 3>{}); break;
+                default: pass8(std::integral_constant<int, 4>{}); break;
+            }
+        }
+    } else {
     const int nb = 512 / F::qk;
     const int n_items = nb * F::ipb;
     for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
@@ -415,7 +520,13 @@ __global__ void __launch_bounds__(512, 2) native_down_lds_sh9_kernel(const unsig
             }
         }
     }
+    }
 #endif
+}
+
+inline bool moe_sh9_nvfp4_enabled() {
+    const char* v = std::getenv("STRATA_NVFP4_SH9");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 
 inline bool moe_sh9_type_ok(int ty) {

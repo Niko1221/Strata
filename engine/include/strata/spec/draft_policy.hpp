@@ -272,6 +272,8 @@ public:
     int explore_lookup(int cap) const;
     /// Start the learning stretch again: the learner's samples and the forced-round counts.
     void reset_learning();
+    /// Clear per-request lookup and chained-lookup acceptance EMAs while keeping all timing/calibration tables intact.
+    void reset_lookup_ema();
     /// The largest allowed window size (the table is written up to it).
     int top_size() const { return fit(max_t_); }
     /// How long the engine has been busy (seconds since its last pause of CostLearner::kIdleS), as the caller measures it, for the round

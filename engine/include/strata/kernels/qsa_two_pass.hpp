@@ -89,6 +89,53 @@ STRATA_TP_HD inline void coefficients_f16(double a, double c, double& P, double&
     Q = ((1.0 + 3.0 * kG3) * c + (kG1F16 + kG3) * a) * kSlack;
 }
 
+/// Exact binary32 round-UP constants for STRATA_SELECT_F16_FP32_NORM=1 (zero FP64 instructions on device).
+constexpr float kF16CoeffPaRu = 0x1.00521ep+0f;   ///< ceil_f32((1 + 3 * kG3) * kSlack)
+constexpr float kF16CoeffPcRu = 0x1.005828p+1f;   ///< ceil_f32((2 + 8 * kG3) * kSlack)
+constexpr float kF16CoeffQaRu = 0x1.024080p-13f;  ///< ceil_f32((kG1F16 + kG3) * kSlack) (exact in binary32)
+static_assert((double) kF16CoeffPaRu >= (1.0 + 3.0 * kG3) * kSlack, "kF16CoeffPaRu must upper-bound exact coeff");
+static_assert((double) kF16CoeffPcRu >= (2.0 + 8.0 * kG3) * kSlack, "kF16CoeffPcRu must upper-bound exact coeff");
+static_assert((double) kF16CoeffQaRu >= (kG1F16 + kG3) * kSlack, "kF16CoeffQaRu must upper-bound exact coeff");
+
+/// Pure-FP32 directed-rounding upper bound on coefficients_f16(a, c) for non-negative a, c.
+/// Guarantees P >= P_exact and Q >= Q_exact with zero FP64 instructions; non-finite/overflow inputs produce +inf.
+STRATA_TP_HD inline void coefficients_f16_f32_ru(float a, float c, float& P, float& Q) {
+#if defined(__CUDA_ARCH__)
+    P = __fmaf_ru(kF16CoeffPaRu, a, __fmul_ru(kF16CoeffPcRu, c));
+    Q = __fmaf_ru(kF16CoeffPaRu, c, __fmul_ru(kF16CoeffQaRu, a));
+#else
+    auto f32_ru_nonneg = [](double x, double err = 0.0) -> float {
+        if (!(x <= 3.4028234663852886e+38)) {
+            const uint32_t inf_b = 0x7f800000u;
+            float inf_f;
+            std::memcpy(&inf_f, &inf_b, 4);
+            return inf_f;
+        }
+        if (x < 0.0 || (x == 0.0 && err <= 0.0)) return 0.0f;
+        float f = (float) x;
+        if ((double) f < x || ((double) f == x && err > 0.0)) {
+            uint32_t b;
+            std::memcpy(&b, &f, 4);
+            ++b;
+            std::memcpy(&f, &b, 4);
+        }
+        return f;
+    };
+    auto f32_fma_ru_nonneg = [&](float x, float y, float z) -> float {
+        const double p = (double) x * (double) y;   // exact in binary64 (24+24 <= 53 bits)
+        const double dz = (double) z;
+        const double s = p + dz;
+        const double bb = s - p;
+        const double err = (p - (s - bb)) + (dz - bb);
+        return f32_ru_nonneg(s, err);
+    };
+    const float pc = f32_ru_nonneg((double) kF16CoeffPcRu * (double) c);
+    const float qa = f32_ru_nonneg((double) kF16CoeffQaRu * (double) a);
+    P = f32_fma_ru_nonneg(kF16CoeffPaRu, a, pc);
+    Q = f32_fma_ru_nonneg(kF16CoeffPaRu, c, qa);
+#endif
+}
+
 /// qsa_select.cu's order_key: the float's order as an unsigned key (NaN lowest, -0 as +0).
 STRATA_TP_HD inline uint32_t order_key_host(float s) {
     const float v = s + 0.0f;

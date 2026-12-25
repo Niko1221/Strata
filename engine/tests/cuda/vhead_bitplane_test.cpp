@@ -65,14 +65,19 @@ void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench)
         }
     }
 
-    // Plant clear peaked target rows for tokens 0..15 (matching realistic LLM softmax peaks) + near-ties!
-    std::vector<float> h_x((size_t) 16 * (size_t) n_in);
+    // Plant clear peaked target rows for tokens 0..MAX_TEST_T-1 (matching realistic LLM softmax peaks) + near-ties!
+#if defined(STRATA_VERIFY_MAX_T) && STRATA_VERIFY_MAX_T > 16
+    constexpr int MAX_TEST_T = 64;
+#else
+    constexpr int MAX_TEST_T = 16;
+#endif
+    std::vector<float> h_x((size_t) MAX_TEST_T * (size_t) n_in);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     for (float& v : h_x) v = nd(rng);
 
-    // Plant realistic positive correlation on all 16 tokens when benchmarking (realistic LLM softmax peaks);
+    // Plant realistic positive correlation on all tokens when benchmarking (realistic LLM softmax peaks);
     // in fast parity mode leave 25% of tokens completely unplanted to exercise the overflow fallback too!
-    for (int t = 0; t < 16; ++t) {
+    for (int t = 0; t < MAX_TEST_T; ++t) {
         if (!bench && (t % 4 == 3)) continue;
         const int target = (t * 7919 + 137) % n_out;
         if (ggml_type == 8) {
@@ -122,9 +127,9 @@ void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench)
     int32_t* d_out = nullptr;
     ck(cudaMalloc(&d_w, w_bytes), "malloc w");
     ck(cudaMalloc(&d_x, h_x.size() * sizeof(float)), "malloc x");
-    ck(cudaMalloc(&d_xq, 2u * strata::kernels::native_q8_1_bytes(n_in, 8)), "malloc xq");
-    ck(cudaMalloc(&d_logits, (size_t) 16 * (size_t) n_out * sizeof(float)), "malloc logits");
-    ck(cudaMalloc(&d_out, 16 * sizeof(int32_t)), "malloc out");
+    ck(cudaMalloc(&d_xq, (size_t) (MAX_TEST_T / 8) * strata::kernels::native_q8_1_bytes(n_in, 8)), "malloc xq");
+    ck(cudaMalloc(&d_logits, (size_t) MAX_TEST_T * (size_t) n_out * sizeof(float)), "malloc logits");
+    ck(cudaMalloc(&d_out, (size_t) MAX_TEST_T * sizeof(int32_t)), "malloc out");
 
     ck(cudaMemcpy(d_w, h_w.data(), w_bytes, cudaMemcpyHostToDevice), "H2D w");
     ck(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D x");
@@ -138,7 +143,11 @@ void test_type(int ggml_type, const char* name, int n_in, int n_out, bool bench)
         std::exit(1);
     }
 
+#if defined(STRATA_VERIFY_MAX_T) && STRATA_VERIFY_MAX_T > 16
+    for (int T : {1, 4, 8, 16, 17, 32, 64}) {
+#else
     for (int T : {1, 4, 8, 16}) {
+#endif
         // Quantize in <=8-col slices (native_quantize_q8_1 caps at STRATA_VERIFY_MAX_T = 8 in default CUDA builds)
         for (int t0 = 0; t0 < T; t0 += 8) {
             const int nt = std::min(8, T - t0);

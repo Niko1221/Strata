@@ -13,6 +13,8 @@
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/prefill/moe_mmq.hpp"
+#endif
+#if !defined(__HIPCC__) || defined(STRATA_PREFILL_MMQ)
 #include "strata/kernels/native_mmvq.hpp"   // native_q8_0_is_inplace
 #endif
 
@@ -1154,27 +1156,30 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     return true;
 }
 
-#ifdef STRATA_RTX30_CUDA
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
 void Gemm::invalidate_x_cache() {
     ++x_epoch_;
+#ifdef STRATA_RTX30_CUDA
     q81_x_ = nullptr;
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#endif  // STRATA_RTX30_CUDA
     w8a8_x_ptr_ = nullptr;
-#endif
-#if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
+#if defined(STRATA_CUBLASLT_MXFP8)
+#ifdef STRATA_RTX30_CUDA
     if (ampere_i8_state_) {
         static_cast<strata::prefill::ampere_i8::State*>(ampere_i8_state_)->invalidate_x();
     }
+#endif  // STRATA_RTX30_CUDA
+    if (mxfp8_state_) {
+        static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_)->invalidate_x();
+    }
 #endif
 }
+#endif
 
-#endif  // STRATA_RTX30_CUDA
 void Gemm::set_stream(void* stream, void* side_override) {
     stream_ = stream;
     side_stream_override_ = side_override;
-#ifdef STRATA_RTX30_CUDA
     invalidate_x_cache();
-#endif  // STRATA_RTX30_CUDA
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     if (handle_ != nullptr) {
         auto h = (cublasHandle_t) handle_;
@@ -1190,9 +1195,7 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
     scratch_elems_ = scratch_elems;
     workspace_ = workspace;
     ws_bytes_ = ws_bytes;
-#ifdef STRATA_RTX30_CUDA
     invalidate_x_cache();
-#endif  // STRATA_RTX30_CUDA
     cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes);
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     if (hipblaslt_state_) {
@@ -2252,7 +2255,9 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
 #endif
 #if !defined(__HIPCC__)
-    if (strata::prefill::dense_dp4a::try_run(X, ggml_type, W_blocks, Y, T, N, K, ldy, beta, ldx,
+    const bool q8_inplace = (ggml_type == 8) && strata::kernels::native_q8_0_is_inplace(W_blocks);
+    if (!q8_inplace &&
+        strata::prefill::dense_dp4a::try_run(X, ggml_type, W_blocks, Y, T, N, K, ldy, beta, ldx,
                                              scratch_, scratch_elems_, stream_)) {
         if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
         return;
@@ -2260,7 +2265,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
 #endif
 #if !defined(__HIPCC__)
     if (ggml_type == 40 && (ldx == 0 || ldx == K) &&
-        strata::prefill::dense_fp4_tc::gemm_f16_nvfp4(X, W_blocks, Y, T, N, K, ldy, beta, stream_)) {
+        strata::prefill::dense_fp4_tc::gemm_f16_nvfp4(X, W_blocks, Y, T, N, K, ldy, beta, stream_, 1.0f)) {
         return;
     }
 #endif
@@ -2289,9 +2294,12 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             c->used_scratch = true;
             return true;
         };
+        // In-place Q8_0 SoA weights have split qs/d planes, not raw 34B blocks: pass w_type=-8 to skip
+        // raw-block direct_dequant_to_mxfp8 and dequant via dequant_f16 (which reads SoA planes directly).
+        const int mxfp8_w_type = q8_inplace ? -8 : ggml_type;
         if (ms->init(workspace_, ws_bytes_) &&
-            ms->run_16(X, false, W_blocks, ggml_type, nullptr, false, Y, T, N, K, ldy, beta, (cudaStream_t) stream_,
-                       deq_fn, &dctx, scratch_)) {
+            ms->run_16(X, false, W_blocks, mxfp8_w_type, nullptr, false, Y, T, N, K, ldy, beta, (cudaStream_t) stream_,
+                       deq_fn, &dctx, scratch_, x_epoch_)) {
             if (dctx.used_scratch && dctx.side_free)
                 (void) cudaEventRecord((cudaEvent_t) dctx.side_free, (cudaStream_t) stream_);
             return;
@@ -2309,7 +2317,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 const char* v = std::getenv("STRATA_RTX30_Q4_PF_DENSE_MODE");
                 return v != nullptr && std::strcmp(v, "block32") == 0;
             }();
-            if (use_b32 && strata::kernels::dense_i8_tc_type_ok(ggml_type)) {
+            if (use_b32 && !q8_inplace && strata::kernels::dense_i8_tc_type_ok(ggml_type)) {
                 const size_t need_bytes = strata::kernels::dense_i8_tc_prefill_scratch_bytes(T, K);
                 constexpr size_t kMaxQ81Cache = 80ull << 20;   // fits T=32K, K=2048 (72 MiB) & T=16K, K=4096 (72 MiB)!
                 if (need_bytes > 0 && need_bytes <= kMaxQ81Cache) {
@@ -2382,7 +2390,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                     bool ok = false;
                     if (dm == strata::prefill::ampere_i8::DenseMode::Int8 ||
                         dm == strata::prefill::ampere_i8::DenseMode::Hybrid) {
-                        if (ggml_type == 8 && (K & 31) == 0 && ((uintptr_t) W_blocks & 1u) == 0) {
+                        if (ggml_type == 8 && !q8_inplace && (K & 31) == 0 && ((uintptr_t) W_blocks & 1u) == 0) {
                             ok = as->run_i8(X, false, x_epoch_, W_blocks, nullptr, false, Y, T, N, K, ldy, beta,
                                             (cudaStream_t) stream_);
                         } else if (N * K <= scratch_elems_) {
@@ -2490,7 +2498,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         float* x_sc_ptr = nullptr;
         constexpr size_t kMaxW8A8XCache = 48ull << 20;
         if (x_need <= kMaxW8A8XCache) {
-#ifdef STRATA_RTX30_CUDA
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
             const uint64_t cur_epoch = x_epoch_;
 #else
             const uint64_t cur_epoch = 0;

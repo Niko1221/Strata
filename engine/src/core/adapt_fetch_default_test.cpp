@@ -86,18 +86,18 @@ int main() {
                  "STRATA_BATCH_SLOT_RUNS", "STRATA_DF_PLE",
                  "STRATA_PF_MXFP8", "STRATA_PF_MXFP8_MOE", "STRATA_PF_MXFP8_IQD", "STRATA_PF_R16",
                  "STRATA_PF_FUSE_INJECT", "STRATA_PF_MXFP8_HCDOWN", "STRATA_PF_DM16", "STRATA_PF_FUSE_COMBINE_WRITE",
-                 "STRATA_DF_PDL"}) {
+                 "STRATA_DF_PDL", "STRATA_PF_OWN_CHUNK", "STRATA_PF_GDN_DOUBLE_STAGE"}) {
             unset(k);
         }
     };
 
 #ifdef STRATA_Q4_OPT
     constexpr size_t kSm120Base = 27;      // 20 base + Q4_D_PDL + SMALL_UNR + 5 nv8211_main_card_flag defaults
-    constexpr size_t kSm120BigExtra = 9;   // 9 BW_BIG MXFP8/PDL entries on > 16 GiB / BW_BIG
+    constexpr size_t kSm120BigExtra = 10;  // 9 BW_BIG MXFP8/PDL entries + STRATA_PF_OWN_CHUNK on > 16 GiB / BW_BIG (cudart=0)
     constexpr size_t kSm121Base = 19;      // 17 base + Q4_D_PDL + SMALL_UNR
 #else
     constexpr size_t kSm120Base = 20;
-    constexpr size_t kSm120BigExtra = 9;   // 9 BW_BIG MXFP8/PDL entries on > 16 GiB / BW_BIG
+    constexpr size_t kSm120BigExtra = 10;  // 9 BW_BIG MXFP8/PDL entries + STRATA_PF_OWN_CHUNK on > 16 GiB / BW_BIG (cudart=0)
     constexpr size_t kSm121Base = 17;
 #endif
     // the table: the sm_120 entries (kSm120Base), + ADAPT_FETCH for <= 16 GiB or + VERIFY_DEVICE_HITS + VHEAD_BITPLANE (>= 22 GiB) + kSm120BigExtra for > 16 GiB
@@ -190,12 +190,12 @@ int main() {
         CHECK(!in(s128, "STRATA_DF_PLE") && s128.size() == kSm120Base + kSm120BigExtra + 2 && val("STRATA_DF_PLE") == nullptr);
         unset_sm120();
         const auto s130 = apply_nv_defaults(12, 0, 32 * GiB, 13000);
-        CHECK(in(s130, "STRATA_DF_PLE") && s130.size() == kSm120Base + kSm120BigExtra + 3 && val("STRATA_DF_PLE") != nullptr &&
+        CHECK(in(s130, "STRATA_DF_PLE") && in(s130, "STRATA_PF_GDN_DOUBLE_STAGE") && s130.size() == kSm120Base + kSm120BigExtra + 4 && val("STRATA_DF_PLE") != nullptr &&
               std::string(val("STRATA_DF_PLE")) == "1");
         unset_sm120();
         put("STRATA_DF_PLE", "0");
         const auto s_user = apply_nv_defaults(12, 0, 32 * GiB, 13000);
-        CHECK(!in(s_user, "STRATA_DF_PLE") && s_user.size() == kSm120Base + kSm120BigExtra + 2 && val("STRATA_DF_PLE") != nullptr &&
+        CHECK(!in(s_user, "STRATA_DF_PLE") && in(s_user, "STRATA_PF_GDN_DOUBLE_STAGE") && s_user.size() == kSm120Base + kSm120BigExtra + 3 && val("STRATA_DF_PLE") != nullptr &&
               std::string(val("STRATA_DF_PLE")) == "0");
     }
     unset_sm120();
