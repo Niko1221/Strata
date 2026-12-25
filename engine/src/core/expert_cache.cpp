@@ -4,15 +4,40 @@
 
 // #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
 // the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
 #define STRATA_EC_NO_VMM 1
 #endif
+// gfx906 compat build: the segmented cache uses the HIP runtime VMM API (hipMem*) through the aliases below
 
 #include <thread>
 #include <mutex>
 #include <cuda_runtime.h>
 #if !defined(STRATA_EC_NO_VMM)
+#if defined(STRATA_HIP_GFX906)
+#include <hip/hip_runtime_api.h>
+// HIP runtime VMM names behind the CUDA names the segmented cache code uses
+using CUresult = hipError_t;
+using CUdevice = hipDevice_t;
+using CUdevice_attribute = hipDeviceAttribute_t;
+using CUdeviceptr = uintptr_t;
+using CUmemGenericAllocationHandle = hipMemGenericAllocationHandle_t;
+using CUmemAllocationProp = hipMemAllocationProp;
+using CUmemAllocationGranularity_flags = hipMemAllocationGranularity_flags;
+using CUmemAccessDesc = hipMemAccessDesc;
+#ifndef CUDA_SUCCESS
+#define CUDA_SUCCESS hipSuccess
+#endif
+#ifndef CUDAAPI
+#define CUDAAPI
+#endif
+#define CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED hipDeviceAttributeVirtualMemoryManagementSupported
+#define CU_MEM_ALLOC_GRANULARITY_RECOMMENDED hipMemAllocationGranularityRecommended
+#define CU_MEM_ALLOCATION_TYPE_PINNED hipMemAllocationTypePinned
+#define CU_MEM_LOCATION_TYPE_DEVICE hipMemLocationTypeDevice
+#define CU_MEM_ACCESS_FLAGS_PROT_READWRITE hipMemAccessFlagsProtReadWrite
+#else
 #include <cuda.h>   // #533: the virtual memory management types (the functions come through the runtime's entry points)
+#endif
 #endif
 
 #include <algorithm>
@@ -340,6 +365,7 @@ struct Vmm {
     bool ok = false;
 };
 
+#if !defined(STRATA_HIP_GFX906)
 template <class F> bool entry(const char* name, F& f) {
     void* p = nullptr;
     cudaDriverEntryPointQueryResult q{};
@@ -355,7 +381,59 @@ template <class F> bool entry(const char* name, F& f) {
     f = reinterpret_cast<F>(p);
     return true;
 }
+#endif
 
+#if defined(STRATA_HIP_GFX906)
+hipError_t hip_dev_get(CUdevice* d, int ordinal) {
+    hipDevice_t hd = 0;
+    const hipError_t e = hipDeviceGet(&hd, ordinal);
+    if (e == hipSuccess) *d = (CUdevice) hd;
+    return e;
+}
+hipError_t hip_attr(int* v, CUdevice_attribute a, CUdevice d) { return hipDeviceGetAttribute(v, a, (int) d); }
+hipError_t hip_gran(size_t* g, const CUmemAllocationProp* p, CUmemAllocationGranularity_flags f) {
+    return hipMemGetAllocationGranularity(g, p, f);
+}
+hipError_t hip_reserve(CUdeviceptr* p, size_t size, size_t align, CUdeviceptr addr, unsigned long long flags) {
+    void* out = nullptr;
+    const hipError_t e = hipMemAddressReserve(&out, size, align, reinterpret_cast<void*>(addr), flags);
+    if (e == hipSuccess) *p = reinterpret_cast<CUdeviceptr>(out);
+    return e;
+}
+hipError_t hip_afree(CUdeviceptr p, size_t size) { return hipMemAddressFree(reinterpret_cast<void*>(p), size); }
+hipError_t hip_create(CUmemGenericAllocationHandle* h, size_t size, const CUmemAllocationProp* p,
+                      unsigned long long flags) {
+    return hipMemCreate(h, size, p, flags);
+}
+hipError_t hip_release(CUmemGenericAllocationHandle h) { return hipMemRelease(h); }
+hipError_t hip_map(CUdeviceptr p, size_t size, size_t off, CUmemGenericAllocationHandle h,
+                   unsigned long long flags) {
+    return hipMemMap(reinterpret_cast<void*>(p), size, off, h, flags);
+}
+hipError_t hip_unmap(CUdeviceptr p, size_t size) { return hipMemUnmap(reinterpret_cast<void*>(p), size); }
+hipError_t hip_access(CUdeviceptr p, size_t size, const CUmemAccessDesc* d, size_t n) {
+    return hipMemSetAccess(reinterpret_cast<void*>(p), size, d, n);
+}
+
+const Vmm& vmm() {
+    static const Vmm v = [] {
+        Vmm x;
+        x.device_get = hip_dev_get;
+        x.attribute = hip_attr;
+        x.granularity = hip_gran;
+        x.reserve = hip_reserve;
+        x.address_free = hip_afree;
+        x.create = hip_create;
+        x.release = hip_release;
+        x.map = hip_map;
+        x.unmap = hip_unmap;
+        x.set_access = hip_access;
+        x.ok = true;
+        return x;
+    }();
+    return v;
+}
+#else
 const Vmm& vmm() {
     static const Vmm v = [] {
         Vmm x;
@@ -368,6 +446,7 @@ const Vmm& vmm() {
     }();
     return v;
 }
+#endif
 
 CUmemAllocationProp device_prop(int dev) {
     CUmemAllocationProp prop{};
