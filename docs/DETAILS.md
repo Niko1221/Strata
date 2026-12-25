@@ -1551,20 +1551,33 @@ when two entries are the hardware threads of one core, when an entry is the host
 processor the process may use (it is left out). The option moves threads only and never changes a result. The Qwen3.6 engine
 (`strata-q36`) keeps its own `--pool-workers` and default placement.
 
-### Other threads (`--aux-cpus`, Linux, off by default)
+### Other threads (`--aux-cpus`, Linux and Windows, off by default)
 
 A thread the engine starts after the host thread is pinned inherits the host's one CPU: the adaptive tier's job thread, prefill
 helpers, the router look-ahead. `--aux-cpus` puts every thread that is neither a pool worker nor the host on spare CPUs. It
 moves threads only and never changes a result.
 
+On Windows such a thread inherits nothing and floats over every CPU, the pool workers' included. When it lands on a worker's
+own CPU the two take turns, and Windows can leave it there for many seconds; the prompt's CPU share then waits for that worker.
+This matters when prompts are read fast. Measured on an i9-7900X with a GTX 1660 Ti, Qwen4-35B-A3B, 45 prompts of ~1.9k tokens in
+one session, with faster prompt kernels than this release has for that card: without the option the engine soon stopped using the
+CPU share, and the prompts took a median 1,529 ms per 1,000 tokens. With `auto` it kept the share on, and they took 1,331 ms. With
+this release's own kernels the card reads ~98 tokens a second, and the prompts took the same time with and without `auto` (9,508
+and 9,550 ms).
+
 - `--aux-cpus auto` (or `STRATA_AUX_CPUS=auto`): the SMT siblings of the host's core first, then the CPUs of physical cores
   that have no pool worker. A list (`--aux-cpus 24,26` or `24-27`) is used as given, minus the host's and the workers' CPUs.
   `--aux-cpus off` is the default. When no CPU is spare the feature does nothing and the start-up line says so.
-- Threads the engine starts pin themselves first; threads started by someone else (the CUDA driver's) are moved by a sweep over
+- Windows: the process's default CPU Sets place the threads, also those the CUDA driver starts; `auto` gives them the host's own
+  CPU besides the spare ones. The adaptive tier's job thread keeps the place it has without the option, and `STRATA_AUX_STAGER`
+  has no effect. When a pool worker has no CPU of its own (more workers than cores) nothing is placed, as the worker would move
+  too. Not tested on a machine with more than 64 logical CPUs.
+- Linux: threads the engine starts pin themselves first; threads started by someone else (the CUDA driver's) are moved by a sweep over
   `/proc/self/task` once the pool exists and again at the start of each request. An explicit `STRATA_ADAPT_JOB_CPU` wins for the
   adaptive tier's job thread. `STRATA_AUX_STAGER=0` leaves the prefill copy threads where they started.
 - Per request: `"strata_tune": {"aux_cpus": 1}` moves the threads to the set; `0` puts them back.
-- It prints `strata aux cpus: threads that are neither pool workers nor the host go to CPUs 24 (on; N threads placed so far)`.
+- It prints `strata aux cpus: threads that are neither pool workers nor the host go to CPUs 24 (on; N threads placed so far)`
+  (Windows: `(on)`).
 - Not covered: other processes and the engine's host thread. The measurement is one machine: see [History](#history--older-measurements).
 
 ---
