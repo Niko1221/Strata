@@ -1937,6 +1937,12 @@ int main(int argc, char **argv) try {
             std::printf("%s\n", strata::core::kGeometryName);
             return 0;
         }
+        if (std::strcmp(argv[i], "--build-info") == 0) {
+            std::printf("{\"version\":\"%s\",\"geometry\":\"%s\",\"backend\":\"sycl\",\"verify_max_t\":%d,\"window_max_t\":%d,\"kv_stream_chunk_guard\":1}\n",
+                        STRATA_VERSION, strata::core::kGeometryName,
+                        (int) strata::kernels::kVerifyMaxT, (int) strata::kernels::kWindowMaxT);
+            return 0;
+        }
     }
     if (const char* reference = std::getenv("STRATA_EXPERT_REFERENCE_SLOTS")) {
         if (std::strcmp(reference, "0") != 0) {

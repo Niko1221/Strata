@@ -4469,6 +4469,23 @@ int main(int argc, char** argv) {
             std::printf("%s\n", strata::core::kGeometryName);
             return 0;
         }
+        // `strata --build-info` (A5): structured build contract before any GPU is touched.
+        if (std::strcmp(argv[i], "--build-info") == 0) {
+            const char* backend =
+#if defined(STRATA_GPU_METAL)
+                "metal";
+#elif defined(STRATA_USE_HIP)
+                "hip";
+#elif defined(STRATA_USE_SYCL)
+                "sycl";
+#else
+                "cuda";
+#endif
+            std::printf("{\"version\":\"%s\",\"geometry\":\"%s\",\"backend\":\"%s\",\"verify_max_t\":%d,\"window_max_t\":%d,\"kv_stream_chunk_guard\":1}\n",
+                        STRATA_VERSION, strata::core::kGeometryName, backend,
+                        (int) strata::kernels::kVerifyMaxT, (int) strata::kernels::kWindowMaxT);
+            return 0;
+        }
         // `strata --expert-support GU,D,N_EMBD,N_FF` (#6059): whether this BUILD has GPU expert kernels for experts of these ggml types
         // (gate/up, down) and sizes - "supported" (exit 0) or "unsupported" (exit 3); a malformed value exits 2.  Answered here, before any
         // GPU is touched (prime_hw_queues below asks the runtime for its devices): it says what the engine was compiled for, not whether a
@@ -6306,6 +6323,14 @@ int main(int argc, char** argv) {
         ld.env_off = env_off, ld.narrow_window = narrow, ld.serve = o.serve, ld.multi_gpu = multi_gpu;
         ld.layer_split = !o.layer_split.empty(), ld.batch = o.batch > 1, ld.dflash2 = o.draft == "dflash2";
         ld.lookup_chain = o.lookup_chain > 0, ld.suffix_draft = o.suffix_draft > 0, ld.spec_at_least_2 = o.spec >= 2;
+#if defined(STRATA_USE_HIP)
+        {
+            hipDeviceProp_t lp{};
+            if (hipGetDeviceProperties(&lp, 0) == hipSuccess)
+                ld.exclude_wide_lookup = strata::kernels::gfx_arch_is_gfx11_wmma(lp.gcnArchName);
+            else (void) hipGetLastError();
+        }
+#endif
 #if defined(STRATA_GPU_METAL)
         ld.metal_build = !strata::core::kqp_metal_enabled();
 #endif
@@ -37376,17 +37401,19 @@ int main(int argc, char** argv) {
                        ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
                 // KV streaming, cumulative over the process: blocks the selections named vs blocks read from RAM
                 // (this device's owned ordinals; a split's other stages hold theirs)
-                uint64_t miss = 0, look = 0;
+                uint64_t miss = 0, look = 0, over_windows = 0;
                 bool over = false;
                 for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
                     const strata::kernels::KvStreamCounters c =
                         strata::kernels::kv_stream_counters(ss.qsa_states[ss.qsa_ord0 + j].map);
                     miss += c.misses; look += c.lookups; over = over || c.overflow;
+                    over_windows += c.overflow_count;
                 }
                 std::fprintf(stderr, "strata serve: KV streaming: %.2f%% of %llu block reads hit VRAM, %.1f MiB read "
-                                     "from RAM%s\n", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
-                             (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
-                             over ? " - OVERFLOW (too few resident cells)" : "");
+                                     "from RAM", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
+                             (unsigned long long) look, (double) miss * 4224.0 / 1048576.0);
+                if (over) std::fprintf(stderr, " - OVERFLOW (%llu windows; too few resident cells)", (unsigned long long) over_windows);
+                std::fprintf(stderr, "\n");
             }
             o.draft_adapter.finish(serving_control,o.pipeline_windows>=2?"pipeline":"serial",0);
             if (sfx_windows > 0)

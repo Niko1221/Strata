@@ -254,12 +254,12 @@ int main() {
         // a window that fits, or no split: nothing changes
         const auto f1 = gdn_split_window_fix(true, true, 8, 8), f2 = gdn_split_window_fix(false, false, 12, 8), f3 = gdn_split_window_fix(true, true, 0, 8);
         CHECK(!f1.drop_default_split && f1.lookup_max_t == 8 && !f2.drop_default_split && f2.lookup_max_t == 12 && !f3.drop_default_split && f3.lookup_max_t == 0);
-        // the 16-row build has no default lookup window and keeps the split
+        // A4: the 16-row build also gets the 12-row default lookup window and keeps the split (12 <= 16)
         {
             LookupDefaultIn ld;
             ld.narrow_window = false, ld.serve = true, ld.suffix_draft = true, ld.spec_at_least_2 = true;
-            CHECK(default_lookup_max_t(ld) == 0);
-            CHECK(!gdn_split_window_fix(true, true, 0, 16).drop_default_split);
+            CHECK(default_lookup_max_t(ld) == 12);
+            CHECK(!gdn_split_window_fix(true, true, 12, 16).drop_default_split);
         }
     }
     // nbald/volta-forever remapping: 7.5 -> 7.0 when active, other architectures untouched

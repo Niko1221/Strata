@@ -17,6 +17,7 @@
 #include "strata/core/pcie_fetch_overlap.hpp"
 #include "strata/core/doorbell_res.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/mmvq_wide_exact.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/kqp_parallel.hpp"
@@ -2326,7 +2327,10 @@ bool Verifier::prepare_window(int T, bool indexed, bool tree, cuda_provider::Win
     if (!owner) { err = "verify: cannot establish CUDA provider"; return false; }
     plan.owner = owner;
     plan.resident = ar_on();
-    plan.groups = ((split_ && T >= 2) || T > kernels::kVerifyMaxT) && !indexed && !tree ? 2 : 1;
+    const bool split_wide_lookup = !indexed && !tree && T > kernels::kVerifyNarrowT && T <= 16 &&
+                                   !strata::core::kqp_parallel_active() && !strata::core::r9700_q4_active() &&
+                                   strata::kernels::mmvq_wide_exact_parse(std::getenv("STRATA_MMVQ_WIDE_EXACT")) == 0;
+    plan.groups = ((split_ && T >= 2) || T > kernels::kVerifyMaxT || split_wide_lookup) && !indexed && !tree ? 2 : 1;
     const auto& g = *g_;
     const auto& layout = kernels::cpu::expert_layout();
     const int K = (int) ss_->k;
@@ -2388,8 +2392,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const bool ple_on = ss.ple.ready() && ple_stage();
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
     // a batch window is one group; a window past kVerifyMaxT tokens is always two (--lookup-max-t: each group holds
-    // at most kVerifyMaxT, what the per-group kernels and the CPU experts take)
-    const int G = ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ && !tree_rec_ ? 2 : 1;
+    // at most kVerifyMaxT, what the per-group kernels and the CPU experts take).  In wide builds (e.g. 128-row) where
+    // exact wide kernels are off, split 9..16-row solo lookup windows into two groups of <= 8 rows so greedy text stays
+    // bit-identical to 8-row builds on every GPU class.
+    const bool split_wide_lookup = !batch_rec_ && !tree_rec_ && T > kVerifyNarrowT && T <= 16 &&
+                                   !strata::core::kqp_parallel_active() && !strata::core::r9700_q4_active() &&
+                                   strata::kernels::mmvq_wide_exact_parse(std::getenv("STRATA_MMVQ_WIDE_EXACT")) == 0;
+    const int G = ((split_ && T >= 2) || T > kVerifyMaxT || split_wide_lookup) && !batch_rec_ && !tree_rec_ ? 2 : 1;
     // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
     const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !STRATA_QFUSE_BLOCKS_SELF_COMMIT() && one_token_self_commit();   // see Verifier::commit
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
@@ -3806,7 +3815,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 bool sg_any_paged = false;
                 strata::kernels::KvResolveGroups rg{};
                 if (stream_opt_ok) {
-                    const int64_t max_pages_per_q = (cap_ + s.page_size - 1) / s.page_size + 1;
+                    const int64_t max_pages_per_q = (cap_ + s.page_size - 1) / s.page_size + 2;
                     for (int t = tb; t < te && stream_opt_ok;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
@@ -4493,18 +4502,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             qsa_block_topk(selector_op_, scores_ + (size_t) first * max_blocks_, step_ + first * kStepCount, m, max_blocks_,
                                            cap_, s, sel_ + (size_t) first * cap_, cs);
                         }
-                        qsa_kv_resolve(sx, *g_, sel_ + (size_t) first * cap_, step_ + first * kStepCount, m, cap_, cs);
                         const QsaAttnPools px = qsa_attn_pools(sx);
                         static const bool split_attn_b = [] { const char* ev = std::getenv("STRATA_QSA_SPLIT_ATTN"); return ev != nullptr && std::atoi(ev) != 0; }();
-                        if (!(split_attn_b && qsa_decode_attn_split(qcur_ + first * NH * HD, px, sel_ + (size_t) first * cap_,
-                                                                    step_ + first * kStepCount, cap_, s,
-                                                                    attn_scratch_ + (size_t) first * attn_scratch_floats_,
-                                                                    (uint64_t) m * (uint64_t) attn_scratch_floats_,
-                                                                    attn_ + first * NH * HD, m, cs))) {
-                            qsa_decode_attn_batch(qcur_ + first * NH * HD, px, sel_ + (size_t) first * cap_,
-                                                  step_ + first * kStepCount, cap_, s,
-                                                  attn_scratch_ + (size_t) first * attn_scratch_floats_,
-                                                  attn_ + first * NH * HD, m, cs);
+                        const int kv_chunk = sx.kv_mode == 1
+                            ? std::min(m, strata::kernels::kv_stream_max_rows_per_chunk(sx.map.n_slots, cap_, s.page_size))
+                            : m;
+                        for (int off = 0; off < m; off += kv_chunk) {
+                            const int cn = std::min(kv_chunk, m - off);
+                            const int row0 = first + off;
+                            qsa_kv_resolve(sx, *g_, sel_ + (size_t) row0 * cap_, step_ + row0 * kStepCount, cn, cap_, cs);
+                            if (!(split_attn_b && qsa_decode_attn_split(qcur_ + row0 * NH * HD, px, sel_ + (size_t) row0 * cap_,
+                                                                        step_ + row0 * kStepCount, cap_, s,
+                                                                        attn_scratch_ + (size_t) row0 * attn_scratch_floats_,
+                                                                        (uint64_t) cn * (uint64_t) attn_scratch_floats_,
+                                                                        attn_ + row0 * NH * HD, cn, cs))) {
+                                qsa_decode_attn_batch(qcur_ + row0 * NH * HD, px, sel_ + (size_t) row0 * cap_,
+                                                      step_ + row0 * kStepCount, cap_, s,
+                                                      attn_scratch_ + (size_t) row0 * attn_scratch_floats_,
+                                                      attn_ + row0 * NH * HD, cn, cs);
+                            }
                         }
                     }
                 } else {
@@ -4519,8 +4535,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 11, grp);
                 const int32_t* const attn_step = tree_rec_ ? (step_tree_attn_ + tb * kStepCount) : (step_ + tb * kStepCount);
-                // KV streaming: the n selections' blocks resident (device-side, inside the graph)
-                qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, attn_step, n, cap_, cs);
+                const int kv_chunk = st.kv_mode == 1
+                    ? std::min(n, strata::kernels::kv_stream_max_rows_per_chunk(st.map.n_slots, cap_, s.page_size))
+                    : n;
+                const bool kv_chunked = st.kv_mode == 1 && kv_chunk < n;
+                if (!kv_chunked) {
+                    // KV streaming: the n selections' blocks resident (device-side, inside the graph)
+                    qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, attn_step, n, cap_, cs);
+                }
                 stamp(l, 12, grp);
                 if (qbr) join(0);   // the query, for attention
                 const QsaAttnPools pools = qsa_attn_pools(st);
@@ -4528,6 +4550,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // fuse output gate + Q8_1 quantization directly into merge when no post-attn FWHT or QSA LoRA runs.
                 static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
                 static const bool split_fuse_q8_env = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_FUSE_Q8"); return !v || v[0] != '0'; }();
+                if (kv_chunked) {
+                    // Streamed KV with a window wider than the resident cell budget: resolve and attend in portions
+                    // that fit in st.map.n_slots so no selected block overflows and loses context (A3).
+                    for (int off = 0; off < n; off += kv_chunk) {
+                        const int cn = std::min(kv_chunk, n - off);
+                        const int row0 = tb + off;
+                        const int32_t* const cstep = attn_step + off * kStepCount;
+                        qsa_kv_resolve(st, *g_, sel_ + (size_t) row0 * cap_, cstep, cn, cap_, cs);
+                        if (!(split_attn && qsa_decode_attn_split(qcur_ + row0 * NH * HD, pools, sel_ + (size_t) row0 * cap_,
+                                                                  cstep, cap_, s,
+                                                                  attn_scratch_ + (size_t) row0 * attn_scratch_floats_,
+                                                                  (uint64_t) cn * (uint64_t) attn_scratch_floats_,
+                                                                  attn_ + row0 * NH * HD, cn, cs))) {
+                            qsa_decode_attn_batch(qcur_ + row0 * NH * HD, pools, sel_ + (size_t) row0 * cap_, cstep, cap_,
+                                                  s, attn_scratch_ + (size_t) row0 * attn_scratch_floats_,
+                                                  attn_ + row0 * NH * HD, cn, cs);
+                        }
+                    }
+                } else {
 #ifdef STRATA_WITH_LOOP
                 const bool can_fuse_qsa_q8 = split_attn && split_fuse_q8_env && !st.kv_rot && !st.kv_hybrid && !has_qsa_l;
 #else
@@ -4563,6 +4604,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 strata::dispatch::notef("qsa layer: decode attention batch kernels (split tensor-core attention off or declined) kv_rot=%ld", (long) st.kv_rot);
                 qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, attn_step, cap_,
                                       s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
+                }
                 }
                 }
                 stamp(l, 13, grp);
