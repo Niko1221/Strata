@@ -1,4 +1,5 @@
 // src/core/pin_by_need_cap_test.cpp - PinnedArena::ByNeed cap resolution and log formatting (#7714, no GPU needed).
+#include "strata/core/expert_source.hpp"
 #include "strata/core/pin_by_need_cap.hpp"
 
 #include <cstdio>
@@ -7,9 +8,43 @@
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
 
+static void test_complement_pin() {
+    using namespace strata::core::detail;
+    using Pairs = std::vector<std::pair<int32_t, int32_t>>;
+    constexpr uint64_t p = 4096, absent = kNoCacheComplement;
+    // Expert 1 lives only on the GPU. Experts 3 and 6 are also kept in RAM for the prompt path.
+    const std::vector<uint64_t> selected{0, absent, p, 2*p, 3*p, 5*p, 7*p, 9*p};
+    const Pairs primary{{0, 1}, {0, 3}}, additional{{1, 2}};
+    const Pairs rank{{1, 3}, {1, 2}, {1, 2}, {0, 1}, {-1, 0}, {0, 4}, {2, 0}, {0, 3}, {0, 2}, {1, 0}};
+    auto plan = [&](uint64_t cap, const Pairs* profile) {
+        return plan_complement_pin(4, {p, 2*p}, selected, primary, additional, profile, cap);
+    };
+    // Order 6, 3, 7, 2, 4, 0, 5. Duplicate, invalid and GPU-only entries consume no space.
+    const auto hot = plan(4*p, &rank);
+    const std::vector<uint64_t> expected{8*p, absent, 5*p, 2*p, 6*p, 9*p, 0, 3*p};
+    CHECK(hot.offsets == expected);
+    CHECK(hot.bytes == 11*p);
+    CHECK(hot.prefix == 3*p);   // cap lands inside expert 7
+    CHECK(plan(0, &rank).prefix == 0);
+    CHECK(plan(p, &rank).prefix == 0);
+    CHECK(plan(5*p, &rank).prefix == 5*p);
+    CHECK(plan(11*p, &rank).prefix == 11*p);
+    CHECK(plan(12*p, &rank).prefix == 11*p);
+    const auto unranked = plan(0, nullptr);
+    const std::vector<uint64_t> physical{3*p, absent, 4*p, 0, 5*p, 7*p, p, 9*p};
+    CHECK(unranked.offsets == physical);
+    CHECK(unranked.bytes == hot.bytes);
+
+    // A complete blob ending halfway through a page cannot be the last registered blob.
+    const std::vector<uint64_t> odd{0, p, p + p/2};
+    CHECK(plan_complement_pin(1, {p, p/2, p/2}, odd, {}, {}, nullptr, p + p/2).prefix == p);
+    CHECK(plan_complement_pin(1, {p, p/2, p/2}, odd, {}, {}, nullptr, 2*p).prefix == 2*p);
+}
+
 int main() {
     using namespace strata::core;
     constexpr uint64_t GiB = 1ull << 30;
+    test_complement_pin();
 
     // auto-limit query predicate: only Windows + enabled + no caller cap + env_gib == -2
     CHECK(by_need_needs_auto_limit(true, false, -2, 0));

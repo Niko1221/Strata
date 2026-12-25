@@ -1739,6 +1739,9 @@ void FileExpertSource::close() {
     ram_stop();
     io_stop();
     inputs_.clear();
+#if defined(_WIN32)
+    tiered_arena_.reset();
+#endif
     if (complement_arena_ != nullptr) {
         if (complement_pinned_ && !complement_registered_) (void) cudaFreeHost(complement_arena_);
         else {
@@ -4322,7 +4325,8 @@ bool FileExpertSource::pin_cache_complement(
     // filled the complement (empty: all of them, or no budget).  The stage lend regions are appended in this order further down, so the
     // reserved ones are certain to be kept.
     std::vector<size_t> lend_reserved_prefix;
-    if (budget_bytes > 0) {
+    const bool budgeted = budget_bytes > 0;
+    if (budgeted) {
         // CS-T: a RAM budget.  The complement's experts in `rank` order (the expert profile, hottest first) while
         // they fit, the rest left on the mapped files; Windows commit capacity also limits the allocation (#730).
         uint64_t physical = 0;
@@ -4346,8 +4350,20 @@ bool FileExpertSource::pin_cache_complement(
             std::fputs(resident_clamp_line(from, budget_bytes, limit, available, headroom_bytes, clamped).c_str(), stderr);
             budget_bytes = clamped;
         }
+    }
 #if defined(_WIN32)
-        if (pin) {
+    uint64_t pin_limit = 0;
+    bool tiered = false;
+    if (pin) {
+        if (const char* v = std::getenv("STRATA_COMPLEMENT_PIN_GIB"); v && *v) {
+            char* end = nullptr;
+            const double gib = std::strtod(v, &end);
+            if (*end == '\0' && gib > 0 && gib < (1ull << 34))
+                pin_limit = std::max<uint64_t>(1, (uint64_t) (gib * 1073741824.0));
+        }
+        // Even a zero WDDM allowance must keep the RAM plan and skip the full cudaHostAlloc.
+        tiered = pin_limit > 0;
+        if (budgeted || tiered) {
             // #3725 / #10654: the page-locked complement is charged to the GPU's shared (non-local) WDDM segment on every CUDA device
             // it is mapped into, a segment of about half the RAM that the commit capacity above does not show.  Cap on single-GPU
             // Windows hosts as well (devices >= 1; default 1536 MiB reserve on single GPU, 2048 MiB on multi-GPU) so a clean-boot
@@ -4355,6 +4371,7 @@ bool FileExpertSource::pin_cache_complement(
             uint64_t left = std::numeric_limits<uint64_t>::max();
             int devices = 0;
             if (cudaGetDeviceCount(&devices) != cudaSuccess) devices = 0;
+            bool known = devices > 0;
             for (int d = 0; d < devices; ++d) {
                 cudaDeviceProp prop{};
                 uint64_t seg_budget = 0, seg_usage = 0;
@@ -4362,9 +4379,13 @@ bool FileExpertSource::pin_cache_complement(
                 if (cudaGetDeviceProperties(&prop, d) == cudaSuccess &&
                     strata::platform::gpu_shared_memory_budget(prop.luid, seg_budget, seg_usage, seg_why))
                     left = std::min(left, seg_budget > seg_usage ? seg_budget - seg_usage : 0);
+                else known = false;
             }
             (void) cudaGetLastError();
-            if (left != std::numeric_limits<uint64_t>::max()) {
+            if (tiered && !known) {
+                pin_limit = 0;
+                std::fputs("FileExpertSource: WDDM shared budget unavailable, keeping the complement in RAM only\n", stderr);
+            } else if (left != std::numeric_limits<uint64_t>::max()) {
                 const uint64_t default_mib = devices >= 2 ? 2048ull : 1536ull;
                 uint64_t reserve_mib = default_mib;
                 if (const char* r = std::getenv("STRATA_WDDM_SHARED_RESERVE_MIB"); r != nullptr && *r != '\0') {
@@ -4375,11 +4396,13 @@ bool FileExpertSource::pin_cache_complement(
                         reserve_mib = parsed;
                 }
                 const uint64_t reserve = reserve_mib << 20;
-                const uint64_t cut = detail::clamp_budget_to_shared_segment(budget_bytes, left, reserve);
+                const uint64_t cut = detail::clamp_budget_to_shared_segment(tiered ? pin_limit : budget_bytes, left, reserve);
                 std::fprintf(stderr, "FileExpertSource: WDDM shared segment: %.2f GiB left on the tightest GPU, %.2f GiB kept "
                                      "for the engine's later mapped buffers\n",
                              (double) left / 1073741824.0, (double) reserve / 1073741824.0);
-                if (cut < budget_bytes) {
+                if (tiered) {
+                    pin_limit = cut;
+                } else if (cut < budget_bytes) {
                     std::fprintf(stderr, "FileExpertSource: the complement is limited by the WDDM shared segment: %.2f -> %.2f "
                                          "GiB (STRATA_WDDM_SHARED_RESERVE_MIB changes the reserve)\n",
                                  (double) budget_bytes / 1073741824.0, (double) cut / 1073741824.0);
@@ -4387,7 +4410,9 @@ bool FileExpertSource::pin_cache_complement(
                 }
             }
         }
+    }
 #endif
+    if (budgeted) {
         std::vector<uint64_t> ranked(offsets.size(), kNoComplement);
         // #6583: on a multi-GPU layer split under a RAM budget, reserve room for the stages' prompt-path lend
         // regions BEFORE filling the coldest tail of the complement.  Borrowed slots hold GPU-resident hot experts
@@ -4585,6 +4610,9 @@ bool FileExpertSource::pin_cache_complement(
         stage_lent_bytes = bytes - before;
     }
 
+#if defined(_WIN32)
+    std::unique_ptr<PinnedArena> tier;
+#endif
     void* arena = nullptr;
     const uint8_t* host = nullptr;
     const uint8_t* device = nullptr;
@@ -4714,6 +4742,53 @@ bool FileExpertSource::pin_cache_complement(
             }
         }
 #endif
+#if defined(_WIN32)
+        if (tiered) {
+            // Both the single-cache and split-stage lend decisions are final. Only change their layout.
+            auto plan = detail::plan_complement_pin((size_t) n_expert_, layer_blob_bytes_, offsets, primary_gpu_pairs,
+                                                     additional_gpu_pairs, rank, pin_limit);
+            if (plan.bytes != bytes) {
+                err = "FileExpertSource: reordering changed the cache complement size";
+                return false;
+            }
+            offsets.swap(plan.offsets);
+            // One registration gives device_alias a single base. ByNeed owns the allocation and locks
+            // the unregistered tail, including the entire copy if no blob fits or registration fails.
+            std::vector<std::pair<uint64_t, uint64_t>> ranges;
+            if (plan.prefix) ranges.emplace_back(0, plan.prefix);
+            tier = std::make_unique<PinnedArena>(bytes, PinnedArena::ByNeed{}, ranges, pin_limit);
+            if (!tier->valid()) {
+                err = "FileExpertSource: tiered complement allocation failed: " + tier->note;
+                return false;
+            }
+            if (tier->registered_bytes) {
+                if (tier->registered_bytes != plan.prefix || tier->pin_ranges != ranges) {
+                    err = "FileExpertSource: expected one registered cache complement prefix";
+                    return false;
+                }
+                void* alias = nullptr;
+                if (cudaHostGetDevicePointer(&alias, tier->data(), 0) != cudaSuccess || alias == nullptr) {
+                    (void) cudaGetLastError();
+                    // No data has been copied yet. Release the mapping before retrying with a RAM-only copy.
+                    tier.reset();
+                    ranges.clear();
+                    tier = std::make_unique<PinnedArena>(bytes, PinnedArena::ByNeed{}, ranges, pin_limit);
+                    if (!tier->valid()) {
+                        err = "FileExpertSource: RAM-only complement allocation failed: " + tier->note;
+                        return false;
+                    }
+                    note = "no device alias; ";
+                } else {
+                    device = (const uint8_t*) alias;
+                }
+            }
+            host = tier->data();   // leave arena null: only PinnedArena may free this allocation
+            partial_pin = tier->registered_bytes;
+            locked = tier->locked_bytes;
+            lock_off = partial_pin;
+            note += tier->note;
+        } else
+#endif
         if (pin && !paced) {
             const cudaError_t allocated = cudaHostAlloc(&arena, (size_t) bytes,
                                                          cudaHostAllocMapped | cudaHostAllocPortable);
@@ -4738,7 +4813,7 @@ bool FileExpertSource::pin_cache_complement(
                 arena = nullptr;
             }
         }
-        if (arena == nullptr) {
+        if (host == nullptr && arena == nullptr) {
             if (!note.empty()) {
                 std::fprintf(stderr, "FileExpertSource: %s; trying pageable memory\n", note.c_str());
                 log_complement_memory("before pageable allocation", bytes);
@@ -4913,7 +4988,7 @@ bool FileExpertSource::pin_cache_complement(
                 note += (note.empty() ? "" : "; ") + lr.note;
             }
         }
-        host = (const uint8_t*) arena;
+        if (arena != nullptr) host = (const uint8_t*) arena;
     }
 
     // Copied layer by layer on a few threads: the page faults of the mapped file are the cost, and they overlap.
@@ -5215,6 +5290,10 @@ bool FileExpertSource::pin_cache_complement(
     complement_registered_ = !pinned_ok && partial_pin > 0;
     // a paced registration that covers the whole arena is as good as a cudaHostAlloc'd one
     complement_partial_ = complement_registered_ && !(paced && partial_pin >= bytes);
+#if defined(_WIN32)
+    if (tier && partial_pin == bytes) complement_partial_ = false;
+    tiered_arena_ = std::move(tier);
+#endif
     complement_locked_ = locked;
     complement_lock_off_ = lock_off;
     complement_lent_slots_ = lend ? n_slots - keep_from : budget_lent;   // a budget keeps its own tail of the region

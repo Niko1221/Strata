@@ -163,6 +163,45 @@ bool make_cache_complement_plan(
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs,
     std::vector<uint64_t>& offsets, uint64_t& bytes, std::string& err);
 
+struct ComplementPinPlan {
+    std::vector<uint64_t> offsets;
+    uint64_t bytes = 0;
+    uint64_t prefix = 0;
+};
+
+/// Reorder only the experts already selected for RAM. GPU slots also kept in RAM are borrowed
+/// during prefill, so put them first. Within each group follow the profile, then layer/expert order.
+inline ComplementPinPlan plan_complement_pin(
+    size_t n_expert, const std::vector<uint64_t>& layer_blob_bytes, const std::vector<uint64_t>& selected,
+    const std::vector<std::pair<int32_t, int32_t>>& primary_gpu_pairs,
+    const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs,
+    const std::vector<std::pair<int32_t, int32_t>>* rank, uint64_t cap) {
+    if (!n_expert || selected.size() % n_expert || selected.size() / n_expert != layer_blob_bytes.size()) return {};
+    ComplementPinPlan plan;
+    plan.offsets.assign(selected.size(), kNoCacheComplement);
+    std::vector<uint8_t> borrowed(selected.size(), 0);
+    auto visit = [&](const auto& pairs, const auto& fn) {
+        for (const auto& [l, e] : pairs)
+            if (l >= 0 && (size_t) l < layer_blob_bytes.size() && e >= 0 && (size_t) e < n_expert)
+                fn((size_t) l * n_expert + (size_t) e);
+    };
+    auto mark = [&](size_t i) { borrowed[i] = 1; };
+    visit(primary_gpu_pairs, mark);
+    visit(additional_gpu_pairs, mark);
+    for (bool loan : {true, false}) {
+        auto place = [&](size_t i) {
+            if (borrowed[i] != loan || selected[i] == kNoCacheComplement || plan.offsets[i] != kNoCacheComplement) return;
+            plan.offsets[i] = plan.bytes;
+            plan.bytes += layer_blob_bytes[i / n_expert];
+            // ByNeed rounds inward to 4 KiB. An alias must never end inside an expert.
+            if (plan.bytes <= cap && plan.bytes % 4096 == 0) plan.prefix = plan.bytes;
+        };
+        if (rank) visit(*rank, place);
+        for (size_t i = 0; i < selected.size(); ++i) place(i);
+    }
+    return plan;
+}
+
 /// Resolve one blob through the compact copy when present, otherwise preserve its exact mapped-file fallback.
 const uint8_t* cache_complement_blob_or_fallback(
     size_t index, const std::vector<uint64_t>& offsets, const uint8_t* complement_host,
@@ -1348,6 +1387,9 @@ private:
     uint64_t mapped_bytes_ = 0;
     std::vector<uint64_t> layer_offsets_, layer_blob_bytes_;
     void* complement_arena_ = nullptr;
+#if defined(_WIN32)
+    std::unique_ptr<PinnedArena> tiered_arena_;   ///< owns both the registered prefix and the working-set lock
+#endif
     const uint8_t* complement_host_ = nullptr;
     const uint8_t* complement_device_ = nullptr;
     uint64_t complement_bytes_ = 0;

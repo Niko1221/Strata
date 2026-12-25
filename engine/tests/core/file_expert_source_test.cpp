@@ -195,8 +195,8 @@ void test_native_variable_layout() {
     using namespace strata::kernels::cpu;
     constexpr int64_t layers = 2;
     constexpr int64_t experts = 3;
-    constexpr int64_t embedding = 2560;
-    constexpr int64_t feed_forward = 640;
+    constexpr int64_t embedding = strata::kernels::cpu::H;
+    constexpr int64_t feed_forward = strata::kernels::cpu::FF;
     TempDirectory dir;
 
     NativeFmt first_fmt, second_fmt;
@@ -898,6 +898,92 @@ void test_io_prefetch() {
     source.close();
 }
 
+#if defined(_WIN32)
+void test_tiered_complement() {
+    using namespace strata::core;
+    using namespace strata::kernels::cpu;
+    using Rank = std::vector<std::pair<int32_t, int32_t>>;
+    TempDirectory dir;
+    std::string err;
+    require(expert_layout_load(dir.path.string(), 2, 4, err), err);
+    std::vector<uint8_t> truth(8 * BLOB), copy(BLOB);
+    for (size_t i = 0; i < truth.size(); ++i)
+        truth[i] = (uint8_t) ((i * 131u + i / BLOB * 37u) ^ (i >> 8));
+    {
+        std::ofstream out(dir.path / "experts.bin", std::ios::binary);
+        out.write((const char*) truth.data(), (std::streamsize) truth.size());
+        require((bool) out, "tiered fixture write failed");
+    }
+    ExpertCache cache;
+    require(cache.open(3, 2, 4, BLOB, err), err);
+    // Flattened ids: slot 0 keeps expert 1, the prompt path borrows the slots of 3 and 6.
+    for (int id : {1, 3, 6}) {
+        const int slot = cache.admit(id / 4, id % 4);
+        require(slot >= 0 && cache.fill_slot_blocking(slot, truth.data() + id * BLOB, err), err);
+    }
+    const Rank rank{{0, 1}, {1, 3}, {1, 2}, {0, 3}, {0, 2}, {1, 0}, {0, 0}, {1, 1}};
+    const std::vector<int> physical{0, 2, 3, 4, 5, 6, 7}, hot{6, 3, 7, 2, 4, 0, 5};
+    const std::string cap = std::to_string(4.5 * BLOB / 1073741824.0);
+    // Dedicated test process: use normal pages so that the tail needs a working-set lock.
+    set_env("STRATA_NO_LARGEPAGES", "1");
+    set_env("STRATA_ARENA_LOCK", "1");
+    set_env("STRATA_ARENA_PIN_GIB", nullptr);
+    set_env("STRATA_WDDM_SHARED_RESERVE_MIB", nullptr);
+    FileExpertSource src;
+    auto check = [&](const char* limit, const Rank* profile, uint64_t budget,
+                     const std::vector<int>& expected, int mapped, int lent = 2, bool pin = true) {
+        set_env("STRATA_COMPLEMENT_PIN_GIB", limit);
+        require(src.open(dir.path.string(), 2, 4, err), err);
+        require(src.pin_cache_complement(cache, err, pin, {}, 1, 0, budget, profile), err);
+        require(src.resident_bytes() == expected.size() * BLOB && src.resident_lent_slots() == lent &&
+                !src.has_resident(0, 1), "tiered copy changed the selected experts");
+        if (mapped >= 0) {
+            require(src.pinned_bytes() == mapped * BLOB, "wrong whole-blob prefix");
+            if (pin) require(src.locked_bytes() == src.resident_bytes() - src.pinned_bytes(), "wrong locked tail");
+        }
+        const auto* base = src.resident_blob(expected.front() / 4, expected.front() % 4);
+        require(base, "missing first complement blob");
+        for (size_t i = 0; i < expected.size(); ++i) {
+            const int id = expected[i];
+            const auto* host = src.blob(id / 4, id % 4);
+            require(host == base + i * BLOB, "wrong complement order");
+            require(std::memcmp(host, truth.data() + id * BLOB, BLOB) == 0, "tiered host bytes differ");
+            const auto* alias = src.device_alias(id / 4, id % 4);
+            require((alias != nullptr) == ((i + 1) * BLOB <= src.pinned_bytes()), "incorrect prefix alias");
+            if (alias)
+                require(cudaMemcpy(copy.data(), alias, BLOB, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                        std::memcmp(host, copy.data(), BLOB) == 0, "tiered device bytes differ");
+        }
+        require(src.file_reads() == 0, "tiered complement fell through to the file");
+        if (expected.size() < hot.size()) {
+            require(!src.has_resident(0, 3) && !src.device_alias(0, 3), "evicted loan still mapped");
+            const auto* p = src.blob(0, 3);
+            require(p && std::memcmp(p, truth.data() + 3 * BLOB, BLOB) == 0 && src.file_reads() == 1,
+                    "evicted loan lost its file fallback");
+        }
+        src.close();
+        require(!src.pinned_bytes() && !src.locked_bytes() && !src.resident_bytes(), "stale tier counters");
+    };
+    check(nullptr, &rank, 0, physical, -1);
+    check("0", &rank, 0, physical, -1);
+    check("1junk", &rank, 0, physical, -1);
+    check(cap.c_str(), &rank, 0, physical, 0, 2, false);
+    check(cap.c_str(), nullptr, 0, {3, 6, 0, 2, 4, 5, 7}, 4);
+    check(cap.c_str(), &rank, 0, hot, 4);
+    check(cap.c_str(), &rank, 7 * BLOB, hot, 4);
+    // Six blobs fit in RAM: five ranked misses and only the last borrowed slot. All six fit on whole pages.
+    check("1", &rank, 6 * BLOB, {6, 7, 2, 4, 0, 5}, 6, 1);
+    check("0.000001", &rank, 0, hot, 0);   // no whole blob fits
+    set_env("STRATA_ARENA_PIN_GIB", "none");
+    check(cap.c_str(), &rank, 0, hot, 0);
+    set_env("STRATA_ARENA_PIN_GIB", nullptr);
+    set_env("STRATA_WDDM_SHARED_RESERVE_MIB", "1073741824");   // exhaust the shared budget
+    check(cap.c_str(), &rank, 7 * BLOB, hot, 0);
+    set_env("STRATA_WDDM_SHARED_RESERVE_MIB", nullptr);
+    set_env("STRATA_COMPLEMENT_PIN_GIB", nullptr);
+}
+#endif
+
 void test_rotating_source(bool rotate, bool pin) {
     using namespace strata::core;
     using namespace strata::kernels::cpu;
@@ -1180,6 +1266,15 @@ void test_replace_resident(bool pin) {
 
 int main(int argc, char** argv) {
     try {
+#if defined(_WIN32)
+        if (argc == 2 && std::string(argv[1]) == "--tiered-complement") {
+            int count = 0;
+            if (cudaGetDeviceCount(&count) != cudaSuccess || !count) return 77;
+            test_tiered_complement();
+            std::cout << "tiered complement: order, whole-blob prefix and exact host/device bytes PASS\n";
+            return 0;
+        }
+#endif
         test_complement_plan();
         test_resident_lend_region();
         test_split_lend_regions();
