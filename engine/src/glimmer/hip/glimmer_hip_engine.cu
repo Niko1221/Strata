@@ -1206,7 +1206,118 @@ struct GlimmerEngine::Impl {
         }
 
         // 4. Load target (+ optional DFlash-2 draft) weights with placement options.
+        // Direct-on-load lossless IQ* -> RP_Q* repacking through ONE reusable GPU staging buffer:
+        // avoids hundreds of post-load hipMalloc+hipFree cycles and WDDM suballocator heap retention.
+        void* d_direct_stage = nullptr;
+        size_t d_direct_stage_cap = 0;
+        int direct_repack_count = 0;
+        size_t direct_repack_delta_total = 0;
+        const double direct_repack_t0 = now_sec();
+        struct DirectStageCleanup {
+            void*& ptr;
+            ~DirectStageCleanup() {
+                if (ptr) {
+                    (void)cudaSetDevice(0);
+                    (void)cudaFree(ptr);
+                    ptr = nullptr;
+                }
+            }
+        } direct_stage_cleanup{d_direct_stage};
+
+        const char* env_iq_off = std::getenv("GLIMMER_IQ_REPACK");
+        const bool want_direct_repack = !(env_iq_off && env_iq_off[0] == '0') && !preq.is_uma && opts.gpus == 1;
+        size_t direct_repack_budget = 0;
+        if (want_direct_repack) {
+            size_t free0 = 0, tot0 = 0;
+            if (cudaSetDevice(0) == cudaSuccess && cudaMemGetInfo(&free0, &tot0) == cudaSuccess) {
+                const size_t global_row_b = kv_row_bytes_for_mode(global_kv_mode, 2, 128);
+                const int64_t ctx_pages = (max_ctx + 63) / 64;
+                const uint64_t kv_min_b = static_cast<uint64_t>(13) * 2ull * 64ull *
+                                          static_cast<uint64_t>(global_row_b) * static_cast<uint64_t>(ctx_pages);
+                const uint64_t reserve_b = std::max<uint64_t>(
+                    plan.vram_safety_reserve_bytes, 1280ull << 20);
+                const uint64_t base_need =
+                    preq.total_active_bytes + preq.draft_bytes +
+                    (load_opts.host_selector ? 0ull : preq.selector_bytes) +
+                    kv_min_b + reserve_b;
+                if (free0 > base_need) {
+                    direct_repack_budget = free0 - static_cast<size_t>(base_need);
+                }
+            }
+        }
+        if (want_direct_repack && direct_repack_budget >= (64ull << 20)) {
+            load_opts.direct_repack_fn = [&](int dev, const std::string& name, int src_qt,
+                                             int n_in, int n_out, const uint8_t* raw_data, size_t raw_bytes,
+                                             void*& out_d_ptr, int& out_qt, size_t& out_bytes) -> bool {
+                (void)name;
+                if (dev != 0 || n_in <= 0 || n_out <= 0 || (n_in & 255) != 0) return false;
+                const int dst_qt = glimmer_repack_target_qtype(src_qt);
+                if (dst_qt == 0) return false;
+                const size_t rb = glimmer_repack_row_bytes(dst_qt, n_in);
+                if (rb == 0) return false;
+                const size_t new_b = rb * static_cast<size_t>(n_out);
+                const size_t delta_b = (new_b > raw_bytes) ? (new_b - raw_bytes) : 0u;
+                if (delta_b > direct_repack_budget) return false;
+
+                GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+                size_t cur_free = 0, cur_tot = 0;
+                if (cudaMemGetInfo(&cur_free, &cur_tot) != cudaSuccess ||
+                    cur_free < new_b + (512ull << 20)) {
+                    (void)cudaGetLastError();
+                    return false;
+                }
+                if (raw_bytes > d_direct_stage_cap) {
+                    if (d_direct_stage) {
+                        GLIMMER_CUDA_CHECK(cudaFree(d_direct_stage));
+                        d_direct_stage = nullptr;
+                        d_direct_stage_cap = 0;
+                    }
+                    const size_t alloc_cap = std::max(raw_bytes, static_cast<size_t>(96ull << 20));
+                    if (cudaMalloc(&d_direct_stage, alloc_cap) != cudaSuccess || !d_direct_stage) {
+                        (void)cudaGetLastError();
+                        return false;
+                    }
+                    d_direct_stage_cap = alloc_cap;
+                }
+                void* dst_ptr = nullptr;
+                if (cudaMalloc(&dst_ptr, new_b) != cudaSuccess || !dst_ptr) {
+                    (void)cudaGetLastError();
+                    return false;
+                }
+                GLIMMER_CUDA_CHECK(cudaMemcpy(d_direct_stage, raw_data, raw_bytes, cudaMemcpyHostToDevice));
+                if (!glimmer_repack_iq_gpu(src_qt, d_direct_stage, dst_qt, dst_ptr, n_in, n_out, nullptr)) {
+                    (void)cudaGetLastError();
+                    (void)cudaFree(dst_ptr);
+                    return false;
+                }
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                direct_repack_budget = (direct_repack_budget >= delta_b) ? (direct_repack_budget - delta_b) : 0u;
+                direct_repack_delta_total += delta_b;
+                ++direct_repack_count;
+                out_d_ptr = dst_ptr;
+                out_qt = dst_qt;
+                out_bytes = new_b;
+                return true;
+            };
+        }
+
         model.load(opts.target_gguf, opts.draft_gguf, opts.gpus, split_override, load_opts);
+        if (d_direct_stage) {
+            (void)cudaSetDevice(0);
+            (void)cudaFree(d_direct_stage);
+            d_direct_stage = nullptr;
+            d_direct_stage_cap = 0;
+        }
+        if (direct_repack_count > 0) {
+            size_t f_now = 0, t_now = 0;
+            (void)cudaMemGetInfo(&f_now, &t_now);
+            std::fprintf(stderr,
+                         "[glimmer] direct_iq_repack: repacked=%d mats (+%.2fGiB, %.3fs, free=%.2fGiB)\n",
+                         direct_repack_count,
+                         static_cast<double>(direct_repack_delta_total) / (1024.0 * 1024.0 * 1024.0),
+                         now_sec() - direct_repack_t0,
+                         static_cast<double>(f_now) / (1024.0 * 1024.0 * 1024.0));
+        }
 
         // 5. Validate loaded model dimensions & contracts.
         const auto& cfg = model.cfg;
