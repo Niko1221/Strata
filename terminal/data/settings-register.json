@@ -32152,6 +32152,62 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_GFX11_CHUNK",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
+     "line": 190,
+     "backend": "hip",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Opt-in fused prefill attention of Inkling-2-Mini on gfx1100..gfx1103 (HIP). Off by default; not bit-exact when on.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_GFX11_FAST",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/hip/ink_hip_strixhalo_cfg.hpp",
+     "line": 164,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Opt-in fused prefill attention of Inkling-2-Mini on gfx1100..gfx1103 (HIP). Off by default; not bit-exact when on.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_GGUF_CHUNK256",
    "backends": [
     "cuda-hip",

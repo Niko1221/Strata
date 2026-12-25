@@ -23,6 +23,7 @@ namespace strata::inkling2::hip {
 struct StrixHaloCfg {
     bool enabled = false;        // Master switch (STRATA_INK_STRIXHALO=1) AND real-card gate passed
     bool exact_mode = false;     // STRATA_INK_STRIXHALO_EXACT=1 -> forces ALL lossy paths OFF (bit-exact to OFF)
+    bool gfx11_fast = false;     // STRATA_INK_GFX11_FAST=1 on gfx1100..gfx1103: the fused SWA prefill attention on a card that is not a Strix Halo
     bool default_set = false;    // STRATA_INK_STRIXHALO unset: the release default for a verified gfx1151 (fused SWA prefill attention only); =1 is the full FAST set, =0 turns everything off
 
     // Lossless / exact-safe workstreams (enabled in both Exact and Fast modes unless overridden)
@@ -158,12 +159,37 @@ inline bool verify_strixhalo_device(int dev) noexcept {
     return pass;
 }
 
+// STRATA_INK_GFX11_FAST=1 (default off; idea from pengin0503/Strata 83d04b4e3): gfx1100/1101/1102 (discrete) or gfx1103.  With the switch unset no HIP call is made.
+inline bool gfx11_fast_requested(int dev) noexcept {
+    const char* v = std::getenv("STRATA_INK_GFX11_FAST");
+    if (v == nullptr || v[0] != '1' || v[1] != '\0') return false;
+    hipDeviceProp_t dp{};
+    if (hipGetDeviceProperties(&dp, dev) != hipSuccess) return false;
+    const char* a = dp.gcnArchName;   // "gfx1100", possibly with ":feature" suffixes
+    const bool gfx11 = std::strncmp(a, "gfx110", 6) == 0 && a[6] >= '0' && a[6] <= '3' && (a[7] == '\0' || a[7] == ':');
+    if (gfx11 && (a[6] == '3' || dp.integrated == 0)) return true;
+    std::fprintf(stderr, "[ink-hip] STRATA_INK_GFX11_FAST=1 ignored on GPU %d (arch=%s, integrated=%d): needs gfx1100/1101/1102 (discrete) or gfx1103\n",
+                 dev, dp.gcnArchName, dp.integrated);
+    return false;
+}
+
 }  // namespace detail
 
 // Query Strix Halo opt-in configuration for a specific HIP ordinal `dev` (0..15).
 // Returns an all-false StrixHaloCfg with ZERO HIP calls when STRATA_INK_STRIXHALO is unset/0.
 inline StrixHaloCfg query_strixhalo_cfg(int dev, bool ep2_active = false, int peer_dev = -1) noexcept {
     StrixHaloCfg cfg{};
+    // STRATA_INK_GFX11_FAST: this state carries the fused SWA prefill attention, the fused loop controllers, the non-blocking flush and a fixed prefill
+    // chunk; every other Strix Halo part stays off.  Never with the two-GPU split.
+    if (!ep2_active && detail::gfx11_fast_requested(dev)) {
+        cfg.enabled = true;
+        cfg.gfx11_fast = true;
+        cfg.default_set = true;       // no Strix Halo banner
+        cfg.wddm_flush_stride = -1;   // leave the shipped flush stride alone
+        cfg.swa_fused = true;
+        cfg.prefill_chunk = detail::env_int("STRATA_INK_GFX11_CHUNK", 2048, 64, 16384);
+        return cfg;
+    }
     if (!detail::master_env_requested()) return cfg;
     if (ep2_active) {
         // Multi-GPU EP2: require BOTH ordinals to pass hardware verification independently
