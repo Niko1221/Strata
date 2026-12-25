@@ -2541,6 +2541,9 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         return Decision("dflash2", "dflash2")
     mine = cfg.get("user_args") or []
     q4_mode = q4_lite_draft_mode(cfg, family, slots=slots)
+    if q4_mode == "dflash2" and custom_pack(cfg) is not None and not _flag_value(mine, "--draft-model"):
+        # A previous launch can leave --draft-model in args. Validate the config's own pack below, as on first start.
+        q4_mode = None
     if q4_mode is not None:
         from . import user_args
         args = user_args.merge(args, cfg.get("user_args"))
