@@ -222,8 +222,8 @@ bool Engine::load_dmtp(const std::string& path) {
         } else if (pack.is_gguf) {
             // Tekken v15 vocabulary ids are frequency-ordered (0..999 control, 1000+ BPE by rank):
             // 0..32767 provides the exact top-32K base draft vocabulary for GGUF models.
-            m.ids32k.resize(32768);
-            for (int32_t i = 0; i < 32768; ++i) m.ids32k[(size_t)i] = i;
+            m.ids32k.resize((size_t)Mtp::PROXY_BASE);
+            for (int32_t i = 0; i < Mtp::PROXY_BASE; ++i) m.ids32k[(size_t)i] = i;
         } else {
             std::fprintf(stderr, "trunk pack has no draft32k_ids_i32\n");
             return false;
