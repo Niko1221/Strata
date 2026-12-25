@@ -24,6 +24,9 @@ bool gemm_f16_range_read(float max_abs[2], unsigned long long over[2], bool rese
 class Gemm {
 public:
     Gemm() = default;
+#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+    static bool rdna2_prompt();
+#endif
     ~Gemm();
     Gemm(const Gemm&) = delete;
     Gemm& operator=(const Gemm&) = delete;
@@ -165,6 +168,9 @@ private:
     int64_t w8a8_x_K_ = 0;
     uint64_t w8a8_x_epoch_ = 0;
     void* w8a8_x_stream_ = nullptr;
+#elif defined(STRATA_Q4_OPT)
+    void* i8_buf_ = nullptr;
+    size_t i8_bytes_ = 0;
 #endif
     int64_t w16_budget_ = -1;   // bytes; -1: env not read yet, 0: off
     int64_t w16_used_ = 0;

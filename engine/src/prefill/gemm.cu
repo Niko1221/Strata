@@ -18,6 +18,9 @@
 
 #ifdef STRATA_USE_HIP
 #include "wmma_gemm.h"
+#if defined(STRATA_Q4_OPT)
+#include "strata/hip_compat/intrinsics.hpp"
+#endif
 #endif
 
 #include <cublas_v2.h>
@@ -1086,12 +1089,40 @@ bool gemm_dequant_side() {
 #endif
 }
 
+#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+#include "rdna2_prompt.cuh"
+
+bool Gemm::rdna2_prompt() {
+    static const bool enabled = [] {
+        const char* e = std::getenv("STRATA_Q4_RDNA2_PREFILL");
+        const char* opt = std::getenv("STRATA_Q4_OPT");
+        if (opt && opt[0] == '0') return false;
+        return e && e[0] == '1' && !e[1] && !std::getenv("STRATA_F16_RANGE") && !std::getenv("STRATA_DBG_NAN");
+    }();
+    if (!enabled) return false;
+    int device;
+    if (hipGetDevice(&device) != hipSuccess) return false;
+    thread_local int last = -1;
+    thread_local bool match = false;
+    if (last != device) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, device) != hipSuccess) return false;
+        match = std::strncmp(prop.gcnArchName, "gfx1030", 7) == 0 &&
+                (prop.gcnArchName[7] == 0 || prop.gcnArchName[7] == ':') && prop.warpSize == 32;
+        last = device;
+    }
+    return match;
+}
+#endif
+
 Gemm::~Gemm() {
     for (W16Entry& e : w16_) if (e.d) (void) cudaFree(e.d);
     for (WCatEntry& e : wcat_) if (e.d) (void) cudaFree(e.d);
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
     for (W8A8Entry& e : w8a8_) if (e.wi8) (void) cudaFree(e.wi8);
     if (w8a8_x_buf_) (void) cudaFree(w8a8_x_buf_);
+#elif defined(STRATA_Q4_OPT)
+    if (i8_buf_) (void) cudaFree(i8_buf_);
 #endif
     for (void* e : side_ready_)
         if (e) (void) cudaEventDestroy((cudaEvent_t) e);
@@ -1709,6 +1740,9 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         for (int64_t r0 = 0; r0 < N; r0 += rows) {
             const int64_t n = std::min(rows, N - r0);
             bf16_to_f16_rows<<<1024, 256, 0, (cudaStream_t) stream_>>>(W + r0 * K, (__half*) scratch_, n * K);
+#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+            if (prompt_w8a8(X, scratch_, Y + r0, T, n, K, ldy, i8_buf_, i8_bytes_, (hipStream_t) stream_)) continue;
+#endif
             f16_inplace(X, scratch_, Y + r0, T, n, K, ldy);
         }
         return;
@@ -1937,6 +1971,10 @@ void Gemm::f16_impl(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, i
     }
 #endif
 #if defined(__HIPCC__)
+#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+    if (f16_io_ && beta == 0.0f && from_native && W == scratch_ &&
+        prompt_w8a8(X, scratch_, Y, T, N, K, ldy, i8_buf_, i8_bytes_, (hipStream_t) stream_)) return;
+#endif
     if (f16_io_ && beta == 0.0f) { f16_inplace(X, W, Y, T, N, K, ldy); return; }
 #endif
     const float alpha = 1.0f;
