@@ -493,8 +493,8 @@ class _ReuseResponse:
 
 
 class _ReuseMixin:
-    """do_open that reuses a per-thread, per-(host, proxy-tunnel) connection rather than opening one
-    per request and closing it after the response (urllib's default)."""
+    """do_open that reuses a per-thread, per-(scheme, host, proxy-tunnel) connection rather than
+    opening one per request and closing it after the response (urllib's default)."""
 
     def do_open(self, http_class, req, **http_conn_args) -> Any:
         host = req.host
@@ -512,12 +512,15 @@ class _ReuseMixin:
                 tunnel[1][proxy_auth] = headers[proxy_auth]
                 del headers[proxy_auth]
 
-        # The pool key carries the tunnel target, not just the proxy host: a reused connection
-        # still carries the CONNECT tunnel it was first opened for, so one pooled connection per
-        # proxy host sent every target host down the previous tunnel (github.com answered for
-        # release-assets.githubusercontent.com, and the releases/latest/download redirect chain
-        # then ended in a 404).
-        key = (host, req._tunnel_host)
+        # Key by (scheme, connection host, proxy tunnel target) so HTTPS redirects through the
+        # same proxy (e.g. github.com -> release-assets.githubusercontent.com) never reuse a
+        # CONNECT tunnel bound to a different origin, and direct HTTP vs HTTPS to the same
+        # host:port stay isolated (req.host is identical and _tunnel_host is None for both).
+        key = (
+            (getattr(req, "type", "") or "").lower(),
+            host.lower(),
+            req._tunnel_host.lower() if req._tunnel_host else None,
+        )
         conn = pool.get(key)
         if conn is None:
             conn = http_class(host, timeout=req.timeout, **http_conn_args)
