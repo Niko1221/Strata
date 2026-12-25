@@ -5041,7 +5041,7 @@ int hc_soa128_lookup(const void* ptr) {
 }
 
 __device__ __forceinline__ uint4 hc_soa_ld_u4_cs(const uint4* p) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     return __ldcs(p);
 #else
     return __ldg(p);
@@ -5049,7 +5049,7 @@ __device__ __forceinline__ uint4 hc_soa_ld_u4_cs(const uint4* p) {
 }
 
 __device__ __forceinline__ uint32_t hc_soa_ld_u16_cs(const uint16_t* p) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     return (uint32_t) __ldcs(p);
 #else
     return (uint32_t) __ldg(p);
@@ -5210,12 +5210,87 @@ gr_dequant_hc_soa_up4_kernel(const uint8_t* __restrict__ soa, uint16_t* __restri
     out[b_glob * 32 + elem] = bf16_from_f32(d * (float) qv);
 }
 
+// sm_75 FP32-exact coalesced SoA128 up layout (kind=3, STRATA_HC_SOA128_SM75=1, q4_lite N=2048 HC=4 LR=256).
+// 64 CTAs (UP_SOA_COLS=32), 16 warps (512 threads), 8 rows/warp: 4x less part/L2 traffic + ZERO-atomic fused Q8_1!
+static constexpr int UP_SOA_COLS = 32;
+static constexpr int UP_SOA_BLOCKS = N / UP_SOA_COLS;
+static constexpr int UP_SOA_THREADS = 512;
+static constexpr int UP_SOA_WARPS = UP_SOA_THREADS / 32;
+
+__global__ void __launch_bounds__(UP_SOA_THREADS)
+gr_repack_hc_up_fp32_soa128_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst) {
+    constexpr int NB_UP = LR / 32;
+    const int blk = blockIdx.x;
+    const int d0 = blk * UP_SOA_COLS;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int bl = lane >> 3, sub = lane & 7;
+    const int off = 2 + 4 * sub;
+
+    auto row_of = [&](int qq) -> int {
+        const int r = warp + qq * UP_SOA_WARPS;
+        const int c = r / UP_SOA_COLS;
+        const int dd = r - c * UP_SOA_COLS;
+        return c * N + d0 + dd;
+    };
+    auto read_u32 = [&](int row, int b, int boff) -> uint32_t {
+        const uint8_t* p = src + ((size_t) row * NB_UP + b) * Q8B + boff;
+        return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
+    };
+    auto read_u16 = [&](int row, int b) -> uint16_t {
+        const uint8_t* p = src + ((size_t) row * NB_UP + b) * Q8B;
+        return (uint16_t) ((uint32_t) p[0] | ((uint32_t) p[1] << 8));
+    };
+
+    uint4* dst_q = reinterpret_cast<uint4*>(dst) + (((size_t) blk * UP_SOA_WARPS + warp) * 4) * 32;
+    uint16_t* dst_d = reinterpret_cast<uint16_t*>(dst + (size_t) HC * N * LR) + ((size_t) blk * UP_SOA_WARPS + warp) * 64;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int rA = row_of(2 * p);
+        const int rB = row_of(2 * p + 1);
+        dst_q[p * 32 + lane] = make_uint4(
+            read_u32(rA, bl, off), read_u32(rA, 4 + bl, off),
+            read_u32(rB, bl, off), read_u32(rB, 4 + bl, off));
+    }
+    dst_d[lane] = read_u16(row_of(lane >> 3), lane & 7);
+    dst_d[32 + lane] = read_u16(row_of(4 + (lane >> 3)), lane & 7);
+}
+
+__global__ void __launch_bounds__(THREADS)
+gr_dequant_hc_soa_up_fp32_kernel(const uint8_t* __restrict__ soa, uint16_t* __restrict__ out, int64_t nb) {
+    constexpr int NB_UP = LR / 32;
+    const int64_t b_glob = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int elem = threadIdx.x & 31;
+    if (b_glob >= nb) return;
+    const int row = (int) (b_glob / NB_UP);
+    const int b = (int) (b_glob - (int64_t) row * NB_UP);
+    const int sc = row / N;
+    const int col = row - sc * N;
+    const int blk = col / UP_SOA_COLS;
+    const int dd = col - blk * UP_SOA_COLS;
+    const int r = sc * UP_SOA_COLS + dd;
+    const int warp = r & (UP_SOA_WARPS - 1);
+    const int qq = r / UP_SOA_WARPS;
+    const int p = qq >> 1;
+    const int is_B = qq & 1;
+    const int s = b >> 2;
+    const int sub = elem >> 2;
+    const int byte_i = elem & 3;
+    const int lane = ((b & 3) << 3) | sub;
+    const size_t q_idx = (((size_t) blk * UP_SOA_WARPS + warp) * 4 + p) * 32 + lane;
+    const uint32_t* q32 = reinterpret_cast<const uint32_t*>(soa) + q_idx * 4;
+    const uint32_t word = q32[is_B * 2 + s];
+    const int8_t qv = (int8_t) ((word >> (byte_i * 8)) & 0xffu);
+    const uint16_t* soa_d = reinterpret_cast<const uint16_t*>(soa + (size_t) HC * N * LR);
+    const float d = __half2float(__ushort_as_half(soa_d[((size_t) blk * UP_SOA_WARPS + warp) * 64 + (qq * 8 + b)]));
+    out[b_glob * 32 + elem] = bf16_from_f32(d * (float) qv);
+}
+
 // K1 Winner: LAYOUT=2 (SoA16_LDG128), STAGE=0 (inline PFS), RPW=2, WARPS=8, MINBLK=2, EVICT=1 (__ldcs), XSCACHE=1
 // 0-ULP bitwise identical to gr_down_q8_fast_kernel (exact ssp[k] += r.x*r.x + ... order!).
 template <int T>
 __global__ void __launch_bounds__(THREADS, 2)
 gr_down_q8_soa128_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
-#if STRATA_GR_Q8_TC_SM80
     constexpr int P = pow2_ceil(T);
     constexpr int RPW = 2;
     constexpr int RG_ = LR / (WARPS * RPW);
@@ -5266,7 +5341,14 @@ gr_down_q8_soa128_kernel(GrMulti m, float* __restrict__ part, float* __restrict_
                         r.x = fmaf(b.x, gwk[j], r.x); r.y = fmaf(b.y, gwk[j], r.y);
                         r.z = fmaf(b.z, gwk[j], r.z); r.w = fmaf(b.w, gwk[j], r.w);
                     }
+#if STRATA_GR_FAST_SSP_LOCKED
                     if (rg == 0) ssp[k] = gr_ssp4_locked(r, GR_SSP_X_FIRST && T <= 2);   // locked FMA order (prevents CUDA 13.x contraction drift)
+#else
+                    if (rg == 0) {
+                        if constexpr (GR_SSP_X_FIRST && T <= 2) ssp[k] = gr_ssp4_locked(r, true);
+                        else ssp[k] += gr_ssp4_released(r);
+                    }
+#endif
                     *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
                 }
             }
@@ -5342,9 +5424,138 @@ gr_down_q8_soa128_kernel(GrMulti m, float* __restrict__ part, float* __restrict_
         const float v = tsum<P>(acc, lane);
         if (owner) part[((size_t) tk * Q8_NKC + kc) * PR + prow] = v;
     }
-#else
-    (void) m; (void) part; (void) ssg;
-#endif
+}
+
+template <int T>
+__global__ void __launch_bounds__(UP_SOA_THREADS, 1)
+gr_up_q8_soa128_fp32_kernel(GrMulti m, const float* __restrict__ part, const float* __restrict__ ssg) {
+    constexpr int P = pow2_ceil(T);
+    constexpr int RPW8 = HC * UP_SOA_COLS / UP_SOA_WARPS;
+    static_assert(RPW8 == 8 && Q8_UPS == 2 && LR == 256, "sm75 SoA128 up geometry");
+    __shared__ __align__(16) float lo[T][LR];
+    __shared__ float rsS[T][HC];
+    __shared__ float g[T][HC][UP_SOA_COLS];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int d0 = blockIdx.x * UP_SOA_COLS;
+    const int bl = lane >> 3;
+    const int tk = tsum_token<P>(lane);
+    const bool owner = lane == tsum_lane<P>(tk) && tk < T;
+
+    const uint4* q_base = reinterpret_cast<const uint4*>(m.a[0].q8_up) + (((size_t) blockIdx.x * UP_SOA_WARPS + warp) * 4) * 32;
+    const uint16_t* d_base = reinterpret_cast<const uint16_t*>(m.a[0].q8_up + (size_t) HC * N * LR) +
+                             ((size_t) blockIdx.x * UP_SOA_WARPS + warp) * 64;
+    const uint4 pair0 = hc_soa_ld_u4_cs(q_base + lane);
+    const uint4 pair1 = hc_soa_ld_u4_cs(q_base + 32 + lane);
+    const float my_d0 = q8_half(hc_soa_ld_u16_cs(d_base + lane));
+    const float my_d1 = q8_half(hc_soa_ld_u16_cs(d_base + 32 + lane));
+
+    if (t < T * HC) {
+        const int k = t / HC, c = t - k * HC;
+        float ss = 0.0f;
+#pragma unroll
+        for (int j = 0; j < Q8_CPS; ++j) ss += ssg[k * Q8_NKC + c * Q8_CPS + j];
+        const float r = rsqrtf(ss / (float) N + m.a[k].eps);
+        rsS[k][c] = r;
+        if (blockIdx.x == 0) m.a[k].rs[c] = r;
+    }
+    __syncthreads();
+    for (int i = t; i < T * PR; i += UP_SOA_THREADS) {
+        const int k = i / PR, r = i - k * PR;
+        if (r >= LR && (blockIdx.x != 0 || (m.a[k].w_inject == nullptr && m.a[k].q8_inject == nullptr))) continue;
+        float sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            float p = 0.0f;
+#pragma unroll
+            for (int j = 0; j < Q8_CPS; ++j) p += part[((size_t) k * Q8_NKC + c * Q8_CPS + j) * PR + r];
+            sum = fmaf(rsS[k][c], p, sum);
+        }
+        if (r < LR) {
+            const float x = sum / (float) HC;
+            lo[k][r] = x / (1.0f + __expf(-x));
+        } else {
+            m.a[k].inject_out[r - LR] = sum;
+        }
+    }
+    __syncthreads();
+    const uint4 pair2 = hc_soa_ld_u4_cs(q_base + 64 + lane);
+    const uint4 pair3 = hc_soa_ld_u4_cs(q_base + 96 + lane);
+
+    auto eval_row = [&](int qq, uint32_t q0, uint32_t q1, float my_d) {
+        const int r = warp + qq * UP_SOA_WARPS;
+        const int c = r / UP_SOA_COLS, dd = r - c * UP_SOA_COLS, i = c * N + d0 + dd;
+        const int dqq = (qq & 3) * 8;
+        const float d0_w = __shfl_sync(0xffffffffu, my_d, dqq + bl);
+        const float d1_w = __shfl_sync(0xffffffffu, my_d, dqq + 4 + bl);
+        const float4 w0 = q8_four(q0, d0_w);
+        const float4 w1 = q8_four(q1, d1_w);
+        float rv = 0.0f, wn = 0.0f, bo = 0.0f, ip = 0.0f;
+        bool apply = false;
+        if (owner) {
+            const FusedGrArgs& a = m.a[tk];
+            rv = a.R[i];
+            wn = a.w_norm[i];
+            apply = a.apply;
+            if (apply) { bo = a.bo_prev[d0 + dd]; ip = a.inj_prev[c]; }
+        }
+        float acc[P];
+#pragma unroll
+        for (int k = 0; k < P; ++k) acc[k] = 0.0f;
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const float4 x0 = *reinterpret_cast<const float4*>(&lo[k][4 * lane]);
+            acc[k] = fmaf(w0.x, x0.x, acc[k]); acc[k] = fmaf(w0.y, x0.y, acc[k]);
+            acc[k] = fmaf(w0.z, x0.z, acc[k]); acc[k] = fmaf(w0.w, x0.w, acc[k]);
+            const float4 x1 = *reinterpret_cast<const float4*>(&lo[k][128 + 4 * lane]);
+            acc[k] = fmaf(w1.x, x1.x, acc[k]); acc[k] = fmaf(w1.y, x1.y, acc[k]);
+            acc[k] = fmaf(w1.z, x1.z, acc[k]); acc[k] = fmaf(w1.w, x1.w, acc[k]);
+        }
+        const float mine = tsum<P>(acc, lane);
+        if (owner) {
+            if (apply) {
+                rv = fmaf(bo, 2.0f * sigmoidf_(ip / (float) HC), rv);
+                m.a[tk].R_out[i] = rv;
+            }
+            const float x = rv * wn * rsS[tk][c];
+            g[tk][c][dd] = x * sigmoidf_(mine);
+        }
+    };
+    eval_row(0, pair0.x, pair0.y, my_d0);
+    eval_row(1, pair0.z, pair0.w, my_d0);
+    eval_row(2, pair1.x, pair1.y, my_d0);
+    eval_row(3, pair1.z, pair1.w, my_d0);
+    eval_row(4, pair2.x, pair2.y, my_d1);
+    eval_row(5, pair2.z, pair2.w, my_d1);
+    eval_row(6, pair3.x, pair3.y, my_d1);
+    eval_row(7, pair3.z, pair3.w, my_d1);
+
+    __syncthreads();
+    const bool want_q8 = (m.a[0].q8_mixed != nullptr);
+    for (int i = t; i < T * UP_SOA_COLS; i += UP_SOA_THREADS) {
+        const int k = i >> 5, col = i & 31;
+        float sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) sum += g[k][c][col];
+        const float mv = sum / (float) HC;
+        m.a[k].mixed[d0 + col] = mv;
+        if (want_q8) g[k][0][col] = mv;
+    }
+    if (want_q8) {
+        __syncthreads();
+        if (warp < T) {
+            const float xi = g[warp][0][lane];
+            float amax = fabsf(xi), sum = xi;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            const float d = q8_1_finite(q81_div(amax, 127.0f));
+            const int8_t q = q8_1_quant(xi, d, amax);
+            GrQ81* y = reinterpret_cast<GrQ81*>(m.a[warp].q8_mixed) + d0 / 32;
+            y->qs[lane] = q;
+            if (lane == 0) y->ds = q8_1_ds(d, sum);
+        }
+    }
 }
 
 // K1b Winner: UP_COLS=4 (512 CTAs, 4 warps = 128 threads), MINBLK=4, SoA16_DIRECT (0 weight SMEM),
@@ -5826,6 +6037,15 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
 #endif
         }();
 #if !defined(__HIPCC__)
+        if (fused_gr_hc_soa128_enabled() &&
+            hc_soa128_lookup(m.a[0].q8_down) == 1 &&
+            hc_soa128_lookup(m.a[0].q8_up) == 3) {
+            if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+            gr_down_q8_soa128_kernel<T><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+            if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+            gr_up_q8_soa128_fp32_kernel<T><<<UP_SOA_BLOCKS, UP_SOA_THREADS, 0, st>>>(m, part, ssg);
+            return;
+        }
         if (tc_mode == 1 && fused_gr_hc_soa128_enabled() &&
             (reinterpret_cast<uintptr_t>(ssg) & 15u) == 0 &&
             hc_soa128_lookup(m.a[0].q8_down) == 1 &&
@@ -11443,8 +11663,37 @@ __global__ void __launch_bounds__(256) gr_dequant_q8_0_kernel(const uint8_t* __r
     out[b * 32 + lane] = bf16_from_f32(d * (float) (int8_t) p[2 + lane]);
 }
 
+static bool hc_soa128_sm75_enabled() {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    if constexpr (N != 2048 || HC != 4 || LR != 256) return false;
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_HC_SOA128_SM75");
+        return (v != nullptr && v[0] == '1' && v[1] == '\0') ? 1 : 0;
+    }();
+    if (!env) return false;
+    if (kFusedGrWideT > kFusedGrMaxT && hc_wide_enabled()) return false;
+    static std::atomic<int> ok[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    int cur = ok[dev].load(std::memory_order_acquire);
+    if (cur == 0) {
+        int ma = 0, mi = 0;
+        const bool good = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                          cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                          ma == 7 && mi >= 5;
+        if (!good) (void) cudaGetLastError();
+        cur = good ? 1 : -1;
+        ok[dev].store(cur, std::memory_order_release);
+    }
+    return cur > 0;
+#else
+    return false;
+#endif
+}
+
 bool fused_gr_hc_soa128_enabled() {
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    if (hc_soa128_sm75_enabled()) return true;
     const char* v = std::getenv("STRATA_HC_SOA128");
     if (v == nullptr || v[0] != '1' || v[1] != '\0') return false;
     // Wide down quantizes normalized activations to Q8_1; SoA slices use FP32.
@@ -11463,6 +11712,7 @@ bool fused_gr_hc_soa128_repack_inplace(uint8_t* q8_dev, int64_t ne0, int64_t ne1
     if constexpr (N != 2048 || HC != 4 || LR != 256) return false;
     if (!is_up && (ne0 != D || ne1 != LR)) return false;
     if (is_up && (ne0 != LR || ne1 != D)) return false;
+    const bool sm75 = hc_soa128_sm75_enabled();
     const size_t bytes = (size_t) (ne0 / 32) * (size_t) Q8B * (size_t) ne1;
     uint8_t* tmp = nullptr;
     if (cudaMalloc(&tmp, bytes) != cudaSuccess) { (void) cudaGetLastError(); return false; }
@@ -11470,6 +11720,8 @@ bool fused_gr_hc_soa128_repack_inplace(uint8_t* q8_dev, int64_t ne0, int64_t ne1
     if (!is_up) {
         const unsigned blocks = (unsigned) ((LR * Q8_NKC * 32 + 255) / 256);
         gr_repack_hc_down_soa128_kernel<<<blocks, 256, 0, st>>>(q8_dev, tmp);
+    } else if (sm75) {
+        gr_repack_hc_up_fp32_soa128_kernel<<<(unsigned) UP_SOA_BLOCKS, UP_SOA_THREADS, 0, st>>>(q8_dev, tmp);
     } else {
         gr_repack_hc_up4_soa128_kernel<<<(unsigned) (N / 4), 128, 0, st>>>(q8_dev, tmp);
     }
@@ -11479,8 +11731,13 @@ bool fused_gr_hc_soa128_repack_inplace(uint8_t* q8_dev, int64_t ne0, int64_t ne1
     cudaFree(tmp);
     if (!ok) { (void) cudaGetLastError(); return false; }
     {
+        static bool logged_sm75 = false;
+        if (sm75 && !logged_sm75) {
+            logged_sm75 = true;
+            std::fprintf(stderr, "strata hc: STRATA_HC_SOA128_SM75=1 repacking HC Q8_0 weights to coalesced SoA128 (FP32-exact, +0 MiB)\n");
+        }
         std::lock_guard<std::mutex> lk(hc_soa128_mu());
-        hc_soa128_map()[q8_dev] = is_up ? 2 : 1;
+        hc_soa128_map()[q8_dev] = is_up ? (sm75 ? 3 : 2) : 1;
     }
     return true;
 #else
@@ -11508,6 +11765,10 @@ void fused_gr_dequant_q8_0(const uint8_t* q8, uint16_t* bf16, int64_t n_blocks, 
     }
     if (kind == 2) {
         gr_dequant_hc_soa_up4_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(q8, bf16, n_blocks);
+        return;
+    }
+    if (kind == 3) {
+        gr_dequant_hc_soa_up_fp32_kernel<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, (cudaStream_t) stream>>>(q8, bf16, n_blocks);
         return;
     }
 #endif
