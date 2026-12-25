@@ -14,6 +14,7 @@
 #include <cstring>
 #include <limits>
 #include <vector>
+#include <random>
 
 namespace strata::glimmer {
 
@@ -71,7 +72,10 @@ inline void cpu_dflash_selector_chain(
     int rank,
     int vocab,
     const uint8_t* cand_cnt = nullptr, // [n_steps] or nullptr
-    int n_steps = 15) noexcept {
+    int n_steps = 15,
+    float draft_temperature = 0.0f,
+    std::mt19937_64* rng = nullptr,
+    float top_p = 1.0f) noexcept {
     if (!out_ids || n_steps < 0) return;
 
     const float neg_inf = -std::numeric_limits<float>::infinity();
@@ -124,47 +128,113 @@ inline void cpu_dflash_selector_chain(
             scores[c] = succ.score + dot;
         }
 
-        // Exact winner reduction matching GPU warp-0 butterfly (maximize score, tie-break by lowest token ID).
-        bool win_valid = false;
-        float best_v = neg_inf;
+        // Optional sampled draft distribution. The greedy path keeps the exact
+        // GPU selector chain; temperature > 0 samples a sharpened nucleus and
+        // writes its q over the 16 candidates for Leviathan rejection.
+        bool sampled_q = false;
+        float sampled_prob[16] = {0.0f};
         int final_lane = -1;
         int32_t final_id = 0;
 
-        for (int c = 0; c < 16; ++c) {
-            if (!real_cand[c] || std::isnan(scores[c])) continue;
-            const float sc = scores[c];
-            const int32_t cid = cand[r * 16 + c].id;
-            if (!win_valid || sc > best_v || (sc == best_v && cid < final_id)) {
-                win_valid = true;
-                best_v = sc;
-                final_lane = c;
-                final_id = cid;
-            }
-        }
-
-        bool has_q = win_valid;
-        if (!win_valid) {
-            // Fallback: pick lowest-index valid candidate (matches GPU __ffs(real_mask) - 1).
+        if (draft_temperature > 0.0f && rng != nullptr) {
+            float max_sc = neg_inf;
             for (int c = 0; c < 16; ++c) {
-                if (real_cand[c]) {
-                    final_lane = c;
-                    final_id = cand[r * 16 + c].id;
-                    has_q = true;
-                    break;
+                if (real_cand[c] && !std::isnan(scores[c]) && scores[c] > max_sc) max_sc = scores[c];
+            }
+            if (max_sc > -INFINITY) {
+                double wsum = 0.0;
+                for (int c = 0; c < 16; ++c) {
+                    if (!real_cand[c] || std::isnan(scores[c])) continue;
+                    const double w = std::exp(static_cast<double>(scores[c] - max_sc) /
+                                              static_cast<double>(draft_temperature));
+                    sampled_prob[c] = static_cast<float>(w);
+                    wsum += w;
+                }
+                if (wsum > 0.0) {
+                    for (int c = 0; c < 16; ++c) sampled_prob[c] = static_cast<float>(sampled_prob[c] / wsum);
+                    if (top_p > 0.0f && top_p < 1.0f) {
+                        int order[16];
+                        int n_valid = 0;
+                        for (int c = 0; c < 16; ++c) if (sampled_prob[c] > 0.0f) order[n_valid++] = c;
+                        for (int i = 1; i < n_valid; ++i) {
+                            const int k = order[i];
+                            int j = i - 1;
+                            while (j >= 0 && sampled_prob[order[j]] < sampled_prob[k]) { order[j + 1] = order[j]; --j; }
+                            order[j + 1] = k;
+                        }
+                        double cum = 0.0;
+                        for (int i = 0; i < n_valid; ++i) {
+                            cum += sampled_prob[order[i]];
+                            if (cum >= static_cast<double>(top_p)) {
+                                for (int j = i + 1; j < n_valid; ++j) sampled_prob[order[j]] = 0.0f;
+                                break;
+                            }
+                        }
+                        double keep_sum = 0.0;
+                        for (int c = 0; c < 16; ++c) keep_sum += sampled_prob[c];
+                        if (keep_sum > 0.0) {
+                            for (int c = 0; c < 16; ++c) sampled_prob[c] = static_cast<float>(sampled_prob[c] / keep_sum);
+                        }
+                    }
+                    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(*rng);
+                    double acc = 0.0;
+                    int pick = -1;
+                    for (int c = 0; c < 16; ++c) {
+                        if (sampled_prob[c] <= 0.0f) continue;
+                        pick = c;
+                        acc += sampled_prob[c];
+                        if (acc >= u) break;
+                    }
+                    if (pick >= 0) {
+                        final_lane = pick;
+                        final_id = cand[r * 16 + pick].id;
+                        sampled_q = true;
+                    }
                 }
             }
-            if (!has_q) {
-                final_lane = -1;
-                final_id = 0;
-            }
         }
 
-        const int32_t safe_win_id = (has_q && final_id >= 0 && final_id < vocab) ? final_id : 0;
-        if (out_cand_q) {
+        // Exact winner reduction matching GPU warp-0 butterfly (maximize score, tie-break by lowest token ID).
+        if (!sampled_q) {
+            bool win_valid = false;
+            float best_v = neg_inf;
             for (int c = 0; c < 16; ++c) {
-                out_cand_q[r * 16 + c] = (has_q && c == final_lane) ? 1.0f : 0.0f;
+                if (!real_cand[c] || std::isnan(scores[c])) continue;
+                const float sc = scores[c];
+                const int32_t cid = cand[r * 16 + c].id;
+                if (!win_valid || sc > best_v || (sc == best_v && cid < final_id)) {
+                    win_valid = true;
+                    best_v = sc;
+                    final_lane = c;
+                    final_id = cid;
+                }
             }
+            bool has_q = win_valid;
+            if (!win_valid) {
+                // Fallback: pick lowest-index valid candidate (matches GPU __ffs(real_mask) - 1).
+                for (int c = 0; c < 16; ++c) {
+                    if (real_cand[c]) {
+                        final_lane = c;
+                        final_id = cand[r * 16 + c].id;
+                        has_q = true;
+                        break;
+                    }
+                }
+                if (!has_q) {
+                    final_lane = -1;
+                    final_id = 0;
+                }
+            }
+            if (out_cand_q) {
+                for (int c = 0; c < 16; ++c) {
+                    out_cand_q[r * 16 + c] = (has_q && c == final_lane) ? 1.0f : 0.0f;
+                }
+            }
+        } else if (out_cand_q) {
+            for (int c = 0; c < 16; ++c) out_cand_q[r * 16 + c] = sampled_prob[c];
         }
+
+        const int32_t safe_win_id = (final_id >= 0 && final_id < vocab) ? final_id : 0;
         out_ids[r + 1] = safe_win_id;
         pred_id = safe_win_id;
     }
@@ -181,10 +251,13 @@ inline void cpu_dflash_selector_chain15(
     int32_t anchor_id,
     int rank,
     int vocab,
-    const uint8_t* cand_cnt = nullptr) noexcept {
+    const uint8_t* cand_cnt = nullptr,
+    float draft_temperature = 0.0f,
+    std::mt19937_64* rng = nullptr,
+    float top_p = 1.0f) noexcept {
     cpu_dflash_selector_chain<CandT>(
         h_sel_pred, h_sel_succ, cand, gate, out_ids, out_cand_q,
-        anchor_id, rank, vocab, cand_cnt, 15);
+        anchor_id, rank, vocab, cand_cnt, 15, draft_temperature, rng, top_p);
 }
 
 // Lightweight stateful Host-RAM selector holding non-owning or owned BF16 tables.
@@ -227,10 +300,13 @@ public:
         int32_t* out_ids,
         float* out_cand_q,
         int32_t anchor_id,
-        const uint8_t* cand_cnt = nullptr) const noexcept {
+        const uint8_t* cand_cnt = nullptr,
+        float draft_temperature = 0.0f,
+        std::mt19937_64* rng = nullptr,
+        float top_p = 1.0f) const noexcept {
         cpu_dflash_selector_chain15<CandT>(
             pred_, succ_, cand, gate, out_ids, out_cand_q,
-            anchor_id, rank_, vocab_, cand_cnt);
+            anchor_id, rank_, vocab_, cand_cnt, draft_temperature, rng, top_p);
     }
 
 private:

@@ -2030,9 +2030,9 @@ inline bool launch_q256(const uint8_t* W, const Q81Block* X, float* Y,
         if (!FusedSiLUMul && splitk_scratch != nullptr && chunks >= 24) {
             if (N <= 512) n_splits = 4;
             else if (N <= 4096) n_splits = 4;
-            else if (N <= 6656) n_splits = 4;
+            else if (N <= 6656) n_splits = 8;
             while (n_splits > 1 &&
-                   (chunks / n_splits < 4 || static_cast<size_t>(n_splits) * total > splitk_scratch_floats)) {
+                   (chunks / n_splits < 3 || static_cast<size_t>(n_splits) * total > splitk_scratch_floats)) {
                 n_splits >>= 1;
             }
         }
