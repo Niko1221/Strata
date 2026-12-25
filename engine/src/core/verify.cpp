@@ -8126,8 +8126,10 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     }
 #endif
     for (SessionState* x : slots) {
+        // slot-contexts: a slot's session may hold a smaller context than the stage's own (--slot-contexts);
+        // it may not exceed it (max_blocks_ and the batch buffers are sized from ss_->max_cells)
         if (x == nullptr || x->layer_lo != ss_->layer_lo || x->layer_hi != ss_->layer_hi ||
-            x->max_cells != ss_->max_cells || x->gdn_ord0 != ss_->gdn_ord0 || x->qsa_ord0 != ss_->qsa_ord0) {
+            x->max_cells > ss_->max_cells || x->gdn_ord0 != ss_->gdn_ord0 || x->qsa_ord0 != ss_->qsa_ord0) {
             err = "verify: a slot's session is not carved like the stage's own (layer range, context)";
             return false;
         }
