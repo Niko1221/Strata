@@ -66,7 +66,50 @@ struct Segs {
     const uint8_t* w[4];
     float* y[4];
     int n[4];
+    size_t off[4];
 };
+
+// Reusable per-device deterministic split-K partial buffer (#11458: eliminates non-deterministic float atomicAdd).
+struct SplitScratch {
+    float* ptr = nullptr;
+    size_t cap = 0;
+    ~SplitScratch() {
+        if (ptr) { (void)cudaFree(ptr); ptr = nullptr; cap = 0; }
+    }
+};
+std::mutex g_t70_split_mu;
+std::unordered_map<int, SplitScratch> g_t70_split_bufs;
+
+float* ensure_split_scratch(int dev, size_t need_floats) {
+    std::lock_guard<std::mutex> lock(g_t70_split_mu);
+    SplitScratch& ss = g_t70_split_bufs[dev];
+    if (ss.cap < need_floats) {
+        const size_t new_cap = std::max(need_floats, size_t{2} * 1024u * 1024u);
+        if (ss.ptr) { (void)cudaFree(ss.ptr); ss.ptr = nullptr; ss.cap = 0; }
+        check_err(cudaMalloc(&ss.ptr, new_cap * sizeof(float)), "split scratch cudaMalloc");
+        ss.cap = new_cap;
+    }
+    return ss.ptr;
+}
+
+__global__ void __launch_bounds__(256) k_reduce_splits(Segs sg, int nseg, const float* __restrict__ part,
+                                                       size_t stride, int T, int splits) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= stride) return;
+    float acc = 0.0f;
+    for (int s = 0; s < splits; ++s) {
+        acc += part[static_cast<size_t>(s) * stride + idx];
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (i < nseg) {
+            const size_t sz = static_cast<size_t>(T) * static_cast<size_t>(sg.n[i]);
+            if (idx >= sg.off[i] && idx < sg.off[i] + sz) {
+                sg.y[i][idx - sg.off[i]] = acc;
+                return;
+            }
+        }
+    }
+}
 
 struct DeviceRestoreGuard {
     int prev = 0;
@@ -205,13 +248,13 @@ __device__ __forceinline__ void decode16(const Head& h, const uint32_t (&q)[4 * 
 }
 
 // Constant indices only: a runtime index into the parameter arrays would copy them to local memory.
-__device__ __forceinline__ bool find_seg(const Segs& sg, int nseg, int& tile, const uint8_t*& w, float*& y, int& n) {
-    w = nullptr; y = nullptr; n = 0;
+__device__ __forceinline__ bool find_seg(const Segs& sg, int nseg, int& tile, const uint8_t*& w, float*& y, int& n, size_t& seg_off) {
+    w = nullptr; y = nullptr; n = 0; seg_off = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         if (w == nullptr && i < nseg) {
             const int nt = sg.n[i] / 16;
-            if (tile < nt) { w = sg.w[i]; y = sg.y[i]; n = sg.n[i]; }
+            if (tile < nt) { w = sg.w[i]; y = sg.y[i]; n = sg.n[i]; seg_off = sg.off[i]; }
             else tile -= nt;
         }
     }
@@ -227,7 +270,8 @@ template <int N> __device__ __forceinline__ void stage_table(uint32_t* s, const 
 // kWarps warps (tiles) of a block share the staged activations and the lookup table.
 template <Kind K, int kWarps>
 __global__ void __launch_bounds__(kWarps * 32) k_block(Segs sg, int nseg, int tiles, const __half* __restrict__ x, int n_in,
-                                                       int ncols, int splits, const uint32_t* __restrict__ table) {
+                                                       int ncols, int splits, const uint32_t* __restrict__ table,
+                                                       float* __restrict__ part, size_t stride) {
 #ifdef GLIMMER_TILES70_DEVICE
     using namespace nvcuda;
     using FragA = wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major>;
@@ -240,8 +284,8 @@ __global__ void __launch_bounds__(kWarps * 32) k_block(Segs sg, int nseg, int ti
     const int r = ((lane >> 4) & 1) * 4 + ((lane >> 2) & 1) * 8 + (lane & 3);
     stage_table<Fmt<K>::table>(s_t, table);
     int tile = int(blockIdx.x) * kWarps + warp;
-    const uint8_t* w; float* y; int n_out;
-    const bool ok = tile < tiles && find_seg(sg, nseg, tile, w, y, n_out);
+    const uint8_t* w; float* y; int n_out; size_t seg_off;
+    const bool ok = tile < tiles && find_seg(sg, nseg, tile, w, y, n_out, seg_off);
     const int nsb = n_in / 256, per = (nsb + splits - 1) / splits;
     const int sb0 = int(blockIdx.y) * per, sb1 = min(nsb, sb0 + per);
     const uint8_t* tw = ok ? w + size_t(tile) * nsb * kSb + r * 16 : nullptr;
@@ -285,14 +329,14 @@ __global__ void __launch_bounds__(kWarps * 32) k_block(Segs sg, int nseg, int ti
     for (int i = lane; i < 256; i += 32) {
         const int rr = i & 15, col = i >> 4;
         if (col < ncols) {
-            float* d = y + size_t(col) * n_out + tile * 16 + rr;
+            const size_t elem_off = size_t(col) * n_out + tile * 16 + rr;
             const float v = s_c[warp][rr * 16 + col] * (1.0f / kDown);
-            if (splits > 1) atomicAdd(d, v);
-            else *d = v;
+            if (splits > 1) part[size_t(blockIdx.y) * stride + seg_off + elem_off] = v;
+            else y[elem_off] = v;
         }
     }
 #else
-    (void)sg; (void)nseg; (void)tiles; (void)x; (void)n_in; (void)ncols; (void)splits; (void)table;
+    (void)sg; (void)nseg; (void)tiles; (void)x; (void)n_in; (void)ncols; (void)splits; (void)table; (void)part; (void)stride;
 #endif
 }
 
@@ -703,11 +747,14 @@ void block(Kind k, int nseg, const void* const* w, float* const* y, const int* n
     const int warps = (warps_in == 4) ? 4 : (warps_in == 16) ? 16 : 8;
     Segs sg{};
     int tiles = 0;
+    size_t stride = 0;
     for (int i = 0; i < nseg; ++i) {
         sg.w[i] = static_cast<const uint8_t*>(w[i]);
         sg.y[i] = y[i];
         sg.n[i] = n_out[i];
+        sg.off[i] = stride;
         tiles += n_out[i] / 16;
+        stride += static_cast<size_t>(T) * static_cast<size_t>(n_out[i]);
     }
     if (tiles <= 0) return;
     const int blocks = (tiles + warps - 1) / warps, nsb = n_in / 256;
@@ -715,22 +762,23 @@ void block(Kind k, int nseg, const void* const* w, float* const* y, const int* n
     int splits = std::max(1, std::min(nsb / 2, (target + blocks / 2) / blocks));
     const int per = (nsb + splits - 1) / splits;
     splits = (nsb + per - 1) / per;
-    if (splits > 1) {
-        for (int i = 0; i < nseg; ++i) {
-            check_err(cudaMemsetAsync(y[i], 0, sizeof(float) * static_cast<size_t>(T) * n_out[i], s),
-                      "block GEMM memset");
-        }
-    }
     int cur_dev = dev;
     if (cur_dev < 0) check_err(cudaGetDevice(&cur_dev), "cudaGetDevice");
+    float* part = nullptr;
+    if (splits > 1) {
+        part = ensure_split_scratch(cur_dev, static_cast<size_t>(splits) * stride);
+    }
     const uint32_t* tab = table_for(cur_dev, k);
     with_kind(k, [&](auto K) {
         const dim3 grid(static_cast<unsigned>(blocks), static_cast<unsigned>(splits));
-        if (warps == 4) k_block<decltype(K)::value, 4><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, T, splits, tab);
-        else if (warps == 8) k_block<decltype(K)::value, 8><<<grid, 256, 0, s>>>(sg, nseg, tiles, x, n_in, T, splits, tab);
-        else k_block<decltype(K)::value, 16><<<grid, 512, 0, s>>>(sg, nseg, tiles, x, n_in, T, splits, tab);
+        if (warps == 4) k_block<decltype(K)::value, 4><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, T, splits, tab, part, stride);
+        else if (warps == 8) k_block<decltype(K)::value, 8><<<grid, 256, 0, s>>>(sg, nseg, tiles, x, n_in, T, splits, tab, part, stride);
+        else k_block<decltype(K)::value, 16><<<grid, 512, 0, s>>>(sg, nseg, tiles, x, n_in, T, splits, tab, part, stride);
         return 0;
     });
+    if (splits > 1) {
+        k_reduce_splits<<<static_cast<unsigned>((stride + 255u) / 256u), 256, 0, s>>>(sg, nseg, part, stride, T, splits);
+    }
     check_last("block GEMM");
 }
 
