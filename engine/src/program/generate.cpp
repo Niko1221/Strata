@@ -11242,7 +11242,21 @@ int main(int argc, char** argv) {
             std::fseek(f, 0, SEEK_END);
             const long size = std::ftell(f);
             std::fclose(f);
-            if (size >= 4 && size % 4 == 0) bytes += (int64_t) (size / 4) * (int64_t) native_head.row_bytes() + (int64_t) size;
+            if (size >= 4 && size % 4 == 0) {
+                const int64_t n_rows = (int64_t) (size / 4);
+                int64_t est_bytes = n_rows * (int64_t) native_head.row_bytes();
+#if defined(STRATA_Q4_OPT)
+                const char* hq4 = std::getenv("STRATA_DF2_HEAD_Q4");
+                const int hq4_mode = (hq4 != nullptr && hq4[0] != '\0') ? std::atoi(hq4) : 0;
+                if ((hq4_mode == 1 || hq4_mode == 2) && (g.n_embd % 32) == 0) {
+                    const int64_t q4_rb = (g.n_embd / 32) * 18;
+                    const int64_t eff_rows = (hq4_mode == 2) ? ((n_rows + 15) & ~15ll) : n_rows;
+                    const int64_t q4_bytes = eff_rows * q4_rb;
+                    if (q4_bytes < est_bytes) est_bytes = q4_bytes;
+                }
+#endif
+                bytes += est_bytes + (int64_t) size;
+            }
         }
         return bytes;
     };
