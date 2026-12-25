@@ -7,8 +7,10 @@ import json
 import math
 import os
 import re
+import errno
 import socket
 import socketserver
+import stat
 import sys
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -66,6 +68,130 @@ class Server(ThreadingHTTPServer):
         if tel is not None and hasattr(tel, "close"):
             tel.close()
         super().server_close()
+
+
+def parse_uds_mode(value) -> int:
+    """Parse an octal Unix socket mode (e.g. '0600', '660', or int 0o600); defaults to 0o600."""
+    if value is None or value == "":
+        return 0o600
+    if isinstance(value, bool):
+        raise ValueError("uds_mode must be an octal permission mode like 0600 or 0660")
+    if isinstance(value, int):
+        mode = value
+    elif isinstance(value, str):
+        raw = value.strip()
+        if raw.lower().startswith("0o"):
+            raw = raw[2:]
+        if not raw or any(ch not in "01234567" for ch in raw):
+            raise ValueError(f"invalid --uds-mode {value!r}: expected octal digits like 0600 or 0660")
+        mode = int(raw, 8)
+    else:
+        raise ValueError(f"invalid --uds-mode {value!r}: expected octal digits like 0600 or 0660")
+    if not (0 <= mode <= 0o777):
+        raise ValueError(f"invalid --uds-mode {value!r}: mode must be between 0000 and 0777")
+    return mode
+
+
+def validate_uds_path(uds_path: str | os.PathLike) -> Path:
+    """Validate a POSIX Unix domain socket path; requires an absolute filesystem path."""
+    if UnixServer is None:
+        raise OSError(errno.EAFNOSUPPORT if hasattr(errno, "EAFNOSUPPORT") else errno.ENOSYS,
+                      "Unix domain sockets are not supported on this platform")
+    raw = os.fspath(uds_path)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("--uds path must not be empty")
+    if "\x00" in raw:
+        raise ValueError("--uds path must not contain NUL bytes")
+    if not os.path.isabs(raw):
+        raise ValueError(f"--uds requires an absolute filesystem path, got {raw!r}")
+    return Path(raw)
+
+
+def check_uds_path_available(uds_path: str | os.PathLike) -> Path:
+    """Verify that `uds_path` can safely be bound without clobbering a live listener, regular file, or symlink."""
+    p = validate_uds_path(uds_path)
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        parent = p.parent
+        if parent.exists() and not parent.is_dir():
+            raise OSError(errno.ENOTDIR, f"parent of --uds path is not a directory: {parent}")
+        return p
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISSOCK(st.st_mode):
+        raise OSError(errno.EEXIST, f"refusing to replace non-socket path: {p}")
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        probe.settimeout(0.5)
+        probe.connect(str(p))
+    except OSError as e:
+        if e.errno in (errno.ECONNREFUSED, errno.ENOENT):
+            return p
+        raise OSError(e.errno or errno.EACCES, f"cannot verify existing Unix socket {p}: {e}") from e
+    else:
+        raise OSError(errno.EADDRINUSE, f"Unix domain socket is already in use: {p}")
+    finally:
+        probe.close()
+
+
+if hasattr(socket, "AF_UNIX") and hasattr(socketserver, "UnixStreamServer"):
+    class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        """Threaded HTTP server bound to a local POSIX Unix domain socket (--uds)."""
+
+        daemon_threads = True
+        request_queue_size = Server.request_queue_size
+
+        def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True, *, mode: int = 0o600):
+            self._uds_mode = parse_uds_mode(mode)
+            self._bound_inode: tuple[int, int] | None = None
+            uds_path = validate_uds_path(server_address)
+            super().__init__(str(uds_path), RequestHandlerClass, bind_and_activate)
+
+        def server_bind(self):
+            p = check_uds_path_available(self.server_address)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                st = os.lstat(p)
+            except FileNotFoundError:
+                st = None
+            if st is not None:
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISSOCK(st.st_mode):
+                    raise OSError(errno.EEXIST, f"refusing to replace non-socket path: {p}")
+                p.unlink()
+            super().server_bind()
+            try:
+                os.chmod(p, self._uds_mode)
+                bound_st = os.lstat(p)
+                self._bound_inode = (bound_st.st_dev, bound_st.st_ino)
+            except OSError:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+                raise
+            self.server_name = "localhost"
+            self.server_port = 0
+
+        def handle_error(self, request, client_address):
+            if not isinstance(sys.exc_info()[1], ConnectionError):
+                super().handle_error(request, client_address)
+
+        def server_close(self):
+            tel = getattr(getattr(self, "svc", None), "telemetry", None)
+            if tel is not None and hasattr(tel, "close"):
+                tel.close()
+            path = self.server_address
+            owned = self._bound_inode
+            self._bound_inode = None
+            super().server_close()
+            if owned is not None:
+                try:
+                    st = os.lstat(path)
+                    if stat.S_ISSOCK(st.st_mode) and (st.st_dev, st.st_ino) == owned:
+                        os.unlink(path)
+                except OSError:
+                    pass
+else:
+    UnixServer = None
 
 
 def warn_tight_ram(arena_mib) -> None:
