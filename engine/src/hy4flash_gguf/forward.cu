@@ -1002,7 +1002,7 @@ bool room_for(std::size_t bytes, std::size_t extra_reserve = 0) {
     strata::hy4_flash::own::mem_info(&free_b, &total_b);
     const std::size_t headroom = extra_reserve > 0
         ? (total_b <= (std::size_t(18) << 30)
-               ? (std::size_t(1536) << 20)
+               ? (std::size_t(1024) << 20)
                : std::min<std::size_t>((std::size_t) 3584 << 20,
                                        std::max<std::size_t>((std::size_t) 3072 << 20, total_b / 8)))
         : ((std::size_t) 5 << 30);
@@ -1336,7 +1336,8 @@ struct ExpertSlices {
     // chooses any write destination; router rank order must not make a later hit evictable.
     bool plan_slots(int block_id, int pi, const int32_t* ids, int k,
                     std::vector<int32_t>& indices, std::vector<uint8_t>& is_hit,
-                    std::vector<Miss>& missing, uint32_t on_cpu=0, bool hot_admission=false) {
+                    std::vector<Miss>& missing, uint32_t on_cpu=0, bool hot_admission=false,
+                    uint32_t force_admit=0) {
         if (pi < 0 || pi >= n_pools || k <= 0 || k > kWays) return false;
         TierPool& q = pools[pi]; const int permanent = q.n - q.overflow;
         if (++group_mark == 0) { std::fill(claimed.begin(), claimed.end(), 0); group_mark = 1; }
@@ -1381,6 +1382,14 @@ struct ExpertSlices {
                 if (hot_cache && hot_admission) {
                     const std::size_t key = (std::size_t)block_id * n_expert + ids[j];
                     slot = heat.victim(key, q.g0, permanent, q.hot_hand, key_of, claimed, group_mark);
+                    if (slot < 0 && (force_admit & (1u << j))) {
+                        for (int scan = 0; scan < 2 * permanent; ++scan) {
+                            const int cand = q.hand; q.hand = (q.hand + 1) % permanent;
+                            if (claimed[(std::size_t)(q.g0+cand)] == group_mark) continue;
+                            if (used[(std::size_t)(q.g0+cand)]) { used[(std::size_t)(q.g0+cand)] = 0; continue; }
+                            slot = cand; break;
+                        }
+                    }
                     if (slot < 0) ++hot_rejected; else ++hot_admitted;
                 } else for (int scan = 0; scan < 2 * permanent; ++scan) {
                     const int cand = q.hand; q.hand = (q.hand + 1) % permanent;
@@ -1624,7 +1633,8 @@ struct ExpertSlices {
         cpu_submit_at=std::chrono::steady_clock::now();
         cpu_pending=true;cpu_cv.notify_one();return true;
     }
-    uint32_t choose_peer_and_upload(const AsyncLayer& a, const int32_t* ids, uint32_t on_cpu) {
+    uint32_t choose_peer_and_upload(const AsyncLayer& a, const int32_t* ids, uint32_t on_cpu, uint32_t* promoted_mask = nullptr) {
+        if (promoted_mask) *promoted_mask = 0;
         // Strictly lookup-only in decode: zero synchronous memcpy/cudaMemcpy on the decode path.
         if (!peer.ready() || !a.cpu_input_host || !a.cpu_output_host || !a.cpu_output_device) return 0;
         if (peer_ptr.empty()) return 0;
@@ -1650,6 +1660,7 @@ struct ExpertSlices {
                     if (peer_hit_count[pkey] >= (uint16_t)promote_hits) {
                         peer_hit_count[pkey] = 0;
                         ++peer_promotions;
+                        if (promoted_mask) *promoted_mask |= (1u << j);
                         // Allow normal CUDA0 promotion via missing/H2D instead of pinning on CUDA1.
                         continue;
                     }
@@ -1688,16 +1699,28 @@ struct ExpertSlices {
             }
             return false;
         };
-        // Pass 1: upload misses observed during prefill (not already in CUDA0).
+        // Pass 1: upload misses observed during prefill (not already in CUDA0), hottest first.
         bool full = false;
+        std::vector<std::pair<const AsyncLayer*, int>> prefill_cands;
         for (const auto& lp : async_layers) {
-            if (!lp || full) continue;
+            if (!lp) continue;
             for (int id = 0; id < n_expert; ++id) {
                 const std::size_t pkey = (std::size_t)lp->block * n_expert + id;
-                if (pkey < peer_resident.size() && peer_resident[pkey] && slot_of[pkey] < 0) {
-                    if (!try_upload(*lp, id)) { full = true; break; }
-                }
+                if (pkey < peer_resident.size() && peer_resident[pkey] && slot_of[pkey] < 0)
+                    prefill_cands.push_back({lp.get(), id});
             }
+        }
+        if (hot_cache && !prefill_cands.empty()) {
+            std::stable_sort(prefill_cands.begin(), prefill_cands.end(), [&](const auto& a, const auto& b) {
+                const std::size_t ka = (std::size_t)a.first->block * n_expert + a.second;
+                const std::size_t kb = (std::size_t)b.first->block * n_expert + b.second;
+                return heat.score(ka) > heat.score(kb);
+            });
+        }
+        int hot_uploaded = 0;
+        for (const auto& c : prefill_cands) {
+            if (!try_upload(*c.first, c.second)) { full = true; break; }
+            ++hot_uploaded;
         }
         // Pass 2: fill any remaining peer arena capacity round-robin by expert id.
         if (!full) {
@@ -1708,8 +1731,8 @@ struct ExpertSlices {
                 }
             }
         }
-        std::fprintf(stderr, "hy4_flash: CUDA1 (peer) prefilled %d experts (%.2f / %.2f GiB)\n",
-                     uploaded, double(peer_used_bytes) / double(1ull << 30),
+        std::fprintf(stderr, "hy4_flash: CUDA1 (peer) prefilled %d experts (%d prefill-hot, %.2f / %.2f GiB)\n",
+                     uploaded, hot_uploaded, double(peer_used_bytes) / double(1ull << 30),
                      double(peer.exp_bytes) / double(1ull << 30));
     }
     void cpu_loop() {
@@ -1874,10 +1897,11 @@ struct ExpertSlices {
                 if(!valid){async_fail(11,"GPU all-hit owner snapshot mismatch");break;}
             }
             const uint32_t on_cpu=fast?0:choose_cpu(a,ids);
-            const uint32_t on_peer=(fast||!peer.ready())?0:choose_peer_and_upload(a,ids,on_cpu);
+            uint32_t peer_promoted=0;
+            const uint32_t on_peer=(fast||!peer.ready())?0:choose_peer_and_upload(a,ids,on_cpu,&peer_promoted);
             const uint32_t off_mask=on_cpu|on_peer;
             { OffloadNvtx mark("hy4-flash.async_cache_plan");
-              if(!plan_slots(a.block,a.pool,ids,async_k,indices,hit,missing,off_mask,true)){async_fail(3,"slot plan invariant");break;} }
+              if(!plan_slots(a.block,a.pool,ids,async_k,indices,hit,missing,off_mask,true,peer_promoted)){async_fail(3,"slot plan invariant");break;} }
             if(fast) {
                 bool valid=missing.empty();
                 for(int j=0;j<async_k;++j)valid=valid && hit[j] && indices[j]==snapshot[j];
@@ -1938,9 +1962,14 @@ struct ExpertSlices {
         if (cpu_experts) return true;
         const ArchTuning at = detect_arch_tuning();
         const char* cap = std::getenv("STRATA_HY4_FLASH_CPU_MISS_MAX");
+        const bool peer_compute_on = [] {
+            const char* v = std::getenv("STRATA_HY4_FLASH_PEER_COMPUTE");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        const bool peer_will_compute = peer.ready() || (strata::hy4_flash::own::peer_device() >= 0 && peer_compute_on);
         // Out-of-the-box whole-PC default: enable concurrent CPU misses on discrete GPUs with partial
-        // expert residency (disabled automatically on UMA / GB10 or when active CUDA1 peer compute is ready).
-        cpu_max = cap ? std::atoi(cap) : ((at.unified_memory || peer.ready()) ? 0 : 12);
+        // expert residency (disabled automatically on UMA / GB10 or when active CUDA1 peer compute is active).
+        cpu_max = cap ? std::atoi(cap) : ((at.unified_memory || peer_will_compute) ? 0 : 12);
         if (cpu_max < 0 || cpu_max > kWays) return false;
         if (!cpu_max) return true;
 
@@ -2345,7 +2374,7 @@ struct ExpertSlices {
             if (strata::hy4_flash::own::mem_info(&free_b, &total_b) == cudaSuccess) {
                 const std::size_t hr = extra_reserve > 0
                     ? (total_b <= (std::size_t(18) << 30)
-                           ? (std::size_t(1536) << 20)
+                           ? (std::size_t(1024) << 20)
                            : std::min<std::size_t>((std::size_t) 3584 << 20,
                                                    std::max<std::size_t>((std::size_t) 3072 << 20, total_b / 8)))
                     : ((std::size_t) 5 << 30);
@@ -2792,7 +2821,23 @@ struct ExpertSlices {
             if (e < 0 || e >= n_expert) continue;
             const std::size_t key = (std::size_t) block_id * (std::size_t) n_expert + (std::size_t) e;
             if (key >= slot_of.size() || slot_of[key] >= 0) continue;   // already resident
-            if (q.next_free >= permanent) break;                        // pool full: leave it to decode
+            if (q.next_free >= permanent) {
+                // Pool full: record remaining prompt-routed experts so prefill_peer_arena()
+                // preloads the hottest prefill misses into CUDA1 instead of arbitrary expert IDs.
+                if (peer.ready()) {
+                    if (peer_resident.size() < slot_of.size()) peer_resident.resize(slot_of.size(), 0);
+                    const bool all_experts = (want.size() >= (std::size_t) n_expert);
+                    for (std::size_t j = i; j < want.size(); ++j) {
+                        const int ej = want[j];
+                        if (ej < 0 || ej >= n_expert) continue;
+                        const std::size_t kj = (std::size_t) block_id * (std::size_t) n_expert + (std::size_t) ej;
+                        if (kj < slot_of.size() && slot_of[kj] < 0) {
+                            if (!all_experts || !hot_cache || heat.score(kj) > 0) peer_resident[kj] = 1;
+                        }
+                    }
+                }
+                break;                        // pool full: leave it to decode
+            }
             const int slot = q.next_free++;
             for (int r = 0; r < 3; ++r) {
                 const char* src = static_cast<const char*>(bank.dev) + bank.plane[r] +
@@ -5499,9 +5544,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                      idx_engaged ? "ENGAGED" : "disengaged", base_pos);
     }
 
-    // Decode graphs: default ON on single GPU via --decode-graphs (opt.decode_graphs),
-    // cleanly guarded OFF whenever multi-GPU peer pooling or layer-split is active.
-    const bool peer_active = own::peer_device() >= 0 || opt.gpu_mode != 0;
+    // Decode graphs: default ON on single GPU and active CUDA1 PeerDev (whose peer.st compute
+    // is fully decoupled from CUDA0's stream), cleanly guarded OFF for layer-split or passive peer pool.
+    const bool peer_active = (opt.gpu_mode == 2) ||
+                             ((own::peer_device() >= 0 || opt.gpu_mode == 1) && !wk.slices.peer.ready());
     static const int token_graph_env = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_TOKEN_GRAPH");
         return v == nullptr ? -1 : (std::atoi(v) != 0 ? 1 : 0);

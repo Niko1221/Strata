@@ -108,7 +108,7 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
             t.name = "bw_small";
             t.mmvq_rows_q4k = 4;
             t.mmvq_rows_iq = 4;
-            t.mmvq_rows_q8_0 = 2;
+            t.mmvq_rows_q8_0 = 4;
             t.mmvq_min_warps = 768;
             t.pgemm_use_mma = true;
             t.pgemm_max_cfg = 2;

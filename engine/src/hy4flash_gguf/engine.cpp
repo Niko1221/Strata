@@ -686,8 +686,11 @@ int run_impl(int argc, char** argv) {
         if (fo.gpu_mode == 0) fo.gpu_mode = 2;
     }
     if (fo.gpu_mode != 0) {
-        // Multi-GPU peer / layer-split cleanly disables single-GPU decode graph capture.
-        fo.decode_graphs = false;
+        // Layer-split (and passive peer pool when STRATA_HY4_FLASH_PEER_COMPUTE=0) disables single-GPU decode graphs;
+        // active CUDA1 PeerDev keeps CUDA0's stream single-GPU and graph-safe.
+        const char* pc = std::getenv("STRATA_HY4_FLASH_PEER_COMPUTE");
+        const bool peer_compute_on = (fo.gpu_mode == 1) && (pc == nullptr || std::atoi(pc) != 0);
+        if (!peer_compute_on) fo.decode_graphs = false;
         if (own::peer_device() < 0) {
             int n_dev = 0, primary = 0;
             if (cudaGetDeviceCount(&n_dev) == cudaSuccess && n_dev >= 2 && cudaGetDevice(&primary) == cudaSuccess) {
