@@ -7282,6 +7282,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         sp.counter = (uint64_t) pos0;
         // STRATA_SPEC_PROB / core tree stochastic sampling (`sample_tokens_tree`)
         bool judged = false;
+#if !defined(STRATA_GPU_METAL)
         const strata::spec::CoreTreeStochMeta* const tmeta = tree_stoch_meta_;
         tree_stoch_meta_ = nullptr;
         if (sampled && has_active_tree() && T <= kTreeCap) {
@@ -7323,7 +7324,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                                                 d_q, nq, m_out_, cs_);
                 }
             }
-        } else if (sampled && (measure || (spec_q_ != nullptr && spec_nq_ > 0 && T > 1)) && T <= kVerifyMaxT) {
+        } else
+#else
+        tree_stoch_meta_ = nullptr;
+#endif
+        if (sampled && (measure || (spec_q_ != nullptr && spec_nq_ > 0 && T > 1)) && T <= kVerifyMaxT) {
             if (d_spec_ == nullptr &&
                 cudaMalloc((void**) &d_spec_, (size_t) kVerifyMaxT * (1 + strata::core::kSpecQStride) * sizeof(int32_t)) !=
                     cudaSuccess) {

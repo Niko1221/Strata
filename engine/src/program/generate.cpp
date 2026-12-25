@@ -33539,11 +33539,15 @@ int main(int argc, char** argv) {
             const bool srv_mtp_tree = serve_ubtree_ready && !req_df2 && use_mtp && req_sp.greedy && req_sp.temperature <= 0.0f &&
                                       hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr &&
                                       strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_TREE", true);
+#if !defined(STRATA_GPU_METAL)
             const bool srv_core_mtp_tree = strata::spec::core_spec_tree_slot_safe(serve_core_tree_ready, batch_direct_slot, false) &&
                                            !srv_mtp_tree && !req_df2 && use_mtp && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr &&
                                            !(active_mtp().coupled() && !active_mtp().prob()) &&
                                            (req_sp.greedy || req_sp.temperature <= 0.0f ||
                                             strata::kernels::sample_tokens_tree_supported(core_tree_max_nodes, (int) g.n_vocab));
+#else
+            constexpr bool srv_core_mtp_tree = false;
+#endif
             static const bool srv_spec_stats_on = strata::spec::CoreSpecStats::env_enabled(
                 ::strata::program::RuntimeConfig::value("STRATA_SPEC_STATS"));
             strata::spec::CoreSpecStats srv_spec_stats{};
