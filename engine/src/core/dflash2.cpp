@@ -47,6 +47,10 @@
 #include <vector>
 #endif  // STRATA_RTX30_CUDA
 
+#if defined(STRATA_HYBRID)
+extern "C" int strata_hybrid_is_hip_device(int ordinal);   // cmake/hybrid.cmake; defined in src/core/hybrid_runtime.cpp
+#endif
+
 namespace strata::core {
 namespace {
 
@@ -541,6 +545,31 @@ bool Dflash2Drafter::make_streams(std::string& err) {
         (void) cudaGetLastError();
         ce = hipStreamCreateWithFlags(&cs_, hipStreamNonBlocking);
         if (ce == cudaSuccess) ce = hipStreamCreateWithFlags(&cs2_, hipStreamNonBlocking);
+    }
+    if (ce != cudaSuccess) {
+        reset_streams();
+        err = std::string("dflash2: stream creation failed: ") + cudaGetErrorString(ce);
+        return false;
+    }
+#elif defined(STRATA_HYBRID)
+    // Hybrid: the drafter takes the defaults of the runtime its card runs on (device 0; the wrapped calls reach it):
+    // CUDA default priority policy on a CUDA primary, the HIP opt-in rule (STRATA_DF2_PRIO=1) on a HIP primary.
+    static const bool hip0 = strata_hybrid_is_hip_device(0) != 0;
+    static const bool hi_prio = [] { const char* e = std::getenv("STRATA_DF2_PRIO");
+        return hip0 ? (e != nullptr && e[0] == '1') : !(e != nullptr && e[0] == '0'); }();
+    if (hi_prio && cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) != cudaSuccess) {
+        (void) cudaGetLastError();
+        prio_lo = prio_hi = 0;
+    }
+    const int dprio = hi_prio ? prio_hi : 0;
+    ce = cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, dprio);
+    if (ce == cudaSuccess) ce = cudaStreamCreateWithPriority(&cs2_, cudaStreamNonBlocking, dprio);
+    if (ce != cudaSuccess) {
+        // #10735, hybrid shape: a HIP-primary hybrid card hits the same ROCm priority-rejection path — fall back cleanly.
+        reset_streams();
+        (void) cudaGetLastError();
+        ce = cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking);
+        if (ce == cudaSuccess) ce = cudaStreamCreateWithFlags(&cs2_, cudaStreamNonBlocking);
     }
     if (ce != cudaSuccess) {
         reset_streams();
@@ -1359,6 +1388,9 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
         // measured: -0.3 ms a round on an RTX 3060, +0.0..0.7 on a Strix Halo (gfx1151), so the HIP builds keep one stream (STRATA_DF2_FORK=1 / 0 overrides)
 #if defined(STRATA_USE_HIP)
         static const bool fork_default = false;
+#elif defined(STRATA_HYBRID)
+        // The measured fork gain is a CUDA-side number (+0.0..0.7 ms on a Strix Halo): a hybrid HIP primary keeps one stream.
+        static const bool fork_default = strata_hybrid_is_hip_device(0) == 0;
 #else
         static const bool fork_default = true;
 #endif
