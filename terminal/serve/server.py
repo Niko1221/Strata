@@ -2152,6 +2152,16 @@ class StrataEngine:
                         self.last["drafts_offered"] = (self.last.get("drafts_offered") or 0) + int(offered)
                         self.last["drafts_accepted"] = (self.last.get("drafts_accepted") or 0) + int(accepted)
 
+    @staticmethod
+    def _err_message(text: str) -> str:
+        """Turn short machine error codes from an engine's `ERR <code>` line into a plain message (P08)."""
+        t = str(text or "").strip()
+        if t == "context_memory" or t.startswith("context_memory "):
+            detail = t[len("context_memory"):].strip()
+            msg = "not enough GPU/system memory to grow the context cache for this request; start a shorter conversation or lower --ctx"
+            return f"{msg} ({detail})" if detail else msg
+        return t
+
     def _raise_if_fatal_gpu(self, line: str) -> None:
         """#4350: the engine's ERR line "fatal GPU error: ..." means it is ending (its GPU context is gone).  The request in flight fails
         as an engine death (a 503 the client can send again), not as a bad request (400), and the engine counts as ended, so the next
@@ -3435,7 +3445,7 @@ class StrataEngine:
                         self._parse_done("DONE " + " ".join(f[2:]))
                         finish = self.last.get("finish")
                         if err_text is not None:
-                            raise ValueError(err_text)
+                            raise ValueError(self._err_message(err_text))
                         if finish == "nonfinite":
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
                         self._raise_if_closed_under(finish, cancel)
@@ -3447,7 +3457,7 @@ class StrataEngine:
                         continue
                     self._raise_if_fatal_gpu(line)
                     done = True
-                    raise ValueError(line[4:].strip())
+                    raise ValueError(self._err_message(line[4:].strip()))
         finally:
             if slot is not None:
                 if rid is not None and sent and not done:
@@ -3634,7 +3644,7 @@ class StrataEngine:
                     done = True
                     self._raise_if_fatal_gpu(line)
                     self._swallow_trailing_done(lines_q)  # an engine that ended the request on ERR may still print its DONE
-                    raise ValueError(line[4:].strip())
+                    raise ValueError(self._err_message(line[4:].strip()))
         finally:
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
                 # the engine can be ended or restarted on another thread meanwhile: Engine.close() closes stdin (a
