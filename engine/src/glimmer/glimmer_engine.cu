@@ -2216,7 +2216,14 @@ struct GlimmerEngine::Impl {
         paged_batch_active = (parallel_slots > 1 && model.num_gpus == 1);
         batch_slots_state.resize(static_cast<size_t>(parallel_slots));
         if (paged_batch_active) {
-            batch_prefill_chunk = std::min(kMaxChunk, (parallel_slots >= 16) ? 64 : 256);
+            // Batch-path chunk cap: 256 by default (64 at 16+ slots); GLIMMER_BATCH_PREFILL_CHUNK raises it
+            // when the card has room for the larger chunk scratch (still clamped to --prefill-chunk).
+            int batch_chunk_cap = (parallel_slots >= 16) ? 64 : 256;
+            if (const char* e = std::getenv("GLIMMER_BATCH_PREFILL_CHUNK"); e && *e) {
+                const int v = std::atoi(e);
+                if (v >= 64) batch_chunk_cap = v;
+            }
+            batch_prefill_chunk = std::min(kMaxChunk, batch_chunk_cap);
             const int batch_swa_slack = (ample_swa_headroom && parallel_slots <= 4)
                                             ? std::max(batch_prefill_chunk, 2048)
                                             : batch_prefill_chunk;
