@@ -3208,7 +3208,14 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
     // (AMD builds only; the arch defaults set STRATA_GDN_HEAD=1 on gfx1151 and leave other cards on the earlier kernels)
     static const bool head = [] { const char* v = std::getenv("STRATA_GDN_HEAD"); return v != nullptr && std::atoi(v) != 0; }();
     static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
-    const int v = head && !serial ? 1 : (!serial && gdn_xe_on(stream)) ? 6 : 0;
+    // Arc A-series opt-in (STRATA_A770_GDN16=1): the register-QK pair kernel (variant 8) is selected for
+    // the Alchemist q4_lite prompt GDN recurrence.  Default keeps variant 6 for Intel GPUs with 16-lane
+    // sub-groups; STRATA_GDN_XE=0 still disables the Xe recurrence entirely.
+    const bool a770_gdn16 = qwen4_bmg::a770_gdn16(strata::q_of(stream)->get_device());
+    const int v = head && !serial ? 1
+                : (!serial && gdn_xe_on(stream))
+                      ? ((a770_gdn16 && S == 128 && HK == 16 && HV == 32) ? 8 : 6)
+                      : 0;
     gdn_recurrence_variant(v, state, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16);
 }
 void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream, int64_t ld) {

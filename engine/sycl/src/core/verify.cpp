@@ -1824,7 +1824,8 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                                             (int) HK, (int) HV, t - first, nullptr, cs, 0);
                     }
                 } else {
-                    const bool qwen4_gdn_q8 = qwen4_bmg::dense_gdn() && !g_qfuse();
+                    const bool qwen4_gdn_q8 =
+                        (qwen4_bmg::dense_gdn() || qwen4_bmg::a770_gdn16(cs->get_device())) && !g_qfuse();
                     if (qwen4_gdn_q8 && !self_commit && tb == 0)
                         quantized_gdn_output = gdn_try_qwen4_readonly_norm(
                             state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
