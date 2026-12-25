@@ -558,8 +558,18 @@ private:
             tensors_.push_back(std::move(t));
         }
         uint64_t align = 32;
-        if (const MetaValue* a = get("general.alignment"))
-            if (a->u) align = a->u;
+        if (const MetaValue* a = get("general.alignment")) {
+            // The file's value, and it feeds the round-up below: near 2^64 the sum wraps and data_start_ lands inside
+            // the header; a value that is not a power of two puts every tensor off its boundary.  gguf-py and the app
+            // host's importer (app/host/server/gguf.mjs) refuse both.  No power of two wraps the round-up, and one that
+            // puts the data start past the end meets the check below.  No 4096 cap here: metal_repack.py writes 16384.
+            if (!a->is_num() || a->type == MetaType::F32 || a->type == MetaType::F64)
+                throw std::runtime_error("GGUF: general.alignment is not an integer in " + path_);
+            if (a->u == 0 || (a->u & (a->u - 1)) != 0)
+                throw std::runtime_error("GGUF: general.alignment " + std::to_string(a->u) + " is not a power of two in " +
+                                         path_);
+            align = a->u;
+        }
         alignment_ = align;
         data_start_ = (c.pos() + align - 1) / align * align;
         if (data_start_ > size_) {
