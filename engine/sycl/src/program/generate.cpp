@@ -7437,6 +7437,7 @@ int main(int argc, char **argv) try {
             // Keep the configured reserve plus room for the verifier, drafter and BLAS workspaces.
             constexpr uint64_t mib = uint64_t{1} << 20;
             uint64_t late = uint64_t(std::max<int64_t>(1536, kDrafterMib)) * mib;
+            uint64_t reserve_b = uint64_t(std::max(0, o.vram_reserve_mib)) * mib;
 #if defined(__linux__)
             if (o.serve && !o.batch) {
                 // At this point the drafter's weights and session KV are
@@ -7444,9 +7445,15 @@ int main(int argc, char **argv) try {
                 // remaining binding and verifier/first-use workspace.
                 constexpr uint64_t verifier_and_staging = 128 * mib;
                 late = std::max(256 * mib, uint64_t(drafter_bind_bytes()) + verifier_and_staging);
+                // #11610: on Linux with oneAPI 2026.2+, ext_intel_free_memory returns Level Zero's
+                // currUsableMemSize (already excluding compute-runtime's 2-5% driver headroom, 650-1633 MiB
+                // on a 32 GiB B70). Avoid double-counting the default 1024 MiB reserve against usable VRAM
+                // while still keeping >= 256 MiB usable headroom plus any explicit reserve above 1024 MiB.
+                const uint64_t extra_res = reserve_b > 1024 * mib ? (reserve_b - 1024 * mib) : 0;
+                reserve_b = std::min(reserve_b, 256 * mib) + extra_res;
             }
 #endif
-            const uint64_t keep = uint64_t(std::max(0, o.vram_reserve_mib)) * mib + late + pipe_first;
+            const uint64_t keep = reserve_b + late + pipe_first;
             if (std::getenv("STRATA_TRACE"))
                 std::fprintf(stderr, "strata trace: owned Qwen4 prefill requires %llu MiB, "
                                      "free %llu MiB, reserve %llu MiB\n",

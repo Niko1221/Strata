@@ -10371,8 +10371,23 @@ int main(int argc, char** argv) {
                 return false;
             }
             if (strata::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0, main_skv_ptr) == 0) {
-                std::fprintf(stderr, "strata generate: session_init failed\n");
-                return false;
+                // A7 part 3 (#10942): if KV streaming failed because the OS/driver refused to pin the host RAM copy,
+                // retry cleanly with KV fully resident in VRAM instead of aborting startup.
+                if (o.kv_resident > 0 && main_skv_ptr == nullptr) {
+                    std::fprintf(stderr, "strata generate: KV streaming host pin failed; retrying with KV fully resident in VRAM\n");
+                    if (sbuf != nullptr) { cudaFree(sbuf); sbuf = nullptr; }
+                    ss = strata::core::SessionState{};
+                    o.kv_resident = 0;
+                    strata::core::qsa_set_kv_resident(0);
+                    if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0, nullptr)) != cudaSuccess ||
+                        strata::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0, nullptr) == 0) {
+                        std::fprintf(stderr, "strata generate: session_init failed after retrying without KV streaming\n");
+                        return false;
+                    }
+                } else {
+                    std::fprintf(stderr, "strata generate: session_init failed\n");
+                    return false;
+                }
             }
             if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
                 if (strata::core::qsa_kv_host_lazy())
@@ -11064,7 +11079,7 @@ int main(int argc, char** argv) {
                     size_t fb_pre = 0;
                     if (free_for_slots(fb_pre)) {
                         const int64_t mtp_ring = (o.mtp_window > 0 && o.mtp_window < o.max_context)
-                            ? (o.mtp_window + 4LL * (int64_t) pm_drafter_rows() + 64LL) : 0LL;
+                            ? (o.mtp_window + 4LL * (int64_t) pm_drafter_rows() + 64LL) : -1LL;
                         const bool kv_h_was = strata::core::qsa_kv_hybrid();
                         const bool kv_i8_was = strata::core::qsa_kv_int8();
                         strata::core::qsa_set_kv_hybrid(false);
@@ -11442,7 +11457,7 @@ int main(int argc, char** argv) {
             const strata::core::SessionState& mtp_ss_ref = last_st && !mtp_first ? last_st->ss : ss;
             const int64_t mtp_mc = mtp_ss_ref.qsa_states[mtp_ss_ref.qsa_primary()].max_cells;
             const int64_t mtp_ring = (o.mtp_window > 0 && o.mtp_window < mtp_mc)
-                                         ? o.mtp_window + 4 * (int64_t) mtp_t + 64 : 0;
+                                         ? o.mtp_window + 4 * (int64_t) mtp_t + 64 : -1;
             const bool kh = strata::core::qsa_kv_hybrid(), ki = strata::core::qsa_kv_int8();
             strata::core::qsa_set_kv_hybrid(false);
             if (kh) strata::core::qsa_set_kv_int8(true);
@@ -13424,6 +13439,7 @@ int main(int argc, char** argv) {
         int fake_fails = ::strata::program::RuntimeConfig::value("STRATA_TEST_CACHE_FAIL") ? std::atoi(::strata::program::RuntimeConfig::value("STRATA_TEST_CACHE_FAIL")) : 0;
         int failed = 0;
         int zero_reads = 0;
+        bool tried_chunked_vmm = false;
         for (int attempt = 0;; ++attempt) {
             bool ok = false;
             if (fake_fails > 0) {
@@ -13435,9 +13451,9 @@ int main(int argc, char** argv) {
                     : xcache.open_sized(sized_slots, g.n_layers, g.n_expert, err);
             }
             if (!ok) {
-                // Issue #60: on Windows a device allocation is also charged to the system commit (RAM + page file),
-                // so with a small page file the cache's one big cudaMalloc fails while the VRAM is free.  An auto
-                // cache then tries three quarters of the size, a few times, instead of stopping the engine.
+                // Issue #60 & A8 part 3 (#10897): on CUDA, try the same cache size in 512 MiB VMM segments first
+                // before shrinking; if allocation still fails, step down by 1/16 (6.25%) instead of 1/4 (25%) so
+                // transient fragmentation or commit limits lose far fewer resident expert slots.
                 char commit[96] = "";
 #if defined(_WIN32)
                 MEMORYSTATUSEX ms{};
@@ -13446,7 +13462,16 @@ int main(int argc, char** argv) {
                     std::snprintf(commit, sizeof commit, " (Windows has %.1f GiB of commit left: RAM + page file)",
                                   (double) ms.ullAvailPageFile / 1073741824.0);
 #endif
-                if (auto_cache && failed < 8 && shrink_to(cache_bytes() / 4 * 3)) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+                if (auto_cache && !tried_chunked_vmm && !xcache.segmented() && !o.vram_elastic && !strata::core::qsa_kv_elastic()) {
+                    tried_chunked_vmm = true;
+                    xcache.set_segment_bytes(512ll << 20);
+                    std::fprintf(stderr, "strata generate: %s%s; retrying the same %d slots in 512 MiB VMM segments\n",
+                                 err.c_str(), commit, o.expert_cache);
+                    continue;
+                }
+#endif
+                if (auto_cache && failed < 16 && shrink_to(cache_bytes() * 15 / 16)) {
                     ++failed;
                     std::fprintf(stderr, "strata generate: %s%s; trying a smaller expert cache: %d slots\n", err.c_str(),
                                  commit, o.expert_cache);
@@ -13467,7 +13492,8 @@ int main(int argc, char** argv) {
             free_b = strata::core::device_free_bytes(); (void) total_b;
             // #6128: include mtp_bind, owned prefill buffers, and unpriced late allocations (cuBLAS, verify, graph
             // capture) in `want` so shrinking stops ONLY when post-load free VRAM stays >= vram_reserve_mib!
-            const int64_t want = ((int64_t) o.vram_reserve_mib << 20) + pipe_first + post_cache_extra_b;
+            int64_t eff_reserve_mib = o.vram_reserve_mib;
+            int64_t want = (eff_reserve_mib << 20) + pipe_first + post_cache_extra_b;
             // 32 MiB under WDDM (0 before 0.2.21): the slot count rounds down, so the free figure after the write is a few MiB under `want` by
             // construction (902 against 904 MiB on the RTX 5070), and a shortage of 2 MiB then took a 64 MiB margin plus a re-write of the cache
             const int64_t slack = wddm_discrete ? (32ll << 20) : (64ll << 20);
@@ -13480,10 +13506,30 @@ int main(int argc, char** argv) {
             int64_t give = want - (int64_t) free_b + (64ll << 20);
             if (free_b < ((size_t) 16 << 20))
                 give = std::max<int64_t>(give, ++zero_reads <= 2 ? 1ll << 30 : xcache.bytes() / 4);
-            const int64_t keep_bytes = xcache.bytes() - give;
-            std::fprintf(stderr, "strata generate: only %lld MiB free once the slots are written (need %lld MiB: reserve %d MiB + %lld MiB post-cache); "
+            int64_t keep_bytes = xcache.bytes() - give;
+            // A8 part 2 (#10810): when another app holds VRAM and meeting the full reserve would shrink the cache to 0,
+            // fall back to the 300 MiB working floor instead of dropping every expert slot.
+            constexpr int64_t kFloorReserveMib = 300;
+            if (keep_bytes <= 0 && !o.vram_reserve_given && eff_reserve_mib > kFloorReserveMib) {
+                const int64_t floor_want = (kFloorReserveMib << 20) + pipe_first + post_cache_extra_b;
+                if ((int64_t) free_b >= floor_want - slack) {
+                    std::fprintf(stderr, "strata generate: %lld MiB free after writing slots (below %d MiB reserve, meets %lld MiB floor); "
+                                         "keeping %d expert slots\n", (long long) (free_b >> 20), o.vram_reserve_mib,
+                                 (long long) kFloorReserveMib, o.expert_cache);
+                    break;
+                }
+                const int64_t floor_give = floor_want - (int64_t) free_b + (64ll << 20);
+                if (xcache.bytes() - floor_give > 0) {
+                    eff_reserve_mib = kFloorReserveMib;
+                    want = floor_want;
+                    give = floor_give;
+                    keep_bytes = xcache.bytes() - give;
+                    o.vram_reserve_mib = (int) kFloorReserveMib;
+                }
+            }
+            std::fprintf(stderr, "strata generate: only %lld MiB free once the slots are written (need %lld MiB: reserve %lld MiB + %lld MiB post-cache); "
                                  "shrinking the expert cache\n", (long long) (free_b >> 20), (long long) (want >> 20),
-                         o.vram_reserve_mib, (long long) ((pipe_first + post_cache_extra_b) >> 20));
+                         (long long) eff_reserve_mib, (long long) ((pipe_first + post_cache_extra_b) >> 20));
             xcache.close();
             if (!shrink_to(keep_bytes)) break;
         }
@@ -30458,7 +30504,8 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_Q4S)
                 const auto& rlay = strata::kernels::cpu::expert_layout();
                 for (const auto& [i, slot] : p.lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
-                    if (p.sp != nullptr && p.cache != nullptr && base_ptr != nullptr && slot >= p.first_now) {
+                    // A24: never skip p.first_now because scrub_loan_boundary() just zeroed its leading 512 bytes.
+                    if (p.sp != nullptr && p.cache != nullptr && base_ptr != nullptr && slot > p.first_now) {
                         const uint8_t* sp_ptr = p.cache->device_slot(slot);
                         const uint64_t rel_lo = (uint64_t) (sp_ptr - base_ptr);
                         const uint64_t rel_hi = rel_lo + (uint64_t) p.cache->slot_capacity(slot);
@@ -30475,7 +30522,8 @@ int main(int argc, char** argv) {
                     if (np > 0) {   // the GGUF read in place (or Q4S header+body): pieces go straight to the slot
 #else
                 for (const auto& [i, slot] : p.lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
-                    if (p.sp != nullptr && p.cache != nullptr && base_ptr != nullptr && slot >= p.first_now) {
+                    // A24: never skip p.first_now because scrub_loan_boundary() just zeroed its leading 512 bytes.
+                    if (p.sp != nullptr && p.cache != nullptr && base_ptr != nullptr && slot > p.first_now) {
                         const uint8_t* sp_ptr = p.cache->device_slot(slot);
                         const uint64_t rel_lo = (uint64_t) (sp_ptr - base_ptr);
                         const uint64_t rel_hi = rel_lo + (uint64_t) p.cache->slot_capacity(slot);

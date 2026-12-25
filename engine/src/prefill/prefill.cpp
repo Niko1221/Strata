@@ -8270,7 +8270,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     blob[e - b.e0] = m.stage_dev[k % (size_t) m.ring];
                                     ++k;
                                 } else {                  // not streamed: resident (the walk streams all others)
-                                    blob[e - b.e0] = m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]);
+                                    const int32_t rslot = m.host_res[(size_t) l * m.g->n_expert + e];
+                                    blob[e - b.e0] = m.cache->device_slot(rslot);
+                                    if (blob[e - b.e0] == nullptr) {
+                                        err = "prefill: null expert blob at layer " + std::to_string(l) +
+                                              " expert " + std::to_string(e) + " (slot " + std::to_string(rslot) + ")";
+                                        return false;
+                                    }
                                     // counted whether routed or not (the routing stays on the GPU): at a streamed
                                     // chunk's size (>= 1024 tokens x 10 of 512) nearly every expert is routed
                                     ++stats_.experts_resident;
@@ -12583,6 +12589,11 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                     const int32_t res = m.host_res[(size_t) l * (size_t) NE + (size_t) e];
                     if (res >= 0) {
                         blob[e - b.e0] = m.cache->device_slot(res);
+                        if (blob[e - b.e0] == nullptr) {
+                            err = "prefill (suffix batch): null expert blob at layer " + std::to_string(l) +
+                                  " expert " + std::to_string(e) + " (slot " + std::to_string(res) + ")";
+                            return false;
+                        }
                         ++stats_.experts_resident;
                     } else {
                         if (n_staged >= max_stream_batch) break;

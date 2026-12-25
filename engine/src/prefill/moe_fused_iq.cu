@@ -4530,6 +4530,15 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     } dm16_guard{dm16_used, dm16_out};
     g_p1a_used = false;
     if (b.e1 <= b.e0 || n <= 0) return;
+    // #8706 / #11581: guard against a null expert blob pointer before launching any kernel so a failed staging
+    // or evicted slot never causes an opaque GPU illegal memory access.
+    for (int e = b.e0; e < b.e1; ++e) {
+        if (b.blob[e - b.e0] == nullptr) {
+            std::fprintf(stderr, "prefill fused experts (native): null expert pointer for expert %d (range [%d,%d), gu_type=%d, d_type=%d)\n",
+                         e, b.e0, b.e1, g.gu_type, g.d_type);
+            return;
+        }
+    }
     const DevInfo& d = dev_info();
 #if !defined(__HIPCC__)
     if constexpr (kKqDownGeo) {
@@ -5113,6 +5122,15 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
     g_dm16_used = false;
     if (dm16_out != nullptr) *dm16_out = false;
     if (b.e1 <= b.e0 || n <= 0) return;
+    // #8706 / #11581: guard against a null expert blob pointer before launching any kernel so a failed staging
+    // or evicted slot never causes an opaque GPU illegal memory access.
+    for (int e = b.e0; e < b.e1; ++e) {
+        if (b.blob[e - b.e0] == nullptr) {
+            std::fprintf(stderr, "prefill fused experts (native): null expert pointer for expert %d (range [%d,%d), gu_type=%d, d_type=%d)\n",
+                         e, b.e0, b.e1, g.gu_type, g.d_type);
+            return;
+        }
+    }
     const DevInfo& d = dev_info();
 #if !defined(__HIPCC__)
     // (no Q5_0 / K-quant / Q5_1 form of the NT = 256 kernels: native_supported keeps those layers off this path)
