@@ -54,6 +54,8 @@ struct Finish {
     long long dst_stride = 0;
     uint8_t* pdst = nullptr;
     long long pdst_stride = 0;
+    int use_pos_map = 0;
+    int pos_map[kWin] = {};
 };
 void finish(float* x, int n_vec, int len, long long stride, const Finish& f, cudaStream_t s);
 
@@ -115,6 +117,26 @@ void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStre
 void compress_win(const float* kv, const float* score, float* kv_state, float* score_state, int ratio, int p0, int T,
                   int d, const float* w, float eps, float* latent, cudaStream_t s);
 
+/// Tree-mode stateless compressor & commit/compaction helpers (passed by value: CUDA-graph safe, zero extra VRAM).
+struct TreeCompPlan {
+    int ng = 0;
+    uint64_t slot_src_nib[kWin] = {};   // group m, slot s (0..15): 4-bit tree row index
+    uint16_t slot_is_tree[kWin] = {};   // group m, bit s: 1 => tree row in slot_src_nib, 0 => pre-tree kv_state[s]
+};
+struct TreeCommitPath {
+    int n_keep = 0;
+    int8_t idx[kWin] = {};              // accepted path[0..n_keep-1] (0 = root)
+};
+struct TreeCompactPlan {
+    int n = 0;
+    int8_t src[kWin] = {};              // ascending src[j] >= j: move g_pre + src[j] -> g_pre + j
+};
+void compress_win_tree(const float* kv, const float* score, const float* kv_state, const float* score_state, int ratio,
+                       int d, const float* w, float eps, const TreeCompPlan& plan, float* latent, cudaStream_t s);
+void compress_commit_tree(const float* kv, const float* score, float* kv_state, float* score_state, int ratio,
+                          int64_t p0, const TreeCommitPath& path, int d, cudaStream_t s);
+void kv_compact_rows(uint8_t* buf, size_t row_bytes, int64_t g_pre, const TreeCompactPlan& plan, cudaStream_t s);
+
 /// Per-query sizes, by value - or (gen > 0, a chunk of any length) made on the device from the query's position: query
 /// t at position p0 + t has nn = (p0 + t + 1) / R compressed positions and cb = min(ccap, ceil(nn / blk)) candidate
 /// blocks;  gen 1: n = nn, k = min(kcap, nn)  (the indexer's scores and their top-k)
@@ -126,6 +148,8 @@ struct Rows {
     int k[kWin];
     int gen = 0, R = 1, kcap = 0, ccap = 0, blk = 1;
     long long p0 = 0;
+    int tree_gpre = -1;                 // >= 0: logical compressed index p >= tree_gpre maps via nibble in tree_gmap[t]
+    uint64_t tree_gmap[kWin] = {};
 };
 
 /// The indexer's scores, row t: out[t][i] = sum_h relu(q[t][h] . k[p]) w[t][h] for i < n (the widest query's), p = i, or
@@ -161,6 +185,9 @@ struct AttnRows {
     // then the chunk's), selecting min(kcap, (its position + 1) / R) compressed rows when R > 0
     int gen = 0, t0 = 0, win = 0, R = 0, kcap = 0;
     long long p0 = 0;
+    int tree_mode = 0;                  // 1: intra-window rows j >= (tree_win - win0[t]) read ext[tree_win + nibble(tree_anc[t], j - n_hist)]
+    int tree_win = 0;
+    uint64_t tree_anc[kWin] = {};
 };
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
@@ -182,6 +209,10 @@ struct RingBatch {
     int n = 0;
 };
 void ring_restore_batch(const RingBatch& b, int64_t p0, int n, int keep, int T, int d, cudaStream_t s);
+/// Tree-mode window ring staging & commit: pack ext[n + 0..T-1] directly into backup without mutating ring, then
+/// commit only the accepted path[0..n_keep-1] into ring[(p0 + k) % n] in one batched launch across all layers.
+void ext_to_bak(const uint16_t* ext, uint8_t* backup, int n, int T, int d, cudaStream_t s);
+void ring_commit_tree_batch(const RingBatch& b, int64_t p0, int n, const TreeCommitPath& path, int d, cudaStream_t s);
 
 /// Engram.  rows: n rows of hd values (row_stride bytes apart; 0 => hd) -> out F32 [n * hd].
 /// fmt: 0 FP8 E4M3 + E8M0 scales; 1 Q6_K (210 B / 256); 2 IQ4_NL (18 B / 32); 3 split FP8 + E8M0;
@@ -282,6 +313,10 @@ void markov_pick(const unsigned* slots, int nm, unsigned seq, int* tok, const ui
 /// The DSpark confidence: out[t] = sigmoid(w . [x[t] | E[tok[t]]]) (x rows dim floats, w F32 [dim + R]).
 void confidence(const float* x, const uint16_t* E, const int* tok, const float* w, int T, int dim, int R, float* out,
                 cudaStream_t s);
+/// Single-row DSpark top-4 exact softmax extraction (and optional argmax write to *out_best) + single-row confidence.
+void dspark_top4_softmax(const float* logits, int V, int* out_tok4, float* out_prob4, int* out_best, cudaStream_t s);
+void confidence_one(const float* x_row, const uint16_t* E, const int* tok_ptr, const float* w, int dim, int R,
+                    float* out_ptr, cudaStream_t s);
 
 /// The pipeline's hand-offs and tensor parallelism, through host-mapped memory (these cards copy peer to peer only
 /// through the driver's staging).  xfer_put copies up to 4 segments (16-byte multiples, 16-byte aligned) device ->
@@ -321,3 +356,18 @@ constexpr int kArBlocks = 64;
 void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s);
 
 }  // namespace strata::ds4
+
+namespace strata::dsv41k {
+struct SamplerParams;
+struct SpecList;
+/// Tree-aware sampled target draw: exact same filter chain & Philox stream as sample_tokens, using counter + h_depths[t]
+/// for row t so visited tree path nodes consume identical RNG draws to sequential T=1 decode.
+void sample_tree_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+                        const SamplerParams& p, const int* h_depths, int* out, void* stream);
+/// Tree-aware exact Primary-Leviathan + Residual-Fork verification: for each node t, tests draft[t] against q[t] with
+/// exact probability min(1, p(d)/q(d)) and draws from normalized residual max(0, p - q) on rejection (or plain target
+/// draw when q[t].n == 0 / draft[t] < 0), using Philox counter + h_depths[t].
+void sample_verify_tree(const float* logits, int n_tokens, int n_vocab, const SamplerParams& p, const SpecList* q,
+                        const int* draft, const int* h_depths, int* out, void* stream, const int* history = nullptr,
+                        int history_len = 0);
+}  // namespace strata::dsv41k
