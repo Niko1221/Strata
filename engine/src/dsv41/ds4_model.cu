@@ -1257,6 +1257,7 @@ struct WinPlan {
     int nrow = 0;
     int rseq[kWin] = {};
     int64_t rpos[kWin] = {};
+    const TreePlan16* tree = nullptr;   // non-null during non-linear tree verify (T == tree->T, nrow == 0)
     unsigned seq[kMaxL] = {};
     int topk[kMaxL][kWin] = {}, cand[kMaxL][kWin] = {};
 };
@@ -1427,6 +1428,13 @@ struct Model::Impl {
     cudaEvent_t ev_seed = nullptr;    // the drafter's seeding read h_taps: the next window's taps wait for it
     float* d_confv = nullptr;         // on the head device
     int* d_ints = nullptr;            // on the head device: drafts in, picks out
+    int* d_tree_tok = nullptr;        // on head_dev (only when o.draft_tree > 0): [(kWin + 4) * kTreeTopK]
+    float* d_tree_prob = nullptr;     // on head_dev (only when o.draft_tree > 0): [(kWin + 4) * kTreeTopK]
+    float* d_tree_fconf = nullptr;    // on head_dev (only when o.draft_tree > 0): [8]
+    int* h_tree_tok = nullptr;        // pinned host mirror
+    float* h_tree_prob = nullptr;     // pinned host mirror
+    float* h_tree_fconf = nullptr;    // pinned host mirror
+    bool tree_win = false;            // true while running a non-linear tree verify window (bypasses WindowGraphs)
     float conf_threshold = std::getenv("DS4_DSPARK_CONF") ? (float) std::atof(std::getenv("DS4_DSPARK_CONF")) : 0.5f;
     // a sampled round's drafts: the distribution q each one was drawn from (its kept list, on the head device) for
     // verify()'s rule - a point at the draft for the drafter's argmax; and the chain they were drawn with (verify()
@@ -3297,6 +3305,14 @@ struct Model::Impl {
                              why, kWin);
             }
         }
+#if defined(STRATA_METAL)
+        if (o.draft_tree > 0) {
+            o.draft_tree = 0;
+            std::fprintf(stderr,
+                         "ds4: --draft-tree is not yet supported on Metal builds; falling back to linear speculative "
+                         "decoding\n");
+        }
+#endif
 
         // the split: each layer's dense weights + its experts, the head on the last GPU
         for (Layer& l : L) {
@@ -3589,13 +3605,21 @@ struct Model::Impl {
                 !dalloc(d, d.n_groups, 4, err))
                 return false;
             if (g.n_mtp > 0 && !dalloc(d, d.tap, (size_t) tap_cap * D, err)) return false;
-            if ((g.n_mtp > 0 || tight_prof().suffix_lookahead) && (int) di == head_dev &&
+            if ((g.n_mtp > 0 || tight_prof().suffix_lookahead || o.draft_tree > 0) && (int) di == head_dev &&
                 (!dalloc(d, d_confv, kWin, err) || !dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err)))
                 return false;
+            if (o.draft_tree > 0 && (int) di == head_dev) {
+                const size_t n_slots = (size_t) (kWin + 4) * kTreeTopK;
+                if (!dalloc(d, d_tree_tok, n_slots, err) || !dalloc(d, d_tree_prob, n_slots, err) ||
+                    !dalloc(d, d_tree_fconf, 8, err) || !halloc(h_tree_tok, n_slots, err) ||
+                    !halloc(h_tree_prob, n_slots, err) || !halloc(h_tree_fconf, 8, err))
+                    return false;
+            }
             CK(cudaEventCreateWithFlags(&d.ev_out, cudaEventDisableTiming));
             cudaSetDevice(d.id);
             CK(cudaMemcpy(d.freqs_win, freqs_win.data(), freqs_win.size() * 4, cudaMemcpyHostToDevice));
             CK(cudaMemcpy(d.freqs_comp, freqs_comp.data(), freqs_comp.size() * 4, cudaMemcpyHostToDevice));
+            const size_t tree_pad = o.draft_tree > 0 ? (size_t) kWin : 0;
             for (Src& s : srcs) {
                 if (s.h_ckv == nullptr) {   // (its events belong to the source layer's device: it records them)
                     if (!halloc(s.h_ckv, (size_t) kWin * ckv_rb(), err) || !halloc(s.h_ik, (size_t) kWin * ik_rb(), err))
@@ -3605,9 +3629,9 @@ struct Model::Impl {
                     CK(cudaEventCreateWithFlags(&s.ev_ik, cudaEventDisableTiming));
                     CK(cudaSetDevice(d.id));
                 }
-                if (s.ckv[di] != nullptr && !dalloc(d, s.ckv[di], (size_t) s.cap * ckv_rb(), err, &d.caches))
+                if (s.ckv[di] != nullptr && !dalloc(d, s.ckv[di], ((size_t) s.cap + tree_pad) * ckv_rb(), err, &d.caches))
                     return false;
-                if (s.ik[di] != nullptr && !dalloc(d, s.ik[di], (size_t) s.cap * ik_rb(), err, &d.caches))
+                if (s.ik[di] != nullptr && !dalloc(d, s.ik[di], ((size_t) s.cap + tree_pad) * ik_rb(), err, &d.caches))
                     return false;
             }
         }
@@ -5540,7 +5564,7 @@ struct Model::Impl {
                 }
             }
             if (!dalloc(d, l.win, (size_t) g.win * win_rb(), err, &d.caches)) return false;
-            if ((g.n_mtp > 0 || tight_prof().suffix_lookahead) && !l.mtp) {
+            if ((g.n_mtp > 0 || tight_prof().suffix_lookahead || o.draft_tree > 0) && !l.mtp) {
                 if (!dalloc(d, l.ring_bak, (size_t) kWin * win_rb(), err)) return false;
                 // (--parallel: a multi step's verify windows share the window's rows - the ring's backups and the
                 //  compressor's rows by row - and each its own compressor snapshot, one a conversation; Project Maya #611)
@@ -7698,9 +7722,10 @@ struct Model::Impl {
                         continue;
                     }
                     Dev& d = devs[di];
-                    if (sr.ckv[di] != nullptr && !dalloc(d, q.ckv[j][di], (size_t) sr.cap * ckv_rb(), err, &d.caches))
+                    const size_t tree_pad = o.draft_tree > 0 ? (size_t) kWin : 0;
+                    if (sr.ckv[di] != nullptr && !dalloc(d, q.ckv[j][di], ((size_t) sr.cap + tree_pad) * ckv_rb(), err, &d.caches))
                         return false;
-                    if (sr.ik[di] != nullptr && !dalloc(d, q.ik[j][di], (size_t) sr.cap * ik_rb(), err, &d.caches))
+                    if (sr.ik[di] != nullptr && !dalloc(d, q.ik[j][di], ((size_t) sr.cap + tree_pad) * ik_rb(), err, &d.caches))
                         return false;
                 }
             return true;
@@ -8562,7 +8587,8 @@ struct Model::Impl {
     // copies the repeats and keeps the new rows in the cache.  The rows are the file's bytes either way.
     // (rows: a multi step's - row t is conversation rows->rseq[t]'s token at rows->rpos[t], its look-back in that
     //  conversation's tokens, parked in sqs)
-    void eg_issue(int64_t p0, int T, int li, uint8_t* dst, EgBatch& b, const WinPlan* rows = nullptr) {
+    void eg_issue(int64_t p0, int T, int li, uint8_t* dst, EgBatch& b, const WinPlan* rows = nullptr,
+                  const TreePlan16* tree = nullptr, const int32_t* tree_ctoks = nullptr) {
         const int cols = (pk.eg_ngram - 1) * pk.eg_heads, hd = pk.eg_hd;
         const size_t per = (size_t) cols * (eg_rb + hd / 32);
         b.clear();
@@ -8581,20 +8607,31 @@ struct Model::Impl {
         {
             std::lock_guard<std::mutex> lk(eg_cache_mu);
             for (int t = 0; t < T; ++t) {
-                const int64_t p = rows != nullptr ? rows->rpos[t] : p0 + t;
-                const std::vector<int32_t>& ct = rows != nullptr ? sqs[(size_t) rows->rseq[t]].ctoks : ctoks;
                 uint8_t* rd0 = dst != nullptr ? dst + (size_t) t * per : h_eg + ((size_t) li * eg_cap + t) * per;
                 uint8_t* scales = rd0 + (size_t) cols * eg_rb;
-                if (ct[(size_t) p] < 0) {   // a picture's token: no rows (zeros: its gate adds nothing)
-                    std::memset(rd0, 0, per);
-                    continue;
-                }
                 int64_t prod[8];
-                bool blocked = false;
-                for (int s = 0; s < pk.eg_ngram; ++s) {   // (the look-back stops at the start and at a picture)
-                    blocked = blocked || p < s || ct[(size_t) (p - s)] < 0;
-                    const int64_t tk = blocked ? pk.eg_pad : ct[(size_t) (p - s)];
-                    prod[s] = tk * pk.eg_mult[(size_t) li * pk.eg_ngram + s];
+                if (tree != nullptr && tree_ctoks != nullptr) {
+                    if (tree_ctoks[t] < 0) {
+                        std::memset(rd0, 0, per);
+                        continue;
+                    }
+                    int64_t chain[8];
+                    tree->build_engram_chain(t, pk.eg_ngram, p0, ctoks.data(), (int64_t) ctoks.size(), tree_ctoks,
+                                             pk.eg_pad, chain);
+                    for (int s = 0; s < pk.eg_ngram; ++s) prod[s] = chain[s] * pk.eg_mult[(size_t) li * pk.eg_ngram + s];
+                } else {
+                    const int64_t p = rows != nullptr ? rows->rpos[t] : p0 + t;
+                    const std::vector<int32_t>& ct = rows != nullptr ? sqs[(size_t) rows->rseq[t]].ctoks : ctoks;
+                    if (ct[(size_t) p] < 0) {   // a picture's token: no rows (zeros: its gate adds nothing)
+                        std::memset(rd0, 0, per);
+                        continue;
+                    }
+                    bool blocked = false;
+                    for (int s = 0; s < pk.eg_ngram; ++s) {   // (the look-back stops at the start and at a picture)
+                        blocked = blocked || p < s || ct[(size_t) (p - s)] < 0;
+                        const int64_t tk = blocked ? pk.eg_pad : ct[(size_t) (p - s)];
+                        prod[s] = tk * pk.eg_mult[(size_t) li * pk.eg_ngram + s];
+                    }
                 }
                 int64_t rolling = prod[0];
                 for (int n = 1; n < pk.eg_ngram; ++n) {
@@ -11789,6 +11826,185 @@ struct Model::Impl {
         return true;
     }
 
+    // Opt-in hybrid tree drafting: ONE DSpark-3 forward pass + single-stream spine Top-4 softmax +
+    // Markov-conditioned neural fork continuations on free hd.logits[T..T+3] rows, with ONE host sync total.
+    bool draft_tree_candidates(int y, DsparkTreeCand& out, std::string& err) {
+        out = DsparkTreeCand{};
+        if (o.draft_tree <= 0 || d_tree_tok == nullptr) return true;
+        const double t0 = now_ms();
+        const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank;
+        const int64_t p0 = pos;
+        if (g.n_mtp == 0 || T < 1 || T > kWin || p0 + T > o.max_context) return true;
+        drafts_q = false;
+        int tk[kWin];
+        tk[0] = y;
+        for (int t = 1; t < T; ++t) tk[t] = g.d_noise;
+        Dev& d = devs[(size_t) d_dev];
+        cudaSetDevice(d.id);
+        for (int t = 0; t < T; ++t) std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk[t] * D, (size_t) D * 2);
+        CK(emb_upload(d.emb_rows, h_emb, (size_t) T * D * 2, d.st));
+        embed(d.emb_rows, T, d.h, D, H, d.st);
+        init_pre(d.pre, T, d.st);
+        WinPlan dp;
+        dp.async = !sync_decode && T <= async_max_t;
+        for (int i = 0; i < g.n_mtp && dp.async; ++i) {
+            const int il = g.nl + i;
+            dp.seq[il] = ++seq_issued;
+            layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
+        }
+        for (int i = 0; i < g.n_mtp; ++i) {
+            Layer& l = L[(size_t) (g.nl + i)];
+            if (!layer(l, 0, p0, T, dp, err)) return false;
+        }
+        cudaSetDevice(d.id);
+        hc_pre_norm(d.h, d.pre, nullptr, D, H, T, g.eps, d.x, d.st);
+        Dev& hd = devs[(size_t) head_dev];
+        if (d_dev != head_dev || groups[(size_t) hd.grp].mem.size() > 1) {
+            CK(cudaMemcpyAsync(d.bounce, d.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, d.st));
+            CK(cudaEventRecord(d.ev_out, d.st));
+        }
+        if (d_dev != head_dev) {
+            cudaSetDevice(hd.id);
+            CK(cudaStreamWaitEvent(hd.st, d.ev_out, 0));
+            CK(cudaMemcpyAsync(hd.x, d.bounce, (size_t) T * D * 4, cudaMemcpyHostToDevice, hd.st));
+        }
+        const std::vector<int>& hg = groups[(size_t) hd.grp].mem;
+        for (int m = (int) hg.size() - 1; m >= 0; --m) {
+            Dev& e = devs[(size_t) hg[(size_t) m]];
+            cudaSetDevice(e.id);
+            if (m > 0) {
+                CK(cudaStreamWaitEvent(e.st, d.ev_out, 0));
+                CK(cudaMemcpyAsync(e.ao, d.bounce, (size_t) T * D * 4, cudaMemcpyHostToDevice, e.st));
+            } else
+                CK(cudaMemcpyAsync(e.ao, e.x, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, e.st));
+            Finish fn;
+            fn.w = e.d_norm;
+            fn.eps = g.eps;
+            finish(e.ao, T, D, D, fn, e.st);
+            if (!head_share(e, m, e.ao, T, err, true)) return false;
+        }
+        cudaSetDevice(hd.id);
+        // Save base (pre-Markov) logit rows 1 and 2 into free scratch rows hd.logits[T..T+3] (< 2 us D2D, 0 extra VRAM)
+        const bool do_fork_conts = (T >= 2 && T + 4 <= kWin && V >= 4);
+        if (do_fork_conts) {
+            CK(cudaMemcpyAsync(hd.logits + (size_t) (T + 0) * V, hd.logits + (size_t) 1 * V, (size_t) V * 4,
+                               cudaMemcpyDeviceToDevice, hd.st));
+            CK(cudaMemcpyAsync(hd.logits + (size_t) (T + 3) * V, hd.logits + (size_t) 1 * V, (size_t) V * 4,
+                               cudaMemcpyDeviceToDevice, hd.st));
+            if (T >= 3) {
+                CK(cudaMemcpyAsync(hd.logits + (size_t) (T + 1) * V, hd.logits + (size_t) 2 * V, (size_t) V * 4,
+                                   cudaMemcpyDeviceToDevice, hd.st));
+                CK(cudaMemcpyAsync(hd.logits + (size_t) (T + 2) * V, hd.logits + (size_t) 2 * V, (size_t) V * 4,
+                                   cudaMemcpyDeviceToDevice, hd.st));
+            }
+        }
+        auto add_markov = [&](float* row, const int* prev_tok_ptr) {
+            if (d_mk_head_q8 != nullptr) markov_add_q8(row, d_mk_embed, d_mk_head_q8, prev_tok_ptr, V, R, hd.st);
+            else markov_add(row, d_mk_embed, d_mk_head, prev_tok_ptr, V, R, hd.st);
+        };
+        h_idx[0] = y;
+        CK(cudaMemcpyAsync(d_ints, h_idx, 4, cudaMemcpyHostToDevice, hd.st));
+        for (int i = 0; i < T; ++i) {
+            float* row = hd.logits + (size_t) i * V;
+            add_markov(row, d_ints + i);
+            dspark_top4_softmax(row, V, d_tree_tok + (size_t) i * kTreeTopK, d_tree_prob + (size_t) i * kTreeTopK,
+                                d_ints + i + 1, hd.st);
+        }
+        confidence(hd.x, d_mk_embed, d_ints, d_conf, T, D, R, d_confv, hd.st);
+
+        int n_extra_rows = 0;
+        if (do_fork_conts) {
+            // Slot T+0: (d=0, r=1) -> depth 1 continuation
+            const int* alt0_r1 = d_tree_tok + 1;
+            add_markov(hd.logits + (size_t) (T + 0) * V, alt0_r1);
+            dspark_top4_softmax(hd.logits + (size_t) (T + 0) * V, V, d_tree_tok + (size_t) (T + 0) * kTreeTopK,
+                                d_tree_prob + (size_t) (T + 0) * kTreeTopK, nullptr, hd.st);
+            confidence_one(hd.x + (size_t) 1 * D, d_mk_embed, alt0_r1, d_conf, D, R, d_tree_fconf + 0, hd.st);
+
+            // Slot T+3: (d=0, r=2) -> depth 1 continuation
+            const int* alt0_r2 = d_tree_tok + 2;
+            add_markov(hd.logits + (size_t) (T + 3) * V, alt0_r2);
+            dspark_top4_softmax(hd.logits + (size_t) (T + 3) * V, V, d_tree_tok + (size_t) (T + 3) * kTreeTopK,
+                                d_tree_prob + (size_t) (T + 3) * kTreeTopK, nullptr, hd.st);
+            confidence_one(hd.x + (size_t) 1 * D, d_mk_embed, alt0_r2, d_conf, D, R, d_tree_fconf + 3, hd.st);
+            n_extra_rows = 4;
+
+            if (T >= 3) {
+                // Slot T+1: (d=0, r=1) -> depth 1 cont1 -> depth 2 cont2
+                const int* cont0_1 = d_tree_tok + (size_t) (T + 0) * kTreeTopK;
+                add_markov(hd.logits + (size_t) (T + 1) * V, cont0_1);
+                dspark_top4_softmax(hd.logits + (size_t) (T + 1) * V, V, d_tree_tok + (size_t) (T + 1) * kTreeTopK,
+                                    d_tree_prob + (size_t) (T + 1) * kTreeTopK, nullptr, hd.st);
+                confidence_one(hd.x + (size_t) 2 * D, d_mk_embed, cont0_1, d_conf, D, R, d_tree_fconf + 1, hd.st);
+
+                // Slot T+2: (d=1, r=1) -> depth 2 continuation
+                const int* alt1_r1 = d_tree_tok + (size_t) 1 * kTreeTopK + 1;
+                add_markov(hd.logits + (size_t) (T + 2) * V, alt1_r1);
+                dspark_top4_softmax(hd.logits + (size_t) (T + 2) * V, V, d_tree_tok + (size_t) (T + 2) * kTreeTopK,
+                                    d_tree_prob + (size_t) (T + 2) * kTreeTopK, nullptr, hd.st);
+                confidence_one(hd.x + (size_t) 2 * D, d_mk_embed, alt1_r1, d_conf, D, R, d_tree_fconf + 2, hd.st);
+            }
+        }
+#if defined(STRATA_METAL)
+        ds4_metal_flush();
+#endif
+        const size_t n_copy = (size_t) (T + n_extra_rows) * kTreeTopK;
+        CK(cudaMemcpyAsync(h_tree_tok, d_tree_tok, n_copy * sizeof(int), cudaMemcpyDeviceToHost, hd.st));
+        CK(cudaMemcpyAsync(h_tree_prob, d_tree_prob, n_copy * sizeof(float), cudaMemcpyDeviceToHost, hd.st));
+        CK(cudaMemcpyAsync(h_w, d_confv, (size_t) T * sizeof(float), cudaMemcpyDeviceToHost, hd.st));
+        if (n_extra_rows > 0)
+            CK(cudaMemcpyAsync(h_tree_fconf, d_tree_fconf, 4 * sizeof(float), cudaMemcpyDeviceToHost, hd.st));
+        CK(cudaStreamSynchronize(hd.st));
+
+        const int eff_T = (max_drafts > 0 && max_drafts < T) ? max_drafts : T;
+        out.n_spine = eff_T;
+        for (int i = 0; i < eff_T; ++i) {
+            out.spine_conf[i] = h_w[i];
+            for (int r = 0; r < kTreeTopK; ++r) {
+                out.spine_tok[i][r] = h_tree_tok[(size_t) i * kTreeTopK + r];
+                out.spine_prob[i][r] = h_tree_prob[(size_t) i * kTreeTopK + r];
+            }
+        }
+        if (do_fork_conts && eff_T >= 2) {
+            // (d=0, r=1) -> d=1 (+ optional d=2)
+            DsparkForkCont& fc0 = out.fork_conts[out.n_fork_conts++];
+            fc0.parent_depth = 0;
+            fc0.parent_rank = 1;
+            fc0.cont1_tok = h_tree_tok[(size_t) (T + 0) * kTreeTopK];
+            fc0.cont1_prob = h_tree_prob[(size_t) (T + 0) * kTreeTopK];
+            fc0.cont1_conf = h_tree_fconf[0];
+            if (eff_T >= 3) {
+                fc0.cont2_tok = h_tree_tok[(size_t) (T + 1) * kTreeTopK];
+                fc0.cont2_prob = h_tree_prob[(size_t) (T + 1) * kTreeTopK];
+                fc0.cont2_conf = h_tree_fconf[1];
+            }
+            fc0.valid = fc0.cont1_tok >= 0;
+
+            // (d=1, r=1) -> d=2
+            if (eff_T >= 3) {
+                DsparkForkCont& fc1 = out.fork_conts[out.n_fork_conts++];
+                fc1.parent_depth = 1;
+                fc1.parent_rank = 1;
+                fc1.cont1_tok = h_tree_tok[(size_t) (T + 2) * kTreeTopK];
+                fc1.cont1_prob = h_tree_prob[(size_t) (T + 2) * kTreeTopK];
+                fc1.cont1_conf = h_tree_fconf[2];
+                fc1.valid = fc1.cont1_tok >= 0;
+            }
+
+            // (d=0, r=2) -> d=1
+            DsparkForkCont& fc2 = out.fork_conts[out.n_fork_conts++];
+            fc2.parent_depth = 0;
+            fc2.parent_rank = 2;
+            fc2.cont1_tok = h_tree_tok[(size_t) (T + 3) * kTreeTopK];
+            fc2.cont1_prob = h_tree_prob[(size_t) (T + 3) * kTreeTopK];
+            fc2.cont1_conf = h_tree_fconf[3];
+            fc2.valid = fc2.cont1_tok >= 0;
+        }
+        st.draft_ms += now_ms() - t0;
+        ++st.drafts_rounds;
+        return true;
+    }
+
     // ---- --parallel: the drafter for n conversations in one pass (Model::draft_multi; Project Maya #611).  Each
     // conversation's block [y, noise x (block - 1)] at its own positions; the n blocks' rows through the DSpark blocks
     // together - each block's rows attending to its own conversation's drafter ring and to its own block (step_multi's
@@ -12017,6 +12233,42 @@ struct Model::Impl {
         return d_pen;
     }
 
+    // Per-node ancestor penalty history rows for a tree plan rooted at pre-tree toks[0..p0-1].
+    const int* pen_rows_tree(const TreePlan16& plan, strata::dsv41k::SamplerParams& sp, int& h) {
+        h = 0;
+        const int T = plan.T;
+        if (pen_n <= 0 || T < 1 || T > kWin) return nullptr;
+        Dev& d = devs[(size_t) head_dev];
+        if (d_pen == nullptr) {
+            std::string e;
+            if (!halloc(h_pen, (size_t) kWin * kPenCap, e) || !dalloc(d, d_pen, (size_t) kWin * kPenCap, e)) {
+                std::fprintf(stderr, "ds4: the penalty rows (tree): %s - picks without the penalties\n", e.c_str());
+                pen_n = 0;
+                return nullptr;
+            }
+        }
+        cudaSetDevice(d.id);
+        h = std::min(pen_n, kPenCap);
+        const int64_t n_tail = (int64_t) toks.size();
+        for (int u = 0; u < T; ++u) {
+            int32_t* row = h_pen + (size_t) u * (size_t) h;
+            const int d_u = plan.depth[u];
+            const int64_t avail = n_tail + (int64_t) d_u + 1;
+            const int take = (int) std::min<int64_t>((int64_t) h, avail);
+            std::fill(row, row + (h - take), -1);
+            for (int j = 0; j < take; ++j) {
+                const int64_t idx = avail - take + j;
+                row[h - take + j] = idx < n_tail ? toks[(size_t) idx] : plan.tok[(int) plan.anc_list[u][idx - n_tail]];
+            }
+        }
+        cudaMemcpyAsync(d_pen, h_pen, (size_t) T * (size_t) h * sizeof(int32_t), cudaMemcpyHostToDevice, d.st);
+        sp.penalty_last_n = h;
+        sp.penalty_repeat = pen_repeat;
+        sp.penalty_freq = pen_freq;
+        sp.penalty_present = pen_present;
+        return d_pen;
+    }
+
     // `hist_end`: the pick's penalty history ends there (toks[0 .. hist_end): the tokens up to its row's position)
     int sample_row(int row, float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter,
                    const float* bias, int64_t hist_end) {
@@ -12167,6 +12419,277 @@ struct Model::Impl {
         toks.resize((size_t) pos);
         ctoks.resize((size_t) pos);
         slot_held = false;
+    }
+
+    // Forward pass for a non-linear tree plan rooted at p0 = pos: leaves l.win, l.c_kv/c_score, toks/ctoks, pos
+    // untouched until commit_tree() writes strictly the accepted path[0..n_keep-1].
+    bool forward_tree(const TreePlan16& plan, std::string& err) {
+        const int T = plan.T;
+        if (T < 1 || T > kWin) {
+            err = "tree verify window size " + std::to_string(T);
+            return false;
+        }
+        if (pos + plan.max_depth + 1 > o.max_context) {
+            err = "the context is full";
+            return false;
+        }
+        for (int u = 0; u < T; ++u) {
+            if (plan.tok[u] < 0 || plan.tok[u] >= g.vocab) {
+                err = "tree token " + std::to_string(plan.tok[u]) + " out of range";
+                return false;
+            }
+        }
+        const int64_t p0 = pos;
+        int32_t tree_ctoks[kWin];
+        for (int u = 0; u < T; ++u) tree_ctoks[u] = ctok(p0 + plan.depth[u], plan.tok[u]);
+
+        const double te = now_ms();
+        const int64_t eg_w0 = eg_wait_ns.load();
+        for (int li = 0; li < pk.eg_layers; ++li) {
+            EgBatch& b = *eg_win[(size_t) li];
+            if (b.live) eg_finish(b);
+            eg_issue(p0, T, li, nullptr, b, nullptr, &plan, tree_ctoks);
+        }
+        st.engram_ms += now_ms() - te;
+
+        const int D = g.dim;
+        for (int u = 0; u < T; ++u)
+            std::memcpy(h_emb + (size_t) u * D, emb_row(p0 + plan.depth[u], plan.tok[u]), (size_t) D * 2);
+
+        wplan.nrow = 0;
+        wplan.tree = &plan;
+        plan_window(p0, T, wplan);
+        prof_window = false;
+        n_logits = T;
+        spec_win = true;
+        tree_win = true;
+        const double tl = now_ms();
+        const bool ok = par ? forward_par(p0, T, err) : forward_serial(p0, T, err);
+        st.layer_ms += now_ms() - tl;
+        wplan.tree = nullptr;
+        spec_win = false;
+        tree_win = false;
+        for (auto& b : eg_win)
+            if (b->live) eg_finish(*b);
+        st.engram_ms += (double) (eg_wait_ns.load() - eg_w0) / 1e6;
+        eg_stats();
+        if (!ok) return false;
+        Dev& d = devs[(size_t) head_dev];
+        cudaSetDevice(d.id);
+        const double th = now_ms();
+        CK(cudaStreamSynchronize(d.st));
+        st.head_ms += now_ms() - th;
+        return true;
+    }
+
+    // Commit accepted tree path[0..n_keep-1] (0 = root) into rings, compressor state, compressed KV/IK, drafter, and history.
+    bool commit_tree(int64_t p0, const TreePlan16& plan, const int* path, int n_keep, std::string& err) {
+        TreeCommitPath tc;
+        tc.n_keep = n_keep;
+        for (int k = 0; k < n_keep; ++k) tc.idx[k] = (int8_t) path[k];
+
+        // 1. Window rings across all trunk layers (one batched launch per device)
+        std::vector<RingBatch> rb(devs.size());
+        for (int il = 0; il < g.nl; ++il)
+            for (int m = 0; m < L[(size_t) il].nm; ++m) {
+                Layer& l = member(L[(size_t) il], m);
+                RingBatch& b = rb[(size_t) l.dev];
+                if (b.n == kMaxRingBatch) {
+                    RingBatch single;
+                    single.ring[0] = l.win;
+                    single.bak[0] = l.ring_bak;
+                    single.n = 1;
+                    cudaSetDevice(devs[(size_t) l.dev].id);
+                    ring_commit_tree_batch(single, p0, g.win, tc, g.hd, devs[(size_t) l.dev].st);
+                    continue;
+                }
+                b.ring[b.n] = l.win;
+                b.bak[b.n++] = l.ring_bak;
+            }
+        for (size_t di = 0; di < devs.size(); ++di)
+            if (rb[di].n > 0) {
+                cudaSetDevice(devs[di].id);
+                ring_commit_tree_batch(rb[di], p0, g.win, tc, g.hd, devs[di].st);
+            }
+
+        // 2. Compressor partial state (ratio > 1) and ascending in-place compaction of ckv/ik when a fork branch won
+        for (int il = 0; il < g.nl; ++il) {
+            Layer& L0 = L[(size_t) il];
+            if (L0.ratio <= 0) continue;
+            if (L0.kv_src && L0.ratio > 1) {
+                for (int m = 0; m < L0.nm; ++m) {
+                    Layer& l = member(L0, m);
+                    Dev& d = devs[(size_t) l.dev];
+                    if (l.c_kv != nullptr && l.c_rows != nullptr) {
+                        cudaSetDevice(d.id);
+                        compress_commit_tree(l.c_rows, l.c_rows + (size_t) kWin * g.hd, l.c_kv, l.c_score, l.ratio, p0,
+                                             tc, g.hd, d.st);
+                    }
+                }
+            }
+            if (L0.kv_src || (L0.ix_src && L0.owns_k)) {
+                int src_out[kWin] = {};
+                int n_out = 0;
+                bool needs_compact = false;
+                plan.build_kv_compaction(p0, L0.ratio, path, n_keep, src_out, n_out, needs_compact);
+                if (needs_compact && n_out > 0) {
+                    TreeCompactPlan cp;
+                    cp.n = n_out;
+                    for (int j = 0; j < n_out; ++j) cp.src[j] = (int8_t) src_out[j];
+                    const int64_t g_pre = p0 / L0.ratio;
+                    if (L0.kv_src && L0.src >= 0) {
+                        Src& sr = srcs[(size_t) L0.src];
+                        for (size_t di = 0; di < devs.size(); ++di) {
+                            if (sr.ckv[di] != nullptr) {
+                                cudaSetDevice(devs[di].id);
+                                kv_compact_rows(sr.ckv[di], ckv_rb(), g_pre, cp, devs[di].st);
+                            }
+                        }
+                    }
+                    if (L0.ix_src && L0.owns_k && L0.ik_src >= 0) {
+                        Src& ks = srcs[(size_t) L0.ik_src];
+                        for (size_t di = 0; di < devs.size(); ++di) {
+                            if (ks.ik[di] != nullptr) {
+                                cudaSetDevice(devs[di].id);
+                                kv_compact_rows(ks.ik[di], ik_rb(), g_pre, cp, devs[di].st);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Compact pinned h_taps ascending (path[k] >= k always) and seed DSpark drafter
+        if (g.n_mtp > 0 && h_taps != nullptr) {
+            const size_t row_floats = g.d_targets.size() * (size_t) g.dim;
+            for (int k = 0; k < n_keep; ++k) {
+                if (path[k] != k) {
+                    std::memcpy(h_taps + (size_t) k * row_floats, h_taps + (size_t) path[k] * row_floats,
+                                row_floats * sizeof(float));
+                }
+            }
+            if (!seed_drafter(p0, n_keep, 0, err)) return false;
+        }
+
+        // 4. Advance token history & position strictly along accepted path
+        for (int k = 0; k < n_keep; ++k) {
+            const int tk = plan.tok[path[k]];
+            toks.push_back(tk);
+            ctoks.push_back(ctok(p0 + k, tk));
+        }
+        pos = p0 + n_keep;
+        st.tokens += n_keep;
+        cache_tick(n_keep);
+        slot_held = false;
+        return true;
+    }
+
+    bool verify_tree(const TreePlan16& plan, float temperature, float top_p, int top_k, float min_p, uint64_t seed,
+                     uint64_t counter, int& accepted, int& next, std::vector<int>& out_tokens, TreeVerifyMeta& meta,
+                     std::string& err) {
+        if (!plan.validate()) {
+            err = "verify_tree: invalid tree plan";
+            return false;
+        }
+        const int T = plan.T, V = g.vocab;
+        const int64_t p0 = pos;
+
+        // Fast linear path when plan is a linear chain (protects high-copy edit workloads with zero tree overhead)
+        if (plan.is_linear()) {
+            const int n = T - 1;
+            int tk[kWin];
+            for (int i = 0; i < T; ++i) tk[i] = plan.tok[i];
+            spec_win = true;
+            const double tv0 = now_ms();
+            const bool ok = forward(tk, T, T, err, 0);
+            const double tv_ms = now_ms() - tv0;
+            st.verify_ms += tv_ms;
+            spec_win = false;
+            if (!ok) return false;
+
+            Dev& hd = devs[(size_t) head_dev];
+            cudaSetDevice(hd.id);
+            strata::dsv41k::SamplerParams sp;
+            sp.greedy = temperature <= 0.0f;
+            sp.temperature = temperature;
+            sp.top_p = top_p;
+            sp.top_k = top_k;
+            sp.min_p = min_p;
+            sp.seed = seed;
+            sp.counter = counter;
+            int h = 0;
+            const int* hr = pen_rows(p0 + 1, T, sp, h);
+            if (sp.greedy) {
+                strata::dsv41k::sample_tokens(hd.logits, T, V, hr, h, sp, d_ints + 16, hd.st);
+            } else {
+                int depths[kWin];
+                for (int i = 0; i < T; ++i) depths[i] = i;
+                strata::dsv41k::sample_tree_tokens(hd.logits, T, V, hr, h, sp, depths, d_ints + 16, hd.st);
+            }
+#if defined(STRATA_METAL)
+            ds4_metal_flush();
+#endif
+            CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost, hd.st));
+            CK(cudaStreamSynchronize(hd.st));
+
+            verify_tree_direct(plan, h_idx, accepted, next, out_tokens, meta);
+            meta.verify_ms = tv_ms;
+            const double tc0 = now_ms();
+            drafts_q = false;
+            rollback(p0, T, accepted + 1);
+            if (!seed_drafter(p0, accepted + 1, 0, err)) return false;
+            meta.commit_ms = now_ms() - tc0;
+            st.drafts_offered += n;
+            st.drafts_accepted += accepted;
+            for (int i = 0; i < n && i <= accepted && i < 8; ++i) {
+                ++st.draft_reached[i];
+                if (i < accepted) ++st.draft_kept[i];
+            }
+            return true;
+        }
+
+        // Branching tree path: 100% bit-identical to T=1 on every branch, single-sync verify + clean commit
+        const double tv0 = now_ms();
+        if (!forward_tree(plan, err)) return false;
+        const double tv_ms = now_ms() - tv0;
+        st.verify_ms += tv_ms;
+
+        Dev& hd = devs[(size_t) head_dev];
+        cudaSetDevice(hd.id);
+        strata::dsv41k::SamplerParams sp;
+        sp.greedy = temperature <= 0.0f;
+        sp.temperature = temperature;
+        sp.top_p = top_p;
+        sp.top_k = top_k;
+        sp.min_p = min_p;
+        sp.seed = seed;
+        sp.counter = counter;
+        int h = 0;
+        const int* hr = pen_rows_tree(plan, sp, h);
+        if (sp.greedy) {
+            strata::dsv41k::sample_tokens(hd.logits, T, V, hr, h, sp, d_ints + 16, hd.st);
+        } else {
+            strata::dsv41k::sample_tree_tokens(hd.logits, T, V, hr, h, sp, plan.depth, d_ints + 16, hd.st);
+        }
+#if defined(STRATA_METAL)
+        ds4_metal_flush();
+#endif
+        CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost, hd.st));
+        CK(cudaStreamSynchronize(hd.st));
+
+        verify_tree_direct(plan, h_idx, accepted, next, out_tokens, meta);
+        meta.verify_ms = tv_ms;
+        const double tc0 = now_ms();
+        drafts_q = false;
+        if (!commit_tree(p0, plan, meta.path, meta.path_len, err)) return false;
+        meta.commit_ms = now_ms() - tc0;
+        st.drafts_offered += (T - 1);
+        st.drafts_accepted += accepted;
+        for (int i = 0; i < plan.max_depth && i <= accepted && i < 8; ++i) {
+            ++st.draft_reached[i];
+            if (i < accepted) ++st.draft_kept[i];
+        }
+        return true;
     }
 
     // ---- a window: T tokens at positions pos .. pos + T - 1 through every layer; the logits of its last `logits` rows
@@ -14058,15 +14581,18 @@ struct Model::Impl {
         //  host-routed path's sums for them were not its own decode's; Project Maya #611)
         wp.async = par || (!sync_decode && (T <= async_max_t || wp.nrow > 0));
         wp.vl = 0;
-        for (int t = 0; t < T && !imgs.empty() && wp.nrow == 0; ++t)
-            if (in_image(p0 + t)) wp.vl |= 1u << t;
+        for (int t = 0; t < T && !imgs.empty() && wp.nrow == 0; ++t) {
+            const int64_t pt = wp.tree != nullptr ? p0 + wp.tree->depth[t] : p0 + t;
+            if (in_image(pt)) wp.vl |= 1u << t;
+        }
         for (int il = 0; il < g.nl; ++il) {
             const Layer& l = L[(size_t) il];
             if (l.ratio > 0) {
                 const int R = l.ratio;
                 int n[kWin], k[kWin], clen_max = 0;
                 for (int t = 0; t < T; ++t) {
-                    n[t] = (int) (((wp.nrow > 0 ? wp.rpos[t] : p0 + t) + 1) / R);
+                    const int64_t pt = wp.nrow > 0 ? wp.rpos[t] : (wp.tree != nullptr ? p0 + wp.tree->depth[t] : p0 + t);
+                    n[t] = (int) ((pt + 1) / R);
                     k[t] = std::min(g.ix_topk, n[t]);
                     clen_max = std::max(clen_max, n[t]);
                 }
@@ -14222,6 +14748,7 @@ struct Model::Impl {
         for (int t = 0; t < T; ++t)   // (h_emb is written again by the next window, after this one's last sync)
             std::memcpy(h_emb + (size_t) t * D, emb_row(p0 + t, tk[t]), (size_t) D * 2);
         wplan.nrow = 0;
+        wplan.tree = nullptr;
         plan_window(p0, T, wplan);
         prof_window = prof_on && T == 1;
         n_logits = std::min(logits_rows, T);
@@ -14267,7 +14794,7 @@ struct Model::Impl {
     // profiler's and the dumps' own stream work)
     WindowGraphs win_graphs;
     bool graph_window(int T) {
-        return WindowGraphs::kAvailable && o.decode_graphs && devs.size() == 1 && peer_devs.empty() && wplan.async && wplan.nrow == 0 && zc_stage_buf == nullptr &&
+        return !tree_win && WindowGraphs::kAvailable && o.decode_graphs && devs.size() == 1 && peer_devs.empty() && wplan.async && wplan.nrow == 0 && zc_stage_buf == nullptr &&
                !prof_on && dump_h == nullptr && dump_l == nullptr && dump_s == nullptr &&
                std::all_of(ln_layer.begin(), ln_layer.end(), [](int c) { return c < 0; }) && win_graphs.warm(T);
     }
@@ -14425,7 +14952,14 @@ struct Model::Impl {
                     continue;
                 }
                 const int64_t g_first = p0 / sr.ratio;
-                const int ng = (int) std::max<int64_t>(0, (p0 + T) / sr.ratio - g_first);
+                int ng = 0;
+                if (wp.tree != nullptr) {
+                    TreeCompSchedule sch;
+                    wp.tree->build_comp_schedule(p0, sr.ratio, sch);
+                    ng = sch.ng_tree;
+                } else {
+                    ng = (int) std::max<int64_t>(0, (p0 + T) / sr.ratio - g_first);
+                }
                 if (ng == 0) continue;
                 Xfer x;
                 if (sr.ckv[(size_t) di] != nullptr) {
@@ -14522,6 +15056,7 @@ struct Model::Impl {
         // the window rows: the ring's (positions p0 - win ..) then this window's, each query its own 128.  A DSpark
         // block's ring holds the trunk's main KV (positions <= p0 - 1, seeded); its block of drafts attends to all of
         // that ring and to the whole block, and leaves the ring as it was
+        const bool is_tree = (!l.mtp && wp.tree != nullptr && r0 == 0);
         ring_to_ext(A.win, d.ext, l.mtp ? (int64_t) g.win : p0, g.win, HD, s);   // (a block's ring: its rows as they lie)
         Finish fk;
         fk.w = l.kv_norm;
@@ -14532,11 +15067,22 @@ struct Model::Impl {
         fk.quant = 1;
         fk.dst = d.ext + (size_t) g.win * HD;
         fk.dst_stride = HD;
+        if (is_tree) {
+            fk.use_pos_map = 1;
+            for (int t = 0; t < T; ++t) fk.pos_map[t] = (int) (p0 + wp.tree->depth[t]);
+        }
         finish(kvr, T, HD, HD, fk, s);
-        if (!l.mtp) ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr);
+        if (!l.mtp) {
+            if (is_tree) ext_to_bak(d.ext, l.ring_bak, g.win, T, HD, s);
+            else ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr);
+        }
         dump_sub(d, "kv_win", l.il, p0, T, d.ext + (size_t) g.win * HD, (size_t) T * HD * 4);
         dump_sub(d, "ext", l.il, p0, T, d.ext, ((size_t) g.win + T) * HD * 2);   // (BF16 rows: the ring's, then this window's)
         AttnRows ar;
+        if (is_tree) {
+            ar.tree_mode = 1;
+            ar.tree_win = g.win;
+        }
         for (int t = 0; t < T; ++t) {
             if (l.mtp) {
                 ar.win0[t] = 0;
@@ -14544,20 +15090,28 @@ struct Model::Impl {
                 ar.nsel[t] = T;
                 continue;
             }
-            const int first = (int) std::max<int64_t>(g.win - p0, t + 1);   // ext row of position max(0, p - win + 1)
+            const int dt = is_tree ? wp.tree->depth[t] : t;
+            const int first = (int) std::max<int64_t>(g.win - p0, dt + 1);   // ext row of position max(0, p - win + 1)
             ar.win0[t] = first;
-            ar.nwin[t] = g.win + t - first + 1;
+            ar.nwin[t] = g.win + dt - first + 1;
             ar.nsel[t] = 0;
+            if (is_tree) {
+                uint64_t anc_nib = 0;
+                for (int k = 0; k <= dt; ++k) anc_nib |= (uint64_t) (wp.tree->anc_list[t][k] & 0xf) << (4 * k);
+                ar.tree_anc[t] = anc_nib;
+            }
         }
         const void* ckv = nullptr;
         int ckv_fmt = kKvFp4;
         if (l.ratio > 0) {
             Src& sr = srcs[(size_t) l.src];
             const int R = l.ratio;
+            TreeCompSchedule tsch;
+            if (is_tree) wp.tree->build_comp_schedule(p0, R, tsch);
             // the groups this window completes: g_first .. g_first + ng - 1
-            const int64_t g_first = p0 / R;              // the first group whose last position is >= p0
-            const int64_t g_end = (p0 + T) / R;          // groups completed by p0 + T - 1
-            const int ng = (int) std::max<int64_t>(0, g_end - g_first);
+            const int64_t g_first = is_tree ? tsch.g_pre : (p0 / R);   // the first group whose last position is >= p0
+            const int64_t g_end = (p0 + T) / R;                         // groups completed by p0 + T - 1
+            const int ng = is_tree ? tsch.ng_tree : (int) std::max<int64_t>(0, g_end - g_first);
             if (l.kv_src) {
                 if (R == 1) {
                     Finish fc;
@@ -14565,6 +15119,30 @@ struct Model::Impl {
                     fc.eps = g.eps;
                     finish(ckr, T, HD, HD, fc, s);
                     CK(cudaMemcpyAsync(d.latent, ckr, (size_t) T * HD * 4, cudaMemcpyDeviceToDevice, s));
+                } else if (is_tree) {
+                    if (l.c_rows != nullptr) {
+                        const size_t nr = (size_t) T * HD * 4;
+                        CK(cudaMemcpyAsync(l.c_rows, ckr, nr, cudaMemcpyDeviceToDevice, s));
+                        CK(cudaMemcpyAsync(l.c_rows + (size_t) kWin * HD, cgr, nr, cudaMemcpyDeviceToDevice, s));
+                    }
+                    if (ng > 0) {
+                        TreeCompPlan cp;
+                        cp.ng = ng;
+                        for (int m = 0; m < ng; ++m) {
+                            uint64_t nib = 0;
+                            uint16_t mask = 0;
+                            for (int sl = 0; sl < R; ++sl) {
+                                const int src = tsch.groups[m].slot_src[sl];
+                                if (src >= 0) {
+                                    nib |= (uint64_t) (src & 0xf) << (4 * sl);
+                                    mask |= (uint16_t) (1u << sl);
+                                }
+                            }
+                            cp.slot_src_nib[m] = nib;
+                            cp.slot_is_tree[m] = mask;
+                        }
+                        compress_win_tree(ckr, cgr, A.c_kv, A.c_score, R, HD, l.c_norm, g.eps, cp, d.latent, s);
+                    }
                 } else {
                     if (spec_win && l.c_snap != nullptr) {   // to replay the accepted rows if drafts are rejected
                         const size_t ns = (size_t) R * HD * 4, nr = (size_t) T * HD * 4;
@@ -14582,10 +15160,22 @@ struct Model::Impl {
             }
             Rows lim;
             int clen_max = 0;
-            for (int t = 0; t < T; ++t) {
-                lim.n[t] = (int) ((p0 + t + 1) / R);
-                lim.k[t] = std::min(g.ix_topk, lim.n[t]);
-                clen_max = std::max(clen_max, lim.n[t]);
+            if (is_tree) {
+                lim.tree_gpre = (int) tsch.g_pre;
+                for (int t = 0; t < T; ++t) {
+                    lim.n[t] = (int) ((p0 + wp.tree->depth[t] + 1) / R);
+                    lim.k[t] = std::min(g.ix_topk, lim.n[t]);
+                    clen_max = std::max(clen_max, lim.n[t]);
+                    uint64_t gm = 0;
+                    for (int j = 0; j < tsch.n_anc_groups[t]; ++j) gm |= (uint64_t) (tsch.gmap[t][j] & 0xf) << (4 * j);
+                    lim.tree_gmap[t] = gm;
+                }
+            } else {
+                for (int t = 0; t < T; ++t) {
+                    lim.n[t] = (int) ((p0 + t + 1) / R);
+                    lim.k[t] = std::min(g.ix_topk, lim.n[t]);
+                    clen_max = std::max(clen_max, lim.n[t]);
+                }
             }
             if (l.ix_src) {
                 Src& ks = srcs[(size_t) l.ik_src];
@@ -14601,6 +15191,10 @@ struct Model::Impl {
                     fi.quant = 3;
                     fi.pdst = (*A.ik)[(size_t) l.dev] + (size_t) g_first * ik_rb();
                     fi.pdst_stride = (long long) ik_rb();
+                    if (is_tree) {
+                        fi.use_pos_map = 1;
+                        for (int m = 0; m < ng; ++m) fi.pos_map[m] = (int) (tsch.groups[m].logical_g * R);
+                    }
                     finish(d.ikr, ng, g.ix_hd, g.ix_hd, fi, s);
                     if (!wp.par && !replicate((*A.ik), ks.h_ik + (size_t) r0 * ik_rb(), ks.ev_ik, fi.pdst, (size_t) g_first * ik_rb(),
                                               (size_t) ng * ik_rb(), l.dev, err))
@@ -14614,6 +15208,10 @@ struct Model::Impl {
                     fi.vpp = g.ix_heads;
                     fi.freqs = freqs;
                     fi.quant = 3;
+                    if (is_tree) {
+                        fi.use_pos_map = 1;
+                        for (int t = 0; t < T; ++t) fi.pos_map[t] = (int) (p0 + wp.tree->depth[t]);
+                    }
                     finish(d.iq, T * g.ix_heads, g.ix_hd, g.ix_hd, fi, s);
                     // (iw rows are 64 apart)
                     gemv_f16_rows(l.i_wproj, x, (size_t) D, g.ix_heads, D, T,
@@ -14624,6 +15222,8 @@ struct Model::Impl {
                         restrict_ = restrict_ || (lim.n[t] + g.cand_blk - 1) / g.cand_blk > g.cand_topk;
                     if (l.uses_cand && restrict_) {
                         Rows cl;   // the candidate positions of each query: its blocks x blk
+                        cl.tree_gpre = lim.tree_gpre;
+                        if (is_tree) std::memcpy(cl.tree_gmap, lim.tree_gmap, sizeof(cl.tree_gmap));
                         int nmax = 0;
                         for (int t = 0; t < T; ++t) {
                             cl.n[t] = lim.n[t];
@@ -14633,6 +15233,8 @@ struct Model::Impl {
                         index_score(d.iq, d.iw, (*A.ik)[(size_t) l.dev], g.ix_heads, g.ix_hd, T, nmax, cand_r,
                                     (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s);
                         Rows tr;
+                        tr.tree_gpre = lim.tree_gpre;
+                        if (is_tree) std::memcpy(tr.tree_gmap, lim.tree_gmap, sizeof(tr.tree_gmap));
                         for (int t = 0; t < T; ++t) {
                             tr.n[t] = wp.cand[l.il][r0 + t] * g.cand_blk;
                             tr.k[t] = lim.k[t];
@@ -14663,6 +15265,10 @@ struct Model::Impl {
                 fc.quant = 2;
                 fc.pdst = (*A.ckv)[(size_t) l.dev] + (size_t) g_first * ckv_rb();
                 fc.pdst_stride = (long long) ckv_rb();
+                if (is_tree) {
+                    fc.use_pos_map = 1;
+                    for (int m = 0; m < ng; ++m) fc.pos_map[m] = (int) (tsch.groups[m].logical_g * R);
+                }
                 finish(d.latent, ng, HD, HD, fc, s);
                 if (!wp.par && !replicate((*A.ckv), sr.h_ckv + (size_t) r0 * ckv_rb(), sr.ev_ckv, fc.pdst, (size_t) g_first * ckv_rb(),
                                           (size_t) ng * ckv_rb(), l.dev, err))
@@ -14703,6 +15309,10 @@ struct Model::Impl {
             fo.freqs = freqs;
             fo.inverse = 1;
             fo.quant = 1;
+            if (is_tree) {
+                fo.use_pos_map = 1;
+                for (int t = 0; t < T; ++t) fo.pos_map[t] = (int) (p0 + wp.tree->depth[t]);
+            }
             finish(o_r, T * NHL, HD, HD, fo, s);
             dump_sub(d, "o_fin", l.il, p0, T, o_r, (size_t) T * HQ * 4);
         }
@@ -14915,8 +15525,13 @@ struct Model::Impl {
             fr.pos = (int) p0;
             fr.vpp = NHL;
             fr.freqs = freqs;
-            if (wp.nrow == 0) finish(d.q, T * NHL, HD, HD, fr, s);
-            else
+            if (wp.nrow == 0) {
+                if (!l.mtp && wp.tree != nullptr) {
+                    fr.use_pos_map = 1;
+                    for (int t = 0; t < T; ++t) fr.pos_map[t] = (int) (p0 + wp.tree->depth[t]);
+                }
+                finish(d.q, T * NHL, HD, HD, fr, s);
+            } else
                 for (int t = 0; t < T; ++t) {   // (--parallel: each row by its own position)
                     fr.pos = (int) wp.rpos[t];
                     finish(d.q + (size_t) t * HQ, NHL, HD, HD, fr, s);
@@ -15946,6 +16561,18 @@ bool Model::draft(int y, std::vector<int>& d, std::vector<float>& c, std::string
 bool Model::verify(int y, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter,
                    int& accepted, int& next, std::string& err) {
     return p_->verify(y, d, t, tp, tk, mp, seed, counter, accepted, next, err);
+}
+int Model::draft_tree_budget() const {
+    SpecTreeConfig cfg;
+    cfg.draft_tree = p_->o.draft_tree;
+    return cfg.max_budget();
+}
+bool Model::draft_tree_candidates(int y, DsparkTreeCand& out, std::string& err) {
+    return p_->draft_tree_candidates(y, out, err);
+}
+bool Model::verify_tree(const TreePlan16& plan, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter,
+                        int& accepted, int& next, std::vector<int>& out_tokens, TreeVerifyMeta& meta, std::string& err) {
+    return p_->verify_tree(plan, t, tp, tk, mp, seed, counter, accepted, next, out_tokens, meta, err);
 }
 int64_t Model::pos() const { return p_->pos; }
 int64_t Model::max_context() const { return p_->o.max_context; }

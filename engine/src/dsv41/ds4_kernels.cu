@@ -167,7 +167,8 @@ __global__ void __launch_bounds__(kThreads) finish_kernel(float* x, int len, lon
     }
     if (f.rd > 0) {
         const int r0 = len - f.rd;
-        const int pos = f.pos + (int) (blockIdx.x / f.vpp) * f.pos_step;
+        const int row_i = (int) (blockIdx.x / f.vpp);
+        const int pos = f.use_pos_map ? f.pos_map[row_i] : (f.pos + row_i * f.pos_step);
 #pragma unroll
         for (int j = 0; j < kFinMax; ++j) {
             if (j >= nj) break;
@@ -627,6 +628,79 @@ __global__ void __launch_bounds__(512) compress_kernel(const float* __restrict__
     }
 }
 
+// Stateless tree compressor: one block per intra-tree completed group m in [0..plan.ng), never mutating kv_state/score_state.
+// Identical softmax + RMSNorm arithmetic to compress_kernel -> 0-ULP bit-identical to sequential T=1.
+__global__ void __launch_bounds__(512) compress_win_tree_kernel(const float* __restrict__ kv,
+                                                                const float* __restrict__ score,
+                                                                const float* __restrict__ kv_state,
+                                                                const float* __restrict__ score_state, int ratio, int d,
+                                                                const float* __restrict__ w, float eps,
+                                                                TreeCompPlan plan, float* __restrict__ latent) {
+    const int g = blockIdx.x;
+    if (g >= plan.ng) return;
+    const uint64_t s_nib = plan.slot_src_nib[g];
+    const uint16_t s_tree = plan.slot_is_tree[g];
+    float val[2] = {0.0f, 0.0f};   // d <= 2 * blockDim (d = 512)
+    float ss = 0.0f;
+    int n = 0;
+    for (int e = threadIdx.x; e < d; e += blockDim.x, ++n) {
+        float m = -FLT_MAX;
+        for (int s = 0; s < ratio; ++s) {
+            const int src = ((s_tree >> s) & 1u) ? (int) ((s_nib >> (4 * s)) & 0xfull) : -1;
+            const float sv = src < 0 ? score_state[(size_t) s * d + e] : score[(size_t) src * d + e];
+            m = fmaxf(m, sv);
+        }
+        float den = 0.0f;
+        for (int s = 0; s < ratio; ++s) {
+            const int src = ((s_tree >> s) & 1u) ? (int) ((s_nib >> (4 * s)) & 0xfull) : -1;
+            const float sv = src < 0 ? score_state[(size_t) s * d + e] : score[(size_t) src * d + e];
+            den += expf(sv - m);
+        }
+        float acc = 0.0f;
+        for (int s = 0; s < ratio; ++s) {
+            const int src = ((s_tree >> s) & 1u) ? (int) ((s_nib >> (4 * s)) & 0xfull) : -1;
+            const float sv = src < 0 ? score_state[(size_t) s * d + e] : score[(size_t) src * d + e];
+            const float kvv = src < 0 ? kv_state[(size_t) s * d + e] : kv[(size_t) src * d + e];
+            acc += kvv * (expf(sv - m) / den);
+        }
+        val[n] = acc;
+        ss += acc * acc;
+    }
+    const float inv = rsqrtf(block_sum(ss) / (float) d + eps);
+    n = 0;
+    for (int e = threadIdx.x; e < d; e += blockDim.x, ++n) latent[(size_t) g * d + e] = val[n] * inv * w[e];
+}
+
+// Commit accepted tree path into compressor partial-group state (ratio > 1): updates slots (p0 + k) % ratio in order.
+__global__ void __launch_bounds__(512) compress_commit_tree_kernel(const float* __restrict__ kv,
+                                                                   const float* __restrict__ score,
+                                                                   float* __restrict__ kv_state,
+                                                                   float* __restrict__ score_state, int ratio,
+                                                                   long long p0, int n_keep, uint64_t path_nib, int d) {
+    for (int k = 0; k < n_keep; ++k) {
+        const int slot = (int) ((p0 + k) % ratio);
+        const int row = (int) ((path_nib >> (4 * k)) & 0xfull);
+        for (int e = threadIdx.x; e < d; e += blockDim.x) {
+            kv_state[(size_t) slot * d + e] = kv[(size_t) row * d + e];
+            score_state[(size_t) slot * d + e] = score[(size_t) row * d + e];
+        }
+    }
+}
+
+// Ascending in-place compaction of intra-tree compressed KV / indexer key rows along accepted branch (src[j] >= j).
+__global__ void __launch_bounds__(kThreads) kv_compact_rows_kernel(uint8_t* buf, size_t rb, long long g_pre,
+                                                                   int n_rows, uint64_t src_nib) {
+    for (int j = 0; j < n_rows; ++j) {
+        const int src = (int) ((src_nib >> (4 * j)) & 0xfull);
+        if (src != j) {
+            uint8_t* dst_p = buf + (size_t) (g_pre + j) * rb;
+            const uint8_t* src_p = buf + (size_t) (g_pre + src) * rb;
+            for (size_t i = threadIdx.x; i < rb; i += blockDim.x) dst_p[i] = src_p[i];
+        }
+        __syncthreads();
+    }
+}
+
 // ---------------------------------------------------------------- per-query sizes
 __device__ __forceinline__ void rows_at(const Rows& r, int t, int& n, int& k) {
     if (r.gen == 0) {
@@ -675,7 +749,11 @@ __global__ void __launch_bounds__(kThreads) index_score_kernel(const float* __re
         o[i] = -INFINITY;
         return;
     }
-    const uint8_t* kr = kc + (size_t) p * kv_row_bytes(KF, HD);
+    const uint64_t gmap = lim.tree_gmap[t];
+    const int off = p - lim.tree_gpre;
+    const int phys_p =
+        (lim.tree_gpre >= 0 && off >= 0 && off < kWin) ? (lim.tree_gpre + (int) ((gmap >> (4 * off)) & 0xfull)) : p;
+    const uint8_t* kr = kc + (size_t) phys_p * kv_row_bytes(KF, HD);
     float acc[32];
 #pragma unroll
     for (int h = 0; h < 32; ++h) acc[h] = 0.0f;
@@ -729,9 +807,14 @@ __global__ void __launch_bounds__(1024) topk_kernel(const float* __restrict__ va
     vals += (long long) t * stride;
     out += (size_t) t * out_stride;
     const int* cd = cand != nullptr ? cand + (size_t) t * cand_stride : nullptr;
+    const uint64_t gmap = r.tree_gmap[t];
+    auto map_out = [&](int p) -> int {
+        const int off = p - r.tree_gpre;
+        return (r.tree_gpre >= 0 && off >= 0 && off < kWin) ? (r.tree_gpre + (int) ((gmap >> (4 * off)) & 0xfull)) : p;
+    };
     if (n <= 0) return;
     if (k >= n) {
-        for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = cd != nullptr ? cd[i / blk] * blk + i % blk : i;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = map_out(cd != nullptr ? cd[i / blk] * blk + i % blk : i);
         return;
     }
     if (threadIdx.x == 0) {
@@ -812,7 +895,7 @@ __global__ void __launch_bounds__(1024) topk_kernel(const float* __restrict__ va
             const int e = weq[wid] + __popc(be & below);
             if (e < remaining) slot = n_gt + e;
         }
-        if (slot >= 0) out[slot] = cd != nullptr ? cd[i / blk] * blk + i % blk : i;
+        if (slot >= 0) out[slot] = map_out(cd != nullptr ? cd[i / blk] * blk + i % blk : i);
         __syncthreads();
     }
 }
@@ -859,6 +942,8 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
         n_win = ar.nwin[t], n_sel = ar.nsel[t], w0 = ar.win0[t];
     }
     const uint16_t* wbase = win + (size_t) w0 * d;
+    const int n_hist = ar.tree_mode ? (ar.tree_win - w0) : n_win;
+    const uint64_t t_anc = ar.tree_anc[t];
     const int* sl = sel + (size_t) t * sel_stride;
     __shared__ float qs[512];
     __shared__ float sc[kAttTile];
@@ -877,7 +962,10 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
         const int nt = min(kAttTile, total - t0);
         if (threadIdx.x < nt) {
             const int j = t0 + threadIdx.x;
-            rows[threadIdx.x] = j < n_win ? wbase + (size_t) j * d
+            const uint16_t* wr = (ar.tree_mode && j >= n_hist)
+                                     ? (win + (size_t) (ar.tree_win + (int) ((t_anc >> (4 * (j - n_hist))) & 0xfull)) * d)
+                                     : (wbase + (size_t) j * d);
+            rows[threadIdx.x] = j < n_win ? wr
                                           : ckv + (kContig ? (size_t) t * sel_stride + (j - n_win) : (size_t) sl[j - n_win]) * d;
         }
         __syncthreads();
@@ -1039,6 +1127,8 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
         n_win = ar.nwin[t], n_sel = ar.nsel[t], w0 = ar.win0[t];
     }
     const uint16_t* wbase = win + (size_t) w0 * d;
+    const int n_hist = ar.tree_mode ? (ar.tree_win - w0) : n_win;
+    const uint64_t t_anc = ar.tree_anc[t];
     const int* sl = sel + (size_t) t * sel_stride;
     const size_t crow = kv_row_bytes(kKvFp4, d);
     __shared__ __align__(16) uint16_t tile[kStage * d];
@@ -1078,7 +1168,10 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
         const int nt = min(kAttTile, total - t0);
         if (threadIdx.x < nt) {
             const int j = t0 + threadIdx.x;
-            rows[threadIdx.x] = j < n_win ? (const uint8_t*) (wbase + (size_t) j * d) : ckv + (size_t) sl[j - n_win] * crow;
+            const uint16_t* wr = (ar.tree_mode && j >= n_hist)
+                                     ? (win + (size_t) (ar.tree_win + (int) ((t_anc >> (4 * (j - n_hist))) & 0xfull)) * d)
+                                     : (wbase + (size_t) j * d);
+            rows[threadIdx.x] = j < n_win ? (const uint8_t*) wr : ckv + (size_t) sl[j - n_win] * crow;
         }
         __syncthreads();
         for (int s0 = 0; s0 < nt; s0 += kStage) {   // the dots
@@ -1365,6 +1458,36 @@ __global__ void ring_restore_batch_kernel(const RingBatch b, long long p0, int n
     for (size_t i = threadIdx.x; i < rb; i += blockDim.x) row[i] = src[i];
 }
 
+// Pack ext[n + t] directly into backup[t] as kKvFp8 without modifying the ring (tree verify staging).
+__global__ void __launch_bounds__(kThreads) ext_to_bak_kernel(const uint16_t* __restrict__ ext,
+                                                              uint8_t* __restrict__ backup, int n, int d) {
+    const int t = blockIdx.x;
+    const size_t rb = kv_row_bytes(kKvFp8, d);
+    uint8_t* row = backup + (size_t) t * rb;
+    const uint16_t* src = ext + (size_t) (n + t) * d;
+    for (int e0 = 0; e0 < d; e0 += blockDim.x) {
+        const int e = e0 + (int) threadIdx.x;
+        const float v = e < d ? bf16f(src[e]) : 0.0f;
+        uint32_t a = __float_as_uint(v) & 0x7fffffffu;
+        for (int o = 16; o > 0; o >>= 1) a = max(a, (uint32_t) __shfl_xor_sync(0xffffffffu, a, o));
+        const int k = a == 0u ? 0 : (int) (a >> 23) - 135 + ((a & 0x7fffffu) > 0x600000u ? 1 : 0);
+        if (e >= d) continue;
+        row[e] = (uint8_t) e4m3_code(v, k);
+        if ((e & 31) == 0) row[d + e / 32] = (uint8_t) (k + 127);
+    }
+}
+
+// Commit accepted tree path[0..n_keep-1] from backup -> ring[(p0 + k) % n] across all trunk layers in one launch.
+__global__ void ring_commit_tree_batch_kernel(const RingBatch b, long long p0, int n, int n_keep, uint64_t path_nib,
+                                              size_t rb) {
+    const int k = blockIdx.x, li = blockIdx.y;
+    if (k >= n_keep) return;
+    const int src_row = (int) ((path_nib >> (4 * k)) & 0xfull);
+    uint8_t* dst = b.ring[li] + (size_t) ((p0 + k) % n) * rb;
+    const uint8_t* src = b.bak[li] + (size_t) src_row * rb;
+    for (size_t i = threadIdx.x; i < rb; i += blockDim.x) dst[i] = src[i];
+}
+
 __global__ void hc_mean_kernel(const float* __restrict__ h, int hc, int dim, float* __restrict__ out,
                                long long out_stride) {
     const int e = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
@@ -1384,7 +1507,9 @@ __global__ void __launch_bounds__(kThreads) markov_kernel(float* __restrict__ lo
                                                           const uint16_t* __restrict__ H, const int* __restrict__ tok,
                                                           int V, int R) {
     extern __shared__ float er[];
-    const uint16_t* erow = E + (size_t) (*tok) * R;
+    const int tid = *tok;
+    if (tid < 0 || tid >= V) return;
+    const uint16_t* erow = E + (size_t) tid * R;
     for (int i = threadIdx.x; i < R; i += blockDim.x) er[i] = bf16f(erow[i]);
     __syncthreads();
     const int lane = threadIdx.x & 31;
@@ -1412,7 +1537,9 @@ __global__ void __launch_bounds__(kThreads) markov_kernel_q8(float* __restrict__
                                                             const uint8_t* __restrict__ Hq, const int* __restrict__ tok,
                                                             int V, int R) {
     extern __shared__ float er[];
-    const uint16_t* erow = E + (size_t) (*tok) * R;
+    const int tid = *tok;
+    if (tid < 0 || tid >= V) return;
+    const uint16_t* erow = E + (size_t) tid * R;
     for (int i = threadIdx.x; i < R; i += blockDim.x) er[i] = bf16f(erow[i]);
     __syncthreads();
     const int lane = threadIdx.x & 31;
@@ -1526,6 +1653,136 @@ __global__ void __launch_bounds__(1024) confidence_kernel(const float* __restric
     for (int i = threadIdx.x; i < dim + R; i += blockDim.x) a += w[i] * (i < dim ? xt[i] : bf16f(er[i - dim]));
     a = block_sum(a);
     if (threadIdx.x == 0) out[t] = 1.0f / (1.0f + expf(-a));
+}
+
+__device__ __forceinline__ void top4_insert(float x, int id, float& v0, int& i0, float& v1, int& i1, float& v2, int& i2,
+                                            float& v3, int& i3) {
+    if (id == 0x7fffffff || id == i0 || id == i1 || id == i2 || id == i3) return;
+    if (x > v0 || (x == v0 && id < i0)) {
+        v3 = v2; i3 = i2;
+        v2 = v1; i2 = i1;
+        v1 = v0; i1 = i0;
+        v0 = x;  i0 = id;
+    } else if (x > v1 || (x == v1 && id < i1)) {
+        v3 = v2; i3 = i2;
+        v2 = v1; i2 = i1;
+        v1 = x;  i1 = id;
+    } else if (x > v2 || (x == v2 && id < i2)) {
+        v3 = v2; i3 = i2;
+        v2 = x;  i2 = id;
+    } else if (x > v3 || (x == v3 && id < i3)) {
+        v3 = x;  i3 = id;
+    }
+}
+
+// Single-block exact top-4 + softmax probability extraction over a V-element logit row (STACK:0 LOCAL:0 across sm_70..sm_120).
+// Tie-breaks to lower index, matching sampler_greedy_kernel exactly.
+__global__ void __launch_bounds__(1024) dspark_top4_softmax_kernel(const float* __restrict__ logits, int V,
+                                                                   int* __restrict__ out_tok4,
+                                                                   float* __restrict__ out_prob4,
+                                                                   int* __restrict__ out_best) {
+    const float neg_inf = __int_as_float(0xff800000);
+    float v0 = neg_inf, v1 = neg_inf, v2 = neg_inf, v3 = neg_inf;
+    int i0 = 0x7fffffff, i1 = 0x7fffffff, i2 = 0x7fffffff, i3 = 0x7fffffff;
+    for (int v = threadIdx.x; v < V; v += blockDim.x) {
+        const float x = logits[v];
+        if (isfinite(x)) top4_insert(x, v, v0, i0, v1, i1, v2, i2, v3, i3);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov0 = __shfl_down_sync(0xffffffffu, v0, o);
+        const int oi0 = __shfl_down_sync(0xffffffffu, i0, o);
+        const float ov1 = __shfl_down_sync(0xffffffffu, v1, o);
+        const int oi1 = __shfl_down_sync(0xffffffffu, i1, o);
+        const float ov2 = __shfl_down_sync(0xffffffffu, v2, o);
+        const int oi2 = __shfl_down_sync(0xffffffffu, i2, o);
+        const float ov3 = __shfl_down_sync(0xffffffffu, v3, o);
+        const int oi3 = __shfl_down_sync(0xffffffffu, i3, o);
+        top4_insert(ov0, oi0, v0, i0, v1, i1, v2, i2, v3, i3);
+        top4_insert(ov1, oi1, v0, i0, v1, i1, v2, i2, v3, i3);
+        top4_insert(ov2, oi2, v0, i0, v1, i1, v2, i2, v3, i3);
+        top4_insert(ov3, oi3, v0, i0, v1, i1, v2, i2, v3, i3);
+    }
+    __shared__ float sv0[32], sv1[32], sv2[32], sv3[32];
+    __shared__ int si0[32], si1[32], si2[32], si3[32];
+    __shared__ float sh_topv[4], sh_max;
+    __shared__ int sh_topi[4];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) {
+        sv0[warp] = v0; si0[warp] = i0;
+        sv1[warp] = v1; si1[warp] = i1;
+        sv2[warp] = v2; si2[warp] = i2;
+        sv3[warp] = v3; si3[warp] = i3;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const int nw = blockDim.x >> 5;
+        float wv0 = lane < nw ? sv0[lane] : neg_inf;
+        int wi0 = lane < nw ? si0[lane] : 0x7fffffff;
+        float wv1 = lane < nw ? sv1[lane] : neg_inf;
+        int wi1 = lane < nw ? si1[lane] : 0x7fffffff;
+        float wv2 = lane < nw ? sv2[lane] : neg_inf;
+        int wi2 = lane < nw ? si2[lane] : 0x7fffffff;
+        float wv3 = lane < nw ? sv3[lane] : neg_inf;
+        int wi3 = lane < nw ? si3[lane] : 0x7fffffff;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov0 = __shfl_down_sync(0xffffffffu, wv0, o);
+            const int oi0 = __shfl_down_sync(0xffffffffu, wi0, o);
+            const float ov1 = __shfl_down_sync(0xffffffffu, wv1, o);
+            const int oi1 = __shfl_down_sync(0xffffffffu, wi1, o);
+            const float ov2 = __shfl_down_sync(0xffffffffu, wv2, o);
+            const int oi2 = __shfl_down_sync(0xffffffffu, wi2, o);
+            const float ov3 = __shfl_down_sync(0xffffffffu, wv3, o);
+            const int oi3 = __shfl_down_sync(0xffffffffu, wi3, o);
+            top4_insert(ov0, oi0, wv0, wi0, wv1, wi1, wv2, wi2, wv3, wi3);
+            top4_insert(ov1, oi1, wv0, wi0, wv1, wi1, wv2, wi2, wv3, wi3);
+            top4_insert(ov2, oi2, wv0, wi0, wv1, wi1, wv2, wi2, wv3, wi3);
+            top4_insert(ov3, oi3, wv0, wi0, wv1, wi1, wv2, wi2, wv3, wi3);
+        }
+        if (lane == 0) {
+            sh_topv[0] = wv0; sh_topi[0] = wi0 < V ? wi0 : 0;
+            sh_topv[1] = wv1; sh_topi[1] = wi1 < V ? wi1 : -1;
+            sh_topv[2] = wv2; sh_topi[2] = wi2 < V ? wi2 : -1;
+            sh_topv[3] = wv3; sh_topi[3] = wi3 < V ? wi3 : -1;
+            sh_max = (wi0 < V && isfinite(wv0)) ? wv0 : 0.0f;
+        }
+    }
+    __syncthreads();
+    const float mx = sh_max;
+    float local_z = 0.0f;
+    for (int v = threadIdx.x; v < V; v += blockDim.x) {
+        const float x = logits[v];
+        if (isfinite(x)) local_z += __expf(x - mx);
+    }
+    const float z = block_sum(local_z);
+    if (threadIdx.x == 0) {
+        const float inv_z = (z > 0.0f && isfinite(z)) ? (1.0f / z) : 0.0f;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int id = sh_topi[r];
+            out_tok4[r] = id;
+            out_prob4[r] = (id >= 0 && isfinite(sh_topv[r])) ? (__expf(sh_topv[r] - mx) * inv_z) : 0.0f;
+        }
+        if (out_best != nullptr) out_best[0] = sh_topi[0];
+    }
+}
+
+__global__ void __launch_bounds__(1024) confidence_one_kernel(const float* __restrict__ x_row,
+                                                              const uint16_t* __restrict__ E,
+                                                              const int* __restrict__ tok_ptr,
+                                                              const float* __restrict__ w, int dim, int R,
+                                                              float* __restrict__ out_ptr) {
+    const int tok = tok_ptr[0];
+    if (tok < 0) {
+        if (threadIdx.x == 0) out_ptr[0] = 0.0f;
+        return;
+    }
+    const uint16_t* er = E + (size_t) tok * R;
+    float a = 0.0f;
+    for (int i = threadIdx.x; i < dim + R; i += blockDim.x) a += w[i] * (i < dim ? x_row[i] : bf16f(er[i - dim]));
+    a = block_sum(a);
+    if (threadIdx.x == 0) out_ptr[0] = 1.0f / (1.0f + expf(-a));
 }
 
 // ---------------------------------------------------------------- engram
@@ -2447,6 +2704,26 @@ void compress_win(const float* kv, const float* score, float* kv_state, float* s
 #endif
     strata_ds4_launch(compress_kernel, 1, 512, 0, s, kv, score, kv_state, score_state, ratio, p0, T, d, w, eps, latent);
 }
+void compress_win_tree(const float* kv, const float* score, const float* kv_state, const float* score_state, int ratio,
+                       int d, const float* w, float eps, const TreeCompPlan& plan, float* latent, cudaStream_t s) {
+    if (plan.ng <= 0) return;
+    strata_ds4_launch(compress_win_tree_kernel, plan.ng, 512, 0, s, kv, score, kv_state, score_state, ratio, d, w, eps,
+                      plan, latent);
+}
+void compress_commit_tree(const float* kv, const float* score, float* kv_state, float* score_state, int ratio,
+                          int64_t p0, const TreeCommitPath& path, int d, cudaStream_t s) {
+    if (path.n_keep <= 0 || ratio <= 1) return;
+    uint64_t path_nib = 0;
+    for (int k = 0; k < path.n_keep && k < kWin; ++k) path_nib |= ((uint64_t) (path.idx[k] & 0xf)) << (4 * k);
+    strata_ds4_launch(compress_commit_tree_kernel, 1, 512, 0, s, kv, score, kv_state, score_state, ratio,
+                      (long long) p0, path.n_keep, path_nib, d);
+}
+void kv_compact_rows(uint8_t* buf, size_t row_bytes, int64_t g_pre, const TreeCompactPlan& plan, cudaStream_t s) {
+    if (plan.n <= 0 || buf == nullptr) return;
+    uint64_t src_nib = 0;
+    for (int j = 0; j < plan.n && j < kWin; ++j) src_nib |= ((uint64_t) (plan.src[j] & 0xf)) << (4 * j);
+    strata_ds4_launch(kv_compact_rows_kernel, 1, kThreads, 0, s, buf, row_bytes, (long long) g_pre, plan.n, src_nib);
+}
 
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
@@ -2633,6 +2910,17 @@ void ring_restore_batch(const RingBatch& b, int64_t p0, int n, int keep, int T, 
         strata_ds4_launch(ring_restore_batch_kernel, dim3(T - keep, b.n), kThreads, 0, s, b, (long long) p0, n, keep,
                                                                              kv_row_bytes(kKvFp8, d));
 }
+void ext_to_bak(const uint16_t* ext, uint8_t* backup, int n, int T, int d, cudaStream_t s) {
+    if (T <= 0 || backup == nullptr) return;
+    strata_ds4_launch(ext_to_bak_kernel, T, kThreads, 0, s, ext, backup, n, d);
+}
+void ring_commit_tree_batch(const RingBatch& b, int64_t p0, int n, const TreeCommitPath& path, int d, cudaStream_t s) {
+    if (path.n_keep <= 0 || b.n <= 0) return;
+    uint64_t path_nib = 0;
+    for (int k = 0; k < path.n_keep && k < kWin; ++k) path_nib |= ((uint64_t) (path.idx[k] & 0xf)) << (4 * k);
+    strata_ds4_launch(ring_commit_tree_batch_kernel, dim3(path.n_keep, b.n), kThreads, 0, s, b, (long long) p0, n,
+                      path.n_keep, path_nib, kv_row_bytes(kKvFp8, d));
+}
 void hc_mean(const float* h, int T, int hc, int dim, float* out, long long out_stride, cudaStream_t s) {
 #if defined(STRATA_METAL)
     if (ds4_dbg("DS4_SKIP_HCMEAN")) return;
@@ -2680,6 +2968,13 @@ void confidence(const float* x, const uint16_t* E, const int* tok, const float* 
     if (strata::dsv41::metal_host::confidence(x, E, tok, w, T, dim, R, out)) return;
 #endif
     strata_ds4_launch(confidence_kernel, T, 1024, 0, s, x, E, tok, w, dim, R, out);
+}
+void dspark_top4_softmax(const float* logits, int V, int* out_tok4, float* out_prob4, int* out_best, cudaStream_t s) {
+    strata_ds4_launch(dspark_top4_softmax_kernel, 1, 1024, 0, s, logits, V, out_tok4, out_prob4, out_best);
+}
+void confidence_one(const float* x_row, const uint16_t* E, const int* tok_ptr, const float* w, int dim, int R,
+                    float* out_ptr, cudaStream_t s) {
+    strata_ds4_launch(confidence_one_kernel, 1, 1024, 0, s, x_row, E, tok_ptr, w, dim, R, out_ptr);
 }
 
 void engram_dequant(const uint8_t* rows, const uint8_t* scales, int n, int hd, float* out, cudaStream_t s, int fmt,

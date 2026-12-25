@@ -198,6 +198,21 @@ if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_q10_test.cpp")
   add_test(NAME ds4_q10_test COMMAND ds4_q10_test)
 endif()
 
+if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_spec_tree_cpu_test.cpp")
+  if(_dsv41_standalone)
+    enable_testing()
+  endif()
+  add_executable(ds4_spec_tree_cpu_test "${_dsv41_tests_dir}/ds4_spec_tree_cpu_test.cpp")
+  target_include_directories(ds4_spec_tree_cpu_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  if(MSVC)
+    target_compile_options(ds4_spec_tree_cpu_test PRIVATE /utf-8 /W4)
+  else()
+    target_compile_options(ds4_spec_tree_cpu_test PRIVATE -Wall -Wextra -Werror)
+  endif()
+  set_target_properties(ds4_spec_tree_cpu_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME ds4_spec_tree_cpu_test COMMAND ds4_spec_tree_cpu_test)
+endif()
+
 # GPU targets (CUDA or AMD HIP): strata_dsv41_kernels, strata-dsv41, ds4_q10_cuda_test / ds4_q10_hip_test.
 if((STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
   find_package(Threads REQUIRED)
@@ -403,6 +418,29 @@ if((STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
     set_target_properties(${_dsv41_q10_gpu_test_name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
     add_test(NAME ${_dsv41_q10_gpu_test_name} COMMAND ${_dsv41_q10_gpu_test_name})
     set_tests_properties(${_dsv41_q10_gpu_test_name} PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+
+  if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP AND EXISTS "${_dsv41_tests_dir}/ds4_spec_tree_cuda_test.cu")
+    add_executable(ds4_spec_tree_cuda_test
+      "${_dsv41_tests_dir}/ds4_spec_tree_cuda_test.cu"
+      "${CMAKE_CURRENT_SOURCE_DIR}/ds4_kernels.cu"
+    )
+    target_include_directories(ds4_spec_tree_cuda_test PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}"
+      "${_dsv41_engine_root}/include"
+    )
+    target_compile_options(ds4_spec_tree_cuda_test PRIVATE
+      $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+      $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/utf-8>
+    )
+    target_link_libraries(ds4_spec_tree_cuda_test PRIVATE
+      strata_dsv41_kernels
+      ${_dsv41_gpu_runtime}
+      Threads::Threads
+    )
+    set_target_properties(ds4_spec_tree_cuda_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    add_test(NAME ds4_spec_tree_cuda_test COMMAND ds4_spec_tree_cuda_test)
+    set_tests_properties(ds4_spec_tree_cuda_test PROPERTIES SKIP_RETURN_CODE 77)
   endif()
 endif()
 
