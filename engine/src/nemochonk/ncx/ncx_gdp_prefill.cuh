@@ -277,6 +277,206 @@ __global__ void __launch_bounds__(128, 4) k_gdp_scan_prompt(
     head_state4[(size_t)(dv0 + wid * 2 + 1) * 32 + lane] = s1;
 }
 
+__device__ __forceinline__ float dot4f(const float4& a, const float4& b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
+
+// 32 butterfly sums at once: lane l ends with the sum over the warp of v[l] (the pairing of wsum32), 31 shuffles instead of 160
+template <int S>
+__device__ __forceinline__ void wsum32_t_stage(float (&v)[32], int lane) {
+    const bool up = (lane & S) != 0;
+    #pragma unroll
+    for (int i = 0; i < S; ++i) {
+        const float send = up ? v[i] : v[i + S];
+        const float keep = up ? v[i + S] : v[i];
+        v[i] = keep + __shfl_xor_sync(0xffffffffu, send, S);
+    }
+}
+__device__ __forceinline__ float wsum32_t(float (&v)[32], int lane) {
+    wsum32_t_stage<16>(v, lane);
+    wsum32_t_stage<8>(v, lane);
+    wsum32_t_stage<4>(v, lane);
+    wsum32_t_stage<2>(v, lane);
+    wsum32_t_stage<1>(v, lane);
+    return v[0];
+}
+
+// The per-step decay products of k_gdp_scan_prompt (s_gr 8x8 | s_gp 8 | s_ge 8 per 8-token step and head), computed ahead by the same operations.
+constexpr int GATE_REC = 80;
+__global__ void __launch_bounds__(32) k_gdp_gates_v70(const __nv_bfloat16* __restrict__ fused, const float* __restrict__ A_log, const float* __restrict__ dt_bias,
+                                                      float* __restrict__ gates, int T, int H, float decay_lower_bound) {
+    const int step = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
+    const int t0 = step * 8;
+    const int tc = min(8, T - t0);
+    __shared__ float s_gp[8], s_ge[8], s_gr[8][8];
+    if (tid < 8) {
+        const float neg_exp_a = -expf(A_log[h]);
+        const float bias_h = dt_bias[h];
+        float g_val = 1.0f;
+        if (tid < tc) {
+            const float d_in = bf2f_u(fused[(size_t)(t0 + tid) * FUSED_STRIDE + D_OFF + h]) + bias_h;
+            g_val = expf(fmaxf(neg_exp_a * softplus_f(d_in), decay_lower_bound));
+        }
+        s_gp[tid] = g_val;
+        for (int b = 0; b < 8; ++b) s_gr[tid][b] = 0.0f;
+    }
+    __syncwarp();
+    if (tid < 8) {
+        float f = 1.0f;
+        for (int b = tid; b >= 0; --b) {
+            s_gr[tid][b] = f;
+            f *= s_gp[b];
+        }
+        s_ge[tid] = f;
+    }
+    __syncwarp();
+    float* rec = gates + ((size_t)step * H + h) * GATE_REC;
+    if (tid < 8) {
+        rec[64 + tid] = s_ge[tid];
+        rec[72 + tid] = (tid < tc) ? s_gr[tc - 1][tid] : 1.0f;
+    }
+    for (int i = tid; i < 64; i += 32) rec[i] = s_gr[i >> 3][i & 7];
+}
+
+// k_gdp_scan_prompt for sm_70: two blocks of 32 dv rows per head (one row per warp); each warp turns its state projections and one Gram row
+// into a single 32-way transposed reduction; the triangular solve runs column-parallel across lanes; the inputs of step t+8 are loaded while
+// step t computes.
+__global__ void __launch_bounds__(1024, 1) k_gdp_scan_prompt_v70(
+    const __nv_bfloat16* __restrict__ fused, const float* __restrict__ gates,
+    float* __restrict__ ssm_state, __nv_bfloat16* __restrict__ out,
+    int T, int H) {
+    const int h = blockIdx.x;
+    const int dv0 = blockIdx.y * 32;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ __align__(16) float sX[32][128];
+    __shared__ float sG[24][25];
+    __shared__ float sAQ[8][25];
+    __shared__ float sV[24][32];
+    __shared__ float sSK[32][24];
+    __shared__ float sSQ[32][8];
+    __shared__ float sU[32][24];
+    __shared__ float s_beta[24];
+    __shared__ float s_gp[8];
+    __shared__ float s_ge[8];
+    __shared__ float s_gr[8][8];
+
+    float4* head_state4 = reinterpret_cast<float4*>(ssm_state + (size_t)h * 64 * 128);
+    float4 s = head_state4[(size_t)(dv0 + wid) * 32 + lane];
+
+    const float q_scale = rsqrtf(128.0f);
+    const bool isk = wid < 24;
+    const int tl = isk ? wid / 3 : wid - 24;
+    const int u = isk ? wid - tl * 3 : 0;
+    const size_t xoff = isk ? (size_t)(K_OFF + (h * 3 + u) * 128 + lane * 4) : (size_t)(Q_OFF + h * 128 + lane * 4);
+
+    float4 xv = make_float4(0.f, 0.f, 0.f, 0.f);
+    __nv_bfloat16 vraw = __float2bfloat16(0.f), braw = __float2bfloat16(0.f);
+    float grec = 0.f;
+    auto fetch = [&](int t0) {
+        const int tc = min(8, T - t0);
+        xv = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (tl < tc) {
+            const __nv_bfloat16* row = fused + (size_t)(t0 + tl) * FUSED_STRIDE;
+            xv = ld_bf16x4(row + xoff);
+            if (isk) {
+                vraw = row[V_OFF + (h * 3 + u) * 64 + dv0 + lane];
+                if (lane == 0) braw = row[B_OFF + h * 3 + u];
+            }
+        }
+        if (tid < GATE_REC) grec = gates[((size_t)(t0 >> 3) * H + h) * GATE_REC + tid];
+    };
+    fetch(0);
+
+    for (int t0 = 0; t0 < T; t0 += 8) {
+        const int tc = min(8, T - t0);
+        const int mc = tc * 3;
+        {
+            const bool valid = tl < tc;
+            const float ss = wsum32(dot4f(xv, xv));
+            float sc = 0.f;
+            if (valid) sc = isk ? rsqrtf(ss + 1e-6f) : rsqrtf(ss + 1e-6f) * q_scale;
+            *reinterpret_cast<float4*>(&sX[wid][lane * 4]) = make_float4(xv.x * sc, xv.y * sc, xv.z * sc, xv.w * sc);
+            if (isk && valid) {
+                sV[wid][lane] = bf2f_u(vraw);
+                if (lane == 0) s_beta[wid] = sigmoid_f(bf2f_u(braw));
+            }
+            if (tid < 64) s_gr[tid >> 3][tid & 7] = grec;
+            else if (tid < 72) s_gp[tid - 64] = grec;
+            else if (tid < GATE_REC) s_ge[tid - 72] = grec;
+        }
+        __syncthreads();
+        if (t0 + 8 < T) fetch(t0 + 8);
+
+        {
+            float p[32];
+            #pragma unroll
+            for (int j = 0; j < 32; ++j) p[j] = dot4f(s, *reinterpret_cast<const float4*>(&sX[j][lane * 4]));
+            const float d = wsum32_t(p, lane);
+            if (lane < mc) sSK[wid][lane] = d;
+            else if (lane >= 24 && lane - 24 < tc) sSQ[wid][lane - 24] = d;
+        }
+        {
+            const bool rowk = wid < 24;
+            const int q = wid - 24;
+            if (rowk ? (wid >= 1 && wid < mc) : (q < tc)) {
+                const float4 xi = *reinterpret_cast<const float4*>(&sX[wid][lane * 4]);
+                float p[32];
+                #pragma unroll
+                for (int j = 0; j < 32; ++j) p[j] = dot4f(xi, *reinterpret_cast<const float4*>(&sX[j][lane * 4]));
+                const float d = wsum32_t(p, lane);
+                if (rowk) {
+                    if (lane < wid) sG[wid][lane] = d * s_gr[wid / 3][lane / 3];
+                } else if (lane < 3 * (q + 1)) {
+                    sAQ[q][lane] = d * s_gr[q][lane / 3];
+                }
+            }
+        }
+        __syncthreads();
+
+        {
+            const int r = wid;
+            const bool act = lane < mc;
+            float acc = 0.f, bl = 0.f, vl = 0.f;
+            if (act) {
+                acc = s_gp[lane / 3] * sSK[r][lane];
+                bl = s_beta[lane];
+                vl = sV[lane][r];
+            }
+            #pragma unroll
+            for (int j = 0; j < 24; ++j) {
+                if (j >= mc) break;
+                float uj = 0.f;
+                if (lane == j) uj = bl * (vl - acc);
+                uj = __shfl_sync(0xffffffffu, uj, j);
+                if (lane == j) sU[r][j] = uj;
+                if (lane > j && act) acc = fmaf(sG[lane][j], uj, acc);
+            }
+        }
+        __syncthreads();
+
+        if (tid < 256) {
+            const int q = tid >> 5, r = tid & 31;
+            if (q < tc) {
+                float o = s_gp[q] * sSQ[r][q];
+                const int jend = 3 * (q + 1);
+                for (int j = 0; j < jend; ++j) o = fmaf(sAQ[q][j], sU[r][j], o);
+                out[((size_t)(t0 + q) * H + h) * 64 + dv0 + r] = f2bf_u(o);
+            }
+        }
+        const float g_tot = s_gp[tc - 1];
+        s.x *= g_tot; s.y *= g_tot; s.z *= g_tot; s.w *= g_tot;
+        for (int i = 0; i < mc; ++i) {
+            const float4 k4 = *reinterpret_cast<const float4*>(&sX[i][lane * 4]);
+            const float w0 = sU[wid][i] * s_ge[i / 3];
+            s.x = fmaf(w0, k4.x, s.x); s.y = fmaf(w0, k4.y, s.y); s.z = fmaf(w0, k4.z, s.z); s.w = fmaf(w0, k4.w, s.w);
+        }
+        __syncthreads();
+    }
+
+    head_state4[(size_t)(dv0 + wid) * 32 + lane] = s;
+}
+
 #if !defined(STRATA_USE_HIP)
 __device__ __forceinline__ uint32_t f32_to_tf32(float f) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -1081,6 +1281,17 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
     k_gdp_conv1d_silu_tiled_inplace<<<dim3((QKV_C + 127) / 128, n_tiles), 128, 0, st>>>(d_fused, conv_w, halo, T);
     if (g_probe) g_probe("g_conv");
     static const int scan_mode = std::getenv("NCX_GDP_SCAN") ? std::atoi(std::getenv("NCX_GDP_SCAN")) : 0;
+    static int s_sm70[16] = {};
+    if (s_sm70[dev] == 0) {
+        s_sm70[dev] = 2;
+#if !defined(STRATA_USE_HIP)
+        int maj = 0, mnr = 0;
+        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev);
+        static const bool v70_env = !std::getenv("NCX_GDP_V70") || std::atoi(std::getenv("NCX_GDP_V70")) != 0;
+        if (v70_env && maj == 7 && mnr == 0) s_sm70[dev] = 1;
+#endif
+    }
 #if !defined(STRATA_USE_HIP)
     static int s_sm_major[16] = {};
     if (s_sm_major[dev] == 0) {
@@ -1109,6 +1320,22 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
 #endif
     if (scan_mode == 1) {
         k_gdp_scan_strided<<<dim3(H, 32), 32, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
+    } else if (s_sm70[dev] == 1) {
+        static float* s_gates[16] = {};
+        static size_t s_gates_cap[16] = {};
+        const int nsteps = (T + 7) / 8;
+        const size_t need_g = (size_t)nsteps * H * GATE_REC;
+        if (need_g > s_gates_cap[dev]) {
+            if (s_gates[dev]) cudaFree(s_gates[dev]);
+            const size_t cap = std::max(need_g, (size_t)512 * H * GATE_REC);
+            if (cudaMalloc(&s_gates[dev], cap * sizeof(float)) != cudaSuccess) {
+                std::fprintf(stderr, "ncx: gdp gate buffer alloc failed\n");
+                std::abort();
+            }
+            s_gates_cap[dev] = cap;
+        }
+        k_gdp_gates_v70<<<dim3(nsteps, H), 32, 0, st>>>(d_fused, A_log, dt_bias, s_gates[dev], T, H, decay_lower_bound);
+        k_gdp_scan_prompt_v70<<<dim3(H, 2), 1024, 0, st>>>(d_fused, s_gates[dev], ssm, d_o, T, H);
     } else {
         k_gdp_scan_prompt<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
     }
