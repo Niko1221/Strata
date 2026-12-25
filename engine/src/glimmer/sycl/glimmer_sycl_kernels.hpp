@@ -21,23 +21,47 @@ void launch_f32_to_f16(sycl::queue& q, const float* src, uint16_t* dst, int64_t 
 void launch_interleave_kv_rows(sycl::queue& q, const float* k, const float* v, float* kv_out, int T, int kv_dim);
 void launch_copy_tap_2d(sycl::queue& q, float* taps_dst, int tap_idx, const float* res_src, int T, int H);
 
-void launch_rmsnorm(sycl::queue& q, const float* x, const float* w, float* y, int T, int n_embd, float eps);
+// A target verification window must use the same reductions and rounding
+// as one decode row. Prefill and the draft model still dispatch on the full
+// batch. Full-width SwiGLU already qualifies for Wave-2 with just one row.
+inline constexpr int kW2QuantMinElements = 16384;
+struct VerifyWindow {
+    int rows = 0;
+    bool allow_w2_quant(int elements) const {
+        return rows == 0 || elements / rows >= kW2QuantMinElements;
+    }
+};
+
+void launch_rmsnorm(sycl::queue& q, const float* x, const float* w, float* y, int T, int n_embd, float eps,
+                    VerifyWindow verify = {});
 void launch_rmsnorm_q8_1(sycl::queue& q, const float* x, const float* w, float* y,
-                         Q81BlockRaw* y_q8, int T, int n_embd, float eps);
+                         Q81BlockRaw* y_q8, int T, int n_embd, float eps, VerifyWindow verify = {});
 void launch_residual_rmsnorm(sycl::queue& q, float* res, const float* branch,
                              const float* post_w, const float* next_w, float* out_norm,
-                             int T, int n_embd, float post_eps, float pre_eps);
+                             int T, int n_embd, float post_eps, float pre_eps,
+                             VerifyWindow verify = {});
+// Target Q4_K only. The packed tile omits the half-block sums and split-16 storage.
+void launch_bmg_residual_f32_16(sycl::queue& q, float* res, const float* branch,
+                                const float* post_w, const float* next_w, float* dst,
+                                float post_eps, float pre_eps,
+                                VerifyWindow verify = {});
+void launch_bmg_q4k_pack16(sycl::queue& q, const float* input, const float* up, Q81Tile16* tiles,
+                           VerifyWindow verify = {});
+void launch_bmg_q4k_linear16(sycl::queue& q, const void* weights, const Q81Tile16* tiles,
+                             float* out, int K, int N, const sycl_rt::SyclIqTables& tbl);
+
 void launch_residual_rmsnorm_q8_1(sycl::queue& q, float* res, const float* branch,
                                   const float* post_w, const float* next_w, float* out_norm,
-                                  Q81BlockRaw* out_q8, int T, int n_embd, float post_eps, float pre_eps);
+                                  Q81BlockRaw* out_q8, int T, int n_embd, float post_eps, float pre_eps,
+                                  VerifyWindow verify = {});
 
-void launch_quantize_q8_1(sycl::queue& q, const float* x, Q81BlockRaw* y, int n_total);
+void launch_quantize_q8_1(sycl::queue& q, const float* x, Q81BlockRaw* y, int n_total, VerifyWindow verify = {});
 void launch_attn_gate(sycl::queue& q, float* attn_out, const float* gate, int n_total);
 void launch_attn_gate_quant_q8_1(sycl::queue& q, const float* attn_out, const float* gate,
-                                 Q81BlockRaw* y_q8, int n_total);
+                                 Q81BlockRaw* y_q8, int n_total, VerifyWindow verify = {});
 void launch_swiglu_inplace(sycl::queue& q, float* gate_io, const float* up, int n_total);
 void launch_swiglu_quant_q8_1(sycl::queue& q, float* gate_io, const float* up,
-                              Q81BlockRaw* y_q8, int n_total, bool write_f32);
+                              Q81BlockRaw* y_q8, int n_total, bool write_f32, VerifyWindow verify = {});
 
 // ---- QK-Norm + RoPE + KV Writers (Solo, Stacked, Paged; All 6 KV Formats) ----
 
@@ -60,13 +84,16 @@ void launch_qk_norm_rope_kv_paged(sycl::queue& q, KvCacheFmt fmt,
 
 // ---- Attention Suite (Solo Split-KV Decode/Verify, Tiled Prefill, DFlash GQA-4, Paged C1..C64) ----
 
+// Optional BMG scratch holds two FP32 planes of length * 256 elements from
+// position first. Direct Q4_K tiles cover all 16 rows of a 4096-wide output.
 void launch_solo_attention(sycl::queue& q, KvCacheFmt fmt,
                            const float* q_buf, const void* cache_k, const void* cache_v,
                            float* out, float* part_o, float* part_m, float* part_l,
                            const int* d_pos, int T, int n_head, int n_kv, int head_dim,
                            int sw_win, int kv_cap, float scale, int num_splits,
                            const float* fused_attn_gate = nullptr,
-                           Q81BlockRaw* fused_out_q8_1 = nullptr);
+                           Q81BlockRaw* fused_out_q8_1 = nullptr,
+                           float* stage = nullptr, int first = 0, int length = 0, Q81Tile16* tiles = nullptr);
 
 void launch_dflash_attention_fp16(sycl::queue& q,
                                   const float* q_buf, const void* cache_k, const void* cache_v,
@@ -82,6 +109,10 @@ void launch_gqa_paged_batched_decode(sycl::queue& q, KvCacheFmt fmt,
                                      int B, int n_head, int n_kv, int head_dim,
                                      int sw_win, int swa_cap, float scale,
                                      Q81BlockRaw* fused_out_q8_1 = nullptr);
+
+// Fetch a live span of the two-head FP16 KV cache (128 elements per head).
+void launch_bmg_prefetch_kv(sycl::queue& q, const void* cache_k, const void* cache_v,
+                            int first, int end, int kv_cap);
 
 // Xe2 ESIMD FP16 XMX FlashAttention-2 Prefill (GQA-16, head_dim=128, T > 64, 0 B spill).
 bool launch_esimd_flash_prefill_gqa16(sycl::queue& q, KvCacheFmt fmt,
@@ -177,6 +208,11 @@ void launch_xmx_dense_gemm_bf16_vnni(sycl::queue& q, const uint16_t* W_vnni,
 void launch_pack_q8_1_tiles(sycl::queue& q, const Q81BlockRaw* X_q8_1,
                             Q81Tile16* dst_tiles, Q81Tile16Split* dst_split, int T, int nb32);
 
+// BMG target Q4_K, K=6656, widths 4096/256/256/4096, 9..16 tokens.
+void launch_bmg_q4k_qkvg(sycl::queue& q, const void* wq, const void* wk, const void* wv, const void* wg,
+                          const Q81BlockRaw* x, const Q81Tile16* tiles, const Q81Tile16Split* split,
+                          float* yq, float* yk, float* yv, float* yg, int T);
+
 // Pure-ESIMD Xe2 INT8 DPAS (8x16x32) quantized projection on SOA-16 repacked weights (T=1..64, 1-pass up to T=32!).
 bool launch_esimd_xmx_q8_1_soa16(sycl::queue& q, int qtype, const void* W_soa16,
                                  const Q81BlockRaw* X_q8_1, const Q81Tile16* X_tiles,
@@ -200,6 +236,7 @@ bool launch_w2_rmsnorm_q8_1(sycl::queue& q, const float* x, const float* w, floa
 bool launch_w2_residual_rmsnorm_q8_1(sycl::queue& q, float* res, const float* branch,
                                      const float* post_w, const float* next_w, float* out_norm,
                                      Q81BlockRaw* out_q8, int T, int n_embd, float post_eps, float pre_eps);
+bool launch_w2_q4k_pack16(sycl::queue& q, const float* input, const float* up, Q81Tile16* tiles);
 bool launch_w2_quantize_q8_1(sycl::queue& q, const float* x, Q81BlockRaw* y, int n_total);
 bool launch_w2_swiglu_quant_q8_1(sycl::queue& q, float* gate_io, const float* up,
                                  Q81BlockRaw* y_q8, int n_total, bool write_f32);

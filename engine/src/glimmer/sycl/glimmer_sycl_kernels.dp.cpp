@@ -6,6 +6,7 @@
 #include "glimmer_sycl_kernels.hpp"
 
 #include <sycl/sycl.hpp>
+#include <sycl/ext/oneapi/experimental/group_load_store.hpp>
 #if __has_include(<sycl/ext/intel/experimental/grf_size_properties.hpp>)
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #define GLIMMER_HAVE_GRF_PROP 1
@@ -17,6 +18,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 namespace strata::glimmer::sycl_kernels {
 
@@ -50,7 +52,8 @@ inline float sg32_min(sycl::sub_group sg, float v) {
     return v;
 }
 
-inline void q81_quant_sg32_write(sycl::sub_group sg, float v, int lane, Q81BlockRaw* dst_blk) {
+template <typename Block>
+inline void q81_quant_sg32_write(sycl::sub_group sg, float v, int lane, Block* dst_blk, int row = 0) {
     float amax = sycl::fabs(v);
     float sum = v;
 #pragma unroll
@@ -70,10 +73,19 @@ inline void q81_quant_sg32_write(sycl::sub_group sg, float v, int lane, Q81Block
         const float qf = sycl::round(v * inv_d);
         q = static_cast<int8_t>(qf > 127.0f ? 127.0f : (qf < -127.0f ? -127.0f : qf));
     }
-    dst_blk->qs[lane] = q;
-    if (lane == 0) {
-        dst_blk->d_bits = f32_to_fp16_bits_dev(d);
-        dst_blk->s_bits = f32_to_fp16_bits_dev(q81_finite_clamp(sum));
+    if constexpr (std::is_same_v<Block, Q81Tile16>) {
+        reinterpret_cast<int8_t*>(dst_blk->qs)[row * 32 + lane] = q;
+        if (lane == 0) {
+            // Match both half-precision round trips in quantize + pack.
+            dst_blk->d[row] = fp16_bits_to_f32_dev(f32_to_fp16_bits_dev(d));
+            dst_blk->s[row] = fp16_bits_to_f32_dev(f32_to_fp16_bits_dev(q81_finite_clamp(sum)));
+        }
+    } else {
+        dst_blk->qs[lane] = q;
+        if (lane == 0) {
+            dst_blk->d_bits = f32_to_fp16_bits_dev(d);
+            dst_blk->s_bits = f32_to_fp16_bits_dev(q81_finite_clamp(sum));
+        }
     }
 }
 
@@ -485,6 +497,8 @@ class KSwigluQuantQ81;
 template <KvCacheFmt FMT, bool STACKED, bool PAGED> class KQkNormRopeKv;
 template <bool STACKED> class KQkNormRopeOnly;
 template <KvCacheFmt FMT> class KGqaSplitS1;
+enum class SplitInput { Target, Expanded, Draft, Draft8 };
+template <int Heads, SplitInput Input, bool Batch> class KGqaBmgSplitFp16;
 class KGqaSplitReduce;
 template <KvCacheFmt FMT> class KGqaFlashPrefill;
 class KDflashGqa4SplitS1;
@@ -585,9 +599,22 @@ void launch_copy_tap_2d(sycl::queue& q, float* taps_dst, int tap_idx, const floa
 // RMSNorm, Residual+RMSNorm, Q8_1 Quantize, AttnGate, SwiGLU
 // ============================================================================
 
-void launch_rmsnorm(sycl::queue& q, const float* x, const float* w, float* y, int T, int n_embd, float eps) {
-    if (T <= 0 || n_embd <= 0) return;
-    if (launch_w2_rmsnorm_q8_1(q, x, w, y, nullptr, T, n_embd, eps)) return;
+// The SG32 norm fallback must retain SG32 rounding even if the flattened
+// tensor is large enough for the standalone Wave-2 quantizer.
+static void launch_quantize_q8_1_sg32(sycl::queue& q, const float* x, Q81BlockRaw* y, size_t n_total) {
+    constexpr int kWg = 256;
+    const size_t n_wgs = (n_total + kWg - 1) / kWg;
+    q.parallel_for<KQuantizeQ81>(sycl::nd_range<1>(n_wgs * kWg, kWg),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const size_t i = it.get_global_id(0);
+            if ((i & ~size_t{31}) >= n_total) return;
+            const float xi = (i < n_total) ? x[i] : 0.0f;
+            q81_quant_sg32_write(it.get_sub_group(), xi, i & 31, y + (i >> 5));
+        });
+}
+
+static void launch_rmsnorm_sg32(sycl::queue& q, const float* x, const float* w, float* y,
+                                int T, int n_embd, float eps) {
     constexpr int kWg = 256;
     constexpr int kWarps = kWg / 32;
     q.submit([&](sycl::handler& h) {
@@ -624,12 +651,22 @@ void launch_rmsnorm(sycl::queue& q, const float* x, const float* w, float* y, in
     });
 }
 
+void launch_rmsnorm(sycl::queue& q, const float* x, const float* w, float* y, int T, int n_embd, float eps,
+                    VerifyWindow verify) {
+    launch_rmsnorm_q8_1(q, x, w, y, nullptr, T, n_embd, eps, verify);
+}
+
 void launch_rmsnorm_q8_1(sycl::queue& q, const float* x, const float* w, float* y,
-                         Q81BlockRaw* y_q8, int T, int n_embd, float eps) {
+                         Q81BlockRaw* y_q8, int T, int n_embd, float eps, VerifyWindow verify) {
     if (T <= 0 || n_embd <= 0) return;
-    if (launch_w2_rmsnorm_q8_1(q, x, w, y, y_q8, T, n_embd, eps)) return;
-    if ((n_embd & 31) != 0) {
-        launch_rmsnorm(q, x, w, y, T, n_embd, eps);
+    if (verify.rows == 0 &&
+        launch_w2_rmsnorm_q8_1(q, x, w, y, y_q8, T, n_embd, eps)) return;
+    // On 6656-wide rows, the second read stops paying for itself above 120 rows.
+    constexpr int kMaxSplitRows = 120;
+    const bool pack = y_q8 && (n_embd & 31) == 0;
+    if (!pack || T <= kMaxSplitRows) {
+        launch_rmsnorm_sg32(q, x, w, y, T, n_embd, eps);
+        if (pack) launch_quantize_q8_1_sg32(q, y, y_q8, static_cast<size_t>(T) * n_embd);
         return;
     }
     constexpr int kWg = 256;
@@ -673,11 +710,9 @@ void launch_rmsnorm_q8_1(sycl::queue& q, const float* x, const float* w, float* 
     });
 }
 
-void launch_residual_rmsnorm(sycl::queue& q, float* res, const float* branch,
-                             const float* post_w, const float* next_w, float* out_norm,
-                             int T, int n_embd, float post_eps, float pre_eps) {
-    if (T <= 0 || n_embd <= 0) return;
-    if (launch_w2_residual_rmsnorm_q8_1(q, res, branch, post_w, next_w, out_norm, nullptr, T, n_embd, post_eps, pre_eps)) return;
+static void launch_residual_rmsnorm_sg32(sycl::queue& q, float* res, const float* branch,
+                                         const float* post_w, const float* next_w, float* out_norm,
+                                         int T, int n_embd, float post_eps, float pre_eps) {
     constexpr int kWg = 256;
     constexpr int kWarps = kWg / 32;
     q.submit([&](sycl::handler& h) {
@@ -733,13 +768,150 @@ void launch_residual_rmsnorm(sycl::queue& q, float* res, const float* branch,
     });
 }
 
+void launch_residual_rmsnorm(sycl::queue& q, float* res, const float* branch,
+                             const float* post_w, const float* next_w, float* out_norm,
+                             int T, int n_embd, float post_eps, float pre_eps,
+                             VerifyWindow verify) {
+    launch_residual_rmsnorm_q8_1(q, res, branch, post_w, next_w, out_norm, nullptr, T, n_embd, post_eps, pre_eps, verify);
+}
+
+// 6656 = 26 columns per lane in the existing 256-work-item reduction.
+// Retain both reductions and the residual in FP32. For prefill the next
+// projection can consume BF16 directly. Small verification windows keep
+// FP32 and quantize all 32-element blocks in parallel.
+template <bool Bf16> class KBmgResidual6656;
+template <typename Output>
+static void launch_bmg_residual_6656(sycl::queue& q, float* res, const float* branch,
+                                     const float* post_w, const float* next_w,
+                                     Output* dst, int T, float post_eps, float pre_eps) {
+    // Keep the two output formats distinct at compile time. The FP32 path
+    // preloads the residual and weights before the two workgroup reductions.
+    static_assert(std::is_same_v<Output, float> || std::is_same_v<Output, uint16_t>);
+    constexpr bool Bf16 = std::is_same_v<Output, uint16_t>;
+    constexpr int H = 6656, WG = 256, Count = H / WG;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> sums(16, h);
+        h.parallel_for<KBmgResidual6656<Bf16>>(sycl::nd_range<1>(static_cast<size_t>(T) * WG, WG),
+#if GLIMMER_HAVE_GRF_PROP
+            sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
+#endif
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                const auto sg = it.get_sub_group();
+                const int tid = it.get_local_linear_id();
+                const int row = it.get_group_linear_id() * H;
+                const int lane = tid & 31, warp = tid >> 5;
+                auto inv_rms = [&](float sum, float eps, int base) {
+                    sum = sg32_sum(sg, sum);
+                    if (lane == 0) sums[base + warp] = sum;
+                    it.barrier(sycl::access::fence_space::local_space);
+                    if (warp == 0) {
+                        float total = lane < 8 ? sums[base + lane] : 0.0f;
+                        total = sg32_sum(sg, total);
+                        if (lane == 0) sums[base] = sycl::rsqrt(total / H + eps);
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                    return float(sums[base]);
+                };
+                float old[Count], post[Count], next[Count], value[Count];
+                if constexpr (!Bf16) {
+#pragma unroll
+                    for (int j = 0; j < Count; ++j) {
+                        const int i = tid + j * WG;
+                        old[j] = res[row + i];
+                        post[j] = post_w[i];
+                        next[j] = next_w[i];
+                    }
+                }
+                float bsum = 0.0f;
+#pragma unroll
+                for (int j = 0; j < Count; ++j) {
+                    value[j] = branch[row + tid + j * WG];
+                    bsum = sycl::fma(value[j], value[j], bsum);
+                }
+                const float binv = inv_rms(bsum, post_eps, 0);
+                float rsum = 0.0f;
+#pragma unroll
+                for (int j = 0; j < Count; ++j) {
+                    if constexpr (Bf16) {
+                        const int i = tid + j * WG;
+                        value[j] = res[row + i] + value[j] * binv * post_w[i];
+                    } else {
+                        value[j] = old[j] + value[j] * binv * post[j];
+                    }
+                    res[row + tid + j * WG] = value[j];
+                    rsum = sycl::fma(value[j], value[j], rsum);
+                }
+                const float rinv = inv_rms(rsum, pre_eps, 8);
+#pragma unroll
+                for (int j = 0; j < Count; ++j) {
+                    if constexpr (Bf16) {
+                        const int i = tid + j * WG;
+                        dst[row + i] = f32_to_bf16_bits_dev(value[j] * rinv * next_w[i]);
+                    } else {
+                        dst[row + tid + j * WG] = value[j] * rinv * next[j];
+                    }
+                }
+        });
+    });
+}
+
+// Q4_K reads only qs, d and s from a full 16-row tile. Map consecutive
+// subgroups to adjacent rows of the same tile and skip the raw Q8_1 store.
+template <bool Swi> class KBmgQ4KPack16;
+template <bool Swi>
+static void pack_q4k_16(sycl::queue& q, const float* input, const float* up, Q81Tile16* tiles) {
+    constexpr int K = Swi ? 19968 : 6656;
+    q.parallel_for<KBmgQ4KPack16<Swi>>(sycl::nd_range<1>(16 * K, 128),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int gid = it.get_global_linear_id();
+            const int row = (gid >> 5) & 15;
+            const int block = gid >> 9;
+            const int i = row * K + 32 * block + (gid & 31);
+            float v = input[i];
+            if constexpr (Swi) v = (v / (1.0f + sycl::exp(-v))) * up[i];
+            q81_quant_sg32_write(it.get_sub_group(), v, gid & 31, tiles + block, row);
+        });
+}
+
+void launch_bmg_q4k_pack16(sycl::queue& q, const float* input, const float* up, Q81Tile16* tiles,
+                           VerifyWindow verify) {
+    // Full-width SwiGLU qualifies for Wave-2 even at one row. The
+    // 6656-wide input to QKVG and Gate/Up uses subgroup rounding.
+    if (verify.allow_w2_quant(16 * (up ? 19968 : 6656)) &&
+        launch_w2_q4k_pack16(q, input, up, tiles)) return;
+    if (up) pack_q4k_16<true>(q, input, up, tiles);
+    else pack_q4k_16<false>(q, input, nullptr, tiles);
+}
+
+void launch_bmg_residual_f32_16(sycl::queue& q, float* res, const float* branch,
+                                const float* post_w, const float* next_w, float* dst,
+                                float post_eps, float pre_eps,
+                                VerifyWindow verify) {
+    if (verify.rows == 0 &&
+        launch_w2_residual_rmsnorm_q8_1(q, res, branch, post_w, next_w, dst, nullptr,
+                                        16, 6656, post_eps, pre_eps)) return;
+    launch_bmg_residual_6656(q, res, branch, post_w, next_w, dst, 16, post_eps, pre_eps);
+}
+
 void launch_residual_rmsnorm_q8_1(sycl::queue& q, float* res, const float* branch,
                                   const float* post_w, const float* next_w, float* out_norm,
-                                  Q81BlockRaw* out_q8, int T, int n_embd, float post_eps, float pre_eps) {
+                                  Q81BlockRaw* out_q8, int T, int n_embd, float post_eps, float pre_eps,
+                                  VerifyWindow verify) {
     if (T <= 0 || n_embd <= 0) return;
-    if (launch_w2_residual_rmsnorm_q8_1(q, res, branch, post_w, next_w, out_norm, out_q8, T, n_embd, post_eps, pre_eps)) return;
-    if ((n_embd & 31) != 0) {
-        launch_residual_rmsnorm(q, res, branch, post_w, next_w, out_norm, T, n_embd, post_eps, pre_eps);
+    if (verify.rows == 0 &&
+        launch_w2_residual_rmsnorm_q8_1(q, res, branch, post_w, next_w, out_norm, out_q8, T, n_embd, post_eps, pre_eps)) return;
+    if (out_q8 && n_embd == 6656 && T <= 64 && sycl_rt::device_info(sycl_rt::current_device()).is_bmg) {
+        launch_bmg_residual_6656(q, res, branch, post_w, next_w, out_norm, T, post_eps, pre_eps);
+        launch_quantize_q8_1_sg32(q, out_norm, out_q8, T * n_embd);
+        return;
+    }
+    // The residual path reaches the same crossover earlier than input RMSNorm.
+    constexpr int kMaxSplitRows = 109;
+    const bool pack = out_q8 && (n_embd & 31) == 0;
+    if (!pack || T <= kMaxSplitRows) {
+        launch_residual_rmsnorm_sg32(q, res, branch, post_w, next_w, out_norm,
+                                      T, n_embd, post_eps, pre_eps);
+        if (pack) launch_quantize_q8_1_sg32(q, out_norm, out_q8, static_cast<size_t>(T) * n_embd);
         return;
     }
     constexpr int kWg = 256;
@@ -801,18 +973,11 @@ void launch_residual_rmsnorm_q8_1(sycl::queue& q, float* res, const float* branc
     });
 }
 
-void launch_quantize_q8_1(sycl::queue& q, const float* x, Q81BlockRaw* y, int n_total) {
+void launch_quantize_q8_1(sycl::queue& q, const float* x, Q81BlockRaw* y, int n_total, VerifyWindow verify) {
     if (n_total <= 0) return;
-    if (launch_w2_quantize_q8_1(q, x, y, n_total)) return;
-    constexpr int kWg = 256;
-    const size_t n_wgs = (static_cast<size_t>(n_total) + kWg - 1) / kWg;
-    q.parallel_for<KQuantizeQ81>(sycl::nd_range<1>(n_wgs * kWg, kWg),
-        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
-            const int i = static_cast<int>(it.get_global_id(0));
-            if ((i & ~31) >= n_total) return;
-            const float xi = (i < n_total) ? x[i] : 0.0f;
-            q81_quant_sg32_write(it.get_sub_group(), xi, i & 31, y + (i >> 5));
-        });
+    if (verify.allow_w2_quant(n_total) &&
+        launch_w2_quantize_q8_1(q, x, y, n_total)) return;
+    launch_quantize_q8_1_sg32(q, x, y, n_total);
 }
 
 void launch_attn_gate(sycl::queue& q, float* attn_out, const float* gate, int n_total) {
@@ -829,9 +994,10 @@ void launch_attn_gate(sycl::queue& q, float* attn_out, const float* gate, int n_
 }
 
 void launch_attn_gate_quant_q8_1(sycl::queue& q, const float* attn_out, const float* gate,
-                                 Q81BlockRaw* y_q8, int n_total) {
+                                 Q81BlockRaw* y_q8, int n_total, VerifyWindow verify) {
     if (n_total <= 0) return;
-    if (launch_w2_attn_gate_quant_q8_1(q, attn_out, gate, y_q8, n_total)) return;
+    if (verify.allow_w2_quant(n_total) &&
+        launch_w2_attn_gate_quant_q8_1(q, attn_out, gate, y_q8, n_total)) return;
     constexpr int kWg = 256;
     const size_t n_wgs = (static_cast<size_t>(n_total) + kWg - 1) / kWg;
     q.parallel_for<KAttnGateQuantQ81>(sycl::nd_range<1>(n_wgs * kWg, kWg),
@@ -861,9 +1027,10 @@ void launch_swiglu_inplace(sycl::queue& q, float* gate_io, const float* up, int 
 }
 
 void launch_swiglu_quant_q8_1(sycl::queue& q, float* gate_io, const float* up,
-                              Q81BlockRaw* y_q8, int n_total, bool write_f32) {
+                              Q81BlockRaw* y_q8, int n_total, bool write_f32, VerifyWindow verify) {
     if (n_total <= 0) return;
-    if (launch_w2_swiglu_quant_q8_1(q, gate_io, up, y_q8, n_total, write_f32)) return;
+    if (verify.allow_w2_quant(n_total) &&
+        launch_w2_swiglu_quant_q8_1(q, gate_io, up, y_q8, n_total, write_f32)) return;
     constexpr int kWg = 256;
     const size_t n_wgs = (static_cast<size_t>(n_total) + kWg - 1) / kWg;
     q.parallel_for<KSwigluQuantQ81>(sycl::nd_range<1>(n_wgs * kWg, kWg),
@@ -1174,6 +1341,44 @@ void launch_qk_norm_rope_kv_paged(sycl::queue& q, KvCacheFmt fmt,
 
 namespace {
 
+// One subgroup writes a block of 32 activations. All its lanes see the
+// same split weights. Keep both reductions in increasing split order.
+template <int Splits> class KAttnTile16;
+template <int Splits>
+void launch_bmg_reduce_tile16(sycl::queue& q, const float* part_o, const float* part_m, const float* part_l,
+                              const float* gate, Q81Tile16* out) {
+    static_assert(Splits == 2 || Splits == 8);
+    q.parallel_for<KAttnTile16<Splits>>(sycl::nd_range<1>(16 * 4096, 128),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int i = it.get_global_linear_id();
+            const int row = i >> 12;
+            const int block = (i >> 5) & 127;
+            const int d = (block & 3) * 32 + (i & 31);
+            const int rh = row * 32 + (block >> 2);
+            const int base = rh * Splits;
+            float m[Splits], l[Splits];
+            float peak = -INFINITY;
+#pragma unroll
+            for (int s = 0; s < Splits; ++s) {
+                m[s] = part_m[base + s];
+                l[s] = part_l[base + s];
+                if (m[s] > -INFINITY && !sycl::isnan(m[s]) && l[s] > 0.0f)
+                    peak = sycl::fmax(peak, m[s]);
+            }
+            float sum = 0.0f, v = 0.0f;
+#pragma unroll
+            for (int s = 0; s < Splits; ++s) {
+                const float w = (peak > -INFINITY && m[s] > -INFINITY && !sycl::isnan(m[s]) && l[s] > 0.0f)
+                    ? sycl::exp(m[s] - peak) : 0.0f;
+                sum = sycl::fma(l[s], w, sum);
+                if (w != 0.0f) v = sycl::fma(part_o[(base + s) * 128 + d], w, v);
+            }
+            const float inv_sum = sum > 0.0f ? 1.0f / sum : 0.0f;
+            const float y = v * inv_sum * (1.0f / (1.0f + sycl::exp(-gate[rh * 128 + d])));
+            q81_quant_sg32_write(it.get_sub_group(), y, i & 31, out + block, row);
+        });
+}
+
 void launch_gqa_split_reduce_impl(sycl::queue& q,
                                   const float* part_o, const float* part_m, const float* part_l,
                                   float* out, int T, int n_head, int head_dim, int num_splits,
@@ -1232,6 +1437,269 @@ void launch_gqa_split_reduce_impl(sycl::queue& q,
                 }
             });
     });
+}
+
+// Lane i owns the two float4s combined by XOR 16 in the SIMD32 reduction.
+// Neighboring query heads in the same GQA group can share their K/V loads.
+// Draft rows all attend to the same end position and use the draft's exp.
+template <int Heads, SplitInput Input, bool Batch = false>
+void launch_bmg_split_fp16(sycl::queue& q, const float* q_buf, const void* cache_k, const void* cache_v,
+                           float* part_o, float* part_m, float* part_l, const int* d_pos,
+                           int T, int n_head, int n_kv, int sw_win, int kv_cap, float scale, int splits, int first = 0, int length = 0) {
+    constexpr bool Expanded = Input == SplitInput::Expanded;
+    constexpr bool Draft8 = Input == SplitInput::Draft8;
+    constexpr bool Draft = Draft8 || Input == SplitInput::Draft;
+    const size_t groups = static_cast<size_t>(T) * n_head / Heads * splits;
+    // With one head per subgroup, keep four neighboring heads together
+    // and schedule all rows of a split while its KV span is hot.
+    constexpr bool grouped = !Draft && Heads == 1;
+    constexpr int subgroups = grouped ? 4 : (Expanded ? 8 : 1);
+    static_assert(!Batch || grouped);
+    constexpr int unroll = Batch ? 8 : 4;
+#if GLIMMER_HAVE_GRF_PROP
+    auto props = [] {
+        namespace xp = sycl::ext::oneapi::experimental;
+        if constexpr (Batch)
+            return xp::properties{sycl::ext::intel::experimental::grf_size<256>};
+        else
+            return xp::properties{};
+    }();
+#endif
+    q.parallel_for<KGqaBmgSplitFp16<Heads, Input, Batch>>(sycl::nd_range<1>(groups * 16, subgroups * 16),
+#if GLIMMER_HAVE_GRF_PROP
+        props,
+#endif
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const auto sg = it.get_sub_group();
+            const int lane = sg.get_local_linear_id();
+            const int group = static_cast<int>(it.get_group_linear_id());
+            const int gid = (group * subgroups + static_cast<int>(sg.get_group_linear_id())) * Heads;
+            const int h = gid % n_head;
+            const int split = grouped ? gid / (n_head * T) : (gid / n_head) % splits;
+            const int row = grouped ? (gid / n_head) % T : gid / (n_head * splits);
+            const size_t rh = static_cast<size_t>(row) * n_head + h;
+            const int end = *d_pos + (Draft ? 0 : row + 1);
+            const int start = sw_win > 0 ? sycl::max(0, end - sw_win) : 0;
+            const int stride = (end - start + splits - 1) / splits;
+            const int begin = start + split * stride;
+            int remaining = sycl::min(end - begin, stride);
+            if (remaining <= 0) {
+                if (lane == 0) {
+                    for (int a = 0; a < Heads; ++a) {
+                        part_m[(rh + a) * splits + split] = -INFINITY;
+                        part_l[(rh + a) * splits + split] = 0.0f;
+                    }
+                }
+                return;
+            }
+
+            // Expanded rows lie next to one another within each KV head.
+            using Vec = std::conditional_t<Expanded, sycl::float4, sycl::vec<sycl::half, 4>>;
+            const int offset = (h / (Draft ? 4 : 16)) * (Expanded ? length : 1) * 32 + lane;
+            const auto* k = static_cast<const Vec*>(cache_k) + offset;
+            const auto* v = static_cast<const Vec*>(cache_v) + offset;
+            const auto* query = reinterpret_cast<const sycl::float4*>(q_buf) + rh * 32 + lane;
+            sycl::float4 qv[Heads][2], acc[Heads][2];
+            float m[Heads], l[Heads];
+#pragma unroll
+            for (int a = 0; a < Heads; ++a) {
+                qv[a][0] = query[a * 32] * scale;
+                qv[a][1] = query[a * 32 + 16] * scale;
+                acc[a][0] = acc[a][1] = sycl::float4(0.0f);
+                m[a] = -INFINITY;
+                l[a] = 0.0f;
+            }
+
+            auto step = [&](int slot, auto size) {
+                constexpr int N = decltype(size)::value;
+                Vec keys[N][2], values[N][2];
+                float score[N][Heads];
+#pragma unroll
+                for (int i = 0; i < N; ++i) {
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const size_t pitch = Expanded ? 1 : (Draft8 ? 8 : n_kv);
+                        const size_t index = static_cast<size_t>(slot + i) * pitch * 32 + j * 16;
+                        keys[i][j] = k[index];
+                        if constexpr (!Expanded) values[i][j] = v[index];
+                    }
+                    if constexpr (Expanded) {
+                        // V is stored as groups of 16 components for a subgroup load.
+                        namespace xp = sycl::ext::oneapi::experimental;
+                        constexpr auto props = xp::properties{
+                            xp::data_placement_striped, xp::contiguous_memory, xp::full_group};
+                        const auto* p = static_cast<const float*>(cache_v) +
+                                        ((h / 16) * length + slot + i) * 128;
+                        sycl::float8 data;
+                        xp::group_load(sg, sycl::address_space_cast<sycl::access::address_space::global_space,
+                                                                    sycl::access::decorated::yes>(p), data, props);
+                        values[i][0] = data.lo();
+                        values[i][1] = data.hi();
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < N; ++i) {
+#pragma unroll
+                    for (int a = 0; a < Heads; ++a) {
+                        float dot[2];
+#pragma unroll
+                        for (int j = 0; j < 2; ++j) {
+                            const auto x = qv[a][j];
+                            const auto y = keys[i][j].template convert<float>();
+                            dot[j] = sycl::fma(x.x(), y.x(), sycl::fma(x.y(), y.y(), sycl::fma(x.z(), y.z(), x.w() * y.w())));
+                        }
+                        score[i][a] = dot[0] + dot[1];
+                    }
+                }
+                if constexpr (N >= 4 && (Draft8 || (!Draft && (Batch || Heads == 2)))) {
+                    // Fold four consecutive scores onto different lanes. For XOR
+                    // distances 8 and 4, each lane retains one sum for each pair.
+                    // XOR 2 and 1 then finish the same four-level reduction as
+                    // before. The two high bits of the lane ID identify the score.
+                    static_assert(N % 4 == 0);
+                    constexpr int kept = N / 4;
+#pragma unroll
+                    for (int stage = 0; stage < 4; ++stage) {
+                        const int d = 8 >> stage;
+                        if (stage < 2) {
+#pragma unroll
+                            for (int i = 0; i < (N >> (stage + 1)); ++i) {
+#pragma unroll
+                                for (int a = 0; a < Heads; ++a) {
+                                    const float x = score[2 * i][a], y = score[2 * i + 1][a];
+                                    const bool odd = (lane & d) != 0;
+                                    score[i][a] = (odd ? y : x) +
+                                        sycl::permute_group_by_xor(sg, odd ? x : y, static_cast<uint32_t>(d));
+                                }
+                            }
+                        } else {
+#pragma unroll
+                            for (int i = 0; i < kept; ++i)
+#pragma unroll
+                                for (int a = 0; a < Heads; ++a)
+                                    score[i][a] += sycl::permute_group_by_xor(sg, score[i][a], static_cast<uint32_t>(d));
+                        }
+                    }
+                    auto source_lane = [](int i) { return ((i & 1) << 3) | ((i & 2) << 1); };
+
+                    // A stable running maximum makes every prior scale exactly
+                    // one. Distribute the exp work, then consume the weights
+                    // in the original position order with the original exp function.
+                    bool stable = true;
+#pragma unroll
+                    for (int a = 0; a < Heads; ++a) {
+                        stable &= m[a] > -INFINITY;
+#pragma unroll
+                        for (int i = 0; i < kept; ++i) stable &= score[i][a] <= m[a];
+                    }
+                    if (sycl::all_of_group(sg, stable)) {
+                        float prob[kept][Heads];
+#pragma unroll
+                        for (int i = 0; i < kept; ++i)
+#pragma unroll
+                            for (int a = 0; a < Heads; ++a) {
+                                const float delta = score[i][a] - m[a];
+                                if constexpr (Draft) prob[i][a] = sycl::exp(delta);
+                                else prob[i][a] = sycl::native::exp2(delta * 1.4426950408889634f);
+                            }
+#pragma unroll
+                        for (int i = 0; i < N; ++i) {
+#pragma unroll
+                            for (int a = 0; a < Heads; ++a) {
+                                const float p = sycl::select_from_group(sg, prob[i >> 2][a], source_lane(i));
+                                l[a] += p;
+#pragma unroll
+                                for (int j = 0; j < 2; ++j)
+                                    acc[a][j] += values[i][j].template convert<float>() * p;
+                            }
+                        }
+                        return;
+                    }
+
+                    // Restore the scores backwards to avoid overwriting a source.
+#pragma unroll
+                    for (int i = N - 1; i >= 0; --i)
+#pragma unroll
+                        for (int a = 0; a < Heads; ++a)
+                            score[i][a] = sycl::select_from_group(sg, score[i >> 2][a], source_lane(i));
+                } else {
+#pragma unroll
+                    for (int d = 8; d > 0; d >>= 1)
+#pragma unroll
+                        for (int i = 0; i < N; ++i)
+#pragma unroll
+                            for (int a = 0; a < Heads; ++a)
+                                score[i][a] += sycl::permute_group_by_xor(sg, score[i][a], static_cast<uint32_t>(d));
+                }
+
+                // Keep the original softmax update order and arithmetic of each path.
+                float prev[N][Heads], next[N][Heads];
+#pragma unroll
+                for (int i = 0; i < N; ++i) {
+#pragma unroll
+                    for (int a = 0; a < Heads; ++a) {
+                        const float s = score[i][a];
+                        if constexpr (Draft) {
+                            if (s > m[a]) {
+                                const float c = m[a] > -INFINITY ? sycl::exp(m[a] - s) : 0.0f;
+                                l[a] = l[a] * c + 1.0f;
+                                m[a] = s;
+#pragma unroll
+                                for (int j = 0; j < 2; ++j)
+                                    acc[a][j] = acc[a][j] * c + values[i][j].template convert<float>();
+                            } else {
+                                const float e = sycl::exp(s - m[a]);
+                                l[a] += e;
+#pragma unroll
+                                for (int j = 0; j < 2; ++j)
+                                    acc[a][j] += values[i][j].template convert<float>() * e;
+                            }
+                        } else {
+                            constexpr float kLog2E = 1.4426950408889634f;
+                            const float e = m[a] > -INFINITY ? sycl::native::exp2(-sycl::fabs(s - m[a]) * kLog2E) : 0.0f;
+                            prev[i][a] = s > m[a] ? e : 1.0f;
+                            next[i][a] = s > m[a] ? 1.0f : e;
+                            m[a] = s > m[a] ? s : m[a];
+                        }
+                    }
+                }
+                if constexpr (!Draft) {
+#pragma unroll
+                    for (int i = 0; i < N; ++i) {
+#pragma unroll
+                        for (int a = 0; a < Heads; ++a) {
+                            l[a] = l[a] * prev[i][a] + next[i][a];
+#pragma unroll
+                            for (int j = 0; j < 2; ++j)
+                                acc[a][j] = acc[a][j] * prev[i][a] + values[i][j].template convert<float>() * next[i][a];
+                        }
+                    }
+                }
+            };
+
+            // Split only at physical ring boundaries. Never load across the end of the cache.
+            int slot = Expanded ? begin - first : sw_slot_fast(begin, kv_cap, sw_pow2_mask(kv_cap));
+            while (remaining > 0) {
+                const int n = !Expanded && kv_cap > 0 ? sycl::min(remaining, kv_cap - slot) : remaining;
+                const int limit = slot + n;
+                for (; slot + unroll <= limit; slot += unroll)
+                    step(slot, std::integral_constant<int, unroll>{});
+                for (; slot < limit; ++slot) step(slot, std::integral_constant<int, 1>{});
+                remaining -= n;
+                slot = 0;
+            }
+#pragma unroll
+            for (int a = 0; a < Heads; ++a) {
+                const size_t out = (rh + a) * splits + split;
+                if (lane == 0) {
+                    part_m[out] = m[a];
+                    part_l[out] = l[a];
+                }
+                auto* dst = reinterpret_cast<sycl::float4*>(part_o) + out * 32 + lane;
+                dst[0] = acc[a][0];
+                dst[16] = acc[a][1];
+            }
+        });
 }
 
 // Split-KV GQA-16 Stage 1 (8 warps = 256 threads, 2 heads/warp, 1 row/WG -> zero register spill!).
@@ -1619,13 +2087,37 @@ void launch_gqa_paged_batched_impl(sycl::queue& q,
 
 } // namespace
 
+// Expand only the live span. Query heads reuse the FP32 values,
+// including when the active window crosses the end of the ring.
+class KStageGqa16;
+static void stage_kv(sycl::queue& q, const void* cache_k, const void* cache_v, float* scratch,
+                     int first, int length, int kv_cap) {
+    using Half4 = sycl::vec<sycl::half, 4>;
+    q.parallel_for<KStageGqa16>(sycl::range<1>(length * 64), [=](sycl::id<1> id) {
+        const int i = static_cast<int>(id[0]);
+        const int pos = first + i / 64;
+        const int slot = kv_cap > 0 ? pos % kv_cap : pos;
+        const size_t src = static_cast<size_t>(slot) * 64 + (i & 63);
+        const int dst = (((i / 32) & 1) * length + i / 64) * 32 + (i & 31);
+        auto* buf = reinterpret_cast<sycl::float4*>(scratch);
+        buf[dst] = static_cast<const Half4*>(cache_k)[src].convert<float>();
+        // In each 64-element half-head, lane i needs components 4*i..4*i+3.
+        // Store one component from each lane contiguously for a striped read.
+        const auto val = static_cast<const Half4*>(cache_v)[src].convert<float>();
+        float* stripe = scratch + length * 256 + (dst / 16) * 64 + dst % 16;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) stripe[j * 16] = val[j];
+    });
+}
+
 void launch_solo_attention(sycl::queue& q, KvCacheFmt fmt,
                            const float* q_buf, const void* cache_k, const void* cache_v,
                            float* out, float* part_o, float* part_m, float* part_l,
                            const int* d_pos, int T, int n_head, int n_kv, int head_dim,
                            int sw_win, int kv_cap, float scale, int num_splits,
                            const float* fused_attn_gate,
-                           Q81BlockRaw* fused_out_q8_1) {
+                           Q81BlockRaw* fused_out_q8_1,
+                           float* stage, int first, int length, Q81Tile16* tiles) {
     if (T <= 0) return;
     // Support split-KV + fused attn_gate+Q8_1 all the way up to T=64 (Wide-32 & Wide-64 Suffix verify == bit-exact T=1!).
     if (T <= 64 && part_o != nullptr && num_splits >= 1) {
@@ -1636,10 +2128,52 @@ void launch_solo_attention(sycl::queue& q, KvCacheFmt fmt,
             case KvCacheFmt::Q4_0:  launch_gqa16_split_s1<KvCacheFmt::Q4_0>(q, q_buf, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, head_dim, sw_win, kv_cap, scale, sp); break;
             case KvCacheFmt::Q4_1:  launch_gqa16_split_s1<KvCacheFmt::Q4_1>(q, q_buf, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, head_dim, sw_win, kv_cap, scale, sp); break;
             case KvCacheFmt::NvFp4: launch_gqa16_split_s1<KvCacheFmt::NvFp4>(q, q_buf, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, head_dim, sw_win, kv_cap, scale, sp); break;
-            default:                launch_gqa16_split_s1<KvCacheFmt::Fp16>(q, q_buf, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, head_dim, sw_win, kv_cap, scale, sp); break;
+            default:
+                if (fmt == KvCacheFmt::Fp16 && head_dim == 128 && n_head == n_kv * 16 &&
+                    sycl_rt::device_info(sycl_rt::current_device()).is_bmg) {
+                    // Keep enough subgroups in flight for single-token decode and short windows.
+                    if (stage && n_kv == 2 && length > 0) {
+                        stage_kv(q, cache_k, cache_v, stage, first, length, kv_cap);
+                        const float* v = stage + length * 256;
+                        if (sw_win > 0) {
+                            launch_bmg_split_fp16<1, SplitInput::Expanded, true>(
+                                q, q_buf, stage, v, part_o, part_m, part_l, d_pos,
+                                T, n_head, n_kv, sw_win, kv_cap, scale, sp, first, length);
+                        } else {
+                            launch_bmg_split_fp16<2, SplitInput::Expanded>(
+                                q, q_buf, stage, v, part_o, part_m, part_l, d_pos,
+                                T, n_head, n_kv, sw_win, kv_cap, scale, sp, first, length);
+                        }
+                    } else if (T * sp >= 64) {
+                        launch_bmg_split_fp16<2, SplitInput::Target>(
+                            q, q_buf, cache_k, cache_v, part_o, part_m, part_l, d_pos,
+                            T, n_head, n_kv, sw_win, kv_cap, scale, sp);
+                    } else {
+                        if (GLIMMER_HAVE_GRF_PROP && (T == 1 || T == 16) && sw_win == 2048 && n_kv == 2 && sp == 2) {
+                            launch_bmg_split_fp16<1, SplitInput::Target, true>(
+                                q, q_buf, cache_k, cache_v, part_o, part_m, part_l, d_pos,
+                                T, n_head, n_kv, sw_win, kv_cap, scale, sp);
+                        } else {
+                            launch_bmg_split_fp16<1, SplitInput::Target>(
+                                q, q_buf, cache_k, cache_v, part_o, part_m, part_l, d_pos,
+                                T, n_head, n_kv, sw_win, kv_cap, scale, sp);
+                        }
+                    }
+                } else {
+                    launch_gqa16_split_s1<KvCacheFmt::Fp16>(q, q_buf, cache_k, cache_v, part_o, part_m, part_l,
+                                                            d_pos, T, n_head, n_kv, head_dim, sw_win, kv_cap, scale, sp);
+                }
+                break;
         }
-        launch_gqa_split_reduce_impl(q, part_o, part_m, part_l, out, T, n_head, head_dim, sp,
-                                     fused_attn_gate, fused_out_q8_1);
+        if (tiles && fused_attn_gate && T == 16 && n_head == 32 && head_dim == 128 && (sp == 2 || sp == 8)) {
+            if (sp == 2)
+                launch_bmg_reduce_tile16<2>(q, part_o, part_m, part_l, fused_attn_gate, tiles);
+            else
+                launch_bmg_reduce_tile16<8>(q, part_o, part_m, part_l, fused_attn_gate, tiles);
+        } else {
+            launch_gqa_split_reduce_impl(q, part_o, part_m, part_l, out, T, n_head, head_dim, sp,
+                                         fused_attn_gate, fused_out_q8_1);
+        }
         return;
     }
     // Fast Xe2 ESIMD FP16 XMX FlashAttention-2 Prefill (T > 64, FP16 KV, GQA-16, head_dim=128)!
@@ -1667,6 +2201,20 @@ void launch_dflash_attention_fp16(sycl::queue& q,
     constexpr int kWg = kWarps * 32;
     constexpr int kTileP = 32;
     const int sp = std::clamp(num_splits, 1, 16);
+    if (T == 16 && sp == 8 && head_dim == 128 && n_head == n_kv * 4 &&
+        sycl_rt::device_info(sycl_rt::current_device()).is_bmg) {
+        if (n_kv == 8) {
+            launch_bmg_split_fp16<2, SplitInput::Draft8>(
+                q, q_buf, cache_k, cache_v, part_o, part_m, part_l, d_kv_len,
+                T, n_head, n_kv, sw_win, kv_cap, scale, sp);
+        } else {
+            launch_bmg_split_fp16<2, SplitInput::Draft>(
+                q, q_buf, cache_k, cache_v, part_o, part_m, part_l, d_kv_len,
+                T, n_head, n_kv, sw_win, kv_cap, scale, sp);
+        }
+        launch_gqa_split_reduce_impl(q, part_o, part_m, part_l, out, T, n_head, head_dim, sp);
+        return;
+    }
     const int n_row_pairs = (T + 1) / 2;
     const size_t n_groups = static_cast<size_t>(n_kv) * static_cast<size_t>(n_row_pairs) * static_cast<size_t>(sp);
     const auto* ck = static_cast<const sycl::half*>(cache_k);

@@ -23,7 +23,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <new>
 #include <random>
 #include <string>
 #include <vector>
@@ -115,6 +117,88 @@ void fill_random_quant_weights(int qtype, int N, int K, std::vector<uint8_t>& ou
         }
     }
 }
+
+// Verify the same inputs as a window and one row at a time. Check FP32
+// outputs too, since a rounded residual is reused by the following layer.
+void test_verify_activations(sycl::queue& q) {
+    constexpr int max_rows = 64, H = 6656, F = 19968, capacity = max_rows * F;
+    constexpr float eps = 1e-5f;
+    std::mt19937 rng(19669);
+    std::vector<float> input(capacity), other(capacity);
+    for (auto* data : {&input, &other}) {
+        for (auto& v : *data) v = (static_cast<int>(rng() % 20001) - 10000) * 0.00021f;
+    }
+    // Near a Q8_1 half step. Using the reciprocal to form the scale can
+    // change one code even when inputs and the stored half scale agree.
+    input[0] = 4.5f;
+    input[1] = 0.19488189f;
+    other[0] = other[1] = 0.0f;
+    auto* x = sycl::aligned_alloc_device<float>(256, capacity, q);
+    auto* b = sycl::aligned_alloc_device<float>(256, capacity, q);
+    auto* y = sycl::aligned_alloc_device<float>(256, capacity, q);
+    auto* q8 = sycl::aligned_alloc_device<Q81BlockRaw>(256, capacity / 32, q);
+    if (!x || !b || !y || !q8) throw std::bad_alloc();
+    q.memcpy(b, other.data(), capacity * sizeof(float)).wait_and_throw();
+
+    auto check = [&](const char* name, int width, bool residual, bool norm, bool quant, auto launch) {
+        auto run = [&](int rows, bool verify) {
+            const int n = rows * width;
+            q.memcpy(x, input.data(), n * sizeof(float));
+            if (norm) q.memset(y, verify ? 0x55 : 0xaa, n * sizeof(float));
+            if (quant) q.memset(q8, verify ? 0x55 : 0xaa, (n / 32) * sizeof(Q81BlockRaw));
+            const int batch = verify ? rows : 1;
+            for (int off = 0; off < n; off += batch * width) {
+                launch(x + off, b + off, y + off, q8 + off / 32, batch, VerifyWindow{verify ? rows : 0});
+            }
+            std::vector<uint8_t> out;
+            auto append = [&](const void* src, size_t bytes) {
+                const size_t offset = out.size();
+                out.resize(offset + bytes);
+                q.memcpy(out.data() + offset, src, bytes).wait_and_throw();
+            };
+            if (residual) append(x, n * sizeof(float));
+            if (norm) append(y, n * sizeof(float));
+            if (quant) append(q8, (n / 32) * sizeof(Q81BlockRaw));
+            return out;
+        };
+        int first_diff = 0;
+        for (int t : {2, 3, 4, 5, 7, 8, 9, 16, 32, 64}) {
+            const auto single = run(t, false);
+            if (run(t, true) != single && !first_diff) first_diff = t;
+        }
+        report(name, !first_diff, first_diff ? "first mismatch at T=" + std::to_string(first_diff) : "");
+    };
+
+    for (bool quant : {false, true}) {
+        check(quant ? "verify_rms_q8" : "verify_rms", H, false, true, quant,
+              [&](float* a, float*, float* out, Q81BlockRaw* dst, int t, VerifyWindow v) {
+                  if (quant) launch_rmsnorm_q8_1(q, a, b, out, dst, t, H, eps, v);
+                  else launch_rmsnorm(q, a, b, out, t, H, eps, v);
+              });
+        check(quant ? "verify_residual_q8" : "verify_residual", H, true, true, quant,
+              [&](float* a, float* br, float* out, Q81BlockRaw* dst, int t, VerifyWindow v) {
+                  if (quant) launch_residual_rmsnorm_q8_1(q, a, br, b, b + H, out, dst, t, H, eps, eps, v);
+                  else launch_residual_rmsnorm(q, a, br, b, b + H, out, t, H, eps, eps, v);
+              });
+    }
+    check("verify_quant", H, false, false, true,
+          [&](float* a, float*, float*, Q81BlockRaw* dst, int t, VerifyWindow v) {
+              launch_quantize_q8_1(q, a, dst, t * H, v);
+          });
+    check("verify_attn_gate", 4096, false, false, true,
+          [&](float* a, float* gate, float*, Q81BlockRaw* dst, int t, VerifyWindow v) {
+              launch_attn_gate_quant_q8_1(q, a, gate, dst, t * 4096, v);
+          });
+    for (int width : {8192, F}) {
+        check(width == F ? "verify_swiglu" : "verify_swiglu_slice", width, false, false, true,
+              [&](float* a, float* up, float*, Q81BlockRaw* dst, int t, VerifyWindow v) {
+                  launch_swiglu_quant_q8_1(q, a, up, dst, t * width, false, v);
+              });
+    }
+    for (auto* p : {x, b, y}) sycl::free(p, q);
+    sycl::free(q8, q);
+}
+
 
 void test_all_quant_formats(sycl::queue& q, const sycl_rt::SyclIqTables& tbl) {
     const int qtypes[] = {2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 39, 40, 42};
@@ -309,6 +393,72 @@ void test_all_quant_formats(sycl::queue& q, const sycl_rt::SyclIqTables& tbl) {
     sycl::free(d_y_gemv, q);
     sycl::free(d_y_xmx, q);
     sycl::free(d_y_xmx1, q);
+}
+
+// The standalone quantizer can switch to Wave-2 at three 6656-wide rows,
+// before RMSNorm does. Compare with SG32 quantization one row at a time.
+void test_sg32_norm_q8(sycl::queue& q) {
+    const char* off = std::getenv("STRATA_GLIMMER_NO_W2_NORM");
+    const bool w2 = sycl_rt::device_info(0).is_xe2_plus && (!off || off[0] == '0');
+    constexpr int H = 6656;
+    const int cap = (w2 ? 64 : 1024) * H;
+    constexpr float eps = 1e-5f;
+    std::mt19937 rng(6656);
+    std::vector<float> input(cap), branch(cap), weight(H);
+    for (auto* data : {&input, &branch, &weight}) {
+        for (float& v : *data) v = (static_cast<int>(rng() % 20001) - 10000) * 0.0001f;
+    }
+    // Straddle 5.5 quantization steps relative to a 4.5 block maximum.
+    for (int i = 0; i < cap; i += H) {
+        input[i] = 4.5f;
+        input[i + 1] = 0.19488189f;
+        input[i + 2] = -std::nextafter(input[i + 1], 1.0f);
+        branch[i] = branch[i + 1] = branch[i + 2] = 0.0f;
+    }
+    weight[0] = weight[1] = weight[2] = 1.0f;
+
+    auto* x = sycl::aligned_alloc_device<float>(256, cap, q);
+    auto* b = sycl::aligned_alloc_device<float>(256, cap, q);
+    auto* w = sycl::aligned_alloc_device<float>(256, H, q);
+    auto* y = sycl::aligned_alloc_device<float>(256, cap, q);
+    auto* dst = sycl::aligned_alloc_device<Q81BlockRaw>(256, cap / 32, q);
+    if (!x || !b || !w || !y || !dst) throw std::bad_alloc();
+    q.memcpy(w, weight.data(), H * sizeof(float));
+    q.memcpy(b, branch.data(), cap * sizeof(float));
+    auto run = [&](bool residual, int rows, bool reference) {
+        const size_t fp = rows * H * sizeof(float);
+        const size_t packed = rows * H / 32 * sizeof(Q81BlockRaw);
+        q.memcpy(x, input.data(), fp);
+        q.memset(y, reference ? 0xaa : 0x55, fp);
+        q.memset(dst, reference ? 0xaa : 0x55, packed);
+        if (reference) {
+            for (int off = 0; off < rows * H; off += H) {
+                if (residual) launch_residual_rmsnorm(q, x + off, b + off, w, w, y + off, 1, H, eps, eps);
+                else launch_rmsnorm(q, x + off, w, y + off, 1, H, eps);
+                launch_quantize_q8_1(q, y + off, dst + off / 32, H);
+            }
+        } else if (residual) {
+            launch_residual_rmsnorm_q8_1(q, x, b, w, w, y, dst, rows, H, eps, eps);
+        } else {
+            launch_rmsnorm_q8_1(q, x, w, y, dst, rows, H, eps);
+        }
+        std::vector<uint8_t> bytes(2 * fp + packed);
+        q.memcpy(bytes.data(), x, fp);
+        q.memcpy(bytes.data() + fp, y, fp);
+        q.memcpy(bytes.data() + 2 * fp, dst, packed).wait_and_throw();
+        return bytes;
+    };
+    // Cover both sides of each split/fused boundary and a full prefill chunk.
+    for (int rows : {1, 5, 8, 9, 16, 32, 64, 109, 110, 120, 121, 128, 256, 512, 1024}) {
+        if (w2 && rows >= 8) continue; // Run with STRATA_GLIMMER_NO_W2_NORM=1 for these shapes.
+        for (bool residual : {false, true}) {
+            auto expected = run(residual, rows, true);
+            report(residual ? "sg32_residual_q8" : "sg32_rms_q8",
+                   run(residual, rows, false) == expected, "rows=" + std::to_string(rows));
+        }
+    }
+    for (float* p : {x, b, w, y}) sycl::free(p, q);
+    sycl::free(dst, q);
 }
 
 void test_dense_xmx_gemm(sycl::queue& q) {
@@ -523,19 +673,265 @@ void test_dflash_selector_parity(sycl::queue& q) {
     report("dflash_selector_chain15_bit_exact", exact);
 }
 
-void test_esimd_flash_prefill(sycl::queue& q) {
-    const int n_head = 32, n_kv = 2, head_dim = 128;
-    const int T = 96;
+void test_bmg_q4k_ffn(sycl::queue& q) {
+    constexpr int H = 6656, I = 19968, T = 1024;
+    constexpr size_t panel = static_cast<size_t>(T) * I;
+    const auto& tbl = sycl_rt::iq_tables_of(0);
+    auto* deq = sycl::aligned_alloc_device<uint16_t>(256, panel, q);
+    bool ok = true;
+    auto matrix = [&](int k, int n, uint32_t seed) {
+        std::vector<uint8_t> packed;
+        fill_random_quant_weights(12, n, k, packed, seed);
+        auto* w = sycl::aligned_alloc_device<uint8_t>(256, packed.size(), q);
+        q.memcpy(w, packed.data(), packed.size()).wait_and_throw();
+        ok &= launch_repack_soa16(q, 12, w, deq, panel * sizeof(uint16_t), k, n);
+        return w;
+    };
+    auto* gate = matrix(H, I, 42);
+    auto* up = matrix(H, I, 56);
+    auto* down = matrix(I, H, 79);
+    auto* a = sycl::aligned_alloc_device<float>(256, panel, q);
+    auto* b = sycl::aligned_alloc_device<float>(256, panel, q);
+    std::mt19937 gen(88);
+// Compare the scheduled 16-row FFN kernel against the generic Q4_K
+    // projection with the same packed weights and the same activations.
+    auto* raw = sycl::aligned_alloc_device<Q81BlockRaw>(256, 16 * I / 32, q);
+    auto* tiles = sycl::aligned_alloc_device<Q81Tile16>(256, I / 32, q);
+    auto* split = sycl::aligned_alloc_device<Q81Tile16Split>(256, I / 32, q);
+    std::vector<float> input(16 * I);
+    for (float& v : input) v = (static_cast<int>(gen() % 2048) - 1024) / 512.0f;
+    auto compare = [&](const uint8_t* w, int k, int n) {
+        q.memcpy(a, input.data(), 16 * k * sizeof(float));
+        launch_quantize_q8_1(q, a, raw, 16 * k);
+        launch_pack_q8_1_tiles(q, raw, tiles, split, 16, k / 32);
+        bool ran = launch_esimd_xmx_q8_1_soa16(q, 12, w, raw, tiles, split, a, k, n, 16, tbl);
+        launch_bmg_q4k_linear16(q, w, tiles, b, k, n, tbl);
+        std::vector<float> generic(16 * n), scheduled(16 * n);
+        q.memcpy(generic.data(), a, 16 * n * sizeof(float));
+        q.memcpy(scheduled.data(), b, 16 * n * sizeof(float)).wait_and_throw();
+        return ran && std::memcmp(generic.data(), scheduled.data(), 16 * n * sizeof(float)) == 0;
+    };
+    report("ffn_q4k_paired_dpas_exact", ok && compare(gate, H, I) && compare(up, H, I) && compare(down, I, H));
+    sycl::free(split, q);
+    sycl::free(tiles, q);
+    sycl::free(raw, q);
+
+    sycl::free(a, q);
+    sycl::free(b, q);
+    sycl::free(gate, q);
+    sycl::free(up, q);
+    sycl::free(down, q);
+    sycl::free(deq, q);
+}
+
+void test_bmg_tile_pack(sycl::queue& q) {
+    constexpr int H = 6656, I = 19968;
+    std::mt19937 gen(575);
+    std::vector<float> data(16 * I * 2);
+    for (size_t i = 0; i < data.size(); ++i)
+        data[i] = (i / 32) % 13 ? (static_cast<int>(gen() % 8193) - 4096) / 128.0f : 0.0f;
+    auto* x = sycl::aligned_alloc_device<float>(256, data.size(), q);
+    auto* up = x + 16 * I;
+    auto* blocks = sycl::aligned_alloc_device<Q81BlockRaw>(256, 16 * I / 32, q);
+    auto* tiles = sycl::aligned_alloc_device<Q81Tile16>(256, I / 32, q);
+    q.memcpy(x, data.data(), data.size() * sizeof(float));
+    for (int width : {H, I}) {
+        if (width == I) launch_swiglu_quant_q8_1(q, x, up, blocks, 16 * I, false);
+        else launch_quantize_q8_1(q, x, blocks, 16 * H);
+        launch_pack_q8_1_tiles(q, blocks, tiles, nullptr, 16, width / 32);
+        std::vector<Q81Tile16> ref(width / 32), result(width / 32);
+        const size_t bytes = ref.size() * sizeof(Q81Tile16);
+        q.memcpy(ref.data(), tiles, bytes);
+        q.memset(tiles, 0xff, bytes);
+        launch_bmg_q4k_pack16(q, x, width == I ? up : nullptr, tiles);
+        q.memcpy(result.data(), tiles, bytes).wait_and_throw();
+        bool ok = true;
+        for (size_t i = 0; i < ref.size(); ++i)
+            ok &= std::memcmp(&ref[i], &result[i], offsetof(Q81Tile16, s0)) == 0;
+        report(width == I ? "swiglu_q4k_tile16_exact" : "quant_q4k_tile16_exact", ok);
+
+        for (int r = 0; r < 16; ++r) {
+            auto* dst = blocks + r * (width / 32);
+            if (width == I) launch_swiglu_quant_q8_1(q, x + r * I, up + r * I, dst, I, false);
+            else launch_quantize_q8_1(q, x + r * H, dst, H);
+        }
+        launch_pack_q8_1_tiles(q, blocks, tiles, nullptr, 16, width / 32);
+        q.memcpy(ref.data(), tiles, bytes);
+        q.memset(tiles, 0xff, bytes);
+        launch_bmg_q4k_pack16(q, x, width == I ? up : nullptr, tiles, VerifyWindow{16});
+        q.memcpy(result.data(), tiles, bytes).wait_and_throw();
+        ok = true;
+        for (size_t i = 0; i < ref.size(); ++i)
+            ok &= std::memcmp(&ref[i], &result[i], offsetof(Q81Tile16, s0)) == 0;
+        report(width == I ? "verify_swiglu_tile16" : "verify_input_tile16", ok);
+    }
+    sycl::free(tiles, q);
+    sycl::free(blocks, q);
+    sycl::free(x, q);
+}
+
+void test_q4k_qkvg(sycl::queue& q) {
+    constexpr int K = 6656, Q = 4096, KV = 256, N = 2 * (Q + KV);
+    constexpr size_t row_bytes = K / 256 * 144;
+    std::vector<uint8_t> host;
+    fill_random_quant_weights(12, N, K, host, 471);
+    auto* w = sycl::aligned_alloc_device<uint8_t>(256, host.size(), q);
+    auto* scratch = sycl::aligned_alloc_device<uint8_t>(256, 4u << 20, q);
+    q.memcpy(w, host.data(), host.size());
+    bool ok = launch_repack_soa16(q, 12, w, scratch, 4u << 20, K, N);
+    auto* x = sycl::aligned_alloc_device<float>(256, 16 * K, q);
+    auto* blocks = sycl::aligned_alloc_device<Q81BlockRaw>(256, 16 * K / 32, q);
+    auto* tiles = sycl::aligned_alloc_device<Q81Tile16>(256, K / 32, q);
+    auto* split = sycl::aligned_alloc_device<Q81Tile16Split>(256, K / 32, q);
+    auto* out = sycl::aligned_alloc_device<float>(256, 16 * N + 32, q);
+    std::mt19937 gen(15);
+    std::vector<float> input(16 * K);
+    for (float& v : input) v = (static_cast<int>(gen() % 8193) - 4096) / 2048.0f;
+    q.memcpy(x, input.data(), input.size() * sizeof(float));
+    const auto& tbl = sycl_rt::iq_tables_of(0);
+    for (int t : {9, 15, 16}) {
+        launch_quantize_q8_1(q, x, blocks, t * K);
+        launch_pack_q8_1_tiles(q, blocks, tiles, split, t, K / 32);
+        std::vector<float> ref(t * N + 32), actual(ref.size());
+        const size_t bytes = ref.size() * sizeof(float);
+        q.memset(out, 0xff, bytes);
+        int start = 0;
+        for (int width : {Q, KV, KV, Q}) {
+            ok &= launch_esimd_xmx_q8_1_soa16(q, 12, w + start * row_bytes, blocks, tiles, split,
+                                               out + start * t, K, width, t, tbl);
+            start += width;
+        }
+        q.memcpy(ref.data(), out, bytes);
+        q.memset(out, 0xff, bytes);
+        launch_bmg_q4k_qkvg(q, w, w + Q * row_bytes, w + (Q + KV) * row_bytes, w + (Q + 2 * KV) * row_bytes,
+                            blocks, tiles, split, out, out + Q * t, out + (Q + KV) * t, out + (Q + 2 * KV) * t, t);
+        q.memcpy(actual.data(), out, bytes).wait_and_throw();
+        ok &= std::memcmp(ref.data(), actual.data(), bytes) == 0;
+        for (int i = 0; i < t * N; ++i) ok &= std::isfinite(actual[i]);
+    }
+    report("q4k_qkvg_separate_exact", ok);
+    sycl::free(out, q);
+    sycl::free(split, q);
+    sycl::free(tiles, q);
+    sycl::free(blocks, q);
+    sycl::free(x, q);
+    sycl::free(scratch, q);
+    sycl::free(w, q);
+}
+
+void test_bmg_conversions(sycl::queue& q) {
+    constexpr int H = 6656, I = 19968;
+    constexpr size_t n = 65 * I;
+    std::mt19937 gen(31);
+    std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+    std::vector<float> data(n * 2 + H * 2);
+    for (float& v : data) v = dist(gen);
+    float* res = sycl::aligned_alloc_device<float>(256, data.size(), q);
+    float* branch = res + n;
+    float* post = branch + n;
+    float* next = post + H;
+    float* out = sycl::aligned_alloc_device<float>(256, n, q);
+    auto* quant = sycl::aligned_alloc_device<Q81BlockRaw>(256, H * 2, q);
+    bool ok = true;
+    for (int t : {1, 16, 64}) {
+        const size_t bytes = t * H * sizeof(float);
+        const size_t blocks = t * H / 32 * sizeof(Q81BlockRaw);
+        auto run = [&](bool split) {
+            q.memcpy(res, data.data(), data.size() * sizeof(float));
+            if (split) {
+                launch_residual_rmsnorm(q, res, branch, post, next, out, t, H, 1e-5f, 1e-6f);
+                launch_quantize_q8_1(q, out, quant, t * H);
+            } else {
+                launch_residual_rmsnorm_q8_1(q, res, branch, post, next, out, quant, t, H, 1e-5f, 1e-6f);
+            }
+            std::vector<uint8_t> result(2 * bytes + blocks);
+            q.memcpy(result.data(), res, bytes);
+            q.memcpy(result.data() + bytes, out, bytes);
+            q.memcpy(result.data() + 2 * bytes, quant, blocks).wait_and_throw();
+            return result;
+        };
+        auto ref = run(true);
+        q.memset(out, 0xff, bytes);
+        q.memset(quant, 0xff, blocks);
+        ok &= run(false) == ref;
+        if (t == 16) {
+            q.memcpy(res, data.data(), data.size() * sizeof(float));
+            q.memset(out, 0xff, bytes);
+            launch_bmg_residual_f32_16(q, res, branch, post, next, out, 1e-5f, 1e-6f);
+            std::vector<uint8_t> check(2 * bytes);
+            q.memcpy(check.data(), res, bytes);
+            q.memcpy(check.data() + bytes, out, bytes).wait_and_throw();
+            report("residual_f32_16_exact", std::memcmp(check.data(), ref.data(), check.size()) == 0);
+
+            q.memcpy(res, data.data(), bytes);
+            for (int i = 0; i < t * H; i += H)
+                launch_residual_rmsnorm(q, res + i, branch + i, post, next, out + i, 1, H, 1e-5f, 1e-6f);
+            q.memcpy(ref.data(), res, bytes);
+            q.memcpy(ref.data() + bytes, out, bytes);
+            q.memcpy(res, data.data(), bytes);
+            q.memset(out, 0xff, bytes);
+            launch_bmg_residual_f32_16(q, res, branch, post, next, out, 1e-5f, 1e-6f, VerifyWindow{16});
+            q.memcpy(check.data(), res, bytes);
+            q.memcpy(check.data() + bytes, out, bytes).wait_and_throw();
+            report("verify_residual_tile16", std::memcmp(check.data(), ref.data(), check.size()) == 0);
+        }
+    }
+    report("residual_q81_6656_exact", ok);
+
+    // At 6656 columns the standalone quantizer changes at three rows.
+    // Fused normalization must keep its single-row arithmetic through seven.
+    std::vector<float> weights(H, 1.0f);
+    weights[0] = 4.5f;
+    weights[1] = 0.19488189f; // 5.5 * 4.5 / 127, near a rounding boundary
+    q.memcpy(next, weights.data(), H * sizeof(float));
+    q.fill(branch, 0.0f, 7 * H);
+    auto short_rows = [&](int t) {
+        q.fill(res, 1.0f, t * H);
+        launch_residual_rmsnorm_q8_1(q, res, branch, post, next, out, quant, t, H, 1e-5f, 0.0f);
+        std::vector<uint8_t> bytes(t * (H / 32) * sizeof(Q81BlockRaw));
+        q.memcpy(bytes.data(), quant, bytes.size()).wait_and_throw();
+        return bytes;
+    };
+    const auto single = short_rows(1);
+    bool short_ok = true;
+    for (int t = 2; t <= 7; ++t) {
+        const auto batch = short_rows(t);
+        for (int i = 0; i < t; ++i)
+            short_ok &= std::memcmp(single.data(), batch.data() + i * single.size(), single.size()) == 0;
+    }
+    report("residual_q81_short_rows_exact", short_ok);
+    sycl::free(quant, q);
+    sycl::free(out, q);
+    sycl::free(res, q);
+}
+
+void test_solo_attention(sycl::queue& q) {
+    const int n_head = 32, head_dim = 128;
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     std::mt19937 rng(2026);
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
 
-    struct Case { const char* name; int pos0; int sw_win; int kv_cap; int kv_len; };
-    const Case cases[2] = {
-        {"esimd_flash_prefill_global_causal", 0, 0, 256, T},
-        {"esimd_flash_prefill_swa_ring", 180, 128, 256, 256},
+    struct Case { const char* name; int pos0; int sw_win; int kv_cap; int rows; int splits; bool draft = false; };
+    const Case cases[] = {
+        {"esimd_flash_prefill_global_causal", 0, 0, 256, 96, 0},
+        {"esimd_flash_prefill_swa_ring", 180, 128, 256, 96, 0},
+        {"split_fp16_empty_splits", 0, 0, 64, 16, 8},
+        {"split_fp16_global", 4091, 0, 4160, 16, 8},
+        {"split_fp16_swa_partial", 351, 2048, 3072, 16, 2},
+        {"split_fp16_global_partial", 1487, 0, 1536, 13, 8},
+        {"split_fp16_global_eight", 4096, 0, 4160, 8, 8},
+        {"split_fp16_swa_wrap", 3069, 2048, 3072, 64, 2},
+        {"split_fp16_swa_verify", 4109, 2048, 3072, 16, 2},
+        {"split_fp16_swa_max_tail", 3069, 2048, 3072, 16, 2},
+        {"split_fp16_swa_short", 27, 2048, 3072, 16, 2},
+        {"split_fp16_draft_short", 3, 2048, 2080, 16, 8, true},
+        {"split_fp16_swa_far_wrap", 32741, 2048, 3072, 16, 2},
+        {"split_fp16_global_stage_limit", 8176, 0, 8192, 16, 8},
+        {"split_fp16_draft_wrap", 4239, 2048, 2080, 16, 8, true},
     };
     for (const auto& c : cases) {
+        const int T = c.rows;
+        const int n_kv = c.draft ? 8 : 2;
         std::vector<float> h_q(static_cast<size_t>(T) * n_head * head_dim);
         std::vector<uint16_t> h_k(static_cast<size_t>(c.kv_cap) * n_kv * head_dim);
         std::vector<uint16_t> h_v(static_cast<size_t>(c.kv_cap) * n_kv * head_dim);
@@ -553,18 +949,97 @@ void test_esimd_flash_prefill(sycl::queue& q) {
         q.memcpy(d_v, h_v.data(), h_v.size() * sizeof(uint16_t));
         q.memcpy(d_pos, &c.pos0, sizeof(int)).wait();
 
-        bool ran = launch_esimd_flash_prefill_gqa16(
-            q, KvCacheFmt::Fp16, d_q, d_k, d_v, d_out, d_pos, T, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, scale);
-        q.wait();
+        const int width = n_head * head_dim;
+        bool ran = true;
         std::vector<float> h_out(h_q.size());
-        q.memcpy(h_out.data(), d_out, h_out.size() * sizeof(float)).wait();
+        if (c.splits == 0) {
+            ran = launch_esimd_flash_prefill_gqa16(
+                q, KvCacheFmt::Fp16, d_q, d_k, d_v, d_out, d_pos, T, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, scale);
+            q.memcpy(h_out.data(), d_out, h_out.size() * sizeof(float)).wait_and_throw();
+        } else {
+            const size_t parts = static_cast<size_t>(T) * n_head * c.splits;
+            float* scratch = sycl::aligned_alloc_device<float>(256, parts * (head_dim + 2), q);
+            float* m = scratch + parts * head_dim;
+            auto run = [&](int row, int count) {
+                if (c.draft) {
+                    // DFlash attends to the entire block, even when testing rows one at a time.
+                    launch_dflash_attention_fp16(q, d_q + row * width, d_k, d_v, d_out + row * width,
+                                                 scratch, m, m + parts, d_pos, count, n_head, n_kv, head_dim,
+                                                 c.sw_win, c.kv_cap, scale, c.splits);
+                    return;
+                }
+                q.fill(d_pos, c.pos0 + row, 1);
+                launch_solo_attention(q, KvCacheFmt::Fp16, d_q + row * width, d_k, d_v, d_out + row * width,
+                                      scratch, m, m + parts, d_pos, count, n_head, n_kv, head_dim,
+                                      c.sw_win, c.sw_win ? c.kv_cap : 0, scale, c.splits);
+            };
+            if (!c.draft && sycl_rt::device_info(0).is_bmg) {
+                const int first = c.sw_win ? std::max(0, c.pos0 + 1 - c.sw_win) : 0;
+                launch_bmg_prefetch_kv(q, d_k, d_v, first, c.pos0 + T, c.sw_win ? c.kv_cap : 0);
+            }
+            run(0, T);
+            const size_t bytes = h_out.size() * sizeof(float);
+            q.memcpy(h_out.data(), d_out, bytes).wait_and_throw();
+            if (!c.draft && T == 16 && sycl_rt::device_info(0).is_bmg) {
+                const int cap = c.sw_win ? c.kv_cap : 0;
+                const int first = c.sw_win ? std::max(0, c.pos0 + 1 - c.sw_win) : 0;
+                const int length = c.pos0 + T - first;
+                const int span = length * 512;
+                auto* stage = sycl::aligned_alloc_device<float>(256, span + 16, q);
+                auto run_stage = [&](int count, const float* gate, Q81BlockRaw* raw, Q81Tile16* tiles) {
+                    q.fill(d_pos, c.pos0, 1);
+                    launch_solo_attention(q, KvCacheFmt::Fp16, d_q, d_k, d_v, d_out, scratch, m, m + parts,
+                                          d_pos, count, n_head, n_kv, head_dim, c.sw_win, cap, scale, c.splits,
+                                          gate, raw, stage, first, length - T + count, tiles);
+                };
+                std::vector<float> staged(h_out.size());
+                for (int count : {16, 1}) {
+                    if (count == 1 && !c.sw_win) continue;
+                    q.memset(d_out, 0xff, bytes);
+                    const int end = (length - T + count) * 512;
+                    q.fill(stage + end, 1234.0f, 16);
+                    run_stage(count, nullptr, nullptr, nullptr);
+                    std::vector<float> sentinel(16);
+                    q.memcpy(sentinel.data(), stage + end, sentinel.size() * sizeof(float));
+                    q.memcpy(staged.data(), d_out, count * width * sizeof(float)).wait_and_throw();
+                    ran &= std::memcmp(h_out.data(), staged.data(), count * width * sizeof(float)) == 0;
+                    for (float v : sentinel) ran &= v == 1234.0f;
+                }
+                const int blocks = width / 32;
+                auto* raw = sycl::aligned_alloc_device<Q81BlockRaw>(256, T * blocks, q);
+                auto* tiles = sycl::aligned_alloc_device<Q81Tile16>(256, blocks, q);
+                std::vector<Q81Tile16> ref(blocks), actual(blocks);
+                const size_t n = blocks * sizeof(Q81Tile16);
+                run_stage(T, d_q, raw, nullptr);
+                launch_pack_q8_1_tiles(q, raw, tiles, nullptr, T, blocks);
+                q.memcpy(ref.data(), tiles, n);
+                q.memset(tiles, 0xff, n);
+                run_stage(T, d_q, nullptr, tiles);
+                q.memcpy(actual.data(), tiles, n).wait_and_throw();
+                bool exact = true;
+                for (int j = 0; j < blocks; ++j)
+                    exact &= std::memcmp(&actual[j], &ref[j], offsetof(Q81Tile16, s0)) == 0;
+                report((std::string(c.name) + "_direct_tile").c_str(), exact);
+                sycl::free(tiles, q);
+                sycl::free(raw, q);
+                sycl::free(stage, q);
+            }
+            // Verifying a block must give the same values as decoding each row separately.
+            q.memset(d_out, 0xff, bytes);
+            for (int row = 0; row < T; ++row) run(row, 1);
+            std::vector<float> one(h_out.size());
+            q.memcpy(one.data(), d_out, bytes).wait_and_throw();
+            ran &= std::memcmp(one.data(), h_out.data(), bytes) == 0;
+            sycl::free(scratch, q);
+        }
 
         float max_err = 0.0f;
         for (int row : {0, 1, 15, 31, 63, T - 1}) {
-            const int end_p = c.pos0 + row + 1;
+            if (row >= T) continue;
+            const int end_p = c.draft ? c.pos0 : c.pos0 + row + 1;
             const int beg_p = (c.sw_win > 0 && end_p > c.sw_win) ? (end_p - c.sw_win) : 0;
             for (int h = 0; h < n_head; ++h) {
-                const int kvh = h / 16;
+                const int kvh = h / (n_head / n_kv);
                 std::vector<double> scores(static_cast<size_t>(end_p - beg_p));
                 double mx = -1e300;
                 for (int p = beg_p; p < end_p; ++p) {
@@ -590,7 +1065,7 @@ void test_esimd_flash_prefill(sycl::queue& q) {
                     }
                     const float ref = static_cast<float>(acc / sum_e);
                     const float got = h_out[(static_cast<size_t>(row) * n_head + h) * head_dim + d];
-                    max_err = std::max(max_err, std::fabs(ref - got));
+                    max_err = std::isfinite(got) ? std::max(max_err, std::fabs(ref - got)) : INFINITY;
                 }
             }
         }
@@ -600,8 +1075,8 @@ void test_esimd_flash_prefill(sycl::queue& q) {
         sycl::free(d_out, q);
         sycl::free(d_pos, q);
         char det[64];
-        std::snprintf(det, sizeof(det), "max_err=%.2e", max_err);
-        report(c.name, ran && max_err < 2e-3f, det);
+        std::snprintf(det, sizeof(det), "max_err=%.2e%s", max_err, !ran ? ", attention mismatch" : "");
+        report(c.name, ran && max_err < (c.splits ? 1e-5f : 2e-3f), det);
     }
 }
 
@@ -629,11 +1104,17 @@ int main(int argc, char** argv) {
     auto& q = sycl_rt::queue_of(0);
     const auto& tbl = sycl_rt::iq_tables_of(0);
 
+    test_verify_activations(q);
     test_all_quant_formats(q, tbl);
+    test_sg32_norm_q8(q);
     test_dense_xmx_gemm(q);
     test_bitplane_head(q, tbl);
     test_dflash_selector_parity(q);
-    test_esimd_flash_prefill(q);
+    test_bmg_q4k_ffn(q);
+    test_bmg_tile_pack(q);
+    test_q4k_qkvg(q);
+    test_bmg_conversions(q);
+    test_solo_attention(q);
 
     if (do_spills) {
         const size_t total_spill = sycl_rt::audit_all_bundle_spills(0, true);
