@@ -4164,7 +4164,8 @@ struct GlimmerEngine::Impl {
             target_swa_oldest = 0;
             draft_kv_oldest = 0;
             draft_kv_valid_from = 0;
-            ensure_kv_mapped(std::min(max_ctx, n_prompt + max_tokens));
+            // Grow elastic KV as decoding advances, not for the requested output budget.
+            ensure_kv_mapped(std::min(max_ctx, n_prompt + 64));
 
             const bool pen_on = opts.penalties_active();
             const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
@@ -5059,7 +5060,8 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     const bool use_dflash = impl_->model.df_cfg.enabled;
     const bool pen_on = opts.penalties_active();
     const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
-    impl_->ensure_kv_mapped(start_pos + n_prompt + max_tokens + (use_dflash ? impl_->model.df_cfg.block_size : 0));
+    // Reserve the prompt and the first decode block; later rounds map their own span.
+    impl_->ensure_kv_mapped(std::min(impl_->max_ctx, start_pos + n_prompt + (use_dflash ? impl_->model.df_cfg.block_size : 1) + 64));
 
     int cached = 0;
     if (pos0_override < 0 && reuse_prefix) {
