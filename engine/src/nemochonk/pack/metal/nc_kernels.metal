@@ -1361,29 +1361,47 @@ kernel void nc_gdp_post(device const float* o [[buffer(0)]], device const float*
 // ----------------------------------------------------------------------------------------------
 // DSA / Sparse-MQA (NoPE, 16 query heads share one 256-wide K and V; 128-wide indexer key)
 // ----------------------------------------------------------------------------------------------
-// write k, v (half) and indexer key ik = LayerNorm(ikraw) (half) at cache position pos0 + t
+template <bool Q8> inline ulong nc_kv_row(uint n) { return Q8 ? ulong(n + n / 16u) : ulong(n) * 2ul; }
+template <bool Q8> inline float4 nc_kv4(device const uchar* row, uint n, uint c) {
+    if (Q8) return float4(*(device const char4*)(row + c)) * float(((device const half*)(row + n))[c >> 5]);
+    return float4(*(device const half4*)(row + 2u * c));
+}
+template <bool Q8> inline void nc_kv_put(device uchar* row, uint n, uint c, float v) {
+    if (!Q8) { ((device half*)row)[c] = half(v); return; }
+    const half sc = half(simd_max(fabs(v)) / 127.0f);
+    row[c] = as_type<uchar>(char(sc > 0.0h ? clamp(rint(v / float(sc)), -127.0f, 127.0f) : 0.0f));
+    if ((c & 31u) == 0u) ((device half*)(row + n))[c >> 5] = sc;
+}
+
+// write k, v and indexer key ik = LayerNorm(ikraw) at cache position pos0 + t
+template <bool Q8>
 kernel void nc_dsa_kv_write(device const float* k [[buffer(0)]], device const float* v [[buffer(1)]],
                             device const float* ikraw [[buffer(2)]], device const float* ikw [[buffer(3)]],
-                            device const float* ikb [[buffer(4)]], device half* kc [[buffer(5)]],
-                            device half* vc [[buffer(6)]], device half* ikc [[buffer(7)]],
+                            device const float* ikb [[buffer(4)]], device uchar* kc [[buffer(5)]],
+                            device uchar* vc [[buffer(6)]], device uchar* ikc [[buffer(7)]],
                             constant uint& pos0 [[buffer(8)]], uint t [[threadgroup_position_in_grid]],
                             uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float sm[8];
     const ulong pos = ulong(pos0) + t;
-    kc[pos * 256 + tid] = half(k[ulong(t) * 256 + tid]);
-    vc[pos * 256 + tid] = half(v[ulong(t) * 256 + tid]);
+    nc_kv_put<Q8>(kc + pos * nc_kv_row<Q8>(256), 256, tid, k[ulong(t) * 256 + tid]);
+    nc_kv_put<Q8>(vc + pos * nc_kv_row<Q8>(256), 256, tid, v[ulong(t) * 256 + tid]);
     float x = (tid < 128u) ? ikraw[ulong(t) * 128 + tid] : 0.0f;
     const float mu = nc_tg_sum(x, sm, tid, 256) * (1.0f / 128.0f);
     const float d = (tid < 128u) ? (x - mu) : 0.0f;
     const float var = nc_tg_sum(d * d, sm, tid, 256) * (1.0f / 128.0f);
     const float r = 1.0f / sqrt(var + 1e-6f);
-    if (tid < 128u) ikc[pos * 128 + tid] = half(d * r * ikw[tid] + ikb[tid]);
+    if (tid < 128u) nc_kv_put<Q8>(ikc + pos * nc_kv_row<Q8>(128), 128, tid, d * r * ikw[tid] + ikb[tid]);
 }
+template [[host_name("nc_dsa_kv_write")]] kernel void nc_dsa_kv_write<false>(device const float*, device const float*, device const float*,
+    device const float*, device const float*, device uchar*, device uchar*, device uchar*, constant uint&, uint, uint);
+template [[host_name("nc_dsa_kv_write_q8")]] kernel void nc_dsa_kv_write<true>(device const float*, device const float*, device const float*,
+    device const float*, device const float*, device uchar*, device uchar*, device uchar*, constant uint&, uint, uint);
 
 // scores[q, j] = sum_h w[q,h] * relu(qi[q,h,:] . ik[j,:]),  j in [0, n_q), n_q = pos0 + q + 1.
 // grid (ceil(nmax/256), Bq), 256 threads: one key per thread
+template <bool Q8>
 kernel void nc_dsa_scores(device const float* qi [[buffer(0)]], device const float* wi [[buffer(1)]],
-                          device const half* ikc [[buffer(2)]], device float* scores [[buffer(3)]],
+                          device const uchar* ikc [[buffer(2)]], device float* scores [[buffer(3)]],
                           constant uint& pos0 [[buffer(4)]], constant uint& q0 [[buffer(5)]],
                           constant uint& nstride [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
                           uint tid [[thread_index_in_threadgroup]]) {
@@ -1397,11 +1415,11 @@ kernel void nc_dsa_scores(device const float* qi [[buffer(0)]], device const flo
     sq[256 + tid] = qi[ulong(gq) * 512 + 256 + tid];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (j >= n) return;
-    device const half4* kp = (device const half4*)(ikc + ulong(j) * 128);
+    device const uchar* kr = ikc + ulong(j) * nc_kv_row<Q8>(128);
     float d0 = 0, d1 = 0, d2 = 0, d3 = 0;
     for (uint c = 0; c < 32u; ++c) {
-        const float4 kv = float4(kp[c]);
         const uint b = c * 4u;
+        const float4 kv = nc_kv4<Q8>(kr, 128, b);
         d0 += sq[b] * kv.x + sq[b + 1] * kv.y + sq[b + 2] * kv.z + sq[b + 3] * kv.w;
         d1 += sq[128 + b] * kv.x + sq[128 + b + 1] * kv.y + sq[128 + b + 2] * kv.z + sq[128 + b + 3] * kv.w;
         d2 += sq[256 + b] * kv.x + sq[256 + b + 1] * kv.y + sq[256 + b + 2] * kv.z + sq[256 + b + 3] * kv.w;
@@ -1412,6 +1430,10 @@ kernel void nc_dsa_scores(device const float* qi [[buffer(0)]], device const flo
                      0.044194173824159216f;  // 512^-0.5 (indexer weights scale)
     scores[ulong(q) * nstride + j] = sc;
 }
+template [[host_name("nc_dsa_scores")]] kernel void nc_dsa_scores<false>(device const float*, device const float*, device const uchar*,
+    device float*, constant uint&, constant uint&, constant uint&, uint2, uint);
+template [[host_name("nc_dsa_scores_q8")]] kernel void nc_dsa_scores<true>(device const float*, device const float*, device const uchar*,
+    device float*, constant uint&, constant uint&, constant uint&, uint2, uint);
 
 inline uint nc_f2key(float f) {
     const uint u = as_type<uint>(f);
@@ -1506,8 +1528,9 @@ kernel void nc_dsa_topk(device const float* scores [[buffer(0)]], device int* se
 
 // attention for one query token per threadgroup; 16 simdgroups = 16 query heads share K,V.
 // If n <= 2048: keys 0..n-1; otherwise the 2048 selected keys. q [T,4096] fp32, out [T,4096] fp32
-kernel void nc_dsa_attn(device const float* q [[buffer(0)]], device const half* kc [[buffer(1)]],
-                        device const half* vc [[buffer(2)]], device const int* sel [[buffer(3)]],
+template <bool Q8>
+kernel void nc_dsa_attn(device const float* q [[buffer(0)]], device const uchar* kc [[buffer(1)]],
+                        device const uchar* vc [[buffer(2)]], device const int* sel [[buffer(3)]],
                         device float* out [[buffer(4)]], constant uint& pos0 [[buffer(5)]],
                         uint t [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
@@ -1529,12 +1552,12 @@ kernel void nc_dsa_attn(device const float* q [[buffer(0)]], device const half* 
         for (uint g = 0; g < 4u; ++g) {
             const uint ii = min(i + g, cnt - 1u);
             const uint kj = use_sel ? uint(sel[ulong(t) * 2048 + ii]) : ii;
-            device const half4* kp = (device const half4*)(kc + ulong(kj) * 256 + lane * 8);
-            const float4 k0 = float4(kp[0]), k1 = float4(kp[1]);
+            device const uchar* kr = kc + ulong(kj) * nc_kv_row<Q8>(256);
+            const float4 k0 = nc_kv4<Q8>(kr, 256, lane * 8), k1 = nc_kv4<Q8>(kr, 256, lane * 8 + 4);
             dd[g] = qv[0] * k0.x + qv[1] * k0.y + qv[2] * k0.z + qv[3] * k0.w + qv[4] * k1.x + qv[5] * k1.y + qv[6] * k1.z + qv[7] * k1.w;
-            device const half4* vp = (device const half4*)(vc + ulong(kj) * 256 + lane * 8);
-            v0[g] = float4(vp[0]);
-            v1[g] = float4(vp[1]);
+            device const uchar* vr = vc + ulong(kj) * nc_kv_row<Q8>(256);
+            v0[g] = nc_kv4<Q8>(vr, 256, lane * 8);
+            v1[g] = nc_kv4<Q8>(vr, 256, lane * 8 + 4);
         }
         float mn = m;
         for (uint g = 0; g < 4u; ++g) {
@@ -1562,6 +1585,10 @@ kernel void nc_dsa_attn(device const float* q [[buffer(0)]], device const half* 
     const float inv = 1.0f / l;
     for (int j = 0; j < 8; ++j) out[ulong(t) * 4096 + h * 256 + lane * 8 + j] = acc[j] * inv;
 }
+template [[host_name("nc_dsa_attn")]] kernel void nc_dsa_attn<false>(device const float*, device const uchar*, device const uchar*,
+    device const int*, device float*, constant uint&, uint, uint, uint);
+template [[host_name("nc_dsa_attn_q8")]] kernel void nc_dsa_attn<true>(device const float*, device const uchar*, device const uchar*,
+    device const int*, device float*, constant uint&, uint, uint, uint);
 
 // ----------------------------------------------------------------------------------------------
 // MoE
@@ -2578,8 +2605,9 @@ kernel void nc_gdp_step(device const float* proj [[buffer(0)]], device const uch
 }
 
 // ---- split-key decode attention (16 heads x nsplit key ranges) with cooperative BK=16 SRAM K/V staging ----
-kernel void nc_dsa_attn_part(device const float* q [[buffer(0)]], device const half* kc [[buffer(1)]],
-                             device const half* vc [[buffer(2)]], device const int* sel [[buffer(3)]],
+template <bool Q8>
+kernel void nc_dsa_attn_part(device const float* q [[buffer(0)]], device const uchar* kc [[buffer(1)]],
+                             device const uchar* vc [[buffer(2)]], device const int* sel [[buffer(3)]],
                              device float* part_acc [[buffer(4)]], device float* part_ml [[buffer(5)]],
                              constant uint& pos0 [[buffer(6)]], constant uint& nsplit [[buffer(7)]],
                              uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
@@ -2602,10 +2630,12 @@ kernel void nc_dsa_attn_part(device const float* q [[buffer(0)]], device const h
         const uint count = min(BK, hi - base);
         if (ld_r < count) {
             const uint kj = use_sel ? uint(sel[ulong(t) * 2048 + base + ld_r]) : (base + ld_r);
-            *(threadgroup half4*)(&sm_k[ld_r][ld_c]) = *(device const half4*)(kc + ulong(kj) * 256 + ld_c);
-            *(threadgroup half4*)(&sm_k[ld_r][128u + ld_c]) = *(device const half4*)(kc + ulong(kj) * 256 + 128u + ld_c);
-            *(threadgroup half4*)(&sm_v[ld_r][ld_c]) = *(device const half4*)(vc + ulong(kj) * 256 + ld_c);
-            *(threadgroup half4*)(&sm_v[ld_r][128u + ld_c]) = *(device const half4*)(vc + ulong(kj) * 256 + 128u + ld_c);
+            device const uchar* kr = kc + ulong(kj) * nc_kv_row<Q8>(256);
+            device const uchar* vr = vc + ulong(kj) * nc_kv_row<Q8>(256);
+            *(threadgroup half4*)(&sm_k[ld_r][ld_c]) = half4(nc_kv4<Q8>(kr, 256, ld_c));
+            *(threadgroup half4*)(&sm_k[ld_r][128u + ld_c]) = half4(nc_kv4<Q8>(kr, 256, 128u + ld_c));
+            *(threadgroup half4*)(&sm_v[ld_r][ld_c]) = half4(nc_kv4<Q8>(vr, 256, ld_c));
+            *(threadgroup half4*)(&sm_v[ld_r][128u + ld_c]) = half4(nc_kv4<Q8>(vr, 256, 128u + ld_c));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint r = 0u; r < count; ++r) {
@@ -2632,6 +2662,11 @@ kernel void nc_dsa_attn_part(device const float* q [[buffer(0)]], device const h
         part_ml[base * 2 + 1] = l;
     }
 }
+
+template [[host_name("nc_dsa_attn_part")]] kernel void nc_dsa_attn_part<false>(device const float*, device const uchar*, device const uchar*,
+    device const int*, device float*, device float*, constant uint&, constant uint&, uint2, uint, uint, uint);
+template [[host_name("nc_dsa_attn_part_q8")]] kernel void nc_dsa_attn_part<true>(device const float*, device const uchar*, device const uchar*,
+    device const int*, device float*, device float*, constant uint&, constant uint&, uint2, uint, uint, uint);
 
 kernel void nc_dsa_attn_merge(device const float* part_acc [[buffer(0)]], device const float* part_ml [[buffer(1)]],
                               device float* att [[buffer(2)]], device float* atth [[buffer(3)]],
