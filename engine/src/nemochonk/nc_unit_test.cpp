@@ -1858,6 +1858,33 @@ static bool test_mxfp4_tc_grouped_parity() {
     return cos_sim > 0.999;
 }
 
+// The picture reader's softmax must run on the GPU in every GPU build (HIP included) and match a CPU softmax.
+static bool test_mmproj_softmax() {
+    const int N = 1000, rows = 8;
+    std::vector<float> h((size_t)N * rows), ref;
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> u(-40.f, 40.f);
+    for (auto& v : h) v = u(rng);
+    ref = h;
+    float* d = nullptr;
+    if (cudaMalloc(&d, h.size() * sizeof(float)) != cudaSuccess) return false;
+    cudaMemcpy(d, h.data(), h.size() * sizeof(float), cudaMemcpyHostToDevice);
+    k_mmproj_softmax_rows<<<rows, 256>>>(d, N, 0.125f);
+    cudaMemcpy(h.data(), d, h.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaFree(d);
+    float worst = 0.f;
+    for (int r = 0; r < rows; ++r) {
+        float* p = ref.data() + (size_t)r * N;
+        float mx = -1e30f, sum = 0.f;
+        for (int j = 0; j < N; ++j) mx = std::max(mx, p[j] * 0.125f);
+        for (int j = 0; j < N; ++j) { p[j] = std::exp(p[j] * 0.125f - mx); sum += p[j]; }
+        for (int j = 0; j < N; ++j) worst = std::max(worst, std::fabs(p[j] / sum - h[(size_t)r * N + j]));
+    }
+    const bool pass = worst < 1e-4f;
+    std::printf("[%s] mmproj softmax kernel vs CPU (N=%d): worst=%.2e\n", pass ? "PASS/CHECK" : "FAIL", N, worst);
+    return pass;
+}
+
 static bool test_mmproj_gguf() {
     NcMmprojEncoder enc;
     std::vector<uint16_t> out;
@@ -1884,6 +1911,19 @@ static bool test_mmproj_gguf() {
         return false;
     }
     bool pass = (toks == 5 && (int)out.size() == 5 * 3072);
+    // A full-size picture must be readable with little free VRAM: the temporaries do not grow with its square.
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    const size_t keep_b = 512ULL << 20;
+    void* ballast = nullptr;
+    if (free_b > keep_b && cudaMalloc(&ballast, free_b - keep_b) != cudaSuccess) ballast = nullptr;
+    std::vector<uint8_t> big((size_t)1600 * 1200 * 3, 128);
+    std::vector<uint16_t> big_out;
+    int big_toks = 0;
+    const bool big_ok = ballast && enc.encode_rgb(big.data(), 1600, 1200, big_out, big_toks, err);
+    if (ballast) cudaFree(ballast);
+    std::printf("[%s] mmproj 1600x1200 with 512 MiB of VRAM free%s%s\n", big_ok ? "PASS/CHECK" : "FAIL", big_ok ? "" : ": ", big_ok ? "" : err.c_str());
+    pass = pass && big_ok;
     std::printf("[%s] mmproj GGUF Pixtral (56x56 -> %d vision tokens, dim=%d)\n",
                 pass ? "PASS/CHECK" : "FAIL", toks, enc.config().projection_dim);
     return pass;
@@ -3183,6 +3223,7 @@ int main() {
     ok &= test_gpu_sampling();
     ok &= test_gumbel_top_draw_clamp();
     ok &= test_mxfp4_tc_grouped_parity();
+    ok &= test_mmproj_softmax();
     ok &= test_mmproj_gguf();
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dense_bf16_prefill_cache();
