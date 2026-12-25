@@ -5717,9 +5717,11 @@ int main(int argc, char** argv) {
     // as without them.  =1: the whole preset, STRATA_GR_RDNA=1 included (it changes the answer: opt-in).  =0 (or STRATA_DEFAULTS=026): none.
     // A setting already in the environment is left as it is.
     const char* rdna2_perf = ::strata::program::RuntimeConfig::value("STRATA_RDNA2_PERF");
+    // #9976, #10052: isolate the two verify forks without losing the other default optimizations.
+    const bool rdna2_inline = rdna2_perf && std::strcmp(rdna2_perf, "inline") == 0;
     const bool rdna2_full = rdna2_perf != nullptr && rdna2_perf[0] != '\0' && std::atoi(rdna2_perf) != 0;
     const bool rdna2_default = (rdna2_perf == nullptr || rdna2_perf[0] == '\0') && !strata::qwen_defaults_026();
-    if (rdna2_full || rdna2_default) {
+    if (rdna2_full || rdna2_default || rdna2_inline) {
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, primary_device) == cudaSuccess &&
             !p.integrated && p.warpSize == 32 &&
@@ -5732,12 +5734,12 @@ int main(int argc, char** argv) {
                 setenv(name, val, 0);
 #endif
             };
-            static const char* const kRdna2Perf[][2] = {
+            const char* const kRdna2Perf[][2] = {
                 {"STRATA_HIP_EXP8", "1"},
                 {"STRATA_GR_RDNA", "1"},
                 {"STRATA_ADAPT_OVERLAP", "1"},
-                {"STRATA_SH_STREAM", "1"},
-                {"STRATA_SIDE_MIXER", "2"},
+                {"STRATA_SH_STREAM", rdna2_inline ? "0" : "1"},
+                {"STRATA_SIDE_MIXER", rdna2_inline ? "0" : "2"},
                 {"STRATA_ROUTE_WIN", "1"},
                 {"STRATA_B6_MMVQ_ROWS", "1"},
                 {"STRATA_Q80_ROWS1", "1"},
@@ -5752,7 +5754,9 @@ int main(int argc, char** argv) {
             // the same text in 10 of 10 runs.  STRATA_SPEC_COST=0 or STRATA_RDNA2_PERF=0 turns it off.
             set_rdna2_default("STRATA_SPEC_COST", "1");
 #endif
-            if (rdna2_full)
+            if (rdna2_inline)
+                std::fprintf(stderr, "strata: RDNA2 perf preset inline (%s, SH_STREAM and SIDE_MIXER default to 0)\n", p.gcnArchName);
+            else if (rdna2_full)
                 std::fprintf(stderr, "strata: RDNA2 perf preset ON (STRATA_RDNA2_PERF=1, %s)\n", p.gcnArchName);
             else
                 std::fprintf(stderr, "strata: RDNA2 perf preset ON without STRATA_GR_RDNA (the %s default; STRATA_RDNA2_PERF=0 turns it off, =1 adds "
