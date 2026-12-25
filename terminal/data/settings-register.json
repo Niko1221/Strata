@@ -6764,6 +6764,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_COMPLEMENT_PIN_GIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 4358,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Windows only. A positive GiB limit maps the hottest whole experts in the resident RAM copy, starting with slots borrowed for prefill. The WDDM shared budget also limits this prefix. The remaining experts use the working-set lock. Unset or 0 keeps the original behavior.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_CONVERT_THREADS",
    "backends": [
     "cuda-hip"
