@@ -532,7 +532,7 @@ int32_t sample_from_logits(const float* logits, int vocab, const SampleOptions& 
     }
     struct Cand { int id; float p; };
     std::vector<Cand> cands;
-    cands.reserve(opts.top_k > 0 ? std::min(opts.top_k, vocab) : 256);
+    cands.reserve(static_cast<size_t>(vocab));
 
     float max_l = logits[0];
     for (int i = 1; i < vocab; ++i) max_l = std::max(max_l, logits[i]);
@@ -691,6 +691,8 @@ struct GlimmerEngine::Impl {
     int kv_splits_t16 = 32;
     bool use_fast_exp2 = false;
     bool disable_tc16 = false;
+    bool use_gpu_sample = false;
+    uint32_t gpu_sample_step = 0;
     bool use_fp8_prefill = false;
     bool use_nvfp4_prefill = true;
     bool use_suffix = true;
@@ -783,6 +785,9 @@ struct GlimmerEngine::Impl {
     int32_t* d_pen_ids = nullptr;
     int32_t* d_pen_cnts = nullptr;
     size_t pen_cap = 0;
+    kernels::BatchSampleParam* d_sample_params = nullptr;
+    int sample_param_cap = 0;
+    PinnedBuf<kernels::BatchSampleParam> h_sample_params;
     std::vector<int32_t> h_pen_rows;
     std::vector<int32_t> h_pen_ids;
     std::vector<int32_t> h_pen_cnts;
@@ -1034,6 +1039,8 @@ struct GlimmerEngine::Impl {
           disable_tc16(opts.disable_tc16 ||
                        (std::getenv("GLIMMER_NO_TC16") != nullptr &&
                         std::atoi(std::getenv("GLIMMER_NO_TC16")) != 0)),
+          use_gpu_sample(std::getenv("GLIMMER_GPU_SAMPLE") != nullptr &&
+                         std::atoi(std::getenv("GLIMMER_GPU_SAMPLE")) != 0),
           draft_offer_k((opts.draft_offer_k == 4 || opts.draft_offer_k == 8 || opts.draft_offer_k == 15)
                             ? opts.draft_offer_k
                             : 15),
@@ -2063,13 +2070,16 @@ struct GlimmerEngine::Impl {
         }
         destroy_captured_graphs();
         h_df_anchor.reset();
-        if (d_pen_rows || d_pen_ids || d_pen_cnts) {
+        if (d_pen_rows || d_pen_ids || d_pen_cnts || d_sample_params) {
             cudaSetDevice(model.num_gpus - 1);
             if (d_pen_rows) { cudaFree(d_pen_rows); d_pen_rows = nullptr; }
             if (d_pen_ids)  { cudaFree(d_pen_ids);  d_pen_ids = nullptr; }
             if (d_pen_cnts) { cudaFree(d_pen_cnts); d_pen_cnts = nullptr; }
+            if (d_sample_params) { cudaFree(d_sample_params); d_sample_params = nullptr; }
             pen_cap = 0;
+            sample_param_cap = 0;
         }
+        h_sample_params.reset();
         host_ffn_pool.reset();
         ev_op0.reset();
         ev_op1.reset();
@@ -3382,6 +3392,19 @@ struct GlimmerEngine::Impl {
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
             return h_out_ids.get()[0];
         }
+        if (use_gpu_sample) {
+            const float inv_temp = 1.0f / std::max(1e-5f, opts.temperature);
+            const uint64_t step_seed = rng();
+            kernels::k_verify_leviathan<<<1, 256, 0, w.stream>>>(
+                w.logits + static_cast<size_t>(row_idx) * static_cast<size_t>(model.cfg.vocab_size),
+                nullptr, nullptr, nullptr, w.argmax_ids, nullptr,
+                model.cfg.vocab_size, inv_temp, opts.top_k, opts.top_p, opts.min_p,
+                step_seed, ++gpu_sample_step);
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.argmax_ids, sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            return h_out_ids.get()[0];
+        }
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
             h_logits.data(),
             w.logits + static_cast<size_t>(row_idx) * static_cast<size_t>(model.cfg.vocab_size),
@@ -4499,6 +4522,45 @@ struct GlimmerEngine::Impl {
                 static_cast<size_t>(B_run) * sizeof(int32_t),
                 cudaMemcpyDeviceToHost, w.stream));
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+        } else if (use_gpu_sample) {
+            const int td = model.num_gpus - 1;
+            auto& tw = ws[td];
+            GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+            for (int i = 0; i < B_run; ++i) {
+                const int s = step_slots[static_cast<size_t>(i)];
+                auto& st = batch_slots_state[static_cast<size_t>(s)];
+                if (st.opts.penalties_active()) {
+                    apply_penalties_gpu(i, 1, st.pen_hist, nullptr, st.opts);
+                }
+            }
+            if (B_run > sample_param_cap) {
+                if (d_sample_params) { cudaFree(d_sample_params); d_sample_params = nullptr; }
+                const int cap = std::max(B_run, std::max(parallel_slots, 16));
+                GLIMMER_CUDA_CHECK(cudaMalloc(&d_sample_params, static_cast<size_t>(cap) * sizeof(kernels::BatchSampleParam)));
+                h_sample_params.alloc(static_cast<size_t>(cap));
+                sample_param_cap = cap;
+            }
+            for (int i = 0; i < B_run; ++i) {
+                const int s = step_slots[static_cast<size_t>(i)];
+                auto& st = batch_slots_state[static_cast<size_t>(s)];
+                auto& p = h_sample_params.get()[i];
+                p.inv_temp = (st.opts.temperature > 0.0f) ? (1.0f / std::max(1e-5f, st.opts.temperature)) : 0.0f;
+                p.top_p = st.opts.top_p;
+                p.min_p = st.opts.min_p;
+                p.top_k = st.opts.top_k;
+                p.seed = (st.opts.temperature > 0.0f) ? st.rng() : 0ULL;
+            }
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                d_sample_params, h_sample_params.get(),
+                static_cast<size_t>(B_run) * sizeof(kernels::BatchSampleParam),
+                cudaMemcpyHostToDevice, tw.stream));
+            kernels::k_sample_batch_gpu<<<static_cast<unsigned>(B_run), 256, 0, tw.stream>>>(
+                tw.logits, d_sample_params, tw.argmax_ids, cfg.vocab_size, ++gpu_sample_step);
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                h_batch_tokens.get(), tw.argmax_ids,
+                static_cast<size_t>(B_run) * sizeof(int32_t),
+                cudaMemcpyDeviceToHost, tw.stream));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(tw.stream));
         } else {
             for (int i = 0; i < B_run; ++i) {
                 const int s = step_slots[static_cast<size_t>(i)];
