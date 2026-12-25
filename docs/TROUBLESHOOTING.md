@@ -80,6 +80,17 @@ Make the downloaded file executable. It may need FUSE 2 (`libfuse2` on Ubuntu 22
 package names vary by distribution). Without FUSE, run the file with `--appimage-extract-and-run`. For a crash log,
 run it with `--save-logs`; see [Logs and bug reports](#logs-and-bug-reports).
 
+**The Linux AppImage selects CUDA when I want to use Intel.**
+On a computer with both NVIDIA and Intel graphics, quit Strata and start the AppImage from your download folder with
+SYCL selected for that launch:
+
+```sh
+STRATA_ENGINE_BACKEND=sycl ./Strata-0.2.34-linux-x86_64.AppImage
+```
+
+To import a compatible SYCL engine archive, choose **I already have the file**. Use the same command whenever you want
+to select SYCL again. See the [Intel Arc guide](INTEL_ARC.md) for supported cards, models and driver requirements.
+
 **Checking what is installed: `strata doctor`.**
 It is a read-only check of the installed engine parts (it changes nothing): which engine and helper files a saved model
 needs, and whether they are there. `strata doctor --live` also asks the computer which graphics cards it sees and compares
