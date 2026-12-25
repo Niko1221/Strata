@@ -32,6 +32,11 @@ class EngineDied(RuntimeError):
     restarts = True        # the engine is gone, so the next request starts it again; False for an error raised while the engine is left running (#3961)
 
 
+class ExpertHelperLost(EngineDied):
+    """strata-nemochonk --rhelper: the expert helper on the other card died or stopped answering, and the engine ended itself.  The tokens it
+    printed before are right, so Service._run goes on with the request on the engine it starts again (once per request)."""
+
+
 class EngineClosing(EngineDied):
     """#6055: the server stopped (or unloaded) the engine under a request it had already accepted, and the engine ended
     that request on the close's STOP before it finished.  The request failed; it did not end by itself: never a

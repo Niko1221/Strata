@@ -1198,6 +1198,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         int top_k = 0;
         int hold_n = -1, hold_id = -1;
         uint64_t seed = 0;
+        uint64_t rng_skip = 0;
         bool has_seed = false;
         bool prefill_only = false;
         std::vector<std::string> image_paths;
@@ -1241,6 +1242,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 const unsigned long long uv = std::strtoull(v.c_str(), &endp, 10);
                 if (endp != v.c_str() && *endp == '\0') { seed = (uint64_t)uv; has_seed = true; }
             }
+            else if (k == "rng_skip") rng_skip = std::strtoull(v.c_str(), nullptr, 10);  // a request that goes on after an engine restart: the draws its tokens so far have used
             else if (k == "prefill") prefill_only = std::atoi(v.c_str()) != 0;
             else if (k == "image") image_paths.push_back(ncx_pct_decode(v));
             else if (k == "head_lora") {
@@ -1277,6 +1279,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         if ((int)ids.size() >= e.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
         std::mt19937_64 rng(has_seed ? seed : strata::nemochonk::nc_random_seed());
+        if (rng_skip > 0 && rng_skip <= (uint64_t)e.max_ctx) rng.discard(rng_skip);  // one draw per sampled token
         if (bgen) {
             if (!image_paths.empty()) { std::printf("ERR images require exclusive GEN\n"); std::fflush(stdout); continue; }
             e.img_active = false;
