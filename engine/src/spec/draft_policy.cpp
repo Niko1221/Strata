@@ -657,9 +657,9 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pa
         declined_[(size_t) bkt] = 0;
         return p;
     }
-    // D3 (#8501): re-probe suffix lookup after 16 consecutive declined offers in this match bucket so an early
+    // D3 (#8501): re-probe suffix lookup after 24 consecutive declined offers in this match bucket so an early
     // prose stretch cannot permanently disable lookup until restart when the session moves to edits/code.
-    if (!fixed_ && lookup_k >= 2 && ++declined_[(size_t) bkt] >= 16) {
+    if (!fixed_ && lookup_k >= 2 && ++declined_[(size_t) bkt] >= 24) {
         const int probe_k = std::min(lookup_k, std::min(7, max_t_ - 1));
         const int probe_t = fit(probe_k + 1);
         if (probe_t > 1) {
