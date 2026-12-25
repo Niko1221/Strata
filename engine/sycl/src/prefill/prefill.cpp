@@ -206,7 +206,7 @@ void experts(const Batch&, int, int64_t, const void*, const void*, const int32_t
 bool native_supported(int, int) { return false; }
 void quantize_act_native(const float*, int64_t, int64_t, void*, void*) {}
 void experts_native(const Batch&, const NativeGeom&, int, int64_t, const void*, const void*, const int32_t*, void*,
-                    float*, void*) {}
+                    float*, void*, bool, bool*) {}
 }  // namespace strata::prefill::fused
 #endif
 

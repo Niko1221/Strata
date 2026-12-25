@@ -4,6 +4,7 @@ namespace strata::kernels {
 
 bool qwen4_sm120_ops_compiled() noexcept { return false; }
 bool qwen4_sm120_ops_enabled() noexcept { return false; }
+void qwen4_sm120_prewarm() noexcept {}
 
 bool qwen4_sm120_try_dense_q8_0(const void*, const void*, float*, int, int, int, void*) noexcept { return false; }
 bool qwen4_sm120_try_dense_q4_k(const void*, const void*, float*, int, int, int, void*) noexcept { return false; }

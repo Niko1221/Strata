@@ -17,6 +17,9 @@ bool qwen4_sm120_ops_compiled() noexcept;
 /// True when running on sm_120/sm_121 AND `STRATA_SM120_QWEN4_OPS=1` (opt-in A/B gate).
 bool qwen4_sm120_ops_enabled() noexcept;
 
+/// Pre-initialize device table and tiny scratch buffer outside CUDA Graph capture.
+void qwen4_sm120_prewarm() noexcept;
+
 /// Try executing a Qwen4 dense Q8_0 projection via `qwen4_sm120.cuh` (M in {1, 4, 8},
 /// exact Qwen4 shapes only). `x_q8_1` is interleaved GGUF Q8_1 (`36 B/32`); returns false
 /// if shape, M, device, or flag does not qualify so the caller falls through cleanly.

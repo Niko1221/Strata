@@ -6137,7 +6137,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
-    if (qwen4_sm120_ops_enabled() &&
+    if (qwen4_sm120_ops_enabled() && !native_q8_0_is_inplace(weights) &&
         qwen4_sm120_try_dense_q8_0(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
         return;
     }

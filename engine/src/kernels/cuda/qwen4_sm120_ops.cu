@@ -70,17 +70,26 @@ struct DevState {
         return ok;
     }
 
-    bool ensure_scratch(size_t blocks) {
+    bool ensure_scratch(size_t blocks, cudaStream_t stream) {
         if (blocks <= scratch_blocks) return true;
+        if (stream != nullptr) {
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            if (cap != cudaStreamCaptureStatusNone) return false;
+        }
         std::lock_guard<std::mutex> lk(scratch_mu);
         if (blocks <= scratch_blocks) return true;
+        const size_t alloc_blocks = blocks < 2048 ? 2048 : blocks;
         if (q_scratch) cudaFree(q_scratch);
         if (meta_scratch) cudaFree(meta_scratch);
         q_scratch = nullptr;
         meta_scratch = nullptr;
         scratch_blocks = 0;
-        if (cudaMalloc(&q_scratch, blocks * 32) != cudaSuccess ||
-            cudaMalloc(&meta_scratch, blocks * sizeof(Q81Meta)) != cudaSuccess) {
+        if (cudaMalloc(&q_scratch, alloc_blocks * 32) != cudaSuccess ||
+            cudaMalloc(&meta_scratch, alloc_blocks * sizeof(Q81Meta)) != cudaSuccess) {
             if (q_scratch) cudaFree(q_scratch);
             if (meta_scratch) cudaFree(meta_scratch);
             q_scratch = nullptr;
@@ -88,7 +97,7 @@ struct DevState {
             (void) cudaGetLastError();
             return false;
         }
-        scratch_blocks = blocks;
+        scratch_blocks = alloc_blocks;
         return true;
     }
 };
@@ -172,8 +181,8 @@ bool try_dense_q81_common(WeightFormat wf, const void* weights, const void* x_q8
     DevState& st = dev_state(d);
     if (!st.init(d)) return false;
     const size_t n_blocks = static_cast<size_t>(ncols) * static_cast<size_t>(n_in / 32);
-    if (!st.ensure_scratch(n_blocks)) return false;
     auto s = static_cast<cudaStream_t>(stream);
+    if (!st.ensure_scratch(n_blocks, s)) return false;
     const int threads = 256;
     const int grid = static_cast<int>((n_blocks + threads - 1) / threads);
     unpack_gguf_q81_kernel<<<grid, threads, 0, s>>>(
@@ -204,6 +213,15 @@ bool qwen4_sm120_ops_enabled() noexcept {
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
     return on;
+}
+
+void qwen4_sm120_prewarm() noexcept {
+    if (!qwen4_sm120_ops_enabled()) return;
+    const int d = cur_device();
+    if (d < 0) return;
+    DevState& st = dev_state(d);
+    if (!st.init(d)) return;
+    (void) st.ensure_scratch(2048, nullptr);
 }
 
 bool qwen4_sm120_try_dense_q8_0(const void* weights, const void* x_q8_1, float* y,
