@@ -29758,6 +29758,7 @@ int main(int argc, char** argv) {
                         const char* p = ::strata::program::RuntimeConfig::value("STRATA_LOGPOS");
                         return p != nullptr ? std::fopen(p, "ab") : nullptr;
                     }();
+                    if (logpos == nullptr && ::strata::program::RuntimeConfig::value("STRATA_LOGPOS") != nullptr) { e = "STRATA_LOGPOS: the file cannot be opened"; return false; }
                     static const int32_t logpos_extra = [] {
                         const char* p = ::strata::program::RuntimeConfig::value("STRATA_LOGPOS_EXTRA");
                         return p != nullptr ? (int32_t) std::atoi(p) : (int32_t) 248046;

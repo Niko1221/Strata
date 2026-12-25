@@ -7669,7 +7669,10 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
         }
         std::fprintf(out, "\n");
     }
-    std::fflush(out);
+    if (std::fflush(out) != 0 || std::ferror(out) != 0) {
+        err = "window_logprobs: the log cannot be written";
+        return false;
+    }
     return true;
 }
 

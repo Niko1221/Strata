@@ -7434,6 +7434,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         static const char* ovr_path = std::getenv("STRATA_DBG_ROUTE_OVERRIDE");
                         if (feat_path != nullptr || ovr_path != nullptr) {
                             static std::FILE* ff = feat_path ? std::fopen(feat_path, "wb") : nullptr;
+                            if (feat_path != nullptr && ff == nullptr) { err = "prefill: STRATA_DBG_FEAT: the file cannot be written"; return false; }
                             static std::vector<bool> featl = [] {
                                 std::vector<bool> r(64, false);
                                 const char* e = std::getenv("STRATA_DBG_FEAT_LAYERS");
@@ -7444,45 +7445,59 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }();
                             static int64_t posl[64] = {};
                             struct Ovr { std::vector<int32_t> ids; std::vector<float> w; };
-                            static std::map<std::pair<int32_t, int32_t>, Ovr> ovr = [] {
+                            // The override file: records of int32 layer, position, T, then T x K int32 ids, then T x K f32 weights. It may
+                            // name only some layers and positions, but a file that cannot be read whole, or a record that cannot be meant
+                            // for this model, is an error: a run must not pass for an overridden one when it is not.
+                            static std::string ovr_bad;
+                            static std::map<std::pair<int32_t, int32_t>, Ovr> ovr = [&] {
                                 std::map<std::pair<int32_t, int32_t>, Ovr> mp;
-                                const char* p = std::getenv("STRATA_DBG_ROUTE_OVERRIDE");
-                                std::FILE* f = p ? std::fopen(p, "rb") : nullptr;
-                                if (f == nullptr) return mp;
+                                if (ovr_path == nullptr) return mp;
+                                std::FILE* f = std::fopen(ovr_path, "rb");
+                                if (f == nullptr) { ovr_bad = "the file cannot be read"; return mp; }
                                 int32_t h[3];
-                                while (std::fread(h, 4, 3, f) == 3) {
+                                size_t got = 0;
+                                while (ovr_bad.empty() && (got = std::fread(h, 1, sizeof h, f)) == sizeof h) {
+                                    if (h[0] < 0 || h[0] >= (int32_t) m.g->n_layers || h[1] < 0 || h[2] <= 0 || h[2] > (1 << 20)) { ovr_bad = "a record with an impossible layer, position or length (a STRATA_DBG_FEAT dump has another format)"; break; }
                                     Ovr o; o.ids.resize((size_t) h[2] * K); o.w.resize((size_t) h[2] * K);
-                                    if (std::fread(o.ids.data(), 4, o.ids.size(), f) != o.ids.size()) break;
-                                    if (std::fread(o.w.data(), 4, o.w.size(), f) != o.w.size()) break;
-                                    mp[{h[0], h[1]}] = std::move(o);
+                                    if (std::fread(o.ids.data(), 4, o.ids.size(), f) != o.ids.size() || std::fread(o.w.data(), 4, o.w.size(), f) != o.w.size()) { ovr_bad = "the last record is cut short (a STRATA_DBG_FEAT dump has another format)"; break; }
+                                    for (int32_t id : o.ids) if (ovr_bad.empty() && (id < 0 || id >= (int32_t) m.g->n_expert)) ovr_bad = "an expert this model does not have (a STRATA_DBG_FEAT dump has another format)";
+                                    for (float x : o.w) if (ovr_bad.empty() && !std::isfinite(x)) ovr_bad = "a weight that is not finite";
+                                    if (ovr_bad.empty() && !mp.emplace(std::make_pair(h[0], h[1]), std::move(o)).second) ovr_bad = "two records for one layer and position";
                                 }
+                                if (ovr_bad.empty() && std::ferror(f) != 0) ovr_bad = "the file could not be read to the end";
+                                if (ovr_bad.empty() && got != 0) ovr_bad = "the last record is cut short";
+                                if (ovr_bad.empty() && mp.empty()) ovr_bad = "no records";
                                 std::fclose(f);
-                                std::fprintf(stderr, "route override: %zu records\n", mp.size());
+                                if (ovr_bad.empty()) std::fprintf(stderr, "route override: %zu records\n", mp.size());
                                 return mp;
                             }();
+                            if (!ovr_bad.empty()) { err = "prefill: STRATA_DBG_ROUTE_OVERRIDE: " + ovr_bad; return false; }
                             const int32_t pos = (int32_t) posl[l & 63];
                             posl[l & 63] += T;
                             cudaStreamSynchronize((cudaStream_t) m.cs);
                             if (ff != nullptr) {
                                 std::vector<int32_t> hid((size_t) T * K); std::vector<float> hw((size_t) T * K);
-                                cudaMemcpy(hid.data(), m.ids, hid.size() * 4, cudaMemcpyDeviceToHost);
-                                cudaMemcpy(hw.data(), m.w, hw.size() * 4, cudaMemcpyDeviceToHost);
+                                bool ok = cudaMemcpy(hid.data(), m.ids, hid.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                                          cudaMemcpy(hw.data(), m.w, hw.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
                                 std::vector<uint16_t> ids16(hid.size()), w16(hw.size());
                                 for (size_t i = 0; i < hid.size(); ++i) { ids16[i] = (uint16_t) hid[i]; const uint32_t b = *(const uint32_t*) &hw[i]; w16[i] = (b & 0x7fffffffu) > 0x7f800000u ? (uint16_t) ((b >> 16) | 64u) : (uint16_t) ((b + 0x8000u) >> 16); }
                                 const int32_t hd[4] = {(int32_t) l, pos, (int32_t) T, featl[(size_t) (l & 63)] ? 1 : 0};
-                                std::fwrite(hd, 4, 4, ff);
-                                std::fwrite(ids16.data(), 2, ids16.size(), ff);
-                                std::fwrite(w16.data(), 2, w16.size(), ff);   // bf16 weights
+                                ok = ok && std::fwrite(hd, 4, 4, ff) == 4 && std::fwrite(ids16.data(), 2, ids16.size(), ff) == ids16.size() &&
+                                     std::fwrite(w16.data(), 2, w16.size(), ff) == w16.size();   // bf16 weights
                                 if (hd[3]) {
                                     std::vector<uint16_t> hx((size_t) T * N);
-                                    cudaMemcpy(hx.data(), m.mixed_bf, hx.size() * 2, cudaMemcpyDeviceToHost);
-                                    std::fwrite(hx.data(), 2, hx.size(), ff);
+                                    ok = ok && cudaMemcpy(hx.data(), m.mixed_bf, hx.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess && std::fwrite(hx.data(), 2, hx.size(), ff) == hx.size();
                                 }
+                                if (!ok || std::fflush(ff) != 0) { err = "prefill: STRATA_DBG_FEAT: the record cannot be written"; return false; }
                             }
                             auto it = ovr.find({(int32_t) l, pos});
                             if (it != ovr.end() && (int64_t) it->second.ids.size() == T * K) {
-                                cudaMemcpy(m.ids, it->second.ids.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice);
-                                cudaMemcpy(m.w, it->second.w.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice);
+                                if (cudaMemcpy(m.ids, it->second.ids.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+                                    cudaMemcpy(m.w, it->second.w.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "prefill: STRATA_DBG_ROUTE_OVERRIDE: the record cannot be copied"; return false; }
+                            } else if (it != ovr.end()) {
+                                err = "prefill: STRATA_DBG_ROUTE_OVERRIDE: SIZE MISMATCH at layer " + std::to_string(l) + ", position " + std::to_string(pos) + ": the record has " +
+                                      std::to_string(it->second.ids.size() / K) + " tokens, the chunk " + std::to_string(T);
+                                return false;
                             }
                         }
                     }
