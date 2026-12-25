@@ -75,6 +75,37 @@ file that holds `per_layer_token_embd.weight`), not shard 1.
 
 The expert profile is a uniform 40 x 256 ranking (the pack's table; `tools/make_profile.py --no-base --n-layer 40 --n-expert 256`).
 
+### A ranked profile for the q4_lite pack
+
+The pack's table is uniform (every (layer, expert) pair of the 40 x 256 grid, interleaved across the layers), so on a
+card that holds only part of the pairs the top of the ranking is arbitrary.  Rank it by routing frequency instead:
+`--dump-routing FILE` writes every layer and position's routed ids and weights during one serve run, and
+`tools/make_profile.py` turns the trace into a profile.
+
+```sh
+# 1. one serve run with --dump-routing trace.bin over a few prompts typical of your work (plus one long document)
+# 2. traces first, the uniform table fills the rest; --base must be a 40 x 256 profile (the shipped
+#    data/expert-profile.bin is 48 x 512 and is refused for a 40 x 256 model, so pass the pack's table)
+python terminal/tools/make_profile.py trace.bin --reorder --base expert-profile.bin \
+    --n-layer 40 --n-expert 256 --out expert-profile-ranked.bin
+# 3. point --expert-profile at expert-profile-ranked.bin
+```
+
+Measured on one MI50 16 GB (ROCm 7.14, Qwen4-35B-A3B GSQ-RCO Q4_K_S, engine 0.1.94, `--expert-cache 10240` -> 7,363
+slots of 11.32 GiB, `--kv int8 --kv-resident 4096`, `--prefill 4096`, `--spec 6`).  The trace held 153,560 records
+(1,228,480 routed decisions, 9,980 distinct pairs, 11 MB):
+
+| | uniform table | ranked profile |
+| --- | ---: | ---: |
+| trace decisions inside the top 7,363 ranked pairs | 71.7 % | 97.2 % |
+| decode expert cache hit rate (the engine's per-request line) | 93.4-98.9 % | 99.1-99.5 % |
+| short prompt, 300 tokens (runs 1 / 2) | 80.8 / 83.3 tok/s | 90.5 / 93.2 tok/s (+11-12 %) |
+| 8K-token prompt | 1,157 tok/s | 1,122 tok/s (flat within run noise) |
+
+The decode comparison is from the tuning session: the uniform arm ran with `--kv-resident 16384` (7,265 slots) and the
+ranked arm with `--kv-resident 4096` (7,363 slots).  The coverage numbers are computed from the trace and the two
+profiles (the share of routed decisions whose (layer, expert) pair sits in the first 7,363 pairs).
+
 ## 4. Measured
 
 3x V100-PCIE-16GB, layer split 12/14/14 (0-11, 12-25, 26-39), `--kv fp16`, `--prefill 4096`, Q4_K_M.
