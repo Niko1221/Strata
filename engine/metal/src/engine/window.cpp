@@ -17,6 +17,7 @@
 #include "resource_path.h"
 #include "ref_quant.h"
 #include "arena_budget.h"
+#include "sysmem.h"
 #include "prompt_v6_types.h"
 #include "ple_conv_kw.h"
 #include "stream.h"
@@ -3270,21 +3271,6 @@ std::string g_expert_profile;
 std::string g_expert_profile_save;
 int g_vram_reserve_mib = 0;
 bool g_vram_reserve_given = false;
-// What the process holds now, all of it (task_info TASK_VM_INFO): phys_footprint is its anonymous + wired + compressed memory
-// (not the clean file pages it only maps), resident_size is the RSS (those pages too).  Bytes; 0 when the call fails.
-struct ProcMem {
-    double footprint = 0, rss = 0;
-};
-ProcMem proc_mem() {
-    task_vm_info_data_t ti;
-    mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
-    ProcMem r;
-    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t) &ti, &cnt) == KERN_SUCCESS) {
-        r.footprint = (double) ti.phys_footprint;
-        r.rss = (double) ti.resident_size;
-    }
-    return r;
-}
 void stream_atexit() {
     if (g_stream_window) {
         g_stream_window->stream_save_profile();
@@ -3319,18 +3305,7 @@ bool Window::stream_arena(std::string& err) {
                      (fp0 - proc_mem().footprint) / 1e9, now_ms() - t0);
     }
     const double used = (double) cx_->allocated();
-    // what macOS gives now without paging anything out (arena_avail: free, purgeable, the clean file cache; not other
-    // programs' inactive memory, freed only by compressing or swapping it)
-    auto avail_now = [&]() -> double {
-        vm_statistics64_data_t vs;
-        mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
-        if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &cnt) == KERN_SUCCESS) {
-            const double pg = (double) vm_page_size;
-            return arena_avail(vs.free_count * pg, vs.purgeable_count * pg, vs.inactive_count * pg, vs.speculative_count * pg,
-                               vs.external_page_count * pg);
-        }
-        return (double) phys - (double) cx_->allocated();
-    };
+    auto avail_now = [&]() { return sys_avail((double) phys - (double) cx_->allocated()); };
     ArenaMem am;   // arena_budget.h: the rule, testable
     am.phys = (double) phys;
     am.working_set = std::min((double) cx_->recommended_working_set(), ws_cap);
@@ -3429,17 +3404,9 @@ bool Window::stream_refill() {
     if (!st_) return resident_refill();
     if (!arena_mem_valid_) return st_->refill();
     const ArenaMem am = arena_mem_;
-    auto avail_now = [&]() -> double {
-        vm_statistics64_data_t vs;
-        mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
-        if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &cnt) == KERN_SUCCESS) {
-            const double pg = (double) vm_page_size;
-            return arena_avail(vs.free_count * pg, vs.purgeable_count * pg, vs.inactive_count * pg, vs.speculative_count * pg,
-                               vs.external_page_count * pg);
-        }
-        return am.phys - (double) cx_->allocated();
-    };
-    return st_->refill([&](uint64_t step) { return arena_grow(am, avail_now(), (double) step, 0.0); });
+    return st_->refill([&](uint64_t step) {
+        return arena_grow(am, sys_avail(am.phys - (double) cx_->allocated()), (double) step, 0.0);
+    });
 }
 
 void Window::logpos(int Tn, const int32_t* tokens, int64_t pos0, bool head) {
