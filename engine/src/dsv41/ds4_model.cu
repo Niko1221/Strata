@@ -12267,7 +12267,7 @@ struct Model::Impl {
             ext_to_ring(c.ext, l.win, p0, g.win, T, HD, s, nullptr);
         }
         const uint8_t* ckv = nullptr;
-        const long long ss = (long long) o.max_context + 64;
+        long long ss = (long long) o.max_context + 64;
         if (l.ratio > 0) {
             Src& sr = srcs[(size_t) l.src];
             const int R = l.ratio;
@@ -12315,6 +12315,51 @@ struct Model::Impl {
                     fi.pdst_stride = (long long) ik_rb();
                     finish(c.ikr, ng, g.ix_hd, g.ix_hd, fi, s);
                 }
+                // Dynamically pack ss to the chunk's active score width and widen c.AI inside the existing c.scores
+                // budget (reusing dead c.q / c.o for c.iq / c.bm before attention runs, disjoint from FFN scratch).
+                struct AiScope {
+                    Chunk& c;
+                    int saved_ai;
+                    float* saved_iq;
+                    float* saved_bm;
+                    AiScope(Chunk& ch, long long& ss_ref, int T_chunk, int clen, bool active, bool uses_cand,
+                            bool cand_src, int cand_topk, int cand_blk, int ix_heads, int ix_hd, size_t bm_str)
+                        : c(ch), saved_ai(ch.AI), saved_iq(ch.iq), saved_bm(ch.bm) {
+                        if (!active || saved_ai <= 0 || clen <= 0 || ix_heads <= 0 || ix_hd <= 0) return;
+                        const size_t ss_orig = (size_t) ss_ref;
+                        const size_t scores_cap = (size_t) saved_ai * ss_orig;
+                        const size_t cand_cap = (size_t) std::max(1, cand_topk) * (size_t) std::max(1, cand_blk);
+                        const bool cand_active = uses_cand && cand_topk > 0 && cand_blk > 0;
+                        const size_t n_eff = cand_active ? std::min<size_t>((size_t) clen, cand_cap) : (size_t) clen;
+                        const size_t ss_eff = std::min(ss_orig, ((std::max<size_t>(1, n_eff) + 63u) / 64u) * 64u);
+                        if (ss_eff == 0) return;
+                        ss_ref = (long long) ss_eff;
+                        if (T_chunk <= saved_ai) return;
+                        size_t max_ai = scores_cap / ss_eff;
+                        const size_t iq_row = (size_t) ix_heads * (size_t) ix_hd;
+                        const size_t q_cap = (c.q != nullptr && c.o != nullptr && c.A > 0 && c.HQ > 0)
+                                                 ? (size_t) c.A * (size_t) c.HQ
+                                                 : 0u;
+                        const bool use_qo = (q_cap >= (size_t) (saved_ai + 1) * iq_row) &&
+                                            (!cand_src || (bm_str > 0 && q_cap >= (size_t) (saved_ai + 1) * bm_str));
+                        if (!use_qo) return;
+                        max_ai = std::min(max_ai, q_cap / iq_row);
+                        if (cand_src) max_ai = std::min(max_ai, q_cap / bm_str);
+                        max_ai = std::min<size_t>(max_ai, (size_t) T_chunk);
+                        const int new_ai =
+                            (max_ai < (size_t) T_chunk) ? (int) ((max_ai / 32u) * 32u) : (int) max_ai;
+                        if (new_ai <= saved_ai) return;
+                        c.AI = new_ai;
+                        c.iq = c.q;
+                        if (cand_src) c.bm = c.o;
+                    }
+                    ~AiScope() {
+                        c.AI = saved_ai;
+                        c.iq = saved_iq;
+                        c.bm = saved_bm;
+                    }
+                } ai_scope(c, ss, T, clen_max, clen_max > 0 && !kv_only, l.uses_cand, l.cand_src, g.cand_topk,
+                           g.cand_blk, g.ix_heads, g.ix_hd, bm_stride());
                 if (clen_max > 0 && !kv_only) {
                     if (!gemm_f16w(c, l.i_wproj, g.ix_heads, D, c.x16, D, T,
                                    1.0f / std::sqrt((float) g.ix_hd) / std::sqrt((float) g.ix_heads), c.iw, 64, err))
