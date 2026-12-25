@@ -44,6 +44,24 @@ struct Blas {
 
 int blocks(int size) { return (size + threads - 1) / threads; }
 
+__global__ void q8_0_to_half(const unsigned char* src, __half* dst, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int blk = i >> 5;
+    int off = i & 31;
+    const unsigned char* p = src + size_t(blk) * 34;
+    unsigned short dh = static_cast<unsigned short>(p[0] | (unsigned(p[1]) << 8));
+    float d = __half2float(__ushort_as_half(dh));
+    int8_t q = static_cast<int8_t>(p[2 + off]);
+    dst[i] = __float2half_rn(d * static_cast<float>(q));
+}
+
+template <class T>
+__global__ void to_float(const T* src, float* dst, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = static_cast<float>(src[i]);
+}
+
 // A probe validates each operand's shape, storage and file extent before starting CUDA.
 struct Weights {
     GgufFile file;
@@ -85,10 +103,20 @@ struct Weights {
 
         auto tensor = [&](const std::string& name, std::vector<uint64_t> dims, bool matrix = false) {
             auto t = file.find(name);
-            if (!t || t->shape != dims || (t->type != 0 && !(matrix && (t->type == 1 || t->type == 30))))
+            auto shape_match = [&]() {
+                if (!t) return false;
+                auto s = t->shape;
+                while (s.size() > dims.size() && s.back() == 1) s.pop_back();
+                return s == dims;
+            };
+            const int n = t ? static_cast<int>(t->elements()) : 0;
+            const bool type_ok = t && (t->type == 0 || t->type == 1 || t->type == 30 ||
+                                       (matrix && t->type == 8 && (n % 32 == 0)));
+            if (!shape_match() || !type_ok)
                 throw std::runtime_error("missing or incompatible mmproj tensor: " + name);
-            int n = static_cast<int>(t->elements());
-            size_t bytes = size_t(n) * (t->type == 0 ? 4 : 2);
+            size_t bytes = t->type == 0 ? size_t(n) * 4
+                         : t->type == 8 ? size_t(n / 32) * 34
+                                        : size_t(n) * 2;
             auto start = file.data_start(), size = file.file_size();
             if (start > size || t->offset > size - start || bytes > size - start - t->offset)
                 throw std::runtime_error("truncated mmproj tensor: " + name);
@@ -97,7 +125,17 @@ struct Weights {
             auto src = file.tensor_data(*t);
             if (!matrix) {
                 auto dst = std::make_unique<Buffer<float>>(n);
-                dst->upload(reinterpret_cast<const float*>(src), n);
+                if (t->type == 0) {
+                    dst->upload(reinterpret_cast<const float*>(src), n);
+                } else {
+                    Buffer<unsigned char> raw(bytes);
+                    raw.upload(src, bytes);
+                    if (t->type == 1)
+                        to_float<<<blocks(n), threads>>>(reinterpret_cast<const __half*>(raw.ptr), dst->ptr, n);
+                    else
+                        to_float<<<blocks(n), threads>>>(reinterpret_cast<const __nv_bfloat16*>(raw.ptr), dst->ptr, n);
+                    check(cudaGetLastError());
+                }
                 vectors.emplace(name, std::move(dst));
             } else {
                 auto dst = std::make_unique<Buffer<__half>>(n);
@@ -108,6 +146,8 @@ struct Weights {
                     raw.upload(src, bytes);
                     if (t->type == 0)
                         as_half<<<blocks(n), threads>>>(reinterpret_cast<const float*>(raw.ptr), dst->ptr, n);
+                    else if (t->type == 8)
+                        q8_0_to_half<<<blocks(n), threads>>>(raw.ptr, dst->ptr, n);
                     else
                         as_half<<<blocks(n), threads>>>(reinterpret_cast<const __nv_bfloat16*>(raw.ptr), dst->ptr,
                                                         n);
