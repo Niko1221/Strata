@@ -677,208 +677,7 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
     return true;
 }
 
-// Tekken reserves ids < 1000 for control tokens, but only the named ones in
-// tokenizer-serve/vocab.json are ever legitimate output. The rest are unnamed
-// <SPECIAL_n> placeholders: sampling them self-reinforces into garbage, so they
-// are never samplable (sampled or greedy). Allowlist = named ids from vocab.json.
-static bool ncx_forbidden_special(int id) {
-    if (id < 0 || id >= 1000) return false;
-    switch (id) {
-        case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 8:
-        case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16:
-        case 17: case 18: case 19: case 24: case 25: case 32: case 33: case 34:
-        case 35: case 36: case 37:
-            return false;
-        default:
-            return true;
-    }
-}
-
-// host sampler over the top candidates of one logits row (temperature, top_k, top_p, min_p)
-static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
-    const int NC = 512;
-    auto safe_lg = [&](int id) -> float {
-        if (ncx_forbidden_special(id)) return -1e30f;
-        const float v = lg[(size_t)id];
-        return std::isfinite(v) ? v : -1e30f;
-    };
-    std::vector<int> idx(lg.size());
-    for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int)i;
-    std::partial_sort(idx.begin(), idx.begin() + NC, idx.end(), [&](int a, int b) { return safe_lg(a) > safe_lg(b); });
-    int n = NC;
-    if (top_k > 0) n = std::min(n, top_k);
-    std::vector<double> p((size_t)n);
-    const double mx = safe_lg(idx[0]);
-    double sum = 0;
-    for (int i = 0; i < n; ++i) { p[(size_t)i] = std::exp((safe_lg(idx[(size_t)i]) - mx) / temp); sum += p[(size_t)i]; }
-    if (!(sum > 0.0) || !std::isfinite(sum)) return idx[0];
-    for (auto& v : p) v /= sum;
-    int keep = n;
-    if (min_p > 0) { for (int i = 0; i < n; ++i) if (p[(size_t)i] < min_p * p[0]) { keep = i; break; } }
-    if (top_p < 1.0f) { double c = 0; for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (c >= top_p) { keep = i + 1; break; } } }
-    double tot = 0;
-    for (int i = 0; i < keep; ++i) tot += p[(size_t)i];
-    if (!(tot > 0.0) || !std::isfinite(tot)) return idx[0];
-    double r = std::uniform_real_distribution<double>(0.0, tot)(rng), c = 0;
-    for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (r <= c) return idx[(size_t)i]; }
-    return idx[0];
-}
-
-static int ncx_sample_cands(ncx::LogitCand* cands, int cnt, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
-    {  // Drop unnamed <SPECIAL_n> placeholders before any sampling math.
-        int w = 0;
-        for (int r = 0; r < cnt; ++r) if (!ncx_forbidden_special(cands[r].id)) cands[w++] = cands[r];
-        cnt = w;
-        if (cnt == 0) return -1;  // every surviving candidate was a placeholder: caller must fall back to the full row
-    }
-    const int NC = 512;
-    const int n_sort = std::min(cnt, (top_k > 0 ? std::min(NC, top_k) : NC));
-    if (cnt > n_sort) {
-        std::partial_sort(cands, cands + n_sort, cands + cnt, [](const ncx::LogitCand& a, const ncx::LogitCand& b) {
-            return a.val > b.val || (a.val == b.val && a.id < b.id);
-        });
-    } else {
-        std::sort(cands, cands + cnt, [](const ncx::LogitCand& a, const ncx::LogitCand& b) {
-            return a.val > b.val || (a.val == b.val && a.id < b.id);
-        });
-    }
-    const int n = n_sort;
-    double p[512];
-    const double mx = cands[0].val;
-    double sum = 0.0;
-    for (int i = 0; i < n; ++i) { p[i] = std::exp((cands[i].val - mx) / temp); sum += p[i]; }
-    if (!(sum > 0.0) || !std::isfinite(sum)) return cands[0].id;
-    for (int i = 0; i < n; ++i) p[i] /= sum;
-    int keep = n;
-    if (min_p > 0.f) { for (int i = 0; i < n; ++i) if (p[i] < (double)min_p * p[0]) { keep = i; break; } }
-    if (keep < 1) keep = 1;
-    if (top_p < 1.0f) { double c = 0.0; for (int i = 0; i < keep; ++i) { c += p[i]; if (c >= (double)top_p) { keep = i + 1; break; } } }
-    double tot = 0.0;
-    for (int i = 0; i < keep; ++i) tot += p[i];
-    if (!(tot > 0.0) || !std::isfinite(tot)) return cands[0].id;
-    double r = std::uniform_real_distribution<double>(0.0, tot)(rng), c = 0.0;
-    for (int i = 0; i < keep; ++i) { c += p[i]; if (r <= c) return cands[i].id; }
-    return cands[0].id;
-}
-
-// GPU-side logit filter (#10659): runs atomics strictly in device VRAM (portable across CUDA & HIP/WDDM) and
-// transfers only the surviving candidates instead of 1 MiB + 262k host partial_sort. Falls back losslessly to host on overflow.
-static int ncx_sample_gpu_ptr(Engine& e, const float* d_row_logits, std::vector<float>& row, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
-    static const bool gpu_sample_on = !std::getenv("NCX_GPU_SAMPLE") || std::atoi(std::getenv("NCX_GPU_SAMPLE")) != 0;
-    static constexpr int MAX_CAND = 2048;
-    static int32_t* h_cnt = nullptr;
-    static int32_t* d_cnt = nullptr;
-    static ncx::LogitCand* h_cands = nullptr;
-    static ncx::LogitCand* d_cands = nullptr;
-    static uint32_t* d_hist = nullptr;
-    static float* d_cut = nullptr;
-    static bool init_ok = false, init_done = false;
-    if (gpu_sample_on && !init_done) {
-        init_done = true;
-        if (cudaMallocHost((void**)&h_cnt, 64) == cudaSuccess &&
-            cudaMalloc((void**)&d_cnt, sizeof(int32_t)) == cudaSuccess &&
-            cudaMallocHost((void**)&h_cands, (size_t)MAX_CAND * sizeof(ncx::LogitCand)) == cudaSuccess &&
-            cudaMalloc((void**)&d_cands, (size_t)MAX_CAND * sizeof(ncx::LogitCand)) == cudaSuccess &&
-            cudaMalloc((void**)&d_hist, 256u * sizeof(uint32_t)) == cudaSuccess &&
-            cudaMalloc((void**)&d_cut, sizeof(float)) == cudaSuccess) {
-            init_ok = true;
-        } else {
-            (void)cudaGetLastError();
-        }
-    }
-    if (gpu_sample_on && init_ok) {
-        nc_argmax_f32(d_row_logits, VOCAB, e.d_amax_id, e.d_amax_val, e.st);
-        const float minp_off = (min_p > 0.f) ? (temp * std::log(min_p) - 1e-4f) : -1e30f;
-        const float offset = (top_p >= 1.0f && min_p > 0.f)
-            ? minp_off
-            : (min_p > 0.f ? std::min(minp_off, -16.0f * temp) : -16.0f * temp);
-        CK(cudaMemsetAsync(d_cnt, 0, sizeof(int32_t), e.st));
-        ncx::launch_filter_logits(d_row_logits, VOCAB, e.d_amax_val, offset, d_cnt, d_cands, MAX_CAND, e.st,
-                                  top_k, d_hist, d_cut);
-        CK(cudaMemcpyAsync(h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, e.st));
-        CK(cudaStreamSynchronize(e.st));
-        const int cnt = (int)*h_cnt;
-        if (cnt > 0 && cnt <= MAX_CAND) {
-            CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)cnt * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
-            CK(cudaStreamSynchronize(e.st));
-            int picked = ncx_sample_cands(h_cands, cnt, temp, top_p, min_p, top_k, rng);
-            if (picked >= 0) return picked;
-            // All surviving candidates were placeholders: fall through to the
-            // full-row host sampler below (it masks forbidden ids itself).
-        }
-    }
-    CK(cudaMemcpy(row.data(), d_row_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
-    return ncx_sample(row, temp, top_p, min_p, top_k, rng);
-}
-
-static int ncx_sample_gpu(Engine& e, std::vector<float>& row, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
-    return ncx_sample_gpu_ptr(e, e.d_logits, row, temp, top_p, min_p, top_k, rng);
-}
-
-// P20: Single-sync multi-row batched GPU logit filter for sampled speculative verify windows (R <= 8).
-// Copies cnt[0..R-1] + first FAST_CAND=256 candidates per row (~16 KiB total) before ONE cudaStreamSynchronize.
-// Any rare row with >256 surviving candidates falls back cleanly to exact ncx_sample_gpu_ptr (100% lossless bit-exact).
-struct NcxBatchSampler {
-    static constexpr int MAX_ROWS = 8;
-    static constexpr int FAST_CAND = 256;
-    float* d_max = nullptr;
-    int32_t* d_cnt = nullptr;
-    int32_t* h_cnt = nullptr;
-    ncx::LogitCand* d_cands = nullptr;
-    ncx::LogitCand* h_cands = nullptr;
-    uint32_t* d_hists = nullptr;
-    float* d_cuts = nullptr;
-    bool init_done = false, init_ok = false;
-    int prepared_rows = 0;
-
-    bool ensure() {
-        if (init_done) return init_ok;
-        init_done = true;
-        if (cudaMalloc((void**)&d_max, MAX_ROWS * sizeof(float)) == cudaSuccess &&
-            cudaMalloc((void**)&d_cnt, MAX_ROWS * sizeof(int32_t)) == cudaSuccess &&
-            cudaMallocHost((void**)&h_cnt, MAX_ROWS * sizeof(int32_t)) == cudaSuccess &&
-            cudaMalloc((void**)&d_cands, (size_t)MAX_ROWS * FAST_CAND * sizeof(ncx::LogitCand)) == cudaSuccess &&
-            cudaMallocHost((void**)&h_cands, (size_t)MAX_ROWS * FAST_CAND * sizeof(ncx::LogitCand)) == cudaSuccess &&
-            cudaMalloc((void**)&d_hists, (size_t)MAX_ROWS * 256u * sizeof(uint32_t)) == cudaSuccess &&
-            cudaMalloc((void**)&d_cuts, MAX_ROWS * sizeof(float)) == cudaSuccess) {
-            init_ok = true;
-        } else {
-            (void)cudaGetLastError();
-        }
-        return init_ok;
-    }
-
-    void prepare(Engine& e, int n_rows, float temp, float top_p, float min_p, int top_k) {
-        static const bool batch_on = (!std::getenv("NCX_GPU_SAMPLE") || std::atoi(std::getenv("NCX_GPU_SAMPLE")) != 0) &&
-                                     (!std::getenv("NCX_BATCH_SAMPLE") || std::atoi(std::getenv("NCX_BATCH_SAMPLE")) != 0);
-        prepared_rows = 0;
-        if (!batch_on || n_rows <= 1 || n_rows > MAX_ROWS || !ensure()) return;
-        const float minp_off = (min_p > 0.f) ? (temp * std::log(min_p) - 1e-4f) : -1e30f;
-        const float offset = (top_p >= 1.0f && min_p > 0.f)
-            ? minp_off
-            : (min_p > 0.f ? std::min(minp_off, -16.0f * temp) : -16.0f * temp);
-        ncx::launch_filter_logits_batch(e.d_logits, n_rows, VOCAB, offset, d_max, d_cnt, d_cands, FAST_CAND, e.st,
-                                        top_k, d_hists, d_cuts);
-        CK(cudaMemcpyAsync(h_cnt, d_cnt, (size_t)n_rows * sizeof(int32_t), cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)n_rows * FAST_CAND * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
-        CK(cudaStreamSynchronize(e.st));
-        prepared_rows = n_rows;
-    }
-
-    int sample_row(Engine& e, int r, std::vector<float>& row, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
-        if (r >= 0 && r < prepared_rows) {
-            const int cnt = (int)h_cnt[r];
-            h_cnt[r] = -1;  // consume once; never allow stale reuse across cycles
-            if (cnt > 0 && cnt <= FAST_CAND) {
-                int picked = ncx_sample_cands(h_cands + (size_t)r * FAST_CAND, cnt, temp, top_p, min_p, top_k, rng);
-                if (picked >= 0) return picked;
-                // All surviving candidates were placeholders: fall back to the
-                // single-row path, which re-filters the full row.
-            }
-        }
-        return ncx_sample_gpu_ptr(e, e.d_logits + (size_t)r * VOCAB, row, temp, top_p, min_p, top_k, rng);
-    }
-};
+// ncx_forbidden_special, ncx_sample, ncx_sample_cands, ncx_sample_gpu_ptr, ncx_sample_gpu, and NcxBatchSampler live in ncx_spec2.inc (shared by spec2 and serve)
 
 static std::string ncx_pct_decode(const std::string& s) {
     std::string o;
@@ -1771,9 +1570,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         unsigned long long mtp_drafted = 0, mtp_accepted = 0, mtp_used = 0, mtp_cycles = 0, mtp_emitted = 0;
         unsigned long long wide_cycles = 0;
         int wide_max_t_used = 0;
-        // Speculative decode: lossless Target Direct Sample Match for sampled requests when enabled by arch default or NCX_SPEC_SAMPLED=1.
-        // Lossless: each verified row calls the exact same target sampler/RNG as plain decode and stops at the first mismatch.
-        if (g_serve_spec && (temp <= 0.f || e.acfg.spec_sampled)) {
+        // Speculative decode: lossless Target Direct Sample Match for sampled requests when enabled by arch default,
+        // NCX_SPEC_SAMPLED=1, or --draft-tree / NCX_DRAFT_TREE > 0 (unless NCX_SPEC_SAMPLED=0).
+        const char* spec_sampled_env = std::getenv("NCX_SPEC_SAMPLED");
+        const bool spec_sampled_on = spec_sampled_env ? (std::atoi(spec_sampled_env) != 0)
+                                                      : (e.acfg.spec_sampled || (g_spec_tree_cfg.enabled() && e.tree_kv_compatible()));
+        Spec2* active_spec = nullptr;
+        if (g_serve_spec && (temp <= 0.f || spec_sampled_on)) {
             static Spec2* sp_greedy = nullptr;   // keep greedy and sampled cost/acceptance calibration separate
             static Spec2* sp_sampled = nullptr;
             static float last_sampled_temp = -1.f;
@@ -1781,6 +1584,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (!sp_slot) sp_slot = new Spec2(e);
             Spec2& S = *sp_slot;
             S.cfg.mtp_gate = temp > 0.f ? e.acfg.spec_gate_sampled : e.acfg.spec_gate;
+            active_spec = &S;
             if (temp > 0.f) {
                 if (last_sampled_temp > 0.f && std::fabs(temp - last_sampled_temp) > 0.15f) {
                     S.mtp_rate_ratio = 1.0;
@@ -1859,7 +1663,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                     }
                 }
                 bool stop = false;
-                const int n = spec2_cycle(S, y, step_budget, emitted, stop, row_sampler, prepare_sampler);
+                const int n = (g_spec_tree_cfg.enabled() && e.tree_kv_compatible())
+                    ? spec2_cycle_tree(S, y, step_budget, emitted, stop, temp > 0.f, prepare_sampler, row_sampler)
+                    : spec2_cycle(S, y, step_budget, emitted, stop, row_sampler, prepare_sampler);
                 live.push_back(y);  // y was fed
                 for (int i = 0; i + 1 < n; ++i) live.push_back(emitted[(size_t)i]);  // so were the accepted drafts; the last emitted token is not fed yet
                 for (int i = 0; i < n; ++i) {
@@ -1927,6 +1733,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                          (unsigned long long)(e.tier.cpu_short_layers - cs_l0),
                          (unsigned long long)(e.tier.cpu_short_experts - cs_e0),
                          (unsigned long long)(e.tier.cpu_short_pairs - cs_p0));
+        if (g_spec_tree_cfg.stats && active_spec != nullptr) {
+            const double tps = tg_ms > 0.0 ? ((double)gen_cnt / (tg_ms * 1e-3)) : 0.0;
+            const std::string js = active_spec->telem.to_json(tps, pp_ms, g_spec_tree_cfg.mode, temp > 0.f);
+            std::fprintf(stderr, "[SPEC_STATS] %s\n", js.c_str());
+        }
         std::fflush(stdout);
     }
     rd.detach();
