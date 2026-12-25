@@ -812,16 +812,7 @@ static void launch_bmg_residual_6656(sycl::queue& q, float* res, const float* br
                     it.barrier(sycl::access::fence_space::local_space);
                     return float(sums[base]);
                 };
-                float old[Count], post[Count], next[Count], value[Count];
-                if constexpr (!Bf16) {
-#pragma unroll
-                    for (int j = 0; j < Count; ++j) {
-                        const int i = tid + j * WG;
-                        old[j] = res[row + i];
-                        post[j] = post_w[i];
-                        next[j] = next_w[i];
-                    }
-                }
+                float value[Count];
                 float bsum = 0.0f;
 #pragma unroll
                 for (int j = 0; j < Count; ++j) {
@@ -832,23 +823,19 @@ static void launch_bmg_residual_6656(sycl::queue& q, float* res, const float* br
                 float rsum = 0.0f;
 #pragma unroll
                 for (int j = 0; j < Count; ++j) {
-                    if constexpr (Bf16) {
-                        const int i = tid + j * WG;
-                        value[j] = res[row + i] + value[j] * binv * post_w[i];
-                    } else {
-                        value[j] = old[j] + value[j] * binv * post[j];
-                    }
-                    res[row + tid + j * WG] = value[j];
+                    const int i = tid + j * WG;
+                    value[j] = res[row + i] + value[j] * binv * post_w[i];
+                    res[row + i] = value[j];
                     rsum = sycl::fma(value[j], value[j], rsum);
                 }
                 const float rinv = inv_rms(rsum, pre_eps, 8);
 #pragma unroll
                 for (int j = 0; j < Count; ++j) {
+                    const int i = tid + j * WG;
                     if constexpr (Bf16) {
-                        const int i = tid + j * WG;
                         dst[row + i] = f32_to_bf16_bits_dev(value[j] * rinv * next_w[i]);
                     } else {
-                        dst[row + tid + j * WG] = value[j] * rinv * next[j];
+                        dst[row + i] = value[j] * rinv * next_w[i];
                     }
                 }
         });
@@ -1484,7 +1471,7 @@ void launch_bmg_split_fp16(sycl::queue& q, const float* q_buf, const void* cache
 #if GLIMMER_HAVE_GRF_PROP
     auto props = [] {
         namespace xp = sycl::ext::oneapi::experimental;
-        if constexpr (Batch)
+        if constexpr (Batch || Heads > 1)
             return xp::properties{sycl::ext::intel::experimental::grf_size<256>};
         else
             return xp::properties{};
