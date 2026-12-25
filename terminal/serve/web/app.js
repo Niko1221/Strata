@@ -1323,7 +1323,7 @@ function codeBlock(lang, code, complete) {
 }
 function blocks(text, depth = 0) {
   const out = [], lines = text.split("\n");
-  let para = [];
+  let para = [], ones = 0;  // ones: the number shown for the last list item, when every item so far says "1." with a blank line between
   function flush() {
     if (para.length) out.push("<p>" + para.join("<br>") + "</p>");
     para = [];
@@ -1337,6 +1337,8 @@ function blocks(text, depth = 0) {
     const line = lines[i];
     let m;
     if (!line.trim()) { flush(); continue; }
+    const previous = ones;
+    ones = 0;
 
     // Only the same marker, at least as wide as the opener, can finish a code block.
     if ((m = line.match(/^( {0,3})(`{3,}|~{3,})(.*)$/)) && i + 1 < lines.length &&
@@ -1385,11 +1387,10 @@ function blocks(text, depth = 0) {
     }
     if ((m = line.match(item))) {
       flush();
-      const indent = m[1].length, start = m[2] == null ? null : Number(m[2]);
+      const indent = m[1].length, one = /^[ \t]*1\./.test(line), start = m[2] == null ? null : one ? previous + 1 : Number(m[2]);
       const tag = start == null ? "ul" : "ol";
       out.push("<" + tag + (start != null && start !== 1 ? ' start="' + start + '"' : "") + ">");
-      for (;;) {
-        out.push("<li>", inline(m[3]));
+      for (let first = true; ; first = false) {
         // A blank line inside an indented snippet belongs to the item when its next line does.
         const body = [], padding = m[0].length - m[3].length;
         for (let next = i + 1; next < lines.length; next++) {
@@ -1399,8 +1400,14 @@ function blocks(text, depth = 0) {
           while (i + 1 < next) { body.push(""); i++; }
           body.push(lines[++i].slice(Math.min(offset, padding)));
         }
+        // "1. Install: ```bash": a code block that starts on the item's own line and is closed inside the item.
+        const fence = m[3].match(/^(|.*[:：][*_]*[ \t]*)(```[^`\s]*)[ \t]*$/), close = fence && body.find(part => /^ {0,3}```/.test(part));
+        const boxed = close && close.trim() === "```";
+        if (boxed) body.unshift(" ".repeat(close.indexOf("`")) + fence[2]);
+        out.push("<li>", inline(boxed ? fence[1] : m[3]));
         if (body.length) out.push(nested(body));
         out.push("</li>");
+        ones = one && first ? start : 0;
         m = i + 1 < lines.length && lines[i + 1].match(item);
         if (!m || rule.test(lines[i + 1]) || m[1].length !== indent || (m[2] == null) !== (start == null)) break;
         i++;
