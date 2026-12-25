@@ -161,7 +161,7 @@ int main() {
         }
         CHECK(near(nf, 1.0));
         CHECK(dma_won);
-        CHECK(!pool.calibrating());
+        CHECK(pool.calibrating());  // A10 (#11311): periodic 256..1024-window re-probe stays active
     }
 
     // 8. Online self-calibration: SAME fast PCIe 5.0 link + weak CPU under C16 batch -> keeps hybrid CPU+PCIe!
@@ -228,7 +228,7 @@ int main() {
         }
         CHECK(near(nf, 1.0));
         CHECK(dma_won);
-        CHECK(!pool.calibrating());
+        CHECK(pool.calibrating());  // A10 (#11311): periodic 256..1024-window re-probe stays active
     }
 
     // 11. PCIe 3.0 link (12.0 GB/s) + faster CPU (14.5 GB/s) -> keeps hybrid CPU+PCIe
