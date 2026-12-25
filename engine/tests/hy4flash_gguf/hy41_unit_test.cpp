@@ -1,6 +1,12 @@
-// Standalone smoke test for Hy4.1-flash support in Strata (own_rows 14 quant formats + Engram FP8/IQ4_NL).
+// Standalone unit test for Hy4.1-flash support in Strata (own_rows + Engram FP8/IQ4_NL + 15-format pgemm/dense_gemm).
 #include "strata/hy4flash_gguf/cpu/own_rows.hpp"
 #include "strata/hy4flash_gguf/fp8.hpp"
+#if defined(STRATA_HY41_TEST_PGEMM)
+#include "pgemm/dense_gemm.hpp"
+#include "pgemm/prompt_gemm.hpp"
+#include "own/act_format.hpp"
+#include <cuda_runtime.h>
+#endif
 
 #include <cmath>
 #include <cstdint>
@@ -69,8 +75,164 @@ int main() {
         check(std::isnan(out[3]), "FP8 0x7F -> NaN");
     }
 
+#if defined(STRATA_HY41_TEST_PGEMM)
+    // Verify all 15 quantized formats in pgemm (MMA vs dp4a vs dense_gemm dequant_f32 reference).
+    namespace pg = strata::hy4_flash::pgemm;
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) == cudaSuccess && dev_count > 0 && pg::built()) {
+        const Case pg_cases[] = {
+            {pg::kTypeQ8_0,    32,  34,  "pg:Q8_0"},
+            {pg::kTypeQ2_K,    256, 84,  "pg:Q2_K"},
+            {pg::kTypeQ3_K,    256, 110, "pg:Q3_K"},
+            {pg::kTypeQ4_K,    256, 144, "pg:Q4_K"},
+            {pg::kTypeQ5_K,    256, 176, "pg:Q5_K"},
+            {pg::kTypeQ6_K,    256, 210, "pg:Q6_K"},
+            {pg::kTypeIQ2_XXS, 256, 66,  "pg:IQ2_XXS"},
+            {pg::kTypeIQ2_XS,  256, 74,  "pg:IQ2_XS"},
+            {pg::kTypeIQ3_XXS, 256, 98,  "pg:IQ3_XXS"},
+            {pg::kTypeIQ4_NL,  32,  18,  "pg:IQ4_NL"},
+            {pg::kTypeIQ3_S,   256, 110, "pg:IQ3_S"},
+            {pg::kTypeIQ2_S,   256, 82,  "pg:IQ2_S"},
+            {pg::kTypeIQ4_XS,  256, 136, "pg:IQ4_XS"},
+            {pg::kTypeMXFP4,   32,  17,  "pg:MXFP4"},
+            {pg::kTypeNVFP4,   64,  36,  "pg:NVFP4"},
+        };
+        constexpr int M = 16, N = 8, K = 512;
+        std::vector<float> h_x(N * K);
+        for (int i = 0; i < N * K; ++i) h_x[i] = std::sin(0.13f * float(i + 1)) * 1.5f;
+
+        float* d_x = nullptr;
+        void* d_xq = nullptr;
+        int32_t* d_bounds = nullptr;
+        int32_t* d_ids = nullptr;
+        float* d_out_mma = nullptr;
+        float* d_out_dp4a = nullptr;
+        float* d_wf32 = nullptr;
+        cudaMalloc(&d_x, h_x.size() * sizeof(float));
+        cudaMalloc(&d_xq, pg::q8_bytes(N, K));
+        cudaMalloc(&d_bounds, 2 * sizeof(int32_t));
+        cudaMalloc(&d_ids, N * sizeof(int32_t));
+        cudaMalloc(&d_out_mma, M * N * sizeof(float));
+        cudaMalloc(&d_out_dp4a, M * N * sizeof(float));
+        cudaMalloc(&d_wf32, M * K * sizeof(float));
+        cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice);
+        const int32_t h_bounds[2] = {0, N};
+        cudaMemcpy(d_bounds, h_bounds, sizeof(h_bounds), cudaMemcpyHostToDevice);
+        pg::iota(d_ids, N, nullptr);
+        pg::quantize(d_x, nullptr, d_xq, pg::kTypeQ8_0, K, K, N, nullptr);
+
+        // Read quantized activations back to host so CPU reference uses exact same quantized x.
+        std::vector<std::uint8_t> h_xq(pg::q8_bytes(N, K));
+        cudaMemcpy(h_xq.data(), d_xq, h_xq.size(), cudaMemcpyDeviceToHost);
+        std::vector<float> h_x_deq(N * K);
+        const int nblk = K / 32;
+        for (int n = 0; n < N; ++n) {
+            for (int b = 0; b < nblk; ++b) {
+                const std::uint8_t* p = h_xq.data() + (std::size_t(n) * nblk + b) * strata::hy4_flash::own::kActBlockBytes;
+                float d = 0.f;
+                std::memcpy(&d, p, 4);
+                const std::int8_t* q = reinterpret_cast<const std::int8_t*>(p + 8);
+                for (int i = 0; i < 32; ++i) h_x_deq[n * K + b * 32 + i] = d * float(q[i]);
+            }
+        }
+
+        pg::Context ctx;
+        std::uint32_t rng = 0x12345678u;
+        auto next_u8 = [&]() -> std::uint8_t {
+            rng = rng * 1664525u + 1013904223u;
+            return static_cast<std::uint8_t>(rng >> 24);
+        };
+        auto set_fp16 = [](std::uint8_t* p, std::uint16_t h) {
+            p[0] = static_cast<std::uint8_t>(h & 0xFFu);
+            p[1] = static_cast<std::uint8_t>(h >> 8);
+        };
+
+        for (const auto& c : pg_cases) {
+            check(pg::supported(c.type), c.name);
+            check(pg::fits(c.type, M), c.name);
+            check(pg::dequant_supported(c.type), c.name);
+            const std::size_t wbytes = pg::matrix_bytes(c.type, M, K);
+            check(wbytes == std::size_t(M) * (K / c.elems) * c.bytes, c.name);
+
+            std::vector<std::uint8_t> h_w(wbytes);
+            for (auto& b : h_w) b = next_u8();
+            // Ensure all block scale fields are finite normal values (~0.125..0.5).
+            const int bpr = K / c.elems;
+            const std::uint16_t fp16_scales[4] = {0x3000u, 0x3400u, 0x3800u, 0xB400u};
+            for (int r = 0; r < M; ++r) {
+                for (int b = 0; b < bpr; ++b) {
+                    std::uint8_t* blk = h_w.data() + (std::size_t(r) * bpr + b) * c.bytes;
+                    const std::uint16_t s0 = fp16_scales[(r + b) & 3];
+                    const std::uint16_t s1 = fp16_scales[(r + b + 1) & 3];
+                    if (c.type == pg::kTypeQ2_K) { set_fp16(blk + 80, s0); set_fp16(blk + 82, s1); }
+                    else if (c.type == pg::kTypeQ3_K) { set_fp16(blk + 108, s0); }
+                    else if (c.type == pg::kTypeQ4_K || c.type == pg::kTypeQ5_K) { set_fp16(blk, s0); set_fp16(blk + 2, s1); }
+                    else if (c.type == pg::kTypeQ6_K) { set_fp16(blk + 208, s0); }
+                    else if (c.type == pg::kTypeMXFP4) { blk[0] = static_cast<std::uint8_t>(125 + ((r + b) & 3)); }
+                    else if (c.type == pg::kTypeNVFP4) {
+                        for (int k = 0; k < 4; ++k) blk[k] = static_cast<std::uint8_t>(0x30u + ((r + b + k) & 7));
+                    } else {
+                        set_fp16(blk, s0);
+                    }
+                }
+            }
+
+            void* d_w = nullptr;
+            cudaMalloc(&d_w, wbytes);
+            cudaMemcpy(d_w, h_w.data(), wbytes, cudaMemcpyHostToDevice);
+
+            // Reference dequant via dense_gemm::dequant_f32
+            check(pg::dequant_f32(c.type, d_w, 0, M, K, d_wf32, nullptr), c.name);
+            std::vector<float> h_wf32(M * K);
+            cudaMemcpy(h_wf32.data(), d_wf32, M * K * sizeof(float), cudaMemcpyDeviceToHost);
+
+            pg::Product prod;
+            prod.w = d_w; prod.type = c.type; prod.w_rows = M; prod.w_cols = K;
+            prod.expert_bytes = wbytes; prod.n = 1; prod.xq = d_xq;
+            prod.bounds = d_bounds; prod.ids = d_ids; prod.total_rows = N;
+            prod.max_rows = N; prod.ld_dst = M;
+
+            prod.dst = d_out_mma;
+            pg::test_force(0, 0);
+            ctx.run(prod, nullptr);
+
+            prod.dst = d_out_dp4a;
+            pg::test_force(1, 0);
+            ctx.run(prod, nullptr);
+            pg::test_force(0, -1);
+
+            std::vector<float> h_mma(M * N), h_dp4a(M * N);
+            cudaMemcpy(h_mma.data(), d_out_mma, M * N * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(h_dp4a.data(), d_out_dp4a, M * N * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaFree(d_w);
+
+            float max_mma_dp4a = 0.f, max_ref_err = 0.f, max_ref_mag = 1.f;
+            for (int n = 0; n < N; ++n) {
+                for (int m = 0; m < M; ++m) {
+                    double ref = 0.0;
+                    for (int k = 0; k < K; ++k) ref += double(h_wf32[m * K + k]) * double(h_x_deq[n * K + k]);
+                    const float vm = h_mma[n * M + m];
+                    const float vd = h_dp4a[n * M + m];
+                    max_mma_dp4a = std::fmax(max_mma_dp4a, std::fabs(vm - vd));
+                    max_ref_err = std::fmax(max_ref_err, std::fabs(vm - float(ref)));
+                    max_ref_mag = std::fmax(max_ref_mag, std::fabs(float(ref)));
+                }
+            }
+            const bool ok = std::isfinite(max_mma_dp4a) && std::isfinite(max_ref_err) &&
+                            max_mma_dp4a <= 1e-4f * max_ref_mag && max_ref_err <= 1e-3f * max_ref_mag;
+            if (!ok) {
+                std::fprintf(stderr, "FAIL: %s (mma_vs_dp4a=%.6g, mma_vs_ref=%.6g, mag=%.6g)\n",
+                             c.name, max_mma_dp4a, max_ref_err, max_ref_mag);
+                ++fails;
+            }
+        }
+        cudaFree(d_x); cudaFree(d_xq); cudaFree(d_bounds); cudaFree(d_ids);
+        cudaFree(d_out_mma); cudaFree(d_out_dp4a); cudaFree(d_wf32);
+    }
+#endif
+
     if (fails == 0) {
-        std::printf("hy41_unit_test: PASS (14 quant formats + IQ4_NL + F8_E4M3)\n");
+        std::printf("hy41_unit_test: PASS (14 own_rows + IQ4_NL + F8_E4M3 + 15 pgemm/dense_gemm GPU formats)\n");
         return 0;
     }
     std::printf("hy41_unit_test: FAIL (%d error(s))\n", fails);

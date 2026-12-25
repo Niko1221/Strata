@@ -5603,11 +5603,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 mw.fetch_user = &slices;
                 // Batch prompt experts in a staging ring. More slots reduce the number of MMQ rounds
                 // per layer at the cost of additional device memory.
-                static const int ring_slots = [] {
+                static const int ring_slots_env = [] {
                     const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_OFFLOAD_MMQ");
-                    const int n = v != nullptr ? std::atoi(v) : 0;
-                    return n > 0 ? n : 0;
+                    return v != nullptr ? std::atoi(v) : -1;
                 }();
+                const int ring_slots = ring_slots_env >= 0 ? ring_slots_env : (nt >= 256 ? 64 : 0);
                 if (ring_slots > 0 && nt > 1) {
                     std::string rerr;
                     if (slices.prefill_ring_open(ring_slots, n_expert, rerr)) {
