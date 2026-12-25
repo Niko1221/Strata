@@ -627,6 +627,66 @@ __global__ void __launch_bounds__(512) compress_kernel(const float* __restrict__
     }
 }
 
+// Parallel compressor for ng >= 2 completed groups: each CTA g handles its own group directly from kv/score
+// (reading kv_state/score_state only for g == 0's partial prefix slots < p0 % ratio), preserving compress_kernel's exact
+// per-slot softmax and RMSNorm arithmetic (0-ULP).  Follow with compress_state_tail_kernel on the same stream.
+__global__ void __launch_bounds__(512) compress_groups_kernel(const float* __restrict__ kv,
+                                                              const float* __restrict__ score,
+                                                              const float* __restrict__ kv_state,
+                                                              const float* __restrict__ score_state, int ratio, int p0,
+                                                              int d, const float* __restrict__ w, float eps,
+                                                              float* __restrict__ latent) {
+    const int g = (int) blockIdx.x;
+    const int rem = p0 % ratio;
+    const int base_t = g * ratio - rem;
+    float val[2] = {0.0f, 0.0f};   // d <= 2 * blockDim
+    float ss = 0.0f;
+    int n = 0;
+    for (int e = threadIdx.x; e < d; e += blockDim.x, ++n) {
+        float m = -FLT_MAX;
+        for (int s = 0; s < ratio; ++s) {
+            const int ts = base_t + s;
+            const float sc = ts < 0 ? score_state[(size_t) s * d + e] : score[(size_t) ts * d + e];
+            m = fmaxf(m, sc);
+        }
+        float den = 0.0f;
+        for (int s = 0; s < ratio; ++s) {
+            const int ts = base_t + s;
+            const float sc = ts < 0 ? score_state[(size_t) s * d + e] : score[(size_t) ts * d + e];
+            den += expf(sc - m);
+        }
+        float acc = 0.0f;
+        for (int s = 0; s < ratio; ++s) {
+            const int ts = base_t + s;
+            const float sc = ts < 0 ? score_state[(size_t) s * d + e] : score[(size_t) ts * d + e];
+            const float kvv = ts < 0 ? kv_state[(size_t) s * d + e] : kv[(size_t) ts * d + e];
+            acc += kvv * (expf(sc - m) / den);
+        }
+        val[n] = acc;
+        ss += acc * acc;
+    }
+    const float inv = rsqrtf(block_sum(ss) / (float) d + eps);
+    n = 0;
+    for (int e = threadIdx.x; e < d; e += blockDim.x, ++n) latent[(size_t) g * d + e] = val[n] * inv * w[e];
+}
+
+// Updates kv_state/score_state with the last token written to each slot in [0, ratio), matching compress_kernel's final
+// state bit-for-bit after compress_groups_kernel finishes reading the prior prefix.
+__global__ void __launch_bounds__(512) compress_state_tail_kernel(const float* __restrict__ kv,
+                                                                  const float* __restrict__ score, float* kv_state,
+                                                                  float* score_state, int ratio, int p0, int T, int d) {
+    const int last_rem = (p0 + T - 1) % ratio;
+    for (int slot = 0; slot < ratio; ++slot) {
+        const int dist = (last_rem - slot + ratio) % ratio;
+        const int t_src = T - 1 - dist;
+        if (t_src < 0) continue;
+        for (int e = threadIdx.x; e < d; e += blockDim.x) {
+            kv_state[(size_t) slot * d + e] = kv[(size_t) t_src * d + e];
+            score_state[(size_t) slot * d + e] = score[(size_t) t_src * d + e];
+        }
+    }
+}
+
 // ---------------------------------------------------------------- per-query sizes
 __device__ __forceinline__ void rows_at(const Rows& r, int t, int& n, int& k) {
     if (r.gen == 0) {
@@ -710,6 +770,187 @@ __global__ void __launch_bounds__(kThreads) index_score_kernel(const float* __re
     o[i] = s;
 }
 
+// Coalesced 2-query-tiled kKvFp4p indexer (cand == nullptr, HD == 128): stages up to 256 contiguous 80-byte key rows
+// once via 16-byte uint4 loads (eliminating 80-byte strided warp scatter) and shares every unpacked key across 2
+// adjacent queries while keeping exact c = 0..127 accumulation order (0-ULP).  Early-exits causal upper-triangle tiles.
+__global__ void __launch_bounds__(kThreads) index_score_tiled_fp4p_kernel(const float* __restrict__ q,
+                                                                          const float* __restrict__ w,
+                                                                          const uint8_t* __restrict__ kc, int heads,
+                                                                          int T, int n, Rows lim,
+                                                                          float* __restrict__ out,
+                                                                          long long out_stride) {
+    static_assert(kv_row_bytes(kKvFp4p, 128) == 80u, "kKvFp4p row size");
+    __shared__ __align__(16) uint8_t kbuf[kThreads * 80];
+    __shared__ float qs0[32 * 64];
+    __shared__ float qs1[32 * 64];
+    __shared__ float ws[2][32];
+    const int tid = (int) threadIdx.x;
+    const int i0 = (int) blockIdx.x * kThreads;
+    const int i = i0 + tid;
+    const int t0 = (int) blockIdx.y * 2;
+    const bool has1 = t0 + 1 < T;
+    int ln0, lk0, ln1 = 0, lk1 = 0;
+    rows_at(lim, t0, ln0, lk0);
+    if (has1) rows_at(lim, t0 + 1, ln1, lk1);
+    float* o0 = out + (long long) t0 * out_stride;
+    float* o1 = has1 ? out + (long long) (t0 + 1) * out_stride : nullptr;
+    const int ln_max = has1 ? max(ln0, ln1) : ln0;
+    if (i0 >= ln_max) {
+        if (i < n) {
+            o0[i] = -INFINITY;
+            if (has1) o1[i] = -INFINITY;
+        }
+        return;
+    }
+    const int n_tile = min(kThreads, n - i0);
+    const int k_valid = min(n_tile, ln_max - i0);
+    const int n4 = k_valid * 5;
+    const uint4* src4 = reinterpret_cast<const uint4*>(kc + (size_t) i0 * 80u);
+    uint4* dst4 = reinterpret_cast<uint4*>(kbuf);
+    for (int u = tid; u < n4; u += kThreads) dst4[u] = src4[u];
+    if (tid < heads) {
+        ws[0][tid] = w[(size_t) t0 * 64 + tid];
+        if (has1) ws[1][tid] = w[(size_t) (t0 + 1) * 64 + tid];
+    }
+    float acc0[32], acc1[32];
+#pragma unroll
+    for (int h = 0; h < 32; ++h) {
+        acc0[h] = 0.0f;
+        acc1[h] = 0.0f;
+    }
+    for (int half = 0; half < 2; ++half) {
+        const int c_base = half * 64;
+        for (int idx = tid; idx < heads * 64; idx += kThreads) {
+            const int h = idx >> 6, c_loc = idx & 63;
+            qs0[idx] = q[((size_t) t0 * heads + h) * 128 + c_base + c_loc];
+            if (has1) qs1[idx] = q[((size_t) (t0 + 1) * heads + h) * 128 + c_base + c_loc];
+        }
+        __syncthreads();
+        if (tid < k_valid) {
+            const uint8_t* kr = kbuf + (size_t) tid * 80u;
+#pragma unroll 2
+            for (int c_loc = 0; c_loc < 64; c_loc += 8) {
+                const int c = c_base + c_loc;
+                const uint32_t cw = *reinterpret_cast<const uint32_t*>(kr + (c >> 1));
+                const float ks = ue8m0_val(kr[64 + (c >> 5)]);
+                float kv[8];
+#pragma unroll
+                for (int x = 0; x < 8; ++x) kv[x] = e2m1_val14(cw >> (4 * x)) * 16384.0f * ks;
+#pragma unroll
+                for (int h = 0; h < 32; ++h) {
+                    if (h >= heads) break;
+                    const float* qh0 = qs0 + h * 64 + c_loc;
+#pragma unroll
+                    for (int x = 0; x < 8; ++x) acc0[h] += qh0[x] * kv[x];
+                    if (has1) {
+                        const float* qh1 = qs1 + h * 64 + c_loc;
+#pragma unroll
+                        for (int x = 0; x < 8; ++x) acc1[h] += qh1[x] * kv[x];
+                    }
+                }
+            }
+        }
+        if (half == 0) __syncthreads();
+    }
+    if (i < n) {
+        if (i < ln0) {
+            float s0 = 0.0f;
+#pragma unroll
+            for (int h = 0; h < 32; ++h) {
+                if (h >= heads) break;
+                s0 += fmaxf(acc0[h], 0.0f) * ws[0][h];
+            }
+            o0[i] = s0;
+        } else {
+            o0[i] = -INFINITY;
+        }
+        if (has1) {
+            if (i < ln1) {
+                float s1 = 0.0f;
+#pragma unroll
+                for (int h = 0; h < 32; ++h) {
+                    if (h >= heads) break;
+                    s1 += fmaxf(acc1[h], 0.0f) * ws[1][h];
+                }
+                o1[i] = s1;
+            } else {
+                o1[i] = -INFINITY;
+            }
+        }
+    }
+}
+
+// Coalesced candidate-filtered kKvFp4p indexer (cand != nullptr, blk == 64, HD == 128): each 64-thread group loads its
+// contiguous 64-key candidate block (5,120 bytes) via 16-byte uint4 loads into shared memory (0-ULP).
+__global__ void __launch_bounds__(kThreads) index_score_cand_fp4p_kernel(const float* __restrict__ q,
+                                                                         const float* __restrict__ w,
+                                                                         const uint8_t* __restrict__ kc, int heads,
+                                                                         int n, const int* __restrict__ cand,
+                                                                         int cand_stride, Rows lim,
+                                                                         float* __restrict__ out,
+                                                                         long long out_stride) {
+    static_assert(kv_row_bytes(kKvFp4p, 128) == 80u, "kKvFp4p row size");
+    __shared__ __align__(16) uint8_t kbuf[kThreads * 80];
+    __shared__ float qs[32 * 128];
+    __shared__ float ws[32];
+    const int tid = (int) threadIdx.x;
+    const int t = (int) blockIdx.y;
+    const int i0 = (int) blockIdx.x * kThreads;
+    const int i = i0 + tid;
+    float* o = out + (long long) t * out_stride;
+    int ln, lk;
+    rows_at(lim, t, ln, lk);
+    if (i0 >= lk * 64) {
+        if (i < n) o[i] = -INFINITY;
+        return;
+    }
+    for (int idx = tid; idx < heads * 128; idx += kThreads) qs[idx] = q[(size_t) t * heads * 128 + idx];
+    if (tid < heads) ws[tid] = w[(size_t) t * 64 + tid];
+    const int bg = tid >> 6, lt = tid & 63;
+    const int cand_idx = (i0 >> 6) + bg;
+    int base_p = -1;
+    if (cand_idx < lk) {
+        base_p = cand[(size_t) t * cand_stride + cand_idx] * 64;
+        const int kv_cnt = min(64, max(0, min(ln - base_p, n - (i0 + bg * 64))));
+        const int n4 = kv_cnt * 5;
+        const uint4* src4 = reinterpret_cast<const uint4*>(kc + (size_t) base_p * 80u);
+        uint4* dst4 = reinterpret_cast<uint4*>(kbuf + (size_t) (bg * 64) * 80u);
+        for (int u = lt; u < n4; u += 64) dst4[u] = src4[u];
+    }
+    __syncthreads();
+    if (i >= n) return;
+    if (cand_idx >= lk || base_p + lt >= ln) {
+        o[i] = -INFINITY;
+        return;
+    }
+    const uint8_t* kr = kbuf + (size_t) tid * 80u;
+    float acc[32];
+#pragma unroll
+    for (int h = 0; h < 32; ++h) acc[h] = 0.0f;
+#pragma unroll 2
+    for (int c = 0; c < 128; c += 8) {
+        const uint32_t cw = *reinterpret_cast<const uint32_t*>(kr + (c >> 1));
+        const float ks = ue8m0_val(kr[64 + (c >> 5)]);
+        float kv[8];
+#pragma unroll
+        for (int x = 0; x < 8; ++x) kv[x] = e2m1_val14(cw >> (4 * x)) * 16384.0f * ks;
+#pragma unroll
+        for (int h = 0; h < 32; ++h) {
+            if (h >= heads) break;
+            const float* qh = qs + h * 128 + c;
+#pragma unroll
+            for (int x = 0; x < 8; ++x) acc[h] += qh[x] * kv[x];
+        }
+    }
+    float s = 0.0f;
+#pragma unroll
+    for (int h = 0; h < 32; ++h) {
+        if (h >= heads) break;
+        s += fmaxf(acc[h], 0.0f) * ws[h];
+    }
+    o[i] = s;
+}
+
 __device__ __forceinline__ uint32_t ord_key(float f) {
     const uint32_t b = __float_as_uint(f);
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
@@ -720,6 +961,7 @@ __global__ void __launch_bounds__(1024) topk_kernel(const float* __restrict__ va
                                                     const int* __restrict__ cand, int cand_stride, int blk,
                                                     int* __restrict__ out, int out_stride) {
     __shared__ unsigned hist[256];
+    __shared__ unsigned warp_off[8];
     __shared__ uint32_t prefix_s, mask_s;
     __shared__ int remaining_s;
     __shared__ int cnt_gt, cnt_eq;
@@ -729,10 +971,23 @@ __global__ void __launch_bounds__(1024) topk_kernel(const float* __restrict__ va
     vals += (long long) t * stride;
     out += (size_t) t * out_stride;
     const int* cd = cand != nullptr ? cand + (size_t) t * cand_stride : nullptr;
-    if (n <= 0) return;
+    if (n <= 0 || k <= 0) return;
     if (k >= n) {
         for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = cd != nullptr ? cd[i / blk] * blk + i % blk : i;
         return;
+    }
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    // Cache ord_key(vals[i]) in registers when n <= 8192 (covers all cand-filtered layers and up to 32K contexts),
+    // avoiding 4x redundant global re-reads across radix + gather passes (0-ULP).
+    constexpr int kRegCap = 8;
+    const bool cached = n <= kRegCap * 1024;
+    uint32_t u_reg[kRegCap];
+    if (cached) {
+#pragma unroll
+        for (int it = 0; it < kRegCap; ++it) {
+            const int i = it * 1024 + (int) threadIdx.x;
+            u_reg[it] = i < n ? ord_key(vals[i]) : 0u;
+        }
     }
     if (threadIdx.x == 0) {
         prefix_s = 0u;
@@ -742,27 +997,65 @@ __global__ void __launch_bounds__(1024) topk_kernel(const float* __restrict__ va
         cnt_eq = 0;
     }
     __syncthreads();
+    auto hist_add = [&](uint32_t bin) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && !defined(STRATA_USE_SYCL) && defined(__CUDA_ARCH__) && \
+    __CUDA_ARCH__ >= 700
+        const unsigned active = __activemask();
+        const unsigned peers = __match_any_sync(active, bin);
+        if (lane == (__ffs(peers) - 1)) atomicAdd(&hist[bin], (unsigned) __popc(peers));
+#else
+        atomicAdd(&hist[bin], 1u);
+#endif
+    };
     for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int i = threadIdx.x; i < 256; i += blockDim.x) hist[i] = 0u;
+        if (threadIdx.x < 256) hist[threadIdx.x] = 0u;
         __syncthreads();
         const uint32_t prefix = prefix_s, mask = mask_s;
-        for (int i = threadIdx.x; i < n; i += blockDim.x) {
-            const uint32_t u = ord_key(vals[i]);
-            if ((u & mask) == prefix) atomicAdd(&hist[(u >> shift) & 0xffu], 1u);
+        if (cached) {
+#pragma unroll
+            for (int it = 0; it < kRegCap; ++it) {
+                const int i = it * 1024 + (int) threadIdx.x;
+                if (i < n && (u_reg[it] & mask) == prefix) hist_add((u_reg[it] >> shift) & 0xffu);
+            }
+        } else {
+            for (int i = threadIdx.x; i < n; i += blockDim.x) {
+                const uint32_t u = ord_key(vals[i]);
+                if ((u & mask) == prefix) hist_add((u >> shift) & 0xffu);
+            }
         }
         __syncthreads();
-        if (threadIdx.x == 0) {
-            const int rem = remaining_s;
-            int cum = 0;
-            for (int d = 255; d >= 0; --d) {
-                const int h = (int) hist[d];
-                if (cum + h >= rem) {
-                    prefix_s = prefix | ((uint32_t) d << shift);
-                    mask_s = mask | (0xffu << shift);
-                    remaining_s = rem - cum;
-                    break;
-                }
-                cum += h;
+        // Parallel 8-warp reverse prefix sum of hist[255..0] (replaces 256-iteration thread-0 loop, 0-ULP).
+        unsigned h_bin = 0u, ws = 0u;
+        if (threadIdx.x < 256) {
+            h_bin = hist[255 - threadIdx.x];
+            ws = h_bin;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const unsigned a = __shfl_up_sync(0xffffffffu, ws, o);
+                if (lane >= o) ws += a;
+            }
+            if (lane == 31) warp_off[wid] = ws;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            const unsigned wt = lane < 8 ? warp_off[lane] : 0u;
+            unsigned wsum = wt;
+#pragma unroll
+            for (int o = 1; o < 8; o <<= 1) {
+                const unsigned a = __shfl_up_sync(0xffffffffu, wsum, o);
+                if (lane >= o) wsum += a;
+            }
+            if (lane < 8) warp_off[lane] = wsum - wt;
+        }
+        __syncthreads();
+        if (threadIdx.x < 256) {
+            const unsigned rem = (unsigned) remaining_s;
+            const unsigned inc = warp_off[wid] + ws;
+            const unsigned exc = inc - h_bin;
+            if (exc < rem && inc >= rem) {
+                prefix_s = prefix | ((uint32_t) (255 - threadIdx.x) << shift);
+                mask_s = mask | (0xffu << shift);
+                remaining_s = (int) (rem - exc);
             }
         }
         __syncthreads();
@@ -773,11 +1066,24 @@ __global__ void __launch_bounds__(1024) topk_kernel(const float* __restrict__ va
     // the picks in index order (a scan a pass of 1024 values), so the attention sums them in the same order every run
     // and the ties kept are the lowest positions
     __shared__ int wgt[32], weq[32];
-    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
     const unsigned below = (1u << lane) - 1u;
-    for (int i0 = 0; i0 < n; i0 += blockDim.x) {
+    auto get_reg = [&](int idx) -> uint32_t {
+        switch (idx) {
+        case 0: return u_reg[0];
+        case 1: return u_reg[1];
+        case 2: return u_reg[2];
+        case 3: return u_reg[3];
+        case 4: return u_reg[4];
+        case 5: return u_reg[5];
+        case 6: return u_reg[6];
+        default: return u_reg[7];
+        }
+    };
+    int it = 0;
+    for (int i0 = 0; i0 < n; i0 += blockDim.x, ++it) {
+        if (cnt_gt == n_gt && cnt_eq >= remaining) break;
         const int i = i0 + threadIdx.x;
-        const uint32_t u = i < n ? ord_key(vals[i]) : 0u;
+        const uint32_t u = i < n ? (cached ? get_reg(it) : ord_key(vals[i])) : 0u;
         const bool gt = i < n && u > thr, eq = i < n && u == thr;
         const unsigned bg = __ballot_sync(0xffffffffu, gt), be = __ballot_sync(0xffffffffu, eq);
         if (lane == 0) {
@@ -831,6 +1137,32 @@ __global__ void block_max_kernel(const float* __restrict__ score, long long stri
     }
     if (b == (n - 1) / blk) m = INFINITY;   // the newest position's block is pinned in
     bm[(long long) t * bm_stride + b] = m;
+}
+
+// Warp-cooperative coalesced block_max for blk >= 32: 1 warp per candidate block (8 blocks/CTA) reads contiguous
+// cache lines instead of stride-blk per thread (0-ULP; fmaxf is associative and commutative).
+__global__ void __launch_bounds__(kThreads) block_max_warp_kernel(const float* __restrict__ score, long long stride,
+                                                                  Rows r, int blk, float* __restrict__ bm,
+                                                                  long long bm_stride) {
+    const int lane = (int) threadIdx.x & 31, wid = (int) threadIdx.x >> 5;
+    const int b = (int) blockIdx.x * (kThreads >> 5) + wid;
+    const int t = (int) blockIdx.y;
+    int n, k_;
+    rows_at(r, t, n, k_);
+    if (n <= 0) return;
+    const int nb = (n + blk - 1) / blk;
+    if (b >= nb) return;
+    if (b == (n - 1) / blk) {
+        if (lane == 0) bm[(long long) t * bm_stride + b] = INFINITY;
+        return;
+    }
+    const float* row = score + (long long) t * stride + (long long) b * blk;
+    float m = -INFINITY;
+    for (int j = lane; j < blk; j += 32) {
+        if (b * blk + j < n) m = fmaxf(m, row[j]);
+    }
+    m = warp_max(m);
+    if (lane == 0) bm[(long long) t * bm_stride + b] = m;
 }
 
 // ---------------------------------------------------------------- sparse attention, a block a (head, query)
@@ -2445,6 +2777,14 @@ void compress_win(const float* kv, const float* score, float* kv_state, float* s
     // compress_kernel on the Metal dispatch; the launch below is the fallback
     if (strata::dsv41::metal_host::compress_win(kv, score, kv_state, score_state, ratio, p0, T, d, w, eps, latent)) return;
 #endif
+    if (ratio > 0 && p0 >= 0 && T > 0 && d <= 2 * 512) {
+        const int ng = (p0 + T) / ratio - p0 / ratio;
+        if (ng >= 2) {
+            strata_ds4_launch(compress_groups_kernel, ng, 512, 0, s, kv, score, kv_state, score_state, ratio, p0, d, w, eps, latent);
+            strata_ds4_launch(compress_state_tail_kernel, 1, 512, 0, s, kv, score, kv_state, score_state, ratio, p0, T, d);
+            return;
+        }
+    }
     strata_ds4_launch(compress_kernel, 1, 512, 0, s, kv, score, kv_state, score_state, ratio, p0, T, d, w, eps, latent);
 }
 
@@ -2455,13 +2795,25 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
         std::fprintf(stderr, "ds4 index_score: %d heads of %d (keys %d) not covered\n", heads, hd, kfmt);
         return;
     }
-    if (n <= 0) return;
+    if (n <= 0 || T <= 0) return;
 #if defined(STRATA_METAL)
     // index_score_kernel<128, kfmt> on the Metal dispatch; the launches below are the fallback
     if (strata::dsv41::metal_host::index_score(q, w, (const uint8_t*) k, heads, hd, T, n, cand, cand_stride, blk, &lim,
                                                out, out_stride, kfmt))
         return;
 #endif
+    if (kfmt == kKvFp4p) {
+        if (cand == nullptr) {
+            strata_ds4_launch(index_score_tiled_fp4p_kernel, dim3(cdiv(n, kThreads), cdiv(T, 2)), kThreads, 0, s, q, w,
+                              (const uint8_t*) k, heads, T, n, lim, out, out_stride);
+            return;
+        }
+        if (blk == 64) {
+            strata_ds4_launch(index_score_cand_fp4p_kernel, dim3(cdiv(n, kThreads), T), kThreads, 0, s, q, w,
+                              (const uint8_t*) k, heads, n, cand, cand_stride, lim, out, out_stride);
+            return;
+        }
+    }
     const size_t smem = (size_t) (heads * hd + heads) * sizeof(float);
     const dim3 grid(cdiv(n, kThreads), T);
     if (kfmt == kKvFp4p)
@@ -2500,7 +2852,13 @@ void cand_blocks(const float* score, long long stride, int T, const Rows& r, int
     // returning here skipped it, the candidate list stayed unwritten and every context past 16K tokens (4,096 compressed rows) read garbage.
     if (!strata::dsv41::metal_host::block_max(score, stride, T, &r, blk, bm, bm_stride, nb_max))
 #endif
-    strata_ds4_launch(block_max_kernel, dim3(cdiv(nb_max, kThreads), T), kThreads, 0, s, score, stride, r, blk, bm, bm_stride);
+    {
+        if (blk >= 32)
+            strata_ds4_launch(block_max_warp_kernel, dim3(cdiv(nb_max, kThreads >> 5), T), kThreads, 0, s, score, stride, r, blk, bm,
+                              bm_stride);
+        else
+            strata_ds4_launch(block_max_kernel, dim3(cdiv(nb_max, kThreads), T), kThreads, 0, s, score, stride, r, blk, bm, bm_stride);
+    }
     topk(bm, bm_stride, T, rb, nullptr, 0, 1, out, out_stride, s);
 }
 
