@@ -12,6 +12,10 @@ import socket
 import socketserver
 import stat
 import sys
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from strata_control import engine_component
@@ -107,9 +111,63 @@ def validate_uds_path(uds_path: str | os.PathLike) -> Path:
     return Path(raw)
 
 
-def check_uds_path_available(uds_path: str | os.PathLike) -> Path:
-    """Verify that `uds_path` can safely be bound without clobbering a live listener, regular file, or symlink."""
+def uds_lock_path(uds_path: str | os.PathLike) -> Path:
+    """Return the sibling lockfile path used to serialize startup and cleanup for `uds_path`."""
     p = validate_uds_path(uds_path)
+    return p.parent / f".{p.name}.lock"
+
+
+def _probe_uds_lock_held(lock_path: Path) -> bool:
+    """Return True if another listener currently holds an exclusive flock on `lock_path`."""
+    if fcntl is None:
+        return False
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+    finally:
+        os.close(fd)
+
+
+def _acquire_uds_lock(lock_path: Path, uds_path: Path) -> tuple[int, tuple[int, int]]:
+    """Acquire an exclusive, non-blocking, inode-verified flock on `lock_path`."""
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    for _ in range(8):
+        fd = os.open(lock_path, flags, 0o600)
+        try:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as e:
+                    raise OSError(errno.EADDRINUSE, f"Unix domain socket is already in use: {uds_path}") from e
+            st_fd = os.fstat(fd)
+            try:
+                st_path = os.lstat(lock_path)
+            except FileNotFoundError:
+                os.close(fd)
+                continue
+            if st_fd.st_dev == st_path.st_dev and st_fd.st_ino == st_path.st_ino:
+                return fd, (st_fd.st_dev, st_fd.st_ino)
+            os.close(fd)
+        except BaseException:
+            os.close(fd)
+            raise
+    raise OSError(errno.EADDRINUSE, f"Unix domain socket is already in use: {uds_path}")
+
+
+def _check_uds_socket_entry(p: Path) -> Path:
+    """Verify that socket path `p` is free or stale (not a file, symlink, directory, or live listener)."""
     try:
         st = os.lstat(p)
     except FileNotFoundError:
@@ -133,6 +191,14 @@ def check_uds_path_available(uds_path: str | os.PathLike) -> Path:
         probe.close()
 
 
+def check_uds_path_available(uds_path: str | os.PathLike) -> Path:
+    """Verify that `uds_path` can safely be bound without clobbering a live listener, regular file, or symlink."""
+    p = validate_uds_path(uds_path)
+    if _probe_uds_lock_held(uds_lock_path(p)):
+        raise OSError(errno.EADDRINUSE, f"Unix domain socket is already in use: {p}")
+    return _check_uds_socket_entry(p)
+
+
 if hasattr(socket, "AF_UNIX") and hasattr(socketserver, "UnixStreamServer"):
     class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         """Threaded HTTP server bound to a local POSIX Unix domain socket (--uds)."""
@@ -143,30 +209,69 @@ if hasattr(socket, "AF_UNIX") and hasattr(socketserver, "UnixStreamServer"):
         def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True, *, mode: int = 0o600):
             self._uds_mode = parse_uds_mode(mode)
             self._bound_inode: tuple[int, int] | None = None
+            self._lock_fd: int | None = None
+            self._lock_inode: tuple[int, int] | None = None
+            self._lock_path: Path | None = None
             uds_path = validate_uds_path(server_address)
             super().__init__(str(uds_path), RequestHandlerClass, bind_and_activate)
 
-        def server_bind(self):
-            p = check_uds_path_available(self.server_address)
-            p.parent.mkdir(parents=True, exist_ok=True)
+        def _release_uds_lock(self) -> None:
+            fd = self._lock_fd
+            lock_inode = self._lock_inode
+            lock_path = self._lock_path
+            self._lock_fd = None
+            self._lock_inode = None
+            self._lock_path = None
+            if fd is None:
+                return
             try:
-                st = os.lstat(p)
-            except FileNotFoundError:
-                st = None
-            if st is not None:
-                if stat.S_ISLNK(st.st_mode) or not stat.S_ISSOCK(st.st_mode):
-                    raise OSError(errno.EEXIST, f"refusing to replace non-socket path: {p}")
-                p.unlink()
-            super().server_bind()
-            try:
-                os.chmod(p, self._uds_mode)
-                bound_st = os.lstat(p)
-                self._bound_inode = (bound_st.st_dev, bound_st.st_ino)
-            except OSError:
+                if lock_path is not None and lock_inode is not None:
+                    try:
+                        st = os.lstat(lock_path)
+                        if (st.st_dev, st.st_ino) == lock_inode:
+                            os.unlink(lock_path)
+                    except OSError:
+                        pass
+            finally:
                 try:
-                    p.unlink()
+                    os.close(fd)
                 except OSError:
                     pass
+
+        def server_bind(self):
+            p = validate_uds_path(self.server_address)
+            parent = p.parent
+            if parent.exists() and not parent.is_dir():
+                raise OSError(errno.ENOTDIR, f"parent of --uds path is not a directory: {parent}")
+            parent.mkdir(parents=True, exist_ok=True)
+            lock_path = uds_lock_path(p)
+            fd, lock_inode = _acquire_uds_lock(lock_path, p)
+            self._lock_fd = fd
+            self._lock_inode = lock_inode
+            self._lock_path = lock_path
+            try:
+                _check_uds_socket_entry(p)
+                try:
+                    st = os.lstat(p)
+                except FileNotFoundError:
+                    st = None
+                if st is not None:
+                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISSOCK(st.st_mode):
+                        raise OSError(errno.EEXIST, f"refusing to replace non-socket path: {p}")
+                    p.unlink()
+                super().server_bind()
+                try:
+                    os.chmod(p, self._uds_mode)
+                    bound_st = os.lstat(p)
+                    self._bound_inode = (bound_st.st_dev, bound_st.st_ino)
+                except OSError:
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+                    raise
+            except BaseException:
+                self._release_uds_lock()
                 raise
             self.server_name = "localhost"
             self.server_port = 0
@@ -182,14 +287,17 @@ if hasattr(socket, "AF_UNIX") and hasattr(socketserver, "UnixStreamServer"):
             path = self.server_address
             owned = self._bound_inode
             self._bound_inode = None
-            super().server_close()
-            if owned is not None:
-                try:
-                    st = os.lstat(path)
-                    if stat.S_ISSOCK(st.st_mode) and (st.st_dev, st.st_ino) == owned:
-                        os.unlink(path)
-                except OSError:
-                    pass
+            try:
+                super().server_close()
+                if owned is not None:
+                    try:
+                        st = os.lstat(path)
+                        if stat.S_ISSOCK(st.st_mode) and (st.st_dev, st.st_ino) == owned:
+                            os.unlink(path)
+                    except OSError:
+                        pass
+            finally:
+                self._release_uds_lock()
 else:
     UnixServer = None
 

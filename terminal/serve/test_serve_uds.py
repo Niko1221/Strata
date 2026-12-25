@@ -9,6 +9,8 @@ import json
 import os
 import socket
 import stat
+import subprocess
+import time
 import sys
 import tempfile
 import threading
@@ -320,6 +322,184 @@ class ServeUdsTests(unittest.TestCase):
             self.assertEqual(rc_box, [0])
             self.assertFalse(sock_path.exists(), "main() shutdown must unlink its Unix socket")
             self.assertFalse(ready_path.exists(), "main() shutdown must remove ready file")
+
+    def test_concurrent_starts_never_displace_live_listener_threads(self):
+        """Simultaneous multi-thread starts on fresh and stale paths yield exactly 1 winner and 0 displacement."""
+        for pre_stale in (False, True):
+            with tempfile.TemporaryDirectory() as td:
+                sock_path = Path(td) / ("stale_race.sock" if pre_stale else "fresh_race.sock")
+                if pre_stale:
+                    stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    stale.bind(str(sock_path))
+                    stale.close()
+                    self.assertTrue(sock_path.exists())
+
+                n_workers = 12
+                barrier = threading.Barrier(n_workers)
+                winners: list = []
+                errors: list[OSError] = []
+                lock = threading.Lock()
+
+                def _try_start():
+                    svc = _make_service()
+                    barrier.wait(timeout=5.0)
+                    try:
+                        uds = server.serve_uds(svc, sock_path)
+                    except OSError as e:
+                        with lock:
+                            errors.append(e)
+                    else:
+                        with lock:
+                            winners.append(uds)
+
+                threads = [threading.Thread(target=_try_start) for _ in range(n_workers)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=10.0)
+
+                try:
+                    self.assertEqual(len(winners), 1, f"expected 1 winner (pre_stale={pre_stale}), got {len(winners)}")
+                    self.assertEqual(len(errors), n_workers - 1)
+                    self.assertTrue(all(e.errno == errno.EADDRINUSE for e in errors),
+                                    f"expected EADDRINUSE for all losers, got {[e.errno for e in errors]}")
+                    winner = winners[0]
+                    st = os.lstat(sock_path)
+                    self.assertEqual((st.st_dev, st.st_ino), winner._bound_inode)
+
+                    conn = _UnixHTTPConnection(sock_path)
+                    try:
+                        conn.request("GET", "/health")
+                        r = conn.getresponse()
+                        self.assertEqual(r.status, 200)
+                        self.assertEqual(json.loads(r.read().decode("utf-8"))["status"], "ok")
+                    finally:
+                        conn.close()
+                finally:
+                    for w in winners:
+                        w.shutdown()
+                        w.server_close()
+
+                self.assertFalse(sock_path.exists(), "winner shutdown must remove socket")
+                self.assertFalse((Path(td) / f".{sock_path.name}.lock").exists(),
+                                 "winner shutdown must remove sibling lockfile")
+
+    def test_concurrent_starts_never_displace_live_listener_processes(self):
+        """Simultaneous cross-process UnixServer binds serialize via flock with exactly 1 winner."""
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = Path(td) / "proc_race.sock"
+            go_file = Path(td) / "go.flag"
+            # Pre-create a stale socket to exercise simultaneous stale cleanup across processes.
+            stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            stale.bind(str(sock_path))
+            stale.close()
+
+            term_dir = str(Path(server.__file__).resolve().parent.parent)
+            worker_code = (
+                "import errno, http.server, os, sys, time\n"
+                "from pathlib import Path\n"
+                f"sys.path.insert(0, {term_dir!r})\n"
+                "from serve.server_parts.http_api import UnixServer\n"
+                "sock_path, go_path = Path(sys.argv[1]), Path(sys.argv[2])\n"
+                "deadline = time.monotonic() + 10.0\n"
+                "while not go_path.exists() and time.monotonic() < deadline:\n"
+                "    time.sleep(0.002)\n"
+                "try:\n"
+                "    srv = UnixServer(sock_path, http.server.BaseHTTPRequestHandler)\n"
+                "except OSError as e:\n"
+                "    print(f'ERR:{e.errno}', flush=True)\n"
+                "    sys.exit(0)\n"
+                "st = os.lstat(sock_path)\n"
+                "print(f'WIN:{st.st_ino}', flush=True)\n"
+                "time.sleep(0.35)\n"
+                "st_after = os.lstat(sock_path)\n"
+                "assert st_after.st_ino == st.st_ino, 'winner socket was displaced!'\n"
+                "srv.server_close()\n"
+            )
+            procs = [
+                subprocess.Popen(
+                    [sys.executable, "-c", worker_code, str(sock_path), str(go_file)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                for _ in range(6)
+            ]
+            time.sleep(0.15)
+            go_file.write_text("go", encoding="utf-8")
+
+            outs = []
+            for proc in procs:
+                out, err = proc.communicate(timeout=15.0)
+                self.assertEqual(proc.returncode, 0, f"worker failed: stdout={out!r} stderr={err!r}")
+                outs.append(out.strip())
+
+            wins = [o for o in outs if o.startswith("WIN:")]
+            errs = [o for o in outs if o.startswith("ERR:")]
+            self.assertEqual(len(wins), 1, f"expected exactly 1 process winner, got {outs}")
+            self.assertEqual(len(errs), 5, f"expected 5 losers, got {outs}")
+            self.assertTrue(all(o == f"ERR:{errno.EADDRINUSE}" for o in errs), f"unexpected errors: {errs}")
+            self.assertFalse(sock_path.exists())
+            self.assertFalse((Path(td) / f".{sock_path.name}.lock").exists())
+
+    def test_crash_leftover_lockfile_and_stale_socket_recover_cleanly(self):
+        """A stale socket plus unlocked leftover lockfile (after SIGKILL) is reclaimed cleanly."""
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = Path(td) / "crashed.sock"
+            lock_path = Path(td) / f".{sock_path.name}.lock"
+            stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            stale.bind(str(sock_path))
+            stale.close()
+            lock_path.write_text("", encoding="utf-8")
+
+            svc = _make_service()
+            uds = server.serve_uds(svc, sock_path)
+            try:
+                with self.assertRaises(OSError) as ctx:
+                    server.check_uds_path_available(sock_path)
+                self.assertEqual(ctx.exception.errno, errno.EADDRINUSE)
+            finally:
+                uds.shutdown()
+                uds.server_close()
+            self.assertFalse(sock_path.exists())
+            self.assertFalse(lock_path.exists())
+
+    def test_strata_uds_env_var_starts_uds_listener(self):
+        """STRATA_UDS env var selects --uds mode when --uds is not passed on CLI."""
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = Path(td) / "env.sock"
+            ready_ev = threading.Event()
+            stop_sleep = threading.Event()
+
+            def _sink(name: str, payload: dict):
+                if name == "ready":
+                    ready_ev.set()
+
+            def _fake_sleep(_s: float):
+                stop_sleep.wait(timeout=10.0)
+                raise KeyboardInterrupt()
+
+            rc_box: list[int] = []
+
+            def _run():
+                with mock.patch.dict(os.environ, {"STRATA_UDS": str(sock_path)}, clear=False),                      mock.patch.object(server.time, "sleep", side_effect=_fake_sleep):
+                    rc_box.append(server.main(["--engine", "mock"], lifecycle_event=_sink))
+
+            th = threading.Thread(target=_run, daemon=True)
+            th.start()
+            try:
+                self.assertTrue(ready_ev.wait(timeout=10.0), "STRATA_UDS server did not reach ready state")
+                conn = _UnixHTTPConnection(sock_path)
+                try:
+                    conn.request("GET", "/health")
+                    r = conn.getresponse()
+                    self.assertEqual(r.status, 200)
+                finally:
+                    conn.close()
+            finally:
+                stop_sleep.set()
+                th.join(timeout=10.0)
+
+            self.assertEqual(rc_box, [0])
+            self.assertFalse(sock_path.exists())
 
 
 if __name__ == "__main__":

@@ -771,6 +771,12 @@ tables per token). The scaling is fixed for the whole run, because the KV cache 
 
 ### Network access
 
+- **Unix domain socket (POSIX, opt-in):** `--uds /abs/path/to/strata.sock` (or `"uds"` in the config, or the
+  `STRATA_UDS` environment variable) serves the HTTP API over a local Unix domain socket instead of opening a TCP port.
+  `--uds-mode 0600` (or `"uds_mode"`, octal, default `0600`) sets the socket permissions; `--uds` cannot be combined
+  with `--host` or `--port`. Startup and stale-socket cleanup are serialized with an exclusive sibling lockfile so
+  concurrent launches fail with `EADDRINUSE` rather than displacing a live listener, and shutdown unlinks only its own
+  bound inode.
 - **Local only by default** (`127.0.0.1`). For other devices on your network run setup with
   `--host 0.0.0.0 --api-key some-long-secret`, or add `"host": "0.0.0.0"` and `"api_key": "..."` to the config. A key is
   recommended, not required: without one the server starts and warns that anyone who can reach the port can use the model
