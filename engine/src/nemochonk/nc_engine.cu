@@ -43,6 +43,40 @@ static inline bool nc_tc_ok(int sm) {
         }                                                                       \
     } while (0)
 
+// Routed-expert tensors are host-resident unless promoted into a VRAM LRU slot; everything else uploaded to the GPU
+// is dense. token_embd.weight is also host-resident (staged per prompt token), so it does not consume VRAM either.
+static inline bool nc_gguf_is_routed_expert_tensor(const std::string& name) {
+    return name.find("ffn_up_exps.") != std::string::npos ||
+           name.find("ffn_down_exps.") != std::string::npos ||
+           name.find("ffn_gate_exps.") != std::string::npos;
+}
+
+// Split a GGUF directory's tensor bytes into resident dense weights and routed-expert bodies. MXFP4_BLK dense
+// linears are converted to BF16 at upload, so count their BF16 footprint for the prefill-chunk VRAM headroom.
+static void nc_gguf_account_vram(const NcGgufDir& src, size_t& dense_bytes, size_t& expert_bytes,
+                                 bool skip_output = false) {
+    for (const auto& kv : src.tensors()) {
+        const GgufTensorInfo& ti = kv.second;
+        if (nc_gguf_is_routed_expert_tensor(kv.first)) {
+            expert_bytes += (size_t)ti.nbytes;
+            continue;
+        }
+        if (kv.first == "token_embd.weight") continue;
+        // An external MTP GGUF shares the trunk's output head; its own output.weight is never uploaded.
+        if (skip_output && kv.first == "output.weight") continue;
+        size_t nb = (size_t)ti.nbytes;
+        if (ti.qtype == NcQuantType::MXFP4_BLK && ti.dims.size() >= 2) {
+            const size_t K = (size_t)ti.dims[0];
+            const size_t N = (size_t)ti.dims[1];
+            if (K > 0 && N > 0) {
+                const size_t bf16_b = N * K * 2u;
+                if (bf16_b > nb) nb = bf16_b;
+            }
+        }
+        dense_bytes += nb;
+    }
+}
+
 static inline uint16_t host_f32_to_bf16(float x) {
     uint32_t u = 0;
     std::memcpy(&u, &x, sizeof(u));
@@ -154,6 +188,7 @@ struct MoeLayerWeights {
     // Variable-size contiguous host RAM arena holding experts (MXFP4, K-quant, or S4_K/S3_K/S2_K)
     std::unique_ptr<uint8_t[]> host_arena;
     size_t host_arena_bytes = 0;
+    bool host_arena_pinned = false;     // STRATA_NC_PIN_COLD=1: cudaHostRegister'ed, cold PCIe prefill DMAs straight from it
     std::string ckpt_prefix;
     std::vector<HostExpertSlice> slices; // size 512
     bool pinned_mxfp4_no_host = false;
@@ -656,6 +691,8 @@ struct NcEngine::Impl {
     bool taps_dumped = false;
     bool record_gdp_hist = false;
     bool seg_graphs_on = false;     // --cuda-graph / STRATA_NC_CUDA_GRAPH
+    double pcie_frac = 1.0;   // --pcie-frac: share of cold experts streamed over PCIe (needs cold staging on)
+    double pcie_frac_now = -1.0;   // effective share for this request (adaptive: set in forward_input_impl)
     bool capturing = false;         // a segment is being captured on the current GPU's stream
     bool defer_final_sync = false;  // MTP verify: forward_tokens leaves the last stream sync to the caller
 
@@ -2657,6 +2694,41 @@ struct NcEngine::Impl {
                     }
                 }
             }
+            const double frac_sel = (pcie_frac_now >= 0.0) ? pcie_frac_now : pcie_frac;
+            if (use_pcie_cold && frac_sel < 0.9999 && !plan.cold_pcie.empty()) {
+                // --pcie-frac: a share of the cold experts goes over PCIe to the GPU, the rest stays on the CPU
+                // pool; both run at the same time (Flash-Next prompt-path split). The GPU takes the experts with
+                // the most tokens: staging costs bytes per expert, the CPU costs time per token.
+                size_t n_gpu = (size_t)(frac_sel * (double)plan.cold_pcie.size() + 0.5);
+                if (frac_sel > 0.0 && n_gpu == 0 && !plan.cold_pcie.empty()) n_gpu = 1;
+                std::stable_sort(plan.cold_pcie.begin(), plan.cold_pcie.end(),
+                                 [](const std::pair<int, std::vector<std::pair<int32_t, float>>>& a,
+                                    const std::pair<int, std::vector<std::pair<int32_t, float>>>& b) {
+                                     return a.second.size() > b.second.size();
+                                 });
+                for (size_t i = n_gpu; i < plan.cold_pcie.size(); ++i) {
+                    const int e = plan.cold_pcie[i].first;
+                    const auto& cbl = plan.cold_pcie[i].second;
+                    for (size_t j = 0; j < cbl.size(); j += 8) {
+                        int c = (int)std::min<size_t>(8, cbl.size() - j);
+                        CpuExpertGroup cg;
+                        cg.fmt       = m.slices[(size_t)e].fmt;
+                        cg.w1_qtype  = m.w1_qtype;
+                        cg.w2_qtype  = m.w2_qtype;
+                        cg.w1_packed = m.host_w1_p(e);
+                        cg.w1_scale  = m.host_w1_s(e);
+                        cg.w2_packed = m.host_w2_p(e);
+                        cg.w2_scale  = m.host_w2_s(e);
+                        cg.count     = c;
+                        for (int k2 = 0; k2 < c; ++k2) {
+                            cg.token_idx[k2] = cbl[j + k2].first;
+                            cg.weight[k2]    = cbl[j + k2].second;
+                        }
+                        plan.cpu_groups.push_back(cg);
+                    }
+                }
+                plan.cold_pcie.resize(n_gpu);
+            }
             plan.n_gpu_tasks = tok_off;
             plan.n_gpu_groups = grp_cnt;
             plan.n_peer_tasks = p_tok_off;
@@ -2874,7 +2946,11 @@ struct NcEngine::Impl {
                     const int e = plan.cold_pcie[(size_t)(base + si)].first;
                     const auto& toks = plan.cold_pcie[(size_t)(base + si)].second;
                     const size_t off = (size_t)si * m.eb.total();
-                    std::memcpy(h_stage_base + off, m.host_w1_p(e), m.eb.total());
+                    if (m.host_arena_pinned) {
+                        cudaMemcpyAsync(d_stage_base + off, m.host_w1_p(e), m.eb.total(), cudaMemcpyHostToDevice, g.copy_stream);
+                    } else {
+                        std::memcpy(h_stage_base + off, m.host_w1_p(e), m.eb.total());
+                    }
                     const uint8_t* dw1_p = d_stage_base + off;
                     const uint8_t* dw1_s = dw1_p + m.eb.w1_packed;
                     const uint8_t* dw2_p = dw1_s + m.eb.w1_scale;
@@ -2896,8 +2972,10 @@ struct NcEngine::Impl {
                         c_toks += c;
                     }
                 }
-                cudaMemcpyAsync(g.d_cold_stage[buf], g.h_cold_stage[buf], (size_t)n_exp * m.eb.total(),
-                                cudaMemcpyHostToDevice, g.copy_stream);
+                if (!m.host_arena_pinned) {
+                    cudaMemcpyAsync(g.d_cold_stage[buf], g.h_cold_stage[buf], (size_t)n_exp * m.eb.total(),
+                                    cudaMemcpyHostToDevice, g.copy_stream);
+                }
                 cudaMemcpyAsync(g.d_cold_groups[buf], g.h_cold_groups[buf], (size_t)c_grps * sizeof(GpuExpertGroup),
                                 cudaMemcpyHostToDevice, g.copy_stream);
                 cudaMemcpyAsync(g.d_cold_tok[buf], g.h_cold_tok[buf], (size_t)c_toks * sizeof(int32_t),
@@ -3099,6 +3177,10 @@ void NcEngine::unload() {
         if (g.copy_stream) { cudaSetDevice(g.dev_id); cudaStreamSynchronize(g.copy_stream); }
     }
     for (auto& bw : impl_->blocks) {
+        if (bw.moe.host_arena_pinned) {
+            cudaHostUnregister(bw.moe.host_arena.get());
+            bw.moe.host_arena_pinned = false;
+        }
         if (bw.moe.promo_ev) {
             cudaSetDevice(impl_->gpus[(size_t)bw.gpu_slot].dev_id);
             cudaEventDestroy(bw.moe.promo_ev);
@@ -3197,6 +3279,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     {
         const char* eg = std::getenv("STRATA_NC_CUDA_GRAPH");   // used only when --cuda-graph is not given
         impl_->seg_graphs_on = opts.cuda_graph >= 0 ? opts.cuda_graph != 0 : (eg != nullptr && std::atoi(eg) != 0);
+        impl_->pcie_frac = opts.pcie_frac;
 #if defined(STRATA_USE_HIP) && !defined(cudaEventRecordExternal)
         if (impl_->seg_graphs_on) {
             std::fprintf(stderr, "[nc] --cuda-graph requires ROCm 6.2+ (hipEventRecordExternal); disabled on this HIP build\n");
@@ -3454,22 +3537,49 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             size_t rb = (size_t)(opts.vram_reserve_gib * 1024.0 * 1024.0 * 1024.0);
             if (fb > rb) sum_free_b += (fb - rb);
         }
-        size_t model_bytes = 0;
+        // Routed experts can live in host RAM / be promoted on demand, so only resident dense weights consume
+        // guaranteed VRAM. Counting the full expert payload here collapsed auto-chunk to 256 on 12-16 GB cards
+        // and forced every prefill chunk to stream nearly every expert from host RAM again.
+        size_t dense_bytes = 0;
+        size_t expert_bytes = 0;
         if (impl_->is_gguf) {
-            for (const auto& kv : impl_->gguf.tensors()) model_bytes += (size_t)kv.second.nbytes;
+            nc_gguf_account_vram(impl_->gguf, dense_bytes, expert_bytes);
+            if (impl_->has_mtp_gguf) nc_gguf_account_vram(impl_->mtp_gguf, dense_bytes, expert_bytes, true);
         } else {
-            for (const auto& kv : impl_->st.tensors) model_bytes += kv.second.nbytes;
+            for (const auto& kv : impl_->st.tensors) dense_bytes += (size_t)kv.second.nbytes;
         }
         const size_t kv_row_b = nc_kv_row_bytes(cfg_.head_dim, opts.kv_type);
         const size_t kv_est = (size_t)opts.max_ctx * (size_t)cfg_.num_dsa_layers *
                               (2u * kv_row_b + (size_t)cfg_.dsa_head_dim * 2u);
-        const size_t need_b = model_bytes + kv_est;
-        const size_t headroom = (sum_free_b > need_b) ? (sum_free_b - need_b) : 0;
+        const size_t need_b = dense_bytes + kv_est;
+        size_t headroom = (sum_free_b > need_b) ? (sum_free_b - need_b) : 0;
+        // If every expert already fits in the free VRAM, reserve their slots before sizing the activation scratch
+        // so a large-capacity card does not evict experts just to grow the chunk. When experts spill to host RAM
+        // (the common 12-24 GB case) the headroom above the dense+KV footprint is available to activation buffers.
+        const bool experts_fit_vram = (expert_bytes > 0 && expert_bytes < headroom);
+        if (experts_fit_vram) headroom -= expert_bytes;
         const bool allow_1024 = (opts.peer_device >= 0 || n_gpus > 1 || sum_free_b >= (20ULL << 30));
         if (headroom >= (8ULL << 30))                                        Tmax = 4096;
         else if (headroom >= (4ULL << 30))                                   Tmax = 2048;
         else if (headroom >= (1536ULL << 20) || (allow_1024 && sum_free_b >= (12ULL << 30))) Tmax = 1024;
         else                                                                 Tmax = 256;
+        // Host-offloaded MoE: the CPU pool dominates prefill and its intermediate buffers (T*K*I) stop fitting the
+        // last-level cache above ~512 tokens, while each extra chunk token also costs VRAM expert slots.
+        if (expert_bytes > 0 && !experts_fit_vram && Tmax > 512) Tmax = 512;
+        if (opts.pcie_frac < 0.9999 && headroom >= (1536ULL << 20) && Tmax < 2048) Tmax = 2048;
+        if (expert_bytes > 0 && !experts_fit_vram) {
+            const int off_cap = (opts.pcie_frac < 0.9999) ? 2048 : (allow_1024 ? 1024 : 512);
+            if (Tmax > off_cap) Tmax = off_cap;
+        }
+        if (!opts.quiet) {
+            std::fprintf(stderr,
+                         "[nc]   auto chunk=%d: free=%.2f GiB, dense=%.2f GiB, kv_est=%.2f GiB, headroom=%.2f GiB, experts=%.2f GiB\n",
+                         Tmax, (double)sum_free_b / (1024.0 * 1024.0 * 1024.0),
+                         (double)dense_bytes / (1024.0 * 1024.0 * 1024.0),
+                         (double)kv_est / (1024.0 * 1024.0 * 1024.0),
+                         (double)headroom / (1024.0 * 1024.0 * 1024.0),
+                         (double)expert_bytes / (1024.0 * 1024.0 * 1024.0));
+        }
     }
     opts_.max_chunk = Tmax;
     const int H = cfg_.dim;
@@ -3882,7 +3992,12 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                     cudaEventDestroy(pe0);
                     cudaEventDestroy(pe1);
                     const int eff_cpu_thr = (opts.cpu_threads > 0) ? opts.cpu_threads : nc_auto_cpu_threads();
-                    if (gbps >= 36.0) {
+                    if (opts.pcie_frac < 0.9999 && gbps >= 1.0 && Tmax >= 256) {
+                        // A share (--pcie-frac F|auto) works on a slow link: the CPU keeps the larger part
+                        // and the GPU takes a slice while it streams, so the gate opens from ~1 GB/s on.
+                        enable_cold_stage = true;
+                        cold_min_t = 256;
+                    } else if (gbps >= 36.0) {
                         enable_cold_stage = true;
                         cold_min_t = 32;
                     } else if (gbps >= 22.0 && Tmax >= 512 && eff_cpu_thr <= 12) {
@@ -3897,7 +4012,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             }
         }
         if (enable_cold_stage) {
-            const int cslots = std::clamp((int)((32ULL << 20) / impl_->max_eb_total), 4, 32);
+            const char* stage_env = std::getenv("STRATA_NC_COLD_STAGE_MIB");   // opt-in, default 32 MiB as before
+            const size_t stage_mib = stage_env ? (size_t)std::max(1, std::atoi(stage_env)) : 32u;
+            const int cslots = stage_env ? std::clamp((int)((stage_mib << 20) / impl_->max_eb_total), 4, 4096)
+                                         : std::clamp((int)((32ULL << 20) / impl_->max_eb_total), 4, 32);
             const size_t max_tk = (size_t)Tmax * (size_t)cfg_.num_experts_per_tok;
             bool ok_cold = true;
             for (int bi = 0; bi < GpuCtx::COLD_STAGE_BUFS && ok_cold; ++bi) {
@@ -4105,6 +4223,29 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             total_ram_bytes += mp->host_arena_bytes;
             placement_.expert_vram_gib[(size_t)gi] += (double)((size_t)mp->vram_slots * mp->eb.total()) / (1024.0 * 1024.0 * 1024.0);
             placement_.peer_expert_vram_gib += (double)((size_t)mp->peer_vram_slots * mp->eb.total()) / (1024.0 * 1024.0 * 1024.0);
+        }
+    }
+    {   // opt-in/auto: pin the host expert arenas once, so cold PCIe prefill DMAs them without a staging memcpy
+        const char* pin_env = std::getenv("STRATA_NC_PIN_COLD");
+        bool any_cold = false;
+        for (const auto& g : impl_->gpus) any_cold = any_cold || g.cold_stage_slots > 0;
+        const bool do_pin = pin_env ? (std::atoi(pin_env) > 0) : any_cold;
+        if (do_pin) {
+            const auto t0 = std::chrono::steady_clock::now();
+            size_t pinned_b = 0;
+            for (auto& bw : impl_->blocks) {
+                auto& m = bw.moe;
+                if (bw.spec.ffn != FfnKind::MOE || !m.host_arena || m.host_arena_bytes == 0) continue;
+                if (cudaHostRegister(m.host_arena.get(), m.host_arena_bytes, cudaHostRegisterPortable) == cudaSuccess) {
+                    m.host_arena_pinned = true;
+                    pinned_b += m.host_arena_bytes;
+                } else {
+                    cudaGetLastError();
+                }
+            }
+            const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "[nc]   pinned %.2f GiB of host experts for cold PCIe prefill in %.1fs (STRATA_NC_PIN_COLD)\n",
+                         (double)pinned_b / (1024.0 * 1024.0 * 1024.0), secs);
         }
     }
     placement_.total_vram_experts = total_vram_exp;
@@ -4531,6 +4672,20 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         return false;
     }
 
+    // --pcie-frac auto: the share follows the effective prefill chunk. A bigger chunk amortises the same
+    // staging bytes over more tokens, so it pays a larger GPU share (measured 2026-12-19: 0.25 at 512,
+    // 0.35 at 2048, 0.50 at 4096).
+    if (opts_.pcie_frac < 0.0) {
+        const int eff_chunk = (T < opts_.max_chunk) ? T : opts_.max_chunk;
+        double f;
+        if (eff_chunk <= 512)       f = 0.25;
+        else if (eff_chunk <= 1024) f = 0.30;
+        else if (eff_chunk <= 2048) f = 0.35;
+        else                        f = 0.50;
+        impl_->pcie_frac_now = f;
+    } else {
+        impl_->pcie_frac_now = opts_.pcie_frac;
+    }
     const bool do_dump = !opts_.dump_taps_dir.empty() && !impl_->taps_dumped;
     int done = 0;
     while (done < T) {
