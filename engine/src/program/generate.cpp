@@ -14722,7 +14722,39 @@ int main(int argc, char** argv) {
     // The residency table is read by kernels on non-blocking streams, which do not wait for the legacy stream a plain
     // cudaMemcpy runs on, and a pageable copy can return before its DMA has landed: each upload waits for its own copy
     // (the current device's legacy stream, stream 0 - nothing else; HIP has no cudaStreamLegacy name, #550).
+    // HIP: the pipelined decode uploads the table while the next window is in flight and waits for this thread's CPU experts.
+    // On 2x RX 6900 XT the plain copy on stream 0 could then wait forever (the host stayed inside hipMemcpy), so there each
+    // card's copy runs from a page-locked mirror on a stream of its own, and only that stream is waited for.
     auto res_put = [&host_res](int32_t* dst) -> cudaError_t {
+#if defined(STRATA_USE_HIP)
+        struct Lane {
+            cudaStream_t stream = nullptr;
+            int32_t* mirror = nullptr;
+            size_t cap = 0;
+        };
+        static std::mutex mu;
+        static std::map<int, Lane> lanes;   // by device, kept for the process
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess) {
+            const std::lock_guard<std::mutex> lock(mu);
+            Lane& l = lanes[dev];
+            const size_t n = host_res.size();
+            if (l.stream == nullptr && cudaStreamCreateWithFlags(&l.stream, cudaStreamNonBlocking) != cudaSuccess) l.stream = nullptr;
+            if (l.cap < n) {
+                if (l.mirror != nullptr) cudaFreeHost(l.mirror);
+                l.mirror = nullptr;
+                l.cap = 0;
+                if (cudaHostAlloc((void**) &l.mirror, n * sizeof(int32_t), cudaHostAllocPortable) == cudaSuccess) l.cap = n;
+                else l.mirror = nullptr;
+            }
+            if (l.stream != nullptr && l.mirror != nullptr) {
+                std::memcpy(l.mirror, host_res.data(), n * sizeof(int32_t));
+                const cudaError_t e = cudaMemcpyAsync(dst, l.mirror, n * sizeof(int32_t), cudaMemcpyHostToDevice, l.stream);
+                return e != cudaSuccess ? e : cudaStreamSynchronize(l.stream);
+            }
+        }
+        (void) cudaGetLastError();   // no stream or no page-locked memory: the plain copy
+#endif
         const cudaError_t e = cudaMemcpy(dst, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
         return e != cudaSuccess ? e : cudaStreamSynchronize(nullptr);
     };
