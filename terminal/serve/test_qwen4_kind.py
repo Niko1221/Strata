@@ -162,12 +162,16 @@ class Sidecars(unittest.TestCase):
             args = server.engine_args(cfg, EXE, announce=False)
         self.assertEqual(args.count("--mtp-draft-vocab"), 1)
         self.assertTrue(args[args.index("--mtp-draft-vocab") + 1].endswith("draft_vocab_en.bin"))
-        cfg[F.MTP_DRAFT_VOCAB_CONFIG_KEY] = "bogus"                   # not a shipped subset name: no subset from the config, and no --mtp-q4 to resolve one for
+        cfg[F.MTP_DRAFT_VOCAB_CONFIG_KEY] = "bogus"                   # D1: unknown subset falls back to default short draft vocab on non-Mac
         cfg[F.MTP_Q4_CONFIG_KEY] = "bogus"
         cfg["args"] = ["--native", "C:/m/trunk40.gguf", "--spec", "2", "--max-context", "32768"]
         with with_info({"arch": "x", "images": "1", "mtp": "1"}):
             args = server.engine_args(cfg, EXE, announce=False)
-        self.assertNotIn("--mtp-draft-vocab", args)
+        self.assertIn("--mtp-draft-vocab", args)
+        cfg_mac = {**cfg, "backend": "metal"}
+        with with_info({"arch": "x", "images": "1", "mtp": "1"}):
+            args_mac = server.engine_args(cfg_mac, EXE, announce=False)
+        self.assertNotIn("--mtp-draft-vocab", args_mac)
 
     def test_spec_override_in_args_is_announced_when_derived_value_wins(self):
         # #10626: when args has --spec 2 and top-level qwen4_mtp_spec derives --spec 3, announce both values instead of dropping silently.

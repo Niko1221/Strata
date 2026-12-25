@@ -161,8 +161,9 @@ def launch_plan(
     vision_mode: str | None = None,
     kv: str | None = None,
     data_dir: str | Path | None = None,
+    vision: bool = True,
 ) -> list[str]:
-    """Build the clean CLI argv for `strata-glimmer --serve` (zero user env vars)."""
+    """Build the clean CLI argv for `strata-glimmer --serve` (zero user env vars). vision=False: no picture reader, even when its file is beside the model."""
     p = plan(
         vram_gb,
         ram_gb,
@@ -187,7 +188,7 @@ def launch_plan(
     resolved_draft = Path(draft_path) if draft_path else (fam.dflash_sidecar(model_path, data_dir) if p.use_dflash else None)
     if p.use_dflash and resolved_draft and resolved_draft.is_file():
         args += ["--draft", str(resolved_draft)]
-    resolved_mm = Path(mmproj_path) if mmproj_path else fam.mmproj_sidecar(model_path, data_dir)
+    resolved_mm = (Path(mmproj_path) if mmproj_path else fam.mmproj_sidecar(model_path, data_dir)) if vision else None
     if resolved_mm and resolved_mm.is_file():
         args += ["--mmproj", str(resolved_mm), "--vision-mode", vision_mode if vision_mode else "auto"]
     return args

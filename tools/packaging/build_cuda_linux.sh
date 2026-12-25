@@ -41,11 +41,19 @@ shape_rpath=""
 . "$repo/tools/packaging/symbols_build.sh"
 # STRATA_CMAKE_EXTRA: more configure arguments for the engine build, e.g. the model shape of a new family:
 #   STRATA_CMAKE_EXTRA="-DSTRATA_GEOMETRY_FILE=/abs/path/geometry.hpp"   (or -DSTRATA_GEOMETRY=<name>)
+# A5 (#11491): q4_lite Linux CUDA packages must be wide-window (W=128) so KQP/parallel defaults stay enabled.
+q4lite_window_cmake=""
+if [ "${SHAPE:-}" = q4_lite ]; then
+  case " ${STRATA_CMAKE_EXTRA:-} " in
+    *-DSTRATA_WINDOW_MAX_T*) ;;
+    *) q4lite_window_cmake="-DSTRATA_WINDOW_MAX_T=128" ;;
+  esac
+fi
 # shellcheck disable=SC2086
 cmake -G Ninja -S engine -B "$build" -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF \
     -DSTRATA_EXPERIMENTAL_SM60=$sm60 -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_Q6K_EXPERTS=ON \
     -DSTRATA_BUILD_HY4_FLASH=ON \
-    "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual" ${STRATA_CMAKE_EXTRA:-} $shape_cmake $shape_rpath $sym_cmake
+    "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual" ${STRATA_CMAKE_EXTRA:-} $q4lite_window_cmake $shape_cmake $shape_rpath $sym_cmake
 # (llama.cpp's MMQ and strata_kq left the tree in 0.2.16; MMQ comparison builds come from the v0.2.15 tag)
 . "$repo/tools/packaging/engine_targets.sh"
 targets=$(engine_targets cmake "$build")
@@ -75,18 +83,30 @@ if [ -f "$vision_dir/bin/strata-vision" ]; then
   cp "$vision_dir/bin/strata-vision" "$stage/"
   vision_json=", \"vision_archs\": \"$archs\""        # package_engine.py refuses a reader whose archs do not cover the engine's
 fi
-# a wide-window build (-DSTRATA_WINDOW_MAX_T=128 in STRATA_CMAKE_EXTRA) says so: the Control turns batched KQP on only for a package with "verify_max_t"
-wmax=$(printf '%s\n' ${STRATA_CMAKE_EXTRA:-} | sed -n 's/^-DSTRATA_WINDOW_MAX_T\(:STRING\)\{0,1\}=\([0-9][0-9]*\)$/\2/p' | tail -1)
+# the symbol files (owner decision 2026-11-25): split off the stage copies, before package_engine.py hashes them; stored outside the package
+symbols_keep elf "$repo" "$(if [ -n "${SHAPE:-}" ]; then echo "strata-$(echo "$SHAPE" | tr _ -)"; else echo strata-engine; fi)-$ver-linux-x86_64-cuda-$variant" "$stage/strata" $( [ -f "$stage/strata-vision" ] && echo "$stage/strata-vision" )
+"$py" tools/packaging/collect_libs.py --binary "$build/strata" --search "${CUDA_HOME:-/usr/local/cuda}/lib64" --out "$stage" --also 'libcublasLt.so*'
+shape_check env LD_LIBRARY_PATH="$stage" "$stage/strata"
+# A5 (#11491): populate BUILD.json verify_max_t from `strata --build-info` (falling back to the CMake flag for older binaries).
+binfo=$(env LD_LIBRARY_PATH="$stage" "$stage/strata" --build-info 2>/dev/null || true)
+wmax=$("$py" -c 'import json, sys
+try:
+    d = json.loads(sys.argv[1])
+    v = d.get("verify_max_t")
+    print(v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else "")
+except Exception:
+    print("")' "$binfo")
+[ -n "$wmax" ] || wmax=$(printf '%s\n' ${STRATA_CMAKE_EXTRA:-} $q4lite_window_cmake | sed -n 's/^-DSTRATA_WINDOW_MAX_T\(:STRING\)\{0,1\}=\([0-9][0-9]*\)$/\2/p' | tail -1)
+if [ "${SHAPE:-}" = q4_lite ] && [ "${wmax:-0}" -lt 128 ]; then
+  echo "build_cuda_linux.sh: q4_lite CUDA package requires verify_max_t >= 128 (got ${wmax:-unset})" >&2
+  exit 1
+fi
 window_json=""
 [ -z "$wmax" ] || window_json=", \"verify_max_t\": $wmax"
 # the KQP fixes the source carries (tools/packaging/kqp_fix.py, found in the code): the Control's KQP default needs "kqp_fix" too
 fix=$("$py" tools/packaging/kqp_fix.py cuda --repo "$repo") || { echo "build_cuda_linux.sh: kqp_fix.py failed" >&2; exit 1; }
 [ -z "$fix" ] || window_json="$window_json, \"kqp_fix\": $fix"
 echo "{\"version\": \"$ver\", \"source\": \"tools/packaging/build_cuda_linux.sh\", \"archs\": \"$archs\", \"cuda\": \"$cudafull\", \"portable\": true$vision_json$window_json}" > "$stage/BUILD.json"
-# the symbol files (owner decision 2026-11-25): split off the stage copies, before package_engine.py hashes them; stored outside the package
-symbols_keep elf "$repo" "$(if [ -n "${SHAPE:-}" ]; then echo "strata-$(echo "$SHAPE" | tr _ -)"; else echo strata-engine; fi)-$ver-linux-x86_64-cuda-$variant" "$stage/strata" $( [ -f "$stage/strata-vision" ] && echo "$stage/strata-vision" )
-"$py" tools/packaging/collect_libs.py --binary "$build/strata" --search "${CUDA_HOME:-/usr/local/cuda}/lib64" --out "$stage" --also 'libcublasLt.so*'
-shape_check env LD_LIBRARY_PATH="$stage" "$stage/strata"
 arch_args=""; for a in $(echo "$archs" | tr ';,' '  '); do arch_args="$arch_args --arch sm_$a"; done
 mkdir -p "$out"
 # shellcheck disable=SC2086

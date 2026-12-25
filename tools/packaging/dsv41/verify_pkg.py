@@ -159,6 +159,13 @@ def check(folder: Path, *, run: bool = True, notes: list[str] | None = None) -> 
             problems.append(f"notice: licenses/{lib_notices.INTEL_NOTICE} missing from SYCL package")
     if component.platform.startswith("macos") and not (list(folder.rglob("*.metal")) or list(folder.rglob("*.metallib"))):
         problems.append("macOS Metal package must include *.metal or *.metallib beside the program")
+    if component.platform.startswith("windows") and component.backend == "hip":
+        # #11488: rocblas.dll/libhipblaslt.dll resolve ../.kpack from rocm/bin/; never flatten them into package root.
+        for flat in ("rocblas.dll", "libhipblaslt.dll"):
+            if (folder / flat).is_file():
+                problems.append(f"Windows HIP package must keep {flat} under rocm/bin/, not package root (#11488)")
+        if (folder / "rocm" / "bin" / "rocblas.dll").is_file() and not (folder / "rocm" / ".kpack").is_dir():
+            problems.append("Windows HIP package has rocm/bin/rocblas.dll without rocm/.kpack/ (#11488)")
     problems += build_id_problems(folder, component)
     if not run:
         problems += version_problems(folder, component, None, source_version())

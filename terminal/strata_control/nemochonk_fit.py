@@ -679,9 +679,15 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
     if len(chosen_gpus) > MAX_GPUS:
         chosen_gpus = sorted(chosen_gpus, key=_vram_gib, reverse=True)[:MAX_GPUS]
     asym = asymmetric_pair(chosen_gpus)
-    # ncx --peer-device (ncx_peer_engine.inc) is CUDA-only and fully VRAM-resident (no pool mode: exits 6 if 100 % of experts do not fit across both cards).
-    # Emit --peer-device ONLY when backend == "cuda" AND len(chosen_gpus) >= 2 AND p["tier"] == "vram"; otherwise fall back to single-GPU pool+RAM on the lead card (#10329).
-    use_peer = str(backend or "cuda").lower() == "cuda" and len(chosen_gpus) >= 2 and p["tier"] == "vram"
+    # ncx --peer-device (ncx_peer_engine.inc) is CUDA-only. With PEER-POOL fallback (#11405), two 20 GB+ cards (sum >= 36 GiB)
+    # split NemoChonk Ultra/Compact across both cards (full VRAM tier or hybrid pool+RAM tier) instead of leaving half of VRAM unused;
+    # smaller pairs (e.g. 2x12 GB RTX 3060) stay on single-GPU pool+RAM (#10329).
+    total_pair_gib = sum(_vram_gib(g) for g in chosen_gpus[:2])
+    use_peer = (
+        str(backend or "cuda").lower() == "cuda"
+        and len(chosen_gpus) >= 2
+        and (p["tier"] == "vram" or (p["tier"] == "hybrid" and total_pair_gib >= 36.0))
+    )
     peer = None
     peer_gpu = None
     if use_peer:
@@ -697,7 +703,7 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
         p["warnings"] = list(p["warnings"]) + [
             "Multi-GPU peer mode is CUDA-only; using the lead card with RAM offload instead."
             if str(backend or "cuda").lower() != "cuda" else
-            "Multi-GPU peer mode requires both cards to hold all experts in video memory; using the lead card with RAM offload instead."
+            "Multi-GPU peer mode requires both cards to hold all experts or >= 36 GiB combined VRAM; using the lead card with RAM offload instead."
         ]
     else:
         lead_gpu = chosen_gpus[0] if chosen_gpus else None

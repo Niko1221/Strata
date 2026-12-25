@@ -83,20 +83,21 @@ class PackStarts(unittest.TestCase):
         self.assertTrue(out["dmtp5_planned"])
 
     def test_two_cards_name_the_peer(self):
-        # Peer mode requires 100 % expert VRAM fit (tier == "vram") on CUDA (#10329)
+        # Peer mode requires 100 % expert VRAM fit (tier == "vram") or hybrid with >= 36 GiB combined VRAM (#11405) on CUDA
         out = N.launch_plan("Compact", [card(0, 24), card(1, 24)], 64.0)
         self.assertEqual(out["args"], ["--ctx", str(F.DEFAULT_CONTEXT), "--peer-device", "1"])
         self.assertEqual(out["mode"], "split_pipeline")
         asym = N.launch_plan("Ultra", [{**card(0, 24), "compute_cap": "8.9"}, {**card(1, 32), "compute_cap": "12.0"}], 64.0)
         self.assertEqual(asym["args"][asym["args"].index("--peer-device") + 1], "0")           # the stronger card (index 1) leads, the other is the expert tier
         self.assertEqual(asym["mode"], "peer_direct")
-        # 2x12 GB (2x3060) Compact or 2x24 GB Ultra cannot fit 100 % of experts in VRAM -> single-GPU pool+RAM, no --peer-device
+        # 2x12 GB (2x3060) Compact stays single-GPU pool+RAM (#10329); 2x20 GB / 2x24 GB Ultra split via --peer-device (#11405)
         small_pair = N.launch_plan("Compact", [card(0, 12), card(1, 12)], 64.0)
         self.assertNotIn("--peer-device", small_pair["args"])
         self.assertEqual(small_pair["mode"], "single_gpu")
         ultra_pair = N.launch_plan("Ultra", [card(0, 24), card(1, 24)], 64.0)
-        self.assertNotIn("--peer-device", ultra_pair["args"])
-        self.assertEqual(ultra_pair["mode"], "single_gpu")
+        self.assertIn("--peer-device", ultra_pair["args"])
+        ultra_3080 = N.launch_plan("Ultra", [card(0, 20), card(1, 20)], 64.0)
+        self.assertIn("--peer-device", ultra_3080["args"])
 
     def test_a_vram_budget_is_ncxs_vram_gib(self):
         out = N.launch_plan("Ultra", [card(0, 24)], 64.0, vram_budget_gib=20.0, cpu_threads=6)

@@ -464,8 +464,9 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 vocab = drafting.shipped_vocab(choice) if isinstance(choice, str) and choice in drafting.VOCAB_FILES else None
                 if vocab is not None and vocab.is_file():                           # the shipped subset the config names
                     args += ["--mtp-draft-vocab", str(vocab)]
-                elif "--mtp-q4" in args and args[args.index("--mtp-q4") + 1] in ("head", "all"):
-                    vocab = drafting.vocab_path(args)                               # the subset the Q4_0 head reads: the same resolution a DFlash2 start uses
+                elif str(cfg.get("backend") or "cuda").lower() != "metal":
+                    # D1: give every non-Mac Qwen4 draft layer (Unsloth, GSQ-RCO, and .strata) the locale-appropriate short vocab list.
+                    vocab = drafting.vocab_path(args)
                     if vocab is not None:
                         args += ["--mtp-draft-vocab", str(vocab)]
             from serve import kqp_default
@@ -494,8 +495,70 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_WORDS}", flush=True)
     from serve import kqp_default
+    args = _with_a2_prefill_default(cfg, args, announce=announce)
     args = args + kqp_default.lookup_args(cfg, args, announce=announce)       # a single chat on a wide-window (W>8) CUDA package gets the 8-row build's --lookup-max-t 12 (serve/kqp_default.py)
     return with_windows_vram_rule(cfg, args, announce=announce)
+
+
+def _with_a2_prefill_default(cfg: dict, args: list, *, engine_version: str | None = None, vram_gib: float | None = None,
+                             platform: str | None = None, archs: list[str] | tuple[str, ...] | None = None,
+                             announce: bool = True) -> list:
+    """A2: stop forcing --prefill 4096 on Qwen4 GGUF single-chat launches where engine >= 0.1.94 picks a better chunk.
+
+    * NVIDIA >= 12 GB, Radeon Linux, Strix Halo, DGX Spark -> ``auto``
+    * RX 6000 / RX 7000 Windows -> ``7168``
+    * < 12 GB, Arc, Mac, .strata tiers, parallel > 1, older engines, or user-typed ``--prefill`` -> unchanged.
+    """
+    if not is_qwen4(cfg) or is_strata_build(cfg):
+        return args
+    from strata_control import user_args
+    if "--prefill" in user_args.capture(cfg):
+        return args
+    if "--prefill" not in args:
+        return args
+    idx = args.index("--prefill")
+    if idx + 1 >= len(args) or str(args[idx + 1]) != "4096":
+        return args
+    if "--parallel" in args:
+        p_idx = args.index("--parallel")
+        if p_idx + 1 < len(args):
+            try:
+                if int(args[p_idx + 1]) > 1:
+                    return args
+            except ValueError:
+                pass
+    ver = engine_version or str(cfg.get("engine_version") or "").strip()
+    if ver:
+        parts = []
+        for tok in ver.lstrip("v").split(".")[:3]:
+            if tok.isdigit():
+                parts.append(int(tok))
+        if len(parts) >= 3 and tuple(parts[:3]) < (0, 1, 94):
+            return args
+    be = str(cfg.get("backend") or "cuda").strip().lower()
+    plat = (platform or sys.platform).lower()
+    is_win = plat.startswith("win")
+    is_linux = plat.startswith("linux")
+    a_set = {str(a).strip().lower() for a in (archs or ()) if str(a).strip()}
+    if be in ("sycl", "metal"):
+        return args
+    new_val = None
+    if be == "cuda":
+        gib = vram_gib if vram_gib is not None else windows_card_gib(cfg)
+        if gib is not None and gib >= 11.5:
+            new_val = "auto"
+    elif be == "hip":
+        if is_linux or any(a.startswith("gfx115") for a in a_set):
+            new_val = "auto"
+        elif is_win and any(a.startswith(("gfx103", "gfx110")) for a in a_set):
+            new_val = "7168"
+    if new_val is None:
+        return args
+    out = list(args)
+    out[idx + 1] = new_val
+    if announce:
+        print(f"[strata] Qwen4-35B-A3B: using --prefill {new_val} (A2 default; set --prefill 4096 to keep the old chunk)", flush=True)
+    return out
 
 
 # ---- a Windows PC and the GGUF build: video memory and RAM the system keeps (#8413) ----

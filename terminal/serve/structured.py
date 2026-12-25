@@ -217,6 +217,17 @@ def prepare_format(response_format, messages, with_tools=False, *, inject_prompt
     if response_format.get("repair_latex_escapes") is True:
         validator = _Repairing(validator)
     messages = [dict(message) for message in messages]
+    at_end = response_format.get("directive_position") == "end"
+    if at_end and messages:
+        # A23 (#8940): optional end-of-last-user-message placement improves schema adherence on Qwen4.
+        target = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"), None)
+        if target is not None:
+            content = messages[target].get("content") or ""
+            if isinstance(content, list):
+                messages[target]["content"] = content + [{"type": "text", "text": directive}]
+            else:
+                messages[target]["content"] = content + "\n\n" + directive
+            return messages, validator
     if messages and messages[0].get("role") == "system":
         content = messages[0].get("content") or ""
         if isinstance(content, list):

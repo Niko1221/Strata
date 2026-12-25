@@ -486,10 +486,12 @@ class LaunchPlan(unittest.TestCase):
         peer_ok = N.launch_plan("Compact", two_24, 64.0, backend="cuda")
         self.assertEqual(peer_ok["tier"], "vram")
         self.assertIn("--peer-device", peer_ok["args"])
-        # 2x24 GB Ultra does NOT hold 100 % of Ultra's 42.2 GiB experts -> no --peer-device
+        # #11405: 2x RTX 3080 20 GB (40 GB) and 2x24 GB (48 GB) split Ultra via --peer-device (PEER-POOL fallback on EP-2 OOM)
+        two_3080_20 = [card(0, 20), card(1, 20)]
+        ultra_20 = N.launch_plan("Ultra", two_3080_20, 64.0, backend="cuda")
+        self.assertIn("--peer-device", ultra_20["args"])
         ultra_24 = N.launch_plan("Ultra", two_24, 64.0, backend="cuda")
-        self.assertNotIn("--peer-device", ultra_24["args"])
-        self.assertEqual(ultra_24["mode"], "single_gpu")
+        self.assertIn("--peer-device", ultra_24["args"])
         # 2x24 GB HIP Compact: peer mode is CUDA-only -> no --peer-device
         hip_24 = N.launch_plan("Compact", two_24, 64.0, backend="hip")
         self.assertNotIn("--peer-device", hip_24["args"])

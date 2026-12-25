@@ -61,14 +61,6 @@ trap 'rm -rf "$stage"' EXIT
 cp "$build/strata" "$stage/"
 [ -z "$reader" ] || cp "$reader" "$stage/"
 code=${aot:+AOT $aot}; code=${code:-JIT from SPIR-V}
-# a wide-window build (-DSTRATA_WINDOW_MAX_T=128 in STRATA_CMAKE_EXTRA) says so: the Control turns batched KQP on only for a package with "verify_max_t"
-wmax=$(printf '%s\n' ${STRATA_CMAKE_EXTRA:-} | sed -n 's/^-DSTRATA_WINDOW_MAX_T\(:STRING\)\{0,1\}=\([0-9][0-9]*\)$/\2/p' | tail -1)
-window_json=""
-[ -z "$wmax" ] || window_json=", \"verify_max_t\": $wmax"
-# the KQP fixes the source carries (tools/packaging/kqp_fix.py, found in the code): the Control's KQP default needs "kqp_fix" too
-fix=$("$py" tools/packaging/kqp_fix.py sycl --repo "$repo") || { echo "build_sycl_linux.sh: kqp_fix.py failed" >&2; exit 1; }
-[ -z "$fix" ] || window_json="$window_json, \"kqp_fix\": $fix"
-echo "{\"version\": \"$ver\", \"source\": \"tools/packaging/build_sycl_linux.sh\", \"sycl\": \"oneAPI DPC++ $iccver ($code)\", \"portable\": false$window_json}" > "$stage/BUILD.json"
 # libsycl and the MKL SYCL libraries come through ldd; the Unified Runtime adapters (level zero, opencl) are dlopen'd, so they are named
 set -- --search "$oneapi/compiler/latest/lib" --search "$oneapi/mkl/latest/lib"
 [ -d "$oneapi/umf/latest/lib" ] && set -- "$@" --search "$oneapi/umf/latest/lib"
@@ -88,6 +80,22 @@ if [ -n "${SYMBOLS_DIR:-}" ] && [ -f "$SYMBOLS_DIR/$pkg_sym/symbols.json" ]; the
   "$py" -c 'import hashlib, json, pathlib, sys; sj = pathlib.Path(sys.argv[1]); st = pathlib.Path(sys.argv[2]); d = json.loads(sj.read_text(encoding="utf-8")); [r.__setitem__("sha256", hashlib.sha256((st / r["file"]).read_bytes()).hexdigest()) for r in (d if isinstance(d, list) else d.get("files", [])) if (st / r.get("file", "")).is_file()]; sj.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")' "$SYMBOLS_DIR/$pkg_sym/symbols.json" "$stage"
 fi
 shape_check "$stage/strata"
+# A5 (#11491): populate BUILD.json verify_max_t from `strata --build-info` (falling back to STRATA_CMAKE_EXTRA for older binaries).
+binfo=$(env -i "$stage/strata" --build-info 2>/dev/null || true)
+wmax=$("$py" -c 'import json, sys
+try:
+    d = json.loads(sys.argv[1])
+    v = d.get("verify_max_t")
+    print(v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else "")
+except Exception:
+    print("")' "$binfo")
+[ -n "$wmax" ] || wmax=$(printf '%s\n' ${STRATA_CMAKE_EXTRA:-} | sed -n 's/^-DSTRATA_WINDOW_MAX_T\(:STRING\)\{0,1\}=\([0-9][0-9]*\)$/\2/p' | tail -1)
+window_json=""
+[ -z "$wmax" ] || window_json=", \"verify_max_t\": $wmax"
+# the KQP fixes the source carries (tools/packaging/kqp_fix.py, found in the code): the Control's KQP default needs "kqp_fix" too
+fix=$("$py" tools/packaging/kqp_fix.py sycl --repo "$repo") || { echo "build_sycl_linux.sh: kqp_fix.py failed" >&2; exit 1; }
+[ -z "$fix" ] || window_json="$window_json, \"kqp_fix\": $fix"
+echo "{\"version\": \"$ver\", \"source\": \"tools/packaging/build_sycl_linux.sh\", \"sycl\": \"oneAPI DPC++ $iccver ($code)\", \"portable\": false$window_json}" > "$stage/BUILD.json"
 if [ -n "$aot" ]; then arch_args=$(echo "$aot" | tr ',' '\n' | sed 's/^/--arch /' | tr '\n' ' '); else arch_args="--arch intel-arc"; fi
 mkdir -p "$out"
 # shellcheck disable=SC2086

@@ -741,8 +741,11 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
     hw = hardware or updater.detect_hardware()
     have = newest_version(shape, components)
     name = shown(shape, title)
-    if automatic and have and str(os.environ.get("STRATA_NO_AUTO_UPDATE") or "").strip().lower() in ("1", "true", "yes"):
-        # #10274: explicit opt-out from automatic launch-time shape engine updates (keeps installed engine offline).
+    no_auto_raw = os.environ.get("STRATA_NO_AUTO_UPDATE")
+    in_container = Path("/.dockerenv").is_file() or str(os.environ.get("STRATA_CONTAINER") or "").strip().lower() in ("1", "true", "yes")
+    no_auto = (str(no_auto_raw).strip().lower() in ("1", "true", "yes")) if no_auto_raw is not None and str(no_auto_raw).strip() != "" else in_container
+    if automatic and have and no_auto:
+        # #10274 / A25 (#8839): opt-out (and default inside container images) keeps the bundled engine version.
         try:
             return find(shape, components, full=False, title=title).exe
         except ec.EngineMissing:

@@ -290,11 +290,19 @@ class ChatTemplate:
                 prompt = render(messages, tools)
                 return all(f'[TOOL_CALLS]strata_caps_call_{i}[ARGS]{{"arg": "strata_caps_arg_{i}"}}' in prompt
                            and f"[TOOL_RESULTS]strata_caps_result_{i}[/TOOL_RESULTS]" in prompt for i in range(count))
+            # #11656: only advertise preserve_reasoning if the template actually drops historical thinking when preserve_thinking=False.
+            def render_with(msgs, extra):
+                try:
+                    return self.tpl.render(messages=msgs, tools=tools, add_generation_prompt=True, **extra)
+                except Exception:
+                    return render(msgs, tools)
+            kept = "strata_caps_reasoning" in render_with(history, {"preserve_thinking": True, "preserve_reasoning": True})
+            dropped = "strata_caps_reasoning" not in render_with(history, {"preserve_thinking": False, "preserve_reasoning": False})
             return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description", "[AVAILABLE_TOOLS]")),
                     "supports_tool_calls": nemochonk_calls(1),
                     "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
                     "supports_parallel_tool_calls": nemochonk_calls(2),
-                    "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
+                    "supports_preserve_reasoning": bool(kept and dropped)}
         if self._is_muse:                        # Muse Glimmer: ATEM calls in a `to=NAME` channel; tool results carry `name`
             def muse_calls(count):
                 calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}}
@@ -652,9 +660,17 @@ def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
     return v
 
 
+_HAS_TAG_RE_CACHE: dict[tuple[str, ...], re.Pattern] = {}
+
+
 def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
     if isinstance(v, str):
-        return any(tag in v for tag in tags)
+        key = tuple(tags)
+        rx = _HAS_TAG_RE_CACHE.get(key)
+        if rx is None:
+            rx = re.compile("|".join(map(re.escape, key))) if key else re.compile(r"(?!)")
+            _HAS_TAG_RE_CACHE[key] = rx
+        return rx.search(v) is not None
     if isinstance(v, dict):
         return any(_has_tag(x, tags) for x in v.values())
     if isinstance(v, list):
@@ -2347,11 +2363,20 @@ def without_plural(name):
 
 
 def is_string_array(prop):
-    """#6285: a parameter declared `array` whose items are strings."""
+    """#6285 / #11031: a parameter declared `array` whose items are strictly strings (not objects or unions allowing objects)."""
     if not isinstance(prop, dict) or declared_type(prop) != "array":
         return False
     items = prop.get("items")
-    return isinstance(items, dict) and _declares(declared_type(items), "string")
+    if not isinstance(items, dict):
+        return False
+    for combo in ("anyOf", "oneOf", "allOf"):
+        opts = items.get(combo)
+        if isinstance(opts, list) and any(isinstance(o, dict) and declared_type(o) != "string" for o in opts):
+            return False
+    t = declared_type(items)
+    if isinstance(t, list):
+        return bool(t) and all(x == "string" for x in t)
+    return t == "string"
 
 
 def borrowed_parameter(written, props, required):
@@ -2737,9 +2762,22 @@ class OutputParser:
                     aliases.setdefault("mcp__" + rest.rsplit("__", 1)[1], set()).add(name)
             elif "__" not in name:
                 aliases.setdefault("mcp__" + name, set()).add(name)
-        # Qwen sometimes shortens Codex's declared shell tool to `exec`.
+        # #11406: unambiguous prefix-boundary aliases (e.g. `exec` -> `exec_command`, `read` -> `read_file`):
+        # only when the prefix is >= 3 chars, not already declared, and matches exactly one declared tool.
+        # Specific aliases above (exact declared names, namespace/MCP spellings) keep priority.
         if "exec_command" in self.schemas:
             aliases.setdefault("exec", {"exec_command"})
+        prefix_aliases: dict[str, set[str]] = {}
+        for name in self.schemas:
+            if isinstance(name, str) and "_" in name and "." not in name and not name.startswith("mcp__"):
+                parts = name.split("_")
+                for cut in range(1, len(parts)):
+                    prefix = "_".join(parts[:cut])
+                    if len(prefix) >= 3 and prefix not in self.schemas and prefix not in aliases:
+                        prefix_aliases.setdefault(prefix, set()).add(name)
+        for prefix, names in prefix_aliases.items():
+            if len(names) == 1:
+                aliases.setdefault(prefix, names)
         self.aliases = _AliasMap({alias: next(iter(names)) for alias, names in aliases.items()
                                   if len(names) == 1 and alias not in self.schemas},
                                  declared=self.schemas)

@@ -425,10 +425,10 @@ class _ReuseResponse:
     instead of tearing the socket down. A response that was not read to the end (an aborted run)
     closes the connection instead, because leftover bytes would corrupt the next request on it."""
 
-    def __init__(self, resp, conn, host, pool):
+    def __init__(self, resp, conn, pool_key, pool):
         self._resp = resp
         self._conn = conn
-        self._host = host
+        self._key = pool_key
         self._pool = pool
         self._released = False
 
@@ -479,9 +479,9 @@ class _ReuseResponse:
         except Exception:
             finished = False
         if finished and getattr(self._conn, "sock", None) is not None and not getattr(self._resp, "will_close", False):
-            self._pool[self._host] = self._conn
+            self._pool[self._key] = self._conn
         else:
-            self._pool.pop(self._host, None)
+            self._pool.pop(self._key, None)
             try:
                 self._resp.close()
             except Exception:
@@ -492,9 +492,27 @@ class _ReuseResponse:
                 pass
 
 
+def _tunnel_target(tunnel_host: str, default_port: int) -> tuple[str, int]:
+    """Normalize a urllib ``_tunnel_host`` (``host``, ``host:port``, or ``[ipv6]:port``) to ``(host, port)``."""
+    raw = str(tunnel_host).strip()
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end != -1:
+            host = raw[1:end].lower()
+            rest = raw[end + 1:]
+            if rest.startswith(":") and rest[1:].isdigit():
+                return (host, int(rest[1:]))
+            return (host, default_port)
+    elif raw.count(":") == 1:
+        host, port_s = raw.rsplit(":", 1)
+        if port_s.isdigit():
+            return (host.lower(), int(port_s))
+    return (raw.lower(), default_port)
+
+
 class _ReuseMixin:
-    """do_open that reuses a per-thread, per-host connection rather than opening one per request
-    and closing it after the response (urllib's default)."""
+    """do_open that reuses a per-thread connection keyed by proxy/host and CONNECT tunnel target
+    rather than opening one per request and closing it after the response (urllib's default)."""
 
     def do_open(self, http_class, req, **http_conn_args) -> Any:
         host = req.host
@@ -505,18 +523,29 @@ class _ReuseMixin:
         headers.update(req.headers)
         headers = {name.title(): val for name, val in headers.items()}
         tunnel = None
+        scheme = "https" if issubclass(http_class, http.client.HTTPSConnection) else "http"
+        proxy_auth_val = None
         if req._tunnel_host:
             tunnel = (req._tunnel_host, {})
             proxy_auth = "Proxy-Authorization"
             if proxy_auth in headers:
-                tunnel[1][proxy_auth] = headers[proxy_auth]
+                proxy_auth_val = headers[proxy_auth]
+                tunnel[1][proxy_auth] = proxy_auth_val
                 del headers[proxy_auth]
+        if tunnel is not None:
+            default_port = 443 if scheme == "https" else 80
+            thost, tport = _tunnel_target(tunnel[0], default_port)
+            # Key by (scheme, proxy_addr, target_host, target_port, proxy_auth) so distinct HTTPS hosts
+            # behind one HTTP CONNECT proxy never share a tunnel socket (#11494, #11510, #11589, #11626).
+            pool_key = (scheme, host.lower(), thost, tport, proxy_auth_val)
+        else:
+            pool_key = (scheme, host.lower(), None, None, None)
 
-        conn = pool.get(host)
+        conn = pool.get(pool_key)
         if conn is None:
             conn = http_class(host, timeout=req.timeout, **http_conn_args)
             conn.set_debuglevel(self._debuglevel)
-            pool[host] = conn
+            pool[pool_key] = conn
         else:
             conn.timeout = req.timeout
             if conn.sock is not None:                       # bound send + header wait like a connect phase
@@ -537,7 +566,7 @@ class _ReuseMixin:
             # A reused socket may have gone stale (the server closed it). Drop it so the next attempt
             # opens a fresh connection, and let netpolicy's own retry (its urlopen) drive the retry:
             # an extra retry here would double-count against netpolicy's connection budget.
-            pool.pop(host, None)
+            pool.pop(pool_key, None)
             try:
                 conn.close()
             except Exception:
@@ -545,7 +574,7 @@ class _ReuseMixin:
             raise urllib.error.URLError(exc) from exc
         resp.url = req.get_full_url()
         resp.msg = resp.reason
-        return _ReuseResponse(resp, conn, host, pool)
+        return _ReuseResponse(resp, conn, pool_key, pool)
 
 
 def _handlers(stall: float):

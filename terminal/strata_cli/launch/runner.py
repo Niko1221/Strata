@@ -284,7 +284,12 @@ def desc_matches(desc: dict, s: S.LaunchSettings, *, arch: str | None = None) ->
     if q36_kv is not None:
         if own_path_fit.kv_format(desc.get("kv")) != q36_kv:
             return False
-    elif s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b", "glimmer"):
+    elif s.family == "glimmer":
+        from strata_control import glimmer_family as GF
+        want_kv = str(s.kv or "").lower()
+        if want_kv in GF.KV_FORMATS and str(desc.get("kv") or GF.DEFAULT_KV).lower() != want_kv:
+            return False                                     # --kv names another Muse-Glimmer memory format than the installed one: setup runs again (it takes these, setup_args)
+    elif s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
         want_kv = s.kv or ("int8" if (s.context or 32768) > 8192 else "fp16")
         if desc.get("kv") not in (None, want_kv) and (s.context or 32768) > 8192:
             return False
@@ -294,7 +299,7 @@ def desc_matches(desc: dict, s: S.LaunchSettings, *, arch: str | None = None) ->
     want_off = s.vision in ("off", "no")
     if want_off != (images == "off"):
         return False
-    if s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b", "glimmer") and s.vision in ("gpu", "cpu") and images != s.vision:
+    if s.family not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b") and s.vision in ("gpu", "cpu") and images != s.vision:
         return False
     return True
 
@@ -515,6 +520,21 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
             while "--draft" in args:
                 i = args.index("--draft")
                 del args[i:i + (2 if i + 1 < len(args) and not args[i + 1].startswith("--") else 1)]
+        drafting_word = str(s.drafting or "").strip().lower()
+        if drafting_word == "off":
+            cfg.pop(GF.DRAFT_CONFIG_KEY, None)
+            while "--draft" in args:
+                i = args.index("--draft")
+                del args[i:i + (2 if i + 1 < len(args) and not args[i + 1].startswith("--") else 1)]
+        elif drafting_word in ("dflash2", "mtp", "on") and s.mtp != "off":
+            draft_cfg = cfg.get(GF.DRAFT_CONFIG_KEY)
+            model_arg = s.model_path or next((args[i + 1] for i, a in enumerate(args[:-1]) if a == "--model"), None)
+            resolved = Path(draft_cfg) if draft_cfg and Path(draft_cfg).is_file() else None
+            if resolved is None:
+                resolved = GF.dflash_sidecar(model_arg, s.data_dir)
+            if resolved and resolved.is_file():
+                cfg[GF.DRAFT_CONFIG_KEY] = str(resolved)
+                put("--draft", str(resolved))
         if s.effort:
             cfg["reasoning_effort"] = GF.reasoning_level(s.effort)
         cfg["args"] = args
@@ -1182,11 +1202,15 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                 cfg["args"] = cargs
             elif s.vision in ("gpu", "cpu") and "--vision" in cargs and "--vision-device" not in extra:
                 extra = {**extra, "--vision-device": s.vision}
+    qwen4_effort_ignored = False
     if is_qwen4:                                             # --thinking is serve's (the chat template's switch); the sidecar is the config key qwen4_mtp, turned into the engine's flags at the start (serve)
         from strata_control import qwen4_family
         effort = qwen4_family.effort_of(s.effort) or qwen4_family.effort_of(s.thinking)       # --effort wins; --thinking on|off is the alias (high | off); nothing said: the saved one stays
         if effort:
             cfg.update(qwen4_family.effort_keys(effort))                  # the level, the plain switch beside it and the word that says the switch is this launch's own (serve/qwen4_kind.py _config_level)
+        elif getattr(s, "effort", None) or getattr(s, "thinking", None):
+            # #11387: an unsupported level (e.g. --effort medium on Qwen4) must not discard the previously saved level.
+            qwen4_effort_ignored = True
         cfg.pop("mtp", None)
         q4_build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
         asked_mtp = s.mtp or {"off": "off", "mtp": "on"}.get(str(s.drafting or ""))       # `--drafting off|mtp` (the Docker image's DRAFTING, the launcher's drafter choice) is the same question for Qwen4: its drafter IS the MTP layer, so off clears the key and the mode word too (it used to leave the stale sidecar key to start `--mtp ... --spec 3`)
@@ -1307,7 +1331,10 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
     from strata_control import draft_layer
     draft_layer.apply(cfg)                                   # "mtp": false (from the installed config too) never sits beside --mtp in the saved args (B10)
     apply_user_defaults(cfg, base, defaults or {})            # #5858: the user's run-defaults.json, below everything else
-    carry_settings(cfg, prev, effort_asked=bool(getattr(s, "effort", None) or getattr(s, "thinking", None)), base=base)      # what the Settings view saved since the last start survives this launch (the thinking level too, unless --effort / --thinking name one)
+    effort_asked = bool(getattr(s, "effort", None) or getattr(s, "thinking", None)) and not qwen4_effort_ignored
+    carry_settings(cfg, prev, effort_asked=effort_asked, base=base)      # what the Settings view saved since the last start survives this launch (the thinking level too, unless --effort / --thinking name a supported one)
+    if s.family == "glimmer" or str(cfg.get("arch") or "").lower() == "muse-glimmer":
+        cfg = apply_choices(cfg, s)
     stamp = _effort_of(base)
     if stamp:
         cfg[EFFORT_BASE_KEY] = stamp                            # what the installed config said when this copy was made (effort_moved)
@@ -3053,7 +3080,7 @@ class Runner:
                 if native is None and s.family not in ("qwen", "unsloth"):
                     got = False                              # no file to look at and no reason to assume a Flash-Next shape
                 else:
-                    cards = [int(g) for g in s.gpus] if s.gpus else None
+                    cards = self._effective_cli_gpus()
                     got = SE.expected(base, indexes=cards, native=native, context=int(s.context or SE.TESTED_CONTEXT),
                                       kv=next((str(a2) for a1, a2 in zip(base.get("args") or [], (base.get("args") or [])[1:]) if a1 == "--kv"), None),
                                       allow_untested=os.environ.get("STRATA_SPLIT_ALLOW_UNTESTED") == "1", probe=self.card_probe())
@@ -3062,10 +3089,16 @@ class Runner:
         self._split_expected = got
         return got
 
+    def _effective_cli_gpus(self) -> list[int] | None:
+        if self.s.gpu_roles:
+            return [int(k) for k, v in self.s.gpu_roles.items() if str(k).strip().isdigit() and str(v).strip().lower() != "off"]
+        return list(self.s.gpus) if self.s.gpus else None
+
     def drafting_inputs(self, cfg: dict) -> dict:
         """What strata_control/drafting.py needs to decide for this launch: the choice, the card class, the model and the data folder."""
         from strata_control import drafting
-        backend, archs = drafting.hardware_of_config(cfg, self.s.gpus)   # #5109: the config's card family on a mixed NVIDIA + AMD computer; this launch's cards
+        cli_gpus = self._effective_cli_gpus()
+        backend, archs = drafting.hardware_of_config(cfg, cli_gpus)   # #5109: the config's card family on a mixed NVIDIA + AMD computer; this launch's cards
         mode = self.s.drafting if self.s.drafting is not None else cfg.get("drafting")
         args = cfg.get("args") or []
         if cfg.get("mtp") is False and drafting.normalize(mode) == "auto":
@@ -3078,23 +3111,41 @@ class Runner:
                 name = self.catalog.model_name_of(self.s.family, self.s.model)
             except Exception:                                # noqa: BLE001 - an unreadable table is only the old, generic plan
                 name = None
-        split = bool(self.s.gpus and len(self.s.gpus) > 1)
+        merged = drafting.merged_args(cfg)
+        if cli_gpus is not None:
+            gpus = cli_gpus
+        else:
+            from serve.server_parts.engines import gpu_list
+            try:
+                gpus = gpu_list(cfg)
+            except (TypeError, ValueError):
+                gpus = []
+        split = len(gpus) > 1 and "--peer-device" not in merged
+        eff_cfg = cfg
+        if self.s.extra:
+            from strata_control import tune_knobs
+            _, e_changes = S.as_argv_changes(self.s.extra, tune_knobs.BOOL_FLAGS, S.WORD_VALUE_FLAGS)
+            if e_changes:
+                base_env = dict(cfg.get("env")) if isinstance(cfg.get("env"), dict) else {}
+                eff_cfg = {**cfg, "env": tune_knobs.apply_to_env(base_env, e_changes)}
+        env = drafting.merged_env(eff_cfg)
+        slots = int(self.s.parallel or 0)
         slot_drafts = False
-        if str(backend or "").lower() == "cuda" and drafting.request_count(args, int(self.s.parallel or 0)) in drafting.SLOT_DRAFT_REQUESTS:     # (the card is only read for a start that could be in the class)
+        if str(backend or "").lower() == "cuda" and drafting.request_count(args, slots) in drafting.SLOT_DRAFT_REQUESTS:     # (the card is only read for a start that could be in the class)
             sig = self.drafting_signals(cfg, {"backend": backend, "archs": archs})
-            slot_drafts = drafting.slot_drafts_by_default(mode, backend=backend, archs=archs, vram_mib=sig["vram_mib"], args=sig["args"], slots=int(self.s.parallel or 0), split=split)   # the drafter is fetched before the start (ensure_drafter)
+            slot_drafts = drafting.slot_drafts_by_default(mode, backend=backend, archs=archs, vram_mib=sig["vram_mib"], args=sig["args"], slots=slots, split=split, env=env)   # the drafter is fetched before the start (ensure_drafter)
         return {"mode": mode, "klass": drafting.card_class(archs), "model_name": name, "family": self.s.family,
                 "data_dir": drafting.data_dir_of(args) or (Path(self.s.data_dir) if self.s.data_dir else None),
                 "backend": backend, "archs": archs, "mtp_here": drafting.mtp_ready(args) if cfg else None,
                 "pack": drafting.custom_pack(cfg), "tap": drafting.custom_tap(cfg),     # the config's own DFlash2 drafter (dflash2.pack / draft_model) and its tap style
-                "blocked": drafting.blocked_by(args, split=split, slots=int(self.s.parallel or 0), named=drafting.normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts),
-                "slots_none": drafting.slots_draft_nothing(drafting.merged_args(cfg), int(self.s.parallel or 0)),
-                "mtp_dropped": drafting.batch_mtp_dropped(drafting.merged_args(cfg), int(self.s.parallel or 0), len(self.s.gpus) if split else 1)}
+                "blocked": drafting.blocked_by(args, split=split, slots=slots, named=drafting.normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts),
+                "slots_none": drafting.slots_draft_nothing(merged, slots, env=env),
+                "mtp_dropped": drafting.batch_mtp_dropped(merged, slots, len(gpus) if split else 1, env=env)}
 
     def drafting_signals(self, cfg: dict, want: dict) -> dict:
         """The two signals drafting.tuned_applies reads besides the backend and the card: the arguments (--expert-cache and the others the confidence reads, with the person's own
         options over them as the server merges them) and the memory of the ONE card this launch uses (None: several cards, a shared-memory chip, or not readable)."""
-        return card_signals(cfg, self.s.gpus, want)
+        return card_signals(cfg, self._effective_cli_gpus(), want)
 
     def one_request_for_dflash2(self, config: Path) -> bool:
         """DFlash2 chosen on purpose and the person gave no number of requests: one at a time, said once (drafting.wants_one_request)."""
@@ -4579,6 +4630,13 @@ class Runner:
             return drafting.summary_line(drafting.Decision("off", "off"))
         try:
             base, cfg = self.installed_state()
+            if base is not None and self.other_copy() is not None:
+                cfg = None
+            elif base is not None:
+                try:
+                    cfg = read_config(base)
+                except (OSError, ValueError):
+                    pass
             want = self.drafting_inputs(cfg or {})
             if self.split_expected(cfg) and drafting.normalize(want.get("mode")) == "mtp":
                 from strata_control.discovery import MTP_FETCH_GB

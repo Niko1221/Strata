@@ -437,6 +437,12 @@ GYRO_FILES = {
     "Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf":
         (91965774272, "7aa36d15131d255179ab6c87fa9c9f81a0b541fc9e81e959d4c3e29eb20feb5f"),
 }
+# Verified current HF main / ModelScope master hashes (commit fb2330c27fa946dceee90ed146ce02fac5f18790, #11549):
+# ModelScope serves master rather than HF_REVISIONS, so accept these exact verified hashes when ms_meta matches them.
+GYRO_MS_ALT_SHAS = {
+    "Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf": (58487015808, "68e4837df37cfa9daf095c812da34c85b1688c607c0fac78db2d77c5c0d296fc"),
+    "Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf": (91965774272, "4791f759c7fbbf4742e8c07249583233d038415d9964f70d4ff476990842e770"),
+}
 
 # ISTA-DASLab's Qwen3.8-Flash-Next shards (Q2_0, IQ2_XS, IQ3_XXS, IQ3_S) and the picture reader at the revision pinned in HF_REVISIONS: name -> (bytes, sha256),
 # the Hub's LFS pointers (tools/hf_pin_fetch.py).  The n-gram table (shard 2) is the same file for all four sizes.
@@ -4171,6 +4177,11 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
     if not total:
         total = range_total(url)
     meta = ms_meta(*ms) if ms is not None else None
+    if not also and ms is not None:
+        _ms_alt = GYRO_MS_ALT_SHAS.get(ms[1].rsplit("/", 1)[-1])
+        if _ms_alt and meta is not None and meta[1] and meta[1].lower() == _ms_alt[1].lower():
+            also = (_ms_alt,)
+            also_note = "ModelScope serves the current upstream Gyro revision"
     if not total:                                  # published size also governs partial-file completion
         total = pin[0] if pin else (meta[0] if meta else 0)
     if pin and total and total != pin[0]:              # not the pinned file: stop before the download, not after
@@ -13607,20 +13618,30 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         earlier_cfg = cfg_path if cfg_path.is_file() else adopted_cfg
         saved_vision = saved_vision_section(earlier_cfg)
         asked_vis = getattr(a, "vision_mode", None) or getattr(a, "vision", None)
+        _vis_vram = float((gpu or {}).get("vram_gb") or 0.0)
+        # A22: default Qwen4 GGUF vision encoder to GPU on >= 24 GB VRAM (discrete CUDA) and 1024 image tokens on CPU and GPU.
         use_gpu = (
             backend == "cuda"
             and asked_vis != "cpu"
             and (
                 asked_vis == "gpu"
                 or (saved_vision is not None and saved_vision.get("gpu") is True)
+                or (saved_vision is None and _vis_vram >= 24.0)
             )
         )
+        _asked_vt = getattr(a, "vision_tokens", None)
+        if _asked_vt is None and saved_vision is not None and saved_vision.get("max_tokens") == 300:
+            _vt = 1024                                                 # A22: upgrade setup's old 300-token GGUF default once
+        elif _asked_vt is not None:
+            _vt = vision_tokens(_asked_vt, "gpu", saved_vision)
+        else:
+            _vt = vision_tokens(None, "gpu", saved_vision)
         cfg["vision"] = {
             "exe": str(reader),
             "mmproj": str(mmproj),
             "model": str(trunk),
             "gpu": use_gpu,
-            "max_tokens": vision_tokens(getattr(a, "vision_tokens", None), "gpu" if use_gpu else "cpu", saved_vision),
+            "max_tokens": _vt,
             "threads": vision_threads(),
         }
     if mtp_rt is not None:
@@ -14727,7 +14748,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     if rec["build"] not in offered or backend == "sycl":                  # Intel Arc: UD-Q4_K_XL is the recommendation even when the tiers are offered (they are an option)
         rec = {**rec, "build": qwen4_family.default_build_for(backend)}
     model = a.model
-    if model and model not in qwen4_family.ALL_BUILDS:
+    if model and model not in qwen4_family.ALL_BUILDS and model not in qwen4_family.GGUF_QUANTS:
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(qwen4_family.ALL_BUILDS))
     if model in qwen4_family.KQ_BUILDS and not qwen4_family.KQ_PUBLIC and getattr(a, "gguf_dir", None):
         why = qwen4_family.gsq_hidden(model, backend, public=True)                 # testers: the private files already on the disk (nothing is downloaded); the engine, the app and this backend still decide
@@ -16508,6 +16529,8 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     }
     if backend != "cuda":
         cfg["backend"] = backend
+    if own:                                                            # #11449: remember local GGUF folder so the host does not demand full download space
+        cfg["own_gguf_dir"] = str(folder)
     if engram_path is not None:
         cfg[dsv41_family.ENGRAM_CONFIG_KEY] = str(engram_path)
     if dspark_path is not None:
@@ -16780,7 +16803,13 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
     vision = getattr(a, "vision", None) not in ("no", "none")
     vis_choice = getattr(a, "vision_mode", None) or (getattr(a, "vision", None) if getattr(a, "vision", None) in ("cpu", "gpu") else None)
     mtp_arg = getattr(a, "mtp", None)
-    draft_choice = True if mtp_arg == "on" else False if mtp_arg == "off" else None
+    drafting_arg = str(getattr(a, "drafting", None) or "").strip().lower()
+    if drafting_arg in ("dflash2", "mtp", "on"):
+        draft_choice = True
+    elif drafting_arg == "off":
+        draft_choice = False
+    else:
+        draft_choice = True if mtp_arg == "on" else False if mtp_arg == "off" else None
     pl = glimmer_fit.plan(vram_gb, ram_gib, build=model, context=ctx, parallel=parallel, is_uma=is_uma, sm_major=sm_major, gpus=n_gpus,
                           draft=draft_choice, vision_mode=vis_choice, kv=kv_word)
     say(f"  memory plan: {pl.note}")
@@ -16815,6 +16844,7 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
     args = glimmer_fit.launch_plan(
         path, vram_gb, ram_gib, build=model, context=ctx, parallel=parallel, is_uma=is_uma, sm_major=sm_major, gpus=n_gpus,
         draft_path=draft_path, mmproj_path=vis_path, draft=bool(draft_path), vision_mode=vis_choice or pl.vision_mode, kv=kv_word, data_dir=data,
+        vision=vision,
     )
     cfg = {
         "exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir),
@@ -16992,9 +17022,9 @@ _NEMO_SITE_ALIASES = {"huggingface.co": download_source.SITE_HF, "hf": download_
 
 def nemochonk_repo_sources(env=None, name: str | None = None) -> list:
     """The NemoChonk download sources for `name` (or default official packs) via nemochonk_family.sources_for_file / sources, with shipped hosts tagged by
-    download_source's site names (data/nemochonk-sources.json says "huggingface.co") and MODELSCOPE_ENDPOINT applied, as Qwen4's repo sources are."""
+    download_source's site names (data/nemochonk-sources.json says "huggingface.co"), HF_ENDPOINT applied (#11548), and MODELSCOPE_ENDPOINT applied, as Qwen4's repo sources are."""
     env = os.environ if env is None else env
-    raw = nemochonk_family.sources_for_file(name, env=env, cfg=None) if name else nemochonk_family.sources(env, cfg=None)
+    raw = nemochonk_family.sources_for_file(name, env=env, cfg=None, rehost=hf_rehost) if name else nemochonk_family.sources(env, cfg=None, rehost=hf_rehost)
     out = []
     for s in raw:
         site = download_source.site_of(s)
@@ -17769,25 +17799,32 @@ def main() -> int:
             return mac_qwen4_setup(a)
         if CONTROL:           # the app on a Mac: model files only; the Metal engine is a component
             return mac_control_setup(a)
+    def _has_usable_nvidia(*, ling: bool = False, qwen4: bool = False) -> bool:
+        found = gpus()
+        if any(gpu_problem(g) is None for g in found):
+            return True
+        # Pascal / Volta (sm_60..70) run via CUDA 12 (#11404): a display-only Arc A310 must not hijack the PC to Intel SYCL.
+        return bool(old_gpus_opt_in(found, named_gpus(a.gpu, a.gpus), a.cuda, ling=ling, qwen4=qwen4))
+
     if a.family in LING32_FAMILIES and a.backend in (None, "sycl"):       # Ling on an Intel Arc card: asked for (--backend sycl), or the only usable card of this PC
         intel = ling32_intel_cards()
-        if a.backend == "sycl" or (intel and not any(gpu_problem(g) is None for g in gpus()) and not any(amd_problem(g) is None for g in amd_gpus())):
+        if a.backend == "sycl" or (intel and not _has_usable_nvidia(ling=True) and not any(amd_problem(g) is None for g in amd_gpus())):
             return ling32_intel_setup(a, intel)
     if a.family in NEMOCHONK_FAMILIES and a.backend in (None, "sycl"):       # NemoChonk on an Intel Arc card: asked for (--backend sycl), or the only usable card of this PC
         intel = ling32_intel_cards()
-        if a.backend == "sycl" or (intel and not any(gpu_problem(g) is None for g in gpus()) and not any(amd_problem(g) is None for g in amd_gpus())):
+        if a.backend == "sycl" or (intel and not _has_usable_nvidia() and not any(amd_problem(g) is None for g in amd_gpus())):
             return nemochonk_intel_setup(a, intel)
     if a.family in GLIMMER_FAMILIES and a.backend in (None, "sycl"):
         intel = ling32_intel_cards()
-        if a.backend == "sycl" or (intel and not any(gpu_problem(g) is None for g in gpus()) and not any(amd_problem(g) is None for g in amd_gpus())):
+        if a.backend == "sycl" or (intel and not _has_usable_nvidia() and not any(amd_problem(g) is None for g in amd_gpus())):
             return glimmer_intel_setup(a, intel)
     if a.family in DSV41_FAMILIES and a.backend in (None, "sycl"):
         intel = ling32_intel_cards()
-        if a.backend == "sycl" or (intel and not any(gpu_problem(g) is None for g in gpus()) and not any(amd_problem(g) is None for g in amd_gpus())):
+        if a.backend == "sycl" or (intel and not _has_usable_nvidia() and not any(amd_problem(g) is None for g in amd_gpus())):
             return dsv41_intel_setup(a, intel)
     if a.family in QWEN4_FAMILIES and a.backend in (None, "sycl"):
         intel = ling32_intel_cards()
-        if a.backend == "sycl" or (intel and not any(gpu_problem(g) is None for g in gpus()) and not any(amd_problem(g) is None for g in amd_gpus())):
+        if a.backend == "sycl" or (intel and not _has_usable_nvidia(qwen4=True) and not any(amd_problem(g) is None for g in amd_gpus())):
             a.backend = "sycl"
             return intel_control_setup(a)
     if a.backend == "sycl":                            # Intel Arc: the app / Terminal's installer mode prepares the files and writes the config; a checkout builds from source
@@ -18683,12 +18720,25 @@ def main() -> int:
         model_args = ["--pack", str(pack), "--native", str(rp["dense"]), "--native-dense-gguf", str(rp["dense"]),
                       "--ple-gguf", str(ple), *(["--embd-gguf", str(rp["embd"])] if "embd" in rp else [])]
     else:
-        ple = next((s for s in shards if any(t.name == "per_layer_token_embd.weight" for t in GGUFFile(s).tensors)), None)
+        ple = _explicit_ple_gguf(a, adopted_cfg if "adopted_cfg" in locals() else None)
+        if ple is None:
+            ple = next((s for s in shards if any(t.name == "per_layer_token_embd.weight" for t in GGUFFile(s).tensors)), None)
+        if ple is None:
+            # #11486: support a published standalone PLE-only GGUF beside the native -noPLE model file.
+            for candidate in sorted(models_dir.glob("*.gguf")):
+                if candidate in shards:
+                    continue
+                try:
+                    if any(t.name == "per_layer_token_embd.weight" for t in GGUFFile(candidate).tensors):
+                        ple = candidate
+                        break
+                except Exception:
+                    continue
         if ple is None:
             fail("the model has no per_layer_token_embd tensor (is this a Qwen3.8-Flash-Next GGUF?)")
         # (a 4-shard file: the engine finds the PLE table's shard itself from shard 1, the measured setup)
         model_args = ["--pack", str(pack), "--native", str(shards[0]),
-                      *(["--ple-gguf", str(ple)] if len(shards) <= 2 else [])]
+                      *(["--ple-gguf", str(ple)] if (len(shards) <= 2 or ple not in shards) else [])]
     from strata_control import setup_config            # the seam: the lines that built the run config live in strata_control/setup_config.py
     _built = setup_config.config_for(setup_config.SetupInputs(
         a=a, adopted=adopted, chosen=chosen, cuda_tk=cuda_tk, draft_vocab=draft_vocab, eng=eng, engine_ver=engine_ver, esp=esp, fam=fam, family=family, gpu=gpu, hip=hip, in_budget=in_budget, lib_dirs=lib_dirs, low_ram=low_ram, meta=meta, mmproj=mmproj, model=model, model_args=model_args, models_dir=models_dir, multi=multi, pack=pack, ple=ple, port=port, q4_split=q4_split, ram=ram, reader=reader, ready=ready, rope_scale=rope_scale, rt=rt, scaling=scaling, shards=shards, tag=tag, vision=vision, ctx=ctx, kv=kv, resident=resident, budget=budget, GGUFFile=GGUFFile), sys.modules[__name__])

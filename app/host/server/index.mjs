@@ -1218,7 +1218,13 @@ async function api(req, res, path, method, url) {
     try { id = chatsRoute[1] ? decodeURIComponent(chatsRoute[1]) : null; } catch { return error(res, 400, 'That is not a chat id.', { code: 'bad-id' }); }
     const from = typeof req.headers['x-strata-window'] === 'string' ? req.headers['x-strata-window'].slice(0, 64) : null;
     try {
-      if (!id && method === 'GET') return json(res, 200, chatStore.list());
+      if (!id && method === 'GET') {
+        const rawLimit = url.searchParams.get('limit');
+        const rawOffset = url.searchParams.get('offset');
+        const limit = rawLimit !== null && /^\d+$/.test(rawLimit) ? Number(rawLimit) : null;
+        const offset = rawOffset !== null && /^\d+$/.test(rawOffset) ? Number(rawOffset) : 0;
+        return json(res, 200, chatStore.list({ limit, offset }));
+      }
       if (id === 'import' && method === 'POST') {
         const result = await trackChatSave(async () => {
           const body = JSON.parse((await readRaw(req, 512 * 1024 * 1024)).toString('utf8') || '{}');
