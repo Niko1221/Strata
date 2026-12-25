@@ -354,9 +354,15 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
         PCK(cudaHostAlloc((void**)&h_disp_, sz_ids_ + sz_lat_, cudaHostAllocPortable));
         PCK(cudaHostAlloc((void**)&h_ret_, sz_y_, cudaHostAllocPortable));
     }
+    // Pre-allocate per-device verify scratch on both GPUs before any stream capture (#11534 / #11547).
+    PCK(cudaSetDevice(dev1));
+    prealloc_verify_scratch();
+    PCK(cudaSetDevice(dev0));
+    prealloc_verify_scratch();
     // direct-mode mailbox (pinned, mapped, visible to both cards) and the per-card call counters
     direct_ = !pool;  // pool classification synchronizes the host, so never poll a mailbox
     if (const char* v = std::getenv("NCX_PEER_DIRECT")) if (!std::atoi(v)) direct_ = false;
+    if (const char* v = std::getenv("NCX_NO_GRAPH")) if (std::atoi(v)) direct_ = false;
     if (tmax < kDirectMaxT) direct_ = false;
     timing_ = std::getenv("NCX_PEER_TIME") != nullptr;
     if (direct_) {
@@ -380,6 +386,8 @@ void PeerExperts::begin_token(int T, float clamp) {
     PCK_FATAL(cudaHostGetDevicePointer((void**)&mb1, mb_, 0));
     cudaGraphExec_t ge = (cudaGraphExec_t)gexec1_[T];
     if (!ge) {
+        // Ensure per-device verify scratch is allocated BEFORE stream capture begins (#11534 / #11547).
+        prealloc_verify_scratch();
         cudaGraph_t gr = nullptr;
         PCK_FATAL(cudaStreamBeginCapture(s1_, cudaStreamCaptureModeThreadLocal));
         for (int slot = 0; slot < n_moe_; ++slot) {
