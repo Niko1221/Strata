@@ -16,6 +16,7 @@
 
 // Milestone 4: compact verify-input buffers + single-launch 2D-grid gdp_commit descriptors (zero ssm_hist, saves ~142-217 MiB VRAM!)
 static int g_serve_spec = 0;  // `ncx serve`: speculative decode of greedy requests (--spec 0|1, default auto)
+static ncx::spectree::SpecTreeConfig g_spec_tree_cfg;
 static void gdp_hist_setup(Engine& e) {
     Engine::Mtp& m = e.mtp;
     if (m.d_gdp_commit) return;
@@ -196,6 +197,86 @@ struct SuffixDrafter {
         for (int q = best_end + 1; q <= cur && out_k < max_k; ++q) out[out_k++] = at(q);
         return out_k;
     }
+
+    // Surface up to 4 distinct historical suffix continuations (for Ultra suffix-only trees and multi-branch LOOK).
+    // Preserves SuffixDrafter's stateful live cursor (exact parity with find() on long copy-lock runs).
+    void find_branches(const std::vector<int>& h, int max_k, int min_match,
+                       std::vector<ncx::spectree::SuffixBranch>& out,
+                       const std::function<double(int)>& q_fn) {
+        out.clear();
+        const int eff_min = std::max(n, min_match);
+        if ((int)h.size() < eff_min || max_k <= 0) return;
+        // Fast path: locked stateful live cursor with strong match (exact parity with stock find())
+        if (cur_pos >= 1 && cur_pos < (int)h.size() - 1 && cur_len >= std::max(eff_min, 6)) {
+            const int end = cur_pos - 1;
+            if (h[(size_t)end] == h.back()) {
+                ncx::spectree::SuffixBranch br;
+                br.match_len = cur_len;
+                br.q = q_fn(cur_len);
+                const int avail = std::min(max_k, (int)h.size() - 1 - end);
+                br.toks.assign(h.begin() + end + 1, h.begin() + end + 1 + avail);
+                if (!br.toks.empty()) out.push_back(std::move(br));
+                return;
+            }
+            cur_pos = -1;
+            cur_len = 0;
+        }
+        struct RawBr { int end; int len; int32_t first_tok; };
+        std::vector<RawBr> cands;
+        cands.reserve(16);
+        auto consider = [&](int end) {
+            if (end < 0 || end + 1 >= (int)h.size()) return;
+            int L = 0;
+            while (L < 64 && end - L >= 0 && (int)h.size() - 1 - L >= 0 &&
+                   h[(size_t)(end - L)] == h[h.size() - 1 - (size_t)L]) ++L;
+            if (L < eff_min) return;
+            const int32_t ft = h[(size_t)(end + 1)];
+            for (auto& c : cands) {
+                if (c.first_tok == ft) {
+                    if (L > c.len || (L == c.len && end > c.end)) { c.len = L; c.end = end; }
+                    return;
+                }
+            }
+            cands.push_back(RawBr{end, L, ft});
+        };
+        if (cur_pos >= 1 && cur_pos < (int)h.size() - 1 && cur_len >= eff_min && h[(size_t)(cur_pos - 1)] == h.back()) {
+            consider(cur_pos - 1);
+        }
+        auto scan = [&](const std::unordered_map<uint64_t, PosList>& tbl, uint64_t k) {
+            auto it = tbl.find(k);
+            if (it == tbl.end()) return;
+            const PosList& pl = it->second;
+            for (int c = 0; c < (int)pl.count; ++c) consider(pl.pos[c]);
+        };
+        if ((int)h.size() >= LONG_ORDER) {
+            const uint64_t lk = key_n(h.data() + h.size() - (size_t)LONG_ORDER, LONG_ORDER);
+            scan(gen_long_idx, lk);
+            scan(prompt_long_idx, lk);
+        }
+        const uint64_t k = key_n(h.data() + h.size() - (size_t)n, n);
+        scan(gen_idx, k);
+        scan(prompt_idx, k);
+        std::sort(cands.begin(), cands.end(), [](const RawBr& a, const RawBr& b) {
+            return a.len > b.len || (a.len == b.len && a.end > b.end);
+        });
+        if (!cands.empty()) {
+            cur_pos = cands[0].end + 1;
+            cur_len = cands[0].len;
+            cur_in_prompt = ((size_t)cands[0].end < prompt_len);
+        } else {
+            cur_pos = -1;
+            cur_len = 0;
+        }
+        if (cands.size() > 4) cands.resize(4);
+        for (const auto& c : cands) {
+            ncx::spectree::SuffixBranch br;
+            br.match_len = c.len;
+            br.q = q_fn(c.len);
+            const int avail = std::min(max_k, (int)h.size() - 1 - c.end);
+            br.toks.assign(h.begin() + c.end + 1, h.begin() + c.end + 1 + avail);
+            if (!br.toks.empty()) out.push_back(std::move(br));
+        }
+    }
 };
 
 struct Spec2Cfg {
@@ -225,16 +306,19 @@ struct Spec2 {
     int cn[9] = {0};
     char seen[9] = {0};
     int64_t last[9] = {0}, tick = 0;
+    double tree_extra_ms = 0.03;
     double mtp_draft_ms = 0.25;
     double mtp_step_ms = 0.20;
     // acceptance estimates: per source and bin = (accepted + prior*n0) / (drafted + n0)
     static constexpr int P_BINS = 8;
     struct Bin { double acc = 0, dr = 0; };
-    Bin pb[3], lb[4], mp[2][P_BINS];  // mp[0=depth0, 1=chained][prob_bin 0..7]: fine-grained confidence calibration
+    Bin pb[3], lb[4], mp[2][P_BINS], mp_fork[P_BINS];
     int last_b[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     int last_mtp_len = 0;
     double mtp_rate_ratio = 1.0;  // EMA of (MTP cycle tokens per ms) / (plain tokens per ms)
+    double ema_accept = 0.0;      // EMA of accepted tokens/round (for edit-lock hysteresis)
     int since_mtp = 0;
+    ncx::spectree::SpecTreeTelemetry telem;
     struct Stats {
         uint64_t cycles = 0, emitted = 0;
         uint64_t used[3] = {0, 0, 0}, drafted[3] = {0, 0, 0}, accepted[3] = {0, 0, 0};
@@ -273,6 +357,8 @@ struct Spec2 {
         prun = 0;
         if (pcur == 0) note_token(y0, true);
         st = Stats();
+        telem.reset();
+        ema_accept = 0.0;
     }
     // the cursor follows the committed tokens; first==true is the request's first token
     void note_token(int t, bool first) {
@@ -318,6 +404,26 @@ struct Spec2 {
     double mp_q(int d, int b) const {
         const int dg = (d == 0) ? 0 : 1;
         return bin_q(mp[dg][b], mp_prior(dg, b), 8.0);
+    }
+    double mp_fork_q(float prob, bool sampled = false) const {
+        const int b = prob_bin(prob);
+        const double scale = sampled ? 0.55 : 0.62;
+        const double prior = std::min(0.75, std::max(0.01, scale * (double)prob));
+        return bin_q(mp_fork[b], prior, 4.0);
+    }
+    bool fresh_tree(int t) const { return fresh(t); }
+    double cost_tree(int t) const {
+        t = std::max(1, std::min(8, t));
+        if (t == 1) return cost(1);
+        return cost(t) + tree_extra_ms;
+    }
+    void measured_tree(int t, double ms) {
+        t = std::max(2, std::min(8, t));
+        if (fresh(t)) {
+            const double diff = std::max(0.0, std::min(0.5, ms - cw[t]));
+            tree_extra_ms = 0.85 * tree_extra_ms + 0.15 * diff;
+        }
+        measured(t, ms);
     }
     double best_chain_q() const {
         double hi = 0.0;
@@ -757,6 +863,572 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             if (n_acc > 0) mtp_kv_only(e, chain.data(), e.d_final_h, n_acc, /*save_last_anchor=*/false);
             m.anchor_ready = false;
         }
+    }
+    if (g_spec_tree_cfg.stats) {
+        ncx::spectree::TreePlan8 lp;
+        lp.init_root(y_cur);
+        for (int j = 0; j < K; ++j) {
+            const auto ns = (src == 0) ? ncx::spectree::NodeSource::PRED
+                          : (src == 1) ? ncx::spectree::NodeSource::SUFFIX_SPINE
+                          : (j < S.last_mtp_len ? ncx::spectree::NodeSource::DMTP_SPINE : ncx::spectree::NodeSource::SUFFIX_SPINE);
+            lp.add_node((int8_t)j, chain[(size_t)j], ns, 0.5f, -1.0f, true);
+        }
+        ncx::spectree::TreeWalkResult wr{};
+        wr.n_accepted = n_acc;
+        wr.n_emitted = (int)emitted.size();
+        wr.bonus_tok = am[n_acc];
+        wr.primary_spine_acc = n_acc;
+        wr.fork_branch_acc = 0;
+        wr.reject_depth = (K > 0 && n_acc < K) ? n_acc : -1;
+        if (src == 0) wr.acc_pred = n_acc;
+        else if (src == 1) wr.acc_suffix_spine = n_acc;
+        else {
+            const int dm = std::min(n_acc, S.last_mtp_len);
+            wr.acc_dmtp = dm;
+            wr.acc_suffix_spine = n_acc - dm;
+        }
+        S.telem.record_round(lp, wr, (tv0 - td0) * 1e3, ms, 0.0);
+    }
+    return (int)emitted.size();
+}
+
+// ---- Shared host & single-sync batched GPU samplers for sampled linear/tree speculative verification ----
+static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+    const int NC = 512;
+    auto safe_lg = [&](int id) -> float {
+        const float v = lg[(size_t)id];
+        return std::isfinite(v) ? v : -1e30f;
+    };
+    std::vector<int> idx(lg.size());
+    for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int)i;
+    std::partial_sort(idx.begin(), idx.begin() + NC, idx.end(), [&](int a, int b) { return safe_lg(a) > safe_lg(b); });
+    int n = NC;
+    if (top_k > 0) n = std::min(n, top_k);
+    std::vector<double> p((size_t)n);
+    const double mx = safe_lg(idx[0]);
+    double sum = 0;
+    for (int i = 0; i < n; ++i) { p[(size_t)i] = std::exp((safe_lg(idx[(size_t)i]) - mx) / temp); sum += p[(size_t)i]; }
+    if (!(sum > 0.0) || !std::isfinite(sum)) return idx[0];
+    for (auto& v : p) v /= sum;
+    int keep = n;
+    if (min_p > 0) { for (int i = 0; i < n; ++i) if (p[(size_t)i] < min_p * p[0]) { keep = i; break; } }
+    if (top_p < 1.0f) { double c = 0; for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (c >= top_p) { keep = i + 1; break; } } }
+    double tot = 0;
+    for (int i = 0; i < keep; ++i) tot += p[(size_t)i];
+    if (!(tot > 0.0) || !std::isfinite(tot)) return idx[0];
+    double r = std::uniform_real_distribution<double>(0.0, tot)(rng), c = 0;
+    for (int i = 0; i < keep; ++i) { c += p[(size_t)i]; if (r <= c) return idx[(size_t)i]; }
+    return idx[0];
+}
+
+static int ncx_sample_cands(ncx::LogitCand* cands, int cnt, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+    const int NC = 512;
+    const int n_sort = std::min(cnt, (top_k > 0 ? std::min(NC, top_k) : NC));
+    if (cnt > n_sort) {
+        std::partial_sort(cands, cands + n_sort, cands + cnt, [](const ncx::LogitCand& a, const ncx::LogitCand& b) {
+            return a.val > b.val || (a.val == b.val && a.id < b.id);
+        });
+    } else {
+        std::sort(cands, cands + cnt, [](const ncx::LogitCand& a, const ncx::LogitCand& b) {
+            return a.val > b.val || (a.val == b.val && a.id < b.id);
+        });
+    }
+    const int n = n_sort;
+    double p[512];
+    const double mx = cands[0].val;
+    double sum = 0.0;
+    for (int i = 0; i < n; ++i) { p[i] = std::exp((cands[i].val - mx) / temp); sum += p[i]; }
+    if (!(sum > 0.0) || !std::isfinite(sum)) return cands[0].id;
+    for (int i = 0; i < n; ++i) p[i] /= sum;
+    int keep = n;
+    if (min_p > 0.f) { for (int i = 0; i < n; ++i) if (p[i] < (double)min_p * p[0]) { keep = i; break; } }
+    if (keep < 1) keep = 1;
+    if (top_p < 1.0f) { double c = 0.0; for (int i = 0; i < keep; ++i) { c += p[i]; if (c >= (double)top_p) { keep = i + 1; break; } } }
+    double tot = 0.0;
+    for (int i = 0; i < keep; ++i) tot += p[i];
+    if (!(tot > 0.0) || !std::isfinite(tot)) return cands[0].id;
+    double r = std::uniform_real_distribution<double>(0.0, tot)(rng), c = 0.0;
+    for (int i = 0; i < keep; ++i) { c += p[i]; if (r <= c) return cands[i].id; }
+    return cands[0].id;
+}
+
+// GPU-side logit filter (#10659): runs atomics strictly in device VRAM (portable across CUDA & HIP/WDDM) and
+// transfers only the surviving candidates instead of 1 MiB + 262k host partial_sort. Falls back losslessly to host on overflow.
+static int ncx_sample_gpu_ptr(Engine& e, const float* d_row_logits, std::vector<float>& row, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+    static const bool gpu_sample_on = !std::getenv("NCX_GPU_SAMPLE") || std::atoi(std::getenv("NCX_GPU_SAMPLE")) != 0;
+    static constexpr int MAX_CAND = 2048;
+    static int32_t* h_cnt = nullptr;
+    static int32_t* d_cnt = nullptr;
+    static ncx::LogitCand* h_cands = nullptr;
+    static ncx::LogitCand* d_cands = nullptr;
+    static uint32_t* d_hist = nullptr;
+    static float* d_cut = nullptr;
+    static bool init_ok = false, init_done = false;
+    if (gpu_sample_on && !init_done) {
+        init_done = true;
+        if (cudaMallocHost((void**)&h_cnt, 64) == cudaSuccess &&
+            cudaMalloc((void**)&d_cnt, sizeof(int32_t)) == cudaSuccess &&
+            cudaMallocHost((void**)&h_cands, (size_t)MAX_CAND * sizeof(ncx::LogitCand)) == cudaSuccess &&
+            cudaMalloc((void**)&d_cands, (size_t)MAX_CAND * sizeof(ncx::LogitCand)) == cudaSuccess &&
+            cudaMalloc((void**)&d_hist, 256u * sizeof(uint32_t)) == cudaSuccess &&
+            cudaMalloc((void**)&d_cut, sizeof(float)) == cudaSuccess) {
+            init_ok = true;
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+    if (gpu_sample_on && init_ok) {
+        nc_argmax_f32(d_row_logits, VOCAB, e.d_amax_id, e.d_amax_val, e.st);
+        const float minp_off = (min_p > 0.f) ? (temp * std::log(min_p) - 1e-4f) : -1e30f;
+        const float offset = (top_p >= 1.0f && min_p > 0.f)
+            ? minp_off
+            : (min_p > 0.f ? std::min(minp_off, -16.0f * temp) : -16.0f * temp);
+        CK(cudaMemsetAsync(d_cnt, 0, sizeof(int32_t), e.st));
+        ncx::launch_filter_logits(d_row_logits, VOCAB, e.d_amax_val, offset, d_cnt, d_cands, MAX_CAND, e.st,
+                                  top_k, d_hist, d_cut);
+        CK(cudaMemcpyAsync(h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, e.st));
+        CK(cudaStreamSynchronize(e.st));
+        const int cnt = (int)*h_cnt;
+        if (cnt > 0 && cnt <= MAX_CAND) {
+            CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)cnt * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
+            CK(cudaStreamSynchronize(e.st));
+            return ncx_sample_cands(h_cands, cnt, temp, top_p, min_p, top_k, rng);
+        }
+    }
+    CK(cudaMemcpy(row.data(), d_row_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+    return ncx_sample(row, temp, top_p, min_p, top_k, rng);
+}
+
+static int ncx_sample_gpu(Engine& e, std::vector<float>& row, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+    return ncx_sample_gpu_ptr(e, e.d_logits, row, temp, top_p, min_p, top_k, rng);
+}
+
+// P20: Single-sync multi-row batched GPU logit filter for sampled speculative verify windows (R <= 8).
+// Copies cnt[0..R-1] + first FAST_CAND=256 candidates per row (~16 KiB total) before ONE cudaStreamSynchronize.
+// Any rare row with >256 surviving candidates falls back cleanly to exact ncx_sample_gpu_ptr (100% lossless bit-exact).
+struct NcxBatchSampler {
+    static constexpr int MAX_ROWS = 8;
+    static constexpr int FAST_CAND = 256;
+    float* d_max = nullptr;
+    int32_t* d_cnt = nullptr;
+    int32_t* h_cnt = nullptr;
+    ncx::LogitCand* d_cands = nullptr;
+    ncx::LogitCand* h_cands = nullptr;
+    uint32_t* d_hists = nullptr;
+    float* d_cuts = nullptr;
+    bool init_done = false, init_ok = false;
+    int prepared_rows = 0;
+
+    bool ensure() {
+        if (init_done) return init_ok;
+        init_done = true;
+        if (cudaMalloc((void**)&d_max, MAX_ROWS * sizeof(float)) == cudaSuccess &&
+            cudaMalloc((void**)&d_cnt, MAX_ROWS * sizeof(int32_t)) == cudaSuccess &&
+            cudaMallocHost((void**)&h_cnt, MAX_ROWS * sizeof(int32_t)) == cudaSuccess &&
+            cudaMalloc((void**)&d_cands, (size_t)MAX_ROWS * FAST_CAND * sizeof(ncx::LogitCand)) == cudaSuccess &&
+            cudaMallocHost((void**)&h_cands, (size_t)MAX_ROWS * FAST_CAND * sizeof(ncx::LogitCand)) == cudaSuccess &&
+            cudaMalloc((void**)&d_hists, (size_t)MAX_ROWS * 256u * sizeof(uint32_t)) == cudaSuccess &&
+            cudaMalloc((void**)&d_cuts, MAX_ROWS * sizeof(float)) == cudaSuccess) {
+            init_ok = true;
+        } else {
+            (void)cudaGetLastError();
+        }
+        return init_ok;
+    }
+
+    void prepare(Engine& e, int n_rows, float temp, float top_p, float min_p, int top_k) {
+        static const bool batch_on = (!std::getenv("NCX_GPU_SAMPLE") || std::atoi(std::getenv("NCX_GPU_SAMPLE")) != 0) &&
+                                     (!std::getenv("NCX_BATCH_SAMPLE") || std::atoi(std::getenv("NCX_BATCH_SAMPLE")) != 0);
+        prepared_rows = 0;
+        if (!batch_on || n_rows <= 1 || n_rows > MAX_ROWS || !ensure()) return;
+        const float minp_off = (min_p > 0.f) ? (temp * std::log(min_p) - 1e-4f) : -1e30f;
+        const float offset = (top_p >= 1.0f && min_p > 0.f)
+            ? minp_off
+            : (min_p > 0.f ? std::min(minp_off, -16.0f * temp) : -16.0f * temp);
+        ncx::launch_filter_logits_batch(e.d_logits, n_rows, VOCAB, offset, d_max, d_cnt, d_cands, FAST_CAND, e.st,
+                                        top_k, d_hists, d_cuts);
+        CK(cudaMemcpyAsync(h_cnt, d_cnt, (size_t)n_rows * sizeof(int32_t), cudaMemcpyDeviceToHost, e.st));
+        CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)n_rows * FAST_CAND * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
+        CK(cudaStreamSynchronize(e.st));
+        prepared_rows = n_rows;
+    }
+
+    int sample_row(Engine& e, int r, std::vector<float>& row, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+        if (r >= 0 && r < prepared_rows) {
+            const int cnt = (int)h_cnt[r];
+            h_cnt[r] = -1;  // consume once; never allow stale reuse across cycles
+            if (cnt > 0 && cnt <= FAST_CAND) {
+                return ncx_sample_cands(h_cands + (size_t)r * FAST_CAND, cnt, temp, top_p, min_p, top_k, rng);
+            }
+        }
+        return ncx_sample_gpu_ptr(e, e.d_logits + (size_t)r * VOCAB, row, temp, top_p, min_p, top_k, rng);
+    }
+};
+
+// ---- Hybrid Linear+Tree Speculative Cycle (opt-in --draft-tree / NCX_DRAFT_TREE) ----
+static void mtp_chain_top4(Spec2& S, int y_cur, int rem, ncx::spectree::DmtpSpineInput& out, bool sampled) {
+    Engine& e = S.e;
+    Engine::Mtp& m = e.mtp;
+    const int EOS = 2;
+    out = ncx::spectree::DmtpSpineInput{};
+
+    const double t_chain0 = now_s();
+    ncx::MtpProxyResult pr1;
+    if (m.anchor_ready) {
+        pr1 = e.mtp_draft_step(nullptr, m.mpos - 1, 1);
+        m.anchor_ready = false;
+    } else {
+        const int p0 = m.mpos;
+        pr1 = e.mtp_draft_step(&y_cur, p0, 0);
+        m.mpos = p0 + 1;
+    }
+    // Save Pass-1 hidden (6 KiB D2D) in case we run a 1-step neural fork continuation off top-2
+    if (g_spec_tree_cfg.allow_fork_cont) {
+        if (!m.out_fork_save) m.out_fork_save = e.dalloc<bf16>(H);
+        CK(cudaMemcpyAsync(m.out_fork_save, m.out, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+    }
+
+    auto record_step = [&](int d, const ncx::MtpProxyResult& pr) {
+        int nt = 0;
+        for (int k = 0; k < ncx::spectree::MAX_TOP; ++k) {
+            const int32_t tk = pr.top_tok[k];
+            if (tk < 0) break;
+            out.tok[d][nt] = tk;
+            out.prob[d][nt] = pr.top_prob[k];
+            if (nt == 0) {
+                const int b = Spec2::prob_bin(pr.top_prob[0]);
+                out.q_cal[d][0] = S.mp_q(d, b);
+            } else {
+                out.q_cal[d][nt] = S.mp_fork_q(pr.top_prob[k], sampled);
+            }
+            ++nt;
+        }
+        if (nt == 0) {
+            out.tok[d][0] = pr.tok;
+            out.prob[d][0] = pr.prob;
+            out.q_cal[d][0] = S.mp_q(d, Spec2::prob_bin(pr.prob));
+            nt = 1;
+        }
+        out.n_top[d] = nt;
+        out.len = d + 1;
+    };
+    record_step(0, pr1);
+
+    const int max_d = std::max(1, std::min({e.acfg.mtp_max_depth, S.cfg.max_t - 1, rem - 1, 7}));
+    double run_cur = out.q_cal[0][0];
+    double E_cur = 1.0 + run_cur;
+    const double q_hi = S.best_chain_q();
+
+    for (int d = 1; d < max_d; ++d) {
+        if (out.tok[d - 1][0] == EOS || out.prob[d - 1][0] < m.dcut) break;
+        const double spent_ms = 1e3 * (now_s() - t_chain0);
+        const double r_cur = E_cur / (S.cost(d + 1) + spent_ms);
+        const double r_next = (E_cur + run_cur * q_hi) / (S.cost(d + 2) + spent_ms + S.mtp_step_ms);
+        const bool probe_sz = !S.fresh(d + 2) && (run_cur >= 0.45);
+        if (r_next <= r_cur && !probe_sz) break;
+        const double ts = now_s();
+        const int prev_tok = out.tok[d - 1][0];
+        const ncx::MtpProxyResult pr = e.mtp_draft_step(&prev_tok, m.mpos + (d - 1), d + 1);
+        S.mtp_step_ms = 0.8 * S.mtp_step_ms + 0.2 * (1e3 * (now_s() - ts));
+        record_step(d, pr);
+        run_cur *= out.q_cal[d][0];
+        E_cur += run_cur;
+    }
+
+    // Optional 1-step neural continuation off high-probability depth-0 runner-up when verify marginal cost is low
+    // (skip in high-marginal-cost pool mode where an extra draft sync + verify token rarely pays off).
+    const double marginal_tok_ms = S.cost(2) - S.cost(1);
+    if (g_spec_tree_cfg.allow_fork_cont && m.out_fork_save && marginal_tok_ms <= 1.2 &&
+        out.n_top[0] >= 2 && rem >= 3 && S.cfg.max_t >= 4) {
+        const float p0 = out.prob[0][0];
+        const float p1 = out.prob[0][1];
+        const int32_t t1 = out.tok[0][1];
+        if (t1 >= 0 && t1 != EOS && p1 >= 0.30f && p0 <= 0.62f) {
+            int ext_tmp[4], ext_L = 0;
+            const int got_sfx = S.cfg.use_look ? S.look.propose_after(S.H, &t1, 1, 2, ext_tmp, ext_L) : 0;
+            if (got_sfx == 0 || ext_L < 3) {
+                const double ts = now_s();
+                const ncx::MtpProxyResult prf = e.mtp_draft_fork_step(t1, m.mpos);
+                S.mtp_step_ms = 0.8 * S.mtp_step_ms + 0.2 * (1e3 * (now_s() - ts));
+                out.fork0_parent_tok = t1;
+                out.fork0_cont_tok = prf.tok;
+                out.fork0_cont_prob = prf.prob;
+                out.fork0_cont_q = S.mp_q(1, Spec2::prob_bin(prf.prob));
+            }
+        }
+    }
+}
+
+static int spec2_cycle_tree(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop,
+                            bool sampled,
+                            const std::function<void(int)>& prep_batch_sampler = nullptr,
+                            const std::function<int(int)>& sampler = nullptr) {
+    Engine& e = S.e;
+    Engine::Mtp& m = e.mtp;
+    emitted.clear();
+    stop = false;
+    const bool have_mtp = m.loaded && S.cfg.use_mtp;
+    const double c1 = S.cn[1] ? S.cw[1] : 7.5;
+    const double plain_rate = 1.0 / c1;
+    ++S.st.cycles;
+    ++S.tick;
+
+    const double td0 = now_s();
+    const bool calibrating = S.cn[1] < 4 && S.st.cycles <= 8;
+    const int eff_max_t = g_spec_tree_cfg.max_nodes(S.cfg.max_t);
+
+    ncx::spectree::TreeBuildInput tin;
+    tin.y_cur = y_cur;
+    tin.max_t = eff_max_t;
+    tin.budget = budget;
+    tin.sampled = sampled;
+    tin.cfg = g_spec_tree_cfg;
+    tin.plain_rate = plain_rate;
+    tin.margin = S.cfg.margin;
+    tin.ema_accept = S.ema_accept;
+    tin.cost_lin = [&](int t) { return S.cost(t); };
+    tin.cost_tree = [&](int t) { return S.cost_tree(t); };
+    tin.look_q_fn = [&](int L) {
+        const int b = Spec2::look_bin(L);
+        return Spec2::bin_q(S.lb[b], Spec2::look_prior(b), 4.0);
+    };
+    if (S.cfg.use_look) {
+        tin.propose_after = [&](const int32_t* extra, int extra_n, int max_k, int32_t* out_t, int& mlen) -> int {
+            return S.look.propose_after(S.H, extra, extra_n, max_k, out_t, mlen);
+        };
+    }
+
+    int pred_bin_used = 0;
+    int look_bin_used = 0;
+    bool mtp_cell_done = false;
+    double dt_mtp_ms = 0.0;
+
+    if (!calibrating && budget > 1 && eff_max_t > 1) {
+        // 1. Check PRED
+        if (S.cfg.use_pred && !S.P.empty()) {
+            if (S.pcur < 0) S.realign();
+            if (S.pcur >= 0 && S.pcur < (int)S.P.size()) {
+                const int avail = std::min(eff_max_t - 1, (int)S.P.size() - S.pcur);
+                pred_bin_used = S.pred_bin();
+                tin.pred_q = Spec2::bin_q(S.pb[pred_bin_used], pred_bin_used == 0 ? 0.6 : (pred_bin_used == 1 ? 0.85 : 0.95));
+                tin.pred_toks.assign(S.P.begin() + S.pcur, S.P.begin() + S.pcur + avail);
+            }
+        }
+        // 2. Check multi-branch LOOK (also serves as primary source on Ultra without DMTP-5!)
+        bool look_strong = false;
+        if (S.cfg.use_look && tin.pred_toks.empty()) {
+            S.look.sync_gen(S.H, S.H.size() >= 2 ? S.H.size() - 2 : 0);
+            ++S.st.look_try;
+            S.look.find_branches(S.H, eff_max_t - 1, S.cfg.look_min, tin.look_branches, tin.look_q_fn);
+            if (!tin.look_branches.empty()) {
+                ++S.st.look_found;
+                ++S.st.look_minlen;
+                const int L0 = tin.look_branches[0].match_len;
+                S.st.look_Lsum += (uint64_t)L0;
+                look_bin_used = Spec2::look_bin(L0);
+                int lk_best = 0;
+                const double lk_rate = Spec2::best_k(S, tin.look_branches[0].q, (int)tin.look_branches[0].toks.size(), 0.0, eff_max_t - 1, lk_best);
+                // Bypass DMTP on strong single-branch copy matches (identical to stock linear)
+                look_strong = (!have_mtp) ||
+                              (tin.look_branches.size() == 1 && L0 >= 8 && lk_best >= 4 && lk_rate > plain_rate * (1.0 + S.cfg.margin)) ||
+                              (tin.look_branches.size() == 1 && L0 >= 6 && lk_best >= 3 && lk_rate >= plain_rate * 1.45);
+            }
+        }
+        // 3. Run DMTP-5 Top-4 spine (+ optional 1-step neural fork continuation)
+        if (have_mtp && tin.pred_toks.empty() && !look_strong) {
+            ++S.since_mtp;
+            if (S.mtp_rate_ratio >= S.cfg.mtp_gate || S.since_mtp >= S.cfg.mtp_probe_every) {
+                S.since_mtp = 0;
+                const double t0 = now_s();
+                mtp_chain_top4(S, y_cur, budget, tin.dmtp, sampled);
+                dt_mtp_ms = 1e3 * (now_s() - t0);
+                S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt_mtp_ms;
+                tin.draft_ms = dt_mtp_ms;
+                mtp_cell_done = true;
+            }
+        }
+    }
+
+    ncx::spectree::TreeBuildOutput bout = ncx::spectree::build_hybrid_spec_tree(tin);
+    // Match stock linear's window-size probe so unmeasured T=3..7 costs warm up identically on linear DMTP rounds
+    if (!bout.chose_tree && bout.primary_src == 2 && bout.plan.T > 1 &&
+        bout.plan.T < std::min(eff_max_t, budget) &&
+        bout.plan.T - 1 < tin.dmtp.len && !S.fresh(bout.plan.T + 1)) {
+        const int next_d = bout.plan.T - 1;
+        bool exact_dmtp_spine = true;
+        for (int u = 1; u < bout.plan.T; ++u) {
+            if (bout.plan.source[u] != ncx::spectree::NodeSource::DMTP_SPINE ||
+                bout.plan.tok[u] != tin.dmtp.tok[u - 1][0] ||
+                bout.plan.tok[u] == ncx::spectree::EOS_TOK) {
+                exact_dmtp_spine = false;
+                break;
+            }
+        }
+        if (exact_dmtp_spine && tin.dmtp.n_top[next_d] > 0 && tin.dmtp.tok[next_d][0] >= 0) {
+            const double next_r = (double)bout.plan.reach[bout.plan.T - 1] * tin.dmtp.q_cal[next_d][0];
+            if (next_r >= 0.55) {
+                bout.plan.add_node((int8_t)(bout.plan.T - 1), tin.dmtp.tok[next_d][0],
+                                   ncx::spectree::NodeSource::DMTP_SPINE, (float)next_r, tin.dmtp.prob[next_d][0], true);
+            }
+        }
+    }
+    const ncx::spectree::TreePlan8& plan = bout.plan;
+
+    if (have_mtp && !mtp_cell_done) {
+        if (m.anchor_ready) {
+            m.anchor_ready = false;
+        } else {
+            mtp_kv_only(e, &y_cur, m.h_prev, 1, false);
+        }
+    }
+    const double td1 = now_s();
+    const double propose_ms = 1e3 * (td1 - td0);
+    S.st.t_draft += td1 - td0;
+
+    // ---- Verify ----
+    const double tv0 = now_s();
+    const int pos0 = e.pos;
+    int am[ncx::spectree::MAX_T] = {};
+    ncx::spectree::TreeWalkResult wres{};
+
+    if (plan.T <= 1) {
+        e.forward(&y_cur, 1);
+        e.logits(0, 1);
+        if (sampled && prep_batch_sampler && sampler) {
+            prep_batch_sampler(1);
+            wres = ncx::spectree::walk_spec_tree(plan, budget, sampler);
+        } else if (sampler) {
+            wres = ncx::spectree::walk_spec_tree(plan, budget, sampler);
+        } else {
+            am[0] = e.argmax_row0();
+            wres = ncx::spectree::walk_spec_tree(plan, budget, [&](int) { return am[0]; });
+        }
+    } else {
+        e.forward_tree(plan);
+        e.logits(0, plan.T);
+        if (sampled && sampler) {
+            if (prep_batch_sampler) prep_batch_sampler(plan.T);
+            wres = ncx::spectree::walk_spec_tree(plan, budget, sampler);
+        } else {
+            e.argmax_rows(plan.T, am);
+            wres = ncx::spectree::walk_spec_tree(plan, budget, [&](int u) { return am[u]; });
+        }
+    }
+    const double tv1 = now_s();
+    const double verify_ms = 1e3 * (tv1 - tv0);
+
+    // ---- Commit GDP + DSA KV (in-place compaction only on non-linear fork rescue) + MTP KV ----
+    const double tc0 = now_s();
+    if (plan.T > 1) {
+        if (wres.commit_path.is_linear) {
+            ncx::launch_gdp_commit(m.d_gdp_commit, m.n_gdp_commit, wres.commit_path.n_commit, GDP_HEADS, -1e30f, e.st);
+        } else {
+            ncx::launch_gdp_commit_tree(m.d_gdp_commit, m.n_gdp_commit, wres.commit_path, GDP_HEADS, -1e30f, e.st);
+            ncx::launch_dsa_kv_compact_tree(e.d_dsa_compact, e.n_dsa_compact, pos0,
+                                            nc_kv_row_bytes(ATT_HD, e.kv_type), IDX_HD, wres.commit_path, e.st);
+        }
+    }
+    e.pos = pos0 + wres.commit_path.n_commit;
+
+    const double commit_gpu_ms = 1e3 * (now_s() - tc0);
+    const double total_ver_ms = verify_ms + commit_gpu_ms;
+    S.st.t_verify += (tv1 - tv0) + (now_s() - tc0);
+    if (plan.is_linear()) S.measured(plan.T, total_ver_ms);
+    else S.measured_tree(plan.T, total_ver_ms);
+
+    // Emit tokens
+    emitted.assign(wres.emitted, wres.emitted + wres.n_emitted);
+    stop = wres.hit_eos;
+
+    // Accounting & online calibration
+    S.st.emitted += (uint64_t)emitted.size();
+    const int n_acc = wres.n_accepted;
+    const int K = plan.T - 1;
+    if (K == 0) {
+        ++S.st.plain;
+        if (mtp_cell_done) {
+            const double ratio = c1 / (c1 + dt_mtp_ms);
+            S.mtp_rate_ratio = 0.9 * S.mtp_rate_ratio + 0.1 * ratio;
+        }
+    } else {
+        const int src_bucket = (bout.primary_src >= 0 && bout.primary_src <= 2) ? bout.primary_src : 2;
+        ++S.st.used[src_bucket];
+        S.st.drafted[src_bucket] += (uint64_t)K;
+        S.st.accepted[src_bucket] += (uint64_t)n_acc;
+        S.ema_accept = (S.st.cycles <= 10) ? (double)n_acc : (0.85 * S.ema_accept + 0.15 * (double)n_acc);
+
+        auto upd = [&](Spec2::Bin& b) {
+            b.acc = 0.98 * b.acc + n_acc;
+            b.dr = 0.98 * b.dr + std::min(K, n_acc + 1);
+        };
+        if (src_bucket == 0) upd(S.pb[pred_bin_used]);
+        else if (src_bucket == 1) upd(S.lb[look_bin_used]);
+        else {
+            // Update spine & fork confidence bins along every visited node on the commit path
+            for (int step = 0; step < wres.commit_path.n_commit; ++step) {
+                const int u = (int)wres.commit_path.idx[step];
+                const int accepted_child = (step + 1 < wres.commit_path.n_commit) ? (int)wres.commit_path.idx[step + 1] : -1;
+                for (int v = u + 1; v < plan.T; ++v) {
+                    if (plan.parent[v] != u) continue;
+                    const bool hit = (v == accepted_child);
+                    if (plan.source[v] == ncx::spectree::NodeSource::DMTP_SPINE && plan.top1_prob[v] >= 0.0f) {
+                        const int dg = (plan.depth[u] == 0) ? 0 : 1;
+                        Spec2::Bin& b = S.mp[dg][Spec2::prob_bin(plan.top1_prob[v])];
+                        b.acc = 0.98 * b.acc + (hit ? 1.0 : 0.0);
+                        b.dr = 0.98 * b.dr + 1.0;
+                    } else if (plan.source[v] == ncx::spectree::NodeSource::DMTP_FORK && plan.top1_prob[v] >= 0.0f) {
+                        Spec2::Bin& b = S.mp_fork[Spec2::prob_bin(plan.top1_prob[v])];
+                        b.acc = 0.98 * b.acc + (hit ? 1.0 : 0.0);
+                        b.dr = 0.98 * b.dr + 1.0;
+                    }
+                }
+            }
+            const double cyc_ms = total_ver_ms + S.mtp_draft_ms;
+            const double ratio = ((double)emitted.size() / std::max(1e-3, cyc_ms)) / plain_rate;
+            S.mtp_rate_ratio = 0.9 * S.mtp_rate_ratio + 0.1 * ratio;
+        }
+    }
+
+    // Update history, cursors, SuffixDrafter, MTP context arena
+    for (int t : emitted) { S.H.push_back(t); S.note_token(t, false); S.look.note_committed(S.H, t); }
+    if (have_mtp && !emitted.empty()) e.mtp_note_tokens(emitted.data(), (int)emitted.size());
+    if (S.pcur < 0) S.realign();
+
+    // Update MTP hidden state & KV ring along exact commit_path (gathering non-contiguous rows into m.u1 on fork rescue!)
+    if (have_mtp) {
+        const int last_row = (int)wres.commit_path.idx[n_acc];
+        CK(cudaMemcpyAsync(m.h_prev, e.d_final_h + (size_t)last_row * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+        if (n_acc > 0 && !stop && (int)emitted.size() < budget) {
+            int kt[8];
+            for (int j = 0; j < n_acc; ++j) kt[j] = emitted[(size_t)j];
+            kt[n_acc] = wres.bonus_tok;
+            const bf16* h_src = e.d_final_h;
+            if (!wres.commit_path.is_linear) {
+                for (int j = 0; j <= n_acc; ++j) {
+                    const int r = (int)wres.commit_path.idx[j];
+                    CK(cudaMemcpyAsync(m.u1 + (size_t)j * H, e.d_final_h + (size_t)r * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+                }
+                h_src = m.u1;
+            }
+            mtp_kv_only(e, kt, h_src, n_acc + 1, /*save_last_anchor=*/true);
+        } else {
+            if (n_acc > 0) {
+                const bf16* h_src = e.d_final_h;
+                if (!wres.commit_path.is_linear) {
+                    for (int j = 0; j < n_acc; ++j) {
+                        const int r = (int)wres.commit_path.idx[j];
+                        CK(cudaMemcpyAsync(m.u1 + (size_t)j * H, e.d_final_h + (size_t)r * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
+                    }
+                    h_src = m.u1;
+                }
+                mtp_kv_only(e, emitted.data(), h_src, n_acc, /*save_last_anchor=*/false);
+            }
+            m.anchor_ready = false;
+        }
+    }
+
+    if (g_spec_tree_cfg.stats) {
+        S.telem.record_round(plan, wres, propose_ms, verify_ms, commit_gpu_ms);
     }
     return (int)emitted.size();
 }

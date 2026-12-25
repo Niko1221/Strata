@@ -1644,6 +1644,111 @@ void launch_gdp_commit(const GdpCommitDesc* d_descs, int n_layers, int n_commit,
     gdppp::launch_gdp_commit_impl(d_descs, n_layers, n_commit, H, decay_lower_bound, st);
 }
 
+void launch_gdp_verify_tree_ro(const GdpCommitDesc& desc, const spectree::GdpTreeSchedule* d_sched,
+                               const __nv_bfloat16* o_norm_w, __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
+                               int T, int H, float decay_lower_bound, float eps, cudaStream_t st) {
+    gdppp::launch_gdp_verify_tree_ro_impl(desc, d_sched, o_norm_w, d_o, d_onorm, T, H, decay_lower_bound, eps, st);
+}
+
+void launch_gdp_commit_tree(const GdpCommitDesc* d_descs, int n_layers, const spectree::GdpTreePath& path,
+                            int H, float decay_lower_bound, cudaStream_t st) {
+    gdppp::launch_gdp_commit_tree_impl(d_descs, n_layers, path, H, decay_lower_bound, st);
+}
+
+// Mask non-ancestor intra-window indexer scores to -INFINITY prior to deterministic top-k selection (STACK:0 LOCAL:0).
+__global__ void __launch_bounds__(64) k_dsa_mask_tree_scores(
+    float* __restrict__ scores, int score_stride, int pos_start, int T, uint64_t anc_mask_packed) {
+    const int idx = threadIdx.x;  // 0..63 -> t = idx >> 3, v = idx & 7
+    const int t = idx >> 3;
+    const int v = idx & 7;
+    if (t >= T || v > t) return;
+    const uint32_t mask_t = (uint32_t)((anc_mask_packed >> (t << 3)) & 0xFFu);
+    if (((mask_t >> v) & 1u) == 0u) {
+        scores[(size_t)t * (size_t)score_stride + (size_t)(pos_start + v)] = -INFINITY;
+    }
+}
+
+void launch_dsa_mask_tree_scores(float* scores, int score_stride, int pos_start,
+                                 const spectree::TreeAttnMeta& meta, cudaStream_t st) {
+    if (meta.T <= 0) return;
+    k_dsa_mask_tree_scores<<<1, 64, 0, st>>>(scores, score_stride, pos_start, meta.T, meta.anc_mask_packed);
+}
+
+// Boundary fix for p0 <= topk < p0 + T: for any tree node whose true sequence length (pos_start + depth[t] + 1) <= topk,
+// emit exact [0..pos_start-1] + ancestor slots + (-1) padding so zero masked -INF keys ever enter sparse_idx (STACK:0 LOCAL:0).
+__global__ void __launch_bounds__(256) k_dsa_tree_fill_short_topk(
+    int32_t* __restrict__ topk_out, int pos_start, int topk, int T,
+    uint64_t depth_packed,
+    uint64_t r0, uint64_t r1, uint64_t r2, uint64_t r3,
+    uint64_t r4, uint64_t r5, uint64_t r6, uint64_t r7) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const int depth_t = (int)((depth_packed >> (t << 3)) & 0xFFu);
+    const int true_len = pos_start + depth_t + 1;
+    if (true_len > topk) return;
+    uint64_t anc_row = r0;
+    switch (t) {
+        case 0: anc_row = r0; break; case 1: anc_row = r1; break; case 2: anc_row = r2; break; case 3: anc_row = r3; break;
+        case 4: anc_row = r4; break; case 5: anc_row = r5; break; case 6: anc_row = r6; break; default: anc_row = r7; break;
+    }
+    int32_t* dst = topk_out + (size_t)t * (size_t)topk;
+    for (int i = threadIdx.x; i < topk; i += 256) {
+        if (i < pos_start) dst[i] = i;
+        else if (i < true_len) dst[i] = pos_start + (int)((anc_row >> ((i - pos_start) << 3)) & 0xFFu);
+        else dst[i] = -1;
+    }
+}
+
+void launch_dsa_tree_fill_short_topk(int32_t* topk_out, int pos_start, int topk,
+                                     const spectree::TreeAttnMeta& meta, cudaStream_t st) {
+    if (meta.T <= 0) return;
+    k_dsa_tree_fill_short_topk<<<meta.T, 256, 0, st>>>(
+        topk_out, pos_start, topk, meta.T, meta.depth_packed,
+        meta.anc_row[0], meta.anc_row[1], meta.anc_row[2], meta.anc_row[3],
+        meta.anc_row[4], meta.anc_row[5], meta.anc_row[6], meta.anc_row[7]);
+}
+
+// Single-launch in-place DSA KV + indexer K compaction along non-linear accepted branch path[0..n_commit-1] (STACK:0 LOCAL:0).
+// Safe in-place because topological ordering guarantees 0 == path[0] < path[1] < ... < path[n_commit-1] -> path[k] >= k!
+__global__ void __launch_bounds__(256) k_dsa_kv_compact_tree(
+    const DsaCompactDesc* __restrict__ descs, int pos_start,
+    size_t kv_row_bytes, int idx_dim, int n_commit, uint64_t idx_packed) {
+    const int li = blockIdx.x;
+    const int tid = threadIdx.x;
+    const DsaCompactDesc d = descs[li];
+    uint8_t* kc = static_cast<uint8_t*>(d.kc);
+    uint8_t* vc = static_cast<uint8_t*>(d.vc);
+    __nv_bfloat16* ikc = d.ikc;
+    const size_t ikc_row_bytes = (size_t)idx_dim * sizeof(__nv_bfloat16);
+
+    for (int k = 1; k < n_commit; ++k) {
+        const int src_u = (int)((idx_packed >> (k << 3)) & 0xFFu);
+        if (src_u == k) continue;
+        const size_t dst_row = (size_t)(pos_start + k);
+        const size_t src_row = (size_t)(pos_start + src_u);
+        uint8_t* k_dst = kc + dst_row * kv_row_bytes;
+        const uint8_t* k_src = kc + src_row * kv_row_bytes;
+        uint8_t* v_dst = vc + dst_row * kv_row_bytes;
+        const uint8_t* v_src = vc + src_row * kv_row_bytes;
+        for (size_t b = (size_t)tid; b < kv_row_bytes; b += 256) {
+            k_dst[b] = k_src[b];
+            v_dst[b] = v_src[b];
+        }
+        uint8_t* ik_dst = reinterpret_cast<uint8_t*>(ikc) + dst_row * ikc_row_bytes;
+        const uint8_t* ik_src = reinterpret_cast<const uint8_t*>(ikc) + src_row * ikc_row_bytes;
+        for (size_t b = (size_t)tid; b < ikc_row_bytes; b += 256) {
+            ik_dst[b] = ik_src[b];
+        }
+        __syncthreads();
+    }
+}
+
+void launch_dsa_kv_compact_tree(const DsaCompactDesc* d_descs, int n_layers, int pos_start,
+                                size_t kv_row_bytes, int idx_dim, const spectree::GdpTreePath& path, cudaStream_t st) {
+    if (n_layers <= 0 || path.n_commit <= 1 || path.is_linear) return;
+    k_dsa_kv_compact_tree<<<n_layers, 256, 0, st>>>(d_descs, pos_start, kv_row_bytes, idx_dim, path.n_commit, path.idx_packed);
+}
+
 // ------------------------------------------------------------------------------------------------
 // Fused wide-residual step: write (update [+ extra_update]) into 3 wide streams + 0, 1, or 2
 // wide-read + RMSNorm outputs from the updated register values in ONE PDL-overlapped launch.

@@ -473,6 +473,7 @@ struct Engine {
         ncx::hip_iq_dump_w2_zstat();
 #endif
         if (arch_ready) (void)cudaDeviceSynchronize();
+        if (h_gdp_tree_sched) { (void)cudaFreeHost(h_gdp_tree_sched); h_gdp_tree_sched = nullptr; }
     }
     ncx::Pack pack;
     ncx::Pack* P = &pack;  // pack the up_* loaders read from (swapped to the DMTP5 pack while it loads)
@@ -1612,6 +1613,12 @@ struct Engine {
 
     // ---- DMTP-5 speculative drafting (ncx_dmtp.inc) ----
     bool record_hist = false;
+    bool tree_verify_active = false;
+    ncx::spectree::TreeAttnMeta tree_attn_meta{};
+    ncx::spectree::GdpTreeSchedule* d_gdp_tree_sched = nullptr;
+    ncx::spectree::GdpTreeSchedule* h_gdp_tree_sched = nullptr;
+    ncx::DsaCompactDesc* d_dsa_compact = nullptr;
+    int n_dsa_compact = 0;
     std::function<void(int, int)> tap_cb;  // debug (ncx ident): called after each layer of an eager forward with (layer index, rows)
     bool overlap_in_graphs = false;  // the mixer on a 2nd stream inside the captured graphs of FULL mode: follows acfg.shortcut_overlap (sp-trunk: md5-identical to the 1-stream graphs); NCX_OVERLAP_GRAPH=0/1 overrides
     bool cpu_experts_on = true;  // false = pool misses are fetched and computed on the GPU only
@@ -1669,7 +1676,7 @@ struct Engine {
         int ring_max_written = 0;
         bool anchor_ready = false;            // true when u0_anchor + x_attn_anchor hold precomputed anchor row a
         bf16 *pe = nullptr, *ph = nullptr, *u0_e = nullptr, *u0 = nullptr, *u1 = nullptr, *out = nullptr;
-        bf16 *h_prev = nullptr, *out_b = nullptr, *u0_anchor = nullptr, *x_attn_anchor = nullptr;
+        bf16 *h_prev = nullptr, *out_b = nullptr, *u0_anchor = nullptr, *x_attn_anchor = nullptr, *out_fork_save = nullptr;
         cudaGraphExec_t g_step0 = nullptr, g_reuse = nullptr, g_chain_ab = nullptr, g_chain_ba = nullptr;
         bool mtp_graphs_on = true;
         bool mtp_dual_stream = true;
@@ -1690,7 +1697,10 @@ struct Engine {
     ncx::MtpProxyResult mtp_score_head(const bf16* h_row);
     void mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row);
     ncx::MtpProxyResult mtp_draft_step(const int* tok_or_null, int cell_pos, int step_kind);
+    ncx::MtpProxyResult mtp_draft_fork_step(int tok, int cell_pos);
     void mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* slot_off, bool commit);
+    void tree_verify_setup();
+    void forward_tree(const ncx::spectree::TreePlan8& plan);
     void argmax_rows(int n, int* out);
     int spec_generate(const std::vector<int>& prompt, int max_new, std::vector<int>& out, bool use_spec);
 
@@ -4916,11 +4926,19 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
         }
     };
     const bool rec_commit = record_hist && T <= HIST_SLOTS && g.ver_fused != nullptr && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3;
+    if (tree_verify_active && !rec_commit) {
+        std::fprintf(stderr, "[ncx] FATAL: GDP tree verify requires ver_fused and T <= %d (T=%d)\n", HIST_SLOTS, T);
+        std::exit(2);
+    }
     if (rec_commit) {
         run_in(g.ver_fused);
         pmark("g_in");
         ncx::GdpCommitDesc desc{g.ver_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm};
-        ncx::launch_gdp_verify_ro(desc, g.o_norm, d_gdp_o, d_gdp_onorm, T, GDP_HEADS, -1e30f, EPS, st);
+        if (tree_verify_active && d_gdp_tree_sched != nullptr) {
+            ncx::launch_gdp_verify_tree_ro(desc, d_gdp_tree_sched, g.o_norm, d_gdp_o, d_gdp_onorm, T, GDP_HEADS, -1e30f, EPS, st);
+        } else {
+            ncx::launch_gdp_verify_ro(desc, g.o_norm, d_gdp_o, d_gdp_onorm, T, GDP_HEADS, -1e30f, EPS, st);
+        }
         pmark("g_ver_ro");
         if (skip_wo) return;
         qlin(g.wo, d_gdp_onorm, T, d_mixer);
@@ -5015,7 +5033,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
         nc_layernorm_bf16(d_normed, d.qn_w, d.qn_b, d_idx_qin, T, H, DSA_EPS, st);
         bf16_linear(d_idx_qin, d.idx_wq_b, d_idx_q, T, IDX_HEADS * IDX_HD, H);
         static const bool topk_fast = !std::getenv("NCX_TOPK_FAST") || std::atoi(std::getenv("NCX_TOPK_FAST")) != 0;
-        const bool det_topk = topk_fast || (p0 + T <= 8192);
+        const bool det_topk = tree_verify_active || topk_fast || (p0 + T <= 8192);
         const int base_tile = idx_tile();
         int dyn_tile = base_tile;
         if (idx_scores_elems > 0 && p0 + T > 0) {
@@ -5036,10 +5054,16 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
                                     smv >= 80, det_topk);
             }
             if (det_topk) {
+                if (tree_verify_active && t0 == 0 && tc == T) {
+                    ncx::launch_dsa_mask_tree_scores(d_idx_scores, p0 + t0 + tc, p0 + t0, tree_attn_meta, st);
+                }
                 if (topk_fast && T <= 8 && ncx::launch_topk_par(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK,
                                                                 d_idx_topk_scratch, idx_topk_scratch_words, st)) {}
                 else if (topk_fast) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
                 else ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
+                if (tree_verify_active && t0 == 0 && tc == T && p0 <= DSA_TOPK) {
+                    ncx::launch_dsa_tree_fill_short_topk(d_idx_topk, p0, DSA_TOPK, tree_attn_meta, st);
+                }
             }
         }
         if (!det_topk) ncx::launch_sort_topk_rows(d_idx_topk, T, DSA_TOPK, st);
@@ -5048,7 +5072,20 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     pmark("dsa_idx");
     if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
     static const bool mqa_wr = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
-    if (!(mqa_wr && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)d.kc, (const bf16*)d.vc, sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
+    if (tree_verify_active && sparse == nullptr) {
+        const size_t need_split_slots = (size_t)T * 32;
+        if (!d_split_o || !d_split_ml || need_split_slots > split_slots_cap) {
+            std::fprintf(stderr, "[ncx] FATAL: MQA tree split scratch insufficient (T=%d, p0=%d, need=%zu, cap=%zu)\n",
+                         T, p0, need_split_slots, split_slots_cap);
+            std::exit(2);
+        }
+        NcTreeAttnMeta nm{};
+        nm.T = tree_attn_meta.T;
+        nm.depth_packed = tree_attn_meta.depth_packed;
+        nm.anc_mask_packed = tree_attn_meta.anc_mask_packed;
+        std::memcpy(nm.anc_row, tree_attn_meta.anc_row, sizeof(nm.anc_row));
+        nc_mqa_attention_tree(d_dsa_q, d.kc, d.vc, nullptr, 0, d_dsa_o, d_split_o, d_split_ml, p0, nm, ATT_HEADS, ATT_HD, st, kv_type);
+    } else if (!(mqa_wr && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)d.kc, (const bf16*)d.vc, sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
         const size_t need_split_slots = (T <= 8) ? (size_t)T * 32 : ((T <= 16 && p0 + T >= 512) ? (size_t)T * 4 : (size_t)T);
         if (!d_split_o || !d_split_ml || need_split_slots > split_slots_cap) {
             std::fprintf(stderr, "[ncx] FATAL: MQA fallback split scratch insufficient (T=%d, p0=%d, pp_on=%d, need=%zu, cap=%zu, ptrs=%p/%p)\n",
@@ -5413,7 +5450,7 @@ void Engine::forward(const int* ids, int T) {
         if (graphs && L[(size_t)i].mixer != 2) {
             int j = i;
             while (j < nl && L[(size_t)j].mixer != 2) ++j;
-            const uint64_t key = ((uint64_t)i * 1000 + (uint64_t)j) * 64 + (uint64_t)T * 2 + (record_hist ? 1u : 0u);
+            const uint64_t key = ((uint64_t)i * 1000 + (uint64_t)j) * 128 + (uint64_t)T * 4 + (record_hist ? 1u : 0u) + (tree_verify_active ? 2u : 0u);
             cudaGraphExec_t ge = nullptr;
             for (auto& g : seg_graphs) if (g.first == key) ge = g.second;
             if (!ge) {
@@ -5572,6 +5609,42 @@ void Engine::forward(const int* ids, int T) {
         gacc += ms;
         if (++n % 64 == 0) std::fprintf(stderr, "[fwd-time] host enqueue %.3f ms, GPU0 forward span %.3f ms per T=1 step (%d steps)\n", 1e3 * acc / n, gacc / n, n);
     }
+}
+
+void Engine::tree_verify_setup() {
+    if (!d_gdp_tree_sched) d_gdp_tree_sched = dalloc<ncx::spectree::GdpTreeSchedule>(1);
+    if (!h_gdp_tree_sched) CK(cudaMallocHost(&h_gdp_tree_sched, sizeof(ncx::spectree::GdpTreeSchedule)));
+    if (!d_dsa_compact) {
+        std::vector<ncx::DsaCompactDesc> dd;
+        for (auto& L2 : L) {
+            if (L2.mixer != 2) continue;
+            dd.push_back({L2.dsa.kc, L2.dsa.vc, L2.dsa.ikc});
+        }
+        n_dsa_compact = (int)dd.size();
+        if (!dd.empty()) {
+            d_dsa_compact = dalloc<ncx::DsaCompactDesc>(dd.size());
+            CK(cudaMemcpy(d_dsa_compact, dd.data(), dd.size() * sizeof(ncx::DsaCompactDesc), cudaMemcpyHostToDevice));
+        }
+    }
+}
+
+void Engine::forward_tree(const ncx::spectree::TreePlan8& plan) {
+    if (plan.T <= 1 || plan.is_linear()) {
+        record_hist = (plan.T > 1);
+        tree_verify_active = false;
+        forward(plan.tok, plan.T);
+        record_hist = false;
+        return;
+    }
+    tree_verify_setup();
+    *h_gdp_tree_sched = ncx::spectree::build_gdp_tree_schedule(plan);
+    CK(cudaMemcpyAsync(d_gdp_tree_sched, h_gdp_tree_sched, sizeof(*h_gdp_tree_sched), cudaMemcpyHostToDevice, st));
+    tree_attn_meta = ncx::spectree::build_tree_attn_meta(plan);
+    record_hist = true;
+    tree_verify_active = true;
+    forward(plan.tok, plan.T);
+    tree_verify_active = false;
+    record_hist = false;
 }
 
 // logits of final-hidden rows [row0, row0+n) -> d_logits [n, VOCAB]
@@ -5739,6 +5812,11 @@ int main(int argc, char** argv) {
     int conv_cache_mib_arg = -1, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024;  // P09: -1 = auto (40% of free RAM up to 8 GiB, smaller on UMA); --conversation-cache-mib 0 disables
     std::string predict_arg;
     int spec_arg = -1;
+    int draft_tree_arg = -1;
+    bool spec_stats_arg = false;
+    float spec2_temp_arg = 0.0f, spec2_top_p_arg = 1.0f, spec2_min_p_arg = 0.005f;
+    int spec2_top_k_arg = 0;
+    uint64_t spec2_seed_arg = 42;
     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
     // strata-nemochonk compatible entry points: --version, --info FILE [--kv], --serve (flags in any order)
     if (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v") {
@@ -5824,6 +5902,16 @@ int main(int argc, char** argv) {
         else if (a == "--vram-reserve") g_vram_reserve_mib = std::atof(nx().c_str()) * 1024.0;
         else if (a == "--predict") predict_arg = nx();
         else if (a == "--spec") spec_arg = std::atoi(nx().c_str());
+        else if (a == "--draft-tree") draft_tree_arg = std::atoi(nx().c_str());
+        else if (a == "--spec-stats") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') spec_stats_arg = (std::atoi(nx().c_str()) != 0);
+            else spec_stats_arg = true;
+        }
+        else if (a == "--temp" || a == "--temperature") spec2_temp_arg = (float)std::atof(nx().c_str());
+        else if (a == "--top-p") spec2_top_p_arg = (float)std::atof(nx().c_str());
+        else if (a == "--min-p") spec2_min_p_arg = (float)std::atof(nx().c_str());
+        else if (a == "--top-k") spec2_top_k_arg = std::atoi(nx().c_str());
+        else if (a == "--seed") spec2_seed_arg = std::strtoull(nx().c_str(), nullptr, 10);
         else if (a == "--no-mtp") no_mtp_arg = true;
         else if (a == "--no-look") no_look_arg = true;
         else if (a == "--no-pred") no_pred_arg = true;
@@ -5835,6 +5923,12 @@ int main(int argc, char** argv) {
         else if (a == "--peer-staged") peer_staged_arg = true;
         else if (a == "--peer-share0") peer_share0_arg = std::atof(nx().c_str());
         else if (a == "--vram-gib1") vram_cap1 = std::atof(nx().c_str());
+    }
+    g_spec_tree_cfg = ncx::spectree::SpecTreeConfig::parse(draft_tree_arg, spec_stats_arg);
+    if (g_spec_tree_cfg.enabled() || g_spec_tree_cfg.stats) {
+        std::fprintf(stderr, "[ncx] spec-tree: draft_tree=%d (adapt=%d, fork_cont=%d) spec_stats=%d\n",
+                     g_spec_tree_cfg.mode, g_spec_tree_cfg.adapt ? 1 : 0, g_spec_tree_cfg.allow_fork_cont ? 1 : 0,
+                     g_spec_tree_cfg.stats ? 1 : 0);
     }
     if (!gpu_ids_arg.empty() || gpus_arg > 0) {
         std::vector<int> req_ids = gpu_ids_arg.empty() ? std::vector<int>{} : parse_ids(gpu_ids_arg);
@@ -6072,7 +6166,8 @@ int main(int argc, char** argv) {
     if (cmd == "ident") return cmd_ident(e, prompts, first, gen > 0 ? gen : 4);
     if (cmd == "tprof") return cmd_tprof(e, prompts, gen > 0 ? gen : 1);
     if (cmd == "ident2") return cmd_ident2(e, prompts, first, gen > 0 ? gen : 60);
-    if (cmd == "spec2") return cmd_spec2(e, prompts, first, max_prompts, gen > 0 ? gen : 128, predict_arg, no_mtp_arg, no_look_arg, no_pred_arg);
+    if (cmd == "spec2") return cmd_spec2(e, prompts, first, max_prompts, gen > 0 ? gen : 128, predict_arg, no_mtp_arg, no_look_arg, no_pred_arg,
+                                         spec2_temp_arg, spec2_top_p_arg, spec2_min_p_arg, spec2_top_k_arg, spec2_seed_arg);
     if (cmd == "kbench") {
         // kbench: time launch_expert_pairs for T tokens x 10 experts of one codec pair class (all layers' slabs are resident in FULL mode)
         if (!e.tier.full) {

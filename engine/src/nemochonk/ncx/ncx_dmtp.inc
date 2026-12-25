@@ -528,6 +528,14 @@ ncx::MtpProxyResult Engine::mtp_draft_step(const int* tok_or_null, int cell_pos,
     return *m.h_proxy_out;
 }
 
+// Draft one neural continuation token off a depth-0 runner-up using saved Pass-1 hidden (m.out_fork_save).
+// Writes tentative ring slot `cell_pos` (never advances mpos) and reuses the existing g_chain_ab CUDA graph.
+ncx::MtpProxyResult Engine::mtp_draft_fork_step(int tok, int cell_pos) {
+    Mtp& m = mtp;
+    CK(cudaMemcpyAsync(m.out, m.out_fork_save, (size_t)H * 2, cudaMemcpyDeviceToDevice, st));
+    return mtp_draft_step(&tok, cell_pos, 2);
+}
+
 // MTP block on N (token, trunk-hidden) pairs: out = m.out [N, 3072] (batched / fallback path)
 void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* slot_off, bool commit) {
     Mtp& m = mtp;

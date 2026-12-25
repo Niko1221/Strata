@@ -3598,6 +3598,186 @@ void nc_mqa_attention(const __nv_bfloat16* q,
         fuse_q8 ? out_act_q8 : nullptr, K_tot, fuse_q8 ? nc_act_img_dsz(K_tot) : 0);
 }
 
+__device__ __forceinline__ uint64_t nc_select_u64_8(const NcTreeAttnMeta& meta, int t) {
+    switch (t) {
+        case 0: return meta.anc_row[0];
+        case 1: return meta.anc_row[1];
+        case 2: return meta.anc_row[2];
+        case 3: return meta.anc_row[3];
+        case 4: return meta.anc_row[4];
+        case 5: return meta.anc_row[5];
+        case 6: return meta.anc_row[6];
+        default: return meta.anc_row[7];
+    }
+}
+
+// Tree-masked 16-warp shared-KV MQA FlashAttention (0-ULP bit-identical to sequential T=1, STACK:0 LOCAL:0).
+template <NcKvType KV>
+__global__ void __launch_bounds__(512, 2)
+k_mqa_attn_mqa16_tree(const __nv_bfloat16* __restrict__ q,
+                      const void* __restrict__ k_cache,
+                      const void* __restrict__ v_cache,
+                      const int32_t* __restrict__ sparse_idx,
+                      int topk,
+                      __nv_bfloat16* __restrict__ direct_out,
+                      float* __restrict__ partial_out,
+                      float* __restrict__ partial_ml,
+                      int pos_start, NcTreeAttnMeta meta, int n_heads, int n_splits) {
+    const int n_hg = n_heads >> 4;
+    const int t    = blockIdx.x / n_hg;
+    const int hg   = blockIdx.x % n_hg;
+    const int sp   = blockIdx.y;
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    const int h    = hg * 16 + wid;
+    const int th   = t * n_heads + h;
+
+    const int depth_t = (int)((meta.depth_packed >> (t << 3)) & 0xFFu);
+    const uint64_t anc_row_t = nc_select_u64_8(meta, t);
+    const int kv_len = sparse_idx ? topk : (pos_start + depth_t + 1);
+    const int chunk  = (kv_len + n_splits - 1) / n_splits;
+    const int i0     = sp * chunk;
+    const int i1     = min(i0 + chunk, kv_len);
+
+    constexpr int ROW_BYTES = (KV == NcKvType::BF16) ? 512 : ((KV == NcKvType::Q8_0) ? 272 : 144);
+    constexpr int ROW_U4    = ROW_BYTES / 16;
+    constexpr int SMEM_U4   = (KV == NcKvType::BF16) ? 32 : ((KV == NcKvType::Q8_0) ? 18 : 10);
+    __shared__ uint4 s_k[8][SMEM_U4];
+    __shared__ uint4 s_v[8][SMEM_U4];
+
+    const float scale = 1.0f / 16.0f;
+    const uint4 qb = __ldg(reinterpret_cast<const uint4*>(q + (int64_t)th * 256) + lane);
+    const float2 q01 = nc_bf162_to_f32x2_dev(qb.x);
+    const float2 q23 = nc_bf162_to_f32x2_dev(qb.y);
+    const float2 q45 = nc_bf162_to_f32x2_dev(qb.z);
+    const float2 q67 = nc_bf162_to_f32x2_dev(qb.w);
+    const float q0 = q01.x * scale, q1 = q01.y * scale;
+    const float q2 = q23.x * scale, q3 = q23.y * scale;
+    const float q4 = q45.x * scale, q5 = q45.y * scale;
+    const float q6 = q67.x * scale, q7 = q67.y * scale;
+
+    float m_max = -FLT_MAX;
+    float l_sum = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+    const int32_t* sp_row = sparse_idx ? (sparse_idx + (int64_t)t * topk) : nullptr;
+    const int is_v_loader = tid >> 8;
+    const int ld_tk       = (tid >> 5) & 7;
+    const int ld_d8       = tid & 31;
+    const uint8_t* k_bytes = static_cast<const uint8_t*>(k_cache);
+    const uint8_t* v_bytes = static_cast<const uint8_t*>(v_cache);
+
+    auto map_pos = [&](int idx) -> int {
+        if (sp_row) return __ldg(sp_row + idx);
+        if (idx < pos_start) return idx;
+        return pos_start + (int)((anc_row_t >> ((idx - pos_start) << 3)) & 0xFFu);
+    };
+
+    for (int base = i0; base < i1; base += 8) {
+        const int cnt = min(8, i1 - base);
+        int kv_pos = -1;
+        if (ld_tk < cnt) kv_pos = map_pos(base + ld_tk);
+        if (kv_pos >= 0 && ld_d8 < ROW_U4) {
+            if (!is_v_loader) {
+                s_k[ld_tk][ld_d8] = __ldg(reinterpret_cast<const uint4*>(k_bytes + (int64_t)kv_pos * ROW_BYTES) + ld_d8);
+            } else {
+                s_v[ld_tk][ld_d8] = __ldg(reinterpret_cast<const uint4*>(v_bytes + (int64_t)kv_pos * ROW_BYTES) + ld_d8);
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll 1
+        for (int tk = 0; tk < cnt; ++tk) {
+            const int pos = map_pos(base + tk);
+            if (pos < 0) continue;
+            float kv[8];
+            d_unpack_smem_kv8<KV>(s_k[tk], lane, kv);
+            float dot = q0 * kv[0] + q1 * kv[1]
+                      + q2 * kv[2] + q3 * kv[3]
+                      + q4 * kv[4] + q5 * kv[5]
+                      + q6 * kv[6] + q7 * kv[7];
+            float qk = warp_reduce_sum(dot);
+
+            float new_max = fmaxf(m_max, qk);
+            float alpha   = (m_max == -FLT_MAX) ? 0.0f : __expf(m_max - new_max);
+            float p       = __expf(qk - new_max);
+
+            float vv[8];
+            d_unpack_smem_kv8<KV>(s_v[tk], lane, vv);
+
+            a0 = fmaf(a0, alpha, p * vv[0]);
+            a1 = fmaf(a1, alpha, p * vv[1]);
+            a2 = fmaf(a2, alpha, p * vv[2]);
+            a3 = fmaf(a3, alpha, p * vv[3]);
+            a4 = fmaf(a4, alpha, p * vv[4]);
+            a5 = fmaf(a5, alpha, p * vv[5]);
+            a6 = fmaf(a6, alpha, p * vv[6]);
+            a7 = fmaf(a7, alpha, p * vv[7]);
+            l_sum = fmaf(l_sum, alpha, p);
+            m_max = new_max;
+        }
+        __syncthreads();
+    }
+
+    if (n_splits == 1) {
+        float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        uint4 ob;
+        ob.x = nc_f32x2_to_bf162_bits(a0 * inv_l, a1 * inv_l);
+        ob.y = nc_f32x2_to_bf162_bits(a2 * inv_l, a3 * inv_l);
+        ob.z = nc_f32x2_to_bf162_bits(a4 * inv_l, a5 * inv_l);
+        ob.w = nc_f32x2_to_bf162_bits(a6 * inv_l, a7 * inv_l);
+        reinterpret_cast<uint4*>(direct_out + (int64_t)th * 256)[lane] = ob;
+    } else {
+        float* po = partial_out + ((int64_t)th * n_splits + sp) * 256 + lane * 8;
+        reinterpret_cast<float4*>(po)[0] = make_float4(a0, a1, a2, a3);
+        reinterpret_cast<float4*>(po)[1] = make_float4(a4, a5, a6, a7);
+        if (lane == 0) {
+            int64_t ml_idx = ((int64_t)th * n_splits + sp) * 2;
+            partial_ml[ml_idx + 0] = m_max;
+            partial_ml[ml_idx + 1] = l_sum;
+        }
+    }
+}
+
+void nc_mqa_attention_tree(const __nv_bfloat16* q,
+                           const void* k_cache, const void* v_cache,
+                           const int32_t* sparse_idx, int topk,
+                           __nv_bfloat16* out,
+                           float* split_out_scratch, float* split_ml_scratch,
+                           int pos_start, const NcTreeAttnMeta& meta, int n_heads, int head_dim,
+                           cudaStream_t stream,
+                           NcKvType kv_type) {
+    const int T = meta.T;
+    if (T <= 0) return;
+    if (sparse_idx != nullptr) {
+        // Sparse top-k rows already exclude all non-ancestor intra-window keys!
+        nc_mqa_attention(q, k_cache, v_cache, sparse_idx, topk, out,
+                         split_out_scratch, split_ml_scratch, pos_start, T, n_heads, head_dim,
+                         stream, nullptr, kv_type, false);
+        return;
+    }
+    const int K_tot = n_heads * head_dim;
+    const int n_splits = 32;  // matches T=1 bit-for-bit across all T <= 8
+    dim3 grid(T * (n_heads >> 4), n_splits);
+    if (kv_type == NcKvType::BF16) {
+        k_mqa_attn_mqa16_tree<NcKvType::BF16><<<grid, 512, 0, stream>>>(
+            q, k_cache, v_cache, nullptr, 0,
+            out, split_out_scratch, split_ml_scratch, pos_start, meta, n_heads, n_splits);
+    } else if (kv_type == NcKvType::Q8_0) {
+        k_mqa_attn_mqa16_tree<NcKvType::Q8_0><<<grid, 512, 0, stream>>>(
+            q, k_cache, v_cache, nullptr, 0,
+            out, split_out_scratch, split_ml_scratch, pos_start, meta, n_heads, n_splits);
+    } else {
+        k_mqa_attn_mqa16_tree<NcKvType::Q4_0><<<grid, 512, 0, stream>>>(
+            q, k_cache, v_cache, nullptr, 0,
+            out, split_out_scratch, split_ml_scratch, pos_start, meta, n_heads, n_splits);
+    }
+    k_mqa_attn_merge<<<T * n_heads, 256, 0, stream>>>(
+        split_out_scratch, split_ml_scratch, out, n_splits, nullptr, K_tot, 0);
+}
+
 // ============================================================================
 // 6. Parallel 256-Thread MoE Router Top-K (17x faster, exact tie-breaking!)
 // ============================================================================
