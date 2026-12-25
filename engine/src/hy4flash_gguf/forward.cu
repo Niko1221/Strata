@@ -1037,7 +1037,7 @@ struct ExpertSlices {
     // Cache individual experts in VRAM so different layers can share the capacity.
     Buf tier;
     std::size_t tier_capacity = 0;
-    static constexpr int kMaxPools = 4;
+    static constexpr int kMaxPools = 8;
     struct TierPool {
         std::size_t stride_r[3] = {0, 0, 0};   ///< bytes between one expert and the next, per role
         std::size_t plane[3] = {0, 0, 0};      ///< absolute byte offset of each role's plane in `tier`
@@ -4358,6 +4358,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // The queries' absolute positions. For a prefill that is 0..nt-1; for decode it continues from the
     // cache, so RoPE and the causal mask see the real position instead of 0 again.
     const int base_pos = opt.cache != nullptr ? opt.cache->len : opt.first_pos;
+    if (opt.cache != nullptr && opt.cache->elastic) {
+        if (!kv_cache_ensure_mapped(*opt.cache, base_pos + nt, err)) return false;
+    }
     static const bool async_option = [] {
         if (const char* v = std::getenv("STRATA_HY4_FLASH_ASYNC_MOE"))
             return std::atoi(v) != 0;
@@ -4854,8 +4857,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         return false;
     }
     const uint64_t table_base = gg.data_start() + table->offset;
-    const int row_bytes = table->type == 43 ? g.engram_head_dim : g.engram_head_dim / 32 * 34;
-    if (table->type != 8 && table->type != 43) {
+    const int row_bytes = table->type == 43 ? g.engram_head_dim :
+                          table->type == 20 ? g.engram_head_dim / 32 * 18 :
+                                              g.engram_head_dim / 32 * 34;
+    if (table->type != 8 && table->type != 20 && table->type != 43) {
         err = "forward_prefill: unsupported Engram encoding"; return false;
     }
     const int head_dim = g.engram_head_dim, columns = g.engram_heads;
@@ -4936,6 +4941,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             float* dst = engram_rows[(std::size_t) j.il].data() +
                 (std::size_t) (j.t * columns + j.c) * head_dim;
             if (table->type == 43) dequant_f8_e4m3_row(src, head_dim, dst);
+            else if (table->type == 20) dequant_iq4_nl_row(src, head_dim, dst);
             else dequant_q8_0_row(src, head_dim, dst);
         };
 
@@ -4988,6 +4994,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                             float* dst_base = engram_rows[(std::size_t) il].data();
                             for (std::size_t ri = 0; ri < n_rows_slot; ++ri) {
                                 if (table->type == 43) dequant_f8_e4m3_row(rawp + ri * (std::size_t) row_bytes, head_dim, dst_base + ri * (std::size_t) head_dim);
+                                else if (table->type == 20) dequant_iq4_nl_row(rawp + ri * (std::size_t) row_bytes, head_dim, dst_base + ri * (std::size_t) head_dim);
                                 else dequant_q8_0_row(rawp + ri * (std::size_t) row_bytes, head_dim, dst_base + ri * (std::size_t) head_dim);
                             }
                         }
@@ -5485,6 +5492,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 float* dst_base = engram_rows[(std::size_t) il].data();
                 for (std::size_t ri = 0; ri < n_rows_slot; ++ri) {
                     if (table->type == 43) dequant_f8_e4m3_row(rawp + ri * (std::size_t) row_bytes, head_dim, dst_base + ri * (std::size_t) head_dim);
+                    else if (table->type == 20) dequant_iq4_nl_row(rawp + ri * (std::size_t) row_bytes, head_dim, dst_base + ri * (std::size_t) head_dim);
                     else dequant_q8_0_row(rawp + ri * (std::size_t) row_bytes, head_dim, dst_base + ri * (std::size_t) head_dim);
                 }
             }

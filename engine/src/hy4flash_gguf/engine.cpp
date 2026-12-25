@@ -838,10 +838,8 @@ int run_impl(int argc, char** argv) {
 
     // Keep the latent KV cache across calls to continue the same sequence.
     int reserve = (int) tokens.size() + max_new;
-    if (serving) {
-        reserve = 4096;
-        if (const char* v = flag_value(argc, argv, "--context")) reserve = std::max(64, std::atoi(v));
-    }
+    if (serving) reserve = std::max(reserve, 4096);
+    if (const char* v = flag_value(argc, argv, "--context")) reserve = std::max(reserve, std::max(64, std::atoi(v)));
     if (const char* e = std::getenv("HY4_FLASH_DIRECT_CONTEXT")) reserve = std::max(reserve, std::atoi(e));
     std::vector<uint8_t> sliding_mask((std::size_t) n_blocks, 0);
     int n_swa_blocks = 0;
@@ -852,10 +850,18 @@ int run_impl(int argc, char** argv) {
         }
     }
     int kv_fmt = kv_cache_format_default();
+    if (const char* kv_arg = flag_value(argc, argv, "--kv")) {
+        if (!kv_cache_parse_format(kv_arg, kv_fmt)) {
+            std::fprintf(stderr, "\nhy4_flash: --kv %s is not q8_0, q5_0, q4_0, nvfp4, f16 or f32\n", kv_arg);
+            return 2;
+        }
+    }
+    const bool elastic_kv = has_flag(argc, argv, "--elastic") || kv_cache_elastic_default();
     // Auto-select Q8_0 KV cache (saves 41.7% KV VRAM while keeping 100% lossless DFly2.1 support)
-    // when the user did not pin STRATA_HY4_FLASH_KV and F16 KV would crowd out the dense trunk or
+    // when the user did not pin --kv / STRATA_HY4_FLASH_KV and F16 KV would crowd out the dense trunk or
     // exceed one third of total VRAM (e.g. 128K on 11-12 GB GPUs, 1M context on 32 GB GPUs).
-    if (kv_fmt == kKvF16 && std::getenv("STRATA_HY4_FLASH_KV") == nullptr &&
+    if (kv_fmt == kKvF16 && flag_value(argc, argv, "--kv") == nullptr &&
+        std::getenv("STRATA_HY4_FLASH_KV") == nullptr &&
         std::getenv("STRATA_HY4_FLASH_KV_F32") == nullptr) {
         std::size_t vfree = 0, vtotal = 0;
         if (own::mem_info(&vfree, &vtotal) == cudaSuccess && vtotal > 0) {
@@ -877,17 +883,20 @@ int run_impl(int argc, char** argv) {
     }
     KvCache cache;
     if (!kv_cache_init_swa(cache, n_blocks, g.kv_lora_rank, g.rope_dim, reserve, kv_fmt,
-                           sliding_mask, g.sliding_window, err)) {
+                           sliding_mask, g.sliding_window, err, elastic_kv)) {
         std::fprintf(stderr, "\nhy4_flash: %s\n", err.c_str());
         return 2;
     }
-    std::printf("  kv cache       %d positions x %d blocks (%d SWA ring + %d sparse) x %d latent = %.1f MiB%s\n",
+    const int cfmt = kv_format(cache);
+    std::printf("  kv cache       %d positions x %d blocks (%d SWA ring + %d sparse) x %d latent = %.1f MiB (%s%s)%s\n",
                 reserve, n_blocks, cache.has_rings() ? n_swa_blocks : 0,
                 cache.has_rings() ? (n_blocks - n_swa_blocks) : n_blocks, g.kv_lora_rank + g.rope_dim,
                 (double) kv_cache_bytes_swa(n_blocks, cache.has_rings() ? n_swa_blocks : 0, g.sliding_window,
-                                            g.kv_lora_rank, g.rope_dim, reserve, kv_format(cache)) /
+                                            g.kv_lora_rank, g.rope_dim, reserve, cfmt) /
                     (1024.0 * 1024.0),
-                kv_format(cache) == kKvQ8 ? " (Q8_0 latent, F16 rope)" : kv_format(cache) == kKvF16 ? " (F16)" : " (F32)");
+                kv_format_name(cfmt),
+                (cfmt == kKvQ8 || cfmt == kKvQ5 || cfmt == kKvQ4 || cfmt == kKvNvfp4) ? " latent, F16 rope" : "",
+                cache.elastic ? " [elastic VMM]" : "");
 
 
     // Optionally log selected expert IDs per step and block.
