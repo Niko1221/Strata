@@ -87,8 +87,43 @@ void test_finish_pos_map(cudaStream_t s) {
     CK(cudaMemcpy(o_tree.data(), d_tree, h_in.size() * 4, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(o_ref.data(), d_ref, h_in.size() * 4, cudaMemcpyDeviceToHost));
     CHECK(std::memcmp(o_tree.data(), o_ref.data(), h_in.size() * 4) == 0, "finish pos_map not bit-identical to T=1");
+
+    // Fast path 1: finish_rope_only_kernel (w == nullptr, dst == nullptr, quant == 0, rd == 64, len == 512)
+    CK(cudaMemcpy(d_tree, h_in.data(), h_in.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_ref, h_in.data(), h_in.size() * 4, cudaMemcpyHostToDevice));
+    Finish ft_rope;
+    ft_rope.rd = rd; ft_rope.vpp = H; ft_rope.freqs = d_f; ft_rope.quant = 0; ft_rope.use_pos_map = 1;
+    for (int u = 0; u < T; ++u) ft_rope.pos_map[u] = p0 + p.depth[u];
+    finish(d_tree, T * H, D, D, ft_rope, s);
+    for (int u = 0; u < T; ++u) {
+        Finish fr_rope;
+        fr_rope.rd = rd; fr_rope.pos = p0 + p.depth[u]; fr_rope.vpp = H; fr_rope.freqs = d_f; fr_rope.quant = 0;
+        finish(d_ref + (size_t) u * H * D, H, D, D, fr_rope, s);
+    }
+    CK(cudaStreamSynchronize(s));
+    CK(cudaMemcpy(o_tree.data(), d_tree, h_in.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(o_ref.data(), d_ref, h_in.size() * 4, cudaMemcpyDeviceToHost));
+    CHECK(std::memcmp(o_tree.data(), o_ref.data(), h_in.size() * 4) == 0, "finish_rope_only pos_map not bit-identical to T=1");
+
+    // Fast path 2: finish_512_q1_kernel (w == nullptr, dst == nullptr, quant == 1, inverse == 1, rd == 64, len == 512)
+    CK(cudaMemcpy(d_tree, h_in.data(), h_in.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_ref, h_in.data(), h_in.size() * 4, cudaMemcpyHostToDevice));
+    Finish ft_q1;
+    ft_q1.rd = rd; ft_q1.vpp = H; ft_q1.freqs = d_f; ft_q1.inverse = 1; ft_q1.quant = 1; ft_q1.use_pos_map = 1;
+    for (int u = 0; u < T; ++u) ft_q1.pos_map[u] = p0 + p.depth[u];
+    finish(d_tree, T * H, D, D, ft_q1, s);
+    for (int u = 0; u < T; ++u) {
+        Finish fr_q1;
+        fr_q1.rd = rd; fr_q1.pos = p0 + p.depth[u]; fr_q1.vpp = H; fr_q1.freqs = d_f; fr_q1.inverse = 1; fr_q1.quant = 1;
+        finish(d_ref + (size_t) u * H * D, H, D, D, fr_q1, s);
+    }
+    CK(cudaStreamSynchronize(s));
+    CK(cudaMemcpy(o_tree.data(), d_tree, h_in.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(o_ref.data(), d_ref, h_in.size() * 4, cudaMemcpyDeviceToHost));
+    CHECK(std::memcmp(o_tree.data(), o_ref.data(), h_in.size() * 4) == 0, "finish_512_q1 pos_map not bit-identical to T=1");
+
     cudaFree(d_tree); cudaFree(d_ref); cudaFree(d_w); cudaFree(d_f);
-    std::printf("PASS: test_finish_pos_map (bit-identical)\n");
+    std::printf("PASS: test_finish_pos_map (bit-identical: full, rope_only, 512_q1)\n");
 }
 
 void test_compress_and_compact(cudaStream_t s) {

@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cfloat>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -249,7 +250,8 @@ __global__ void __launch_bounds__(kThreads) finish_rope_only_kernel(float* __res
     const long long vec = idx / pairs;
     if (vec >= n_vec) return;
     const int i = (int) (idx - vec * pairs);
-    const int pos = f.pos + (int) (vec / f.vpp) * f.pos_step;
+    const int row_i = (int) (vec / f.vpp);
+    const int pos = f.use_pos_map ? f.pos_map[row_i] : (f.pos + row_i * f.pos_step);
     const float ang = (float) pos * f.freqs[i];
     const float c = cosf(ang);
     const float sn = f.inverse ? -sinf(ang) : sinf(ang);
@@ -266,7 +268,8 @@ __global__ void __launch_bounds__(kThreads) finish_512_q1_kernel(float* __restri
     r[1] = v[threadIdx.x + kThreads];
     if (f.rd > 0) {
         const int r0 = 512 - f.rd;
-        const int pos = f.pos + (int) (blockIdx.x / f.vpp) * f.pos_step;
+        const int row_i = (int) (blockIdx.x / f.vpp);
+        const int pos = f.use_pos_map ? f.pos_map[row_i] : (f.pos + row_i * f.pos_step);
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
             const int e = threadIdx.x + j * kThreads;
@@ -3326,13 +3329,13 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
     // DS4_FAST_ATTN=1: the chunked prompt's matrix-core path (16 heads a block, a 16-key tile).  The decode and the
     // verify windows keep the scalar kernels: one query's heads are not the matrix's rows there.
 #if defined(STRATA_USE_HIP)
-    if (fast_attn_enabled() && a.gen != 0 && T >= kFaKeys && heads % kFaHeads == 0) {
+    if (fast_attn_enabled() && a.gen != 0 && !a.tree_mode && T >= kFaKeys && heads % kFaHeads == 0) {
         strata_ds4_launch(sparse_attn_wmma_kernel, dim3(heads / kFaHeads, T), kThreads, 0, s, q, win, (const uint8_t*) ckv, sel, sel_stride,
                                                                               a, sink, heads, scale, out);
         return;
     }
 #elif !defined(STRATA_METAL)
-    if (fast_attn_enabled() && a.gen != 0 && T >= kFaKeys && heads % kFaHeads == 0) {
+    if (fast_attn_enabled() && a.gen != 0 && !a.tree_mode && T >= kFaKeys && heads % kFaHeads == 0) {
         strata_ds4_launch(sparse_attn_wmma_cuda_kernel, dim3(heads / kFaHeads, T), kThreads, 0, s, q, win, (const uint8_t*) ckv, sel, sel_stride,
                                                                                    a, sink, heads, scale, out);
         return;
