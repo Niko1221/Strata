@@ -137,11 +137,20 @@ struct Pack {
     // Section 1 is read once, sequentially, into RAM (read_sec1) instead of being faulted in page by page
     uint8_t* sec1buf = nullptr;
     bool is_gguf = false;
+    bool mx_blocks = false;  // .gguf whose experts are all MXFP4 (Unsloth UD-Q4_K_XL): stored as 17-byte blocks, pread_expert gives the pack's plane layout
+    bool iq_experts() const { return is_gguf && !mx_blocks; }  // experts for the IQ kernels; MXFP4 experts run on the .strata kernels
+    // Files 2..N of a split .gguf.  Offsets are global: file k starts at `base`, the sum of the sizes before it (file 1: 0).
+    struct Part { const uint8_t* map = nullptr; uint64_t base = 0, size = 0; int fd = -1; void* win_file = nullptr; void* win_map = nullptr; };
+    std::vector<Part> parts;
+    const uint8_t* at(uint64_t off) const {
+        for (size_t i = parts.size(); i-- > 0;) if (off >= parts[i].base) return parts[i].map + (off - parts[i].base);
+        return map + off;
+    }
     std::vector<std::vector<uint8_t>> synth_bufs;
     const uint8_t* ptr(const Tensor& t) const {
         if (t.synth_idx >= 0) return synth_bufs[(size_t)t.synth_idx].data();
         if (sec1buf && t.off >= sec_off[1] && t.off + t.bytes <= sec_off[1] + sec_len[1]) return sec1buf + (t.off - sec_off[1]);
-        return map + t.off;
+        return at(t.off);
     }
     bool read_sec1(std::string& err, int threads = 4);
     void release_sec1();
@@ -151,6 +160,7 @@ struct Pack {
     bool pread_expert(const Expert& x, void* dst) const;
     const Expert& expert(int moe_slot, int e) const { return experts[(size_t)moe_slot * (size_t)n_experts + (size_t)e]; }
     bool open_gguf(std::string& err);
+    bool open_part(const std::string& p, uint64_t base, std::string& err);
 };
 
 }  // namespace ncx

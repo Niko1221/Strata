@@ -437,7 +437,7 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
         nc_bf16_linear(cb, d_shortcut, l.down, d_latent, 1, LAT, H, st2);
         ncx::set_gguf_iq_experts(false);
         ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, 1, m.topk, CLAMP, d_e8p, xs, d_zroute, st2);
-        ncx::set_gguf_iq_experts(pack.is_gguf);
+        ncx::set_gguf_iq_experts(pack.iq_experts());
         nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, 1, LAT, EPS, st2);
         nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, 1, H, LAT, st2);
         CK(cudaEventRecord(ev_join, st2));
@@ -469,7 +469,7 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
         nc_bf16_linear(cb, d_shortcut, l.down, d_latent, 1, LAT, H, st);
         ncx::set_gguf_iq_experts(false);
         ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, 1, m.topk, CLAMP, d_e8p, xs, d_zroute, st);
-        ncx::set_gguf_iq_experts(pack.is_gguf);
+        ncx::set_gguf_iq_experts(pack.iq_experts());
         nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, 1, LAT, EPS, st);
         nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, 1, H, LAT, st);
     }
@@ -564,7 +564,7 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
     bf16_linear(d_shortcut, l.down, d_latent, N, LAT, H);
     ncx::set_gguf_iq_experts(false);
     ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, N, m.topk, CLAMP, d_e8p, xs, d_zroute, st);
-    ncx::set_gguf_iq_experts(pack.is_gguf);
+    ncx::set_gguf_iq_experts(pack.iq_experts());
     nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, N, LAT, EPS, st);
     bf16_linear(d_znorm, l.up, d_routed_out, N, H, LAT);
     qlin(l.sh_w1, d_ffn_in, N, d_shared_inter);
