@@ -363,17 +363,17 @@ __global__ void __launch_bounds__(32) k_cond_tree_verify_and_publish(
     if (n_nodes < 1) n_nodes = 1;
     if (n_nodes > kBlockSize) n_nodes = kBlockSize;
 
-    int32_t win_slots[kBlockSize];
-    int32_t win_toks[kBlockSize];
+    __shared__ int32_t s_win_slots[kBlockSize];
+    __shared__ int32_t s_win_toks[kBlockSize];
     int32_t commit_n = 0;
     int32_t cur = 0;
 
-    // Walk up to kBlockSize steps using warp-parallel child lookup (0 shared memory).
+    // Walk up to kBlockSize steps using warp-parallel child lookup (128 B shared, 0 stack/local).
     for (int step = 0; step < kBlockSize; ++step) {
         const int32_t y = __shfl_sync(0xFFFFFFFFu, my_arg, cur);
         if (lane == 0) {
-            win_slots[commit_n] = cur;
-            win_toks[commit_n] = y;
+            s_win_slots[commit_n] = cur;
+            s_win_toks[commit_n] = y;
         }
         ++commit_n;
         const bool is_child = (lane > cur && lane < n_nodes && my_par == cur && my_tok == y);
@@ -405,8 +405,8 @@ __global__ void __launch_bounds__(32) k_cond_tree_verify_and_publish(
         int32_t hit_stop = 0;
         bool prefix_linear = true;
         for (int32_t i = 0; i < limit; ++i) {
-            const int32_t tok = win_toks[i];
-            const int32_t slot = win_slots[i];
+            const int32_t tok = s_win_toks[i];
+            const int32_t slot = s_win_slots[i];
             if (slot != i) prefix_linear = false;
             d_tree_win_slots[i] = slot;
             out_toks[prod + i] = tok;

@@ -508,6 +508,7 @@ inline SpecTree build_dflash_spec_tree(
         for (int i = 0; i < suffix_len && grafted_total < root_suf_cap && tree.n_nodes < max_nodes; ++i) {
             if (tree.depth[static_cast<size_t>(cur)] >= max_depth) break;
             const int32_t tok = suffix_toks[i];
+            if (tok < 0) break;
             const int existing = tree.find_child(cur, tok);
             if (existing >= 0) {
                 tree.from_suffix[static_cast<size_t>(existing)] = 1u;

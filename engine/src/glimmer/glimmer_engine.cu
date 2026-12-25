@@ -7025,7 +7025,7 @@ struct GlimmerEngine::Impl {
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
         if (!greedy_fast) {
             if (opts.temperature <= 0.0f) {
-                if (vocab >= 32768) {
+                if ((vocab & 3) == 0 && w.topk_part != nullptr) {
                     const int splits = (eff_nodes <= 4) ? 32 : 20;
                     kernels::k_argmax_s1<<<dim3(static_cast<unsigned>(splits), static_cast<unsigned>(eff_nodes)),
                                            256, 0, w.stream>>>(w.logits, w.topk_part, vocab, splits);
@@ -7278,8 +7278,11 @@ struct GlimmerEngine::Impl {
             emit_draft();
             emit_verify();
             emit_compact_and_tap_ingest();
-        } else {
+        } else if (init_pos + condloop::kBlockSize <= max_ctx) {
+            note_draft_kv_write(init_pos, condloop::kBlockSize);
             ingest_draft_taps_body(condloop::kBlockSize);
+        } else {
+            return;
         }
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(tw.stream));
 
@@ -9793,11 +9796,11 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             if (use_tree_spec && !from_suffix) {
                 // Fast Path A: zero-host-sync CUDA 12.4+/13.0 Conditional Graph Tree While-loop (greedy).
                 if (can_tree_cond_loop && rem_gen >= 16) {
+                    impl_->ensure_kv_mapped(std::min(impl_->max_ctx, pos + rem_gen + condloop::kBlockSize));
                     if (!impl_->tree_cond_loop_tried) {
                         impl_->ensure_tree_cond_loop_ready(pos, /*at_load=*/false);
                     }
                     if (impl_->tree_cond_loop.ready()) {
-                        impl_->ensure_kv_mapped(std::min(impl_->max_ctx, pos + rem_gen + condloop::kBlockSize));
                         condloop::CondLoopState cs{};
                         cs.pos = pos;
                         cs.df_pos = pos;
@@ -9822,11 +9825,11 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                                 generated.push_back(t);
                                 if (suffix_active) burst_toks.push_back(t);
                                 tok = t;
-                                if (on_delta && !on_delta({t})) {
+                                if (!user_cancelled && on_delta && !on_delta({t})) {
                                     user_cancelled = true;
                                     return false;
                                 }
-                                return true;
+                                return !user_cancelled;
                             },
                             [&]() -> bool { return user_cancelled; },
                             &rerr);
@@ -9919,7 +9922,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 const double t2 = prof ? now_sec() : 0.0;
 
                 impl_->compact_tree_kv_and_taps(vr, pos, /*compact_taps=*/true);
-                if (can_tree_tap_graph && commit_n <= Impl::kMaxDraft && pos + Impl::kMaxDraft <= impl_->max_ctx) {
+                if (can_tree_tap_graph && W == Impl::kMaxDraft && commit_n <= Impl::kMaxDraft && pos + Impl::kMaxDraft <= impl_->max_ctx) {
                     impl_->ingest_draft_taps_16_graph(pos);
                 } else {
                     impl_->ingest_draft_taps(commit_n, pos);
@@ -9959,22 +9962,22 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 stats.drafts_offered += offer_cap;
                 stats.drafts_accepted += retained_accepted;
                 if (suffix_active && !step_tokens.empty()) {
-                    bool aligned_with_suffix = vr.suffix_hit;
-                    if (!aligned_with_suffix && sp.has_draft() && sp.tentative_cursor >= 0 &&
+                    bool aligned_with_root_suffix = false;
+                    if (sp.has_draft() && sp.tentative_cursor >= 0 &&
                         static_cast<int>(step_tokens.size()) <= sp.draft_len) {
-                        aligned_with_suffix = true;
+                        aligned_with_root_suffix = true;
                         for (size_t i = 0; i < step_tokens.size(); ++i) {
                             if (step_tokens[i] != sp.draft_tokens[i]) {
-                                aligned_with_suffix = false;
+                                aligned_with_root_suffix = false;
                                 break;
                             }
                         }
                     }
-                    const int next_cur = (aligned_with_suffix && sp.tentative_cursor >= 0)
+                    const int next_cur = (aligned_with_root_suffix && sp.tentative_cursor >= 0)
                                              ? (sp.tentative_cursor + commit_n)
                                              : -1;
                     impl_->suffix.commit(static_cast<int>(step_tokens.size()), step_tokens.data(), next_cur);
-                    if (aligned_with_suffix) {
+                    if (vr.suffix_hit || aligned_with_root_suffix) {
                         impl_->suffix.note_suffix_outcome(accepted);
                         suffix_miss_streak = 0;
                     } else {
@@ -10145,7 +10148,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             const double t2 = prof ? now_sec() : 0.0;
             const int commit_n = accepted + 1;
             if (((W == Impl::kMaxDraft && ada_sm89::is_ada_sm89(impl_->ws[0].sm_major, impl_->ws[0].sm_minor)) ||
-                 (use_tree_spec && pos + Impl::kMaxDraft <= impl_->max_ctx)) &&
+                 (use_tree_spec && W >= Impl::kMaxDraft && pos + Impl::kMaxDraft <= impl_->max_ctx)) &&
                 commit_n <= Impl::kMaxDraft &&
                 impl_->model.num_gpus == 1 && !impl_->prof_ops_active && !impl_->has_cpu_ffn &&
                 condloop::draft_ring_cap_valid(impl_->draft_kv_ring_cap, impl_->draft_sw_win, impl_->max_ctx)) {
