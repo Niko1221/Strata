@@ -1202,6 +1202,35 @@ struct Engine {
         return nullptr;
     }
     void bf16_linear(const bf16* x, const bf16* w, bf16* y, int M, int N, int K) {
+#if defined(STRATA_USE_HIP)
+        static const bool hip_f16_bf = !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
+        if (hip_f16_bf && arch.cls == ncx::ArchClass::RDNA2 && M > 8 && M <= Tcap && xs.h && (K & 7) == 0 && (size_t)N * (size_t)K <= wscratch_elems) {
+            if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)N * (size_t)K));
+            const size_t h_cap = (size_t)Tcap * TOPK * IDIM;
+            const size_t a16_off = ((((size_t)M * (size_t)K + 1u) / 2u) + 15u) & ~(size_t)15u;
+            if (a16_off < h_cap) {
+                __half* a16 = reinterpret_cast<__half*>(xs.h);
+                __half* c16 = reinterpret_cast<__half*>(xs.h + a16_off);
+                const size_t c16_cap = (h_cap - a16_off) * 2u;
+                __half* w16 = reinterpret_cast<__half*>(d_wscratch);
+                ncx::launch_bf16_to_h(w, w16, (size_t)N * (size_t)K, st);
+                ncx::launch_bf16_to_h(x, a16, (size_t)M * (size_t)K, st);
+                cublasSetStream(cb, st);
+                const float one = 1.0f, zero = 0.0f;
+                const int nsl = (int)std::min<size_t>((size_t)N, (c16_cap / (size_t)M) & ~(size_t)7);
+                if (nsl > 0) {
+                    for (int n0 = 0; n0 < N; n0 += nsl) {
+                        const int nn = std::min(nsl, N - n0);
+                        const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, K, &one, w16 + (size_t)n0 * K, CUDA_R_16F, K, a16, CUDA_R_16F, K, &zero,
+                                                              c16, CUDA_R_16F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                        if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 bf16_linear GEMM failed (%d)\n", (int)s); std::exit(2); }
+                        ncx::launch_slice_out_h_bf16(c16, M, nn, N, n0, y, st);
+                    }
+                    return;
+                }
+            }
+        }
+#endif
         nc_bf16_linear(cb, x, w, y, M, N, K, st, bf16_f32_scratch(w, M, N, K, true));
     }
     void bf16_linear(const bf16* x, const bf16* w, float* y, int M, int N, int K) {
@@ -1216,8 +1245,30 @@ struct Engine {
     size_t c32_elems = 0;
     bool trunk_f16(const QLin& w, const bf16* x, int M, bf16* yb, float* yf, void* wscr) {
 #if defined(STRATA_USE_HIP)
-        (void)w; (void)x; (void)M; (void)yb; (void)yf; (void)wscr;
-        return false;
+        static const bool hip_f16_on = !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
+        if (!hip_f16_on || arch.cls != ncx::ArchClass::RDNA2 || !w.is_iq() || !xs.h || !wscr || M <= 8 || M > Tcap || (w.K & 7)) return false;
+        const size_t h_cap = (size_t)Tcap * TOPK * IDIM;
+        const size_t a16_off = ((((size_t)M * (size_t)w.K + 1u) / 2u) + 15u) & ~(size_t)15u;
+        if (a16_off >= h_cap) return false;
+        __half* a16 = reinterpret_cast<__half*>(xs.h);
+        __half* c16 = reinterpret_cast<__half*>(xs.h + a16_off);
+        const size_t c16_cap = (h_cap - a16_off) * 2u;
+        __half* w16 = reinterpret_cast<__half*>(wscr);
+        ncx::launch_decode_iq_h(w.code, w.raw, w.N, w.K, w16, st);
+        ncx::launch_bf16_to_h(x, a16, (size_t)M * w.K, st);
+        cublasSetStream(cb, st);
+        const float one = 1.0f, zero = 0.0f;
+        const int nsl = (int)std::min<size_t>((size_t)w.N, (c16_cap / (size_t)M) & ~(size_t)7);
+        if (nsl <= 0) return false;
+        for (int n0 = 0; n0 < w.N; n0 += nsl) {
+            const int nn = std::min(nsl, w.N - n0);
+            const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, w.K, &one, w16 + (size_t)n0 * w.K, CUDA_R_16F, w.K, a16, CUDA_R_16F, w.K, &zero,
+                                                  c16, CUDA_R_16F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 trunk GEMM failed (%d)\n", (int)s); std::exit(2); }
+            if (yb) ncx::launch_slice_out_h_bf16(c16, M, nn, w.N, n0, yb, st);
+            else ncx::launch_slice_out_h_f32(c16, M, nn, w.N, n0, yf, st);
+        }
+        return true;
 #else
         __half* a16 = xs.a ? reinterpret_cast<__half*>(xs.a) : d_a16;
         float* c32 = xs.h ? xs.h : d_c32;

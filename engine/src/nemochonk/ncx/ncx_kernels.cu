@@ -735,6 +735,11 @@ void set_gguf_iq_experts(bool on) { g_gguf_iq_experts = on ? 1 : 0; }
 #if defined(STRATA_USE_HIP)
 #include "ncx_hip_iq_repack.cuh"
 #include "ncx_hip_iq.cuh"
+void launch_decode_iq_h(int code, const uint8_t* src, int rows, int cols, __half* out, cudaStream_t st) {
+    const int n_sb = (int)(((size_t)rows * (size_t)cols) >> 8);
+    if (hipiq::launch_decode_iq_h_hip(code, src, n_sb, out, st)) return;
+    k_decode_iq_mat<__half><<<(n_sb + 7) / 8, 256, 0, st>>>(code, src, n_sb, out);
+}
 void set_iq_dedup(bool) {}
 void set_gguf_iq_layer_codes(int c1, int c2) { hipiq::set_layer_codes(c1, c2); }
 int hip_r4_code_for_iq(int code) { return hipiq::r4_code_for_iq(code); }
@@ -1209,6 +1214,48 @@ bool gemv_fused_supported(int K) { return K == 1536 || K == 3072 || K == 4096 ||
 #include "ncx_sm86_trunk.cuh"
 #if !defined(STRATA_USE_HIP)
 #include "ncx_oldtc.cuh"  // sp-pp-old: FP16 tensor-core prefill helpers for sm_70 / sm_75
+#else
+__global__ void k_bf16_to_h_hip(const __nv_bfloat16* __restrict__ x, __half* __restrict__ out, size_t n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __float2half_rn(fminf(fmaxf(__bfloat162float(x[i]), -65504.f), 65504.f));
+}
+void launch_bf16_to_h(const __nv_bfloat16* x, __half* out, size_t n, cudaStream_t st) {
+    if (n) k_bf16_to_h_hip<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(x, out, n);
+}
+template <typename OutT>
+__global__ void k_slice_out_hip(const float* __restrict__ c, int M, int nn, int N, int n0, OutT* __restrict__ y) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)M * (size_t)nn) return;
+    const int row = (int)(i / (size_t)nn), col = (int)(i % (size_t)nn);
+    const float v = c[i];
+    if constexpr (std::is_same_v<OutT, __nv_bfloat16>) y[(size_t)row * (size_t)N + n0 + col] = __float2bfloat16(v);
+    else y[(size_t)row * (size_t)N + n0 + col] = v;
+}
+void launch_slice_out_bf16(const float* c, int M, int nn, int N, int n0, __nv_bfloat16* y, cudaStream_t st) {
+    const size_t n = (size_t)M * (size_t)nn;
+    if (n) k_slice_out_hip<__nv_bfloat16><<<(unsigned)((n + 255) / 256), 256, 0, st>>>(c, M, nn, N, n0, y);
+}
+void launch_slice_out_f32(const float* c, int M, int nn, int N, int n0, float* y, cudaStream_t st) {
+    const size_t n = (size_t)M * (size_t)nn;
+    if (n) k_slice_out_hip<float><<<(unsigned)((n + 255) / 256), 256, 0, st>>>(c, M, nn, N, n0, y);
+}
+template <typename OutT>
+__global__ void k_slice_out_h_hip(const __half* __restrict__ c, int M, int nn, int N, int n0, OutT* __restrict__ y) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)M * (size_t)nn) return;
+    const int row = (int)(i / (size_t)nn), col = (int)(i % (size_t)nn);
+    const float v = __half2float(c[i]);
+    if constexpr (std::is_same_v<OutT, __nv_bfloat16>) y[(size_t)row * (size_t)N + n0 + col] = __float2bfloat16(v);
+    else y[(size_t)row * (size_t)N + n0 + col] = v;
+}
+void launch_slice_out_h_bf16(const __half* c, int M, int nn, int N, int n0, __nv_bfloat16* y, cudaStream_t st) {
+    const size_t n = (size_t)M * (size_t)nn;
+    if (n) k_slice_out_h_hip<__nv_bfloat16><<<(unsigned)((n + 255) / 256), 256, 0, st>>>(c, M, nn, N, n0, y);
+}
+void launch_slice_out_h_f32(const __half* c, int M, int nn, int N, int n0, float* y, cudaStream_t st) {
+    const size_t n = (size_t)M * (size_t)nn;
+    if (n) k_slice_out_h_hip<float><<<(unsigned)((n + 255) / 256), 256, 0, st>>>(c, M, nn, N, n0, y);
+}
 #endif
 #include "ncx_pp_trunk.cuh"
 #include "ncx_pp_trunk_dp4a.cuh"
