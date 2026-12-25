@@ -3180,19 +3180,28 @@ void Engine::setup_experts() {
             if (!pin) {
                 std::fprintf(stderr, "[ncx] pinned RAM tier: unavailable; experts remain on pageable/PACK\n");
             } else {
+                // P27: sort disk reads by ascending file offset so NVMe/SSD read-ahead streams sequentially
+                std::sort(pinned.begin(), pinned.end(), [&](int a, int b) {
+                    return pack.experts[(size_t)a].off < pack.experts[(size_t)b].off;
+                });
                 std::atomic<bool> read_ok{true};
-                const int nth = 16;
+                std::atomic<size_t> next_idx{0};
+                const int nth = (int)std::min<size_t>(16, pinned.size());
                 std::vector<std::thread> th;
-                th.reserve(nth);
+                th.reserve((size_t)nth);
                 for (int t = 0; t < nth; ++t)
-                    th.emplace_back([&, t]() {
-                        for (size_t i = (size_t)t; i < pinned.size(); i += nth) {
-                            if (!read_ok.load(std::memory_order_relaxed)) break;
-                            const int g = pinned[i];
-                            const ncx::Expert& x = pack.experts[(size_t)g];
-                            if (!pack.pread_expert(x, pin + offsets[(size_t)g])) {
-                                read_ok.store(false, std::memory_order_relaxed);
-                                break;
+                    th.emplace_back([&]() {
+                        while (read_ok.load(std::memory_order_relaxed)) {
+                            const size_t i0 = next_idx.fetch_add(8, std::memory_order_relaxed);
+                            if (i0 >= pinned.size()) break;
+                            const size_t i1 = std::min(i0 + 8, pinned.size());
+                            for (size_t i = i0; i < i1; ++i) {
+                                const int g = pinned[i];
+                                const ncx::Expert& x = pack.experts[(size_t)g];
+                                if (!pack.pread_expert(x, pin + offsets[(size_t)g])) {
+                                    read_ok.store(false, std::memory_order_relaxed);
+                                    return;
+                                }
                             }
                         }
                     });
@@ -3262,19 +3271,28 @@ void Engine::setup_experts() {
                     if (off > 0) {
                         std::vector<uint8_t> data;
                         data.resize((size_t)off);
+                        // P27: sort disk reads by ascending file offset for sequential NVMe/SSD streaming
+                        std::sort(pageable.begin(), pageable.end(), [&](int a, int b) {
+                            return pack.experts[(size_t)a].off < pack.experts[(size_t)b].off;
+                        });
                         std::atomic<bool> read_ok{true};
+                        std::atomic<size_t> next_idx{0};
                         const int nth = (int)std::min<size_t>(16, pageable.size());
                         std::vector<std::thread> th;
                         th.reserve((size_t)nth);
                         for (int t = 0; t < nth; ++t)
-                            th.emplace_back([&, t]() {
-                                for (size_t i = (size_t)t; i < pageable.size(); i += (size_t)nth) {
-                                    if (!read_ok.load(std::memory_order_relaxed)) break;
-                                    const int g = pageable[i];
-                                    const ncx::Expert& x = pack.experts[(size_t)g];
-                                    if (!pack.pread_expert(x, data.data() + offsets[(size_t)g])) {
-                                        read_ok.store(false, std::memory_order_relaxed);
-                                        break;
+                            th.emplace_back([&]() {
+                                while (read_ok.load(std::memory_order_relaxed)) {
+                                    const size_t i0 = next_idx.fetch_add(8, std::memory_order_relaxed);
+                                    if (i0 >= pageable.size()) break;
+                                    const size_t i1 = std::min(i0 + 8, pageable.size());
+                                    for (size_t i = i0; i < i1; ++i) {
+                                        const int g = pageable[i];
+                                        const ncx::Expert& x = pack.experts[(size_t)g];
+                                        if (!pack.pread_expert(x, data.data() + offsets[(size_t)g])) {
+                                            read_ok.store(false, std::memory_order_relaxed);
+                                            return;
+                                        }
                                     }
                                 }
                             });

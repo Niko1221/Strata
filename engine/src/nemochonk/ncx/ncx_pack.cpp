@@ -212,9 +212,10 @@ static uint32_t rd32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); retu
 static uint16_t rd16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
 
 #if defined(_WIN32)
-// Windows: ReadFile with an explicit offset (OVERLAPPED on a synchronous handle), VirtualAlloc for the anonymous Section 1 buffer,
-// CreateFileMapping / MapViewOfFile for the read-only view of the pack.
-bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
+// P27 Windows parallel multi-handle reader: calling ReadFile concurrently on a single synchronous HANDLE
+// serializes inside the NT kernel file-object lock. Acquire an exclusive HANDLE per reader thread from
+// Pack::win_pool (opened with FILE_FLAG_SEQUENTIAL_SCAN) and return it on exit.
+static bool win_pread_handle(HANDLE hf, void* dst, uint64_t off, uint64_t n) {
     uint8_t* d = (uint8_t*)dst;
     while (n > 0) {
         const DWORD want = (DWORD)std::min<uint64_t>(n, 1ull << 30);
@@ -222,12 +223,49 @@ bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
         ov.Offset = (DWORD)(off & 0xFFFFFFFFull);
         ov.OffsetHigh = (DWORD)(off >> 32);
         DWORD got = 0;
-        if (!::ReadFile((HANDLE)win_file, d, want, &got, &ov) || got == 0) return false;
+        if (!::ReadFile(hf, d, want, &got, &ov) || got == 0) return false;
         d += got;
         off += got;
         n -= got;
     }
     return true;
+}
+
+struct WinHandleLease {
+    const Pack* p;
+    HANDLE hf = INVALID_HANDLE_VALUE;
+    bool owned = false;
+    explicit WinHandleLease(const Pack* pack) : p(pack) {
+        {
+            std::lock_guard<std::mutex> lk(p->win_pool_mu);
+            if (!p->win_pool.empty()) {
+                hf = (HANDLE)p->win_pool.back();
+                p->win_pool.pop_back();
+                owned = true;
+                return;
+            }
+        }
+        HANDLE h = ::CreateFileA(p->path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            hf = h;
+            owned = true;
+        } else {
+            hf = (HANDLE)p->win_file;
+            owned = false;
+        }
+    }
+    ~WinHandleLease() {
+        if (owned && hf != INVALID_HANDLE_VALUE) {
+            std::lock_guard<std::mutex> lk(p->win_pool_mu);
+            p->win_pool.push_back((void*)hf);
+        }
+    }
+};
+
+bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
+    WinHandleLease lease(this);
+    return win_pread_handle(lease.hf, dst, off, n);
 }
 static void* anon_alloc(uint64_t n) { return ::VirtualAlloc(nullptr, (SIZE_T)n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); }
 static void anon_free(void* p, uint64_t) { if (p) ::VirtualFree(p, 0, MEM_RELEASE); }
@@ -251,6 +289,17 @@ bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
 #endif
 
 bool Pack::pread_expert(const Expert& x, void* dst) const {
+#if defined(_WIN32)
+    WinHandleLease lease(this);
+    if (!is_gguf) return win_pread_handle(lease.hf, dst, x.off, x.bytes);
+    uint8_t* d = (uint8_t*)dst;
+    if (!win_pread_handle(lease.hf, d, x.off, x.w1_raw_bytes)) return false;
+    if (x.w2off > x.w1_raw_bytes) std::memset(d + x.w1_raw_bytes, 0, x.w2off - x.w1_raw_bytes);
+    if (!win_pread_handle(lease.hf, d + x.w2off, x.w2_file_off, x.w2_raw_bytes)) return false;
+    const uint32_t tail = x.w2off + x.w2_raw_bytes;
+    if (x.bytes > tail) std::memset(d + tail, 0, x.bytes - tail);
+    return true;
+#else
     if (!is_gguf) return pread_all(dst, x.off, x.bytes);
     uint8_t* d = (uint8_t*)dst;
     if (!pread_all(d, x.off, x.w1_raw_bytes)) return false;
@@ -259,6 +308,7 @@ bool Pack::pread_expert(const Expert& x, void* dst) const {
     const uint32_t tail = x.w2off + x.w2_raw_bytes;
     if (x.bytes > tail) std::memset(d + tail, 0, x.bytes - tail);
     return true;
+#endif
 }
 
 bool Pack::read_sec1(std::string& err, int threads) {
@@ -295,6 +345,11 @@ void Pack::close() {
     synth_bufs.clear();
     is_gguf = false;
 #if defined(_WIN32)
+    {
+        std::lock_guard<std::mutex> lk(win_pool_mu);
+        for (void* h : win_pool) if (h) ::CloseHandle((HANDLE)h);
+        win_pool.clear();
+    }
     if (map) ::UnmapViewOfFile(map);
     map = nullptr;
     if (win_map) ::CloseHandle((HANDLE)win_map);
