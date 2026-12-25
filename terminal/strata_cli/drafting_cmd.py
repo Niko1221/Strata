@@ -224,10 +224,11 @@ def _inputs(a) -> dict:
         a._split = True                                      # the plan says so (the app's Models screen and its load read it); asked with the choice in hand, as the Terminal does
         mode = "mtp"                                         # the all-cards split engine runs the MTP draft layer: the app fetches that, not DFlash2's drafter
     parallel = cfg.get("parallel") if isinstance(cfg.get("parallel"), int) else 0
+    env = drafting.merged_env(cfg)
     slot_drafts = False
     if str(backend or "").lower() == "cuda" and drafting.request_count(args, parallel) in drafting.SLOT_DRAFT_REQUESTS:     # (the card is only read for a start that could be in the class)
         sig = _signals(a, {"backend": backend, "archs": archs})
-        slot_drafts = drafting.slot_drafts_by_default(mode, backend=backend, archs=archs, vram_mib=sig.get("vram_mib"), args=sig.get("args"), slots=parallel)   # the drafter is fetched before the start
+        slot_drafts = drafting.slot_drafts_by_default(mode, backend=backend, archs=archs, vram_mib=sig.get("vram_mib"), args=sig.get("args"), slots=parallel, env=env)   # the drafter is fetched before the start
     is_q4 = drafting.is_qwen4_model(model_name, a.family, args=args, cfg=cfg)
     if is_q4:
         mtp_here = True if cfg.get("qwen4_mtp") else (False if cfg else None)
@@ -237,13 +238,19 @@ def _inputs(a) -> dict:
         mtp_here = drafting.mtp_ready(args) if cfg else None
         blocked = drafting.blocked_by(args, slots=parallel, named=drafting.normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts)
         eng = None
+    merged = drafting.merged_args(cfg)
+    try:
+        from serve.server_parts.engines import gpu_list
+        gpus = gpu_list(cfg)
+    except (TypeError, ValueError):
+        gpus = []
+    stages = len(gpus) if len(gpus) > 1 and "--peer-device" not in merged else 1
     return {"mode": mode, "klass": drafting.card_class(archs), "model_name": model_name, "family": a.family, "data_dir": data,
             "backend": backend, "archs": archs, "mtp_here": mtp_here,
             "pack": drafting.custom_pack(cfg), "tap": drafting.custom_tap(cfg),     # the config's own DFlash2 drafter (dflash2.pack / draft_model) and its tap style
             "blocked": blocked, "engine": eng,
-            "slots_none": False if is_q4 else drafting.slots_draft_nothing(drafting.merged_args(cfg), parallel),      # (False when the request count is not in the config: today's line)
-            "mtp_dropped": False if is_q4 else drafting.batch_mtp_dropped(drafting.merged_args(cfg), parallel,
-                                                                          len(cfg["gpu"]) if isinstance(cfg.get("gpu"), list) and "--peer-device" not in args else 1)}
+            "slots_none": False if is_q4 else drafting.slots_draft_nothing(merged, parallel, env=env),      # (False when the request count is not in the config: today's line)
+            "mtp_dropped": False if is_q4 else drafting.batch_mtp_dropped(merged, parallel, stages, env=env)}
 
 
 def _signals(a, want: dict) -> dict:
