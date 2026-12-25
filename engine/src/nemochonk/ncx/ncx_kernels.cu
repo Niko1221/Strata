@@ -741,6 +741,7 @@ void launch_decode_iq_h(int code, const uint8_t* src, int rows, int cols, __half
     k_decode_iq_mat<__half><<<(n_sb + 7) / 8, 256, 0, st>>>(code, src, n_sb, out);
 }
 void set_iq_dedup(bool) {}
+void prealloc_verify_scratch() { (void)hipdedup::ensure_scratch(); }
 void set_gguf_iq_layer_codes(int c1, int c2) { hipiq::set_layer_codes(c1, c2); }
 int hip_r4_code_for_iq(int code) { return hipiq::r4_code_for_iq(code); }
 int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st) {
@@ -749,6 +750,7 @@ int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, i
 #else
 #include "ncx_iq_experts.cuh"
 void set_iq_dedup(bool on) { iqexp::g_iq_dedup_default = on ? 1 : 0; }
+void prealloc_verify_scratch() { (void)iqexp::ensure_vbuf(); }
 #endif
 
 // Dedicated cleanroom GSQ-RCO IQ* / Q4_K / Q8_0 FP32 fallback (used only when sc.aq == nullptr or NCX_IQ_FP32=1)

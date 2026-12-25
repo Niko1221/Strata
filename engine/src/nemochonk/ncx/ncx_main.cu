@@ -2090,6 +2090,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         std::fprintf(stderr, "ncx: gdp halo alloc failed\n");
         std::abort();
     }
+    ncx::prealloc_verify_scratch();
     idx_scores_elems = (size_t)std::min(Tmax, idx_tile()) * (size_t)max_ctx;
     d_idx_scores = dalloc<float>(idx_scores_elems);
     idx_topk_scratch_words = std::max<size_t>((size_t)2052 + (size_t)max_ctx, (size_t)8 * (2048 + 8 + 2 * 256));

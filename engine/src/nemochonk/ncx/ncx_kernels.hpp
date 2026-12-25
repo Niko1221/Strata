@@ -246,6 +246,7 @@ void launch_filter_logits_batch(const float* logits, int n_rows, int vocab, floa
 // GSQ-RCO GGUF IQ* / Q4_K / Q8_0 / R4 kernels
 void set_gguf_iq_experts(bool on);
 void set_iq_dedup(bool on);
+void prealloc_verify_scratch();
 #if defined(STRATA_USE_HIP)
 void set_gguf_iq_layer_codes(int c1, int c2);
 void hip_iq_init_act_buf();
