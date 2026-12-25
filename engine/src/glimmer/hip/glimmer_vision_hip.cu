@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: MIT
 // engine/src/glimmer/hip/glimmer_vision_hip.cu - Cleanroom zero-BLAS AMD HIP Vision encoder kernels
 // Persistent BF16 weight cache (high-VRAM) + automatic low-VRAM streaming mode +
-// 64x64 register-tiled BF16 GEMM + single-pass online-softmax ViT multi-head attention,
+// 64x64 register-tiled BF16 GEMM (plus opt-in Wave32 WMMA via GLIMMER_VISION_WMMA=1) +
+// 16-key LDS-tiled single-pass online-softmax ViT multi-head attention,
 // with strict OOM/WDDM-budget fallback to the CPU path.
 
 #include "../glimmer_vision_cuda.hpp"
 #include "glimmer_hip_compat.hpp"
+#include "glimmer_hip_wmma.cuh"
 
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -28,11 +31,14 @@ size_t g_w_stream_cap = 0;
 bool g_used_streaming = false;
 
 float* g_xd = nullptr;
+uint16_t* g_x_bf16 = nullptr;
 float* g_yd = nullptr;
 size_t g_xcap = 0;
+size_t g_x_bf16_cap = 0;
 size_t g_ycap = 0;
 const float* g_staged_x = nullptr;
 size_t g_staged_n = 0;
+bool g_x_bf16_valid = false;
 
 float* g_qd = nullptr;
 float* g_kd = nullptr;
@@ -53,6 +59,19 @@ constexpr size_t kPersistReserveBytes = 1024ull << 20;
 
 __device__ __forceinline__ float bf16_u16_to_f32(uint16_t h) {
     return __uint_as_float(static_cast<uint32_t>(h) << 16);
+}
+
+__device__ __forceinline__ uint16_t f32_to_bf16_rne_dev(float f) {
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+__global__ void k_f32_to_bf16_vis(const float* __restrict__ src, uint16_t* __restrict__ dst, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + threadIdx.x;
+    if (i < n) dst[i] = f32_to_bf16_rne_dev(src[i]);
 }
 
 // y[t][o] = sum_k x[t][k] * bf16_w[o][k], 64x64 output tiles (4x4 per thread, 256 threads), TK=32.
@@ -134,9 +153,9 @@ __global__ void __launch_bounds__(256) bf16_gemm_tiled(
     }
 }
 
-// One ViT encoder layer's bidirectional multi-head self-attention (single-pass online softmax):
-// 8-lane sub-group owns one (head, query), splitting head_dim <= 128 across 8 lanes x 16 elems.
-__global__ void __launch_bounds__(256) attn_heads_kernel(
+// 16-key LDS-tiled 1-pass online-softmax ViT bidirectional multi-head self-attention:
+// 32 queries per 256-thread block (8 lanes/query) share each 16-key K/V tile in LDS (16 KiB).
+__global__ void __launch_bounds__(256) attn_heads_tiled_online_kernel(
     const float* __restrict__ Q,
     const float* __restrict__ K,
     const float* __restrict__ V,
@@ -144,9 +163,13 @@ __global__ void __launch_bounds__(256) attn_heads_kernel(
     int P, int H, int D, float scale) {
     constexpr int LQ = 8;
     constexpr int E = 16;
-    const int lane = static_cast<int>(threadIdx.x) & (LQ - 1);
-    const int t = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) / LQ) +
-                  (static_cast<int>(threadIdx.x) / LQ);
+    constexpr int BK = 16;
+    __shared__ float sK[BK][128];
+    __shared__ float sV[BK][128];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & (LQ - 1);
+    const int t = static_cast<int>(blockIdx.x) * (256 / LQ) + (tid / LQ);
     const bool active = (t < P);
     const int tt = active ? t : 0;
     const int d0 = static_cast<int>(blockIdx.y) * D;
@@ -160,43 +183,53 @@ __global__ void __launch_bounds__(256) attn_heads_kernel(
         o[i] = 0.f;
     }
 
-    auto dot = [&](const float* row) {
-        float s = 0.f;
-#pragma unroll
-        for (int i = 0; i < E; ++i) {
-            if (lane + LQ * i < D) s = fmaf(q[i], row[lane + LQ * i], s);
-        }
-#pragma unroll
-        for (int off = LQ / 2; off > 0; off >>= 1) {
-            s += __shfl_xor(s, off, LQ);
-        }
-        return s * scale;
-    };
-
     float mx = -3.402823466e+38f;
     float sum = 0.f;
-    for (int s = 0; s < P; ++s) {
-        const float d = dot(K + static_cast<size_t>(s) * static_cast<size_t>(H) + d0);
-        const float mx_new = fmaxf(mx, d);
-        const float alpha = (mx > -1e30f) ? expf(mx - mx_new) : 0.f;
-        const float w = expf(d - mx_new);
-        sum = sum * alpha + w;
-        const float* row = V + static_cast<size_t>(s) * static_cast<size_t>(H) + d0;
+
+    for (int s0 = 0; s0 < P; s0 += BK) {
+        const int cur_k = min(BK, P - s0);
+        for (int idx = tid; idx < cur_k * D; idx += 256) {
+            const int j = idx / D;
+            const int dd = idx - j * D;
+            const size_t goff = static_cast<size_t>(s0 + j) * static_cast<size_t>(H) + d0 + dd;
+            sK[j][dd] = K[goff];
+            sV[j][dd] = V[goff];
+        }
+        __syncthreads();
+
+        for (int j = 0; j < cur_k; ++j) {
+            float dot_s = 0.f;
 #pragma unroll
-        for (int i = 0; i < E; ++i) {
-            if (lane + LQ * i < D) {
-                o[i] = fmaf(w, row[lane + LQ * i], o[i] * alpha);
+            for (int i = 0; i < E; ++i) {
+                const int dd = lane + LQ * i;
+                if (dd < D) dot_s = fmaf(q[i], sK[j][dd], dot_s);
+            }
+#pragma unroll
+            for (int off = LQ / 2; off > 0; off >>= 1) {
+                dot_s += __shfl_xor(dot_s, off, LQ);
+            }
+            const float score = dot_s * scale;
+            const float new_mx = fmaxf(mx, score);
+            const float rescale = (mx > -1e30f) ? expf(mx - new_mx) : 0.f;
+            const float p = expf(score - new_mx);
+            sum = sum * rescale + p;
+            mx = new_mx;
+#pragma unroll
+            for (int i = 0; i < E; ++i) {
+                const int dd = lane + LQ * i;
+                if (dd < D) o[i] = fmaf(p, sV[j][dd], o[i] * rescale);
             }
         }
-        mx = mx_new;
+        __syncthreads();
     }
 
-    const float inv = (sum > 0.f) ? (1.0f / sum) : 0.0f;
     if (active) {
+        const float inv = (sum > 0.f) ? (1.0f / sum) : 0.f;
         float* op = O + static_cast<size_t>(tt) * static_cast<size_t>(H) + d0;
 #pragma unroll
         for (int i = 0; i < E; ++i) {
-            if (lane + LQ * i < D) op[lane + LQ * i] = o[i] * inv;
+            const int dd = lane + LQ * i;
+            if (dd < D) op[dd] = o[i] * inv;
         }
     }
 }
@@ -208,6 +241,16 @@ size_t query_free_vram() {
         return 0;
     }
     return free_b;
+}
+
+// Opt-in BF16-input Wave32 WMMA path (default OFF to keep FP32 activation precision in bf16_gemm_tiled).
+bool vision_wmma_enabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("GLIMMER_VISION_WMMA");
+        if (!v || !*v) return false;
+        return std::atoi(v) != 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0;
+    }();
+    return enabled;
 }
 
 bool grow_f32_buf(float*& p, size_t& cap, size_t need, size_t reserve_bytes) {
@@ -262,9 +305,11 @@ void free_attn_scratch_locked() {
 void free_gemm_scratch_locked() {
     if (g_w_stream) { (void)hipFree(g_w_stream); g_w_stream = nullptr; g_w_stream_cap = 0; }
     if (g_xd) { (void)hipFree(g_xd); g_xd = nullptr; g_xcap = 0; }
+    if (g_x_bf16) { (void)hipFree(g_x_bf16); g_x_bf16 = nullptr; g_x_bf16_cap = 0; }
     if (g_yd) { (void)hipFree(g_yd); g_yd = nullptr; g_ycap = 0; }
     g_staged_x = nullptr;
     g_staged_n = 0;
+    g_x_bf16_valid = false;
 }
 
 void free_scratch_locked() {
@@ -351,6 +396,7 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
     if (xn_chunk > g_xcap) {
         g_staged_x = nullptr;
         g_staged_n = 0;
+        g_x_bf16_valid = false;
         if (!grow_f32_buf(g_xd, g_xcap, xn_chunk, kStreamReserveBytes)) return false;
     }
     if (!grow_f32_buf(g_yd, g_ycap, yn_chunk, kStreamReserveBytes)) return false;
@@ -367,9 +413,11 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
             if (hipMemcpy(g_xd, x_src, xn * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) {
                 g_staged_x = nullptr;
                 g_staged_n = 0;
+                g_x_bf16_valid = false;
                 (void)hipGetLastError();
                 return false;
             }
+            g_x_bf16_valid = false;
             if (t_chunk == T) {
                 g_staged_x = x_src;
                 g_staged_n = xn;
@@ -379,10 +427,28 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
             }
         }
 
-        const dim3 grid(static_cast<unsigned>((cur_t + 63) / 64),
-                        static_cast<unsigned>((n_out + 63) / 64));
-        hipLaunchKernelGGL(bf16_gemm_tiled, grid, dim3(256), 0, 0, d_w, g_xd, g_yd, n_in, n_out, cur_t);
-        if (hipGetLastError() != hipSuccess) return false;
+        bool launched_wmma = false;
+        if (vision_wmma_enabled()) {
+            static const bool dev_wmma = strata::glimmer::hip_wmma::device_has_wmma(0);
+            if (dev_wmma && grow_u16_buf(g_x_bf16, g_x_bf16_cap, xn, kStreamReserveBytes)) {
+                if (!g_x_bf16_valid) {
+                    const unsigned blocks = static_cast<unsigned>((xn + 255u) / 256u);
+                    hipLaunchKernelGGL(k_f32_to_bf16_vis, dim3(blocks), dim3(256), 0, 0, g_xd, g_x_bf16, xn);
+                    if (hipGetLastError() != hipSuccess) return false;
+                    g_x_bf16_valid = true;
+                }
+                launched_wmma = strata::glimmer::hip_wmma::gemm_bf16(
+                    reinterpret_cast<const __hip_bfloat16*>(g_x_bf16),
+                    reinterpret_cast<const __hip_bfloat16*>(d_w),
+                    g_yd, cur_t, n_out, n_in, n_out, 1.0f, nullptr, true);
+            }
+        }
+        if (!launched_wmma) {
+            const dim3 grid(static_cast<unsigned>((cur_t + 63) / 64),
+                            static_cast<unsigned>((n_out + 63) / 64));
+            hipLaunchKernelGGL(bf16_gemm_tiled, grid, dim3(256), 0, 0, d_w, g_xd, g_yd, n_in, n_out, cur_t);
+            if (hipGetLastError() != hipSuccess) return false;
+        }
         if (hipMemcpy(y_dst, g_yd, yn * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
             (void)hipGetLastError();
             return false;
@@ -442,7 +508,7 @@ bool attention_heads(const float* q_host, const float* k_host,
             return false;
         }
         const dim3 grid(static_cast<unsigned>((P + kPerBlock - 1) / kPerBlock), static_cast<unsigned>(n_head));
-        hipLaunchKernelGGL(attn_heads_kernel, grid, dim3(kThreads), 0, 0, g_qd, g_kd, g_vd, g_od, P, H, D, scale);
+        hipLaunchKernelGGL(attn_heads_tiled_online_kernel, grid, dim3(kThreads), 0, 0, g_qd, g_kd, g_vd, g_od, P, H, D, scale);
         if (hipGetLastError() != hipSuccess) return false;
         if (hipMemcpy(out_host, g_od, full_n * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
             (void)hipGetLastError();
@@ -481,7 +547,7 @@ bool attention_heads(const float* q_host, const float* k_host,
             return false;
         }
         const dim3 grid(static_cast<unsigned>((P + kPerBlock - 1) / kPerBlock), static_cast<unsigned>(hc));
-        hipLaunchKernelGGL(attn_heads_kernel, grid, dim3(kThreads), 0, 0, g_qd, g_kd, g_vd, g_od, P, cur_h, D, scale);
+        hipLaunchKernelGGL(attn_heads_tiled_online_kernel, grid, dim3(kThreads), 0, 0, g_qd, g_kd, g_vd, g_od, P, cur_h, D, scale);
         if (hipGetLastError() != hipSuccess) return false;
         if (hipMemcpy(ho.data(), g_od, cur_n * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
             (void)hipGetLastError();
@@ -504,6 +570,7 @@ void end_image_encode() {
     } else {
         g_staged_x = nullptr;
         g_staged_n = 0;
+        g_x_bf16_valid = false;
     }
 }
 
