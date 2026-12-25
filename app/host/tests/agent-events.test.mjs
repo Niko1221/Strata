@@ -177,11 +177,28 @@ test('tool scopes and previews', () => {
 });
 
 test('a chat that existed before the agent carries a bounded summary into its first agent turn', () => {
-  const history = Array.from({ length: 30 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: `m${i}`.padEnd(2000, 'x') }));
+  const history = Array.from({ length: 30 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: [{ type: 'text', text: `m${i}`.padEnd(2000, 'x') }] }));
   const prompt = withEarlierConversation(history, 'NOW');
   assert.match(prompt, /Current message:\nNOW$/);
+  assert.equal(prompt.match(/^(?:user|assistant): /gm).length, 12);
+  assert.doesNotMatch(prompt, /m17/);
   assert.ok(prompt.length < 12 * 1600 + 200, 'bounded');
   assert.equal(withEarlierConversation([], 'NOW'), 'NOW');
+});
+
+test('a carried message with a photo keeps its text and no image data', () => {
+  const image = { type: 'image_url', image_url: { url: 'data:image/png;base64,PHOTO_BYTES' } };
+  const history = [
+    { role: 'user', content: 'plain earlier task' },
+    { role: 'user', content: [{ type: 'text', text: 'Caption this photo.' }, image, { type: 'text', text: 'Keep its label.' }] },
+    { role: 'assistant', content: '', agentTools: [{ name: 'write', preview: 'a.txt', state: 'done' }] },
+    { role: 'user', content: [image] },
+  ];
+  const prompt = withEarlierConversation(history, 'NOW');
+  assert.match(prompt, /user: plain earlier task\nuser: Caption this photo\.\nKeep its label\.\nassistant: \[tools: write a\.txt \(done\)\]/);
+  assert.equal(prompt.match(/^user:/gm).length, 2);
+  assert.doesNotMatch(prompt, /PHOTO_BYTES/);
+  assert.match(prompt, /Current message:\nNOW$/);
 });
 
 test('the browser and the person\'s own tools have plain sentences, translated in every language', async () => {
