@@ -550,6 +550,215 @@ void test_kv_compaction_and_multiturn_coherence() {
     std::printf("[PASS] test_kv_compaction_and_multiturn_coherence\n");
 }
 
+void test_adaptive_chain_floor_and_sampled_suffix_chi_squared() {
+    // 1. Adaptive chain floor regimes across prose, code, and copy-edit EMA states.
+    CHECK_EQ(spec_tree_chain_floor(1 * 256, 1, 16), 5, "prose low EMA reserves 5 backbone nodes");
+    CHECK_EQ(spec_tree_chain_floor(2 * 256, 2, 16), 5, "prose ema=2 reserves 5 backbone nodes");
+    CHECK_EQ(spec_tree_chain_floor(5 * 256, 5, 16), 8, "code ema=5 reserves 8 backbone nodes");
+    CHECK_EQ(spec_tree_chain_floor(8 * 256, 8, 16), 11, "high code ema=8 reserves 11 backbone nodes");
+    CHECK_EQ(spec_tree_chain_floor(9 * 256, 5, 16), 15, "copy-edit ema>=9 switches to full 15-tok linear chain");
+    CHECK_EQ(spec_tree_chain_floor(3 * 256, 11, 16), 15, "sudden copy streak prev>=11 switches to full 15-tok linear chain");
+    int ema = 4 * 256;
+    for (int i = 0; i < 6; ++i) ema = spec_tree_update_ema_q8(ema, 13);
+    CHECK_TRUE(ema >= 9 * 256, "EMA ramps smoothly into linear chain mode on copy streak");
+
+    // 2. min_chain_len=15 builds an exact 15-step linear chain; suffix deduplication marks shared nodes from_suffix=1.
+    auto score_fn = [](int step_r, int32_t pred_tok, SpecTreeCand out[16]) -> int {
+        for (int k = 0; k < 6; ++k) {
+            out[k] = {3.2f - 0.5f * static_cast<float>(k), (pred_tok + step_r + k + 1) % 32};
+        }
+        return 6;
+    };
+    {
+        SpecTreeBuildOptions opt{};
+        opt.max_nodes = 16;
+        opt.min_chain_len = 15;
+        opt.max_suffix_graft = 0;
+        const SpecTree lin = build_dflash_spec_tree(1, score_fn, opt);
+        CHECK_EQ(lin.n_nodes, 16, "min_chain_len=15 builds 16 nodes");
+        CHECK_TRUE(lin.validate(), "linear tree invariants");
+        for (int i = 1; i < 16; ++i) {
+            CHECK_EQ(lin.parent[static_cast<size_t>(i)], i - 1, "linear parent[i] == i-1");
+            CHECK_EQ(lin.depth[static_cast<size_t>(i)], i, "linear depth[i] == i");
+        }
+    }
+    {
+        // Shared prefix with suffix must mark existing DFlash nodes from_suffix=1 so cursor lock-on works!
+        SpecTreeBuildOptions opt{};
+        opt.max_nodes = 16;
+        opt.min_chain_len = 6;
+        opt.max_suffix_graft = 3;
+        const SpecTree base = build_dflash_spec_tree(1, score_fn, opt);
+        const std::array<int32_t, 3> shared_suf = {base.token_id[1], base.token_id[2], 31};
+        const SpecTree with_suf = build_dflash_spec_tree(1, score_fn, opt, shared_suf.data(), 3);
+        CHECK_TRUE(with_suf.validate(), "shared-prefix suffix tree invariants");
+        CHECK_EQ(with_suf.from_suffix[1], 1u, "shared suffix token 1 marked from_suffix=1");
+        CHECK_EQ(with_suf.from_suffix[2], 1u, "shared suffix token 2 marked from_suffix=1");
+    }
+    {
+        // 2b. Confidence-gated spine extension: high-confidence distribution (`top1 >= 0.85, top2 < 0.12`)
+        //     automatically extends full 15-token linear spine even when min_chain_len == 0!
+        auto sharp_fn = [](int step_r, int32_t pred_tok, SpecTreeCand out[16]) -> int {
+            out[0] = {6.0f, (pred_tok + step_r + 1) % 64};
+            out[1] = {1.5f, (pred_tok + step_r + 2) % 64};
+            out[2] = {0.5f, (pred_tok + step_r + 3) % 64};
+            return 3;
+        };
+        SpecTreeBuildOptions opt{};
+        opt.max_nodes = 16;
+        opt.min_chain_len = 0;
+        opt.max_suffix_graft = 0;
+        const SpecTree sharp = build_dflash_spec_tree(1, sharp_fn, opt);
+        CHECK_EQ(sharp.n_nodes, 16, "confident spine builds 16 nodes");
+        CHECK_TRUE(sharp.validate(), "confident spine invariants");
+        for (int i = 1; i < 16; ++i) {
+            CHECK_EQ(sharp.parent[static_cast<size_t>(i)], i - 1, "confident spine auto-extends full linear chain");
+        }
+    }
+    {
+        // 2c. Branch-node suffix grafting: when a runner-up fork at depth 1 triggers a prompt-copy span,
+        //     the continuation is grafted directly onto that runner-up branch node.
+        auto fork_fn = [](int step_r, int32_t pred_tok, SpecTreeCand out[16]) -> int {
+            if (step_r == 0) {
+                out[0] = {2.0f, 10}; // primary child
+                out[1] = {1.8f, 20}; // runner-up fork (triggers branch suffix!)
+                return 2;
+            }
+            out[0] = {2.0f, (pred_tok + step_r + 1) % 64};
+            out[1] = {1.0f, (pred_tok + step_r + 7) % 64};
+            return 2;
+        };
+        const int32_t br_graft[6] = {20, 3, 51, 52, 53, -1};
+        SpecTreeBuildOptions opt{};
+        opt.max_nodes = 12;
+        opt.min_chain_len = 3;
+        opt.max_suffix_graft = 3;
+        const SpecTree btree = build_dflash_spec_tree(1, fork_fn, opt, nullptr, 0, br_graft, 1);
+        CHECK_TRUE(btree.validate(), "branch-graft tree invariants");
+        const int v20 = btree.find_child(0, 20);
+        CHECK_TRUE(v20 > 0, "runner-up fork 20 present under root");
+        const int v51 = btree.find_child(v20, 51);
+        const int v52 = (v51 > 0) ? btree.find_child(v51, 52) : -1;
+        CHECK_TRUE(v51 > 0 && v52 > 0, "branch suffix continuation 51->52 grafted onto runner-up fork 20");
+        CHECK_EQ(btree.from_suffix[static_cast<size_t>(v51)], 1u, "grafted branch node 51 marked from_suffix=1");
+    }
+
+    // 3. 400K-trial 2-token joint chi-squared losslessness with adaptive backbone (min_chain_len=6)
+    //    AND with pure independent-target sampled suffix chains (drawn_slot == -1).
+    constexpr int kV = 6;
+    constexpr int kTrials = 400000;
+    const std::array<double, kV> p1 = {0.34, 0.25, 0.17, 0.12, 0.08, 0.04};
+    std::array<std::array<double, kV>, kV> p2{};
+    for (int a = 0; a < kV; ++a) {
+        double s = 0.0;
+        for (int b = 0; b < kV; ++b) {
+            p2[static_cast<size_t>(a)][static_cast<size_t>(b)] = 0.05 + 0.35 * ((a + b) % kV == 1 ? 1.0 : 0.0) +
+                                                                 0.20 * ((a + 2 * b) % kV == 3 ? 1.0 : 0.0) +
+                                                                 0.04 * static_cast<double>((b + a + 1) % kV);
+            s += p2[static_cast<size_t>(a)][static_cast<size_t>(b)];
+        }
+        for (int b = 0; b < kV; ++b) p2[static_cast<size_t>(a)][static_cast<size_t>(b)] /= s;
+    }
+    auto make_dist = [](const std::array<double, kV>& arr) {
+        std::vector<std::pair<int32_t, double>> d;
+        for (int i = 0; i < kV; ++i) d.emplace_back(i, arr[static_cast<size_t>(i)]);
+        return d;
+    };
+    const auto dist1 = make_dist(p1);
+    std::array<std::vector<std::pair<int32_t, double>>, kV> dist2;
+    for (int a = 0; a < kV; ++a) dist2[static_cast<size_t>(a)] = make_dist(p2[static_cast<size_t>(a)]);
+
+    auto draft_fn = [](int step_r, int32_t pred_tok, SpecTreeCand out[16]) -> int {
+        for (int v = 0; v < kV; ++v) {
+            const float sc = (step_r == 0) ? (1.2f - 0.35f * static_cast<float>(v))
+                                           : (1.0f - 0.3f * static_cast<float>((v + pred_tok) % kV));
+            out[v] = {sc, v};
+        }
+        return kV;
+    };
+
+    // 3a. Adaptive backbone min_chain_len=6 stochastic tree rejection sampling.
+    {
+        std::mt19937_64 rng(0xBADC0FFEE1234567ull);
+        std::array<std::array<uint64_t, kV>, kV> counts{};
+        for (int t = 0; t < kTrials; ++t) {
+            SpecTreeBuildOptions opt{};
+            opt.max_nodes = 12;
+            opt.stochastic = true;
+            opt.draft_temp = 0.8f;
+            opt.min_chain_len = 6;
+            opt.max_suffix_graft = 0;
+            opt.rng_seed = rng();
+            opt.step_idx = static_cast<uint32_t>(t);
+            const SpecTree tree = build_dflash_spec_tree(0, draft_fn, opt);
+            std::vector<int32_t> chosen(static_cast<size_t>(tree.n_nodes), 0);
+            chosen[0] = sample_tree_node_leviathan(tree, 0, dist1, rng);
+            for (int u = 1; u < tree.n_nodes; ++u) {
+                if (tree.depth[static_cast<size_t>(u)] == 1) {
+                    chosen[static_cast<size_t>(u)] = sample_tree_node_leviathan(
+                        tree, u, dist2[static_cast<size_t>(tree.token_id[static_cast<size_t>(u)])], rng);
+                }
+            }
+            const auto vr = walk_spec_tree(tree, chosen.data());
+            const int32_t y1 = vr.accepted_tokens[0];
+            int32_t y2 = (vr.accepted_tokens.size() >= 2)
+                             ? vr.accepted_tokens[1]
+                             : sample_tree_node_leviathan(SpecTree{}, -1, dist2[static_cast<size_t>(y1)], rng);
+            ++counts[static_cast<size_t>(y1)][static_cast<size_t>(y2)];
+        }
+        double chi2 = 0.0, max_z = 0.0;
+        for (int a = 0; a < kV; ++a) {
+            for (int b = 0; b < kV; ++b) {
+                const double exp_c = static_cast<double>(kTrials) * p1[static_cast<size_t>(a)] *
+                                     p2[static_cast<size_t>(a)][static_cast<size_t>(b)];
+                const double diff = static_cast<double>(counts[static_cast<size_t>(a)][static_cast<size_t>(b)]) - exp_c;
+                chi2 += (diff * diff) / exp_c;
+                max_z = std::max(max_z, std::fabs(diff) / std::sqrt(exp_c));
+            }
+        }
+        CHECK_TRUE(chi2 < 75.0 && max_z < 4.5,
+                   "adaptive backbone chi2=" + std::to_string(chi2) + " max_z=" + std::to_string(max_z));
+        std::printf("[PASS] test_adaptive_backbone_chi_squared (N=%d, min_chain=6, df=35, chi2=%.2f, max_z=%.2f)\n",
+                    kTrials, chi2, max_z);
+    }
+
+    // 3b. Pure independent-target sampled suffix chain (deterministic prompt-echo tokens [0, 1, 0]).
+    {
+        std::mt19937_64 rng(0xFEEDFACECAFEBEEFull);
+        std::array<std::array<uint64_t, kV>, kV> counts{};
+        SpecTree suf_chain;
+        suf_chain.add_root(0);
+        const int s1 = suf_chain.add_child(0, 0, true);
+        suf_chain.add_child(s1, 1, true); // drawn_slot == -1 on every node -> exact independent target sample!
+        for (int t = 0; t < kTrials; ++t) {
+            std::array<int32_t, 3> chosen{};
+            chosen[0] = sample_tree_node_leviathan(suf_chain, 0, dist1, rng);
+            chosen[1] = sample_tree_node_leviathan(suf_chain, 1, dist2[0], rng);
+            chosen[2] = 0;
+            const auto vr = walk_spec_tree(suf_chain, chosen.data());
+            const int32_t y1 = vr.accepted_tokens[0];
+            int32_t y2 = (vr.accepted_tokens.size() >= 2)
+                             ? vr.accepted_tokens[1]
+                             : sample_tree_node_leviathan(SpecTree{}, -1, dist2[static_cast<size_t>(y1)], rng);
+            ++counts[static_cast<size_t>(y1)][static_cast<size_t>(y2)];
+        }
+        double chi2 = 0.0, max_z = 0.0;
+        for (int a = 0; a < kV; ++a) {
+            for (int b = 0; b < kV; ++b) {
+                const double exp_c = static_cast<double>(kTrials) * p1[static_cast<size_t>(a)] *
+                                     p2[static_cast<size_t>(a)][static_cast<size_t>(b)];
+                const double diff = static_cast<double>(counts[static_cast<size_t>(a)][static_cast<size_t>(b)]) - exp_c;
+                chi2 += (diff * diff) / exp_c;
+                max_z = std::max(max_z, std::fabs(diff) / std::sqrt(exp_c));
+            }
+        }
+        CHECK_TRUE(chi2 < 75.0 && max_z < 4.5,
+                   "sampled suffix chain chi2=" + std::to_string(chi2) + " max_z=" + std::to_string(max_z));
+        std::printf("[PASS] test_sampled_suffix_independent_chi_squared (N=%d, df=35, chi2=%.2f, max_z=%.2f)\n",
+                    kTrials, chi2, max_z);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -560,7 +769,8 @@ int main() {
         test_lossless_greedy_walk();
         test_lossless_stochastic_chi_squared();
         test_kv_compaction_and_multiturn_coherence();
-        std::printf("[glimmer_spec_tree_cpu_test] ALL 6 TESTS PASSED\n");
+        test_adaptive_chain_floor_and_sampled_suffix_chi_squared();
+        std::printf("[glimmer_spec_tree_cpu_test] ALL 7 TESTS PASSED\n");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[glimmer_spec_tree_cpu_test] %s\n", e.what());

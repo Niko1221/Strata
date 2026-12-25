@@ -1114,6 +1114,47 @@ public:
         return peek_result(max_width);
     }
 
+    // Read-only 3-gram branch-suffix lookup for tree speculative decoding: scans the recent 4K
+    // tokens of `hist_` for distinct followers of the current 3-gram `(h[n-3], h[n-2], h[n-1])`
+    // and packs up to `max_branches` (<= 2) 6-int tuples `{trigger_tok, cont_len (1..4), c0..c3}`
+    // so depth-1 runner-up forks that unlock a prompt-copy span get grafted directly onto the branch.
+    int peek_branch_grafts(int32_t anchor_tok, int32_t skip_trigger_tok,
+                           int32_t* out_packed, int max_branches = 2) const noexcept {
+        if (!out_packed || max_branches <= 0) return 0;
+        const int n = static_cast<int>(hist_.size());
+        if (n < 5 || hist_[static_cast<size_t>(n - 1)] != anchor_tok) return 0;
+        const int32_t g0 = hist_[static_cast<size_t>(n - 3)];
+        const int32_t g1 = hist_[static_cast<size_t>(n - 2)];
+        const int32_t g2 = anchor_tok;
+        const int cap = std::min(max_branches, 2);
+        const int lo = std::max(2, n - 4096);
+        int found = 0;
+        for (int p = n - 2; p >= lo && found < cap; --p) {
+            if (hist_[static_cast<size_t>(p)] != g2 ||
+                hist_[static_cast<size_t>(p - 1)] != g1 ||
+                hist_[static_cast<size_t>(p - 2)] != g0) {
+                continue;
+            }
+            const int avail = (n - 1) - (p + 1);
+            if (avail < 2) continue; // need trigger + at least 2 continuation tokens
+            const int32_t trig = hist_[static_cast<size_t>(p + 1)];
+            if (trig == skip_trigger_tok) continue;
+            bool dup = false;
+            for (int b = 0; b < found; ++b) {
+                if (out_packed[b * 6] == trig) { dup = true; break; }
+            }
+            if (dup) continue;
+            const int clen = std::min(4, avail);
+            out_packed[found * 6 + 0] = trig;
+            out_packed[found * 6 + 1] = clen;
+            for (int k = 0; k < 4; ++k) {
+                out_packed[found * 6 + 2 + k] = (k < clen) ? hist_[static_cast<size_t>(p + 2 + k)] : -1;
+            }
+            ++found;
+        }
+        return found;
+    }
+
     // Commit n_committed newly verified tokens into generated output (raw SAM + Table B 3-gram)
     // and update cursor state.
     void commit(int n_committed, const int32_t* committed_ids, int next_cursor = -1) {

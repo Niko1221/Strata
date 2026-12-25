@@ -204,20 +204,46 @@ struct SpecTreeBuildOptions {
     bool stochastic = false;               // true for lossless stochastic Leviathan (temp > 0, non-ZE)
     float draft_temp = 1.0f;               // softmax temperature for draft probabilities
     int max_suffix_graft = 4;              // max suffix echo nodes grafted into tree
+    int min_chain_len = 0;                 // primary-chain depth floor before spending slots on sibling forks
     uint64_t rng_seed = 0;
     uint32_t step_idx = 0;
 };
 
-// Build a best-first verify tree from DFlash-2 predecessor-conditioned scores + optional SuffixDrafter echo graft.
+// Adaptive chain-vs-branch policy shared bit-for-bit with GPU `k_dflash_selector_tree` / `TreeCondLoop`.
+// `ema_acc_q8` is Q8 fixed-point EMA of accepted drafts (initialized to 4 * 256).
+// - Low acceptance (prose/reasoning, ema ~ 1..3): reserves 5..6 backbone nodes, leaving 9..10 for forks.
+// - Mid acceptance (code/agentic, ema ~ 4..8): reserves ceil(ema) + 3 backbone nodes + top forks.
+// - High acceptance (copy-edits/boilerplate, ema >= 9.0 or prev_acc >= 11): full linear chain (zero fork tax).
+inline int spec_tree_update_ema_q8(int ema_acc_q8, int accepted) noexcept {
+    const int a = std::clamp(accepted, 0, kSpecTreeMaxDepth);
+    return (3 * ema_acc_q8 + a * 256 + 2) >> 2;
+}
+
+inline int spec_tree_chain_floor(int ema_acc_q8, int prev_acc, int max_nodes) noexcept {
+    const int max_d = std::clamp(max_nodes - 1, 1, kSpecTreeMaxDepth);
+    if (ema_acc_q8 >= 9 * 256 || prev_acc >= 11) {
+        return max_d;
+    }
+    const int ema_ceil = (std::max(0, ema_acc_q8) + 255) >> 8;
+    return std::clamp(ema_ceil + 3, 5, max_d);
+}
+
+// Build a best-first hybrid spine-tree from DFlash-2 predecessor-conditioned scores + optional
+// SuffixDrafter root and branch-node echo grafts.
 // `score_node_fn(int step_r, int32_t pred_tok, SpecTreeCand out_cands[16]) -> int` writes up to 16 valid
 // (score, token_id) candidates for step `step_r` conditioned on `pred_tok` and returns the count.
+// `branch_grafts` (optional, `n_branch_grafts * 6` int32s): each 6-tuple is
+// `{trigger_tok, cont_len (1..4), c0, c1, c2, c3}`; if a depth-1 node (spine or runner-up fork)
+// matches `trigger_tok`, its continuation is grafted directly onto that branch node.
 template <typename ScoreNodeFn>
 inline SpecTree build_dflash_spec_tree(
     int32_t anchor_tok,
     ScoreNodeFn&& score_node_fn,
     const SpecTreeBuildOptions& opt,
     const int32_t* suffix_toks = nullptr,
-    int suffix_len = 0) {
+    int suffix_len = 0,
+    const int32_t* branch_grafts = nullptr,
+    int n_branch_grafts = 0) {
     SpecTree tree;
     tree.add_root(anchor_tok);
 
@@ -226,10 +252,14 @@ inline SpecTree build_dflash_spec_tree(
     const int max_depth = std::clamp(opt.max_depth, 1, kSpecTreeMaxDepth);
     const float inv_t = (opt.draft_temp > 1e-4f) ? (1.0f / opt.draft_temp) : 1.0f;
 
-    // Reserve optional suffix graft slots (only when suffix_len > 0 and max_nodes >= 4).
-    const int suf_cap = (suffix_toks && suffix_len > 0 && max_nodes >= 4)
-                            ? std::min({suffix_len, opt.max_suffix_graft, max_nodes / 2})
-                            : 0;
+    // Reserve optional suffix graft slots (only when suffix_len > 0 or branch grafts exist and max_nodes >= 4).
+    const int branch_est = (branch_grafts && n_branch_grafts > 0 && opt.max_suffix_graft > 0 && max_nodes >= 4)
+                               ? std::min(2, opt.max_suffix_graft)
+                               : 0;
+    const int root_suf_cap = (suffix_toks && suffix_len > 0 && max_nodes >= 4)
+                                 ? std::min({suffix_len, opt.max_suffix_graft, max_nodes / 2})
+                                 : 0;
+    const int suf_cap = std::max(root_suf_cap, branch_est);
     const int dflash_budget = std::max(2, max_nodes - suf_cap);
 
     struct NodeFrontier {
@@ -361,16 +391,57 @@ inline SpecTree build_dflash_spec_tree(
 
     expand_node(0, 1.0f);
 
+    // Confidence gate for automatic spine extension past `min_chain_len`: if the spine tip's
+    // top-1 probability is >= 0.85 and runner-up is < 0.12 (low ambiguity), keep extending the
+    // spine rather than spending slots on <12% forks. Checked BEFORE rolling RNG (100% lossless).
+    auto spine_tip_confident = [&](int u) noexcept -> bool {
+        if (u < 0 || u >= tree.n_nodes) return false;
+        const NodeFrontier& fu = frontiers[static_cast<size_t>(u)];
+        if (fu.count <= 0 || fu.worth <= 0.0f) return false;
+        float top1 = 0.0f, top2 = 0.0f;
+        for (int k = 0; k < fu.count; ++k) {
+            const float p = fu.probs[static_cast<size_t>(k)];
+            if (p >= top1) { top2 = top1; top1 = p; }
+            else if (p > top2) { top2 = p; }
+        }
+        return (top1 >= 0.85f && top2 < 0.12f);
+    };
+
+    // Phase A (Adaptive + Confidence-Gated Spine): extend primary spine for at least `chain_rem`
+    // steps AND continue while spine tip stays high-confidence (`top1 >= 0.85, top2 < 0.12`).
+    int chain_rem = std::clamp(opt.min_chain_len, 0, std::min(dflash_budget - 1, max_depth));
+    int chain_cur = 0;
+    bool spine_active = (chain_rem > 0 || spine_tip_confident(0));
+
     // Best-first expansion up to dflash_budget nodes.
     // Crucially, in stochastic mode the expanding node `best_u` is chosen BEFORE rolling the RNG.
     while (tree.n_nodes < dflash_budget) {
         int best_u = -1;
         float best_w = 0.0f;
-        for (int u = 0; u < tree.n_nodes; ++u) {
-            const float w = frontiers[static_cast<size_t>(u)].worth;
-            if (w > best_w) {
-                best_w = w;
-                best_u = u;
+        float best_other_w = 0.0f;
+        if (spine_active && chain_rem == 0) {
+            for (int u = 0; u < tree.n_nodes; ++u) {
+                if (u != chain_cur && frontiers[static_cast<size_t>(u)].worth > best_other_w) {
+                    best_other_w = frontiers[static_cast<size_t>(u)].worth;
+                }
+            }
+        }
+        const bool extend_spine =
+            spine_active && chain_cur >= 0 && chain_cur < tree.n_nodes &&
+            frontiers[static_cast<size_t>(chain_cur)].worth > 0.0f &&
+            (chain_rem > 0 || (spine_tip_confident(chain_cur) && best_other_w < 0.20f));
+        if (extend_spine) {
+            best_u = chain_cur;
+            best_w = frontiers[static_cast<size_t>(chain_cur)].worth;
+        } else {
+            spine_active = false;
+            chain_rem = 0;
+            for (int u = 0; u < tree.n_nodes; ++u) {
+                const float w = frontiers[static_cast<size_t>(u)].worth;
+                if (w > best_w) {
+                    best_w = w;
+                    best_u = u;
+                }
             }
         }
         if (best_u < 0 || best_w <= 0.0f) break;
@@ -397,6 +468,7 @@ inline SpecTree build_dflash_spec_tree(
         }
         if (pick < 0 || pick >= f.count) {
             f.worth = 0.0f;
+            if (best_u == chain_cur) { spine_active = false; chain_rem = 0; }
             continue;
         }
 
@@ -421,24 +493,58 @@ inline SpecTree build_dflash_spec_tree(
 
         update_offer(f);
         expand_node(child_slot, child_reach);
+        if (extend_spine) {
+            chain_cur = child_slot;
+            if (chain_rem > 0) --chain_rem;
+        }
     }
 
-    // Graft optional SuffixDrafter prompt-echo chain (deduplicating any shared prefix already in tree).
-    if (suf_cap > 0) {
+    // Graft optional SuffixDrafter prompt-echo chains off BOTH root AND depth-1 branch nodes
+    // (deduplicating any shared prefix and marking shared nodes `from_suffix = 1`).
+    int grafted_total = 0;
+    const int graft_budget = std::min(opt.max_suffix_graft, max_nodes / 2);
+    if (root_suf_cap > 0) {
         int cur = 0;
-        int grafted = 0;
-        for (int i = 0; i < suffix_len && grafted < suf_cap && tree.n_nodes < max_nodes; ++i) {
+        for (int i = 0; i < suffix_len && grafted_total < root_suf_cap && tree.n_nodes < max_nodes; ++i) {
             if (tree.depth[static_cast<size_t>(cur)] >= max_depth) break;
             const int32_t tok = suffix_toks[i];
             const int existing = tree.find_child(cur, tok);
             if (existing >= 0) {
+                tree.from_suffix[static_cast<size_t>(existing)] = 1u;
                 cur = existing;
                 continue;
             }
             const int next = tree.add_child(cur, tok, /*suffix_node=*/true);
             if (next < 0) break;
             cur = next;
-            ++grafted;
+            ++grafted_total;
+        }
+    }
+    if (branch_grafts && n_branch_grafts > 0 && graft_budget > 0) {
+        const int nb = std::min(n_branch_grafts, 2);
+        for (int b = 0; b < nb && grafted_total < graft_budget && tree.n_nodes < max_nodes; ++b) {
+            const int32_t trig = branch_grafts[b * 6 + 0];
+            const int clen = std::clamp(branch_grafts[b * 6 + 1], 0, 4);
+            if (trig < 0 || clen <= 0) continue;
+            const int v = tree.find_child(0, trig);
+            if (v < 0) continue;
+            tree.from_suffix[static_cast<size_t>(v)] = 1u;
+            int cur = v;
+            for (int i = 0; i < clen && grafted_total < graft_budget && tree.n_nodes < max_nodes; ++i) {
+                if (tree.depth[static_cast<size_t>(cur)] >= max_depth) break;
+                const int32_t tok = branch_grafts[b * 6 + 2 + i];
+                if (tok < 0) break;
+                const int existing = tree.find_child(cur, tok);
+                if (existing >= 0) {
+                    tree.from_suffix[static_cast<size_t>(existing)] = 1u;
+                    cur = existing;
+                    continue;
+                }
+                const int next = tree.add_child(cur, tok, /*suffix_node=*/true);
+                if (next < 0) break;
+                cur = next;
+                ++grafted_total;
+            }
         }
     }
 

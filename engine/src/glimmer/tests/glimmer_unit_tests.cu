@@ -56,6 +56,50 @@
 #include <unistd.h>
 #endif
 
+namespace tree_cond_mock {
+
+__global__ void k_mock_tree_cond_draft(
+    const int32_t* __restrict__ d_anchor,
+    int32_t* __restrict__ d_df_ids,
+    int32_t* __restrict__ d_tree_parent,
+    int32_t* __restrict__ d_tree_n_nodes) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        const int32_t a = *d_anchor;
+        for (int i = 0; i < 16; ++i) {
+            d_df_ids[i] = a;
+            d_tree_parent[i] = -1;
+        }
+        // Forked 4-node tree: 0(a) -> 1(a+1) [miss], 0(a) -> 2(a+10) [fork hit] -> 3(a+20) [hit].
+        d_df_ids[0] = a;      d_tree_parent[0] = -1;
+        d_df_ids[1] = a + 1;  d_tree_parent[1] = 0;
+        d_df_ids[2] = a + 10; d_tree_parent[2] = 0;
+        d_df_ids[3] = a + 20; d_tree_parent[3] = 2;
+        *d_tree_n_nodes = 4;
+    }
+}
+
+__global__ void k_mock_tree_cond_verify(
+    const int32_t* __restrict__ d_tok_ids,
+    int32_t* __restrict__ d_argmax_ids) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        const int32_t a = d_tok_ids[0];
+        for (int i = 0; i < 16; ++i) d_argmax_ids[i] = a + 99;
+        d_argmax_ids[0] = a + 10; // matches fork child slot 2
+        d_argmax_ids[2] = a + 20; // matches slot 3
+        d_argmax_ids[3] = a + 30; // bonus token -> next anchor
+    }
+}
+
+__global__ void k_mock_tree_cond_count_compact(
+    const int32_t* __restrict__ d_tree_keep,
+    int32_t* __restrict__ d_compact_sum) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        *d_compact_sum += *d_tree_keep;
+    }
+}
+
+} // namespace tree_cond_mock
+
 namespace {
 
 using namespace strata::glimmer;
@@ -4869,84 +4913,103 @@ static void test_spec_tree_cuda(const cudaDeviceProp& prop) {
         HostDFlashSelector hsel;
         hsel.bind(h_pred.data(), h_succ.data(), kRank, kVocab);
 
-        for (int stoch = 0; stoch <= 1; ++stoch) {
-            const uint64_t seed = 0x9E3779B97F4A7C15ull;
-            const uint32_t step = 11u;
-            const float dt = stoch ? 0.85f : 1.0f;
-            kern::k_dflash_selector_tree<<<1, 512>>>(
-                reinterpret_cast<const __nv_bfloat16*>(d_pred.ptr),
-                reinterpret_cast<const __nv_bfloat16*>(d_succ.ptr),
-                d_cands.ptr, d_gate.ptr, d_anchor.ptr,
-                kRank, kVocab, d_cnt.ptr,
-                kMaxN, stoch, 1.0f / dt, seed, step,
-                d_suf.ptr, static_cast<int>(h_suf.size()), 4,
-                d_tok.ptr, d_par.ptr, d_dep.ptr, d_mask.ptr,
-                d_drawn.ptr, d_qids.ptr, d_qprobs.ptr, d_from_suf.ptr, d_nn.ptr);
-            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        DeviceBuf<int32_t> d_chain_floor(1);
+        const std::vector<int32_t> h_br = {h_cands[1].id, 2, 55, 56, -1, -1};
+        DeviceBuf<int32_t> d_br(h_br.size());
+        d_br.upload(h_br);
+        for (int cf : {0, 6, 15}) {
+            d_chain_floor.upload(std::vector<int32_t>{cf});
+            for (int stoch = 0; stoch <= 1; ++stoch) {
+                const uint64_t seed = 0x9E3779B97F4A7C15ull;
+                const uint32_t step = 11u + static_cast<uint32_t>(cf);
+                const float dt = stoch ? 0.85f : 1.0f;
+                const int suf_graft = (cf >= 12) ? 0 : 4;
+                const int nbr = (cf == 0) ? 1 : 0;
+                kern::k_dflash_selector_tree<<<1, 512>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(d_pred.ptr),
+                    reinterpret_cast<const __nv_bfloat16*>(d_succ.ptr),
+                    d_cands.ptr, d_gate.ptr, d_anchor.ptr,
+                    kRank, kVocab, d_cnt.ptr,
+                    kMaxN, stoch, 1.0f / dt, seed, step,
+                    suf_graft > 0 ? d_suf.ptr : nullptr, suf_graft > 0 ? static_cast<int>(h_suf.size()) : 0, suf_graft,
+                    d_tok.ptr, d_par.ptr, d_dep.ptr, d_mask.ptr,
+                    d_drawn.ptr, d_qids.ptr, d_qprobs.ptr, d_from_suf.ptr, d_nn.ptr,
+                    (cf == 6) ? 0 : cf, (cf == 6) ? d_chain_floor.ptr : nullptr,
+                    nbr > 0 ? d_br.ptr : nullptr, nbr);
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
 
-            const auto g_nn = d_nn.download();
-            const auto g_tok = d_tok.download();
-            const auto g_par = d_par.download();
-            const auto g_dep = d_dep.download();
-            const auto g_mask = d_mask.download();
-            const auto g_drawn = d_drawn.download();
-            const auto g_qids = d_qids.download();
-            const auto g_qprobs = d_qprobs.download();
-            const auto g_fsuf = d_from_suf.download();
+                const auto g_nn = d_nn.download();
+                const auto g_tok = d_tok.download();
+                const auto g_par = d_par.download();
+                const auto g_dep = d_dep.download();
+                const auto g_mask = d_mask.download();
+                const auto g_drawn = d_drawn.download();
+                const auto g_qids = d_qids.download();
+                const auto g_qprobs = d_qprobs.download();
+                const auto g_fsuf = d_from_suf.download();
 
-            SpecTree gtree;
-            gtree.clear();
-            gtree.n_nodes = g_nn[0];
-            for (int i = 0; i < gtree.n_nodes; ++i) {
-                gtree.token_id[static_cast<size_t>(i)] = g_tok[static_cast<size_t>(i)];
-                gtree.parent[static_cast<size_t>(i)] = g_par[static_cast<size_t>(i)];
-                gtree.depth[static_cast<size_t>(i)] = g_dep[static_cast<size_t>(i)];
-                gtree.tree_mask[static_cast<size_t>(i)] = g_mask[static_cast<size_t>(i)];
-                gtree.drawn_slot[static_cast<size_t>(i)] = g_drawn[static_cast<size_t>(i)];
-                gtree.from_suffix[static_cast<size_t>(i)] = g_fsuf[static_cast<size_t>(i)];
-                uint8_t qc = 0;
-                for (int k = 0; k < 16; ++k) {
-                    const float qp = g_qprobs[static_cast<size_t>(i * 16 + k)];
-                    if (qp > 0.0f) {
-                        gtree.q_ids[static_cast<size_t>(i)][qc] = g_qids[static_cast<size_t>(i * 16 + k)];
-                        gtree.q_probs[static_cast<size_t>(i)][qc] = qp;
-                        ++qc;
+                SpecTree gtree;
+                gtree.clear();
+                gtree.n_nodes = g_nn[0];
+                for (int i = 0; i < gtree.n_nodes; ++i) {
+                    gtree.token_id[static_cast<size_t>(i)] = g_tok[static_cast<size_t>(i)];
+                    gtree.parent[static_cast<size_t>(i)] = g_par[static_cast<size_t>(i)];
+                    gtree.depth[static_cast<size_t>(i)] = g_dep[static_cast<size_t>(i)];
+                    gtree.tree_mask[static_cast<size_t>(i)] = g_mask[static_cast<size_t>(i)];
+                    gtree.drawn_slot[static_cast<size_t>(i)] = g_drawn[static_cast<size_t>(i)];
+                    gtree.from_suffix[static_cast<size_t>(i)] = g_fsuf[static_cast<size_t>(i)];
+                    uint8_t qc = 0;
+                    for (int k = 0; k < 16; ++k) {
+                        const float qp = g_qprobs[static_cast<size_t>(i * 16 + k)];
+                        if (qp > 0.0f) {
+                            gtree.q_ids[static_cast<size_t>(i)][qc] = g_qids[static_cast<size_t>(i * 16 + k)];
+                            gtree.q_probs[static_cast<size_t>(i)][qc] = qp;
+                            ++qc;
+                        }
+                    }
+                    gtree.q_cnt[static_cast<size_t>(i)] = qc;
+                }
+                CHECK_EQ(gtree.n_nodes, kMaxN, "GPU tree node count");
+                CHECK_TRUE(gtree.validate(), "GPU tree invariants");
+                if (cf == 15) {
+                    for (int i = 1; i < kMaxN; ++i) {
+                        CHECK_EQ(gtree.parent[static_cast<size_t>(i)], i - 1, "cf=15 GPU tree must be pure linear chain");
+                        CHECK_EQ(gtree.depth[static_cast<size_t>(i)], i, "cf=15 GPU tree depth == i");
                     }
                 }
-                gtree.q_cnt[static_cast<size_t>(i)] = qc;
-            }
-            CHECK_EQ(gtree.n_nodes, kMaxN, "GPU tree node count");
-            CHECK_TRUE(gtree.validate(), "GPU tree invariants");
 
-            SpecTreeBuildOptions bopt{};
-            bopt.max_nodes = kMaxN;
-            bopt.stochastic = (stoch != 0);
-            bopt.draft_temp = dt;
-            bopt.max_suffix_graft = 4;
-            bopt.rng_seed = seed;
-            bopt.step_idx = step;
-            const SpecTree ctree = build_dflash_spec_tree(
-                anchor,
-                [&](int r, int32_t pred_tok, SpecTreeCand out[16]) -> int {
-                    return hsel.score_step_cands(r, pred_tok, h_cands.data(), h_gate.data(), h_cnt.data(), out);
-                },
-                bopt, h_suf.data(), static_cast<int>(h_suf.size()));
-            CHECK_EQ(gtree.n_nodes, ctree.n_nodes, "GPU vs CPU n_nodes");
-            for (int i = 0; i < kMaxN; ++i) {
-                CHECK_EQ(gtree.token_id[static_cast<size_t>(i)], ctree.token_id[static_cast<size_t>(i)], "GPU vs CPU token_id");
-                CHECK_EQ(gtree.parent[static_cast<size_t>(i)], ctree.parent[static_cast<size_t>(i)], "GPU vs CPU parent");
-                CHECK_EQ(gtree.depth[static_cast<size_t>(i)], ctree.depth[static_cast<size_t>(i)], "GPU vs CPU depth");
-                CHECK_EQ(gtree.tree_mask[static_cast<size_t>(i)], ctree.tree_mask[static_cast<size_t>(i)], "GPU vs CPU mask");
-                CHECK_EQ(gtree.drawn_slot[static_cast<size_t>(i)], ctree.drawn_slot[static_cast<size_t>(i)], "GPU vs CPU drawn_slot");
-                CHECK_EQ(gtree.from_suffix[static_cast<size_t>(i)], ctree.from_suffix[static_cast<size_t>(i)], "GPU vs CPU from_suffix");
-                CHECK_EQ(gtree.q_cnt[static_cast<size_t>(i)], ctree.q_cnt[static_cast<size_t>(i)], "GPU vs CPU q_cnt");
-                for (int k = 0; k < static_cast<int>(ctree.q_cnt[static_cast<size_t>(i)]); ++k) {
-                    CHECK_EQ(gtree.q_ids[static_cast<size_t>(i)][static_cast<size_t>(k)],
-                             ctree.q_ids[static_cast<size_t>(i)][static_cast<size_t>(k)], "GPU vs CPU q_ids");
-                    const float diff = std::fabs(
-                        gtree.q_probs[static_cast<size_t>(i)][static_cast<size_t>(k)] -
-                        ctree.q_probs[static_cast<size_t>(i)][static_cast<size_t>(k)]);
-                    CHECK_TRUE(diff < 1e-4f, "GPU vs CPU q_probs mismatch");
+                SpecTreeBuildOptions bopt{};
+                bopt.max_nodes = kMaxN;
+                bopt.stochastic = (stoch != 0);
+                bopt.draft_temp = dt;
+                bopt.max_suffix_graft = suf_graft;
+                bopt.min_chain_len = cf;
+                bopt.rng_seed = seed;
+                bopt.step_idx = step;
+                const SpecTree ctree = build_dflash_spec_tree(
+                    anchor,
+                    [&](int r, int32_t pred_tok, SpecTreeCand out[16]) -> int {
+                        return hsel.score_step_cands(r, pred_tok, h_cands.data(), h_gate.data(), h_cnt.data(), out);
+                    },
+                    bopt, suf_graft > 0 ? h_suf.data() : nullptr, suf_graft > 0 ? static_cast<int>(h_suf.size()) : 0,
+                    nbr > 0 ? h_br.data() : nullptr, nbr);
+                CHECK_EQ(gtree.n_nodes, ctree.n_nodes, "GPU vs CPU n_nodes");
+                for (int i = 0; i < kMaxN; ++i) {
+                    CHECK_EQ(gtree.token_id[static_cast<size_t>(i)], ctree.token_id[static_cast<size_t>(i)], "GPU vs CPU token_id");
+                    CHECK_EQ(gtree.parent[static_cast<size_t>(i)], ctree.parent[static_cast<size_t>(i)], "GPU vs CPU parent");
+                    CHECK_EQ(gtree.depth[static_cast<size_t>(i)], ctree.depth[static_cast<size_t>(i)], "GPU vs CPU depth");
+                    CHECK_EQ(gtree.tree_mask[static_cast<size_t>(i)], ctree.tree_mask[static_cast<size_t>(i)], "GPU vs CPU mask");
+                    CHECK_EQ(gtree.drawn_slot[static_cast<size_t>(i)], ctree.drawn_slot[static_cast<size_t>(i)], "GPU vs CPU drawn_slot");
+                    CHECK_EQ(gtree.from_suffix[static_cast<size_t>(i)], ctree.from_suffix[static_cast<size_t>(i)], "GPU vs CPU from_suffix");
+                    CHECK_EQ(gtree.q_cnt[static_cast<size_t>(i)], ctree.q_cnt[static_cast<size_t>(i)], "GPU vs CPU q_cnt");
+                    for (int k = 0; k < static_cast<int>(ctree.q_cnt[static_cast<size_t>(i)]); ++k) {
+                        CHECK_EQ(gtree.q_ids[static_cast<size_t>(i)][static_cast<size_t>(k)],
+                                 ctree.q_ids[static_cast<size_t>(i)][static_cast<size_t>(k)], "GPU vs CPU q_ids");
+                        const float diff = std::fabs(
+                            gtree.q_probs[static_cast<size_t>(i)][static_cast<size_t>(k)] -
+                            ctree.q_probs[static_cast<size_t>(i)][static_cast<size_t>(k)]);
+                        CHECK_TRUE(diff < 1e-4f, "GPU vs CPU q_probs mismatch");
+                    }
                 }
             }
         }
@@ -5333,9 +5396,91 @@ static void test_spec_tree_cuda(const cudaDeviceProp& prop) {
             CHECK_TRUE(out_lev[0] == 5 || out_lev[0] == 9 || out_lev[0] == 13,
                        "Leviathan tree residual sample must draw from target support {5, 9, 13}");
         }
+
+        // Pure independent sampling mode (used by lossless sampled SuffixDrafter wide-16/32/64).
+        for (int tk : {16, 0}) {
+            kern::k_verify_leviathan<<<kN, 256>>>(
+                d_logits.ptr, nullptr, nullptr, nullptr,
+                d_out_lev.ptr, nullptr, kVocab, 1.0f, tk, 1.0f, 0.0f,
+                0x2468ACE013579BDFull, 7u);
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            const auto out_ind = d_out_lev.download();
+            for (int r = 0; r < kN; ++r) {
+                CHECK_TRUE(out_ind[static_cast<size_t>(r)] == 5 ||
+                           out_ind[static_cast<size_t>(r)] == 9 ||
+                           out_ind[static_cast<size_t>(r)] == 13,
+                           "Independent sampled suffix row must draw from target support");
+            }
+        }
     }
 
-    std::printf("[PASS] test_spec_tree_cuda (sm_%d%d: selector + TC/Volta/fallback attn + KV/tap compact + Leviathan/ZE)\n",
+    // 5. Zero-sync CUDA Conditional Graph Tree While-loop (CondLoopRunner::build_tree_from_capture).
+    if (condloop::available() && condloop::device_supported(0)) {
+        cudaStream_t st = nullptr;
+        GLIMMER_CUDA_CHECK(cudaStreamCreate(&st));
+        DeviceBuf<int32_t> d_pos(1), d_df_kv_len(1), d_anchor(1);
+        DeviceBuf<int32_t> d_df_ids(16), d_tok_ids(16), d_argmax(16);
+        DeviceBuf<int32_t> d_par(16), d_nn(1), d_win(16), d_keep(1), d_cf(1), d_compact_sum(1);
+        d_compact_sum.upload(std::vector<int32_t>{0});
+
+        condloop::CondLoopTreeCaptureBindings b{};
+        b.device = 0;
+        b.d_pos = d_pos.ptr;
+        b.d_tap_pos = d_pos.ptr;
+        b.d_df_kv_len = d_df_kv_len.ptr;
+        b.d_anchor_id = d_anchor.ptr;
+        b.d_df_ids = d_df_ids.ptr;
+        b.d_tok_ids = d_tok_ids.ptr;
+        b.d_argmax_ids = d_argmax.ptr;
+        b.draft_kv_ring_cap = 0;
+        b.draft_sw_win = 0;
+        b.max_ctx = 256;
+        b.d_tree_parent = d_par.ptr;
+        b.d_tree_n_nodes = d_nn.ptr;
+        b.d_tree_win_slots = d_win.ptr;
+        b.d_tree_keep = d_keep.ptr;
+        b.d_tree_chain_floor = d_cf.ptr;
+
+        condloop::CondLoopRunner runner;
+        std::string cerr;
+        const bool built = runner.build_tree_from_capture(
+            b, st,
+            [&]() { tree_cond_mock::k_mock_tree_cond_draft<<<1, 1, 0, st>>>(d_anchor.ptr, d_df_ids.ptr, d_par.ptr, d_nn.ptr); },
+            [&]() { tree_cond_mock::k_mock_tree_cond_verify<<<1, 1, 0, st>>>(d_tok_ids.ptr, d_argmax.ptr); },
+            [&]() { tree_cond_mock::k_mock_tree_cond_count_compact<<<1, 1, 0, st>>>(d_keep.ptr, d_compact_sum.ptr); },
+            &cerr);
+        CHECK_TRUE(built, "TreeCondLoop build_tree_from_capture failed: " + cerr);
+
+        condloop::CondLoopState cs{};
+        cs.pos = 10;
+        cs.df_pos = 10;
+        cs.anchor_id = 100;
+        cs.remaining = 20;
+        cs.eos_id = -1;
+        cs.eot_id = -1;
+        cs.max_ctx = 256;
+        cs.kv_mapped_limit = 256;
+        cs.max_rounds = 4;
+        cs.ema_acc_q8 = 4 * 256;
+        std::vector<int32_t> emitted;
+        std::string rerr;
+        CHECK_TRUE(runner.run(cs, st, [&](int32_t t) { emitted.push_back(t); return true; }, {}, &rerr),
+                   "TreeCondLoop run failed: " + rerr);
+        CHECK_EQ(cs.rounds, 4, "TreeCondLoop completed 4 rounds");
+        CHECK_EQ(cs.tree_fork_wins, 4, "TreeCondLoop recorded 4 non-linear fork wins");
+        CHECK_EQ(cs.accepted_total, 8, "TreeCondLoop accepted 2 drafts x 4 rounds");
+        CHECK_EQ(static_cast<int>(emitted.size()), 12, "TreeCondLoop emitted 3 tokens x 4 rounds");
+        CHECK_EQ(cs.pos, 22, "TreeCondLoop advanced pos by 12");
+        CHECK_EQ(cs.anchor_id, 220, "TreeCondLoop final anchor == 100 + 4*30");
+        const std::vector<int32_t> want = {110, 120, 130, 140, 150, 160, 170, 180, 190, 200, 210, 220};
+        CHECK_TRUE(emitted == want, "TreeCondLoop exact forked token sequence");
+        const auto csum = d_compact_sum.download();
+        CHECK_EQ(csum[0], 12, "TreeCondLoop triggered keep=3 compaction x 4 rounds");
+        runner.reset();
+        GLIMMER_CUDA_CHECK(cudaStreamDestroy(st));
+    }
+
+    std::printf("[PASS] test_spec_tree_cuda (sm_%d%d: adaptive selector + TC/Volta/fallback attn + KV/tap compact + Leviathan/ZE/ind + TreeCondLoop)\n",
                 prop.major, prop.minor);
 }
 

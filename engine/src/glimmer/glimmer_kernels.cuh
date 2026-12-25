@@ -9293,7 +9293,11 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree(
     int32_t* __restrict__ out_q_ids,
     float* __restrict__ out_q_probs,
     uint8_t* __restrict__ out_from_suffix,
-    int32_t* __restrict__ out_n_nodes) {
+    int32_t* __restrict__ out_n_nodes,
+    int min_chain_len = 0,
+    const int32_t* __restrict__ d_chain_floor = nullptr,
+    const int32_t* __restrict__ d_branch_grafts = nullptr,
+    int n_branch_grafts = 0) {
     constexpr int kMaxN = 16;
     constexpr int kTopK = 16;
     const int tid = static_cast<int>(threadIdx.x);
@@ -9324,19 +9328,28 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree(
     __shared__ int32_t  s_n_nodes;
     __shared__ int32_t  s_expand_node;
     __shared__ int32_t  s_phase;
+    __shared__ int32_t  s_chain_rem;
+    __shared__ int32_t  s_chain_cur;
+    __shared__ int32_t  s_spine_active;
 
     pdl::wait();
     pdl::trigger();
 
     const int eff_max = max(1, min(kMaxN, max_nodes));
-    const int suf_cap = (d_suf_toks != nullptr && suf_len > 0 && eff_max >= 4)
-                            ? min(suf_len, min(max_suf_graft, eff_max >> 1))
-                            : 0;
+    const int root_suf_cap = (d_suf_toks != nullptr && suf_len > 0 && eff_max >= 4)
+                                 ? min(suf_len, min(max_suf_graft, eff_max >> 1))
+                                 : 0;
+    const int branch_est = (d_branch_grafts != nullptr && n_branch_grafts > 0 && max_suf_graft > 0 && eff_max >= 4)
+                               ? min(2, max_suf_graft)
+                               : 0;
+    const int suf_cap = max(root_suf_cap, branch_est);
     const int dflash_budget = max(2, eff_max - suf_cap);
 
     if (tid == 0) {
         int32_t anchor = pdl::ld_act(d_anchor);
         if (anchor < 0 || anchor >= vocab) anchor = 0;
+        const int raw_cf = (d_chain_floor != nullptr) ? pdl::ld_act(d_chain_floor) : min_chain_len;
+        const int max_chain_avail = min(max(0, dflash_budget - 1), 15);
         for (int u = 0; u < kMaxN; ++u) {
             s_cand_cnt[u] = 0;
             s_reach[u] = 0.0f;
@@ -9358,6 +9371,9 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree(
         s_mask[0] = 1u;
         s_reach[0] = 1.0f;
         s_phase = 0;
+        s_chain_rem = max(0, min(raw_cf, max_chain_avail));
+        s_chain_cur = 0;
+        s_spine_active = 1;
         s_expand_node = (eff_max > 1) ? 0 : -1;
     }
     __syncthreads();
@@ -9458,27 +9474,74 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree(
                 return -1;
             };
 
+            auto spine_tip_confident = [&](int u) -> bool {
+                if (u < 0 || u >= s_n_nodes) return false;
+                const int cnt = s_cand_cnt[u];
+                if (cnt <= 0 || s_worth[u] <= 0.0f) return false;
+                float top1 = 0.0f, top2 = 0.0f;
+                for (int k = 0; k < cnt; ++k) {
+                    const float p = s_cand_prob[u][k];
+                    if (p >= top1) { top2 = top1; top1 = p; }
+                    else if (p > top2) { top2 = p; }
+                }
+                return (top1 >= 0.85f && top2 < 0.12f);
+            };
+
             auto graft_suffix = [&]() {
-                if (suf_cap <= 0 || !d_suf_toks) return;
-                int cur = 0;
-                int grafted = 0;
-                for (int i = 0; i < suf_len && grafted < suf_cap && s_n_nodes < eff_max; ++i) {
-                    if (s_depth[cur] >= 15) break;
-                    const int32_t tok = d_suf_toks[i];
-                    if (tok < 0 || tok >= vocab) break;
-                    const int existing = find_child(cur, tok);
-                    if (existing >= 0) {
-                        cur = existing;
-                        continue;
+                int grafted_total = 0;
+                const int graft_budget = min(max_suf_graft, eff_max >> 1);
+                if (root_suf_cap > 0 && d_suf_toks) {
+                    int cur = 0;
+                    for (int i = 0; i < suf_len && grafted_total < root_suf_cap && s_n_nodes < eff_max; ++i) {
+                        if (s_depth[cur] >= 15) break;
+                        const int32_t tok = d_suf_toks[i];
+                        if (tok < 0 || tok >= vocab) break;
+                        const int existing = find_child(cur, tok);
+                        if (existing >= 0) {
+                            s_from_suf[existing] = 1u;
+                            cur = existing;
+                            continue;
+                        }
+                        const int idx = s_n_nodes++;
+                        s_tok[idx] = tok;
+                        s_parent[idx] = cur;
+                        s_depth[idx] = s_depth[cur] + 1;
+                        s_mask[idx] = s_mask[cur] | (1u << static_cast<unsigned>(idx));
+                        s_from_suf[idx] = 1u;
+                        cur = idx;
+                        ++grafted_total;
                     }
-                    const int idx = s_n_nodes++;
-                    s_tok[idx] = tok;
-                    s_parent[idx] = cur;
-                    s_depth[idx] = s_depth[cur] + 1;
-                    s_mask[idx] = s_mask[cur] | (1u << static_cast<unsigned>(idx));
-                    s_from_suf[idx] = 1u;
-                    cur = idx;
-                    ++grafted;
+                }
+                if (d_branch_grafts != nullptr && n_branch_grafts > 0 && graft_budget > 0) {
+                    const int nb = min(n_branch_grafts, 2);
+                    for (int b = 0; b < nb && grafted_total < graft_budget && s_n_nodes < eff_max; ++b) {
+                        const int32_t trig = d_branch_grafts[b * 6 + 0];
+                        const int clen = max(0, min(4, d_branch_grafts[b * 6 + 1]));
+                        if (trig < 0 || trig >= vocab || clen <= 0) continue;
+                        const int v = find_child(0, trig);
+                        if (v < 0) continue;
+                        s_from_suf[v] = 1u;
+                        int cur = v;
+                        for (int i = 0; i < clen && grafted_total < graft_budget && s_n_nodes < eff_max; ++i) {
+                            if (s_depth[cur] >= 15) break;
+                            const int32_t tok = d_branch_grafts[b * 6 + 2 + i];
+                            if (tok < 0 || tok >= vocab) break;
+                            const int existing = find_child(cur, tok);
+                            if (existing >= 0) {
+                                s_from_suf[existing] = 1u;
+                                cur = existing;
+                                continue;
+                            }
+                            const int idx = s_n_nodes++;
+                            s_tok[idx] = tok;
+                            s_parent[idx] = cur;
+                            s_depth[idx] = s_depth[cur] + 1;
+                            s_mask[idx] = s_mask[cur] | (1u << static_cast<unsigned>(idx));
+                            s_from_suf[idx] = 1u;
+                            cur = idx;
+                            ++grafted_total;
+                        }
+                    }
                 }
             };
 
@@ -9556,16 +9619,39 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree(
 
                 int best_u = -1;
                 float best_w = 0.0f;
-                for (int u = 0; u < s_n_nodes; ++u) {
-                    if (s_worth[u] > best_w) {
-                        best_w = s_worth[u];
-                        best_u = u;
+                float best_other_w = 0.0f;
+                if (s_phase == 0 && s_spine_active != 0 && s_chain_rem == 0) {
+                    for (int u = 0; u < s_n_nodes; ++u) {
+                        if (u != s_chain_cur && s_worth[u] > best_other_w) {
+                            best_other_w = s_worth[u];
+                        }
+                    }
+                }
+                const bool extend_spine =
+                    (s_phase == 0) && (s_spine_active != 0) && s_chain_cur >= 0 &&
+                    s_chain_cur < s_n_nodes && s_worth[s_chain_cur] > 0.0f &&
+                    (s_chain_rem > 0 || (spine_tip_confident(s_chain_cur) && best_other_w < 0.20f));
+                if (extend_spine) {
+                    best_u = s_chain_cur;
+                    best_w = s_worth[s_chain_cur];
+                } else {
+                    if (s_phase == 0) {
+                        s_spine_active = 0;
+                        s_chain_rem = 0;
+                    }
+                    for (int u = 0; u < s_n_nodes; ++u) {
+                        if (s_worth[u] > best_w) {
+                            best_w = s_worth[u];
+                            best_u = u;
+                        }
                     }
                 }
                 if (best_u < 0 || best_w <= 0.0f) {
                     if (s_phase == 0) {
                         graft_suffix();
                         s_phase = 1;
+                        s_spine_active = 0;
+                        s_chain_rem = 0;
                         continue;
                     }
                     break;
@@ -9593,6 +9679,7 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree(
                 }
                 if (pick < 0 || pick >= s_cand_cnt[best_u]) {
                     s_worth[best_u] = 0.0f;
+                    if (s_phase == 0 && best_u == s_chain_cur) { s_spine_active = 0; s_chain_rem = 0; }
                     continue;
                 }
 
@@ -9604,6 +9691,10 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree(
                         s_drawn_slot[best_u] = existing;
                     }
                     update_offer(best_u);
+                    if (extend_spine) {
+                        s_chain_cur = existing;
+                        if (s_chain_rem > 0) --s_chain_rem;
+                    }
                     continue;
                 }
 
@@ -9616,10 +9707,16 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree(
                 s_from_suf[child_slot] = 0u;
                 if (is_stochastic_draw) s_drawn_slot[best_u] = child_slot;
                 update_offer(best_u);
+                if (extend_spine) {
+                    s_chain_cur = child_slot;
+                    if (s_chain_rem > 0) --s_chain_rem;
+                }
 
                 if (s_phase == 0 && s_n_nodes >= dflash_budget) {
                     graft_suffix();
                     s_phase = 1;
+                    s_spine_active = 0;
+                    s_chain_rem = 0;
                 }
                 if (s_n_nodes >= eff_max) break;
                 if (s_depth[child_slot] < 15) {
