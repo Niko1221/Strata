@@ -34,6 +34,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
@@ -875,6 +876,25 @@ void linear_batch_cpu(LinearContext& ctx, const RawTensor& w, const float* bias,
     }
 }
 
+#if defined(STRATA_VISION_CUDA)
+// The matrix as BF16 rows on the host: the file's own rows, else converted in parallel into the one reused buffer.
+const uint16_t* host_bf16_rows(LinearContext& ctx, const RawTensor& w) {
+    const size_t K = static_cast<size_t>(w.n_in);
+    if (w.qtype == 30 && w.row_bytes == K * 2u) return reinterpret_cast<const uint16_t*>(w.data);
+    if (ctx.w_bf16_scratch.size() < K * static_cast<size_t>(w.n_out)) ctx.w_bf16_scratch.resize(K * static_cast<size_t>(w.n_out));
+    std::atomic<bool> ok{true};
+    ctx.pool.parallel_for((w.n_out + 63) / 64, [&](int wid, int cidx) {
+        auto& tmp = ctx.tmp_bufs[static_cast<size_t>(wid)];
+        tmp.ensure(K);
+        for (int n = cidx * 64; n < std::min(w.n_out, cidx * 64 + 64) && ok.load(std::memory_order_relaxed); ++n) {
+            if (!dequant_row(w.qtype, w.data + static_cast<size_t>(n) * w.row_bytes, tmp.ptr, w.n_in)) ok.store(false, std::memory_order_relaxed);
+            else for (size_t k = 0; k < K; ++k) ctx.w_bf16_scratch[static_cast<size_t>(n) * K + k] = f32_to_bf16_rne_host(tmp.ptr[k]);
+        }
+    });
+    return ok.load(std::memory_order_relaxed) ? ctx.w_bf16_scratch.data() : nullptr;
+}
+#endif
+
 void linear_batch(LinearContext& ctx, const RawTensor& w, const float* bias,
                   const float* x, float* y, int T,
                   bool use_gpu = false, bool x_staged = false, bool accum_init = false) {
@@ -886,41 +906,8 @@ void linear_batch(LinearContext& ctx, const RawTensor& w, const float* bias,
     (void)x_staged;
 #if defined(STRATA_VISION_CUDA)
     if (use_gpu && !accum_init && vision_cuda_env_allowed() && w.data != nullptr) {
-        bool gpu_ok = false;
-        if (vision_cuda::has_cached_weight(w.data)) {
-            gpu_ok = vision_cuda::linear_bf16(w.data, nullptr, K, N, x, y, T, x_staged);
-        } else if (w.qtype == 30 && w.row_bytes == static_cast<size_t>(K) * 2u) {
-            gpu_ok = vision_cuda::linear_bf16(
-                w.data, reinterpret_cast<const uint16_t*>(w.data), K, N, x, y, T, x_staged);
-        } else {
-            // Parallel host dequant to BF16 for Q8_0/F32/F16/Q4_* mmproj weights (reuses single scratch buffer).
-            const size_t total_elems = static_cast<size_t>(N) * static_cast<size_t>(K);
-            if (ctx.w_bf16_scratch.size() < total_elems) {
-                ctx.w_bf16_scratch.resize(total_elems);
-            }
-            std::atomic<bool> deq_ok{true};
-            constexpr int kRowChunk = 64;
-            const int n_chunks = (N + kRowChunk - 1) / kRowChunk;
-            ctx.pool.parallel_for(n_chunks, [&](int wid, int cidx) {
-                if (!deq_ok.load(std::memory_order_relaxed)) return;
-                const int r0 = cidx * kRowChunk;
-                const int r1 = std::min(N, r0 + kRowChunk);
-                auto& tmp = ctx.tmp_bufs[static_cast<size_t>(wid)];
-                tmp.ensure(static_cast<size_t>(K));
-                for (int n = r0; n < r1; ++n) {
-                    const uint8_t* wrow = w.data + static_cast<size_t>(n) * w.row_bytes;
-                    if (!dequant_row(w.qtype, wrow, tmp.ptr, K)) {
-                        deq_ok.store(false, std::memory_order_relaxed);
-                        return;
-                    }
-                    uint16_t* dst = ctx.w_bf16_scratch.data() + static_cast<size_t>(n) * static_cast<size_t>(K);
-                    for (int k = 0; k < K; ++k) dst[k] = f32_to_bf16_rne_host(tmp.ptr[k]);
-                }
-            });
-            if (deq_ok.load(std::memory_order_relaxed)) {
-                gpu_ok = vision_cuda::linear_bf16(w.data, ctx.w_bf16_scratch.data(), K, N, x, y, T, x_staged);
-            }
-        }
+        const uint16_t* rows = vision_cuda::has_cached_weight(w.data) ? nullptr : host_bf16_rows(ctx, w);
+        const bool gpu_ok = vision_cuda::linear_bf16(w.data, rows, K, N, x, y, T, x_staged);
         if (gpu_ok) {
             ++ctx.gpu_ops;
             if (bias) {
@@ -1813,6 +1800,56 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
         });
     };
 
+    layer_norm_batch_mt(pool, x.data(), Impl::as_f32(impl_->pre_ln_w, "pre_ln_w"),
+                        Impl::as_f32(impl_->pre_ln_b, "pre_ln_b"),
+                        x.data(), n_patches, H, impl_->eps);
+
+    const auto log_done = [&] {
+        const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        std::fprintf(stderr,
+                     "[glimmer] vision encode: %dx%d -> %dx%d (%dx%d=%d patches, %dx%d=%d tokens) in %.2fs (backend=%s, gpu_ops=%d/%d, threads=%d)\n",
+                     img_w, img_h, out_w, out_h, grid_w, grid_h, n_patches, grid_w / M, grid_h / M, n_patches / (M * M), elapsed_s,
+                     (ctx.gpu_ops == ctx.total_ops && ctx.total_ops > 0) ? "gpu" : simd_level_name(simd_lvl),
+                     ctx.gpu_ops, ctx.total_ops, n_threads);
+    };
+
+#if defined(STRATA_VISION_CUDA)
+    // All layers and the projector on the card in one go; when that does not fit, the loop below does it one operation at a time.
+    if (use_gpu_ && !trace && vision_cuda_env_allowed()) {
+        std::unordered_map<const void*, const RawTensor*> tensors;
+        const auto mat = [&](const RawTensor& w, const float* bias) {
+            tensors[w.data] = &w;
+            return vision_cuda::TowerMatrix{w.data, w.n_in, w.n_out, bias};
+        };
+        std::vector<vision_cuda::TowerLayer> layers;
+        for (const auto& lw : impl_->layers) {
+            layers.push_back({Impl::as_f32(lw.ln1_w, "ln1_w"), Impl::as_f32(lw.ln1_b, "ln1_b"),
+                              Impl::as_f32(lw.ln2_w, "ln2_w"), Impl::as_f32(lw.ln2_b, "ln2_b"),
+                              mat(lw.q_w, Impl::as_f32(lw.q_b, "q_b")), mat(lw.k_w, Impl::as_f32(lw.k_b, "k_b")),
+                              mat(lw.v_w, Impl::as_f32(lw.v_b, "v_b")), mat(lw.out_w, Impl::as_f32(lw.out_b, "out_b")),
+                              mat(lw.ffn_up_w, Impl::as_f32(lw.ffn_up_b, "ffn_up_b")),
+                              mat(lw.ffn_down_w, Impl::as_f32(lw.ffn_down_b, "ffn_down_b"))});
+        }
+        const vision_cuda::TowerView tower{
+            grid_w, grid_h, H, I, n_head, impl_->n_layers, M, impl_->eps, rope_cos.data(), rope_sin.data(),
+            Impl::as_f32(impl_->post_ln_w, "post_ln_w"), Impl::as_f32(impl_->post_ln_b, "post_ln_b"), layers.data(),
+            {mat(impl_->mm0, nullptr), mat(impl_->mm1, nullptr), mat(impl_->mm2, nullptr)}};
+        out.nx = grid_w / M;
+        out.ny = grid_h / M;
+        out.n_tokens = out.nx * out.ny;
+        out.proj_dim = impl_->mm2.n_out;
+        out.emb.resize(static_cast<size_t>(out.n_tokens) * static_cast<size_t>(out.proj_dim));
+        if (vision_cuda::encode_tower(tower, x.data(), out.emb.data(),
+                                      [&](const vision_cuda::TowerMatrix& m) { return host_bf16_rows(ctx, *tensors.at(m.key)); },
+                                      [&] { return ctx.check_cancel(); })) {
+            ctx.gpu_ops = ctx.total_ops = 7 * impl_->n_layers + 3;
+            log_done();
+            return true;
+        }
+        if (ctx.check_cancel()) { err = "cancelled"; return false; }
+    }
+#endif
+
     // 5. Transformer working buffers (reused across all layers)
     std::vector<float> norm(static_cast<size_t>(n_patches) * H);
     std::vector<float> q(static_cast<size_t>(n_patches) * H);
@@ -1822,10 +1859,6 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
     std::vector<float> branch(static_cast<size_t>(n_patches) * H);
     std::vector<float> ffn(static_cast<size_t>(n_patches) * I);
     AlignedF32Buf attn_k_packed, attn_v_packed;
-
-    layer_norm_batch_mt(pool, x.data(), Impl::as_f32(impl_->pre_ln_w, "pre_ln_w"),
-                        Impl::as_f32(impl_->pre_ln_b, "pre_ln_b"),
-                        x.data(), n_patches, H, impl_->eps);
 
     const int mid_layer = impl_->n_layers / 2;
     if (trace) {
@@ -1953,12 +1986,7 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
         trace->proj_out = out.emb;
     }
 
-    const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
-    std::fprintf(stderr,
-                 "[glimmer] vision encode: %dx%d -> %dx%d (%dx%d=%d patches, %dx%d=%d tokens) in %.2fs (backend=%s, gpu_ops=%d/%d, threads=%d)\n",
-                 img_w, img_h, out_w, out_h, grid_w, grid_h, n_patches, nx, ny, n_tok, elapsed_s,
-                 (ctx.gpu_ops == ctx.total_ops && ctx.total_ops > 0) ? "gpu" : simd_level_name(simd_lvl),
-                 ctx.gpu_ops, ctx.total_ops, n_threads);
+    log_done();
     return true;
 }
 
