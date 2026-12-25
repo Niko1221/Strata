@@ -4542,7 +4542,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 bool gate_quantized = false;
                 if (!qsa_gated_q8_done && !qsa_fused_gq) {
                     if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                     // QIL can produce a second layout; LoRA consumers still need the FP32 buffer.
                     static const bool explicit_qil = std::getenv("STRATA_QIL") != nullptr;
                     if (!explicit_qil && native_qsa_enabled()

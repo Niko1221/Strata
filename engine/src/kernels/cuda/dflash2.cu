@@ -25,6 +25,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace strata::kernels {
 namespace {
@@ -73,18 +74,30 @@ __device__ __forceinline__ int df2_xmov_i32(int v) {
 #endif
 }
 
+// Keep the score, token and removal slot on the same lane permutation (#11328).
+// On RDNA2 (gfx103x) the DPP path can repeat the winner instead of retiring it.
+template <int O, typename T>
+__device__ __forceinline__ T df2_topk_peer(T v) {
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__))
+    return __shfl_xor(v, O, 32);
+#else
+    if constexpr (std::is_same_v<T, float>) return s26ts::xmov<O>(v);
+    else return df2_xmov_i32<O>(v);
+#endif
+}
+
 template <int O>
 __device__ __forceinline__ void df2_topk_step(float& bv, int& bi) {
-    const float ov = s26ts::xmov<O>(bv);
-    const int oi = df2_xmov_i32<O>(bi);
+    const float ov = df2_topk_peer<O>(bv);
+    const int oi = df2_topk_peer<O>(bi);
     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
 }
 
 template <int O>
 __device__ __forceinline__ void df2_topk_step3(float& bv, int& bi, int& bp) {
-    const float ov = s26ts::xmov<O>(bv);
-    const int oi = df2_xmov_i32<O>(bi);
-    const int op = df2_xmov_i32<O>(bp);
+    const float ov = df2_topk_peer<O>(bv);
+    const int oi = df2_topk_peer<O>(bi);
+    const int op = df2_topk_peer<O>(bp);
     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; bp = op; }
 }
 

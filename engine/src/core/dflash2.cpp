@@ -604,7 +604,7 @@ const int32_t* Dflash2Drafter::stage_qsa_row(const int32_t* sel_row_dev, int sel
     if (sel_row_dev == nullptr) return nullptr;
     const int n = (sel_cap < 2064) ? sel_cap : 2064;
     if (n <= 0) return nullptr;
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     hipPointerAttribute_t at{};
     const bool known = (hipPointerGetAttributes(&at, sel_row_dev) == cudaSuccess);
     const int pdev = known ? (int) at.device : -1;

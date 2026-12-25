@@ -5736,8 +5736,12 @@ int main(int argc, char** argv) {
                 {"STRATA_HIP_EXP8", "1"},
                 {"STRATA_GR_RDNA", "1"},
                 {"STRATA_ADAPT_OVERLAP", "1"},
+#if !defined(_WIN32)
+                // Windows WDDM RX 6000: omit multi-stream STRATA_SH_STREAM / STRATA_SIDE_MIXER to avoid WDDM
+                // submission overhead & decode stalls (Qwen4 plan A11 / #11304).
                 {"STRATA_SH_STREAM", "1"},
                 {"STRATA_SIDE_MIXER", "2"},
+#endif
                 {"STRATA_ROUTE_WIN", "1"},
                 {"STRATA_B6_MMVQ_ROWS", "1"},
                 {"STRATA_Q80_ROWS1", "1"},
