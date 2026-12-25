@@ -1,6 +1,7 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "conversation_copy.hpp"
 #include <cuda_runtime.h>
 
 #include <array>
@@ -692,5 +693,64 @@ int main() {
     for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {0,1}) for (int experts : {256,512})
         full_session(fmt,mode,experts);
     for (int experts : {256,512}) full_session(3,0,experts);
+    {
+        // Multi-slot (> 2 x 8 MiB) VMM-boundary-straddling H2D/D2H, batched multi-span, and mixed-direction
+        // read-after-write ordering regression check for the HIP double-buffered bounce ring.
+        constexpr size_t kBig = 20u << 20;
+        constexpr size_t kUnalign = 333u << 10;
+        void* d_raw = nullptr;
+        cuda_check(cudaMalloc(&d_raw, kBig + kUnalign + (2u << 20)));
+        uint8_t* d_ptr = static_cast<uint8_t*>(d_raw) + kUnalign;
+        std::vector<uint8_t> src(kBig), dst(kBig, 0);
+        for (size_t i = 0; i < kBig; ++i) src[i] = static_cast<uint8_t>((i * 131u + (i >> 11)) & 0xffu);
+        check(conversation_detail::copy_nonblocking(d_ptr, src.data(), kBig, false) == cudaSuccess,
+              "bounce ring: 20 MiB unaligned H2D");
+        check(conversation_detail::copy_nonblocking(dst.data(), d_ptr, kBig, false) == cudaSuccess,
+              "bounce ring: 20 MiB unaligned D2H");
+        check(src == dst, "bounce ring: 20 MiB unaligned roundtrip byte-exact");
+
+        std::fill(dst.begin(), dst.end(), 0);
+        constexpr size_t kSpan = 320u << 10; // 64 spans = 20 MiB, wraps 2 x 8 MiB ring multiple times
+        constexpr size_t kCount = kBig / kSpan;
+        {
+            conversation_detail::ScopedHipCopyBatch batch;
+            for (size_t i = 0; i < kCount; ++i) {
+                const size_t phys = (i * 17u + 5u) % kCount;
+                check(conversation_detail::copy_nonblocking(
+                          d_ptr + phys * kSpan, src.data() + i * kSpan, kSpan, false) == cudaSuccess,
+                      "bounce batch: shuffled H2D span");
+            }
+            check(batch.flush() == cudaSuccess, "bounce batch: H2D flush");
+        }
+        {
+            conversation_detail::ScopedHipCopyBatch batch;
+            for (size_t i = 0; i < kCount; ++i) {
+                const size_t phys = (i * 17u + 5u) % kCount;
+                check(conversation_detail::copy_nonblocking(
+                          dst.data() + i * kSpan, d_ptr + phys * kSpan, kSpan, false) == cudaSuccess,
+                      "bounce batch: shuffled D2H span");
+            }
+            check(batch.flush() == cudaSuccess, "bounce batch: D2H flush");
+        }
+        check(src == dst, "bounce batch: shuffled 20 MiB multi-span roundtrip byte-exact");
+
+        // Mixed H2D -> D2H -> H2D inside one ScopedHipCopyBatch must preserve exact read-after-write ordering.
+        std::vector<uint8_t> mid(100000, 0), verify_out(100000, 0);
+        {
+            conversation_detail::ScopedHipCopyBatch batch;
+            check(conversation_detail::copy_nonblocking(d_ptr + 123, src.data() + 7, mid.size(), false) == cudaSuccess,
+                  "bounce batch: mixed H2D");
+            check(conversation_detail::copy_nonblocking(mid.data(), d_ptr + 123, mid.size(), false) == cudaSuccess,
+                  "bounce batch: mixed D2H");
+            check(conversation_detail::copy_nonblocking(d_ptr + 500000, mid.data(), mid.size(), false) == cudaSuccess,
+                  "bounce batch: mixed H2D follow-up");
+            check(batch.flush() == cudaSuccess, "bounce batch: mixed flush");
+        }
+        check(conversation_detail::copy_nonblocking(verify_out.data(), d_ptr + 500000, verify_out.size(), false) == cudaSuccess,
+              "bounce batch: mixed readback");
+        check(std::memcmp(verify_out.data(), src.data() + 7, verify_out.size()) == 0,
+              "bounce batch: mixed H2D->D2H->H2D byte-exact");
+        cuda_check(cudaFree(d_raw));
+    }
     std::printf("conversation_snapshot_test: %d checks passed\n",checks);
 }
