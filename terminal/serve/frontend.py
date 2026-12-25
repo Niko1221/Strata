@@ -103,6 +103,8 @@ class ChatTemplate:
             from serve import muse_dialect
             # Muse emits {{ bos_token }} itself; its tokenizer does not auto-prepend it.
             env.globals["bos_token"] = "<|begin_of_text|>"
+            env.filters["muse_exact_text"] = muse_dialect.exact_text
+            self.source = muse_dialect.exact_text_template(self.source)
             flat = muse_dialect.flat_tool_template(self.source)
             if flat is not None:
                 self._muse_flat = env.from_string(flat)

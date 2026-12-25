@@ -36,6 +36,33 @@ _ARGS = re.compile(r"<arguments>(.*?)</arguments>", re.S)
 _XPARAM = re.compile(r"<parameter=([^>\s]+)\s*>(.*?)</parameter>", re.S)
 
 
+# The pack template's `esc`: it breaks every "<|" and the bare media words, so a file that merely contains such text reaches
+# the model changed, and an edit quoting it no longer matches the file.
+_ESC_ALL = """        | replace('<|', '< |')
+        | replace('<image>', '< image>')
+        | replace('<video>', '< video>') -}}"""
+# What the tokenizer reads as structure: the control tokens of the Muse vocabulary. Its other 2033 are <|reserved_special_token_N|>.
+CONTROL = tuple(f"<|{name}|>" for name in (
+    "begin_of_text", "end_of_text", "eom", "eot", "start", "message", "finetune_right_pad", "image_start", "image_end",
+    "vid_start", "vid_end", "vid_frame_separator", "image", "video", "patch")) + ("<|reserved_special_token_",)
+_CONTROL_RE = re.compile("|".join(map(re.escape, CONTROL)))
+
+
+def exact_text(value: str) -> str:
+    """`value` with only real control tokens broken (`<|eot|>` -> `< |eot|>`). An unfinished one at the very end is broken
+    too: the template writes a message's text parts one after the other, and the next part could finish it."""
+    text = _CONTROL_RE.sub(lambda m: "< " + m[0][1:], value)
+    at = text.rfind("<")
+    if at >= 0 and any(t.startswith(text[at:]) for t in CONTROL):
+        text = text[:at] + "< " + text[at + 1:]
+    return text
+
+
+def exact_text_template(source: str) -> str:
+    """The template with `exact_text` as its `esc`; unchanged when its `esc` is not the known one."""
+    return source.replace(_ESC_ALL, "        | muse_exact_text -}}") if source.count(_ESC_ALL) == 1 else source
+
+
 def flat_tool_template(source: str) -> str | None:
     """Adapt the pack's two namespaced examples for requests with only flat tools.
 
