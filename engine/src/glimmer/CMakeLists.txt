@@ -106,6 +106,11 @@ endif()
 
 # ---- Apple Silicon Metal 3/4 Build Branch (M1..M5, ZERO +i8mm flags for M1 safety!) ----
 if(APPLE)
+  set(_glimmer_osx_deploy "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+  if(NOT _glimmer_osx_deploy OR _glimmer_osx_deploy STREQUAL "")
+    set(_glimmer_osx_deploy "15.0")
+  endif()
+
   set(_glimmer_metal_gen_dir "${CMAKE_CURRENT_BINARY_DIR}/metal_gen")
   file(MAKE_DIRECTORY "${_glimmer_metal_gen_dir}")
 
@@ -116,24 +121,24 @@ if(APPLE)
 
   add_custom_command(
     OUTPUT "${_glimmer_metal_quant_air}"
-    COMMAND xcrun -sdk macosx metal -std=metal3.1 -O3
+    COMMAND xcrun -sdk macosx metal -std=metal3.1 -mmacosx-version-min=${_glimmer_osx_deploy} -O3
             -I "${_glimmer_engine_root}/include"
             -c "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_quant.metal"
             -o "${_glimmer_metal_quant_air}"
     DEPENDS
       "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_quant.metal"
       "${_glimmer_engine_root}/include/strata/quant/strata-quant-common.h"
-    COMMENT "Compiling Metal shader glimmer_quant.metal"
+    COMMENT "Compiling Metal shader glimmer_quant.metal (macosx${_glimmer_osx_deploy})"
     VERBATIM
   )
 
   add_custom_command(
     OUTPUT "${_glimmer_metal_ops_air}"
-    COMMAND xcrun -sdk macosx metal -std=metal3.1 -O3
+    COMMAND xcrun -sdk macosx metal -std=metal3.1 -mmacosx-version-min=${_glimmer_osx_deploy} -O3
             -c "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_ops.metal"
             -o "${_glimmer_metal_ops_air}"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders/glimmer_ops.metal"
-    COMMENT "Compiling Metal shader glimmer_ops.metal"
+    COMMENT "Compiling Metal shader glimmer_ops.metal (macosx${_glimmer_osx_deploy})"
     VERBATIM
   )
 
@@ -215,6 +220,15 @@ if(APPLE)
     )
     enable_testing()
     add_test(NAME glimmer_metal_tests COMMAND glimmer_metal_tests)
+
+    add_executable(glimmer_protocol_tests
+      tests/glimmer_protocol_tests.cpp
+    )
+    target_include_directories(glimmer_protocol_tests PRIVATE ${_glimmer_metal_includes})
+    set_target_properties(glimmer_protocol_tests PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    )
+    add_test(NAME glimmer_protocol_tests COMMAND glimmer_protocol_tests)
   endif()
 
   return()
@@ -226,19 +240,21 @@ set(_glimmer_cpu_ffn_srcs
   glimmer_cpu_ffn_base.cpp
   glimmer_cpu_ffn_avx2.cpp
   glimmer_cpu_ffn_avx512.cpp
+  glimmer_vision_avx2.cpp
+  glimmer_vision_avx512.cpp
 )
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x86|i686)$")
   if(MSVC)
-    set_source_files_properties(glimmer_cpu_ffn_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(glimmer_cpu_ffn_avx2.cpp glimmer_vision_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
-      set_source_files_properties(glimmer_cpu_ffn_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni;/clang:-ffp-contract=off")
+      set_source_files_properties(glimmer_cpu_ffn_avx512.cpp glimmer_vision_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/clang:-mavx512vnni;/clang:-ffp-contract=off")
     else()
-      set_source_files_properties(glimmer_cpu_ffn_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+      set_source_files_properties(glimmer_cpu_ffn_avx512.cpp glimmer_vision_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     endif()
   else()
-    set_source_files_properties(glimmer_cpu_ffn_base.cpp glimmer_main.cpp PROPERTIES COMPILE_OPTIONS "-msse4.2;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c;-ffp-contract=off")
-    set_source_files_properties(glimmer_cpu_ffn_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
-    set_source_files_properties(glimmer_cpu_ffn_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=off")
+    set_source_files_properties(glimmer_cpu_ffn_base.cpp glimmer_vision.cpp glimmer_main.cpp PROPERTIES COMPILE_OPTIONS "-msse4.2;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c;-ffp-contract=off")
+    set_source_files_properties(glimmer_cpu_ffn_avx2.cpp glimmer_vision_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
+    set_source_files_properties(glimmer_cpu_ffn_avx512.cpp glimmer_vision_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=off")
   endif()
 endif()
 
@@ -395,6 +411,7 @@ if(STRATA_ENABLE_HIP)
   set(_glimmer_gpu_srcs
     hip/glimmer_hip_engine.cu
     hip/glimmer_hip_quant.cu
+    hip/glimmer_vision_hip.cu
   )
   set_source_files_properties(${_glimmer_gpu_srcs} PROPERTIES LANGUAGE HIP)
 else()
@@ -404,10 +421,15 @@ else()
     CUDA::cublasLt
     Threads::Threads
   )
+  set(_glimmer_volta_srcs
+    glimmer_v70.cu
+    glimmer_tiles70.cu
+  )
   set(_glimmer_gpu_srcs
     glimmer_engine.cu
     nc_kquant_kernels.cu
     glimmer_vision_cuda.cu
+    ${_glimmer_volta_srcs}
   )
 endif()
 if(UNIX AND NOT APPLE)
@@ -439,6 +461,7 @@ target_compile_definitions(strata-glimmer PRIVATE GLIMMER_VERSION="${GLIMMER_VER
 if(STRATA_ENABLE_HIP)
   target_compile_definitions(strata-glimmer PRIVATE
     STRATA_GLIMMER_HIP=1
+    STRATA_VISION_CUDA=1
     $<$<COMPILE_LANGUAGE:HIP>:STRATA_USE_HIP=1>
     ${_glimmer_hipblaslt_def}
     $<$<BOOL:${WIN32}>:_CRT_SECURE_NO_WARNINGS>
@@ -477,12 +500,25 @@ set_target_properties(strata-glimmer PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
 )
 
+if(STRATA_BUILD_TESTS)
+  add_executable(glimmer_protocol_tests
+    tests/glimmer_protocol_tests.cpp
+  )
+  target_include_directories(glimmer_protocol_tests PRIVATE ${_glimmer_includes})
+  set_target_properties(glimmer_protocol_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+  )
+  enable_testing()
+  add_test(NAME glimmer_protocol_tests COMMAND glimmer_protocol_tests)
+endif()
+
 if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
   add_executable(glimmer_unit_tests
     tests/glimmer_unit_tests.cu
     glimmer_vision.cpp
     glimmer_vision_cuda.cu
     nc_kquant_kernels.cu
+    ${_glimmer_volta_srcs}
     ${_glimmer_cpu_ffn_srcs}
   )
   if(COMMAND strata_utf8_manifest)

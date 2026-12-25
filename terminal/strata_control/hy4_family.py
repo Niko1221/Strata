@@ -20,8 +20,9 @@ ARCH = "hy4flash"                     # the run config's "arch"; serve and Contr
 SHAPE = "hy4"                         # the engine component is shape `hy4`: component:strata-hy4 (strata_control/shape_engine.py)
 COMPONENT = "strata-hy4"
 EXE = "strata-hy4.exe" if os.name == "nt" else "strata-hy4"
-TITLE = "Tencent Hy4-Flash"
-BY = "Strata's own quantization of Tencent's model"
+TITLE = "Tencent Hy4.1-Flash"
+BY = "AngelSlim GGUF of Tencent's Hy4.1-Flash (legacy local Hy4.0 .strata packs supported read-only)"
+LEGACY_STRATA = True
 ENGRAM_SECTION4_SHA256 = "176944953bf2b601645d206171964f7fa51b77522ef5dc14ae61b0eb1c803d74"
 ENGRAM_FILE = "Hy4-Flash-Engram-Q8.strata"
 VISION_FILE = "Hy4-Flash-Vision.strata"

@@ -166,7 +166,11 @@ public:
     bool has_eagle_proj() const { return has_eagle_proj_; }
     void reset_long_pool(int prompt_stride = 1);
     bool context_long(const float* taps_dev, int64_t n, int64_t pos0, int stride, std::string& err);
-    void set_qsa_sel(const int32_t* sel_row_dev, int sel_cap) { qsa_sel_row_ = sel_row_dev; qsa_sel_cap_ = sel_cap; }
+    void set_qsa_sel(const int32_t* sel_row_dev, int sel_cap) {
+        qsa_sel_row_ = stage_qsa_row(sel_row_dev, sel_cap);
+        qsa_sel_cap_ = (qsa_sel_row_ == d_qsa_row_ && sel_cap > 2064) ? 2064 : sel_cap;
+    }
+    const int32_t* stage_qsa_row(const int32_t* sel_row_dev, int sel_cap);
     /// Eagle-3 feature-conditioned overlap draft (uses Block-1 saved fn_ + kdraft_/vdraft_ + eagle_proj.weight).
     bool draft_block_eagle(int64_t s_start, const int32_t* prefix_toks, int src_row0, int n_prefix, int n_draft_kv,
                            int32_t* drafts, float* probs, int& n_out, std::string& err);
@@ -389,6 +393,7 @@ private:
     uint16_t* ksparse_all_ = nullptr;
     uint16_t* vsparse_all_ = nullptr;
     int32_t* pos_to_slot_ = nullptr;
+    int32_t* d_qsa_row_ = nullptr;
     int32_t* d_sparse_slots_ = nullptr;
     int32_t* d_nlong_ = nullptr;
     int32_t* d_long_slots_tmp_ = nullptr;

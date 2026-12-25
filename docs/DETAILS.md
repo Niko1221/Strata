@@ -486,6 +486,7 @@ The server listens on `http://127.0.0.1:8080` (`--port` in setup, or edit the ru
 | API | Endpoint |
 | --- | --- |
 | OpenAI Chat Completions (stream and non-stream, tools) | `POST /v1/chat/completions` |
+| OpenAI text completions (stream and non-stream, raw prompt) | `POST /v1/completions` |
 | Anthropic Messages (stream and non-stream, tools) | `POST /v1/messages` |
 | OpenAI Responses (stream and non-stream, tools; stateless, [below](#the-responses-api-and-codex-cli)) | `POST /v1/responses` |
 | Model list and health | `GET /v1/models`, `GET /v1/models/{id}`, `GET /models`, `GET /health` |
@@ -497,6 +498,14 @@ The server listens on `http://127.0.0.1:8080` (`--port` in setup, or edit the ru
 | Request totals in llama-server's metric names | `GET /metrics/prometheus` |
 | The MCP servers, their state and tools ([below](#tools-from-mcp-servers)) | `GET /mcp` |
 | API request monitor ([below](#api-request-monitor)) | `GET /api-monitor`, `GET /api/requests` |
+
+`POST /v1/completions` takes one string `prompt` verbatim, including special tokens, and returns the raw
+continuation in `choices[].text`. It does not apply a chat template or strip thinking tags, whitespace or tool-call
+text. Clients must include any no-think prefix themselves. Automatic answer-room budgets and chat recovery are
+off; an explicit request thinking budget still works when the prompt ends inside `<think>`. Server and shared
+thinking budgets do not apply. `stop`, `echo`, `max_tokens`, token usage and engine end-of-turn tokens still work.
+Only `n=1` and `best_of=1` are supported; token-id prompts, `suffix` and `logprobs` are not supported. With streaming,
+`stream_options: {"include_usage": true}` puts usage in a separate final chunk with `choices: []`.
 
 ```python
 from openai import OpenAI
@@ -513,9 +522,15 @@ print(r.choices[0].message.content)
   has no sample. With an API key, the scraper sends it as a bearer token. Ready-made files are in `docs/monitoring/`:
   `prometheus.yml`, `servicemonitor.yaml` and `grafana-strata.json`.
 - **Metadata.** `/models` and `/v1/models` list only the loaded model: the OpenAI fields (`id`, `object`, `created`,
-  `owned_by`), its context limit (`max_model_len`, `context_length`, `max_context_length`, `meta.n_ctx`), the answer cap
-  (`limit.output` and `meta.llamaswap.max_output_tokens`: the context less the engine's margin, lowered by a smaller
-  `max_tokens` from the app's Chat settings) and its input modalities. `/props` exposes
+  `owned_by`), its context limit (`max_model_len`, `context_length`, `max_context_length`, `meta.n_ctx`), its input
+  modalities and the answer cap (`limit.output` and `meta.llamaswap.max_output_tokens`). The answer cap is the context
+  less the engine's margin, lowered by the app's Chat setting `max_tokens` when it is a positive number, else by the
+  run config's top-level `"max_tokens"` (a server key, kept with the model and never passed to the engine).
+  That cap is also what a request that names none gets, on all three APIs (`/v1/chat/completions`, `/v1/messages`,
+  `/v1/responses`), and `/props` reports it as `n_predict`, so the published number and the applied one are the same.
+  A request with thinking on and no cap of its own gets that cap too, so the `answer_room` rule takes its quarter
+  from that cap rather than from the whole context. The `"max_tokens"` inside a `vision` block is a different key:
+  it caps the tokens of a picture, not the answer. `/props` exposes
   the chat template, context limit, configured generation defaults, model path and engine version. `n_predict: -1` means no
   fixed output cap. `/slots` uses llama.cpp's names (`n_ctx`, `n_prompt_tokens`). `total_slots` is the number of `--batch` slots
   (1 without). These endpoints require the API key when one is configured and never load, unload or restart models.
@@ -563,7 +578,7 @@ applies at the next start. Network, key, MCP and program keys are not editable t
 | `inkling_thinking_budget` | by level | Inkling-2-Mini only: the default thinking budget, in tokens, for a request (and config) that names none. One number for every level; `0` none. Unset: 1,024 at `none` / `minimal`, 2,048 at `low`, 4,096 at `medium`, 8,192 at `high`, 16,384 at `xhigh` / `max`. `STRATA_INKLING_THINKING_BUDGET` in the environment does the same, `STRATA_INKLING_EFFORT` sets the default thinking level (`low`). See [MODELS.md](MODELS.md#inkling-2-mini-thinking-levels). |
 | `inkling_budget_cap` | `true` | Inkling-2-Mini only (#7133): Claude Code's own default request, `thinking.budget_tokens` of exactly 31,999 on `/v1/messages` (level `high`), is held to the default budget of the level it runs at (above): 8,192 tokens at `high`, not 31,999. Every other budget a client sends goes through as it is: any other `budget_tokens`, `reasoning_budget_tokens` and its aliases (`thinking_token_budget`, `thinking_budget`, `thinking_budget_tokens`), a budget with `reasoning_effort` and `max_completion_tokens`; a request's own `0` still means no budget; the run config's own `reasoning_budget_tokens` is not capped. `false` (or `STRATA_INKLING_BUDGET_CAP=0` in the environment) lets Claude Code's default use the full 31,999. The first request that is held prints one `[strata] the client's default thinking budget of ...` line. |
 | `inkling_image_max_mp` | `0.8` on CUDA and CPU, off on HIP, SYCL and Metal | Inkling-2-Mini only: a picture with more megapixels than this is scaled down (same proportions; JPEG stays JPEG, else PNG) before the engine reads it; a picture at or under it, a 1024x768 one for instance, is passed on unchanged (a 1920x1080 screenshot is scaled to about 1190x670). The engine has no GPU picture reader on CUDA: its CPU reader takes about 15 s for 0.25 MP, 1 minute for 0.8 MP, 5.5 minutes for 2 MP and 12 minutes for 3 MP (measured on a 6-core PC, nothing else running), and says nothing meanwhile. One line in the server window names every picture that was scaled. `0` turns the cap off, any number above 0 sets it on every backend. `STRATA_INKLING_IMAGE_MAX_MP` in the environment does the same (the config wins). **Whatever the cap, a request with pictures on the CPU reader is never ended by `engine_silence_s`**: its silence allowance is 3 times the measured time of its pictures plus a minute (at most 3 hours), or your own `engine_silence_s` when that is larger; one line says so. |
-| `answer_room` | on | A request with thinking on, no budget and `max_tokens` of 1,024 or more gets one: thinking is wrapped up when a quarter of the cap (at least 512 tokens) is left. Requests without `max_tokens` get three quarters of the context. `false` turns it off. Clients should not cap the reply far below what the context allows. Inkling-2-Mini keeps the share for any `max_tokens` of 16 or more, thinking or not. |
+| `answer_room` | on | A request with thinking on, no budget and `max_tokens` of 1,024 or more gets one: thinking is wrapped up when a quarter of the cap (at least 512 tokens) is left. A request that names no cap gets three quarters of the cap this server applies for it (the Chat settings', else the run config's `"max_tokens"`, else the context). `false` turns it off. Clients should not cap the reply far below what the context allows. Inkling-2-Mini keeps the share for any `max_tokens` of 16 or more, thinking or not. |
 | `reasoning_close_retry` | off | Closes the thinking once and continues when a reply ended inside its thinking with no answer and no tool call (#1053). |
 | `think_eos_ban` | off | Reactively recovers when a turn hits a stop token (`<|im_end|>`, `<|endoftext|>`) mid-thinking with no answer and no pending tool call (#5839, #9245): steps one token with all valid stop-token IDs banned (`logit_bias: -100`, up to 16 times per reply) and resumes the turn unbiased. Normal turns stay single-pass with no bias and no extra prefill. Applies on engines reporting `logit_bias=1` (CUDA, HIP, Metal, single-slot and `--batch`, with or without drafting); no-op otherwise. |
 | `reasoning_loop_recovery` | off | `"stop"` ends, `"recover"` (or `true`) restarts once, a reply whose reasoning repeats whole passages. Checked every 512 output tokens. It can mistake repeated useful code for a loop, so keep the answer quality alongside the completion rate when testing it (#728). |
@@ -578,6 +593,8 @@ applies at the next start. Network, key, MCP and program keys are not editable t
 | `prevent_sleep` | off | Windows only: keeps the PC awake while a request runs or waits (`SetThreadExecutionState`). On Linux and macOS one startup line says it does nothing. |
 | `sampling` | the model card | Defaults for requests that leave sampling fields out, for example `{"temperature": 1.0, "top_p": 0.95, "top_k": 20}`. |
 | `aliases` | none | Extra model names listed in `/v1/models`, like llama-server's `--alias`. Any other name is still served. |
+| `max_tokens` | none | The answer cap, in tokens, for a request that names none: the number `/v1/models` publishes as `limit.output` and `/props` reports as `n_predict`, and the number such a request gets on all three APIs. A positive Chat setting from the web app wins over it; a request's own `max_tokens`, `max_completion_tokens` or `max_output_tokens` wins over both. A cap above the context room changes nothing. Anything but a positive whole number stops the server at start, so a typo does not vanish. Not passed to the engine: it has no default output cap. The `"max_tokens"` inside a `vision` block is another key and caps a picture's tokens. |
+| `opencc` | off | Opt-in Simplified↔Traditional Chinese streaming output filter via OpenCC (e.g. `"s2tw"`, `"s2twp"`, `"s2t"`, `"s2hk"`, `"tw2s"`, or a `.json` config path; also `--opencc` on the server command line, `STRATA_OPENCC`, or `serve/server_parts/opencc.txt`). Uses system `libopencc` or the Python `opencc` package when installed, leaving tool execution arguments, paths, commands, URLs and raw `/v1/completions` untouched while converting streamed prose, reasoning and user-facing tool dialog display fields (`question`, `header`, `label`, `description`, `title`, `hint`, `summary`, `message`, `prompt`). |
 | `fit_max_tokens` | `true` | A request whose `max_tokens` runs past the context gets it shortened to the room left. `false` (or `--no-fit-max-tokens`) returns 400 instead. A prompt that leaves no room is always refused. |
 | `engine_ready_s` | `900` | How long the engine may start without a sign of life, in seconds (`STRATA_ENGINE_READY_S` in the environment does the same; `0` = wait forever). A sign of life is a new line in the engine log or more bytes read from disk by the engine, and each one gives it another full period, so a big model read from a slow hard disk is not ended after 15 minutes while it is still loading; an engine that goes quiet for this long is ended (`the engine did not report READY within ... s`). The whole start ends after 2 hours (or 4 times this number if that is longer) whatever it prints. A start from the Terminal gives a model above 40 GB more (about 8 s per GB, at most 30 minutes) by writing this key into its run config. |
 | `engine_silence_s` | `300` | Ends the engine after this many seconds without a line during a request (`0` = wait forever). While a prompt is read, each chunk may take three times the previous one's time. |
@@ -1420,6 +1437,17 @@ that wins in both directions: `STRATA_SM75_IL`, `STRATA_SM75_EXP`, `STRATA_GR_UP
 Options that change answers stay separate: `STRATA_SELECT_SIMT=1|2`, `STRATA_PA_V2T=1`, `STRATA_PF_FUSED=1 STRATA_PF_FUSED_SM75=1`
 (Q2_0 pack, 7.5 card only), `STRATA_PF_FUSED_Q2N=1` (the native Q2_0 pack's prompt experts on sm_80+, below) and
 `STRATA_BF16_TC=1` with `STRATA_XN_F16`.
+
+### Q3_K and Q2_K prompt experts on NVIDIA and AMD
+
+In a CUDA or HIP `q4_lite` build, set `STRATA_EXPERT_I8_KQUANTS=1` to let the tiled int8 prompt kernels handle
+Q3_K gate/up or down weights at 2,048 hidden and 512 expert features, or `STRATA_EXPERT_I8_KQUANTS=2` to enable
+both Q3_K and Q2_K. This can change answers. Leave the variable unset or set it to `0` to keep the previous path.
+Other values also leave it off.
+
+Both projections must be supported. The usual prompt routing and Q4_K down restrictions still apply.
+`STRATA_EXPERT_I8=0`, `STRATA_Q4_OPT=0` and exact modes disable this path. Q3_K and Q2_K use tiles 2 to 4 as
+shared memory allows, even when you request tile 5 or 8.
 
 ### Adaptive split top-k on Ada and 68-SM Ampere (opt-in)
 

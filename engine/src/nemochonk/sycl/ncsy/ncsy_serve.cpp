@@ -2,7 +2,9 @@
 #include "ncsy_serve.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <deque>
 #include <iostream>
@@ -12,6 +14,26 @@
 namespace ncsy {
 
 namespace {
+
+uint64_t ncsy_random_seed() {
+    static std::atomic<uint64_t> counter{0};
+    uint64_t x = 0;
+    try {
+        std::random_device rd;
+        x = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    } catch (...) {
+        x = 0x9e3779b97f4a7c15ULL;
+    }
+    const uint64_t t = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    const uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed) + 1;
+    x ^= t ^ (seq * 0x9e3779b97f4a7c15ULL);
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
 
 struct Ckpt {
     std::vector<int> toks;      // tokens covered by the state (size == past)
@@ -198,7 +220,8 @@ int run_serve(Engine& e, const ServeOpts& so) {
             int max_new = std::max(0, std::atoi(mn.c_str()));
             float temp = 0.f, top_p = 1.f, min_p = 0.005f;
             int top_k = 0;
-            uint64_t seed = 42;
+            uint64_t seed = 0;
+            bool has_seed = false;
             bool prefill_only = false, has_img = false;
             std::string tok, csv;
             while (iss >> tok) {
@@ -209,7 +232,11 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 else if (k == "top_p") top_p = static_cast<float>(std::atof(v.c_str()));
                 else if (k == "min_p") min_p = static_cast<float>(std::atof(v.c_str()));
                 else if (k == "top_k") top_k = std::atoi(v.c_str());
-                else if (k == "seed") seed = static_cast<uint64_t>(std::strtoull(v.c_str(), nullptr, 10));
+                else if (k == "seed" && !v.empty()) {
+                    char* endp = nullptr;
+                    const unsigned long long uv = std::strtoull(v.c_str(), &endp, 10);
+                    if (endp != v.c_str() && *endp == '\0') { seed = static_cast<uint64_t>(uv); has_seed = true; }
+                }
                 else if (k == "prefill") prefill_only = std::atoi(v.c_str()) != 0;
                 else if (k == "image") has_img = true;
                 // predict= (a draft source of the verify loop in the CUDA engine) is ignored: this engine does not draft
@@ -235,7 +262,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
             }
             if (has_img) { std::printf("ERR images_not_enabled\n"); std::fflush(stdout); continue; }
             if (static_cast<int>(ids.size()) >= e.o.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
-            std::mt19937_64 rng(seed);
+            std::mt19937_64 rng(has_seed ? seed : ncsy_random_seed());
             const long h0 = e.n_hit, m0 = e.n_miss;
 
             // ---- choose the checkpoint to resume from ----
@@ -279,7 +306,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
             const int first_cell = std::max(0, (n - 1) - e.mtp.W_mtp);
             float ro_a[3];
             if (use_spec_req) {
-                for (int s = 0; s < 3; ++s) ro_a[s] = static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(e.hostf("wide_residual_readout.read_logit", s)))));
+                for (int s = 0; s < 3; ++s) ro_a[s] = e.hc_read("wide_residual_readout.read_logit", s);
             }
             const bool pp_borrowed = e.pp_borrow_begin(n - reused);
             int o = reused;
@@ -342,9 +369,12 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 if (next == 2) finish = "stop";
                 std::vector<int32_t> em;
                 bool stop = (next == 2);
-                while (!stop && gen_cnt < max_new && e.past + MtpState::HIST_SLOTS < e.o.max_ctx) {
+                // The first token already counts toward the remaining context.
+                // Let mtp_spec_cycle shorten the last window to fit (#10605).
+                const int limit = std::min(max_new, e.o.max_ctx - n);
+                while (!stop && gen_cnt < limit) {
                     if (stop_req()) { finish = "stopped"; break; }
-                    const int budget = max_new - gen_cnt;
+                    const int budget = limit - gen_cnt;
                     mtp_spec_cycle(e, next, budget, em, stop);
                     for (int32_t tk : em) {
                         live.push_back(next);

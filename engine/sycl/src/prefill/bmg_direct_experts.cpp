@@ -229,6 +229,81 @@ inline void iq4_gate_block(const Expert& e, const uint8_t* matrix, int feature, 
     }
 }
 
+// A subgroup projects 16 adjacent features. Each lane needs one 256-value
+// block. Reuse both Q2_K planes four times and the Q3_K sign plane eight
+// times, without first materializing the expanded FP16 matrices.
+template<int Type, int Tiles>
+inline void k_gate_block(const Expert& e, const uint8_t* matrix, int feature, int token, int k,
+                         cute::intel::float8 (&acc)[Tiles]) {
+    using namespace cute::intel;
+    static_assert(Type == 10 || Type == 11);
+    constexpr bool q3 = Type == 11;
+    constexpr int bytes = q3 ? 110 : 84;
+    const auto* block = matrix + (feature * 8 + k / 256) * bytes;
+    const auto* scales = block + (q3 ? 96 : 0);
+    const auto read_half = [](const uint8_t* p) {
+        return float(sycl::bit_cast<sycl::half>(*reinterpret_cast<const uint16_t*>(p)));
+    };
+    const float base = read_half(block + (q3 ? 108 : 80));
+    const float minimum = q3 ? 0.f : read_half(block + 82);
+    // Q3_K has a two-byte block alignment, even in a fully aligned expert.
+    auto plane = [](const uint8_t* src) {
+        sycl::ushort16 data;
+        data.load(0, sycl::address_space_cast<sycl::access::address_space::global_space,
+                  sycl::access::decorated::no>(reinterpret_cast<const uint16_t*>(src)));
+        return sycl::bit_cast<sycl::uint8>(data);
+    };
+    sycl::uint8 sign;
+    if constexpr (q3) sign = plane(block);
+    for (int bank = 0; bank < 2; ++bank) {
+        const auto bits = plane(block + (q3 ? 32 : 16) + 32 * bank);
+#pragma unroll
+        for (int level = 0; level < 4; ++level) {
+            const int pair = bank * 4 + level;
+            auto unpack = (bits >> (level * 2)) & 0x03030303u;
+            if constexpr (q3) unpack |= ((sign >> pair) & 0x01010101u) << 2;
+            int8 operand[2];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int band = 2 * pair + j;
+                const int pos = j * 4;
+                const sycl::uint4 words(unpack[pos], unpack[pos + 1], unpack[pos + 2], unpack[pos + 3]);
+                const auto vals = sycl::bit_cast<sycl::uchar16>(words).convert<float>();
+                if constexpr (q3) {
+                    const int lo = (scales[band % 8] >> (4 * bank)) & 15;
+                    const int hi = (scales[8 + (band % 4)] >> (2 * (band / 4))) & 3;
+                    const float d = base * (lo + 16 * hi - 32);
+                    operand[j] = sycl::bit_cast<int8>((d * (vals - 4.f)).convert<sycl::half>());
+                } else {
+                    const float d = base * (scales[band] & 15);
+                    const float m = minimum * (scales[band] >> 4);
+                    operand[j] = sycl::bit_cast<int8>((d * vals - m).convert<sycl::half>());
+                }
+            }
+            auto project = [&]<int Count>(int first) {
+                coord_t ac{};
+                ac[0] = k + 32 * pair;
+                ac[1] = token + first * 8;
+                short8 x[2][Count];
+                cute::detail::XeSubgroup2DBlockLoad<2, 16, 8 * Count, 2>{}(
+                    e.x, 4096, e.rows, 4096, ac, reinterpret_cast<uint16_t*>(x));
+                using Dot = cute::XE_8x16x16_F32F16F16F32_TT;
+#pragma unroll
+                for (int j = 0; j < Count; ++j) {
+                    auto& out = acc[first + j];
+                    Dot::fma(out, x[0][j], operand[0], out);
+                    Dot::fma(out, x[1][j], operand[1], out);
+                }
+            };
+            if constexpr (Tiles <= 4) project.template operator()<Tiles>(0);
+            else {
+                project.template operator()<4>(0);
+                project.template operator()<Tiles - 4>(4);
+            }
+        }
+    }
+}
+
 // Two adjacent 32-value Q4_K bands occupy the low and high nibbles of
 // the same bytes. Load them once and preserve all four ordered DPAS steps.
 template<int Tiles>
@@ -342,17 +417,38 @@ inline void q4_down_project(const Expert& e, int first_feature, int token, int k
 }
 #endif
 
+// Only the packed Q2_K and Q3_K route selects this descriptor access.
+struct PanelBatch : Batch {};
+
+// A run-time subscript on either captured array materializes a private
+// copy of the entire descriptor table. Use fixed indices at each of the
+// four decisions and only return the one expert that owns this row tile.
+template<int Begin = 0, int End = 16>
+inline Expert panel_expert(const Batch& b, const int (&starts)[16], int& tile) {
+    if constexpr (End - Begin == 1) {
+        tile -= starts[Begin];
+        return b.experts[Begin];
+    } else {
+        constexpr int mid = (Begin + End) / 2;
+        if (b.count <= mid || tile < starts[mid])
+            return panel_expert<Begin, mid>(b, starts, tile);
+        return panel_expert<mid, End>(b, starts, tile);
+    }
+}
+
 // Each lane projects one compressed weight row. Gate and up pair across
 // adjacent lanes or subgroups, retaining the reference GEMM's K partials and FP32 addition order.
 template <int Type, int Tiles, bool Parallel, bool Table, int Parts = 0, bool BlockRead = false, typename Work = Batch, bool Gate = (Type != 42 && Type != 12), bool KPair = false>
 void multiply(sycl::queue &q, const Work &batch) {
-    constexpr bool block_gate = BlockRead && Type == 23;
-    constexpr bool lite = Type == 23 || Type == 12 || Type == 13 || Type == 14;
+    constexpr bool block_gate = BlockRead && (Type == 23 || Type == 10 || Type == 11);
+    constexpr bool lite = Type == 10 || Type == 11 || Type == 23 || Type == 12 || Type == 13 || Type == 14;
     constexpr bool gu = Gate;
     constexpr int embd = lite ? 2048 : 2560, hidden = lite ? 512 : 640;
     constexpr int inner = gu ? embd : hidden, width = gu ? 2 * hidden : embd;
     constexpr int parts = Parts ? Parts : lite ? (gu ? 8 : 4) : (gu ? 4 : 1);
-    constexpr int rowbytes = Type == 23 ? inner / 256 * sizeof(block_iq4_xs) :
+    constexpr int rowbytes = Type == 10 ? inner / 256 * 84 :
+                             Type == 11 ? inner / 256 * 110 :
+                             Type == 23 ? inner / 256 * sizeof(block_iq4_xs) :
                              Type == 12 ? inner / 256 * sizeof(block_q4_K) :
                              Type == 13 ? inner / 256 * sizeof(block_q5_K) :
                              Type == 14 ? inner / 256 * sizeof(block_q6_K) :
@@ -384,19 +480,29 @@ void multiply(sycl::queue &q, const Work &batch) {
                              int sid = sg.get_group_linear_id(), lane = sg.get_local_linear_id();
                              const int start_tile = Parallel ? int(it.get_group(0)) : int(it.get_group(0)) * subgroups + sid;
                              auto run_tile = [&](int tile) {
-                             int ft = tile % (width / 16), tt = tile / (width / 16), ei = 0;
-                             int token;
+                             const int ft = tile % (width / 16);
+                             int tt = tile / (width / 16), token;
                              if constexpr (std::is_same_v<Work, DeviceBatch>) {
                                  if (tt >= *batch.tile_count) return;
-                                 const auto work = batch.tiles[tt];
-                                 ei = work.expert;
-                                 token = work.row;
-                             } else {
-                                 while (ei + 1 < batch.count && off[ei + 1] <= tt) ++ei;
-                                 token = (tt - off[ei]) * 8 * Tiles;
                              }
-                             using SelectedExpert = std::conditional_t<BlockRead, const Expert, const Expert&>;
-                             SelectedExpert e = batch.experts[ei];
+                             constexpr bool fixed = std::is_same_v<Work, PanelBatch>;
+                             using SelectedExpert = std::conditional_t<BlockRead || fixed, const Expert, const Expert&>;
+                             SelectedExpert e = [&]() -> SelectedExpert {
+                                 if constexpr (std::is_same_v<Work, DeviceBatch>) {
+                                     const auto work = batch.tiles[tt];
+                                     token = work.row;
+                                     return batch.experts[work.expert];
+                                 } else if constexpr (fixed) {
+                                     const Expert selected = panel_expert(batch, off, tt);
+                                     token = tt * 8 * Tiles;
+                                     return selected;
+                                 } else {
+                                     int ei = 0;
+                                     while (ei + 1 < batch.count && off[ei + 1] <= tt) ++ei;
+                                     token = (tt - off[ei]) * 8 * Tiles;
+                                     return batch.experts[ei];
+                                 }
+                             }();
                              int feature = ft * 16 + lane;
                              const bool up = block_gate ? (ft & 1) : (feature & 1);
                              const int output = block_gate ? ft / 2 * 16 + lane : feature / 2;
@@ -443,7 +549,9 @@ void multiply(sycl::queue &q, const Work &batch) {
                                      }
                                  } else {
                                      for (int k = part * span; k < (part + 1) * span; k += step) {
-                                         if constexpr (block_gate) {
+                                         if constexpr (block_gate && (Type == 10 || Type == 11)) {
+                                             k_gate_block<Type>(e, matrix, output, token, k, acc);
+                                         } else if constexpr (block_gate) {
                                              iq4_gate_block<Tiles>(e, matrix, output, lane, token, k, acc);
                                          } else if constexpr (BlockRead) {
                                              static_assert(Type == 12);
@@ -631,7 +739,8 @@ static int qwen4_gate_tiles_per_wave(const sycl::device& device) {
 
 // The reference FP16 GEMM changes split-K at 32 and 64 expert rows. Keep
 // uniform row classes in each submission and sum its FP32 partials in order.
-template<int Type, bool BlockRead = false> void multiply_qwen4(sycl::queue& q, const Batch& b, int reference_rows) {
+template<int Type, bool BlockRead = false, class Work>
+void multiply_qwen4(sycl::queue& q, const Work& b, int reference_rows) {
     constexpr int small_parts = Type == 23 ? 8 : 4;
     const int rows = reference_rows ? reference_rows : b.experts[0].rows;
     // Small gate/up batches leave much of the device idle. Give each of the
@@ -711,6 +820,33 @@ void down_qwen4(sycl::queue &q, const Batch &b, int reference_rows) {
         }
     }
     multiply_qwen4<12, true>(q, b, reference_rows);
+}
+
+// The reference panel length controls partition count, even for merged
+// panels. The 48-row gate tile keeps the descriptor in registers on Xe2.
+template <int Type>
+static void gate_panels(sycl::queue& q, const PanelBatch& b, int rows) {
+    static_assert(Type == 10 || Type == 11);
+    if (rows <= 32) multiply<Type, 4, false, false, 8, true>(q, b);
+    else if (rows <= 64) multiply<Type, 6, false, false, 4, true>(q, b);
+    else multiply<Type, 6, false, false, 2, true>(q, b);
+}
+void gate_kq(sycl::queue& q, const Batch& b, int type, int rows) {
+    if (type == 10) gate_panels<10>(q, PanelBatch{b}, rows);
+    else gate_panels<11>(q, PanelBatch{b}, rows);
+}
+void down_kq(sycl::queue& q, const Batch& b, int type, int rows) {
+    const PanelBatch panels{b};
+    if (type == 12) {
+        for (int i = 0; i < b.count; ++i) {
+            if (reinterpret_cast<uintptr_t>(b.experts[i].down) % 64 != 0)
+                return multiply_qwen4<12>(q, panels, rows);
+        }
+        return multiply_qwen4<12, true>(q, panels, rows);
+    }
+    if (rows <= 32) multiply<23, 4, false, false, 4, false, PanelBatch, false>(q, panels);
+    else if (rows <= 64) multiply<23, 4, false, false, 2, false, PanelBatch, false>(q, panels);
+    else multiply<23, 8, false, false, 1, false, PanelBatch, false>(q, panels);
 }
 DeviceBatch group_qwen4(sycl::queue& q, const Qwen4Blobs& blobs, size_t up_offset, size_t down_offset,
                    const int32_t* ids, const uint16_t* input, uint16_t* sorted_input, uint16_t* hidden,

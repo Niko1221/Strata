@@ -140,20 +140,20 @@ int main() {
     check(inactive_bound == 1677, "inactive file cache counts", inactive_bound * page);
     check(file_bound == 827, "speculative file pages counted once", file_bound * page);
     check(no_file_credit == 10, "no file pages left to credit", no_file_credit * page);
-    // A 16 GB Mac with about 1 GB of speculative pages already included in its free count (zero add-back: HY4 / ADDBACK=0).
+    // A 16 GB Mac with about 1 GB of speculative pages already included in its free count (zero add-back: ADDBACK=0 / refill).
     const double avail16 = mac_available_pages(366211, 0, 122071, 61036, 244141) * page;
     ArenaMem m16_avail = m16;
     m16_avail.from_avail = true;
     check(!arena_grow(m16_avail, avail16, 1.5 * kGB), "FROM_AVAIL (zero add-back): the next step would cross the 7.5 GB reserve", avail16);
-    // Under #7849's default 2.5 GB floor on a 16 GB Mac (zero add-back), 1 GB of speculative pages in 2.5 GB free drops 4.00 GB -> 3.00 GB and refuses the step.
+    // With zero GPU reserve on a 16 GB Mac (zero add-back), 1 GB of speculative pages in 2.5 GB free drops 4.00 GB -> 3.00 GB and refuses the step.
     const double avail16_floor = mac_available_pages(152588, 0, 61036, 61036, 91554) * page;
-    check(!arena_grow(m16, avail16_floor, 1.5 * kGB), "default < 64 GB floor (zero add-back): the next step would cross the 2.5 GB reserve", avail16_floor);
-    // With #7849's default add-back (unfilled includes the 1536 MiB step), 1 GB of speculative pages drops ~8.00 -> ~7.00 GB and ~3.00 -> ~2.00 GB and refuses both steps.
+    check(!arena_grow(m16, avail16_floor, 1.5 * kGB), "< 64 GB floor with zero GPU reserve (zero add-back): the next step would cross the 2.5 GB reserve", avail16_floor);
+    // With #7849's default add-back (unfilled includes the 1536 MiB step) and zero GPU reserve, 1 GB of speculative pages drops ~8.00 -> ~7.00 GB and ~3.00 -> ~2.00 GB and refuses both steps.
     constexpr double step_1536m = (double) (1536ull << 20);
     const double avail16_ab = mac_available_pages(305176, 0, 122071, 61036, 244141) * page;
     check(!arena_grow(m16_avail, avail16_ab, step_1536m, step_1536m), "FROM_AVAIL (default add-back): the next step would cross the 7.5 GB reserve", avail16_ab);
     const double avail16_floor_ab = mac_available_pages(91553, 0, 61036, 61036, 91554) * page;
-    check(!arena_grow(m16, avail16_floor_ab, step_1536m, step_1536m), "default < 64 GB floor (default add-back): the next step would cross the 2.5 GB reserve", avail16_floor_ab);
+    check(!arena_grow(m16, avail16_floor_ab, step_1536m, step_1536m), "< 64 GB floor with zero GPU reserve (default add-back): the next step would cross the 2.5 GB reserve", avail16_floor_ab);
     // #7849: a 32 GB M1 Max, Qwen4 UD-Q4_K_XL (24.7 GB of experts): 34.4 GB RAM, 26.8 GB working set, 6.58 GB held before the arena
     {
         ArenaMem m1{34.4 * kGB, 26.8 * kGB, 3.23 * kGB, 12.3 * kGB};
@@ -176,6 +176,35 @@ int main() {
         const size_t ext = arena_fill_plan(m1, c2.data(), c2.size(), 1.6 * kGB,
                                            [](double f) { return 2.86 * kGB - (f >= 8.0 * kGB ? 5.0 * kGB : 0.0); }, 19.2 * kGB);
         check(ext < c2.size() && ext * 1.6e6 >= 8.0 * kGB && ext * 1.6e6 < 11.0 * kGB, "another program takes the memory meanwhile: the fill stops a step later", ext * 1.6e6);
+    }
+    // #11259: 32 GiB Apple Silicon Mac with --vram-reserve-mib 2048 (2.15 GB): WindowServer/WebKit share the
+    // 26.8 GB recommendedMaxWorkingSetSize ceiling, so gpu_reserve must reduce footprint_cap, arena_budget, and
+    // arena_grow's stop floor so total accelerator memory never hits 99.9% of working_set.
+    {
+        ArenaMem m6{34.4 * kGB, 26.8 * kGB, 5.22 * kGB, 23.6 * kGB};
+        m6.proc_footprint = 5.19 * kGB;
+        m6.gpu_reserve = 2048.0 * 1048576.0;   // 2.147 GB (--vram-reserve-mib 2048)
+        check(std::fabs(footprint_cap(m6) - (26.8 * kGB - m6.gpu_reserve)) < 1e6,
+              "M6 32 GB with 2048 MiB reserve: footprint cap leaves 2 GiB below working set", footprint_cap(m6));
+        const double b6 = arena_budget(m6);
+        check(b6 <= (26.8 * kGB - m6.gpu_reserve - 5.22 * kGB - 1.0 * kGB) + 1e6,
+              "M6 32 GB with 2048 MiB reserve: arena leaves reserve + 1 GB Metal headroom", b6);
+        const FootprintPlan fp6 = footprint_plan(m6, b6);
+        check(!fp6.over() && fp6.total <= 26.8 * kGB - m6.gpu_reserve - 0.5 * kGB + 1e6,
+              "M6 32 GB with 2048 MiB reserve: planned total stays >= 2.65 GB below IOGPU max", fp6.total);
+        check(!arena_grow(m6, 2.0 * kGB, 1.5 * kGB, 3.0 * kGB),
+              "M6 32 GB with 2048 MiB reserve: stepped fill stops before available drops below reserve", 2.0 * kGB);
+        check(arena_grow(m6, 4.5 * kGB, 1.5 * kGB, 0.0),
+              "M6 32 GB with 2048 MiB reserve: stepped fill proceeds when headroom exceeds reserve + PLE", 4.5 * kGB);
+        // Stepped refill (zero add-back) with #11259's 2 GiB GPU reserve: counting 32768 speculative pages once lowers
+        // available memory from 4.70 GB to 4.16 GB, leaving 2.55 GB after a 1536 MiB step (< 2.65 GB reserve + PLE, >= 2.50 GB without reserve).
+        ArenaMem refill = m16;
+        refill.gpu_reserve = 2.0 * 1073741824.0;
+        const double refill_avail = mac_available_pages(196608, 0, 57344, 32768, 90112) * page;
+        check(!arena_grow(refill, refill_avail, step_1536m, 0.0),
+              "16 GB refill with 2 GiB GPU reserve: stops before crossing reserve + PLE", refill_avail);
+        check(arena_grow(m16, refill_avail, step_1536m, 0.0),
+              "16 GB refill with zero GPU reserve: same step fits above 2.5 GB floor", refill_avail);
     }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

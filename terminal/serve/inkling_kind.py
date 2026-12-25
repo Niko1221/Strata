@@ -270,7 +270,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     # Propagate 2..4 GPU selection (`cfg["gpu"]` or `gpu_roles`) into Main-first `--gpus` and `--layer-split` (#6592, #6631).
     # child_env() exposes GPUs in Helper..Main order, so local ordinal N-1 is Main and 0..N-2 are Helpers;
     # strata-inkling puts gpu_ids[0] as primary GPU, so pass Main first (`1,0`, `2,0,1`, `3,0,1,2`).
-    from serve.server_parts.engines import gpu_list
+    from serve.server_parts.engines import gpu_list, layer_split_value
     n_gpus = len(gpu_list(cfg))
     is_cuda = cfg.get("backend") not in ("hip", "sycl", "metal", "cpu")
     mine_flags = {str(a) for a in (mine or ()) if str(a).startswith("--")}
@@ -283,8 +283,27 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             at = args.index("--gpus")
             if at + 1 < len(args) and "," not in str(args[at + 1]):
                 args[at + 1] = local_spec
-        if is_cuda and "--layer-split" not in args and "--ep-split" not in args:
-            args += ["--layer-split", str(cfg["layer_split"]) if cfg.get("layer_split") else "auto"]
+        split = layer_split_value(cfg)
+        # setup writes `--layer-split auto` into "args": a "layer_split" set later wins over it, the person's own flag stays
+        if split != "auto" and "--layer-split" not in mine_flags and [b for a, b in zip(args, args[1:]) if a == "--layer-split"][-1:] == ["auto"]:
+            args = _strip_flag(args, "--layer-split")
+        if "--layer-split" not in args and "--ep-split" not in args:
+            if split != "auto":
+                # #6809: "layer_split" is the first layer of each later GPU, the engine wants the number of layers of every GPU (anything else = auto, without a word)
+                layers = int((probe(exe, args, cfg) or {}).get("layers") or 0)
+                starts = [0, *map(int, split.split(",")), layers]
+                counts = [b - a for a, b in zip(starts, starts[1:])]
+                if is_cuda and n_gpus <= max_g and counts[-1] > 0:
+                    split = ",".join(map(str, counts))
+                else:
+                    if announce and not exe and is_cuda and n_gpus <= max_g:      # `strata serve --plan`: no engine to ask
+                        print(f'[strata] "layer_split": {split} is turned into layers per card when the server starts (the engine gives the layer count then); here it is "auto"', flush=True)
+                    elif announce:
+                        print(f'[strata] "layer_split": {split} is not used: only the CUDA engine splits the layers, over 2 to 4 cards, and every number must be '
+                              f"below the model's layer count ({layers or 'not known: the engine did not say'})", flush=True)
+                    split = "auto"
+            if is_cuda:
+                args += ["--layer-split", split]
         # Drop single-GPU expert caps when running multi-GPU unless the user explicitly pinned them in user_args.
         if "--vram-experts-gb" not in mine_flags:
             args = _strip_flag(args, "--vram-experts-gb")
@@ -325,6 +344,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     args = fit_vision_reader(args, cfg, info, announce)
     args = slot_cache_args(args, cfg, exe, announce)
     args = conversation_cache_args(args, cfg, exe, announce)
+    # #11095 / #11110: shape engines do not accept --prompt-cache-spread.
+    args = [a for a in args if a != "--prompt-cache-spread"]
     return args
 
 

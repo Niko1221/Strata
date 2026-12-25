@@ -28,6 +28,21 @@
 ## Modelos
 
 <details>
+<summary><img src="../media/models/deepseek.svg" width="22" alt="" align="middle"> &nbsp;<b>DeepSeek-V4.1-Flash-1214</b></summary>
+
+| Proveedor | Opciones |
+| --- | --- |
+| **ISTA-DASLab · GSQ-RCO** | IQ1\_S (1.50 bpw, 96.71 GiB), IQ1\_M (1.75 bpw, 112.73 GiB), IQ2\_XXS (2.00 bpw, 129.27 GiB) |
+
+Archivos integrados: **borrador MoE DSpark-3** (7.92 GiB, activado de forma adaptativa por defecto), **tabla Engram** (IQ4\_NL GGUF 103.0 GiB, Q8\_0 GGUF o safetensors MXFP8 oficiales 1214 de 189.1 GiB) y **Vision** (`mmproj-Q8_0` 0.48 GiB / `mmproj-BF16` 0.91 GiB).
+
+Se ejecuta directamente desde GGUF en **tarjetas gráficas de 12 GiB o más** en NVIDIA, AMD, Intel Arc y Apple Silicon con desbordamiento automático a RAM y un pool de expertos calientes en VRAM.
+
+[Ficha del modelo DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) · [ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)
+
+</details>
+
+<details>
 <summary><img src="../media/models/meta.svg" width="22" alt="" align="middle"> &nbsp;<b>Meta Muse-Glimmer 1.5 30B</b></summary>
 
 | Proveedor | Opciones |
@@ -161,7 +176,7 @@ SQ-20 está pensado para una tarjeta gráfica de 24 GiB, SQ-15 para 16 GiB y SQ-
 
 Instala la aplicación, elige un modelo y empieza a chatear. Hay un instalador por sistema. En el primer arranque, la aplicación descarga el motor para tu tarjeta gráfica. [Ayuda con el instalador](../INSTALL.md#the-app).
 
-<sub>Archivos: `Strata-0.2.38-windows-x64-setup.exe` · `Strata-0.2.38-linux-x86_64.AppImage` · `Strata-0.2.38-macos-arm64.dmg`</sub>
+<sub>Archivos: `Strata-0.2.43-windows-x64-setup.exe` · `Strata-0.2.43-linux-x86_64.AppImage` · `Strata-0.2.43-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="../media/app-chat.png" width="900" alt="Aplicación de escritorio de Strata con un chat y una vista previa del código en vivo, una junto a otra">

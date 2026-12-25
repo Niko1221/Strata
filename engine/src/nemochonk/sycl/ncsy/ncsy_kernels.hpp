@@ -456,7 +456,7 @@ inline void gemv_bf16_mb_launch(sycl::queue& q, const uint8_t* W, int N, int K, 
                         for (int m = 0; m < MB; ++m) {
                             float p = 0.f;
 #pragma unroll
-                            for (int j = 0; j < 8; ++j) p += wf[j] * xv[m][j];
+                            for (int j = 0; j < 4; ++j) p += wf[2 * j] * xv[m][2 * j] + wf[2 * j + 1] * xv[m][2 * j + 1];
                             acc[r][m] += p;
                         }
                     }
@@ -723,6 +723,69 @@ inline void gemv_s4r(sycl::queue& q, const uint8_t* W, int N, int K, const float
     }
 }
 
+// Row-invariant vectorized F32 GEMV for M=1..8 (K % 64 == 0): 100% bit-exact across M=1 and M=2..8!
+template <int MB, int R>
+inline void gemv_f32_mb_launch(sycl::queue& q, const uint8_t* W, int N, int K, const float* X, float* Y, int M0, int Mcnt) {
+    const size_t nsg = static_cast<size_t>(N / R);
+    const size_t gsz = (nsg * 16 + 63) / 64 * 64;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(gsz, 64), [=](sycl::nd_item<1> it) NCSY_SG16 {
+            auto sg = it.get_sub_group();
+            const size_t sgi = it.get_global_id(0) >> 4;
+            const int l = static_cast<int>(sg.get_local_linear_id());
+            if (sgi >= nsg) return;
+            const int n0 = static_cast<int>(sgi) * R;
+            const float* wf_base = reinterpret_cast<const float*>(W) + static_cast<size_t>(n0) * K;
+            float acc[R][MB];
+#pragma unroll
+            for (int r = 0; r < R; ++r)
+#pragma unroll
+                for (int m = 0; m < MB; ++m) acc[r][m] = 0.f;
+            const int ns = K >> 6;
+            for (int s = 0; s < ns; ++s) {
+                const int k = (s << 6) + l * 4;
+                sycl::vec<float, 4> wv[R];
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+                    wv[r] = *reinterpret_cast<const sycl::vec<float, 4>*>(wf_base + static_cast<size_t>(r) * K + k);
+#pragma unroll
+                for (int m = 0; m < MB; ++m) {
+                    const sycl::vec<float, 4> xv = *reinterpret_cast<const sycl::vec<float, 4>*>(X + static_cast<size_t>(M0 + (m < Mcnt ? m : Mcnt - 1)) * K + k);
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        float p = 0.f;
+                        p += wv[r][0] * xv[0];
+                        p += wv[r][1] * xv[1];
+                        p += wv[r][2] * xv[2];
+                        p += wv[r][3] * xv[3];
+                        acc[r][m] += p;
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+#pragma unroll
+                for (int m = 0; m < MB; ++m) {
+                    const float s = sycl::reduce_over_group(sg, acc[r][m], sycl::plus<float>());
+                    if (l == 0 && m < Mcnt) Y[static_cast<size_t>(M0 + m) * N + n0 + r] = s;
+                }
+            }
+        });
+    });
+}
+
+inline void gemv_f32(sycl::queue& q, const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
+    int m0 = 0;
+    while (m0 < M) {
+        const int rem = M - m0;
+        if (rem >= 5) { const int mc = std::min(8, rem); gemv_f32_mb_launch<8, 1>(q, W, N, K, X, Y, m0, mc); m0 += mc; }
+        else if (rem == 4) { if (N % 4 == 0) gemv_f32_mb_launch<4, 4>(q, W, N, K, X, Y, m0, 4); else gemv_f32_mb_launch<4, 1>(q, W, N, K, X, Y, m0, 4); m0 += 4; }
+        else if (rem == 3) { if (N % 4 == 0) gemv_f32_mb_launch<3, 4>(q, W, N, K, X, Y, m0, 3); else gemv_f32_mb_launch<3, 1>(q, W, N, K, X, Y, m0, 3); m0 += 3; }
+        else if (rem == 2) { if (N % 4 == 0) gemv_f32_mb_launch<2, 4>(q, W, N, K, X, Y, m0, 2); else gemv_f32_mb_launch<2, 1>(q, W, N, K, X, Y, m0, 2); m0 += 2; }
+        else { if (N % 4 == 0) gemv_f32_mb_launch<1, 4>(q, W, N, K, X, Y, m0, 1); else gemv_f32_mb_launch<1, 1>(q, W, N, K, X, Y, m0, 1); m0 += 1; }
+    }
+}
+
 inline bool gemv1(sycl::queue& q, int code, const uint8_t* W, int N, int K, const float* x, float* y, const uint8_t* e8p);
 inline void gemv(sycl::queue& q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M, const uint8_t* e8p) {
     if (code == C_S8R) { gemv_s8r(q, W, N, K, X, Y, M); return; }
@@ -731,7 +794,11 @@ inline void gemv(sycl::queue& q, int code, const uint8_t* W, int N, int K, const
         gemv_bf16(q, W, N, K, X, Y, M);
         return;
     }
-    if (M == 1 && (code != C_S8K || N <= 1024) && gemv1(q, code, W, N, K, X, Y, e8p)) return;
+    if (code == C_F32 && M <= 8 && K % 64 == 0) {
+        gemv_f32(q, W, N, K, X, Y, M);
+        return;
+    }
+    if (M == 1 && code != C_F32 && (code != C_S8K || N <= 1024) && gemv1(q, code, W, N, K, X, Y, e8p)) return;
     switch (code) {
         case C_S2K: gemv_code<C_S2K>(q, W, N, K, X, Y, M, e8p); break;
         case C_S3K: gemv_code<C_S3K>(q, W, N, K, X, Y, M, e8p); break;
@@ -1720,6 +1787,54 @@ inline void embed_rows(sycl::queue& q, int code, const uint8_t* W, const int32_t
 // Gated DeltaProduct (P=3) mixer pieces
 // ---------------------------------------------------------------------------------------------
 // proj [T, 18528]; conv state prev [3][16896]; co[T][16896] = silu(sum_j full[t+j][c] * wc[c][j]); then prev <- last 3 rows
+inline void gdp_conv_f32(sycl::queue& q, const float* proj, int proj_stride, float* prev, const float* wc_f32, float* co, int T, int C) {
+    if (T == 1) {
+        q.parallel_for(sycl::range<1>(static_cast<size_t>(C)), [=](sycl::id<1> id) {
+            const int c = static_cast<int>(id[0]);
+            const float p0 = prev[c], p1 = prev[static_cast<size_t>(C) + c], p2 = prev[2 * static_cast<size_t>(C) + c], x = proj[c];
+            const float acc = p0 * wc_f32[static_cast<size_t>(c) * 4 + 0] + p1 * wc_f32[static_cast<size_t>(c) * 4 + 1] +
+                              p2 * wc_f32[static_cast<size_t>(c) * 4 + 2] + x * wc_f32[static_cast<size_t>(c) * 4 + 3];
+            co[c] = acc / (1.0f + sycl::exp(-acc));
+            prev[c] = p1;
+            prev[static_cast<size_t>(C) + c] = p2;
+            prev[2 * static_cast<size_t>(C) + c] = x;
+        });
+        return;
+    }
+    const size_t n = static_cast<size_t>(T) * C;
+    q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) {
+        const int t = static_cast<int>(id[0] / C), c = static_cast<int>(id[0] % C);
+        float acc = 0.f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int r = t + j;
+            const float v = (r < 3) ? prev[static_cast<size_t>(r) * C + c] : proj[static_cast<size_t>(r - 3) * proj_stride + c];
+            acc += v * wc_f32[static_cast<size_t>(c) * 4 + j];
+        }
+        co[id[0]] = acc / (1.0f + sycl::exp(-acc));
+    });
+    q.parallel_for(sycl::range<1>(static_cast<size_t>(C)), [=](sycl::id<1> id) {
+        const int c = static_cast<int>(id[0]);
+        float n0, n1, n2;
+        if (T >= 3) {
+            n0 = proj[static_cast<size_t>(T - 3) * proj_stride + c];
+            n1 = proj[static_cast<size_t>(T - 2) * proj_stride + c];
+            n2 = proj[static_cast<size_t>(T - 1) * proj_stride + c];
+        } else if (T == 2) {
+            n0 = prev[2 * static_cast<size_t>(C) + c];
+            n1 = proj[c];
+            n2 = proj[static_cast<size_t>(proj_stride) + c];
+        } else {
+            n0 = prev[static_cast<size_t>(C) + c];
+            n1 = prev[2 * static_cast<size_t>(C) + c];
+            n2 = proj[c];
+        }
+        prev[c] = n0;
+        prev[static_cast<size_t>(C) + c] = n1;
+        prev[2 * static_cast<size_t>(C) + c] = n2;
+    });
+}
+
 inline void gdp_conv(sycl::queue& q, const float* proj, int proj_stride, float* prev, const uint16_t* wc_bf16, float* co, int T, int C) {
     if (T == 1) {  // decode: the conv output and the state shift in one launch (channel c only touches column c of the state)
         q.parallel_for(sycl::range<1>(static_cast<size_t>(C)), [=](sycl::id<1> id) {
@@ -1833,20 +1948,25 @@ inline void gdp_prep(sycl::queue& q, const float* co, const float* proj, int pro
 // v values: co[t][12288 + (h*3+p)*64 + v]; output out[t][h][v]
 inline void gdp_scan(sycl::queue& q, float* S, const float* qn, const float* kn, const float* co, const float* beta, const float* decay, float* out, int T) {
     if (T >= 16) {
-        constexpr int BT = 8;
+        // 48 work-groups (2 per head x 24 heads) x 256 threads (16 SGs = 32 V-rows/WG) saturates all 32 Xe2 cores on B70!
+        // Each V-row is completely independent -> 100% mathematically bit-exact to 24x512!
+        constexpr int BT = 16;
         q.submit([&](sycl::handler& h) {
             sycl::local_accessor<float, 1> sm_k(sycl::range<1>(BT * 3 * 128), h);
             sycl::local_accessor<float, 1> sm_q(sycl::range<1>(BT * 128), h);
-            sycl::local_accessor<float, 1> sm_v(sycl::range<1>(BT * 3 * 64), h);
+            sycl::local_accessor<float, 1> sm_v(sycl::range<1>(BT * 3 * 32), h);
             sycl::local_accessor<float, 1> sm_b(sycl::range<1>(BT * 3), h);
             sycl::local_accessor<float, 1> sm_d(sycl::range<1>(BT), h);
-            h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(24) * 512, 512), [=](sycl::nd_item<1> it) NCSY_SG16 {
+            h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(48) * 256, 256), [=](sycl::nd_item<1> it) NCSY_SG16 {
                 auto sg = it.get_sub_group();
-                const int hh = static_cast<int>(it.get_group(0));
+                const int gid = static_cast<int>(it.get_group(0));
+                const int hh = gid >> 1;
+                const int vh = gid & 1;         // 0: V-rows 0..31, 1: V-rows 32..63
                 const int tid = static_cast<int>(it.get_local_id(0));
-                const int sgid = tid >> 4;  // 0..31
+                const int sgid = tid >> 4;      // 0..15
                 const int l = static_cast<int>(sg.get_local_linear_id());
-                const int v0 = sgid * 2, v1 = sgid * 2 + 1;
+                const int vl0 = sgid * 2, vl1 = sgid * 2 + 1;
+                const int v0 = vh * 32 + vl0, v1 = vh * 32 + vl1;
                 float s0[8], s1[8];
                 float* Sr0 = S + static_cast<size_t>(hh * 64 + v0) * 128;
                 float* Sr1 = S + static_cast<size_t>(hh * 64 + v1) * 128;
@@ -1857,17 +1977,18 @@ inline void gdp_scan(sycl::queue& q, float* S, const float* qn, const float* kn,
                 }
                 for (int t0 = 0; t0 < T; t0 += BT) {
                     const int cnt = sycl::min(BT, T - t0);
-                    for (int idx = tid; idx < cnt * 3 * 128; idx += 512) {
+                    for (int idx = tid; idx < cnt * 3 * 128; idx += 256) {
                         const int tt = idx / 384, rem = idx % 384;
                         sm_k[idx] = kn[(static_cast<size_t>(t0 + tt) * 72 + hh * 3) * 128 + rem];
                     }
-                    for (int idx = tid; idx < cnt * 128; idx += 512) {
+                    for (int idx = tid; idx < cnt * 128; idx += 256) {
                         const int tt = idx >> 7, d = idx & 127;
                         sm_q[idx] = qn[(static_cast<size_t>(t0 + tt) * 24 + hh) * 128 + d];
                     }
-                    for (int idx = tid; idx < cnt * 192; idx += 512) {
-                        const int tt = idx / 192, rem = idx % 192;
-                        sm_v[idx] = co[static_cast<size_t>(t0 + tt) * 16896 + 12288 + hh * 192 + rem];
+                    for (int idx = tid; idx < cnt * 96; idx += 256) {
+                        const int tt = idx / 96, rem = idx % 96;
+                        const int pp = rem >> 5, vl = rem & 31;
+                        sm_v[idx] = co[static_cast<size_t>(t0 + tt) * 16896 + 12288 + hh * 192 + pp * 64 + vh * 32 + vl];
                     }
                     if (tid < cnt * 3) {
                         const int tt = tid / 3, pp = tid % 3;
@@ -1891,8 +2012,8 @@ inline void gdp_scan(sycl::queue& q, float* S, const float* qn, const float* kn,
                             p0 = sycl::reduce_over_group(sg, p0, sycl::plus<float>());
                             p1 = sycl::reduce_over_group(sg, p1, sycl::plus<float>());
                             const float bt = sm_b[tt * 3 + p];
-                            const float d0 = (sm_v[tt * 192 + p * 64 + v0] - p0) * bt;
-                            const float d1 = (sm_v[tt * 192 + p * 64 + v1] - p1) * bt;
+                            const float d0 = (sm_v[tt * 96 + p * 32 + vl0] - p0) * bt;
+                            const float d1 = (sm_v[tt * 96 + p * 32 + vl1] - p1) * bt;
 #pragma unroll
                             for (int e = 0; e < 8; ++e) { s0[e] += d0 * kv[e]; s1[e] += d1 * kv[e]; }
                         }
@@ -2460,6 +2581,26 @@ inline void gather_rows(sycl::queue& q, const float* src, const int32_t* rows, f
     q.parallel_for(sycl::range<1>(static_cast<size_t>(R) * K), [=](sycl::id<1> id) {
         const int r = static_cast<int>(id[0] / K), k = static_cast<int>(id[0] % K);
         dst[id[0]] = src[static_cast<size_t>(rows[r]) * K + k];
+    });
+}
+// pack 6 contiguous GGUF GDP projection matrices (3072, 9216, 4608, 1536, 24, 72 = 18528 cols) from [6][T, c_i] into [T, 18528]
+inline void pack_gdp6_f32(sycl::queue& q, const float* src_cat, float* dst_proj, int T) {
+    constexpr int D0 = 3072, D1 = 9216, D2 = 4608, D3 = 1536, D4 = 24, D5 = 72;
+    constexpr int TOT = 18528;
+    const size_t n = static_cast<size_t>(T) * TOT;
+    q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) {
+        const size_t idx = id[0];
+        const size_t t = idx / TOT;
+        const int c = static_cast<int>(idx % TOT);
+        const float* sp = src_cat;
+        int off = 0, w = 0;
+        if (c < D0) { off = 0; w = D0; }
+        else if (c < D0 + D1) { sp += static_cast<size_t>(T) * D0; off = D0; w = D1; }
+        else if (c < D0 + D1 + D2) { sp += static_cast<size_t>(T) * (D0 + D1); off = D0 + D1; w = D2; }
+        else if (c < D0 + D1 + D2 + D3) { sp += static_cast<size_t>(T) * (D0 + D1 + D2); off = D0 + D1 + D2; w = D3; }
+        else if (c < D0 + D1 + D2 + D3 + D4) { sp += static_cast<size_t>(T) * (D0 + D1 + D2 + D3); off = D0 + D1 + D2 + D3; w = D4; }
+        else { sp += static_cast<size_t>(T) * (D0 + D1 + D2 + D3 + D4); off = D0 + D1 + D2 + D3 + D4; w = D5; }
+        dst_proj[idx] = sp[t * static_cast<size_t>(w) + static_cast<size_t>(c - off)];
     });
 }
 // scatter rows: dst[pos[r]][:] = src[r][:]

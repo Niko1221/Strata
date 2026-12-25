@@ -71,7 +71,7 @@ class PeerStall(unittest.TestCase):
         try:
             slow.sendall(wire({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 20000, "stream": True}))
             slow.settimeout(10.0)
-            self.assertTrue(slow.recv(256).startswith(b"HTTP/1.0 200"), "the stream has to open")
+            self.assertTrue(slow.recv(256).startswith(b"HTTP/1.1 200"), "the stream has to open")
             # from here the client reads nothing, so the server's write blocks with the turn held
             time.sleep(0.5)
             other = socket.create_connection(("127.0.0.1", port), timeout=30)

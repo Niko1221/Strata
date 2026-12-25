@@ -32,7 +32,7 @@ DIR = "shapes"
 FAMILY_PREFIX = "qwen4exp_"
 SHAPE_RE = re.compile(r"[a-z][a-z0-9_]{1,21}[a-z0-9]")                    # q4_lite, q4_mid: the geometry header's name (include/strata/core/geometries/<name>.hpp)
 #: component ids that already mean something else; a shape never becomes one of them
-RESERVED = frozenset({"strata-engine", "strata-dsv41", "strata-control", "strata-vision", "strata-device", "strata-terminal", "strata-app", "strata-drafter"})
+RESERVED = frozenset({"strata-engine", "strata-control", "strata-vision", "strata-device", "strata-terminal", "strata-app", "strata-drafter"})
 #: The reason, inside WORDS["start_failed"]'s "...did not start correctly ({why})", when a shape engine cannot say its shape (owner, 11-09)
 NO_SHAPE_ANSWER = "it does not say which model shape it was built for"
 KEEP_VERSIONS = 2                                                           # the installed shape engine and the one before it
@@ -155,7 +155,9 @@ LING32_SHAPE = "ling32"
 NEMOCHONK_SHAPE = "nemochonk"
 #: Meta Muse-Glimmer 1.5 30B is the fifth (`strata-glimmer`, component id strata-glimmer by the general rule): own program, no Qwen geometry, `--version` names it.
 GLIMMER_SHAPE = "glimmer"
-CUSTOM_SHAPES = frozenset({HY4_SHAPE, INKLING_SHAPE, LING32_SHAPE, NEMOCHONK_SHAPE, GLIMMER_SHAPE})
+#: DeepSeek-V4.1-Flash-1214 is the sixth (`strata-dsv41`, component id strata-dsv41 by the general rule): own program, no Qwen geometry, `--version` names it.
+DSV41_SHAPE = "dsv41"
+CUSTOM_SHAPES = frozenset({HY4_SHAPE, INKLING_SHAPE, LING32_SHAPE, NEMOCHONK_SHAPE, GLIMMER_SHAPE, DSV41_SHAPE})
 
 
 def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
@@ -169,6 +171,8 @@ def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
         base = "strata-nemochonk"
     elif shape == GLIMMER_SHAPE:
         base = "strata-glimmer"
+    elif shape == DSV41_SHAPE:
+        base = "strata-dsv41"
     else:
         base = "strata"
     win = target.startswith("windows") if target else (os.name == "nt")
@@ -176,10 +180,11 @@ def exe_name(shape: str | None = None, *, target: str | None = None) -> str:
 
 
 #: Programs a shape's component holds besides its own `exe_name` (the manifest's exe): q4_lite carries `strata` (the qwen4exp engine at the q4_lite geometry: the Unsloth GGUF builds) and
-#: `strata-q4-lite` (the standalone host of the owner's .strata builds). A package without the second one still installs and runs the GGUF build; a .strata build then says "needs a newer engine".
+#: `strata-q4-lite` (the standalone host of the owner's .strata builds). A package without the second one still installs and runs the GGUF build; a .strata run config that names it is refused
+#: with missing_program_words (the newest packages no longer ship it).
 EXTRA_PROGRAMS = {"q4_lite": ("strata-q4-lite",)}
 #: The model a person reads in the "needs a newer engine" line of a shape whose run config carries no title (Qwen4-35B-A3B is the only one with extra programs; NemoChonk has its own name here too, so no list or line shows the geometry key).
-PROGRAM_TITLES = {"q4_lite": "Qwen4-35B-A3B", NEMOCHONK_SHAPE: "NemoChonk-Nano-95B-A7B", GLIMMER_SHAPE: "Muse-Glimmer 1.5 30B"}          # NemoChonk: nemochonk_family.MODEL_NAME (a test pins the two)
+PROGRAM_TITLES = {"q4_lite": "Qwen4-35B-A3B", NEMOCHONK_SHAPE: "NemoChonk-Nano-95B-A7B", GLIMMER_SHAPE: "Muse-Glimmer 1.5 30B", DSV41_SHAPE: "DeepSeek-V4.1-Flash-1214"}          # NemoChonk: nemochonk_family.MODEL_NAME (a test pins the two)
 NEEDS_NEWER = ("{model} needs a newer engine than the one installed. Run `strata update` (or Download / repair in the app) to fetch the engine for it; "
                "the Strata engine and your other models are not changed.")
 
@@ -187,6 +192,17 @@ NEEDS_NEWER = ("{model} needs a newer engine than the one installed. Run `strata
 def needs_newer_words(shape: str, title: str | None = None) -> str:
     """The plain sentence for an installed engine package that lacks a program the model needs (the same words as qwen4_fit.ENGINE_TOO_OLD)."""
     return NEEDS_NEWER.format(model=PROGRAM_TITLES.get(shape) or shown(shape, title))
+
+
+MISSING_PROGRAM = ("{model}: the engine installed here does not have the {program} program that the saved run settings ask for. "
+                   "The newer engine packages run .strata tiers on the main Strata engine and no longer ship {program}. "
+                   "Run `strata update` to move the model to the main engine, or `strata components use <version>` to pick an engine that has {program}.")
+
+
+def missing_program_words(shape: str, title: str | None = None, program: str = "") -> str:
+    """The plain sentence for an installed engine that has no `program` the saved run config names (it is not a too-old engine: the newest packages no longer ship it)."""
+    model = PROGRAM_TITLES.get(shape) or shown(shape, title)
+    return MISSING_PROGRAM.format(model=model, program=program or (extra_programs(shape) or ("",))[0])
 
 
 def extra_programs(shape: str | None) -> tuple[str, ...]:
@@ -307,6 +323,10 @@ def _test_start(exe: Path, timeout: float = 120.0, shape: str | None = None) -> 
     elif shape == GLIMMER_SHAPE:
         # Muse-Glimmer 1.5's engine has no Qwen geometry either: `strata-glimmer --version` names it ("strata-glimmer <version> ...")
         if not first.startswith("strata-glimmer"):
+            return False, NO_SHAPE_ANSWER
+    elif shape == DSV41_SHAPE:
+        # DeepSeek-V4.1-Flash-1214's engine has no Qwen geometry either: `strata-dsv41 --version` names it ("strata-dsv41 <version> ...")
+        if not first.startswith("strata-dsv41"):
             return False, NO_SHAPE_ANSWER
     elif shape:
         ok, why = check_geometry(exe, shape, env, timeout)
@@ -511,20 +531,26 @@ def install_staged(ctx, component: "ec.EngineComponent", folder: Path, archive: 
     return result
 
 
-def same_build_installed(shape: str, components: Path | None, pkg) -> bool:
+def same_build_installed(shape: str, components: Path | None, pkg, *, check_files: bool = True) -> bool:
     """Is a package of the SAME version, backend, variant and archs as the feed's `pkg` installed? An engine is the right one for a PC by its card family, not only by its
     version: a PC whose first install saw only its RX 6000 card holds 0.1.84 rdna2, and when the feed now picks 0.1.84 rx9070 for the R9700 the versions are equal but the package
-    is not the one installed (QA0234 GHV-N-9290a)."""
+    is not the one installed (QA0234 GHV-N-9290a). With `check_files` a damaged package (a missing or changed file) does not count either: a start refuses it,
+    so it is fetched again (#10186)."""
     from strata_control import feed as feedmod
     want = feedmod.version_key(pkg.version)
     for item in installed(shape, components):
         if (feedmod.version_key(item.version) == want and item.backend == pkg.backend and (item.variant or "") == (pkg.variant or "")
                 and set(item.archs) == set(pkg.archs)):
+            if check_files:
+                try:
+                    ec.verify(item, full=True)        # the check a start makes: every file's size and hash
+                except ec.ComponentProblem:
+                    continue
             return True
     return False
 
 
-def newer_or_other_build(shape: str, components: Path | None, pkg, have: str | None) -> bool:
+def newer_or_other_build(shape: str, components: Path | None, pkg, have: str | None, *, check_files: bool = True) -> bool:
     """The feed's package is to be installed when nothing is installed, when it is newer, or when it is the same version but another build (card family) than any installed one."""
     from strata_control import feed as feedmod
     if not have:
@@ -533,7 +559,14 @@ def newer_or_other_build(shape: str, components: Path | None, pkg, have: str | N
         return True
     if feedmod.version_key(pkg.version) < feedmod.version_key(have):
         return False
-    return not same_build_installed(shape, components, pkg)
+    return not same_build_installed(shape, components, pkg, check_files=check_files)
+
+
+def not_in_use(folder: Path, name: str, version: str) -> None:
+    """Refuse to replace a package folder a running engine was started from. Not exit code 7: ensure() reads that as another update and waits for it."""
+    from strata_control import folder_use, updater
+    if folder_use.in_use(folder):
+        raise updater.UpdateError(f"The engine for {name} {version} is damaged and a running model uses it. {updater.LAUNCH_NEXT_STEP}", 6)
 
 
 def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: str | None = None) -> dict:
@@ -552,13 +585,16 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
     if pkg is None:
         result.update(status="none-for-this-pc", note=WORDS["not_in_feed"].format(model=name), reasons=reasons)
         return result
-    if not newer_or_other_build(shape, ctx.components, pkg, have):
+    # a launch (automatic) does not check the files: seconds of hashing at every start, and a download each time when a virus scanner keeps taking the same file
+    if not newer_or_other_build(shape, ctx.components, pkg, have, check_files=not ctx.automatic):
         result["note"] = WORDS["current"].format(model=name)
         return result
     place = root(shape, ctx.components)
+    target = ec.engine_dir(place) / updater.folder_name(pkg)
+    not_in_use(target, name, pkg.version)
     updater._free_space_check(place, pkg.size + pkg.installed_bytes, ctx, pkg.sha256, comp)
     archive = updater._download(ctx, comp, pkg.url, pkg.size, pkg.sha256, f"the engine for {name} {pkg.version}", feed)
-    stage_root = None
+    stage_root = old = None
     try:
         try:
             stage_root, _staged = updater.stage_engine(ctx, feed, pkg, archive, component_id=comp)
@@ -567,25 +603,36 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
                 archive.unlink(missing_ok=True)                 # a refused package is not kept for a retry
             raise
         folder = stage_root / "engine" / updater.folder_name(pkg)
-        target = ec.engine_dir(place) / folder.name
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.exists():
-            shutil.rmtree(longpath.long_path(target), ignore_errors=True)
-        updater._move_dir(folder, target)
-        if os.name != "nt":
-            (target / exe_name(shape)).chmod(0o755)
-        ctx.say("test", f"Test-starting the engine for {name} {pkg.version}", component=comp)
-        ok, why = _test_start(target / exe_name(shape), shape=shape)
-        if not ok:
+            not_in_use(target, name, pkg.version)                  # a model may have been started during the download
+            old = stage_root / "replaced"
+            try:
+                os.replace(target, old)                            # a plain rename: refused as a whole while a program holds one of the files
+            except OSError as exc:
+                raise updater.UpdateError(f"the damaged engine for {name} {pkg.version} could not be replaced, another program is using it ({longpath.describe_oserror(exc)}). "
+                                          "Nothing was changed; run `strata update` again.", 6) from None
+        try:
+            updater._move_dir(folder, target)
+            if os.name != "nt":
+                (target / exe_name(shape)).chmod(0o755)
+            ctx.say("test", f"Test-starting the engine for {name} {pkg.version}", component=comp)
+            ok, why = _test_start(target / exe_name(shape), shape=shape)
+            if not ok:
+                refused = updater.UpdateError(WORDS["start_failed"].format(model=name, version=pkg.version, why=why), 6)
+                refused.refused_why = why                          # ensure() says the approved line as it is (never inside another line)
+                raise refused
+        except BaseException:
             shutil.rmtree(longpath.long_path(target), ignore_errors=True)         # (never an older one)
-            refused = updater.UpdateError(WORDS["start_failed"].format(model=name, version=pkg.version, why=why), 6)
-            refused.refused_why = why                              # ensure() says the approved line as it is (never inside another line)
-            raise refused
+            if old is not None:
+                updater._move_dir(old, target)                     # the repair did not work: the folder is as it was
+            raise
         removed = _prune(place, shape, target.name)
         archive.unlink(missing_ok=True)
         same_version = bool(have) and feedmod.version_key(have) == feedmod.version_key(pkg.version)
         result.update(status="updated" if have else "installed", changed=True, installed_after=pkg.version, folder=target.name, removed=removed,
-                      note=(f"Engine for {name} {pkg.version}: the build for this computer's graphics card ({pkg.backend}{'-' + pkg.variant if pkg.variant else ''}) is installed." if same_version
+                      note=(f"Engine for {name} {pkg.version} was damaged and is installed again." if old is not None
+                            else f"Engine for {name} {pkg.version}: the build for this computer's graphics card ({pkg.backend}{'-' + pkg.variant if pkg.variant else ''}) is installed." if same_version
                             else WORDS["updated"].format(model=name, old=have, new=pkg.version) if have
                             else WORDS["installed"].format(model=name, version=pkg.version, backend=pkg.backend)))
         return result
@@ -694,6 +741,12 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
     hw = hardware or updater.detect_hardware()
     have = newest_version(shape, components)
     name = shown(shape, title)
+    if automatic and have and str(os.environ.get("STRATA_NO_AUTO_UPDATE") or "").strip().lower() in ("1", "true", "yes"):
+        # #10274: explicit opt-out from automatic launch-time shape engine updates (keeps installed engine offline).
+        try:
+            return find(shape, components, full=False, title=title).exe
+        except ec.EngineMissing:
+            pass
     if not have:
         emit(WORDS["fetching"].format(model=name))
     ctx = updater.Context(components=components, source=source, trusted=signing.load_trusted_keys(), hardware=hw, cancel=cancel,
@@ -702,7 +755,7 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
                           emit=lambda event: (progress(int(event.get("percent") or 0)) if progress is not None else None) if event.get("event") == "progress" else
                           (emit(event["message"]) if event.get("event") == "phase" and event.get("message") and event.get("phase") != "feed" else None))
     try:
-        deadline = time.monotonic() + (0.0 if automatic else LOCK_WAIT_S)
+        deadline = time.monotonic() + (0.0 if automatic or acquisition.is_forbidden() else LOCK_WAIT_S)
         while True:
             try:
                 with updater.update_lock(components):

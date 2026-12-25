@@ -116,4 +116,4 @@ kernel void gemv(device const uchar* W [[buffer(0)]], device const float* xp [[b
 // The formats the engine runs through the dense GEMV: Q8_0 (attention projections, token_embd), F32 and BF16 (hc_fn, the
 // output head); the K-quants and IQ2_XXS are here for the format tests (tests/hy4_quant_gpu_test.cpp), which run every format
 // through this kernel on the golden vectors.
-GV_SET(T_F32) GV_SET(T_BF16) GV_SET(T_Q8_0) GV_SET(T_Q4_K) GV_SET(T_Q6_K) GV_SET(T_Q3_K) GV_SET(T_IQ2_XXS)
+GV_SET(T_F32) GV_SET(T_BF16) GV_SET(T_Q8_0) GV_SET(T_Q4_K) GV_SET(T_Q6_K) GV_SET(T_Q3_K) GV_SET(T_IQ2_XXS) GV_SET(T_IQ3_XXS)

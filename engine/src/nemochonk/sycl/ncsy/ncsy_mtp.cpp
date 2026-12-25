@@ -175,7 +175,7 @@ void mtp_step_body(Engine& E, const float* h_in, float* h_out) {
     mtp_res3_rmsnorm(E.q, m.u1, m.sh_out, m.routed_out, m.norm_out, h_out, 1, D, 1e-5f);
     mtp_proxy_head(E.q, h_out, lm.fwht, lm.code, lm.dev, E.V, m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales,
                    MtpState::PROXY_TILES, m.d_proxy_xrot, m.d_proxy_act, m.d_proxy_tm, m.d_proxy_tz,
-                   m.d_proxy_cval, m.d_proxy_crow, m.d_proxy_out);
+                   m.d_proxy_cval, m.d_proxy_crow, m.d_proxy_out, E.iq_tbl.iq3s_grid);
 }
 
 }  // namespace
@@ -188,6 +188,26 @@ bool mtp_load(Engine& E, const std::string& dmtp5_path) {
     if (!pk.read_sec1(err)) { std::fprintf(stderr, "[ncsy] dmtp5 read sec1 failed: %s\n", err.c_str()); return false; }
     const double t0 = now_s();
     const size_t tracked0 = E.tracked_bytes;
+
+    // When the base model is GGUF (no sq.e8p_tables), populate E.e8p from the DMTP-5 pack if present
+    if (pk.have_e8p && !E.has_e8p && E.e8p) {
+        E.q.memcpy(E.e8p, pk.e8p, 2048).wait();
+        E.has_e8p = true;
+    }
+
+    // Grab optional draft32k_ids_i32 from DMTP-5 pack Section 2 before closing pk (fallback for GGUF base models)
+    std::vector<int32_t> mtp_ids32k;
+    {
+        const ncx::Json* lay = pk.manifest.get("section2_layout");
+        const ncx::Json* ji = lay ? lay->get("draft32k_ids_i32") : nullptr;
+        if (ji && pk.map && pk.sec_off[2] > 0) {
+            const uint64_t off_rel = static_cast<uint64_t>(ji->get("offset")->i64());
+            if (pk.sec_off[2] + off_rel + 32768ull * 4 <= pk.size) {
+                mtp_ids32k.resize(32768);
+                std::memcpy(mtp_ids32k.data(), pk.map + pk.sec_off[2] + off_rel, 32768 * 4);
+            }
+        }
+    }
 
     if (const char* v = std::getenv("NCSY_MTP_TOPK")) m.topk = std::max(1, std::min(10, std::atoi(v)));
     if (const char* v = std::getenv("NCSY_MTP_DEPTH")) m.max_depth = std::max(1, std::min(3, std::atoi(v)));
@@ -280,30 +300,44 @@ bool mtp_load(Engine& E, const std::string& dmtp5_path) {
     // Build 15.47 MiB 2-bit unshrunk proxy draft head (16,384 Base + 512 Dynamic Context) directly from target output.weight!
     {
         const Tensor& lm = E.T("output.weight");
-        if (lm.code != C_S8R && lm.code != C_S4R) {
-            std::fprintf(stderr, "[ncsy] dmtp5 proxy head expects C_S8R or C_S4R target output.weight (got %d)\n", lm.code);
+        const bool lm_ok = (lm.code == C_S8R || lm.code == C_S4R ||
+                            lm.code == C_R4_IQ3S || lm.code == C_SOA_IQ3_S ||
+                            lm.code == C_SOA_IQ4_XS || lm.code == C_SOA_Q4_K || lm.code == C_SOA_Q8_0);
+        if (!lm_ok) {
+            std::fprintf(stderr, "[ncsy] dmtp5 proxy head unsupported target output.weight code %d\n", lm.code);
             return false;
         }
         // Locate draft32k_ids_i32 in Section 2 of the trunk pack via manifest JSON
         ncx::Json jman;
-        if (!E.manifest_text.empty() && ncx::json_parse(E.manifest_text.data(), E.manifest_text.size(), jman, err)) {
+        if (!E.is_gguf && !E.manifest_text.empty() && ncx::json_parse(E.manifest_text.data(), E.manifest_text.size(), jman, err)) {
             const ncx::Json* lay = jman.get("section2_layout");
             const ncx::Json* ji = lay ? lay->get("draft32k_ids_i32") : nullptr;
-            if (!ji) { std::fprintf(stderr, "[ncsy] trunk pack has no draft32k_ids_i32 in Section 2\n"); return false; }
-            const uint64_t off_rel = static_cast<uint64_t>(ji->get("offset")->i64());
-            m.ids32k.resize(32768);
-            std::memcpy(m.ids32k.data(), E.mf.p + E.sec[2][0] + off_rel, 32768 * 4);
-        } else {
+            if (ji) {
+                const uint64_t off_rel = static_cast<uint64_t>(ji->get("offset")->i64());
+                m.ids32k.resize(32768);
+                std::memcpy(m.ids32k.data(), E.mf.p + E.sec[2][0] + off_rel, 32768 * 4);
+            }
+        } else if (!E.is_gguf) {
             // Fallback for --idx mode: open trunk pack manifest quickly
             ncx::Pack tpk;
-            if (!tpk.open(E.o.pack, err)) { std::fprintf(stderr, "[ncsy] dmtp5 trunk manifest open failed: %s\n", err.c_str()); return false; }
-            const ncx::Json* lay = tpk.manifest.get("section2_layout");
-            const ncx::Json* ji = lay ? lay->get("draft32k_ids_i32") : nullptr;
-            if (!ji) { std::fprintf(stderr, "[ncsy] trunk pack has no draft32k_ids_i32\n"); return false; }
-            const uint64_t off_rel = static_cast<uint64_t>(ji->get("offset")->i64());
-            m.ids32k.resize(32768);
-            std::memcpy(m.ids32k.data(), E.mf.p + E.sec[2][0] + off_rel, 32768 * 4);
-            tpk.close();
+            if (tpk.open(E.o.pack, err)) {
+                const ncx::Json* lay = tpk.manifest.get("section2_layout");
+                const ncx::Json* ji = lay ? lay->get("draft32k_ids_i32") : nullptr;
+                if (ji) {
+                    const uint64_t off_rel = static_cast<uint64_t>(ji->get("offset")->i64());
+                    m.ids32k.resize(32768);
+                    std::memcpy(m.ids32k.data(), E.mf.p + E.sec[2][0] + off_rel, 32768 * 4);
+                }
+                tpk.close();
+            }
+        }
+        if (m.ids32k.empty()) {
+            if (!mtp_ids32k.empty()) {
+                m.ids32k = std::move(mtp_ids32k);
+            } else {
+                m.ids32k.resize(32768);
+                for (int i = 0; i < 32768; ++i) m.ids32k[static_cast<size_t>(i)] = i;
+            }
         }
 
         m.in_sub.assign(static_cast<size_t>(E.V), 0);
@@ -344,7 +378,7 @@ bool mtp_load(Engine& E, const std::string& dmtp5_path) {
         int32_t* d_base = sycl::malloc_device<int32_t>(MtpState::PROXY_BASE, E.q);
         E.q.memcpy(d_base, base_toks.data(), MtpState::PROXY_BASE * sizeof(int32_t));
         mtp_proxy_pack_rows(E.q, lm.code, lm.dev, E.V, nullptr, d_base, MtpState::PROXY_BASE,
-                            m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales);
+                            m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, E.iq_tbl.iq3s_grid);
         E.q.wait();
         sycl::free(d_base, E.q);
     }
@@ -523,7 +557,7 @@ void mtp_flush_ctx(Engine& E) {
     E.q.memcpy(m.d_ctx_rows, m.h_ctx_rows, static_cast<size_t>(n) * sizeof(int32_t));
     E.q.memcpy(m.d_ctx_toks, m.h_ctx_toks, static_cast<size_t>(n) * sizeof(int32_t));
     mtp_proxy_pack_rows(E.q, lm.code, lm.dev, E.V, m.d_ctx_rows, m.d_ctx_toks, n,
-                        m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales);
+                        m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, E.iq_tbl.iq3s_grid);
     m.pend_rows.clear();
     m.pend_toks.clear();
 }
@@ -662,10 +696,15 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
     const double td0 = now_s();
     const int max_win = std::min(MtpState::HIST_SLOTS - 1, std::max(0, budget - 1));
     int eff_max_d = std::max(1, std::min(m.max_depth, std::max(1, max_win)));
-    // Adaptive cost gate: on heavy cold-miss workloads where T=4 verify costs > 1.45x T=2 and acceptance is low,
-    // cap DMTP-5 chain to 2 so extra unaccepted drafts don't inflate PCIe expert traffic!
+    // Adaptive cost gate: scale DMTP-5 chain depth and confidence threshold with acceptance and VRAM residency
+    // so high-acceptance prompts (code/JSON/prose) keep full speedups while low-acceptance or tight-VRAM runs back off cleanly!
+    const bool tight_vram = !E.ents.empty() && (static_cast<size_t>(E.n_resident) * 5u < E.ents.size() * 3u);
     if (m.ewma_ver[4] > 0.0 && m.ewma_ver[2] > 0.0 && m.ewma_ver[4] > 1.45 * m.ewma_ver[2] && m.ewma_acc < 0.42) {
         eff_max_d = std::min(eff_max_d, 2);
+    }
+    if (E.is_gguf && m.cycles >= 4) {
+        if (m.ewma_acc < 0.28 || (tight_vram && m.ewma_acc < 0.36)) eff_max_d = std::min(eff_max_d, 1);
+        else if (m.ewma_acc < 0.40 || tight_vram) eff_max_d = std::min(eff_max_d, 2);
     }
 
     int32_t chain[MtpState::HIST_SLOTS];
@@ -683,16 +722,23 @@ int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& e
             const int p0 = m.mpos;
             const MtpProxyResult pr1 = mtp_draft_step(E, y_cur, p0, 0);
             m.mpos = p0 + 1;
-            chain[K++] = pr1.tok;
-            MtpProxyResult prev = pr1;
-            for (int d = 2; d <= eff_max_d; ++d) {
-                const float cut = (d >= 4) ? m.dcut_hi : m.dcut;
-                if (prev.tok == EOS || prev.prob < cut) break;
-                const MtpProxyResult pr = mtp_draft_step(E, prev.tok, p0 + d - 1, d);
-                chain[K++] = pr.tok;
-                prev = pr;
+            const bool skip_low_conf = E.is_gguf && (
+                (tight_vram && pr1.prob < 0.55f) ||
+                (m.cycles >= 6 && m.ewma_acc < 0.28 && pr1.prob < 0.58f) ||
+                (m.cycles >= 8 && m.ewma_acc < 0.34 && pr1.prob < 0.42f));
+            if (!skip_low_conf) {
+                chain[K++] = pr1.tok;
+                MtpProxyResult prev = pr1;
+                const int d_lim = (pr1.prob >= 0.72f && !tight_vram) ? std::max(eff_max_d, std::min(m.max_depth, std::max(1, max_win))) : eff_max_d;
+                for (int d = 2; d <= d_lim; ++d) {
+                    const float cut = (d >= 4) ? m.dcut_hi : m.dcut;
+                    if (prev.tok == EOS || prev.prob < cut) break;
+                    const MtpProxyResult pr = mtp_draft_step(E, prev.tok, p0 + d - 1, d);
+                    chain[K++] = pr.tok;
+                    prev = pr;
+                }
+                m.mtp_drafted += static_cast<uint64_t>(K);
             }
-            m.mtp_drafted += static_cast<uint64_t>(K);
         }
     }
     m.drafted += static_cast<uint64_t>(K);

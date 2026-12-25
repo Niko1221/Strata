@@ -80,7 +80,12 @@ kernel void hy4_flash_mla_pf5(device const float* q [[buffer(0)]], device const 
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < uint(KT)) {
             const int j = j0 + int(tid);
-            kid[tid] = j < n ? (hy4_flash_attn_sel ? sr[j] : lo + j) : -1;
+            if (j < n) {
+                const int s = hy4_flash_attn_sel ? sr[j] : lo + j;
+                kid[tid] = int(hy4_flash_kv_phys(s, a));
+            } else {
+                kid[tid] = -1;
+            }
         }
         simdgroup_float8x8 s[SB];
         for (int b = 0; b < SB; ++b) s[b] = simdgroup_float8x8(0.0f);
