@@ -870,7 +870,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
             const size_t local_exp = e.pack.experts.size() > (size_t)e.peer_expert_count ? (e.pack.experts.size() - (size_t)e.peer_expert_count) : 1;
             const bool peer_shrunk = e.peer_pool && (size_t)e.tier.nhot_active * 4 < local_exp;
-            S.cfg.use_mtp = mtp_live && e.acfg.spec_mtp && !peer_shrunk;  // the MTP cells are filled during prefill and checkpointed (sp-draft)
+            static const bool peer_shrunk_mtp_override = std::getenv("NCX_PEER_SHRUNK_MTP") && std::atoi(std::getenv("NCX_PEER_SHRUNK_MTP")) != 0;
+            S.cfg.use_mtp = mtp_live && e.acfg.spec_mtp && (!peer_shrunk || peer_shrunk_mtp_override);  // the MTP cells are filled during prefill and checkpointed (sp-draft)
+            static bool logged_shrunk_override = false;
+            if (peer_shrunk && peer_shrunk_mtp_override && S.cfg.use_mtp && !logged_shrunk_override) {
+                logged_shrunk_override = true;
+                std::fprintf(stderr, "[ncx] NCX_PEER_SHRUNK_MTP=1: overriding peer_shrunk guard to allow MTP (nhot_active=%d)\n", (int)e.tier.nhot_active);
+            }
             S.cfg.rho0 = e.acfg.spec_rho0;
             S.cfg.max_t = e.acfg.spec_max_t;
             std::vector<int> pred;
