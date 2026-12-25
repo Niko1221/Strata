@@ -37,11 +37,11 @@ inline bool i8_q2k_enabled(const char* text, int64_t n_embd, int64_t n_ff) {
     return i8_kquants_level(text) >= 2 && n_embd == 2048 && n_ff == 512;
 }
 
-/// RDNA23 can also use tile 8 for Q4_K, Q5_K, Q6_K and Q5_1. Its separate
-/// weight loader has no Q2_K or Q3_K decoder on any device.
+/// RDNA23 can also use tile 8 for Q3_K, Q4_K, Q5_K, Q6_K and Q5_1. Its separate
+/// weight loader has no Q2_K decoder on any device.
 inline bool i8_tile8_allowed(int gu, int down, bool rdna23) {
-    const auto regular = [](int t) { return t != 12 && t != 13 && t != 14 && t != 7; };
-    return gu != 10 && down != 10 && gu != 11 && down != 11 && (rdna23 || (regular(gu) && regular(down)));
+    const auto regular = [](int t) { return t != 11 && t != 12 && t != 13 && t != 14 && t != 7; };
+    return gu != 10 && down != 10 && (rdna23 || (regular(gu) && regular(down)));
 }
 
 /// The RDNA2 parts that take the int8 kernels by default.  `gcn` is hipDeviceProp_t::gcnArchName (a CUDA card has none: nullptr or "").

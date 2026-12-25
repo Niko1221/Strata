@@ -120,9 +120,9 @@ int main() {
         CHECK(!i8_tile8_allowed(10, 10, rdna23));
         CHECK(!i8_tile8_allowed(10, 42, rdna23));
         CHECK(!i8_tile8_allowed(42, 10, rdna23));
-        CHECK(!i8_tile8_allowed(11, 11, rdna23));
-        CHECK(!i8_tile8_allowed(11, 42, rdna23));
-        CHECK(!i8_tile8_allowed(23, 11, rdna23));
+        CHECK(i8_tile8_allowed(11, 11, rdna23) == rdna23);
+        CHECK(i8_tile8_allowed(11, 42, rdna23) == rdna23);
+        CHECK(i8_tile8_allowed(23, 11, rdna23) == rdna23);
         CHECK(i8_tile8_allowed(23, 42, rdna23));
         CHECK(i8_tile8_allowed(12, 14, rdna23) == rdna23);
     }
