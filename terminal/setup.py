@@ -2017,6 +2017,11 @@ def is_gb10(g) -> bool:
     return isinstance(g, dict) and bool(g.get("uma")) and str(g.get("arch")) == "121" and is_arm64() and sys.platform.startswith("linux")
 
 
+def is_thor(g) -> bool:
+    """A Jetson AGX Thor's GPU: compute capability 11.0, on arm64 Linux, with the CPU's memory as its own (#4559)."""
+    return isinstance(g, dict) and bool(g.get("uma")) and str(g.get("arch")) == "110" and is_arm64() and sys.platform.startswith("linux")
+
+
 def cpu_floor(avx2: bool) -> str:
     """The experimental older-CPU build this PC needs (#394 #595 #623): "" with AVX2 (the normal engine), "avx" (Sandy /
     Ivy Bridge, AMD Bulldozer), "none" (SSE4.2 + POPCNT: Nehalem, Westmere), or "unsupported".  STRATA_ISA_FLOOR=avx|

@@ -43,12 +43,22 @@ class UnifiedMemoryCard(unittest.TestCase):
         gb10 = {"uma": True, "arch": "121", "name": "NVIDIA GB10"}
         with mock.patch.object(setup, "is_arm64", return_value=True), mock.patch.object(setup.sys, "platform", "linux"):
             self.assertTrue(setup.is_gb10(gb10))
-            self.assertFalse(setup.is_gb10({**gb10, "arch": "110"}))               # another unified-memory NVIDIA part: not measured
+            self.assertFalse(setup.is_gb10({**gb10, "arch": "110"}))               # a Jetson AGX Thor: is_thor, without the Spark's measured settings
             self.assertFalse(setup.is_gb10({"uma": False, "arch": "121"}))
             self.assertFalse(setup.is_gb10({"arch": "121"}))
         with mock.patch.object(setup, "is_arm64", return_value=False):
             self.assertFalse(setup.is_gb10(gb10))
         self.assertFalse(setup.is_gb10(None))
+
+    def test_a_thor_is_the_unified_memory_sm_110_on_arm64_linux_only(self):
+        thor = {"uma": True, "arch": "110", "name": "NVIDIA Thor"}
+        with mock.patch.object(setup, "is_arm64", return_value=True), mock.patch.object(setup.sys, "platform", "linux"):
+            self.assertTrue(setup.is_thor(thor))
+            self.assertFalse(setup.is_thor({**thor, "arch": "121"}))
+            self.assertFalse(setup.is_thor({**thor, "uma": False}))
+        with mock.patch.object(setup, "is_arm64", return_value=False):
+            self.assertFalse(setup.is_thor(thor))
+        self.assertFalse(setup.is_thor(None))
 
     def test_a_normal_x86_card_is_never_a_gb10(self):
         self.assertFalse(setup.is_gb10({"arch": "121", "vram_gb": 32.0, "name": "a discrete card"}))

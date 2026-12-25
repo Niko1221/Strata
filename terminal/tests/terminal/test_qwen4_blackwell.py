@@ -1,4 +1,4 @@
-"""Blackwell cards (sm_100 / 103 / 120 / 121) run Qwen4-35B-A3B on the CUDA 13 engine only: a CUDA 12.8 build measured 28 tok/s on an RTX 5090 against 249 on CUDA 13.
+"""Blackwell cards (sm_100 / 103 / 110 / 120 / 121) run Qwen4-35B-A3B on the CUDA 13 engine only: a CUDA 12.8 build measured 28 tok/s on an RTX 5090 against 249 on CUDA 13.
 The engine-pick table says it, and the q4_lite shape engine's package choice never gives such a card the CUDA 12 package (the Strata engine's own choice is untouched).
 
     python -m pytest tests/terminal/test_qwen4_blackwell.py
@@ -21,7 +21,7 @@ from strata_control import shape_engine as SE  # noqa: E402
 
 class EnginePick(unittest.TestCase):
     def test_blackwell_is_cuda_13_and_never_cuda_12(self):
-        for cc in (100, 103, 120, 121):
+        for cc in (100, 103, 110, 120, 121):
             row = Q.engine_pick("cuda", cc)
             self.assertEqual(row["cuda"], 13, cc)
             self.assertIs(row.get("cuda12_allowed"), False, cc)
