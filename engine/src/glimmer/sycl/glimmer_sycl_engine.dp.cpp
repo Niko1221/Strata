@@ -1356,6 +1356,36 @@ struct GlimmerEngine::Impl {
         kv_mapped_tokens = clamped;
     }
 
+    bool can_group_qkvg(const GlimmerLayerWeights& lw) const {
+        auto matches = [&](const GpuMatrix& mat, int n) {
+            return mat.qtype == 12 && mat.n_in == 6656 && mat.n_out == n &&
+                   repacked_ptrs_.count(mat.d_ptr) != 0;
+        };
+        return !paged_batch_active && matches(lw.wq, 4096) && matches(lw.wgate, 4096) &&
+               matches(lw.wk, 256) && matches(lw.wv, 256);
+    }
+
+    // Count logical projections even when one launch handles multiple
+    // matrices. Ordinary requests never wait for profiling.
+    double projection_start(SyclDeviceWorkspace& w, int T) const {
+        if (!prof_ops_active || w.dev != 0 || T != prof_op_t_filter || prof_op_cat < 0) return 0.0;
+        w.q->wait();
+        return now_sec();
+    }
+
+    void projection_end(SyclDeviceWorkspace& w, double start, int qt, size_t bytes, int count = 1) {
+        if (start == 0.0) return;
+        w.q->wait();
+        const double ms = (now_sec() - start) * 1000.0;
+        auto record = [&](auto& stats) {
+            stats.ms += ms;
+            stats.calls += count;
+            stats.bytes += static_cast<double>(bytes);
+        };
+        record(op_stats[prof_op_cat]);
+        if (qt >= 0 && qt < 64) record(qtype_stats[qt]);
+    }
+
     // ---- Universal Linear Projection Dispatcher ----
     void project(SyclDeviceWorkspace& w, const GpuMatrix& mat, const float* x_f32, float* y_f32,
                  int T, bool reuse_act, VerifyWindow verify = {}) {
@@ -1363,10 +1393,7 @@ struct GlimmerEngine::Impl {
         const int N = mat.n_out;
         if (T <= 0 || K <= 0 || N <= 0) return;
 
-        const bool time_this = prof_ops_active && w.dev == 0 && T == prof_op_t_filter && prof_op_cat >= 0;
-        double t0 = 0.0;
-        if (time_this) { w.q->wait(); t0 = now_sec(); }
-
+        const double t0 = projection_start(w, T);
         const float alpha = (mat.qtype == 40) ? mat.nvfp4_scale : 1.0f;
 
         if (is_float_qtype(mat.qtype)) {
@@ -1404,8 +1431,17 @@ struct GlimmerEngine::Impl {
                     w.q8_1_tiles_t = T;
                     w.q8_1_tiles_k = K;
                 }
-                dispatched = sycl_kernels::launch_esimd_xmx_q8_1_soa16(
-                    *w.q, mat.qtype, mat.d_ptr, w.q8_1, w.q8_1_tiles, w.q8_1_split, y_f32, K, N, T, w.iq_tbl);
+                // Draft projections and the target attention output also use
+                // full Q4_K tiles. Narrow K/V retains its 16-way split.
+                if (T == 16 && mat.qtype == 12 && !paged_batch_active &&
+                    ((K == 4096 && N == 6656) || (K == 6656 && (N == 1664 || N == 4096 || N == 19968)) ||
+                     (K == 19968 && N == 6656)) && sycl_rt::device_info(w.dev).is_bmg) {
+                    sycl_kernels::launch_bmg_q4k_linear16(*w.q, mat.d_ptr, w.q8_1_tiles, y_f32, K, N, w.iq_tbl);
+                    dispatched = true;
+                } else {
+                    dispatched = sycl_kernels::launch_esimd_xmx_q8_1_soa16(
+                        *w.q, mat.qtype, mat.d_ptr, w.q8_1, w.q8_1_tiles, w.q8_1_split, y_f32, K, N, T, w.iq_tbl);
+                }
             }
             if (!dispatched) {
                 if (!sycl_kernels::launch_gemv_q8_1(
@@ -1436,16 +1472,7 @@ struct GlimmerEngine::Impl {
                 if (act_ok && sycl_kernels::launch_w2_kquant_prefill_soa16(*w.q, mat.qtype, mat.d_ptr, w.tile_deq_buf, y_f32, T, N, K)) {
                     w.q8_1_valid = false;
                     w.x_f16_fmt = ActBufFormat::Invalid;
-                    if (time_this) {
-                        w.q->wait();
-                        const double ms = (now_sec() - t0) * 1000.0;
-                        op_stats[prof_op_cat].ms += ms;
-                        op_stats[prof_op_cat].calls += 1;
-                        op_stats[prof_op_cat].bytes += static_cast<double>(mat.bytes);
-                        qtype_stats[mat.qtype].ms += ms;
-                        qtype_stats[mat.qtype].calls += 1;
-                        qtype_stats[mat.qtype].bytes += static_cast<double>(mat.bytes);
-                    }
+                    projection_end(w, t0, mat.qtype, mat.bytes);
                     return;
                 }
                 w.w2_q8k_valid = false;
@@ -1488,18 +1515,7 @@ struct GlimmerEngine::Impl {
             }
         }
 
-        if (time_this) {
-            w.q->wait();
-            const double ms = (now_sec() - t0) * 1000.0;
-            op_stats[prof_op_cat].ms += ms;
-            op_stats[prof_op_cat].calls += 1;
-            op_stats[prof_op_cat].bytes += static_cast<double>(mat.bytes);
-            if (mat.qtype >= 0 && mat.qtype < 64) {
-                qtype_stats[mat.qtype].ms += ms;
-                qtype_stats[mat.qtype].calls += 1;
-                qtype_stats[mat.qtype].bytes += static_cast<double>(mat.bytes);
-            }
-        }
+        projection_end(w, t0, mat.qtype, mat.bytes);
     }
 
     // ---- FFN Execution (GPU-only + Hybrid CPU+GPU Split for 12 GB B580) ----
@@ -1810,6 +1826,13 @@ struct GlimmerEngine::Impl {
                 project(w, lw.wq, w.x_norm, w.q_buf, T, reuse_q8, verify);
                 project(w, lw.wkv, w.x_norm, w.k_buf, T, true, verify);
                 project(w, lw.wgate, w.x_norm, w.attn_gate, T, true, verify);
+            } else if (T > 8 && T <= 16 && w.q8_1_valid && sycl_rt::device_info(w.dev).is_bmg &&
+                       can_group_qkvg(lw)) {
+                const double t0 = projection_start(w, T);
+                sycl_kernels::launch_pack_q8_1_tiles(*w.q, w.q8_1, w.q8_1_tiles, w.q8_1_split, T, H / 32);
+                sycl_kernels::launch_bmg_q4k_qkvg(*w.q, lw.wq.d_ptr, lw.wk.d_ptr, lw.wv.d_ptr, lw.wgate.d_ptr,
+                    w.q8_1, w.q8_1_tiles, w.q8_1_split, w.q_buf, w.k_buf, w.v_buf, w.attn_gate, T);
+                projection_end(w, t0, 12, lw.wq.bytes + lw.wk.bytes + lw.wv.bytes + lw.wgate.bytes, 4);
             } else {
                 project(w, lw.wq, w.x_norm, w.q_buf, T, reuse_q8, verify);
                 project(w, lw.wk, w.x_norm, w.k_buf, T, true, verify);
