@@ -48,7 +48,7 @@ std::string read_geometry(const GgufFile& f, Geometry& g, int32_t max_context,
     g = Geometry{};
 
     g.block_count = (int32_t) u(f, "block_count");
-    g.n_mtp_blocks = (int32_t) u(f, "nextn_predict_layers");
+    g.n_mtp_blocks = (int32_t) u_or(f, "nextn_predict_layers", 0);
     g.trunk_blocks = g.block_count - g.n_mtp_blocks;
     g.dense_blocks = (int32_t) u(f, "leading_dense_block_count");
 
@@ -225,7 +225,7 @@ std::string read_geometry(const GgufFile& f, Geometry& g, int32_t max_context,
         // The tensor is [head_dim, rows] in GGUF order (dim 0 varies fastest), so its row count is the last
         // dimension. A mismatch against the bucket counts means the metadata and the payload disagree about
         // how many rows there are, and the hash would index past the end of the one that is shorter.
-        const uint64_t have = t->shape.empty() ? 0 : t->shape.back();
+        const uint64_t have = t->shape.size() >= 2 ? t->shape[1] : (t->shape.empty() ? 0 : t->shape.back());
         if (have != g.engram_total_rows)
             return "per_layer_token_embd.weight has " + std::to_string(have) + " rows, but the per-head bucket "
                    "counts sum to " + std::to_string(g.engram_total_rows);

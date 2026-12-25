@@ -1,5 +1,6 @@
 // Strata's own small decode-side kernels for the Hy4-Flash GGUF engine: the rule E activation quantisers (plain and
 // fused with SwiGLU), the weighted expert combine, the weight dequantiser to F32 and the BF16 matvec. Clean-room.
+#include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 
 #include <cuda_fp16.h>
@@ -114,11 +115,19 @@ __global__ void combine_k(const float* parts, const float* weights, const float*
 
 __device__ __forceinline__ float half_bits(unsigned bits) { return __half2float(__ushort_as_half((unsigned short) bits)); }
 
-__global__ void dequant_k(int type, const unsigned char* blocks, long long row0, long long rows, long long cols, float* out) {
-    const long long e = (long long) blockIdx.x * blockDim.x + threadIdx.x;
-    if (e >= rows * cols) return;
-    const long long r = row0 + e / cols;
-    const int c = (int) (e % cols);
+__device__ __forceinline__ float e8m0_half_dev(unsigned char raw) {
+    if (raw == 255) return 0.0f;
+    return ldexpf(1.0f, static_cast<int>(raw) - 127) * 0.5f;
+}
+
+__device__ __forceinline__ float ue4m3_half_dev(unsigned char raw) {
+    const int e = (raw >> 3) & 0x0Fu, m = raw & 7;
+    if (e == 0) return ldexpf(static_cast<float>(m), -9) * 0.5f;
+    if (e == 15 && m == 7) return 0.0f;
+    return (1.0f + static_cast<float>(m) * 0.125f) * ldexpf(1.0f, e - 7) * 0.5f;
+}
+
+__device__ __forceinline__ float dequant_elem(int type, const unsigned char* blocks, long long r, int c, long long cols) {
     float v;
     switch (type) {
         case kTypeQ8_0: {
@@ -199,6 +208,117 @@ __global__ void dequant_k(int type, const unsigned char* blocks, long long row0,
             v = __fmul_rn(__fmul_rn(d, (float) sc), (float) (sgn * mag));
             break;
         }
+        case kTypeQ2_K: {
+            const unsigned char* b = blocks + (r * (cols / 256) + c / 256) * 84;
+            const int i = c & 255, n = i >> 7, sub = (i >> 5) & 3, l = i & 31;
+            const float d = half_bits(b[80] | (b[81] << 8)), dmin = half_bits(b[82] | (b[83] << 8));
+            const unsigned char scb = b[8 * n + 2 * sub + (l >> 4)];
+            const int q = (b[16 + 32 * n + l] >> (2 * sub)) & 3;
+            v = __fsub_rn(__fmul_rn(__fmul_rn(d, (float) (scb & 15)), (float) q), __fmul_rn(dmin, (float) (scb >> 4)));
+            break;
+        }
+        case kTypeQ5_K: {
+            const unsigned char* b = blocks + (r * (cols / 256) + c / 256) * 176;
+            const int i = c & 255, g = i >> 6, hh = (i >> 5) & 1, l = i & 31, j = 2 * g + hh;
+            const float d = half_bits(b[0] | (b[1] << 8)), dmin = half_bits(b[2] | (b[3] << 8));
+            const unsigned char* sc = b + 4;
+            int s, m;
+            if (j < 4) {
+                s = sc[j] & 63;
+                m = sc[j + 4] & 63;
+            } else {
+                s = (sc[j + 4] & 15) | ((sc[j - 4] >> 6) << 4);
+                m = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4);
+            }
+            const unsigned char qb = b[48 + 32 * g + l];
+            const int q = (hh ? (qb >> 4) : (qb & 15)) | (((b[16 + l] >> j) & 1) << 4);
+            v = __fsub_rn(__fmul_rn(__fmul_rn(d, (float) s), (float) q), __fmul_rn(dmin, (float) m));
+            break;
+        }
+        case kTypeIQ2_XS: {
+            const unsigned char* b = blocks + (r * (cols / 256) + c / 256) * 74;
+            const int i = c & 255, ib = i >> 5, l = (i >> 3) & 3, j = i & 7;
+            const float d = half_bits(b[0] | (b[1] << 8));
+            const unsigned sc_byte = b[66 + ib];
+            const unsigned sc_nib = (l < 2) ? (sc_byte & 15u) : (sc_byte >> 4);
+            const float db = __fmul_rn(__fmul_rn(d, __fadd_rn(0.5f, (float) sc_nib)), 0.25f);
+            const unsigned char* qp = b + 2 + 8 * ib + 2 * l;
+            const unsigned q16 = (unsigned) qp[0] | ((unsigned) qp[1] << 8);
+            const uint64_t g64 = iqtab::iq2xs_grid[q16 & 511u];
+            const unsigned sg = iqtab::ksigns_iq2xs[q16 >> 9];
+            const int mag = (int) ((g64 >> (8 * j)) & 0xffu);
+            const int sgn = ((sg >> j) & 1u) ? -1 : 1;
+            v = __fmul_rn(db, (float) (sgn * mag));
+            break;
+        }
+        case kTypeIQ4_NL: {
+            const unsigned char* b = blocks + (r * (cols / 32) + c / 32) * 18;
+            const int i = c & 31, hh = i >> 4, j = i & 15;
+            const float d = half_bits(b[0] | (b[1] << 8));
+            const unsigned qb = b[2 + j];
+            const int q = iqtab::kvalues_iq4nl[hh ? (qb >> 4) : (qb & 15u)];
+            v = __fmul_rn(d, (float) q);
+            break;
+        }
+        case kTypeIQ3_S: {
+            const unsigned char* b = blocks + (r * (cols / 256) + c / 256) * 110;
+            const int i = c & 255, ib32 = i >> 5, l = (i >> 3) & 3, h4 = (i >> 2) & 1, k = i & 3;
+            const float d = half_bits(b[0] | (b[1] << 8));
+            const unsigned sc_byte = b[106 + (ib32 >> 1)];
+            const unsigned sc_nib = (ib32 & 1) ? (sc_byte >> 4) : (sc_byte & 15u);
+            const float db = __fmul_rn(d, __fadd_rn(1.0f, __fmul_rn(2.0f, (float) sc_nib)));
+            const unsigned qh_b = b[66 + ib32];
+            const unsigned idx = (unsigned) b[2 + 8 * ib32 + 2 * l + h4] | ((qh_b << (8 - 2 * l - h4)) & 0x100u);
+            const unsigned gv = (iqtab::iq3s_grid[idx] >> (8 * k)) & 0xFFu;
+            const unsigned sn = b[74 + 4 * ib32 + l];
+            const int sgv = (sn & (1u << (4 * h4 + k))) ? -(int) gv : (int) gv;
+            v = __fmul_rn(db, (float) sgv);
+            break;
+        }
+        case kTypeIQ2_S: {
+            const unsigned char* b = blocks + (r * (cols / 256) + c / 256) * 82;
+            const int i = c & 255, ib32 = i >> 5, l = (i >> 3) & 3, k = i & 7;
+            const float d = half_bits(b[0] | (b[1] << 8));
+            const unsigned sc_byte = b[74 + ib32];
+            const unsigned sc_nib = (l < 2) ? (sc_byte & 15u) : (sc_byte >> 4);
+            const float db = __fmul_rn(__fmul_rn(d, __fadd_rn(0.5f, (float) sc_nib)), 0.25f);
+            const unsigned idx = (unsigned) b[2 + 4 * ib32 + l] | (((unsigned) b[66 + ib32] << (8 - 2 * l)) & 0x300u);
+            const unsigned gv = (unsigned) ((iqtab::iq2s_grid[idx] >> (8 * k)) & 0xFFu);
+            const unsigned sn = b[34 + 4 * ib32 + l];
+            const int sgv = (sn & (1u << k)) ? -(int) gv : (int) gv;
+            v = __fmul_rn(db, (float) sgv);
+            break;
+        }
+        case kTypeIQ4_XS: {
+            const unsigned char* b = blocks + (r * (cols / 256) + c / 256) * 136;
+            const int i = c & 255, ib = i >> 5, hh = (i >> 4) & 1, j = i & 15;
+            const float d = half_bits(b[0] | (b[1] << 8));
+            const unsigned scales_h = (unsigned) b[2] | ((unsigned) b[3] << 8);
+            const int ls = (int) (((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15u) | (((scales_h >> (2 * ib)) & 3u) << 4));
+            const float dl = __fmul_rn(d, (float) (ls - 32));
+            const unsigned qb = b[8 + 16 * ib + j];
+            const int q = iqtab::kvalues_iq4nl[hh ? (qb >> 4) : (qb & 15u)];
+            v = __fmul_rn(dl, (float) q);
+            break;
+        }
+        case kTypeMXFP4: {
+            const unsigned char* b = blocks + (r * (cols / 32) + c / 32) * 17;
+            const int i = c & 31, hh = i >> 4, j = i & 15;
+            const float d = e8m0_half_dev(b[0]);
+            const unsigned qb = b[1 + j];
+            const int q = iqtab::kvalues_fp4[hh ? (qb >> 4) : (qb & 15u)];
+            v = __fmul_rn(d, (float) q);
+            break;
+        }
+        case kTypeNVFP4: {
+            const unsigned char* b = blocks + (r * (cols / 64) + c / 64) * 36;
+            const int i = c & 63, sub16 = i >> 4, hh = (i >> 3) & 1, j = i & 7;
+            const float d = ue4m3_half_dev(b[sub16]);
+            const unsigned qb = b[4 + 8 * sub16 + j];
+            const int q = iqtab::kvalues_fp4[hh ? (qb >> 4) : (qb & 15u)];
+            v = __fmul_rn(d, (float) q);
+            break;
+        }
         case kTypeBF16: {
             const unsigned short* h = reinterpret_cast<const unsigned short*>(blocks) + r * cols + c;
             v = __uint_as_float(((unsigned) *h) << 16);
@@ -214,7 +334,55 @@ __global__ void dequant_k(int type, const unsigned char* blocks, long long row0,
             break;
         }
     }
-    out[e] = v;
+    return v;
+}
+
+__global__ void dequant_k(int type, const unsigned char* blocks, long long row0, long long rows, long long cols, float* out) {
+    const long long e = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= rows * cols) return;
+    const long long r = row0 + e / cols;
+    const int c = (int) (e % cols);
+    out[e] = dequant_elem(type, blocks, r, c, cols);
+}
+
+__global__ void dequant_gather_broadcast_k(int type, const unsigned char* blocks, const int32_t* row_ids,
+                                           long long single_row, int n_tok, long long cols, int hc, float* out) {
+    own_pdl_trigger();
+    own_pdl_wait();
+    const long long total = (long long) n_tok * cols;
+    for (long long e = (long long) blockIdx.x * blockDim.x + threadIdx.x; e < total;
+         e += (long long) gridDim.x * blockDim.x) {
+        const long long t = e / cols;
+        const int c = (int) (e - t * cols);
+        const long long r = row_ids != nullptr ? static_cast<long long>(row_ids[t]) : single_row;
+        const float v = dequant_elem(type, blocks, r, c, cols);
+        const long long base = t * (long long) hc * cols + c;
+        for (int h = 0; h < hc; ++h) out[base + (long long) h * cols] = v;
+    }
+}
+
+int dequant_block_elems(int type) {
+    switch (type) {
+        case kTypeF32:
+        case kTypeF16:
+        case kTypeBF16:   return 1;
+        case kTypeQ8_0:
+        case kTypeIQ4_NL:
+        case kTypeMXFP4:  return 32;
+        case kTypeNVFP4:  return 64;
+        case kTypeQ2_K:
+        case kTypeQ3_K:
+        case kTypeQ4_K:
+        case kTypeQ5_K:
+        case kTypeQ6_K:
+        case kTypeIQ2_XXS:
+        case kTypeIQ2_XS:
+        case kTypeIQ3_XXS:
+        case kTypeIQ3_S:
+        case kTypeIQ2_S:
+        case kTypeIQ4_XS: return 256;
+        default:          return 0;
+    }
 }
 
 // ------------------------------------------------------------------ BF16 matvec
@@ -340,16 +508,26 @@ void moe_combine_multi(const float* parts, const float* weights, const float* sh
 
 bool dequant_f32(int type, const void* blocks, std::int64_t row0, std::int64_t rows, std::int64_t cols, float* out,
                  void* stream) {
-    const bool known = type == kTypeQ8_0 || type == kTypeQ3_K || type == kTypeQ4_K || type == kTypeQ6_K ||
-                       type == kTypeIQ2_XXS || type == kTypeIQ3_XXS || type == kTypeBF16 ||
-                       type == kTypeF16 || type == kTypeF32;
-    if (!known || stream == nullptr || rows < 1 || cols < 1) return false;
-    const bool b256 = type == kTypeQ3_K || type == kTypeQ4_K || type == kTypeQ6_K ||
-                      type == kTypeIQ2_XXS || type == kTypeIQ3_XXS;
-    if ((type == kTypeQ8_0 && cols % 32 != 0) || (b256 && cols % 256 != 0)) return false;
+    const int be = dequant_block_elems(type);
+    if (be == 0 || stream == nullptr || rows < 1 || cols < 1 || cols % be != 0) return false;
     const long long n = rows * cols;
     dequant_k<<<grid_for(n, 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         type, static_cast<const unsigned char*>(blocks), row0, rows, cols, out);
+    return true;
+}
+
+bool dequant_f32_gather_broadcast(int type, const void* blocks, const std::int32_t* d_row_ids,
+                                  std::int64_t single_row, int n_tok, std::int64_t cols, int hc,
+                                  float* out, void* stream) {
+    const int be = dequant_block_elems(type);
+    if (be == 0 || blocks == nullptr || out == nullptr || stream == nullptr || n_tok < 1 || hc < 1 ||
+        cols < 1 || cols % be != 0 || (n_tok > 1 && d_row_ids == nullptr))
+        return false;
+    const long long total = (long long) n_tok * cols;
+    const unsigned grid = (unsigned) std::min<long long>(65535, std::max<long long>(1, (total + 255) / 256));
+    own_launch_pdl(dequant_gather_broadcast_k, dim3(grid), dim3(256), 0, static_cast<cudaStream_t>(stream),
+                   type, static_cast<const unsigned char*>(blocks), d_row_ids, (long long) single_row,
+                   n_tok, (long long) cols, hc, out);
     return true;
 }
 

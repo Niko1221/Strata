@@ -199,11 +199,15 @@ bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
     return false;
 }
+bool is_2d_shape(const std::vector<uint64_t>& shape) {
+    return shape.size() >= 2 &&
+           std::all_of(shape.begin() + 2, shape.end(), [](uint64_t d) { return d == 1; });
+}
 // #4741: a native-eligible projection a pack keeps unquantized (BF16, GGUF type 30; Heretic v2 IQ4_NL has its layer-0 attn_gate so)
 // has no native kernel.  Its siblings are Q8_0, so it is served as Q8_0 made from the file's BF16 values (ggml's rounding), and
 // the dispatchers that need a native projection find one.  The pack's BF16 copy stays where it is.
 bool bf16_as_q8_0(const strata::TensorInfo& tensor, const WeightRef& ref) {
-    return tensor.type == 30 && tensor.name != "blk.1.ple_key.weight" && tensor.shape.size() == 2 &&
+    return tensor.type == 30 && tensor.name != "blk.1.ple_key.weight" && is_2d_shape(tensor.shape) &&
            !ref.quantized() && ref.kind == WeightKind::Bf16InF32 &&
            ref.ne0 > 0 && ref.ne0 <= INT_MAX && ref.ne1 > 0 && ref.ne1 <= INT_MAX && ref.ne0 % 32 == 0 &&
            tensor.shape[0] == (uint64_t) ref.ne0 && tensor.shape[1] == (uint64_t) ref.ne1;
@@ -237,7 +241,7 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
             strata::GgufFile gguf(path);
             for (const auto& tensor : gguf.tensors())
                 if (eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported(tensor.type) &&
-                    tensor.shape.size() == 2)
+                    is_2d_shape(tensor.shape))
                     out.insert(tensor.name);
         }
         return true;
@@ -272,7 +276,7 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
             for (const auto& tensor : gguf.tensors()) {
                 // STRATA_HC_Q8: `load` copies the GGUF's Q8_0 hyper-connection rows of its layers (and the final mixer's)
                 // to the card, one cudaMalloc each, and the pack's bf16 rows get a Q8_0 copy below: priced as `load` makes them
-                if (hc_q8_env() && hc_q8_name(tensor.name) && tensor.shape.size() == 2) {
+                if (hc_q8_env() && hc_q8_name(tensor.name) && is_2d_shape(tensor.shape)) {
                     const bool f32_inject = hc_q8_inject_env() && tensor.type == 0 && tensor.name.ends_with("_inject.weight");
                     if ((tensor.type == 8 || f32_inject) && (!hc_q8_stage_local() || in_stage(tensor.name)) &&
                         hc_seen.insert(tensor.name).second) {
@@ -300,7 +304,7 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                 }
                 if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
                 if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
-                if (!ref.quantized() || tensor.shape.size() != 2 ||
+                if (!ref.quantized() || !is_2d_shape(tensor.shape) ||
                     ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name;
@@ -417,7 +421,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                                 if (!arena.plan_add(q8b)) { err = "native dense arena overflow"; return false; }
                             } else if (strata::kernels::native_mmvq_supported(tensor.type) &&
                                        !(tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) &&
-                                       ref.quantized() && tensor.shape.size() == 2 &&
+                                       ref.quantized() && is_2d_shape(tensor.shape) &&
                                        ref.ne0 > 0 && ref.ne0 <= INT_MAX && ref.ne1 > 0 && ref.ne1 <= INT_MAX &&
                                        tensor.shape[0] == (uint64_t) ref.ne0 && tensor.shape[1] == (uint64_t) ref.ne1) {
                                 const uint64_t mb = strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) ref.ne0, (int) ref.ne1);
@@ -428,7 +432,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                             }
                         }
                     }
-                    if (hc_q8_env() && hc_q8_name(tensor.name) && tensor.shape.size() == 2) {
+                    if (hc_q8_env() && hc_q8_name(tensor.name) && is_2d_shape(tensor.shape)) {
                         const bool f32_inj = hc_q8_inject_env() && tensor.type == 0 && tensor.name.ends_with("_inject.weight");
                         if ((tensor.type == 8 || f32_inj) && (!hc_q8_stage_local() || in_range(tensor.name)) &&
                             p_hc_seen.insert(tensor.name).second) {
@@ -583,7 +587,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
                 // #326: the pack keeps an unquantized (--compat-bf16) key, which the PLE reads from the arena
                 if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
-                if (!ref.quantized() || tensor.shape.size() != 2 ||
+                if (!ref.quantized() || !is_2d_shape(tensor.shape) ||
                     ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;
@@ -698,7 +702,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     // S25: the F32 inject rows hold BF16-exact values: the read takes the pack's BF16 rows unless
                     // STRATA_HC_Q8_INJECT=1 asks for a Q8_0 copy
                     const bool f32_inject = hc_q8_inject_env() && tensor.type == 0 && tensor.name.ends_with("_inject.weight");
-                    if ((tensor.type != 8 && !f32_inject) || !hc_q8_name(tensor.name) || tensor.shape.size() != 2) continue;
+                    if ((tensor.type != 8 && !f32_inject) || !hc_q8_name(tensor.name) || !is_2d_shape(tensor.shape)) continue;
                     // a trimmed layer split: another stage's layers are never read here, so their rows are not copied (the upload
                     // loop above and the bf16 pack path below already filter this way; PR #3559, havok2-htwo).
                     // STRATA_HC_Q8_ALL_STAGES=1 copies them as before.
@@ -879,7 +883,7 @@ bool NativeDense::gguf_carries_q8_hc(const std::vector<std::string>& shards) {
         for (const auto& path : shards) {
             const strata::GgufFile g(path);
             for (const auto& tensor : g.tensors())
-                if (tensor.type == 8 && tensor.shape.size() == 2 && hc_q8_name(tensor.name) && !tensor.name.ends_with("_inject.weight")) return true;
+                if (tensor.type == 8 && is_2d_shape(tensor.shape) && hc_q8_name(tensor.name) && !tensor.name.ends_with("_inject.weight")) return true;
         }
     } catch (const std::exception&) {}
     return false;

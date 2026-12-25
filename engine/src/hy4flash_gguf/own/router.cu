@@ -28,6 +28,8 @@ __device__ __forceinline__ bool better(const Cand& a, const Cand& b) {
 /// then n_expert floats of probabilities.
 __global__ void __launch_bounds__(kThreads)
     router_kernel(const float* logits, const float* bias, int* ids, float* weights, int n_expert, float scale) {
+    own_pdl_trigger();
+    own_pdl_wait();
     extern __shared__ float smem[];
     float* rank = smem;
     float* prob = smem + n_expert;
@@ -92,8 +94,8 @@ void router_sigmoid(const float* logits, const float* bias, std::int32_t* ids, f
         !router_sigmoid_supported(n_expert, k))
         throw std::invalid_argument("router_sigmoid: a stream, non-null buffers, k == 16 and 16 <= n_expert <= 4096");
     const std::size_t smem = static_cast<std::size_t>(2 * n_expert) * sizeof(float);
-    router_kernel<<<static_cast<unsigned>(n_tok), kThreads, smem, static_cast<cudaStream_t>(stream)>>>(
-        logits, bias, ids, weights, n_expert, scale);
+    own_launch_pdl(router_kernel, dim3(static_cast<unsigned>(n_tok)), dim3(kThreads), smem,
+                   static_cast<cudaStream_t>(stream), logits, bias, ids, weights, n_expert, scale);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("router_sigmoid: ") + cudaGetErrorString(e));
 }

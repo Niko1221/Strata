@@ -55,17 +55,38 @@ void embed_tokens(const void* token_embd, int type, const int32_t* tokens, int n
         throw std::invalid_argument("embed_tokens: a stream and non-null buffers");
     if (n_embd <= 0 || hc <= 0 || n_tok <= 0) throw std::invalid_argument("embed_tokens: positive extents");
 
-    // One dequantise per token into the scratch: a row of a 120,832-row quantised table, so a gather kernel
-    // would have to know the quantisation, while dequant_f32's row0 slice already does.
-    float* rows = static_cast<float*>(scratch);
-    for (int t = 0; t < n_tok; ++t) {
-        if (tokens[t] < 0) throw std::invalid_argument("embed_tokens: a negative token id");
-        own::dequant_f32(type, token_embd, tokens[t], 1, n_embd, rows + (std::size_t) t * n_embd, stream);
+    // Under STRATA_HY4_FLASH_FUSED_LAUNCH=1, collapse n_tok dequant_f32 launches + broadcast_streams_k into 1 launch.
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const bool capturing = (n_tok > 1) &&
+                           (cudaStreamIsCapturing(static_cast<cudaStream_t>(stream), &cap_status) == cudaSuccess) &&
+                           (cap_status != cudaStreamCaptureStatusNone);
+    if (own::fused_launch_enabled() && !capturing) {
+        for (int t = 0; t < n_tok; ++t) {
+            if (tokens[t] < 0) throw std::invalid_argument("embed_tokens: a negative token id");
+        }
+        const int32_t* d_ids = nullptr;
+        if (n_tok > 1) {
+            if (cudaMemcpyAsync(scratch, tokens, (std::size_t) n_tok * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream)) != cudaSuccess)
+                throw std::runtime_error("embed_tokens: token id upload failed");
+            d_ids = static_cast<const int32_t*>(scratch);
+        }
+        if (!own::dequant_f32_gather_broadcast(type, token_embd, d_ids, tokens[0], n_tok, n_embd, hc, out, stream))
+            throw std::invalid_argument("embed_tokens: unsupported embedding weight type " + std::to_string(type));
+    } else {
+        // One dequantise per token into the scratch: a row of a 120,832-row quantised table, so a gather kernel
+        // would have to know the quantisation, while dequant_f32's row0 slice already does.
+        float* rows = static_cast<float*>(scratch);
+        for (int t = 0; t < n_tok; ++t) {
+            if (tokens[t] < 0) throw std::invalid_argument("embed_tokens: a negative token id");
+            if (!own::dequant_f32(type, token_embd, tokens[t], 1, n_embd, rows + (std::size_t) t * n_embd, stream))
+                throw std::invalid_argument("embed_tokens: unsupported embedding weight type " + std::to_string(type));
+        }
+        // Then the broadcast into all hc streams, reading the scratch and writing `out` - so no element is read
+        // after being overwritten, which an in-place version would have had to reason about.
+        broadcast_streams_k<<<grid_for((long long) n_embd * hc * n_tok), kBlock, 0,
+                              static_cast<cudaStream_t>(stream)>>>(rows, out, n_embd, hc, n_tok);
     }
-    // Then the broadcast into all hc streams, reading the scratch and writing `out` - so no element is read
-    // after being overwritten, which an in-place version would have had to reason about.
-    broadcast_streams_k<<<grid_for((long long) n_embd * hc * n_tok), kBlock, 0,
-                          static_cast<cudaStream_t>(stream)>>>(rows, out, n_embd, hc, n_tok);
 
     const auto e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("embed_tokens: ") + cudaGetErrorString(e));
@@ -111,29 +132,41 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
     hc_pre(x, hc_fn, hc_scale, hc_base, n_embd, hc, n_tok, /*n_out=*/hc, rms_eps, hc_eps,
            /*magnitude=*/0.f, hc_sc, mixes, pre, /*post=*/nullptr, reduced, stream, mc, hc_fn_type);
 
-    own::rms_norm_weighted_wide(reduced, output_norm, n_tok, n_embd, rms_eps, stream);
+    if (export_hidden != nullptr && (export_rows < 1 || export_rows > n_tok))
+        throw std::invalid_argument("output_head: export_rows outside the rows computed");
+    const bool need_logits = logits_rows != 0;
+    const int lrows = logits_rows < 0 ? n_tok : logits_rows;
+    if (need_logits && lrows > n_tok) throw std::invalid_argument("output_head: too many logit rows");
+
+    const bool fuse_nq = own::fused_norm_quant_enabled() && need_logits && output_type != 30;
+    if (fuse_nq) {
+        const int prefix = n_tok - lrows;
+        const bool need_f32 = hidden_out != nullptr || export_hidden != nullptr;
+        if (need_f32 && prefix > 0 && (hidden_out != nullptr || export_rows > lrows))
+            own::rms_norm_weighted_wide(reduced, output_norm, prefix, n_embd, rms_eps, stream);
+        float* tail = reduced + (std::size_t) prefix * n_embd;
+        own::rms_norm_quantize_act(tail, output_norm, need_f32 ? tail : nullptr, q8, lrows, n_embd, rms_eps, stream);
+    } else {
+        own::rms_norm_weighted_wide(reduced, output_norm, n_tok, n_embd, rms_eps, stream);
+    }
     if (hidden_out)
         cudaMemcpyAsync(hidden_out, reduced, (std::size_t) n_embd * n_tok * sizeof(float),
                         cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream));
     if (export_hidden != nullptr) {
-        if (export_rows < 1 || export_rows > n_tok)
-            throw std::invalid_argument("output_head: export_rows outside the rows computed");
         if (cudaMemcpyAsync(export_hidden, reduced + (std::size_t) (n_tok - export_rows) * n_embd,
                             (std::size_t) export_rows * n_embd * f, cudaMemcpyDeviceToDevice,
                             static_cast<cudaStream_t>(stream)) != cudaSuccess)
             throw std::runtime_error("output_head: the hidden export copy failed");
     }
-    if (logits_rows == 0) return;
-    if (logits_rows < 0) logits_rows = n_tok;
-    if (logits_rows > n_tok) throw std::invalid_argument("output_head: too many logit rows");
-    reduced += (std::size_t) (n_tok - logits_rows) * n_embd;
-    if (output_type != 30) own::quantize_act(reduced, q8, n_embd, logits_rows, stream);
+    if (!need_logits) return;
+    reduced += (std::size_t) (n_tok - lrows) * n_embd;
+    if (!fuse_nq && output_type != 30) own::quantize_act(reduced, q8, n_embd, lrows, stream);
     // Keep the output head on the matvec path to bound workspace use.
     if (output_type == 30)
         own::bf16_gemv_cols(reduced, static_cast<const uint16_t*>(output), logits,
-                                        n_embd, vocab, logits_rows, stream);
+                                        n_embd, vocab, lrows, stream);
     else
-        own::mmvq(output_type, output, q8, logits, n_embd, vocab, logits_rows, stream);
+        own::mmvq(output_type, output, q8, logits, n_embd, vocab, lrows, stream);
 
     const auto e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("output_head: ") + cudaGetErrorString(e));

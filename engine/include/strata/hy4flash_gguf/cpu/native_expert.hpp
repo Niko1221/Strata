@@ -29,12 +29,16 @@ enum class NativeArithmetic { Default, WindowInvariant };
 
 /// One layer's native expert geometry.
 struct NativeFmt {
-    int gu_type = -1, d_type = -1;      ///< GGUF type ids of gate/up and of down (Q8_0 = 8, Q4_K = 12, Q6_K = 14)
+    int gu_type = -1, d_type = -1;      ///< GGUF type ids of gate (and up when up_type < 0) and of down
+    int up_type = -1;                   ///< GGUF type id of up plane (-1 or == gu_type when gate and up share a type)
     int64_t n_embd = 0, n_ff = 0;
-    size_t gu_row = 0, d_row = 0;       ///< bytes per weight row
+    size_t gu_row = 0, d_row = 0;       ///< bytes per gate / down weight row
+    size_t up_row = 0;                  ///< bytes per up weight row (0 or == gu_row when gate and up share a type)
     size_t up_off = 0, down_off = 0;    ///< inside the blob
     size_t bytes = 0;                   ///< the whole blob
     size_t act_bytes = 0, h_bytes = 0;  ///< quantised activation sizes (n_embd and n_ff values as rule-E blocks)
+    int effective_up_type() const noexcept { return up_type >= 0 ? up_type : gu_type; }
+    size_t effective_up_row() const noexcept { return up_row > 0 ? up_row : gu_row; }
     /// prism.hadamard (hadamard.hpp): the experts of this layer are stored in a rotated basis.  The Hy4 CPU experts
     /// do not support it (CpuExperts rejects such a layer); the fields remain because expert_layout.cpp fills them.
     int had_block = 0;
@@ -56,6 +60,8 @@ bool native_experts_available() noexcept;
 /// Fills `f` for a layer; false (with a reason) for a type other than Q4_K / Q6_K / Q8_0, a width that is not a whole
 /// number of blocks (256 for the K-quants, 32 for Q8_0), n_ff > kNativeFfMax or an activation that does not fit the buffers.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err);
+/// Same as above when gate and up planes use different quant types (for example IQ3_S layer 15: gate=IQ2_S, up=IQ3_XXS).
+bool native_fmt(int gate_type, int up_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err);
 
 /// x (n_embd floats) -> the gate/up activation (act_bytes).
 void native_quant_act(const NativeFmt& f, const float* x, void* dst);

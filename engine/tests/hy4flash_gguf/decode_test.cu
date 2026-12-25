@@ -2,7 +2,10 @@
 // synthetic edge blocks, every variant of the matvec family against its single-column / grouped reference bit for bit,
 // the SwiGLU quantisers, the combine, the dequantiser, the BF16 matvec and a graph-capture check.
 // usage: decode_test [format-vectors dir]      (exit 77: no GPU)
+#include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
+#define GGML_COMMON_IMPL_CPP
+#include "strata/quant/strata-quant-common.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -78,34 +81,234 @@ double half_d(uint16_t h) {
 uint16_t half_bits(float f) { return __half_as_ushort(__float2half(f)); }
 
 struct Fmt { int elems, bytes; };
-Fmt fmt_of(int type) { return type == own::kTypeQ8_0 ? Fmt{32, 34} : type == own::kTypeQ4_K ? Fmt{256, 144} : Fmt{256, 210}; }
+Fmt fmt_of(int type) {
+    switch (type) {
+        case own::kTypeQ8_0:    return {32, 34};
+        case own::kTypeQ2_K:    return {256, 84};
+        case own::kTypeQ3_K:    return {256, 110};
+        case own::kTypeQ4_K:    return {256, 144};
+        case own::kTypeQ5_K:    return {256, 176};
+        case own::kTypeQ6_K:    return {256, 210};
+        case own::kTypeIQ2_XXS: return {256, 66};
+        case own::kTypeIQ2_XS:  return {256, 74};
+        case own::kTypeIQ3_XXS: return {256, 98};
+        case own::kTypeIQ4_NL:  return {32, 18};
+        case own::kTypeIQ3_S:   return {256, 110};
+        case own::kTypeIQ2_S:   return {256, 82};
+        case own::kTypeIQ4_XS:  return {256, 136};
+        case own::kTypeMXFP4:   return {32, 17};
+        case own::kTypeNVFP4:   return {64, 36};
+        default:                return {256, 210};
+    }
+}
 size_t row_bytes(int type, int K) { return (size_t) (K / fmt_of(type).elems) * fmt_of(type).bytes; }
-const char* type_name(int type) { return type == own::kTypeQ8_0 ? "Q8_0" : type == own::kTypeQ4_K ? "Q4_K" : "Q6_K"; }
+const char* type_name(int type) {
+    switch (type) {
+        case own::kTypeQ8_0:    return "Q8_0";
+        case own::kTypeQ2_K:    return "Q2_K";
+        case own::kTypeQ3_K:    return "Q3_K";
+        case own::kTypeQ4_K:    return "Q4_K";
+        case own::kTypeQ5_K:    return "Q5_K";
+        case own::kTypeQ6_K:    return "Q6_K";
+        case own::kTypeIQ2_XXS: return "IQ2_XXS";
+        case own::kTypeIQ2_XS:  return "IQ2_XS";
+        case own::kTypeIQ3_XXS: return "IQ3_XXS";
+        case own::kTypeIQ4_NL:  return "IQ4_NL";
+        case own::kTypeIQ3_S:   return "IQ3_S";
+        case own::kTypeIQ2_S:   return "IQ2_S";
+        case own::kTypeIQ4_XS:  return "IQ4_XS";
+        case own::kTypeMXFP4:   return "MXFP4";
+        case own::kTypeNVFP4:   return "NVFP4";
+        default:                return "UNKNOWN";
+    }
+}
 
-/// Per element: the weight-side value without the minimum term (wq), and per 32-block the minimum coefficient dmin*m
-/// (Q4_K only; 0 otherwise). y_i = wq_i - mn[i/32].
+double ue4m3_half_d(uint8_t raw) {
+    const int e = (raw >> 3) & 0x0F, m = raw & 7;
+    if (e == 0) return 0.5 * std::ldexp((double) m, -9);
+    if (e == 15 && m == 7) return 0.0;
+    return 0.5 * std::ldexp(1.0 + (double) m / 8.0, e - 7);
+}
+
+/// Per element: the weight-side value without the minimum term (wq), and per 16-block the minimum coefficient dmin*m
+/// (Q2_K, Q4_K, Q5_K; 0 otherwise). y_i = wq_i - mn[i/16].
 void parts_ref(int type, const uint8_t* row, int K, std::vector<double>& wq, std::vector<double>& mn) {
     wq.assign(K, 0.0);
-    mn.assign(K / 32, 0.0);
+    mn.assign(K / 16, 0.0);
     const Fmt f = fmt_of(type);
     for (int b = 0; b < K / f.elems; ++b) {
         const uint8_t* p = row + (size_t) b * f.bytes;
         if (type == own::kTypeQ8_0) {
             const double d = half_d(p[0] | (p[1] << 8));
             for (int i = 0; i < 32; ++i) wq[32 * b + i] = d * (int8_t) p[2 + i];
-        } else if (type == own::kTypeQ4_K) {
+        } else if (type == own::kTypeQ2_K) {
+            const double d = half_d(p[80] | (p[81] << 8)), dmin = half_d(p[82] | (p[83] << 8));
+            for (int ib = 0; ib < 8; ++ib) {
+                const int n128 = ib >> 2, sub = ib & 3;
+                const uint8_t* q = p + 16 + 32 * n128;
+                const int sc0 = p[2 * ib] & 15, m0 = p[2 * ib] >> 4;
+                const int sc1 = p[2 * ib + 1] & 15, m1 = p[2 * ib + 1] >> 4;
+                mn[16 * b + 2 * ib] = dmin * m0;
+                mn[16 * b + 2 * ib + 1] = dmin * m1;
+                for (int l = 0; l < 16; ++l) {
+                    wq[256 * b + 32 * ib + l] = d * sc0 * ((q[l] >> (2 * sub)) & 3);
+                    wq[256 * b + 32 * ib + 16 + l] = d * sc1 * ((q[l + 16] >> (2 * sub)) & 3);
+                }
+            }
+        } else if (type == own::kTypeQ3_K) {
+            const double d = half_d(p[108] | (p[109] << 8));
+            const uint8_t* sc_p = p + 96;
+            for (int ib = 0; ib < 8; ++ib) {
+                const int n128 = ib >> 2, sub = ib & 3;
+                const uint8_t* q = p + 32 + 32 * n128;
+                const uint8_t hm_bit = (uint8_t) (1u << ib);
+                for (int h16 = 0; h16 < 2; ++h16) {
+                    const int is = 2 * ib + h16;
+                    const unsigned lo4 = (is < 8) ? (sc_p[is] & 15u) : (sc_p[is - 8] >> 4);
+                    const unsigned hi2 = (sc_p[8 + (is & 3)] >> (2 * (is >> 2))) & 3u;
+                    const int sc = (int) (lo4 | (hi2 << 4)) - 32;
+                    for (int l = 0; l < 16; ++l) {
+                        const int l32 = 16 * h16 + l;
+                        const int qv = ((q[l32] >> (2 * sub)) & 3) - ((p[l32] & hm_bit) ? 0 : 4);
+                        wq[256 * b + 32 * ib + l32] = d * sc * qv;
+                    }
+                }
+            }
+        } else if (type == own::kTypeQ4_K || type == own::kTypeQ5_K) {
             const double d = half_d(p[0] | (p[1] << 8)), dmin = half_d(p[2] | (p[3] << 8));
             const uint8_t* s = p + 4;
-            const uint8_t* qs = p + 16;
+            const uint8_t* qh = (type == own::kTypeQ5_K) ? (p + 16) : nullptr;
+            const uint8_t* qs = (type == own::kTypeQ5_K) ? (p + 48) : (p + 16);
             for (int j = 0; j < 8; ++j) {
                 int sc, m;
                 if (j < 4) { sc = s[j] & 63; m = s[j + 4] & 63; }
                 else { sc = (s[j + 4] & 15) + 16 * (s[j - 4] >> 6); m = (s[j + 4] >> 4) + 16 * (s[j] >> 6); }
-                mn[8 * b + j] = dmin * m;
+                mn[16 * b + 2 * j] = dmin * m;
+                mn[16 * b + 2 * j + 1] = dmin * m;
                 for (int l = 0; l < 32; ++l) {
                     const int g = j / 2, h = j & 1;
-                    const int q = h ? (qs[32 * g + l] >> 4) : (qs[32 * g + l] & 15);
+                    int q = h ? (qs[32 * g + l] >> 4) : (qs[32 * g + l] & 15);
+                    if (qh != nullptr && (qh[l] & (1u << j))) q += 16;
                     wq[256 * b + 32 * j + l] = d * sc * q;
+                }
+            }
+        } else if (type == own::kTypeIQ2_XXS) {
+            const double d = half_d(p[0] | (p[1] << 8));
+            for (int ib = 0; ib < 8; ++ib) {
+                uint32_t aux0, aux1;
+                std::memcpy(&aux0, p + 2 + 8 * ib, 4);
+                std::memcpy(&aux1, p + 6 + 8 * ib, 4);
+                const double db = d * (0.5 + (double) (aux1 >> 28)) * 0.25;
+                for (int l = 0; l < 4; ++l) {
+                    const uint64_t g64 = iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu];
+                    const uint8_t sn = ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+                    for (int k = 0; k < 8; ++k) {
+                        const int gv = (int) ((g64 >> (8 * k)) & 0xFFu);
+                        wq[256 * b + 32 * ib + 8 * l + k] = db * ((sn & (1u << k)) ? -gv : gv);
+                    }
+                }
+            }
+        } else if (type == own::kTypeIQ2_XS) {
+            const double d = half_d(p[0] | (p[1] << 8));
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint8_t sc = p[66 + ib];
+                const double db0 = d * (0.5 + (double) (sc & 15)) * 0.25;
+                const double db1 = d * (0.5 + (double) (sc >> 4)) * 0.25;
+                for (int l = 0; l < 4; ++l) {
+                    const uint16_t q16 = p[2 + 8 * ib + 2 * l] | (uint16_t(p[2 + 8 * ib + 2 * l + 1]) << 8);
+                    const uint64_t g64 = iq2xs_grid[q16 & 511u];
+                    const uint8_t sn = ksigns_iq2xs[q16 >> 9];
+                    const double db = l < 2 ? db0 : db1;
+                    for (int k = 0; k < 8; ++k) {
+                        const int gv = (int) ((g64 >> (8 * k)) & 0xFFu);
+                        wq[256 * b + 32 * ib + 8 * l + k] = db * ((sn & (1u << k)) ? -gv : gv);
+                    }
+                }
+            }
+        } else if (type == own::kTypeIQ3_XXS) {
+            const double d = half_d(p[0] | (p[1] << 8));
+            for (int ib = 0; ib < 8; ++ib) {
+                uint32_t aux32;
+                std::memcpy(&aux32, p + 66 + 4 * ib, 4);
+                const double db = d * (0.5 + (double) (aux32 >> 28)) * 0.5;
+                for (int l = 0; l < 4; ++l) {
+                    const uint8_t sn = ksigns_iq2xs[(aux32 >> (7 * l)) & 127u];
+                    for (int h4 = 0; h4 < 2; ++h4) {
+                        const uint32_t g32 = iq3xxs_grid[p[2 + 8 * ib + 2 * l + h4]];
+                        for (int k = 0; k < 4; ++k) {
+                            const int gv = (int) ((g32 >> (8 * k)) & 0xFFu);
+                            wq[256 * b + 32 * ib + 8 * l + 4 * h4 + k] = db * ((sn & (1u << (4 * h4 + k))) ? -gv : gv);
+                        }
+                    }
+                }
+            }
+        } else if (type == own::kTypeIQ4_NL) {
+            const double d = half_d(p[0] | (p[1] << 8));
+            for (int j = 0; j < 16; ++j) {
+                wq[32 * b + j] = d * kvalues_iq4nl[p[2 + j] & 15];
+                wq[32 * b + 16 + j] = d * kvalues_iq4nl[p[2 + j] >> 4];
+            }
+        } else if (type == own::kTypeIQ3_S) {
+            const double d = half_d(p[0] | (p[1] << 8));
+            for (int ib = 0; ib < 8; ++ib) {
+                const int sc_nib = (ib & 1) ? (p[106 + (ib >> 1)] >> 4) : (p[106 + (ib >> 1)] & 15);
+                const double db = d * (1.0 + 2.0 * sc_nib);
+                const unsigned qh_b = p[66 + ib];
+                for (int l = 0; l < 4; ++l) {
+                    const uint8_t sn = p[74 + 4 * ib + l];
+                    for (int h4 = 0; h4 < 2; ++h4) {
+                        const unsigned idx = p[2 + 8 * ib + 2 * l + h4] | ((qh_b << (8 - 2 * l - h4)) & 0x100u);
+                        const uint32_t g32 = iq3s_grid[idx];
+                        for (int k = 0; k < 4; ++k) {
+                            const int gv = (int) ((g32 >> (8 * k)) & 0xFFu);
+                            wq[256 * b + 32 * ib + 8 * l + 4 * h4 + k] = db * ((sn & (1u << (4 * h4 + k))) ? -gv : gv);
+                        }
+                    }
+                }
+            }
+        } else if (type == own::kTypeIQ2_S) {
+            const double d = half_d(p[0] | (p[1] << 8));
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint8_t sc = p[74 + ib];
+                const double db0 = d * (0.5 + (double) (sc & 15)) * 0.25;
+                const double db1 = d * (0.5 + (double) (sc >> 4)) * 0.25;
+                const unsigned qh_b = p[66 + ib];
+                for (int l = 0; l < 4; ++l) {
+                    const unsigned idx = p[2 + 4 * ib + l] | ((qh_b << (8 - 2 * l)) & 0x300u);
+                    const uint64_t g64 = iq2s_grid[idx];
+                    const uint8_t sn = p[34 + 4 * ib + l];
+                    const double db = l < 2 ? db0 : db1;
+                    for (int k = 0; k < 8; ++k) {
+                        const int gv = (int) ((g64 >> (8 * k)) & 0xFFu);
+                        wq[256 * b + 32 * ib + 8 * l + k] = db * ((sn & (1u << k)) ? -gv : gv);
+                    }
+                }
+            }
+        } else if (type == own::kTypeIQ4_XS) {
+            const double d = half_d(p[0] | (p[1] << 8));
+            const uint16_t scales_h = p[2] | (uint16_t(p[3]) << 8);
+            for (int ib = 0; ib < 8; ++ib) {
+                const int ls = ((p[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15) | (((scales_h >> (2 * ib)) & 3) << 4);
+                const double dl = d * (ls - 32);
+                const uint8_t* q = p + 8 + 16 * ib;
+                for (int j = 0; j < 16; ++j) {
+                    wq[256 * b + 32 * ib + j] = dl * kvalues_iq4nl[q[j] & 15];
+                    wq[256 * b + 32 * ib + 16 + j] = dl * kvalues_iq4nl[q[j] >> 4];
+                }
+            }
+        } else if (type == own::kTypeMXFP4) {
+            const double d = std::ldexp(0.5, (int) p[0] - 127);
+            for (int j = 0; j < 16; ++j) {
+                wq[32 * b + j] = d * kvalues_fp4[p[1 + j] & 15];
+                wq[32 * b + 16 + j] = d * kvalues_fp4[p[1 + j] >> 4];
+            }
+        } else if (type == own::kTypeNVFP4) {
+            for (int s16 = 0; s16 < 4; ++s16) {
+                const double d = ue4m3_half_d(p[s16]);
+                const uint8_t* q = p + 4 + 8 * s16;
+                for (int j = 0; j < 8; ++j) {
+                    wq[64 * b + 16 * s16 + j] = d * kvalues_fp4[q[j] & 15];
+                    wq[64 * b + 16 * s16 + 8 + j] = d * kvalues_fp4[q[j] >> 4];
                 }
             }
         } else {
@@ -137,9 +340,18 @@ Dot dot_ref(int type, const uint8_t* row, const own::ActBlock* a, int K) {
             r.v += t;
             r.mag += std::fabs(t);
         }
-        const double t = mn[b] * (double) a[b].s;
-        r.v -= t;
-        r.mag += std::fabs(t);
+        if (type == own::kTypeQ2_K) {
+            int q0 = 0, q1 = 0;
+            for (int i = 0; i < 16; ++i) { q0 += a[b].q[i]; q1 += a[b].q[i + 16]; }
+            const double t0 = mn[2 * b] * ((double) a[b].d * q0);
+            const double t1 = mn[2 * b + 1] * ((double) a[b].d * q1);
+            r.v -= (t0 + t1);
+            r.mag += std::fabs(t0) + std::fabs(t1);
+        } else {
+            const double t = mn[2 * b] * (double) a[b].s;
+            r.v -= t;
+            r.mag += std::fabs(t);
+        }
     }
     return r;
 }
@@ -158,14 +370,29 @@ std::vector<uint8_t> make_weights(int type, int K, int rows, uint32_t seed, bool
         if (k == 2) return (uint16_t) (1 + r() % 1023);    // subnormal
         return half_bits(std::ldexp(0.5f + (r() & 1023) / 2048.0f, -(int) (r() % 10) - 4) * ((r() & 1) ? 1.f : -1.f));
     };
+    auto put16 = [](uint8_t* p, uint16_t v) { p[0] = v & 255; p[1] = v >> 8; };
     for (size_t blk = 0; blk < w.size() / f.bytes; ++blk) {
         uint8_t* p = w.data() + blk * f.bytes;
-        if (type == own::kTypeQ8_0) { const uint16_t d = sane_half(); p[0] = d & 255; p[1] = d >> 8; }
-        else if (type == own::kTypeQ4_K) {
+        if (type == own::kTypeQ4_K || type == own::kTypeQ5_K) {
             uint16_t d = sane_half(), m = sane_half();
-            if (extreme && (blk % 7) == 0) { d = 0x7bff; }
-            p[0] = d & 255; p[1] = d >> 8; p[2] = m & 255; p[3] = m >> 8;
-        } else { const uint16_t d = sane_half(); p[208] = d & 255; p[209] = d >> 8; }
+            if (extreme && (blk % 7) == 0) d = 0x7bff;
+            put16(p, d); put16(p + 2, m);
+        } else if (type == own::kTypeQ2_K) {
+            put16(p + 80, sane_half()); put16(p + 82, sane_half());
+        } else if (type == own::kTypeQ3_K) {
+            put16(p + 108, sane_half());
+        } else if (type == own::kTypeQ6_K) {
+            put16(p + 208, sane_half());
+        } else if (type == own::kTypeMXFP4) {
+            const uint8_t edges[5] = {0, 1, 2, 127, 155};
+            p[0] = (extreme && (blk % 5) < 5 && blk < 10) ? edges[blk % 5] : (uint8_t) (110 + (r() % 24));
+        } else if (type == own::kTypeNVFP4) {
+            const uint8_t edges[7] = {0x00, 0x01, 0x07, 0x08, 0x7E, 0x7F, 0xFF};
+            for (int j = 0; j < 4; ++j)
+                p[j] = (extreme && blk < 4) ? edges[(blk * 4 + j) % 7] : (uint8_t) (r() % 120);
+        } else {
+            put16(p, sane_half());
+        }
     }
     return w;
 }
@@ -302,7 +529,7 @@ void test_golden(const std::string& dir) {
             std::vector<double> wq, mn;
             parts_ref(g.type, bin.data(), n, wq, mn);
             double worst = 0;
-            for (int i = 0; i < n; ++i) worst = std::max(worst, std::fabs(wq[i] - mn[i / 32] - exp[i]));
+            for (int i = 0; i < n; ++i) worst = std::max(worst, std::fabs(wq[i] - mn[i / 16] - exp[i]));
             CHECK(worst == 0.0, "%s: the test's own float64 decoder differs from the golden by %g", g.name, worst);
         }
         std::printf("PASS golden %s: %d values bit-exact\n", g.name, n);
@@ -310,8 +537,14 @@ void test_golden(const std::string& dir) {
 }
 
 void test_dequant_synthetic() {
-    // sc/m 63, nibbles 0 / 15, Q6_K scales -128 / 127 with q extremes, subnormal and max half d, odd rows via row0
-    for (int type : {own::kTypeQ4_K, own::kTypeQ6_K, own::kTypeQ8_0}) {
+    // sc/m 63, nibbles 0 / 15, Q6_K scales -128 / 127 with q extremes, subnormal and max half d, odd rows via row0,
+    // plus all 11 PR #11407 quant types and IQ4_NL.
+    const int types[] = {own::kTypeQ4_K, own::kTypeQ6_K, own::kTypeQ8_0,
+                         own::kTypeQ2_K, own::kTypeQ3_K, own::kTypeQ5_K,
+                         own::kTypeIQ2_XXS, own::kTypeIQ2_XS, own::kTypeIQ2_S,
+                         own::kTypeIQ3_XXS, own::kTypeIQ3_S, own::kTypeIQ4_XS,
+                         own::kTypeMXFP4, own::kTypeNVFP4, own::kTypeIQ4_NL};
+    for (int type : types) {
         const int K = 512, rows = 5;
         auto w = make_weights(type, K, rows, 99 + type, true);
         const Fmt f = fmt_of(type);
@@ -324,12 +557,17 @@ void test_dequant_synthetic() {
                     for (int i = 16; i < 144; ++i) p[i] = r ? 0xff : 0x00;           // nibbles 15 / 0
                     const uint16_t d = b ? 0x7bff : 0x0001, m = b ? 0x0001 : 0x7bff;
                     p[0] = d & 255; p[1] = d >> 8; p[2] = m & 255; p[3] = m >> 8;
+                } else if (type == own::kTypeQ5_K) {
+                    for (int i = 4; i < 16; ++i) p[i] = 0xff;
+                    for (int i = 16; i < 176; ++i) p[i] = r ? 0xff : 0x00;
+                    const uint16_t d = b ? 0x7bff : 0x0001, m = b ? 0x0001 : 0x7bff;
+                    p[0] = d & 255; p[1] = d >> 8; p[2] = m & 255; p[3] = m >> 8;
                 } else if (type == own::kTypeQ6_K) {
                     for (int i = 0; i < 192; ++i) p[i] = r ? 0xff : 0x00;           // q = 31 / -32
                     for (int i = 0; i < 16; ++i) p[192 + i] = (i % 2) ? 127 : 0x80;  // scales 127 / -128
                     const uint16_t d = b ? 0x7bff : 0x0001;
                     p[208] = d & 255; p[209] = d >> 8;
-                } else {
+                } else if (type == own::kTypeQ8_0) {
                     for (int i = 0; i < 32; ++i) p[2 + i] = (i % 3 == 0) ? 0x80 : (r ? 0x7f : 0x81);
                     const uint16_t d = b ? 0x7bff : 0x0001;
                     p[0] = d & 255; p[1] = d >> 8;
@@ -339,7 +577,7 @@ void test_dequant_synthetic() {
         dw.put(w);
         for (int row0 : {0, 2}) {
             const int nrows = rows - row0;
-            CHECK(own::dequant_f32(type, dw.p, row0, nrows, K, out.as<float>(), g_stream), "dequant refused");
+            CHECK(own::dequant_f32(type, dw.p, row0, nrows, K, out.as<float>(), g_stream), "%s dequant refused", type_name(type));
             ck(cudaStreamSynchronize(g_stream));
             const auto y = out.get<float>((size_t) nrows * K);
             int bad = 0;
@@ -347,12 +585,13 @@ void test_dequant_synthetic() {
                 std::vector<double> wq, mn;
                 parts_ref(type, w.data() + (size_t) (row0 + r) * row_bytes(type, K), K, wq, mn);
                 for (int i = 0; i < K; ++i) {
-                    const float e = (float) (wq[i] - mn[i / 32]);
+                    const float e = (float) (wq[i] - mn[i / 16]);
                     bad += std::memcmp(&e, &y[(size_t) r * K + i], 4) != 0;
                 }
             }
             CHECK(bad == 0, "%s synthetic dequant: %d values differ (row0 %d)", type_name(type), bad, row0);
         }
+        if (!own::mmvq_supported(type)) continue;
         // matvec on the same extreme blocks against the oracle (activations incl. all-zero and tie blocks)
         std::vector<float> x = make_acts(K, 2, 5);
         for (int i = 0; i < 32; ++i) x[i] = 0.f;
@@ -371,7 +610,7 @@ void test_dequant_synthetic() {
                       type_name(type), c, r, y[(size_t) c * rows + r], d.v, d.mag);
             }
     }
-    std::printf("PASS synthetic edge blocks (sc/m 63, nibbles 0/15, Q6_K scales -128/127, subnormal and max d, zero and tie activations)\n");
+    std::printf("PASS synthetic edge blocks and dequant_f32 bit-exact across all 15 quant formats\n");
 }
 
 // One matrix, n columns: oracle bound on sampled rows, and T-column == T single-column bitwise.
@@ -440,11 +679,9 @@ void test_mmvq_all() {
                 cases += 2;
             }
         // narrow Q8_0 shapes: split over 2 warps a row (n_out <= 1024, K >= 2048) and the neighbours that are not
-        if (type == own::kTypeQ8_0) {
-            const std::pair<int, int> narrow_shapes[] = {{3072, 576}, {3072, 575}, {3072, 1024}, {3072, 1025}, {2048, 1024}, {2048, 33}, {1536, 576}, {3072, 128}, {8192, 16}, {4096, 1}};
-            for (const auto sh : narrow_shapes)
+        if (type == own::kTypeQ8_0)
+            for (const auto sh : {std::pair<int, int>{3072, 576}, {3072, 575}, {3072, 1024}, {3072, 1025}, {2048, 1024}, {2048, 33}, {1536, 576}, {3072, 128}, {8192, 16}, {4096, 1}})
                 for (int ncols : {1, 2, 3, 4, 8, 16}) { test_mmvq_case(type, sh.first, sh.second, ncols, 7500 + sh.second + ncols); ++cases; }
-        }
         // wide matrices (the Hy4 widths): big n_out only with the cheaper K
         for (int ncols : {1, 4}) {
             test_mmvq_case(type, 1536, 16384, ncols, 7000 + ncols);
@@ -453,6 +690,28 @@ void test_mmvq_all() {
         }
     }
     std::printf("%s mmvq vs float64 oracle (1e-5 of the term magnitude) and T-column == T single-column: %d cases\n", g_fail == f0 ? "PASS" : "FAILED", cases);
+}
+
+void test_mmvq_new_types() {
+    const int f0 = g_fail;
+    int cases = 0;
+    const int new_types[] = {own::kTypeQ2_K, own::kTypeQ3_K, own::kTypeQ5_K,
+                             own::kTypeIQ2_XXS, own::kTypeIQ2_XS, own::kTypeIQ2_S,
+                             own::kTypeIQ3_XXS, own::kTypeIQ3_S, own::kTypeIQ4_XS,
+                             own::kTypeMXFP4, own::kTypeNVFP4};
+    for (int type : new_types) {
+        std::vector<int> ks = {256, 768, 1536};
+        if (type == own::kTypeMXFP4) ks = {32, 64, 256, 768, 1536};
+        else if (type == own::kTypeNVFP4) ks = {64, 128, 256, 768, 1536};
+        for (int K : ks)
+            for (int n_out : {1, 16, 67})
+                for (int ncols : {1, 2, 4, 8, 11}) {
+                    test_mmvq_case(type, K, n_out, ncols, 20000 + cases);
+                    ++cases;
+                }
+    }
+    std::printf("%s mmvq new 11 quant types (oracle + multi-col + R=1/2/4 parity): %d cases\n",
+                g_fail == f0 ? "PASS" : "FAILED", cases);
 }
 
 /// Grouped family on a stack of `slots` matrices.
@@ -581,7 +840,7 @@ void test_grouped(int type, int K = 1536, int n_out = 48, int slots = 24) {
     // grouped_multi: group g applies matrix g (or ids) to ncols columns
     for (int ncols : {1, 2, 3, 5, 8, 9, 16}) {
         const int n_group = std::min(6, 64 / ncols);
-        std::vector<int32_t> ids = {3, 0, -1, 5, 5, slots - 1};
+        std::vector<int32_t> ids = {3 % slots, 0, -1, 5 % slots, 5 % slots, slots - 1};
         Dev di(ids.size() * 4), y1((size_t) n_group * ncols * n_out * 4);
         di.put(ids);
         y1.fill(0x42);
@@ -845,6 +1104,179 @@ void test_graph() {
     std::printf("PASS captured graph (quantise -> pair -> masked swiglu -> grouped down) replays eager bit for bit\n");
 }
 
+void test_fused_gu_swiglu() {
+    const int f0 = g_fail;
+    const int types[] = {own::kTypeQ4_K, own::kTypeQ6_K, own::kTypeQ8_0,
+                         own::kTypeIQ2_S, own::kTypeIQ3_S, own::kTypeIQ4_XS, own::kTypeQ5_K};
+    for (int type : types) {
+        const int K = 512, n_out = 128, slots = 10, n_group = 18;
+        const size_t wstride = row_bytes(type, K) * n_out;
+        const size_t xrow = own::act_size(K, 1);
+        const auto wg = make_weights(type, K, n_out * slots, 3100 + type);
+        const auto wu = make_weights(type, K, n_out * slots, 3200 + type);
+        const auto x = make_acts(K, n_group, 3300 + type);
+        Dev dwg(wg.size()), dwu(wu.size()), img(own::act_size(K, n_group));
+        dwg.put(wg); dwu.put(wu);
+        quant_dev(x, K, n_group, img);
+
+        // 1. Single/multi-column pair (unclamped and clamped)
+        for (int ncols : {1, 2, 4, 8, 9}) {
+            for (float clamp : {0.0f, 7.0f}) {
+                Dev gbuf((size_t) ncols * n_out * 4), ubuf((size_t) ncols * n_out * 4);
+                Dev ref_q8(own::act_size(n_out, ncols)), got_q8(own::act_size(n_out, ncols));
+                ref_q8.fill(0x33); got_q8.fill(0x33);
+                CHECK(own::mmvq_pair(type, dwg.p, dwu.p, img.p, gbuf.as<float>(), ubuf.as<float>(), K, n_out, ncols, g_stream),
+                      "%s pair ref refused", type_name(type));
+                if (clamp > 0.0f) own::swiglu_clamp_quantize_act(gbuf.as<float>(), ubuf.as<float>(), ref_q8.p, n_out, ncols, clamp, g_stream);
+                else own::swiglu_quantize_act(gbuf.as<float>(), ubuf.as<float>(), ref_q8.p, n_out, ncols, g_stream);
+                CHECK(own::mmvq_pair_swiglu_quant(type, dwg.p, dwu.p, img.p, got_q8.p, K, n_out, ncols, clamp, g_stream),
+                      "%s fused pair refused", type_name(type));
+                ck(cudaStreamSynchronize(g_stream));
+                const auto a = read_image(ref_q8, n_out, ncols);
+                const auto b = read_image(got_q8, n_out, ncols);
+                CHECK(std::memcmp(a.data(), b.data(), a.size() * sizeof(own::ActBlock)) == 0,
+                      "%s fused pair_swiglu_quant ncols=%d clamp=%g differs from unfused", type_name(type), ncols, clamp);
+            }
+        }
+
+        // 2. Grouped & Window with skipped (-1) entries and striped grid_cap
+        std::vector<int32_t> ids = {0, 0, 0, -1, 2, 2, 2, 2, 2, 5, -1, 7, 7, 9, 9, 9, -1, 1};
+        Dev di(ids.size() * 4);
+        di.put(ids);
+        for (int shared : {0, 1}) {
+            const size_t xs = shared ? 0 : xrow;
+            Dev gbuf((size_t) n_group * n_out * 4), ubuf((size_t) n_group * n_out * 4);
+            Dev ref_q8(own::act_size(n_out, n_group)), got_g(own::act_size(n_out, n_group)), got_w(own::act_size(n_out, n_group));
+            ref_q8.fill(0x5A); got_g.fill(0x5A); got_w.fill(0x5A);
+            CHECK(own::mmvq_grouped_pair(type, dwg.p, wstride, dwu.p, wstride, img.p, xs, gbuf.as<float>(), ubuf.as<float>(), K, n_out, n_group, g_stream, di.as<int32_t>(), 1), "grouped_pair ref");
+            own::swiglu_clamp_quantize_act_masked(gbuf.as<float>(), ubuf.as<float>(), ref_q8.p, n_out, n_group, 7.0f, di.as<int32_t>(), g_stream);
+            CHECK(own::mmvq_grouped_pair_swiglu_quant(type, dwg.p, wstride, dwu.p, wstride, img.p, xs, got_g.p, K, n_out, n_group, 7.0f, di.as<int32_t>(), g_stream, 4),
+                  "%s fused grouped_pair_swiglu_quant refused", type_name(type));
+            CHECK(own::mmvq_window_pair_swiglu_quant(type, dwg.p, wstride, dwu.p, wstride, img.p, xs, got_w.p, K, n_out, n_group, 7.0f, di.as<int32_t>(), 4, g_stream),
+                  "%s fused window_pair_swiglu_quant refused", type_name(type));
+            ck(cudaStreamSynchronize(g_stream));
+            const auto rb = ref_q8.get<uint8_t>(own::act_size(n_out, n_group));
+            const auto gb = got_g.get<uint8_t>(own::act_size(n_out, n_group));
+            const auto wb = got_w.get<uint8_t>(own::act_size(n_out, n_group));
+            CHECK(std::memcmp(rb.data(), gb.data(), rb.size()) == 0, "%s fused grouped differs (shared=%d)", type_name(type), shared);
+            CHECK(std::memcmp(rb.data(), wb.data(), rb.size()) == 0, "%s fused window differs (shared=%d)", type_name(type), shared);
+        }
+    }
+    std::printf("%s fused gate+up+SwiGLU+Rule-E quant bit-identical to unfused (pair, grouped, striped, window, masked)\n",
+                g_fail == f0 ? "PASS" : "FAILED");
+}
+
+void test_fused_norm_and_launch() {
+    const int f0 = g_fail;
+    const float eps = 1e-5f;
+    // 1. rms_norm_quantize_act vs rms_norm_block + quantize_act (0-ULP bit-exact)
+    for (int cols : {64, 256, 1536, 3072, 12288}) {
+        const int rows = (cols >= 12288) ? 2 : 5;
+        std::vector<float> x = make_acts(cols, rows, 4100 + cols);
+        std::vector<float> w(cols);
+        for (int i = 0; i < cols; ++i) w[i] = 0.5f + urand();
+        Dev dx(x.size() * 4), dw(w.size() * 4);
+        dx.put(x); dw.put(w);
+        for (int weighted : {0, 1}) {
+            const float* wp = weighted ? dw.as<float>() : nullptr;
+            Dev ref_f(x.size() * 4), ref_q(own::act_size(cols, rows));
+            own::rms_norm_block(dx.as<float>(), wp, ref_f.as<float>(), rows, cols, eps, g_stream);
+            own::quantize_act(ref_f.as<float>(), ref_q.p, cols, rows, g_stream);
+
+            // out-of-place
+            Dev got_f(x.size() * 4), got_q(own::act_size(cols, rows));
+            own::rms_norm_quantize_act(dx.as<float>(), wp, got_f.as<float>(), got_q.p, rows, cols, eps, g_stream);
+            // in-place
+            Dev ip_f(x.size() * 4), ip_q(own::act_size(cols, rows));
+            ip_f.put(x);
+            own::rms_norm_quantize_act(ip_f.as<float>(), wp, ip_f.as<float>(), ip_q.p, rows, cols, eps, g_stream);
+            // null f32 output
+            Dev nf_q(own::act_size(cols, rows));
+            own::rms_norm_quantize_act(dx.as<float>(), wp, nullptr, nf_q.p, rows, cols, eps, g_stream);
+            ck(cudaStreamSynchronize(g_stream));
+
+            const auto rf = ref_f.get<float>(x.size()), gf = got_f.get<float>(x.size()), ipf = ip_f.get<float>(x.size());
+            const auto rq = read_image(ref_q, cols, rows);
+            const auto gq = read_image(got_q, cols, rows);
+            const auto ipq = read_image(ip_q, cols, rows);
+            const auto nfq = read_image(nf_q, cols, rows);
+            CHECK(bits_equal(rf.data(), gf.data(), rf.size()), "rms_norm_quant f32 cols=%d w=%d", cols, weighted);
+            CHECK(bits_equal(rf.data(), ipf.data(), rf.size()), "rms_norm_quant in-place f32 cols=%d w=%d", cols, weighted);
+            CHECK(std::memcmp(rq.data(), gq.data(), rq.size() * sizeof(own::ActBlock)) == 0, "rms_norm_quant q8 cols=%d w=%d", cols, weighted);
+            CHECK(std::memcmp(rq.data(), ipq.data(), rq.size() * sizeof(own::ActBlock)) == 0, "rms_norm_quant in-place q8 cols=%d w=%d", cols, weighted);
+            CHECK(std::memcmp(rq.data(), nfq.data(), rq.size() * sizeof(own::ActBlock)) == 0, "rms_norm_quant null-f32 q8 cols=%d w=%d", cols, weighted);
+        }
+    }
+
+    // 2. rms_norm_strided vs per-token rms_norm_block (Engram kv -> nk + nv pattern)
+    {
+        const int n_embd = 3072, hc = 4, n_tok = 17;
+        const size_t kv_elems = (size_t) n_tok * (hc + 1) * n_embd;
+        std::vector<float> kv(kv_elems);
+        for (auto& v : kv) v = nrand();
+        Dev dkv(kv_elems * 4);
+        dkv.put(kv);
+        Dev ref_nk((size_t) n_tok * hc * n_embd * 4), ref_nv((size_t) n_tok * n_embd * 4);
+        Dev got_nk((size_t) n_tok * hc * n_embd * 4), got_nv((size_t) n_tok * n_embd * 4);
+        for (int t = 0; t < n_tok; ++t) {
+            own::rms_norm_block(dkv.as<float>() + (size_t) t * (hc + 1) * n_embd, nullptr,
+                                ref_nk.as<float>() + (size_t) t * hc * n_embd, hc, n_embd, eps, g_stream);
+            own::rms_norm_block(dkv.as<float>() + ((size_t) t * (hc + 1) + hc) * n_embd, nullptr,
+                                ref_nv.as<float>() + (size_t) t * n_embd, 1, n_embd, eps, g_stream);
+        }
+        const std::int64_t kv_stride = (std::int64_t) (hc + 1) * n_embd;
+        own::rms_norm_strided(dkv.as<float>(), nullptr, got_nk.as<float>(), (std::int64_t) hc * n_tok, n_embd,
+                              hc, kv_stride, (std::int64_t) hc * n_embd, eps, g_stream);
+        own::rms_norm_strided(dkv.as<float>() + (size_t) hc * n_embd, nullptr, got_nv.as<float>(), n_tok, n_embd,
+                              1, kv_stride, n_embd, eps, g_stream);
+        ck(cudaStreamSynchronize(g_stream));
+        CHECK(bits_equal(ref_nk.get<float>((size_t) n_tok * hc * n_embd).data(),
+                         got_nk.get<float>((size_t) n_tok * hc * n_embd).data(), (size_t) n_tok * hc * n_embd),
+              "rms_norm_strided nk differs");
+        CHECK(bits_equal(ref_nv.get<float>((size_t) n_tok * n_embd).data(),
+                         got_nv.get<float>((size_t) n_tok * n_embd).data(), (size_t) n_tok * n_embd),
+              "rms_norm_strided nv differs");
+    }
+
+    // 3. dequant_f32_gather_broadcast vs per-token dequant_f32 + host broadcast
+    {
+        const int K = 512, vocab = 29, hc = 4;
+        const std::vector<int32_t> ids = {0, 28, 5, 5, 13, 1, 27, 19, 0, 11, 7, 22, 16, 3, 28, 9, 4, 15, 2};
+        const int n_tok = (int) ids.size();
+        Dev dids(ids.size() * 4);
+        dids.put(ids);
+        const int types[] = {own::kTypeQ8_0, own::kTypeQ4_K, own::kTypeQ6_K,
+                             own::kTypeIQ2_S, own::kTypeIQ3_S, own::kTypeIQ4_XS,
+                             own::kTypeQ5_K, own::kTypeMXFP4, own::kTypeNVFP4};
+        for (int type : types) {
+            const auto w = make_weights(type, K, vocab, 4500 + type);
+            Dev dw(w.size());
+            dw.put(w);
+            Dev ref_rows((size_t) n_tok * K * 4), got_out((size_t) n_tok * hc * K * 4), got_one((size_t) hc * K * 4);
+            for (int t = 0; t < n_tok; ++t)
+                CHECK(own::dequant_f32(type, dw.p, ids[t], 1, K, ref_rows.as<float>() + (size_t) t * K, g_stream),
+                      "dequant_f32 ref %s", type_name(type));
+            CHECK(own::dequant_f32_gather_broadcast(type, dw.p, dids.as<int32_t>(), 0, n_tok, K, hc, got_out.as<float>(), g_stream),
+                  "gather_broadcast %s", type_name(type));
+            CHECK(own::dequant_f32_gather_broadcast(type, dw.p, nullptr, ids[4], 1, K, hc, got_one.as<float>(), g_stream),
+                  "gather_broadcast single %s", type_name(type));
+            ck(cudaStreamSynchronize(g_stream));
+            const auto rr = ref_rows.get<float>((size_t) n_tok * K);
+            const auto go = got_out.get<float>((size_t) n_tok * hc * K);
+            const auto g1 = got_one.get<float>((size_t) hc * K);
+            int bad = 0;
+            for (int t = 0; t < n_tok; ++t)
+                for (int h = 0; h < hc; ++h)
+                    bad += std::memcmp(&rr[(size_t) t * K], &go[((size_t) t * hc + h) * K], K * 4) != 0;
+            for (int h = 0; h < hc; ++h)
+                bad += std::memcmp(&rr[(size_t) 4 * K], &g1[(size_t) h * K], K * 4) != 0;
+            CHECK(bad == 0, "dequant_f32_gather_broadcast %s: %d stream mismatches", type_name(type), bad);
+        }
+    }
+    std::printf("%s fused rms_norm+quant, strided rms_norm, and gather_broadcast bit-identical\n",
+                g_fail == f0 ? "PASS" : "FAILED");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -857,6 +1289,7 @@ int main(int argc, char** argv) {
     test_dequant_synthetic();
     test_dequant_types();
     test_mmvq_all();
+    test_mmvq_new_types();
     for (int ov : {0, 1, 2, 4}) {
         set_ov(ov);
         std::printf("-- rows a warp forced to %d (0 = automatic)\n", ov);
@@ -864,10 +1297,24 @@ int main(int argc, char** argv) {
         test_grouped(own::kTypeQ8_0, 3072, 576, 8);   // a split shape through every grouped variant
     }
     set_ov(0);
+    for (int type : {own::kTypeQ2_K, own::kTypeQ3_K, own::kTypeQ5_K,
+                     own::kTypeIQ2_XXS, own::kTypeIQ2_XS, own::kTypeIQ2_S,
+                     own::kTypeIQ3_XXS, own::kTypeIQ3_S, own::kTypeIQ4_XS,
+                     own::kTypeMXFP4, own::kTypeNVFP4}) {
+        test_grouped(type, 512, 37, 12);
+    }
+    for (int ov : {1, 2, 4}) {
+        set_ov(ov);
+        for (int type : {own::kTypeIQ2_S, own::kTypeIQ3_S, own::kTypeIQ4_XS, own::kTypeQ5_K})
+            test_grouped(type, 512, 37, 12);
+    }
+    set_ov(0);
     test_swiglu();
     test_combine();
     test_bf16();
     test_graph();
+    test_fused_gu_swiglu();
+    test_fused_norm_and_launch();
     ck(cudaStreamDestroy(g_stream));
     std::printf("decode_test: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
