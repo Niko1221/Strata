@@ -407,7 +407,7 @@ class TunnelReuse(Base):
         tunnel_calls = []
         pool = N._reuse_pool()
         host = "origin.example.com"
-        pool.pop(host, None)
+        pool.pop((host, "proxy.example.com"), None)
         try:
             mixin = N._ReuseMixin()
             mixin._debuglevel = 0
@@ -424,7 +424,43 @@ class TunnelReuse(Base):
             self.assertEqual(tunnel_calls, ["proxy.example.com"],
                              "the tunnel is set up once (first request), not re-set on the reused established connection")
         finally:
-            pool.pop(host, None)
+            pool.pop((host, "proxy.example.com"), None)
+
+    def test_two_hosts_through_one_proxy_get_their_own_connection(self):
+        """Regression (reported upstream, Windows + a system proxy): behind a proxy urllib leaves the
+        proxy host on ``req.host`` and the target on ``req._tunnel_host``. The pool was keyed by
+        ``req.host`` alone, so the connection tunneled to the first target served the second one and
+        its request went down the wrong tunnel: github.com answered for
+        release-assets.githubusercontent.com, and the ``releases/latest/download`` redirect chain
+        (302 -> 302 -> 301) ended in a 404, so every update read failed. Each tunnel target must get
+        its own pooled connection."""
+        tunnel_calls = []
+        pool = N._reuse_pool()
+        proxy = "proxy.example.com:7897"
+        targets = ("a.example.com", "b.example.com")
+        for target in targets:
+            pool.pop((proxy, target), None)
+        pool.pop(proxy, None)
+        try:
+            mixin = N._ReuseMixin()
+            mixin._debuglevel = 0
+            conns = []
+            for target in targets:
+                req = urllib.request.Request(f"https://{target}/f")
+                req.host = proxy                     # what urllib's ProxyHandler leaves on the request
+                req.timeout = 10.0
+                req._tunnel_host = target
+                answer = mixin.do_open(self._fake_conn_factory(tunnel_calls), req)
+                conns.append(answer._conn)
+                answer.close()
+            self.assertEqual(tunnel_calls, ["a.example.com", "b.example.com"],
+                             "each target host is tunneled on its own connection, not on the first host's")
+            self.assertIsNot(conns[0], conns[1],
+                             "the second host does not reuse the first host's already-tunneled connection")
+        finally:
+            for target in targets:
+                pool.pop((proxy, target), None)
+            pool.pop(proxy, None)
 
 
 if __name__ == "__main__":
