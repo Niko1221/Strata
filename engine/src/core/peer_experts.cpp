@@ -81,13 +81,23 @@ bool p2p_copies_data(int device) {
         const int from = dir == 0 ? 0 : 1, to = 1 - from;
         {
             On on(dev[from]);
-            if (cudaMemcpy(d[from], h.data(), kN * 4, cudaMemcpyHostToDevice) != cudaSuccess) { tested = false; break; }
+            // Sync dev[from] after H2D so dev[to]'s non-blocking peer copy stream never reads stale bytes.
+            if (cudaMemcpy(d[from], h.data(), kN * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaDeviceSynchronize() != cudaSuccess) { tested = false; break; }
         }
         {
             On on(dev[to]);
             // the memset runs on this device's stream and the peer copy on another: without the wait it can land after
             // the copy (HIP, gfx1100 pair: every test copy into the peer read back as zeros) and fake a broken P2P path
             if (cudaMemset(d[to], 0, kN * 4) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+                tested = false;
+                break;
+            }
+            // Warm up once before timing so cold NVLink/driver wakeup jitter does not falsely trip the 2 ms PHB guard.
+            if (cudaMemcpyPeerAsync(d[to], dev[to], d[from], dev[from], kN * 4, st[to]) != cudaSuccess ||
+                cudaStreamSynchronize(st[to]) != cudaSuccess ||
+                cudaMemset(d[to], 0, kN * 4) != cudaSuccess ||
+                cudaDeviceSynchronize() != cudaSuccess) {
                 tested = false;
                 break;
             }
@@ -106,8 +116,15 @@ bool p2p_copies_data(int device) {
         if (d[k] != nullptr) cudaFree(d[k]);
     }
     if (!tested) { cudaGetLastError(); return false; }
-    if (!ok) return false;
-    return copy_ms <= 2.0;   // reject stalling PCIe host-bridge P2P (~98 ms/copy) in favor of portable host staging
+    if (!ok) {
+        std::fprintf(stderr, "strata: peer GPU %d: P2P test copy data mismatch (copy_ms=%.3f)\n", device, copy_ms);
+        return false;
+    }
+    if (copy_ms > 2.0) {
+        std::fprintf(stderr, "strata: peer GPU %d: P2P test copy data exact but slow (copy_ms=%.3f > 2.0 ms)\n", device, copy_ms);
+        return false;
+    }
+    return true;
 }
 
 bool ck(cudaError_t e, const char* what, std::string& err) {
