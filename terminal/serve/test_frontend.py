@@ -7,7 +7,7 @@ from unittest import mock
 
 from jinja2.defaults import DEFAULT_FILTERS
 
-from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages, require_messages
+from serve.frontend import ChatTemplate, _has_tag, anthropic_to_messages, openai_to_messages, require_messages
 from serve.server import ByteTokenizer, MockEngine, Service
 
 
@@ -676,3 +676,15 @@ class PromptClosedThinking(unittest.TestCase):
     def test_trailing_whitespace_is_independent_of_token_count(self):
         svc = self.service("<think></think>" + " " * 32)
         self.assertFalse(svc.prepare(self.messages, None, {}, 64)[1])
+
+
+class LiteralTagDetection(unittest.TestCase):
+    def test_literal_tags_match_recursively_and_escape_regex_metacharacters(self):
+        tags = {"<|x|>": "<|x|>", "a.b": "a.b"}
+        self.assertTrue(_has_tag("pre<|x|>post", tags))
+        self.assertTrue(_has_tag({"text": ["none", "a.b"]}, tags))
+        self.assertFalse(_has_tag("aXb", tags))
+
+
+if __name__ == "__main__":
+    unittest.main()

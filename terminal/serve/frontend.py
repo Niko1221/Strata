@@ -652,9 +652,17 @@ def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
     return v
 
 
+_HAS_TAG_RE_CACHE: dict[tuple[str, ...], re.Pattern] = {}
+
+
 def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
     if isinstance(v, str):
-        return any(tag in v for tag in tags)
+        key = tuple(tags)
+        rx = _HAS_TAG_RE_CACHE.get(key)
+        if rx is None:
+            rx = re.compile("|".join(map(re.escape, key))) if key else re.compile(r"(?!)")
+            _HAS_TAG_RE_CACHE[key] = rx
+        return rx.search(v) is not None
     if isinstance(v, dict):
         return any(_has_tag(x, tags) for x in v.values())
     if isinstance(v, list):
