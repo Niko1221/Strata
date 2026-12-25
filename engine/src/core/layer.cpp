@@ -974,6 +974,7 @@ void qsa_set_kv_elastic(bool enabled, int64_t init_cells) {
     g_kv_elastic = enabled && strata::core::vmm_available();
     if (init_cells > 0) g_kv_elastic_init = init_cells;
 }
+void qsa_release_elastic_pools() { g_pools.clear(); }
 bool qsa_kv_elastic() { return g_kv_elastic; }
 void qsa_set_slot_kv_elastic(bool enabled, int64_t init_cells) {
     g_slot_kv_elastic = enabled && strata::core::vmm_available();

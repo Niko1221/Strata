@@ -12353,14 +12353,12 @@ int main(int argc, char **argv) try {
                 }
             auto parked = conversations.best(ids, req_imgs, want_cvec);
             std::optional<strata::core::SavedConversation> incoming;
-            if (parked.tokens > std::max(resume, slot_tokens)) incoming.emplace(conversations.take(parked.index));
-            // The SSD tier: a conversation the RAM tier no longer holds, when it gives this prompt more than anything else
-            // here does.  Read with the same limits a session file gets, so an entry this build cannot restore is refused
-            // rather than loaded short.
-            if (!incoming && spill.enabled() && stages.empty() && spill_id) {
+            // #11410: check the SSD tier BEFORE committing to a shorter RAM prefix match, so a partial
+            // conversation parked in RAM never hides a longer/full copy on SSD.
+            if (spill.enabled() && stages.empty() && spill_id) {
                 const auto sp = spill.best(ids, req_imgs, want_cvec);
                 const auto sp_entry = sp.tokens > 0 ? spill.find(sp.serial) : std::nullopt;
-                if (sp_entry && sp.tokens > std::max(resume, slot_tokens)) {
+                if (sp_entry && sp.tokens > std::max(std::max(resume, slot_tokens), parked.tokens)) {
                     const int64_t sp_tokens = (int64_t) sp_entry->live.ids.size();
                     const uint64_t sp_bytes = sp_entry->bytes;
                     strata::core::SavedConversation image;
@@ -12403,10 +12401,11 @@ int main(int argc, char **argv) try {
                         parked = strata::core::ConversationCache::Match{SIZE_MAX, sp.tokens, sp.live, 0};
                     } else {
                         std::fprintf(stderr, "strata serve: conversation cache: could not read %lld tokens back from the SSD tier "
-                                             "(%s); the prompt is read again\n", (long long) sp_tokens, why.c_str());
+                                             "(%s); falling back to RAM / re-read\n", (long long) sp_tokens, why.c_str());
                     }
                 }
             }
+            if (!incoming && parked.tokens > std::max(resume, slot_tokens)) incoming.emplace(conversations.take(parked.index));
             if (incoming) slot_source = -1;
             // Reject the entire image before parking/overwriting the outgoing
             // state. Invalid entries can safely fall back to its existing prefix.
@@ -14461,6 +14460,23 @@ int main(int argc, char **argv) try {
                                     if (id == outv[(size_t) i] || id < 0 || (size_t) id >= lrow.size()) continue;
                                     std::printf(" %d:%.6f", (int) id, (double) lrow[(size_t) id] - lse);
                                 }
+                            } else if (req_logprobs > 0 && req_logprobs <= 20) {
+                                // #11529: O(N) single-pass top-K insertion keeps k <= 20 without filling/sorting 248K indices.
+                                float topv[20];
+                                int32_t topi[20];
+                                int m = 0;
+                                const size_t nv = lrow.size();
+                                const float* lp = lrow.data();
+                                for (size_t v = 0; v < nv; ++v) {
+                                    const float f = lp[v];
+                                    if (m == req_logprobs && !(f > topv[m - 1])) continue;
+                                    int j = m < req_logprobs ? m++ : m - 1;
+                                    for (; j > 0 && f > topv[j - 1]; --j) { topv[j] = topv[j - 1]; topi[j] = topi[j - 1]; }
+                                    topv[j] = f;
+                                    topi[j] = (int32_t) v;
+                                }
+                                for (int j = 0; j < m; ++j)
+                                    std::printf(" %d:%.6f", topi[j], (double) topv[j] - lse);
                             } else if (req_logprobs > 0) {
                                 lord.resize(lrow.size());
                                 for (size_t v = 0; v < lrow.size(); ++v) lord[v] = (int32_t) v;
@@ -16232,6 +16248,7 @@ int main(int argc, char **argv) try {
     // Level Zero runtime (#5159 / #5161).
     for (auto &s : slot_mtp) if (s) s->release();
     mtp.release();
+    strata::core::qsa_release_elastic_pools();   // #11285: free VMM KV pools before dpct::dev_mgr tears down Level Zero
     return 0;
 }
 catch (sycl::exception const &exc) {

@@ -697,7 +697,25 @@ static void print_lp_line(const std::vector<float>& row, int32_t token, int k,
         std::printf("\n");
         return;
     }
-    if (k > 0) {
+    if (k > 0 && k <= 20) {
+        // #11529: O(N) single-pass top-K insertion keeps k <= 20 without allocating/sorting 248K indices per token.
+        float topv[20];
+        int32_t topi[20];
+        int m = 0;
+        const int kk = std::min<int>(k, (int) row.size());
+        const size_t nv = row.size();
+        const float* lp = row.data();
+        for (size_t v = 0; v < nv; ++v) {
+            const float f = lp[v];
+            if (m == kk && !(f > topv[m - 1])) continue;
+            int j = m < kk ? m++ : m - 1;
+            for (; j > 0 && f > topv[j - 1]; --j) { topv[j] = topv[j - 1]; topi[j] = topi[j - 1]; }
+            topv[j] = f;
+            topi[j] = (int32_t) v;
+        }
+        for (int j = 0; j < m; ++j)
+            std::printf(" %d:%.6f", topi[j], (double) topv[j] - lse);
+    } else if (k > 0) {
         static std::vector<int32_t> ord;
         ord.resize(row.size());
         for (size_t v = 0; v < row.size(); ++v) ord[v] = (int32_t) v;
