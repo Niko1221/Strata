@@ -12914,13 +12914,82 @@ struct Model::Impl {
             for (int m = 0; m < l0.nm; ++m)
                 if (member(l0, m).dev == di && !l0.mtp && l0.eg >= 0) egs.push_back(l0.eg);
         const size_t eg_per = (size_t) (pk.eg_ngram - 1) * pk.eg_heads * (eg_rb + pk.eg_hd / 32);
-        auto read_eg = [this, &c, &run, &egs, eg_per](int k) {
-            if (k >= 2) cudaEventSynchronize(c.eg_ev[k % 2]);
-            for (int li : egs)
-                engram_rows(run.p0[(size_t) k], run.T[(size_t) k], li, c.eg_host[k % 2] + (size_t) li * c.C * eg_per);
-        };
-        std::future<void> eg_next;
-        if (!egs.empty()) eg_next = std::async(std::launch::async, read_eg, 0);
+        struct EgPipe {
+            struct Slot {
+                int k = -1;
+                std::vector<std::unique_ptr<EgBatch>> batches;
+                std::vector<uint8_t> issued;
+                std::future<void> fut;
+                std::mutex mu;
+                std::condition_variable cv;
+            };
+            Impl* self;
+            Chunk* cp;
+            const Run* rp;
+            const std::vector<int>* egs;
+            size_t eg_per;
+            int nk;
+            Slot sl[2];
+
+            EgPipe(Impl* m, Chunk* c_, const Run* r_, const std::vector<int>* e_, size_t ep, int nk_)
+                : self(m), cp(c_), rp(r_), egs(e_), eg_per(ep), nk(nk_) {
+                for (int s = 0; s < 2; ++s) {
+                    sl[s].batches.reserve(egs->size());
+                    for (size_t i = 0; i < egs->size(); ++i) sl[s].batches.emplace_back(new EgBatch());
+                    sl[s].issued.assign(egs->size(), 0);
+                }
+            }
+            void drain_slot(int s) {
+                Slot& S = sl[s];
+                if (S.fut.valid()) S.fut.get();
+                for (auto& bp : S.batches)
+                    if (bp && bp->live) self->eg_finish(*bp);
+            }
+            ~EgPipe() {
+                drain_slot(0);
+                drain_slot(1);
+            }
+            void start(int k) {
+                if (egs->empty() || k < 0 || k >= nk) return;
+                const int s = k & 1;
+                drain_slot(s);
+                Slot& S = sl[s];
+                S.k = k;
+                std::fill(S.issued.begin(), S.issued.end(), 0);
+                S.fut = std::async(std::launch::async, [this, &S, k, s] {
+                    if (k >= 2) cudaEventSynchronize(cp->eg_ev[s]);
+                    for (size_t idx = 0; idx < egs->size(); ++idx) {
+                        const int li = (*egs)[idx];
+                        self->eg_issue(rp->p0[(size_t) k], rp->T[(size_t) k], li,
+                                       cp->eg_host[s] + (size_t) li * cp->C * eg_per, *S.batches[idx]);
+                        {
+                            std::lock_guard<std::mutex> lk(S.mu);
+                            S.issued[idx] = 1;
+                        }
+                        S.cv.notify_all();
+                    }
+                });
+            }
+            void wait_layer(int k, int li) {
+                if (egs->empty()) return;
+                size_t idx = egs->size();
+                for (size_t i = 0; i < egs->size(); ++i)
+                    if ((*egs)[i] == li) {
+                        idx = i;
+                        break;
+                    }
+                if (idx == egs->size()) return;
+                Slot& S = sl[k & 1];
+                if (S.k != k) start(k);
+                {
+                    std::unique_lock<std::mutex> lk(S.mu);
+                    S.cv.wait(lk, [&] { return S.issued[idx] != 0; });
+                }
+                self->eg_finish(*S.batches[idx]);
+                if (idx + 1 == egs->size() && k + 1 < nk && sl[(k + 1) & 1].k != k + 1) start(k + 1);
+            }
+        } eg_pipe(this, &c, &run, &egs, eg_per, nk);
+        if (!egs.empty() && nk > 0) eg_pipe.start(0);
         for (int k = 0; k < nk; ++k) {
             if (run_yields) {
                 const int back = k - ((int) groups.size() + kYieldSlack);
@@ -12935,12 +13004,7 @@ struct Model::Impl {
             const int64_t p0 = run.p0[(size_t) k];
             const int T = run.T[(size_t) k], slot = k % 2;
             const bool last_k = k + 1 == nk;
-            if (!egs.empty()) {   // chunk k's rows ready, chunk k + 1's on their way
-                const double te = now_ms();
-                eg_next.get();
-                if (d.mi == 0) st.engram_ms += now_ms() - te;
-                if (k + 1 < nk) eg_next = std::async(std::launch::async, read_eg, k + 1);
-            }
+            if (!egs.empty() && eg_pipe.sl[slot].k != k) eg_pipe.start(k);
             WinPlan wp;
             wp.par = true;
             wp.async = true;
@@ -12956,6 +13020,11 @@ struct Model::Impl {
                 for (int m = 0; m < L0.nm; ++m)
                     if (member(L0, m).dev == di) mi = m;
                 if (mi < 0) continue;
+                if (!L0.mtp && L0.eg >= 0) {
+                    const double te = now_ms();
+                    eg_pipe.wait_layer(k, L0.eg);
+                    if (d.mi == 0) st.engram_ms += now_ms() - te;
+                }
                 if (!started) {   // the chunk's input: its embedding rows, or the previous group's hand-off
                     started = true;
                     if (il == 0) {
