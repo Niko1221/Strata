@@ -1406,8 +1406,33 @@ __global__ void __launch_bounds__(kThreads) markov_kernel(float* __restrict__ lo
 }
 
 // the same bias with the head quantised to Q8_0 blocks of 32 (34 B: an F16 d and 32 int8): half the bytes read for the same sums.
-// A lane's 8 values sit inside one block (8 divides 32), so a lane reads one d and 8 codes; the sums are the same terms, in the
-// block's own order, with the quantisation's error the only difference.
+// On CUDA/HIP the head is packed SoA (int8 q[V * R] followed by uint16 F16 d[V * (R / 32)] — identical byte count, 32-byte
+// aligned rows so each lane reads its 8 codes in one uint2 load); Metal keeps the interleaved 34 B layout for metal_host.
+#if (defined(__CUDACC__) || defined(__HIPCC__) || defined(__HIP__)) && !defined(STRATA_METAL)
+__device__ __forceinline__ float markov_q8_row_dot(const int8_t* __restrict__ qbase,
+                                                   const uint16_t* __restrict__ dbase,
+                                                   const float* __restrict__ er, int v, int R, int lane) {
+    const int8_t* qr = qbase + (size_t) v * R;
+    const uint16_t* dr = dbase + (size_t) v * (R >> 5);
+    float a = 0.0f;
+    for (int c = lane * 8; c < R; c += 32 * 8) {
+        const float d = __half2float(__ushort_as_half(dr[c >> 5]));
+        const uint2 q2 = *(const uint2*) (qr + c);
+        float t = 0.0f;
+        t += (float) (int8_t) (q2.x & 0xffu) * er[c + 0];
+        t += (float) (int8_t) ((q2.x >> 8) & 0xffu) * er[c + 1];
+        t += (float) (int8_t) ((q2.x >> 16) & 0xffu) * er[c + 2];
+        t += (float) (int8_t) ((q2.x >> 24) & 0xffu) * er[c + 3];
+        t += (float) (int8_t) (q2.y & 0xffu) * er[c + 4];
+        t += (float) (int8_t) ((q2.y >> 8) & 0xffu) * er[c + 5];
+        t += (float) (int8_t) ((q2.y >> 16) & 0xffu) * er[c + 6];
+        t += (float) (int8_t) ((q2.y >> 24) & 0xffu) * er[c + 7];
+        a += d * t;
+    }
+    return warp_sum(a);
+}
+#endif
+
 __global__ void __launch_bounds__(kThreads) markov_kernel_q8(float* __restrict__ logits, const uint16_t* __restrict__ E,
                                                             const uint8_t* __restrict__ Hq, const int* __restrict__ tok,
                                                             int V, int R) {
@@ -1418,6 +1443,9 @@ __global__ void __launch_bounds__(kThreads) markov_kernel_q8(float* __restrict__
     const int lane = threadIdx.x & 31;
     const int v = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
     if (v >= V) return;
+#if (defined(__CUDACC__) || defined(__HIPCC__) || defined(__HIP__)) && !defined(STRATA_METAL)
+    const float a = markov_q8_row_dot((const int8_t*) Hq, (const uint16_t*) (Hq + (size_t) V * R), er, v, R, lane);
+#else
     const uint8_t* hr = Hq + (size_t) v * (size_t) (R / 32) * 34;
     float a = 0.0f;
     for (int c = lane * 8; c < R; c += 32 * 8) {
@@ -1430,8 +1458,77 @@ __global__ void __launch_bounds__(kThreads) markov_kernel_q8(float* __restrict__
         a += d * t;
     }
     a = warp_sum(a);
+#endif
     if (lane == 0) logits[v] += a;
 }
+
+#if (defined(__CUDACC__) || defined(__HIPCC__) || defined(__HIP__)) && !defined(STRATA_METAL)
+__global__ void __launch_bounds__(kThreads) markov_q8_argmax_p1_kernel(
+    const float* __restrict__ logits, const uint16_t* __restrict__ E, const uint8_t* __restrict__ Hq,
+    const int* __restrict__ tok, int V, int R, float* __restrict__ part_v, int* __restrict__ part_i) {
+    extern __shared__ float er[];
+    const uint16_t* erow = E + (size_t) (*tok) * R;
+    for (int i = threadIdx.x; i < R; i += blockDim.x) er[i] = bf16f(erow[i]);
+    __syncthreads();
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    constexpr int nwarps = kThreads / 32;
+    const int8_t* qbase = (const int8_t*) Hq;
+    const uint16_t* dbase = (const uint16_t*) (Hq + (size_t) V * R);
+    float bv = __int_as_float(0xff800000);
+    int bi = V;
+    const int stride = (int) gridDim.x * nwarps;
+    for (int v = (int) blockIdx.x * nwarps + wp; v < V; v += stride) {
+        const float a = markov_q8_row_dot(qbase, dbase, er, v, R, lane);
+        if (lane == 0) {
+            const float val = logits[v] + a;
+            if (val > bv) { bv = val; bi = v; }   // strictly ascending v: matches sampler_greedy_kernel's -inf/tie rule
+        }
+    }
+    __shared__ float sv[nwarps];
+    __shared__ int si[nwarps];
+    if (lane == 0) { sv[wp] = bv; si[wp] = bi; }
+    __syncthreads();
+    if (wp == 0) {
+        float wv = lane < nwarps ? sv[lane] : __int_as_float(0xff800000);
+        int wi = lane < nwarps ? si[lane] : V;
+        for (int o = nwarps / 2; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, wv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, wi, o);
+            if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+        }
+        if (lane == 0) {
+            part_v[blockIdx.x] = wv;
+            part_i[blockIdx.x] = wi;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(512) markov_argmax_p2_kernel(
+    const float* __restrict__ part_v, const int* __restrict__ part_i, int nb, int V, int* __restrict__ out_tok) {
+    const int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
+    float bv = tid < nb ? part_v[tid] : __int_as_float(0xff800000);
+    int bi = tid < nb ? part_i[tid] : V;
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float sv[16];
+    __shared__ int si[16];
+    if (lane == 0) { sv[wp] = bv; si[wp] = bi; }
+    __syncthreads();
+    if (wp == 0) {
+        float wv = lane < 16 ? sv[lane] : __int_as_float(0xff800000);
+        int wi = lane < 16 ? si[lane] : V;
+        for (int o = 8; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, wv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, wi, o);
+            if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+        }
+        if (lane == 0) *out_tok = (wi < V) ? wi : 0;
+    }
+}
+#endif
 
 // a member's rows [v0, v0 + vn) of the bias (markov_kernel's sums, the prev token's E row already on the device, BF16)
 __global__ void __launch_bounds__(kThreads) markov_share_kernel(float* __restrict__ logits,
@@ -2662,6 +2759,18 @@ void markov_add_q8(float* logits, const uint16_t* E, const uint8_t* Hq, const in
     if (strata::dsv41::metal_host::markov_add_q8(logits, E, Hq, tok, V, R)) return;
 #endif
     strata_ds4_launch(markov_kernel_q8, cdiv(V, kThreads / 32), kThreads, (size_t) R * sizeof(float), s, logits, E, Hq, tok, V, R);
+}
+void markov_add_q8_argmax(const float* logits, const uint16_t* E, const uint8_t* Hq, const int* tok, int V, int R,
+                          float* part_v, int* part_i, int* out_tok, cudaStream_t s) {
+#if !((defined(__CUDACC__) || defined(__HIPCC__) || defined(__HIP__)) && !defined(STRATA_METAL))
+    (void) logits; (void) E; (void) Hq; (void) tok; (void) V; (void) R; (void) part_v; (void) part_i; (void) out_tok; (void) s;
+#else
+    if (V <= 0) return;
+    const int nb = std::min(512, cdiv(V, kThreads / 32));
+    strata_ds4_launch(markov_q8_argmax_p1_kernel, nb, kThreads, (size_t) R * sizeof(float), s, logits, E, Hq, tok, V, R,
+                      part_v, part_i);
+    strata_ds4_launch(markov_argmax_p2_kernel, 1, 512, 0, s, part_v, part_i, nb, V, out_tok);
+#endif
 }
 void markov_share(float* logits, const uint16_t* H, const uint16_t* erow, int vn, int R, cudaStream_t s) {
     strata_ds4_launch(markov_share_kernel, cdiv(vn, kThreads / 32), kThreads, (size_t) R * sizeof(float), s, logits, H, erow, vn, R);
