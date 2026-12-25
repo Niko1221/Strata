@@ -250,6 +250,13 @@ inline ArchTuning detect_arch_tuning(int device = -1) {
             return arch_tuning_for(0, 0, false, 0.0);
         }
     }
+    constexpr int kMaxCachedDev = 32;
+    static ArchTuning cached[kMaxCachedDev];
+    static std::atomic<std::uint8_t> state[kMaxCachedDev]{};
+    if (device >= 0 && device < kMaxCachedDev) {
+        const std::uint8_t s = state[device].load(std::memory_order_acquire);
+        if (s == 2) return cached[device];
+    }
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
         cudaGetLastError();
@@ -257,7 +264,15 @@ inline ArchTuning detect_arch_tuning(int device = -1) {
     }
     const int cc = prop.major * 10 + prop.minor;
     const double vram_gib = static_cast<double>(prop.totalGlobalMem) / static_cast<double>(1ull << 30);
-    return arch_tuning_for(cc, prop.multiProcessorCount, prop.integrated != 0, vram_gib);
+    const ArchTuning t = arch_tuning_for(cc, prop.multiProcessorCount, prop.integrated != 0, vram_gib);
+    if (device >= 0 && device < kMaxCachedDev) {
+        std::uint8_t expected = 0;
+        if (state[device].compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+            cached[device] = t;
+            state[device].store(2, std::memory_order_release);
+        }
+    }
+    return t;
 #else
     (void) device;
     return arch_tuning_for(0, 0, false, 0.0);

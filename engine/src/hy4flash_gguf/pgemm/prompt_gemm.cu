@@ -651,6 +651,7 @@ bool launch_type(const Params& p, int cfg, int n, std::int64_t w_rows, std::int6
     switch (cfg) {
         case 0: return launch_cfg<TYPE, 64, 32, 16, 32, MMA>(p, n, w_rows, max_rows, st);
         case 1: return launch_cfg<TYPE, 64, 64, 32, 32, MMA>(p, n, w_rows, max_rows, st);
+        case 3: return launch_cfg<TYPE, 64, 16, 16, 16, MMA>(p, n, w_rows, max_rows, st);
         default: return launch_cfg<TYPE, 128, 128, 64, 32, MMA>(p, n, w_rows, max_rows, st);
     }
 }
@@ -669,8 +670,9 @@ bool launch_dispatch(int type, const Params& p, int cfg, int n, std::int64_t w_r
 
 int pick_cfg(std::int64_t w_rows, std::int64_t rows_typ, int max_cfg) {
     const int forced = g_force_cfg.load();
-    if (forced >= 0) return forced > 2 ? 2 : forced;
-    int cfg = (rows_typ <= 32) ? 0 : ((rows_typ <= 192 || w_rows < 128) ? 1 : 2);
+    if (forced >= 0) return forced > 3 ? 3 : forced;
+    if (rows_typ <= 16) return 3;
+    int cfg = (rows_typ <= 32) ? 0 : ((rows_typ <= 96 || w_rows < 128) ? 1 : 2);
     if (cfg > max_cfg) cfg = max_cfg;
     return cfg;
 }

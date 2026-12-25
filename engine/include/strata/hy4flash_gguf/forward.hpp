@@ -133,6 +133,9 @@ struct ForwardOptions {
     std::string layer_split_spec;
     /// Load-time BF16 -> Q8_0 dense trunk compression (-1 = auto on tight VRAM < 20 GiB or --expert-vram <= 16 GiB, 0 = off, 1 = force on).
     int dense_q8 = -1;
+    /// Extra VRAM headroom reserved before open_expert_tier when a companion drafter (e.g. DFly2.1)
+    /// will be loaded after prepare_experts(). Cleared once the drafter is loaded to avoid double-counting.
+    std::size_t draft_vram_reserve = 0;
     /// Optional cancellation callback polled inside multi-layer / multi-chunk prefill loops.
     /// Return true to abort prefill promptly and cleanly restore lent expert-pool and indexer state.
     std::function<bool()> cancel;

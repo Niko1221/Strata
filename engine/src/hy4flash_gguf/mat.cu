@@ -196,17 +196,13 @@ MatCtx* mat_ctx(int chunk_max, std::int64_t widest_row, std::int64_t weight_elem
     if (slot != nullptr && slot->ok && !slot->gemm_deferred && slot->f16_elems >= want_f16 &&
         slot->wscratch_elems >= weight_elems) {
         if (slot->stream == stream) return slot.get();
-        // Destroy the old GEMM handle before rebinding the buffers to another stream.
+        // Rebind the existing cuBLAS handle to the new stream (zero cublasDestroy/cublasCreate overhead).
         MatCtx* mc = slot.get();
-        mc->gemm.reset();
-        auto g = std::make_unique<strata::hy4_flash::pgemm::DenseGemm>();
-        std::string gerr;
-        if (!g->init_external(stream, mc->wscratch, mc->wscratch_elems, mc->workspace, mc->ws_bytes, gerr)) {
-            err = "mat_ctx: DenseGemm::init_external on a new stream: " + gerr;
+        if (!mc->gemm || !mc->gemm->set_stream(stream)) {
+            err = "mat_ctx: DenseGemm::set_stream on a new stream failed";
             slot.reset();   // the context is unusable now; the caller falls back to the matvecs
             return nullptr;
         }
-        mc->gemm = std::move(g);
         mc->stream = stream;
         mc->f16_used = 0;
         return mc;

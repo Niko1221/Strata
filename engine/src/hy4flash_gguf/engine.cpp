@@ -949,6 +949,22 @@ int run_impl(int argc, char** argv) {
             std::printf("%s%d", i == 0 ? "" : ", ", stop_ids[i]);
         std::printf(" (from the file's tokenizer metadata)\n");
     }
+    // Reserve VRAM for companion DFly2.1 drafter weights + capture buffers before prepare_experts()
+    // sizes the expert tier, preventing tight 11-12 GB cards from starving layer-major staging or
+    // OOMing at 128K when DFly loads afterwards. Cleared once DFly is loaded in --serve mode.
+    if (const char* dk = flag_value(argc, argv, "--draft"); dk != nullptr && std::strcmp(dk, "dfly") == 0) {
+        const char* dm = flag_value(argc, argv, "--draft-model");
+        const char* dmax = flag_value(argc, argv, "--draft-max");
+        if (!dmax) dmax = flag_value(argc, argv, "--draft-tokens");
+        const bool draft_enabled = dm != nullptr && (dmax == nullptr || std::atoi(dmax) != 0);
+        if (draft_enabled) {
+            std::ifstream df(dm, std::ios::binary | std::ios::ate);
+            const std::streamoff sz = df ? static_cast<std::streamoff>(df.tellg()) : std::streamoff(0);
+            const std::size_t wbytes = sz > 0 ? (std::size_t) sz : (960ull << 20);
+            fo.draft_vram_reserve = wbytes + (192ull << 20);
+        }
+    }
+
     // Measure teacher-forced NLL using the previous row's logits for each target token.
     {
         const auto start = std::chrono::steady_clock::now();
@@ -1907,6 +1923,9 @@ int run_impl(int argc, char** argv) {
                 std::fprintf(stderr, "\nhy4_flash: --draft dfly: %s\n", derr.c_str());
                 return 2;
             }
+            // Drafter weights and capture buffers are now live in VRAM; clear the pre-load reserve
+            // so a lazy open_expert_tier (full-host mode) does not double-count them.
+            fo.draft_vram_reserve = 0;
             if (!draft_max_explicit && dfly_rt.drafter.schema_version() >= 2) {
                 draft_max = DflyDrafter::kMaxK;
             }

@@ -481,7 +481,9 @@ std::size_t mla_absorb_scratch_bytes(int nope, int n_tok, int n_head) {
     return (std::size_t) nope * n_tok * n_head * sizeof(float) +
            (std::size_t) n_head * n_tok * own::act_size(nope, 1) +
            // the batched per-head product's own buffers, and ZERO at or below kMoeBatchMin tokens
-           grouped_mmq_scratch_bytes(12, nope, n_head, n_tok) + (std::size_t)n_head*n_tok*4 + 64;
+           std::max(grouped_mmq_scratch_bytes(12, nope, n_head, n_tok),
+                    grouped_mmq_scratch_bytes(30, nope, n_head, n_tok)) +
+           (std::size_t)n_head*n_tok*4 + 64;
 }
 
 void mla_absorb(const float* q, const void* wk_b, int wk_b_type, int qk_head, int nope, int kv_lora,
@@ -501,7 +503,7 @@ void mla_absorb(const float* q, const void* wk_b, int wk_b_type, int qk_head, in
     // Respect the query and weight strides when indexing the per-head projections.
     launch_pdl(gather_heads_k, grid_for((long long) nope * n_head * n_tok), kBlock, 0,
                static_cast<cudaStream_t>(stream), q, gathered, qk_head, 0, nope, n_head, n_tok);
-    quantize_cols(gathered, q8, nope, n_head * n_tok, stream);
+    if (wk_b_type != 30) quantize_cols(gathered, q8, nope, n_head * n_tok, stream);
 
     const std::size_t head_stride = wk_b_type == 30 ? (std::size_t) nope * kv_lora * 2 :
         own::mmvq_weight_bytes(wk_b_type, nope, kv_lora);
@@ -523,8 +525,10 @@ void mla_absorb(const float* q, const void* wk_b, int wk_b_type, int qk_head, in
     }
     // Each head uses its own matrix and activation.
     const std::size_t gq = grouped_mmq_scratch_bytes(wk_b_type, nope, n_head, n_tok);
+    const std::size_t gq_cap = std::max(grouped_mmq_scratch_bytes(12, nope, n_head, n_tok),
+                                        grouped_mmq_scratch_bytes(30, nope, n_head, n_tok));
     const bool grouped_batched =
-        gq != 0 && gq <= grouped_mmq_scratch_bytes(12, nope, n_head, n_tok) &&
+        gq != 0 && gq <= gq_cap &&
         grouped_product_mmq(wk_b, wk_b_type, head_stride, gathered, nope, kv_lora, n_head, n_tok, out, gsc,
                             gq, stream);
     if (n_tok > 8) {
@@ -1458,7 +1462,8 @@ std::size_t mla_attention_scratch_bytes(int kv_lora, int v_head, int n_head, int
         b += (std::size_t) n_head * n_tok * sp * 2 * f;
     }
     // the batched per-head wv_b product's own buffers, and ZERO at or below kMoeBatchMin tokens
-    b += grouped_mmq_scratch_bytes(12, kv_lora, n_head, n_tok);
+    b += std::max(grouped_mmq_scratch_bytes(12, kv_lora, n_head, n_tok),
+                  grouped_mmq_scratch_bytes(30, kv_lora, n_head, n_tok));
     return b + (std::size_t)n_head*n_tok*4 + 256;
 }
 
@@ -1748,14 +1753,16 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     }
 
     // Apply the head-specific value projection to the compressed latent.
-    quantize_cols(latent, q8, kv_lora, n_head * n_tok, stream);
+    if (wv_b_type != 30) quantize_cols(latent, q8, kv_lora, n_head * n_tok, stream);
     const std::size_t head_stride = wv_b_type == 30 ? (std::size_t) kv_lora * v_head * 2 :
         own::mmvq_weight_bytes(wv_b_type, kv_lora, v_head);
     const std::size_t q8_col = own::act_size(kv_lora, 1);
     // The same batched product as mla_absorb's: 73,728 launches and 184 ms on a 256-token prompt before.
     const std::size_t vq = grouped_mmq_scratch_bytes(wv_b_type, kv_lora, n_head, n_tok);
+    const std::size_t vq_cap = std::max(grouped_mmq_scratch_bytes(12, kv_lora, n_head, n_tok),
+                                        grouped_mmq_scratch_bytes(30, kv_lora, n_head, n_tok));
     const bool wv_batched =
-        pq == nullptr && vq != 0 && vq <= grouped_mmq_scratch_bytes(12, kv_lora, n_head, n_tok) &&
+        pq == nullptr && vq != 0 && vq <= vq_cap &&
         grouped_product_mmq(wv_b, wv_b_type, head_stride, latent, kv_lora, v_head, n_head, n_tok, head_out,
                             vsc, vq, stream);
     if (n_tok > 8) {

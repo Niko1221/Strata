@@ -274,6 +274,13 @@ bool DenseGemm::init_external(void* stream, void* wscratch, std::int64_t wscratc
     return true;
 }
 
+bool DenseGemm::set_stream(void* stream) {
+    Impl& s = *p_;
+    if (s.h == nullptr) return false;
+    s.stream = static_cast<cudaStream_t>(stream);
+    return cublasSetStream(s.h, s.stream) == CUBLAS_STATUS_SUCCESS;
+}
+
 bool DenseGemm::native(const std::uint16_t* x16, int type, const void* w, float* y, int T, std::int64_t n_out, std::int64_t n_in) {
     Impl& s = *p_;
     if (s.h == nullptr || x16 == nullptr || w == nullptr || y == nullptr || T <= 0 || n_out <= 0 || n_in <= 0) return false;
