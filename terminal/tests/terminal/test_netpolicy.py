@@ -407,7 +407,7 @@ class TunnelReuse(Base):
         tunnel_calls = []
         pool = N._reuse_pool()
         host = "origin.example.com"
-        pool.pop((host, "proxy.example.com"), None)
+        pool.clear()
         try:
             mixin = N._ReuseMixin()
             mixin._debuglevel = 0
@@ -424,7 +424,7 @@ class TunnelReuse(Base):
             self.assertEqual(tunnel_calls, ["proxy.example.com"],
                              "the tunnel is set up once (first request), not re-set on the reused established connection")
         finally:
-            pool.pop((host, "proxy.example.com"), None)
+            pool.clear()
 
     def test_two_hosts_through_one_proxy_get_their_own_connection(self):
         """Regression (reported upstream, Windows + a system proxy): behind a proxy urllib leaves the
@@ -438,9 +438,7 @@ class TunnelReuse(Base):
         pool = N._reuse_pool()
         proxy = "proxy.example.com:7897"
         targets = ("a.example.com", "b.example.com")
-        for target in targets:
-            pool.pop((proxy, target), None)
-        pool.pop(proxy, None)
+        pool.clear()
         try:
             mixin = N._ReuseMixin()
             mixin._debuglevel = 0
@@ -458,9 +456,48 @@ class TunnelReuse(Base):
             self.assertIsNot(conns[0], conns[1],
                              "the second host does not reuse the first host's already-tunneled connection")
         finally:
-            for target in targets:
-                pool.pop((proxy, target), None)
-            pool.pop(proxy, None)
+            pool.clear()
+
+    def test_http_and_https_to_same_host_do_not_share_connection(self):
+        """Direct HTTP and HTTPS to the same host:port must not share a pooled connection: urllib
+        leaves the same ``req.host`` and no ``_tunnel_host`` for both, so the scheme has to be part
+        of the pool key (this collision predates the proxy-tunnel fix and is fixed with it)."""
+        created = []
+
+        class _Resp:
+            url = "http://example.invalid/f"; reason = "OK"; status = 200
+            def read(self, *a):
+                return b"body"
+
+        def make_conn(label):
+            class FakeConn:
+                def __init__(self, host=None, timeout=None, **k):
+                    created.append(label)
+                    self.sock = object()
+                    self.timeout = timeout
+                def set_debuglevel(self, level):
+                    pass
+                def request(self, *a, **k):
+                    pass
+                def getresponse(self):
+                    return _Resp()
+            return FakeConn
+
+        pool = N._reuse_pool()
+        pool.clear()
+        try:
+            mixin = N._ReuseMixin()
+            mixin._debuglevel = 0
+            r_http = urllib.request.Request("http://example.com:8080/a")
+            r_http.timeout = 10.0
+            mixin.do_open(make_conn("http"), r_http).close()
+            r_https = urllib.request.Request("https://example.com:8080/b")
+            r_https.timeout = 10.0
+            mixin.do_open(make_conn("https"), r_https).close()
+            self.assertEqual(created, ["http", "https"],
+                             "the second scheme does not reuse the first scheme's connection")
+        finally:
+            pool.clear()
 
 
 if __name__ == "__main__":
