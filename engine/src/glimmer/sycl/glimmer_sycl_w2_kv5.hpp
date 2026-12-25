@@ -479,9 +479,17 @@ template <class C>
 KV5_FN void kv5_score_block(const Kv5Win& w, const uint8_t* keys, const uint8_t* values, int at, int lt, int kb) {
     es::simd<float, 512> s;
     es::simd<float, 32> mag = kv5_magnitudes<C>(values);
-    es::simd<float, 32> one_over = es::inv(mag);
-    if (lt == 0) slm_put_f32<32>(static_cast<uint32_t>(C::MAG + kb * 128), one_over);
+    // A masked value must not set the scale for the visible part of a
+    // 32-token tile. The cache can contain candidates beyond this query.
     kv5_scores<C>(s, keys, lt, es::log2(mag));
+    es::simd<float, 32> one_over = es::inv(mag);
+    if (lt == 0) {
+        urange<2>([&](auto h) KV5_LAMBDA {
+            es::simd<int, 16> cell(at + 16 * h, 1);
+            one_over.template select<16, 1>(16 * h).merge(es::simd<float, 16>(0.0f), (cell < w.first) | (cell >= w.last));
+        });
+        slm_put_f32<32>(static_cast<uint32_t>(C::MAG + kb * 128), one_over);
+    }
     if (at < w.lo_max || at + 32 > w.hi_min) {
         urange<32>([&](auto i) KV5_LAMBDA {
             es::simd<int, 16> cell(at + i);
@@ -833,6 +841,8 @@ struct Kv5Scratch {
     size_t done_cap = 0;
 
     bool ensure(sycl::queue& q, size_t pbytes, size_t dints) {
+        // A previous window may still be using these buffers on the in-order queue.
+        if ((part && pbytes > part_cap) || (done && dints > done_cap)) q.wait_and_throw();
         if (pbytes > part_cap) {
             if (part) sycl::free(part, q);
             part = static_cast<uint8_t*>(sycl::aligned_alloc_device(64, pbytes, q));
@@ -864,7 +874,6 @@ inline bool launch_kv5_solo_attention(sycl::queue& q,
     if (!w2_kv5_enabled() || head_dim != 128 || T <= 0 || n_kv <= 0 || (n_head % n_kv) != 0 || cap <= 0) return false;
     const int dev = sycl_rt::current_device();
     const int cores = (sycl_rt::device_info(dev).arch == sycl_rt::IntelArch::BmgG31) ? 32 : 20;
-    const int max_cells = (sw_win > 0) ? std::min(pos0 + T, sw_win) : (pos0 + T);
 
     Kv5Args a{};
     a.q = q_buf;
@@ -880,20 +889,48 @@ inline bool launch_kv5_solo_attention(sycl::queue& q,
     a.scale = scale;
 
     constexpr int W = 32, L = 1;
-    int splits = 1;
-    while (a.HKV * kv5_lane_groups(a, L) * splits < cores * (64 / W) && max_cells / (2 * splits) >= 512) {
-        splits *= 2;
-    }
-    a.splits = splits;
-    if (splits > 1) {
+    // With 16 query heads per KV head, a tile represents exactly one token.
+    // Match the one-token split count so verification uses the same FP32
+    // merge order regardless of the number of proposals.
+    constexpr int min_cells = 512;
+    const bool decode = T <= 64 && n_head == 16 * n_kv;
+    const int groups = decode ? n_kv : n_kv * kv5_lane_groups(a, L);
+    auto splits_for = [&](int end) {
+        const int cells = sw_win > 0 ? std::min(end, sw_win) : end;
+        int n = 1;
+        while (groups * n < cores * (64 / W) && cells / (2 * n) >= min_cells) n *= 2;
+        return n;
+    };
+
+    a.splits = splits_for(pos0 + T);
+    if (a.splits > 1) {
+        // Bound scratch to one 16-row draft block (8.125 MiB at 32 splits
+        // and two KV heads). Smaller batches preserve each row's split count.
+        if (decode) a.M = std::min(T, 16);
         Kv5Scratch& sc = scratch_of(dev);
-        const size_t pbytes = kv5_part_bytes(a, L, head_dim);
-        const size_t dints = static_cast<size_t>(a.HKV) * static_cast<size_t>(kv5_lane_groups(a, L));
-        if (!sc.ensure(q, pbytes, dints)) return false;
+        while (!sc.ensure(q, kv5_part_bytes(a, L, head_dim),
+                          static_cast<size_t>(n_kv) * kv5_lane_groups(a, L))) {
+            if (!decode || a.M == 1) return false;
+            a.M /= 2;
+        }
         a.part = sc.part;
         a.done = sc.done;
     }
-    launch_kv5_attn_t<128, W, L>(q, a);
+
+    const int batch = a.M;
+    const int max_splits = a.splits;
+    for (int row = 0; row < T; row += a.M) {
+        a.M = std::min(batch, T - row);
+        a.pos0 = pos0 + row;
+        a.q = q_buf + static_cast<size_t>(row) * n_head * head_dim;
+        a.y = out + static_cast<size_t>(row) * n_head * head_dim;
+        if (decode) {
+            a.splits = splits_for(a.pos0 + 1);
+            // A window of at most 64 tokens can cross just one boundary.
+            if (a.splits < max_splits) a.M = std::min(a.M, min_cells * max_splits - a.pos0 - 1);
+        }
+        launch_kv5_attn_t<128, W, L>(q, a);
+    }
     return true;
 }
 
