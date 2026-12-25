@@ -3893,7 +3893,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // cache, so RoPE and the causal mask see the real position instead of 0 again.
     const int base_pos = opt.cache != nullptr ? opt.cache->len : opt.first_pos;
     static const char* async_env=std::getenv("STRATA_HY4_FLASH_ASYNC_MOE");
-    const bool async_option=async_env && std::atoi(async_env)!=0;
+    const bool async_option = async_env ? (std::atoi(async_env) != 0) : (own::peer_device() >= 0);
     static const bool dfly_graph_option = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_DFLY_GRAPH");
         if (v && std::atoi(v) == 0) return false;
