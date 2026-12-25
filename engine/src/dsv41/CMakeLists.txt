@@ -448,6 +448,21 @@ if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_sched_test.cpp")
   set_target_properties(ds4_sched_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
   add_test(NAME ds4_sched_test COMMAND ds4_sched_test)
 endif()
+
+# Host policy & regression unit tests (#11671, #11479, #11375, #11373, #11284; zero GPU required).
+if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_rules_test.cpp")
+  add_executable(ds4_rules_test "${_dsv41_tests_dir}/ds4_rules_test.cpp")
+  target_include_directories(ds4_rules_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${_dsv41_engine_root}/include"
+  )
+  target_link_libraries(ds4_rules_test PRIVATE Threads::Threads)
+  if(MSVC)
+    target_compile_options(ds4_rules_test PRIVATE /utf-8)
+  endif()
+  set_target_properties(ds4_rules_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME ds4_rules_test COMMAND ds4_rules_test)
+endif()
 # Cleanroom multi-vendor backends (Apple Metal + AMD HIP 4-arch + Intel SYCL Xe2).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dsv41_multivendor.cmake")
   include("${CMAKE_CURRENT_SOURCE_DIR}/dsv41_multivendor.cmake")

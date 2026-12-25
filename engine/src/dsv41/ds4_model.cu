@@ -227,22 +227,25 @@ std::vector<std::vector<os::Core>> node_threads() {
 // anonymous memory on one NUMA node (node < 0: wherever the first touch puts it), transparent huge pages
 void* node_map(size_t bytes, int node, int n_nodes) { return os::anon_alloc(bytes, node, n_nodes); }
 void pin_self(int cpu) { os::pin_self(cpu); }
-// the RAM this process can still get: MemAvailable, and below it the tightest cgroup v2 limit on the way to the root
+// the RAM this process can still get: MemAvailable, and below it the tightest cgroup v2/v1 limit on the way to the root
 // (its limit less what is charged, the page cache counted as free: the kernel takes it back); ~0: not known
-uint64_t ram_avail() {
+strata::ds4::RamBudgetInfo query_ram_budget() {
+    strata::ds4::RamBudgetInfo info;
 #if defined(_WIN32)
-    return os::ram_avail();
-#endif
-    uint64_t avail = ~uint64_t{0};
+    info.host_avail = os::ram_avail();
+    info.effective_avail = info.host_avail;
+    return info;
+#else
     {
         std::istringstream mi(read_file("/proc/meminfo"));
         std::string k;
         uint64_t kb = 0;
         while (mi >> k >> kb) {
-            if (k == "MemAvailable:") avail = kb << 10;
+            if (k == "MemAvailable:") info.host_avail = kb << 10;
             mi.ignore(64, '\n');
         }
     }
+    info.effective_avail = info.host_avail;
     std::string cg = read_file("/proc/self/cgroup");   // "0::/user.slice/..."
     const size_t at = cg.find("0::");
     if (at != std::string::npos) {
@@ -260,14 +263,13 @@ uint64_t ram_avail() {
                 uint64_t v = 0;
                 while (st >> k >> v)
                     if (k == "file") file = v;
-                const uint64_t used = cur > file ? cur - file : 0;
-                avail = std::min(avail, lim > used ? lim - used : 0);
+                strata::ds4::apply_cgroup_limit(info, lim, cur, file, "cgroup memory.max");
             }
             if (cg.empty() || cg == "/") break;
             const size_t sl = cg.rfind('/');
             cg = sl == 0 || sl == std::string::npos ? "/" : cg.substr(0, sl);
         }
-        return avail;
+        return info;
     }
     // cgroup v1 fallback (/sys/fs/cgroup/memory/...)
     const std::string v1lim_s = read_file("/sys/fs/cgroup/memory/memory.limit_in_bytes");
@@ -281,12 +283,13 @@ uint64_t ram_avail() {
             uint64_t v = 0;
             while (st >> k >> v)
                 if (k == "cache" || k == "total_cache") cache = std::max(cache, v);
-            const uint64_t used = cur > cache ? cur - cache : 0;
-            avail = std::min(avail, lim > used ? lim - used : 0);
+            strata::ds4::apply_cgroup_limit(info, lim, cur, cache, "cgroup memory.limit_in_bytes");
         }
     }
-    return avail;
+    return info;
+#endif
 }
+uint64_t ram_avail() { return query_ram_budget().effective_avail; }
 
 // Safe host page-lock (pin) ceiling on HIP so pinned DMA buffers never breach Linux AMDGPU ttm.pages_limit
 // or Windows WDDM pin limits (~50% RAM); excess host buffers remain safely pageable. Returns ~0 when unlimited.
@@ -7162,11 +7165,12 @@ struct Model::Impl {
         else if (gb < 0.0 && cpu_lane_fits_ram()) {   // auto, and the RAM holds every CPU-lane expert beside kRamMargin: they are copied in at load
             auto_copy_all = true;                       // (copy_experts), the demand store would only be a second, smaller copy of them
             gb = 0.0;
-        } else if (gb < 0.0) {   // auto: the RAM free now less 12 GB for the system and the owner's programs, all the experts at most
-            const uint64_t avail = ram_avail();
-            avail0_ = avail;
-            const double room = avail == ~uint64_t{0} ? 0.0 : (double) avail / 1e9 - 12.0;
-            gb = room >= 4.0 ? std::min(store_cap_gb(), room) : 0.0;
+        } else if (gb < 0.0) {   // auto: RAM free less 12 GB and Windows commit headroom, capped by routed experts
+            const strata::ds4::RamBudgetInfo rb = query_ram_budget();
+            avail0_ = rb.effective_avail;
+            store_budget0_ = rb;
+            store_sizing0_ = strata::ds4::compute_auto_store_gb(rb, store_cap_gb(), 0.0, commit_room());
+            gb = store_sizing0_.gb;
         }
         return cached = gb;
     }
@@ -7174,10 +7178,16 @@ struct Model::Impl {
     // allocations come out of the same RAM the store would use, and the first estimate (made at the layout, before any upload)
     // saw all of it free.  The explicit sizes (--ssd-cache, DS4_STORE_GB) stand.
     mutable uint64_t avail0_ = ~uint64_t{0};   // (free RAM when the first estimate was made, before the weights went to the GPU)
-    double store_gb_now() const {
+    mutable strata::ds4::RamBudgetInfo store_budget0_{};
+    mutable strata::ds4::AutoStoreSizing store_sizing0_{};
+    double store_gb_now(strata::ds4::RamBudgetInfo* budget_out = nullptr,
+                        strata::ds4::AutoStoreSizing* sizing_out = nullptr) const {
         const double gb = store_gb();
+        if (budget_out != nullptr) *budget_out = store_budget0_;
+        if (sizing_out != nullptr) *sizing_out = store_sizing0_;
         if (gb <= 0.0 || o.ssd_cache_gb >= 0.0 || std::getenv("DS4_STORE_GB")) return gb;
-        const uint64_t avail = ram_avail();
+        const strata::ds4::RamBudgetInfo rb = query_ram_budget();
+        const uint64_t avail = rb.effective_avail;
         if (avail == ~uint64_t{0}) return gb;
         // (the prompt buffers and the context's caches are touched after this point and, on such a machine, take RAM too: measured on
         // Strix Halo about 0.11 MB a token of context beyond 16384, a 40960 context ending 2.5 GB lower than a 16384 one)
@@ -7189,17 +7199,43 @@ struct Model::Impl {
         }
         const bool uma = strata::ds4::store_gpu_shares_ram(any_integrated, avail0_, avail);
         const double ctx_gb = uma ? 1.1e-4 * std::max(0.0, (double) o.max_context - 16384.0) : 0.0;
-        const double room = (double) avail / 1e9 - 12.0 - ctx_gb;
-        const double now = room >= 4.0 ? std::min(store_cap_gb(), room) : 0.0;
+        const strata::ds4::AutoStoreSizing sz = strata::ds4::compute_auto_store_gb(rb, store_cap_gb(), ctx_gb, commit_room());
+        if (budget_out != nullptr) *budget_out = rb;
+        if (sizing_out != nullptr) *sizing_out = sz;
+        const double now = sz.gb;
         if (now < gb)
             std::fprintf(stderr, "ds4: RAM store: %.1f GB of RAM free after the GPU's weights: store sized %.1f GB, not %.1f\n",
                          (double) avail / 1e9, now, gb);
         return std::min(gb, now);
     }
     void init_store() {
-        const double gb = store_gb_now();
+        strata::ds4::RamBudgetInfo rb;
+        strata::ds4::AutoStoreSizing sz;
+        const double gb = store_gb_now(&rb, &sz);
+        const bool is_auto = o.ssd_cache_gb < 0.0 && std::getenv("DS4_STORE_GB") == nullptr;
+        if (is_auto && !auto_copy_all && file_experts && !L.empty() && L[0].lay.fmt == gg::kFmtMXFP4) {
+            if (sz.cgroup_disabled) {
+                std::fprintf(stderr,
+                             "ds4: warning: %s (%.1f GB limit, %.1f GB available vs %.1f GB host MemAvailable) disabled the "
+                             "automatic RAM store; reading experts from the model files on demand can slow decode "
+                             "(launch from an uncapped scope, e.g. systemd-run --user --scope -p MemoryMax=infinity, or pass --ssd-cache N)\n",
+                             rb.cgroup_source, (double) rb.cgroup_limit / 1e9, (double) rb.effective_avail / 1e9,
+                             (double) rb.host_avail / 1e9);
+            } else if (sz.cgroup_shrank) {
+                std::fprintf(stderr,
+                             "ds4: warning: %s (%.1f GB limit) reduced the automatic RAM store to %.1f GB "
+                             "(host MemAvailable %.1f GB would allow more)\n",
+                             rb.cgroup_source, (double) rb.cgroup_limit / 1e9, gb, (double) rb.host_avail / 1e9);
+            }
+            if (sz.commit_clamped) {
+                std::fprintf(stderr,
+                             "ds4: RAM store: Windows commit headroom (%.1f GB free after %.1f GB margin) sized store to %.1f GB "
+                             "(physical RAM would allow %.1f GB; --ssd-cache 0 uses low-commit OS page cache)\n",
+                             sz.commit_room_gb, commit_margin() / 1e9, gb, std::max(0.0, sz.ram_room_gb));
+            }
+        }
         if (gb <= 0.0 || L.empty() || L[0].lay.fmt != gg::kFmtMXFP4 || !file_experts) return;
-        if (o.ssd_cache_gb < 0.0 && !std::getenv("DS4_STORE_GB")) {   // (the auto size: say when it holds less than the CPU lane's experts)
+        if (is_auto) {   // (the auto size: say when it holds less than the CPU lane's experts)
             double exp_b = 0;
             const double share = gpu_expert_share(&exp_b), lane_gb = exp_b * (1.0 - std::min(1.0, share)) / 1e9;
             if (lane_gb > gb + 1.0 && o.verbose)
@@ -7226,6 +7262,16 @@ struct Model::Impl {
         cfg.floor_bytes = (size_t) (std::getenv("DS4_STORE_FLOOR_GB") ? std::atof(std::getenv("DS4_STORE_FLOOR_GB")) : 8.0) << 30;
         cfg.policy = (ExpertStore::Policy) (std::getenv("DS4_STORE_POLICY") ? std::atoi(std::getenv("DS4_STORE_POLICY")) : o.ssd_policy);
         cfg.ram_avail = [] { return ram_avail(); };
+        cfg.commit_avail = [] {
+            const os::Commit c = os::commit();
+            uint64_t av = c.avail;
+            if (const char* v = std::getenv("DS4_COMMIT_CAP_GB")) {
+                const uint64_t cap = (uint64_t) std::max(0.0, std::atof(v) * 1e9);
+                av = av == ~uint64_t{0} ? cap : std::min(av, cap);
+            }
+            return av;
+        };
+        cfg.commit_floor_bytes = (size_t) commit_margin();
         cfg.reserve = (size_t) (std::getenv("DS4_STORE_RESERVE") ? std::atoi(std::getenv("DS4_STORE_RESERVE")) : 192);
         cfg.vis_percent = std::getenv("DS4_STORE_ZC_FRAC") ? std::atoi(std::getenv("DS4_STORE_ZC_FRAC")) : 50;
         // (the GPU computing the store's experts over PCIe is opt-in, DS4_STORE_ZC=1: measured slower than the CPU lane alone on a
@@ -7628,21 +7674,24 @@ struct Model::Impl {
         }
         if (il < 0 || most < 2 * kPer) return;
         const Layer& l = L[(size_t) il];
+        // When DSpark is active, probe multi-token verify-sized batches (up to 4 tokens) so the probe
+        // reflects real speculative decode rather than single-token barrier latency (#11284).
+        const int probe_toks = strata::ds4::tune_lane_probe_tokens(g.n_mtp > 0, max_drafts, ent_cap(l));
         std::vector<std::vector<Ent>> sets;
         for (int e = 0, k = 0; e < l.n_exp && (int) sets.size() < kSets; ++e) {
             if (l.slot[(size_t) e] >= 0) continue;
             if (k % kPer == 0) sets.emplace_back();
             Ent en;
             en.e = e;
-            en.n = 1;
-            en.slot0 = k % kPer;
-            en.tok[0] = 0;
+            en.n = probe_toks;
+            en.slot0 = (k % kPer) * probe_toks;
+            for (int ti = 0; ti < probe_toks; ++ti) en.tok[ti] = ti;
             sets.back().push_back(en);
             ++k;
         }
         if ((int) sets.back().size() < kPer) sets.pop_back();
         if (sets.size() < 2) return;
-        std::vector<float> x((size_t) g.dim);
+        std::vector<float> x((size_t) probe_toks * (size_t) g.dim);
         for (size_t i = 0; i < x.size(); ++i) x[i] = 0.02f * std::sin(0.37f * (float) i);
         size_t cur = 0;
         for (size_t i = 0; i < cfgs.size(); ++i)
@@ -7650,7 +7699,7 @@ struct Model::Impl {
         std::vector<std::vector<std::unique_ptr<Pool>>> cand(cfgs.size());
         for (size_t i = 0; i < cfgs.size(); ++i)
             if (i != cur) cand[i] = pools_for(cfgs[i]);
-        std::vector<double> best(cfgs.size(), 1e30);
+        std::vector<std::array<double, kRounds>> round_med(cfgs.size());
         const int svc = !cores.empty() && !cores[0].empty() ? cores[0][0] : -1;
         std::thread th([&] {
             if (svc >= 0 && !(NH == 1 && cgroup_cpu_quota() > 0 && std::getenv("DS4_FORCE_PIN") == nullptr)) pin_self(svc);
@@ -7676,18 +7725,23 @@ struct Model::Impl {
                     }
                     if (i != cur) pools.swap(cand[i]);
                     std::sort(t.begin(), t.end());
-                    best[i] = std::min(best[i], 0.5 * (t[kCalls / 2 - 1] + t[kCalls / 2]));
+                    round_med[i][(size_t) r] = 0.5 * (t[kCalls / 2 - 1] + t[kCalls / 2]);
                 }
         });
         th.join();
-        size_t pick = cur;
-        for (size_t i = 0; i < cfgs.size(); ++i)
-            if (best[i] < best[pick]) pick = i;
-        if (pick != cur && best[pick] > best[cur] * (1.0 - kLaneGain)) pick = cur;
+        std::vector<double> score(cfgs.size(), 1e30);
+        std::vector<std::string> names(cfgs.size());
+        for (size_t i = 0; i < cfgs.size(); ++i) {
+            auto rm = round_med[i];
+            std::sort(rm.begin(), rm.end());
+            score[i] = rm[kRounds / 2];   // median across rounds resists single-round OS jitter
+            names[i] = cfgs[i].name;
+        }
+        const size_t pick = strata::ds4::pick_lane_cfg_index(cur, names, score);
         lane_report.clear();
         for (size_t i = 0; i < cfgs.size(); ++i) {
             char b[64];
-            std::snprintf(b, sizeof b, "%s%s %.2f ms", i ? ", " : "", cfgs[i].name.c_str(), best[i]);
+            std::snprintf(b, sizeof b, "%s%s %.2f ms", i ? ", " : "", cfgs[i].name.c_str(), score[i]);
             lane_report += b;
         }
         if (pick != cur) {
@@ -7695,8 +7749,8 @@ struct Model::Impl {
             lane_name = cfgs[pick].name;
         }
         cand.clear();   // (the others' workers stopped)
-        std::fprintf(stderr, "ds4: CPU lane: %s, %d threads (measured, %d experts of one token a call: %s)\n",
-                     lane_name.c_str(), cpu_threads(), kPer, lane_report.c_str());
+        std::fprintf(stderr, "ds4: CPU lane: %s, %d threads (measured, %d experts x %d token(s) a call: %s)\n",
+                     lane_name.c_str(), cpu_threads(), kPer, probe_toks, lane_report.c_str());
     }
 
     // ---- --parallel: several conversations (Options::seqs), each its own rings, partial groups and KV

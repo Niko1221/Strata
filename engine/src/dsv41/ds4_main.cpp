@@ -2814,6 +2814,10 @@ int main(int argc, char** argv) {
     std::string ids_s, dump, eos = "1";
     int n = 0, window = 0;   // (0: the model's feed unit - a whole prompt on the chunked path; 16 for the scoring runs)
     bool spec = true;
+    strata::ds4::DsparkCliState dspark_cli;
+    dspark_cli.dspark = o.dspark;
+    dspark_cli.dspark_auto = o.dspark_auto;
+    dspark_cli.spec = spec;
     float temp = 0.0f;   // the CLI's sampling (0: greedy)
     unsigned long long cli_seed = 1;
     bool serve_mode = false, multi_check = false, vision_resident = false, vision_lazy_asked = false;   // (--vision-lazy: the default now, still accepted)
@@ -2835,10 +2839,7 @@ int main(int argc, char** argv) {
         else if (a == "--engram") o.engram = val("--engram");
         else if (a == "--engram-meta") o.engram_meta = val("--engram-meta");
         else if (a == "--dspark-gguf") {
-            o.dspark_gguf = val("--dspark-gguf");
-            o.dspark = true;
-            o.dspark_auto = false;
-            spec = true;
+            dspark_cli.apply_dspark_gguf(val("--dspark-gguf"));
         } else if (a == "--mmproj") o.mmproj = val("--mmproj");
         else if (a == "--gpus") {
             for (int g : parse_ids(val("--gpus"))) o.gpus.push_back(g);
@@ -2862,17 +2863,7 @@ int main(int argc, char** argv) {
         else if (a == "--eos") eos = val("--eos");
         else if (a == "--no-expert-cache") o.expert_cache = false;
         else if (a == "--dspark") {
-            const std::string v = val("--dspark");
-            if (v == "on" || v == "off" || v == "none" || v == "auto") {
-                spec = v != "off";
-                o.dspark = v != "none";   // none: not even loaded
-                o.dspark_auto = v == "auto";
-            } else {
-                o.dspark_gguf = v;
-                o.dspark = true;
-                o.dspark_auto = false;
-                spec = true;
-            }
+            dspark_cli.apply_dspark_flag(val("--dspark"));
         } else if (a == "--dspark-conf") o.dspark_conf = (float) std::atof(val("--dspark-conf").c_str());
         else if (a == "--experts") {
             const std::string v = val("--experts");
@@ -2947,6 +2938,10 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    o.dspark_gguf = dspark_cli.dspark_gguf;
+    o.dspark = dspark_cli.dspark;
+    o.dspark_auto = dspark_cli.dspark_auto;
+    spec = dspark_cli.spec;
     if (pack_info_mode) {   // the pack's description only: no device, no weights, no lock
         if (o.pack.empty()) {
             usage();

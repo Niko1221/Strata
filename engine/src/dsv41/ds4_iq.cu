@@ -1340,11 +1340,18 @@ const IqArchTune& iq_arch_tune() {
             t.cta_per_sm_cap = 0;
             t.light_max_rows = 16;
         } else if (sm == 86 || sm == 87) {
-            // Ampere consumer (RTX 3090 / 3060): 6 MB L2, 100 KB SMEM
+            // Ampere consumer (RTX 3090 / 3060): 6 MB L2, 100 KB SMEM.
+            // High-VRAM sm_86 cards (>= 20 GiB: RTX 3090 / 3090 Ti / A5000 / A40 / A6000) gain +9-13% on
+            // 16K-64K prefill with fat_rows=64 (+74 MiB VRAM, 0 decode regression, #11284); keep <20 GiB cards at 0.
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+                (void) cudaGetLastError();
+                total_b = 0;
+            }
             t.use_tc = allow_tc;
             t.wmma_dense = false;
             t.fp32_dense = false;
-            t.fat_rows_def = 0;
+            t.fat_rows_def = (sm == 86 && total_b >= (20ull << 30)) ? 64 : 0;
             t.cta_per_sm_cap = 0;
             t.light_max_rows = 16;
         } else if (sm == 80) {
