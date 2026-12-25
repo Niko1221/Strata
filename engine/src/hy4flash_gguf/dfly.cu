@@ -549,8 +549,12 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
     m.release_binding();
     DflyTargetWeights tw;
     if (!dfly_target_weights(res, tw, err)) return false;
+    auto strip_ones = [](std::vector<int64_t> s) {
+        while (s.size() > 2 && s.back() == 1) s.pop_back();
+        return s;
+    };
     const std::vector<int64_t> eo = {m.n_embd, m.vocab};
-    if (tw.token_embd_shape != eo || tw.output_shape != eo) {
+    if (strip_ones(tw.token_embd_shape) != eo || strip_ones(tw.output_shape) != eo) {
         err = "dfly bind: the target's token_embd/output are not [n_embd, vocab]";
         return false;
     }
