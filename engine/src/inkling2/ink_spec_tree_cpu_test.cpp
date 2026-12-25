@@ -92,6 +92,28 @@ static void test_suffix_matcher_and_root_pld() {
     // Truncate on rollback
     m.truncate(24);
     CHECK((int)m.history().size() == 24, "truncate resizes history cleanly");
+    CHECK(m.tables_allocated(), "tables lazily allocated on first sync_tokens");
+
+    // Mid-request 1-token sync_tokens fallback must NOT reset gen_start_pos_ or failed_
+    m.begin_request(24);
+    const int gs0 = m.gen_start_pos();
+    m.mark_failed(500, 600);
+    int32_t mid_tok = 999;
+    m.sync_tokens(24, &mid_tok, 1);
+    m.begin_request(25);
+    CHECK(m.gen_start_pos() == gs0, "mid-request 1-token sync_tokens preserves gen_start_pos");
+    CHECK(m.is_failed(500, 600), "mid-request 1-token sync_tokens preserves failed pair");
+
+    // Fresh default matcher must allocate zero hash tables until used
+    InkSuffixMatcher idle_sm;
+    CHECK(!idle_sm.tables_allocated(), "idle InkSuffixMatcher allocates zero hash tables when OFF");
+    idle_sm.reset();
+    CHECK(!idle_sm.tables_allocated(), "reset on idle InkSuffixMatcher keeps zero hash tables");
+
+    // Cross-conversation reset must clear prior history and failed pairs
+    m.reset();
+    CHECK(m.history().empty(), "reset clears prior conversation history");
+    CHECK(!m.is_failed(500, 600), "reset clears prior failed pairs");
 }
 
 static void test_df2_hybrid_tree_and_post_fork_graft() {
@@ -401,6 +423,108 @@ static void test_400k_chi2_losslessness() {
         CHECK(chi2 < (double)df + 4.5 * std::sqrt(2.0 * (double)df), "leviathan 400K chi2 within exact null distribution");
         CHECK(max_z < 4.0, "leviathan 400K max |z| < 4.0");
         CHECK(std::fabs(emp_hit - theo_hit) < 0.003, "leviathan hits exact theoretical upper bound sum p(c)");
+    }
+
+    // 7c. Filtered top_k / top_p / min_p sampled tree verification (200K chi2 + 100% T=1 parity) + verify_tree_greedy & max_emit
+    {
+        constexpr int kFiltTrials = 200000;
+        constexpr float fTemp = 0.9f, fTopP = 0.85f, fMinP = 0.08f;
+        constexpr int fTopK = 4;
+
+        auto make_filt = [&](const float raw[V], float out_v[V], int32_t out_id[V], double out_p[V]) {
+            std::vector<int> ord(V);
+            std::iota(ord.begin(), ord.end(), 0);
+            std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+                return (raw[a] != raw[b]) ? (raw[a] > raw[b]) : (a < b);
+            });
+            for (int i = 0; i < V; ++i) { out_v[i] = raw[ord[i]]; out_id[i] = ord[i]; }
+            double sp[V] = {};
+            double z = 0.0;
+            const int keep = compute_filtered_probs(out_v, fTopK, fTemp, fTopP, fMinP, sp, z);
+            for (int i = 0; i < V; ++i) out_p[i] = 0.0;
+            for (int i = 0; i < keep; ++i) out_p[out_id[i]] = sp[i] / z;
+        };
+
+        float fr_v[V]; int32_t fr_id[V]; double fp0[V];
+        make_filt(root_logits, fr_v, fr_id, fp0);
+        float fn_v[V][V]; int32_t fn_id[V][V]; double fp1[V][V];
+        for (int t0 = 0; t0 < V; ++t0) make_filt(next_logits[t0], fn_v[t0], fn_id[t0], fp1[t0]);
+
+        std::vector<float> fcvals((size_t)tree.M * V);
+        std::vector<int32_t> fcids((size_t)tree.M * V);
+        for (int u = 0; u < tree.M; ++u) {
+            if (u == 0) {
+                std::memcpy(&fcvals[(size_t)u * V], fr_v, sizeof(fr_v));
+                std::memcpy(&fcids[(size_t)u * V], fr_id, sizeof(fr_id));
+            } else {
+                const int t_prev = (tree.depth[u] == 1) ? tree.tok[u] : tree.tok[tree.parent[u]];
+                std::memcpy(&fcvals[(size_t)u * V], fn_v[t_prev], sizeof(fr_v));
+                std::memcpy(&fcids[(size_t)u * V], fn_id[t_prev], sizeof(fr_id));
+            }
+        }
+
+        uint64_t fcounts[V * V] = {};
+        InkHybridPlan plain{};
+        plain.init_root(0);
+        int f_mismatch = 0;
+        for (int tr = 0; tr < kFiltTrials; ++tr) {
+            InkTreeSampleParams sp{fTemp, fTopK, fTopP, fMinP, 0xF117E2EDULL, (uint64_t)tr * 4ULL};
+            int32_t path[16] = {}, emit[16] = {};
+            const int ne = verify_tree_sampled_direct(tree, fcvals.data(), fcids.data(), V, V, sp, 2, path, emit);
+            int32_t t0 = emit[0], t1 = 0;
+            if (ne >= 2) {
+                t1 = emit[1];
+            } else {
+                InkTreeSampleParams sp2 = sp;
+                sp2.rng_offset += 1ULL;
+                int32_t p2[2] = {}, e2[2] = {};
+                verify_tree_sampled_direct(plain, fn_v[t0], fn_id[t0], V, V, sp2, 1, p2, e2);
+                t1 = e2[0];
+            }
+            ++fcounts[t0 * V + t1];
+            if (tr < 2000) {
+                int32_t pp0[2] = {}, pe0[2] = {}, pp1[2] = {}, pe1[2] = {};
+                verify_tree_sampled_direct(plain, fr_v, fr_id, V, V, sp, 1, pp0, pe0);
+                InkTreeSampleParams sp2 = sp;
+                sp2.rng_offset += 1ULL;
+                verify_tree_sampled_direct(plain, fn_v[pe0[0]], fn_id[pe0[0]], V, V, sp2, 1, pp1, pe1);
+                if (pe0[0] != t0 || pe1[0] != t1) ++f_mismatch;
+            }
+        }
+        CHECK(f_mismatch == 0, "filtered top_k/top_p/min_p tree 100% bit-identical to plain T=1");
+        double fchi2 = 0.0, fmax_z = 0.0;
+        int fdf = -1;
+        for (int a = 0; a < V; ++a) {
+            for (int b = 0; b < V; ++b) {
+                const double exp_c = (double)kFiltTrials * fp0[a] * fp1[a][b];
+                const double obs_c = (double)fcounts[a * V + b];
+                if (exp_c < 1e-9) {
+                    CHECK(obs_c == 0.0, "filtered zero-prob cell must have 0 observations");
+                    continue;
+                }
+                ++fdf;
+                const double diff = obs_c - exp_c;
+                fchi2 += (diff * diff) / exp_c;
+                const double z = std::fabs(diff) / std::sqrt(exp_c);
+                if (z > fmax_z) fmax_z = z;
+            }
+        }
+        const double fcrit = (double)fdf + 4.5 * std::sqrt(2.0 * (double)std::max(1, fdf));
+        std::printf("[chi2 filtered top_k=%d top_p=%.2f min_p=%.2f 200K] df=%d chi2=%.2f (crit<%.2f) max_z=%.2f\n",
+                    fTopK, fTopP, fMinP, fdf, fchi2, fcrit, fmax_z);
+        CHECK(fchi2 < fcrit && fmax_z < 4.5, "200K-trial filtered top_k/top_p/min_p tree chi2 passes");
+
+        // verify_tree_greedy: spine accept, fork rescue, and max_emit truncation
+        int32_t targ[16] = {};
+        targ[0] = 1;   // selects fork node n1 (idx 2, tok=1)
+        targ[2] = 2;   // selects post-fork suffix child of n1 (idx 7, tok=2)
+        targ[7] = 5;   // bonus token after leaf
+        int32_t gpath[16] = {}, gemit[16] = {};
+        const int gne = verify_tree_greedy(tree, targ, 8, gpath, gemit);
+        CHECK(gne == 3 && gpath[0] == 0 && gpath[1] == 2 && gpath[2] == 7, "verify_tree_greedy fork rescue path exact");
+        CHECK(gemit[0] == 1 && gemit[1] == 2 && gemit[2] == 5, "verify_tree_greedy emitted tokens exact");
+        const int gtrunc = verify_tree_greedy(tree, targ, 2, gpath, gemit);
+        CHECK(gtrunc == 2 && gemit[0] == 1 && gemit[1] == 2, "verify_tree_greedy max_emit truncation exact");
     }
 }
 

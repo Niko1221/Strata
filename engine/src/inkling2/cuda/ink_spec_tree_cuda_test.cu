@@ -1,4 +1,4 @@
-// engine/src/inkling2/cuda/ink_spec_tree_cuda_test.cu - Real-GPU CUDA parity tests for Wave 2C hybrid tree kernels
+// engine/src/inkling2/cuda/ink_spec_tree_cuda_test.cu - Real-GPU CUDA parity tests for Inkling-2 hybrid tree kernels
 // Tests:
 //   1. k_df2_select_tree vs k_df2_select & CPU reference (bit-exact spine, exact top-4 at all 7 depths, exact 4-fork continuations)
 //   2. k_ink_flash_gqa_splitk_deep vs k_ink_flash_gqa_splitk & sequential T=1 tree attention (depths up to 20, SWA & Global)
@@ -319,72 +319,77 @@ static void test_deep_tree_attn_parity() {
     INK_CK(cudaMemcpy(d_anc32, tr.anc32, kInkMaxTree * kInkMaxTree, cudaMemcpyHostToDevice));
     INK_CK(cudaMemcpy(d_dep, tr.depth, kInkMaxTree, cudaMemcpyHostToDevice));
 
-    InkKvVisitDesc kv{};
-    kv.k_f16 = d_kv_k;
-    kv.v_f16 = d_kv_v;
-    kv.cap_pos = cap_pos;
-    kv.is_swa = 0;
-    kv.kv_fmt = 0;
+    for (int is_swa = 0; is_swa <= 1; ++is_swa) {
+        InkKvVisitDesc kv{};
+        kv.k_f16 = d_kv_k;
+        kv.v_f16 = d_kv_v;
+        kv.cap_pos = cap_pos;
+        kv.is_swa = is_swa;
+        kv.kv_fmt = 0;
 
-    rtx5090::k_ink_flash_gqa_splitk_deep<<<dim3(kInkKVHeads, n_splits, M), 128>>>(
-        d_q, d_rel, d_sinks, kv, nullptr, 0, d_pos, d_tk, d_tv, d_anc32, d_dep, p0, d_pm, d_pl, d_po, M, n_splits);
-    k_ink_flash_gqa_merge<<<dim3(kInkHeads, M), 128>>>(d_pm, d_pl, d_po, d_gate, d_out, M, n_splits);
-    INK_CK(cudaDeviceSynchronize());
+        rtx5090::k_ink_flash_gqa_splitk_deep<<<dim3(kInkKVHeads, n_splits, M), 128>>>(
+            d_q, d_rel, d_sinks, kv, nullptr, 0, d_pos, d_tk, d_tv, d_anc32, d_dep, p0, d_pm, d_pl, d_po, M, n_splits);
+        k_ink_flash_gqa_merge<<<dim3(kInkHeads, M), 128>>>(d_pm, d_pl, d_po, d_gate, d_out, M, n_splits);
+        INK_CK(cudaDeviceSynchronize());
 
-    std::vector<float> gpu_out(h_q.size());
-    INK_CK(cudaMemcpy(gpu_out.data(), d_out, gpu_out.size() * 4, cudaMemcpyDeviceToHost));
+        std::vector<float> gpu_out(h_q.size());
+        INK_CK(cudaMemcpy(gpu_out.data(), d_out, gpu_out.size() * 4, cudaMemcpyDeviceToHost));
 
-    // Exact CPU reference along each node's ancestor path
-    float max_err = 0.0f;
-    constexpr float scale = 0.08838834764831845f;
-    for (int m = 0; m < M; ++m) {
-        const int qp = h_pos[m];
-        for (int h = 0; h < kInkHeads; ++h) {
-            const int kh = h / 3;
-            const float* qv = &h_q[((size_t)m * kInkHeads + h) * kInkHeadDim];
-            const float* rt = &h_rel[((size_t)m * kInkHeads + h) * (kInkRelExtent + 1)];
-            const float* gv = &h_gate[((size_t)m * kInkHeads + h) * kInkHeadDim];
+        // Exact CPU reference along each node's ancestor path (both Global and SWA ring)
+        float max_err = 0.0f;
+        constexpr float scale = 0.08838834764831845f;
+        for (int m = 0; m < M; ++m) {
+            const int qp = h_pos[m];
+            const int k_lo = is_swa ? std::max(0, qp - (kInkSwaWin - 1)) : 0;
+            for (int h = 0; h < kInkHeads; ++h) {
+                const int kh = h / 3;
+                const float* qv = &h_q[((size_t)m * kInkHeads + h) * kInkHeadDim];
+                const float* rt = &h_rel[((size_t)m * kInkHeads + h) * (kInkRelExtent + 1)];
+                const float* gv = &h_gate[((size_t)m * kInkHeads + h) * kInkHeadDim];
 
-            double mw = (double)h_sinks[(size_t)m * kInkHeads + h];
-            std::vector<double> scores(qp + 1);
-            for (int kp = 0; kp <= qp; ++kp) {
-                double dot = 0.0;
-                if (kp < p0) {
-                    const __half* kvp = &h_kv_k[((size_t)kp * kInkKVHeads + kh) * kInkHeadDim];
-                    for (int d = 0; d < kInkHeadDim; ++d) dot += (double)qv[d] * (double)__half2float(kvp[d]);
-                } else {
-                    const int anc = (int)tr.anc32[m][kp - p0];
-                    const float* kvp = &h_tk[((size_t)anc * kInkKVHeads + kh) * kInkHeadDim];
-                    for (int d = 0; d < kInkHeadDim; ++d) dot += (double)qv[d] * (double)kvp[d];
+                double mw = (double)h_sinks[(size_t)m * kInkHeads + h];
+                std::vector<double> scores(qp + 1, -1e30);
+                for (int kp = k_lo; kp <= qp; ++kp) {
+                    double dot = 0.0;
+                    if (kp < p0) {
+                        const int ring_kp = is_swa ? (kp % cap_pos) : kp;
+                        const __half* kvp = &h_kv_k[((size_t)ring_kp * kInkKVHeads + kh) * kInkHeadDim];
+                        for (int d = 0; d < kInkHeadDim; ++d) dot += (double)qv[d] * (double)__half2float(kvp[d]);
+                    } else {
+                        const int anc = (int)tr.anc32[m][kp - p0];
+                        const float* kvp = &h_tk[((size_t)anc * kInkKVHeads + kh) * kInkHeadDim];
+                        for (int d = 0; d < kInkHeadDim; ++d) dot += (double)qv[d] * (double)kvp[d];
+                    }
+                    const int dist_k = std::min(std::max(qp - kp, 0), kInkRelExtent);
+                    scores[kp] = dot * scale + (double)rt[dist_k];
+                    if (scores[kp] > mw) mw = scores[kp];
                 }
-                const int dist_k = std::min(std::max(qp - kp, 0), kInkRelExtent);
-                scores[kp] = dot * scale + (double)rt[dist_k];
-                if (scores[kp] > mw) mw = scores[kp];
-            }
-            double l = std::exp((double)h_sinks[(size_t)m * kInkHeads + h] - mw);
-            double acc[kInkHeadDim] = {};
-            for (int kp = 0; kp <= qp; ++kp) {
-                const double w = std::exp(scores[kp] - mw);
-                l += w;
-                if (kp < p0) {
-                    const __half* vvp = &h_kv_v[((size_t)kp * kInkKVHeads + kh) * kInkHeadDim];
-                    for (int d = 0; d < kInkHeadDim; ++d) acc[d] += w * (double)__half2float(vvp[d]);
-                } else {
-                    const int anc = (int)tr.anc32[m][kp - p0];
-                    const float* vvp = &h_tv[((size_t)anc * kInkKVHeads + kh) * kInkHeadDim];
-                    for (int d = 0; d < kInkHeadDim; ++d) acc[d] += w * (double)vvp[d];
+                double l = std::exp((double)h_sinks[(size_t)m * kInkHeads + h] - mw);
+                double acc[kInkHeadDim] = {};
+                for (int kp = k_lo; kp <= qp; ++kp) {
+                    const double w = std::exp(scores[kp] - mw);
+                    l += w;
+                    if (kp < p0) {
+                        const int ring_kp = is_swa ? (kp % cap_pos) : kp;
+                        const __half* vvp = &h_kv_v[((size_t)ring_kp * kInkKVHeads + kh) * kInkHeadDim];
+                        for (int d = 0; d < kInkHeadDim; ++d) acc[d] += w * (double)__half2float(vvp[d]);
+                    } else {
+                        const int anc = (int)tr.anc32[m][kp - p0];
+                        const float* vvp = &h_tv[((size_t)anc * kInkKVHeads + kh) * kInkHeadDim];
+                        for (int d = 0; d < kInkHeadDim; ++d) acc[d] += w * (double)vvp[d];
+                    }
                 }
-            }
-            for (int d = 0; d < kInkHeadDim; ++d) {
-                const double sig = 1.0 / (1.0 + std::exp(-(double)gv[d]));
-                const float ref_v = (float)((acc[d] / l) * sig);
-                const float got_v = gpu_out[((size_t)m * kInkHeads + h) * kInkHeadDim + d];
-                max_err = std::max(max_err, std::fabs(got_v - ref_v));
+                for (int d = 0; d < kInkHeadDim; ++d) {
+                    const double sig = 1.0 / (1.0 + std::exp(-(double)gv[d]));
+                    const float ref_v = (float)((acc[d] / l) * sig);
+                    const float got_v = gpu_out[((size_t)m * kInkHeads + h) * kInkHeadDim + d];
+                    max_err = std::max(max_err, std::fabs(got_v - ref_v));
+                }
             }
         }
+        std::printf("[CUDA test 2] k_ink_flash_gqa_splitk_deep (M=%d, depth=14, is_swa=%d): max_abs_err=%.3e\n", M, is_swa, max_err);
+        CHECK_CUDA(max_err < 1e-4f, "deep tree attention parity vs sequential T=1 < 1e-4");
     }
-    std::printf("[CUDA test 2] k_ink_flash_gqa_splitk_deep (M=%d, depth=14): max_abs_err=%.3e\n", M, max_err);
-    CHECK_CUDA(max_err < 1e-4f, "deep tree attention parity vs sequential T=1 < 1e-4");
 
     cudaFree(d_kv_k); cudaFree(d_kv_v); cudaFree(d_q); cudaFree(d_tk); cudaFree(d_tv);
     cudaFree(d_rel); cudaFree(d_sinks); cudaFree(d_gate); cudaFree(d_pos);
