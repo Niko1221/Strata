@@ -1269,13 +1269,13 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q4k_verify16(
     const size_t rbytes = static_cast<size_t>(chunks) * BBYTES;
     const uint8_t* rowp = weights + static_cast<size_t>(min(row, N - 1)) * rbytes;
     const int T_cur = min(T_TILE, T);
-    __shared__ alignas(8) int8_t s_xq[T_TILE][kXqRowBytes];
-    __shared__ float s_dx[8][T_TILE];
-    __shared__ float s_xs32[XS32_R][T_TILE];
+    __shared__ alignas(8) int8_t s_xq[2][T_TILE][kXqRowBytes];
+    __shared__ float s_dx[2][8][T_TILE];
+    __shared__ float s_xs32[2][XS32_R][T_TILE];
     f32x8_t acc[1] = {f32x8_t{0, 0, 0, 0, 0, 0, 0, 0}};
     constexpr int THREADS = NWAVES * 32;
     constexpr int XQ_ITERS = (T_TILE * 8) / THREADS;
-    auto stage_xq = [&](int ch_idx) {
+    auto stage_xq = [&](int buf, int ch_idx) {
 #pragma unroll
         for (int it = 0; it < XQ_ITERS; ++it) {
             const int idx = it * THREADS + tid;
@@ -1286,12 +1286,12 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q4k_verify16(
             const Q81Block& blk = xq[static_cast<size_t>(tk_clamped) * nb32 + ch_idx * 8 + b];
             const __half2 ds = __ldg(&blk.ds);
             const float dx = tk_ok ? __low2float(ds) : 0.0f;
-            s_dx[b][tk] = dx;
-            if constexpr (Quant256Traits<12>::kNeedsXs32) s_xs32[b][tk] = tk_ok ? __high2float(ds) : 0.0f;
+            s_dx[buf][b][tk] = dx;
+            if constexpr (Quant256Traits<12>::kNeedsXs32) s_xs32[buf][b][tk] = tk_ok ? __high2float(ds) : 0.0f;
             const uint32_t* s32 = reinterpret_cast<const uint32_t*>(blk.qs);
             const uint32_t x0 = __ldg(s32 + 0), x1 = __ldg(s32 + 1), x2 = __ldg(s32 + 2), x3 = __ldg(s32 + 3);
             const uint32_t x4 = __ldg(s32 + 4), x5 = __ldg(s32 + 5), x6 = __ldg(s32 + 6), x7 = __ldg(s32 + 7);
-            uint2* dst2 = reinterpret_cast<uint2*>(&s_xq[tk][b * 32]);
+            uint2* dst2 = reinterpret_cast<uint2*>(&s_xq[buf][tk][b * 32]);
             dst2[0] = make_uint2(x0, x1); dst2[1] = make_uint2(x2, x3);
             dst2[2] = make_uint2(x4, x5); dst2[3] = make_uint2(x6, x7);
             if constexpr (Quant256Traits<12>::kNeedsXs16) {
@@ -1308,17 +1308,19 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q4k_verify16(
         }
     };
     if (ch_start < ch_end) {
-        stage_xq(ch_start);
+        stage_xq(0, ch_start);
         hip_dev::lds_barrier();
+        int cur = 0;
         for (int ch = ch_start; ch < ch_end; ++ch) {
             uint32_t h[4];
             uint4 qraw[4];
             load_q4k_row_regs<XS32_R>(rowp, static_cast<size_t>(ch) * BBYTES, hi, h, qraw);
-            eval_q4k_reg_rows<1, XS32_R>(h, qraw, acc, s_xq, s_dx, s_xs32, l16, hi);
+            eval_q4k_reg_rows<1, XS32_R>(h, qraw, acc, s_xq[cur], s_dx[cur], s_xs32[cur], l16, hi);
             if (ch + 1 < ch_end) {
+                const int nxt = cur ^ 1;
+                stage_xq(nxt, ch + 1);
                 hip_dev::lds_barrier();
-                stage_xq(ch + 1);
-                hip_dev::lds_barrier();
+                cur = nxt;
             }
         }
     }
