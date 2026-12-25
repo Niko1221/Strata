@@ -512,6 +512,41 @@ void test_cuda_engram_3formats() {
 
     cudaFree(d_rows);
     cudaFree(d_out);
+
+    // 4. Token-tiled gemv_f32 (T >= 64 -> 16-token CTA tile, T < 64 -> gemv_f32_kernel) 0-ULP parity vs T=1
+    //    Non-multiple n=131 (tests partial edge warps without __syncthreads deadlock) and k=140 / 512.
+    {
+        for (int K : {140, 512}) {
+            constexpr int N = 131, LDY = 160, T_MAX = 77;
+            std::vector<float> h_W((size_t) N * K), h_x((size_t) T_MAX * K);
+            for (float& v : h_W) v = fdist(rng);
+            for (float& v : h_x) v = fdist(rng);
+            float *d_W = nullptr, *d_gx = nullptr, *d_ref = nullptr, *d_got = nullptr;
+            CK(cudaMalloc(&d_W, h_W.size() * 4));
+            CK(cudaMalloc(&d_gx, h_x.size() * 4));
+            CK(cudaMalloc(&d_ref, (size_t) T_MAX * LDY * 4));
+            CK(cudaMalloc(&d_got, (size_t) T_MAX * LDY * 4));
+            CK(cudaMemcpy(d_W, h_W.data(), h_W.size() * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_gx, h_x.data(), h_x.size() * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemset(d_ref, 0, (size_t) T_MAX * LDY * 4));
+            for (int t = 0; t < T_MAX; ++t)
+                gemv_f32(d_W, d_gx + (size_t) t * K, N, K, 1, d_ref + (size_t) t * LDY, LDY, 0);
+            std::vector<float> h_ref((size_t) T_MAX * LDY), h_got((size_t) T_MAX * LDY);
+            CK(cudaMemcpy(h_ref.data(), d_ref, h_ref.size() * 4, cudaMemcpyDeviceToHost));
+            for (int Tv : {5, 64, T_MAX}) {
+                CK(cudaMemset(d_got, 0, (size_t) Tv * LDY * 4));
+                gemv_f32(d_W, d_gx, N, K, Tv, d_got, LDY, 0);
+                CK(cudaMemcpy(h_got.data(), d_got, (size_t) Tv * LDY * 4, cudaMemcpyDeviceToHost));
+                int diffs = 0;
+                for (int t = 0; t < Tv; ++t)
+                    for (int r = 0; r < N; ++r)
+                        if (std::memcmp(&h_ref[(size_t) t * LDY + r], &h_got[(size_t) t * LDY + r], 4) != 0) ++diffs;
+                CHECK(diffs == 0, "CUDA gemv_f32 tiled (K=%d, T=%d) vs T=1 bit_diffs=%d", K, Tv, diffs);
+            }
+            cudaFree(d_W); cudaFree(d_gx); cudaFree(d_ref); cudaFree(d_got);
+        }
+        std::printf("  [CUDA gemv_f32 tiled T>=64 (K=140/512, N=131, T=64/77)] bit_diffs=0 PASS\n");
+    }
 }
 
 void test_cuda_q5k_and_wmma() {

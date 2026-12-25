@@ -504,6 +504,55 @@ __global__ void __launch_bounds__(kThreads) gemv_f32_kernel(const float* __restr
     if (lane == 0) y[(size_t) t * ldy + row] = acc;
 }
 
+// Token-tiled F32 GEMV (16 tokens/CTA, 8 warps/CTA): loads each W float4 once per 16 tokens while keeping the exact
+// lane c = c0 + lane fmaf + warp_sum order of gemv_f32_kernel (0-ULP bit-exact for any T >= 64).
+constexpr int kGemvF32TileT = 16;
+constexpr int kGemvF32TileMinT = 64;   // >= 4 token-tiles (>= 192 CTAs at n=384) to saturate high-SM GPUs
+__global__ void __launch_bounds__(kThreads) gemv_f32_tiled_kernel(const float* __restrict__ W, const float* __restrict__ x,
+                                                                  int n, int k, int T, float* __restrict__ y, int ldy) {
+    __shared__ __align__(16) float4 sx[kGemvF32TileT][32];
+    const int wp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * (kThreads / 32) + wp;
+    const int t0 = blockIdx.y * kGemvF32TileT;
+    const int nt = min(kGemvF32TileT, T - t0);
+    const int k4 = k >> 2;
+    const float4* w = row < n ? (const float4*) (W + (size_t) row * k) : nullptr;
+    const float4* x4 = (const float4*) x;
+    float acc[kGemvF32TileT];
+#pragma unroll
+    for (int t = 0; t < kGemvF32TileT; ++t) acc[t] = 0.0f;
+    for (int c0 = 0; c0 < k4; c0 += 32) {
+        const int c = c0 + lane;
+        if (c < k4) {
+#pragma unroll
+            for (int t = wp; t < kGemvF32TileT; t += (kThreads / 32))
+                if (t < nt) sx[t][lane] = x4[(size_t) (t0 + t) * k4 + c];
+        }
+        __syncthreads();
+        if (row < n && c < k4) {
+            const float4 a = w[c];
+#pragma unroll
+            for (int t = 0; t < kGemvF32TileT; ++t)
+                if (t < nt) {
+                    const float4 b = sx[t][lane];
+                    acc[t] = fmaf(a.x, b.x, acc[t]);
+                    acc[t] = fmaf(a.y, b.y, acc[t]);
+                    acc[t] = fmaf(a.z, b.z, acc[t]);
+                    acc[t] = fmaf(a.w, b.w, acc[t]);
+                }
+        }
+        __syncthreads();
+    }
+    if (row < n) {
+#pragma unroll
+        for (int t = 0; t < kGemvF32TileT; ++t)
+            if (t < nt) {
+                const float v = warp_sum(acc[t]);
+                if (lane == 0) y[(size_t) (t0 + t) * ldy + row] = v;
+            }
+    }
+}
+
 // ---------------------------------------------------------------- the router
 // A pick that never came out: every score left is NaN (the gate's input went non-finite), so nothing beat -FLT_MAX and the
 // index is still the 0x7fffffff it started as - and the next line read sc[0x7fffffff] (shared memory), then vram[0x7fffffff] /
@@ -2416,7 +2465,11 @@ void gemv_f32(const float* W, const float* x, int n, int k, int T, float* y, int
 #if defined(STRATA_METAL)
     if (T > 0 && ::strata::dsv41::metal_host::gemv_f32(W, x, n, k, T, y, ldy)) return;
 #endif
-    if (T > 0) strata_ds4_launch(gemv_f32_kernel, dim3(cdiv(n, kThreads / 32), T), kThreads, 0, s, W, x, n, k, y, ldy);
+    if (T <= 0 || n <= 0) return;
+    if (T >= kGemvF32TileMinT)
+        strata_ds4_launch(gemv_f32_tiled_kernel, dim3(cdiv(n, kThreads / 32), cdiv(T, kGemvF32TileT)), kThreads, 0, s, W, x, n, k, T, y, ldy);
+    else
+        strata_ds4_launch(gemv_f32_kernel, dim3(cdiv(n, kThreads / 32), T), kThreads, 0, s, W, x, n, k, y, ldy);
 }
 
 void route(const float* logits, const float* bias, int n, int k, int T, float route_scale, int* idx, float* w,
