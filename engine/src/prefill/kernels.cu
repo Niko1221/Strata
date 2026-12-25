@@ -5999,13 +5999,19 @@ namespace {
 // reference's products, summed in another order.  Measured (Radeon Pro VII): 0.42 ms for 13K tokens against
 // 8.9 ms for the native BF16 GEMM.
 constexpr int kInjTok = 4;   // tokens per workgroup
-__device__ __forceinline__ void inj4_acc(uint4 xv, const uint4 (&wv)[4], float (&acc)[4]) {
+__device__ __forceinline__ void inj4_acc(uint4 xv, const uint4 (&wv)[4], float (&acc)[4], int f16x) {
     const uint32_t xu[4] = {xv.x, xv.y, xv.z, xv.w};
     float xf[8];
 #pragma unroll
     for (int b = 0; b < 4; ++b) {
-        xf[2 * b] = __uint_as_float(xu[b] << 16);
-        xf[2 * b + 1] = __uint_as_float(xu[b] & 0xffff0000u);
+        if (f16x) {
+            // STRATA_HIP_PROMPT_F16=1: the prompt's 16-bit activation image is FP16 (g_act_f16), not BF16
+            xf[2 * b] = __half2float(__ushort_as_half((uint16_t) (xu[b] & 0xffffu)));
+            xf[2 * b + 1] = __half2float(__ushort_as_half((uint16_t) (xu[b] >> 16)));
+        } else {
+            xf[2 * b] = __uint_as_float(xu[b] << 16);
+            xf[2 * b + 1] = __uint_as_float(xu[b] & 0xffff0000u);
+        }
     }
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
@@ -6026,6 +6032,7 @@ gr_inject4_kernel(const uint16_t* __restrict__ x, int64_t ldx, const uint16_t* _
                   float* __restrict__ y, int64_t T) {
     const int tid = threadIdx.x;   // 0..255
     const int lane = tid & 63, wave = tid >> 6;
+    const int f16x = g_act_f16 ? 1 : 0;   // the FP16 prompt path stores the activations as FP16
     const int64_t u4 = (int64_t) wave * 256 + lane;   // uint4 index of this thread's first K vector
     const int64_t t0 = (int64_t) blockIdx.x * kInjTok;
     const int64_t tlast = T - 1;
@@ -6045,7 +6052,7 @@ gr_inject4_kernel(const uint16_t* __restrict__ x, int64_t ldx, const uint16_t* _
         for (int tt = 0; tt < kInjTok; ++tt) {
             const int64_t tok = t0 + tt < T ? t0 + tt : tlast;   // tail tokens re-read a legal row; stores are skipped
             const uint4 xv = reinterpret_cast<const uint4*>(x + tok * ldx)[u4 + j * 64];
-            inj4_acc(xv, wv, acc[tt]);
+            inj4_acc(xv, wv, acc[tt], f16x);
         }
     }
     __shared__ float part[4][kInjTok * 4];
