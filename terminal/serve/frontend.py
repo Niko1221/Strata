@@ -112,6 +112,10 @@ class ChatTemplate:
             if patched is not None:
                 template_source, self.native_json_schema = patched, True
         self.template = env.from_string(template_source)
+        self._dsml_fast = None
+        if self._is_dsml:
+            from serve import dsml as _dsml
+            self._dsml_fast = _dsml.fast_renderer(self.source)
         self.caps = self._detect_caps()
         self.writes_strings_as_is = self._probe_strings_as_is()
 
@@ -158,6 +162,10 @@ class ChatTemplate:
                     self._muse_flat_warned = True
                     LOGGER.warning("Muse flat-tool template adaptation did not match the pack template; "
                                    "keeping its qualified examples (the model may repeat the namespace)")
+        if self._dsml_fast is not None:
+            rendered = self._dsml_fast(messages, tools=tools, add_generation_prompt=add_generation_prompt, **kwargs)
+            if rendered is not None:
+                return rendered
         return template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                **kwargs)
 
