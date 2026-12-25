@@ -11380,6 +11380,19 @@ def hy4_menu_lines(vram_gib, ram_gib, unified, ctx=None, vision=hy4_family.DEFAU
     return out
 
 
+def hy4_gguf_menu_lines(vram_gib, ram_gib, unified, vision=hy4_family.DEFAULT_VISION, dfly=True) -> list:
+    """One line per published AngelSlim Hy4.1-Flash GGUF build for the interactive setup menu."""
+    rec = hy4_gguf.recommend(ram_gib, vram_gib, unified=unified)
+    out = []
+    for b in hy4_gguf.ORDER:
+        fit = hy4_gguf.fit_words(b, ram_gib, vram_gib, unified=unified)
+        fit_label = "fits in memory" if fit["level"] == "ok" else ("may run slower" if fit["level"] == "tight" else "check RAM")
+        dl = hy4_gguf.download_gb(b, vision, dfly=dfly)
+        out.append((b, f"{b:7s} {hy4_gguf.BUILDS[b]['about']}; download {dl:.0f} GB   <- {fit_label}"
+                    + ("   (recommended)" if b == rec else "")))
+    return out
+
+
 def _multi_gpu_cards(multi, gpu, hip, amd) -> list[dict]:
     """Resolve `multi` (either a list of int indices from main(), or a list of GPU dicts) into discrete GPU dicts for CUDA, AMD HIP, or Intel SYCL."""
     if not multi or not isinstance(multi, (list, tuple)):
@@ -14833,8 +14846,32 @@ def install_hy4_flash(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     and SHA-256, from the configured sources or already in the folder), the tokenizer from the model file, the config and the start script.  The engine places the experts itself
     (the numbers written into the config are the rank-cut plan of hy4_fit), so there is no pack, profile, drafter or RAM budget to choose."""
     fam = HY4_FAMILIES[family]
-    if hy4_gguf.canonical(getattr(a, "model", None)):  # AngelSlim's GGUF builds: the Strata engine's Hy4-Flash GGUF engine, not strata-hy4 (hy4_gguf.py)
+    if hy4_gguf.canonical(getattr(a, "model", None)):  # AngelSlim's GGUF builds: native Hy4.1-Flash GGUF engine (strata-hy4)
         return install_hy4_flash_gguf(a, family, hy4_gguf.canonical(a.model), gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
+    if not getattr(a, "model", None) and not hy4_family.sources() and hy4_gguf.runs_here():
+        say()
+        say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
+        ok(f"model: {fam['title']}")
+        say(f"  Its license: {fam['license']}  (the GGUF files: {hy4_gguf.LICENSE_URL})")
+        vram_gib, ram_gib, unified = hy4_pc(gpu, ram)
+        vision = a.vision not in ("no", "none")
+        dfly_req = getattr(a, "drafter", None) not in ("off", "mtp") and getattr(a, "mtp", None) != "off"
+        lines = hy4_gguf_menu_lines(vram_gib, ram_gib, unified, vision=vision, dfly=dfly_req)
+        rec = hy4_gguf.recommend(ram_gib, vram_gib, unified=unified)
+        say()
+        order = [b for b, _ in lines]
+        for i, (_b, text) in enumerate(lines, 1):
+            say(f"  {i}) {text}")
+        say("  All builds share the Engram Shard 2 file (~63 GB, read from SSD, downloaded once).")
+        chosen = order[int(ask("Which size?", [str(i) for i in range(1, len(order) + 1)], str(order.index(rec) + 1), a.yes)) - 1]
+        if not getattr(a, "context", None):
+            ctxs = hy4_gguf.CONTEXTS
+            say()
+            say("  Context length = how much text the model can see at once (128K by default; 30x512 SWA ring KV uses < 1 GB Q8_0).")
+            for i, c in enumerate(ctxs, 1):
+                say(f"  {i}) {c // 1024}K tokens" + ("   (recommended)" if c == hy4_gguf.DEFAULT_CONTEXT else ""))
+            a.context = ctxs[int(ask("Context?", [str(i) for i in range(1, len(ctxs) + 1)], str(ctxs.index(hy4_gguf.DEFAULT_CONTEXT) + 1), a.yes)) - 1]
+        return install_hy4_flash_gguf(a, family, chosen, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     say()
     say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
     ok(f"model: {fam['title']}")

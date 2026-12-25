@@ -653,6 +653,22 @@ class MacHy4Flash(unittest.TestCase):
         cat = LaunchCatalog(HERE.parent)
         self.assertEqual(cat.max_context("hy4-flash", "SQ-64", self._mac_hw(32.0)), 131072)
 
+    def test_interactive_install_hy4_flash_offers_gguf_builds_not_legacy_strata(self):
+        from strata_control import hy4_gguf
+        lines = setup.hy4_gguf_menu_lines(12.0, 64.0, False)
+        self.assertEqual([b for b, _ in lines], ["IQ2_CH", "IQ2_AH", "Q4_K_M"])
+        self.assertEqual([b for b, t in lines if "(recommended)" in t], ["IQ2_CH"])
+        ns = mock.Mock(model=None, context=None, vision="auto", drafter=None, mtp=None, yes=True)
+        with mock.patch.object(hy4_family, "sources", return_value=[]), \
+                mock.patch.object(hy4_gguf, "runs_here", return_value=True), \
+                mock.patch.object(setup, "say"), mock.patch.object(setup, "ok"), \
+                mock.patch.object(setup, "install_hy4_flash_gguf", return_value=0) as m_gguf:
+            rc = setup.install_hy4_flash(ns, "hy4-flash", {"vram_gb": 12.0}, False, [], None, [], 8080, 64.0, None)
+        self.assertEqual(rc, 0)
+        m_gguf.assert_called_once()
+        self.assertEqual(m_gguf.call_args.args[2], "IQ2_CH")
+        self.assertEqual(ns.context, hy4_gguf.DEFAULT_CONTEXT)
+
 
 if __name__ == "__main__":
     unittest.main()

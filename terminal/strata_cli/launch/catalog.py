@@ -695,9 +695,13 @@ class Catalog:
                 try:
                     folder = self.model_folder(base, r.family, r.model)
                     if r.family == "hy4-flash":
-                        from strata_control import hy4_family
-                        got = sum(f.stat().st_size for f in folder.glob("*.strata")
-                                  if f.name in hy4_family.FILES) / 1e9
+                        from strata_control import hy4_family, hy4_gguf
+                        gguf_build = hy4_gguf.canonical(r.model)
+                        if gguf_build:
+                            got = sum(p.stat().st_size for p in hy4_gguf.local_files(folder, build=gguf_build).values()) / 1e9
+                        else:
+                            got = sum(f.stat().st_size for f in folder.glob("*.strata")
+                                      if f.name in hy4_family.FILES) / 1e9
                     elif r.family == "inkling-2-mini":
                         from strata_control import inkling_family
                         got = sum(f.stat().st_size for f in folder.glob("*.strata")
