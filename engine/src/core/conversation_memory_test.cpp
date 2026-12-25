@@ -167,6 +167,47 @@ void evict_for_ram_cases() {
 }
 
 int main() {
+    {
+        struct Pool {
+            size_t idle;
+            std::vector<size_t> requests;
+            size_t idle_bytes() const { return idle; }
+            size_t shrink(size_t n) {
+                check(n > 0 && n <= idle, "restore stays within idle bytes");
+                requests.push_back(n);
+                idle -= n;
+                return n;
+            }
+        };
+        auto trial = [](std::vector<std::optional<uint64_t>> readings, size_t idle, bool expected,
+                        std::vector<size_t> requests, const char* label, uint64_t need = 100) {
+            Pool p{idle, {}};
+            size_t i = 0;
+            const bool ok = conversation_spill_admit(p, need, 50, [&] {
+                check(i < readings.size(), "bounded spill samples");
+                return readings[i++];
+            });
+            check(ok == expected && i == readings.size() && p.requests == requests, label);
+        };
+        trial({151}, 128, true, {}, "restore with spare memory");
+        trial({150}, 128, true, {}, "exact floor");
+        trial({149, 150}, 128, true, {1}, "one byte short");
+        trial({40, 130, 160}, 128, true, {110, 18}, "limited by remaining idle bytes");
+        trial({40, 130, 160}, 256, true, {110, 20}, "remeasure remaining deficit");
+        trial({149, 149}, 128, false, {1}, "no gain");
+        trial({140, 120}, 128, false, {10}, "external pressure");
+        trial({149}, 0, false, {}, "empty pool");
+        trial({std::nullopt, 150}, 128, true, {}, "retry before touching the pool");
+        trial({std::nullopt, 140, 150}, 128, true, {10}, "use the retry to size the shrink");
+        trial({149, std::nullopt, 150}, 128, true, {1}, "retry after shrink");
+        trial({std::nullopt, 140, std::nullopt, 150}, 128, true, {10}, "one retry per reading");
+        trial({std::nullopt, std::nullopt}, 128, false, {}, "unknown memory");
+        trial({149, std::nullopt, std::nullopt}, 128, false, {1}, "lost reading after shrink");
+        trial({149, std::nullopt, 149}, 128, false, {1}, "retry still shows no gain");
+        trial({0, 1, 2, 3}, 512, false, {150, 149, 148}, "bounded retries");
+        trial({0, 32}, 32, false, {32}, "pool exhausted");
+        trial({UINT64_MAX}, 128, false, {}, "required bytes overflow", UINT64_MAX);
+    }
     evict_for_ram_cases();
     for (const char* text : {"", "MemFree: 100 kB\n", "MemAvailable: -1 kB\n",
                             "MemAvailable: +1 kB\n", "MemAvailable: 1 MB\n",

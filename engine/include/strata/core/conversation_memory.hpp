@@ -154,6 +154,35 @@ inline bool conversation_memory_admit(std::optional<uint64_t> available,
     return available && *available >= floor && allocation <= *available - floor;
 }
 
+// Request only the measured shortfall. A segment or checkpoint can span the
+// boundary. The allocator may retain pages, so only a new reading admits the read.
+template<class Pools, class Sample>
+inline bool conversation_spill_admit(Pools& pools, uint64_t need, uint64_t floor, Sample sample) {
+    // A one-off probe error should not cost a temporary spill entry. Retry
+    // the reading once, without reusing an old value or releasing more RAM.
+    auto read_available = [&] {
+        auto value = sample();
+        return value ? value : sample();
+    };
+    auto available = read_available();
+    if (need > UINT64_MAX - floor) return false;
+    const uint64_t required = floor + need;
+    // Bound retries if another process consumes the released memory. A missing
+    // or stale reading is not a reason to drain the rest of the pool.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (!available) return false;
+        if (*available >= required) return true;
+        const size_t idle = pools.idle_bytes();
+        if (idle == 0) return false;
+        const uint64_t gap = required - *available;
+        const size_t released = pools.shrink(gap < idle ? static_cast<size_t>(gap) : idle);
+        const auto before = *available;
+        available = read_available();
+        if (!available || released == 0 || *available <= before) break;
+    }
+    return conversation_memory_admit(available, need, floor);
+}
+
 /// #5697: the physical-RAM gate's eviction loop (generate.cpp, park_source).  `admit()` samples the memory reading and
 /// says whether the park fits; `available()` is the reading admit() took last (nullopt: unknown); `evict()` drops the
 /// oldest parked conversation that may go and returns its bytes (0: none could go).  Evicts until the park fits, at most

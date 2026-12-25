@@ -3033,6 +3033,40 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         if (free_.size() < cap_) free_.push_back(std::move(c));
     }
+    // Make room for a pair of just-retired buffers without raising the background refill target.
+    // Extra storage is charged to idle_bytes(), so ordinary cache pressure can reclaim it via shrink().
+    bool give_restored(ConvCheckpoint& c, size_t pool_budget) {
+        if (!on_ || c.shared_payload || c.gdn.empty() || !c.stage_parts.empty()) return false;
+        constexpr size_t extra_limit = size_t(128) << 20;
+        strata::core::conversation_checkpoint_join(c.gdn.data());
+        std::lock_guard<std::mutex> lk(mu_);
+        if (free_.size() >= cap_ + 2) return false;
+        size_t extra = 0;
+        for (size_t i = 0; i < free_.size(); ++i) {
+            const size_t bytes = free_[i].bytes();
+            if (bytes > pool_budget) return false;
+            pool_budget -= bytes;
+            if (i >= cap_) extra += bytes;
+        }
+        // Keep only reusable storage. No ids, image keys or device tags belong to the next owner.
+        size_t room = free_.size() < cap_ ? pool_budget : std::min(pool_budget, extra_limit - std::min(extra, extra_limit));
+        for (size_t bytes : {c.gdn.capacity(), c.ple.capacity(), c.tails.capacity(), c.dead.capacity(), c.block_pos.capacity()}) {
+            if (bytes > room) return false;
+            room -= bytes;
+        }
+        try {
+            free_.emplace_back();
+        } catch (const std::bad_alloc&) {
+            return false;   // optional reuse must never fail a restore
+        }
+        auto& dst = free_.back();
+        dst.gdn.swap(c.gdn);
+        dst.ple.swap(c.ple);
+        dst.tails.swap(c.tails);
+        dst.dead.swap(c.dead);
+        dst.block_pos.swap(c.block_pos);
+        return true;
+    }
     ConvCheckpoint take() {
         std::lock_guard<std::mutex> lk(mu_);
         if (!on_ || free_.empty()) return ConvCheckpoint{};
@@ -3041,10 +3075,13 @@ public:
         return c;
     }
     /// v.erase(remove_if(v, drop)) with the dropped ones given to the pool (the kept ones keep their order)
-    template <class Drop> void erase_if(std::vector<ConvCheckpoint>& v, Drop drop) {
+    template <class Drop> void erase_if(std::vector<ConvCheckpoint>& v, Drop drop, size_t room = 0) {
         size_t w = 0;
         for (size_t i = 0; i < v.size(); ++i) {
-            if (drop(static_cast<const ConvCheckpoint&>(v[i]))) { give(std::move(v[i])); continue; }
+            if (drop(static_cast<const ConvCheckpoint&>(v[i]))) {
+                if (!room || !give_restored(v[i], room)) give(std::move(v[i]));
+                continue;
+            }
             if (w != i) v[w] = std::move(v[i]);
             ++w;
         }
@@ -18612,6 +18649,17 @@ int main(int argc, char** argv) {
             }
         }
         if (conversations.enabled() && (segpool != nullptr || ckpt_pool.on())) conversations.set_pool(&pools_budget);
+        // The refill thread can be filling the normal slots; check the checkpoint total under its lock.
+        auto recycle_budget = [&]() -> size_t {
+            if (!ckpt_pool.on() || !stages.empty() || !conversations.enabled()) return 0;
+            const auto mem = strata::core::sample_host_memory();
+            const uint64_t floor = uint64_t(o.conversation_cache_min_free_mib) << 20;
+            if (!mem || mem->available <= floor) return 0;
+            const size_t limit = size_t(o.conversation_cache_mib) << 20;
+            const size_t used = conversations.bytes() + (segpool ? segpool->idle_bytes() : 0);
+            return limit > used ? limit - used : 0;
+        };
+
         if (::strata::program::RuntimeConfig::value("STRATA_PARK_TRACE"))
             std::fprintf(stderr, "strata parktrace: park pools: segment pool %zu MiB, checkpoint pool %s (ready %zu, cap %zu, %zu MiB each), cache %zu MiB, stages %zu\n",
                          segpool != nullptr ? segpool->capacity() >> 20 : (size_t) 0, ckpt_pool.on() ? "on" : "off", ckpt_pool_ready_env(),
@@ -18984,11 +19032,21 @@ int main(int argc, char** argv) {
                 return false;
             };
         }
-        // the writer's written images, freed here (they are on the SSD tier); the bytes freed
-        auto spill_reclaim = [&]() -> size_t {
+        // The writer no longer owns these snapshots. Count only storage actually dropped.
+        // Physical-RAM admission must release everything, even if the pool has room.
+        auto spill_reclaim = [&](bool recycle = true) -> size_t {
             if (!spill_writer) return 0;
+            auto done = spill_writer->take_done();
+            if (done.empty()) return 0;
+            const size_t room = recycle ? recycle_budget() : 0;
             size_t n = 0;
-            for (auto& d : spill_writer->take_done()) n += d.item.bytes();
+            for (auto& d : done) {
+                if (room && d.serial && d.item.stage_images.empty()) {
+                    ckpt_pool.give_restored(d.item.live, room);
+                    for (auto& c : d.item.checkpoints) ckpt_pool.give_restored(c, room);
+                }
+                n += d.item.bytes();
+            }
             return n;
         };
         // #879: nothing parked is kept - the SSD tier's entries and what the writer holds (queued ones unwritten, the one in
@@ -19288,7 +19346,7 @@ int main(int argc, char** argv) {
                                     const SpillWaitScope wait_scope(spill_wait_active, spill_flush_bytes);
                                     spill_writer->wait_idle();
                                 }
-                                spill_reclaim();
+                                spill_reclaim(false);
                             }
                             if (pools_budget.idle_bytes() > 0) pools_budget.shrink((size_t) -1);
                             // #9664: with the SSD tier on, evict_oldest()'s release_free_heap ran before the writer had the image,
@@ -19303,7 +19361,7 @@ int main(int argc, char** argv) {
                         [&]() -> bool {   // one written image at a time, so the gate admits as soon as enough is back
                             const SpillWaitScope wait_scope(spill_wait_active, spill_flush_bytes);
                             if (!spill_writer->wait_done()) return false;
-                            spill_reclaim();
+                            spill_reclaim(false);
                             if (pools_budget.idle_bytes() > 0) pools_budget.shrink((size_t) -1);
                             strata::core::release_free_heap();
                             return true;
@@ -28307,11 +28365,15 @@ int main(int argc, char** argv) {
                     try {
                         strata::core::SessionReadLimits limits;
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
-                        pools_budget.shrink((size_t) -1);
-                        limits.admit = [floor, &o](uint64_t need, std::string& w) {
-                            const auto mem = strata::core::sample_host_memory();
-                            if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
-                                                                        need, floor)) return true;
+                        auto read_fits = [floor, &pools_budget](uint64_t need, std::optional<strata::core::HostMemoryReading>& mem) {
+                            return strata::core::conversation_spill_admit(pools_budget, need, floor, [&] {
+                                mem = strata::core::sample_host_memory();
+                                return mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
+                            });
+                        };
+                        limits.admit = [read_fits, &o](uint64_t need, std::string& w) {
+                            std::optional<strata::core::HostMemoryReading> mem;
+                            if (read_fits(need, mem)) return true;
                             w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
                                 std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
                             return false;
@@ -28322,11 +28384,7 @@ int main(int argc, char** argv) {
                         if (spill.persistent() && conversations.size() > 0) {
                             const uint64_t need = strata::core::session_read_peak_bytes(sp_bytes);
                             std::optional<strata::core::HostMemoryReading> mem;
-                            auto admit = [&] {
-                                mem = strata::core::sample_host_memory();
-                                return strata::core::conversation_memory_admit(
-                                    mem ? std::optional<uint64_t>(mem->available) : std::nullopt, need, floor);
-                            };
+                            auto admit = [&] { return read_fits(need, mem); };
                             if (!admit()) {
                                 struct ParkGuard {
                                     strata::core::ConversationCache& cache;
@@ -28348,7 +28406,7 @@ int main(int argc, char** argv) {
                                                 const SpillWaitScope wait_scope(spill_wait_active, spill_flush_bytes);
                                                 spill_writer->wait_idle();
                                             }
-                                            spill_reclaim();
+                                            spill_reclaim(false);
                                         }
                                         if (pools_budget.idle_bytes() > 0) pools_budget.shrink((size_t) -1);
                                         return b;
@@ -29167,9 +29225,12 @@ int main(int argc, char** argv) {
                                  active_mtp().kv_state().kv_mode, "ram",
                                  (long long) (active_mtp().kv_state().n_slots * strata::kernels::qsa_real_shapes().page_size));
                 }
+                std::vector<ConvCheckpoint> retired;
+                const bool recycle = stages.empty() && ckpt_pool.on() && conversations.enabled();
                 live = std::move(incoming->live.ids);
                 live_imgs = std::move(incoming->live.imgs);
                 if (stages.empty()) {
+                    if (recycle) retired.swap(checks);
                     checks = std::move(incoming->checkpoints);
                 } else {   // give each checkpoint back its stage parts (moved, not copied); none if they do not line up
                     strata::core::ConversationCheckpointSplit cs;
@@ -29193,6 +29254,14 @@ int main(int argc, char** argv) {
                     conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live);
 #endif
                 }
+                if (recycle) {
+                    const size_t room = recycle_budget();
+                    if (room) {
+                        for (auto& c : retired) ckpt_pool.give_restored(c, room);
+                        ckpt_pool.give_restored(incoming->live, room);
+                    }
+                }
+                retired.clear();
                 incoming.reset(); // Running-state/checkpoint copies are no longer needed.
                 lent_slot = -1;   // (the main session holds the parked conversation now)
                 std::fprintf(stderr, "strata serve: conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu\n",
@@ -29219,7 +29288,7 @@ int main(int argc, char** argv) {
                 return (int64_t) c.ids.size() > resume || !starts_with(c.ids, c.imgs);
             };
             if (ckpt_pool.on())   // STRATA_CKPT_POOL: their storage is the next checkpoint's
-                ckpt_pool.erase_if(checks, off_path);
+                ckpt_pool.erase_if(checks, off_path, checks.empty() || resume != 0 ? 0 : recycle_budget());
             else
                 checks.erase(std::remove_if(checks.begin(), checks.end(), off_path), checks.end());
             live_ok = false;   // until this request has finished, the session is in between
