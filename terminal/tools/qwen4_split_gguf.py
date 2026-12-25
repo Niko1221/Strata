@@ -88,6 +88,51 @@ IQ1_S_BYTES, IQ1_M_BYTES = 50, 56            # bytes per 256-value block (ggml's
 ROUTED_EXPERTS = re.compile(r"^blk\.\d+\.ffn_(gate|up|down)_exps\.weight$")
 
 
+def align_plan(r, trunk, target):
+    """The routed-expert tensors to requantize: {tensor name -> target type}.
+
+    The engine's native expert kernels take ONE quantization type for a layer's gate and up: the blob is
+    [gate | up | down], its gate/up rows have one row size (iq_kernels.cu's native_expert_layout: gu_row from
+    the gate's type alone) and one kernel type (launch_gu switches on L.gu_type).  A file whose gate and up
+    differ in type is therefore refused by the packer (tools/iq_pack.py: "gate and up differ in type") and by
+    the engine, and removing that check would read the up rows at the wrong offsets with the wrong type.
+
+    Such a layer's three tensors are requantized to one type the expert kernels take.  The values are read
+    from the file's own bytes, so the only loss is the one the file already carries."""
+    types = {t.name: t.tensor_type for t in r.tensors}
+    plan = {}
+    for l in range(trunk):
+        names = ["blk.%d.ffn_%s_exps.weight" % (l, role) for role in ("gate", "up", "down")]
+        got = [types.get(n) for n in names]
+        if got[0] is None or got[1] is None or got[0] == got[1]:
+            continue
+        for n in names:
+            if types.get(n) is not None:
+                plan[n] = target
+        print("blk.%d: gate is %s, up is %s, down is %s -> all three are requantized to %s"
+              % (l, got[0].name, got[1].name, got[2].name if got[2] is not None else "-", target.name), flush=True)
+    return plan
+
+
+def requantize_tensor(data, src_type, dst_type, sq):
+    """A quantized tensor's bytes in one type -> the same values in another type.
+
+    Strata's own dequantizers (tools/strata_quants.py) read every type a GGUF file of ours can carry, and
+    its quantizers write Q8_0 and the plain 4/5-bit types; both are bit-identical to llama.cpp's gguf-py
+    (tools/test_strata_gguf.py proves it against the pinned copy)."""
+    bs, ts = gguf.GGML_QUANT_SIZES[src_type]
+    rows = np.asarray(data)
+    # the byte shape keeps the reader's axes: its last axis holds whole blocks (n_blocks * type_size), so the
+    # dequantizer and the quantizer both keep the shape and only the last axis changes
+    if rows.ndim == 0 or rows.shape[-1] % ts:
+        raise ValueError("%s: %d bytes per row is not a multiple of the %s type size (%d)"
+                         % (rows.shape, src_type.name, ts))
+    vals = sq.dequantize(rows, src_type)
+    out = sq.quantize(vals, dst_type)
+    assert out.shape[:-1] == rows.shape[:-1], (out.shape, rows.shape)
+    return out
+
+
 def iq1s_to_iq1m(blocks: np.ndarray) -> np.ndarray:
     """IQ1_S blocks (any uint8 array of whole 50-byte blocks) -> the IQ1_M blocks (n, 56) with the same values.
 
@@ -132,6 +177,17 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--iq1s-as-iq1m", action="store_true",
                     help="write IQ1_S routed-expert tensors as IQ1_M with the same values (for engine builds without IQ1_S expert kernels)")
+    ap.add_argument("--align-gate-up", action="store_true",
+                    help="give the routed-expert gate, up and down of a layer one quantization type: some files "
+                         "(QUASAR-QAT's Qwen4-35B-A3B GGUFs) give the gate and the up one type each, and the engine's "
+                         "native expert kernels take ONE type for the pair (the fused [gate | up] blob has one row "
+                         "size and one kernel), so tools/iq_pack.py and the engine both refuse such a file.  The "
+                         "three tensors of such a layer are requantized to --align-target; their values come from the "
+                         "file's own bytes, so nothing is lost that the file did not already carry")
+    ap.add_argument("--align-target", default="Q8_0",
+                    help="the quantization type the aligned layers get (default Q8_0: the one type every backend's "
+                         "expert kernels take with every other, and the only one Strata's own quantizers write "
+                         "besides the plain 4/5-bit types)")
     a = ap.parse_args()
     src = Path(a.gguf)
     r = gguf.GGUFReader(str(src))
@@ -148,10 +204,17 @@ def main() -> int:
         print("the file has no in-file MTP block (block_count %d); nothing to cut" % block_count)
     splits = merged_splits(meta)
     drop_prefix = "blk.%d." % trunk
+    align = {}
+    if a.align_gate_up:
+        target = getattr(gguf.GGMLQuantizationType, a.align_target)
+        align = align_plan(r, trunk, target)
+        if not align:
+            print("every layer's gate and up already share one type; nothing to align")
 
     w = gguf.GGUFWriter(a.out, arch="qwen4exp")
     w.data_alignment = r.alignment
     written = transcoded = kept_iq1s = 0
+    sq = gguf.quants
     for key, f in r.fields.items():
         # The output is one shard: split.count / split.no / split.tensors.count of the source would make the
         # engine and the packer look for shards beside it.
@@ -184,6 +247,14 @@ def main() -> int:
                 part = np.ascontiguousarray(flat[r0 * row_bytes:r1 * row_bytes]).reshape(r1 - r0, row_bytes)
                 w.add_tensor(name, part, raw_dtype=t.tensor_type)
                 written += 1
+        elif t.name in align:
+            dst = align[t.name]
+            new = requantize_tensor(data, t.tensor_type, dst, sq)
+            w.add_tensor(t.name, new, raw_dtype=dst)
+            written += 1
+            transcoded += 1
+            print("%s: %s -> %s (the values come from the file's own bytes)" % (t.name, t.tensor_type.name, dst.name), flush=True)
+            del new
         elif t.tensor_type == gguf.GGMLQuantizationType.IQ1_S and ROUTED_EXPERTS.match(t.name) and a.iq1s_as_iq1m:
             w.add_tensor(t.name, iq1s_tensor_to_iq1m(data), raw_dtype=gguf.GGMLQuantizationType.IQ1_M)
             written += 1

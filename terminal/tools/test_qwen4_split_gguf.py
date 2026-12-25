@@ -247,5 +247,97 @@ class TrunkViewIq1s(unittest.TestCase):
             gc.collect()
 
 
+def write_mixed_fixture(path: Path, rng: np.random.Generator) -> dict[str, np.ndarray]:
+    """block_count 2, no MTP: layer 0 with a mixed gate/up (an IQ1_S gate and an IQ1_M up, as the published
+    QUASAR Qwen4-35B-A3B GGUFs have on a few layers) and layer 1 with one type for the gate and the up."""
+    w = gguf.GGUFWriter(str(path), arch="qwen4exp")
+    meta = dict(META, **{"qwen4exp.block_count": 2, "qwen4exp.nextn_predict_layers": 0})
+    for key, val in meta.items():
+        w.add_key_value(key, val, gguf.GGUFValueType.UINT32)
+    q = gguf.GGMLQuantizationType
+    # 2 experts, gate/up 3 rows of 512 values (2 IQ1_S blocks per row), down 2 rows of 256 values
+    gate = iq1s_blocks(2 * 3 * 2, rng).reshape(2, 3, 2 * SPLIT.IQ1_S_BYTES)
+    up = SPLIT.iq1s_to_iq1m(gate.reshape(-1, SPLIT.IQ1_S_BYTES)).reshape(2, 3, 2 * SPLIT.IQ1_M_BYTES)
+    down = iq1s_blocks(2 * 2, rng).reshape(2, 2, SPLIT.IQ1_S_BYTES)
+    plain = iq1s_blocks(2, rng).reshape(2, SPLIT.IQ1_S_BYTES)
+    vals = {
+        "blk.0.ffn_gate_exps.weight": (gate, q.IQ1_S),
+        "blk.0.ffn_up_exps.weight": (up, q.IQ1_M),
+        "blk.0.ffn_down_exps.weight": (down, q.IQ1_S),
+        "blk.0.attn_output.weight": (plain, q.IQ1_S),
+        "blk.1.ffn_gate_exps.weight": (gate, q.IQ1_S),
+        "blk.1.ffn_up_exps.weight": (gate, q.IQ1_S),
+        "blk.1.ffn_down_exps.weight": (down, q.IQ1_S),
+    }
+    for name, (arr, ty) in vals.items():
+        w.add_tensor(name, arr, raw_dtype=ty)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return {k: v[0] for k, v in vals.items()}
+
+
+class AlignGateUp(unittest.TestCase):
+    """The routed-expert gate and up of a layer in ONE type: the engine's expert kernels take one type for the
+    pair (the fused [gate | up] blob has one row size and one kernel), so a file whose gate and up differ is
+    refused by the packer (tools/iq_pack.py) and by the engine.  The --align-gate-up flag requantizes such a
+    layer's three tensors to one type the expert kernels take, with the values of the file's own bytes."""
+
+    def split(self, src: Path, out: Path, *extra: str) -> str:
+        argv = sys.argv
+        sys.argv = ["qwen4_split_gguf.py", "--gguf", str(src), "--out", str(out), *extra]
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(SPLIT.main(), 0)
+        finally:
+            sys.argv = argv
+        return buf.getvalue()
+
+    def test_the_mixed_layer_gets_one_type_and_the_rest_is_untouched(self):
+        q = gguf.GGMLQuantizationType
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            src, out, kept = Path(td) / "model.gguf", Path(td) / "trunk.gguf", Path(td) / "kept.gguf"
+            vals = write_mixed_fixture(src, np.random.default_rng(3))
+            log = self.split(src, out, "--align-gate-up", "--align-target", "Q8_0")
+            self.split(src, kept)                                    # the default: nothing is aligned
+            self.assertIn("gate is IQ1_S, up is IQ1_M", log)
+
+            t = {x.name: x for x in gguf.GGUFReader(str(out)).tensors}
+            mixed = {"blk.0.ffn_gate_exps.weight": q.IQ1_S, "blk.0.ffn_up_exps.weight": q.IQ1_M,
+                     "blk.0.ffn_down_exps.weight": q.IQ1_S}
+            for name, src_type in mixed.items():
+                with self.subTest(name):
+                    self.assertEqual(t[name].tensor_type, q.Q8_0)
+                    got = np.asarray(t[name].data)
+                    # the bytes are the file's own values, requantized: quantize(dequantize(source))
+                    expect = gguf.quants.quantize(gguf.quants.dequantize(vals[name], src_type), q.Q8_0)
+                    np.testing.assert_array_equal(got, expect)
+                    before = SQ.dequantize(vals[name], src_type)
+                    after = SQ.dequantize(got, q.Q8_0)
+                    self.assertEqual(before.shape, after.shape)
+                    # the extra error is the target type's own, far below the source type's
+                    self.assertGreater(float(np.abs(before).max()), 0.0)
+                    self.assertLess(float(np.abs(after - before).max()), 0.01 * float(np.abs(before).max()))
+            # a layer whose gate and up already share one type is copied as it is
+            for name in ("blk.1.ffn_gate_exps.weight", "blk.1.ffn_up_exps.weight", "blk.1.ffn_down_exps.weight"):
+                with self.subTest(name):
+                    self.assertEqual(t[name].tensor_type, q.IQ1_S)
+                    np.testing.assert_array_equal(np.asarray(t[name].data), vals[name])
+            # a tensor that is not a routed expert is copied as it is
+            self.assertEqual(t["blk.0.attn_output.weight"].tensor_type, q.IQ1_S)
+            np.testing.assert_array_equal(np.asarray(t["blk.0.attn_output.weight"].data), vals["blk.0.attn_output.weight"])
+
+            # the default path changes nothing
+            k = {x.name: x for x in gguf.GGUFReader(str(kept)).tensors}
+            for name, arr in vals.items():
+                with self.subTest("default " + name):
+                    self.assertEqual(k[name].tensor_type, q.IQ1_M if name == "blk.0.ffn_up_exps.weight" else q.IQ1_S)
+                    np.testing.assert_array_equal(np.asarray(k[name].data), arr)
+            del t, k
+            gc.collect()
+
+
 if __name__ == "__main__":
     unittest.main()
