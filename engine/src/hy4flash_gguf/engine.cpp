@@ -767,20 +767,29 @@ int run_impl(int argc, char** argv) {
 
     // Keep the latent KV cache across calls to continue the same sequence.
     int reserve = (int) tokens.size() + max_new;
-    if (serving) {
-        reserve = 4096;
-        if (const char* v = flag_value(argc, argv, "--context")) reserve = std::max(64, std::atoi(v));
-    }
+    if (serving) reserve = std::max(reserve, 4096);
+    if (const char* v = flag_value(argc, argv, "--context")) reserve = std::max(reserve, std::max(64, std::atoi(v)));
     if (const char* e = std::getenv("HY4_FLASH_DIRECT_CONTEXT")) reserve = std::max(reserve, std::atoi(e));
+    int kv_fmt = kv_cache_format_default();
+    if (const char* kv_arg = flag_value(argc, argv, "--kv")) {
+        if (!kv_cache_parse_format(kv_arg, kv_fmt)) {
+            std::fprintf(stderr, "\nhy4_flash: --kv %s is not q8_0, q5_0, q4_0, nvfp4, f16 or f32\n", kv_arg);
+            return 2;
+        }
+    }
+    const bool elastic_kv = has_flag(argc, argv, "--elastic") || kv_cache_elastic_default();
     KvCache cache;
-    if (!kv_cache_init(cache, n_blocks, g.kv_lora_rank, g.rope_dim, reserve, err)) {
+    if (!kv_cache_init(cache, n_blocks, g.kv_lora_rank, g.rope_dim, reserve, kv_fmt, err, elastic_kv)) {
         std::fprintf(stderr, "\nhy4_flash: %s\n", err.c_str());
         return 2;
     }
-    std::printf("  kv cache       %d positions x %d blocks x %d latent = %.1f MiB%s\n", reserve, n_blocks,
+    const int cfmt = kv_format(cache);
+    std::printf("  kv cache       %d positions x %d blocks x %d latent = %.1f MiB (%s%s)%s\n", reserve, n_blocks,
                 g.kv_lora_rank + g.rope_dim,
-                (double) kv_cache_bytes(n_blocks, g.kv_lora_rank, g.rope_dim, reserve, kv_format(cache)) / (1024.0 * 1024.0),
-                kv_format(cache) == kKvQ8 ? " (Q8_0 latent, F16 rope)" : kv_format(cache) == kKvF16 ? " (F16)" : " (F32)");
+                (double) kv_cache_bytes(n_blocks, g.kv_lora_rank, g.rope_dim, reserve, cfmt) / (1024.0 * 1024.0),
+                kv_format_name(cfmt),
+                (cfmt == kKvQ8 || cfmt == kKvQ5 || cfmt == kKvQ4 || cfmt == kKvNvfp4) ? " latent, F16 rope" : "",
+                cache.elastic ? " [elastic VMM]" : "");
 
 
     // Optionally log selected expert IDs per step and block.

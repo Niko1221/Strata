@@ -63,8 +63,20 @@ __device__ __forceinline__ float kv_at(const T* p, long long i) {
 struct KvQ8 {
     unsigned char b;
 };
+struct KvQ5 {
+    unsigned char b;
+};
+struct KvQ4 {
+    unsigned char b;
+};
+struct KvNvfp4 {
+    unsigned char b;
+};
 template <class T> struct kv_pe { using type = T; };
 template <> struct kv_pe<KvQ8> { using type = __half; };
+template <> struct kv_pe<KvQ5> { using type = __half; };
+template <> struct kv_pe<KvQ4> { using type = __half; };
+template <> struct kv_pe<KvNvfp4> { using type = __half; };
 template <class T> using kv_pe_t = typename kv_pe<T>::type;
 
 /// Token `j`'s latent row, `w` = kv_lora wide.
@@ -75,6 +87,18 @@ __device__ __forceinline__ const T* kv_row(const T* p, long long j, int w) {
 template <>
 __device__ __forceinline__ const KvQ8* kv_row<KvQ8>(const KvQ8* p, long long j, int w) {
     return p + j * (w + w / 16);
+}
+template <>
+__device__ __forceinline__ const KvQ5* kv_row<KvQ5>(const KvQ5* p, long long j, int w) {
+    return p + j * (w / 2 + w / 8 + w / 16);
+}
+template <>
+__device__ __forceinline__ const KvQ4* kv_row<KvQ4>(const KvQ4* p, long long j, int w) {
+    return p + j * (w / 2 + w / 16);
+}
+template <>
+__device__ __forceinline__ const KvNvfp4* kv_row<KvNvfp4>(const KvNvfp4* p, long long j, int w) {
+    return p + j * (w / 2 + w / 16);
 }
 
 /// Element `d` of one latent row. Dequantised in F32, where code x scale is exact (7 + 11 bits).
@@ -87,6 +111,38 @@ template <>
 __device__ __forceinline__ float kv_lat<KvQ8>(const KvQ8* row, int d, int w) {
     const int8_t* q = reinterpret_cast<const int8_t*>(row);
     return (float) q[d] * __half2float(reinterpret_cast<const __half*>(q + w)[d >> 5]);
+}
+template <>
+__device__ __forceinline__ float kv_lat<KvQ5>(const KvQ5* row, int d, int w) {
+    const unsigned char* raw = reinterpret_cast<const unsigned char*>(row);
+    const unsigned byte = raw[d >> 1];
+    const unsigned lo = (d & 1) ? (byte >> 4) : (byte & 0x0Fu);
+    const uint32_t hmask = reinterpret_cast<const uint32_t*>(raw + w / 2)[d >> 5];
+    const unsigned hi = (hmask >> (d & 31)) & 1u;
+    const int q = static_cast<int>(lo | (hi << 4)) - 16;
+    return static_cast<float>(q) * __half2float(reinterpret_cast<const __half*>(raw + w / 2 + w / 8)[d >> 5]);
+}
+template <>
+__device__ __forceinline__ float kv_lat<KvQ4>(const KvQ4* row, int d, int w) {
+    const unsigned char* raw = reinterpret_cast<const unsigned char*>(row);
+    const unsigned byte = raw[d >> 1];
+    const int q = static_cast<int>((d & 1) ? (byte >> 4) : (byte & 0x0Fu)) - 8;
+    return static_cast<float>(q) * __half2float(reinterpret_cast<const __half*>(raw + w / 2)[d >> 5]);
+}
+template <>
+__device__ __forceinline__ float kv_lat<KvNvfp4>(const KvNvfp4* row, int d, int w) {
+    static constexpr float kFp4Lut[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+       -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
+    };
+    const unsigned char* raw = reinterpret_cast<const unsigned char*>(row);
+    const unsigned byte = raw[d >> 1];
+    const unsigned nib = (d & 1) ? (byte >> 4) : (byte & 0x0Fu);
+    const uint8_t sc_raw = raw[w / 2 + (d >> 4)];
+    const int e = (sc_raw >> 3) & 0x0Fu, m = sc_raw & 7;
+    const float sc = (e == 0) ? ldexpf(static_cast<float>(m), -9)
+                              : ((e == 15 && m == 7) ? 0.0f : ldexpf(1.0f + static_cast<float>(m) / 8.0f, e - 7));
+    return kFp4Lut[nib & 15u] * sc;
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -1346,8 +1402,23 @@ void mma_launch(int prec, int max_kv, const float* q_absorbed, const float* q_pe
         a.type = sk::MlaCacheType::kQ8_0;
         a.lat = kv_cmpr; a.lat_stride = kv_lora + kv_lora / 16;
         a.lat_scales = reinterpret_cast<const char*>(kv_cmpr) + kv_lora; a.scale_stride = (kv_lora + kv_lora / 16) / 2;
+    } else if constexpr (std::is_same<KvT, KvQ5>::value) {
+        const int rb = kv_lora / 2 + kv_lora / 8 + kv_lora / 16;
+        a.type = sk::MlaCacheType::kQ5_0;
+        a.lat = kv_cmpr; a.lat_stride = rb;
+        a.lat_scales = reinterpret_cast<const char*>(kv_cmpr) + kv_lora / 2 + kv_lora / 8; a.scale_stride = rb / 2;
+    } else if constexpr (std::is_same<KvT, KvQ4>::value) {
+        const int rb = kv_lora / 2 + kv_lora / 16;
+        a.type = sk::MlaCacheType::kQ4_0;
+        a.lat = kv_cmpr; a.lat_stride = rb;
+        a.lat_scales = reinterpret_cast<const char*>(kv_cmpr) + kv_lora / 2; a.scale_stride = rb / 2;
+    } else if constexpr (std::is_same<KvT, KvNvfp4>::value) {
+        const int rb = kv_lora / 2 + kv_lora / 16;
+        a.type = sk::MlaCacheType::kNvfp4;
+        a.lat = kv_cmpr; a.lat_stride = rb;
+        a.lat_scales = reinterpret_cast<const char*>(kv_cmpr) + kv_lora / 2; a.scale_stride = rb / 2;
     } else {
-        throw std::runtime_error("mla_attention: the tensor-core kernel serves FP16 and Q8_0 latent rows only");
+        throw std::runtime_error("mla_attention: the tensor-core kernel serves FP16, Q8_0, Q5_0, Q4_0 and NVFP4 latent rows only");
     }
     a.pe = k_pe; a.pe_stride = n_rot;
     a.n_kv = n_kv;
@@ -1787,6 +1858,24 @@ void mla_attention(const float* q_absorbed, const float* q_pe, const void* kv_cm
                               static_cast<const __half*>(k_pe), sinks, wv_b, wv_b_type, kv_lora, n_rot,
                               v_head, n_head, n_tok, n_kv, q_pos, kv_pos, causal_window, kq_scale, out,
                               scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query);
+    } else if (kv_format == kKvQ5) {
+        if (kv_lora % 32 != 0) throw std::invalid_argument("mla_attention: a Q5_0 latent needs kv_lora % 32 == 0");
+        mla_attention_t<KvQ5>(q_absorbed, q_pe, static_cast<const KvQ5*>(kv_cmpr),
+                              static_cast<const __half*>(k_pe), sinks, wv_b, wv_b_type, kv_lora, n_rot,
+                              v_head, n_head, n_tok, n_kv, q_pos, kv_pos, causal_window, kq_scale, out,
+                              scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query);
+    } else if (kv_format == kKvQ4) {
+        if (kv_lora % 32 != 0) throw std::invalid_argument("mla_attention: a Q4_0 latent needs kv_lora % 32 == 0");
+        mla_attention_t<KvQ4>(q_absorbed, q_pe, static_cast<const KvQ4*>(kv_cmpr),
+                              static_cast<const __half*>(k_pe), sinks, wv_b, wv_b_type, kv_lora, n_rot,
+                              v_head, n_head, n_tok, n_kv, q_pos, kv_pos, causal_window, kq_scale, out,
+                              scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query);
+    } else if (kv_format == kKvNvfp4) {
+        if (kv_lora % 32 != 0) throw std::invalid_argument("mla_attention: an NVFP4 latent needs kv_lora % 32 == 0");
+        mla_attention_t<KvNvfp4>(q_absorbed, q_pe, static_cast<const KvNvfp4*>(kv_cmpr),
+                                 static_cast<const __half*>(k_pe), sinks, wv_b, wv_b_type, kv_lora, n_rot,
+                                 v_head, n_head, n_tok, n_kv, q_pos, kv_pos, causal_window, kq_scale, out,
+                                 scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query);
     } else if (kv_format == kKvF16) {
         mla_attention_t<__half>(q_absorbed, q_pe, static_cast<const __half*>(kv_cmpr),
                                 static_cast<const __half*>(k_pe), sinks, wv_b, wv_b_type, kv_lora, n_rot,

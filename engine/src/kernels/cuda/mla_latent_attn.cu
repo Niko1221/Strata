@@ -308,6 +308,287 @@ template <int CS> struct Loader<2, CS> {  // Q8_0 latent (int8 + f16 scale per 3
     }
 };
 
+__device__ __forceinline__ float mla_fp4_e2m1(unsigned nib) {
+    static constexpr float kLut[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+       -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
+    };
+    return kLut[nib & 15u];
+}
+
+__device__ __forceinline__ float mla_ue4m3_decode(uint8_t raw) {
+    const int e = (raw >> 3) & 0x0Fu, m = raw & 7;
+    if (e == 0) return ldexpf(static_cast<float>(m), -9);
+    if (e == 15 && m == 7) return 0.0f;
+    return ldexpf(1.0f + static_cast<float>(m) / 8.0f, e - 7);
+}
+
+template <int CS> struct Loader<4, CS> {  // Q5_0 latent (ql[256] + qh[64] + f16 scales[16] = 352 B/row) with f16 k_pe
+    static constexpr int NU = 2;
+    uint4 ql[NU];
+    uint32_t qh[NU];
+    float sc[NU];
+    __device__ __forceinline__ void issue(const DevArgs& a, const int* prow, int tid) {
+#pragma unroll
+        for (int u = 0; u < NU; ++u) {
+            const int idx = tid + kThreads * u;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            uint32_t h = 0;
+            float s = 0.0f;
+            if (idx < kBN * 24) {
+                const int key = idx / 24, c = idx - key * 24, pr = prow[key];
+                if (pr >= 0) {
+                    if (c < 16) {
+                        const uint8_t* row = static_cast<const uint8_t*>(a.lat) + static_cast<int64_t>(pr) * a.lat_stride;
+                        v = __ldg(reinterpret_cast<const uint4*>(row + c * 16));
+                        h = __ldg(reinterpret_cast<const uint32_t*>(row + 256 + c * 4));
+                        s = __half2float(__ldg(static_cast<const __half*>(a.scales) + static_cast<int64_t>(pr) * a.scale_stride + c));
+                    } else {
+                        v = __ldg(reinterpret_cast<const uint4*>(static_cast<const __half*>(a.pe) + static_cast<int64_t>(pr) * a.pe_stride + (c - 16) * 8));
+                    }
+                }
+            }
+            ql[u] = v; qh[u] = h; sc[u] = s;
+        }
+    }
+    __device__ __forceinline__ void commit_half(__half* Cs, int tid) {
+#pragma unroll
+        for (int u = 0; u < NU; ++u) {
+            const int idx = tid + kThreads * u;
+            if (idx < kBN * 24) {
+                const int key = idx / 24, c = idx - key * 24;
+                if (c < 16) {
+                    __half2* dst = reinterpret_cast<__half2*>(Cs + key * CS + c * 32);
+                    const float s = sc[u];
+                    const uint32_t w[4] = {ql[u].x, ql[u].y, ql[u].z, ql[u].w};
+                    const uint32_t hb = qh[u];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t word = w[j];
+#pragma unroll
+                        for (int b = 0; b < 4; ++b) {
+                            const uint32_t byte = (word >> (8 * b)) & 0xFFu;
+                            const int i0 = 8 * j + 2 * b;
+                            const int q0 = static_cast<int>((byte & 0x0Fu) | (((hb >> i0) & 1u) << 4)) - 16;
+                            const int q1 = static_cast<int>((byte >> 4) | (((hb >> (i0 + 1)) & 1u) << 4)) - 16;
+                            dst[4 * j + b] = __floats2half2_rn(static_cast<float>(q0) * s, static_cast<float>(q1) * s);
+                        }
+                    }
+                } else {
+                    *reinterpret_cast<uint4*>(Cs + key * CS + kR + (c - 16) * 8) = ql[u];
+                }
+            }
+        }
+    }
+    __device__ __forceinline__ void commit(float* Cs, int tid) {
+#pragma unroll
+        for (int u = 0; u < NU; ++u) {
+            const int idx = tid + kThreads * u;
+            if (idx < kBN * 24) {
+                const int key = idx / 24, c = idx - key * 24;
+                if (c < 16) {
+                    float* dst = Cs + key * CS + c * 32;
+                    const float s = sc[u];
+                    const uint32_t w[4] = {ql[u].x, ql[u].y, ql[u].z, ql[u].w};
+                    const uint32_t hb = qh[u];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t word = w[j];
+#pragma unroll
+                        for (int b = 0; b < 4; ++b) {
+                            const uint32_t byte = (word >> (8 * b)) & 0xFFu;
+                            const int i0 = 8 * j + 2 * b;
+                            const int q0 = static_cast<int>((byte & 0x0Fu) | (((hb >> i0) & 1u) << 4)) - 16;
+                            const int q1 = static_cast<int>((byte >> 4) | (((hb >> (i0 + 1)) & 1u) << 4)) - 16;
+                            dst[i0] = static_cast<float>(q0) * s;
+                            dst[i0 + 1] = static_cast<float>(q1) * s;
+                        }
+                    }
+                } else {
+                    const uint4 v = ql[u];
+                    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&v.x)), f1 = __half22float2(*reinterpret_cast<const __half2*>(&v.y)),
+                                 f2 = __half22float2(*reinterpret_cast<const __half2*>(&v.z)), f3 = __half22float2(*reinterpret_cast<const __half2*>(&v.w));
+                    float4* dst = reinterpret_cast<float4*>(Cs + key * CS + kR + (c - 16) * 8);
+                    dst[0] = make_float4(f0.x, f0.y, f1.x, f1.y);
+                    dst[1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+                }
+            }
+        }
+    }
+};
+
+template <int CS> struct Loader<5, CS> {  // Q4_0 latent (qs[256] + f16 scales[16] = 288 B/row) with f16 k_pe
+    static constexpr int NU = 2;
+    uint4 qs[NU];
+    float sc[NU];
+    __device__ __forceinline__ void issue(const DevArgs& a, const int* prow, int tid) {
+#pragma unroll
+        for (int u = 0; u < NU; ++u) {
+            const int idx = tid + kThreads * u;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            float s = 0.0f;
+            if (idx < kBN * 24) {
+                const int key = idx / 24, c = idx - key * 24, pr = prow[key];
+                if (pr >= 0) {
+                    if (c < 16) {
+                        const uint8_t* row = static_cast<const uint8_t*>(a.lat) + static_cast<int64_t>(pr) * a.lat_stride;
+                        v = __ldg(reinterpret_cast<const uint4*>(row + c * 16));
+                        s = __half2float(__ldg(static_cast<const __half*>(a.scales) + static_cast<int64_t>(pr) * a.scale_stride + c));
+                    } else {
+                        v = __ldg(reinterpret_cast<const uint4*>(static_cast<const __half*>(a.pe) + static_cast<int64_t>(pr) * a.pe_stride + (c - 16) * 8));
+                    }
+                }
+            }
+            qs[u] = v; sc[u] = s;
+        }
+    }
+    __device__ __forceinline__ void commit_half(__half* Cs, int tid) {
+#pragma unroll
+        for (int u = 0; u < NU; ++u) {
+            const int idx = tid + kThreads * u;
+            if (idx < kBN * 24) {
+                const int key = idx / 24, c = idx - key * 24;
+                if (c < 16) {
+                    __half2* dst = reinterpret_cast<__half2*>(Cs + key * CS + c * 32);
+                    const float s = sc[u];
+                    const uint32_t w[4] = {qs[u].x, qs[u].y, qs[u].z, qs[u].w};
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t word = w[j];
+#pragma unroll
+                        for (int b = 0; b < 4; ++b) {
+                            const uint32_t byte = (word >> (8 * b)) & 0xFFu;
+                            const int q0 = static_cast<int>(byte & 0x0Fu) - 8;
+                            const int q1 = static_cast<int>(byte >> 4) - 8;
+                            dst[4 * j + b] = __floats2half2_rn(static_cast<float>(q0) * s, static_cast<float>(q1) * s);
+                        }
+                    }
+                } else {
+                    *reinterpret_cast<uint4*>(Cs + key * CS + kR + (c - 16) * 8) = qs[u];
+                }
+            }
+        }
+    }
+    __device__ __forceinline__ void commit(float* Cs, int tid) {
+#pragma unroll
+        for (int u = 0; u < NU; ++u) {
+            const int idx = tid + kThreads * u;
+            if (idx < kBN * 24) {
+                const int key = idx / 24, c = idx - key * 24;
+                if (c < 16) {
+                    float* dst = Cs + key * CS + c * 32;
+                    const float s = sc[u];
+                    const uint32_t w[4] = {qs[u].x, qs[u].y, qs[u].z, qs[u].w};
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t word = w[j];
+#pragma unroll
+                        for (int b = 0; b < 4; ++b) {
+                            const uint32_t byte = (word >> (8 * b)) & 0xFFu;
+                            const int i0 = 8 * j + 2 * b;
+                            dst[i0] = static_cast<float>(static_cast<int>(byte & 0x0Fu) - 8) * s;
+                            dst[i0 + 1] = static_cast<float>(static_cast<int>(byte >> 4) - 8) * s;
+                        }
+                    }
+                } else {
+                    const uint4 v = qs[u];
+                    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&v.x)), f1 = __half22float2(*reinterpret_cast<const __half2*>(&v.y)),
+                                 f2 = __half22float2(*reinterpret_cast<const __half2*>(&v.z)), f3 = __half22float2(*reinterpret_cast<const __half2*>(&v.w));
+                    float4* dst = reinterpret_cast<float4*>(Cs + key * CS + kR + (c - 16) * 8);
+                    dst[0] = make_float4(f0.x, f0.y, f1.x, f1.y);
+                    dst[1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+                }
+            }
+        }
+    }
+};
+
+template <int CS> struct Loader<6, CS> {  // NVFP4 latent (qs[256] + ue4m3 scales[32] = 288 B/row) with f16 k_pe
+    static constexpr int NU = 2;
+    uint4 qs[NU];
+    float sc0[NU], sc1[NU];
+    __device__ __forceinline__ void issue(const DevArgs& a, const int* prow, int tid) {
+#pragma unroll
+        for (int u = 0; u < NU; ++u) {
+            const int idx = tid + kThreads * u;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            float s0 = 0.0f, s1 = 0.0f;
+            if (idx < kBN * 24) {
+                const int key = idx / 24, c = idx - key * 24, pr = prow[key];
+                if (pr >= 0) {
+                    if (c < 16) {
+                        const uint8_t* row = static_cast<const uint8_t*>(a.lat) + static_cast<int64_t>(pr) * a.lat_stride;
+                        v = __ldg(reinterpret_cast<const uint4*>(row + c * 16));
+                        const uint16_t sp = __ldg(static_cast<const uint16_t*>(a.scales) + static_cast<int64_t>(pr) * a.scale_stride + c);
+                        s0 = mla_ue4m3_decode(static_cast<uint8_t>(sp & 0xFFu));
+                        s1 = mla_ue4m3_decode(static_cast<uint8_t>(sp >> 8));
+                    } else {
+                        v = __ldg(reinterpret_cast<const uint4*>(static_cast<const __half*>(a.pe) + static_cast<int64_t>(pr) * a.pe_stride + (c - 16) * 8));
+                    }
+                }
+            }
+            qs[u] = v; sc0[u] = s0; sc1[u] = s1;
+        }
+    }
+    __device__ __forceinline__ void commit_half(__half* Cs, int tid) {
+#pragma unroll
+        for (int u = 0; u < NU; ++u) {
+            const int idx = tid + kThreads * u;
+            if (idx < kBN * 24) {
+                const int key = idx / 24, c = idx - key * 24;
+                if (c < 16) {
+                    __half2* dst = reinterpret_cast<__half2*>(Cs + key * CS + c * 32);
+                    const uint32_t w[4] = {qs[u].x, qs[u].y, qs[u].z, qs[u].w};
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float s = (j < 2) ? sc0[u] : sc1[u];
+                        const uint32_t word = w[j];
+#pragma unroll
+                        for (int b = 0; b < 4; ++b) {
+                            const uint32_t byte = (word >> (8 * b)) & 0xFFu;
+                            dst[4 * j + b] = __floats2half2_rn(mla_fp4_e2m1(byte & 0x0Fu) * s, mla_fp4_e2m1(byte >> 4) * s);
+                        }
+                    }
+                } else {
+                    *reinterpret_cast<uint4*>(Cs + key * CS + kR + (c - 16) * 8) = qs[u];
+                }
+            }
+        }
+    }
+    __device__ __forceinline__ void commit(float* Cs, int tid) {
+#pragma unroll
+        for (int u = 0; u < NU; ++u) {
+            const int idx = tid + kThreads * u;
+            if (idx < kBN * 24) {
+                const int key = idx / 24, c = idx - key * 24;
+                if (c < 16) {
+                    float* dst = Cs + key * CS + c * 32;
+                    const uint32_t w[4] = {qs[u].x, qs[u].y, qs[u].z, qs[u].w};
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float s = (j < 2) ? sc0[u] : sc1[u];
+                        const uint32_t word = w[j];
+#pragma unroll
+                        for (int b = 0; b < 4; ++b) {
+                            const uint32_t byte = (word >> (8 * b)) & 0xFFu;
+                            const int i0 = 8 * j + 2 * b;
+                            dst[i0] = mla_fp4_e2m1(byte & 0x0Fu) * s;
+                            dst[i0 + 1] = mla_fp4_e2m1(byte >> 4) * s;
+                        }
+                    }
+                } else {
+                    const uint4 v = qs[u];
+                    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&v.x)), f1 = __half22float2(*reinterpret_cast<const __half2*>(&v.y)),
+                                 f2 = __half22float2(*reinterpret_cast<const __half2*>(&v.z)), f3 = __half22float2(*reinterpret_cast<const __half2*>(&v.w));
+                    float4* dst = reinterpret_cast<float4*>(Cs + key * CS + kR + (c - 16) * 8);
+                    dst[0] = make_float4(f0.x, f0.y, f1.x, f1.y);
+                    dst[1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+                }
+            }
+        }
+    }
+};
+
 // ---------------------------------------------------------------------------------------------------------------- the fast fp32 kernel
 constexpr size_t fast_smem_bytes(int rm) {
     return (static_cast<size_t>(rm) * kW + static_cast<size_t>(kBN) * kW + static_cast<size_t>(rm) * kBN * 2 + rm) * 4 + 2 * kBN * 4 + 20 + kPreCap * 4;
@@ -721,7 +1002,9 @@ bool fast_ok(const MlaLatentArgs& a, int64_t lat_stride, int64_t pe_stride) {
     const size_t es = a.type == MlaCacheType::kF32 ? 4 : a.type == MlaCacheType::kF16 ? 2 : 1;
     if (!aligned16(a.lat) || (static_cast<size_t>(lat_stride) * es) & 15) return false;
     if (a.pe && (!aligned16(a.pe) || (static_cast<size_t>(pe_stride) * (a.type == MlaCacheType::kF32 ? 4 : 2)) & 15)) return false;
-    if (a.type == MlaCacheType::kQ8_0 && (!a.pe || !a.lat_scales)) return false;
+    const bool is_quant = a.type == MlaCacheType::kQ8_0 || a.type == MlaCacheType::kQ5_0 ||
+                          a.type == MlaCacheType::kQ4_0 || a.type == MlaCacheType::kNvfp4;
+    if (is_quant && (!a.pe || !a.lat_scales)) return false;
     // the fused row of an interleaved cache has P values right after R: 16 B alignment of that row start is covered by lat_stride % 16 B
     return true;
 }
@@ -739,7 +1022,9 @@ Resolved resolve_strides(const MlaLatentArgs& a) {
 cudaError_t validate(const MlaLatentArgs& a) {
     if (a.n_head <= 0 || a.n_tok <= 0 || a.R <= 0 || a.P < 0 || a.R % 4 || a.R > 1024) return cudaErrorInvalidValue;
     if (!a.q_abs || !a.q_rope || !a.lat) return cudaErrorInvalidValue;
-    if (a.type == MlaCacheType::kQ8_0 && (!a.pe || !a.lat_scales || a.R % 32)) return cudaErrorInvalidValue;
+    const bool is_quant = a.type == MlaCacheType::kQ8_0 || a.type == MlaCacheType::kQ5_0 ||
+                          a.type == MlaCacheType::kQ4_0 || a.type == MlaCacheType::kNvfp4;
+    if (is_quant && (!a.pe || !a.lat_scales || a.R % 32)) return cudaErrorInvalidValue;
     if (a.type == MlaCacheType::kF16x2) {   // the WMMA kernel: AMD only, R = 512, P = 64, interleaved k_pe, dense visibility, 16 B aligned rows
 #if !defined(STRATA_USE_HIP)
         return cudaErrorInvalidValue;
@@ -864,15 +1149,18 @@ template <int RM, int SR>
 cudaError_t launch_fast(const DevArgs& d, MlaCacheType type, dim3 grid, cudaStream_t st, bool pdl) {
     const size_t sm = fast_smem_bytes(RM);
     switch (type) {
-        case MlaCacheType::kF32: set_smem(mla_fast_kernel<RM, SR, 0>, sm); return launch_k(mla_fast_kernel<RM, SR, 0>, grid, dim3(kThreads), sm, st, pdl, d);
-        case MlaCacheType::kF16: set_smem(mla_fast_kernel<RM, SR, 1>, sm); return launch_k(mla_fast_kernel<RM, SR, 1>, grid, dim3(kThreads), sm, st, pdl, d);
-        default: set_smem(mla_fast_kernel<RM, SR, 2>, sm); return launch_k(mla_fast_kernel<RM, SR, 2>, grid, dim3(kThreads), sm, st, pdl, d);
+        case MlaCacheType::kF32:   set_smem(mla_fast_kernel<RM, SR, 0>, sm); return launch_k(mla_fast_kernel<RM, SR, 0>, grid, dim3(kThreads), sm, st, pdl, d);
+        case MlaCacheType::kF16:   set_smem(mla_fast_kernel<RM, SR, 1>, sm); return launch_k(mla_fast_kernel<RM, SR, 1>, grid, dim3(kThreads), sm, st, pdl, d);
+        case MlaCacheType::kQ5_0:  set_smem(mla_fast_kernel<RM, SR, 4>, sm); return launch_k(mla_fast_kernel<RM, SR, 4>, grid, dim3(kThreads), sm, st, pdl, d);
+        case MlaCacheType::kQ4_0:  set_smem(mla_fast_kernel<RM, SR, 5>, sm); return launch_k(mla_fast_kernel<RM, SR, 5>, grid, dim3(kThreads), sm, st, pdl, d);
+        case MlaCacheType::kNvfp4: set_smem(mla_fast_kernel<RM, SR, 6>, sm); return launch_k(mla_fast_kernel<RM, SR, 6>, grid, dim3(kThreads), sm, st, pdl, d);
+        default:                   set_smem(mla_fast_kernel<RM, SR, 2>, sm); return launch_k(mla_fast_kernel<RM, SR, 2>, grid, dim3(kThreads), sm, st, pdl, d);
     }
 }
 
 template <int CT, bool SPLIT, int MT>
 cudaError_t launch_tc_t(const DevArgs& d, dim3 grid, cudaStream_t st, bool pdl) {
-    const size_t sm = tc_smem_bytes(CT == 1 || (CT == 2 && !SPLIT), MT, SPLIT);
+    const size_t sm = tc_smem_bytes(CT == 1 || ((CT == 2 || CT == 4 || CT == 5 || CT == 6) && !SPLIT), MT, SPLIT);
     set_smem(mla_tc_kernel<CT, SPLIT, MT>, sm);
     return launch_k(mla_tc_kernel<CT, SPLIT, MT>, grid, dim3(kThreads), sm, st, pdl, d);
 }
@@ -880,9 +1168,12 @@ cudaError_t launch_tc_t(const DevArgs& d, dim3 grid, cudaStream_t st, bool pdl) 
 // mt32: 32 heads a block (single-plane mode only)
 cudaError_t launch_tc(const DevArgs& d, MlaCacheType type, bool split, bool mt32, dim3 grid, cudaStream_t st, bool pdl) {
     switch (type) {
-        case MlaCacheType::kF32: return split ? (mt32 ? launch_tc_t<0, true, 2>(d, grid, st, pdl) : launch_tc_t<0, true, 1>(d, grid, st, pdl)) : mt32 ? launch_tc_t<0, false, 2>(d, grid, st, pdl) : launch_tc_t<0, false, 1>(d, grid, st, pdl);
-        case MlaCacheType::kF16: return split ? (mt32 ? launch_tc_t<1, true, 2>(d, grid, st, pdl) : launch_tc_t<1, true, 1>(d, grid, st, pdl)) : mt32 ? launch_tc_t<1, false, 2>(d, grid, st, pdl) : launch_tc_t<1, false, 1>(d, grid, st, pdl);
-        default: return split ? (mt32 ? launch_tc_t<2, true, 2>(d, grid, st, pdl) : launch_tc_t<2, true, 1>(d, grid, st, pdl)) : mt32 ? launch_tc_t<2, false, 2>(d, grid, st, pdl) : launch_tc_t<2, false, 1>(d, grid, st, pdl);
+        case MlaCacheType::kF32:   return split ? (mt32 ? launch_tc_t<0, true, 2>(d, grid, st, pdl) : launch_tc_t<0, true, 1>(d, grid, st, pdl)) : mt32 ? launch_tc_t<0, false, 2>(d, grid, st, pdl) : launch_tc_t<0, false, 1>(d, grid, st, pdl);
+        case MlaCacheType::kF16:   return split ? (mt32 ? launch_tc_t<1, true, 2>(d, grid, st, pdl) : launch_tc_t<1, true, 1>(d, grid, st, pdl)) : mt32 ? launch_tc_t<1, false, 2>(d, grid, st, pdl) : launch_tc_t<1, false, 1>(d, grid, st, pdl);
+        case MlaCacheType::kQ5_0:  return split ? (mt32 ? launch_tc_t<4, true, 2>(d, grid, st, pdl) : launch_tc_t<4, true, 1>(d, grid, st, pdl)) : mt32 ? launch_tc_t<4, false, 2>(d, grid, st, pdl) : launch_tc_t<4, false, 1>(d, grid, st, pdl);
+        case MlaCacheType::kQ4_0:  return split ? (mt32 ? launch_tc_t<5, true, 2>(d, grid, st, pdl) : launch_tc_t<5, true, 1>(d, grid, st, pdl)) : mt32 ? launch_tc_t<5, false, 2>(d, grid, st, pdl) : launch_tc_t<5, false, 1>(d, grid, st, pdl);
+        case MlaCacheType::kNvfp4: return split ? (mt32 ? launch_tc_t<6, true, 2>(d, grid, st, pdl) : launch_tc_t<6, true, 1>(d, grid, st, pdl)) : mt32 ? launch_tc_t<6, false, 2>(d, grid, st, pdl) : launch_tc_t<6, false, 1>(d, grid, st, pdl);
+        default:                   return split ? (mt32 ? launch_tc_t<2, true, 2>(d, grid, st, pdl) : launch_tc_t<2, true, 1>(d, grid, st, pdl)) : mt32 ? launch_tc_t<2, false, 2>(d, grid, st, pdl) : launch_tc_t<2, false, 1>(d, grid, st, pdl);
     }
 }
 
@@ -949,22 +1240,40 @@ cudaError_t launch_merge(const MlaLatentArgs& a, const Chosen& c, float* part, f
 
 // Sets the dynamic shared-memory attributes of the kernels a call will use, so that a launch inside a captured graph configures nothing.
 template <int CT, bool SPLIT, int MT>
-void prep_tc() { set_smem(mla_tc_kernel<CT, SPLIT, MT>, tc_smem_bytes(CT == 1 || (CT == 2 && !SPLIT), MT, SPLIT)); }
+void prep_tc() { set_smem(mla_tc_kernel<CT, SPLIT, MT>, tc_smem_bytes(CT == 1 || ((CT == 2 || CT == 4 || CT == 5 || CT == 6) && !SPLIT), MT, SPLIT)); }
 
 void prepare_kernels(const Chosen& c, const MlaLatentArgs& a) {
     const int ct = static_cast<int>(a.type);
     if (c.variant == kVarTcSplit) {
-        if (c.rm == 32) { if (ct == 0) prep_tc<0, true, 2>(); else if (ct == 1) prep_tc<1, true, 2>(); else prep_tc<2, true, 2>(); }
-        else { if (ct == 0) prep_tc<0, true, 1>(); else if (ct == 1) prep_tc<1, true, 1>(); else prep_tc<2, true, 1>(); }
+        if (c.rm == 32) {
+            if (ct == 0) prep_tc<0, true, 2>(); else if (ct == 1) prep_tc<1, true, 2>();
+            else if (ct == 4) prep_tc<4, true, 2>(); else if (ct == 5) prep_tc<5, true, 2>(); else if (ct == 6) prep_tc<6, true, 2>();
+            else prep_tc<2, true, 2>();
+        } else {
+            if (ct == 0) prep_tc<0, true, 1>(); else if (ct == 1) prep_tc<1, true, 1>();
+            else if (ct == 4) prep_tc<4, true, 1>(); else if (ct == 5) prep_tc<5, true, 1>(); else if (ct == 6) prep_tc<6, true, 1>();
+            else prep_tc<2, true, 1>();
+        }
     }
     if (c.variant == kVarTcFast) {
-        if (c.rm == 32) { if (ct == 0) prep_tc<0, false, 2>(); else if (ct == 1) prep_tc<1, false, 2>(); else prep_tc<2, false, 2>(); }
-        else { if (ct == 0) prep_tc<0, false, 1>(); else if (ct == 1) prep_tc<1, false, 1>(); else prep_tc<2, false, 1>(); }
+        if (c.rm == 32) {
+            if (ct == 0) prep_tc<0, false, 2>(); else if (ct == 1) prep_tc<1, false, 2>();
+            else if (ct == 4) prep_tc<4, false, 2>(); else if (ct == 5) prep_tc<5, false, 2>(); else if (ct == 6) prep_tc<6, false, 2>();
+            else prep_tc<2, false, 2>();
+        } else {
+            if (ct == 0) prep_tc<0, false, 1>(); else if (ct == 1) prep_tc<1, false, 1>();
+            else if (ct == 4) prep_tc<4, false, 1>(); else if (ct == 5) prep_tc<5, false, 1>(); else if (ct == 6) prep_tc<6, false, 1>();
+            else prep_tc<2, false, 1>();
+        }
     }
     if (c.variant == kVarFast16) {
-        if (ct == 0) set_smem(mla_fast_kernel<16, 8, 0>, fast_smem_bytes(16)); else if (ct == 1) set_smem(mla_fast_kernel<16, 8, 1>, fast_smem_bytes(16)); else set_smem(mla_fast_kernel<16, 8, 2>, fast_smem_bytes(16));
+        if (ct == 0) set_smem(mla_fast_kernel<16, 8, 0>, fast_smem_bytes(16)); else if (ct == 1) set_smem(mla_fast_kernel<16, 8, 1>, fast_smem_bytes(16));
+        else if (ct == 4) set_smem(mla_fast_kernel<16, 8, 4>, fast_smem_bytes(16)); else if (ct == 5) set_smem(mla_fast_kernel<16, 8, 5>, fast_smem_bytes(16)); else if (ct == 6) set_smem(mla_fast_kernel<16, 8, 6>, fast_smem_bytes(16));
+        else set_smem(mla_fast_kernel<16, 8, 2>, fast_smem_bytes(16));
     } else if (c.variant == kVarFast8) {
-        if (ct == 0) set_smem(mla_fast_kernel<8, 4, 0>, fast_smem_bytes(8)); else if (ct == 1) set_smem(mla_fast_kernel<8, 4, 1>, fast_smem_bytes(8)); else set_smem(mla_fast_kernel<8, 4, 2>, fast_smem_bytes(8));
+        if (ct == 0) set_smem(mla_fast_kernel<8, 4, 0>, fast_smem_bytes(8)); else if (ct == 1) set_smem(mla_fast_kernel<8, 4, 1>, fast_smem_bytes(8));
+        else if (ct == 4) set_smem(mla_fast_kernel<8, 4, 4>, fast_smem_bytes(8)); else if (ct == 5) set_smem(mla_fast_kernel<8, 4, 5>, fast_smem_bytes(8)); else if (ct == 6) set_smem(mla_fast_kernel<8, 4, 6>, fast_smem_bytes(8));
+        else set_smem(mla_fast_kernel<8, 4, 2>, fast_smem_bytes(8));
     }
 }
 

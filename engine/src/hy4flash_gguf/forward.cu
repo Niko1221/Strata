@@ -3933,6 +3933,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // The queries' absolute positions. For a prefill that is 0..nt-1; for decode it continues from the
     // cache, so RoPE and the causal mask see the real position instead of 0 again.
     const int base_pos = opt.cache != nullptr ? opt.cache->len : opt.first_pos;
+    if (opt.cache != nullptr && opt.cache->elastic) {
+        if (!kv_cache_ensure_mapped(*opt.cache, base_pos + nt, err)) return false;
+    }
     static const char* async_env=std::getenv("STRATA_HY4_FLASH_ASYNC_MOE");
     const bool async_option = async_env ? (std::atoi(async_env) != 0) : (own::peer_device() >= 0);
     static const bool dfly_graph_option = [] {

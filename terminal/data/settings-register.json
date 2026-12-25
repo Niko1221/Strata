@@ -24628,6 +24628,39 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_HY4_FLASH_ELASTIC",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/hy4flash_gguf/kv_cache.cu",
+          "line": 173,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": "off",
+      "code_default": "0",
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "HEAD",
+      "first_date": "2026-12-25",
+      "since": "",
+      "last_commit": "HEAD",
+      "last_date": "2026-12-25",
+      "status": "keep",
+      "owner": "hy4-flash",
+      "note": "enable CUDA VMM on-demand 2 MiB physical chunk mapping for the latent KV cache (--elastic)",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_HY4_FLASH_SKIP_LAST_FFN",
       "backends": [
         "cuda-hip"
