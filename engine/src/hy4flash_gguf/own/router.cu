@@ -84,6 +84,126 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
+__device__ __forceinline__ bool rgt512(float va, int ia, float vb, int ib) {
+    return (va > vb) || (va == vb && ia < ib);
+}
+__device__ __forceinline__ void cswap512(float& va, int& ia, float& vb, int& ib, bool desc) {
+    const bool take = desc ? rgt512(vb, ib, va, ia) : rgt512(va, ia, vb, ib);
+    if (take) {
+        float tv = va; va = vb; vb = tv;
+        int ti = ia; ia = ib; ib = ti;
+    }
+}
+__device__ __forceinline__ void merge32_512(float& v, int& id, int lane, bool desc) {
+    for (int st = 16; st > 0; st >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, v, st);
+        const int   oi = __shfl_xor_sync(0xffffffffu, id, st);
+        const bool hi = (lane & st) != 0;
+        const bool want_hi = desc ? !hi : hi;
+        if (want_hi ? rgt512(ov, oi, v, id) : rgt512(v, id, ov, oi)) { v = ov; id = oi; }
+    }
+}
+__device__ __forceinline__ void sort32_512(float& v, int& id, int lane, bool desc) {
+    for (int sz = 2; sz <= 32; sz <<= 1) {
+        const bool dir = ((lane & sz) == 0) ? desc : !desc;
+        for (int st = sz >> 1; st > 0; st >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, v, st);
+            const int   oi = __shfl_xor_sync(0xffffffffu, id, st);
+            const bool hi = (lane & st) != 0;
+            const bool want_hi = dir ? !hi : hi;
+            if (want_hi ? rgt512(ov, oi, v, id) : rgt512(v, id, ov, oi)) { v = ov; id = oi; }
+        }
+    }
+}
+
+// Warp-bitonic top-16 router for n_expert <= 512 (0-ULP bit-exact with router_kernel).
+__global__ void __launch_bounds__(256)
+    router_warpbitonic_512_k(const float* __restrict__ logits, const float* __restrict__ bias,
+                             int* __restrict__ ids, float* __restrict__ weights, int n_expert, float scale) {
+    own_pdl_trigger();
+    own_pdl_wait();
+    __shared__ float s_v[128];
+    __shared__ int   s_i[128];
+    __shared__ float s_v2[64];
+    __shared__ int   s_i2[64];
+    __shared__ float s_p[512];
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const float* lg = logits + (long long) row * n_expert;
+
+    const int e0 = warp * 64 + lane;
+    const int e1 = warp * 64 + 32 + lane;
+    float v0 = -INFINITY, v1 = -INFINITY;
+    int i0 = 0x7fffffff, i1 = 0x7fffffff;
+    if (e0 < n_expert) {
+        const float p = 1.0f / (1.0f + expf(-lg[e0]));
+        s_p[e0] = p;
+        v0 = p + (bias != nullptr ? bias[e0] : 0.0f);
+        i0 = e0;
+    }
+    if (e1 < n_expert) {
+        const float p = 1.0f / (1.0f + expf(-lg[e1]));
+        s_p[e1] = p;
+        v1 = p + (bias != nullptr ? bias[e1] : 0.0f);
+        i1 = e1;
+    }
+
+    const bool warp_desc = ((warp & 1) == 0);
+    sort32_512(v0, i0, lane, warp_desc);
+    sort32_512(v1, i1, lane, !warp_desc);
+    cswap512(v0, i0, v1, i1, warp_desc);
+    merge32_512(v0, i0, lane, warp_desc);
+    merge32_512(v1, i1, lane, warp_desc);
+
+    if (warp_desc) {
+        if (lane < 16) { s_v[warp * 16 + lane] = v0; s_i[warp * 16 + lane] = i0; }
+    } else {
+        if (lane >= 16) { s_v[warp * 16 + (31 - lane)] = v1; s_i[warp * 16 + (31 - lane)] = i1; }
+    }
+    __syncthreads();
+
+    if (tid < 128) {
+        const int w = tid >> 5;
+        const int l = tid & 31;
+        const int src = (l < 16) ? (2 * w * 16 + l) : ((2 * w + 1) * 16 + (31 - l));
+        float mv = s_v[src]; int mi = s_i[src];
+        merge32_512(mv, mi, l, true);
+        if (l < 16) { s_v2[w * 16 + l] = mv; s_i2[w * 16 + l] = mi; }
+    }
+    __syncthreads();
+    if (tid < 64) {
+        const int w = tid >> 5;
+        const int l = tid & 31;
+        const int src = (l < 16) ? (2 * w * 16 + l) : ((2 * w + 1) * 16 + (31 - l));
+        float mv = s_v2[src]; int mi = s_i2[src];
+        merge32_512(mv, mi, l, true);
+        if (l < 16) { s_v[w * 16 + l] = mv; s_i[w * 16 + l] = mi; }
+    }
+    __syncthreads();
+    if (tid < 32) {
+        const int l = tid;
+        const int src = (l < 16) ? l : (16 + (31 - l));
+        float mv = s_v[src]; int mi = s_i[src];
+        merge32_512(mv, mi, l, true);
+        if (l < 16) { s_v2[l] = s_p[mi]; s_i2[l] = mi; }
+        __syncwarp();
+        if (l == 0) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int r = 0; r < kTopK; ++r) sum += s_v2[r];
+            const float denom = fmaxf(sum, 6.103515625e-5f);
+            const float sc = scale != 0.0f ? scale : 1.0f;
+#pragma unroll
+            for (int r = 0; r < kTopK; ++r) {
+                ids[(long long) row * kTopK + r] = s_i2[r];
+                weights[(long long) row * kTopK + r] = s_v2[r] / denom * sc;
+            }
+        }
+    }
+}
+
 }  // namespace
 
 bool router_sigmoid_supported(int n_expert, int k) { return k == kTopK && n_expert >= k && n_expert <= kMaxExperts; }
@@ -93,9 +213,14 @@ void router_sigmoid(const float* logits, const float* bias, std::int32_t* ids, f
     if (logits == nullptr || ids == nullptr || weights == nullptr || stream == nullptr || n_tok <= 0 ||
         !router_sigmoid_supported(n_expert, k))
         throw std::invalid_argument("router_sigmoid: a stream, non-null buffers, k == 16 and 16 <= n_expert <= 4096");
-    const std::size_t smem = static_cast<std::size_t>(2 * n_expert) * sizeof(float);
-    own_launch_pdl(router_kernel, dim3(static_cast<unsigned>(n_tok)), dim3(kThreads), smem,
-                   static_cast<cudaStream_t>(stream), logits, bias, ids, weights, n_expert, scale);
+    if (n_expert <= 512) {
+        own_launch_pdl(router_warpbitonic_512_k, dim3(static_cast<unsigned>(n_tok)), dim3(kThreads), 0,
+                       static_cast<cudaStream_t>(stream), logits, bias, ids, weights, n_expert, scale);
+    } else {
+        const std::size_t smem = static_cast<std::size_t>(2 * n_expert) * sizeof(float);
+        own_launch_pdl(router_kernel, dim3(static_cast<unsigned>(n_tok)), dim3(kThreads), smem,
+                       static_cast<cudaStream_t>(stream), logits, bias, ids, weights, n_expert, scale);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("router_sigmoid: ") + cudaGetErrorString(e));
 }

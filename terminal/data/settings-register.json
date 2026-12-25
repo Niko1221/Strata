@@ -26164,6 +26164,37 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_FLASH_DFLY_NO_WINDOW",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/dfly_loop.cpp",
+     "line": 217,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "hy4-flash",
+   "note": "Disable the confidence-gated DFly2.1 verify window and run legacy full verify (default 0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY4_FLASH_DFLY_PQ_CHECK",
    "backends": [
     "cuda-hip"
@@ -26536,6 +26567,37 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_FLASH_FUSED_HC_PRE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/ihc.cu",
+     "line": 443,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "flag",
+     "default_state": "off",
+     "code_default": null
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "hy4-flash",
+   "note": "Enable fused 32-split float4 hc_pre_norm_q8 kernel on nt=1 decode (default 0; opt-in due to minor reduction-order shift vs default scalar path).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY4_FLASH_FUSED_LAUNCH",
    "backends": [
     "cuda-hip"
@@ -26901,6 +26963,37 @@
    "status": "opt-in",
    "owner": "hy4-flash",
    "note": "Opt-in bit-exact warp-shuffle score_fast_k, 4-pass radix select_fast_k, and 1-token pool commit in indexer.cu (default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_IDX_TC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/indexer.cu",
+     "line": 1079,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "hy4-flash",
+   "note": "Enable reduced-precision Ampere+ TF32 tensor-core sparse indexer scorer for both prefill (4-tok) and decode (1-tok) (default 0 pending Golden-36 KLD/top-1 validation).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -27361,6 +27454,436 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_FLASH_PEER_ASYNC_SYNC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/peer_tier.cu",
+     "line": 628,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "hy4-flash",
+   "note": "Overlap host-to-peer streaming copies with GPU 1 prefill execution via async event waits (default 1; set 0 to join the copy thread before launch).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PEER_ATTN_TP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/peer_tier.cu",
+     "line": 2153,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "hy4-flash",
+   "note": "Enable 2-GPU tensor-parallel attention gate/output split when STRATA_HY4_FLASH_PEER_DENSE_TP is on (default 1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PEER_DENSE_TP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/peer_tier.cu",
+     "line": 2145,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "hy4-flash",
+   "note": "Enable 2-GPU tensor-parallel dense offloads (LM head, attention gate/output, shared experts) on the peer GPU (default 1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PEER_GRAPHS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/peer_tier.cu",
+     "line": 1469,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "hy4-flash",
+   "note": "Capture per-layer peer MoE decode CUDA graphs on the peer GPU (default 1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PEER_LM_TP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/peer_tier.cu",
+     "line": 2149,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "hy4-flash",
+   "note": "Enable 50/50 2-GPU tensor-parallel BF16 LM head when STRATA_HY4_FLASH_PEER_DENSE_TP is on (default 1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PEER_MAX_LAYERS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/peer_tier.cu",
+     "line": 2162,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "hy4-flash",
+   "note": "Cap the number of full MoE layers placed permanently on the peer GPU (default unlimited; 0/unset uses available peer VRAM budget).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PEER_OVERLAP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 5762,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "hy4-flash",
+   "note": "Overlap layer-major peer MoE execution with GPU 0 attention pass 1/3 (default 1; set 0 for serialized A/B).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PEER_RESERVE_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/peer_tier.cu",
+     "line": 2222,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "hy4-flash",
+   "note": "Headroom in MiB reserved on the peer GPU after dense TP and MMQ scratch (default 220, minimum 128).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PEER_SHEXP_TP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/peer_tier.cu",
+     "line": 2157,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "hy4-flash",
+   "note": "Offload shared experts to the peer GPU for decode when STRATA_HY4_FLASH_PEER_DENSE_TP is on (default 1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PEER_STREAM_MOE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 5766,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "hy4-flash",
+   "note": "Stream tail MoE layers through borrowed peer layer slots during superchunk prefill (default 1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PEER_TIER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/engine.cpp",
+     "line": 667,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 2799,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 2834,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 4545,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "hy4-flash",
+   "note": "Enable the PeerExpertTier VRAM pool when --hy4-peer-device is configured (default 1; set 0 to disable).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PEER_TOKEN_GRAPH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/peer_tier.cu",
+     "line": 1473,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "hy4-flash",
+   "note": "Capture a whole-token CUDA graph spanning peer decode layers on the peer GPU (default 1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PEER_VRAM_GIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/peer_tier.cu",
+     "line": 2233,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "float",
+     "default_state": null,
+     "code_default": null
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "hy4-flash",
+   "note": "Cap peer GPU VRAM budget in GiB for PeerExpertTier placement (default unset; uses free peer VRAM minus reserve).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY4_FLASH_PHASES",
    "backends": [
     "cuda-hip"
@@ -27390,6 +27913,37 @@
    "status": "opt-in",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PIN_ANON_SHADOW",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 656,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "hy4-flash",
+   "note": "Fall back to pinned anonymous shadow copies when cudaHostRegister returns unsupported for mmap expert pools (default 1).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -27774,6 +28328,37 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_FLASH_PREFILL_LM_ASYNC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 4331,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "hy4-flash",
+   "note": "Allow dual-bank asynchronous layer-major weight prefetch during prefill (default 1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY4_FLASH_PREFILL_LM_R",
    "backends": [
     "cuda-hip"
@@ -27869,6 +28454,37 @@
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PREFILL_PREWARM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 5980,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "hy4-flash",
+   "note": "Prewarm GPU 0 expert slots from prompt-observed experts during layer-major superchunk prefill (default 1).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -28046,6 +28662,37 @@
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_PREFILL_SUPER_MOE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 5756,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": "0"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "hy4-flash",
+   "note": "Maximum superchunk token width for batched layer-major MoE prefill (default 4096, capped at 8192; 0 disables).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -28422,6 +29069,37 @@
    "status": "opt-in",
    "owner": "",
    "note": "Skip empty-miss consumer waits and conditional wait kernels in verify windows and publish empty async miss phases early (default 0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_SKIP_LAST_FFN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 8326,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "hy4-flash",
+   "note": "Skip computing unused final-layer FFN rows when only the last prompt token is needed (default 0).",
    "retire_after": "",
    "retired_in": ""
   },

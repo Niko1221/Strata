@@ -402,8 +402,7 @@ void window_loop() {
                         const std::vector<Miss> batch(jobs.begin()+first,jobs.begin()+end);
                         if (!transfer_exclusive(a.block,a.stride,batch)) {window_fail("expert exchange");return;}
                     } else {
-                        // When the mmap cannot be pinned, copy only this phase into page-locked RAM.
-                        // The copy-stream fence below also protects reuse of the staging buffer.
+                        // Hybrid zero-copy DMA for pinned anon_shadow planes + parallel pinned staging for unpinned mmap planes.
                         auto source = [&](int j,int r) {
                             return gg->at(a.base[r]+uint64_t(jobs[j].expert)*a.stride[r],a.stride[r]);
                         };
@@ -412,27 +411,36 @@ void window_loop() {
                             for(int k=0;k<r;++k)offset+=q.stride_r[k];
                             return window_exec.staging+offset;
                         };
-                        if(window_exec.staging) {
-                            std::atomic<bool> bad{false};
-                            pool->run(end-first,[&](int i) {
-                                for(int r=0;r<3;++r) {
-                                    const void* src=source(first+i,r);
-                                    if(!src){bad.store(true);return;}
-                                    std::memcpy(stage(first+i,r),src,a.stride[r]);
-                                }
-                            });
-                            if(bad.load()){window_fail("expert staging");return;}
+                        const int cnt = end - first;
+                        bool any_unpinned = false;
+                        const void* srcs[kWindowStage][3];
+                        bool pinned[kWindowStage][3];
+                        for(int i=0;i<cnt;++i)for(int r=0;r<3;++r) {
+                            const void* s = source(first+i,r);
+                            srcs[i][r] = s;
+                            if(!s){window_fail("expert staging");return;}
+                            const bool p = gg->is_pinned_ptr(s,a.stride[r]);
+                            pinned[i][r] = p;
+                            if(!p) any_unpinned = true;
                         }
-                        for(int j=first;j<end;++j)for(int r=0;r<3;++r) {
-                            const void* src=window_exec.staging?stage(j,r):source(j,r);
-                            char* dst=static_cast<char*>(tier.p)+q.plane[r]+jobs[j].slot*q.stride_r[r];
-                            if(!src||gg->copy_expert_async(dst,src,a.stride[r],copy)!=cudaSuccess){
-                                window_fail("expert DMA");return;
+                        if(any_unpinned && window_exec.staging) {
+                            pool->run(cnt,[&](int i) {
+                                for(int r=0;r<3;++r)
+                                    if(!pinned[i][r]) std::memcpy(stage(first+i,r),srcs[i][r],a.stride[r]);
+                            });
+                        }
+                        for(int i=0;i<cnt;++i) {
+                            for(int r=0;r<3;++r) {
+                                const void* src=(!pinned[i][r] && window_exec.staging)?stage(first+i,r):srcs[i][r];
+                                char* dst=static_cast<char*>(tier.p)+q.plane[r]+jobs[first+i].slot*q.stride_r[r];
+                                if(gg->copy_expert_async(dst,src,a.stride[r],copy)!=cudaSuccess){
+                                    window_fail("expert DMA");return;
+                                }
                             }
                         }
                         if(cudaStreamSynchronize(copy)!=cudaSuccess){window_fail("DMA completion");return;}
-                        n_fetch+=end-first;
-                        h2d_bytes+=(end-first)*(a.stride[0]+a.stride[1]+a.stride[2]);
+                        n_fetch+=cnt;
+                        h2d_bytes+=cnt*(a.stride[0]+a.stride[1]+a.stride[2]);
                     }
                     window_exec.transfers+=end-first;
                     window_exec.bytes+=(end-first)*(a.stride[0]+a.stride[1]+a.stride[2]);
@@ -516,7 +524,7 @@ bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float cla
         if(cudaStreamSynchronize(copy)!=cudaSuccess)return false;
         cudaStreamDestroy(copy);
         if(cudaStreamCreateWithFlags(&copy,cudaStreamNonBlocking)!=cudaSuccess)return false;
-        if(!exclusive && !file.expert_pin_ready() && !window_exec.staging) {
+        if(!exclusive && !window_exec.staging) {
             if(!pool || cudaHostAlloc((void**)&window_exec.staging,kWindowStage*slot_bytes,strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault))!=cudaSuccess)
                 return false;
         }
@@ -631,7 +639,7 @@ bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float cla
                          double(peer.exp_bytes) / double(1ull << 30));
         }
         std::fprintf(stderr,"HY4_FLASH_WINDOW_SUPPLY initialized scratch_bytes=%zu staging=existing-overflow source=%s\n",bytes,
-            exclusive?"gpu-ram":window_exec.staging?"staged-mmap":"pinned-mmap");
+            exclusive?"gpu-ram":(file.expert_pin_ready()?"hybrid-pinned-mmap":(window_exec.staging?"staged-mmap":"pinned-mmap")));
     }
     window_exec.tokens=tokens;
     for(auto& a:window_exec.layers)if(a)a->device.tokens=tokens;

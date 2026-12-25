@@ -652,6 +652,7 @@ def apply_cards(cfg: dict, gpus: "list[int] | dict | None") -> None:
                  or cfg.get("exe") in ("component:strata-hy4", "component:strata-inkling")
                  or exe_low.startswith(("strata-hy4", "strata-inkling")))
     q36 = cfg.get("arch") == "qwen35moe"               # its own engine path (OWN_PATH_FAMILIES): --peer-device, not --layer-split
+    hy4f = cfg.get("arch") == "hy4-flash"              # hy4-flash native engine: --hy4-peer-device, not --layer-split
     if isinstance(gpus, dict):
         for k in ("gpu", "gpu_order", "gpu_none", "gpu_roles", "gpu_cards"):
             cfg.pop(k, None)
@@ -659,12 +660,14 @@ def apply_cards(cfg: dict, gpus: "list[int] | dict | None") -> None:
         cfg["gpus_asked"] = True
         cfg.pop("hip_ordinal", None)
         on = gpus.get("gpu")
-        if isinstance(on, list) and len(on) > 1 and not native_ep and not q36:
+        if isinstance(on, list) and len(on) > 1 and not native_ep and not q36 and not hy4f:
             cfg["layer_split"] = cfg.get("layer_split") or "auto"
         else:
             cfg.pop("layer_split", None)
         if q36:
             apply_q36_peer(cfg, on if isinstance(on, list) else None)
+        elif hy4f:
+            apply_hy4_peer(cfg, on if isinstance(on, list) else None)
         return
     if not gpus:
         return
@@ -674,12 +677,14 @@ def apply_cards(cfg: dict, gpus: "list[int] | dict | None") -> None:
     cfg["gpu"] = gpus[0] if len(gpus) == 1 else gpus
     cfg["gpus_asked"] = True
     cfg.pop("hip_ordinal", None)                             # an old AMD config's ordinal of ITS card would win over the card named now
-    if len(gpus) > 1 and not native_ep and not q36:
+    if len(gpus) > 1 and not native_ep and not q36 and not hy4f:
         cfg["layer_split"] = cfg.get("layer_split") or "auto"
     else:
         cfg.pop("layer_split", None)
     if q36:
         apply_q36_peer(cfg, gpus if len(gpus) > 1 else None)
+    elif hy4f:
+        apply_hy4_peer(cfg, gpus if len(gpus) > 1 else None)
 
 
 def apply_q36_peer(cfg: dict, gpus: "list[int] | None") -> None:
@@ -696,6 +701,17 @@ def apply_q36_peer(cfg: dict, gpus: "list[int] | None") -> None:
     strip("--peer-device")
     if gpus and len(gpus) == 2:
         args += ["--peer-device", "1"]                 # cfg["gpu"] = [main, peer]: the engine's second --gpu slot is ordinal 1
+    cfg["args"] = args
+
+
+def apply_hy4_peer(cfg: dict, gpus: "list[int] | None") -> None:
+    """Hy4.1-flash (arch hy4-flash): two cards enable the cleanroom peer-GPU MoE expert tier (--hy4-peer-device 1)."""
+    args = [str(a) for a in cfg.get("args") or []]
+    while "--hy4-peer-device" in args:
+        i = args.index("--hy4-peer-device")
+        del args[i:i + 2]
+    if gpus and len(gpus) >= 2:
+        args += ["--hy4-peer-device", "1"]
     cfg["args"] = args
 
 

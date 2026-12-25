@@ -31,8 +31,72 @@ def test_single_gpu_and_slot_defaults_do_not_use_all_cards():
     assert 0 < s.expert_vram < 96
 
 
+def test_dual_gpu_peer_validation_order_and_single_fallback(tmp_path):
+    exe = tmp_path / "strata-hy4"
+    exe.write_bytes(GGUF_ENGINE)
+    exe.chmod(0o755)
+    m = tmp_path / "Hy4.1-flash-Q4_K_M-00001-of-00002.gguf"
+    m.touch()
+    (tmp_path / "Hy4.1-flash-Q4_K_M-00002-of-00002.gguf").touch()
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    (pack / "tokenizer").mkdir()
+
+    asym = Computer(ram_gb=128, engine_vendor="nvidia", gpus=[
+        {"index": 0, "vendor": "nvidia", "usable": True, "vram_gb": 48},
+        {"index": 1, "vendor": "nvidia", "usable": True, "vram_gb": 96}])
+
+    with mock.patch.object(hy4_flash, "pack_path", return_value=pack), \
+         mock.patch.object(hy4_flash, "missing_pack", return_value=[]), \
+         mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(False, 0)), \
+         mock.patch.object(hy4_flash, "header_fingerprint", return_value="fp"), \
+         mock.patch.object(ec, "detect_backend", return_value=("cuda", "test")):
+        # Forward order [0, 1]: primary is GPU 0 (48 GiB), peer ordinal is 1.
+        s01 = S.LaunchSettings(family="hy4-flash", model="Q4_K_M", model_path=str(m), engine_path=str(exe), gpus=[0, 1])
+        hy4_flash.defaults(s01, asym)
+        cfg01 = hy4_flash.config(s01, tmp_path)
+        assert s01.gpus == [0, 1] and cfg01["gpu"] == [0, 1]
+        assert cfg01["args"][cfg01["args"].index("--hy4-peer-device") + 1] == "1"
+
+        # Reversed order [1, 0]: primary is GPU 1 (96 GiB), peer ordinal is still 1.
+        s10 = S.LaunchSettings(family="hy4-flash", model="Q4_K_M", model_path=str(m), engine_path=str(exe), gpus=[1, 0])
+        hy4_flash.defaults(s10, asym)
+        cfg10 = hy4_flash.config(s10, tmp_path)
+        assert s10.gpus == [1, 0] and cfg10["gpu"] == [1, 0]
+        assert cfg10["args"][cfg10["args"].index("--hy4-peer-device") + 1] == "1"
+        assert s10.expert_vram > s01.expert_vram
+
+        # Default single-card fallback picks the largest card ([1]) and omits --hy4-peer-device.
+        s_def = S.LaunchSettings(family="hy4-flash", model="Q4_K_M", model_path=str(m), engine_path=str(exe))
+        hy4_flash.defaults(s_def, asym)
+        cfg_def = hy4_flash.config(s_def, tmp_path)
+        assert s_def.gpus == [1] and cfg_def["gpu"] == [1]
+        assert "--hy4-peer-device" not in cfg_def["args"]
+
+        # Explicit single-card selection ([0]) omits --hy4-peer-device.
+        s_one = S.LaunchSettings(family="hy4-flash", model="Q4_K_M", model_path=str(m), engine_path=str(exe), gpus=[0])
+        hy4_flash.defaults(s_one, asym)
+        cfg_one = hy4_flash.config(s_one, tmp_path)
+        assert s_one.gpus == [0] and cfg_one["gpu"] == [0]
+        assert "--hy4-peer-device" not in cfg_one["args"]
+
+        # Non-NVIDIA dual-GPU pair is rejected.
+        amd2 = Computer(ram_gb=128, engine_vendor="amd", gpus=[
+            {"index": 0, "vendor": "amd", "usable": True, "vram_gb": 48},
+            {"index": 1, "vendor": "amd", "usable": True, "vram_gb": 48}])
+        with pytest.raises(ValueError, match="NVIDIA"):
+            hy4_flash.defaults(S.LaunchSettings(family="hy4-flash", model="Q4_K_M", gpus=[0, 1]), amd2)
+
+        # Mixed vendor pair is rejected (peer not in NVIDIA cards list).
+        mixed = Computer(ram_gb=128, engine_vendor="nvidia", gpus=[
+            {"index": 0, "vendor": "nvidia", "usable": True, "vram_gb": 48},
+            {"index": 1, "vendor": "amd", "usable": True, "vram_gb": 48}])
+        with pytest.raises(ValueError, match="peer GPU 1"):
+            hy4_flash.defaults(S.LaunchSettings(family="hy4-flash", model="Q4_K_M", gpus=[0, 1]), mixed)
+
+
 @pytest.mark.parametrize("choices", [
-    {"parallel": 0}, {"parallel": 99}, {"vision": "bogus"}, {"gpus": [0, 1]}, {"gpus": [8]},
+    {"parallel": 0}, {"parallel": 99}, {"vision": "bogus"}, {"gpus": [0, 1, 2]}, {"gpus": [0, 0]}, {"gpus": [0, 8]}, {"gpus": [8]},
     {"draft_tokens": 0}, {"draft_tokens": 8}, {"mtp": "on", "drafting": "off"},
     {"drafting": "dflash2"}, {"kv": "q4_0"}, {"kv": "k8v4"}, {"tune": "quick"},
     {"expert_vram": float("nan")}, {"expert_vram": -1}, {"split_engine": "on"},

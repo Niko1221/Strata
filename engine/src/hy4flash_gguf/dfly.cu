@@ -10,6 +10,7 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
+#include "strata/hy4flash_gguf/peer_tier.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "own/act_quant.cuh"
 #include "own/swiglu_math.hpp"
@@ -1352,7 +1353,7 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         err = "dfly bind: the target's token_embd/output are not [n_embd, vocab]";
         return false;
     }
-    if (tw.output_type != 30 && !own::mmvq_supported(tw.output_type)) {
+    if (tw.peer_lm == nullptr && tw.output_type != 30 && !own::mmvq_supported(tw.output_type)) {
         err = "dfly bind: the target's output type " + std::to_string(tw.output_type) + " has no matvec";
         return false;
     }
@@ -1544,7 +1545,8 @@ DflyResult DflyDrafter::propose(int32_t anchor, int a, const DflyContext& ctx, i
     {
         DflyTargetWeights now;
         std::string e2;
-        if (!dfly_target_weights(*m.res, now, e2) || now.token_embd != m.tw.token_embd || now.output != m.tw.output)
+        if (!dfly_target_weights(*m.res, now, e2) || now.token_embd != m.tw.token_embd ||
+            now.output != m.tw.output || now.peer_lm != m.tw.peer_lm)
             return refuse("the target's E/O moved since bind");
         for (int i = 0; i < 5; ++i) {
             const int b = m.layers[(std::size_t) i];
@@ -1782,7 +1784,11 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         const float* h_base = hs + (std::size_t) slot_offset * n;
         int base_row = slot_offset;
         if (has_lc) {
-            if (tw.output_type == kBF16) {
+            if (tw.peer_lm != nullptr) {
+                base_row = slot_offset;
+                if (!tw.peer_lm->lm_head_prefill(h_base, base_logits, k, s))
+                    throw std::runtime_error("peer lm_head_prefill failed");
+            } else if (tw.output_type == kBF16) {
                 const int pad_cols = (k == 1) ? 1 : (k == 2) ? 2 : (k <= 4) ? 4 : 8;
                 base_row = (k == 1 || k == 2 || k == 4) ? slot_offset : 0;
                 own::bf16_gemv_cols(hs + (std::size_t) base_row * n, static_cast<const uint16_t*>(tw.output),
@@ -1908,7 +1914,10 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                 own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, c_delta, n_corr, n, 1, s);
                 check(cudaMemcpyAsync(h_corr, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "h copy");
                 kernels::add_inplace(h_corr, c_delta, n, s);
-                if (tw.output_type == kBF16) {
+                if (tw.peer_lm != nullptr) {
+                    if (!tw.peer_lm->lm_head_prefill(h_corr, logits, 1, s))
+                        throw std::runtime_error("peer lm_head_prefill failed");
+                } else if (tw.output_type == kBF16) {
                     own::bf16_gemv_cols(h_corr, static_cast<const uint16_t*>(tw.output), logits, n, vocab, 1, s);
                 } else {
                     own::quantize_act(h_corr, h_q8, n, 1, s);

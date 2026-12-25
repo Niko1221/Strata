@@ -262,6 +262,212 @@ __global__ __launch_bounds__(256) void score_k(const float* __restrict__ iq, con
     }
 }
 
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ uint32_t idx_f32_to_tf32(float f) {
+    uint32_t r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(f));
+    return r;
+}
+#endif
+
+// Ampere+ TF32 Tensor Core sparse indexer scorer (4 tokens x 32 pools per CTA, 0 Q-SMEM, 44x-50x faster than scalar score_k).
+// Keeps exact graph-safe fixed-grid contract: reads live pool count on device from `cnt`.
+__global__ __launch_bounds__(128, 4) void score_tf32_4tok_k(
+    const float* __restrict__ iq, const float* __restrict__ wgt,
+    const float* __restrict__ pooled, float* __restrict__ score,
+    int pool_stride, int n_tok, int kpool, const int32_t* __restrict__ cnt) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int n_live = idx_npool(cnt) + idx_nnew(cnt, n_tok, kpool);
+    const int j_tiles = (n_live + 31) >> 5;
+    if ((int)blockIdx.x >= j_tiles) return;
+
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group = lane >> 2;  // 0..7
+    const int tid4  = lane & 3;   // 0..3
+    const int t = (int)blockIdx.y * 4 + warp;
+
+    __shared__ uint32_t k_smem[32][132];
+
+    uint32_t qa[16][4];
+    float wg0 = 0.f, wg1 = 0.f;
+    if (t < n_tok) {
+        wg0 = wgt[(std::size_t)t * 16 + group];
+        wg1 = wgt[(std::size_t)t * 16 + group + 8];
+        const float* q_row0 = iq + ((std::size_t)t * 16 + group) * 128;
+        const float* q_row1 = iq + ((std::size_t)t * 16 + group + 8) * 128;
+#pragma unroll
+        for (int ks = 0; ks < 16; ++ks) {
+            const int k = ks * 8;
+            qa[ks][0] = idx_f32_to_tf32(q_row0[k + tid4]);
+            qa[ks][1] = idx_f32_to_tf32(q_row1[k + tid4]);
+            qa[ks][2] = idx_f32_to_tf32(q_row0[k + tid4 + 4]);
+            qa[ks][3] = idx_f32_to_tf32(q_row1[k + tid4 + 4]);
+        }
+    }
+
+    for (int jt = (int)blockIdx.x; jt < j_tiles; jt += (int)gridDim.x) {
+        const int j0 = jt * 32;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int idx = tid + i * 128;
+            const int pj = idx >> 5;
+            const int c4 = (idx & 31) * 4;
+            const int g_j = j0 + pj;
+            if (g_j < n_live) {
+                const float4 v = *reinterpret_cast<const float4*>(pooled + (std::size_t)g_j * 128 + c4);
+                k_smem[pj][c4 + 0] = idx_f32_to_tf32(v.x);
+                k_smem[pj][c4 + 1] = idx_f32_to_tf32(v.y);
+                k_smem[pj][c4 + 2] = idx_f32_to_tf32(v.z);
+                k_smem[pj][c4 + 3] = idx_f32_to_tf32(v.w);
+            } else {
+                k_smem[pj][c4 + 0] = 0u;
+                k_smem[pj][c4 + 1] = 0u;
+                k_smem[pj][c4 + 2] = 0u;
+                k_smem[pj][c4 + 3] = 0u;
+            }
+        }
+        __syncthreads();
+
+        if (t < n_tok) {
+#pragma unroll
+            for (int nt_ = 0; nt_ < 4; ++nt_) {
+                const int kp = nt_ * 8 + group;
+                float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;
+#pragma unroll
+                for (int ks = 0; ks < 16; ++ks) {
+                    const int k = ks * 8;
+                    const uint32_t b0 = k_smem[kp][k + tid4];
+                    const uint32_t b1 = k_smem[kp][k + tid4 + 4];
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                        : "r"(qa[ks][0]), "r"(qa[ks][1]), "r"(qa[ks][2]), "r"(qa[ks][3]), "r"(b0), "r"(b1));
+                }
+                float s0 = __fmaf_rn(c2 > 0.f ? c2 : 0.f, wg1, (c0 > 0.f ? c0 : 0.f) * wg0);
+                float s1 = __fmaf_rn(c3 > 0.f ? c3 : 0.f, wg1, (c1 > 0.f ? c1 : 0.f) * wg0);
+                s0 += __shfl_xor_sync(0xffffffffu, s0, 16);
+                s0 += __shfl_xor_sync(0xffffffffu, s0, 8);
+                s0 += __shfl_xor_sync(0xffffffffu, s0, 4);
+                s1 += __shfl_xor_sync(0xffffffffu, s1, 16);
+                s1 += __shfl_xor_sync(0xffffffffu, s1, 8);
+                s1 += __shfl_xor_sync(0xffffffffu, s1, 4);
+                if (group == 0) {
+                    const int j_col = j0 + nt_ * 8 + 2 * tid4;
+                    if (j_col < n_live)     score[(std::size_t)t * pool_stride + j_col]     = s0;
+                    if (j_col + 1 < n_live) score[(std::size_t)t * pool_stride + j_col + 1] = s1;
+                }
+            }
+        }
+        __syncthreads();
+    }
+#else
+    (void)iq; (void)wgt; (void)pooled; (void)score; (void)pool_stride; (void)n_tok; (void)kpool; (void)cnt;
+#endif
+}
+
+// Single-token / small-batch TF32 Tensor Core scorer (1 token x 32 pools per CTA across 4 warps).
+__global__ __launch_bounds__(128, 4) void score_tf32_1tok_k(
+    const float* __restrict__ iq, const float* __restrict__ wgt,
+    const float* __restrict__ pooled, float* __restrict__ score,
+    int pool_stride, int n_tok, int kpool, const int32_t* __restrict__ cnt) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int t = (int)blockIdx.y;
+    if (t >= n_tok) return;
+    const int n_live = idx_npool(cnt) + idx_nnew(cnt, n_tok, kpool);
+    const int j_tiles = (n_live + 31) >> 5;
+    if ((int)blockIdx.x >= j_tiles) return;
+
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group = lane >> 2;
+    const int tid4  = lane & 3;
+
+    __shared__ uint32_t q_smem[16][132];
+    __shared__ uint32_t k_smem[32][132];
+    __shared__ float w_smem[16];
+    if (tid < 16) w_smem[tid] = wgt[(std::size_t)t * 16 + tid];
+    const float4* q4 = reinterpret_cast<const float4*>(iq + (std::size_t)t * 16 * 128);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int idx = tid + i * 128;
+        const int h = idx >> 5;
+        const int c4 = (idx & 31) * 4;
+        const float4 v = q4[idx];
+        q_smem[h][c4 + 0] = idx_f32_to_tf32(v.x);
+        q_smem[h][c4 + 1] = idx_f32_to_tf32(v.y);
+        q_smem[h][c4 + 2] = idx_f32_to_tf32(v.z);
+        q_smem[h][c4 + 3] = idx_f32_to_tf32(v.w);
+    }
+    __syncthreads();
+
+    const float wg0 = w_smem[group];
+    const float wg1 = w_smem[group + 8];
+    const int kp = warp * 8 + group;
+
+    for (int jt = (int)blockIdx.x; jt < j_tiles; jt += (int)gridDim.x) {
+        const int j0 = jt * 32;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int idx = tid + i * 128;
+            const int pj = idx >> 5;
+            const int c4 = (idx & 31) * 4;
+            const int g_j = j0 + pj;
+            if (g_j < n_live) {
+                const float4 v = *reinterpret_cast<const float4*>(pooled + (std::size_t)g_j * 128 + c4);
+                k_smem[pj][c4 + 0] = idx_f32_to_tf32(v.x);
+                k_smem[pj][c4 + 1] = idx_f32_to_tf32(v.y);
+                k_smem[pj][c4 + 2] = idx_f32_to_tf32(v.z);
+                k_smem[pj][c4 + 3] = idx_f32_to_tf32(v.w);
+            } else {
+                k_smem[pj][c4 + 0] = 0u;
+                k_smem[pj][c4 + 1] = 0u;
+                k_smem[pj][c4 + 2] = 0u;
+                k_smem[pj][c4 + 3] = 0u;
+            }
+        }
+        __syncthreads();
+
+        float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;
+#pragma unroll
+        for (int k = 0; k < 128; k += 8) {
+            const uint32_t a0 = q_smem[group    ][k + tid4];
+            const uint32_t a1 = q_smem[group + 8][k + tid4];
+            const uint32_t a2 = q_smem[group    ][k + tid4 + 4];
+            const uint32_t a3 = q_smem[group + 8][k + tid4 + 4];
+            const uint32_t b0 = k_smem[kp       ][k + tid4];
+            const uint32_t b1 = k_smem[kp       ][k + tid4 + 4];
+            asm volatile(
+                "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+        float s0 = __fmaf_rn(c2 > 0.f ? c2 : 0.f, wg1, (c0 > 0.f ? c0 : 0.f) * wg0);
+        float s1 = __fmaf_rn(c3 > 0.f ? c3 : 0.f, wg1, (c1 > 0.f ? c1 : 0.f) * wg0);
+        s0 += __shfl_xor_sync(0xffffffffu, s0, 16);
+        s0 += __shfl_xor_sync(0xffffffffu, s0, 8);
+        s0 += __shfl_xor_sync(0xffffffffu, s0, 4);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, 16);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, 8);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, 4);
+        if (group == 0) {
+            const int j_col = j0 + warp * 8 + 2 * tid4;
+            if (j_col < n_live)     score[(std::size_t)t * pool_stride + j_col]     = s0;
+            if (j_col + 1 < n_live) score[(std::size_t)t * pool_stride + j_col + 1] = s1;
+        }
+        __syncthreads();
+    }
+#else
+    (void)iq; (void)wgt; (void)pooled; (void)score; (void)pool_stride; (void)n_tok; (void)kpool; (void)cnt;
+#endif
+}
+
+
 /// Scale by `1 / sqrt(key_dim * heads)`, which is where the reference puts the indexer's score scale.
 __global__ void scale_k(float* __restrict__ x, float s, long long n) {
     const long long i = (long long) blockIdx.x * kBlock + threadIdx.x;
@@ -867,15 +1073,38 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     if (heads != 16 || kd != 128)
         throw std::invalid_argument("indexer_select: the score kernel is specialised for 16 heads of 128");
     // Grid-stride over the live pool count read on device.
-    const int score_blocks = reference ? std::min(2 * idx_sm_count(), c.max_pool)
-                                       : std::min(2 * idx_sm_count(), (c.max_pool + 7) / 8);
-    dim3 g((unsigned) (score_blocks > 0 ? score_blocks : 1), (unsigned) n_tok);
-    if (reference)
+    // Opt-in reduced-precision Ampere+ TF32 tensor-core scorer (prefill 4-tok and decode 1-tok);
+    // disabled by default pending Golden-36 KLD/top-1 validation (STRATA_HY4_FLASH_IDX_TC=1 enables).
+    static const bool use_tc_score = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_IDX_TC");
+        if (!v || std::atoi(v) == 0) return false;
+        int dev = 0;
+        cudaDeviceProp prop{};
+        return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major >= 8;
+    }();
+    if (reference) {
+        const int score_blocks = std::min(2 * idx_sm_count(), c.max_pool);
+        dim3 g((unsigned) (score_blocks > 0 ? score_blocks : 1), (unsigned) n_tok);
         reference_score_k<16, 128><<<g, 128, 0, s>>>(iqr, wgt, (const float*)c.pooled[layer], score, c.max_pool,
                                                      kp, q_pos, plan.n_top, plan.select_tail);
-    else
+    } else if (use_tc_score) {
+        const int max_tiles = (c.max_pool + 31) / 32;
+        const int score_blocks = std::min(2 * idx_sm_count(), max_tiles > 0 ? max_tiles : 1);
+        if (n_tok >= 4) {
+            dim3 g((unsigned)score_blocks, (unsigned)((n_tok + 3) / 4));
+            score_tf32_4tok_k<<<g, 128, 0, s>>>(iqr, wgt, (const float*)c.pooled[(std::size_t)layer], score,
+                                                c.max_pool, n_tok, kp, cnt);
+        } else {
+            dim3 g((unsigned)score_blocks, (unsigned)n_tok);
+            score_tf32_1tok_k<<<g, 128, 0, s>>>(iqr, wgt, (const float*)c.pooled[(std::size_t)layer], score,
+                                                c.max_pool, n_tok, kp, cnt);
+        }
+    } else {
+        const int score_blocks = std::min(2 * idx_sm_count(), (c.max_pool + 7) / 8);
+        dim3 g((unsigned) (score_blocks > 0 ? score_blocks : 1), (unsigned) n_tok);
         score_k<16, 128><<<g, 256, 0, s>>>(iqr, wgt, (const float*)c.pooled[(std::size_t)layer], score,
                                            c.max_pool, n_tok, kp, cnt);
+    }
     if (fast_idx && !reference) {
         select_fast_k<<<n_tok, kBlock, 0, s>>>(score, sel_cells, c.max_pool, plan.n_sel, kp, plan.n_top, q_pos,
                                                plan.select_tail);

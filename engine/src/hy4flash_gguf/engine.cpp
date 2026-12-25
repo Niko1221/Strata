@@ -605,6 +605,10 @@ namespace {
 int run_impl(int argc, char** argv) {
 #if defined(_WIN32)
     SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+#else
+    // Avoid CUDA 13.2 lazy module-load deadlock when async_loop issues H2D DMA on copy while
+    // stream executes a first-layer doorbell wait (expert_wait_miss_k) before later kernels load.
+    setenv("CUDA_MODULE_LOADING", "EAGER", 0);
 #endif
     const char* path = model_path(argc, argv);
     if (path == nullptr) {
@@ -660,7 +664,13 @@ int run_impl(int argc, char** argv) {
             }
             device_options_reset.armed = true;
             own::set_peer_device(peer);
-            own::set_peer_portable(true);
+            const char* pt_env = std::getenv("STRATA_HY4_FLASH_PEER_TIER");
+            const bool use_peer_tier = (!pt_env || std::atoi(pt_env) != 0);
+            // PeerExpertTier allocates its own cudaHostAllocPortable buffers explicitly;
+            // keeping GPU 0 private async buffers non-portable avoids CUDA copy-engine serialization.
+            own::set_peer_portable(!use_peer_tier);
+            std::fprintf(stderr, "hy4_flash: --gpu-mode peer enabled (primary CUDA%d, peer CUDA%d, mode=%s)\n",
+                         primary, peer, use_peer_tier ? "peer_tier" : "peer_dev");
         }
     }
 

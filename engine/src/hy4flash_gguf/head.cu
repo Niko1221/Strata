@@ -3,6 +3,7 @@
 #include "strata/hy4flash_gguf/attention.hpp"
 #include "strata/hy4flash_gguf/ihc.hpp"
 #include "strata/hy4flash_gguf/mat.hpp"
+#include "strata/hy4flash_gguf/peer_tier.hpp"
 
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
@@ -107,9 +108,11 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
                  const float* hc_base, const float* output_norm, const void* output, int output_type,
                  int n_embd, int hc, int vocab, int n_tok, float rms_eps, float hc_eps, float* logits,
                  void* scratch, void* stream, MatCtx* mc, float* hidden_out, int logits_rows,
-                 float* export_hidden, int export_rows) {
+                 float* export_hidden, int export_rows,
+                 const PeerExpertTier* peer_lm, bool peer_lm_decode) {
+    const bool use_peer_lm = (peer_lm != nullptr && peer_lm->has_lm_head_tp());
     if (x == nullptr || hc_fn == nullptr || hc_scale == nullptr || hc_base == nullptr ||
-        output_norm == nullptr || output == nullptr || (logits == nullptr && logits_rows != 0) || scratch == nullptr ||
+        output_norm == nullptr || (!use_peer_lm && output == nullptr) || (logits == nullptr && logits_rows != 0) || scratch == nullptr ||
         stream == nullptr)
         throw std::invalid_argument("output_head: a stream and every weight");
     if (n_embd <= 0 || hc <= 0 || vocab <= 0 || n_tok <= 0)
@@ -138,7 +141,7 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
     const int lrows = logits_rows < 0 ? n_tok : logits_rows;
     if (need_logits && lrows > n_tok) throw std::invalid_argument("output_head: too many logit rows");
 
-    const bool fuse_nq = own::fused_norm_quant_enabled() && need_logits && output_type != 30;
+    const bool fuse_nq = own::fused_norm_quant_enabled() && need_logits && !use_peer_lm && output_type != 30;
     if (fuse_nq) {
         const int prefix = n_tok - lrows;
         const bool need_f32 = hidden_out != nullptr || export_hidden != nullptr;
@@ -160,13 +163,22 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
     }
     if (!need_logits) return;
     reduced += (std::size_t) (n_tok - lrows) * n_embd;
-    if (!fuse_nq && output_type != 30) own::quantize_act(reduced, q8, n_embd, lrows, stream);
-    // Keep the output head on the matvec path to bound workspace use.
-    if (output_type == 30)
-        own::bf16_gemv_cols(reduced, static_cast<const uint16_t*>(output), logits,
-                                        n_embd, vocab, lrows, stream);
-    else
-        own::mmvq(output_type, output, q8, logits, n_embd, vocab, lrows, stream);
+    if (use_peer_lm) {
+        if (peer_lm_decode && lrows == 1) {
+            peer_lm->lm_head_decode(reduced, logits, stream);
+        } else {
+            if (!peer_lm->lm_head_prefill(reduced, logits, lrows, stream))
+                throw std::runtime_error("output_head: peer lm_head_prefill failed");
+        }
+    } else {
+        if (!fuse_nq && output_type != 30) own::quantize_act(reduced, q8, n_embd, lrows, stream);
+        // Keep the output head on the matvec path to bound workspace use.
+        if (output_type == 30)
+            own::bf16_gemv_cols(reduced, static_cast<const uint16_t*>(output), logits,
+                                            n_embd, vocab, lrows, stream);
+        else
+            own::mmvq(output_type, output, q8, logits, n_embd, vocab, lrows, stream);
+    }
 
     const auto e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("output_head: ") + cudaGetErrorString(e));

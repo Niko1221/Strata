@@ -1711,6 +1711,150 @@ bool launch_gu_swiglu_type(int type, int nc_max, const GuSwigluArgs& a, int cap,
 // Host side
 // ---------------------------------------------------------------------------------------------------------------
 
+__global__ void __launch_bounds__(64, 8) q8_1col_nw2_k(
+    const char* __restrict__ w0, const char* __restrict__ x, float* __restrict__ y0, int K, int N)
+{
+    constexpr int R = 2;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (static_cast<int>(blockIdx.x) * 2 + (threadIdx.x >> 5)) * R;
+    if (row0 >= N) return;
+    const int nb = K / 32;
+    const size_t rb = static_cast<size_t>(nb) * 34;
+    const char* wr[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) wr[r] = w0 + static_cast<size_t>(min(row0 + r, N - 1)) * rb;
+    float acc[R][1] = {{0.0f}, {0.0f}};
+    row_q8_0<1, R>(wr, nb, x, 0, K, 1, lane, acc);
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r][0] = butterfly1(acc[r][0]);
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) if (row0 + r < N) y0[row0 + r] = acc[r][0];
+    }
+}
+
+/// 0-ULP fused dual-matrix single-token Q8_0 GEMV (e.g., attn_q_a [1024] + attn_kv_a [576] = 1600 rows).
+/// Requires n_out0 % 2 == 0 so every warp stays cleanly inside either w0 or w1 (zero warp divergence, 0-ULP vs 2x q8_1col_nw2_k).
+__global__ void __launch_bounds__(64, 8) q8_1col_dual_nw2_k(
+    const char* __restrict__ w0, const char* __restrict__ w1, const char* __restrict__ x,
+    float* __restrict__ y0, float* __restrict__ y1, int K, int N0, int N1)
+{
+    constexpr int R = 2;
+    const int lane = threadIdx.x & 31;
+    const int row_all = (static_cast<int>(blockIdx.x) * 2 + (threadIdx.x >> 5)) * R;
+    if (row_all >= N0 + N1) return;
+    const bool is1 = (row_all >= N0);
+    const char* w = is1 ? w1 : w0;
+    float* y = is1 ? y1 : y0;
+    const int row0 = is1 ? (row_all - N0) : row_all;
+    const int N = is1 ? N1 : N0;
+    const int nb = K / 32;
+    const size_t rb = static_cast<size_t>(nb) * 34;
+    const char* wr[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) wr[r] = w + static_cast<size_t>(min(row0 + r, N - 1)) * rb;
+    float acc[R][1] = {{0.0f}, {0.0f}};
+    row_q8_0<1, R>(wr, nb, x, 0, K, 1, lane, acc);
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r][0] = butterfly1(acc[r][0]);
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) if (row0 + r < N) y[row0 + r] = acc[r][0];
+    }
+}
+
+__global__ void __launch_bounds__(64, 8) q8_1col_pair_nw2_k(
+    const char* __restrict__ w0, const char* __restrict__ w1, const char* __restrict__ x,
+    float* __restrict__ y0, float* __restrict__ y1, int K, int N)
+{
+    const int lane = threadIdx.x & 31;
+    const int row = static_cast<int>(blockIdx.x) * 2 + (threadIdx.x >> 5);
+    if (row >= N) return;
+    const int nb = K / 32;
+    const size_t rb = static_cast<size_t>(nb) * 34;
+    const size_t off = static_cast<size_t>(row) * rb;
+    const char* wr[2] = {w0 + off, w1 + off};
+    float acc[2][1] = {{0.0f}, {0.0f}};
+    row_q8_0<1, 2>(wr, nb, x, 0, K, 1, lane, acc);
+    const float v0 = butterfly1(acc[0][0]);
+    const float v1 = butterfly1(acc[1][0]);
+    if (lane == 0) {
+        y0[row] = v0;
+        y1[row] = v1;
+    }
+}
+
+/// Dedicated 0-ULP sub-warp Q8_0 grouped GEMV for K == 192 (attn_k_b: 6 Q8_0 blocks, 16 lanes/row = 2x lane util!).
+__global__ void __launch_bounds__(128, 8) q8_k192_grouped_k(
+    const char* __restrict__ w0, size_t ws0, const char* __restrict__ x, size_t xs,
+    float* __restrict__ y0, int N, int items)
+{
+    const int lane = threadIdx.x & 31;
+    const int sub = lane >> 4;          // 0 or 1 (2 rows per warp!)
+    const int sl = lane & 15;           // 0..15
+    const int bl = sl >> 1;             // 0..7 (only 0..5 active for K=192)
+    const int part = sl & 1;            // 0 or 1 (16 bytes each)
+    const int row = (static_cast<int>(blockIdx.x) * 4 + (threadIdx.x >> 5)) * 2 + sub;
+    if (row >= N) return;
+    constexpr int K = 192;
+    constexpr size_t rb = 6u * 34u;
+    for (int g = static_cast<int>(blockIdx.y); g < items; g += static_cast<int>(gridDim.y)) {
+        float acc = 0.0f;
+        if (bl < 6) {
+            const char* xb = x + static_cast<size_t>(g) * xs;
+            const char* wr[1] = {w0 + static_cast<size_t>(g) * ws0 + static_cast<size_t>(row) * rb};
+            Q8Tile<1, 1> t;
+            q8_load<1, 1>(t, wr, xb, 0, K, 1, bl, part);
+            int sum = dp4a_s8(static_cast<int>(t.v[0][0]), t.a[0].x, 0);
+            sum = dp4a_s8(static_cast<int>(t.v[0][1]), t.a[0].y, sum);
+            sum = dp4a_s8(static_cast<int>(t.v[0][2]), t.a[0].z, sum);
+            sum = dp4a_s8(static_cast<int>(t.v[0][3]), t.a[0].w, sum);
+            acc = __fmul_rn(static_cast<float>(sum), __fmul_rn(t.dw[0], t.da[0]));
+        }
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+        if (sl == 0) y0[static_cast<size_t>(g) * static_cast<size_t>(N) + row] = acc;
+    }
+}
+
+/// Dedicated 0-ULP single-pass Q8_0 grouped GEMV for K == 512 (attn_v_b: 16 Q8_0 blocks, zero loop overhead!).
+__global__ void __launch_bounds__(64, 8) q8_k512_grouped_k(
+    const char* __restrict__ w0, size_t ws0, const char* __restrict__ x, size_t xs,
+    float* __restrict__ y0, int N, int items)
+{
+    constexpr int R = 2;
+    const int lane = threadIdx.x & 31;
+    const int bl = lane >> 1;           // 0..15 (exact 16 Q8_0 blocks = 512!)
+    const int part = lane & 1;
+    const int row0 = (static_cast<int>(blockIdx.x) * 2 + (threadIdx.x >> 5)) * R;
+    if (row0 >= N) return;
+    constexpr int K = 512;
+    constexpr size_t rb = 16u * 34u;
+    for (int g = static_cast<int>(blockIdx.y); g < items; g += static_cast<int>(gridDim.y)) {
+        const char* xb = x + static_cast<size_t>(g) * xs;
+        const char* wbase = w0 + static_cast<size_t>(g) * ws0;
+        const char* wr[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) wr[r] = wbase + static_cast<size_t>(min(row0 + r, N - 1)) * rb;
+        Q8Tile<1, R> t;
+        q8_load<1, R>(t, wr, xb, 0, K, 1, bl, part);
+        float acc[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            int sum = dp4a_s8(static_cast<int>(t.v[r][0]), t.a[0].x, 0);
+            sum = dp4a_s8(static_cast<int>(t.v[r][1]), t.a[0].y, sum);
+            sum = dp4a_s8(static_cast<int>(t.v[r][2]), t.a[0].z, sum);
+            sum = dp4a_s8(static_cast<int>(t.v[r][3]), t.a[0].w, sum);
+            acc[r] = butterfly1(__fmul_rn(static_cast<float>(sum), __fmul_rn(t.dw[r], t.da[0])));
+        }
+        if (lane == 0) {
+            const size_t yoff = static_cast<size_t>(g) * static_cast<size_t>(N);
+#pragma unroll
+            for (int r = 0; r < R; ++r) if (row0 + r < N) y0[yoff + row0 + r] = acc[r];
+        }
+    }
+}
+
 template <int T, int NC, bool PAIR, int MODE, int R>
 void launch(const DArgs& a, int grid_y_cap, cudaStream_t s) {
     const int cap = std::min(grid_y_cap, kMaxGridY);
@@ -1767,6 +1911,35 @@ void launch_r(const DArgs& a, int cap, cudaStream_t s) {
 
 template <int T, bool PAIR, int MODE>
 void launch_nc(int nc_max, const DArgs& a, int cap, cudaStream_t s) {
+    if constexpr (MODE == 0 && T == kTypeQ8_0) {
+        if (nc_max <= 1 && a.ncols == 1 && a.idx == nullptr && g_rows_override.load(std::memory_order_relaxed) == 0) {
+            if constexpr (!PAIR) {
+                if (a.items > 1 && a.n_in == 192) {
+                    const unsigned gy = static_cast<unsigned>(std::max(1, std::min(a.items, std::min(cap, kMaxGridY))));
+                    const dim3 grid(static_cast<unsigned>((a.n_out + 7) / 8), gy, 1);
+                    q8_k192_grouped_k<<<grid, 128, 0, s>>>(a.w0, a.ws0, a.x, a.xs, a.y0, a.n_out, a.items);
+                    return;
+                }
+                if (a.items > 1 && a.n_in == 512) {
+                    const unsigned gy = static_cast<unsigned>(std::max(1, std::min(a.items, std::min(cap, kMaxGridY))));
+                    const dim3 grid(static_cast<unsigned>((a.n_out + 3) / 4), gy, 1);
+                    q8_k512_grouped_k<<<grid, 64, 0, s>>>(a.w0, a.ws0, a.x, a.xs, a.y0, a.n_out, a.items);
+                    return;
+                }
+                if (a.items == 1 && a.n_out >= 512 && a.n_in >= 512) {
+                    const dim3 grid(static_cast<unsigned>((a.n_out + 3) / 4), 1, 1);
+                    q8_1col_nw2_k<<<grid, 64, 0, s>>>(a.w0, a.x, a.y0, a.n_in, a.n_out);
+                    return;
+                }
+            } else {
+                if (a.items == 1 && a.n_out >= 512 && a.n_in >= 512) {
+                    const dim3 grid(static_cast<unsigned>((a.n_out + 1) / 2), 1, 1);
+                    q8_1col_pair_nw2_k<<<grid, 64, 0, s>>>(a.w0, a.w1, a.x, a.y0, a.y1, a.n_in, a.n_out);
+                    return;
+                }
+            }
+        }
+    }
     // Q8_0 weights cost five load requests a block, so more rows a warp than 2 stops paying there; a pair carries two
     // matrices already and takes half the rows.
     constexpr int kWide = (T == kTypeQ8_0) ? 2 : 4;
@@ -1959,9 +2132,23 @@ std::size_t mmvq_weight_bytes(int type, int n_in, int n_out) {
     }
 }
 
+void prepare_decode_mv_device() {}
+
 void mmvq(int type, const void* weights, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
     run_grouped("mmvq", type, weights, 0, nullptr, 0, x, 0, y, nullptr, n_in, n_out, 1, ncols, stream, nullptr,
                 kMaxGridY, true);
+}
+
+bool mmvq_dual_q8(const void* w0, const void* w1, const void* x, float* y0, float* y1,
+                  int n_in, int n_out0, int n_out1, void* stream) {
+    if (!w0 || !w1 || !x || !y0 || !y1 || !stream) return false;
+    if (n_in < 512 || (n_in & 31) != 0 || n_out0 <= 0 || n_out1 <= 0 || (n_out0 & 1) != 0) return false;
+    const int n_tot = n_out0 + n_out1;
+    const dim3 grid(static_cast<unsigned>((n_tot + 3) / 4), 1, 1);
+    q8_1col_dual_nw2_k<<<grid, 64, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const char*>(w0), static_cast<const char*>(w1), static_cast<const char*>(x),
+        y0, y1, n_in, n_out0, n_out1);
+    return true;
 }
 
 bool mmvq_pair(int type, const void* w1, const void* w2, const void* x, float* y1, float* y2, int n_in, int n_out,

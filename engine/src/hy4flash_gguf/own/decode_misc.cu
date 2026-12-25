@@ -552,8 +552,12 @@ void bf16_gemv_grouped(const float* x, const void* w, std::size_t w_stride_bytes
         const int take = left > 8 ? 8 : left;
         const float* xc = x + (std::int64_t) c0 * n_in;
         float* yc = y + (std::int64_t) c0 * n_out;
-        if (take >= 5) bf16_launch_g<8>(xc, wv, w_stride_bytes, yc, n_in, n_out, n_group, take, ncols, s);
-        else if (take >= 3) bf16_launch_g<4>(xc, wv, w_stride_bytes, yc, n_in, n_out, n_group, take, ncols, s);
+        if (take >= 8) bf16_launch_g<8>(xc, wv, w_stride_bytes, yc, n_in, n_out, n_group, 8, ncols, s);
+        else if (take == 7) bf16_launch_g<7>(xc, wv, w_stride_bytes, yc, n_in, n_out, n_group, 7, ncols, s);
+        else if (take == 6) bf16_launch_g<6>(xc, wv, w_stride_bytes, yc, n_in, n_out, n_group, 6, ncols, s);
+        else if (take == 5) bf16_launch_g<5>(xc, wv, w_stride_bytes, yc, n_in, n_out, n_group, 5, ncols, s);
+        else if (take == 4) bf16_launch_g<4>(xc, wv, w_stride_bytes, yc, n_in, n_out, n_group, 4, ncols, s);
+        else if (take == 3) bf16_launch_g<3>(xc, wv, w_stride_bytes, yc, n_in, n_out, n_group, 3, ncols, s);
         else if (take == 2) bf16_launch_g<2>(xc, wv, w_stride_bytes, yc, n_in, n_out, n_group, 2, ncols, s);
         else bf16_launch_g<1>(xc, wv, w_stride_bytes, yc, n_in, n_out, n_group, 1, ncols, s);
         c0 += take;

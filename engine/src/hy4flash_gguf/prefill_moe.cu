@@ -75,6 +75,37 @@ __global__ void route_scan_k(const int32_t* __restrict__ cnt, int n_slot, int32_
 /// Entry e (= token e/k, pick e%k) takes the next row of its expert's range. `src[r]` is row r's TOKEN,
 /// which `mmq::quantize` reads as its gather map; `inv[e]` is entry e's ROW, which the combine reads to
 /// find that entry's product.
+__global__ __launch_bounds__(kBlock) void route_scatter_range_k(
+    const int32_t* __restrict__ ids, int n_ent, int k,
+    int e_start, int n_slice, int32_t* __restrict__ cur,
+    int32_t* __restrict__ src, int32_t* __restrict__ row_entry) {
+    const int e = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (e >= n_ent) return;
+    const int s = ids[e] - e_start;
+    if (s < 0 || s >= n_slice) return;
+    const int r = atomicAdd(&cur[s], 1);
+    src[r] = e / k;
+    row_entry[r] = e;
+}
+
+__global__ __launch_bounds__(kBlock) void moe_combine_parts_exact_k(
+    const float* __restrict__ parts, const float* __restrict__ rw,
+    int k, int width, int n_tok, float* __restrict__ latent) {
+    const long long n = (long long) width * n_tok;
+    for (long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x; i < n;
+         i += (long long) gridDim.x * blockDim.x) {
+        const int c = (int) (i % width);
+        const int t = (int) (i / width);
+        const float* w = rw + (long long) t * k;
+        const float* pr = parts + (long long) t * k * width + c;
+        float sum = pr[0] * w[0];
+        for (int j = 1; j < k; ++j) {
+            sum = __fadd_rn(sum, __fmul_rn(pr[(long long) j * width], w[j]));
+        }
+        latent[(long long) t * width + c] = sum;
+    }
+}
+
 __global__ void route_scatter_k(const int32_t* __restrict__ ids, int n_ent, int k, int n_expert, int n_slot,
                                 const int32_t* __restrict__ slot_of, int32_t* __restrict__ cur,
                                 int32_t* __restrict__ src, int32_t* __restrict__ inv,
@@ -187,11 +218,14 @@ struct MoeCtx {
     PlanStorage plan;
     std::unique_ptr<MMQ::Context> mctx;
     int32_t* pinned = nullptr;
+    int32_t* pinned_cnt = nullptr;
+    int pinned_cnt_cap = 0;
     cublasHandle_t cublas = nullptr;
     cudaStream_t cublas_stream = nullptr;
     ~MoeCtx() {
         if (cublas != nullptr) cublasDestroy(cublas);
         if (pinned != nullptr) cudaFreeHost(pinned);
+        if (pinned_cnt != nullptr) cudaFreeHost(pinned_cnt);
     }
 };
 
@@ -316,9 +350,10 @@ std::size_t latent_moe_mmq_scratch_bytes(int expert_dim, int expert_ff, int n_ex
     b += align16(ent * 4);                           // the identity row map MMQ writes through
     b += align16(MMQ::q8_bytes((std::int64_t) work, expert_dim));   // the activation rows
     b += align16(MMQ::q8_bytes((std::int64_t) work, expert_ff));    // the SwiGLU rows
-    b += align16(work * (std::size_t) expert_ff * 4);   // the gate product, which the SwiGLU overwrites
-    b += align16(work * (std::size_t) expert_ff * 4);   // the up product
-    b += align16(work * (std::size_t) expert_dim * 4);  // the down product
+    // d_out runs after SwiGLU+quantize(hq), so it safely aliases (g_out, u_out) (-27.6% MMQ scratch, 0-ULP).
+    const std::size_t gu_bytes = align16(work * (std::size_t) expert_ff * 4) * 2u;
+    const std::size_t d_bytes = align16(work * (std::size_t) expert_dim * 4);
+    b += std::max(gu_bytes, d_bytes);
     return b + 256;
 }
 
@@ -548,11 +583,14 @@ bool latent_moe_experts_mmq(const float* routed_in, const ExpertGroup& grp, int 
     auto* ident = (int32_t*) take(ent * 4);
     void* xq = take(MMQ::q8_bytes((std::int64_t) work, expert_dim));
     void* hq = take(MMQ::q8_bytes((std::int64_t) work, expert_ff));
-    auto* g_out = (float*) take(work * (std::size_t) expert_ff * 4);
-    auto* u_out = (float*) take(work * (std::size_t) expert_ff * 4);
-    // SwiGLU can overwrite gate because each row is consumed at the same index.
+    const std::size_t g_bytes = align16(work * (std::size_t) expert_ff * 4);
+    const std::size_t mat_bytes = std::max(g_bytes * 2u, align16(work * (std::size_t) expert_dim * 4));
+    auto* mat_buf = (char*) take(mat_bytes);
+    auto* g_out = (float*) mat_buf;
+    auto* u_out = (float*) (mat_buf + g_bytes);
+    // SwiGLU overwrites gate in place; down projection writes d_out after quantize(h_out -> hq).
     float* h_out = g_out;
-    auto* d_out = (float*) take(work * (std::size_t) expert_dim * 4);
+    float* d_out = g_out;
 
     static const bool active_scatter = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_ROW_SCATTER");
@@ -651,6 +689,131 @@ bool latent_moe_experts_mmq(const float* routed_in, const ExpertGroup& grp, int 
     }
 
     if (plan != nullptr) moe_finish_batches(stream);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool latent_moe_experts_mmq_sliced(const float* routed_in, const ExpertGroup& grp,
+                                   int gate_type, int up_type, int down_type, int expert_dim, int expert_ff,
+                                   int n_expert, int k, int n_tok, const int32_t* ids, const float* rw,
+                                   float swiglu_clamp, float* latent, float* parts_buf, int row_cap,
+                                   void* scratch, std::size_t scratch_bytes, void* stream) {
+    if (!moe_mmq_usable(gate_type, up_type, down_type, expert_dim, expert_ff, n_tok)) return false;
+    if (routed_in == nullptr || ids == nullptr || rw == nullptr || latent == nullptr || scratch == nullptr ||
+        stream == nullptr || grp.gate == nullptr || grp.up == nullptr || grp.down == nullptr)
+        return false;
+    const std::size_t ent = (std::size_t) n_tok * (std::size_t) k;
+    if ((row_cap <= 0 || ent <= (std::size_t) row_cap) &&
+        scratch_bytes >= latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, n_expert, k, n_tok, 0)) {
+        return latent_moe_experts_mmq(routed_in, grp, 0, gate_type, up_type, down_type, expert_dim, expert_ff,
+                                      n_expert, k, n_tok, ids, rw, swiglu_clamp, latent,
+                                      scratch, scratch_bytes, stream);
+    }
+    if (parts_buf == nullptr || row_cap <= 0) return false;
+    if (scratch_bytes < latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, n_expert, k, n_tok, row_cap))
+        return false;
+    MoeCtx* mc = moe_ctx();
+    if (mc == nullptr) return false;
+    if (mc->pinned_cnt_cap < n_expert) {
+        if (mc->pinned_cnt) { cudaFreeHost(mc->pinned_cnt); mc->pinned_cnt = nullptr; mc->pinned_cnt_cap = 0; }
+        if (cudaHostAlloc((void**)&mc->pinned_cnt, (std::size_t) n_expert * sizeof(int32_t),
+                          strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) != cudaSuccess)
+            return false;
+        mc->pinned_cnt_cap = n_expert;
+    }
+    const auto st = static_cast<cudaStream_t>(stream);
+    const std::size_t work = std::min(ent, (std::size_t) row_cap);
+    char* p = static_cast<char*>(scratch);
+    const auto take = [&p](std::size_t bytes) {
+        void* at = p;
+        p += align16(bytes);
+        return at;
+    };
+    auto* cnt = (int32_t*) take((std::size_t) n_expert * 4);
+    auto* cur = (int32_t*) take((std::size_t) n_expert * 4);
+    auto* bounds = (int32_t*) take((std::size_t) (n_expert + 1) * 4);
+    auto* d_max = (int32_t*) take(16);
+    auto* src = (int32_t*) take(ent * 4);
+    (void) take(ent * 4); // inv unused in sliced mode
+    auto* row_entry = (int32_t*) take(ent * 4);
+    auto* ident = (int32_t*) take(ent * 4);
+    void* xq = take(MMQ::q8_bytes((std::int64_t) work, expert_dim));
+    void* hq = take(MMQ::q8_bytes((std::int64_t) work, expert_ff));
+    const std::size_t g_bytes = align16(work * (std::size_t) expert_ff * 4);
+    const std::size_t mat_bytes = std::max(g_bytes * 2u, align16(work * (std::size_t) expert_dim * 4));
+    auto* mat_buf = (char*) take(mat_bytes);
+    auto* g_out = (float*) mat_buf;
+    auto* u_out = (float*) (mat_buf + g_bytes);
+    float* h_out = g_out;
+    float* d_out = g_out;
+
+    if (cudaMemsetAsync(cnt, 0, (std::size_t) n_expert * 4, st) != cudaSuccess) return false;
+    route_count_k<<<grid_for((long long) ent), kBlock, 0, st>>>(ids, (int) ent, n_expert, n_expert, nullptr, cnt);
+    MMQ::iota(ident, (std::int64_t) work, st);
+    if (cudaMemcpyAsync(mc->pinned_cnt, cnt, (std::size_t) n_expert * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess)
+        return false;
+    if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+
+    struct Slice { int e0, n_s; std::int64_t n_row, max_rows; };
+    std::vector<Slice> slices;
+    slices.reserve(8);
+    int e = 0;
+    while (e < n_expert) {
+        while (e < n_expert && mc->pinned_cnt[e] == 0) ++e;
+        if (e >= n_expert) break;
+        if ((std::size_t) mc->pinned_cnt[e] > work) return false;
+        const int e0 = e;
+        std::int64_t sum = 0, mx = 0;
+        while (e < n_expert && sum + mc->pinned_cnt[e] <= (std::int64_t) work) {
+            const int c = mc->pinned_cnt[e];
+            sum += c;
+            if (c > mx) mx = c;
+            ++e;
+        }
+        int e1 = e;
+        while (e1 > e0 + 1 && mc->pinned_cnt[e1 - 1] == 0) --e1;
+        slices.push_back({e0, e1 - e0, sum, mx});
+    }
+    if (slices.empty()) return false;
+    const std::int64_t global_opt = tile_opt_rows((std::int64_t) ent, n_expert, (std::int64_t) work);
+
+    for (const Slice& sl : slices) {
+        route_scan_k<<<1, 32, 0, st>>>(cnt + sl.e0, sl.n_s, bounds, cur, d_max);
+        route_scatter_range_k<<<grid_for((long long) ent), kBlock, 0, st>>>(
+            ids, (int) ent, k, sl.e0, sl.n_s, cur, src, row_entry);
+        MMQ::quantize(routed_in, src, xq, gate_type, expert_dim, expert_dim, sl.n_row, st);
+        const auto product = [&](const void* w, int type, std::int64_t rows, std::int64_t cols,
+                                 std::size_t stride, const void* x, float* dst) {
+            MMQ::Product pr;
+            pr.w = w;
+            pr.type = type;
+            pr.w_rows = rows;
+            pr.w_cols = cols;
+            pr.expert_bytes = stride;
+            pr.n = sl.n_s;
+            pr.xq = x;
+            pr.bounds = bounds;
+            pr.ids = ident;
+            pr.total_rows = sl.n_row;
+            pr.max_rows = sl.max_rows;
+            pr.opt_rows = global_opt > 0 && global_opt < sl.max_rows ? global_opt : 0;
+            pr.dst = dst;
+            pr.ld_dst = rows;
+            mc->mctx->run(pr, st);
+        };
+        product(static_cast<const char*>(grp.gate) + (std::size_t) sl.e0 * grp.gate_stride, gate_type,
+                expert_ff, expert_dim, grp.gate_stride, xq, g_out);
+        product(static_cast<const char*>(grp.up) + (std::size_t) sl.e0 * grp.up_stride, up_type,
+                expert_ff, expert_dim, grp.up_stride, xq, u_out);
+        swiglu_clamp_rows_k<<<grid_for((long long) (sl.n_row * (std::size_t) expert_ff)), kBlock, 0, st>>>(
+            g_out, u_out, h_out, (long long) (sl.n_row * (std::size_t) expert_ff), swiglu_clamp);
+        MMQ::quantize(h_out, nullptr, hq, down_type, expert_ff, expert_ff, sl.n_row, st);
+        product(static_cast<const char*>(grp.down) + (std::size_t) sl.e0 * grp.down_stride, down_type,
+                expert_dim, expert_ff, grp.down_stride, hq, d_out);
+        moe_scatter_active_k<<<grid_for((long long) expert_dim * sl.n_row), kBlock, 0, st>>>(
+            d_out, row_entry, expert_dim, (int) sl.n_row, parts_buf);
+    }
+    moe_combine_parts_exact_k<<<grid_for((long long) expert_dim * n_tok), kBlock, 0, st>>>(
+        parts_buf, rw, k, expert_dim, n_tok, latent);
     return cudaGetLastError() == cudaSuccess;
 }
 

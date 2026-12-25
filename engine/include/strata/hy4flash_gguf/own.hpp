@@ -45,6 +45,9 @@ void rms_norm_block(const float* x, const float* w, float* out, std::int64_t row
 /// In place, weighted: `rms_norm_block(x, w, x, ...)`. (Kept as the name the call sites already use.)
 void rms_norm_weighted_wide(float* x, const float* w, std::int64_t rows, std::int64_t cols, float eps, void* stream);
 
+/// Fused RMS norm + rule-E Q8_1 activation quantisation in one launch (`out_f32` may equal `x` or be nullptr).
+void rms_norm_quant_block(const float* x, const float* w, float* out_f32, void* out_q8, std::int64_t rows, std::int64_t cols, float eps, void* stream);
+
 /// Opt-in gate for fused rms_norm + quantize_act and skipping dead quantize_act on F32/BF16 weights
 /// (STRATA_HY4_FLASH_FUSED_NORM_QUANT=1, default 0).
 bool fused_norm_quant_enabled() noexcept;
@@ -87,10 +90,11 @@ void router_sigmoid(const float* logits, const float* bias, std::int32_t* ids, f
 #else
 #include <cuda_runtime.h>
 #endif
+#include <cstddef>
 #include <cstdlib>
+#include <functional>
 #include <mutex>
-#include <utility>
-#include <vector>
+#include <unordered_map>
 
 namespace strata::hy4_flash::own {
 
@@ -120,21 +124,34 @@ inline bool own_pdl_launch_ok(const void* kernel, cudaStream_t stream) {
     }();
     if (mode == 0) return false;
     {
+        struct PdlCacheKey {
+            const void* kernel;
+            int dev;
+            bool operator==(const PdlCacheKey& o) const noexcept { return kernel == o.kernel && dev == o.dev; }
+        };
+        struct PdlCacheKeyHash {
+            std::size_t operator()(const PdlCacheKey& k) const noexcept {
+                return std::hash<const void*>{}(k.kernel) ^ (static_cast<std::size_t>(k.dev) * 0x9e3779b97f4a7c15ull);
+            }
+        };
         static std::mutex mu;
-        static std::vector<std::pair<std::pair<const void*, int>, bool>> seen;
+        static std::unordered_map<PdlCacheKey, bool, PdlCacheKeyHash> seen;
+        constexpr std::size_t kMaxPdlCache = 4096;
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
+        const PdlCacheKey key{kernel, dev};
         std::lock_guard<std::mutex> lock(mu);
-        bool found = false, ok = false;
-        for (const auto& e : seen)
-            if (e.first.first == kernel && e.first.second == dev) { found = true; ok = e.second; break; }
-        if (!found) {
+        bool ok = false;
+        auto it = seen.find(key);
+        if (it != seen.end()) {
+            ok = it->second;
+        } else {
             int major = 0;
             cudaFuncAttributes fa{};
             ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 9 &&
                  cudaFuncGetAttributes(&fa, kernel) == cudaSuccess && fa.ptxVersion >= 90 && fa.binaryVersion >= 90;
             cudaGetLastError();
-            seen.push_back({{kernel, dev}, ok});
+            if (seen.size() < kMaxPdlCache) seen.emplace(key, ok);
         }
         if (!ok) return false;
     }
