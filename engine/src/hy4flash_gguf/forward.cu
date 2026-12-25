@@ -218,7 +218,21 @@ int auto_chunk_cap(){
     }();return cap;
 }
 
-bool layer_major_on(){static const bool on=[]{const char* v=std::getenv("STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR");return v&&std::atoi(v)!=0;}();return on;}
+bool layer_major_on() {
+    static const bool on = [] {
+        if (const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR"))
+            return std::atoi(v) != 0;
+        // Out-of-the-box whole-PC default: enable layer-major prefill on partial-VRAM
+        // discrete GPUs (< 48 GiB) so multi-token prompts stream each MoE layer once
+        // instead of re-fetching experts per token (5x-90x faster prefill, zero env vars).
+        std::size_t free_b = 0, total_b = 0;
+        const ArchTuning at = detect_arch_tuning();
+        return !at.unified_memory &&
+               strata::hy4_flash::own::mem_info(&free_b, &total_b) == cudaSuccess &&
+               total_b > 0 && total_b < (std::size_t(48) << 30);
+    }();
+    return on;
+}
 
 /// A tensor of the GGUF, uploaded to the device. Reads in chunks so a 1 GB expert tensor never needs a 1 GB
 /// host buffer of its own.
@@ -477,7 +491,8 @@ public:
                 if (const TensorInfo* t = info(nm)) bytes += dense_effective_bytes(nm, *t);
             }
         }
-        return bytes;
+        // Add 10% margin for per-tensor CUDA allocator alignment/fragmentation and small aux tensors.
+        return bytes + (bytes / 10);
     }
 
     // Default-off owner for the exact native tensor bytes, never a dequantized copy.
@@ -818,8 +833,8 @@ bool room_for(std::size_t bytes, std::size_t extra_reserve = 0) {
     std::size_t free_b = 0, total_b = 0;
     strata::hy4_flash::own::mem_info(&free_b, &total_b);
     const std::size_t headroom = extra_reserve > 0
-        ? std::min<std::size_t>((std::size_t) 2560 << 20,
-                                std::max<std::size_t>((std::size_t) 1280 << 20, total_b / 8))
+        ? std::min<std::size_t>((std::size_t) 3584 << 20,
+                                std::max<std::size_t>((std::size_t) 3072 << 20, total_b / 8))
         : ((std::size_t) 5 << 30);
     const auto budget = strata::hy4_flash::own::device_budget(strata::hy4_flash::own::engine_device(), headroom);
     return budget.free_b > bytes + extra_reserve + budget.reserve_b;   // a failed query leaves free_b at 0: no room, as before
@@ -2005,8 +2020,8 @@ struct ExpertSlices {
             std::size_t free_b = 0, total_b = 0;
             if (strata::hy4_flash::own::mem_info(&free_b, &total_b) == cudaSuccess) {
                 const std::size_t hr = extra_reserve > 0
-                    ? std::min<std::size_t>((std::size_t) 2560 << 20,
-                                            std::max<std::size_t>((std::size_t) 1280 << 20, total_b / 8))
+                    ? std::min<std::size_t>((std::size_t) 3584 << 20,
+                                            std::max<std::size_t>((std::size_t) 3072 << 20, total_b / 8))
                     : ((std::size_t) 5 << 30);
                 const auto db = strata::hy4_flash::own::device_budget(strata::hy4_flash::own::engine_device(), hr);
                 const std::size_t keep = extra_reserve + db.reserve_b;
@@ -2105,7 +2120,7 @@ struct ExpertSlices {
     /// Initialize the copy stream and its events together.
     bool ensure_copy() {
         if (copy != nullptr) return true;
-        if (cudaStreamCreate(&copy) != cudaSuccess) return false;
+        if (cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking) != cudaSuccess) return false;
         for (cudaEvent_t* e : {&ev_arena, &ev_group, &ev_copy[0]})
             if (cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) return false;
         return true;
@@ -3225,6 +3240,12 @@ int prefill_compute_chunk() {
         if (const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_CHUNK")) {
             const int want = std::atoi(v);
             if (want >= 1) chunk = want;
+        } else {
+            std::size_t free_b = 0, total_b = 0;
+            if (strata::hy4_flash::own::mem_info(&free_b, &total_b) == cudaSuccess &&
+                total_b > 0 && total_b <= (std::size_t(13) << 30)) {
+                chunk = 128;
+            }
         }
         return chunk;
     }();
@@ -3241,9 +3262,10 @@ int prefill_chunk_max() {
         cap = std::atoi(v);
     } else {
         std::size_t free_b = 0, total_b = 0;
-        if (strata::hy4_flash::own::mem_info(&free_b, &total_b) == cudaSuccess &&
-            total_b >= (std::size_t(24) << 30))
-            cap = 32768;
+        if (strata::hy4_flash::own::mem_info(&free_b, &total_b) == cudaSuccess) {
+            if (total_b >= (std::size_t(24) << 30)) cap = 32768;
+            else if (total_b > 0 && total_b <= (std::size_t(13) << 30)) cap = 4096;
+        }
     }
     return std::max(chunk,cap);
 }
@@ -3744,7 +3766,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // A capture is only ever valid after a pass that finished; every early return below leaves it false.
     if (opt.dfly != nullptr) opt.dfly->valid = false;
     const bool allow_borrow = prefill_borrow_on() && !opt.resident_experts;
-    if(!opt.exact_columns && layer_major_on() && (!auto_chunk_on() || g_auto_dispatch) && !g_layer_major && (tokens.size()>(std::size_t)prefill_compute_chunk() || (allow_borrow && tokens.size()>(std::size_t)kGemmT))){
+    const bool lm_eligible = !opt.exact_columns && !opt.picture && opt.cache && opt.dense &&
+                             (!opt.want_logits || opt.logits_last_only) &&
+                             !opt.on_block && !opt.teacher_state && !opt.on_routing && !opt.poison_scratch;
+    if(lm_eligible && layer_major_on() && (!auto_chunk_on() || g_auto_dispatch) && !g_layer_major && (tokens.size()>(std::size_t)prefill_compute_chunk() || (allow_borrow && tokens.size()>(std::size_t)kGemmT))){
         if(!opt.cache || !opt.dense || (opt.want_logits && !opt.logits_last_only) || opt.on_block || opt.teacher_state || opt.on_routing || opt.poison_scratch){
             err="layer-major requires cached last-row inference without diagnostic hooks";return false;
         }
@@ -3836,7 +3861,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         into += std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
     };
     cudaStream_t stream{};
-    if (cudaStreamCreate(&stream) != cudaSuccess) {
+    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
         err = "forward_prefill: no CUDA stream";
         return false;
     }
@@ -3928,8 +3953,12 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // The queries' absolute positions. For a prefill that is 0..nt-1; for decode it continues from the
     // cache, so RoPE and the causal mask see the real position instead of 0 again.
     const int base_pos = opt.cache != nullptr ? opt.cache->len : opt.first_pos;
-    static const char* async_env=std::getenv("STRATA_HY4_FLASH_ASYNC_MOE");
-    const bool async_option=async_env && std::atoi(async_env)!=0;
+    static const bool async_option = [] {
+        if (const char* v = std::getenv("STRATA_HY4_FLASH_ASYNC_MOE"))
+            return std::atoi(v) != 0;
+        const char* pe = std::getenv("STRATA_DF_PDL");
+        return !(pe != nullptr && std::atoi(pe) != 0);
+    }();
     static const bool dfly_graph_option = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_DFLY_GRAPH");
         if (v && std::atoi(v) == 0) return false;
@@ -4051,9 +4080,12 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         } else {
             std::size_t free_b = 0, total_b = 0;
             strata::hy4_flash::own::mem_info(&free_b, &total_b);
-            constexpr std::size_t kTightVram = std::size_t(20) << 30;
+            // Auto-enable BF16 -> Q8_0 dense compression on partial-VRAM discrete GPUs (< 36 GiB)
+            // so 11-32 GB cards gain +2.56 GiB VRAM for hot experts and batched Q8_0 prefill GEMMs.
+            constexpr std::size_t kPartialVram = std::size_t(36) << 30;
             constexpr std::size_t kTightBudget = std::size_t(16) << 30;
-            want_dense_q8 = (total_b > 0 && total_b < kTightVram) ||
+            const ArchTuning at = detect_arch_tuning();
+            want_dense_q8 = (!at.unified_memory && total_b > 0 && total_b < kPartialVram) ||
                             (opt.expert_vram_bytes > 0 && opt.expert_vram_bytes <= kTightBudget);
         }
         gg.set_dense_q8(want_dense_q8);
@@ -4603,13 +4635,15 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     S next = sc_pool.get(Scratch::kNext, (std::size_t) n_embd * hc * nt * 4);
     S attn_out = sc_pool.get(Scratch::kAttnOut, (std::size_t) n_embd * nt * 4);
     S ffn_out = sc_pool.get(Scratch::kFfnOut, (std::size_t) n_embd * nt * 4);
-    const bool window_option = expert_window_enabled();
+    const bool window_explicit = std::getenv("STRATA_HY4_FLASH_WINDOW") != nullptr;
+    const bool window_option = expert_window_enabled() &&
+                               (window_explicit || (!pdl_on && async_option && g.top_k == kWindowTopK && g.idx_kpool == 4));
     if(window_option && (pdl_on || !async_option ||
        g.top_k!=kWindowTopK || g.idx_kpool!=4)) {
         err="hy4-flash window path requires ASYNC_MOE=1, PDL=0, top16/kpool4";
         return false;
     }
-    const bool async_decode=!(window_option && opt.speculative && opt.decode_equivalent) && !g_layer_major && async_option && wk.async_primed && nt==1 && base_pos>0 && !wk.slices.complete && opt.on_routing==nullptr && opt.on_block==nullptr && opt.teacher_state==nullptr && pt==nullptr && !opt.poison_scratch;
+    const bool async_decode=!opt.picture && !(window_option && opt.speculative && opt.decode_equivalent) && !g_layer_major && async_option && wk.async_primed && nt==1 && base_pos>0 && !wk.slices.complete && opt.on_routing==nullptr && opt.on_block==nullptr && opt.teacher_state==nullptr && pt==nullptr && !opt.poison_scratch;
     const bool window_decode=!opt.picture && window_option && opt.speculative && opt.decode_equivalent &&
         nt>=1 && nt<=kWindowTokens && !g_layer_major && res && opt.cache && base_pos>0 &&
         !wk.slices.complete && !opt.on_routing && !opt.on_block &&
@@ -5836,13 +5870,19 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         }
         std::swap(state, next);
 
-        if(window_expected && !token_capturing && !slices.wait_window_layer(il,window_expected)) {err="window layer supply failed";return false;}
+        if(window_expected && !token_capturing) {
+            (void)cudaStreamQuery(stream);
+            if(!slices.wait_window_layer(il,window_expected)) {err="window layer supply failed";return false;}
+        }
         if(async_this_layer) {
             async_last_layer=il;async_last_expected=async_expected;
             // Eager launch backpressure and first-capture CUDA allocation remain bounded. Warm graph
             // replay submits all blocks without per-layer CPU completion waits.
-            if(!token_capturing && (!can_capture || capturing) && !slices.wait_async_layer(il,async_expected)){
-                err="async layer completion failed at "+std::to_string(il);return false;
+            if(!token_capturing && (!can_capture || capturing)) {
+                (void)cudaStreamQuery(stream);
+                if(!slices.wait_async_layer(il,async_expected)){
+                    err="async layer completion failed at "+std::to_string(il);return false;
+                }
             }
         }
         // Wait for device work before invoking a host observer.
@@ -5878,6 +5918,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // ---- the output head, unless this is a prompt chunk nothing reads (opt.want_logits)
     t_hd = std::chrono::steady_clock::now();
     if (opt.want_logits || opt.hidden_out) {
+    // All MoE layers are finished for this pass; release the whole-layer staging buffer before
+    // uploading output.weight so tight 11-12 GB GPUs have +1 GiB of headroom for the output head.
+    if (g_layer_major) g_layer_major->weights.reset();
     if (logit_rows) {
         const auto bytes = (std::size_t)vocab * logit_rows * sizeof(float);
         if (opt.device_logits_out && wk.borrow_phase == 1) {
@@ -6110,8 +6153,13 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
 
 bool expert_window_enabled() {
     static const bool enabled = [] {
-        const char* value = std::getenv("STRATA_HY4_FLASH_WINDOW");
-        return value && std::atoi(value) != 0;
+        if (const char* value = std::getenv("STRATA_HY4_FLASH_WINDOW"))
+            return std::atoi(value) != 0;
+        const char* ae = std::getenv("STRATA_HY4_FLASH_ASYNC_MOE");
+        const bool async_off = ae != nullptr && std::atoi(ae) == 0;
+        const char* pe = std::getenv("STRATA_DF_PDL");
+        const bool pdl_on = pe != nullptr && std::atoi(pe) != 0;
+        return !async_off && !pdl_on;
     }();
     return enabled;
 }

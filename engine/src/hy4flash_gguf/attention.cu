@@ -754,7 +754,8 @@ __global__ __launch_bounds__(kBlock) void mla_attend_split_k(
     const KvT* __restrict__ kv_cmpr, const kv_pe_t<KvT>* __restrict__ k_pe, int kv_lora, int n_rot, int n_head,
     int n_tok, int n_kv_max, int n_split, const int32_t* __restrict__ d_n_kv,
     const int32_t* __restrict__ q_pos, const int32_t* __restrict__ kv_pos, int causal_window,
-    float kq_scale, float* __restrict__ part, float* __restrict__ pmd) {
+    float kq_scale, float* __restrict__ part, float* __restrict__ pmd,
+    const uint32_t* __restrict__ sel_mask, int mask_words) {
     const int n_kv = d_n_kv != nullptr ? min((int) *d_n_kv, n_kv_max) : n_kv_max;
     const int bi = (int) blockIdx.x;
     const int s = bi % n_split;
@@ -805,7 +806,8 @@ __global__ __launch_bounds__(kBlock) void mla_attend_split_k(
         for (int jj = wp; jj < nt; jj += kWarps) {
             const int j = t0 + jj;
             const int pos_j = kv_pos[j];
-            const bool masked = pos_j > pos_i || (causal_window > 0 && pos_i - pos_j >= causal_window);
+            const bool masked = pos_j > pos_i || (causal_window > 0 && pos_i - pos_j >= causal_window) ||
+                (sel_mask != nullptr && !((sel_mask[(long long) i * mask_words + (j >> 5)] >> (j & 31)) & 1u));
             float acc = 0.f;
             if (!masked) {
                 const KvT* kc = kv_row(kv_cmpr, (long long) j, kv_lora);
@@ -878,7 +880,8 @@ __global__ __launch_bounds__(kBlock) void mla_attend_group_k(
     const KvT* __restrict__ kv_cmpr, const kv_pe_t<KvT>* __restrict__ k_pe, int kv_lora, int n_rot, int n_head,
     int n_tok, int n_kv_max, int n_split, const int32_t* __restrict__ d_n_kv,
     const int32_t* __restrict__ q_pos, const int32_t* __restrict__ kv_pos, int causal_window,
-    float kq_scale, float* __restrict__ part, float* __restrict__ pmd) {
+    float kq_scale, float* __restrict__ part, float* __restrict__ pmd,
+    const uint32_t* __restrict__ sel_mask, int mask_words) {
     const int n_kv = d_n_kv != nullptr ? min((int) *d_n_kv, n_kv_max) : n_kv_max;
     const int bi = (int) blockIdx.x;
     const int s = bi % n_split;
@@ -935,7 +938,8 @@ __global__ __launch_bounds__(kBlock) void mla_attend_group_k(
         for (int jj = wp; jj < nt; jj += kWarps) {
             const int j = t0 + jj;
             const int pos_j = kv_pos[j];
-            const bool masked = pos_j > pos_i || (causal_window > 0 && pos_i - pos_j >= causal_window);
+            const bool masked = pos_j > pos_i || (causal_window > 0 && pos_i - pos_j >= causal_window) ||
+                (sel_mask != nullptr && !((sel_mask[(long long) i * mask_words + (j >> 5)] >> (j & 31)) & 1u));
             if (masked) {
                 if (lane == 0)
                     for (int g = 0; g < kG; ++g) sc[(std::size_t) g * kTile + jj] = -INFINITY;
@@ -996,6 +1000,11 @@ __global__ __launch_bounds__(kBlock) void mla_attend_group_k(
             for (int r = 0; r < kPerThread; ++r) o[g][r] *= sg;
         }
         for (int jj = 0; jj < nt; ++jj) {
+            bool any_p = false;
+#pragma unroll
+            for (int g = 0; g < kG; ++g)
+                if (sc[(std::size_t) g * kTile + jj] != 0.f) any_p = true;
+            if (!any_p) continue;
             const KvT* kc = kv_row(kv_cmpr, (long long) (t0 + jj), kv_lora);
 #pragma unroll
             for (int r = 0; r < kPerThread; ++r) {
@@ -1526,13 +1535,12 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
         return true;
     }();
 
-    // Only the tensor-core path consumes sparse selections here.
-    if (sel != nullptr && n_sel > 0 && !mma)
+    // Tensor-core and scalar split-KV paths both consume sparse selections via sel_list / sel_mask.
+    if (sel != nullptr && n_sel > 0 && !mma && !fused)
         throw std::runtime_error(
-            "mla_attention: this block is sparse (the compressed indexer selected its keys) but the "
-            "tensor-core kernel was not chosen, and no other kernel here implements the selection - running "
-            "them would attend the WHOLE cache and look like a result. Leave STRATA_HY4_FLASH_FUSED_ATTN at its "
-            "default on an sm_80-or-later card, or set STRATA_HY4_FLASH_INDEXER=0 to accept dense sparse blocks.");
+            "mla_attention: this block is sparse (the compressed indexer selected its keys) but neither "
+            "the tensor-core kernel nor the fused split-KV kernel was chosen. Leave STRATA_HY4_FLASH_FUSED_ATTN "
+            "at its default, or set STRATA_HY4_FLASH_INDEXER=0 to accept dense sparse blocks.");
 
     const std::size_t f = sizeof(float);
     // Fused attention does not materialize probabilities.
@@ -1556,7 +1564,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     // Allocate fixed-size buffers before giving the remaining space to q8.
     float* part = nullptr;
     float* pmd = nullptr;
-    const bool split_path = mma || (fused && n_split > 1);
+    const bool split_path = mma || (fused && (n_split > 1 || sel_mask != nullptr));
     if (split_path) {
         part = take((std::size_t) n_head * n_tok * n_split * kv_lora * f);
         pmd = take((std::size_t) n_head * n_tok * n_split * 2 * f);
@@ -1638,8 +1646,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
                             stream, sel_mask, mask_words, sel_list, n_sel, pq != nullptr);
         } else
 #endif
-        // The scalar split kernels below do not read the mask; the check beside `mma` has already refused a
-        // sparse block that would reach them, so there is nothing to guard here.
+        // Scalar split-KV kernels (sm_61 Pascal, sm_70 Volta, sm_75 Turing) consume sel_mask directly.
         if (n_group > 1) {
             // kG queries and their score rows in shared; the key goes to registers. See mla_attend_group_k.
             const std::size_t shm =
@@ -1650,7 +1657,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
                 constexpr int kG = decltype(tag)::value;
                 mla_attend_group_k<KvT, kTile, kG><<<grid, kBlock, shm, static_cast<cudaStream_t>(stream)>>>(
                     q_absorbed, q_pe, kv_cmpr, k_pe, kv_lora, n_rot, n_head, n_tok, n_kv_cap, n_split, d_n_kv,
-                    q_pos, kv_pos, causal_window, kq_scale, part, pmd);
+                    q_pos, kv_pos, causal_window, kq_scale, part, pmd, sel_mask, mask_words);
             };
             if (n_group == 2) go(std::integral_constant<int, 2>{});
             else if (n_group == 4) go(std::integral_constant<int, 4>{});
@@ -1660,7 +1667,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
         mla_attend_split_k<KvT, kTile><<<(unsigned) (n_head * n_tok * n_split), kBlock, shm,
                                     static_cast<cudaStream_t>(stream)>>>(
             q_absorbed, q_pe, kv_cmpr, k_pe, kv_lora, n_rot, n_head, n_tok, n_kv_cap, n_split, d_n_kv, q_pos,
-            kv_pos, causal_window, kq_scale, part, pmd);
+            kv_pos, causal_window, kq_scale, part, pmd, sel_mask, mask_words);
         }
         launch_pdl(mla_merge_k, (unsigned) (n_head * n_tok), kBlock, 0, static_cast<cudaStream_t>(stream),
                    part, pmd, sinks, kv_lora, n_head, n_tok, n_split, latent);

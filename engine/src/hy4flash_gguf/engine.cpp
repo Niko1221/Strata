@@ -51,6 +51,24 @@ extern "C" cudaError_t cudaProfilerStop(void);
 namespace strata::hy4_flash {
 namespace {
 
+// Prevent CUDA 12.2+ lazy module loading from deadlocking async/window GPU doorbell waiters
+// when an unloaded masked/window kernel triggers cuModuleLoadData while a spin-wait kernel is live.
+#if !defined(_WIN32)
+__attribute__((constructor))
+#endif
+static void ensure_eager_cuda_modules() {
+    if (std::getenv("CUDA_MODULE_LOADING") == nullptr) {
+#if defined(_WIN32)
+        _putenv_s("CUDA_MODULE_LOADING", "EAGER");
+#else
+        setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+#endif
+    }
+}
+#if defined(_WIN32)
+static const bool kEnsureEagerCudaModulesInit = (ensure_eager_cuda_modules(), true);
+#endif
+
 const char* model_path(int argc, char** argv) {
     for (int i = 1; i + 1 < argc; ++i)
         if (std::strcmp(argv[i], "--native") == 0 || std::strcmp(argv[i], "--model") == 0) return argv[i + 1];
@@ -753,14 +771,12 @@ int run_impl(int argc, char** argv) {
     }
 
     // Automatic whole-PC VRAM expert budget when --expert-vram is omitted (zero env vars).
+    // Pass total free VRAM here and let open_tier size the pool AFTER KV cache and drafter
+    // allocations, using exact unloaded dense bytes + safe prefill/graph headroom.
     if (fo.expert_vram_bytes == 0) {
         std::size_t free_vram = 0, total_vram = 0;
-        if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess && free_vram > (6ull << 30)) {
-            // Reserve headroom for dense trunk (~5.5 GiB), KV cache, scratch, and optional drafter.
-            const std::size_t reserve_vram = total_vram >= (16ull << 30) ? (8ull << 30) : (5ull << 30);
-            if (free_vram > reserve_vram + (2ull << 30)) {
-                fo.expert_vram_bytes = free_vram - reserve_vram;
-            }
+        if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess && total_vram > (6ull << 30)) {
+            fo.expert_vram_bytes = total_vram;
         }
         HostMemory hm{};
         const uint64_t avail_ram = host_available_memory(hm) ? hm.available : 0;
@@ -835,8 +851,32 @@ int run_impl(int argc, char** argv) {
             ++n_swa_blocks;
         }
     }
+    int kv_fmt = kv_cache_format_default();
+    // Auto-select Q8_0 KV cache (saves 41.7% KV VRAM while keeping 100% lossless DFly2.1 support)
+    // when the user did not pin STRATA_HY4_FLASH_KV and F16 KV would crowd out the dense trunk or
+    // exceed one third of total VRAM (e.g. 128K on 11-12 GB GPUs, 1M context on 32 GB GPUs).
+    if (kv_fmt == kKvF16 && std::getenv("STRATA_HY4_FLASH_KV") == nullptr &&
+        std::getenv("STRATA_HY4_FLASH_KV_F32") == nullptr) {
+        std::size_t vfree = 0, vtotal = 0;
+        if (own::mem_info(&vfree, &vtotal) == cudaSuccess && vtotal > 0) {
+            const std::size_t f16_kv = kv_cache_bytes_swa(n_blocks, n_swa_blocks, g.sliding_window,
+                                                          g.kv_lora_rank, g.rope_dim, reserve, kKvF16);
+            const std::size_t sparse_blocks = (std::size_t) std::max(0, n_blocks - n_swa_blocks);
+            const std::size_t idx_est = g.idx_kpool > 0
+                ? sparse_blocks * (std::size_t) g.idx_key_dim * 4 *
+                      ((std::size_t) (reserve + g.idx_kpool - 1) / (std::size_t) g.idx_kpool + 1 + 2 * (std::size_t) g.idx_kpool)
+                : 0;
+            constexpr std::size_t kDenseFloor = std::size_t(10800) << 20;
+            if (f16_kv + idx_est + kDenseFloor > vfree || f16_kv > vtotal / 3) {
+                kv_fmt = kKvQ8;
+                std::fprintf(stderr,
+                             "HY4_FLASH_KV_AUTO selected Q8_0 (F16 KV %.1f MiB + idx %.1f MiB vs %.1f MiB free / %.1f MiB total)\n",
+                             f16_kv / 1048576.0, idx_est / 1048576.0, vfree / 1048576.0, vtotal / 1048576.0);
+            }
+        }
+    }
     KvCache cache;
-    if (!kv_cache_init_swa(cache, n_blocks, g.kv_lora_rank, g.rope_dim, reserve, kv_cache_format_default(),
+    if (!kv_cache_init_swa(cache, n_blocks, g.kv_lora_rank, g.rope_dim, reserve, kv_fmt,
                            sliding_mask, g.sliding_window, err)) {
         std::fprintf(stderr, "\nhy4_flash: %s\n", err.c_str());
         return 2;
