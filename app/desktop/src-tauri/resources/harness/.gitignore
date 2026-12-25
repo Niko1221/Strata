@@ -1,0 +1,6 @@
+# The pruned DeepSeek Harness (MIT) is a build input, not source.
+#
+# It is staged by `app/desktop/scripts/stage-harness.mjs` from the pinned commit in
+# `app/desktop/harness-pin.json` (see tools/packaging/README.md). An empty folder here is the
+# development state: the app runs without a bundled Harness.
+/harness

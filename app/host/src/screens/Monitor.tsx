@@ -60,6 +60,71 @@ function requestStatus(request: ServeRequest) {
         return 'Stopped';
     return ['length', 'max_tokens'].includes(request.finishReason ?? '') ? 'Max tokens' : 'Done';
 }
+/** Activity card for the Discord bridge. Counters reset when the host restarts. */
+type DiscordStats = {
+    running?: boolean;
+    connected?: boolean;
+    activeConversations?: number;
+    stats?: {
+        messagesReceived: number;
+        repliesSent: number;
+        errors: number;
+        tokensIn: number;
+        tokensOut: number;
+        startedAt: number | null;
+        lastMessageAt: number | null;
+        lastReplyMs: number | null;
+    };
+};
+function DiscordMonitorCard() {
+    const [data, setData] = useState<DiscordStats | null>(null);
+    const [error, setError] = useState('');
+    const [loading, setLoading] = useState(true);
+    const [revision, setRevision] = useState(0);
+    useEffect(() => {
+        let active = true;
+        const ask = () => {
+            void api.get('/api/discord/stats')
+                .then(json => {
+                    if (!active) return;
+                    setData(json as DiscordStats);
+                    setError('');
+                })
+                .catch(e => { if (active) setError(e instanceof Error ? e.message : String(e)); })
+                .finally(() => { if (active) setLoading(false); });
+        };
+        setLoading(true);
+        ask();
+        const timer = setInterval(ask, 10000);
+        return () => { active = false; clearInterval(timer); };
+    }, [revision]);
+    const s = data?.stats;
+    const clock = (ms: number | null | undefined) => hasReading(ms) ? new Date(ms as number).toLocaleTimeString(localeTag(), { hour: '2-digit', minute: '2-digit' }) : '—';
+    const rows: { label: string; value: string }[] = [
+        { label: 'Messages processed', value: number(s?.messagesReceived) },
+        { label: 'Replies sent', value: number(s?.repliesSent) },
+        { label: 'Errors', value: number(s?.errors) },
+        { label: 'Active conversations', value: number(data?.activeConversations) },
+        { label: 'Tokens in', value: tokens(s?.tokensIn) },
+        { label: 'Tokens out', value: tokens(s?.tokensOut) },
+        { label: 'Last reply', value: hasReading(s?.lastReplyMs) ? `${number(s?.lastReplyMs)} ms` : '—' },
+        { label: 'Last activity', value: clock(s?.lastMessageAt) },
+        { label: 'Bot since', value: hasReading(s?.startedAt) ? clock(s?.startedAt) : tr('Not running') },
+    ];
+    const statusLabel = !data ? (loading ? 'Loading…' : 'Unavailable') : data.connected ? 'Connected' : data.running ? 'Running' : 'Not running';
+    return <section className="st-card monitor-discord" aria-label={tr('Discord activity')}>
+        <div className="section-toolbar"><h2 className="h4">{tr('Discord activity')}</h2>
+            <div className="row" style={{ gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                <span className="st-badge" data-phase={data?.connected ? 'idle' : data?.running ? 'queued' : 'idle'}>{tr(statusLabel)}</span>
+                <Btn size="sm" variant="secondary" disabled={loading} onClick={() => setRevision(v => v + 1)}>{tr('Refresh Discord activity')}</Btn>
+            </div>
+        </div>
+        <p className="xs muted">{tr('Counters reset when the Strata host restarts.')}</p>
+        {loading && !data ? <p className="small muted" role="status">{tr('Loading Discord activity…')}</p> : null}
+        {error ? <p className="small inline-error" role="alert">{tr(error)}</p> : null}
+        {data ? <dl className="monitor-cache-facts">{rows.map(row => <div key={row.label}><dt>{tr(row.label)}</dt><dd className="num">{tr(row.value)}</dd></div>)}</dl> : null}
+    </section>;
+}
 export function MonitorScreen() {
     const native = useNative();
     // While this screen is open and visible the host reads the graphics card every 3 s; otherwise it asks only every 30 s (#4066).
@@ -207,6 +272,7 @@ function LegacyMonitorScreen({ native }: {
       {tr(view === 'detailed' ? <MonitorMetric label={tr("Disk read")} icon="disk" value={number(hasReading(data.hardware.diskReadGbs) ? data.hardware.diskReadGbs >= 1 ? data.hardware.diskReadGbs : data.hardware.diskReadGbs * 1024 : null, 1)} unit={hasReading(data.hardware.diskReadGbs) ? data.hardware.diskReadGbs >= 1 ? 'GB/s' : 'MB/s' : ''} source={hasReading(data.hardware.diskReadGbs) ? 'Measured' : 'Unavailable'} sub={hasReading(data.hardware.diskWriteMbs) ? `Write ${number(data.hardware.diskWriteMbs, 1)} MB/s` : 'Read throughput'} chart={chart('Disk read', history.map(s => hasReading(s.diskReadGbs) ? s.diskReadGbs * 1024 : null), 'MB/s', undefined, 'var(--st-info)')}/> : null)}
     </div>
     {tr(view === 'detailed' && readingsStrip.length ? <section className="st-card monitor-readings" aria-label={tr("Energy and temperature readings")}><dl>{readingsStrip.map(item => <div key={item.label}><dt>{tr(item.label)}</dt><dd className="num">{item.value}</dd></div>)}</dl></section> : null)}
+    <DiscordMonitorCard/>
     <div className="monitor-context-requests">
       <section className="st-card monitor-context"><h2 className="h4">{tr("Context fill")}</h2><div className="monitor-context__gauge"><Gauge value={contextPct ?? 0} label={tr(hasReading(contextPct) ? `${Math.round(contextPct)}%` : '—')} sub={contextKnown ? `${tokens(contextUsed)} / ${contextLabel(data.context.maxTokens)}` : selection === 'all' && (runtime?.instances.length ?? 0) > 1 ? 'Select a model to see context' : 'No recorded request usage'}/></div>
         {tr(cacheKnown ? <><div className="monitor-bar-reading"><span>{tr("Experts in VRAM")}</span><span className="muted num">{tr(`${number(data.expertCache.used)}${hasReading(cacheMemory) ? ` · ${number(cacheMemory, 1)} GB` : ''}`)}</span></div><ReadingBar label={tr("Experts in VRAM")} value={cachePercent}/></> : null)}

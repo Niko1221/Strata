@@ -11,6 +11,9 @@ import { saveSnapshot } from './snapshot.mjs';
 import { resolvePython, shellPrefix } from './python-resolver.mjs';
 import { chooseFolder, chooserUnavailable, typedFolder } from './folder-dialog.mjs';
 import { createLocalShare } from './local-share.mjs';
+import { DiscordBridge, loadDiscordConfig, mergeDiscordConfig } from './discord-bridge.mjs';
+import { makePrivate } from './private-file.mjs';
+import { RelayManager } from './relay.mjs';
 import { workspaceBases } from './model-directory-default.mjs';
 import { createTaskService, validateTask } from './tasks.mjs';
 import { createAgentTaskRunner } from './agent/task-run.mjs';
@@ -44,7 +47,7 @@ import { buildTitleMessages, cleanGeneratedTitle } from './chat-title.mjs';
  */
 import http from 'node:http';
 import { homedir } from 'node:os';
-import { statfsSync, cpSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { statfsSync, cpSync, createReadStream, createWriteStream, appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import { spawn } from 'node:child_process';
 import { execFile } from 'node:child_process';
@@ -832,12 +835,12 @@ function agentWindowNoteFor(body) {
   const verdict = agentWindowVerdict(window);
   return verdict.ok ? null : agentWindowNote(verdict);
 }
-async function runTurn({ message, history = [], onFrame, signal, client, workspaceId = null, sessionId = null, remoteModel = null, runtimeModelId = undefined, nativeModelId, images=[], useTools=false, thinking='medium', thinkingBudget=0 }) {
+async function runTurn({ message, history = [], onFrame, signal, client, workspaceId = null, sessionId = null, isolated = false, remoteModel = null, runtimeModelId = undefined, nativeModelId, images=[], useTools=false, thinking='medium', thinkingBudget=0 }) {
   if (remoteModel) return runRemoteTurn({ selection: remoteModel, message, history, images, thinking, onFrame, signal, workspaceId });
   if(native.hasLive()||nativeModelId){
     let instance;try{instance=native.resolveInstance(nativeModelId??native.state().defaultId);}catch(e){const message=plainNoModel(e.message);onFrame({type:'error',message});return {error:message};}const started=Date.now(),cancel=new AbortController();
     const entry=serving.open({client:client??'Strata chat',endpoint:'/chat/completions',model:instance.apiModelId,instanceId:instance.id,gpuIds:instance.gpus.map(String),cancel:()=>cancel.abort()});
-    try{serving.mark(entry.id,{state:'generating'});const applied=selectSkills(skillState,message,workspaceId);const hy4Local=instance.arch==='hy4flash'||/^hy4-flash/i.test(String(instance.model??instance.apiModelId??''));const inklingLocal=instance.arch==='inkling2_loop'||/^inkling-2-mini/i.test(String(instance.model??instance.apiModelId??''));const lingLocal=isLing32Instance(instance),q4Local=isQwen4Instance(instance),nemoLocal=isNemochonkInstance(instance),glimmerLocal=isGlimmerInstance(instance),dsv41Local=isDsv41Instance(instance);const thinkKey=String(thinking).toLowerCase();const effortWord=q4Local?qwen4EffortWord(thinkKey):dsv41Local?dsv41EffortWord(thinkKey):nemoLocal?nemochonkEffortWord(thinkKey):glimmerLocal?glimmerEffortWord(thinkKey):lingLocal?ling32EffortWord(thinkKey):hy4Local?(thinkKey==='xhigh'?'max':({off:'none',minimal:'high',low:'high',medium:'high',high:'high',max:'max'}[String(thinking).toLowerCase()]??'high')):inklingLocal?({off:'none',xhigh:'max',minimal:'minimal'}[thinkKey]??thinkKey):({off:'none',max:'high'}[String(thinking).toLowerCase()]??(thinkKey==='xhigh'?'high':thinkKey));const result=await proxyCompletion({baseUrl:`http://127.0.0.1:${instance.port}/v1`,modelId:instance.apiModelId,authorization:instance.key,message:withSkills(skillState,message,workspaceId),history:historyWithSkills(skillState,history,workspaceId),images,extra:{strata_mcp:useTools===true,...(thinkingBudget>0&&String(thinking).toLowerCase()!=='off'?{reasoning_budget_tokens:thinkingBudget}:{}),reasoning_effort:effortWord},systemPrompt:[SYSTEM_PROMPT,userRules.promptBlock()].filter(Boolean).join('\n\n'),signal:signal?AbortSignal.any([signal,cancel.signal]):cancel.signal,onFrame:frame=>onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:applied.map(s=>s.name)})});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){serving.finish(entry.id,{durationMs:Date.now()-started,error:e.message});onFrame({type:'error',message:e.message,requestId:entry.id});return {error:e.message};}
+    try{serving.mark(entry.id,{state:'generating'});const applied=isolated?[]:selectSkills(skillState,message,workspaceId);const hy4Local=instance.arch==='hy4flash'||/^hy4-flash/i.test(String(instance.model??instance.apiModelId??''));const inklingLocal=instance.arch==='inkling2_loop'||/^inkling-2-mini/i.test(String(instance.model??instance.apiModelId??''));const lingLocal=isLing32Instance(instance),q4Local=isQwen4Instance(instance),nemoLocal=isNemochonkInstance(instance),glimmerLocal=isGlimmerInstance(instance),dsv41Local=isDsv41Instance(instance);const thinkKey=String(thinking).toLowerCase();const effortWord=q4Local?qwen4EffortWord(thinkKey):dsv41Local?dsv41EffortWord(thinkKey):nemoLocal?nemochonkEffortWord(thinkKey):glimmerLocal?glimmerEffortWord(thinkKey):lingLocal?ling32EffortWord(thinkKey):hy4Local?(thinkKey==='xhigh'?'max':({off:'none',minimal:'high',low:'high',medium:'high',high:'high',max:'max'}[String(thinking).toLowerCase()]??'high')):inklingLocal?({off:'none',xhigh:'max',minimal:'minimal'}[thinkKey]??thinkKey):({off:'none',max:'high'}[String(thinking).toLowerCase()]??(thinkKey==='xhigh'?'high':thinkKey));const result=await proxyCompletion({baseUrl:`http://127.0.0.1:${instance.port}/v1`,modelId:instance.apiModelId,authorization:instance.key,message:isolated?message:withSkills(skillState,message,workspaceId),history:isolated?history:historyWithSkills(skillState,history,workspaceId),images,extra:{strata_mcp:useTools===true,...(thinkingBudget>0&&String(thinking).toLowerCase()!=='off'?{reasoning_budget_tokens:thinkingBudget}:{}),reasoning_effort:effortWord},systemPrompt:(isolated?[SYSTEM_PROMPT]:[SYSTEM_PROMPT,userRules.promptBlock()]).filter(Boolean).join('\n\n'),signal:signal?AbortSignal.any([signal,cancel.signal]):cancel.signal,onFrame:frame=>onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:applied.map(s=>s.name)})});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){serving.finish(entry.id,{durationMs:Date.now()-started,error:e.message});onFrame({type:'error',message:e.message,requestId:entry.id});return {error:e.message};}
   }
   runtimeState();
   let instance;
@@ -866,8 +869,8 @@ async function runTurn({ message, history = [], onFrame, signal, client, workspa
       runtimeModels.update(instance.id,{phase:'reading'});
       // Scope is resolved again at dispatch: a disabled skill never stays active
       // merely because the request waited in the queue.
-      const appliedSkills = selectSkills(skillState, message, workspaceId);
-      const systemPrompt = [SYSTEM_PROMPT, userRules.promptBlock()].filter(Boolean).join('\n\n');   // (the skills go with the message: skill-selection.mjs)
+      const appliedSkills = isolated ? [] : selectSkills(skillState, message, workspaceId);
+      const systemPrompt = (isolated ? [SYSTEM_PROMPT] : [SYSTEM_PROMPT, userRules.promptBlock()]).filter(Boolean).join('\n\n');   // (the skills go with the message: skill-selection.mjs)
       serving.mark(entry.id, { state: 'generating' });
       const contextMax = instance.memory.context;
       const modelMonitor=models.REAL?monitor:{
@@ -879,8 +882,8 @@ async function runTurn({ message, history = [], onFrame, signal, client, workspa
       };
       try {
         result = await streamChat({
-          message: withSkills(skillState, message, workspaceId),
-          history: historyWithSkills(skillState, history, workspaceId),
+          message: isolated ? message : withSkills(skillState, message, workspaceId),
+          history: isolated ? history : historyWithSkills(skillState, history, workspaceId),
           systemPrompt,
           modelLabel: v.label,
           candidates: readableCandidates(),
@@ -1151,6 +1154,64 @@ const tunnelOrigin = createLocalShare({ handle: (req, res, path, method) => open
 const connector = createConnectorInstaller({ directory: join(store.HOME, 'engine', 'cloudflare'), componentDirectory: join(componentsDirectory(), 'cloudflared') });
 const cloudflare = createCloudflare({ origin: tunnelOrigin, originUrl: `http://127.0.0.1:${tunnelPort}`, hasKey: () => !!store.get().serving?.apiKey, changed: serving.setTunnel, locate: connector.locate, prepareConnector: connector.ensure, connectorInfo: connector.connector, findRunning: findRunningConnector });
 await cloudflare.inspect();
+
+// Discord bridge (ported from strata-relay): an opt-in bot that lets allowed people chat with this
+// Strata instance from Discord. Off on a fresh install; the config lives beside the state file.
+const discordConfigFile = join(store.DATA_DIR, 'discord.config.json');
+const discordAuditFile = join(store.DATA_DIR, 'discord-audit.log');
+const logDiscordAudit = (action, detail) => {
+  try {
+    appendFileSync(discordAuditFile, `${new Date().toISOString()} ${action} ${detail}\n`, { encoding: 'utf8', mode: 0o600 });
+    makePrivate(discordAuditFile);
+  } catch { /* the audit journal is best-effort, never a reason to fail a Discord request */ }
+};
+const discordBridge = new DiscordBridge(
+  {
+    // One Discord turn = one Strata turn: the bridge keeps the per-user history and sends the whole
+    // conversation; runTurn resolves the loaded model, queues and serves it like any other chat.
+    chat: async (messages) => {
+      const list = Array.isArray(messages) ? messages : [];
+      const last = list[list.length - 1];
+      let out = '';
+      let failure = null;
+      let usage = null;
+      const started = Date.now();
+      const result = await runTurn({
+        message: String(last?.content ?? ''),
+        history: list.slice(0, -1),
+        client: 'Discord bridge',
+        // Les conversations Discord tournent dans un espace de travail isolé :
+        // ni règles personnelles du bureau, ni compétences des espaces principaux.
+        isolated: true,
+        onFrame: (frame) => {
+          if (frame.type === 'delta') out += frame.text ?? '';
+          if (frame.type === 'error') failure = frame.message ?? 'Strata error';
+          if (frame.type === 'done') usage = { tokensIn: frame.tokensIn, tokensOut: frame.tokensOut };
+        },
+      });
+      discordBridge.noteUsage(usage?.tokensIn, usage?.tokensOut, Date.now() - started);
+      if (result?.error) throw new Error(result.error);
+      if (failure) throw new Error(failure);
+      if (!out.trim()) throw new Error('The model returned an empty answer.');
+      return out;
+    },
+    logAudit: logDiscordAudit,
+    workspaceDir: join(store.DATA_DIR, 'discord-workspace'),
+  },
+  discordConfigFile,
+  loadDiscordConfig(discordConfigFile)
+);
+const discordPublicState = () => discordBridge.getPublicState();
+
+// Embedded Strata Relay (mobile / remote access). Runs the self-contained relay server as a child
+// process; it proxies chats to this instance's /v1 API and binds 0.0.0.0 behind its own 2FA/E2EE gate.
+const relayLogFile = join(store.DATA_DIR, 'relay.log');
+const relayManager = new RelayManager({
+  dataDir: store.DATA_DIR,
+  strataPort: PORT,
+  getApiKey: () => store.get().serving?.apiKey ?? undefined,
+  log: (msg) => { try { appendFileSync(relayLogFile, `${new Date().toISOString()} ${msg}\n`, 'utf8'); } catch { /* best effort */ } },
+});
 
 /* --------------------------------------------------------------- routing --- */
 
@@ -2030,6 +2091,48 @@ async function api(req, res, path, method, url) {
   }
   const cancelMatch = /^\/api\/serving\/requests\/([^/]+)\/cancel$/.exec(path);
   if (cancelMatch && method === 'POST') return json(res, 200, serving.cancel(cancelMatch[1]));
+
+  // --- discord bridge -------------------------------------------------------
+  if (path === '/api/discord' && method === 'GET') return json(res, 200, discordPublicState());
+  if (path === '/api/discord' && method === 'POST') {
+    try {
+      const body = await readBody(req);
+      const wasRunning = discordBridge.getStatus().running;
+      const next = mergeDiscordConfig(discordBridge.getConfig(), body ?? {});
+      discordBridge.updateConfig(next);
+      if (wasRunning) discordBridge.stop();
+      const started = next.enabled ? discordBridge.start() : { started: false };
+      return json(res, 200, { ...discordPublicState(), start: started });
+    } catch (e) { return error(res, 400, e.message); }
+  }
+  if (path === '/api/discord/start' && method === 'POST') {
+    const started = discordBridge.start();
+    if (!started.started) return error(res, 400, started.error ?? 'Le pont ne peut pas démarrer.');
+    return json(res, 200, discordPublicState());
+  }
+  if (path === '/api/discord/stop' && method === 'POST') {
+    discordBridge.stop();
+    return json(res, 200, discordPublicState());
+  }
+  if (path === '/api/discord/usernames' && method === 'GET') {
+    const ids = (url.searchParams.get('ids') ?? '').split(/[,\s]+/).map(s => s.trim()).filter(Boolean).slice(0, 50);
+    const out = {};
+    await Promise.all(ids.map(async id => { out[id] = await discordBridge.lookupUsername(id); }));
+    return json(res, 200, out);
+  }
+  if (path === '/api/discord/stats' && method === 'GET') return json(res, 200, discordBridge.getStats());
+
+  // --- embedded relay (mobile / remote access) ------------------------------
+  if (path === '/api/relay' && method === 'GET') return json(res, 200, relayManager.status());
+  if (path === '/api/relay/start' && method === 'POST') {
+    const started = relayManager.start();
+    if (!started.started) return error(res, 400, started.error ?? 'Impossible de démarrer le relais.');
+    return json(res, 200, relayManager.status());
+  }
+  if (path === '/api/relay/stop' && method === 'POST') {
+    await relayManager.stop();
+    return json(res, 200, relayManager.status());
+  }
 
   // --- monitor ------------------------------------------------------------
   if (path === '/api/monitor') { monitor.watch(); if (url.searchParams.get('drives') === '1') monitor.watchDrives(); return json(res, 200, monitor.snapshot()); }
@@ -3126,6 +3229,11 @@ server.listen(PORT, HOST, () => {
   if (control && process.env.STRATA_PACKAGED === '1') control.cleanup().catch(() => {});
   // #8065: sharing the person switched on stays on after a restart (the switch is off on a fresh install and after they turned it off).
   if (serving.sharingWasOn()) localShare.start().catch(error => console.error(`[strata] sharing was not brought back: ${error.message}`));
+  // The Discord bridge the person enabled comes back with the app (opt-in; off on a fresh install).
+  if (discordBridge.getConfig().enabled) {
+    const started = discordBridge.start();
+    if (!started.started) console.error(`[strata] discord bridge not started: ${started.error}`);
+  }
   // A9: the first read of this PC (the graphics cards, the engine, the models: a few seconds) starts now, while the window is still opening,
   // instead of when the first page asks. The first-run "Your model" step then often finds the list ready. It reads only; nothing is downloaded.
   if (control && process.env.STRATA_PACKAGED === '1') Promise.resolve(native.refresh(false)).catch(() => { /* the page's own read tells the person */ });
@@ -3143,7 +3251,7 @@ const shutdown = async () => {
   // #6661: drain any in-flight or queued chat saves to disk before tearing down sockets and exiting.
   await drainChatStore(chatStore, { inFlight: inFlightChatSaves, timeoutMs: CHAT_DRAIN_MS });
   server.closeAllConnections?.();
-  await Promise.allSettled([localShare.stop(),cloudflare.stop(),native.close(),agent.close(),visualBrowser.close()]);
+  await Promise.allSettled([localShare.stop(),cloudflare.stop(),native.close(),agent.close(),visualBrowser.close(),Promise.resolve(discordBridge.stop()),relayManager.stop()]);
   cognitiveMemoryStore.close();
   workspaceIndexManager.close();
   await drainChatStore(chatStore, { timeoutMs: 1000 });

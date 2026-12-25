@@ -66,6 +66,8 @@ import type {
   RemoteModelSelection,
   MonitorState,
   ServingState,
+  DiscordState,
+  RelayState,
   Session,
   ChatMode,
   SetupState,
@@ -142,6 +144,10 @@ export interface AppState {
   remoteModel: RemoteModelSelection | null;
   engine: EngineConfig | null;
   serving: ServingState | null;
+  /** State of the Discord bridge (GET /api/discord); null until the host answers or if the bridge is unavailable. */
+  discord: DiscordState | null;
+  /** State of the embedded relay server (GET /api/relay); null until the host answers. */
+  relay: RelayState | null;
   monitor: MonitorState | null;
   setup: SetupState | null;
   skills: Skill[];
@@ -421,6 +427,8 @@ let state: AppState = {
   remoteModel: null,
   engine: null,
   serving: null,
+  discord: null,
+  relay: null,
   monitor: null,
   setup: null,
   skills: [],
@@ -1205,6 +1213,8 @@ export async function bootstrap() {
       providers: soft<ModelProviders>('/api/model-providers'),
       imageModels: soft<ImageModelLibrary>('/api/image-models'),
       runtime: soft<RuntimeModels>('/api/runtime'),
+      discord: soft<DiscordState>('/api/discord'),
+      relay: soft<RelayState>('/api/relay'),
     };
     const [setup, library, engine, serving, workspaceState] = await Promise.all([
       getWithRetry<SetupState>('/api/setup'),
@@ -1230,6 +1240,8 @@ export async function bootstrap() {
     void late.providers.then(providers => { if (providers) applyProviders(providers); });
     void late.imageModels.then(imageModels => { if (imageModels) set({ imageModels }); });
     void late.runtime.then(runtime => { if (runtime) set({ runtime }); });
+    void late.discord.then(discord => { if (discord) set({ discord }); });
+    void late.relay.then(relay => { if (relay) set({ relay }); });
     if (!shellAnnounced) { shellAnnounced = true; void announcePortNotice(); rememberShellLanguage(state.language); }
     closeEvents?.();
     let reconnect = false;
@@ -1470,6 +1482,40 @@ export async function pauseServing(paused: boolean) {
 export async function cancelRequest(id: string) {
   const result = await api.post<ServingState>(`/api/serving/requests/${id}/cancel`);
   set({ serving: newestServingState(state.serving, result) });
+}
+
+/** Discord bridge: merge a config patch. The host restarts the bot when `enabled` changes. */
+export async function saveDiscord(patch: Record<string, unknown>) {
+  const result = await api.post<DiscordState>('/api/discord', patch);
+  set({ discord: result });
+}
+
+export async function startDiscord() {
+  const result = await api.post<DiscordState>('/api/discord/start');
+  set({ discord: result });
+}
+
+export async function stopDiscord() {
+  const result = await api.post<DiscordState>('/api/discord/stop');
+  set({ discord: result });
+}
+
+/** Resout des ID Discord en pseudos lisibles pour la liste d'autorisation. Renvoie { id: pseudo|null } ; null = inconnu. */
+export async function lookupDiscordUsernames(ids: string[]) {
+  const clean = ids.map(s => s.trim()).filter(Boolean);
+  if (!clean.length) return {} as Record<string, string | null>;
+  return api.get<Record<string, string | null>>(`/api/discord/usernames?ids=${encodeURIComponent(clean.join(','))}`);
+}
+
+/** Start the embedded relay server so a phone / another machine can reach this Strata. */
+export async function startRelay() {
+  const result = await api.post<RelayState>('/api/relay/start');
+  set({ relay: result });
+}
+
+export async function stopRelay() {
+  const result = await api.post<RelayState>('/api/relay/stop');
+  set({ relay: result });
 }
 
 export async function completeSetupStep(step: number, choices?: SetupState['choices'], dismissed = false) {

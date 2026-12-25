@@ -250,6 +250,49 @@ export interface ServingState {
   trustedOrigins?: string[];
 }
 
+/** Live state of the Discord bridge (GET /api/discord). The bot token is never returned, only a masked hint. */
+export interface DiscordState {
+  status: {
+    running: boolean;
+    connected: boolean;
+    botUsername: string | null;
+    applicationId: string;
+    guildId: string;
+    accessMode: 'allowlist' | 'open';
+    allowedUsers: string[];
+    webhookConfigured: boolean;
+    systemPromptSet: boolean;
+    commandsRegistered: boolean;
+    lastError: string | null;
+    lastConnectedAt: string | null;
+    requestsHandled: number;
+    activeConversations: number;
+  };
+  config: {
+    enabled: boolean;
+    botTokenSet: boolean;
+    botTokenMasked: string;
+    applicationId: string;
+    guildId: string;
+    accessMode: 'allowlist' | 'open';
+    allowedUsers: string[];
+    webhookConfigured: boolean;
+    webhookUrlMasked: string;
+    systemPrompt: string;
+  };
+}
+
+/** State of the embedded relay server (GET /api/relay) — the mobile / remote-access gateway. */
+export interface RelayState {
+  running: boolean;
+  port: number;
+  url: string | null;
+  /** LAN address a phone or another machine can open while the relay is running. */
+  lanUrl: string | null;
+  startedAt: string | null;
+  lastError: string | null;
+}
+
 export interface MonitorSample {
   /** Device IDs covered by aggregate GPU history; omitted for legacy host-wide samples. */
   gpuIds?: string[];

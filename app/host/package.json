@@ -31,7 +31,8 @@
     "pdfjs-dist": "^6.4.299",
     "prismjs": "1.30.0",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0"
+    "react-dom": "^19.1.0",
+    "ws": "^8.18.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.4",
