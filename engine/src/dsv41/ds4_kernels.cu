@@ -2058,19 +2058,158 @@ __global__ void bounds_scan_kernel(int* bounds, int n_vs) {   // one thread: bou
     for (int s = 0; s < n_vs; ++s) bounds[s + 1] += bounds[s];
 }
 
+// O(T * k) 3-pass deterministic blocked-histogram MoE sort: strictly token-ordered (0-ULP bit-exact to moe_sort_kernel).
+constexpr int kMoeSortMaxSlots = 1024;
+constexpr int kMoeSortMaxTiles = 256;
+constexpr int kMoeSortFillThreads = 128;
+
+__global__ void __launch_bounds__(kThreads) moe_sort_hist_kernel(const int* __restrict__ idx, int n, int k,
+                                                                 const int* __restrict__ vs, int n_vs, int tile_sz,
+                                                                 int* __restrict__ tile_cnt) {
+    __shared__ int sh[kMoeSortMaxSlots];
+    for (int s = threadIdx.x; s < n_vs; s += kThreads) sh[s] = 0;
+    __syncthreads();
+    const int q_beg = blockIdx.x * tile_sz;
+    const int q_end = min(n, q_beg + tile_sz);
+    for (int q = q_beg + threadIdx.x; q < q_end; q += kThreads) {
+        const int t = q / k, i = q - t * k;
+        const int s = vs[idx[(size_t) t * kPicks + i]];
+        if ((unsigned) s < (unsigned) n_vs) atomicAdd(&sh[s], 1);
+    }
+    __syncthreads();
+    int* dst = tile_cnt + (size_t) blockIdx.x * n_vs;
+    for (int s = threadIdx.x; s < n_vs; s += kThreads) dst[s] = sh[s];
+}
+
+__global__ void __launch_bounds__(kMoeSortMaxSlots) moe_sort_scan_kernel(int* __restrict__ tile_cnt, int n_tiles,
+                                                                         int n_vs, int* __restrict__ bounds) {
+    __shared__ int warp_tot[32];
+    const int s = threadIdx.x, lane = s & 31, wp = s >> 5;
+    int running = 0;
+    if (s < n_vs) {
+        for (int b = 0; b < n_tiles; ++b) {
+            const size_t off = (size_t) b * n_vs + s;
+            const int c = tile_cnt[off];
+            tile_cnt[off] = running;
+            running += c;
+        }
+    }
+    int val = running;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int up = __shfl_up_sync(0xffffffffu, val, o);
+        if (lane >= o) val += up;
+    }
+    if (lane == 31) warp_tot[wp] = val;
+    __syncthreads();
+    if (wp == 0) {
+        const int orig = warp_tot[lane];
+        int wv = orig;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, wv, o);
+            if (lane >= o) wv += up;
+        }
+        warp_tot[lane] = wv - orig;
+    }
+    __syncthreads();
+    if (s < n_vs) {
+        const int excl = (val - running) + warp_tot[wp];
+        bounds[s] = excl;
+        if (s == n_vs - 1) bounds[n_vs] = excl + running;
+    }
+}
+
+__global__ void __launch_bounds__(kMoeSortFillThreads) moe_sort_fill_kernel(const int* __restrict__ idx, int n, int k,
+                                                                            const int* __restrict__ vs, int n_vs,
+                                                                            int tile_sz, const int* __restrict__ bounds,
+                                                                            const int* __restrict__ tile_off,
+                                                                            int* __restrict__ row_tok,
+                                                                            int* __restrict__ pos) {
+    __shared__ int sh[kMoeSortMaxSlots];
+    __shared__ int sm_s[kMoeSortFillThreads], sm_r[kMoeSortFillThreads];
+    const int* toff = tile_off + (size_t) blockIdx.x * n_vs;
+    for (int s = threadIdx.x; s < n_vs; s += kMoeSortFillThreads) sh[s] = bounds[s] + toff[s];
+    __syncthreads();
+    const int q_beg = blockIdx.x * tile_sz;
+    const int q_end = min(n, q_beg + tile_sz);
+    for (int q0 = q_beg; q0 < q_end; q0 += kMoeSortFillThreads) {
+        const int q = q0 + threadIdx.x;
+        int t = 0, i = 0, s = -1;
+        if (q < q_end) {
+            t = q / k;
+            i = q - t * k;
+            const int sv = vs[idx[(size_t) t * kPicks + i]];
+            if ((unsigned) sv < (unsigned) n_vs) s = sv;
+        }
+        sm_s[threadIdx.x] = s;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            const int nc = min(kMoeSortFillThreads, q_end - q0);
+            for (int j = 0; j < nc; ++j) {
+                const int sj = sm_s[j];
+                sm_r[j] = sj >= 0 ? sh[sj]++ : -1;
+            }
+        }
+        __syncthreads();
+        if (s >= 0) {
+            const int r = sm_r[threadIdx.x];
+            row_tok[r] = t;
+            pos[(size_t) t * kPicks + i] = r;
+        }
+    }
+}
+
 __global__ void moe_combine_kernel(float* acc, const float* __restrict__ y, const int* __restrict__ pos,
                                    const float* __restrict__ w, int k, int r0, int r1, int dim) {
     const int e = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (e >= dim) return;
-    float a = acc[(size_t) t * dim + e];
+    const int* tp = pos + (size_t) t * kPicks;
     bool any = false;
     for (int i = 0; i < k; ++i) {
-        const int r = pos[(size_t) t * kPicks + i];
-        if (r < r0 || r >= r1) continue;
-        a = __fmaf_rn(w[(size_t) t * kPicks + i], y[(size_t) (r - r0) * dim + e], a);
-        any = true;
+        const int r = tp[i];
+        if (r >= r0 && r < r1) {
+            any = true;
+            break;
+        }
     }
-    if (any) acc[(size_t) t * dim + e] = a;
+    if (!any) return;
+    float a = acc[(size_t) t * dim + e];
+    const float* tw = w + (size_t) t * kPicks;
+    for (int i = 0; i < k; ++i) {
+        const int r = tp[i];
+        if (r < r0 || r >= r1) continue;
+        a = __fmaf_rn(tw[i], y[(size_t) (r - r0) * dim + e], a);
+    }
+    acc[(size_t) t * dim + e] = a;
+}
+
+__global__ void __launch_bounds__(kThreads) moe_combine_f4_kernel(float4* __restrict__ acc, const float4* __restrict__ y,
+                                                                  const int* __restrict__ pos,
+                                                                  const float* __restrict__ w, int k, int r0, int r1,
+                                                                  int dim4) {
+    const int e4 = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (e4 >= dim4) return;
+    const int* tp = pos + (size_t) t * kPicks;
+    unsigned mask = 0u;
+    for (int i = 0; i < k; ++i) {
+        const int r = tp[i];
+        if (r >= r0 && r < r1) mask |= (1u << i);
+    }
+    if (mask == 0u) return;
+    const size_t aoff = (size_t) t * dim4 + e4;
+    float4 a = acc[aoff];
+    const float* tw = w + (size_t) t * kPicks;
+    for (unsigned m = mask; m != 0u; m &= m - 1u) {
+        const int i = __ffs((int) m) - 1;
+        const float wi = tw[i];
+        const float4 yv = y[(size_t) (tp[i] - r0) * dim4 + e4];
+        a.x = __fmaf_rn(wi, yv.x, a.x);
+        a.y = __fmaf_rn(wi, yv.y, a.y);
+        a.z = __fmaf_rn(wi, yv.z, a.z);
+        a.w = __fmaf_rn(wi, yv.w, a.w);
+    }
+    acc[aoff] = a;
 }
 
 int cdiv(int a, int b) { return (a + b - 1) / b; }
@@ -2384,6 +2523,46 @@ void moe_sort(const int* idx, int T, int k, const int* vs, int n_vs, int* bounds
 #if defined(STRATA_METAL)
     if (strata::dsv41::metal_host::moe_sort(idx, T, k, vs, n_vs, bounds, row_tok, pos)) return;
 #endif
+    if (T >= 256 && k > 0 && n_vs > 0 && n_vs <= kMoeSortMaxSlots) {
+        const int n = T * k;
+        const int n_tiles = std::min(kMoeSortMaxTiles, cdiv(n, 256));
+        const int tile_sz = cdiv(n, n_tiles);
+        const size_t need = (size_t) n_tiles * (size_t) n_vs;
+        struct SortScratch {
+            int* buf = nullptr;
+            size_t cap = 0;
+        };
+        static std::mutex mu;
+        static std::map<std::pair<int, cudaStream_t>, SortScratch> m;
+        int* scratch = nullptr;
+        {
+            int dev = 0;
+            cudaGetDevice(&dev);
+            std::lock_guard<std::mutex> lk(mu);
+            SortScratch& sc = m[{dev, s}];
+            if (sc.cap < need) {
+                if (sc.buf != nullptr) {
+                    (void) cudaStreamSynchronize(s);
+                    (void) cudaFree(sc.buf);
+                    sc = SortScratch{};
+                }
+                if (cudaMalloc((void**) &sc.buf, need * sizeof(int)) == cudaSuccess) {
+                    sc.cap = need;
+                } else {
+                    (void) cudaGetLastError();
+                    sc = SortScratch{};
+                }
+            }
+            scratch = sc.buf;
+        }
+        if (scratch != nullptr) {
+            strata_ds4_launch(moe_sort_hist_kernel, n_tiles, kThreads, 0, s, idx, n, k, vs, n_vs, tile_sz, scratch);
+            strata_ds4_launch(moe_sort_scan_kernel, 1, kMoeSortMaxSlots, 0, s, scratch, n_tiles, n_vs, bounds);
+            strata_ds4_launch(moe_sort_fill_kernel, n_tiles, kMoeSortFillThreads, 0, s, idx, n, k, vs, n_vs, tile_sz,
+                              bounds, scratch, row_tok, pos);
+            return;
+        }
+    }
     strata_ds4_launch(moe_sort_kernel<false>, n_vs, kThreads, 0, s, idx, T, k, vs, bounds, row_tok, pos);
     strata_ds4_launch(bounds_scan_kernel, 1, 32, 0, s, bounds, n_vs);
     strata_ds4_launch(moe_sort_kernel<true>, n_vs, kThreads, 0, s, idx, T, k, vs, bounds, row_tok, pos);
@@ -2394,7 +2573,15 @@ void moe_combine(float* acc, const float* y, const int* pos, const float* w, int
 #if defined(STRATA_METAL)
         if (strata::dsv41::metal_host::moe_combine(acc, y, pos, w, T, k, r0, r1, dim)) return;
 #endif
-        strata_ds4_launch(moe_combine_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, acc, y, pos, w, k, r0, r1, dim);
+        if ((dim & 3) == 0 && k > 0 && k <= 32 && ((uintptr_t) acc & 15u) == 0 && ((uintptr_t) y & 15u) == 0) {
+            const int dim4 = dim >> 2;
+            strata_ds4_launch(moe_combine_f4_kernel, dim3(cdiv(dim4, kThreads), T), kThreads, 0, s,
+                              reinterpret_cast<float4*>(acc), reinterpret_cast<const float4*>(y), pos, w, k, r0, r1,
+                              dim4);
+        } else {
+            strata_ds4_launch(moe_combine_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, acc, y, pos, w, k, r0,
+                              r1, dim);
+        }
     }
 }
 
