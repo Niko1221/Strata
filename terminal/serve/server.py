@@ -1912,6 +1912,18 @@ class StrataEngine:
             pn = prefix.get("tokens")
             if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
                 keys += f" pin={pn}"
+        # DeepSeek-V4.1 restore-point hints (serve/dsv41_kind.py): set by Service._prepare for strata-dsv41 only;
+        # omitted for the split engine whose parser rejects unknown GEN keys.
+        if not split:
+            sh = sampling.get("strata_dsv41_shared")
+            if isinstance(sh, int) and not isinstance(sh, bool) and sh > 0:
+                keys += f" shared={sh}"
+            mk = sampling.get("strata_dsv41_marks")
+            if isinstance(mk, list) and mk and all(isinstance(p, int) and not isinstance(p, bool) and p > 0 for p in mk):
+                keys += " marks=" + ",".join(str(p) for p in mk)
+            tl = sampling.get("strata_dsv41_tail")
+            if isinstance(tl, int) and not isinstance(tl, bool) and tl > 0:
+                keys += f" tail={tl}"
         # logprobs: the engine writes an `LP` line after each `T` line (an engine without them ignores
         # the key, so an older engine answers exactly as it did).  Absent = no LP lines at all.
         k = top_logprobs(sampling)
@@ -7490,6 +7502,17 @@ class Service:
                 n = req["strata_prefix"].get("tokens", 0)
                 n = (n // chunk) * chunk if chunk > 0 else 0
                 req["strata_prefix"] = {"tokens": n} if n > 0 else {}
+        if isinstance(req, dict):
+            for k in dsv41_kind.RESTORE_REQ_KEYS:
+                req.pop(k, None)
+            if self.dsv41 and not had_images and not gguf_images and req.get("strata_checkpoint") is not False:
+                cache = getattr(self, "_dsv41_boundary_cache", None)
+                if cache is None or cache[0] is not self.tok:
+                    cache = (self.tok, dsv41_kind.boundary_token_ids(self.tok))
+                    self._dsv41_boundary_cache = cache
+                prefix = req.get("strata_prefix")
+                pin_pos = prefix.get("tokens") if isinstance(prefix, dict) else None
+                req.update(dsv41_kind.restore_hints(ids, cache[1], pin_pos=pin_pos))
         if self.inkling:                       # the thinking level decides (a forced call skips the thinking)
             word, level = inkling_dialect.effort_of(kwargs)
             if isinstance(req, dict):
@@ -8884,6 +8907,8 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                 "reply. Answer the user's original request in their language using the results already obtained. "
                 "Explain any gaps in the available evidence. Do not request or emit further tool calls."})
             yield "mcp", {"event": "limit", "max_rounds": max_rounds}
+        if isinstance(sampling, dict) and any(k in sampling for k in dsv41_kind.RESTORE_REQ_KEYS):
+            sampling = {k: v for k, v in sampling.items() if k not in dsv41_kind.RESTORE_REQ_KEYS}
         try:
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, cancel=cancel)
         except ClientGone:                                      # #1999: the client left while a picture was prepared
