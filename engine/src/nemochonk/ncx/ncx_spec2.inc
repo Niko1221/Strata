@@ -233,6 +233,9 @@ struct Spec2 {
     Bin pb[3], lb[4], mp[2][P_BINS];  // mp[0=depth0, 1=chained][prob_bin 0..7]: fine-grained confidence calibration
     int last_b[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     int last_mtp_len = 0;
+    int last_top4[8][4] = {};
+    float last_top4p[8][4] = {};
+    uint64_t diag_dr[8] = {}, diag_acc[8] = {}, diag_top2[8] = {}, diag_top4[8] = {}, diag_oov[8] = {};
     double mtp_rate_ratio = 1.0;  // EMA of (MTP cycle tokens per ms) / (plain tokens per ms)
     int since_mtp = 0;
     struct Stats {
@@ -504,6 +507,7 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
     }
     chain.push_back(pr1.tok);
     probs.push_back(pr1.prob);
+    for (int j = 0; j < 4; ++j) { S.last_top4[0][j] = pr1.top_tok[j]; S.last_top4p[0][j] = pr1.top_prob[j]; }
 
     const int max_d = std::max(1, std::min({e.acfg.mtp_max_depth, S.cfg.max_t - 1, rem - 1, 7}));
     const int b0 = Spec2::prob_bin(pr1.prob);
@@ -523,9 +527,11 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
         const double ts = now_s();
         const int prev_tok = chain.back();
         const ncx::MtpProxyResult pr = e.mtp_draft_step(&prev_tok, m.mpos + (d - 1), d + 1);
-        S.mtp_step_ms = 0.8 * S.mtp_step_ms + 0.2 * (1e3 * (now_s() - ts));
+        const double step_dt = 1e3 * (now_s() - ts);
+        if (step_dt < 10.0) S.mtp_step_ms = 0.8 * S.mtp_step_ms + 0.2 * step_dt;  // ignore one-time graph-capture spikes
         chain.push_back(pr.tok);
         probs.push_back(pr.prob);
+        if (d < 8) for (int j = 0; j < 4; ++j) { S.last_top4[d][j] = pr.top_tok[j]; S.last_top4p[d][j] = pr.top_prob[j]; }
         const int bd = Spec2::prob_bin(pr.prob);
         run_cur *= S.mp_q(d, bd);
         E_cur += run_cur;
@@ -579,7 +585,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             const double t0 = now_s();
             mtp_chain(S, y_cur, budget, ch, pr);
             const double dt = 1e3 * (now_s() - t0);
-            S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;
+            if (dt < 15.0) S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;  // ignore one-time graph-capture spikes
             mtp_cell_done = true;
             const int mtp_len = (int)ch.size();
             // Free suffix tail extension: if the MTP chain is confident and re-enters prompt/history text,
@@ -587,12 +593,12 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             if (S.cfg.use_look && mtp_len >= 2 && mtp_len < std::min(S.cfg.max_t - 1, budget - 1) && ch.back() != EOS) {
                 double joint = 1.0;
                 for (int i = 0; i < mtp_len; ++i) joint *= S.mp_q(i, Spec2::prob_bin(pr[(size_t)i]));
-                if (joint >= 0.45) {
+                if (joint >= 0.30) {
                     int ext[8];
                     int ext_L = 0;
                     const int room = std::min(S.cfg.max_t - 1, budget - 1) - mtp_len;
                     const int ext_n = S.look.propose_after(S.H, ch.data(), mtp_len, room, ext, ext_L);
-                    if (ext_n > 0 && ext_L >= 5) {
+                    if (ext_n > 0 && ext_L >= 4) {
                         const float q_ext = (float)Spec2::bin_q(S.lb[Spec2::look_bin(ext_L)], Spec2::look_prior(Spec2::look_bin(ext_L)), 4.0);
                         for (int j = 0; j < ext_n; ++j) {
                             ch.push_back(ext[j]);
@@ -655,15 +661,80 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     }
     S.st.t_draft += now_s() - td0;
     if ((int)chain.size() > budget - 1) chain.resize((size_t)std::max(0, budget - 1));  // no draft past the last token we may emit
-    const int K = (int)chain.size();
-    // verify window [y_cur, chain...]
+    const int K_prim = (int)chain.size();
+    // Optional lossless speculative tree verification (NCX_SPEC_TREE=1): append free top-2/top-3 d0 siblings from MtpProxyResult!
+    static const int tree_mode = std::getenv("NCX_SPEC_TREE") ? std::atoi(std::getenv("NCX_SPEC_TREE")) : 0;
+    const bool use_tree = (tree_mode > 0) && (src == 2) && (sampler == nullptr) && (K_prim > 0) && (e.pos + 8 <= DSA_TOPK);
+    std::vector<int> vt;
+    vt.push_back(y_cur);
+    for (int i = 0; i < K_prim; ++i) vt.push_back(chain[(size_t)i]);
+    uint64_t tree_parent_v = 0, tree_anc_v = 0;
+    int sib_par[8] = {};
+    int n_sibs = 0;
+    if (use_tree) {
+        // Exact renewal-reward gate for free d0 (parent=0) and d1 (parent=1) siblings from MtpProxyResult!
+        double E_tree = 1.0, run_t = 1.0;
+        for (int k = 0; k < K_prim; ++k) {
+            run_t *= S.mp_q(k, S.last_b[k]);
+            E_tree += run_t;
+        }
+        const double p_d0 = S.mp_q(0, S.last_b[0]);
+        struct SibCand { int par; int tok; double gain; };
+        SibCand scands[6];
+        int nsc = 0;
+        for (int s = 1; s <= 3; ++s) {
+            const int stok = S.last_top4[0][s];
+            const float sp = S.last_top4p[0][s];
+            if (stok >= 0 && stok != EOS && stok != chain[0] && sp >= 0.08f) scands[nsc++] = {0, stok, (double)sp};
+        }
+        if (K_prim >= 2 && S.last_mtp_len >= 2) {
+            for (int s = 1; s <= 2; ++s) {
+                const int stok = S.last_top4[1][s];
+                const float sp = S.last_top4p[1][s];
+                const double g1 = p_d0 * (double)sp;
+                if (stok >= 0 && stok != EOS && stok != chain[1] && g1 >= 0.08) scands[nsc++] = {1, stok, g1};
+            }
+        }
+        std::sort(scands, scands + nsc, [](const SibCand& a, const SibCand& b) { return a.gain > b.gain; });
+        const double d_ms = S.mtp_draft_ms;
+        const int max_sibs = std::min(tree_mode, std::min(3, S.cfg.max_t - (K_prim + 1)));
+        for (int i = 0; i < nsc && n_sibs < max_sibs; ++i) {
+            bool dup = false;
+            for (int u = 0; u < n_sibs; ++u) if (sib_par[u] == scands[i].par && vt[(size_t)(K_prim + 1 + u)] == scands[i].tok) dup = true;
+            if (dup) continue;
+            const int T_cur = (int)vt.size();
+            const double r_cur = E_tree / (S.cost(T_cur) + d_ms);
+            const double r_add = (E_tree + scands[i].gain) / (S.cost(T_cur + 1) + d_ms);
+            if (r_add <= r_cur) break;
+            E_tree += scands[i].gain;
+            sib_par[n_sibs] = scands[i].par;
+            vt.push_back(scands[i].tok);
+            ++n_sibs;
+        }
+        if (n_sibs > 0) {
+            const int T_tot = (int)vt.size();
+            tree_parent_v = 0xFFull;
+            tree_anc_v = 0x01ull;
+            uint8_t anc_arr[8] = {0x01u};
+            for (int t = 1; t < T_tot; ++t) {
+                const int par = (t <= K_prim) ? (t - 1) : sib_par[t - (K_prim + 1)];
+                tree_parent_v |= ((uint64_t)(uint8_t)par << (8 * t));
+                anc_arr[t] = (uint8_t)(anc_arr[par] | (1u << t));
+                tree_anc_v |= ((uint64_t)anc_arr[t] << (8 * t));
+            }
+        }
+    }
+    const int T_win = (int)vt.size();
+    const int K = T_win - 1;
+    // verify window [y_cur, chain..., sibs...]
     const double tv0 = now_s();
     const int pos0 = e.pos;
-    std::vector<int> vt((size_t)K + 1);
-    vt[0] = y_cur;
-    for (int i = 0; i < K; ++i) vt[(size_t)i + 1] = chain[(size_t)i];
     int am[8];
+    int path[8] = {0, 1, 2, 3, 4, 5, 6, 7};
     int n_acc = 0;
+    int bonus_tok = 0;
+    bool sib_hit = false;
+    std::vector<int> acc_toks;
     if (K == 0) {
         e.forward(vt.data(), 1);
         e.logits(0, 1);
@@ -673,47 +744,96 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         } else {
             am[0] = e.argmax_row0();
         }
+        bonus_tok = am[0];
     } else {
         e.record_hist = true;
-        e.forward(vt.data(), K + 1);
+        e.tree_parent = tree_parent_v;
+        e.tree_anc = tree_anc_v;
+        e.forward(vt.data(), T_win);
+        e.tree_parent = 0;
+        e.tree_anc = 0;
         e.record_hist = false;
-        e.logits(0, K + 1);
+        e.logits(0, T_win);
         if (sampler) {
             // P20: batch-filter all K+1 verify rows on GPU in ONE pass + ONE sync (zero RNG change), then sample sequentially.
-            if (prepare_sampler) prepare_sampler(K + 1);
-            // Target Direct Sample Match: evaluate one target sample per verified row in sequence and stop at the
-            // first mismatch or EOS so RNG consumption and emitted tokens match plain decode identically.
-            for (int r = 0; r <= K; ++r) {
+            if (prepare_sampler) prepare_sampler(T_win);
+            for (int r = 0; r <= K_prim; ++r) {
                 am[r] = sampler(r);
-                if (r < K && am[r] == chain[(size_t)r] && chain[(size_t)r] != EOS) {
+                if (r < K_prim && am[r] == chain[(size_t)r] && chain[(size_t)r] != EOS) {
                     ++n_acc;
+                    acc_toks.push_back(chain[(size_t)r]);
                 } else {
+                    bonus_tok = am[r];
                     break;
                 }
             }
         } else {
-            e.argmax_rows(K + 1, am);
-            while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
-            // an accepted draft that is an EOS ends the answer there; and no more than the budget may be committed: roll the state back to that row, so the engine state
-            // (position, recurrent state) is exactly what a plain run has at the end (the EOS is never fed). The bonus is am[n_acc] == that draft.
-            for (int j = 0; j < n_acc; ++j) if (chain[(size_t)j] == EOS) { n_acc = j; break; }
+            e.argmax_rows(T_win, am);
+            if (am[0] == vt[1]) {
+                while (n_acc < K_prim && am[n_acc] == vt[(size_t)n_acc + 1]) {
+                    if (vt[(size_t)n_acc + 1] == EOS) break;
+                    path[n_acc + 1] = n_acc + 1;
+                    acc_toks.push_back(vt[(size_t)n_acc + 1]);
+                    ++n_acc;
+                }
+                bonus_tok = am[n_acc];
+                // If primary matched d0 (n_acc == 1) and missed d1, check if any parent=1 sibling matched am[1]!
+                if (n_acc == 1 && n_sibs > 0) {
+                    for (int b = K_prim + 1; b < T_win; ++b) {
+                        if (sib_par[b - (K_prim + 1)] == 1 && am[1] == vt[(size_t)b]) {
+                            if (vt[(size_t)b] != EOS) {
+                                path[2] = b;
+                                acc_toks.push_back(vt[(size_t)b]);
+                                n_acc = 2;
+                                bonus_tok = am[b];
+                                sib_hit = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+            } else {
+                bonus_tok = am[0];
+                for (int b = K_prim + 1; b < T_win; ++b) {
+                    if (sib_par[b - (K_prim + 1)] == 0 && am[0] == vt[(size_t)b]) {
+                        if (vt[(size_t)b] != EOS) {
+                            path[1] = b;
+                            acc_toks.push_back(vt[(size_t)b]);
+                            n_acc = 1;
+                            bonus_tok = am[b];
+                            sib_hit = true;
+                        }
+                        break;
+                    }
+                }
+            }
         }
     }
-    if (n_acc > budget - 1) n_acc = std::max(0, budget - 1);
-    if (K > 0) ncx::launch_gdp_commit(m.d_gdp_commit, m.n_gdp_commit, n_acc + 1, GDP_HEADS, -1e30f, e.st);
-    e.pos = pos0 + n_acc + 1;  // the window advanced pos by K + 1: back to "after y_cur + the accepted drafts"
+    if (n_acc > budget - 1) {
+        n_acc = std::max(0, budget - 1);
+        acc_toks.resize((size_t)n_acc);
+    }
+    if (K > 0) {
+        uint64_t path_pack = 0;
+        if (sib_hit) {
+            for (int j = 0; j <= n_acc; ++j) path_pack |= ((uint64_t)(uint8_t)path[j] << (8 * j));
+        }
+        ncx::launch_gdp_commit(m.d_gdp_commit, m.n_gdp_commit, n_acc + 1, GDP_HEADS, -1e30f, e.st, path_pack);
+        if (sib_hit) e.compact_tree_kv(path, n_acc + 1, pos0);
+    }
+    e.pos = pos0 + n_acc + 1;  // the window advanced pos by T_win: back to "after y_cur + the accepted drafts"
     const double ms = 1e3 * (now_s() - tv0);
     S.st.t_verify += now_s() - tv0;
-    S.measured(K + 1, ms);
+    S.measured(T_win, ms);
     // emit: accepted drafts, then the bonus
     for (int j = 0; j < n_acc && !stop; ++j) {
         if ((int)emitted.size() >= budget) { stop = true; break; }
-        emitted.push_back(chain[(size_t)j]);
-        if (chain[(size_t)j] == EOS) stop = true;
+        emitted.push_back(acc_toks[(size_t)j]);
+        if (acc_toks[(size_t)j] == EOS) stop = true;
     }
     if (!stop && (int)emitted.size() < budget) {
-        emitted.push_back(am[n_acc]);
-        if (am[n_acc] == EOS) stop = true;
+        emitted.push_back(bonus_tok);
+        if (bonus_tok == EOS) stop = true;
     }
     // accounting + estimates
     S.st.emitted += emitted.size();
@@ -723,15 +843,25 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         S.st.drafted[src] += (uint64_t)K;
         S.st.accepted[src] += (uint64_t)n_acc;
         // per-token acceptance bins (decay old counts a little so the estimates follow the text)
-        auto upd = [&](Spec2::Bin& b) { b.acc = 0.98 * b.acc + n_acc; b.dr = 0.98 * b.dr + std::min(K, n_acc + 1); };
+        auto upd = [&](Spec2::Bin& b) { b.acc = 0.98 * b.acc + n_acc; b.dr = 0.98 * b.dr + std::min(K_prim, n_acc + 1); };
         if (src == 0) upd(S.pb[bin]);
         else if (src == 1) upd(S.lb[bin]);
         else {
+            const int prim_acc = (sib_hit && path[1] != 1) ? 0 : ((sib_hit && n_acc >= 2 && path[2] != 2) ? 1 : n_acc);
             for (int k = 0; k < S.last_mtp_len; ++k) {
-                if (k > n_acc) break;
+                if (k > prim_acc) break;
                 Spec2::Bin& b = S.mp[k == 0 ? 0 : 1][S.last_b[k]];
-                b.acc = 0.98 * b.acc + (k < n_acc ? 1 : 0);
+                b.acc = 0.98 * b.acc + (k < prim_acc ? 1 : 0);
                 b.dr = 0.98 * b.dr + 1;
+                ++S.diag_dr[k];
+                if (k < prim_acc) {
+                    ++S.diag_acc[k]; ++S.diag_top2[k]; ++S.diag_top4[k];
+                } else {
+                    const int tgt = am[k];
+                    if (tgt == S.last_top4[k][1]) { ++S.diag_top2[k]; ++S.diag_top4[k]; }
+                    else if (tgt == S.last_top4[k][2] || tgt == S.last_top4[k][3]) { ++S.diag_top4[k]; }
+                    if (tgt >= 0 && tgt < (int)e.mtp.in_sub.size() && e.mtp.in_sub[(size_t)tgt] == 0) ++S.diag_oov[k];
+                }
             }
             // MTP cycle rate against plain (draft time included)
             const double cyc_ms = ms + S.mtp_draft_ms;
@@ -744,17 +874,15 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     if (have_mtp && !emitted.empty()) e.mtp_note_tokens(emitted.data(), (int)emitted.size());
     if (S.pcur < 0) S.realign();
     // feed back: the trunk consumed y_cur + n_acc drafts; the hidden of the last consumed row is the next h_prev.
-    // When n_acc > 0 and decoding continues, batch [chain[0..n_acc-1], bonus] into ONE mtp_kv_only call with save_last_anchor=true
-    // so Pass 1 of the next cycle reuses (u0_anchor, x_attn_anchor) via g_reuse with zero redundant W_e/W_h/wk/wv work!
     if (have_mtp) {
         CK(cudaMemcpyAsync(m.h_prev, e.d_final_h + (size_t)n_acc * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, e.st));
         if (n_acc > 0 && !stop && (int)emitted.size() < budget) {
             int kt[8];
-            for (int j = 0; j < n_acc; ++j) kt[j] = chain[(size_t)j];
-            kt[n_acc] = am[n_acc];
+            for (int j = 0; j < n_acc; ++j) kt[j] = acc_toks[(size_t)j];
+            kt[n_acc] = bonus_tok;
             mtp_kv_only(e, kt, e.d_final_h, n_acc + 1, /*save_last_anchor=*/true);
         } else {
-            if (n_acc > 0) mtp_kv_only(e, chain.data(), e.d_final_h, n_acc, /*save_last_anchor=*/false);
+            if (n_acc > 0) mtp_kv_only(e, acc_toks.data(), e.d_final_h, n_acc, /*save_last_anchor=*/false);
             m.anchor_ready = false;
         }
     }

@@ -3126,7 +3126,7 @@ k_mqa_attn_mqa16(const __nv_bfloat16* __restrict__ q,
                  __nv_bfloat16* __restrict__ direct_out,
                  float* __restrict__ partial_out,
                  float* __restrict__ partial_ml,
-                 int pos_start, int n_heads, int n_splits) {
+                 int pos_start, int n_heads, int n_splits, uint64_t tree_anc = 0) {
     const int n_hg = n_heads >> 4; // 1 for Nano-95B (16h), 2 for Flash-422B (32h)
     const int t    = blockIdx.x / n_hg;
     const int hg   = blockIdx.x % n_hg;
@@ -3190,6 +3190,7 @@ k_mqa_attn_mqa16(const __nv_bfloat16* __restrict__ q,
         for (int tk = 0; tk < cnt; ++tk) {
             int pos = sp_row ? __ldg(sp_row + base + tk) : (base + tk);
             if (pos < 0) continue;
+            if (tree_anc && pos >= pos_start && !((((uint32_t)(tree_anc >> (t * 8))) >> (pos - pos_start)) & 1u)) continue;
             float kv[8];
             d_unpack_smem_kv8<KV>(s_k[tk], lane, kv);
             float dot = q0 * kv[0] + q1 * kv[1]
@@ -3268,7 +3269,7 @@ __global__ void k_mqa_attn_split(const __nv_bfloat16* __restrict__ q,
                                  int topk,
                                  float* __restrict__ partial_out,
                                  float* __restrict__ partial_ml,
-                                 int pos_start, int n_heads, int n_splits) {
+                                 int pos_start, int n_heads, int n_splits, uint64_t tree_anc = 0) {
     const int th    = blockIdx.x;
     const int sp    = blockIdx.y;
     const int t     = th / n_heads;
@@ -3513,7 +3514,8 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       cudaStream_t stream,
                       uint8_t* out_act_q8,
                       NcKvType kv_type,
-                      bool use_tc) {
+                      bool use_tc,
+                      uint64_t tree_anc) {
     int max_kv = sparse_idx ? topk : (pos_start + T);
     const int K_tot = n_heads * head_dim;
 #if !defined(STRATA_USE_HIP)
@@ -3555,15 +3557,15 @@ void nc_mqa_attention(const __nv_bfloat16* q,
         if (kv_type == NcKvType::BF16) {
             k_mqa_attn_mqa16<NcKvType::BF16><<<grid, 512, 0, stream>>>(
                 q, k_cache, v_cache, sparse_idx, topk,
-                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
+                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits, tree_anc);
         } else if (kv_type == NcKvType::Q8_0) {
             k_mqa_attn_mqa16<NcKvType::Q8_0><<<grid, 512, 0, stream>>>(
                 q, k_cache, v_cache, sparse_idx, topk,
-                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
+                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits, tree_anc);
         } else {
             k_mqa_attn_mqa16<NcKvType::Q4_0><<<grid, 512, 0, stream>>>(
                 q, k_cache, v_cache, sparse_idx, topk,
-                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
+                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits, tree_anc);
         }
         if (n_splits > 1) {
             const bool fuse_q8 = (out_act_q8 != nullptr && T == 1);

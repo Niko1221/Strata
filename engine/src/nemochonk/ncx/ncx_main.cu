@@ -1612,6 +1612,25 @@ struct Engine {
 
     // ---- DMTP-5 speculative drafting (ncx_dmtp.inc) ----
     bool record_hist = false;
+    uint64_t tree_parent = 0;
+    uint64_t tree_anc = 0;
+    void compact_tree_kv(const int* path, int n_keep, int pos0) {
+        const size_t kv_row_bytes = (kv_type == NcKvType::BF16) ? (size_t)ATT_HD * 2
+                                  : ((kv_type == NcKvType::Q8_0) ? (size_t)(ATT_HD / 32) * 34 : (size_t)(ATT_HD / 32) * 18);
+        const size_t ik_row_bytes = (size_t)IDX_HD * 2;
+        for (int j = 1; j < n_keep; ++j) {
+            if (path[j] == j) continue;
+            const size_t src = (size_t)(pos0 + path[j]);
+            const size_t dst = (size_t)(pos0 + j);
+            for (auto& l : L) {
+                if (l.mixer != 2) continue;
+                CK(cudaMemcpyAsync((uint8_t*)l.dsa.kc + dst * kv_row_bytes, (uint8_t*)l.dsa.kc + src * kv_row_bytes, kv_row_bytes, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync((uint8_t*)l.dsa.vc + dst * kv_row_bytes, (uint8_t*)l.dsa.vc + src * kv_row_bytes, kv_row_bytes, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync((uint8_t*)l.dsa.ikc + dst * ik_row_bytes, (uint8_t*)l.dsa.ikc + src * ik_row_bytes, ik_row_bytes, cudaMemcpyDeviceToDevice, st));
+            }
+            CK(cudaMemcpyAsync(d_final_h + (size_t)j * H, d_final_h + (size_t)path[j] * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, st));
+        }
+    }
     std::function<void(int, int)> tap_cb;  // debug (ncx ident): called after each layer of an eager forward with (layer index, rows)
     bool overlap_in_graphs = false;  // the mixer on a 2nd stream inside the captured graphs of FULL mode: follows acfg.shortcut_overlap (sp-trunk: md5-identical to the 1-stream graphs); NCX_OVERLAP_GRAPH=0/1 overrides
     bool cpu_experts_on = true;  // false = pool misses are fetched and computed on the GPU only
@@ -4920,7 +4939,7 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
         run_in(g.ver_fused);
         pmark("g_in");
         ncx::GdpCommitDesc desc{g.ver_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm};
-        ncx::launch_gdp_verify_ro(desc, g.o_norm, d_gdp_o, d_gdp_onorm, T, GDP_HEADS, -1e30f, EPS, st);
+        ncx::launch_gdp_verify_ro(desc, g.o_norm, d_gdp_o, d_gdp_onorm, T, GDP_HEADS, -1e30f, EPS, st, tree_parent);
         pmark("g_ver_ro");
         if (skip_wo) return;
         qlin(g.wo, d_gdp_onorm, T, d_mixer);
@@ -5056,7 +5075,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             std::exit(2);
         }
         nc_mqa_attention(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
-                         kv_type, nc_device_sm_version(0) >= 80);
+                         kv_type, nc_device_sm_version(0) >= 80, tree_anc);
     }
     pmark("dsa_mqa");
     if (sub_cb) sub_cb("dsa_o", d_dsa_o, (size_t)T * ATT_HEADS * ATT_HD * 2);

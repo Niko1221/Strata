@@ -806,7 +806,7 @@ __global__ void __launch_bounds__(512) k_mtp_proxy_rescore(
     __shared__ int32_t s_best_tok;
     __shared__ int32_t s_best_row;
 
-    // Each lane holds up to 10 strided candidates from the warp's stripe (1040*4 / 512 = 8.125 -> <= 9 per lane)
+    // Each lane holds up to 18 strided candidates from the warp's stripe (2064*4 / 512 = 16.125 -> <= 17 per lane)
     float lv[10];
     int32_t lr[10];
     int nloc = 0;
@@ -1047,11 +1047,36 @@ __global__ void __launch_bounds__(512) k_mtp_proxy_rescore(
         for (int c = 0; c < n_cand; ++c) {
             z_tot += __expf(s_exact[c] - best_ex) - __expf(s_cval[c] - best_ex);
         }
-        const float prob = 1.0f / fmaxf(1.0f, z_tot);
+        const float inv_z = 1.0f / fmaxf(1.0f, z_tot);
+        const float prob = inv_z;
         d_out->tok = s_best_tok;
         d_out->prob = prob;
         d_out->logit = best_ex;
         d_out->row = s_best_row;
+        int top_idx[4] = {-1, -1, -1, -1};
+        float top_val[4] = {-3.4e38f, -3.4e38f, -3.4e38f, -3.4e38f};
+        for (int c = 0; c < n_cand; ++c) {
+            const float v = s_exact[c];
+            if (v > top_val[3]) {
+                int pos = 3;
+                while (pos > 0 && v > top_val[pos - 1]) {
+                    top_val[pos] = top_val[pos - 1];
+                    top_idx[pos] = top_idx[pos - 1];
+                    --pos;
+                }
+                top_val[pos] = v;
+                top_idx[pos] = c;
+            }
+        }
+        for (int k = 0; k < 4; ++k) {
+            if (top_idx[k] >= 0) {
+                d_out->top_tok[k] = d_dvocab[s_crow[top_idx[k]]];
+                d_out->top_prob[k] = __expf(top_val[k] - best_ex) * inv_z;
+            } else {
+                d_out->top_tok[k] = -1;
+                d_out->top_prob[k] = 0.0f;
+            }
+        }
     }
 }
 
