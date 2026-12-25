@@ -144,16 +144,15 @@ void host_wait_at_least(const unsigned* flag, unsigned seq) {
     }
 }
 
-// part p of np of `whole` (a multiple of 128) in 128-blocks, as even as they go (whole / 128 % np parts a block more:
-// those from part rot on, cyclically - so a group's layers, each its own rot, even out what each member holds):
-// tensor parallel's columns of an FFN or of the head - an even split is what whole / np gave before
-void split128(int whole, int np, int p, int& off, int& n, int rot = 0) {
-    const int b = whole / 128, q = b / np, r = b % np;
+// Distribute whole blocks, rotating the remainder across layers. The default block is 128.
+// Experimental GGUF TP4 uses 256 for both shared and routed experts.
+void split128(int whole, int np, int p, int& off, int& n, int rot = 0, int block = 128) {
+    const int b = whole / block, q = b / np, r = b % np;
     auto blocks = [&](int i) { return q + (((i - rot) % np + np) % np < r ? 1 : 0); };
     int at = 0;
     for (int i = 0; i < p; ++i) at += blocks(i);
-    off = 128 * at;
-    n = 128 * blocks(p);
+    off = block * at;
+    n = block * blocks(p);
 }
 
 std::string read_file(const std::string& p) {
@@ -1281,6 +1280,7 @@ struct Model::Impl {
     std::vector<Src> srcs;
     std::vector<Group> groups;
     std::vector<std::unique_ptr<Worker>> workers;   // threads mode: one per device
+    bool uneven4 = false;             // opt-in for 9 aligned GGUF FFN blocks on four GPUs
     bool par = false;                 // threads mode (the windows: decode)
     mutable int all_gfx12 = -1;       // rdna4(): -1 not asked yet
     // Every GPU the engine uses is a gfx1200 / gfx1201 (RDNA4: R9700, RX 9000) in a HIP build.  The DeepSeek engine's share-based defaults (the small
@@ -2317,7 +2317,7 @@ struct Model::Impl {
     }
     // a dense matrix in a ggml block type (x3::Mat fmt kFmtGG, row = k / 256 blocks): whole, or part of its rows / inputs
     bool mat_gg(Dev& d, const std::string& pre, const Tensor& t, int ggt, x3::Mat& m, std::string& err, size_t* acct, int part,
-                int np, bool cols) {
+                int np, bool cols, int rot) {
         if (t.shape.size() != 2 || t.shape[1] % 256 != 0) {
             err = pre + ": a " + t.dtype + " tensor that is not a matrix of whole blocks";
             return false;
@@ -2330,17 +2330,22 @@ struct Model::Impl {
             return false;
         }
         if (np > 1) {
-            const int whole = cols ? n : k, wd = whole / np;
+            const int whole = cols ? n : k;
+            int wd = whole / np, start = part * wd;
+            if (uneven4 && np == 4 && pre.find(".ffn.shared_experts.") != std::string::npos) {
+                if (whole != g.ff) { err = pre + ": unexpected shared FFN width"; return false; }
+                split128(whole, np, part, start, wd, rot, 256);
+            }
             if (whole % np != 0 || wd % (cols ? 1 : 256) != 0) {
                 err = pre + ": " + std::to_string(whole) + (cols ? " outputs" : " inputs") + " do not split in " + std::to_string(np) + " parts";
                 return false;
             }
             std::vector<uint8_t> p;
             if (cols) {
-                p.assign(w.begin() + (long) ((size_t) part * wd * rb), w.begin() + (long) ((size_t) (part + 1) * wd * rb));
+                p.assign(w.begin() + (long) ((size_t) start * rb), w.begin() + (long) ((size_t) (start + wd) * rb));
                 n = wd;
             } else {
-                const size_t pb = (size_t) (wd / 256) * bb, off = (size_t) (part * wd / 256) * bb;
+                const size_t pb = (size_t) (wd / 256) * bb, off = (size_t) (start / 256) * bb;
                 p.resize((size_t) n * pb);
                 for (size_t r = 0; r < (size_t) n; ++r) std::memcpy(p.data() + r * pb, w.data() + r * rb + off, pb);
                 k = wd;
@@ -2364,11 +2369,11 @@ struct Model::Impl {
     // columns (outputs: a range of its rows) or of its rows (inputs: a range of each row, whole Q8_0 blocks) - a
     // standalone [n][k] matrix
     bool mat_bf16(Dev& d, const std::string& pre, const Tensor& t, x3::Mat& m, std::string& err, size_t* acct, int part,
-                  int np, bool cols) {
+                  int np, bool cols, int rot) {
         const bool q8 = t.dtype == "Q8_0";
         // a ggml K-quant dense matrix (Q4_K / Q5_K / Q6_K: 256 values a block; the GEMV path of ds4_iq)
         const int ggt = (t.dtype == "Q4_K" || t.dtype == "Q5_K" || t.dtype == "Q6_K") ? gg_type_of(t.dtype) : -1;
-        if (ggt > 0) return mat_gg(d, pre, t, ggt, m, err, acct, part, np, cols);
+        if (ggt > 0) return mat_gg(d, pre, t, ggt, m, err, acct, part, np, cols, rot);
         if (t.shape.size() != 2 || (q8 && t.shape[1] % 32 != 0)) {
             err = pre + ": a " + t.dtype + " tensor that is not a matrix";
             return false;
@@ -2382,7 +2387,12 @@ struct Model::Impl {
             return false;
         }
         if (np > 1) {
-            const int whole = cols ? n : k, wd = whole / np;
+            const int whole = cols ? n : k;
+            int wd = whole / np, start = part * wd;
+            if (uneven4 && np == 4 && pre.find(".ffn.shared_experts.") != std::string::npos) {
+                if (whole != g.ff) { err = pre + ": unexpected shared FFN width"; return false; }
+                split128(whole, np, part, start, wd, rot, 256);
+            }
             if (whole % np != 0 || wd % (q8 ? 32 : 8) != 0) {
                 err = pre + ": " + std::to_string(whole) + (cols ? " outputs" : " inputs") + " do not split in " +
                       std::to_string(np) + " parts";
@@ -2391,13 +2401,13 @@ struct Model::Impl {
             const size_t rb = bytes_of((size_t) k);
             std::vector<uint8_t> p;
             if (cols) {
-                p.assign(w.begin() + (long) ((size_t) part * wd * rb), w.begin() + (long) ((size_t) (part + 1) * wd * rb));
+                p.assign(w.begin() + (long) ((size_t) start * rb), w.begin() + (long) ((size_t) (start + wd) * rb));
                 n = wd;
             } else {
                 const size_t pb = bytes_of((size_t) wd);
                 p.resize((size_t) n * pb);
                 for (size_t r = 0; r < (size_t) n; ++r)
-                    std::memcpy(p.data() + r * pb, w.data() + r * rb + bytes_of((size_t) part * wd), pb);
+                    std::memcpy(p.data() + r * pb, w.data() + r * rb + bytes_of((size_t) start), pb);
                 k = wd;
             }
             w.swap(p);
@@ -2427,11 +2437,11 @@ struct Model::Impl {
     // an EXL3 matrix onto the device: whole, or (np > 1) part `part` of its columns (cols) or of its rows - a standalone
     // matrix of its own (the rotations' 128-blocks stay whole)
     // (rot: split128's - an EXL3 matrix's uneven 128-block shares going round the members; a GGUF's BF16 / Q8_0 matrix
-    // splits evenly, its groups only as wide as that goes)
+    // splits evenly except for the rotating shared FFN in experimental TP4)
     bool mat(Dev& d, const std::string& pre, x3::Mat& m, std::string& err, size_t* acct, int part = 0, int np = 1,
              bool cols = true, int rot = 0) {
         if (const Tensor* tw = pk.get(pre + ".weight"); tw != nullptr && (tw->dtype == "BF16" || tw->dtype == "Q8_0" || tw->dtype == "Q4_K" || tw->dtype == "Q5_K" || tw->dtype == "Q6_K"))
-            return mat_bf16(d, pre, *tw, m, err, acct, part, np, cols);
+            return mat_bf16(d, pre, *tw, m, err, acct, part, np, cols, rot);
         const Tensor* tr = pk.get(pre + ".trellis");
         const Tensor* su = pk.get(pre + ".suh");
         const Tensor* sv = pk.get(pre + ".svh");
@@ -2779,8 +2789,7 @@ struct Model::Impl {
                 std::memcpy(ram_part[(size_t) s][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r], blob + l.lay.trellis[r] + (size_t) X * nb, nb);
         }
     }
-    // expert e (from the file) -> its blob; and member m of nm's part of a blob (gate / up rows [m n_ff / nm, ..), down
-    // inputs of the same range: in each row the blocks [m n_ff / nm / 32, ..)) and back
+    // GGUF expert slices use each member's actual FFN offset and width.
     bool read_mx(const Layer& l, int e, uint8_t* blob) const {   // (from its RAM-tier slot or copy when it has one)
         if (!l.ram.empty() && l.ram[(size_t) e] >= 0) {
             if (copy_mode) ram_to_blob(l, l.ram[(size_t) e], blob);
@@ -2797,24 +2806,28 @@ struct Model::Impl {
         return true;
     }
     void mx_blob_to_half(const Layer& l, const uint8_t* blob, int m, uint8_t* dst) const {
-        const int ffh = g.ff / l.nm;
+        const Layer& shard = member(l, m);
+        const int ffh = shard.ffn;
+        const size_t down_start = gg::type_row_bytes(gg::expert_type(l.lay, 2), shard.ff0);
         const size_t gr = gg::type_row_bytes(gg::expert_type(l.lay, 0), g.dim),
                      dr = gg::type_row_bytes(gg::expert_type(l.lay, 2), g.ff),
                      dh = gg::type_row_bytes(gg::expert_type(l.lay, 2), ffh);
         for (int r = 0; r < 2; ++r)
-            std::memcpy(dst + l.hlay.trellis[r], blob + l.lay.trellis[r] + (size_t) m * ffh * gr, (size_t) ffh * gr);
+            std::memcpy(dst + shard.hlay.trellis[r], blob + l.lay.trellis[r] + (size_t) shard.ff0 * gr, (size_t) ffh * gr);
         for (size_t row = 0; row < (size_t) g.dim; ++row)
-            std::memcpy(dst + l.hlay.trellis[2] + row * dh, blob + l.lay.trellis[2] + row * dr + (size_t) m * dh, dh);
+            std::memcpy(dst + shard.hlay.trellis[2] + row * dh, blob + l.lay.trellis[2] + row * dr + down_start, dh);
     }
     void mx_half_to_blob(const Layer& l, const uint8_t* src, int m, uint8_t* blob) const {
-        const int ffh = g.ff / l.nm;
+        const Layer& shard = member(l, m);
+        const int ffh = shard.ffn;
+        const size_t down_start = gg::type_row_bytes(gg::expert_type(l.lay, 2), shard.ff0);
         const size_t gr = gg::type_row_bytes(gg::expert_type(l.lay, 0), g.dim),
                      dr = gg::type_row_bytes(gg::expert_type(l.lay, 2), g.ff),
                      dh = gg::type_row_bytes(gg::expert_type(l.lay, 2), ffh);
         for (int r = 0; r < 2; ++r)
-            std::memcpy(blob + l.lay.trellis[r] + (size_t) m * ffh * gr, src + l.hlay.trellis[r], (size_t) ffh * gr);
+            std::memcpy(blob + l.lay.trellis[r] + (size_t) shard.ff0 * gr, src + shard.hlay.trellis[r], (size_t) ffh * gr);
         for (size_t row = 0; row < (size_t) g.dim; ++row)
-            std::memcpy(blob + l.lay.trellis[2] + row * dr + (size_t) m * dh, src + l.hlay.trellis[2] + row * dh, dh);
+            std::memcpy(blob + l.lay.trellis[2] + row * dr + down_start, src + shard.hlay.trellis[2] + row * dh, dh);
     }
 
     bool expert_layout(Layer& l, std::string& err) {
@@ -3040,7 +3053,7 @@ struct Model::Impl {
             }
             cudaSetDevice(devs[0].id);
         }
-        // the groups' width: o.tp, less while the experts' blocks do not split in it (a member takes n_ff / tp of each
+        // By default, narrow TP until the experts split evenly (each member takes n_ff / tp of each
         // expert: the down's inputs in whole blocks - a GGUF's 256-value types split n_ff 2304 in 1, 3 or 9 parts)
         int tp = o.tp;
         if (pk.gguf && tp > 1) {
@@ -3053,7 +3066,13 @@ struct Model::Impl {
                 const int ty = gg_type_of(kv.second.dtype);
                 if (ty >= 0) blk = std::max(blk, ty == gg::kTypeMXFP4 ? gg::type_block(ty) : std::max(256, gg::type_block(ty)));
             }
-            while (tp > 1 && (g.ff % tp != 0 || (g.ff / tp) % blk != 0 || (g.ff / tp) % (std::getenv("DS4_TP_ALIGN") ? std::atoi(std::getenv("DS4_TP_ALIGN")) : 128) != 0 || g.heads % tp != 0 ||
+            const char* request4 = std::getenv("DS4_UNEVEN_TP4");
+            uneven4 = request4 && std::string(request4) == "1" && tp == 4 && devs.size() == 4 &&
+                      g.ff == 2304 && blk == 256 && g.heads % 4 == 0 && g.o_groups % 4 == 0 &&
+                      !std::getenv("DS4_TP_ALIGN") && o.gpu_mode == "split";
+            if (uneven4)
+                std::fprintf(stderr, "ds4: experimental TP4, rotating 3+2+2+2 whole 256-value blocks\n");
+            while (!uneven4 && tp > 1 && (g.ff % tp != 0 || (g.ff / tp) % blk != 0 || (g.ff / tp) % (std::getenv("DS4_TP_ALIGN") ? std::atoi(std::getenv("DS4_TP_ALIGN")) : 128) != 0 || g.heads % tp != 0 ||
                               g.o_groups % tp != 0))
                 --tp;
             if (tp != o.tp)
@@ -3480,9 +3499,7 @@ struct Model::Impl {
                 c.dev = groups[(size_t) l.grp].mem[(size_t) m];
                 l.mates.push_back(std::move(c));
             }
-            // each member's FFN columns and its part of an expert's layout: an EXL3 expert's in whole 128-blocks, as even
-            // as they go (split128, the odd blocks going round the members layer by layer); a GGUF's in even shares (its
-            // groups are only as wide as its experts' blocks split evenly: mx_blob_to_half's n_ff / nm)
+            // Rotate whole blocks for EXL3 and opt-in TP4 GGUF. Keep equal GGUF shares otherwise.
             const bool gguf_x = l.lay.fmt == gg::kFmtMXFP4;
             for (int m = 0; m < l.nm; ++m) {
                 Layer& x = member(l, m);
@@ -3491,7 +3508,9 @@ struct Model::Impl {
                 x.ah0 = ha < 0 ? 0 : ha * x.ahn;
                 x.ogn = ha < 0 ? 0 : g.o_groups / na;
                 x.og0 = ha < 0 ? 0 : ha * x.ogn;
-                if (gguf_x) {
+                if (gguf_x && uneven4 && l.nm == 4) {
+                    split128(g.ff, l.nm, m, x.ff0, x.ffn, l.il % l.nm, 256);
+                } else if (gguf_x) {
                     x.ffn = g.ff / l.nm;
                     x.ff0 = m * x.ffn;
                 } else
@@ -4007,7 +4026,7 @@ struct Model::Impl {
                                 if (member(l, m).dev == (int) di) {
                                     // (a group's members: each its share of the down's blocks in every row)
                                     fl = fl && l.lay.fmt == gg::kFmtMXFP4 &&
-                                         (l.nm == 1 || (flow_tp && (g.ff / l.nm) %
+                                         (l.nm == 1 || (flow_tp && member(l, m).ffn %
                                                         std::max(1, gg::type_block(gg::expert_type(l.lay, 2))) == 0));
                                     n_exp_max = std::max(n_exp_max, l.n_exp);
                                 }
@@ -4359,7 +4378,7 @@ struct Model::Impl {
     void chunk_dims(Chunk& c, int nm) const {
         const int NHL = g.heads / head_members(nm), HQ = NHL * g.hd, OG = g.o_groups / head_members(nm);
         int FF = 0, ff0_ = 0;
-        split128(g.ff, nm, 0, ff0_, FF);
+        split128(g.ff, nm, 0, ff0_, FF, 0, uneven4 && nm == 4 ? 256 : 128);
         c.HQ = HQ, c.OG = OG, c.FF = FF;
         c.A = std::max(64, (int) (((size_t) 8 << 20) / (size_t) HQ) / 64 * 64);
         const TightVramProfile tp_ai = tight_prof();
@@ -4713,14 +4732,16 @@ struct Model::Impl {
                         ok = ok && cudaMemcpyAsync(dst + l.lay.trellis[r], mat_r(r), mx_part_bytes(l, r),
                                                    cudaMemcpyHostToDevice, cs) == cudaSuccess;
             } else {
-                const int ffh = g.ff / l.nm;
+                const Layer& shard = member(l, m);
+                const int ffh = shard.ffn;
+                const size_t down_start = gg::type_row_bytes(gg::expert_type(l.lay, 2), shard.ff0);
                 const size_t gr = gg::type_row_bytes(gg::expert_type(l.lay, 0), g.dim),
                              dr = gg::type_row_bytes(gg::expert_type(l.lay, 2), g.ff),
                              dh = gg::type_row_bytes(gg::expert_type(l.lay, 2), ffh);
                 for (int r = 0; r < 2; ++r)
-                    ok = ok && cudaMemcpyAsync(dst + l.hlay.trellis[r], mat_r(r) + (size_t) m * ffh * gr,
+                    ok = ok && cudaMemcpyAsync(dst + shard.hlay.trellis[r], mat_r(r) + (size_t) shard.ff0 * gr,
                                                (size_t) ffh * gr, cudaMemcpyHostToDevice, cs) == cudaSuccess;
-                ok = ok && cudaMemcpy2DAsync(dst + l.hlay.trellis[2], dh, mat_r(2) + (size_t) m * dh, dr, dh,
+                ok = ok && cudaMemcpy2DAsync(dst + shard.hlay.trellis[2], dh, mat_r(2) + down_start, dr, dh,
                                              (size_t) g.dim, cudaMemcpyHostToDevice, cs) == cudaSuccess;
             }
             if (!ok) err = "streaming layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed";
@@ -4949,15 +4970,13 @@ struct Model::Impl {
     }
     size_t flow_stride() const { return flow_region(0) + flow_region(1) + flow_region(2); }
     static Chunk::Item& fit(Chunk& c, size_t i) { return c.items[i - c.base]; }
-    // what member m of l's group reads of matrix r of an expert: gate / up its rows [m n_ff / nm, ..) - one run, from
-    // this offset in the matrix, this long; the down the whole matrix (its part, the blocks [m n_ff / nm / 32, ..) of
-    // every row, is DMA'd out of it row by row); alone (nm 1) every matrix whole
+    // Gate/up use member-specific row ranges. Down is sliced per row after reading.
     size_t mx_read_off(const Layer& l, int m, int r) const {
-        return r < 2 && l.nm > 1 ? (size_t) m * (size_t) (g.ff / l.nm) * gg::type_row_bytes(gg::expert_type(l.lay, r), g.dim)
+        return r < 2 && l.nm > 1 ? (size_t) member(l, m).ff0 * gg::type_row_bytes(gg::expert_type(l.lay, r), g.dim)
                                  : 0;
     }
-    size_t mx_read_len(const Layer& l, int r) const {
-        return r < 2 && l.nm > 1 ? (size_t) (g.ff / l.nm) * gg::type_row_bytes(gg::expert_type(l.lay, r), g.dim)
+    size_t mx_read_len(const Layer& l, int m, int r) const {
+        return r < 2 && l.nm > 1 ? (size_t) member(l, m).ffn * gg::type_row_bytes(gg::expert_type(l.lay, r), g.dim)
                                  : mx_part_bytes(l, r);
     }
     // the device's member index in L0's group (0 alone)
@@ -5236,7 +5255,7 @@ struct Model::Impl {
                     j.fd = pf != os::kBadFd ? pf : pk.fds[(size_t) l.mx_file[r]];
                     j.dfd = pk.dfds.empty() || c.buffered ? os::kBadFd : pk.dfds[(size_t) l.mx_file[r]];
                     j.off = l.mx_off[r] + (uint64_t) it.e * l.mx_stride[r] + mx_read_off(l, it.mi, r);
-                    j.len = mx_read_len(l, r);
+                    j.len = mx_read_len(l, it.mi, r);
                     j.dst = sb;
                     j.left = &it.left;
                     j.bad = &it.bad;
@@ -5269,7 +5288,8 @@ struct Model::Impl {
             if (c.n_dma >= R) CK(cudaStreamWaitEvent(c.cs, c.ring_free[r], 0));
             const Layer& l = L[(size_t) it.il];
             uint8_t* dst = c.ring + r * c.ring_stride;
-            const x3::ExpertLayout& lay = l.nm > 1 ? l.hlay : l.lay;
+            const Layer& shard = member(l, it.mi);
+            const x3::ExpertLayout& lay = l.nm > 1 ? shard.hlay : l.lay;
             if (it.direct) {   // (already in the slot)
                 CK(cudaEventRecord(c.ring_fill[r], c.cs));
                 c.stream_bytes += (double) unit(l);
@@ -5277,11 +5297,11 @@ struct Model::Impl {
                 continue;
             }
             for (int p = 0; p < 2; ++p)
-                CK(cudaMemcpyAsync(dst + lay.trellis[p], it.src[p], mx_read_len(l, p), cudaMemcpyHostToDevice, c.cs));
+                CK(cudaMemcpyAsync(dst + lay.trellis[p], it.src[p], mx_read_len(l, it.mi, p), cudaMemcpyHostToDevice, c.cs));
             if (l.nm > 1) {   // (the down's part: in each of its rows the member's blocks)
                 const int t2 = gg::expert_type(l.lay, 2);
-                const size_t dr = gg::type_row_bytes(t2, g.ff), dh = gg::type_row_bytes(t2, g.ff / l.nm);
-                CK(cudaMemcpy2DAsync(dst + lay.trellis[2], dh, it.src[2] + (size_t) it.mi * dh, dr, dh, (size_t) g.dim,
+                const size_t dr = gg::type_row_bytes(t2, g.ff), dh = gg::type_row_bytes(t2, shard.ffn);
+                CK(cudaMemcpy2DAsync(dst + lay.trellis[2], dh, it.src[2] + gg::type_row_bytes(t2, shard.ff0), dr, dh, (size_t) g.dim,
                                      cudaMemcpyHostToDevice, c.cs));
             } else
                 CK(cudaMemcpyAsync(dst + lay.trellis[2], it.src[2], mx_part_bytes(l, 2), cudaMemcpyHostToDevice, c.cs));
@@ -6222,8 +6242,8 @@ struct Model::Impl {
                         const Layer& x = member(l, m);
                         cudaSetDevice(devs[(size_t) x.dev].id);
                         if (l.nm > 1) blob_to_half(l, stage, m, stage2);
-                        ok = cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(l)), l.nm > 1 ? stage2 : stage,
-                                        unit(l), cudaMemcpyHostToDevice) == cudaSuccess;
+                        ok = cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)), l.nm > 1 ? stage2 : stage,
+                                        unit(x), cudaMemcpyHostToDevice) == cudaSuccess;
                     }
                     if (!ok) {
                         std::lock_guard<std::mutex> lk(emu);
@@ -14087,10 +14107,11 @@ struct Model::Impl {
 
     int head_nm() const { return (int) groups[(size_t) devs[(size_t) head_dev].grp].mem.size(); }
     // the head's columns on member mi of its group of nm: an EXL3 head's split128 of the vocabulary (mat's), a GGUF's
-    // BF16 / Q8_0 head's even shares (mat_bf16's) - head_share's, its gather's and the markov steps' rows
+    // BF16 / Q8_0 / K-quant head's even shares (mat_bf16 and mat_gg) - head_share's, its gather's and the markov steps' rows
     void head_cols(int nm, int mi, int& v0, int& vn) const {
         const Tensor* tw = pk.get("head.weight");
-        if (tw != nullptr && (tw->dtype == "BF16" || tw->dtype == "Q8_0")) {
+        if (tw != nullptr && (tw->dtype == "BF16" || tw->dtype == "Q8_0" ||
+                              tw->dtype == "Q4_K" || tw->dtype == "Q5_K" || tw->dtype == "Q6_K")) {
             vn = g.vocab / nm;
             v0 = mi * vn;
         } else
