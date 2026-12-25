@@ -8202,8 +8202,8 @@ struct InkCudaRunner {
         fr_act(d_kv_desc_arr); fr_act(d_sconv_pool_arr); fr_act(d_acc_path);
         fr_act(d_x_bf16); fr_act(d_w_scratch); fr(d_logits); fr_act(d_xq8); fr_act(d_xs8);
         fr_act(d_dot_hat); fr_act(d_h_norm2); fr_act(d_max_lb); fr_act(d_cand_ids); fr_act(d_cand_cnt); fr_act(d_argmax);
-        fr_act(d_tok_ids); fr_act(d_slots); fr_act(d_pos); fr_act(d_is_img); fr_act(d_img_emb); fr_act(d_sconv_lag); fr_act(d_tree_anc); fr_act(d_tree_dep);
-        fr(d_rtx_qkv_pool); fr(d_rtx_ctrl_pool); fr(d_rtx_rel_proj_pool); fr(d_tree_anc32);
+        fr_act(d_tok_ids); fr_act(d_slots); fr_act(d_pos); fr_act(d_is_img); fr_act(d_img_emb); fr_act(d_sconv_lag); fr_act(d_tree_anc); fr_act(d_tree_dep); fr_act(d_tree_anc32);
+        fr(d_rtx_qkv_pool); fr(d_rtx_ctrl_pool); fr(d_rtx_rel_proj_pool);
         if (h_meta_pin) { cudaFreeHost(h_meta_pin); h_meta_pin = nullptr; }
         if (ev_p0) { cudaEventDestroy(ev_p0); ev_p0 = nullptr; }
         if (ev_p1) { cudaEventDestroy(ev_p1); ev_p1 = nullptr; }

@@ -1365,6 +1365,10 @@ public:
         if (!kv_park_io(false, slot, seq_len, parked->kv.data())) return false;
         prompt_ckpts_[slot] = std::move(parked->ck);
         parked->ck = PromptCkpt{};
+        if (slot == 0 && spec_tree_cfg_.enabled()) {
+            suffix_matcher_.reset();
+            cost_model_.reset_request();
+        }
         return restore_checkpoint(slot, seq_len, false);
     }
 
@@ -1917,6 +1921,13 @@ public:
                     }
                 }
             }
+            if (spec_tree_cfg_.enabled()) {
+                for (int k = 0; k < B; ++k) {
+                    if (dec_slots[k] == 0 && dec_pos[k] >= 0) {
+                        suffix_matcher_.sync_tokens(dec_pos[k], &dec_toks[k], 1);
+                    }
+                }
+            }
             if (want_ms) {
                 bspec_->ingest_taps_batched(*dspark_, dec_slots.data(), dec_pos.data(), nullptr, B, 1);
                 for (int k = 0; k < B; ++k) bspec_->record_slot_tokens(dec_slots[k], dec_pos[k], &dec_toks[k], 1);
@@ -2064,6 +2075,7 @@ public:
         int* out_drafted,
         std::string& /*err*/) {
         if (!initialized_ || model_.ls_active || !dspark_ || !dspark_->ready || slot != 0 || dspark_slot_ != 0) return 0;
+        if (!runner_->d_stage_k || !runner_->d_stage_v || !runner_->d_stage_sconv || !d_sconv_snap_) return 0;
         if (strata::core::ink_draft_plain_step(draft_hybrid_now(), anchor_pos, draft_forced_, dev_cc_)) return 0;
 
         const int max_nodes = std::min(spec_tree_cfg_.max_nodes(), std::min(runner_->tree_cap, kInkHybridMaxDraftNodes));
@@ -2140,6 +2152,10 @@ public:
 
         // 2. Fast M == 1 plain bypass (zero tree staging/commit overhead!)
         if (plan.M <= 1) {
+            if (sampled) {
+                strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+                    runner_->d_sconv_pool_arr, d_sconv_snap_, 0, runner_->max_slots, true);
+            }
             runner_->forward_seq(&anchor_tok, anchor_pos, 1, 0, true);
             int32_t tok_next = 0;
             if (!sampled) {
@@ -2148,7 +2164,12 @@ public:
                 runner_->head_logits_full(1);
                 INK_CK(topk_.run(runner_->d_logits, 1, V, runner_->st));
                 INK_CK(cudaStreamSynchronize(runner_->st));
-                if (topk_.h_fin[0] == 0) return 0;
+                if (topk_.h_fin[0] == 0) {
+                    strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+                        runner_->d_sconv_pool_arr, d_sconv_snap_, 0, runner_->max_slots, false);
+                    INK_CK(cudaStreamSynchronize(runner_->st));
+                    return 0;
+                }
                 float cvals[strata::ink::kTopkCand];
                 int32_t cids[strata::ink::kTopkCand];
                 for (int j = 0; j < strata::ink::kTopkCand; ++j) {
@@ -2158,7 +2179,7 @@ public:
                     cvals[j] = strata::ink::ink_topk_key_value(key);
                     cids[j] = id;
                 }
-                InkTreeSampleParams sp{temperature, top_k, top_p, min_p, rng_seed, static_cast<uint64_t>(anchor_pos)};
+                InkTreeSampleParams sp{temperature, top_k, top_p, min_p, rng_seed, rng_offset};
                 int32_t p1[1] = {0};
                 verify_tree_sampled_direct(plan, cvals, cids, strata::ink::kTopkCand, V, sp, 1, p1, &tok_next);
             }
@@ -2198,23 +2219,44 @@ public:
             runner_->head_argmax_exact(tr.M, target_next);
             n_emit = verify_tree_greedy(plan, target_next, emit_cap, path, out_emitted);
         } else {
-            runner_->head_logits_full(tr.M);
-            INK_CK(topk_.run(runner_->d_logits, tr.M, V, runner_->st));
-            INK_CK(cudaStreamSynchronize(runner_->st));
-            for (int r = 0; r < tr.M; ++r) {
-                if (topk_.h_fin[r] == 0) return 0;  // defer to ink_serve.h nonfinite handler without mutating state
-            }
             const size_t n_cand = (size_t)tr.M * strata::ink::kTopkCand;
             tree_cvals_.resize(n_cand);
             tree_cids_.resize(n_cand);
-            for (size_t idx = 0; idx < n_cand; ++idx) {
-                const uint64_t key = topk_.h_out[idx];
-                int32_t id = strata::ink::ink_topk_key_index(key);
-                if (id < 0 || id >= V) id = 0;
-                tree_cvals_[idx] = strata::ink::ink_topk_key_value(key);
-                tree_cids_[idx] = id;
+            if (model_.all_sf4_vram && tr.M > 4) {
+                for (int o0 = 0; o0 < tr.M; o0 += 4) {
+                    const int oc = std::min(4, tr.M - o0);
+                    runner_->head_logits_from(runner_->d_h_norm + (size_t)o0 * strata::ink::kInkHidden, oc);
+                    INK_CK(topk_.run(runner_->d_logits, oc, V, runner_->st));
+                    INK_CK(cudaStreamSynchronize(runner_->st));
+                    for (int r = 0; r < oc; ++r) {
+                        if (topk_.h_fin[r] == 0) return 0;
+                        const uint64_t* keys = topk_.h_out + (size_t)r * strata::ink::kTopkCand;
+                        const size_t row_off = (size_t)(o0 + r) * strata::ink::kTopkCand;
+                        for (int j = 0; j < strata::ink::kTopkCand; ++j) {
+                            const uint64_t key = keys[j];
+                            int32_t id = strata::ink::ink_topk_key_index(key);
+                            if (id < 0 || id >= V) id = 0;
+                            tree_cvals_[row_off + (size_t)j] = strata::ink::ink_topk_key_value(key);
+                            tree_cids_[row_off + (size_t)j] = id;
+                        }
+                    }
+                }
+            } else {
+                runner_->head_logits_full(tr.M);
+                INK_CK(topk_.run(runner_->d_logits, tr.M, V, runner_->st));
+                INK_CK(cudaStreamSynchronize(runner_->st));
+                for (int r = 0; r < tr.M; ++r) {
+                    if (topk_.h_fin[r] == 0) return 0;  // defer to ink_serve.h nonfinite handler without mutating state
+                }
+                for (size_t idx = 0; idx < n_cand; ++idx) {
+                    const uint64_t key = topk_.h_out[idx];
+                    int32_t id = strata::ink::ink_topk_key_index(key);
+                    if (id < 0 || id >= V) id = 0;
+                    tree_cvals_[idx] = strata::ink::ink_topk_key_value(key);
+                    tree_cids_[idx] = id;
+                }
             }
-            InkTreeSampleParams sp{temperature, top_k, top_p, min_p, rng_seed, static_cast<uint64_t>(anchor_pos)};
+            InkTreeSampleParams sp{temperature, top_k, top_p, min_p, rng_seed, rng_offset};
             n_emit = verify_tree_sampled_direct(
                 plan, tree_cvals_.data(), tree_cids_.data(), strata::ink::kTopkCand, V, sp, emit_cap, path, out_emitted);
         }
@@ -2334,6 +2376,10 @@ public:
                         std::fprintf(stderr, "[5090-DPOL-M1 n=%ld pos=%d] draft=%.2fms plain=%.2fms gain=%.2f alpha=%.2f\n",
                                      m1_cnt, anchor_pos, draft_sunk_ms, p_ms, dpol5090_.ema_gain_tok, dpol5090_.cal_alpha);
                     }
+                }
+                if (spec_tree_cfg_.spec_stats) {
+                    spec_telem_.observe_plain_round(p_ms);
+                    spec_telem_.propose_ms_sum += draft_sunk_ms;
                 }
                 if (out_drafted) *out_drafted = 0;
                 return 1;
@@ -2470,6 +2516,18 @@ public:
                 dpol5090_.observe_df2_step(anchor_pos, tr.M, n_emit, main_drafts, main_acc, raw_conf7, dspark_->df2->conf_pow, d_ms, v_ms);
             }
 
+            if (spec_tree_cfg_.spec_stats) {
+                InkHybridPlan tel_plan{};
+                tel_plan.init_root(tr.tok[0]);
+                for (int i = 1; i < tr.M; ++i) {
+                    const bool on_sp = (tr.parent[i] == i - 1);
+                    const InkDraftSource src = used_pld_only
+                        ? InkDraftSource::SUFFIX_SPINE
+                        : (on_sp ? InkDraftSource::DFLASH2_SPINE : InkDraftSource::DFLASH2_FORK);
+                    tel_plan.add_node(tr.parent[i], tr.tok[i], src, on_sp, 0.5f, 0.5f);
+                }
+                spec_telem_.observe_round(tel_plan, n_emit, path, d_ms, sp_ms(st_t1, st_t3), 0.14);
+            }
             if (sp_log) {
                 INK_CK(cudaStreamSynchronize(runner_->st));
                 auto st_t4 = sp_now();

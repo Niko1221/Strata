@@ -237,7 +237,7 @@ public:
     static constexpr int      kBucketSlots = 8;      // 8 most recent positions per bucket (512 KiB total)
     static constexpr int      kMaxLookback = 32768;
 
-    InkSuffixMatcher() { reset(); }
+    InkSuffixMatcher() = default;
 
     void reset() {
         hist_.clear();
@@ -247,9 +247,13 @@ public:
         failed_wr_ = 0;
         failed_cnt_ = 0;
         indexed_up_to_ = 0;
-        buckets_.assign((size_t)kHashBuckets * kBucketSlots, -1);
-        bucket_wr_.assign(kHashBuckets, 0);
+        if (!buckets_.empty()) {
+            std::fill(buckets_.begin(), buckets_.end(), -1);
+            std::fill(bucket_wr_.begin(), bucket_wr_.end(), 0);
+        }
     }
+
+    bool tables_allocated() const noexcept { return !buckets_.empty(); }
 
     void begin_request(int anchor_pos) {
         if (!in_decode_ || expected_next_pos_ < 0 || anchor_pos < expected_next_pos_ || anchor_pos > expected_next_pos_ + 2) {
@@ -266,9 +270,11 @@ public:
 
     void sync_tokens(int p0, const int32_t* toks, int n) {
         if (p0 < 0 || n <= 0 || !toks) return;
+        const bool mid_decode_step = (p0 > 0 && in_decode_ && n == 1 && p0 == expected_next_pos_);
         if (p0 == 0) {
             reset();
         }
+        ensure_tables();
         const size_t need = (size_t)(p0 + n);
         if (hist_.size() < need) hist_.resize(need, -1);
         for (int i = 0; i < n; ++i) {
@@ -281,11 +287,12 @@ public:
         }
         indexed_up_to_ = std::max(indexed_up_to_, idx_end);
         expected_next_pos_ = p0 + n;
-        in_decode_ = false;
+        in_decode_ = mid_decode_step;
     }
 
     void set_anchor_token(int anchor_pos, int32_t anchor_tok) {
         if (anchor_pos < 0) return;
+        ensure_tables();
         const size_t need = (size_t)(anchor_pos + 1);
         if (hist_.size() < need) hist_.resize(need, -1);
         hist_[(size_t)anchor_pos] = anchor_tok;
@@ -295,6 +302,7 @@ public:
 
     void record_anchor_and_emitted(int anchor_pos, int32_t anchor_tok, const int32_t* emitted, int n_emit) {
         if (anchor_pos < 0) return;
+        ensure_tables();
         const size_t need = (size_t)(anchor_pos + std::max(1, n_emit));
         if (hist_.size() < need) hist_.resize(need, -1);
         hist_[(size_t)anchor_pos] = anchor_tok;
@@ -391,10 +399,12 @@ public:
         };
 
         // 1. O(1) hash bucket lookup
-        const int* slot_arr = buckets_.data() + (size_t)b * kBucketSlots;
-        for (int s = 0; s < kBucketSlots; ++s) {
-            const int p = slot_arr[s];
-            if (p >= 2) consider_pos(p);
+        if (!buckets_.empty()) {
+            const int* slot_arr = buckets_.data() + (size_t)b * kBucketSlots;
+            for (int s = 0; s < kBucketSlots; ++s) {
+                const int p = slot_arr[s];
+                if (p >= 2) consider_pos(p);
+            }
         }
 
         // 2. Bounded recent-tail scan (256 tokens) so saturated common 3-grams never miss immediate self-repetition
@@ -432,8 +442,15 @@ private:
         return (uint32_t)(x & (kHashBuckets - 1));
     }
 
+    void ensure_tables() {
+        if (buckets_.empty()) {
+            buckets_.assign((size_t)kHashBuckets * kBucketSlots, -1);
+            bucket_wr_.assign(kHashBuckets, 0);
+        }
+    }
+
     void index_pos(int p) noexcept {
-        if (p < 2 || p >= (int)hist_.size()) return;
+        if (p < 2 || p >= (int)hist_.size() || buckets_.empty()) return;
         const int32_t t0 = hist_[(size_t)(p - 2)];
         const int32_t t1 = hist_[(size_t)(p - 1)];
         const int32_t t2 = hist_[(size_t)p];
@@ -1216,7 +1233,7 @@ inline int verify_tree_sampled_direct(
     int32_t* out_path,
     int32_t* out_emitted) noexcept {
     const int emit_cap = std::min(max_emit, kInkHybridMaxTree);
-    const int K = std::min(std::max(1, sp.top_k), std::min(vocab_size, cand_stride));
+    const int K = std::min(128, std::min(std::max(1, sp.top_k), std::min(vocab_size, cand_stride)));
     double probs[128];
     int n_emit = 0;
     int cur = 0;
@@ -1323,7 +1340,7 @@ inline int verify_tree_leviathan_cpu(
     return n_emit;
 }
 
-// ---- Standard Speculative Telemetry Contract (Alex 2026-12-24) ----
+// ---- Standard Speculative Telemetry Contract ----
 struct InkSpecTelemetry {
     uint64_t verify_rounds = 0;
     uint64_t plain_rounds = 0;
