@@ -8242,10 +8242,11 @@ bool Q4sExpertSource::pcie_pinned(int64_t layer, int64_t expert) const {
 }
 
 bool Q4sExpertSource::swap_skipped(int64_t layer, int64_t expert) const {
-    // a page-locked tier exists but does not hold this expert: its copy would be read from the mapped file (a drive read under RAM
-    // pressure, 24 GB PC emulation: "adapt join" 12.8 ms of a 27 ms window).  STRATA_Q4S_SWAP_FILE=1 keeps every candidate.
+    // a page-locked tier exists and RAM is tight (tier_tight_), but the tier does not hold this expert: its copy would be read from the
+    // mapped file (a drive read under RAM pressure, 24 GB PC emulation: "adapt join" 12.8 ms of a 27 ms window).  When RAM is not tight
+    // (!tier_tight_), keep all candidates so top-ranked experts evicted from VRAM can be readmitted (#11420).  STRATA_Q4S_SWAP_FILE=1 keeps every candidate.
     static const bool keep_all = [] { const char* v = std::getenv("STRATA_Q4S_SWAP_FILE"); return v != nullptr && v[0] == '1'; }();
-    if (keep_all || tier_host_ == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
+    if (keep_all || !tier_tight_ || tier_host_ == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return false;
     return tier_off_[(size_t) layer * (size_t) n_expert_ + (size_t) expert] < 0;
 }
 
