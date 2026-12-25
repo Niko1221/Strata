@@ -180,9 +180,19 @@ SYCL_ESIMD_FUNCTION inline simd<float, 16> half_of(simd<uint32_t, 16> h16) {
     simd<float, 16> f = hh;
     return f;
 }
+constexpr int kBiasBits = 0x4B400000;
+constexpr float kBiasVal = 12582912.0f;
+
 SYCL_ESIMD_FUNCTION inline simd<int, 128> dpas_s8(simd<uint32_t, 128> b, simd<int, 64> a) {
     simd<int, 128> bi = b.template bit_cast_view<int>();
     return xmx::dpas<8, 8, int, int, int, int, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8>(simd<int, 128>(0), bi, a);
+}
+// Wave-2 kBiasBits FMA DPAS: 0-ULP bit-exact to float(dpas_s8(b, a)) for every 32-element s8 dot product
+// (|dot| <= 516,128 << 4,194,304) with zero int32->float conversion instructions!
+SYCL_ESIMD_FUNCTION inline simd<float, 128> dpas_s8_f32(simd<uint32_t, 128> b, simd<int, 64> a) {
+    simd<int, 128> bi = b.template bit_cast_view<int>();
+    simd<int, 128> raw = xmx::dpas<8, 8, int, int, int, int, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8>(simd<int, 128>(kBiasBits), bi, a);
+    return simd<float, 128>(raw.template bit_cast_view<float>()) - kBiasVal;
 }
 // sign nibble -> four negation bytes: (g ^ mask) + m negates the bytes whose sign bit is set (g is never 0xFF per byte)
 SYCL_ESIMD_FUNCTION inline simd<uint32_t, 16> apply_signs(simd<uint32_t, 16> g, simd<uint32_t, 16> nib) {
@@ -562,9 +572,9 @@ void launch_gu(sycl::queue& q, const GArgs a, int nrowblocks) {
                                 av = block_load<int, 64>(Xi + ((size_t) (tbase + i) * a.nkb + kb) * 64);
                                 dxv = block_load<float, 8>(a.dx + ((size_t) (tbase + i) * a.nkb + kb) * 8);
                             }
-                            simd<float, 128> tf = dpas_s8(fr0, av);
+                            simd<float, 128> tf = dpas_s8_f32(fr0, av);
                             if constexpr (HAS_MIN) {
-                                simd<float, 128> ts = dpas_s8(simd<uint32_t, 128>(0x01010101u), av);
+                                simd<float, 128> ts = dpas_s8_f32(simd<uint32_t, 128>(0x01010101u), av);
 #pragma unroll
                                 for (int r = 0; r < 8; ++r) {
                                     const float dxr = dxv[r];
@@ -579,7 +589,7 @@ void launch_gu(sycl::queue& q, const GArgs a, int nrowblocks) {
                                 }
                             }
                             if constexpr (NS == 2) {
-                                simd<float, 128> tg = dpas_s8(fr1, av);
+                                simd<float, 128> tg = dpas_s8_f32(fr1, av);
 #pragma unroll
                                 for (int r = 0; r < 8; ++r) {
                                     const float dxr = dxv[r];
@@ -698,9 +708,9 @@ void launch_dn(sycl::queue& q, const GArgs a, int nrowblocks) {
                             av = block_load<int, 64>(Xi + ((size_t) (tbase + i) * a.nkb + kb) * 64);
                             dxv = block_load<float, 8>(a.dx + ((size_t) (tbase + i) * a.nkb + kb) * 8);
                         }
-                        simd<float, 128> tf = dpas_s8(fr0, av);
+                        simd<float, 128> tf = dpas_s8_f32(fr0, av);
                         if constexpr (HAS_MIN) {
-                            simd<float, 128> ts = dpas_s8(simd<uint32_t, 128>(0x01010101u), av);
+                            simd<float, 128> ts = dpas_s8_f32(simd<uint32_t, 128>(0x01010101u), av);
 #pragma unroll
                             for (int r = 0; r < 8; ++r) {
                                 const float dxr = dxv[r];
@@ -715,7 +725,7 @@ void launch_dn(sycl::queue& q, const GArgs a, int nrowblocks) {
                             }
                         }
                         if constexpr (NS == 2) {
-                            simd<float, 128> tg = dpas_s8(fr1, av);
+                            simd<float, 128> tg = dpas_s8_f32(fr1, av);
 #pragma unroll
                             for (int r = 0; r < 8; ++r) {
                                 const float dxr = dxv[r];
@@ -988,7 +998,7 @@ void launch_gu_wg(sycl::queue& q, const GArgs args, int nrowblocks, uint32_t* pa
                                 av = slm_block_load<int, 64>(stage_off + i * 1024 + ib4 * 256, kAl16);
                                 dxv = slm_block_load<float, 8>(stage_off + L::ASZ + i * 128 + ib4 * 32, kAl16);
                             }
-                            simd<float, 128> tf = dpas_s8(fr0, av);
+                            simd<float, 128> tf = dpas_s8_f32(fr0, av);
                             if constexpr (HAS_MIN) {
                                 simd<float, 8> sqv = 32.f;
                                 if (!(a.dbg & 2))
@@ -1007,7 +1017,7 @@ void launch_gu_wg(sycl::queue& q, const GArgs args, int nrowblocks, uint32_t* pa
                                 }
                             }
                             if constexpr (NS == 2) {
-                                simd<float, 128> tg = dpas_s8(fr1, av);
+                                simd<float, 128> tg = dpas_s8_f32(fr1, av);
 #pragma unroll
                                 for (int r = 0; r < 8; ++r) {
                                     const float dxr = dxv[r];
@@ -1195,7 +1205,7 @@ void launch_dn_wg(sycl::queue& q, const GArgs args, int nrowblocks) {
                                 av = slm_block_load<int, 64>(stage_off + i * 1024 + ib4 * 256, kAl16);
                                 dxv = slm_block_load<float, 8>(stage_off + L::ASZ + i * 128 + ib4 * 32, kAl16);
                             }
-                            simd<float, 128> tf = dpas_s8(fr0, av);
+                            simd<float, 128> tf = dpas_s8_f32(fr0, av);
                             if constexpr (HAS_MIN) {
                                 simd<float, 8> sqv = 32.f;
                                 if (!(a.dbg & 2))
@@ -1214,7 +1224,7 @@ void launch_dn_wg(sycl::queue& q, const GArgs args, int nrowblocks) {
                                 }
                             }
                             if constexpr (NS == 2) {
-                                simd<float, 128> tg = dpas_s8(fr1, av);
+                                simd<float, 128> tg = dpas_s8_f32(fr1, av);
 #pragma unroll
                                 for (int r = 0; r < 8; ++r) {
                                     const float dxr = dxv[r];
@@ -1700,7 +1710,7 @@ static void q4k_down(sycl::queue& q, const DevProjWs& ws, const uint8_t* const* 
                         const int p = base + DownStage::ASZ + i * 128 + j * 32;
                         const auto dx = slm_block_load<float, 8>(p, kAl16);
                         const auto sums = slm_block_load<float, 8>(p + DownStage::DSZ, kAl16);
-                        simd<float, 128> dots = dpas_s8(fr, x);
+                        simd<float, 128> dots = dpas_s8_f32(fr, x);
 #pragma unroll
                         for (int r = 0; r < 8; ++r)
                             acc.select<16, 1>(i * 128 + r * 16) +=

@@ -815,6 +815,17 @@ void test_host_memory() {
     require(probe("4:memory:/docker/abc\n0::/box\n") && m.cgroup_limit == 48 * GiB, "v2 root: the 0:: line wins over a v1 line");
     // (#5196: a 0:: path that is not in the mount reads the mount's own group; this root has no memory.max, so MemAvailable alone)
     require(probe("0::/nowhere\n") && m.available == 100 * GiB && m.cgroup_limit == ~0ull, "v2 root: a 0:: path that is not a directory: the mount's own group");
+    // (#5196: Google Colab reports 0::/../../jupyter-children while mounting that group at /var/colab/cgroup/jupyter-children)
+    require(!probe("0::/../../jupyter-children\n") && m.why != nullptr, "v2: escaping path without mountinfo fails closed");
+    put("fs_colab/memory.max", std::to_string(48 * GiB) + "\n");
+    put("fs_colab/memory.current", std::to_string(16 * GiB) + "\n");
+    put("fs_colab/memory.stat", "inactive_file " + std::to_string(4 * GiB) + "\nfile_dirty 0\nfile_writeback 0\n");
+    put("mountinfo",
+        "1069 1068 0:27 / " + (t.path / "fs").generic_string() + " ro - cgroup2 cgroup rw\n"
+        "1080 1074 0:27 /../../jupyter-children " + (t.path / "fs_colab").generic_string() + " ro - cgroup2 cgroup2 rw\n");
+    require(probe("0::/../../jupyter-children\n") && m.cgroup_limit == 48 * GiB && m.available == 36 * GiB - 48 * GiB / 64,
+            "v2: escaping path resolved via cgroup2 mountinfo");
+    fs::remove(t.path / "mountinfo");
 #else
     require(host_available_memory(m) && m.available > 0 && m.cgroup_limit == ~0ull, "this PC's RAM");
 #if defined(_WIN32)

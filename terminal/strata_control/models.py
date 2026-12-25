@@ -1324,10 +1324,14 @@ def plan_import(raw_path: str) -> dict:
         messages.extend(p["plain"] for p in projectors)
     candidate = q36_candidate or inkling_candidate or (_candidate_selection(shards) if not (metadata and metadata["architecture"] in ("qwen35moe", *INKLING_ARCHS)) else None)
     if metadata is not None and metadata["architecture"] == "nemochonk":
-        # #10327: the shipped ncx engine reads Strata's .strata packs only, never community/Unsloth .gguf files.
-        candidate = None
-        issues.append("nemochonk_gguf_unsupported")
-        messages.append(nemochonk_family.gguf_unsupported_words(shards[0] if shards else None))
+        if shards and nemochonk_family.is_gsqrco_path(shards[0]):
+            gsq_b = nemochonk_family.build_of_file(shards[0]) or nemochonk_family.GSQRCO_SMARTEST_BUILD
+            candidate = {"family": "nemochonk", "model": gsq_b, "basis": "nemochonk_gguf"}
+        else:
+            # #10327: community/Unsloth .gguf files use unsupported quant types; official ISTA-DASLab GSQ-RCO GGUFs and .strata packs are supported.
+            candidate = None
+            issues.append("nemochonk_gguf_unsupported")
+            messages.append(nemochonk_family.gguf_unsupported_words(shards[0] if shards else None))
     if metadata is not None and metadata["architecture"] == "hy_v4_flash":
         candidate = None
         if observed_experts and observed_experts <= {"Q4_K", "Q6_K", "Q8_0", "BF16"} and "Q4_K" in observed_experts:

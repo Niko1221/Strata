@@ -27,6 +27,7 @@
 #include "strata/kprof.hpp"
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
+#include "strata/kqp_b70.hpp"
 #include "strata/kernels/native_gr_norm.hpp"
 
 #include <cmath>
@@ -106,6 +107,9 @@ void native_gr_rms_norm_weighted(const float* input, const float* gamma, float* 
     native_gr_rms_norm_weighted_multi(input, gamma, output, n_cols, n_rows, 1, epsilon, stream);
 }
 
+bool b70_esimd_rms_norm_weighted(const float* input, const float* gamma, float* output,
+                                 int n_cols, int n_rows, int n_tok, float epsilon, void* stream);
+
 void native_gr_rms_norm_weighted_multi(const float* input, const float* gamma, float* output,
                                        int n_cols, int n_rows, int n_tok, float epsilon, void* stream) {
     if (n_cols <= 0 || n_rows <= 0 || n_tok <= 0 || !std::isfinite(epsilon) || epsilon < 0.0f)
@@ -114,6 +118,10 @@ void native_gr_rms_norm_weighted_multi(const float* input, const float* gamma, f
     check_pointer(gamma);
     check_pointer(output);
     const auto cuda_stream = strata::q_of(stream);
+    if ((n_cols & 255) == 0 && n_cols >= 256 && strata::kqp_b70::enabled(cuda_stream->get_device()) &&
+        b70_esimd_rms_norm_weighted(input, gamma, output, n_cols, n_rows, n_tok, epsilon, stream)) {
+        return;
+    }
     const dpct::dim3 grid{unsigned(n_rows), unsigned(n_tok), 1u};
     if (n_cols < 1024)
     {

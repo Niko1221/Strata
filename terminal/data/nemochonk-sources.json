@@ -1,5 +1,5 @@
 {
- "note": "Download sources for NemoChonk-Nano-95B-A7B (NemoChonk-Nano-95B-A7B-Ultra / Compact / DMTP5 / Vision .strata, Kujirachan CHiPS-Abliterated .strata packs, tokenizer/*, and GSQ-RCO GGUF builds). THE RELEASE SWITCH for .strata packs is `released`: true (0.2.35, flipped for the release) = the family is in every model list and these sources are used in order; false = the model is not published, the sources below are ignored, and the family is offered only for files on the disk, a source set by hand (STRATA_NEMOCHONK_SOURCE, the config key nemochonk_source) or STRATA_NEMOCHONK_SHOW=1. `chips_released` gates Kujirachan's public CHiPS-Abliterated .strata packs (CHiPS-Ultra / CHiPS-Compact, sharing official DMTP5 / Vision / tokenizer). THE RELEASE SWITCH for the 3 ISTA-DASLab GSQ-RCO GGUF builds (GSQ-2.75 / GSQ-3.0 / GSQ-3.25) is `gsqrco_released` (false until the public Hugging Face URLs and SHA-256 sums are pasted into `gsqrco_sources` and `nemochonk_family.GSQRCO_FILES`; while false, local GSQ-RCO .gguf files, STRATA_NEMOCHONK_GSQRCO_SOURCE, or STRATA_NEMOCHONK_GSQRCO_SHOW=1 still offer them). Size and SHA-256 of every file are pinned in strata_control/nemochonk_family.py and checked whichever host served it. Never the owner's R2 bucket or private staging repos.",
+ "note": "Download sources for NemoChonk-Nano-95B-A7B (ISTA-DASLab GSQ-RCO GGUF builds IQ3_S / IQ3_XXS / IQ2_S / IQ2_XS / IQ2_XXS, Strata Ultra / Compact / DMTP5 / Vision .strata, Kujirachan CHiPS-Abliterated .strata packs, and tokenizer/*). THE RELEASE SWITCH for .strata packs is `released`: true (0.2.35, flipped for the release). `chips_released` gates Kujirachan's public CHiPS-Abliterated .strata packs (CHiPS-Ultra / CHiPS-Compact, sharing official DMTP5 / Vision / tokenizer). THE RELEASE SWITCH for the 5 official ISTA-DASLab GSQ-RCO GGUF builds (GSQ-RCO-IQ3_S / IQ3_XXS / IQ2_S / IQ2_XS / IQ2_XXS) is `gsqrco_released`: true (0.2.42, published at ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF @ 113bcf6123ac). Size and SHA-256 of every file are pinned in strata_control/nemochonk_family.py and checked whichever host served it. Never the owner's R2 bucket or private staging repos.",
  "released": true,
  "sources": [
   {"kind": "http", "site": "huggingface.co", "base": "https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata/resolve/main"},
@@ -10,6 +10,8 @@
  "chips_sources": [
   {"kind": "http", "site": "huggingface.co", "base": "https://huggingface.co/Kujirachan/NemoChonk-Nano-95B-A7B-Preview-CHiPS-Abliterated-Strata/resolve/4df19563a6ffb0e1cb9b54263d86ecca28671766"}
  ],
- "gsqrco_released": false,
- "gsqrco_sources": []
+ "gsqrco_released": true,
+ "gsqrco_sources": [
+  {"kind": "http", "site": "huggingface.co", "base": "https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/113bcf6123acaa456a3cba0e9427f029387358e4"}
+ ]
 }

@@ -488,7 +488,7 @@ bool PeerExperts::upload(const Pack& pack, const PeerPlan& plan, int first_rank,
                 if (b.hi - b.lo > HB) { failed = true; break; }
                 for (size_t g = b.first; g <= b.last; ++g) {
                     if (plan.owner[g] != b.r) continue;
-                    if (!pack.pread_all(hb[b.r] + ((uint64_t)loff[g] - b.lo), pack.experts[g].off, pack.experts[g].bytes)) { failed = true; break; }
+                    if (!pack.pread_expert(pack.experts[g], hb[b.r] + ((uint64_t)loff[g] - b.lo))) { failed = true; break; }
                 }
                 if (failed) break;
                 cudaSetDevice(b.r == 0 ? dev0_ : dev1_);

@@ -79,6 +79,15 @@ def resolve_path(value: str) -> tuple[str, bool] | None:
     else:
         m = _SHAPE_COMPONENT.match(value)
         if not m:
+            from strata_control import control_paths
+            if control_paths.is_ephemeral_mount(value):
+                if os.path.exists(value):
+                    return None
+                target = _active_control(_components() / "control") or control_paths.this_control()
+                repointed = control_paths.repoint_value(value, target)
+                if repointed != value:
+                    return (repointed, True)
+                return (value, False)
             return None
         shape = m["shape"]
         old = Path(m["head"] + "engine" + os.sep + m["ver"])

@@ -392,8 +392,8 @@ def dmtp5_wanted(choice, vram_gib: float | None = None, unified: bool = False, b
 
 def vision_device(choice=None, vram_gib: float | None = None, unified: bool = False, env=None, *, build: str | None = None) -> str:
     """"cpu" or "gpu": where the picture encoder (the Vision shard) runs.  The person's word wins (`--vision gpu|cpu`, `--vision-mode gpu|cpu`, then STRATA_NEMOCHONK_VISION_DEVICE);
-    with none: unified-memory PCs (Strix Halo, DGX Spark, Mac) default to gpu; GSQ-RCO builds (compact ~2.5 GiB trunk) default to cpu on <20-22 GB discrete cards and gpu on >=24 GB;
-    .strata packs keep VISION_GPU_MIN_GIB (40 GiB) to maximize hot experts on 24/32 GB cards."""
+    with none: unified-memory PCs (Strix Halo, DGX Spark, Mac) and >=40 GiB workstation cards default to gpu;
+    all <=32 GiB discrete cards (both GSQ-RCO GGUFs and .strata packs) default to cpu (0 VRAM) to prevent GPU vision activation OOMs in pool mode and maximize hot experts."""
     import os
     word = str(choice or "").strip().lower()
     if word not in ("cpu", "gpu"):
@@ -609,17 +609,17 @@ def describe(tier: str, vram_use: float, ram_use: float, ssd: float, exp_vram: f
 
 
 def recommend_gsqrco(cards, ram_gib: float, *, unified: bool = False, mac: bool = False, **kw) -> str:
-    """The highest-precision GSQ-RCO GGUF build (`GSQ-3.25` -> `GSQ-3.0` -> `GSQ-2.75`) that fits without SSD spill and with RAM margin; falls back to `GSQ-2.75`."""
+    """The highest-precision GSQ-RCO GGUF build (`GSQ-RCO-IQ3_S` smartest -> `GSQ-RCO-IQ2_XXS` smallest) that fits without SSD spill and with RAM margin; falls back to `GSQ-RCO-IQ2_XXS`."""
     if mac:
         kw.setdefault("backend", "metal")
-    for candidate in ("GSQ-3.25", "GSQ-3.0", "GSQ-2.75"):
+    for candidate in F.GSQRCO_BUILDS:
         p = plan(candidate, cards, ram_gib, unified=unified, mac=mac, **kw)
         if not p["fits"] or p["ssd_gib"] > RECOMMEND_SSD_GIB:
             continue
         if p["ram_use_gib"] > 0.0 and (p["ram_free_gib"] - p["ram_use_gib"]) < RECOMMEND_RAM_MARGIN_GIB:
             continue
         return candidate
-    return "GSQ-2.75"
+    return F.GSQRCO_SMALLEST_BUILD
 
 
 def recommend(cards, ram_gib: float, *, unified: bool = False, mac: bool = False, include_gsqrco: bool = False, **kw) -> str:
