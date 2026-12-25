@@ -282,10 +282,12 @@ inline ArchConfig arch_table(ArchClass c) {
             break;
         case ArchClass::PASCAL:
             k.w1_rows_per_warp = 2; k.default_tmax = 1024; k.expert_int8 = true; k.measured = true;
+            k.trunk_dp = true;     // dp4a single-token trunk GEMV (sm_61 has native __dp4a; TITAN Xp decode +16%)
+            k.expert_i8 = 2;       // 16-bit-activation dp4a decode experts (combined with trunk_dp: +34% decode on TITAN Xp)
             k.pp_dp4a = true;
             k.grouped_dp4a = 2;
             k.bf16_f32 = true;
-            k.source = "Tesla P40 24 GB / GTX 1080 Ti (sm_61): Pascal 4x DP4A prefill stack (pp_dp4a + grouped_dp4a X16 + bf16_f32), W1R=2, int8 decode experts";
+            k.source = "Tesla P40 24 GB / GTX 1080 Ti / TITAN Xp (sm_61): Pascal DP4A prefill+decode stack (trunk_dp + expert_i8=2 + pp_dp4a + grouped_dp4a X16 + bf16_f32)";
             break;
         case ArchClass::PASCAL_SM60:
             // Tesla P100 (sm_60): GP100 has no hardware __dp4a instruction; keep all DP4A paths off and use FP32/FP16 FMA paths (#10716, #10523).
@@ -380,6 +382,7 @@ inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a) {
         case ArchClass::BW_SMALL: if (gib <= 12.5) k.default_tmax = 1024; break;
         case ArchClass::ADA: if (gib >= 22.0) k.default_tmax = 4096; else if (gib <= 12.5) k.default_tmax = 1024; break;
         case ArchClass::AMPERE: if (gib <= 8.5) k.default_tmax = 512; break;
+        case ArchClass::PASCAL: if (a.sm < 61) { k.trunk_dp = false; k.expert_i8 = 0; } break;  // sm_60 (P100) has no hardware __dp4a
         case ArchClass::RDNA4: if (gib <= 16.5) k.default_tmax = 1024; break;
         case ArchClass::RDNA3: if (gib <= 12.5) k.default_tmax = 1024; break;
         case ArchClass::RDNA2: if (gib <= 8.5) k.default_tmax = 1024; break;
