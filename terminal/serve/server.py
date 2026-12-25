@@ -421,6 +421,7 @@ from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import muse_vision
 from serve import images as images_api  # noqa: E402
+from serve.response_store import ResponseStore  # noqa: E402
 
 
 # Opt-in "reasoning_soft_landing": true.  Whatever set the budget (the config, the request, POST /settings, or the
@@ -5572,6 +5573,7 @@ class Service:
         self.fifo = threading.Lock()
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
+        self.responses_store = None                    # opt-in bounded history, separate from engine KV state
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         self.key_limits = None                         # #5004 (the config's "api_keys"): KeyLimits when some keys
                                                        # carry their own limits; None = one shared pool, nothing counted
@@ -10024,9 +10026,10 @@ def make_handler(svc: Service):
                 req = json.loads(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
-                if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
-                    self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
-                                                         "whole conversation to POST /v1/responses", code="not_found"))
+                if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact are not offered
+                    message = ("this server keeps no responses (stateless); send the whole conversation to POST /v1/responses"
+                               if svc.responses_store is None else "this Responses operation is not supported")
+                    self._json(404, responses_error_body(message, code="not_found"))
                     return
                 if path in ("/v1/load", "/v1/unload"):
                     if not self._own_page("the model can be loaded or unloaded"):
@@ -10766,11 +10769,18 @@ def make_handler(svc: Service):
                 self._note(outcome="disconnected")
 
         def _responses(self, req):
-            """#451: POST /v1/responses - OpenAI's Responses API, stateless (serve/responses.py), on the chat path.
+            """#451: POST /v1/responses - OpenAI's Responses API (serve/responses.py), on the chat path.
             Errors use the Responses format; once the stream has started they arrive as a response.failed event."""
+            store = svc.responses_store
+            owner = getattr(self, "key_id", None)
             try:
-                title = (responses_api.thread_title_events(req, svc.model_for(req))
+                if store is not None:
+                    responses_api.check_request(req, storage=True)
+                    req = store.prepare({**req, "store": req.get("store") is not False}, owner)
+                title = (responses_api.thread_title_events(req, svc.model_for(req), storage=store is not None)
                          if svc.codex_thread_titles else None)
+                if title is not None and store is not None:
+                    store.save(req, responses_api.collect(title), owner)
             except ResponsesError as e:
                 return self._json(e.status, e.body())
             if title is not None:
@@ -10813,7 +10823,18 @@ def make_handler(svc: Service):
                     elif kind == "done":
                         done = x
                 if done is not None and done["finish"] != "cancel" and not cancel.is_set():
-                    yield from asm.finish(done, check)
+                    terminal = asm.finish(done, check)
+                    if store is None:
+                        yield from terminal
+                    else:
+                        yield from terminal[:-1]
+                        try:
+                            # Store the history before exposing the ID in the final event.
+                            store.save(req, asm.snapshot(), owner)
+                        except ResponsesError:
+                            asm.seq -= 1  # the final event was built but not sent
+                            raise
+                        yield terminal[-1]
                 elif cancel.is_set() or (done or {}).get("finish") == "cancel":
                     # no final event exists: collect() must not read the last delta as the answer, a stream must not
                     # end without response.failed.  Cancelled by cancel_owned_requests, or by a client that left
@@ -10824,6 +10845,8 @@ def make_handler(svc: Service):
             if not req.get("stream"):
                 try:
                     result = responses_api.collect(items)
+                except ResponsesError as e:
+                    return self._json(e.status, e.body())
                 except StructuredOutputError as e:
                     return self._json(502, responses_error_body(str(e), "server_error",
                                                                 code="structured_output_failed"))
@@ -10874,6 +10897,8 @@ def make_handler(svc: Service):
                 self._responses_failed(asm, str(e), "queue_wait_timeout", send)
             except StructuredOutputError as e:
                 self._responses_failed(asm, str(e), "structured_output_failed", send)
+            except ResponsesError as e:
+                self._responses_failed(asm, str(e), e.code or "server_error", send)
             except ValueError as e:                          # the engine's ERR after the stream started
                 self._responses_failed(asm, str(e), "server_error", send)
             except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:   # _post would write HTTP into the stream's body
@@ -10893,9 +10918,10 @@ def make_handler(svc: Service):
                 pass
 
         def _responses_prepare(self, req, cancel=None):
-            responses_api.check_request(req)
+            storage = svc.responses_store is not None
+            responses_api.check_request(req, storage=storage)
             req = {k: v for k, v in req.items() if k != "prompt_cache_key"}      # accepted and ignored here: Codex gives every sub-agent the same key (serve/responses.py)
-            messages = responses_api.input_messages(req)
+            messages = responses_api.input_messages(req, storage=storage)
             tools, names, skipped = responses_api.request_tools(req)
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}
             kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()})
@@ -10970,7 +10996,7 @@ def make_handler(svc: Service):
                 names = {**found_names, **names}
             include = req.get("include") if isinstance(req.get("include"), list) else []
             asm = responses_api.Assembler(req, svc.model_for(req), len(ids), names,
-                                          "reasoning.encrypted_content" in include, validator is not None)
+                                          "reasoning.encrypted_content" in include, validator is not None, storage=storage)
             # the request is also the sampling dict, as on the chat path (temperature, top_p, top_k, seed, ...)
             return ids, thinking, tools, max_new, asm, validator, req, force
 
@@ -11936,6 +11962,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--api-monitor", action="store_true",
                     help="the API request monitor at /api-monitor: keeps the last 100 requests' prompts and answers in "
                          "memory (also \"api_monitor\": true in the config; off by default)")
+    ap.add_argument("--responses-store-mib", type=int, default=None, metavar="MIB",
+                    help="opt in to previous_response_id continuations; UTF-8 JSON history budget in MiB "
+                         "(also responses_store_mib in config; 0/default: off)")
     ap.add_argument("--strict-model", action="store_true",
                     help="reject requests whose 'model' is not the loaded model or an alias "
                          "(also \"strict_model\": true in the config or $STRATA_STRICT_MODEL=1)")
@@ -12447,6 +12476,14 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if not svc.api_key and "api_key" in cfg and not no_key_chosen:             # #569: written, but empty: the server has none (a warning, not a stop)
         print("[strata] the api_key in the config is empty: this server has no API key (anyone who can reach it can "
               "use it); set one, or leave api_key out", file=sys.stderr, flush=True)
+    store_mib = a.responses_store_mib if a.responses_store_mib is not None else cfg.get("responses_store_mib", 0)
+    if isinstance(store_mib, bool) or not isinstance(store_mib, int) or store_mib < 0:
+        raise SystemExit("[strata] responses_store_mib must be a nonnegative integer")
+    if store_mib:
+        try:
+            svc.responses_store = ResponseStore(store_mib * 1024 ** 2, cfg.get("responses_store_ttl_s", 3600))
+        except ValueError as e:
+            raise SystemExit(f"[strata] {e}") from None
     svc.cors_origins = origins_of(cfg.get("cors_origins"), "cors_origins", wildcard=True)
     svc.trusted_origins = origins_of(cfg.get("trusted_origins"), "trusted_origins", wildcard=False)
     try:

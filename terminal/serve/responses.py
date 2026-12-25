@@ -1,9 +1,9 @@
-"""serve/responses.py - #451: OpenAI's Responses API (POST /v1/responses), stateless, on the chat path.
+"""serve/responses.py - #451: OpenAI's Responses API (POST /v1/responses), on the chat path.
 
 A Responses request becomes the same template messages, tools and kwargs a Chat Completions request does, runs through
 the same Service.run, and its events (reasoning, text, tool calls) come back as Responses output items and typed SSE
-events.  Nothing is stored: the client sends the whole conversation in `input` every time (`store: false`, as Codex CLI
-does), including the reasoning, message and function_call items of earlier answers.
+events. By default nothing is stored: the client sends the whole conversation in `input` every time
+(`store: false`). Optional bounded in-process history allows previous_response_id continuations.
 
 Codex CLI is the first client.  What it needs, and what this does:
   * `instructions` and `developer` messages -> the system message (leading ones merged, so the prompt start is stable
@@ -189,7 +189,7 @@ def _agent_message(item, param) -> str:
     return f"Message from {author} to {recipient}:\n{body}"
 
 
-def input_messages(req: dict) -> list[dict]:
+def input_messages(req: dict, storage: bool = False) -> list[dict]:
     """`instructions` + `input` -> the chat template's messages."""
     messages = []
     instructions = req.get("instructions")
@@ -309,6 +309,9 @@ def input_messages(req: dict) -> list[dict]:
                     messages.append({"role": "user", "content": text})
             continue
         elif kind == "item_reference":
+            if storage:
+                raise ResponsesError("item references are not supported: send the items themselves",
+                                     param, "unsupported_parameter")
             raise ResponsesError("item references need stored responses, and this server keeps none: send the items "
                                  "themselves", param, "unsupported_parameter")
         else:
@@ -520,7 +523,7 @@ def _title_text(req: dict) -> str:
     return line[:36].rstrip() or "Untitled"
 
 
-def thread_title_events(req: dict, model: str):
+def thread_title_events(req: dict, model: str, storage: bool = False):
     """Codex's thread-title turn, answered here. None when this request is not one.
 
     Codex 0.160 sends this beside the user turn: another session, no tools, the full instructions. Running it on the
@@ -528,9 +531,9 @@ def thread_title_events(req: dict, model: str):
     """
     if (_turn_body(req) or {}).get("thread_source") != "thread_title":
         return None
-    check_request(req)
+    check_request(req, storage=storage)
     text = json.dumps({"title": _title_text(req)}, ensure_ascii=False)
-    asm = Assembler(req, model, 0, {}, False, json_mode=False)
+    asm = Assembler(req, model, 0, {}, False, json_mode=False, storage=storage)
     events = asm.start()
     events += asm._open({"id": new_id("msg"), "type": "message", "status": "in_progress", "role": "assistant",
                          "content": []})
@@ -663,9 +666,15 @@ def text_format(req: dict):
     raise ResponsesError("text.format.type must be text, json_object or json_schema", "text.format.type")
 
 
-def check_request(req: dict) -> None:
-    """What this stateless server cannot do, refused before anything runs."""
-    if req.get("previous_response_id"):
+def check_request(req: dict, storage: bool = False) -> None:
+    """Unsupported behavior is refused before anything runs."""
+    previous = req.get("previous_response_id")
+    if storage:
+        if req.get("store") is not None and not isinstance(req["store"], bool):
+            raise ResponsesError("store must be a boolean", "store")
+        if previous is not None and (not isinstance(previous, str) or not previous):
+            raise ResponsesError("previous_response_id must be a nonempty string or null", "previous_response_id")
+    elif previous:
         raise ResponsesError("this server keeps no responses (stateless): send the whole conversation in input "
                              "instead of previous_response_id", "previous_response_id", "unsupported_parameter")
     if req.get("conversation"):
@@ -705,7 +714,7 @@ class Assembler:
     answer is the `response` of the last event, so both modes are the same items."""
 
     def __init__(self, req: dict, model: str, prompt_tokens: int, names: dict, encrypted: bool,
-                 json_mode: bool = False):
+                 json_mode: bool = False, storage: bool = False):
         self.names, self.encrypted, self.json_mode = names, encrypted, json_mode
         self.prompt_tokens = prompt_tokens
         self.seq = 0
@@ -719,9 +728,9 @@ class Assembler:
             "background": False, "error": None, "incomplete_details": None,
             "instructions": req.get("instructions"), "max_output_tokens": req.get("max_output_tokens"),
             "model": model, "output": [], "parallel_tool_calls": req.get("parallel_tool_calls", True),
-            "previous_response_id": None,
+            "previous_response_id": (req.get("previous_response_id") or None) if storage else None,
             "reasoning": {"effort": reasoning.get("effort"), "summary": reasoning.get("summary")},
-            "store": False, "temperature": req.get("temperature"),
+            "store": storage and req.get("store") is True, "temperature": req.get("temperature"),
             "text": req.get("text") if isinstance(req.get("text"), dict) else {"format": {"type": "text"}},
             "tool_choice": req.get("tool_choice", "auto"), "tools": req.get("tools") or [],
             "top_p": req.get("top_p"), "truncation": "disabled", "usage": None, "user": None,
@@ -981,6 +990,7 @@ class Assembler:
             self.item["status"] = "incomplete"
             self.item = None
         self.response["status"] = "failed"
+        self.response.pop("completed_at", None)  # storing a finished answer can fail
         self.response["error"] = {"code": code, "message": message}
         return self.event("response.failed", response=self.snapshot())
 
