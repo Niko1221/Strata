@@ -1601,7 +1601,7 @@ class Strata:
             missing.append(hy4_flash_shard)
         own_usage = (usage or self.disk_usage())["models"].get(tag) or {"gb": 0.0, "bytes": 0, "shared_bytes": 0}
         plan = self.removal_plan(path)
-        return {"model": tag, "config": path.name, "model_name": cfg.get("model_name"),
+        out = {"model": tag, "config": path.name, "model_name": cfg.get("model_name"),
                 "context": (lambda c: int(c) if str(c or "").isdigit() else None)(val("--max-context") or self.context_arg(cfg, val)),
                 "kv": val("--kv") or (cfg.get("kv") if cfg.get("arch") == "hy4-flash" else None), "images": ("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict)
                 else ("gpu" if hy4_flash_shard else "on" if val("--vision") else "off"),
@@ -1619,6 +1619,9 @@ class Strata:
                 "move": self.route_move_of(cfg),         # a Qwen4 .strata config that runs on strata-q4-lite and that the route rule now sends to the main engine: {build, minutes, ok, reason, note, ...}; the app's first Load runs the move
                 "last_used": time.strftime("%Y-%m-%d %H:%M", time.localtime(path.stat().st_mtime)),
                 **self.custom_fields(cfg)}
+        if cfg.get("ui_vision_enabled") is False and cfg.get("arch") in ("muse-glimmer", "deepseek41"):
+            out["images"] = "off"                       # the app's Read pictures box is off: serve drops --mmproj at the start (serve/muse_kind.py, serve/dsv41_kind.py)
+        return out
 
     @staticmethod
     def route_move_of(cfg: dict) -> dict | None:

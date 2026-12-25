@@ -8318,6 +8318,11 @@ def carry_over(old: dict, cfg: dict, explicit: list[str] | None = None) -> list[
         if k not in SETUP_KEYS and k not in cfg:
             cfg[k] = v
             kept.append(k)
+    # Muse-Glimmer / DeepSeek-V4.1: serve drops the picture reader while the app's Read pictures box is off (ui_vision_enabled false).
+    # This run wrote the reader (--mmproj), so pictures were asked for: the old off is stale, and kept it would leave them off and the launcher rerunning setup.
+    if cfg.get("ui_vision_enabled") is False and cfg.get("arch") in ("muse-glimmer", "deepseek41") and "--mmproj" in (cfg.get("args") or []):
+        del cfg["ui_vision_enabled"]
+        kept.remove("ui_vision_enabled")
     mine = SETUP_ENV if "-unsloth-" in str(cfg.get("model_name") or "") else SETUP_ENV - SETUP_ENV_UNSLOTH
     env = {k: v for k, v in (old.get("env") or {}).items() if k not in mine and k not in (cfg.get("env") or {})} \
         if isinstance(old.get("env"), dict) else {}

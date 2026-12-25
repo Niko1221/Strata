@@ -1015,6 +1015,16 @@ class Catalog:
                 return p
         return None
 
+    def app_pictures_off(self, family: str, model: str, custom_id: str | None = None) -> bool:
+        """The app's Read pictures box is off for this installed Muse-Glimmer / DeepSeek-V4.1 (ui_vision_enabled false; serve then drops the reader).
+        A launch that does not choose pictures keeps that off instead of turning them on."""
+        try:
+            path = self.installed_config(self.tag_of(family, model, custom_id))
+            cfg = json.loads(path.read_text(encoding="utf-8-sig")) if path is not None else {}
+        except Exception:                                    # noqa: BLE001 - unreadable: no choice of the person's to keep
+            return False
+        return isinstance(cfg, dict) and cfg.get("ui_vision_enabled") is False and cfg.get("arch") in ("muse-glimmer", "deepseek41")
+
     def installed_with_files(self, tag: str) -> bool:
         """Is this model on this computer, as the list's "(installed)" tag means it (#6240)?  A run config that survived its files (deleted, or the
         data folder moved) is not: its weights or its prepared pack are named and not there.  A config that names no weights (nothing to check), or

@@ -648,6 +648,8 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
             if s.family != "hy4-flash" and s.vision not in (None, "off") and not r.images:
                 notices.append(S.Notice("warn", f"{r.title} cannot read pictures yet, so pictures are off.", ""))
                 s.vision = "off"
+            if s.vision is None and s.model and catalog.app_pictures_off(s.family, s.model, s.custom_id) is True:
+                s.vision = "off"                             # nobody chose here, and the app's Read pictures box is off for this install: keep it off
             if s.vision is None:                             # nobody chose: on when the model and the engine can, silently off otherwise
                 s.vision = ("on" if r.images else "off") if s.family in ("hy4-flash", "ling-3.2-air", "nemochonk", "glimmer", S.QWEN4_FAMILY) else catalog.picture_default(r.images)
                 if s.vision == "off" and r.images and s.family not in ("hy4-flash", "ling-3.2-air", "nemochonk", "glimmer", S.QWEN4_FAMILY) and catalog.reader_state() == "missing":
