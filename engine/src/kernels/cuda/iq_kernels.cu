@@ -10128,7 +10128,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
         } else {
         const int halo_sub512 = (strata::core::halo_q4_fast() || strata::core::r9700_q4_active() || strata::core::kqp_amd_dec()) ? 1 : 0;
-        const bool kqp_sub8 = strata::core::kqp_amd_dec() && L.n_ff == 512;
+        const bool kqp_sub8 = (strata::core::kqp_amd_dec() || strata::core::rdna23_active()) && L.n_ff == 512;
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
         const int raw_min_d = strata::core::kqp_amd_wmma_moe_min();
         const int wmma_min_d = raw_min_d <= 1 ? 1 : raw_min_d == 2 ? 2 : raw_min_d == 3 ? 3 : raw_min_d <= 4 ? 4 : raw_min_d <= 6 ? 6 : 8;
