@@ -27,6 +27,9 @@ void launch_rmsnorm_q8_1(sycl::queue& q, const float* x, const float* w, float* 
 void launch_residual_rmsnorm(sycl::queue& q, float* res, const float* branch,
                              const float* post_w, const float* next_w, float* out_norm,
                              int T, int n_embd, float post_eps, float pre_eps);
+void launch_bmg_q4k_linear16(sycl::queue& q, const void* weights, const Q81Tile16* tiles,
+                             float* out, int K, int N, const sycl_rt::SyclIqTables& tbl);
+
 void launch_residual_rmsnorm_q8_1(sycl::queue& q, float* res, const float* branch,
                                   const float* post_w, const float* next_w, float* out_norm,
                                   Q81BlockRaw* out_q8, int T, int n_embd, float post_eps, float pre_eps);
@@ -176,6 +179,11 @@ void launch_xmx_dense_gemm_bf16_vnni(sycl::queue& q, const uint16_t* W_vnni,
 
 void launch_pack_q8_1_tiles(sycl::queue& q, const Q81BlockRaw* X_q8_1,
                             Q81Tile16* dst_tiles, Q81Tile16Split* dst_split, int T, int nb32);
+
+// BMG target Q4_K, K=6656, widths 4096/256/256/4096, 9..16 tokens.
+void launch_bmg_q4k_qkvg(sycl::queue& q, const void* wq, const void* wk, const void* wv, const void* wg,
+                          const Q81BlockRaw* x, const Q81Tile16* tiles, const Q81Tile16Split* split,
+                          float* yq, float* yk, float* yv, float* yg, int T);
 
 // Pure-ESIMD Xe2 INT8 DPAS (8x16x32) quantized projection on SOA-16 repacked weights (T=1..64, 1-pass up to T=32!).
 bool launch_esimd_xmx_q8_1_soa16(sycl::queue& q, int qtype, const void* W_soa16,

@@ -933,7 +933,7 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE void load_grid_to_slm(int lid, const sycl_rt::S
 
 // Register-resident INT8 XMX DPAS accumulate using pre-packed Q81Tile16 + Q81Tile16Split (NT=8,16,32)
 // or direct Q81BlockRaw (NT=1). ZERO runtime branches & ZERO inner-loop shuffles! 100% bit-exact T=1..32!
-template <int NT, bool kSplit16, bool kHasMin, bool kSplitMin = false>
+template <int NT, bool kSplit16, bool kHasMin, bool kSplitMin = false, bool Pair = false>
 SYCL_ESIMD_FUNCTION ESIMD_INLINE void dpas_accum_soa16(
     es::simd<uint32_t, 128> bw,
     es::simd<float, 16> dw0, es::simd<float, 16> dw1,
@@ -998,10 +998,25 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE void dpas_accum_soa16(
                 vs  = w2::ld_cached<float, NT, 4>(reinterpret_cast<const uint8_t*>(xt->s0));
                 vs1 = w2::ld_cached<float, NT, 4>(reinterpret_cast<const uint8_t*>(xt->s1));
             }
+            // With a full Q4_K tile both eight-row dot products are independent.
+            // Issue them before the per-row FP32 scale and minimum correction.
+            static_assert(!Pair || NT == 16);
+            es::simd<int, 128> pair[2];
+            if constexpr (Pair) {
+#pragma unroll
+                for (int i = 0; i < 2; ++i)
+                    pair[i] = dpas_s8(bw, w2::ld_cached<int, 64, 4>(
+                        reinterpret_cast<const uint8_t*>(xt->qs + i * 64)));
+            }
 #pragma unroll
             for (int tc = 0; tc < NT; tc += 8) {
-                es::simd<int, 64> aw = w2::ld_cached<int, 64, 4>(reinterpret_cast<const uint8_t*>(xt->qs + tc * 8));
-                es::simd<int, 128> dots = dpas_s8(bw, aw);
+                es::simd<int, 128> dots;
+                if constexpr (Pair) {
+                    dots = pair[tc / 8];
+                } else {
+                    auto aw = w2::ld_cached<int, 64, 4>(reinterpret_cast<const uint8_t*>(xt->qs + tc * 8));
+                    dots = dpas_s8(bw, aw);
+                }
                 es::simd<float, 128> df = dots.template bit_cast_view<float>();
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
@@ -1047,7 +1062,7 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE void dpas_accum_soa16(
 }
 
 // Process ONE 256-element SOA-16 superblock across 16 rows using 100% contiguous es::block_load!
-template <int QT, int NT>
+template <int QT, int NT, bool Pair = false>
 SYCL_ESIMD_FUNCTION ESIMD_INLINE void process_sb_soa16(
     const uint8_t* tile_u8, int sb,
     const Q81BlockRaw* X_raw, const Q81Tile16* X_tiles, const Q81Tile16Split* X_split,
@@ -1116,7 +1131,11 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE void process_sb_soa16(
         es::simd<uint32_t, 16> sc2 = hdr.template select<16, 1>(48);
         es::simd<float, 16> d = u16_lo_to_f32(dm);
         es::simd<float, 16> dmin = u16_hi_to_f32(dm);
-        for (int g = 0; g < 4; ++g) {
+        constexpr int unroll = Pair ? 4 : 1;
+        for (int start = 0; start < 4; start += unroll)
+#pragma unroll
+        for (int index = 0; index < unroll; ++index) {
+            const int g = start + index;
             es::simd<uint32_t, 16> s_lo, m_lo, s_hi, m_hi;
             if (g < 2) {
                 s_lo = (sc0 >> (2 * g * 8)) & 63u;
@@ -1130,17 +1149,26 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE void process_sb_soa16(
                 s_hi = ((sc2 >> (k1 * 8)) & 0x0Fu) | (((sc0 >> (k1 * 8 + 6)) & 3u) << 4);
                 m_hi = ((sc2 >> (k1 * 8 + 4)) & 0x0Fu) | (((sc1 >> (k1 * 8 + 6)) & 3u) << 4);
             }
-            es::simd<uint32_t, 64> qv0 = es::block_load<uint32_t, 64>(w32 + (4 + g * 8) * 16);
-            es::simd<uint32_t, 64> qv1 = es::block_load<uint32_t, 64>(w32 + (4 + g * 8 + 4) * 16);
+            auto weight = [](const uint32_t* p) {
+                if constexpr (Pair) {
+                    using namespace sycl::ext::intel::esimd;
+                    sycl::ext::oneapi::experimental::properties hint{
+                        cache_hint_L1<cache_hint::uncached>, cache_hint_L2<cache_hint::cached>};
+                    return es::block_load<uint32_t, 64>(p, hint);
+                }
+                return es::block_load<uint32_t, 64>(p);
+            };
+            auto qv0 = weight(w32 + (4 + g * 8) * 16);
+            auto qv1 = weight(w32 + (4 + g * 8 + 4) * 16);
             es::simd<uint32_t, 128> bw_lo, bw_hi;
             bw_lo.template select<64, 1>(0)  = qv0 & 0x0F0F0F0Fu;
             bw_lo.template select<64, 1>(64) = qv1 & 0x0F0F0F0Fu;
             bw_hi.template select<64, 1>(0)  = (qv0 >> 4) & 0x0F0F0F0Fu;
             bw_hi.template select<64, 1>(64) = (qv1 >> 4) & 0x0F0F0F0Fu;
-            dpas_accum_soa16<NT, false, true>(
+            dpas_accum_soa16<NT, false, true, false, Pair>(
                 bw_lo, d * es::simd<float, 16>(s_lo), zf, dmin * es::simd<float, 16>(m_lo), zf,
                 X_raw, X_tiles, X_split, t_tile, nb32, sb * 8 + 2 * g + 0, acc);
-            dpas_accum_soa16<NT, false, true>(
+            dpas_accum_soa16<NT, false, true, false, Pair>(
                 bw_hi, d * es::simd<float, 16>(s_hi), zf, dmin * es::simd<float, 16>(m_hi), zf,
                 X_raw, X_tiles, X_split, t_tile, nb32, sb * 8 + 2 * g + 1, acc);
         }
@@ -1647,12 +1675,12 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE void process_sb_soa16(
     }
 }
 
-template <int QT, int NT, int WG_N = 2> class KXmxSoa16;
+template <int QT, int NT, int WG_N = 2, bool Pair = false> class KXmxSoa16;
 
 // WG=16 (WG_N=2 row-tiles = 32 rows x WG_K=8 K-splits; or WG_N=1 x WG_K=16 for narrow Q8_0 wkv):
 //   - 2x L1 activation reuse per WG
 //   - 1-pass up to T=64 (NT=1, 8, 16, 32, 64) with identical K reduction order -> 100% bit-exact T=1 == T=64!
-template <int QT, int NT, int WG_N = 2>
+template <int QT, int NT, int WG_N = 2, bool Pair = false>
 void launch_xmx_soa16(sycl::queue& q, const uint8_t* W_soa16,
                       const Q81BlockRaw* X_raw, const Q81Tile16* X_tiles, const Q81Tile16Split* X_split,
                       float* Y, int K, int N, int T, const sycl_rt::SyclIqTables& tbl) {
@@ -1689,7 +1717,7 @@ void launch_xmx_soa16(sycl::queue& q, const uint8_t* W_soa16,
     auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<kGrf>};
 #endif
 
-    q.parallel_for<KXmxSoa16<QT, NT, WG_N>>(
+    q.parallel_for<KXmxSoa16<QT, NT, WG_N, Pair>>(
         sycl::nd_range<2>({t_tiles, n_wgs * WG}, {1, WG}),
 #if STRATA_HAVE_GRF_PROPS
         props,
@@ -1716,7 +1744,7 @@ void launch_xmx_soa16(sycl::queue& q, const uint8_t* W_soa16,
             const uint8_t* w_tile_base = W_soa16 + tile_base_off;
 
             for (int sb = kid; sb < nsb; sb += WG_K) {
-                process_sb_soa16<QT, NT>(
+                process_sb_soa16<QT, NT, Pair>(
                     w_tile_base + static_cast<size_t>(sb) * kTileSbBytes,
                     sb, X_raw, X_tiles, X_split, t_tile, nb32, acc);
             }
@@ -2678,6 +2706,74 @@ void launch_pack_q8_1_tiles(sycl::queue& q, const Q81BlockRaw* X_q8_1,
             }
         }
     });
+}
+
+void launch_bmg_q4k_linear16(sycl::queue& q, const void* weights, const Q81Tile16* tiles,
+                             float* out, int K, int N, const sycl_rt::SyclIqTables& tbl) {
+    launch_xmx_soa16<12, 16, 2, true>(q, static_cast<const uint8_t*>(weights), nullptr, tiles, nullptr,
+                                 out, K, N, 16, tbl);
+}
+
+class KBmgQ4KQkvg;
+
+// Issue the four independent Q4_K projections as one grid. Leading with the two
+// narrow matrices avoids a partially occupied tail. Keep the existing 16-way
+// K split for K/V and 8-way split for Q/gate, including the order of each sum.
+void launch_bmg_q4k_qkvg(sycl::queue& q, const void* wq, const void* wk, const void* wv, const void* wg,
+                          const Q81BlockRaw* x, const Q81Tile16* tiles, const Q81Tile16Split* split,
+                          float* yq, float* yk, float* yv, float* yg, int T) {
+    constexpr int K = 6656, Q = 4096, KV = 256, WG = 16, NT = 16;
+    constexpr int sb_count = K / 256, sb_bytes = 16 * QtSbBytes<12>::kBytes;
+    constexpr int small = KV / 16, large = Q / 32, groups = 2 * (small + large);
+#if STRATA_HAVE_GRF_PROPS
+    auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>};
+#endif
+    q.parallel_for<KBmgQ4KQkvg>(
+        sycl::nd_range<1>(groups * WG, WG),
+#if STRATA_HAVE_GRF_PROPS
+        props,
+#endif
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            es::slm_init<WG * 8 * 64>();
+            const int group = it.get_group_linear_id();
+            const int lid = it.get_local_linear_id();
+            const bool narrow = group < 2 * small;
+            const bool first = group < small;
+            const bool query = group < 2 * small + large;
+            const void* weights = narrow ? (first ? wk : wv) : (query ? wq : wg);
+            float* out = narrow ? (first ? yk : yv) : (query ? yq : yg);
+            const int parts = narrow ? 16 : 8;
+            const int sub = narrow ? 0 : lid >> 3;
+            const int kid = narrow ? lid : lid & 7;
+            const int tile = narrow ? group % small : (group - 2 * small) % large * 2 + sub;
+            const auto* ptr = static_cast<const uint8_t*>(weights) + tile * sb_count * sb_bytes;
+
+            es::simd<float, 16> acc[NT];
+#pragma unroll
+            for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+            for (int sb = kid; sb < sb_count; sb += parts)
+                process_sb_soa16<12, NT>(ptr + sb * sb_bytes, sb, x, tiles, split, 0, K / 32, acc);
+
+#pragma unroll
+            for (int tb = 0; tb < NT; tb += 8) {
+#pragma unroll
+                for (int r = 0; r < 8; ++r)
+                    es::slm_block_store<float, 16>(((sub * 8 + r) * parts + kid) * 64, acc[tb + r]);
+                es::barrier();
+                if (kid < 8 && tb + kid < T) {
+                    const int base = (sub * 8 + kid) * parts * 64;
+                    es::simd<float, 16> sum = es::slm_block_load<float, 16>(base);
+#pragma unroll
+                    for (int j = 1; j < 8; ++j) sum += es::slm_block_load<float, 16>(base + j * 64);
+                    if (narrow) {
+#pragma unroll
+                        for (int j = 8; j < 16; ++j) sum += es::slm_block_load<float, 16>(base + j * 64);
+                    }
+                    es::block_store<float, 16>(out + (tb + kid) * (narrow ? KV : Q) + tile * 16, sum);
+                }
+                if (tb == 0) es::barrier();
+            }
+        });
 }
 
 bool launch_esimd_xmx_q8_1_soa16(sycl::queue& q, int qtype, const void* W_soa16,
