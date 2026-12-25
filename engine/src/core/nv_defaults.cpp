@@ -306,6 +306,11 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             t.push_back({"STRATA_DF_PDL", "1"});
             // Full-VRAM BW_BIG without --expert-profile: raise owned prefill chunk from 2048 to 8192 (headroom-checked, >= 4 GiB kept free).
             t.push_back({"STRATA_PF_OWN_CHUNK", "8192"});
+            // v0.2.45 (#11014) RTX 5090 silicon-verified 0-ULP winners (128/128 bit-exact, net-faster prefill + decode):
+            t.push_back({"STRATA_HC_BF16TC_PDL", "1"});
+            t.push_back({"STRATA_HC_BF16TC_NG", "4"});
+            t.push_back({"STRATA_PF_GDN_PIPE", "1"});
+            t.push_back({"STRATA_PF_PRUNE_39", "1"});
             // CUDA 13.0 sm_120 (170 SMs): double-stage fused GDN conv+scan (strictly guarded by qualify_schedule).
             if (cudart_version >= 13000) t.push_back({"STRATA_PF_GDN_DOUBLE_STAGE", "1"});
         }
