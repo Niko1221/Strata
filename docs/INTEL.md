@@ -492,6 +492,12 @@ prefill path (`moe_mmq.cu`) is not built. `--peer-device` (a second GPU as an ex
 message. The sm_90 thread-block-cluster sampler and QSA top-k have no SYCL counterpart. Images on the llama.cpp config are not wired;
 on the SYCL port they are ([Pictures](#pictures-on-an-arc)).
 
+## Flash-Next on Battlemage
+
+Flash-Next groups the 12 query heads per KV head into groups of eight and four for the default two-level ESIMD prompt attention on BMG-only AOT builds. It reuses the same selected cells and keeps the order of the 128-cell updates. Other precision settings and the ESIMD debug path keep the generic kernel.
+
+For native 2,560 by 640 experts, the BMG decode kernels share input loads across gate and up for IQ2_XXS, IQ2_S and IQ1_M. The corresponding Q2_0 down projection processes two output channels together. For IQ4_XS projections with 2,560 inputs, each token’s partial sums are contiguous in local memory. These kernels use the existing weight layout. BMG-only AOT builds fuse supported HC operations by default. Set `STRATA_HC_UPMIX=0` to disable fusion.
+
 ## Qwen4-35B-A3B GGUF on Battlemage
 
 The engine can keep the entire expert cache resident and use owned prompt buffers when both fit on a single Battlemage GPU. Explicit `--prefill-borrow` and `--no-prefill-borrow` remain available. The resident kernel groups require separate prompt buffers and a single request slot.
@@ -521,6 +527,17 @@ A single unbatched run can select one Battlemage GPU even when other GPUs are vi
 For a portable or Battlemage AOT build with Level Zero, `-DSTRATA_SYCL_TLA_EXPERT_GU=AUTO` (default) uses local sycl-tla headers from `STRATA_SYCL_TLA_DIR` or `engine/third_party/sycl-tla`. Use `ON` to require the kernels at configure time or `OFF` to omit them even with the headers present. This build option is independent of prompt attention. The row-count rules for combining gate/up and down GEMMs were checked with icpx 2026.1.1 and oneMKL 2026.1.0. When changing oneMKL, rerun the oneMKL split/merged, direct and gate/up byte-parity tests against the installed library and check windowed generations against the unmodified engine.
 
 The paired walk can borrow fewer expert-cache slots. For full host-mirror coverage, set `STRATA_LEND_MIRROR` to cover the loan reported at startup.
+
+### Flash-Next prefill and greedy decode on Battlemage
+
+The SYCL engine groups experts on 2,048–4,095 prompt rows and combines INT8 work for the same expert
+across two adjacent chunks. Decode consumes the last prompt token, so a 4,096-token prompt can use
+the grouped path. `STRATA_SYCL_F16_EXPERT_PAIR=1` retains the original FP16 pair schedule.
+
+On eligible Flash-Next requests, prefill and verification select sparse attention blocks in a streaming
+pass. Use `STRATA_TOPK_OLD` or `STRATA_TOPK_STREAM=0` to select the original implementation.
+Greedy sampling can split each vocabulary row across work-groups for the target and MTP.
+`STRATA_ARGMAX_MULTI=0` keeps one work-group per row.
 
 ## Switch reference
 
@@ -700,9 +717,9 @@ decimals. Prompt speed is unchanged.
 The eight "no" controls measured neutral or slightly slower on that configuration (an internal measurement; the single-control table is not published); they stay available for other models and cards. Unsupported layouts retain their
 existing paths. Explicit projection overrides take precedence over shape selection.
 
-### Opt-in SYCL prompt, decode, and streaming switches
+### SYCL prompt, decode, and streaming switches
 
-Every optimization switch below is **off by default** so existing single-card and multi-card behavior is unchanged unless explicitly requested:
+Flash-Next enables HC fusion automatically on supported Battlemage builds. The other switches below are off or unset by default.
 
 | Switch | Default | Purpose |
 |---|---|---|
@@ -715,6 +732,7 @@ Every optimization switch below is **off by default** so existing single-card an
 | `STRATA_BATCH_QSA_ATTN=1` | off | Batched multi-query QSA decode attention across verify-window rows |
 | `STRATA_QSA_TOPK_SCAN=1` | off | Parallel sub-group scan QSA top-k cell selection in decode verify windows |
 | `STRATA_QSA_SCORES_TRANSPOSED=1` | off | Transposed indexer block-score layout in QSA decode verify windows (`STRATA_ATTN_MERGE_ACTIVE=1` merges only active chunks) |
+| `STRATA_HC_UPMIX=0` | on for Flash-Next on BMG-only AOT builds | Set to 0 to disable both fused paths. Prefill combines the BF16 HC up projection and residual mix on eligible chunks of 512–32,768 rows. Native single-request verification combines HC and Q8_1 packing for one to four rows. Explicit GR choices take precedence in verification. |
 | `STRATA_HC_Q8=1` | off (SYCL) | Read GGUF `Q8_0` hyper-connection down/up/inject projections directly in decode |
 | `STRATA_GR_FUSED=1` | off | Fused hyper-connection RMSNorm + projection read kernel in `fused_gr` |
 | `STRATA_PF_BATCH_COPY=1` | off | Coalesce adjacent prefill ring expert uploads into batched host-to-device DMA copies |

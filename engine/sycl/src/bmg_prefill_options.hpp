@@ -13,6 +13,12 @@ inline Mode env_tri(const char* name) {
     return std::strcmp(value, "1") == 0 ? Mode::Enabled : Mode::Disabled;
 }
 
+inline bool flash_next_hc() {
+    static const bool enabled = env_tri("STRATA_HC_UPMIX") != Mode::Disabled &&
+                                !std::getenv("STRATA_HC_UPMIX_CHECK");
+    return enabled;
+}
+
 inline bool experts_enabled() {
     static const auto setting = env_tri("STRATA_SYCL_BMG_ROUTED_EXPERTS");
     return setting != Mode::Disabled;

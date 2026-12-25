@@ -53,6 +53,7 @@
 #include <cstdio>
 #include <utility>
 #include <optional>
+#include <string_view>
 #include <cstdlib>
 #include <type_traits>
 #include <map>
@@ -4696,15 +4697,35 @@ template<int KB>void iq3_public_xmx_T(int T,const uint8_t* w,const block_q8_1* x
 // the measured ones for every format; the two switches only print a note.
 // (the S26/S27 kernels and their launchers are not here: the canonical code is src/kernels/cuda/iq_kernels.cu, STRATA_EXPERT_V2 / STRATA_EXPERT_V2K; sycl/tools/fixups.py keeps this block out)
 
+constexpr bool flash_next_iq = std::string_view(strata::core::kGeometryName) == "flash_next";
+
+// IQ2_XXS stores four grid indices and four seven-bit sign codes per lane.
+// Read both words at their native 2-byte alignment. Use the same signed grid
+// expansion as IQ3_S, retaining Multi<16>'s integer rounding before scaling.
+__dpct_inline__ void paired_iq2xxs_prep(const block_iq2_xxs* block, int lane, MultiW& m) {
+    const auto* qs = reinterpret_cast<const uint8_t*>(block->qs) + 8 * lane;
+    const uint32_t codes = load4_a2(qs);
+    const uint32_t aux = load4_a2(qs + 4);
+    m.d = static_cast<float>(block->d);
+    m.a = (aux >> 27) | 1;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const auto grid = reinterpret_cast<const sycl::uint2*>(iq2xxs_grid)[(codes >> (8 * j)) & 255];
+        const unsigned signs = unpack_ksigns(uint8_t(aux >> (7 * j)));
+        m.w[2 * j] = iq3s_apply_sign(grid.x(), iq3s_sign_mask(signs));
+        m.w[2 * j + 1] = iq3s_apply_sign(grid.y(), iq3s_sign_mask(signs >> 4));
+    }
+}
+
 template<int TY, int E>
 __dpct_inline__ void rows_dot_reuse(const uintptr_t (&rows)[2],
                                    const block_q8_1* const* xs, int nb, int sub,
                                    float (&out)[2][E]) {
-    static_assert(TY == 22 || TY == 18 || TY == 21);
+    static_assert(TY == 16 || TY == 22 || TY == 18 || TY == 21);
     using F = Fmt<TY>;
     using M = Multi<TY>;
     static_assert(F::qk % 32 == 0 && 8 % F::ipb == 0 && M::NW == 8);
-    constexpr int BS = TY == 22 ? sizeof(block_iq2_s) :
+    constexpr int BS = TY == 16 ? sizeof(block_iq2_xxs) : TY == 22 ? sizeof(block_iq2_s) :
                        TY == 21 ? sizeof(block_iq3_s) : sizeof(block_iq3_xxs);
     constexpr int KSTEP = 8 / F::ipb, XB = F::qk / 32;
     const int iqs = F::step * (sub % F::ipb), kb0 = sub / F::ipb;
@@ -4724,7 +4745,10 @@ __dpct_inline__ void rows_dot_reuse(const uintptr_t (&rows)[2],
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
             MultiW m;
-            M::prep((const void*) wp[r], 0, iqs, m);
+            if constexpr (TY == 16)
+                paired_iq2xxs_prep(reinterpret_cast<const block_iq2_xxs*>(wp[r]), sub, m);
+            else
+                M::prep((const void*) wp[r], 0, iqs, m);
 #pragma unroll
             for (int e = 0; e < E; ++e) {
                 int s0 = 0, s1 = 0;
@@ -4799,6 +4823,12 @@ __dpct_inline__ void native_gu_row_reuse_kernel(
 }
 
 template<int TG>
+bool gu_three_entries(const sycl::device& d) {
+    static const bool e3 = TG == 21 || strata::bm_default_on("STRATA_EXPERT_ROW_E3", d, false);
+    return e3;
+}
+
+template<int TG>
 void launch_gu_row_reuse(unsigned groups, dpct::queue_ptr s,
                          const unsigned long long* ptr, const int32_t* start,
                          const int32_t* ng, const int32_t* tok,
@@ -4807,8 +4837,7 @@ void launch_gu_row_reuse(unsigned groups, dpct::queue_ptr s,
     const unsigned gx = (unsigned) ((2 * L.n_ff + 63) / 64);
     auto props = sycl::ext::oneapi::experimental::properties{
         sycl::ext::oneapi::experimental::use_root_sync};
-    static const bool e3 = TG == 21 || strata::bm_default_on("STRATA_EXPERT_ROW_E3", s->get_device(), false);
-    if (e3) {
+    if (gu_three_entries<TG>(s->get_device())) {
         static const bool logged = [] {
             std::fprintf(stderr, "strata: %s exact three-entry row reuse enabled\n",
                          TG == 22 ? "IQ2_S" : TG == 21 ? "IQ3_S" : "IQ3_XXS");
@@ -4829,6 +4858,84 @@ void launch_gu_row_reuse(unsigned groups, dpct::queue_ptr s,
         [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] {
             native_gu_row_reuse_kernel<TG>(ptr, start, ng, tok, xq, L, gate, up);
         });
+}
+
+// IQ1_M has an extra delta for each group of eight. Reuse the existing
+// Split<29> decoder for both channels and all hits on the same expert.
+template<int E>
+__dpct_inline__ void fn_iq1_rows(const uintptr_t (&rows)[2], const block_q8_1* const* xs,
+                                    int blocks, int lane, float (&out)[2][E]) {
+    using IQ = Split<29>;
+    float sum[2][E] = {};
+#pragma unroll 2
+    for (int k = 0; k < blocks; ++k) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const auto weights = IQ::load(reinterpret_cast<const void*>(rows[r]), k, lane);
+#pragma unroll
+            for (int i = 0; i < E; ++i) sum[r][i] += IQ::apply(weights, xs[i] + 8 * k, lane);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+#pragma unroll
+        for (int i = 0; i < E; ++i) out[r][i] = lanes_sum<8>(sum[r][i]);
+}
+
+// Flash-Next's 640 output channels fit exactly 20 groups. Pair the gate and
+// up of each channel, keeping one set of Q8_1 inputs for both projections.
+// Expert groups can be empty and the launch grid can be smaller than *ng.
+template<int TG>
+bool launch_fn_iq_gu(unsigned groups, dpct::queue_ptr s, const unsigned long long* ptr,
+                      const int32_t* start, const int32_t* ng, const int32_t* tok,
+                      const block_q8_1* xq, const NativeExpertLayout& L, float* gate, float* up) {
+    static_assert(TG == 16 || TG == 22 || TG == 29);
+    constexpr int width = 2560, ff = 640, rows = 256 / 8;
+    constexpr int blocks = width / Fmt<TG>::qk;
+    constexpr size_t block = TG == 16 ? sizeof(block_iq2_xxs) : TG == 22 ? sizeof(block_iq2_s) : sizeof(block_iq1_m);
+    constexpr size_t pitch = blocks * block;
+    if (L.n_embd != width || L.n_ff != ff || L.gu_row != pitch || L.up_off != ff * pitch ||
+        L.gu_nib || L.had_block || L.tail_off) return false;
+    const auto d = s->get_device();
+    if (strata::intel_gpu_gen(d) != strata::IntelGpuGen::Battlemage || strata::intel_gpu_xe3(d)) return false;
+    static const bool noted = (std::fprintf(stderr, "strata: Flash-Next %s paired gate/up (8 lanes per row)\n",
+                                           TG == 16 ? "IQ2_XXS" : TG == 22 ? "IQ2_S" : "IQ1_M"), true);
+    (void) noted;
+    strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<
+        dpct_kernel_name<class fn_iq_gu, dpct_kernel_scalar<TG>>>(
+        sycl::nd_range<3>(sycl::range<3>(1, groups, (ff / rows) * 256), sycl::range<3>(1, 1, 256)),
+        [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
+            const int count = *ng, lane = it.get_local_id(2) % 8;
+            const int row = it.get_group(2) * rows + it.get_local_id(2) / 8;
+            for (int g = it.get_group(1); g < count; g += it.get_group_range(1)) {
+                const uintptr_t w = ptr[g] + row * pitch;
+                const uintptr_t weights[2] = {w, w + ff * pitch};
+                int e = start[g];
+                const int end = start[g + 1];
+                auto pass = [&](auto entries) {
+                    constexpr int E = decltype(entries)::value;
+                    const block_q8_1* xs[E];
+#pragma unroll
+                    for (int i = 0; i < E; ++i) xs[i] = xq + size_t(tok[e + i]) * (width / 32);
+                    float y[2][E];
+                    if constexpr (TG == 29) fn_iq1_rows<E>(weights, xs, blocks, lane, y);
+                    else rows_dot_reuse<TG, E>(weights, xs, blocks, lane, y);
+                    if (lane == 0) {
+#pragma unroll
+                        for (int i = 0; i < E; ++i) {
+                            const size_t offset = size_t(e + i) * ff + row;
+                            gate[offset] = y[0][i];
+                            up[offset] = y[1][i];
+                        }
+                    }
+                    e += E;
+                };
+                while (e + 4 <= end) pass(std::integral_constant<int, 4>{});
+                if (e + 2 <= end) pass(std::integral_constant<int, 2>{});
+                if (e < end) pass(std::integral_constant<int, 1>{});
+            }
+        });
+    return true;
 }
 
 // BEGIN PRIVATE GU22 ROW REUSE ONLY
@@ -7129,10 +7236,18 @@ void launch_gu_port(unsigned groups, dpct::queue_ptr s, const unsigned long long
         if (g_iq2xxs_reuse) { launch_gu_iq2xxs_reuse(groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); return; }
     }
 #if !STRATA_GRID_SLM
+    if constexpr ((TG == 16 || TG == 29) && LN == 8 && KM && flash_next_iq) {
+        if (!g_old_kernels && !g_split_multi &&
+            launch_fn_iq_gu<TG>(groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up)) return;
+    }
     if constexpr ((TG == 22 || TG == 18) && LN == 8) {
         static const bool reuse = strata::bm_default_on(TG == 22 ? "STRATA_IQ2S_GU_ROW_REUSE" : "STRATA_IQ3XXS_GU_ROW_REUSE", s->get_device());
         if (reuse && !g_old_kernels && !g_split_multi &&
             strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage) {
+            if constexpr (TG == 22 && KM && flash_next_iq) {
+                if (!gu_three_entries<TG>(s->get_device()) &&
+                    launch_fn_iq_gu<TG>(groups, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up)) return;
+            }
             static const bool note = [] {
                 std::fprintf(stderr, "strata: %s raw two-row GU reuse enabled (8 lanes, SIMD16)\n",
                              TG == 22 ? "IQ2_S" : "IQ3_XXS");
@@ -9297,6 +9412,90 @@ void launch_gu_kqp_b70_unfused_sg16(unsigned gy, dpct::queue_ptr s,
     else launch_gu_kqp_b70_unfused_sg16_ln<TG, 8>(gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
 }
 
+// Two output channels share each Q8_1 activation. The 20 input blocks
+// stay striped across the original eight lanes (8 + 8 + 4). Unpack the
+// same Q2_0 codes as Fmt<42>::dot_word_expand with one load per half-block.
+template<int E>
+__dpct_inline__ void fn_q2_down_pair(const block_q2_0* w, const block_q8_1* h, int lane,
+                                     float (&out)[2][E]) {
+    float sum[2][E] = {};
+#pragma unroll
+    for (int stripe = 0; stripe < 3; ++stripe) {
+        const int k = stripe * 8 + lane;
+        if (k >= 20) continue;
+        int u[E][8];
+        float d[E];
+#pragma unroll
+        for (int j = 0; j < E; ++j) {
+            const auto& chunk = h[j * 20 + k];
+            d[j] = float(chunk.ds[0]);
+#pragma unroll
+            for (int l = 0; l < 8; ++l) u[j][l] = get_int_b4(chunk.qs, l);
+        }
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const auto& block = w[10 * 32 * r + k / 2];
+            const auto q = load8_a2(block.qs + 8 * (k % 2));
+            const float scale = block.d;
+            int acc[E] = {};
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                const uint32_t v = (t >= 4 ? uint32_t(q.y()) : uint32_t(q.x())) >> ((t % 4) * 8);
+                const int weights = static_cast<int>(q2_0_decode4(v));
+#pragma unroll
+                for (int j = 0; j < E; ++j) acc[j] = ggml_cuda_dp4a(weights, u[j][t], acc[j]);
+            }
+#pragma unroll
+            for (int j = 0; j < E; ++j) {
+                // Round the block product before adding it, as in Multi<42>::finish.
+                const float value = scale * d[j] * float(acc[j]);
+                sum[r][j] += value;
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+#pragma unroll
+        for (int j = 0; j < E; ++j) out[r][j] = lanes_sum<8>(sum[r][j]);
+}
+
+[[maybe_unused]] inline void launch_fn_q2_down(unsigned groups, dpct::queue_ptr s, const unsigned long long* ptr,
+                       const int32_t* start, const int32_t* ng, const int32_t* dst,
+                       const block_q8_1* hq, size_t offset, float* out) {
+    static_assert(sizeof(block_q2_0) == 18);
+    constexpr int rows = 256 / 8, width = 2560, pairs = width / (rows * 2);
+    static const bool noted = (std::fprintf(stderr, "strata: Flash-Next paired Q2_0 down (8 lanes per row)\n"), true);
+    (void) noted;
+    strata::kprof::kp(s, __FILE__, __func__, __LINE__)->parallel_for<class FnQ2DownPair>(
+        sycl::nd_range<3>(sycl::range<3>(1, groups, pairs * 256), sycl::range<3>(1, 1, 256)),
+        [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
+            const int lane = it.get_local_id(2) % 8;
+            const int row = it.get_group(2) * (2 * rows) + it.get_local_id(2) / 8;
+            const int count = *ng;
+            for (int g = it.get_group(1); g < count; g += it.get_group_range(1)) {
+                const auto* w = reinterpret_cast<const block_q2_0*>(ptr[g] + offset) + row * 10;
+                int e = start[g];
+                const int end = start[g + 1];
+                auto pass = [&](auto n) {
+                    constexpr int E = decltype(n)::value;
+                    float v[2][E];
+                    fn_q2_down_pair<E>(w, hq + size_t(e) * 20, lane, v);
+                    if (lane == 0) {
+#pragma unroll
+                        for (int r = 0; r < 2; ++r)
+#pragma unroll
+                            for (int j = 0; j < E; ++j)
+                                out[size_t(dst[e + j]) * width + row + rows * r] = v[r][j];
+                    }
+                    e += E;
+                };
+                while (e + 4 <= end) pass(std::integral_constant<int, 4>{});
+                if (e + 2 <= end) pass(std::integral_constant<int, 2>{});
+                if (e < end) pass(std::integral_constant<int, 1>{});
+            }
+        });
+}
+
 template <int TD>
 void launch_down_kqp_b70_sg16(unsigned gy, dpct::queue_ptr s,
                               const unsigned long long *grp_ptr, const int32_t *grp_start,
@@ -9305,6 +9504,13 @@ void launch_down_kqp_b70_sg16(unsigned gy, dpct::queue_ptr s,
     constexpr int LN = 8;
     constexpr int ROWS = 256 / LN;
     constexpr bool Q2_EXP = (TD == 42);
+    if constexpr (Q2_EXP && flash_next_iq) {
+        if ((L.gu_type == 16 || L.gu_type == 22 || L.gu_type == 29) && L.n_embd == 2560 && L.n_ff == 640 &&
+            L.d_row == 10 * sizeof(block_q2_0) && !L.tail_off && !L.gu_nib && !L.had_block) {
+            launch_fn_q2_down(gy, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L.down_off, out);
+            return;
+        }
+    }
     const unsigned gx = (unsigned) ((L.n_embd + ROWS - 1) / ROWS);
     strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_down_kqp_b70_sg16, dpct_kernel_scalar<TD>>>(
         sycl::nd_range<3>(sycl::range<3>(1, gy, (size_t) gx * 256), sycl::range<3>(1, 1, 256)),

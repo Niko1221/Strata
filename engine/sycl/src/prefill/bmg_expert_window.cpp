@@ -1,5 +1,6 @@
 #include "bmg_expert_window.hpp"
 #include "bmg_direct_experts.hpp"
+#include "../flash_next_options.hpp"
 #include "strata/prefill/bmg_gate_up.hpp"
 #include "strata/prefill/esimd_moe.hpp"
 #include "strata/prefill/kernels.hpp"
@@ -14,6 +15,9 @@ std::vector<Batch> plan_batches(const PairPiece (&pieces)[2], int chunk, int gu_
                                 double cross, bool use_direct) {
     std::vector<Batch> work;
     std::array<std::vector<Slice>, 512> dense;
+    const bool group_i8 = strata::flash_next::geometry && bmg::experts_enabled() &&
+                          bmg::window_mode() != bmg::Mode::Disabled;
+    std::array<std::vector<Slice>, 512> paired_i8;
     for (int c = 0; c < 2; ++c) {
         auto& pc = pieces[c];
         std::vector<int> active;
@@ -38,13 +42,33 @@ std::vector<Batch> plan_batches(const PairPiece (&pieces)[2], int chunk, int gu_
             for (int j = 0; j < size; ++j) {
                 int e = active[i + j];
                 Slice sl{c, pc.count[e], pc.off[e]};
-                if (use8 || (variant >= 0 && sl.rows <= 32))
+                if (use8 && group_i8)
+                    paired_i8[e].push_back(sl);
+                else if (use8 || (variant >= 0 && sl.rows <= 32))
                     special.experts.push_back({e, {sl}});
                 else
                     dense[e].push_back(sl);
             }
             if (!special.experts.empty())
                 work.push_back(std::move(special));
+        }
+    }
+    if (group_i8 && can8) {
+        // Classify at the original crossover before combining. INT8 DPAS does
+        // not change its reduction order with M. Gather makes both slices of
+        // an expert consecutive, with their respective scatter maps intact.
+        int rows = 0;
+        for (int e = 0; e < 512; ++e) {
+            if (paired_i8[e].empty()) continue;
+            int n = 0;
+            for (const auto& sl : paired_i8[e]) n += sl.rows;
+            if (!rows || work.back().experts.size() == 16 || rows + n > 2 * chunk) {
+                work.push_back({});
+                work.back().kind = BatchKind::Int8;
+                rows = 0;
+            }
+            work.back().experts.push_back({e, std::move(paired_i8[e])});
+            rows += n;
         }
     }
     // The gate and down GEMMs have different M-dependent FP32 reduction orders.
@@ -112,7 +136,8 @@ bool project_group(const Batch& group, const kernels::cpu::NativeFmt& fmt, const
         Layout lo;
         int32_t counts[16];
         for (int i = 0; i < cc; ++i)
-            counts[i] = group.experts[i].slices[0].rows;
+            counts[i] = group.experts[i].slices[0].rows +
+                        (group.experts[i].slices.size() == 2 ? group.experts[i].slices[1].rows : 0);
         make_layout(lo, counts, cc);
         Workspace ws;
         if (!workspace(lo, N, kFF, ws, &queue)) {

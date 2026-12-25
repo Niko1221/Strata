@@ -381,12 +381,19 @@ strata_resolve(_kernels ${_kernel_files} src/kernels/ngram.cpp src/ngram/ple_rea
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_xmx.dp.cpp)   # port-only: the XMX prompt attention
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_union.dp.cpp) # port-only: the same over 8-query selection unions
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp) # port-only: the int8 DPAS (ESIMD) prompt attention
+if(_i8_esimd AND NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "flash_next"
+   AND NOT _sycl_with_spir64 AND _sycl_aot_devs MATCHES "^bmg(-g(21|31))?(,bmg(-g(21|31))?)*$")
+  set(_fn_esimd_heads ON)
+  set_property(SOURCE src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp APPEND PROPERTY
+    COMPILE_DEFINITIONS STRATA_FN_QSA_12=1)
+endif()
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/weight_permute.dp.cpp)
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/ep_kernels.dp.cpp)            # port-only: expert parallelism over two cards (#3273)
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/b70_xmx_esimd.dp.cpp)         # port-only: STRATA_KQP_B70 0-ULP INT8 XMX ESIMD kernels
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/vhead_bitplane_esimd.dp.cpp)  # port-only: Xe2 ESIMD INT8 DPAS bitplane LM head Stage 1
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/vhead_bitplane_sycl.dp.cpp)   # port-only: Xe2 bitplane LM head repack & Stage 2 exact refiner
 add_library(strata_kernels STATIC ${_kernels})
+target_sources(strata_kernels PRIVATE src/kernels/cuda/fn_qsa_stream.dp.cpp)
 target_include_directories(strata_kernels PRIVATE ${STRATA_ROOT}/third_party/ggml)
 target_link_libraries(strata_kernels PUBLIC strata_core)
 
@@ -464,6 +471,13 @@ else()
   endif()
 endif()
 target_link_libraries(strata_prefill PUBLIC strata_engine)
+if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "flash_next"
+   AND STRATA_SYCL_AOT MATCHES "^bmg(-g(21|31))?(,bmg(-g(21|31))?)*$")
+  set(_fn_bmg_aot ON)
+  target_compile_definitions(strata_prefill PRIVATE STRATA_HAS_FN_HC_UPMIX=1)
+  set_property(SOURCE src/core/verify.cpp src/kernels/cuda/fused_gr.dp.cpp
+               APPEND PROPERTY COMPILE_DEFINITIONS STRATA_HAS_FN_HC_UPMIX=1)
+endif()
 
 # The native Qwen4 kernels use the Xe2 DPAS layout. Keep their images out of portable
 # and mixed-architecture builds.
@@ -607,6 +621,29 @@ target_link_libraries(b70_xmx_parity PRIVATE strata_kernels)
 # --- the kernel parity self-tests (each runs on the card and compares against a CPU reference) ---------------------
 if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU_QUANT: it decides whether ggml is configured)
   enable_testing()
+  if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "flash_next")
+    add_executable(flash_next_options_test src/prefill/flash_next_options_test.cpp)
+    target_link_libraries(flash_next_options_test PRIVATE strata_includes)
+    function(test_fn_options name expected)
+      set(clear)
+      foreach(key IN ITEMS TOPK_OLD TOPK_STREAM TOPK_CAPACITY_GUARD TOPK_ACTIVE_ANY QSA_TOPK_SCAN
+          QSA_SCORES_TRANSPOSED SCORES_MULTI QSA_EARLY_EXIT SYCL_F16_EXPERT_PAIR
+          SYCL_BMG_ROUTED_EXPERTS SYCL_BMG_EXPERT_WINDOW HC_UPMIX HC_UPMIX_CHECK)
+        list(APPEND clear "--unset=STRATA_${key}")
+      endforeach()
+      add_test(NAME fn_options_${name} COMMAND ${CMAKE_COMMAND} -E env ${clear} ${ARGN}
+        $<TARGET_FILE:flash_next_options_test> "${expected}")
+    endfunction()
+    test_fn_options(default topk,verify,group,hc)
+    test_fn_options(legacy group,hc STRATA_TOPK_OLD=1)
+    test_fn_options(verify topk,group,hc STRATA_QSA_SCORES_TRANSPOSED=1)
+    test_fn_options(pair topk,verify,pair,hc STRATA_SYCL_F16_EXPERT_PAIR=1)
+    test_fn_options(no_experts topk,verify,hc STRATA_SYCL_BMG_ROUTED_EXPERTS=0)
+    test_fn_options(no_window topk,verify,hc STRATA_SYCL_BMG_EXPERT_WINDOW=0)
+    test_fn_options(hc_off topk,verify,group STRATA_HC_UPMIX=0)
+    test_fn_options(hc_on topk,verify,group,hc STRATA_HC_UPMIX=1)
+    test_fn_options(hc_check topk,verify,group STRATA_HC_UPMIX=1 STRATA_HC_UPMIX_CHECK=1)
+  endif()
   add_executable(bmg_expert_window_plan_test src/prefill/bmg_expert_window_plan_test.cpp)
   add_test(NAME bmg_expert_window_plan_test COMMAND bmg_expert_window_plan_test)
   add_executable(kq_group_test src/prefill/kq_group_test.cpp)
@@ -696,6 +733,10 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
     add_test(NAME ${probe} COMMAND ${probe})
     set_tests_properties(${probe} PROPERTIES SKIP_RETURN_CODE 77)
   endforeach()
+  if(_fn_bmg_aot)
+    add_test(NAME fn_combine_parity COMMAND bmg_gdn_residual_parity --routed)
+    set_tests_properties(fn_combine_parity PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
   add_test(NAME bmg_gdn_auto_dispatch COMMAND ${CMAKE_COMMAND} -E env --unset=STRATA_GDN_CONV_SERIAL --unset=STRATA_GDN_CONVL2
     $<TARGET_FILE:bmg_gdn_tiles_parity> --auto)
   add_test(NAME bmg_gdn_serial_override COMMAND ${CMAKE_COMMAND} -E env STRATA_GDN_CONV_SERIAL=1 STRATA_GDN_CONVL2=1
@@ -731,7 +772,18 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
     target_link_libraries(${p}_parity PRIVATE strata_kernels)
     add_test(NAME ${p}_parity COMMAND ${p}_parity --selftest)
   endforeach()
+  # the greedy argmax with one work-group per row (the split one is the default; see sample_greedy_cluster)
+  add_test(NAME sampler_parity_one_block_argmax COMMAND ${CMAKE_COMMAND} -E env STRATA_ARGMAX_MULTI=0
+           $<TARGET_FILE:sampler_parity> --selftest)
   target_link_libraries(gdn_parity PRIVATE strata_prefill)  # prefill recurrence variant tests
+  if(_fn_bmg_aot)
+    target_compile_definitions(gr_fused_parity PRIVATE STRATA_HAS_FN_HC_UPMIX=1)
+    add_executable(fn_hc_upmix_test src/prefill/fn_hc_upmix_test.cpp)
+    target_compile_definitions(fn_hc_upmix_test PRIVATE STRATA_HAS_FN_HC_UPMIX=1)
+    target_link_libraries(fn_hc_upmix_test PRIVATE strata_prefill)
+    add_test(NAME fn_hc_upmix_parity COMMAND fn_hc_upmix_test)
+    set_tests_properties(fn_hc_upmix_parity PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
   add_test(NAME prefill_gdn_parity COMMAND gdn_parity --selftest --prefill-only)
   if(_q4s_gdn_c16)
     if(_i8_esimd)
@@ -871,6 +923,13 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_executable(qsa_prompt_attn_parity ${_src})
   target_link_libraries(qsa_prompt_attn_parity PRIVATE strata_kernels)
   add_test(NAME qsa_prompt_attn_parity COMMAND qsa_prompt_attn_parity 8192 512 2)
+  if(_fn_esimd_heads)
+    target_compile_definitions(qsa_prompt_attn_parity PRIVATE STRATA_FN_QSA_12=1)
+    add_test(NAME fn_esimd_order_dense COMMAND qsa_prompt_attn_parity 743 743 1 --esimd-order)
+    add_test(NAME fn_esimd_order_sparse COMMAND qsa_prompt_attn_parity 8192 257 1 --esimd-order)
+    set_tests_properties(fn_esimd_order_dense fn_esimd_order_sparse PROPERTIES
+      ENVIRONMENT "STRATA_ESIMD_LV=2;STRATA_PROMPT_ATTN_ESIMD=1" SKIP_RETURN_CODE 77)
+  endif()
   if(_tla_attn_enabled)
     target_compile_definitions(qsa_prompt_attn_parity PRIVATE STRATA_SYCL_TLA_ATTN=1)
     add_test(NAME qsa_bmg_default_prefill_parity COMMAND ${CMAKE_COMMAND} -E env
@@ -905,6 +964,10 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   target_link_libraries(qsa_select_bench PRIVATE strata_kernels)
   add_executable(iq2xxs_fused_parity ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/iq2xxs_fused_parity.cpp)
   target_link_libraries(iq2xxs_fused_parity PRIVATE strata_kernels)
+  add_executable(fn_qsa_stream_parity src/kernels/fn_qsa_stream_parity.cpp)
+  target_link_libraries(fn_qsa_stream_parity PRIVATE strata_kernels)
+  add_test(NAME fn_qsa_stream_parity COMMAND fn_qsa_stream_parity)
+  set_tests_properties(fn_qsa_stream_parity PROPERTIES SKIP_RETURN_CODE 77)
   add_test(NAME iq2xxs_fused_parity COMMAND ${CMAKE_COMMAND} -E env
     --unset=STRATA_SYCL_BMG_ROUTED_EXPERTS $<TARGET_FILE:iq2xxs_fused_parity>)
   add_test(NAME bmg_native_dequant_parity COMMAND ${CMAKE_COMMAND} -E env

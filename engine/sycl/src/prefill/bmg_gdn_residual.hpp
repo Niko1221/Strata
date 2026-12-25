@@ -38,13 +38,13 @@ inline constexpr int Subgroup = 16;
 
 // Consume routed rows in rank order, once per token, before the four HC
 // streams read the result in local memory.
-template <bool Half>
+template <bool Half, int TopK = 8>
 inline sycl::float4 routed_mix4(const Q4sCombine& input, size_t token, int col) {
     constexpr int N = kDefaultN;
     sycl::float4 mix(0.f);
 #pragma unroll
-    for (int rank = 0; rank < 8; ++rank) {
-        const size_t i = token * 8 + rank;
+    for (int rank = 0; rank < TopK; ++rank) {
+        const size_t i = token * TopK + rank;
         const size_t row = input.slots[i];
         sycl::float4 x;
         if constexpr (Half)
@@ -123,15 +123,16 @@ inline void write_norm_row(sycl::nd_item<1> it, const WriteNorm& out, int64_t t,
     }
 }
 
-template <bool Combine, bool Half = false>
+template <bool Combine, bool Half = false, int TopK = 8>
 inline void write_norm(sycl::queue& q, float* r, const float* bo, const float* inj, int64_t stride, const float* weight,
                        float eps, float* rs, uint16_t* hi, uint16_t* lo, int64_t rows, int64_t image_stride,
                        Q4sCombine input = {}) {
     constexpr int N = kDefaultN;
-    static_assert(!Combine || (HC == 4 && N == 2048));
+    static_assert(!Combine || (HC == 4 && ((N == 2048 && TopK == 8) || (N == 2560 && TopK == 10))));
+    constexpr auto name = TopK == 10 ? "fn_combine_write_norm" : "q4s_combine_write_norm";
     const WriteNorm out{r, inj, stride, weight, eps, rs, hi, lo, image_stride};
     constexpr int group_size = Combine ? NormThreads * HC : NormThreads;
-    strata::kprof::kp(&q, __FILE__, Combine ? "q4s_combine_write_norm" : __func__, __LINE__)->submit([&](sycl::handler& cgh) {
+    strata::kprof::kp(&q, __FILE__, Combine ? name : __func__, __LINE__)->submit([&](sycl::handler& cgh) {
         sycl::local_accessor<float, 1> sums(Combine ? 8 * HC : 8, cgh);
         sycl::local_accessor<sycl::float4, 1> mix(Combine ? (N / 4) : 1, cgh);
         cgh.parallel_for(sycl::nd_range<1>{size_t(rows) * HC * NormThreads, group_size},
@@ -144,7 +145,7 @@ inline void write_norm(sycl::queue& q, float* r, const float* bo, const float* i
                              const int off_c = Combine ? c * 8 : 0;
                              if constexpr (Combine) {
                                  for (int i = tid; i < N / 4; i += group_size)
-                                     mix[i] = routed_mix4<Half>(input, size_t(t), i * 4);
+                                     mix[i] = routed_mix4<Half, TopK>(input, size_t(t), i * 4);
                                  it.barrier(sycl::access::fence_space::local_space);
                              }
                              write_norm_row<N>(it, out, t, c, id, sums, off_c, [&](int d) {

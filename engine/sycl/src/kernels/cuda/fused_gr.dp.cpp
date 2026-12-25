@@ -529,32 +529,49 @@ __dpct_inline__ void gr_norm_bounds_port_kernel(GrMulti m) {
         *reinterpret_cast<sycl::float4*>(xn + i) = sycl::float4(x.x() * rs, x.y() * rs, x.z() * rs, x.w() * rs);
     }
 }
+template<bool Strided = false>
 void launch_qwen4_gr_norm(sycl::queue* queue, const GrMulti& m) {
     constexpr int Width = 32;
     const size_t groups = size_t(m.T) * HC;
+    // For contiguous verification rows a single descriptor suffices. Avoid
+    // dynamically indexing a kernel argument with one record per token.
+    const auto args = [&] {
+        if constexpr (Strided) return m.a[0];
+        else return m;
+    }();
+    auto* xn = m.xn;
     strata::kprof::kp(queue, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sums(WARPS, h);
         h.parallel_for(sycl::nd_range<1>{groups * THREADS, THREADS},
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(Width)]] {
                 const int group = item.get_group_linear_id();
                 const int tok = group / HC, stream = group % HC;
-                const auto& a = m.a[tok];
+                const auto& a = [&]() -> const FusedGrArgs& {
+                    if constexpr (Strided) return args;
+                    else return args.a[tok];
+                }();
+                const int channel = Strided ? group : stream;
                 const int thread = item.get_local_linear_id();
                 const int lane = thread % Width, warp = thread / Width;
-                const float gate = a.apply ? 2.f * sigmoidf_(a.inj_prev[stream] / float(HC)) : 0.f;
-                auto* output = reinterpret_cast<sycl::float4*>(m.xn + size_t(tok) * D + stream * N);
+                const float gate = a.apply ? 2.f * sigmoidf_(a.inj_prev[channel] / float(HC)) : 0.f;
+                auto* output = reinterpret_cast<sycl::float4*>(xn + size_t(tok) * D + stream * N);
                 const auto* norm = reinterpret_cast<const sycl::float4*>(a.w_norm + stream * N);
-                const auto* in = reinterpret_cast<const sycl::float4*>(a.R + stream * N);
-                sycl::float4 weighted[N / (THREADS * 4)];
+                const auto* in = reinterpret_cast<const sycl::float4*>(a.R + channel * N);
+                // The original loop assigns a float4 by its global column.
+                // A 2,560-wide stream starts half a work-group later on odd streams.
+                constexpr int chunks = (N / 4 + THREADS - 1) / THREADS;
+                const int first = (thread - stream * (N / 4)) & (THREADS - 1);
+                sycl::float4 weighted[chunks];
                 float sum = 0.f;
 #pragma unroll
-                for (int chunk = 0; chunk < N / (THREADS * 4); ++chunk) {
-                    const int idx = thread + chunk * THREADS;
+                for (int chunk = 0; chunk < chunks; ++chunk) {
+                    const int idx = first + chunk * THREADS;
+                    if (idx >= N / 4) continue;
                     auto r = in[idx];
                     if (a.apply) {
-                        const auto bo = reinterpret_cast<const sycl::float4*>(a.bo_prev)[idx];
+                        const auto bo = reinterpret_cast<const sycl::float4*>(a.bo_prev + (Strided ? tok * N : 0))[idx];
                         r = sycl::fma(bo, sycl::float4(gate), r);
-                        reinterpret_cast<sycl::float4*>(a.R_out + stream * N)[idx] = r;
+                        reinterpret_cast<sycl::float4*>(a.R_out + channel * N)[idx] = r;
                     }
                     sum += r.x() * r.x() + r.y() * r.y() + r.z() * r.z() + r.w() * r.w();
                     weighted[chunk] = r * norm[idx];
@@ -572,10 +589,12 @@ void launch_qwen4_gr_norm(sycl::queue* queue, const GrMulti& m) {
 #pragma unroll
                 for (int w = 0; w < WARPS; ++w) rs += sums[w];
                 rs = sycl::rsqrt(rs / float(N) + a.eps);
-                if (thread == 0) a.rs[stream] = rs;
+                if (thread == 0) a.rs[channel] = rs;
 #pragma unroll
-                for (int chunk = 0; chunk < N / (THREADS * 4); ++chunk)
-                    output[thread + chunk * THREADS] = weighted[chunk] * rs;
+                for (int chunk = 0; chunk < chunks; ++chunk) {
+                    const int idx = first + chunk * THREADS;
+                    if (idx < N / 4) output[idx] = weighted[chunk] * rs;
+                }
             });
     });
 }
@@ -1322,11 +1341,12 @@ bool a770_gr16(sycl::queue* q) {
     }();
     return v;
 }
+template<bool PrepareLo = false>
 void launch_gr_down_reduce_more(dpct::queue_ptr st, const GrMulti& m) {
     const unsigned nred = unsigned((m.T * GRS_ROWS + 127) / 128);
-    strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_down_reduce_more, dpct_kernel_scalar<0>>>(
+    strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_down_reduce_more, dpct_kernel_scalar<int(PrepareLo)>>>(
         sycl::nd_range<3>(sycl::range(1, 1, nred) * sycl::range(1, 1, 128), sycl::range(1, 1, 128)),
-        [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { gr_down_reduce_kernel<true>(m); });
+        [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { gr_down_reduce_kernel<true, PrepareLo>(m); });
 }
 template <bool BIG, int SG>
 void launch_gr_down_more_sg(dpct::queue_ptr st, const GrMulti& m) {
@@ -1371,7 +1391,7 @@ struct Qwen4DownArgs {
     int tokens;
 };
 
-template<int Tokens>
+template<int Tokens, bool PrepareLo = false>
 void qwen4_gr_down(sycl::queue* queue, const GrMulti& m) {
     // Preserve the four-lane dot and the ordered slice reduction. SIMD16
     // holds four rows per subgroup, with one vector load per dot8 activation.
@@ -1418,7 +1438,7 @@ void qwen4_gr_down(sycl::queue* queue, const GrMulti& m) {
                 }
             });
     });
-    launch_gr_down_reduce_more(queue, m);
+    launch_gr_down_reduce_more<PrepareLo>(queue, m);
 }
 
 inline sycl::uint4 qwen4_hc_unpack_words(sycl::uint2 sig, uint32_t exponents, unsigned bias) {
@@ -1774,12 +1794,12 @@ inline sycl::uint4 qwen4_hc_up_q6_words(const uint8_t* packed, size_t chunk) {
     return words;
 }
 
-template<int Tokens, bool Packed, bool Quant, int Q6 = 0, bool Strided = false>
+template<int Tokens, bool Packed, bool Quant, int Q6 = 0, bool Strided = false, bool PreparedLo = false>
 // The Qwen4 low-rank up dot has 32 groups of eight products. Pair the
 // groups from the first step of the existing reduction in a SIMD16 kernel.
 void qwen4_gr_up(sycl::queue* q, const GrMulti& m, const uint8_t* packed_up) {
     constexpr int Width = strata::qwen4_bmg::hc_up_lanes;
-    constexpr int Threads = Quant ? 512 : 256, Columns = Quant ? 32 : 16;
+    constexpr int Threads = Quant && LR != 320 ? 512 : 256, Columns = Quant ? 32 : 16;
     constexpr int Capacity = Tokens ? Tokens : kFusedGrMaxT;
     std::conditional_t<Strided, Qwen4StridedUpArgs, Qwen4UpArgs<Capacity>> a{};
     a.weights = Packed ? static_cast<const void*>(packed_up) : m.a[0].w_up;
@@ -1804,10 +1824,15 @@ void qwen4_gr_up(sycl::queue* q, const GrMulti& m, const uint8_t* packed_up) {
                 const int T = Tokens ? Tokens : a.tokens;
                 const int column = it.get_group_linear_id() * Columns;
                 for (int i = t; i < T * LR; i += Threads) {
-                    const float x = (0.f + a.part[i]) / float(HC);
-                    const float y = x / (1.f + sycl::native::exp(-x));
-                    lo[i] = y;
-                    if (it.get_group_linear_id() == 0) up_row(a, i / LR).lo[i % LR] = y;
+                    if constexpr (PreparedLo) {
+                        static_assert(Strided);
+                        lo[i] = a.base.lo[i];
+                    } else {
+                        const float x = (0.f + a.part[i]) / float(HC);
+                        const float y = x / (1.f + sycl::native::exp(-x));
+                        lo[i] = y;
+                        if (it.get_group_linear_id() == 0) up_row(a, i / LR).lo[i % LR] = y;
+                    }
                 }
                 it.barrier(sycl::access::fence_space::local_space);
                 const auto sg = it.get_sub_group();
@@ -1828,12 +1853,21 @@ void qwen4_gr_up(sycl::queue* q, const GrMulti& m, const uint8_t* packed_up) {
                         wa = weights[lane];
                         wb = weights[lane + Width];
                     }
+                    // The SIMD32 reference adds the tail before its first XOR.
+                    // Pair lanes 0..15 and 16..31 only after the extra 64 BF16 values.
+                    sycl::uint4 tail;
+                    if constexpr (LR == 320 && !Packed && !Q6) {
+                        if (lane < 8) tail = static_cast<const sycl::uint4*>(a.weights)[row_base + lane + 32];
+                    }
                     float mine = 0.f;
 #pragma unroll
                     for (int k = 0; k < Capacity; ++k) {
                         if (k >= T) break;
                         const auto* x = lo.get_multi_ptr<sycl::access::decorated::no>().get() + k * LR;
                         float sum = dot8(wa, x + lane * 8);
+                        if constexpr (LR == 320 && !Packed && !Q6) {
+                            if (lane < 8) sum += dot8(tail, x + (lane + 32) * 8);
+                        }
                         sum += dot8(wb, x + (lane + Width) * 8);
 #pragma unroll
                         for (int offset = Width / 2; offset; offset /= 2)
@@ -5177,6 +5211,47 @@ bool read(const FusedGrArgs& a, int rows, float* xn, sycl::queue* q, const uint8
     return true;
 }
 } // namespace q4s_hc
+#endif
+
+#ifdef STRATA_HAS_FN_HC_UPMIX
+bool flash_next_hc_verify(const FusedGrArgs* a, int rows, float* xn, void* stream) {
+    if constexpr (N != 2560 || HC != 4 || LR != 320) return false;
+    if (rows < 1 || rows > 4 || !xn || (uintptr_t(xn) & 31) || !a || !a->R || !a->rs ||
+        !a->w_down || !a->w_up || !a->w_norm || !a->w_inject || !a->inject_out ||
+        a->s_down || a->s_up || a->q8_down || a->q8_up || a->q8_inject ||
+        !gr_reuse_safe(a, rows, xn) || !gr_cached_norm_safe(a, rows, xn)) return false;
+    for (int t = 1; t < rows; ++t) {
+        if (a[t].R != a->R + t * D || a[t].rs != a->rs + t * HC ||
+            a[t].w_norm != a->w_norm || a[t].w_up != a->w_up || a[t].w_down != a->w_down ||
+            a[t].w_inject != a->w_inject || !a[t].inject_out || a[t].eps != a->eps) return false;
+    }
+    GrMulti m{};
+    m.T = rows;
+    m.xn = xn;
+    for (int t = 0; t < rows; ++t) m.a[t] = a[t];
+    if (!qwen4_up_strided(m)) return false;
+    auto* q = strata::q_of(stream);
+    m.part = down_partials(q);
+    m.part2 = slice_partials(q);
+    m.nsplit = 1;
+    launch_qwen4_gr_norm<true>(q, m);
+    // The norm kernel has already applied the pending residual to every row.
+    for (int t = 0; t < rows; ++t) m.a[t].apply = false;
+    auto run = [&]<int T>() {
+        // One group can reduce a whole row for short windows. For wider
+        // windows spread the slices over groups and prepare SiLU once.
+        if constexpr (T <= 2) qwen4_gr_down_reduced<T, false>(q, m, nullptr);
+        else qwen4_gr_down<T, true>(q, m);
+        qwen4_gr_up<T, false, true, 0, true, (T > 2)>(q, m, nullptr);
+    };
+    switch (rows) {
+        case 1: run.template operator()<1>(); break;
+        case 2: run.template operator()<2>(); break;
+        case 3: run.template operator()<3>(); break;
+        case 4: run.template operator()<4>(); break;
+    }
+    return true;
+}
 #endif
 
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
