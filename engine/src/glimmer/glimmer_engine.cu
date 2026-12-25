@@ -5245,7 +5245,8 @@ struct GlimmerEngine::Impl {
             const size_t stage_half_bytes =
                 static_cast<size_t>(end_tokens) * static_cast<size_t>(cfg.n_kv) * static_cast<size_t>(cfg.head_dim) * sizeof(__half);
             if (T > 64 && end_tokens > 1024 && sw_win == 0 && lfmt != kernels::KvCacheFmt::Fp16 &&
-                w.tile_deq_buf != nullptr && w.tile_deq_pool_bytes >= 2u * stage_half_bytes) {
+                w.tile_deq_buf != nullptr && w.tile_deq_pool_bytes >= 2u * stage_half_bytes &&
+                (w.branch == nullptr || !fatc::prefill_bm128_ready())) {
                 auto* stage_k = reinterpret_cast<__half*>(w.tile_deq_buf);
                 auto* stage_v = reinterpret_cast<__half*>(w.tile_deq_buf + stage_half_bytes);
                 if (fatc::launch_stage_kv_to_fp16(
@@ -5258,9 +5259,7 @@ struct GlimmerEngine::Impl {
                     return;
                 }
             }
-            // When end_tokens exceeds the FP16 staging pool (>163,840 tokens for a 160 MiB pool), stage and attend in
-            // pool-sized key segments so global prefill stays on the BM=128 kernel at zero extra VRAM, bit-exact with
-            // the single-shot path.
+            // Each segment uses linear offsets into contiguous FP16 KV. Only the last segment normalizes the output.
             const size_t tok_bytes = 2u * static_cast<size_t>(cfg.n_kv) * static_cast<size_t>(cfg.head_dim) * sizeof(__half);
             const int seg_tokens = static_cast<int>(std::min<size_t>(w.tile_deq_pool_bytes / tok_bytes, 1u << 30)) & ~63;
             if (T > 64 && end_tokens > 1024 && sw_win == 0 && lfmt != kernels::KvCacheFmt::Fp16 &&
