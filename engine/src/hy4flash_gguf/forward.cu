@@ -679,7 +679,7 @@ struct ExpertSlices {
     uint64_t peer_promotions = 0;
     std::atomic<uint64_t> peer_compute_experts{0};
     std::size_t tier_capacity = 0;
-    static constexpr int kMaxPools = 4;
+    static constexpr int kMaxPools = 8;
     struct TierPool {
         std::size_t stride_r[3] = {0, 0, 0};   ///< bytes between one expert and the next, per role
         std::size_t plane[3] = {0, 0, 0};      ///< absolute byte offset of each role's plane in `tier`

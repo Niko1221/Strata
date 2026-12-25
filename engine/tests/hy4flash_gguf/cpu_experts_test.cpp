@@ -281,7 +281,7 @@ int main() {
     c::NativeFmt bad{};
     check(!CpuExperts::make_format(12, 14, 1536, 1792, 10, bad, err) && !err.empty(), "oversized native FF rejected with a message");
     check(!CpuExperts::make_format(12, 14, 1536, 1536, std::numeric_limits<float>::quiet_NaN(), bad, err), "NaN clamp rejected");
-    check(!CpuExperts::make_format(13, 14, 1536, 1536, 10, bad, err), "Q5_K plane rejected");
+    check(CpuExperts::make_format(13, 14, 1536, 1536, 10, bad, err), "Q5_K plane accepted");
     {
         std::vector<float> bad_input(dim, 1.f);
         bad_input[5] = std::numeric_limits<float>::infinity();

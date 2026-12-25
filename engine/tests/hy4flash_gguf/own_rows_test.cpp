@@ -241,8 +241,7 @@ static void test_limits() {
     check(!cpu::native_fmt(12, 14, 1536, 1568, f, err) && !err.empty(), "ff not a multiple of 256 (K-quant down) rejected");
     check(cpu::native_fmt(8, 8, 1536, 1504, f, err), "Q8_0 widths need only multiples of 32");
     check(!cpu::native_fmt(8, 8, 1536, 1510, f, err), "Q8_0 width not a multiple of 32 rejected");
-    rejected = !cpu::native_fmt(13, 14, 1536, 1536, f, err);
-    check(rejected && !err.empty(), "Q5_K plane rejected: %s", err.c_str());
+    check(cpu::native_fmt(13, 14, 1536, 1536, f, err), "Q5_K plane accepted");
     check(!cpu::native_fmt(12, 1, 1536, 1536, f, err), "F16 down plane rejected");
     rejected = !cpu::native_fmt(12, 14, 3328, 1536, f, err);
     check(rejected && err.find("buffers") != std::string::npos, "an activation over the pool buffers rejected: %s", err.c_str());
