@@ -149,6 +149,7 @@ struct Pack {
     bool pread_all(void* dst, uint64_t off, uint64_t n) const;
     // read one expert slab (contiguous for .strata; separate w1 + w2 slices packed into [0, w2off) + [w2off, bytes) for .gguf)
     bool pread_expert(const Expert& x, void* dst) const;
+    void trim_view() const;  // Windows: give the pages read through `map` back to the system as available RAM
     const Expert& expert(int moe_slot, int e) const { return experts[(size_t)moe_slot * (size_t)n_experts + (size_t)e]; }
     bool open_gguf(std::string& err);
 };

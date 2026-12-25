@@ -2939,6 +2939,7 @@ void Engine::setup_experts() {
             const bool skip_uma = false;
 #endif
             if (!skip_uma) {
+                pack.trim_view();
                 const double avail_now_gib = ncx_host_avail_bytes() / 1073741824.0;
                 const double pg_keep = std::getenv("NCX_RAM_KEEP_GIB") ? keep_gib : std::max(keep_gib, vision_loaded_cpu ? 6.0 : 4.0);
                 pageable_gib = std::max(0.0, avail_now_gib - pg_keep);

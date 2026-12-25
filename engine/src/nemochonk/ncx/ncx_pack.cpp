@@ -229,9 +229,15 @@ bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
     }
     return true;
 }
+// Pages read through the view stay in the working set, so Windows reports them as used RAM. VirtualUnlock on pages that are not
+// locked only removes them from the working set (and returns FALSE); they stay in the file cache.
+void Pack::trim_view() const {
+    if (map) (void)::VirtualUnlock((LPVOID)map, (SIZE_T)size);
+}
 static void* anon_alloc(uint64_t n) { return ::VirtualAlloc(nullptr, (SIZE_T)n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); }
 static void anon_free(void* p, uint64_t) { if (p) ::VirtualFree(p, 0, MEM_RELEASE); }
 #else
+void Pack::trim_view() const {}  // MemAvailable already counts the file cache
 static void* anon_alloc(uint64_t n) {
     void* m = mmap(nullptr, (size_t)n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     return m == MAP_FAILED ? nullptr : m;
