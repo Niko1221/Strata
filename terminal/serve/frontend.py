@@ -135,9 +135,9 @@ class ChatTemplate:
                                                       and not m.get("content_blocks")
                                                       and not _has_image(m.get("content")) and not m.get("tool_calls")
                                                       and not (self._is_nemochonk and (m.get("reasoning_content") or m.get("thinking"))))]     # (NemoChonk: a turn of reasoning only is a turn, `[THINK]..[/THINK]</s>`)
-        if self._is_hy4 and kwargs:
+        if self._is_hy4 and (kwargs or tools is not None):
             from serve import hy4_dialect
-            kwargs = hy4_dialect.template_kwargs(kwargs, allow_max=self._hy4_supports_max)
+            kwargs = hy4_dialect.template_kwargs(kwargs, tools=tools, allow_max=self._hy4_supports_max)
         elif self._is_inkling2:
             from serve import inkling_dialect
             messages = inkling_dialect.prepare_messages(messages)
@@ -477,11 +477,11 @@ def _flag(value) -> bool:
 
 
 def preserve_kwargs(chat_template_kwargs) -> dict:
-    """`preserve_thinking` / `preserve_reasoning` -> the template's kwargs, under BOTH names.
+    """`preserved_thinking` / `preserve_thinking` / `preserve_reasoning` -> the template's kwargs, under ALL THREE names.
 
-    Two names exist for one thing and the templates differ: the `--reasoning-preserve` /
-    `--no-reasoning-preserve` set `preserve_reasoning` (common/arg.cpp), while Qwen's own templates test
-    `preserve_thinking`; the fixed Qwen templates accept either.  Both are set to the same value, so a request
+    Multiple names exist for one thing and the templates differ: `--reasoning-preserve` / `--no-reasoning-preserve` set
+    `preserve_reasoning` (common/arg.cpp), Qwen's own templates test `preserve_thinking`, and Hy4.1-Flash's official
+    `chat_template.jinja` tests `preserved_thinking` (with a `d`). All three are set to the same value, so a request
     means the same thing whichever template the pack carries.
 
     False drops the reasoning of the turns BEFORE the current one and keeps the current turn's (the tool-call loop
@@ -489,10 +489,10 @@ def preserve_kwargs(chat_template_kwargs) -> dict:
     is also the standard default, so this only ever narrows."""
     if not isinstance(chat_template_kwargs, dict):
         return {}
-    for key in ("preserve_reasoning", "preserve_thinking"):
+    for key in ("preserved_thinking", "preserve_reasoning", "preserve_thinking"):
         if key in chat_template_kwargs:
             keep = _flag(chat_template_kwargs[key])
-            return {"preserve_thinking": keep, "preserve_reasoning": keep}
+            return {"preserve_thinking": keep, "preserve_reasoning": keep, "preserved_thinking": keep}
     return {}
 
 
@@ -1007,7 +1007,7 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
 # Names the renderer or the thinking-level mapping already own (a client's `chat_template_kwargs` may not set them directly),
 # and the two history switches that change what the model sees of earlier turns: those are #4932's (and #5346's) to add.
 _RESERVED_TEMPLATE_KWARGS = frozenset({"messages", "tools", "add_generation_prompt", "enable_thinking", "reasoning_effort",
-                                       "thinking_mode", "preserve_thinking", "preserve_reasoning"})
+                                       "thinking_mode", "preserve_thinking", "preserve_reasoning", "preserved_thinking"})
 
 
 def custom_template_kwargs(ctk: dict) -> dict:

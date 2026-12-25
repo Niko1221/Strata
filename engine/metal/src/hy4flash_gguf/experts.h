@@ -22,8 +22,12 @@
 #include "model.h"
 #include "mtl_rt.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 namespace strata::hy4_flash {
 
@@ -58,7 +62,36 @@ struct ArenaPlan {
 /// wires it, which is when macOS compresses and then swaps it.  `STRATA_METAL_ARENA_GB` overrides this in
 /// either direction and turns off the live `arena_shrink`/`arena_grow` guards, which is the user's choice
 /// (arena_budget.h).
-constexpr double kArenaObservedGB = 28.0;
+/// Dynamic expert-arena cap in GB (1e9) sized from macOS physical RAM (`sysctl hw.memsize`).
+///
+/// Replaces the old hardcoded 28 GB ceiling while keeping live `arena_shrink`/`arena_grow` guards active
+/// (unlike `STRATA_METAL_ARENA_GB`, which disables live guards):
+///   - <= 36 GiB Macs (`phys <= 40 GB`): conservative 55% of RAM (clamped to [12, 24] GB) to prevent swap.
+///   - >= 48 GiB Macs (48/64/96/128/192+ GB): ~72% of RAM minus 8 GB headroom for dense trunk, SWA KV, and
+///     indexer scratch (~29 GB on 48 GiB, ~41 GB on 64 GiB, ~66 GB on 96 GiB, ~91 GB on 128 GiB), further
+///     bounded at runtime by `gpu_room`, `ram_room`, and `expert_total`.
+///   - Fallback when `hw.memsize` is unavailable: 28.0 GB.
+inline double dynamic_arena_cap_gb(uint64_t phys_bytes) {
+    if (phys_bytes == 0) return 28.0;
+    const double phys_gb = static_cast<double>(phys_bytes) / 1e9;
+    if (phys_gb <= 40.0) {
+        return std::min(24.0, std::max(12.0, 0.55 * phys_gb));
+    }
+    return std::max(28.0, 0.72 * phys_gb - 8.0);
+}
+
+inline double detect_arena_cap_gb() {
+#ifdef __APPLE__
+    uint64_t phys = 0;
+    size_t len = sizeof(phys);
+    if (::sysctlbyname("hw.memsize", &phys, &len, nullptr, 0) == 0 && phys > 0) {
+        return dynamic_arena_cap_gb(phys);
+    }
+#endif
+    return 28.0;
+}
+
+inline const double kArenaObservedGB = detect_arena_cap_gb();
 
 /// Decides the arena's size.  Reads the machine (sysctl, host_statistics64, task_info), allocates nothing.
 /// Call it AFTER `load_dense`, so `base` is the real resident footprint rather than a guess.

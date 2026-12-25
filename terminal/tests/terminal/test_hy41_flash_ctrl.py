@@ -626,5 +626,219 @@ class Report4BugsRegressionTests(unittest.TestCase):
         self.assertEqual(out_args[out_args.index("--draft") + 1], "off")
 
 
+class Plan2P0AndQuickWinsTests(unittest.TestCase):
+    """Plan-2 P0 bugfixes & quick-win speedups: G1, B4 Part 2, B5, O4+U17, B6, D1+C3+B1+E1, N1."""
+
+    def test_g1_server_allows_parallel_vision_multigpu_and_auto_conversation_cache(self):
+        from serve import server
+        from strata_control import conversation_cache_size
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "strata"
+            exe.write_bytes(b"\0--conversation-cache-mib\0--conversation-cache-min-tokens\0")
+            exe.chmod(0o755)
+            cfg = {
+                "arch": "hy4-flash",
+                "exe": str(exe),
+                "parallel": 2,
+                "vision": {"gpu": False},
+                "gpu": [0, 1],
+                "args": ["--native", "model.gguf", "--pack", "pack", "--context", "131072", "--serve"],
+            }
+            with mock.patch.object(conversation_cache_size, "host_ram_mib", return_value=(65536.0, 40960.0)):
+                out = server.engine_args(cfg, str(exe), announce=False)
+            self.assertIn("--parallel", out)
+            self.assertEqual(out[out.index("--parallel") + 1], "2")
+            self.assertIn("--conversation-cache-mib", out)
+            mib = int(out[out.index("--conversation-cache-mib") + 1])
+            self.assertGreater(mib, 0)
+            self.assertIn("--conversation-cache-min-tokens", out)
+
+            # Below 2.5 GiB free RAM floor -> conversation parking stays OFF (no --conversation-cache-mib added)
+            with mock.patch.object(conversation_cache_size, "host_ram_mib", return_value=(16384.0, 2048.0)):
+                out_low = server.engine_args(cfg, str(exe), announce=False)
+            self.assertNotIn("--conversation-cache-mib", out_low)
+
+    def test_b4_part2_preserved_thinking_and_tools_in_frontend(self):
+        # preserve_kwargs recognizes all three spellings and emits preserved_thinking alongside the others
+        for key in ("preserved_thinking", "preserve_thinking", "preserve_reasoning"):
+            got_false = frontend.preserve_kwargs({key: False})
+            self.assertEqual(got_false, {"preserve_thinking": False, "preserve_reasoning": False, "preserved_thinking": False})
+            got_true = frontend.preserve_kwargs({key: True})
+            self.assertEqual(got_true, {"preserve_thinking": True, "preserve_reasoning": True, "preserved_thinking": True})
+
+        tpl_path = HERE / "serve" / "fixtures" / "hy4_flash" / "chat_template.jinja"
+        ct = frontend.ChatTemplate(tpl_path)
+        self.assertTrue(ct._is_hy4)
+        msgs = [
+            {"role": "user", "content": "turn 1"},
+            {"role": "assistant", "content": "ans 1", "reasoning_content": "PRIOR_SECRET_THOUGHT"},
+            {"role": "user", "content": "turn 2"},
+        ]
+        tools = [{"name": "get_weather", "description": "Get weather", "parameters": {"type": "object", "properties": {}}}]
+
+        # With tools and default effort=high -> tools passed to hy4_dialect.template_kwargs -> preserved_thinking=True
+        rendered_with_tools = ct.render(msgs, tools=tools)
+        self.assertIn("PRIOR_SECRET_THOUGHT", rendered_with_tools)
+
+        # Without tools -> preserved_thinking=False -> prior reasoning dropped
+        rendered_no_tools = ct.render(msgs, tools=None)
+        self.assertNotIn("PRIOR_SECRET_THOUGHT", rendered_no_tools)
+
+        # Explicit chat_template_kwargs preserved_thinking=False overrides tool default
+        _, parsed_tools, parsed_kw = frontend.openai_to_messages({
+            "messages": msgs,
+            "tools": [{"type": "function", "function": tools[0]}],
+            "chat_template_kwargs": {"preserved_thinking": False},
+        })
+        self.assertIs(parsed_kw.get("preserved_thinking"), False)
+        rendered_disabled = ct.render(msgs, tools=parsed_tools, **parsed_kw)
+        self.assertNotIn("PRIOR_SECRET_THOUGHT", rendered_disabled)
+
+        # Explicit preserve_thinking=True without tools reaches Hy4.1's preserved_thinking variable
+        _, _, parsed_kw_on = frontend.openai_to_messages({
+            "messages": msgs,
+            "chat_template_kwargs": {"preserve_thinking": True},
+        })
+        self.assertIs(parsed_kw_on.get("preserved_thinking"), True)
+        rendered_forced = ct.render(msgs, tools=None, **parsed_kw_on)
+        self.assertIn("PRIOR_SECRET_THOUGHT", rendered_forced)
+
+    def test_b5_refuses_negative_expert_pool_on_8_to_10_gb_cards_with_fit_guidance(self):
+        # 8 GB GPU running Q4_K_M (7.45 GiB dense) cannot fit even at 8K: refuses cleanly and names IQ2_CH
+        c8 = Computer(ram_gb=64, engine_vendor="nvidia", gpus=[
+            {"index": 0, "vendor": "nvidia", "name": "NVIDIA GeForce RTX 4060", "vram_gb": 8, "usable": True}])
+        s8 = S.LaunchSettings(family="hy4-flash", model="Q4_K_M", model_path="Hy4.1-flash-Q4_K_M-00001-of-00002.gguf", kv="int8")
+        with mock.patch.object(hy4_flash, "available_vram_gib", return_value=7.38), \
+             mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(False, 0)):
+            with self.assertRaises(ValueError) as ctx8:
+                hy4_flash.defaults(s8, c8)
+        self.assertIn("IQ2_CH", str(ctx8.exception))
+        self.assertIn("--expert-vram 0", str(ctx8.exception))
+
+        # 10 GB GPU running Q4_K_M at 128K fp16 refuses cleanly and names a smaller fitting context
+        c10 = Computer(ram_gb=64, engine_vendor="nvidia", gpus=[
+            {"index": 0, "vendor": "nvidia", "name": "NVIDIA GeForce RTX 3080", "vram_gb": 10, "usable": True}])
+        s10 = S.LaunchSettings(family="hy4-flash", model="Q4_K_M", model_path="Hy4.1-flash-Q4_K_M-00001-of-00002.gguf",
+                               context=131072, kv="fp16")
+        with mock.patch.object(hy4_flash, "available_vram_gib", return_value=9.38), \
+             mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(False, 0)):
+            with self.assertRaises(ValueError) as ctx10:
+                hy4_flash.defaults(s10, c10)
+        self.assertIn("--context 65536", str(ctx10.exception))
+
+        # Explicit --expert-vram 0 override still allowed
+        s8_force = S.LaunchSettings(family="hy4-flash", model="Q4_K_M", model_path="Hy4.1-flash-Q4_K_M-00001-of-00002.gguf",
+                                    kv="int8", expert_vram=0)
+        with mock.patch.object(hy4_flash, "available_vram_gib", return_value=7.38), \
+             mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(False, 0)):
+            hy4_flash.defaults(s8_force, c8)
+        self.assertEqual(s8_force.expert_vram, 0)
+
+    def test_o4_u17_spark_build_enables_hy4_flash(self):
+        spark_sh = (HERE.parent / "engine" / "spark" / "build_engine.sh").read_text(encoding="utf-8")
+        self.assertIn("-DSTRATA_BUILD_HY4_FLASH=ON", spark_sh)
+        self.assertFalse(hy4_flash.cuda12_without_gguf())
+
+    def test_b6_check_isa_guard_covers_hy4_cpu_libraries(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("check_isa_guard", HERE.parent / "tools" / "check_isa_guard.py")
+        guard = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guard)
+
+        for obj in ("own_rows_vnni.cpp", "hy4_cpu_k512.cpp", "hy4_cpu_experts.cpp"):
+            self.assertIn(obj, guard.WIDE_OBJECTS)
+            self.assertIn(obj, guard.INIT_FREE_OBJECTS)
+        for obj in ("own_rows_avx2.cpp", "hy4s_cpuexp.cpp"):
+            self.assertNotIn(obj, guard.WIDE_OBJECTS)
+            self.assertIn(obj, guard.INIT_FREE_OBJECTS)
+        for fn in ("vnni_kernels", "store_block", "store_block_hi", "rows_gemm", "rows_gemm_gguf"):
+            self.assertIn(fn, guard.WIDE_PUBLIC)
+
+        # Allowed behind CPUID dispatch
+        self.assertIsNone(guard.judge("strata::hy4_flash::cpu::own_rows::vnni_kernels()", "own_rows_vnni.cpp.o", "", False, False, True))
+        self.assertIsNone(guard.judge("strata::hy4_flash::cpu::own_rows::(anonymous namespace)::q4k_rows()", "own_rows_vnni.cpp.o", "", False, False, True))
+        self.assertIsNone(guard.judge("hy4::k512::rows_gemm_gguf()", "hy4_cpu_k512.cpp.o", "", False, False, True))
+        self.assertIsNone(guard.judge("hy4::(anonymous namespace)::k2_vnni::rows_gemm()", "hy4_cpu_experts.cpp.o", "", False, False, True))
+
+        # Accidental AVX-512 / VNNI leakage MUST be rejected
+        self.assertIsNotNone(guard.judge("strata::hy4_flash::cpu::own_rows::avx2_kernels()", "own_rows_avx2.cpp.o", "", False, False, True))
+        self.assertIsNotNone(guard.judge("hy4s::cx_rows_q8()", "hy4s_cpuexp.cpp.o", "", False, False, True))
+        self.assertIsNotNone(guard.judge("leaked_public_fn()", "hy4_cpu_k512.cpp.o", "", False, False, True))
+        self.assertIsNotNone(guard.judge("hy4::k512::rows_gemm_gguf()", "hy4_cpu_k512.cpp.o", "", False, True, True))
+
+    def test_c3_d1_e1_b1_quick_win_defaults(self):
+        # B1: cost-aware MTP gate turns OFF on tight cards where MTP starves the expert pool, ON on 24G@32K / 32G+
+        self.assertFalse(hy4_flash.mtp_worth_enabling(8.7, 3.8, build="IQ2_CH"))
+        self.assertFalse(hy4_flash.mtp_worth_enabling(9.75, 3.44, build="IQ2_CH"))
+        self.assertFalse(hy4_flash.mtp_worth_enabling(10.1, 3.89, build="Q4_K_M"))
+        self.assertTrue(hy4_flash.mtp_worth_enabling(13.26, 8.83, build="Q4_K_M"))
+        self.assertTrue(hy4_flash.mtp_worth_enabling(15.6, 10.5, build="Q4_K_M"))
+        self.assertTrue(hy4_flash.mtp_worth_enabling(31.6, 26.5, build="Q4_K_M"))
+
+        # C3: prompt loan activates on ordinary 16/24/32 GB discrete NVIDIA cards (not just 48 GB RTX 4090)
+        for name, gb, avail, mtp, want_chunk in (
+            ("NVIDIA GeForce RTX 4060 Ti", 16, 15.4, "off", 1024),
+            ("NVIDIA GeForce RTX 3090", 24, 23.4, "off", 2048),
+            ("NVIDIA GeForce RTX 5090", 32, 31.4, "on", 2048),
+        ):
+            card = {"index": 0, "vendor": "nvidia", "name": name, "vram_gb": gb, "usable": True}
+            s = S.LaunchSettings(family="hy4-flash", mtp=mtp, gpus=[0], expert_vram=10.0)
+            prof = hy4_flash.prefill_loan_profile(s, card, avail)
+            self.assertIsNotNone(prof, name)
+            self.assertEqual(prof[0], want_chunk, name)
+            # Disabled on split/exclusive GPU storage (--resident-experts) and UMA
+            s_res = S.LaunchSettings(family="hy4-flash", mtp=mtp, gpus=[0], expert_vram=10.0, resident_experts=True)
+            self.assertIsNone(hy4_flash.prefill_loan_profile(s_res, card, avail))
+            self.assertIsNone(hy4_flash.prefill_loan_profile(s, {**card, "uma": True}, avail))
+
+        # D1 + E1: WINDOW_COMPACT_ROWS defaults to 0; DFly2.1 emits --draft-window confidence (overridable)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            m1 = root / "Hy4.1-flash-IQ2_CH-00001-of-00002.gguf"
+            m2 = root / "Hy4.1-flash-IQ2_CH-00002-of-00002.gguf"
+            dfly = root / hy4_gguf.DFLY_FILE
+            exe = root / "strata"
+            m1.write_bytes(gguf_fixture(architecture="hy_v4_flash", expert_type=12))
+            m2.write_bytes(b"s2")
+            dfly.write_bytes(gguf_fixture(architecture="hy_v4_next_dfly", expert_type=8))
+            exe.write_bytes(
+                b"\0HY4_FLASH_EXPERT_HOST mode=\0--draft dfly requires F16 or Q8_0 KV\0"
+                b"HY4_FLASH_KV_Q8 enabled\0HY4_FLASH_WINDOW_SUPPLY initialized\0"
+                b"HY4_FLASH_WINDOW_CPU enabled\0prefill borrow: verify window drain failed\0"
+            )
+            exe.chmod(0o755)
+            c24 = Computer(ram_gb=64, engine_vendor="nvidia", gpus=[
+                {"index": 0, "vendor": "nvidia", "name": "NVIDIA GeForce RTX 3090", "vram_gb": 24, "usable": True}])
+            s = S.LaunchSettings(family="hy4-flash", model="IQ2_CH", model_path=str(m1), engine_path=str(exe))
+            with mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(False, 0)), \
+                 mock.patch.object(hy4_flash, "available_vram_gib", return_value=23.4), \
+                 mock.patch.object(hy4_flash, "missing_pack", return_value=[]), \
+                 mock.patch.object(ec, "detect_backend", return_value=("cuda", "test")):
+                hy4_flash.defaults(s, c24)
+                cfg = hy4_flash.config(s, root)
+                hy4_flash.apply_runtime_defaults(cfg, s, c24)
+            self.assertEqual(cfg["env"]["STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS"], "0")
+            self.assertEqual(cfg["env"]["STRATA_HY4_FLASH_PREFILL_BORROW"], "1")
+            self.assertIn("--draft-window", cfg["args"])
+            self.assertEqual(cfg["args"][cfg["args"].index("--draft-window") + 1], "confidence")
+
+            # Explicit --set --draft-window=fixed override works cleanly
+            s_fixed = S.LaunchSettings(family="hy4-flash", model="IQ2_CH", model_path=str(m1), engine_path=str(exe),
+                                       extra={"--draft-window": "fixed"})
+            with mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(False, 0)), \
+                 mock.patch.object(hy4_flash, "available_vram_gib", return_value=23.4), \
+                 mock.patch.object(hy4_flash, "missing_pack", return_value=[]), \
+                 mock.patch.object(ec, "detect_backend", return_value=("cuda", "test")):
+                hy4_flash.defaults(s_fixed, c24)
+                cfg_fixed = hy4_flash.config(s_fixed, root)
+            self.assertEqual(cfg_fixed["args"][cfg_fixed["args"].index("--draft-window") + 1], "fixed")
+
+    def test_n1_metal_experts_header_uses_dynamic_hw_memsize_cap(self):
+        hdr = (HERE.parent / "engine" / "metal" / "src" / "hy4flash_gguf" / "experts.h").read_text(encoding="utf-8")
+        self.assertIn("hw.memsize", hdr)
+        self.assertIn("dynamic_arena_cap_gb", hdr)
+        self.assertNotIn("constexpr double kArenaObservedGB = 28.0;", hdr)
+
+
 if __name__ == "__main__":
     unittest.main()
