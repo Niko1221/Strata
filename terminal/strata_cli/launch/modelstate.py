@@ -353,10 +353,12 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
                 return st
             weight_names = (fam_mod.files_of(model, False, mtp=mtp != "off", ple=str(ple).upper() if ple else None, loop=loop == "on" and fam_mod.loop_ready(model, backend)) if family == "qwen4-35b-a3b"
                             else fam_mod.files_of(model, False))
+            all_f = getattr(fam_mod, "ALL_FILES", None)
+            fam_files = all_f if isinstance(all_f, dict) else fam_mod.FILES
             got_weights = 0
             missing_weights = 0
             for n in weight_names:
-                expected = fam_mod.FILES[n][0]
+                expected = fam_files[n][0]
                 p = folder / n
                 part = folder / (n + ".part")
                 try:

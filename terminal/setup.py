@@ -17498,6 +17498,7 @@ def main() -> int:
                                                                        *(m for f in INKLING_FAMILIES.values() for m in sizes_of_family(f)),
                                                                        *(m for f in LING32_FAMILIES.values() for m in f["models"]),
                                                                        *(m for f in NEMOCHONK_FAMILIES.values() for m in f["models"]),
+                                                                       "IQ3_S", "IQ3_XXS", "IQ2_S", "IQ2_XS", "IQ2_XXS",
                                                                        *(m for f in QWEN4_FAMILIES.values() for m in f["models"]),
                                                                        *(m for f in GLIMMER_FAMILIES.values() for m in sizes_of_family(f)),
                                                                        *(m for f in DSV41_FAMILIES.values() for m in sizes_of_family(f))])))

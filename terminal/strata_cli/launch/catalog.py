@@ -764,11 +764,20 @@ class Catalog:
             legacy = next((b for b in hy4_fit.BUILDS if b.lower() == model.lower()), None)
             if legacy:
                 return "hy4-flash", legacy
-        if family == "nemochonk":                       # a community file the person already has (setup's --model Q4_K_M / BF16-MXFP4 ... with --gguf-dir): the size names setup itself accepts
+        if family == "nemochonk":                       # official GSQ-RCO shorthands & community sizes setup itself accepts
             from strata_control import nemochonk_family
             resolved_n = nemochonk_family.resolve_build(model)
             if resolved_n in nemochonk_family.ALL_BUILDS:
                 return family, resolved_n
+            gsq_short = {
+                "iq3_s": "GSQ-RCO-IQ3_S",
+                "iq3_xxs": "GSQ-RCO-IQ3_XXS",
+                "iq2_s": "GSQ-RCO-IQ2_S",
+                "iq2_xs": "GSQ-RCO-IQ2_XS",
+                "iq2_xxs": "GSQ-RCO-IQ2_XXS",
+            }.get(model.strip().lower())
+            if gsq_short:
+                return family, gsq_short
             own = next((n for n in nemochonk_family.COMMUNITY_SIZES if n.lower() == model.lower()), None)
             if own:
                 return family, own

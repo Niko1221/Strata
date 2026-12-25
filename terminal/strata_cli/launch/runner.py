@@ -1075,7 +1075,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
     is_inkling = (cfg.get("arch") == "inkling2_loop" or cfg.get("exe") == "component:strata-inkling"
                   or exe_low.startswith("strata-inkling") or s.family == "inkling-2-mini")
     is_hy4 = (cfg.get("arch") == "hy4flash" or cfg.get("exe") == "component:strata-hy4"
-              or exe_low.startswith("strata-hy4") or (s.family == "hy4-flash" and not S.is_hy4_gguf(s) and cfg.get("arch") != "hy4-flash"))
+              or exe_low.startswith("strata-hy4") or (s.family == "hy4-flash" and not S.is_hy4_gguf_local(s) and cfg.get("arch") != "hy4-flash"))
     is_ling32 = (cfg.get("arch") == "ling32" or cfg.get("exe") == "component:strata-ling32"
                  or exe_low.startswith("strata-ling32") or s.family == "ling-3.2-air")
     is_qwen4 = (cfg.get("arch") == "qwen4exp_q4_lite" or str(cfg.get("exe") or "").split("/")[0] == "component:strata-q4-lite" or s.family == "qwen4-35b-a3b")
@@ -1598,7 +1598,7 @@ class Runner:
 
     # ---- 1. the engine
     def ensure_engine(self) -> None:
-        if S.is_hy4_gguf(self.s):
+        if S.is_hy4_gguf_local(self.s):
             from strata_control import hy4_flash
             exe = hy4_flash.engine_path(self.s, self.catalog.src)
             self.emit("engine", f"Using local hy4-flash engine: {exe}", 100)
@@ -1719,9 +1719,11 @@ class Runner:
 
     def model_shape(self) -> str | None:
         """The model shape whose own engine runs the chosen model (a feed model of a shape other than Flash-Next's: setup's FAMILIES entry has "shape"), or None."""
-        from strata_control import glimmer_family, hy4_family, inkling_family, ling32_family, nemochonk_family, qwen4_family
-        if S.is_hy4_gguf(self.s):
+        from strata_control import dsv41_family, glimmer_family, hy4_family, inkling_family, ling32_family, nemochonk_family, qwen4_family
+        if S.is_hy4_gguf_local(self.s):
             return None
+        if getattr(self.s, "family", None) == dsv41_family.FAMILY:       # DeepSeek-V4.1-Flash-1214: its engine is strata-dsv41 (shape "dsv41")
+            return dsv41_family.SHAPE
         if getattr(self.s, "family", None) == glimmer_family.FAMILY:     # Meta Muse-Glimmer 1.5 30B: its engine is strata-glimmer (shape "glimmer")
             return glimmer_family.SHAPE
         if getattr(self.s, "family", None) == nemochonk_family.FAMILY:   # Mistral 5 NemoChonk-Nano-95B-A7B: its engine is strata-nemochonk (shape "nemochonk")
@@ -1744,7 +1746,7 @@ class Runner:
     def is_hy4(self) -> bool:
         """The chosen model is Tencent Hy4-Flash: no drafter, no tuning, no slots, no split engine; its own engine program (serve/hy4_kind.py)."""
         from strata_control import hy4_family
-        return self.s.family == hy4_family.FAMILY and not S.is_hy4_gguf(self.s)
+        return self.s.family == hy4_family.FAMILY and not S.is_hy4_gguf_local(self.s)
 
     def is_inkling(self) -> bool:
         """The chosen model is Thinking Machines Inkling-2-Mini: native .strata v1.1 engine (strata-inkling) with built-in DSpark drafter, built-in Vision, and continuous batching (--parallel 1..64)."""
@@ -1905,7 +1907,7 @@ class Runner:
     def resolved_vision(self) -> str:
         """The picture setting of this launch: the chosen one, or (nothing chosen) the default for this model and engine (catalog.picture_default)."""
         s = self.s
-        if s.vision is None and S.is_hy4_gguf(s):
+        if s.vision is None and S.is_hy4_gguf_local(s):
             s.vision = "off"
         if s.vision is None:
             row = pick_row(self.catalog.rows(), s)
@@ -2457,7 +2459,7 @@ class Runner:
     def ensure_model(self) -> Path:
         s, cat = self.s, self.catalog
         self.check_own_files()
-        if S.is_hy4_gguf(s):
+        if S.is_hy4_gguf_local(s):
             from strata_control import hy4_flash
             hy4_flash.defaults(s, cat.computer(), cat.src)
             pack = hy4_flash.pack_path(s)
@@ -2893,7 +2895,7 @@ class Runner:
     def check_own_files(self) -> None:
         """The person's own model files, looked at once: a path that is not there or holds no model is said in plain words first, and the
         files are matched to the catalog model (resolve_own_files). Nothing else is done with a path that was already checked."""
-        if S.is_hy4_gguf(self.s) and not self.s.model_path:
+        if S.is_hy4_gguf_local(self.s) and not self.s.model_path:
             from strata_control import hy4_gguf
             key = hy4_gguf.model_key(self.s.model) if hy4_gguf.is_build(self.s.model) else "hy4-flash-q4_k_m"
             path = self.catalog.installed_config(key) or self.catalog.installed_config("hy4-flash-q4_k_m")
@@ -4093,7 +4095,7 @@ class Runner:
         from strata_control import discovery
         from strata_control.discovery import MTP_FETCH_GB
         s = self.s
-        if S.is_hy4_gguf(s):
+        if S.is_hy4_gguf_local(s):
             from strata_control import hy4_flash
             exe = hy4_flash.engine_path(s, self.catalog.src)
             pack = hy4_flash.pack_path(s)
@@ -4182,7 +4184,8 @@ class Runner:
                          (f"; only {gap['free_gb']:.0f} GB are free on that drive, so choose a bigger drive with --data-dir" if gap.get("free_gb") is not None and gap["free_gb"] < gap["gb"] else "") + ".")
             if any(p["kind"] == "mmproj" for p in parts):
                 from strata_control import inkling_family
-                reader_file = ("Hy4-Flash-Vision.strata" if self.is_hy4()
+                reader_file = ("mmproj-Hy4.1-flash-bf16.gguf" if (self.is_hy4() and S.is_hy4_gguf(s))
+                               else "Hy4-Flash-Vision.strata" if self.is_hy4()
                                else inkling_family.VISION_FILE if self.is_inkling()
                                else "its mmproj file")
                 text += f" To skip the picture reader (the model then answers text only), add --vision off; or put {reader_file} next to your model files."
@@ -4291,7 +4294,7 @@ class Runner:
         self.keep_saved_off()                                # the plan names the drafter the start will run
         self.keep_saved_word()
         self.check_own_files()
-        if S.is_hy4_gguf(s):
+        if S.is_hy4_gguf_local(s):
             from strata_control import hy4_flash
             hy4_flash.defaults(s, self.catalog.computer(), self.catalog.src)
             hy4_flash.engine_path(s, self.catalog.src)
@@ -4312,7 +4315,7 @@ class Runner:
                  "own_files": bool(s.model_path), "folder": s.model_path}
         out = {"profile": self.profile, "settings": s.to_dict(with_key=False), "warnings": warns,
                "flags": S.flags_text(s), "steps": list(STAGES), "model": model, "download": download, "drafting": self.drafting_plan_line()}
-        if S.is_hy4_gguf(s):
+        if S.is_hy4_gguf_local(s):
             from strata_control import tune_knobs
             preview = {"arch": "hy4-flash", "backend": "cuda", "exe": s.engine_path,
                        "env": hy4_flash.serving_environment(s.mtp == "on" or bool(s.dfly_model))}
@@ -4560,14 +4563,16 @@ class Runner:
             if mtp_choice != "off" and not self.nemochonk_drafts_here(None):
                 return "Drafting: off (this card does not draft with DMTP-5)"
             return "Drafting: off (--mtp on turns it on)"
-        if S.is_hy4_gguf(self.s):
+        if S.is_hy4_gguf_local(self.s):
             if self.s.dfly_model:
                 return f"Drafting: DFly ({self.s.draft_tokens} tokens per window)"
             if self.s.mtp == "on":
                 return f"Drafting: MTP ({self.s.draft_tokens} tokens per window)"
             return "Drafting: off"
         if self.is_hy4():
-            return "Drafting: off" if str(self.s.drafting or "").strip().lower() == "off" else "Drafting: DFly2 (built into the model)"
+            if str(self.s.drafting or "").strip().lower() == "off":
+                return "Drafting: off"
+            return "Drafting: DFly2.1 (on by default)" if S.is_hy4_gguf(self.s) else "Drafting: DFly2 (built into the model)"
         if self.is_inkling():
             return "Drafting: off" if str(self.s.drafting or "").strip().lower() == "off" else "Drafting: DFlash 2 (a file beside the model)"
         if self.feed_without_draft_layer():                  # the model list says this model has no draft layer: setup fetches none and the engine starts without a drafter

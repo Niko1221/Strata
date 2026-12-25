@@ -160,6 +160,12 @@ def is_hy4_gguf(s) -> bool:
     return gguf_model
 
 
+def is_hy4_gguf_local(s) -> bool:
+    """True only when a Hy4-Flash GGUF launch targets explicit local files or a local engine (--model-path / --engine-path / --pack-path).
+    Fresh downloads (`strata launch --family hy4-flash --model IQ2_CH` or choosing Hy4.1-Flash in the TUI) use the shipped `strata-hy4` shape engine + setup.py."""
+    return is_hy4_gguf(s) and bool(s.model_path or s.engine_path or s.pack_path)
+
+
 @dataclass
 class LaunchSettings:
     """Every choice of `strata launch`. `None` means "the recommendation for this computer"."""

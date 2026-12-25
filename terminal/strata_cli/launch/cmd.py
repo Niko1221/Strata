@@ -356,11 +356,6 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     if retired.is_name(a.family) or (a.model and retired.is_name(a.model) and (not a.family or retired.is_name(a.family))) or (
             not a.model and (retired.is_name(s.family) or retired.is_name(s.model, s.family))):
         raise ValueError(retired.NOT_OFFERED)                       # DeepSeek: typed, or in a saved preset (strata_control/retired.py)
-    from strata_control import hy4_gguf
-    if a.model and hy4_gguf.canonical(a.model) and not a.model_path and (not a.family or a.family == hy4_gguf.FAMILY):
-        # AngelSlim's Hy4-Flash GGUF builds are downloaded by the app (Models) or by setup.py; `strata launch` starts files that are already here
-        raise ValueError(f"{hy4_gguf.canonical(a.model)} is a Hy4-Flash GGUF build: download it in the app (Models), or give its first file with "
-                         f"--family hy4-flash --model-path <folder or {hy4_gguf.first_shard_name(hy4_gguf.canonical(a.model))}>. " + hy4_gguf.ENGINE_NOTE)
     if a.model:
         if catalog is None:
             raise ValueError("The model list is not available in this Terminal; run it from the full Terminal install.")
@@ -547,7 +542,7 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
     notices: list[S.Notice] = []
     comp = catalog.computer()
     hw = comp.raw
-    if S.is_hy4_gguf(s):
+    if S.is_hy4_gguf_local(s):
         from strata_control import hy4_flash
         asked_context = s.context
         hy4_flash.defaults(s, comp, catalog.src)
@@ -555,9 +550,9 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
             notices.append(S.Notice("warn", f"{S.context_label(s.context)} context was chosen, not 128K: 128K and a working expert pool do not fit "
                                             "this card's memory with the Hy4-Flash GGUF engine.",
                                     "A card with more memory takes 128K; --context sets another size."))
-    elif s.drafting == "dfly":
+    elif not S.is_hy4_gguf(s) and s.drafting == "dfly":
         raise ValueError("--drafting dfly requires --family hy4-flash and --dfly-model GGUF")
-    elif s.resident_experts or any(getattr(s, k) is not None for k in ("engine_path", "pack_path", "expert_vram", "dfly_model")):
+    elif not S.is_hy4_gguf(s) and (s.resident_experts or any(getattr(s, k) is not None for k in ("engine_path", "pack_path", "expert_vram", "dfly_model"))):
         raise ValueError("--engine-path, --pack-path, --expert-vram, --dfly-model and --resident-experts are currently hy4-flash launch options.")
     if s.family == "hy4-flash" and not s.model and not s.model_path:
         from strata_control import hy4_family, hy4_fit, hy4_gguf
