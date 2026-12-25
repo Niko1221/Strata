@@ -9494,8 +9494,9 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     // #879 on batch slots (Metal): the CUDA path records the row check after the run; the scan here is the same
     // fact, and nonfinite_in(t) is what the batch serve loop already consults per row.
     note_nonfinite(S, last_pos_b_);
-    const uint32_t nf_scan = nan_guard_on() && last_stage() ? metal_scan_rows(metal_, S, n_vocab_) : 0u;
-    metal_fold_nf(nf_mask_, nf_scan, S, last_pos_b_, 0, nf_mask_, nf_row_, nf_pos_);
+    uint8_t nf_scan[strata::kernels::kVerifyMaxT] = {};
+    const bool nf_any = nan_guard_on() && last_stage() && metal_scan_rows(metal_, S, n_vocab_, nf_scan);
+    metal_fold_nf(nf_scan, nf_any, S, last_pos_b_, 0, nf_rows_, nf_row_, nf_pos_);
     // the serve watchdog (issue #29): a finished batch window is progress, as in the CUDA / HIP path below.  Without it a Metal --batch
     // decode with no admission for 60 s was ended as "no progress" (both slots mid-decode at 53 tok/s)
     progress_at("decode");
