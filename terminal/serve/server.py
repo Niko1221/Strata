@@ -458,23 +458,92 @@ def boost_card_clocks(gpus: str, ms: int = 1500) -> None:
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 
-def hold_card_clocks(gpus: str, stop: threading.Event, ms: int = 200, every_s: float = 3.0) -> None:
-    """Keep repeating a short burn until `stop` is set.
+def hold_card_clocks(gpus: str, stop: threading.Event, ms: int = 200, every_s: float = 3.0, samples=None) -> None:
+    """Watch `gpus` until `stop` is set: one nvidia-smi reading every `every_s`, then a burn only where it can
+    raise the clock.
 
     On these V100s a 30% load settles at 1230 MHz. One burn puts them at 1380, and GPU 0 is back at 1230 after
     about 7 s of that load. A 200 ms burn every 3 s held all three at 1380, and a heavy kernel on GPU 0 finished
-    11% more loops than the same load left at 1230. No binary, or an empty list: nothing happens."""
-    exe = Path(__file__).resolve().parent.parent / "v100-clock-burn"
+    11% more loops than the same load left at 1230. A card already at its top clock gets no burn, and one the power
+    cap or the temperature holds back gets none either: it cannot rise, and the burn takes the model's time slice
+    and adds to the load the cap is measuring (2026-12-25: these cards are set to 150 W of their 250 W).  Without a
+    reading (no nvidia-smi, an older driver) every tick burns, as before.  `samples` collects the readings for
+    card_samples_text.  No binary, or an empty list: nothing is burned."""
     devs = [p.strip() for p in (gpus or "").split(",") if p.strip()]
-    if not exe.is_file() or not devs:
+    if not devs:
         return
     while not stop.is_set():
-        try:
-            boost_card_clocks(gpus, ms=ms)
-        except (OSError, subprocess.TimeoutExpired):
-            return
+        reading = sample_cards(gpus)
+        if reading is not None and samples is not None:
+            samples.append(reading)
+        low = None if reading is None else [str(r["index"]) for r in reading if r["mhz"] < r["max_mhz"] - 1.0 and not r["capped"]]
+        if reading is None or low:
+            try:
+                boost_card_clocks(gpus if reading is None else ",".join(low), ms=ms)
+            except (OSError, subprocess.TimeoutExpired):
+                return
         if stop.wait(every_s):
             return
+
+
+CARD_SAMPLE_FIELDS = ("index", "clocks.sm", "clocks.max.sm", "power.draw", "power.limit", "temperature.gpu",
+                      "utilization.gpu", "clocks_event_reasons.sw_power_cap",
+                      "clocks_event_reasons.hw_thermal_slowdown", "clocks_event_reasons.sw_thermal_slowdown")
+
+
+def sample_cards(gpus: str):
+    """One nvidia-smi reading of `gpus` (PCI order, comma separated): for each card its index, clock (mhz), top
+    clock (max_mhz), power (w) and limit (limit_w), temperature (c), busy share, and whether the power cap or a
+    thermal slowdown was active (capped).  None when nvidia-smi did not answer."""
+    devs = [p.strip() for p in (gpus or "").split(",") if p.strip()]
+    if not devs:
+        return None
+    try:
+        out = subprocess.run(["nvidia-smi", "-i", ",".join(devs), f"--query-gpu={','.join(CARD_SAMPLE_FIELDS)}",
+                              "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    rows = []
+    for line in out.stdout.splitlines():
+        f = [x.strip() for x in line.split(",")]
+        if out.returncode != 0 or len(f) != len(CARD_SAMPLE_FIELDS):
+            return None
+        try:
+            rows.append({"index": int(f[0]), "mhz": float(f[1]), "max_mhz": float(f[2]), "w": float(f[3]),
+                         "limit_w": float(f[4]), "c": float(f[5]), "busy": float(f[6]),
+                         "capped": "Active" in f[7:10]})
+        except ValueError:
+            return None
+    return rows or None
+
+
+def card_samples_text(samples) -> str:
+    """The cards over a read, one line: each card's lowest/mean/top clock, its highest power and temperature, and
+    the share of the readings the power cap or a thermal slowdown was active in."""
+    per = {}
+    for reading in samples:
+        for r in reading:
+            per.setdefault(r["index"], []).append(r)
+    parts = []
+    for idx in sorted(per):
+        rs = per[idx]
+        mhz = [r["mhz"] for r in rs]
+        parts.append(f"GPU {idx} {min(mhz):.0f}/{sum(mhz) / len(mhz):.0f}/{max(mhz):.0f} MHz, "
+                     f"{max(r['w'] for r in rs):.0f} of {rs[0]['limit_w']:.0f} W, {max(r['c'] for r in rs):.0f} C, "
+                     f"cap active in {100.0 * sum(r['capped'] for r in rs) / len(rs):.0f}% of {len(rs)}")
+    return "; ".join(parts)
+
+
+def think_cap_after_read(budget, room_s):
+    """The thinking budget once the read is over and `room_s` of the client's window is left: `budget` when the
+    room covers the thinking and the answer, else what leaves THINK_ANSWER_MIN_S to the answer after the second
+    pass's own cost.  1 closes the thinking at its first token: the tool call starts at once."""
+    if not budget:
+        return budget
+    if room_s >= THINK_ROOM_S:
+        return budget
+    cap = max(1, int((room_s - THINK_ANSWER_MIN_S - THINK_PASS_OVERHEAD_S) * THINK_RATE_TPS))
+    return cap if cap < budget else budget
 
 
 def deepseek_tool_think_cap(family, budget, n_prompt, has_tools):
@@ -578,6 +647,19 @@ DS_TOOL_THINK_FLOOR = 256
 DS_TOOL_PREFILL_TPS = 700.0
 DS_TOOL_ANSWER_TPS = 25.0
 DS_TOOL_ANSWER_BY_S = 250.0
+# The window a client keeps a request open before it hangs up (Grok Build: about 295 s, seen at each of its
+# disconnects on 2026-12-24/25).  STRATA_CLIENT_WALL_S sets it in seconds; unset, nothing below applies.  A read that
+# used most of it leaves the thinking no room: the budget is cut after the read from what is left, so the tool call
+# starts at once.  A request that waited in the queue until less than QUEUE_MIN_ROOM_S of its window is left gives
+# its place up at once: its prompt cannot be read and answered in that, and the client's retry starts with a whole
+# window instead of a read it will not wait for (12:27 on 2026-12-25: the second request waited 286 s, took the
+# engine with 9 s of window left, and spent 29 s reading a prompt of 189,566 tokens for nobody).
+CLIENT_WALL_S = float(os.environ.get("STRATA_CLIENT_WALL_S", "0") or 0)
+THINK_ROOM_S = 40.0           # less than this left after the read: the thinking gives up what the answer needs
+THINK_ANSWER_MIN_S = 25.0     # the answer keeps this long (a tool call of about 1000 tokens at 40 tok/s)
+THINK_PASS_OVERHEAD_S = 4.0   # the second pass reads the thinking tokens again before the answer starts
+THINK_RATE_TPS = 35.0         # the thinking's pace on deepseek41 (256 tokens in 6.8 s, 2026-12-25)
+QUEUE_MIN_ROOM_S = 20.0       # a queued request with less window than this is let go
 
 
 # #4271: a streaming client that stops reading (a hung process, a network that dropped) leaves the thread that writes to
@@ -8082,6 +8164,18 @@ class Service:
                     left = deadline - time.monotonic() if deadline is not None else QUEUE_BEAT_S
                     if left <= 0:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                    # the client's own window (STRATA_CLIENT_WALL_S): with less left than a short read and an answer
+                    # take, this request cannot finish whatever it finds in the engine; it says so now, and the
+                    # client's retry has a whole window
+                    room = CLIENT_WALL_S - (time.perf_counter() - waiting) if CLIENT_WALL_S else None
+                    if room is not None and room < QUEUE_MIN_ROOM_S:
+                        print(f"[strata] request {request_id}: {len(ids):,} prompt tokens, let go after "
+                              f"{time.perf_counter() - waiting:.0f} s waiting for the engine: "
+                              f"{room:.0f} s of the client's {CLIENT_WALL_S:.0f} s window is left", flush=True)
+                        raise QueueWaitExpired(f"waited {time.perf_counter() - waiting:.0f} s for the engine and "
+                                               f"{room:.0f} s of the client's {CLIENT_WALL_S:.0f} s window is left: "
+                                               "too little to read the prompt and answer. Sent again now, the "
+                                               "request starts with a whole window")
                     got = self.fifo.acquire(timeout=min(QUEUE_BEAT_S, left))
                     if got:
                         if cancel.is_set():
@@ -8090,6 +8184,16 @@ class Service:
                         if deadline is not None and time.monotonic() >= deadline:
                             self.fifo.release()
                             raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                        room = CLIENT_WALL_S - (time.perf_counter() - waiting) if CLIENT_WALL_S else None
+                        if room is not None and room < QUEUE_MIN_ROOM_S:
+                            self.fifo.release()
+                            print(f"[strata] request {request_id}: {len(ids):,} prompt tokens, let go as the engine "
+                                  f"came free after {time.perf_counter() - waiting:.0f} s: {room:.0f} s of the "
+                                  f"client's {CLIENT_WALL_S:.0f} s window is left", flush=True)
+                            raise QueueWaitExpired(f"waited {time.perf_counter() - waiting:.0f} s for the engine and "
+                                                   f"{room:.0f} s of the client's {CLIENT_WALL_S:.0f} s window is "
+                                                   "left: too little to read the prompt and answer. Sent again now, "
+                                                   "the request starts with a whole window")
                         turn.callback(self.fifo.release)
                     else:
                         yield "ping", None
@@ -8140,14 +8244,15 @@ class Service:
                     # STRATA_CLOCK_BOOST_GPUS is the PCI index list (this machine: 0,3,4). Unset: nothing here runs.
                     # The burn stops at the first generated token so the reply is not sharing the cards with it.
                     clock_stop = None
+                    card_samples = []          # the watcher's nvidia-smi readings over the read
                     boost_gpus = os.environ.get("STRATA_CLOCK_BOOST_GPUS", "").strip()
                     if (boost_gpus and (self.dsv41 or self.family == "deepseek41") and len(ids) >= 32768
                             and not cancel.is_set()):
                         clock_stop = threading.Event()
-                        print(f"[strata] holding clocks on GPU {boost_gpus} during a {len(ids)}-token read",
+                        print(f"[strata] watching clocks on GPU {boost_gpus} during a {len(ids):,}-token read",
                               flush=True)
                         threading.Thread(target=hold_card_clocks, args=(boost_gpus, clock_stop),
-                                         kwargs={"ms": 200, "every_s": 3.0}, daemon=True).start()
+                                         kwargs={"ms": 200, "every_s": 3.0, "samples": card_samples}, daemon=True).start()
                     last_print = time.time()
                     prompt, thought, wraps = ids, 0, 0  # thought: the reasoning tokens so far (the budget's count); wraps: the wrap-ups done
                     # the engine stops at the budget itself (HOLD_KEY), when it can and </think> is one token: a --batch engine
@@ -8215,6 +8320,11 @@ class Service:
                                 if clock_stop is not None:  # the prompt is read: stop burning before the reply
                                     clock_stop.set()
                                     clock_stop = None
+                                    if len(card_samples) >= 2:   # what the cards did over the read (the 2026-12-25
+                                        # reads of 183k and 187k tokens ran at 663 and 757 tok/s in one process)
+                                        print(f"[strata] cards over the {len(ids):,}-token read "
+                                              f"({time.time() - st.get('started', time.time()):.0f} s): "
+                                              f"{card_samples_text(card_samples)}", flush=True)
                                 n += 1
                                 if first_engine_token_s is None:
                                     first_engine_token_s = round(time.perf_counter() - waiting, 3)
@@ -8223,6 +8333,18 @@ class Service:
                                         if row is not None:
                                             row["first_engine_token_s"] = first_engine_token_s
                                             self._terminal_event_locked(request_id, "first_token")
+                                    # the read is over: of the client's window, what is left decides whether the
+                                    # thinking runs (a 276 s read of 183k tokens on 2026-12-25 left 19 s, and the
+                                    # 256-token thinking with its second pass spent 10 of them)
+                                    if CLIENT_WALL_S:
+                                        room_s = CLIENT_WALL_S - (time.perf_counter() - waiting)
+                                        capped = think_cap_after_read(budget, room_s)
+                                        if capped is not None and capped < budget:
+                                            print(f"[strata] thinking capped at {capped} of budget {budget} after the "
+                                                  f"read: {room_s:.0f} s of the client's {CLIENT_WALL_S:.0f} s window is "
+                                                  "left, and the answer keeps its share", flush=True)
+                                            budget = st["thinking_budget"] = capped
+                                            landing = None
                                 if trace is not None and trace["first_token_s"] is None:
                                     with self.status_lock:
                                         trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
