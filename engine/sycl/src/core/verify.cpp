@@ -778,7 +778,7 @@ void Verifier::prepare_q4s_hc(size_t spare_bytes) {
 #endif
 
 void Verifier::pack_qwen4_decode_weights(size_t reserve_bytes) {
-    if (!all_resident_ || !qwen4_bmg::verify(cs_->get_device())) return;
+    if ((!all_resident_ && !qwen4_bmg::resident()) || !qwen4_bmg::verify(cs_->get_device())) return;
     const char* shared_stream = std::getenv("STRATA_SH_STREAM");
     const bool want_moe = qwen4_bmg::moe() && (!shared_stream || shared_stream[0] == '0');
     const bool want_gdn = qwen4_bmg::dense_gdn();
