@@ -10449,6 +10449,11 @@ int main(int argc, char** argv) {
         }
     }
     if (!batch_direct_slot) {
+        if (multi_gpu) {
+            std::fprintf(stderr, "strata generate: layer split: allocating main sessions across %zu GPU(s)...\n",
+                         stages.size() + 1);
+            std::fflush(stderr);
+        }
         if (!alloc_main_sessions()) return 1;
         mem_mark("the session (KV, GDN state, PLE history)");
     }

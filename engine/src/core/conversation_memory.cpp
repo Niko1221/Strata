@@ -437,6 +437,7 @@ std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& path
     std::ifstream total_file(paths.meminfo);
     std::optional<uint64_t> total;
     if (total_file) total = meminfo_kb_bytes(total_file, "MemTotal:");
+    if (total && *available > *total) available = *total;   // #9759: host ZFS ARC cannot push container available RAM above MemTotal
     CgroupScan cg;
     if (!scan_cgroups(paths, cg)) {
         // Without an operator cap the cgroup files are only an extra: the guard falls back to MemAvailable alone (what
