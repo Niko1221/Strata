@@ -164,6 +164,13 @@ class Model:
         for p, g in zip(paths, self.files):
             mm = np.memmap(p, dtype=np.uint8, mode="r")
             for t in g.tensors:
+                # Community converters sometimes store every copied tensor with trailing singleton dimensions
+                # (nerkyor/Qwen4-35B-A3B-Agentic387-UD-Q5_K_XL holds its experts as [2048, 512, 256, 1]).  The data
+                # and its byte count are the same as the ordinary layout and the engine's reader takes n_dims up to
+                # four (engine/include/strata/artifact/gguf_reader.hpp), but the pack's index holds three, so the
+                # trailing ones are dropped here once and every consumer below sees the ordinary shape.
+                while len(t.shape) > 1 and t.shape[-1] == 1:
+                    t.shape = t.shape[:-1]
                 size = t.expected_bytes()
                 if size is None or g.data_start + t.offset + size > mm.size:
                     raise ValueError(f"{p.name}: unsupported or truncated tensor {t.name}")

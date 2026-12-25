@@ -126,6 +126,83 @@ class TrunkView(unittest.TestCase):
             gc.collect()
 
 
+def write_trailing_fixture(path: Path, rng: np.random.Generator) -> None:
+    """A qwen4exp file in a community converter's shape (the Agentic387 fine-tune): the copied tensors are stored
+    with n_dims 4 and trailing singleton dims, so the file's dims are [ne0, ne1, 1, 1] (numpy view (1, 1, ne1, ne0)).
+    F32, BF16 and Q8_0 cover the writer's three data views; blk.0.plain.weight is official-shaped (2-D) for contrast."""
+    N = 64
+    q = gguf.GGMLQuantizationType
+    w = gguf.GGUFWriter(str(path), arch="qwen4exp")
+    meta = dict(META, **{"qwen4exp.block_count": 1, "qwen4exp.nextn_predict_layers": 0, "qwen4exp.embedding_length": N})
+    for key, val in meta.items():
+        w.add_key_value(key, val, gguf.GGUFValueType.UINT32)
+    w.add_tensor("token_embd.weight", np.arange(N * 2, dtype=np.float32).reshape(1, 1, 2, N))             # F32  [N, 2, 1, 1]
+    w.add_tensor("blk.0.plain.weight", np.arange(N * 3, dtype=np.float32).reshape(3, N))                  # F32  [N, 3]
+    w.add_tensor("blk.0.attn_qkv.weight", gguf.quants.quantize(rng.standard_normal((1, 1, 2, N)).astype(np.float32), q.Q8_0),
+                 raw_dtype=q.Q8_0)                                                                        # Q8_0 [N, 2, 1, 1]
+    w.add_tensor("blk.0.ssm_alpha.weight", rng.integers(0, 256, size=(1, 1, 2, N * 2), dtype=np.uint8),
+                 raw_dtype=q.BF16)                                                                        # BF16 [N, 2, 1, 1]
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+class TrailingSingletonDims(unittest.TestCase):
+    def split(self, src: Path, out: Path, *extra: str) -> str:
+        argv = sys.argv
+        sys.argv = ["qwen4_split_gguf.py", "--gguf", str(src), "--out", str(out), *extra]
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(SPLIT.main(), 0)
+        finally:
+            sys.argv = argv
+        return buf.getvalue()
+
+    def test_trunk_view_trims_trailing_singletons(self):
+        N = 64
+        q = gguf.GGMLQuantizationType
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            src, out = Path(td) / "model.gguf", Path(td) / "trunk.gguf"
+            write_trailing_fixture(src, np.random.default_rng(3))
+            before = {t.name: t for t in gguf.GGUFReader(str(src)).tensors}
+            self.assertEqual([int(d) for d in before["token_embd.weight"].shape], [N, 2, 1, 1])   # the fixture really has the trailing 1s
+            self.split(src, out)
+            r = gguf.GGUFReader(str(out))
+            after = {t.name: t for t in r.tensors}
+            # the trailing 1s are gone; the shapes are the official ones
+            self.assertEqual([int(d) for d in after["token_embd.weight"].shape], [N, 2])
+            self.assertEqual([int(d) for d in after["blk.0.attn_qkv.weight"].shape], [N, 2])
+            self.assertEqual([int(d) for d in after["blk.0.ssm_alpha.weight"].shape], [N, 2])
+            self.assertEqual([int(d) for d in after["blk.0.plain.weight"].shape], [N, 3])          # official-shaped: untouched
+            self.assertEqual(after["blk.0.attn_qkv.weight"].tensor_type, q.Q8_0)
+            self.assertEqual(after["blk.0.ssm_alpha.weight"].tensor_type, q.BF16)
+            # the bytes are the same, byte for byte
+            for name in ("token_embd.weight", "blk.0.attn_qkv.weight", "blk.0.ssm_alpha.weight", "blk.0.plain.weight"):
+                with self.subTest(name):
+                    self.assertEqual(after[name].data.tobytes(), before[name].data.tobytes())
+            del r, after, before
+            gc.collect()
+
+    def test_trimmed_keeps_official_shapes_untouched(self):
+        rng = np.random.default_rng(0)
+        q = gguf.GGMLQuantizationType
+        f32 = rng.standard_normal((3, 64)).astype(np.float32)
+        self.assertIs(SPLIT.trimmed(f32, [64, 3], q.F32), f32)                                      # returned as it came
+        raw = rng.integers(0, 256, size=(3, 68), dtype=np.uint8)
+        self.assertIs(SPLIT.trimmed(raw, [64, 3], q.Q8_0), raw)
+
+    def test_trimmed_maps_a_quantized_byte_view_without_moving_bytes(self):
+        rng = np.random.default_rng(0)
+        q = gguf.GGMLQuantizationType
+        raw = rng.integers(0, 256, size=(1, 1, 2, 68), dtype=np.uint8)                             # Q8_0 rows of 64 values: 68 bytes
+        out = SPLIT.trimmed(raw, [64, 2, 1, 1], q.Q8_0)
+        self.assertEqual(out.shape, (2, 68))
+        self.assertEqual(out.tobytes(), raw.tobytes())
+        with self.assertRaisesRegex(ValueError, "byte count"):
+            SPLIT.trimmed(raw, [64, 3, 1, 1], q.Q8_0)                                              # a shape the bytes do not fill
+
 
 def float_bits_differ(a: np.ndarray, b: np.ndarray) -> int:
     """float32 values whose bit patterns differ (NaN-safe: the same NaN bits count as equal)"""
