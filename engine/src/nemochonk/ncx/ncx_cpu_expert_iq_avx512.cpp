@@ -239,6 +239,9 @@ template <> struct IqDec64Avx512<DC_IQ4_XS> {
     }
 };
 
+template <int CODE, int M>
+void rows_iq_std_m_avx512(const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* const* qx, float* const* outs);
+
 // P21: 4-row unrolled M=1 fast path sharing 512-bit L1 activation loads across 4 output rows (100% bit-exact with 1-row)
 template <int CODE>
 void rows_iq_std_r4_avx512(const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* qx0, float* out0) {
