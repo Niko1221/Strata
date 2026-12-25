@@ -358,12 +358,11 @@ __global__ void __launch_bounds__(32) k_cond_verify_and_publish(
 
 __device__ __forceinline__ int32_t dev_chain_floor(int32_t ema_acc_q8, int32_t prev_acc) {
     const int32_t max_d = kBlockSize - 1;
-    if (ema_acc_q8 >= 9 * 256 || prev_acc >= 11) return max_d;
-    const int32_t ema_ceil = ((ema_acc_q8 > 0 ? ema_acc_q8 : 0) + 255) >> 8;
-    int32_t d = ema_ceil + 3;
-    if (d < 5) d = 5;
-    if (d > max_d) d = max_d;
-    return d;
+    if (ema_acc_q8 >= 1920 || prev_acc >= 11) return max_d; // >= 7.5 EMA or >= 11 -> pure linear
+    if (ema_acc_q8 >= 1152 || prev_acc >= 8)  return 13;    // >= 4.5 EMA or >= 8  -> deep 13-node spine
+    if (ema_acc_q8 >= 768)                    return 11;    // >= 3.0 EMA          -> 11-node spine
+    if (ema_acc_q8 >= 512)                    return 8;     // >= 2.0 EMA          -> 8-node spine
+    return 5;                                               // <  2.0 EMA (prose)  -> rich wide tree
 }
 
 // Tree Node 0: Prepare device scalars + adaptive chain floor for Tree Draft Propose child graph.
@@ -589,15 +588,11 @@ __global__ void __launch_bounds__(32) k_cond_tree_verify_and_publish(
                                       ? state->kv_mapped_limit
                                       : state->max_ctx;
         const int32_t min_rem = (state->min_remaining_round > 1) ? state->min_remaining_round : 1;
-        // When SuffixDrafter is active (max_rounds > 0) and a high-copy streak just appeared (acc >= 12),
-        // yield back to host immediately so SuffixDrafter can lock onto wide-32/wide-64 copy drafts.
-        const bool suffix_yield = (state->max_rounds > 0) && (clamped_acc >= 12);
         const bool rounds_ok = (state->max_rounds <= 0) || (state->rounds < state->max_rounds);
         const bool keep_going =
             (emitted > 0) &&
             (state->stopped == 0) &&
             (cancelled == 0u) &&
-            !suffix_yield &&
             rounds_ok &&
             (next_rem >= min_rem) &&
             (next_prod < max_out) &&

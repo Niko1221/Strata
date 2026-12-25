@@ -9687,10 +9687,12 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     double prof_draft_s = 0.0, prof_target_s = 0.0, prof_taps_s = 0.0;
 
     // Decoupled Suffix Lookahead: runs cleanly standalone (NO DFlash-2 required), chained ahead of DFlash-2,
-    // and losslessly in both greedy/ZE and sampled tree-spec modes (wide-16/32/64 independent target sampling
-    // plus tree suffix grafting). When `--draft-tree 0`, linear_suffix_ok is unchanged.
+    // Keep SuffixDrafter active for tree grafting in sampled mode, while keeping ungraphed wide-32/64
+    // linear suffix verification restricted to greedy/ZE (matching `--draft-tree 0`) plus massive
+    // locked-on multi-line copies (`from_cursor && draft_len >= 48 && matched_ctx_len >= 12`) where
+    // wide-64 beats graphed W=16 Leviathan.
     const bool suffix_active = impl_->use_suffix && (opts.temperature <= 0.0f || impl_->use_ze_spec || use_tree_spec);
-    const bool linear_suffix_ok = impl_->use_suffix && (opts.temperature <= 0.0f || impl_->use_ze_spec || use_tree_spec);
+    const bool linear_suffix_ok = impl_->use_suffix && (opts.temperature <= 0.0f || impl_->use_ze_spec);
     if (suffix_active) {
         const auto& suf_seed = (penalty_prompt_override != nullptr && !penalty_prompt_override->empty())
                                    ? *penalty_prompt_override
@@ -9827,7 +9829,10 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             if (suffix_active && max_allowed_width >= 2) {
                 sp = impl_->suffix.peek_result(tok, std::min(64, max_allowed_width));
             }
-            if (linear_suffix_ok && sp.can_wide64() && rem_gen >= 24 && pos + 64 <= impl_->max_ctx && max_allowed_width >= 64) {
+            const bool sampled_wide64_ok =
+                use_tree_spec && suffix_active && !linear_suffix_ok &&
+                sp.from_cursor && sp.draft_len >= 48 && sp.matched_ctx_len >= 12;
+            if ((linear_suffix_ok || sampled_wide64_ok) && sp.can_wide64() && rem_gen >= 24 && pos + 64 <= impl_->max_ctx && max_allowed_width >= 64) {
                 // Wide-64 linear suffix fast path (skips DFlash-2 draft; syncs DFlash-2 taps after verify).
                 draft_ids.resize(64u);
                 draft_ids[0] = tok;
@@ -9933,7 +9938,9 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
 
                 const bool tree_stoch = (opts.temperature > 0.0f && !impl_->use_ze_spec);
                 const float tree_temp = tree_stoch ? std::max(0.05f, opts.temperature) : 1.0f;
-                const uint64_t tree_seed = tree_stoch ? rng() : 0ull;
+                // Argmax-first one-hot Leviathan tree construction is deterministic given DFlash logits,
+                // so do not consume an extra rng() word here (keeps linear rounds RNG-aligned with --draft-tree 0).
+                const uint64_t tree_seed = 0ull;
                 const int chain_floor = spec_tree_chain_floor(tree_ema_acc_q8, tree_prev_acc, df_verify_w);
                 const int max_suf_graft = (chain_floor >= 12) ? 0 : 3;
                 const int32_t* graft_ptr = (suffix_active && sp.has_draft() && max_suf_graft > 0) ? sp.draft_tokens.data() : nullptr;

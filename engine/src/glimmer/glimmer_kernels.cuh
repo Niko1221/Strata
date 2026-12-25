@@ -9311,14 +9311,11 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree(
 
     __shared__ int32_t  s_cand_id[kMaxN][kTopK];
     __shared__ float    s_cand_prob[kMaxN][kTopK];
-    __shared__ float    s_cand_q[kMaxN][kTopK];
     __shared__ uint8_t  s_cand_used[kMaxN][kTopK];
     __shared__ int32_t  s_cand_cnt[kMaxN];
     __shared__ float    s_reach[kMaxN];
     __shared__ float    s_worth[kMaxN];
     __shared__ int32_t  s_next_c[kMaxN];
-    __shared__ uint8_t  s_draws[kMaxN];
-    __shared__ int32_t  s_drawn_c[kMaxN];
 
     __shared__ int32_t  s_tok[kMaxN];
     __shared__ int32_t  s_parent[kMaxN];
@@ -9356,8 +9353,6 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree(
             s_reach[u] = 0.0f;
             s_worth[u] = 0.0f;
             s_next_c[u] = -1;
-            s_draws[u] = 0u;
-            s_drawn_c[u] = -1;
             s_tok[u] = 0;
             s_parent[u] = -1;
             s_depth[u] = 0;
@@ -9443,22 +9438,9 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree(
                 s_worth[u] = 0.0f;
                 const int cnt = s_cand_cnt[u];
                 if (cnt <= 0) return;
-                if (s_draws[u] && s_drawn_c[u] < 0) {
-                    float exp_hit = 0.0f;
-                    float max_p = 0.0f;
-                    for (int k = 0; k < cnt; ++k) {
-                        exp_hit += s_cand_q[u][k] * s_cand_prob[u][k];
-                        if (s_cand_prob[u][k] > max_p) max_p = s_cand_prob[u][k];
-                    }
-                    s_worth[u] = s_reach[u] * fmaxf(exp_hit, max_p);
-                    return;
-                }
-                const float rem_scale = (s_drawn_c[u] >= 0)
-                                            ? fmaxf(0.05f, 1.0f - s_cand_prob[u][s_drawn_c[u]])
-                                            : 1.0f;
                 for (int k = 0; k < cnt; ++k) {
                     if (s_cand_used[u][k]) continue;
-                    const float w = s_reach[u] * rem_scale * s_cand_prob[u][k];
+                    const float w = s_reach[u] * s_cand_prob[u][k];
                     if (w > s_worth[u] ||
                         (w == s_worth[u] && w > 0.0f && s_next_c[u] >= 0 &&
                          s_cand_id[u][k] < s_cand_id[u][s_next_c[u]])) {
@@ -9485,7 +9467,7 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree(
                     if (p >= top1) { top2 = top1; top1 = p; }
                     else if (p > top2) { top2 = p; }
                 }
-                return (top1 >= 0.85f && top2 < 0.12f);
+                return (top1 >= 0.80f && top2 < 0.15f);
             };
 
             auto graft_suffix = [&]() {
@@ -9560,7 +9542,6 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree(
                 } else {
                     s_cand_id[exp_u][uniq] = cid;
                     s_cand_prob[exp_u][uniq] = s_cur_score[c];
-                    s_cand_q[exp_u][uniq] = 0.0f;
                     s_cand_used[exp_u][uniq] = 0u;
                     ++uniq;
                 }
@@ -9576,35 +9557,11 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree(
                 }
                 if (sum_p > 0.0) {
                     const double inv_sum = 1.0 / sum_p;
-                    float max_p = 0.0f;
                     for (int i = 0; i < uniq; ++i) {
-                        const float p = static_cast<float>(static_cast<double>(s_cand_prob[exp_u][i]) * inv_sum);
-                        s_cand_prob[exp_u][i] = p;
-                        if (p > max_p) max_p = p;
+                        s_cand_prob[exp_u][i] =
+                            static_cast<float>(static_cast<double>(s_cand_prob[exp_u][i]) * inv_sum);
                     }
                     s_cand_cnt[exp_u] = uniq;
-                    if (stochastic && uniq >= 2) {
-                        const float floor_p = max_p * 0.02f;
-                        double qsum = 0.0;
-                        int q_alive = 0;
-                        for (int i = 0; i < uniq; ++i) {
-                            if (s_cand_prob[exp_u][i] >= floor_p) {
-                                s_cand_q[exp_u][i] = s_cand_prob[exp_u][i];
-                                qsum += static_cast<double>(s_cand_q[exp_u][i]);
-                                ++q_alive;
-                            } else {
-                                s_cand_q[exp_u][i] = 0.0f;
-                            }
-                        }
-                        if (q_alive >= 2 && qsum > 0.0) {
-                            const double inv_q = 1.0 / qsum;
-                            for (int i = 0; i < uniq; ++i) {
-                                s_cand_q[exp_u][i] =
-                                    static_cast<float>(static_cast<double>(s_cand_q[exp_u][i]) * inv_q);
-                            }
-                            s_draws[exp_u] = 1u;
-                        }
-                    }
                     update_offer(exp_u);
                 }
             }
@@ -9631,7 +9588,7 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree(
                 const bool extend_spine =
                     (s_phase == 0) && (s_spine_active != 0) && s_chain_cur >= 0 &&
                     s_chain_cur < s_n_nodes && s_worth[s_chain_cur] > 0.0f &&
-                    (s_chain_rem > 0 || (spine_tip_confident(s_chain_cur) && best_other_w < 0.20f));
+                    (s_chain_rem > 0 || (spine_tip_confident(s_chain_cur) && best_other_w < 0.22f));
                 if (extend_spine) {
                     best_u = s_chain_cur;
                     best_w = s_worth[s_chain_cur];
@@ -9658,26 +9615,9 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree(
                     break;
                 }
 
-                int pick = s_next_c[best_u];
-                bool is_stochastic_draw = false;
-                if (pick < 0 && s_draws[best_u] && s_drawn_c[best_u] < 0) {
-                    const uint4 r4 = philox4x32_10(
-                        make_uint4(static_cast<uint32_t>(best_u), step_idx, 0x54524545u, 0u),
-                        make_uint2(static_cast<uint32_t>(rng_seed), static_cast<uint32_t>(rng_seed >> 32)));
-                    double u01 = (static_cast<double>(r4.x) + 0.5) * (1.0 / 4294967296.0);
-                    int chosen = -1;
-                    for (int k = 0; k < s_cand_cnt[best_u]; ++k) {
-                        const float qk = s_cand_q[best_u][k];
-                        if (qk <= 0.0f) continue;
-                        chosen = k;
-                        u01 -= static_cast<double>(qk);
-                        if (u01 <= 0.0) break;
-                    }
-                    if (chosen < 0) chosen = 0;
-                    pick = chosen;
-                    s_drawn_c[best_u] = chosen;
-                    is_stochastic_draw = true;
-                }
+                (void)rng_seed;
+                (void)step_idx;
+                const int pick = s_next_c[best_u];
                 if (pick < 0 || pick >= s_cand_cnt[best_u]) {
                     s_worth[best_u] = 0.0f;
                     if (s_phase == 0 && best_u == s_chain_cur) { s_spine_active = 0; s_chain_rem = 0; }
@@ -9688,7 +9628,7 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree(
                 const int32_t tok = s_cand_id[best_u][pick];
                 const int existing = find_child(best_u, tok);
                 if (existing >= 0) {
-                    if (is_stochastic_draw && s_drawn_slot[best_u] < 0) {
+                    if (stochastic && s_drawn_slot[best_u] < 0) {
                         s_drawn_slot[best_u] = existing;
                     }
                     update_offer(best_u);
@@ -9706,7 +9646,7 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree(
                 s_mask[child_slot] = s_mask[best_u] | (1u << static_cast<unsigned>(child_slot));
                 s_reach[child_slot] = s_reach[best_u] * s_cand_prob[best_u][pick];
                 s_from_suf[child_slot] = 0u;
-                if (is_stochastic_draw) s_drawn_slot[best_u] = child_slot;
+                if (stochastic && s_drawn_slot[best_u] < 0) s_drawn_slot[best_u] = child_slot;
                 update_offer(best_u);
                 if (extend_spine) {
                     s_chain_cur = child_slot;
@@ -9749,9 +9689,10 @@ __global__ void __launch_bounds__(512) k_dflash_selector_tree(
         }
     }
     if (out_q_ids && out_q_probs && warp < kMaxN && lane < kTopK) {
-        const bool valid_q = (warp < n_out && s_drawn_slot[warp] >= 0 && lane < s_cand_cnt[warp] && s_cand_q[warp][lane] > 0.0f);
-        out_q_ids[warp * kTopK + lane]   = valid_q ? s_cand_id[warp][lane] : -1;
-        out_q_probs[warp * kTopK + lane] = valid_q ? s_cand_q[warp][lane]  : 0.0f;
+        const int ds = (warp < n_out) ? s_drawn_slot[warp] : -1;
+        const bool valid_q = (ds >= 0 && ds < n_out && lane == 0);
+        out_q_ids[warp * kTopK + lane]   = valid_q ? s_tok[ds] : -1;
+        out_q_probs[warp * kTopK + lane] = valid_q ? 1.0f      : 0.0f;
     }
 }
 

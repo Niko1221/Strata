@@ -553,14 +553,14 @@ void test_kv_compaction_and_multiturn_coherence() {
 void test_adaptive_chain_floor_and_sampled_suffix_chi_squared() {
     // 1. Adaptive chain floor regimes across prose, code, and copy-edit EMA states.
     CHECK_EQ(spec_tree_chain_floor(1 * 256, 1, 16), 5, "prose low EMA reserves 5 backbone nodes");
-    CHECK_EQ(spec_tree_chain_floor(2 * 256, 2, 16), 5, "prose ema=2 reserves 5 backbone nodes");
-    CHECK_EQ(spec_tree_chain_floor(5 * 256, 5, 16), 8, "code ema=5 reserves 8 backbone nodes");
-    CHECK_EQ(spec_tree_chain_floor(8 * 256, 8, 16), 11, "high code ema=8 reserves 11 backbone nodes");
-    CHECK_EQ(spec_tree_chain_floor(9 * 256, 5, 16), 15, "copy-edit ema>=9 switches to full 15-tok linear chain");
+    CHECK_EQ(spec_tree_chain_floor(2 * 256, 2, 16), 8, "ema=2 reserves 8 backbone nodes");
+    CHECK_EQ(spec_tree_chain_floor(3 * 256, 3, 16), 11, "ema=3 reserves 11 backbone nodes");
+    CHECK_EQ(spec_tree_chain_floor(5 * 256, 5, 16), 13, "code ema=5 reserves 13 backbone nodes");
+    CHECK_EQ(spec_tree_chain_floor(8 * 256, 5, 16), 15, "copy-edit ema>=7.5 switches to full 15-tok linear chain");
     CHECK_EQ(spec_tree_chain_floor(3 * 256, 11, 16), 15, "sudden copy streak prev>=11 switches to full 15-tok linear chain");
     int ema = 4 * 256;
-    for (int i = 0; i < 6; ++i) ema = spec_tree_update_ema_q8(ema, 13);
-    CHECK_TRUE(ema >= 9 * 256, "EMA ramps smoothly into linear chain mode on copy streak");
+    for (int i = 0; i < 4; ++i) ema = spec_tree_update_ema_q8(ema, 13);
+    CHECK_TRUE(ema >= 1920, "EMA ramps smoothly into linear chain mode on copy streak");
 
     // 2. min_chain_len=15 builds an exact 15-step linear chain; suffix deduplication marks shared nodes from_suffix=1.
     auto score_fn = [](int step_r, int32_t pred_tok, SpecTreeCand out[16]) -> int {

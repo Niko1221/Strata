@@ -225,11 +225,11 @@ inline int spec_tree_update_ema_q8(int ema_acc_q8, int accepted) noexcept {
 
 inline int spec_tree_chain_floor(int ema_acc_q8, int prev_acc, int max_nodes) noexcept {
     const int max_d = std::clamp(max_nodes - 1, 1, kSpecTreeMaxDepth);
-    if (ema_acc_q8 >= 9 * 256 || prev_acc >= 11) {
-        return max_d;
-    }
-    const int ema_ceil = (std::max(0, ema_acc_q8) + 255) >> 8;
-    return std::clamp(ema_ceil + 3, 5, max_d);
+    if (ema_acc_q8 >= 1920 || prev_acc >= 11) return max_d;
+    if (ema_acc_q8 >= 1152 || prev_acc >= 8)  return std::min(13, max_d);
+    if (ema_acc_q8 >= 768)                    return std::min(11, max_d);
+    if (ema_acc_q8 >= 512)                    return std::min(8, max_d);
+    return std::min(5, max_d);
 }
 
 // Build a best-first hybrid spine-tree from DFlash-2 predecessor-conditioned scores + optional
@@ -270,42 +270,25 @@ inline SpecTree build_dflash_spec_tree(
         int count = 0;
         std::array<int32_t, kSpecTreeTopK> ids{};
         std::array<float, kSpecTreeTopK> probs{};   // softmax draft probability
-        std::array<float, kSpecTreeTopK> q_draw{};  // pruned draw probability (stochastic mode)
         std::array<uint8_t, kSpecTreeTopK> used{};
-        bool draws = false;
-        int drawn_idx = -1;
         float reach = 0.0f;
-        int next_cand = -1; // -1 = stochastic draw pending, >=0 = deterministic candidate index
+        int next_cand = -1;
         float worth = 0.0f;
     };
 
     std::array<NodeFrontier, kMaxSpecTreeNodes> frontiers{};
 
+    // Under deterministic argmax-first one-hot Leviathan (q(c0) = 1.0), accepting c0 has exact
+    // probability p(c0), and rejecting c0 then drawing sibling c_k from residual p(x)/(1-p(c0))
+    // has exact probability (1 - p(c0)) * p(c_k)/(1 - p(c0)) = p(c_k). Thus the exact expected
+    // gain of adding candidate k at node u is reach * probs[k] in both greedy and sampled modes.
     auto update_offer = [](NodeFrontier& f) noexcept {
         f.next_cand = -1;
         f.worth = 0.0f;
         if (f.count <= 0) return;
-        if (f.draws && f.drawn_idx < 0) {
-            // Expected gain of drawing once from q_draw: approximated by sum(q * p) * reach.
-            float exp_hit = 0.0f;
-            for (int k = 0; k < f.count; ++k) {
-                exp_hit += f.q_draw[static_cast<size_t>(k)] * f.probs[static_cast<size_t>(k)];
-            }
-            // Floor by max_prob so stochastic draw is always competitive at root/shallow depth.
-            float max_p = 0.0f;
-            for (int k = 0; k < f.count; ++k) {
-                if (f.probs[static_cast<size_t>(k)] > max_p) max_p = f.probs[static_cast<size_t>(k)];
-            }
-            f.worth = f.reach * std::max(exp_hit, max_p);
-            return;
-        }
-        // Remaining mass weight after an optional stochastic draw.
-        const float rem_scale = (f.drawn_idx >= 0)
-                                    ? std::max(0.05f, 1.0f - f.probs[static_cast<size_t>(f.drawn_idx)])
-                                    : 1.0f;
         for (int k = 0; k < f.count; ++k) {
             if (f.used[static_cast<size_t>(k)]) continue;
-            const float w = f.reach * rem_scale * f.probs[static_cast<size_t>(k)];
+            const float w = f.reach * f.probs[static_cast<size_t>(k)];
             if (w > f.worth ||
                 (w == f.worth && w > 0.0f && f.next_cand >= 0 &&
                  f.ids[static_cast<size_t>(k)] < f.ids[static_cast<size_t>(f.next_cand)])) {
@@ -367,38 +350,14 @@ inline SpecTree build_dflash_spec_tree(
         }
         tree.top1_prob[static_cast<size_t>(u)] = max_p;
         f.count = uniq;
-
-        if (opt.stochastic && uniq >= 2) {
-            // Prune negligible tail (< max_p / 50) before stochastic draw.
-            const float floor_p = max_p * 0.02f;
-            double qsum = 0.0;
-            int q_alive = 0;
-            for (int i = 0; i < uniq; ++i) {
-                if (f.probs[static_cast<size_t>(i)] >= floor_p) {
-                    f.q_draw[static_cast<size_t>(i)] = f.probs[static_cast<size_t>(i)];
-                    qsum += static_cast<double>(f.q_draw[static_cast<size_t>(i)]);
-                    ++q_alive;
-                } else {
-                    f.q_draw[static_cast<size_t>(i)] = 0.0f;
-                }
-            }
-            if (q_alive >= 2 && qsum > 0.0) {
-                const double inv_q = 1.0 / qsum;
-                for (int i = 0; i < uniq; ++i) {
-                    f.q_draw[static_cast<size_t>(i)] =
-                        static_cast<float>(static_cast<double>(f.q_draw[static_cast<size_t>(i)]) * inv_q);
-                }
-                f.draws = true;
-            }
-        }
         update_offer(f);
     };
 
     expand_node(0, 1.0f);
 
     // Confidence gate for automatic spine extension past `min_chain_len`: if the spine tip's
-    // top-1 probability is >= 0.85 and runner-up is < 0.12 (low ambiguity), keep extending the
-    // spine rather than spending slots on <12% forks. Checked BEFORE rolling RNG (100% lossless).
+    // top-1 probability is >= 0.80 and runner-up is < 0.15 (low ambiguity), keep extending the
+    // spine rather than spending slots on low-probability forks.
     auto spine_tip_confident = [&](int u) noexcept -> bool {
         if (u < 0 || u >= tree.n_nodes) return false;
         const NodeFrontier& fu = frontiers[static_cast<size_t>(u)];
@@ -409,17 +368,16 @@ inline SpecTree build_dflash_spec_tree(
             if (p >= top1) { top2 = top1; top1 = p; }
             else if (p > top2) { top2 = p; }
         }
-        return (top1 >= 0.85f && top2 < 0.12f);
+        return (top1 >= 0.80f && top2 < 0.15f);
     };
 
     // Phase A (Adaptive + Confidence-Gated Spine): extend primary spine for at least `chain_rem`
-    // steps AND continue while spine tip stays high-confidence (`top1 >= 0.85, top2 < 0.12`).
+    // steps AND continue while spine tip stays high-confidence (`top1 >= 0.80, top2 < 0.15`).
     int chain_rem = std::clamp(opt.min_chain_len, 0, std::min(dflash_budget - 1, max_depth));
     int chain_cur = 0;
     bool spine_active = (chain_rem > 0 || spine_tip_confident(0));
 
-    // Best-first expansion up to dflash_budget nodes.
-    // Crucially, in stochastic mode the expanding node `best_u` is chosen BEFORE rolling the RNG.
+    // Best-first expansion up to dflash_budget nodes (argmax-first one-hot Leviathan in stochastic mode).
     while (tree.n_nodes < dflash_budget) {
         int best_u = -1;
         float best_w = 0.0f;
@@ -434,7 +392,7 @@ inline SpecTree build_dflash_spec_tree(
         const bool extend_spine =
             spine_active && chain_cur >= 0 && chain_cur < tree.n_nodes &&
             frontiers[static_cast<size_t>(chain_cur)].worth > 0.0f &&
-            (chain_rem > 0 || (spine_tip_confident(chain_cur) && best_other_w < 0.20f));
+            (chain_rem > 0 || (spine_tip_confident(chain_cur) && best_other_w < 0.22f));
         if (extend_spine) {
             best_u = chain_cur;
             best_w = frontiers[static_cast<size_t>(chain_cur)].worth;
@@ -452,25 +410,7 @@ inline SpecTree build_dflash_spec_tree(
         if (best_u < 0 || best_w <= 0.0f) break;
 
         NodeFrontier& f = frontiers[static_cast<size_t>(best_u)];
-        int pick = f.next_cand;
-        bool is_stochastic_draw = false;
-        if (pick < 0 && f.draws && f.drawn_idx < 0) {
-            const auto r4 = host_philox4x32_10(
-                static_cast<uint32_t>(best_u), opt.step_idx, 0x54524545u, 0u, opt.rng_seed);
-            double u01 = host_u01_from_u32(r4[0]);
-            int chosen = -1;
-            for (int k = 0; k < f.count; ++k) {
-                const float qk = f.q_draw[static_cast<size_t>(k)];
-                if (qk <= 0.0f) continue;
-                chosen = k;
-                u01 -= static_cast<double>(qk);
-                if (u01 <= 0.0) break;
-            }
-            if (chosen < 0) chosen = 0;
-            pick = chosen;
-            f.drawn_idx = chosen;
-            is_stochastic_draw = true;
-        }
+        const int pick = f.next_cand;
         if (pick < 0 || pick >= f.count) {
             f.worth = 0.0f;
             if (best_u == chain_cur) { spine_active = false; chain_rem = 0; }
@@ -483,17 +423,11 @@ inline SpecTree build_dflash_spec_tree(
         const int child_slot = tree.add_child(best_u, tok, /*suffix_node=*/false);
         if (child_slot < 0) break;
 
-        if (is_stochastic_draw) {
+        if (opt.stochastic && tree.drawn_slot[static_cast<size_t>(best_u)] < 0) {
             tree.drawn_slot[static_cast<size_t>(best_u)] = child_slot;
-            uint8_t qc = 0u;
-            for (int k = 0; k < f.count; ++k) {
-                if (f.q_draw[static_cast<size_t>(k)] > 0.0f) {
-                    tree.q_ids[static_cast<size_t>(best_u)][qc] = f.ids[static_cast<size_t>(k)];
-                    tree.q_probs[static_cast<size_t>(best_u)][qc] = f.q_draw[static_cast<size_t>(k)];
-                    ++qc;
-                }
-            }
-            tree.q_cnt[static_cast<size_t>(best_u)] = qc;
+            tree.q_ids[static_cast<size_t>(best_u)][0] = tok;
+            tree.q_probs[static_cast<size_t>(best_u)][0] = 1.0f;
+            tree.q_cnt[static_cast<size_t>(best_u)] = 1u;
         }
 
         update_offer(f);
@@ -567,25 +501,7 @@ inline SpecTree build_dflash_spec_tree(
         }
         if (best_u < 0 || best_w <= 0.0f) break;
         NodeFrontier& f = frontiers[static_cast<size_t>(best_u)];
-        int pick = f.next_cand;
-        bool is_stochastic_draw = false;
-        if (pick < 0 && f.draws && f.drawn_idx < 0) {
-            const auto r4 = host_philox4x32_10(
-                static_cast<uint32_t>(best_u), opt.step_idx, 0x54524545u, 0u, opt.rng_seed);
-            double u01 = host_u01_from_u32(r4[0]);
-            int chosen = -1;
-            for (int k = 0; k < f.count; ++k) {
-                const float qk = f.q_draw[static_cast<size_t>(k)];
-                if (qk <= 0.0f) continue;
-                chosen = k;
-                u01 -= static_cast<double>(qk);
-                if (u01 <= 0.0) break;
-            }
-            if (chosen < 0) chosen = 0;
-            pick = chosen;
-            f.drawn_idx = chosen;
-            is_stochastic_draw = true;
-        }
+        const int pick = f.next_cand;
         if (pick < 0 || pick >= f.count) {
             f.worth = 0.0f;
             continue;
@@ -594,17 +510,11 @@ inline SpecTree build_dflash_spec_tree(
         const int32_t tok = f.ids[static_cast<size_t>(pick)];
         const int existing = tree.find_child(best_u, tok);
         if (existing >= 0) {
-            if (is_stochastic_draw && tree.drawn_slot[static_cast<size_t>(best_u)] < 0) {
+            if (opt.stochastic && tree.drawn_slot[static_cast<size_t>(best_u)] < 0) {
                 tree.drawn_slot[static_cast<size_t>(best_u)] = existing;
-                uint8_t qc = 0u;
-                for (int k = 0; k < f.count; ++k) {
-                    if (f.q_draw[static_cast<size_t>(k)] > 0.0f) {
-                        tree.q_ids[static_cast<size_t>(best_u)][qc] = f.ids[static_cast<size_t>(k)];
-                        tree.q_probs[static_cast<size_t>(best_u)][qc] = f.q_draw[static_cast<size_t>(k)];
-                        ++qc;
-                    }
-                }
-                tree.q_cnt[static_cast<size_t>(best_u)] = qc;
+                tree.q_ids[static_cast<size_t>(best_u)][0] = tok;
+                tree.q_probs[static_cast<size_t>(best_u)][0] = 1.0f;
+                tree.q_cnt[static_cast<size_t>(best_u)] = 1u;
             }
             update_offer(f);
             continue;
@@ -612,17 +522,11 @@ inline SpecTree build_dflash_spec_tree(
         const float child_reach = f.reach * f.probs[static_cast<size_t>(pick)];
         const int child_slot = tree.add_child(best_u, tok, /*suffix_node=*/false);
         if (child_slot < 0) break;
-        if (is_stochastic_draw) {
+        if (opt.stochastic && tree.drawn_slot[static_cast<size_t>(best_u)] < 0) {
             tree.drawn_slot[static_cast<size_t>(best_u)] = child_slot;
-            uint8_t qc = 0u;
-            for (int k = 0; k < f.count; ++k) {
-                if (f.q_draw[static_cast<size_t>(k)] > 0.0f) {
-                    tree.q_ids[static_cast<size_t>(best_u)][qc] = f.ids[static_cast<size_t>(k)];
-                    tree.q_probs[static_cast<size_t>(best_u)][qc] = f.q_draw[static_cast<size_t>(k)];
-                    ++qc;
-                }
-            }
-            tree.q_cnt[static_cast<size_t>(best_u)] = qc;
+            tree.q_ids[static_cast<size_t>(best_u)][0] = tok;
+            tree.q_probs[static_cast<size_t>(best_u)][0] = 1.0f;
+            tree.q_cnt[static_cast<size_t>(best_u)] = 1u;
         }
         update_offer(f);
         expand_node(child_slot, child_reach);
