@@ -67,7 +67,7 @@ struct ThrowingPool : SegmentPoolBudget {
     }
 };
 
-void pool_reclaim_allocation_failure() {
+void pool_reclaim_allocation_failure(bool exchange) {
     constexpr size_t budget = 1u << 20, held = 256;
     ThrowingPool pool;
     ConversationCache cache(budget, 4);
@@ -88,8 +88,11 @@ void pool_reclaim_allocation_failure() {
     pool.old_serial = old_serial; pool.new_serial = other_serial + 1;
     cache.set_pool(&pool);
     check(cache.can_fit(replacement_bytes, held), "exchange fits before pool reclaim");
+    auto publish = [&] {
+        return exchange ? cache.put_exchanged(std::move(replacement), held) : cache.put(std::move(replacement), held);
+    };
     bool threw = false;
-    try { (void) cache.put_exchanged(std::move(replacement), held); }
+    try { (void) publish(); }
     catch (const std::bad_alloc&) { threw = true; }
     check(threw && pool.reclaims == 1 && pool.saw_staged,
           "pool allocation fails after both queue insertions and before old removal");
@@ -108,7 +111,7 @@ void pool_reclaim_allocation_failure() {
           replacement.checkpoints[0].gdn == checkpoint.gdn && replacement.kv.size() == 1 &&
           replacement.kv[0].k.read(&new_k, 0, 1) && new_k == 0x5a,
           "pool failure returns the intact replacement for retry");
-    check(cache.put_exchanged(std::move(replacement), held), "retry after pool failure succeeds");
+    check(publish(), "retry after pool failure succeeds");
     const auto inserted = cache.best(std::vector<int32_t>{10, 11, 20, 90}, {}, true);
     const auto* stored = cache.find(inserted.serial);
     new_k = 0;
@@ -719,7 +722,8 @@ void gdsf_eviction_policy() {
 
 int main() {
     publication_allocation_failures();
-    pool_reclaim_allocation_failure();
+    pool_reclaim_allocation_failure(false);
+    pool_reclaim_allocation_failure(true);
     {
         ConversationCache cache(1u << 20, 2);
         const std::vector<int32_t> live = {1, 2, 3, 4, 9};

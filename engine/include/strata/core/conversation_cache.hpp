@@ -589,35 +589,9 @@ public:
     // with take() but still alive during the exchange; count it against RAM too.
     bool make_room(size_t incoming, size_t held = 0) {
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
-        auto stays = [&](size_t i) { return sticky(i); };
-        if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) {
-            // with everything else gone, would it fit beside the entries that stay (the guarded donor and any pinned
-            // shared prefix)?  If not, evict nothing
-            size_t kept = 0, kept_bytes = 0;
-            for (size_t i = 0; i < entries_.size(); ++i)
-                if (stays(i)) { ++kept; kept_bytes += entries_[i].bytes(); }
-            if (kept >= slots_ || kept_bytes > budget_ - held - incoming) { guard_blocked_ = true; return false; }
-        }
-        {
-            // #5697: decide before anything goes.  With every entry that may go gone, would the image fit beside the
-            // ones that stay (a pinned shared prefix)?  If not, the park is refused with the cache as it was: before,
-            // the loop below evicted every other conversation (and the retained K/V) and then refused anyway.
-            size_t kept = 0, kept_bytes = 0;
-            for (size_t i = 0; i < entries_.size(); ++i)
-                if (stays(i)) { ++kept; kept_bytes += entries_[i].bytes(); }
-            if (kept >= slots_ || kept_bytes > budget_ - held - incoming) return false;
-        }
-        // the pool's idle bytes go first (never an image for them); the decisions below read the images only, so they are
-        // the ones the cache makes with no pool
+        if (!fits_beside_sticky(incoming, held, nullptr)) return false;
         trim_pool(held + incoming);
-        if (bytes() > budget_ - held - incoming) reuse_ = {};
-        while (!entries_.empty() && (entries_.size() >= slots_ || bytes_ > budget_ - held - incoming)) {
-            // the oldest entry that does not hold a pinned shared prefix leaves, then the oldest pinned one but the
-            // newest (#2255); with only the newest pinned one and the guarded donor left the new image does not fit
-            if (!drop_oldest(entries_.size() < slots_)) return false;
-        }
-        trim_pool(held + incoming);   // (an evicted image that lived in the pool left its bytes idle)
-        return true;
+        return make_room_impl(incoming, held, 0);
     }
 
     // The parked conversation that has gone unused the longest, for the callers that free RAM one entry at a time
@@ -814,24 +788,46 @@ public:
     bool put(SavedConversation&& image, size_t held = 0) {
         const size_t n = image.bytes();
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
+        static_assert(std::is_nothrow_move_assignable_v<SavedConversation>);
         bool had_sup = false;
         uint32_t sup_hits = 0;
+        auto drop_replaced = [&] {
 #ifdef STRATA_WITH_LOOP
-        drop_superseded_impl(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr,
-                             &had_sup, &sup_hits, image.loop_key);
+            drop_superseded_impl(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr,
+                                 &had_sup, &sup_hits, image.loop_key);
 #else
-        drop_superseded_impl(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr,
-                             &had_sup, &sup_hits);
+            drop_superseded_impl(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr,
+                                 &had_sup, &sup_hits);
 #endif
-        if (!make_room(n, held)) return false;
-        // Published as one transaction (upstream PR #5530, aktalascloud d2fb1b9e4c), as put_exchanged below: the serial goes
-        // first and is undone when the image's push throws; the image moves last (a deque's push_back has no effect when its
-        // allocation throws, so the caller keeps its image); next_serial_ advances only when both are in.  Before, a bad_alloc
-        // in serials_.push_back after entries_.push_back left entries_ and serials_ out of step (find / index_of / guard then
-        // read the wrong entry) with the image already moved.  Same state as before on success.
+        };
+        // Preserve the allocation-free refusal and its superseded-entry cleanup.
+        if (!fits_beside_sticky(n, held, &image)) {
+            drop_replaced();
+            return false;
+        }
+
+        // Reserve both deque cells before discarding any old image or notifying spill.
+        // Keep the payload with the caller until erases can no longer move the tail.
         serials_.push_back(next_serial_);
-        try { entries_.push_back(std::move(image)); }
+        try { entries_.emplace_back(); }
         catch (...) { serials_.pop_back(); throw; }
+        bool room;
+        try {
+            // As in put_exchanged, a failed pool reclaim must leave the old image intact.
+            trim_pool(held + n);
+            drop_replaced();
+            room = make_room_impl(n, held, 1);
+        } catch (...) {
+            entries_.pop_back();
+            serials_.pop_back();
+            throw;
+        }
+        if (!room) {
+            entries_.pop_back();
+            serials_.pop_back();
+            return false;
+        }
+        entries_.back() = std::move(image);
         ++next_serial_;
         bytes_ += n;
         if (gdsf_) stamp_gdsf(entries_.back(), had_sup, sup_hits);
@@ -1013,11 +1009,11 @@ private:
         return score;
     }
 
-    size_t pick_victim(bool by_bytes) const noexcept {
+    size_t pick_victim(bool by_bytes, size_t reserved = 0) const noexcept {
         size_t best_idx = SIZE_MAX;
         double best_score = 0.0;
         uint64_t best_touched = 0;
-        for (size_t i = 0; i < entries_.size(); ++i) {
+        for (size_t i = 0; i < entries_.size() - reserved; ++i) {
             if (entries_[i].pinned() || sticky(i)) continue;
             if (!gdsf_) return i;
             const double score = gdsf_score(i, by_bytes);
@@ -1029,9 +1025,73 @@ private:
             }
         }
         if (best_idx != SIZE_MAX) return best_idx;
-        for (size_t i = 0; i < entries_.size(); ++i)
+        for (size_t i = 0; i < entries_.size() - reserved; ++i)
             if (!sticky(i)) return i;
         return SIZE_MAX;
+    }
+
+    bool superseded_by(const SavedConversation& e, const std::vector<int32_t>& ids,
+                       const std::vector<ConversationImageKey>& images,
+                       const std::vector<ConversationCheckpoint>& checkpoints, bool cvec
+#ifdef STRATA_WITH_LOOP
+                       , uint64_t loop_key
+#endif
+                       ) const {
+        if (e.cvec != cvec) return false;
+#ifdef STRATA_WITH_LOOP
+        if (e.loop_key != loop_key) return false;
+#endif
+        auto held = [&](const ConversationCheckpoint& c) {
+            if (c.ids == ids && c.imgs == images) return true;
+            for (const auto& k : checkpoints)
+                if (k.ids == c.ids && k.imgs == c.imgs) return true;
+            return false;
+        };
+        const ConversationCheckpoint* deepest = nullptr;
+        for (const auto& c : e.checkpoints)
+            if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+        return (deepest && !deepest->ids.empty() && held(*deepest)) || live_extended_by(e, ids, images) ||
+               conversation_rewritten_tail_held(e, ids, images, checkpoints);
+    }
+
+    // #5697: refuse before allocating or evicting. Only the newest pin that survives
+    // replacement and the guarded donor must stay. Count a pinned donor just once.
+    bool fits_beside_sticky(size_t incoming, size_t held, const SavedConversation* replacement) {
+        size_t kept = 0, kept_bytes = 0;
+        bool have_pin = false, have_guard = false;
+        for (size_t i = entries_.size(); i-- > 0;) {
+            const auto& e = entries_[i];
+            const bool donor = guarded_ != 0 && serials_[i] == guarded_;
+            if (!donor) {
+                if (have_pin || !e.pinned()) continue;
+                if (replacement && superseded_by(e, replacement->live.ids, replacement->live.imgs,
+                                                  replacement->checkpoints, replacement->cvec
+#ifdef STRATA_WITH_LOOP
+                                                  , replacement->loop_key
+#endif
+                                                  )) continue;
+            }
+            have_guard |= donor;
+            have_pin |= e.pinned();
+            ++kept;
+            kept_bytes += e.bytes();
+        }
+        if (kept < slots_ && kept_bytes <= budget_ - held - incoming) return true;
+        if (have_guard) guard_blocked_ = true;
+        return false;
+    }
+
+    // put reserves one empty tail entry. It consumes no image budget and cannot be a victim.
+    bool make_room_impl(size_t incoming, size_t held, size_t reserved) {
+        if (bytes() > budget_ - held - incoming) reuse_ = {};
+        const auto count = [&] { return entries_.size() - reserved; };
+        while (count() && (count() >= slots_ || bytes_ > budget_ - held - incoming)) {
+            // the oldest entry that does not hold a pinned shared prefix leaves, then the oldest pinned one but the
+            // newest (#2255); with only the newest pinned one and the guarded donor left the new image does not fit
+            if (!drop_oldest(count() < slots_, reserved)) return false;
+        }
+        trim_pool(held + incoming);   // (an evicted image that lived in the pool left its bytes idle)
+        return true;
     }
 
     size_t drop_superseded_impl(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
@@ -1042,25 +1102,15 @@ private:
 #else
                                 ) {
 #endif
-        auto held = [&](const ConversationCheckpoint& c) {
-            if (c.ids == ids && c.imgs == images) return true;
-            for (const auto& k : checkpoints)
-                if (k.ids == c.ids && k.imgs == c.imgs) return true;
-            return false;
-        };
         size_t dropped = 0;
         for (size_t i = 0; i < entries_.size();) {
             const auto& e = entries_[i];
-            const ConversationCheckpoint* deepest = nullptr;
-            for (const auto& c : e.checkpoints)
-                if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
+            if (!(guarded_ != 0 && serials_[i] == guarded_) &&
+                superseded_by(e, ids, images, checkpoints, cvec
 #ifdef STRATA_WITH_LOOP
-            if (e.cvec == cvec && e.loop_key == loop_key && !(guarded_ != 0 && serials_[i] == guarded_) &&
-#else
-            if (e.cvec == cvec && !(guarded_ != 0 && serials_[i] == guarded_) &&
+                              , loop_key
 #endif
-                ((deepest && !deepest->ids.empty() && held(*deepest)) || live_extended_by(e, ids, images) ||
-                 conversation_rewritten_tail_held(e, ids, images, checkpoints))) {
+                              )) {
                 if (dropped_tokens) dropped_tokens->push_back(e.live.ids.size());
                 if (had_dropped) *had_dropped = true;
                 if (max_hits && e.gdsf_hits > *max_hits) *max_hits = e.gdsf_hits;
@@ -1083,11 +1133,11 @@ private:
         if (incoming_and_held > budget_ || total > budget_ - incoming_and_held) pool_->shrink(total - (budget_ - std::min(budget_, incoming_and_held)));
     }
     // evict_oldest() without handing the memory back (make_room's loop)
-    bool drop_oldest(bool by_bytes = false) {
+    bool drop_oldest(bool by_bytes, size_t reserved = 0) {
         // the oldest (or lowest GDSF-score when STRATA_CONV_CACHE_GDSF=1) entry that holds no pinned shared prefix
         // and is not the guarded (borrowed) donor; else the oldest pinned entry that is neither the newest pinned
         // one nor the donor (#2255)
-        const size_t i = pick_victim(by_bytes);
+        const size_t i = pick_victim(by_bytes, reserved);
         if (i == SIZE_MAX) return false;
         bytes_ -= entries_[i].bytes();
         SavedConversation victim = sink_ ? std::move(entries_[i]) : SavedConversation{};

@@ -37,6 +37,89 @@ static SavedConversation make_image(int key) {
     return s;
 }
 
+static void check_eviction(bool ok, const char* scenario, int before, int nth, const char* why) {
+    if (ok) return;
+    std::fprintf(stderr, "FAIL: %s (before=%d nth=%d): %s\n", scenario, before, nth, why);
+    std::exit(9);
+}
+
+static void test_eviction() {
+    enum class Limit { slots, bytes, replacement };
+    for (const auto limit : {Limit::slots, Limit::bytes, Limit::replacement}) {
+        const char* scenario = limit == Limit::slots ? "slots" : limit == Limit::bytes ? "bytes" : "replacement";
+        int cases = 0, failures = 0;
+        const auto oldest = make_image(100);
+        for (int before = 1; before <= 140; ++before) {
+            for (int nth = 1; nth <= 8; ++nth) {
+                const auto require = [&](bool ok, const char* why) {
+                    check_eviction(ok, scenario, before, nth, why);
+                };
+                const size_t budget = limit == Limit::bytes ? before * oldest.bytes() : 1 << 24;
+                const size_t slots = limit == Limit::slots ? before : 256;
+                ConversationCache cache(budget, slots);
+                for (int i = 0; i < before; ++i) {
+                    auto entry = make_image(100 + i * 10);
+                    require(cache.put(std::move(entry)), "setup put refused");
+                }
+                int sink_calls = 0;
+                bool sink_matches = true;
+                cache.set_evict_sink([&](SavedConversation&& victim) {
+                    ++sink_calls;
+                    sink_matches &= victim.live.ids == oldest.live.ids;
+                });
+
+                auto incoming = make_image(limit == Limit::replacement ? 100 : 99999);
+                if (limit == Limit::replacement) incoming.live.ids.push_back(102);
+                incoming.live.gdn.front() = 42;
+                const auto ids = incoming.live.ids;
+                const auto gdn = incoming.live.gdn;
+                const size_t bytes = incoming.bytes(), old_bytes = cache.bytes();
+                bool accepted = false, caught = false;
+                fail_n = nth;
+                try {
+                    accepted = cache.put(std::move(incoming));
+                } catch (const std::bad_alloc&) {
+                    caught = true;
+                }
+                fail_n = 0;
+                ++cases;
+                if (caught) {
+                    ++failures;
+                    require(incoming.live.ids == ids && incoming.live.gdn == gdn,
+                            "incoming image changed in a throwing put");
+                    require(cache.size() == static_cast<size_t>(before) && cache.bytes() == old_bytes && sink_calls == 0,
+                            "throwing put removed a cached image or notified the spill sink");
+                    require(cache.evictions() == 0 && cache.superseded() == 0, "throwing put changed counters");
+                    for (int i = 0; i < before; ++i) {
+                        const auto* entry = cache.find(static_cast<uint64_t>(i + 1));
+                        const auto original = make_image(100 + i * 10);
+                        require(entry && entry->live.ids == original.live.ids && entry->live.gdn == original.live.gdn,
+                                "throwing put changed an old image or serial");
+                    }
+                    accepted = cache.put(std::move(incoming));
+                }
+                require(accepted, "put or retry refused");
+                require(cache.find(1) == nullptr && sink_matches && sink_calls == (limit == Limit::replacement ? 0 : 1),
+                        "wrong removal or spill order on success");
+                require(cache.evictions() == (limit == Limit::replacement ? 0u : 1u) &&
+                        cache.superseded() == (limit == Limit::replacement ? 1u : 0u), "wrong removal counters");
+                require(cache.size() == static_cast<size_t>(before) && cache.bytes() == old_bytes - oldest.bytes() + bytes,
+                        "wrong size or byte count on success");
+                auto request = ids;
+                request.push_back(8);
+                const auto hit = cache.best(request, {}, true);
+                const auto serial = static_cast<uint64_t>(before + 1);
+                const auto* parked = cache.find(serial);
+                require(hit.serial == serial && parked && parked->live.ids == ids && parked->live.gdn == gdn,
+                        "incoming image was not published under the next serial");
+            }
+        }
+        check_eviction(failures != 0, scenario, 0, 0, "no allocation failure was injected");
+        std::printf("conversation cache %s: %d cases, %d injected failures, all preserved: PASS\n",
+                    scenario, cases, failures);
+    }
+}
+
 int main() {
     int failures = 0, cases = 0;
     for (int before = 0; before < 140; ++before)   // past 64 and 128: the serials deque grows a block inside the put
@@ -97,5 +180,6 @@ int main() {
         return 7;
     }
     std::printf("conversation cache publication: %d cases, %d injected failures, all consistent: PASS\n", cases, failures);
+    test_eviction();
     return 0;
 }

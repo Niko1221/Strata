@@ -3018,11 +3018,16 @@ public:
     /// The bytes of the kept checkpoints (idle memory), and giving them back to the system, newest first
     size_t idle_bytes() const { std::lock_guard<std::mutex> lk(mu_); size_t n = 0; for (const ConvCheckpoint& c : free_) n += c.bytes(); return n; }
     size_t shrink(size_t want) {
-        std::vector<ConvCheckpoint> out;   // freed outside the lock
         size_t given = 0;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            while (!free_.empty() && given < want) { given += free_.back().bytes(); out.push_back(std::move(free_.back())); free_.pop_back(); }
+        while (given < want) {
+            ConvCheckpoint drop;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (free_.empty()) break;
+                given += free_.back().bytes();
+                drop = std::move(free_.back());
+                free_.pop_back();
+            }  // release this checkpoint's buffers outside the lock, without a temporary vector
         }
         return given;
     }
