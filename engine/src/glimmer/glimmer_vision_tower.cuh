@@ -52,14 +52,15 @@ __global__ void tower_add(float* y, const float* x, const float* bias, bool resi
 }
 
 // 2D RoPE in place: the first half of every head turns with the column, the second with the row. One pair per thread.
-__global__ void tower_rope(float* q, const float* rcos, const float* rsin, int P, int H, int D, int grid_w) {
+__global__ void tower_rope(float* q, const float* rcos, const float* rsin, const int* win_to_raster, int P, int H, int D, int grid_w) {
     const int quarter = D >> 2;
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= static_cast<size_t>(P) * static_cast<size_t>(H >> 1)) return;
     const int t = static_cast<int>(i / static_cast<size_t>(H >> 1));
+    const int r = win_to_raster ? win_to_raster[t] : t;
     const int pair = static_cast<int>(i % static_cast<size_t>(H >> 1));
     const int in_head = pair % (2 * quarter);
-    const int at = (in_head < quarter ? t % grid_w : t / grid_w) * quarter + in_head % quarter;
+    const int at = (in_head < quarter ? r % grid_w : r / grid_w) * quarter + in_head % quarter;
     float* v = q + static_cast<size_t>(t) * static_cast<size_t>(H) + 2 * pair;
     const float a = v[0], b = v[1], c = rcos[at], s = rsin[at];
     v[0] = a * c - b * s;
@@ -67,13 +68,14 @@ __global__ void tower_rope(float* q, const float* rcos, const float* rsin, int P
 }
 
 // M x M patches into one token, channel outermost: y[tok][c * M * M + s]
-__global__ void tower_merge(const float* x, float* y, int grid_w, int H, int M, size_t total) {
+__global__ void tower_merge(const float* x, float* y, const int* raster_to_win, int grid_w, int H, int M, size_t total) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= total) return;
     const int width = M * M * H, nx = grid_w / M;
     const int tok = static_cast<int>(i / static_cast<size_t>(width)), col = static_cast<int>(i % static_cast<size_t>(width));
     const int s = col % (M * M);
-    const size_t row = static_cast<size_t>(tok / nx * M + s / M) * static_cast<size_t>(grid_w) + static_cast<size_t>(tok % nx * M + s % M);
+    const int raster_row = (tok / nx * M + s / M) * grid_w + (tok % nx * M + s % M);
+    const size_t row = static_cast<size_t>(raster_to_win ? raster_to_win[raster_row] : raster_row);
     y[i] = x[row * static_cast<size_t>(H) + static_cast<size_t>(col / (M * M))];
 }
 
@@ -106,6 +108,38 @@ bool encode_tower(const TowerView& tw, const float* x_host, float* emb_host,
         put(L.up.bias, I);
     }
 
+    // #11287: Group patches into contiguous 32x32 windows when grid exceeds 32 on either axis.
+    constexpr int kWin = 32;
+    const bool use_windows = (tw.grid_w > kWin || tw.grid_h > kWin);
+    std::vector<int> win_to_raster, raster_to_win;
+    std::vector<std::pair<int, int>> windows;
+    std::vector<float> x_win_host;
+    if (use_windows) {
+        win_to_raster.reserve(static_cast<size_t>(P));
+        raster_to_win.resize(static_cast<size_t>(P), 0);
+        for (int wy = 0; wy < tw.grid_h; wy += kWin) {
+            const int wh = std::min(kWin, tw.grid_h - wy);
+            for (int wx = 0; wx < tw.grid_w; wx += kWin) {
+                const int ww = std::min(kWin, tw.grid_w - wx);
+                const int woff = static_cast<int>(win_to_raster.size());
+                for (int dy = 0; dy < wh; ++dy) {
+                    for (int dx = 0; dx < ww; ++dx) {
+                        const int r = (wy + dy) * tw.grid_w + (wx + dx);
+                        raster_to_win[static_cast<size_t>(r)] = static_cast<int>(win_to_raster.size());
+                        win_to_raster.push_back(r);
+                    }
+                }
+                windows.push_back({woff, wh * ww});
+            }
+        }
+        x_win_host.resize(static_cast<size_t>(P) * static_cast<size_t>(H));
+        for (int i = 0; i < P; ++i) {
+            std::memcpy(x_win_host.data() + static_cast<size_t>(i) * H,
+                        x_host + static_cast<size_t>(win_to_raster[static_cast<size_t>(i)]) * H,
+                        static_cast<size_t>(H) * sizeof(float));
+        }
+    }
+
     // x and a hold [P, H]; w holds Q, K and V, or the wide FFN rows, or the projector's rows.
     const size_t n = static_cast<size_t>(P) * static_cast<size_t>(H);
     const size_t tok = static_cast<size_t>(n_tok);
@@ -113,14 +147,20 @@ bool encode_tower(const TowerView& tw, const float* x_host, float* emb_host,
                                   tok * static_cast<size_t>(tw.mm[0].n_out + tw.mm[1].n_out + tw.mm[2].n_out)});
     TowerBuffer buf;
     const size_t largest = kTowerExpands ? static_cast<size_t>(std::max(H, I)) * static_cast<size_t>(H) : 0;
-    if (!grow_f32_buf(buf.p, buf.cap, 2 * n + wide + vecs.size() + largest, kStreamReserveBytes)) return false;
+    const size_t perm_floats = use_windows ? static_cast<size_t>(2 * P) : 0;
+    if (!grow_f32_buf(buf.p, buf.cap, 2 * n + wide + vecs.size() + largest + perm_floats, kStreamReserveBytes)) return false;
     float* const x = buf.p;
     float* const a = x + n;
     float* const w = a + n;
     float* const vec = w + wide;
     float* const expand = largest ? vec + vecs.size() : nullptr;
-    if (cudaMemcpy(x, x_host, n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(vec, vecs.data(), vecs.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+    int* const d_w2r = use_windows ? reinterpret_cast<int*>(vec + vecs.size() + largest) : nullptr;
+    int* const d_r2w = use_windows ? (d_w2r + P) : nullptr;
+    if (cudaMemcpy(x, use_windows ? x_win_host.data() : x_host, n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(vec, vecs.data(), vecs.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        (use_windows &&
+         (cudaMemcpy(d_w2r, win_to_raster.data(), static_cast<size_t>(P) * sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess ||
+          cudaMemcpy(d_r2w, raster_to_win.data(), static_cast<size_t>(P) * sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess))) {
         (void)cudaGetLastError();
         return false;
     }
@@ -150,9 +190,19 @@ bool encode_tower(const TowerView& tw, const float* x_host, float* emb_host,
         add(q, q, lv(4), false, false, H, P);
         add(k, k, lv(5), false, false, H, P);
         add(v, v, lv(6), false, false, H, P);
-        tower_rope<<<blocks(n / 2), 256>>>(q, vec + v_cos, vec + v_sin, P, H, D, tw.grid_w);
-        tower_rope<<<blocks(n / 2), 256>>>(k, vec + v_cos, vec + v_sin, P, H, D, tw.grid_w);
-        if (!tower_attention(q, k, v, a, w + 3 * n, wide - 3 * n, P, H, D, tw.n_head, 1.0f / std::sqrt(static_cast<float>(D)))) return false;
+        tower_rope<<<blocks(n / 2), 256>>>(q, vec + v_cos, vec + v_sin, d_w2r, P, H, D, tw.grid_w);
+        tower_rope<<<blocks(n / 2), 256>>>(k, vec + v_cos, vec + v_sin, d_w2r, P, H, D, tw.grid_w);
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(D));
+        const bool is_global = !use_windows || (((l + 1) % 4) == 0) || (l == tw.n_layers - 1);
+        if (is_global) {
+            if (!tower_attention(q, k, v, a, w + 3 * n, wide - 3 * n, P, H, D, tw.n_head, attn_scale)) return false;
+        } else {
+            for (const auto& win : windows) {
+                const size_t woff_f = static_cast<size_t>(win.first) * static_cast<size_t>(H);
+                if (!tower_attention(q + woff_f, k + woff_f, v + woff_f, a + woff_f,
+                                     w + 3 * n, wide - 3 * n, win.second, H, D, tw.n_head, attn_scale)) return false;
+            }
+        }
         if (!mul(L.out, a, w, P)) return false;
         add(x, w, lv(7), true, false, H, P);
         norm(x, at + 2 * static_cast<size_t>(H), a);
@@ -164,7 +214,7 @@ bool encode_tower(const TowerView& tw, const float* x_host, float* emb_host,
     }
 
     norm(x, v_post, x);
-    tower_merge<<<blocks(n), 256>>>(x, a, tw.grid_w, H, M, n);
+    tower_merge<<<blocks(n), 256>>>(x, a, d_r2w, tw.grid_w, H, M, n);
     float* const h0 = w;
     float* const h1 = h0 + tok * static_cast<size_t>(tw.mm[0].n_out);
     float* const emb = h1 + tok * static_cast<size_t>(tw.mm[1].n_out);
