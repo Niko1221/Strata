@@ -2606,11 +2606,13 @@ class StrataEngine:
             return 0
 
     def _shorter_waiting(self, plen: int) -> bool:
-        """Give way to a prompt at most half as long that can use a slot (#656, #9741)."""
+        """Give way to a prompt at most half as long that can use a slot (#656, #9741). Not to a Glimmer picture request: it runs
+        only when every slot is free, and the part read keeps one."""
         with self.slot_cv:
             # Parking this read won't free a slot. A coalesced follower can be assigned one while waiting.
             free = not all(self.slot_busy)
-            return any(length * 2 <= plen and (free or parked or getattr(request, "_strata_preslot", None) is not None)
+            return any(length * 2 <= plen and not getattr(request, "_strata_runs_alone", False)
+                       and (free or parked or getattr(request, "_strata_preslot", None) is not None)
                        for length, _, _, _, request, parked in self.wait_lens)
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
@@ -2627,6 +2629,8 @@ class StrataEngine:
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
         has_muse_images = bool(getattr(self, "muse_engine", False) and (sampling or {}).get("strata_hy4_images"))
+        if has_muse_images:
+            cancel._strata_runs_alone = True
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
                                    hy4=getattr(self, "hy4_engine", False),
                                    inkling=getattr(self, "inkling_engine", False),
@@ -2710,9 +2714,25 @@ class StrataEngine:
                         with self.slot_cv:
                             if not any(self.slot_busy):
                                 break
+                            parked = any(e[5] for e in self.wait_lens)
+                        if parked and holding:
+                            # A read that gave way keeps its slot and needs the control lines to end: waiting for its slot
+                            # with them would never end.
+                            self.ctl.release()
+                            holding = False
+                        elif not parked and not holding:
+                            ok = yield from self._take_control(cancel, len(prompt))
+                            if not ok:
+                                return
+                            holding = True
+                            continue
+                        with self.slot_cv:
+                            self.slot_cv.notify_all()
                             wait_t = min(1.0, max(0.0, deadline - time.monotonic())) if deadline is not None else 1.0
                             self.slot_cv.wait(timeout=wait_t)
                         yield None
+                    if not holding:
+                        continue                            # every slot is free, but others may have the control lines: from the start
                     solo = True
                 elif getattr(self, "inkling_engine", False) and self.batch > 1:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
