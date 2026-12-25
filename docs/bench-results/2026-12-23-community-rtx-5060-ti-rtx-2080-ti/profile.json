@@ -1,0 +1,66 @@
+{
+ "exe": "component:strata-q4-lite",
+ "args": [
+  "--pack",
+  "<STRATA_DIR>\\models\\models\\qwen4-35b-a3b\\main\\balanced\\pack",
+  "--native",
+  "<STRATA_DIR>\\models\\models\\qwen4-35b-a3b\\main\\balanced\\Balanced.gguf",
+  "--native-dense-gguf",
+  "<STRATA_DIR>\\models\\models\\qwen4-35b-a3b\\main\\balanced\\Balanced.gguf",
+  "--ple-gguf",
+  "<STRATA_DIR>\\models\\models\\qwen4-35b-a3b\\Qwen4-35B-A3B-PLE-Q4.gguf",
+  "--expert-profile",
+  "<STRATA_DIR>\\models\\models\\qwen4-35b-a3b\\main\\balanced\\profile.bin",
+  "--ple-io",
+  "direct",
+  "--expert-cache",
+  "auto",
+  "--kv-grow",
+  "--prefill",
+  "8192",
+  "--kv",
+  "int8",
+  "--spec",
+  "2",
+  "--max-context",
+  "65536",
+  "--vram-reserve-mib",
+  "400"
+ ],
+ "cwd": "<STRATA_DIR>\\control",
+ "tokenizer": "<STRATA_DIR>\\models\\models\\qwen4-35b-a3b\\main\\balanced\\pack\\tokenizer",
+ "model_name": "qwen4-35b-a3b-balanced",
+ "arch": "qwen4exp_q4_lite",
+ "log": "<STRATA_DIR>\\cfg\\engine-bench.log",
+ "lib_dirs": [],
+ "port": 8080,
+ "drafting": "off",
+ "env": {
+  "STRATA_PREFILL_CPU_SHARE": "auto"
+ },
+ "effort": "high",
+ "thinking": "on",
+ "ui_thinking_written": "on",
+ "qwen4_mtp": "<STRATA_DIR>\\models\\models\\qwen4-35b-a3b\\main\\balanced\\mtp\\rt",
+ "qwen4_mtp_mode": "on",
+ "qwen4_mtp_spec": 2,
+ "gpu_roles": {
+  "1": "helper",
+  "0": "main"
+ },
+ "gpu": [
+  1,
+  0
+ ],
+ "gpu_order": "as_given",
+ "gpu_cards": {
+  "0": "RTX 5060 Ti",
+  "1": "RTX 2080 Ti"
+ },
+ "gpus_asked": true,
+ "host": "127.0.0.1",
+ "open_browser": false,
+ "shape_title": "Qwen Qwen4-35B-A3B",
+ "layer_split": "18",
+ "parallel": 1
+}
