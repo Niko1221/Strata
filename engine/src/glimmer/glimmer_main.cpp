@@ -343,8 +343,16 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
     const int n_slots = std::max(1, engine.batch_slots());
     std::vector<ServeBatchSlot> slots(static_cast<size_t>(n_slots));
 
+    int lab_ram_mib = 0;
+#if defined(STRATA_GLIMMER_HIP)
+    if (const char* v = std::getenv("GLIMMER_LAB_RAM_CACHE_MIB"); v && gpus == 1 && n_slots == 1) {
+        char* end = nullptr;
+        const long n = std::strtol(v, &end, 10);
+        if (end && *end == 0 && n > 0 && n <= 8192) lab_ram_mib = static_cast<int>(n);
+    }
+#endif
     std::printf("INFO engine=%s arch=muse-glimmer backend=cuda gpus=%d vocab=%d batch_slots=%d "
-                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1\n",
+                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1 conversation_cache_mib=%d conversation_cache_slots=%d\n",
                 kStrataGlimmerVersion,
                 gpus,
                 cfg.vocab_size,
@@ -352,7 +360,9 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 ri.global_kv_name.empty() ? "auto" : ri.global_kv_name.c_str(),
                 ri.swa_kv_name.empty() ? "auto" : ri.swa_kv_name.c_str(),
                 ri.dflash_loaded ? 1 : 0,
-                engine.has_mmproj() ? 1 : 0);
+                engine.has_mmproj() ? 1 : 0,
+                lab_ram_mib,
+                lab_ram_mib ? 4 : 0);
     std::printf("READY %d stop\n", capacity);
     std::fflush(stdout);
 

@@ -507,10 +507,12 @@ __device__ __forceinline__ int rp_q3_unpack4(uint32_t sel) {
     return static_cast<int>(__builtin_amdgcn_perm(0x00D5E7F8u, 0x002B1908u, sel));
 }
 
-// 3-instruction sign expansion & bytewise two's complement for IQ3_XXS / IQ3_S / IQ2_S.
+// Zero-mul32 sign expansion & bytewise two's complement for IQ3_XXS / IQ3_S / IQ2_S.
+// Uses full-rate 24-bit __umul24 + 1-cycle v_perm_b32 (eliminates quarter-rate v_mul_lo_u32 on RDNA4!).
 __device__ __forceinline__ int iq_sign_negate(uint32_t grid, uint32_t s4) {
-    const uint32_t t = ((s4 & 0xFu) * 0x00204081u) & 0x01010101u;
-    return static_cast<int>((grid ^ (t * 0xFFu)) + t);
+    const uint32_t t = __umul24(s4 & 0xFu, 0x00204081u) & 0x01010101u;
+    const uint32_t m = __builtin_amdgcn_perm(0u, 0x0000FF00u, t);
+    return static_cast<int>((grid ^ m) + t);
 }
 
 // 2-instruction bytewise (x - 32) for Q6_K codes in [0..63].
