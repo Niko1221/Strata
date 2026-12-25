@@ -1660,7 +1660,7 @@ struct Engine {
         p.kv_max = kv_full_bytes / GIB;
         if (kv_stream_on) {
             // Only the compact VRAM resident cells + tiny one-layer staging pool live in VRAM!
-            const double res_kv_bytes = (double)n_dsa * (double)kv_resident_cells * (2.0 * (double)kv_rb + (double)IDX_HD * 2.0);
+            const double res_kv_bytes = (double)ndsa * (double)kv_resident_cells * (2.0 * (double)kv_rb + (double)IDX_HD * 2.0);
             state += res_kv_bytes + (double)std::max(Tmax, pp_max) * (2.0 * (double)kv_rb + (double)IDX_HD * 2.0);
         } else if (!elastic_plan) {
             state += kv_full_bytes;  // elastic KV is mapped as the context grows (and trades tail hot pool slots if needed)
