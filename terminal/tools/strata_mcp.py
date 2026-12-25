@@ -1604,7 +1604,9 @@ class Strata:
         return {"model": tag, "config": path.name, "model_name": cfg.get("model_name"),
                 "context": (lambda c: int(c) if str(c or "").isdigit() else None)(val("--max-context") or self.context_arg(cfg, val)),
                 "kv": val("--kv") or (cfg.get("kv") if cfg.get("arch") == "hy4-flash" else None), "images": ("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict)
-                else ("gpu" if hy4_flash_shard else "on" if val("--vision") else "off"),
+                else ("gpu" if hy4_flash_shard
+                      else (((val("--vision-mode") if val("--vision-mode") in ("cpu", "gpu") else "on") if val("--mmproj") else "off") if cfg.get("arch") == "deepseek41"
+                      else "on" if val("--vision") else "off")),
                 "port": cfg.get("port", self.default_port()), "host": cfg.get("host", "127.0.0.1"),
                 "gpu": cfg.get("gpu"), "gpu_roles": cfg.get("gpu_roles"), "api_key_set": bool(cfg.get("api_key")),
                 "low_ram": "--resident-experts" in a or "--mmap-experts" in a,
