@@ -1,0 +1,174 @@
+# Claim-based static and simulation validator manifest for Strata.
+# Each entry checks live Strata repository sources or resource envelopes on CPU
+# using the Python standard library only.
+
+[defaults]
+electricity_usd_per_kwh = 0.15
+default_watts = 45.0
+default_track_id = "strata-engine"
+
+[[validators]]
+id = "cuda-capability-matrix"
+track_id = "strata-engine"
+claim = "Live-parsed CUDA capability matrix satisfies all schema, citation, VMM, DMA, and PLE separation invariants."
+method = "contract"
+requires = ["cpu"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Extract CapabilityMatrix_v1 from Strata sources and audit all invariants"
+command = "python3 tools/validators/cuda_capability_gate.py --repo . --audit"
+timeout_secs = 20
+watts = 45.0
+est_duration_s = 0.3
+resource_lock = "cpu:local"
+cache_paths = [
+  "tools/validators/cuda_capability_gate.py",
+  "engine/cmake/backends/cuda.cmake",
+  "engine/src/core/nv_defaults.cpp",
+  "engine/include/strata/core",
+  "engine/src/kernels/cuda/fused_gr.cu",
+  "engine/src/prefill/moe_fp8_mxf_tc.cu",
+  "terminal/setup.py",
+  "terminal/data/settings-register.json",
+]
+
+[[validators]]
+id = "cuda-capability-plan-sm120"
+track_id = "strata-engine"
+claim = "Default sm_120a CUDA 13.2.86 Q4_K exact launch plan has zero toolchain errors, wrong-engine flags, or precision leaks."
+method = "contract"
+requires = ["cpu"]
+depends_on = ["cuda-capability-matrix"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Evaluate baseline sm_120a exact launch plan against live capability matrix"
+command = "python3 tools/validators/cuda_capability_gate.py --repo . --check-plan --engine strata --arch 120a-real --cuda 13.2.86 --driver 595.0 --quant q4_k --tier tier1_exact"
+timeout_secs = 20
+watts = 45.0
+est_duration_s = 0.3
+resource_lock = "cpu:local"
+cache_paths = [
+  "tools/validators/cuda_capability_gate.py",
+  "engine/cmake/backends/cuda.cmake",
+  "engine/src/core/nv_defaults.cpp",
+  "engine/include/strata/core",
+  "terminal/setup.py",
+]
+
+[[validators]]
+id = "hc-soa128-contract"
+track_id = "strata-engine"
+claim = "In-place HC SoA128 repack kernels preserve locked 0-ULP FMA order, wide-kernel rejection guards, tc_mode guards, and gr_parity coverage."
+method = "contract"
+requires = ["cpu"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Audit engine/src/kernels/cuda/fused_gr.cu and engine/src/kernels/gr_parity.cpp for SoA128 contract invariants"
+command = "python3 tools/validators/hc_soa128_contract_gate.py --repo ."
+timeout_secs = 20
+watts = 45.0
+est_duration_s = 0.2
+resource_lock = "cpu:local"
+cache_paths = [
+  "tools/validators/hc_soa128_contract_gate.py",
+  "engine/src/kernels/cuda/fused_gr.cu",
+  "engine/src/kernels/gr_parity.cpp",
+]
+
+[[validators]]
+id = "msvc-wddm-portability-headers"
+track_id = "strata-engine"
+claim = "Shared portable engine headers and program orchestration sources have zero unguarded POSIX, GNU-extension, or 5090-only portability errors."
+method = "static_analysis"
+requires = ["cpu"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Scan shared portable engine headers and program orchestration files for MSVC/WDDM/CUDA portability errors"
+command = "python3 tools/validators/msvc_wddm_portability.py engine/include/strata/core engine/include/strata/prefill engine/include/strata/program engine/src/program"
+timeout_secs = 30
+watts = 45.0
+est_duration_s = 0.5
+resource_lock = "cpu:local"
+cache_paths = [
+  "tools/validators/msvc_wddm_portability.py",
+  "engine/include/strata/core",
+  "engine/include/strata/prefill",
+  "engine/include/strata/program",
+  "engine/src/program",
+]
+
+[[validators]]
+id = "low-vram-wddm-budget"
+track_id = "strata-engine"
+claim = "Baseline 18.6 GiB expert pack with 3.2 GiB fixed dense/KV budget satisfies 8/16/24 GB Windows WDDM and 32 GB Linux residency floors."
+method = "simulation"
+requires = ["cpu"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Simulate expert residency across 8/16/24 GB Windows WDDM and 32 GB Linux GPU profiles"
+command = "python3 tools/validators/low_vram_wddm_budget.py --pack-gib 18.6 --fixed-gib 3.2 --delta-mib 0"
+timeout_secs = 15
+watts = 45.0
+est_duration_s = 0.1
+resource_lock = "cpu:local"
+cache_paths = ["tools/validators/low_vram_wddm_budget.py"]
+
+[[validators]]
+id = "sim-vram-16-24gb-gate"
+track_id = "strata-engine"
+claim = "Multi-slot (1,2,4,8) KV pool growth with expert borrow/return fallback avoids OOM and meets resident expert floors on simulated 16 GB WDDM and 24 GB GPUs."
+method = "simulation"
+requires = ["cpu"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Simulate constrained 16 GB WDDM and 24 GB consumer multi-slot VRAM behavior"
+command = "python3 tools/validators/sim_vram_gate.py --host-vram-mib 32607 --slots 1,2,4,8 --kv-per-slot-mib 512 --expert-pack-gib 18.6 --fixed-dense-mib 2400 --has-expert-borrow-fallback"
+timeout_secs = 15
+watts = 45.0
+est_duration_s = 0.1
+resource_lock = "cpu:local"
+cache_paths = ["tools/validators/sim_vram_gate.py"]
+
+[[validators]]
+id = "portable-validator-tests"
+track_id = "strata-engine"
+claim = "All unit tests for the five standalone portable validators pass offline."
+method = "execution"
+requires = ["cpu"]
+run_policy = "automatic"
+cache_policy = "content"
+description = "Run unit tests for the five standalone validator tools"
+command = "python3 -m unittest tools/test_cuda_capability_gate.py tools/test_msvc_wddm_portability.py tools/test_hc_soa128_contract_gate.py tools/test_low_vram_wddm_budget.py tools/test_sim_vram_gate.py"
+timeout_secs = 30
+watts = 45.0
+est_duration_s = 1.0
+resource_lock = "cpu:local"
+cache_paths = [
+  "tools/validators",
+  "tools/test_cuda_capability_gate.py",
+  "tools/test_msvc_wddm_portability.py",
+  "tools/test_hc_soa128_contract_gate.py",
+  "tools/test_low_vram_wddm_budget.py",
+  "tools/test_sim_vram_gate.py",
+  "validators.toml",
+]
+
+[[validators]]
+id = "msvc-wddm-portability-engine"
+track_id = "strata-engine"
+claim = "Full engine source tree audit for MSVC/WDDM/CUDA portability findings (explicit because platform-specific Metal/HIP files have baseline hits)."
+method = "static_analysis"
+requires = ["cpu"]
+run_policy = "explicit"
+cache_policy = "content"
+description = "Explicit full-tree portability audit across engine/src and engine/include"
+command = "python3 tools/validators/msvc_wddm_portability.py engine/src engine/include"
+timeout_secs = 60
+watts = 45.0
+est_duration_s = 2.0
+resource_lock = "cpu:local"
+cache_paths = [
+  "tools/validators/msvc_wddm_portability.py",
+  "engine/src",
+  "engine/include",
+]
