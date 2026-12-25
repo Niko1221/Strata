@@ -1969,6 +1969,16 @@ function appendReply(user, m) {
   return thread.lastElementChild;
 }
 // an answer for the messages as they are: the last one is a user turn (opts.into: the stopped reply to finish, see finishFromThinking)
+// Per open conversation, scoped to this tab. Never transmit the saved chat ID.
+const reasoningScopes = new WeakMap();
+function reasoningScope(turns) {
+  if (!reasoningScopes.has(turns)) {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    reasoningScopes.set(turns, Array.from(bytes, b => b.toString(16).padStart(2, "0")).join(""));
+  }
+  return reasoningScopes.get(turns);
+}
+
 async function generateReply(opts = {}) {
   const finishing = !!opts.into;
   const m = opts.into || {role: "assistant", text: "", reasoning: "", time: Date.now()};
@@ -1982,6 +1992,7 @@ async function generateReply(opts = {}) {
 
   const body = {model: health.model, messages: finishing ? finishMessages(m) : apiMessages(), stream: true,
                 reasoning_effort: finishing ? "none" : settings.thinking};
+  body.strata_conversation_id = reasoningScope(messages);
   if (!finishing) body.reasoning_effort = thinkingForFamily(settings.thinking);
   if (!(settings.temperature > 0)) {
     body.temperature = 0;
