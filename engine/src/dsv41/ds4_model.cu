@@ -24,6 +24,7 @@
 
 #include "ds4_gguf.cuh"
 #include "ds4_iq.cuh"
+#include "ds4_sm120_bridge.cuh"
 #include "ds4_gguf_cpu.hpp"
 #include "ds4_q10_cpu.hpp"
 #include "ds4_kernels.cuh"
@@ -15049,11 +15050,30 @@ struct Model::Impl {
             if (!multi_put(l, mi, d, wp, err)) return false;
         }
         if (NHL > 0) {
-            x3::MvJob j[16];
             const int per = HQ / OG;
-            for (int gi = 0; gi < OG; ++gi)
-                j[gi] = job(l.wo_a[gi], d.o + (size_t) gi * per, d.oa + (size_t) gi * g.o_lora, T, HQ, (size_t) OG * g.o_lora);
-            if (!mv_n(d, j, OG, err)) return false;
+            bool woa_done = false;
+#if DS4_HAS_SM120_WAVE2
+            if (T == 1 && OG == 8 && per == 4096 && g.o_lora == 1024 && l.wo_a[0].raw != nullptr) {
+                const int fmt0 = l.wo_a[0].fmt, kt0 = l.wo_a[0].K;
+                const void* ptrs[8];
+                bool uniform = true;
+                for (int gi = 0; gi < 8; ++gi) {
+                    const x3::Mat& m = l.wo_a[gi];
+                    if (m.raw == nullptr || m.fmt != fmt0 || m.K != kt0 || m.n != 1024 || m.k != 4096 || m.ld != 0) {
+                        uniform = false;
+                        break;
+                    }
+                    ptrs[gi] = m.raw;
+                }
+                if (uniform) woa_done = sm120::wo_a_grouped(ptrs, fmt0, kt0, OG, g.o_lora, per, d.o, d.oa, T, s);
+            }
+#endif
+            if (!woa_done) {
+                x3::MvJob j[16];
+                for (int gi = 0; gi < OG; ++gi)
+                    j[gi] = job(l.wo_a[gi], d.o + (size_t) gi * per, d.oa + (size_t) gi * g.o_lora, T, HQ, (size_t) OG * g.o_lora);
+                if (!mv_n(d, j, OG, err)) return false;
+            }
             if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
         dump_sub(d, "ao", l.il, p0, T, d.ao, (size_t) T * D * 4);

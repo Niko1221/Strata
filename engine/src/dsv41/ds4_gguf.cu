@@ -8,6 +8,7 @@
 #endif
 
 #include "ds4_iq.cuh"
+#include "ds4_sm120_bridge.cuh"
 #if defined(STRATA_METAL)
 #include "ds4_gguf_cpu.hpp"   // gg_row_to_bf16 (the DS4_DBG_IQ check)
 #endif
@@ -1250,6 +1251,18 @@ x3::Mat view(const x3::Mat& m, int c0, int nc) {
 
 bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
     if (n <= 0 || n > x3::kMaxMvJobs) return false;
+#if DS4_HAS_SM120_WAVE2
+    if (n == 1 && jobs[0].m != nullptr && jobs[0].bias == nullptr && jobs[0].alpha == 1.0f) {
+        const x3::MvJob& q = jobs[0];
+        const x3::Mat& m = *q.m;
+        const bool contig_io = (q.ncol == 1) || (q.xf_cs == (size_t) m.k && q.y_cs == (size_t) m.n);
+        const bool contig_w = (m.ld == 0) || ((size_t) m.ld == row_stride(m));
+        if (contig_io && contig_w && sm120::dense_mv(m.raw, m.fmt, m.K, m.n, m.k, q.xf, q.y, q.ncol, s)) {
+            check("mv");
+            return true;
+        }
+    }
+#endif
 #if defined(STRATA_METAL)
     if (ds4_dbg("DS4_MV_LOG")) {   // how the engine batches its matvec jobs (one call = one quantiser dispatch)
         static std::atomic<unsigned long long> calls{0}, jobsum{0};
@@ -1478,9 +1491,15 @@ void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s)
     if (!mx_geometry("moe_gate_up", a.k, a.n_embd, a.n_ff) || h == nullptr) return;
     Scratch* sc = scratch(s);
     if (sc == nullptr) return;
-    if (!mx_experts(a.lay)) {   // low-bit experts: ds4_iq's kernels
+    if (!mx_experts(a.lay)) {   // low-bit experts: Blackwell Wave 2 when available, else ds4_iq's kernels
         iq::Args ia;
         if (!iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "moe_gate_up")) return;
+#if DS4_HAS_SM120_WAVE2
+        if (sm120::moe_gate_up_t1(a.plan_ptr, a.lay.trellis, ia.tg, a.k, a.n_embd, a.n_ff, a.limit, x, h, s)) {
+            check("moe_gate_up");
+            return;
+        }
+#endif
         ia.plan_ptr = a.plan_ptr;
         ia.h = h;
         ia.xq = sc->xq;
@@ -1519,16 +1538,23 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     m.part = sc->part;
     m.hq = sc->hq;
     m.hd = sc->hd;
-    (mx_experts(a.lay) ? q8_quant : iq_act_quant)(h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
-    if (!mx_experts(a.lay)) {   // low-bit experts: ds4_iq's down, then the same combine
+    if (!mx_experts(a.lay)) {   // low-bit experts: Blackwell Wave 2 or ds4_iq's down, then the same combine
         iq::Args ia;
         if (!iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "moe_down")) return;
-        ia.plan_ptr = a.plan_ptr;
-        ia.part = sc->part;
-        ia.hq = sc->hq;
-        ia.hd = sc->hd;
-        iq::down(ia, a.k, 1, s);
+        bool sm120_done = false;
+#if DS4_HAS_SM120_WAVE2
+        sm120_done = sm120::moe_down_t1(a.plan_ptr, a.lay.trellis, ia.td, a.k, a.n_embd, a.n_ff, h, sc->part, s);
+#endif
+        if (!sm120_done) {
+            iq_act_quant(h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
+            ia.plan_ptr = a.plan_ptr;
+            ia.part = sc->part;
+            ia.hq = sc->hq;
+            ia.hd = sc->hd;
+            iq::down(ia, a.k, 1, s);
+        }
     } else {
+        q8_quant(h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
 #if defined(STRATA_METAL)
         // mx_down_kernel on the Metal dispatch; the launch below is the fallback
         if (!::strata::dsv41::metal_host::mx_dn(a.plan_ptr, nullptr, nullptr, nullptr, nullptr, a.lay.trellis, a.n_embd,

@@ -312,6 +312,30 @@ if((STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
     endif()
   endif()
 
+  # Selective Blackwell Wave 2 (sm_120a) library: compiled strictly for sm_120a so multi-arch fatbins
+  # (e.g. 75;80;86;89;90;120a) never emit sm_120a PTX for older archs; bypassed cleanly at runtime on non-sm_120 GPUs.
+  set(_dsv41_sm120_libs "")
+  set(_dsv41_sm120_enabled OFF)
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP
+     AND CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)120"
+     AND EXISTS "${_dsv41_engine_root}/include/strata/cuda/sm120/dsv41_sm120.cuh"
+     AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ds4_sm120_ops.cu")
+    set(_dsv41_sm120_enabled ON)
+    add_library(strata_dsv41_sm120 STATIC "${CMAKE_CURRENT_SOURCE_DIR}/ds4_sm120_ops.cu")
+    set_target_properties(strata_dsv41_sm120 PROPERTIES CUDA_ARCHITECTURES "120a")
+    target_include_directories(strata_dsv41_sm120 PUBLIC
+      "${CMAKE_CURRENT_SOURCE_DIR}"
+      "${_dsv41_engine_root}/include"
+    )
+    target_compile_definitions(strata_dsv41_sm120 PUBLIC DS4_ENABLE_SM120_OPS=1)
+    target_compile_options(strata_dsv41_sm120 PRIVATE
+      $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+      $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/utf-8>
+    )
+    target_link_libraries(strata_dsv41_sm120 PUBLIC ${_dsv41_gpu_runtime} Threads::Threads)
+    set(_dsv41_sm120_libs strata_dsv41_sm120)
+  endif()
+
   # Build ID for --version
   if(NOT STRATA_BUILD_ID AND EXISTS "${_dsv41_engine_root}/BUILD_ID")
     file(STRINGS "${_dsv41_engine_root}/BUILD_ID" STRATA_BUILD_ID LIMIT_COUNT 1)
@@ -355,6 +379,7 @@ if((STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
   target_link_libraries(strata-dsv41 PRIVATE
     strata_dsv41_host
     strata_dsv41_kernels
+    ${_dsv41_sm120_libs}
     ${_dsv41_hip_extra_libs}
     ${_dsv41_gpu_runtime}
     ${_dsv41_gpu_blas}
@@ -396,6 +421,7 @@ if((STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
     target_link_libraries(${_dsv41_q10_gpu_test_name} PRIVATE
       strata_dsv41_host
       strata_dsv41_kernels
+      ${_dsv41_sm120_libs}
       ${_dsv41_hip_extra_libs}
       ${_dsv41_gpu_runtime}
       Threads::Threads
@@ -403,6 +429,34 @@ if((STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
     set_target_properties(${_dsv41_q10_gpu_test_name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
     add_test(NAME ${_dsv41_q10_gpu_test_name} COMMAND ${_dsv41_q10_gpu_test_name})
     set_tests_properties(${_dsv41_q10_gpu_test_name} PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+
+  if(_dsv41_sm120_enabled AND STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_sm120_test.cu")
+    add_executable(ds4_sm120_test
+      "${_dsv41_tests_dir}/ds4_sm120_test.cu"
+      "${CMAKE_CURRENT_SOURCE_DIR}/ds4_iq.cu"
+      "${CMAKE_CURRENT_SOURCE_DIR}/ds4_gguf.cu"
+      "${CMAKE_CURRENT_SOURCE_DIR}/ds4_kernels.cu"
+    )
+    set_target_properties(ds4_sm120_test PROPERTIES CUDA_ARCHITECTURES "120a")
+    target_include_directories(ds4_sm120_test PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}"
+      "${_dsv41_engine_root}/include"
+    )
+    target_compile_options(ds4_sm120_test PRIVATE
+      $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+      $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/utf-8>
+    )
+    target_link_libraries(ds4_sm120_test PRIVATE
+      strata_dsv41_host
+      strata_dsv41_kernels
+      strata_dsv41_sm120
+      ${_dsv41_gpu_runtime}
+      Threads::Threads
+    )
+    set_target_properties(ds4_sm120_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    add_test(NAME ds4_sm120_test COMMAND ds4_sm120_test)
+    set_tests_properties(ds4_sm120_test PROPERTIES SKIP_RETURN_CODE 77)
   endif()
 endif()
 

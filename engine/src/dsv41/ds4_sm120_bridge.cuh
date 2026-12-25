@@ -1,58 +1,29 @@
 // Cleanroom Selective Blackwell Wave 2 (sm_120a) Integration Bridge for DeepSeek-V4.1-Flash (`strata-dsv41`).
 //
-// Activates automatically ONLY when BOTH:
-//   1. STRATA_ENABLE_SM120_LAB is enabled at compile time (and running on CUDA sm_120), AND
-//   2. Coordinator has delivered the patched `engine/include/strata/cuda/sm120/dsv41_sm120.cuh` header pack.
-//
 // ============================================================================================================
 // CRITICAL ARCHITECTURAL SAFETY CONTRACT (Wave 0 Codebase Audit — DO NOT VIOLATE):
 // ============================================================================================================
-//   DO NOT WIRE:
-//     - `strata_sm120::dsv41::attention*` — INCOMPATIBLE!
-//         Lab expects 576-dim dense FP8/FP16 MLA (`512 latent + 64 rope`, no sink).
-//         Real DeepSeek-V4.1 uses 512-dim MQA (`K == V`, RoPE in-place on cols 448..511),
-//         a learned per-head `sink[h]` logit, and hybrid `128-slot BF16 window + 512 sparse kKvFp4`
-//         compressed rows (`ds4_attn_split.cuh` / `ds4_kernels.cu`).
-//     - `strata_sm120::dsv41::index_topk` — INCOMPATIBLE!
-//         Lab expects 1 FP8 dense key per token.
-//         Real DeepSeek-V4.1 uses `kKvFp4p` (E2M1 + UE8M0/32) compressed keys + 2-stage
-//         `blk=8` candidate-block (`cand_topk=2048`, newest block pinned `+INF`) -> fine top-512.
-//     - `strata_sm120::dsv41::router` (unpatched) — REQUIRES PATCHED HEADER!
-//         Real DeepSeek-V4.1 normalizes by `(sum + 1e-20f)`, multiplies by `route_scale = 1.5f`,
-//         supports optional vision `bias_vl`, and applies `route_fallback_pick` NaN guard.
-//
-//   APPROVED HIGH-ROI SELECTIVE DROP-IN POINTS (Ready to plug in once `strata/cuda/sm120/` lands):
-//     1. `attn_wo_a_grouped` (1.6x-4.2x speedup):
-//          - Target site A: `ds4_model.cu` `layer()` (~line 14942): 8 groups `l.wo_a[0..7]` (`1024 x 4096`),
-//            each group receiving independent input rows `d.o + gi * per` (`HQ = 64 * 512`, `per = 4096`).
-//          - Target site B: `ds4_model.cu` `chunk_attn_slab()` (~line 12440): chunked prefill slab.
-//     2. IQ / Q4 / MXFP4 Routed Experts & Prefill:
-//          - Target sites: `ds4_iq.cu` (`gate_up_kernel`, `down_kernel`, `set_kernel`),
-//            `ds4_gguf.cu` (`mx_gate_up_kernel`, `mx_down_kernel`).
-//          - CRITICAL `kSlack` LAYOUT ADAPTER (`ds4_model.cu:2677`):
-//              When `store_gb() > 0`, `ExpertStore::kSlack` (8192 B) sits BETWEEN `trellis[0]` (`w1`, N=2304)
-//              and `trellis[1]` (`w3`, N=2304), so `trellis[1] != trellis[0] + 2304 * row_bytes`!
-//              -> `w1_w3_contiguous(tr0, tr1, n_ff, row_bytes)` checks at runtime:
-//                   - Contiguous (`tr1 == tr0 + n_ff * row_bytes`): dispatch fused `N = 4608` directly.
-//                   - Gapped (`kSlack > 0`): dispatch split `N = 2304` (`2 * k = 12` pointers: w1_0..w1_5, w3_0..w3_5),
-//                     OR move `kSlack` after `w3` for VRAM-resident blobs (`align256(2304 * row_bytes)` is exact
-//                     with 0 padding for IQ2/IQ3/Q4_K/MXFP4!).
-//          - NEVER dispatch Wave 1 IQ kernels for IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS (even codebook levels!);
-//            ALWAYS use Wave 2 `iq_sm120.cuh` + v2 tuning tables (`bw_big_table_v2.hpp` / `bw_small_table_v2.hpp`).
-//     3. Task 20 Dual-Blackwell Fused AllReduce (2.6x-6.2x over copy+norm+quant):
-//          - Target sites: `ds4_kernels.cu` `allreduce()` when `nm == 2` on `sm_120` NVLink/P2P peers
-//            (called from `ds4_model.cu` after attention `d.ao` and MoE `d.moe_out`).
+//   BLOCKED AT COMPILE TIME (Wave 0 Patch 6 Guardrail):
+//     - `strata::cuda::sm120::dsv41::attention*` — INCOMPATIBLE (576-dim dense MLA vs live 512-dim MQA + sink + BF16_win/kKvFp4).
+//     - `strata::cuda::sm120::dsv41::index_topk` — INCOMPATIBLE (FP8 1-key/tok vs live kKvFp4p 2-stage blk=8 -> top-512).
+//   APPROVED HIGH-ROI SELECTIVE KERNELS WIRED IN `ds4_sm120_ops.cu`:
+//     1. `dsv41::attn_wo_a_grouped` (1024 x 4096 x 8 groups, Q8_0 / Q6_K / BF16) + dense GEMVs (`wq_a`, `wq_b`, `wkv`, `wo_b`, `lm_head`).
+//     2. `dsv41::moe_routed_{gate_up,gate,up,down}` for IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / Q4_K,
+//        handling the `ExpertStore::kSlack` (8192 B) gap between `w1` (`tr[0]`) and `w3` (`tr[1]`) via `w1_w3_contiguous()`.
+//     3. Task 20 `allreduce_sm120.cuh` (dual-Blackwell fused AllReduce + RMSNorm + Q8_1 quant).
 // ============================================================================================================
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 
+#if defined(__CUDACC__) || defined(STRATA_ENABLE_CUDA) || defined(STRATA_USE_HIP) || defined(STRATA_METAL)
+#include "strata/dsv41/hip_or_cuda.h"
+#endif
+
 namespace strata::ds4::sm120 {
 
-// Compile-time detection of coordinator-delivered Blackwell Wave 2 header pack.
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(STRATA_ENABLE_SM120_LAB) && \
-    defined(__has_include) && __has_include("strata/cuda/sm120/dsv41_sm120.cuh")
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(DS4_ENABLE_SM120_OPS)
 #define DS4_HAS_SM120_WAVE2 1
 #else
 #define DS4_HAS_SM120_WAVE2 0
@@ -89,5 +60,45 @@ struct DispatchCaps {
         return c;
     }
 };
+
+#if defined(__CUDACC__) || defined(STRATA_ENABLE_CUDA) || defined(STRATA_USE_HIP) || defined(STRATA_METAL)
+
+#if DS4_HAS_SM120_WAVE2
+// True iff current CUDA device is sm_120 (Blackwell) and DS4_SM120_WAVE2 != "0".
+bool enabled_on_device();
+
+// Grouped wo_a (8 x [1024 x 4096], Q8_0 / Q6_K / BF16) at T = 1. Returns true if dispatched.
+bool wo_a_grouped(const void* const* raw_ptrs, int gg_fmt, int gg_ktype, int n_groups, int n_out, int k_in,
+                  const float* x, float* y, int T, cudaStream_t s);
+
+// Single dense GEMV matching DSV41 shapes (wq_a, wq_b, wkv, wo_b, lm_head) for T in {1, 4, 8}.
+bool dense_mv(const void* raw, int gg_fmt, int gg_ktype, int n_out, int k_in, const float* x, float* y, int T,
+              cudaStream_t s);
+
+// Single-token routed MoE gate+up+SwiGLU for Q4_K (default) and IQ2/IQ3 (opt-in via DS4_SM120_MOE_IQ=1 or force_iq).
+// Handles both contiguous [w1; w3] (N=4608) and kSlack-gapped blobs (N=2304 split) plus partial-VRAM plan_ptr==0.
+bool moe_gate_up_t1(const unsigned long long* plan_ptr, const size_t tr[3], int tg, int k, int n_embd, int n_ff,
+                    float limit, const float* x, float* h, cudaStream_t s, bool force_iq = false);
+
+// Single-token routed MoE down projection (5120 x 2304) writing per-expert part[e][5120] for mx_combine_kernel.
+bool moe_down_t1(const unsigned long long* plan_ptr, const size_t tr[3], int td, int k, int n_embd, int n_ff,
+                 const float* h, float* part, cudaStream_t s, bool force_iq = false);
+#else
+inline bool enabled_on_device() { return false; }
+inline bool wo_a_grouped(const void* const*, int, int, int, int, int, const float*, float*, int, cudaStream_t) {
+    return false;
+}
+inline bool dense_mv(const void*, int, int, int, int, const float*, float*, int, cudaStream_t) { return false; }
+inline bool moe_gate_up_t1(const unsigned long long*, const size_t[3], int, int, int, int, float, const float*, float*,
+                           cudaStream_t, bool = false) {
+    return false;
+}
+inline bool moe_down_t1(const unsigned long long*, const size_t[3], int, int, int, int, const float*, float*,
+                        cudaStream_t, bool = false) {
+    return false;
+}
+#endif
+
+#endif  // GPU runtime available
 
 }  // namespace strata::ds4::sm120
