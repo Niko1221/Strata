@@ -65,6 +65,7 @@ extern "C" void ds4_busy_end();
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -12919,6 +12920,8 @@ struct Model::Impl {
                 int k = -1;
                 std::vector<std::unique_ptr<EgBatch>> batches;
                 std::vector<uint8_t> issued;
+                std::exception_ptr err;
+                bool failed = false;
                 std::future<void> fut;
                 std::mutex mu;
                 std::condition_variable cv;
@@ -12939,11 +12942,29 @@ struct Model::Impl {
                     sl[s].issued.assign(egs->size(), 0);
                 }
             }
-            void drain_slot(int s) {
+            static void record_failure(Slot& S) noexcept {
+                {
+                    std::lock_guard<std::mutex> lk(S.mu);
+                    S.err = std::current_exception();
+                    S.failed = true;
+                }
+                S.cv.notify_all();
+            }
+            void drain_slot(int s) noexcept {
                 Slot& S = sl[s];
-                if (S.fut.valid()) S.fut.get();
-                for (auto& bp : S.batches)
-                    if (bp && bp->live) self->eg_finish(*bp);
+                if (S.fut.valid()) {
+                    try { S.fut.get(); } catch (...) {}
+                }
+                for (auto& bp : S.batches) {
+                    if (bp && bp->live) {
+                        try {
+                            self->eg_finish(*bp);
+                        } catch (...) {
+                            try { self->eg_io.wait(*bp); } catch (...) {}
+                            bp->live = false;
+                        }
+                    }
+                }
             }
             ~EgPipe() {
                 drain_slot(0);
@@ -12955,38 +12976,66 @@ struct Model::Impl {
                 drain_slot(s);
                 Slot& S = sl[s];
                 S.k = k;
+                S.err = nullptr;
+                S.failed = false;
                 std::fill(S.issued.begin(), S.issued.end(), 0);
-                S.fut = std::async(std::launch::async, [this, &S, k, s] {
-                    if (k >= 2) cudaEventSynchronize(cp->eg_ev[s]);
-                    for (size_t idx = 0; idx < egs->size(); ++idx) {
-                        const int li = (*egs)[idx];
-                        self->eg_issue(rp->p0[(size_t) k], rp->T[(size_t) k], li,
-                                       cp->eg_host[s] + (size_t) li * cp->C * eg_per, *S.batches[idx]);
-                        {
-                            std::lock_guard<std::mutex> lk(S.mu);
-                            S.issued[idx] = 1;
+                try {
+                    S.fut = std::async(std::launch::async, [this, &S, k, s] {
+                        try {
+                            if (k >= 2) cudaEventSynchronize(cp->eg_ev[s]);
+                            for (size_t idx = 0; idx < egs->size(); ++idx) {
+                                const int li = (*egs)[idx];
+                                self->eg_issue(rp->p0[(size_t) k], rp->T[(size_t) k], li,
+                                               cp->eg_host[s] + (size_t) li * cp->C * eg_per, *S.batches[idx]);
+                                {
+                                    std::lock_guard<std::mutex> lk(S.mu);
+                                    S.issued[idx] = 1;
+                                }
+                                S.cv.notify_all();
+                            }
+                        } catch (...) {
+                            record_failure(S);
                         }
-                        S.cv.notify_all();
-                    }
-                });
+                    });
+                } catch (...) {
+                    record_failure(S);
+                }
             }
-            void wait_layer(int k, int li) {
-                if (egs->empty()) return;
+            bool wait_layer(int k, int li, std::string& out_err) {
+                if (egs->empty()) return true;
                 size_t idx = egs->size();
                 for (size_t i = 0; i < egs->size(); ++i)
                     if ((*egs)[i] == li) {
                         idx = i;
                         break;
                     }
-                if (idx == egs->size()) return;
+                if (idx == egs->size()) return true;
                 Slot& S = sl[k & 1];
                 if (S.k != k) start(k);
+                std::exception_ptr ex;
+                bool ok = false;
                 {
                     std::unique_lock<std::mutex> lk(S.mu);
-                    S.cv.wait(lk, [&] { return S.issued[idx] != 0; });
+                    S.cv.wait(lk, [&] { return S.issued[idx] != 0 || S.failed; });
+                    ok = S.issued[idx] != 0;
+                    if (!ok) ex = S.err;
                 }
-                self->eg_finish(*S.batches[idx]);
+                try {
+                    if (!ok) {
+                        if (ex) std::rethrow_exception(ex);
+                        out_err = "Engram prefetch failed";
+                        return false;
+                    }
+                    self->eg_finish(*S.batches[idx]);
+                } catch (const std::exception& e) {
+                    out_err = std::string("Engram prefetch failed: ") + e.what();
+                    return false;
+                } catch (...) {
+                    out_err = "Engram prefetch failed: unknown exception";
+                    return false;
+                }
                 if (idx + 1 == egs->size() && k + 1 < nk && sl[(k + 1) & 1].k != k + 1) start(k + 1);
+                return true;
             }
         } eg_pipe(this, &c, &run, &egs, eg_per, nk);
         if (!egs.empty() && nk > 0) eg_pipe.start(0);
@@ -13022,7 +13071,7 @@ struct Model::Impl {
                 if (mi < 0) continue;
                 if (!L0.mtp && L0.eg >= 0) {
                     const double te = now_ms();
-                    eg_pipe.wait_layer(k, L0.eg);
+                    if (!eg_pipe.wait_layer(k, L0.eg, err)) return false;
                     if (d.mi == 0) st.engram_ms += now_ms() - te;
                 }
                 if (!started) {   // the chunk's input: its embedding rows, or the previous group's hand-off
