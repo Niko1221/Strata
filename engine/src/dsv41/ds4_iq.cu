@@ -796,6 +796,7 @@ __global__ void __launch_bounds__(kThreads) set_kernel(const SetArgs a) {
     __shared__ float wu[GATE_UP ? 32 : 1][BN + 1];
     __shared__ float xs[RM][33];
     __shared__ int src[RM];
+    __shared__ int ep_meta[RM >= 64 ? 3 : 1];
     const int e = blockIdx.z;
     const int lo = a.bounds[e] - a.row0, hi = a.bounds[e + 1] - a.row0;
     const int r0 = lo + blockIdx.x * RM;
@@ -809,6 +810,13 @@ __global__ void __launch_bounds__(kThreads) set_kernel(const SetArgs a) {
     const size_t rb = row_bytes_t<T>(K);
     const int tid = (int) threadIdx.x;
     if (tid < RM) src[tid] = tid < nr ? (GATE_UP ? a.idx[r0 + tid] : r0 + tid) : -1;
+    if constexpr (RM >= 64) {
+        if (tid == 0) {
+            ep_meta[0] = r0;
+            ep_meta[1] = nr;
+            ep_meta[2] = c0;
+        }
+    }
     __syncthreads();
     const int ty = tid / (BN / TN), tx = tid % (BN / TN);
     const int tr = tid >> 2, tq = tid & 3;
@@ -837,8 +845,7 @@ __global__ void __launch_bounds__(kThreads) set_kernel(const SetArgs a) {
             xs[r][c] = v;
         }
         __syncthreads();
-#pragma unroll 8
-        for (int kk = 0; kk < 32; ++kk) {
+        auto step_kk = [&](int kk) {
             float xv[RT], gw[TN], uw[TN];
 #pragma unroll
             for (int i = 0; i < RT; ++i) xv[i] = xs[ty * RT + i][kk];
@@ -854,17 +861,27 @@ __global__ void __launch_bounds__(kThreads) set_kernel(const SetArgs a) {
                     ag[i][j] = fmaf(xv[i], gw[j], ag[i][j]);
                     if (GATE_UP) au[i][j] = fmaf(xv[i], uw[j], au[i][j]);
                 }
+        };
+        if constexpr (RM >= 64) {
+#pragma unroll 1
+            for (int kk = 0; kk < 32; ++kk) step_kk(kk);
+        } else {
+#pragma unroll 8
+            for (int kk = 0; kk < 32; ++kk) step_kk(kk);
         }
         __syncthreads();
     }
+    const int ep_r0 = (RM >= 64) ? ep_meta[0] : r0;
+    const int ep_nr = (RM >= 64) ? ep_meta[1] : nr;
+    const int ep_c0 = (RM >= 64) ? ep_meta[2] : c0;
 #pragma unroll
     for (int i = 0; i < RT; ++i) {
         const int r = ty * RT + i;
-        if (r >= nr) continue;
-        const size_t lr = (size_t) (r0 + r);
+        if (r >= ep_nr) continue;
+        const size_t lr = (size_t) (ep_r0 + r);
 #pragma unroll
         for (int j = 0; j < TN; ++j) {
-            const int c = c0 + tx * TN + j;
+            const int c = ep_c0 + tx * TN + j;
             if (GATE_UP) a.h[lr * a.ldo + c] = __half_as_ushort(__float2half_rn(swiglu(ag[i][j], au[i][j], a.limit)));
             else a.y[lr * a.ldo + c] = ag[i][j];
         }

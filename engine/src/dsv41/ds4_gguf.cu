@@ -170,12 +170,6 @@ __device__ __forceinline__ float swiglu(float gv, float uv, float limit) {
     }
     return __fmul_rn(__fdiv_rn(gv, __fadd_rn(1.0f, expf(-gv))), uv);
 }
-__device__ __forceinline__ float combine(const float* plan_w, const float* p, int k, const float* cpu_part, float sh) {
-    float m = 0.0f;
-    for (int i = 0; i < k; ++i) m = __fmaf_rn(plan_w[i], p[i], m);
-    if (cpu_part != nullptr) m = __fadd_rn(m, *cpu_part);
-    return __fadd_rn(m, sh);
-}
 
 // a Q8_0 block's 32 values, exactly (an FP16 scale times an int8; the block is only 2-byte aligned)
 __device__ __forceinline__ void q8_block(const uint8_t* __restrict__ p, float* w) {
@@ -713,15 +707,16 @@ struct CombArgs {
 __global__ void __launch_bounds__(128) mx_combine_kernel(const CombArgs a) {
     const int t = blockIdx.y, r = blockIdx.x * 128 + threadIdx.x;
     if (r >= a.n_embd) return;
-    float p[8];
+    float m = 0.0f;
+    const int base = t * 8;
     for (int i = 0; i < a.k; ++i) {
-        const int e = t * 8 + i;
-        p[i] = a.plan_ptr[e] != 0ull ? a.part[(size_t) e * a.n_embd + r] : 0.0f;
+        const int e = base + i;
+        const float pi = a.plan_ptr[e] != 0ull ? a.part[(size_t) e * a.n_embd + r] : 0.0f;
+        m = __fmaf_rn(a.plan_w[e], pi, m);
     }
-    a.out[(size_t) t * a.out_stride + r] =
-        combine(a.plan_w + t * 8, p, a.k,
-                a.cpu_flag != nullptr && a.cpu_flag[t] ? a.cpu_part + (size_t) t * a.cpu_stride + r : nullptr,
-                a.sh_out != nullptr ? a.sh_out[(size_t) t * a.n_embd + r] : 0.0f);
+    if (a.cpu_flag != nullptr && a.cpu_flag[t]) m = __fadd_rn(m, a.cpu_part[(size_t) t * a.cpu_stride + r]);
+    const float sh = a.sh_out != nullptr ? a.sh_out[(size_t) t * a.n_embd + r] : 0.0f;
+    a.out[(size_t) t * a.out_stride + r] = __fadd_rn(m, sh);
 }
 
 __global__ void mx_wait_kernel(const unsigned* p, unsigned v) {
