@@ -1390,7 +1390,7 @@ def card_vram_mib(cfg: dict[str, Any], backend: str | None, archs: Any = None) -
         if len(indices) > 1:
             return None
         from serve.telemetry import gpu_reader
-        reader = gpu_reader((indices or [0])[0], amd=(backend == "hip"))
+        reader = gpu_reader((indices or [0])[0], amd=(backend == "hip"), intel=(backend == "sycl"))
         if not reader.ok():
             return None
         from serve import telemetry as _tm

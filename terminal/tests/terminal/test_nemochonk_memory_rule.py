@@ -174,13 +174,13 @@ class Pack(unittest.TestCase):
             def ok(self): return self._ok
             def read(self): return {"mem_total": self._total}
 
-        def fake_gpu_reader(index=0, amd=False):
+        def fake_gpu_reader(index=0, amd=False, intel=False):
             calls.append(("gpu_reader", amd))
             return Reader(bool(amd), 20 << 30) if amd else Reader(False, 0)             # NVML has nothing on an AMD PC
 
-        def fake_monitor_reader(index=0, amd=False):
+        def fake_monitor_reader(index=0, amd=False, intel=False):
             calls.append(("monitor_reader", amd))
-            return fake_gpu_reader(index, amd)
+            return fake_gpu_reader(index, amd, intel)
 
         with mock.patch.dict(sys.modules, {"serve.telemetry": types.SimpleNamespace(gpu_reader=fake_gpu_reader, monitor_reader=fake_monitor_reader)}):
             self.assertIsNone(K._card_gib(0))
