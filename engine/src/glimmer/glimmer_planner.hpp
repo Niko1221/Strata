@@ -198,7 +198,8 @@ inline uint64_t estimate_prefill_scratch_bytes(int prefill_chunk) noexcept {
     if (prefill_chunk <= 512)  return 576ull * kMiB;
     if (prefill_chunk <= 1024) return 704ull * kMiB;
     if (prefill_chunk <= 2048) return 1024ull * kMiB;
-    return 1664ull * kMiB; // 4096-token chunk
+    if (prefill_chunk <= 4096) return 1664ull * kMiB;
+    return 3200ull * kMiB; // 8192-token chunk
 }
 
 // Per-GPU-generation tuning table (strictly separates SM120 BW_BIG/BW_SMALL and SM121 GB10).

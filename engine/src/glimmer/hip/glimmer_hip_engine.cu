@@ -1133,13 +1133,15 @@ struct GlimmerEngine::Impl {
         swa_kv_fmt = kv_mode_to_kernel_fmt(swa_kv_mode);
 
         // Prefill chunk size (honor planner dynamic chunk 256/1024/2048/4096; always >= 64 for C64).
+        // Cap at 8192: all workspace arenas scale dynamically from kMaxChunk, and on a 24 GiB
+        // gfx1100 at --ctx 1048576 chunk=8192 leaves ~1.8 GiB free (chunk=16384 would leave ~0.1 GiB).
         if (opts.prefill_chunk > 0) {
-            kMaxChunk = std::clamp(opts.prefill_chunk, 64, 4096);
+            kMaxChunk = std::clamp(opts.prefill_chunk, 64, 8192);
         } else if (const char* e = std::getenv("GLIMMER_PREFILL_CHUNK"); e && *e) {
             kMaxChunk = std::clamp(std::atoi(e), 64, 8192);
         } else {
             const int min_auto_chunk = (parallel_slots > 1 && parallel_slots < 16) ? 256 : 64;
-            kMaxChunk = std::clamp(plan.prefill_chunk, min_auto_chunk, 4096);
+            kMaxChunk = std::clamp(plan.prefill_chunk, min_auto_chunk, 8192);
         }
         kMaxChunk = std::min(kMaxChunk, std::max(64, max_ctx));
         if (kMaxChunk < parallel_slots) kMaxChunk = std::max(64, batch_bucket(parallel_slots));
@@ -2233,7 +2235,8 @@ struct GlimmerEngine::Impl {
             }
             int max_tile_rows = static_cast<int>((w.tile_deq_panel_bytes / sizeof(__nv_bfloat16)) /
                                                  static_cast<size_t>(K));
-            if (max_tile_rows >= 64) max_tile_rows &= ~63;
+            if (max_tile_rows >= 128) max_tile_rows &= ~127;
+            else if (max_tile_rows >= 64) max_tile_rows &= ~63;
             else if (max_tile_rows >= 16) max_tile_rows &= ~15;
             if (max_tile_rows < 1) {
                 throw std::runtime_error("BF16 tile unpack pool too small for K=" + std::to_string(K));

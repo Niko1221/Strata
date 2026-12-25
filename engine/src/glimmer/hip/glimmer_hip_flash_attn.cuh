@@ -192,20 +192,97 @@ __global__ void __launch_bounds__(128) k_hip_flash_prefill_gqa16_wmma(
     const int my_k_start  = (sw_win > 0) ? max(0, my_abs - sw_win + 1) : 0;
 
     for (int k0 = min_k_block; k0 <= max_k_block; k0 += K_TILE) {
-        // Cooperatively load K_TILE x 128 K and transposed V into LDS (128 threads -> 16 elems/thread).
-#pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            const int idx = tid + i * 128;  // 0..2047
-            const int kt = idx >> 7;        // 0..15
-            const int d  = idx & 127;       // 0..127
+        if constexpr (KV_FMT == 4) {
+            // Q4_1: one thread per (kt, 32-elem block) per cache: 4 uint32 qs loads + scale/mn
+            // (6 loads per 32 elements vs 96 scalar loads before).
+            const int kt = tid >> 3;        // 0..15
+            const int blk_idx = tid & 7;    // 0..3 for K, 4..7 for V
+            const int b = blk_idx & 3;
             const int kp = k0 + kt;
+            const void* cache = (blk_idx < 4) ? cache_k : cache_v;
             if (kp <= max_k_block) {
                 const int slot = fa_sw_slot(kp, kv_cap, sw_mask);
-                s_k[kt][d]  = static_cast<_Float16>(load_kv_elem<KV_FMT>(cache_k, slot, kv_h, d, n_kv));
-                s_vt[d][kt] = static_cast<_Float16>(load_kv_elem<KV_FMT>(cache_v, slot, kv_h, d, n_kv));
+                const uint8_t* row = static_cast<const uint8_t*>(cache) +
+                                     static_cast<size_t>(slot) * (static_cast<size_t>(n_kv) * 80u);
+                const uint8_t* blk = row + static_cast<size_t>(kv_h * 4 + b) * 20u;
+                const float sc = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(blk))));
+                const float mn = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(blk + 2))));
+                uint32_t w0 = __ldg(reinterpret_cast<const uint32_t*>(blk + 4));
+                uint32_t w1 = __ldg(reinterpret_cast<const uint32_t*>(blk + 8));
+                uint32_t w2 = __ldg(reinterpret_cast<const uint32_t*>(blk + 12));
+                uint32_t w3 = __ldg(reinterpret_cast<const uint32_t*>(blk + 16));
+                const uint32_t words[4] = {w0, w1, w2, w3};
+#pragma unroll
+                for (int loc = 0; loc < 32; ++loc) {
+                    // 32 values packed into 16 bytes: loc 0..15 = low nibbles, 16..31 = high nibbles.
+                    const uint32_t byte = (words[(loc & 15) >> 2] >> (((loc & 15) & 3) << 3)) & 0xFFu;
+                    const int nib = (loc < 16) ? static_cast<int>(byte & 0x0Fu) : static_cast<int>(byte >> 4);
+                    const _Float16 v = static_cast<_Float16>(static_cast<float>(nib) * sc + mn);
+                    if (blk_idx < 4) {
+                        s_k[kt][b * 32 + loc] = v;
+                    } else {
+                        s_vt[b * 32 + loc][kt] = v;
+                    }
+                }
             } else {
-                s_k[kt][d]  = static_cast<_Float16>(0.0f);
-                s_vt[d][kt] = static_cast<_Float16>(0.0f);
+#pragma unroll
+                for (int loc = 0; loc < 32; ++loc) {
+                    if (blk_idx < 4) s_k[kt][b * 32 + loc] = static_cast<_Float16>(0.0f);
+                    else             s_vt[b * 32 + loc][kt] = static_cast<_Float16>(0.0f);
+                }
+            }
+        } else if constexpr (KV_FMT == 0) {
+            // FP16: one uint4 (8 halfs) per (kt, d-chunk), K and V together, 2 iterations.
+#pragma unroll
+            for (int it = 0; it < 2; ++it) {
+                const int idx = tid + it * 128;  // 0..255
+                const int kt = idx >> 4;         // 0..15
+                const int d0 = (idx & 15) << 3;  // 0,8,...,120
+                const int kp = k0 + kt;
+                if (kp <= max_k_block) {
+                    const int slot = fa_sw_slot(kp, kv_cap, sw_mask);
+                    const uint4 v = *reinterpret_cast<const uint4*>(
+                        static_cast<const __half*>(cache_k) +
+                        static_cast<size_t>(slot) * (static_cast<size_t>(n_kv) * D) +
+                        static_cast<size_t>(kv_h * D + d0));
+                    const uint16_t* halves = reinterpret_cast<const uint16_t*>(&v);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        s_k[kt][d0 + j] = static_cast<_Float16>(__half2float(__ushort_as_half(halves[j])));
+                    }
+                    const uint4 vv = *reinterpret_cast<const uint4*>(
+                        static_cast<const __half*>(cache_v) +
+                        static_cast<size_t>(slot) * (static_cast<size_t>(n_kv) * D) +
+                        static_cast<size_t>(kv_h * D + d0));
+                    const uint16_t* vhalves = reinterpret_cast<const uint16_t*>(&vv);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        s_vt[d0 + j][kt] = static_cast<_Float16>(__half2float(__ushort_as_half(vhalves[j])));
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        s_k[kt][d0 + j] = static_cast<_Float16>(0.0f);
+                        s_vt[d0 + j][kt] = static_cast<_Float16>(0.0f);
+                    }
+                }
+            }
+        } else {
+            // Cooperatively load K_TILE x 128 K and transposed V into LDS (128 threads -> 16 elems/thread).
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const int idx = tid + i * 128;  // 0..2047
+                const int kt = idx >> 7;        // 0..15
+                const int d  = idx & 127;       // 0..127
+                const int kp = k0 + kt;
+                if (kp <= max_k_block) {
+                    const int slot = fa_sw_slot(kp, kv_cap, sw_mask);
+                    s_k[kt][d]  = static_cast<_Float16>(load_kv_elem<KV_FMT>(cache_k, slot, kv_h, d, n_kv));
+                    s_vt[d][kt] = static_cast<_Float16>(load_kv_elem<KV_FMT>(cache_v, slot, kv_h, d, n_kv));
+                } else {
+                    s_k[kt][d]  = static_cast<_Float16>(0.0f);
+                    s_vt[d][kt] = static_cast<_Float16>(0.0f);
+                }
             }
         }
         hip_dev::lds_barrier();
@@ -231,10 +308,12 @@ __global__ void __launch_bounds__(128) k_hip_flash_prefill_gqa16_wmma(
                 const float alpha  = (m_max[i] > -1e29f) ? expf(m_max[i] - new_m) : 0.0f;
                 const float p_val  = k_valid ? expf(sc - new_m) : 0.0f;
                 const float tile_l = dpp16_sum(p_val);
-                // Rescale previous output accumulators across all 8 d-tiles for row i!
+                // Rescale previous output accumulators only when m_max actually moved (alpha != 1).
+                if (alpha != 1.0f) {
 #pragma unroll
-                for (int dt = 0; dt < 8; ++dt) {
-                    o_acc[dt][i] *= alpha;
+                    for (int dt = 0; dt < 8; ++dt) {
+                        o_acc[dt][i] *= alpha;
+                    }
                 }
                 l_sum[i] = l_sum[i] * alpha + tile_l;
                 m_max[i] = new_m;
@@ -285,6 +364,8 @@ inline bool launch_flash_prefill_wmma(
     int kv_fmt, const float* q, const void* cache_k, const void* cache_v, float* out,
     const int* d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, float scale, hipStream_t stream) {
+    // device_has_wmma() is cached per device; keep the direct-call RDNA2 safety contract.
+    if (!q || !cache_k || !cache_v || !out || !d_pos) return false;
     if (!strata::glimmer::hip_wmma::device_has_wmma() ||
         head_dim != 128 || n_kv <= 0 || (n_head / n_kv) != 16 || (n_head % n_kv) != 0 || T < 16) {
         return false;
