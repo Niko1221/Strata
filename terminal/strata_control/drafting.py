@@ -39,6 +39,7 @@ import re
 import struct
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1493,47 +1494,63 @@ def merged_args(cfg: dict[str, Any]) -> list[str]:
     return args
 
 
-def slots_draft_nothing(args: list[Any], slots: int | float | None = 0) -> bool:
+def merged_env(cfg: dict[str, Any] | None) -> dict[str, str]:
+    """The process environment with the config's ``env`` map over it, as ``server.child_env`` builds it for the engine."""
+    env = dict(os.environ)
+    raw = cfg.get("env") if isinstance(cfg, dict) else None
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            env[str(k)] = str(v)
+    return env
+
+
+def _env_value(env: Mapping[str, Any] | None, name: str, default: str = "") -> str:
+    src = os.environ if env is None else env
+    val = src.get(name)
+    return default if val is None else str(val)
+
+
+def slots_draft_nothing(args: list[Any], slots: int | float | None = 0, env: Mapping[str, Any] | None = None) -> bool:
     """Do this start's request slots draft nothing? Yes for 2 or more requests at once with no ``--batch-mtp`` (and no ``STRATA_BATCH_MTP``, no ``--pipeline-windows``) in the arguments:
     the engine runs the slots with one token per request and step, and only a single request drafts. (Called for a start that runs the MTP layer: the slots' own DFlash2 drafts are
     ``slot_drafts_run``; with ``--batch-mtp`` the slots carry MTP drafts and the usual line stays.)"""
     items = [str(a) for a in args or []]
     if request_count(items, slots) < 2 or "--batch-mtp" in items or "--pipeline-windows" in items:
         return False
-    return os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0")
+    return _env_value(env, "STRATA_BATCH_MTP", "0") in ("", "0")
 
 
-def batch_mtp_dropped(args: list[Any], slots: int | float | None = 0, stages: int = 1) -> bool:
+def batch_mtp_dropped(args: list[Any], slots: int | float | None = 0, stages: int = 1, env: Mapping[str, Any] | None = None) -> bool:
     """Will the engine run this start's request slots with NO drafts although ``--batch-mtp`` is in the arguments? Yes on a layer split (``stages``: the cards of the split) of
     2 or more requests when the slots are pipelined in groups: without a group count the engine pipelines by default (the most groups, at most one per stage, that divide the
     slots: batch_groups.hpp ``auto_groups``) and switches ``--batch-mtp`` off (``resolve``: ``mtp_dropped``); with a group count above 1 (or ``auto``) the pipelined groups
     carry no slot drafts either. Not when the groups would be 1 (``--batch-groups 1``, or the slots do not divide), with ``STRATA_BATCH_MTP_SERIAL`` or ``--adapt-async 1`` (the
     serial windows draft), or with ``STRATA_PIPED_MTP`` (the opt-in drafts in the pipelined groups: not claimed here). The single request still drafts (NONE_IN_SLOTS)."""
     items = [str(a) for a in args or []]
-    if "--batch-mtp" not in items and os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0"):
+    if "--batch-mtp" not in items and _env_value(env, "STRATA_BATCH_MTP", "0") in ("", "0"):
         return False
     n = request_count(items, slots)
     if stages < 2 or n < 2 or "--pipeline-windows" in items:
         return False
-    if os.environ.get("STRATA_PIPED_MTP", "") not in ("", "0"):
+    if _env_value(env, "STRATA_PIPED_MTP") not in ("", "0"):
         return False
     given = _flag_value(items, "--batch-groups")
     if given is not None:
         return given.strip().lower() != "1"
     if max([d for d in range(2, min(stages, n) + 1) if n % d == 0] or [1]) < 2:
         return False
-    if os.environ.get("STRATA_BATCH_MTP_SERIAL", "0") not in ("", "0") or _flag_value(items, "--adapt-async") == "1":
+    if _env_value(env, "STRATA_BATCH_MTP_SERIAL", "0") not in ("", "0") or _flag_value(items, "--adapt-async") == "1":
         return False
     return True
 
 
-def slot_drafts_run(args: list[Any], slots: int | float | None = 0, split: bool = False) -> bool:
+def slot_drafts_run(args: list[Any], slots: int | float | None = 0, split: bool = False, env: Mapping[str, Any] | None = None) -> bool:
     """Does a DFlash2 start draft in its request slots too (``--draft dflash2 --batch N``, a drafter per slot)? Yes for 2 or more requests at once, unless ``STRATA_BATCH_DF2=0`` (the way back,
     as the engine reads it), a layer split (``split`` or ``--layer-split``: its slots draft only where they run as one group, not decided here) or ``--pipeline-windows``."""
     items = [str(a) for a in args or []]
     if split or request_count(items, slots) < 2 or "--layer-split" in items or "--pipeline-windows" in items:
         return False
-    return os.environ.get("STRATA_BATCH_DF2", "") != "0"
+    return _env_value(env, "STRATA_BATCH_DF2") != "0"
 
 
 def mtp_line(reason: str) -> str:
@@ -1764,7 +1781,7 @@ def request_count(args: list[Any], slots: int | float | None = 0) -> int:
 
 
 def slot_drafts_by_default(mode: Any, *, backend: str | None, archs: Any = None, vram_mib: float | None = None, args: list[Any] | None = None, slots: int | float | None = 0,
-                           split: bool = False, drafter_here: bool = True) -> bool:
+                           split: bool = False, drafter_here: bool = True, env: Mapping[str, Any] | None = None) -> bool:
     """Does Auto start the request slots with DFlash2 slot drafts (``--draft dflash2 --draft-model <pack> --batch N``, one drafter per slot, no MTP layer loaded) instead of the MTP
     and slots with no drafts? Yes when ALL of these hold, the class that was measured and nothing else: the choice is Auto; the start serves 2 requests at once (SLOT_DRAFT_REQUESTS);
     one CUDA card of the large-VRAM Blackwell class holding every expert (big_blackwell: sm_120, at least 48 GB, the first CONF_STEPS step; None for several cards and for the Spark's
@@ -1777,7 +1794,7 @@ def slot_drafts_by_default(mode: Any, *, backend: str | None, archs: Any = None,
     items = [str(a) for a in args or []]
     if any(a in items for a in ("--layer-split", "--batch-mtp", "--pipeline-windows")):
         return False
-    if os.environ.get("STRATA_BATCH_MTP", "0") not in ("", "0") or os.environ.get("STRATA_BATCH_DF2", "") == "0":
+    if _env_value(env, "STRATA_BATCH_MTP", "0") not in ("", "0") or _env_value(env, "STRATA_BATCH_DF2") == "0":
         return False
     if request_count(items, slots) not in SLOT_DRAFT_REQUESTS:
         return False
@@ -2667,13 +2684,15 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     if cfg.get("mtp") is False and normalize(mode) == "auto":
         mode = "off"                                          # "Draft layer (MTP)" turned off by the person, and no drafter chosen since: no drafter
     tap = custom_tap(cfg) or (_flag_value(mine, "--draft-tap") or None)     # which tensor of each target layer the pack reads (block-input for a Qwen4-style checkpoint)
+    env = merged_env(cfg)
     slot_drafts = slot_drafts_by_default(mode, backend=backend, archs=archs, vram_mib=vram_mib, args=args, slots=slots, split=split,
-                                         drafter_here=vocab is not None and form != FORM_NONE and (pack_ready(None, named_pack) if named_pack is not None else drafter_ready(data_dir, name, backend)))
+                                         drafter_here=vocab is not None and form != FORM_NONE and (pack_ready(None, named_pack) if named_pack is not None else drafter_ready(data_dir, name, backend)),
+                                         env=env)
     decision = decide(mode, model_name=name, family=family, data_dir=data_dir, backend=backend, archs=archs,
                       mtp_here=mtp_here, blocked=blocked_by(strip_draft_flags(args), split=split, slots=slots, named=normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts) or form == FORM_NONE,
                       vocab_here=vocab is not None, args=strip_mtp_flags(strip_draft_flags(args)), vram_mib=vram_mib,
-                      slots_none=slots_draft_nothing(args, slots), pack=named_pack, tap=tap,     # request slots with no --batch-mtp draft nothing: say that, not "DFlash2 isn't available in this mode" (MTP slot drafts keep that line)
-                      mtp_dropped=batch_mtp_dropped(args, slots, stages))                # --batch-mtp on a layer split with pipelined groups: the engine drops it, same line
+                      slots_none=slots_draft_nothing(args, slots, env=env), pack=named_pack, tap=tap,     # request slots with no --batch-mtp draft nothing: say that, not "DFlash2 isn't available in this mode" (MTP slot drafts keep that line)
+                      mtp_dropped=batch_mtp_dropped(args, slots, stages, env=env))                # --batch-mtp on a layer split with pipelined groups: the engine drops it, same line
     pack = None
     fallback_tuned = False                                    # the tuned pack stands in for a missing stock pack (#5810): the stock pack's conf, not the tuned pack's measured one
     if decision.drafter == "dflash2":
