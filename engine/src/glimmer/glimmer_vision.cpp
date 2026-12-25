@@ -1279,6 +1279,32 @@ struct GlimmerVision::Impl {
         return r;
     }
 
+    // The patch convolution is evaluated as a dense [H, 3*P*P] matrix.
+    // Keep the original F32/F16 storage; CPU packing widens F16 to F32.
+    RawTensor get_patch_tensor(const std::string& name, bool required = true) {
+        RawTensor r = get_tensor(name, required);
+        if (!r.data) return r;
+        if (r.qtype != 0 && r.qtype != 1) {
+            throw std::runtime_error("mmproj expected F32 or F16 patch tensor for " + name +
+                                     " (got qtype " + std::to_string(r.qtype) + ")");
+        }
+        const uint64_t patch_area = static_cast<uint64_t>(patch_size) * static_cast<uint64_t>(patch_size);
+        if (patch_size <= 0 || n_embd <= 0 ||
+            patch_area > static_cast<uint64_t>(std::numeric_limits<int>::max()) / 3u) {
+            throw std::runtime_error("mmproj invalid patch dimensions: " + name);
+        }
+        r.n_in = static_cast<int>(3u * patch_area);
+        r.n_out = n_embd;
+        r.row_bytes = qtype_row_bytes(r.qtype, r.n_in);
+        const auto* ti = reader.find_tensor(name);
+        if (r.row_bytes == 0 ||
+            r.row_bytes > std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(r.n_out) ||
+            tensor_payload_bytes(r.qtype, ti->dims) != static_cast<uint64_t>(r.row_bytes) * r.n_out) {
+            throw std::runtime_error("mmproj invalid patch tensor shape: " + name);
+        }
+        return r;
+    }
+
     static const float* as_f32(const RawTensor& t, const std::string& label) {
         if (!t.data || t.qtype != 0) {
             throw std::runtime_error("mmproj expected F32 tensor for " + label +
@@ -1348,8 +1374,8 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
         const auto std_arr = impl_->reader.get_f32_array("clip.vision.image_std");
         if (std_arr.size() == 3) std::memcpy(impl_->std_v, std_arr.data(), 12);
 
-        impl_->patch_w0 = impl_->get_tensor("v.patch_embd.weight");
-        impl_->patch_w1 = impl_->get_tensor("v.patch_embd.weight.1", false);
+        impl_->patch_w0 = impl_->get_patch_tensor("v.patch_embd.weight");
+        impl_->patch_w1 = impl_->get_patch_tensor("v.patch_embd.weight.1", false);
         impl_->pos_embd = impl_->get_tensor("v.position_embd.weight");
         impl_->pre_ln_w = impl_->get_tensor("v.pre_ln.weight");
         impl_->pre_ln_b = impl_->get_tensor("v.pre_ln.bias");
@@ -1611,8 +1637,6 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
 
     // 2. Patch embedding: extract [n_patches, patch_k] in parallel, then tiled GEMM with patch_w0 (+ patch_w1).
     const int patch_k = 3 * P * P;
-    const float* pw0 = Impl::as_f32(impl_->patch_w0, "patch_w0");
-    const float* pw1 = impl_->patch_w1.data ? Impl::as_f32(impl_->patch_w1, "patch_w1") : nullptr;
     std::vector<float> patches(static_cast<size_t>(n_patches) * patch_k);
     pool.parallel_for(grid_h, [&](int /*wid*/, int py) {
         for (int px = 0; px < grid_w; ++px) {
@@ -1630,19 +1654,9 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
     pix.shrink_to_fit();
 
     std::vector<float> x(static_cast<size_t>(n_patches) * H, 0.0f);
-    {
-        RawTensor w0_mat;
-        w0_mat.data = reinterpret_cast<const uint8_t*>(pw0);
-        w0_mat.qtype = 0;
-        w0_mat.n_in = patch_k;
-        w0_mat.n_out = H;
-        w0_mat.row_bytes = static_cast<size_t>(patch_k) * sizeof(float);
-        linear_batch_cpu(ctx, w0_mat, nullptr, patches.data(), x.data(), n_patches, /*accum_init=*/false);
-        if (pw1) {
-            RawTensor w1_mat = w0_mat;
-            w1_mat.data = reinterpret_cast<const uint8_t*>(pw1);
-            linear_batch_cpu(ctx, w1_mat, nullptr, patches.data(), x.data(), n_patches, /*accum_init=*/true);
-        }
+    linear_batch_cpu(ctx, impl_->patch_w0, nullptr, patches.data(), x.data(), n_patches, /*accum_init=*/false);
+    if (impl_->patch_w1.data) {
+        linear_batch_cpu(ctx, impl_->patch_w1, nullptr, patches.data(), x.data(), n_patches, /*accum_init=*/true);
     }
     patches.clear();
     patches.shrink_to_fit();

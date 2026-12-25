@@ -148,6 +148,17 @@ struct GgufBuilder {
         tensors.push_back(std::move(t));
     }
 
+    void add_f16_tensor(const std::string& name, const std::vector<uint64_t>& dims,
+                        const std::vector<uint16_t>& vals) {
+        GgufTensorSpec t;
+        t.name = name;
+        t.dims = dims;
+        t.type = 1u;
+        t.bytes.resize(vals.size() * sizeof(uint16_t));
+        std::memcpy(t.bytes.data(), vals.data(), t.bytes.size());
+        tensors.push_back(std::move(t));
+    }
+
     void write_to(const fs::path& path, size_t alignment = 32) const {
         std::vector<uint8_t> out;
         out.insert(out.end(), {'G', 'G', 'U', 'F'});
@@ -288,7 +299,10 @@ struct SynthSpec {
     float eps = 1e-5f;
 };
 
-void build_synthetic_mmproj(const SynthSpec& s, const fs::path& gguf_path, Rng& rng) {
+enum class PatchFixture { FrozenF32, WidenedF32, F16, InvalidF16Shape, InvalidBF16 };
+
+void build_synthetic_mmproj(const SynthSpec& s, const fs::path& gguf_path, Rng& rng,
+                            PatchFixture patch = PatchFixture::FrozenF32, bool second_patch = false) {
     GgufBuilder b;
     b.add_u32("clip.vision.image_size", static_cast<uint32_t>(s.image_size));
     b.add_u32("clip.vision.patch_size", static_cast<uint32_t>(s.patch_size));
@@ -311,9 +325,37 @@ void build_synthetic_mmproj(const SynthSpec& s, const fs::path& gguf_path, Rng& 
     const uint64_t mh = static_cast<uint64_t>(s.mm_hid);
     const uint64_t pd = static_cast<uint64_t>(s.proj_dim);
 
-    // 4D patch embedding [P, P, 3, H] in F32.
-    b.add_f32_tensor("v.patch_embd.weight", {P, P, 3u, H},
-                     rand_f32(rng, static_cast<size_t>(P * P * 3u * H), 0.1f));
+    // Preserve the frozen fixture; parity fixtures use the same binary16 values
+    // in both encodings, including normals, subnormals and signed zero.
+    if (patch == PatchFixture::FrozenF32) {
+        b.add_f32_tensor("v.patch_embd.weight", {P, P, 3u, H},
+                         rand_f32(rng, static_cast<size_t>(P * P * 3u * H), 0.1f));
+    } else {
+        for (int i = 0; i < (second_patch ? 2 : 1); ++i) {
+            const std::string name = i == 0 ? "v.patch_embd.weight" : "v.patch_embd.weight.1";
+            const uint64_t h = patch == PatchFixture::InvalidF16Shape ? H - 1 : H;
+            std::vector<uint16_t> half(static_cast<size_t>(P * P * 3u * h));
+            std::vector<float> widened(half.size());
+            for (size_t j = 0; j < half.size(); ++j) {
+                const uint32_t rnd = rng.next_u32();
+                const uint16_t mantissa = static_cast<uint16_t>(rnd & 0x3FFu);
+                const unsigned exp = j % 3 == 0 ? 0u : 10u;
+                const uint16_t m = j % 19 == 0 ? 0u : mantissa;
+                const bool negative = (rnd & 0x8000u) != 0;
+                half[j] = static_cast<uint16_t>((negative ? 0x8000u : 0u) | (exp << 10) | m);
+                const float value = exp == 0 ? std::ldexp(static_cast<float>(m), -24)
+                                             : std::ldexp(static_cast<float>(1024u + m), -15);
+                widened[j] = negative ? -value : value;
+            }
+            if (patch == PatchFixture::WidenedF32) {
+                b.add_f32_tensor(name, {P, P, 3u, h}, widened);
+            } else if (patch == PatchFixture::InvalidBF16) {
+                b.add_bf16_tensor(name, {P, P, 3u, h}, half);
+            } else {
+                b.add_f16_tensor(name, {P, P, 3u, h}, half);
+            }
+        }
+    }
     b.add_f32_tensor("v.position_embd.weight", {H, pos_n},
                      rand_f32(rng, static_cast<size_t>(pos_n * H), 0.05f));
     b.add_f32_tensor("v.pre_ln.weight", {H}, ones_f32(rng, static_cast<size_t>(H)));
@@ -447,6 +489,44 @@ int main(int argc, char** argv) {
     assert_bitwise_eq(t1.final_out, t2.final_out);
     assert_bitwise_eq(t1.merged_out, t2.merged_out);
     assert_bitwise_eq(t1.proj_out, t2.proj_out);
+
+    // A stock F16 mmproj and its losslessly widened F32 patch equivalent must
+    // have identical traces and output embeddings, with and without optional patch .1.
+    SynthSpec patch_spec = spec;
+    patch_spec.patch_size = 3; // 3*P*P has a partial SIMD panel.
+    patch_spec.image_size = 60;
+    for (bool second_patch : {false, true}) {
+        const fs::path f16_path = work_dir / "synth_f16_patch.gguf";
+        const fs::path f32_path = work_dir / "synth_widened_patch.gguf";
+        Rng f16_rng, f32_rng;
+        build_synthetic_mmproj(patch_spec, f16_path, f16_rng, PatchFixture::F16, second_patch);
+        build_synthetic_mmproj(patch_spec, f32_path, f32_rng, PatchFixture::WidenedF32, second_patch);
+        strata::glimmer::GlimmerVision f16, f32;
+        assert(f16.load(f16_path.string(), err));
+        assert(f32.load(f32_path.string(), err));
+        strata::glimmer::VisionImageResult a, b;
+        strata::glimmer::VisionTrace ta, tb;
+        assert(f16.encode_image_file_traced(img_path.string(), a, &ta, err));
+        assert(f32.encode_image_file_traced(img_path.string(), b, &tb, err));
+        assert_all_finite(a.emb);
+        assert(a.n_tokens == b.n_tokens && a.proj_dim == b.proj_dim);
+        assert_bitwise_eq(ta.patch_out, tb.patch_out);
+        assert_bitwise_eq(ta.layer0_out, tb.layer0_out);
+        assert_bitwise_eq(ta.mid_out, tb.mid_out);
+        assert_bitwise_eq(ta.final_out, tb.final_out);
+        assert_bitwise_eq(ta.merged_out, tb.merged_out);
+        assert_bitwise_eq(ta.proj_out, tb.proj_out);
+        assert_bitwise_eq(a.emb, b.emb);
+        std::printf("F16 patch parity passed (second_patch=%d)\n", second_patch);
+    }
+    for (PatchFixture invalid : {PatchFixture::InvalidF16Shape, PatchFixture::InvalidBF16}) {
+        const fs::path invalid_path = work_dir / "synth_invalid_patch.gguf";
+        Rng bad_rng;
+        build_synthetic_mmproj(spec, invalid_path, bad_rng, invalid);
+        strata::glimmer::GlimmerVision bad;
+        assert(!bad.load(invalid_path.string(), err));
+        assert(err.find("v.patch_embd.weight") != std::string::npos);
+    }
 
     // Non-square aspect-ratio preservation (#11109): landscape and portrait inputs must yield
     // transposed rectangular grids without squashing to a square.
