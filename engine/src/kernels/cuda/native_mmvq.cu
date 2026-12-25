@@ -720,12 +720,13 @@ __device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __res
         const int sc = scales[4 * i];
         const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-#if defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__)
         const int vi = sub32_bytes(vil | vih);
+        sumf += d8[i] * float(__mul24(STRATA_DP4A(vi, u[i], 0), sc));
 #else
         const int vi = __vsubss4(vil | vih, 0x20202020);
-#endif
         sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
+#endif
     }
     return d * sumf;
 }
@@ -740,12 +741,13 @@ __device__ __forceinline__ float q6_q8_dot_sc(int vl, int vh, const int* __restr
         const int sc = scs[i];
         const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-#if defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__)
         const int vi = sub32_bytes(vil | vih);
+        sumf += d8[i] * float(__mul24(STRATA_DP4A(vi, u[i], 0), sc));
 #else
         const int vi = __vsubss4(vil | vih, 0x20202020);
-#endif
         sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
+#endif
     }
     return d * sumf;
 }
@@ -3248,12 +3250,23 @@ struct IlQ6K {
             x.u(kby + r.bq8_offset + 2 * i, iqs % 8, u[i]);
             x.scales(kby + r.bq8_offset + 2 * i, d8[i]);
         }
+#if defined(__HIPCC__)
+        const int vi0 = sub32_bytes((r.vl & 0x0f0f0f0f) | ((r.vh << 4) & 0x30303030));
+        const int vi1 = sub32_bytes(((r.vl >> 4) & 0x0f0f0f0f) | (r.vh & 0x30303030));
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            float sumf = d8[0][c] * float(__mul24(STRATA_DP4A(vi0, u[0][c], 0), r.sc0));
+            sumf += d8[1][c] * float(__mul24(STRATA_DP4A(vi1, u[1][c], 0), r.sc1));
+            out[c] = r.d * sumf;
+        }
+#else
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             const int uc[2] = {u[0][c], u[1][c]};
             const float dc[2] = {d8[0][c], d8[1][c]};
             out[c] = q6_q8_dot_sc(r.vl, r.vh, uc, r.sc0, r.sc1, r.d, dc);
         }
+#endif
     }
     // P1: the two scale bytes loaded with the rest (F::W keeps a pointer into the block, which would put their loads
     // in the compute phase); q6_q8_dot_sc is q6_q8_dot_impl's expression
