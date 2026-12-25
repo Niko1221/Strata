@@ -8,6 +8,9 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+#if defined(__APPLE__)
+#include <unistd.h>
+#endif
 
 namespace cpu = strata::kernels::cpu;
 
@@ -71,7 +74,13 @@ int main() {
                    "default: the workers sit on the topology's cores, in its order");
             const std::string line = pool.placement_line();
             std::printf("  default: %s\n", line.c_str());
+#if defined(__APPLE__)
+            expect(line.find("macOS places the workers and the host thread") != std::string::npos &&
+                   line.find("logical processors") == std::string::npos,
+                   "default: macOS chooses where the threads run");
+#else
             expect(line.rfind("CPU workers on logical processors ", 0) == 0, "the start-up line starts as documented");
+#endif
             std::vector<long> cores;
             bool known = true;
             for (int i = 0; i < n; ++i) {
@@ -97,6 +106,51 @@ int main() {
     }
 
     // 2. --pool-cores: the list as given, in its order; the count is the list's length
+#if defined(__APPLE__)
+    // First explicit-list pool on macOS: including the host processor must not emit a host-collision warning.
+    if (topo.host_core >= 0 && !topo.worker_cores.empty()) {
+        cpu::set_pool_cores({topo.host_core, topo.worker_cores[0]});
+        int pfd[2] = {-1, -1};
+        std::string err_out;
+        const bool pipe_ok = (pipe(pfd) == 0);
+        expect(pipe_ok, "macOS host-in-list: stderr capture pipe setup");
+        if (pipe_ok) {
+            std::fflush(stderr);
+            const int saved = dup(STDERR_FILENO);
+            const bool dup_ok = (saved >= 0);
+            expect(dup_ok, "macOS host-in-list: save stderr fd");
+            bool redirected = false;
+            if (dup_ok) {
+                redirected = (dup2(pfd[1], STDERR_FILENO) >= 0);
+                expect(redirected, "macOS host-in-list: redirect stderr");
+            }
+            close(pfd[1]);
+            pfd[1] = -1;
+            if (redirected) {
+                {
+                    cpu::ExpertPool host_list(0, true, true);
+                    expect(host_list.workers() == 2, "macOS host-in-list: two workers");
+                }
+                std::fflush(stderr);
+                const bool restored = (dup2(saved, STDERR_FILENO) >= 0);
+                expect(restored, "macOS host-in-list: restore stderr");
+                close(saved);
+                if (restored) {
+                    char buf[512];
+                    for (ssize_t r; (r = read(pfd[0], buf, sizeof buf)) > 0;) err_out.append(buf, (size_t) r);
+                    expect(err_out.find("host thread") == std::string::npos,
+                           "macOS host-in-list: no host-collision warning emitted");
+                }
+            } else if (dup_ok) {
+                close(saved);
+            }
+            close(pfd[0]);
+        }
+        const cpu::PoolCoresCheck bad_chk = cpu::check_pool_cores({99999, topo.worker_cores[0]}, layout, -1);
+        expect(!bad_chk.warnings.empty() && bad_chk.cpus.size() == 1,
+               "macOS: unusable processor entries still warn and are dropped");
+    }
+#endif
     if (topo.worker_cores.size() >= 3) {
         const std::vector<int> want{topo.worker_cores[2], topo.worker_cores[0]};
         cpu::set_pool_cores(want);
@@ -107,11 +161,21 @@ int main() {
         expect(std::string(pool.plan_limit()).find("--pool-cores") != std::string::npos, "list: the start-up line names the list");
         const std::string line = pool.placement_line();
         std::printf("  list %s: %s\n", join(want).c_str(), line.c_str());
+#if defined(__APPLE__)
+        expect(line.find("macOS places the workers and the host thread") != std::string::npos &&
+               line.find("--pool-cores") != std::string::npos && line.find("logical processors") == std::string::npos,
+               "list: macOS can use the worker count but cannot pin the workers");
+#else
         expect(line.find("your --pool-cores list") != std::string::npos, "list: the line says it is the person's list");
+#endif
 
         // --pool-workers under the list: the first N entries
         cpu::ExpertPool one(1, true, true);
         expect(one.workers() == 1 && one.worker_cores()[0] == want[0], "list + --pool-workers 1: the first entry");
+#if defined(__APPLE__)
+        expect(one.placement_line().find("--pool-cores") == std::string::npos,
+               "list + --pool-workers 1: macOS line does not credit --pool-cores when overridden");
+#endif
     }
 
     // 3. a processor that does not exist is left out (warning), the rest stays; nothing usable falls back to the default
