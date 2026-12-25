@@ -184,6 +184,33 @@ class SinglePassUpdateTests(UpdaterCase):
         self.assertIn("strata update", err.getvalue())
 
 
+class MonitorHandoffFailureTests(UpdaterCase):
+    def line(self, script: str | None = None) -> str:
+        """The monitor's line after Control 0.1.90 went in and its engine pass (a real child process) failed."""
+        from strata_control import engine_update
+        bundle = _make_stub_control_bundle(self.components / "control" / "0.1.90", "0.1.90", real_checkout=ROOT)
+        if script:
+            (bundle / "strata.py").write_text(script, encoding="utf-8")
+        ctx = argparse.Namespace(components=self.components, source=None, environ=dict(os.environ))
+        handoff = engine_update._flow_control_handoff(ctx, lambda text: None, lambda event: None, feed=str(self.root / "no-feed" / "strata-feed.json"))
+        handed = handoff({"control_handoff": {"version": "0.1.90"}})
+        self.assertNotEqual(handed["exit_code"], 0)
+        return engine_update.summary({"results": [{"component": "control", "status": "updated", "installed_after": "0.1.90"}, *handed["results"]]})
+
+    def test_the_childs_error_is_shown(self):
+        line = self.line()
+        self.assertTrue(line.startswith("Control is now 0.1.90; Engine was not changed: "), line)
+        self.assertIn("feed", line)
+
+    def test_a_child_that_dies_without_a_word_is_a_failed_engine_too(self):
+        self.assertIn("Engine was not changed: the update ended with code 3", self.line("raise SystemExit(3)"))
+
+    def test_a_results_row_wins(self):
+        self.assertIn("Engine was not changed: bad hash", self.line(
+            "import json\nprint(json.dumps({'error': {'message': 'other'}}))\n"
+            "print(json.dumps({'exit_code': 6, 'results': [{'component': 'engine', 'status': 'failed', 'error': 'bad hash'}]}))\nraise SystemExit(6)"))
+
+
 class StaleLocalServerWarningTests(unittest.TestCase):
     def test_update_install_warns_when_live_127_server_is_running(self):
         import setup as S
