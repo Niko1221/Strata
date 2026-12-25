@@ -2,6 +2,7 @@
 #include "strata/hy4flash_gguf/cpu/own_rows.hpp"
 #include "strata/hy4flash_gguf/fp8.hpp"
 #if defined(STRATA_HY41_TEST_PGEMM)
+#include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "pgemm/dense_gemm.hpp"
 #include "pgemm/prompt_gemm.hpp"
 #include "own/act_format.hpp"
@@ -228,11 +229,29 @@ int main() {
         }
         cudaFree(d_x); cudaFree(d_xq); cudaFree(d_bounds); cudaFree(d_ids);
         cudaFree(d_out_mma); cudaFree(d_out_dp4a); cudaFree(d_wf32);
+
+        // Verify --elastic CUDA VMM grow + shrink on NVFP4 KV cache (4 blocks x 32768 max_pos).
+        {
+            strata::hy4_flash::KvCache kv;
+            std::string kerr;
+            const bool init_ok = strata::hy4_flash::kv_cache_init(
+                kv, 4, 512, 64, 32768, strata::hy4_flash::kKvNvfp4, kerr, true);
+            check(init_ok, "elastic kv_cache_init");
+            if (init_ok && kv.elastic) {
+                const std::size_t m0 = strata::hy4_flash::kv_cache_mapped_bytes(kv);
+                check(strata::hy4_flash::kv_cache_ensure_mapped(kv, 32768, kerr), "elastic grow 32768");
+                const std::size_t m1 = strata::hy4_flash::kv_cache_mapped_bytes(kv);
+                check(m1 > m0, "elastic mapped bytes grew");
+                strata::hy4_flash::kv_cache_shrink(kv, 256);
+                const std::size_t m2 = strata::hy4_flash::kv_cache_mapped_bytes(kv);
+                check(m2 == m0, "elastic shrink restored initial mapped bytes");
+            }
+        }
     }
 #endif
 
     if (fails == 0) {
-        std::printf("hy41_unit_test: PASS (14 own_rows + IQ4_NL + F8_E4M3 + 15 pgemm/dense_gemm GPU formats)\n");
+        std::printf("hy41_unit_test: PASS (14 own_rows + IQ4_NL + F8_E4M3 + 15 pgemm/dense_gemm GPU formats + elastic VMM)\n");
         return 0;
     }
     std::printf("hy41_unit_test: FAIL (%d error(s))\n", fails);

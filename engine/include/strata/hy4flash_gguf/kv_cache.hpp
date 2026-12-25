@@ -78,6 +78,9 @@ bool kv_cache_init(KvCache& c, int n_blocks, int kv_lora, int n_rot, int max_tok
 /// Ensure physical VRAM chunks are mapped for at least `needed_tokens` when `c.elastic` is true (no-op otherwise).
 bool kv_cache_ensure_mapped(KvCache& c, int needed_tokens, std::string& err);
 
+/// Unmap and release physical VRAM chunks beyond `keep_tokens` when `c.elastic` is true (no-op otherwise).
+void kv_cache_shrink(KvCache& c, int keep_tokens);
+
 /// Total physical bytes currently mapped on device (equals full reserved bytes when not elastic).
 std::size_t kv_cache_mapped_bytes(const KvCache& c);
 

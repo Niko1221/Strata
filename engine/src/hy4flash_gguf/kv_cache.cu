@@ -237,6 +237,36 @@ bool kv_cache_ensure_mapped(KvCache& c, int needed_tokens, std::string& err) {
     return true;
 }
 
+void kv_cache_shrink(KvCache& c, int keep_tokens) {
+    if (!c.elastic || c.vmm == nullptr) return;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    auto& st = *c.vmm;
+    if (keep_tokens < 1) keep_tokens = 1;
+    if (keep_tokens >= st.mapped_tokens) return;
+    const auto& a = KvVmmApi::get();
+    if (!a.ok) return;
+    cudaDeviceSynchronize();
+    auto shrink_vec = [&](std::vector<KvVmmBuf>& vec, std::size_t row_bytes) {
+        const std::size_t keep_bytes = (std::size_t) keep_tokens * row_bytes;
+        const std::size_t keep_chunks = std::max<std::size_t>(1, (keep_bytes + st.gran - 1) / st.gran);
+        for (auto& b : vec) {
+            while (b.mapped_chunks > keep_chunks) {
+                const std::size_t ci = b.mapped_chunks - 1;
+                a.unmap(b.base + ci * st.gran, st.gran);
+                if (ci < b.handles.size() && b.handles[ci] != 0) a.release(b.handles[ci]);
+                b.handles.pop_back();
+                --b.mapped_chunks;
+            }
+        }
+    };
+    shrink_vec(st.lat, st.lat_row_bytes);
+    shrink_vec(st.pe, st.pe_row_bytes);
+    st.mapped_tokens = keep_tokens;
+#else
+    (void) keep_tokens;
+#endif
+}
+
 std::size_t kv_cache_mapped_bytes(const KvCache& c) {
     if (!c.elastic || c.vmm == nullptr)
         return kv_cache_bytes(c.n_blocks, c.kv_lora, c.n_rot, c.max_tokens, c.format);
