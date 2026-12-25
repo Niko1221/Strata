@@ -937,6 +937,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             mtp_used = S.st.used[2];
             mtp_cycles = S.st.plain + S.st.used[0] + S.st.used[1] + S.st.used[2];
             mtp_emitted = S.st.emitted;
+            if (S.st.copy_windows) std::fprintf(stderr, "[ncx] copy windows: %llu of %llu verify windows\n", (unsigned long long)S.st.copy_windows, mtp_cycles);
             next = -1;
             if (gen_cnt >= max_new && std::strcmp(finish, "stop") != 0 && std::strcmp(finish, "stopped") != 0 && std::strcmp(finish, "hold") != 0) finish = "length";
         }
