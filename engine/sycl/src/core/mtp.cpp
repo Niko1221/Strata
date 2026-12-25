@@ -1577,7 +1577,8 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
             SamplerParams sp;
             sp.greedy = true;
             sp.temperature = 0.0f;
-            sample_tokens(head_logits_, T, (int) nv, nullptr, 0, sp, out_ids_, cs);
+            sample_tokens(head_logits_, T, (int) nv, nullptr, 0, sp, out_ids_, cs,
+                          arg_scratch_, argmax_rows_scratch_bytes((int) T));
         }
         if (multi_block_head_ops()) row_top_prob_split(head_logits_, T, (int) nv, out_ids_, probs_, top_scratch_, cs);
         else row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);

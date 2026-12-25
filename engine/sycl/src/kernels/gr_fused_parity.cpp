@@ -16,6 +16,11 @@
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/fused_gr_fused.hpp"
+#ifdef STRATA_HAS_FN_HC_UPMIX
+#include "../qwen4_hc.hpp"
+#include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -277,6 +282,63 @@ int main(int argc, char** argv) {
         if (!ok) ++bad;
     }
 
+#ifdef STRATA_HAS_FN_HC_UPMIX
+    // Compare against the ordinary BF16 read and both Q8_1 consumers. Check
+    // the in-place pending write, the unrounded output and the packed bytes.
+    constexpr int bytes = (N / 32) * 36;
+    auto* image = dev<uint8_t>(4 * bytes);
+    for (int T = 1; T <= 4; ++T) {
+        for (bool apply : {false, true}) {
+            auto a = args_for(T, apply, true);
+            const Out ref = run(a, T, true, false);
+            k::native_quantize_q8_1(d_mixed, image, N, T, stream);
+            stream->wait_and_throw();
+            const auto expected = down(image, T * bytes);
+            k::quantize_q8_1_rows(d_mixed, T, N, image, stream);
+            stream->wait_and_throw();
+            const bool ref_ok = expected == down(image, T * bytes);
+            clear(); reset();
+            stream->memset(image, 0xa5, 4 * bytes);
+            for (int t = 0; t < T; ++t) a[t].q8_mixed = image + t * bytes;
+            const bool used = k::flash_next_hc_verify(a.data(), T, d_xn, stream);
+            const Out got = snapshot(T, true);
+            const bool q8_ok = expected == down(image, T * bytes);
+            bool ok = used && ref_ok && q8_ok && all_same(got, ref);
+            dpct::experimental::command_graph_ptr graph = nullptr;
+            dpct::experimental::begin_recording(stream);
+            const bool captured = k::flash_next_hc_verify(a.data(), T, d_xn, stream);
+            dpct::experimental::end_recording(stream, &graph);
+            if (captured) {
+                auto exec = graph->finalize();
+                for (int rep = 0; rep < 2; ++rep) {
+                    clear(); reset();
+                    stream->memset(image, 0xa5, 4 * bytes);
+                    stream->ext_oneapi_graph(exec);
+                    const Out replay = snapshot(T, true);
+                    ok = ok && all_same(replay, ref) && down(image, T * bytes) == expected;
+                }
+            } else ok = false;
+            delete graph;
+            std::printf("  Flash-Next T=%d pending=%d BF16 read, Q8_1 and graph replay: %s\n",
+                        T, apply, ok ? "pass" : "FAIL");
+            if (!ok) ++bad;
+            ++cases;
+        }
+    }
+    // A single descriptor cannot address two independently placed planes.
+    auto split = args_for(2, false, true);
+    split[0].q8_mixed = image;
+    split[1].q8_mixed = image + bytes;
+    std::swap(split[0].rs, split[1].rs);
+    if (k::flash_next_hc_verify(split.data(), 2, d_xn, stream)) ++bad;
+    ++cases;
+    std::swap(split[0].rs, split[1].rs);
+    split[1].q8_mixed = image + 2 * bytes;
+    if (k::flash_next_hc_verify(split.data(), 2, d_xn, stream)) ++bad;
+    ++cases;
+    stream->wait_and_throw();
+    sycl::free(image, *stream);
+#endif
     std::printf("gr_fused_parity: %s (%d failing of %d cases)\n", bad ? "FAIL" : "pass", bad, cases + 1);
     dpct::get_current_device().destroy_queue(stream);
     for (void* p : {(void*) d_norm, (void*) d_down, (void*) d_up, (void*) d_inj, (void*) d_R, (void*) d_bo, (void*) d_ip,

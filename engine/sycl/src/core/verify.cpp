@@ -3,6 +3,7 @@
 #include "b60_layout_state.hpp"
 #include "b60_mtp_q8_cache.hpp"
 #include "../qwen4_bmg.hpp"
+#include "../bmg_prefill_options.hpp"
 #include "../qwen4_hc.hpp"
 #include "../qwen4_hc_up_q6.hpp"
 #include "../qwen4_hc_down_q8.hpp"
@@ -60,6 +61,8 @@
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "fn_qsa_stream.hpp"
+#include "../flash_next_options.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/qsa_decode_attn_multi.hpp"
 #include "strata/kernels/qsa_select.hpp"
@@ -164,7 +167,7 @@ inline bool g_qdedup(sycl::queue* queue) {
     static const char* v = std::getenv("STRATA_VERIFY_QDEDUP");
     return v ? std::atoi(v) != 0 : strata::qwen4_bmg::moe() && strata::qwen4_bmg::verify(queue->get_device());
 }
-#ifdef STRATA_Q4S_BMG_AOT
+#if defined(STRATA_Q4S_BMG_AOT) || defined(STRATA_HAS_FN_HC_UPMIX)
 inline bool default_gr() {
     // Explicit GR kernel choices take precedence.
     static const bool enabled = !std::getenv("STRATA_GR_MORE_GROUPS") && !std::getenv("STRATA_GR_V3") &&
@@ -1667,6 +1670,26 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                     else if (strata::kernels::cpu::expert_layout().native) a.q8_mixed = nat_xq_ + (size_t) t * (N / 32) * 36;
                 }
             }
+#ifdef STRATA_HAS_FN_HC_UPMIX
+            if (strata::bmg::flash_next_hc() && default_gr() && !batch_rec_ && !ep_on() && !prof_on_ &&
+                !g_stepped && !qcnt_ && lb_ == 0 && le_ == g.n_layers && n <= 4 && xq_ && nat_xq_ &&
+                strata::kernels::cpu::expert_layout().native && !b60_layout_requested() &&
+                strata::intel_gpu_gen(cs->get_device()) == strata::IntelGpuGen::Battlemage &&
+                !strata::intel_gpu_xe3(cs->get_device())) {
+                auto* image = half == 0 ? xq_ : nat_xq_ + size_t(tb) * (N / 32) * 36;
+                // The generic path owns fa and its original choice of quantized output.
+                FusedGrArgs fast[4];
+                for (int i = 0; i < n; ++i) {
+                    fast[i] = fa[i];
+                    fast[i].q8_mixed = image + size_t(i) * (N / 32) * 36;
+                }
+                if (flash_next_hc_verify(fast, n, xn_ + size_t(tb) * HC * N, cs)) {
+                    static std::once_flag announced;
+                    std::call_once(announced, [] { std::fputs("strata verify: Flash-Next HC upmix and Q8_1 active\n", stderr); });
+                    return true;
+                }
+            }
+#endif
 #ifdef STRATA_Q4S_BMG_AOT
             if (default_gr() && ar_on() && !batch_rec_ && !ep_on() && !prof_on_ && !g_stepped && !qcnt_ &&
                 lb_ == 0 && le_ == g.n_layers && xq_ && nat_xq_ && strata::kernels::cpu::expert_layout().sk) {
@@ -2121,13 +2144,30 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                     auto* ids = sel_ + size_t(tb) * cap_;
 #ifdef STRATA_Q4S_BMG_AOT
                     const bool native = ar_on() && !ep_on() && !batch_rec_ && lb_ == 0 && le_ == g.n_layers;
-                    if (!native || !q4s_block_scores(st.idx_pooled, st.idx_dead, query, steps, n, max_blocks_, s, scores, cs, 0))
 #endif
-                        qsa_block_scores(st.idx_pooled, st.idx_dead, query, steps, n, max_blocks_, s, scores, cs);
+                    // The selector reads the live KV length from step_. A 4K -> 32K
+                    // transition therefore reuses the captured graph for each T.
+                    const bool stream = strata::flash_next::stream_verify() && !g_stepped && !ep_on() && !next_ && !batch_rec_ &&
+                        n <= 8 && N == 2560 && IQ == 4 && ID == 128 && s.idx_block == 4 && cap_ == 2051 &&
+                        max_blocks_ <= fn_qsa::max_cells / 4 + 2 && fn_qsa::supported(*cs);
+                    if (stream) {
+                        static std::once_flag once;
+                        std::call_once(once, [] {
+                            std::fprintf(stderr, "strata verify: Flash-Next FP32 QSA scores and streaming selection in one graph per width\n");
+                        });
+                        fn_qsa::scores(*cs, st.idx_pooled, st.idx_dead, query,
+                                       steps, n, max_blocks_, scores);
+                        fn_qsa::select512(*cs, scores, steps, n, max_blocks_, cap_, ids);
+                    } else {
 #ifdef STRATA_Q4S_BMG_AOT
-                    if (!native || !q4s_block_topk(scores, steps, n, max_blocks_, cap_, s, ids, cs, 0))
+                        if (!native || !q4s_block_scores(st.idx_pooled, st.idx_dead, query, steps, n, max_blocks_, s, scores, cs, 0))
 #endif
-                        qsa_block_topk(scores, steps, n, max_blocks_, cap_, s, ids, cs);
+                            qsa_block_scores(st.idx_pooled, st.idx_dead, query, steps, n, max_blocks_, s, scores, cs);
+#ifdef STRATA_Q4S_BMG_AOT
+                        if (!native || !q4s_block_topk(scores, steps, n, max_blocks_, cap_, s, ids, cs, 0))
+#endif
+                            qsa_block_topk(scores, steps, n, max_blocks_, cap_, s, ids, cs);
+                    }
                     stamp(l, 11, grp);
                     // Resolve selected keys inside the captured graph before either INT8 reader.
                     qsa_kv_resolve(st, *g_, ids, steps, n, cap_, cs);
@@ -2722,7 +2762,8 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             SamplerParams sp;
             sp.greedy = true;
             sp.temperature = 0.0f;
-            sample_tokens(head_logits_, T, (int) n_vocab_, nullptr, 0, sp, m_out_, cs);
+            sample_tokens(head_logits_, T, (int) n_vocab_, nullptr, 0, sp, m_out_, cs,
+                          arg_scratch_, argmax_rows_scratch_bytes((int) T));
         }
     }
     stamp(g.n_layers, 1, 0);

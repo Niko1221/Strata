@@ -50,6 +50,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "fn_qsa_stream.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -64,7 +65,7 @@
 #include "strata/prefill/gemm.hpp"
 #include "bmg_expert_rows.hpp"
 #include "bmg_expert_window_plan.hpp"
-#include "../bmg_prefill_options.hpp"
+#include "../flash_next_options.hpp"
 #include "../bmg_window_session.hpp"
 #ifdef STRATA_HAS_TLA_EXPERT_GU
 #include "bmg_direct_experts.hpp"
@@ -78,6 +79,7 @@
 #include "strata/kernels/ep_kernels.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "bmg_gdn_tiles.hpp"
+#include "fn_hc_read_panels.hpp"
 #include "bmg_gdn_residual.hpp"
 #include "qwen4_gdn_mixer.hpp"
 #include "qwen4_qsa_prompt.hpp"
@@ -1026,6 +1028,7 @@ struct Prefill::Impl {
     std::array<std::vector<int>, 2> pair_slots;
 
     float* wave_residual = nullptr;
+    float* pending_routed = nullptr;
     bool pair_live = false;
     bool logged_window_fallback = false;
     int pair_index = 0;
@@ -1622,8 +1625,7 @@ bool pair_window(bool layout, size_t T, bool src, int64_t experts) {
 uint64_t pair_region(size_t rows) { return 2 * rows * K * N * sizeof(float); }
 bool share_routed_input(bool layout, size_t rows, int64_t experts, bool fused) {
     if (!share_gate_workspace(layout, rows, experts, fused)) return false;
-    const char* pair = std::getenv("STRATA_SYCL_F16_EXPERT_PAIR");
-    return !pair || pair[0] != '1';
+    return !flash_next::expert_pair();
 }
 struct BmgWorkspaceReuse {
     bool expert_hidden = false;
@@ -2019,10 +2021,16 @@ bool Prefill::carve(size_t T, void* alloc) {
     const bool layout_ok = window_layout(ss.bmg_window_device, m.src != nullptr);
     const bool paired = pair_window(layout_ok, T, m.src != nullptr, g.n_expert);
     m.wave_residual = nullptr;
+    m.pending_routed = nullptr;
     if (paired) {
         m.wave_residual = o.take<float>(T * D, ok);
         auto& a = m.pieces[0];
-        a.mixed = o.take<uint16_t>(T * N, ok);
+        // The first slice's mixed input is dead once gather_rows has consumed
+        // it. A fused write can use that storage for the second slice's
+        // delayed FP32 combination until the next layer's first FFN read.
+        const bool fuse_pair = flash_next::geometry && !m.f16_io;
+        a.mixed = o.take<uint16_t>(T * N * (fuse_pair ? 2 : 1), ok);
+        m.pending_routed = fuse_pair ? reinterpret_cast<float*>(a.mixed) : nullptr;
         a.shared = o.take<float>(T * N, ok);
         a.weight = o.take<float>(T * K, ok);
         a.inj = o.take<float>(T * HC, ok);
@@ -2976,7 +2984,8 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     const bool paired = pair_window(layout_ok, T, src, g.n_expert);
     if (paired) {
         f(T * D);
-        o.take<uint16_t>(T * N, ok);
+        const bool fuse_pair = flash_next::geometry && !prompt_f16();
+        o.take<uint16_t>(T * N * (fuse_pair ? 2 : 1), ok);
         f(T * N);
         f(T * K);
         f(T * HC);
@@ -4191,11 +4200,16 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                 }
                 stats_.ms_ple += ms_since(tp);
             }
+            const bool fuse_routed = flash_next::geometry && bmg::experts_enabled() && m.ss->bmg_window_device &&
+                window_layout(true, m.src != nullptr) && T >= 512 && m.co_segs.empty() &&
+                !m.f16_io && !gr_unfused() && !m.pp && !strata::kernels::cvec().loaded() &&
+                !std::getenv("STRATA_DBG_NAN") && l + 1 < LE && !(l == 0 && ple_on) && use_bmg_gdn_tiles(*m.cs, T);
             for (int half = 0; half < 2; ++half) {
                 bool combine_pending = false;
 #ifdef STRATA_HAS_QWEN4_GDN_C16
                 bool half_down = false;
 #endif
+                bool delayed_combine = false;
                 // ---- the hyper-connection read of this half
                 const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
                 const std::string sn = std::string(pre) + "norm.weight", sd = std::string(pre) + "down.weight",
@@ -4268,7 +4282,29 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                 if constexpr (D == 8192 && N == 2048 && LR == 256 && HC == 4)
                     native_upmix = T >= 256 && !m.pp && !m.f16_io && !pf_hash_file() && qwen4_gdn_mixer::supports(m.cs->get_device());
 #endif
-                if (hc_upmix(native_upmix) && T >= pf_switch_min_t() && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
+#ifdef STRATA_HAS_FN_HC_UPMIX
+                if (bmg::flash_next_hc() && T >= pf_switch_min_t() && !m.f16_io && ldx == D &&
+                    !gr_unfused() && !m.lo16_lo &&
+                    !m.mixed_bf_lo && !m.xn16_lo && !m.pp && !pf_hash_file() && m.gated &&
+                    T >= 512 && T <= 32768 && wu->kind == core::WeightKind::Bf16InF32 &&
+                    (T <= 8192 || (!flash_next::expert_pair() && bmg::experts_enabled() &&
+                                   bmg::window_mode() != bmg::Mode::Disabled)) &&
+                    wu->ne0 == LR && wu->ne1 == D) {
+                    // All projections consume one of the two short formats. Only the
+                    // tap, diagnostics and alternative expert paths use the FP32 mix.
+                    const bool skip = !tap_block_ && !m.fused_bufs && !mmq_plan().any &&
+                        !std::getenv("STRATA_DBG_NAN") && window_layout(m.ss->bmg_window_device, m.src != nullptr);
+                    upmixed = fn_hc_read_panels::upmix(*m.cs, m.lo16, static_cast<const uint16_t*>(wu->data),
+                        m.R, m.grs, static_cast<const float*>(wn->data), skip ? nullptr : m.mixed,
+                        m.mixed_bf, m.mixed_h, T);
+                    static std::once_flag once;
+                    if (upmixed) std::call_once(once, [skip] {
+                        std::fprintf(stderr, "strata prefill: Flash-Next HC upmix active, packed outputs only=%d\n",
+                                     int(skip));
+                    });
+                }
+#endif
+                if (!upmixed && hc_upmix(native_upmix) && T >= pf_switch_min_t() && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
                     wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D) {
                     auto run_upmix = [&](bool allow_omit_float) {
 #ifdef STRATA_HAS_QWEN4_GDN_C16
@@ -4817,7 +4853,19 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             strata::kernels::q4s_default_topk())
                             stream_select = true;
 #endif
-                        if (stream_select && qwen4_qsa::select_blocks(*m.cs, m.sel_scores, steps0, nb, m.max_blocks,
+                        if (flash_next::stream_topk() && active <= 4096 && m.cap == 2051 &&
+                            s.idx_block == 4 && strata::kernels::fn_qsa::supported(*m.cs)) {
+                            static std::once_flag once;
+                            std::call_once(once, [] { std::fprintf(stderr, "strata prefill: Flash-Next short QSA radix 256 active\n"); });
+                            strata::kernels::fn_qsa::select256(*m.cs, m.sel_scores, steps0, nb, m.max_blocks,
+                                                              m.cap, selected);
+                        } else if (flash_next::stream_topk() && active > 4096 && active <= 32768 &&
+                            m.cap == 2051 && s.idx_block == 4 && strata::kernels::fn_qsa::supported(*m.cs)) {
+                            static std::once_flag once;
+                            std::call_once(once, [] { std::fprintf(stderr, "strata prefill: Flash-Next long QSA streaming top-k 512 active\n"); });
+                            strata::kernels::fn_qsa::select512(*m.cs, m.sel_scores, steps0, nb, m.max_blocks,
+                                                              m.cap, selected);
+                        } else if (stream_select && qwen4_qsa::select_blocks(*m.cs, m.sel_scores, steps0, nb, m.max_blocks,
                                                                      m.cap, selected, cells)) {
                             static std::once_flag announced;
                             std::call_once(announced, [] { std::fprintf(stderr, "strata prefill: Qwen4 streaming Top-K active\n"); });
@@ -5050,7 +5098,8 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             hc_pad() && later.rows >= std::max<int64_t>(pf_switch_min_t(), 64) && !m.xn16_lo
                                 ? D + XN_PAD
                                 : D;
-                        gr_write_norm_rs(later.res, m.pieces[0].shared, m.later_inj, HC, m.next_norm, EPS, m.grs,
+                        gr_write_norm_rs(later.res, m.pending_routed ? m.pending_routed : m.pieces[0].shared,
+                                         m.later_inj, HC, m.next_norm, EPS, m.grs,
                                          m.xn16, later.rows, m.cs, m.xn16_lo, stride);
                     }
                     float* out_w = write_pair ? m.pieces[m.pair_index].weight : m.w;
@@ -5469,17 +5518,26 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                 m.next_norm = static_cast<const float*>(wnext->data);
                                 auto& first = m.pieces[0];
                                 auto& later = m.pieces[1];
-                                moe_combine(all_down, slot_table, first.weight, first.shared, first.sg, m.bo,
-                                            first.rows, m.cs);
-                                moe_combine(all_down, slot_table + m.T * K, later.weight, later.shared, later.sg,
-                                            first.shared, later.rows, m.cs);
-                                m.cs->memcpy(m.later_inj, later.inj, size_t(later.rows) * HC * 4);
                                 const int64_t stride =
                                     hc_pad() && first.rows >= std::max<int64_t>(pf_switch_min_t(), 64) && !m.xn16_lo
                                         ? D + XN_PAD
                                         : D;
-                                gr_write_norm_rs(first.res, m.bo, first.inj, HC, m.next_norm, EPS, m.grs, m.xn16,
-                                                 first.rows, m.cs, m.xn16_lo, stride);
+                                // later.shared, later.weight and later.sg alias xn16.
+                                // Finish reading them before the first slice writes xn16.
+                                if (!m.pending_routed)
+                                    moe_combine(all_down, slot_table, first.weight, first.shared, first.sg, m.bo,
+                                                first.rows, m.cs);
+                                moe_combine(all_down, slot_table + m.T * K, later.weight, later.shared, later.sg,
+                                            m.pending_routed ? m.pending_routed : first.shared, later.rows, m.cs);
+                                m.cs->memcpy(m.later_inj, later.inj, size_t(later.rows) * HC * 4);
+                                if (m.pending_routed) {
+                                    if constexpr (flash_next::geometry) bmg_gdn_residual::write_norm<true, false, 10>(*m.cs, first.res, nullptr, first.inj, HC,
+                                        m.next_norm, EPS, m.grs, m.xn16, m.xn16_lo, first.rows, int(stride),
+                                        {all_down, slot_table, first.weight, first.shared, first.sg});
+                                } else {
+                                    gr_write_norm_rs(first.res, m.bo, first.inj, HC, m.next_norm, EPS, m.grs, m.xn16,
+                                                     first.rows, m.cs, m.xn16_lo, stride);
+                                }
                             } else {
                                 for (int c = 0; c < 2; ++c) {
                                     auto& pc = m.pieces[c];
@@ -6289,8 +6347,16 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             m.stager->start(std::move(js));
                         }
                         StagerDone stager_done{stream_all ? nullptr : m.stager.get()};
-                        static const bool f16_pair_env = [] { const char* v = std::getenv("STRATA_SYCL_F16_EXPERT_PAIR"); return v && v[0] == '1'; }();
-                        const bool f16_pairs = f16_pair_env && lay.native && !use_mmq && strata::prefill::xmx::mode() == 0;
+                        // The last prompt row starts decode: a 4096-token request
+                        // presents 4095 rows to this stage. Apply the grouped
+                        // schedule to that tail and the regular 2K chunks too.
+                        const bool extend_tail = flash_next::group_short(T) && m.ss->bmg_window_device && m.src && !m.pp &&
+                            !m.f16_io && !stream_all && !use_mmq && !std::getenv("STRATA_DBG_NAN") &&
+                            stage_slots() >= STAGE + strata::kernels::kXmxGroupMax &&
+                            window_layout(true, true) && m.cs->is_in_order() && m.copy->is_in_order() &&
+                            m.cs->get_backend() == sycl::backend::ext_oneapi_level_zero;
+                        const bool f16_pairs = flash_next::expert_pair() && lay.native && !use_mmq &&
+                            strata::prefill::xmx::mode() == 0;
                         strata::prefill::f16_expert_pair::Pair f16_pending{};
                         int f16_n = 0;
                         int f16_slots[2] = {-1, -1};
@@ -6526,7 +6592,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         // A held group and the existing routed lookahead must fit in distinct slots.
                         // Keep the original staging layout when it cannot hold a complete group.
                         const bool include_long_tail = strata::bmg::experts_enabled();
-                        const bool long_block = T == 8192 || (include_long_tail && T >= 4096 && T < 8192);
+                        const bool long_block = T == 8192 || (include_long_tail && T >= 4096 && T < 8192) || extend_tail;
                         const bool fp16_group = extend_pipeline && bmg_pipeline && long_block && !xmx2 && !f16_pairs &&
                             !use_mmq && !stream_all && !m.pp && lay.native &&
                             strata::prefill::xmx::mode() == 0 && !std::getenv("STRATA_DBG_NAN") &&
@@ -6658,6 +6724,13 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             group.batch.count = 0;
                         };
 #endif
+                        if (extend_tail && fp16_group) {
+                            static std::once_flag log_short;
+                            std::call_once(log_short, [&] {
+                                std::fprintf(stderr, "strata prefill: Flash-Next grouped FP16 active at %lld rows, prefetch=%d\n",
+                                             (long long) T, int(prefetch_group));
+                            });
+                        }
                         auto xflush = [&]() {
                             // The copy queue submitted these slots in expert order. Waiting for the last DMA
                             // covers all staged weights in this held FP16 group.
@@ -7234,6 +7307,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         if (!m.pp->p2p)
                             copy_f32_wide(m.Dm + (size_t) m.pp->back_at * N, m.pp->host_rows, m.pp->back_rows * N, m.cs);
                     }
+                    delayed_combine = fuse_routed;
                     // debug: STRATA_DBG_NAN=1 reports the first layer of a chunk whose MoE produced non-finite values
                     static const bool dbg = std::getenv("STRATA_DBG_NAN") != nullptr;
 #if defined(STRATA_HAS_QWEN4_GDN_C16) && !defined(STRATA_W_NO_COMB)
@@ -7249,7 +7323,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     // including the unfused write for a boundary layer.
                     combine_pending = combine_pending || half_down;
 #endif
-                    if (!combine_pending) {
+                    if (!combine_pending && !delayed_combine) {
                         if (peer_now && m.pp->reduce_rows)
                             strata::kernels::ep_prefill_finish(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo,
                                                                T, m.pp->back_at, N, (int) K, m.cs);
@@ -7459,7 +7533,13 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     normed = true;
                 } else if (wnn) {
                     const int64_t row_stride = ldx > 0 ? ldx : D;
-                    if (!m.f16_io &&
+                    if (delayed_combine) {
+                        static std::once_flag once;
+                        std::call_once(once, [] { std::fprintf(stderr, "strata prefill: Flash-Next 10-way combine + HC residual norm active\n"); });
+                        if constexpr (flash_next::geometry) bmg_gdn_residual::write_norm<true, false, 10>(*m.cs, m.R, nullptr, m.inj, HC, (const float*)wnn->data,
+                            EPS, m.grs, m.xn16, m.xn16_lo, int(T), int(row_stride),
+                            {m.Dm, m.slot_dev, m.w, m.shared, m.sg});
+                    } else if (!m.f16_io &&
                         use_bmg_gdn_tiles(*m.cs, T) &&
                         N == strata::core::kCompiledGeometry.n_embd && N % 256 == 0 &&
                         HC == 4 && HC == strata::core::kCompiledGeometry.hc && row_stride % 2 == 0 &&

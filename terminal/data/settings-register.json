@@ -2304,7 +2304,7 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/sampler.dp.cpp",
-     "line": 1494,
+     "line": 1581,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -2323,6 +2323,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/INTEL.md:534",
     "docs/DETAILS.md:1743"
    ],
    "first_commit": "4058aa782b",
@@ -2332,7 +2333,7 @@
    "last_date": "2026-11-17",
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "[auto] documented for users (docs/DETAILS.md:1434)",
+   "note": "[auto] documented for users (docs/DETAILS.md:1434). On SYCL BMG, Flash-Next can split greedy target and MTP argmax across work-groups without penalties. Set to 0 for one work-group per row.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -5239,6 +5240,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/sycl/src/prefill/fn_hc_read_panels.hpp",
+     "line": 18,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/sycl/src/prefill/gemm.dp.cpp",
      "line": 650,
      "backend": "sycl",
@@ -5495,7 +5502,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5184,
+     "line": 5244,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -5509,7 +5516,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:509"
+    "docs/INTEL.md:516"
    ],
    "status": "rollback",
    "owner": "sycl",
@@ -5525,7 +5532,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 6546,
+     "line": 6623,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -5539,7 +5546,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:510"
+    "docs/INTEL.md:517"
    ],
    "status": "rollback",
    "owner": "sycl",
@@ -8054,31 +8061,31 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2699,
+     "line": 2739,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 3933,
+     "line": 3974,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 3969,
+     "line": 4010,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 5512,
+     "line": 5553,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 5901,
+     "line": 5942,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -8090,61 +8097,85 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 152,
+     "line": 154,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1606,
+     "line": 1609,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3343,
+     "line": 3352,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 4280,
+     "line": 4206,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5149,
+     "line": 4296,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5204,
+     "line": 4316,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 6517,
+     "line": 5209,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 7199,
+     "line": 5268,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 7581,
+     "line": 6354,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 7793,
+     "line": 6598,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 6631,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 7312,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 7700,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 7912,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -8159,7 +8190,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:587",
-    "docs/INTEL.md:548",
+    "docs/INTEL.md:568",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:3",
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:93",
     "docs/bench-results/2026-10-05-community-arc-b65/README.md:58",
@@ -9100,6 +9131,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/sycl/src/prefill/fn_hc_read_panels.hpp",
+     "line": 17,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/sycl/src/prefill/gemm.dp.cpp",
      "line": 898,
      "backend": "sycl",
@@ -9107,7 +9144,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 6574,
+     "line": 6617,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -22278,8 +22315,14 @@
      "fn": "set_rdna23_env"
     },
     {
+     "file": "engine/sycl/src/bmg_prefill_options.hpp",
+     "line": 17,
+     "backend": "sycl",
+     "fn": "env_tri"
+    },
+    {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 477,
+     "line": 479,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -22353,7 +22396,8 @@
     "docs/DETAILS.md:1832",
     "docs/DGX_SPARK_LINUX.md:115",
     "docs/DGX_SPARK_LINUX.md:141",
-    "docs/INTEL.md:49",
+    "docs/INTEL.md:56",
+    "docs/INTEL.md:729",
     "docs/QWEN4_35B.md:482",
     "docs/RADEON_780M.md:92",
     "docs/RADEON_780M.md:113",
@@ -22373,7 +22417,7 @@
    "last_date": "2026-12-21",
    "status": "default",
    "owner": "core",
-   "note": "[auto] on by default for some GPU architectures only (? src/core/arch_defaults.cpp:167=1; gfx1151 (Windows) src/core/arch_defaults.cpp:177=1; sm_121 src/core/nv_defaults.cpp:72=1); opt-in elsewhere; the variable overrides it",
+   "note": "[auto] on by default for some GPU architectures only (? src/core/arch_defaults.cpp:167=1; gfx1151 (Windows) src/core/arch_defaults.cpp:177=1; sm_121 src/core/nv_defaults.cpp:72=1); opt-in elsewhere; the variable overrides it. SYCL Flash-Next enables the BF16 prompt mix and the fused verifier for one to four rows by default on eligible BMG-only AOT builds. Set to 0 to disable both.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -22398,14 +22442,20 @@
      "fn": "getenv"
     },
     {
-     "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 4280,
+     "file": "engine/sycl/src/bmg_prefill_options.hpp",
+     "line": 18,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 4304,
+     "line": 4316,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/prefill/prefill.cpp",
+     "line": 4351,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -79133,20 +79183,26 @@
      "fn": "flag"
     },
     {
-     "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 1944,
+     "file": "engine/sycl/src/flash_next_options.hpp",
+     "line": 28,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 2066,
+     "line": 2002,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 2713,
+     "line": 2124,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
+     "line": 2771,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -79517,6 +79573,12 @@
    ],
    "reads": [
     {
+     "file": "engine/sycl/src/flash_next_options.hpp",
+     "line": 27,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/sycl/src/kernels/qsa_verify_batch_parity.cpp",
      "line": 343,
      "backend": "sycl",
@@ -79530,13 +79592,13 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 1917,
+     "line": 1918,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 2714,
+     "line": 2772,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -79550,7 +79612,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:708"
+    "docs/INTEL.md:728"
    ],
    "first_commit": "c7ae8583c2",
    "first_date": "2026-12-08",
@@ -79802,6 +79864,12 @@
    ],
    "reads": [
     {
+     "file": "engine/sycl/src/flash_next_options.hpp",
+     "line": 22,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/sycl/src/kernels/qsa_verify_batch_parity.cpp",
      "line": 342,
      "backend": "sycl",
@@ -79815,13 +79883,13 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 1927,
+     "line": 1928,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 2723,
+     "line": 2781,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -79835,7 +79903,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL.md:707"
+    "docs/INTEL.md:727"
    ],
    "first_commit": "c7ae8583c2",
    "first_date": "2026-12-08",
@@ -89325,14 +89393,20 @@
      "fn": "flag"
     },
     {
-     "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 2057,
+     "file": "engine/sycl/src/flash_next_options.hpp",
+     "line": 28,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 2713,
+     "line": 2115,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
+     "line": 2771,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -95517,6 +95591,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/sycl/src/prefill/fn_hc_read_panels.hpp",
+     "line": 17,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/sycl/src/prefill/gemm.dp.cpp",
      "line": 1014,
      "backend": "sycl",
@@ -95968,14 +96048,8 @@
    ],
    "reads": [
     {
-     "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1625,
-     "backend": "sycl",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 6277,
+     "file": "engine/sycl/src/flash_next_options.hpp",
+     "line": 33,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -95988,7 +96062,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL.md:529"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -95996,7 +96072,7 @@
    "last_date": "2026-11-22",
    "status": "research",
    "owner": "sycl",
-   "note": "Opt-in (=1), off by default: FP16 expert pair kernel in the prompt path; needs a native layout, no MMQ and XMX mode 0 (sycl/src/prefill/prefill.cpp:4309). Read from the code only; the integration lane measured nothing on it.",
+   "note": "On SYCL BMG, set to 1 to use the FP16 expert pair schedule for eligible native Flash-Next prompts. This disables the short-prompt grouping path.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -98670,14 +98746,20 @@
      "fn": "flag"
     },
     {
-     "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 2723,
+     "file": "engine/sycl/src/flash_next_options.hpp",
+     "line": 21,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 2852,
+     "line": 2781,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
+     "line": 2948,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -98733,14 +98815,20 @@
      "fn": "lookup"
     },
     {
-     "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 2724,
+     "file": "engine/sycl/src/flash_next_options.hpp",
+     "line": 21,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 2849,
+     "line": 2782,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
+     "line": 2945,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -98878,20 +98966,26 @@
      "fn": "lookup"
     },
     {
-     "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 2701,
+     "file": "engine/sycl/src/flash_next_options.hpp",
+     "line": 19,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 2722,
+     "line": 2759,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 2828,
+     "line": 2780,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
+     "line": 2924,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -98913,7 +99007,8 @@
    "doc_mentions": [
     "docs/AMD_HIP.md:340",
     "docs/DETAILS.md:1434",
-    "docs/INTEL.md:46"
+    "docs/INTEL.md:46",
+    "docs/INTEL.md:532"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -99145,14 +99240,20 @@
      "fn": "flag"
     },
     {
+     "file": "engine/sycl/src/flash_next_options.hpp",
+     "line": 20,
+     "backend": "sycl",
+     "fn": "env_tri"
+    },
+    {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 2722,
+     "line": 2780,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/qsa_select.dp.cpp",
-     "line": 2893,
+     "line": 2989,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -99166,8 +99267,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:340",
+    "docs/INTEL.md:532",
     "docs/DETAILS.md:1338",
+    "docs/AMD_HIP.md:340",
     "docs/TROUBLESHOOTING.md:268"
    ],
    "first_commit": "4058aa782b",
@@ -99177,7 +99279,7 @@
    "last_date": "2026-12-21",
    "status": "rollback",
    "owner": "kernels/cuda",
-   "note": "[auto] on unless set to 0 (src/kernels/cuda/qsa_select.cu:2979); rollback wording at docs/TROUBLESHOOTING.md:253; name first appears in v0.1.40.1",
+   "note": "[auto] on unless set to 0 (src/kernels/cuda/qsa_select.cu:2979); rollback wording at docs/TROUBLESHOOTING.md:253; name first appears in v0.1.40.1. On SYCL BMG, set to 0 to disable streaming block selection for Flash-Next prefill and verification.",
    "retire_after": "",
    "retired_in": ""
   },
