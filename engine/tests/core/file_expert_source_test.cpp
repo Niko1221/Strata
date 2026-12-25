@@ -190,13 +190,13 @@ void test_canonical_layout() {
 }
 
 #if defined(STRATA_NATIVE_EXPERTS)
-void test_native_variable_layout() {
+void test_native_variable_layout(bool tier_order = false) {
     using namespace strata::core;
     using namespace strata::kernels::cpu;
     constexpr int64_t layers = 2;
     constexpr int64_t experts = 3;
-    constexpr int64_t embedding = 2560;
-    constexpr int64_t feed_forward = 640;
+    constexpr int64_t embedding = strata::kernels::cpu::H;
+    constexpr int64_t feed_forward = strata::kernels::cpu::FF;
     TempDirectory dir;
 
     NativeFmt first_fmt, second_fmt;
@@ -241,6 +241,23 @@ void test_native_variable_layout() {
                 source.blob(layers, 0) == nullptr && source.blob(0, experts) == nullptr,
             "native bounds check accepted an invalid layer or expert");
     require(source.reads() == 4, "invalid native lookups changed the read count");
+#if (defined(_WIN32) || defined(__linux__)) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    if (tier_order) {
+        ArenaExpertSource arena;
+        const std::vector<std::pair<int32_t, int32_t>> order{{1, 1}, {0, 0}, {1, 0}, {0, 2}, {1, 2}, {0, 1}};
+        arena.set_pin_priority(order, 2);
+        require(arena.open(dir.path.string(), layers, experts, 2, err), err);
+        const auto* base = arena.blob_at(1, 1);
+        uint64_t at = 0;
+        for (const auto& [l, e] : order) {
+            const uint64_t bytes = l == 0 ? first_fmt.bytes : second_fmt.bytes;
+            const auto* p = arena.blob_at(l, e);
+            require(base && p == base + at && std::memcmp(p, source.blob(l, e), bytes) == 0,
+                    "wrong tier offset or contents for a variable-size native expert");
+            at += (bytes + 4095) & ~uint64_t{4095};
+        }
+    }
+#endif
 #if defined(_WIN32)
     check_mapped_release(source, 0, 1, first_fmt.bytes);
     check_mapped_release(source, 1, 1, second_fmt.bytes);
@@ -597,6 +614,88 @@ void set_env(const char* name, const char* value) {
     else unsetenv(name);
 #endif
 }
+
+#if (defined(_WIN32) || defined(__linux__)) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+void test_arena_tier_order(bool gpu) {
+    using namespace strata::core;
+    using namespace strata::kernels::cpu;
+    // Two readers, with enough experts per layer for the 8 MiB read boundary to fall inside a blob.
+    constexpr int experts = 11, count = 2 * experts;
+    constexpr size_t stride = (BLOB + 4095) & ~size_t{4095};
+    TempDirectory dir;
+    std::string err;
+    const bool layout_ok = expert_layout_load(dir.path.string(), 2, experts, err);
+    require(layout_ok, "could not load tier layout: " + err);
+    std::vector<uint8_t> packed(count * BLOB);
+    for (size_t i = 0; i < packed.size(); ++i) packed[i] = (uint8_t) (i / BLOB + 37 * i + i / 257);
+    {
+        std::ofstream out(dir.path / "experts.bin", std::ios::binary);
+        out.write((const char*) packed.data(), (std::streamsize) packed.size());
+        require((bool) out, "could not write tier test pack");
+    }
+
+    struct SavedEnv {
+        const char* key;
+        bool present;
+        std::string value;
+        explicit SavedEnv(const char* name) : key(name) {
+            const char* s = std::getenv(key);
+            present = s != nullptr;
+            if (s) value = s;
+        }
+        ~SavedEnv() { set_env(key, present ? value.c_str() : nullptr); }
+    };
+    SavedEnv pin("STRATA_ARENA_PIN_GIB"), tier("STRATA_ARENA_TIER_ORDER");
+    SavedEnv lock("STRATA_ARENA_LOCK"), mapping("STRATA_ARENA_MMAP");
+    set_env(mapping.key, "0");
+    set_env(lock.key, "0");
+    set_env(pin.key, gpu ? "1" : "none");
+    require(arena_no_register() == !gpu, "tier test needs registration enabled only for --tiered-arena");
+
+    ArenaExpertSource src;
+    src.set_pin_priority({{1, 10}, {-1, 0}, {0, 3}, {0, 3}, {2, 0}, {0, 11}, {1, 0}, {0, 0}}, 3);
+    const int order[count] = {21, 3, 11, 0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+    const char* settings[] = {"1", "10", nullptr};
+    for (const char* setting : settings) {
+        const bool enabled = setting && std::strcmp(setting, "1") == 0;
+        if (gpu && !enabled) continue;
+        set_env(tier.key, setting);
+        // The cap falls inside blob four. The first two blobs form one tier, the third starts the next.
+        const bool opened = src.open(dir.path.string(), 2, experts, 2, err, 3 * stride + stride / 2);
+        require(opened, "could not open tier arena: " + err);
+        require(src.pin_ranges() == (gpu ? 2u : 0u) && src.pinned_arena_bytes() == (gpu ? 3 * stride : 0),
+                "wrong tier registration count or size: " + src.note());
+        require(src.pcie_layer(0) == gpu && src.pcie_layer(1) == gpu, "wrong PCIe layer coverage");
+        const auto* base = enabled ? src.blob_at(1, 10) : src.blob_at(0, 0);
+        require(base && src.blobs() == count, "missing tier arena blobs");
+        for (int pos = 0; pos < count; ++pos) {
+            const int id = enabled ? order[pos] : pos;
+            const int l = id / experts, e = id % experts;
+            const auto* p = src.blob_at(l, e);
+            require(p && p - base == (ptrdiff_t) (pos * stride) && p == src.blob(l, e), "wrong tier blob address");
+            require(std::memcmp(p, packed.data() + id * BLOB, BLOB) == 0, "tier blob differs from file");
+            const bool pinned = gpu && pos < 3;
+            const auto* alias = src.device_alias(l, e);
+            require(src.pinned(l, e) == pinned && (alias != nullptr) == pinned, "wrong tier alias coverage");
+            if (pinned) {
+                std::vector<uint8_t> actual(BLOB);
+                require(cudaMemcpy(actual.data(), alias, BLOB, cudaMemcpyDeviceToHost) == cudaSuccess,
+                        "could not read tier device alias");
+                require(std::memcmp(actual.data(), p, BLOB) == 0, "tier device alias returned the wrong expert");
+            }
+        }
+    }
+    std::cout << "arena_tier_order: exact bytes PASS, registered ranges=" << src.pin_ranges() << '\n';
+#if defined(STRATA_NATIVE_EXPERTS)
+    if (!gpu) {
+        src.close();
+        set_env(tier.key, "1");
+        test_native_variable_layout(true);
+        std::cout << "arena_tier_order: variable-size native experts PASS\n";
+    }
+#endif
+}
+#endif
 
 // #286: the unbuffered file tier (Windows: FILE_FLAG_NO_BUFFERING; Linux: O_DIRECT + io_submit) hands out the same
 // bytes as the mapping - one blob at a time, a batch of adjacent experts (merged into one request), and copy_blob - and
@@ -1180,6 +1279,14 @@ void test_replace_resident(bool pin) {
 
 int main(int argc, char** argv) {
     try {
+#if (defined(_WIN32) || defined(__linux__)) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        if (argc == 2 && std::string(argv[1]) == "--tiered-arena") {
+            int count = 0;
+            if (cudaGetDeviceCount(&count) != cudaSuccess || !count) return 77;
+            test_arena_tier_order(true);
+            return 0;
+        }
+#endif
         test_complement_plan();
         test_resident_lend_region();
         test_split_lend_regions();
@@ -1191,6 +1298,9 @@ int main(int argc, char** argv) {
         test_cgroup_memory_budget();
         test_host_memory();
         test_canonical_layout();
+#if (defined(_WIN32) || defined(__linux__)) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        test_arena_tier_order(false);
+#endif
         test_unbuffered_reads();
         test_io_prefetch();
 #if defined(STRATA_NATIVE_EXPERTS)

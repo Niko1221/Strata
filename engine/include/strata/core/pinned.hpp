@@ -15,6 +15,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -86,7 +87,29 @@ struct PinnedArena {
     /// Everything not registered - the holes - is locked resident instead.  Registered before any page is touched,
     /// as the other constructors do.  `registered_bytes` is then the TOTAL registered, not a prefix: use
     /// `pin_ranges`.
-    struct ByNeed {};
+    struct ByNeed {
+        // A tier-ordered arena gives the ends of its padded blobs in physical order. The
+        // constructor resolves the registration cap, which may fall inside either tier.
+        std::vector<uint64_t> blob_ends;
+        size_t tier0_count = 0;
+
+        std::vector<std::pair<uint64_t, uint64_t>> tier_ranges(uint64_t cap) const {
+            constexpr uint64_t chunk = 256ull << 20;
+            std::vector<std::pair<uint64_t, uint64_t>> runs;
+            uint64_t at = 0;
+            for (size_t i = 0; i < blob_ends.size(); ++i) {
+                const uint64_t end = blob_ends[i];
+                // Only whole blobs fit. Stop the prefix if even one blob exceeds the limit.
+                if ((cap && end > cap) || end <= at || end - at > chunk) break;
+                if (runs.empty() || i == tier0_count || end - runs.back().first > chunk)
+                    runs.emplace_back(at, end - at);
+                else
+                    runs.back().second = end - runs.back().first;
+                at = end;
+            }
+            return runs;
+        }
+    };
     PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uint64_t, uint64_t>>& ranges,
                 uint64_t max_pinned_bytes = 0, const std::string& shared_file = {}, uint64_t shared_pack_hash = 0);
     bool by_need = false;
@@ -165,7 +188,36 @@ LoadStats load_experts(const std::string& path, uint8_t* dst, uint64_t blob_byte
 struct PadMap {
     std::vector<uint64_t> dst_off, blob, stride;   ///< per layer
     uint64_t total = 0;                            ///< arena bytes of the padded layout (without the spare blob)
+    std::vector<uint64_t> perm_off;                ///< optional physical offset of each logical blob
+    size_t perm_width = 0;                         ///< experts per layer
+
+    PinnedArena::ByNeed order_by_tier(size_t experts, const std::vector<std::pair<int32_t, int32_t>>& ranked,
+                                      size_t first) {
+        PinnedArena::ByNeed plan;
+        perm_width = experts;
+        perm_off.assign(stride.size() * experts, UINT64_MAX);
+        plan.blob_ends.reserve(perm_off.size());
+        uint64_t at = 0;
+        auto append = [&](size_t id, bool tier0) {
+            if (perm_off[id] != UINT64_MAX) return;
+            perm_off[id] = at;
+            at += stride[id / experts];
+            plan.blob_ends.push_back(at);
+            if (tier0) ++plan.tier0_count;
+        };
+        // set_pin_priority gives both tiers in rank order. Keep each first occurrence,
+        // then append any missing experts in layer order at the end of the second tier.
+        for (size_t i = 0; i < ranked.size(); ++i) {
+            const auto [l, e] = ranked[i];
+            if (l < 0 || (size_t) l >= stride.size() || e < 0 || (size_t) e >= experts) continue;
+            append((size_t) l * experts + (size_t) e, i < first);
+        }
+        for (size_t id = 0; id < perm_off.size(); ++id) append(id, false);
+        return plan;
+    }
+
     uint64_t blob_off(int64_t layer, int64_t expert) const {
+        if (!perm_off.empty()) return perm_off[(size_t) layer * perm_width + (size_t) expert];
         return dst_off[(size_t) layer] + (uint64_t) expert * stride[(size_t) layer];
     }
 };

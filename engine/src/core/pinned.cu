@@ -1294,7 +1294,7 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
     }
 }
 
-PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uint64_t, uint64_t>>& ranges,
+PinnedArena::PinnedArena(uint64_t bytes, ByNeed plan, const std::vector<std::pair<uint64_t, uint64_t>>& ranges,
                          uint64_t max_pinned_bytes, const std::string& shared_file,
                          uint64_t shared_pack_hash) : capacity(bytes) {
     by_need = true;
@@ -1353,8 +1353,10 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
         alias_held.clear();
         (void) cudaGetLastError();
     };
-    bool capped = false;
-    for (const auto& rg : ranges) {
+    const bool tier_order = !plan.blob_ends.empty();
+    const auto tier_ranges = plan.tier_ranges(cap);
+    bool capped = tier_order && cap > 0 && plan.blob_ends.back() > cap;
+    for (const auto& rg : tier_order ? tier_ranges : ranges) {
         if (none) break;
         if (rg.second == 0 || rg.first >= bytes) continue;
         // INWARD: a registered page holds no byte of an unpinned neighbour blob (a copy that STARTS in a registered page
@@ -1410,7 +1412,7 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
            " MiB; " + cap_decision.note + ")" +
            (refused ? ", the driver refused the next one" : capped ? ", the cap was reached" : "") +
            (alias_skipped ? ", " + std::to_string(alias_skipped) + " left out by the #3431 alias check" : std::string()) +
-           "; " + note;
+           (tier_order ? ", STRATA_ARENA_TIER_ORDER=1" : "") + "; " + note;
     const char* env = std::getenv("STRATA_ARENA_LOCK");
     if (backing == PageBacking::LargePages) {   // #779: large pages cannot be paged out: nothing to lock
         note = "large pages are resident without a lock; " + note;
@@ -1747,11 +1749,11 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
                 if (pad == nullptr) {
                     std::memcpy(dst + off + pos, buf.data(), (size_t) n);
                 } else {   // the padded layout: a chunk may span blobs, each lands at its own page-aligned start
-                    const uint64_t B = pad->blob[(size_t) L], S = pad->stride[(size_t) L];
+                    const uint64_t B = pad->blob[(size_t) L];
                     for (uint64_t q = 0; q < n;) {
                         const uint64_t p = pos + q, bi = p / B, in = p % B;
                         const uint64_t m = std::min<uint64_t>(n - q, B - in);
-                        std::memcpy(dst + pad->dst_off[(size_t) L] + bi * S + in, buf.data() + q, (size_t) m);
+                        std::memcpy(dst + pad->blob_off((int64_t) L, (int64_t) bi) + in, buf.data() + q, (size_t) m);
                         q += m;
                     }
                 }

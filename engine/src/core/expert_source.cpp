@@ -7457,7 +7457,13 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     // number of cudaHostRegister calls stays far below the number of pairs.
     std::vector<std::pair<uint64_t, uint64_t>> need_ranges;
     const bool by_need = padded_;
-    if (by_need) {
+    PinnedArena::ByNeed plan;
+#if (defined(_WIN32) || defined(__linux__)) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    const char* tier_order = by_need ? std::getenv("STRATA_ARENA_TIER_ORDER") : nullptr;
+    if (tier_order && std::strcmp(tier_order, "1") == 0)
+        plan = pad_.order_by_tier((size_t) n_expert, pin_pairs_, pin_first_);
+#endif
+    if (by_need && plan.blob_ends.empty()) {
         // every blob starts on a page and owns its whole stride (pad included), so a run of adjacent blobs is one exact
         // range: [first start, last start + stride).  The best rank of a run's members is its priority.
         struct Ext { uint64_t off, len; size_t rank; int tier; };
@@ -7496,7 +7502,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
 #else
     const bool deferred = false;
 #endif
-    PinnedArena* a = by_need ? new PinnedArena(arena_bytes + (uint64_t) blob, PinnedArena::ByNeed{}, need_ranges,
+    PinnedArena* a = by_need ? new PinnedArena(arena_bytes + (uint64_t) blob, std::move(plan), need_ranges,
                                                max_pinned_bytes, shared_arena_file, pack_hash)
                    : deferred ? new PinnedArena(want + (uint64_t) blob, bounds, PinnedArena::Deferred{})
                               : new PinnedArena(want + (uint64_t) blob, bounds, max_pinned_bytes,
