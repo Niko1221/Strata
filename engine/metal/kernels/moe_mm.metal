@@ -108,6 +108,57 @@ kernel void mm_scan(device const uint* bcnt [[buffer(0)]], device uint* boff [[b
     }
 }
 
+// mm_scan6: ragged-tile planner used by both Metal 4 (mm_gu6 / mm_down6) and Metal 3 (mm_gu6_m3 / mm_down6_m3).
+// Each tile is a group of up to ms (= a.tm) consecutive 16-row subtiles of one expert: tiles[i] = (expert | nsub << 16, row0).
+kernel void mm_scan6(device const uint* bcnt [[buffer(0)]], device uint* boff [[buffer(1)]],
+                     device uint* eoff [[buffer(2)]], device int2* tiles [[buffer(3)]], device uint* meta [[buffer(4)]],
+                     constant MmPlanArgs& a [[buffer(5)]],
+                     ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+                     ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint s_rows[32], s_tiles[32];
+    const uint ms = a.tm;   // here tm = the group size in 16-row subtiles
+    if (tid < 32) { s_rows[tid] = 0; s_tiles[tid] = 0; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint e = tid;
+    uint tot = 0;
+    if (e < a.n_expert)
+        for (uint b = 0; b < a.n_blocks; ++b) {
+            boff[b * a.n_expert + e] = tot;
+            tot += bcnt[b * a.n_expert + e];
+        }
+    const uint nsub = (tot + 15) / 16, rows = nsub * 16, nt = (nsub + ms - 1) / ms;
+    const uint pr = simd_prefix_exclusive_sum(rows), pt = simd_prefix_exclusive_sum(nt);
+    if (lane == 31) { s_rows[sg] = pr + rows; s_tiles[sg] = pt + nt; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint orow = 0, otile = 0, all_rows = 0, all_tiles = 0;
+    for (int i = 0; i < 32; ++i) {
+        if (i < int(sg)) { orow += s_rows[i]; otile += s_tiles[i]; }
+        all_rows += s_rows[i];
+        all_tiles += s_tiles[i];
+    }
+    if (e < a.n_expert) {
+        const uint r0 = orow + pr, t0 = otile + pt;
+        eoff[e] = r0;
+        for (uint k = 0; k < nt; ++k) {
+            const uint n = min(ms, nsub - k * ms);
+            tiles[t0 + k] = int2(int(e | (n << 16)), int(r0 + k * ms * 16));
+        }
+    }
+    if (tid == 0) {
+        meta[0] = all_tiles;
+        meta[1] = all_rows;
+        meta[2] = a.gu_gx;
+        meta[3] = all_tiles;
+        meta[4] = 1;
+        meta[5] = a.dn_gx;
+        meta[6] = all_tiles;
+        meta[7] = 1;
+        meta[8] = all_rows;
+        meta[9] = 1;
+        meta[10] = 1;
+    }
+}
+
 // grid (n_blocks), 1024 threads.  srt_* must be cleared to the padding value (-1 / 0) beforehand by mm_clear.
 kernel void mm_place(device const int* ids [[buffer(0)]], device const float* w [[buffer(1)]],
                      device const uint* boff [[buffer(2)]], device const uint* eoff [[buffer(3)]],
@@ -152,49 +203,206 @@ struct MmArgs {
     uint n_ff;
 };
 
-// TN x TK weights of `nrow`-strided rows into threadgroup half: thread-strided units of the format
+// TN x TK weights of `nrow`-strided rows into threadgroup half: thread-strided units of the format.
+// Vectorized specializations for Q3_K, Q5_K, Q2_K, Q2_0, Q6_K replace scalar byte loads + scalar stores with packed
+// vector device loads + packed_half4 threadgroup stores (bit-identical to DW<>).
+template <int F> struct StageW {
+    template <int TN, int TK>
+    static inline void run(device const uchar* w0, uint row_bytes, int k0, threadgroup half* dst,
+                           threadgroup const uint* tab, ushort tid, ushort nth) {
+        constexpr int UNIT = fmt<F>::UNIT, UPC = TK / UNIT, H = UNIT / 2;
+        static_assert(TK % UNIT == 0, "the K chunk must hold whole units of the format");
+        for (int it = tid; it < TN * UPC; it += nth) {
+            const int r = it / UPC, uu = it - r * UPC;
+            float wv[UNIT];
+            int p0, p1;
+            DW<F>::run(w0 + ulong(r) * row_bytes, k0 / UNIT + uu, k0, wv, p0, p1, tab);
+            for (int j = 0; j < H; ++j) {
+                dst[r * TK + p0 + j] = half(wv[j]);
+                dst[r * TK + p1 + j] = half(wv[H + j]);
+            }
+        }
+    }
+};
+template <> struct StageW<T_Q6_K> {
+    template <int TN, int TK>
+    static inline void run(device const uchar* w0, uint row_bytes, int k0, threadgroup half* dst,
+                           threadgroup const uint* tab, ushort tid, ushort nth) {
+        if (TK == 128) {
+            const int blk = k0 >> 8, n = (k0 >> 7) & 1;
+            for (int it = tid; it < TN * 4; it += nth) {
+                const int r = it >> 2, uu = it & 3, m = (uu >> 1) & 1, p = uu & 1;
+                device const uchar* b = w0 + ulong(r) * row_bytes + blk * 210;
+                device const packed_ushort4* ql = (device const packed_ushort4*)(b + 64 * n + 32 * p + 16 * m);
+                device const packed_ushort4* qh = (device const packed_ushort4*)(b + 128 + 32 * n + 16 * m);
+                device const char* sc = (device const char*)(b + 192);
+                const float d = rdh(b + 208);
+                const half ds1 = half(d * float(sc[8 * n + m + 2 * p])), ds2 = half(d * float(sc[8 * n + m + 2 * p + 4]));
+                const uint sh0 = uint(2 * p), sh1 = uint(2 * p + 4);
+                const int p0 = 32 * p + 16 * m;
+                threadgroup half2* d0 = (threadgroup half2*)(dst + r * 128 + p0);
+                threadgroup half2* d1 = (threadgroup half2*)(dst + r * 128 + p0 + 64);
+                for (int v = 0; v < 2; ++v) {
+                    const ushort4 lv = ushort4(ql[v]), hv = ushort4(qh[v]);
+                    for (int k = 0; k < 4; ++k) {
+                        const ushort l = lv[k], h = hv[k];
+                        const ushort a0 = (l & 0x0F0Fu) | (((h >> sh0) & 0x0303u) << 4);
+                        const ushort a1 = ((l >> 4) & 0x0F0Fu) | (((h >> sh1) & 0x0303u) << 4);
+                        d0[4 * v + k] = half2(short(a0 & 0xFFu) - 32, short(a0 >> 8) - 32) * ds1;
+                        d1[4 * v + k] = half2(short(a1 & 0xFFu) - 32, short(a1 >> 8) - 32) * ds2;
+                    }
+                }
+            }
+            return;
+        }
+        constexpr int UNIT = fmt<T_Q6_K>::UNIT, UPC = TK / UNIT, H = UNIT / 2;
+        for (int it = tid; it < TN * UPC; it += nth) {
+            const int r = it / UPC, uu = it - r * UPC;
+            float wv[UNIT];
+            int p0, p1;
+            DW<T_Q6_K>::run(w0 + ulong(r) * row_bytes, k0 / UNIT + uu, k0, wv, p0, p1, tab);
+            for (int j = 0; j < H; ++j) {
+                dst[r * TK + p0 + j] = half(wv[j]);
+                dst[r * TK + p1 + j] = half(wv[H + j]);
+            }
+        }
+    }
+};
+template <> struct StageW<T_Q3_K> {
+    template <int TN, int TK>
+    static inline void run(device const uchar* w0, uint row_bytes, int k0, threadgroup half* dst,
+                           threadgroup const uint*, ushort tid, ushort nth) {
+        constexpr int UPC = TK / 32;
+        static_assert(TK % 32 == 0, "Q3_K K chunk must be a multiple of 32");
+        const int u0 = k0 >> 5;
+        for (int it = tid; it < TN * UPC; it += nth) {
+            const int r = it / UPC, uu = it - r * UPC, u = u0 + uu;
+            device const uchar* row = w0 + ulong(r) * row_bytes;
+            device const uchar* b = row + (u >> 3) * 110;
+            const int n = (u >> 2) & 1, j = u & 3;
+            device const packed_ushort4* qv = (device const packed_ushort4*)(b + 32 + 32 * n);
+            device const packed_ushort4* hv = (device const packed_ushort4*)b;
+            device const uchar* s = b + 96;
+            const int i1 = 8 * n + 2 * j, i2 = i1 + 1;
+            const int l1 = (i1 < 8 ? s[i1] & 0xF : s[i1 - 8] >> 4) | (((s[8 + (i1 & 3)] >> (2 * (i1 >> 2))) & 3) << 4);
+            const int l2 = (i2 < 8 ? s[i2] & 0xF : s[i2 - 8] >> 4) | (((s[8 + (i2 & 3)] >> (2 * (i2 >> 2))) & 3) << 4);
+            const float d = rdh(b + 108);
+            const float dl1 = d * float(l1 - 32), dl2 = d * float(l2 - 32);
+            const uint sh = uint(2 * j), hs = uint(4 * n + j);
+            threadgroup packed_half4* out = (threadgroup packed_half4*)(dst + r * TK + uu * 32);
+#pragma clang loop unroll(full)
+            for (int v = 0; v < 4; ++v) {
+                const float dl = v < 2 ? dl1 : dl2;
+                const ushort4 qw = ushort4(qv[v]), hw = ushort4(hv[v]);
+                const ushort q0 = qw.x, q1 = qw.y, h0 = hw.x, h1 = hw.y;
+                out[2 * v] = packed_half4(half4(float4(
+                    dl * float(int((q0 >> sh) & 3u) - (((h0 >> hs) & 1u) ? 0 : 4)),
+                    dl * float(int((q0 >> (sh + 8u)) & 3u) - (((h0 >> (hs + 8u)) & 1u) ? 0 : 4)),
+                    dl * float(int((q1 >> sh) & 3u) - (((h1 >> hs) & 1u) ? 0 : 4)),
+                    dl * float(int((q1 >> (sh + 8u)) & 3u) - (((h1 >> (hs + 8u)) & 1u) ? 0 : 4)))));
+                const ushort q2 = qw.z, q3 = qw.w, h2 = hw.z, h3 = hw.w;
+                out[2 * v + 1] = packed_half4(half4(float4(
+                    dl * float(int((q2 >> sh) & 3u) - (((h2 >> hs) & 1u) ? 0 : 4)),
+                    dl * float(int((q2 >> (sh + 8u)) & 3u) - (((h2 >> (hs + 8u)) & 1u) ? 0 : 4)),
+                    dl * float(int((q3 >> sh) & 3u) - (((h3 >> hs) & 1u) ? 0 : 4)),
+                    dl * float(int((q3 >> (sh + 8u)) & 3u) - (((h3 >> (hs + 8u)) & 1u) ? 0 : 4)))));
+            }
+        }
+    }
+};
+template <> struct StageW<T_Q5_K> {
+    template <int TN, int TK>
+    static inline void run(device const uchar* w0, uint row_bytes, int k0, threadgroup half* dst,
+                           threadgroup const uint*, ushort tid, ushort nth) {
+        constexpr int UPC = TK / 32;
+        static_assert(TK % 32 == 0, "Q5_K K chunk must be a multiple of 32");
+        const int u0 = k0 >> 5;
+        for (int it = tid; it < TN * UPC; it += nth) {
+            const int r = it / UPC, uu = it - r * UPC, u = u0 + uu;
+            device const uchar* row = w0 + ulong(r) * row_bytes;
+            device const uchar* b = row + (u >> 3) * 176;
+            const int sub = u & 7;
+            const int c = sub >> 1, hi = sub & 1;
+            const float d = rdh(b), dm = rdh(b + 2);
+            float sc, mn;
+            scale_min_k4(sub, b + 4, sc, mn);
+            const float dd = d * sc, mm = dm * mn;
+            device const uchar4* ql4 = (device const uchar4*)(b + 48 + 32 * c);
+            device const uchar4* qh4 = (device const uchar4*)(b + 16);
+            const uchar um = uchar(1u << sub);
+            threadgroup packed_half4* out = (threadgroup packed_half4*)(dst + r * TK + uu * 32);
+#pragma clang loop unroll(full)
+            for (int j = 0; j < 8; ++j) {
+                const uchar4 qv = ql4[j], hv = qh4[j];
+                const uchar4 lo = hi ? (qv >> 4) : (qv & uchar4(15));
+                const uchar4 hb = select(uchar4(0), uchar4(16), (hv & uchar4(um)) != uchar4(0));
+                out[j] = packed_half4(half4(fma(float4(lo + hb), float4(dd), float4(-mm))));
+            }
+        }
+    }
+};
+template <> struct StageW<T_Q2_K> {
+    template <int TN, int TK>
+    static inline void run(device const uchar* w0, uint row_bytes, int k0, threadgroup half* dst,
+                           threadgroup const uint*, ushort tid, ushort nth) {
+        constexpr int UPC = TK / 32;
+        static_assert(TK % 32 == 0, "Q2_K K chunk must be a multiple of 32");
+        const int u0 = k0 >> 5;
+        for (int it = tid; it < TN * UPC; it += nth) {
+            const int r = it / UPC, uu = it - r * UPC, u = u0 + uu;
+            device const uchar* row = w0 + ulong(r) * row_bytes;
+            device const uchar* b = row + (u >> 3) * 84;
+            const int n = (u >> 2) & 1, j = u & 3;
+            device const uint* qv = (device const uint*)(b + 16 + 32 * n);
+            const uchar s1 = b[8 * n + 2 * j], s2 = b[8 * n + 2 * j + 1];
+            const float d = rdh(b + 80), dm = rdh(b + 82);
+            const float d1 = d * float(s1 & 0xF), m1 = dm * float(s1 >> 4);
+            const float d2 = d * float(s2 & 0xF), m2 = dm * float(s2 >> 4);
+            const uint sh = uint(2 * j);
+            threadgroup packed_half4* out = (threadgroup packed_half4*)(dst + r * TK + uu * 32);
+#pragma clang loop unroll(full)
+            for (int v = 0; v < 8; ++v) {
+                const float dd = v < 4 ? d1 : d2, mm = v < 4 ? m1 : m2;
+                const uint q = qv[v];
+                out[v] = packed_half4(half4(float4(
+                    dd * float((q >> sh) & 3u) - mm,
+                    dd * float((q >> (sh + 8u)) & 3u) - mm,
+                    dd * float((q >> (sh + 16u)) & 3u) - mm,
+                    dd * float((q >> (sh + 24u)) & 3u) - mm)));
+            }
+        }
+    }
+};
+template <> struct StageW<T_Q2_0> {
+    template <int TN, int TK>
+    static inline void run(device const uchar* w0, uint row_bytes, int k0, threadgroup half* dst,
+                           threadgroup const uint*, ushort tid, ushort nth) {
+        constexpr int UPC = TK / 16;
+        static_assert(TK % 16 == 0, "Q2_0 K chunk must be a multiple of 16");
+        const int u0 = k0 >> 4;
+        for (int it = tid; it < TN * UPC; it += nth) {
+            const int r = it / UPC, uu = it - r * UPC, u = u0 + uu;
+            device const uchar* row = w0 + ulong(r) * row_bytes;
+            device const uchar* b = row + (u >> 2) * 18;
+            device const ushort* p = (device const ushort*)(b + 2 + 4 * (u & 3));
+            const ushort a = p[0], c = p[1];
+            const float d = rdh(b);
+            threadgroup packed_half4* out = (threadgroup packed_half4*)(dst + r * TK + uu * 16);
+            out[0] = packed_half4(half4(float4(float(int(a & 3u) - 1), float(int((a >> 2u) & 3u) - 1),
+                                               float(int((a >> 4u) & 3u) - 1), float(int((a >> 6u) & 3u) - 1)) * d));
+            out[1] = packed_half4(half4(float4(float(int((a >> 8u) & 3u) - 1), float(int((a >> 10u) & 3u) - 1),
+                                               float(int((a >> 12u) & 3u) - 1), float(int((a >> 14u) & 3u) - 1)) * d));
+            out[2] = packed_half4(half4(float4(float(int(c & 3u) - 1), float(int((c >> 2u) & 3u) - 1),
+                                               float(int((c >> 4u) & 3u) - 1), float(int((c >> 6u) & 3u) - 1)) * d));
+            out[3] = packed_half4(half4(float4(float(int((c >> 8u) & 3u) - 1), float(int((c >> 10u) & 3u) - 1),
+                                               float(int((c >> 12u) & 3u) - 1), float(int((c >> 14u) & 3u) - 1)) * d));
+        }
+    }
+};
 template <int F, int TN, int TK>
 static inline void stage_w(device const uchar* w0, uint row_bytes, int k0, threadgroup half* dst,
                            threadgroup const uint* tab, ushort tid, ushort nth) {
-    if (F == T_Q6_K && TK == 128) {
-        const int blk = k0 >> 8, n = (k0 >> 7) & 1;
-        for (int it = tid; it < TN * 4; it += nth) {
-            const int r = it >> 2, uu = it & 3, m = (uu >> 1) & 1, p = uu & 1;
-            device const uchar* b = w0 + ulong(r) * row_bytes + blk * 210;
-            device const packed_ushort4* ql = (device const packed_ushort4*)(b + 64 * n + 32 * p + 16 * m);
-            device const packed_ushort4* qh = (device const packed_ushort4*)(b + 128 + 32 * n + 16 * m);
-            device const char* sc = (device const char*)(b + 192);
-            const float d = rdh(b + 208);
-            const half ds1 = half(d * float(sc[8 * n + m + 2 * p])), ds2 = half(d * float(sc[8 * n + m + 2 * p + 4]));
-            const uint sh0 = uint(2 * p), sh1 = uint(2 * p + 4);
-            const int p0 = 32 * p + 16 * m;
-            threadgroup half2* d0 = (threadgroup half2*)(dst + r * 128 + p0);
-            threadgroup half2* d1 = (threadgroup half2*)(dst + r * 128 + p0 + 64);
-            for (int v = 0; v < 2; ++v) {
-                const ushort4 lv = ushort4(ql[v]), hv = ushort4(qh[v]);
-                for (int k = 0; k < 4; ++k) {
-                    const ushort l = lv[k], h = hv[k];
-                    const ushort a0 = (l & 0x0F0Fu) | (((h >> sh0) & 0x0303u) << 4);
-                    const ushort a1 = ((l >> 4) & 0x0F0Fu) | (((h >> sh1) & 0x0303u) << 4);
-                    d0[4 * v + k] = half2(short(a0 & 0xFFu) - 32, short(a0 >> 8) - 32) * ds1;
-                    d1[4 * v + k] = half2(short(a1 & 0xFFu) - 32, short(a1 >> 8) - 32) * ds2;
-                }
-            }
-        }
-        return;
-    }
-    constexpr int UNIT = fmt<F>::UNIT, UPC = TK / UNIT, H = UNIT / 2;
-    static_assert(TK % UNIT == 0, "the K chunk must hold whole units of the format");
-    for (int it = tid; it < TN * UPC; it += nth) {
-        const int r = it / UPC, uu = it - r * UPC;
-        float wv[UNIT];
-        int p0, p1;
-        DW<F>::run(w0 + ulong(r) * row_bytes, k0 / UNIT + uu, k0, wv, p0, p1, tab);
-        for (int j = 0; j < H; ++j) {
-            dst[r * TK + p0 + j] = half(wv[j]);
-            dst[r * TK + p1 + j] = half(wv[H + j]);
-        }
-    }
+    StageW<F>::template run<TN, TK>(w0, row_bytes, k0, dst, tab, tid, nth);
 }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
@@ -400,6 +608,40 @@ kernel void mm_down(device const uchar* W [[buffer(0)]], device const float* H [
 }
 #endif
 
+// Fused mm_combine + moe_out: bo[t][d] = sum_k w(t,k)*YE[pos(t,k)][d] + sigmoid(sg[t])*ys[t][d].
+// Eliminates p.yr DRAM round-trip, 40 barriers, and redundant pos/srt_w loads per layer.
+// grid ((n_embd / 4 + 255) / 256, T, 1), 256 threads; coalesced float4 loads/stores with exact per-lane isfinite guard.
+kernel void mm_combine_moe_out(device const float* YE [[buffer(0)]], device const int* pos [[buffer(1)]],
+                               device const float* srt_w [[buffer(2)]], device const float* ys [[buffer(3)]],
+                               device const float* sg [[buffer(4)]], device float* bo [[buffer(5)]],
+                               constant uint4& a [[buffer(6)]],   // (T, n_embd, topk, -)
+                               uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup int r_tg[16];
+    threadgroup float w_tg[16];
+    const uint t = tg.y, n4 = a.y >> 2;
+    if (t >= a.x) return;
+    if (tid < a.z) {
+        const int r = pos[t * a.z + tid];
+        r_tg[tid] = r;
+        w_tg[tid] = srt_w[r];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint d4 = tg.x * 256u + uint(tid);
+    if (d4 >= n4) return;
+    device const float4* YE4 = (device const float4*)YE;
+    float4 s = float4(0.0f);
+    for (uint k = 0; k < a.z; ++k) {
+        const float wv = w_tg[k];
+        if (isfinite(wv)) {
+            const float4 ev = YE4[ulong(r_tg[k]) * n4 + d4];
+            s = select(s, fma(float4(wv), ev, s), isfinite(ev));
+        }
+    }
+    const float gs = 1.0f / (1.0f + exp(-sg[t]));
+    const float4 ysv = ((device const float4*)ys)[ulong(t) * n4 + d4];
+    ((device float4*)bo)[ulong(t) * n4 + d4] = fma(float4(gs), ysv, s);
+}
+
 // grid (T * n_embd / 256), 256 threads
 kernel void mm_combine(device const float* YE [[buffer(0)]], device const int* pos [[buffer(1)]],
                        device const float* srt_w [[buffer(2)]], device float* y [[buffer(3)]],
@@ -431,13 +673,20 @@ MM_DN_SET(T_Q2_0) MM_DN_SET(T_IQ4_NL) MM_DN_SET(T_Q5_0) MM_DN_SET(T_IQ3_XXS) MM_
 MM_DN_SET(T_IQ2_XXS) MM_DN_SET(T_IQ2_XS) MM_DN_SET(T_IQ2_S)   // the GSQ-RCO Qwen4 packs' IQ2 downs (as IQ3_XXS: UNIT 16)
 
 // ---- v2: activations gathered once per layer as fp16 rows, read from device memory -------------------------------
-// mm_gather: XS[row][k] = half(x[srt_tok[row]][k]) (0 on padding rows).  grid (rows), 256 threads.
+// mm_gather: XS[row][k] = hsat(x[srt_tok[row]][k]) (0 on padding rows).  grid (rows), 256 threads; vectorized float4->half4.
 kernel void mm_gather(device const float* x [[buffer(0)]], device const int* srt_tok [[buffer(1)]],
                       device half* XS [[buffer(2)]], constant uint& n [[buffer(3)]],
                       uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
     const int t = srt_tok[tg.x];
-    device half* o = XS + ulong(tg.x) * n;
-    for (uint k = tid; k < n; k += 256) o[k] = t >= 0 ? hsat(x[ulong(t) * n + k]) : half(0.0f);
+    device half4* o4 = (device half4*)(XS + ulong(tg.x) * n);
+    const uint n4 = n >> 2;
+    if (t >= 0) {
+        device const float4* x4 = (device const float4*)(x + ulong(t) * n);
+        for (uint k4 = tid; k4 < n4; k4 += 256u)
+            o4[k4] = half4(clamp(x4[k4], float4(-65504.0f), float4(65504.0f)));
+    } else {
+        for (uint k4 = tid; k4 < n4; k4 += 256u) o4[k4] = half4(0.0h);
+    }
 }
 
 // The SSD-streaming arena (as in moe.metal): with function constant 20, expert e's slot is smap[e], its chunk's GPU
@@ -728,8 +977,159 @@ kernel void mm_down2(device const uchar* W [[buffer(0)]], device const half* HS 
             simdgroup_store(acc[m], YE + ulong(row0 + m * 8) * a.n_embd + d, a.n_embd);
     }
 }
+
+// Metal 3 ragged-tile v6 (mm_scan6): up to MS (=SG=4) 16-row subtiles of one expert share ONE decoded weight tile.
+// In mm_gu6_m3<F, 4, 32, 64, 4>, threads 0..63 stage gate (wg) and threads 64..127 stage up (wu) in parallel (100%
+// utilization, 10 KiB TG -> 3 TGs/core on Apple9); each active simdgroup sg < nsub owns subtile sg (16x32 -> 16 acc8x8,
+// zero spill). In mm_down6_m3<F, 4, 64, 64, 4>, all 128 threads stage wd (8 KiB TG -> 3 TGs/core); each active simdgroup
+// owns subtile sg (16x64 -> 16 acc8x8, zero spill). Bit-identical to mm_gu2 / mm_down2.
+template <int F, int MS, int TN, int TK, int SG>
+kernel void mm_gu6_m3(device const uchar* W [[buffer(0)]], device const half* XS [[buffer(1)]],
+                      device half* HS [[buffer(2)]], device const int2* tiles [[buffer(3)]], constant MmArgs& a [[buffer(4)]],
+                      device const uint* smap [[buffer(5)]], device const uchar* W1 [[buffer(6)]],
+                      device const uchar* W2 [[buffer(7)]], device const uchar* W3 [[buffer(8)]],
+                      uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    static_assert(MS == SG, "mm_gu6_m3 maps one simdgroup per 16-row subtile");
+    constexpr int NTH = SG * 32, HALF_TH = NTH / 2, MB = 2, NQ = TN / 8;
+    static_assert(2 * (2 * TN * TK) + 4 * (2 * SG * 64 + fmt<F>::TAB) <= 32768,
+                  "Metal 3 v6 gate/up staging exceeds 32 KiB");
+    threadgroup half wg[TN * TK];
+    threadgroup half wu[TN * TK];
+    threadgroup float og[SG][64], ou[SG][64];
+    threadgroup uint tab[fmt<F>::TAB];
+    if (fmt<F>::TAB > 1) {
+        load_tab<F>(tab, tid, NTH);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const int2 tl = tiles[tg.y];
+    const int e = tl.x & 0xFFFF, nsub = tl.x >> 16, row0 = tl.y, f0 = int(tg.x) * TN;
+    device const uchar* E = kArena ? arena_slot(smap[e], W, W1, W2, W3) : W + ulong(e) * a.gu_stride;
+    device const uchar* g0 = E + a.gate_off + ulong(f0) * a.gu_row;
+    device const uchar* u0 = E + a.up_off + ulong(f0) * a.gu_row;
+    const bool active = int(sg) < nsub;
+    const int my_row0 = row0 + int(sg) * 16;
+    simdgroup_float8x8 accg[MB][NQ], accu[MB][NQ];
+    if (active) {
+        for (int m = 0; m < MB; ++m)
+            for (int q = 0; q < NQ; ++q) {
+                accg[m][q] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                accu[m][q] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            }
+    }
+    for (int k0 = 0; k0 < int(a.n_embd); k0 += TK) {
+        if (mm_probe == 1) {
+            for (int it = tid; it < TN * TK; it += NTH) { wg[it] = half(k0 & 7); wu[it] = half(it & 7); }
+        } else if (tid < HALF_TH) {
+            stage_w<F, TN, TK>(g0, a.gu_row, k0, wg, tab, tid, HALF_TH);
+        } else {
+            stage_w<F, TN, TK>(u0, a.gu_row, k0, wu, tab, tid - HALF_TH, HALF_TH);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (active && mm_probe != 2) {
+            for (int k = 0; k < TK; k += 8) {
+                simdgroup_half8x8 ma[MB];
+                for (int m = 0; m < MB; ++m)
+                    simdgroup_load(ma[m], XS + ulong(my_row0 + m * 8) * a.n_embd + k0 + k, a.n_embd);
+                for (int q = 0; q < NQ; ++q) {
+                    simdgroup_half8x8 mg, mu;
+                    simdgroup_load(mg, wg + (q * 8) * TK + k, TK, ulong2(0, 0), true);
+                    simdgroup_load(mu, wu + (q * 8) * TK + k, TK, ulong2(0, 0), true);
+                    for (int m = 0; m < MB; ++m) {
+                        simdgroup_multiply_accumulate(accg[m][q], ma[m], mg, accg[m][q]);
+                        simdgroup_multiply_accumulate(accu[m][q], ma[m], mu, accu[m][q]);
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (active) {
+        for (int q = 0; q < NQ; ++q) {
+            const int f = f0 + q * 8;
+            for (int m = 0; m < MB; ++m) {
+                simdgroup_store(accg[m][q], og[sg], 8);
+                simdgroup_store(accu[m][q], ou[sg], 8);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                for (int it = lane; it < 64; it += 32) {
+                    const int r = it >> 3, c = it & 7;
+                    const float g = og[sg][it];
+                    HS[ulong(my_row0 + m * 8 + r) * a.n_ff + f + c] = hsat(g / (1.0f + exp(-g)) * ou[sg][it]);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+}
+
+template <int F, int MS, int TN, int TK, int SG>
+kernel void mm_down6_m3(device const uchar* W [[buffer(0)]], device const half* HS [[buffer(1)]],
+                        device float* YE [[buffer(2)]], device const int2* tiles [[buffer(3)]], constant MmArgs& a [[buffer(4)]],
+                        device const uint* smap [[buffer(5)]], device const uchar* W1 [[buffer(6)]],
+                        device const uchar* W2 [[buffer(7)]], device const uchar* W3 [[buffer(8)]],
+                        uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                        ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    static_assert(MS == SG, "mm_down6_m3 maps one simdgroup per 16-row subtile");
+    constexpr int NTH = SG * 32, MB = 2, NQ = TN / 8;
+    static_assert(2 * TN * TK + 4 * fmt<F>::TAB <= 32768,
+                  "Metal 3 v6 down staging exceeds 32 KiB");
+    threadgroup half wd[TN * TK];
+    threadgroup uint tab[fmt<F>::TAB];
+    if (fmt<F>::TAB > 1) {
+        load_tab<F>(tab, tid, NTH);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const int2 tl = tiles[tg.y];
+    const int e = tl.x & 0xFFFF, nsub = tl.x >> 16, row0 = tl.y, d0 = int(tg.x) * TN;
+    device const uchar* E = kArena ? arena_slot(smap[e], W, W1, W2, W3) : W + ulong(e) * a.d_stride;
+    device const uchar* w0 = E + a.down_off + ulong(d0) * a.d_row;
+    const bool active = int(sg) < nsub;
+    const int my_row0 = row0 + int(sg) * 16;
+    simdgroup_float8x8 acc[MB][NQ];
+    if (active) {
+        for (int m = 0; m < MB; ++m)
+            for (int q = 0; q < NQ; ++q) acc[m][q] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    for (int k0 = 0; k0 < int(a.n_ff); k0 += TK) {
+        stage_w<F, TN, TK>(w0, a.d_row, k0, wd, tab, tid, NTH);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (active) {
+            for (int k = 0; k < TK; k += 8) {
+                simdgroup_half8x8 ma[MB];
+                for (int m = 0; m < MB; ++m)
+                    simdgroup_load(ma[m], HS + ulong(my_row0 + m * 8) * a.n_ff + k0 + k, a.n_ff);
+                for (int q = 0; q < NQ; ++q) {
+                    simdgroup_half8x8 mw;
+                    simdgroup_load(mw, wd + (q * 8) * TK + k, TK, ulong2(0, 0), true);
+                    for (int m = 0; m < MB; ++m)
+                        simdgroup_multiply_accumulate(acc[m][q], ma[m], mw, acc[m][q]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (active) {
+        for (int q = 0; q < NQ; ++q)
+            for (int m = 0; m < MB; ++m)
+                simdgroup_store(acc[m][q], YE + ulong(my_row0 + m * 8) * a.n_embd + d0 + q * 8, a.n_embd);
+    }
+    (void)lane;
+}
+
+#define MMGU6M3_(F, M, N, K, S) template [[host_name("mm_gu6_m3_" #F "_" #M "_" #N "_" #K "_" #S)]] kernel decltype(mm_gu6_m3<F, M, N, K, S>) mm_gu6_m3<F, M, N, K, S>;
+#define MMDN6M3_(F, M, N, K, S) template [[host_name("mm_down6_m3_" #F "_" #M "_" #N "_" #K "_" #S)]] kernel decltype(mm_down6_m3<F, M, N, K, S>) mm_down6_m3<F, M, N, K, S>;
+#define MMGU6M3(F, M, N, K, S) MMGU6M3_(F, M, N, K, S)
+#define MMDN6M3(F, M, N, K, S) MMDN6M3_(F, M, N, K, S)
+MMGU6M3(T_Q3_K, 4, 32, 64, 4) MMGU6M3(T_Q2_K, 4, 32, 64, 4) MMGU6M3(T_Q2_0, 4, 32, 64, 4)
+MMGU6M3(T_IQ4_XS, 4, 32, 64, 4) MMGU6M3(T_Q8_0, 4, 32, 64, 4) MMGU6M3(T_NVFP4, 4, 32, 64, 4) MMGU6M3(T_Q5_K, 4, 32, 64, 4)
+MMDN6M3(T_Q2_0, 4, 64, 64, 4) MMDN6M3(T_IQ4_NL, 4, 64, 64, 4) MMDN6M3(T_Q5_0, 4, 64, 64, 4)
+MMDN6M3(T_Q5_1, 4, 64, 64, 4) MMDN6M3(T_Q8_0, 4, 64, 64, 4) MMDN6M3(T_NVFP4, 4, 64, 64, 4)
+#ifdef STRATA_KQ_DOWN
+MMDN6M3(T_Q3_K, 4, 64, 64, 4) MMDN6M3(T_Q2_K, 4, 64, 64, 4) MMDN6M3(T_IQ4_XS, 4, 64, 64, 4)
+#endif
 #endif
 
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 template <int F, int TM, int TN, int TK, int SG>
 kernel void mm_gu2(device const uchar* W [[buffer(0)]], device const half* XS [[buffer(1)]],
                    device half* HS [[buffer(2)]], device const int2* tiles [[buffer(3)]], constant MmArgs& a [[buffer(4)]],
@@ -766,6 +1166,7 @@ kernel void mm_down2(device const uchar* W [[buffer(0)]], device const half* HS 
         mm_down2_tile<F, TM, TN, TK, SG>(W, HS, YE, a, smap, W1, W2, W3, tl.x, tl.y, d0, tid, wd, tab);
     }
 }
+#endif
 
 #define MMGU2_(F, M, N, K, S) template [[host_name("mm_gu2_" #F "_" #M "_" #N "_" #K "_" #S)]] kernel decltype(mm_gu2<F, M, N, K, S>) mm_gu2<F, M, N, K, S>;
 #define MMDN2_(F, M, N, K, S) template [[host_name("mm_down2_" #F "_" #M "_" #N "_" #K "_" #S)]] kernel decltype(mm_down2<F, M, N, K, S>) mm_down2<F, M, N, K, S>;
@@ -1779,63 +2180,7 @@ kernel void mm_gu5(device const uchar* W [[buffer(0)]], device const half* XS [[
 MMGU5(T_IQ3_S, 32, 2) MMGU5(T_IQ3_S, 32, 1) MMGU5(T_IQ3_S, 16, 4) MMGU5(T_IQ3_XXS, 32, 2) MMGU5(T_IQ3_XXS, 32, 1)
 MMGU5(T_IQ3_XXS, 16, 4) MMGU5(T_IQ2_S, 32, 2) MMGU5(T_IQ2_S, 32, 1) MMGU5(T_IQ2_S, 16, 4)
 
-// ---- v6: ragged tiles.  A tile of the plan is a GROUP of up to MS consecutive 16-row subtiles of ONE expert (the expert's
-// run is still padded only to 16 rows): the weights of a TN x TK block are decoded ONCE per k step and multiplied with every
-// subtile of the group, so the decode (which bounds mm_gu3 / mm_down3: 59% of the Q4_K gate/up time with the decode
-// removed, MM_PROBE 1) is shared by up to 16 * MS token rows without the padding of a taller plan tile.  Each subtile is an
-// independent 16-row matmul2d accumulation over the same k sequence, so every output is bitwise mm_gu3's / mm_down3's.
-//   mm_scan6   mm_scan's plan with groups: tiles[i] = (expert | nsub << 16, first padded row); eoff / rows count whole
-//              16-row subtiles; meta as mm_scan's (meta[3] / meta[6] = the number of groups)
-kernel void mm_scan6(device const uint* bcnt [[buffer(0)]], device uint* boff [[buffer(1)]],
-                     device uint* eoff [[buffer(2)]], device int2* tiles [[buffer(3)]], device uint* meta [[buffer(4)]],
-                     constant MmPlanArgs& a [[buffer(5)]],
-                     ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
-                     ushort lane [[thread_index_in_simdgroup]]) {
-    threadgroup uint s_rows[32], s_tiles[32];
-    const uint ms = a.tm;   // here tm = the group size in 16-row subtiles
-    if (tid < 32) { s_rows[tid] = 0; s_tiles[tid] = 0; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint e = tid;
-    uint tot = 0;
-    if (e < a.n_expert)
-        for (uint b = 0; b < a.n_blocks; ++b) {
-            boff[b * a.n_expert + e] = tot;
-            tot += bcnt[b * a.n_expert + e];
-        }
-    const uint nsub = (tot + 15) / 16, rows = nsub * 16, nt = (nsub + ms - 1) / ms;
-    const uint pr = simd_prefix_exclusive_sum(rows), pt = simd_prefix_exclusive_sum(nt);
-    if (lane == 31) { s_rows[sg] = pr + rows; s_tiles[sg] = pt + nt; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint orow = 0, otile = 0, all_rows = 0, all_tiles = 0;
-    for (int i = 0; i < 32; ++i) {
-        if (i < int(sg)) { orow += s_rows[i]; otile += s_tiles[i]; }
-        all_rows += s_rows[i];
-        all_tiles += s_tiles[i];
-    }
-    if (e < a.n_expert) {
-        const uint r0 = orow + pr, t0 = otile + pt;
-        eoff[e] = r0;
-        for (uint k = 0; k < nt; ++k) {
-            const uint n = min(ms, nsub - k * ms);
-            tiles[t0 + k] = int2(int(e | (n << 16)), int(r0 + k * ms * 16));
-        }
-    }
-    if (tid == 0) {
-        meta[0] = all_tiles;
-        meta[1] = all_rows;
-        meta[2] = a.gu_gx;     // the grids x as mm_scan's (#4141: the plan carries them, the host no longer writes them)
-        meta[3] = all_tiles;
-        meta[4] = 1;
-        meta[5] = a.dn_gx;
-        meta[6] = all_tiles;
-        meta[7] = 1;
-        meta[8] = all_rows;
-        meta[9] = 1;
-        meta[10] = 1;
-    }
-}
-
-
+// ---- v6: ragged tiles (mm_scan6 is defined above outside the Metal 4 guard so both Metal 3 and Metal 4 share it)
 template <int F, int MS, int TN, int TK, int SG>
 kernel void mm_gu6(device const uchar* W [[buffer(0)]], device const half* XS [[buffer(1)]],
                    device half* HS [[buffer(2)]], device const int2* tiles [[buffer(3)]], constant MmArgs& a [[buffer(4)]],
