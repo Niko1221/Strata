@@ -308,7 +308,7 @@ NativeDense::~NativeDense() {
 
 void NativeDense::materialize_packed_decode(bool, uint64_t) {
     // SYCL repacks trunk Q8_0 matrices in-place via b60_build_dense_q8_caches() (+0 duplicate VRAM).
-    deferred_packed_.clear();
+    deferred_packs_.clear();
 }
 
 bool NativeDense::load(const std::vector<std::string> &shards,
