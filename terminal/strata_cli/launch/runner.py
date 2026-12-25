@@ -13,6 +13,7 @@ tests see the same thing. Nothing here prints or reads the keyboard. The steps r
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -1368,9 +1369,33 @@ def launch_dir(*, create: bool = True) -> Path:
     return d
 
 
-def launch_name_of(s) -> str:
+def launch_name_of(s, catalog=None) -> str:
     """The name of the launch these settings make (Runner.name): its run config is launch/<name>.json."""
-    return S.slug(s.name or S.unnamed_hy4_gguf_name(s) or (getattr(s, "custom_id", None) or s.model or "model") + "-" + S.context_label(s.context).lower())      # a custom build never shares the official build's launch profile
+    fixed = s.name or S.unnamed_hy4_gguf_name(s)
+    if fixed:
+        return S.slug(fixed)
+    custom = getattr(s, "custom_id", None)
+    context = S.context_label(s.context).lower()
+    stem = custom or s.model or "model"
+    legacy = S.slug(f"{stem}-{context}")
+    if not s.family or not s.model:
+        return legacy
+    model = custom_alias(s) if custom else (catalog or Catalog()).model_name_of(s.family, s.model)
+    if not model:
+        return legacy
+
+    # Only the original owner may inherit an unqualified launch and its saved settings.
+    try:
+        saved = read_config(launch_dir(create=False) / f"{legacy}.json")
+    except (OSError, ValueError):
+        saved = None
+    if isinstance(saved, dict) and saved.get("model_name") == model:
+        return legacy
+
+    identity = f"{s.family}/{custom}" if custom else model
+    digest = hashlib.blake2b(identity.encode(), digest_size=3).hexdigest()
+    suffix = f"-{context}-{digest}"
+    return S.slug(stem)[:48 - len(suffix)].rstrip("-_") + suffix
 
 
 def saved_launch_word(name: str) -> str | None:
@@ -1547,7 +1572,7 @@ class Runner:
 
     @property
     def name(self) -> str:
-        return launch_name_of(self.s)
+        return launch_name_of(self.s, self.catalog)
 
     @property
     def profile(self) -> str:
@@ -3589,7 +3614,6 @@ class Runner:
 
     def choices(self) -> dict:
         """The choices that make one server different from another (not the bookkeeping, and the key only as a fingerprint)."""
-        import hashlib
         d = {k: v for k, v in self.s.to_dict(with_key=False).items() if k not in self.CHOICE_SKIP}
         d["key"] = hashlib.sha256(("none" if self.s.no_key and not self.s.api_key else self.s.api_key or "").encode("utf-8")).hexdigest()[:16]
         return json.loads(json.dumps(d, sort_keys=True))
