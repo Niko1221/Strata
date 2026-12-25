@@ -118,7 +118,7 @@ add_library(strata_inkling_core STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx512_gate.cpp
   ${_ink_engine_root}/src/platform/vram_guard.cpp
 )
-option(STRATA_INK_EXPERIMENTAL_FV51 "Build experimental FV51 inspection and projection primitives" OFF)
+option(STRATA_INK_EXPERIMENTAL_FV51 "Build the FV51 (Neutrino-2) native source adapter; the path itself stays opt-in at run time (STRATA_INK_EXPERIMENTAL_FV51=1), the Inkling-2-Mini default is unchanged" ON)
 if(STRATA_INK_EXPERIMENTAL_FV51)
   target_sources(strata_inkling_core PRIVATE ink_fv51_directory.cpp ink_fv51_host.cpp ink_fv51_source.cpp)
 endif()
