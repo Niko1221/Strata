@@ -395,7 +395,7 @@ struct DeviceWorkspace {
     float* logits = nullptr;    // [max_logit_rows, V]
     int32_t* argmax_ids = nullptr; // [max_logit_rows]
     kernels::DraftCand* topk_part = nullptr; // 2-stage argmax & topk16 scratch
-    uint8_t* topk_part_cnt = nullptr;        // [15 * 16] valid candidate counts per topk16 split
+    uint8_t* topk_part_cnt = nullptr;        // [rows * splits] valid candidate counts
     int* d_pos = nullptr;       // [1] device position for CUDA Graph capture
 
     void* q8_1 = nullptr;       // shared activation scratch: Q8_1 / FP16 / BF16 / FP8
@@ -696,6 +696,8 @@ struct GlimmerEngine::Impl {
     bool use_suffix = true;
     bool use_ze_spec = false;
     int draft_offer_k = 15;
+    // Fixed before graph capture. Zero keeps the full 15-row selector.
+    int short_host_rows = 0;
     int tc16_bm_mode = 0;
     bool prof_ops = false;
     bool prof_rounds = false;
@@ -1430,6 +1432,11 @@ struct GlimmerEngine::Impl {
             w.sm_minor = prop.minor;
             w.sm_count = prop.multiProcessorCount;
             w.has_wmma = hip_compat::gcn_has_wmma(prop.gcnArchName);
+            if (model.df_cfg.enabled && model.num_gpus == 1 && parallel_slots == 1 &&
+                opts.host_selector == 1 && model.selector_on_host && (draft_offer_k == 4 || draft_offer_k == 8) &&
+                hip_compat::gcn_starts_with(prop.gcnArchName, "gfx1030")) {
+                short_host_rows = draft_offer_k;
+            }
             const bool is_uma_w = (prop.integrated != 0) || hip_compat::gcn_is_rdna35(prop.gcnArchName);
             w.arch_class = classify_hip_arch(prop.gcnArchName, is_uma_w);
             w.is_uma = (prop.integrated != 0);
@@ -1527,7 +1534,7 @@ struct GlimmerEngine::Impl {
             if (is_tail || is_draft) {
                 w.logits = w.alloc<float>(static_cast<size_t>(max_logit_rows) * static_cast<size_t>(cfg.vocab_size));
                 const size_t topk_elems = std::max<size_t>(
-                    15u * 16u * 16u,
+                    short_host_rows ? size_t(short_host_rows) * 32u * 16u : 15u * 16u * 16u,
                     static_cast<size_t>(max_arg_rows) * 32u);
                 w.topk_part = w.alloc<kernels::DraftCand>(topk_elems);
             }
@@ -1541,7 +1548,7 @@ struct GlimmerEngine::Impl {
                 }
             }
             if (is_draft) {
-                w.topk_part_cnt = w.alloc<uint8_t>(15u * 16u);
+                w.topk_part_cnt = w.alloc<uint8_t>(short_host_rows ? size_t(short_host_rows) * 32u : 15u * 16u);
                 const auto& dc = model.df_cfg;
                 w.taps     = w.alloc<float>(static_cast<size_t>(kMaxChunk) * 5u * static_cast<size_t>(H));
                 w.df_ctx   = w.branch; // aliases Arena B
@@ -3648,15 +3655,16 @@ struct GlimmerEngine::Impl {
             }
         }
 
-        // Score 15 rows against target LM head: fast 4-bit INT8 TC bit-plane Top-16 when available,
-        // else full LM head projection + fused logit epilogue topk16.
+        // Attention, taps and KV still use all 16 rows. Only the final
+        // projections and the left-to-right selector can drop the unused tail.
+        const int rows = short_host_rows ? short_host_rows : 15;
         const bool reuse_lm_q8 = !is_float_qtype(model.output_weight_draft.qtype) &&
                                  !model.output_weight_draft.nvfp4_prepacked && ((H & 31) == 0);
-        project(w, model.output_weight_draft, w.df_norm, w.logits, 15, reuse_lm_q8);
+        project(w, model.output_weight_draft, w.df_norm, w.logits, rows, reuse_lm_q8);
         kernels::launch_logits_epilogue_topk16(
             w.logits, w.topk_part, w.topk_part_cnt, w.df_cands, w.df_cand_cnt,
-            15, cfg.vocab_size, dc.logit_scale, dc.logit_softcap, w.stream);
-        project(w, model.df_sel_hidden, w.df_norm, w.df_gate, 15, false);
+            rows, cfg.vocab_size, dc.logit_scale, dc.logit_softcap, w.stream, short_host_rows != 0);
+        project(w, model.df_sel_hidden, w.df_norm, w.df_gate, rows, false);
         if (gpu_sel_in_graph) {
             kernels::launch_dflash_selector_chain15(
                 reinterpret_cast<const __nv_bfloat16*>(model.df_sel_pred.d_ptr),
@@ -3666,7 +3674,7 @@ struct GlimmerEngine::Impl {
         }
     }
 
-    std::vector<int32_t> draft_propose(int32_t anchor_id, int df_pos) {
+    std::vector<int32_t> draft_propose(int32_t anchor_id, int df_pos, bool need_q) {
         const auto& dc = model.df_cfg;
         const int M = dc.block_size; // 16
         const int H = dc.n_embd;
@@ -3710,38 +3718,44 @@ struct GlimmerEngine::Impl {
         }
 
         if (model.selector_on_host && host_selector.ready()) {
-            // Host-RAM rank-256 chain selector (~17 KiB D2H, ~1 KiB H2D, saves ~197.3 MiB VRAM!).
+            const int rows = short_host_rows ? short_host_rows : M - 1;
+            const size_t count = static_cast<size_t>(rows);
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                h_df_cands.get(), w.df_cands, 15u * 16u * sizeof(kernels::DraftCand),
+                h_df_cands.get(), w.df_cands, count * 16u * sizeof(kernels::DraftCand),
                 cudaMemcpyDeviceToHost, w.stream));
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                h_df_cand_cnt.get(), w.df_cand_cnt, 15u * sizeof(uint8_t),
+                h_df_cand_cnt.get(), w.df_cand_cnt, count * sizeof(uint8_t),
                 cudaMemcpyDeviceToHost, w.stream));
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                h_df_gate.get(), w.df_gate, 15u * static_cast<size_t>(dc.selector_rank) * sizeof(float),
+                h_df_gate.get(), w.df_gate, count * static_cast<size_t>(dc.selector_rank) * sizeof(float),
                 cudaMemcpyDeviceToHost, w.stream));
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
 
-            host_selector.select_chain15(
+            host_selector.select_chain(
                 h_df_cands.get(), h_df_gate.get(),
-                h_df_ids_sel.get(), h_df_cand_q_sel.get(),
-                anchor_id, h_df_cand_cnt.get());
+                h_df_ids_sel.get(), (short_host_rows && !need_q) ? nullptr : h_df_cand_q_sel.get(),
+                anchor_id, h_df_cand_cnt.get(), rows);
+
+            // Greedy compares host IDs. Exp-race uploads its own verified
+            // prefix. Only rejection sampling consumes the proposal rows.
+            if (short_host_rows && !need_q)
+                return std::vector<int32_t>(h_df_ids_sel.get(), h_df_ids_sel.get() + count + 1);
 
             const int td = model.num_gpus - 1;
             auto& tw = ws[td];
             GLIMMER_CUDA_CHECK(cudaSetDevice(td));
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                tw.df_ids, h_df_ids_sel.get(), static_cast<size_t>(M) * sizeof(int32_t),
+                tw.df_ids, h_df_ids_sel.get(), (count + 1) * sizeof(int32_t),
                 cudaMemcpyHostToDevice, tw.stream));
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                tw.df_cand_q, h_df_cand_q_sel.get(), 15u * 16u * sizeof(float),
+                tw.df_cand_q, h_df_cand_q_sel.get(), count * 16u * sizeof(float),
                 cudaMemcpyHostToDevice, tw.stream));
             if (model.num_gpus == 2 && model.draft_device != td) {
                 GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                    tw.df_cands, h_df_cands.get(), 15u * 16u * sizeof(kernels::DraftCand),
+                    tw.df_cands, h_df_cands.get(), count * 16u * sizeof(kernels::DraftCand),
                     cudaMemcpyHostToDevice, tw.stream));
             }
-            return std::vector<int32_t>(h_df_ids_sel.get(), h_df_ids_sel.get() + M);
+            return std::vector<int32_t>(h_df_ids_sel.get(), h_df_ids_sel.get() + count + 1);
         }
 
         // GPU-resident selector already executed inside draft_propose_body / graph_draft!
@@ -5366,7 +5380,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 }
             }
             if (!from_suffix) {
-                draft_ids = impl_->draft_propose(tok, pos);
+                draft_ids = impl_->draft_propose(tok, pos, opts.temperature > 0.0f && !impl_->use_ze_spec);
                 if (static_cast<int>(draft_ids.size()) > df_verify_w) {
                     draft_ids.resize(static_cast<size_t>(df_verify_w));
                 }

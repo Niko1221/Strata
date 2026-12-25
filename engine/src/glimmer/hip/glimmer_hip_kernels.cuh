@@ -7053,10 +7053,83 @@ __global__ void __launch_bounds__(256) k_logits_epilogue_topk16(
     }
 }
 
+// Adapt NoTensorStrata's register-resident partial top-k to Glimmer's
+// scaled, soft-capped scores. Preserve the smaller-ID tie break and
+// distinguish valid -infinity from padding and NaNs.
+__device__ __forceinline__ void draft_wave_best(float& score, int& id, int first) {
+#pragma unroll
+    for (int step = first; step; step >>= 1) {
+        const float other = __shfl_xor_sync(0xffffffffu, score, step);
+        const int idx = __shfl_xor_sync(0xffffffffu, id, step);
+        if (other > score || (other == score && idx < id)) {
+            score = other;
+            id = idx;
+        }
+    }
+}
+
+template<int ITEMS>
+__global__ void __launch_bounds__(256) draft_top16_w32(
+    const float* logits, DraftCand* part, uint8_t* counts, int vocab, float scale, float cap) {
+    constexpr int invalid = 0x7fffffff;
+    const int tid = threadIdx.x, row = blockIdx.y, slice = blockIdx.x;
+    const int off = (row * 32 + slice);
+    const int base = slice * (256 * ITEMS);
+    __shared__ DraftCand best[8];
+    __shared__ int winner;
+    float values[ITEMS];
+#pragma unroll
+    for (int j = 0; j < ITEMS; ++j) {
+        const int id = base + tid + 256*j;
+        values[j] = id < vocab ? glimmer_logit_epilogue(logits[size_t(row)*vocab + id], scale, cap) : NAN;
+    }
+    int count = 0;
+    for (int k = 0; k < 16; ++k) {
+        float v = -INFINITY;
+        int idx = invalid;
+#pragma unroll
+        for (int j = 0; j < ITEMS; ++j) {
+            const int id = base + tid + j * 256;
+            if (values[j] > v || (values[j] == v && id < idx)) {
+                v = values[j];
+                idx = id;
+            }
+        }
+        draft_wave_best(v, idx, 16);
+        if ((tid & 31) == 0) best[tid >> 5] = {v, idx};
+        __syncthreads();
+        if (tid < 32) {
+            v = tid < 8 ? best[tid].score : -INFINITY;
+            idx = tid < 8 ? best[tid].id : invalid;
+            draft_wave_best(v, idx, 4);
+            if (!tid) {
+                winner = idx;
+                part[off * 16 + k] = {v, idx == invalid ? 0 : idx};
+                count += idx != invalid;
+            }
+        }
+        __syncthreads();
+        const int drop = winner;
+#pragma unroll
+        for (int j = 0; j < ITEMS; ++j)
+            if (drop == base + tid + j * 256) values[j] = NAN;
+    }
+    if (!tid) counts[off] = uint8_t(count);
+}
+
 inline void launch_logits_epilogue_topk16(
     const float* raw_logits, DraftCand* part_scratch, uint8_t* part_cnt_scratch,
     DraftCand* out_cands, uint8_t* out_cnt,
-    int T, int vocab, float logit_scale, float logit_softcap, cudaStream_t stream) {
+    int T, int vocab, float logit_scale, float logit_softcap, cudaStream_t stream, bool wave32 = false) {
+    if (wave32 && part_scratch && part_cnt_scratch && vocab <= 262144) {
+        const dim3 grid(32, unsigned(T));
+        if (vocab <= 131072)
+            draft_top16_w32<16><<<grid, 256, 0, stream>>>(raw_logits, part_scratch, part_cnt_scratch, vocab, logit_scale, logit_softcap);
+        else
+            draft_top16_w32<32><<<grid, 256, 0, stream>>>(raw_logits, part_scratch, part_cnt_scratch, vocab, logit_scale, logit_softcap);
+        k_topk16_s2<<<unsigned(T), 32, 0, stream>>>(part_scratch, part_cnt_scratch, out_cands, 32, vocab, out_cnt);
+        return;
+    }
     if ((vocab & 3) == 0 && part_scratch != nullptr && part_cnt_scratch != nullptr) {
         constexpr int kSplits = 16;
         k_logits_epilogue_topk16_s1<<<dim3(kSplits, static_cast<unsigned>(T)), 256, 0, stream>>>(
