@@ -3587,12 +3587,13 @@ k_glimmer_gemv_triple_homo_q8_1(const uint8_t* __restrict__ W_q,
 
 // Standard large/medium-N direct Q8_1 GEMV (SWIGLU_UP=false) and specialized mixed-QT SwiGLU up pass
 // (SWIGLU_UP=true: reads gate g from Y, writes SiLU(g) * up back to Y). Zero megakernel, 0 spills!
-template <NcQuantType QT, int NC, int R, int WPB = 4, bool SWIGLU_UP = false>
+template <NcQuantType QT, int NC, int R, int WPB = 4, bool SWIGLU_UP = false, bool FullTile = false>
 __global__ void __launch_bounds__(WPB * 32, 2)
 k_glimmer_gemv_q8_1(const uint8_t* __restrict__ W,
                     const Q81Block* X,
                     float* Y,
-                    int T, int N, int K) {
+                    int tokens, int N, int K) {
+    const int T = FullTile ? NC : tokens;
     __shared__ IqSmemLayout<QT> s_iq;
     iq_stage_smem<QT>(s_iq, static_cast<int>(threadIdx.x), WPB * 32);
     pdl::wait();
@@ -3861,10 +3862,63 @@ k_glimmer_ffn_swiglu_up_q81(const uint8_t* __restrict__ W_up,
     }
 }
 
+// One weight read serves a complete verification block. Narrow projections
+// use the same split-K policy as the single-token kernels.
+template <NcQuantType QT, int WIDTH, int WARPS>
+void launch_wide_split(const uint8_t* w, const Q81Block* x, float* y,
+                       int t, int n, int k, cudaStream_t stream) {
+    if constexpr (iq_has_large_smem_ct<QT>()) {
+        pdl::launch(k_glimmer_gemv_q8_1_ksplit_ldg<QT, WIDTH, WARPS, false>,
+                    dim3(n), dim3(32 * WARPS), 0, stream, w, x, y, t, n, k);
+    } else {
+        pdl::launch(k_glimmer_gemv_q8_1_ksplit<QT, WIDTH, WARPS, false>,
+                    dim3(n), dim3(32 * WARPS), 0, stream, w, x, y, t, n, k);
+    }
+}
+
+template <NcQuantType QT, int WIDTH>
+void launch_wide_dp4a(const uint8_t* w, const Q81Block* x, float* y,
+                      int t, int n, int k, cudaStream_t stream) {
+    if (n <= 512 && k >= 1024) {
+        launch_wide_split<QT, WIDTH, 8>(w, x, y, t, n, k, stream);
+    } else if (n <= 1024 && k >= 1024) {
+        launch_wide_split<QT, WIDTH, 4>(w, x, y, t, n, k, stream);
+    } else {
+        constexpr int rows = WIDTH == 5 ? 2 : 1;
+        constexpr int block_rows = 4 * rows;
+        // The five-column bucket covers exactly four or five tokens. Make
+        // the live count constant inside the dot loop, including a tail
+        // after a 16-token tile. Never read a fifth activation for T=4.
+        if constexpr (WIDTH == 5) {
+            const dim3 grid((n + block_rows - 1) / block_rows);
+            if (t == 4)
+                pdl::launch(k_glimmer_gemv_q8_1<QT, 4, rows, 4, false, true>,
+                            grid, dim3(128), 0, stream, w, x, y, 4, n, k);
+            else
+                pdl::launch(k_glimmer_gemv_q8_1<QT, 5, rows, 4, false, true>,
+                            grid, dim3(128), 0, stream, w, x, y, 5, n, k);
+            return;
+        }
+        pdl::launch(k_glimmer_gemv_q8_1<QT, WIDTH, rows, 4, false>,
+                    dim3((n + block_rows - 1) / block_rows), dim3(128), 0, stream, w, x, y, t, n, k);
+    }
+}
+
 template <NcQuantType QT, bool SWIGLU_UP = false>
 void launch_glimmer_gemv_q8_1_t(const uint8_t* W, const Q81Block* X, float* Y,
-                                int T, int N, int K, cudaStream_t stream) {
+                                int T, int N, int K, cudaStream_t stream, bool wide = false) {
     const int nb32 = K >> 5;
+    if constexpr (!SWIGLU_UP) {
+        while (wide && T >= 4) {
+            const int tc = T < 16 ? T : 16;
+            if (tc <= 5)      launch_wide_dp4a<QT, 5>(W, X, Y, tc, N, K, stream);
+            else if (tc <= 9) launch_wide_dp4a<QT, 9>(W, X, Y, tc, N, K, stream);
+            else              launch_wide_dp4a<QT, 16>(W, X, Y, tc, N, K, stream);
+            X += static_cast<size_t>(tc) * nb32;
+            Y += static_cast<size_t>(tc) * N;
+            T -= tc;
+        }
+    }
     for (int t0 = 0; t0 < T; t0 += 3) {
         const int tc = (T - t0 < 3) ? (T - t0) : 3;
         const Q81Block* xt = X + static_cast<size_t>(t0) * nb32;
@@ -5748,7 +5802,7 @@ void glimmer_quantize_q8_1(const float* x_f32, void* x_q8_1, int K, int T, cudaS
     } while (0)
 
 bool glimmer_gemv_q8_1(int qtype, const void* W, const void* X_q8_1, float* Y_f32,
-                       int K, int N, int T, cudaStream_t stream) {
+                       int K, int N, int T, cudaStream_t stream, bool wide) {
     if (!W || !X_q8_1 || !Y_f32 || K <= 0 || N <= 0 || T <= 0) {
         std::fprintf(stderr, "[glimmer][q8_1] ERROR: invalid args qtype=%d K=%d N=%d T=%d\n", qtype, K, N, T);
         return false;
@@ -5765,7 +5819,7 @@ bool glimmer_gemv_q8_1(int qtype, const void* W, const void* X_q8_1, float* Y_f3
     }
     const auto* w = static_cast<const uint8_t*>(W);
     const auto* x = static_cast<const strata::nemochonk::detail::Q81Block*>(X_q8_1);
-    GLIMMER_Q81_DISPATCH(qt, strata::nemochonk::detail::launch_glimmer_gemv_q8_1_t<kQT, false>(w, x, Y_f32, T, N, K, stream));
+    GLIMMER_Q81_DISPATCH(qt, strata::nemochonk::detail::launch_glimmer_gemv_q8_1_t<kQT, false>(w, x, Y_f32, T, N, K, stream, wide));
     return cudaGetLastError() == cudaSuccess;
 }
 
