@@ -112,8 +112,9 @@ inline bool card_ok(int dev) {
     if (cache[dev].compare_exchange_strong(exp, ok ? 1 : 2, std::memory_order_acq_rel)) {
         if (!ok && kqp_cuda_request().explicit_req) {
             std::fprintf(stderr,
-                         "strata: STRATA_KQP_CUDA refused on device %d (%s, sm_%d%d, %d SMs, %.1f GiB, %d B opt-in smem, %s): "
-                         "requires discrete CUDA sm_86 / sm_89 / sm_120 (>=%d SMs, >=7 GiB, >=96 KiB smem)\n",
+                         "strata: STRATA_KQP_CUDA skipped on device %d (%s, sm_%d%d, %d SMs, %.1f GiB, %d B opt-in smem, %s): "
+                         "fast K-quant prefill requires discrete CUDA sm_86 / sm_89 / sm_120 (>=%d SMs, >=7 GiB, >=96 KiB smem); "
+                         "using standard prompt kernels instead (non-fatal)\n",
                          dev, got ? p.name : "?", maj, min, got ? p.multiProcessorCount : 0,
                          got ? static_cast<double>(p.totalGlobalMem) / static_cast<double>(kKqpCudaGiB) : 0.0,
                          eff_optin, got && p.integrated ? "integrated" : "discrete", kKqpCudaMinSMs);

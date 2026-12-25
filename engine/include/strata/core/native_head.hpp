@@ -24,6 +24,8 @@ public:
     NativeHead& operator=(const NativeHead&) = delete;
 
     bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err, int peer_device = -1);
+    /// Hint runtime max verify window rows before load() so bit-plane scratch avoids wide overhead on narrow runs.
+    void set_max_rows(int rows) { max_rows_ = rows; }
     void unload();
     /// Moves the loaded weights from VRAM to mapped pinned host memory (a card too short for it: every logits row then reads them over PCIe).  False: not loaded, already
     /// on the host, or a repacked layout that stays in VRAM.
@@ -72,6 +74,7 @@ private:
     mutable uint64_t bitplane_gen_ = 0;
     uint64_t bytes_ = 0;
     int n_in_ = 0, n_out_ = 0;
+    int max_rows_ = 0;
     int type_ = -1;
     int device_ = -1;
     int peer_device_ = -1;

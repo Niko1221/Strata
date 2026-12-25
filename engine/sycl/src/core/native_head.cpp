@@ -225,28 +225,30 @@ bool NativeEmbed::load(const std::vector<std::string> &shards, int64_t n_embd,
             if (DPCT_CHECK_ERROR(d = (void *)strata::malloc_device_guarded(
                                      bytes_, dpct::get_in_order_queue())) !=
                     0 ||
-                /*
-                DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-                assuming in the original code the source host memory is pageable
-                memory. If the memory is not pageable, call wait() on event
-                return by memcpy API to ensure synchronization behavior.
-                */
                 DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(
                     d, gguf.tensor_data(*t), bytes_).wait()) != 0) {
                 if (d) sycl::free(d, dpct::get_in_order_queue());
-                /*
-                DPCT1026: The call to cudaGetLastError was removed because
-                this functionality is redundant in SYCL.
-                */
-                err = "native embedding: cannot pin " +
-                      std::to_string(bytes_ >> 20) +
-                      " MiB, nor place it in VRAM";
-                return false;
+                // #11614: when direct VRAM placement was tried first (want_vram) and failed, fall back to
+                // pinned host USM before failing startup.
+                if (want_vram && DPCT_CHECK_ERROR(host_ = (void *)sycl::malloc_host(
+                                     bytes_, dpct::get_in_order_queue())) == 0 && host_ != nullptr) {
+                    std::memcpy(host_, gguf.tensor_data(*t), bytes_);
+                    dev_ = host_;
+                    std::fprintf(stderr, "strata: native embedding: VRAM placement failed, kept in pinned host memory (%llu MiB)\n",
+                                 (unsigned long long) (bytes_ >> 20));
+                } else {
+                    host_ = nullptr;
+                    err = "native embedding: cannot pin " +
+                          std::to_string(bytes_ >> 20) +
+                          " MiB, nor place it in VRAM";
+                    return false;
+                }
+            } else {
+                std::fprintf(stderr, "strata: native embedding: %s (%llu MiB in VRAM)\n",
+                             want_vram ? "placed directly in VRAM" : "cannot pin, kept in VRAM instead",
+                             (unsigned long long) (bytes_ >> 20));
+                dev_ = d;
             }
-            std::fprintf(stderr, "strata: native embedding: %s (%llu MiB in VRAM)\n",
-                         want_vram ? "placed directly in VRAM" : "cannot pin, kept in VRAM instead",
-                         (unsigned long long) (bytes_ >> 20));
-            dev_ = d;
         } else {
             std::memcpy(host_, gguf.tensor_data(*t), bytes_);
             void* d = nullptr;

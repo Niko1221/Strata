@@ -328,6 +328,22 @@ struct State {
     bool failed = false;
     bool logged = false;
 
+    // Shared (x_fp8, x_sf) + tail (tx_fp8, tx_sf) cache keyed by (X, x_is_bf16, T, K, x_epoch, s)
+    // within a single HC step (0 extra VRAM, invalidated at HC boundaries / set_stream / rebind).
+    const uint16_t* x_cache_ptr = nullptr;
+    bool x_cache_bf16 = false;
+    int64_t x_cache_T = 0;
+    int64_t x_cache_K = 0;
+    uint64_t x_cache_epoch = 0;
+    cudaStream_t x_cache_stream = nullptr;
+    bool x_cache_has_tail = false;
+
+    void invalidate_x() {
+        x_cache_ptr = nullptr;
+        x_cache_epoch = 0;
+        x_cache_has_tail = false;
+    }
+
     ~State() {
         if (slab) cudaFree(slab);
         if (x_fp8) cudaFree(x_fp8);
@@ -526,7 +542,8 @@ struct State {
 
     bool run_16(const uint16_t* X, bool x_is_bf16, const void* w_key, int w_type, const uint16_t* w16_ready,
                 bool w_is_bf16, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta, cudaStream_t s,
-                bool (*dequant_fn)(void*, uint16_t*), void* dequant_ctx, uint16_t* dequant_buf) {
+                bool (*dequant_fn)(void*, uint16_t*), void* dequant_ctx, uint16_t* dequant_buf,
+                uint64_t x_epoch = 0) {
         // Default N >= 1024 across all geometries: N=256 (hc_down) is slower in MXFP8 and hurts KL.
         static const int64_t min_n = [] {
             const char* v = std::getenv("STRATA_PF_MXFP8_MIN_N");
@@ -544,6 +561,10 @@ struct State {
         static const bool n512_q86_on = [] {
             const char* v = std::getenv("STRATA_PF_MXFP8_N512");
             return v != nullptr && v[0] == '1';
+        }();
+        static const bool xcache_on = [] {
+            const char* v = std::getenv("STRATA_PF_MXFP8_XCACHE");
+            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
         }();
         uint8_t* p_wfp8 = nullptr;
         uint8_t* p_wsf = nullptr;
@@ -564,11 +585,19 @@ struct State {
         const int t_pad = (int) ((T_al + 127) & ~127);
         const int n_pad = (int) ((N + 127) & ~127);
 
-        if (!grow_buf(x_fp8, x_fp8_cap, (size_t) T_al * (size_t) K) ||
-            !grow_buf(x_sf, x_sf_cap, (size_t) t_pad * (size_t) kb_pad)) {
-            return false;
+        const bool use_xcache = xcache_on && x_epoch != 0;
+        const bool x_hit = use_xcache && x_cache_ptr == X && x_cache_bf16 == x_is_bf16 &&
+                           x_cache_T == T && x_cache_K == K && x_cache_epoch == x_epoch &&
+                           x_cache_stream == s && x_fp8 != nullptr && x_sf != nullptr &&
+                           (T_rem == 0 || (x_cache_has_tail && tx_fp8 != nullptr && tx_sf != nullptr));
+        if (!x_hit) {
+            invalidate_x();
+            if (!grow_buf(x_fp8, x_fp8_cap, (size_t) T_al * (size_t) K) ||
+                !grow_buf(x_sf, x_sf_cap, (size_t) t_pad * (size_t) kb_pad)) {
+                return false;
+            }
+            if (!quantize_16(X, x_is_bf16, (int) T_al, (int) T_al, (int) K, x_fp8, x_sf, s)) return false;
         }
-        if (!quantize_16(X, x_is_bf16, (int) T_al, (int) T_al, (int) K, x_fp8, x_sf, s)) return false;
 
         if (!hit) {
             const size_t fp8_bytes = (size_t) N * (size_t) K;
@@ -598,14 +627,25 @@ struct State {
         // Compute T_rem (1..15) tail into scratch ty_buf BEFORE mutating Y so any OOM/heuristic failure falls back cleanly even when beta != 0.
         float* ty_f = nullptr;
         if (T_rem > 0) {
-            if (!grow_buf(tx_fp8, tx_fp8_cap, (size_t) 16 * (size_t) K) ||
-                !grow_buf(tx_sf, tx_sf_cap, (size_t) 128 * (size_t) kb_pad) ||
-                !grow_buf(ty_buf, ty_buf_cap, (size_t) 16 * (size_t) N * sizeof(float))) {
-                return false;
+            if (!grow_buf(ty_buf, ty_buf_cap, (size_t) 16 * (size_t) N * sizeof(float))) return false;
+            if (!x_hit) {
+                if (!grow_buf(tx_fp8, tx_fp8_cap, (size_t) 16 * (size_t) K) ||
+                    !grow_buf(tx_sf, tx_sf_cap, (size_t) 128 * (size_t) kb_pad)) {
+                    return false;
+                }
+                if (!quantize_16(X + T_al * K, x_is_bf16, (int) T_rem, 16, (int) K, tx_fp8, tx_sf, s)) return false;
             }
-            if (!quantize_16(X + T_al * K, x_is_bf16, (int) T_rem, 16, (int) K, tx_fp8, tx_sf, s)) return false;
             ty_f = reinterpret_cast<float*>(ty_buf);
             if (!matmul_fp8(p_wfp8, p_wsf, tx_fp8, tx_sf, ty_f, (int) N, 16, (int) K, (int) N, 0.0f, s)) return false;
+        }
+        if (!x_hit && use_xcache) {
+            x_cache_ptr = X;
+            x_cache_bf16 = x_is_bf16;
+            x_cache_T = T;
+            x_cache_K = K;
+            x_cache_epoch = x_epoch;
+            x_cache_stream = s;
+            x_cache_has_tail = (T_rem > 0);
         }
         if (!matmul_fp8(p_wfp8, p_wsf, x_fp8, x_sf, Y, (int) N, (int) T_al, (int) K, ldc, beta, s)) {
             return false;

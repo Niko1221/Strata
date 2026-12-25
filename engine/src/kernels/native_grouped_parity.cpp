@@ -610,6 +610,844 @@ void check_moe_sh9(cudaStream_t s, std::mt19937& rng, bool do_bench) {
 }
 #endif
 
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+void check_nvfp4_wide_tc(cudaStream_t s, std::mt19937& rng, bool do_bench) {
+    {
+        int dev = 0, maj = 0, mnr = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            const int cc = strata::cc_of(maj, mnr);
+            if (cc < 80) {
+                std::printf("SKIP nvfp4_wide_tc: requires sm_80+ (this device: sm_%d)\n", cc);
+                return;
+            }
+        }
+    }
+    if (!k::native_expert_supported(40, 40, 2048, 512) || !k::native_expert_supported(40, 40, 2560, 640)) {
+        std::printf("SKIP nvfp4_wide_tc: NVFP4 grouped experts not built\n");
+        return;
+    }
+
+    auto set_env = [](const char* key, const char* val) {
+#if defined(_WIN32)
+        _putenv_s(key, val ? val : "");
+#else
+        if (val) setenv(key, val, 1);
+        else unsetenv(key);
+#endif
+    };
+    auto save_env = [](const char* key) -> std::pair<bool, std::string> {
+        const char* v = std::getenv(key);
+        return {v != nullptr, v ? std::string(v) : std::string()};
+    };
+    const auto prev_wide = save_env("STRATA_NVFP4_DEC_WIDE_TC");
+    const auto prev_fast = save_env("STRATA_IQ_NVFP4_FAST_UNPACK");
+    const auto prev_gud  = save_env("STRATA_IQ_NVFP4_FUSED_GUD");
+    const auto prev_sm   = save_env("STRATA_NVFP4_DEC_SM120");
+    auto restore_all = [&] {
+        set_env("STRATA_NVFP4_DEC_WIDE_TC",   prev_wide.first ? prev_wide.second.c_str() : nullptr);
+        set_env("STRATA_IQ_NVFP4_FAST_UNPACK", prev_fast.first ? prev_fast.second.c_str() : nullptr);
+        set_env("STRATA_IQ_NVFP4_FUSED_GUD",   prev_gud.first  ? prev_gud.second.c_str()  : nullptr);
+        set_env("STRATA_NVFP4_DEC_SM120",      prev_sm.first   ? prev_sm.second.c_str()   : nullptr);
+    };
+
+    // Bounded observable-op parity (rel_err <= 1e-5) vs baseline Split<40> / native_expert_grouped
+    // across T = 9, 12, 16, 32, 48, 64 (plus T = 8 fallback), (2048, 512) and (2560, 640), sparse & skewed
+    // expert groupings, empty groups, strided grid_groups, and CUDA Graph capture/replay.
+    struct Shape {
+        int64_t H, FF;
+        int K;
+    };
+    const Shape shapes[] = {{2048, 512, 8}, {2560, 640, 10}};
+    constexpr double kRelTol = 1e-5;
+    int total_cases = 0, bad_cases = 0;
+
+    for (const Shape& sh : shapes) {
+        const k::NativeExpertLayout L = k::native_expert_layout(40, 40, sh.H, sh.FF);
+        const size_t slot = (L.bytes + 255u) & ~size_t(255);
+        constexpr int kMaxT = 64;
+        const int max_cap = kMaxT * sh.K;
+        const int n_blobs = 24;
+
+        uint8_t* d_blobs = dalloc<uint8_t>(slot * static_cast<size_t>(n_blobs));
+        {
+            std::uniform_int_distribution<int> byte_d(0, 255), sc_d(24, 72);
+            std::vector<uint8_t> hb(L.bytes);
+            for (int b = 0; b < n_blobs; ++b) {
+                const size_t nblk = L.tail_off / 36u;
+                for (size_t i = 0; i < nblk; ++i) {
+                    for (int q = 0; q < 4; ++q) {
+                        uint8_t sc = static_cast<uint8_t>(sc_d(rng));
+                        if (((i + static_cast<size_t>(q)) & 63u) == 0u) sc = 0x00u;
+                        else if (((i + static_cast<size_t>(q)) & 127u) == 1u) sc = 0x7Fu;
+                        else if (((i + static_cast<size_t>(q)) & 255u) == 2u) sc = 0xFFu;
+                        hb[i * 36u + q] = sc;
+                    }
+                    for (int q = 4; q < 36; ++q) hb[i * 36u + q] = static_cast<uint8_t>(byte_d(rng));
+                }
+                const float tail[4] = {
+                    (b & 1) ? 0.014f : 0.017f,
+                    (b & 2) ? 0.016f : 0.012f,
+                    (1 + (b & 3)) * 0.00025f,
+                    0.0f
+                };
+                std::memcpy(hb.data() + L.tail_off, tail, sizeof tail);
+                ck(cudaMemcpy(d_blobs + slot * static_cast<size_t>(b), hb.data(), L.bytes, cudaMemcpyHostToDevice), "nvtc blob");
+            }
+        }
+
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> hx(static_cast<size_t>(kMaxT) * static_cast<size_t>(sh.H));
+        for (float& v : hx) v = nd(rng);
+        float* d_xf = dalloc<float>(hx.size());
+        ck(cudaMemcpy(d_xf, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "nvtc x");
+        uint8_t* d_xq = dalloc<uint8_t>(static_cast<size_t>(kMaxT) * static_cast<size_t>(sh.H / 32) * 36u);
+        k::quantize_q8_1_rows(d_xf, kMaxT, sh.H, d_xq, s);
+        ck(cudaStreamSynchronize(s), "nvtc quant");
+        cudaFree(d_xf);
+
+        const size_t scr_bytes = k::native_expert_scratch_bytes(max_cap, sh.FF);
+        uint8_t* d_scr = dalloc<uint8_t>(scr_bytes);
+        const size_t max_out_floats = static_cast<size_t>(max_cap) * static_cast<size_t>(sh.H);
+        float* d_out_ref = dalloc<float>(max_out_floats);
+        float* d_out_got = dalloc<float>(max_out_floats);
+        unsigned long long* d_ptr = dalloc<unsigned long long>(static_cast<size_t>(max_cap));
+        int32_t* d_start = dalloc<int32_t>(static_cast<size_t>(max_cap + 1));
+        int32_t* d_ng = dalloc<int32_t>(1);
+        int32_t* d_dst = dalloc<int32_t>(static_cast<size_t>(max_cap));
+        int32_t* d_tok = dalloc<int32_t>(static_cast<size_t>(max_cap));
+
+        auto run_case = [&](int T, const char* tag, const std::vector<int>& sizes, int base,
+                            int64_t gy, bool use_graph, bool fast_unpack) {
+            const int cap = T * sh.K;
+            const int ng = static_cast<int>(sizes.size());
+            std::vector<unsigned long long> hp(static_cast<size_t>(std::max(ng, 1)), 0ull);
+            std::vector<int32_t> hs(static_cast<size_t>(ng + 1), base);
+            for (int g = 0; g < ng; ++g) {
+                hp[g] = reinterpret_cast<unsigned long long>(d_blobs + slot * static_cast<size_t>(g % n_blobs));
+                hs[g + 1] = hs[g] + sizes[g];
+            }
+            if (hs.back() > cap) {
+                std::fprintf(stderr, "nvfp4_wide_tc internal error: %d > cap %d\n", hs.back(), cap);
+                std::exit(2);
+            }
+            std::vector<int32_t> hdst(static_cast<size_t>(cap)), htok(static_cast<size_t>(cap));
+            std::iota(hdst.begin(), hdst.end(), 0);
+            std::shuffle(hdst.begin(), hdst.end(), rng);
+            std::uniform_int_distribution<int> tk_d(0, T - 1);
+            for (int e = 0; e < cap; ++e) htok[e] = tk_d(rng);
+
+            if (ng > 0) ck(cudaMemcpy(d_ptr, hp.data(), static_cast<size_t>(ng) * 8u, cudaMemcpyHostToDevice), "nvtc ptr");
+            ck(cudaMemcpy(d_start, hs.data(), static_cast<size_t>(ng + 1) * 4u, cudaMemcpyHostToDevice), "nvtc start");
+            ck(cudaMemcpy(d_ng, &ng, 4u, cudaMemcpyHostToDevice), "nvtc ng");
+            ck(cudaMemcpy(d_dst, hdst.data(), static_cast<size_t>(cap) * 4u, cudaMemcpyHostToDevice), "nvtc dst");
+            ck(cudaMemcpy(d_tok, htok.data(), static_cast<size_t>(cap) * 4u, cudaMemcpyHostToDevice), "nvtc tok");
+
+            const size_t out_n = static_cast<size_t>(cap) * static_cast<size_t>(sh.H);
+            const size_t call_scr = k::native_expert_scratch_bytes(cap, sh.FF);
+
+            // Baseline: standard Split<40> / native_expert_grouped (wide TC disabled)
+            set_env("STRATA_NVFP4_DEC_WIDE_TC", "0");
+            set_env("STRATA_IQ_NVFP4_FAST_UNPACK", "0");
+            set_env("STRATA_IQ_NVFP4_FUSED_GUD", "0");
+            set_env("STRATA_NVFP4_DEC_SM120", "0");
+            ck(cudaMemsetAsync(d_out_ref, 0xFF, out_n * 4u, s), "nvtc zref");
+            ck(cudaMemsetAsync(d_scr, 0x00, call_scr, s), "nvtc sref");
+            k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, cap, cap, d_xq, d_scr, d_out_ref, s, gy);
+            ck(cudaStreamSynchronize(s), "nvtc ref sync");
+
+            // Candidate: STRATA_NVFP4_DEC_WIDE_TC=1 (optionally composed with FAST_UNPACK=1 and CUDA Graph)
+            set_env("STRATA_NVFP4_DEC_WIDE_TC", "1");
+            set_env("STRATA_IQ_NVFP4_FAST_UNPACK", fast_unpack ? "1" : "0");
+            ck(cudaMemsetAsync(d_out_got, 0xFF, out_n * 4u, s), "nvtc zgot");
+            ck(cudaMemsetAsync(d_scr, 0x7F, call_scr, s), "nvtc sgot");
+            if (use_graph) {
+                cudaGraph_t gr = nullptr;
+                cudaGraphExec_t ge = nullptr;
+                ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "nvtc cap0");
+                k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, cap, cap, d_xq, d_scr, d_out_got, s, gy);
+                ck(cudaStreamEndCapture(s, &gr), "nvtc cap1");
+                ck(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0), "nvtc inst");
+                ck(cudaGraphDestroy(gr), "nvtc gdes");
+                ck(cudaGraphLaunch(ge, s), "nvtc gln");
+                ck(cudaStreamSynchronize(s), "nvtc gsync");
+                ck(cudaGraphExecDestroy(ge), "nvtc gedes");
+            } else {
+                k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, cap, cap, d_xq, d_scr, d_out_got, s, gy);
+                ck(cudaStreamSynchronize(s), "nvtc got sync");
+            }
+
+            std::vector<uint32_t> r_bits(out_n), g_bits(out_n);
+            ck(cudaMemcpy(r_bits.data(), d_out_ref, out_n * 4u, cudaMemcpyDeviceToHost), "nvtc d2h ref");
+            ck(cudaMemcpy(g_bits.data(), d_out_got, out_n * 4u, cudaMemcpyDeviceToHost), "nvtc d2h got");
+
+            size_t written = 0, mask_err = 0, nonfin = 0, bit_diff = 0;
+            double sum_sq_err = 0.0, sum_sq_ref = 0.0, max_abs = 0.0;
+            for (size_t i = 0; i < out_n; ++i) {
+                const bool r_unw = (r_bits[i] == 0xFFFFFFFFu);
+                const bool g_unw = (g_bits[i] == 0xFFFFFFFFu);
+                if (r_unw != g_unw) { ++mask_err; continue; }
+                if (r_unw) continue;
+                ++written;
+                float a = 0.0f, b = 0.0f;
+                std::memcpy(&a, &r_bits[i], 4u);
+                std::memcpy(&b, &g_bits[i], 4u);
+                if (!std::isfinite(a) || !std::isfinite(b)) { ++nonfin; continue; }
+                if (r_bits[i] != g_bits[i]) ++bit_diff;
+                const double diff = static_cast<double>(b) - static_cast<double>(a);
+                sum_sq_err += diff * diff;
+                sum_sq_ref += static_cast<double>(a) * static_cast<double>(a);
+                max_abs = std::max(max_abs, std::fabs(diff));
+            }
+            const bool expect_empty = (hs.back() == base);
+            const double rel_l2 = (sum_sq_ref > 0.0) ? std::sqrt(sum_sq_err / sum_sq_ref) : 0.0;
+            const double rms_ref = (written > 0) ? std::sqrt(sum_sq_ref / static_cast<double>(written)) : 0.0;
+            const double max_rel = (rms_ref > 0.0) ? (max_abs / rms_ref) : 0.0;
+            const bool ok = (mask_err == 0) && (nonfin == 0) &&
+                            (expect_empty ? (written == 0) : (written > 0 && sum_sq_ref > 0.0)) &&
+                            std::isfinite(rel_l2) && rel_l2 <= kRelTol && max_rel <= kRelTol;
+            ++total_cases;
+            if (!ok) {
+                ++bad_cases;
+                std::printf("  FAIL nvfp4_wide_tc %lldx%lld T=%2d %-12s (ng=%2d ent=%3d gy=%lld graph=%d): "
+                            "rel_l2=%.3e max_rel=%.3e mask_err=%zu nonfin=%zu bit_diff=%zu written=%zu\n",
+                            (long long) sh.H, (long long) sh.FF, T, tag, ng, hs.back() - base, (long long) gy,
+                            (int) use_graph, rel_l2, max_rel, mask_err, nonfin, bit_diff, written);
+            } else {
+                std::printf("  PASS nvfp4_wide_tc %lldx%lld T=%2d %-12s (ng=%2d ent=%3d gy=%lld graph=%d): "
+                            "rel_l2=%.3e max_rel=%.3e bit_diff=%zu\n",
+                            (long long) sh.H, (long long) sh.FF, T, tag, ng, hs.back() - base, (long long) gy,
+                            (int) use_graph, rel_l2, max_rel, bit_diff);
+            }
+        };
+
+        // T = 8 fallback check (must fall back cleanly to Split<40>, 0 bit diffs)
+        run_case(8, "t8_fallback", {8, 6, 5, 4, 3, 2, 2, 1, 1}, 0, 0, false, true);
+
+        // T = 9, 12, 16, 32, 48, 64: sparse, skewed, empty, mixed-empty, strided, and CUDA Graph capture
+        for (int T : {9, 12, 16, 32, 48, 64}) {
+            const int cap = T * sh.K;
+            // 1. Sparse grouping (many cold cnt=1..3 + medium cnt=4..6 groups)
+            {
+                std::vector<int> sparse;
+                int used = 0;
+                int step = 0;
+                while (used < cap && static_cast<int>(sparse.size()) < std::min(cap, 64)) {
+                    const int c = std::min(cap - used, 1 + (step % 5));
+                    sparse.push_back(c);
+                    used += c;
+                    ++step;
+                }
+                run_case(T, "sparse", sparse, 0, 0, false, true);
+            }
+            // 2. Skewed grouping (hot cnt=T, 3T/4, T/2, ..., cold tail, non-zero base offset)
+            {
+                const int base = 3;
+                int rem = cap - base;
+                std::vector<int> skewed;
+                for (int want : {T, std::max(1, T * 3 / 4), std::max(1, T / 2), 9, 5, 4, 2, 1, 1, 1}) {
+                    if (rem <= 0) break;
+                    const int c = std::min(want, rem);
+                    skewed.push_back(c);
+                    rem -= c;
+                }
+                while (rem > 0 && static_cast<int>(skewed.size()) < 48) {
+                    const int c = std::min(rem, 1 + (rem & 1));
+                    skewed.push_back(c);
+                    rem -= c;
+                }
+                run_case(T, "skewed", skewed, base, 0, (T == 16 || T == 64), (T != 12));
+            }
+        }
+        // 3. Empty calls (*n_groups == 0), mixed zero-length groups, and strided grid_groups
+        run_case(16, "empty_all",   {}, 0, 0, false, true);
+        run_case(16, "empty_mixed", {0, 16, 0, 9, 0, 5, 0, 1, 0}, 2, 0, false, true);
+        run_case(16, "strided_gy3", {12, 9, 7, 5, 3, 2, 1, 1}, 0, 3, false, true);
+
+        if (do_bench) {
+            // 40-layer alternating ABBA CUDA Graph timing on T=16 skewed G=50 workload (distinct blobs -> DRAM streaming)
+            const int T = 16;
+            const int cap = T * sh.K;
+            std::vector<int> b_sizes;
+            int used = 0;
+            for (int c : {14, 12, 10, 9, 8, 7, 6, 5, 5, 4, 4, 3, 3, 3}) {
+                if (used + c <= cap) { b_sizes.push_back(c); used += c; }
+            }
+            while (used < cap && static_cast<int>(b_sizes.size()) < 50) {
+                const int c = std::min(cap - used, (static_cast<int>(b_sizes.size()) < 30) ? 2 : 1);
+                b_sizes.push_back(c);
+                used += c;
+            }
+            const int ng = static_cast<int>(b_sizes.size());
+            constexpr int kLayers = 40;
+            uint8_t* d_arena = dalloc<uint8_t>(slot * static_cast<size_t>(kLayers * ng));
+            std::vector<unsigned long long*> l_ptrs(kLayers, nullptr);
+            for (int l = 0; l < kLayers; ++l) {
+                std::vector<unsigned long long> hp(static_cast<size_t>(ng));
+                for (int g = 0; g < ng; ++g) {
+                    uint8_t* dst_b = d_arena + slot * static_cast<size_t>(l * ng + g);
+                    ck(cudaMemcpy(dst_b, d_blobs + slot * static_cast<size_t>((l * ng + g) % n_blobs), L.bytes,
+                                  cudaMemcpyDeviceToDevice), "nvtc arena");
+                    hp[g] = reinterpret_cast<unsigned long long>(dst_b);
+                }
+                l_ptrs[l] = dalloc<unsigned long long>(static_cast<size_t>(ng));
+                ck(cudaMemcpy(l_ptrs[l], hp.data(), static_cast<size_t>(ng) * 8u, cudaMemcpyHostToDevice), "nvtc lp");
+            }
+            std::vector<int32_t> hs(static_cast<size_t>(ng + 1), 0), hdst(static_cast<size_t>(cap)), htok(static_cast<size_t>(cap));
+            for (int g = 0; g < ng; ++g) hs[g + 1] = hs[g] + b_sizes[g];
+            std::iota(hdst.begin(), hdst.end(), 0);
+            for (int e = 0; e < cap; ++e) htok[e] = e % T;
+            ck(cudaMemcpy(d_start, hs.data(), hs.size() * 4u, cudaMemcpyHostToDevice), "nvtc bs");
+            ck(cudaMemcpy(d_ng, &ng, 4u, cudaMemcpyHostToDevice), "nvtc bng");
+            ck(cudaMemcpy(d_dst, hdst.data(), hdst.size() * 4u, cudaMemcpyHostToDevice), "nvtc bd");
+            ck(cudaMemcpy(d_tok, htok.data(), htok.size() * 4u, cudaMemcpyHostToDevice), "nvtc bt");
+
+            auto build_graph = [&](bool wide_on) -> cudaGraphExec_t {
+                set_env("STRATA_NVFP4_DEC_WIDE_TC", wide_on ? "1" : "0");
+                set_env("STRATA_IQ_NVFP4_FAST_UNPACK", "1");
+                set_env("STRATA_IQ_NVFP4_FUSED_GUD", "0");
+                set_env("STRATA_NVFP4_DEC_SM120", "0");
+                cudaGraph_t gr = nullptr;
+                cudaGraphExec_t ge = nullptr;
+                ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "nvtc bcap0");
+                for (int l = 0; l < kLayers; ++l) {
+                    k::native_expert_grouped(L, l_ptrs[l], d_start, d_ng, d_dst, d_tok, cap, cap, d_xq, d_scr, d_out_got, s, 0);
+                }
+                ck(cudaStreamEndCapture(s, &gr), "nvtc bcap1");
+                ck(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0), "nvtc binst");
+                ck(cudaGraphDestroy(gr), "nvtc bgd");
+                return ge;
+            };
+            cudaGraphExec_t ga = build_graph(false);
+            cudaGraphExec_t gb = build_graph(true);
+            cudaEvent_t e0, e1;
+            ck(cudaEventCreate(&e0), "ev0");
+            ck(cudaEventCreate(&e1), "ev1");
+            auto time_ms = [&](cudaGraphExec_t ge) -> float {
+                ck(cudaEventRecord(e0, s), "er0");
+                ck(cudaGraphLaunch(ge, s), "egl");
+                ck(cudaEventRecord(e1, s), "er1");
+                ck(cudaEventSynchronize(e1), "es");
+                float ms = 0.0f;
+                ck(cudaEventElapsedTime(&ms, e0, e1), "ee");
+                return ms;
+            };
+            std::vector<float> ta, tb;
+            for (int it = 0; it < 20; ++it) {
+                const bool a_first = (it & 1) == 0;
+                const float x0 = time_ms(a_first ? ga : gb);
+                const float x1 = time_ms(a_first ? gb : ga);
+                if (it < 6) continue;
+                ta.push_back(a_first ? x0 : x1);
+                tb.push_back(a_first ? x1 : x0);
+            }
+            const float ma = median(ta), mb = median(tb);
+            std::printf("  BENCH nvfp4_wide_tc %lldx%lld T=%d ng=%d ent=%d (40L DRAM): base=%.3f ms/w  wide_tc=%.3f ms/w  delta=%+.1f%% (%.2fx)\n",
+                        (long long) sh.H, (long long) sh.FF, T, ng, used, ma, mb, 100.0f * (mb - ma) / ma, ma / mb);
+            cudaEventDestroy(e0);
+            cudaEventDestroy(e1);
+            ck(cudaGraphExecDestroy(ga), "ga");
+            ck(cudaGraphExecDestroy(gb), "gb");
+            for (auto* p : l_ptrs) cudaFree(p);
+            cudaFree(d_arena);
+        }
+
+        cudaFree(d_blobs); cudaFree(d_xq); cudaFree(d_scr);
+        cudaFree(d_out_ref); cudaFree(d_out_got);
+        cudaFree(d_ptr); cudaFree(d_start); cudaFree(d_ng); cudaFree(d_dst); cudaFree(d_tok);
+    }
+
+    restore_all();
+    std::printf("nvfp4_wide_tc: %d/%d cases passed (observable-op parity rel_err <= %.1e)\n",
+                total_cases - bad_cases, total_cases, kRelTol);
+    g_fail += bad_cases;
+}
+#endif
+
+#if defined(STRATA_Q4_OPT) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && \
+    !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+void check_nvfp4_sh9(cudaStream_t s, std::mt19937& rng, bool do_bench) {
+    {
+        int dev = 0, maj = 0, mnr = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            const int cc = strata::cc_of(maj, mnr);
+            if (cc < 75) {
+                std::printf("SKIP nvfp4_sh9: requires sm_75+ (this device: sm_%d)\n", cc);
+                return;
+            }
+        }
+    }
+    if (!k::native_expert_supported(40, 40, 2048, 512)) {
+        std::printf("SKIP nvfp4_sh9: NVFP4 grouped experts not built\n");
+        return;
+    }
+
+    auto set_env = [](const char* key, const char* val) {
+#if defined(_WIN32)
+        _putenv_s(key, val ? val : "");
+#else
+        if (val) setenv(key, val, 1);
+        else unsetenv(key);
+#endif
+    };
+    auto save_env = [](const char* key) -> std::pair<bool, std::string> {
+        const char* v = std::getenv(key);
+        return {v != nullptr, v ? std::string(v) : std::string()};
+    };
+    const auto prev_nvfp4_sh9 = save_env("STRATA_NVFP4_SH9");
+    const auto prev_moe_sh9   = save_env("STRATA_MOE_SH9");
+    const auto prev_fast      = save_env("STRATA_IQ_NVFP4_FAST_UNPACK");
+    const auto prev_gud       = save_env("STRATA_IQ_NVFP4_FUSED_GUD");
+    const auto prev_wide      = save_env("STRATA_NVFP4_DEC_WIDE_TC");
+    const auto prev_sm120     = save_env("STRATA_NVFP4_DEC_SM120");
+    auto restore_all = [&] {
+        k::native_expert_set_mode(-1, 0);
+        set_env("STRATA_NVFP4_SH9",            prev_nvfp4_sh9.first ? prev_nvfp4_sh9.second.c_str() : nullptr);
+        set_env("STRATA_MOE_SH9",              prev_moe_sh9.first   ? prev_moe_sh9.second.c_str()   : nullptr);
+        set_env("STRATA_IQ_NVFP4_FAST_UNPACK", prev_fast.first      ? prev_fast.second.c_str()      : nullptr);
+        set_env("STRATA_IQ_NVFP4_FUSED_GUD",   prev_gud.first       ? prev_gud.second.c_str()       : nullptr);
+        set_env("STRATA_NVFP4_DEC_WIDE_TC",    prev_wide.first      ? prev_wide.second.c_str()      : nullptr);
+        set_env("STRATA_NVFP4_DEC_SM120",      prev_sm120.first     ? prev_sm120.second.c_str()     : nullptr);
+    };
+
+    k::native_expert_set_mode(8, 0);
+    set_env("STRATA_IQ_NVFP4_FUSED_GUD", "0");
+    set_env("STRATA_NVFP4_DEC_WIDE_TC", "0");
+    set_env("STRATA_NVFP4_DEC_SM120", "0");
+
+    constexpr int n_embd = 2048;
+    constexpr int n_ff   = 512;
+    constexpr int kMaxT  = 16;
+    constexpr int kTopK  = 8;
+    constexpr int kMaxCap = kMaxT * kTopK;   // 128
+
+    // 1. Gating contract: default OFF, opt-in via STRATA_NVFP4_SH9=1 alone, respects STRATA_MOE_SH9=0 override
+    int gate_bad = 0;
+    set_env("STRATA_NVFP4_SH9", "0");
+    set_env("STRATA_MOE_SH9", nullptr);
+    if (k::native_expert_sh9_supported(40, 40, n_embd, n_ff)) {
+        std::printf("  FAIL nvfp4_sh9 gate: supported=true when STRATA_NVFP4_SH9=0\n");
+        ++gate_bad;
+    }
+    set_env("STRATA_MOE_SH9", "1");
+    if (k::native_expert_sh9_supported(40, 40, n_embd, n_ff)) {
+        std::printf("  FAIL nvfp4_sh9 gate: supported=true when STRATA_MOE_SH9=1 but STRATA_NVFP4_SH9=0\n");
+        ++gate_bad;
+    }
+    set_env("STRATA_NVFP4_SH9", "1");
+    set_env("STRATA_MOE_SH9", "0");
+    if (k::native_expert_sh9_enabled()) {
+        std::printf("  FAIL nvfp4_sh9 gate: enabled=true when STRATA_MOE_SH9=0\n");
+        ++gate_bad;
+    }
+    set_env("STRATA_MOE_SH9", nullptr);
+    if (!k::native_expert_sh9_enabled() || !k::native_expert_sh9_supported(40, 40, n_embd, n_ff)) {
+        std::printf("  FAIL nvfp4_sh9 gate: enabled=%d supported=%d when STRATA_NVFP4_SH9=1\n",
+                    (int) k::native_expert_sh9_enabled(), (int) k::native_expert_sh9_supported(40, 40, n_embd, n_ff));
+        ++gate_bad;
+    }
+    if (k::native_expert_sh9_supported(40, 40, 2560, 640) || k::native_expert_sh9_supported(40, 12, n_embd, n_ff)) {
+        std::printf("  FAIL nvfp4_sh9 gate: accepted unsupported shape or mixed type\n");
+        ++gate_bad;
+    }
+    if (gate_bad) {
+        g_fail += gate_bad;
+        restore_all();
+        return;
+    }
+
+    const k::NativeExpertLayout L = k::native_expert_layout(40, 40, n_embd, n_ff);
+    if (L.tail_off == 0) {
+        std::printf("  FAIL nvfp4_sh9: expected nonzero L.tail_off for NVFP4 layout\n");
+        ++g_fail;
+        restore_all();
+        return;
+    }
+    const size_t slot = (L.bytes + 255u) & ~size_t(255);
+    const int n_blobs = 32;
+
+    // NVFP4 blobs with nonzero L.tail_off, edge UE4M3 scales (0x00/0x7F/0x80/0xFF), and distinct s_gate/s_up/s_down
+    uint8_t* d_blobs = dalloc<uint8_t>(slot * static_cast<size_t>(n_blobs));
+    {
+        std::uniform_int_distribution<int> byte_d(0, 255), sc_d(24, 72);
+        std::vector<uint8_t> hb(L.bytes, 0);
+        const size_t nblk = L.tail_off / 36u;
+        for (int b = 0; b < n_blobs; ++b) {
+            for (size_t i = 0; i < nblk; ++i) {
+                for (int q = 0; q < 4; ++q) {
+                    uint8_t sc = static_cast<uint8_t>(sc_d(rng));
+                    const size_t idx = i + static_cast<size_t>(q);
+                    if ((idx & 63u) == 0u) sc = 0x00u;
+                    else if ((idx & 127u) == 1u) sc = 0x7Fu;
+                    else if ((idx & 255u) == 2u) sc = 0x80u;
+                    else if ((idx & 255u) == 3u) sc = 0xFFu;
+                    hb[i * 36u + q] = sc;
+                }
+                for (int q = 4; q < 36; ++q) hb[i * 36u + q] = static_cast<uint8_t>(byte_d(rng));
+            }
+            // Strictly distinct per-projection FP32 scales per blob so swapping/dropping any scale fails immediately
+            const float s_gate = 0.0117f + 0.0023f * static_cast<float>(b % 5);
+            const float s_up   = 0.0293f + 0.0031f * static_cast<float>((b + 2) % 7);
+            const float s_down = 0.00027f * static_cast<float>(1 + (b % 6));
+            const float tail[4] = {s_gate, s_up, s_down, 0.0f};
+            std::memcpy(hb.data() + L.tail_off, tail, sizeof tail);
+            ck(cudaMemcpy(d_blobs + slot * static_cast<size_t>(b), hb.data(), L.bytes, cudaMemcpyHostToDevice), "nvsh9 blob");
+        }
+    }
+
+    // Realistic signed Q8_0 shared expert blob (2048 -> 512 -> 2048)
+    const k::NativeExpertLayout L8 = k::native_expert_layout(8, 8, n_embd, n_ff);
+    uint8_t* d_sh_blob = dalloc<uint8_t>(L8.bytes);
+    {
+        std::vector<uint8_t> hb(L8.bytes, 0);
+        auto fill_q8_0 = [&](size_t off, size_t n_blocks) {
+            for (size_t b = 0; b < n_blocks; ++b) {
+                uint8_t* p = hb.data() + off + b * 34u;
+                const uint16_t sign = static_cast<uint16_t>((rng() & 1u) << 15);
+                const uint16_t exp  = static_cast<uint16_t>((8u + (rng() % 5u)) << 10);
+                const uint16_t mant = static_cast<uint16_t>(rng() & 0x3ffu);
+                const uint16_t h    = static_cast<uint16_t>(sign | exp | mant);
+                p[0] = static_cast<uint8_t>(h & 0xffu);
+                p[1] = static_cast<uint8_t>(h >> 8);
+                for (int q = 0; q < 32; ++q) p[2 + q] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(rng() % 255u) - 127));
+            }
+        };
+        fill_q8_0(0, static_cast<size_t>(n_ff) * static_cast<size_t>(n_embd / 32));
+        fill_q8_0(L8.up_off, static_cast<size_t>(n_ff) * static_cast<size_t>(n_embd / 32));
+        fill_q8_0(L8.down_off, static_cast<size_t>(n_embd) * static_cast<size_t>(n_ff / 32));
+        ck(cudaMemcpy(d_sh_blob, hb.data(), L8.bytes, cudaMemcpyHostToDevice), "nvsh9 shb");
+    }
+    const uint8_t* sh_gate = d_sh_blob;
+    const uint8_t* sh_up   = d_sh_blob + L8.up_off;
+    const uint8_t* sh_down = d_sh_blob + L8.down_off;
+
+    // Input Q8_1 activations for up to kMaxT=16 tokens
+    std::uniform_real_distribution<float> u(-0.5f, 0.5f);
+    std::vector<float> hx(static_cast<size_t>(kMaxT) * static_cast<size_t>(n_embd));
+    for (float& v : hx) v = u(rng);
+    float* d_xf = dalloc<float>(hx.size());
+    ck(cudaMemcpy(d_xf, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "nvsh9 x");
+    uint8_t* d_xq = dalloc<uint8_t>(static_cast<size_t>(kMaxT) * static_cast<size_t>(n_embd / 32) * 36u);
+    k::quantize_q8_1_rows(d_xf, kMaxT, n_embd, d_xq, s);
+    ck(cudaStreamSynchronize(s), "nvsh9 qsync");
+    cudaFree(d_xf);
+
+    const size_t scr_bytes    = k::native_expert_scratch_bytes(kMaxCap, n_ff);
+    const size_t sh_hq_bytes  = static_cast<size_t>(kMaxT) * static_cast<size_t>(n_ff / 32) * 36u;
+    const size_t sh_out_words = static_cast<size_t>(kMaxT) * static_cast<size_t>(n_embd);
+    const size_t max_out_words = static_cast<size_t>(kMaxCap) * static_cast<size_t>(n_embd);
+    uint8_t* d_scr0    = dalloc<uint8_t>(scr_bytes);
+    uint8_t* d_scr1    = dalloc<uint8_t>(scr_bytes);
+    float* d_out0      = dalloc<float>(max_out_words);
+    float* d_out1      = dalloc<float>(max_out_words);
+    float* d_ref_gate  = dalloc<float>(static_cast<size_t>(kMaxT) * static_cast<size_t>(n_ff));
+    float* d_ref_up    = dalloc<float>(static_cast<size_t>(kMaxT) * static_cast<size_t>(n_ff));
+    uint8_t* d_ref_hq  = dalloc<uint8_t>(sh_hq_bytes);
+    uint8_t* d_sh_hq   = dalloc<uint8_t>(sh_hq_bytes);
+    float* d_sh_out0   = dalloc<float>(sh_out_words);
+    float* d_sh_out1   = dalloc<float>(sh_out_words);
+    unsigned long long* d_ptr = dalloc<unsigned long long>(static_cast<size_t>(kMaxCap));
+    int32_t* d_start = dalloc<int32_t>(static_cast<size_t>(kMaxCap + 1));
+    int32_t* d_ng    = dalloc<int32_t>(1);
+    int32_t* d_dst   = dalloc<int32_t>(static_cast<size_t>(kMaxCap));
+    int32_t* d_tok   = dalloc<int32_t>(static_cast<size_t>(kMaxCap));
+
+    int total_cases = 0, bad_cases = 0;
+
+    auto run_case = [&](int T, const char* tag, const std::vector<int>& sizes, int base, bool use_graph, int fast_unpack) {
+        const int cap = T * kTopK;
+        const int ng = static_cast<int>(sizes.size());
+        std::vector<unsigned long long> hp(static_cast<size_t>(cap), 0ull);
+        std::vector<int32_t> hs(static_cast<size_t>(cap + 1), base);
+        for (int g = 0; g < ng; ++g) {
+            hp[g] = reinterpret_cast<unsigned long long>(d_blobs + slot * static_cast<size_t>(g % n_blobs));
+            hs[g + 1] = hs[g] + sizes[g];
+        }
+        const int active_end = hs[ng];
+        for (int g = ng + 1; g <= cap; ++g) hs[g] = active_end;
+        if (active_end > cap) {
+            std::fprintf(stderr, "nvfp4_sh9 internal error: %d > cap %d\n", active_end, cap);
+            std::exit(2);
+        }
+        std::vector<int32_t> hdst(static_cast<size_t>(cap)), htok(static_cast<size_t>(cap));
+        std::iota(hdst.begin(), hdst.end(), 0);
+        std::shuffle(hdst.begin(), hdst.end(), rng);
+        std::uniform_int_distribution<int> tk_d(0, T - 1);
+        for (int e = 0; e < cap; ++e) htok[e] = tk_d(rng);
+
+        ck(cudaMemcpy(d_ptr, hp.data(), static_cast<size_t>(cap) * 8u, cudaMemcpyHostToDevice), "nvsh9 ptr");
+        ck(cudaMemcpy(d_start, hs.data(), static_cast<size_t>(cap + 1) * 4u, cudaMemcpyHostToDevice), "nvsh9 st");
+        ck(cudaMemcpy(d_ng, &ng, 4u, cudaMemcpyHostToDevice), "nvsh9 ng");
+        ck(cudaMemcpy(d_dst, hdst.data(), static_cast<size_t>(cap) * 4u, cudaMemcpyHostToDevice), "nvsh9 dst");
+        ck(cudaMemcpy(d_tok, htok.data(), static_cast<size_t>(cap) * 4u, cudaMemcpyHostToDevice), "nvsh9 tok");
+
+        const size_t out_n = static_cast<size_t>(cap) * static_cast<size_t>(n_embd);
+        const size_t call_scr = k::native_expert_scratch_bytes(cap, n_ff);
+        const size_t fa = (static_cast<size_t>(cap) * static_cast<size_t>(n_ff) * sizeof(float) + 255u) & ~size_t(255);
+        const size_t hq_bytes = static_cast<size_t>(cap) * static_cast<size_t>(n_ff / 32) * 36u;
+
+        set_env("STRATA_IQ_NVFP4_FAST_UNPACK", fast_unpack ? "1" : "0");
+        ck(cudaMemsetAsync(d_scr0,    0x5a, call_scr, s), "nvsh9 s0");
+        ck(cudaMemsetAsync(d_scr1,    0x5a, call_scr, s), "nvsh9 s1");
+        ck(cudaMemsetAsync(d_out0,    0x5a, out_n * 4u, s), "nvsh9 o0");
+        ck(cudaMemsetAsync(d_out1,    0x5a, out_n * 4u, s), "nvsh9 o1");
+        ck(cudaMemsetAsync(d_ref_hq,  0x5a, sh_hq_bytes, s), "nvsh9 rhq");
+        ck(cudaMemsetAsync(d_sh_hq,   0x5a, sh_hq_bytes, s), "nvsh9 shhq");
+        ck(cudaMemsetAsync(d_sh_out0, 0x5a, sh_out_words * 4u, s), "nvsh9 so0");
+        ck(cudaMemsetAsync(d_sh_out1, 0x5a, sh_out_words * 4u, s), "nvsh9 so1");
+
+        // Reference: unfused Split<40> routed experts + unfused shared_expert_multi (native_mmvq + swiglu_q8_1 + native_mmvq)
+        k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, cap, cap, d_xq, d_scr0, d_out0, s, 0);
+        if (!(T > 1 && k::native_mmvq_pair(8, sh_gate, sh_up, d_xq, d_ref_gate, d_ref_up, n_embd, n_ff, T, s))) {
+            k::native_mmvq(8, sh_gate, d_xq, d_ref_gate, n_embd, n_ff, T, s);
+            k::native_mmvq(8, sh_up, d_xq, d_ref_up, n_embd, n_ff, T, s);
+        }
+        k::native_swiglu_quantize_q8_1(d_ref_gate, d_ref_up, d_ref_hq, n_ff, T, s);
+        k::native_mmvq(8, sh_down, d_ref_hq, d_sh_out0, n_ff, n_embd, T, s);
+
+        // Candidate: fused 9th-route NVFP4 + Q8_0 shared expert (direct or CUDA Graph capture/replay)
+        bool ok = false;
+        if (use_graph) {
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t ge = nullptr;
+            ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "nvsh9 cap0");
+            ok = k::native_expert_grouped_sh9(L, d_ptr, d_start, d_ng, d_dst, d_tok, cap, cap,
+                                              d_xq, d_scr1, d_out1, sh_gate, sh_up, sh_down, d_sh_hq, d_sh_out1, T, s);
+            ck(cudaStreamEndCapture(s, &gr), "nvsh9 cap1");
+            ck(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0), "nvsh9 inst");
+            ck(cudaGraphDestroy(gr), "nvsh9 gdes");
+            if (ok) ck(cudaGraphLaunch(ge, s), "nvsh9 gln");
+            ck(cudaStreamSynchronize(s), "nvsh9 gsync");
+            ck(cudaGraphExecDestroy(ge), "nvsh9 gedes");
+        } else {
+            ok = k::native_expert_grouped_sh9(L, d_ptr, d_start, d_ng, d_dst, d_tok, cap, cap,
+                                              d_xq, d_scr1, d_out1, sh_gate, sh_up, sh_down, d_sh_hq, d_sh_out1, T, s);
+            ck(cudaStreamSynchronize(s), "nvsh9 sync");
+        }
+
+        // For T > 8 without KQP (max_sh_ntok == 8), native_expert_grouped_sh9 must decline cleanly without writing outputs
+        if (!ok && T > 8) {
+            std::vector<uint32_t> o1(out_n), so1(sh_out_words);
+            ck(cudaMemcpy(o1.data(), d_out1, out_n * 4u, cudaMemcpyDeviceToHost), "nvsh9 decl o1");
+            ck(cudaMemcpy(so1.data(), d_sh_out1, sh_out_words * 4u, cudaMemcpyDeviceToHost), "nvsh9 decl so1");
+            size_t dirty = 0;
+            for (uint32_t w : o1) dirty += (w != 0x5a5a5a5au);
+            for (uint32_t w : so1) dirty += (w != 0x5a5a5a5au);
+            ++total_cases;
+            if (dirty != 0) {
+                ++bad_cases;
+                std::printf("  FAIL nvfp4_sh9 fast=%d T=%2d %-11s: declined but modified %zu sentinel words\n",
+                            fast_unpack, T, tag, dirty);
+            } else {
+                std::printf("  PASS nvfp4_sh9 fast=%d T=%2d %-11s: declined cleanly (max_sh_ntok=8, 0 bytes touched)\n",
+                            fast_unpack, T, tag);
+            }
+            return;
+        }
+
+        std::vector<uint32_t> o0(out_n), o1(out_n), so0(sh_out_words), so1(sh_out_words);
+        std::vector<uint8_t> hq0(hq_bytes), hq1(hq_bytes), sh_hq0(sh_hq_bytes), sh_hq1(sh_hq_bytes);
+        ck(cudaMemcpy(o0.data(), d_out0, out_n * 4u, cudaMemcpyDeviceToHost), "nvsh9 ro0");
+        ck(cudaMemcpy(o1.data(), d_out1, out_n * 4u, cudaMemcpyDeviceToHost), "nvsh9 ro1");
+        ck(cudaMemcpy(hq0.data(), d_scr0 + 3 * fa, hq_bytes, cudaMemcpyDeviceToHost), "nvsh9 rhq0");
+        ck(cudaMemcpy(hq1.data(), d_scr1 + 3 * fa, hq_bytes, cudaMemcpyDeviceToHost), "nvsh9 rhq1");
+        ck(cudaMemcpy(sh_hq0.data(), d_ref_hq, sh_hq_bytes, cudaMemcpyDeviceToHost), "nvsh9 rshq0");
+        ck(cudaMemcpy(sh_hq1.data(), d_sh_hq, sh_hq_bytes, cudaMemcpyDeviceToHost), "nvsh9 rshq1");
+        ck(cudaMemcpy(so0.data(), d_sh_out0, sh_out_words * 4u, cudaMemcpyDeviceToHost), "nvsh9 rso0");
+        ck(cudaMemcpy(so1.data(), d_sh_out1, sh_out_words * 4u, cudaMemcpyDeviceToHost), "nvsh9 rso1");
+
+        size_t diff_out = 0, diff_hq = 0, diff_sh_hq = 0, diff_sh_out = 0, written_r = 0, written_s = 0;
+        for (size_t i = 0; i < out_n; ++i) {
+            diff_out += (o0[i] != o1[i]);
+            written_r += (o0[i] != 0x5a5a5a5au);
+        }
+        for (size_t i = 0; i < hq_bytes; ++i) diff_hq += (hq0[i] != hq1[i]);
+        for (size_t i = 0; i < sh_hq_bytes; ++i) diff_sh_hq += (sh_hq0[i] != sh_hq1[i]);
+        for (size_t i = 0; i < sh_out_words; ++i) {
+            diff_sh_out += (so0[i] != so1[i]);
+            written_s += (so0[i] != 0x5a5a5a5au);
+        }
+        const bool expect_routed = (active_end > base);
+        const bool pass = ok && diff_out == 0 && diff_hq == 0 && diff_sh_hq == 0 && diff_sh_out == 0 &&
+                          written_s > 0 && (expect_routed ? (written_r > 0) : (written_r == 0));
+        ++total_cases;
+        if (!pass) {
+            ++bad_cases;
+            std::printf("  FAIL nvfp4_sh9 fast=%d T=%2d %-11s (ng=%2d ent=%3d graph=%d): ok=%d "
+                        "bit_diff[out=%zu hq=%zu sh_hq=%zu sh_out=%zu] written[r=%zu s=%zu]\n",
+                        fast_unpack, T, tag, ng, active_end - base, (int) use_graph, (int) ok,
+                        diff_out, diff_hq, diff_sh_hq, diff_sh_out, written_r, written_s);
+        } else {
+            std::printf("  PASS nvfp4_sh9 fast=%d T=%2d %-11s (ng=%2d ent=%3d graph=%d): 0-ULP bit-exact "
+                        "(out/hq/sh_hq/sh_out bit_diff=0)\n",
+                        fast_unpack, T, tag, ng, active_end - base, (int) use_graph);
+        }
+    };
+
+    for (int fast_unpack : {0, 1}) {
+        // T = 1..8: cover every cn=1..4 chunk remainder, single & multi-chunk, skewed groups, and CUDA Graph capture
+        for (int T = 1; T <= 8; ++T) {
+            const int cap = T * kTopK;
+            std::vector<int> sizes;
+            int rem = cap;
+            for (int want : {T, std::max(1, T - 1), std::max(1, T / 2), 3, 2, 2, 1, 1}) {
+                if (rem <= 0) break;
+                const int c = std::min(want, rem);
+                sizes.push_back(c);
+                rem -= c;
+            }
+            while (rem > 0) {
+                const int c = std::min(rem, 1 + (static_cast<int>(sizes.size()) & 1));
+                sizes.push_back(c);
+                rem -= c;
+            }
+            run_case(T, "skewed", sizes, 0, (T == 4 || T == 8), fast_unpack);
+        }
+        // Edge cases: empty routed call (ng=0, live shared expert), mixed zero-length groups + nonzero base
+        run_case(4, "empty_ng0",   {}, 0, false, fast_unpack);
+        run_case(6, "zero_mixed",  {0, 6, 0, 4, 0, 2, 1, 0}, 3, false, fast_unpack);
+        // Extended T = 9..16 (active when kqp_sh9_active(), else verifies clean decline)
+        for (int T : {9, 12, 16}) {
+            const int cap = T * kTopK;
+            std::vector<int> sizes;
+            int rem = cap;
+            for (int want : {T, T / 2, 7, 5, 4, 3, 2, 2, 1}) {
+                if (rem <= 0) break;
+                const int c = std::min(want, rem);
+                sizes.push_back(c);
+                rem -= c;
+            }
+            while (rem > 0) {
+                const int c = std::min(rem, 1 + (static_cast<int>(sizes.size()) % 3));
+                sizes.push_back(c);
+                rem -= c;
+            }
+            run_case(T, "wide_kqp", sizes, 0, (T == 16), fast_unpack);
+        }
+    }
+
+    if (do_bench) {
+        // 40-layer alternating ABBA CUDA Graph timing on T=8 ng=28 (distinct blobs -> DRAM streaming)
+        constexpr int T = 8;
+        constexpr int cap = T * kTopK;
+        const int counts_t8[] = {8, 7, 6, 5, 4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+        constexpr int ng = static_cast<int>(sizeof(counts_t8) / sizeof(counts_t8[0]));
+        constexpr int kLayers = 40;
+        const size_t sh_slot = (L8.bytes + 255u) & ~size_t(255);
+        uint8_t* d_arena = dalloc<uint8_t>(slot * static_cast<size_t>(kLayers * ng));
+        uint8_t* d_sh_arena = dalloc<uint8_t>(sh_slot * static_cast<size_t>(kLayers));
+        std::vector<unsigned long long*> l_ptrs(kLayers, nullptr);
+        for (int l = 0; l < kLayers; ++l) {
+            std::vector<unsigned long long> hp(static_cast<size_t>(ng));
+            for (int g = 0; g < ng; ++g) {
+                uint8_t* dst_b = d_arena + slot * static_cast<size_t>(l * ng + g);
+                ck(cudaMemcpy(dst_b, d_blobs + slot * static_cast<size_t>((l * ng + g) % n_blobs), L.bytes,
+                              cudaMemcpyDeviceToDevice), "nvsh9 arena");
+                hp[g] = reinterpret_cast<unsigned long long>(dst_b);
+            }
+            l_ptrs[l] = dalloc<unsigned long long>(static_cast<size_t>(ng));
+            ck(cudaMemcpy(l_ptrs[l], hp.data(), static_cast<size_t>(ng) * 8u, cudaMemcpyHostToDevice), "nvsh9 lp");
+            ck(cudaMemcpy(d_sh_arena + sh_slot * static_cast<size_t>(l), d_sh_blob, L8.bytes,
+                          cudaMemcpyDeviceToDevice), "nvsh9 sha");
+        }
+        std::vector<int32_t> hs(static_cast<size_t>(cap + 1), 0), hdst(static_cast<size_t>(cap)), htok(static_cast<size_t>(cap));
+        int cur = 0;
+        for (int g = 0; g < ng; ++g) {
+            hs[g] = cur;
+            for (int j = 0; j < counts_t8[g]; ++j) {
+                hdst[cur] = cur;
+                htok[cur] = (cur + j) % T;
+                ++cur;
+            }
+        }
+        for (int g = ng; g <= cap; ++g) hs[g] = cur;
+        ck(cudaMemcpy(d_start, hs.data(), hs.size() * 4u, cudaMemcpyHostToDevice), "nvsh9 bs");
+        ck(cudaMemcpy(d_ng, &ng, 4u, cudaMemcpyHostToDevice), "nvsh9 bng");
+        ck(cudaMemcpy(d_dst, hdst.data(), hdst.size() * 4u, cudaMemcpyHostToDevice), "nvsh9 bd");
+        ck(cudaMemcpy(d_tok, htok.data(), htok.size() * 4u, cudaMemcpyHostToDevice), "nvsh9 bt");
+
+        for (int fast_unpack : {0, 1}) {
+            set_env("STRATA_IQ_NVFP4_FAST_UNPACK", fast_unpack ? "1" : "0");
+            auto build_graph = [&](bool fused) -> cudaGraphExec_t {
+                cudaGraph_t gr = nullptr;
+                cudaGraphExec_t ge = nullptr;
+                ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "nvsh9 bcap0");
+                for (int l = 0; l < kLayers; ++l) {
+                    const uint8_t* sb = d_sh_arena + sh_slot * static_cast<size_t>(l);
+                    const uint8_t* sg = sb;
+                    const uint8_t* su = sb + L8.up_off;
+                    const uint8_t* sd = sb + L8.down_off;
+                    if (fused) {
+                        k::native_expert_grouped_sh9(L, l_ptrs[l], d_start, d_ng, d_dst, d_tok, cap, cap,
+                                                     d_xq, d_scr1, d_out1, sg, su, sd, d_sh_hq, d_sh_out1, T, s);
+                    } else {
+                        k::native_expert_grouped(L, l_ptrs[l], d_start, d_ng, d_dst, d_tok, cap, cap,
+                                                 d_xq, d_scr0, d_out0, s, 0);
+                        if (!k::native_mmvq_pair(8, sg, su, d_xq, d_ref_gate, d_ref_up, n_embd, n_ff, T, s)) {
+                            k::native_mmvq(8, sg, d_xq, d_ref_gate, n_embd, n_ff, T, s);
+                            k::native_mmvq(8, su, d_xq, d_ref_up, n_embd, n_ff, T, s);
+                        }
+                        k::native_swiglu_quantize_q8_1(d_ref_gate, d_ref_up, d_ref_hq, n_ff, T, s);
+                        k::native_mmvq(8, sd, d_ref_hq, d_sh_out0, n_ff, n_embd, T, s);
+                    }
+                }
+                ck(cudaStreamEndCapture(s, &gr), "nvsh9 bcap1");
+                ck(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0), "nvsh9 binst");
+                ck(cudaGraphDestroy(gr), "nvsh9 bgd");
+                return ge;
+            };
+            cudaGraphExec_t ga = build_graph(false);
+            cudaGraphExec_t gb = build_graph(true);
+            cudaEvent_t e0, e1;
+            ck(cudaEventCreate(&e0), "nvsh9 ev0");
+            ck(cudaEventCreate(&e1), "nvsh9 ev1");
+            auto time_ms = [&](cudaGraphExec_t ge) -> float {
+                ck(cudaEventRecord(e0, s), "nvsh9 er0");
+                ck(cudaGraphLaunch(ge, s), "nvsh9 egl");
+                ck(cudaEventRecord(e1, s), "nvsh9 er1");
+                ck(cudaEventSynchronize(e1), "nvsh9 es");
+                float ms = 0.0f;
+                ck(cudaEventElapsedTime(&ms, e0, e1), "nvsh9 ee");
+                return ms;
+            };
+            std::vector<float> ta, tb;
+            for (int it = 0; it < 20; ++it) {
+                const bool a_first = (it & 1) == 0;
+                const float x0 = time_ms(a_first ? ga : gb);
+                const float x1 = time_ms(a_first ? gb : ga);
+                if (it < 6) continue;
+                ta.push_back(a_first ? x0 : x1);
+                tb.push_back(a_first ? x1 : x0);
+            }
+            const float ma = median(ta), mb = median(tb);
+            std::printf("  BENCH nvfp4_sh9 fast=%d T=%d ng=%d (40L DRAM): unfused=%.3f ms/w  fused_sh9=%.3f ms/w  delta=%+.1f%% (%.2fx)\n",
+                        fast_unpack, T, ng, ma, mb, 100.0f * (mb - ma) / ma, ma / mb);
+            cudaEventDestroy(e0);
+            cudaEventDestroy(e1);
+            ck(cudaGraphExecDestroy(ga), "nvsh9 ga");
+            ck(cudaGraphExecDestroy(gb), "nvsh9 gb");
+        }
+        for (auto* p : l_ptrs) cudaFree(p);
+        cudaFree(d_arena);
+        cudaFree(d_sh_arena);
+    }
+
+    restore_all();
+    cudaFree(d_blobs); cudaFree(d_sh_blob); cudaFree(d_xq);
+    cudaFree(d_scr0); cudaFree(d_scr1); cudaFree(d_out0); cudaFree(d_out1);
+    cudaFree(d_ref_gate); cudaFree(d_ref_up); cudaFree(d_ref_hq); cudaFree(d_sh_hq);
+    cudaFree(d_sh_out0); cudaFree(d_sh_out1);
+    cudaFree(d_ptr); cudaFree(d_start); cudaFree(d_ng); cudaFree(d_dst); cudaFree(d_tok);
+    std::printf("nvfp4_sh9: %d/%d cases passed (0-ULP bit-exact routed + 9th-route Q8_0 shared)\n",
+                total_cases - bad_cases, total_cases);
+    g_fail += bad_cases;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -630,15 +1468,18 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    bool do_bench = false, sh9_only = false;
+    bool do_bench = false, sh9_only = false, nvfp4_wide_only = false, nvfp4_sh9_only = false;
     for (int ai = 1; ai < argc; ++ai) {
         if (std::string(argv[ai]) == "--bench") do_bench = true;
         if (std::string(argv[ai]) == "--sh9-only") sh9_only = true;
+        if (std::string(argv[ai]) == "--nvfp4-wide-tc-only") nvfp4_wide_only = true;
+        if (std::string(argv[ai]) == "--nvfp4-sh9-only") nvfp4_sh9_only = true;
     }
+    const bool any_only = sh9_only || nvfp4_wide_only || nvfp4_sh9_only;
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(316);
-    if (!sh9_only) {
+    if (!any_only) {
     for (int gu : {16, 17, 18, 21, 22, 23, 29, 42, 12, 13,
 #ifdef STRATA_Q6K_EXPERTS
                    14,
@@ -662,9 +1503,17 @@ int main(int argc, char** argv) {
         for (int dt : {16, 17, 22, 18, 21}) check(gu, dt, 2048, 512, s, rng);
     }
 #if defined(STRATA_Q4_OPT) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    check_moe_sh9(s, rng, do_bench);
+    if (!any_only || sh9_only) check_moe_sh9(s, rng, do_bench);
 #endif
-    if (do_bench && !sh9_only) bench(s, rng);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    if (!any_only || nvfp4_wide_only) check_nvfp4_wide_tc(s, rng, do_bench);
+#endif
+#if defined(STRATA_Q4_OPT) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && \
+    !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    if (!any_only || nvfp4_sh9_only) check_nvfp4_sh9(s, rng, do_bench);
+#endif
+    if (do_bench && !any_only) bench(s, rng);
     std::printf("native_grouped_parity: %d failures\n", g_fail);
     cudaStreamDestroy(s);
     return g_fail ? 1 : 0;

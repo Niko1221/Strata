@@ -306,10 +306,16 @@ NativeDense::~NativeDense() {
     dense_slab_free_blocks();
 }
 
+void NativeDense::materialize_packed_decode(bool, uint64_t) {
+    // SYCL repacks trunk Q8_0 matrices in-place via b60_build_dense_q8_caches() (+0 duplicate VRAM).
+    deferred_packs_.clear();
+}
+
 bool NativeDense::load(const std::vector<std::string> &shards,
                        WeightTable &table, std::string &err,
                        bool include_ple_key, int64_t layer_lo,
-                       int64_t layer_hi) try {
+                       int64_t layer_hi, bool defer_packed) try {
+    (void) defer_packed;
     auto outside = [&](const std::string& name) {   // a blk.<l>. tensor of another stage's layers
         if (layer_hi < 0 || name.rfind("blk.", 0) != 0) return false;
         const long l = std::strtol(name.c_str() + 4, nullptr, 10);

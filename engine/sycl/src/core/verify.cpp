@@ -778,7 +778,7 @@ void Verifier::prepare_q4s_hc(size_t spare_bytes) {
 #endif
 
 void Verifier::pack_qwen4_decode_weights(size_t reserve_bytes) {
-    if (!all_resident_ || !qwen4_bmg::verify(cs_->get_device())) return;
+    if ((!all_resident_ && !qwen4_bmg::resident()) || !qwen4_bmg::verify(cs_->get_device())) return;
     const char* shared_stream = std::getenv("STRATA_SH_STREAM");
     const bool want_moe = qwen4_bmg::moe() && (!shared_stream || shared_stream[0] == '0');
     const bool want_gdn = qwen4_bmg::dense_gdn();
@@ -2129,20 +2129,29 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
 #endif
                         qsa_block_topk(scores, steps, n, max_blocks_, cap_, s, ids, cs);
                     stamp(l, 11, grp);
-                    // Resolve selected keys inside the captured graph before either INT8 reader.
-                    qsa_kv_resolve(st, *g_, ids, steps, n, cap_, cs);
-                    stamp(l, 12, grp);
                     const QsaAttnPools pools = qsa_attn_pools(st);
-                    auto* scratch = attn_scratch_ + size_t(tb) * attn_scratch_floats_;
-                    auto* q = qcur_ + tb * NH * HD;
-                    auto* output = attn_ + tb * NH * HD;
+                    const int kv_chunk = st.kv_mode == 1
+                        ? std::min(n, strata::kernels::kv_stream_max_rows_per_chunk(st.map.n_slots, cap_, s.page_size))
+                        : n;
+                    for (int off = 0; off < n; off += kv_chunk) {
+                        const int cn = std::min(kv_chunk, n - off);
+                        const int row0 = tb + off;
+                        auto* c_ids = sel_ + size_t(row0) * cap_;
+                        auto* c_steps = step_ + row0 * kStepCount;
+                        // Resolve selected keys inside the captured graph before either INT8 reader, chunked to fit st.map.n_slots (A3).
+                        qsa_kv_resolve(st, *g_, c_ids, c_steps, cn, cap_, cs);
+                        if (off == 0) stamp(l, 12, grp);
+                        auto* c_scratch = attn_scratch_ + size_t(row0) * attn_scratch_floats_;
+                        auto* c_q = qcur_ + row0 * NH * HD;
+                        auto* c_output = attn_ + row0 * NH * HD;
 #ifdef STRATA_Q4S_BMG_AOT
-                    if (native && q4s_attention_int8(q, pools, ids, steps, cap_, s, scratch, output, n, cs)) {
-                        static std::once_flag announced;
-                        std::call_once(announced, [] { std::fprintf(stderr, "strata verify: Q4S vector INT8 attention active\n"); });
-                    } else
+                        if (native && q4s_attention_int8(c_q, pools, c_ids, c_steps, cap_, s, c_scratch, c_output, cn, cs)) {
+                            static std::once_flag announced;
+                            std::call_once(announced, [] { std::fprintf(stderr, "strata verify: Q4S vector INT8 attention active\n"); });
+                        } else
 #endif
-                        qsa_decode_attn_batch(q, pools, ids, steps, cap_, s, scratch, output, n, cs);
+                            qsa_decode_attn_batch(c_q, pools, c_ids, c_steps, cap_, s, c_scratch, c_output, cn, cs);
+                    }
                 }
                 }
                 stamp(l, 13, grp);

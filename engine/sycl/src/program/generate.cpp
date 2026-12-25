@@ -1937,6 +1937,12 @@ int main(int argc, char **argv) try {
             std::printf("%s\n", strata::core::kGeometryName);
             return 0;
         }
+        if (std::strcmp(argv[i], "--build-info") == 0) {
+            std::printf("{\"version\":\"%s\",\"geometry\":\"%s\",\"backend\":\"sycl\",\"verify_max_t\":%d,\"window_max_t\":%d,\"kv_stream_chunk_guard\":1}\n",
+                        STRATA_VERSION, strata::core::kGeometryName,
+                        (int) strata::kernels::kVerifyMaxT, (int) strata::kernels::kWindowMaxT);
+            return 0;
+        }
     }
     if (const char* reference = std::getenv("STRATA_EXPERT_REFERENCE_SLOTS")) {
         if (std::strcmp(reference, "0") != 0) {
@@ -7431,6 +7437,7 @@ int main(int argc, char **argv) try {
             // Keep the configured reserve plus room for the verifier, drafter and BLAS workspaces.
             constexpr uint64_t mib = uint64_t{1} << 20;
             uint64_t late = uint64_t(std::max<int64_t>(1536, kDrafterMib)) * mib;
+            uint64_t reserve_b = uint64_t(std::max(0, o.vram_reserve_mib)) * mib;
 #if defined(__linux__)
             if (o.serve && !o.batch) {
                 // At this point the drafter's weights and session KV are
@@ -7438,9 +7445,15 @@ int main(int argc, char **argv) try {
                 // remaining binding and verifier/first-use workspace.
                 constexpr uint64_t verifier_and_staging = 128 * mib;
                 late = std::max(256 * mib, uint64_t(drafter_bind_bytes()) + verifier_and_staging);
+                // #11610: on Linux with oneAPI 2026.2+, ext_intel_free_memory returns Level Zero's
+                // currUsableMemSize (already excluding compute-runtime's 2-5% driver headroom, 650-1633 MiB
+                // on a 32 GiB B70). Avoid double-counting the default 1024 MiB reserve against usable VRAM
+                // while still keeping >= 256 MiB usable headroom plus any explicit reserve above 1024 MiB.
+                const uint64_t extra_res = reserve_b > 1024 * mib ? (reserve_b - 1024 * mib) : 0;
+                reserve_b = std::min(reserve_b, 256 * mib) + extra_res;
             }
 #endif
-            const uint64_t keep = uint64_t(std::max(0, o.vram_reserve_mib)) * mib + late + pipe_first;
+            const uint64_t keep = reserve_b + late + pipe_first;
             if (std::getenv("STRATA_TRACE"))
                 std::fprintf(stderr, "strata trace: owned Qwen4 prefill requires %llu MiB, "
                                      "free %llu MiB, reserve %llu MiB\n",
@@ -8090,13 +8103,24 @@ int main(int argc, char **argv) try {
 #endif
     }
     if (o.adapt_async && !src.complement_ready()) adapt_async_off("the resident RAM mode is not running");
+    const char* bmg_partial_env = std::getenv("STRATA_SYCL_QWEN4_BMG_PARTIAL");
+    const bool bmg_partial_ok = bmg_partial_env && bmg_partial_env[0] == '1';
+    const bool all_res_slots = !host_res.empty() &&
+        std::all_of(host_res.begin(), host_res.end(), [](int32_t slot) { return slot >= 0; });
+    const bool bmg_qwen4_ok = !multi_gpu && !o.batch && !o.vram_elastic && qwen4_gguf_experts() &&
+        !host_res.empty() && (all_res_slots || bmg_partial_ok) &&
+        strata::qwen4_bmg::verify(dpct::get_in_order_queue().get_device());
+    if (!o.serve && bmg_partial_ok && bmg_qwen4_ok) {
+        strata::qwen4_bmg::resident_serving.store(true, std::memory_order_relaxed);
+        std::fprintf(stderr, "strata: Qwen4 Battlemage fused paths enabled (%lld resident / %zu total expert slots)\n",
+                     (long long) xcache.slots(), host_res.size());
+    }
     if (o.serve) {
-        const bool resident_bmg = !multi_gpu && !o.batch && !o.vram_elastic && o.no_prefill_borrow && qwen4_gguf_experts() &&
-            !host_res.empty() && std::all_of(host_res.begin(), host_res.end(), [](int32_t slot) { return slot >= 0; }) &&
-            strata::qwen4_bmg::verify(dpct::get_in_order_queue().get_device());
+        const bool resident_bmg = (o.no_prefill_borrow || bmg_partial_ok) && bmg_qwen4_ok;
         strata::qwen4_bmg::resident_serving.store(resident_bmg, std::memory_order_relaxed);
         if (resident_bmg)
-            std::fprintf(stderr, "strata: Qwen4 Battlemage resident serving (%zu expert slots)\n", host_res.size());
+            std::fprintf(stderr, "strata: Qwen4 Battlemage resident serving (%lld resident / %zu total expert slots)\n",
+                         (long long) xcache.slots(), host_res.size());
         if (o.spec < 2 || o.prefill_chunk <= 0 ||
             (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
             std::fprintf(stderr, "strata serve: needs --spec T and --prefill CHUNK (and a fillable "
@@ -10571,7 +10595,7 @@ int main(int argc, char **argv) try {
             if (free > keep) ver.prepare_q4s_hc(free - keep);
         }
 #endif
-        if (!multi_gpu && xcache.slots() >= g.n_layers * g.n_expert) {
+        if (!multi_gpu && (xcache.slots() >= g.n_layers * g.n_expert || strata::qwen4_bmg::resident())) {
             const size_t reserve = size_t(std::max(0, o.vram_reserve_mib)) << 20;
             ver.pack_qwen4_hc_weights(reserve, o.no_prefill_borrow);
             ver.pack_qwen4_decode_weights(reserve);
@@ -12347,14 +12371,12 @@ int main(int argc, char **argv) try {
                 }
             auto parked = conversations.best(ids, req_imgs, want_cvec);
             std::optional<strata::core::SavedConversation> incoming;
-            if (parked.tokens > std::max(resume, slot_tokens)) incoming.emplace(conversations.take(parked.index));
-            // The SSD tier: a conversation the RAM tier no longer holds, when it gives this prompt more than anything else
-            // here does.  Read with the same limits a session file gets, so an entry this build cannot restore is refused
-            // rather than loaded short.
-            if (!incoming && spill.enabled() && stages.empty() && spill_id) {
+            // #11410: check the SSD tier BEFORE committing to a shorter RAM prefix match, so a partial
+            // conversation parked in RAM never hides a longer/full copy on SSD.
+            if (spill.enabled() && stages.empty() && spill_id) {
                 const auto sp = spill.best(ids, req_imgs, want_cvec);
                 const auto sp_entry = sp.tokens > 0 ? spill.find(sp.serial) : std::nullopt;
-                if (sp_entry && sp.tokens > std::max(resume, slot_tokens)) {
+                if (sp_entry && sp.tokens > std::max(std::max(resume, slot_tokens), parked.tokens)) {
                     const int64_t sp_tokens = (int64_t) sp_entry->live.ids.size();
                     const uint64_t sp_bytes = sp_entry->bytes;
                     strata::core::SavedConversation image;
@@ -12397,10 +12419,11 @@ int main(int argc, char **argv) try {
                         parked = strata::core::ConversationCache::Match{SIZE_MAX, sp.tokens, sp.live, 0};
                     } else {
                         std::fprintf(stderr, "strata serve: conversation cache: could not read %lld tokens back from the SSD tier "
-                                             "(%s); the prompt is read again\n", (long long) sp_tokens, why.c_str());
+                                             "(%s); falling back to RAM / re-read\n", (long long) sp_tokens, why.c_str());
                     }
                 }
             }
+            if (!incoming && parked.tokens > std::max(resume, slot_tokens)) incoming.emplace(conversations.take(parked.index));
             if (incoming) slot_source = -1;
             // Reject the entire image before parking/overwriting the outgoing
             // state. Invalid entries can safely fall back to its existing prefix.
@@ -14455,6 +14478,23 @@ int main(int argc, char **argv) try {
                                     if (id == outv[(size_t) i] || id < 0 || (size_t) id >= lrow.size()) continue;
                                     std::printf(" %d:%.6f", (int) id, (double) lrow[(size_t) id] - lse);
                                 }
+                            } else if (req_logprobs > 0 && req_logprobs <= 20) {
+                                // #11529: O(N) single-pass top-K insertion keeps k <= 20 without filling/sorting 248K indices.
+                                float topv[20];
+                                int32_t topi[20];
+                                int m = 0;
+                                const size_t nv = lrow.size();
+                                const float* lp = lrow.data();
+                                for (size_t v = 0; v < nv; ++v) {
+                                    const float f = lp[v];
+                                    if (m == req_logprobs && !(f > topv[m - 1])) continue;
+                                    int j = m < req_logprobs ? m++ : m - 1;
+                                    for (; j > 0 && f > topv[j - 1]; --j) { topv[j] = topv[j - 1]; topi[j] = topi[j - 1]; }
+                                    topv[j] = f;
+                                    topi[j] = (int32_t) v;
+                                }
+                                for (int j = 0; j < m; ++j)
+                                    std::printf(" %d:%.6f", topi[j], (double) topv[j] - lse);
                             } else if (req_logprobs > 0) {
                                 lord.resize(lrow.size());
                                 for (size_t v = 0; v < lrow.size(); ++v) lord[v] = (int32_t) v;
@@ -15381,6 +15421,12 @@ int main(int argc, char **argv) try {
             print_start_refusal("strata generate", err);
             return 1;
         }
+        if (!multi_gpu && strata::qwen4_bmg::resident()) {
+            const size_t reserve = size_t(std::max(0, o.vram_reserve_mib)) << 20;
+            ver.pack_qwen4_hc_weights(reserve, o.no_prefill_borrow);
+            ver.pack_qwen4_decode_weights(reserve);
+            strata::kernels::b60_build_dense_q8_caches();
+        }
         const bool use_mtp = !o.mtp.empty();
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -16226,6 +16272,7 @@ int main(int argc, char **argv) try {
     // Level Zero runtime (#5159 / #5161).
     for (auto &s : slot_mtp) if (s) s->release();
     mtp.release();
+    strata::core::qsa_release_elastic_pools();   // #11285: free VMM KV pools before dpct::dev_mgr tears down Level Zero
     return 0;
 }
 catch (sycl::exception const &exc) {

@@ -155,13 +155,13 @@ int main() {
         double tc = 0.0, rate = 0.0;
         bool dma_won = false;
         double nf = -1.0;
-        // 12 windows, 40 misses/win = 480 jobs; 2 MB / 140 us = 14.3 GB/s CPU vs 52 GB/s PCIe 5.0 -> DMA wins!
-        for (int w = 1; w <= 12; ++w) {
+        // 24 windows (2 consecutive 12-window slow readings, A10 / #11311): 2 MB / 140 us = 14.3 GB/s CPU vs 52 GB/s PCIe 5.0 -> DMA wins!
+        for (int w = 1; w <= 24; ++w) {
             nf = pool.on_window(w * 40 * 0.140, w * 40, pool.current_pcie_frac(), &tc, &rate, &dma_won, 1);
         }
         CHECK(near(nf, 1.0));
         CHECK(dma_won);
-        CHECK(!pool.calibrating());
+        CHECK(pool.calibrating());  // A10 (#11311): periodic 256..1024-window re-probe stays active
     }
 
     // 8. Online self-calibration: SAME fast PCIe 5.0 link + weak CPU under C16 batch -> keeps hybrid CPU+PCIe!
@@ -222,12 +222,13 @@ int main() {
         double tc = 0.0, rate = 0.0;
         bool dma_won = false;
         double nf = -1.0;
-        for (int w = 1; w <= 12; ++w) {
+        // 24 windows (2 consecutive slow readings, A10 / #11311): 6.8 GB/s CPU vs 13.5 GB/s PCIe -> DMA wins
+        for (int w = 1; w <= 24; ++w) {
             nf = pool.on_window(w * 30 * 0.308, w * 30, pool.current_pcie_frac(), &tc, &rate, &dma_won, 1);
         }
         CHECK(near(nf, 1.0));
         CHECK(dma_won);
-        CHECK(!pool.calibrating());
+        CHECK(pool.calibrating());  // A10 (#11311): periodic 256..1024-window re-probe stays active
     }
 
     // 11. PCIe 3.0 link (12.0 GB/s) + faster CPU (14.5 GB/s) -> keeps hybrid CPU+PCIe

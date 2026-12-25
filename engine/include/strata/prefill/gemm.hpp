@@ -114,11 +114,13 @@ public:
     void* stream() const { return stream_; }
     /// Redirect compute and optional dequant side stream when switching into a Green Context (#8962).
     void set_stream(void* stream, void* side_override = nullptr);
-#ifdef STRATA_RTX30_CUDA
-    /// Invalidate cached quantized activation buffer (e.g., Ampere sm_86 shared X_i8 / Q8_1 reuse).
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    /// Invalidate cached quantized activation buffer (MXFP8, W8A8, and Ampere sm_86 X_i8 / Q8_1 reuse).
     /// Must be called at every hyper-connection step boundary so activations are never reused across HC steps.
     void invalidate_x_cache();
-#endif  // STRATA_RTX30_CUDA
+#else
+    void invalidate_x_cache() {}
+#endif
 
 private:
 #if defined(STRATA_HALO_Q4_BUILD)
@@ -180,9 +182,11 @@ private:
     void* hipblaslt_state_ = nullptr;
     void* rocblas_state_ = nullptr;   // HIP: the rocBLAS solution table of f16_inplace (STRATA_ROCBLAS_TUNING)
     void* mxfp8_state_ = nullptr;     // CUDA 12.8+ sm_120+: cuBLASLt MXFP8 (VEC32_UE8M0) dense prefill state
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    uint64_t x_epoch_ = 1;            // Bumped at every HC step boundary, rebind, and set_stream
+#endif
 #ifdef STRATA_RTX30_CUDA
     void* ampere_i8_state_ = nullptr; // CUDA 12.8+ sm_86 (STRATA_RTX30_Q4=1 fast): cuBLASLt INT8 / 16F dense prefill state
-    uint64_t x_epoch_ = 1;            // Bumped at every HC step boundary, rebind, and set_stream
     // Shared packed Q8_1 activation cache for dense_i8_tc_prefill_from_q8 (reused only within same HC step)
     void* q81_buf_ = nullptr;
     size_t q81_cap_ = 0;

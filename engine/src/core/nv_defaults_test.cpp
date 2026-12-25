@@ -162,11 +162,22 @@ int main() {
         CHECK(nv_default_env(12, 0, false).size() == kSm120Base);
         // BW_BIG vs BW_SMALL separation: RTX 5080 (84 SMs) keeps BW_SMALL table without BW_BIG-only MXFP8/PDL entries.
         const auto t_small = nv_default_env(12, 0, false, 16ull << 30, 13000, true, 84);
-        CHECK(!find(t_small, "STRATA_PF_MXFP8") && !find(t_small, "STRATA_DF_PDL"));
+        CHECK(!find(t_small, "STRATA_PF_MXFP8") && !find(t_small, "STRATA_DF_PDL") &&
+              !find(t_small, "STRATA_HC_BF16TC_PDL") && !find(t_small, "STRATA_PF_GDN_PIPE"));
+        CHECK(find(t32, "STRATA_HC_BF16TC_PDL") && *find(t32, "STRATA_HC_BF16TC_PDL") == "1");
+        CHECK(find(t32, "STRATA_HC_BF16TC_NG") && *find(t32, "STRATA_HC_BF16TC_NG") == "4");
+        CHECK(find(t32, "STRATA_PF_GDN_PIPE") && *find(t32, "STRATA_PF_GDN_PIPE") == "1");
+        CHECK(find(t32, "STRATA_PF_PRUNE_39") && *find(t32, "STRATA_PF_PRUNE_39") == "1");
+        CHECK(!find(t_small, "STRATA_PF_OWN_CHUNK") && !find(t_small, "STRATA_PF_GDN_DOUBLE_STAGE"));
+        const auto t_big_12 = nv_default_env(12, 0, false, 32ull << 30, 12080, true, 170);
+        CHECK(find(t_big_12, "STRATA_PF_OWN_CHUNK") && *find(t_big_12, "STRATA_PF_OWN_CHUNK") == "8192");
+        CHECK(!find(t_big_12, "STRATA_PF_GDN_DOUBLE_STAGE"));
         const auto t_big = nv_default_env(12, 0, false, 32ull << 30, 13000, true, 170);
         CHECK(find(t_big, "STRATA_PF_MXFP8") && *find(t_big, "STRATA_PF_MXFP8") == "1");
         CHECK(find(t_big, "STRATA_PF_FUSE_COMBINE_WRITE") && *find(t_big, "STRATA_PF_FUSE_COMBINE_WRITE") == "1");
         CHECK(find(t_big, "STRATA_DF_PDL") && *find(t_big, "STRATA_DF_PDL") == "1");
+        CHECK(find(t_big, "STRATA_PF_OWN_CHUNK") && *find(t_big, "STRATA_PF_OWN_CHUNK") == "8192");
+        CHECK(find(t_big, "STRATA_PF_GDN_DOUBLE_STAGE") && *find(t_big, "STRATA_PF_GDN_DOUBLE_STAGE") == "1");
         unset("STRATA_SM120_PERF");
     }
     // sm_89 (RTX 40 / Ada Lovelace)
@@ -248,12 +259,12 @@ int main() {
         // a window that fits, or no split: nothing changes
         const auto f1 = gdn_split_window_fix(true, true, 8, 8), f2 = gdn_split_window_fix(false, false, 12, 8), f3 = gdn_split_window_fix(true, true, 0, 8);
         CHECK(!f1.drop_default_split && f1.lookup_max_t == 8 && !f2.drop_default_split && f2.lookup_max_t == 12 && !f3.drop_default_split && f3.lookup_max_t == 0);
-        // the 16-row build has no default lookup window and keeps the split
+        // A4: the 16-row build also gets the 12-row default lookup window and keeps the split (12 <= 16)
         {
             LookupDefaultIn ld;
             ld.narrow_window = false, ld.serve = true, ld.suffix_draft = true, ld.spec_at_least_2 = true;
-            CHECK(default_lookup_max_t(ld) == 0);
-            CHECK(!gdn_split_window_fix(true, true, 0, 16).drop_default_split);
+            CHECK(default_lookup_max_t(ld) == 12);
+            CHECK(!gdn_split_window_fix(true, true, 12, 16).drop_default_split);
         }
     }
     // nbald/volta-forever remapping: 7.5 -> 7.0 when active, other architectures untouched
@@ -267,7 +278,7 @@ int main() {
         const auto t80 = nv_default_env(8, 0, false), t90 = nv_default_env(9, 0, false), t100 = nv_default_env(10, 0, false), t61 = nv_default_env(6, 1, false);
         CHECK(t80.size() == 21 + q4n && find(t80, "STRATA_HC_UPMIX") && find(t80, "STRATA_PF_FUSED_KQ"));
         CHECK(t90.size() == 15 + q4n && find(t90, "STRATA_HC_UPMIX") && find(t90, "STRATA_QFUSE") && !find(t90, "STRATA_PF_FUSED_KQ"));
-        CHECK(t100.size() == 17 + q4n && find(t100, "STRATA_HC_UPMIX") && find(t100, "STRATA_PREFILL_NVFP4") && *find(t100, "STRATA_PREFILL_NVFP4") == "w4a4");
+        CHECK(t100.size() == 16 + q4n && find(t100, "STRATA_HC_UPMIX") && !find(t100, "STRATA_PREFILL_NVFP4"));
         CHECK(t61.size() == 10 && find(t61, "STRATA_PASCAL_DP4A") && *find(t61, "STRATA_PASCAL_DP4A") == "1");
         CHECK((find(t90, "STRATA_Q4_D_PDL") != nullptr) == q4 && (find(t100, "STRATA_Q4_D_PDL") != nullptr) == q4);
         CHECK(nv_default_env(8, 0, true).empty() && nv_default_env(9, 0, true).empty() && nv_default_env(10, 0, true).empty() && nv_default_env(6, 1, true).empty());
@@ -461,14 +472,15 @@ int main() {
     unset("STRATA_DEFAULTS");
     // sm_120: STRATA_DF_PLE=1 is gated cleanly on CUDA 13.0+ (cudart_version >= 13000)
     {
-        const size_t kSm120PleBase = kSm120Base + 9;  // +9 BW_BIG MXFP8/PDL entries on > 16 GiB (32 GiB)
+        const size_t kSm120PleBase = kSm120Base + 14;  // +9 BW_BIG MXFP8/PDL + STRATA_PF_OWN_CHUNK + 4 #11014 0-ULP winners on > 16 GiB (32 GiB)
         unset("STRATA_DF_PLE");
         const auto t0 = nv_default_env(12, 0, false, 32ull << 30, 0);
-        CHECK(t0.size() == kSm120PleBase + 2 && !find(t0, "STRATA_DF_PLE") && find(t0, "STRATA_VHEAD_BITPLANE"));
+        CHECK(t0.size() == kSm120PleBase + 2 && !find(t0, "STRATA_DF_PLE") && !find(t0, "STRATA_PF_GDN_DOUBLE_STAGE") && find(t0, "STRATA_VHEAD_BITPLANE"));
         const auto t128 = nv_default_env(12, 0, false, 32ull << 30, 12080);
-        CHECK(t128.size() == kSm120PleBase + 2 && !find(t128, "STRATA_DF_PLE") && find(t128, "STRATA_VHEAD_BITPLANE"));
+        CHECK(t128.size() == kSm120PleBase + 2 && !find(t128, "STRATA_DF_PLE") && !find(t128, "STRATA_PF_GDN_DOUBLE_STAGE") && find(t128, "STRATA_VHEAD_BITPLANE"));
         const auto t130 = nv_default_env(12, 0, false, 32ull << 30, 13000);
-        CHECK(t130.size() == kSm120PleBase + 3 && find(t130, "STRATA_DF_PLE") && *find(t130, "STRATA_DF_PLE") == "1");
+        CHECK(t130.size() == kSm120PleBase + 4 && find(t130, "STRATA_DF_PLE") && *find(t130, "STRATA_DF_PLE") == "1" &&
+              find(t130, "STRATA_PF_GDN_DOUBLE_STAGE") && *find(t130, "STRATA_PF_GDN_DOUBLE_STAGE") == "1");
         const auto t121 = nv_default_env(12, 1, false, 128ull << 30, 13000);
         CHECK(!find(t121, "STRATA_DF_PLE"));
         put("STRATA_SM120_PERF", "0");
