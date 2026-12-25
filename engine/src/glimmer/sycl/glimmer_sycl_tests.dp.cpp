@@ -523,19 +523,26 @@ void test_dflash_selector_parity(sycl::queue& q) {
     report("dflash_selector_chain15_bit_exact", exact);
 }
 
-void test_esimd_flash_prefill(sycl::queue& q) {
-    const int n_head = 32, n_kv = 2, head_dim = 128;
-    const int T = 96;
+void test_solo_attention(sycl::queue& q) {
+    const int n_head = 32, head_dim = 128;
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     std::mt19937 rng(2026);
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
 
-    struct Case { const char* name; int pos0; int sw_win; int kv_cap; int kv_len; };
-    const Case cases[2] = {
-        {"esimd_flash_prefill_global_causal", 0, 0, 256, T},
-        {"esimd_flash_prefill_swa_ring", 180, 128, 256, 256},
+    struct Case { const char* name; int pos0; int sw_win; int kv_cap; int rows; int splits; bool draft = false; };
+    const Case cases[] = {
+        {"esimd_flash_prefill_global_causal", 0, 0, 256, 96, 0},
+        {"esimd_flash_prefill_swa_ring", 180, 128, 256, 96, 0},
+        {"esimd_flash_prefill_partial_tile", 97, 0, 256, 96, 0},
+        {"esimd_flash_prefill_swa_odd_wrap", 282, 128, 288, 96, 0},
+        {"esimd_flash_prefill_swa_partial_rows", 3069, 2048, 3072, 155, 0},
+        {"esimd_flash_prefill_global_partial_rows", 1035, 0, 1280, 163, 0},
+        {"esimd_flash_prefill_global_chunk", 3072, 0, 4096, 1024, 0},
+        {"esimd_flash_prefill_swa_chunk", 3072, 2048, 3072, 1024, 0},
     };
     for (const auto& c : cases) {
+        const int T = c.rows;
+        const int n_kv = c.draft ? 8 : 2;
         std::vector<float> h_q(static_cast<size_t>(T) * n_head * head_dim);
         std::vector<uint16_t> h_k(static_cast<size_t>(c.kv_cap) * n_kv * head_dim);
         std::vector<uint16_t> h_v(static_cast<size_t>(c.kv_cap) * n_kv * head_dim);
@@ -553,18 +560,47 @@ void test_esimd_flash_prefill(sycl::queue& q) {
         q.memcpy(d_v, h_v.data(), h_v.size() * sizeof(uint16_t));
         q.memcpy(d_pos, &c.pos0, sizeof(int)).wait();
 
-        bool ran = launch_esimd_flash_prefill_gqa16(
-            q, KvCacheFmt::Fp16, d_q, d_k, d_v, d_out, d_pos, T, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, scale);
-        q.wait();
+        const int width = n_head * head_dim;
+        bool ran = true;
         std::vector<float> h_out(h_q.size());
-        q.memcpy(h_out.data(), d_out, h_out.size() * sizeof(float)).wait();
+        if (c.splits == 0) {
+            ran = launch_esimd_flash_prefill_gqa16(
+                q, KvCacheFmt::Fp16, d_q, d_k, d_v, d_out, d_pos, T, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, scale);
+            q.memcpy(h_out.data(), d_out, h_out.size() * sizeof(float)).wait_and_throw();
+            // Same K/V, linear storage. In the global cases the dynamic
+            // path uses a positive capacity and the model passes zero.
+            if ((c.sw_win == 2048 && c.kv_cap == 3072) || c.sw_win == 0) {
+                const int stride = n_kv * head_dim;
+                const size_t count = static_cast<size_t>(c.pos0 + T) * stride;
+                auto linear = [&](const std::vector<uint16_t>& ring) {
+                    std::vector<uint16_t> buf(count);
+                    for (int p = 0; p < c.pos0 + T; ++p)
+                        std::copy_n(ring.data() + (p % c.kv_cap) * stride, stride, buf.data() + p * stride);
+                    auto* dst = sycl::aligned_alloc_device<uint16_t>(256, count, q);
+                    q.memcpy(dst, buf.data(), count * sizeof(uint16_t)).wait_and_throw();
+                    return dst;
+                };
+                auto* flat_k = linear(h_k);
+                auto* flat_v = linear(h_v);
+                std::vector<float> actual(h_out.size());
+                const size_t bytes = actual.size() * sizeof(float);
+                q.memset(d_out, 0xff, bytes);
+                ran &= launch_esimd_flash_prefill_gqa16(
+                    q, KvCacheFmt::Fp16, d_q, flat_k, flat_v, d_out, d_pos, T, n_head, n_kv, head_dim, c.sw_win, 0, scale);
+                q.memcpy(actual.data(), d_out, bytes).wait_and_throw();
+                ran &= std::memcmp(h_out.data(), actual.data(), bytes) == 0;
+                sycl::free(flat_k, q);
+                sycl::free(flat_v, q);
+            }
+        }
 
         float max_err = 0.0f;
         for (int row : {0, 1, 15, 31, 63, T - 1}) {
-            const int end_p = c.pos0 + row + 1;
+            if (row >= T) continue;
+            const int end_p = c.draft ? c.pos0 : c.pos0 + row + 1;
             const int beg_p = (c.sw_win > 0 && end_p > c.sw_win) ? (end_p - c.sw_win) : 0;
             for (int h = 0; h < n_head; ++h) {
-                const int kvh = h / 16;
+                const int kvh = h / (n_head / n_kv);
                 std::vector<double> scores(static_cast<size_t>(end_p - beg_p));
                 double mx = -1e300;
                 for (int p = beg_p; p < end_p; ++p) {
@@ -590,7 +626,7 @@ void test_esimd_flash_prefill(sycl::queue& q) {
                     }
                     const float ref = static_cast<float>(acc / sum_e);
                     const float got = h_out[(static_cast<size_t>(row) * n_head + h) * head_dim + d];
-                    max_err = std::max(max_err, std::fabs(ref - got));
+                    max_err = std::isfinite(got) ? std::max(max_err, std::fabs(ref - got)) : INFINITY;
                 }
             }
         }
@@ -600,8 +636,8 @@ void test_esimd_flash_prefill(sycl::queue& q) {
         sycl::free(d_out, q);
         sycl::free(d_pos, q);
         char det[64];
-        std::snprintf(det, sizeof(det), "max_err=%.2e", max_err);
-        report(c.name, ran && max_err < 2e-3f, det);
+        std::snprintf(det, sizeof(det), "max_err=%.2e%s", max_err, !ran ? ", attention mismatch" : "");
+        report(c.name, ran && max_err < (c.splits ? 1e-5f : 2e-3f), det);
     }
 }
 
@@ -633,7 +669,7 @@ int main(int argc, char** argv) {
     test_dense_xmx_gemm(q);
     test_bitplane_head(q, tbl);
     test_dflash_selector_parity(q);
-    test_esimd_flash_prefill(q);
+    test_solo_attention(q);
 
     if (do_spills) {
         const size_t total_spill = sycl_rt::audit_all_bundle_spills(0, true);

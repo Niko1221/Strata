@@ -19,6 +19,7 @@
 #include "sycl_rt.hpp"
 
 #include <sycl/sycl.hpp>
+#include <type_traits>
 #include <sycl/ext/oneapi/bfloat16.hpp>
 #include <sycl/ext/intel/esimd.hpp>
 #if __has_include(<sycl/ext/intel/experimental/grf_size_properties.hpp>)
@@ -2253,36 +2254,79 @@ void launch_deq_bf16_esimd_typed(sycl::queue& q, const uint8_t* W_soa16, uint16_
 // 5. Pure-ESIMD Xe2 FP16 XMX FlashAttention-2 Prefill (GQA-16, head_dim=128, 0 B spill!)
 // =========================================================================
 
-class KGqaFlashPrefillXmxFp16;
+// Each of the eight rows is an independent head. Halving the row length
+// at each step keeps the same 8, 4, 2, 1 reduction order as hsum_f32_16.
+template <bool Maximum, int N>
+SYCL_ESIMD_FUNCTION ESIMD_INLINE es::simd<float, N / 2> reduce_head_pairs(es::simd<float, N> values) {
+    constexpr int half = N / 16;
+    es::simd<float, N / 2> result;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        es::simd<float, half> a = values.template select<half, 1>(2 * i * half);
+        es::simd<float, half> b = values.template select<half, 1>((2 * i + 1) * half);
+        if constexpr (Maximum) a.merge(b, b > a);
+        else a += b;
+        result.template select<half, 1>(i * half) = a;
+    }
+    return result;
+}
 
+template <bool Maximum>
+SYCL_ESIMD_FUNCTION ESIMD_INLINE es::simd<float, 8> reduce_heads(es::simd<float, 128> values) {
+    const auto a = reduce_head_pairs<Maximum>(values);
+    const auto b = reduce_head_pairs<Maximum>(a);
+    const auto c = reduce_head_pairs<Maximum>(b);
+    return reduce_head_pairs<Maximum>(c);
+}
+
+template <bool Grouped, int Window> class KGqaFlashPrefillXmxFp16;
+
+template <bool Grouped, int Window = -1>
 void launch_esimd_flash_prefill_gqa16_fp16(sycl::queue& q,
                                            const float* q_buf, const uint16_t* cache_k, const uint16_t* cache_v,
                                            float* out, const int* d_pos, int T,
-                                           int n_head, int n_kv, int sw_win, int kv_cap, float scale) {
-    // 8 ESIMD threads/WG = 4 query rows x 2 head-halves (8 heads/thread) sharing 16-tok K/V tiles in 8 KiB SLM!
-    constexpr int kWg = 8;
+                                           int q_heads, int kv_heads, int window, int capacity, float scale) {
+    // The BMG fast paths have aligned FP16 K/V and fixed head geometry.
+    // A negative Window keeps the original dynamic geometry and load checks.
+    constexpr bool fixed = Window >= 0;
+    const int n_head = fixed ? 32 : q_heads, n_kv = fixed ? 2 : kv_heads;
+    const int sw_win = fixed ? Window : window;
+    const int kv_cap = fixed ? (Window ? 3072 : 0) : capacity;
+    // Only global attention can share a tile across eight rows without
+    // moving the 16-key softmax boundaries of the sliding window.
+    constexpr int kRows = Window == 0 ? 8 : 4;
+    constexpr int kWg = 2 * kRows;
     constexpr int kTileP = 16;
     constexpr auto kFp16 = xmx::dpas_argument_type::fp16;
-    const int n_row_tiles = (T + 3) / 4;
+    const int n_row_tiles = (T + kRows - 1) / kRows;
     const uint32_t* k_u32 = reinterpret_cast<const uint32_t*>(cache_k);
     const int kv_mask = sw_pow2_mask(kv_cap);
+    const bool block_load = fixed ||
+        (sycl_rt::device_info(sycl_rt::current_device()).is_bmg &&
+         ((reinterpret_cast<uintptr_t>(cache_k) | reinterpret_cast<uintptr_t>(cache_v)) & 63u) == 0);
 #if STRATA_HAVE_GRF_PROPS
     auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
 #endif
 
-    q.parallel_for<KGqaFlashPrefillXmxFp16>(
+    q.parallel_for<KGqaFlashPrefillXmxFp16<Grouped, Window>>(
         sycl::nd_range<2>({static_cast<size_t>(n_kv), static_cast<size_t>(n_row_tiles) * kWg}, {1, kWg}),
 #if STRATA_HAVE_GRF_PROPS
         props,
 #endif
         [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
-            // SLM: 4096 B for K_vnni[8][128 u32] + 4096 B for V_vnni[8][128 u32] = 8192 B total!
-            es::slm_init<8192u>();
-            const int kvh = static_cast<int>(it.get_group(0));
-            const int row_base = static_cast<int>(it.get_group(1)) * 4;
+            // 4 KiB K and 4 KiB V per page. Grouped attention alternates two pages.
+            es::slm_init<Grouped ? 16384u : 8192u>();
+            // Schedule longer causal tiles first. Every tile still writes
+            // its original rows and reads the same K/V interval.
+            const int tile = static_cast<int>(it.get_group(1));
+            const int row_base = kRows * (fixed ? n_row_tiles - 1 - tile : tile);
+            // Alternate KV heads across adjacent global tiles.
+            const int kvh = static_cast<int>(it.get_group(0)) ^ (Window == 0 ? (tile & 1) : 0);
             const int lid = static_cast<int>(it.get_local_id(1));
-            const int r_sub = lid >> 1;   // 0..3
+            const int r_sub = lid >> 1;
             const int h_half = lid & 1;   // 0..1
+            const bool read_k = Window != 0 || lid < 8;
+            const bool read_v = Window != 0 || lid >= 8;
             const int row = row_base + r_sub;
             const bool row_ok = (row < T);
             const int h_base = kvh * 16 + h_half * 8;
@@ -2293,6 +2337,7 @@ void launch_esimd_flash_prefill_gqa16_fp16(sycl::queue& q,
 #pragma unroll
             for (int kc = 0; kc < 8; ++kc) q_fp16[kc] = 0;
             if (row_ok) {
+#pragma unroll
                 for (int m = 0; m < 8; ++m) {
                     const float* qr = q_buf + (static_cast<size_t>(row) * static_cast<size_t>(n_head) + static_cast<size_t>(h_base + m)) * 128u;
 #pragma unroll
@@ -2308,54 +2353,95 @@ void launch_esimd_flash_prefill_gqa16_fp16(sycl::queue& q,
             es::simd<float, 128> o_acc[8];
 #pragma unroll
             for (int dc = 0; dc < 8; ++dc) o_acc[dc] = 0.0f;
-            float m_cur[8], l_cur[8];
+            using HeadState = std::conditional_t<Grouped, es::simd<float, 8>, float[8]>;
+            HeadState m_cur, l_cur;
 #pragma unroll
             for (int m = 0; m < 8; ++m) { m_cur[m] = -1e30f; l_cur[m] = 0.0f; }
 
             const int my_k_end = pos0 + row + 1;
             const int my_k_beg = (sw_win > 0 && my_k_end > sw_win) ? (my_k_end - sw_win) : 0;
-            const int max_row_in_wg = (row_base + 3 < T) ? (row_base + 3) : (T - 1);
+            const int last_row = row_base + kRows - 1;
+            const int max_row_in_wg = last_row < T ? last_row : T - 1;
             const int tile_k_end = pos0 + max_row_in_wg + 1;
             const int min_q_pos = pos0 + row_base + 1;
             const int tile_k_beg = (sw_win > 0 && min_q_pos > sw_win) ? (min_q_pos - sw_win) : 0;
             constexpr float kLog2E = 1.4426950408889634f;
             const es::simd<int, 16> p_idx(0, 1);
 
+            // For the compact 2048 + 1024 ring, one remainder per workgroup
+            // is enough for contiguous tiles. Boundary loads below wrap per key.
+            int ring_slot = Window == 2048 ? tile_k_beg % 3072 : 0;
             for (int kt0 = tile_k_beg; kt0 < tile_k_end; kt0 += kTileP) {
                 const int kt_len = (kt0 + kTileP <= tile_k_end) ? kTileP : (tile_k_end - kt0);
 
-                // Cooperative SLM load: thread `lid` handles 16 dims (kc = lid for K, dc = lid for V) across 16 KV tokens!
-                es::simd<uint32_t, 128> k_vnni = 0;
-                for (int p = 0; p < kt_len; ++p) {
-                    const int slot = sw_slot_fast(kt0 + p, kv_cap, kv_mask);
-                    const size_t k_off_u32 = (static_cast<size_t>(slot) * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * 64u +
-                                             static_cast<size_t>(lid) * 8u;
-                    es::simd<uint32_t, 8> kv = es::block_load<uint32_t, 8>(k_u32 + k_off_u32);
-                    k_vnni.template select<8, 16>(p) = kv;
+                const int slot0 = Window == 2048 ? ring_slot : sw_slot_fast(kt0, kv_cap, kv_mask);
+                if constexpr (Window == 2048) {
+                    ring_slot += kTileP;
+                    if (ring_slot >= 3072) ring_slot -= 3072;
                 }
-                es::slm_block_store<uint32_t, 128>(static_cast<uint32_t>(lid) * 512u, k_vnni);
+                es::simd<uint32_t, 128> k_vnni;
+                es::simd<uint32_t, 128> v_vnni;
+                // A contiguous tile can go straight into the two DPAS layouts.
+                // Limit the surface to the valid rows so a short tile is zero padded.
+                if (block_load && (kv_cap <= 0 || slot0 + kt_len <= kv_cap)) {
+                    const unsigned pitch = n_kv * 256u - 1;
+                    const unsigned height = slot0 + kt_len - 1;
+                    // In a 16-thread workgroup, one half loads K, the other V.
+                    const int d = kvh * 8 + (lid & 7);
+                    if (read_k)
+                        k_vnni = es::load_2d<uint32_t, 8, 16, 1, true, false>(
+                            k_u32, pitch, height, pitch, d * 8, slot0);
+                    if (read_v) {
+                        auto vb = es::load_2d<uint16_t, 16, 16, 1, false, true>(
+                            cache_v, pitch, height, pitch, d * 16, slot0);
+                        v_vnni = vb.template bit_cast_view<uint32_t>();
+                    }
+                    if (kt0 + 2 * kTileP <= tile_k_end && (kv_cap <= 0 || slot0 + 2 * kTileP <= kv_cap)) {
+                        sycl::ext::oneapi::experimental::properties hint{
+                            es::cache_hint_L1<es::cache_hint::cached>, es::cache_hint_L2<es::cache_hint::cached>};
+                        if (read_k)
+                            es::prefetch_2d<uint32_t, 8, 16, 1>(k_u32, pitch, height + kTileP, pitch, d * 8, slot0 + kTileP, hint);
+                        if (read_v)
+                            es::prefetch_2d<uint16_t, 16, 16, 1>(cache_v, pitch, height + kTileP, pitch, d * 16, slot0 + kTileP, hint);
+                    }
+                } else {
+                    // A ring boundary may fall inside a tile, including between a V pair.
+                    k_vnni = 0;
+                    for (int p = 0; p < kt_len; ++p) {
+                        const int slot = sw_slot_fast(kt0 + p, kv_cap, kv_mask);
+                        const size_t k_off_u32 = (static_cast<size_t>(slot) * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * 64u +
+                                                 static_cast<size_t>(lid) * 8u;
+                        es::simd<uint32_t, 8> kv = es::block_load<uint32_t, 8>(k_u32 + k_off_u32);
+                        k_vnni.template select<8, 16>(p) = kv;
+                    }
 
-                es::simd<uint32_t, 128> v_vnni = 0;
-                for (int d = 0; d < 8; ++d) {
-                    const int p0 = 2 * d;
-                    const int p1 = p0 + 1;
-                    es::simd<uint32_t, 16> v0 = 0;
-                    es::simd<uint32_t, 16> v1 = 0;
-                    if (p0 < kt_len) {
-                        const int s0 = sw_slot_fast(kt0 + p0, kv_cap, kv_mask);
-                        const size_t o0 = (static_cast<size_t>(s0) * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * 128u +
-                                          static_cast<size_t>(lid) * 16u;
-                        v0 = es::block_load<uint16_t, 16>(cache_v + o0);
+                    v_vnni = 0;
+                    for (int d = 0; d < 8; ++d) {
+                        const int p0 = 2 * d;
+                        const int p1 = p0 + 1;
+                        es::simd<uint32_t, 16> v0 = 0;
+                        es::simd<uint32_t, 16> v1 = 0;
+                        if (p0 < kt_len) {
+                            const int s0 = sw_slot_fast(kt0 + p0, kv_cap, kv_mask);
+                            const size_t o0 = (static_cast<size_t>(s0) * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * 128u +
+                                              static_cast<size_t>(lid) * 16u;
+                            v0 = es::block_load<uint16_t, 16>(cache_v + o0);
+                        }
+                        if (p1 < kt_len) {
+                            const int s1 = sw_slot_fast(kt0 + p1, kv_cap, kv_mask);
+                            const size_t o1 = (static_cast<size_t>(s1) * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * 128u +
+                                              static_cast<size_t>(lid) * 16u;
+                            v1 = es::block_load<uint16_t, 16>(cache_v + o1);
+                        }
+                        v_vnni.template select<16, 1>(d * 16) = v0 | (v1 << 16);
                     }
-                    if (p1 < kt_len) {
-                        const int s1 = sw_slot_fast(kt0 + p1, kv_cap, kv_mask);
-                        const size_t o1 = (static_cast<size_t>(s1) * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * 128u +
-                                          static_cast<size_t>(lid) * 16u;
-                        v1 = es::block_load<uint16_t, 16>(cache_v + o1);
-                    }
-                    v_vnni.template select<16, 1>(d * 16) = v0 | (v1 << 16);
                 }
-                es::slm_block_store<uint32_t, 128>(4096u + static_cast<uint32_t>(lid) * 512u, v_vnni);
+                // Alternate buffers. The barrier in the next iteration also
+                // retires all readers of this tile before its storage is reused.
+                const uint32_t page = Grouped ? (((kt0 - tile_k_beg) / kTileP) & 1) * 8192u : 0u;
+                const uint32_t offset = page + static_cast<uint32_t>(lid & 7) * 512u;
+                if (read_k) es::slm_block_store<uint32_t, 128>(offset, k_vnni);
+                if (read_v) es::slm_block_store<uint32_t, 128>(offset + 4096u, v_vnni);
                 es::barrier();
 
                 if (row_ok) {
@@ -2366,48 +2452,78 @@ void launch_esimd_flash_prefill_gqa16_fp16(sycl::queue& q,
                         es::simd<float, 128> S = 0.0f;
 #pragma unroll
                         for (int kc = 0; kc < 8; ++kc) {
-                            es::simd<int, 128> kb = es::slm_block_load<int, 128>(static_cast<uint32_t>(kc) * 512u);
+                            es::simd<int, 128> kb = es::slm_block_load<int, 128>(page + static_cast<uint32_t>(kc) * 512u);
                             S = xmx::dpas<8, 8, float, float, int, int, kFp16, kFp16>(S, kb, q_fp16[kc]);
                         }
 
-                        // Stage 2: Exact FP32 online softmax + pack P[8, 16] to FP16 DPAS A-matrix!
+                        // Online softmax in FP32, then round the probabilities to FP16 for DPAS.
                         es::simd<int, 64> p_fp16 = 0;
+                        if constexpr (Grouped) {
+                            // Keep the eight heads in SIMD registers through both reductions.
+                            es::simd<float, 128> scores = S * kLog2E;
 #pragma unroll
-                        for (int m = 0; m < 8; ++m) {
-                            es::simd<float, 16> s_row = S.template select<16, 1>(m * 16) * kLog2E;
-                            s_row.merge(-1e30f, !valid_p);
-                            const float m_tile = es::hmax<float>(s_row);
-                            const float m_prev = m_cur[m];
-                            const float m_new = (m_tile > m_prev) ? m_tile : m_prev;
-                            const float alpha = (m_prev > -1e29f) ? es::exp2(m_prev - m_new) : 0.0f;
-                            es::simd<float, 16> p_row = es::exp2(s_row - m_new);
-                            p_row.merge(0.0f, !valid_p);
-                            l_cur[m] = l_cur[m] * alpha + hsum_f32_16(p_row);
-                            m_cur[m] = m_new;
-                            if (alpha != 1.0f) {
+                            for (int i = 0; i < 8; ++i)
+                                scores.template select<16, 1>(16 * i).merge(-1e30f, !valid_p);
+                            auto peak = reduce_heads<true>(scores);
+                            es::simd<float, 8> prior = m_cur;
+                            m_cur.merge(peak, peak > prior);
+                            es::simd<float, 8> alpha = es::exp2(prior - m_cur);
+                            alpha.merge(0.0f, prior <= -1e29f);
+                            es::simd<float, 128> probs;
 #pragma unroll
-                                for (int dc = 0; dc < 8; ++dc) {
-                                    o_acc[dc].template select<16, 1>(m * 16) *= alpha;
-                                }
+                            for (int i = 0; i < 8; ++i) {
+                                es::simd<float, 16> row = scores.template select<16, 1>(i * 16);
+                                es::simd<float, 16> p = es::exp2(row - static_cast<float>(m_cur[i]));
+                                p.merge(0.0f, !valid_p);
+                                probs.template select<16, 1>(i * 16) = p;
                             }
-                            es::simd<sycl::half, 16> ph = p_row;
-                            p_fp16.template select<8, 1>(m * 8) = ph.template bit_cast_view<int>();
+                            l_cur = l_cur * alpha + reduce_heads<false>(probs);
+#pragma unroll
+                            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                                for (int dc = 0; dc < 8; ++dc)
+                                    o_acc[dc].template select<16, 1>(i * 16) *= static_cast<float>(alpha[i]);
+                            es::simd<sycl::half, 128> ph = probs;
+                            p_fp16 = ph.template bit_cast_view<int>();
+                        } else {
+#pragma unroll
+                            for (int m = 0; m < 8; ++m) {
+                                es::simd<float, 16> s_row = S.template select<16, 1>(m * 16) * kLog2E;
+                                s_row.merge(-1e30f, !valid_p);
+                                const float m_tile = es::hmax<float>(s_row);
+                                const float m_prev = m_cur[m];
+                                const float m_new = (m_tile > m_prev) ? m_tile : m_prev;
+                                const float alpha = (m_prev > -1e29f) ? es::exp2(m_prev - m_new) : 0.0f;
+                                es::simd<float, 16> p_row = es::exp2(s_row - m_new);
+                                p_row.merge(0.0f, !valid_p);
+                                l_cur[m] = l_cur[m] * alpha + hsum_f32_16(p_row);
+                                m_cur[m] = m_new;
+                                if (alpha != 1.0f) {
+#pragma unroll
+                                    for (int dc = 0; dc < 8; ++dc) {
+                                        o_acc[dc].template select<16, 1>(m * 16) *= alpha;
+                                    }
+                                }
+                                es::simd<sycl::half, 16> ph = p_row;
+                                p_fp16.template select<8, 1>(m * 8) = ph.template bit_cast_view<int>();
+                            }
                         }
 
                         // Stage 3: O[8 heads, 128] += P @ V via 8 FP16 XMX DPAS!
 #pragma unroll
                         for (int dc = 0; dc < 8; ++dc) {
-                            es::simd<int, 128> vb = es::slm_block_load<int, 128>(4096u + static_cast<uint32_t>(dc) * 512u);
+                            es::simd<int, 128> vb = es::slm_block_load<int, 128>(page + 4096u + static_cast<uint32_t>(dc) * 512u);
                             o_acc[dc] = xmx::dpas<8, 8, float, float, int, int, kFp16, kFp16>(o_acc[dc], vb, p_fp16);
                         }
                     }
                 }
-                es::barrier();
+                if constexpr (!Grouped) es::barrier();
             }
 
             if (row_ok) {
+#pragma unroll
                 for (int m = 0; m < 8; ++m) {
-                    const float inv_l = (l_cur[m] > 0.0f) ? (1.0f / l_cur[m]) : 0.0f;
+                    const float inv_l = (l_cur[m] > 0.0f) ? (1.0f / static_cast<float>(l_cur[m])) : 0.0f;
                     float* out_p = out + (static_cast<size_t>(row) * static_cast<size_t>(n_head) + static_cast<size_t>(h_base + m)) * 128u;
 #pragma unroll
                     for (int dc = 0; dc < 8; ++dc) {
@@ -2587,9 +2703,29 @@ bool launch_esimd_flash_prefill_gqa16(sycl::queue& q, KvCacheFmt fmt,
                                       int sw_win, int kv_cap, float scale) {
     if (!sycl_rt::device_info(sycl_rt::current_device()).is_xe2_plus) return false;
     if (fmt != KvCacheFmt::Fp16 || head_dim != 128 || n_kv <= 0 || n_head != n_kv * 16 || T <= 0) return false;
-    launch_esimd_flash_prefill_gqa16_fp16(
-        q, q_buf, static_cast<const uint16_t*>(cache_k), static_cast<const uint16_t*>(cache_v),
-        out, d_pos, T, n_head, n_kv, sw_win, kv_cap, scale);
+    if (n_head == 32 && n_kv == 2 && T > 64 && T <= 1024 &&
+        sycl_rt::device_info(sycl_rt::current_device()).is_bmg) {
+        const bool aligned = ((reinterpret_cast<uintptr_t>(cache_k) | reinterpret_cast<uintptr_t>(cache_v)) & 63u) == 0;
+        if (aligned && sw_win == 2048 && kv_cap == 3072) {
+            launch_esimd_flash_prefill_gqa16_fp16<true, 2048>(
+                q, q_buf, static_cast<const uint16_t*>(cache_k), static_cast<const uint16_t*>(cache_v),
+                out, d_pos, T, n_head, n_kv, sw_win, kv_cap, scale);
+            return true;
+        }
+        if (aligned && sw_win == 0 && kv_cap == 0) {
+            launch_esimd_flash_prefill_gqa16_fp16<true, 0>(
+                q, q_buf, static_cast<const uint16_t*>(cache_k), static_cast<const uint16_t*>(cache_v),
+                out, d_pos, T, n_head, n_kv, sw_win, kv_cap, scale);
+            return true;
+        }
+        launch_esimd_flash_prefill_gqa16_fp16<true>(
+            q, q_buf, static_cast<const uint16_t*>(cache_k), static_cast<const uint16_t*>(cache_v),
+            out, d_pos, T, n_head, n_kv, sw_win, kv_cap, scale);
+    } else {
+        launch_esimd_flash_prefill_gqa16_fp16<false>(
+            q, q_buf, static_cast<const uint16_t*>(cache_k), static_cast<const uint16_t*>(cache_v),
+            out, d_pos, T, n_head, n_kv, sw_win, kv_cap, scale);
+    }
     return true;
 }
 
