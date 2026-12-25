@@ -6660,8 +6660,14 @@ class Service:
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
-        self.shared = clean_shared_defaults(defaults, hy4=self.hy4, nemochonk=getattr(self, "nemochonk", False),
-                                            muse=getattr(self, "muse", False))
+        self.shared = clean_shared_defaults(
+            defaults,
+            hy4=self.hy4,
+            qwen4=(getattr(self, "family", None) == "qwen4"),
+            ling32=getattr(self, "ling32", False),
+            nemochonk=getattr(self, "nemochonk", False),
+            muse=getattr(self, "muse", False),
+        )
         if self.shared_path:
             try:
                 if self.shared:
@@ -12568,7 +12574,14 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         svc.config_path = a.config                      # #564: the web page's Settings view
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
-        svc.shared = load_shared_settings(svc.shared_path, hy4=svc.hy4, muse=svc.muse)   # #4933: one unknown key no longer clears the rest
+        svc.shared = load_shared_settings(
+            svc.shared_path,
+            hy4=svc.hy4,
+            qwen4=(getattr(svc, "family", None) == "qwen4"),
+            ling32=getattr(svc, "ling32", False),
+            nemochonk=getattr(svc, "nemochonk", False),
+            muse=svc.muse,
+        )   # #4933: one unknown key no longer clears the rest
         if svc.shared:
             print("[strata] other apps use the Chat settings: " +
                   ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)
