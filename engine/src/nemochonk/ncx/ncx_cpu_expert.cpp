@@ -4,6 +4,7 @@
 #include "ncx_cpu_expert.hpp"
 
 #include "ncx_cpu_expert_impl.hpp"
+#include "ncx_cpu_expert_iq.hpp"
 #include "ncx_iq_codec.cuh"
 
 #include <algorithm>
@@ -241,6 +242,12 @@ struct NcxCpuExpertPool::Impl {
     };
     QBuf q1, q2;                 // q1: [n][768] W1 inputs, q2: [n][4096] W2 inputs
     std::vector<int> q1idx;      // job -> row of q1
+    // Pre-quantized Q8KBlk cache for GGUF IQ AVX2 (eliminates 32x W1 + 48x W2 redundant quantize_q8k calls!)
+    bool use_iq_q = false;
+    std::vector<Q8KBlk> iq_q1;   // [n * 3]
+    std::vector<Q8KBlk> iq_q2;   // [n * 16]
+    std::vector<int> iq_q1idx;   // job -> slot in iq_q1 (stride 3)
+    std::unique_ptr<std::atomic<int>[]> p1_qdone; // per unit: 1 once W2 iq_q2 is quantized
 
 
     // Units: jobs on the same slab (several tokens routed to one expert) are grouped, up to UMAX per unit, and run
@@ -279,11 +286,23 @@ struct NcxCpuExpertPool::Impl {
             alignas(64) float h[UMAX][P1_BLK];
             if (M == 1) {
                 const int j = mj[0];
+#if defined(NCX_CPUX_HAVE_X86)
+                if (use_iq_q && is_gguf_iq_code(j0.c1))
+                    rows_dot_iq_q_avx2(j0.c1, j0.slab, W1_COLS, bb * P1_BLK, P1_BLK, iq_q1.data() + (size_t)iq_q1idx[(size_t)j] * 3, h[0]);
+                else
+#endif
                 if (use_q && !is_gguf_iq_code(j0.c1)) qdot(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], q1.at((size_t)q1idx[(size_t)j] * W1_COLS), h[0]);
                 else dot(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], h[0]);
             } else {
                 float* outs[UMAX];
                 for (int m = 0; m < M; ++m) outs[m] = h[m];
+#if defined(NCX_CPUX_HAVE_X86)
+                if (use_iq_q && is_gguf_iq_code(j0.c1)) {
+                    const Q8KBlk* qps[UMAX];
+                    for (int m = 0; m < M; ++m) qps[m] = iq_q1.data() + (size_t)iq_q1idx[(size_t)mj[m]] * 3;
+                    rows_dot_iq_qm_avx2(j0.c1, j0.slab, W1_COLS, bb * P1_BLK, P1_BLK, qps, M, outs);
+                } else
+#endif
                 dotm(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs, M, outs);
             }
             for (int m = 0; m < M; ++m) {
@@ -295,6 +314,20 @@ struct NcxCpuExpertPool::Impl {
             }
         }
     }
+    void quantize_unit_w2(int u) {
+#if defined(NCX_CPUX_HAVE_X86)
+        if (!use_iq_q) return;
+        const int M = ulen[(size_t)u];
+        const int* mj = mem.data() + ustart[(size_t)u];
+        if (!is_gguf_iq_code(jobs[mj[0]].c2)) return;
+        for (int m = 0; m < M; ++m) {
+            const int j = mj[m];
+            quantize_q8k_avx2_pub(a_buf.data() + (size_t)j * W1_ROWS, W2_COLS >> 8, iq_q2.data() + (size_t)j * 16);
+        }
+#else
+        (void)u;
+#endif
+    }
     void w2_rows(int u, int r0, int nr) {
         const int M = ulen[(size_t)u];
         const int* mj = mem.data() + ustart[(size_t)u];
@@ -302,6 +335,12 @@ struct NcxCpuExpertPool::Impl {
         const uint8_t* w2_base = j0.w2_ptr ? j0.w2_ptr : (j0.slab + j0.w2off);
         if (M == 1) {
             const int j = mj[0];
+#if defined(NCX_CPUX_HAVE_X86)
+            if (use_iq_q && is_gguf_iq_code(j0.c2)) {
+                rows_dot_iq_q_avx2(j0.c2, w2_base, W2_COLS, r0, nr, iq_q2.data() + (size_t)j * 16, j0.y + r0);
+                return;
+            }
+#endif
             if (use_q && !is_gguf_iq_code(j0.c2))
                 qdot(T, j0.c2, w2_base, W2_ROWS, W2_COLS, r0, nr, a_buf.data() + (size_t)j * W1_ROWS,
                      q2.at((size_t)j * W1_ROWS), j0.y + r0);
@@ -309,15 +348,25 @@ struct NcxCpuExpertPool::Impl {
                 dot(T, j0.c2, w2_base, W2_ROWS, W2_COLS, r0, nr, a_buf.data() + (size_t)j * W1_ROWS, j0.y + r0);
             return;
         }
-        const float* xs[UMAX];
         float* outs[UMAX];
-        for (int m = 0; m < M; ++m) { xs[m] = a_buf.data() + (size_t)mj[m] * W1_ROWS; outs[m] = jobs[mj[m]].y + r0; }
+        for (int m = 0; m < M; ++m) outs[m] = jobs[mj[m]].y + r0;
+#if defined(NCX_CPUX_HAVE_X86)
+        if (use_iq_q && is_gguf_iq_code(j0.c2)) {
+            const Q8KBlk* qps[UMAX];
+            for (int m = 0; m < M; ++m) qps[m] = iq_q2.data() + (size_t)mj[m] * 16;
+            rows_dot_iq_qm_avx2(j0.c2, w2_base, W2_COLS, r0, nr, qps, M, outs);
+            return;
+        }
+#endif
+        const float* xs[UMAX];
+        for (int m = 0; m < M; ++m) xs[m] = a_buf.data() + (size_t)mj[m] * W1_ROWS;
         dotm(T, j0.c2, w2_base, W2_ROWS, W2_COLS, r0, nr, xs, M, outs);
     }
 
     void do_item(int it) {
         if (whole) {
             w1_blocks(it, 0, P1_ITEMS);
+            quantize_unit_w2(it);
             w2_rows(it, 0, W2_ROWS);
             return;
         }
@@ -325,11 +374,14 @@ struct NcxCpuExpertPool::Impl {
         if (it < n1) {
             const int u = it / i1, b = it % i1;
             w1_blocks(u, b * m1, m1);
-            p1_left[u].fetch_sub(1, std::memory_order_release);
+            if (p1_left[u].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                quantize_unit_w2(u);
+                p1_qdone[u].store(1, std::memory_order_release);
+            }
         } else {
             const int k = it - n1;
             const int u = k / i2, b = k % i2;
-            for (unsigned w = 0; p1_left[u].load(std::memory_order_acquire) != 0;) wait_backoff(w);
+            for (unsigned w = 0; p1_qdone[u].load(std::memory_order_acquire) == 0;) wait_backoff(w);
             w2_rows(u, b * P2_BLK * m2, P2_BLK * m2);
         }
     }
@@ -494,9 +546,13 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     I.a_buf.resize((size_t)n * W1_ROWS);
     if (I.p1_cap < nu) {
         I.p1_left.reset(new std::atomic<int>[(size_t)nu]);
+        I.p1_qdone.reset(new std::atomic<int>[(size_t)nu]);
         I.p1_cap = nu;
     }
-    for (int u = 0; u < nu; ++u) I.p1_left[u].store(I.i1, std::memory_order_relaxed);
+    for (int u = 0; u < nu; ++u) {
+        I.p1_left[u].store(I.i1, std::memory_order_relaxed);
+        I.p1_qdone[u].store(0, std::memory_order_relaxed);
+    }
     size_t need_zh = 0;
     for (int j = 0; j < n; ++j) if ((jobs[j].flags & 1) && !jobs[j].zh) ++need_zh;
     I.zh_buf.resize(need_zh * W1_COLS);
@@ -537,6 +593,29 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
             I.q1idx[(size_t)j] = found;
         }
     }
+    I.use_iq_q = false;
+#if defined(NCX_CPUX_HAVE_X86)
+    if (I.dot == rows_dot_avx2 && n > 0 && (is_gguf_iq_code(jobs[0].c1) || is_gguf_iq_code(jobs[0].c2))) {
+        I.use_iq_q = true;
+        I.iq_q1idx.resize((size_t)n);
+        I.iq_q1.resize((size_t)n * 3);
+        I.iq_q2.resize((size_t)n * 16);
+        int nq = 0;
+        for (int j = 0; j < n; ++j) {
+            const float* xp = I.x1[(size_t)j] ? I.x1[(size_t)j] : jobs[j].z;
+            int found = -1;
+            for (int k = std::max(0, j - 16); k < j; ++k) {
+                const float* xk = I.x1[(size_t)k] ? I.x1[(size_t)k] : jobs[k].z;
+                if (xk == xp) { found = I.iq_q1idx[(size_t)k]; break; }
+            }
+            if (found < 0) {
+                found = nq++;
+                quantize_q8k_avx2_pub(xp, W1_COLS >> 8, I.iq_q1.data() + (size_t)found * 3);
+            }
+            I.iq_q1idx[(size_t)j] = found;
+        }
+    }
+#endif
     I.done.store(0, std::memory_order_relaxed);
     I.total_items = total;
     I.pending = true;
