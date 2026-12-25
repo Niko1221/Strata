@@ -3098,6 +3098,18 @@ static bool test_ncx_tmax_clamp_11238() {
         ok &= (o == n);
     }
 
+    // Single-pass 5K prompt when borrowed pool cap >= n: must not split at 4096 (avoids double PCIe expert upload).
+    {
+        const int T = ncx::next_serve_prefill_chunk(0, 5051, -1, 8192, 512, true, 8192, 512);
+        ok &= (T == 5051);
+        // Agent turn crossing 4096 boundary within one chunk also stays single-pass.
+        const int T2 = ncx::next_serve_prefill_chunk(3600, 4600, -1, 4096, 512, true, 4096, 512);
+        ok &= (T2 == 1000);
+        // Long prompt exceeding one chunk still aligns intermediate checkpoints to ckpt_stride (8192).
+        const int T3 = ncx::next_serve_prefill_chunk(0, 16384, -1, 8192, 512, true, 8192, 512);
+        ok &= (T3 == 8192);
+    }
+
     std::printf("[%s] ncx clamped Tmax prefill chunking (#11238): %s\n",
                 ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
     return ok;
