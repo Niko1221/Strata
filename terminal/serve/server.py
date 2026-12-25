@@ -305,7 +305,11 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     SHARED_KEYS,
     SPLIT_KEYS,
     Server,
+    UnixServer,
     VISION_ON_DEMAND_BY_DEFAULT,
+    check_uds_path_available,
+    parse_uds_mode,
+    validate_uds_path,
     VISION_RESERVE_MIB,
     _ON_DEMAND_NOT_WITH,
     _component_exe,
@@ -9248,6 +9252,9 @@ def make_handler(svc: Service):
         body_read = False                                   # whether a handler took this request's body
         DRAIN_SECONDS = 5                                   # the longest an unread body is read and dropped
 
+        def address_string(self):
+            return self.client_address[0] if self.client_address else "unix"
+
         def log_message(self, fmt, *args):
             pass
 
@@ -9381,7 +9388,7 @@ def make_handler(svc: Service):
             host = self.headers.get("Host")
             if svc.api_key or host_allowed(host, svc.host_names, "*" in svc.allowed_hosts):
                 return True
-            print(f"[strata] refused a request for Host {host!r} from {self.client_address[0]}: not a name this server "
+            print(f"[strata] refused a request for Host {host!r} from {self.address_string()}: not a name this server "
                   f"answers to (add it to \"allowed_hosts\" in the config or STRATA_ALLOWED_HOSTS, or set an API key)",
                   flush=True)
             self._json(403, {"error": {"type": "forbidden", "message":
@@ -11337,6 +11344,20 @@ def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
     return httpd
 
 
+def serve_uds(svc: Service, uds_path: str | os.PathLike, *, mode: int = 0o600):
+    """Start an optional POSIX Unix domain socket HTTP listener (--uds)."""
+    if UnixServer is None:
+        raise OSError("Unix domain sockets are not supported on this platform")
+    uds_hosts = set(host_names_for("127.0.0.1", svc.allowed_hosts, svc.trusted_origins)) | {"unix"}
+    existing = getattr(svc, "host_names", None)
+    svc.host_names = (set(existing) | uds_hosts) if existing else uds_hosts
+    svc.start_telemetry()
+    uds = UnixServer(uds_path, make_handler(svc), mode=mode)
+    uds.svc = svc
+    threading.Thread(target=uds.serve_forever, daemon=True, name="strata-uds").start()
+    return uds
+
+
 def refresh_qwen4_gguf_profile(cfg: dict, env: dict) -> None:
     """Publish the managed CUDA GGUF profile on Load, before the engine reads it."""
     from strata_control import qwen4_family
@@ -11901,7 +11922,14 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--script", action="append",
                     help="the mock engine's answer (default: a short greeting); given more than once, requests get "
                          "them in turn and the last one repeats")
-    ap.add_argument("--port", type=int, default=8095)
+    ap.add_argument("--port", type=int, default=None,
+                    help="TCP port to listen on (default: 8095; cannot be combined with --uds)")
+    ap.add_argument("--uds", default=None, metavar="PATH",
+                    help="opt-in POSIX Unix domain socket path to serve on instead of TCP (absolute path; "
+                         "also \"uds\" in the config or $STRATA_UDS)")
+    ap.add_argument("--uds-mode", default=None, metavar="MODE",
+                    help="octal file permissions for --uds (default: 0600, e.g. 0660; "
+                         "also \"uds_mode\" in the config)")
     ap.add_argument("--ready-file", help="write a JSON instance record once the API is bound and model state is known")
     ap.add_argument("--owner-fd", type=int, help=argparse.SUPPRESS)
     ap.add_argument("--shutdown-timeout", type=float, default=None,
@@ -12072,6 +12100,23 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                               "prefill_gpu": int(pair[0]), "decode_gpu": int(pair[1])}
     if a.gpu is not None:
         cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
+    explicit_host = a.host is not None
+    explicit_port = a.port is not None
+    uds_raw = a.uds if a.uds is not None else (cfg.get("uds") or os.environ.get("STRATA_UDS", "").strip() or None)
+    uds_path: Path | None = None
+    uds_mode = 0o600
+    if uds_raw is not None:
+        if explicit_host or explicit_port:
+            ap.error("--uds cannot be combined with explicit --host or --port")
+        try:
+            uds_mode = parse_uds_mode(a.uds_mode if a.uds_mode is not None else cfg.get("uds_mode"))
+            uds_path = check_uds_path_available(uds_raw)
+        except (ValueError, OSError) as e:
+            ap.error(f"--uds {uds_raw!r}: {e}")
+    elif a.uds_mode is not None:
+        ap.error("--uds-mode requires --uds")
+    if a.port is None:
+        a.port = 8095
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
     supplied_args = argv if argv is not None else sys.argv[1:]
     if ("STRATA_API_KEY" in os.environ and not os.environ["STRATA_API_KEY"].strip()) or \
@@ -12089,10 +12134,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         print(f"[strata] {e}: set a key, or leave it out", file=sys.stderr)
         return 2
     # A key is recommended on a network, never required (owner decision 2026-10-20): the banner below warns once.
-    try:                                                # before the minutes of loading: is the port free?
-        Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
-    except OSError as e:
-        ap.error(listen_problem(a.host, a.port, e))
+    if uds_path is None:
+        try:                                            # before the minutes of loading: is the port free?
+            Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
+        except OSError as e:
+            ap.error(listen_problem(a.host, a.port, e))
     if cfg:
         _autocorrect_shape_config(cfg)
     if cfg.get("tokenizer"):
@@ -12593,43 +12639,61 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
               f"chat: {', '.join(hub.servers)}", flush=True)
         hub.start()
         atexit.register(hub.close)                      # the servers Strata started end with it
-    httpd = serve(svc, host=a.host, port=a.port)
-    bound_port = httpd.server_address[1]               # --port 0: report the port the OS actually assigned
-    svc.start_idle_unload()
-    svc.start_vision_idle()
-    here = "[::1]" if a.host == "::" else "127.0.0.1" if a.host in ("0.0.0.0", "") else f"[{a.host}]" if ":" in a.host else a.host
-    print(f"ready: http://{here}:{bound_port}/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, "
-          f"context {engine.max_context} tokens{', images on' if svc.has_vision() else ''}"
-          f"{', API key required' if svc.api_key else ''})", flush=True)
-    print(f"       open http://{here}:{bound_port}/ in a browser to chat; close this window to stop the model", flush=True)
-    if a.host not in ("127.0.0.1", "localhost", "::1"):
-        # issue #26: reachable from other devices - say at which address, and what can still block it
-        ips = [f"[{a.host}]"] if ":" in a.host and a.host != "::" else [] if a.host == "::" else lan_addresses()
-        for ip in ips:
-            print(f"       from other devices: http://{ip}:{bound_port}/   (API: http://{ip}:{bound_port}/v1)", flush=True)
-        if not ips:
-            address = "[<this PC's IPv6 address>]" if a.host == "::" else "<this PC's IP address>"
-            print(f"       from other devices: http://{address}:{bound_port}/", flush=True)
-        if not svc.api_key:
-            print("       WARNING: " + open_server_warning(bound_port, tools=svc.mcp is not None),
-                  flush=True)
-        if os.name == "nt":
-            print("       nothing arrives? Windows Firewall blocks it until allowed: accept its prompt for Python, or run "
-                  "in an admin PowerShell:\n         New-NetFirewallRule -DisplayName \"Strata " + str(bound_port) + "\" "
-                  "-Direction Inbound -Protocol TCP -LocalPort " + str(bound_port) + " -Action Allow -Profile Private\n"
-                  "       (and set this network to Private in Windows' network settings)", flush=True)
-    if a.open and cfg.get("open_browser") is not False:   # #609: the config's "open_browser": false wins (an older
-        import webbrowser                                  # run-<model>.bat still passes --open)
-        # on its own thread: webbrowser.open waits for the browser launcher, which on Linux can run for as long as
-        # the browser does, and the main thread must be free to take Ctrl+C and SIGTERM (#1872)
-        threading.Thread(target=webbrowser.open, daemon=True, name="strata-open-browser",
-                         args=(f"http://{here}:{bound_port}/",)).start()
-    if ready_path is not None or event_sink is not None:
-        ready_host = f"[{here}]" if ":" in here and not here.startswith("[") else here
-        record = {"schema_version": 1, "instance_id": svc.instance_id, "pid": os.getpid(),
-                  "api_url": f"http://{ready_host}:{bound_port}", "bound_host": a.host, "bound_port": bound_port,
-                  "model_id": svc.model, "model_state": "unloaded" if lazy else "ready",
-                  "api_state": "ready", "created_at": time.time()}
+    if uds_path is not None:
+        try:
+            httpd = serve_uds(svc, uds_path, mode=uds_mode)
+        except OSError as e:
+            raise SystemExit(f"[strata] could not bind --uds {uds_path}: {e}")
+        svc.start_idle_unload()
+        svc.start_vision_idle()
+        print(f"ready: unix://{uds_path}  (mode {uds_mode:04o}; OpenAI: /v1/chat/completions, "
+              f"Anthropic: /v1/messages, context {engine.max_context} tokens"
+              f"{', images on' if svc.has_vision() else ''}"
+              f"{', API key required' if svc.api_key else ''})", flush=True)
+        if ready_path is not None or event_sink is not None:
+            record = {"schema_version": 1, "instance_id": svc.instance_id, "pid": os.getpid(),
+                      "api_url": f"unix://{uds_path}", "uds_path": str(uds_path),
+                      "bound_host": None, "bound_port": None,
+                      "model_id": svc.model, "model_state": "unloaded" if lazy else "ready",
+                      "api_state": "ready", "created_at": time.time()}
+    else:
+        httpd = serve(svc, host=a.host, port=a.port)
+        bound_port = httpd.server_address[1]           # --port 0: report the port the OS actually assigned
+        svc.start_idle_unload()
+        svc.start_vision_idle()
+        here = "[::1]" if a.host == "::" else "127.0.0.1" if a.host in ("0.0.0.0", "") else f"[{a.host}]" if ":" in a.host else a.host
+        print(f"ready: http://{here}:{bound_port}/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, "
+              f"context {engine.max_context} tokens{', images on' if svc.has_vision() else ''}"
+              f"{', API key required' if svc.api_key else ''})", flush=True)
+        print(f"       open http://{here}:{bound_port}/ in a browser to chat; close this window to stop the model", flush=True)
+        if a.host not in ("127.0.0.1", "localhost", "::1"):
+            # issue #26: reachable from other devices - say at which address, and what can still block it
+            ips = [f"[{a.host}]"] if ":" in a.host and a.host != "::" else [] if a.host == "::" else lan_addresses()
+            for ip in ips:
+                print(f"       from other devices: http://{ip}:{bound_port}/   (API: http://{ip}:{bound_port}/v1)", flush=True)
+            if not ips:
+                address = "[<this PC's IPv6 address>]" if a.host == "::" else "<this PC's IP address>"
+                print(f"       from other devices: http://{address}:{bound_port}/", flush=True)
+            if not svc.api_key:
+                print("       WARNING: " + open_server_warning(bound_port, tools=svc.mcp is not None),
+                      flush=True)
+            if os.name == "nt":
+                print("       nothing arrives? Windows Firewall blocks it until allowed: accept its prompt for Python, or run "
+                      "in an admin PowerShell:\n         New-NetFirewallRule -DisplayName \"Strata " + str(bound_port) + "\" "
+                      "-Direction Inbound -Protocol TCP -LocalPort " + str(bound_port) + " -Action Allow -Profile Private\n"
+                      "       (and set this network to Private in Windows' network settings)", flush=True)
+        if a.open and cfg.get("open_browser") is not False:   # #609: the config's "open_browser": false wins (an older
+            import webbrowser                                  # run-<model>.bat still passes --open)
+            # on its own thread: webbrowser.open waits for the browser launcher, which on Linux can run for as long as
+            # the browser does, and the main thread must be free to take Ctrl+C and SIGTERM (#1872)
+            threading.Thread(target=webbrowser.open, daemon=True, name="strata-open-browser",
+                             args=(f"http://{here}:{bound_port}/",)).start()
+        if ready_path is not None or event_sink is not None:
+            ready_host = f"[{here}]" if ":" in here and not here.startswith("[") else here
+            record = {"schema_version": 1, "instance_id": svc.instance_id, "pid": os.getpid(),
+                      "api_url": f"http://{ready_host}:{bound_port}", "bound_host": a.host, "bound_port": bound_port,
+                      "model_id": svc.model, "model_state": "unloaded" if lazy else "ready",
+                      "api_state": "ready", "created_at": time.time()}
     interrupted = False
     drained = True
     try:
@@ -12669,7 +12733,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             # #6055: without --shutdown-timeout there is no wait, but a request that arrives while the engine closes is
             # still refused (503 server_draining, retry elsewhere) instead of being accepted and cut off with 0 tokens
             svc.begin_drain()
-        closers =[httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
+        closers = [httpd.shutdown, httpd.server_close, getattr(engine, "close", None), vision.shutdown if vision else None,
                    hub.close if hub is not None else None]
         try:
             for close in filter(None, closers):
