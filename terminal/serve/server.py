@@ -4800,7 +4800,9 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         elif decision.flags and drafting.slot_drafts_run(args, parallel_n, layer_split_of(cfg)):
             print(f"[strata] {drafting.SLOT_DRAFTS_LINE}", flush=True)
         elif decision.flags:
-            print(f"[strata] drafting: DFlash2 alone ({' '.join(decision.flags[:2])}, --draft-conf {args[args.index('--draft-conf') + 1] if '--draft-conf' in args else '-'})", flush=True)
+            window = drafting._flag_value(args, "--spec") if cfg.get(qwen4_kind.SPLIT_MARK) else None
+            spec = f", --spec {window}" if window is not None else ""
+            print(f"[strata] drafting: DFlash2 alone ({' '.join(decision.flags[:2])}{spec}, --draft-conf {args[args.index('--draft-conf') + 1] if '--draft-conf' in args else '-'})", flush=True)
         if decision.vocab:                                   # log only (a support log shows which draft vocabulary was used and why)
             print(f"[strata] drafting: {decision.vocab}", flush=True)
     # A card that is short of VRAM for this start (a single request on a small card, or "parallel" 2 or more, every request slot a session of its own) gets work moved off
