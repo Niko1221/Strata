@@ -928,6 +928,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
               (!force_on_ || mapped(64, (void**) &h_force_, (void**) &m_force_)) &&
               (cudaMalloc(&top4_scratch_, strata::kernels::kMtpTop4ScratchBytes) == cudaSuccess);
     if (!ok) { err = "mtp: mapped staging failed"; return false; }
+    if (h_top4_tok_ != nullptr) std::memset(h_top4_tok_, 0, kTop4MaxSteps * 4 * sizeof(int32_t));
+    if (h_top4_prob_ != nullptr) std::memset(h_top4_prob_, 0, kTop4MaxSteps * 4 * sizeof(float));
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;
     auto carve = [&](Bump& b, uint64_t carve_T, uint64_t carve_W) {
         const uint64_t carve_R2 = 2 * carve_T;
@@ -2449,7 +2451,7 @@ bool MtpDrafter::record_round_body(int T, bool coupled, cudaStream_t cs, std::st
         coupled_rec_ = false;
         select_j_ = -1;
     }
-    if (ok && m_top4_tok_ != nullptr && !coupled && strata::core::r9700_q4_draft_active()) {
+    if (ok && m_top4_tok_ != nullptr && !coupled && (top4_on_ || strata::core::r9700_q4_draft_active())) {
         const bool sub_t4 = dhead_ != nullptr;
         mtp_top4_prob(head_logits_, (int) (sub_t4 ? n_dvocab_ : n_vocab_), sub_t4 ? dvocab_ : nullptr,
                       m_top4_tok_, m_top4_prob_, cs, top4_scratch_);
@@ -2495,7 +2497,7 @@ bool MtpDrafter::record_step_body(int j, bool coupled, cudaStream_t cs, std::str
     kv_defer_rec_ = false;
     coupled_rec_ = false;
     select_j_ = -1;
-    if (ok && m_top4_tok_ != nullptr && !coupled && j >= 0 && j < kTop4MaxSteps && strata::core::r9700_q4_draft_active()) {
+    if (ok && m_top4_tok_ != nullptr && !coupled && j >= 0 && j < kTop4MaxSteps && (top4_on_ || strata::core::r9700_q4_draft_active())) {
         const bool sub_t4 = dhead_ != nullptr;
         mtp_top4_prob(head_logits_, (int) (sub_t4 ? n_dvocab_ : n_vocab_), sub_t4 ? dvocab_ : nullptr,
                       m_top4_tok_ + j * 4, m_top4_prob_ + j * 4, cs, top4_scratch_);
@@ -3083,7 +3085,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             n = j + 1;
             prefetch_ple(dj);
         }
-        if (cond_missing || top2_env()) {
+        if (cond_missing || top2_env() || top4_on_) {
             if (cudaStreamSynchronize(cs_) != cudaSuccess) {
                 err = std::string("mtp draft (cond): ") + cudaGetErrorString(cudaGetLastError());
                 return false;

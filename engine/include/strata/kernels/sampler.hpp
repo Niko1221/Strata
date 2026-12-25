@@ -156,6 +156,21 @@ bool sample_tokens_proposal(const float* logits, int n_tokens, int n_vocab, cons
                         const SamplerParams& p, const int32_t* dtok, const int32_t* qbuf, int n_q, int* out,
                         void* stream);
 
+// Tree-aware lossless sampled verification (`--spec-tree` / `STRATA_SPEC_TREE`).
+// For each tree node u in [0, n_tokens):
+//   - Philox counter is `p.counter + d_depth[u]` (matching T=1 autoregressive sampling on every root-to-leaf path).
+//   - When `d_drawn_tok[u] >= 0`: performs exact Leviathan rejection sampling against `qbuf + d_q_idx[u] * kSpecQStride`
+//     (or point mass at `d_drawn_tok[u]` if `d_q_idx[u] < 0`), emitting `d_drawn_tok[u]` on accept or a residual draw
+//     from norm(max(0, p_u - q_u)) on reject.
+//   - When `d_drawn_tok[u] < 0`: draws directly from `p_u` via `sampled_tail_warp` (bit-identical to T=1 `sample_tokens`).
+// All pointer arguments (`logits`, `history`, `d_depth`, `d_drawn_tok`, `d_q_idx`, `qbuf`, `out`) are device pointers.
+// `d_depth`, `d_drawn_tok`, `d_q_idx`, and `qbuf` may be null when unused.
+bool sample_tokens_tree(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+                        const SamplerParams& p, const int32_t* d_depth, const int32_t* d_drawn_tok,
+                        const int32_t* d_q_idx, const int32_t* qbuf, int n_q, int* out, void* stream);
+/// Returns true iff `sample_tokens_tree` is supported for `(n_tokens, n_vocab)` under the active sampler path.
+bool sample_tokens_tree_supported(int n_tokens, int n_vocab);
+
 // #4590: which tokens the repeat / frequency / presence penalties count.  By default only the current reply: the
 // tokens the answer has written (the window starts at the last prompt token, the one the first decode step feeds in).
 // The prompt, including earlier assistant turns in it, is not counted, so a number or a quoted answer in the new

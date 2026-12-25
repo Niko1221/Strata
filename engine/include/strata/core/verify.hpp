@@ -41,6 +41,7 @@
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/spec/ubtree.hpp"
+#include "strata/spec/core_spec_tree.hpp"
 
 #include <cuda_runtime.h>
 
@@ -156,6 +157,18 @@ public:
                     int32_t* out, std::string& err);
     /// Diagnostic (STRATA_UBTREE=4): use sequential gdn_step_norm_multi inside tree capture (linear chains only).
     void set_tree_seq_gdn(bool on) { tree_seq_gdn_ = on; }
+    /// Opt-in core tree speculative decoding (`--spec-tree` / `STRATA_SPEC_TREE`, default OFF).
+    /// Unlocks `run_tree16`, `commit_tree16`, exact intra-window QSA tree scoring, and `R_` compaction on any CUDA sm_70+.
+    void set_core_tree_enabled(bool on) {
+        if (on != core_tree_on_ && commit_tree_exec_ != nullptr) {
+            cudaGraphExecDestroy(commit_tree_exec_);
+            commit_tree_exec_ = nullptr;
+        }
+        core_tree_on_ = on;
+    }
+    bool core_tree_enabled() const { return core_tree_on_; }
+    /// Per-window stochastic metadata for sampled (`temp > 0`) tree verification (cleared after each `run`).
+    void set_tree_stoch_meta(const strata::spec::CoreTreeStochMeta* meta) { tree_stoch_meta_ = meta; }
     /// Returns true if the linear CUDA graph for width T (current sel_long_/ar_off_ mode) is already captured.
     bool linear_graph_ready(int T) const {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -968,6 +981,9 @@ private:
     const strata::spec::TreePlan* active_tree_ = nullptr;
     const strata::spec::TreePlan16* active_tree16_ = nullptr;
     bool has_active_tree() const { return active_tree_ != nullptr || active_tree16_ != nullptr; }
+    bool core_tree_on_ = false;
+    const strata::spec::CoreTreeStochMeta* tree_stoch_meta_ = nullptr;
+    int32_t* d_tree_stoch_ = nullptr;
     bool tree_rec_ = false;
     bool tree_seq_gdn_ = false;
     static constexpr int kTreeCap = strata::spec::TreePlan16::kMaxT;
