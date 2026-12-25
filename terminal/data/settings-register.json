@@ -7436,6 +7436,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_CPU_IQ_EXACT1_TYPES",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/native_expert.cpp",
+     "line": 707,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1325"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "With STRATA_CPU_IQ_ALL_EXACT1=1: a comma list of ggml types (16 IQ2_XXS, 17 IQ2_XS, 18 IQ3_XXS, 21 IQ3_S, 22 IQ2_S) that take the exact one-token rows; the others keep their one-token path. Bitwise the same either way. [docs/DETAILS.md]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_CPU_YMM",
    "backends": [
     "cpu"
