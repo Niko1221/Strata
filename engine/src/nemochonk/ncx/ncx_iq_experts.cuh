@@ -759,7 +759,8 @@ __global__ void __launch_bounds__(256) k_iq_tc_w1(
 
     float* sh = reinterpret_cast<float*>(sm1);  // [8][128] = 4096 B
     const int rA = warp * 16 + g, rB = rA + 8;
-    #pragma unroll 1
+    // Unrolled: a run-time n would index acc[n] dynamically, which keeps all of acc in local memory (STACK) for the MMA loop above as well.
+    #pragma unroll
     for (int n = 0; n < NT; ++n) {
         if (n * 8 >= cnt) break;
         __syncthreads();
