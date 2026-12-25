@@ -1429,7 +1429,8 @@ def run_connect(a: argparse.Namespace) -> int:
     key = a.key or (os.environ.get(a.key_env) if a.key_env else None) or info.get("key") or ""
     model = a.model or info.get("model") or "strata"
     context = a.context or info.get("context") or 32768
-    tgt = harness.target(url, key, model, context, vision=h.id == "opencode" and _connect_vision(url, model))
+    vision = h.id in ("opencode", "pi", "omp", "openclaw", "cline") and _connect_vision(url, model)
+    tgt = harness.target(url, key, model, context, vision=vision)
     out = harness.render(h, tgt)
     shown_key = key if a.show_key else None
     if machine:

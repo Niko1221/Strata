@@ -198,7 +198,8 @@ With `--output json` the object has the file and environment fields, `checks` (o
 `seconds`) and `checked_server`. `ok` is true only when both checks passed. The exit code is 0 when both worked and 1 otherwise;
 then `error` says which check failed or that the server could not be reached.
 
-The OpenCode setup includes image input when the running Strata server reports it for the selected model.
+OpenCode, pi, oh-my-pi, OpenClaw and Cline get image input only when the running Strata server reports it for the selected model.
+If the server is offline, the setup is text-only. Run `strata connect <app> --write` again with the model running to update it.
 
 Each configuration was tested against a Strata server at 32K context. Known limits are printed in plain words, for example:
 Claude Code needs `CLAUDE_CODE_MAX_CONTEXT_TOKENS`; OpenCode needs `limit.input`; Hermes refuses windows under 64K unless set up
