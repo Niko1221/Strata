@@ -2290,6 +2290,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ARENA_TIER_ORDER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 7462,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Set to 1 to group a private pin-by-need arena by hotness tier. Each registration covers whole padded experts in one tier, up to 256 MiB. Other values keep the original layout.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ARGMAX_MULTI",
    "backends": [
     "cuda-hip",

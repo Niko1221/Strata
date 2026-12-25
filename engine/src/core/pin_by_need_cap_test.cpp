@@ -1,15 +1,90 @@
 // src/core/pin_by_need_cap_test.cpp - PinnedArena::ByNeed cap resolution and log formatting (#7714, no GPU needed).
 #include "strata/core/pin_by_need_cap.hpp"
+#include "strata/core/pinned.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
 
+static void test_tier_ranges() {
+    using strata::core::PinnedArena;
+    using Ranges = std::vector<std::pair<uint64_t, uint64_t>>;
+    constexpr uint64_t chunk = 256ull << 20, page = 4096;
+    PinnedArena::ByNeed plan;
+    CHECK(plan.tier_ranges(0).empty());
+    plan.blob_ends = {page, chunk, chunk + page, chunk + 2 * page, chunk + 3 * page};
+    plan.tier0_count = 3;
+    CHECK(plan.tier_ranges(page - 1).empty());
+    CHECK((plan.tier_ranges(chunk - 1) == Ranges{{0, page}}));
+    CHECK((plan.tier_ranges(chunk) == Ranges{{0, chunk}}));
+    CHECK((plan.tier_ranges(chunk + 3 * page - 1) ==
+           Ranges{{0, chunk}, {chunk, page}, {chunk + page, page}}));
+    CHECK((plan.tier_ranges(0) == Ranges{{0, chunk}, {chunk, page}, {chunk + page, 2 * page}}));
+    plan.tier0_count = 0;
+    CHECK((plan.tier_ranges(0) == Ranges{{0, chunk}, {chunk, 3 * page}}));
+    plan.blob_ends = {page, chunk + 2 * page};
+    CHECK((plan.tier_ranges(0) == Ranges{{0, page}}));   // the next blob alone exceeds 256 MiB
+}
+
+static void test_tier_order() {
+    using strata::core::PadMap;
+    // Invalid, duplicate and missing pairs, with the first duplicate straddling the tier boundary.
+    PadMap map;
+    map.stride = {4096, 8192};
+    map.dst_off = {0, 12288};
+    CHECK(map.blob_off(1, 2) == 28672);
+    const auto partial = map.order_by_tier(3, {{1, 2}, {-1, 0}, {0, 1}, {1, 2}, {2, 0}, {0, 3}, {1, 0}}, 3);
+    CHECK(partial.tier0_count == 2);
+    CHECK((partial.blob_ends == std::vector<uint64_t>{8192, 12288, 20480, 24576, 28672, 36864}));
+    CHECK((map.perm_off == std::vector<uint64_t>{20480, 8192, 24576, 12288, 28672, 0}));
+    CHECK(map.blob_off(1, 2) == 0 && map.blob_off(0, 2) == 24576);
+
+    // Visit every blob once in a different order, without allocating the weights. The same
+    // 10 GiB cap cuts through tier 0 with uniform strides and tier 1 with mixed strides.
+    constexpr size_t count = 40 * 256, first = 6200;
+    constexpr uint64_t cap = 10ull << 30;
+    std::vector<std::pair<int32_t, int32_t>> ranked;
+    for (size_t i = 0; i < count; ++i) {
+        const int id = (int) ((37 * i + 7) % count);
+        ranked.emplace_back(id / 256, id % 256);
+    }
+    for (bool mixed : {false, true}) {
+        PadMap pad;
+        for (int l = 0; l < 40; ++l) pad.stride.push_back(mixed && l % 2 ? 1245184 : 1769472);
+        const auto plan = pad.order_by_tier(256, ranked, first);
+        CHECK(plan.tier0_count == first && plan.blob_ends.size() == count);
+        if (plan.blob_ends.size() != count) continue;
+        uint64_t at = 0, expected = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const auto [l, e] = ranked[i];
+            CHECK(pad.blob_off(l, e) == at && at % 4096 == 0);
+            at += pad.stride[(size_t) l];
+            CHECK(plan.blob_ends[i] == at);
+            if (at <= cap) expected = at;
+        }
+        const uint64_t split = plan.blob_ends[first - 1];
+        CHECK((split < cap) == mixed);
+        const auto runs = plan.tier_ranges(cap);
+        uint64_t end = 0;
+        for (const auto& [off, len] : runs) {
+            CHECK(off == end && len && len <= (256ull << 20));
+            end += len;
+            CHECK(off >= split || end <= split);
+            CHECK(std::binary_search(plan.blob_ends.begin(), plan.blob_ends.end(), end));
+        }
+        CHECK(end == expected && runs.size() <= 42);
+    }
+}
+
 int main() {
     using namespace strata::core;
     constexpr uint64_t GiB = 1ull << 30;
+
+    test_tier_ranges();
+    test_tier_order();
 
     // auto-limit query predicate: only Windows + enabled + no caller cap + env_gib == -2
     CHECK(by_need_needs_auto_limit(true, false, -2, 0));
