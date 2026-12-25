@@ -18119,8 +18119,20 @@ int main(int argc, char** argv) {
         bool serve_ubtree_ready = false;
         if (!use_df2 && use_mtp && !multi_gpu && n_stages == 1 &&
             (!ss.ple.ready() || ((ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) && ss.ple.w.value_bf16 != nullptr)) &&
-            strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_TREE", true)) {
+            strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_TREE", false)) {
             serve_ubtree_ready = true;
+#if defined(STRATA_HAVE_Q4S)
+            if (!o.pack.empty()) {
+                std::ifstream in(std::filesystem::path(o.pack) / "native_experts.txt");
+                std::string ln;
+                while (in && std::getline(in, ln)) {
+                    if (ln.size() >= 3 && ln[0] == 's' && ln[1] == 'k' && (ln[2] == ' ' || ln[2] == '\t')) {
+                        strata::core::R9700LinearDinkelbach::set_q4s_prior(true);
+                        break;
+                    }
+                }
+            }
+#endif
             std::fprintf(stderr, "strata serve: R9700 MTP-Only Top-4 Comb Tree%d + multi-node suffix active (0-ULP QSA/GDN)\n",
                          std::min<int>(strata::spec::TreePlan16::kMaxT, strata::kernels::kWindowMaxT));
         }
@@ -33505,7 +33517,7 @@ int main(int argc, char** argv) {
             bool srv_have_tree = false;
             const bool srv_mtp_tree = serve_ubtree_ready && !req_df2 && use_mtp && req_sp.greedy && req_sp.temperature <= 0.0f &&
                                       hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr &&
-                                      strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_TREE", true);
+                                      strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_TREE", false);
             const bool srv_ubtree_req = !batch_direct_slot && serve_ubtree_ready && (req_df2 || srv_mtp_tree) && req_sp.greedy && req_sp.temperature <= 0.0f &&
                                         hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr;
             const bool srv_hybrid_mtp = srv_ubtree_req && req_df2 && use_mtp && df2.tree16_mode() &&
