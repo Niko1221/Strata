@@ -145,6 +145,43 @@ class Official1214TemplateAndDsml(unittest.TestCase):
                                 args = "".join(e.text for e in events if e.kind == "tool_args" and e.call.id == call.id)
                                 self.assertEqual(json.loads(args), call.arguments)
 
+    def test_bare_invoke_and_unclosed_calls_preserve_streamed_prose_whitespace(self):
+        tools = [{"name": "ping", "parameters": {"type": "object", "properties": {}}}]
+        # 1. Bare <｜DSML｜ invoke> (no outer <｜DSML｜ calls>) returns to "text" state on close
+        bare = '<｜DSML｜ invoke name="ping"></｜DSML｜ invoke>Hello world\nNext line.'
+        want_bare = '<tool_call>\n<function=ping>\n</function>\n</tool_call>\nHello world\nNext line.'
+        for chunks in (
+            [bare],
+            [bare[i:i + 1] for i in range(len(bare))],
+            [bare[i:i + 3] for i in range(0, len(bare), 3)],
+            ['<｜DSML｜ invoke name="ping"></｜DSML｜ invoke>', "Hello", " ", "world", "\n", "Next", " ", "line."],
+        ):
+            t = dsml.DsmlTranslator()
+            got = "".join(t.feed(c) for c in chunks) + t.flush()
+            self.assertEqual(got, want_bare, chunks)
+            self.assertEqual(t.state, "text")
+
+        # 2. Stray prose inside an unclosed <｜DSML｜ calls> block keeps its spaces and newlines identically across splits
+        unclosed = '<｜DSML｜ calls>\n<｜DSML｜ invoke name="ping"></｜DSML｜ invoke>\nHello world\nLine 2.'
+        want_unclosed = '<tool_call>\n<function=ping>\n</function>\n</tool_call>\nHello world\nLine 2.'
+        for chunks in (
+            [unclosed],
+            [unclosed[i:i + 1] for i in range(len(unclosed))],
+            ['<｜DSML｜ calls>\n', '<｜DSML｜ invoke name="ping"></｜DSML｜ invoke>', "\n", "Hello", " ", "world", "\n", "Line", " ", "2."],
+        ):
+            t = dsml.DsmlTranslator()
+            got = "".join(t.feed(c) for c in chunks) + t.flush()
+            self.assertEqual(got, want_unclosed, chunks)
+
+        # 3. End-to-end DsmlOutputParser: tool call + following streamed prose preserve spacing
+        parser = dsml.DsmlOutputParser(thinking=False, tools=tools)
+        events = []
+        for c in ['<｜DSML｜ invoke name="ping"></｜DSML｜ invoke>', "Hello", " ", "world", "\n", "Next", " ", "line."]:
+            events.extend(parser.feed(c))
+        events.extend(parser.finish("stop"))
+        self.assertEqual([e.call.name for e in events if e.kind == "tool_call"], ["ping"])
+        self.assertEqual("".join(e.text for e in events if e.kind == "content"), "Hello world\nNext line.")
+
 
 class Dsv41SamplingKindAndVision(unittest.TestCase):
     def test_official_sampling_defaults(self):
