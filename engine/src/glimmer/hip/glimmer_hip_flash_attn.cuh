@@ -694,10 +694,6 @@ inline bool launch_flash_prefill_wmma(
             detail::k_hip_flash_prefill_gqa16_wmma<4><<<grid, 128, 0, stream>>>(
                 q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale);
             return hipGetLastError() == hipSuccess;
-        case 5:
-            detail::k_hip_flash_prefill_gqa16_wmma<5><<<grid, 128, 0, stream>>>(
-                q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale);
-            return hipGetLastError() == hipSuccess;
         default:
             return false;
     }
