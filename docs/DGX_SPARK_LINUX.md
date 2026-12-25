@@ -187,6 +187,16 @@ expert exchanges. This also enables graphs for the DFly2 drafter.
 prompts that extend the cached prefix. `--draft dfly2` enables DFly2 on packs
 that contain the drafter. Add `--vision FILE` on an image-capable configuration.
 
+## Slow start with `--mmap-experts`: `STRATA_FILL_STAGED=1`
+
+On an RTX Spark N1X laptop, copying weights to the GPU straight from a mapped file gets slower with every new page the
+copy touches, down to about 40 MB/s. The start then takes many minutes, and a long prompt can end in a "no progress"
+stop, because its expert refill outlasts the 60 s watchdog (#5678). `STRATA_FILL_STAGED=1` copies through pinned
+buffers instead. It is off by default.
+
+The slowdown depends on the page size behind the mapping. It was worst with the pack on an NTFS partition (ntfs3) and
+much milder on btrfs. It was not measured on a DGX Spark.
+
 ## What this does not cover
 
 Qwen3.8-Flash-Next decode on the 48-SM GB10 is limited by the GPU's work, about 930 kernel launches per token. No configuration switch measured here moved it more
