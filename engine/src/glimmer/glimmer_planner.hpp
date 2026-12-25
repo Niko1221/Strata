@@ -12,6 +12,7 @@
 //     to CPU or global KV pages to Tier-1 RAM / Tier-2 NVMe instead.
 
 #include <algorithm>
+#include <cstdlib>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -280,6 +281,12 @@ inline double kv_bytes_per_token_per_layer(GlimmerKvFormat fmt) noexcept {
 // WDDM / Linux driver safety reserve for discrete GPUs.
 inline uint64_t glimmer_vram_safety_reserve(uint64_t vram_bytes, bool is_uma) noexcept {
     if (is_uma) return 6ull * kGiB; // UMA uses MemAvailable - 6 GiB
+    // Dedicated cards: GLIMMER_VRAM_RESERVE_MIB (>= 64) replaces the fixed reserve, e.g. to hand a
+    // headless 16 GB card's full VRAM to a paged KV pool (1024 MiB -> 256 MiB).
+    if (const char* e = std::getenv("GLIMMER_VRAM_RESERVE_MIB"); e && *e) {
+        const long mib = std::strtol(e, nullptr, 10);
+        if (mib >= 64) return static_cast<uint64_t>(mib) * kMiB;
+    }
     const double gib = static_cast<double>(vram_bytes) / static_cast<double>(kGiB);
     if (gib <= 8.5)  return 640ull * kMiB;
     if (gib <= 10.5) return 920ull * kMiB;
