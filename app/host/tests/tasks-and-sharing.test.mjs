@@ -37,3 +37,27 @@ test('sharing never exposes host controls or files, and a key is checked when on
   } finally {await share.stop();}
   assert.equal(share.state().active,false);
 });
+test('a task may carry its own run limit; without one the service default applies', async () => {
+  let saved=[], release;
+  const service=createTaskService({read:()=>saved,write:t=>{saved=structuredClone(t);},timeoutMs:300,run:(t,signal)=>new Promise((resolve,reject)=>{release=()=>resolve({text:'Done.',demo:false});signal?.addEventListener('abort',()=>reject(new Error('aborted')),{once:true});})});
+  const base={title:'Long job',prompt:'Work.',frequency:'daily',at:'03:00',weekday:1,timeZone:'UTC',enabled:false};
+  assert.equal(validateTask({...base,timeoutMs:'480000'}).timeoutMs,480000);
+  assert.equal(validateTask({...base,timeoutMs:0}).timeoutMs,null);
+  assert.equal(validateTask({...base,timeoutMs:30*24*60*60*1000}).timeoutMs,7*24*60*60*1000);
+  const a=service.put(base);
+  assert.equal(a.timeoutMs,null);
+  void service.execute(a.id);
+  await new Promise(resolve=>setTimeout(resolve,400));
+  assert.equal(saved.find(t=>t.id===a.id).status,'cancelled');
+  const c=service.put({...base,timeoutMs:120000});
+  assert.equal(service.put({enabled:false},c.id).timeoutMs,120000);
+  const b=service.put({...base,timeoutMs:60000});
+  assert.equal(b.timeoutMs,60000);
+  void service.execute(b.id);
+  await new Promise(resolve=>setTimeout(resolve,400));
+  assert.equal(saved.find(t=>t.id===b.id).status,'running');
+  release({text:'Done.',demo:false});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(saved.find(t=>t.id===b.id).status,'done');
+  service.close();
+});

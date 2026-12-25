@@ -1,10 +1,23 @@
-import { tr } from '../lib/i18n';
-import { useState } from 'react';
+import { tr, localeTag } from '../lib/i18n';
+import { useMemo, useState } from 'react';
 import { Btn, Dialog, Icon, Select, ErrorNotice } from './ui';
 import { api } from '../lib/client';
 import { useNative } from '../lib/native';
 import { useStore } from '../lib/store';
 import type { Task } from '../lib/tasks';
+import { clockText, durationText, nextStartAt, stopAfterAt } from '../lib/tasks';
+
+/** The moment a preview names, in the task's zone and the person's locale: "18 дек., 17:00". */
+const when = (ms: number, timeZone: string) => new Date(ms).toLocaleString(localeTag(), { timeZone, day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+
+/** The stop clock a saved run limit implies, so editing shows what was set. A limit always lands on a clock time. */
+function restoreStopAt(task: Task): string {
+    const ms = Number(task.timeoutMs);
+    if (!Number.isFinite(ms) || ms <= 0) return '';
+    const next = task.nextRunAt ? Date.parse(task.nextRunAt) : NaN;
+    const start = Number.isFinite(next) && next > Date.now() ? next : nextStartAt(task);
+    return start == null ? '' : clockText(start + ms, task.timeZone);
+}
 export function TaskEditor({ task, assistant = false, onClose, onSaved }: {
     task: Task;
     assistant?: boolean;
@@ -13,12 +26,20 @@ export function TaskEditor({ task, assistant = false, onClose, onSaved }: {
 }) {
     const [editor, setEditor] = useState<Task>({ ...task });
     const [step, setStep] = useState<0 | 1>(0), [ai, setAi] = useState(assistant);
+    const [stopAt, setStopAt] = useState(() => restoreStopAt(task));
     const [description, setDescription] = useState(''), [suggestion, setSuggestion] = useState(false), [pending, setPending] = useState(false), [error, setError] = useState('');
     const library = useStore(s => s.library);
     const native = useNative();
     const nativeReady = !!native?.instances.some(i => i.status === 'ready');
     const canDraft = !!library?.loaded || nativeReady;
     const valid = !!editor.title.trim() && !!editor.prompt.trim();
+    // Live preview of the run limit: the next schedule start, the first stop clock after it, and the time between.
+    const limit = useMemo(() => {
+        if (!stopAt) return null;
+        const start = nextStartAt(editor);
+        const stop = start == null ? null : stopAfterAt(start, stopAt, editor.timeZone);
+        return start == null || stop == null ? null : { start, stop, ms: stop - start };
+    }, [stopAt, editor.frequency, editor.at, editor.weekday, editor.timeZone]);
     async function action(fn: () => Promise<unknown>) { setPending(true); setError(''); try {
         await fn();
         window.dispatchEvent(new Event('strata:tasks'));
@@ -30,7 +51,12 @@ export function TaskEditor({ task, assistant = false, onClose, onSaved }: {
     finally {
         setPending(false);
     } }
-    async function save() { await (editor.id ? api.patch(`/api/tasks/${editor.id}`, editor) : api.post('/api/tasks', editor)); onClose(); }
+    async function save() {
+        // The record keeps the duration between the next start and the stop clock; empty keeps the service default.
+        const body: Task = { ...editor, timeoutMs: limit ? limit.ms : null };
+        await (editor.id ? api.patch(`/api/tasks/${editor.id}`, body) : api.post('/api/tasks', body));
+        onClose();
+    }
     return <Dialog open title={tr(editor.id ? 'Edit task' : ai ? 'Create with AI' : 'New task')} onClose={() => !pending && onClose()} actions={<>
     <Btn disabled={pending} onClick={() => step ? setStep(0) : onClose()}>{tr(step ? 'Back' : 'Cancel')}</Btn>
     {tr(step === 0 ? <Btn variant="primary" disabled={pending || !valid} onClick={() => setStep(1)}>{tr("Choose schedule ")}<Icon name="chevron" className="wizard-next" size={14}/></Btn> : <Btn variant="primary" disabled={pending || !valid} onClick={() => void action(save)}>{tr(pending ? 'Saving…' : editor.id ? 'Save changes' : 'Create task')}</Btn>)}
@@ -58,6 +84,7 @@ export function TaskEditor({ task, assistant = false, onClose, onSaved }: {
       </> : <>
         <div className="task-schedule-summary"><strong>{editor.title}</strong><p className="small muted">{editor.prompt}</p></div>
         <div className="task-schedule"><div className="input-field"><span>{tr("Repeat")}</span><Select ariaLabel={tr("Repeat task")} value={editor.frequency} options={[{ value: 'hourly', label: 'Every hour' }, { value: 'daily', label: 'Every day' }, { value: 'weekdays', label: 'Weekdays' }, { value: 'weekly', label: 'Every week' }]} onChange={frequency => setEditor({ ...editor, frequency })}/></div>{tr(editor.frequency !== 'hourly' ? <label className="input-field"><span>{tr("Time")}</span><input type="time" className="st-input" disabled={pending} value={editor.at} onChange={e => setEditor({ ...editor, at: e.target.value })}/></label> : null)}{tr(editor.frequency === 'weekly' ? <div className="input-field"><span>{tr("Day")}</span><Select ariaLabel={tr("Day of week")} value={String(editor.weekday)} options={['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'].map((label, i) => ({ value: String(i), label }))} onChange={v => setEditor({ ...editor, weekday: Number(v) })}/></div> : null)}</div>
+        <div className="input-field"><span>{tr("Run limit")}</span><input type="time" className="st-input" disabled={pending} value={stopAt} onChange={e => setStopAt(e.target.value)} aria-label={tr("The clock time a run must stop by")}/>{tr(limit ? <small className="muted">{tr("Start {0} → Stop {1} · {2}", [when(limit.start, editor.timeZone), when(limit.stop, editor.timeZone), durationText(limit.ms)])}</small> : stopAt ? <small className="muted">{tr("The stop time cannot be worked out for this schedule — change the schedule above.")}</small> : <small className="muted">{tr("Leave empty for the default 15-minute limit. Set a time to let a run work longer, up to the next day.")}</small>)}</div>
         <div className="input-field"><span>{tr("What this task may do")}</span><Select ariaLabel={tr("What this task may do")} value={editor.mode ?? 'plan'} options={[{ value: 'plan', label: 'Look only, change nothing' }, { value: 'manual', label: 'Stop and tell me before changing anything' }, { value: 'bypass', label: 'Bypass permissions' }]} onChange={mode => setEditor({ ...editor, mode: mode as Task['mode'] })}/>{tr((editor.mode ?? 'plan') === 'bypass' ? <small className="muted">{tr("Runs tools and edits automatically without asking.")}</small> : null)}</div>
         <label className="row small"><input type="checkbox" disabled={pending} checked={editor.enabled} onChange={e => setEditor({ ...editor, enabled: e.target.checked })}/>{tr("Run on schedule")}</label>
         <p className="xs muted">{tr(editor.timeZone)}{tr(" \u00B7 Missed runs are skipped while Strata is closed.")}</p>

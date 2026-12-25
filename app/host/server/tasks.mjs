@@ -7,6 +7,14 @@ import { randomUUID } from 'node:crypto';
 import { lastLine } from './task-report.mjs';
 const frequencies = ['hourly', 'daily', 'weekdays', 'weekly'];
 export const TASK_MODES = ['plan', 'manual', 'bypass'];
+
+// A task may carry its own wall-clock limit for one run (`timeoutMs`); null or absent means the service default applies.
+const MAX_TIMEOUT_MS = 7 * 24 * 60 * 60 * 1000; // a practical ceiling for scheduled runs
+function normalizeTimeout(input) {
+  const n = Number(input);
+  if (!Number.isFinite(n) || n <= 0) return null; // not set, zero or garbage -> the service default
+  return Math.min(Math.round(n), MAX_TIMEOUT_MS);
+}
 export function validateTask(input) {
   const title = String(input.title ?? '').trim(), prompt = String(input.prompt ?? '').trim();
   if (!title || title.length > 120) throw new Error('Use a task name of 1–120 characters.');
@@ -19,7 +27,7 @@ export function validateTask(input) {
   new Intl.DateTimeFormat('en', { timeZone }).format();
   const mode = input.mode ?? 'plan';
   if (!TASK_MODES.includes(mode)) throw new Error('Choose what this task may do.');
-  return { title, prompt, frequency: input.frequency, at: input.at, weekday, timeZone, mode, enabled: input.enabled !== false };
+  return { title, prompt, frequency: input.frequency, at: input.at, weekday, timeZone, mode, enabled: input.enabled !== false, timeoutMs: normalizeTimeout(input.timeoutMs) };
 }
 export function nextRun(task, after = Date.now()) {
   const format = new Intl.DateTimeFormat('en-GB', { timeZone: task.timeZone, year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
@@ -65,7 +73,9 @@ export function createTaskService({ read, write, run, notify = () => {}, now = D
     // A new run replaces the last one's problem (error and the note that something needed a yes) and its dismissal, so the board only ever shows the newest.
     t.status = 'running'; t.lastRunAt = new Date(now()).toISOString(); t.error = null; t.attention = null; t.ackedAt = null; t.lastLine = null; t.finishedAt = null; t.files = [];
     t.nextRunAt = t.enabled ? nextRun(t, now()) : null; save();
-    const timeout = setTimeout(() => controller.abort(), timeoutMs); timeout.unref?.();
+    // A task may carry its own limit (t.timeoutMs); without one the service default applies.
+    const runLimit = Number(t.timeoutMs) > 0 ? Number(t.timeoutMs) : timeoutMs;
+    const timeout = setTimeout(() => controller.abort(), runLimit); timeout.unref?.();
     try { const result = await run(t, controller.signal); t.output = result.text.slice(0, 100000); t.demo = result.demo; t.attention = result.attention ?? null; t.lastLine = lastLine(result.text); t.files = Array.isArray(result.files) ? result.files.slice(0, 30) : []; t.status = 'done'; }
     catch (e) { t.status = controller.signal.aborted ? 'cancelled' : 'error'; t.error = controller.signal.aborted ? 'Run stopped.' : String(e.message ?? e); }
     finally { t.finishedAt = new Date(now()).toISOString(); clearTimeout(timeout); controllers.delete(id); save(); try { notify(t); } catch { /* a notification is a courtesy */ } }
