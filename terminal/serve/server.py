@@ -7885,6 +7885,15 @@ class Service:
                     i for i, ty in enumerate(types)
                     if ty == 3 and i < len(toks) and toks[i] in inkling_dialect.ALL_CHANNEL_TAGS
                 }
+        muse_special_ids = None
+        if self.muse and hasattr(parser, "feed_token"):
+            types = getattr(self.tok, "token_types", None)
+            toks = getattr(self.tok, "tokens", None)
+            if types and toks:
+                muse_special_ids = {
+                    i for i, ty in enumerate(types)
+                    if ty == 3 and i < len(toks) and toks[i] in muse_dialect.ALL_CHANNEL_TAGS
+                }
         think_end_special_id = None
         if self.family == "qwen4" and hasattr(parser, "feed_token") and getattr(self, "think_end", None):
             try:
@@ -7894,6 +7903,15 @@ class Service:
                     think_end_special_id = te_special[0]
             except Exception:                           # noqa: BLE001
                 think_end_special_id = None
+        def _feed_token(tid: int, piece: str):
+            if inkling_special_ids is not None:
+                return parser.feed_token(piece, is_special=(tid in inkling_special_ids))
+            if muse_special_ids is not None:
+                return parser.feed_token(piece, is_special=(tid in muse_special_ids))
+            if think_end_special_id is not None:
+                return parser.feed_token(piece, is_special=(tid == think_end_special_id))
+            return parser.feed(piece)
+
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -8157,12 +8175,7 @@ class Service:
                                 piece = detok.push(t)
                                 tail = (tail + piece)[-2:]
                                 ltail = (ltail + piece)[-16:]
-                                if inkling_special_ids is not None:
-                                    evs = cut(parser.feed_token(piece, is_special=(t in inkling_special_ids)))
-                                elif think_end_special_id is not None:
-                                    evs = cut(parser.feed_token(piece, is_special=(t == think_end_special_id)))
-                                else:
-                                    evs = cut(parser.feed(piece))
+                                evs = cut(_feed_token(t, piece))
                                 self._note(n, evs, st, rate)
                                 last_print = self._progress(last_print, st=st)
                                 for ev in evs:
@@ -8319,7 +8332,7 @@ class Service:
                                     n += 1
                                     raw_ids.append(t)
                                     thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
-                                    evs = cut(parser.feed(detok.push(t)))
+                                    evs = cut(_feed_token(t, detok.push(t)))
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
                                         yield "event", ev
@@ -8372,7 +8385,7 @@ class Service:
                                         n += 1
                                         raw_ids.append(t)
                                         thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
-                                        evs = cut(parser.feed(detok.push(t)))
+                                        evs = cut(_feed_token(t, detok.push(t)))
                                         self._note(n, evs, st, rate)
                                         for ev in evs:
                                             yield "event", ev
@@ -8459,7 +8472,7 @@ class Service:
                                     n += 1
                                     raw_ids.append(t)
                                     thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
-                                    evs = cut(parser.feed(detok.push(t)))
+                                    evs = cut(_feed_token(t, detok.push(t)))
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
                                         yield "event", ev
@@ -8525,7 +8538,7 @@ class Service:
                                 n += 1
                                 raw_ids.append(t)
                                 thinking_n += (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False))
-                                evs = cut(parser.feed(detok.push(t)))
+                                evs = cut(_feed_token(t, detok.push(t)))
                                 self._note(n, evs, st, rate)
                                 for ev in evs:
                                     yield "event", ev

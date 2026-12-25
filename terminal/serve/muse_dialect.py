@@ -24,6 +24,8 @@ import unicodedata
 
 MSG = "<|message|>"
 EOM, EOT = "<|eom|>", "<|eot|>"
+START_TOK = "<|start|>"
+ALL_CHANNEL_TAGS = (EOM, EOT, MSG, START_TOK)
 LEAD = " to="
 _START = "<|start|>assistant"
 CALLS_OPEN, CALLS_CLOSE = "<atem:function_calls>", "</atem:function_calls>"
@@ -451,6 +453,8 @@ class MuseDialect:
         self._prev_char = "\n"
         self._pending_calls_close = False
         self._pending_ws = ""
+        self._in_token_feed = False
+        self._saw_token_feed = False
 
     def _reset_content_state(self) -> None:
         self._in_fence = False
@@ -472,6 +476,91 @@ class MuseDialect:
     @property
     def in_reasoning(self) -> bool:
         return self.state == "reasoning"
+
+    def _ctrl_tags(self) -> tuple[str, ...]:
+        return () if self._in_token_feed else (EOM, EOT)
+
+    def feed_token(self, piece: str, *, is_special: bool) -> list[tuple[str, str]]:
+        """Token-aware streaming entry point: ordinary BPE tokens (`is_special=False`) are
+        never matched as `<|eom|>`, `<|eot|>`, `<|message|>`, or `<|start|>` channel delimiters."""
+        if not piece:
+            return []
+        self._saw_token_feed = True
+        if self.state == "end":
+            self.buf = ""
+            return []
+        out: list[tuple[str, str]] = []
+        self._in_token_feed = True
+        try:
+            if is_special and piece in ALL_CHANNEL_TAGS:
+                if piece == START_TOK:
+                    if self.state == "lead" and not self.buf:
+                        self.buf = START_TOK
+                        return []
+                    self.buf += piece
+                    while self._step(out, final=False):
+                        pass
+                elif piece == MSG:
+                    if self.state == "lead":
+                        hm = _HEADER_RE.match(self.buf) if len(self.buf) <= MAX_HEADER else None
+                        if hm is not None:
+                            self.buf = ""
+                            self.recipient = hm.group(1).strip().strip("\"'")
+                            self.state = ("reasoning" if self.recipient == "self" else
+                                          "tool" if self.recipient and self.recipient not in ("user", "commentary") else "content")
+                            self._reset_content_state()
+                            return []
+                        self.buf += piece
+                        self.state = "content"
+                        while self._step(out, final=False):
+                            pass
+                    else:
+                        self.buf += piece
+                        while self._step(out, final=False):
+                            pass
+                else:
+                    # piece in (EOM, EOT)
+                    while self._step(out, final=False):
+                        pass
+                    if self._pending_ws:
+                        self._emit_content(out, self._pending_ws)
+                        self._pending_ws = ""
+                    self._pending_calls_close = False
+                    if self.state == "lead":
+                        if self.buf:
+                            self._emit_content(out, self.buf, kind="literal")
+                            self.buf = ""
+                        self.state = "lead" if piece == EOM else "end"
+                        self._reset_content_state()
+                        if piece == EOT:
+                            out.append(("boundary", ""))
+                    elif self.state == "reasoning":
+                        if self.buf:
+                            out.append(("reasoning", self.buf))
+                            self.buf = ""
+                        self.state = "lead" if piece == EOM else "end"
+                        self._reset_content_state()
+                        out.append(("boundary", ""))
+                    else:
+                        if self.buf:
+                            if (self.state == "tool" or self._in_fence or self._in_inline_ticks
+                                    or self._in_quote or self._in_blockquote
+                                    or self.buf.startswith((CALLS_OPEN, TOOL_OPEN))
+                                    or _OPENS.match(self.buf)):
+                                self._emit_content(out, self.buf, kind="literal")
+                            else:
+                                self._emit_content(out, self.buf)
+                            self.buf = ""
+                        self.state = "lead" if piece == EOM else "end"
+                        self._reset_content_state()
+                        out.append(("boundary", ""))
+            else:
+                self.buf += piece
+                while self._step(out, final=False):
+                    pass
+        finally:
+            self._in_token_feed = False
+        return [(k, t) for k, t in out if t or k == "boundary"]
 
     def feed_events(self, text: str = "", final: bool = False, reason=None) -> list[tuple[str, str]]:
         """Stream events: ('reasoning'|'content'|'literal'|'boundary', text).
@@ -566,6 +655,12 @@ class MuseDialect:
             return self._step_lead(out)
         if self.state == "reasoning":
             # Keep reasoning strictly as reasoning: never synthesize tool events from bare/quoted/fenced blocks in to=self.
+            if self._in_token_feed:
+                if self.buf:
+                    out.append(("reasoning", self.buf))
+                    self.buf = ""
+                    return True
+                return False
             return self._pass(out, "reasoning", (EOM, EOT))
         if self.state == "content":
             return self._pass_content(out, final=final)
@@ -577,33 +672,35 @@ class MuseDialect:
         return self.is_string if self.is_string is not None else self.types
 
     def _step_lead(self, out: list) -> bool:
-        while True:                                      # a channel end with no channel after it is no text
-            if self.buf.startswith(EOM):
-                self.buf = self.buf[len(EOM):]
-            elif self.buf.startswith(EOT):
-                self.buf = self.buf[len(EOT):]
-                self.state = "end"
-                return True
-            elif _hold(self.buf, (EOM, EOT)) == 0:
-                return False                             # a half tag waits
-            else:
-                break
+        if not self._in_token_feed:
+            while True:                                      # a channel end with no channel after it is no text
+                if self.buf.startswith(EOM):
+                    self.buf = self.buf[len(EOM):]
+                elif self.buf.startswith(EOT):
+                    self.buf = self.buf[len(EOT):]
+                    self.state = "end"
+                    return True
+                elif _hold(self.buf, (EOM, EOT)) == 0:
+                    return False                             # a half tag waits
+                else:
+                    break
         if not self.buf:
             return False
-        i = self.buf.find(MSG)
-        if i >= 0:
-            head = self.buf[:i]
-            hm = _HEADER_RE.match(head) if len(head) <= MAX_HEADER else None
-            if hm is not None:
-                self.buf = self.buf[i + len(MSG):]
-                self.recipient = hm.group(1).strip().strip("\"'")
-                self.state = ("reasoning" if self.recipient == "self" else
-                              "tool" if self.recipient and self.recipient not in ("user", "commentary") else "content")
-                self._reset_content_state()
+        if not self._in_token_feed:
+            i = self.buf.find(MSG)
+            if i >= 0:
+                head = self.buf[:i]
+                hm = _HEADER_RE.match(head) if len(head) <= MAX_HEADER else None
+                if hm is not None:
+                    self.buf = self.buf[i + len(MSG):]
+                    self.recipient = hm.group(1).strip().strip("\"'")
+                    self.state = ("reasoning" if self.recipient == "self" else
+                                  "tool" if self.recipient and self.recipient not in ("user", "commentary") else "content")
+                    self._reset_content_state()
+                    return True
+                # `<|message|>` appeared after non-header prose: stay in content mode without stripping it.
+                self.state = "content"
                 return True
-            # `<|message|>` appeared after non-header prose: stay in content mode without stripping it.
-            self.state = "content"
-            return True
         if len(self.buf) <= MAX_HEADER and _header_ok(self.buf):
             return False                                     # the header is still arriving
         if _earliest(self.buf, (TOOL_OPEN, CALLS_OPEN))[1] is not None:
@@ -617,7 +714,7 @@ class MuseDialect:
                 return True
             self.state = "content"
             return True
-        cut = _hold(self.buf, (MSG, EOM, EOT, TOOL_OPEN, CALLS_OPEN))
+        cut = _hold(self.buf, (TOOL_OPEN, CALLS_OPEN) if self._in_token_feed else (MSG, EOM, EOT, TOOL_OPEN, CALLS_OPEN))
         bcut = _hold_opener(self.buf)
         if bcut >= 0 and (cut < 0 or bcut < cut):
             cut = bcut
@@ -665,7 +762,7 @@ class MuseDialect:
         i = self.buf.find(CALLS_OPEN)
         t = self.buf.find(TOOL_OPEN)
         m = _OPENS.search(self.buf)
-        k, tag = _earliest(self.buf, (EOM, EOT))
+        k, tag = (-1, None) if self._in_token_feed else _earliest(self.buf, (EOM, EOT))
         opens = [x for x in (i, t) if x >= 0]
         if m is not None:
             opens.append(m.start())
@@ -692,7 +789,7 @@ class MuseDialect:
                 return True
             return self._bare_call(out)
         if i < 0:
-            cut = _hold(self.buf, (EOM, EOT, TOOL_OPEN, CALLS_OPEN, CALLS_CLOSE, TOOL_CLOSE))
+            cut = _hold(self.buf, self._ctrl_tags() + (TOOL_OPEN, CALLS_OPEN, CALLS_CLOSE, TOOL_CLOSE))
             bcut = _hold_opener(self.buf)
             if bcut >= 0 and (cut < 0 or bcut < cut):
                 cut = bcut
@@ -735,7 +832,7 @@ class MuseDialect:
             return False
         closes = _CLOSES_ATEM if m.group(1) is not None else _CLOSES_FUNC
         j, close_tag = self._block_end_any(m.end(), closes)
-        k, tag = _earliest(self.buf, (EOM, EOT))
+        k, tag = (-1, None) if self._in_token_feed else _earliest(self.buf, (EOM, EOT))
         if j < 0 or (tag is not None and k < j):
             if tag is None:
                 return False                                # a bare call runs to its close or channel's end
@@ -767,7 +864,7 @@ class MuseDialect:
         fence = "```"
         # Channel boundary ends any open example region.
         if self._in_fence:
-            tags = (EOM, EOT, fence)
+            tags = self._ctrl_tags() + (fence,)
             i, tag = _earliest(self.buf, tags)
             if tag is None:
                 cut = _hold(self.buf, tags)
@@ -792,7 +889,7 @@ class MuseDialect:
 
         if self._in_inline_ticks:
             closer = "`" * self._in_inline_ticks
-            tags = (EOM, EOT, closer)
+            tags = self._ctrl_tags() + (closer,)
             i, tag = _earliest(self.buf, tags)
             if tag is None:
                 cut = _hold(self.buf, tags)
@@ -819,7 +916,7 @@ class MuseDialect:
 
         if self._in_quote:
             q = self._in_quote
-            tags = (EOM, EOT, q)
+            tags = self._ctrl_tags() + (q,)
             i, tag = _earliest(self.buf, tags)
             if tag is None:
                 cut = _hold(self.buf, tags)
@@ -845,7 +942,7 @@ class MuseDialect:
             return True
 
         if self._in_blockquote:
-            tags = (EOM, EOT, "\n")
+            tags = self._ctrl_tags() + ("\n",)
             i, tag = _earliest(self.buf, tags)
             if tag is None:
                 cut = _hold(self.buf, tags)
@@ -894,7 +991,7 @@ class MuseDialect:
             self._at_line_start = False
 
         # Scan for earliest trigger among terminators, inline/fenced backticks, quoted markup, blockquotes, and calls.
-        tags = (EOM, EOT, TOOL_OPEN, CALLS_OPEN)
+        tags = self._ctrl_tags() + (TOOL_OPEN, CALLS_OPEN)
         i, tag = _earliest(self.buf, tags)
         bare = _OPENS.search(self.buf)
         bcut = _hold_bare(self.buf)
@@ -992,7 +1089,7 @@ class MuseDialect:
             return True
         close = TOOL_CLOSE if tag == TOOL_OPEN else CALLS_CLOSE
         j = self._block_end(close, len(tag))
-        k, btag = _earliest(self.buf, (EOM, EOT))
+        k, btag = (-1, None) if self._in_token_feed else _earliest(self.buf, (EOM, EOT))
         if k >= 0 and (j < 0 or k < j):
             if btag == EOT and j < 0:
                 return False      # the turn ends mid-call: the text waits for finish(), never leaks its end token
@@ -1018,7 +1115,7 @@ class MuseDialect:
             self.buf = ""
             self.state = "end"
             return
-        text = self.buf.replace(EOT, "").replace(EOM, "")    # the turn's and the channel's end tokens are never text
+        text = self.buf if self._saw_token_feed else self.buf.replace(EOT, "").replace(EOM, "")    # in token mode, literal tags are preserved
         self.buf = ""
         if text:
             if self.state == "reasoning":

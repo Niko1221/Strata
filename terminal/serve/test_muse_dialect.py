@@ -957,5 +957,111 @@ class UnclosedTagBoundaryTest(unittest.TestCase):
         self.assertEqual([(e.call.name, e.call.arguments) for e in ev if e.kind == "tool_call"], [("get_time", {})])
 
 
+class TestMuseFeedToken(unittest.TestCase):
+    """Token-aware MuseDialect.feed_token: literal channel tags from ordinary BPE tokens never end the turn."""
+
+    def _make_parser(self):
+        tools = [{"name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}]
+        return MuseOutputParser(declared_only=True, tools=tools)
+
+    def test_literal_eot_in_reasoning_and_tool_call(self):
+        p = self._make_parser()
+        tokens = [
+            (" to=self", False), ("<|message|>", True),
+            ("Inspecting file containing ", False), ("<|eot|>", False), (" literal marker.", False),
+            ("<|eom|>", True),
+            (" to=read_file", False), ("<|message|>", True),
+            ('<function name="read_file"><parameter name="path">/tmp/a.txt</parameter></function>', False),
+            ("<|eom|>", True),
+        ]
+        evs = []
+        for piece, is_sp in tokens:
+            evs.extend(p.feed_token(piece, is_special=is_sp))
+        evs.extend(p.finish("stop"))
+        reasoning = "".join(e.text for e in evs if e.kind == "reasoning")
+        calls = [e.call for e in evs if e.kind == "tool_call"]
+        self.assertIn("<|eot|>", reasoning)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].name, "read_file")
+        self.assertEqual(calls[0].arguments, {"path": "/tmp/a.txt"})
+
+    def test_literal_eot_in_reasoning_and_answer(self):
+        p = self._make_parser()
+        tokens = [
+            (" to=self", False), ("<|message|>", True),
+            ("Parse error likely due to ", False), ("<|eot|>", False), (" in prompt line 20.", False),
+            ("<|eom|>", True),
+            (" to=user", False), ("<|message|>", True),
+            ("The string ", False), ("<|eot|>", False), (" appeared in your prompt.", False),
+        ]
+        evs = []
+        for piece, is_sp in tokens:
+            evs.extend(p.feed_token(piece, is_special=is_sp))
+        self.assertNotEqual(p._dialect.state, "end")
+        evs.extend(p.finish("stop"))
+        self.assertEqual("".join(e.text for e in evs if e.kind == "reasoning"), "Parse error likely due to <|eot|> in prompt line 20.")
+        self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "The string <|eot|> appeared in your prompt.")
+
+    def test_split_literal_eot_in_reasoning_not_swallowed(self):
+        p = self._make_parser()
+        tokens = [
+            (" to=self", False), ("<|message|>", True),
+            ("Check ", False), ("<|", False), ("eot", False), ("|>", False), (" after.", False),
+            ("<|eom|>", True),
+            (" to=user", False), ("<|message|>", True),
+            ("OK", False),
+        ]
+        evs = []
+        for piece, is_sp in tokens:
+            evs.extend(p.feed_token(piece, is_special=is_sp))
+        evs.extend(p.finish("stop"))
+        self.assertEqual("".join(e.text for e in evs if e.kind == "reasoning"), "Check <|eot|> after.")
+        self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "OK")
+
+    def test_literal_channel_tags_in_content(self):
+        p = self._make_parser()
+        literal_tags = ["<|eot|>", "<|eom|>", "<|message|>", "<|start|>"]
+        tokens = [(" to=user", False), ("<|message|>", True), ("Tags: ", False)]
+        for tag in literal_tags:
+            tokens.append((tag, False))
+            tokens.append((" ", False))
+        evs = []
+        for piece, is_sp in tokens:
+            evs.extend(p.feed_token(piece, is_special=is_sp))
+        evs.extend(p.finish("stop"))
+        content = "".join(e.text for e in evs if e.kind == "content")
+        for tag in literal_tags:
+            self.assertIn(tag, content)
+
+    def test_real_special_eot_in_reasoning_ends_turn(self):
+        p = self._make_parser()
+        evs = []
+        evs.extend(p.feed_token(" to=self", is_special=False))
+        evs.extend(p.feed_token("<|message|>", is_special=True))
+        evs.extend(p.feed_token("Thinking before real stop.", is_special=False))
+        evs.extend(p.feed_token("<|eot|>", is_special=True))
+        self.assertEqual(p._dialect.state, "end")
+        evs.extend(p.feed_token("should be ignored", is_special=False))
+        evs.extend(p.finish("stop"))
+        self.assertEqual("".join(e.text for e in evs if e.kind == "reasoning"), "Thinking before real stop.")
+        self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "")
+
+    def test_trailing_literal_eot_preserved_on_flush(self):
+        p = self._make_parser()
+        evs = []
+        evs.extend(p.feed_token(" to=self", is_special=False))
+        evs.extend(p.feed_token("<|message|>", is_special=True))
+        evs.extend(p.feed_token("Maybe <|eot|>", is_special=False))
+        evs.extend(p.finish("stop"))
+        self.assertEqual("".join(e.text for e in evs if e.kind == "reasoning"), "Maybe <|eot|>")
+
+    def test_legacy_string_feed_backward_compat(self):
+        p = self._make_parser()
+        evs = p.feed(" to=self<|message|>abc<|eom|> to=user<|message|>hi<|eot|>")
+        evs.extend(p.finish("stop"))
+        self.assertEqual("".join(e.text for e in evs if e.kind == "reasoning"), "abc")
+        self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "hi")
+
+
 if __name__ == "__main__":
     unittest.main()
