@@ -60,13 +60,16 @@ void launch_qk_norm_rope_kv_paged(sycl::queue& q, KvCacheFmt fmt,
 
 // ---- Attention Suite (Solo Split-KV Decode/Verify, Tiled Prefill, DFlash GQA-4, Paged C1..C64) ----
 
+// Optional BMG scratch holds two FP32 planes of length * 256 elements from
+// position first.
 void launch_solo_attention(sycl::queue& q, KvCacheFmt fmt,
                            const float* q_buf, const void* cache_k, const void* cache_v,
                            float* out, float* part_o, float* part_m, float* part_l,
                            const int* d_pos, int T, int n_head, int n_kv, int head_dim,
                            int sw_win, int kv_cap, float scale, int num_splits,
                            const float* fused_attn_gate = nullptr,
-                           Q81BlockRaw* fused_out_q8_1 = nullptr);
+                           Q81BlockRaw* fused_out_q8_1 = nullptr,
+                           float* stage = nullptr, int first = 0, int length = 0);
 
 void launch_dflash_attention_fp16(sycl::queue& q,
                                   const float* q_buf, const void* cache_k, const void* cache_v,
@@ -82,6 +85,10 @@ void launch_gqa_paged_batched_decode(sycl::queue& q, KvCacheFmt fmt,
                                      int B, int n_head, int n_kv, int head_dim,
                                      int sw_win, int swa_cap, float scale,
                                      Q81BlockRaw* fused_out_q8_1 = nullptr);
+
+// Fetch a live span of the two-head FP16 KV cache (128 elements per head).
+void launch_bmg_prefetch_kv(sycl::queue& q, const void* cache_k, const void* cache_v,
+                            int first, int end, int kv_cap);
 
 // Xe2 ESIMD FP16 XMX FlashAttention-2 Prefill (GQA-16, head_dim=128, T > 64, 0 B spill).
 bool launch_esimd_flash_prefill_gqa16(sycl::queue& q, KvCacheFmt fmt,
