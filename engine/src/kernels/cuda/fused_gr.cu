@@ -5793,8 +5793,11 @@ static void launch_down_fast_pfs(const GrMulti& m, float* part, float* ssg, cuda
     else gr_down_q8_fast_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
 }
 
+#include "fused_gr_sm60.cuh"
+
 template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cudaStream_t st, unsigned long long* stamp_buf,
                                   int stamp_i0) {
+    if (launch_q8_t_sm61_impl<T>(m, part, ssg, st, stamp_buf, stamp_i0)) return;
     // High-wave coalesced INT8 TC path (default on sm_80+ CUDA; STRATA_HC_Q8_TC=0 disables, =1 uses fast down + TC up,
     // =2 uses TC down (336 CTAs, uint2 coalesced) + TC up (320 CTAs, uint4 coalesced)).
     const int tc_mode = hc_q8_tc_mode();

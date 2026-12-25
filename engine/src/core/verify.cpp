@@ -5301,6 +5301,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // runs on pc_cs_ beside the hit experts instead of serially after them; cs joins before combine.
             const bool pc_side = pc_cs_ != nullptr && !pcie_fetch_ov && !prof_on_ && !device_plan_ && !use_skip && m_bal_ == nullptr && !remote_opt_;
             auto pcie_share = [&] {
+                static const bool skip_dead_pcie_env = [] {
+                    const char* v = std::getenv("STRATA_SKIP_DEAD_PCIE_WAIT");
+                    const bool yes = v != nullptr && v[0] == '1' && v[1] == '\0';
+                    if (yes) std::fprintf(stderr, "strata verify: skipping dead PCIe m_flagB wait + empty p_ptr2 when --pcie-frac 0 (STRATA_SKIP_DEAD_PCIE_WAIT=1)\n");
+                    return yes;
+                }();
+                if (skip_dead_pcie_env && no_pcie_share_ && m_bal_ == nullptr && !prof_on_) return;
                 if (use_skip) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
                 else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
 #ifdef STRATA_WITH_LOOP
@@ -5553,12 +5560,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (l == g.n_layers - 1) {
 #endif
             if (!fuse_head_gr) {
-                if (dec_batch && !g_no_multi_gr) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
-                else for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
-                if (cvec().covers(l)) cvec_apply(Rt(tb), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
+                static const bool cvec_vec4_fuse = [] {
+                    const char* v = std::getenv("STRATA_CVEC_VEC4");
+                    return v != nullptr && v[0] == '1' && v[1] == '\0';
+                }();
 #ifdef STRATA_WITH_LOOP
-                if (loop_on && stp.materialize_after) loop_after();
+                const bool fuse_cvec = cvec_vec4_fuse && cvec().covers(l) && !loop_on;
+#else
+                const bool fuse_cvec = cvec_vec4_fuse && cvec().covers(l);
 #endif
+                if (fuse_cvec) {
+                    cvec_apply(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, cs);
+                } else {
+                    if (dec_batch && !g_no_multi_gr) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
+                    else for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
+                    if (cvec().covers(l)) cvec_apply(Rt(tb), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
+#ifdef STRATA_WITH_LOOP
+                    if (loop_on && stp.materialize_after) loop_after();
+#endif
+                }
             }
 #ifdef STRATA_WITH_LOOP
         } else if (loop_on && stp.materialize_after) {

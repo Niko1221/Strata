@@ -532,9 +532,102 @@ void dot_rows_wide_iq1m(const uint8_t* w, size_t row_bytes, int n, const void* c
     }
 }
 
+// ---- opt-in decode-once rows for the main engine (STRATA_CPU_DECODE_ONCE=1, off when unset), T >= 5 tokens (verify windows).
+// A weight block is decoded ONCE into a small L1 stack buffer (8 x {grid, sign, scale}, 768 B); every token then runs against it in
+// strips of 4 tokens (4 integer accumulators, no YMM spill), so the block is read from DDR4/L3 and decoded once however many tokens
+// there are (the T>=5 default re-reads it per group of 4).  The float order is row_dot's non-EX order exactly: integer sums per
+// 256-block (exact, order-free), dx = f16(d) * K, accf = fma(dx * y.d, cvt(sum), accf), hsum8 at the end - bit-identical.
+// Not for IQ2_XS (17: its own decode) or IQ1_M (29); EX rows keep their paths.
+inline bool cpu_decode_once_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_CPU_DECODE_ONCE");
+        return v && v[0] == '1' && v[1] == 0;
+    }();
+    return on;
+}
+
+constexpr int kOnceTokens = 16;
+
+template <int S> STRATA_ROWS_FN
+inline void once_strip(const __m256i* g, const __m256i* sg, const __m256i* sc, int i, const block_q8_K* const* y,
+                       float dx, __m256* accf) {
+    __m256i a[S];
+    for (int t = 0; t < S; ++t) a[t] = _mm256_setzero_si256();
+    for (int k = 0; k < 8; ++k)
+        for (int t = 0; t < S; ++t) {
+            const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + 32 * k));
+            a[t] = madd_add(a[t], _mm256_maddubs_epi16(g[k], _mm256_sign_epi8(yv, sg[k])), sc[k]);
+        }
+    for (int t = 0; t < S; ++t)
+        accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(a[t]), accf[t]);
+}
+
+// one row against T <= kOnceTokens tokens
+template <int TY> STRATA_ROWS_FN
+inline void row_dot_once(const uint8_t* row, int nblocks, const block_q8_K* const* y, int T, float* res) {
+    const int pf = prefetch_distance();
+    __m256 accf[kOnceTokens];
+    for (int t = 0; t < T; ++t) accf[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nblocks; ++i) {
+        const uint8_t* blk = row + (size_t) i * Fmt32<TY>::bytes;
+        rows_ahead(blk, pf);
+        __m256i g[8], sg[8], sc[8];
+        for (int j = 0; j < 4; ++j)
+            for (int half = 0; half < 2; ++half) Fmt32<TY>::decode(blk, j, half, g[2 * j + half], sg[2 * j + half], sc[2 * j + half]);
+        const float dx = h2f(u16(blk)) * Fmt32<TY>::K;
+        for (int t0 = 0; t0 < T; t0 += 4) {
+            switch (T - t0 < 4 ? T - t0 : 4) {
+                case 1: once_strip<1>(g, sg, sc, i, y + t0, dx, accf + t0); break;
+                case 2: once_strip<2>(g, sg, sc, i, y + t0, dx, accf + t0); break;
+                case 3: once_strip<3>(g, sg, sc, i, y + t0, dx, accf + t0); break;
+                default: once_strip<4>(g, sg, sc, i, y + t0, dx, accf + t0); break;
+            }
+        }
+    }
+    for (int t = 0; t < T; ++t) res[t] = hsum8(accf[t]);
+}
+
+template <int TY> STRATA_ROWS_FN
+void dot_rows_once(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int T, float* const* out, int r0, int r1) {
+    const int nb = n / QK_K;
+    for (int t0 = 0; t0 < T; t0 += kOnceTokens) {
+        const int tt = T - t0 < kOnceTokens ? T - t0 : kOnceTokens;
+        const block_q8_K* y[kOnceTokens];
+        for (int t = 0; t < tt; ++t) y[t] = (const block_q8_K*) act[t0 + t];
+        float res[kOnceTokens];
+        for (int r = r0; r < r1; ++r) {
+            row_dot_once<TY>(w + (size_t) r * row_bytes, nb, y, tt, res);
+            for (int t = 0; t < tt; ++t) out[t0 + t][r] = res[t];
+        }
+    }
+}
+
+template <int TY> STRATA_ROWS_FN
+void gu_rows_once(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int T, float* const* ff,
+                  int r0, int r1) {
+    const int nb = n / QK_K;
+    for (int t0 = 0; t0 < T; t0 += kOnceTokens) {
+        const int tt = T - t0 < kOnceTokens ? T - t0 : kOnceTokens;
+        const block_q8_K* y[kOnceTokens];
+        for (int t = 0; t < tt; ++t) y[t] = (const block_q8_K*) act[t0 + t];
+        float g[kOnceTokens], u[kOnceTokens];
+        for (int r = r0; r < r1; ++r) {
+            row_dot_once<TY>(blob + (size_t) r * gu_row, nb, y, tt, g);
+            row_dot_once<TY>(blob + up_off + (size_t) r * gu_row, nb, y, tt, u);
+            for (int t = 0; t < tt; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+        }
+    }
+}
+
 template <int TY, bool EX> STRATA_ROWS_FN
 void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                 float* const* ff, int r0, int r1) {
+    if constexpr (!EX && TY != 17 && TY != 29) {
+        if (nt >= 5 && cpu_decode_once_enabled()) {
+            gu_rows_once<TY>(blob, gu_row, up_off, n, act, nt, ff, r0, r1);
+            return;
+        }
+    }
     switch (nt) {
         case 1: gu_rows<TY, 1, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 2: gu_rows<TY, 2, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
@@ -554,6 +647,12 @@ void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* 
         if (nt >= 7) {   // (a prompt chunk's tokens: one decode of a block for all of them)
             if constexpr (TY == 29) dot_rows_wide_iq1m(w, row_bytes, n, act, nt, out, r0, r1);
             else dot_rows_wide<TY>(w, row_bytes, n, act, nt, out, r0, r1);
+            return;
+        }
+    }
+    if constexpr (!EX && TY != 17 && TY != 29) {
+        if (nt >= 5 && cpu_decode_once_enabled()) {
+            dot_rows_once<TY>(w, row_bytes, n, act, nt, out, r0, r1);
             return;
         }
     }

@@ -20,14 +20,42 @@
 // selector (.b0 .. .b3) sign-extends the selected bytes of both sources, multiplies, and adds the third operand modulo 2^32 (no .sat).
 // Each lane is its own single-instruction asm statement, so an output register may share a register with any input without harm.
 __device__ __forceinline__ int strata_dp4a(const int a, const int b, const int c) {
-    int r;
-    asm("vmad.s32.s32.s32 %0, %1.b0, %2.b0, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
-    asm("vmad.s32.s32.s32 %0, %1.b1, %2.b1, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(r));
-    asm("vmad.s32.s32.s32 %0, %1.b2, %2.b2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(r));
-    asm("vmad.s32.s32.s32 %0, %1.b3, %2.b3, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(r));
+    int r = c;
+    asm("vmad.s32.s32.s32 %0, %1.b0, %2.b0, %0;\n\t"
+        "vmad.s32.s32.s32 %0, %1.b1, %2.b1, %0;\n\t"
+        "vmad.s32.s32.s32 %0, %1.b2, %2.b2, %0;\n\t"
+        "vmad.s32.s32.s32 %0, %1.b3, %2.b3, %0;"
+        : "+r"(r) : "r"(a), "r"(b));
     return r;
 }
+// P100 port (STRATA_DP4A_XMAD, default on sm_60): PRMT sign-extension to s16 pairs + four full-rate XMAD.S16.S16.
+// Bit-exact with strata_dp4a (every int8 product is identical); -DSTRATA_DP4A_VMAD keeps the 4x VMAD fallback.
+__device__ __forceinline__ int strata_dp4a_xmad(const int a, const int b, const int c) {
+    unsigned ae, ao, be, bo;
+    asm("prmt.b32 %0, %1, 0, 0xA280;" : "=r"(ae) : "r"(a));
+    asm("prmt.b32 %0, %1, 0, 0xB391;" : "=r"(ao) : "r"(a));
+    asm("prmt.b32 %0, %1, 0, 0xA280;" : "=r"(be) : "r"(b));
+    asm("prmt.b32 %0, %1, 0, 0xB391;" : "=r"(bo) : "r"(b));
+    int r;
+    asm("{\n\t"
+        ".reg .s16 a0, a1, a2, a3, b0, b1, b2, b3;\n\t"
+        "mov.b32 {a0, a1}, %1;\n\t"
+        "mov.b32 {a2, a3}, %2;\n\t"
+        "mov.b32 {b0, b1}, %3;\n\t"
+        "mov.b32 {b2, b3}, %4;\n\t"
+        "mad.wide.s16 %0, a0, b0, %5;\n\t"
+        "mad.wide.s16 %0, a1, b1, %0;\n\t"
+        "mad.wide.s16 %0, a2, b2, %0;\n\t"
+        "mad.wide.s16 %0, a3, b3, %0;\n\t"
+        "}"
+        : "=r"(r) : "r"(ae), "r"(ao), "r"(be), "r"(bo), "r"(c));
+    return r;
+}
+#if defined(STRATA_DP4A_VMAD)
 #define STRATA_DP4A(a, b, c) strata_dp4a((a), (b), (c))
+#else
+#define STRATA_DP4A(a, b, c) strata_dp4a_xmad((a), (b), (c))
+#endif
 
 #else
 

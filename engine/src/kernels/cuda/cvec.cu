@@ -3,6 +3,9 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace strata::kernels {
@@ -94,6 +97,88 @@ __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir
     }
 }
 
+// Vectorized float4 (LDG.128/STG.128) cvec_kernel for 16B-aligned n % 4 == 0 (opt-in STRATA_CVEC_VEC4=1).
+constexpr int THREADS_V4 = 128;
+constexpr int MAXK_V4 = 8;   // 128 * 8 * 4 = 4096 floats
+
+__global__ void __launch_bounds__(THREADS_V4, 4)
+cvec_kernel_vec4(float* __restrict__ R, const float* __restrict__ dir, const float* __restrict__ s_l,
+                 const int* __restrict__ on, int mode, int64_t layer, int n4, int hc, int64_t r_ld4,
+                 const float* __restrict__ bo, int64_t bo_ld4, const float* __restrict__ inj,
+                 int64_t inj_ld, int write) {
+    const int c = blockIdx.x;
+    const int64_t t = blockIdx.y;
+    float4* r4 = reinterpret_cast<float4*>(R) + t * r_ld4 + (int64_t) c * n4;
+    const float s = s_l[layer];
+    const bool steer = *on != 0 && s != 0.0f;
+    if (!steer && !write) return;
+    const float4* v4 = reinterpret_cast<const float4*>(dir) + layer * n4;
+    const float w = write ? 2.0f * sigmoidf_(inj[t * inj_ld + c] / (float) hc) : 0.0f;
+    const float4* b4 = write ? (reinterpret_cast<const float4*>(bo) + t * bo_ld4) : nullptr;
+    float4 x[MAXK_V4];
+    float dot = 0.0f;
+#pragma unroll
+    for (int k = 0; k < MAXK_V4; ++k) {
+        const int d4 = threadIdx.x + k * THREADS_V4;
+        if (d4 < n4) {
+            float4 xv = r4[d4];
+            if (write) {
+                const float4 bv = __ldg(b4 + d4);
+                xv.x = fmaf(bv.x, w, xv.x); xv.y = fmaf(bv.y, w, xv.y);
+                xv.z = fmaf(bv.z, w, xv.z); xv.w = fmaf(bv.w, w, xv.w);
+            }
+            x[k] = xv;
+            if (steer && mode == 0) {
+                const float4 vv = __ldg(v4 + d4);
+                dot = fmaf(xv.x, vv.x, dot); dot = fmaf(xv.y, vv.y, dot);
+                dot = fmaf(xv.z, vv.z, dot); dot = fmaf(xv.w, vv.w, dot);
+            }
+        }
+    }
+    if (steer && mode == 0) {
+        __shared__ float part[THREADS_V4 / 32];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+        if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = dot;
+        __syncthreads();
+        if (threadIdx.x < 32) {
+            float p = threadIdx.x < THREADS_V4 / 32 ? part[threadIdx.x] : 0.0f;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) p += __shfl_xor_sync(0xffffffffu, p, o);
+            if (threadIdx.x == 0) part[0] = p;
+        }
+        __syncthreads();
+        dot = part[0] * s;
+    }
+#pragma unroll
+    for (int k = 0; k < MAXK_V4; ++k) {
+        const int d4 = threadIdx.x + k * THREADS_V4;
+        if (d4 < n4) {
+            float4 xv = x[k];
+            if (steer) {
+                const float4 vv = __ldg(v4 + d4);
+                if (mode == 0) {
+                    xv.x = fmaf(-dot, vv.x, xv.x); xv.y = fmaf(-dot, vv.y, xv.y);
+                    xv.z = fmaf(-dot, vv.z, xv.z); xv.w = fmaf(-dot, vv.w, xv.w);
+                } else {
+                    xv.x += vv.x; xv.y += vv.y; xv.z += vv.z; xv.w += vv.w;
+                }
+            }
+            r4[d4] = xv;
+        }
+    }
+}
+
+bool cvec_vec4_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_CVEC_VEC4");
+        const bool yes = v != nullptr && v[0] == '1' && v[1] == '\0';
+        if (yes) std::fprintf(stderr, "strata cvec: float4 vectorized cvec_kernel active (STRATA_CVEC_VEC4=1)\n");
+        return yes;
+    }();
+    return on;
+}
+
 }  // namespace
 
 const Cvec& cvec() { return g_cvec; }
@@ -165,9 +250,21 @@ void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* b
     const DevTables& t = g_dev[cur_device()];
     if (t.dir == nullptr) throw std::runtime_error("cvec_apply: the control vector is not on this device (cvec_replicate)");
     const dim3 grid((unsigned) g_cvec.hc, (unsigned) T);
-    cvec_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(R, t.dir, t.s, t.on, g_cvec.mode, layer,
-                                                            (int) g_cvec.n_embd, (int) g_cvec.hc, r_ld, bo, bo_ld,
-                                                            inj, inj_ld, write ? 1 : 0);
+    const bool use_vec4 = cvec_vec4_on() &&
+                          (g_cvec.n_embd & 3) == 0 && (r_ld & 3) == 0 &&
+                          (g_cvec.n_embd / 4) <= (int64_t) THREADS_V4 * MAXK_V4 &&
+                          ((reinterpret_cast<uintptr_t>(R) & 15u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(t.dir) & 15u) == 0u) &&
+                          (!write || (bo != nullptr && (bo_ld & 3) == 0 && ((reinterpret_cast<uintptr_t>(bo) & 15u) == 0u)));
+    if (use_vec4) {
+        cvec_kernel_vec4<<<grid, THREADS_V4, 0, (cudaStream_t) stream>>>(
+            R, t.dir, t.s, t.on, g_cvec.mode, layer, (int) (g_cvec.n_embd / 4), (int) g_cvec.hc,
+            r_ld / 4, bo, bo_ld / 4, inj, inj_ld, write ? 1 : 0);
+    } else {
+        cvec_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(R, t.dir, t.s, t.on, g_cvec.mode, layer,
+                                                                (int) g_cvec.n_embd, (int) g_cvec.hc, r_ld, bo, bo_ld,
+                                                                inj, inj_ld, write ? 1 : 0);
+    }
     if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("cvec_apply: launch failed");
 }
 
