@@ -502,7 +502,98 @@ __global__ void __launch_bounds__(256) k_gemv_iq_hip_fast3k(
     }
 }
 
-// Multi-part fused fast3k GEMV: merges up to 4 same-codec GDP input projections (each N % 16 == 0) into ONE grid with zero block divergence.
+// Tiled pre-quantized GEMV for K > 3072 (4096, 12288): loads 3072-elem tiles from g_act_buf.xq/xsc (2-4 barriers vs 16-48).
+template <int CODE, int MT, int RW, typename OutT>
+__global__ void __launch_bounds__(256) k_gemv_iq_hip_fast_tiled(
+    const uint8_t* __restrict__ raw, const int8_t* __restrict__ xq_g, const float* __restrict__ xsc_g,
+    int M, int N, int K, OutT* __restrict__ y, int ld_y, int y_off) {
+    constexpr int SBB = sb_bytes_const(CODE);
+    constexpr int KT = 3072;
+    alignas(16) __shared__ int8_t s_xq[MT][KT];
+    __shared__ float s_xsc[MT][96];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row0 = (static_cast<int>(blockIdx.x) * 8 + warp) * RW;
+    const int nsb = K >> 8;
+    const int nsc_tot = nsb * 8;
+    const int lane_sub = lane >> 2;
+    const int lane_x8 = lane * 8;
+
+    float acc[RW][MT];
+    #pragma unroll
+    for (int r = 0; r < RW; ++r)
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) acc[r][m] = 0.0f;
+
+    #pragma unroll 1
+    for (int k0 = 0; k0 < K; k0 += KT) {
+        const int tk = min(KT, K - k0);
+        const int tsb = tk >> 8;
+        const int t16 = tk >> 4;
+        const int tsc = tsb * 8;
+        const int sb0 = k0 >> 8;
+        const int sc0 = sb0 * 8;
+        for (int idx = tid; idx < M * t16; idx += 256) {
+            const int m = idx / t16;
+            const int c16 = idx % t16;
+            *reinterpret_cast<uint4*>(&s_xq[m][c16 * 16]) =
+                *reinterpret_cast<const uint4*>(xq_g + static_cast<size_t>(m) * K + k0 + c16 * 16);
+        }
+        for (int idx = tid; idx < M * tsc; idx += 256) {
+            const int m = idx / tsc;
+            const int c = idx % tsc;
+            s_xsc[m][c] = xsc_g[static_cast<size_t>(m) * nsc_tot + sc0 + c];
+        }
+        __syncthreads();
+
+        if (row0 < N) {
+            #pragma unroll 1
+            for (int sl = 0; sl < tsb; ++sl) {
+                const int sbi = sb0 + sl;
+                int w0[RW], w1[RW];
+                float wsc[RW], wmin[RW];
+                #pragma unroll
+                for (int r = 0; r < RW; ++r) {
+                    const int row = min(row0 + r, N - 1);
+                    const uint8_t* sb = raw + (static_cast<size_t>(row) * static_cast<size_t>(nsb) + static_cast<size_t>(sbi)) * static_cast<size_t>(SBB);
+                    dec8_i8<CODE>(sb, lane, w0[r], w1[r], wsc[r], wmin[r]);
+                }
+                const int sc_idx = sl * 8 + lane_sub;
+                const int x_off = sl * 256 + lane_x8;
+                #pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    if (m < M) {
+                        const int2 xq = *reinterpret_cast<const int2*>(&s_xq[m][x_off]);
+                        const float xs = s_xsc[m][sc_idx];
+                        #pragma unroll
+                        for (int r = 0; r < RW; ++r) {
+                            acc[r][m] += dot8_dp4a<CODE>(w0[r], w1[r], wsc[r], wmin[r], xq, xs);
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row0 >= N) return;
+    #pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        if (row0 + r < N) {
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                if (m < M) {
+                    const float v = wsum32(acc[r][m]);
+                    if (lane == 0) y[static_cast<size_t>(m) * static_cast<size_t>(ld_y) + y_off + row0 + r] = cvt_out<OutT>(v);
+                }
+            }
+        }
+    }
+}
+
+// Multi-part fused fast3k GEMV: merges up to 4 same-codec GDP input projections (each N % (8*RW) == 0) into ONE grid with zero block divergence.
 struct GdpIqGroup {
     const uint8_t* raw[4];
     int n[4];
@@ -615,12 +706,19 @@ inline void dispatch_gemv_iq_mt(const uint8_t* raw, const __nv_bfloat16* x, int 
     const int ldy = ld_y > 0 ? ld_y : N;
     const dim3 grid(static_cast<unsigned>((N + 8 * RW - 1) / (8 * RW)));
     static const bool preq_on = !std::getenv("NCX_HIP_PREQ") || std::atoi(std::getenv("NCX_HIP_PREQ")) != 0;
-    if (preq_on && K <= 3072 && M <= 8 && g_act_buf.xq && g_act_buf.xsc) {
+    if (preq_on && K <= 12288 && M <= 8 && g_act_buf.xq && g_act_buf.xsc) {
         if (!x_prequant) k_quant_x_hip<ACT><<<M * (K >> 8), 32, 0, st>>>(x, M, K, cs, g_act_buf.xq, g_act_buf.xsc);
-        if (M == 1) k_gemv_iq_hip_fast3k<CODE, 1, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
-        else if (M == 2) k_gemv_iq_hip_fast3k<CODE, 2, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
-        else if (M <= 4) k_gemv_iq_hip_fast3k<CODE, 4, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
-        else k_gemv_iq_hip_fast3k<CODE, 8, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
+        if (K <= 3072) {
+            if (M == 1) k_gemv_iq_hip_fast3k<CODE, 1, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
+            else if (M == 2) k_gemv_iq_hip_fast3k<CODE, 2, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
+            else if (M <= 4) k_gemv_iq_hip_fast3k<CODE, 4, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
+            else k_gemv_iq_hip_fast3k<CODE, 8, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
+            return;
+        }
+        if (M == 1) k_gemv_iq_hip_fast_tiled<CODE, 1, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
+        else if (M == 2) k_gemv_iq_hip_fast_tiled<CODE, 2, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
+        else if (M <= 4) k_gemv_iq_hip_fast_tiled<CODE, 4, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
+        else k_gemv_iq_hip_fast_tiled<CODE, 8, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
         return;
     }
     if (M == 1) k_gemv_iq_hip<CODE, 1, RW, ACT, OutT><<<grid, 256, 0, st>>>(raw, x, M, N, K, cs, y, ldy, y_off);
@@ -1931,7 +2029,7 @@ inline bool try_launch_expert_pairs_iq_hip(
     static const int dedup_env = std::getenv("NCX_HIP_IQ_DEDUP") ? std::atoi(std::getenv("NCX_HIP_IQ_DEDUP")) : -1;
     const bool use_dedup = (dedup_env >= 0) ? (dedup_env != 0) : (hip_grouped_arch_gen() == 10);
     if (use_dedup && cur_T >= 2 && cur_T <= 8 && np >= 2 && np <= hipdedup::MAX_VP && hipdedup::ensure_scratch()) {
-        hipdedup::k_group_verify_hip<<<1, 32, 0, st>>>(
+        hipdedup::k_group_verify_hip<<<1, 128, 0, st>>>(
             d_ids, d_pairs, np, hipdedup::g_vs.it_exp, hipdedup::g_vs.it_cnt, hipdedup::g_vs.it_p, hipdedup::g_vs.n_it);
         if (mode != 2) {
             NCX_HIPIQ_SWITCH_ALL(c1, launch_w1_dedup_one, tab, np, sc.z, K10, clamp_scale, sc.h, st);
