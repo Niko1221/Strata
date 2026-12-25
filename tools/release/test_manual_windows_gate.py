@@ -499,6 +499,18 @@ class AdditionalAssets(unittest.TestCase):
             gate.verify_all_in_one(path, self.version, self.app_hashes)
 
     def test_strict_combined_release_and_replaced_tar(self):
+        if os.name == 'nt':
+            # Windows chmod cannot set Unix execute bits. Give only the fixture
+            # programs the metadata they would have on the Ubuntu builder.
+            gettarinfo = tarfile.TarFile.gettarinfo
+
+            def fixture_info(archive, *args, **kwargs):
+                info = gettarinfo(archive, *args, **kwargs)
+                if info.name in {'node/node', 'control/python/bin/python3', 'control/python/bin/python3.12'}:
+                    info.mode = 0o755
+                return info
+
+            self.enterContext(patch.object(tarfile.TarFile, 'gettarinfo', fixture_info))
         self.build()
         stage = self.output
         for name in self.base:

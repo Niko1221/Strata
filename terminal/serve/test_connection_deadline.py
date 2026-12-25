@@ -35,7 +35,7 @@ def wire(body) -> bytes:
 
 
 class PeerStall(unittest.TestCase):
-    def server(self, script: str):
+    def server(self, script: str, *, send_buffer=None):
         """A server whose handler was built with the short deadline.  PEER_STALL_S is read where the handler class is
         made, so it has to be patched around serve() rather than around the requests."""
         with mock.patch.object(server, "PEER_STALL_S", STALL):
@@ -45,6 +45,8 @@ class PeerStall(unittest.TestCase):
             httpd = serve(svc, port=0)
         self.addCleanup(httpd.server_close)
         self.addCleanup(httpd.shutdown)
+        if send_buffer is not None:
+            httpd.socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, send_buffer)
         return httpd.server_address[1]
 
     def test_a_client_that_says_nothing_is_let_go(self):
@@ -65,10 +67,15 @@ class PeerStall(unittest.TestCase):
             s.close()
 
     def test_a_stream_nobody_reads_does_not_hold_the_turn(self):
-        port = self.server(LONG)
-        slow = socket.create_connection(("127.0.0.1", port), timeout=30)
+        # Large auto-tuned loopback buffers can absorb the stream for longer than the test.
+        # Bound both queues so the stalled write actually reaches the socket deadline.
+        port = self.server(LONG, send_buffer=8192)
+        slow = socket.socket()
         other = None
         try:
+            slow.settimeout(30)
+            slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+            slow.connect(("127.0.0.1", port))
             slow.sendall(wire({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 20000, "stream": True}))
             slow.settimeout(10.0)
             self.assertTrue(slow.recv(256).startswith(b"HTTP/1.1 200"), "the stream has to open")
