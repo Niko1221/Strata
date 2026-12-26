@@ -1423,7 +1423,11 @@ def plan_import(raw_path: str) -> dict:
             if _named_up in ("IQ4_XS", "IQ3_S", "IQ3_XXS", "IQ2_M", "Q4_K_M", "Q3_K_M", "Q4_K_S", "Q5_K_M", "Q6_K", "Q8_0"):
                 inferred = _named_up
             elif "Q1_0" in observed_experts:
-                inferred = "GSQ-RCO-2.75" if total_bytes >= 49_000_000_000 else "GSQ-RCO-2.25"
+                _trunk_bytes = sum(
+                    item["bytes"] for item in files
+                    if not _is_ple_table(Path(item["path"])) and not hy4_gguf.is_shard2_name(item["name"])
+                ) or (files[0]["bytes"] if files else total_bytes)
+                inferred = "GSQ-RCO-2.75" if _trunk_bytes >= 49_000_000_000 else "GSQ-RCO-2.25"
             elif "IQ4_XS" in observed_experts:
                 inferred = "IQ4_XS"
             elif "IQ3_S" in observed_experts:
@@ -1439,14 +1443,23 @@ def plan_import(raw_path: str) -> dict:
             candidate = {"family": "hy4-flash", "model": inferred, "expected_expert_types": sorted(_hy4_valid),
                          **({"gsq_rco": True} if inferred.startswith("GSQ-RCO-") else {})}
         if candidate is not None:
-            # Discover and validate any separate Engram GGUF (e.g. BF16 `ngram.gguf` or IQ4_NL Shard 2); reject legacy Hy4.0 SHAs.
-            try:
-                engram_found = hy4_gguf.find_local_engram(model_dir, model_path=shards[0], verify=True, raise_on_hy40=True)
-            except ValueError as exc:
-                candidate = None
-                issues.append("hy40_engram_rejected")
-                messages.append(str(exc))
-                engram_found = None
+            # Skip separate Engram discovery when `shards[0]` already has a paired numbered Shard 2
+            # (`*-00001-of-00002.gguf` + `*-00002-of-00002.gguf`), matching `hy4_flash.py` and `hy4_kind.py`.
+            _m_sh = SHARD.fullmatch(shards[0].name) if shards else None
+            _has_paired_shard2 = bool(
+                _m_sh and int(_m_sh.group(3)) >= 2
+                and shards[0].with_name(f"{_m_sh.group(1)}-00002-of-{int(_m_sh.group(3)):05d}.gguf").is_file()
+            )
+            engram_found = None
+            if not _has_paired_shard2:
+                # Discover and validate any separate Engram GGUF (e.g. BF16 `ngram.gguf` or IQ4_NL Shard 2); reject legacy Hy4.0 SHAs.
+                try:
+                    engram_found = hy4_gguf.find_local_engram(model_dir, model_path=shards[0], verify=True, raise_on_hy40=True)
+                except ValueError as exc:
+                    candidate = None
+                    issues.append("hy40_engram_rejected")
+                    messages.append(str(exc))
+                    engram_found = None
             if candidate is not None and engram_found is not None:
                 candidate["engram_path"] = str(engram_found)
         if candidate is not None and not hy4_gguf_runs_here():

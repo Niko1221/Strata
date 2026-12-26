@@ -4,6 +4,7 @@ staging-ready GSQ-RCO fit/schema, and public-catalog URL allowlist safety."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -559,6 +560,283 @@ class StagingGSQRcoSchemaAndPublicUrlSafetyTests(unittest.TestCase):
         self.assertEqual(lin_32["vision_mode"], "gpu")
         self.assertEqual(lin_32["trunk_mode"], "full_memory")
         self.assertGreater(lin_32["trunk_vram_gib"], 20.0)
+
+
+def _make_engram_header_and_virtual_size(
+    type_id: int,
+    rows: int = 660_006_416,
+    *,
+    split_no: int | None = None,
+    split_count: int | None = None,
+    target_total_bytes: int | None = None,
+    alignment: int = 32,
+) -> tuple[bytes, int]:
+    """Build only the ~2 KB GGUF v3 header for a realistic multi-GB Engram GGUF and return `(header_bytes, virtual_size)`
+    where `virtual_size == data_start + required_payload_bytes` (so `gguf_preflight` accepts it with 0 trailing bytes)."""
+    tname = gguf_reader.GGML_TYPES[type_id]
+    be, bb = gguf_reader.BLOCK_GEOMETRY[tname]
+    payload_bytes = ((96 * rows) // be) * bb
+
+    def _build(pad_str: str | None) -> tuple[bytes, int]:
+        kv: list[tuple[str, int, bytes]] = [("general.architecture", 8, _gstr("hy_v4_flash"))]
+        if split_no is not None and split_count is not None:
+            kv.append(("split.no", 2, struct.pack("<H", split_no)))
+            kv.append(("split.count", 2, struct.pack("<H", split_count)))
+        if pad_str is not None:
+            kv.append(("general.name", 8, _gstr(pad_str)))
+        kv_blob = bytearray()
+        for key, vtype, payload in kv:
+            kv_blob += _gstr(key) + struct.pack("<I", vtype) + payload
+        tensor_blob = (
+            _gstr("per_layer_token_embd.weight")
+            + struct.pack("<IQQIQ", 2, 96, rows, type_id, 0)
+        )
+        raw = b"GGUF" + struct.pack("<IQQ", 3, 1, len(kv)) + bytes(kv_blob) + bytes(tensor_blob)
+        data_start = (len(raw) + alignment - 1) // alignment * alignment
+        return raw + (b"\x00" * (data_start - len(raw))), data_start
+
+    hdr0, start0 = _build(None)
+    if target_total_bytes is None:
+        return hdr0, start0 + payload_bytes
+    want_data_start = target_total_bytes - payload_bytes
+    if start0 == want_data_start:
+        return hdr0, target_total_bytes
+    base_hdr, base_start = _build("")
+    need = want_data_start - base_start
+    assert need >= 0, (want_data_start, base_start)
+    hdr, data_start = _build("x" * need)
+    # Adjust down by alignment padding if exact alignment shifted by < alignment
+    while data_start > want_data_start and need > 0:
+        need -= 1
+        hdr, data_start = _build("x" * need)
+    assert data_start == want_data_start, (data_start, want_data_start)
+    return hdr, target_total_bytes
+
+
+@contextlib.contextmanager
+def _patch_virtual_sizes(size_map: dict[Path, int]):
+    """Report multi-GB `st_size` for selected test files across `os.stat`, `os.fstat`, and `Path.stat` without disk allocation."""
+    inode_map: dict[tuple[int, int], int] = {}
+    for p, sz in size_map.items():
+        st = os.stat(p)
+        inode_map[(int(st.st_dev), int(st.st_ino))] = int(sz)
+
+    real_os_stat = os.stat
+    real_os_fstat = os.fstat
+    real_path_stat = Path.stat
+
+    def _override(st):
+        key = (int(st.st_dev), int(st.st_ino))
+        if key in inode_map:
+            vals = list(st)
+            vals[6] = inode_map[key]
+            return os.stat_result(vals)
+        return st
+
+    def _fake_os_stat(path, *args, **kwargs):
+        return _override(real_os_stat(path, *args, **kwargs))
+
+    def _fake_os_fstat(fd):
+        return _override(real_os_fstat(fd))
+
+    def _fake_path_stat(self, *args, **kwargs):
+        return _override(real_path_stat(self, *args, **kwargs))
+
+    with mock.patch.object(os, "stat", side_effect=_fake_os_stat), \
+         mock.patch.object(os, "fstat", side_effect=_fake_os_fstat), \
+         mock.patch.object(Path, "stat", _fake_path_stat):
+        yield
+
+
+class VerifierRegressionTests(unittest.TestCase):
+    """Regression coverage for O(1) multi-GB Engram checks, paired 2-shard plan_import, and renamed trunk classification."""
+
+    def _make_cuda_and_metal_exes(self, root: Path) -> tuple[Path, Path]:
+        cuda_exe = root / "strata-hy4"
+        cuda_exe.write_bytes(
+            b"\0HY4_FLASH_EXPERT_HOST mode=\0"
+            b"hy4-flash requires a hy_v4_flash mmproj GGUF\0"
+            b"--draft dfly requires F16 or Q8_0 KV\0"
+            b"HY4_FLASH_KV_Q8 enabled\0dfly2.1\0"
+        )
+        cuda_exe.chmod(0o755)
+        metal_exe = root / "strata-hy4-metal"
+        metal_exe.write_bytes(
+            b"\0STRATA_METAL_ARENA_GB\0HY4_FLASH_EXPERT_HOST mode=\0"
+            b"hy4-flash requires a hy_v4_flash mmproj GGUF\0"
+            b"HY4_FLASH_KV_Q8 enabled\0dfly21\0"
+        )
+        metal_exe.chmod(0o755)
+        return cuda_exe, metal_exe
+
+    def test_63gb_fp8_engram_never_hashes_on_launch_scan_or_plan_import(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            cuda_exe, metal_exe = self._make_cuda_and_metal_exes(root)
+            pack = root / "pack"
+            pack.mkdir()
+            (pack / "tokenizer.json").write_text("{}", encoding="utf-8")
+            (pack / "config.json").write_text("{}", encoding="utf-8")
+
+            # 1) Realistic 2-shard AngelSlim folder with 63.36 GB FP8 E4M3 Shard 2
+            ang_dir = root / "angelslim"
+            ang_dir.mkdir()
+            kv1 = [
+                ("general.architecture", 8, _gstr("hy_v4_flash")),
+                ("split.no", 2, struct.pack("<H", 0)),
+                ("split.count", 2, struct.pack("<H", 2)),
+                ("tokenizer.ggml.model", 8, _gstr("gpt2")),
+                ("tokenizer.ggml.tokens", 9, _str_arr(["a", "b"])),
+                ("tokenizer.ggml.merges", 9, _str_arr(["a b"])),
+            ]
+            t1 = [
+                ("token_embd.weight", (256,), 8),
+                ("output.weight", (256,), 14),
+                ("blk.1.ffn_gate_exps.weight", (256,), 12),  # Q4_K
+            ]
+            s1 = ang_dir / "Hy4.1-flash-Q4_K_M-00001-of-00002.gguf"
+            s1.write_bytes(_make_gguf(kv1, t1))
+            s2_hdr, s2_vsize = _make_engram_header_and_virtual_size(
+                43, split_no=1, split_count=2, target_total_bytes=hy4_gguf.SHARD2_BYTES
+            )
+            s2 = ang_dir / "Hy4.1-flash-Q4_K_M-00002-of-00002.gguf"
+            s2.write_bytes(s2_hdr)
+
+            # 2) Single-file trunk paired with standalone 63.36 GB FP8 Engram
+            single_dir = root / "single_fp8"
+            single_dir.mkdir()
+            trunk = single_dir / "2.25.gguf"
+            trunk.write_bytes(make_hy41_trunk((41, 16, 17, 22, 18)))
+            engram_fp8 = single_dir / "engram_fp8.gguf"
+            engram_fp8.write_bytes(s2_hdr)
+
+            cuda_comp = Computer(
+                ram_gb=128.0, engine_vendor="nvidia",
+                gpus=[{"index": 0, "name": "NVIDIA RTX 5090", "vendor": "nvidia", "vram_gb": 32.0, "usable": True, "uma": False}],
+            )
+            metal_comp = Computer(
+                ram_gb=128.0, engine_vendor="apple",
+                gpus=[{"index": 0, "name": "Apple M4 Max", "vendor": "apple", "vram_gb": 0.0, "usable": True, "uma": True, "unified_gb": 128.0}],
+            )
+
+            with _patch_virtual_sizes({s2: s2_vsize, engram_fp8: s2_vsize}), \
+                 mock.patch.object(models, "hy4_gguf_runs_here", return_value=True), \
+                 mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(False, 0)), \
+                 mock.patch.object(hy4_flash, "available_vram_gib", return_value=30.0), \
+                 mock.patch.object(hy4_flash, "missing_pack", return_value=[]), \
+                 mock.patch.object(hy4_gguf, "file_sha256", side_effect=AssertionError("must not hash 63.36 GB interactively")) as mock_sha:
+                # Direct verify_engram_gguf (default full_hash=False) stays O(1) header-only
+                info = hy4_gguf.verify_engram_gguf(s2)
+                self.assertEqual(info["type_id"], 43)
+                self.assertIsNone(info["sha256"])
+
+                # 2-shard AngelSlim: CUDA & Metal defaults() + config() make 0 calls to file_sha256
+                for comp, exe, bname in ((cuda_comp, cuda_exe, "cuda"), (metal_comp, metal_exe, "metal")):
+                    st = S.LaunchSettings(
+                        family="hy4-flash", model="Q4_K_M", model_path=str(s1),
+                        pack_path=str(pack), engine_path=str(exe), vision="off", drafting="off",
+                    )
+                    with mock.patch.object(ec, "detect_backend", return_value=(bname, "")):
+                        hy4_flash.defaults(st, comp, HERE)
+                        cfg = hy4_flash.config(st, HERE)
+                    self.assertNotIn("--engram", cfg["args"])
+
+                # Single-file trunk + standalone 63.36 GB FP8 Engram: defaults() + config() attach --engram with 0 SHA hashes
+                st2 = S.LaunchSettings(
+                    family="hy4-flash", model="GSQ-RCO-2.25", model_path=str(trunk),
+                    pack_path=str(pack), engine_path=str(cuda_exe), vision="off", drafting="off",
+                )
+                with mock.patch.object(ec, "detect_backend", return_value=("cuda", "")):
+                    hy4_flash.defaults(st2, cuda_comp, HERE)
+                    cfg2 = hy4_flash.config(st2, HERE)
+                self.assertIn("--engram", cfg2["args"])
+                self.assertEqual(Path(cfg2["args"][cfg2["args"].index("--engram") + 1]).resolve(), engram_fp8.resolve())
+
+                # Interactive plan_import and model_scan on BOTH folders: 0 calls to file_sha256
+                models.plan_import(str(ang_dir))
+                models.plan_import(str(s1))
+                models.plan_import(str(single_dir))
+                models.plan_import(str(trunk))
+                model_scan.scan(ang_dir)
+                model_scan.scan(single_dir)
+                self.assertEqual(mock_sha.call_count, 0)
+
+            # Opt-in full_hash=True, explicit expected_sha256, and verify_shard2 STILL invoke file_sha256 and reject Hy4.0!
+            legacy_sha = next(iter(hy4_gguf.HY40_SHARD2_SHAS))
+            with _patch_virtual_sizes({s2: s2_vsize}), \
+                 mock.patch.object(hy4_gguf, "file_sha256", return_value=legacy_sha) as mock_sha_hy40:
+                with self.assertRaises(ValueError) as c1:
+                    hy4_gguf.verify_engram_gguf(s2, full_hash=True)
+                self.assertIn("Hy4.0", str(c1.exception))
+                with self.assertRaises(ValueError) as c2:
+                    hy4_gguf.verify_engram_gguf(s2, expected_sha256=hy4_gguf.SHARD2_SHA256)
+                self.assertIn("Hy4.0", str(c2.exception))
+                with self.assertRaises(ValueError) as c3:
+                    hy4_gguf.verify_shard2(s2)
+                self.assertIn("Hy4.0", str(c3.exception))
+                self.assertEqual(mock_sha_hy40.call_count, 3)
+
+    def test_plan_import_skips_redundant_engram_on_paired_numbered_2_shard_models(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            kv1 = [
+                ("general.architecture", 8, _gstr("hy_v4_flash")),
+                ("split.no", 2, struct.pack("<H", 0)),
+                ("split.count", 2, struct.pack("<H", 2)),
+                ("tokenizer.ggml.model", 8, _gstr("gpt2")),
+                ("tokenizer.ggml.tokens", 9, _str_arr(["a", "b"])),
+                ("tokenizer.ggml.merges", 9, _str_arr(["a b"])),
+            ]
+            t1 = [
+                ("token_embd.weight", (256,), 8),
+                ("output.weight", (256,), 14),
+                ("blk.1.ffn_gate_exps.weight", (256,), 12),  # Q4_K
+            ]
+            s1 = root / "Hy4.1-flash-Q4_K_M-00001-of-00002.gguf"
+            s1.write_bytes(_make_gguf(kv1, t1))
+            s2 = root / "Hy4.1-flash-Q4_K_M-00002-of-00002.gguf"
+            s2.write_bytes(make_engram_gguf(43))
+
+            with mock.patch.object(models, "hy4_gguf_runs_here", return_value=True):
+                for target in (root, s1):
+                    plan = models.plan_import(str(target))
+                    self.assertEqual(plan["issues"], [], (target, plan["issues"]))
+                    sel = plan["candidate_selection"]
+                    self.assertEqual(sel["family"], "hy4-flash")
+                    self.assertEqual(sel["model"], "Q4_K_M")
+                    self.assertNotIn("engram_path", sel)
+                    self.assertFalse(any("--engram" in m for m in plan["messages"]), plan["messages"])
+
+            # Confirm hy4_flash and hy4_kind agree (no redundant --engram on paired 2-shard sets)
+            st = S.LaunchSettings(family="hy4-flash", model="Q4_K_M", model_path=str(s1))
+            self.assertIsNone(hy4_flash.engram_companion_file(st))
+            self.assertIsNone(hy4_kind.resolve_engram_arg({"args": ["--native", str(s1)]}, ["--native", str(s1)]))
+
+    def test_plan_import_renamed_44gb_2_25_trunk_with_127gb_ngram_stays_2_25_on_folder_and_file(self):
+        cases = (
+            ("my_renamed_225_trunk.gguf", 44_410_000_000, "GSQ-RCO-2.25"),
+            ("my_renamed_275_trunk.gguf", 54_100_000_000, "GSQ-RCO-2.75"),
+        )
+        for fname, trunk_vsize, want_model in cases:
+            with self.subTest(fname=fname), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                trunk = root / fname
+                trunk.write_bytes(make_hy41_trunk((41, 16, 17, 22, 18)))
+                ngram_hdr, ngram_vsize = _make_engram_header_and_virtual_size(30)  # BF16, ~126.72 GB
+                ngram = root / "ngram.gguf"
+                ngram.write_bytes(ngram_hdr)
+
+                with _patch_virtual_sizes({trunk: trunk_vsize, ngram: ngram_vsize}), \
+                     mock.patch.object(models, "hy4_gguf_runs_here", return_value=True), \
+                     mock.patch.object(hy4_gguf, "file_sha256", side_effect=AssertionError("must not hash 127 GB ngram.gguf")):
+                    folder_plan = models.plan_import(str(root))
+                    file_plan = models.plan_import(str(trunk))
+                    for label, plan in (("folder", folder_plan), ("file", file_plan)):
+                        self.assertEqual(plan["issues"], [], (fname, label, plan["issues"]))
+                        sel = plan["candidate_selection"]
+                        self.assertEqual(sel["family"], "hy4-flash")
+                        self.assertEqual(sel["model"], want_model, (fname, label, sel))
+                        self.assertEqual(Path(sel["engram_path"]).resolve(), ngram.resolve())
 
 
 if __name__ == "__main__":

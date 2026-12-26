@@ -603,10 +603,16 @@ def _check_hy40_digest(name: str, digest: str, expected_sha256: str = SHARD2_SHA
 
 
 def verify_engram_gguf(path: str | os.PathLike, *, expected_bytes: int | None = None,
-                       expected_sha256: str | None = None, actual_sha256: str | None = None) -> dict:
+                       expected_sha256: str | None = None, actual_sha256: str | None = None,
+                       full_hash: bool = False) -> dict:
     """Validate any Hy4.1-Flash Engram GGUF (`BF16` `ngram.gguf`, `IQ4_NL` Xylolabs Shard 2, `Q8_0`, `F16`, or
     AngelSlim `F8_E4M3` Shard 2) without rejecting valid non-FP8 Engrams for not matching AngelSlim's FP8 SHA-256,
-    while STILL strictly rejecting legacy Hy4.0 FP8 Shard-2 SHAs (`ecd6a0ecd7f258...` / `e0d56c25696e2f...`)."""
+    while STILL strictly rejecting legacy Hy4.0 FP8 Shard-2 SHAs (`ecd6a0ecd7f258...` / `e0d56c25696e2f...`).
+
+    Interactive launch/scan/plan_import calls stay O(1) header-only on multi-GB files (`full_hash=False`); full
+    SHA-256 hashing runs only when `full_hash=True`, an explicit `expected_sha256` pin is passed, or the file is
+    a small fixture (`<= 64 MiB`). Download/dedup verification continues to perform full SHA-256 via `verify_shard2()`.
+    """
     p = Path(path)
     if not p.is_file():
         raise ValueError(f"Hy4.1-Flash Engram GGUF is missing: {p}")
@@ -615,8 +621,8 @@ def verify_engram_gguf(path: str | os.PathLike, *, expected_bytes: int | None = 
         _check_hy40_digest(p.name, actual_sha256, expected_sha256 or SHARD2_SHA256)
     info = inspect_engram_gguf(p)
     if info is None:
-        # Even a non-GGUF / malformed candidate matching Hy4.0's exact size or SHA must be rejected clearly.
-        if size == SHARD2_BYTES or (expected_bytes is not None and size == expected_bytes):
+        # Check Hy4.0 digest when explicitly provided/requested or on small fixtures (<= 64 MiB); never full-hash 63 GB interactively.
+        if actual_sha256 is not None or expected_sha256 is not None or full_hash or size <= (64 << 20):
             digest = (actual_sha256 or file_sha256(p)).strip().lower()
             _check_hy40_digest(p.name, digest, expected_sha256 or SHARD2_SHA256)
         raise ValueError(
@@ -628,14 +634,13 @@ def verify_engram_gguf(path: str | os.PathLike, *, expected_bytes: int | None = 
             f"Hy4.1-Flash Engram GGUF size mismatch for {p.name}: got {size:,} bytes, expected {expected_bytes:,} bytes."
         )
     digest: str | None = actual_sha256.strip().lower() if actual_sha256 else None
-    # Hash whenever: caller asks for an exact SHA pin, file is FP8 E4M3 / exact Hy4.0 byte size (63.36 GB),
-    # or file is a small local/test fixture (<= 64 MiB). Avoids hashing a 126.72 GB BF16 ngram.gguf on every launch.
+    # Keep interactive launch/scan/plan_import O(1) header-only on multi-GB files (63.36 GB FP8, 41.9 GB IQ4_NL,
+    # 126.72 GB BF16): hash only when `full_hash=True`, explicit `expected_sha256` is given, or file <= 64 MiB.
     need_hash = (
         digest is None
         and (
-            expected_sha256 is not None
-            or size == SHARD2_BYTES
-            or info["type_id"] == 43
+            full_hash
+            or expected_sha256 is not None
             or size <= (64 << 20)
         )
     )
@@ -889,7 +894,7 @@ def find_local_dfly(folder: str | os.PathLike, *, exclude: str | os.PathLike | N
 
 
 def find_local_engram(folder: str | os.PathLike, *, model_path: str | os.PathLike | None = None,
-                      verify: bool = True, raise_on_hy40: bool = True) -> Path | None:
+                      verify: bool = True, raise_on_hy40: bool = True, full_hash: bool = False) -> Path | None:
     """Locate a separate Hy4.1 Engram GGUF beside a single-file trunk (e.g. GSQ-RCO `ngram.gguf` in BF16,
     shared `Hy4.1-flash-engram-00002-of-00002.gguf`, `*engram*.gguf`, or an un-paired Shard 2).
 
@@ -933,7 +938,7 @@ def find_local_engram(folder: str | os.PathLike, *, model_path: str | os.PathLik
         if not verify:
             return cand
         try:
-            verify_engram_gguf(cand)
+            verify_engram_gguf(cand, full_hash=full_hash)
             return cand
         except ValueError as exc:
             if "Hy4.0" in str(exc):

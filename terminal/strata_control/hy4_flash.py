@@ -390,12 +390,6 @@ def engram_companion_file(s) -> Path | None:
     if m and int(m.group(3)) >= 2:
         sib2 = model.with_name(f"{m.group(1)}-00002-of-{int(m.group(3)):05d}.gguf")
         if sib2.is_file():
-            # Reject legacy Hy4.0 Shard 2 if present under a Hy4.1 shard-2 filename at the exact FP8 byte length.
-            try:
-                if sib2.stat().st_size == hy4_gguf.SHARD2_BYTES:
-                    hy4_gguf.verify_engram_gguf(sib2)
-            except OSError:
-                pass
             return None
     return hy4_gguf.find_local_engram(model.parent, model_path=model, verify=True, raise_on_hy40=True)
 
@@ -590,9 +584,10 @@ def defaults(s, computer, src: Path | None = None):
 
 def _metal_defaults(s, src: Path | None) -> None:
     """The Apple-silicon choices: 30x512 SWA ring KV lifts the old 33,792 cap to 128K-256K+; supports DFly2.1, Vision, and --engram."""
-    found_engram = engram_companion_file(s)
-    if found_engram is not None:
-        s.engram_path = str(found_engram)
+    if not getattr(s, "engram_path", None):
+        found_engram = engram_companion_file(s)
+        if found_engram is not None:
+            s.engram_path = str(found_engram)
     pictures = s.vision in ("on", "gpu", "cpu")
     if pictures:
         exe = find_engine(s, src or Path(__file__).resolve().parents[1])
