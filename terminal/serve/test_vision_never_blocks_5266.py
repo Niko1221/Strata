@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT))
 
 from serve import server  # noqa: E402
 from serve.server_parts import engines, http_api  # noqa: E402
+from strata_control import vision_reader  # noqa: E402
 
 
 def reporter_config() -> dict:
@@ -114,6 +115,28 @@ class ReaderThatDoesNotStart(unittest.TestCase):
     def test_main_wraps_the_reader_start_so_a_failure_never_stops_the_engine(self):
         text = (ROOT / "serve" / "server.py").read_text(encoding="utf-8")
         self.assertRegex(text, r"reader_class = MuseVision if [^\n]+ else Vision\n\s+vision = reader_class\(vcfg,[^\n]*\n[^\n]*lazy=lazy\)\n\s+except \(RuntimeError, OSError\) as e:[^\n]*\n\s+cfg = text_only_after_reader_failure\(cfg, e\)\n\s+vision = None")
+
+
+class OnDemandReaderWhoseFileIsGone(unittest.TestCase):
+    """An on-demand reader starts with the first picture: a missing file has to show at the start, not as an error for every picture."""
+
+    def test_missing_file_names_what_is_not_there(self):
+        with tempfile.TemporaryDirectory() as d:
+            exe, cpu, mmproj = (Path(d) / n for n in ("strata-vision", "strata-vision-cpu", "mmproj.gguf"))
+            section = {"exe": str(exe), "mmproj": str(mmproj), "gpu": True, "elastic": True}
+            self.assertEqual(vision_reader.missing_file(section), str(exe))
+            exe.write_bytes(b"r")
+            self.assertEqual(vision_reader.missing_file(section), str(mmproj))
+            mmproj.write_bytes(b"m")
+            self.assertIsNone(vision_reader.missing_file(section))
+            exe.unlink()
+            cpu.write_bytes(b"r")
+            self.assertIsNone(vision_reader.missing_file({**section, "cpu_exe": str(cpu)}))          # the CPU reader reads the pictures then
+            self.assertIsNone(vision_reader.missing_file({}))
+
+    def test_main_checks_it_where_a_failure_means_text_only(self):
+        text = (ROOT / "serve" / "server.py").read_text(encoding="utf-8")
+        self.assertRegex(text, r"try:\n\s+gone = vision_reader\.missing_file\(vcfg\)\n\s+if gone:\n\s+raise FileNotFoundError\([^\n]+\n\s+reader_class = MuseVision")
 
 
 class LogOfTheReader(unittest.TestCase):

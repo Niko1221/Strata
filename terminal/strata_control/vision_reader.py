@@ -203,6 +203,18 @@ def retry_gpu_start(*, linux: bool, arm: bool, hip: bool, text: str, retries_don
     return "ggml_cuda_init" in t or "cudasetdevice" in t or "cannot use gpu" in t
 
 
+def missing_file(vision_cfg: dict) -> str | None:
+    """The file of a "vision" section without which no picture can be read: the reader program (the CPU one counts when the GPU one has it to
+    fall back on) or the mmproj; None when they are there.  An on-demand reader starts with the first picture, so without this check the
+    server said "images on" and refused every picture."""
+    exe, cpu, mmproj = (vision_cfg.get(k) for k in ("exe", "cpu_exe", "mmproj"))
+    if exe and not Path(exe).is_file() and not (cpu and Path(cpu).is_file()):
+        return str(exe)
+    if mmproj and not Path(mmproj).is_file():
+        return str(mmproj)
+    return None
+
+
 def cpu_fallback(vision_cfg: dict, same_program: bool = False) -> dict | None:
     """The same section for the CPU reader, when the GPU reader has one to fall back on; None otherwise.  AMD and Intel name it (`cpu_exe`);
     the NVIDIA reader (`strata-vision`) is the CPU reader too, without --gpu - `same_program` takes that one (the on-demand reader's
