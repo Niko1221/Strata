@@ -7306,11 +7306,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         wqkv->ne0 == N && wqkv->ne1 == gdn_c && wg->ne0 == N && wg->ne1 == ZV &&
                         (wqkv->native_bytes % (uint64_t) gdn_c == 0) &&
                         (wg->native_bytes % (uint64_t) ZV == 0) &&
-                        m.mixed_h != nullptr &&
+                        m.mixed_h != nullptr
 #ifdef STRATA_WITH_LOOP
-                        !loop_on &&
+                        && !loop_on
 #endif
-                        !(std::getenv("STRATA_GDN_TC75") && std::atoi(std::getenv("STRATA_GDN_TC75")) != 0)) {
+                        ) {
                         PeerPrefill& P = *m.pp;
                         constexpr int64_t gdn_S = strata::core::kCompiledGeometry.ssm_state_size;
                         constexpr int64_t gdn_HK_h = strata::core::kCompiledGeometry.ssm_k_heads / 2;

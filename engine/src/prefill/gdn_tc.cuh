@@ -367,7 +367,7 @@ __device__ __forceinline__ void gtc_update_state(float (&s)[16][4], const float 
 // P differ from gdn_chunk_prep_kernel's by that.
 constexpr size_t kTcPrepSmem = (size_t) 4 * GCH * GTC_KP * 2 + 2 * GCH * GTP * 4;   // the images, then k_t.k_i and q_t.k_i
 static_assert(VPK * GCH * GTP * 4 <= 4 * GCH * GTC_KP * 2, "gdn_tc_prep_kernel: A fits where the images were");
-template <bool FUSE_QK, int NP_PREP = 3>
+template <bool FUSE_QK, int NP_PREP = 3, int HK_ = HK, int HV_ = HV, int C_ = C>
 __device__ __forceinline__ void gdn_tc_prep_body(float* gsm, const float* __restrict__ h,
                                                  const float* __restrict__ gate, const float* __restrict__ beta,
                                                  uint16_t* __restrict__ ti, float* __restrict__ te,
@@ -375,6 +375,7 @@ __device__ __forceinline__ void gdn_tc_prep_body(float* gsm, const float* __rest
                                                  uint16_t* __restrict__ pi, int64_t t0, int64_t T,
                                                  const float* __restrict__ qkv, const float* __restrict__ conv_w,
                                                  const float* __restrict__ hist, float l2eps) {
+    static_assert(HV_ == HK_ * VPK, "gdn_tc_prep_body: HV_ must equal HK_ * VPK");
     uint16_t* im = reinterpret_cast<uint16_t*>(gsm);   // [4][GCH][GTC_KP]  k hi, k lo, q hi, q lo (x 2^8)
     float* skk = gsm + 4 * GCH * GTC_KP / 2;           // [GCH][GTP]  k_t.k_i
     float* sqk = skk + GCH * GTP;                      // [GCH][GTP]  q_t.k_i
@@ -386,11 +387,11 @@ __device__ __forceinline__ void gdn_tc_prep_body(float* gsm, const float* __rest
     // after the Gram: warps j and VPK + j take value head j (lane i: token i), the first A, the solve and T, the
     // second P and the token scalars; their beta and gate (past the end: gate 0, beta 0, no effect on S) are loaded
     // now so that they are in by then
-    const int j = warp % VPK, vh = qh + j * HK, i = lane;
+    const int j = warp % VPK, vh = qh + j * HK_, i = lane;
     const bool pv = warp < 2 * VPK && i < n;
-    const float b = pv ? beta[(tb + i) * HV + vh] : 0.0f;
-    float gam = pv ? gate[(tb + i) * HV + vh] : 0.0f;
-    uint16_t* img = kq + ((size_t) ch * HK + qh) * 4 * GCH * S;
+    const float b = pv ? beta[(tb + i) * HV_ + vh] : 0.0f;
+    float gam = pv ? gate[(tb + i) * HV_ + vh] : 0.0f;
+    uint16_t* img = kq + ((size_t) ch * HK_ + qh) * 4 * GCH * S;
     if constexpr (FUSE_QK) {
         (void) h;
         static_assert(GCH == 32 && S == 128, "gdn_tc_prep_fused_qk_kernel assumes GCH=32 and S=128");
@@ -400,14 +401,14 @@ __device__ __forceinline__ void gdn_tc_prep_body(float* gsm, const float* __rest
         const int is_k = warp >> 2;
         const int w_sub = warp & 3;
         const int t_start = w_sub * 8;
-        const int c0 = (is_k ? HK * S : 0) + qh * S + lane * 4;
+        const int c0 = (is_k ? HK_ * S : 0) + qh * S + lane * 4;
         float wr[4][4];
 #pragma unroll
         for (int ii = 0; ii < 4; ++ii)
 #pragma unroll
             for (int kk = 0; kk < 4; ++kk) wr[ii][kk] = conv_w[(c0 + ii) * 4 + kk];
         auto input = [&](int64_t gt) -> float4 {
-            if (gt >= 0) return *reinterpret_cast<const float4*>(qkv + gt * C + c0);
+            if (gt >= 0) return *reinterpret_cast<const float4*>(qkv + gt * C_ + c0);
             return make_float4(hist[(c0 + 0) * 3 + (int) (gt + 3)], hist[(c0 + 1) * 3 + (int) (gt + 3)],
                                hist[(c0 + 2) * 3 + (int) (gt + 3)], hist[(c0 + 3) * 3 + (int) (gt + 3)]);
         };
@@ -424,7 +425,7 @@ __device__ __forceinline__ void gdn_tc_prep_body(float* gsm, const float* __rest
         for (int t = t_start; t < t_start + 8; ++t) {
             float4 fv = make_float4(0.f, 0.f, 0.f, 0.f);
             if (t < n) {
-                const float4 x = *reinterpret_cast<const float4*>(qkv + (tb + t) * C + c0);
+                const float4 x = *reinterpret_cast<const float4*>(qkv + (tb + t) * C_ + c0);
                 const float xv[4] = {x.x, x.y, x.z, x.w};
                 const float a0[4] = {p0.x, p0.y, p0.z, p0.w};
                 const float a1[4] = {p1.x, p1.y, p1.z, p1.w};
@@ -455,8 +456,8 @@ __device__ __forceinline__ void gdn_tc_prep_body(float* gsm, const float* __rest
 #pragma unroll
         for (int m = 0; m < NP; ++m) {
             const int p = tid + 256 * m, t = p / (S / 4), r = (p % (S / 4)) * 4;
-            kv[m] = t < n ? *reinterpret_cast<const float4*>(h + (tb + t) * C + HK * S + qh * S + r) : make_float4(0.f, 0.f, 0.f, 0.f);
-            qv[m] = t < n ? *reinterpret_cast<const float4*>(h + (tb + t) * C + qh * S + r) : make_float4(0.f, 0.f, 0.f, 0.f);
+            kv[m] = t < n ? *reinterpret_cast<const float4*>(h + (tb + t) * C_ + HK_ * S + qh * S + r) : make_float4(0.f, 0.f, 0.f, 0.f);
+            qv[m] = t < n ? *reinterpret_cast<const float4*>(h + (tb + t) * C_ + qh * S + r) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
 #pragma unroll
         for (int m = 0; m < NP; ++m) {
@@ -520,7 +521,7 @@ __device__ __forceinline__ void gdn_tc_prep_body(float* gsm, const float* __rest
         if (lane >= o) gam += u;
     }
     if (warp >= VPK) {   // P = exp(gamma_t - gamma_i) q_t.k_i (i <= t) x 2^8 as f16 hi / lo; the scalars
-        uint16_t* Ph = pi + ((int64_t) ch * HV + vh) * 2 * GCH * GCH;
+        uint16_t* Ph = pi + ((int64_t) ch * HV_ + vh) * 2 * GCH * GCH;
         uint16_t* Pl = Ph + GCH * GCH;
 #pragma unroll
         for (int t = 0; t < GCH; ++t) {
@@ -531,7 +532,7 @@ __device__ __forceinline__ void gdn_tc_prep_body(float* gsm, const float* __rest
             if constexpr (NP_PREP == 3) Pl[t * GCH + i] = __half_as_ushort(__float2half_rn(p - __half2float(hi)));
         }
         const float gL = __shfl_sync(0xffffffffu, gam, GCH - 1);
-        sc[((int64_t) ch * HV + vh) * GCH + i] = make_float4(b, expf(gam), expf(gL - gam), gam);
+        sc[((int64_t) ch * HV_ + vh) * GCH + i] = make_float4(b, expf(gam), expf(gL - gam), gam);
         return;
     }
     float* a = sa + j * GCH * GTP;
@@ -560,7 +561,7 @@ __device__ __forceinline__ void gdn_tc_prep_body(float* gsm, const float* __rest
     for (int t = 0; t < GCH; ++t) mt4[t & 3] = fmaxf(mt4[t & 3], fabsf(tv[t]));
     const int et = gtc_scale_exp(gtc_warp_max(fmaxf(fmaxf(mt4[0], mt4[1]), fmaxf(mt4[2], mt4[3]))));
     const float sT = gtc_pow2(et);
-    uint16_t* Th = ti + ((int64_t) ch * HV + vh) * 2 * GCH * GCH;
+    uint16_t* Th = ti + ((int64_t) ch * HV_ + vh) * 2 * GCH * GCH;
     uint16_t* Tl = Th + GCH * GCH;
 #pragma unroll
     for (int t = 0; t < GCH; ++t) {
@@ -569,17 +570,17 @@ __device__ __forceinline__ void gdn_tc_prep_body(float* gsm, const float* __rest
         Th[t * GCH + i] = __half_as_ushort(hi);
         if constexpr (NP_PREP >= 2) Tl[t * GCH + i] = __half_as_ushort(__float2half_rn(x - __half2float(hi)));
     }
-    if (i == 0) te[(int64_t) ch * HV + vh] = gtc_pow2(-et);
+    if (i == 0) te[(int64_t) ch * HV_ + vh] = gtc_pow2(-et);
 }
 
-template <int NP_PREP = 3>
+template <int NP_PREP = 3, int HK_ = HK, int HV_ = HV, int C_ = C>
 __global__ void __launch_bounds__(256) gdn_tc_prep_kernel(const float* __restrict__ h, const float* __restrict__ gate,
                                                           const float* __restrict__ beta, uint16_t* __restrict__ ti,
                                                           float* __restrict__ te, float4* __restrict__ sc,
                                                           uint16_t* __restrict__ kq, uint16_t* __restrict__ pi,
                                                           int64_t t0, int64_t T) {
     extern __shared__ __align__(16) float gsm[];
-    gdn_tc_prep_body<false, NP_PREP>(gsm, h, gate, beta, ti, te, sc, kq, pi, t0, T, nullptr, nullptr, nullptr, 1e-6f);
+    gdn_tc_prep_body<false, NP_PREP, HK_, HV_, C_>(gsm, h, gate, beta, ti, te, sc, kq, pi, t0, T, nullptr, nullptr, nullptr, 1e-6f);
 }
 
 template <int NP_PREP = 3>
@@ -1184,7 +1185,7 @@ gdn_tc_scan_8c_kernel(float* __restrict__ state, const float* __restrict__ h, co
 // a chunk.  NTL = 4: 4 x HV blocks of GTC_CW8 / 4 = 4 warps (128 threads), the same pair-max as the 8c kernel so es /
 // ey / ed stay bit-identical.  Only compiled for __CUDA_ARCH__ == 750 (any other device pass traps; gdn_rec_tc launches
 // it only for a raw cc 7.5 card with STRATA_GDN_TC75 set).
-template <int NP = 3, int NTL = 4>
+template <int NP = 3, int NTL = 4, int HK_ = HK, int HV_ = HV, int C_ = C>
 __global__ void __launch_bounds__((GTC_CW8 / NTL) * 32, 1)
 gdn_tc_scan_sm75_kernel(float* __restrict__ state, const float* __restrict__ h, const uint16_t* __restrict__ tig_,
                         const float* __restrict__ teg, const float4* __restrict__ scg, const uint16_t* __restrict__ kqg,
@@ -1192,6 +1193,7 @@ gdn_tc_scan_sm75_kernel(float* __restrict__ state, const float* __restrict__ h, 
 #if STRATA_GDN_TC_SM75
     static_assert(NP == 1 || NP == 3, "gdn_tc_scan_sm75_kernel: NP must be 1 or 3");
     static_assert(GTC_CW8 % NTL == 0 && ((GTC_CW8 / NTL) % 2) == 0, "gdn_tc_scan_sm75_kernel: paired warps");
+    static_assert(HV_ == HK_ * VPK, "gdn_tc_scan_sm75_kernel: HV_ must equal HK_ * VPK");
     constexpr int NW = GTC_CW8 / NTL, NT = NW * 32, VP = S / NTL + 4;
     extern __shared__ __align__(16) unsigned char gtc_sm[];
     uint16_t* kh = reinterpret_cast<uint16_t*>(gtc_sm);                 // [GCH][GTC_KP]
@@ -1206,13 +1208,13 @@ gdn_tc_scan_sm75_kernel(float* __restrict__ state, const float* __restrict__ h, 
     float4* sc = reinterpret_cast<float4*>(pl + GCH * GTC_PP);          // [GCH] (beta, exp(gamma), exp(gL - gamma), gamma)
     float* ste = reinterpret_cast<float*>(sc + GCH);                    // [4] T's scale 2^-et (+ 2 pad floats)
     float* smax = ste + 4;                                              // [3][NW] warp-pair max scratch (es, ey, ed)
-    const int vh = blockIdx.x / NTL, qhd = vh % HK, cb = (blockIdx.x % NTL) * (S / NTL);
+    const int vh = blockIdx.x / NTL, qhd = vh % HK_, cb = (blockIdx.x % NTL) * (S / NTL);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
-    const size_t rs = (size_t) HV * S;
+    const size_t rs = (size_t) HV_ * S;
     auto stage = [&](int ch) {
         const int64_t c_t0 = t0 + (int64_t) ch * GCH;
         const int n = (int) min((int64_t) GCH, T - c_t0);
-        const uint16_t* img = kqg + ((size_t) ch * HK + qhd) * 4 * GCH * S;
+        const uint16_t* img = kqg + ((size_t) ch * HK_ + qhd) * 4 * GCH * S;
 #pragma unroll
         for (int m = 0; m < 4 * GCH * S / 8 / NT; ++m) {
             const int pc = tid + NT * m, im = pc / (GCH * S / 8), t = (pc % (GCH * S / 8)) / (S / 8), r = (pc % (S / 8)) * 8;
@@ -1223,19 +1225,19 @@ gdn_tc_scan_sm75_kernel(float* __restrict__ state, const float* __restrict__ h, 
         for (int m = 0; m < GCH * (S / NTL) / 4 / NT; ++m) {
             const int p = tid + NT * m, t = p / (S / NTL / 4), r = (p % (S / NTL / 4)) * 4;
             float* dst = sv + t * VP + r;
-            if (t < n) gdn_cp16(dst, h + (c_t0 + t) * C + 2 * HK * S + vh * S + cb + r);
+            if (t < n) gdn_cp16(dst, h + (c_t0 + t) * C_ + 2 * HK_ * S + vh * S + cb + r);
             else *reinterpret_cast<float4*>(dst) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
 #pragma unroll
         for (int m = 0; m < 2 * GCH * GCH / 8 / NT; ++m) {
             const int pc = tid + NT * m, im = pc / (GCH * GCH / 8), t = (pc % (GCH * GCH / 8)) / (GCH / 8), i = (pc % (GCH / 8)) * 8;
-            const int64_t src = ((((int64_t) ch * HV + vh) * 2 + im) * GCH + t) * GCH + i;
+            const int64_t src = ((((int64_t) ch * HV_ + vh) * 2 + im) * GCH + t) * GCH + i;
             const int dst = t * GTC_PP + i;
             gdn_cp16(reinterpret_cast<float*>((im ? tl : th) + dst), reinterpret_cast<const float*>(tig_ + src));
             gdn_cp16(reinterpret_cast<float*>((im ? pl : ph) + dst), reinterpret_cast<const float*>(pig + src));
         }
-        if (tid < GCH) gdn_cp16(reinterpret_cast<float*>(sc + tid), reinterpret_cast<const float*>(scg + ((int64_t) ch * HV + vh) * GCH + tid));
-        if (tid == 0) gdn_cp4(ste, teg + (int64_t) ch * HV + vh);
+        if (tid < GCH) gdn_cp16(reinterpret_cast<float*>(sc + tid), reinterpret_cast<const float*>(scg + ((int64_t) ch * HV_ + vh) * GCH + tid));
+        if (tid == 0) gdn_cp4(ste, teg + (int64_t) ch * HV_ + vh);
         gdn_cp_commit();
     };
     const int c0 = 8 * warp, ca = cb + c0;   // warp's 8 columns inside this value head

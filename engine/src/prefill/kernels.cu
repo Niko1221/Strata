@@ -6708,14 +6708,79 @@ void gdn_conv_half(float* hist_h, const float* qkv_h, const float* w_h, float* h
         check("gdn_conv_half");
     }
 }
+#if !defined(__HIPCC__)
+static cudaError_t gdn_rec_tc_half_sm75(float* state_h, const float* hbuf_h, const float* gate_h, const float* beta_h,
+                                        float* y_h_f32, int64_t T, cudaStream_t cs) {
+    if constexpr (!kGdnH_Supported || kGdnH_HV != kGdnH_HK * VPK) {
+        return cudaErrorNotSupported;
+    } else {
+        if (T < kGdnTcMin) return cudaErrorNotSupported;
+        static const bool tc75 = [] { const char* v = std::getenv("STRATA_GDN_TC75"); return v != nullptr && std::atoi(v) != 0; }();
+        if (!tc75) return cudaErrorNotSupported;
+        static signed char raw75[64] = {};
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return cudaErrorNotSupported; }
+        if (raw75[dev] == 0) {
+            int mj = 0, mn = 0;
+            raw75[dev] = (cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                          cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                          mj == 7 && mn == 5) ? 1 : -1;
+            if (raw75[dev] < 0) cudaGetLastError();
+        }
+        if (raw75[dev] <= 0) return cudaErrorNotSupported;
+        int smem = 0;
+        if (cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+            cudaGetLastError();
+            return cudaErrorNotSupported;
+        }
+        if ((size_t) smem < kTcScanSmemSm75<4>) return cudaErrorNotSupported;
+        static int bin75_h_ok[64] = {};
+        if (bin75_h_ok[dev] == 0) {
+            cudaFuncAttributes fa{};
+            if (cudaFuncGetAttributes(&fa, gdn_tc_scan_sm75_kernel<3, 4, kGdnH_HK, kGdnH_HV, kGdnH_C>) == cudaSuccess && fa.binaryVersion >= 75) bin75_h_ok[dev] = 1;
+            else { cudaGetLastError(); bin75_h_ok[dev] = -1; }
+        }
+        if (bin75_h_ok[dev] < 0) return cudaErrorNotSupported;
+        const GtcScratch sc75 = gdn_tc_scratch();
+        if (sc75.ti == nullptr) return cudaErrorMemoryAllocation;
+        static bool attrs75_h[64] = {};
+        if (!attrs75_h[dev]) {
+            cudaFuncSetAttribute(gdn_tc_scan_sm75_kernel<3, 4, kGdnH_HK, kGdnH_HV, kGdnH_C>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSm75<4>);
+            cudaFuncSetAttribute(gdn_tc_prep_kernel<3, kGdnH_HK, kGdnH_HV, kGdnH_C>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcPrepSmem);
+            attrs75_h[dev] = true;
+        }
+        static bool logged75_h[64] = {};
+        if (!logged75_h[dev]) {
+            logged75_h[dev] = true;
+            std::fprintf(stderr, "prefill: GDN tensor-core half-scan sm_75 active on GPU %d (STRATA_GDN_TC75=1): %d blocks of %d threads, %zu B shared memory a block\n",
+                         dev, kGdnH_HV * 4, (GTC_CW8 / 4) * 32, kTcScanSmemSm75<4>);
+        }
+        for (int64_t t0 = 0; t0 < T; t0 += GSB) {
+            const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
+            gdn_tc_prep_kernel<3, kGdnH_HK, kGdnH_HV, kGdnH_C><<<dim3((unsigned) nch, kGdnH_HK), 256, kTcPrepSmem, cs>>>(
+                hbuf_h, gate_h, beta_h, sc75.ti, sc75.te, sc75.sc, sc75.kq, sc75.pi, t0, T);
+            gdn_tc_scan_sm75_kernel<3, 4, kGdnH_HK, kGdnH_HV, kGdnH_C><<<kGdnH_HV * 4, (GTC_CW8 / 4) * 32, kTcScanSmemSm75<4>, cs>>>(
+                state_h, hbuf_h, sc75.ti, sc75.te, sc75.sc, sc75.kq, sc75.pi, y_h_f32, t0, nch, T);
+        }
+        return cudaSuccess;
+    }
+}
+#endif
 void gdn_rec_out_half(float* state_h, const float* hbuf_h, const float* gate_h, const float* beta_h,
                       const float* z_h, const float* gamma, float eps,
                       float* y_h_f32, uint16_t* y16_h, int64_t T, void* stream) {
     if constexpr (kGdnH_Supported) {
         if (T <= 0) return;
-        gdn_rec_cols_pipe_half_kernel<<<kGdnH_HV * NCB, dim3(CB, RG), 0, (cudaStream_t) stream>>>(
-            state_h, hbuf_h, gate_h, beta_h, y_h_f32, T);
-        gdn_out_norm_half_kernel<<<dim3((unsigned) T, kGdnH_HV), S, 0, (cudaStream_t) stream>>>(
+        const cudaStream_t cs = (cudaStream_t) stream;
+        bool tc_ok = false;
+#if !defined(__HIPCC__)
+        tc_ok = (gdn_rec_tc_half_sm75(state_h, hbuf_h, gate_h, beta_h, y_h_f32, T, cs) == cudaSuccess);
+#endif
+        if (!tc_ok) {
+            gdn_rec_cols_pipe_half_kernel<<<kGdnH_HV * NCB, dim3(CB, RG), 0, cs>>>(
+                state_h, hbuf_h, gate_h, beta_h, y_h_f32, T);
+        }
+        gdn_out_norm_half_kernel<<<dim3((unsigned) T, kGdnH_HV), S, 0, cs>>>(
             z_h, gamma, eps, y_h_f32, y16_h);
         check("gdn_rec_out_half");
     }
