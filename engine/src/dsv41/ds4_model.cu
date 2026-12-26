@@ -7667,8 +7667,11 @@ struct Model::Impl {
     static int64_t yoco_ckpt_stride() {
         static const int64_t s = [] {
             const char* v = std::getenv("STRATA_DS4_YOCO_CKPT_STRIDE");
-            const long long n = v != nullptr ? std::atoll(v) : 0;
-            return n > 0 ? std::max<int64_t>(1024, (int64_t) n) : 0;
+            if (v == nullptr || *v == '\0') return (int64_t) 0;
+            char* end = nullptr;
+            const long long n = std::strtoll(v, &end, 10);
+            if (end == v || n <= 0) return (int64_t) 0;
+            return std::max<int64_t>(1024, std::min<int64_t>((int64_t) n, (int64_t) INT_MAX));
         }();
         return s;
     }
@@ -13652,9 +13655,10 @@ struct Model::Impl {
             const Run* r;
             ~EarlySyncGuard() {
                 if (r->early_yl > 0 && !r->early_bufs.empty()) {
-                    Dev& dv = p->devs[(size_t) p->L[0].dev];
-                    cudaSetDevice(dv.id);
-                    cudaStreamSynchronize(dv.st);
+                    for (Dev& dv : p->devs) {
+                        cudaSetDevice(dv.id);
+                        cudaStreamSynchronize(dv.st);
+                    }
                 }
             }
         } early_guard_{this, &run};
@@ -13790,6 +13794,13 @@ struct Model::Impl {
             for (auto& ecp : run.early_bufs)
                 if (ecp && ecp->pos > 0 && ecp->pos <= reached) eck.push_back(std::move(*ecp));
             std::sort(eck.begin(), eck.end(), [](const Check& x, const Check& y) { return x.pos < y.pos; });
+            constexpr size_t kMaxEarlyChecks = 64;
+            while (eck.size() > kMaxEarlyChecks) {
+                std::vector<int64_t> ep;
+                ep.reserve(eck.size());
+                for (const Check& x : eck) ep.push_back(x.pos);
+                eck.erase(eck.begin() + (long) early_check_victim(ep));
+            }
         }
         if (prof_chunk) {   // DS4_PROF: the run's GPU time by stage, every device's summed
             for (Dev& dv : devs) {

@@ -1162,6 +1162,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 return false;
             }
         }
+        if ((int64_t) r.ids.size() + std::max(0LL, r.max_new) > m.max_context()) {
+            std::printf("ERR%s the prompt (%zu tokens) and max_new %lld are more than the context %lld\n", tag.c_str(),
+                        r.ids.size(), r.max_new, (long long) m.max_context());
+            std::fflush(stdout);
+            return false;
+        }
         if (!reuse) {   // (STRATA_DS4_REUSE=0, for A/Bs and tests: every request is a fresh read of its whole prompt)
             m.reset();
             held.clear();
@@ -1221,12 +1227,6 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             } else m.reset();
         }
         if (took || from == 0) held.clear();   // (a slot is text only: the state that comes back holds no pictures)
-        if ((int64_t) r.ids.size() + std::max(0LL, r.max_new) > m.max_context()) {
-            std::printf("ERR%s the prompt (%zu tokens) and max_new %lld are more than the context %lld\n", tag.c_str(),
-                        r.ids.size(), r.max_new, (long long) m.max_context());
-            std::fflush(stdout);
-            return false;
-        }
         std::string err;
         bool ok = true;
         // the pictures whose spans the prompt reads (the rest the state holds): encoded (or the cache's), checked
@@ -1313,7 +1313,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 if (early_restored) {
                     const int64_t keep = m.yoco_keep_tokens();
                     cuts = strata::ds4::filter_marks_after_early_restore(cuts, (int64_t) from, keep);
-                    if (tail_at >= 0 && tail_at < (int64_t) from + keep) tail_at = -1;
+                    if (tail_at >= 0 && std::none_of(cuts.begin(), cuts.end(),
+                                                     [&](const strata::ds4::MarkAt& x) { return x.pos == tail_at; }))
+                        tail_at = -1;
                 }
             }
         }

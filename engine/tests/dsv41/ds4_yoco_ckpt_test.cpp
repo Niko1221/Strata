@@ -60,6 +60,13 @@ static int test_yoco_early_ckpt() {
     const std::vector<MarkAt> raw = {{32768, true}, {34000, false}, {35435, false}, {35436, false}, {40000, false}};
     const std::vector<MarkAt> kept = filter_marks_after_early_restore(raw, 32768, kKeep);
     CHECK(kept.size() == 2 && kept[0].pos == 35436 && kept[1].pos == 40000, "drops marks < from + yoco_keep");
+
+    // 6. INT64_MAX yoco_keep overflow guard & bounded eck thinning.
+    CHECK(latest_early_point(one, 10000, 20000, 25000, INT64_MAX) == -1, "INT64_MAX keep does not overflow");
+    std::vector<int64_t> dense;
+    for (int i = 1; i <= 8; ++i) dense.push_back((int64_t) i * 8192);
+    while (dense.size() > 4) dense.erase(dense.begin() + (long) early_check_victim(dense));
+    CHECK(dense.size() == 4 && dense.back() == 65536 && dense.front() == 16384, "thins dense spacing, preserves latest");
     return 0;
 }
 
