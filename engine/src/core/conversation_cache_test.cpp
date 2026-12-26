@@ -1850,5 +1850,31 @@ int main() {
               "#2518: an image prompt carries no checkpoints (its tokens do not match again)");
     }
     gdsf_eviction_policy();
+    {
+        ConversationCache cache(64 << 20, 4);
+        check(cache.last_serial() == 0, "empty cache has no last serial");
+        SavedConversation a = image({1, 2, 3});
+        a.client_key = "agent-7";
+        check(cache.put(std::move(a)), "tagged conversation parks");
+        const uint64_t sa = cache.last_serial();
+        check(sa != 0 && cache.index_of(sa) == 0, "last_serial returns the entry added by put()");
+        check(cache.drop_serial(sa) > 0, "drop_serial frees the entry and returns its bytes");
+        check(cache.size() == 0 && cache.bytes() == 0, "dropped entry is removed");
+        check(cache.drop_serial(sa) == 0, "drop_serial is idempotent");
+        check(!cache.guarded(sa), "freed serial is not guarded");
+
+        SavedConversation b = image({4, 5, 6});
+        b.client_key = "agent-7";
+        SavedConversation c = image({7, 8, 9});
+        c.client_key = "agent-8";
+        check(cache.put(std::move(b)), "first tagged conversation parks");
+        const uint64_t sb = cache.last_serial();
+        check(cache.put(std::move(c)), "second tagged conversation parks beside it");
+        check(!cache.guarded(sb), "parked entry is not guarded by default");
+        cache.guard(sb);
+        check(cache.guarded(sb) && !cache.guarded(cache.last_serial()), "guard tracks one serial");
+        cache.unguard();
+        check(!cache.guarded(sb), "unguard clears the guarded serial");
+    }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

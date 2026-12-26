@@ -194,6 +194,20 @@ def slot_save_dir(value, base: str | None = None) -> str:
     return path
 
 
+CONV_KEY_MAX = 128
+
+
+def conversation_key_problem(value) -> str | None:
+    """Validate a client conversation tag (1-CONV_KEY_MAX printable ASCII chars, no spaces)."""
+    if not isinstance(value, str) or not value:
+        return "must be a non-empty string"
+    if len(value) > CONV_KEY_MAX:
+        return f"is too long (at most {CONV_KEY_MAX} characters)"
+    if any(c < "!" or c > "~" for c in value):
+        return "must be printable ASCII without spaces"
+    return None
+
+
 def closest_declared(name: str, declared: list[str]) -> str | None:
     """#5904 / #5933: the declared tool name an undeclared one comes closest to (`read_file` -> `read`), for the hint in
     strata_rejected_tool_calls; None when none is clearly close.  The one declared name the written one contains or is

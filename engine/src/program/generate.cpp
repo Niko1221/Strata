@@ -18709,6 +18709,31 @@ int main(int argc, char** argv) {
         strata::core::ConversationSpill spill;
         std::optional<strata::core::SessionFileIdentity> spill_id;
         strata::core::SpillCost spill_cost;   // only conversations whose re-read costs more than the disk round trip go there
+        // Client conversation tag index (ckey= on GEN, freed via RELEASE <key>).
+        // conv_spill_mu guards conv_spill_tags written by the background spill writer.
+        std::unordered_map<std::string, uint64_t> conv_tags;
+        std::unordered_map<std::string, uint64_t> conv_spill_tags;
+        std::mutex conv_spill_mu;
+        std::unordered_set<uint64_t> conv_pending_delete;
+        std::string req_park_key;
+        std::string live_park_key;
+        auto index_conv_tag = [&](const std::string& tag, uint64_t serial) {
+            const auto old = conv_tags.find(tag);
+            if (old != conv_tags.end() && old->second != serial) {
+                if (conversations.guarded(old->second)) {
+                    conv_pending_delete.insert(old->second);
+                }
+                else {
+                    const size_t gone = conversations.drop_serial(old->second);
+                    if (gone)
+                        std::fprintf(stderr, "strata serve: conversation cache: released replaced "
+                                     "conversation of the same client key (%zu bytes); parked=%zu bytes=%zu\n",
+                                     gone, conversations.size(), conversations.bytes());
+                }
+                conv_tags.erase(old);
+            }
+            conv_tags[tag] = serial;
+        };
         if (conversations.enabled() && stages.empty() && o.conversation_spill_mib != 0) {
             std::filesystem::path root;
             if (!o.conversation_spill_dir.empty()) {
@@ -18852,6 +18877,10 @@ int main(int argc, char** argv) {
                     if (const auto en = spill.find(serial)) {
                         std::lock_guard<std::mutex> lk(spill_cost_mu);
                         spill_cost.saw_write(en->bytes, ms);
+                    }
+                    if (!img.client_key.empty()) {
+                        std::lock_guard<std::mutex> lk(conv_spill_mu);
+                        conv_spill_tags[img.client_key] = serial;
                     }
                     std::fprintf(stderr, "strata serve: conversation cache: spilled %zu tokens to the SSD tier (%s) in %.1f ms; "
                                          "on SSD %zu, %llu MiB\n", img.live.ids.size(), why, ms, spill.size(),
@@ -19005,6 +19034,10 @@ int main(int argc, char** argv) {
             }
             spill_done.clear();
             spill_failed.clear();
+            conv_tags.clear();
+            conv_spill_tags.clear();
+            conv_pending_delete.clear();
+            live_park_key.clear();
             return n + spill.clear();
         };
         // What a park captures: the main session's conversation (park_current) or an idle batch slot's (park_slot:
@@ -19371,6 +19404,9 @@ int main(int argc, char** argv) {
                         moved.empty() ? nullptr : &moved);
                 for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
                 if (!saved) return false;
+                // Tag only main-session parks using the outgoing live conversation's tag, not batch slots.
+                const std::string park_tag = (!live_park_key.empty() && src.what.empty()) ? live_park_key : std::string();
+                if (!park_tag.empty()) image.client_key = park_tag;
                 pool_topup();   // what the park took (and what moved out) is allocated again, in the background
                 for (size_t k = 0; k < n_st; ++k) {   // the later stages (the last one with the draft layer's K/V)
                     auto& st = stages[k];
@@ -19415,6 +19451,8 @@ int main(int argc, char** argv) {
                              stored ? "parked" : "skipped", src.ids.size(), src.what.c_str(),
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes, reused_bytes);
+                if (stored && !park_tag.empty())
+                    index_conv_tag(park_tag, conversations.last_serial());
                 if (segpool != nullptr) {
                     segpool_kick();   // what this park freed or the pool gave back is topped up again in the background
                     if (::strata::program::RuntimeConfig::value("STRATA_PARK_TRACE"))
@@ -23628,6 +23666,7 @@ int main(int argc, char** argv) {
             live_ok = false;
             live.clear();
             live_imgs.clear();
+            live_park_key.clear();
             if (ckpt_pool.on())
                 for (ConvCheckpoint& c : checks) ckpt_pool.give(std::move(c));
             checks.clear();
@@ -27005,6 +27044,54 @@ int main(int argc, char** argv) {
                 }
             }
             err.clear();
+            if (!conv_pending_delete.empty()) {
+                for (auto it = conv_pending_delete.begin(); it != conv_pending_delete.end();) {
+                    if (!conversations.guarded(*it)) {
+                        conversations.drop_serial(*it);
+                        it = conv_pending_delete.erase(it);
+                    }
+                    else ++it;
+                }
+            }
+            if (line.rfind("RELEASE ", 0) == 0) {
+                const std::string key = line.substr(8);
+                size_t freed = 0;
+                bool released = false;
+                {
+                    const auto it = conv_tags.find(key);
+                    if (it != conv_tags.end()) {
+                        const uint64_t serial = it->second;
+                        conv_tags.erase(it);
+                        if (conversations.guarded(serial)) {
+                            conv_pending_delete.insert(serial);   // a restore reads it now: freed at the next line
+                            released = true;
+                        }
+                        else {
+                            freed += conversations.drop_serial(serial);
+                            released = freed > 0;
+                        }
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lk(conv_spill_mu);
+                    const auto it = conv_spill_tags.find(key);
+                    if (it != conv_spill_tags.end()) {
+                        const uint64_t serial = it->second;
+                        conv_spill_tags.erase(it);
+                        if (const auto en = spill.find(serial)) {
+                            freed += (size_t) en->bytes;
+                            if (spill.drop_serial(serial)) released = true;
+                        }
+                    }
+                }
+                const std::string detail = released ? std::to_string(freed) + " bytes" : "unknown or already released";
+                std::fprintf(stderr, "strata serve: conversation cache: %s (%s); parked=%zu bytes=%zu\n",
+                             released ? "released the client conversation" : "no client conversation to release",
+                             detail.c_str(), conversations.size(), conversations.bytes());
+                std::printf("REL %d %zu\n", released ? 1 : 0, freed);
+                std::fflush(stdout);
+                continue;
+            }
             // Disk sessions: SAVE <path> | RESTORE <path>, between requests (the path runs to the end of the line,
             // UTF-8).  The file holds what a parked conversation holds (conversation_file.hpp).  Answers: SAVED /
             // RESTORED <tokens> <bytes> <ms>; SERR <invalid|storage|memory|io> <published 0|1> <reason> for a refusal
@@ -27405,6 +27492,7 @@ int main(int argc, char** argv) {
                     else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
                     else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
                     else if (key == "slot_read") req_slot_read = std::atoi(tok.c_str() + eq + 1) != 0;
+                    else if (key == "ckey") req_park_key = tok.substr(eq + 1);
                     else if (key == "img_keys") {
                         req_img_keys.clear();
                         const char* q = tok.c_str() + eq + 1;
@@ -28682,11 +28770,15 @@ int main(int argc, char** argv) {
                                 const size_t snapshot_bytes = outgoing.bytes();
                                 bool stored = false;
                                 try {
-                                    if (conversations.can_fit(snapshot_bytes, incoming->bytes()))
+                                    if (conversations.can_fit(snapshot_bytes, incoming->bytes())) {
+                                        if (!live_park_key.empty()) outgoing.client_key = live_park_key;
                                         stored = conversations.put_exchanged(std::move(outgoing), incoming->bytes());
+                                    }
                                 } catch (const std::bad_alloc&) {
                                     std::fprintf(stderr, "strata serve: conversation cache: allocation failed while publishing exchanged image\n");
                                 }
+                                if (stored && !live_park_key.empty())
+                                    index_conv_tag(live_park_key, conversations.last_serial());
                                 std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens by host K/V exchange; "
                                                      "parked=%zu bytes=%zu snapshot_bytes=%zu\n",
                                              stored ? "parked" : "skipped", live.size(), conversations.size(),
@@ -28729,6 +28821,7 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
+            live_park_key = req_park_key;
             if (batch_direct_slot) {
                 // Hoist outgoing slot park strictly before any destructive write to direct_slot, then prepare
                 // direct_slot in place (zero-copy when resuming direct_slot's own live state or checkpoint).

@@ -17,6 +17,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <type_traits>
@@ -247,6 +248,8 @@ struct SavedConversation {
     uint32_t gdsf_hits = 0;
     // with a layer split, the later stages' own images, one per stage, in stage order
     std::vector<SavedConversation> stage_images;
+    // Client-supplied tag for explicit release (runtime only, not written to session files).
+    std::string client_key;
     // STRATA_PARK_ASYNC: set while a background copy fills this image's K/V; its deleter waits for that copy, and as
     // one of the last members it runs before any buffer is freed (whichever copy of the image goes last)
     std::shared_ptr<void> pending;
@@ -557,6 +560,17 @@ public:
         for (size_t i = 0; i < entries_.size(); ++i)
             if (serials_[i] == serial) return i;
         return SIZE_MAX;
+    }
+    // Explicit release helpers (bypasses sink_ / SSD spill).
+    uint64_t last_serial() const { return serials_.empty() ? 0 : serials_.back(); }
+    bool guarded(uint64_t serial) const { return guarded_ != 0 && guarded_ == serial; }
+    size_t drop_serial(uint64_t serial) {
+        const size_t i = index_of(serial);
+        if (i == SIZE_MAX) return 0;
+        const size_t n = entries_[i].bytes();
+        bytes_ -= n;
+        erase(i);
+        return n;
     }
     const SavedConversation* find(uint64_t serial) const {
         const size_t i = index_of(serial);
