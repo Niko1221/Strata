@@ -8802,7 +8802,12 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             if (suffix_active && max_allowed_width >= 2) {
                 sp = impl_->suffix.peek_result(tok, std::min(64, max_allowed_width));
             }
-            if (sp.can_wide64() && rem_gen >= 24 && pos + 64 <= impl_->max_ctx && max_allowed_width >= 64) {
+            // Short 4-token context hits on novel code waste wide verify passes vs DFlash-2's 15-token neural drafts.
+            const bool suf_df_wide64 =
+                sp.can_wide64() && (sp.from_cursor || sp.matched_ctx_len >= 10);
+            const bool suf_df_wide32 =
+                sp.can_wide32() && (sp.from_cursor || sp.matched_ctx_len >= 8);
+            if (suf_df_wide64 && rem_gen >= 24 && pos + 64 <= impl_->max_ctx && max_allowed_width >= 64) {
                 // Wide-64 linear suffix fast path (skips DFlash-2 draft; syncs DFlash-2 taps after verify).
                 draft_ids.resize(64u);
                 draft_ids[0] = tok;
@@ -8814,7 +8819,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 for (int i = copy_n; i < 63; ++i) draft_ids[static_cast<size_t>(1 + i)] = pad_tok;
                 from_suffix = true;
                 ++stats.suffix_rounds;
-            } else if (sp.can_wide32() && rem_gen >= 12 && pos + 32 <= impl_->max_ctx && max_allowed_width >= 32) {
+            } else if (suf_df_wide32 && rem_gen >= 12 && pos + 32 <= impl_->max_ctx && max_allowed_width >= 32) {
                 // Wide-32 linear suffix fast path (skips DFlash-2 draft; syncs DFlash-2 taps after verify).
                 draft_ids.resize(32u);
                 draft_ids[0] = tok;
@@ -8826,11 +8831,12 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 for (int i = copy_n; i < 31; ++i) draft_ids[static_cast<size_t>(1 + i)] = pad_tok;
                 from_suffix = true;
                 ++stats.suffix_rounds;
-            } else if (sp.has_draft()) {
+            } else if (sp.has_draft() && sp.from_cursor) {
+                // Keep locked-cursor tails (< 18 remaining tokens) when verify width fits
+                // DFlash-2's block, while leaving short non-cursor boilerplate hits to DFlash-2.
                 const int w_suf = SuffixDrafter::adaptive_width(
                     1 + sp.draft_len, std::min(rem_ctx, impl_->model.df_cfg.block_size));
-                const bool high_conf = sp.from_cursor || sp.matched_ctx_len >= 4 || (sp.from_gen && sp.draft_len >= 7);
-                if (w_suf >= 4 && high_conf) {
+                if (w_suf >= 4) {
                     draft_ids.resize(static_cast<size_t>(w_suf));
                     draft_ids[0] = tok;
                     for (int i = 1; i < w_suf; ++i) {
