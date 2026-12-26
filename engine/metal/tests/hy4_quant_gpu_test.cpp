@@ -792,6 +792,24 @@ void test_single_trunk_and_engram_discovery() {
         std::printf("loader --engram Q8_0:      type=%s row=%u B\n", hy4q::type_name((int) m.engram_type),
                     m.engram_row_bytes);
     }
+    // 4) --no-engram suppresses both sibling ngram.gguf and explicit --engram override
+    {
+        strata::hy4_flash::Model m;
+        const std::string err = strata::hy4_flash::open(m, trunk, 1024, false, alt_q8, /*no_engram=*/true);
+        check(err.empty(), err.c_str());
+        check(m.no_engram && m.engram_path.empty() && m.engram_row_bytes == 0u && m.engram_type == 0u,
+              "--no-engram suppresses sibling ngram.gguf and --engram");
+        check(strata::hy4_flash::describe(m).find("disabled (--no-engram)") != std::string::npos,
+              "--no-engram reflected in describe()");
+        std::printf("loader --no-engram:        suppressed (engram_path='%s', row=%u B)\n", m.engram_path.c_str(),
+                    m.engram_row_bytes);
+    }
+#ifdef STRATA_VERSION_STR
+    check(std::string(STRATA_VERSION_STR) != "0.1.95" && !std::string(STRATA_VERSION_STR).empty(),
+          "STRATA_VERSION_STR wired from engine/CMakeLists.txt (not stale 0.1.95)");
+#else
+    check(false, "STRATA_VERSION_STR must be defined by CMake");
+#endif
 
     ::unlink(trunk.c_str());
     ::unlink(sib.c_str());

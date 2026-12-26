@@ -248,6 +248,7 @@ void usage(const char* exe) {
         "\n"
         "  --native, --model PATH   the model's shard 1 (or single-file trunk); sibling shards / ngram.gguf are found beside it\n"
         "  --engram PATH            standalone Engram table GGUF (overrides shard-2 / sibling ngram.gguf discovery)\n"
+        "  --no-engram              disable Engram injection and suppress shard-2 / sibling ngram.gguf discovery\n"
         "  --pack DIR               the pack from tools/iq_pack.py.  The engine reads engram_token_map.bin\n"
         "                           from it, so it is a run-time dependency of the forward pass\n"
         "  --context N              positions to reserve (default %d, this build's limit %d)\n"
@@ -325,13 +326,17 @@ void usage(const char* exe) {
 
 }  // namespace
 
-#ifndef STRATA_ENGINE_VERSION
-#define STRATA_ENGINE_VERSION "0.1.95"
+#ifndef STRATA_VERSION_STR
+#ifdef STRATA_ENGINE_VERSION
+#define STRATA_VERSION_STR STRATA_ENGINE_VERSION
+#else
+#define STRATA_VERSION_STR "0.1.96"
+#endif
 #endif
 
 int main(int argc, char** argv) {
     if (has_flag(argc, argv, "--version")) {
-        std::printf("strata-hy4 %s\n", STRATA_ENGINE_VERSION);
+        std::printf("strata-hy4 %s\n", STRATA_VERSION_STR);
         return 0;
     }
     if (argc < 2 || has_flag(argc, argv, "--help") || has_flag(argc, argv, "-h")) {
@@ -447,8 +452,11 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    const std::string engram_path = flag_value(argc, argv, "--engram") ? flag_value(argc, argv, "--engram") : "";
-    if (const std::string err = strata::hy4_flash::open(m, path, context, want_mtp, engram_path); !err.empty()) {
+    const bool no_engram = has_flag(argc, argv, "--no-engram");
+    const std::string engram_path =
+        (!no_engram && flag_value(argc, argv, "--engram")) ? flag_value(argc, argv, "--engram") : "";
+    if (const std::string err = strata::hy4_flash::open(m, path, context, want_mtp, engram_path, no_engram);
+        !err.empty()) {
         std::fprintf(stderr, "strata_hy4_flash_metal: %s: %s\n", path, err.c_str());
         return 2;
     }
@@ -499,17 +507,19 @@ int main(int argc, char** argv) {
     std::string pack_dir;
     if (const char* pack = flag_value(argc, argv, "--pack")) {
         pack_dir = pack;
-        const std::string map = std::string(pack) + "/engram_token_map.bin";
-        if (FILE* f = std::fopen(map.c_str(), "rb")) {
-            std::fseek(f, 0, SEEK_END);
-            const long n = std::ftell(f);
-            std::fclose(f);
-            std::printf("  pack           %s: engram_token_map.bin %ld entries%s\n", pack, n / 4,
-                        n / 4 == m.geo.vocab_size ? "" : " (NOT vocab_size: the map is another model's)");
-        } else {
-            std::fprintf(stderr, "strata_hy4_flash_metal: %s has no engram_token_map.bin (build the pack with "
-                                 "tools/iq_pack.py)\n", pack);
-            return 2;
+        if (!no_engram) {
+            const std::string map = std::string(pack) + "/engram_token_map.bin";
+            if (FILE* f = std::fopen(map.c_str(), "rb")) {
+                std::fseek(f, 0, SEEK_END);
+                const long n = std::ftell(f);
+                std::fclose(f);
+                std::printf("  pack           %s: engram_token_map.bin %ld entries%s\n", pack, n / 4,
+                            n / 4 == m.geo.vocab_size ? "" : " (NOT vocab_size: the map is another model's)");
+            } else {
+                std::fprintf(stderr, "strata_hy4_flash_metal: %s has no engram_token_map.bin (build the pack with "
+                                     "tools/iq_pack.py)\n", pack);
+                return 2;
+            }
         }
     }
 

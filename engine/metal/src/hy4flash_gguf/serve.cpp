@@ -179,9 +179,11 @@ int run(int argc, char** argv) {
                              "strata_hy4_flash_metal (--tokens, --greedy, --block-test, --save-prefill)\n");
         return 2;
     }
-    const char* pack = flag_value(argc, argv, "--pack");
-    if (pack == nullptr) {
-        std::fprintf(stderr, "strata hy4_flash: --pack DIR names the prepared pack\n");
+    const bool no_engram = has_flag(argc, argv, "--no-engram");
+    const char* pack_flag = flag_value(argc, argv, "--pack");
+    const std::string pack = pack_flag ? std::string(pack_flag) : std::string();
+    if (!no_engram && pack.empty()) {
+        std::fprintf(stderr, "strata hy4_flash: --pack DIR names the prepared pack (or pass --no-engram)\n");
         return 2;
     }
     int context = 4096;
@@ -269,8 +271,10 @@ int run(int argc, char** argv) {
     mtl::Context cx;
     cx.lock_safe_math();
     strata::hy4_flash::Model m;
-    const std::string engram_path = flag_value(argc, argv, "--engram") ? flag_value(argc, argv, "--engram") : "";
-    if (const std::string err = strata::hy4_flash::open(m, path, context, want_mtp, engram_path); !err.empty()) {
+    const std::string engram_path =
+        (!no_engram && flag_value(argc, argv, "--engram")) ? flag_value(argc, argv, "--engram") : "";
+    if (const std::string err = strata::hy4_flash::open(m, path, context, want_mtp, engram_path, no_engram);
+        !err.empty()) {
         std::fprintf(stderr, "strata hy4_flash: %s: %s\n", path, err.c_str());
         return 2;
     }
@@ -313,7 +317,7 @@ int run(int argc, char** argv) {
     }
     const strata::hy4_flash::ArenaPlan plan = strata::hy4_flash::plan_arena(m, cx, vram_reserve_mib);
     std::fprintf(stderr, "  %s\n", strata::hy4_flash::arena_line(plan).c_str());
-    const std::string profile = std::string(pack) + "/expert-profile.bin";
+    const std::string profile = pack.empty() ? std::string() : (pack + "/expert-profile.bin");
     const int min_slots = 2 * m.stream.n_experts() + 64;
     if (const std::string err = strata::hy4_flash::make_arena(m, cx, plan, profile, min_slots); !err.empty()) {
         std::fprintf(stderr, "strata hy4_flash: %s\n", err.c_str());

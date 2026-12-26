@@ -147,9 +147,31 @@ set_source_files_properties(${STRATA_ROOT}/src/hy4flash_gguf/engram_io.cpp PROPE
 add_library(strata_hy4_flash_metal_host STATIC ${STRATA_HY4_FLASH_METAL_HOST_SOURCES})
 target_include_directories(strata_hy4_flash_metal_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf
                            ${CMAKE_CURRENT_SOURCE_DIR}/src/engine)
+# Derive default engine version from engine/CMakeLists.txt `project(strata VERSION X.Y.Z ...)` so `strata-hy4 --version`
+# tracks release version bumps automatically (overridable via -DSTRATA_VERSION_STR=... or -DSTRATA_ENGINE_VERSION=...).
+set(_strata_hy4_ver_default "0.1.96")
+if(EXISTS "${STRATA_ROOT}/CMakeLists.txt")
+  file(STRINGS "${STRATA_ROOT}/CMakeLists.txt" _strata_proj_lines REGEX "^[ \t]*project\\(strata[ \t]+VERSION[ \t]+[0-9]+\\.[0-9]+\\.[0-9]+")
+  if(_strata_proj_lines)
+    list(GET _strata_proj_lines 0 _strata_proj_line)
+    if(_strata_proj_line MATCHES "VERSION[ \t]+([0-9]+\\.[0-9]+\\.[0-9]+)")
+      set(_strata_hy4_ver_default "${CMAKE_MATCH_1}")
+    endif()
+  endif()
+endif()
+if(NOT DEFINED STRATA_VERSION_STR OR STRATA_VERSION_STR STREQUAL "")
+  if(DEFINED STRATA_ENGINE_VERSION AND NOT STRATA_ENGINE_VERSION STREQUAL "")
+    set(STRATA_VERSION_STR "${STRATA_ENGINE_VERSION}")
+  else()
+    set(STRATA_VERSION_STR "${_strata_hy4_ver_default}")
+  endif()
+endif()
+
 # The MSL the engine compiles at run time: msl/hy4_flash_kernels.h reads STRATA_METAL_HY4_FLASH_KERNELS, else this.
 target_compile_definitions(strata_hy4_flash_metal_host PUBLIC
-  STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl")
+  STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl"
+  STRATA_VERSION_STR="${STRATA_VERSION_STR}"
+  STRATA_ENGINE_VERSION="${STRATA_VERSION_STR}")
 target_include_directories(strata_hy4_flash_metal_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl)
 target_compile_options(strata_hy4_flash_metal_host PRIVATE -Wno-unused-parameter -Wno-deprecated-declarations)
 target_link_libraries(strata_hy4_flash_metal_host PUBLIC mtl_rt_core)   # not mtl_rt: no ref_quant (nor ggml-common) behind this engine

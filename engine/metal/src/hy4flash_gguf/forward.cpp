@@ -744,7 +744,7 @@ std::string Forward::Impl::open(Model& mm, mtl::Context& c, const std::string& p
 
     if (const std::string e = resolve(); !e.empty()) return e;
     if (const std::string e = alloc(); !e.empty()) return e;
-    if (!pack.empty()) {
+    if (!mm.no_engram && !pack.empty()) {
         if (const std::string e = eng.open(mm, pack); !e.empty()) return "Engram: " + e;
         eng_ready = true;
     }
@@ -774,7 +774,7 @@ std::string Forward::Impl::resolve() {
         b.id = l;
         b.heads = s.n_heads;
         b.ordinal = s.expert_ordinal;
-        b.engram_table = s.engram_table;
+        b.engram_table = m->no_engram ? -1 : s.engram_table;
         b.sliding = s.attention == hy4_flash::Attention::Sliding;
         b.has_indexer = s.has_indexer;
         b.dense_ffn = s.expert_ordinal < 0;
@@ -934,7 +934,7 @@ void Forward::Impl::alloc_scratch(int Tm, int as, int ms, const std::function<mt
         du = f32((size_t) Tm * m->geo.dense_ff);
         da = f32((size_t) Tm * m->geo.dense_ff);
     }
-    eng_rows = get((size_t) Tm * (size_t) cols * (m->engram_row_bytes != 0 ? m->engram_row_bytes : 1));
+    eng_rows = get(std::max<size_t>(16, (size_t) Tm * (size_t) cols * (m->engram_row_bytes != 0 ? m->engram_row_bytes : 1)));
     eng_valid = f32((size_t) Tm * cols);
     eng_any = f32((size_t) Tm);
     eng_r = f32((size_t) Tm * m->geo.engram_lookup_dim());
