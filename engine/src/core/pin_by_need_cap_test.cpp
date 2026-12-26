@@ -114,6 +114,26 @@ int main() {
         CHECK(d_num.note == "cap 32.0 GiB (STRATA_ARENA_PIN_GIB=32)");
     }
 
+    // #11321: Windows tight-RAM (<= 36 GiB, e.g. 16-32 GB RTX 2060 6 GB) sliced fallback WDDM cap
+    {
+        CHECK(sliced_fallback_needs_wddm_cap(true, false, -1, 16 * GiB, 14 * GiB));
+        CHECK(sliced_fallback_needs_wddm_cap(true, false, -1, 32 * GiB, 20 * GiB));
+        CHECK(!sliced_fallback_needs_wddm_cap(true, false, -1, 64 * GiB, 30 * GiB));  // 64 GB PCs stay unchanged
+        CHECK(!sliced_fallback_needs_wddm_cap(true, false, 0, 16 * GiB, 14 * GiB));   // explicit STRATA_ARENA_PIN_GIB=0
+        CHECK(!sliced_fallback_needs_wddm_cap(true, true, -1, 16 * GiB, 14 * GiB));   // already capped
+        CHECK(sliced_fallback_needs_wddm_cap(true, false, -2, 64 * GiB, 20 * GiB));   // explicit auto
+        CHECK(!sliced_fallback_needs_wddm_cap(false, false, -1, 16 * GiB, 14 * GiB)); // Linux untouched
+    }
+
+    // #11321: ByNeed registration call cap prevents thousands of synchronous cudaHostRegister stalls
+    {
+        std::vector<std::pair<uint64_t, uint64_t>> frag;
+        for (uint64_t i = 0; i < 4000; ++i) frag.emplace_back(i * (2ull << 20), 1ull << 20);
+        const auto bounded = coalesce_by_need_ranges(frag);
+        CHECK(bounded.size() == kByNeedMaxRegisterCalls);
+        CHECK(bounded.front().first == 0 && bounded.back().first == (kByNeedMaxRegisterCalls - 1) * (2ull << 20));
+    }
+
     if (fails == 0) std::printf("pin_by_need_cap_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

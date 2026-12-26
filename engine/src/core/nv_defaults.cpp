@@ -157,6 +157,8 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             t.push_back({"STRATA_MMVQ_IL_86Q", "1"});
             t.push_back({"STRATA_ATTN_PF", "1"});
             t.push_back({"STRATA_UC_SWZ", "1"});
+            // D2 (v0.2.45): cost-aware adaptive MTP window (+2.6..+9.8% measured on Ampere sm_86).
+            t.push_back({"STRATA_SPEC_COST", "1"});
 #if defined(_WIN32)
             // R3: bring Windows CUDA >=64-SM cards (RTX 3080/3090/A6000) to Linux GDN_TC parity (+4.4..+5.7%, R2 20/20 needles).
             if (main_sm_count >= 64) {
@@ -208,6 +210,9 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_AD102_QSA", "1"},
             {"STRATA_AD102_OPT", "1"},
             {"STRATA_NV8211", "1"},
+            // D2 (v0.2.45): cost-aware adaptive MTP window (+1.3% s3, +5.3% vs s4_cost0) & 2-tier draft vocab (+4.3..+5.4%, 0 MiB VRAM) on sm_89 Ada.
+            {"STRATA_SPEC_COST", "1"},
+            {"STRATA_MTP_2TIER_VOCAB", "1"},
         };
 #ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled()) {
@@ -312,6 +317,9 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_NV8211", "1"},
             {"STRATA_HC_Q8_FAST", "2"},
             {"STRATA_MMVQ_WIDE_EXACT", "1"},
+            // D2 (v0.2.45): cost-aware adaptive MTP window (+2.6..+9.8%) & 2-tier draft vocab (+2.4..+3.6%) on sm_120.
+            {"STRATA_SPEC_COST", "1"},
+            {"STRATA_MTP_2TIER_VOCAB", "1"},
         };
         if (bw_big && main_vram_bytes > kAdaptFetchMaxVramBytes) {
             // BW_BIG (RTX 5090 / RTX PRO 6000, >= 160 SMs, > 16 GiB): Golden-36-verified MXFP8 prefill + fused combine-write + PDL.

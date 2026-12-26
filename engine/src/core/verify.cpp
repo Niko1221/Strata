@@ -1214,10 +1214,16 @@ void Verifier::forward_stage_taps(int rows, bool wait_cs) {
     const int slot0 = strata::core::tap_plan::slot0(tap_req_, tap_block_ ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output,
                                                     (int) lb_, (int) g_->n_layers);
     const int64_t nv = (int64_t) tap_layers_.size();
+    // #11669: never invoke cudaMemcpyPeerAsync across GPUs when P2P topology/card guard disallows it
+    // (e.g. non-P2P Pascal sm_61 / strict Linux IOMMU); fall back to gather_taps()'s host-staged path.
+    if (device_ != tap_fwd_dev_ && !strata::core::p2p_topology_safe(device_, tap_fwd_dev_)) return;
     for (int r = 0; r < rows; ++r) {
         const float* src = tap_dev_ + (size_t) r * (size_t) (nv * N);
         float* dst = tap_fwd_landing_ + ((size_t) r * (size_t) nt_all + (size_t) slot0) * (size_t) N;
-        if (cudaMemcpyPeerAsync(dst, tap_fwd_dev_, src, device_, (size_t) (nv * N) * 4, tap_cs_) != cudaSuccess) {
+        const cudaError_t ce = device_ == tap_fwd_dev_
+            ? cudaMemcpyAsync(dst, src, (size_t) (nv * N) * 4, cudaMemcpyDeviceToDevice, tap_cs_)
+            : cudaMemcpyPeerAsync(dst, tap_fwd_dev_, src, device_, (size_t) (nv * N) * 4, tap_cs_);
+        if (ce != cudaSuccess) {
             (void) cudaGetLastError();
             return;
         }

@@ -380,14 +380,15 @@ void bench(cudaStream_t s, std::mt19937& rng) {
 
 #if defined(STRATA_Q4_OPT) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
 void check_moe_sh9(cudaStream_t s, std::mt19937& rng, bool do_bench) {
+    int dev_cc = 0;
     {
         int dev = 0, maj = 0, mnr = 0;
         if (cudaGetDevice(&dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
-            const int cc = strata::cc_of(maj, mnr);
-            if (cc < 75) {
-                std::printf("SKIP moe_sh9: requires sm_75+ (this device: sm_%d)\n", cc);
+            dev_cc = strata::cc_of(maj, mnr);
+            if (dev_cc < 75) {
+                std::printf("SKIP moe_sh9: requires sm_75+ (this device: sm_%d)\n", dev_cc);
                 return;
             }
         }
@@ -563,6 +564,16 @@ void check_moe_sh9(cudaStream_t s, std::mt19937& rng, bool do_bench) {
             const bool ok = k::native_expert_grouped_sh9(L, d_ptr, d_start, d_ng, d_dst, d_tok, cap_groups, cap_entries,
                                                          d_x, d_scratch, d_out1, sh_gate, sh_up, sh_down, d_sh_hq, d_sh_out1, n_tok, s);
             ck(cudaStreamSynchronize(s), "sh9 sync");
+            if (n_tok > 8 && dev_cc < 120) {
+                // T=16 sh9 requires kqp_sh9_active() (sm_120+); verify clean decline on sm_<120.
+                if (ok) {
+                    std::printf("  FAIL moe_sh9 (%d,%d) T=%d unexpectedly accepted on sm_%d\n", tg, td, n_tok, dev_cc);
+                    ++g_fail;
+                } else {
+                    std::printf("  PASS moe_sh9 (%d,%d) T=%d clean decline on sm_%d (T=16 is sm_120+ only)\n", tg, td, n_tok, dev_cc);
+                }
+                continue;
+            }
             std::vector<float> o0((size_t) cap_entries * n_embd), o1((size_t) cap_entries * n_embd);
             std::vector<float> so0((size_t) 16 * n_embd), so1((size_t) 16 * n_embd);
             ck(cudaMemcpy(o0.data(), d_out0, o0.size() * 4, cudaMemcpyDeviceToHost), "sh9 r0");
@@ -573,6 +584,21 @@ void check_moe_sh9(cudaStream_t s, std::mt19937& rng, bool do_bench) {
             const bool ex_s = ok && std::memcmp(so0.data(), so1.data(), so0.size() * 4) == 0;
             if (!ex_r || !ex_s) {
                 std::printf("  FAIL moe_sh9 (%d,%d) T=%d ok=%d routed_exact=%d shared_exact=%d\n", tg, td, n_tok, (int) ok, (int) ex_r, (int) ex_s);
+                if (ok && !ex_r) {
+                    size_t nd = 0; float maxd = 0.0f; size_t fi = 0;
+                    for (size_t i = 0; i < o0.size(); ++i) {
+                        uint32_t u0, u1; std::memcpy(&u0, &o0[i], 4); std::memcpy(&u1, &o1[i], 4);
+                        if (u0 != u1) {
+                            if (nd == 0) fi = i;
+                            ++nd;
+                            maxd = std::max(maxd, std::fabs(o0[i] - o1[i]));
+                        }
+                    }
+                    uint32_t u0 = 0, u1 = 0;
+                    std::memcpy(&u0, &o0[fi], 4); std::memcpy(&u1, &o1[fi], 4);
+                    std::printf("    routed diff: count=%zu/%zu first=%zu (row=%zu col=%zu) ref=%.9g(0x%08x) sh9=%.9g(0x%08x) maxabs=%.3e\n",
+                                nd, o0.size(), fi, fi / (size_t) n_embd, fi % (size_t) n_embd, o0[fi], u0, o1[fi], u1, maxd);
+                }
                 ++g_fail;
             } else {
                 std::printf("  PASS moe_sh9 (%d,%d) T=%d 0-ULP BITWISE EXACT (routed + 9th-route Q8_0 shared)\n", tg, td, n_tok);
@@ -1470,6 +1496,121 @@ void check_nvfp4_sh9(cudaStream_t s, std::mt19937& rng, bool do_bench) {
 }
 #endif
 
+// #8706 (A24.1): verify decode grouped-expert null-pointer guard across both mode 0 (separate GU/Down)
+// and mode 8 (fused GU + LDS Down). Passing grp_ptr[g] == 0 for one group alongside valid sibling groups
+// must record the hit, zero the null group's output rows cleanly (over pre-poisoned NaNs), keep sibling
+// outputs bit-exact, and trigger 0 CUDA illegal-address errors.
+void check_null_expert_guard(cudaStream_t s, std::mt19937& rng) {
+    constexpr int gu = 21;   // IQ3_S
+    constexpr int dt = 21;   // IQ3_S (or 20 IQ4_NL fallback)
+    const int use_dt = k::native_expert_supported(gu, dt, 2048, 512) ? dt : 20;
+    if (!k::native_expert_supported(gu, use_dt, 2048, 512)) {
+        std::printf("SKIP null_expert_guard: IQ3_S grouped experts not built\n");
+        return;
+    }
+    const auto L = k::native_expert_layout(gu, use_dt, 2048, 512);
+    const size_t slot = (L.bytes + 255u) & ~size_t(255u);
+    constexpr int n_blobs = 2;
+    constexpr int ng = 3;   // group 0 valid, group 1 NULL (#8706), group 2 valid
+    constexpr int T = 4;
+    constexpr int n_ent = 6;   // 2 entries per group
+
+    uint8_t* d_blobs = dalloc<uint8_t>(slot * n_blobs);
+    for (int b = 0; b < n_blobs; ++b) {
+        auto blob = random_rows(gu, 2 * L.n_ff, L.n_embd, rng);
+        const auto down = random_rows(use_dt, L.n_embd, L.n_ff, rng);
+        blob.insert(blob.end(), down.begin(), down.end());
+        ck(cudaMemcpy(d_blobs + slot * (size_t) b, blob.data(), blob.size(), cudaMemcpyHostToDevice), "null_guard blob");
+    }
+
+    std::vector<float> hx((size_t) T * (size_t) L.n_embd);
+    std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+    for (float& v : hx) v = ud(rng);
+    float* d_x = dalloc<float>(hx.size());
+    ck(cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "null_guard x");
+    void* d_xq = dalloc<uint8_t>((size_t) T * (size_t) (L.n_embd / 32) * 36u);
+    k::quantize_q8_1_rows(d_x, T, L.n_embd, d_xq, s);
+
+    void* d_scr = dalloc<uint8_t>(k::native_expert_scratch_bytes(n_ent, L.n_ff));
+    float* d_out_ref = dalloc<float>((size_t) n_ent * (size_t) L.n_embd);
+    float* d_out_got = dalloc<float>((size_t) n_ent * (size_t) L.n_embd);
+
+    unsigned long long* d_ptr = dalloc<unsigned long long>(ng);
+    int32_t* d_start = dalloc<int32_t>(ng + 1);
+    int32_t* d_ng = dalloc<int32_t>(1);
+    int32_t* d_dst = dalloc<int32_t>(n_ent);
+    int32_t* d_tok = dalloc<int32_t>(n_ent);
+
+    const int32_t h_start[ng + 1] = {0, 2, 4, 6};
+    const int32_t h_dst[n_ent] = {0, 1, 2, 3, 4, 5};
+    const int32_t h_tok[n_ent] = {0, 1, 2, 3, 1, 2};
+    ck(cudaMemcpy(d_start, h_start, sizeof(h_start), cudaMemcpyHostToDevice), "null_guard start");
+    ck(cudaMemcpy(d_ng, &ng, sizeof(ng), cudaMemcpyHostToDevice), "null_guard ng");
+    ck(cudaMemcpy(d_dst, h_dst, sizeof(h_dst), cudaMemcpyHostToDevice), "null_guard dst");
+    ck(cudaMemcpy(d_tok, h_tok, sizeof(h_tok), cudaMemcpyHostToDevice), "null_guard tok");
+
+    const unsigned long long ptr_valid[ng] = {
+        reinterpret_cast<unsigned long long>(d_blobs),
+        reinterpret_cast<unsigned long long>(d_blobs),
+        reinterpret_cast<unsigned long long>(d_blobs + slot),
+    };
+    const unsigned long long ptr_null[ng] = {
+        reinterpret_cast<unsigned long long>(d_blobs),
+        0ull,
+        reinterpret_cast<unsigned long long>(d_blobs + slot),
+    };
+
+    const size_t out_n = (size_t) n_ent * (size_t) L.n_embd;
+    std::vector<uint32_t> h_ref(out_n), h_got(out_n);
+
+    for (int mode : {0, 8}) {
+        k::native_expert_set_mode(mode, 0);
+        // Reference with all valid pointers
+        ck(cudaMemsetAsync(d_out_ref, 0xFF, out_n * sizeof(float), s), "null_guard poison ref");
+        ck(cudaMemcpyAsync(d_ptr, ptr_valid, sizeof(ptr_valid), cudaMemcpyHostToDevice, s), "null_guard ptr valid");
+        k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, ng, n_ent, d_xq, d_scr, d_out_ref, s, 0);
+        ck(cudaStreamSynchronize(s), "null_guard ref sync");
+        (void) k::native_expert_null_hits_take();
+
+        // Guarded run with group 1 == nullptr over pre-poisoned NaN output buffer
+        ck(cudaMemsetAsync(d_out_got, 0xFF, out_n * sizeof(float), s), "null_guard poison got");
+        ck(cudaMemcpyAsync(d_ptr, ptr_null, sizeof(ptr_null), cudaMemcpyHostToDevice, s), "null_guard ptr null");
+        k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, ng, n_ent, d_xq, d_scr, d_out_got, s, 0);
+        ck(cudaStreamSynchronize(s), "null_guard got sync");
+        const uint32_t hits = k::native_expert_null_hits_take();
+
+        ck(cudaMemcpy(h_ref.data(), d_out_ref, out_n * sizeof(uint32_t), cudaMemcpyDeviceToHost), "null_guard d2h ref");
+        ck(cudaMemcpy(h_got.data(), d_out_got, out_n * sizeof(uint32_t), cudaMemcpyDeviceToHost), "null_guard d2h got");
+
+        size_t null_nonzero = 0, sib_diff = 0;
+        for (int e = 0; e < n_ent; ++e) {
+            const size_t off = (size_t) e * (size_t) L.n_embd;
+            if (e >= 2 && e < 4) {
+                for (int64_t r = 0; r < L.n_embd; ++r) {
+                    if (h_got[off + (size_t) r] != 0u) ++null_nonzero;
+                }
+            } else {
+                for (int64_t r = 0; r < L.n_embd; ++r) {
+                    if (h_got[off + (size_t) r] != h_ref[off + (size_t) r]) ++sib_diff;
+                }
+            }
+        }
+        if (hits == 0u || null_nonzero != 0u || sib_diff != 0u) {
+            std::printf("  FAIL null_expert_guard mode=%d: hits=%u null_nonzero=%zu sib_diff=%zu\n",
+                        mode, hits, null_nonzero, sib_diff);
+            ++g_fail;
+        } else {
+            std::printf("  PASS null_expert_guard mode=%d: hits=%u null_group_exact_zero=1 siblings_bit_exact=1\n",
+                        mode, hits);
+        }
+    }
+    k::native_expert_set_mode(-1, 0);
+
+    cudaFree(d_blobs); cudaFree(d_x); cudaFree(d_xq); cudaFree(d_scr);
+    cudaFree(d_out_ref); cudaFree(d_out_got);
+    cudaFree(d_ptr); cudaFree(d_start); cudaFree(d_ng); cudaFree(d_dst); cudaFree(d_tok);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1536,6 +1677,7 @@ int main(int argc, char** argv) {
     if (!any_only || nvfp4_sh9_only) check_nvfp4_sh9(s, rng, do_bench);
 #endif
     if (do_bench && !any_only) bench(s, rng);
+    if (!any_only) check_null_expert_guard(s, rng);
     std::printf("native_grouped_parity: %d failures\n", g_fail);
     cudaStreamDestroy(s);
     return g_fail ? 1 : 0;

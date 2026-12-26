@@ -178,6 +178,11 @@ __global__ void __launch_bounds__(512, 2) native_gu_fused_sh9_kernel(const unsig
     using F = Fmt<TG>;
     constexpr bool kLoadFast = (TG == 40 && NVFP4_FAST);
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+    if (blob == nullptr) {
+        iq_record_null_expert();
+        iq_zero_hq_tile(hq, hb, (int) blockIdx.x, e0, e1, tid, NT);
+        return;
+    }
     const int nb = 2048 / F::qk;
     const int n_items = nb * F::ipb;
     const int r0 = (int) blockIdx.x * 32;
@@ -413,6 +418,11 @@ __global__ void __launch_bounds__(512, 2) native_down_lds_sh9_kernel(const unsig
     if (e0 >= e1) return;
     using F = Fmt<TD>;
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+    if (blob == nullptr) {
+        iq_record_null_expert();
+        iq_zero_down_rows(out, ent_dst, (int) L.n_embd, (int) blockIdx.x * 64, 64, e0, e1, tid, NT);
+        return;
+    }
     if constexpr (TD == 40 || TD == 10 || TD == 11 || TD == 42) {
         // W4: 16-item down formats at n_ff = 512 (NVFP4(40), Q2_K(10), Q3_K(11), Q2_0(42) -> n_items = 16):
         // 64 sub-warps x 8 lanes = 512 threads, 1 pass for all 64 rows, 100% active lanes, 1 Split<TD>::W live
@@ -475,8 +485,11 @@ __global__ void __launch_bounds__(512, 2) native_down_lds_sh9_kernel(const unsig
             }
         }
     } else {
-    const int nb = 512 / F::qk;
+    // Use runtime L.n_ff (matching native_down_lds_kernel<TD, 512>) and exact * sd epilogue so nvcc emits
+    // identical FMA / accumulator ordering for 16-item formats (Q4_K=12, Q5_K=13) on sm_86/sm_89 as well as sm_120.
+    const int nb = (int) (L.n_ff / F::qk);
     const int n_items = nb * F::ipb;
+    const float sd = (TD == 40 && L.tail_off) ? ld_tail_f32(blob, L.tail_off, 2) : 1.0f;
     for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
         const int cn = min(LDS_NT, e1 - c0);
         __syncthreads();
@@ -509,8 +522,8 @@ __global__ void __launch_bounds__(512, 2) native_down_lds_sh9_kernel(const unsig
                 }
 #pragma unroll
                 for (int j = 0; j < NTC; ++j) {
-                    const float a = warp_sum(s0[j]);
-                    const float b = warp_sum(s1[j]);
+                    const float a = warp_sum(s0[j]) * sd;
+                    const float b = warp_sum(s1[j]) * sd;
                     if (lane == 0) {
                         const size_t dst = (size_t) ent_dst[c0 + j] * 2048;
                         out[dst + r0] = a;
@@ -719,6 +732,11 @@ __global__ void __launch_bounds__(512) native_gu_fused_iq_sh9_kernel(const unsig
 
     using F = Fmt<TG>;
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+    if (blob == nullptr) {
+        iq_record_null_expert();
+        iq_zero_hq_tile(hq, hb, (int) blockIdx.x, e0, e1, tid, NT);
+        return;
+    }
     constexpr int nb = 2048 / F::qk;       // 8
     constexpr int n_items = nb * F::ipb;   // 64
     const int r0 = (int) blockIdx.x * 32;
@@ -923,6 +941,11 @@ __global__ void __launch_bounds__(512) native_down_lds_iq_sh9_kernel(const unsig
 
     using F = Fmt<TD>;
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+    if (blob == nullptr) {
+        iq_record_null_expert();
+        iq_zero_down_rows(out, ent_dst, (int) L.n_embd, (int) blockIdx.x * 64, 64, e0, e1, tid, NT);
+        return;
+    }
     constexpr int nb = 512 / F::qk;        // 2
     constexpr int n_items = nb * F::ipb;   // 16
     const int sub_row = tid >> 3;          // 0..63

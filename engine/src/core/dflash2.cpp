@@ -2131,6 +2131,7 @@ void Dflash2Drafter::copy_log_state_from(const Dflash2Drafter& src) {
         stash_push(std::move(cur_));
     }
     cur_.hist = src.cur_.hist;
+    cur_.imgs = src.cur_.imgs;
     cur_.chunks = src.cur_.chunks;
     std::memcpy(slot_pos_, src.slot_pos_, sizeof(slot_pos_));
     epoch_ = src.epoch_;
@@ -2326,7 +2327,34 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     return true;
 }
 
-bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold) {
+int64_t Dflash2Drafter::prefix_lcp_with_images(const int32_t* hist, size_t hist_n,
+                                               const ImageKey* hist_imgs, size_t hist_n_imgs,
+                                               const int32_t* ids, int64_t resume,
+                                               const ImageKey* req_imgs, size_t req_n_imgs) noexcept {
+    int64_t l = 0;
+    const int64_t lim = std::min<int64_t>((int64_t) hist_n, std::max<int64_t>(0, resume));
+    while (l < lim && hist[(size_t) l] == ids[l]) ++l;
+    if (l <= 0) return 0;
+    size_t ia = 0, ib = 0;
+    while (ia < hist_n_imgs || ib < req_n_imgs) {
+        const bool ha = ia < hist_n_imgs && hist_imgs[ia].pos < l;
+        const bool hb = ib < req_n_imgs && req_imgs[ib].pos < l;
+        if (!ha && !hb) break;
+        if (ha && hb && hist_imgs[ia].pos == req_imgs[ib].pos) {
+            if (hist_imgs[ia].hash != req_imgs[ib].hash) return std::max<int64_t>(0, hist_imgs[ia].pos);
+            ++ia;
+            ++ib;
+        } else {
+            const int64_t diff_pos = ha && hb ? std::min(hist_imgs[ia].pos, req_imgs[ib].pos)
+                                              : (ha ? hist_imgs[ia].pos : req_imgs[ib].pos);
+            return std::max<int64_t>(0, diff_pos);
+        }
+    }
+    return l;
+}
+
+bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold,
+                                   const ImageKey* imgs, size_t n_imgs) {
     resume = std::max<int64_t>(0, std::min(resume, n));
     if (cold) *cold = false;
     ++ring_stats.requests;
@@ -2339,27 +2367,41 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
 #endif
     (void) context_wait(err);
     const Clock::time_point t0 = Clock::now();
-    auto lcp_of = [&](const std::vector<int32_t>& h) {
-        int64_t l = 0;
-        const int64_t lim = std::min<int64_t>((int64_t) h.size(), resume);
-        while (l < lim && h[(size_t) l] == ids[l]) ++l;
-        return l;
+    // Keep only image keys inside [0, n), sorted by token position so prefix comparisons are O(n_imgs).
+    std::vector<ImageKey> req_imgs;
+    if (imgs != nullptr && n_imgs > 0) {
+        req_imgs.reserve(n_imgs);
+        for (size_t i = 0; i < n_imgs; ++i)
+            if (imgs[i].pos >= 0 && imgs[i].pos < n) req_imgs.push_back(imgs[i]);
+        std::sort(req_imgs.begin(), req_imgs.end(), [](const ImageKey& a, const ImageKey& b) { return a.pos < b.pos; });
+    }
+    auto trim_imgs = [](std::vector<ImageKey>& v, int64_t keep) {
+        v.erase(std::remove_if(v.begin(), v.end(), [keep](const ImageKey& k) { return k.pos >= keep; }), v.end());
+    };
+    auto append_req_imgs_from = [&](std::vector<ImageKey>& dst, int64_t from_pos, int64_t lim_pos) {
+        for (const ImageKey& k : req_imgs)
+            if (k.pos >= from_pos && k.pos < lim_pos) dst.push_back(k);
+    };
+    auto lcp_of = [&](const Lineage& lin) {
+        return prefix_lcp_with_images(lin.hist.data(), lin.hist.size(), lin.imgs.data(), lin.imgs.size(),
+                                      ids, resume, req_imgs.data(), req_imgs.size());
     };
     if (!log_on_) {   // the pre-log rule: a history that does not cover the resumed prefix starts the ring over
-        const int64_t lcp = lcp_of(cur_.hist);
+        const int64_t lcp = lcp_of(cur_);
         const bool stale = ring_hi_ > lcp && lcp < resume;
         if (stale) { ++epoch_; ring_hi_ = 0; }
         if (cold) *cold = stale;
         cur_.hist.assign(ids, ids + resume);
+        cur_.imgs = req_imgs;
         shortlist_reset_live();
         shortlist_observe_tokens(ids, n);
         return true;
     }
-    bool covered = lcp_of(cur_.hist) >= resume;
+    bool covered = lcp_of(cur_) >= resume;
     bool swapped = false;
     if (!covered) {   // a parked lineage may be the one this request resumes
         for (size_t i = stash_.size(); i-- > 0;) {
-            if (lcp_of(stash_[i].hist) < resume) continue;
+            if (lcp_of(stash_[i]) < resume) continue;
             Lineage got = std::move(stash_[i]);
             stash_.erase(stash_.begin() + (std::ptrdiff_t) i);
             stash_push(std::move(cur_));
@@ -2379,11 +2421,24 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
         // the rows past `resume` are about to be rewritten (a rewound or branching request): keep the old branch as it is, sharing the log's chunks
         Lineage copy;
         copy.hist = cur_.hist;
+        copy.imgs = cur_.imgs;
         copy.chunks = cur_.chunks;
         stash_push(std::move(copy));
     }
-    if ((int64_t) cur_.hist.size() > resume) { cur_.hist.resize((size_t) resume); cur_.truncate(resume, N_); }
-    if (!covered) cur_.hist.assign(ids, ids + resume);
+    if ((int64_t) cur_.hist.size() > resume) {
+        cur_.hist.resize((size_t) resume);
+        trim_imgs(cur_.imgs, resume);
+        cur_.truncate(resume, N_);
+    }
+    if (!covered) {
+        cur_.hist.assign(ids, ids + resume);
+        cur_.imgs.clear();
+        append_req_imgs_from(cur_.imgs, 0, n);
+    } else {
+        // Preserve matched prefix image keys in [0, resume) and record any new images in [resume, n) for this turn.
+        trim_imgs(cur_.imgs, resume);
+        append_req_imgs_from(cur_.imgs, resume, n);
+    }
     // the window the first draft reads, below `resume` (the prompt's own taps cover [resume, n)): every slot that does not hold its row is rebuilt from the log
     int64_t rebuilt = 0, missing = 0;
     const int64_t lo = std::max<int64_t>(0, n - (window_ - 1)), hi = resume;
@@ -2418,7 +2473,13 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
 
 void Dflash2Drafter::note_rows(const int32_t* toks, int64_t n, int64_t pos0) {
     if (pos0 < 0) return;
-    if ((int64_t) cur_.hist.size() > pos0) { cur_.hist.resize((size_t) pos0); if (log_on_) cur_.truncate(pos0, N_); }
+    if ((int64_t) cur_.hist.size() > pos0) {
+        cur_.hist.resize((size_t) pos0);
+        cur_.imgs.erase(std::remove_if(cur_.imgs.begin(), cur_.imgs.end(),
+                                       [pos0](const ImageKey& k) { return k.pos >= pos0; }),
+                        cur_.imgs.end());
+        if (log_on_) cur_.truncate(pos0, N_);
+    }
     if ((int64_t) cur_.hist.size() < pos0) return;   // a gap: the history stops being a prefix, so it stays where it is (the next begin_request starts over)
     cur_.hist.insert(cur_.hist.end(), toks, toks + n);
     shortlist_observe_tokens(toks, n);

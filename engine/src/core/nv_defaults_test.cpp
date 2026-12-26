@@ -70,9 +70,9 @@ int main() {
     const bool q4 = strata::core::q4_opt_enabled();
     const size_t q4n = q4 ? 2 : 0;
 #ifdef STRATA_Q4_OPT
-    const size_t kSm120Base = 22 + (q4 ? 7 : 0);
+    const size_t kSm120Base = 24 + (q4 ? 7 : 0);
 #else
-    const size_t kSm120Base = 22;
+    const size_t kSm120Base = 24;
 #endif
     // GB10 (12.1): unified 0.2.45 U5/R5 defaults (strictly separate from BW_BIG/BW_SMALL)
     {
@@ -146,6 +146,8 @@ int main() {
         CHECK(!find(t, "STRATA_HC_Q8"));
         CHECK(find(t, "STRATA_HC_Q8_FAST") && *find(t, "STRATA_HC_Q8_FAST") == "2");
         CHECK(find(t, "STRATA_MMVQ_WIDE_EXACT") && *find(t, "STRATA_MMVQ_WIDE_EXACT") == "1");
+        CHECK(find(t, "STRATA_SPEC_COST") && *find(t, "STRATA_SPEC_COST") == "1");
+        CHECK(find(t, "STRATA_MTP_2TIER_VOCAB") && *find(t, "STRATA_MTP_2TIER_VOCAB") == "1");
         CHECK(find(t, "STRATA_PREFILL_CPU_SHARE_NT") && *find(t, "STRATA_PREFILL_CPU_SHARE_NT") == "32");
         CHECK(find(t, "STRATA_PREFILL_NVFP4") && *find(t, "STRATA_PREFILL_NVFP4") == "w4a4");
         CHECK(!find(t, "STRATA_VERIFY_DEVICE_HITS") && !find(t, "STRATA_ADAPT_FETCH"));
@@ -205,21 +207,23 @@ int main() {
     {
         unset("STRATA_SM89_PERF");
         const auto t = nv_default_env(8, 9, false);
-        CHECK(t.size() == 27 + q4n && find(t, "STRATA_HC_UPMIX") && *find(t, "STRATA_HC_UPMIX") == "1");
+        CHECK(t.size() == 29 + q4n && find(t, "STRATA_HC_UPMIX") && *find(t, "STRATA_HC_UPMIX") == "1");
         CHECK(find(t, "STRATA_ADAPT_LAG") && *find(t, "STRATA_ADAPT_LAG") == "2");
         CHECK(find(t, "STRATA_ATTN_DAILY") && *find(t, "STRATA_ATTN_DAILY") == "1");
         CHECK(find(t, "STRATA_PREFILL_CPU_SHARE_MAX") && *find(t, "STRATA_PREFILL_CPU_SHARE_MAX") == "6144");
         CHECK(find(t, "STRATA_PF_FUSED_KQ") && *find(t, "STRATA_PF_FUSED_KQ") == "1");
         CHECK(find(t, "STRATA_AD102_QSA") && *find(t, "STRATA_AD102_QSA") == "1");
         CHECK(find(t, "STRATA_KQP_CUDA") && *find(t, "STRATA_KQP_CUDA") == "1");
+        CHECK(find(t, "STRATA_SPEC_COST") && *find(t, "STRATA_SPEC_COST") == "1");
+        CHECK(find(t, "STRATA_MTP_2TIER_VOCAB") && *find(t, "STRATA_MTP_2TIER_VOCAB") == "1");
         CHECK(!find(t, "STRATA_L2_PF"));
         CHECK(!find(t, "STRATA_HC_Q8"));
         CHECK(!find(t, "STRATA_VERIFY_DEVICE_HITS"));
         const auto t12 = nv_default_env(8, 9, false, 12ull << 30);
-        CHECK(t12.size() == 28 + q4n && find(t12, "STRATA_ADAPT_FETCH") && *find(t12, "STRATA_ADAPT_FETCH") == "2");
+        CHECK(t12.size() == 30 + q4n && find(t12, "STRATA_ADAPT_FETCH") && *find(t12, "STRATA_ADAPT_FETCH") == "2");
         CHECK(!find(t12, "STRATA_VERIFY_DEVICE_HITS") && !find(t12, "STRATA_VHEAD_BITPLANE"));
         const auto t24 = nv_default_env(8, 9, false, 24ull << 30);
-        CHECK(t24.size() == 29 + q4n && find(t24, "STRATA_VERIFY_DEVICE_HITS") && find(t24, "STRATA_VHEAD_BITPLANE"));
+        CHECK(t24.size() == 31 + q4n && find(t24, "STRATA_VERIFY_DEVICE_HITS") && find(t24, "STRATA_VHEAD_BITPLANE"));
         CHECK(!find(t24, "STRATA_ADAPT_FETCH"));
         CHECK(nv_default_env(8, 9, true).empty());
         put("STRATA_SM89_PERF", "0");
@@ -359,7 +363,8 @@ int main() {
         CHECK(!find(a, "STRATA_RTX30_Q4") && !find(b, "STRATA_RTX30_Q4"));
         CHECK(find(a, "STRATA_PF_FUSE_COMBINE_WRITE") && *find(a, "STRATA_PF_FUSE_COMBINE_WRITE") == "1");
         CHECK(find(a, "STRATA_PF_FUSE_INJECT") && *find(a, "STRATA_PF_FUSE_INJECT") == "1");
-        CHECK(!find(b, "STRATA_PF_FUSE_COMBINE_WRITE") && !find(b, "STRATA_PF_FUSE_INJECT"));
+        CHECK(find(a, "STRATA_SPEC_COST") && *find(a, "STRATA_SPEC_COST") == "1");
+        CHECK(!find(b, "STRATA_PF_FUSE_COMBINE_WRITE") && !find(b, "STRATA_PF_FUSE_INJECT") && !find(b, "STRATA_SPEC_COST"));
 #if defined(_WIN32)
         const auto a82 = nv_default_env(8, 6, false, 24ull << 30, 12080, true, 82);
         const auto a28 = nv_default_env(8, 6, false, 12ull << 30, 12080, true, 28);

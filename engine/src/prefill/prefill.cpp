@@ -17,6 +17,7 @@
 #include "strata/prefill/residency.hpp"
 #include "strata/execution/runtime_policy.hpp"
 #include "strata/core/tap_plan.hpp"
+#include "strata/core/p2p_safe.hpp"
 #include "strata/core/env_flag.hpp"
 #include "strata/core/shared_kv_pool.hpp"
 #include "strata/core/lm_stage_plan.hpp"
@@ -2125,6 +2126,8 @@ struct Prefill::Impl {
     // only write stream_all_min() - 1 of its rows into them; fused_layout() keeps the two in step (#583, #954)
     bool fused_bufs = false;
     int64_t tail_req = -1;   // the MMQ tail (tokens) the fused layout was carved for: -1 = stream_all_min() - 1 (start-up, the way back); relayout's `tail`
+    int64_t kv_stage_cells_req = 0;   // A24.8 (#11074): prompt-sized KV staging cells requested (0 = full q0.n_pages)
+    int64_t kv_stage_pages = 0;       // A24.8 (#11074): KV pages actually carved in m.stage (capacity = kv_stage_pages * page_size)
     std::unique_ptr<Stager> stager;         // the unpinned experts' host copies (step 4)
     std::unique_ptr<PrefillWarmer> warmer;   // STRATA_PREFILL_WARM=1: the per-layer walk's page warming
     std::vector<std::vector<int64_t>> warm_prev;   // per layer: the file-tier experts of the previous chunk
@@ -2228,14 +2231,25 @@ namespace {
 // rounds differently: without this an A/B compares two expert placements as well as two KV placements)
 bool stage_own() { static const bool v = std::getenv("STRATA_KV_STAGE_OWN") != nullptr; return v; }
 void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::kernels::QsaShapes& s,
-                strata::kernels::KvHostPools& st, bool& ok) {
+                strata::kernels::KvHostPools& st, bool& ok, int64_t kv_stage_cells = 0,
+                int64_t* out_stage_pages = nullptr) {
+    if (out_stage_pages != nullptr) *out_stage_pages = 0;
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
     if (q0.kv_mode != 1) return;
     if (stage_own() && o_borrowed.count_only) return;
     Alloc own;
     own.owned = o_borrowed.owned;
     Alloc& o = stage_own() ? own : o_borrowed;
-    const size_t rows = (size_t) q0.n_pages * s.n_head_kv * s.page_size;
+    // A24.8 (#11074): size borrowed KV staging to the prompt end (`kv_stage_cells`) instead of always reserving all
+    // `q0.n_pages` (`max_context / page_size`, which costs 132 MiB at 128K and 1,056 MiB at 1M!).  When `stage_own()`
+    // or `kv_stage_cells <= 0` (initial/owned carve), allocate full `q0.n_pages`.
+    int64_t stage_pages = q0.n_pages;
+    if (!stage_own() && kv_stage_cells > 0) {
+        const int64_t need_pages = (kv_stage_cells + s.page_size - 1) / s.page_size;
+        stage_pages = std::min<int64_t>(q0.n_pages, std::max<int64_t>(1, need_pages));
+    }
+    if (out_stage_pages != nullptr) *out_stage_pages = stage_pages;
+    const size_t rows = (size_t) stage_pages * s.n_head_kv * s.page_size;
     if (q0.kv_hybrid) {   // K8V4: the three runs of kKvHybrid; pools_of() then reads as the hybrid pools (mode 3)
         st.k_q = o.take<int8_t>(rows * s.head_dim, ok);
         st.k_scale = o.take<uint16_t>(rows * (s.head_dim / 64), ok);
@@ -3134,8 +3148,10 @@ void warm_gemm_libraries(int device) {
 
 bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, core::SessionState& ss,
                    core::ExpertSource* src, const core::ExpertCache* cache, const int32_t* host_res, int64_t chunk,
-                   void* stream, std::string& err, void* borrow, uint64_t borrow_bytes, bool borrow_spill) {
+                   void* stream, std::string& err, void* borrow, uint64_t borrow_bytes, bool borrow_spill,
+                   int64_t kv_stage_cells) {
     Impl& m = *impl_;
+    m.kv_stage_cells_req = kv_stage_cells;
     int64_t tr_last = pf_alloc_trace() ? pf_free_mib() : 0;
     pf_mark("init: start (chunk, then the sign tables)", tr_last);
 #if defined(STRATA_GPU_METAL)
@@ -3836,7 +3852,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     const bool alias_ple = strata::core::pf_alias_ple_enabled(strata::core::pf_alias_enabled()) && !pf_async_ple_on();
     m.ple_emb = alias_ple ? m.bo : o.take<float>(T * N, ok);
     m.ple_norm = o.take<float>((size_t) strata::kernels::NG_HC_DIM, ok);
-    take_stage(o, ss, s, m.stage, ok);
+    take_stage(o, ss, s, m.stage, ok, m.borrowed ? m.kv_stage_cells_req : 0, &m.kv_stage_pages);
     if (partial && second.used != second.cap) return false;
     if (ok && m.borrowed && !m.borrow_spill && !partial && m.slab == nullptr && !o.spilled && o.base != nullptr) {
         const uint64_t slot_stride = residency::charge((uint64_t) MAXBLOB());
@@ -3886,9 +3902,11 @@ uint64_t Prefill::prepare_residency(int64_t chunk,execution::ExecutionBudget bud
     return plan.bytes;
 }
 
-bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail) {
+bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail,
+                       int64_t kv_stage_cells) {
     Impl& m = *impl_;
     m.tail_req = tail;   // read by carve (a failure leaves the layout unusable as before; the caller ends the request)
+    m.kv_stage_cells_req = kv_stage_cells;
     if (m.borrow_spill) {
         err = "prefill: a hybrid borrowed/owned layout cannot be changed between requests";
         return false;
@@ -3931,6 +3949,12 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
 }
 
 int64_t Prefill::chunk() const { return impl_->T; }
+int64_t Prefill::kv_stage_cells() const {
+    const Impl& m = *impl_;
+    if (m.kv_stage_pages <= 0 || m.g == nullptr) return 0;
+    const auto s = strata::core::qsa_shapes(*m.g);
+    return m.kv_stage_pages * s.page_size;
+}
 #ifdef STRATA_RTX30_CUDA
 int64_t Prefill::chunk_max() const { return impl_->T_max; }
 #endif  // STRATA_RTX30_CUDA
@@ -4730,8 +4754,9 @@ int64_t Prefill::chain_experts_streamed() const {
     return sum;
 }
 
-uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk, bool src, int64_t tail) {
-    return bytes_needed_impl(g, ss, chunk, false, src, tail);
+uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk, bool src,
+                               int64_t tail, int64_t kv_stage_cells) {
+    return bytes_needed_impl(g, ss, chunk, false, src, tail, false, kv_stage_cells);
 }
 
 // What `init` really allocates when the prompt path owns its buffers (no loan): every cudaMalloc rounds up to a 2 MiB
@@ -4785,7 +4810,8 @@ uint64_t Prefill::reserve_resident_slab(const core::ModelGeometry& g, const core
 }
 
 uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                    bool owned_pages, bool src, int64_t tail, bool compact) {
+                                    bool owned_pages, bool src, int64_t tail, bool compact,
+                                    int64_t kv_stage_cells) {
     // the same allocation sequence as `init` (`carve`), counted - with the MoE layout `carve` picks for the same source
     const size_t T = (size_t) chunk;
     bool ok = true;
@@ -4891,7 +4917,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     }
     f((size_t) strata::kernels::NG_HC_DIM);
     strata::kernels::KvHostPools stage;
-    take_stage(o, ss, s, stage, ok);
+    take_stage(o, ss, s, stage, ok, owned_pages ? 0 : kv_stage_cells);
     return o.used + (8u << 20);   // alignment slack
 }
 
@@ -11146,7 +11172,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             const int hp = m.hand_pieces;
             bool p2p_stage = false;
             if (hp == 0 && detail::mmq_tier_sort_requested() && next_->impl_ != nullptr && next_->impl_->device != m.device &&
-                next_->impl_->R != nullptr && T <= next_->impl_->T) {
+                next_->impl_->R != nullptr && T <= next_->impl_->T &&
+                strata::core::p2p_topology_safe(m.device, next_->impl_->device)) {
                 int can01 = 0, can10 = 0;
                 if (cudaDeviceCanAccessPeer(&can01, m.device, next_->impl_->device) == cudaSuccess &&
                     cudaDeviceCanAccessPeer(&can10, next_->impl_->device, m.device) == cudaSuccess && can01 && can10) {
@@ -11155,12 +11182,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     cudaSetDevice(m.device);
                     cudaError_t pe0 = cudaDeviceEnablePeerAccess(next_->impl_->device, 0);
                     if (pe0 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+                    else if (pe0 != cudaSuccess) (void) cudaGetLastError();
                     cudaSetDevice(next_->impl_->device);
                     cudaError_t pe1 = cudaDeviceEnablePeerAccess(m.device, 0);
                     if (pe1 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+                    else if (pe1 != cudaSuccess) (void) cudaGetLastError();
                     cudaSetDevice(prevd);
                     p2p_stage = (pe0 == cudaSuccess || pe0 == cudaErrorPeerAccessAlreadyEnabled) &&
                                 (pe1 == cudaSuccess || pe1 == cudaErrorPeerAccessAlreadyEnabled);
+                } else {
+                    (void) cudaGetLastError();
                 }
             }
             if (hp > 0) {

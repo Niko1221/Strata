@@ -1,7 +1,8 @@
-// qwen4_sm120_ops.cu - Blackwell sm_120a adapter for Wave-0 qwen4_sm120.cuh.
+// qwen4_sm120_ops.cu - Blackwell sm_120a adapter for Wave-0/Wave-2 qwen4_sm120.cuh with Task 22 v2 tables.
 // Compiled exclusively for 120a-real / 121a-real on CUDA >= 12.8.
 #include "strata/kernels/qwen4_sm120_ops.hpp"
 #include "strata/cuda/sm120/qwen4_sm120.cuh"
+#include "strata/cuda/sm120/tables/table_adapters_v2.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -9,11 +10,55 @@
 #include <atomic>
 #include <cstdlib>
 #include <mutex>
+#include <string_view>
 
 namespace strata::kernels {
 namespace {
 
 using namespace strata::cuda::sm120;
+
+inline TuningResultV2 find_tier_tuning(const Card& card, const TuningQueryV2& q) {
+    if (card.tier == Tier::BW_BIG) return find_bw_big_tuning_v2(q);
+    if (card.tier == Tier::BW_MID) return find_bw_mid_tuning_v2(q);
+    return find_bw_small_tuning_v2(q);
+}
+
+inline bool quant_v2_of(WeightFormat wf, QuantV2& out) {
+    switch (wf) {
+        case WeightFormat::Q8_0: out = QuantV2::Q8_0; return true;
+        case WeightFormat::Q4_K: out = QuantV2::Q4_K; return true;
+        case WeightFormat::Q4_0: out = QuantV2::Q4_0; return true;
+        case WeightFormat::Q6_K: out = QuantV2::Q6_K; return true;
+        case WeightFormat::BF16: out = QuantV2::BF16; return true;
+        case WeightFormat::F32:  out = QuantV2::F32;  return true;
+        default: return false;
+    }
+}
+
+template <const models::Op& kOp, class Act>
+cudaError_t run_op_v2(const models::Device& dev, WeightFormat wf, GroupedGemv<Act> g,
+                      cudaStream_t stream, bool pdl) {
+    models::Plan p = models::make_plan<kOp, Act>(dev, wf, g.M, /*experts=*/1, /*sum=*/false, pdl);
+    if (p.status != cudaSuccess) return p.status;
+    QuantV2 qv = QuantV2::Q8_0;
+    if (quant_v2_of(wf, qv)) {
+        constexpr std::string_view kVar = std::is_same_v<Act, ActQ81>
+            ? std::string_view("act=q81,sum=0,shared_x=1")
+            : std::string_view("act=f32,sum=0,shared_x=1");
+        if (p.family == models::Family::kQ4) {
+            const TuningResultV2 hit = find_tier_tuning(
+                dev.card, {"q4_gemv_sm120", qv, g.M, kOp.N, kOp.K, dev.card.sm_count, dev.card.vram_gb, pdl, 1, kVar});
+            p.q4_config = config_or_default(
+                hit, [&](const KernelTuningV2& r) { return to_q4_v2<q4::Config>(r); }, p.q4_config);
+        } else if (p.family == models::Family::kDense) {
+            const TuningResultV2 hit = find_tier_tuning(
+                dev.card, {"dense_gemv", qv, g.M, kOp.N, kOp.K, dev.card.sm_count, dev.card.vram_gb, pdl, 1, kVar});
+            p.dense_config = config_or_default(
+                hit, [&](const KernelTuningV2& r) { return to_dense_v2<dense::Config>(r); }, p.dense_config);
+        }
+    }
+    return models::run<kOp, Act, models::kAnyFormat>(dev, wf, g, stream, pdl, &p);
+}
 
 struct GgufQ81Block {
     __half2 ds;
@@ -120,20 +165,15 @@ template <class Act>
 cudaError_t dispatch_dense_op(const models::Device& dev, int n_out, int n_in,
                               WeightFormat wf, GroupedGemv<Act> g,
                               cudaStream_t stream, bool pdl) {
-    if (n_out == 8192 && n_in == 2048) {
-        if constexpr (models::family_of<Act>(WeightFormat::Q4_K) != models::Family::kNone) {
-            if (wf == WeightFormat::Q4_K) return qwen4::gdn_in_proj_qkv(dev, wf, g, stream, pdl);
-        }
-        return qwen4::gdn_in_proj_qkv(dev, wf, g, stream, pdl);
-    }
-    if (n_out == 4096 && n_in == 2048) return qwen4::gdn_in_proj_z(dev, wf, g, stream, pdl);
-    if (n_out == 2048 && n_in == 4096) return qwen4::gdn_out_proj(dev, wf, g, stream, pdl);
-    if (n_out == 512 && n_in == 2048) return qwen4::qsa_attn_kv(dev, wf, g, stream, pdl);
-    if (n_out == 1024 && n_in == 2048) return qwen4::moe_shared_gate_up(dev, wf, g, stream, pdl);
-    if (n_out == 2048 && n_in == 512) return qwen4::moe_shared_down(dev, wf, g, stream, pdl);
-    if (n_out == 256 && n_in == 8192) return qwen4::hc_down(dev, wf, g, stream, pdl);
-    if (n_out == 8192 && n_in == 256) return qwen4::hc_up(dev, wf, g, stream, pdl);
-    if (n_out == 248320 && n_in == 2048) return qwen4::lm_head(dev, wf, g, stream, pdl);
+    if (n_out == 8192 && n_in == 2048) return run_op_v2<qwen4::ops::gdn_in_proj_qkv, Act>(dev, wf, g, stream, pdl);
+    if (n_out == 4096 && n_in == 2048) return run_op_v2<qwen4::ops::gdn_in_proj_z, Act>(dev, wf, g, stream, pdl);
+    if (n_out == 2048 && n_in == 4096) return run_op_v2<qwen4::ops::gdn_out_proj, Act>(dev, wf, g, stream, pdl);
+    if (n_out == 512 && n_in == 2048) return run_op_v2<qwen4::ops::qsa_attn_kv, Act>(dev, wf, g, stream, pdl);
+    if (n_out == 1024 && n_in == 2048) return run_op_v2<qwen4::ops::moe_shared_gate_up, Act>(dev, wf, g, stream, pdl);
+    if (n_out == 2048 && n_in == 512) return run_op_v2<qwen4::ops::moe_shared_down, Act>(dev, wf, g, stream, pdl);
+    if (n_out == 256 && n_in == 8192) return run_op_v2<qwen4::ops::hc_down, Act>(dev, wf, g, stream, pdl);
+    if (n_out == 8192 && n_in == 256) return run_op_v2<qwen4::ops::hc_up, Act>(dev, wf, g, stream, pdl);
+    if (n_out == 248320 && n_in == 2048) return run_op_v2<qwen4::ops::lm_head, Act>(dev, wf, g, stream, pdl);
     return cudaErrorInvalidValue;
 }
 
@@ -141,17 +181,17 @@ template <class Act>
 cudaError_t dispatch_by_id(const models::Device& dev, int op_id, WeightFormat wf,
                            GroupedGemv<Act> g, cudaStream_t stream, bool pdl) {
     switch (op_id) {
-        case 0: return qwen4::gdn_in_proj_qkv(dev, wf, g, stream, pdl);
-        case 1: return qwen4::gdn_in_proj_z(dev, wf, g, stream, pdl);
-        case 2: return qwen4::gdn_out_proj(dev, wf, g, stream, pdl);
-        case 3: return qwen4::qsa_attn_q_gated(dev, wf, g, stream, pdl);
-        case 4: return qwen4::qsa_attn_kv(dev, wf, g, stream, pdl);
-        case 5: return qwen4::qsa_attn_o(dev, wf, g, stream, pdl);
-        case 6: return qwen4::moe_shared_gate_up(dev, wf, g, stream, pdl);
-        case 7: return qwen4::moe_shared_down(dev, wf, g, stream, pdl);
-        case 8: return qwen4::hc_down(dev, wf, g, stream, pdl);
-        case 9: return qwen4::hc_up(dev, wf, g, stream, pdl);
-        case 10: return qwen4::lm_head(dev, wf, g, stream, pdl);
+        case 0: return run_op_v2<qwen4::ops::gdn_in_proj_qkv, Act>(dev, wf, g, stream, pdl);
+        case 1: return run_op_v2<qwen4::ops::gdn_in_proj_z, Act>(dev, wf, g, stream, pdl);
+        case 2: return run_op_v2<qwen4::ops::gdn_out_proj, Act>(dev, wf, g, stream, pdl);
+        case 3: return run_op_v2<qwen4::ops::qsa_attn_q_gated, Act>(dev, wf, g, stream, pdl);
+        case 4: return run_op_v2<qwen4::ops::qsa_attn_kv, Act>(dev, wf, g, stream, pdl);
+        case 5: return run_op_v2<qwen4::ops::qsa_attn_o, Act>(dev, wf, g, stream, pdl);
+        case 6: return run_op_v2<qwen4::ops::moe_shared_gate_up, Act>(dev, wf, g, stream, pdl);
+        case 7: return run_op_v2<qwen4::ops::moe_shared_down, Act>(dev, wf, g, stream, pdl);
+        case 8: return run_op_v2<qwen4::ops::hc_down, Act>(dev, wf, g, stream, pdl);
+        case 9: return run_op_v2<qwen4::ops::hc_up, Act>(dev, wf, g, stream, pdl);
+        case 10: return run_op_v2<qwen4::ops::lm_head, Act>(dev, wf, g, stream, pdl);
         default: return cudaErrorInvalidValue;
     }
 }
