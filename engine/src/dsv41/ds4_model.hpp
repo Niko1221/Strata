@@ -13,6 +13,9 @@
 // compressed KV and index keys included, which a checkpoint leaves in place - through a file or a host buffer.
 #pragma once
 
+#include "ds4_marks.hpp"
+
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -249,6 +252,12 @@ public:
     void checkpoint(int slot = 0);
     bool restore(int64_t limit);
     int64_t restorable(int64_t limit) const;
+    /// YOCO replay horizon `yoco_keep(yoco_layer())` (0 when YOCO skip is inactive).
+    int64_t yoco_keep_tokens() const;
+    /// Best opt-in YOCO early-half (L[0..yl-1]) checkpoint position <= min(limit, new_total - yoco_keep - 1), or -1.
+    int64_t early_restorable(int64_t limit, int64_t new_total) const;
+    /// Restore early-half state L[0..yl-1] and zero L[yl..nl-1] rings for a strictly 0-ULP single-pass continuation.
+    bool restore_early(int64_t limit, int64_t new_total);
     /// Checkpoint 1 also becomes the anchor (kept until a restore goes before it): the position before the end of the
     /// first prompt of a run that continued in place, where a re-rendered history (earlier reasoning dropped) splits.
     void pin();
@@ -301,5 +310,71 @@ public:
 private:
     std::unique_ptr<Impl> p_;
 };
+
+// ---- Opt-in YOCO early-half periodic checkpoints (STRATA_DS4_YOCO_CKPT_STRIDE) ----
+// Early-half checkpoints capture only layers 0..yoco_layer()-1 with zero feed() splits and zero YOCO-skip loss.
+// For a restored position `p` to be strictly 0-ULP identical to a cold prefill at both `new_total - 1` (ck[1] and
+// final logits) and `new_total` (ck[0]), layers yoco_layer()..nl-1 must run contiguously over at least `yoco_keep`
+// tokens before `new_total - 1`, i.e. p <= min(limit, new_total - yoco_keep - 1).
+inline int latest_early_point(const std::vector<int64_t>& at, int64_t limit, int64_t state_pos,
+                              int64_t new_total, int64_t yoco_keep) {
+    if (limit <= 0 || yoco_keep <= 0 || new_total <= 1 || new_total - 1 <= yoco_keep) return -1;
+    const int64_t cap = std::min(limit, new_total - yoco_keep - 1);
+    if (cap <= 0) return -1;
+    int b = -1;
+    for (size_t i = 0; i < at.size(); ++i)
+        if (at[i] > 0 && at[i] <= cap && at[i] <= state_pos && (b < 0 || at[i] > at[(size_t) b])) b = (int) i;
+    return b;
+}
+
+// Choose chunk indices `k` in a `forward_chunks()` run whose end position `p0[k] + T[k]` should snapshot layers
+// 0..yl-1.  Enforces spacing >= `stride` from the last existing/planned early checkpoint so memory stays bounded.
+inline std::vector<int> plan_yoco_chunk_captures(const std::vector<int64_t>& p0, const std::vector<int>& T,
+                                                 int64_t stride, const std::vector<int64_t>& existing_pos) {
+    std::vector<int> out;
+    if (stride <= 0 || p0.empty() || p0.size() != T.size()) return out;
+    int64_t last_p = 0;
+    for (int64_t ep : existing_pos)
+        if (ep > last_p && ep <= p0[0]) last_p = ep;
+    for (size_t k = 0; k < p0.size(); ++k) {
+        const int64_t end_p = p0[k] + (int64_t) T[k];
+        if (end_p <= 0 || end_p - last_p < stride) continue;
+        if (std::find(existing_pos.begin(), existing_pos.end(), end_p) != existing_pos.end()) {
+            last_p = end_p;
+            continue;
+        }
+        out.push_back((int) k);
+        last_p = end_p;
+    }
+    return out;
+}
+
+// After restoring an early-half checkpoint at `from`, drop any full-checkpoint mark before `from + yoco_keep` so no
+// full Check is ever captured while upper YOCO layers L[yl..nl-1] are still warming their SWA receptive field.
+inline std::vector<MarkAt> filter_marks_after_early_restore(const std::vector<MarkAt>& cuts, int64_t from,
+                                                            int64_t yoco_keep) {
+    std::vector<MarkAt> out;
+    const int64_t min_pos = from + std::max<int64_t>(0, yoco_keep);
+    for (const MarkAt& m : cuts)
+        if (m.pos >= min_pos) out.push_back(m);
+    return out;
+}
+
+// Pick the entry to evict from a sorted early-checkpoint position list when exceeding the cap: drops the entry whose
+// removal leaves the tightest gap between its neighbors (thinning dense older regions while keeping the latest entry).
+inline size_t early_check_victim(const std::vector<int64_t>& sorted_pos) {
+    if (sorted_pos.size() <= 1) return 0;
+    size_t drop = 0;
+    int64_t best_span = INT64_MAX;
+    for (size_t i = 0; i + 1 < sorted_pos.size(); ++i) {
+        const int64_t prev = i > 0 ? sorted_pos[i - 1] : 0;
+        const int64_t span = sorted_pos[i + 1] - prev;
+        if (span < best_span) {
+            best_span = span;
+            drop = i;
+        }
+    }
+    return drop;
+}
 
 }  // namespace strata::ds4

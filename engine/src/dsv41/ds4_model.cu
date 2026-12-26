@@ -1520,6 +1520,8 @@ struct Model::Impl {
     // every one is at or before pos and holds the state of the conversation's own tokens up to it
     std::vector<Check> mk;
     uint64_t mark_clock = 0;
+    // Opt-in periodic YOCO early-half checkpoints (STRATA_DS4_YOCO_CKPT_STRIDE > 0): Check with win.size() == yl.
+    std::vector<Check> eck;
     bool slot_held = false;           // slot_save took this state and nothing has changed it since
     // --parallel (Options::seqs > 1): every conversation's state.  The bound one's host state lives in the fields above
     // (pos, toks, ctoks, ck, mk, mark_clock, slot_held) and its device buffers in the layers and the sources; seq_park()
@@ -1530,6 +1532,7 @@ struct Model::Impl {
         std::vector<int32_t> toks, ctoks;
         Check ck[3];
         std::vector<Check> mk;                       // (the restore points a request asked for, A0)
+        std::vector<Check> eck;                      // (opt-in YOCO early-half periodic checkpoints)
         uint64_t mark_clock = 0;
         bool slot_held = false;
         std::vector<uint8_t*> win;                   // [layer member] (sq_base[layer] + member)
@@ -7759,11 +7762,13 @@ struct Model::Impl {
         q.ctoks = std::move(ctoks);
         for (int i = 0; i < 3; ++i) q.ck[i] = std::move(ck[i]);
         q.mk = std::move(mk);
+        q.eck = std::move(eck);
         q.mark_clock = mark_clock;
         q.slot_held = slot_held;
         toks.clear();
         ctoks.clear();
         mk.clear();
+        eck.clear();
     }
     void seq_unpark() {
         SeqState& q = sqs[(size_t) sq_bound];
@@ -7772,11 +7777,13 @@ struct Model::Impl {
         ctoks = std::move(q.ctoks);
         for (int i = 0; i < 3; ++i) ck[i] = std::move(q.ck[i]);
         mk = std::move(q.mk);
+        eck = std::move(q.eck);
         mark_clock = q.mark_clock;
         slot_held = q.slot_held;
         q.toks.clear();
         q.ctoks.clear();
         q.mk.clear();
+        q.eck.clear();
     }
     // the layers' and sources' buffers: conversation s's (mtp_only: the drafter's blocks' rings alone)
     void seq_point(int s, bool mtp_only = false) {
@@ -7815,6 +7822,7 @@ struct Model::Impl {
         slot_held = false;
         for (Check& c0 : ck) c0.pos = -1;
         mk.clear();
+        eck.clear();
         for (Layer& l0 : L)
             for (int m = 0; m < l0.nm; ++m) {
                 Layer& l = member(l0, m);
@@ -7907,6 +7915,77 @@ struct Model::Impl {
         const int b = best_check(limit);
         return b < 0 ? -1 : check_at(b).pos;
     }
+    static int64_t yoco_ckpt_stride() {
+        static const int64_t s = [] {
+            const char* v = std::getenv("STRATA_DS4_YOCO_CKPT_STRIDE");
+            if (v == nullptr || *v == '\0') return (int64_t) 0;
+            char* end = nullptr;
+            const long long n = std::strtoll(v, &end, 10);
+            if (end == v || n <= 0) return (int64_t) 0;
+            return std::max<int64_t>(1024, std::min<int64_t>((int64_t) n, (int64_t) INT_MAX));
+        }();
+        return s;
+    }
+    int64_t yoco_keep_tokens() const {
+        const int yl = yoco_layer();
+        return yl > 0 ? (int64_t) yoco_keep(yl) : 0;
+    }
+    int best_early_check(int64_t limit, int64_t new_total) const {
+        const int yl = yoco_layer();
+        const int64_t keep = yl > 0 ? (int64_t) yoco_keep(yl) : 0;
+        if (yl <= 0 || keep <= 0 || eck.empty()) return -1;
+        std::vector<int64_t> at(eck.size(), -1);
+        for (size_t i = 0; i < eck.size(); ++i)
+            if ((int) eck[i].win.size() == yl) at[i] = eck[i].pos;
+        return latest_early_point(at, limit, pos, new_total, keep);
+    }
+    int64_t early_restorable(int64_t limit, int64_t new_total) const {
+        const int b = best_early_check(limit, new_total);
+        return b < 0 ? -1 : eck[(size_t) b].pos;
+    }
+    bool restore_early(int64_t limit, int64_t new_total) {
+        const int yl = yoco_layer();
+        const int b = best_early_check(limit, new_total);
+        if (yl <= 0 || b < 0) return false;
+        const Check& ec = eck[(size_t) b];
+        const size_t wb = (size_t) g.win * win_rb();
+        for (int i = 0; i < yl; ++i)
+            for (int m = 0; m < L[(size_t) i].nm; ++m) {
+                Layer& l = member(L[(size_t) i], m);
+                Dev& d = devs[(size_t) l.dev];
+                cudaSetDevice(d.id);
+                cudaMemcpyAsync(l.win, ec.win[(size_t) i].data(), wb, cudaMemcpyHostToDevice, d.st);
+                if (l.c_kv) {
+                    cudaMemcpyAsync(l.c_kv, ec.comp[(size_t) (2 * i)].data(), ec.comp[(size_t) (2 * i)].size() * 4,
+                                    cudaMemcpyHostToDevice, d.st);
+                    cudaMemcpyAsync(l.c_score, ec.comp[(size_t) (2 * i + 1)].data(),
+                                    ec.comp[(size_t) (2 * i + 1)].size() * 4, cudaMemcpyHostToDevice, d.st);
+                }
+            }
+        // Zero upper YOCO layers + drafter rings (matches cold start from token 0; flushed cleanly over yoco_keep rows).
+        for (size_t i = (size_t) yl; i < L.size(); ++i)
+            for (int m = 0; m < L[i].nm; ++m) {
+                Layer& l = member(L[i], m);
+                Dev& d = devs[(size_t) l.dev];
+                cudaSetDevice(d.id);
+                cudaMemsetAsync(l.win, 0, wb, d.st);
+                if (l.c_kv) cudaMemsetAsync(l.c_kv, 0, (size_t) l.ratio * g.hd * 4, d.st);
+                if (l.c_score) cudaMemsetAsync(l.c_score, 0, (size_t) l.ratio * g.hd * 4, d.st);
+            }
+        for (Dev& d : devs) {
+            cudaSetDevice(d.id);
+            cudaStreamSynchronize(d.st);
+        }
+        pos = ec.pos;
+        toks.resize((size_t) pos);
+        ctoks.resize((size_t) pos);
+        slot_held = false;
+        for (Check& o2 : ck)
+            if (o2.pos > pos) o2.pos = -1;
+        mk.erase(std::remove_if(mk.begin(), mk.end(), [this](const Check& x) { return x.pos > pos; }), mk.end());
+        eck.erase(std::remove_if(eck.begin(), eck.end(), [this](const Check& x) { return x.pos > pos; }), eck.end());
+        return true;
+    }
 
     // checkpoint 1 (the position before the last prompt's end) becomes the anchor too
     void pin() {
@@ -7966,6 +8045,7 @@ struct Model::Impl {
         for (Check& o2 : ck)   // a later checkpoint saw tokens the state no longer has
             if (o2.pos > pos) o2.pos = -1;
         mk.erase(std::remove_if(mk.begin(), mk.end(), [this](const Check& x) { return x.pos > pos; }), mk.end());
+        eck.erase(std::remove_if(eck.begin(), eck.end(), [this](const Check& x) { return x.pos > pos; }), eck.end());
         for (Check& x : mk)   // (a mark gone back to: in use)
             if (x.pos == pos) x.used = ++mark_clock;
         return true;
@@ -8330,6 +8410,7 @@ struct Model::Impl {
             for (const Check& x : mk) u.push_back({x.pos, x.shared, x.used});
             mk.erase(mk.begin() + mark_victim(u));
         }
+        eck.clear();
         slot_held = false;
         ok = true;
         return true;
@@ -12681,7 +12762,26 @@ struct Model::Impl {
         bool runs(int k, int il) const { return yoco < 0 || k >= cut_k || il <= yoco; }
         bool kv_only(int k, int il) const { return yoco >= 0 && k < cut_k && il == yoco; }
         int r0(int k, int il) const { return yoco >= 0 && k == cut_k && il >= yoco ? cut_r : 0; }   // the first row
+        // Opt-in YOCO early-half periodic capture (layers 0..early_yl-1 snapshotted async on stream at planned chunk ends).
+        int early_yl = 0;
+        std::vector<int> early_cap_idx;   // [chunk k] -> index in early_bufs, or -1
+        std::vector<std::unique_ptr<Check>> early_bufs;
     };
+    bool capture_early_layer(const Run& run, int k, int il, Layer& L0, int mi, cudaStream_t s, std::string& err) {
+        if (run.early_yl <= 0 || il >= run.early_yl || mi != 0 || (size_t) k >= run.early_cap_idx.size()) return true;
+        const int idx = run.early_cap_idx[(size_t) k];
+        if (idx < 0) return true;
+        Check& ec = *run.early_bufs[(size_t) idx];
+        Layer& lm = member(L0, mi);
+        CK(cudaMemcpyAsync(ec.win[(size_t) il].data(), lm.win, ec.win[(size_t) il].size(), cudaMemcpyDeviceToHost, s));
+        if (lm.c_kv != nullptr) {
+            CK(cudaMemcpyAsync(ec.comp[(size_t) (2 * il)].data(), lm.c_kv, ec.comp[(size_t) (2 * il)].size() * 4,
+                               cudaMemcpyDeviceToHost, s));
+            CK(cudaMemcpyAsync(ec.comp[(size_t) (2 * il + 1)].data(), lm.c_score,
+                               ec.comp[(size_t) (2 * il + 1)].size() * 4, cudaMemcpyDeviceToHost, s));
+        }
+        return true;
+    }
     // layer L0 over chunk k per a long prompt's skip (Run): its kv_only, or its rows from Run::r0 on - the chunk's
     // buffers seen from that row (the yoco layer: its kv_only over the rows before it first)
     bool run_layer(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, Streamer& S, std::string& err,
@@ -12797,6 +12897,7 @@ struct Model::Impl {
                 }
                 const bool kvo = run.kv_only(k, il);
                 if (!run_layer(L0, 0, p0, T, wp, S, err, run, k, il)) return false;
+                if (!capture_early_layer(run, k, il, L0, 0, s, err)) return false;
                 if (dump_l != nullptr) dump_layer(d, c.h, il, p0, T);
                 if (kvo) continue;   // (no layer after it reads this chunk's state)
                 if (!last_l) {   // the chunk's state kept for the next layer
@@ -13017,6 +13118,7 @@ struct Model::Impl {
                     }
                 }
                 if (!run_layer(L0, mi, p0, T, wp, S, err, run, k, il)) return false;
+                if (!capture_early_layer(run, k, il, L0, mi, s, err)) return false;
                 if (dump_l != nullptr && mi == 0) dump_layer(d, c.h, il, p0, T);
                 const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
                 if (last && mi == 0 && il + 1 < g.nl) {   // the hand-off, once the next group took the chunk before last
@@ -13768,6 +13870,49 @@ struct Model::Impl {
             run.cut_k = a / per;
             run.cut_r = a - run.cut_k * per;
         }
+        // Plan opt-in YOCO early-half periodic checkpoints (L[0..yl-1] only; zero splits, zero YOCO loss).
+        if (yl > 0 && logits_rows <= kWin) {
+            const int64_t e_stride = yoco_ckpt_stride();
+            if (e_stride > 0) {
+                std::vector<int64_t> ex_pos;
+                ex_pos.reserve(eck.size());
+                for (const Check& x : eck) ex_pos.push_back(x.pos);
+                const std::vector<int> caps = plan_yoco_chunk_captures(run.p0, run.T, e_stride, ex_pos);
+                if (!caps.empty()) {
+                    run.early_yl = yl;
+                    run.early_cap_idx.assign(run.T.size(), -1);
+                    const size_t wb = (size_t) g.win * win_rb();
+                    for (int ck_i : caps) {
+                        auto ec = std::make_unique<Check>();
+                        ec->pos = run.p0[(size_t) ck_i] + (int64_t) run.T[(size_t) ck_i];
+                        ec->win.resize((size_t) yl);
+                        ec->comp.resize((size_t) yl * 2);
+                        for (int il = 0; il < yl; ++il) {
+                            ec->win[(size_t) il].resize(wb);
+                            if (L[(size_t) il].c_kv != nullptr) {
+                                ec->comp[(size_t) (2 * il)].resize((size_t) L[(size_t) il].ratio * g.hd);
+                                ec->comp[(size_t) (2 * il + 1)].resize((size_t) L[(size_t) il].ratio * g.hd);
+                            }
+                        }
+                        run.early_cap_idx[(size_t) ck_i] = (int) run.early_bufs.size();
+                        run.early_bufs.push_back(std::move(ec));
+                    }
+                }
+            }
+        }
+        // Ensure async D2H early-checkpoint copies complete before `run.early_bufs` is destroyed on error/cancel.
+        struct EarlySyncGuard {
+            Impl* p;
+            const Run* r;
+            ~EarlySyncGuard() {
+                if (r->early_yl > 0 && !r->early_bufs.empty()) {
+                    for (Dev& dv : p->devs) {
+                        cudaSetDevice(dv.id);
+                        cudaStreamSynchronize(dv.st);
+                    }
+                }
+            }
+        } early_guard_{this, &run};
         logits_all = logits_rows > kWin;
         if (logits_all) chunk_logits.resize((size_t) n * g.vocab);
         for (int t = 0; t < n; ++t) {
@@ -13895,6 +14040,19 @@ struct Model::Impl {
         const double th = now_ms();
         CK(cudaStreamSynchronize(d.st));
         st.head_ms += now_ms() - th;
+        if (!run.early_bufs.empty()) {
+            const int64_t reached = pos + took;
+            for (auto& ecp : run.early_bufs)
+                if (ecp && ecp->pos > 0 && ecp->pos <= reached) eck.push_back(std::move(*ecp));
+            std::sort(eck.begin(), eck.end(), [](const Check& x, const Check& y) { return x.pos < y.pos; });
+            constexpr size_t kMaxEarlyChecks = 64;
+            while (eck.size() > kMaxEarlyChecks) {
+                std::vector<int64_t> ep;
+                ep.reserve(eck.size());
+                for (const Check& x : eck) ep.push_back(x.pos);
+                eck.erase(eck.begin() + (long) early_check_victim(ep));
+            }
+        }
         if (prof_chunk) {   // DS4_PROF: the run's GPU time by stage, every device's summed
             for (Dev& dv : devs) {
                 cudaSetDevice(dv.id);
@@ -15984,6 +16142,11 @@ bool Model::restore(int64_t limit) { return p_->restore(limit); }
 void Model::pin() { p_->pin(); }
 std::vector<int64_t> Model::check_positions() const { return p_->check_positions(); }
 int64_t Model::restorable(int64_t limit) const { return p_->restorable(limit); }
+int64_t Model::yoco_keep_tokens() const { return p_->yoco_keep_tokens(); }
+int64_t Model::early_restorable(int64_t limit, int64_t new_total) const {
+    return p_->early_restorable(limit, new_total);
+}
+bool Model::restore_early(int64_t limit, int64_t new_total) { return p_->restore_early(limit, new_total); }
 uint64_t Model::slot_save(std::vector<uint8_t>& out, std::string& err, int64_t at) { return p_->slot_save(out, err, at); }
 bool Model::slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err) {
     return p_->slot_load(data, bytes, n_pos, err);
