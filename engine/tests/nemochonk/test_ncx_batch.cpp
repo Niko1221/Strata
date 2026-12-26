@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <functional>
 #include <vector>
 
 constexpr int NCX_MAX_SLOTS = 4, VOCAB = 128;
@@ -18,7 +19,9 @@ struct Engine {
     std::atomic<uint64_t>* interrupt = nullptr;
     uint64_t interrupt_seq = 0;
     int batch_slots = NCX_MAX_SLOTS, pos = 0, prefill_slot = 0, Tmax = 512, max_ctx = 1024;
-    int borrowed = 0;
+    int borrowed = 0, budget = 1 << 20;
+    struct { uint64_t hits = 0, misses = 0; } tier;
+    std::function<bool(int)> reclaim_idle;
     bool pp_on = false;
     int row_slot[NCX_MAX_SLOTS]{}, row_pos[NCX_MAX_SLOTS]{}, unavailable = -1;
     float d_logits[NCX_MAX_SLOTS * VOCAB]{};
@@ -26,9 +29,15 @@ struct Engine {
     std::vector<int> history[NCX_MAX_SLOTS], widths;
     int resets[NCX_MAX_SLOTS]{}, forwarded[NCX_MAX_SLOTS]{};
 
-    void trim_slot(int i, int keep = 0) { mapped[i] = std::min(mapped[i], keep); }
+    void trim_slot(int i, int keep = 0, bool = true) { mapped[i] = std::min(mapped[i], keep); }
     bool ensure_kv_for(int n, int i) {
         if (i == unavailable || n > max_ctx) return false;
+        for (;;) {
+            int needed = std::max(n, mapped[i]);
+            for (int j = 0; j < batch_slots; ++j) if (j != i) needed += mapped[j];
+            if (needed <= budget) break;
+            if (!reclaim_idle || !reclaim_idle(i)) return false;
+        }
         mapped[i] = std::max(mapped[i], n);
         high_water[i] = std::max(high_water[i], mapped[i]);
         return true;
@@ -43,6 +52,8 @@ struct Engine {
     void forward(const int* ids, int n) {
         assert(n > 0 && n <= (pp_on ? borrowed : Tmax));
         assert(!batch_decode || !pp_on);
+        tier.hits += n;
+        ++tier.misses;
         decoded = batch_decode;
         if (batch_decode) widths.push_back(n);
         for (int r = 0; r < n; ++r) {
@@ -179,7 +190,7 @@ int main() {
     b.admit(1, ++seq, stop, prompt, 2, 0, 1, 0, 0, std::mt19937_64(123), {}, false);
     assert(e.resets[1] == resets && e.history[1] == prompt && b.slots[1].last == 43);
     b.step();
-    assert(!b.running && b.slots[1].last == 44);
+    assert(!b.running && b.slots[1].last == 44 && e.mapped[1] == 0);
 
     // The next chat turn omits the empty [THINK][/THINK] that disabled
     // thinking on the first request. Only the answer and new turn need a read.
@@ -204,6 +215,7 @@ int main() {
     const int uncached = e.forwarded[2];
     b.admit(2, ++seq, stop, chat, 1, 0, 1, 0, 0, std::mt19937_64(123), {}, false);
     assert(e.forwarded[2] - uncached == (int)chat.size());
+    assert(!e.mapped[2] && b.slots[2].turn.state.empty());
 
     // Lend prompt scratch for at most one window, including when a larger
     // workspace is offered. An active decoder needs the original scratch.
@@ -225,4 +237,24 @@ int main() {
     e.interrupt_seq = seq + 1;
     start(1, ledger, 1);
     assert(!e.pp_on && e.mapped[1] == 0 && !b.slots[1].emitted);
+
+    // Only the idle cached chat may be evicted. Its space is needed while
+    // the decoder grows next to a parked read and an in-flight admission.
+    for (int i = 0; i < e.batch_slots; ++i) b.discard(i);
+    b.borrow_limit = 0;
+    e.interrupt = &pause[0];
+    e.interrupt_seq = seq + 1;
+    start(0, prompt, 1);
+    start(1, chat, 1);
+    start(2, {88}, 3);
+    e.budget = 512 + (int)chat.size() + 1 + 512;
+    start(3, std::vector<int>(514, 65), 1);
+    assert(b.slots[3].last == 66 && b.slots[2].last == 90);
+    assert(!e.mapped[1] && b.slots[1].prefix.empty() && b.slots[1].turn.state.empty());
+    assert(b.slots[0].parked && e.mapped[0] == 512);
+    b.step();
+    assert(!b.running && b.slots[2].last == 91);
+    start(0, prompt, 1);
+    assert(e.history[0] == prompt && b.slots[0].last == 43);
+    assert(!e.mapped[3]);
 }

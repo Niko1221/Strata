@@ -2322,6 +2322,14 @@ class StrataEngine:
                     if cont and self.alive():
                         self._release_slot_when_done(slot, None, born)      # it went on in the slot: BSTOP, free at BDONE
                     else:
+                        # An interrupted admission may have yielded before STOP.
+                        # No BDONE follows a parked read. Discard it before reuse.
+                        if (getattr(self, "nemochonk_engine", False) and line
+                                and line.startswith("BADM ") and self.alive()):
+                            try:
+                                self._send_for(born, f"BSTOP {slot}")
+                            except EngineDied:
+                                pass
                         with self.slot_cv:
                             busy[slot] = False
                             releasing.discard(slot)
@@ -2440,7 +2448,7 @@ class StrataEngine:
             elif line.startswith("ERR"):
                 self._ctl_erred = True                   # #1059: the engine refused it and is idle: no DONE follows
                 self._raise_if_fatal_gpu(line)
-                raise ValueError(line[4:].strip())
+                raise ValueError(self._err_message(line[4:]))
             if line.startswith("DONE") and self._ctl_mode == "solo":
                 self._ctl_result = ("done", None)
                 return
@@ -2490,7 +2498,7 @@ class StrataEngine:
         if not getattr(self, "nemochonk_engine", False) or len(fields) < 3 or not fields[1].isdigit():
             return
         slot = int(fields[1])
-        if slot < self.batch:
+        if slot < len(self.slot_turn):
             size = next((f[5:] for f in fields[3:] if f.startswith("turn=")), "")
             self.slot_turn[slot] = int(size) if size.isdigit() else 0
 
@@ -2697,15 +2705,26 @@ class StrataEngine:
         return max(1, len(prompt) - best)
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None,
-                      arrival=None):
+                      arrival=None, draining=False):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
         `new`: the request's first admission, including retries with the original `arrival` until it gets a slot.
         S4 (#11324 / #11411): tracks unread token count for yield decisions and enforces FIFO arrival order in _admit_next."""
         # A read returning after a give-way keeps its slot. A retry after finding no slot does not.
         parked = after_epoch is not None
-        unread = self._unread_tokens(prompt, plen) if prompt is not None else int(plen)
+        unread = self._unread_tokens(prompt, plen) if prompt is not None and not getattr(self, "nemochonk_engine", False) else int(plen)
         entry = [unread, time.monotonic() if arrival is None else arrival, new, prompt, cancel, parked]
+
+
+        def eligible():
+            # Under slot_cv. A draining image must let a parked read finish
+            # even when other text is waiting and the epoch hasn't advanced.
+            if getattr(self, "_image_draining", 0):
+                return parked or draining
+            if parked and self.ctl_epoch <= after_epoch and self.waiting > 1:
+                return False
+            return not new or self._admit_next() is entry
+
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
@@ -2724,18 +2743,13 @@ class StrataEngine:
                     # restart is under way it keeps waiting and goes on with the new engine.
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
-                    turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
-                    if turn and new:
-                        turn = self._admit_next() is entry
+                    turn = eligible()
                 left = deadline - time.monotonic() if deadline is not None else 0.5
                 if turn and left > 0 and self.ctl.acquire(timeout=min(0.5, left)):
-                    if new:
-                        with self.slot_cv:              # an earlier / shorter arrival came while this one waited in acquire()
-                            first = self._admit_next() is entry
-                        if not first:
+                    with self.slot_cv:  # an image or shorter request may have arrived during acquire()
+                        if not eligible():
                             self.ctl.release()
-                            with self.slot_cv:
-                                self.slot_cv.notify_all()
+                            self.slot_cv.notify_all()
                             continue
                     if self.alive():
                         if deadline is not None and time.monotonic() >= deadline:
@@ -2749,10 +2763,7 @@ class StrataEngine:
                         # #4738 (PR #4738's approach): the turn was read, and the lock given up, before this wait: a
                         # notification sent in between is gone.  Read it again under the lock and only wait when this
                         # request still has to.
-                        eligible = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
-                        if eligible and new:
-                            eligible = self._admit_next() is entry
-                        if not eligible or not self.alive():
+                        if not eligible() or not self.alive():
                             self.slot_cv.wait(timeout=min(0.5, max(0, left)))
                 if cancel.is_set():
                     return False
@@ -2953,7 +2964,7 @@ class StrataEngine:
     def _supports_byield(self) -> bool:
         """Older ncx binaries have BSTOP but cannot park a partially read prompt."""
         if getattr(self, "nemochonk_engine", False):
-            return str(self.info.get("byield")) == "1"
+            return str((getattr(self, "info", None) or {}).get("byield")) == "1"
         return not self._is_glimmer_engine()
 
     _side_note_said = False      # the "--parallel 2 keeps it" line is printed once per server run
@@ -2986,6 +2997,8 @@ class StrataEngine:
     def _shorter_waiting(self, plen: int) -> bool:
         """Give way to a prompt at most half as long that can use a slot (#656, #9741)."""
         with self.slot_cv:
+            if getattr(self, "_image_draining", 0):
+                return False
             # Parking this read won't free a slot. A coalesced follower can be assigned one while waiting.
             free = not all(self.slot_busy)
             return any(length * 2 <= plen and not getattr(request, "_strata_exclusive_image", False)
@@ -3102,7 +3115,7 @@ class StrataEngine:
                             self.slot_cv.wait(timeout=wait_t)
                         yield None
                         if not holding:
-                            holding = yield from self._take_control(cancel, len(prompt))
+                            holding = yield from self._take_control(cancel, len(prompt), draining=True)
                             if not holding:
                                 return
                     solo = True
@@ -3124,6 +3137,9 @@ class StrataEngine:
                         solo = False
                 if solo:
                     arrival = None   # a promotion from solo is a continuation
+                    if ncx and self.batch:
+                        self.slot_held[0] = []
+                        self.slot_turn[0] = 0
                     if getattr(self, "inkling_engine", False) and self.batch:
                         if (self.batch == 1 and not self._side_note_said and len(self.slot_held[0]) >= self.SIDE_REQUEST_MIN
                                 and len(prompt) < self.SIDE_REQUEST_MIN and self._slot_prefix(0, prompt, {}) < self.INKLING_ROUTE_MIN):
@@ -3404,14 +3420,15 @@ class StrataEngine:
                         self._yielded = None
                     break
                 self.progress, self.progress_ms = None, 0
+                if cont:
+                    # Image drain inspects this state as soon as ctl is released.
+                    adm_tok = len(out) > adm_from
+                    live.update(state="decoding" if adm_tok else "reading",
+                                first_token=(first_at or time.time()) if adm_tok else None, generated=len(out))
                 self.ctl.release()
                 holding = False
                 if not cont:
                     return
-                # slot_read: a turn read in the slot itself has no admission token - the slot's first BT is the reply's first
-                adm_tok = len(out) > adm_from
-                live.update(state="decoding" if adm_tok else "reading", first_token=(first_at or time.time()) if adm_tok else None,
-                            generated=len(out))
                 gen0 = len(out) - 1 if adm_tok else len(out)   # the admission's own token: the slot feeds it first
                 going_solo = False
                 while True:
@@ -3454,6 +3471,7 @@ class StrataEngine:
                         self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
                         if ncx and f[3:4] == ["cancel"]:         # ncx discards the slot and its checkpoint
                             self.slot_held[slot] = []
+                            self.slot_turn[slot] = 0
                         if f[3:4] == ["nonfinite"]:              # #879: the engine dropped the slot's state
                             self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
@@ -3578,7 +3596,7 @@ class StrataEngine:
                     held[slot] = list(prompt)
                 if phase == "slot" and bdone_in:
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
-                    held[slot] = stream[:-1] if stream else []     # as the BDONE wait leaves it
+                    held[slot] = stream[:-1] if stream and not (ncx and bd.split()[3:4] == ["cancel"]) else []
                     with self.slot_cv:
                         busy[slot] = False
                         claims.discard(slot)
@@ -3624,7 +3642,7 @@ class StrataEngine:
         next turn too (#2518: it was only found by the engine's own source search, after pick_slot had sent it to
         another slot and the request in that slot had overwritten the chat whose cache the next one needed)."""
         h = self.slot_held[b]
-        if not h:
+        if not h or (getattr(self, "nemochonk_engine", False) and str((getattr(self, "info", None) or {}).get("prefix_cache")) == "0"):
             return 0
         if len(h) < len(prompt) and prompt[:len(h)] == h:
             return len(h)

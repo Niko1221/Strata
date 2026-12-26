@@ -432,7 +432,13 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
             drafting = False
             print(f"[strata] {nemochonk_family.DRAFT_NOT_ON_THIS_CARD_WORDS}", flush=True)
     vision_gpu = "--vision" in args and _flag_value(args, "--vision-mode") != "cpu" and (_vision_device_cfg(cfg) or "gpu") != "cpu"
-    hold = nemochonk_family.drafting_hold_gib(vision_gpu) if drafting else ((_plain_vision_hold(cfg, args, model, amd, hip_names=hip_names) if hip_names is not None else _plain_vision_hold(cfg, args, model, amd)) if (vision_gpu and not _amd_apu(cfg) and not cfg.get("unified")) else 0.0)      # DMTP-5 room (and the GPU picture reader room) beside the engine plan (3090 OOM with drafting; 5090 plain + pictures OOM)
+    # Batched ncx never allocates speculative history after READY.
+    single = (_flag_value(args, "--parallel") or _flag_value(args, "--batch") or "1") == "1"
+    hold = 0.0
+    if drafting:
+        hold = nemochonk_family.drafting_hold_gib(vision_gpu)
+    elif single and vision_gpu and not _amd_apu(cfg) and not cfg.get("unified"):
+        hold = _plain_vision_hold(cfg, args, model, amd, hip_names=hip_names) if hip_names is not None else _plain_vision_hold(cfg, args, model, amd)
     work_vram = profile == "work" and reserve_mib is None and not apu and not _amd_apu(cfg) and not cfg.get("unified")
     if (reserve_mib or work_vram or hold) and "--vram-gib" not in args and not apu:
         cards = _gpu_indices(cfg)
@@ -502,18 +508,38 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args += ["--cpu-threads", pw_val]
     overrides = [str(a) for a in mine]
     args = _pack_keys(args, cfg, overrides)
-    explicit = _flag_value(args, "--parallel") or _flag_value(args, "--batch")
-    slots = int(explicit) if explicit is not None else cfg.get("parallel")
+    # --batch and --parallel are aliases. A saved engine flag can outlive
+    # a change in the app, but an explicit user override wins over both.
+    def slot_flag(argv):
+        for group in reversed(user_args.groups(argv)):
+            if group[0] in ("--parallel", "--batch"):
+                return group[1] if len(group) == 2 else ""
+        return None
+
+    explicit = slot_flag(overrides)
+    slots = cfg.get("parallel")
+    if explicit is None and slots is None:
+        explicit = slot_flag(args)
+    if explicit is not None:
+        try:
+            slots = int(explicit)
+        except ValueError:
+            slots = 0
     if slots is None:
         slots = 1
     if type(slots) is not int or slots not in nemochonk_family.PARALLEL_CHOICES:
         raise ValueError(f"NemoChonk --parallel must be between 1 and {nemochonk_family.PARALLEL_MAX}")
+    args = _drop(_drop(args, "--parallel"), "--batch")
     if slots > 1:
+        multi = any(g[0] in ("--peer-device", "--peer-auto", "--peer-pool")
+                    or (g[0] == "--gpus" and g[1:] != ["1"])
+                    or (g[0] == "--gpu-ids" and (len(g) != 2 or not g[1].isdigit()))
+                    for g in user_args.groups(args))
         if (str(cfg.get("backend") or "cuda").lower() != "cuda" or not _is_ncx_model(_flag_value(args, "--model") or "")
-                or len(_gpu_indices(cfg)) != 1 or "--peer-device" in args or "--peer-auto" in args):
+                or multi or len(_gpu_indices(cfg)) != 1 or cfg.get("gpu") == []
+                or cfg.get("unified") or cfg.get("unified_gb") or cfg.get("uma")):
             raise ValueError("NemoChonk --parallel needs an ncx pack on one NVIDIA GPU")
-        if explicit is None:
-            args.extend(["--parallel", str(slots)])
+        args.extend(["--parallel", str(slots)])
         # Reserve memory for the active contexts only. Leave the saved drafter choice intact.
         args = _drop(_drop(args, "--dmtp5"), "--spec")
         if announce:

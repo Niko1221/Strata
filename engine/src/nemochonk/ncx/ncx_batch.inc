@@ -4,7 +4,7 @@
 // sequence numbers. This thread owns all GPU work and all slot transitions.
 struct NcxBatch {
     struct Slot {
-        bool active = false, parked = false;
+        bool active = false, parked = false, reading = false, cache = false;
         uint64_t admission = 0;
         std::vector<int> prefix;  // exactly the tokens already forwarded
         NcxCkpt turn;             // GDP state just before an empty thinking suffix
@@ -25,13 +25,28 @@ struct NcxBatch {
     int borrow_limit = 0;  // larger windows trade more time between admissions for faster prefill
 
     NcxBatch(Engine& eng, std::vector<float>& row, std::atomic<uint64_t>* stop, std::atomic<uint64_t>* pause)
-        : e(eng), scratch(row), cancelled(stop), yield_for(pause) {}
+        : e(eng), scratch(row), cancelled(stop), yield_for(pause) {
+        if (e.batch_slots > 1) e.reclaim_idle = [this](int owner) {
+            // step() can run inside another slot's prefill. Neither that
+            // slot nor a yielded read has an active decoder yet.
+            for (int j = 0; j < e.batch_slots; ++j) {
+                const Slot& s = slots[j];
+                if (j == owner || s.active || s.reading || s.parked || s.prefix.empty()) continue;
+                discard(j, false);  // give this space to KV before restoring the hot pool
+                return true;
+            }
+            return false;
+        };
+    }
 
-    void discard(int i) {
+    ~NcxBatch() { e.reclaim_idle = {}; }
+
+    void discard(int i, bool restore = true) {
         slots[i].prefix.clear();
         slots[i].turn = {};
         slots[i].parked = false;
-        e.trim_slot(i);
+        slots[i].reading = false;
+        e.trim_slot(i, 0, restore);
     }
 
     int pick(Slot& s, int r) {
@@ -57,7 +72,7 @@ struct NcxBatch {
         Slot& s = slots[i];
         s.active = false;
         --running;
-        if (std::strcmp(reason, "cancel") == 0) discard(i);
+        if (!s.cache || std::strcmp(reason, "cancel") == 0) discard(i);
         std::printf("BDONE %d %d %s %.2f\n", i, s.emitted, reason, (now_s() - s.start) * 1000.);
     }
 
@@ -116,7 +131,9 @@ struct NcxBatch {
         const double start = now_s();
         const int n = (int)ids.size();
         auto stopped = [&]() { return stop.load() >= seq || cancelled[i].load() >= seq; };
-        int reused = (cache || s.parked) && s.prefix.size() < ids.size() &&
+        s.reading = true;
+        s.cache = cache;
+        int reused = !stopped() && (cache || s.parked) && s.prefix.size() < ids.size() &&
                      std::equal(s.prefix.begin(), s.prefix.end(), ids.begin()) ? (int)s.prefix.size() : 0;
         // History drops the empty [THINK][/THINK]. KV before that point
         // still belongs to this slot, but its recurrent state needs rewinding.
@@ -132,7 +149,7 @@ struct NcxBatch {
         const int window_cap = std::max(quantum, borrow_limit);
         if (!reused && !stopped()) {
             s.prefix.clear();
-            s.turn.toks.clear();
+            s.turn = {};
             e.trim_slot(i, std::min(n, quantum));
             e.clear_slot(i);
         }
@@ -148,6 +165,7 @@ struct NcxBatch {
         s.rng = rng;
         e.prefill_slot = i;
         e.pos = reused;
+        uint64_t hits = 0, misses = 0;
         while (e.pos < n && !stopped()) {
             // Borrow scratch for one GEN window, never its multi-window super-batch.
             // Check KV first so exhaustion rejects this request before pp_begin.
@@ -160,7 +178,11 @@ struct NcxBatch {
                 return;
             }
             const int chunk = window > quantum ? e.pp_begin(window, quantum) : window;
+            // Exclude any other slots decoded between chunks.
+            const uint64_t h0 = e.tier.hits, m0 = e.tier.misses;
             e.forward(ids.data() + e.pos, chunk);
+            hits += e.tier.hits - h0;
+            misses += e.tier.misses - m0;
             if (e.pos == pre_tail && !stopped()) {
                 s.turn.toks.assign(ids.begin(), ids.begin() + e.pos);
                 ncx_ckpt_save(e, s.turn, i);
@@ -182,14 +204,18 @@ struct NcxBatch {
         e.prefill_slot = 0;
         s.prefix.assign(ids.begin(), ids.begin() + e.pos);
         const char* why = "length";
-        if (stopped()) { discard(i); why = "stopped"; }
+        const bool aborted = stopped();
+        if (aborted) why = "stopped";
         else if (s.parked) why = "yield";
         else if (limit) why = emit(i, pick(s, 0));
         s.active = why == nullptr;
+        s.reading = false;
         if (s.active) ++running;
+        else if (aborted || (!s.parked && !cache)) discard(i);
         s.start = now_s();
-        std::printf("DONE %d %d %.2f 0.00 %s 0 0 %d 0 0\nBADM %d %d turn=%zu\n", s.emitted, n,
-                    (s.start - start) * 1000., why ? why : "continue", reused, i, (int)s.active, s.turn.toks.size());
+        std::printf("DONE %d %d %.2f 0.00 %s 0 0 %d %llu %llu\nBADM %d %d turn=%zu\n", s.emitted, n,
+                    (s.start - start) * 1000., why ? why : "continue", reused, (unsigned long long)hits, (unsigned long long)(hits + misses),
+                    i, (int)s.active, s.turn.toks.size());
         std::fflush(stdout);
     }
 };

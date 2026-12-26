@@ -2737,6 +2737,7 @@ void nc_gdp_t1_fused(const __nv_bfloat16* q_in, __nv_bfloat16* q_st, const __nv_
                      const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw, const float* A_log, const float* dt_bias,
                      float* ssm_state, const __nv_bfloat16* gate, const __nv_bfloat16* o_norm_w, __nv_bfloat16* out,
                      int n_heads, float decay_lower_bound, float eps, cudaStream_t stream, NcGdpRows rows) {
+    if (rows.count < 0 || rows.count > (int)(sizeof(rows.slot) / sizeof(rows.slot[0]))) std::abort();
     const auto kernel = rows.count ? k_gdp_t1_fused<true> : k_gdp_t1_fused<false>;
     ncpdl::launch(kernel, dim3(n_heads, rows.count ? rows.count : 1), dim3(256), 0, stream,
                   q_in, q_st, q_w, k_in, k_st, k_w, v_in, v_st, v_w, decay_raw, beta_raw,

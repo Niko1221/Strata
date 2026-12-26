@@ -592,6 +592,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             q.cv.notify_one();
             if (ln == "QUIT" || ln == "EXIT") { q.stop_for.store(UINT64_MAX); break; }
         }
+        q.stop_for.store(UINT64_MAX);  // stdin closed during an active read or decode
         { std::lock_guard<std::mutex> lk(q.mu); q.eof = true; }
         q.cv.notify_all();
     });
@@ -748,7 +749,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         std::string line;
         {
             std::unique_lock<std::mutex> lk(q.mu);
-            if (q.cmds.empty() && batch.running) {
+            if (q.cmds.empty() && !q.eof && batch.running) {
                 lk.unlock();
                 batch.step();
                 continue;
@@ -856,7 +857,6 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                         strata::core::slot_hold_from(hold_n, hold_id, hold_n > 0 && hold_id >= 0), slot_cache);
             continue;
         }
-        if (batching) batch.discard(0);  // exclusive GEN (e.g. images) borrows slot zero
         const uint64_t h0 = e.tier.hits, m0 = e.tier.misses;
 
         // ---- choose the checkpoint to resume from (Issue #10386: supports image prefix reuse + PR #10417 conv-cache) ----
@@ -1001,6 +1001,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             has_new_img_tokens = (total_new > 0);
             e.img_active = has_new_img_tokens;
         }
+        // Exclusive GEN owns slot zero only after all image checks succeed.
+        if (batching) batch.discard(0);
         const double t0 = now_s();
         bool mtp_live = e.mtp.loaded && g_serve_spec && !has_new_img_tokens;  // the MTP cells are kept in step through this request
         bool have_prev = false;
@@ -1274,6 +1276,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (e.pp_on) e.pp_end();
             live.resize((size_t)o);
             prune();
+            if (batching) e.trim_slot(0);
             std::printf("DONE 0 %d %.2f 0.00 stopped 0 0 %d 0 0\n", n, pp_ms, reused);
             std::fflush(stdout);
             continue;
@@ -1281,6 +1284,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         add_ckpt();  // end of prompt
         if (max_new == 0) {
             if (e.pp_on) e.pp_end();
+            if (batching) e.trim_slot(0);
             std::printf("DONE 0 %d %.2f 0.00 length 0 0 %d %llu %llu\n", n, pp_ms, reused, (unsigned long long)(e.tier.hits - h0),
                         (unsigned long long)(e.tier.hits - h0 + e.tier.misses - m0));
             std::fflush(stdout);
@@ -1415,6 +1419,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             next = pick();
         }
         const double tg_ms = (now_s() - tg0) * 1000.0;
+        if (batching) e.trim_slot(0);
         add_ckpt();  // end of generation (covers the prompt and every token fed back)
         // DONE ... <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>  (the two last fields: tokens proposed from the request's
         // `predict=` ids and how many of them the target accepted; history-lookup drafts are counted on stderr)

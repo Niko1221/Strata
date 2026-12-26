@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import sys
+import queue
+import time
 import threading
 from concurrent.futures import ThreadPoolExecutor
 import unittest
@@ -148,6 +150,74 @@ class Requests(FakeEngineCase):
         self.assertEqual(max(int(row[3]) for row in lines), 3)
         self.assertEqual(replies, [("ok, " + "la " * 10)[:20 + i] for i in range(5)])
 
+    def test_uncached_slot_does_not_attract_a_matching_request(self):
+        self.start(2)
+        e = self.engine
+        e.nemochonk_engine = True
+        e.info["prefix_cache"] = "0"
+        for prompt in (list(b"no cache"), list(b"no cache + reply")):
+            list(e.generate(prompt, 1, {}, threading.Event()))
+        self.assertEqual([line.split()[1] for line in self.log.read_text().splitlines()], ["0", "1"])
+
+    def test_image_erases_previous_slot_zero_history(self):
+        self.start(2)
+        e = self.engine
+        e.nemochonk_engine = True
+        prompt = list(b"first conversation")
+        list(e.generate(prompt, 1, {}, threading.Event()))
+        self.assertEqual(e.slot_held[0], prompt)
+        e.slot_turn[0] = 12
+        list(e.generate([10], 2, {"strata_hy4_images": ["test.ppm"]}, threading.Event()))
+        self.assertEqual((e.slot_held[0], e.slot_turn[0]), ([], 0))
+
+    def test_image_drain_allows_parked_read_but_blocks_new_text(self):
+        self.start(2)
+        e = self.engine
+        e.nemochonk_engine = True
+        e._image_draining = 1
+        cancel = threading.Event()
+        cancel._strata_queue_deadline = time.monotonic() + 0.1
+        try:
+            with self.assertRaises(server.QueueWaitExpired):
+                list(e.generate([42], 2, {}, cancel))
+            self.assertFalse(any(e.slot_busy))
+            with self.assertRaises(StopIteration) as done:
+                next(e._take_control(threading.Event(), 400, after_epoch=e.ctl_epoch))
+            self.assertTrue(done.exception.value)
+            e.ctl.release()
+        finally:
+            e._image_draining = 0
+
+    def test_decode_is_visible_before_giving_control_to_an_image(self):
+        self.start(2)
+        e = self.engine
+        e.nemochonk_engine = True
+        states = []
+        ctl = e.ctl
+
+        def handoff():
+            states.extend(x["state"] for x in e.slot_live if x)
+            ctl.release()
+
+        with mock.patch.object(e, "ctl", wraps=ctl) as wrapped:
+            wrapped.release.side_effect = handoff
+            list(e.generate([42], 4, {}, threading.Event()))
+        self.assertEqual(states, ["decoding"])
+
+    def test_quarantine_stops_a_yielded_read_before_releasing_the_slot(self):
+        self.start(2)
+        e = self.engine
+        e.nemochonk_engine = True
+        e.slot_busy[0] = True
+        lines = queue.Queue()
+        for line in ("YIELDED 0 512", "DONE 0 800 1.0 0.0 yield 0 0 0 0 0", "BADM 0 0"):
+            lines.put(line)
+        with mock.patch.object(e, "_send", wraps=e._send) as sent:
+            e._quarantine_control("BADM", e.gen, lines, 0, False)
+            with e.slot_cv:
+                self.assertTrue(e.slot_cv.wait_for(lambda: not e.slot_busy[0], timeout=3))
+            sent.assert_called_once_with("BSTOP 0")
+
     def test_image_uses_exclusive_gen_and_next_text_can_batch(self):
         self.start(2)
         self.engine.nemochonk_engine = True
@@ -163,6 +233,31 @@ class Launch(unittest.TestCase):
             self.assertTrue(nemochonk_kind.is_nemochonk_exe(path))
             self.assertTrue(nemochonk_kind.is_nemochonk({"exe": path}))
         self.assertFalse(nemochonk_kind.is_nemochonk_exe("ncx_vision_test"))
+
+    def test_slot_precedence_and_raw_device_flags(self):
+        model = ["--model", "Ultra.strata"]
+        for cfg, value in (({}, "3"), ({"parallel": 2}, "2"),
+                           ({"parallel": 2, "user_args": ["--batch", "4"]}, "4")):
+            args = nemochonk_kind.engine_args({"args": model + ["--parallel", "3"], **cfg}, announce=False)
+            self.assertNotIn("--batch", args)
+            self.assertEqual(args.count("--parallel"), 1)
+            self.assertEqual(args[args.index("--parallel") + 1], value)
+        for flags in (["--gpus", "2"], ["--gpu-ids", "0,1"], ["--peer-pool"]):
+            with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, "one NVIDIA"):
+                nemochonk_kind.engine_args({"parallel": 2, "args": model + flags}, announce=False)
+        with self.assertRaisesRegex(ValueError, "between 1 and 4"):
+            nemochonk_kind.engine_args({"args": model + ["--batch", "two"]}, announce=False)
+
+    def test_concurrent_vision_has_no_speculative_history_reserve(self):
+        cfg = {"args": ["--model", "Ultra.strata"], "backend": "cuda",
+               "nemochonk_vision": "Vision.strata", "nemochonk_vision_device": "gpu"}
+        with mock.patch.object(nemochonk_kind, "_card_gib", return_value=48.0), \
+                mock.patch.object(nemochonk_kind, "_ram_now", return_value=(96, 85)):
+            single = nemochonk_kind.engine_args(cfg, announce=False)
+            batch = nemochonk_kind.engine_args(dict(cfg, parallel=3), announce=False)
+        self.assertIn("--vision", batch)
+        self.assertIn("--vram-gib", single)
+        self.assertNotIn("--vram-gib", batch)
 
     def test_parallel_is_explicit_and_skips_the_drafter(self):
         cfg = {"args": ["--model", "Ultra.strata"], "backend": "cuda", "nemochonk_dmtp5": "DMTP5.strata"}
