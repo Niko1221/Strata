@@ -6617,7 +6617,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         bool r16_live = false;
         static const int hc_upmix_check_env = [] { const char* e = std::getenv("STRATA_HC_UPMIX_CHECK"); return e ? std::atoi(e) : 0; }();
         const bool r16_ok = pf_r16() && m.R16 != nullptr && !gr_unfused() && !m.xn16_lo && !m.lo16_lo &&
-                            !m.mixed_bf_lo && !m.xn_f16 && !kva_approx && !kva.capture &&
+                            !m.mixed_bf_lo && !kva_approx && !kva.capture &&
                             hc_upmix_check_env <= 0 &&
                             strata::kernels::cvec().n_embd == 0
 #ifdef STRATA_WITH_LOOP
@@ -10893,7 +10893,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(__HIPCC__) || defined(STRATA_USE_HIP)
                         true;
 #else
-                        !xf16;
+                        true;
 #endif
                     if (!cv_fused && !m.xn16_lo && xf16_ok && !pf_hcdown() && pf_fuse_inject_mode() > 0 && T >= 64 && inj_alt != nullptr) {
                         const core::WeightRef* cand = need(vn, half == 0 ? "hc_ffn_inject.weight" : "hc_attn_inject.weight", err);
@@ -10998,14 +10998,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     wrote = gr_combine_f32_write_norm_rs_r16_inject(
                                         m.R16, m.Dm, m.slot_dev, m.w, m.shared, m.sg,
                                         inj_cur, HC, (const float*) wnn->data, (const uint16_t*) win->data, EPS,
-                                        m.grs, m.xn16, inj_alt, T, m.cs, ldx);
+                                        m.grs, m.xn16, inj_alt, T, m.cs, ldx, xf16);
                                     if (wrote) { std::swap(inj_cur, inj_alt); inj_ready = true; }
                                 }
                                 if (!wrote) {
                                     wrote = gr_combine_f32_write_norm_rs_r16(
                                         m.R16, m.Dm, m.slot_dev, m.w, m.shared, m.sg,
                                         inj_cur, HC, (const float*) wnn->data, EPS,
-                                        m.grs, m.xn16, T, m.cs, ldx);
+                                        m.grs, m.xn16, T, m.cs, ldx, xf16);
                                 }
                                 if (!wrote) moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, nullptr);
                             }
@@ -11018,12 +11018,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (!wrote && win && !(half == 1 && moe_combine_deferred)) {
                             wrote = gr_write_norm_rs_r16_inject(m.R16, m.bo, inj_cur, HC, (const float*) wnn->data,
                                                                 (const uint16_t*) win->data, EPS, m.grs, m.xn16, inj_alt,
-                                                                T, m.cs, ldx);
+                                                                T, m.cs, ldx, xf16);
                             if (wrote) { std::swap(inj_cur, inj_alt); inj_ready = true; }
                         }
                         if (!wrote) {
                             wrote = gr_write_norm_rs_r16(m.R16, m.bo, inj_cur, HC, (const float*) wnn->data, EPS,
-                                                         m.grs, m.xn16, T, m.cs, ldx);
+                                                         m.grs, m.xn16, T, m.cs, ldx, xf16);
                         }
                         if (!wrote) {
                             gr_write_r16(m.R16, m.bo, inj_cur, HC, T, m.cs);
