@@ -89432,6 +89432,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SCORES_THREAD_F16",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_select.cu",
+     "line": 4376,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-23",
+   "since": "",
+   "last_commit": "",
+   "last_date": "2026-12-26",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in packed-FP16 tiled prompt QSA block scorer for Wave32 HIP (64 queries x 32 key blocks per CTA)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SCORES_THREAD_TRACE",
    "backends": [
     "cuda-hip"

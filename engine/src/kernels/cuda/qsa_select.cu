@@ -5,7 +5,9 @@
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/sm75_series.hpp"
 #include <cuda_runtime.h>
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 #include <cuda_fp16.h>
+#endif
 #include "strata/core/nv8211.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/halo_env.hpp"
