@@ -165,7 +165,10 @@ inline size_t ink_elastic_expert_ram_cap(double ram_experts_gb, bool ssd_experts
 inline bool ink_elastic_allow_host_tier_dup(uint64_t raw_avail, size_t host_used, size_t vram_dup_bytes, int dev = 0) noexcept {
     const uint64_t avail = ink_elastic_avail_ram_bytes(raw_avail, dev);
     if (!ink_elastic_1m_enabled(dev)) {
-        return avail == 0 || avail > (uint64_t)(host_used + vram_dup_bytes) + (5ull << 30);
+        // The host expert arena is pageable (it may spill to the page file), so only the tier's duplicate
+        // copies must fit in real RAM. A 2 GiB margin keeps OS headroom on 16 GB machines; the older
+        // host_used + 5 GiB test never passed there, so the adaptive tier stayed off on small-RAM boxes.
+        return avail == 0 || avail > (uint64_t)vram_dup_bytes + (uint64_t)(2ull << 30);
     }
     // Keep at least 16 GiB headroom above (host_used + vram_dup_bytes) so 32 GB / 16 GB tiers keep RAM for Elastic KV!
     return avail > (uint64_t)(host_used + vram_dup_bytes) + (16ull << 30);

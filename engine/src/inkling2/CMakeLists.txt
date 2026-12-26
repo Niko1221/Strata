@@ -184,6 +184,7 @@ add_executable(strata-inkling
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_main.cpp
 )
 target_link_libraries(strata-inkling PRIVATE strata_inkling_core)
+target_compile_definitions(strata-inkling PRIVATE INKLING_VERSION="${PROJECT_VERSION}")
 if(STRATA_INK_EXPERIMENTAL_FV51)
   target_compile_definitions(strata-inkling PRIVATE STRATA_INK_EXPERIMENTAL_FV51=1)
 endif()
