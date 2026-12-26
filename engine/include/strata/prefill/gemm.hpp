@@ -94,6 +94,12 @@ public:
     void set_f16_io(bool on) { f16_io_ = on; }
     /// Disable MXFP8 weight-pointer caching for the next bf16() call when W points to a reused scratch buffer.
     void set_bf16_nocache(bool nocache) { mxfp8_nocache_ = nocache; }
+
+    /// gfx906 (STRATA_GFX906_DENSE_W8): the next product's weight stays where it is for the engine's life, so its int8 form may
+    /// be kept in VRAM (set and cleared by the projection wrappers); no effect elsewhere.
+    void keep_w(bool on) { keep_w_ = on; }
+    /// gfx906: 1 = the next product's X is read again, unchanged, by a later product called under share_x(2); 0 = neither.
+    void share_x(int s) { share_x_ = s; }
     /// Blackwell MXFP8 BF16-weight GEMM consuming pre-quantized (X_fp8, X_sf) from a fused producer (returns false if unavailable).
     /// Contract: X_fp8 must be allocated and zero-padded to ((T + 15) & ~15) * K bytes; X_sf to ((T + 127) & ~127) * (((K/32)+3)&~3) bytes.
     bool bf16_mxfp8_prequant(const uint8_t* X_fp8, const uint8_t* X_sf, const uint16_t* W, float* Y,
@@ -221,6 +227,21 @@ private:
     void* mmq_ctx_ = nullptr;
     void* mmq_buf_ = nullptr;
     bool mmq_failed_ = false;
+    // STRATA_GFX906_DENSE_W8 (gemm.cu, gfx906_prep.hip.h): the int8 weights kept in VRAM (in arenas; freed with the Gemm)
+    // and the int8 activations two products share
+    struct G906W8Entry { const void* p; int type; int64_t n, k; void* d; };   // type -1: BF16
+    void* g906_buf_ = nullptr;
+    size_t g906_bytes_ = 0;
+    std::vector<G906W8Entry> g906_w8_;
+    std::vector<void*> g906_arenas_;
+    int64_t g906_arena_off_ = 0, g906_arena_size_ = 0, g906_w8_used_ = 0, g906_w8_left_ = -1;   // left -1: env not read yet
+    void* g906_xk_ = nullptr;
+    size_t g906_xk_bytes_ = 0;
+    const void* g906_xk_src_ = nullptr;
+    int64_t g906_xk_t_ = 0, g906_xk_k_ = 0;
+    bool keep_w_ = false;
+    int share_x_ = 0;
+    bool gfx906_prep(const uint16_t* X, bool x_bf16, int type, const void* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy);
     /// Y = X . W^T with FP16 out, written into Y's own rows and widened there (no buffer): prompt_f16() only.
     void f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy);
     bool mxfp8_nocache_ = false;

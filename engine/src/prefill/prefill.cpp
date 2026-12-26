@@ -4860,7 +4860,13 @@ bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y
                  std::string& err, int64_t ldy = 0, int64_t ldx = 0, const uint16_t* X_bf16 = nullptr) {
     if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
     const bool ct = g_cold.begin();
+#if defined(STRATA_HIP_GFX906)
+    gm.keep_w(true);   // gfx906 DENSE_W8: the weight may keep its int8 form in VRAM
+#endif
     gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx, X_bf16);
+#if defined(STRATA_HIP_GFX906)
+    gm.keep_w(false);
+#endif
     if (ct) g_cold.end("native", name, T, w->ne1, w->ne0);
     return true;
 }
@@ -4900,7 +4906,13 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
     // never key the MXFP8 weight cache by a transient scratch address across layers.
     const bool transient_w = (w->hc_q8 != nullptr || w->q8_scale != nullptr);
     gm.set_bf16_nocache(transient_w);
+#if defined(STRATA_HIP_GFX906)
+    gm.keep_w(!transient_w);   // gfx906 DENSE_W8: the weight may keep its int8 form in VRAM
+#endif
     gm.bf16(X, wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, 0.0f, ldx, x_f16);
+#if defined(STRATA_HIP_GFX906)
+    gm.keep_w(false);
+#endif
     if (ct) g_cold.end("bf16", name, T, w->ne1, w->ne0);
     if (X_lo) gm.bf16(X_lo, wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, 1.0f);
     if (transient_w) gm.set_bf16_nocache(false);
@@ -6522,7 +6534,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
 #endif
                 if (!hdown_silu) {
+#if defined(STRATA_HIP_GFX906)
+                    m.gemm.share_x(1);   // down and inject read the same xn16 (gfx906 DENSE_W8: one int8 copy)
+#endif
                     if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+#if defined(STRATA_HIP_GFX906)
+                    m.gemm.share_x(0);
+#endif
                     gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                 }
                 pt.mark(kPfHcUp, cs);
@@ -6652,7 +6670,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     inj_ready = status == Gemm::Inject::ready;
                 }
 #endif
+#if defined(STRATA_HIP_GFX906)
+                m.gemm.share_x(2);   // reads the int8 copy the down product above made (gfx906 DENSE_W8)
+#endif
                 if (!hcd && !inj_ready && !bf16_proj(m.gemm, wi, m.xn16, inj_cur, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+#if defined(STRATA_HIP_GFX906)
+                m.gemm.share_x(0);
+#endif
                 inj_ready = false;
                 pt.mark(kPfHcMix, cs);
                 if (upmixed) {
