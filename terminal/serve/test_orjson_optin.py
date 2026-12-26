@@ -118,6 +118,61 @@ class OrjsonOptInTests(unittest.TestCase):
             self.assertEqual(json.loads(nan_bytes), {"x": None, "y": None})
             # Non-str dict keys succeed via OPT_NON_STR_KEYS.
             self.assertEqual(base._json_loads(base._json_dumps_bytes({1: "one"})), {"1": "one"})
+            # Integers outside [-2**63, 2**64 - 1] keep exact int precision on both loads and dumps.
+            for big in (2**64, 10**25 + 7, -(2**63) - 1, 10**400):
+                raw_s = f'{{"n":{big}}}'
+                raw_b = raw_s.encode("utf-8")
+                for src in (raw_s, raw_b, bytearray(raw_b), memoryview(raw_b)):
+                    parsed = base._json_loads(src)
+                    self.assertEqual(parsed, {"n": big})
+                    self.assertIs(type(parsed["n"]), int)
+                self.assertEqual(base._json_loads(str(big)), big)
+                self.assertIs(type(base._json_loads(str(big))), int)
+                self.assertEqual(json.loads(base._json_dumps_bytes({"n": big})), {"n": big})
+                self.assertEqual(json.loads(base._json_dumps_str({"n": big})), {"n": big})
+            # In-range 64-bit boundaries stay exact int; non-contiguous memoryview falls back cleanly.
+            for edge in (-(2**63), 2**63 - 1, 2**63, 2**64 - 1):
+                parsed = base._json_loads(f'{{"n":{edge}}}')
+                self.assertEqual(parsed, {"n": edge})
+                self.assertIs(type(parsed["n"]), int)
+            self.assertEqual(base._json_loads(memoryview(b'{x"xax"x:x1x}')[::2]), {"a": 1})
+
+    def test_large_integers_fall_back_to_stdlib_even_with_fake_orjson(self):
+        from serve import frontend
+
+        calls: list[str] = []
+
+        class FloatWideningOrjson:
+            OPT_NON_STR_KEYS = 1
+            OPT_PASSTHROUGH_DATACLASS = 2
+
+            @staticmethod
+            def loads(data):
+                calls.append("loads")
+                if isinstance(data, memoryview) and not data.c_contiguous:
+                    raise TypeError("non-contiguous memoryview")
+                text = bytes(data).decode("utf-8") if not isinstance(data, str) else data
+                if "12345678901234567890" in text:
+                    return {"id": "12345678901234567890"}
+                return {"n": 1e25} if "10000000000000000000000007" in text else {"n": -9223372036854775808.0}
+
+        with self._env("1"), mock.patch.object(base, "_ORJSON", FloatWideningOrjson):
+            for big in (10**25 + 7, -(2**63) - 1):
+                raw_s = f'{{"n":{big}}}'
+                raw_b = raw_s.encode("utf-8")
+                for src in (raw_s, raw_b, bytearray(raw_b), memoryview(raw_b)):
+                    parsed = base._json_loads(src)
+                    self.assertEqual(parsed, {"n": big})
+                    self.assertIs(type(parsed["n"]), int)
+            # Non-contiguous memoryview falls back cleanly instead of raising TypeError.
+            self.assertEqual(base._json_loads(memoryview(b'{x"xax"x:x1x}')[::2]), {"a": 1})
+            # Long digit strings do not trigger stdlib fallback.
+            self.assertEqual(base._json_loads('{"id":"12345678901234567890"}'), {"id": "12345678901234567890"})
+            # Tool argument coercion stays on stdlib json so exact integer precision holds.
+            val = frontend.coerce_value(str(10**25 + 7), {"type": "integer"})
+            self.assertEqual(val, 10**25 + 7)
+            self.assertIs(type(val), int)
+        self.assertGreaterEqual(len(calls), 9)
 
     def test_prompt_made_keeps_ascii_safe_for_lone_surrogates_and_default_decode(self):
         import base64

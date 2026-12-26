@@ -33,8 +33,6 @@ import jinja2
 import jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-from serve.server_parts.base import _json_loads
-
 LOGGER = logging.getLogger(__name__)
 
 
@@ -822,7 +820,7 @@ def _object_list(value, name: str) -> list[dict]:
         return []
     if isinstance(value, str):
         try:
-            value = _json_loads(value)
+            value = json.loads(value)
         except ValueError:
             raise ValueError(f"{name} must be a list of objects (a string was sent that is not JSON)") from None
     if not isinstance(value, list) or not all(isinstance(m, dict) for m in value):
@@ -923,7 +921,7 @@ def tool_arguments(raw, declared=None) -> dict:
         return raw
     if isinstance(raw, str):
         try:
-            value = _json_loads(raw)
+            value = json.loads(raw)
         except ValueError:
             if declared is None or "arguments" not in declared:
                 cut = cut_arguments(raw)
@@ -2017,7 +2015,7 @@ def json_tool_call(body: str, schemas: dict) -> ToolCall | None:
         body = body[m.end():].rstrip()
         body = body[:-3] if body.endswith("```") else body
     try:
-        obj = _json_loads(body)
+        obj = json.loads(body)
     except ValueError:
         return None
     if not isinstance(obj, dict) or not isinstance(obj.get("name"), str) or obj["name"] not in schemas:
@@ -2025,7 +2023,7 @@ def json_tool_call(body: str, schemas: dict) -> ToolCall | None:
     args = obj.get("arguments", obj.get("parameters", {}))
     if isinstance(args, str):
         try:
-            args = _json_loads(args)
+            args = json.loads(args)
         except ValueError:
             return None
     if args is None:
@@ -2105,7 +2103,7 @@ class _Lenient:
         self.i = m.end()
         if m.group() in self._WORDS:
             return self._WORDS[m.group()]
-        return _json_loads(m.group())            # a number, or ValueError
+        return json.loads(m.group())            # a number, or ValueError
 
     def obj(self, depth: int):
         self.i += 1
@@ -2250,7 +2248,7 @@ def coerce_value(value: str, declared, notes: list | None = None):
     if declared is not None and not _declares(declared, "string") and (not s or s.lower() in ("null", "none")):
         return None if _declares(declared, "null") else _SKIP
     try:
-        v = _json_loads(value)
+        v = json.loads(value)
     except ValueError:
         if not _declares(declared, "string"):
             # Python-form numbers JSON refuses (+10, 010, .5) are the declared integer / number
@@ -2271,7 +2269,7 @@ def coerce_value(value: str, declared, notes: list | None = None):
         return v
     if isinstance(v, str) and (_declares(declared, "array") or _declares(declared, "object")) and v.lstrip().startswith(("[", "{")):
         try:
-            return _json_loads(v)
+            return json.loads(v)
         except ValueError:
             return coerce_value(v, declared, notes)
     return v

@@ -20,6 +20,8 @@ _ORJSON_OPTS = (
     else 0
 )
 _TRUE_ENV = frozenset(("1", "on", "true", "yes"))
+_ORJSON_I64_MIN_F = -9223372036854775808.0   # -2**63 (exact IEEE 754 binary64)
+_ORJSON_U64_OVER_F = 18446744073709551616.0  #  2**64 (exact IEEE 754 binary64)
 
 
 def _orjson_enabled() -> bool:
@@ -30,13 +32,43 @@ def _orjson_enabled() -> bool:
     return raw is not None and raw.strip().lower() in _TRUE_ENV
 
 
+def _has_out_of_range_float(obj) -> bool:
+    """True if obj holds a float at/beyond [-2**63, 2**64), where orjson silently widens >64-bit ints."""
+    lo, hi = _ORJSON_I64_MIN_F, _ORJSON_U64_OVER_F
+    stack = [obj]
+    pop, append = stack.pop, stack.append
+    while stack:
+        cur = pop()
+        tc = type(cur)
+        if tc is dict:
+            for v in cur.values():
+                tv = type(v)
+                if tv is dict or tv is list:
+                    append(v)
+                elif tv is float and (v <= lo or v >= hi):
+                    return True
+        elif tc is list:
+            for v in cur:
+                tv = type(v)
+                if tv is dict or tv is list:
+                    append(v)
+                elif tv is float and (v <= lo or v >= hi):
+                    return True
+        elif tc is float and (cur <= lo or cur >= hi):
+            return True
+    return False
+
+
 def _json_loads(data):
     """Parse UTF-8 JSON bytes/str via orjson when opted in, falling back to stdlib json."""
     if _orjson_enabled():
         try:
-            return _ORJSON.loads(data)
-        except ValueError:
+            parsed = _ORJSON.loads(data)
+        except (ValueError, TypeError):
             pass
+        else:
+            if not _has_out_of_range_float(parsed):
+                return parsed
     if isinstance(data, memoryview):
         data = bytes(data)
     return json.loads(data)
