@@ -2985,22 +2985,30 @@ void Engine::setup_experts() {
                 const double win_pin_cap = avail_gib >= 36.0 ? 22.0 : 14.0;
                 if (ram_budget_gib > win_pin_cap) ram_budget_gib = win_pin_cap;
             }
-#elif defined(STRATA_USE_HIP)
-            // Linux AMDGPU/TTM limits total pinned GTT pages via /sys/module/ttm/parameters/pages_limit (4 KiB pages).
-            // Cap auto pinned RAM to 85% of that limit so hipHostMalloc never stalls on Linux AMD hosts (overflow uses pageable RAM).
-            {
-                std::ifstream tf("/sys/module/ttm/parameters/pages_limit");
-                uint64_t pages = 0;
-                if (tf >> pages && pages > 0 && pages < (1ull << 48)) {
-                    const double ttm_cap_gib = 0.85 * (double)pages * 4096.0 / 1073741824.0;
-                    if (ram_budget_gib > ttm_cap_gib) {
-                        std::fprintf(stderr, "[ncx] Linux HIP TTM pages_limit: capping auto pinned RAM %.2f -> %.2f GiB\n", ram_budget_gib, ttm_cap_gib);
-                        ram_budget_gib = ttm_cap_gib;
-                    }
-                }
-            }
 #endif
         }
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+        // Linux AMDGPU/TTM limits total pinned GTT pages via /sys/module/ttm/parameters/pages_limit (4 KiB pages).
+        // Always cap pinned RAM to 85% of that limit (even when --ram-gib is passed by serve.server) so hipHostMalloc
+        // never thrashes swap/compaction for minutes; the remaining experts spill cleanly into the pageable RAM tier.
+        const char* no_ttm_env = std::getenv("NCX_NO_TTM_CAP");
+        const bool no_ttm_cap = no_ttm_env != nullptr && no_ttm_env[0] != '\0' &&
+            std::strcmp(no_ttm_env, "0") != 0 &&
+            std::strcmp(no_ttm_env, "false") != 0 &&
+            std::strcmp(no_ttm_env, "FALSE") != 0 &&
+            std::strcmp(no_ttm_env, "False") != 0;
+        if (ram_budget_gib > 0.0 && !no_ttm_cap) {
+            std::ifstream tf("/sys/module/ttm/parameters/pages_limit");
+            uint64_t pages = 0;
+            if (tf >> pages && pages > 0 && pages < (1ull << 48)) {
+                const double ttm_cap_gib = 0.85 * (double)pages * 4096.0 / 1073741824.0;
+                if (ram_budget_gib > ttm_cap_gib) {
+                    std::fprintf(stderr, "[ncx] Linux HIP TTM pages_limit: capping pinned RAM %.2f -> %.2f GiB\n", ram_budget_gib, ttm_cap_gib);
+                    ram_budget_gib = ttm_cap_gib;
+                }
+            }
+        }
+#endif
         uint64_t budget = (uint64_t)(ram_budget_gib * 1073741824.0);
         if (budget > 0) {
             // Back off cleanly if cudaHostAlloc / cudaMallocHost fails at the initial budget (e.g. OS pin ceiling / RLIMIT_MEMLOCK).
