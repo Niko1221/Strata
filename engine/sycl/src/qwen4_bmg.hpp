@@ -50,6 +50,13 @@ inline std::atomic<bool> resident_serving{false};
 inline bool resident() {
     return resident_serving.load(std::memory_order_relaxed);
 }
+// Q4S can use the dense kernels on one BMG device while the host still
+// plans nonresident experts. This does not enable resident-only routing.
+inline std::atomic<bool> partial_q4s_serving{false};
+inline std::atomic<uint64_t> q4s_workspace_epoch{0};
+inline bool partial_q4s() {
+    return partial_q4s_serving.load(std::memory_order_relaxed);
+}
 inline bool prompt_xmx() {
 #ifdef STRATA_XMX_SG16
     static const bool enabled = [] {
@@ -73,7 +80,7 @@ inline bool qsa() {
         const char* value = std::getenv("STRATA_SYCL_QWEN4_QSA");
         return !value || value[0] != '0';
     }();
-    return enabled && resident();
+    return enabled && (resident() || partial_q4s());
 }
 inline bool dense_gdn() {
     static const bool enabled = [] {

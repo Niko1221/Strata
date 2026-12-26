@@ -78,6 +78,22 @@ a fixed VRAM budget and respects `STRATA_PREFILL_EQUAL=1`, `--prefill-borrow` an
 preserves the loan's grouping and precision choices, including the exact reduction for CPU-assigned rows.
 An explicit change to the cache policy or chunk size can still change a greedy reply.
 
+## Native Qwen4 with a partial expert cache on Battlemage
+
+Build the SYCL engine with `STRATA_GEOMETRY=q4_lite`, Q4S enabled and `STRATA_SYCL_AOT=bmg-g21`
+or `bmg-g31` for your card. Set `STRATA_SYCL_Q4S_PARTIAL=1` before starting the engine in
+`--serve` mode. This needs one Battlemage GPU, one request slot, a fixed expert cache budget
+and native S_K experts. Check for `Q4S partial serving active` in the log. The CPU handles
+cache misses. Unset the variable and restart to use the regular path.
+
+Use `--aux-cpus auto` to return borrowed slots through the prompt stager. Verification
+waits for all those copies. Only adaptive swaps can overlap verification, which waits on
+one layer at a time. Check for `Q4S layer refill active` when this overlap is available.
+
+With AVX2, compatible Compact v3 weights, `--spec 2` and `--suffix-draft 0`, the prompt and
+verifier can share packed expert panels. Check for `Q4S panel layout active`. Incompatible
+records keep their original layout.
+
 ## Quick start
 
 On Ubuntu 24.04 or newer, with Intel's GPU driver installed (`ls /dev/dri` shows a `renderD128`; see

@@ -24,6 +24,8 @@
 #include <future>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace strata::core { class PeerExperts; }
 namespace strata::kernels::cpu { class ExpertPool; }
@@ -208,8 +210,21 @@ public:
     /// True if a lent ExpertCache slot spanning `[rel_lo, rel_hi)` bytes from the borrowed base was written during
     /// prefill and must be restored from host RAM/source; false guarantees the slot is 100% untouched (zero-copy restore).
     bool borrow_slot_touched(uint64_t rel_lo, uint64_t rel_hi) const;
+#if defined(STRATA_HAVE_Q4S) && defined(STRATA_XMX_SG16)
+    // Reuse the prompt stager after idle(). If handled stays false the caller
+    // issues the original slot copies. A failure can leave some slots written.
+    bool refill_q4s(core::ExpertCache& cache, int32_t first,
+                    const std::vector<std::pair<int32_t, int32_t>>& lent, bool& handled, std::string& err,
+                    bool touched_only = true, bool overlap = false,
+                    int32_t* device_map = nullptr, const int32_t* next_map = nullptr);
+    bool wait_q4s_layer(int64_t layer) const;
+    void finish_q4s_refill();
+#endif
     /// Clear touched-slot tracking after `refill()` has finished restoring all dirty lent slots.
     void reset_borrow_tracking();
+#if defined(STRATA_HAVE_Q4S) && defined(STRATA_XMX_SG16)
+    void begin_q4s_loan(int32_t first);
+#endif
     /// Highest staging slot index + 1 written since last reset (for diagnostics/telemetry).
     int pp_stg_used_hi() const;
 

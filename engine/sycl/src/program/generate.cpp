@@ -84,6 +84,10 @@ namespace strata::prefill { void set_nonresident_share(double share); }   // SYC
 #include "strata/kernels/kv_q4.hpp"
 #include "../bmg_window_session.hpp"
 #include "../qwen4_bmg.hpp"
+#ifdef STRATA_Q4S_BMG_AOT
+#include "../q4s_bmg_pack.hpp"
+#include "strata/kernels/q4s_expert_sycl.hpp"
+#endif
 #include "b60_mtp_q8_cache.hpp"
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/split_rules.hpp"
@@ -372,8 +376,19 @@ static const char* pipe_dbg_env(const char* name) {
     return on ? std::getenv(name) : nullptr;
 }
 
+#ifdef STRATA_Q4S_BMG_AOT
+static bool partial_q4s_requested() {
+    const char* flag = std::getenv("STRATA_SYCL_Q4S_PARTIAL");
+    if (!flag || std::strcmp(flag, "1") != 0 || !strata::kernels::cpu::expert_layout().sk) return false;
+    try {
+        return strata::qwen4_bmg::verify(dpct::get_in_order_queue().get_device());
+    } catch (const sycl::exception&) {
+        return false;
+    }
+}
+#endif
+
 // The Qwen4 Battlemage resident paths are measured on GGUF experts from a native pack.
-// Other expert formats, including .strata Q4S, keep the default prompt and serving paths.
 static bool qwen4_gguf_experts() {
     const auto& layout = strata::kernels::cpu::expert_layout();
 #if defined(STRATA_HAVE_Q4S)
@@ -1141,6 +1156,15 @@ bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) 
 
 /// The pool's adapter plus the wall-clock it spent, so the report can say how much of the token was the CPU.
 struct Drive {
+#if defined(STRATA_HAVE_Q4S) && defined(STRATA_Q4S_BMG_AOT) && defined(STRATA_XMX_SG16)
+    // The serial Q4S graph consumes each layer only after drive_pool_multi publishes its plan.
+    strata::prefill::Prefill* layer_refill = nullptr;
+    void drain_refill() {
+        if (!layer_refill) return;
+        layer_refill->finish_q4s_refill();
+        layer_refill = nullptr;
+    }
+#endif
     strata::core::ExpertDispatch d;
     double cpu_ms = 0;
     int64_t calls = 0;
@@ -1185,6 +1209,13 @@ void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t 
                       int64_t layer) {
     Drive* t = (Drive*) user;
     t->d.layers = layer;
+#if defined(STRATA_HAVE_Q4S) && defined(STRATA_Q4S_BMG_AOT) && defined(STRATA_XMX_SG16)
+    if (t->layer_refill && !t->layer_refill->wait_q4s_layer(layer)) {
+        t->d.failed = true;
+        t->d.fail = "Q4S refill timed out";
+        return;
+    }
+#endif
     const Clock::time_point a = Clock::now();
     strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out);
     t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
@@ -8095,6 +8126,44 @@ int main(int argc, char **argv) try {
             !host_res.empty() && std::all_of(host_res.begin(), host_res.end(), [](int32_t slot) { return slot >= 0; }) &&
             strata::qwen4_bmg::verify(dpct::get_in_order_queue().get_device());
         strata::qwen4_bmg::resident_serving.store(resident_bmg, std::memory_order_relaxed);
+#ifdef STRATA_Q4S_BMG_AOT
+        const bool partial_q4s = !multi_gpu && !o.batch && !o.vram_elastic && d_res &&
+            g.n_layers == 40 && g.n_embd == 2048 && g.n_expert == 256 && g.n_ff == 512 &&
+            g.n_expert_used == 8 && srcp == &q4s_src && host_res.size() == size_t(g.n_layers * g.n_expert) &&
+            partial_q4s_requested() &&
+            std::any_of(host_res.begin(), host_res.end(), [](int32_t slot) { return slot < 0; });
+        strata::qwen4_bmg::partial_q4s_serving.store(partial_q4s, std::memory_order_relaxed);
+        strata::kernels::cpu::q4s_use_short_rows(partial_q4s);
+        // A cached panel can reach either the grouped prompt or the one- and
+        // two-row trunk verifier. Exclude wider windows and alternate readers.
+        if (partial_q4s && o.spec == 2 && !o.spec_split && !o.suffix_draft && !o.lookup_chain &&
+            !o.no_prefill_borrow && !o.pipeline_windows && !peer.valid() && !remote_opt && !o.adapt_async &&
+            ss.q4s_loan_cut < 0 && strata::kernels::cpu::cpu_avx2_ok() &&
+            !std::getenv("STRATA_Q4S_DEC_SG16") && !std::getenv("STRATA_Q4S_EXACT") &&
+            !std::getenv("STRATA_Q4_ARCH_EXACT") && !std::getenv("STRATA_Q4S_XMX") &&
+            !std::getenv("STRATA_Q4S_XMX_MIN") && !std::getenv("STRATA_Q4S_GRF") &&
+            !std::getenv("STRATA_Q4S_XMX_1PASS") && !std::getenv("STRATA_DBG_NAN")) {
+            const auto& meta = strata::kernels::cpu::expert_layout().q4s_meta;
+            if (meta.size() == host_res.size() && std::all_of(meta.begin(), meta.end(), [](const auto& entry) {
+                    return strata::kernels::q4s_bmg::supports_panels(entry);
+                })) {
+                std::vector<const uint8_t*> slots;
+                std::vector<uint8_t> seen(xcache.slots());
+                for (const int32_t slot : host_res) {
+                    if (slot < 0 || slot >= xcache.slots() || seen[slot]) continue;
+                    if (const auto* addr = xcache.device_slot(slot)) slots.push_back(addr);
+                    seen[slot] = 1;
+                }
+                if (strata::kernels::q4s_prepare_panel_cache(dpct::get_in_order_queue(), slots.data(), int(slots.size())))
+                    std::fprintf(stderr, "strata: Q4S panel layout active (%zu trunk slots)\n", slots.size());
+            }
+        }
+        if (partial_q4s && !o.no_prefill_borrow && o.pipeline_windows == 0 &&
+            !peer.valid() && !remote_opt && native_embed.map_for_prefill())
+            std::fprintf(stderr, "strata: Q4S mapped embedding, %llu MiB for prefill\n",
+                         (unsigned long long)(native_embed.bytes() >> 20));
+        if (partial_q4s) std::fputs("strata: Q4S partial serving active\n", stderr);
+#endif
         if (resident_bmg)
             std::fprintf(stderr, "strata: Qwen4 Battlemage resident serving (%zu expert slots)\n", host_res.size());
         if (o.spec < 2 || o.prefill_chunk <= 0 ||
@@ -9839,8 +9908,11 @@ int main(int argc, char **argv) try {
           std::exit(1);
         }
         };
-        auto apply_pending = [&](bool wait) {
+        auto apply_pending = [&](bool wait, [[maybe_unused]] bool for_window = false) {
             try {
+#if defined(STRATA_HAVE_Q4S) && defined(STRATA_Q4S_BMG_AOT) && defined(STRATA_XMX_SG16)
+            if (!for_window) drive.drain_refill();
+#endif
         if (peer.valid()) peer.apply_pending(wait);
             if (pending.empty()) return;
             if (wait) adapt_ev->wait_and_throw();
@@ -9864,6 +9936,10 @@ int main(int argc, char **argv) try {
             }
             pending.clear();
             pending_age = 0;
+#if defined(STRATA_HAVE_Q4S) && defined(STRATA_Q4S_BMG_AOT) && defined(STRATA_XMX_SG16)
+            // The copy queue already uploaded the matching map before staging these weights.
+            if (drive.layer_refill) return;
+#endif
             res_upload();
         }
         catch (sycl::exception const &exc) {
@@ -9883,7 +9959,7 @@ int main(int argc, char **argv) try {
             return snap;
         };
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
-        auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
+        auto adapt = [&](const std::vector<float>& usage_snap, [[maybe_unused]] bool staged = false) -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
             if (remote_opt && !remote_opt->adapt(usage_snap, host_res, pending, o.adapt_swaps, *srcp)) return false;
             struct Swap { float gain; int32_t layer, in, out; };
@@ -10003,6 +10079,48 @@ int main(int argc, char **argv) try {
                 adapt_fence();
             }
             bool main_live = false;
+#if defined(STRATA_HAVE_Q4S) && defined(STRATA_Q4S_BMG_AOT) && defined(STRATA_XMX_SG16)
+            if (staged && !swaps.empty() && !adapt_fence && !peer.valid() && !remote_opt &&
+                !multi_gpu && srcp == &q4s_src && strata::qwen4_bmg::partial_q4s() && !pin_blobs_on()) {
+                std::vector<std::pair<int32_t, int32_t>> moves;
+                moves.reserve(swaps.size());
+                for (const auto& s : swaps) {
+                    const auto out = size_t(s.layer) * g.n_expert + s.out;
+                    moves.emplace_back(int32_t(s.layer * g.n_expert + s.in), host_res[out]);
+                }
+                bool handled = false;
+                std::string perr;
+                const bool overlap = ver.q4s_host_plan() && adapt_lag() == 1 &&
+                    !o.spec_split && win_pool_fn == &drive_pool_multi && d_res && o.pipeline_windows == 0;
+                if (overlap) std::sort(moves.begin(), moves.end());
+                // The prior verifier finished before this thread started. Commit and
+                // the separate MTP model do not consult the verifier's slot table.
+                std::vector<int32_t> q4s_next_map;
+                if (overlap) {
+                    q4s_next_map = host_res;
+                    for (const auto& s : swaps)
+                        q4s_next_map[size_t(s.layer) * g.n_expert + s.out] = strata::core::kNotResident;
+                    for (const auto& [id, slot] : moves) q4s_next_map[size_t(id)] = slot;
+                }
+                if (!sp.refill_q4s(xcache, 0, moves, handled, perr, false, overlap,
+                                   overlap ? d_res : nullptr, overlap ? q4s_next_map.data() : nullptr)) {
+                    std::fprintf(stderr, "strata: adaptive Q4S refill failed: %s\n", perr.c_str());
+                    return false;
+                }
+                if (handled) {
+                    if (overlap) drive.layer_refill = &sp;
+                    for (auto& s : swaps) {
+                        host_res[size_t(s.layer) * g.n_expert + s.out] = strata::core::kNotResident;
+                        srcp->prefetch(s.layer, s.out);
+                    }
+                    pending = std::move(moves);
+                    dpct::sync_barrier(adapt_ev, adapt_stream);
+                    static std::once_flag first;
+                    std::call_once(first, [] { std::fputs("strata: Q4S staged adaptive refill active\n", stderr); });
+                    return true;
+                }
+            }
+#endif
             // STRATA_DMA_BATCH (F12): the main device's copies as one cudaMemcpyBatchAsync (mode 0: one each)
             const int dma_mode = multi_gpu ? 0 : strata::core::dma_batch_mode();
             std::vector<void*> cp_dst;
@@ -10564,6 +10682,8 @@ int main(int argc, char **argv) try {
             std::fflush(stderr);
         };
 #ifdef STRATA_Q4S_BMG_AOT
+        if (strata::qwen4_bmg::partial_q4s())
+            ver.prepare_workspace_hc(native_embed.prefill_buffer(), native_embed.bytes());
         if (o.no_prefill_borrow && !o.batch && !multi_gpu && !o.vram_elastic &&
             xcache.slots() >= g.n_layers * g.n_expert && strata::kernels::cpu::expert_layout().sk) {
             const size_t free = strata::core::device_free_bytes();
@@ -12867,6 +12987,19 @@ int main(int argc, char **argv) try {
                 tr("refill start", (long long) p.lent.size());
                 const strata::core::OnDevice on(p.dev);
                 if (p.sp != nullptr && !p.sp->idle(e)) return false;
+#if defined(STRATA_Q4S_BMG_AOT) && defined(STRATA_XMX_SG16)
+                // With the helpers off the host core, reuse the idle prompt stager.
+                // It drains all copies before we restore the host residency table.
+                if (strata::qwen4_bmg::partial_q4s() && strata::aux_cpus::enabled() &&
+                    p.sp && p.cache && p.first_now >= 0 && srcp == &q4s_src && !refill_blocking()) {
+                    bool handled = false;
+                    if (!p.sp->refill_q4s(*p.cache, p.first_now, p.lent, handled, e)) return false;
+                    if (handled) {
+                        for (const auto& [i, slot] : p.lent) host_res[size_t(i)] = slot;
+                        return true;
+                    }
+                }
+#endif
                 const uint8_t* const base_ptr = (p.cache != nullptr && p.first_now >= 0) ? p.cache->device_slot(p.first_now) : nullptr;
                 size_t queued = 0;
                 int64_t n_skipped = 0;
@@ -12999,7 +13132,11 @@ int main(int argc, char **argv) try {
                         if (!p.sp->relayout(want, p.cache->device_slot(first), part_bytes(p, first), e)) return false;
                         p.first_now = first;
                     }
+#if defined(STRATA_HAVE_Q4S) && defined(STRATA_XMX_SG16)
+                    if (p.sp != nullptr) p.sp->begin_q4s_loan(first);
+#else
                     if (p.sp != nullptr) p.sp->reset_borrow_tracking();
+#endif
                     for (int64_t l = p.lb; l < p.le; ++l)              // THIS participant's layers only
                         for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                             const size_t i = (size_t) (l * g.n_expert + ex);
@@ -14239,6 +14376,10 @@ int main(int argc, char **argv) try {
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 return true;
             };
+            // Reuse the prompt stager only when the next window waits for the same
+            // swaps. Leave speculative pipeline, peer and asynchronous promotion alone.
+            const bool stage_refill = !adapt_nowait() &&
+                !strata::core::async_promo::zero_stall_env_on(std::getenv("STRATA_ADAPT_ZERO_STALL"));
             while (!pl_ran && !cancelled && produced_n < max_new) {
                 bool dfr_lookup = false;
                 int dfr_T = 0, dfr_match = 0;
@@ -14312,7 +14453,7 @@ int main(int argc, char **argv) try {
                 // expert ran on the GPU or the CPU (they round differently) depended on the copy's timing
                 // (STRATA_ADAPT_NOWAIT=1: 0.1.37's non-blocking query, the A/B)
                 if (adapt_nowait() || strata::core::async_promo::zero_stall_env_on(std::getenv("STRATA_ADAPT_ZERO_STALL"))) apply_pending(false);
-                else if (pending.empty() || ++pending_age >= adapt_lag()) apply_pending(true);
+                else if (pending.empty() || ++pending_age >= adapt_lag()) apply_pending(true, true);
                 if (!adapt_tick(false)) {   // --adapt-async: the round in flight moves on a step when it can
                     std::printf("ERR an adaptive refill failed\n");
                     return 1;
@@ -14369,6 +14510,9 @@ int main(int argc, char **argv) try {
                     ++t2_rej[a];
                     if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
                 }
+#if defined(STRATA_HAVE_Q4S) && defined(STRATA_Q4S_BMG_AOT) && defined(STRATA_XMX_SG16)
+                drive.drain_refill();
+#endif
                 const Clock::time_point tw1 = Clock::now();
                 verify_trace.finish();
                 strata::workload_trace::Scope commit_trace("decode.commit_emit", nullptr, T);
@@ -14377,7 +14521,7 @@ int main(int argc, char **argv) try {
                 if (!drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_every) == 0) {
                     auto usnap = snapshot_usage();
                     if (sycl_mirror_adapt()) adapt_ok = adapt(usnap);
-                    else adapt_thr = std::thread([&, u = std::move(usnap)] { adapt_ok = adapt(u); });
+                    else adapt_thr = std::thread([&, u = std::move(usnap)] { adapt_ok = adapt(u, stage_refill); });
                 }
                 if (sycl_mirror_adapt() && !adapt_ok) { std::printf("ERR SYCL mirror adaptive exchange failed\n"); return 1; }
                 if (!ver.commit(a + 1, err)) {
@@ -14519,6 +14663,9 @@ int main(int argc, char **argv) try {
                 x = outv[(size_t) a];
                 p += a + 1;
             }
+#if defined(STRATA_HAVE_Q4S) && defined(STRATA_Q4S_BMG_AOT) && defined(STRATA_XMX_SG16)
+            drive.drain_refill();
+#endif
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
             decode_trace.finish();
             // the last commit (set_commit_async): the session is complete before anything reads or copies it

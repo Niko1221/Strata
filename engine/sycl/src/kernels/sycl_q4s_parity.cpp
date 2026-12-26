@@ -22,10 +22,20 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/q4s_expert_sycl.hpp"
 #ifdef STRATA_Q4S_BMG_AOT
+#include "../core/q4s_hc_workspace.hpp"
+#include "strata/core/layout.hpp"
+#include "strata/core/verify.hpp"
+#include "../q4s_bmg_pack.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
+#include "../core/q4s_hybrid_sum.hpp"
+#include "../qwen4_bmg.hpp"
 #include "b60_mtp_q8_cache.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
+#include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/native_moe.hpp"
+#include "strata/kernels/s2_expert_grouped.hpp"
 #endif
 #include "strata/sycl_queue.hpp"
 
@@ -42,6 +52,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -220,6 +231,208 @@ bool check_close(const char* label, const std::vector<float>& got, const std::ve
 }  // namespace
 
 #ifdef STRATA_Q4S_BMG_AOT
+namespace strata::core {
+
+// Exercise the real verifier entry point without loading an entire model.
+struct Q4sWorkspaceTest {
+    static bool check_workspace_hc(sycl::queue& q) {
+        using namespace kernels::q4s_hc;
+        constexpr size_t elements = 2 * hc_up_elements + hc_inject_elements;
+        constexpr size_t bytes = workspace_banks * bank_bytes;
+        auto release = [&q](void* p) { sycl::free(p, q); };
+        std::unique_ptr<uint16_t, decltype(release)> raw(
+            sycl::malloc_device<uint16_t>(workspace_banks * elements, q), release);
+        std::unique_ptr<uint8_t, decltype(release)> image(sycl::malloc_device<uint8_t>(bytes, q), release);
+        if (!raw || !image) return false;
+
+        WeightTable weights;
+        std::vector<uint16_t> host(hc_up_elements);
+        std::vector<uint8_t> reference(bytes);
+        for (int bank = 0; bank < workspace_banks; ++bank) {
+            const LayerView layer(weights, bank / 2);
+            const std::string prefix = bank % 2 ? "hc_ffn_" : "hc_attn_";
+            auto* src = raw.get() + bank * elements;
+            auto* dst = reference.data() + bank * bank_bytes;
+            auto add = [&](const char* name, int plane, int cols, int rows, size_t offset) {
+                const size_t n = size_t(rows) * cols;
+                for (size_t i = 0; i < n; ++i) {
+                    const unsigned seed = unsigned(i + 17 * bank + 103 * plane);
+                    const unsigned sign = (seed % 3 == 1) << 15;
+                    const unsigned exponent = (112 + seed % 13) << 7;
+                    host[i] = uint16_t(sign | (i < 64 || seed % 7 == 0 ? 0u : exponent | (seed & 127)));
+                }
+                q.memcpy(src, host.data(), n * sizeof(uint16_t)).wait_and_throw();
+                auto& w = weights.table_[layer.name((prefix + name).c_str())];
+                w.data = src;
+                w.bytes = n * sizeof(uint16_t);
+                w.ne0 = cols;
+                w.ne1 = rows;
+                w.elements = n;
+                w.kind = WeightKind::Bf16InF32;
+                src += n;
+                return plane == 2 ? pack_hc_weight<false>(host.data(), n, dst + offset)
+                                  : pack_hc_weight<true>(host.data(), n, dst + offset);
+            };
+            if (!add("down.weight", 0, 8192, 256, 0) ||
+                !add("inject.weight", 1, 8192, 4, hc_down_packed_bytes) ||
+                !add("up.weight", 2, 256, 8192, hc_down_inject_packed_bytes)) return false;
+        }
+
+        Verifier v;
+        v.g_ = &kCompiledGeometry;
+        v.wt_ = &weights;
+        v.cs_ = &q;
+        v.prepare_workspace_hc(image.get(), bytes - 1);
+        if (v.q4s_hc_) return false;
+        // One bad group anywhere must reject the entire image. Check the
+        // last bank, including the shorter inject plane between down and up.
+        auto rejects = [&](size_t offset, uint16_t bad) {
+            auto* p = raw.get() + (workspace_banks - 1) * elements + offset + 128;
+            uint16_t saved;
+            q.memcpy(&saved, p, sizeof(saved)).wait_and_throw();
+            q.memcpy(p, &bad, sizeof(bad)).wait_and_throw();
+            v.prepare_workspace_hc(image.get(), bytes);
+            q.memcpy(p, &saved, sizeof(saved)).wait_and_throw();
+            return !v.q4s_hc_ && v.q4s_hc_sources_.empty();
+        };
+        if (!rejects(0, 0x7f80) || !rejects(hc_up_elements, 1) ||
+            !rejects(hc_up_elements + hc_inject_elements, 0x5100)) return false;
+
+        auto matches = [&] {
+            std::vector<uint8_t> actual(bank_bytes);
+            for (int bank = 0; bank < workspace_banks; ++bank) {
+                const size_t offset = bank * bank_bytes;
+                q.memcpy(actual.data(), image.get() + offset, bank_bytes).wait_and_throw();
+                if (std::memcmp(actual.data(), reference.data() + offset, bank_bytes)) {
+                    std::fprintf(stderr, "Q4S workspace mismatch at bank %d\n", bank);
+                    return false;
+                }
+            }
+            return true;
+        };
+        q.memset(image.get(), 0xa5, bytes);
+        v.prepare_workspace_hc(image.get(), bytes);
+        if (v.q4s_hc_ != image.get() || v.q4s_hc_sources_.size() != 3 * workspace_banks || !matches()) return false;
+        q.memset(image.get(), 0, bytes);
+        pack_workspace<false>(q, v.q4s_hc_sources_.data(), v.q4s_hc_);
+        return matches();
+    }
+};
+
+}  // namespace strata::core
+
+static bool check_workspace_hc(sycl::queue& q) {
+    const bool ok = strata::core::Q4sWorkspaceTest::check_workspace_hc(q);
+    std::printf("%s [Q4S HC workspace, 80 banks, down/inject/up]\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// Exercise the partial-cache producer, including all-hit windows where the CPU input must stay untouched.
+static bool check_partial_publish(sycl::queue& q) {
+    using namespace strata::kernels;
+    constexpr int ranks = 8, count = 2 * kD;
+    float* input = sycl::malloc_shared<float>(count, q);
+    float* ref = sycl::malloc_shared<float>(count, q);
+    float* got = sycl::malloc_shared<float>(count, q);
+    auto* slots = sycl::malloc_shared<int32_t>(256, q);
+    auto* ids = sycl::malloc_shared<int32_t>(2 * ranks, q);
+    auto* published = sycl::malloc_host<int32_t>(2 * ranks, q);
+    auto* host = sycl::malloc_host<float>(count, q);
+    auto* seq = sycl::malloc_host<uint32_t>(9, q);
+    if (!input || !ref || !got || !slots || !ids || !published || !host || !seq) throw std::bad_alloc();
+
+    std::mt19937 rng(374);
+    for (int i = 0; i < count; ++i) input[i] = std::ldexp(float(int(rng() % 65536) - 32768), -15);
+    for (int i = 0; i < 2 * ranks; ++i) ids[i] = 7 + 3 * i;
+    std::fill_n(seq, 9, 0u);
+    uint32_t next = 0;
+    bool ok = true;
+    for (int rows : {1, 2}) {
+        const int n = rows * kD, routes = rows * ranks;
+        q4s_fwht128(input, ref, rows, kD, &q);
+        q.wait_and_throw();
+        for (int mode : {0, 1, 2}) {
+            // All hits, one miss in the last route, and no residency map.
+            std::fill_n(slots, 256, 0);
+            if (mode == 1) slots[ids[routes - 1]] = -1;
+            std::fill_n(host, count, -99.f);
+            std::fill_n(got, count, -99.f);
+            std::fill_n(published, 2 * ranks, -1);
+            const unsigned tag = 1 + 2 * (++next % 4);
+            seq[tag + 1] = ~0u;
+            q4s_publish_rotated(q, input, got, rows, ids, mode == 2 ? nullptr : slots, host, published, seq);
+            q.wait_and_throw();
+            ok &= seq[0] == next && seq[tag] == next && seq[tag + 1] == 0;
+            ok &= std::memcmp(ref, got, n * sizeof(float)) == 0;
+            ok &= std::equal(ids, ids + routes, published);
+            if (mode != 0) ok &= std::memcmp(input, host, n * sizeof(float)) == 0;
+            for (int i = mode == 0 ? 0 : n; i < count; ++i) ok &= host[i] == -99.f;
+            for (int i = n; i < count; ++i) ok &= got[i] == -99.f;
+            for (int i = routes; i < 2 * ranks; ++i) ok &= published[i] == -1;
+        }
+    }
+    for (float* p : {input, ref, got, host}) sycl::free(p, q);
+    for (int32_t* p : {slots, ids, published}) sycl::free(p, q);
+    sycl::free(seq, q);
+    std::printf("Q4S partial FWHT and host publication: %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static bool check_q4s_hybrid(sycl::queue& q) {
+    using namespace strata::kernels;
+    std::mt19937 rng(24357);
+    std::uniform_real_distribution<float> sample(-1.f, 1.f);
+    constexpr int ranks = 16, parts_size = ranks * kD, result_size = 2 * kD;
+    auto* host = sycl::malloc_host<float>(parts_size, q);
+    auto* buf = sycl::malloc_shared<float>(2 * parts_size + 3 * result_size + ranks, q);
+    auto* plan = sycl::malloc_shared<int32_t>(ranks + 1, q);
+    if (!host || !buf || !plan) throw std::bad_alloc();
+    float* hits = buf;
+    float* parts = hits + parts_size;
+    float* shared = parts + parts_size;
+    float* ref = shared + result_size;
+    float* out = ref + result_size;
+    float* weights = out + result_size;
+    int32_t* dst = plan + 1;
+    bool ok = true;
+    size_t checked = 0;
+    for (int rows : {1, 2}) {
+        const int entries = 8 * rows;
+        for (int h = 0; h <= entries; ++h) {
+            *plan = h;
+            for (int i = 0; i < entries; ++i) dst[i] = i;
+            std::shuffle(dst, dst + entries, rng);
+            for (int i = 0; i < entries; ++i) {
+                weights[i] = sample(rng);
+                for (int j = 0; j < kD; ++j) {
+                    const int pos = dst[i] * kD + j;
+                    const float x = j == 0 ? -0.f : sample(rng);
+                    hits[pos] = i < h ? x : NAN;
+                    host[pos] = i < h ? NAN : x;
+                }
+            }
+            for (int i = 0; i < rows * kD; ++i) shared[i] = i % kD ? sample(rng) : -0.f;
+            copy_rows_from_mapped(parts, host, entries, kD, dst, plan, &q);
+            moe_hit_add(parts, hits, dst, plan, entries, kD, &q);
+            if (rows == 1) native_moe_combine(parts, weights, shared, ref, kD, 8, &q);
+            else native_moe_combine_multi(parts, weights, shared, ref, kD, 8, rows, &q);
+            q4s_hybrid_sum(q, hits, host, dst, plan, weights, shared, out, rows);
+            q.wait_and_throw();
+            if (std::memcmp(ref, out, rows * kD * sizeof(float)) ||
+                !std::all_of(out, out + rows * kD, [](float x) { return std::isfinite(x); })) {
+                std::fprintf(stderr, "FAIL [q4s hybrid] rows=%d hits=%d\n", rows, h);
+                ok = false;
+            }
+            checked += rows * kD;
+        }
+    }
+    sycl::free(plan, q);
+    sycl::free(buf, q);
+    sycl::free(host, q);
+    if (ok) std::printf("PASS [q4s hybrid] %zu floats bitwise identical\n", checked);
+    return ok;
+}
+
 static bool check_native_hc(sycl::queue& q, bool mixed) {
     using namespace strata::kernels;
     constexpr int n = 2048, d = n * 4, rank = 256, hc = 4, width = 8;
@@ -416,10 +629,158 @@ static bool check_device_groups(sycl::queue& q, int tokens) {
 }
 #endif
 
+#ifdef STRATA_Q4S_BMG_AOT
+// Exercise every supported gate/down pair, both native and panelled slots
+// in one verify call, and restoration for the exact prompt path.
+static bool check_panel_case(sycl::queue& q, const std::array<int, 12>& counts) {
+    using namespace strata::kernels;
+    constexpr int groups = 12;
+    std::mt19937 rng(13917);
+    std::vector<SynthExpert> weights;
+    for (int up : {3, 4, 7}) {
+        for (int down : {3, 4, 5, 7}) {
+            auto e = make_synthetic_expert(rng, up, down, true);
+            e.hdr.body_bytes += 7168;
+            e.blob.resize(e.blob.size() + 7168, 0xb3);
+            std::memcpy(e.blob.data(), &e.hdr, sizeof(e.hdr));
+            if (!q4s_bmg::supports_panels(e.hdr)) return false;
+            weights.push_back(std::move(e));
+        }
+    }
+    auto unsupported = weights[0].hdr;
+    unsupported.gu_code = 1;
+    if (q4s_bmg::supports_panels(unsupported)) return false;
+    std::vector<void*> allocated;
+    auto memory = [&]<class T>(size_t n) {
+        auto* ptr = sycl::aligned_alloc_device<T>(256, n, q);
+        if (!ptr) throw std::bad_alloc();
+        allocated.push_back(ptr);
+        return ptr;
+    };
+    std::vector<uint8_t*> blobs;
+    std::vector<int32_t> prefix{0}, tokens, dest, tiles, verify_start{0}, verify_dst, verify_tok;
+    for (int g = 0; g < groups; ++g) {
+        auto& b = weights[g].blob;
+        blobs.push_back(memory.operator()<uint8_t>(b.size()));
+        q.memcpy(blobs.back(), b.data(), b.size());
+        const int start = prefix.back(), end = start + counts[g];
+        prefix.push_back(end);
+        for (int r = start; r < end; ++r) tokens.push_back((g + r) % 71);
+        for (int r = start; r < end; r += 32)
+            tiles.push_back(g | (r << 8) | (std::min(end - r, 32) << 23));
+        for (int i = g; i < 16; i += groups) {
+            verify_tok.push_back(i / 8);
+            verify_dst.push_back(i);
+        }
+        verify_start.push_back(int(verify_dst.size()));
+    }
+    const int n = int(tokens.size());
+    for (int i = n; i > 0; --i) dest.push_back(i - 1);
+    std::vector<float> x(71 * kD);
+    for (auto& v : x) v = std::uniform_real_distribution<float>(-0.125f, 0.125f)(rng);
+    auto upload = [&]<class T>(const std::vector<T>& host) {
+        auto* p = memory.operator()<T>(host.size());
+        q.memcpy(p, host.data(), host.size() * sizeof(T));
+        return p;
+    };
+    auto** ptr = upload(blobs);
+    auto *begin = upload(prefix), *src = upload(tokens), *dst = upload(dest), *map = upload(tiles);
+    auto *vb = upload(verify_start), *vs = upload(verify_tok), *vd = upload(verify_dst);
+    int32_t active = groups;
+    auto* size = memory.operator()<int32_t>(1);
+    q.memcpy(size, &active, sizeof(active));
+    auto* input = upload(x);
+    auto* gu = memory.operator()<float>(q4s_gu_scratch_floats(n, kI));
+    auto* act = memory.operator()<float>(q4s_act_scratch_floats(n, kI));
+    auto* out = memory.operator()<float>(size_t(n) * kD);
+    auto evaluate = [&](bool decode, bool exact, bool mapped) {
+        std::vector<float> result((decode ? 16 : n) * kD);
+        q.memset(out, 0xa5, result.size() * sizeof(float));
+        if (decode) {
+            q4s_expert_grouped(reinterpret_cast<const unsigned long long*>(ptr), vb, size, vd, vs, groups, 16, input,
+                               gu, act, out, kD, kI, &q, true);
+        } else {
+            q4s_prefill_grouped(ptr, begin, src, dst, groups, n, 71, input, gu, act, out, kD, kI, &q,
+                                exact, mapped ? map : nullptr, mapped ? int(tiles.size()) : 0);
+        }
+        q.memcpy(result.data(), out, result.size() * sizeof(float)).wait_and_throw();
+        return result;
+    };
+    // Each case needs the original reader even after an earlier case
+    // initialized the process-wide panel cache.
+    strata::qwen4_bmg::partial_q4s_serving.store(false, std::memory_order_relaxed);
+    const auto verify = evaluate(true, false, false);
+    const auto prompt = evaluate(false, false, false);
+    const auto exact = evaluate(false, true, false);
+    // Exercise both scale orders within each tile. Include zero blocks,
+    // exponents around the lower fast-path bound, and very small rows.
+    auto tail = x;
+    constexpr int shifts[] = {-110, -82, -44, -43, -42, -41, -32, 0};
+    for (size_t i = 0; i < tail.size(); ++i) {
+        const size_t group = i / 64;
+        tail[i] = (group % 13 == 0) ? 0.f : std::ldexp(tail[i], shifts[group % 8]);
+    }
+    q.memcpy(input, tail.data(), tail.size() * sizeof(float));
+    const auto tiny = evaluate(false, false, false);
+    q.memcpy(input, x.data(), x.size() * sizeof(float));
+    strata::qwen4_bmg::partial_q4s_serving.store(true, std::memory_order_relaxed);
+    bool ok = q4s_prepare_panel_cache(q, blobs.data(), groups);
+    for (int g = 0; g < groups; ++g) {
+        auto& e = weights[g];
+        const size_t bytes = e.blob.size();
+        if (cpu::cpu_avx2_ok()) {
+            auto* packed = sycl::aligned_alloc_host<uint8_t>(64, bytes, q);
+            if (!packed) throw std::bad_alloc();
+            std::vector<uint8_t> actual(bytes);
+            q.memcpy(actual.data(), blobs[g], bytes).wait_and_throw();
+            ok &= q4s_bmg::pack_avx2(e.hdr, e.body(), packed);
+            ok &= std::memcmp(actual.data(), packed, bytes) == 0;
+            sycl::free(packed, q);
+        }
+        if ((g % 3) == 0) q.memcpy(blobs[g], e.blob.data(), bytes);
+    }
+    auto same = [&](const char* name, const auto& got, const auto& expected) {
+        return check_exact(name, got, expected) &&
+               std::memcmp(got.data(), expected.data(), got.size() * sizeof(float)) == 0;
+    };
+    auto restored = [&] {
+        for (int g = 0; g < groups; ++g) {
+            std::vector<uint8_t> bytes(weights[g].blob.size());
+            q.memcpy(bytes.data(), blobs[g], bytes.size()).wait_and_throw();
+            if (bytes != weights[g].blob) return false;
+        }
+        return true;
+    };
+    ok &= same("q4s_partial_mixed_verify", evaluate(true, false, false), verify);
+    ok &= same("q4s_partial_tiles", evaluate(false, false, true), prompt);
+    ok &= same("q4s_partial_panels", evaluate(false, false, false), prompt);
+    if (n / groups < 4) ok &= restored();  // Check before force_exact can restore the blobs.
+    q.memcpy(input, tail.data(), tail.size() * sizeof(float));
+    ok &= same("q4s_partial_exponents", evaluate(false, false, true), tiny);
+    q.memcpy(input, x.data(), x.size() * sizeof(float));
+    ok &= same("q4s_partial_exact", evaluate(false, true, true), exact);
+    ok &= restored();
+    for (auto* p : allocated) sycl::free(p, q);
+    std::printf("Partial Q4S S_K layout, %d rows in %d groups: %s\n", n, groups, ok ? "PASS" : "FAIL");
+    return ok;
+}
+static bool check_partial_panels(sycl::queue& q) {
+    // Cover the scalar restore path, all three XMX density thresholds
+    // and partial 8/16/24/32-row fragments at irregular group boundaries.
+    bool ok = check_panel_case(q, {1, 2, 3, 4, 2, 3, 4, 1, 2, 3, 4, 7});
+    ok &= check_panel_case(q, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 6});
+    ok &= check_panel_case(q, {1, 4, 7, 8, 9, 10, 12, 15, 16, 17, 20, 25});
+    ok &= check_panel_case(q, {1, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 71});
+    ok &= check_panel_case(q, {31, 32, 33, 47, 48, 49, 55, 56, 57, 63, 64, 71});
+    return ok;
+}
+#endif
+
 int main(int argc, char** argv) {
     const bool resident = argc == 2 && !std::strcmp(argv[1], "--resident");
+    const bool partial = argc == 2 && !std::strcmp(argv[1], "--partial");
 #ifndef STRATA_Q4S_BMG_AOT
-    if (resident) return 77;
+    if (resident || partial) return 77;
 #endif
     // Skip cleanly (exit 77) when no SYCL GPU device is present.
     sycl::queue* q = nullptr;
@@ -454,6 +815,15 @@ int main(int argc, char** argv) {
     std::uniform_real_distribution<float> x_dist(-1.0f, 1.0f);
     bool all_ok = true;
 #ifdef STRATA_Q4S_BMG_AOT
+    if (partial) {
+        if (!strata::qwen4_bmg::verify(q->get_device())) return 77;
+        strata::qwen4_bmg::partial_q4s_serving.store(true, std::memory_order_relaxed);
+        strata::kernels::cpu::q4s_use_short_rows(true);
+        all_ok &= check_partial_publish(*q);
+        all_ok &= check_workspace_hc(*q);
+        all_ok &= check_native_hc(*q, false);
+    }
+    if (!resident) all_ok &= check_q4s_hybrid(*q);
     if (resident) {
         if (strata::intel_gpu_gen(q->get_device()) != strata::IntelGpuGen::Battlemage ||
             strata::intel_gpu_xe3(q->get_device())) return 77;
@@ -512,7 +882,8 @@ int main(int argc, char** argv) {
         std::vector<int32_t> grp_start(G + 1, 0), ent_tok, ent_dst;
         for (int g = 0; g < G; ++g) {
             grp_start[g] = static_cast<int32_t>(ent_tok.size());
-            const int cnt = 1 + (g % T);   // 1, 2, 3, 4, 1, 2, 3, 4 entries per group
+            // The short partial-cache path handles up to 16 routes for a one- or two-row verify window.
+            const int cnt = 1 + g % (partial ? 2 : T);
             for (int k = 0; k < cnt; ++k) {
                 ent_tok.push_back((g + k) % T);
                 ent_dst.push_back(static_cast<int32_t>(ent_dst.size()));
@@ -871,6 +1242,9 @@ int main(int argc, char** argv) {
         sycl::free(d_out, *q);
     }
 
+#ifdef STRATA_Q4S_BMG_AOT
+    if (partial) all_ok &= check_partial_panels(*q);
+#endif
     if (!all_ok) {
         std::fprintf(stderr, "sycl_q4s_parity: FAILED\n");
         return 1;
