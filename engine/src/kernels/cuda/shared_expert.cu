@@ -19,6 +19,7 @@
 // BF16 path affects only the scalar gate: it reads the original F32 input and uses pinned CUDA MMVF plus
 // an FP32 sigmoid. Native projection overrides independently select CUDA Q8_1 MMVQ and FP32 SwiGLU.
 #include "strata/kernels/shared_expert.hpp"
+#include "strata/kernels/lora.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
@@ -1847,16 +1848,20 @@ int shared_expert_w64_tc_min_tok() {
 
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
-#ifdef STRATA_WITH_LOOP
                          int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse, int loop_pass,
-                         int64_t loop_layer) {
-#else
-                         int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse) {
-#endif
+                         int64_t loop_layer, int64_t lora_layer) {
     const bool gate_deferred = (lfuse & 1) != 0, pair = (lfuse & 2) != 0;
 #ifdef STRATA_WITH_LOOP
     const bool has_sh_lora = loop_pass >= 0 && loop_layer >= 0 && loop_adapter().has_sh_lora(loop_pass, loop_layer);
+#else
+    (void) loop_pass; (void) loop_layer;
+    const bool has_sh_lora = false;
 #endif
+    const Lora& lr = lora();
+    const bool lora_g = lora_layer >= 0 && lr.covers(LoraTarget::kShGate, lora_layer);
+    const bool lora_u = lora_layer >= 0 && lr.covers(LoraTarget::kShUp, lora_layer);
+    const bool lora_d = lora_layer >= 0 && lr.covers(LoraTarget::kShDown, lora_layer);
+    const bool lora_sh = lora_g || lora_u || lora_d;
     if (n_tok < 1 || n_tok > kVerifyMaxT || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens (16 in a wide build), native weights, scratch and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
@@ -1873,9 +1878,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     bool w64_tc_ran = false;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && (STRATA_VERIFY_MAX_T > 16)
     if (n_tok > 16 && n_tok <= 32 && nw.gate_type == 8 && nw.up_type == 8
-#ifdef STRATA_WITH_LOOP
-        && !has_sh_lora
-#endif
+        && !has_sh_lora && !lora_sh
         && native_t32_dense_exact_q8_multi(x_q8_1, (int) n_embd, n_tok,
                                            nw.gate_data, gate, (int) n_ff,
                                            nw.up_data, up, (int) n_ff,
@@ -1892,14 +1895,9 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     }
 #endif
     if (!w64_tc_ran) {
-#ifdef STRATA_WITH_LOOP
-        w64_tc_ran = !has_sh_lora &&
+        w64_tc_ran = !has_sh_lora && !lora_sh &&
                      sh_w64_tc::launch(n_tok, x, nw, x_q8_1, gate_inp_bf16, gate, g, out, n_embd, n_ff,
                                        want_w64_gate, w64_tc_gate_done, cs);
-#else
-        w64_tc_ran = sh_w64_tc::launch(n_tok, x, nw, x_q8_1, gate_inp_bf16, gate, g, out, n_embd, n_ff,
-                                       want_w64_gate, w64_tc_gate_done, cs);
-#endif
     }
     if (w64_tc_ran && w64_tc_gate_done) {
         const cudaError_t e = cudaGetLastError();
@@ -1923,11 +1921,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     // When interleaved MMVQ covers gate/up (e.g. IQ4_XS / Q4_K / Q5_K / Q6_K) and q8_1_il scratch is provided,
     // use bit-exact native_mmvq_il instead of plain native_mmvq for much higher memory bandwidth.
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-#ifdef STRATA_WITH_LOOP
-    const bool r97_sh_ran = !has_sh_lora && sh_r97_wmma::launch(n_tok, nw, x_q8_1, gate, up, out, n_embd, n_ff, cs);
-#else
-    const bool r97_sh_ran = sh_r97_wmma::launch(n_tok, nw, x_q8_1, gate, up, out, n_embd, n_ff, cs);
-#endif
+    const bool r97_sh_ran = !has_sh_lora && !lora_sh && sh_r97_wmma::launch(n_tok, nw, x_q8_1, gate, up, out, n_embd, n_ff, cs);
     if (!r97_sh_ran) {
 #endif
     const bool use_gu_il = (nw.q8_1_il != nullptr) && (n_tok >= 2) &&
@@ -1961,13 +1955,22 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     }
     const bool has_down_lora =
         has_sh_lora && loop_adapter().has_lora(loop_pass, loop_layer, LoopTarget::kShDown);
-#endif
-    const int n = (int) (n_ff * n_tok);
-#ifdef STRATA_WITH_LOOP
-    if (fused_swiglu_q81_enabled() && !has_down_lora) {
 #else
-    if (fused_swiglu_q81_enabled()) {
+    const bool has_down_lora = false;
 #endif
+    if (lora_g && lora_u) {
+        const LoraGroupItem sh_gu[2] = {
+            {lr.slot(LoraTarget::kShGate, lora_layer), gate, n_ff},
+            {lr.slot(LoraTarget::kShUp, lora_layer), up, n_ff},
+        };
+        lora_apply_group(sh_gu, 2, x, n_embd, n_tok, stream);
+    } else if (lora_g) {
+        lora_apply(lr.slot(LoraTarget::kShGate, lora_layer), x, n_embd, n_tok, gate, n_ff, stream);
+    } else if (lora_u) {
+        lora_apply(lr.slot(LoraTarget::kShUp, lora_layer), x, n_embd, n_tok, up, n_ff, stream);
+    }
+    const int n = (int) (n_ff * n_tok);
+    if (fused_swiglu_q81_enabled() && !has_down_lora && !lora_d) {
         native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
     } else {
         native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
@@ -1984,6 +1987,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         loop_lora_add(gate, (int) n_ff, out, (int) n_embd, loop_pass, loop_layer, LoopTarget::kShDown, n_tok, stream);
     }
 #endif
+    if (lora_d) lora_apply(lr.slot(LoraTarget::kShDown, lora_layer), gate, n_ff, n_tok, out, n_embd, stream);
 #if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
     }
 #endif

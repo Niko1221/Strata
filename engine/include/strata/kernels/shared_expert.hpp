@@ -122,9 +122,11 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
                          int64_t n_ff, void* stream, const void* x_q8_1_ready = nullptr,
 #ifdef STRATA_WITH_LOOP
-                         int lfuse = 0, int loop_pass = -1, int64_t loop_layer = -1);   // S26 STRATA_LFUSE + Looped adapter LoRA
+                         int lfuse = 0, int loop_pass = -1, int64_t loop_layer = -1,   // S26 STRATA_LFUSE + Looped adapter LoRA
+                         int64_t lora_layer = -1);   // --lora on the shared expert (LoraTarget::kSh*): the layer, -1 = none
 #else
-                         int lfuse = 0);   // S26 STRATA_LFUSE: bit 0 gate computed + applied by the caller, bit 1 gate/up pair
+                         int lfuse = 0, int loop_pass = -1, int64_t loop_layer = -1,   // S26 STRATA_LFUSE: bit 0 gate computed + applied by the caller, bit 1 gate/up pair
+                         int64_t lora_layer = -1);   // (loop_* unused without the looped core)
 #endif
 
 /// The MoE block's final combination, `ref/moe.py::moe` L156:
