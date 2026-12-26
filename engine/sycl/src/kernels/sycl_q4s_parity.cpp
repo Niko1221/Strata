@@ -22,6 +22,9 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/q4s_expert_sycl.hpp"
 #ifdef STRATA_Q4S_BMG_AOT
+#include "../core/q4s_hc_workspace.hpp"
+#include "strata/core/layout.hpp"
+#include "strata/core/verify.hpp"
 #include "../q4s_bmg_pack.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "../core/q4s_hybrid_sum.hpp"
@@ -49,6 +52,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -227,6 +231,102 @@ bool check_close(const char* label, const std::vector<float>& got, const std::ve
 }  // namespace
 
 #ifdef STRATA_Q4S_BMG_AOT
+namespace strata::core {
+
+// Exercise the real verifier entry point without loading an entire model.
+struct Q4sWorkspaceTest {
+    static bool check_workspace_hc(sycl::queue& q) {
+        using namespace kernels::q4s_hc;
+        constexpr size_t elements = 2 * hc_up_elements + hc_inject_elements;
+        constexpr size_t bytes = workspace_banks * bank_bytes;
+        auto release = [&q](void* p) { sycl::free(p, q); };
+        std::unique_ptr<uint16_t, decltype(release)> raw(
+            sycl::malloc_device<uint16_t>(workspace_banks * elements, q), release);
+        std::unique_ptr<uint8_t, decltype(release)> image(sycl::malloc_device<uint8_t>(bytes, q), release);
+        if (!raw || !image) return false;
+
+        WeightTable weights;
+        std::vector<uint16_t> host(hc_up_elements);
+        std::vector<uint8_t> reference(bytes);
+        for (int bank = 0; bank < workspace_banks; ++bank) {
+            const LayerView layer(weights, bank / 2);
+            const std::string prefix = bank % 2 ? "hc_ffn_" : "hc_attn_";
+            auto* src = raw.get() + bank * elements;
+            auto* dst = reference.data() + bank * bank_bytes;
+            auto add = [&](const char* name, int plane, int cols, int rows, size_t offset) {
+                const size_t n = size_t(rows) * cols;
+                for (size_t i = 0; i < n; ++i) {
+                    const unsigned seed = unsigned(i + 17 * bank + 103 * plane);
+                    const unsigned sign = (seed % 3 == 1) << 15;
+                    const unsigned exponent = (112 + seed % 13) << 7;
+                    host[i] = uint16_t(sign | (i < 64 || seed % 7 == 0 ? 0u : exponent | (seed & 127)));
+                }
+                q.memcpy(src, host.data(), n * sizeof(uint16_t)).wait_and_throw();
+                auto& w = weights.table_[layer.name((prefix + name).c_str())];
+                w.data = src;
+                w.bytes = n * sizeof(uint16_t);
+                w.ne0 = cols;
+                w.ne1 = rows;
+                w.elements = n;
+                w.kind = WeightKind::Bf16InF32;
+                src += n;
+                return plane == 2 ? pack_hc_weight<false>(host.data(), n, dst + offset)
+                                  : pack_hc_weight<true>(host.data(), n, dst + offset);
+            };
+            if (!add("down.weight", 0, 8192, 256, 0) ||
+                !add("inject.weight", 1, 8192, 4, hc_down_packed_bytes) ||
+                !add("up.weight", 2, 256, 8192, hc_down_inject_packed_bytes)) return false;
+        }
+
+        Verifier v;
+        v.g_ = &kCompiledGeometry;
+        v.wt_ = &weights;
+        v.cs_ = &q;
+        v.prepare_workspace_hc(image.get(), bytes - 1);
+        if (v.q4s_hc_) return false;
+        // One bad group anywhere must reject the entire image. Check the
+        // last bank, including the shorter inject plane between down and up.
+        auto rejects = [&](size_t offset, uint16_t bad) {
+            auto* p = raw.get() + (workspace_banks - 1) * elements + offset + 128;
+            uint16_t saved;
+            q.memcpy(&saved, p, sizeof(saved)).wait_and_throw();
+            q.memcpy(p, &bad, sizeof(bad)).wait_and_throw();
+            v.prepare_workspace_hc(image.get(), bytes);
+            q.memcpy(p, &saved, sizeof(saved)).wait_and_throw();
+            return !v.q4s_hc_ && v.q4s_hc_sources_.empty();
+        };
+        if (!rejects(0, 0x7f80) || !rejects(hc_up_elements, 1) ||
+            !rejects(hc_up_elements + hc_inject_elements, 0x5100)) return false;
+
+        auto matches = [&] {
+            std::vector<uint8_t> actual(bank_bytes);
+            for (int bank = 0; bank < workspace_banks; ++bank) {
+                const size_t offset = bank * bank_bytes;
+                q.memcpy(actual.data(), image.get() + offset, bank_bytes).wait_and_throw();
+                if (std::memcmp(actual.data(), reference.data() + offset, bank_bytes)) {
+                    std::fprintf(stderr, "Q4S workspace mismatch at bank %d\n", bank);
+                    return false;
+                }
+            }
+            return true;
+        };
+        q.memset(image.get(), 0xa5, bytes);
+        v.prepare_workspace_hc(image.get(), bytes);
+        if (v.q4s_hc_ != image.get() || v.q4s_hc_sources_.size() != 3 * workspace_banks || !matches()) return false;
+        q.memset(image.get(), 0, bytes);
+        pack_workspace<false>(q, v.q4s_hc_sources_.data(), v.q4s_hc_);
+        return matches();
+    }
+};
+
+}  // namespace strata::core
+
+static bool check_workspace_hc(sycl::queue& q) {
+    const bool ok = strata::core::Q4sWorkspaceTest::check_workspace_hc(q);
+    std::printf("%s [Q4S HC workspace, 80 banks, down/inject/up]\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 // Exercise the partial-cache producer, including all-hit windows where the CPU input must stay untouched.
 static bool check_partial_publish(sycl::queue& q) {
     using namespace strata::kernels;
@@ -716,6 +816,8 @@ int main(int argc, char** argv) {
         strata::qwen4_bmg::partial_q4s_serving.store(true, std::memory_order_relaxed);
         strata::kernels::cpu::q4s_use_short_rows(true);
         all_ok &= check_partial_publish(*q);
+        all_ok &= check_workspace_hc(*q);
+        all_ok &= check_native_hc(*q, false);
     }
     if (!resident) all_ok &= check_q4s_hybrid(*q);
     if (resident) {

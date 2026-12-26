@@ -536,6 +536,30 @@ double ms_since(Clock::time_point t) { return std::chrono::duration<double, std:
 struct Alloc {
     uint8_t* base = nullptr;
     uint64_t cap = 0, used = 0;
+    bool mapped_workspace = false;
+    bool alias_hc = false;
+    void use_embedding_buffer(size_t rows, bool can_alias) {
+#if defined(STRATA_HAVE_Q4S) && defined(STRATA_XMX_SG16)
+        // Keep the original logical loan. The cache partition is an input to CPU routing.
+        // Only switch if the entire chunk fits, so no expert slot is partly overwritten.
+        if (!base || !qwen4_bmg::partial_q4s() || !kernels::cpu::expert_layout().sk) return;
+        const auto* emb = core::native_embed();
+        if (!emb || !emb->prefill_buffer()) return;
+        const size_t room = emb->bytes();
+        if (cap > room) {
+            // The embedding, HC input and gates precede bo, GU and Dm respectively.
+            const size_t saved = rows * ((N + D) * sizeof(float) + D * sizeof(uint16_t));
+            if (!can_alias || cap - room > saved) return;
+            alias_hc = true;
+        }
+        mapped_workspace = true;
+        base = static_cast<uint8_t*>(emb->prefill_buffer());
+        cap = room;
+#else
+        (void) rows;
+        (void) can_alias;
+#endif
+    }
     uint64_t failed_bytes = 0;          ///< the take that could not be allocated; the failure message names it
     uint64_t granule = 0;               ///< count_only: each take rounds up to this (cudaMalloc's 2 MiB pages: owned buffers)
     bool count_only = false;
@@ -1056,6 +1080,7 @@ struct Prefill::Impl {
     const int32_t* host_res = nullptr;
     int64_t T = 0, T_max = 0;
     bool borrowed = false;
+    bool mapped_workspace = false;
     std::vector<int> q4s_layer_slot;
     dpct::queue_ptr cs = &dpct::get_in_order_queue(),
                     copy = &dpct::get_in_order_queue();
@@ -1510,6 +1535,25 @@ void Prefill::release() {
 namespace {
 constexpr int64_t GEMM_SCRATCH = 32ll << 20;        // FP16 elements for the largest dequantized dense weight
 constexpr size_t GEMM_WS = 32u << 20;               // cuBLAS workspace
+
+// The size estimate for aliased HC buffers excludes padding and may
+// overestimate reuse. Retry the entire layout on the original loan before
+// binding GEMM to any scratch pointers. A mapped attempt owns no memory.
+template <class Carve>
+bool carve_prompt(Alloc& o, size_t rows, bool can_alias, uint16_t*& gs, void*& ws, Carve carve) {
+    const Alloc loan = o;
+    o.use_embedding_buffer(rows, can_alias);
+    auto attempt = [&] {
+        bool ok = true;
+        gs = o.take<uint16_t>(GEMM_SCRATCH, ok);
+        ws = o.take<uint8_t>(GEMM_WS, ok);
+        return ok && carve();
+    };
+    if (attempt()) return true;
+    if (!o.mapped_workspace) return false;
+    o = loan;
+    return attempt();
+}
 
 // THE ATTENTION HALF AND THE MoE HALF SHARE THEIR BUFFERS.  A layer runs its attention (GDN or QSA), writes it back
 // into the residual, and only then its MoE, so the three sets of scratch are never live at once: one region the size
@@ -1977,18 +2021,13 @@ bool Prefill::init(const core::WeightTable &wt, const core::ModelGeometry &g,
     o.cap = borrow_bytes;
     o.owned = &m.owned;
     {
-        uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
-        void* ws = o.take<uint8_t>(GEMM_WS, ok);
-        if (!ok) { err = "prefill: GEMM scratch does not fit"; return false; }
-        if (!m.gemm.init_external(stream, gs, GEMM_SCRATCH, ws, GEMM_WS, err)) return false;
-        // this stage's device decides, once, here (init runs on the stage's own device): its gr_* kernels write the
-        // image its GEMMs read, and set_act_f16 writes that device's symbol
         const core::OnDevice on_stage(m.device);
         m.f16_io = prompt_f16();
-        m.gemm.set_f16_io(m.f16_io);
-        set_act_f16(m.f16_io);
     }
-    if (!carve(T, &o)) {
+    uint16_t* gs;
+    void* ws;
+    const bool can_alias = !fused_layout(T, m.src != nullptr) && !gr_unfused();
+    if (!carve_prompt(o, T, can_alias, gs, ws, [&] { return carve(T, &o); })) {
         size_t fb = 0, tb = 0;
         /*
         DPCT1106: 'cudaMemGetInfo' was migrated with the Intel extensions
@@ -2007,6 +2046,12 @@ bool Prefill::init(const core::WeightTable &wt, const core::ModelGeometry &g,
               std::to_string(o.used >> 20) + " MiB taken, the failing buffer wanted " +
               std::to_string(o.failed_bytes >> 20) + " MiB)";
         return false;
+    }
+    if (!m.gemm.init_external(stream, gs, GEMM_SCRATCH, ws, GEMM_WS, err)) return false;
+    {
+        const core::OnDevice on_stage(m.device);
+        m.gemm.set_f16_io(m.f16_io);
+        set_act_f16(m.f16_io);
     }
 #ifdef STRATA_SYCL_TLA_ATTN
     // A JIT build compiles the TLA kernels here, before a prompt reaches them.
@@ -2050,14 +2095,15 @@ bool Prefill::carve(size_t T, void* alloc) {
     }
     const bool reuse_hc = share_gate_workspace(layout_ok, T, m.g->n_expert, fused_layout(T, m.src != nullptr));
     // Embedding broadcast completes before the first block output uses bo.
-    m.emb = reuse_hc ? nullptr : o.take<float>(T * N, ok); m.R = o.take<float>(T * D, ok);
+    m.emb = (reuse_hc || o.alias_hc) ? nullptr : o.take<float>(T * N, ok); m.R = o.take<float>(T * D, ok);
     m.xn = gr_unfused() ? o.take<float>(T * D, ok) : nullptr;   // F-1: not needed (gr_mix_r reads R)
     m.grs = o.take<float>(T * HC, ok);
-    m.xn16 = o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); m.lo = o.take<float>(T * LR, ok); m.lo16 = o.take<uint16_t>(T * LR, ok);
-    m.gated = reuse_hc ? nullptr : o.take<float>(T * D, ok); m.inj = o.take<float>(T * HC, ok);
+    m.xn16 = o.alias_hc ? nullptr : o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok);
+    m.lo = o.take<float>(T * LR, ok); m.lo16 = o.take<uint16_t>(T * LR, ok);
+    m.gated = (reuse_hc || o.alias_hc) ? nullptr : o.take<float>(T * D, ok); m.inj = o.take<float>(T * HC, ok);
     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
     m.mixed_h = o.take<uint16_t>(T * N, ok); m.bo = o.take<float>(T * N, ok);
-    if (reuse_hc) m.emb = m.bo;
+    if (reuse_hc || o.alias_hc) m.emb = m.bo;
     if (bf16x2_hc(m.f16_io)) { m.xn16_lo = o.take<uint16_t>(T * D, ok); m.lo16_lo = o.take<uint16_t>(T * LR, ok); }
     if (bf16x2(m.f16_io)) m.mixed_bf_lo = o.take<uint16_t>(T * N, ok);
     m.steps_dev = o.take<int32_t>(T * strata::kernels::kStepCount, ok);
@@ -2083,6 +2129,7 @@ bool Prefill::carve(size_t T, void* alloc) {
             a.sg = a.weight + T * K;
         }
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
+        if (!ok) return false;  // A null base would turn the suballocators into owned allocations.
         m.region = base;
         // HC finishes mixing its gates before GDN, QSA or MoE uses this arena.
         if (reuse_hc) {
@@ -2131,6 +2178,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         const MmqPlan& mp = mmq_plan();
 #if defined(STRATA_HAVE_Q4S)
         const bool q4s = is_q4s_layout();
+        if (o.alias_hc && !q4s) return false;
         const bool q4s_only = strata::kernels::cpu::expert_layout().sk;
         const bool compact_input = share_routed_input(layout_ok, T, m.g->n_expert, fz);
         m.Xs = (!q4s_only && mp.fallback && !compact_input) ? c.take<uint16_t>(T * K * N, ok) : nullptr;
@@ -2138,6 +2186,12 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.Hh = (reuse.expert_hidden) ? m.mixed_bf : ((!q4s_only && mp.fallback) ? c.take<uint16_t>(T * K * kFF, ok) : nullptr);
         m.Dm = c.take<float>(T * K * N, ok);
         if (q4s) {
+            if (o.alias_hc) {
+                if (!m.GU || !m.Dm || T * K * N < T * D ||
+                    mb.gu * sizeof(float) < T * (D + (hc_pad() ? XN_PAD : 0)) * sizeof(uint16_t)) return false;
+                m.xn16 = reinterpret_cast<uint16_t*>(m.GU);
+                m.gated = m.Dm;
+            }
             m.q4s_xr = c.take<float>(T * N, ok);
             m.q4s_act = c.take<float>(T * K * kFF, ok);
             m.q4s_ptr_dev = c.take<const uint8_t*>((size_t) m.g->n_expert, ok);
@@ -2224,6 +2278,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     take_stage(o, ss, s, m.stage, ok);
     if (o.base != nullptr && ok) {
         m.pp_tracker.configure(o.cap, 0, pre_ring_end, post_ring_lo, o.used, ring_base_off, ring_stride_b, ring_n);
+        m.mapped_workspace = o.mapped_workspace;
     } else if (m.borrowed) {
         m.pp_tracker.mark_all_dirty();
     } else {
@@ -2250,6 +2305,7 @@ bool Prefill::idle(std::string& err) try {
 
 bool Prefill::borrow_slot_touched(uint64_t rel_lo, uint64_t rel_hi) const {
     if (!impl_ || !impl_->borrowed) return true;
+    if (impl_->mapped_workspace) return false;
     return impl_->pp_tracker.slot_touched(rel_lo, rel_hi);
 }
 
@@ -2274,15 +2330,15 @@ bool Prefill::relayout(int64_t chunk, void *borrow, uint64_t borrow_bytes,
         err = "prefill: relayout: the stream failed";
         return false;
     }
-    bool ok = true;
     Alloc o;
     o.base = (uint8_t*) borrow;
     o.cap = borrow_bytes;
     o.owned = &m.owned;
-    uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
-    void* ws = o.take<uint8_t>(GEMM_WS, ok);
-    if (ok) m.gemm.rebind(gs, GEMM_SCRATCH, ws, GEMM_WS);
-    if (!ok || !carve((size_t) chunk, &o)) {
+    uint16_t* gs;
+    void* ws;
+    const size_t T = size_t(chunk);
+    const bool can_alias = !fused_layout(T, m.src != nullptr) && !gr_unfused();
+    if (!carve_prompt(o, T, can_alias, gs, ws, [&] { return carve(T, &o); })) {
         size_t fb = 0, tb = 0;
         /*
         DPCT1106: 'cudaMemGetInfo' was migrated with the Intel extensions
@@ -2302,6 +2358,7 @@ bool Prefill::relayout(int64_t chunk, void *borrow, uint64_t borrow_bytes,
               std::to_string(o.failed_bytes >> 20) + " MiB)";
         return false;
     }
+    m.gemm.rebind(gs, GEMM_SCRATCH, ws, GEMM_WS);
     return true;
 }
 catch (sycl::exception const &exc) {
@@ -3424,6 +3481,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
     const core::ModelGeometry& g = *m.g;
     core::SessionState& ss = *m.ss;
     if (m.borrowed) m.pp_tracker.note_workspace_active();
+    if (m.mapped_workspace) qwen4_bmg::q4s_workspace_epoch.fetch_add(1, std::memory_order_relaxed);
     if (!m.co_segs.empty()) {
         for (const auto& csg : m.co_segs) {
             if (csg.ss->shared_kv && csg.len > 0 &&

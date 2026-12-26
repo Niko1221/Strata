@@ -34,6 +34,9 @@
 #if defined(STRATA_HAVE_Q4S)
 #include "strata/core/q4s_header.hpp"
 #include "strata/kernels/q4s_expert_sycl.hpp"
+#ifdef STRATA_Q4S_BMG_AOT
+#include "q4s_hc_workspace.hpp"
+#endif
 #endif
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/ep_mem.hpp"
@@ -673,7 +676,7 @@ Verifier::~Verifier() {
 #endif
         if (expert_usage_counts_d_) sycl::free(expert_usage_counts_d_, *cs_);
 #ifdef STRATA_Q4S_BMG_AOT
-        if (q4s_hc_) sycl::free(q4s_hc_, *cs_);
+        if (q4s_hc_ && q4s_hc_sources_.empty()) sycl::free(q4s_hc_, *cs_);
 #endif
         for (auto& kv : exec_bm_)
             if (kv.second) delete (kv.second);
@@ -729,6 +732,50 @@ Verifier::~Verifier() {
 }
 
 #ifdef STRATA_Q4S_BMG_AOT
+// Prompt and verifier execute serially in the single-client Q4S path.
+// The verifier borrows this storage between prompts. Keep BF16 as the
+// fallback whenever even one exponent group cannot be packed losslessly.
+void Verifier::prepare_workspace_hc(void* storage, size_t bytes) {
+    using namespace strata::kernels::q4s_hc;
+    if (!storage || q4s_hc_ || !wt_ || !g_ || !cs_ || !cs_->is_in_order() ||
+        !qwen4_bmg::partial_q4s() || !default_gr() || prof_on_ || g_stepped || qcnt_ ||
+        2 * g_->n_layers != workspace_banks || g_->n_embd != 2048 || g_->hc != 4 ||
+        g_->hc_lr != 256 || bytes < workspace_banks * bank_bytes) return;
+    std::vector<const uint16_t*> sources;
+    sources.reserve(3 * workspace_banks);
+    for (int bank = 0; bank < workspace_banks; ++bank) {
+        const LayerView layer(*wt_, bank / 2);
+        auto add = [&](const char* name, int cols, int rows) {
+            const std::string prefix = bank % 2 ? "hc_ffn_" : "hc_attn_";
+            const auto* w = layer.get((prefix + name).c_str());
+            if (!w || !w->data || w->kind != WeightKind::Bf16InF32 || w->ne0 != cols || w->ne1 != rows ||
+                w->ne2 != 0 || w->hc_q8 || w->q8_scale || (reinterpret_cast<uintptr_t>(w->data) & 15)) return false;
+            sources.push_back(reinterpret_cast<const uint16_t*>(w->data));
+            return true;
+        };
+        if (!add("down.weight", 8192, 256) || !add("inject.weight", 8192, 4) || !add("up.weight", 256, 8192)) return;
+    }
+    auto* dst = static_cast<uint8_t*>(storage);
+    auto release = [&](int* p) { sycl::free(p, *cs_); };
+    std::unique_ptr<int, decltype(release)> flag(nullptr, release);
+    try {
+        flag.reset(sycl::malloc_device<int>(1, *cs_));
+    } catch (const sycl::exception& ex) {
+        if (ex.code() == sycl::errc::memory_allocation) return;
+        throw;
+    }
+    if (!flag) return;
+    cs_->memset(flag.get(), 0, sizeof(int));
+    pack_workspace<true>(*cs_, sources.data(), dst, flag.get());
+    int invalid = 1;
+    cs_->memcpy(&invalid, flag.get(), sizeof(int)).wait_and_throw();
+    if (invalid) return;
+    q4s_hc_sources_ = std::move(sources);
+    q4s_hc_epoch_ = qwen4_bmg::q4s_workspace_epoch.load(std::memory_order_relaxed);
+    q4s_hc_ = dst;
+    std::fprintf(stderr, "strata verify: Q4S workspace HC active\n");
+}
+
 void Verifier::prepare_q4s_hc(size_t spare_bytes) {
     using namespace strata::kernels::q4s_hc;
     if (q4s_hc_ || !ar_on() || !default_gr() || prof_on_ || g_stepped || qcnt_ || !wt_ || !g_ ||
@@ -1682,7 +1729,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 }
             }
 #ifdef STRATA_Q4S_BMG_AOT
-            if (default_gr() && ar_on() && !batch_rec_ && !ep_on() && !prof_on_ && !g_stepped && !qcnt_ &&
+            if (default_gr() && (ar_on() || partial) && !batch_rec_ && !ep_on() && !prof_on_ && !g_stepped && !qcnt_ &&
                 lb_ == 0 && le_ == g.n_layers && xq_ && nat_xq_ && strata::kernels::cpu::expert_layout().sk) {
                 auto first = fa[0];
                 first.q8_mixed = half == 0 ? xq_ : nat_xq_ + size_t(tb) * (N / 32) * 36;
@@ -3396,6 +3443,15 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     if (ss.shared_kv && !shared_kv_prepare_write(ss, pos0, T, (void*) cs_, err)) return false;
     refresh_ar();
+#ifdef STRATA_Q4S_BMG_AOT
+    if (!q4s_hc_sources_.empty()) {
+        const auto epoch = qwen4_bmg::q4s_workspace_epoch.load(std::memory_order_relaxed);
+        if (q4s_hc_epoch_ != epoch) {
+            q4s_hc::pack_workspace<false>(*cs_, q4s_hc_sources_.data(), q4s_hc_);
+            q4s_hc_epoch_ = epoch;
+        }
+    }
+#endif
     if (!capture(T, err) || !capture_commit(err)) return false;
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
