@@ -529,10 +529,15 @@ def hip_gpu_list() -> list:
     "gpu" numbers index THIS list; the Windows display-adapter list below is in display order, which on a
     PC with more than one AMD card is not the same order, and labelling a run from it names the wrong card."""
     probe = ROOT / "engine" / ("strata-device.exe" if os.name == "nt" else "strata-device")
-    try:
-        if not probe.exists() or json.loads((probe.parent / "BUILD.json").read_text(encoding="utf-8")).get("backend") != "hip":
-            return []
-    except (OSError, ValueError):
+    hip_engine = False                                       # the rule setup's hip_devices follows: a checkout's build record, or a component's manifest
+    for record in ("BUILD.json", "engine-component.json"):   # utf-8-sig reads a BOM-prefixed file too: a hand-edited record stays a HIP engine
+        try:
+            hip_engine = json.loads((probe.parent / record).read_text(encoding="utf-8-sig")).get("backend") == "hip"
+        except (OSError, ValueError, AttributeError):
+            continue
+        if hip_engine:
+            break
+    if not probe.exists() or not hip_engine:
         return []
     env = dict(os.environ)
     env.pop("HIP_VISIBLE_DEVICES", None)      # the runtime's own numbering, whatever the shell exports
