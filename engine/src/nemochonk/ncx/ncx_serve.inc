@@ -469,6 +469,8 @@ static std::string ncx_pct_decode(const std::string& s) {
 static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis,
                          int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024) {
     tmax = ncx::clamp_prefill_tmax(tmax, e.Tmax);
+    const char* cold = std::getenv("NCX_RESET_EXPERTS");
+    const bool reset_pool = cold && std::atoi(cold) != 0 && e.peer_pool && e.cpool && !e.tier.full;
     struct Q {
         std::mutex mu;
         std::condition_variable cv;
@@ -857,6 +859,20 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         } else {
             park_live();
             e.reset();
+            if (reset_pool) {
+                // A fresh prompt can otherwise inherit the last request's CPU/GPU
+                // routing. reset() drained both streams and reset the heat prior.
+                // Invalidate local slots and refill on demand. Keep peer ownership.
+                auto& t = e.tier;
+                std::fill(t.slot_g.begin(), t.slot_g.end(), -1);
+                std::fill(t.res.begin(), t.res.end(), -1);
+                std::fill(t.last.begin(), t.last.end(), 0);
+                std::fill(t.miss_heat.begin(), t.miss_heat.end(), 0);
+                t.clock = 1;
+                std::fill(e.slot_promo_gen.begin(), e.slot_promo_gen.end(), 0);
+                std::fill(e.tab_dirty.begin(), e.tab_dirty.end(), 1);
+                e.vlru.rebuild(t.nhot_active, t.slot_cap, t.slot_g, t.last);
+            }
             e.mtp.reset_ring(0);
             live.clear();
             live_imgs = new_live_imgs;
@@ -1110,6 +1126,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             static Spec2* sp_sampled = nullptr;
             static float last_sampled_temp = -1.f;
             Spec2*& sp_slot = (temp <= 0.f) ? sp_greedy : sp_sampled;
+            // Window calibration also influences which experts are admitted.
+            if (reset_pool && reused == 0) {
+                delete sp_slot;
+                sp_slot = nullptr;
+            }
             if (!sp_slot) sp_slot = new Spec2(e);
             Spec2& S = *sp_slot;
             S.cfg.mtp_gate = temp > 0.f ? e.acfg.spec_gate_sampled : e.acfg.spec_gate;
