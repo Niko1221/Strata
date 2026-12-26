@@ -84,6 +84,8 @@ struct Options {
     // --parallel: conversations held at once (1-8), each its own state - its position, tokens, checkpoints, window rings,
     // the compressors' partial groups, the compressed KV and the index keys (a full context's each); 1: as before
     int seqs = 1;
+    std::string lora;                 // optional GGUF LoRA adapter path (--lora / --lora-scaled)
+    float lora_scale = 1.0f;          // user multiplier on top of adapter.lora_alpha / rank
 };
 
 /// A picture in the prompt: its span's rows (every position of the span carries the image token), BF16 [span][dim]

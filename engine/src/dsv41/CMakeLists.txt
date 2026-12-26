@@ -247,6 +247,9 @@ if((STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
     if(EXISTS "${_dsv41_tests_dir}/ds4_q10_cuda_test.cu")
       set_source_files_properties("${_dsv41_tests_dir}/ds4_q10_cuda_test.cu" PROPERTIES LANGUAGE HIP)
     endif()
+    if(EXISTS "${_dsv41_tests_dir}/ds4_lora_cuda_test.cu")
+      set_source_files_properties("${_dsv41_tests_dir}/ds4_lora_cuda_test.cu" PROPERTIES LANGUAGE HIP)
+    endif()
   else()
     if(NOT TARGET CUDA::cudart)
       find_package(CUDAToolkit REQUIRED)
@@ -403,6 +406,32 @@ if((STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
     set_target_properties(${_dsv41_q10_gpu_test_name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
     add_test(NAME ${_dsv41_q10_gpu_test_name} COMMAND ${_dsv41_q10_gpu_test_name})
     set_tests_properties(${_dsv41_q10_gpu_test_name} PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+
+  if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_lora_cuda_test.cu")
+    set(_dsv41_lora_gpu_test_name ds4_lora_cuda_test)
+    if(STRATA_ENABLE_HIP)
+      set(_dsv41_lora_gpu_test_name ds4_lora_hip_test)
+    endif()
+    add_executable(${_dsv41_lora_gpu_test_name} "${_dsv41_tests_dir}/ds4_lora_cuda_test.cu")
+    target_include_directories(${_dsv41_lora_gpu_test_name} PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}"
+      "${_dsv41_engine_root}/include"
+    )
+    if(STRATA_ENABLE_HIP)
+      target_compile_options(${_dsv41_lora_gpu_test_name} PRIVATE
+        "$<$<COMPILE_LANGUAGE:HIP,CXX>:SHELL:-include ${_dsv41_hip_extra_hdr}>"
+      )
+    else()
+      target_compile_options(${_dsv41_lora_gpu_test_name} PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/utf-8>
+      )
+    endif()
+    target_link_libraries(${_dsv41_lora_gpu_test_name} PRIVATE ${_dsv41_gpu_runtime} Threads::Threads)
+    set_target_properties(${_dsv41_lora_gpu_test_name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    add_test(NAME ${_dsv41_lora_gpu_test_name} COMMAND ${_dsv41_lora_gpu_test_name})
+    set_tests_properties(${_dsv41_lora_gpu_test_name} PROPERTIES SKIP_RETURN_CODE 77)
   endif()
 endif()
 

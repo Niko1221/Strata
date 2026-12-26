@@ -33,6 +33,7 @@
 #include "ds4_pool.hpp"
 #include "ds4_store.hpp"
 #include "ds4_vision.cuh"
+#include "ds4_lora.cuh"
 #if defined(STRATA_GPU_METAL)
 #include "ds4_vision_metal.h"   // the Metal tower's capability marker
 #endif
@@ -959,6 +960,9 @@ struct Layer {
     // experts, which a chunk streams in that order) - pinned on member 0, a device copy on each member
     int* vs_pin = nullptr;
     int* vs_dev = nullptr;
+    int* v2e_pin = nullptr;
+    int* v2e_dev = nullptr;
+    strata::ds4::lora::LayerLora lora;
     std::vector<int> host_list;
     std::string name;         // "layers.N." or, for the DSpark drafter's blocks, "mtp.N."
     int n_exp = 0, k_exp = 0; // routed experts, and how many a token takes (the drafter's: 128, 3)
@@ -3669,6 +3673,7 @@ struct Model::Impl {
                     err = e;
                     return false;
                 }
+            if (!o.lora.empty() && !load_lora(err)) return false;
         }
         if (o.verbose)
             std::fprintf(stderr, "ds4: dense weights loaded in %.1f s\n", (now_ms() - t0) / 1000.0);
@@ -3946,6 +3951,14 @@ struct Model::Impl {
         if (!lane_alloc(err)) return false;
         if (!place_experts(err)) return false;
         if (!load_experts(err)) return false;
+        if (!o.lora.empty()) {
+            for (Layer& l : L) {
+                if (l.host_list.empty() || l.lay.fmt != gg::kFmtMXFP4) {
+                    std::vector<float>().swap(l.lora.h_exp_a);
+                    std::vector<float>().swap(l.lora.h_exp_b);
+                }
+            }
+        }
         if (pk.gguf) make_pools();
         if (chunk > 0) {
             // the CPU lane's parts pinned (the chunks stream them to the GPUs by DMA), each layer's virtual slots
@@ -4051,6 +4064,8 @@ struct Model::Impl {
                     Layer& x = member(l, m);
                     if (!halloc(x.vs_pin, (size_t) l.n_exp, err)) return false;
                     if (!dalloc(devs[(size_t) x.dev], x.vs_dev, (size_t) l.n_exp, err)) return false;
+                    if (!halloc(x.v2e_pin, (size_t) l.n_exp, err)) return false;
+                    if (!dalloc(devs[(size_t) x.dev], x.v2e_dev, (size_t) l.n_exp, err)) return false;
                 }
             }
         }
@@ -5463,11 +5478,69 @@ struct Model::Impl {
                     std::fwrite(yv.data(), 4, yv.size(), dump_y);
                     std::fflush(dump_y);
                 }
+                if (l.lora.exp.a)
+                    strata::ds4::lora::add_set_f16(c.h16, d_bounds + i0, i0, j - i0, a, l.v2e_dev, l.lora.exp, c.y,
+                                                   nrows, l.n_exp, FF, D, d.st);
                 moe_combine(c.acc, c.y, c.pos, c.rw, T, l.k_exp, a, a + nrows, D, d.st);
             }
             i0 = j;
         }
         (void) err;
+        return true;
+    }
+
+    bool load_lora(std::string& err) {
+        strata::ds4::lora::GgufLora lg;
+        if (!strata::ds4::lora::parse_gguf_lora(o.lora, lg, err)) return false;
+        std::FILE* f = std::fopen(o.lora.c_str(), "rb");
+        if (!f) { err = "cannot reopen LoRA file: " + o.lora; return false; }
+        int sites = 0, max_rank = 0; size_t total_bytes = 0;
+        std::unordered_map<std::string, bool> used; std::vector<float> hbuf;
+        auto upload = [&](Dev& d, const std::string& tname, size_t elems, float*& dptr, std::vector<float>* hcopy) -> bool {
+            auto it = lg.tensors.find(tname);
+            if (it == lg.tensors.end()) { err = "missing LoRA tensor: " + tname; return false; }
+            if (!strata::ds4::lora::read_tensor_f32(f, lg, it->second, elems, hbuf, err)) return false;
+            if (!dalloc(d, dptr, elems, err, &d.weights)) return false;
+            CK(cudaMemcpy(dptr, hbuf.data(), elems * 4, cudaMemcpyHostToDevice));
+            if (hcopy) *hcopy = hbuf;
+            used[tname] = true; total_bytes += elems * 4;
+            return true;
+        };
+        auto load_site = [&](Dev& d, const std::string& base, size_t K, size_t N, size_t n_exp,
+                             strata::ds4::lora::Site& dst, std::vector<float>* ha, std::vector<float>* hb) -> bool {
+            const std::string na = base + ".weight.lora_a", nb = base + ".weight.lora_b";
+            auto ia = lg.tensors.find(na), ib = lg.tensors.find(nb);
+            if (ia == lg.tensors.end() && ib == lg.tensors.end()) return true;
+            if (ia == lg.tensors.end() || ib == lg.tensors.end()) { err = "incomplete LoRA pair: " + base; return false; }
+            int r = 0;
+            if (!strata::ds4::lora::infer_rank(ia->second, ib->second, K, N, n_exp, r, err)) return false;
+            const size_t mul = n_exp > 0 ? n_exp : 1;
+            if (!upload(d, na, mul * r * K, dst.a, ha) || !upload(d, nb, mul * r * N, dst.b, hb)) return false;
+            dst.rank = r; dst.scale = (lg.alpha / (float) r) * o.lora_scale;
+            if (r > max_rank) max_rank = r;
+            ++sites; return true;
+        };
+        const size_t k_wo = (size_t) g.o_groups * g.o_lora, n_eg = (size_t) (g.hc + 1) * g.dim;
+        const size_t k_eg = pk.eg_layers > 0 ? (size_t) (pk.eg_ngram - 1) * pk.eg_heads * pk.eg_hd : 0;
+        for (int il = 0; il < g.nl; ++il) {
+            Layer& l = L[(size_t) il];
+            if (l.nm != 1) { std::fclose(f); err = "LoRA currently requires layer-split (nm==1)"; return false; }
+            Dev& d = devs[(size_t) l.dev]; CK(cudaSetDevice(d.id));
+            const std::string pfx = "blk." + std::to_string(il) + ".";
+            if (!load_site(d, pfx + "attn_output_b", k_wo, (size_t) g.dim, 0, l.lora.wo_b, nullptr, nullptr) ||
+                !load_site(d, pfx + "ffn_down_shexp", (size_t) g.ff, (size_t) g.dim, 0, l.lora.s2, nullptr, nullptr) ||
+                (l.eg >= 0 && k_eg > 0 && !load_site(d, pfx + "engram_kv", k_eg, n_eg, 0, l.lora.eg, nullptr, nullptr)) ||
+                !load_site(d, pfx + "ffn_down_exps", (size_t) g.ff, (size_t) g.dim, (size_t) l.n_exp, l.lora.exp, &l.lora.h_exp_a, &l.lora.h_exp_b)) {
+                std::fclose(f); return false;
+            }
+        }
+        std::fclose(f);
+        if (sites == 0) { err = "LoRA file matched 0 target sites: " + o.lora; return false; }
+        int unused = 0; std::string first_unused;
+        for (const auto& kv : lg.tensors) if (!used.count(kv.first)) { if (first_unused.empty()) first_unused = kv.first; ++unused; }
+        if (unused > 0) std::fprintf(stderr, "ds4: warning: %d unsupported LoRA tensor(s) ignored (first: %s)\n", unused, first_unused.c_str());
+        std::fprintf(stderr, "ds4: loaded LoRA %s (sites=%d, max_rank=%d, alpha=%.3f, user_scale=%.3f, %.1f MiB across %zu GPUs)\n",
+                     o.lora.c_str(), sites, max_rank, lg.alpha, o.lora_scale, (double) total_bytes / (1024.0 * 1024.0), devs.size());
         return true;
     }
 
@@ -9072,6 +9145,16 @@ struct Model::Impl {
                 }
             };
         run_nodes(ne * DB, f);
+        if (!l.lora.h_exp_a.empty() && !l.lora.h_exp_b.empty()) {
+            for (const Ent& en : ents) {
+                for (int i = 0; i < en.n; ++i) {
+                    const int sl = en.slot0 + i;
+                    strata::ds4::lora::add_cpu_exp_row(
+                        c_xhd.data() + (size_t) sl * FF, l.lora.h_exp_a.data(), l.lora.h_exp_b.data(),
+                        c_yd.data() + (size_t) sl * E, en.e, FF, E, l.lora.exp.rank, l.lora.exp.scale);
+                }
+            }
+        }
         if (cpulog) t_r2 += now_ms() - tq2;
         {   // DS4_PROF: where the CPU lane's time goes (act prep + prefetch, gate/up, h quant, down), summed
             static const bool on = std::getenv("DS4_PROF") != nullptr;
@@ -12207,6 +12290,7 @@ struct Model::Impl {
                 engram_dequant_tok(c.eg_rows + (size_t) s0 * per, per, cols, ns, ehd, c.eg_x, s, (int) eg_fmt[(size_t) l.eg], eg_rb);
                 x3::rows_f16(c.eg_x, cols * ehd, nullptr, ns, cols * ehd, c.eg_x16, s);
                 if (!gemm(d, c, l.eg_wkv, c.eg_x16, cols * ehd, ns, c.eg_kv, (H + 1) * D, 0.0f, err)) return false;
+                if (l.lora.eg.a) strata::ds4::lora::add_dense(c.eg_x, l.lora.eg, c.eg_kv, ns, cols * ehd, (H + 1) * D, s);
                 engram_gate(c.h + (size_t) s0 * H * D, c.eg_kv, l.eg_w, H, D, ns, g.eps, s);
             }
         }
@@ -12442,6 +12526,7 @@ struct Model::Impl {
                     return false;
             x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora, c.oa16, s);
             if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err)) return false;
+            if (l.lora.wo_b.a) strata::ds4::lora::add_dense(c.oa, l.lora.wo_b, c.acc + (size_t) a0 * D, na, OG * g.o_lora, D, s);
             if (a0 == 0 && na == T) dump_sub(d, "ao", l.il, p0, T, c.acc, (size_t) T * D * 4);
         }
         if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
@@ -12470,6 +12555,10 @@ struct Model::Impl {
         }
         const int n_vs = L0.pv_n + (int) L0.host_list.size();
         CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));   // (this member's)
+        if (l.lora.exp.a && l.v2e_pin && l.v2e_dev) {
+            for (int e = 0; e < l.n_exp; ++e) l.v2e_pin[l.vs_pin[e]] = e;
+            CK(cudaMemcpyAsync(l.v2e_dev, l.v2e_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));
+        }
         moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s);
         CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (n_vs + 1) * 4, cudaMemcpyDeviceToHost, s));
         prof_mark(d, 10);
@@ -12479,6 +12568,7 @@ struct Model::Impl {
         swiglu(c.sg, c.su, T * FF, g.lim, c.sg, s);
         x3::rows_f16(c.sg, FF, nullptr, T, FF, c.sh16, s);
         if (!gemm(d, c, l.s2, c.sh16, FF, T, c.acc, D, 0.0f, err)) return false;
+        if (l.lora.s2.a) strata::ds4::lora::add_dense(c.sg, l.lora.s2, c.acc, T, FF, D, s);
         prof_mark(d, 2);
         // the expert stream's copies keep going while the device runs this layer's attention, routing and shared expert:
         // the next items (this layer's likely experts, queued when the layer before routed) go out as they are ready and
@@ -14867,6 +14957,7 @@ struct Model::Impl {
                     }
             }
             if (!mv(d, {job(l.eg_wkv, d.eg_x, d.eg_kv, T, (size_t) cols * ehd, (size_t) (H + 1) * D)}, err)) return false;
+            if (l.lora.eg.a) strata::ds4::lora::add_dense(d.eg_x, l.lora.eg, d.eg_kv, T, cols * ehd, (H + 1) * D, s);
             if (ds4_dbg("DS4_DBG_EG")) dbg_nf("eg_kv", l.il, d.eg_kv, (size_t) T * (H + 1) * D);
             dump_sub(d, "eg_kv", l.il, p0, T, d.eg_kv, (size_t) T * (H + 1) * D * 4);
             dump_sub(d, "eg_h0", l.il, p0, T, d.h, (size_t) T * H * D * 4);
@@ -14942,6 +15033,7 @@ struct Model::Impl {
                 j[gi] = job(l.wo_a[gi], d.o + (size_t) gi * per, d.oa + (size_t) gi * g.o_lora, T, HQ, (size_t) OG * g.o_lora);
             if (!mv_n(d, j, OG, err)) return false;
             if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
+            if (l.lora.wo_b.a) strata::ds4::lora::add_dense(d.oa, l.lora.wo_b, d.ao, T, OG * g.o_lora, D, s);
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
         dump_sub(d, "ao", l.il, p0, T, d.ao, (size_t) T * D * 4);
         if (nm > 1) allreduce(d.ao, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
@@ -14988,6 +15080,7 @@ struct Model::Impl {
             if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
             swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
             if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
+            if (l.lora.s2.a) strata::ds4::lora::add_dense(d.sh, l.lora.s2, d.sh_out, T, FF, D, s);
             prof_mark(d, 2);
             const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
             if (T == 1 && moe_token_path) {
@@ -15087,6 +15180,8 @@ struct Model::Impl {
                     return false;
                 }
             }
+            if (l.lora.exp.a)
+                strata::ds4::lora::add_win_exps(d.xg, d.ridx, d.rw, l.lora.exp, d.moe_out, T, l.k_exp, l.n_exp, FF, D, s);
             if (lead) st.experts += (int64_t) T * l.k_exp;
             if (nm > 1) allreduce(d.moe_out, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
             hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
@@ -15205,6 +15300,7 @@ struct Model::Impl {
         swiglu(d.sg, d.su, T * g.ff, g.lim, d.sh, s);
         if (ds4_dbg("DS4_DBG_MOE")) dbg_nf("sh", l.il, d.sh, (size_t) T * g.ff);
         if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, g.ff, D)}, err)) return false;
+        if (l.lora.s2.a) strata::ds4::lora::add_dense(d.sh, l.lora.s2, d.sh_out, T, g.ff, D, s);
         const double tw = now_ms();
         CK(cudaEventSynchronize(d.ev));
         st.gpu_wait_ms += now_ms() - tw;
@@ -15351,6 +15447,17 @@ struct Model::Impl {
                 j[nj++] = job(l.vm[(size_t) vex[i]][2], d.xhh + (size_t) vrow0[i] * g.ff, d.ed + (size_t) vrow0[i] * D,
                               vn[i], g.ff, D);
             if (!mv_n(d, j, nj, err)) return false;
+            if (l.lora.exp.a) {
+                const int r = l.lora.exp.rank;
+                for (int i = 0; i < nvex; ++i) {
+                    const int e = vex[i];
+                    strata::ds4::lora::add_dense_raw(
+                        d.xhh + (size_t) vrow0[i] * g.ff,
+                        l.lora.exp.a + (size_t) e * r * g.ff,
+                        l.lora.exp.b + (size_t) e * r * D,
+                        d.ed + (size_t) vrow0[i] * D, vn[i], g.ff, D, r, l.lora.exp.scale, s);
+                }
+            }
             dump_sub(d, "ed", l.il, p0, nrows, d.ed, (size_t) nrows * D * 4);
         }
         const double ph3 = phases ? now_ms() : 0.0;
