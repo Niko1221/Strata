@@ -22,4 +22,6 @@ Memory: the trunk (5 GiB) and as many routed experts as fit (hottest first by th
 tier (what fits in available RAM minus 8 GiB) and are copied to a scratch slot when routed to; whatever is left is read from the mapped pack.
 `--ctx` is the maximum context (KV cache is fp32, 20 KB per token), `--chunk` the prefill chunk (1024 to 2048; 4096 is a little faster).
 
-Not in this engine: the Tekken tokenizer and chat template, a server, DMTP5, vision, several slots, CPU compute of cache misses.
+The Intel engine handles one text request at a time. It supports the [server protocol](ncsy_serve.cpp)
+with `--serve`, [DMTP-5 drafting](ncsy_mtp.cpp) with `--dmtp5 FILE`, and [CPU expert computation](ncsy_cpu_moe_avx2.cpp).
+The Python server handles the Tekken tokenizer and chat template. Vision and multiple request slots are unavailable here.
