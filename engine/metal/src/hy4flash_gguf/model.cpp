@@ -13,7 +13,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <memory>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 #include <vector>
 
@@ -42,30 +44,76 @@ uint64_t plan_dense(const Model& m, int32_t* n_tensors) {
     return total;
 }
 
+std::string sibling_ngram_path(const std::string& shard1) {
+    const size_t slash = shard1.find_last_of("/\\");
+    return slash == std::string::npos ? std::string("ngram.gguf") : shard1.substr(0, slash + 1) + "ngram.gguf";
+}
+
+bool regular_file_exists(const std::string& path) {
+    struct stat st{};
+    return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
 }  // namespace
 
-std::string open(Model& m, const std::string& shard1, int32_t max_context, bool with_mtp) {
+std::string open(Model& m, const std::string& shard1, int32_t max_context, bool with_mtp,
+                 const std::string& engram_override, bool no_engram) {
     m.shard1_path = shard1;
+    m.no_engram = no_engram;
+    m.engram_path.clear();
+    m.engram_offset = 0;
+    m.engram_rows = 0;
+    m.engram_type = 0;
+    m.engram_row_bytes = 0;
 
-    // ---- the geometry, from BOTH shards' metadata.  The Engram table's TensorInfo comes from whichever shard
-    // holds it, because read_geometry checks that its type can express a 96-value row and that the row count
-    // matches the per-head bucket counts - the check that catches a file whose metadata and payload disagree.
+    // ---- the geometry, from trunk metadata + Engram table TensorInfo (from --engram override, a numbered
+    // shard, or an automatic sibling ngram.gguf beside a single-file trunk; suppressed when --no-engram is set).
     try {
         const GgufModel model = GgufModel::open(shard1);
         const GgufFile& meta = model.meta();
         const std::string guard = check_architecture(meta);
         if (!guard.empty()) return guard;
-        std::size_t shard = 0;
-        const TensorInfo* engram = model.find("per_layer_token_embd.weight", &shard);
-        if (engram == nullptr) return "per_layer_token_embd.weight is in none of the shards";
-        m.engram_path = model.shard(shard).path();
-        // Where the table really starts in that file.  `TensorInfo::offset` is relative to its OWN shard's data
-        // start, which is what `PleReader` (and so `EngramRows`) needs as an absolute file offset.
-        m.engram_offset = model.shard(shard).data_start() + engram->offset;
-        m.engram_rows = engram->shape.size() > 1 ? engram->shape[1] : 0;
+
+        std::unique_ptr<GgufFile> sidecar_engram;
+        const TensorInfo* engram = nullptr;
+        uint64_t engram_data_start = 0;
+
+        if (!no_engram) {
+            if (!engram_override.empty()) {
+                sidecar_engram = std::make_unique<GgufFile>(engram_override);
+                engram = sidecar_engram->find("per_layer_token_embd.weight");
+                if (engram == nullptr)
+                    return "per_layer_token_embd.weight is not in --engram file " + engram_override;
+                m.engram_path = engram_override;
+                engram_data_start = sidecar_engram->data_start();
+            } else {
+                std::size_t shard = 0;
+                engram = model.find("per_layer_token_embd.weight", &shard);
+                if (engram != nullptr) {
+                    m.engram_path = model.shard(shard).path();
+                    engram_data_start = model.shard(shard).data_start();
+                } else {
+                    const std::string sib = sibling_ngram_path(shard1);
+                    if (!regular_file_exists(sib))
+                        return "per_layer_token_embd.weight is in none of the shards and no sibling " + sib +
+                               " was found (pass --engram PATH, place ngram.gguf beside the model, or pass --no-engram)";
+                    sidecar_engram = std::make_unique<GgufFile>(sib);
+                    engram = sidecar_engram->find("per_layer_token_embd.weight");
+                    if (engram == nullptr)
+                        return "sibling " + sib + " does not hold per_layer_token_embd.weight";
+                    m.engram_path = sib;
+                    engram_data_start = sidecar_engram->data_start();
+                }
+            }
+            // Where the table really starts in that file.  `TensorInfo::offset` is relative to its OWN shard's data
+            // start, which is what `PleReader` (and so `EngramRows`) needs as an absolute file offset.
+            m.engram_offset = engram_data_start + engram->offset;
+            m.engram_rows = engram->shape.size() > 1 ? engram->shape[1] : 0;
+            m.engram_type = engram->type;
+        }
         const std::string err = hy4_flash::read_geometry(meta, m.geo, max_context, engram);
         if (!err.empty()) return err;
-        m.engram_row_bytes = m.geo.engram_row_bytes;
+        m.engram_row_bytes = no_engram ? 0u : m.geo.engram_row_bytes;
     } catch (const std::exception& e) {
         return e.what();
     }
@@ -264,12 +312,19 @@ std::string load_dense(Model& m, mtl::Context& cx) {
 std::string describe(const Model& m) {
     std::string out = hy4_flash::describe(m.geo);
     char b[1024];
+    char eng_line[512];
+    if (m.no_engram) {
+        std::snprintf(eng_line, sizeof eng_line, "disabled (--no-engram)");
+    } else {
+        std::snprintf(eng_line, sizeof eng_line, "%s (%s, %u B/row)", m.engram_path.c_str(),
+                      hy4q::type_name((int) m.engram_type), m.engram_row_bytes);
+    }
     std::snprintf(b, sizeof b,
                   "\n  shard 1        %s\n"
                   "  engram shard   %s\n"
                   "  dense          %d tensors, %" PRIu64 " B = %.4f GiB resident (%zu of the MTP block left out)\n"
                   "  experts        %zu ordinals, %d per block",
-                  m.shard1_path.c_str(), m.engram_path.c_str(), m.dense_plan_tensors, m.dense_plan_bytes,
+                  m.shard1_path.c_str(), eng_line, m.dense_plan_tensors, m.dense_plan_bytes,
                   (double) m.dense_plan_bytes / (double) (1ull << 30), m.skipped.size(), m.experts.size(),
                   m.geo.n_experts);
     out += b;

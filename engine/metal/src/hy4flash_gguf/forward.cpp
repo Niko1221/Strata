@@ -229,6 +229,7 @@ struct ElemArgs {
 struct EngramRowArgs {
     uint32_t dim, columns, row_bytes, out_stride;
     float eps;
+    uint32_t row_type;
 };
 struct EngramArgs {
     uint32_t n_embd, hc, x_stride, kv_stride;
@@ -286,7 +287,7 @@ struct Forward::Impl {
     bool pf_mma_ok = false, pf_mma_idx_ok = false;
     std::map<std::array<uint64_t, 3>, DenseGemvF32> gemv_;
     std::map<std::array<uint64_t, 6>, DenseGemvF32> gemvh_;   // per-head weights, one dispatch for all heads
-    std::map<std::pair<int, int>, MoeF32> moe_;
+    std::map<std::array<int, 3>, MoeF32> moe_;
 
     // state
     mtl::Buffer kv, idxc;               // the MLA latent cache (sparse full + sliding ring) and indexer cache
@@ -456,11 +457,12 @@ struct Forward::Impl {
         for (size_t i = 1; i < t->shape.size(); ++i) rows *= t->shape[i];
         return gv(t->type, n_in, (uint32_t) rows);
     }
-    const MoeF32& moe(int gu_type, int d_type) {
-        const std::pair<int, int> k{gu_type, d_type};
+    const MoeF32& moe(int gate_type, int up_type, int d_type) {
+        const std::array<int, 3> k{gate_type, up_type, d_type};
         auto it = moe_.find(k);
         if (it == moe_.end())
-            it = moe_.emplace(k, MoeF32(*cx, lib, gu_type, d_type, (uint32_t) latent, (uint32_t) expert_ff)).first;
+            it = moe_.emplace(k, MoeF32(*cx, lib, gate_type, up_type, d_type, (uint32_t) latent, (uint32_t) expert_ff))
+                     .first;
         return it->second;
     }
 
@@ -742,7 +744,7 @@ std::string Forward::Impl::open(Model& mm, mtl::Context& c, const std::string& p
 
     if (const std::string e = resolve(); !e.empty()) return e;
     if (const std::string e = alloc(); !e.empty()) return e;
-    if (!pack.empty()) {
+    if (!mm.no_engram && !pack.empty()) {
         if (const std::string e = eng.open(mm, pack); !e.empty()) return "Engram: " + e;
         eng_ready = true;
     }
@@ -772,7 +774,7 @@ std::string Forward::Impl::resolve() {
         b.id = l;
         b.heads = s.n_heads;
         b.ordinal = s.expert_ordinal;
-        b.engram_table = s.engram_table;
+        b.engram_table = m->no_engram ? -1 : s.engram_table;
         b.sliding = s.attention == hy4_flash::Attention::Sliding;
         b.has_indexer = s.has_indexer;
         b.dense_ffn = s.expert_ordinal < 0;
@@ -932,7 +934,7 @@ void Forward::Impl::alloc_scratch(int Tm, int as, int ms, const std::function<mt
         du = f32((size_t) Tm * m->geo.dense_ff);
         da = f32((size_t) Tm * m->geo.dense_ff);
     }
-    eng_rows = get((size_t) Tm * (size_t) cols * (m->engram_row_bytes != 0 ? m->engram_row_bytes : 1));
+    eng_rows = get(std::max<size_t>(16, (size_t) Tm * (size_t) cols * (m->engram_row_bytes != 0 ? m->engram_row_bytes : 1)));
     eng_valid = f32((size_t) Tm * cols);
     eng_any = f32((size_t) Tm);
     eng_r = f32((size_t) Tm * m->geo.engram_lookup_dim());
@@ -1065,7 +1067,7 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
             mtl::Dispatch d;
             d.p = &p_eng_rows;
             EngramRowArgs a{(uint32_t) m->geo.engram_head_dim, (uint32_t) cols, m->engram_row_bytes,
-                            (uint32_t) m->geo.engram_lookup_dim(), kEngramEps};
+                            (uint32_t) m->geo.engram_lookup_dim(), kEngramEps, m->engram_type};
             d.args = {mtl::Arg::B(eng_rows), mtl::Arg::B(m->dense, b.t[W_E_LOOK]->offset), mtl::Arg::B(eng_valid),
                       mtl::Arg::B(eng_r), mtl::Arg::V(a)};
             d.grid[0] = uT * (uint32_t) cols;
@@ -1480,7 +1482,7 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
         gv(rd).append(ds, m->dense, rd->offset, fnorm, (uint32_t) n_embd, rdown, (uint32_t) latent, 0, uT);
         cut_wait.push_back(early ? (int) ds.size() : cuts.back());
         const ExpertSlices& es = m->experts[(size_t) b.ordinal];
-        const MoeF32& mo = moe(es.type[kGate], es.type[kDown]);
+        const MoeF32& mo = moe(es.type[kGate], es.type[kUp], es.type[kDown]);
         MoeArgs ma{};
         ma.gate_off = 0;
         ma.up_off = m->stream.up_in_slot(b.ordinal);
@@ -1493,6 +1495,7 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
         ma.n_ff = (uint32_t) expert_ff;
         ma.topk = (uint32_t) topk;
         ma.limit = b.clamp;
+        const uint32_t up_row = (uint32_t) hy4q::row_bytes(es.type[kUp], latent);
         // The experts in SUB-BATCHES of positions (MoeSlots' note): h, its prepared plane and ye are indexed by
         // entry, so a chunk of 1024 x 16 entries would need 635 MB of them.  Every sub-batch reads the same
         // experts out of the arena - the SSD read happened once per chunk, at the cut above - and an entry's
@@ -1522,15 +1525,34 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
                 d.ind_off = 4 * 3 * (((size_t) h * kMaxArenaChunks + c) * 2 + (size_t) kind);
             };
             auto half = [&](const mtl::Buffer& p, int h) {
-                size_t at = ds.size();
-                for (uint32_t c = 0; c < nch; ++c) {
-                    const size_t n0 = ds.size();
-                    mo.append_gu(ds, ps.for_chunk(sa, c, s), m->stream.chunk((int) c), p, rdown, xo_in, xp, hbuf);
-                    indirect(h, c, 0, n0);
+                if (mo.split_gu()) {
+                    size_t at = ds.size();
+                    for (uint32_t c = 0; c < nch; ++c) {
+                        const size_t n0 = ds.size();
+                        mo.append_gate(ds, ps.for_chunk(sa, c, s), m->stream.chunk((int) c), p, rdown, xo_in, xp, hbuf);
+                        indirect(h, c, 0, n0);
+                    }
+                    relax_after(ds, at, kOverlapMoeGu);
+                    MoeArgs sa_up = sa;
+                    sa_up.gu_row = up_row;
+                    at = ds.size();
+                    for (uint32_t c = 0; c < nch; ++c) {
+                        const size_t n0 = ds.size();
+                        mo.append_up_glu(ds, ps.for_chunk(sa_up, c, s), m->stream.chunk((int) c), p, rdown, xo_in, xp, hbuf);
+                        indirect(h, c, 0, n0);
+                    }
+                    relax_after(ds, at, kOverlapMoeGu);
+                } else {
+                    size_t at = ds.size();
+                    for (uint32_t c = 0; c < nch; ++c) {
+                        const size_t n0 = ds.size();
+                        mo.append_gu(ds, ps.for_chunk(sa, c, s), m->stream.chunk((int) c), p, rdown, xo_in, xp, hbuf);
+                        indirect(h, c, 0, n0);
+                    }
+                    relax_after(ds, at, kOverlapMoeGu);   // the arena chunks hold disjoint groups, so disjoint entry rows
                 }
-                relax_after(ds, at, kOverlapMoeGu);   // the arena chunks hold disjoint groups, so disjoint entry rows
                 mo.append_xprep_h(ds, hbuf, hp, nt * (uint32_t) topk);
-                at = ds.size();
+                size_t at = ds.size();
                 for (uint32_t c = 0; c < nch; ++c) {
                     const size_t n0 = ds.size();
                     mo.append_down(ds, ps.for_chunk(sa, c, s), m->stream.chunk((int) c), p, hbuf, hp, ye);

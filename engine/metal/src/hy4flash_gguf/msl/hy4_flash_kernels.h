@@ -51,7 +51,8 @@ inline std::vector<std::string> hy4_flash_kernel_files() {
     // hy4_flash_units.metal, hy4_flash_gemv.metal, written from FORMAT-SPEC.md); the shared quant.metal / units.metal /
     // gemv.metal and the quant header they need are not compiled into this library (hy4_flash_prelude() says so).
     std::vector<std::string> f{d + "hy4_flash_fp.metal", d + "hy4_flash_iq2xxs_grid.metal",
-                               d + "hy4_flash_iq3xxs_grid.metal", d + "hy4_flash_quant.metal",
+                               d + "hy4_flash_iq3xxs_grid.metal", d + "hy4_flash_iq_grids.metal",
+                               d + "hy4_flash_quant.metal",
                                d + "hy4_flash_units.metal", d + "hy4_flash_gemv.metal",
                                d + "hy4_flash_common.metal", d + "hy4_flash_norm.metal", d + "hy4_flash_rope.metal",
                                d + "hy4_flash_act.metal", d + "hy4_flash_hc.metal", d + "hy4_flash_moe.metal",
@@ -82,11 +83,38 @@ inline std::string hy4_flash_prelude() { return "#define NO_GGML_COMMON\n"; }
 // which is arithmetically what decode does for the same position.
 inline constexpr int kHy4FlashGemvMaxTok = 8;
 
-// GGUF type ids of the dense weights hy4-flash reads with f32 activations.  Q8_0 (attn projections, token_embd), F32
-// (hc_fn in this checkpoint) and BF16 (the output head) all read units.metal's RAW x plane, so no xprep pass is
-// needed and the activation stays f32 end to end.  Q3_K / Q4_K need the prepared planes instead.
-inline bool gemv_f32_raw_x(int gguf_type) { return gguf_type == 8 || gguf_type == 0 || gguf_type == 30; }
-inline int gemv_unit(int gguf_type) { return (gguf_type == 0 || gguf_type == 30) ? 16 : 32; }
+// Prepared activation plane kind (must match hy4_flash_units.metal).
+enum { kXkRaw = 0, kXkQ2 = 1, kXkP4 = 2, kXkP2 = 3 };
+inline int xprep_kind(int gguf_type) {
+    switch (gguf_type) {
+        case 42: return kXkQ2;             // Q2_0
+        case 12: return kXkP4;             // Q4_K
+        case 11: case 14: return kXkP2;    // Q3_K, Q6_K
+        default: return kXkRaw;            // F32, F16, BF16, Q8_0, Q1_0, Q2_K, Q5_K, IQ2_*, IQ3_*, IQ4_*
+    }
+}
+inline bool xprep_needed(int gguf_type) { return xprep_kind(gguf_type) != kXkRaw; }
+
+// GGUF type ids of the dense weights that read raw f32 activations directly (no xprep plane needed).
+inline bool gemv_f32_raw_x(int gguf_type) { return !xprep_needed(gguf_type); }
+inline int gemv_unit(int gguf_type) {
+    switch (gguf_type) {
+        case 0: case 1: case 30:
+        case 16: case 17: case 18: case 21: case 22:
+            return 16;
+        default:
+            return 32;
+    }
+}
+inline bool dense_mm_supports(int gguf_type) {
+    switch (gguf_type) {
+        case 0: case 1: case 8: case 10: case 11: case 12: case 13: case 14:
+        case 16: case 17: case 18: case 20: case 21: case 22: case 23: case 30: case 41:
+            return true;
+        default:
+            return false;
+    }
+}
 
 struct GemvTile {
     int lpr, nr, sg, ks;   // gemv<F, LPR, NR, SG, KS>
@@ -207,24 +235,9 @@ inline GemvTile gemv_head_tile(int gguf_type, uint32_t n_in, uint32_t n_out) {
     return t;
 }
 
-// ---- the prepared activation plane (units.metal xprep) --------------------------------------------------------------
-// xprep writes, per token row of n floats, four planes - raw, x * 4^-(i%8), x * 2^-(8 (i%4)), x * 2^-(8 (i%2)) - and
-// then the per-16 sums; XP = [4][n_tok][n] floats followed by S16 = [n_tok][n / 16].  The scalings are exact powers
-// of two, so the activation is still f32 and nothing is quantized.  A format reads the plane its decoder's mask
-// trick needs, so the kind must match units.metal's XKind<F>.
-enum { kXkRaw = 0, kXkQ2 = 1, kXkP4 = 2, kXkP2 = 3 };
-inline int xprep_kind(int gguf_type) {
-    switch (gguf_type) {
-        case 42: return kXkQ2;             // Q2_0
-        case 12: case 13: return kXkP4;    // Q4_K, Q5_K
-        case 11: case 14: return kXkP2;    // Q3_K, Q6_K
-        default: return kXkRaw;            // Q8_0, F32, BF16, IQ2_XXS, the i-quants
-    }
-}
 // Floats xprep writes for a window of n_tok rows of n values.  The raw plane equals x, so a format whose kind is
 // kXkRaw can be given the activation buffer directly and no xprep pass is needed.
 inline size_t xprep_floats(uint32_t n, uint32_t n_tok) { return (size_t)n_tok * n * 4 + (size_t)n_tok * (n / 16); }
-inline bool xprep_needed(int gguf_type) { return xprep_kind(gguf_type) != kXkRaw; }
 
 // ---- the routed experts' GEMVs --------------------------------------------------------------------------------------
 // Frozen, like gemv_tile: a function of the format and the width, never of the window or of the group's entry count
@@ -249,6 +262,12 @@ inline std::string moe_name(const char* kind, int gguf_type, const GemvTile& t) 
 }
 inline std::string moe_gu_name(int gguf_type, uint32_t n_in) {
     return moe_name("gu", gguf_type, moe_tile(gguf_type, n_in));
+}
+inline std::string moe_gate_name(int gguf_type, uint32_t n_in) {
+    return moe_name("gate", gguf_type, moe_tile(gguf_type, n_in));
+}
+inline std::string moe_up_glu_name(int gguf_type, uint32_t n_in) {
+    return moe_name("up_glu", gguf_type, moe_tile(gguf_type, n_in));
 }
 inline std::string moe_down_name(int gguf_type, uint32_t n_in) {
     return moe_name("down", gguf_type, moe_down_tile(gguf_type, n_in));

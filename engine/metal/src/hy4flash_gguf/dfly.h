@@ -128,6 +128,43 @@ private:
     DflyStats st_;
 };
 
+/// Metadata and schema summary parsed from a DFly2.1 GGUF (both AngelSlim v2 and compact GSQ-RCO v2 naming).
+struct DflyHeaderInfo {
+    int schema_version = 0;
+    bool compact_v2 = false;
+    int n_layers = 5;
+    int block_size = 8;
+    int max_drafts = 7;
+    int n_embd = 0;
+    int n_ff = 0;
+    int n_head = 0;
+    int q_lora = 0;
+    int kv_lora = 0;
+    int rope_dim = 0;
+    int kv_w = 0;
+    int qk = 0;
+    int v_head = 0;
+    int vocab = 0;
+    int mask_id = 0;
+    int lc_inter = 0;
+    int lc_rank = 0;
+    int lc_slots = 0;
+    bool causal = true;
+    bool has_lc = true;
+    bool conf_with_lc = true;
+    bool sample_from_anchor = true;
+    float eps = 1e-5f;
+    float rope_base = 1e7f;
+    int target_layers[5] = {25, 29, 33, 37, 41};
+    int matrix_type = 0;   // GGUF type of blk.0.attn_q_a.weight (Q8_0=8 or BF16=30)
+};
+
+/// Inspects and validates a DFly2.1 GGUF header (96 tensors, compact or standard v2 naming, shape-inferred metadata,
+/// ARR[I32]/ARR[U32] target_kv_layers) without requiring a Metal device or loading weight payloads.
+std::string inspect_dfly21_header(const std::string& gguf_path, DflyHeaderInfo& out, int trunk_hidden = 0,
+                                  int trunk_kv_lora = 0, int trunk_rope_dim = 0, int trunk_qk = 0, int trunk_v = 0,
+                                  int trunk_vocab = 0, float trunk_rope_base = 1e7f);
+
 /// Searches beside `model_path` (same directory and parent directory) for a companion Hy4.1 DFly2.1 GGUF file.
 std::string auto_discover_dfly21(const std::string& model_path);
 

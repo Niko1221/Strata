@@ -198,23 +198,26 @@ public:
           // gemv_30_8_2_4_1 rather than gemv_30_8_1_4_1.
           tile_(heads.any() ? strata_hy4_flash_metal::gemv_head_tile(gguf_type, n_in, n_out)
                             : strata_hy4_flash_metal::gemv_tile(gguf_type, n_in, n_out)),
-          n_in_(n_in), n_out_(n_out), row_bytes_(row_bytes), heads_(heads) {
+          n_in_(n_in), n_out_(n_out), row_bytes_(row_bytes), heads_(heads),
+          need_xprep_(strata_hy4_flash_metal::xprep_needed(gguf_type)) {
         const bool h = heads.any();
-        if (h && !strata_hy4_flash_metal::gemv_f32_raw_x(gguf_type)) {
-            // gemv.metal offsets the s16 plane like x, which is only right for formats that never read it
-            std::fprintf(stderr, "hy4_flash dense gemv: per-head dispatch needs a raw-x format, got GGUF type %d\n",
-                         gguf_type);
-            std::abort();
-        }
+        // Raw-x formats run all heads in one dispatch via function constants 10-12; non-raw formats (Q3_K/Q4_K/Q6_K)
+        // prepare x via xprep_strided and dispatch per head cleanly when h is true.
+        const bool fused_heads = h && !need_xprep_;
         for (int t = 0; t < strata_hy4_flash_metal::kHy4FlashGemvMaxTok; ++t) {
             mtl::Constants c;
             c.i(0, t + 1);
-            if (h) c.u(10, heads.w).u(11, heads.x).u(12, heads.y);
+            if (fused_heads) c.u(10, heads.w).u(11, heads.x).u(12, heads.y);
             p_[t] = cx.pipeline(lib, tile_.engine_name(gguf_type), c);
         }
-        // prefill's MMA (hy4_flash_mm.metal): the formats it decodes, K in steps of 32, and x rows / head slices that
-        // start on a float4 (every hy4-flash dense matrix qualifies; anything else keeps the GEMV)
-        mm_ok_ = allow_mm && (gguf_type == 0 || gguf_type == 8 || gguf_type == 30) && n_in % 32 == 0 &&
+        if (need_xprep_) {
+            p_xprep_ = cx.pipeline(lib, "xprep_strided");
+            xp_ = cx.alloc(4 * strata_hy4_flash_metal::xprep_floats(
+                                   n_in, (uint32_t) strata_hy4_flash_metal::kHy4FlashGemvMaxTok));
+        }
+        // prefill's MMA (hy4_flash_mm.metal): all 17 decoded formats via Hy4Deq16<F>, K in steps of 32, and x rows /
+        // head slices that start on a float4 (reads raw x directly for all formats, zero xprep needed).
+        mm_ok_ = allow_mm && strata_hy4_flash_metal::dense_mm_supports(gguf_type) && n_in % 32 == 0 &&
                  heads.x % 4 == 0;
         if (mm_ok_ && prefill_mm_enabled()) {   // =0 does not even compile them
             mtl::Constants c;
@@ -276,29 +279,62 @@ public:
             ds.push_back(d);
             return;
         }
+        const strata_hy4_flash_metal::GemvTile run = tile_.engine_tile(type_);
         const size_t at = ds.size();
         for (uint32_t done = 0; done < n_tok; done += strata_hy4_flash_metal::kHy4FlashGemvMaxTok) {
             const uint32_t nt = std::min<uint32_t>(strata_hy4_flash_metal::kHy4FlashGemvMaxTok, n_tok - done);
             const uint32_t t = t0 + done;
-            mtl::Dispatch d;
-            d.p = &p_[nt - 1];
-            GemvArgs a{n_in_, n_out_, nt, row_bytes_, x_stride, y_stride};
-            const size_t xo = 4 * ((size_t) t * x_stride + x_base), yo = 4 * ((size_t) t * y_stride + y_base);
-            // buffer 2 is the S16 plane: the RAW formats never read it (units.metal X<F>::load leaves xsum at 0),
-            // so x is bound again rather than allocating a plane that would only be zeroed.
-            d.args = {mtl::Arg::B(W, w_off), mtl::Arg::B(x, xo), mtl::Arg::B(x, xo), mtl::Arg::B(y, yo),
-                      mtl::Arg::V(a)};
-            // (the engine's thread group shape, GemvTile::engine_tile; tile_ is the logical tile the bits follow)
-            const strata_hy4_flash_metal::GemvTile run = tile_.engine_tile(type_);
-            d.grid[0] = (n_out_ + run.rows_per_tg() - 1) / run.rows_per_tg();
-            d.grid[1] = n_heads;
-            d.tg[0] = run.sg * 32;
-            mtl::require_fit(d, "hy4_flash dense gemv");
-            ds.push_back(d);
+            if (need_xprep_) {
+                const uint32_t plane = nt * n_in_;
+                const size_t xp_off = 4 * (size_t) strata_hy4_flash_metal::xprep_kind(type_) * plane;
+                const size_t s16_off = 4 * 4 * (size_t) plane;
+                for (uint32_t hd = 0; hd < n_heads; ++hd) {
+                    const size_t wo = w_off + (size_t) hd * heads_.w;
+                    const size_t xo = 4 * ((size_t) t * x_stride + x_base + (size_t) hd * heads_.x);
+                    const size_t yo = 4 * ((size_t) t * y_stride + y_base + (size_t) hd * heads_.y);
+                    {
+                        mtl::Dispatch px;
+                        px.p = &p_xprep_;
+                        px.args = {mtl::Arg::B(x, xo), mtl::Arg::B(xp_), mtl::Arg::V(n_in_), mtl::Arg::V(nt),
+                                   mtl::Arg::V(x_stride)};
+                        px.tg[0] = 256;
+                        px.grid[0] = (uint32_t) (((size_t) nt * (n_in_ / 16) + 255) / 256);
+                        mtl::require_fit(px, "hy4_flash dense xprep");
+                        ds.push_back(px);
+                    }
+                    {
+                        mtl::Dispatch d;
+                        d.p = &p_[nt - 1];
+                        GemvArgs a{n_in_, n_out_, nt, row_bytes_, n_in_, y_stride};
+                        d.args = {mtl::Arg::B(W, wo), mtl::Arg::B(xp_, xp_off), mtl::Arg::B(xp_, s16_off),
+                                  mtl::Arg::B(y, yo), mtl::Arg::V(a)};
+                        d.grid[0] = (n_out_ + run.rows_per_tg() - 1) / run.rows_per_tg();
+                        d.grid[1] = 1;
+                        d.tg[0] = run.sg * 32;
+                        mtl::require_fit(d, "hy4_flash dense gemv (xprep)");
+                        ds.push_back(d);
+                    }
+                }
+            } else {
+                mtl::Dispatch d;
+                d.p = &p_[nt - 1];
+                GemvArgs a{n_in_, n_out_, nt, row_bytes_, x_stride, y_stride};
+                const size_t xo = 4 * ((size_t) t * x_stride + x_base), yo = 4 * ((size_t) t * y_stride + y_base);
+                // buffer 2 is the S16 plane: the RAW formats never read it (units.metal X<F>::load leaves xsum at 0),
+                // so x is bound again rather than allocating a plane that would only be zeroed.
+                d.args = {mtl::Arg::B(W, w_off), mtl::Arg::B(x, xo), mtl::Arg::B(x, xo), mtl::Arg::B(y, yo),
+                          mtl::Arg::V(a)};
+                // (the engine's thread group shape, GemvTile::engine_tile; tile_ is the logical tile the bits follow)
+                d.grid[0] = (n_out_ + run.rows_per_tg() - 1) / run.rows_per_tg();
+                d.grid[1] = n_heads;
+                d.tg[0] = run.sg * 32;
+                mtl::require_fit(d, "hy4_flash dense gemv");
+                ds.push_back(d);
+            }
         }
-        // the ceil(T / 8) splits of ONE append write disjoint token rows of y and read disjoint rows of x, so
-        // they may overlap (relax_after's contract); the first keeps its barrier against whatever wrote x
-        relax_after(ds, at, kOverlapGemvSplit);
+        // Raw-x splits write disjoint token rows of y and read disjoint rows of x, so they may overlap;
+        // xprep splits reuse xp_ so they keep their barriers.
+        if (!need_xprep_) relax_after(ds, at, kOverlapGemvSplit);
     }
 
 private:
@@ -306,7 +342,10 @@ private:
     strata_hy4_flash_metal::GemvTile tile_{1, 1, 2, 1};
     uint32_t n_in_ = 0, n_out_ = 0, row_bytes_ = 0;
     GemvHeads heads_;
+    bool need_xprep_ = false;
     mtl::Pipeline p_[strata_hy4_flash_metal::kHy4FlashGemvMaxTok];
+    mtl::Pipeline p_xprep_;
+    mtl::Buffer xp_;
     bool mm_ok_ = false;
     int mm_slot_ = -1;
     mtl::Pipeline pm_;
@@ -542,24 +581,38 @@ struct MoeSlots {
 class MoeF32 {
 public:
     MoeF32() = default;
-    /// `down_tile` (tests only) runs the down with another instantiated tile in place of moe_down_tile's - the
-    /// bitwise check of a tile change compares the two.
-    MoeF32(mtl::Context& cx, int lib, int gu_type, int d_type, uint32_t n_latent, uint32_t n_ff,
+    /// Heterogeneous (gate_type, up_type, d_type) constructor: uses fused hy4_flash_moe_gu when gate_type == up_type,
+    /// or bit-exact split hy4_flash_moe_gate + hy4_flash_moe_up_glu when gate_type != up_type.
+    MoeF32(mtl::Context& cx, int lib, int gate_type, int up_type, int d_type, uint32_t n_latent, uint32_t n_ff,
            const mtl::Constants& probe = {}, const strata_hy4_flash_metal::GemvTile* down_tile = nullptr)
-        : gu_type_(gu_type), d_type_(d_type), n_latent_(n_latent), n_ff_(n_ff),
-          tile_(strata_hy4_flash_metal::moe_tile(gu_type, n_latent)),
+        : gate_type_(gate_type), up_type_(up_type), d_type_(d_type), n_latent_(n_latent), n_ff_(n_ff),
+          tile_(strata_hy4_flash_metal::moe_tile(gate_type, n_latent)),
           dn_tile_(down_tile ? *down_tile : strata_hy4_flash_metal::moe_down_tile(d_type, n_ff)) {
         p_xprep_ = cx.pipeline(lib, "xprep");
-        p_gu_ = cx.pipeline(lib, strata_hy4_flash_metal::moe_gu_name(gu_type, n_latent), probe);
+        if (gate_type == up_type) {
+            p_gu_ = cx.pipeline(lib, strata_hy4_flash_metal::moe_gu_name(gate_type, n_latent), probe);
+        } else {
+            p_gate_ = cx.pipeline(lib, strata_hy4_flash_metal::moe_gate_name(gate_type, n_latent), probe);
+            p_up_glu_ = cx.pipeline(lib, strata_hy4_flash_metal::moe_up_glu_name(up_type, n_latent), probe);
+        }
         p_dn_ = cx.pipeline(lib, down_name(), probe);
         p_comb_ = cx.pipeline(lib, "hy4_flash_moe_combine_latent");
     }
+    /// Homogeneous (gate_type == up_type == gu_type) constructor.
+    MoeF32(mtl::Context& cx, int lib, int gu_type, int d_type, uint32_t n_latent, uint32_t n_ff,
+           const mtl::Constants& probe = {}, const strata_hy4_flash_metal::GemvTile* down_tile = nullptr)
+        : MoeF32(cx, lib, gu_type, gu_type, d_type, n_latent, n_ff, probe, down_tile) {}
 
-    std::string gu_name() const { return strata_hy4_flash_metal::moe_gu_name(gu_type_, n_latent_); }
+    bool split_gu() const { return gate_type_ != up_type_; }
+    std::string gu_name() const { return strata_hy4_flash_metal::moe_gu_name(gate_type_, n_latent_); }
+    std::string gate_name() const { return strata_hy4_flash_metal::moe_gate_name(gate_type_, n_latent_); }
+    std::string up_glu_name() const { return strata_hy4_flash_metal::moe_up_glu_name(up_type_, n_latent_); }
     std::string down_name() const { return strata_hy4_flash_metal::moe_name("down", d_type_, dn_tile_); }
     int rows_per_tg() const { return tile_.rows_per_tg(); }        ///< the gate/up's
     int down_rows_per_tg() const { return dn_tile_.rows_per_tg(); }
-    bool gu_prep() const { return strata_hy4_flash_metal::xprep_needed(gu_type_); }
+    bool gate_prep() const { return strata_hy4_flash_metal::xprep_needed(gate_type_); }
+    bool up_prep() const { return strata_hy4_flash_metal::xprep_needed(up_type_); }
+    bool gu_prep() const { return gate_prep() || up_prep(); }
     bool d_prep() const { return strata_hy4_flash_metal::xprep_needed(d_type_); }
 
     // Scratch sizes in floats, for a window of n_tok tokens with topk slots each.
@@ -581,9 +634,10 @@ public:
                    const mtl::Buffer& x, size_t x_off, const mtl::Buffer& xp, const mtl::Buffer& h) const {
         if (a.n_group == 0) return;
         const size_t plane = (size_t) a.n_tok * n_latent_;
-        const mtl::Buffer& gb = gu_prep() ? xp : x;
-        const size_t gx = gu_prep() ? 4 * (size_t) strata_hy4_flash_metal::xprep_kind(gu_type_) * plane : x_off;
-        const size_t gs = gu_prep() ? 4 * 4 * plane : x_off;   // S16 follows the four planes
+        const bool gp = gate_prep();
+        const mtl::Buffer& gb = gp ? xp : x;
+        const size_t gx = gp ? 4 * (size_t) strata_hy4_flash_metal::xprep_kind(gate_type_) * plane : x_off;
+        const size_t gs = gp ? 4 * 4 * plane : x_off;   // S16 follows the four planes
         mtl::Dispatch d;
         d.p = &p_gu_;
         d.args = {mtl::Arg::B(W), mtl::Arg::B(gb, gx), mtl::Arg::B(h), mtl::Arg::B(plan), mtl::Arg::V(a),
@@ -592,6 +646,44 @@ public:
         d.grid[1] = launch_groups(a);
         d.tg[0] = tile_.sg * 32;
         mtl::require_fit(d, "hy4_flash_moe_gu");
+        ds.push_back(d);
+    }
+
+    void append_gate(std::vector<mtl::Dispatch>& ds, const MoeArgs& a, const mtl::Buffer& W, const mtl::Buffer& plan,
+                     const mtl::Buffer& x, size_t x_off, const mtl::Buffer& xp, const mtl::Buffer& h) const {
+        if (a.n_group == 0) return;
+        const size_t plane = (size_t) a.n_tok * n_latent_;
+        const bool gp = gate_prep();
+        const mtl::Buffer& gb = gp ? xp : x;
+        const size_t gx = gp ? 4 * (size_t) strata_hy4_flash_metal::xprep_kind(gate_type_) * plane : x_off;
+        const size_t gs = gp ? 4 * 4 * plane : x_off;
+        mtl::Dispatch d;
+        d.p = &p_gate_;
+        d.args = {mtl::Arg::B(W), mtl::Arg::B(gb, gx), mtl::Arg::B(h), mtl::Arg::B(plan), mtl::Arg::V(a),
+                  mtl::Arg::B(gb, gs)};
+        d.grid[0] = (n_ff_ + tile_.rows_per_tg() - 1) / tile_.rows_per_tg();
+        d.grid[1] = launch_groups(a);
+        d.tg[0] = tile_.sg * 32;
+        mtl::require_fit(d, "hy4_flash_moe_gate");
+        ds.push_back(d);
+    }
+
+    void append_up_glu(std::vector<mtl::Dispatch>& ds, const MoeArgs& a, const mtl::Buffer& W, const mtl::Buffer& plan,
+                       const mtl::Buffer& x, size_t x_off, const mtl::Buffer& xp, const mtl::Buffer& h) const {
+        if (a.n_group == 0) return;
+        const size_t plane = (size_t) a.n_tok * n_latent_;
+        const bool up = up_prep();
+        const mtl::Buffer& ub = up ? xp : x;
+        const size_t ux = up ? 4 * (size_t) strata_hy4_flash_metal::xprep_kind(up_type_) * plane : x_off;
+        const size_t us = up ? 4 * 4 * plane : x_off;
+        mtl::Dispatch d;
+        d.p = &p_up_glu_;
+        d.args = {mtl::Arg::B(W), mtl::Arg::B(ub, ux), mtl::Arg::B(h), mtl::Arg::B(plan), mtl::Arg::V(a),
+                  mtl::Arg::B(ub, us)};
+        d.grid[0] = (n_ff_ + tile_.rows_per_tg() - 1) / tile_.rows_per_tg();
+        d.grid[1] = launch_groups(a);
+        d.tg[0] = tile_.sg * 32;
+        mtl::require_fit(d, "hy4_flash_moe_up_glu");
         ds.push_back(d);
     }
 
@@ -631,10 +723,28 @@ public:
                 const mtl::Buffer& x, size_t x_off, const mtl::Buffer& xp, const mtl::Buffer& h,
                 const mtl::Buffer& hp, const mtl::Buffer& ye, const mtl::Buffer& y, size_t y_off) const {
         append_xprep_x(ds, x, x_off, xp, a.n_tok);
-        append_gu(ds, a, W, plan, x, x_off, xp, h);
+        if (split_gu()) {
+            append_gate(ds, a, W, plan, x, x_off, xp, h);
+            append_up_glu(ds, a, W, plan, x, x_off, xp, h);
+        } else {
+            append_gu(ds, a, W, plan, x, x_off, xp, h);
+        }
         append_xprep_h(ds, h, hp, a.n_tok * a.topk);
         append_down(ds, a, W, plan, h, hp, ye);
         append_combine(ds, a, ye, plan, y, y_off);
+    }
+
+    /// Heterogeneous chain where gate and up have distinct row byte strides (`a_gate.gu_row` vs `a_up.gu_row`).
+    void append_split(std::vector<mtl::Dispatch>& ds, const MoeArgs& a_gate, const MoeArgs& a_up,
+                      const mtl::Buffer& W, const mtl::Buffer& plan, const mtl::Buffer& x, size_t x_off,
+                      const mtl::Buffer& xp, const mtl::Buffer& h, const mtl::Buffer& hp, const mtl::Buffer& ye,
+                      const mtl::Buffer& y, size_t y_off) const {
+        append_xprep_x(ds, x, x_off, xp, a_gate.n_tok);
+        append_gate(ds, a_gate, W, plan, x, x_off, xp, h);
+        append_up_glu(ds, a_up, W, plan, x, x_off, xp, h);
+        append_xprep_h(ds, h, hp, a_gate.n_tok * a_gate.topk);
+        append_down(ds, a_gate, W, plan, h, hp, ye);
+        append_combine(ds, a_gate, ye, plan, y, y_off);
     }
 
     static uint32_t n_entry_of(const MoeArgs& a) { return a.n_tok * a.topk; }
@@ -668,11 +778,11 @@ private:
         ds.push_back(d);
     }
 
-    int gu_type_ = 0, d_type_ = 0;
+    int gate_type_ = 0, up_type_ = 0, d_type_ = 0;
     uint32_t n_latent_ = 0, n_ff_ = 0;
     strata_hy4_flash_metal::GemvTile tile_{8, 1, 4, 1};      ///< gate/up
     strata_hy4_flash_metal::GemvTile dn_tile_{8, 1, 4, 1};   ///< down (moe_down_tile)
-    mtl::Pipeline p_xprep_, p_gu_, p_dn_, p_comb_;
+    mtl::Pipeline p_xprep_, p_gu_, p_gate_, p_up_glu_, p_dn_, p_comb_;
 };
 
 /// The routed experts of a PREFILL chunk as a grouped GEMM on the simdgroup matrix units, fp32 throughout
@@ -694,10 +804,16 @@ struct MoeMmTile { int tm = 64, tn = 32, sgm = 4, sgn = 1; bool half = true; boo
 class MoeMmF32 {
 public:
     using Tile = MoeMmTile;
+    static bool supports_fmt(int t) {
+        switch (t) {
+            case 10: case 11: case 12: case 13: case 14:
+            case 16: case 17: case 18: case 20: case 21: case 22: case 23:
+            case 41: return true;
+            default: return false;
+        }
+    }
     static bool supports(int gu_type, int d_type) {
-        const bool gu_ok = gu_type == 16 /* IQ2_XXS */ || gu_type == 12 /* Q4_K */ || gu_type == 11 /* Q3_K */;
-        const bool dn_ok = d_type == 12 /* Q4_K */ || d_type == 18 /* IQ3_XXS */ || d_type == 14 /* Q6_K */;
-        return gu_ok && dn_ok;
+        return supports_fmt(gu_type) && supports_fmt(d_type);
     }
     MoeMmF32() = default;
     MoeMmF32(mtl::Context& cx, int lib, uint32_t n_latent, uint32_t n_ff, Tile gu = {}, Tile dn = {},

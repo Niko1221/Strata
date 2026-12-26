@@ -57,17 +57,13 @@ static inline void mm_add(thread simdgroup_float8x8& acc, thread simdgroup_float
 }
 
 // ---- 16 consecutive weights, dequantized in fp32, stored as S -------------------------------------------------------
-static inline void mm_q4k_scale_min(int j, device const uchar* q, thread uint& d, thread uint& m) {
-    if (j < 4) {
-        d = q[j] & 63;
-        m = q[j + 4] & 63;
-    } else {
-        d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
-        m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+template <int FMT, typename S> struct MmDeq16 {
+    static inline void run(device const uchar* row, int k0, threadgroup S* dst, threadgroup const uint*) {
+        float w[16];
+        Hy4Deq16<FMT>::run(row, k0, w);
+        for (int j = 0; j < 16; ++j) dst[j] = S(w[j]);
     }
-}
-
-template <int FMT, typename S> struct MmDeq16;
+};
 
 template <typename S> struct MmDeq16<T_IQ2_XXS, S> {
     static inline void run(device const uchar* row, int k0, threadgroup S* dst, threadgroup const uint* tab) {
@@ -84,59 +80,6 @@ template <typename S> struct MmDeq16<T_IQ3_XXS, S> {
         float q[16];
         const float db = deq<T_IQ3_XXS>(b, (k0 & 255) >> 4, q, tab);
         for (int j = 0; j < 16; ++j) dst[j] = S(db * q[j]);
-    }
-};
-
-// Q4_K: 64-chunks of a 256-block are 32 low nibbles then 32 high nibbles of the same 32 bytes
-template <typename S> struct MmDeq16<T_Q4_K, S> {
-    static inline void run(device const uchar* row, int k0, threadgroup S* dst, threadgroup const uint*) {
-        device const uchar* b = row + (k0 >> 8) * 144;
-        const int k = k0 & 255, c = k >> 6, hi = (k >> 5) & 1, l0 = k & 31;
-        const float d = float(*(device const half*)b), mn = float(*(device const half*)(b + 2));
-        uint s, m;
-        mm_q4k_scale_min(2 * c + hi, b + 4, s, m);
-        const float d1 = d * float(s), m1 = mn * float(m);
-        device const uchar* q = b + 16 + 32 * c + l0;
-        for (int j = 0; j < 16; ++j) {
-            const uint v = hi ? (q[j] >> 4) : (q[j] & 15);
-            dst[j] = S(d1 * float(v) - m1);
-        }
-    }
-};
-
-// Q6_K: 16 consecutive weights starting at a 16-aligned offset k0 share one 16-element sub-block scale
-template <typename S> struct MmDeq16<T_Q6_K, S> {
-    static inline void run(device const uchar* row, int k0, threadgroup S* dst, threadgroup const uint*) {
-        device const uchar* b = row + (k0 >> 8) * 210;
-        const int k = k0 & 255, n = k >> 7, p = (k >> 5) & 3, l0 = k & 31;
-        const int sc_idx = 8 * n + 2 * p + (l0 >> 4);
-        const float d1 = float(*(device const half*)(b + 208)) * float(int(as_type<char>(b[192 + sc_idx])));
-        device const uchar* ql = b + 64 * n + 32 * (p & 1) + l0;
-        device const uchar* qh = b + 128 + 32 * n + l0;
-        for (int j = 0; j < 16; ++j) {
-            const uint low4 = p < 2 ? (ql[j] & 15u) : (ql[j] >> 4);
-            const uint hi2 = (qh[j] >> (2 * p)) & 3u;
-            dst[j] = S(d1 * float(int(low4 + 16u * hi2) - 32));
-        }
-    }
-};
-
-// Q3_K: 16 consecutive weights starting at a 16-aligned offset k0 share one 16-element sub-block scale
-template <typename S> struct MmDeq16<T_Q3_K, S> {
-    static inline void run(device const uchar* row, int k0, threadgroup S* dst, threadgroup const uint*) {
-        device const uchar* b = row + (k0 >> 8) * 110;
-        const int e0 = k0 & 255, h = e0 >> 7, s = (e0 >> 5) & 3, l0 = e0 & 31, t = e0 >> 4, hs = e0 >> 5;
-        device const uchar* sc = b + 96;
-        const uint low4 = t < 8 ? (sc[t] & 15u) : (sc[t - 8] >> 4);
-        const uint hi2 = (sc[8 + (t & 3)] >> (2 * (t >> 2))) & 3u;
-        const float d1 = float(*(device const half*)(b + 108)) * float(int(low4 + 16u * hi2) - 32);
-        device const uchar* qs = b + 32 + 32 * h + l0;
-        device const uchar* hm = b + l0;
-        for (int j = 0; j < 16; ++j) {
-            const uint lo = (qs[j] >> (2 * s)) & 3u;
-            const uint hb = (hm[j] >> hs) & 1u;
-            dst[j] = S(d1 * float(hb ? int(lo) : int(lo) - 4));
-        }
     }
 };
 
@@ -345,11 +288,24 @@ HY4_FLASH_MM(32, 64, 1, 4, float) HY4_FLASH_MM(16, 64, 1, 4, half) HY4_FLASH_MM(
 HY4_FLASH_MM(64, 32, 4, 1, half) HY4_FLASH_MM(64, 64, 4, 2, half) HY4_FLASH_MM(128, 32, 8, 1, half) HY4_FLASH_MM(128, 64, 8, 2, half)
 HY4_FLASH_MM(64, 32, 2, 2, half) HY4_FLASH_MM(64, 64, 2, 2, half) HY4_FLASH_MM(128, 32, 4, 2, half) HY4_FLASH_MM(32, 32, 2, 2, half)
 HY4_FLASH_MM(64, 32, 4, 1, float) HY4_FLASH_MM(64, 64, 4, 2, float) HY4_FLASH_MM(128, 32, 8, 1, float)
-// additional formats: Q4_K / Q3_K gate+up, IQ3_XXS / Q6_K down
-HY4_FLASH_MMGU_F(T_Q4_K, 64, 32, 4, 1, half) HY4_FLASH_MMGU_F(T_Q4_K, 64, 64, 4, 2, float) HY4_FLASH_MMGU_F(T_Q4_K, 64, 32, 4, 1, float)
-HY4_FLASH_MMGU_F(T_Q3_K, 64, 32, 4, 1, half) HY4_FLASH_MMGU_F(T_Q3_K, 64, 64, 4, 2, float) HY4_FLASH_MMGU_F(T_Q3_K, 64, 32, 4, 1, float)
-HY4_FLASH_MMDN_F(T_IQ3_XXS, 64, 32, 4, 1, half) HY4_FLASH_MMDN_F(T_IQ3_XXS, 64, 64, 4, 2, float) HY4_FLASH_MMDN_F(T_IQ3_XXS, 64, 32, 4, 1, float)
-HY4_FLASH_MMDN_F(T_Q6_K, 64, 32, 4, 1, half) HY4_FLASH_MMDN_F(T_Q6_K, 64, 64, 4, 2, float) HY4_FLASH_MMDN_F(T_Q6_K, 64, 32, 4, 1, float)
+// additional formats: all GSQ-RCO & legacy Hy4.1 routed expert quant formats
+#define HY4_FLASH_MMGU_SET(F) \
+    HY4_FLASH_MMGU_F(F, 64, 32, 4, 1, half) HY4_FLASH_MMGU_F(F, 64, 64, 4, 2, float) HY4_FLASH_MMGU_F(F, 64, 32, 4, 1, float)
+#define HY4_FLASH_MMDN_SET(F) \
+    HY4_FLASH_MMDN_F(F, 64, 32, 4, 1, half) HY4_FLASH_MMDN_F(F, 64, 64, 4, 2, float) HY4_FLASH_MMDN_F(F, 64, 32, 4, 1, float)
+HY4_FLASH_MMGU_SET(T_Q1_0)    HY4_FLASH_MMDN_SET(T_Q1_0)
+HY4_FLASH_MMGU_SET(T_Q2_K)    HY4_FLASH_MMDN_SET(T_Q2_K)
+HY4_FLASH_MMGU_SET(T_Q3_K)    HY4_FLASH_MMDN_SET(T_Q3_K)
+HY4_FLASH_MMGU_SET(T_Q4_K)
+HY4_FLASH_MMGU_SET(T_Q5_K)    HY4_FLASH_MMDN_SET(T_Q5_K)
+HY4_FLASH_MMGU_SET(T_Q6_K)    HY4_FLASH_MMDN_SET(T_Q6_K)
+                              HY4_FLASH_MMDN_SET(T_IQ2_XXS)
+HY4_FLASH_MMGU_SET(T_IQ2_XS)  HY4_FLASH_MMDN_SET(T_IQ2_XS)
+HY4_FLASH_MMGU_SET(T_IQ2_S)   HY4_FLASH_MMDN_SET(T_IQ2_S)
+HY4_FLASH_MMGU_SET(T_IQ3_XXS) HY4_FLASH_MMDN_SET(T_IQ3_XXS)
+HY4_FLASH_MMGU_SET(T_IQ3_S)   HY4_FLASH_MMDN_SET(T_IQ3_S)
+HY4_FLASH_MMGU_SET(T_IQ4_NL)  HY4_FLASH_MMDN_SET(T_IQ4_NL)
+HY4_FLASH_MMGU_SET(T_IQ4_XS)  HY4_FLASH_MMDN_SET(T_IQ4_XS)
 
 // ==== the same two kernels on Metal 4's matmul2d (MetalPerformancePrimitives) ========================================
 // The operands are staged exactly as above (fp32-dequantized weights and fp32 x, stored as S); matmul2d multiplies
@@ -497,7 +453,7 @@ HY4_FLASH_MM2K(64, 32, 4, half, 64) HY4_FLASH_MM2K(64, 64, 4, half, 64) HY4_FLAS
 // TK 128 at TM 64 would declare 34,944 B of threadgroup memory for the gate/up (two weight tiles), over the 32 KB
 // limit, so the pipeline cannot be created.
 HY4_FLASH_MM2K(32, 32, 2, float, 64) HY4_FLASH_MM2K(32, 64, 2, half, 64)   // f32 gate/up at TM 64, TK 64: > 32 KB
-// additional Hy4.1 formats: IQ2_CH (IQ2_XXS + IQ3_XXS), Q4_K_M (Q4_K + Q4_K/Q6_K), Q3_K (Q3_K + Q4_K/Q6_K)
+// additional Hy4.1 formats: legacy (IQ2_CH, Q4_K_M, Q3_K) + all GSQ-RCO routed expert quant types
 HY4_FLASH_MM2GU_F(T_Q4_K, 64, 32, 4, half) HY4_FLASH_MM2GU_F(T_Q4_K, 64, 64, 4, half)
 HY4_FLASH_MM2GU_F(T_Q4_K, 64, 32, 4, float) HY4_FLASH_MM2GU_F(T_Q4_K, 64, 64, 4, float)
 HY4_FLASH_MM2GU_F(T_Q4_K, 32, 32, 2, half) HY4_FLASH_MM2GU_F(T_Q4_K, 32, 32, 2, float)
@@ -514,3 +470,19 @@ HY4_FLASH_MM2DN_F(T_Q6_K, 64, 32, 4, half) HY4_FLASH_MM2DN_F(T_Q6_K, 64, 64, 4, 
 HY4_FLASH_MM2DN_F(T_Q6_K, 64, 32, 4, float) HY4_FLASH_MM2DN_F(T_Q6_K, 64, 64, 4, float)
 HY4_FLASH_MM2DN_F(T_Q6_K, 32, 32, 2, half) HY4_FLASH_MM2DN_F(T_Q6_K, 32, 32, 2, float)
 HY4_FLASH_MM2DN_F(T_Q6_K, 128, 32, 4, half) HY4_FLASH_MM2DN_F(T_Q6_K, 128, 32, 4, float)
+#define HY4_FLASH_MM2GU_ENG(F) \
+    HY4_FLASH_MM2GU_F(F, 64, 32, 4, half) HY4_FLASH_MM2GU_F(F, 64, 64, 4, float) HY4_FLASH_MM2GU_F(F, 64, 32, 4, float)
+#define HY4_FLASH_MM2DN_ENG(F) \
+    HY4_FLASH_MM2DN_F(F, 64, 32, 4, half) HY4_FLASH_MM2DN_F(F, 64, 64, 4, float) HY4_FLASH_MM2DN_F(F, 64, 32, 4, float)
+HY4_FLASH_MM2GU_ENG(T_Q1_0)    HY4_FLASH_MM2DN_ENG(T_Q1_0)
+HY4_FLASH_MM2GU_ENG(T_Q2_K)    HY4_FLASH_MM2DN_ENG(T_Q2_K)
+                               HY4_FLASH_MM2DN_ENG(T_Q3_K)
+HY4_FLASH_MM2GU_ENG(T_Q5_K)    HY4_FLASH_MM2DN_ENG(T_Q5_K)
+HY4_FLASH_MM2GU_ENG(T_Q6_K)
+                               HY4_FLASH_MM2DN_ENG(T_IQ2_XXS)
+HY4_FLASH_MM2GU_ENG(T_IQ2_XS)  HY4_FLASH_MM2DN_ENG(T_IQ2_XS)
+HY4_FLASH_MM2GU_ENG(T_IQ2_S)   HY4_FLASH_MM2DN_ENG(T_IQ2_S)
+HY4_FLASH_MM2GU_ENG(T_IQ3_XXS)
+HY4_FLASH_MM2GU_ENG(T_IQ3_S)   HY4_FLASH_MM2DN_ENG(T_IQ3_S)
+HY4_FLASH_MM2GU_ENG(T_IQ4_NL)  HY4_FLASH_MM2DN_ENG(T_IQ4_NL)
+HY4_FLASH_MM2GU_ENG(T_IQ4_XS)  HY4_FLASH_MM2DN_ENG(T_IQ4_XS)

@@ -147,9 +147,31 @@ set_source_files_properties(${STRATA_ROOT}/src/hy4flash_gguf/engram_io.cpp PROPE
 add_library(strata_hy4_flash_metal_host STATIC ${STRATA_HY4_FLASH_METAL_HOST_SOURCES})
 target_include_directories(strata_hy4_flash_metal_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf
                            ${CMAKE_CURRENT_SOURCE_DIR}/src/engine)
+# Derive default engine version from engine/CMakeLists.txt `project(strata VERSION X.Y.Z ...)` so `strata-hy4 --version`
+# tracks release version bumps automatically (overridable via -DSTRATA_VERSION_STR=... or -DSTRATA_ENGINE_VERSION=...).
+set(_strata_hy4_ver_default "0.1.96")
+if(EXISTS "${STRATA_ROOT}/CMakeLists.txt")
+  file(STRINGS "${STRATA_ROOT}/CMakeLists.txt" _strata_proj_lines REGEX "^[ \t]*project\\(strata[ \t]+VERSION[ \t]+[0-9]+\\.[0-9]+\\.[0-9]+")
+  if(_strata_proj_lines)
+    list(GET _strata_proj_lines 0 _strata_proj_line)
+    if(_strata_proj_line MATCHES "VERSION[ \t]+([0-9]+\\.[0-9]+\\.[0-9]+)")
+      set(_strata_hy4_ver_default "${CMAKE_MATCH_1}")
+    endif()
+  endif()
+endif()
+if(NOT DEFINED STRATA_VERSION_STR OR STRATA_VERSION_STR STREQUAL "")
+  if(DEFINED STRATA_ENGINE_VERSION AND NOT STRATA_ENGINE_VERSION STREQUAL "")
+    set(STRATA_VERSION_STR "${STRATA_ENGINE_VERSION}")
+  else()
+    set(STRATA_VERSION_STR "${_strata_hy4_ver_default}")
+  endif()
+endif()
+
 # The MSL the engine compiles at run time: msl/hy4_flash_kernels.h reads STRATA_METAL_HY4_FLASH_KERNELS, else this.
 target_compile_definitions(strata_hy4_flash_metal_host PUBLIC
-  STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl")
+  STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl"
+  STRATA_VERSION_STR="${STRATA_VERSION_STR}"
+  STRATA_ENGINE_VERSION="${STRATA_VERSION_STR}")
 target_include_directories(strata_hy4_flash_metal_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl)
 target_compile_options(strata_hy4_flash_metal_host PRIVATE -Wno-unused-parameter -Wno-deprecated-declarations)
 target_link_libraries(strata_hy4_flash_metal_host PUBLIC mtl_rt_core)   # not mtl_rt: no ref_quant (nor ggml-common) behind this engine
@@ -178,15 +200,15 @@ target_include_directories(hy4_g3g4_test PRIVATE src/hy4flash_gguf ${STRATA_ROOT
 target_link_libraries(hy4_g3g4_test PRIVATE mtl_rt_core)
 add_test(NAME hy4_g3g4 COMMAND hy4_g3g4_test)
 
-# hy4_quant_gpu_test: every format of the hy4-flash library (msl/hy4_flash_quant.metal, _units, _gemv) through the dense GEMV
-# on the golden vectors, against a float64 dot product.  Needs a Metal device; no model.
-add_executable(hy4_quant_gpu_test tests/hy4_quant_gpu_test.cpp src/hy4flash_gguf/own_quant.cpp
-               src/hy4flash_gguf/gguf_geometry_own.cpp)
+# hy4_quant_gpu_test: every format of the hy4-flash library (dense GEMV/MM, MoE GEMV/split/MM, multi-format Engram,
+# and single-file trunk + sibling ngram.gguf / --engram loader) verified on Metal against float64 oracles.
+add_executable(hy4_quant_gpu_test tests/hy4_quant_gpu_test.cpp src/hy4flash_gguf/gguf_geometry_own.cpp)
 target_include_directories(hy4_quant_gpu_test PRIVATE src/hy4flash_gguf src/hy4flash_gguf/msl)
 target_compile_definitions(hy4_quant_gpu_test PRIVATE
   HY4_VECTOR_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_format_vectors"
   STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl")
-target_link_libraries(hy4_quant_gpu_test PRIVATE mtl_rt_core)
+target_link_libraries(hy4_quant_gpu_test PRIVATE strata_hy4_flash_metal_host)
+add_test(NAME hy4_quant_gpu COMMAND hy4_quant_gpu_test)
 endif()
 
 # ---- the device runtime and the engine (mac-design) ---------------------------------------------------------------
