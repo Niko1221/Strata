@@ -6300,6 +6300,10 @@ int main(int argc, char** argv) {
         ncx::Json j;
         std::string err;
         if (!ncx::json_parse(txt.data(), txt.size(), j, err)) { std::fprintf(stderr, "prompts: %s\n", err.c_str()); return 1; }
+        e.cpu_experts_on = e.spec_allow_cpu_experts();  // match cmd_spec2 / serve (NCX_SPEC_CPU=0 for GPU-only bit-identity)
+        if (e.cpu_experts_on && e.cpool) {
+            std::fprintf(stderr, "[ncx] spec: concurrent CPU miss compute ON (set NCX_SPEC_CPU=0 for GPU-only bit-identity)\n");
+        }
         int done = 0;
         double tp = 0, ts = 0;
         uint64_t ntp = 0, nts = 0, same = 0, cmp = 0;
