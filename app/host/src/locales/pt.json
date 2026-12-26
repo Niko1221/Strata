@@ -3692,5 +3692,7 @@
   "s9215": "Remover \"{0}\" da sua biblioteca?",
   "s9216": "Compartilhar na rede local",
   "s9217": "Alterne entre as versões instaladas do motor ou remova as que não estiver usando.",
-  "s9218": "Há um modelo em execução. Descarregue-o primeiro em Modelos e tente novamente."
+  "s9218": "Há um modelo em execução. Descarregue-o primeiro em Modelos e tente novamente.",
+  "s9219": "Modo peer NVLink",
+  "s9220": "Compartilhar especialistas, camadas densas e cabeça de saída diretamente entre as duas placas NVIDIA via NVLink P2P em vez de divisão por camadas."
 }

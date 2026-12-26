@@ -3692,5 +3692,7 @@
   "s9215": "„{0}“ aus Ihrer Bibliothek entfernen?",
   "s9216": "Im lokalen Netzwerk teilen",
   "s9217": "Zwischen installierten Engine-Versionen wechseln oder nicht mehr benötigte entfernen.",
-  "s9218": "Ein Modell wird ausgeführt. Entladen Sie es zuerst unter „Modelle“ und versuchen Sie es erneut."
+  "s9218": "Ein Modell wird ausgeführt. Entladen Sie es zuerst unter „Modelle“ und versuchen Sie es erneut.",
+  "s9219": "NVLink-Peer-Modus",
+  "s9220": "Experten, dichte Schichten und Ausgabekopf direkt über NVLink P2P auf beide NVIDIA-Karten statt per Layer-Split aufteilen."
 }

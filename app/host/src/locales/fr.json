@@ -3692,5 +3692,7 @@
   "s9215": "Retirer « {0} » de votre bibliothèque ?",
   "s9216": "Partager sur le réseau local",
   "s9217": "Basculez entre les versions installées du moteur ou supprimez celles inutilisées.",
-  "s9218": "Un modèle est en cours d’exécution. Déchargez-le d’abord dans Modèles, puis réessayez."
+  "s9218": "Un modèle est en cours d’exécution. Déchargez-le d’abord dans Modèles, puis réessayez.",
+  "s9219": "Mode pair NVLink",
+  "s9220": "Partager les experts, les couches denses et la tête de sortie directement entre les deux cartes NVIDIA via NVLink P2P au lieu d’un découpage par couches."
 }
