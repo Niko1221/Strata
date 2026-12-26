@@ -5045,6 +5045,145 @@ static void test_gather_embed_superblock() {
     std::printf("[PASS] test_gather_embed_superblock (Q2_K, Q4_K, Q6_K, IQ3_XXS)\n");
 }
 
+static void test_sm120_wave2_tasks(const cudaDeviceProp& prop) {
+    if (prop.major != 12 || prop.minor != 0) {
+        std::printf("[SKIP] test_sm120_wave2_tasks (requires sm_120 Blackwell, got sm_%d%d)\n",
+                    prop.major, prop.minor);
+        return;
+    }
+    SplitMix64 rng(0x120A55AAULL);
+
+    // 1. Task 22 (v2 table adapters) + Task 18c (launch_gqa128_fp16 head-major FP16 KV parity vs FP64 CPU ref).
+    sm120w2::Context ctx;
+    CHECK_TRUE(ctx.init(0, 16, 6656, 19968), "sm120w2::Context::init on sm_120");
+    CHECK_TRUE(ctx.has(sm120w2::kGqa128Fp16), "kGqa128Fp16 must be enabled in default feature mask");
+    {
+        constexpr int n_head = 32;
+        constexpr int n_kv = 2;
+        constexpr int D = 128;
+        constexpr int cap = 512;
+        constexpr int pos0 = 250;
+        constexpr int M = 4;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+        std::vector<float> h_q(M * n_head * D);
+        std::vector<__half> h_k_hm(n_kv * cap * D, __float2half(0.0f));
+        std::vector<__half> h_v_hm(n_kv * cap * D, __float2half(0.0f));
+        for (float& x : h_q) x = rng.uniform(-0.5f, 0.5f);
+        for (int kh = 0; kh < n_kv; ++kh) {
+            for (int t = 0; t < pos0 + M; ++t) {
+                for (int d = 0; d < D; ++d) {
+                    const size_t idx = (static_cast<size_t>(kh) * cap + t) * D + d;
+                    h_k_hm[idx] = __float2half_rn(rng.uniform(-0.4f, 0.4f));
+                    h_v_hm[idx] = __float2half_rn(rng.uniform(-0.4f, 0.4f));
+                }
+            }
+        }
+        DeviceBuf<float> d_q(h_q.size()), d_out(h_q.size());
+        DeviceBuf<__half> d_k(h_k_hm.size()), d_v(h_v_hm.size());
+        DeviceBuf<int> d_slot(1);
+        d_q.upload(h_q);
+        d_k.upload(h_k_hm);
+        d_v.upload(h_v_hm);
+        d_slot.upload({pos0});
+        d_out.poison_nan();
+
+        CHECK_TRUE(ctx.launch_gqa128_fp16(
+                       d_k.ptr, d_v.ptr, cap, 320, 0, d_slot.ptr,
+                       M, n_head, n_kv, /*token_major=*/true,
+                       d_q.ptr, scale, d_out.ptr, nullptr, false),
+                   "launch_gqa128_fp16 must succeed");
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        const auto got = d_out.download();
+        check_all_finite(got, "launch_gqa128_fp16 output");
+
+        double max_err = 0.0;
+        const int ratio = n_head / n_kv;
+        for (int m = 0; m < M; ++m) {
+            const int end_k = pos0 + m + 1;
+            for (int h = 0; h < n_head; ++h) {
+                const int kh = h / ratio;
+                const float* qr = h_q.data() + (static_cast<size_t>(m) * n_head + h) * D;
+                std::vector<double> scores(end_k);
+                double smax = -1e30;
+                for (int t = 0; t < end_k; ++t) {
+                    const __half* kr = h_k_hm.data() + (static_cast<size_t>(kh) * cap + t) * D;
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d) dot += static_cast<double>(qr[d]) * static_cast<double>(__half2float(kr[d]));
+                    scores[t] = dot * scale;
+                    if (scores[t] > smax) smax = scores[t];
+                }
+                double denom = 0.0;
+                for (int t = 0; t < end_k; ++t) {
+                    scores[t] = std::exp(scores[t] - smax);
+                    denom += scores[t];
+                }
+                for (int d = 0; d < D; ++d) {
+                    double ref = 0.0;
+                    for (int t = 0; t < end_k; ++t) {
+                        const __half* vr = h_v_hm.data() + (static_cast<size_t>(kh) * cap + t) * D;
+                        ref += (scores[t] / denom) * static_cast<double>(__half2float(vr[d]));
+                    }
+                    const double gv = static_cast<double>(got[(static_cast<size_t>(m) * n_head + h) * D + d]);
+                    max_err = std::max(max_err, std::fabs(gv - ref));
+                }
+            }
+        }
+        CHECK_TRUE(max_err < 2e-3, "launch_gqa128_fp16 max_err=" + std::to_string(max_err));
+        std::printf("[PASS] test_sm120_wave2_gqa128_fp16 (max_err=%.2e, v2_hits=%llu)\n",
+                    max_err, static_cast<unsigned long long>(ctx.v2_table_hits()));
+    }
+
+    // 2. Task 20: TpAllReduceChannel for D = 6656 (Muse-Glimmer n_embd, [2*M, 3328] single-launch packing!).
+    {
+        int dev_count = 0;
+        GLIMMER_CUDA_CHECK(cudaGetDeviceCount(&dev_count));
+        int dev1 = 0;
+        if (dev_count >= 2) {
+            cudaDeviceProp p1{};
+            if (cudaGetDeviceProperties(&p1, 1) == cudaSuccess && p1.major == 12 && p1.minor == 0) dev1 = 1;
+        }
+        sm120w2::TpAllReduceChannel ar;
+        CHECK_TRUE(ar.init(0, dev1, 64), "TpAllReduceChannel::init");
+        constexpr int M = 4;
+        constexpr int D = 6656;
+        std::vector<float> h0(M * D), h1(M * D), out0(M * D), out1(M * D);
+        for (size_t i = 0; i < h0.size(); ++i) {
+            h0[i] = rng.uniform(-2.0f, 2.0f);
+            h1[i] = rng.uniform(-2.0f, 2.0f);
+        }
+        float *d0 = nullptr, *d1 = nullptr;
+        cudaStream_t s0 = nullptr, s1 = nullptr;
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        GLIMMER_CUDA_CHECK(cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d0, h0.size() * sizeof(float)));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(d0, h0.data(), h0.size() * sizeof(float), cudaMemcpyHostToDevice));
+        GLIMMER_CUDA_CHECK(cudaSetDevice(dev1));
+        GLIMMER_CUDA_CHECK(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d1, h1.size() * sizeof(float)));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(d1, h1.data(), h1.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        CHECK_TRUE(ar.allreduce_f32_pair(d0, d1, M, D, s0, s1, false), "TpAllReduceChannel::allreduce_f32_pair");
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(s0));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(out0.data(), d0, out0.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        GLIMMER_CUDA_CHECK(cudaSetDevice(dev1));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(s1));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(out1.data(), d1, out1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_TRUE(ar.check_ok(), "TpAllReduceChannel status must be kOk");
+
+        for (size_t i = 0; i < h0.size(); ++i) {
+            const float ref = h0[i] + h1[i];
+            CHECK_TRUE(out0[i] == ref && out1[i] == ref, "TpAllReduceChannel D=6656 must be bit-exact p0 + p1");
+        }
+        cudaSetDevice(0); cudaFree(d0); cudaStreamDestroy(s0);
+        cudaSetDevice(dev1); cudaFree(d1); cudaStreamDestroy(s1);
+        cudaSetDevice(0);
+        std::printf("[PASS] test_sm120_wave2_tp_allreduce (dev0=0 dev1=%d transport=%s D=6656 bit-exact)\n",
+                    dev1, ar.transport_name());
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -5102,6 +5241,7 @@ int main(int argc, char** argv) {
         run_if("test_kvq_tc_split_s1_parity", [&]() { test_kvq_tc_split_s1_parity(prop); });
         run_if("test_batch_sync_consolidate_parity", [&]() { test_batch_sync_consolidate_parity(); });
         run_if("test_sm86_tiled_kernels", [&]() { test_sm86_tiled_kernels(prop); });
+        run_if("test_sm120_wave2_tasks", [&]() { test_sm120_wave2_tasks(prop); });
 
         if (!filter.empty() && ran == 0) {
             std::fprintf(stderr, "[glimmer_unit_tests] no tests matched --filter '%s'\n", filter.c_str());

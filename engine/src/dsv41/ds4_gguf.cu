@@ -753,6 +753,7 @@ struct SetK {
     float* y;             // down: F32 out
     int ldo;
     int skip_le;          // the experts of at most this many rows left out (the light kernels took them; ds4_iq.cuh)
+    int skip_ge;          // > 0: experts of at least this many rows left out (handled externally, e.g. sm120 prefill)
 };
 
 // one 32-value block of BN weight rows (rows c0 .., row bytes rb, block kb) -> ws[32][BN + 1]
@@ -780,7 +781,7 @@ __global__ void __launch_bounds__(kThreads) mx_set_kernel(const SetK a) {
     const int e = blockIdx.z;
     const int lo = a.bounds[e] - a.row0, hi = a.bounds[e + 1] - a.row0;
     const int r0 = lo + blockIdx.x * BM;
-    if (r0 >= hi || hi - lo <= a.skip_le) return;   // (uniform: before any barrier but lut_init's writes, which nobody
+    if (r0 >= hi || hi - lo <= a.skip_le || (a.skip_ge > 0 && hi - lo >= a.skip_ge)) return;   // (uniform: before any barrier but lut_init's writes, which nobody
                                                     // reads then; skip_le: the light kernels' experts)
     const int nr = min(BM, hi - r0);
     const int c0 = blockIdx.y * BN;
@@ -866,7 +867,7 @@ __global__ void __launch_bounds__(kThreads) mx_set_tc_kernel(const SetK a) {
     const int e = blockIdx.z;
     const int lo = a.bounds[e] - a.row0, hi = a.bounds[e + 1] - a.row0;
     const int r0 = lo + blockIdx.x * BM;
-    if (r0 >= hi || hi - lo <= a.skip_le) return;   // (uniform; skip_le: the light kernels' experts)
+    if (r0 >= hi || hi - lo <= a.skip_le || (a.skip_ge > 0 && hi - lo >= a.skip_ge)) return;   // (uniform; skip_le: the light kernels' experts)
     const int nr = min(BM, hi - r0);
     const int c0 = blockIdx.y * BN;
     const uint8_t* blob = a.wbase + (size_t) e * a.stride;
@@ -992,7 +993,7 @@ __global__ void __launch_bounds__(kThreads) mx_set_wmma_kernel(const SetK a) {
     const int e = blockIdx.z;
     const int lo = a.bounds[e] - a.row0, hi_r = a.bounds[e + 1] - a.row0;
     const int r0 = lo + blockIdx.x * BM;
-    if (r0 >= hi_r || hi_r - lo <= a.skip_le) return;   // (uniform; skip_le: the light kernels' experts)
+    if (r0 >= hi_r || hi_r - lo <= a.skip_le || (a.skip_ge > 0 && hi_r - lo >= a.skip_ge)) return;   // (uniform; skip_le: the light kernels' experts)
     const int nr = min(BM, hi_r - r0);
     const int c0 = blockIdx.y * BN;
     const uint8_t* blob = a.wbase + (size_t) e * a.stride;
@@ -1728,6 +1729,7 @@ void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_
     }
     SetK k{};
     k.skip_le = skip;
+    k.skip_ge = sa.skip_ge;
     k.wbase = sa.wbase;
     k.stride = sa.stride;
     for (int r = 0; r < 3; ++r) k.tr[r] = sa.lay.trellis[r];
@@ -1787,6 +1789,7 @@ void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int
     }
     SetK k{};
     k.skip_le = skip;
+    k.skip_ge = sa.skip_ge;
     k.wbase = sa.wbase;
     k.stride = sa.stride;
     for (int r = 0; r < 3; ++r) k.tr[r] = sa.lay.trellis[r];

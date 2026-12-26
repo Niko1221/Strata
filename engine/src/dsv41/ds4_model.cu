@@ -1130,6 +1130,7 @@ struct Worker {
 struct Group {
     std::vector<int> mem;   // device indices, member order (member 0 the lead)
     ArGroup ar, arb;        // a window's all-reduces, a chunk's
+    pcie::TpAllReduce tp_ar;  // Task 20: dual-Blackwell (sm_120) fused AllReduce channel
     // the head group: the members' logits shares on their way to the lead, two slots (by seq), their flags and the
     // lead's acknowledgements (host-mapped)
     float* lg_stage = nullptr;
@@ -1456,6 +1457,15 @@ struct Model::Impl {
     static constexpr double kPickRes = 0.9;  // (this share of the CPU-lane experts in RAM: windows if predicted faster)
     std::atomic<int> lm_layers{0};           // (layer-major) the layers every chunk went through
     WinPlan wplan;
+#if DS4_HAS_SM120_WAVE2
+    // Task 15: Blackwell (sm_120) PCIe-overlapped expert streaming (`expert_overlap_sm120.cuh`, opt-in DS4_SM120_OVERLAP=1|2).
+    sm120::OverlapRunner* overlap_runner = nullptr;
+    float* overlap_bias = nullptr;
+    float* overlap_bias_vl = nullptr;
+    bool overlap_init_tried = false;
+    bool overlap_tables_dirty = true;
+    std::vector<uint8_t> overlap_layer_ok;
+#endif
     int head_dev = 0;
     x3::Mat head;
     float* norm_w = nullptr;          // on the head device
@@ -2196,6 +2206,18 @@ struct Model::Impl {
         warm_end();
         eg_io.stop();   // (its threads write into h_eg)
         for (auto& w : workers) w->stop();
+        for (Group& G : groups) G.tp_ar.destroy();
+#if DS4_HAS_SM120_WAVE2
+        if (overlap_runner != nullptr) {
+            sm120::overlap_destroy(overlap_runner);
+            overlap_runner = nullptr;
+        }
+        if (overlap_bias != nullptr || overlap_bias_vl != nullptr) {
+            if (!devs.empty()) cudaSetDevice(devs[0].id);
+            if (overlap_bias) { cudaFree(overlap_bias); overlap_bias = nullptr; }
+            if (overlap_bias_vl) { cudaFree(overlap_bias_vl); overlap_bias_vl = nullptr; }
+        }
+#endif
         for (size_t i = 0; i < chunks.size(); ++i)
             if (chunks[i] && chunks[i]->blas) {
                 cudaSetDevice(devs[i].id);
@@ -3698,6 +3720,12 @@ struct Model::Impl {
                 (!hmap(G.arb.sums, (size_t) G.arb.slots * G.arb.stride, err) ||
                  !hmap(G.arb.bflags, (size_t) 2 * G.arb.nm * G.arb.slots * kArBlocks * 8, err)))
                 return false;
+            if (G.ar.nm == 2) {
+                const int max_ar_rows = std::max(64, std::max(kWin, chunk > 0 ? chunk : kWin));
+                if (G.tp_ar.init(devs[(size_t) G.mem[0]].id, devs[(size_t) G.mem[1]].id, max_ar_rows) && o.verbose)
+                    std::fprintf(stderr, "ds4: group %zu dual-Blackwell fused AllReduce enabled (%s, max_rows=%d)\n",
+                                 (size_t) (&G - groups.data()), G.tp_ar.transport_name(), max_ar_rows);
+            }
         }
         if (g.n_mtp > 0) {
             if (!halloc(h_taps, (size_t) tap_cap * g.d_targets.size() * g.dim, err)) return false;
@@ -5442,10 +5470,32 @@ struct Model::Impl {
                 // gate / up read the layer's F16 copy of the activations (the same rounding the tiles make for their
                 // shared tile): with 18-36 column blocks an expert the F32 rows were read that many times
                 sa.x16 = strata::ds4::gate_up_x16_default(defaults_026()) ? c.x16 : nullptr;
-                // the busy experts (DS4_FAT_ROWS=N: those of N rows or more): their weights decoded to FP16 once and
-                // multiplied by the library's GEMM - the tiles decode an expert's weights again for every 64 of its rows
+                // the busy experts (Task 14b sm_120 prefill GEMM when enabled, else DS4_FAT_ROWS FP16 GEMM):
                 std::vector<int> fat;
-                if (sa.lay.fmt == gg::kFmtMXFP4 && !gg::mx_experts(sa.lay) && D % 256 == 0 && FF % 256 == 0 &&
+                std::vector<int> sm120_pf;
+                bool sm120_pf_mx = false;
+#if DS4_HAS_SM120_WAVE2
+                if (sa.lay.fmt == gg::kFmtMXFP4 && D == 5120 && FF == 2304) {
+                    const bool is_mx = gg::mx_experts(sa.lay);
+                    const int tg = is_mx ? 0 : gg::expert_type(sa.lay, 0);
+                    const int td = is_mx ? 0 : gg::expert_type(sa.lay, 2);
+                    int pf_min = 64;
+                    if (sm120::prefill_active(tg, td, is_mx, &pf_min) && (is_mx || gg::expert_type(sa.lay, 1) == tg)) {
+                        int rest = 0;
+                        for (int i = i0; i < j; ++i) {
+                            const int r = b[i + 1] - b[i];
+                            if (r >= pf_min) sm120_pf.push_back(i);
+                            else rest = std::max(rest, r);
+                        }
+                        if (!sm120_pf.empty()) {
+                            sm120_pf_mx = is_mx;
+                            sa.skip_ge = pf_min;
+                            sa.max_rows = rest;
+                        }
+                    }
+                }
+#endif
+                if (sm120_pf.empty() && sa.lay.fmt == gg::kFmtMXFP4 && !gg::mx_experts(sa.lay) && D % 256 == 0 && FF % 256 == 0 &&
                     gg::expert_type(sa.lay, 1) == gg::expert_type(sa.lay, 0) &&
                     gg::iq::f16_rows_ok(gg::expert_type(sa.lay, 0)) && gg::iq::f16_rows_ok(gg::expert_type(sa.lay, 2)) &&
                     fat_ready(d, c, D, FF)) {
@@ -5478,12 +5528,56 @@ struct Model::Impl {
                 }
                 if (sa.lay.fmt == gg::kFmtMXFP4) {
                     gg::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st);
+#if DS4_HAS_SM120_WAVE2
+                    for (const int i : sm120_pf) {
+                        const uint8_t* blob = sa.wbase + (size_t) (i - i0) * stride;
+                        const int nr = b[i + 1] - b[i];
+                        const bool ok = sm120_pf_mx
+                            ? sm120::prefill_mxfp4_gate_up(blob, sa.lay.trellis, c.x, D, c.row_tok + b[i], nr, D, FF,
+                                                           sa.limit, c.h16 + (size_t) (b[i] - a) * FF, FF, d.st)
+                            : sm120::prefill_expert_gate_up(blob, sa.lay.trellis, gg::expert_type(sa.lay, 0), c.x, D,
+                                                            c.row_tok + b[i], nr, D, FF, sa.limit,
+                                                            c.h16 + (size_t) (b[i] - a) * FF, FF, d.st);
+                        if (!ok) {
+                            x3::SetArgs one = sa;
+                            one.wbase = blob;
+                            one.n_exp = 1;
+                            one.bounds = d_bounds + i;
+                            one.row0 = a;
+                            one.max_rows = nr;
+                            one.skip_ge = 0;
+                            gg::set_gate_up(one, c.x, D, c.row_tok + a, c.h16, FF, d.st);
+                        }
+                    }
+#endif
                     for (const int i : fat)
                         if (!fat_gate_up(c, sa, sa.wbase + (size_t) (i - i0) * stride, b[i], b[i + 1] - b[i], a, D, FF,
                                          d.st, err))
                             return false;
                     if (ekp) cudaEventRecord(ek.e1, d.st);
                     gg::set_down(sa, c.h16, FF, c.y, D, d.st);
+#if DS4_HAS_SM120_WAVE2
+                    for (const int i : sm120_pf) {
+                        const uint8_t* blob = sa.wbase + (size_t) (i - i0) * stride;
+                        const int nr = b[i + 1] - b[i];
+                        const bool ok = sm120_pf_mx
+                            ? sm120::prefill_mxfp4_down(blob, sa.lay.trellis, c.h16 + (size_t) (b[i] - a) * FF, FF, nr,
+                                                        D, FF, c.y + (size_t) (b[i] - a) * D, D, d.st)
+                            : sm120::prefill_expert_down(blob, sa.lay.trellis, gg::expert_type(sa.lay, 2),
+                                                         c.h16 + (size_t) (b[i] - a) * FF, FF, nr, D, FF,
+                                                         c.y + (size_t) (b[i] - a) * D, D, d.st);
+                        if (!ok) {
+                            x3::SetArgs one = sa;
+                            one.wbase = blob;
+                            one.n_exp = 1;
+                            one.bounds = d_bounds + i;
+                            one.row0 = a;
+                            one.max_rows = nr;
+                            one.skip_ge = 0;
+                            gg::set_down(one, c.h16, FF, c.y, D, d.st);
+                        }
+                    }
+#endif
                     for (const int i : fat)
                         if (!fat_down(c, sa, sa.wbase + (size_t) (i - i0) * stride, b[i] - a, b[i + 1] - b[i], D, FF,
                                       d.st, err))
@@ -7455,6 +7549,9 @@ struct Model::Impl {
             cudaSetDevice(devs[0].id);
             cudaMemcpyAsync(l.zc_tab, tab.data(), tab.size() * 8, cudaMemcpyHostToDevice, devs[0].st);
         }
+#if DS4_HAS_SM120_WAVE2
+        overlap_tables_dirty = true;
+#endif
     }
 
     int cpu_threads() const {
@@ -10132,6 +10229,9 @@ struct Model::Impl {
                 l.spare_host = old_parts;
             }
             l.spare_vram = old_slot;
+#if DS4_HAS_SM120_WAVE2
+            overlap_tables_dirty = true;
+#endif
             for (int m = 0; m < l.nm; ++m) {
                 Layer& x = member(l, m);
                 const Dev& dm = devs[(size_t) x.dev];
@@ -11803,11 +11903,24 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(e.ao, d.bounce, (size_t) T * D * 4, cudaMemcpyHostToDevice, e.st));
             } else
                 CK(cudaMemcpyAsync(e.ao, e.x, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, e.st));
-            Finish fn;
-            fn.w = e.d_norm;
-            fn.eps = g.eps;
-            finish(e.ao, T, D, D, fn, e.st);
+            bool dn_done = false;
+#if DS4_HAS_SM120_WAVE2
+            if (T == 1 || T == 4 || T == 8)
+                dn_done = sm120::rmsnorm_q8(e.ao, e.d_norm, e.ao, T, D, g.eps, e.st, /*pdl=*/true);
+#endif
+            if (!dn_done) {
+#if DS4_HAS_SM120_WAVE2
+                sm120::invalidate_q8();
+#endif
+                Finish fn;
+                fn.w = e.d_norm;
+                fn.eps = g.eps;
+                finish(e.ao, T, D, D, fn, e.st);
+            }
             if (!head_share(e, m, e.ao, T, err, !mk)) return false;
+#if DS4_HAS_SM120_WAVE2
+            sm120::invalidate_q8();
+#endif
         }
         h_idx[0] = y;
         if (mk) {
@@ -11999,11 +12112,24 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(e.ao, dl.bounce, nx, cudaMemcpyHostToDevice, e.st));
             } else
                 CK(cudaMemcpyAsync(e.ao, m > 0 ? dl.x : e.x, nx, cudaMemcpyDeviceToDevice, e.st));
-            Finish fn;
-            fn.w = e.d_norm;
-            fn.eps = g.eps;
-            finish(e.ao, NR, D, D, fn, e.st);
+            bool dn_done = false;
+#if DS4_HAS_SM120_WAVE2
+            if (NR == 1 || NR == 4 || NR == 8)
+                dn_done = sm120::rmsnorm_q8(e.ao, e.d_norm, e.ao, NR, D, g.eps, e.st, /*pdl=*/true);
+#endif
+            if (!dn_done) {
+#if DS4_HAS_SM120_WAVE2
+                sm120::invalidate_q8();
+#endif
+                Finish fn;
+                fn.w = e.d_norm;
+                fn.eps = g.eps;
+                finish(e.ao, NR, D, D, fn, e.st);
+            }
             if (!head_share(e, m, e.ao, NR, err, !mk)) return false;
+#if DS4_HAS_SM120_WAVE2
+            sm120::invalidate_q8();
+#endif
         }
         // each conversation's markov chain: its tokens at d_ints + c * (block + 1) (its y first), its rows c * block ..
         const int W = T + 1;
@@ -12546,7 +12672,7 @@ struct Model::Impl {
             if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err)) return false;
             if (a0 == 0 && na == T) dump_sub(d, "ao", l.il, p0, T, c.acc, (size_t) T * D * 4);
         }
-        if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
+        if (nm > 1) group_allreduce(groups[(size_t) L0.grp], c.acc, T, D, ab, mi, c.arb_seq, d.xcnt, s);
         dump_sub(d, "h_in", l.il, p0, T, c.h, (size_t) T * H * D * 4);
         hc_post_inplace(c.acc, c.h, c.a_post, c.a_comb, D, H, T, s);
         if (dump_l != nullptr && mi == 0) dump_layer(d, c.h, 1000 + l.il, p0, T);   // (after the attention, as the window path)
@@ -12682,7 +12808,7 @@ struct Model::Impl {
         }
         if (c.flow) {
             if (!flow_layer(d, c, L0, mi, wp.k, T, b, err)) return false;
-            if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
+            if (nm > 1) group_allreduce(groups[(size_t) L0.grp], c.acc, T, D, ab, mi, c.arb_seq, d.xcnt, s);
             hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
             CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
             prof_mark(d, 3);
@@ -12716,7 +12842,7 @@ struct Model::Impl {
             v_done = v_to;
         }
         if (!run_vram(d, c, L0, l, l, b.data(), v_done, L0.pv_n, T, err)) return false;
-        if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
+        if (nm > 1) group_allreduce(groups[(size_t) L0.grp], c.acc, T, D, ab, mi, c.arb_seq, d.xcnt, s);
         hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
         CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
         prof_mark(d, 3);
@@ -14008,6 +14134,7 @@ struct Model::Impl {
         cudaSetDevice(d.id);
         const double th = now_ms();
         CK(cudaStreamSynchronize(d.st));
+        if (!check_tp_ar_health(err)) return false;
         st.head_ms += now_ms() - th;
         if (prof_chunk) {   // DS4_PROF: the run's GPU time by stage, every device's summed
             for (Dev& dv : devs) {
@@ -14193,11 +14320,128 @@ struct Model::Impl {
                 for (int t = 0; t < T; ++t) wp.topk[il][t] = cur_topk_n[t];
             }
             if (wp.async) {
-                wp.seq[il] = ++seq_issued;
-                layer_of[wp.seq[il] % kRing].store(il, std::memory_order_release);
+#if DS4_HAS_SM120_WAVE2
+                if (T == 1 && wp.nrow == 0 && overlap_layer_ready(il)) {
+                    wp.seq[il] = 0u;
+                } else
+#endif
+                {
+                    wp.seq[il] = ++seq_issued;
+                    layer_of[wp.seq[il] % kRing].store(il, std::memory_order_release);
+                }
             }
         }
     }
+
+    // Task 20: route 2-GPU Blackwell allreduce through `pcie::TpAllReduce` (`allreduce_sm120.cuh`), fallback to legacy.
+    void group_allreduce(Group& G, float* x, int T, int D, const ArGroup& ag, int mi, unsigned& seq,
+                         unsigned* xcnt, cudaStream_t s) {
+        if (G.tp_ar.active() && T >= 1 && (D & 31) == 0 && G.tp_ar.run(mi, x, T, D, s, false)) {
+            win_submit(s);
+            return;
+        }
+        allreduce(x, T * D, ag, mi, ++seq, xcnt, s);
+    }
+
+    bool check_tp_ar_health(std::string& err) {
+        for (Group& G : groups) {
+            if (!G.tp_ar.active()) continue;
+            int br = -1;
+            uint32_t code = 0;
+            if (!G.tp_ar.check_ok(&br, &code)) {
+                err = "dual-Blackwell fused AllReduce fault on rank " + std::to_string(br) +
+                      " (code=" + std::to_string(code) + ")";
+                return false;
+            }
+        }
+        return true;
+    }
+
+#if DS4_HAS_SM120_WAVE2
+    bool overlap_layer_ready(int il) const {
+        return overlap_runner != nullptr && il >= 0 && il < (int) overlap_layer_ok.size() &&
+               overlap_layer_ok[(size_t) il] != 0 && dump_s == nullptr && trace_f == nullptr &&
+               !prof_on && moe_token_path;
+    }
+
+    void sync_overlap_tables(cudaStream_t s) {
+        if (devs.size() != 1 || !peer_devs.empty() || g.nl <= 0 || g.dim != 5120 || g.ff != 2304) return;
+        if (!overlap_init_tried) {
+            overlap_init_tried = true;
+            const Layer& l0 = L[0];
+            if (l0.nm != 1 || l0.lay.fmt != gg::kFmtMXFP4 || gg::mx_experts(l0.lay) || l0.n_exp <= 0 || l0.k_exp <= 0)
+                return;
+            const int tg0 = gg::expert_type(l0.lay, 0);
+            const int td0 = gg::expert_type(l0.lay, 2);
+            if (gg::expert_type(l0.lay, 1) != tg0) return;
+            for (int il = 1; il < g.nl; ++il) {
+                const Layer& l = L[(size_t) il];
+                if (l.nm != 1 || l.lay.fmt != gg::kFmtMXFP4 || gg::mx_experts(l.lay) ||
+                    l.n_exp != l0.n_exp || l.k_exp != l0.k_exp ||
+                    gg::expert_type(l.lay, 0) != tg0 || gg::expert_type(l.lay, 1) != tg0 ||
+                    gg::expert_type(l.lay, 2) != td0 ||
+                    l.lay.trellis[0] != l0.lay.trellis[0] || l.lay.trellis[1] != l0.lay.trellis[1] ||
+                    l.lay.trellis[2] != l0.lay.trellis[2])
+                    return;
+            }
+            cudaSetDevice(devs[0].id);
+            overlap_runner = sm120::overlap_create(g.nl, l0.n_exp, l0.k_exp, tg0, td0, l0.lay.trellis,
+                                                   g.route_scale, g.lim, s, false);
+            if (overlap_runner == nullptr) return;
+            const size_t total_exp = (size_t) g.nl * (size_t) l0.n_exp;
+            bool any_bias = false, any_vl = false;
+            for (int il = 0; il < g.nl; ++il) {
+                if (L[(size_t) il].gate_bias != nullptr) any_bias = true;
+                if (L[(size_t) il].gate_bias_vl != nullptr) any_vl = true;
+            }
+            if (any_bias) {
+                if (cudaMalloc(&overlap_bias, total_exp * sizeof(float)) == cudaSuccess) {
+                    cudaMemsetAsync(overlap_bias, 0, total_exp * sizeof(float), s);
+                    for (int il = 0; il < g.nl; ++il)
+                        if (L[(size_t) il].gate_bias != nullptr)
+                            cudaMemcpyAsync(overlap_bias + (size_t) il * l0.n_exp, L[(size_t) il].gate_bias,
+                                            (size_t) l0.n_exp * sizeof(float), cudaMemcpyDeviceToDevice, s);
+                }
+            }
+            if (any_vl) {
+                if (cudaMalloc(&overlap_bias_vl, total_exp * sizeof(float)) == cudaSuccess) {
+                    cudaMemsetAsync(overlap_bias_vl, 0, total_exp * sizeof(float), s);
+                    for (int il = 0; il < g.nl; ++il)
+                        if (L[(size_t) il].gate_bias_vl != nullptr)
+                            cudaMemcpyAsync(overlap_bias_vl + (size_t) il * l0.n_exp, L[(size_t) il].gate_bias_vl,
+                                            (size_t) l0.n_exp * sizeof(float), cudaMemcpyDeviceToDevice, s);
+                }
+            }
+            overlap_layer_ok.assign((size_t) g.nl, 0);
+            overlap_tables_dirty = true;
+            if (o.verbose)
+                std::fprintf(stderr, "ds4: Task 15 sm_120 OverlappedMoe active (link=%.1f GB/s, layers=%d)\n",
+                             sm120::overlap_link_gbps(overlap_runner), g.nl);
+        }
+        if (overlap_runner == nullptr || !overlap_tables_dirty) return;
+        overlap_tables_dirty = false;
+        const int n_exp = L[0].n_exp;
+        std::vector<const uint8_t*> res((size_t) g.nl * (size_t) n_exp, nullptr);
+        std::vector<const uint8_t*> host((size_t) g.nl * (size_t) n_exp, nullptr);
+        for (int il = 0; il < g.nl; ++il) {
+            const Layer& l = L[(size_t) il];
+            bool all_covered = true;
+            for (int e = 0; e < n_exp; ++e) {
+                const size_t idx = (size_t) il * (size_t) n_exp + (size_t) e;
+                if (l.slot[(size_t) e] >= 0) {
+                    res[idx] = sat(l, l, l.slot[(size_t) e], unit(l));
+                } else if (store && store->gpu_mapped() && !l.zc.empty() && l.zc[(size_t) e]) {
+                    const int ss = store->find(il, e);
+                    if (ss >= 0) host[idx] = reinterpret_cast<const uint8_t*>(store->dev_blob(ss));
+                }
+                if (res[idx] == nullptr && host[idx] == nullptr) all_covered = false;
+            }
+            overlap_layer_ok[(size_t) il] = all_covered ? 1u : 0u;
+        }
+        cudaSetDevice(devs[0].id);
+        (void) sm120::overlap_set_tables(overlap_runner, s, res.data(), host.data(), overlap_bias, overlap_bias_vl);
+    }
+#endif
 
     int head_nm() const { return (int) groups[(size_t) devs[(size_t) head_dev].grp].mem.size(); }
     // the head's columns on member mi of its group of nm: an EXL3 head's split128 of the vocabulary (mat's), a GGUF's
@@ -14336,6 +14580,9 @@ struct Model::Impl {
         for (int t = 0; t < T; ++t)   // (h_emb is written again by the next window, after this one's last sync)
             std::memcpy(h_emb + (size_t) t * D, emb_row(p0 + t, tk[t]), (size_t) D * 2);
         wplan.nrow = 0;
+#if DS4_HAS_SM120_WAVE2
+        if (T == 1 && !devs.empty()) sync_overlap_tables(devs[0].st);
+#endif
         plan_window(p0, T, wplan);
         prof_window = prof_on && T == 1;
         n_logits = std::min(logits_rows, T);
@@ -14352,6 +14599,7 @@ struct Model::Impl {
         cudaSetDevice(d.id);
         const double th = now_ms();
         CK(cudaStreamSynchronize(d.st));
+        if (!check_tp_ar_health(err)) return false;
         st.head_ms += now_ms() - th;
         prof_collect();
         pos += T;
@@ -14382,6 +14630,9 @@ struct Model::Impl {
     WindowGraphs win_graphs;
     bool graph_window(int T) {
         return WindowGraphs::kAvailable && o.decode_graphs && devs.size() == 1 && peer_devs.empty() && wplan.async && wplan.nrow == 0 && zc_stage_buf == nullptr &&
+#if DS4_HAS_SM120_WAVE2
+               overlap_runner == nullptr &&
+#endif
                !prof_on && dump_h == nullptr && dump_l == nullptr && dump_s == nullptr &&
                std::all_of(ln_layer.begin(), ln_layer.end(), [](int c) { return c < 0; }) && win_graphs.warm(T);
     }
@@ -15017,13 +15268,26 @@ struct Model::Impl {
         }
         dump_sub(d, "qr_raw", l.il, p0, T, d.qr, (size_t) T * g.q_lora * 4);
         dump_sub(d, "kvr_raw", l.il, p0, T, d.kvr, (size_t) T * HD * 4);
-        Finish fq;
-        fq.w = l.q_norm;
-        fq.eps = g.eps;
-        finish(d.qr, T, g.q_lora, g.q_lora, fq, s);
+        bool qn_done = false;
+#if DS4_HAS_SM120_WAVE2
+        if (T == 1 || T == 4 || T == 8)
+            qn_done = sm120::rmsnorm_q8(d.qr, l.q_norm, d.qr, T, g.q_lora, g.eps, s, /*pdl=*/true);
+#endif
+        if (!qn_done) {
+#if DS4_HAS_SM120_WAVE2
+            sm120::invalidate_q8();
+#endif
+            Finish fq;
+            fq.w = l.q_norm;
+            fq.eps = g.eps;
+            finish(d.qr, T, g.q_lora, g.q_lora, fq, s);
+        }
         dump_sub(d, "qr", l.il, p0, T, d.qr, (size_t) T * g.q_lora * 4);
         if (NHL > 0) {
             if (!mv(d, {job(l.wq_b, d.qr, d.q, T, g.q_lora, HQ)}, err)) return false;
+#if DS4_HAS_SM120_WAVE2
+            sm120::invalidate_q8();
+#endif
             Finish fr;
             fr.rd = g.rd;
             fr.pos = (int) p0;
@@ -15077,26 +15341,57 @@ struct Model::Impl {
             if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
         dump_sub(d, "ao", l.il, p0, T, d.ao, (size_t) T * D * 4);
-        if (nm > 1) allreduce(d.ao, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
-        hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
-        std::swap(d.h, d.h2);
-        if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
-        dump_sub(d, "h_attn", l.il, p0, T, d.h, (size_t) T * H * D * 4);
-        prof_mark(d, 1);
-        // the MoE
-#if defined(STRATA_METAL)
-        hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hcf_scale, l.hcf_base, H,
-                     g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, s);
-#else
-        hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps,
-                     d.f_pre, d.f_post, d.f_comb, s);
+        if (nm > 1) group_allreduce(groups[(size_t) L0.grp], d.ao, T, D, ag, mi, d.ar_seq, d.xcnt, s);
+        bool fused_res_norm = false;
+#if DS4_HAS_SM120_WAVE2
+        // Task 17: fused residual_add + pre-RMSNorm + Q8_1 (PDL) for single-stream H==1 layers (mHC H==4 uses hc_post).
+        if (H == 1 && (T == 1 || T == 4 || T == 8) && dump_l == nullptr && dump_s == nullptr) {
+            fused_res_norm = sm120::residual_norm_q8(d.h, d.ao, nullptr, nullptr, l.ffn_norm, d.x, T, D, g.eps, s, true);
+        }
 #endif
-        hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
+        if (!fused_res_norm) {
+            hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
+            std::swap(d.h, d.h2);
+            if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
+            dump_sub(d, "h_attn", l.il, p0, T, d.h, (size_t) T * H * D * 4);
+            prof_mark(d, 1);
+            // the MoE
+#if defined(STRATA_METAL)
+            hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, l.hcf_scale, l.hcf_base, H,
+                         g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, s);
+#else
+            hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, d.hccnt, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps,
+                         d.f_pre, d.f_post, d.f_comb, s);
+#endif
+            hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
+        } else {
+            prof_mark(d, 1);
+        }
         dump_sub(d, "f_pre", l.il, p0, T, d.f_pre, (size_t) T * 8 * 4);
         dump_sub(d, "f_post", l.il, p0, T, d.f_post, (size_t) T * 8 * 4);
         dump_sub(d, "f_comb", l.il, p0, T, d.f_comb, (size_t) T * 64 * 4);
         dump_sub(d, "ffn_x", l.il, p0, T, d.x, (size_t) T * D * 4);
         if (wp.async) {
+#if DS4_HAS_SM120_WAVE2
+            // Task 15: Blackwell OverlappedMoe (resident VRAM hits + PCIe-pulled pinned misses in one captured CUDA graph).
+            if (T == 1 && wp.nrow == 0 && wp.seq[l.il] == 0u && overlap_layer_ready(l.il)) {
+                gemv_f32(l.gate_w, d.x, l.n_exp, D, 1, d.glog, 1024, s);
+                if (!mv(d, {job(l.s1, d.x, d.sg, 1, D, FF), job(l.s3, d.x, d.su, 1, D, FF)}, err)) return false;
+                swiglu(d.sg, d.su, FF, g.lim, d.sh, s);
+                if (!mv(d, {job(l.s2, d.sh, d.sh_out, 1, FF, D)}, err)) return false;
+                const bool use_vl = (l.gate_bias_vl != nullptr && !l.mtp && wp.vl != 0u);
+                if (!sm120::overlap_run_layer_t1(overlap_runner, l.il, d.glog, d.x, d.sh_out, d.moe_out, use_vl, s)) {
+                    err = "sm120 OverlappedMoe layer " + std::to_string(l.il) + " failed";
+                    return false;
+                }
+                st.experts += l.k_exp;
+                hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, 1, d.h2, s);
+                std::swap(d.h, d.h2);
+                CK(cudaMemcpyAsync(d.pre, d.f_pre, 8 * 4, cudaMemcpyDeviceToDevice, s));
+                prof_mark(d, 5);
+                return true;
+            }
+#endif
             // the routing goes to the service thread through the mailbox (a group's lead publishes it, the members
             // make the same plan) while the device runs the shared expert and the VRAM experts (from the plan the
             // router made), and waits for the answer only before the experts' sum
@@ -15221,7 +15516,7 @@ struct Model::Impl {
                 }
             }
             if (lead) st.experts += (int64_t) T * l.k_exp;
-            if (nm > 1) allreduce(d.moe_out, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
+            if (nm > 1) group_allreduce(groups[(size_t) L0.grp], d.moe_out, T, D, ag, mi, d.ar_seq, d.xcnt, s);
             hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
             std::swap(d.h, d.h2);
             CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
