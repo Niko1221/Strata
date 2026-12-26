@@ -38,6 +38,25 @@ class Requests(FakeEngineCase):
         self.assertEqual([row[0] for row in lines], ["BGEN"] * 4)
         self.assertEqual({row[1] for row in lines}, {"0", "1", "2", "3"})
 
+    def test_fifth_http_request_waits_for_a_slot(self):
+        self.start(4)
+        self.engine.nemochonk_engine = True
+        self.assertEqual(self.get("/v1/status")["concurrency"]["serving"], 4)
+        ready = threading.Barrier(5)
+
+        def chat(i):
+            ready.wait(timeout=5)
+            response = self.chat(f"LONGREPLY {i}", max_tokens=20 + i)
+            return response["choices"][0]["message"]["content"]
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            replies = list(pool.map(chat, range(5)))
+        lines = [line.split() for line in self.log.read_text().splitlines()]
+        self.assertEqual([row[0] for row in lines], ["BGEN"] * 5)
+        self.assertEqual(len({row[1] for row in lines}), 4)
+        self.assertEqual(max(int(row[3]) for row in lines), 3)
+        self.assertEqual(replies, [("ok, " + "la " * 10)[:20 + i] for i in range(5)])
+
     def test_image_uses_exclusive_gen_and_next_text_can_batch(self):
         self.start(2)
         self.engine.nemochonk_engine = True
@@ -47,9 +66,16 @@ class Requests(FakeEngineCase):
         self.assertEqual([line.split()[0] for line in self.log.read_text().splitlines()], ["GEN", "BGEN"])
 
 
-class Done(unittest.TestCase):
+class Launch(unittest.TestCase):
+    def test_local_ncx_and_packaged_engine_use_the_same_protocol(self):
+        for path in ("build/nemochonk/ncx", "ncx.exe", "strata-nemochonk"):
+            self.assertTrue(nemochonk_kind.is_nemochonk_exe(path))
+            self.assertTrue(nemochonk_kind.is_nemochonk({"exe": path}))
+        self.assertFalse(nemochonk_kind.is_nemochonk_exe("ncx_vision_test"))
+
     def test_parallel_is_explicit_and_skips_the_drafter(self):
         cfg = {"args": ["--model", "Ultra.strata"], "backend": "cuda", "nemochonk_dmtp5": "DMTP5.strata"}
+
         def args(**kw):
             return nemochonk_kind.engine_args({**cfg, **kw}, announce=False)
         self.assertNotIn("--parallel", args())
@@ -61,9 +87,12 @@ class Done(unittest.TestCase):
         for overrides in ({"backend": "hip"}, {"backend": "metal"}, {"gpu": [0, 1]}, {"args": ["--model", "other.gguf"]}):
             with self.assertRaises(ValueError):
                 args(parallel=2, **overrides)
-        with self.assertRaises(ValueError):
-            args(parallel=5)
+        for invalid in (0, 5, 1.5, True):
+            with self.assertRaises(ValueError):
+                args(parallel=invalid)
 
+
+class Done(unittest.TestCase):
     def test_eleven_field_done(self):
         eng = object.__new__(server.StrataEngine)
         eng.last = {}
