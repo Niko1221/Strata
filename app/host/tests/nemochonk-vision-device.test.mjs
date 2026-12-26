@@ -37,7 +37,7 @@ const TABLE = [
 
 test('the automatic reader uses shared memory or a 24 GB card with 1 GiB reporting slack', () => {
   for (const [c, want] of TABLE) assert.equal(nemochonkVisionDevice(c, null), want, JSON.stringify(c));
-  assert.equal(NEMOCHONK_VISION_GPU_MIN_GB, 24);
+  assert.equal(NEMOCHONK_VISION_GPU_MIN_GB, 40);
   assert.equal(nemochonkVisionDevice(card(20), 'yes'), 'cpu', 'Automatic is the rule');
   assert.equal(nemochonkVisionDevice(card(20), undefined), 'cpu');
 });
@@ -127,7 +127,8 @@ test('a Load\'s picture word is written into nemochonk_vision_device; no takes t
   assert.deepEqual(nemochonkVisionPatch('cpu', card(48)), { nemochonk_vision_device: 'cpu' });
   assert.deepEqual(nemochonkVisionPatch('gpu', card(8)), { nemochonk_vision_device: 'gpu' });
   assert.deepEqual(nemochonkVisionPatch('yes', card(12)), { nemochonk_vision_device: 'cpu' }, 'Automatic on a 12 GB card: the processor');
-  assert.deepEqual(nemochonkVisionPatch('yes', card(24)), { nemochonk_vision_device: 'gpu' });
+  assert.deepEqual(nemochonkVisionPatch('yes', card(24)), { nemochonk_vision_device: 'cpu' }, 'Automatic on a 24 GB card: the processor');
+  assert.deepEqual(nemochonkVisionPatch('yes', card(40)), { nemochonk_vision_device: 'gpu' });
   assert.deepEqual(nemochonkVisionPatch('yes', { uma: true, vram_gb: 4 }), { nemochonk_vision_device: 'gpu' });
   assert.deepEqual(nemochonkVisionPatch('yes', null), { nemochonk_vision_device: 'cpu' });
   assert.deepEqual(nemochonkVisionPatch('no', card(32)), { nemochonk_vision: null, nemochonk_vision_device: null });
