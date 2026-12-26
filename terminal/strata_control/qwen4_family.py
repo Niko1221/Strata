@@ -936,20 +936,25 @@ def mac_slots_max(cfg=None, args=None, *, ram_gb: float | None = None) -> int | 
     return qwen4_fit.mac_slots_max(ram_gb, mac_model_gb(cfg, a), ctx, kv)
 
 
-#: Opt-in Strix Halo (HIP `gfx1151` integrated) switch: OFF by default (unset = byte-identical behavior everywhere).
+#: Strix Halo (HIP `gfx1151` integrated) switch: ON by default when unset/empty (matching engine/include/strata/core/halo_q4.hpp).
 HALO_Q4_ENV = "STRATA_HALO_Q4"
 STRIX_HALO_ARCH = "gfx1151"
 CALIBRATED_PROFILE_FILE = Path(__file__).resolve().parents[1] / "data" / "qwen4_strp_ranks.bin"
 
 
 def halo_env_truthy(value) -> bool:
-    """The engine's rule for STRATA_HALO_Q4 (include/strata/core/halo_env.hpp): unset, empty, 0, false, off and no (any case) are off, anything else is on."""
+    """The engine's explicit-value rule (include/strata/core/halo_env.hpp): empty, 0, false, off and no (any case) are off, anything else is on."""
     return value is not None and str(value).strip().lower() not in ("", "0", "false", "off", "no")
 
 
 def halo_q4_env_on(env: dict | None = None) -> bool:
-    """Is the opt-in Strix Halo Qwen4 switch (`STRATA_HALO_Q4=1`) enabled in the Control process environment?"""
-    return halo_env_truthy((os.environ if env is None else env).get(HALO_Q4_ENV))
+    """Is the Strix Halo Qwen4 switch (`STRATA_HALO_Q4`) enabled?
+    X3: aligns with engine/include/strata/core/halo_q4.hpp (`halo_q4_requested`): unset/empty defaults to ON on matched
+    Strix Halo; explicit 0/false/off/no disables it."""
+    val = (os.environ if env is None else env).get(HALO_Q4_ENV)
+    if val is None or str(val).strip() == "":
+        return True
+    return halo_env_truthy(val)
 
 
 def _hip_archs_detected(archs=None) -> list[str]:

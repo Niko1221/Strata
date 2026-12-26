@@ -34,6 +34,7 @@
 #include "strata/core/residency_trim.hpp"
 #include "strata/core/kfd_settle.hpp"
 #include "strata/core/kfd_quiet.hpp"
+#include "strata/core/hip_preempt_verify.hpp"
 #include "strata/core/kpack_path.hpp"
 #include "strata/core/volta_forever.hpp"
 #include "strata/core/device_error_exit.hpp"
@@ -7679,10 +7680,18 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (native_pack) skip.insert("token_embd.weight");
-        // STRATA_HC_Q8=1 (single GPU): the layers' hyper-connection down / up projections live only as Q8_0 (NativeDense
-        // quantizes them from the pack file), so their bf16 copy is not loaded
+        // STRATA_HC_Q8=1: the layers' hyper-connection down / up projections live only as Q8_0 (dual-Q8 GGUF pairs on HIP,
+        // or quantized from the pack file on single-GPU BF16 packs), so their redundant BF16 copy is not loaded.
+        // X1 (#9864): on HIP layer-split, also skip redundant BF16 copies for dual-Q8_0 HC pairs (+608 MiB across 2 GPUs;
+        // per-device dequant scratches live in g_hc_scratch[dev] and allocate per stage in NativeDense::load).
+#if defined(STRATA_USE_HIP)
+        if (!o.native_dense_gguf.empty() && strata::core::NativeDense::hc_q8_requested() &&
+            (!multi_gpu || strata::core::NativeDense::gguf_carries_q8_hc(o.native_dense_gguf)))
+            strata::core::NativeDense::add_hc_skip(o.pack, skip, &o.native_dense_gguf);
+#else
         if (!o.native_dense_gguf.empty() && !multi_gpu && strata::core::NativeDense::hc_q8_requested())
             strata::core::NativeDense::add_hc_skip(o.pack, skip);
+#endif
     }
     // Layer split: every GPU holds only the dense weights of ITS layers (the PLE tensors stay everywhere).
     // Without this each card keeps a full copy (~3.4 GB for the Coder) that its stage never reads - VRAM the
@@ -12228,7 +12237,8 @@ int main(int argc, char** argv) {
         return strata::core::fallback_headroom(env_headroom, o.ram_keep, strata::core::fallback_safety_headroom(kWindowsHost));
     }();
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    if ((kWindowsHost || strata::core::halo_q4_requested()) && !o.mmap_experts && !multi_gpu && !profile.empty() &&   // Linux HIP: only for the Strix Halo switch (it was Windows-only)
+    bool linux_gfx1151_carveout = false;
+    if (!o.mmap_experts && !multi_gpu && !profile.empty() &&
         (o.expert_cache < 0 || (int64_t) o.expert_cache >= g.n_layers * g.n_expert) &&
         (int64_t) profile.size() >= g.n_layers * g.n_expert) {
         const uint64_t host_tot = strata::platform::total_physical_memory();
@@ -12236,23 +12246,36 @@ int main(int argc, char** argv) {
         const uint64_t exp_tot = strata::kernels::cpu::expert_layout().total;
         bool skip_dup_arena = false;
         const char* skip_tag = "";
-#if defined(_WIN32)
         const char* d1 = ::strata::program::RuntimeConfig::value("STRATA_GFX1151_DEFAULTS");
         cudaDeviceProp cv_prop{};
         int cv_dev = 0;
-        const bool win_igpu_1151 = !(d1 != nullptr && d1[0] == '0') &&
-                                   cudaGetDevice(&cv_dev) == cudaSuccess &&
-                                   cudaGetDeviceProperties(&cv_prop, cv_dev) == cudaSuccess &&
-                                   cv_prop.integrated != 0 &&
-                                   strata::kernels::gfx_arch_is_gfx1151(cv_prop.gcnArchName);
-        if (!win_igpu_1151) (void) cudaGetLastError();
-        if (strata::core::uma_carveout_all_vram_default(win_igpu_1151, o.no_prefill_borrow, !o.shared_expert_arena.empty(),
+        const bool igpu_1151 = !(d1 != nullptr && d1[0] == '0') &&
+                               cudaGetDevice(&cv_dev) == cudaSuccess &&
+                               cudaGetDeviceProperties(&cv_prop, cv_dev) == cudaSuccess &&
+                               cv_prop.integrated != 0 &&
+                               strata::kernels::gfx_arch_is_gfx1151(cv_prop.gcnArchName);
+        if (!igpu_1151) (void) cudaGetLastError();
+        // A19 (#9719): apply the 96/32 BIOS carve-out all-VRAM rule on BOTH Windows and Linux gfx1151
+        // (>= 60 GiB GPU free, < 40 GiB host RAM, experts + 16 GiB fit in GPU pool; 64/64 keeps shared-RAM rule).
+        if (strata::core::uma_carveout_all_vram_default(igpu_1151, o.no_prefill_borrow, !o.shared_expert_arena.empty(),
                                                         host_tot, gpu_free, exp_tot)) {
             skip_dup_arena = true;
-            skip_tag = "gfx1151 carve-out mode";
-        }
+            skip_tag = "gfx1151 96/32 carve-out mode";
+#if !defined(_WIN32)
+            linux_gfx1151_carveout = true;
 #endif
-        if (!skip_dup_arena && strata::core::halo_q4_active() && o.no_prefill_borrow && o.shared_expert_arena.empty() &&
+        } else if (strata::core::uma_carveout_skip_host_ram_clamp(igpu_1151, host_tot, gpu_free, exp_tot)) {
+#if !defined(_WIN32)
+            // Even without --no-prefill-borrow, a 96/32 Linux BIOS carve-out is dedicated VRAM, not shared with host MemAvailable.
+            linux_gfx1151_carveout = true;
+            if (!o.mmap_experts && o.shared_expert_arena.empty()) {
+                skip_dup_arena = true;
+                skip_tag = "Linux gfx1151 96/32 carve-out mode (#9719)";
+            }
+#endif
+        }
+        if (!skip_dup_arena && (kWindowsHost || strata::core::halo_q4_requested()) && strata::core::halo_q4_active() &&
+            o.no_prefill_borrow && o.shared_expert_arena.empty() &&
             exp_tot > 0 && exp_tot + (16ull << 30) <= gpu_free) {
             bool ram_ok = true;
 #if !defined(_WIN32)
@@ -12840,18 +12863,36 @@ int main(int argc, char** argv) {
             cudaDeviceProp up{};
             int ud = 0;
             strata::core::detail::HostMemory uh{};
+            const uint64_t host_tot_uma = strata::platform::total_physical_memory();
+            const uint64_t exp_tot_uma = strata::kernels::cpu::expert_layout().total;
+            const char* d1151 = ::strata::program::RuntimeConfig::value("STRATA_GFX1151_DEFAULTS");
             if (cudaGetDevice(&ud) == cudaSuccess && cudaGetDeviceProperties(&up, ud) == cudaSuccess && up.integrated &&
                 strata::core::detail::host_available_memory(uh)) {
-                const uint64_t reserve = strata::core::uma_desktop_reserve_bytes(strata::platform::total_physical_memory());
-                const uint64_t room = strata::core::uma_cache_room_bytes((uint64_t) uh.available, reserve);
-                if (reserve > 0 && room < (uint64_t) free_b) {
-                    std::fprintf(stderr, "strata generate: expert cache auto: this GPU shares system RAM: %.2f GiB free on the GPU, but the OS has "
-                                         "%.2f GiB available; %.2f GiB stay for the desktop, so the cache is sized from %.2f GiB "
-                                         "(STRATA_UMA_RESERVE_GIB changes the reserve, --expert-cache N sets the cache)\n",
-                                 (double) free_b / 1073741824.0, (double) uh.available / 1073741824.0,
-                                 (double) reserve / 1073741824.0, (double) room / 1073741824.0);
-                    free_b = (size_t) room;
-                    uma_clamped = true;
+                const bool is_carveout_96_32 =
+#if !defined(STRATA_HIP_GFX906)
+                    linux_gfx1151_carveout ||
+                    strata::core::uma_carveout_skip_host_ram_clamp(
+                        !(d1151 != nullptr && d1151[0] == '0') && strata::kernels::gfx_arch_is_gfx1151(up.gcnArchName),
+                        host_tot_uma, (uint64_t) free_b, exp_tot_uma);
+#else
+                    false;
+#endif
+                if (is_carveout_96_32) {
+                    std::fprintf(stderr, "strata generate: expert cache auto: gfx1151 96/32 BIOS carve-out (%.2f GiB GPU free, "
+                                         "%.1f GiB host RAM): sizing expert cache from dedicated GPU pool (#9719)\n",
+                                 (double) free_b / 1073741824.0, (double) host_tot_uma / 1073741824.0);
+                } else {
+                    const uint64_t reserve = strata::core::uma_desktop_reserve_bytes(host_tot_uma);
+                    const uint64_t room = strata::core::uma_cache_room_bytes((uint64_t) uh.available, reserve);
+                    if (reserve > 0 && room < (uint64_t) free_b) {
+                        std::fprintf(stderr, "strata generate: expert cache auto: this GPU shares system RAM: %.2f GiB free on the GPU, but the OS has "
+                                             "%.2f GiB available; %.2f GiB stay for the desktop, so the cache is sized from %.2f GiB "
+                                             "(STRATA_UMA_RESERVE_GIB changes the reserve, --expert-cache N sets the cache)\n",
+                                     (double) free_b / 1073741824.0, (double) uh.available / 1073741824.0,
+                                     (double) reserve / 1073741824.0, (double) room / 1073741824.0);
+                        free_b = (size_t) room;
+                        uma_clamped = true;
+                    }
                 }
             } else {
                 (void) cudaGetLastError();
@@ -13055,9 +13096,21 @@ int main(int argc, char** argv) {
             strata::core::detail::HostMemory hm{};
             if (cudaGetDevice(&apu_dev) == cudaSuccess && cudaGetDeviceProperties(&apu_prop, apu_dev) == cudaSuccess &&
                 apu_prop.integrated && strata::core::detail::host_available_memory(hm)) {
-                const int64_t host_headroom = (int64_t) strata::core::uma_desktop_reserve_bytes(strata::platform::total_physical_memory());   // the OS, the desktop and request-time CPU work
+                const uint64_t host_tot_w = strata::platform::total_physical_memory();
+                const uint64_t exp_tot_w = strata::kernels::cpu::expert_layout().total;
+                const char* d1151_w = ::strata::program::RuntimeConfig::value("STRATA_GFX1151_DEFAULTS");
+                const bool skip_carveout_warn =
+#if !defined(STRATA_HIP_GFX906)
+                    linux_gfx1151_carveout ||
+                    strata::core::uma_carveout_skip_host_ram_clamp(
+                        !(d1151_w != nullptr && d1151_w[0] == '0') && strata::kernels::gfx_arch_is_gfx1151(apu_prop.gcnArchName),
+                        host_tot_w, (uint64_t) free_b, exp_tot_w);
+#else
+                    false;
+#endif
+                const int64_t host_headroom = (int64_t) strata::core::uma_desktop_reserve_bytes(host_tot_w);   // the OS, the desktop and request-time CPU work
                 const int64_t cache_b = (int64_t) o.expert_cache * blob;
-                if (cache_b > (int64_t) hm.available - host_headroom)
+                if (!skip_carveout_warn && cache_b > (int64_t) hm.available - host_headroom)
                     std::fprintf(stderr, "strata generate: WARNING: this GPU shares system RAM, and the cache above (%.2f GiB) is "
                                          "more than the host memory available now (%.2f GiB) less 4 GiB for the OS: the system may "
                                          "run out of memory; --expert-cache N sets the cache by hand\n",
@@ -13857,6 +13910,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: the profile fill asks for %lld pairs ahead (STRATA_FILL_AHEAD)\n",
                          (long long) fill_ahead);
         }
+        // A14 (rocm-systems#16406): record KFD eviction counter before startup profile fill.
+        const auto fill_preempt_mode = strata::core::hip_preempt::configured_mode();
+        const auto fill_preempt_before = strata::core::hip_preempt::sample_counter(fill_preempt_mode);
         // (fill_t0 and fill_bytes are declared above the block: the unified startup pass shares them)
 #if defined(STRATA_HAVE_Q4S)
         const auto& fill_lay = strata::kernels::cpu::expert_layout();
@@ -14150,6 +14206,54 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "startup verified=10240\n");
         }
 #endif
+        // A14 (rocm-systems#16406): if KFD paused GPU queues during startup fill (or STRATA_HIP_PREEMPT_VERIFY=force),
+        // read back every filled slot and repair any copy truncated by ROCm preemption.
+        if (prefilled > 0) {
+            const auto fill_preempt_after = strata::core::hip_preempt::sample_counter(fill_preempt_mode);
+            if (strata::core::hip_preempt::should_verify(fill_preempt_before, fill_preempt_after, fill_preempt_mode)) {
+                std::vector<std::pair<int64_t, int64_t>> check_pairs;
+                check_pairs.reserve((size_t) prefilled);
+                for (int64_t i = 0; i < want; ++i) {
+                    const int64_t fl = profile[(size_t) i].first, fe = profile[(size_t) i].second;
+                    if (nib::layer(fl).on) continue;
+                    const int32_t sl = xcache.slot_of(fl, fe);
+                    if (sl != strata::core::kNotResident) check_pairs.emplace_back(fl, fe);
+                }
+                const auto pstats = strata::core::hip_preempt::verify_and_repair(
+                    check_pairs.begin(), check_pairs.end(),
+                    [&](const std::pair<int64_t, int64_t>& pr, std::string& verr) -> bool {
+                        const int32_t sl = xcache.slot_of(pr.first, pr.second);
+                        const uint8_t* b = srcp->blob_stable(pr.first, pr.second);
+#if defined(STRATA_HAVE_Q4S)
+                        const int64_t eb = (int64_t) fill_lay.blob_bytes(pr.first, pr.second);
+#else
+                        const int64_t eb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(pr.first);
+#endif
+                        return b == nullptr || xcache.verify_slot(sl, b, verr, eb);
+                    },
+                    [&](const std::pair<int64_t, int64_t>& pr, std::string& rerr) -> bool {
+                        const int32_t sl = xcache.slot_of(pr.first, pr.second);
+                        const uint8_t* b = srcp->blob_stable(pr.first, pr.second);
+#if defined(STRATA_HAVE_Q4S)
+                        const int64_t eb = (int64_t) fill_lay.blob_bytes(pr.first, pr.second);
+#else
+                        const int64_t eb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(pr.first);
+#endif
+                        return b != nullptr && xcache.fill_slot_blocking(sl, b, rerr, eb);
+                    });
+                std::fprintf(stderr,
+                             "strata: HIP preemption guard (rocm-systems#16406): startup fill KFD evicted_ms +%lld ms; "
+                             "verified %lld slots, corrupted=%lld, repaired=%lld, failed=%lld\n",
+                             (long long) strata::core::hip_preempt::evicted_delta_ms(fill_preempt_before, fill_preempt_after),
+                             (long long) pstats.checked, (long long) pstats.corrupted,
+                             (long long) pstats.repaired, (long long) pstats.failed);
+                if (pstats.failed > 0) {
+                    std::fprintf(stderr, "strata generate: HIP preemption guard could not repair %lld corrupted slots\n",
+                                 (long long) pstats.failed);
+                    return 1;
+                }
+            }
+        }
         // **AND ONE SLOT IS READ BACK AND COMPARED.**  A residency table that is right about indices and wrong
         // about bytes produces a plausible token, which is this project's most expensive failure mode; the
         // cache's own `verify_slot` is the check and it costs one 1.38 MB D2H at startup.
@@ -15584,7 +15688,39 @@ int main(int argc, char** argv) {
     // The residency table is read by kernels on non-blocking streams, which do not wait for the legacy stream a plain
     // cudaMemcpy runs on, and a pageable copy can return before its DMA has landed: each upload waits for its own copy
     // (the current device's legacy stream, stream 0 - nothing else; HIP has no cudaStreamLegacy name, #550).
+    // A14 (#11025): on HIP, pipelined decode or STRATA_SPLIT_OWN=1 uploads the table while the next window is in flight
+    // and waits for this thread's CPU experts. A plain synchronous hipMemcpy on stream 0 can deadlock on dual-GPU setups
+    // (7/7 hangs on 2x RX 6900 XT), so each device uses its own non-blocking stream and portable page-locked mirror.
     auto res_put = [&host_res](int32_t* dst) -> cudaError_t {
+#if defined(STRATA_USE_HIP)
+        struct Lane {
+            cudaStream_t stream = nullptr;
+            int32_t* mirror = nullptr;
+            size_t cap = 0;
+        };
+        static std::mutex mu;
+        static std::map<int, Lane> lanes;   // by device, kept for the process
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess) {
+            const std::lock_guard<std::mutex> lock(mu);
+            Lane& l = lanes[dev];
+            const size_t n = host_res.size();
+            if (l.stream == nullptr && cudaStreamCreateWithFlags(&l.stream, cudaStreamNonBlocking) != cudaSuccess) l.stream = nullptr;
+            if (l.cap < n) {
+                if (l.mirror != nullptr) cudaFreeHost(l.mirror);
+                l.mirror = nullptr;
+                l.cap = 0;
+                if (cudaHostAlloc((void**) &l.mirror, n * sizeof(int32_t), cudaHostAllocPortable) == cudaSuccess) l.cap = n;
+                else l.mirror = nullptr;
+            }
+            if (l.stream != nullptr && l.mirror != nullptr) {
+                std::memcpy(l.mirror, host_res.data(), n * sizeof(int32_t));
+                const cudaError_t e = cudaMemcpyAsync(dst, l.mirror, n * sizeof(int32_t), cudaMemcpyHostToDevice, l.stream);
+                return e != cudaSuccess ? e : cudaStreamSynchronize(l.stream);
+            }
+        }
+        (void) cudaGetLastError();   // no stream or no page-locked memory: the plain copy
+#endif
         const cudaError_t e = cudaMemcpy(dst, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
         return e != cudaSuccess ? e : cudaStreamSynchronize(nullptr);
     };
@@ -21355,6 +21491,8 @@ int main(int argc, char** argv) {
             }
             return r;
         };
+        const auto serve_preempt_mode = strata::core::hip_preempt::configured_mode();
+        auto serve_preempt_last = strata::core::hip_preempt::sample_counter(serve_preempt_mode);
         auto apply_pending = [&](bool wait) {
             if (peer.valid()) peer.apply_pending(wait);
             if (pending.empty()) {
@@ -21374,6 +21512,57 @@ int main(int argc, char** argv) {
                     else if (cudaEventQuery(st->adapt_ev) != cudaSuccess) return;
                 }
             for (auto& st : stages) st->adapt_live = false;
+            // A14 (rocm-systems#16406): verify & repair swapped slots whenever KFD preempted the GPU while transfers ran.
+            if (serve_preempt_mode != strata::core::hip_preempt::Mode::Off) {
+                const auto now_r = strata::core::hip_preempt::sample_counter(serve_preempt_mode);
+                if (strata::core::hip_preempt::should_verify(serve_preempt_last, now_r, serve_preempt_mode)) {
+                    const auto pstats = strata::core::hip_preempt::verify_and_repair(
+                        pending.begin(), pending.end(),
+                        [&](const std::pair<int32_t, int32_t>& pr, std::string& verr) -> bool {
+                            const int64_t l = (int64_t) pr.first / g.n_expert;
+                            const int64_t e = (int64_t) pr.first % g.n_expert;
+                            const int st_id = multi_gpu ? stage_of(l) : 0;
+                            const uint8_t* b = srcp->blob_stable(l, e);
+                            if (b == nullptr) return true;
+#if defined(STRATA_HAVE_Q4S)
+                            const int64_t eb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l, e);
+#else
+                            const int64_t eb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l);
+#endif
+                            if (st_id > 0) {
+                                const strata::core::OnDevice on(stages[(size_t) st_id - 1]->dev);
+                                return stages[(size_t) st_id - 1]->cache.verify_slot(pr.second, b, verr, eb);
+                            }
+                            return xcache.verify_slot(pr.second, b, verr, eb);
+                        },
+                        [&](const std::pair<int32_t, int32_t>& pr, std::string& rerr) -> bool {
+                            const int64_t l = (int64_t) pr.first / g.n_expert;
+                            const int64_t e = (int64_t) pr.first % g.n_expert;
+                            const int st_id = multi_gpu ? stage_of(l) : 0;
+                            const uint8_t* b = srcp->blob_stable(l, e);
+                            if (b == nullptr) return false;
+#if defined(STRATA_HAVE_Q4S)
+                            const int64_t eb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l, e);
+#else
+                            const int64_t eb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l);
+#endif
+                            if (st_id > 0) {
+                                const strata::core::OnDevice on(stages[(size_t) st_id - 1]->dev);
+                                return stages[(size_t) st_id - 1]->cache.fill_slot_blocking(pr.second, b, rerr, eb);
+                            }
+                            return xcache.fill_slot_blocking(pr.second, b, rerr, eb);
+                        });
+                    if (pstats.corrupted > 0 || serve_preempt_mode == strata::core::hip_preempt::Mode::Force) {
+                        std::fprintf(stderr,
+                                     "strata: HIP preemption guard (rocm-systems#16406): serve swap KFD evicted_ms +%lld ms; "
+                                     "verified %lld slots, corrupted=%lld, repaired=%lld, failed=%lld\n",
+                                     (long long) strata::core::hip_preempt::evicted_delta_ms(serve_preempt_last, now_r),
+                                     (long long) pstats.checked, (long long) pstats.corrupted,
+                                     (long long) pstats.repaired, (long long) pstats.failed);
+                    }
+                }
+                if (now_r.kind == strata::core::kfd_settle::Reading::Ok) serve_preempt_last = now_r;
+            }
             unpin_blobs(pin_live);
             src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
             for (const auto& [i, slot] : pending) {
@@ -39071,6 +39260,8 @@ int main(int argc, char** argv) {
         strata::core::async_promo::CooldownTracker promo_cd;
         promo_cd.resize((size_t) std::max<int64_t>(0, xcache.full_slots()));
         int64_t adapt_rounds = 0;   // counted here: `rounds` is declared below the adapt lambda
+        const auto cli_preempt_mode = strata::core::hip_preempt::configured_mode();
+        auto cli_preempt_last = strata::core::hip_preempt::sample_counter(cli_preempt_mode);
         auto apply_pending = [&](bool wait) {
             if (pending.empty()) return;
             // STRATA_TRACE_ADAPT=1: whether a round's copies had landed when the next window read the table
@@ -39084,6 +39275,47 @@ int main(int argc, char** argv) {
             }
             if (trace_pending)
                 std::fprintf(stderr, "strata: PENDING landed, %zu experts become resident\n", pending.size());
+            // A14 (rocm-systems#16406): verify & repair swapped slots whenever KFD preempted the GPU while transfers ran.
+            if (cli_preempt_mode != strata::core::hip_preempt::Mode::Off) {
+                const auto now_r = strata::core::hip_preempt::sample_counter(cli_preempt_mode);
+                if (strata::core::hip_preempt::should_verify(cli_preempt_last, now_r, cli_preempt_mode)) {
+                    const auto pstats = strata::core::hip_preempt::verify_and_repair(
+                        pending.begin(), pending.end(),
+                        [&](const std::pair<int32_t, int32_t>& pr, std::string& verr) -> bool {
+                            const int64_t l = (int64_t) pr.first / g.n_expert;
+                            const int64_t e = (int64_t) pr.first % g.n_expert;
+                            const uint8_t* b = srcp->blob_stable(l, e);
+                            if (b == nullptr) return true;
+#if defined(STRATA_HAVE_Q4S)
+                            const int64_t eb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l, e);
+#else
+                            const int64_t eb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l);
+#endif
+                            return xcache.verify_slot(pr.second, b, verr, eb);
+                        },
+                        [&](const std::pair<int32_t, int32_t>& pr, std::string& rerr) -> bool {
+                            const int64_t l = (int64_t) pr.first / g.n_expert;
+                            const int64_t e = (int64_t) pr.first % g.n_expert;
+                            const uint8_t* b = srcp->blob_stable(l, e);
+                            if (b == nullptr) return false;
+#if defined(STRATA_HAVE_Q4S)
+                            const int64_t eb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l, e);
+#else
+                            const int64_t eb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l);
+#endif
+                            return xcache.fill_slot_blocking(pr.second, b, rerr, eb);
+                        });
+                    if (pstats.corrupted > 0 || cli_preempt_mode == strata::core::hip_preempt::Mode::Force) {
+                        std::fprintf(stderr,
+                                     "strata: HIP preemption guard (rocm-systems#16406): swap KFD evicted_ms +%lld ms; "
+                                     "verified %lld slots, corrupted=%lld, repaired=%lld, failed=%lld\n",
+                                     (long long) strata::core::hip_preempt::evicted_delta_ms(cli_preempt_last, now_r),
+                                     (long long) pstats.checked, (long long) pstats.corrupted,
+                                     (long long) pstats.repaired, (long long) pstats.failed);
+                    }
+                }
+                if (now_r.kind == strata::core::kfd_settle::Reading::Ok) cli_preempt_last = now_r;
+            }
             unpin_blobs(pin_live);
             src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
             for (const auto& [i, slot] : pending) {

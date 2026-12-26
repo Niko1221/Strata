@@ -5943,6 +5943,8 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_fp4_cuda_kernel(const uint16_
     (void) mixed; (void) mixed16; (void) mixed_h; (void) xq; (void) T;
 #endif
 }
+#endif
+#if !defined(STRATA_HIP_GFX906)
 __global__ void __launch_bounds__(256) bf16_dot_rows_kernel(const uint16_t* __restrict__ x16,
                                                             const uint16_t* __restrict__ w16,
                                                             float* __restrict__ y, int64_t T) {
@@ -6323,7 +6325,13 @@ bool is_gb10_sm121() {
 bool pf_fuse_combine_write_on() {
     static const int env = [] {
         const char* v = std::getenv("STRATA_PF_FUSE_COMBINE_WRITE");
-        return v && v[0] ? (v[0] != '0' ? 1 : 0) : -1;
+        if (v && v[0]) return v[0] != '0' ? 1 : 0;
+#if defined(__HIPCC__)
+        // #9039 piece 13 (STRATA_PF_COMBINE16=1 on HIP): alias activating fused MoE combine + HC write + norm.
+        const char* c16 = std::getenv("STRATA_PF_COMBINE16");
+        if (c16 && c16[0]) return c16[0] != '0' ? 1 : 0;
+#endif
+        return -1;
     }();
 #if defined(__HIPCC__)
     if (env >= 0) return env != 0;
@@ -6485,7 +6493,7 @@ bool gr_combine_f16_write_norm_rs(float* R, const uint16_t* Dm16, const int32_t*
                                   const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
                                   float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
                                   uint16_t* xn16_lo, int64_t ldx, bool f16img) {
-#if defined(__HIPCC__)
+#if defined(STRATA_HIP_GFX906)
     (void) R; (void) Dm16; (void) slot; (void) w; (void) shared; (void) sg; (void) inj; (void) inj_ld;
     (void) w_norm_next; (void) eps; (void) rs; (void) xn16; (void) T; (void) stream; (void) xn16_lo; (void) ldx; (void) f16img;
     return false;
@@ -6507,7 +6515,7 @@ bool gr_combine_f16_write_norm_rs_inject(float* R, const uint16_t* Dm16, const i
                                          const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
                                          uint16_t* xn16, float* inj_next_out, int64_t T, void* stream,
                                          uint16_t* xn16_lo, int64_t ldx, bool f16img) {
-#if defined(__HIPCC__)
+#if defined(STRATA_HIP_GFX906)
     (void) R; (void) Dm16; (void) slot; (void) w; (void) shared; (void) sg; (void) inj; (void) inj_ld;
     (void) w_norm_next; (void) w_inj_next; (void) eps; (void) rs; (void) xn16; (void) inj_next_out; (void) T;
     (void) stream; (void) xn16_lo; (void) ldx; (void) f16img;
@@ -6893,6 +6901,92 @@ void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t 
     gr_write_cvec_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(
         R, bo, inj, inj_ld, v_l, s_l, on, mode, w_norm_next, eps, rs, xn16, xn16_lo, ldx > 0 ? ldx : D, f16img ? 1 : 0);
     check("gr_write_cvec_norm_rs");
+}
+#if defined(STRATA_HIP_GFX906)
+namespace {
+constexpr int kInjTok = 4;
+__device__ __forceinline__ void inj4_acc(uint4 xv, const uint4 (&wv)[4], float (&acc)[4], int f16x) {
+    const uint32_t xu[4] = {xv.x, xv.y, xv.z, xv.w};
+    float xf[8];
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        if (f16x) {
+            xf[2 * b] = __half2float(__ushort_as_half((uint16_t) (xu[b] & 0xffffu)));
+            xf[2 * b + 1] = __half2float(__ushort_as_half((uint16_t) (xu[b] >> 16)));
+        } else {
+            xf[2 * b] = __uint_as_float(xu[b] << 16);
+            xf[2 * b + 1] = __uint_as_float(xu[b] & 0xffff0000u);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const uint32_t wu[4] = {wv[c].x, wv[c].y, wv[c].z, wv[c].w};
+        float a = acc[c];
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            a = __fmaf_rn(xf[2 * b], __uint_as_float(wu[b] << 16), a);
+            a = __fmaf_rn(xf[2 * b + 1], __uint_as_float(wu[b] & 0xffff0000u), a);
+        }
+        acc[c] = a;
+    }
+}
+__global__ void __launch_bounds__(256, 2)
+gr_inject4_kernel(const uint16_t* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+                  float* __restrict__ y, int64_t T) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 63, wave = tid >> 6;
+    const int f16x = g_act_f16 ? 1 : 0;
+    const int64_t u4 = (int64_t) wave * 256 + lane;
+    const int64_t t0 = (int64_t) blockIdx.x * kInjTok;
+    const int64_t tlast = T - 1;
+    float acc[kInjTok][4];
+#pragma unroll
+    for (int tt = 0; tt < kInjTok; ++tt)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) acc[tt][c] = 0.0f;
+#pragma unroll 1
+    for (int j = 0; j < 4; ++j) {
+        uint4 wv[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+            wv[c] = reinterpret_cast<const uint4*>(w + (size_t) c * 8192)[u4 + j * 64];
+#pragma unroll
+        for (int tt = 0; tt < kInjTok; ++tt) {
+            const int64_t tok = t0 + tt < T ? t0 + tt : tlast;
+            const uint4 xv = reinterpret_cast<const uint4*>(x + tok * ldx)[u4 + j * 64];
+            inj4_acc(xv, wv, acc[tt], f16x);
+        }
+    }
+    __shared__ float part[4][kInjTok * 4];
+#pragma unroll
+    for (int i = 0; i < kInjTok * 4; ++i) {
+        float v = acc[i >> 2][i & 3];
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) v += __shfl_down(v, o, 64);
+        if (lane == 0) part[wave][i] = v;
+    }
+    __syncthreads();
+    if (tid < kInjTok * 4) {
+        const int tt = tid >> 2, c = tid & 3;
+        if (t0 + tt < T)
+            y[(t0 + tt) * 4 + c] = (part[0][tid] + part[1][tid]) + (part[2][tid] + part[3][tid]);
+    }
+}
+}  // namespace
+#endif  // STRATA_HIP_GFX906
+bool gr_inject4(const uint16_t* xn16, int64_t ldx, const uint16_t* w_inj, float* y, int64_t T, void* stream) {
+#if defined(STRATA_HIP_GFX906)
+    if (D != 8192 || HC != 4 || !xn16 || !w_inj || !y || T <= 0) return false;
+    if (ldx < 8192 || (ldx & 7) != 0) return false;
+    if ((((uintptr_t) xn16 | (uintptr_t) w_inj) & 15u) != 0) return false;
+    const unsigned blocks = (unsigned) ((T + kInjTok - 1) / kInjTok);
+    gr_inject4_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(xn16, ldx, w_inj, y, T);
+    check("gr_inject4");
+    return true;
+#else
+    (void) xn16; (void) ldx; (void) w_inj; (void) y; (void) T; (void) stream;
+    return false;
+#endif
 }
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {
     if (T <= 0) return;
@@ -7741,7 +7835,7 @@ void swiglu_pair_interleaved(const float* gu, uint16_t* h16, int64_t n, void* st
     check("swiglu_pair_interleaved");
 }
 bool bf16_dot_rows(const uint16_t* x16, const uint16_t* w16, float* y, int64_t T, void* stream) {
-#if defined(__HIPCC__)
+#if defined(STRATA_HIP_GFX906)
     (void) x16; (void) w16; (void) y; (void) T; (void) stream;
     return false;
 #else

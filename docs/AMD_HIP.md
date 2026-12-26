@@ -418,7 +418,7 @@ Windows or other ROCm versions.
 
 | Case | Workaround in the server JSON `env` |
 | --- | --- |
-| Paged host allocations (two R9700, ROCm 7.2, #750) | `"HSA_USERPTR_FOR_PAGED_MEM": "0"` |
+| Paged host allocations (two R9700, ROCm 7.2 / 10.2+, #750, #5949) | `"HSA_USERPTR_FOR_PAGED_MEM": "0", "HSA_SVM_FOR_PAGED_MEM": "0"` |
 | `--mmap-experts` (RX 6800, ROCm 7.2.4, 31 GiB RAM, #920) | `"GPU_PINNED_MIN_XFER_SIZE": "1048576"` |
 
 Merge the field into the existing config (this is not a complete run config), change one setting at a time, restart the
@@ -432,11 +432,13 @@ followed by segfaults and, in the reported case, a kernel oops and a frozen mach
 `GPU_PINNED_MIN_XFER_SIZE` by default on discrete gfx103x under Linux (pageable copies go through the runtime's staging buffers
 instead of becoming userptr mappings), which keeps most fresh copies off the SVM DMA-map path; the registered expert arena
 itself is still a userptr by design. If the flood still appears, boot with `iommu=pt` (IOMMU Passthrough): it was clean for a
-full day of the same load on the reported RX 6650 XT (62 GiB RAM, Ubuntu 24.04, kernel 7.0.0-44). `HSA_USERPTR_FOR_PAGED_MEM=0`
-is the in-process fallback; it cost about 8-11% decode throughput on that machine (44.7 against 48.7-50.1 tok/s) with
-`iommu=pt` already on, so it is not the default. One RX 6650 XT is one machine; gfx1032 has no other report yet. If you see
-the `failed -12` flood, send the kernel log excerpt, `dmesg | grep -i iommu`, and whether `iommu=pt` or
-`HSA_USERPTR_FOR_PAGED_MEM=0` cleared it.
+full day of the same load on the reported RX 6650 XT (62 GiB RAM, Ubuntu 24.04, kernel 7.0.0-44). Setting both
+`HSA_USERPTR_FOR_PAGED_MEM=0` and `HSA_SVM_FOR_PAGED_MEM=0` (always pair both on ROCm 10.2+: setting
+`HSA_USERPTR_FOR_PAGED_MEM=0` alone routes paged allocations through SVM and caused stale H2D copies in 24 of 48 runs,
+#5949 / rocm-systems#16457) is the in-process fallback; it cost about 8-11% decode throughput on that machine
+(44.7 against 48.7-50.1 tok/s) with `iommu=pt` already on, so it is not the default. One RX 6650 XT is one machine;
+gfx1032 has no other report yet. If you see the `failed -12` flood, send the kernel log excerpt, `dmesg | grep -i iommu`,
+and whether `iommu=pt` or `HSA_USERPTR_FOR_PAGED_MEM=0` + `HSA_SVM_FOR_PAGED_MEM=0` cleared it.
 
 ## RDNA4 (gfx1201)
 
@@ -922,6 +924,8 @@ tell us. The numbers below are the contributors', not ours.
 | `gfx1030-rocblas-5.5.0.cd957402.txt` (this PR, WhatIsMyOldUserName) | gfx1030, the rocBLAS build `5.5.0.cd957402` (the Ubuntu/Debian `amdrocm-*7.14` packages) | 2x Radeon Pro V620 32 GB layer split, 96 GB RAM, Qwen3.8-Flash-Next IQ3_S, `STRATA_HIP_PROMPT_F16=1` (default on discrete gfx103x), engine 0.1.66: 4K prompt 850 -> 951.5 tok/s (+12.0%), 16K +1.2%, agent TTFT -11.3%, decode exactly flat; generated inside the KVM/VFIO guest against its own libraries |
 | `STRATA_SELECT_SIMT=2` (the simt2 QSA block scorer) as the default (#3073, Vop3p) | gfx103x (RX 6000) only; any `STRATA_SELECT_SIMT` value you set wins, `=0` keeps the warp kernel | 2x RX 6900 XT, IQ3_S, prompt time -1.35% at 31K and -6.53% at 119K tokens (10 of 10 interleaved cold-start pairs each); another summation order than the warp kernel, so values change in the last bits (their KL against a double-precision reference 0.0220, against main 0.0256) |
 | `gfx1030-rocblas-5.8.0.txt` (#9561, elightcap) | gfx1030, the rocBLAS build `5.8.0.` (Arch Linux `rocblas 10.2-2`; the version string ends in the dot, the file name drops it) | RX 6900 XT, UD-Q4_K_XL, `STRATA_HIP_PROMPT_F16=1`, against no table, 2 mirrored rounds: fresh 1,052 / 2,047 / 3,988 / 7,881-token prompts 529 -> 735 / 966 -> 1,038 / 1,088 -> 1,265 / 1,432 -> 1,474 tok/s (median of 6 each); 1,640-token follow-up on a cached conversation 2,011 -> 1,915 ms (median of 18) |
+| 143 more rows in `gfx1030-rocblas-5.8.0.txt`: the 2048-wide shapes of Qwen4-35B-A3B (#10982, schmittcn) | the same card and rocBLAS build as the row above | RX 6900 XT, setup's settings, against the file without them, 2 mirrored starts each: UD-IQ4_XS prompts of 1K / 2K / 4K / 8K / 16K / 32K tokens +10.2 / 5.0 / 5.7 / 4.7 / 3.5 / 2.5%, Balanced +18.0 / 7.5 / 7.6 / 9.4 / 4.6 / 3.0%, decode unchanged |
+| `gfx906-rocblas-5.5.0.cd957402309.txt` (#11516, WhatIsMyOldUserName) | gfx906 (MI50 / MI60 / Radeon Pro VII), rocBLAS `5.5.0.cd957402309` (ROCm 7.14) | Radeon Pro VII 16 GB, Qwen4-35B-A3B 2048-wide shapes, 65 rows for `STRATA_GFX906_HC_F16=1` / `STRATA_ROCBLAS_TUNING` |
 
 What the exact-build rule leaves out: a table loads only when the architecture and the full rocBLAS version string of the running library match the table's header.
 So these tables do nothing on a gfx1031 / gfx1032 / other card, on AMD's own Ubuntu ROCm 7.2.4 packages (they report `5.2.0.dabb6df2b9`), on a later TheRock nightly, on

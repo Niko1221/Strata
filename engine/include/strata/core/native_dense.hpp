@@ -61,7 +61,8 @@ public:
     /// user set, also 0, is kept).  Returns whether it set it.  Must run before the first read of the switch (`hc_q8_requested`).
     static bool apply_hc_q8_default(const std::vector<std::string>& shards);
     static bool hc_q8_requested();
-    static bool add_hc_skip(const std::string& pack_dir, std::set<std::string>& skip);
+    static bool add_hc_skip(const std::string& pack_dir, std::set<std::string>& skip,
+                            const std::vector<std::string>* shards = nullptr);
     /// A projection's bf16 values for a path that has no Q8 kernel (the prompt path's GEMMs, the single-token read): the
     /// resident copy, or - when the row was skipped - the Q8_0 copy dequantized into a per-stream scratch (`slot` 0 / 1:
     /// two matrices alive at once).  nullptr if there is neither.

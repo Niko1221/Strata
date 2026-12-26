@@ -102,6 +102,14 @@ def main() -> int:
 
     for p in PROGRAMS:
         shutil.copy2(a.build / p, stage / p)
+    # X6 (#10250): automated HIP VGPR-spill gate during Windows packaging (STRATA_HIP_SPILL_GATE=0 disables).
+    if os.environ.get("STRATA_HIP_SPILL_GATE", "1") != "0":
+        spill_script = ROOT.parent / "tools" / "check_hip_spills.py"
+        if spill_script.is_file():
+            sr = subprocess.run([sys.executable, str(spill_script), str(stage / "strata.exe"), "--rocm", str(a.rocm)],
+                                check=False)
+            if sr.returncode not in (0, 77):
+                sys.exit(f"HIP VGPR-spill gate failed on {stage / 'strata.exe'} (rc={sr.returncode})")
     extras: list[tuple[Path, str]] = [(src, src.name) for src in (a.vision_cpu, a.vision_hip) if src is not None]
     split2 = a.split_2
     if split2 is None:
@@ -209,6 +217,13 @@ def main() -> int:
     # the hipBLASLt tuning tables of tools/hip for these archs and exactly this hipBLASLt version, in tuning/ (strata_control/hipblaslt_tuning.py):
     # the engine start points STRATA_HIPBLASLT_TUNING at the one for the card; an arch without a table keeps plain hipBLAS
     tables = ht.stage_tables(stage, archs, meta["hipblaslt_version"], ROOT / "tools" / "hip")
+    for fname in tables:
+        total, q4 = ht.count_tuning_rows(stage / ht.TABLE_DIR / fname)
+        if total <= 0:
+            sys.exit(f"hipBLASLt tuning gate failed: tuning/{fname} has 0 data rows")
+        print(f"  tuning/{fname}: {total} rows ({q4} Qwen4 2048-wide)")
+    if os.environ.get("STRATA_REQUIRE_HIPBLASLT_TUNING", "0") == "1" and not tables:
+        sys.exit(f"hipBLASLt tuning gate failed: 0 tuning tables staged for {archs} (hipBLASLt {meta['hipblaslt_version']})")
     for arch, have in ht.missing_report(archs, meta["hipblaslt_version"], ROOT / "tools" / "hip").items():
         print(f"no hipBLASLt table for {arch} with hipBLASLt {meta['hipblaslt_version']} (the repo has: {', '.join(map(str, have)) or 'none'}): plain hipBLAS there")
     print("hipBLASLt tuning tables:", ", ".join(tables) or "none")

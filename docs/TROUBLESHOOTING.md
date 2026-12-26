@@ -358,9 +358,11 @@ in order, one at a time, and tell us what changed:
 See [AMD_HIP.md](AMD_HIP.md#model-and-serving-configuration): the mapped expert mode avoids the full pinned arena.
 
 **"verify: timed out at layer N" or "no progress for 60 s" on AMD (Linux), mostly with `--mmap-experts`.**
-Two reports fixed it with `"GPU_PINNED_MIN_XFER_SIZE": "1048576"` (RX 6800) or `"HSA_USERPTR_FOR_PAGED_MEM": "0"` (two
-R9700) in the `env` block of the server JSON, then a restart. Experimental, one machine each; on a systemd unit use
-`MemoryMax`, not `MemoryHigh`. Details: [AMD_HIP.md](AMD_HIP.md#linux-verify-timeouts-while-the-kernel-reclaims-host-memory).
+Two reports fixed it with `"GPU_PINNED_MIN_XFER_SIZE": "1048576"` (RX 6800) or pairing `"HSA_USERPTR_FOR_PAGED_MEM": "0"`
+with `"HSA_SVM_FOR_PAGED_MEM": "0"` (two R9700; always set both on ROCm 10.2+ — `HSA_USERPTR_FOR_PAGED_MEM=0` alone can
+deliver stale H2D copies over SVM, #5949) in the `env` block of the server JSON, then a restart. Experimental, one machine
+each; on a systemd unit use `MemoryMax`, not `MemoryHigh`. Details:
+[AMD_HIP.md](AMD_HIP.md#linux-verify-timeouts-while-the-kernel-reclaims-host-memory).
 
 ## Source-checkout problems
 

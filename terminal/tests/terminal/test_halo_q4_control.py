@@ -221,7 +221,10 @@ class HaloQ4CardGuardMatchesTheEngineTests(unittest.TestCase):
                 self.assertEqual(run_args, F.HALO_GGUF_RUN_ARGS if want else F.GGUF_RUN_ARGS)
 
     def test_the_engines_truthiness_rule(self):
-        for v, want in (("1", True), ("true", True), ("TRUE", True), ("on", True), ("2", True), ("0", False), ("false", False), ("Off", False), ("no", False), ("", False), (None, False)):
+        # X3: unset / empty defaults to ON (matching engine/include/strata/core/halo_q4.hpp::halo_q4_requested);
+        # explicit 0 / false / off / no disables it.
+        for v, want in (("1", True), ("true", True), ("TRUE", True), ("on", True), ("2", True), ("", True), (None, True),
+                        ("0", False), ("false", False), ("Off", False), ("no", False)):
             with self.subTest(value=v):
                 self.assertEqual(F.halo_q4_env_on({} if v is None else {F.HALO_Q4_ENV: v}), want)
 
