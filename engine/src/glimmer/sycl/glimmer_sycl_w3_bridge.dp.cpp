@@ -190,24 +190,24 @@ const uint8_t* ensure_iq_table(sycl::queue& q, int qtype) {
     namespace iq = strata::nemochonk::iq;
     switch (qtype) {
         case 16:
-            host.resize(strata::xe2::RawIQ2_XXS::TABLE);
-            strata::xe2::RawIQ2_XXS::make_table(host.data(), iq::iq2xxs_grid);
+            host.resize(strata::xe2::IQ2_XXS::TABLE);
+            strata::xe2::IQ2_XXS::make_table(host.data(), iq::iq2xxs_grid);
             break;
         case 17:
-            host.resize(strata::xe2::RawIQ2_XS::TABLE);
-            strata::xe2::RawIQ2_XS::make_table(host.data(), iq::iq2xs_grid);
+            host.resize(strata::xe2::IQ2_XS::TABLE);
+            strata::xe2::IQ2_XS::make_table(host.data(), iq::iq2xs_grid);
             break;
         case 22:
-            host.resize(strata::xe2::RawIQ2_S::TABLE);
-            strata::xe2::RawIQ2_S::make_table(host.data(), iq::iq2s_grid);
+            host.resize(strata::xe2::IQ2_S::TABLE);
+            strata::xe2::IQ2_S::make_table(host.data(), iq::iq2s_grid);
             break;
         case 18:
-            host.resize(strata::xe2::RawIQ3_XXS::TABLE);
-            strata::xe2::RawIQ3_XXS::make_table(host.data(), iq::iq3xxs_grid);
+            host.resize(strata::xe2::IQ3_XXS::TABLE);
+            strata::xe2::IQ3_XXS::make_table(host.data(), iq::iq3xxs_grid);
             break;
         case 21:
-            host.resize(strata::xe2::RawIQ3_S::TABLE);
-            strata::xe2::RawIQ3_S::make_table(host.data(), iq::iq3s_grid);
+            host.resize(strata::xe2::IQ3_S::TABLE);
+            strata::xe2::IQ3_S::make_table(host.data(), iq::iq3s_grid);
             break;
         default:
             return nullptr;
@@ -362,9 +362,9 @@ bool launch_kv4_solo_attention(sycl::queue& q, const float* q_buf, const void* c
     });
 
     AttnArgs a{};
-    a.x = q_buf;
-    a.kc = static_cast<const uint8_t*>(cache_k);
-    a.vc = static_cast<const uint8_t*>(cache_v);
+    a.q = q_buf;
+    a.k = static_cast<const uint8_t*>(cache_k);
+    a.v = static_cast<const uint8_t*>(cache_v);
     a.vmax = nullptr;
     a.win = d_win;
     a.y = out;

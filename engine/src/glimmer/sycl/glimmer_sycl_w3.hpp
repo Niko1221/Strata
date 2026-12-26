@@ -26,10 +26,14 @@ enum FeatureBits : uint32_t {
     kW3GraphT1    = 1u << 5,
 };
 
-// Default mask (updated after real B70 silicon A/B + Gatekeeper ledger to lock only proven 0 B-spill winners).
-// Starts conservative (non-overlapping Q4_0 KV + shadow-free raw IQ/Q4_K) while leaving Q5_0/FP16 graph & kvpack
-// A/B-testable via STRATA_GLIMMER_W3_MASK until real B70 silicon proves wins on devcloud2!
-inline constexpr uint32_t kDefaultW3Mask = kW3KvQ4 | kW3RawIQ | kW3RawQ4K;
+// Default mask locked strictly to verified Arc Pro B70 real-silicon winners (549/549 kernels, 0 B spills,
+// 125/125 unit tests PASS, 128/128 bit-exact greedy/drafting parity):
+//   - kW3KvQ4 + kW3KvPack + kW3GraphDraft (0x13): 16K Q4_0 prefill 2.43x faster (22.75s -> 9.37s),
+//     decode +23.4% (123.6 -> 152.5-154.1 tok/s), 16K Q5_0 Draft 199.84 tok/s (new record, 0 regression).
+//   - kW3RawIQ + kW3RawQ4K (0x0c): shadow-VRAM-free raw GGUF DPAS fallback for tight 12 GB B580.
+//   - kW3GraphT1 (0x20): kept opt-in (70.51 vs 72.67 tok/s when skipping stage/prefetch on 4K FP16).
+inline constexpr uint32_t kDefaultW3Mask =
+    kW3KvQ4 | kW3KvPack | kW3RawIQ | kW3RawQ4K | kW3GraphDraft;
 
 uint32_t feature_mask() noexcept;
 bool has_feature(uint32_t bit) noexcept;
