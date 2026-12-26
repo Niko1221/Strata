@@ -58,7 +58,8 @@ option(STRATA_BUILD_HY4_FLASH_METAL "Build the HY4-Flash GGUF Metal engine (opt-
 file(GLOB STRATA_METAL_TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp)
 list(REMOVE_ITEM STRATA_METAL_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_hello.cpp
      ${CMAKE_CURRENT_SOURCE_DIR}/tests/shared_kv_gate_test.cpp
-     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_own_quant_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_quant_gpu_test.cpp)
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_own_quant_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_quant_gpu_test.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_g3g4_test.cpp)
 enable_testing()
 foreach(src ${STRATA_METAL_TESTS})
   get_filename_component(t ${src} NAME_WE)
@@ -141,6 +142,8 @@ set(STRATA_HY4_FLASH_METAL_HOST_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/vis_pos.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/vis_bundle.cpp)
 list(APPEND STRATA_HY4_FLASH_METAL_HOST_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/own_quant.cpp)
+set_source_files_properties(${STRATA_ROOT}/src/hy4flash_gguf/engram_io.cpp PROPERTIES
+  COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/macos_ssd_compat.h")
 add_library(strata_hy4_flash_metal_host STATIC ${STRATA_HY4_FLASH_METAL_HOST_SOURCES})
 target_include_directories(strata_hy4_flash_metal_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf
                            ${CMAKE_CURRENT_SOURCE_DIR}/src/engine)
@@ -167,6 +170,13 @@ target_include_directories(hy4_own_quant_test PRIVATE src/hy4flash_gguf)
 target_compile_definitions(hy4_own_quant_test PRIVATE HY4_VECTOR_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_format_vectors")
 enable_testing()
 add_test(NAME hy4_own_quant COMMAND hy4_own_quant_test)
+
+# hy4_g3g4_test: G3 exact reply-token preservation + G4 image-hash prefix reuse; plain host test (no device, no model).
+add_executable(hy4_g3g4_test tests/hy4_g3g4_test.cpp src/hy4flash_gguf/vis_pos.cpp src/hy4flash_gguf/vision.cpp
+               src/hy4flash_gguf/own_quant.cpp src/hy4flash_gguf/gguf_geometry_own.cpp)
+target_include_directories(hy4_g3g4_test PRIVATE src/hy4flash_gguf ${STRATA_ROOT}/include)
+target_link_libraries(hy4_g3g4_test PRIVATE mtl_rt_core)
+add_test(NAME hy4_g3g4 COMMAND hy4_g3g4_test)
 
 # hy4_quant_gpu_test: every format of the hy4-flash library (msl/hy4_flash_quant.metal, _units, _gemv) through the dense GEMV
 # on the golden vectors, against a float64 dot product.  Needs a Metal device; no model.

@@ -354,6 +354,7 @@ public:
     int64_t vocab() const { return n_vocab_; }
     bool ready() const { return cx_ != nullptr; }
     bool streaming() const { return stream_; }
+    bool native_experts() const { return sx_on_; }
     // --serve's conversation checkpoints: the window's running state (the GDN recurrences and conv histories, the
     // PLE history, each QSA layer's indexer tail and tail-block key); the KV and pooled keys are positional
     bool checkpoint_save(strata::core::ConversationCheckpoint& c, std::string& err);
@@ -625,7 +626,7 @@ private:
     int sxp_rows_ = 0;
     void* sx_map_ = nullptr;
     size_t sx_len_ = 0;
-    bool sx_open(const std::string& path, int layers, mtl::Buffer& b4, mtl::Buffer& bd, void*& map, size_t& len, std::string& err);
+    bool sx_open(const std::string& path, int layers, mtl::Buffer& b4, mtl::Buffer& bd, void*& map, size_t& len, std::string& err, uint64_t dense_bytes = 0);
     bool mtp_sx_ = false;   // the draft layer's routed experts from MTP.strata
     mtl::Buffer sxm4_, sxmd_;
     void* sxm_map_ = nullptr;
@@ -768,7 +769,12 @@ public:
     int prompt_chunk_rows() const;
     int prompt_gemm_rows() const;   // the chunk prompt_gemm_init sizes PromptGemm for
     void prompt_region(bool hold) { if (stream_ && st_ && st_->ready()) st_->hold_region(hold); }
-    bool stream_release() { return st_ ? st_->release() : resident_release(); }
+    bool stream_release() {
+        if (cx_) cx_->set_keepalive_paused(true);
+        const bool ok = st_ ? st_->release() : resident_release();
+        if (!ok && cx_ && !(st_ ? st_->released() : res_released_)) cx_->set_keepalive_paused(false);
+        return ok;
+    }
     bool stream_refill();
     ExpertStream* arena() { return stream_ && st_ && st_->ready() ? st_.get() : nullptr; }
     // A resident model is the GGUF's own file pages (wrapped without a copy), so giving them back writes nothing.
@@ -1123,10 +1129,34 @@ long repack_pid_running(const std::string& model_file) {
 }
 }  // namespace
 
+uint64_t metal_phys_bytes() {
+    uint64_t phys = 0;
+    size_t plen = sizeof(phys);
+    sysctlbyname("hw.memsize", &phys, &plen, nullptr, 0);
+    if (const char* pe = std::getenv("STRATA_METAL_PHYS_GB"); pe && *pe) {
+        const double gb = std::atof(pe);
+        if (gb > 0.0) phys = (uint64_t) (gb * (double) (1ull << 30));
+    }
+    return phys;
+}
+
+uint64_t metal_working_set_bytes(const mtl::Context& cx) {
+    uint64_t ws = cx.recommended_working_set();
+    if (const char* pe = std::getenv("STRATA_METAL_PHYS_GB"); pe && *pe) {
+        const double gb = std::atof(pe);
+        if (gb > 0.0) {
+            const double frac = gb <= 24.0 ? (2.0 / 3.0) : 0.78;
+            const uint64_t sim = (uint64_t) (gb * (double) (1ull << 30) * frac);
+            if (ws == 0 || sim < ws) ws = sim;
+        }
+    }
+    return ws;
+}
+
 static constexpr int NEXP_SX = 256;   // routed experts per layer of Qwen4-35B-A3B
 // The routed experts of a Qwen4 .strata file: the header's section table (no zstd: the manifest is not needed), the expert directory
 // (Section 3, 32-byte entries, [layer * n_expert + expert]) as the descriptor table of q4m_moe.metal, Section 4 mapped and wrapped.
-bool Window::sx_open(const std::string& path, int layers, mtl::Buffer& b4, mtl::Buffer& bd, void*& map, size_t& len, std::string& err) {
+bool Window::sx_open(const std::string& path, int layers, mtl::Buffer& b4, mtl::Buffer& bd, void*& map, size_t& len, std::string& err, uint64_t dense_bytes) {
     struct SxDescH { uint64_t ptr; int32_t gu, dn, dn_off, body; };
     std::FILE* fp = std::fopen(path.c_str(), "rb");
     if (!fp) { err = "metal window: cannot open the .strata experts file " + path; return false; }
@@ -1163,6 +1193,20 @@ bool Window::sx_open(const std::string& path, int layers, mtl::Buffer& b4, mtl::
         if ((size_t) bb > max_expert) max_expert = (size_t) bb;
     }
     if (fo[4] % 16384 || bl[4] % 16384) { err = "metal window: Section 4 of " + path + " is not 16 KiB aligned"; return false; }
+    // #8352 / Q4-10: a .strata pack currently maps all of Section 4 into GPU memory; fail upfront with a clear
+    // memory message rather than crashing inside Metal with kIOGPUCommandBufferCallbackErrorOutOfMemory on 16 GB Macs.
+    const uint64_t rws_lim = metal_working_set_bytes(*cx_);
+    const uint64_t sx_need = (uint64_t) bl[4] + dense_bytes;
+    if (rws_lim > 0 && sx_need > rws_lim) {
+        char msg[512];
+        std::snprintf(msg, sizeof msg,
+                      "metal window: this .strata pack needs %.1f GB of GPU memory (%.1f GB experts + %.1f GB dense weights), "
+                      "which exceeds this Mac's %.1f GB GPU working set limit (a .strata pack currently keeps all experts resident "
+                      "in GPU memory; use a smaller tier or a GGUF quant that can stream experts from the SSD)",
+                      sx_need / 1e9, (double) bl[4] / 1e9, (double) dense_bytes / 1e9, rws_lim / 1e9);
+        err = msg;
+        return false;
+    }
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) { err = "metal window: cannot open " + path; return false; }
     map = ::mmap(nullptr, (size_t) bl[4], PROT_READ, MAP_PRIVATE, fd, (off_t) fo[4]);
@@ -1216,7 +1260,13 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     cx_ = std::make_unique<mtl::Context>();
     if (const auto it = f_.meta_str.find("qwen4exp.strata_experts"); it != f_.meta_str.end()) {
         sx_on_ = true;
-        if (!sx_open(it->second, G_NL, sx4_, sxd_, sx_map_, sx_len_, err)) return false;
+        uint64_t dense_bytes = 0;
+        for (const auto& kv : f_.tensors) {
+            if (kv.first == "per_layer_token_embd.weight") continue;
+            if (kv.first.find("_exps.") != std::string::npos) continue;
+            dense_bytes += kv.second.bytes;
+        }
+        if (!sx_open(it->second, G_NL, sx4_, sxd_, sx_map_, sx_len_, err, dense_bytes)) return false;
         if (const auto dr = f_.meta_str.find("qwen4exp.dense_rot"); dr != f_.meta_str.end() && dr->second == "1") {
             if (loop_adapter_wanted()) { err = "metal window: this GGUF keeps the dense weights in the .strata's rotated domain (qwen4exp.dense_rot); the Loop adapter reads the raw activations: convert with Q4S_ROT=0 for the Loop"; return false; }
             rot_ = true;
@@ -1535,8 +1585,8 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
                      names.size(), tot / 1e6, now_ms() - tq);
     }
     if (stream_) {
-        std::vector<std::string> skip;   // the BF16 originals of the Q8_0 HC copies are not read again
-        if (hc_q8_)
+        std::vector<std::string> skip;   // the BF16 originals of the Q8_0 HC copies are not read again (a native pack's prompt chain reads them)
+        if (hc_q8_ && !sx_on_)
             for (const auto& kv : q8off_) skip.push_back(kv.first);
         if (!st_->load_dense(f_, *cx_, skip, W_, err)) return false;
         const char* e = std::getenv("STRATA_METAL_PREFETCH");
@@ -1580,21 +1630,11 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     return true;
 }
 
-uint64_t metal_phys_bytes() {
-    uint64_t phys = 0;
-    size_t plen = sizeof(phys);
-    sysctlbyname("hw.memsize", &phys, &plen, nullptr, 0);
-    if (const char* pe = std::getenv("STRATA_METAL_PHYS_GB"); pe && *pe) {
-        const double gb = std::atof(pe);
-        if (gb > 0.0) phys = (uint64_t) (gb * (double) (1ull << 30));
-    }
-    return phys;
-}
-
 void Window::vhead_init() {
     if (!kqp_metal_on_ || stream_) return;
-    if (const char* e = std::getenv("STRATA_METAL_VHEAD"); e && std::string(e) == "0") return;
-    if (metal_phys_bytes() <= (24ull << 30)) return;   // preserve 16/24 GB Mac memory headroom (#9767, #10839)
+    const char* ev = std::getenv("STRATA_METAL_VHEAD");
+    if (ev && std::string(ev) == "0") return;
+    const bool force_on = ev && std::string(ev) == "1";
     const gguf::Tensor& ot = T("output.weight");
     const int ty = ot.type;
     if (ty != ref::Q6_K && ty != ref::Q8_0 && ty != ref::Q4_K && ty != ref::Q5_K) return;
@@ -1607,6 +1647,19 @@ void Window::vhead_init() {
     constexpr int kRhoGroups = 8;
     const uint64_t bpg = nb / (uint64_t) kRhoGroups;
     const size_t rb = ref::row_bytes(ty, N);
+    const uint32_t s1_tgs = (uint32_t) ((nrt + 7u) / 8u);
+    const uint64_t need_bytes =
+        (nrt * nb * 32u * 8u + 4096u) + (nrt * nb * 8u * 2u + 4096u) +
+        (nrow * (uint64_t) kRhoGroups * 2u + 4096u) + (nrow * 2u + 4096u) +
+        ((uint64_t) MAXT * (uint64_t) N * 2u + 4096u) +
+        ((uint64_t) MAXT * (uint64_t) nrt * 4u + 4096u) +
+        3u * ((uint64_t) MAXT * (uint64_t) s1_tgs * 4u + 4096u) + 32768u;
+    const uint64_t rws = metal_working_set_bytes(*cx_);
+    if (!force_on && !aux_copy_fits(cx_->allocated(), need_bytes, rws)) {
+        std::fprintf(stderr, "strata metal: skipping bit-plane LM head (+%.1f MiB would reach %.1f / %.1f GB GPU working set)\n",
+                     need_bytes / 1048576.0, (cx_->allocated() + need_bytes) / 1e9, rws / 1e9);
+        return;
+    }
 
     vh_hi_    = cx_->alloc((size_t) (nrt * nb * 32u * 8u) + 4096u);   // uint2 fragment order (8 int8/lane)
     vh_d_     = cx_->alloc((size_t) (nrt * nb * 8u * 2u) + 4096u);
@@ -1736,9 +1789,10 @@ void Window::vhead_init() {
 
 void Window::fq8_init() {
     if (!kqp_metal_on_ || stream_ || f16_enc_) return;
-    if (const char* e = std::getenv("STRATA_METAL_FQ8"); e && std::string(e) == "0") return;
+    const char* ef = std::getenv("STRATA_METAL_FQ8");
+    if (ef && std::string(ef) == "0") return;
     if (const char* e = std::getenv("STRATA_METAL_MMA_DENSE"); e && std::string(e) == "0") return;
-    if (metal_phys_bytes() <= (24ull << 30)) return;   // preserve 16/24 GB Mac memory headroom (#9767, #10839)
+    const bool force_on = ef && std::string(ef) == "1";
 
     const double t0 = now_ms();
     auto up256 = [](size_t x) -> size_t { return (x + 255u) & ~size_t(255u); };
@@ -1811,6 +1865,12 @@ void Window::fq8_init() {
         }
     }
     if (jobs.empty() || tot == 0) return;
+    const uint64_t rws = metal_working_set_bytes(*cx_);
+    if (!force_on && !aux_copy_fits(cx_->allocated(), (uint64_t) tot + 4096u, rws)) {
+        std::fprintf(stderr, "strata metal: skipping fragment-order Q8_0 (+%.1f MiB would reach %.1f / %.1f GB GPU working set)\n",
+                     (tot + 4096u) / 1048576.0, (cx_->allocated() + tot + 4096u) / 1e9, rws / 1e9);
+        return;
+    }
 
     FQ8_ = cx_->alloc(tot + 4096u);
     if (!FQ8_.handle) return;
@@ -3401,7 +3461,7 @@ bool Window::stream_arena(std::string& err) {
                                                      "resident of 128)" : "");
     }
     const char* epg = std::getenv("STRATA_METAL_PROMPT_GEMM");
-    const bool pg_on = !(epg && std::string(epg) == "0");
+    const bool pg_on = !(epg && std::string(epg) == "0") && !sx_on_;   // (a native pack's prompt takes the resident chain: prompt_run_rows)
     bool minimal = false;   // the arena's least layout (the min slots) is not shrunk further: it goes ahead, filled in steps
     for (int tries = 0;; ++tries) {
         const double planned = budget;
@@ -3430,9 +3490,18 @@ bool Window::stream_arena(std::string& err) {
 }
 
 bool Window::stream_refill() {
-    if (!st_) return resident_refill();
-    if (!arena_mem_valid_) return st_->refill();
+    if (!st_) {
+        const bool ok = resident_refill();
+        if (ok && cx_) cx_->set_keepalive_paused(false);
+        return ok;
+    }
+    if (!arena_mem_valid_) {
+        const bool ok = st_->refill();
+        if (ok && cx_) cx_->set_keepalive_paused(false);
+        return ok;
+    }
     const ArenaMem am = arena_mem_;
+    const bool addback = !(std::getenv("STRATA_METAL_ARENA_ADDBACK") && std::atoi(std::getenv("STRATA_METAL_ARENA_ADDBACK")) == 0);
     auto avail_now = [&]() -> double {
         vm_statistics64_data_t vs;
         mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
@@ -3443,7 +3512,11 @@ bool Window::stream_refill() {
         }
         return am.phys - (double) cx_->allocated();
     };
-    return st_->refill([&](uint64_t step) { return arena_grow(am, avail_now(), (double) step, 0.0); });
+    const bool ok = st_->refill([&](uint64_t step) {
+        return arena_grow(am, avail_now(), (double) step, addback ? (double) st_->arena_unfilled() : 0.0);
+    });
+    if (ok && cx_) cx_->set_keepalive_paused(false);
+    return ok;
 }
 
 void Window::logpos(int Tn, const int32_t* tokens, int64_t pos0, bool head) {
@@ -6157,14 +6230,14 @@ Window* g_the_window = nullptr;
 // STRATA_METAL_IDLE_RELEASE_MS)
 bool idle_release() { return g_the_window != nullptr && g_the_window->stream_release(); }
 bool idle_refill() { return g_the_window != nullptr && g_the_window->stream_refill(); }
-// Another process needs memory: macOS reports critical pressure (level >= 4), or macOS is at warn+ (level >= 2)
-// AND the wired total grew by STRATA_METAL_PRESSURE_RELEASE_GB (default 1.0 GB; 0 disables the wired-growth trigger
-// while keeping critical-pressure release active).  Level 1 (normal) never triggers an idle release (#11396: Strata's
-// own wired memory fluctuates by 1-2.4 GB while idle, which evicted an 82.5 GB resident model for +0.0 GB freed).
+// Another process needs memory: macOS reports critical pressure (level >= 4), or STRATA_METAL_PRESSURE_RELEASE_GB
+// is explicitly set > 0 and system wired memory grew by more than that over its idle low.  Default is 0 (off) per
+// Q4-08 (#11396 / #11806): Strata's own GPU wired allocations fluctuate by 1-2.4 GB while idle, which falsely
+// evicted models at normal/warn pressure while critical-pressure (level >= 4) release stays active.
 bool idle_pressure(uint64_t& wired_low) {
     static const double grow = [] {
         const char* e = std::getenv("STRATA_METAL_PRESSURE_RELEASE_GB");
-        return (e && *e) ? std::atof(e) : 1.0;
+        return (e && *e) ? std::atof(e) : 0.0;
     }();
     int level = 0;
     size_t len = sizeof level;
@@ -6174,8 +6247,7 @@ bool idle_pressure(uint64_t& wired_low) {
     host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &v, &c);
     const uint64_t wired = (uint64_t) v.wire_count * vm_page_size;
     wired_low = std::min(wired_low, wired);
-    const bool wired_hit = (grow > 0.0) && (level >= 2) && (wired > wired_low + (uint64_t) (grow * 1e9));
-    const bool hit = (level >= 4) || wired_hit;
+    const bool hit = idle_pressure_hit(level, wired, wired_low, grow);
     if (hit) std::fprintf(stderr, "strata metal: memory wanted elsewhere (pressure level %d, wired %.1f GB, %.1f GB over its low)\n",
                           level, wired / 1e9, ((double) wired - (double) wired_low) / 1e9);
     return hit;
@@ -6538,8 +6610,11 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
     // chain and the prompt GEMMs have no extra passes yet - port prompt_chain.inc when long prompts matter
     const bool windows = windows_env || g_window->looped();
     static const int64_t min_rows = std::getenv("STRATA_METAL_PROMPT_MIN") ? std::atoll(std::getenv("STRATA_METAL_PROMPT_MIN")) : 32;
-    if (!windows && !g_window->streaming() && n >= min_rows) return g_window->prompt(tokens, n, pos0, on_chunk, err);
-    if (!windows && g_window->streaming()) {
+    // #8838 / #11473: a native .strata pack's routed experts are never in the stream's arena (sx_open maps them; the GGUF holds zero
+    // placeholders), and prompt_chunk reads the arena: its prompt takes the resident chain, which reads sx4_ / sxd_
+    const bool chain = !g_window->streaming() || g_window->native_experts();
+    if (!windows && chain && n >= min_rows) return g_window->prompt(tokens, n, pos0, on_chunk, err);
+    if (!windows && !chain) {
         const char* e = std::getenv("STRATA_METAL_PROMPT_GEMM");
         const char* em = std::getenv("STRATA_METAL_PROMPT_GEMM_MIN");
         const int64_t mn = em ? std::atoll(em) : 64;

@@ -202,7 +202,7 @@ bool ExpertStream::open(const gguf::File& f, const std::vector<std::string>& blo
     pre_mru_ = env_int("STRATA_METAL_PREFETCH_MRU", big ? 0 : 1) != 0;
     // timing only (WRONG answers): every missing expert is pointed at slot 0, nothing is read
     fake_ = env_int("STRATA_METAL_STREAM_FAKE", 0) != 0;
-    held_on_ = env_int("STRATA_METAL_HELD", 1) != 0;
+    held_on_ = env_int("STRATA_METAL_HELD", 0) != 0;
     hold_.assign((size_t) nl_, 0);
     skip_.assign((size_t) nl_, 0);
     return true;
@@ -845,14 +845,19 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
             const uint64_t end_b = (at[(size_t) s].second + cls_[(size_t) cls_of(s)].pages) * PAGE;
             if (end_b > active_end[(size_t) ci]) active_end[(size_t) ci] = end_b;
         }
+        uint64_t* tab = table_.as<uint64_t>();
         for (size_t ci = 0; ci < chunks_.size(); ++ci) {
             const uint64_t keep_b = std::max<uint64_t>(PAGE, active_end[ci]);
             if (keep_b < chunks_[ci].bytes) {
                 uint8_t* ptr = chunks_[ci].as<uint8_t>();
                 const uint64_t old_b = chunks_[ci].bytes;
+                cx.keep_resident(chunks_[ci], false);
                 cx.free(chunks_[ci]);
                 (void) munmap(ptr + keep_b, (size_t) (old_b - keep_b));
                 chunks_[ci] = cx.wrap(ptr, (size_t) keep_b);
+                cx.keep_resident(chunks_[ci], true);
+                tab[ci] = cx.gpu_address(chunks_[ci]);
+                if (ci < parked_mem_.size()) parked_mem_[ci].second = (size_t) keep_b;
                 arena_bytes_ -= (old_b - keep_b);
                 trimmed += (old_b - keep_b);
             }
@@ -1298,6 +1303,7 @@ bool ExpertStream::release() {
     }
     wired_ = false;
     released_ = true;
+    fill_progress_ = 0;
     std::fprintf(stderr, "strata metal stream: idle: the arena released (%.1f GB back to macOS) in %.0f ms\n", freed / 1e9,
                  now_ms() - t0);
     return true;
@@ -1313,6 +1319,8 @@ bool ExpertStream::refill(const std::function<bool(uint64_t)>& grow) {
     std::vector<int> slot_of(fill_.size(), -1);
     size_t done = 0;
     bool stopped = false;
+    uint64_t filled = 0;
+    fill_progress_ = 0;
     while (done < fill_.size()) {
         size_t j = done;
         uint64_t sb = 0;
@@ -1340,6 +1348,8 @@ bool ExpertStream::refill(const std::function<bool(uint64_t)>& grow) {
             std::unique_lock<std::mutex> g(mu_);
             done_cv_.wait(g, [&] { return outstanding_ == 0; });
         }
+        filled += sb;
+        fill_progress_ = filled;
         done = j;
     }
     {
@@ -1561,8 +1571,8 @@ void ExpertStream::hold() {
     }
     if (queued) cv_.notify_all();
     if (held != held_n_ || (whole != skip_n_ && (whole == held || whole == 0))) {
-        std::fprintf(stderr, "strata metal stream: %.0f layers held whole: %d of %d chosen, %d complete (no host turn there)\n",
-                     (double) time(nullptr), held, nl_, whole);
+        std::fprintf(stderr, "strata metal stream: layers held whole: %d of %d chosen, %d complete (no host turn there)\n",
+                     held, nl_, whole);
         held_n_ = held;
         skip_n_ = whole;
     }

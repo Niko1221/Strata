@@ -37,6 +37,7 @@
 #include "model.h"
 #include "mtp.h"
 #include "mtl_rt.h"
+#include "session_g3g4.h"
 #include "strata/hy4flash_gguf/sampler.hpp"
 
 #include <algorithm>
@@ -76,8 +77,10 @@ struct Request {
     int max_new = 0;
     SamplerConfig sampler;
     bool ignore_eos = false;
+    bool preserve_reply = true;   ///< G3: preserve exact generated reply tokens across BPE re-tokenization
+    bool cache_prompt = true;     ///< prefix / G4 KV reuse toggle per request
     std::vector<int32_t> ids;
-    std::string bundle;     ///< a GENI line's picture file; empty for GEN
+    std::string bundle;           ///< a GENI line's picture file; empty for GEN
 };
 
 /// `GEN <max_new> [key=value ...] <id,id,...>`, or `GENI <max_new> [key=value ...] <file> <id,id,...>`;
@@ -106,6 +109,8 @@ bool parse_gen(const std::string& line, const SamplerConfig& base, Request& out,
         else if (k == "top_k") out.sampler.top_k = std::atoi(v.c_str());
         else if (k == "seed") out.sampler.seed = std::strtoull(v.c_str(), nullptr, 10);
         else if (k == "ignore_eos") out.ignore_eos = v == "1";
+        else if (k == "preserve_reply") out.preserve_reply = (v != "0");
+        else if (k == "cache_prompt") out.cache_prompt = (v != "0");
     }
     if (f[0] == "GENI") {
         if (f.size() < 4) { err = "GENI needs a picture file and ids"; return false; }
@@ -130,10 +135,10 @@ void say_err(const std::string& what) {
     std::fflush(stdout);
 }
 
-// #11148 Multi-turn prefix-cache LRU (SWA-ring-safe: only truncates within [ring - sliding_window],
-// or matches exact saved checkpoint boundaries at prompt-end & generation-end).
+// #11148 + G4 Multi-turn prefix-cache LRU (SWA-ring-safe: stores G4 prefix keys where text tokens keep
+// real IDs < vocab and picture positions hold synthetic content+grid+config hash IDs >= vocab).
 struct PrefixEntry {
-    std::vector<int32_t> toks;
+    std::vector<int32_t> keys;
     Forward::PrefixState state;
     uint64_t lru = 0;
 };
@@ -217,6 +222,10 @@ int run(int argc, char** argv) {
     }
     double vram_reserve_mib = -1.0;
     if (const char* v = flag_value(argc, argv, "--vram-reserve-mib")) vram_reserve_mib = std::atof(v);
+    // --kv-resident is accepted and cleanly ignored on Apple Silicon unified memory (KV already lives in UMA).
+    if (const char* kvr = flag_value(argc, argv, "--kv-resident")) {
+        std::fprintf(stderr, "  kv resident    --kv-resident %s accepted (unified memory: full KV already resident)\n", kvr);
+    }
 
     // #11148 Prefix cache configuration (default ON)
     const bool prefix_cache_on = !has_flag(argc, argv, "--no-prefix-cache");
@@ -353,22 +362,30 @@ int run(int argc, char** argv) {
     if (has_flag(argc, argv, "--ignore-eos")) stop_ids.clear();
     const int64_t vocab = fw.vocab();
 
-    // Multi-turn prefix-cache state (#11148)
-    std::vector<int32_t> live_toks;
+    // G3: load lightweight token_id -> decoded byte piece table from trunk shard 1 for exact reply-token preservation.
+    VocabTable g3_vocab;
+    ReplyTokenLedger reply_ledger;
+    const bool g3_env_on = exact_reply_tokens_env_on();
+    if (g3_env_on && g3_vocab.load_from_gguf(path)) {
+        std::fprintf(stderr, "  g3 exact reply ready (%d vocab pieces)\n", g3_vocab.size());
+    }
+
+    // Multi-turn prefix-cache state (#11148 + G4 image-hash prefix keys)
+    std::vector<int32_t> live_keys;
     bool live_valid = false;
     std::vector<PrefixEntry> ckpts;
     uint64_t lru_clock = 0;
     size_t ckpt_bytes = 0;
-    auto save_ckpt = [&](const std::vector<int32_t>& toks) {
+    auto save_ckpt = [&](const std::vector<int32_t>& keys) {
         if (!prefix_cache_on || conv_cache_slots <= 0 || conv_cache_budget == 0 || want_mtp) return;
-        if ((int) toks.size() < conv_cache_min_tokens) return;
+        if ((int) keys.size() < conv_cache_min_tokens) return;
         for (auto& e : ckpts) {
-            if (e.toks == toks) { e.lru = ++lru_clock; return; }
+            if (e.keys == keys) { e.lru = ++lru_clock; return; }
         }
         PrefixEntry entry;
-        entry.toks = toks;
+        entry.keys = keys;
         entry.lru = ++lru_clock;
-        if (!fw.checkpoint_save(entry.state, (int32_t) toks.size())) return;
+        if (!fw.checkpoint_save(entry.state, (int32_t) keys.size())) return;
         const size_t sz = entry.state.bytes();
         if (sz > conv_cache_budget) return;
         while ((!ckpts.empty()) && ((int) ckpts.size() >= conv_cache_slots || ckpt_bytes + sz > conv_cache_budget)) {
@@ -401,32 +418,99 @@ int run(int argc, char** argv) {
         bool out_of_range = false;
         for (const int32_t id : rq.ids) out_of_range = out_of_range || id < 0 || id >= vocab;
         if (out_of_range) { say_err("token outside vocabulary"); continue; }
-        if ((int) rq.ids.size() + rq.max_new > context) {
+
+        std::vector<int32_t> seq = rq.ids;
+        std::vector<strata::hy4_flash::BundlePicture> pics;
+        std::vector<std::pair<int32_t, int32_t>> grids;
+        std::vector<strata::hy4_flash::ImageSpan> isp;
+        std::vector<uint64_t> img_hashes;
+        std::vector<int32_t> key_ids;
+        const bool has_images = !rq.bundle.empty();
+
+        // ---- G4 step 1: read & hash pictures BEFORE prefix lookup (no ViT encode yet) ---------------
+        if (has_images) {
+            if (!vshard.loaded()) { say_err("this engine was started without --vision-shard"); continue; }
+            if (const std::string e = strata::hy4_flash::read_bundle(pics, rq.bundle, seq.data(),
+                                                                     (int64_t) seq.size(), vshard.geo);
+                !e.empty()) {
+                say_err(e);
+                continue;
+            }
+            img_hashes.reserve(pics.size());
+            grids.reserve(pics.size());
+            for (const auto& p : pics) {
+                img_hashes.push_back(hash_bundle_picture(p, vshard.geo));
+                grids.emplace_back(p.h / vshard.geo.patch, p.w / vshard.geo.patch);
+            }
+            if (const std::string e = strata::hy4_flash::build_image_spans(isp, seq.data(), (int64_t) seq.size(),
+                                                                           vshard.geo.image_token, grids,
+                                                                           vshard.geo.merge);
+                !e.empty()) {
+                say_err(e);
+                continue;
+            }
+            std::string kerr;
+            if (!build_vision_prefix_keys(seq, isp, img_hashes, (int32_t) vocab, key_ids, kerr)) {
+                say_err(kerr);
+                continue;
+            }
+        } else {
+            key_ids = seq;
+        }
+
+        // ---- G3: canonicalize re-tokenized assistant replies BEFORE prefix matching -----------------
+        if (g3_env_on && rq.preserve_reply && g3_vocab.ready()) {
+            int replaced_toks = 0;
+            const int splices = reply_ledger.canonicalize(seq, key_ids, g3_vocab, (int32_t) vocab, &replaced_toks);
+            if (splices > 0) {
+                std::fprintf(stderr, "strata hy4_flash: [g3] preserved exact reply tokens (%d span(s), %d re-tokenized tokens canonicalized)\n",
+                             splices, replaced_toks);
+                if (has_images) {
+                    // Re-locate image spans in case an earlier reply splice shifted a subsequent picture's start index.
+                    if (const std::string e = strata::hy4_flash::build_image_spans(
+                            isp, seq.data(), (int64_t) seq.size(), vshard.geo.image_token, grids, vshard.geo.merge);
+                        !e.empty()) {
+                        say_err(e);
+                        continue;
+                    }
+                    for (size_t k = 0; k < pics.size() && k < isp.size(); ++k) pics[k].start = isp[k].start;
+                    std::string kerr;
+                    if (!build_vision_prefix_keys(seq, isp, img_hashes, (int32_t) vocab, key_ids, kerr)) {
+                        say_err(kerr);
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if ((int) seq.size() + rq.max_new > context) {
             say_err("the prompt and its " + std::to_string(rq.max_new) + " new tokens need " +
-                    std::to_string(rq.ids.size() + (size_t) rq.max_new) + " of " + std::to_string(context) +
+                    std::to_string(seq.size() + (size_t) rq.max_new) + " of " + std::to_string(context) +
                     " context positions");
             continue;
         }
 
-        // #11148 Prefix-cache lookup (text-only requests without MTP): reuse longest SWA-safe prefix!
+        // ---- #11148 + G4 Prefix-cache lookup (text-only AND multimodal via synthetic key_ids) -------
         int reuse = 0;
-        const bool can_reuse = prefix_cache_on && rq.bundle.empty() && !want_mtp && rq.ids.size() >= 2;
+        const bool can_reuse = prefix_cache_on && rq.cache_prompt && !want_mtp && seq.size() >= 2;
         if (can_reuse) {
             const uint32_t ring = fw.swa_ring_len();
             const int win = m.geo.sliding_window;
             int best_idx = -1;   // -1 = none, -2 = live KV, >=0 = ckpts[best_idx]
             int best_len = 0;
-            if (live_valid && !live_toks.empty()) {
-                const int lcp = std::min(common_prefix_len(live_toks, rq.ids), (int) rq.ids.size() - 1);
-                if (swa_truncate_safe((int) live_toks.size(), lcp, ring, win)) {
+            if (live_valid && !live_keys.empty()) {
+                const int raw_lcp = common_prefix_len(live_keys, key_ids);
+                const int lcp = clamp_prefix_for_images(raw_lcp, isp, (int) seq.size());
+                if (lcp > 0 && swa_truncate_safe((int) live_keys.size(), lcp, ring, win)) {
                     best_idx = -2;
                     best_len = lcp;
                 }
             }
             for (size_t i = 0; i < ckpts.size(); ++i) {
-                const int lcp = std::min(common_prefix_len(ckpts[i].toks, rq.ids), (int) rq.ids.size() - 1);
+                const int raw_lcp = common_prefix_len(ckpts[i].keys, key_ids);
+                const int lcp = clamp_prefix_for_images(raw_lcp, isp, (int) seq.size());
                 if (lcp > best_len && lcp >= conv_cache_min_tokens &&
-                    swa_truncate_safe((int) ckpts[i].toks.size(), lcp, ring, win)) {
+                    swa_truncate_safe((int) ckpts[i].keys.size(), lcp, ring, win)) {
                     best_idx = (int) i;
                     best_len = lcp;
                 }
@@ -445,30 +529,25 @@ int run(int argc, char** argv) {
             if (want_mtp) mtp.reset();
         }
         live_valid = false;
-        std::vector<int32_t> seq = rq.ids;
 
-        // ---- pictures ------------------------------------------------------------------------------
-        std::vector<strata::hy4_flash::BundlePicture> pics;
+        // ---- G4 step 2: encode ONLY uncached pictures (0 ms ViT when reused), always set 3D M-RoPE --
         std::vector<float> rows;
         std::vector<strata::hy4_flash::Forward::ImageSpanRows> spans;
         std::vector<int32_t> axes;
         int32_t mrope_delta = 0;
-        if (!rq.bundle.empty()) {
-            if (!vshard.loaded()) { say_err("this engine was started without --vision-shard"); continue; }
-            if (const std::string e = strata::hy4_flash::read_bundle(pics, rq.bundle, seq.data(),
-                                                               (int64_t) seq.size(), vshard.geo);
-                !e.empty()) {
-                say_err(e);
-                continue;
-            }
+        if (has_images) {
             const int32_t od = vshard.geo.out_hidden;
             std::string why;
-            int64_t total = 0;
-            for (const auto& p : pics) total += p.count;
-            rows.resize((size_t) total * (size_t) od);
-            int64_t at = 0;
-            double t_enc = mtl::now_s();
+            int64_t total_uncached_rows = 0;
+            int encoded_pics = 0;
             for (const auto& p : pics) {
+                if (p.start + p.count > (int64_t) reuse) total_uncached_rows += p.count;
+            }
+            rows.resize((size_t) total_uncached_rows * (size_t) od);
+            int64_t at = 0;
+            const double t_enc = mtl::now_s();
+            for (const auto& p : pics) {
+                if (p.start + p.count <= (int64_t) reuse) continue;   // G4: already in reused KV prefix!
                 std::vector<float> one;
                 if (const std::string e = tower.encode(cx, vshard, p.rgb.data(), p.h, p.w, one); !e.empty()) {
                     why = e;
@@ -482,6 +561,7 @@ int run(int argc, char** argv) {
                 std::memcpy(rows.data() + (size_t) at * (size_t) od, one.data(), one.size() * sizeof(float));
                 spans.push_back({p.start, p.count, nullptr});
                 at += p.count;
+                ++encoded_pics;
             }
             if (!why.empty()) { say_err(why); continue; }
             at = 0;
@@ -489,19 +569,8 @@ int run(int argc, char** argv) {
                 spans[i].rows = rows.data() + (size_t) at * (size_t) od;
                 at += spans[i].count;
             }
-            std::vector<strata::hy4_flash::ImageSpan> isp;
-            std::vector<std::pair<int32_t, int32_t>> grids;
-            for (const auto& p : pics)
-                grids.emplace_back(p.h / vshard.geo.patch, p.w / vshard.geo.patch);
-            if (const std::string e = strata::hy4_flash::build_image_spans(isp, seq.data(), (int64_t) seq.size(),
-                                                                     vshard.geo.image_token, grids,
-                                                                     vshard.geo.merge);
-                !e.empty()) {
-                say_err(e);
-                continue;
-            }
             if (const std::string e = strata::hy4_flash::build_mrope_positions(axes, (int64_t) seq.size(), isp,
-                                                                         vshard.geo.merge);
+                                                                               vshard.geo.merge);
                 !e.empty()) {
                 say_err(e);
                 continue;
@@ -509,14 +578,23 @@ int run(int argc, char** argv) {
             mrope_delta = (int32_t) ((int64_t) axes[(size_t) seq.size() - 1] + 1 - (int64_t) seq.size());
             fw.set_image_prompt(&spans, axes.data(), (int64_t) seq.size(), mrope_delta,
                                 3 * kMropeSection[1], 3 * kMropeSection[2]);
-            std::fprintf(stderr, "HY4_FLASH_VISION encoded pictures=%d rows=%lld encode_s=%.3f mode=%s\n",
-                         (int) pics.size(), (long long) total, mtl::now_s() - t_enc,
-                         vision_use_gpu ? "gpu" : "cpu");
+            if (encoded_pics == 0) {
+                std::fprintf(stderr, "HY4_FLASH_VISION G4 reused all %d picture(s) from KV prefix (reuse=%d mrope_delta=%d encode_s=0.000)\n",
+                             (int) pics.size(), reuse, (int) mrope_delta);
+            } else {
+                std::fprintf(stderr, "HY4_FLASH_VISION encoded pictures=%d/%d rows=%lld cached=%d encode_s=%.3f mode=%s\n",
+                             encoded_pics, (int) pics.size(), (long long) total_uncached_rows,
+                             (int) pics.size() - encoded_pics, mtl::now_s() - t_enc,
+                             vision_use_gpu ? "gpu" : "cpu");
+            }
         }
         struct ClearImages {
             strata::hy4_flash::Forward& fw;
             ~ClearImages() { fw.set_image_prompt(nullptr, nullptr, 0, 0, 0, 0); }
         } clear_images{fw};
+
+        const size_t prompt_len = seq.size();
+        const std::vector<int32_t> prompt_keys = key_ids;
 
         const double t_start = mtl::now_s();
         strata::hy4_flash::Forward::PrefillSink sink;
@@ -532,7 +610,7 @@ int run(int argc, char** argv) {
             continue;
         }
         const double prompt_ms = (mtl::now_s() - t_start) * 1e3;
-        if (rq.bundle.empty()) save_ckpt(seq);
+        if (rq.cache_prompt) save_ckpt(prompt_keys);
 
         int produced = 0;
         const char* finish = "length";
@@ -597,17 +675,25 @@ int run(int argc, char** argv) {
             }
             finish = "nonfinite";
         }
-        if (rq.bundle.empty() && std::strcmp(finish, "nonfinite") != 0 && fw.snapshot_used() > 0) {
-            live_toks.assign(seq.begin(), seq.begin() + std::min<size_t>((size_t) fw.snapshot_used(), seq.size()));
+        if (std::strcmp(finish, "nonfinite") != 0 && fw.snapshot_used() > 0) {
+            std::vector<int32_t> full_keys = prompt_keys;
+            if (seq.size() > prompt_len) {
+                full_keys.insert(full_keys.end(), seq.begin() + (long) prompt_len, seq.end());
+            }
+            live_keys.assign(full_keys.begin(),
+                             full_keys.begin() + std::min<size_t>((size_t) fw.snapshot_used(), full_keys.size()));
             live_valid = true;
-            save_ckpt(live_toks);
+            if (rq.cache_prompt) save_ckpt(live_keys);
+            if (g3_env_on && rq.preserve_reply && g3_vocab.ready() && produced > 0 && seq.size() > prompt_len) {
+                reply_ledger.record(prompt_keys, seq.data() + prompt_len, seq.size() - prompt_len, stop_ids, g3_vocab);
+            }
         }
         const double decode_ms = (mtl::now_s() - t_decode) * 1e3;
         const unsigned long long acc =
             (unsigned long long) ((dfly.ready() ? dfly.stats().accepted : (want_mtp ? mtp.stats().accepted : 0)) - acc0);
         const unsigned long long off =
             (unsigned long long) ((dfly.ready() ? dfly.stats().offered : (want_mtp ? mtp.stats().offered : 0)) - off0);
-        std::printf("DONE %d %d %.1f %.1f %s %llu %llu %d\n", produced, (int) rq.ids.size(), prompt_ms, decode_ms,
+        std::printf("DONE %d %d %.1f %.1f %s %llu %llu %d\n", produced, (int) prompt_len, prompt_ms, decode_ms,
                     finish, acc, off, reuse);
         std::fflush(stdout);
     }

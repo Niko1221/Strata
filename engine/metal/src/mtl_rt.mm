@@ -88,6 +88,7 @@ struct Context::Impl {
     // STRATA_METAL_KEEPALIVE_WINDOW_S (default 120) set it.
     std::atomic<double> last_commit{0.0};
     std::atomic<bool> ka_stop{false};
+    std::atomic<bool> ka_paused{false};
     std::thread ka;
     std::mutex ka_mu;    // held across in-flight keepalive command buffer (acquired before all_mu)
     std::mutex all_mu;
@@ -96,7 +97,10 @@ struct Context::Impl {
     id residency_set = nil;   // id<MTLResidencySet> when enable_residency_set() is opted in (macOS 15+)
     bool residency_dirty = false;
     static double up_s() { return (double) clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
-    void touch() { last_commit.store(up_s(), std::memory_order_relaxed); }
+    void touch() {
+        ka_paused.store(false, std::memory_order_release);
+        last_commit.store(up_s(), std::memory_order_relaxed);
+    }
     void track(id<MTLBuffer> b) {
         if (b == nil) return;
         std::lock_guard<std::mutex> lk(all_mu);
@@ -156,11 +160,13 @@ struct Context::Impl {
             while (!ka_stop.load()) {
                 std::this_thread::sleep_for(std::chrono::microseconds((long long) (ms * 1000)));
                 if (ka_stop.load()) break;
+                if (ka_paused.load(std::memory_order_acquire)) continue;
                 const double idle = up_s() - last_commit.load(std::memory_order_relaxed);
                 if (idle * 1000.0 < ms || idle > win || under_pressure()) continue;
                 @autoreleasepool {
                     std::lock_guard<std::mutex> lk_ka(ka_mu);
                     if (ka_stop.load()) break;
+                    if (ka_paused.load(std::memory_order_acquire)) continue;
                     // a retained command buffer: a buffer freed while it is in flight stays alive until it completes
                     id<MTLCommandBuffer> cb = [qq commandBuffer];
                     id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
@@ -658,6 +664,15 @@ int Context::compile_try(const std::vector<std::string>& files, const std::strin
     }
     impl_->archs.push_back(std::move(la));
     return (int)impl_->libs.size() - 1;
+}
+
+void Context::set_keepalive_paused(bool paused) {
+    if (!impl_) return;
+    impl_->ka_paused.store(paused, std::memory_order_release);
+    if (paused) {
+        // Wait for any in-flight keep-alive command buffer to finish before the caller releases/madvises buffers.
+        std::lock_guard<std::mutex> lk_ka(impl_->ka_mu);
+    }
 }
 
 #if defined(STRATA_DS4_RUNTIME)
