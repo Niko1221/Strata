@@ -62,18 +62,20 @@ def _request_line(row: dict, snapshot: dict, slots: list[dict] | None,
               if state == "reading" else number(row.get("prompt_tokens")))
     rate = next((slot.get("tok_s") for slot in slots or []
                  if slot.get("slot") == row.get("slot") and slot.get("request_id") == row.get("id")), None)
+    if rate is None and state == "reading":
+        rate = (snapshot.get("rates") or {}).get("prefill_tok_s")
     wait = number(_queue_wait(row, snapshot.get("sampled_at")), "s", 1)
     first = number(row.get("first_engine_token_s"), "s", 2)
     line = (f"{'▸' if selected else ' '} {field(row.get('id'), 12)} {state:<10} "
             f"{_route(row):<7} {prompt:<11} {number(row.get('generated')):>5} "
-            f"{number(rate if live else None, '', 1):>6}  {wait:>5}  {first:>6}")
+            f" {number(rate if live else None, '', 1):>7}  {wait:>5}  {first:>6}")
     tint = (palette["amber"] if state in ("queued", "reading") else
             palette["green"] if state == "decoding" else palette["violet"])
     return _txt(line, tint if color else "")
 
 
 def _request_heading() -> Text:
-    return _txt("  ID           STATE      ROUTE   PROMPT       OUT   SLOT/s   WAIT   1ST", "dim")
+    return _txt("  ID           STATE      ROUTE   PROMPT       OUT    SLOT/s   WAIT   1ST", "dim")
 
 
 def _device_lines(row: dict, *, selected: bool, topology: dict,
@@ -88,12 +90,12 @@ def _device_lines(row: dict, *, selected: bool, topology: dict,
     marker = "▸" if selected else " "
     name = field(row.get("name"), 20)
     header = _txt(f"{marker} GPU {number(index):<2}  {name}  {_device_role(index, topology):<4} "
-                  f"{number(util, '%'):>4}   {number(temp, 'C'):>4}   {number(power, 'W'):>5}",
+                  f"⚙ {number(util, '%'):>4}   🌡 {number(temp, '°C'):>5}   ⚡ {number(power, 'W'):>5}",
                   palette["green"] if color else "")
-    bars = _txt(f"  LOAD {_meter(util, 100, 14, glyphs)}   "
+    bars = _txt(f"  LOAD   {_meter(util, 100, 17, glyphs)}  "
                 f"VRAM {_meter(used, total, 12, glyphs)}  {_gib(used)}/{_gib(total)}G",
                 palette["green"] if color else "")
-    trend = _txt(f"  RECENT {_spark(history.device_util.get(index) if live else (), glyphs, 17)}  "
+    trend = _txt(f"  RECENT {_spark(history.device_util.get(index) if live else (), glyphs, 17):<17}    "
                  f"VRAM {_spark(history.device_vram.get(index) if live else (), glyphs, 15)}",
                  "dim")
     return [header, bars, trend]
@@ -200,15 +202,18 @@ def _serving(snapshot: dict, history: MonitorHistory, *, heights: tuple[int, int
     slot_rows = work.get("slots") or []
     slot_start, slot_shown = _window(slot_rows, selected if pane == "groups" else 0,
                                     max(1, low_h - 5))
-    slot_lines = [_txt("  SLOT  GROUP  STATE       REQUEST      HELD / CONTEXT     SLOT/s", "dim")]
+    slot_lines = [_txt("  SLOT  GROUP  STATE       REQUEST      HELD / CONTEXT      SLOT/s", "dim")]
     context = (snapshot.get("model") or {}).get("context")
     for i, row in enumerate(slot_shown, slot_start):
         mark = "▸" if pane == "groups" and i == selected else " "
+        slot_rate = row.get("tok_s")
+        if slot_rate is None and row.get("state") == "reading":
+            slot_rate = (snapshot.get("rates") or {}).get("prefill_tok_s")
         slot_lines.append(_txt(f"{mark} S{number(row.get('slot')):<4} "
                                f"G{number(row.get('group')):<5} {safe(row.get('state'), 10):<11} "
                                f"{field(row.get('request_id'), 12)} "
                                f"{number(row.get('held_tokens')):>6}/{number(context):<7} "
-                               f"{number(row.get('tok_s') if live else None, '', 1):>6}",
+                               f" {number(slot_rate if live else None, '', 1):>7}",
                                palette["green"] if row.get("state") == "decoding" and color else
                                palette["amber"] if row.get("state") == "reading" and color else "dim"))
     if not slot_rows:
