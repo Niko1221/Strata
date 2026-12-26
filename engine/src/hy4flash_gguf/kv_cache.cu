@@ -828,6 +828,7 @@ bool kv_cache_ensure_mapped(KvCache& c, int needed_tokens, std::string& err) {
     acc.location = prop.location;
     acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
 
+    bool did_memset = false;
     auto grow = [&](std::vector<KvVmmBuf>& vec, std::size_t row_bytes) -> bool {
         const std::size_t need_bytes = (std::size_t) needed_tokens * row_bytes;
         const std::size_t need_chunks = (need_bytes + st.gran - 1) / st.gran;
@@ -855,7 +856,14 @@ bool kv_cache_ensure_mapped(KvCache& c, int needed_tokens, std::string& err) {
                     err = "kv_cache_ensure_mapped: cuMemSetAccess failed";
                     return false;
                 }
-                cudaMemset(reinterpret_cast<void*>(b.base + ci * st.gran), 0, st.gran);
+                if (cudaMemset(reinterpret_cast<void*>(b.base + ci * st.gran), 0, st.gran) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    a.unmap(b.base + ci * st.gran, st.gran);
+                    a.release(h);
+                    err = "kv_cache_ensure_mapped: cudaMemset failed";
+                    return false;
+                }
+                did_memset = true;
                 b.handles.push_back(h);
                 ++b.mapped_chunks;
             }
@@ -863,6 +871,12 @@ bool kv_cache_ensure_mapped(KvCache& c, int needed_tokens, std::string& err) {
         return true;
     };
     if (!grow(st.lat, st.lat_row_bytes) || !grow(st.pe, st.pe_row_bytes)) return false;
+    // Complete stream-0 clears before any non-blocking compute stream appends into newly mapped chunks.
+    if (did_memset && cudaStreamSynchronize(0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "kv_cache_ensure_mapped: clear sync failed";
+        return false;
+    }
     st.mapped_tokens = needed_tokens;
 #else
     (void) needed_tokens; (void) err;
@@ -1158,9 +1172,16 @@ bool kv_cache_init_swa(KvCache& c, int n_blocks, int kv_lora, int n_rot, int max
                     (void) cudaGetLastError();
                     pq_ok = false;
                 } else {
-                    cudaMemset(c.sm120_q8_codes[(std::size_t) b], 0, (std::size_t) cap * 576u);
-                    cudaMemset(c.sm120_q8_scales[(std::size_t) b], 0, (std::size_t) cap * 18u * sizeof(__half));
+                    if (cudaMemset(c.sm120_q8_codes[(std::size_t) b], 0, (std::size_t) cap * 576u) != cudaSuccess ||
+                        cudaMemset(c.sm120_q8_scales[(std::size_t) b], 0, (std::size_t) cap * 18u * sizeof(__half)) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        pq_ok = false;
+                    }
                 }
+            }
+            if (pq_ok && cudaStreamSynchronize(0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                pq_ok = false;
             }
             if (pq_ok) {
                 c.sm120_planar_q8 = true;
