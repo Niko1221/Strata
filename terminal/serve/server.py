@@ -4150,8 +4150,8 @@ class Vision:
         words = line.split()
         self.reader = words[2] if len(words) > 2 else None
         # A CPU fallback can have a different default from the original GPU reader.
-        budget = args[args.index("--max-tokens") + 1] if "--max-tokens" in args else "unlimited"
-        print(f"[strata] images: vision.max_tokens={budget} sets the input image token budget. "
+        budget = args[args.index("--max-tokens") + 1] if "--max-tokens" in args else "0 (no explicit limit)"
+        print(f"[strata] images: input image token budget (vision.max_tokens={budget}). "
               "Lower budgets can hide small details. Reply length is set separately.", flush=True)
 
     #: how long a reader that has already ended may still hold its output pipe open (a debugger attached to it, a child it started) before the start is

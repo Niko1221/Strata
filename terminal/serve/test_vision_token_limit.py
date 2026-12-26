@@ -46,7 +46,7 @@ class ReaderStart(unittest.TestCase):
             ({"gpu": True}, False, "1024"),
             ({"gpu": True, "cpu_exe": "cpu-reader"}, True, "300"),
             ({"max_tokens": 2048}, False, "2048"),
-            ({"max_tokens": 0}, False, "unlimited"),
+            ({"max_tokens": 0}, False, "0 (no explicit limit)"),
         ]:
             with self.subTest(settings=settings):
                 reader = server.Vision({**BASE, **settings}, lazy=True)
