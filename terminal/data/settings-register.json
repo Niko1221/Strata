@@ -67199,6 +67199,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PLE_PEER_RESERVE_MIB",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 18054,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-25",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-25",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "VRAM reserve in MiB on peer GPU when placing the IQ4_NL PLE table with STRATA_PLE_VRAM=1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PLE_PRI_RESERVE_MIB",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 18055,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-25",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-25",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "VRAM reserve in MiB on primary GPU when placing the IQ4_NL PLE table with STRATA_PLE_VRAM=1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PLE_PROBE",
    "backends": [
     "cuda-hip",
@@ -67271,6 +67337,45 @@
    "status": "research",
    "owner": "sycl/ngram",
    "note": "[auto] diagnostic / trace / measurement switch by name or by code, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PLE_VRAM",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 3317,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 18051,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-25",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-25",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in split-VRAM IQ4_NL PLE table across dual GPUs over NVLink (0-ULP; falls back cleanly to host RAM).",
    "retire_after": "",
    "retired_in": ""
   },
