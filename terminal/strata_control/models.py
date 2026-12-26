@@ -288,6 +288,8 @@ def _gguf_header(path: Path) -> dict:
             details = os.fstat(stream.fileno())
             if not stat.S_ISREG(details.st_mode) or details.st_size < 8:
                 raise ProfileError("GGUF shard is not a nonempty regular file", 5)
+            if path.name.lower().endswith(".weights"):     # an FV51 (Neutrino-2) weights file: no GGUF header to read
+                return {"name": path.name, "path": str(path), "bytes": details.st_size, "gguf_version": None}
             header = stream.read(8)
     except OSError:
         raise ProfileError("GGUF shard is unreadable", 5) from None
@@ -778,7 +780,7 @@ def plain_issue(code: str) -> str:
     if code in ISSUE_WORDS:
         return ISSUE_WORDS[code]
     name, sep, reason = code.partition(": ")
-    if not (sep and name.lower().endswith((".gguf", ".strata"))):
+    if not (sep and name.lower().endswith((".gguf", ".strata", ".weights"))):
         name, reason = "", code
     low = reason.lower()
     words = next((w for key, w in _REASON_WORDS if key in low), reason.replace("_", " "))
@@ -811,7 +813,7 @@ def problem_words(issues: list, limit: int = 3, missing: list | None = None) -> 
     for code in codes:
         words = plain_issue(code)
         name, sep, reason = words.partition(": ")
-        if sep and name.lower().endswith((".gguf", ".strata")):
+        if sep and name.lower().endswith((".gguf", ".strata", ".weights")):
             by_reason.setdefault(reason, []).append(name)
         else:
             by_reason.setdefault(words, [])
@@ -891,7 +893,7 @@ def _list_gguf(folder: Path) -> tuple[list[Path], list[str], bool]:
         with os.scandir(folder) as entries:
             for entry in entries:
                 low = entry.name.lower()
-                if not low.endswith(".gguf"):
+                if not (low.endswith(".gguf") or low.endswith(".weights")):
                     continue
                 try:
                     is_file = entry.is_file() or entry.is_symlink()
@@ -936,6 +938,7 @@ def _folders_with_models(root: Path) -> list[Path]:
         if any((e.name.lower().endswith(".gguf") and not e.name.lower().startswith("mmproj")
                 and not DRAFT_LAYER.fullmatch(e.name.lower()) and not INKLING_AUX_GGUF.fullmatch(e.name.lower()) and not PLE_TABLE.fullmatch(e.name.lower()))
                or (e.name.lower().endswith(".strata") and "vision" not in e.name.lower() and "engram" not in e.name.lower())
+               or e.name.lower().endswith(".weights")
                for e in entries):
             found.append(folder)
             continue
@@ -1079,20 +1082,20 @@ def own_path_problem(picked: str) -> tuple[str, str] | None:
     """(what is wrong, what to do) when the path a person gave for their own model files is not there or holds no model file, in plain
     words; None when there is something to look at. Said before anything is installed or downloaded, with the path the person typed."""
     path = Path(absolute(picked))
-    kind = "file" if path.name.lower().endswith((".gguf", ".strata")) else "folder"
+    kind = "file" if path.name.lower().endswith((".gguf", ".strata", ".weights")) else "folder"
     try:
         if not path.exists():
             if path.is_symlink():
                 return (f"This {kind} is a shortcut to something that is not there any more: {path}.",
-                        "Point it at the real folder, or at the .gguf or .strata file itself. Nothing was downloaded or changed.")
+                        "Point it at the real folder, or at the .gguf, .strata or .weights file itself. Nothing was downloaded or changed.")
             return (f"This {kind} does not exist: {path}.",
                     "Check the spelling, and that the drive or folder is connected (in Docker or a virtual machine it has to be shared with it). "
                     "Nothing was downloaded or changed.")
         if path.is_dir():
-            has_files = any(entry.name.lower().endswith((".gguf", ".strata")) for entry in os.scandir(path))
+            has_files = any(entry.name.lower().endswith((".gguf", ".strata", ".weights")) for entry in os.scandir(path))
             if not has_files and not _folders_with_models(path):
-                return (f"There are no .gguf or .strata model files in {path}, nor in the folders inside it.",
-                        "Point it at the folder that holds the model's .gguf or .strata files (names like ...-00001-of-00002.gguf), or at one of the files. "
+                return (f"There are no .gguf, .strata or .weights model files in {path}, nor in the folders inside it.",
+                        "Point it at the folder that holds the model's files (.gguf, .strata or .weights, names like ...-00001-of-00002.gguf), or at one of the files. "
                         "Nothing was downloaded or changed.")
     except OSError:
         return None
@@ -1130,7 +1133,7 @@ def plan_import(raw_path: str) -> dict:
                 return _plan_import_strata(path, is_dir=True)
             places = _folders_with_models(path)
             if not places:
-                raise ProfileError("no GGUF files found at the model import path (or in the folders inside it)", 5)
+                raise ProfileError("no model files (.gguf, .strata or .weights) found at the model import path (or in the folders inside it)", 5)
             if all(not _list_gguf(place)[0] for place in places):
                 if len(places) == 1:
                     return _plan_import_strata(places[0], is_dir=True)
@@ -1198,10 +1201,18 @@ def plan_import(raw_path: str) -> dict:
                 shards.extend(missing_slots[len(used_tables):])
         else:
             shards = [path]
+    elif stat.S_ISREG(details.st_mode) and path.name.lower().endswith(".weights"):
+        shards = [path]
+        ignored_auxiliary = []
+        try:                       # the FV51 sidecars that sit next to a .weights file
+            ignored_auxiliary = [c.name for c in path.parent.iterdir()
+                                 if c.name.lower().endswith((".f16", ".f32", ".bf16"))][:8]
+        except OSError:
+            pass
     else:
-        raise ProfileError("model import needs a GGUF or .strata file or directory", 5)
+        raise ProfileError("model import needs a .gguf, .strata or .weights file or directory", 5)
     if not shards:
-        raise ProfileError("no GGUF files found at the model import path", 5)
+        raise ProfileError("no model files (.gguf, .strata or .weights) found at the model import path", 5)
 
     def _member_sort_key(item: Path) -> tuple[int, int, str]:
         m = SHARD.fullmatch(item.name)

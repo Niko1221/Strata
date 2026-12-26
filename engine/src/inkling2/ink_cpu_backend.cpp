@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_map>
 #include <vector>
@@ -396,11 +397,74 @@ public:
     }
 
     bool forward_batch(const StepBatch& batch, float* logits_out, TapCapture* taps_out, std::string& err) override {
+        std::fprintf(stderr, "FV51DBG: forward_batch start, n_tokens=%d\n", batch.n_tokens);
+        std::fflush(stderr);
         const int B = batch.n_tokens;
         if (B <= 0) return true;
         const int D = c_.hidden;
         const int kv_dim = c_.n_kv * c_.head_dim;
         const int q_dim = c_.n_head * c_.head_dim;
+
+        // FV51 debug: optional per-stage activation dump (STRATA_FV51_DUMP=<path>, binary [u32 nameLen][name][u32 nF32][f32 n])
+        const char* fv51_dump_path = std::getenv("STRATA_FV51_DUMP");
+        auto dump_vec = [&](const std::string& name, const float* v, size_t n) {
+            if (!fv51_dump_path) return;
+            std::fprintf(stderr, "FV51DUMP: %s n=%zu\n", name.c_str(), n); std::fflush(stderr);
+            const uint32_t nl = static_cast<uint32_t>(name.size());
+            const uint32_t nn = static_cast<uint32_t>(n);
+            std::vector<uint8_t> rec(8 + nl + n * sizeof(float));
+            std::memcpy(rec.data(), &nl, 4);
+            std::memcpy(rec.data() + 4, name.data(), nl);
+            std::memcpy(rec.data() + 4 + nl, &nn, 4);
+            std::memcpy(rec.data() + 8 + nl, v, n * sizeof(float));
+            std::fprintf(stderr, "FV51DUMP: %s rec built size=%zu\n", name.c_str(), rec.size()); std::fflush(stderr);
+            FILE* f = std::fopen(fv51_dump_path, "ab");
+            if (f) { std::fwrite(rec.data(), 1, rec.size(), f); std::fclose(f); }
+            std::fprintf(stderr, "FV51DUMP: %s done\n", name.c_str()); std::fflush(stderr);
+        };
+
+        // FV51 debug: optional trunk weight dump once (STRATA_FV51_WDUMP=<path>)
+        const char* fv51_wdump = std::getenv("STRATA_FV51_WDUMP");
+        static bool wd_done = false;
+        if (fv51_wdump && !wd_done) {
+            wd_done = true;
+            const char* common[] = {
+                "attn.wq_du.weight", "attn.wk_dv.weight", "attn.wv_dv.weight",
+                "attn.wr_du.weight", "attn.gate_attn.weight", "attn.wo_ud.weight",
+                "attn.attn_sink_proj.weight", "mlp.gate.weight", "mlp_norm.weight"
+            };
+            for (int il = 0; il < 24; il += 6) {  // sample layers 0, 6, 12, 18
+                const std::string p = "model.llm.layers." + std::to_string(il) + ".";
+                const bool swa = c_.is_swa[il] != 0;
+                for (const char* nm : common) {
+                    const std::string key = p + nm;
+                    auto it = trunk_f32_.find(key);
+                    if (it != trunk_f32_.end()) dump_vec("W." + key, it->second.data(), it->second.size());
+                }
+                if (swa) {
+                    auto it = trunk_f32_.find(p + "attn_norm.weight");
+                    if (it != trunk_f32_.end()) dump_vec("W." + p + "attn_norm.weight", it->second.data(), it->second.size());
+                } else {
+                    for (const char* nm : {"q_input_norm.weight", "k_input_norm.weight", "v_input_norm.weight"}) {
+                        auto it = trunk_f32_.find(p + nm);
+                        if (it != trunk_f32_.end()) dump_vec("W." + p + nm, it->second.data(), it->second.size());
+                    }
+                    for (const char* cn : {"attn", "k", "v", "mlp"}) {
+                        for (const char* sn : {"down_weight", "gain_weight", "forget_weight"}) {
+                            auto it = trunk_f32_.find(p + std::string("controllers.") + cn + "." + sn);
+                            if (it != trunk_f32_.end())
+                                dump_vec("W." + p + std::string("controllers.") + cn + "." + sn, it->second.data(), it->second.size());
+                        }
+                    }
+                }
+                if (il > 0) {
+                    auto it = trunk_f32_.find("model.llm.attn_res.attn_queries." + std::to_string(il - 1));
+                    if (it != trunk_f32_.end()) dump_vec("W.attn_res_q." + std::to_string(il - 1), it->second.data(), it->second.size());
+                    auto it2 = trunk_f32_.find("model.llm.attn_res.mlp_queries." + std::to_string(il));
+                    if (it2 != trunk_f32_.end()) dump_vec("W.attn_res_mlp." + std::to_string(il), it2->second.data(), it2->second.size());
+                }
+            }
+        }
 
         // Validate slots
         for (int b = 0; b < B; ++b) {
@@ -429,6 +493,7 @@ public:
                 rms_norm_f32(raw_row.data(), emb_nw, cur.data() + static_cast<size_t>(b) * D, D, c_.rms_eps);
             }
         }
+        dump_vec("embed.h0", cur.data(), static_cast<size_t>(B) * D);
 
         // Per-token log-position scaling tau
         std::vector<float> tau(B);
@@ -460,6 +525,14 @@ public:
         int visit = 0;
         auto run_visit = [&](int ip, int pass_idx, const std::vector<float>* msgs) -> bool {
             maybe_tap(visit, cur);
+            {
+                const std::string vn = "v" + std::to_string(visit) + ".L" + std::to_string(ip) + ".p" + std::to_string(pass_idx);
+                dump_vec(vn + ".in", cur.data(), static_cast<size_t>(B) * D);
+                if (msgs != nullptr) {
+                    for (int j = 0; j < 4; ++j)
+                        dump_vec(vn + ".msg" + std::to_string(j), msgs->data() + static_cast<size_t>(j) * D, D);
+                }
+            }
             const std::string p = "model.llm.layers." + std::to_string(ip);
             const bool is_swa = c_.is_swa[ip] != 0;
             const int kv_slot = c_.visit_kv_slot[visit];
@@ -542,6 +615,14 @@ public:
             matmul_f32(in0.data(), trunk_f32_.at(p + ".attn.wr_du.weight").data(), r_raw.data(), B, c_.n_head * c_.d_rel, D);
             matmul_f32(in0.data(), trunk_f32_.at(p + ".attn.attn_sink_proj.weight").data(), sinks.data(), B, c_.n_head, D);
             matmul_f32(in0.data(), trunk_f32_.at(p + ".attn.gate_attn.weight").data(), gate_a.data(), B, q_dim, D);
+            {
+                const std::string vn = "v" + std::to_string(visit) + ".L" + std::to_string(ip) + ".p" + std::to_string(pass_idx);
+                dump_vec(vn + ".q_raw", q.data(), static_cast<size_t>(B) * q_dim);
+                dump_vec(vn + ".k_raw", k_raw.data(), static_cast<size_t>(B) * kv_dim);
+                dump_vec(vn + ".v_raw", v_raw.data(), static_cast<size_t>(B) * kv_dim);
+                dump_vec(vn + ".rpb", r_raw.data(), static_cast<size_t>(B) * c_.n_head * c_.d_rel);
+                dump_vec(vn + ".ogate", gate_a.data(), static_cast<size_t>(B) * q_dim);
+            }
 
             std::vector<float> k_dyn, v_dyn;
             if (!is_swa) {
@@ -686,6 +767,8 @@ public:
             // O-proj + post-attention ShortConv
             std::vector<float> o_proj(B * D);
             matmul_f32(attn_out.data(), trunk_f32_.at(p + ".attn.wo_ud.weight").data(), o_proj.data(), B, D, q_dim);
+            dump_vec("v" + std::to_string(visit) + ".L" + std::to_string(ip) + ".p" + std::to_string(pass_idx) + ".o",
+                     o_proj.data(), static_cast<size_t>(B) * D);
             const float* attn_sw = static_sconv_.at(p + ".attn_sconv").data();
             std::vector<float> a_sconv(B * D), h_d(3 * D);
             for (int b = 0; b < B; ++b) {
@@ -745,6 +828,8 @@ public:
             // Top-8 / 128 Sigmoid Router with F32 bias + COALESCED BATCHED MoE DISPATCH across all B tokens!
             std::vector<float> r_logits(B * c_.n_experts);
             matmul_f32(mlp_in.data(), trunk_f32_.at(p + ".mlp.gate.weight").data(), r_logits.data(), B, c_.n_experts, D);
+            dump_vec("v" + std::to_string(visit) + ".L" + std::to_string(ip) + ".p" + std::to_string(pass_idx) + ".gate_logits",
+                     r_logits.data(), static_cast<size_t>(B) * c_.n_experts);
             const float* r_bias = trunk_f32_.at(p + ".mlp.gate.bias").data();
 
             // Group (token_idx, weight) by expert_id so every expert body is read ONCE across all B=1..64 slots!
@@ -936,6 +1021,8 @@ public:
             }
 
             // Post-MLP ShortConv + residual add
+            dump_vec("v" + std::to_string(visit) + ".L" + std::to_string(ip) + ".p" + std::to_string(pass_idx) + ".moe",
+                     moe_out.data(), static_cast<size_t>(B) * D);
             const float* mlp_sw = static_sconv_.at(p + ".mlp_sconv").data();
             std::vector<float> m_sconv(B * D);
             for (int b = 0; b < B; ++b) {
@@ -954,6 +1041,8 @@ public:
                 }
             }
             for (size_t i = 0; i < cur.size(); ++i) cur[i] = residual[i] + m_sconv[i];
+            dump_vec("v" + std::to_string(visit) + ".L" + std::to_string(ip) + ".p" + std::to_string(pass_idx) + ".out",
+                     cur.data(), static_cast<size_t>(B) * D);
             ++visit;
             return true;
         };
@@ -1010,6 +1099,7 @@ public:
             rms_norm_f32(h_out.data(), out_nw.data(), h_norm.data() + static_cast<size_t>(b) * D, D, c_.rms_eps);
         }
         maybe_tap(c_.n_visits, h_norm);
+        dump_vec("final.h_norm", h_norm.data(), static_cast<size_t>(B) * D);
 
         // Update slot seq_len and DSpark context cache
         for (int b = 0; b < B; ++b) {

@@ -15,6 +15,9 @@
 
 #include "ink_backend.h"
 #include "ink_batch.h"
+#if defined(STRATA_INK_EXPERIMENTAL_FV51)
+#include "ink_fv51_directory.h"
+#endif
 #include "ink_manifest.h"
 #include "ink_serve.h"
 #include "ink_tail_kl.h"
@@ -60,6 +63,28 @@ static int cmd_export_tokenizer(const std::string& file, const std::string& dir)
 
 static int cmd_info(const std::string& file, const std::string& vision, const std::string& dspark_path) {
     std::string err;
+#if defined(STRATA_INK_EXPERIMENTAL_FV51)
+    if (std::filesystem::u8path(file).extension() == ".weights") {
+        try {
+            std::ifstream input(std::filesystem::u8path(file), std::ios::binary | std::ios::ate);
+            const auto length = input.tellg();
+            if (length < 0) throw std::runtime_error("cannot open weights");
+            const auto size = static_cast<uint64_t>(length);
+            std::vector<uint8_t> header(static_cast<size_t>(std::min<uint64_t>(size, 16ull << 20)));
+            input.seekg(0);
+            if (!input.read(reinterpret_cast<char*>(header.data()),
+                            static_cast<std::streamsize>(header.size()))) {
+                throw std::runtime_error("cannot read weights header");
+            }
+            const auto directory = fv51::Directory::read(header, size);
+            printf("format=fv51_server tensors=%zu inference_ready=0\n", directory.entry_count());
+            return 0;
+        } catch (const std::exception& e) {
+            fprintf(stderr, "FV51 weights: %s\n", e.what());
+            return 1;
+        }
+    }
+#endif
     // Check VisionShard (.strata) first
     if (!SafetensorsAdapter::is_safetensors_path(file) && !GgufAdapter::is_gguf_path(file)) {
         strata::artifact::StrataFileReader rd;

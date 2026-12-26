@@ -758,7 +758,7 @@ class Strata:
         """The size names of the families that have an engine path of their own (Qwen3.6, Hy4.1-Flash, Inkling-2-Mini, Muse-Glimmer): the install tool accepts them as `model`."""
         s = self.setup_module()
         names = []
-        for table in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "NEMOCHONK_FAMILIES", "QWEN4_FAMILIES", "GLIMMER_FAMILIES", "DSV41_FAMILIES"):
+        for table in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "NEMOCHONK_FAMILIES", "QWEN4_FAMILIES", "GLIMMER_FAMILIES", "DSV41_FAMILIES", "NEUTRINO2_FAMILIES"):
             for fam in (getattr(s, table, None) or {}).values():
                 for n in s.sizes_of_family(fam):
                     if n not in names:
@@ -1371,7 +1371,8 @@ class Strata:
                or (getattr(self.setup_module(), "NEMOCHONK_FAMILIES", None) or {}).get(family)
                or (getattr(self.setup_module(), "QWEN4_FAMILIES", None) or {}).get(family)
                or (getattr(self.setup_module(), "GLIMMER_FAMILIES", None) or {}).get(family)
-               or (getattr(self.setup_module(), "DSV41_FAMILIES", None) or {}).get(family))
+               or (getattr(self.setup_module(), "DSV41_FAMILIES", None) or {}).get(family)
+               or (getattr(self.setup_module(), "NEUTRINO2_FAMILIES", None) or {}).get(family))
         if own:
             out = list(own["models"])
             if own.get("legacy_models"):                # Inkling-2-Mini & legacy Hy4.0 .strata: no longer offered publicly, kept discoverable while installed or present locally on disk
@@ -1430,6 +1431,13 @@ class Strata:
 
     def _local_build_found(self, S, family: str, model: str, d: dict, fd: dict, bases=None) -> "tuple[Path | None, float | None]":
         """(files_on_disk, remaining_download_gb) when a build's primary file(s) already sit in the models folder without a run config yet."""
+        if d.get("neutrino2"):                            # Neutrino-2: local FV51 files in <models>/neutrino-2, nothing is downloaded
+            from strata_control import neutrino2_family
+            for base in (bases if bases is not None else self._candidate_models_dirs()):
+                folder = base / neutrino2_family.FAMILY
+                if folder.is_dir() and neutrino2_family.weights_in(folder) is not None:
+                    return base, 0.0
+            return None, None
         if d.get("inkling"):
             from strata_control import inkling_family
             for base in (bases if bases is not None else self._candidate_models_dirs()):

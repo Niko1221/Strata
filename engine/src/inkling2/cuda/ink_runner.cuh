@@ -1748,8 +1748,105 @@ struct InkCudaModel {
                 trunk_bytes = (size_t)ei_h.off;
             }
         }
-        INK_CK(cudaMalloc(&d_trunk, std::max<size_t>(256, trunk_bytes)));
-        if (trunk_bytes > 0) INK_CK(cudaMemcpy(d_trunk, sec1.data(), trunk_bytes, cudaMemcpyHostToDevice));
+        // COMPACT trunk for small cards (e.g. the RTX 3050 row). load() builds this layout for .strata; the generic
+        // path (FV51-native / GGUF / safetensors) builds the same one here so a 4 GiB card frees ~1.5 GiB of VRAM and
+        // the hybrid expert budget below can place experts on the GPU. Embedding stays mapped on the host; unembed /
+        // attention / dspark / markov_w1 / controllers go BF16/F32 -> Q8_ROW with the same kernels load() uses;
+        // everything else is copied as-is. (single-GPU only; multi-GPU keeps the plain copy.)
+        const auto& cfg5060 = strata::ink::ink_rtx5060ti_cfg(primary_gpu);
+        const bool compact_trunk = cfg5060.compact_vram && single_gpu_req && !ls_active && !ep2_active &&
+                                   ram_experts_gb != 0.0 && !ssd_experts && vram_experts_gb <= 0.0;
+        if (compact_trunk) {
+            struct CJob { TensorInfo* ti; size_t src_off; size_t src_bytes; bool is_embed; bool to_q8; bool src_is_f32; int n_src; int n_pad; int cols; };
+            std::vector<CJob> cjobs;
+            size_t new_b = 0;
+            auto cadd = [&](std::unordered_map<std::string, TensorInfo>& tmap) {
+                for (auto& kv : tmap) {
+                    const std::string& nm = kv.first;
+                    TensorInfo& ti = kv.second;
+                    CJob j{}; j.ti = &ti; j.src_off = ti.off; j.src_bytes = ti.bytes;
+                    if (nm == "model.llm.embed.weight") { j.is_embed = true; cjobs.push_back(j); continue; }
+                    const bool is_unemb = (nm == "model.llm.unembed.weight" && ti.fmt == FMT_BF16);
+                    const bool is_attn_bf16 = (ti.fmt == FMT_BF16 && ti.shape.size() == 2 && nm.find(".attn.") != std::string::npos && ti.bytes > 100000);
+                    const bool is_dspark_bf16 = (ti.fmt == FMT_BF16 && ti.shape.size() == 2 && nm.rfind("dspark.layers.", 0) == 0 && ti.bytes > 100000);
+                    const bool is_mw1_bf16 = (nm == "dspark.markov_head.markov_w1.weight" && ti.fmt == FMT_BF16 && ti.shape.size() == 2 && (int)ti.rows() == kInkVocabPad);
+                    const bool is_ctrl_f32 = (ti.fmt == FMT_F32 && ti.shape.size() == 2 && nm.find(".controllers.") != std::string::npos);
+                    new_b = (new_b + 255ull) & ~255ull;
+                    if (is_unemb || is_attn_bf16 || is_dspark_bf16 || is_mw1_bf16 || is_ctrl_f32) {
+                        const int K = (int)ti.cols();
+                        const int N_src = is_unemb ? std::min((int)ti.rows(), man.c.vocab_unpadded) : (int)ti.rows();
+                        const int N_pad = is_unemb ? ((man.c.vocab_unpadded + 3) & ~3) : N_src;
+                        const size_t q8_b = (size_t)N_pad * 4u + (size_t)N_pad * K;
+                        j.to_q8 = true; j.src_is_f32 = is_ctrl_f32; j.n_src = N_src; j.n_pad = N_pad; j.cols = K;
+                        ti.off = new_b; ti.fmt = FMT_Q8ROW; ti.bytes = q8_b;
+                        if (is_unemb && !ti.shape.empty()) ti.shape[0] = (int64_t)N_pad;
+                        new_b += q8_b;
+                    } else {
+                        ti.off = new_b; new_b += ti.bytes;
+                    }
+                    cjobs.push_back(j);
+                }
+            };
+            cadd(man.trunk);
+            if (man.has_dspark) cadd(man.dspark);
+            new_b = (new_b + 255ull) & ~255ull;
+            INK_CK(cudaMalloc(&d_trunk, std::max<size_t>(256, new_b)));
+            constexpr size_t kCompactQ8Stage = 64ull << 20;
+            uint16_t* d_bf16_tmp = nullptr;
+            INK_CK(cudaMalloc(&d_bf16_tmp, kCompactQ8Stage));
+            for (const auto& j : cjobs) {
+                if (j.is_embed) {
+                    INK_CK(cudaHostAlloc(&h_embed_raw, j.src_bytes, cudaHostAllocMapped));
+                    std::memcpy(h_embed_raw, sec1.data() + j.src_off, j.src_bytes);
+                    void* dp = nullptr;
+                    INK_CK(cudaHostGetDevicePointer(&dp, h_embed_raw, 0));
+                    d_embed_mapped = static_cast<uint8_t*>(dp);
+                    j.ti->off = 0;
+                    continue;
+                }
+                if (!j.to_q8) {
+                    INK_CK(cudaMemcpy(d_trunk + j.ti->off, sec1.data() + j.src_off, j.src_bytes, cudaMemcpyHostToDevice));
+                    continue;
+                }
+                float*  dst_sc = reinterpret_cast<float*>(d_trunk + j.ti->off);
+                int8_t* dst_q  = reinterpret_cast<int8_t*>(d_trunk + j.ti->off + (size_t)j.n_pad * 4u);
+                const size_t elem_b = j.src_is_f32 ? 4u : 2u;
+                const int max_stripe = std::max(1, (int)(kCompactQ8Stage / ((size_t)j.cols * elem_b)));
+                for (int r0 = 0; r0 < j.n_pad; r0 += max_stripe) {
+                    const int rc_pad = std::min(max_stripe, j.n_pad - r0);
+                    const int rc_src = std::max(0, std::min(rc_pad, j.n_src - r0));
+                    if (rc_src > 0) {
+                        INK_CK(cudaMemcpy(d_bf16_tmp, sec1.data() + j.src_off + (size_t)r0 * j.cols * elem_b,
+                                          (size_t)rc_src * j.cols * elem_b, cudaMemcpyHostToDevice));
+                    }
+                    if (j.src_is_f32) {
+                        k_ink_f32_to_q8row<<<rc_pad, 256>>>(reinterpret_cast<const float*>(d_bf16_tmp), dst_sc + r0, dst_q + (size_t)r0 * j.cols, rc_src, rc_pad, j.cols);
+                    } else {
+                        k_ink_bf16_to_q8row<<<rc_pad, 256>>>(d_bf16_tmp, dst_sc + r0, dst_q + (size_t)r0 * j.cols, rc_src, rc_pad, j.cols);
+                    }
+                }
+            }
+            INK_CK(cudaDeviceSynchronize());
+            INK_CK(cudaFree(d_bf16_tmp));
+            sec1.clear();
+            sec1.shrink_to_fit();
+            trunk_bytes = new_b;
+            // Share the Q8_ROW unembed directly as unembed_screen (same as load(), 0 MiB duplicate allocation).
+            const auto& ui_c = man.get("model.llm.unembed.weight");
+            if (ui_c.fmt == FMT_Q8ROW) {
+                unembed_screen.V        = man.c.vocab_unpadded;
+                unembed_screen.V_pad    = (int)ui_c.rows();
+                unembed_screen.sc       = reinterpret_cast<float*>(d_trunk + ui_c.off);
+                unembed_screen.q8       = reinterpret_cast<int8_t*>(d_trunk + ui_c.off + (size_t)ui_c.rows() * 4u);
+                unembed_screen.eps      = nullptr;
+                unembed_screen.borrowed = true;
+                unembed_screen.ready    = true;
+            }
+            compact_trunk_built = true;
+        } else {
+            INK_CK(cudaMalloc(&d_trunk, std::max<size_t>(256, trunk_bytes)));
+            if (trunk_bytes > 0) INK_CK(cudaMemcpy(d_trunk, sec1.data(), trunk_bytes, cudaMemcpyHostToDevice));
+        }
         double t_trunk = now_s() - t0;
 
         trunk_attn_fp16 = stage_trunk_attn_fp16[0];
@@ -2101,7 +2198,11 @@ struct InkCudaModel {
         size_t max_body_all = 0;
         for (int di = 0; di < n_total; ++di) max_body_all = std::max<size_t>(max_body_all, eff_bytes[di]);
         const size_t pf_bytes = 2 * InkHybridEngine::pf_stage_size(max_body_all);
-        const size_t hyb_post_res = std::max(res0, (size_t)(1664ull << 20));
+        // Small cards get a 768 MiB hybrid floor instead of 1664 MiB: with the K/V off the card (host offload) only the
+        // O(1) workspace and the staging ring must stay on it. The 1664 MiB floor otherwise left a 4 GiB card no room
+        // for any VRAM expert at all (measured: experts=0 GPU0 on an RTX 3050 Laptop 4 GB with a 3.3 GiB trunk).
+        const size_t hyb_floor = (vf0 <= (6ull << 30)) ? (size_t)(768ull << 20) : (size_t)(1664ull << 20);
+        const size_t hyb_post_res = std::max(res0, hyb_floor);
         const size_t hyb_bud0 = (vf0 > hyb_post_res + pf_bytes + (64ull << 20)) ? (vf0 - hyb_post_res - pf_bytes - (64ull << 20)) : 0;
 
         n_vram_experts = 0; n_peer_experts = 0; n_host_experts = 0;
@@ -2216,7 +2317,9 @@ struct InkCudaModel {
             size_t add = 0;
             for (int di = 0; di < n_total; ++di) if (target_tier[di] == 0) add += (eff_bytes[di] + 63ull) & ~63ull;
             const uint64_t avail_ram = ink_ram_available_bytes();
-            if (avail_ram == 0 || avail_ram > (uint64_t)(uh + add) + (5ull << 30)) tier_mode = true;
+            // Mirror ink_elastic_allow_host_tier_dup: the host arena is pageable, so only the tier's
+            // duplicate copies (add) must fit in available RAM (2 GiB margin for OS headroom on 16 GB boxes).
+            if (avail_ram == 0 || avail_ram > (uint64_t)add + (uint64_t)(2ull << 30)) tier_mode = true;
             else std::fprintf(stderr, "[InkTier] off: the host copy of the card's experts (%.2f GiB more) does not fit the available RAM (%.2f GiB, %.2f GiB already planned)\n",
                               (double)add / 1073741824.0, (double)avail_ram / 1073741824.0, (double)uh / 1073741824.0);
         }
