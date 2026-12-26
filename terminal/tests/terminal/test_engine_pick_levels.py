@@ -16,7 +16,7 @@ from strata_control import qwen4_fit  # noqa: E402
 STALE = "not run with this model yet"
 
 TESTED = (
-    ("cuda", 120, "rtx50"), ("cuda", 100, "rtx50"), ("cuda", 86, "rtx30"), ("cuda", 80, "rtx30"), ("cuda", 89, "rtx40"),
+    ("cuda", 120, "rtx50"), ("cuda", 100, "rtx50"), ("cuda", 110, "thor"), ("cuda", 86, "rtx30"), ("cuda", 80, "rtx30"), ("cuda", 89, "rtx40"),
     ("hip", "gfx1031", "rdna2"), ("hip", "gfx1030", "rdna2"),
     ("hip", "gfx1100", "rdna3"),
     ("hip", "gfx1201:sramecc-:xnack-", "rdna4"), ("hip", "gfx1200", "rdna4"),
@@ -49,6 +49,12 @@ class Words(unittest.TestCase):
             with self.subTest(arch=arch):
                 row = qwen4_fit.engine_pick(backend, arch)
                 self.assertEqual((row["key"], row["level"]), (key, "experimental"))
+
+    def test_only_a_card_older_than_pascal_is_called_one(self):
+        self.assertIn("older than Pascal", qwen4_fit.engine_pick("cuda", 52)["words"])
+        newer = qwen4_fit.engine_pick("cuda", 130)
+        self.assertFalse(newer["supported"])
+        self.assertNotIn("Pascal", newer["words"])
 
     def test_every_row_that_is_tested_says_where_the_evidence_is(self):
         text = (Path(qwen4_fit.__file__)).read_text(encoding="utf-8")

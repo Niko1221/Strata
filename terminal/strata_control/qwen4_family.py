@@ -3171,12 +3171,32 @@ def ensure_gguf_profile(
     Returns `"calibrated"`, `"migrated"`, `"uniform"`, or `"existing"`."""
     out = Path(path)
     be = str(backend or "cuda").strip().lower()
+    if be == "sycl":
+        # U1 (#11100): fresh and existing Intel Arc installs with the stock uniform 40x256 profile get the calibrated profile (+5% decode, preserving custom/learned profiles).
+        calibrated = load_calibrated_profile(n_layer, n_expert, path=calibrated_path) if (n_layer == 40 and n_expert == 256) else None
+        if out.is_file():
+            if calibrated is not None and is_uniform_profile_file(out, n_layer=n_layer, n_expert=n_expert):
+                try:
+                    _atomic_write_bytes(out, calibrated)
+                except OSError:
+                    try:
+                        out.with_name(out.name + ".part").unlink()
+                    except OSError:
+                        pass
+                    return "existing"
+                return "migrated"
+            return "existing"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        write_uniform_profile(out, n_layer=n_layer, n_expert=n_expert, backend=backend, env=env, archs=archs, calibrated_path=calibrated_path)
+        if calibrated is not None:
+            return "calibrated"
+        return "uniform"
     if be != "cuda":
         if out.is_file():
             return "existing"
         out.parent.mkdir(parents=True, exist_ok=True)
         write_uniform_profile(out, n_layer=n_layer, n_expert=n_expert, backend=backend, env=env, archs=archs, calibrated_path=calibrated_path)
-        if n_layer == 40 and n_expert == 256 and (be == "sycl" or halo_q4_active(backend, env=env, archs=archs)):
+        if n_layer == 40 and n_expert == 256 and halo_q4_active(backend, env=env, archs=archs):
             if load_calibrated_profile(n_layer, n_expert, path=calibrated_path) is not None:
                 return "calibrated"
         return "uniform"
