@@ -473,7 +473,11 @@ def _fetch_hy4_gguf(config: Path, cfg: dict, foot: "discovery.Footprint", *, dat
     args = [str(a) for a in cfg.get("args") or []]
     model_raw = discovery._flag_value(args, "--model") or discovery._flag_value(args, "--native")
     model_path = Path(model_raw) if model_raw else (foot.weights[0] if foot.weights else None)
-    named_raw = discovery._flag_value(args, "--mmproj") or discovery._flag_value(args, "--vision")
+    named_raw = (
+        discovery._flag_value(args, "--vision-shard")
+        or discovery._flag_value(args, "--mmproj")
+        or discovery._flag_value(args, "--vision")
+    )
     named = named_raw if named_raw and not named_raw.startswith("--") else None
     data = run_folder(foot) or (Path(data_dir) if data_dir else None)
     if data is None and model_path is not None:

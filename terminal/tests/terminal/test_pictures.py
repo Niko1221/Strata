@@ -261,6 +261,27 @@ class FetchInOwnFolder(unittest.TestCase):
         self.assertEqual(Path(got_hy["mmproj"]), hy_dir / hy4_gguf.VISION_FILE)
         self.assertEqual(Path(got_hy["mmproj"]).read_bytes(), BODY)
 
+        # 3. Hy4.1-Flash GGUF honors explicit --vision-shard path outside model_path.parent
+        ext_dir = self.base / "ext_vision"
+        ext_dir.mkdir()
+        ext_mm = ext_dir / hy4_gguf.VISION_FILE
+        ext_mm.write_bytes(BODY)
+        hy_cfg_vs = self.base / "strata-hy41-vs.json"
+        hy_cfg_vs.write_text(json.dumps({
+            "arch": "hy4-flash",
+            "exe": "component:strata-hy4",
+            "args": ["--model", str(hy_model), "--vision-shard", str(ext_mm)],
+        }))
+        with mock.patch.object(hy4_gguf, "VISION_BYTES", len(BODY)), \
+             mock.patch.object(hy4_gguf, "VISION_SHA256", hashlib.sha256(BODY).hexdigest()):
+            got_vs = pictures.fetch(
+                hy_cfg_vs, engine_dir=self.base,
+                online=lambda u: self.fail("should reuse existing --vision-shard without network"),
+            )
+        self.assertFalse(got_vs["fetched"])
+        self.assertEqual(got_vs["family"], "hy4-flash")
+        self.assertEqual(Path(got_vs["mmproj"]), ext_mm)
+
     def test_an_engine_without_a_picture_reader_is_a_clear_answer(self):
         lay = Layout(self.base)
         lay.reader.unlink()
