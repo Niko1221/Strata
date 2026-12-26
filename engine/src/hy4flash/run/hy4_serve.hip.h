@@ -324,7 +324,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
     r.remote_experts = o.remote_experts;
 #endif
     std::string err;
-    if (!r.init(o.no_engram ? std::string() : o.engram, err)) {
+    if (!r.init(o.no_engram ? std::string() : o.engram, err, o.no_engram)) {
         proto("ERR init: %s", err.c_str());
         return 1;
     }

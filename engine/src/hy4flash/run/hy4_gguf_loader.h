@@ -433,11 +433,129 @@ inline std::string find_companion_dfly21(const std::string& shard1_path) {
         for (const auto& ent : std::filesystem::directory_iterator(dir)) {
             if (!ent.is_regular_file()) continue;
             const std::string fn = ent.path().filename().string();
-            if (fn.find("DFly2.1") != std::string::npos && fn.size() > 5 && fn.substr(fn.size() - 5) == ".gguf")
-                return ent.path().string();
+            if (fn.size() <= 5 || fn.substr(fn.size() - 5) != ".gguf") continue;
+            std::string low = fn;
+            for (char& ch : low) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+            if (low.find("dfly") != std::string::npos) return ent.path().string();
         }
     } catch (...) {}
     return "";
+}
+
+// Canonicalize compact GSQ-RCO DFly2.1 v2 tensor names (`dfly-Q8_0.gguf` / `dfly-BF16.gguf`)
+// to the standard AngelSlim DFly2.1 v2 names so both schemas share one runtime path.
+inline std::string canonical_dfly21_name(const std::string& name) {
+    if (name == "dfly_correction_hnorm.weight") return "dfly_logit_correction_hnorm.weight";
+    if (name == "dfly_correction_enorm.weight") return "dfly_logit_correction_enorm.weight";
+    if (name == "dfly_correction_gate.weight")  return "dfly_logit_correction_gate.weight";
+    if (name == "dfly_correction_up.weight")    return "dfly_logit_correction_up.weight";
+    if (name == "dfly_correction_down.weight")  return "dfly_logit_correction_down.weight";
+    if (name == "dfly_correction_out.weight")   return "dfly_logit_correction_out.weight";
+    if (name == "dfly_correction_scale.weight") return "dfly_logit_correction_slot_scale.weight";
+    return name;
+}
+
+struct Dfly21HeaderInfo {
+    bool compact_v2 = false;
+    bool sample_from_anchor = true;
+    bool conf_with_lc = true;
+    int mask_id = 120009;
+    int n_embd = 3072;
+    int n_corr = 3072;
+    int lc_rank = 128;
+    int lc_slots = 7;
+    int target_kv_layers[5] = {25, 29, 33, 37, 41};
+};
+
+// Parse and validate DFly2.1 GGUF metadata + required tensors for BOTH standard AngelSlim v2 and
+// compact GSQ-RCO v2 (`dfly-Q8_0.gguf` / `dfly-BF16.gguf`, omitted shape-inferable KV keys, ARR[I32]/ARR[U32]).
+inline bool parse_dfly21_gguf_meta(const GgufDoc& doc, Dfly21HeaderInfo& out, std::string& err) {
+    out = Dfly21HeaderInfo{};
+    const std::string arch = doc.str_or("general.architecture", "");
+    const int64_t schema_ver = doc.i64_or("hy_v4_next_dfly.schema_version", 0);
+    if (arch != "hy_v4_next_dfly" || schema_ver != 2) {
+        err = "expected DFly2.1 GGUF (arch=hy_v4_next_dfly, schema_version=2), got arch=" + arch + " schema=" + std::to_string(schema_ver);
+        return false;
+    }
+    if (doc.i64_or("hy_v4_next_dfly.block_count", 5) != 5) {
+        err = "DFly2.1 block_count must be 5";
+        return false;
+    }
+    out.n_embd = (int)doc.i64_or("hy_v4_next_dfly.embedding_length", 3072);
+    out.mask_id = (int)doc.i64_or("tokenizer.ggml.mask_token_id", 120009);
+    out.sample_from_anchor = doc.i64_or("hy_v4_next_dfly.sample_from_anchor", 1) != 0;
+    out.compact_v2 = (doc.get_tensor("dfly_correction_out.weight") != nullptr &&
+                      doc.get_tensor("dfly_logit_correction_out.weight") == nullptr);
+
+    if (const GgufKV* tkv = doc.get_kv("hy_v4_next_dfly.target_kv_layers")) {
+        if (tkv->arr_i64.size() != 5) {
+            err = "DFly2.1 target_kv_layers must have 5 entries, got " + std::to_string(tkv->arr_i64.size());
+            return false;
+        }
+        for (int d = 0; d < 5; ++d) {
+            if (tkv->arr_i64[d] < 0) {
+                err = "DFly2.1 target_kv_layers contains negative entry";
+                return false;
+            }
+            out.target_kv_layers[d] = (int)tkv->arr_i64[d];
+        }
+    }
+
+    auto find_canon = [&](const char* canon_name) -> const GgufTensor* {
+        if (const GgufTensor* t = doc.get_tensor(canon_name)) return t;
+        for (const auto& t : doc.tensors) {
+            if (canonical_dfly21_name(t.name) == canon_name) return &t;
+        }
+        return nullptr;
+    };
+
+    const char* req[] = {
+        "blk.0.attn_q_a.weight", "blk.0.attn_k_b.weight", "blk.0.attn_v_b.weight",
+        "blk.4.ffn_down.weight", "output_norm.weight",
+        "dfly_fusion_enorm.weight", "dfly_fusion_hnorm.weight", "dfly_fusion_eh.weight", "dfly_fusion_gate.weight",
+        "dfly_logit_correction_hnorm.weight", "dfly_logit_correction_enorm.weight",
+        "dfly_logit_correction_gate.weight", "dfly_logit_correction_up.weight",
+        "dfly_logit_correction_down.weight", "dfly_logit_correction_out.weight",
+        "dfly_logit_correction_slot_scale.weight",
+        "dfly_confidence.weight", "dfly_confidence.bias",
+    };
+    for (const char* rn : req) {
+        if (!find_canon(rn)) {
+            err = std::string("DFly2.1 GGUF missing required tensor ") + rn;
+            return false;
+        }
+    }
+
+    int infer_lc_rank = 128;
+    if (const GgufTensor* lco = find_canon("dfly_logit_correction_out.weight"); lco && lco->ndim >= 1 && lco->dims[0] > 0)
+        infer_lc_rank = (int)lco->dims[0];
+    else if (const GgufTensor* lcd = find_canon("dfly_logit_correction_down.weight"); lcd && lcd->ndim >= 2 && lcd->dims[1] > 0)
+        infer_lc_rank = (int)lcd->dims[1];
+    out.lc_rank = (int)doc.i64_or("hy_v4_next_dfly.logit_correction_rank", infer_lc_rank);
+    if (out.lc_rank <= 0 || out.lc_rank > 256) {
+        err = "unsupported DFly2.1 logit_correction_rank " + std::to_string(out.lc_rank);
+        return false;
+    }
+
+    int infer_n_corr = out.n_embd;
+    if (const GgufTensor* lcg = find_canon("dfly_logit_correction_gate.weight"); lcg && lcg->ndim >= 2 && lcg->dims[1] > 0)
+        infer_n_corr = (int)lcg->dims[1];
+    out.n_corr = (int)doc.i64_or("hy_v4_next_dfly.logit_correction_length", infer_n_corr);
+    if (out.n_corr <= 0) {
+        err = "unsupported DFly2.1 logit_correction_length " + std::to_string(out.n_corr);
+        return false;
+    }
+
+    int infer_slots = 7;
+    if (const GgufTensor* sc = find_canon("dfly_logit_correction_slot_scale.weight"); sc && sc->ndim >= 1 && sc->dims[0] > 0)
+        infer_slots = (int)sc->dims[0];
+    out.lc_slots = (int)doc.i64_or("hy_v4_next_dfly.logit_correction_num_slots", infer_slots);
+
+    bool infer_conf_lc = true;
+    if (const GgufTensor* cw = find_canon("dfly_confidence.weight"); cw && cw->ndim >= 1)
+        infer_conf_lc = ((int)cw->dims[0] == out.n_embd + out.lc_rank);
+    out.conf_with_lc = doc.i64_or("hy_v4_next_dfly.confidence_head_with_lc", infer_conf_lc ? 1 : 0) != 0;
+    return true;
 }
 
 inline std::string find_companion_mmproj(const std::string& shard1_path) {

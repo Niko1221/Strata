@@ -1805,7 +1805,7 @@ public:
         fprintf(stderr, "[tune] HY4_TUNE=%d\n", tune);
     }
 
-    bool init(const std::string& engram_path, std::string& err) {
+    bool init(const std::string& engram_path, std::string& err, bool disable_engram = false) {
         skd::moe_gguf_mode() = g.is_gguf ? 1 : 0;
         HCK(hipStreamCreate(&st));
         int T = Tc;
@@ -2197,7 +2197,7 @@ public:
         } else {
             if (!load_engram_meta_file(g.path, emeta, err)) return false;
         }
-        const std::string eff_engram = engram_path.empty() ? g.gguf_shard2_path : engram_path;
+        const std::string eff_engram = disable_engram ? std::string() : (engram_path.empty() ? g.gguf_shard2_path : engram_path);
         if (!eff_engram.empty()) {
             // seed bound to the shard: pass the Section 2 bytes; scale default LRU cache down on tight RAM hosts
             const size_t probe_rb = engram_probe_row_bytes(eff_engram);

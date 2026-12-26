@@ -812,7 +812,7 @@ int main(int argc, char** argv) {
     r.det_mix = det_flag || cli_draft_req;
     const bool spec_mode = cli_draft_req && gen > 0 && !alloc_only;
     std::string err;
-    if (!r.init(no_engram ? std::string() : engram, err)) {
+    if (!r.init(no_engram ? std::string() : engram, err, no_engram)) {
         fprintf(stderr, "init: %s\n", err.c_str());
         return 1;
     }

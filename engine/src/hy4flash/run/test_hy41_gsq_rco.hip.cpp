@@ -6,7 +6,8 @@
 //   4. output.weight (IQ3_S, IQ4_XS, Q3_K, Q4_K, Q5_K, Q2_K, Q1_0) dfly_cand_score_gguf, embed_hc_gguf, mla_vup_dec_gguf.
 //   5. Mixed gate != up != down MoE experts: GPU decode (M=1,4) + prefill (M=64) + single-file GGUF + CpuExperts::init_gguf.
 //   6. Multi-format Engram (BF16 192 B, F8_E4M3 96 B, Q8_0 102 B, IQ4_NL 54 B) + sibling ngram.gguf auto-discovery + GPU RMSNorm parity.
-//   7. Strict per-architecture separation check (RDNA4 != RDNA3 != RDNA3.5-UMA != RDNA2).
+//   7. Compact GSQ-RCO DFly2.1 v2 schema (dfly-Q8_0.gguf & dfly-BF16.gguf: dfly_correction_* aliases, ARR[I32], omitted meta, rank-128 GPU parity).
+//   8. Strict per-architecture separation check (RDNA4 != RDNA3 != RDNA3.5-UMA != RDNA2).
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
 #include "hy4_cpu_experts.h"
 #include "hy4_cpu_gguf.h"
@@ -457,7 +458,7 @@ int main() {
                 return 1;
             }
         }
-        std::printf("PASS [1/6] Per-arch separation (RDNA4=%d != RDNA3=%d != RDNA3.5-UMA=%d [BM=%d,gemv=%d] != RDNA2=%d)\n",
+        std::printf("PASS [1/7] Per-arch separation (RDNA4=%d != RDNA3=%d != RDNA3.5-UMA=%d [BM=%d,gemv=%d] != RDNA2=%d)\n",
                     (int)t_r4.gemm_path, (int)t_r3.gemm_path, (int)t_r35.gemm_path, t_r35.pf_gemm_bm, t_r35.gemv_max_m, (int)t_r2.gemm_path);
     }
 
@@ -614,7 +615,7 @@ int main() {
             }
         }
         HCK(hipFree(dX)); HCK(hipFree(dY)); HCK(hipFree(dElem)); HCK(hipFree(dDec8));
-        std::printf("PASS [2/6] All 16 GGUF formats GPU decode (<=1 ULP), GEMV (M=1,4,8), Prefill GEMM (M=64), K=128/192 tails\n");
+        std::printf("PASS [2/7] All 16 GGUF formats GPU decode (<=1 ULP), GEMV (M=1,4,8), Prefill GEMM (M=64), K=128/192 tails\n");
     }
 
     // -------------------------------------------------------------------------
@@ -669,7 +670,7 @@ int main() {
                 }
             }
         }
-        std::printf("PASS [3/6] All 16 GGUF formats CPU parity (scalar + AVX2%s, < 5e-6 vs exact Q8K ref)\n",
+        std::printf("PASS [3/7] All 16 GGUF formats CPU parity (scalar + AVX2%s, < 5e-6 vs exact Q8K ref)\n",
                     has_k512 ? " + AVX-512 VNNI" : "");
     }
 
@@ -740,7 +741,7 @@ int main() {
             HCK(hipFree(dW));
         }
         HCK(hipFree(dH)); HCK(hipFree(dCand)); HCK(hipFree(dScore)); HCK(hipFree(dEmb));
-        std::printf("PASS [4/6] output.weight dfly_cand_score_gguf + embed_hc_gguf (IQ3_S, IQ4_XS, Q3_K, Q4_K, Q5_K, Q2_K, Q1_0, IQ4_NL)\n");
+        std::printf("PASS [4/7] output.weight dfly_cand_score_gguf + embed_hc_gguf (IQ3_S, IQ4_XS, Q3_K, Q4_K, Q5_K, Q2_K, Q1_0, IQ4_NL)\n");
     }
 
     // -------------------------------------------------------------------------
@@ -909,7 +910,7 @@ int main() {
         HCK(hipFree(d_arena)); HCK(hipFree(d_tab)); HCK(hipFree(d_z));
         HCK(hipFree(d_idx)); HCK(hipFree(d_w)); HCK(hipFree(d_out)); HCK(hipFree(d_ws));
         skd::moe_gguf_mode() = 0;
-        std::printf("PASS [5/6] Mixed gate!=up!=down MoE (M=1:%.2e, M=4:%.2e, M=64:%.2e, CPU-vs-GPU cos=%.6f)\n", e1, e4, e64, cos_cpu);
+        std::printf("PASS [5/7] Mixed gate!=up!=down MoE (M=1:%.2e, M=4:%.2e, M=64:%.2e, CPU-vs-GPU cos=%.6f)\n", e1, e4, e64, cos_cpu);
     }
 
     // -------------------------------------------------------------------------
@@ -1048,9 +1049,180 @@ int main() {
         HCK(hipFree(d_lnw)); HCK(hipFree(d_raw)); HCK(hipFree(d_val)); HCK(hipFree(d_out));
         std::error_code ec_rm;
         std::filesystem::remove_all(tmpdir, ec_rm);
-        std::printf("PASS [6/6] Multi-format Engram (BF16/F8_E4M3/Q8_0/IQ4_NL) + sibling ngram.gguf discovery\n");
+        std::printf("PASS [6/7] Multi-format Engram (BF16/F8_E4M3/Q8_0/IQ4_NL) + sibling ngram.gguf discovery\n");
     }
 
-    std::printf("ALL 6/6 GSQ-RCO HIP REAL-SILICON PARITY SUITES PASSED!\n");
+    // -------------------------------------------------------------------------
+    // TEST 7: Compact GSQ-RCO DFly2.1 v2 Schema (dfly-Q8_0.gguf & dfly-BF16.gguf)
+    //         Compact tensor names (`dfly_correction_*`, `dfly_correction_scale.weight`), ARR[I32] layers,
+    //         omitted shape-inferable metadata, 2D [3200,1] confidence weight, + GPU rank-128 Q8_0/BF16 parity.
+    // -------------------------------------------------------------------------
+    {
+        auto write_compact_dfly_gguf = [](const std::string& path, uint32_t mat_gtype, bool neg_layer) -> bool {
+            FILE* f = std::fopen(path.c_str(), "wb");
+            if (!f) return false;
+            auto wr = [&](const void* p, size_t n) { return std::fwrite(p, 1, n, f) == n; };
+            auto wr_str = [&](const std::string& s) {
+                uint64_t n = s.size();
+                return wr(&n, 8) && (n == 0 || wr(s.data(), n));
+            };
+            struct TDesc { const char* name; uint32_t ndim; uint64_t d[3]; uint32_t gt; };
+            const TDesc tensors[] = {
+                {"blk.0.attn_q_a.weight",       2, {3072, 1024, 0}, mat_gtype},
+                {"blk.0.attn_k_b.weight",       3, {192,  512, 32}, mat_gtype},
+                {"blk.0.attn_v_b.weight",       3, {512,  256, 32}, mat_gtype},
+                {"blk.4.ffn_down.weight",       2, {9216, 3072, 0}, mat_gtype},
+                {"output_norm.weight",          1, {3072, 0,    0}, 0u},
+                {"dfly_fusion_enorm.weight",    1, {3072, 0,    0}, 0u},
+                {"dfly_fusion_hnorm.weight",    1, {3072, 0,    0}, 0u},
+                {"dfly_fusion_eh.weight",       2, {6144, 3072, 0}, mat_gtype},
+                {"dfly_fusion_gate.weight",     1, {3072, 0,    0}, 0u},
+                {"dfly_fusion_gate1.weight",    1, {3072, 0,    0}, 0u},
+                {"dfly_fusion_gate2.weight",    1, {3072, 0,    0}, 0u},
+                {"dfly_correction_hnorm.weight",1, {3072, 0,    0}, 0u},
+                {"dfly_correction_enorm.weight",1, {3072, 0,    0}, 0u},
+                {"dfly_correction_gate.weight", 2, {6144, 3072, 0}, mat_gtype},
+                {"dfly_correction_up.weight",   2, {6144, 3072, 0}, mat_gtype},
+                {"dfly_correction_down.weight", 2, {3072, 128,  0}, mat_gtype},
+                {"dfly_correction_out.weight",  2, {128,  256,  0}, mat_gtype},
+                {"dfly_correction_scale.weight",1, {7,    0,    0}, 0u},
+                {"dfly_confidence.weight",      2, {3200, 1,    0}, 0u},
+                {"dfly_confidence.bias",        1, {1,    0,    0}, 0u},
+            };
+            const uint32_t ver = 3u;
+            const uint64_t n_tensors = sizeof(tensors) / sizeof(tensors[0]);
+            const uint64_t n_kv = 4u;  // intentionally omits logit_correction_rank/length/num_slots/confidence_head_with_lc/sample_from_anchor
+            bool ok = wr("GGUF", 4) && wr(&ver, 4) && wr(&n_tensors, 8) && wr(&n_kv, 8);
+            auto wr_kv_str = [&](const std::string& k, const std::string& v) {
+                uint32_t vt = 8u;
+                return wr_str(k) && wr(&vt, 4) && wr_str(v);
+            };
+            auto wr_kv_u32 = [&](const std::string& k, uint32_t v) {
+                uint32_t vt = 4u;
+                return wr_str(k) && wr(&vt, 4) && wr(&v, 4);
+            };
+            ok = ok && wr_kv_str("general.architecture", "hy_v4_next_dfly");
+            ok = ok && wr_kv_u32("hy_v4_next_dfly.schema_version", 2u);
+            ok = ok && wr_kv_u32("hy_v4_next_dfly.block_count", 5u);
+            // ARR[I32] (vt=9, et=5) target_kv_layers
+            {
+                uint32_t vt = 9u, et = 5u;
+                uint64_t cnt = 5u;
+                int32_t layers[5] = {neg_layer ? -1 : 25, 29, 33, 37, 41};
+                ok = ok && wr_str("hy_v4_next_dfly.target_kv_layers") && wr(&vt, 4) && wr(&et, 4) && wr(&cnt, 8) && wr(layers, sizeof(layers));
+            }
+            for (const auto& td : tensors) {
+                uint64_t roff = 0;
+                ok = ok && wr_str(td.name) && wr(&td.ndim, 4);
+                for (uint32_t i = 0; i < td.ndim; ++i) ok = ok && wr(&td.d[i], 8);
+                ok = ok && wr(&td.gt, 4) && wr(&roff, 8);
+            }
+            std::fclose(f);
+            return ok;
+        };
+
+        auto tmpdir = std::filesystem::temp_directory_path() / "strata_hy41_gsq_dfly_test";
+        std::error_code ec_rm;
+        std::filesystem::remove_all(tmpdir, ec_rm);
+        std::filesystem::create_directories(tmpdir);
+        const std::string fake_trunk = (tmpdir / "2.25.gguf").string();
+        const std::string df_q8 = (tmpdir / "dfly-Q8_0.gguf").string();
+        const std::string df_bf = (tmpdir / "dfly-BF16.gguf").string();
+        const std::string df_bad = (tmpdir / "bad-neg.gguf").string();
+        { FILE* f = std::fopen(fake_trunk.c_str(), "wb"); if (f) { std::fwrite("GGUF", 1, 4, f); std::fclose(f); } }
+
+        // Test discovery + compact v2 parse for dfly-BF16.gguf alone, then dfly-Q8_0.gguf preferred
+        if (!write_compact_dfly_gguf(df_bf, 30u, false) || !write_compact_dfly_gguf(df_bad, 8u, true)) {
+            std::fprintf(stderr, "FAIL [dfly-compact]: write failed\n");
+            return 1;
+        }
+        if (std::filesystem::path(find_companion_dfly21(fake_trunk)).filename().string() != "dfly-BF16.gguf") {
+            std::fprintf(stderr, "FAIL [dfly-discover-bf16]\n");
+            return 1;
+        }
+        if (!write_compact_dfly_gguf(df_q8, 8u, false)) {
+            std::fprintf(stderr, "FAIL [dfly-compact-q8]: write failed\n");
+            return 1;
+        }
+        if (std::filesystem::path(find_companion_dfly21(fake_trunk)).filename().string() != "dfly-Q8_0.gguf") {
+            std::fprintf(stderr, "FAIL [dfly-discover-q8]\n");
+            return 1;
+        }
+        for (const std::string& p : {df_q8, df_bf}) {
+            GgufDoc doc;
+            Dfly21HeaderInfo hi;
+            std::string err;
+            if (!parse_gguf_file(p, doc, err, false) || !parse_dfly21_gguf_meta(doc, hi, err)) {
+                std::fprintf(stderr, "FAIL [dfly-meta] %s: %s\n", p.c_str(), err.c_str());
+                return 1;
+            }
+            if (!hi.compact_v2 || !hi.sample_from_anchor || !hi.conf_with_lc ||
+                hi.lc_rank != 128 || hi.n_corr != 3072 || hi.lc_slots != 7 ||
+                hi.target_kv_layers[0] != 25 || hi.target_kv_layers[4] != 41) {
+                std::fprintf(stderr, "FAIL [dfly-infer] %s: compact=%d rank=%d corr=%d slots=%d conf_lc=%d l0=%d\n",
+                             p.c_str(), (int)hi.compact_v2, hi.lc_rank, hi.n_corr, hi.lc_slots, (int)hi.conf_with_lc, hi.target_kv_layers[0]);
+                return 1;
+            }
+        }
+        {
+            GgufDoc doc;
+            Dfly21HeaderInfo hi;
+            std::string err;
+            if (!parse_gguf_file(df_bad, doc, err, false) || parse_dfly21_gguf_meta(doc, hi, err)) {
+                std::fprintf(stderr, "FAIL [dfly-neg-layer]: expected rejection of negative ARR[I32]\n");
+                return 1;
+            }
+        }
+        std::filesystem::remove_all(tmpdir, ec_rm);
+
+        // GPU rank-128 dfly_correction_out.weight parity in BOTH Q8_0 and BF16 (linear_h_gguf + dfly_cand_score_gguf)
+        const int V = 256, R = 128, NC = 32;
+        Rng rng(20262121ull);
+        std::vector<__half> hH(R);
+        std::vector<int32_t> cand(NC);
+        for (int i = 0; i < R; ++i) hH[i] = __float2half(rng.f32(-0.5f, 0.5f));
+        for (int i = 0; i < NC; ++i) cand[i] = (i * 5 + 1) % V;
+        __half* dH = nullptr; int32_t* dCand = nullptr; float *dOut = nullptr, *dSc = nullptr;
+        HCK(hipMalloc(&dH, R * sizeof(__half)));
+        HCK(hipMalloc(&dCand, NC * sizeof(int32_t)));
+        HCK(hipMalloc(&dOut, V * sizeof(float)));
+        HCK(hipMalloc(&dSc, NC * sizeof(float)));
+        HCK(hipMemcpy(dH, hH.data(), R * sizeof(__half), hipMemcpyHostToDevice));
+        HCK(hipMemcpy(dCand, cand.data(), NC * sizeof(int32_t), hipMemcpyHostToDevice));
+        for (int fmt : {FMT_G_Q8_0, FMT_G_BF16}) {
+            std::vector<uint8_t> W;
+            fill_random_matrix(fmt, W, V, R, 9100u + (uint64_t)fmt);
+            uint8_t* dW = nullptr;
+            HCK(hipMalloc(&dW, W.size()));
+            HCK(hipMemcpy(dW, W.data(), W.size(), hipMemcpyHostToDevice));
+            gq::linear_h_gguf(0, fmt, dW, V, R, dH, dOut, 1);
+            gq::dfly_cand_score_gguf(0, fmt, dW, R, dCand, dH, dSc, NC, 1.0f, false);
+            HCK(hipDeviceSynchronize());
+            std::vector<float> gotOut(V), gotSc(NC);
+            HCK(hipMemcpy(gotOut.data(), dOut, V * 4, hipMemcpyDeviceToHost));
+            HCK(hipMemcpy(gotSc.data(), dSc, NC * 4, hipMemcpyDeviceToHost));
+            const size_t rb = gguf_row_bytes(fmt, R);
+            double ssq = 0.0, max_e = 0.0;
+            std::vector<double> refs(V);
+            for (int r = 0; r < V; ++r) {
+                double acc = 0.0;
+                const uint8_t* rp = W.data() + (size_t)r * rb;
+                for (int k = 0; k < R; ++k) acc += (double)host_decode_elem(fmt, rp, k) * (double)__half2float(hH[k]);
+                refs[r] = acc; ssq += acc * acc;
+            }
+            const double rms = std::max(1e-3, std::sqrt(ssq / V));
+            for (int r = 0; r < V; ++r) max_e = std::max(max_e, std::fabs(gotOut[r] - refs[r]) / std::max(rms, std::fabs(refs[r])));
+            for (int c = 0; c < NC; ++c) max_e = std::max(max_e, std::fabs(gotSc[c] - refs[cand[c]]) / std::max(rms, std::fabs(refs[cand[c]])));
+            HCK(hipFree(dW));
+            if (!(max_e < 1e-4)) {
+                std::fprintf(stderr, "FAIL [dfly-rank128 fmt=%d] err=%.2e\n", fmt, max_e);
+                return 1;
+            }
+        }
+        HCK(hipFree(dH)); HCK(hipFree(dCand)); HCK(hipFree(dOut)); HCK(hipFree(dSc));
+        std::printf("PASS [7/7] Compact GSQ-RCO DFly2.1 v2 (dfly-Q8_0 & dfly-BF16 aliases, ARR[I32], inferred meta, rank-128 GPU parity)\n");
+    }
+
+    std::printf("ALL 7/7 GSQ-RCO HIP REAL-SILICON PARITY SUITES PASSED!\n");
     return 0;
 }
