@@ -7,6 +7,7 @@
 #include "ds4_sycl_rt.hpp"
 #include "ds4_sycl_q10_esimd.hpp"
 #include "ds4_sycl_w2_esimd.hpp"
+#include "ds4_sycl_w3_esimd.hpp"
 #include "ds4_gguf.cuh"
 #include "ds4_iq.cuh"
 
@@ -1690,12 +1691,26 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
         const x3::Mat& m = *q.m;
         if (m.fmt == kFmtGG) {
             if (!m.raw || !q.xf || !q.y || q.ncol < 1 || q.ncol > x3::kMaxMvCols || m.k > kMaxQK) return false;
+            const int dev_mv = sycl_rt::device_from_stream(s);
+            const size_t ld_m = row_stride_of(m);
+            // Wave-3 Intel Xe2 Battlemage: use xe2_verify_gemm_q1_0 (Q1_0 ncol > 4) and xe2_iq_fast_unpack_dpas
+            // (IQ2_XXS/XS/S, IQ3_XXS/S) directly on FP32 inputs (avoids separate iq_act_quant launch).
+            const bool prefer_w3 =
+                (m.K == iq::kQ1_0 && q.ncol > 4) ||
+                m.K == iq::kIQ2_XXS || m.K == iq::kIQ2_XS || m.K == iq::kIQ2_S ||
+                m.K == iq::kIQ3_XXS || m.K == iq::kIQ3_S;
+            if (prefer_w3 &&
+                sycl_w3::w3_quant_mv_esimd(sq, dev_mv, m.K, static_cast<const uint8_t*>(m.raw), ld_m,
+                                           q.xf, q.ncol > 1 ? q.xf_cs : static_cast<size_t>(m.k),
+                                           q.y, q.y_cs, q.bias, q.alpha, m.n, m.k, q.ncol)) {
+                continue;
+            }
             const int8_t* mq = nullptr;
             const float* md = nullptr;
             if (!get_q8(q.xf, q.ncol > 1 ? q.xf_cs : static_cast<size_t>(m.k), q.ncol, m.k, i, mq, md)) return false;
             iq::MvJob& b = IJ[nij++];
             b.w = static_cast<const uint8_t*>(m.raw);
-            b.ld = row_stride_of(m);
+            b.ld = ld_m;
             b.type = m.K;
             b.k = m.k;
             b.n = m.n;
@@ -1872,6 +1887,11 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
     if (!sc) return false;
     iq::Args ia;
     if (!make_iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia)) return false;
+    {
+        auto& sq = sycl_rt::queue_from_stream(s);
+        const int dev = sycl_rt::device_from_stream(s);
+        if (sycl_w3::w3_win_experts_esimd(sq, dev, a, ia.tg, ia.td)) return true;
+    }
     ia.grp_ptr = a.grp_ptr;
     ia.grp_start = a.grp_start;
     ia.grp_ent = a.grp_ent;
@@ -2092,7 +2112,9 @@ bool down(const Args& a, int groups, int ne_max, cudaStream_t s) {
 
 bool set_gate_up(const SetArgs& a, cudaStream_t s) {
     auto& sq = sycl_rt::queue_from_stream(s);
-    const auto tbl = sycl_rt::iq_tables_of(sycl_rt::device_from_stream(s));
+    const int dev = sycl_rt::device_from_stream(s);
+    if (sycl_w3::w3_set_gate_up_esimd(sq, dev, a)) return true;
+    const auto tbl = sycl_rt::iq_tables_of(dev);
 #define SGU(T) launch_quant_set<T, true>(sq, a, tbl)
     DS4_SYCL_IQ_SWITCH(a.tg, SGU)
 #undef SGU
@@ -2101,7 +2123,9 @@ bool set_gate_up(const SetArgs& a, cudaStream_t s) {
 
 bool set_down(const SetArgs& a, cudaStream_t s) {
     auto& sq = sycl_rt::queue_from_stream(s);
-    const auto tbl = sycl_rt::iq_tables_of(sycl_rt::device_from_stream(s));
+    const int dev = sycl_rt::device_from_stream(s);
+    if (sycl_w3::w3_set_down_esimd(sq, dev, a)) return true;
+    const auto tbl = sycl_rt::iq_tables_of(dev);
 #define SDN(T) launch_quant_set<T, false>(sq, a, tbl)
     DS4_SYCL_IQ_SWITCH(a.td, SDN)
 #undef SDN
