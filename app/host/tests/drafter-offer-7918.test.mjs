@@ -127,6 +127,31 @@ test('a download on a repeated load updates the running instance without restart
     assert.equal(instance.drafterOffer ?? null, null);
     assert.equal(instance.drafterMissing ?? null, null);
     assert.equal(instance.drafterReadyKind, 'dflash2');
+    assert.equal((await load(f, { values })).state, 'done');
+    assert.equal(f.state.starts, starts + 1, 'Reload to use DFlash2 must start the engine');
+    assert.equal(f.native.state().instances[0].drafterReadyKind ?? null, null);
+    await load(f, { values });
+    assert.equal(f.state.starts, starts + 1, 'ordinary loads reuse the new engine');
+  } finally { f.cleanup(); }
+});
+
+test('a later load picks up the downloaded DFlash2 pack after a failed recheck', async () => {
+  let available = false;
+  const f = fixture({ plan: (options, state) => !state.fetches ? missing('dflash2')(options, state)
+    : available ? { ...here()(options), choice: 'dflash2', drafter: 'dflash2' } : null });
+  try {
+    await f.native.refresh(true);
+    const values = { drafting: 'dflash2' };
+    await load(f, { values });
+    await load(f, { values });
+    await load(f, { values, downloadDrafter: true });
+    assert.equal(offerOf(f)?.kind, 'dflash2');
+    const starts = f.state.starts;
+    available = true;
+    assert.equal((await load(f, { values })).state, 'done');
+    assert.equal(f.state.starts, starts + 1);
+    assert.equal(offerOf(f), null);
+    assert.equal(f.state.fetches, 1);
   } finally { f.cleanup(); }
 });
 

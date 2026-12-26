@@ -1076,7 +1076,9 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   const drafterOffer=drafterOfferOf(drafts,config,args),drafterMissing=drafterOfferOf(drafts,config,args,true);
   const fingerprint=createHash('sha256').update(JSON.stringify({...cfg,api_key:undefined,port:undefined})).digest('hex');
   const placement=Array.isArray(cfg.gpu)?cfg.gpu:cfg.gpu===undefined?[]:[cfg.gpu];const matching=[...instances.values()].find(i=>i.model===args.model&&JSON.stringify(i.gpus)===JSON.stringify(placement));
-  if(matching?.status==='ready'&&matching.fingerprint===fingerprint&&(args.multiple||instances.size===1)){
+  // A pack on disk does not change the config fingerprint. Reload once when the running engine predates it.
+  const reloadDFlash=matching?.drafterReadyKind==='dflash2'||(!fetched&&matching?.drafterMissing?.kind==='dflash2'&&drafts?.drafter==='dflash2'&&drafts.needed===false);
+  if(matching?.status==='ready'&&!reloadDFlash&&matching.fingerprint===fingerprint&&(args.multiple||instances.size===1)){
    // A reused engine still has its original drafter until it is loaded again.
    if(fetched){
     matching.drafterOffer=drafterOffer;matching.drafterMissing=drafterMissing;
