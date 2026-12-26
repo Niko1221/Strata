@@ -23,7 +23,7 @@ import { workspaceIdForSession } from '../lib/session-workspace';
 import { Brand } from '../components/Brand';
 import { SidebarUpdateCard } from '../components/SidebarUpdateCard';
 import { DownloadsDock } from '../components/DownloadsPanel';
-import { addWorkspace, deleteDamagedChat, deleteSession, go, isUnread, liveChatIds, moveSession, pickWorkspace, renameSession, removeWorkspace, renameWorkspace, selectSession, setActiveWorkspace, setNavOpen, togglePin, toggleRail, setTheme, useStore } from '../lib/store';
+import { addWorkspace, deleteDamagedChat, deleteSession, go, isUnread, liveChatIds, moveSession, pickWorkspace, renameSession, removeWorkspace, renameWorkspace, searchChatsOnHost, selectSession, setActiveWorkspace, setNavOpen, togglePin, toggleRail, setTheme, useStore } from '../lib/store';
 export function Sidebar({ containerRef }: {
     containerRef: RefObject<HTMLElement | null>;
 }) {
@@ -115,7 +115,23 @@ export function Sidebar({ containerRef }: {
     const workingLine = awayChats.length === 1 && awayTitle ? tr("Working · {0}", [sessionTitle(awayTitle)]) : awayChats.length > 1 ? tr("{0} chats working", [awayChats.length]) : null;
     const menuSession = sessions.find(s => s.id === menuId);
     const q = query.trim().toLowerCase();
-    const matchesQuery = (s: Session) => !q || `${sessionTitle(s)} ${s.messages.map(m => m.content).join(' ')}`.toLowerCase().includes(q);
+    const hasUnloaded = sessions.some(s => s.unloaded);
+    const [hostHits, setHostHits] = useState<{ q: string; ids: Set<string> } | null>(null);
+    useEffect(() => {
+        if (!q || !hasUnloaded) {
+            setHostHits(null);
+            return;
+        }
+        let cancelled = false;
+        const timer = setTimeout(() => {
+            void searchChatsOnHost(q).then(ids => {
+                if (!cancelled) setHostHits({ q, ids: new Set(ids) });
+            });
+        }, 150);
+        return () => { cancelled = true; clearTimeout(timer); };
+    }, [q, hasUnloaded]);
+    const matchedOnHost = hostHits && hostHits.q === q ? hostHits.ids : null;
+    const matchesQuery = (s: Session) => !q || matchedOnHost?.has(s.id) === true || `${sessionTitle(s)} ${s.messages.map(m => m.content).join(' ')}`.toLowerCase().includes(q);
     const sortSessions = (a: Session, b: Session) => Number(!!b.pinned) - Number(!!a.pinned) || b.updatedAt.localeCompare(a.updatedAt);
     const matching = sessions.filter(s => (!s.archived || !!q) && matchesQuery(s)).sort(sortSessions);
     const allMatching = sessions.filter(matchesQuery).sort(sortSessions);
@@ -150,7 +166,7 @@ export function Sidebar({ containerRef }: {
             </div>;
             })() : workspaces.map(w => {
                 const expanded = folders[w.id] !== false || !!q;
-                const rows = matching.filter(s => s.workspace === w.path || !!w.aliases?.includes(s.workspace));
+                const rows = matching.filter(s => s.workspace === w.path || !!w.aliases?.includes(s.workspace) || (!s.workspace && s.workspaceId === w.id));
                 const shown = q ? rows : rows.slice(0, 20);
                 return <div className="ws__group" key={w.id}>
               <div className={cx('ws__row', activeWorkspace === w.id && 'is-active')}><button className="ws__name" aria-expanded={expanded} onClick={() => { setActiveWorkspace(w.id); setFolders(f => ({ ...f, [w.id]: !expanded })); }}><Icon name="chevron" size={14} className={cx('ws__chev', expanded && 'is-open')}/><Icon name="folder" size={17}/><span>{w.name}</span></button><IconBtn name="new-chat" title={tr("New chat in {0}", [w.name])} onClick={() => { setActiveWorkspace(w.id); setFolders(f => ({ ...f, [w.id]: true })); setNavOpen(false); runCommand('new'); }}/><IconBtn name="pencil" title={tr("Rename {0}", [w.name])} onClick={() => { setWsName(w.name); setNavOpen(false); setRenameWsId(w.id); }}/>{tr(w.id !== 'root' ? <IconBtn name="x" title={tr("Remove {0} from sidebar", [w.name])} onClick={() => { setNavOpen(false); setRemoveWorkspaceId(w.id); }}/> : null)}</div>

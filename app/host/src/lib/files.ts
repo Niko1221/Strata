@@ -47,31 +47,72 @@ let failed = false;
 const listeners = new Set<() => void>();
 let timer: ReturnType<typeof setTimeout> | null = null;
 let users = 0;
+let watching = false;
+let inFlight: Promise<DownloadList> | null = null;
+let lastRefreshAt = 0;
+const isWindowHidden = (): boolean => typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden');
 const emit = () => { for (const l of listeners) l(); };
 export async function refreshDownloads(): Promise<DownloadList> {
-  try {
-    const next = await api.get<DownloadList>('/api/native/downloads');
-    value = next;
-    failed = false;
-  } catch { failed = true; }                       // no Control (a source checkout) or not answering: the list stays as it was
-  emit();
-  return value;
+  if (inFlight) return inFlight;
+  inFlight = (async () => {
+    try {
+      const next = await api.get<DownloadList>('/api/native/downloads');
+      value = next;
+      failed = false;
+    } catch { failed = true; }                       // no Control (a source checkout) or not answering: the list stays as it was
+    lastRefreshAt = Date.now();
+    emit();
+    return value;
+  })().finally(() => { inFlight = null; });
+  return inFlight;
 }
+/** Poll quickly only while a download is actively working (running, verifying, or queued); stop completely while hidden (#9464, #6928). */
+export const downloadPollDelay = (list: DownloadList, isHidden = false): number | null => isHidden ? null : list.items.some(isActive) ? 1500 : 8000;
 const schedule = () => {
   if (timer) clearTimeout(timer);
   timer = null;
   if (!users || failed && !value.items.length) return;
-  timer = setTimeout(async () => { await refreshDownloads(); schedule(); }, value.active ? 1500 : 8000);
+  const delay = downloadPollDelay(value, isWindowHidden());
+  if (delay === null) return;
+  timer = setTimeout(async () => { timer = null; await refreshDownloads(); schedule(); }, delay);
 };
-/** The background downloads, refreshed every 1.5 s while one is running and every 8 s otherwise, from any screen. */
+const refreshOnReturn = () => {
+  if (!users || isWindowHidden()) return;
+  if (Date.now() - lastRefreshAt < 1000) { schedule(); return; }
+  void refreshDownloads().finally(schedule);
+};
+const onVisibility = () => {
+  if (isWindowHidden()) {
+    if (timer) { clearTimeout(timer); timer = null; }
+  } else {
+    refreshOnReturn();
+  }
+};
+/** The background downloads, refreshed every 1.5 s while one is running/verifying and every 8 s otherwise; paused in hidden windows. */
 export function useDownloads(): DownloadList {
   const snapshot = useSyncExternalStore(cb => { listeners.add(cb); return () => { listeners.delete(cb); }; }, () => value, () => value);
+  const delay = downloadPollDelay(snapshot);
   useEffect(() => {
     users++;
-    void refreshDownloads().finally(schedule);
-    return () => { users--; if (!users && timer) { clearTimeout(timer); timer = null; } };
+    if (!isWindowHidden()) void refreshDownloads().finally(schedule);
+    if (!watching && typeof document !== 'undefined') {
+      watching = true;
+      document.addEventListener('visibilitychange', onVisibility);
+      if (typeof window !== 'undefined') window.addEventListener('focus', refreshOnReturn);
+    }
+    return () => {
+      users--;
+      if (!users) {
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (watching && typeof document !== 'undefined') {
+          watching = false;
+          document.removeEventListener('visibilitychange', onVisibility);
+          if (typeof window !== 'undefined') window.removeEventListener('focus', refreshOnReturn);
+        }
+      }
+    };
   }, []);
-  useEffect(() => { schedule(); }, [snapshot.active]);
+  useEffect(() => { schedule(); }, [delay]);
   return snapshot;
 }
 export async function downloadAction(action: 'pause' | 'resume' | 'cancel' | 'clear', id?: string): Promise<void> {

@@ -73,5 +73,9 @@
   "fxec1": "Un moteur plus récent est disponible pour cet ordinateur. Vos modèles et vos réglages ne changent pas.",
   "fxec2": "Déchargez d’abord vos modèles en cours d’exécution.",
   "fx86": "Résumer les anciens messages pour que la conversation soit plus rapide et retrouve de la place",
-  "fx87": "Le mode Chat uniquement ne résume pas les messages plus anciens. Démarrez une nouvelle discussion ou passez en mode assistant."
+  "fx87": "Le mode Chat uniquement ne résume pas les messages plus anciens. Démarrez une nouvelle discussion ou passez en mode assistant.",
+  "fx88": "Affichage de la fenêtre",
+  "fx89": "Carte graphique",
+  "fx90": "Processeur",
+  "fx91": "Façon dont la fenêtre de l’application est affichée. Automatique choisit l’option la plus sûre pour cet ordinateur. S’applique au prochain démarrage de Strata."
 }

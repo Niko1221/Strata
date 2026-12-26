@@ -42,8 +42,8 @@ export function refreshNative(force=false):Promise<void>{
  forced=read(true).finally(()=>{forced=null;});return forced;
 }
 const POLL_MS=2500,RUNNING_POLL_MS=1000;
-let users=0,timeout:ReturnType<typeof setTimeout>|null=null,watching=false;
-const hidden=()=>typeof document!=='undefined'&&document.visibilityState==='hidden';
+let users=0,timeout:ReturnType<typeof setTimeout>|null=null,watching=false,lastReturnAt=-Infinity;
+const hidden=()=>typeof document!=='undefined'&&(document.hidden===true||document.visibilityState==='hidden');
 /** How long until the next poll: quicker while a download or load is running, none while the window is hidden (it reads again the moment it is shown). */
 export const nativePollDelay=(value:NativeState|null,isHidden=false):number|null=>isHidden?null:value?.jobs?.some(j=>j.state==='running')?RUNNING_POLL_MS:POLL_MS;
 function schedule(){
@@ -53,7 +53,7 @@ function schedule(){
  if(wait===null)return;
  timeout=setTimeout(()=>{timeout=null;void refreshNative().finally(schedule);},wait);
 }
-const shown=()=>{if(!hidden()&&users){void refreshNative();schedule();}};
+const shown=()=>{if(!hidden()&&users){const now=Date.now();if(now-lastReturnAt<1000){if(!timeout)schedule();return;}lastReturnAt=now;void refreshNative().finally(schedule);}};
 const onVisibility=()=>{if(hidden()){if(timeout){clearTimeout(timeout);timeout=null;}}else shown();};
 const identityNative=<T,>(s:NativeState|null):T=>s as unknown as T;
 export function useNative<T=NativeState|null>(selector:(s:NativeState|null)=>T=identityNative):T{

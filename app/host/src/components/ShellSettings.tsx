@@ -4,7 +4,9 @@ import { useImeKeys } from '../lib/ime-keys';
 import { tr } from '../lib/i18n';
 import { askNotificationPermission, playDoneSound } from '../lib/attention';
 import { setApprovalNotify, setAutoChatTitle, setAutoUpdateCheck, setDoneSound, setHideFailedTools, setNumberQuotes, useStore } from '../lib/store';
-import { Btn } from './ui';
+import { Btn, Select } from './ui';
+
+export type WindowDrawing = 'auto' | 'gpu' | 'cpu';
 
 /** What the host says about the desktop shell (GET /api/shell): null in a browser or while it loads. */
 export interface ShellState {
@@ -15,17 +17,22 @@ export interface ShellState {
     pinnedPort: number | null;
     minimizeToTray: boolean;
     autoStart?: boolean;
+    windowDrawing?: WindowDrawing;
+    windowDrawingFallback?: boolean;
+    platform?: string;
     portNotice: { wanted: number; used: number; terminal?: boolean; reserved?: boolean } | null;
 }
 
-export function useShellState(): [ShellState | null, (patch: { port?: number | null; tray?: boolean; autoStart?: boolean }) => Promise<string | null>] {
+export type ShellPrefsPatch = { port?: number | null; tray?: boolean; autoStart?: boolean; windowDrawing?: WindowDrawing };
+
+export function useShellState(): [ShellState | null, (patch: ShellPrefsPatch) => Promise<string | null>] {
     const [shell, setShell] = useState<ShellState | null>(null);
     useEffect(() => {
         let alive = true;
         api.get<ShellState>('/api/shell').then(s => { if (alive) setShell(s); }).catch(() => undefined);
         return () => { alive = false; };
     }, []);
-    const save = async (patch: { port?: number | null; tray?: boolean; autoStart?: boolean }) => {
+    const save = async (patch: ShellPrefsPatch) => {
         try { setShell(await api.post<ShellState>('/api/shell/prefs', patch)); return null; }
         catch (error) { return error instanceof Error ? error.message : 'The choice was not saved.'; }
     };
@@ -97,6 +104,20 @@ export function AutoLoadModelSetting() {
 export function AutoChatTitleSetting() {
     const on = useStore(s => s.autoChatTitle);
     return <button className="st-toggle" role="switch" aria-checked={on} aria-label={tr("Auto-generate short chat titles")} onClick={() => setAutoChatTitle(!on)}/>;
+}
+
+/** How the desktop window is drawn (#11733, #7254): Automatic, Graphics card, or Processor. Applies the next time Strata starts. */
+export function WindowDrawingSetting({ shell, save }: { shell: ShellState; save: (patch: { windowDrawing: WindowDrawing }) => Promise<string | null> }) {
+    return <Select
+        ariaLabel={tr("Window drawing")}
+        value={shell.windowDrawing ?? 'auto'}
+        options={[
+            { value: 'auto', label: 'Automatic' },
+            { value: 'gpu', label: 'Graphics card' },
+            { value: 'cpu', label: 'Processor' },
+        ]}
+        onChange={value => void save({ windowDrawing: value as WindowDrawing })}
+    />;
 }
 
 /** The port the app's window and local address use (#3402). Empty lets Strata choose; the choice applies the next time Strata starts. */

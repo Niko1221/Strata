@@ -121,7 +121,35 @@ export class TransportError extends Error {
   constructor(message: string, readonly status: number, readonly code: string | undefined, readonly network = false) { super(message); this.name = 'TransportError'; }
 }
 
-export interface HostChatEntry { id: string; rev: number; createdAt?: string | null; updatedAt?: string | null }
+export interface HostChatEntry {
+  id: string;
+  rev: number;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  bytes?: number;
+  size?: number;
+  title?: string;
+  defaultTitle?: boolean;
+  archived?: boolean;
+  archivedAt?: string | null;
+  pinned?: boolean;
+  workspace?: string | null;
+  workspaceId?: string | null;
+  lastReadAt?: string | null;
+  messageCount?: number;
+}
+
+export interface HostChatSearchMatch extends HostChatEntry {
+  matchedIn?: 'title' | 'content';
+  snippet?: string;
+}
+
+export interface HostChatSearchResult {
+  query: string;
+  ids: string[];
+  matches: HostChatSearchMatch[];
+  total: number;
+}
 
 /** What the page asks of the host about chats (chat-sync.ts makes the real one; a test passes a fake). */
 export interface ChatTransport {
@@ -130,6 +158,7 @@ export interface ChatTransport {
   put(id: string, text: string, baseRev: number | null, opts?: { durable?: boolean }): Promise<{ rev: number; conflict: boolean }>;
   remove(id: string): Promise<void>;
   importMany(sessions: Session[]): Promise<{ imported: string[]; skipped: string[]; failed: { id: string; error: string; code?: string }[] }>;
+  search?(query: string, opts?: { limit?: number; includeArchived?: boolean; workspaceId?: string; workspace?: string }): Promise<HostChatSearchResult>;
 }
 
 export type FailureReason = 'disk-full' | 'permission' | 'offline' | 'other';
@@ -250,6 +279,9 @@ export function createSessionWriter(options: SessionWriterOptions) {
   const sent = new Map<string, SessionFingerprint>();
   const revs = new Map<string, number>(options.known ?? []);
   const known = new Set<string>(revs.keys());
+  // HARD GUARD (#11424): chats kept only as lightweight index stubs on the page. They are NEVER placed in `known` or `sent`,
+  // so `pass()` can NEVER overwrite them with empty messages or delete them from the host when omitted from a list.
+  const unloadedIds = new Set<string>();
   const failedIds = new Set<string>();
 
   const metaOf = (s: Session): SessionFingerprint => {
@@ -268,16 +300,24 @@ export function createSessionWriter(options: SessionWriterOptions) {
     if (!sessions) return lastResult;
     lastSessions = sessions;
     const ids = new Set(sessions.map(s => s.id));
+    for (const s of sessions) {
+      if (s.unloaded) {
+        unloadedIds.add(s.id);
+        known.delete(s.id);
+      }
+    }
     const failed: SaveFailure[] = [];
     let written = 0, deleted = 0;
 
-    // Removed chats first.
+    // Removed chats first (never delete an unloaded chat stub implicitly).
     for (const id of [...known]) {
-      if (ids.has(id)) continue;
+      if (ids.has(id) || unloadedIds.has(id)) continue;
       try { await transport.remove(id); known.delete(id); sent.delete(id); revs.delete(id); failedIds.delete(id); deleted++; }
       catch (error) { failed.push({ id, reason: failureReason(error), message: error instanceof Error ? error.message : String(error) }); }
     }
     for (const s of sessions) {
+      // HARD GUARD (#11424): an unloaded chat stub has no messages in memory and must NEVER be serialized or written to the host.
+      if (s.unloaded) continue;
       let meta = cache.get(s);
       let text: string | undefined;
       if (meta === undefined) {
@@ -290,7 +330,7 @@ export function createSessionWriter(options: SessionWriterOptions) {
       text ??= serializeSession(s);
       try {
         const saved = await transport.put(s.id, text, revs.get(s.id) ?? null, durable ? undefined : { durable: false });
-        revs.set(s.id, saved.rev); known.add(s.id); sent.set(s.id, meta); cache.set(s, meta); failedIds.delete(s.id);
+        revs.set(s.id, saved.rev); unloadedIds.delete(s.id); known.add(s.id); sent.set(s.id, meta); cache.set(s, meta); failedIds.delete(s.id);
         written++;
       } catch (error) {
         // The host keeps the last good file of this chat; the chat stays whole in memory and is tried again.
@@ -325,7 +365,7 @@ export function createSessionWriter(options: SessionWriterOptions) {
         rerunDurable = false;
         nextDurable = false;
         result = await pass(runDurable);
-      } while (rerun || pending !== null || rerunDurable);
+      } while (rerun || rerunDurable);
       return result;
     })().finally(() => { running = null; });
     return running;
@@ -339,7 +379,7 @@ export function createSessionWriter(options: SessionWriterOptions) {
   const delayFor = (sessions: Session[]): number => {
     const before = new Map(scheduled.map(s => [s.id, s] as const));
     let bytes = 0;
-    for (const s of sessions) if (before.get(s.id) !== s) bytes += sent.get(s.id)?.chars ?? 0;
+    for (const s of sessions) if (!s.unloaded && before.get(s.id) !== s) bytes += sent.get(s.id)?.chars ?? 0;
     return Math.max(delayMs, Math.min(maxDelayMs, Math.round((bytes / bytesPerSecond) * 1000)));
   };
   const schedule = (sessions: Session[]) => {
@@ -349,6 +389,14 @@ export function createSessionWriter(options: SessionWriterOptions) {
     if (enabled && timer === null) timer = setTimeout(() => { timer = null; void flush({ durable: false }); }, wait);
   };
 
+  const markUnloaded = (id: string, rev: number | null = null) => {
+    unloadedIds.add(id);
+    known.delete(id);
+    sent.delete(id);
+    failedIds.delete(id);
+    if (rev !== null) revs.set(id, rev);
+  };
+
   return {
     schedule,
     flush,
@@ -356,26 +404,30 @@ export function createSessionWriter(options: SessionWriterOptions) {
     /** Start saving (the host's chats have been read). Whatever was scheduled meanwhile is saved now. */
     enable() { enabled = true; if (pending !== null) void flush(); },
     /** The chats whose newest state is not on the host. */
-    unsaved: (): Session[] => lastSessions.filter(s => failedIds.has(s.id)),
+    unsaved: (): Session[] => lastSessions.filter(s => !s.unloaded && failedIds.has(s.id)),
     /** A chat that was read from the host (or arrived from another window): its fingerprint and revision are what the host has. */
     adopt(session: Session, rev: number | null) {
+      if (session.unloaded) { markUnloaded(session.id, rev); return; }
       const meta = metaOf(session);
+      unloadedIds.delete(session.id);
       known.add(session.id);
       if (rev === null) revs.delete(session.id); else revs.set(session.id, rev);
       sent.set(session.id, meta);
       failedIds.delete(session.id);
     },
-    /** A chat the host no longer has (removed from another window). */
-    forget(id: string) { known.delete(id); revs.delete(id); sent.delete(id); failedIds.delete(id); },
+    /** Record a host chat as unloaded (metadata-only stub): never written with empty messages and never implicitly deleted. */
+    markUnloaded,
+    /** A chat the host no longer has (removed from another window or explicitly deleted). */
+    forget(id: string) { unloadedIds.delete(id); known.delete(id); revs.delete(id); sent.delete(id); failedIds.delete(id); },
     rev: (id: string) => revs.get(id) ?? 0,
     /** Compact fingerprint metadata currently recorded for a confirmed chat id (never retains full JSON). */
     sentInfo: (id: string): SessionFingerprint | null => sent.get(id) ?? null,
     /** True when the page holds a newer state of this chat than the host has (scheduled, in flight or refused). */
-    dirty(session: Session) { return !sameFingerprint(sent.get(session.id), metaOf(session)); },
+    dirty(session: Session) { return !session.unloaded && !sameFingerprint(sent.get(session.id), metaOf(session)); },
     /** The chats not confirmed by the host right now: what to keep if the page goes away this instant. */
     notOnHost(): Session[] {
       const list = pending ?? lastSessions;
-      return list.filter(s => !sameFingerprint(sent.get(s.id), metaOf(s)));
+      return list.filter(s => !s.unloaded && !sameFingerprint(sent.get(s.id), metaOf(s)));
     },
   };
 }

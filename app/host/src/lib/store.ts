@@ -26,8 +26,10 @@ import { PREVIEW_EXAMPLES, type PreviewArtifact } from './artifacts';
 import { lifecyclePolicy } from './lifecycle';
 import { newestServingState } from './serving-state';
 import { photoData, uploadChatPhotos, photoHistorySlots, pendingChatPhotos, takeChatPhotos, deleteStoredChatPhotos, dropChatPhotoQueue } from './chat-photos';
+import { dropChatAttachmentQueue } from './chat-attachments';
+import { nextBranchTitle } from './branch-title';
 import { readHistoryPictures, lostPicturesNote } from './history-pictures';
-import { applyNativeEvent, nativeState } from './native';
+import { applyNativeEvent, nativeState, refreshNative } from './native';
 import { pictureStatus } from './pictures';
 import { noModelNotice } from './no-model';
 import { taskHandoverMessage, taskHandoverTitle, chatHandoverMessage, chatHandoverTitle } from './task-handover';
@@ -39,7 +41,7 @@ import { hydrateInitialUiResume, readUiResume, saveUiResumeSnapshot } from './ui
 import { applyBrowserViewEvent, closeBrowserSession, forgetBrowserView, hasActiveBrowserView } from './browser-view';
 import { mcpToolsPatch } from './mcp-tools-switch';
 import { createSessionWriter, exportSessions, purgeMigratedBrowserSessions, readBrowserSessions, HOST_FLAG_KEY, PENDING_KEY, type SaveResult, type StorageLike } from './session-persist';
-import { createHttpTransport, hydrateChats, keepLastMomentCopy, WINDOW_ID } from './chat-sync';
+import { createHttpTransport, DEFAULT_HYDRATE_MAX_BYTES, hydrateChats, keepLastMomentCopy, sessionStubFromEntry, WINDOW_ID } from './chat-sync';
 import { copyText } from './clipboard';
 import { catalogLoaded, loadCatalog, setTranslationLanguage, tr, validLanguage, type Language } from './i18n';
 /**
@@ -1046,8 +1048,17 @@ export function stampLegacyArchivedSessions(sessions: Session[], nowIso: string)
 export function pruneExpiredArchivedSessions(now = Date.now()): number {
   const stamp = stampLegacyArchivedSessions(state.sessions, new Date(now).toISOString());
   if (stamp.stamped) {
+    const stampedUnloaded = stamp.sessions.filter((s, i) => s !== state.sessions[i] && s.unloaded);
     persistSessions(stamp.sessions);
     set({ sessions: stamp.sessions });
+    for (const stub of stampedUnloaded) {
+      const archivedAt = stub.archivedAt;
+      void ensureSessionLoaded(stub.id).then(loaded => {
+        if (loaded && loaded.archived && !loaded.archivedAt && archivedAt) {
+          patchSession(stub.id, s => ({ ...s, archivedAt }), false);
+        }
+      });
+    }
     return 0;
   }
   const { expired } = splitExpiredArchivedSessions(state.sessions, now, new Set(liveTurns.keys()));
@@ -1057,17 +1068,36 @@ export function pruneExpiredArchivedSessions(now = Date.now()): number {
 }
 
 export function toggleArchive(id: string, nowIso = new Date().toISOString()) {
+  const target = state.sessions.find((s) => s.id === id);
+  if (!target) return;
+  const nextArchived = !target.archived;
   const sessions = state.sessions.map((s) => {
     if (s.id !== id) return s;
-    const nextArchived = !s.archived;
     return { ...s, archived: nextArchived, archivedAt: nextArchived ? nowIso : undefined };
   });
+  if (target.unloaded) {
+    set({ sessions });
+    void ensureSessionLoaded(id).then(loaded => {
+      if (loaded) patchSession(id, s => ({ ...s, archived: nextArchived, archivedAt: nextArchived ? nowIso : undefined }), false);
+    });
+    return;
+  }
   persistSessions(sessions);
   set({ sessions });
 }
 
 export function togglePin(id: string) {
-  const sessions = state.sessions.map((s) => (s.id === id ? { ...s, pinned: !s.pinned } : s));
+  const target = state.sessions.find((s) => s.id === id);
+  if (!target) return;
+  const nextPinned = !target.pinned;
+  const sessions = state.sessions.map((s) => (s.id === id ? { ...s, pinned: nextPinned } : s));
+  if (target.unloaded) {
+    set({ sessions });
+    void ensureSessionLoaded(id).then(loaded => {
+      if (loaded) patchSession(id, s => ({ ...s, pinned: nextPinned }), false);
+    });
+    return;
+  }
   persistSessions(sessions);
   set({ sessions });
 }
@@ -1590,41 +1620,236 @@ function leavingPage() {
   if (unconfirmed.length) keepLastMomentCopy(browserStorage, unconfirmed);
 }
 
+/** ALL-14 (#6928): idle refresh cadence for models/engine when the window is visible and nothing changed (10 minutes). */
+export const IDLE_REFRESH_MS = 10 * 60 * 1000;
+
+/**
+ * Coordinates background idle refreshes:
+ * - Zero timers while the window is hidden (`document.hidden`).
+ * - One coalesced refresh when visibility or window focus returns.
+ * - Long 10-minute idle cadence while visible.
+ */
+export function createIdleRefresh(opts: {
+  refresh: () => void | Promise<void>;
+  idleMs?: number;
+  minReturnGapMs?: number;
+  isHidden?: () => boolean;
+  setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
+  now?: () => number;
+}) {
+  const idleMs = opts.idleMs ?? IDLE_REFRESH_MS;
+  const minReturnGapMs = opts.minReturnGapMs ?? 1_500;
+  const isHidden = opts.isHidden ?? (() => typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden'));
+  const setTimer = opts.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
+  const clearTimer = opts.clearTimer ?? (id => clearTimeout(id));
+  const now = opts.now ?? (() => Date.now());
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let lastReturnAt = -Infinity;
+  let disposed = false;
+
+  const stop = () => {
+    if (timer !== null) { clearTimer(timer); timer = null; }
+  };
+  const schedule = () => {
+    stop();
+    if (disposed || isHidden()) return;
+    timer = setTimer(() => {
+      timer = null;
+      if (disposed || isHidden()) return;
+      void Promise.resolve(opts.refresh()).catch(() => undefined).finally(() => { if (!disposed) schedule(); });
+    }, idleMs);
+    (timer as unknown as { unref?: () => void }).unref?.();
+  };
+  const onHide = () => { stop(); };
+  const onReturn = () => {
+    if (disposed || isHidden()) return;
+    const t = now();
+    if (t - lastReturnAt < minReturnGapMs) {
+      if (timer === null) schedule();
+      return;
+    }
+    lastReturnAt = t;
+    stop();
+    void Promise.resolve(opts.refresh()).catch(() => undefined).finally(() => { if (!disposed) schedule(); });
+  };
+  const start = () => { if (!disposed && !isHidden()) schedule(); };
+  const dispose = () => { disposed = true; stop(); };
+  return { start, stop, onHide, onReturn, dispose, isScheduled: () => timer !== null };
+}
+
+async function refreshModelsAndEngine() {
+  if (state.connection !== 'live') return;
+  const [library, engine] = await Promise.all([
+    api.get<ModelLibrary>('/api/models').catch(() => null),
+    api.get<EngineConfig>('/api/engine').catch(() => null),
+  ]);
+  const patch: Partial<AppState> = {};
+  if (library && Array.isArray(library.variants)) patch.library = library;
+  if (engine) patch.engine = engine;
+  if (Object.keys(patch).length) set(patch);
+  void refreshNative().catch(() => undefined);
+}
+
+const idleRefresh = createIdleRefresh({ refresh: refreshModelsAndEngine });
+
 if (typeof window !== 'undefined' && typeof document !== 'undefined' && window.addEventListener) {
+  let archiveSweep: ReturnType<typeof setInterval> | null = null;
+  const startArchiveSweep = () => {
+    if (archiveSweep !== null || document.hidden || document.visibilityState === 'hidden') return;
+    archiveSweep = setInterval(() => { pruneExpiredArchivedSessions(); }, 60 * 60 * 1000);
+    (archiveSweep as unknown as { unref?: () => void }).unref?.();
+  };
+  const stopArchiveSweep = () => {
+    if (archiveSweep !== null) { clearInterval(archiveSweep); archiveSweep = null; }
+  };
   window.addEventListener('pagehide', leavingPage);
-  document.addEventListener?.('visibilitychange', () => { if (document.visibilityState === 'hidden') leavingPage(); });
-  const archiveSweep = setInterval(() => { pruneExpiredArchivedSessions(); }, 60 * 60 * 1000);
-  (archiveSweep as unknown as { unref?: () => void }).unref?.();
+  document.addEventListener?.('visibilitychange', () => {
+    if (document.hidden || document.visibilityState === 'hidden') {
+      leavingPage();
+      idleRefresh.onHide();
+      stopArchiveSweep();
+    } else {
+      idleRefresh.onReturn();
+      startArchiveSweep();
+    }
+  });
+  window.addEventListener('focus', () => { idleRefresh.onReturn(); });
+  idleRefresh.start();
+  startArchiveSweep();
 }
 
 let chatsRead = false;
+const MAX_LOADED_BYTES = 64 * 1024 * 1024;
+const loadingSessions = new Map<string, Promise<Session | null>>();
+
+function sessionToStub(s: Session): Session {
+  const bytes = sessionWriter.sentInfo(s.id)?.chars ?? s.storedBytes;
+  return {
+    id: s.id,
+    title: s.title,
+    ...(s.defaultTitle !== undefined ? { defaultTitle: s.defaultTitle } : {}),
+    createdAt: s.createdAt,
+    updatedAt: s.updatedAt,
+    messages: [],
+    workspace: s.workspace,
+    ...(s.workspaceId !== undefined ? { workspaceId: s.workspaceId } : {}),
+    tokensIn: 0,
+    tokensOut: 0,
+    ...(s.pinned ? { pinned: true } : {}),
+    ...(s.archived ? { archived: true } : {}),
+    ...(s.archivedAt ? { archivedAt: s.archivedAt } : {}),
+    ...(s.lastReadAt ? { lastReadAt: s.lastReadAt } : {}),
+    messageCount: s.messages.length,
+    ...(bytes !== undefined ? { storedBytes: bytes } : {}),
+    unloaded: true,
+  };
+}
+
+/** Evict oldest clean, inactive loaded chats back to metadata stubs if loaded memory exceeds the cap (#11424). */
+function trimLoadedSessions(keepId?: string | null) {
+  if (sessionWriter.hasPending()) return;
+  let total = 0;
+  const loaded: { session: Session; bytes: number }[] = [];
+  for (const s of state.sessions) {
+    if (s.unloaded) continue;
+    const bytes = sessionWriter.sentInfo(s.id)?.chars ?? s.storedBytes ?? 0;
+    total += bytes;
+    loaded.push({ session: s, bytes });
+  }
+  if (total <= MAX_LOADED_BYTES || loaded.length <= 2) return;
+  const evictable = loaded
+    .filter(({ session: s }) => s.id !== state.activeSession && s.id !== keepId && !liveTurns.has(s.id) && !sessionWriter.dirty(s))
+    .sort((a, b) => String(a.session.updatedAt ?? '').localeCompare(String(b.session.updatedAt ?? '')));
+  const evicted = new Map<string, Session>();
+  for (const item of evictable) {
+    if (total <= MAX_LOADED_BYTES) break;
+    const rev = sessionWriter.rev(item.session.id);
+    sessionWriter.markUnloaded(item.session.id, rev || null);
+    evicted.set(item.session.id, sessionToStub(item.session));
+    total -= item.bytes;
+  }
+  if (evicted.size) {
+    set({ sessions: state.sessions.map(s => evicted.get(s.id) ?? s) });
+  }
+}
+
+/** Lazy-load an unloaded chat's full messages from the host on demand (#11424). */
+export async function ensureSessionLoaded(id: string): Promise<Session | null> {
+  const existing = state.sessions.find(s => s.id === id);
+  if (!existing) return null;
+  if (!existing.unloaded) return existing;
+  const inFlight = loadingSessions.get(id);
+  if (inFlight) return inFlight;
+  const task = (async (): Promise<Session | null> => {
+    const got = await chatTransport.get(id).catch(() => null);
+    if (!got) return null;
+    const loaded: Session = { ...fixSession(got.session), unloaded: undefined };
+    sessionWriter.adopt(loaded, got.rev);
+    const current = state.sessions.find(s => s.id === id);
+    if (!current) return null;
+    set({ sessions: state.sessions.map(s => (s.id === id ? loaded : s)) });
+    trimLoadedSessions(id);
+    return loaded;
+  })().finally(() => { loadingSessions.delete(id); });
+  loadingSessions.set(id, task);
+  return task;
+}
+
+/** Host-side search across unloaded and loaded chats (#11424). */
+export async function searchChatsOnHost(query: string): Promise<string[]> {
+  const q = query.trim();
+  if (!q || !chatTransport.search) return [];
+  try {
+    const result = await chatTransport.search(q, { includeArchived: true });
+    return Array.isArray(result?.ids) ? result.ids : [];
+  } catch {
+    return [];
+  }
+}
+
 /**
  * The first read of the chats at start, and again after the host came back: the host's files become the chats shown (the browser's
  * old chats are handed over first, once), then saving starts. A host that does not answer leaves the page as it is.
  */
 export async function loadChatsFromHost() {
   if (chatsRead) { await syncChatsFromHost(); return; }
+  const resumed = hydrateInitialUiResume(endPreviewDeferral) ?? readUiResume();
+  const priorityIds = [state.activeSession, resumed?.activeSession].filter((id): id is string => typeof id === 'string' && id.length > 0);
   const result = await hydrateChats({
     transport: chatTransport, browser: browserStorage, current: state.sessions,
     isLive: id => liveTurns.has(id),
+    maxBytes: DEFAULT_HYDRATE_MAX_BYTES,
+    priorityIds,
   });
   if (result.offline) {
     // Show the browser's old copy so the person can still read; saves are retried until the host answers.
     if (!state.sessions.length) { try { set({ sessions: readBrowserSessions(browserStorage).sessions.map(fixSession) }); } catch { /* none */ } }
-    for (const s of state.sessions) sessionWriter.adopt(s, null);
+    for (const s of state.sessions) {
+      if (s.unloaded) sessionWriter.markUnloaded(s.id, null);
+      else sessionWriter.adopt(s, null);
+    }
     sessionWriter.enable();
     pruneExpiredArchivedSessions();
     return;
   }
   chatsRead = true;
   purgeMigratedBrowserSessions(browserStorage);
-  const sessions = result.sessions.map(fixSession);
-  for (const s of sessions) { const rev = result.revs.get(s.id); if (rev !== undefined && !result.recovered.includes(s.id)) sessionWriter.adopt(s, rev); }
+  const sessions = result.sessions.map(s => (s.unloaded ? s : fixSession(s)));
+  for (const s of sessions) {
+    const rev = result.revs.get(s.id);
+    if (s.unloaded) {
+      sessionWriter.markUnloaded(s.id, rev ?? null);
+    } else if (rev !== undefined && !result.recovered.includes(s.id)) {
+      sessionWriter.adopt(s, rev);
+    }
+  }
   set({ sessions, damagedChats: result.damaged, newerChats: result.newer });
-  const resumed = hydrateInitialUiResume(endPreviewDeferral) ?? readUiResume();
   if (!state.activeSession && resumed?.activeSession && sessions.some(s => s.id === resumed.activeSession)) {
     set({ activeSession: resumed.activeSession });
   }
+  const activeNow = state.activeSession ? sessions.find(s => s.id === state.activeSession) : null;
+  if (activeNow?.unloaded) void ensureSessionLoaded(activeNow.id);
   // Whatever the host does not have yet (a chat it refused during the move, a last-moment copy) is sent now; a refusal raises the notice.
   sessionWriter.schedule(sessions);
   sessionWriter.enable();
@@ -1646,12 +1871,18 @@ export async function applyChatChange(id: string, rev: number | null, deleted: b
   }
   if (rev !== null && sessionWriter.rev(id) >= rev) return;
   if (here && (liveTurns.has(id) || sessionWriter.dirty(here))) return;   // this window's own work wins; its next save keeps the displaced version on the host
+  // Keep unloaded inactive chats unloaded until opened; only fetch immediately if active or already loaded (#11424).
+  if (here?.unloaded && state.activeSession !== id) {
+    sessionWriter.markUnloaded(id, rev);
+    return;
+  }
   const got = await chatTransport.get(id).catch(() => null);
   if (!got) return;
   const fresh = state.sessions.find(s => s.id === id);
   if (fresh && (liveTurns.has(id) || sessionWriter.dirty(fresh))) return;
-  sessionWriter.adopt(got.session, got.rev);
-  const next = fresh ? state.sessions.map(s => (s.id === id ? got.session : s)) : [...state.sessions, got.session].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+  const loaded: Session = { ...got.session, unloaded: undefined };
+  sessionWriter.adopt(loaded, got.rev);
+  const next = fresh ? state.sessions.map(s => (s.id === id ? loaded : s)) : [...state.sessions, loaded].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
   set({ sessions: next });
 }
 
@@ -1660,7 +1891,16 @@ async function syncChatsFromHost() {
   const list = await chatTransport.list().catch(() => null);
   if (!list) return;
   const onHost = new Set(list.chats.map(c => c.id));
-  for (const entry of list.chats) await applyChatChange(entry.id, entry.rev, false);
+  for (const entry of list.chats) {
+    const existing = state.sessions.find(s => s.id === entry.id);
+    if (!existing) {
+      const stub = sessionStubFromEntry(entry);
+      sessionWriter.markUnloaded(entry.id, entry.rev);
+      set({ sessions: [...state.sessions, stub].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1)) });
+    } else {
+      await applyChatChange(entry.id, entry.rev, false);
+    }
+  }
   for (const s of state.sessions) if (!onHost.has(s.id) && sessionWriter.rev(s.id) > 0) await applyChatChange(s.id, null, true);
   set({ damagedChats: list.damaged ?? [], newerChats: list.newer ?? [] });   // a file deleted in another window leaves the list here (#5421)
   sessionWriter.enable();
@@ -1752,7 +1992,7 @@ export function createPreviewExamples() {
 export function continueTaskInNewChat(task: Task) {
   const session = newSession();
   go('chat', session.id);
-  void sendMessage(taskHandoverMessage(task), { title: taskHandoverTitle(task), markdown: true });
+  void sendMessage(taskHandoverMessage(task), { title: taskHandoverTitle(task), markdown: true, sessionId: session.id });
 }
 
 export function selectSession(id: string) {
@@ -1763,11 +2003,19 @@ export function selectSession(id: string) {
   set(change ? { activeSession: id, activeWorkspace: workspace } : { activeSession: id });
   saveUiResumeSnapshot({ activeSession: id, remoteModel: state.remoteModel, previewOpen: target?.previewOpen ?? null });
   if (change) void loadWorkspaceFiles();
+  if (target?.unloaded) {
+    void ensureSessionLoaded(id).then(loaded => {
+      if (loaded && state.activeSession === id) markRead(id);
+    });
+    return;
+  }
   markRead(id);
 }
 
 /** Records that a conversation has been looked at. */
 export function markRead(id: string) {
+  const target = state.sessions.find(s => s.id === id);
+  if (!target || target.unloaded) return;
   const at = new Date().toISOString();
   const sessions = state.sessions.map((s) => (s.id === id ? { ...s, lastReadAt: at } : s));
   persistSessions(sessions);
@@ -1782,18 +2030,23 @@ export function markRead(id: string) {
  */
 export function isUnread(s: Session, activeSession: string | null): boolean {
   if (s.id === activeSession) return false;
-  if (!s.lastReadAt) return s.messages.length > 0;
+  if (!s.lastReadAt) return s.messages.length > 0 || (s.messageCount ?? 0) > 0;
   return s.updatedAt > s.lastReadAt;
 }
 
 export function deleteSession(id: string) {
   const removed = state.sessions.find((s) => s.id === id);
   const sessions = state.sessions.filter((s) => s.id !== id);
+  if (removed?.unloaded) {
+    sessionWriter.forget(id);
+    void chatTransport.remove(id).catch(() => undefined);
+  }
   persistSessions(sessions);
   set({ sessions, activeSession: state.activeSession === id ? (sessions[0]?.id ?? null) : state.activeSession });
   if (hasActiveBrowserView(id)) void closeBrowserSession(id);
   else forgetBrowserView(id);
   dropChatPhotoQueue(id);
+  dropChatAttachmentQueue(id);
   if (removed) {
     const keptPhotoIds = new Set(sessions.flatMap(s => s.messages.flatMap(m => (m.photos ?? []).map(p => p.id))));
     const orphanPhotoIds = removed.messages.flatMap(m => (m.photos ?? []).map(p => p.id)).filter(pid => !keptPhotoIds.has(pid));
@@ -1805,17 +2058,36 @@ export function deleteSession(id: string) {
 
 /** Move a chat to another workspace (#6051). False when it was not moved (it is working, or it is already there). */
 export function moveSession(id: string, workspaceId: string): boolean {
+  const target = state.sessions.find(s => s.id === id);
   const result = moveSessionToWorkspace(state.sessions, id, state.workspaces, workspaceId, new Set(liveChatIds()));
   if (result.refused) return false;
-  persistSessions(result.sessions);
   const follow = state.activeSession === id && state.activeWorkspace !== workspaceId;
+  if (target?.unloaded) {
+    set(follow ? { sessions: result.sessions, activeWorkspace: workspaceId } : { sessions: result.sessions });
+    if (follow) void loadWorkspaceFiles();
+    void ensureSessionLoaded(id).then(loaded => {
+      if (!loaded) return;
+      const moved = moveSessionToWorkspace(state.sessions, id, state.workspaces, workspaceId, new Set(liveChatIds()));
+      if (!moved.refused) { persistSessions(moved.sessions); set({ sessions: moved.sessions }); }
+    });
+    return true;
+  }
+  persistSessions(result.sessions);
   set(follow ? { sessions: result.sessions, activeWorkspace: workspaceId } : { sessions: result.sessions });
   if (follow) void loadWorkspaceFiles();
   return true;
 }
 
 export function renameSession(id: string, title: string) {
+  const target = state.sessions.find((s) => s.id === id);
   const sessions = state.sessions.map((s) => (s.id === id ? { ...s, title, defaultTitle: false } : s));
+  if (target?.unloaded) {
+    set({ sessions });
+    void ensureSessionLoaded(id).then(loaded => {
+      if (loaded) patchSession(id, s => ({ ...s, title, defaultTitle: false }), false);
+    });
+    return;
+  }
   persistSessions(sessions);
   set({ sessions });
 }
@@ -2068,12 +2340,21 @@ export function stopStreaming() {
  */
 export async function retryLast(messageId?: string) {
   const source = state.sessions.find(s => s.id === state.activeSession);
-  if (!source || state.streaming) return;
+  if (!source || source.unloaded || state.streaming) return;
   const end = messageId ? source.messages.findIndex(m => m.id === messageId) : source.messages.length - 1;
+  if (end < 0) return;
   const user = source.messages.slice(0, end + 1).reverse().find(m => m.role === 'user');
   if (!user) return;
   // Compaction runs on the current Harness session. A branch has no such session yet.
   if (/^\/compact$/i.test(user.content.trim())) return sendMessage('/compact');
+  // #8594 / #11428: retrying after a failed reply stays in the same chat instead of spawning "(branch)" copies.
+  const failed = failedExchange();
+  if (failed && end === source.messages.length - 1) {
+    dropFailedExchange(failed.sessionId);
+    await api.post('/api/agent/chat/reset', { chatId: failed.sessionId }).catch(() => undefined);
+    await sendMessage(failed.prompt, { sessionId: failed.sessionId });
+    return;
+  }
   const prompt = rewindTo(user.id);
   if (prompt !== null) {
     // Retry sends immediately; only Edit should leave the prompt in the composer.
@@ -2123,7 +2404,7 @@ export async function sendOversized(mode: 'file' | 'preview') {
   }
   if (!reply.message) return;
   dropFailedExchange(failed.sessionId);
-  await sendMessage(reply.message);
+  await sendMessage(reply.message, { sessionId: failed.sessionId });
 }
 
 /** A new, empty chat, opened. */
@@ -2143,7 +2424,7 @@ export function branchFrom(messageId: string, customTitle?: string): string | nu
   const sessionId = state.activeSession;
   if (!sessionId) return null;
   const source = state.sessions.find((s) => s.id === sessionId);
-  if (!source) return null;
+  if (!source || source.unloaded) return null;
   const at = source.messages.findIndex((m) => m.id === messageId);
   if (at < 0) return null;
 
@@ -2152,8 +2433,10 @@ export function branchFrom(messageId: string, customTitle?: string): string | nu
   const branch: Session = {
     ...source,
     id: uid('s'),
-    title: named ? named : `${source.title} (branch)`,
+    title: named ? named : nextBranchTitle(source.title, state.sessions.map(s => s.title)),
     defaultTitle: false,
+    sourceSessionId: source.id,
+    unloaded: undefined,
     createdAt: now,
     updatedAt: now,
     messages: source.messages.slice(0, at + 1).map((m) => ({ ...m, id: uid('m') })),
@@ -2232,7 +2515,7 @@ const lastAnswer = (sessionId: string) => [...(state.sessions.find(s => s.id ===
 const loopScheduler = new LoopScheduler({
   async send(sessionId, { text, shown }) {
     const before = lastAnswer(sessionId)?.id;
-    await sendMessage(text, { fromLoop: true, shown, title: shortTitle(shown) });
+    await sendMessage(text, { fromLoop: true, shown, title: shortTitle(shown), sessionId });
     const answer = lastAnswer(sessionId);
     if (!answer || answer.id === before || answer.streaming) return { answered: false, text: '', failed: false };
     return { answered: true, text: answer.content ?? '', failed: !!answer.error };
@@ -2289,7 +2572,7 @@ export function continueChatInNewChat(sessionId: string) {
   if (!old) return;
   const session = newSession();
   go('chat', session.id);
-  void sendMessage(chatHandoverMessage(old), { title: chatHandoverTitle(old), markdown: true });
+  void sendMessage(chatHandoverMessage(old), { title: chatHandoverTitle(old), markdown: true, sessionId: session.id });
 }
 
 async function runLoopCommand(command: LoopCommand) {
@@ -2310,31 +2593,42 @@ export async function approvePlan(sessionId: string, planId: string) {
   const { prompt } = await planApprove(sessionId, planId);
   // A chat in Plan mode only reads; carrying the plan out needs a mode that may act.
   if (state.sessions.find(s => s.id === sessionId)?.preferences?.mode === 'plan') setChatPreferences(sessionId, { mode: 'manual' });
-  if (prompt) await sendMessage(prompt, { shown: tr('Approved the plan.') });
+  if (prompt) await sendMessage(prompt, { shown: tr('Approved the plan.'), sessionId });
 }
 
 /** "Start as goal" (and Resume on a paused plan): the host streams the run like any chat turn. */
-export async function startPlanGoal(planId: string) { await sendMessage('', { planId }); }
+export async function startPlanGoal(planId: string, sessionId?: string) { await sendMessage('', { planId, ...(sessionId ? { sessionId } : {}) }); }
 
-export async function sendMessage(text: string, options: { fromLoop?: boolean; goalAction?: 'resume'; planId?: string; shown?: string; title?: string; markdown?: boolean; reattach?: string; requestId?: string; wake?: boolean } = {}) {
+export async function sendMessage(text: string, options: { fromLoop?: boolean; goalAction?: 'resume'; planId?: string; shown?: string; title?: string; markdown?: boolean; reattach?: string; sessionId?: string; requestId?: string; wake?: boolean } = {}) {
   // `reattach`: a turn the host is still running for this chat (or finished while the page was away) is taken over again after a reload, not started.
   const reattach = options.reattach;
-  if (state.streaming && !reattach) {
+  const explicitSessionId = reattach ?? options.sessionId ?? null;
+  const targetBusy = explicitSessionId ? liveTurns.has(explicitSessionId) : state.streaming;
+  if (targetBusy && !reattach) {
     // Typed while the assistant works: behind a running goal it waits in the queue; otherwise there is nothing to do but wait.
-    const waiting = state.activeSession, line = text.trim();
+    const waiting = explicitSessionId ?? state.activeSession, line = text.trim();
     if (waiting && line && !options.planId && !options.goalAction) {
       try { if (!(await queueMessage(waiting, line))) pushToast('info', 'The assistant is still answering', 'Send your message when it has finished.'); }
       catch (e) { pushToast('error', 'The message was not queued', plainFailureText(e instanceof Error ? e.message : String(e)).message); }
     }
     return;
   }
+  const existingTarget = explicitSessionId
+    ? state.sessions.find(s => s.id === explicitSessionId)
+    : state.activeSession
+      ? state.sessions.find(s => s.id === state.activeSession)
+      : undefined;
+  // Capture per-turn model choices BEFORE any await so switching chats mid-send never bleeds another chat's model into this turn.
+  const turnRemoteModel: RemoteModelSelection | null = existingTarget ? (existingTarget.preferences?.remoteModel ?? null) : state.remoteModel;
+  const turnLocalModel = state.library?.loaded ?? state.library?.current ?? null;
+  const turnNativeModelId = nativeState()?.instances.length ? nativeState()?.defaultId : undefined;
   const resume = options.goalAction === 'resume';
   const planStart = options.planId;
   const loopCommand = options.fromLoop || resume || planStart || reattach ? null : parseLoop(text.trim());
   if (loopCommand) { await runLoopCommand(loopCommand); return; }
   const demoPrompt = resume || planStart || reattach ? null : timeSkipPrompt(text.trim());
   if (demoPrompt !== null) {
-    if (demoPrompt && (state.remoteModel || nativeState()?.instances.some(i => i.status === 'ready'))) void startTimeSkipReal(demoPrompt); else if (state.connection === 'live' && demoPrompt) pushToast('info', 'Load a model first', 'Time-skip works on a loaded model. Choose one on the Models tab, then try again.');
+    if (demoPrompt && (turnRemoteModel || nativeState()?.instances.some(i => i.status === 'ready'))) void startTimeSkipReal(demoPrompt); else if (state.connection === 'live' && demoPrompt) pushToast('info', 'Load a model first', 'Time-skip works on a loaded model. Choose one on the Models tab, then try again.');
     else if (state.connection === 'connecting' && demoPrompt) pushToast('info', 'Still starting up', 'Time-skip needs the app to finish starting. Try again in a moment.');
     else startTimeSkipDemo(demoPrompt);
     return;
@@ -2342,18 +2636,20 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
   // Whatever sent this (the box, a loop, a plan): with no model to answer, say so in plain words and start nothing.
   if (state.connection === 'live' && !reattach) {
     // The first read of the engine's state has not come back yet: do not say "no model" about something not known yet, and do not send.
-    if (!nativeState() && !state.remoteModel && !state.library?.loaded) { pushToast('info', 'Still starting up', 'Strata is still checking your models. Try again in a moment.'); return; }
-    const why = noModelNotice(nativeState(), { remote: !!state.remoteModel, libraryLoaded: !!state.library?.loaded });
+    if (!nativeState() && !turnRemoteModel && !state.library?.loaded) { pushToast('info', 'Still starting up', 'Strata is still checking your models. Try again in a moment.'); return; }
+    const why = noModelNotice(nativeState(), { remote: !!turnRemoteModel, libraryLoaded: !!state.library?.loaded });
     if (why) { pushToast('info', why.title, why.message); return; }
   }
-  const pictureCheck=pictureStatus(nativeState(),state.remoteModel,state.providers);
-  if(!reattach&&pendingChatPhotos(state.activeSession).length&&!pictureCheck.ok){pushToast('error','This model cannot read pictures',tr(pictureCheck.message));return;}
-  const pictures=reattach?[]:takeChatPhotos(state.activeSession);
+  const photoTarget = explicitSessionId ?? state.activeSession;
+  const pictureCheck=pictureStatus(nativeState(),turnRemoteModel,state.providers);
+  if(!reattach&&pendingChatPhotos(photoTarget).length&&!pictureCheck.ok){pushToast('error','This model cannot read pictures',tr(pictureCheck.message));return;}
+  const pictures=reattach?[]:takeChatPhotos(photoTarget);
   const body=text.trim()||(pictures.length?'Describe this picture.':'');
   if(!body&&!resume&&!planStart&&!reattach)return;
 
-  let sessionId = reattach ?? state.activeSession;
+  let sessionId = explicitSessionId ?? state.activeSession;
   if (!sessionId) sessionId = newSession().id;
+  else if (state.sessions.find(s => s.id === sessionId)?.unloaded) await ensureSessionLoaded(sessionId);
 
   const quoteSources = takeQuoteSources(body);   // #5993: the numbers of a numbered quote and the messages they came from
   const userMsg: ChatMessage = { id: uid('m'), role: 'user', content: options.shown ?? body, at: new Date().toISOString(),...(pictures.length?{photos:pictures}:{}),...(options.markdown?{markdown:true}:{}),...(quoteSources?{quotes:quoteSources}:{}) };
@@ -2451,14 +2747,14 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
           if(missing)pushToast('warn','Some earlier pictures are missing','Pictures from earlier messages are no longer stored in this browser, so the model does not see them in this answer. Attach them again if they matter.');
           return built;
         })(),
-        model: state.library?.loaded ?? state.library?.current ?? null,
-        remoteModel: state.remoteModel,
-        nativeModelId:nativeState()?.instances.length?nativeState()?.defaultId:undefined,
+        model: turnLocalModel,
+        remoteModel: turnRemoteModel,
+        nativeModelId: turnNativeModelId,
         ...(pictures.length ? { imageIds: await uploadChatPhotos(pictures, sessionId) } : {}),
         useTools:state.sessions.find(s=>s.id===sessionId)?.preferences?.useTools===true,
         // A chat set to plain talk (preferences.agent === false) never runs a tool: the host answers it directly.
         ...(state.sessions.find(s=>s.id===sessionId)?.preferences?.agent===false?{agent:false}:{}),
-        thinking:state.sessions.find(s=>s.id===sessionId)?.preferences?.thinking??((()=>{/* Inkling-2-Mini's default level is Low (0.2.21), Ling-3.2-Air's is Off (it thinks only when asked), the menu shows the same */const n=nativeState();const i:any=n?.instances.find((x:any)=>x.id===n.defaultId)??n?.instances[0];const is=(arch:string,name:RegExp)=>!state.remoteModel&&!!i&&(i.arch===arch||name.test(String(i.model??i.apiModelId??'')));return is('muse-glimmer',/^(?:muse-glimmer|glimmer-)/i)?'X-High':is('nemochonk',/^nemochonk/i)?'High':is('qwen4exp_q4_lite',/^qwen4-35b-a3b/i)?'High':is('inkling2_loop',/^inkling-2-mini/i)?'Low':is('ling32',/^ling-3\.2-air/i)?'Off':'Medium';})()),
+        thinking:state.sessions.find(s=>s.id===sessionId)?.preferences?.thinking??((()=>{/* Inkling-2-Mini's default level is Low (0.2.21), Ling-3.2-Air's is Off (it thinks only when asked), the menu shows the same */const n=nativeState();const i:any=(turnNativeModelId?n?.instances.find((x:any)=>x.id===turnNativeModelId):undefined)??n?.instances.find((x:any)=>x.id===n.defaultId)??n?.instances[0];const is=(arch:string|string[],name:RegExp)=>!turnRemoteModel&&!!i&&((Array.isArray(arch)?arch.includes(i.arch):i.arch===arch)||name.test(String(i.model??i.apiModelId??'')));return is('muse-glimmer',/^(?:muse-glimmer|glimmer-)/i)?'X-High':is('nemochonk',/^nemochonk/i)?'High':is(['hy4flash','hy4-flash'],/^hy4(?:\.1)?-flash/i)?'High':is('qwen4exp_q4_lite',/^qwen4-35b-a3b/i)?'High':is('inkling2_loop',/^inkling-2-mini/i)?'Low':is('ling32',/^ling-3\.2-air/i)?'Off':'Medium';})()),
         thinkingBudget:state.sessions.find(s=>s.id===sessionId)?.preferences?.thinkingBudget??0,
         // The Mode menu's choice for this chat, read when the turn starts; the host applies it to the agent.
         mode:state.sessions.find(s=>s.id===sessionId)?.preferences?.mode??'manual',
@@ -2663,8 +2959,8 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
         void api.post<{ title: string | null }>('/api/chat/title', {
           prompt: body,
           answer: reply.content.slice(0, 800),
-          nativeModelId: nativeState()?.instances.length ? nativeState()?.defaultId : undefined,
-          remoteModel: state.remoteModel,
+          nativeModelId: turnNativeModelId,
+          remoteModel: turnRemoteModel,
         }).then(res => {
           const nextTitle = typeof res?.title === 'string' ? res.title.trim() : '';
           const latest = state.sessions.find(s => s.id === sessionId);
@@ -2677,7 +2973,7 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
     markTurn(sessionId, null);
     removeAgentAsk(sessionId);
     const next = releasedMessages.get(sessionId)?.shift();
-    if (next !== undefined) { if (!releasedMessages.get(sessionId)?.length) releasedMessages.delete(sessionId); setTimeout(() => void sendMessage(next), 0); }
+    if (next !== undefined) { if (!releasedMessages.get(sessionId)?.length) releasedMessages.delete(sessionId); setTimeout(() => void sendMessage(next, { sessionId }), 0); }
   }
 }
 
@@ -2824,6 +3120,7 @@ async function reconcileAgentTools() {
 
 
 export function setContrast(contrast: 'standard' | 'increased') { set({ contrast }); savePrefs(); }
+export { nextBranchTitle } from './branch-title';
 if (typeof matchMedia === 'function') {
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (state.theme === 'system') applyPrefs(); });
 }

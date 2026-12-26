@@ -24,6 +24,8 @@ import { DEFAULT_PREVIEW_FRACTION, PREVIEW_SPLIT_KEY, previewWidth } from '../li
 import { ComposerControls } from '../components/ComposerControls';
 import { ChatPhotos } from '../components/ChatPhotos';
 import { useChatPhotos, removeChatPhoto } from '../lib/chat-photos';
+import { addChatAttachment, clearChatAttachments, removeChatAttachment, useChatAttachments, type ComposerAttachment } from '../lib/chat-attachments';
+import { nextBranchTitle } from '../lib/branch-title';
 import { nativeState, useNative } from '../lib/native';
 import { COMPACT_FILES_FROM, fileAction, mainResult, previewOf } from '../lib/deliverables';
 import { noModelNotice } from '../lib/no-model';
@@ -78,15 +80,17 @@ export function ChatScreen() {
         const wanted = location.param ?? activeId;
         return sessions.find((s) => s.id === wanted) ?? sessions[0] ?? null;
     }, [sessions, activeId, location.param]);
+    const activeSessionRef = useRef<string | null>(session?.id ?? null);
+    activeSessionRef.current = session?.id ?? null;
     /* A conversation you are watching is read by definition — including while a
        reply streams into it. Without this, switching away from a session that
        answered you would mark it unread. */
     const messageCount = session?.messages.length ?? 0;
     useEffect(() => {
-        if (session && session.id === activeId && !streaming)
+        if (session && session.id === activeId && !streaming && !session.unloaded)
             markRead(session.id);
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [session?.id, messageCount, streaming]);
+    }, [session?.id, messageCount, streaming, session?.unloaded]);
     const parked = useStore(s => (session ? s.parked[session.id] : undefined));
     const quotes = useStore(s => (session ? s.quotes[session.id] : undefined)) ?? NO_QUOTES;
     // Selecting words in a message offers to quote just them (#4785).
@@ -256,7 +260,10 @@ export function ChatScreen() {
             return;
         }
         const sessionId = session.id;
-        void previewOf(sessionId, main).then(item => { if (session.id === sessionId) openPreview(item); }, () => { });
+        void previewOf(sessionId, main).then(item => {
+            if (activeSessionRef.current === sessionId && getState().activeSession === sessionId)
+                latestHandlers.current.openPreview(item);
+        }, () => { });
     }, [lastReply?.id, lastReply?.streaming]);
     useEffect(() => { setSelectedPreviewId(setupVisible ? null : resolvedPreview); return () => setSelectedPreviewId(null); }, [resolvedPreview, setupVisible]);
     function closeTab(id: string) {
@@ -286,7 +293,7 @@ export function ChatScreen() {
     }
     const [branchRequest, setBranchRequest] = useState<{ messageId: string; initialTitle: string } | null>(null);
     function requestBranch(messageId: string) {
-        setBranchRequest({ messageId, initialTitle: session ? `${sessionTitle(session)} (branch)` : tr('New chat') });
+        setBranchRequest({ messageId, initialTitle: session ? nextBranchTitle(sessionTitle(session), sessions.map(s => s.title)) : tr('New chat') });
     }
     function openTimeSkip(id: string) { selectPreview(timeSkipTabId(id)); }
     function openLink(url: string) {
@@ -331,7 +338,10 @@ export function ChatScreen() {
             fallbackFromMessage();
             return;
         }
-        void previewOf(sid, { path: filePath, name: fileName }).then(openPreview, err => fallbackFromMessage(err));
+        void previewOf(sid, { path: filePath, name: fileName }).then(
+            item => { if (activeSessionRef.current === sid && getState().activeSession === sid) latestHandlers.current.openPreview(item); },
+            err => { if (activeSessionRef.current === sid && getState().activeSession === sid) fallbackFromMessage(err); },
+        );
     }
     function openInlineFolder(filePath: string, dirPath: string) {
         const sid = session?.id;
@@ -498,7 +508,7 @@ export function ChatScreen() {
     // back where you were reading rather than at the top or the bottom.
     useEffect(() => {
         const el = scroller.current;
-        if (!el || !session)
+        if (!el || !session || session.unloaded)
             return;
         const saved = scrollPositions.current.get(session.id);
         el.scrollTop = saved ?? (session.showcase ? 0 : el.scrollHeight);
@@ -506,7 +516,7 @@ export function ChatScreen() {
         // Deliberately keyed on the conversation only: re-running on every message
         // would fight the follow-the-stream effect above.
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [session?.id]);
+    }, [session?.id, session?.unloaded]);
     /** Hands a rewound prompt back to the composer so it can be changed. */
     function editPrompt(text: string) {
         composerRef.current?.setDraft(text);
@@ -610,9 +620,17 @@ export function ChatScreen() {
                 }).finally(() => steering.current.delete(id));
                 return;
             }
+            const draftStorageKey = `strata.chat-draft.${session.id}`;
+            const restoreTargetDraft = () => {
+                if (activeSessionRef.current === session.id && getState().activeSession === session.id) {
+                    actions.setDraft(text);
+                } else {
+                    try { if (!sessionStorage.getItem(draftStorageKey)) sessionStorage.setItem(draftStorageKey, rawDraft); } catch { /* ignore */ }
+                }
+            };
             actions.setDraft('');
             actions.clearAttachments();
-            void queueMessage(session.id, out).then(ok => { if (ok) { clearQuotes(session.id); return; } if (!ok) { if (plan === 'goal') { clearQuotes(session.id); parkMessage(session.id, out); return; } actions.setDraft(text); pushToast('info', tr('The assistant is still answering'), tr('Send your message when it has finished.')); } }, e => { actions.setDraft(text); pushToast('error', tr('The message was not queued'), plainFailureText(e instanceof Error ? e.message : String(e)).message); });
+            void queueMessage(session.id, out).then(ok => { if (ok) { clearQuotes(session.id); return; } if (!ok) { if (plan === 'goal') { clearQuotes(session.id); parkMessage(session.id, out); return; } restoreTargetDraft(); pushToast('info', tr('The assistant is still answering'), tr('Send your message when it has finished.')); } }, e => { restoreTargetDraft(); pushToast('error', tr('The message was not queued'), plainFailureText(e instanceof Error ? e.message : String(e)).message); });
             return;
         }
         const timeSkip = timeSkipPrompt(text);
@@ -682,7 +700,7 @@ export function ChatScreen() {
         }}>
 
             <div className="chat__inner">
-              {tr(session.messages.length === 0 ? (session.statsAvailable === false ? <p className="small muted">{tr("Editing from an earlier message. Update the prompt below.")}</p> :
+              {tr(session.unloaded ? <p className="small muted">{tr("Loading…")}</p> : session.messages.length === 0 ? (session.statsAvailable === false ? <p className="small muted">{tr("Editing from an earlier message. Update the prompt below.")}</p> :
             <UsageDashboard loaded={!!loaded} onPickPrompt={(text) => { composerRef.current?.setDraft(text); requestAnimationFrame(() => textarea.current?.focus()); }}/>) : (session.messages.map((m, i) => (<Message key={m.id} message={m} isLast={i === session.messages.length - 1} onEditPrompt={messageHandlers.onEditPrompt} onPreview={messageHandlers.onPreview} onClosePreview={messageHandlers.onClosePreview} onOpenTimeSkip={messageHandlers.onOpenTimeSkip} timeSkipDone={!!allTimeSkipRuns.find(r => r.id === m.timeSkipId)?.completedAt} timeSkipReal={!!allTimeSkipRuns.find(r => r.id === m.timeSkipId)?.job} timeSkipRun={allTimeSkipRuns.find(r => r.id === m.timeSkipId)} onOpenLink={messageHandlers.onOpenLink} onOpenFile={messageHandlers.onOpenFile} onOpenFolder={messageHandlers.onOpenFolder} onRequestBranch={messageHandlers.onRequestBranch}/>))))}
               <QueuedMessages chatId={session.id}/>
             </div>
@@ -798,12 +816,6 @@ interface ComposerHandle {
     setDraft(value: string): void;
     getDraft(): string;
 }
-interface ComposerAttachment {
-    id: string;
-    name: string;
-    kind: 'text' | 'pdf';
-    content?: string;
-}
 function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, onPreview, textareaRef, }: {
     composerRef: React.RefObject<ComposerHandle | null>;
     loaded: boolean;
@@ -814,7 +826,10 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
     onPreview: (a: PreviewArtifact) => void;
     textareaRef: React.RefObject<HTMLTextAreaElement | null>;
 }) {
-    const draftKey = `strata.chat-draft.${session?.id ?? 'new'}`;
+    const chatId = session?.id ?? null;
+    const chatIdRef = useRef(chatId);
+    chatIdRef.current = chatId;
+    const draftKey = `strata.chat-draft.${chatId ?? 'new'}`;
     const readSavedDraft = (key: string) => {
         const saved = sessionStorage.getItem(key);
         if (saved && !saved.trim()) {
@@ -826,7 +841,8 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
     const [draft, setDraftState] = useState(() => readSavedDraft(draftKey));
     const draftRef = useRef(draft);
     draftRef.current = draft;
-    const [attachedFiles, setAttachedFiles] = useState<ComposerAttachment[]>([]);
+    // #11352: pending attachments live in a per-chat store (like photos), never cleared on chat switch.
+    const attachedFiles = useChatAttachments(chatId);
     const attachedRef = useRef(attachedFiles);
     attachedRef.current = attachedFiles;
     const persistTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -845,7 +861,8 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
             const target = textareaRef.current;
             if (!target) return;
             const nextCap = composerCap(window.innerHeight);
-            if (target.scrollHeight > target.clientHeight) {
+            // At fractional zoom, WebKit can report 1px of overflow even when the text fits.
+            if (target.scrollHeight > target.clientHeight + 1) {
                 target.style.height = `${Math.min(nextCap, target.scrollHeight)}px`;
                 return;
             }
@@ -857,7 +874,6 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
     }, [textareaRef]);
     useEffect(() => {
         setDraftState(readSavedDraft(draftKey));
-        setAttachedFiles([]);
         scheduleResize();
         return () => {
             if (persistTimer.current) {
@@ -902,7 +918,7 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
         return () => { if (composerRef.current === actionsRef.current) composerRef.current = null; };
     }, [composerRef, setDraft]);
     const clearDraft = useCallback(() => setDraft(''), [setDraft]);
-    const clearAttachments = useCallback(() => setAttachedFiles([]), []);
+    const clearAttachments = useCallback(() => clearChatAttachments(chatId), [chatId]);
     const handleSend = useCallback(() => onSubmit(draftRef.current, { ...actionsRef.current, clearAttachments }, attachedRef.current), [onSubmit, clearAttachments]);
     const photos = useChatPhotos(session?.id), nativeReady = useNative(n => !!n?.instances.some(i => i.status === 'ready'));
     const defaultMode = useStore(s => s.chatDefaults.mode);
@@ -973,7 +989,7 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
           {tr(quoteList.length ? <div className="quotes">{tr(quoteList.map(q => <div className="quote" key={q.id}><button type="button" className="quote__body" title={tr("Go to the quoted message")} onClick={() => document.querySelector(`[data-message-id="${CSS.escape(q.messageId)}"]`)?.scrollIntoView({ block: 'center', behavior: scrollBehavior() })}><span className="xs muted">{tr(q.role === 'user' ? "Quoting you" : "Quoting the assistant")}</span><span className="quote__text">{cleanQuotePreview(q.text) || q.text}</span></button><IconBtn name="x" size={14} title={tr("Remove this quote")} onClick={() => removeQuote(session!.id, q.id)}/></div>))}</div> : null)}
           {tr(parkedList.length ? <div className="parked" role="status">{tr(parkedList.map((text, i) => <div className="parked__item" key={`${i}-${text}`}><span className="xs muted">{tr("Waiting to send")}</span><span className="parked__text" title={text}>{text}</span><IconBtn name="x" size={14} title={tr("Take back")} onClick={() => { const back = takeParked(session!.id, i); if (back !== undefined && !draftRef.current.trim()) setDraft(back); }}/></div>))}</div> : null)}
           <div className="st-composer" data-awaiting-answer={awaitingQuestion || undefined}>
-          {tr(attachedFiles.length ? <div className="composer-attachments">{tr(attachedFiles.map(a => <div key={a.id} className="composer-att">{a.content ? <button type="button" className="composer-att__btn" onClick={() => onPreview({ id: a.id, kind: 'markdown', title: a.name, content: a.content! })}><Icon name="file" size={14}/><span>{a.name}</span></button> : <span className="composer-att__btn"><Icon name="file" size={14}/><span>{a.name}</span></span>}<IconBtn name="x" size={12} title={tr("Remove {0}", [a.name])} onClick={() => setAttachedFiles(prev => prev.filter(x => x.id !== a.id))}/></div>))}</div> : null)}
+          {tr(attachedFiles.length ? <div className="composer-attachments">{tr(attachedFiles.map(a => <div key={a.id} className="composer-att">{a.content ? <button type="button" className="composer-att__btn" onClick={() => onPreview({ id: a.id, kind: 'markdown', title: a.name, content: a.content! })}><Icon name="file" size={14}/><span>{a.name}</span></button> : <span className="composer-att__btn"><Icon name="file" size={14}/><span>{a.name}</span></span>}<IconBtn name="x" size={12} title={tr("Remove {0}", [a.name])} onClick={() => removeChatAttachment(a.id, chatId)}/></div>))}</div> : null)}
           {tr(photos.length ? <ChatPhotos photos={photos} onRemove={id => removeChatPhoto(id, session?.id)}/> : null)}
           <textarea ref={textareaRef} rows={1} value={draft} disabled={awaitingQuestion} aria-label={tr("Message Strata")} placeholder={tr(awaitingQuestion ? 'Answer the question above to continue…' : canChat ? 'Message Strata…' : 'Load a model to start chatting…')} onFocus={() => setSlashDismissed(false)} onBlur={() => { ime.current.reset(); if (draftRef.current && !draftRef.current.trim()) setDraft(''); }} onCompositionStart={() => ime.current.compositionStart()} onCompositionEnd={(e) => ime.current.compositionEnd(e.timeStamp)} onPaste={(e) => {
             // A picture on the clipboard (a screenshot, a copied image) is attached like a dropped file; text pastes as usual.
@@ -1028,7 +1044,7 @@ function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, on
             }
         }}/>
           <div className="st-composer__bar">
-            <ComposerControls draft={draft} onDraft={setDraft} session={session} onPreview={onPreview} streaming={streaming} onSlash={() => { setSlashDismissed(false); setSlashOpen(true); requestAnimationFrame(() => textareaRef.current?.focus()); }} onError={setFileError} onAttach={(name, text) => { setAttachedFiles(prev => [...prev, { id: crypto.randomUUID(), name, kind: 'text', content: text }]); requestAnimationFrame(() => textareaRef.current?.focus()); }} onAttachFile={(file) => { setAttachedFiles(prev => [...prev, { id: crypto.randomUUID(), ...file }]); requestAnimationFrame(() => textareaRef.current?.focus()); }}/>
+            <ComposerControls draft={draft} onDraft={setDraft} session={session} onPreview={onPreview} streaming={streaming} onSlash={() => { setSlashDismissed(false); setSlashOpen(true); requestAnimationFrame(() => textareaRef.current?.focus()); }} onError={setFileError} onAttach={(name, text, targetChatId) => { const dest = targetChatId === undefined ? chatId : targetChatId; addChatAttachment({ name, kind: 'text', content: text }, dest); if (dest === chatIdRef.current) requestAnimationFrame(() => textareaRef.current?.focus()); }} onAttachFile={(file, targetChatId) => { const dest = targetChatId === undefined ? chatId : targetChatId; addChatAttachment(file, dest); if (dest === chatIdRef.current) requestAnimationFrame(() => textareaRef.current?.focus()); }}/>
             {streaming ? <>
               {whileBusy !== 'wait' && (!!draft.trim() || !!attachedFiles.length) && <button type="button" className="composer-send" aria-label={tr("Send")} title={tr("Send")} onClick={handleSend}><Icon name="arrow-up" size={17}/></button>}
               <button type="button" className="composer-stop" aria-label={tr("Stop")} title={tr("Stop")} onClick={stopStreaming}><Icon name="stop" size={14}/></button>
