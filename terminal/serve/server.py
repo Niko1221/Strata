@@ -5627,6 +5627,8 @@ class Service:
         # #332: the API request monitor (/api-monitor) keeps the last 100 requests' prompts and answers in memory,
         # so it is off unless the config's "api_monitor" (or --api-monitor) turns it on
         self.api_monitor = False
+        self.caller_detail = False                      # opt-in workspace dir & short topic hint in /metrics caller entries
+        self.queued_reqs: dict[str, dict] = {}          # arrival-order waiting requests for GET /metrics live.queue
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
         self.request_trace = threading.local()
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
@@ -6856,6 +6858,7 @@ class Service:
             s = dict(self.status)
             if self.live_reqs:                          # parallel requests: the newest one's status
                 s = {**s, **dict(list(self.live_reqs.values())[-1][0]), "queued": s.get("queued", 0)}
+            q_reqs = list(self.queued_reqs.values())
             hist = list(self.history)
             totals = dict(self.totals)
             many = [(dict(st), list(rt) if rt is not None else []) for st, rt in self.live_reqs.values()]     # the running requests, oldest first
@@ -6882,7 +6885,13 @@ class Service:
                 "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if s.get("busy") else None,
                 # #4636: prompt tokens the prefix cache already held for the running request (RESUME): the Context gauge's Cached share
                 "reused": int(getattr(self.engine, "reused", 0) or 0) if s.get("busy") else None,
-                "tok_s_window_s": RATE_WINDOW_S if state == "generating" or writing else None}
+                "tok_s_window_s": RATE_WINDOW_S if state == "generating" or writing else None,
+                "caller": s.get("caller") if s.get("busy") else None,
+                "queue": [{"id": q["id"], "wait_s": round(max(0.0, now - q["queued_at"]), 1),
+                           "prompt_tokens": q["prompt_tokens"], "caller": q["caller"]}
+                          for q in q_reqs[:50]]}
+        if len(q_reqs) > 50:
+            live["queue_omitted"] = len(q_reqs) - 50
         if state == "reading" and progress:
             live["prompt_read"], live["prompt_total"] = progress
         par = int(getattr(self.engine, "batch", 0) or 0)
@@ -7983,6 +7992,7 @@ class Service:
         image_prompt_tokens = 0                         # Inkling pictures: the prompt the engine read, with the pictures' tokens
         timed_out = False
         trace = getattr(self.request_trace, "record", None)
+        caller = getattr(self.request_trace, "caller", None)
         waiting = time.perf_counter()
         first_engine_token_s = None  # this request, from entering the engine queue; includes queue/prefill
         # #465: with "parallel" (the engine's batch slots) requests run at once: each keeps its own status and rate
@@ -8011,9 +8021,12 @@ class Service:
         setattr(cancel, "_strata_replica_selected", replica_selected)
         with self.status_lock:
             self.status["queued"] += 1
+            queued_at = time.time()
             self.terminal_requests[request_id] = {"id": request_id, "state": "queued",
-                                                    "queued_at": time.time(), "admitted_at": None,
+                                                    "queued_at": queued_at, "admitted_at": None,
                                                     "prompt_tokens": len(ids)}
+            self.queued_reqs[request_id] = {"id": request_id, "queued_at": queued_at,
+                                            "prompt_tokens": len(ids), "caller": caller}
             self._terminal_event_locked(request_id, "queued")
         queued_counted = True
         try:
@@ -8050,6 +8063,7 @@ class Service:
                         if not par:
                             self.status["queued"] -= 1
                             queued_counted = False
+                            self.queued_reqs.pop(request_id, None)
                             self.terminal_requests[request_id].update(state="admitted", admitted_at=time.time())
                             self._terminal_event_locked(request_id, "admitted")
                             waited_s = time.perf_counter() - waiting
@@ -8070,11 +8084,12 @@ class Service:
                         if par:
                             self.status["queued"] -= 1
                             queued_counted = False
+                            self.queued_reqs.pop(request_id, None)
                             self.terminal_requests[request_id].update(state="waiting", admitted_at=time.time())
                             self._terminal_event_locked(request_id, "admitted")
                         st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
                                   generated=0, started=time.time(), first_token=None, tool=None, tail="",
-                                  max_tokens=max_new, reasoning_recoveries=0, thinking_budget=budget)
+                                  max_tokens=max_new, reasoning_recoveries=0, thinking_budget=budget, caller=caller)
                         if par:
                             self.live_reqs[id(st)] = (st, rate)
                             self.status.update(st)
@@ -8617,7 +8632,8 @@ class Service:
                                 "drafts_offered": last.get("drafts_offered"),
                                 "drafts_accepted": last.get("drafts_accepted"),
                                 # replicas: the one this request ran on (no key without replicas)
-                                **({"replica": st["replica"]} if "replica" in st else {})})
+                                **({"replica": st["replica"]} if "replica" in st else {}),
+                                **({"caller": caller} if caller is not None else {})})
                             if getattr(self.engine, "ling32_engine", False) is True:       # Ling-3.2-Air: the memory tier's numbers of this request (serve/ling32_kind.py stats_view)
                                 record["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), last, getattr(self.engine, "stat", None))["last_request"]
                             if getattr(self.engine, "nemochonk_engine", False) is True:     # NemoChonk-Nano-95B-A7B: the same, serve/nemochonk_kind.py stats_view
@@ -8667,6 +8683,7 @@ class Service:
                         st["busy"] = False
                         st.pop("tail", None)                     # #212: the answer's end is not kept once it is done
                         st.pop("tool", None)
+                        st.pop("caller", None)
                         if par:
                             self.live_reqs.pop(id(st), None)
                             if self.live_reqs:              # the newest request still running
@@ -8675,6 +8692,7 @@ class Service:
                                 self.status.update(busy=False)
                                 self.status.pop("tail", None)
                                 self.status.pop("tool", None)
+                                self.status.pop("caller", None)
         except QueueCancelled:
             finish = "cancel"
             yield "done", {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,
@@ -8692,6 +8710,7 @@ class Service:
             with self.status_lock:
                 if queued_counted:
                     self.status["queued"] -= 1
+                self.queued_reqs.pop(request_id, None)
                 self.terminal_requests.pop(request_id, None)
                 event = {"stop": "finished", "length": "finished", "cancel": "cancelled",
                          "disconnect": "disconnected", "timeout": "timeout", "error": "error"}.get(finish, "error")
@@ -9889,7 +9908,7 @@ def make_handler(svc: Service):
                     if s.get("first_token"):
                         s["tokens_per_s"] = round(svc._tok_s(), 1)
                         s["tokens_per_s_mean"] = round(svc._tok_s_mean(), 1)
-                for k in ("started", "first_token"):
+                for k in ("started", "first_token", "caller"):
                     s.pop(k, None)
                 if svc.key_limits is not None:      # #5004: what each api_keys entry holds right now (names, never keys)
                     s["api_keys"] = svc.key_limits.snapshot()
@@ -10091,6 +10110,14 @@ def make_handler(svc: Service):
                             return
                 if path in ("/completion", "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"):
                     self.record = svc.begin_request(path, req)
+                    try:
+                        from serve.caller import identify_caller
+                        srv_port = getattr(self.server, "server_port", 0) or 0
+                        svc.request_trace.caller = identify_caller(
+                            self.headers, self.client_address, srv_port, path, req, detail=svc.caller_detail,
+                        )
+                    except Exception:
+                        svc.request_trace.caller = None
                 if path == "/v1/responses":
                     self._responses(req)
                 elif path.startswith("/slots/"):
@@ -10193,6 +10220,7 @@ def make_handler(svc: Service):
                         record["finished_at"] = time.time()
                         record["state"] = "error" if record.get("error") else record.get("outcome", "completed")
                     svc.request_trace.record = None
+                svc.request_trace.caller = None
 
         def _images(self, req):
             """POST /v1/images/generations (serve/images.py): one sd-cli job in the GPU's turn."""
@@ -11946,6 +11974,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--api-monitor", action="store_true",
                     help="the API request monitor at /api-monitor: keeps the last 100 requests' prompts and answers in "
                          "memory (also \"api_monitor\": true in the config; off by default)")
+    ap.add_argument("--caller-detail", action="store_true",
+                    help="include workspace directory and a short in-memory topic hint in /metrics caller entries "
+                         "(also \"caller_detail\": true or STRATA_CALLER_DETAIL=1; off by default)")
     ap.add_argument("--strict-model", action="store_true",
                     help="reject requests whose 'model' is not the loaded model or an alias "
                          "(also \"strict_model\": true in the config or $STRATA_STRICT_MODEL=1)")
@@ -12467,9 +12498,16 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         print("[strata] Host check off: any name reaches this server (allowed_hosts \"*\")" if "*" in svc.allowed_hosts
               else f"[strata] also answers to the host names {', '.join(svc.allowed_hosts)} (allowed_hosts)", flush=True)
     svc.api_monitor = a.api_monitor or cfg.get("api_monitor") is True
+    _cd_env = os.environ.get("STRATA_CALLER_DETAIL", "").strip().lower()
+    svc.caller_detail = (a.caller_detail or cfg.get("caller_detail") is True
+                         or (cfg.get("caller_detail") is not False and _cd_env in ("1", "true", "yes", "on")))
     if svc.api_monitor:
         print("[strata] API request monitor on (/api-monitor): the last 100 requests' prompts and answers are kept in "
               "memory" + ("" if svc.api_key else "; anyone who can reach this server can read them (no API key)"),
+              flush=True)
+    if svc.caller_detail:
+        print("[strata] caller detail on (/metrics): workspace names and short prompt hints are kept in memory"
+              + ("" if svc.api_key else "; anyone who can reach this server can read them (no API key)"),
               flush=True)
     if svc.cors_origins:
         print(f"[strata] CORS on /v1/* for {', '.join(svc.cors_origins)}"
