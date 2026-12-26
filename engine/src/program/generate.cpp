@@ -18709,6 +18709,16 @@ int main(int argc, char** argv) {
         strata::core::ConversationSpill spill;
         std::optional<strata::core::SessionFileIdentity> spill_id;
         strata::core::SpillCost spill_cost;   // only conversations whose re-read costs more than the disk round trip go there
+        // #7749 (POST /v1/conversation/release): the client's conversation tags.  A GEN line may carry ckey=<key>
+        // (the server's X-Strata-Conversation-Key / "strata_conversation_key"): the park that follows indexes its
+        // entry under the key, and RELEASE <key> frees that entry - in RAM, and on the SSD tier when the entry was
+        // evicted there.  The maps live here, on the serve loop's thread; the background spill writer only records
+        // what it wrote (conv_spill_mu), and a released entry a borrow is reading is freed at the next line.
+        std::unordered_map<std::string, uint64_t> conv_tags;         // key -> the RAM entry's serial
+        std::unordered_map<std::string, uint64_t> conv_spill_tags;   // key -> the SSD tier's serial
+        std::mutex conv_spill_mu;
+        std::unordered_set<uint64_t> conv_pending_delete;            // released, guarded by a borrow: freed when it can
+        std::string req_park_key;                                    // this GEN line's ckey= (empty: the client named none)
         if (conversations.enabled() && stages.empty() && o.conversation_spill_mib != 0) {
             std::filesystem::path root;
             if (!o.conversation_spill_dir.empty()) {
@@ -18852,6 +18862,10 @@ int main(int argc, char** argv) {
                     if (const auto en = spill.find(serial)) {
                         std::lock_guard<std::mutex> lk(spill_cost_mu);
                         spill_cost.saw_write(en->bytes, ms);
+                    }
+                    if (!img.client_key.empty()) {   // #7749: a released conversation is findable on the SSD tier too
+                        std::lock_guard<std::mutex> lk(conv_spill_mu);
+                        conv_spill_tags[img.client_key] = serial;
                     }
                     std::fprintf(stderr, "strata serve: conversation cache: spilled %zu tokens to the SSD tier (%s) in %.1f ms; "
                                          "on SSD %zu, %llu MiB\n", img.live.ids.size(), why, ms, spill.size(),
@@ -19005,6 +19019,9 @@ int main(int argc, char** argv) {
             }
             spill_done.clear();
             spill_failed.clear();
+            conv_tags.clear();   // (#7749: the tags go with the cache they name)
+            conv_spill_tags.clear();
+            conv_pending_delete.clear();
             return n + spill.clear();
         };
         // What a park captures: the main session's conversation (park_current) or an idle batch slot's (park_slot:
@@ -19371,6 +19388,9 @@ int main(int argc, char** argv) {
                         moved.empty() ? nullptr : &moved);
                 for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
                 if (!saved) return false;
+                // #7749: this request's client tag (ckey=) belongs to the main session's park, not a batch slot's
+                const std::string park_tag = (!req_park_key.empty() && src.what.empty()) ? req_park_key : std::string();
+                if (!park_tag.empty()) image.client_key = park_tag;
                 pool_topup();   // what the park took (and what moved out) is allocated again, in the background
                 for (size_t k = 0; k < n_st; ++k) {   // the later stages (the last one with the draft layer's K/V)
                     auto& st = stages[k];
@@ -19415,6 +19435,27 @@ int main(int argc, char** argv) {
                              stored ? "parked" : "skipped", src.ids.size(), src.what.c_str(),
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes, reused_bytes);
+                if (stored && !park_tag.empty()) {
+                    // #7749: the tag index points at this entry now.  An earlier park the same client tagged left an
+                    // older entry under this key: it goes (its bytes are freed), unless a borrow is reading it - then
+                    // it goes into conv_pending_delete and is freed at the next line, once the borrow is done.
+                    const uint64_t serial = conversations.last_serial();
+                    const auto old = conv_tags.find(park_tag);
+                    if (old != conv_tags.end() && old->second != serial) {
+                        if (conversations.guarded(old->second)) {
+                            conv_pending_delete.insert(old->second);
+                        }
+                        else {
+                            const size_t gone = conversations.drop_serial(old->second);
+                            if (gone)
+                                std::fprintf(stderr, "strata serve: conversation cache: released %zu replaced "
+                                             "conversation of the same client key (%zu bytes); parked=%zu bytes=%zu\n",
+                                             1, gone, conversations.size(), conversations.bytes());
+                        }
+                        conv_tags.erase(old);
+                    }
+                    conv_tags[park_tag] = serial;
+                }
                 if (segpool != nullptr) {
                     segpool_kick();   // what this park freed or the pool gave back is topped up again in the background
                     if (::strata::program::RuntimeConfig::value("STRATA_PARK_TRACE"))
@@ -27005,6 +27046,57 @@ int main(int argc, char** argv) {
                 }
             }
             err.clear();
+            // #7749: a released entry a borrow was reading (guard()): free it now that the borrow is done
+            if (!conv_pending_delete.empty()) {
+                for (auto it = conv_pending_delete.begin(); it != conv_pending_delete.end();) {
+                    if (!conversations.guarded(*it)) {
+                        conversations.drop_serial(*it);
+                        it = conv_pending_delete.erase(it);
+                    }
+                    else ++it;
+                }
+            }
+            // RELEASE <key> (POST /v1/conversation/release, #7749): free the parked conversation the client tagged,
+            // in RAM and on the SSD tier alike.  Idempotent: an unknown or already-released key answers REL 0 0.
+            if (line.rfind("RELEASE ", 0) == 0) {
+                const std::string key = line.substr(8);
+                size_t freed = 0;
+                bool released = false;
+                {
+                    const auto it = conv_tags.find(key);
+                    if (it != conv_tags.end()) {
+                        const uint64_t serial = it->second;
+                        conv_tags.erase(it);
+                        if (conversations.guarded(serial)) {
+                            conv_pending_delete.insert(serial);   // a restore reads it now: freed at the next line
+                            released = true;
+                        }
+                        else {
+                            freed += conversations.drop_serial(serial);
+                            released = freed > 0;
+                        }
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lk(conv_spill_mu);
+                    const auto it = conv_spill_tags.find(key);
+                    if (it != conv_spill_tags.end()) {
+                        const uint64_t serial = it->second;
+                        conv_spill_tags.erase(it);
+                        if (const auto en = spill.find(serial)) {
+                            freed += (size_t) en->bytes;
+                            if (spill.drop_serial(serial)) released = true;
+                        }
+                    }
+                }
+                std::fprintf(stderr, "strata serve: conversation cache: %s (%s); parked=%zu bytes=%zu\n",
+                             released ? "released the client conversation" : "no client conversation to release",
+                             released ? std::to_string(freed) + " bytes" : "unknown or already released",
+                             conversations.size(), conversations.bytes());
+                std::printf("REL %d %zu\n", released ? 1 : 0, freed);
+                std::fflush(stdout);
+                continue;
+            }
             // Disk sessions: SAVE <path> | RESTORE <path>, between requests (the path runs to the end of the line,
             // UTF-8).  The file holds what a parked conversation holds (conversation_file.hpp).  Answers: SAVED /
             // RESTORED <tokens> <bytes> <ms>; SERR <invalid|storage|memory|io> <published 0|1> <reason> for a refusal
@@ -27405,6 +27497,7 @@ int main(int argc, char** argv) {
                     else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
                     else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
                     else if (key == "slot_read") req_slot_read = std::atoi(tok.c_str() + eq + 1) != 0;
+                    else if (key == "ckey") req_park_key = tok.substr(eq + 1);
                     else if (key == "img_keys") {
                         req_img_keys.clear();
                         const char* q = tok.c_str() + eq + 1;
