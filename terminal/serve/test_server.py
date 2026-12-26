@@ -9209,6 +9209,263 @@ class OpenAIModelOutputLimit(unittest.TestCase):
             self.svc.engine.max_context = CTX
 
 
+class OpenAIModelReasoningMetadata(unittest.TestCase):
+    """#7539: /v1/models publishes reasoning support and the effort levels the loaded model accepts."""
+
+    @classmethod
+    def setUpClass(cls):
+        tok = ByteTokenizer()
+        cls.svc = Service(MockEngine(tok, "ok", max_context=CTX), tok,
+                          ChatTemplate(ROOT / "serve/chat_template.jinja"), model_name="qwen3.8-flash-next-iq3_xxs")
+        cls.svc.set_aliases(["qwen"])
+        cls.httpd = serve(cls.svc, port=0)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def get(self, path):
+        with urllib.request.urlopen(self.base + path, timeout=30) as r:
+            return json.loads(r.read())
+
+    def tearDown(self):
+        self.svc.shared = {}
+        self.svc.config_effort = None                          # restore the config-effort state a test may have set
+
+    def test_generic_qwen_metadata_on_list_and_retrieve(self):
+        efforts = ["none", "low", "medium", "high"]
+        reasoning = {"supported": True, "efforts": efforts, "default": "high"}
+        for path in ("/v1/models", "/models"):
+            data = self.get(path)["data"]
+            self.assertEqual([m["id"] for m in data], [self.svc.model, "qwen"])
+            for m in data:
+                with self.subTest(path=path, id=m["id"]):
+                    self.assertIs(m["supports_reasoning"], True)
+                    self.assertEqual(m["capabilities"], {"reasoning": True, "reasoning_efforts": efforts})
+                    self.assertEqual(m["meta"]["llamaswap"]["reasoning"], reasoning)
+                    self.assertEqual(m["supported_parameters"], ["reasoning", "reasoning_effort", "tools"])
+        for path in ("/v1/models/qwen", "/models/qwen", f"/v1/models/{self.svc.model}", f"/models/{self.svc.model}"):
+            with self.subTest(path=path):
+                m = self.get(path)
+                self.assertIs(m["supports_reasoning"], True)
+                self.assertEqual(m["capabilities"], {"reasoning": True, "reasoning_efforts": efforts})
+                self.assertEqual(m["meta"]["llamaswap"]["reasoning"], reasoning)
+
+    def test_image_model_entry_has_no_reasoning_metadata(self):
+        old = self.svc.images
+        self.svc.images = SimpleNamespace(model="strata-image")
+        try:
+            data = self.get("/v1/models")["data"]
+        finally:
+            self.svc.images = old
+        image = next(m for m in data if m["id"] == "strata-image")
+        for key in ("supports_reasoning", "capabilities", "supported_parameters"):
+            self.assertNotIn(key, image)
+        self.assertNotIn("reasoning", image.get("meta", {}).get("llamaswap", {}))
+
+    def test_template_without_reasoning_is_not_marked(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "chat_template.jinja"
+            path.write_text("{%- for m in messages %}{{ m.role }}: {{ m.content }}\n{%- endfor %}", encoding="utf-8")
+            tok = ByteTokenizer()
+            svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(path), model_name="plain")
+            httpd = serve(svc, port=0)
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{httpd.server_address[1]}/v1/models", timeout=30) as r:
+                    m = json.loads(r.read())["data"][0]
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+        for key in ("supports_reasoning", "capabilities", "supported_parameters"):
+            self.assertNotIn(key, m)
+        self.assertNotIn("reasoning", m["meta"]["llamaswap"])
+
+    def test_reasoning_template_without_tools_omits_tools(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "chat_template.jinja"
+            path.write_text("{%- if enable_thinking is defined and not enable_thinking %}off{% endif %}"
+                            "{{ messages[0].content }}", encoding="utf-8")
+            tok = ByteTokenizer()
+            svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(path), model_name="thinking")
+            httpd = serve(svc, port=0)
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{httpd.server_address[1]}/v1/models", timeout=30) as r:
+                    m = json.loads(r.read())["data"][0]
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+        self.assertIs(m["supports_reasoning"], True)
+        # enable_thinking-only template: every "on" level renders the same, so it publishes none / high only (#7539 review item 2)
+        self.assertEqual(m["capabilities"], {"reasoning": True, "reasoning_efforts": ["none", "high"]})
+        self.assertEqual(m["supported_parameters"], ["reasoning", "reasoning_effort"])
+
+    def test_configured_effort_becomes_the_published_default(self):
+        # #7539 review: the default /v1/models reports is the level a request without an effort actually runs at,
+        # so a config or shared Chat reasoning_effort replaces the family default — mapped through the family's
+        # own kwargs, and only when the mapped level is one the model publishes.
+        def published_default():
+            return self.get("/v1/models")["data"][0]["meta"]["llamaswap"]["reasoning"]["default"]
+
+        self.assertEqual(published_default(), "high")            # no config: the family default
+        self.svc.config_effort = "medium"
+        self.assertEqual(published_default(), "medium")          # the config word, at the level it runs
+        self.svc.config_effort = "none"
+        self.assertEqual(published_default(), "none")            # off is a published level
+        self.svc.config_effort = "high"
+        self.assertEqual(published_default(), "high")            # "high" / "max" run at the template's xhigh, which
+                                                                 # reasoning_levels(None) renames to the published
+                                                                 # high: effort_to_level maps them onto it
+        self.svc.config_effort = "bogus"
+        self.assertEqual(published_default(), "high")            # a word the family rejects keeps the family default
+        self.svc.config_effort = None
+        self.svc.shared = {"reasoning_effort": "low"}
+        self.assertEqual(published_default(), "low")             # a shared Chat override wins over the family default
+
+
+class OpenAIModelReasoningFamilies(unittest.TestCase):
+    """Each family advertises the reasoning levels its server path publishes, not every word it accepts."""
+
+    def metadata_for(self, family, template, effort=None):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=CTX), tok,
+                      ChatTemplate(ROOT / template), model_name=f"{family}-probe")
+        svc.set_family(family)
+        svc.config_effort = effort                              # what the config's "reasoning_effort" would set
+        httpd = serve(svc, port=0)
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{httpd.server_address[1]}/v1/models", timeout=30) as r:
+                return json.loads(r.read())["data"][0]
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            svc.set_family(None)
+
+    def test_family_effort_lists_and_defaults(self):
+        from serve import inkling_dialect, ling32_dialect, nemochonk_dialect
+        old_ling = ling32_dialect.default_on()
+        old_nemo = nemochonk_dialect.default_effort()
+        try:
+            ling32_dialect.set_default("off")
+            nemochonk_dialect.set_default("high")
+            # The published default is the normalized level the server runs, not the raw env word: pin inkling's so a
+            # STRATA_INKLING_EFFORT of xhigh or garbage cannot make this expect an unpublishable value (#7539 review).
+            with mock.patch.object(inkling_dialect, "DEFAULT_EFFORT", "low"):
+                cases = [
+                    ("qwen4", "tests/data/qwen4/chat_template.jinja",
+                     ["none", "low", "high", "xhigh"], "high"),
+                    ("hy4", "tests/data/hy4/chat_template.jinja",
+                     ["none", "high", "max"], "high"),
+                    ("hy4-flash", "serve/fixtures/hy4_flash/chat_template.jinja",
+                     ["none", "low", "high", "max"], "high"),
+                    ("inkling2", "tests/data/inkling/chat_template.jinja",
+                     ["none", "minimal", "low", "medium", "high", "max"], "low"),
+                    ("ling32", "tests/data/ling32/chat_template.jinja", ["none", "high"], "none"),
+                    ("nemochonk", "tests/data/nemochonk/chat_template.jinja",
+                     ["none", "low", "high", "max"], "high"),
+                    ("muse", "serve/chat_template.jinja", ["low", "medium", "high", "xhigh"], "xhigh"),
+                    ("deepseek41", "serve/fixtures/deepseek41/chat_template.jinja",
+                     ["none", "low", "medium", "high", "max"], "high"),
+                ]
+                for family, template, efforts, default in cases:
+                    with self.subTest(family=family):
+                        m = self.metadata_for(family, template)
+                        self.assertIs(m["supports_reasoning"], True)
+                        self.assertEqual(m["capabilities"]["reasoning"], True)
+                        self.assertEqual(m["capabilities"]["reasoning_efforts"], efforts)
+                        self.assertEqual(m["meta"]["llamaswap"]["reasoning"],
+                                         {"supported": True, "efforts": efforts, "default": default})
+                        self.assertIn("reasoning", m["supported_parameters"])
+                        self.assertIn("reasoning_effort", m["supported_parameters"])
+        finally:
+            ling32_dialect.set_default("on" if old_ling else "off")
+            nemochonk_dialect.set_default(old_nemo)
+
+    def test_defaults_follow_family_configuration(self):
+        from serve import ling32_dialect, nemochonk_dialect
+        old_ling = ling32_dialect.default_on()
+        old_nemo = nemochonk_dialect.default_effort()
+        try:
+            ling32_dialect.set_default("on")
+            self.assertEqual(self.metadata_for("ling32", "tests/data/ling32/chat_template.jinja")
+                             ["meta"]["llamaswap"]["reasoning"]["default"], "high")
+            nemochonk_dialect.set_default("off")
+            self.assertEqual(self.metadata_for("nemochonk", "tests/data/nemochonk/chat_template.jinja")
+                             ["meta"]["llamaswap"]["reasoning"]["default"], "none")
+        finally:
+            ling32_dialect.set_default("on" if old_ling else "off")
+            nemochonk_dialect.set_default(old_nemo)
+
+    def test_plain_template_without_known_family_omits_reasoning_fields(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "chat_template.jinja"
+            path.write_text("{%- for m in messages %}{{ m.role }}: {{ m.content }}\n{%- endfor %}", encoding="utf-8")
+            tok = ByteTokenizer()
+            svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(path), model_name="plain-probe")
+            try:
+                for family in (None, "unlisted"):
+                    svc.set_family(family)
+                    httpd = serve(svc, port=0)
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{httpd.server_address[1]}/v1/models", timeout=30) as r:
+                            m = json.loads(r.read())["data"][0]
+                    finally:
+                        httpd.shutdown()
+                        httpd.server_close()
+                    with self.subTest(family=family):
+                        for key in ("supports_reasoning", "capabilities", "supported_parameters"):
+                            self.assertNotIn(key, m)
+                        self.assertNotIn("reasoning", m["meta"]["llamaswap"])
+            finally:
+                svc.set_family(None)
+
+    def test_configured_effort_reports_the_level_it_runs_at(self):
+        # #7539 review: hy4 runs "xhigh" at max, so a config of xhigh publishes default max — the level a
+        # request without an effort actually gets — not the family default high.
+        m = self.metadata_for("hy4", "tests/data/hy4/chat_template.jinja", effort="xhigh")
+        self.assertEqual(m["meta"]["llamaswap"]["reasoning"],
+                         {"supported": True, "efforts": ["none", "high", "max"], "default": "max"})
+        # ... and a configured "none" pulls the family default down: hy4's off is a published level, and "none"
+        # is not the family default (high), so this proves the override really took.
+        m = self.metadata_for("hy4", "tests/data/hy4/chat_template.jinja", effort="none")
+        self.assertEqual(m["meta"]["llamaswap"]["reasoning"]["default"], "none")
+
+    def test_unlisted_family_with_a_reasoning_template_gets_generic_metadata(self):
+        # #7539 review A: an unknown family string falls back to the template's generic metadata — the request
+        # path runs the default (Qwen) effort table for it — instead of publishing nothing or crashing.
+        m = self.metadata_for("unlisted", "serve/chat_template.jinja")
+        self.assertEqual(m["capabilities"], {"reasoning": True, "reasoning_efforts": ["none", "low", "medium", "high"]})
+        self.assertEqual(m["meta"]["llamaswap"]["reasoning"],
+                         {"supported": True, "efforts": ["none", "low", "medium", "high"], "default": "high"})
+
+    def test_family_none_uses_template_markers_not_family_detection(self):
+        # #7539 review A: with no family set, metadata comes from the template's own markers — Muse and
+        # DeepSeek templates (both write a level word) get the generic Qwen-form levels, not their family's lists.
+        for rel in ("tests/data/muse/chat_template.jinja", "serve/fixtures/deepseek41/chat_template.jinja"):
+            with self.subTest(template=rel):
+                m = self.metadata_for(None, rel)
+                self.assertEqual(m["capabilities"]["reasoning_efforts"], ["none", "low", "medium", "high"])
+                self.assertEqual(m["meta"]["llamaswap"]["reasoning"]["default"], "high")
+
+    def test_ling32_configured_effort_follows_the_thinking_setting(self):
+        # #7539 review C: Ling-3.2-Air tells off from on only — with thinking off (family default none) a
+        # configured low / medium / high / max all publish default high; with thinking on (family default high)
+        # a configured none publishes default none.
+        from serve import ling32_dialect
+        old = ling32_dialect.default_on()
+        try:
+            ling32_dialect.set_default("off")
+            for effort in ("low", "medium", "high", "max"):
+                m = self.metadata_for("ling32", "tests/data/ling32/chat_template.jinja", effort=effort)
+                self.assertEqual(m["meta"]["llamaswap"]["reasoning"]["default"], "high", effort)
+            ling32_dialect.set_default("on")
+            m = self.metadata_for("ling32", "tests/data/ling32/chat_template.jinja", effort="none")
+            self.assertEqual(m["meta"]["llamaswap"]["reasoning"]["default"], "none")
+        finally:
+            ling32_dialect.set_default("on" if old else "off")
+
+
 class LiveInfoPcieFrac(unittest.TestCase):
     """pcie_auto_step (engine 0.1.79) republishes the PCIe share it settles on, as an INFO line on stdout, after
     the start-up handshake froze it: _pump must refresh the /metrics snapshot for it exactly as it does for

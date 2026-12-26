@@ -1,0 +1,23 @@
+{#- Minimal Muse Glimmer ATEM chat template (test fixture for tool-format and reasoning-family detection).
+    Channels: to=self is the reasoning channel, to=user / to=commentary the answer, to=NAME a tool call.
+    Tool calls use Meta's ATEM spelling: <atem:invoke name="F"><atem:parameter name="K">V</atem:parameter>.
+    Muse has no off switch and takes reasoning_effort low / medium / high / xhigh (serve/muse_dialect.py). -#}
+{%- if tools -%}
+You can invoke a function by writing an "<atem:function_calls>" block like the one below.
+<atem:function_calls>
+<atem:invoke name="$FUNCTION_NAME">
+<atem:parameter name="$PARAMETER_NAME">$PARAMETER_VALUE</atem:parameter>
+</atem:invoke>
+</atem:function_calls>
+{%- endif -%}
+{%- if reasoning_effort is defined and reasoning_effort -%}
+Reasoning strength: {{ reasoning_effort }}
+{%- endif -%}
+{%- for message in messages -%}
+{%- if message.role == 'user' -%}
+to=user<|message|>{{ message.content }}<|eot|>
+{%- elif message.role == 'assistant' and message.content -%}
+to=self<|message|>{{ message.content }}<|eom|>
+{%- endif -%}
+{%- endfor -%}
+<|start|>assistant

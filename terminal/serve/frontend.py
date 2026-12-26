@@ -376,13 +376,138 @@ EFFORT_HY4_FLASH = {"none": None, "off": None, "minimal": None, "disabled": None
               "no_think": None,
               "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max",
               "maximum": "max"}
+_DEFAULT_EFFORT_HY4_FLASH = "high"
 EFFORT_DEEPSEEK = {"none": None, "off": None, "minimal": "low", "disabled": None, "false": None,
                    "low": "low", "medium": "medium", "high": "high", "xhigh": "max", "max": "max",
                    "maximum": "max"}
 _OFF_KWARGS = {"enable_thinking": False}
 _EFFORT_QWEN = dict(EFFORT)
+_DEFAULT_EFFORT_QWEN = "high"
 _FAMILY: str | None = None
 _NUMERIC_EFFORT = False
+
+# Canonical OpenAI / llama-swap reasoning level words, in picker order.
+_CANONICAL_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+_REASONING_TEMPLATE_MARKERS = ("enable_thinking", "reasoning_effort", "reasoning_mode", "thinking_mode",
+                               "Thinking effort level", "Reasoning strength")
+# A template that writes a level word (not just an on/off switch) names one of these; "enable_thinking" alone is a switch.
+_WORD_LEVEL_MARKERS = ("reasoning_effort", "reasoning_mode", "thinking_mode", "Thinking effort level", "Reasoning strength")
+
+
+def _reasoning_level(value) -> str:
+    """A family/dialect effort target or alias as its canonical level word."""
+    if value is None:
+        return "none"
+    word = str(value).strip().lower()
+    if word in ("off", "no_think", "none", "disabled", "false"):
+        return "none"
+    if word == "maximum":
+        return "max"
+    return word
+
+
+def _ordered_levels(values) -> tuple[str, ...]:
+    """Distinct canonical level words in canonical picker order."""
+    seen: list[str] = []
+    for value in values:
+        level = _reasoning_level(value)
+        if level not in seen:
+            seen.append(level)
+    order = {level: i for i, level in enumerate(_CANONICAL_LEVELS)}
+    return tuple(sorted(seen, key=lambda level: order.get(level, len(order))))
+
+
+def reasoning_levels(family: str | None) -> tuple[str, ...] | None:
+    """The canonical reasoning levels a family's server path can tell apart."""
+    if family is None:                                       # Qwen3.8-Flash-Next: "high" is sent to the template as xhigh
+        return _ordered_levels("high" if _reasoning_level(v) == "xhigh" else v for v in _EFFORT_QWEN.values())
+    if family == "qwen4":
+        from strata_control import qwen4_family
+        return _ordered_levels(qwen4_family.EFFORTS)
+    if family == "hy4":
+        from serve import hy4_dialect
+        return _ordered_levels(hy4_dialect.EFFORT.values())
+    if family == "hy4-flash":
+        return _ordered_levels(EFFORT_HY4_FLASH.values())
+    if family == "inkling2":                                 # dedupe equal strengths, preferring canonical max over xhigh
+        from serve import inkling_dialect
+        order = {level: i for i, level in enumerate(_CANONICAL_LEVELS)}
+        by_strength: dict[object, str] = {}
+        for word, strength in inkling_dialect.EFFORT_LEVEL.items():
+            level = _reasoning_level(word)
+            if strength not in by_strength or order.get(level, -1) > order.get(by_strength[strength], -1):
+                by_strength[strength] = level
+        return _ordered_levels(by_strength.values())
+    if family == "ling32":                                   # thinking is only off or on
+        from strata_control import ling32_family
+        targets = ("high" if _reasoning_level(word) not in ("none", "off") else "none"
+                   for word in ling32_family.THINKING)
+        return _ordered_levels(targets)
+    if family == "nemochonk":
+        from strata_control import nemochonk_family
+        levels = ["none"] if any(_reasoning_level(v) == "none"
+                                 for v in nemochonk_family.REASONING_ALIASES.values()) else []
+        levels.extend(nemochonk_family.REASONING_LEVELS)
+        return _ordered_levels(levels)
+    if family == "muse":
+        from strata_control import glimmer_family
+        return _ordered_levels(glimmer_family.REASONING_LEVELS)
+    if family == "deepseek41":
+        from strata_control import dsv41_family
+        return _ordered_levels(dsv41_family.REASONING_LEVELS)
+    return None
+
+
+def reasoning_default(family: str | None) -> str | None:
+    """The default reasoning level a family's server path uses."""
+    if family is None:
+        return _DEFAULT_EFFORT_QWEN
+    if family == "qwen4":
+        from strata_control import qwen4_family
+        return _reasoning_level(qwen4_family.DEFAULT_EFFORT)
+    if family == "hy4":
+        from serve import hy4_dialect
+        return _reasoning_level(hy4_dialect.normalize_effort(None))
+    if family == "hy4-flash":
+        return _DEFAULT_EFFORT_HY4_FLASH
+    if family == "inkling2":
+        from serve import inkling_dialect
+        levels = reasoning_levels(family) or ()
+        default = _reasoning_level(inkling_dialect.normalize_effort(None))
+        if default == "xhigh":
+            default = "max"
+        return default if default in levels else "low"
+    if family == "ling32":
+        from serve import ling32_dialect
+        return "high" if ling32_dialect.default_on() else "none"
+    if family == "nemochonk":
+        from serve import nemochonk_dialect
+        from strata_control import nemochonk_family
+        return nemochonk_family.reasoning_level(nemochonk_dialect.default_effort()) or "none"
+    if family == "muse":
+        from strata_control import glimmer_family
+        return _reasoning_level(glimmer_family.DEFAULT_REASONING)
+    if family == "deepseek41":
+        from strata_control import dsv41_family
+        return _reasoning_level(dsv41_family.DEFAULT_REASONING)
+    return None
+
+
+def generic_reasoning_metadata(template) -> tuple[tuple[str, ...], str]:
+    """(levels, default) for a reasoning template that is not a known family.
+
+    The Qwen-form template writes a level word (low / medium / xhigh), so those are told apart; a template that only
+    toggles enable_thinking renders every "on" level the same, so it publishes none / high only (#7539)."""
+    source = getattr(template, "source", "") or ""
+    if any(marker in source for marker in _WORD_LEVEL_MARKERS):
+        return reasoning_levels(None), reasoning_default(None)
+    return ("none", "high"), "high"
+
+
+def template_supports_reasoning(template) -> bool:
+    """True when the template names an existing reasoning control."""
+    source = getattr(template, "source", "") or ""
+    return any(marker in source for marker in _REASONING_TEMPLATE_MARKERS)
 
 
 def use_family(family: str | None) -> None:
@@ -456,6 +581,25 @@ def effort_kwargs(value) -> dict:
                          + (", max or 1..100" if _NUMERIC_EFFORT else ""))
     level = EFFORT[key]
     return dict(_OFF_KWARGS) if level is None else {"reasoning_effort": level}
+
+
+def effort_to_level(value) -> str | None:
+    """The canonical level a client's effort actually renders as, through this family's own kwargs (None: not mappable).
+
+    /v1/models' default reports a configured effort as the published level it runs at, not the word written: hy4 runs
+    "medium" at high and "xhigh" at max, qwen4 runs "medium" at high, so the word alone would misreport them (#7539)."""
+    kwargs = effort_kwargs(value)
+    if kwargs.get("enable_thinking") is False:
+        return "none"
+    word = kwargs.get("reasoning_effort")
+    if word is None:
+        return None
+    level = _reasoning_level(word)
+    if _FAMILY == "ling32" and level != "none":
+        return "high"                                    # Ling-3.2-Air tells off from on only: every "on" effort runs at high
+    if _FAMILY is None and level == "xhigh":
+        return "high"                                    # the Qwen-form template's xhigh IS its high: reasoning_levels(None) renames it
+    return level
 
 
 #: Claude Code's default thinking budget on /v1/messages (`thinking: {type: enabled, budget_tokens: 31999}`; its maximum output tokens, 32,000, less one). Only this exact
