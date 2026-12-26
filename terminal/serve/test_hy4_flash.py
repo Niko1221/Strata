@@ -16,7 +16,7 @@ except ImportError:  # the minimal serving runtime check runs unittest with the 
 
 from serve import frontend, hytk
 from serve.hy4_flash_pictures import Hy4FlashPictures
-from serve.server import ByteTokenizer, MockEngine, Service, arch_from_tokenizer, engine_args
+from serve.server import ByteTokenizer, MockEngine, Service, StrataEngine, arch_from_tokenizer, engine_args
 from tools.strata_tokenizer import Tokenizer
 
 FIXTURE = Path(__file__).parent / "fixtures" / "hy4_flash" / "chat_template.jinja"
@@ -444,3 +444,89 @@ def test_hy4_flash_on_strata_hy4_preserves_low_effort_and_6124c78e_force_and_pre
     # Unified strata (hy4=False) forwards strata_predict as prediction=...
     assert " prediction=10,20" in StrataEngine.sampling_keys({"strata_predict": [10, 20]}, hy4=False)
     assert " prediction=10,20" in StrataEngine.sampling_keys({"strata_predict": [10, 20]}, hy4=True)
+
+
+def test_hy4_flash_hip_sycl_routes_images_via_gen_image_not_geni(tmp_path):
+    """#95 P0-4: HIP & SYCL Hy4.1 engines speak `GEN ... image=<path>` (NOT `GENI`).
+    CUDA & Metal speak `GENI` (Hy4FlashPictures), even when running on `strata-hy4` (svc.hy4=True)."""
+    import base64
+    from unittest import mock
+    from serve import hy4_kind
+
+    img_data_url = "data:image/png;base64," + base64.b64encode(png((32, 32), "red")).decode()
+
+    class _ImgTok(ByteTokenizer):
+        def encode(self, text, parse_special=False):
+            return [120120] if "hy_image" in text else super().encode(text, parse_special=parse_special)
+
+    # 1. HIP & SYCL: svc.vision is None -> routes through hy4_kind.write_images() (`GEN ... image=`)
+    for backend in ("hip", "sycl"):
+        tok = _ImgTok()
+        engine = MockEngine(tok, "</think:6124c78e>ok")
+        engine.hy4_engine = True
+        engine.info = {"images": 1}
+        svc = Service(engine, tok, frontend.ChatTemplate(FIXTURE))
+        svc.model_arch = "hy4-flash"
+        svc.backend = backend
+        try:
+            svc.set_family("hy4-flash")
+            assert svc.has_vision() is True
+            msgs, _, _ = frontend.openai_to_messages({"messages": [{"role": "user", "content": [{"type": "text", "text": "see"}, {"type": "image_url", "image_url": {"url": img_data_url}}]}]})
+            svc.prepare(msgs, None, {}, 16)
+            assert svc.embeddings.path is None, f"{backend} must NOT write a GENI .dsi bundle"
+            assert isinstance(svc.embeddings.hy4, list) and len(svc.embeddings.hy4) == 1
+            keys = StrataEngine.sampling_keys({"strata_hy4_images": svc.embeddings.hy4}, hy4=True)
+            assert " image=" in keys
+            svc.drop_embeddings()
+        finally:
+            frontend.use_family(None)
+
+    # 2. CUDA/Metal on strata-hy4 (svc.hy4=True) with Hy4FlashPictures attached -> MUST use GENI (.dsi), NOT hy4_kind.write_images!
+    tok = _ImgTok()
+    engine = MockEngine(tok, "</think:6124c78e>ok")
+    engine.hy4_engine = True
+    engine.info = {"images": 1}
+    svc_cuda = Service(engine, tok, frontend.ChatTemplate(FIXTURE), vision=Hy4FlashPictures(tmp_path))
+    svc_cuda.model_arch = "hy4-flash"
+    svc_cuda.backend = "cuda"
+    try:
+        svc_cuda.set_family("hy4-flash")
+        msgs, _, _ = frontend.openai_to_messages({"messages": [{"role": "user", "content": [{"type": "text", "text": "see"}, {"type": "image_url", "image_url": {"url": img_data_url}}]}]})
+        with mock.patch.object(svc_cuda, "_encode_prompt", return_value=([1, 120120, 2], False)):
+            svc_cuda.prepare(msgs, None, {}, 16)
+        assert svc_cuda.embeddings.path and svc_cuda.embeddings.path.endswith(".dsi")
+        assert not svc_cuda.embeddings.hy4
+        svc_cuda.drop_embeddings()
+    finally:
+        frontend.use_family(None)
+
+    # 3. hy4_kind.engine_args recognizes --vision-shard and --parallel for HIP/SYCL, strips when probe says images=0, keeps when images=1.
+    hip_cfg = {"arch": "hy4-flash", "backend": "hip", "exe": "strata-hy4", "vision_mode": "gpu", "parallel": 2,
+               "args": ["--native", "2.25.gguf", "--vision-shard", "mmproj.gguf"]}
+    with mock.patch.object(hy4_kind, "probe", return_value={"images": "1"}):
+        kept = hy4_kind.engine_args(hip_cfg, "strata-hy4", announce=False)
+        assert "--vision-shard" in kept and kept[kept.index("--vision-mode") + 1] == "gpu"
+        assert kept[kept.index("--parallel") + 1] == "2"
+    with mock.patch.object(hy4_kind, "probe", return_value={"images": "0"}):
+        stripped = hy4_kind.engine_args(hip_cfg, "strata-hy4", announce=False)
+        assert "--vision-shard" not in stripped and "--vision-mode" not in stripped
+    assert hy4_kind.is_hy4_exe("strata_hy4_flash_metal") is True
+
+
+def test_hy4_flash_unified_binary_accepts_max_and_no_think_shared_settings(tmp_path):
+    """#95 P1-5 / #105 P1-3: unified `strata` binary (svc.hy4=False) with model_arch='hy4-flash' must accept 'max'/'no_think',
+    match 'hy4-flash' alias, and keep hy4 literals & end tokens."""
+    tok = ByteTokenizer()
+    engine = MockEngine(tok, "</think:6124c78e>ok")
+    engine.hy4_engine = False
+    svc = Service(engine, tok, frontend.ChatTemplate(FIXTURE))
+    svc.model_arch = "hy4-flash"
+    svc.shared_path = str(tmp_path / "shared.json")
+    try:
+        svc.set_family("hy4-flash")
+        assert svc.set_shared({"reasoning_effort": "max"}) == {"reasoning_effort": "max"}
+        assert svc.set_shared({"reasoning_effort": "low"}) == {"reasoning_effort": "low"}
+        assert svc.set_shared({"reasoning_effort": "no_think"}) == {"reasoning_effort": "none"}
+        assert svc.check_model("hy4-flash") is None
+    finally:
+        frontend.use_family(None)

@@ -78,6 +78,8 @@ def _read_capabilities(exe: str) -> set[str]:
                 ("gguf", b"strata-hy4-sycl"),
                 ("sycl", b"backend=sycl"),
                 ("sycl", b"strata-hy4-sycl"),
+                ("hip", b"backend=hip"),
+                ("hip", b"HY4_KV_Q8"),
                 ("metal", b"STRATA_METAL_ARENA_GB"),
                 ("dfly5", b"dfly: --draft-max exceeds the GGUF block size minus the anchor"),
                 ("dfly21", b"dfly2.1"),
@@ -348,8 +350,8 @@ def vision_shard(s) -> Path:
 
 
 def dfly_companion_file(s) -> Path | None:
-    """Auto-discover companion DFly drafter (`Hy4.1-flash-DFly2.1-Q8_0.gguf`, `dfly-Q8_0.gguf`, `dfly-BF16.gguf`)
-    beside the model shard when present on disk."""
+    """Auto-discover companion Q8 DFly drafter (`Hy4.1-flash-DFly2.1-Q8_0.gguf`, `dfly-Q8_0.gguf`)
+    beside the model shard when present on disk (never auto-selects `dfly-BF16.gguf`)."""
     from strata_control import hy4_gguf
     if not s.model_path:
         return None
@@ -428,7 +430,7 @@ def defaults(s, computer, src: Path | None = None):
     found_engram = engram_companion_file(s)
     if found_engram is not None:
         s.engram_path = str(found_engram)
-    # Auto-attach companion DFly drafter (`Hy4.1-flash-DFly2.1-Q8_0.gguf`, `dfly-Q8_0.gguf`, `dfly-BF16.gguf`) when present
+    # Auto-attach companion Q8 DFly drafter (`Hy4.1-flash-DFly2.1-Q8_0.gguf`, `dfly-Q8_0.gguf`) when present (never auto-selects `dfly-BF16.gguf`)
     if not s.dfly_model and s.mtp != "on" and s.drafting in (None, "auto", "dfly2.1"):
         found_dfly = dfly_companion_file(s)
         if found_dfly is not None:
@@ -487,8 +489,9 @@ def defaults(s, computer, src: Path | None = None):
     advanced = {"--temp", "--top-k", "--top-p", "--repeat-penalty", "--repeat-last", "--seed", "--greedy",
                 "--conversation-cache-mib", "--conversation-cache-slots", "--vision-mode", "--draft-window",
                 "--kv-resident", "--engram"}
+    hip_extra_allowed = {"--temperature", "--conversation-cache-gib"}
     for flag in s.extra:
-        if flag.startswith("--") and flag not in advanced:
+        if flag.startswith("--") and flag not in advanced and flag not in hip_extra_allowed:
             raise ValueError(f"hy4-flash launch does not support --set {flag}; use its named launch options or hy4-flash environment settings.")
     preferred_vendor = getattr(computer, "engine_vendor", None)
     all_cards = [g for g in computer.usable_gpus if g.get("vendor") in SUPPORTED_VENDORS]
@@ -496,6 +499,9 @@ def defaults(s, computer, src: Path | None = None):
     if not cards:
         cards = all_cards
     if (not cards or all(g.get("vendor") == "apple" for g in cards)) and sys.platform == "darwin":
+        for flag in list(s.extra):
+            if flag in hip_extra_allowed:
+                raise ValueError(f"hy4-flash launch does not support --set {flag}; use its named launch options or hy4-flash environment settings.")
         _metal_defaults(s, src)
         return
     if not cards:
@@ -513,8 +519,44 @@ def defaults(s, computer, src: Path | None = None):
         if card.get("vendor") != "nvidia" or peer_card.get("vendor") != "nvidia":
             raise ValueError("hy4-flash dual-GPU peer mode requires two NVIDIA CUDA GPUs.")
     if card.get("vendor") == "apple":
+        for flag in list(s.extra):
+            if flag in hip_extra_allowed:
+                raise ValueError(f"hy4-flash launch does not support --set {flag}; use its named launch options or hy4-flash environment settings.")
         _metal_defaults(s, src)
         return
+    # Guard/translate backend-specific --set CLI flags so AMD HIP & Intel SYCL never crash with ERR unknown flag (#95 P1-7).
+    exe_probe = find_engine(s, src or Path(__file__).resolve().parents[1])
+    exe_caps = runtime_capabilities(str(exe_probe)) if exe_probe else set()
+    target_backend = VENDOR_TO_BACKEND.get(str(card.get("vendor") or "").lower(), "cuda")
+    if "sycl" in exe_caps or (exe_probe is not None and "sycl" in Path(exe_probe).name.lower()):
+        target_backend = "sycl"
+    elif "hip" in exe_caps and target_backend == "cuda":
+        target_backend = "hip"
+    if target_backend == "hip":
+        if "--temp" in s.extra:
+            val = s.extra.pop("--temp")
+            s.extra.setdefault("--temperature", val)
+        if "--conversation-cache-mib" in s.extra:
+            raw_mib = s.extra.pop("--conversation-cache-mib")
+            try:
+                gib = max(0.0, float(str(raw_mib).strip())) / 1024.0
+            except ValueError as exc:
+                raise ValueError(f"hy4-flash --set --conversation-cache-mib expects a number, got {raw_mib!r}") from exc
+            s.extra.setdefault("--conversation-cache-gib", f"{gib:g}")
+        hip_unsupported = {"--repeat-penalty", "--repeat-last", "--greedy", "--conversation-cache-slots"}
+        for flag in s.extra:
+            if flag in hip_unsupported:
+                raise ValueError(f"hy4-flash on AMD HIP does not support --set {flag}; set sampling options per request or in Chat settings.")
+    elif target_backend == "sycl":
+        sycl_unsupported = {"--temp", "--temperature", "--top-k", "--top-p", "--repeat-penalty", "--repeat-last",
+                            "--seed", "--greedy", "--conversation-cache-mib", "--conversation-cache-gib", "--conversation-cache-slots"}
+        for flag in s.extra:
+            if flag in sycl_unsupported:
+                raise ValueError(f"hy4-flash on Intel SYCL does not support --set {flag}; set sampling options per request or in Chat settings.")
+    else:
+        for flag in s.extra:
+            if flag in hip_extra_allowed:
+                raise ValueError(f"hy4-flash launch does not support --set {flag}; use its named launch options or hy4-flash environment settings.")
     vmode = resolve_vision_mode(s, card)
     if pictures and "--vision-mode" not in s.extra:
         s.extra["--vision-mode"] = vmode
@@ -1143,7 +1185,7 @@ TUNING_VERSION = "hy41-v1"
 
 #: Flags controlled by Strata's Hy4.1-Flash auto-tuner vs explicit user overrides.
 _AUTO_TUNED_FLAGS = frozenset({
-    "--context", "--expert-vram", "--kv-resident", "--vision-mode", "--draft", "--draft-model", "--draft-max",
+    "--context", "--expert-vram", "--kv", "--kv-resident", "--vision-mode", "--draft", "--draft-model", "--draft-max",
     "--draft-window", "--mtp", "--draft-tokens", "--resident-experts", "--prefill-chunk",
 })
 
@@ -1350,6 +1392,8 @@ def config(s, src: Path) -> dict:
     backend = "cuda"
     if "sycl" in caps or "sycl" in Path(exe).name.lower():
         backend = "sycl"
+    elif "hip" in caps:
+        backend = "hip"
     else:
         try:
             from strata_control import engine_component as ec
@@ -1377,17 +1421,26 @@ def config(s, src: Path) -> dict:
         if kv_res is not None:
             print("[strata] hy4-flash on Apple Metal uses unified memory and ignores --kv-resident", flush=True)
         kv_res = None
+    kv_choice = s.kv or "fp16"
+    kv_args: list[str] = []
+    extra_kv_env: dict[str, str] = {}
+    if backend == "hip":
+        kv_args = ["--kv", "q8" if kv_choice == "int8" else "fp16"]
+        extra_kv_env["HY4_KV_Q8"] = "1" if kv_choice == "int8" else "0"
+    elif backend == "sycl":
+        kv_args = ["--kv", "q8_0" if kv_choice == "int8" else "fp16"]
     args = (["--native", str(model)] +
             (["--engram", str(engram)] if engram is not None else []) +
             ["--pack", str(pack), "--context", str(s.context or DEFAULT_CONTEXT),
              "--expert-vram", str(s.expert_vram)] +
+            kv_args +
             (["--kv-resident", str(int(kv_res))] if kv_res is not None else []) +
             (["--hy4-peer-device", "1"] if backend == "cuda" and s.gpus and len(s.gpus) == 2 else []) +
             (["--parallel", str(parallel)] if parallel > 1 else []) +
             vision_args +
             (["--resident-experts"] if s.resident_experts else []) +
             (["--mtp", "--draft-tokens", str(s.draft_tokens or 3)] if mtp else []) +
-            (["--draft", draft_kind, "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens),
+            (["--draft", draft_kind, "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens or 5),
               "--draft-window", str(s.extra.get("--draft-window") or "confidence")] if s.dfly_model else []))
     user_args = _strip_flags(_extract_user_args(s), {"--kv-resident"}) if backend == "metal" else _extract_user_args(s)
     auto_args = [a for a in args if a not in user_args]
@@ -1402,8 +1455,8 @@ def config(s, src: Path) -> dict:
             "tuning_version": TUNING_VERSION, "auto_args": auto_args, "user_args": user_args,
             "args": args,
             "env": {**env, "HY4_FLASH_DIRECT_CONTEXT": str(s.context or DEFAULT_CONTEXT),
-                    "STRATA_HY4_FLASH_KV": KV_FORMATS[s.kv or "fp16"]},
-            "kv": s.kv or "fp16",
+                    "STRATA_HY4_FLASH_KV": KV_FORMATS[kv_choice], **extra_kv_env},
+            "kv": kv_choice,
             **({"vision_mode": vmode} if pictures_on and vmode in ("cpu", "gpu") else {}),
             "gpu": s.gpus or [0], "parallel": parallel, "mtp": mtp, "mtp_resident_bytes": draft_bytes,
             "drafting": (s.drafting if s.drafting in ("dfly", "dfly2.1") else draft_kind) if s.dfly_model else ("mtp" if mtp else "off"), "split_engine": "off"}

@@ -409,10 +409,11 @@ def choose(feed, shape: str, hardware: dict, title: str | None = None):
     withdrawn_reasons: list[str] = []
     allowed = []
     comp = component_id(shape)
+    withdrawn = getattr(feed, "withdrawn", ())
     for p in mine:
-        w = feedmod.withdrawn_reason(getattr(feed, "withdrawn", ()), version=p.version, component=comp, shape=shape)
+        w = feedmod.withdrawn_reason(withdrawn, version=getattr(p, "version", ""), component=comp, shape=shape) if withdrawn else None
         if w:
-            withdrawn_reasons.append(f"{p.label} was withdrawn in the signed feed ({w})")
+            withdrawn_reasons.append(f"{getattr(p, 'label', shape)} was withdrawn in the signed feed ({w})")
         else:
             allowed.append(p)
     if not allowed:

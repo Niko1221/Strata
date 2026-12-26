@@ -33082,6 +33082,34 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_HY4_FLASH_SM120_Q1_0",
+      "backends": [
+        "cuda"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/hy4flash_gguf/own/sm120_backend.cu",
+          "line": 692,
+          "backend": "cuda",
+          "fn": "env_flag_default_on"
+        }
+      ],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "status": "rollback",
+      "owner": "hy4-flash",
+      "note": "Toggle specialized Blackwell discrete sm_120 Q1_0 matvec kernels in Hy4.1-Flash (default on; set 0 to fall back to generic decode_mv; engine/src/hy4flash_gguf/own/sm120_backend.cu:692).",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_HY4_FLASH_SM120_Q8",
       "backends": [
         "cuda"
@@ -112178,7 +112206,7 @@
       "family": "nemochonk",
       "status": "default",
       "default": "on",
-      "note": "pictures: on by default (the Vision shard NemoChonk-Nano-95B-A7B-Vision.strata, 1.62 GiB, is in the download set; cpu under 40 GB discrete, gpu on 40 GB+ and unified memory, or --vision gpu|cpu / --vision-mode gpu|cpu); off leaves the shard out and omits --vision / --vision-mode; not supported on a Mac yet",
+      "note": "pictures: on by default (the Vision shard NemoChonk-Nano-95B-A7B-Vision.strata, 1.62 GiB, is in the download set; cpu under 24 GB discrete, gpu on 24 GB+ and unified memory, or --vision gpu|cpu / --vision-mode gpu|cpu); off leaves the shard out and omits --vision / --vision-mode; not supported on a Mac yet",
       "where": {
         "terminal/strata_cli/launch/runner.py": "apply_nemochonk_choices",
         "terminal/setup.py": "nemochonk_fetch_optional"
@@ -112256,8 +112284,8 @@
       "kind": "engine-flag",
       "family": "nemochonk",
       "status": "default",
-      "default": "cpu under 40 GB discrete, gpu on 40 GB+ and unified memory",
-      "note": "ncx/ncsy: the Vision shard and where its encoder runs (discrete cards <40 GB default to cpu to save ~2 GiB VRAM for hot experts; `--vision gpu|cpu`, `--vision-mode gpu|cpu`, config `nemochonk_vision_device`/`vision_device`, or STRATA_NEMOCHONK_VISION_DEVICE wins); written only when the shard is on the disk",
+      "default": "cpu under 24 GB discrete, gpu on 24 GB+ and unified memory",
+      "note": "ncx/ncsy: the Vision shard and where its encoder runs (discrete cards <24 GB default to cpu to save ~2 GiB VRAM for hot experts; `--vision gpu|cpu`, `--vision-mode gpu|cpu`, config `nemochonk_vision_device`/`vision_device`, or STRATA_NEMOCHONK_VISION_DEVICE wins); written only when the shard is on the disk",
       "where": {
         "terminal/strata_control/nemochonk_fit.py": "\"vision_mode\": \"--vision-mode\""
       }

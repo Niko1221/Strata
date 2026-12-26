@@ -130,6 +130,36 @@ class UniversalKvSpillPolicyTests(unittest.TestCase):
         qwen4_kind.with_batch_slot_env(cfg_off, out, env, announce=False)
         self.assertEqual(env.get("STRATA_KV_AUTO_RESIDENT"), "0")
 
+        # Saved config with stale `--kv-resident 16384` in args is overridden by cfg["kv_resident"] = 0 or positive value (#94 P1-2).
+        cfg_override_zero = {
+            **cfg_off,
+            "kv_resident": 0,
+            "args": ["--native", "trunk.gguf", "--ple-gguf", "ple.gguf", "--max-context", "131072", "--kv", "int8", "--kv-resident", "16384"],
+        }
+        with patch.object(qwen4_family, "gguf_kv_grow", return_value=True), \
+             patch.object(qwen4_kind, "with_windows_vram_rule", side_effect=lambda c, a, announce=True: a):
+            out_zero = qwen4_kind.extra_args(cfg_override_zero, cfg_override_zero["args"], announce=False)
+        self.assertEqual(out_zero.count("--kv-resident"), 1)
+        self.assertEqual(out_zero[out_zero.index("--kv-resident") + 1], "0")
+        self.assertNotIn("--kv-grow", out_zero)
+
+        cfg_override_pos = {**cfg_override_zero, "kv_resident": 32768}
+        with patch.object(qwen4_family, "gguf_kv_grow", return_value=True), \
+             patch.object(qwen4_kind, "with_windows_vram_rule", side_effect=lambda c, a, announce=True: a):
+            out_pos = qwen4_kind.extra_args(cfg_override_pos, cfg_override_pos["args"], announce=False)
+        self.assertEqual(out_pos.count("--kv-resident"), 1)
+        self.assertEqual(out_pos[out_pos.index("--kv-resident") + 1], "32768")
+        self.assertNotIn("--kv-grow", out_pos)
+
+        # runner.apply_choices mirrors cfg["kv_resident"] for Qwen4 just like NemoChonk/Hy4.
+        from strata_cli.launch import runner as R, settings as S
+        q4_cfg = {"arch": qwen4_family.ARCH, "backend": "cuda", "exe": "component:strata-q4-lite",
+                  "model_name": "Qwen4-35B-A3B-UD-Q4_K_XL",
+                  "args": ["--native", "trunk.gguf", "--max-context", "131072", "--kv-resident", "16384"]}
+        updated = R.apply_choices(q4_cfg, S.LaunchSettings(family="qwen4", kv_resident=0))
+        self.assertEqual(updated["kv_resident"], 0)
+        self.assertEqual(updated["args"][updated["args"].index("--kv-resident") + 1], "0")
+
 
 if __name__ == "__main__":
     unittest.main()

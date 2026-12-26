@@ -193,7 +193,7 @@ GSQRCO_BUILD_CREDIT = {
     for b in GSQRCO_BUILDS
 }
 BUILD_CREDIT.update(GSQRCO_BUILD_CREDIT)
-GSQRCO_VISION_GPU_MIN_GIB = 40.0    # match VISION_GPU_MIN_GIB (40 GiB): Vision defaults CPU (0 VRAM) on <=32 GB discrete cards to eliminate pool-mode GPU vision OOMs & maximize hot experts; >=40 GB workstation & UMA default GPU
+GSQRCO_VISION_GPU_MIN_GIB = 24.0    # unified with VISION_GPU_MIN_GIB (24 GiB; >=23 GiB w/ 1 GiB slack): CPU (0 VRAM) on <23 GiB discrete cards, GPU on >=24 GB / UMA (matches App & standing rule; #11378 auto CPU fallback protects GPU OOM)
 ALL_BUILDS = GSQRCO_BUILDS + BUILDS
 ALL_MODEL_FILES = {**GSQRCO_MODEL_FILES, **MODEL_FILES}
 ALL_FILES = {**GSQRCO_FILES, **FILES}
@@ -619,11 +619,11 @@ def vram_cap_gib(card_gib, reserve_mib=None, hold_gib=0.0):
         return None
     cap = card - max(0.0, mib) / 1024.0 - max(0.0, hold)
     return round(cap, 2) if cap >= VRAM_CAP_MIN_GIB else None
-#: Where the Vision shard (the Pixtral picture encoder, 1.62 GiB) runs (0.2.36 policy): discrete cards under VISION_GPU_MIN_GIB (40 GB) read pictures on the processor
-#: (saving ~1.6-2.0 GiB VRAM = +700-900 hot experts on 20/24/32 GB cards and eliminating GPU-vision OOMs), while unified-memory PCs (Strix Halo, Mac, DGX Spark) and 40-96 GB workstation cards
-#: default to GPU.  A person's own choice (`--vision gpu|cpu`, `--vision-mode gpu|cpu`, config key `nemochonk_vision_device` / `vision_device`, or STRATA_NEMOCHONK_VISION_DEVICE) always wins.
+#: Where the Vision shard (the Pixtral picture encoder, 1.62 GiB) runs: discrete cards under VISION_GPU_MIN_GIB (24 GiB, >=23 GiB with 1 GiB slack) read pictures on the processor
+#: (0 VRAM on 8/12/16/20/22 GB cards), while unified-memory PCs (Strix Halo, Mac, DGX Spark) and >=24 GB cards (RTX 3090/4090/5090, R9700, Arc B70, workstation cards)
+#: default to GPU (matching Desktop App and standing Strata Vision policy, with #11378 automatic CPU fallback on GPU vision OOM).  A person's own choice always wins.
 VISION_DEVICES = ("auto", "cpu", "gpu")
-VISION_GPU_MIN_GIB = 40.0
+VISION_GPU_MIN_GIB = 24.0
 VISION_DEVICE_KEY = "nemochonk_vision_device"          # the run config's word: "cpu" | "gpu" (what the plan decided or the person chose; the app reads it)
 VISION_RAM_KEY = "nemochonk_vision_ram_gib"            # the RAM the picture reader takes on the processor (0 on the card)
 VISION_DEVICE_ENV = "STRATA_NEMOCHONK_VISION_DEVICE"   # cpu | gpu: overrides the plan's choice for a start

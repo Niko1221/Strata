@@ -295,7 +295,7 @@ class ChatTemplate:
             # #11656: only advertise preserve_reasoning if the template actually drops historical thinking when preserve_thinking=False.
             def render_with(msgs, extra):
                 try:
-                    return self.tpl.render(messages=msgs, tools=tools, add_generation_prompt=True, **extra)
+                    return self.template.render(messages=msgs, tools=tools, add_generation_prompt=True, **extra)
                 except Exception:
                     return render(msgs, tools)
             kept = "strata_caps_reasoning" in render_with(history, {"preserve_thinking": True, "preserve_reasoning": True})

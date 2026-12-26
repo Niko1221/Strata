@@ -310,6 +310,8 @@ def make_plan(
         "toolkit": toolkit,
         "commit": commit,
     }
+    if platform.startswith("windows") and backend == "hip":
+        build_json["lib_dirs"] = ["rocm/bin"]
     return Plan(
         version=ver,
         platform=platform,
@@ -391,7 +393,7 @@ def stage_windows_hip_rocm(stage: Path, rocm: Path, archs: list[str], exe: Path)
     rocm_dlls = {p.name.lower(): p for p in rbin.glob("*.dll")}
     objdump = shutil.which("llvm-objdump") or shutil.which("objdump") or ""
     if not objdump:
-        for cand in (rocm / "llvm" / "bin" / "llvm-objdump.exe", rocm / "bin" / "llvm-objdump.exe"):
+        for cand in (rocm / "lib" / "llvm" / "bin" / "llvm-objdump.exe", rocm / "llvm" / "bin" / "llvm-objdump.exe", rocm / "bin" / "llvm-objdump.exe"):
             if cand.is_file():
                 objdump = str(cand)
                 break
@@ -454,7 +456,8 @@ def stage_windows_hip_rocm(stage: Path, rocm: Path, archs: list[str], exe: Path)
         kp_dst = stage / "rocm" / ".kpack"
         kp_dst.mkdir(parents=True, exist_ok=True)
         for arch in archs:
-            for f in sorted(kpack_src.glob(f"*_{arch}.kpack")):
+            matches = sorted(kpack_src.glob(f"blas_lib*_{arch}.kpack")) or sorted(kpack_src.glob(f"*_{arch}.kpack"))
+            for f in matches:
                 shutil.copy2(f, kp_dst / f.name)
 
 
@@ -471,6 +474,8 @@ def version_line(stage: Path, plan: Plan) -> str:
     env = dict(os.environ)
     if os.name != "nt":
         env["LD_LIBRARY_PATH"] = str(stage) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+    elif (stage / "rocm" / "bin").is_dir():
+        env["PATH"] = str(stage / "rocm" / "bin") + os.pathsep + env.get("PATH", "")
     out = subprocess.run([str(stage / plan["program"]), "--version"], capture_output=True, text=True, timeout=60, env=env, cwd=stage)
     return (out.stdout.strip().splitlines() or [""])[0]
 
@@ -551,7 +556,7 @@ def execute(plan: Plan, args) -> int:
                         sh(["patchelf", "--set-rpath", "$ORIGIN", str(f)])
         elif plat.startswith("windows") and backend == "hip":
             rocm = Path(os.environ.get("ROCM_PATH") or args.rocm or "")
-            arch_list = [a for a in str(plan.get("cmake_archs") or "").split(";") if a]
+            arch_list = list(plan["manifest_archs"])
             stage_windows_hip_rocm(stage, rocm, arch_list, stage / plan["program"])
         elif plat.startswith("windows") and backend == "sycl":
             sbin = Path(args.oneapi) / "compiler" / "latest" / "bin"

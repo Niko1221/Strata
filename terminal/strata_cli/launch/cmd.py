@@ -406,10 +406,13 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.custom_label = custom.clean_label(a.custom_label) or None
         if not s.custom_label:
             raise ValueError("--custom-label needs a name to list your build under.")
+        if a.family and not s.family:
+            s.family = a.family
     elif a.family and (s.model or a.family in ("hy4-flash", "nemochonk", "glimmer", "deepseek41")):         # auto-recommend build when only --family is passed
         s.family = a.family
         if S.is_hy4_gguf(s) and not s.model:
-            s.model = "Q4_K_M"
+            from strata_control import hy4_flash
+            s.model = hy4_flash.detect_build(s) or (None if s.model_path else "Q4_K_M")
     if a.data_dir:
         from strata_control import folders
         found = folders.problem(a.data_dir)

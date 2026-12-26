@@ -45,6 +45,9 @@ COMPANION_REVISION = "6b6d5cd2c49537889a02722ad0efda13324aa856"
 DFLY_FILE = "Hy4.1-flash-DFly2.1-Q8_0.gguf"
 DFLY_BYTES = 907_787_200
 DFLY_SHA256 = "bfb88abf8474e5644080265ba4033d78e2c083beaf51155cb14d1c8c2d8bc48b"
+#: Q8 DFly drafters eligible for automatic default selection/download (never auto-select or download `dfly-BF16.gguf`).
+DFLY_DEFAULT_FILES = (DFLY_FILE, "dfly-Q8_0.gguf")
+#: All recognized DFly drafter filenames (includes explicit user-supplied `dfly-BF16.gguf` so it is classified as a drafter, never a trunk).
 DFLY_ALT_FILES = (DFLY_FILE, "dfly-Q8_0.gguf", "dfly-BF16.gguf")
 VISION_FILE = "mmproj-Hy4.1-flash-bf16.gguf"
 VISION_BYTES = 971_849_088
@@ -947,15 +950,29 @@ def find_local_companion(folder: str | os.PathLike, filename: str) -> Path | Non
     return None
 
 
+def is_default_dfly_candidate(path: str | os.PathLike) -> bool:
+    """True when `path` is an eligible default Q8 DFly drafter (never auto-selects BF16/F16 drafters such as `dfly-BF16.gguf`)."""
+    p = Path(path)
+    low = p.name.lower()
+    if any(tok in low for tok in ("bf16", "f16", "fp16")):
+        return False
+    if p.is_file():
+        info = inspect_dfly_gguf(p)
+        if info is not None and info.get("matrix_types") and "Q8_0" not in info["matrix_types"]:
+            return False
+    return True
+
+
 def find_local_dfly(folder: str | os.PathLike, *, exclude: str | os.PathLike | None = None) -> Path | None:
-    """Auto-discover a local Hy4.1 DFly drafter GGUF in `folder`:
-    `Hy4.1-flash-DFly2.1-Q8_0.gguf` -> `dfly-Q8_0.gguf` -> `dfly-BF16.gguf` -> any `dfly*.gguf`."""
+    """Auto-discover a local Q8 Hy4.1 DFly drafter GGUF in `folder`:
+    `Hy4.1-flash-DFly2.1-Q8_0.gguf` -> `dfly-Q8_0.gguf` -> any other non-BF16/non-F16 `dfly*.gguf`.
+    Per owner policy, `dfly-BF16.gguf` is NEVER auto-selected (users may still pass `--dfly-model` explicitly)."""
     base = Path(folder)
     if not base.is_dir():
         return None
     excl = os.path.normcase(str(Path(exclude).absolute())) if exclude else None
     candidates: list[Path] = []
-    for name in DFLY_ALT_FILES:
+    for name in DFLY_DEFAULT_FILES:
         p = base / name
         if p.is_file() and p not in candidates:
             candidates.append(p)
@@ -969,7 +986,7 @@ def find_local_dfly(folder: str | os.PathLike, *, exclude: str | os.PathLike | N
         if excl and os.path.normcase(str(cand.absolute())) == excl:
             continue
         try:
-            if cand.stat().st_size > 0 and not cand.with_name(cand.name + ".part").exists():
+            if cand.stat().st_size > 0 and not cand.with_name(cand.name + ".part").exists() and is_default_dfly_candidate(cand):
                 return cand
         except OSError:
             continue

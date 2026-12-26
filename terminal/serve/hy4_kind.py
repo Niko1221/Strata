@@ -40,7 +40,8 @@ def is_hy4(cfg: dict | None) -> bool:
 
 
 def is_hy4_exe(exe) -> bool:
-    return _base(exe).startswith(EXE_PREFIX)
+    base = _base(exe)
+    return base.startswith(EXE_PREFIX) or base.startswith("strata_hy4_flash")
 
 
 def is_hy4_model_path(path) -> bool:
@@ -78,9 +79,10 @@ def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float =
     model = next((args[i + 1] for i, a in enumerate(args) if a in ("--native", "--model") and i + 1 < len(args)), None)
     if not exe or not model or not Path(str(exe)).is_file():
         return None
+    vision = next((args[i + 1] for i, a in enumerate(args) if a in ("--vision-shard", "--vision") and i + 1 < len(args)), None)
     try:
         st = Path(str(exe)).stat()
-        key = (str(exe), st.st_mtime_ns, st.st_size, str(model))
+        key = (str(exe), st.st_mtime_ns, st.st_size, str(model), str(vision or ""))
     except OSError:
         return None
     if key in _PROBES:
@@ -91,8 +93,11 @@ def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float =
     if dirs:
         var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
         env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+    cmd = [str(exe), "--info", str(model)]
+    if vision:
+        cmd += ["--vision-shard", str(vision)]
     try:
-        done = subprocess.run([str(exe), "--info", str(model)], capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=str(Path(str(exe)).parent))
+        done = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=str(Path(str(exe)).parent))
         info = parse_info(done.stdout) if done.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         info = None
@@ -180,6 +185,10 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if isinstance(par, int) and not isinstance(par, bool) and par > 1 and "--parallel" not in args:
             args += ["--parallel", str(par)]
         return [a for a in args if a != "--prompt-cache-spread"]
+    if is_gguf_cfg:
+        par = cfg.get("parallel")
+        if isinstance(par, int) and not isinstance(par, bool) and par > 1 and "--parallel" not in args:
+            args += ["--parallel", str(par)]
     # child_env exposes Helper..Main in CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES / ZE_AFFINITY_MASK,
     # so inside the child local device N-1 is Main and local devices 0..N-2 are Helpers.
     # strata-hy4 --gpus <csv> takes primary_gpu FIRST and peer_devs after.
@@ -191,7 +200,44 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         args += ["--layer-split", str(cfg["layer_split"])]
     if "--session-reuse" not in args:            # the engine keeps the longest common prefix of a conversation: on unless the config says 0
         args += ["--session-reuse", "1"]
-    wants_images = "--vision" in args
+    if is_gguf_cfg and backend in ("hip", "sycl"):
+        # Defense-in-depth (#95 P1-7): translate or strip CUDA-only --set flags that HIP / SYCL reject with ERR unknown flag.
+        _hip_unsupported = {"--repeat-penalty", "--repeat-last", "--greedy", "--conversation-cache-slots"}
+        _sycl_unsupported = {"--temp", "--temperature", "--top-k", "--top-p", "--repeat-penalty", "--repeat-last",
+                             "--seed", "--greedy", "--conversation-cache-mib", "--conversation-cache-gib", "--conversation-cache-slots"}
+        _val_flags = {"--temp", "--temperature", "--top-k", "--top-p", "--repeat-penalty", "--repeat-last",
+                      "--seed", "--conversation-cache-mib", "--conversation-cache-gib", "--conversation-cache-slots"}
+        cleaned: list[str] = []
+        dropped: list[str] = []
+        i = 0
+        while i < len(args):
+            tok = str(args[i])
+            has_val = tok in _val_flags and i + 1 < len(args) and not str(args[i + 1]).startswith("--")
+            if backend == "hip" and tok == "--temp" and has_val:
+                if "--temperature" not in args:
+                    cleaned += ["--temperature", str(args[i + 1])]
+                i += 2
+                continue
+            if backend == "hip" and tok == "--conversation-cache-mib" and has_val:
+                if "--conversation-cache-gib" not in args:
+                    try:
+                        gib = max(0.0, float(args[i + 1])) / 1024.0
+                        cleaned += ["--conversation-cache-gib", f"{gib:g}"]
+                    except ValueError:
+                        dropped.append(tok)
+                i += 2
+                continue
+            bad_set = _hip_unsupported if backend == "hip" else _sycl_unsupported
+            if tok in bad_set:
+                dropped.append(tok)
+                i += 2 if has_val else 1
+                continue
+            cleaned.append(args[i])
+            i += 1
+        if dropped and announce:
+            print(f"[strata] Hy4-Flash ({backend}): ignored unsupported flag(s) {', '.join(dropped)}", flush=True)
+        args = cleaned
+    wants_images = "--vision" in args or "--vision-shard" in args
     has_draft_flag = "--draft" in args or "--mtp" in args
     want_draft = wants_drafter(cfg)
     info = probe(exe, args, cfg) if (exe and (wants_images or (not has_draft_flag and not is_gguf_cfg))) else None
@@ -200,9 +246,12 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         args += add
         if want_draft and not add and announce:
             print(f"[strata] {NO_DRAFTER_NOTE}", flush=True)
-    if wants_images and (info or {}).get("images") != "1":
-        at = args.index("--vision")
-        del args[at:at + 2]                      # --vision <Vision shard>
+    images_unsupported = (info is not None and info.get("images") != "1") if is_gguf_cfg else ((info or {}).get("images") != "1")
+    if wants_images and images_unsupported:
+        for vflag in ("--vision", "--vision-shard"):
+            while vflag in args:
+                at = args.index(vflag)
+                del args[at:at + 2]              # --vision / --vision-shard <Vision shard>
         if "--vision-mode" in args:
             vm_at = args.index("--vision-mode")
             del args[vm_at:vm_at + 2]

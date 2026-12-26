@@ -71,7 +71,7 @@ def q4_lite_build_info_problems(fname: str, entry, archive_path: Path) -> list[s
     """A5 (#11491): release-gate check for q4_lite engine archives.
 
     Refuses:
-      - CUDA / SYCL x86_64 q4_lite packages with missing or `< 128` `verify_max_t`;
+      - CUDA / SYCL x86_64 and linux-aarch64 q4_lite packages with missing or `< 128` `verify_max_t`;
       - Non-Metal (CUDA / HIP / SYCL) q4_lite packages with `verify_max_t > 8` missing a truthy
         `kv_stream_chunk_guard` (A3 guard). Apple Metal UMA does not stream KV and is exempt.
     """
@@ -86,7 +86,7 @@ def q4_lite_build_info_problems(fname: str, entry, archive_path: Path) -> list[s
     wmax_int = wmax if isinstance(wmax, int) and not isinstance(wmax, bool) else None
     plat = str(getattr(entry, "platform", "") or "").lower()
     backend = str(getattr(entry, "backend", "") or "").lower()
-    if plat in ("windows-x86_64", "linux-x86_64") and backend in ("cuda", "sycl"):
+    if plat in ("windows-x86_64", "linux-x86_64", "linux-aarch64") and backend in ("cuda", "sycl"):
         if wmax_int is None or wmax_int < 128:
             bad.append("%s: %s (q4_lite %s %s) has verify_max_t=%r < 128 (A5 release gate requires >= 128)" % (
                 fname, label, plat, backend, wmax))
