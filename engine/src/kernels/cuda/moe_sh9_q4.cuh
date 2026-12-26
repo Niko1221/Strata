@@ -413,9 +413,12 @@ __global__ void __launch_bounds__(512, 2) native_down_lds_sh9_kernel(const unsig
     if (e0 >= e1) return;
     using F = Fmt<TD>;
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
-    if constexpr (TD == 40) {
-        // NVFP4 down (n_ff = 512 -> n_items = 16): 64 sub-warps x 8 lanes = 512 threads, 1 pass for all 64 rows,
-        // 100% active lanes, 1 Split<40>::W live at once -> REG <= 64, STACK: 0, 0-ULP bit-exact to row_dot_20_sub8.
+    if constexpr (TD == 40 || TD == 10 || TD == 11 || TD == 42) {
+        // W4: 16-item down formats at n_ff = 512 (NVFP4(40), Q2_K(10), Q3_K(11), Q2_0(42) -> n_items = 16):
+        // 64 sub-warps x 8 lanes = 512 threads, 1 pass for all 64 rows, 100% active lanes, 1 Split<TD>::W live
+        // at once -> STACK: 0, 0-ULP bit-exact to native_down_lds_kernel<TD> (lane k paired with k+8 via __fadd_rn,
+        // then 8-lane xor-shuffle reduction o=4,2,1 matches both use_sub16 (o=8,4,2,1) and warp_sum (o=16,8,4,2,1)).
+        constexpr bool kFast = (TD == 40) && NVFP4_FAST;
         const int sub_row = tid >> 3;   // 0..63
         const int slane = tid & 7;      // 0..7
         const int r = (int) blockIdx.x * 64 + sub_row;
@@ -435,30 +438,33 @@ __global__ void __launch_bounds__(512, 2) native_down_lds_sh9_kernel(const unsig
                 {
                     const int k = slane;
                     const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-                    const auto rw = Split<40>::template load<NVFP4_FAST>(w, kbx, iqs, nullptr);
+                    const auto rw = Split<TD>::template load<kFast>(w, kbx, iqs, nullptr);
 #pragma unroll
                     for (int j = 0; j < NTC; ++j) {
                         const block_q8_1* xk = s_hq + (size_t) j * hb + kbx * (F::qk / 32);
-                        s[j] = __fadd_rn(0.0f, Split<40>::apply(rw, xk, iqs));
+                        s[j] = __fadd_rn(0.0f, Split<TD>::apply(rw, xk, iqs));
                     }
                 }
                 {
                     const int k = slane + 8;
                     const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-                    const auto rw = Split<40>::template load<NVFP4_FAST>(w, kbx, iqs, nullptr);
+                    const auto rw = Split<TD>::template load<kFast>(w, kbx, iqs, nullptr);
 #pragma unroll
                     for (int j = 0; j < NTC; ++j) {
                         const block_q8_1* xk = s_hq + (size_t) j * hb + kbx * (F::qk / 32);
-                        s[j] = __fadd_rn(s[j], Split<40>::apply(rw, xk, iqs));
+                        s[j] = __fadd_rn(s[j], Split<TD>::apply(rw, xk, iqs));
                     }
                 }
-                const float sd = L.tail_off ? ld_tail_f32(blob, L.tail_off, 2) : 1.0f;
+                const float sd = (TD == 40 && L.tail_off) ? ld_tail_f32(blob, L.tail_off, 2) : 1.0f;
 #pragma unroll
                 for (int j = 0; j < NTC; ++j) {
                     float v = s[j];
 #pragma unroll
                     for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-                    if (slane == 0) out[(size_t) ent_dst[c0 + j] * 2048 + r] = v * sd;
+                    if (slane == 0) {
+                        if constexpr (TD == 40) v *= sd;
+                        out[(size_t) ent_dst[c0 + j] * 2048 + r] = v;
+                    }
                 }
             };
             switch (cn) {

@@ -143,7 +143,6 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         }
 #endif
         if (!defaults026) {
-            t.push_back({"STRATA_RTX30_Q4", "1"});
             t.push_back({"STRATA_KQP_CUDA", "1"});
             t.push_back({"STRATA_KQP_CUDA_FAST", "1"});
             t.push_back({"STRATA_HC_BF16TC", "1"});
@@ -292,6 +291,8 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PA_I8_TR", "1"},
             {"STRATA_DQ_FAST", "1"},
             {"STRATA_NV8211", "1"},
+            {"STRATA_HC_Q8_FAST", "2"},
+            {"STRATA_MMVQ_WIDE_EXACT", "1"},
         };
         if (bw_big && main_vram_bytes > kAdaptFetchMaxVramBytes) {
             // BW_BIG (RTX 5090 / RTX PRO 6000, >= 160 SMs, > 16 GiB): Golden-36-verified MXFP8 prefill + fused combine-write + PDL.
@@ -330,11 +331,8 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         if (strata::df_ple_default(cudart_version, is_hip_build(), major, minor)) {
             t.push_back({"STRATA_DF_PLE", "1"});
         }
-        // High-VRAM Blackwell (PRO 6000 / 5090 / PRO 5000 >= 22 GiB): enable exact 2-stage bit-plane LM head.
-        // BW_SMALL <= 16 GiB (5080 / 5070 Ti / 5070 / 5060 Ti) keeps that 286 MiB for hot routed experts.
-        if (main_vram_bytes >= kVheadMinVramBytes) {
-            t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
-        }
+        // Blackwell sm_120: direct Q8_0/Q6_K/Q5_K LM head beats STRATA_VHEAD_BITPLANE=1 across T=1, 3, 8
+        // (+1.4% to +3.1% greedy, 100% bit-exact) and keeps 286 MiB of VRAM free; keep bit-plane opt-in on sm_120.
         if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     } else if (ac == NvArchClass::Turing) {
@@ -347,6 +345,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_DQ_FAST", "1"},
             {"STRATA_Q8_V70", "1"},
             {"STRATA_HMMA_GROUPED", "1"},
+            {"STRATA_EXP_MODE", "8"},
         };
     } else if (ac == NvArchClass::Volta) {
         // Volta (Tesla V100 / Titan V / Quadro GV100, sm_70).

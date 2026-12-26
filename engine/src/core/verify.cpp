@@ -4695,6 +4695,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 strata::kernels::native_expert_sh9_enabled() &&
                 strata::kernels::native_expert_sh9_supported(lay_sh9.fmt[(size_t) l].gu_type, lay_sh9.fmt[(size_t) l].d_type, N, g.n_ff) &&
                 (n == 1 ||
+                 ([] {
+                     static const bool kqp_wide = [] {
+                         const char* e = std::getenv("STRATA_MOE_SH9_KQP_WIDE");
+                         return !e || e[0] != '0';
+                     }();
+                     return kqp_wide;
+                 }()) ||
                  ((lay_sh9.fmt[(size_t) l].gu_type != 10 && lay_sh9.fmt[(size_t) l].gu_type != 11 && lay_sh9.fmt[(size_t) l].gu_type != 42) &&
                   (lay_sh9.fmt[(size_t) l].d_type != 10 && lay_sh9.fmt[(size_t) l].d_type != 11 && lay_sh9.fmt[(size_t) l].d_type != 42)))) {
                 const WeightRef *tsg = v.get("ffn_gate_shexp.weight"), *tsu = v.get("ffn_up_shexp.weight"),
@@ -5721,15 +5728,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
         static const bool logits_dump = std::getenv("STRATA_LOGITS_DUMP") != nullptr;
         const bool kqp_on = strata::core::kqp_cuda_active();
-        // Early head demand classification (STRATA_KQP_CUDA=1 / STRATA_KQP_R9700=1 / STRATA_KQP_STRIX=1):
-        // when sampling/penalties/bias require full logits, skip the bitplane argmax pass up front.
-        const bool kqp_demand_full = kqp_on && !batch_rec_ && head_sampling_ &&
-                                     ((!sampling_.greedy && sampling_.temperature > 0.0f) ||
-                                      hist_d_ != nullptr || sampling_.logit_bias != nullptr);
+        // Skip bit-plane argmax up front whenever a solo request requires full logits (temperature > 0, penalties,
+        // logit bias, or token mask), avoiding a wasted bit-plane pass followed by full native_mmvq materialization.
+        const bool demand_full = !batch_rec_ &&
+                                 ((tmask_ != nullptr && head_logits_ != nullptr && n_vocab_ > 0) ||
+                                  (head_sampling_ &&
+                                   ((!sampling_.greedy && sampling_.temperature > 0.0f) ||
+                                    hist_d_ != nullptr || sampling_.logit_bias != nullptr)));
         const bool bitplane_type_ok = head_ != nullptr &&
                                       (head_->type() == 8 || head_->type() == 14 ||
                                        (kqp_on && head_->type() == 13 && T >= 2) || T >= 4);
-        bool need_full_logits = logits_dump || kqp_demand_full;
+        bool need_full_logits = logits_dump || demand_full;
         if (!need_full_logits && strata::core::kqp_amd_head()) {
             auto sp_needs_logits = [](const strata::kernels::SamplerParams& s) {
                 const bool pen = s.penalty_last_n > 0 &&
@@ -6861,6 +6870,24 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (!pre) refresh_ar();
     // Layer splits keep their existing STRATA_SELECT_LONG choice on every stage.
     sel_long_ = select_graph(pos0, T, true);
+    // If a solo graph for T was previously captured with bit-plane argmax (e.g. warmup or greedy request)
+    // and this request needs full logits (sampled T>0, penalties, logit bias, or token mask), evict ONLY
+    // that cached entry so capture(T) records the direct full-logits head instead of paying for both heads.
+    if (!pre && !has_active_tree() && le_ == g.n_layers && head_ != nullptr && head_->bitplane() != nullptr) {
+        const bool req_full_logits = (tmask_ != nullptr && head_logits_ != nullptr && n_vocab_ > 0) ||
+                                     (head_sampling_ &&
+                                      ((!sampling_.greedy && sampling_.temperature > 0.0f) ||
+                                       hist_d_ != nullptr || sampling_.logit_bias != nullptr));
+        if (req_full_logits && bp_state_.solo.get(ar_off_, sel_long_, T)) {
+            cudaGraphExec_t& ex = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];
+            if (ex != nullptr) {
+                (void) cudaGraphExecDestroy(ex);
+                ex = nullptr;
+            }
+            (ar_off_ ? launched_nr_ : launched_)[sel_long_][T] = false;
+            bp_state_.clear_solo_entry(ar_off_, sel_long_, T);
+        }
+    }
     if (!capture(T, err)) return false;
     if (has_active_tree()) {
         if (!capture_commit_tree(err)) return false;
@@ -7292,6 +7319,49 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         return false;
     }
 #endif
+    const bool tmask_on = tmask_ != nullptr && head_logits_ != nullptr && n_vocab_ > 0;
+    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    const bool head_stage_here =
+#ifdef STRATA_WITH_LOOP
+        (cvis != nullptr ? cvis->head : (le_ == g.n_layers));
+#else
+        (le_ == g.n_layers);
+#endif
+    static const bool sampler_chain_on = [] {
+        const char* e = std::getenv("STRATA_SAMPLER_STREAM_CHAIN");
+        return !e || e[0] != '0';
+    }();
+    bool sampler_chained = false;
+    if (sampler_chain_on && head_stage_here && !tmask_on && !measure &&
+        head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+        // W4: stream-chain head sampling directly behind the verify graph on cs_ before the single stream sync,
+        // avoiding a second host-GPU round-trip sync bubble on every sampled decode window.
+        // Skip stream-chaining on the single first STRATA_SPEC_PROB window if d_spec_ is not allocated yet,
+        // so cudaMalloc never implicitly syncs the device while the verify graph is in flight.
+        const bool need_spec_alloc = sampled && spec_q_ != nullptr && spec_nq_ > 0 && T > 1 && T <= kVerifyMaxT && d_spec_ == nullptr;
+        if (!need_spec_alloc) {
+            ensure_full_logits(T, false);
+            ensure_head_logits(T, false);
+            SamplerParams sp = sampling_;
+            sp.counter = (uint64_t) pos0;
+            bool judged = false;
+            if (sampled && spec_q_ != nullptr && spec_nq_ > 0 && T > 1 && T <= kVerifyMaxT && d_spec_ != nullptr) {
+                const int nq = std::min(spec_nq_, T - 1);
+                int32_t* d_q = d_spec_ + kVerifyMaxT;
+                if (cudaMemcpyAsync(d_spec_, tokens + 1, (size_t) (T - 1) * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) ==
+                        cudaSuccess &&
+                    (nq == 0 || cudaMemcpyAsync(d_q, spec_q_, (size_t) nq * strata::core::kSpecQStride * sizeof(int32_t),
+                                                cudaMemcpyHostToDevice, cs_) == cudaSuccess))
+                    judged = sample_tokens_spec(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp,
+                                                d_spec_, d_q, nq, m_out_, cs_);
+            }
+            spec_q_ = nullptr;
+            spec_nq_ = 0;
+            if (judged) ++spec_windows;
+            else sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+            sampler_chained = true;
+        }
+    }
     trace_ev("SYNC", -1, -1, 0);
     const cudaError_t se = cudaStreamSynchronize(cs_);
     trace_ev("SYNCED", -1, -1, (int64_t) se);
@@ -7343,7 +7413,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // and is always rejected; the residual is drawn from the masked distribution).  Host-side for now: D2H the
     // mask's rows, set the outside tokens to kMaskedLogit, H2D them back - the row-0 dance of mask=1 widened.
     // tmask_ holds tmask_rows_ rows of tmask_words_ words (the MKN layout); row t is words + t * n_words.
-    const bool tmask_on = tmask_ != nullptr && head_logits_ != nullptr && n_vocab_ > 0;
     const int tmask_rows = tmask_on ? std::min(tmask_rows_ > 0 ? tmask_rows_ : 1, T) : 0;   // 2-arg call: 1 row
     if (tmask_on) {
         ensure_full_logits(T, false);
@@ -7367,8 +7436,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             return false;
         }
     }
-    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+    if (!sampler_chained && head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
         ensure_full_logits(T, false);
         ensure_head_logits(T, false);
         SamplerParams sp = sampling_;

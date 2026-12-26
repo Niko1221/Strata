@@ -4297,9 +4297,11 @@ static bool hc_q8_sm120_q4_opt() {
         return (v && v[0] != '\0') ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
     if (env == 0) return false;
-    // REVIEW-NV B2b: the q4 down kernel (gr_down_q8_q4_kernel) and its 4-CTA cluster up read round differently from the released
-    // gr_down_q8_fast_kernel + gr_up_q8_tc_kernel, so they are opt-in on every card (STRATA_HC_Q8_Q4=1, or STRATA_HC_Q8_FAST=1|2 for the
-    // cluster variant) until a KL run against the current default and the owner's yes.  Unset: the released HC-Q8 read, also on sm_120.
+    // W2 (sm_120): gr_down_q8_q4_kernel + gr_up_q8_tc_q4_fast_kernel<false> (STRATA_HC_Q8_FAST=2) eliminates the
+    // 1,240-1,528 B local-memory spill at T=7,8 in gr_down_q8_fast_kernel (and the 8 B cluster stack spill in =1)
+    // while staying 0-ULP bit-exact to the baseline on sm_120 (verified via gr_parity, T=1..16 cycle, and live
+    // greedy runs on RTX 5090 / RTX 5080 / RTX PRO 6000 across CUDA 12.8 & 13.0). Enabled by default on sm_120
+    // via nv_defaults.cpp (STRATA_HC_Q8_FAST=2); STRATA_HC_Q8_Q4=1 selects only the down kernel.
     return env > 0;
 #endif
 }

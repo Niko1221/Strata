@@ -70,9 +70,9 @@ int main() {
     const bool q4 = strata::core::q4_opt_enabled();
     const size_t q4n = q4 ? 2 : 0;
 #ifdef STRATA_Q4_OPT
-    const size_t kSm120Base = 20 + (q4 ? 7 : 0);
+    const size_t kSm120Base = 22 + (q4 ? 7 : 0);
 #else
-    const size_t kSm120Base = 20;
+    const size_t kSm120Base = 22;
 #endif
     // GB10 (12.1): unified 0.2.37 defaults
     {
@@ -135,6 +135,8 @@ int main() {
         CHECK(find(t, "STRATA_PLE_COPY_STREAM") && *find(t, "STRATA_PLE_COPY_STREAM") == "1");
         CHECK(find(t, "STRATA_PF_FUSED_KQ") && *find(t, "STRATA_PF_FUSED_KQ") == "1");
         CHECK(!find(t, "STRATA_HC_Q8"));
+        CHECK(find(t, "STRATA_HC_Q8_FAST") && *find(t, "STRATA_HC_Q8_FAST") == "2");
+        CHECK(find(t, "STRATA_MMVQ_WIDE_EXACT") && *find(t, "STRATA_MMVQ_WIDE_EXACT") == "1");
         CHECK(find(t, "STRATA_PREFILL_CPU_SHARE_NT") && *find(t, "STRATA_PREFILL_CPU_SHARE_NT") == "32");
         CHECK(find(t, "STRATA_PREFILL_NVFP4") && *find(t, "STRATA_PREFILL_NVFP4") == "w4a4");
         CHECK(!find(t, "STRATA_VERIFY_DEVICE_HITS") && !find(t, "STRATA_ADAPT_FETCH"));
@@ -305,11 +307,12 @@ int main() {
         CHECK(!sm75_tensor_core_card(nullptr));
         CHECK(!sm75_tensor_core_card(""));
         const auto t75 = nv_default_env(7, 5, false, 0, 0, true);
-        CHECK(t75.size() == 6);
+        CHECK(t75.size() == 7);
         CHECK(find(t75, "STRATA_BF16_TC") && *find(t75, "STRATA_BF16_TC") == "1");
         CHECK(find(t75, "STRATA_SELECT_SIMT") && *find(t75, "STRATA_SELECT_SIMT") == "1");
         CHECK(find(t75, "STRATA_PA_V2T") && *find(t75, "STRATA_PA_V2T") == "1");
         CHECK(find(t75, "STRATA_HMMA_GROUPED") && *find(t75, "STRATA_HMMA_GROUPED") == "1");
+        CHECK(find(t75, "STRATA_EXP_MODE") && *find(t75, "STRATA_EXP_MODE") == "8");
         CHECK(nv_default_env(7, 5, false, 0, 0, false).empty());
         CHECK(nv_default_env(7, 5, true, 0, 0, true).empty());
         put("STRATA_SM75_PERF", "0");
@@ -322,7 +325,7 @@ int main() {
         const auto p = nv_default_env(6, 0, false), q = nv_default_env(6, 0, true);
         CHECK(!p.empty() && !q.empty() && p.size() > q.size());
         CHECK(!find(a, "STRATA_PF_FUSED") && !find(p, "STRATA_PF_FUSED"));
-        CHECK(find(a, "STRATA_RTX30_Q4") && !find(b, "STRATA_RTX30_Q4"));
+        CHECK(!find(a, "STRATA_RTX30_Q4") && !find(b, "STRATA_RTX30_Q4"));
         CHECK(!find(a, "STRATA_ADAPT_NOWAIT"));
         CHECK(find(a, "STRATA_ADAPT_LAG") && *find(a, "STRATA_ADAPT_LAG") == "2");
         CHECK(find(a, "STRATA_GR_UP75") && *find(a, "STRATA_GR_UP75") == "1");
@@ -475,12 +478,12 @@ int main() {
         const size_t kSm120PleBase = kSm120Base + 14;  // +9 BW_BIG MXFP8/PDL + STRATA_PF_OWN_CHUNK + 4 #11014 0-ULP winners on > 16 GiB (32 GiB)
         unset("STRATA_DF_PLE");
         const auto t0 = nv_default_env(12, 0, false, 32ull << 30, 0);
-        CHECK(t0.size() == kSm120PleBase + 2 && !find(t0, "STRATA_DF_PLE") && !find(t0, "STRATA_PF_GDN_DOUBLE_STAGE") && find(t0, "STRATA_VHEAD_BITPLANE"));
+        CHECK(t0.size() == kSm120PleBase + 1 && !find(t0, "STRATA_DF_PLE") && !find(t0, "STRATA_PF_GDN_DOUBLE_STAGE") && !find(t0, "STRATA_VHEAD_BITPLANE"));
         const auto t128 = nv_default_env(12, 0, false, 32ull << 30, 12080);
-        CHECK(t128.size() == kSm120PleBase + 2 && !find(t128, "STRATA_DF_PLE") && !find(t128, "STRATA_PF_GDN_DOUBLE_STAGE") && find(t128, "STRATA_VHEAD_BITPLANE"));
+        CHECK(t128.size() == kSm120PleBase + 1 && !find(t128, "STRATA_DF_PLE") && !find(t128, "STRATA_PF_GDN_DOUBLE_STAGE") && !find(t128, "STRATA_VHEAD_BITPLANE"));
         const auto t130 = nv_default_env(12, 0, false, 32ull << 30, 13000);
-        CHECK(t130.size() == kSm120PleBase + 4 && find(t130, "STRATA_DF_PLE") && *find(t130, "STRATA_DF_PLE") == "1" &&
-              find(t130, "STRATA_PF_GDN_DOUBLE_STAGE") && *find(t130, "STRATA_PF_GDN_DOUBLE_STAGE") == "1");
+        CHECK(t130.size() == kSm120PleBase + 3 && find(t130, "STRATA_DF_PLE") && *find(t130, "STRATA_DF_PLE") == "1" &&
+              find(t130, "STRATA_PF_GDN_DOUBLE_STAGE") && *find(t130, "STRATA_PF_GDN_DOUBLE_STAGE") == "1" && !find(t130, "STRATA_VHEAD_BITPLANE"));
         const auto t121 = nv_default_env(12, 1, false, 128ull << 30, 13000);
         CHECK(!find(t121, "STRATA_DF_PLE"));
         put("STRATA_SM120_PERF", "0");
