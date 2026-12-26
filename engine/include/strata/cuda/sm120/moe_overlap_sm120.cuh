@@ -1007,7 +1007,11 @@ class OverlappedMoe {
         cudaStreamCaptureStatus status;
         const cudaGraphNode_t* deps = nullptr;
         std::size_t n = 0;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+        const cudaError_t e = cudaStreamGetCaptureInfo(s, &status, nullptr, nullptr, &deps, nullptr, &n);
+#else
         const cudaError_t e = cudaStreamGetCaptureInfo(s, &status, nullptr, nullptr, &deps, &n);
+#endif
         if (e != cudaSuccess) return e;
         if (status != cudaStreamCaptureStatusActive) return cudaErrorInvalidValue;  // layer() works in a capture only
         out->assign(deps, deps + n);
@@ -1022,7 +1026,11 @@ class OverlappedMoe {
         return cudaSuccess;
     }
     static cudaError_t set_tails(cudaStream_t s, std::vector<cudaGraphNode_t> nodes) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+        return cudaStreamUpdateCaptureDependencies(s, nodes.data(), nullptr, nodes.size(), cudaStreamSetCaptureDependencies);
+#else
         return cudaStreamUpdateCaptureDependencies(s, nodes.data(), nodes.size(), cudaStreamSetCaptureDependencies);
+#endif
     }
 
     cudaError_t pull(cudaStream_t s, const RequestList* list, int l, int part, bool pdl) const {
@@ -1113,7 +1121,11 @@ class OverlappedMoe {
         p.conditional.type = cudaGraphCondTypeIf;
         p.conditional.size = size;
         cudaGraphNode_t node;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+        if ((e = cudaGraphAddNode(&node, g, deps.data(), nullptr, deps.size(), &p)) != cudaSuccess) return e;
+#else
         if ((e = cudaGraphAddNode(&node, g, deps.data(), deps.size(), &p)) != cudaSuccess) return e;
+#endif
         *body = p.conditional.phGraph_out;
         return set_tails(s, {node});
     }
