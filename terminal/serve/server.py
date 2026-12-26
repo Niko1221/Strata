@@ -1767,6 +1767,12 @@ class StrataEngine:
                 keys += f" seed={seed}"
             for p in sampling.get("strata_hy4_images") or []:
                 keys += " image=" + muse_kind.encode_path(p)
+            k = top_logprobs(sampling)
+            if k is not None:
+                keys += f" logprobs={k}"
+                ids = allowed_ids(sampling)
+                if ids:
+                    keys += " allowed=" + ",".join(str(i) for i in ids)
             return keys
         if nemochonk:
             # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): the GEN keys it takes are temperature, top_p, top_k, min_p and seed (+ image=<path> per picture); the model's own sampling

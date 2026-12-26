@@ -60,6 +60,19 @@ void test_gen_and_bgen_commands() {
     assert(g.smp.penalties_active());
     assert(g.images.size() == 1u && g.images[0] == "images/a%20b.png");
     assert(g.ids == (std::vector<int32_t>{10, 20, 30}));
+    assert(g.smp.logprobs_k == -1 && g.smp.allowed_token_ids.empty());
+
+    // GEN with logprobs and allowed token IDs.
+    assert(parse_gen_command("GEN 8 logprobs=5 allowed=1,42,7 10,20", g, err));
+    assert(g.smp.logprobs_k == 5);
+    assert(g.smp.allowed_token_ids == (std::vector<int32_t>{1, 42, 7}));
+    assert(parse_gen_command("GEN 4 logprobs=0 10,20", g, err) && g.smp.logprobs_k == 0);
+    assert(parse_gen_command("GEN 4 logprobs=20 10,20", g, err) && g.smp.logprobs_k == 20);
+    assert(!parse_gen_command("GEN 4 logprobs=-1 10,20", g, err));
+    assert(!parse_gen_command("GEN 4 logprobs=21 10,20", g, err));
+    assert(!parse_gen_command("GEN 4 logprobs=abc 10,20", g, err));
+    assert(!parse_gen_command("GEN 4 allowed= 10,20", g, err));
+    assert(!parse_gen_command("GEN 4 allowed=1,-2 10,20", g, err));
 
     // Malformed GEN cases.
     assert(!parse_gen_command("GEN 0 1,2", g, err));

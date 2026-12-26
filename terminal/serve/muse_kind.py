@@ -100,7 +100,7 @@ def refuse(engine, req: dict) -> None:
     if getattr(engine, "muse_engine", False) is not True:
         return
     from serve.server_parts.core import top_logprobs
-    if top_logprobs(req) is not None:
+    if top_logprobs(req) is not None and str((getattr(engine, "info", None) or {}).get("logprobs")) != "1":
         raise ValueError(REFUSED["logprobs"])
     if req.get("logit_bias"):
         raise ValueError(REFUSED["logit_bias"])

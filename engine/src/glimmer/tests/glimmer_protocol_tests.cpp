@@ -197,6 +197,37 @@ void test_dflash_rollback_and_swa_ring_policy() {
     std::printf("[PASS] test_dflash_rollback_and_swa_ring_policy\n");
 }
 
+void test_format_lp_line() {
+    std::vector<int32_t> ord;
+    // Uniform 4-token logits -> exact log(1/4) = -1.386294
+    const float unif[4] = {2.0f, 2.0f, 2.0f, 2.0f};
+    const std::string lu = format_lp_line(unif, 4, 1, 2, {}, ord);
+    CHECK(lu.rfind("LP -1.386294 ", 0) == 0, "uniform chosen logprob must be -ln(4)");
+
+    // Distinct logits: token 2 highest (4.0), token 0 second (2.0), token 3 third (1.0), token 1 lowest (0.0).
+    const float logits[4] = {2.0f, 0.0f, 4.0f, 1.0f};
+    const std::string ltop = format_lp_line(logits, 4, 2, 2, {}, ord);
+    // Top-2 must list id 2 first, then id 0.
+    CHECK(ltop.find(" 2:") != std::string::npos && ltop.find(" 0:") != std::string::npos,
+          "top-2 must include ids 2 and 0");
+    CHECK(ltop.find(" 2:") < ltop.find(" 0:"), "top-K must be sorted descending");
+    CHECK(ltop.find(" 3:") == std::string::npos && ltop.find(" 1:") == std::string::npos,
+          "top-2 must omit lower-ranked ids");
+
+    // allowed list: excludes chosen token (2), ignores out-of-vocab id (99), preserves requested ids (1, 3).
+    const std::string lallow = format_lp_line(logits, 4, 2, 2, {2, 1, 99, 3}, ord);
+    CHECK(lallow.find(" 2:") == std::string::npos, "allowed must not repeat chosen token");
+    CHECK(lallow.find(" 1:") != std::string::npos && lallow.find(" 3:") != std::string::npos,
+          "allowed must include valid requested ids");
+    CHECK(lallow.find(" 99:") == std::string::npos, "allowed must skip out-of-vocab ids");
+
+    // Out-of-range chosen token -> LP nan.
+    CHECK(format_lp_line(logits, 4, -1, 2, {}, ord) == "LP nan", "negative token -> LP nan");
+    CHECK(format_lp_line(logits, 4, 4, 2, {}, ord) == "LP nan", "oob token -> LP nan");
+
+    std::printf("[PASS] test_format_lp_line\n");
+}
+
 } // namespace
 
 int main() {
@@ -204,6 +235,7 @@ int main() {
     test_image_hash_and_bf16();
     test_multimodal_plan_and_prefix_reuse();
     test_dflash_rollback_and_swa_ring_policy();
+    test_format_lp_line();
     if (g_fails > 0) {
         std::fprintf(stderr, "glimmer_protocol_tests FAILED (%d failures)\n", g_fails);
         return 1;
