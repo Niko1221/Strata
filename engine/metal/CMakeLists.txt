@@ -77,6 +77,10 @@ foreach(src ${STRATA_METAL_TESTS})
   if(t STREQUAL "prompt_v6_types_test")
     add_test(NAME prompt_v6_types COMMAND prompt_v6_types_test)
   endif()
+  # f16_auto_test: per-generation automatic STRATA_METAL_F16 selection (src/engine/f16_auto.h); plain logic, no device
+  if(t STREQUAL "f16_auto_test")
+    add_test(NAME f16_auto COMMAND f16_auto_test)
+  endif()
 endforeach()
 
 # tqp_parity: the TQP5/6/7 pair trellis against the agention fork's CPU reference, compiled straight out of

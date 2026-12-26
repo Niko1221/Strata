@@ -17,6 +17,7 @@
 #include "resource_path.h"
 #include "ref_quant.h"
 #include "arena_budget.h"
+#include "f16_auto.h"
 #include "prompt_v6_types.h"
 #include "ple_conv_kw.h"
 #include "stream.h"
@@ -210,13 +211,6 @@ bool g_f16_auto = false;
 bool metal_f16() {
     static const int mode = [] { const char* e = std::getenv("STRATA_METAL_F16"); return e == nullptr || *e == '\0' ? -1 : (std::string(e) == "1" ? 1 : 0); }();
     return mode == 1 || (mode < 0 && g_f16_auto);
-}
-bool f16_auto_for(const std::string& path, bool streaming) {
-    const size_t k = path.find_last_of("/\\");
-    std::string n = k == std::string::npos ? path : path.substr(k + 1);
-    for (char& c : n) c = (char) std::toupper((unsigned char) c);
-    if (streaming) return n.find("IQ4_XS") != std::string::npos;
-    return n.find("-IQ3_S-") != std::string::npos || n.find("-Q2_0-") != std::string::npos;
 }
 // the half plane a format reads: 0 raw, 1 x * 4^-(i % 4), 2 x * 2^-8 at odd i; -1 no fp16 decode
 int x16_kind(int ty) {
@@ -1228,7 +1222,8 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         }
     }
     stream_ = ExpertStream::wanted(f_, *cx_);
-    g_f16_auto = f16_auto_for(f_.path, stream_);   // STRATA_METAL_F16 unset: a resident IQ3_S / Q2_0 pack takes the fp16 decode windows
+    // STRATA_METAL_F16 unset: per-generation auto policy (M5: IQ3_S/Q2_0 resident + IQ4_XS streamed; M1-M4: K builds + IQ3_XXS too).
+    g_f16_auto = !sx_on_ && f16_auto_for(f_.path, stream_, m5_layout());
     if (stream_) {
         // the model does not fit: the dense weights are read into memory below, the experts stream from the SSD
         st_ = std::make_unique<ExpertStream>();
@@ -1578,9 +1573,9 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     last_norm_.assign((size_t) MAXT * strata::kernels::NG_HC_DIM, 0.0f);
     vhead_init();
     fq8_init();
-    std::fprintf(stderr, "strata metal: decode window on %s: %s %s (%.1f GB), %d cells, PLE %s, ready in %.0f ms\n",
+    std::fprintf(stderr, "strata metal: decode window on %s: %s %s (%.1f GB), %d cells, PLE %s%s, ready in %.0f ms\n",
                  cx_->device_name().c_str(), shard1.c_str(), stream_ ? "streamed from the SSD (experts)" : "wrapped",
-                 f_.file_bytes / 1e9, MAXC, ple_on_ ? "on" : "OFF", now_ms() - t0);
+                 f_.file_bytes / 1e9, MAXC, ple_on_ ? "on" : "OFF", metal_f16() ? ", f16 decode" : "", now_ms() - t0);
     return true;
 }
 
