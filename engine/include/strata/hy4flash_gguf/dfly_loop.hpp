@@ -4,6 +4,7 @@
 #include "strata/hy4flash_gguf/dfly_policy.hpp"
 #include "strata/hy4flash_gguf/forward.hpp"
 #include "strata/hy4flash_gguf/sampler.hpp"
+#include "strata/hy4flash_gguf/suffix_drafter.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -27,6 +28,8 @@ struct DflyStats {
                            ///< fallback, or kv = 0 by the window
     long fallbacks = 0;    ///< proposals that came back safe_fallback
     long kv0_chosen = 0;   ///< of `ar_steps`: k > 0 drafts were made and the window verified none
+    long suffix_proposed = 0;  ///< Plan 2 E2-E4: tokens proposed by zero-VRAM SuffixLookupDrafter
+    long suffix_accepted = 0;  ///< Plan 2 E2-E4: suffix-proposed tokens accepted losslessly
     std::vector<long> k_rounds;                ///< committed rounds by the kv they verified (0..kMaxK)
     std::vector<long> reach, hit;              ///< per draft position: compared, matched
     std::map<std::pair<int, int>, long> kr;    ///< (kv, r) of each counted round
@@ -41,6 +44,8 @@ struct DflyRuntime {
     DflyDrafter drafter;
     DflyCapture tail;      ///< one row, the prompt's last position
     DflyCapture win;       ///< up to kMaxK + 1 rows, a verify window
+    /// Plan 2 E2-E4: zero-VRAM suffix lookup drafter (works standalone or chained after DFly2.1).
+    SuffixLookupDrafter suffix;
     /// The confidence window's measured cost of a round minus its proposal, by kv. It describes the card, so
     /// requests share it.
     DflyWindowCosts verify_costs;
@@ -69,7 +74,13 @@ struct DflyRequest {
     bool device_logits = false;
     /// The final prompt row supplies the first token's logits.
     bool tail_last_row_only = false;
-    std::string draft_path;                                      ///< loaded and bound after the first prefill
+    std::string draft_path;                                      ///< loaded and bound after the first prefill (empty = standalone suffix-only E2)
+    /// Plan 2 E2-E4: enable zero-VRAM suffix lookup drafter (chained after DFly2.1 or standalone when draft_path is empty).
+    bool enable_suffix = false;
+    /// Plan 2 E3: max copy verify span (up to 32 tokens, verified in <= 8-row GPU graph chunks).
+    int suffix_copy_max = 16;
+    /// Plan 2 E4: optional predicted output tokens (e.g. OpenAI `prediction` field) seeded into suffix drafter.
+    const std::vector<int32_t>* prediction = nullptr;
     /// One committed token and the target logits row it was picked from (see `device_logits`). false: the
     /// caller wants to stop.
     std::function<bool(int32_t, const float*)> emit;

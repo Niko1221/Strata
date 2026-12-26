@@ -123,7 +123,7 @@ double DflyConfidenceGate::rate() const { return ms_ > 0.0 ? tok_ / ms_ : 0.0; }
 int DflyConfidenceGate::choose(const float* conf, int k) {
     k = std::clamp(k, 0, kDflyPolicySlots);
     const double lambda = rate();
-    if (k == 0 || !(lambda > 0.0)) return k;   // the request's first round verifies everything: it sets lambda
+    if (k == 0 || !(lambda > 0.0)) return std::min(k, std::max(1, c_.first_round_cap));   // first round sets lambda (small probe on offload cards, T2)
     const auto cost = [&](int kv) {
         return costs_ != nullptr ? costs_->estimate(c_.costs, kv) : c_.costs.cost_ratio[(std::size_t) kv];
     };
