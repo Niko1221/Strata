@@ -1554,6 +1554,7 @@ struct GlimmerEngine::Impl {
     CudaEventGuard ev_tap_done;
     CudaEventGuard ev_draft_out;
     CudaEventGuard ev_stage_h2d[2];
+    CudaEventGuard ev_pp_done[2];
     int stage_h2d_dev = -1;
     bool stage_h2d_pending = false;
 
@@ -2266,6 +2267,9 @@ struct GlimmerEngine::Impl {
                 ev_stage_h2d[0].create(0, cudaEventDisableTiming);
             }
             ev_stage_h2d[1].create(1, cudaEventDisableTiming);
+            const int td_ev = model.num_gpus - 1;
+            ev_pp_done[0].create(td_ev, cudaEventDisableTiming);
+            ev_pp_done[1].create(td_ev, cudaEventDisableTiming);
             GLIMMER_CUDA_CHECK(cudaSetDevice(0));
             h_stage_res.alloc(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
         }
@@ -3031,6 +3035,8 @@ struct GlimmerEngine::Impl {
         ev_draft_out.reset();
         ev_stage_h2d[0].reset();
         ev_stage_h2d[1].reset();
+        ev_pp_done[0].reset();
+        ev_pp_done[1].reset();
         stage_h2d_dev = -1;
         stage_h2d_pending = false;
         if (emb_table_registered && !model.tok_embd.data.empty()) {
@@ -8590,6 +8596,11 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     }
     bool prefill_argmax_ready = false;
     int32_t prefill_argmax_tok = 0;
+    const bool pp2_async_progress =
+        static_cast<bool>(on_prefill) && impl_->model.num_gpus == 2 && !prof;
+    bool pp_prev_pending = false;
+    int pp_prev_done = 0;
+    int pp_ev_slot = 0;
     for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt; off += chunk_cap) {
         const int chunk = std::min(chunk_cap, n_prompt - off);
         const bool is_last = (off + chunk == n_prompt);
@@ -8618,27 +8629,62 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
         pos += chunk;
         if (on_prefill) {
             const int td = impl_->model.num_gpus - 1;
-            GLIMMER_CUDA_CHECK(cudaSetDevice(td));
-            if (is_last && greedy_fast) {
-                // Piggyback the 4-byte argmax D2H onto the final chunk sync so we avoid a second WDDM round-trip.
-                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                    impl_->h_out_ids.get(), impl_->ws[td].argmax_ids,
-                    sizeof(int32_t), cudaMemcpyDeviceToHost, impl_->ws[td].stream));
-            }
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[td].stream));
-            if (is_last && greedy_fast) {
-                prefill_argmax_tok = impl_->h_out_ids.get()[0];
-                prefill_argmax_ready = true;
-            }
-            if (need_taps && impl_->model.draft_device != td && !is_last) {
-                GLIMMER_CUDA_CHECK(cudaSetDevice(impl_->model.draft_device));
-                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[impl_->model.draft_device].stream));
-            }
-            const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
-            if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
-                stats.pp_s = now_sec() - t_setup_done;
-                stats.wall_s = now_sec() - t_start;
-                return {};
+            const bool defer_sync = pp2_async_progress && !is_last &&
+                                    !(need_taps && impl_->model.draft_device != td);
+            if (defer_sync) {
+                // Keep 1 chunk in flight on GPU 1 so GPU 0 overlaps chunk k+1 while GPU 1 finishes chunk k.
+                GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+                GLIMMER_CUDA_CHECK(cudaEventRecord(
+                    impl_->ev_pp_done[pp_ev_slot].get(), impl_->ws[td].stream));
+                if (pp_prev_pending) {
+                    GLIMMER_CUDA_CHECK(cudaEventSynchronize(
+                        impl_->ev_pp_done[pp_ev_slot ^ 1].get()));
+                    const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
+                    if (!on_prefill(pp_prev_done, n_prompt, elapsed_ms)) {
+                        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[td].stream));
+                        stats.pp_s = now_sec() - t_setup_done;
+                        stats.wall_s = now_sec() - t_start;
+                        return {};
+                    }
+                }
+                pp_prev_pending = true;
+                pp_prev_done = off + chunk;
+                pp_ev_slot ^= 1;
+            } else {
+                GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+                if (pp_prev_pending) {
+                    GLIMMER_CUDA_CHECK(cudaEventSynchronize(
+                        impl_->ev_pp_done[pp_ev_slot ^ 1].get()));
+                    pp_prev_pending = false;
+                    const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
+                    if (!on_prefill(pp_prev_done, n_prompt, elapsed_ms)) {
+                        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[td].stream));
+                        stats.pp_s = now_sec() - t_setup_done;
+                        stats.wall_s = now_sec() - t_start;
+                        return {};
+                    }
+                }
+                if (is_last && greedy_fast) {
+                    // Piggyback the 4-byte argmax D2H onto the final chunk sync so we avoid a second WDDM round-trip.
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                        impl_->h_out_ids.get(), impl_->ws[td].argmax_ids,
+                        sizeof(int32_t), cudaMemcpyDeviceToHost, impl_->ws[td].stream));
+                }
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[td].stream));
+                if (is_last && greedy_fast) {
+                    prefill_argmax_tok = impl_->h_out_ids.get()[0];
+                    prefill_argmax_ready = true;
+                }
+                if (need_taps && impl_->model.draft_device != td && !is_last) {
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(impl_->model.draft_device));
+                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[impl_->model.draft_device].stream));
+                }
+                const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
+                if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
+                    stats.pp_s = now_sec() - t_setup_done;
+                    stats.wall_s = now_sec() - t_start;
+                    return {};
+                }
             }
         }
     }
