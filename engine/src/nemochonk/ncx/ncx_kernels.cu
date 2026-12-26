@@ -724,8 +724,55 @@ void set_bw_experts(bool on) {
     g_bw_x2 = std::getenv("NCX_BW_X2") ? std::atoi(std::getenv("NCX_BW_X2")) : 1;
 #endif
 }
+// Cleanroom GPU inverse of repack_mxfp4_w2_colmajor: converts [6 strips x 128 groups x 2176 B]
+// back to exact bit-for-bit standard row-major MXFP4 [768 x 2048 B nibbles | 768 x 128 B scales].
+// Keeps CPU host RAM column-major (2.57x AVX2 zero-skip) while GPU VRAM stays 100% native row-major
+// for peak k_w2q (__dp4a) and k_i8_w2 (m8n8k16 TC) speed. Cost: ~6 us per expert on TITAN RTX.
+__global__ void __launch_bounds__(128) k_unrepack_w2_col2row(const uint8_t* __restrict__ src_col,
+                                                             uint8_t* __restrict__ dst_row) {
+    const int rs = blockIdx.x >> 7;
+    const int b = blockIdx.x & 127;
+    const int tid = threadIdx.x;  // 0..127
+    const uint8_t* grp = src_col + (size_t)blockIdx.x * 2176u;
+
+    __shared__ __align__(16) uint8_t sm[2048];
+    *reinterpret_cast<uint4*>(sm + tid * 16) = *reinterpret_cast<const uint4*>(grp + tid * 16);
+    const uint8_t sc_val = grp[2048u + tid];
+    __syncthreads();
+
+    const int off = ((tid & 64) >> 1) | (tid & 31);
+    const int sh = (tid & 32) ? 4 : 0;
+    uint32_t w[4];
+    #pragma unroll
+    for (int wi = 0; wi < 4; ++wi) {
+        uint32_t pack = 0;
+        #pragma unroll
+        for (int bj = 0; bj < 4; ++bj) {
+            const int k2 = wi * 4 + bj;
+            const uint32_t lo = ((uint32_t)sm[(2 * k2) * 64 + off] >> sh) & 0x0Fu;
+            const uint32_t hi = ((uint32_t)sm[(2 * k2 + 1) * 64 + off] >> sh) & 0x0Fu;
+            pack |= (lo | (hi << 4)) << (8 * bj);
+        }
+        w[wi] = pack;
+    }
+    const int row = rs * 128 + tid;
+    *reinterpret_cast<uint4*>(dst_row + (size_t)row * 2048u + (size_t)b * 16u) = make_uint4(w[0], w[1], w[2], w[3]);
+    dst_row[(size_t)768u * 2048u + (size_t)row * 128u + (size_t)b] = sc_val;
+}
+
+__global__ void k_copy_w2_u4(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst) {
+    const uint4* s = reinterpret_cast<const uint4*>(src);
+    uint4* d = reinterpret_cast<uint4*>(dst);
+    constexpr int n = (6 * 128 * 2176) / 16;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) d[i] = s[i];
+}
+
 void set_expert_rows(int t) { g_cur_T = t; }
 void set_expert_shapes(int w1r, int w2p, int int8) { g_w1r = w1r; g_w2p = w2p; g_expert_int8 = int8; }
+void launch_unrepack_w2_col2row_inplace(uint8_t* w2_dev, uint8_t* w2_tmp, cudaStream_t st) {
+    k_unrepack_w2_col2row<<<768, 128, 0, st>>>(w2_dev, w2_tmp);
+    k_copy_w2_u4<<<256, 256, 0, st>>>(w2_tmp, w2_dev);
+}
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st) {
     sc.z = z;  // the latent transform now happens inside the w1 kernel (no separate launch)
 }
