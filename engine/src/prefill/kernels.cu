@@ -6465,6 +6465,272 @@ void gdn_recurrence_state_only(float* state, const float* h, const float* gate, 
     gdn_recurrence_impl(head && !serial ? 1 : 0, state, h, gate, beta, nullptr, nullptr, 0.0f, y, nullptr, T,
                         stream, 0, /*with_out=*/false);
 }
+// ---- STRATA_PF_PEER_GDN=1: Zero-intermediate key-head-split GDN prefill helpers (0-ULP bit-exact) ----
+namespace {
+constexpr int kGdnH_Supported = ((HK % 2) == 0 && (HV % 2) == 0 && C == (2 * HK + HV) * S && (HK / 2) > 0 && (HV / 2) > 0) ? 1 : 0;
+constexpr int kGdnH_HK = kGdnH_Supported ? (HK / 2) : 1;
+constexpr int kGdnH_HV = kGdnH_Supported ? (HV / 2) : 1;
+constexpr int kGdnH_C  = kGdnH_Supported ? (C / 2) : 1;
+constexpr int kGdnH_GRP = kGdnH_HK * S;
+
+__device__ __forceinline__ int gdn_orig_ch(int half, int ch) {
+    const int g = ch / kGdnH_GRP;
+    const int off = ch - g * kGdnH_GRP;
+    return (2 * g + half) * kGdnH_GRP + off;
+}
+__device__ __forceinline__ int gdn_orig_vh(int half, int h) {
+    const int g = h / kGdnH_HK;
+    const int off = h - g * kGdnH_HK;
+    return (2 * g + half) * kGdnH_HK + off;
+}
+
+__global__ void gdn_half_pack_state_kernel(const float* __restrict__ full, float* __restrict__ h0, float* __restrict__ h1) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    constexpr int tot = S * kGdnH_HV * S;
+    if (i >= tot) return;
+    const int col = i % S;
+    const int t = i / S;
+    const int lh = t % kGdnH_HV;
+    const int r = t / kGdnH_HV;
+    h0[i] = full[((size_t) r * HV + gdn_orig_vh(0, lh)) * S + col];
+    h1[i] = full[((size_t) r * HV + gdn_orig_vh(1, lh)) * S + col];
+}
+__global__ void gdn_half_unpack_state_kernel(const float* __restrict__ h0, const float* __restrict__ h1, float* __restrict__ full) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    constexpr int tot = S * kGdnH_HV * S;
+    if (i >= tot) return;
+    const int col = i % S;
+    const int t = i / S;
+    const int lh = t % kGdnH_HV;
+    const int r = t / kGdnH_HV;
+    full[((size_t) r * HV + gdn_orig_vh(0, lh)) * S + col] = h0[i];
+    full[((size_t) r * HV + gdn_orig_vh(1, lh)) * S + col] = h1[i];
+}
+__global__ void gdn_half_pack_conv_w_hist_kernel(const float* __restrict__ fh, const float* __restrict__ fw,
+                                                 float* __restrict__ h0, float* __restrict__ w0,
+                                                 float* __restrict__ h1, float* __restrict__ w1) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= kGdnH_C) return;
+    const int c0 = gdn_orig_ch(0, ch), c1 = gdn_orig_ch(1, ch);
+    for (int k = 0; k < 3; ++k) { h0[ch * 3 + k] = fh[c0 * 3 + k]; h1[ch * 3 + k] = fh[c1 * 3 + k]; }
+    for (int k = 0; k < 4; ++k) { w0[ch * 4 + k] = fw[c0 * 4 + k]; w1[ch * 4 + k] = fw[c1 * 4 + k]; }
+}
+__global__ void gdn_half_unpack_conv_hist_kernel(const float* __restrict__ h0, const float* __restrict__ h1,
+                                                 float* __restrict__ fh) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= kGdnH_C) return;
+    const int c0 = gdn_orig_ch(0, ch), c1 = gdn_orig_ch(1, ch);
+    for (int k = 0; k < 3; ++k) { fh[c0 * 3 + k] = h0[ch * 3 + k]; fh[c1 * 3 + k] = h1[ch * 3 + k]; }
+}
+__global__ void gdn_half_pack_gb_kernel(const float* __restrict__ g, const float* __restrict__ b,
+                                        float* __restrict__ g0, float* __restrict__ b0,
+                                        float* __restrict__ g1, float* __restrict__ b1, int64_t T) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * kGdnH_HV) return;
+    const int64_t t = i / kGdnH_HV;
+    const int lh = (int) (i - t * kGdnH_HV);
+    const int o0 = gdn_orig_vh(0, lh), o1 = gdn_orig_vh(1, lh);
+    g0[i] = g[t * HV + o0]; b0[i] = b[t * HV + o0];
+    g1[i] = g[t * HV + o1]; b1[i] = b[t * HV + o1];
+}
+__global__ void gdn_conv_tiled_half_kernel(const float* __restrict__ hist, const float* __restrict__ qkv,
+                                           const float* __restrict__ w, float* __restrict__ h, int64_t T) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= kGdnH_C) return;
+    const int64_t t0 = (int64_t) blockIdx.y * CONV_TILE;
+    if (t0 >= T) return;
+    const int64_t t1 = t0 + CONV_TILE < T ? t0 + CONV_TILE : T;
+    auto input = [&](int64_t t) -> float { return t >= 0 ? qkv[t * kGdnH_C + c] : hist[c * 3 + (int) (t + 3)]; };
+    float v0 = input(t0 - 3), v1 = input(t0 - 2), v2 = input(t0 - 1);
+    const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
+    for (int64_t t = t0; t < t1; ++t) {
+        const float x = qkv[t * kGdnH_C + c];
+        const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
+        h[t * kGdnH_C + c] = s / (1.0f + __expf(-s));
+        v0 = v1; v1 = v2; v2 = x;
+    }
+}
+__global__ void gdn_conv_hist_half_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int64_t T) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= kGdnH_C) return;
+    auto input = [&](int64_t t) -> float { return t >= 0 ? qkv[t * kGdnH_C + c] : hist[c * 3 + (int) (t + 3)]; };
+    const float v0 = input(T - 3), v1 = input(T - 2), v2 = input(T - 1);
+    hist[c * 3] = v0; hist[c * 3 + 1] = v1; hist[c * 3 + 2] = v2;
+}
+__global__ void gdn_l2_half_kernel(float* __restrict__ h, float eps) {
+    __shared__ float wsum[4];
+    const int head = blockIdx.x;
+    const int64_t t = blockIdx.y;
+    const int i = threadIdx.x;
+    float* x = h + t * kGdnH_C + head * S;
+    const float v = x[i];
+    float sp = warp_sum(v * v);
+    if ((i & 31) == 0) wsum[i >> 5] = sp;
+    __syncthreads();
+    const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+    x[i] = v * rsqrtf(ss + eps);
+}
+__global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_half_kernel(float* __restrict__ state,
+                                                                           const float* __restrict__ h,
+                                                                           const float* __restrict__ gate,
+                                                                           const float* __restrict__ beta,
+                                                                           float* __restrict__ oc_out, int64_t T) {
+    constexpr int NT = CB * RG, LPT = S / NT;
+    __shared__ float sk[S], sq[S], red[RG][CB];
+    const int head = blockIdx.x / NCB, cb = blockIdx.x % NCB;
+    const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
+    const int qh = head % kGdnH_HK;
+    float s[RPG];
+    float* base = state + ((size_t) (rg * RPG) * kGdnH_HV + head) * S + col;
+    const size_t rs = (size_t) kGdnH_HV * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * rs];
+    float nq[LPT], nk[LPT], nv = 0.0f, ng = 0.0f, nb = 0.0f;
+    auto fetch = [&](int64_t t) {
+        const float* ht = h + t * kGdnH_C;
+#pragma unroll
+        for (int u = 0; u < LPT; ++u) {
+            nq[u] = ht[qh * S + tid + u * NT];
+            nk[u] = ht[kGdnH_HK * S + qh * S + tid + u * NT];
+        }
+        nv = ht[2 * kGdnH_HK * S + head * S + col];
+        ng = gate[t * kGdnH_HV + head];
+        nb = beta[t * kGdnH_HV + head];
+    };
+    if (T > 0) fetch(0);
+    for (int64_t t = 0; t < T; ++t) {
+        float cq[LPT], ck[LPT];
+#pragma unroll
+        for (int u = 0; u < LPT; ++u) { cq[u] = nq[u]; ck[u] = nk[u]; }
+        const float cv = nv, cg = ng, cbt = nb;
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < LPT; ++u) { sq[tid + u * NT] = cq[u]; sk[tid + u * NT] = ck[u]; }
+        __syncthreads();
+        if (t + 1 < T) fetch(t + 1);
+        const float g = __expf(cg);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+        red[rg][c] = kv;
+        __syncthreads();
+        const float kv_col = red[0][c] + red[1][c] + red[2][c] + red[3][c];
+        const float delta = (cv - g * kv_col) * cbt;
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[rg * RPG + r], o);
+        }
+        __syncthreads();
+        red[rg][c] = o;
+        __syncthreads();
+        if (rg == 0) oc_out[t * kGdnH_HV * S + head * S + col] = (red[0][c] + red[1][c] + red[2][c] + red[3][c]) * rsqrtf((float) S);
+    }
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];
+}
+__global__ void __launch_bounds__(S) gdn_out_norm_half_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
+                                                              float eps, const float* __restrict__ y,
+                                                              uint16_t* __restrict__ y16) {
+    __shared__ float wsum[4];
+    const int64_t t = blockIdx.x;
+    const int head = blockIdx.y, col = threadIdx.x;
+    const size_t at = (size_t) t * kGdnH_HV * S + (size_t) head * S + col;
+    const float oc = y[at];
+    float sp = warp_sum(oc * oc);
+    if ((col & 31) == 0) wsum[col >> 5] = sp;
+    __syncthreads();
+    const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+    const float v = oc * rsqrtf(ss / (float) S + eps) * gamma[col] * sigm(z[at]);
+    y16[at] = hf(v);
+}
+__global__ void gdn_half_merge_y16_kernel(const uint16_t* __restrict__ y0, const uint16_t* __restrict__ y1,
+                                          uint16_t* __restrict__ full, int64_t T, int64_t ld16) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    constexpr int64_t zv_h = (int64_t) kGdnH_HV * S;
+    if (i >= T * zv_h) return;
+    const int64_t t = i / zv_h;
+    const int64_t rem = i - t * zv_h;
+    const int lh = (int) (rem / S);
+    const int col = (int) (rem - (int64_t) lh * S);
+    full[t * ld16 + (int64_t) gdn_orig_vh(0, lh) * S + col] = y0[i];
+    full[t * ld16 + (int64_t) gdn_orig_vh(1, lh) * S + col] = y1[i];
+}
+}  // namespace
+
+bool gdn_half_supported() { return kGdnH_Supported != 0; }
+void gdn_half_pack_state(const float* full_state, float* half0, float* half1, void* stream) {
+    if constexpr (kGdnH_Supported) {
+        constexpr int tot = S * kGdnH_HV * S;
+        gdn_half_pack_state_kernel<<<(tot + 255) / 256, 256, 0, (cudaStream_t) stream>>>(full_state, half0, half1);
+        check("gdn_half_pack_state");
+    }
+}
+void gdn_half_unpack_state(const float* half0, const float* half1, float* full_state, void* stream) {
+    if constexpr (kGdnH_Supported) {
+        constexpr int tot = S * kGdnH_HV * S;
+        gdn_half_unpack_state_kernel<<<(tot + 255) / 256, 256, 0, (cudaStream_t) stream>>>(half0, half1, full_state);
+        check("gdn_half_unpack_state");
+    }
+}
+void gdn_half_pack_conv_w_hist(const float* full_hist, const float* full_w,
+                               float* hist0, float* w0, float* hist1, float* w1, void* stream) {
+    if constexpr (kGdnH_Supported) {
+        gdn_half_pack_conv_w_hist_kernel<<<(kGdnH_C + 127) / 128, 128, 0, (cudaStream_t) stream>>>(
+            full_hist, full_w, hist0, w0, hist1, w1);
+        check("gdn_half_pack_conv_w_hist");
+    }
+}
+void gdn_half_unpack_conv_hist(const float* hist0, const float* hist1, float* full_hist, void* stream) {
+    if constexpr (kGdnH_Supported) {
+        gdn_half_unpack_conv_hist_kernel<<<(kGdnH_C + 127) / 128, 128, 0, (cudaStream_t) stream>>>(hist0, hist1, full_hist);
+        check("gdn_half_unpack_conv_hist");
+    }
+}
+void gdn_half_pack_gb(const float* gate, const float* beta,
+                      float* g0, float* b0, float* g1, float* b1, int64_t T, void* stream) {
+    if constexpr (kGdnH_Supported) {
+        if (T <= 0) return;
+        const int64_t n = T * kGdnH_HV;
+        gdn_half_pack_gb_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(gate, beta, g0, b0, g1, b1, T);
+        check("gdn_half_pack_gb");
+    }
+}
+void gdn_conv_half(float* hist_h, const float* qkv_h, const float* w_h, float* hbuf_h,
+                   int64_t T, float eps, void* stream) {
+    if constexpr (kGdnH_Supported) {
+        if (T <= 0) return;
+        gdn_conv_tiled_half_kernel<<<dim3(kGdnH_C / 128, (unsigned) ((T + CONV_TILE - 1) / CONV_TILE)), 128, 0, (cudaStream_t) stream>>>(
+            hist_h, qkv_h, w_h, hbuf_h, T);
+        gdn_conv_hist_half_kernel<<<kGdnH_C / 128, 128, 0, (cudaStream_t) stream>>>(hist_h, qkv_h, T);
+        gdn_l2_half_kernel<<<dim3(2 * kGdnH_HK, (unsigned) T), S, 0, (cudaStream_t) stream>>>(hbuf_h, eps);
+        check("gdn_conv_half");
+    }
+}
+void gdn_rec_out_half(float* state_h, const float* hbuf_h, const float* gate_h, const float* beta_h,
+                      const float* z_h, const float* gamma, float eps,
+                      float* y_h_f32, uint16_t* y16_h, int64_t T, void* stream) {
+    if constexpr (kGdnH_Supported) {
+        if (T <= 0) return;
+        gdn_rec_cols_pipe_half_kernel<<<kGdnH_HV * NCB, dim3(CB, RG), 0, (cudaStream_t) stream>>>(
+            state_h, hbuf_h, gate_h, beta_h, y_h_f32, T);
+        gdn_out_norm_half_kernel<<<dim3((unsigned) T, kGdnH_HV), S, 0, (cudaStream_t) stream>>>(
+            z_h, gamma, eps, y_h_f32, y16_h);
+        check("gdn_rec_out_half");
+    }
+}
+void gdn_half_merge_y16(const uint16_t* y16_0, const uint16_t* y16_1, uint16_t* y16_full,
+                        int64_t T, int64_t ld16, void* stream) {
+    if constexpr (kGdnH_Supported) {
+        if (T <= 0) return;
+        const int64_t n = T * (int64_t) kGdnH_HV * S;
+        gdn_half_merge_y16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            y16_0, y16_1, y16_full, T, ld16);
+        check("gdn_half_merge_y16");
+    }
+}
+
 void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream, int64_t ld) {
     const int64_t stride = ld > 0 ? ld : n_expert;
     if (n_expert == 512)

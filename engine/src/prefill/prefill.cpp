@@ -986,6 +986,20 @@ inline bool pf_peer_combine_write_on() {
     }();
     return v;
 }
+inline bool pf_peer_gdn_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_PF_PEER_GDN");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return v;
+}
+inline int64_t pf_peer_gdn_min_t() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("STRATA_PF_PEER_GDN_MIN_T");
+        return (e != nullptr && e[0] != '\0') ? std::max<int64_t>(32, std::atoll(e)) : (int64_t) 256;
+    }();
+    return v;
+}
 inline bool fused_ring_impl(bool allow_mxf) {
     if (const int ov = strata::prefill::pf_fused_override().load(std::memory_order_relaxed); ov == 0 || ov == strata::prefill::kPfFusedKernelsOnly)
         return false;   // the small-card prompt path decided on MMQ's layout
@@ -1817,6 +1831,18 @@ struct PeerPrefill {
     int32_t* attn_pt = nullptr;
     cudaEvent_t ev_attn_sel = nullptr;      // created on PRIMARY device
     int64_t attn_launches = 0;
+    // STRATA_PF_PEER_GDN=1: zero-intermediate bulk-DMA key-head-split GDN prefill
+    bool gdn_on = false;
+    size_t tp_y_bytes = 0;
+    float* gdn_z = nullptr;         // peer [T_max, ZV/2]
+    float* gdn_gb = nullptr;        // peer [2 * T_max * HV/2] (g1 then b1)
+    float* gdn_state = nullptr;     // peer [S * HV/2 * S]
+    float* gdn_hist = nullptr;      // peer [3 * C/2]
+    float* gdn_cw = nullptr;        // peer [4 * C/2]
+    float* gdn_wnm = nullptr;       // peer [S]
+    float* pri_gdn_buf = nullptr;   // primary staging (owned on primary!)
+    cudaEvent_t ev_gdn_gb = nullptr;// created on PRIMARY device
+    int64_t gdn_launches = 0;
     std::vector<const float*> had_sh;
     std::vector<void*> owned;
     int64_t layers = 0, experts = 0, rows = 0, over_cap = 0;   // stats
@@ -1846,6 +1872,8 @@ struct PeerPrefill {
         if (s_out) cudaStreamDestroy(s_out);
         if (s) cudaStreamDestroy(s);
         cudaSetDevice(prev);
+        if (pri_gdn_buf) cudaFree(pri_gdn_buf);
+        if (ev_gdn_gb) cudaEventDestroy(ev_gdn_gb);
         if (ev_attn_sel) cudaEventDestroy(ev_attn_sel);
         if (ev_tp_in) cudaEventDestroy(ev_tp_in);
         if (ev_in) cudaEventDestroy(ev_in);
@@ -4482,16 +4510,18 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
             return false;
         }
     }
-    if (ok && (pf_peer_tp_on() || pf_peer_attn_on()) && pp->p2p) {
+    if (ok && (pf_peer_tp_on() || pf_peer_attn_on() || pf_peer_gdn_on()) && pp->p2p) {
         const bool want_tp = pf_peer_tp_on();
         const bool want_attn = pf_peer_attn_on();
+        const bool want_gdn = pf_peer_gdn_on() && strata::prefill::gdn_half_supported();
+        const bool want_gemm = want_tp || want_gdn;
         const int64_t gse = pf_gemm_scratch_elems();
         int64_t t_cap = std::min<int64_t>((m.T_max * 6 + 9) / 10, 5120);
         t_cap = std::max<int64_t>(16, ((t_cap + 15) / 16) * 16);
         const int64_t max_k = std::max<int64_t>({D, (int64_t) kQW, ZV, N});
         const int64_t max_n = std::max<int64_t>({C, (int64_t) kQFull, D, N});
-        const size_t tp_gs_bytes = want_tp ? (size_t) gse * sizeof(uint16_t) : 0;
-        const size_t tp_ws_bytes = want_tp ? (size_t) GEMM_WS : 0;
+        const size_t tp_gs_bytes = want_gemm ? (size_t) gse * sizeof(uint16_t) : 0;
+        const size_t tp_ws_bytes = want_gemm ? (size_t) GEMM_WS : 0;
         const size_t tp_x_bytes = (size_t) t_cap * (size_t) max_k * sizeof(uint16_t);
         const size_t tp_y_bytes = (size_t) t_cap * (size_t) max_n * sizeof(float);
         const size_t need_bytes = tp_gs_bytes + tp_ws_bytes + tp_x_bytes + 2 * tp_y_bytes;
@@ -4514,8 +4544,8 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
                 (void) cudaGetLastError();
                 tp_ok = false;
             }
-            uint16_t* gs = want_tp ? (uint16_t*) tp_take(tp_gs_bytes) : nullptr;
-            void* ws = want_tp ? tp_take(tp_ws_bytes) : nullptr;
+            uint16_t* gs = want_gemm ? (uint16_t*) tp_take(tp_gs_bytes) : nullptr;
+            void* ws = want_gemm ? tp_take(tp_ws_bytes) : nullptr;
             uint16_t* tx = (uint16_t*) tp_take(tp_x_bytes);
             float* ty0 = (float*) tp_take(tp_y_bytes);
             float* ty1 = (float*) tp_take(tp_y_bytes);
@@ -4530,7 +4560,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
             }
             std::unique_ptr<Gemm> tgm;
             std::string tp_err;
-            if (tp_ok && want_tp) {
+            if (tp_ok && want_gemm) {
                 tgm = std::make_unique<Gemm>();
                 if (tgm->init_external(pp->s, gs, gse, ws, GEMM_WS, tp_err)) {
                     tgm->set_f16_io(m.f16_io);
@@ -4548,7 +4578,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
                 cudaSetDevice(pp->dev);
             }
             if (tp_ok) {
-                if (want_tp) warm_gemm_libraries(pp->dev);
+                if (want_gemm) warm_gemm_libraries(pp->dev);
                 for (void* p : tp_allocs) pp->owned.push_back(p);
                 pp->tp_gs = gs;
                 pp->tp_ws = ws;
@@ -4556,6 +4586,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
                 pp->tp_y[0] = ty0;
                 pp->tp_y[1] = ty1;
                 pp->tp_x_bytes = tp_x_bytes;
+                pp->tp_y_bytes = tp_y_bytes;
                 pp->ev_tp_y_ready[0] = yr0;
                 pp->ev_tp_y_ready[1] = yr1;
                 pp->ev_tp_y_free[0] = yf0;
@@ -4565,13 +4596,82 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
                 pp->tp_t_cap = t_cap;
                 pp->tp_max_k = max_k;
                 pp->tp_max_n = max_n;
+                if (want_gemm) pp->tp_gemm = std::move(tgm);
                 if (want_tp) {
-                    pp->tp_gemm = std::move(tgm);
                     pp->tp_on = true;
                     std::fprintf(stderr, "strata prefill: STRATA_PF_PEER_TP=1 on peer GPU %d (frac %.2f, min_t %lld, t_cap %lld, "
                                          "sh %d, hc %d, %zu MiB)\n",
                                  pp->dev, pf_peer_tp_frac(), (long long) pf_peer_tp_min_t(), (long long) t_cap,
                                  pf_peer_tp_sh() ? 1 : 0, pf_peer_tp_hc() ? 1 : 0, need_bytes >> 20);
+                }
+                if (want_gdn) {
+                    constexpr int64_t gdn_S = strata::core::kCompiledGeometry.ssm_state_size;
+                    constexpr int64_t gdn_HV_h = HV / 2;
+                    constexpr int64_t gdn_C_h = C / 2;
+                    constexpr int64_t gdn_ZV_h = gdn_HV_h * gdn_S;
+                    const size_t z_b = (size_t) m.T_max * (size_t) gdn_ZV_h * sizeof(float);
+                    const size_t gb_b = 2 * (size_t) m.T_max * (size_t) gdn_HV_h * sizeof(float);
+                    const size_t st_b = (size_t) gdn_S * (size_t) gdn_HV_h * (size_t) gdn_S * sizeof(float);
+                    const size_t hs_b = 3 * (size_t) gdn_C_h * sizeof(float);
+                    const size_t cw_b = 4 * (size_t) gdn_C_h * sizeof(float);
+                    const size_t nm_b = (size_t) gdn_S * sizeof(float);
+                    const size_t peer_gdn_need = z_b + gb_b + st_b + hs_b + cw_b + nm_b;
+                    const size_t pri_gdn_need = 2 * (st_b + hs_b + cw_b + gb_b);
+                    size_t gfb = 0, gtb = 0;
+                    if (tp_y_bytes >= (size_t) m.T_max * (size_t) gdn_C_h * sizeof(float) &&
+                        tp_x_bytes >= (size_t) m.T_max * (size_t) std::max<int64_t>(N, gdn_ZV_h) * sizeof(uint16_t) &&
+                        cudaMemGetInfo(&gfb, &gtb) == cudaSuccess && gfb > peer_gdn_need + (1024ull << 20)) {
+                        bool gok = true;
+                        std::vector<void*> gallocs;
+                        auto gtake = [&](size_t bytes) -> void* {
+                            if (!gok) return nullptr;
+                            void* p = nullptr;
+                            if (cudaMalloc(&p, bytes) != cudaSuccess) { (void) cudaGetLastError(); gok = false; return nullptr; }
+                            gallocs.push_back(p);
+                            return p;
+                        };
+                        float* gz = (float*) gtake(z_b);
+                        float* ggb = (float*) gtake(gb_b);
+                        float* gst = (float*) gtake(st_b);
+                        float* ghs = (float*) gtake(hs_b);
+                        float* gcw = (float*) gtake(cw_b);
+                        float* gnm = (float*) gtake(nm_b);
+                        float* pbuf = nullptr;
+                        cudaEvent_t ev_gb = nullptr;
+                        if (gok) {
+                            cudaSetDevice(prev);
+                            if (cudaMalloc((void**) &pbuf, pri_gdn_need) != cudaSuccess ||
+                                cudaEventCreateWithFlags(&ev_gb, cudaEventDisableTiming) != cudaSuccess) {
+                                (void) cudaGetLastError();
+                                if (pbuf) cudaFree(pbuf);
+                                if (ev_gb) cudaEventDestroy(ev_gb);
+                                pbuf = nullptr; ev_gb = nullptr;
+                                gok = false;
+                            }
+                            cudaSetDevice(pp->dev);
+                        }
+                        if (gok) {
+                            for (void* p : gallocs) pp->owned.push_back(p);
+                            pp->gdn_z = gz;
+                            pp->gdn_gb = ggb;
+                            pp->gdn_state = gst;
+                            pp->gdn_hist = ghs;
+                            pp->gdn_cw = gcw;
+                            pp->gdn_wnm = gnm;
+                            pp->pri_gdn_buf = pbuf;
+                            pp->ev_gdn_gb = ev_gb;
+                            pp->gdn_on = true;
+                            std::fprintf(stderr, "strata prefill: STRATA_PF_PEER_GDN=1 on peer GPU %d (min_t %lld, peer %zu MiB, pri %zu MiB)\n",
+                                         pp->dev, (long long) pf_peer_gdn_min_t(), peer_gdn_need >> 20, pri_gdn_need >> 20);
+                        } else {
+                            for (void* p : gallocs) cudaFree(p);
+                            std::fprintf(stderr, "strata prefill: STRATA_PF_PEER_GDN=1 disabled on peer GPU %d (allocation failed)\n", pp->dev);
+                        }
+                    } else {
+                        std::fprintf(stderr, "strata prefill: STRATA_PF_PEER_GDN=1 skipped on peer GPU %d (need %zu MiB + 1024 MiB margin, "
+                                             "have %zu MiB free, tp_y %zu MiB, tp_x %zu MiB)\n",
+                                     pp->dev, peer_gdn_need >> 20, gfb >> 20, tp_y_bytes >> 20, tp_x_bytes >> 20);
+                    }
                 }
                 if (want_attn) {
                     const auto qs = strata::kernels::qsa_real_shapes();
@@ -5286,8 +5386,8 @@ struct PfTimer {
     }
 };
 // multi-GPU: the peer's own timeline (STRATA_PREFILL_TIMING): marks on the peer stream, folded with the primary's
-enum PePhase { kPeIdle, kPeMoeIn, kPeMoeGemm, kPeMoeOut, kPeTpGemm, kPeTpAttn, kPeCount };
-const char* const kPeNames[kPeCount] = {"idle", "moe in", "moe gemm", "moe out", "tp dense", "tp attn"};
+enum PePhase { kPeIdle, kPeMoeIn, kPeMoeGemm, kPeMoeOut, kPeTpGemm, kPeTpAttn, kPeTpGdn, kPeCount };
+const char* const kPeNames[kPeCount] = {"idle", "moe in", "moe gemm", "moe out", "tp dense", "tp attn", "tp gdn"};
 struct PeTimer {
     bool on = std::getenv("STRATA_PREFILL_TIMING") != nullptr;
     int dev = -1;
@@ -5626,7 +5726,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     };
     bool tp_pending = false;
     auto tp_wait = [&]() {
-        if (!tp_pending || !m.pp || (!m.pp->tp_on && !m.pp->attn_on)) return;
+        if (!tp_pending || !m.pp || (!m.pp->tp_on && !m.pp->attn_on && !m.pp->gdn_on)) return;
         cudaStreamWaitEvent(m.cs, m.pp->ev_tp_done, 0);
         tp_pending = false;
     };
@@ -7197,9 +7297,132 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                 wg->native_type, wg->native_data, m.qkv, T, C, ZV, N);
                     }
 #endif
-                    bool gdn_in_tp = false;
+                    // STRATA_PF_PEER_GDN=1: zero-intermediate key-head-split GDN prefill (Primary: qh 0..7, Peer: qh 8..15).
+                    bool gdn_peer_done = false;
                     const int64_t gdn_c = g.ssm_conv_channels;
-                    if (!qkvz_cat_done && !qkv_is_bf16 && !z_is_bf16 &&
+                    if (m.pp && m.pp->gdn_on && T >= pf_peer_gdn_min_t() && T <= m.T_max &&
+                        !kva_state_only && !qkvz_cat_done && !qkv_is_bf16 && !z_is_bf16 &&
+                        wqkv->native_data && wg->native_data &&
+                        wqkv->ne0 == N && wqkv->ne1 == gdn_c && wg->ne0 == N && wg->ne1 == ZV &&
+                        (wqkv->native_bytes % (uint64_t) gdn_c == 0) &&
+                        (wg->native_bytes % (uint64_t) ZV == 0) &&
+                        m.mixed_h != nullptr &&
+#ifdef STRATA_WITH_LOOP
+                        !loop_on &&
+#endif
+                        !(std::getenv("STRATA_GDN_TC75") && std::atoi(std::getenv("STRATA_GDN_TC75")) != 0)) {
+                        PeerPrefill& P = *m.pp;
+                        constexpr int64_t gdn_S = strata::core::kCompiledGeometry.ssm_state_size;
+                        constexpr int64_t gdn_HK_h = strata::core::kCompiledGeometry.ssm_k_heads / 2;
+                        constexpr int64_t gdn_HV_h = HV / 2;
+                        constexpr int64_t gdn_C_h = strata::core::kCompiledGeometry.ssm_conv_channels / 2;
+                        constexpr int64_t gdn_ZV_h = gdn_HV_h * gdn_S;
+                        constexpr int64_t kGrp = gdn_HK_h * gdn_S;
+                        const size_t st_e = (size_t) gdn_S * (size_t) gdn_HV_h * (size_t) gdn_S;
+                        const size_t hs_e = 3 * (size_t) gdn_C_h;
+                        const size_t cw_e = 4 * (size_t) gdn_C_h;
+                        const size_t gb_e = (size_t) m.T_max * (size_t) gdn_HV_h;
+                        const size_t gb_cur_b = (size_t) T * (size_t) gdn_HV_h * sizeof(float);
+                        float* p_st0 = P.pri_gdn_buf;
+                        float* p_st1 = p_st0 + st_e;
+                        float* p_hs0 = p_st1 + st_e;
+                        float* p_hs1 = p_hs0 + hs_e;
+                        float* p_cw0 = p_hs1 + hs_e;
+                        float* p_cw1 = p_cw0 + cw_e;
+                        float* p_g0  = p_cw1 + cw_e;
+                        float* p_b0  = p_g0 + gb_e;
+                        float* p_g1  = p_b0 + gb_e;
+                        float* p_b1  = p_g1 + gb_e;
+                        const size_t qkv_rb = (size_t) (wqkv->native_bytes / (uint64_t) gdn_c);
+                        const size_t z_rb = (size_t) (wg->native_bytes / (uint64_t) ZV);
+                        const uint8_t* wqkv_b = static_cast<const uint8_t*>(wqkv->native_data);
+                        const uint8_t* wg_b = static_cast<const uint8_t*>(wg->native_data);
+                        if (tp_pending) tp_wait();
+                        // 1. Primary packs state, conv_hist, conv_w into Half 0 & Half 1; signals Peer immediately
+                        gdn_half_pack_state(state, p_st0, p_st1, m.cs);
+                        gdn_half_pack_conv_w_hist(conv, (const float*) wc->data, p_hs0, p_cw0, p_hs1, p_cw1, m.cs);
+                        cudaEventRecord(P.ev_tp_in, m.cs);
+                        // 2. Peer pulls mixed_h (16 MiB) + state1 (1 MiB) + hist1/cw1/wnm, runs 6 half-GEMMs + conv_half
+                        {
+                            const core::OnDevice od(P.dev);
+                            cudaStreamWaitEvent(P.s, P.ev_tp_in, 0);
+                            for (int b = 0; b < 2; ++b) {
+                                if (P.tp_y_live[b]) { cudaStreamWaitEvent(P.s, P.ev_tp_y_free[b], 0); P.tp_y_live[b] = false; }
+                            }
+                            pe.mark(kPeTpGdn, P.s);
+                            cudaMemcpyPeerAsync(P.tp_x, P.dev, m.mixed_h, m.device,
+                                                (size_t) T * (size_t) N * sizeof(uint16_t), P.s);
+                            cudaMemcpyPeerAsync(P.gdn_state, P.dev, p_st1, m.device, st_e * sizeof(float), P.s);
+                            cudaMemcpyPeerAsync(P.gdn_hist, P.dev, p_hs1, m.device, hs_e * sizeof(float), P.s);
+                            cudaMemcpyPeerAsync(P.gdn_cw, P.dev, p_cw1, m.device, cw_e * sizeof(float), P.s);
+                            cudaMemcpyPeerAsync(P.gdn_wnm, P.dev, (const float*) wnm->data, m.device, (size_t) gdn_S * sizeof(float), P.s);
+                            for (int gi_s = 0; gi_s < 4; ++gi_s) {
+                                P.tp_gemm->native(P.tp_x, wqkv->native_type,
+                                                  wqkv_b + (size_t) (2 * gi_s + 1) * (size_t) kGrp * qkv_rb,
+                                                  P.tp_y[0] + (size_t) gi_s * (size_t) kGrp,
+                                                  T, kGrp, N, gdn_C_h, 0.0f, 0, nullptr);
+                            }
+                            for (int gi_s = 0; gi_s < 2; ++gi_s) {
+                                P.tp_gemm->native(P.tp_x, wg->native_type,
+                                                  wg_b + (size_t) (2 * gi_s + 1) * (size_t) kGrp * z_rb,
+                                                  P.gdn_z + (size_t) gi_s * (size_t) kGrp,
+                                                  T, kGrp, N, gdn_ZV_h, 0.0f, 0, nullptr);
+                            }
+                            gdn_conv_half(P.gdn_hist, P.tp_y[0], P.gdn_cw, P.tp_y[1], T, EPS, P.s);
+                        }
+                        // 3. Primary runs alpha/beta + gdn_gates + pack_gb (signals ev_gdn_gb early!), then its own 6 half-GEMMs + conv + rec + norm
+                        if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+                        if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+                        pt.mark(kPfGdnConv, cs);
+                        gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
+                        gdn_half_pack_gb(m.gate, m.beta, p_g0, p_b0, p_g1, p_b1, T, m.cs);
+                        cudaEventRecord(P.ev_gdn_gb, m.cs);
+                        // 4. Peer waits for g1/b1, pulls them, runs rec_out_half (writing y16_1 into P.tp_x!), returns y16_1 + state1 + hist1
+                        uint16_t* y16_0 = reinterpret_cast<uint16_t*>(m.y + (size_t) T * (size_t) gdn_ZV_h);
+                        uint16_t* y16_1 = y16_0 + (size_t) T * (size_t) gdn_ZV_h;
+                        {
+                            const core::OnDevice od(P.dev);
+                            cudaStreamWaitEvent(P.s, P.ev_gdn_gb, 0);
+                            cudaMemcpyPeerAsync(P.gdn_gb, P.dev, p_g1, m.device, gb_cur_b, P.s);
+                            cudaMemcpyPeerAsync(P.gdn_gb + (size_t) m.T_max * (size_t) gdn_HV_h, P.dev, p_b1, m.device, gb_cur_b, P.s);
+                            gdn_rec_out_half(P.gdn_state, P.tp_y[1], P.gdn_gb,
+                                             P.gdn_gb + (size_t) m.T_max * (size_t) gdn_HV_h,
+                                             P.gdn_z, P.gdn_wnm, EPS, P.tp_y[0], P.tp_x, T, P.s);
+                            cudaMemcpyPeerAsync(y16_1, m.device, P.tp_x, P.dev,
+                                                (size_t) T * (size_t) gdn_ZV_h * sizeof(uint16_t), P.s);
+                            cudaMemcpyPeerAsync(p_st1, m.device, P.gdn_state, P.dev, st_e * sizeof(float), P.s);
+                            cudaMemcpyPeerAsync(p_hs1, m.device, P.gdn_hist, P.dev, hs_e * sizeof(float), P.s);
+                            pe.mark(kPeIdle, P.s);
+                            cudaEventRecord(P.ev_tp_done, P.s);
+                        }
+                        tp_pending = true;
+                        ++P.gdn_launches;
+                        // Primary's 6 half-GEMMs + conv + rec + norm
+                        for (int gi_s = 0; gi_s < 4; ++gi_s) {
+                            m.gemm.native(m.mixed_h, wqkv->native_type,
+                                          wqkv_b + (size_t) (2 * gi_s) * (size_t) kGrp * qkv_rb,
+                                          m.qkv + (size_t) gi_s * (size_t) kGrp,
+                                          T, kGrp, N, gdn_C_h, 0.0f, 0, m.mixed_bf);
+                        }
+                        for (int gi_s = 0; gi_s < 2; ++gi_s) {
+                            m.gemm.native(m.mixed_h, wg->native_type,
+                                          wg_b + (size_t) (2 * gi_s) * (size_t) kGrp * z_rb,
+                                          m.z + (size_t) gi_s * (size_t) kGrp,
+                                          T, kGrp, N, gdn_ZV_h, 0.0f, 0, m.mixed_bf);
+                        }
+                        gdn_conv_half(p_hs0, m.qkv, p_cw0, m.hbuf, T, EPS, m.cs);
+                        pt.mark(kPfGdnRec, cs);
+                        gdn_rec_out_half(p_st0, m.hbuf, p_g0, p_b0, m.z, (const float*) wnm->data, EPS, m.y, y16_0, T, m.cs);
+                        // 5. Join Peer, unpack state & conv_hist, merge y16 into m.y_h
+                        tp_wait();
+                        gdn_half_unpack_state(p_st0, p_st1, state, m.cs);
+                        gdn_half_unpack_conv_hist(p_hs0, p_hs1, conv, m.cs);
+                        const int64_t ld_y_m = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : ZV;
+                        gdn_half_merge_y16(y16_0, y16_1, m.y_h, T, ld_y_m, m.cs);
+                        gdn_peer_done = true;
+                    }
+                    bool gdn_in_tp = false;
+                    if (!gdn_peer_done && !qkvz_cat_done && !qkv_is_bf16 && !z_is_bf16 &&
                         wqkv->ne0 == N && wqkv->ne1 == gdn_c &&
                         ((kva_state_only && !kva_gdn_norm) || (wg->ne0 == N && wg->ne1 == ZV))) {
                         const int64_t t1 = tp_split_t(T);
@@ -7217,7 +7440,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         }
                     }
-                    if (!qkvz_cat_done && !gdn_in_tp) {
+                    if (!gdn_peer_done && !qkvz_cat_done && !gdn_in_tp) {
                         if (!qkv_is_bf16 && !native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.mixed_bf)) return false;
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.qkv, (int) g.ssm_conv_channels, pass, l, strata::kernels::LoopTarget::kGdnQkv, (int) T, m.cs);
@@ -7242,7 +7465,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                        m.ab, T, HV, HV, N);
                     }
 #endif
-                    if (!ab_cat_done) {
+                    if (!gdn_peer_done && !ab_cat_done) {
                         if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.ab, (int) (2 * HV), pass, l, strata::kernels::LoopTarget::kGdnA, (int) T, m.cs);
@@ -7252,12 +7475,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #ifdef STRATA_WITH_LOOP
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.ab + HV, (int) (2 * HV), pass, l, strata::kernels::LoopTarget::kGdnB, (int) T, m.cs);
 #endif
-                    pt.mark(kPfGdnConv, cs);   // "gdn" is the projections in; the rest on their own lines
-                    gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
-                    if (gdn_in_tp) tp_wait();
                     const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     bool fused_gdn = false;
                     bool gdn_y_bf16 = false;
+                    if (!gdn_peer_done) {
+                    pt.mark(kPfGdnConv, cs);   // "gdn" is the projections in; the rest on their own lines
+                    gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
+                    if (gdn_in_tp) tp_wait();
 #if !defined(STRATA_GPU_METAL)
                     // gfx12 (STRATA_GDN_CHUNKED=1) or CUDA (STRATA_GDN_FUSE_QK=1): conv and recurrence together
 #ifdef STRATA_WITH_LOOP
@@ -7283,6 +7507,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     else
                         gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
                                        ld_y);
+                    }
                     pt.mark(kPfGdnOut, cs);
 #ifdef STRATA_WITH_LOOP
                     if (!kva_state_only) {   // KVA: the out projection feeds only the residual write and the MoE half

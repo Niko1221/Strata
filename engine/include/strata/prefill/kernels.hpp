@@ -175,6 +175,22 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
 /// either.  Declared here for the CUDA build; the SYCL tree keeps its own recurrence and does not reference it.
 void gdn_recurrence_state_only(float* state, const float* h, const float* gate, const float* beta, float* y,
                                int64_t T, void* stream);
+/// Opt-in STRATA_PF_PEER_GDN=1: zero-intermediate head-split GDN prefill helpers (0-ULP exact vs full-width).
+bool gdn_half_supported();
+void gdn_half_pack_state(const float* full_state, float* half0, float* half1, void* stream);
+void gdn_half_unpack_state(const float* half0, const float* half1, float* full_state, void* stream);
+void gdn_half_pack_conv_w_hist(const float* full_hist, const float* full_w,
+                               float* hist0, float* w0, float* hist1, float* w1, void* stream);
+void gdn_half_unpack_conv_hist(const float* hist0, const float* hist1, float* full_hist, void* stream);
+void gdn_half_pack_gb(const float* gate, const float* beta,
+                      float* g0, float* b0, float* g1, float* b1, int64_t T, void* stream);
+void gdn_conv_half(float* hist_h, const float* qkv_h, const float* w_h, float* hbuf_h,
+                   int64_t T, float eps, void* stream);
+void gdn_rec_out_half(float* state_h, const float* hbuf_h, const float* gate_h, const float* beta_h,
+                      const float* z_h, const float* gamma, float eps,
+                      float* y_h_f32, uint16_t* y16_h, int64_t T, void* stream);
+void gdn_half_merge_y16(const uint16_t* y16_0, const uint16_t* y16_1, uint16_t* y16_full,
+                        int64_t T, int64_t ld16, void* stream);
 
 // ---- MoE
 /// softmax over 512, top-10 (ties to the lower id), weights renormalised over the ten (the native router).
