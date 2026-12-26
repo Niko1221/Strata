@@ -3,10 +3,95 @@ so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
 import collections
+import json
 import os
 import re
 import sys
 from pathlib import Path
+
+try:
+    import orjson as _ORJSON
+except ImportError:
+    _ORJSON = None
+
+_ORJSON_OPTS = (
+    (getattr(_ORJSON, "OPT_NON_STR_KEYS", 0) | getattr(_ORJSON, "OPT_PASSTHROUGH_DATACLASS", 0))
+    if _ORJSON is not None
+    else 0
+)
+_TRUE_ENV = frozenset(("1", "on", "true", "yes"))
+_ORJSON_I64_MIN_F = -9223372036854775808.0   # -2**63 (exact IEEE 754 binary64)
+_ORJSON_U64_OVER_F = 18446744073709551616.0  #  2**64 (exact IEEE 754 binary64)
+
+
+def _orjson_enabled() -> bool:
+    """True only when orjson is importable and STRATA_ORJSON is explicitly enabled."""
+    if _ORJSON is None:
+        return False
+    raw = os.environ.get("STRATA_ORJSON")
+    return raw is not None and raw.strip().lower() in _TRUE_ENV
+
+
+def _has_out_of_range_float(obj) -> bool:
+    """True if obj holds a float at/beyond [-2**63, 2**64), where orjson silently widens >64-bit ints."""
+    lo, hi = _ORJSON_I64_MIN_F, _ORJSON_U64_OVER_F
+    stack = [obj]
+    pop, append = stack.pop, stack.append
+    while stack:
+        cur = pop()
+        tc = type(cur)
+        if tc is dict:
+            for v in cur.values():
+                tv = type(v)
+                if tv is dict or tv is list:
+                    append(v)
+                elif tv is float and (v <= lo or v >= hi):
+                    return True
+        elif tc is list:
+            for v in cur:
+                tv = type(v)
+                if tv is dict or tv is list:
+                    append(v)
+                elif tv is float and (v <= lo or v >= hi):
+                    return True
+        elif tc is float and (cur <= lo or cur >= hi):
+            return True
+    return False
+
+
+def _json_loads(data):
+    """Parse UTF-8 JSON bytes/str via orjson when opted in, falling back to stdlib json."""
+    if _orjson_enabled():
+        try:
+            parsed = _ORJSON.loads(data)
+        except (ValueError, TypeError):
+            pass
+        else:
+            if not _has_out_of_range_float(parsed):
+                return parsed
+    if isinstance(data, memoryview):
+        data = bytes(data)
+    return json.loads(data)
+
+
+def _json_dumps_bytes(obj, *, ensure_ascii: bool = False) -> bytes:
+    """Serialize obj to UTF-8 JSON bytes via orjson when opted in, falling back to stdlib json."""
+    if not ensure_ascii and _orjson_enabled():
+        try:
+            return _ORJSON.dumps(obj, option=_ORJSON_OPTS)
+        except TypeError:
+            pass
+    return json.dumps(obj, ensure_ascii=ensure_ascii).encode("utf-8")
+
+
+def _json_dumps_str(obj, *, ensure_ascii: bool = False) -> str:
+    """Serialize obj to a JSON str via orjson when opted in, falling back to stdlib json."""
+    if not ensure_ascii and _orjson_enabled():
+        try:
+            return _ORJSON.dumps(obj, option=_ORJSON_OPTS).decode("utf-8")
+        except TypeError:
+            pass
+    return json.dumps(obj, ensure_ascii=ensure_ascii)
 
 
 PICTURE_FORMATS = ("JPEG", "PNG", "GIF", "BMP", "WEBP", "TIFF", "AVIF")   # the picture formats a request may send (Pillow decodes them)

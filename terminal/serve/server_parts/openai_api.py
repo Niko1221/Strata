@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import collections
 import codecs
-import json
 import math
+from serve.server_parts.base import _json_loads
 from serve.structured import extract_json
 
 
@@ -154,7 +154,7 @@ class LogprobEntries:
 
 def _is_json(text: str) -> bool:
     try:
-        json.loads(text)
+        _json_loads(text)
         return True
     except ValueError:
         return False
@@ -254,7 +254,7 @@ def logprob_span(text: str, part: str, entries: list):
 def _same_json(a: str, b: str) -> bool:
     """Are two strings the same JSON value (whitespace and key order aside)?  No -> False."""
     try:
-        return json.loads(a) == json.loads(b)
+        return _json_loads(a) == _json_loads(b)
     except Exception:
         return False
 
