@@ -1175,6 +1175,8 @@ struct Engine {
     std::vector<ncx::ElasticBuf> ekv;
     std::vector<size_t> ekv_bpt;  // bytes per token of each elastic buffer
     bool elastic_kv = false;
+    bool hip_dyn_kv = false;
+    int kv_cap_ctx = 0;
     size_t ekv_logged = 0;
 #endif
     uint8_t* kv_alloc_bytes(size_t total_bytes, size_t per_token_bytes, size_t* acct) {
@@ -1202,6 +1204,37 @@ struct Engine {
     }
     void kv_ensure(int upto) {
 #if defined(STRATA_USE_HIP)
+        if (hip_dyn_kv && upto > kv_cap_ctx) {
+            int new_cap = kv_cap_ctx > 0 ? kv_cap_ctx : 4096;
+            while (new_cap < upto && new_cap < max_ctx) new_cap = std::min(max_ctx, new_cap * 2);
+            if (new_cap < upto) new_cap = std::min(max_ctx, upto);
+            const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
+            const size_t ik_rb = (size_t)IDX_HD * sizeof(bf16);
+            CK(cudaStreamSynchronize(st));
+            for (auto& l : L) {
+                if (l.mixer != 2) continue;
+                Dsa& d = l.dsa;
+                uint8_t *nkc = nullptr, *nvc = nullptr;
+                bf16* nikc = nullptr;
+                CK(cudaMalloc(&nkc, (size_t)new_cap * kv_rb));
+                CK(cudaMalloc(&nvc, (size_t)new_cap * kv_rb));
+                CK(cudaMalloc(&nikc, (size_t)new_cap * ik_rb));
+                if (pos > 0 && d.kc && d.vc && d.ikc) {
+                    CK(cudaMemcpyAsync(nkc, d.kc, (size_t)pos * kv_rb, cudaMemcpyDeviceToDevice, st));
+                    CK(cudaMemcpyAsync(nvc, d.vc, (size_t)pos * kv_rb, cudaMemcpyDeviceToDevice, st));
+                    CK(cudaMemcpyAsync(nikc, d.ikc, (size_t)pos * ik_rb, cudaMemcpyDeviceToDevice, st));
+                    CK(cudaStreamSynchronize(st));
+                }
+                if (d.kc) CK(cudaFree(d.kc));
+                if (d.vc) CK(cudaFree(d.vc));
+                if (d.ikc) CK(cudaFree(d.ikc));
+                d.kc = nkc; d.vc = nvc; d.ikc = nikc;
+            }
+            kv_cap_ctx = new_cap;
+            std::fprintf(stderr, "[kv] dynamic HIP KV grown to %d tokens (%.2f MiB)\n",
+                         kv_cap_ctx, (double)(8u * (size_t)kv_cap_ctx * (2 * kv_rb + ik_rb)) / 1048576.0);
+            return;
+        }
         if (!elastic_kv) return;
         // the attention / indexer kernels read whole split-KV tiles past the last valid position (masked): map a margin of rows (4096-row rounding + 8192), never past the reserved range
         const int upto_m = std::min(max_ctx, ((upto + 4095) / 4096) * 4096 + 8192);
@@ -1230,6 +1263,24 @@ struct Engine {
     }
     void kv_trim() {
 #if defined(STRATA_USE_HIP)
+        if (hip_dyn_kv && kv_cap_ctx > 8192) {
+            const int init_cap = std::min(max_ctx, 8192);
+            const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
+            const size_t ik_rb = (size_t)IDX_HD * sizeof(bf16);
+            for (auto& l : L) {
+                if (l.mixer != 2) continue;
+                Dsa& d = l.dsa;
+                if (d.kc) CK(cudaFree(d.kc));
+                if (d.vc) CK(cudaFree(d.vc));
+                if (d.ikc) CK(cudaFree(d.ikc));
+                d.kc = nullptr; d.vc = nullptr; d.ikc = nullptr;
+                CK(cudaMalloc(&d.kc, (size_t)init_cap * kv_rb));
+                CK(cudaMalloc(&d.vc, (size_t)init_cap * kv_rb));
+                CK(cudaMalloc(&d.ikc, (size_t)init_cap * ik_rb));
+            }
+            kv_cap_ctx = init_cap;
+            return;
+        }
         if (!elastic_kv) return;
         size_t tot = 0;
         for (auto& b : ekv) tot += b.mapped_bytes();
@@ -2366,17 +2417,34 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                         return false;
                     }
                 } else {
-                    if (use_planar) {
-                        d.kc = kv_alloc_bytes((size_t)max_ctx * planar_code_bpt, planar_code_bpt, &bytes_state);
-                        d.vc = kv_alloc_bytes((size_t)max_ctx * planar_code_bpt, planar_code_bpt, &bytes_state);
-                        d.ks = kv_alloc_bytes((size_t)max_ctx * planar_scale_bpt, planar_scale_bpt, &bytes_state);
-                        d.vs = kv_alloc_bytes((size_t)max_ctx * planar_scale_bpt, planar_scale_bpt, &bytes_state);
-                    } else {
-                        d.kc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
-                        d.vc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
+#if defined(STRATA_USE_HIP)
+                    static const bool dyn_kv_env = !std::getenv("NCX_HIP_DYN_KV") || std::atoi(std::getenv("NCX_HIP_DYN_KV")) != 0;
+                    if (dyn_kv_env && !elastic_kv && !kv_stream_on && max_ctx > 8192) {
+                        if (!hip_dyn_kv) {
+                            hip_dyn_kv = true;
+                            kv_cap_ctx = 8192;
+                            std::fprintf(stderr, "[ncx] KV cache: dynamic hipMalloc (init %d -> max %d tokens)
+", kv_cap_ctx, max_ctx);
+                        }
+                        CK(cudaMalloc(&d.kc, (size_t)kv_cap_ctx * kv_rb));
+                        CK(cudaMalloc(&d.vc, (size_t)kv_cap_ctx * kv_rb));
+                        CK(cudaMalloc(&d.ikc, (size_t)kv_cap_ctx * IDX_HD * sizeof(bf16)));
+                        bytes_state += (size_t)kv_cap_ctx * (2 * kv_rb + (size_t)IDX_HD * sizeof(bf16));
+                    } else
+#endif
+                    {
+                        if (use_planar) {
+                            d.kc = kv_alloc_bytes((size_t)max_ctx * planar_code_bpt, planar_code_bpt, &bytes_state);
+                            d.vc = kv_alloc_bytes((size_t)max_ctx * planar_code_bpt, planar_code_bpt, &bytes_state);
+                            d.ks = kv_alloc_bytes((size_t)max_ctx * planar_scale_bpt, planar_scale_bpt, &bytes_state);
+                            d.vs = kv_alloc_bytes((size_t)max_ctx * planar_scale_bpt, planar_scale_bpt, &bytes_state);
+                        } else {
+                            d.kc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
+                            d.vc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
+                        }
+                        d.ikc = kv_alloc((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
+                        if (sm120_idx_on) d.ikc_f16 = kv_alloc_bytes((size_t)max_ctx * IDX_HD * 2, (size_t)IDX_HD * 2, &bytes_state);
                     }
-                    d.ikc = kv_alloc((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
-                    if (sm120_idx_on) d.ikc_f16 = kv_alloc_bytes((size_t)max_ctx * IDX_HD * 2, (size_t)IDX_HD * 2, &bytes_state);
                 }
             }
         }
