@@ -1071,6 +1071,7 @@ void Context::free(Buffer& b) {
     if (b.chunks) {
         for (void* h : *b.chunks) { id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)h; impl_->untrack(x); x = nil; }
         std::lock_guard<std::mutex> lk_ka(impl_->ka_mu);   // wait out any in-flight keepalive CB before caller munmaps backing
+        if (allocated_ >= b.bytes) allocated_ -= b.bytes;
         b = Buffer{};
         return;
     }
@@ -1079,7 +1080,10 @@ void Context::free(Buffer& b) {
         id<MTLBuffer> x = (__bridge_transfer id<MTLBuffer>)b.handle;
         if (tracked) impl_->untrack(x);   // (a view onto part of an allocation is not the allocation's own entry)
         x = nil;
-        if (tracked) std::lock_guard<std::mutex> lk_ka(impl_->ka_mu);
+        if (tracked) {
+            std::lock_guard<std::mutex> lk_ka(impl_->ka_mu);
+            if (allocated_ >= b.bytes) allocated_ -= b.bytes;
+        }
     }
     b = Buffer{};
 }

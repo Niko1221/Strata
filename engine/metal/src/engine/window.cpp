@@ -3402,7 +3402,7 @@ bool Window::stream_arena(std::string& err) {
     for (int tries = 0;; ++tries) {
         const double planned = budget;
         std::function<uint64_t()> recheck = [&]() -> uint64_t { return (uint64_t) arena_shrink(am, planned, avail_now()); };
-        if (st_->make_arena(*cx_, (uint64_t) budget, prof, pg_on ? 576 : 64, err, minimal ? std::function<uint64_t()>() : recheck,
+        if (st_->make_arena(*cx_, (uint64_t) budget, prof, pg_on ? (nexp_ + 64) : 64, err, minimal ? std::function<uint64_t()>() : recheck,
                             [&](uint64_t step) { return arena_grow(am, avail_now(), (double) step, addback ? (double) st_->arena_unfilled() : 0.0); }))
             break;
         if (st_->shrink_to() == 0 || tries == 4) return false;
@@ -4437,7 +4437,7 @@ void Window::gr_read_m(std::vector<mtl::Dispatch>& ds, const std::string& pre, m
     const gguf::Tensor& tup = TQ(pre + ".input_mix_weight_up.weight");
     const gguf::Tensor& tin = final_ ? tdn : TQ(pre + ".block_inject_weight.weight");
     const bool q8 = tdn.type == ref::Q8_0 && tup.type == ref::Q8_0 && tin.type == ref::Q8_0;
-    const mtl::Buffer& WB = q8 ? mq8_ : Wm_;
+    const mtl::Buffer& WB = mq8t_.count(pre + ".input_mix_weight_down.weight") ? mq8_ : Wm_;
     GrArgs a{N, HC, LR, (uint32_t) ntok, apply ? 1u : 0u, eps_};
     mtl::Dispatch d1;
     d1.p = P(lib_, k_norm(), {}, k_norm());
