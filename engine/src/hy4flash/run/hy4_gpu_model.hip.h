@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "hy4_io.h"
+#include "hy4_gguf_loader.h"
 #include "hy4_manifest.h"
 #include "hy4_plan_math.h"
 #include "hy4_uma_pool.h"
@@ -140,6 +141,10 @@ struct GpuModel {
     Manifest man;
     strata::artifact::StrataFileReader rd;
     std::string path;
+    bool is_gguf = false;
+    bool has_mtp = false;
+    std::vector<GgufExpertLoc> gguf_expert_locs;  // [41*512] when is_gguf
+    std::string gguf_shard2_path;                 // auto-discovered Shard 2 FP8 E4M3 Engram GGUF
     int primary_gpu = 0;
     int planned_chunk = 2048;
     bool has_vision = false;
@@ -157,6 +162,8 @@ struct GpuModel {
     uint8_t* d_trunk = nullptr;   // Section 1
     uint8_t* h_trunk_mapped = nullptr;  // pinned mapped host trunk fallback on 4 GB / tight 6 GB discrete GPUs
     uint8_t* d_sec4 = nullptr;    // Section 4 (expert bodies), 4 KiB aligned bodies, same offsets as the file's directory
+    std::vector<uint8_t*> d_sec4_chunks;  // multi-chunk device buffers when sec4 exceeds single-alloc cap (e.g. >16 GiB on Windows WDDM/UMA)
+    std::vector<uint8_t*> h_sec4_chunks;  // matching host pointers for coherent UMA-mapped chunks (nullptr for pure VRAM chunks)
     uint64_t trunk_bytes = 0, sec4_bytes = 0;
     std::vector<ExpertRef> experts;  // [41*512] indexed by moe_layer*512 + expert_id
     std::vector<uint8_t> seed;       // Section 2 (engram hot seed), host
@@ -433,6 +440,14 @@ inline double wddm_vram_floor_gb(size_t total_bytes) {
 #endif
 }
 
+// Auto-enable load-time BF16->Q8_0 dense trunk compression on discrete GPUs <= 32 GB (< 36 GiB, e.g. RX 6700 XT 12 GB, 16 GB, RX 7900 XT/XTX 20-24 GB, R9700 32 GB),
+// where MoE experts spill to host RAM: shrinking BF16 dense trunk projections (~4.7 -> 2.5 GiB) frees +2.21 GiB VRAM for +1,100+ extra hot expert slots (+19-31% faster TG).
+// Strix Halo 128 GB UMA and >= 48 GB cards keep native BF16 trunk. Override anytime with HY4_TRUNK_Q8=0|1.
+inline bool want_gguf_trunk_q8(size_t total_vram) {
+    if (const char* e = getenv("HY4_TRUNK_Q8")) return atoi(e) != 0;
+    return !gpu_is_uma() && total_vram > 0 && total_vram < (36ull << 30);
+}
+
 inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& model_path, bool multi_gpu = false, bool has_vision = false, int n_peers = 0, size_t min_peer_total = 0, size_t free_bytes = 0, bool has_draft = true) {
     const double GB = 1e9, tot = (double)total / GB;
     const double free_gb = (free_bytes > 0 && free_bytes <= total) ? ((double)free_bytes / GB) : tot;
@@ -441,11 +456,19 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
     const double wddm_floor = wddm_vram_floor_gb(total);
     double trunk = 5.92, sec4_gb = 0.0;
     if (!model_path.empty()) {
-        strata::artifact::StrataFileReader rd;
-        std::string e;
-        if (rd.open(model_path, e)) {
-            trunk = (double)rd.header().sections[1].byte_length / GB;
-            sec4_gb = (double)rd.header().sections[4].byte_length / GB;
+        if (is_gguf_file(model_path)) {
+            uint64_t tb = 0, eb = 0;
+            if (probe_gguf_sizes(model_path, tb, eb, want_gguf_trunk_q8(total))) {
+                trunk = (double)tb / GB;
+                sec4_gb = (double)eb / GB;
+            }
+        } else {
+            strata::artifact::StrataFileReader rd;
+            std::string e;
+            if (rd.open(model_path, e)) {
+                trunk = (double)rd.header().sections[1].byte_length / GB;
+                sec4_gb = (double)rd.header().sections[4].byte_length / GB;
+            }
         }
     }
     // Discrete cards (< 48 GB) keep embed_tokens (0.38 GB) in pinned mapped host memory
@@ -485,7 +508,7 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
     const double kv_init_gb = (double)((init_slots + 8 + 15) / 16 * 16) * per_pos / GB;
     const double wkv = 0.03;  // single-layer reusable FP16 wk/wv prefill scratch (28 MiB)
     const double cublas_gb = HY4_CUDA ? 0.12 : 0.0;  // reusable side-stream FP16 dequant + cuBLAS workspace/handles
-    const double dfly_gb = has_draft ? 0.28 : 0.0;  // DFly2 runtime KV/logit/graph buffers (allocated AFTER Runner::init)
+    const double dfly_gb = has_draft ? (is_gguf_file(model_path) ? 1.15 : 0.28) : 0.0;  // DFly2.1 external GGUF weights (0.86 GiB) + runtime KV/logit/graph buffers
     auto est_work_gb = [&](int c) {
         // Aliased work_arena (max(2*c*16384*4, moe_ws_bytes(c))) + qa_h/H1/x/z/etc (~0.195 MB/tok) + SWA rings (30*(512+c)*kv_row_b) + misc 0.22 GB
         // #6744: the score buffer (chunk x (max_ctx / 4 + 8) floats) is part of the arena and grows with the context
@@ -1320,7 +1343,843 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
     return true;
 }
 
+// ---- GGUF-native model loader (2-shard AngelSlim Hy4.1-Flash: Q4_K_M, IQ2_AH, IQ2_CH, Q3_K, BF16) ----
+inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_t vram_budget, bool cpu_mode, std::string& err) {
+    const auto& locs = g.gguf_expert_locs;
+    const size_t N = locs.size();
+    auto al = [](uint64_t x) { return (x + 4095ull) & ~4095ull; };
+    auto ebytes = [&](size_t i) -> uint32_t { return locs[i].gate_bytes + locs[i].up_bytes + locs[i].down_bytes; };
+
+    std::vector<uint8_t> tier(N, 1);
+    std::vector<int> owner(N, -1);
+    std::vector<uint64_t> off(N, 0);
+    const size_t ng = 1 + g.peer_devs.size();
+    std::vector<uint64_t> vcap(ng, 0), vb_gpu(ng, 0), nv_gpu(ng, 0);
+
+    bool cgroup_limited = false;
+    const double lim_gb = ram_limit_gb(&cgroup_limited), avail_gb = ram_avail_gb();
+    double ram_budget_gb = 0.0;
+    {
+        if (const char* rb = getenv("HY4_RAM_BUDGET_GB") ? getenv("HY4_RAM_BUDGET_GB") : getenv("STRATA_HY4_RAM_GB")) {
+            ram_budget_gb = std::max(0.0, atof(rb));
+        } else {
+            const double need = getenv("HY4_HOST_NEED_GB") ? atof(getenv("HY4_HOST_NEED_GB")) : 0.0;
+            const double def_eng_mib = (lim_gb <= 20.0) ? 128.0 : (lim_gb <= 40.0 ? 256.0 : (lim_gb <= 72.0 ? 512.0 : 850.0));
+            const double engram_gb = getenv("HY4_ENGRAM_CACHE_MIB") ? std::max(0.0, atof(getenv("HY4_ENGRAM_CACHE_MIB")) / 1024.0) : (def_eng_mib / 1024.0);
+            const double vis_extra = g.has_vision ? 1.25 : 0.0;
+#ifdef _WIN32
+            const double os_tot_res = std::max(4.5, 0.10 * lim_gb);
+            const double os_avail_res = std::max(3.0, 0.06 * lim_gb);
+            const double by_total = lim_gb - os_tot_res - need - engram_gb - 0.85 - vis_extra;
+            const double by_avail = avail_gb - os_avail_res - need - engram_gb - 0.65 - vis_extra;
+#else
+            const double os_tot_res = std::max(3.5, 0.06 * lim_gb);
+            const double os_avail_res = std::max(2.2, 0.04 * lim_gb);
+            const double by_total = lim_gb - os_tot_res - need - engram_gb - 0.65 - vis_extra;
+            const double by_avail = avail_gb - os_avail_res - need - engram_gb - 0.50 - vis_extra;
+#endif
+            ram_budget_gb = std::max(0.0, (avail_gb > 0.5) ? std::min(by_total, by_avail) : by_total);
+        }
+        if (g.ram_experts_gb_cap >= 0.0) ram_budget_gb = std::min(ram_budget_gb, g.ram_experts_gb_cap);
+    }
+    const uint64_t ram_budget_bytes = strata::platform::cgroup_mem::gib_to_bytes(ram_budget_gb);
+    uint64_t all_al_bytes = 0;
+    size_t max_body_sz = 0;
+    for (size_t i = 0; i < N; ++i) {
+        const uint64_t sz = al(ebytes(i));
+        all_al_bytes += sz;
+        max_body_sz = std::max<size_t>(max_body_sz, (size_t)sz);
+    }
+
+    const bool uma_pool = ng == 1 && gpu_is_uma();
+    const uint64_t dedicated_bytes = uma_pool ? uma_dedicated_bytes(g.primary_gpu) : 0;
+    if (uma_pool) {
+        const uint64_t capped = uma_vram_budget(true, vram_budget, ram_budget_bytes, dedicated_bytes);
+        if (capped < vram_budget)
+            fprintf(stderr, "[load] unified memory (GGUF): GPU arena %.1f GB -> %.1f GB (%.1f GB dedicated + safe RAM %.1f GB)\n",
+                    vram_budget / 1e9, capped / 1e9, dedicated_bytes / 1e9, ram_budget_bytes / 1e9);
+        vram_budget = (size_t)capped;
+    }
+    const uint64_t host_room_bytes = uma_host_room(uma_pool, ram_budget_bytes, vram_budget, dedicated_bytes, all_al_bytes);
+    const uint64_t est_host_need = all_al_bytes > vram_budget ? (all_al_bytes - vram_budget) : 0;
+    if (!cpu_mode && est_host_need > host_room_bytes) {
+        cpu_mode = true;
+        fprintf(stderr, "[load] GGUF host experts %.1f GB exceed safe RAM budget %.1f GB; auto-enabling 4-tier CPU + SSD streaming\n",
+                est_host_need / 1e9, ram_budget_gb);
+    }
+
+    double dyn_frac = (ng == 1) ? 1.0 : 0.0;
+    if (ng == 1) {
+        if (getenv("HY4_VCACHE_FRAC")) {
+            dyn_frac = std::max(0.0, std::min(1.0, atof(getenv("HY4_VCACHE_FRAC"))));
+        } else if (cpu_mode && all_al_bytes > ram_budget_bytes && vram_budget > 0) {
+            const uint64_t overflow = all_al_bytes - ram_budget_bytes;
+            const double static_share = std::min(0.75, (double)overflow / (double)vram_budget);
+            dyn_frac = std::max(0.25, 1.0 - static_share);
+        }
+    }
+    dyn_frac = uma_dyn_frac(uma_pool, dyn_frac, vram_budget, dedicated_bytes);
+    size_t static_budget = vram_budget;
+    int dyn_slots = 0;
+    size_t dyn_bytes = 0;
+    if (ng == 1 && cpu_mode && dyn_frac > 0.01 && vram_budget >= 2 * max_body_sz && max_body_sz > 0) {
+        const size_t want_dyn = (size_t)((double)vram_budget * dyn_frac);
+        dyn_slots = (int)(want_dyn / max_body_sz);
+        dyn_bytes = (size_t)dyn_slots * max_body_sz;
+        static_budget = vram_budget - dyn_bytes;
+    }
+    vcap[0] = static_budget;
+
+    std::vector<bool> peer_p2p(g.peer_devs.size(), false);
+#if HY4_CUDA || HY4_HIP_PEERS
+    const bool force_no_p2p = getenv("HY4_PEER_NO_P2P") && atoi(getenv("HY4_PEER_NO_P2P")) != 0;
+    const size_t chunk_ws = (size_t)std::max(g.planned_chunk, 1024) * 16ull * 1536ull * 6ull +
+                            (size_t)std::max(g.planned_chunk, 1024) * 1536ull * 10ull + (512ull << 20);
+    const char* reserve_mb = getenv("HY4_PEER_RESERVE_MB");
+    const size_t preserve = (reserve_mb && atoi(reserve_mb) > 0) ? ((size_t)atoi(reserve_mb) << 20) : std::max<size_t>((size_t)1024 << 20, chunk_ws);
+    for (size_t p = 0; p < g.peer_devs.size(); ++p) {
+        const int pd = g.peer_devs[p];
+        HCK(hipSetDevice(pd));
+        size_t pfr = 0, ptot = 0;
+        HCK(hipMemGetInfo(&pfr, &ptot));
+        vcap[1 + p] = pfr > preserve ? (uint64_t)(pfr - preserve) : 0;
+        int can01 = 0, can10 = 0;
+        if (!force_no_p2p &&
+            hipDeviceCanAccessPeer(&can01, g.primary_gpu, pd) == hipSuccess && can01 &&
+            hipDeviceCanAccessPeer(&can10, pd, g.primary_gpu) == hipSuccess && can10 &&
+            p2p_topology_safe(g.primary_gpu, pd)) {
+            HCK(hipSetDevice(g.primary_gpu));
+            hipError_t e0 = hipDeviceEnablePeerAccess(pd, 0);
+            if (e0 != hipSuccess) (void)hipGetLastError();
+            HCK(hipSetDevice(pd));
+            hipError_t e1 = hipDeviceEnablePeerAccess(g.primary_gpu, 0);
+            if (e1 != hipSuccess) (void)hipGetLastError();
+            const bool ok0 = (e0 == hipSuccess || e0 == hipErrorPeerAccessAlreadyEnabled);
+            const bool ok1 = (e1 == hipSuccess || e1 == hipErrorPeerAccessAlreadyEnabled);
+            peer_p2p[p] = ok0 && ok1 && p2p_probe_pair(g.primary_gpu, pd);
+        }
+    }
+    HCK(hipSetDevice(g.primary_gpu));
+#endif
+    if (g.vram_experts_gb_cap >= 0.0) {
+        const uint64_t total_cap_b = (uint64_t)(g.vram_experts_gb_cap * 1073741824.0);
+        uint64_t sum_vcap = 0;
+        for (size_t gi = 0; gi < ng; ++gi) sum_vcap += vcap[gi];
+        if (sum_vcap > total_cap_b && sum_vcap > 0) {
+            const double scale = (double)total_cap_b / (double)sum_vcap;
+            for (size_t gi = 0; gi < ng; ++gi) vcap[gi] = (uint64_t)((double)vcap[gi] * scale);
+        }
+    }
+
+    uint64_t hb = 0;
+    const size_t n_moe = N / 512;
+    for (size_t e = 0; e < 512; ++e) {
+        bool any_placed = false;
+        for (size_t L = 0; L < n_moe; ++L) {
+            const size_t i = L * 512 + e;
+            const uint64_t sz = al(ebytes(i));
+            int best_g = -1;
+            double best_frac = -1.0;
+            for (size_t gi = 0; gi < ng; ++gi) {
+                if (vcap[gi] > 0 && vb_gpu[gi] + sz <= vcap[gi]) {
+                    const double frac = (double)(vcap[gi] - vb_gpu[gi]) / (double)vcap[gi];
+                    if (frac > best_frac) { best_frac = frac; best_g = (int)gi; }
+                }
+            }
+            if (best_g >= 0) {
+                owner[i] = best_g;
+                tier[i] = (best_g == 0) ? 0 : 4;
+                off[i] = vb_gpu[best_g];
+                vb_gpu[best_g] += sz;
+                ++nv_gpu[best_g];
+                any_placed = true;
+            }
+        }
+        if (!any_placed) break;
+    }
+
+    uint64_t vb = vb_gpu[0];
+    size_t vcache_slot_sz = max_body_sz;
+    if (ng == 1 && cpu_mode && dyn_frac > 0.01 && vram_budget > vb && vcache_slot_sz > 0) {
+        dyn_slots = (int)((vram_budget - vb) / vcache_slot_sz);
+        dyn_bytes = (size_t)dyn_slots * vcache_slot_sz;
+    }
+    uint64_t n_v = nv_gpu[0], n_h = 0, n_cold = 0, cold_bytes = 0;
+    for (size_t i = 0; i < N; ++i) {
+        if (tier[i] == 1 && cpu_mode) tier[i] = 2;
+        if (tier[i] == 1) { off[i] = hb; hb += al(ebytes(i)); ++n_h; }
+        else if (tier[i] == 2) ++n_h;
+    }
+    if (cpu_mode) {
+        uint64_t host_total = 0;
+        for (size_t i = 0; i < N; ++i) if (tier[i] == 2) host_total += al(ebytes(i));
+        if (host_total > host_room_bytes) {
+            uint64_t used2 = 0;
+            bool cold = false;
+            for (size_t e = 0; e < 512; ++e)
+                for (size_t L = 0; L < n_moe; ++L) {
+                    const size_t i = L * 512 + e;
+                    if (tier[i] != 2) continue;
+                    const uint64_t sz = al(ebytes(i));
+                    if (!cold && used2 + sz > host_room_bytes) cold = true;
+                    if (cold) { tier[i] = 3; ++n_cold; cold_bytes += sz; --n_h; }
+                    else used2 += sz;
+                }
+            fprintf(stderr, "[load] GGUF RAM budget %.1f GB (%.1f GB wanted): %llu experts (%.2f GB) stay on SSD\n",
+                    ram_budget_gb, host_total / 1e9, (unsigned long long)n_cold, cold_bytes / 1e9);
+        }
+    }
+
+    const double keep_res_gb = getenv("HY4_RESERVE_GB") ? std::max(0.0, atof(getenv("HY4_RESERVE_GB"))) : 0.0;
+    HCK(hipSetDevice(g.primary_gpu));
+    {
+        const hipError_t se = hipMalloc((void**)&g.d_sec4, vb ? vb : 4096);
+        if (se != hipSuccess && uma_pool && vb > (4ull << 30)) {
+            (void)hipGetLastError();
+            return load_experts_tiered_gguf(g, path, (size_t)(0.9 * (double)vb), cpu_mode, err);
+        }
+        HCK(se);
+#ifdef _WIN32
+        // On Windows WDDM UMA (e.g. 96 GiB BIOS carveout + small pagefile), hipMalloc(vb) can succeed
+        // while draining OS commit charge to ~0 GiB, starving staging buffers, DFly2.1, KV, and CPU RAM.
+        if (uma_pool && vb > (8ull << 30)) {
+            MEMORYSTATUSEX ms_v{};
+            ms_v.dwLength = sizeof(ms_v);
+            const uint64_t need_post_vb = (uint64_t)(std::max(8.0, keep_res_gb + 4.0) * 1073741824.0);
+            if (GlobalMemoryStatusEx(&ms_v) && ms_v.ullAvailPageFile < need_post_vb) {
+                (void)hipFree(g.d_sec4);
+                g.d_sec4 = nullptr;
+                const uint64_t deficit = need_post_vb - ms_v.ullAvailPageFile;
+                const size_t next_budget = (vb > deficit + (2ull << 30)) ? (size_t)(vb - deficit - (1ull << 30)) : (size_t)(0.8 * (double)vb);
+                return load_experts_tiered_gguf(g, path, next_budget, cpu_mode, err);
+            }
+        }
+#endif
+    }
+    g.vcache_slabs.clear();
+    g.vcache_slot_bytes = vcache_slot_sz;
+    {
+        size_t vf_s = 0, vt_s = 0;
+        HCK(hipMemGetInfo(&vf_s, &vt_s));
+        const size_t slab_bytes = (vt_s <= (size_t)(13.5 * 1073741824.0)) ? (64ull << 20) : (384ull << 20);
+        g.vcache_slots_per_slab = vcache_slot_sz > 0 ? std::max(1, (int)(slab_bytes / vcache_slot_sz)) : 1;
+    }
+    int actual_dyn = 0;
+    const size_t keep_res_bytes = (keep_res_gb > 0.0 && !gpu_is_uma()) ? (size_t)(keep_res_gb * 1073741824.0) : 0u;
+    bool vcache_hit_oom = false;
+    while (actual_dyn < dyn_slots) {
+        const int take = std::min(g.vcache_slots_per_slab, dyn_slots - actual_dyn);
+        const size_t slab_b = (size_t)take * vcache_slot_sz;
+        if (keep_res_bytes > 0) {
+            size_t cur_fr = 0, cur_tot = 0;
+            if (hipMemGetInfo(&cur_fr, &cur_tot) == hipSuccess && cur_fr <= slab_b + keep_res_bytes) break;
+        }
+        uint8_t* slab = nullptr;
+        if (hipMalloc((void**)&slab, slab_b) != hipSuccess) {
+            (void)hipGetLastError();
+            vcache_hit_oom = true;
+            break;
+        }
+        g.vcache_slabs.push_back(slab);
+        actual_dyn += take;
+    }
+#ifdef _WIN32
+    // On Windows WDDM (especially UMA APUs with a large BIOS carveout + small pagefile), hipMalloc reserves
+    // OS commit charge. If vcache hit the commit/VRAM wall or left < 6 GiB of commit headroom, hand back trailing
+    // slabs so KV cache, workspace, DFly2.1, and CPU-tier VirtualAlloc never exhaust Windows commit limit.
+    if (gpu_is_uma() && !g.vcache_slabs.empty()) {
+        const uint64_t min_commit = (uint64_t)(std::max(6.0, keep_res_gb + 2.5) * 1073741824.0);
+        size_t reclaimed = 0;
+        while (!g.vcache_slabs.empty()) {
+            MEMORYSTATUSEX ms_r{};
+            ms_r.dwLength = sizeof(ms_r);
+            if (!vcache_hit_oom && GlobalMemoryStatusEx(&ms_r) && ms_r.ullAvailPageFile >= min_commit) break;
+            if (vcache_hit_oom && reclaimed >= min_commit && GlobalMemoryStatusEx(&ms_r) && ms_r.ullAvailPageFile >= min_commit) break;
+            const int rem_in_last = ((actual_dyn - 1) % g.vcache_slots_per_slab) + 1;
+            const size_t sb = (size_t)rem_in_last * vcache_slot_sz;
+            (void)hipFree(g.vcache_slabs.back());
+            g.vcache_slabs.pop_back();
+            actual_dyn -= rem_in_last;
+            reclaimed += sb;
+        }
+        if (reclaimed > 0) {
+            fprintf(stderr, "[load] GGUF Windows UMA commit guard: reclaimed %.2f GiB of vcache slabs for KV/DFly/RAM headroom (%d slots kept)\n",
+                    reclaimed / 1073741824.0, actual_dyn);
+        }
+    }
+#else
+    (void)vcache_hit_oom;
+#endif
+    dyn_slots = actual_dyn;
+    dyn_bytes = (size_t)dyn_slots * vcache_slot_sz;
+    g.vcache_nslots = dyn_slots;
+    const uint64_t total_vram_arena = vb + dyn_bytes;
+#ifdef _WIN32
+    // Verify remaining Windows commit charge before committing tier-2 CPU RAM experts; demote excess to tier-3 SSD ColdStore.
+    if (cpu_mode && n_h > 0) {
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) {
+            const uint64_t commit_margin = (uint64_t)(std::max(5.0, keep_res_gb + 1.5) * 1073741824.0);
+            const uint64_t safe_commit = (ms.ullAvailPageFile > commit_margin) ? (ms.ullAvailPageFile - commit_margin) : 0ull;
+            uint64_t cur_ram_b = 0;
+            for (size_t i = 0; i < N; ++i) if (tier[i] == 2) cur_ram_b += al(ebytes(i));
+            if (cur_ram_b > safe_commit) {
+                uint64_t used2 = 0;
+                uint64_t demoted = 0;
+                for (size_t e = 0; e < 512; ++e) {
+                    for (size_t L = 0; L < n_moe; ++L) {
+                        const size_t i = L * 512 + e;
+                        if (tier[i] != 2) continue;
+                        const uint64_t sz = al(ebytes(i));
+                        if (used2 + sz <= safe_commit) {
+                            used2 += sz;
+                        } else {
+                            tier[i] = 3;
+                            ++n_cold;
+                            cold_bytes += sz;
+                            --n_h;
+                            ++demoted;
+                        }
+                    }
+                }
+                if (demoted > 0) {
+                    fprintf(stderr, "[load] GGUF Windows commit guard: avail commit %.1f GiB -> capped RAM experts to %.2f GB (%llu in RAM, %llu on SSD)\n",
+                            ms.ullAvailPageFile / 1073741824.0, used2 / 1e9, (unsigned long long)n_h, (unsigned long long)n_cold);
+                }
+            }
+        }
+    }
+#endif
+
+    g.peers.clear();
+    g.peers.resize(g.peer_devs.size());
+    for (size_t p = 0; p < g.peer_devs.size(); ++p) {
+        g.peers[p].dev = g.peer_devs[p];
+        g.peers[p].can_p2p = peer_p2p[p];
+        g.peers[p].vram_bytes = vb_gpu[1 + p];
+        g.peers[p].n_experts = nv_gpu[1 + p];
+        g.peers[p].experts.assign(N, ExpertRef{0, 0, 0, 0, 4});
+        HCK(hipSetDevice(g.peer_devs[p]));
+        HCK(hipMalloc((void**)&g.peers[p].d_sec4, vb_gpu[1 + p] ? vb_gpu[1 + p] : 4096));
+    }
+    HCK(hipSetDevice(g.primary_gpu));
+
+    uint8_t* hbase = nullptr;
+    uint8_t* hdev = nullptr;
+    if (hb) {
+        if (hipHostMalloc((void**)&hbase, hb, hipHostMallocMapped) != hipSuccess) {
+            (void)hipGetLastError();
+            if (g.d_sec4) { (void)hipFree(g.d_sec4); g.d_sec4 = nullptr; }
+            for (auto* sl : g.vcache_slabs) if (sl) (void)hipFree(sl);
+            g.vcache_slabs.clear();
+            g.vcache_nslots = 0;
+            for (auto& pr : g.peers) if (pr.d_sec4) { (void)hipSetDevice(pr.dev); (void)hipFree(pr.d_sec4); pr.d_sec4 = nullptr; }
+            g.peers.clear();
+            HCK(hipSetDevice(g.primary_gpu));
+            return load_experts_tiered_gguf(g, path, vram_budget, true, err);
+        }
+        HCK(hipHostGetDevicePointer((void**)&hdev, hbase, 0));
+    }
+    g.h_arena = hbase;
+    g.vram_expert_bytes = total_vram_arena;
+    g.host_expert_bytes = hb;
+    g.n_vram_experts = n_v;
+    g.n_host_experts = n_h;
+    g.expert_tier = tier;
+
+    const int NT = 8;
+    std::atomic<size_t> next{0};
+    std::atomic<int> failed{0};
+    const double t0 = now_s();
+    std::vector<std::thread> th;
+    for (int t = 0; t < NT; ++t) {
+        th.emplace_back([&]() {
+            AlignedFile f;
+            if (!f.open(path, false)) { failed = 1; return; }
+            void* stg = nullptr;
+            HCK(hipSetDevice(g.primary_gpu));
+            HCK(hipHostMalloc(&stg, std::max<size_t>(8u << 20, max_body_sz), hipHostMallocDefault));
+            std::vector<hipStream_t> sts(ng, nullptr);
+            for (size_t gi = 0; gi < ng; ++gi) {
+                HCK(hipSetDevice(gi == 0 ? g.primary_gpu : g.peer_devs[gi - 1]));
+                HCK(hipStreamCreate(&sts[gi]));
+            }
+            for (;;) {
+                const size_t i = next.fetch_add(1);
+                if (i >= N || failed.load()) break;
+                if (tier[i] == 2 || tier[i] == 3) continue;
+                const GgufExpertLoc& loc = locs[i];
+                const size_t n = (size_t)loc.gate_bytes + loc.up_bytes + loc.down_bytes;
+                uint8_t* dst_buf = (tier[i] == 1) ? (hbase + off[i]) : (uint8_t*)stg;
+                if (f.read_at(loc.gate_off, dst_buf, loc.gate_bytes) != loc.gate_bytes ||
+                    f.read_at(loc.up_off, dst_buf + loc.gate_bytes, loc.up_bytes) != loc.up_bytes ||
+                    f.read_at(loc.down_off, dst_buf + loc.gate_bytes + loc.up_bytes, loc.down_bytes) != loc.down_bytes) {
+                    failed = 1;
+                    break;
+                }
+                if (tier[i] != 1) {
+                    const int gi = owner[i];
+                    const int dev = gi == 0 ? g.primary_gpu : g.peer_devs[gi - 1];
+                    uint8_t* dst = (gi == 0 ? g.d_sec4 : g.peers[gi - 1].d_sec4) + off[i];
+                    HCK(hipSetDevice(dev));
+                    HCK(hipMemcpyAsync(dst, stg, n, hipMemcpyHostToDevice, sts[gi]));
+                    HCK(hipStreamSynchronize(sts[gi]));
+                }
+            }
+            for (size_t gi = 0; gi < ng; ++gi) {
+                HCK(hipSetDevice(gi == 0 ? g.primary_gpu : g.peer_devs[gi - 1]));
+                HCK(hipStreamDestroy(sts[gi]));
+            }
+            HCK(hipSetDevice(g.primary_gpu));
+            HCK(hipHostFree(stg));
+        });
+    }
+    for (auto& t : th) t.join();
+    HCK(hipSetDevice(g.primary_gpu));
+    if (failed) { err = "GGUF expert read failed"; return false; }
+
+    if (cpu_mode && (n_h > 0 || n_cold > 0)) g.cpu_mask.assign(n_moe, std::vector<bool>(512, false));
+    if (n_cold) g.cold_mask.assign(n_moe, std::vector<bool>(512, false));
+    for (size_t i = 0; i < N; ++i) {
+        const GgufExpertLoc& loc = locs[i];
+        ExpertRef& er = g.experts[i];
+        er.dn_off = loc.gate_bytes + loc.up_bytes;
+        er.gu_code = loc.gu_code;
+        er.dn_code = loc.dn_code;
+        er.tier = tier[i];
+        if (tier[i] == 2) { g.cpu_mask[i / 512][i % 512] = true; continue; }
+        if (tier[i] == 3) { g.cold_mask[i / 512][i % 512] = true; continue; }
+        if (tier[i] == 4) {
+            const int p = owner[i] - 1;
+            ExpertRef& pr = g.peers[p].experts[i];
+            pr.body_off = off[i];
+            pr.dn_off = er.dn_off;
+            pr.gu_code = er.gu_code;
+            pr.dn_code = er.dn_code;
+            pr.tier = 0;
+            er.body_off = 0;
+            continue;
+        }
+        uint8_t* dst = (tier[i] == 0) ? (g.d_sec4 + off[i]) : (hdev + off[i]);
+        er.body_off = (uint64_t)(uintptr_t)dst - (uint64_t)(uintptr_t)g.d_sec4;
+    }
+    g.t_load_experts = now_s() - t0;
+    const double ram_gb_shown = cpu_mode ? (double)(g.sec4_bytes > vb + cold_bytes ? g.sec4_bytes - vb - cold_bytes : 0) / 1e9 : hb / 1e9;
+    fprintf(stderr, "[load] GGUF experts 4-tier: %llu static VRAM (%.2f GB) + %d vcache slots (%.2f GB), %llu in %s (%.2f GB), %llu on SSD (%.2f GB), %.1f s\n",
+            (unsigned long long)n_v, vb / 1e9, dyn_slots, dyn_bytes / 1e9, (unsigned long long)n_h,
+            cpu_mode ? "RAM (CPU)" : "pinned host (GPU)", ram_gb_shown, (unsigned long long)n_cold, cold_bytes / 1e9, g.t_load_experts);
+    return true;
+}
+
+inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_experts) {
+    std::string err;
+    g.path = path;
+    g.is_gguf = true;
+    const double t0 = now_s();
+    GgufDoc doc;
+    if (!parse_gguf_file(path, doc, err, false)) {
+        fprintf(stderr, "open GGUF: %s\n", err.c_str());
+        return false;
+    }
+    size_t fr0 = 0, tot0 = 0;
+    gpu_mem_avail(fr0, tot0);
+    const bool trunk_q8 = want_gguf_trunk_q8(tot0);
+    std::vector<GgufTrunkCopy> copies;
+    if (!populate_manifest_from_gguf(doc, g.man, g.gguf_expert_locs, copies, g.trunk_bytes, g.sec4_bytes, g.has_mtp, err, trunk_q8)) {
+        fprintf(stderr, "parse GGUF: %s\n", err.c_str());
+        return false;
+    }
+    g.gguf_shard2_path = find_companion_gguf_shard2(path);
+    size_t n_q8_comp = 0;
+    uint64_t q8_src_b = 0, q8_dst_b = 0;
+    for (const auto& cp : copies) {
+        if (cp.quantize_bf16_to_q8) {
+            ++n_q8_comp;
+            q8_src_b += cp.src_bytes;
+            q8_dst_b += cp.dst_bytes;
+        }
+    }
+    fprintf(stderr, "[load] GGUF manifest %.2f s: %zu trunk views (%.2f GB), %zu experts (%.2f GB)%s\n",
+            now_s() - t0, g.man.T.size(), g.trunk_bytes / 1e9, g.gguf_expert_locs.size(), g.sec4_bytes / 1e9,
+            g.has_mtp ? ", blk.42 MTP present" : "");
+    if (n_q8_comp > 0) {
+        fprintf(stderr, "[load] GGUF tight-VRAM BF16->Q8_0 trunk compression: %zu projections %.2f -> %.2f GiB (saved %.2f GiB VRAM; lm_head/router/hc/sinks/indexer untouched)\n",
+                n_q8_comp, q8_src_b / 1073741824.0, q8_dst_b / 1073741824.0, (q8_src_b - q8_dst_b) / 1073741824.0);
+    }
+
+    const bool uma_mapped = gpu_is_uma() && getenv("HY4_UMA_MAPPED") && atoi(getenv("HY4_UMA_MAPPED")) != 0;
+    const uint64_t trunk_al = (g.trunk_bytes + 4095ull) & ~4095ull;
+#if !HY4_CUDA
+    auto hip_uma_alloc_or_malloc = [](uint8_t** d_out, uint8_t** h_out, uint64_t sz_al, bool force_uma) -> bool {
+        strata::hip_uma::GpuBuffer b;
+        if (strata::hip_uma::alloc_gpu_buffer(b, (size_t)sz_al, gpu_is_uma(), force_uma) != hipSuccess) return false;
+        *d_out = b.dev_ptr;
+        if (h_out) *h_out = b.host_ptr;
+        return true;
+    };
+#endif
+
+    // Helper to copy GGUF trunk tensors into either host-accessible memory (UMA/host-mapped) or device VRAM
+    auto upload_trunk = [&](uint8_t* dst, bool is_host_ptr, bool skip_embed, uint64_t shift_after_embed, double& secs_out) -> bool {
+        const double tu0 = now_s();
+        AlignedFile f;
+        if (!f.open(path, false)) return false;
+        size_t max_b = 0;
+        for (const auto& cp : copies) max_b = std::max<size_t>(max_b, (size_t)std::max(cp.src_bytes, cp.dst_bytes));
+        std::vector<uint8_t> raw(max_b);
+        std::vector<float> ftmp;
+        std::vector<uint8_t> qtmp;
+        for (const auto& cp : copies) {
+            if (skip_embed && cp.runner_name == "model.embed_tokens.weight") continue;
+            if (f.read_at(cp.file_off, raw.data(), (size_t)cp.src_bytes) != cp.src_bytes) return false;
+            const uint8_t* src_p = raw.data();
+            if (cp.upcast_to_f32) {
+                const size_t n = (size_t)(cp.dst_bytes / 4u);
+                ftmp.resize(n);
+                const uint16_t* u16 = reinterpret_cast<const uint16_t*>(raw.data());
+                if (cp.src_gtype == 30) {  // BF16 -> F32
+                    for (size_t k = 0; k < n; ++k) ftmp[k] = gcpu::bf16_to_f32(u16[k]);
+                } else {                   // F16 -> F32
+                    for (size_t k = 0; k < n; ++k) ftmp[k] = gcpu::fp16_to_f32(u16[k]);
+                }
+                src_p = reinterpret_cast<const uint8_t*>(ftmp.data());
+            } else if (cp.quantize_bf16_to_q8) {
+                qtmp.resize((size_t)cp.dst_bytes);
+                const size_t n_elems = (size_t)(cp.src_bytes / 2u);
+                const size_t n_blks = n_elems / 32u;
+                const uint16_t* src16 = reinterpret_cast<const uint16_t*>(raw.data());
+                const unsigned nthr = (n_blks >= 8192) ? std::min<unsigned>(8u, std::max<unsigned>(1u, std::thread::hardware_concurrency())) : 1u;
+                if (nthr <= 1u) {
+                    gcpu::quantize_bf16_to_q8_0(src16, n_elems, qtmp.data());
+                } else {
+                    uint8_t* dst_q = qtmp.data();
+                    std::vector<std::thread> th;
+                    th.reserve(nthr);
+                    for (unsigned t = 0; t < nthr; ++t) {
+                        const size_t b0 = (n_blks * t) / nthr;
+                        const size_t b1 = (n_blks * (t + 1)) / nthr;
+                        th.emplace_back([src16, dst_q, b0, b1]() {
+                            gcpu::quantize_bf16_to_q8_0(src16 + b0 * 32u, (b1 - b0) * 32u, dst_q + b0 * 34u);
+                        });
+                    }
+                    for (auto& x : th) x.join();
+                }
+                src_p = qtmp.data();
+            }
+            const uint64_t doff = (skip_embed && cp.dev_off >= shift_after_embed) ? (cp.dev_off - shift_after_embed) : cp.dev_off;
+            if (is_host_ptr) std::memcpy(dst + doff, src_p, (size_t)cp.dst_bytes);
+            else HCK(hipMemcpy(dst + doff, src_p, (size_t)cp.dst_bytes, hipMemcpyHostToDevice));
+        }
+        secs_out = now_s() - tu0;
+        return true;
+    };
+
+    const bool want_host_embed = !uma_mapped && !gpu_is_uma() && !getenv("HY4_EMBED_VRAM") && (tot0 < (48ull << 30)) && g.man.T.count("model.embed_tokens.weight");
+    bool loaded_host_embed = false;
+    if (want_host_embed) {
+        const TInfo emb = g.man.T.at("model.embed_tokens.weight");
+        const uint64_t emb_al = (emb.bytes + 4095ull) & ~4095ull;
+        const uint64_t new_trunk = (trunk_al > emb_al) ? (trunk_al - emb_al) : 4096ull;
+        const uint64_t floor_b = (uint64_t)(wddm_vram_floor_gb(tot0) * 1e9);
+        if (fr0 > new_trunk + floor_b + (256ull << 20) &&
+            hipHostMalloc((void**)&g.h_embed, (size_t)emb_al, hipHostMallocMapped) == hipSuccess) {
+            HCK(hipHostGetDevicePointer((void**)&g.d_embed_mapped, g.h_embed, 0));
+            AlignedFile ef;
+            if (ef.open(path, false) && !copies.empty() && ef.read_at(copies[0].file_off, g.h_embed, (size_t)emb.bytes) == emb.bytes &&
+                hipMalloc((void**)&g.d_trunk, (size_t)new_trunk) == hipSuccess &&
+                upload_trunk(g.d_trunk, false, true, emb_al, g.t_load_trunk)) {
+                for (auto& kv : g.man.T)
+                    if (kv.second.off >= emb_al) kv.second.off -= emb_al;
+                g.trunk_bytes = new_trunk;
+                loaded_host_embed = true;
+                fprintf(stderr, "[load] GGUF embed_tokens (%.2f GB) in pinned mapped host RAM -> trunk VRAM %.2f GB\n", emb.bytes / 1e9, new_trunk / 1e9);
+            } else {
+                (void)hipGetLastError();
+                if (g.d_trunk) { (void)hipFree(g.d_trunk); g.d_trunk = nullptr; }
+                hipHostFree(g.h_embed);
+                g.h_embed = nullptr;
+                g.d_embed_mapped = nullptr;
+            }
+        }
+    }
+    if (!loaded_host_embed) {
+#if !HY4_CUDA
+        if (gpu_is_uma()) {
+            uint8_t* hp = nullptr;
+            if (!hip_uma_alloc_or_malloc(&g.d_trunk, &hp, trunk_al, uma_mapped)) {
+                fprintf(stderr, "GGUF trunk UMA alloc failed (%.2f GB)\n", trunk_al / 1e9);
+                return false;
+            }
+            if (!upload_trunk(hp ? hp : g.d_trunk, hp != nullptr, false, 0, g.t_load_trunk)) {
+                fprintf(stderr, "GGUF trunk upload failed\n");
+                return false;
+            }
+        } else
+#endif
+        {
+            const uint64_t floor_b = (uint64_t)(wddm_vram_floor_gb(tot0) * 1e9);
+            if (fr0 > trunk_al + floor_b + (256ull << 20) && hipMalloc((void**)&g.d_trunk, (size_t)trunk_al) == hipSuccess) {
+                if (!upload_trunk(g.d_trunk, false, false, 0, g.t_load_trunk)) {
+                    fprintf(stderr, "GGUF trunk upload failed\n");
+                    return false;
+                }
+            } else {
+                (void)hipGetLastError();
+                void* hp = nullptr;
+                if (hipHostMalloc(&hp, (size_t)trunk_al, hipHostMallocMapped) != hipSuccess) {
+                    fprintf(stderr, "GGUF trunk alloc failed (%.2f GB)\n", trunk_al / 1e9);
+                    return false;
+                }
+                g.h_trunk_mapped = (uint8_t*)hp;
+                if (!upload_trunk(g.h_trunk_mapped, true, false, 0, g.t_load_trunk)) return false;
+                HCK(hipHostGetDevicePointer((void**)&g.d_trunk, g.h_trunk_mapped, 0));
+                fprintf(stderr, "[load] low-VRAM GPU: GGUF trunk (%.2f GB) in pinned mapped host RAM\n", trunk_al / 1e9);
+            }
+        }
+    }
+
+    // Initialize expert table
+    const size_t N = g.gguf_expert_locs.size();
+    g.experts.assign(N, ExpertRef{0, 0, 0, 0, 0});
+    g.expert_rank.assign(N, 0);
+    auto al = [](uint64_t x) { return (x + 4095ull) & ~4095ull; };
+    uint64_t cur_off = 0;
+    for (size_t i = 0; i < N; ++i) {
+        const GgufExpertLoc& loc = g.gguf_expert_locs[i];
+        g.experts[i] = ExpertRef{cur_off, loc.gate_bytes + loc.up_bytes, loc.gu_code, loc.dn_code, 0};
+        g.expert_rank[i] = (int)(i % 512);
+        cur_off += al((uint64_t)loc.gate_bytes + loc.up_bytes + loc.down_bytes);
+    }
+
+    if (with_experts) {
+        size_t fr = 0, tot = 0;
+        gpu_mem_avail(fr, tot);
+        // gpu_mem_avail() is queried after d_trunk has been allocated and populated, so both
+        // hipMemGetInfo and host memory counters already reflect trunk_al; do not double-subtract it.
+        const double reserve_gb = getenv("HY4_RESERVE_GB") ? atof(getenv("HY4_RESERVE_GB")) : 6.0;
+        double budget = (double)fr - reserve_gb * 1073741824.0;
+        if (const char* vb = getenv("HY4_EXPERT_VRAM_GB") ? getenv("HY4_EXPERT_VRAM_GB") : getenv("STRATA_HY4_VRAM_GB"))
+            budget = atof(vb) * 1073741824.0;
+        if (g.peer_devs.empty() && g.vram_experts_gb_cap >= 0.0)
+            budget = std::min(budget, g.vram_experts_gb_cap * 1073741824.0);
+        if (g.h_trunk_mapped != nullptr) budget = 0.0;
+
+        const uint64_t sec4_al = (g.sec4_bytes + 4095ull) & ~4095ull;
+        bool loaded_full = false;
+        if (g.peer_devs.empty() && budget >= (double)sec4_al) {
+            struct Sec4Chunk {
+                size_t first_exp = 0, end_exp = 0;
+                uint64_t bytes = 0;
+                uint8_t* dev_ptr = nullptr;
+                uint8_t* host_ptr = nullptr;
+            };
+            std::vector<Sec4Chunk> chunks;
+            std::vector<uint32_t> exp_chunk(N, 0);
+            std::vector<uint64_t> exp_local_off(N, 0);
+
+            auto free_chunks = [&]() {
+                for (auto& ch : chunks) {
+                    if (ch.host_ptr) {
+                        (void)hipHostFree(ch.host_ptr);
+                    } else if (ch.dev_ptr) {
+                        (void)hipFree(ch.dev_ptr);
+                    }
+                    ch.dev_ptr = nullptr;
+                    ch.host_ptr = nullptr;
+                }
+                chunks.clear();
+            };
+
+            const uint64_t kMaxChunkBytes = 16ull << 30;  // 16 GiB avoids Windows WDDM/ROCm 64 GiB single-alloc cap & enables seamless carveout + GTT UMA fill
+            bool alloc_ok = false;
+
+            // Fast path: single allocation when non-UMA (or <= 16 GiB) fits in one buffer
+            if (!gpu_is_uma() || sec4_al <= kMaxChunkBytes) {
+                uint8_t* dp_single = nullptr;
+                uint8_t* hp_single = nullptr;
+#if !HY4_CUDA
+                if (gpu_is_uma()) {
+                    alloc_ok = hip_uma_alloc_or_malloc(&dp_single, &hp_single, sec4_al, uma_mapped);
+                } else {
+                    alloc_ok = (hipMalloc((void**)&dp_single, (size_t)sec4_al) == hipSuccess);
+                    if (!alloc_ok) (void)hipGetLastError();
+                }
+#else
+                alloc_ok = (hipMalloc((void**)&dp_single, (size_t)sec4_al) == hipSuccess);
+                if (!alloc_ok) (void)hipGetLastError();
+#endif
+                if (alloc_ok) {
+                    chunks.push_back(Sec4Chunk{0, N, sec4_al, dp_single, hp_single});
+                    for (size_t i = 0; i < N; ++i) {
+                        exp_chunk[i] = 0;
+                        exp_local_off[i] = g.experts[i].body_off;
+                    }
+                }
+            }
+
+            // Multi-chunk path (<= 16 GiB per chunk): handles >64 GiB models (e.g. Q4_K_M 89.51 GB on Strix Halo 128 GB UMA)
+            // and seamlessly splits across BIOS VRAM carveout + coherent GTT while preserving carveout headroom for KV/DFly2.1!
+            if (!alloc_ok && sec4_al > kMaxChunkBytes) {
+                size_t ci = 0;
+                uint64_t coff = 0;
+                chunks.push_back(Sec4Chunk{0, 0, 0, nullptr, nullptr});
+                for (size_t i = 0; i < N; ++i) {
+                    const GgufExpertLoc& loc = g.gguf_expert_locs[i];
+                    const uint64_t eb_al = al((uint64_t)loc.gate_bytes + loc.up_bytes + loc.down_bytes);
+                    if (coff > 0 && coff + eb_al > kMaxChunkBytes) {
+                        chunks[ci].end_exp = i;
+                        chunks[ci].bytes = coff;
+                        chunks.push_back(Sec4Chunk{i, 0, 0, nullptr, nullptr});
+                        ++ci;
+                        coff = 0;
+                    }
+                    exp_chunk[i] = (uint32_t)ci;
+                    exp_local_off[i] = coff;
+                    coff += eb_al;
+                }
+                chunks[ci].end_exp = N;
+                chunks[ci].bytes = coff;
+
+                const uint64_t carve_reserve = (uint64_t)(std::max(0.0, reserve_gb) * 1073741824.0);
+                alloc_ok = true;
+                for (auto& ch : chunks) {
+                    bool ch_ok = false;
+#if !HY4_CUDA
+                    if (gpu_is_uma()) {
+                        bool prefer_gtt = uma_mapped;
+                        if (!prefer_gtt) {
+                            size_t cfr = 0, ctot = 0;
+                            if (hipMemGetInfo(&cfr, &ctot) == hipSuccess && cfr < ch.bytes + carve_reserve) {
+                                prefer_gtt = true;
+                            }
+                        }
+                        ch_ok = hip_uma_alloc_or_malloc(&ch.dev_ptr, &ch.host_ptr, ch.bytes, prefer_gtt);
+                        if (!ch_ok && prefer_gtt && !uma_mapped) {
+                            // If host GTT could not fit this chunk, retry carveout VRAM with minimal 256 MiB headroom.
+                            ch_ok = hip_uma_alloc_or_malloc(&ch.dev_ptr, &ch.host_ptr, ch.bytes, false);
+                        }
+                    } else {
+                        ch_ok = (hipMalloc((void**)&ch.dev_ptr, (size_t)ch.bytes) == hipSuccess);
+                        if (!ch_ok) (void)hipGetLastError();
+                    }
+#else
+                    ch_ok = (hipMalloc((void**)&ch.dev_ptr, (size_t)ch.bytes) == hipSuccess);
+                    if (!ch_ok) (void)hipGetLastError();
+#endif
+                    if (!ch_ok) {
+                        alloc_ok = false;
+                        break;
+                    }
+                }
+                if (!alloc_ok) {
+                    free_chunks();
+                }
+            }
+
+            if (alloc_ok && !chunks.empty()) {
+                g.d_sec4 = chunks[0].dev_ptr;
+                g.d_sec4_chunks.clear();
+                g.h_sec4_chunks.clear();
+                size_t n_vram_chunks = 0, n_gtt_chunks = 0;
+                bool any_vram_chunk = false;
+                for (const auto& ch : chunks) {
+                    g.d_sec4_chunks.push_back(ch.dev_ptr);
+                    g.h_sec4_chunks.push_back(ch.host_ptr);
+                    if (ch.host_ptr) ++n_gtt_chunks;
+                    else { ++n_vram_chunks; any_vram_chunk = true; }
+                }
+                const uint64_t base_addr = (uint64_t)(uintptr_t)g.d_sec4;
+                for (size_t i = 0; i < N; ++i) {
+                    const uint64_t dev_addr = (uint64_t)(uintptr_t)(chunks[exp_chunk[i]].dev_ptr + exp_local_off[i]);
+                    g.experts[i].body_off = dev_addr - base_addr;
+                }
+
+                const double te0 = now_s();
+                std::atomic<size_t> next{0};
+                std::atomic<int> failed{0};
+                const int NT = 8;
+                size_t max_eb = 0;
+                for (size_t i = 0; i < N; ++i)
+                    max_eb = std::max<size_t>(max_eb, (size_t)g.gguf_expert_locs[i].gate_bytes + g.gguf_expert_locs[i].up_bytes + g.gguf_expert_locs[i].down_bytes);
+                std::vector<std::thread> th;
+                for (int t = 0; t < NT; ++t) {
+                    th.emplace_back([&]() {
+                        AlignedFile f;
+                        if (!f.open(path, false)) { failed = 1; return; }
+                        void* stg = nullptr;
+                        hipStream_t lst = nullptr;
+                        if (any_vram_chunk) {
+                            HCK(hipSetDevice(g.primary_gpu));
+                            HCK(hipHostMalloc(&stg, std::max<size_t>(8u << 20, max_eb), hipHostMallocDefault));
+                            HCK(hipStreamCreate(&lst));
+                        }
+                        for (;;) {
+                            const size_t i = next.fetch_add(1);
+                            if (i >= N || failed.load()) break;
+                            const GgufExpertLoc& loc = g.gguf_expert_locs[i];
+                            const size_t eb = (size_t)loc.gate_bytes + loc.up_bytes + loc.down_bytes;
+                            const Sec4Chunk& ch = chunks[exp_chunk[i]];
+                            const uint64_t loff = exp_local_off[i];
+                            uint8_t* dst_buf = ch.host_ptr ? (ch.host_ptr + loff) : (uint8_t*)stg;
+                            if (f.read_at(loc.gate_off, dst_buf, loc.gate_bytes) != loc.gate_bytes ||
+                                f.read_at(loc.up_off, dst_buf + loc.gate_bytes, loc.up_bytes) != loc.up_bytes ||
+                                f.read_at(loc.down_off, dst_buf + loc.gate_bytes + loc.up_bytes, loc.down_bytes) != loc.down_bytes) {
+                                failed = 1;
+                                break;
+                            }
+                            if (!ch.host_ptr) {
+                                HCK(hipMemcpyAsync(ch.dev_ptr + loff, stg, eb, hipMemcpyHostToDevice, lst));
+                                HCK(hipStreamSynchronize(lst));
+                            }
+                        }
+                        if (any_vram_chunk) {
+                            HCK(hipStreamDestroy(lst));
+                            HCK(hipHostFree(stg));
+                        }
+                    });
+                }
+                for (auto& t : th) t.join();
+                if (failed.load()) {
+                    fprintf(stderr, "GGUF full expert load failed\n");
+                    return false;
+                }
+                g.h_arena = (chunks.size() == 1) ? chunks[0].host_ptr : nullptr;
+                g.vram_expert_bytes = sec4_al;
+                g.n_vram_experts = N;
+                g.t_load_experts = now_s() - te0;
+                loaded_full = true;
+                const char* mem_kind = (n_gtt_chunks == 0) ? "VRAM" : (n_vram_chunks == 0 ? "UMA zero-copy" : "UMA VRAM+GTT");
+                fprintf(stderr, "[load] GGUF 100%% resident (%s, %zu chunk%s: %zu VRAM + %zu GTT): %zu experts (%.2f GB) in %.1f s (%.2f GB/s)\n",
+                        mem_kind, chunks.size(), chunks.size() == 1 ? "" : "s", n_vram_chunks, n_gtt_chunks,
+                        N, sec4_al / 1e9, g.t_load_experts, sec4_al / 1e9 / std::max(g.t_load_experts, 1e-6));
+            }
+        }
+        if (!loaded_full) {
+            bool cpu_mode = false;
+            {
+                const double host_gb = (g.sec4_bytes - std::max(0.0, std::min(budget, (double)g.sec4_bytes))) / 1e9;
+                const double mem_gb = host_mem_gb();
+#ifdef _WIN32
+                const bool default_cpu = (host_gb > 0.25 * mem_gb || host_gb > 12.0 || host_cpu_fast());
+#else
+                const bool default_cpu = (host_gb > 0.45 * mem_gb || host_cpu_fast());
+#endif
+                cpu_mode = getenv("HY4_CPU_EXPERTS") ? atoi(getenv("HY4_CPU_EXPERTS")) != 0 : default_cpu;
+            }
+            if (!load_experts_tiered_gguf(g, path, budget < 0 ? 0 : (size_t)budget, cpu_mode, err)) {
+                fprintf(stderr, "GGUF experts: %s\n", err.c_str());
+                return false;
+            }
+        }
+    }
+    fprintf(stderr, "[load] GGUF done: trunk %.2f GB in %.1f s, experts %.2f GB in %.1f s\n",
+            g.trunk_bytes / 1e9, g.t_load_trunk, g.sec4_bytes / 1e9, g.t_load_experts);
+    return true;
+}
+
 inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_experts) {
+    if (is_gguf_file(path)) return load_gpu_model_gguf(g, path, with_experts);
     std::string err;
     g.path = path;
     double t0 = now_s();

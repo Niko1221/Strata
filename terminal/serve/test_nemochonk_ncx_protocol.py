@@ -62,5 +62,23 @@ class Info(unittest.TestCase):
         self.assertIsNone(view["images"])
 
 
+class ContextMemoryError(unittest.TestCase):
+    """P08: ERR context_memory returns a clear ValueError without marking the engine dead."""
+
+    def test_context_memory_err_message_and_engine_stays_alive(self):
+        msg = server.StrataEngine._err_message("context_memory")
+        self.assertIn("context cache", msg)
+        self.assertIn("--ctx", msg)
+        self.assertIn("extra", server.StrataEngine._err_message("context_memory extra"))
+        self.assertEqual(server.StrataEngine._err_message("prompt too long"), "prompt too long")
+        # _raise_if_fatal_gpu must NOT mark ended on ERR context_memory
+        eng = object.__new__(server.StrataEngine)
+        eng.ended = False
+        eng.last_err = None
+        server.StrataEngine._raise_if_fatal_gpu(eng, "ERR context_memory")
+        self.assertFalse(eng.ended)
+        self.assertIsNone(eng.last_err)
+
+
 if __name__ == "__main__":
     unittest.main()

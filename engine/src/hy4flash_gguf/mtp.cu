@@ -11,6 +11,7 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
+#include "strata/hy4flash_gguf/arch_tuning.hpp"
 #include "own/device.hpp"
 #include "own/host_alloc.hpp"
 #include <cuda_runtime.h>
@@ -50,12 +51,44 @@ __device__ float sum_warp(float v) {
     for (int d = 16; d; d >>= 1) v += __shfl_xor_sync(0xffffffff, v, d);
     return v;
 }
-__global__ void draft_embedding_k(const uint8_t* table,const int32_t* token,float* out,int dim,int vocab,int nt=1) {
+__global__ void draft_embedding_k(const uint8_t* table, int emb_type, const int32_t* token, float* out, int dim, int vocab, int nt=1) {
     for(int at=blockIdx.x*blockDim.x+threadIdx.x;at<dim*nt;at+=blockDim.x*gridDim.x) {
         const int id=token[at/dim],i=at%dim;
         if(id<0||id>=vocab){out[at]=0;continue;}
-        const uint8_t* b=table+((size_t)id*(dim/32)+i/32)*34;
-        out[at]=__half2float(*reinterpret_cast<const __half*>(b))*(float)(int8_t)b[2+i%32];
+        if(emb_type==30) {
+            const uint16_t bits=reinterpret_cast<const uint16_t*>(table)[(size_t)id*dim+i];
+            out[at]=bf16(bits);
+        } else {
+            const uint8_t* b=table+((size_t)id*(dim/32)+i/32)*34;
+            out[at]=__half2float(*reinterpret_cast<const __half*>(b))*(float)(int8_t)b[2+i%32];
+        }
+    }
+}
+
+/// Host-side load-time BF16 -> GGUF Q8_0 quantization (halves blk.42 expert VRAM from 6.97 GiB -> ~3.7 GiB).
+void quantize_bf16_to_q8_0(const uint16_t* src, std::size_t n_elems, uint8_t* dst) {
+    const std::size_t n_blocks = n_elems / 32;
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+        float v[32];
+        float amax = 0.f;
+        for (int i = 0; i < 32; ++i) {
+            const uint32_t u = static_cast<uint32_t>(src[b * 32 + i]) << 16;
+            std::memcpy(&v[i], &u, 4);
+            const float a = std::fabs(v[i]);
+            if (a > amax) amax = a;
+        }
+        const float d = amax / 127.0f;
+        const __half dh = __float2half_rn(d);
+        const float df = __half2float(dh);
+        const float inv = df > 0.f ? (1.0f / df) : 0.f;
+        uint8_t* out = dst + b * 34;
+        std::memcpy(out, &dh, 2);
+        for (int i = 0; i < 32; ++i) {
+            int q = (int) std::lrintf(v[i] * inv);
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            out[2 + i] = static_cast<uint8_t>(static_cast<int8_t>(q));
+        }
     }
 }
 __global__ void draft_advance_k(int* pos,int* len){if(!threadIdx.x){++*pos;++len[0];++len[1];}}
@@ -269,6 +302,9 @@ struct Mtp::Impl {
         std::vector<uint8_t> staging(16u << 20);
         const char* host_option=std::getenv("STRATA_HY4_FLASH_MTP_HOST_EXPERTS");
         const bool host_experts=host_option && std::atoi(host_option)!=0;
+        const ArchTuning at = detect_arch_tuning();
+        const char* q8_opt = std::getenv("STRATA_HY4_FLASH_MTP_Q8");
+        const bool quantize_bf16_experts = q8_opt ? (std::atoi(q8_opt) != 0) : (!host_experts && at.auto_mtp_q8);
         std::size_t mapped_weight_bytes=0;
         const uint8_t* mapped_plane[3]={};
         std::size_t mapped_stride[3]={};
@@ -291,6 +327,30 @@ struct Mtp::Impl {
                     mapped_plane[role]=static_cast<const uint8_t*>(buffer.host);
                     mapped_stride[role]=bytes/(std::size_t)g.n_experts;
                     mapped_weight_bytes+=bytes;
+                    continue;
+                }
+                if (quantize_bf16_experts && role >= 0 && tensor.type == 30 && (bytes % 64) == 0) {
+                    // Load-time BF16 -> Q8_0 quantization: halves blk.42 expert VRAM (6.97 GiB -> ~3.7 GiB).
+                    const std::size_t total_elems = bytes / 2;
+                    const std::size_t q8_bytes = (total_elems / 32) * 34;
+                    buffer.reserve(q8_bytes);
+                    types[name] = 8;
+                    const std::size_t chunk_elems = 8u << 20;  // 8M elems = 16 MiB BF16 -> 8.5 MiB Q8_0
+                    std::vector<uint16_t> bf16_buf(chunk_elems);
+                    std::vector<uint8_t> q8_buf((chunk_elems / 32) * 34);
+                    std::size_t done_elems = 0, dst_off = 0;
+                    while (done_elems < total_elems) {
+                        const std::size_t n_el = std::min(chunk_elems, total_elems - done_elems);
+                        if (!source.read_at(source.data_start() + t->offset + done_elems * 2, bf16_buf.data(), n_el * 2))
+                            throw std::runtime_error("MTP BF16->Q8_0 weight read failed");
+                        quantize_bf16_to_q8_0(bf16_buf.data(), n_el, q8_buf.data());
+                        const std::size_t nb = (n_el / 32) * 34;
+                        check(cudaMemcpy(static_cast<char*>(buffer.p) + dst_off, q8_buf.data(), nb, cudaMemcpyHostToDevice),
+                              tensor.name.c_str());
+                        done_elems += n_el;
+                        dst_off += nb;
+                    }
+                    weights_size += q8_bytes;
                     continue;
                 }
                 buffer.reserve(bytes);
@@ -434,7 +494,7 @@ struct Mtp::Impl {
         idx.verify_base = base; idx.verify_tokens = nt;
         float* e = buffer("embedding", d*nt), *h = buffer("previous", d*nt);
         void* es = buffer<uint8_t>("embed_sc", embed_tokens_scratch_bytes(d,nt));
-        if(device)draft_embedding_k<<<(d*nt+255)/256,256,0,stream>>>(static_cast<const uint8_t*>(embedding),scratch.at("chain_token").as<int>(),e,d,g.vocab_size,nt);
+        if(device)draft_embedding_k<<<(d*nt+255)/256,256,0,stream>>>(static_cast<const uint8_t*>(embedding),embedding_type,scratch.at("chain_token").as<int>(),e,d,g.vocab_size,nt);
         else embed_tokens(embedding, embedding_type, tokens.data(),d,1,nt,e,es,stream);
         check(cudaMemcpyAsync(h,previous,(std::size_t)d*nt*4,cudaMemcpyDeviceToDevice,stream));
         norm(e,"nextn.enorm.weight",d,nt); norm(h,"nextn.hnorm.weight",d,nt);
@@ -564,7 +624,7 @@ struct Mtp::Impl {
         if(count<0||count>7||kv.len+count-(have_first?1:0)>kv.max_tokens)throw std::runtime_error("MTP draft extent");
         if(token<0||token>=g.vocab_size||g.idx_kpool!=4||!previous)throw std::runtime_error("MTP draft inputs/kpool");
         if(!count)return {};
-        if(embedding_type!=8)throw std::runtime_error("MTP device draft currently requires Q8_0 embedding");
+        if(embedding_type!=8 && embedding_type!=30)throw std::runtime_error("MTP device draft requires Q8_0 or BF16 embedding");
         int* tok=buffer<int>("chain_token",8);int* len=buffer<int>("chain_len",2);
         int* pos=buffer<int>("pos",8);int* output_ids=buffer<int>("chain_ids",8);
         chain_output=buffer<int>("chain_pick",1);float* hidden=buffer("chain_hidden",g.hidden_dim);

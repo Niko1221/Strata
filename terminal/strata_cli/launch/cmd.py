@@ -150,8 +150,8 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--expert-vram", type=float, metavar="GiB", help="hy4-flash: resident GPU expert budget")
     g.add_argument("--resident-experts", action=argparse.BooleanOptionalAction, default=None,
                    help="hy4-flash: split trunk experts across GPU and RAM (default: full host preload)")
-    g.add_argument("--dfly-model", metavar="GGUF", help="hy4-flash external Q8_0 draft GGUF (selects Dfly)")
-    g.add_argument("--draft-tokens", type=int, metavar="N", help="hy4-flash: MTP guesses 1..7, Dfly 1..5 tokens per verify window (default depends on the card and model)")
+    g.add_argument("--dfly-model", metavar="GGUF", help="hy4-flash external DFly2.1 Q8_0 draft GGUF (default ON when present beside model)")
+    g.add_argument("--draft-tokens", type=int, metavar="N", help="hy4-flash: DFly2.1 / MTP speculative tokens per verify window (1..7)")
     g.add_argument("--data-dir", metavar="DIR", help="where downloaded model files are stored (default: Strata's data folder)")
     g.add_argument("--move-data", action="store_true",
                    help="with --data-dir: move the models you already have into the new folder. Without it nothing is moved: your models stay "
@@ -356,11 +356,6 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     if retired.is_name(a.family) or (a.model and retired.is_name(a.model) and (not a.family or retired.is_name(a.family))) or (
             not a.model and (retired.is_name(s.family) or retired.is_name(s.model, s.family))):
         raise ValueError(retired.NOT_OFFERED)                       # DeepSeek: typed, or in a saved preset (strata_control/retired.py)
-    from strata_control import hy4_gguf
-    if a.model and hy4_gguf.canonical(a.model) and not a.model_path and (not a.family or a.family == hy4_gguf.FAMILY):
-        # AngelSlim's Hy4-Flash GGUF builds are downloaded by the app (Models) or by setup.py; `strata launch` starts files that are already here
-        raise ValueError(f"{hy4_gguf.canonical(a.model)} is a Hy4-Flash GGUF build: download it in the app (Models), or give its first file with "
-                         f"--family hy4-flash --model-path <folder or {hy4_gguf.first_shard_name(hy4_gguf.canonical(a.model))}>. " + hy4_gguf.ENGINE_NOTE)
     if a.model:
         if catalog is None:
             raise ValueError("The model list is not available in this Terminal; run it from the full Terminal install.")
@@ -392,6 +387,8 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.data_dir = a.data_dir
     if a.context:
         s.context = a.context
+    if getattr(a, "vision_mode", None) in ("cpu", "gpu"):
+        s.extra["--vision-mode"] = a.vision_mode
     if a.kv:
         s.kv = a.kv
     if a.vision:
@@ -545,7 +542,7 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
     notices: list[S.Notice] = []
     comp = catalog.computer()
     hw = comp.raw
-    if S.is_hy4_gguf(s):
+    if S.is_hy4_gguf_local(s):
         from strata_control import hy4_flash
         asked_context = s.context
         hy4_flash.defaults(s, comp, catalog.src)
@@ -553,16 +550,19 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
             notices.append(S.Notice("warn", f"{S.context_label(s.context)} context was chosen, not 128K: 128K and a working expert pool do not fit "
                                             "this card's memory with the Hy4-Flash GGUF engine.",
                                     "A card with more memory takes 128K; --context sets another size."))
-    elif s.drafting == "dfly":
+    elif not S.is_hy4_gguf(s) and s.drafting == "dfly":
         raise ValueError("--drafting dfly requires --family hy4-flash and --dfly-model GGUF")
-    elif s.resident_experts or any(getattr(s, k) is not None for k in ("engine_path", "pack_path", "expert_vram", "dfly_model")):
+    elif not S.is_hy4_gguf(s) and (s.resident_experts or any(getattr(s, k) is not None for k in ("engine_path", "pack_path", "expert_vram", "dfly_model"))):
         raise ValueError("--engine-path, --pack-path, --expert-vram, --dfly-model and --resident-experts are currently hy4-flash launch options.")
     if s.family == "hy4-flash" and not s.model and not s.model_path:
-        from strata_control import hy4_fit
+        from strata_control import hy4_family, hy4_fit, hy4_gguf
         cards = comp.usable_gpus
-        unified = bool(hw.get("mac") or any(card.get("unified_gb") for card in cards))
-        s.model = hy4_fit.recommend(comp.main_vram_gb, comp.ram_gb or 0, unified, s.context,
-                                    s.vision not in ("off", "no"))["build"]
+        unified = bool(hw.get("mac") or any(card.get("unified_gb") or card.get("uma") for card in cards))
+        if hy4_family.sources():
+            s.model = hy4_fit.recommend(comp.main_vram_gb, comp.ram_gb or 0, unified, s.context,
+                                        s.vision not in ("off", "no"))["build"]
+        else:
+            s.model = hy4_gguf.recommend(comp.ram_gb or 0, comp.main_vram_gb, unified=unified)
     if s.family == "nemochonk" and not s.model and not s.model_path:
         from strata_control import nemochonk_fit
         cards = comp.usable_gpus
@@ -986,8 +986,18 @@ def running_launches() -> list[dict]:
         except Exception:                                      # noqa: BLE001
             prof, ov = {}, {}
         port = ov.get("port", S.DEFAULT_PORT)
-        out.append({"name": p["id"][7:], "profile": p["id"], "state": st.get("state"), "port": port,
-                    "url": access.host_url(ov.get("host"), port), "host": ov.get("host", "127.0.0.1"), "config": prof.get("source_config")})
+        row = {"name": p["id"][7:], "profile": p["id"], "state": st.get("state"), "port": port,
+               "url": access.host_url(ov.get("host"), port), "host": ov.get("host", "127.0.0.1"), "config": prof.get("source_config")}
+        cfg_path = prof.get("source_config")
+        if cfg_path:
+            try:
+                cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8-sig"))
+                if cfg.get("arch") == "hy4-flash":
+                    from strata_control import hy4_flash
+                    row["speed_health"] = hy4_flash.speed_health(cfg, st.get("metrics") or st.get("telemetry"))
+            except Exception:  # noqa: BLE001 - status never fails on optional health summary
+                pass
+        out.append(row)
     return out
 
 
@@ -1100,6 +1110,9 @@ def run_launch(a: argparse.Namespace) -> int:
                 _say("Nothing from `strata launch` is running.")
             for r in rows:
                 _say(f"{r['name']}: {r['state']} at {r['url']}")
+                sh = r.get("speed_health")
+                if sh and sh.get("summary"):
+                    _say(f"  {sh['summary']}")
             return 0
         if a.show_key:
             info = launch_info(a.preset)

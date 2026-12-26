@@ -125,6 +125,22 @@ struct ForwardOptions {
     DflyCapture* dfly = nullptr;
     /// Exact 1–4-row verification requires a cache and one indexer plan for the entire window.
     bool exact_columns = false;
+    /// Enable CUDA decode graphs (--decode-graphs; default ON on single GPU, guarded OFF with multi-GPU peer).
+    bool decode_graphs = true;
+    /// Multi-GPU mode: 0 = single, 1 = peer VRAM expert pooling (--gpu-mode peer), 2 = layer-split (--gpu-mode layer-split).
+    int gpu_mode = 0;
+    /// Optional layer-split specification (e.g. "auto" or "21,21").
+    std::string layer_split_spec;
+    /// Load-time BF16 -> Q8_0 dense trunk compression (-1 = auto on tight VRAM < 20 GiB or --expert-vram <= 16 GiB, 0 = off, 1 = force on).
+    int dense_q8 = -1;
+    /// Extra VRAM headroom reserved before open_expert_tier when a companion drafter (e.g. DFly2.1)
+    /// will be loaded after prepare_experts(). Cleared once the drafter is loaded to avoid double-counting.
+    std::size_t draft_vram_reserve = 0;
+    /// Optional cancellation callback polled inside multi-layer / multi-chunk prefill loops.
+    /// Return true to abort prefill promptly and cleanly restore lent expert-pool and indexer state.
+    std::function<bool()> cancel;
+    /// Optional output flag set to true when forward_prefill returns false due to `cancel()`.
+    bool* cancelled_out = nullptr;
 };
 
 /// Preload the ordinary host copy or seed the bounded GPU/RAM pools before the first request.
@@ -172,6 +188,8 @@ const void* forward_weight(DenseResidency& dense, const std::string& name, int& 
 struct IndexerCache* forward_indexer(DenseResidency& dense);
 void forward_commit_device(DenseResidency& dense,const struct RoundVerdict* verdict,void* stream);
 void forward_commit_mirror(DenseResidency& dense,KvCache& cache,const struct RoundVerdict& verdict);
+/// Record expert cache heat only for the `accepted_rows` accepted after speculative window verification.
+void forward_observe_window_heat(DenseResidency& dense, int accepted_rows);
 // Experimental bounded GPU loop. False without error means not warmed/supported;
 // it has queued no work and the caller may use the normal serving path.
 bool forward_device_loop(DenseResidency& dense,KvCache& cache,const Geometry& g,

@@ -13,6 +13,7 @@
 //   above it (prefill, verify windows): per active expert, WMMA grouped GEMMs with a 16/32/64/128-token tile chosen per expert
 // moe_experts_ref(): the simple phase-1.5 path (any M), kept for testing.
 #pragma once
+#include "hy4_gguf_quant.hip.h"
 #if !HY4_CUDA
 #include "sk_rdna2.hip.h"
 #endif
@@ -1479,6 +1480,10 @@ inline int& moe_dec_max_m() {
     static int v = (!HY4_MMA || hy4_is_rdna2()) ? 16 : 4;
     return v;
 }
+inline int& moe_gguf_mode() {
+    static int v = 0;
+    return v;
+}
 }
 
 inline void moe_experts_ref(hipStream_t s, const uint8_t* sec4_base, const ExpertDev* experts, const __half* z, const int32_t* topk_idx, const float* topk_w,
@@ -1491,6 +1496,44 @@ inline void moe_experts_ref(hipStream_t s, const uint8_t* sec4_base, const Exper
 // z_out == nullptr leaves the weighted slot contributions in the workspace for reduction elsewhere.
 inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev* experts, const __half* z, const int32_t* topk_idx, const float* topk_w,
                         float* z_out, int M, void* ws, const float* z_f32 = nullptr, __half* z_out_h = nullptr, const ExpertDev* slot_rec = nullptr, int accum = 0) {
+    if (skd::moe_gguf_mode()) {
+        const int P = M * MOE_TOPK;
+        const skd::MoeWs w = skd::moe_ws_split(ws, P);
+        const int eb = P < MOE_E ? P : MOE_E;
+        hipLaunchKernelGGL(skd::k_moe_route, dim3(1), dim3(512), 0, s, experts, topk_idx, P, w.cnt, w.off, w.pairs, w.active, w.nact, w.wcnt, w.wl16, w.wl32, w.wl64, w.wl128_e, w.wl128_ty);
+        const gq::HipArch arch = gq::hip_device_arch();
+        const gq::ArchTuning tun = gq::arch_tuning(arch);
+        const int dec_lim = std::min(skd::moe_dec_max_m(), tun.moe_dec_max_m);
+        if (M <= dec_lim && M <= 16) {
+#define HY4_GGUF_DEC(MT)                                                                                                                                      \
+    hipLaunchKernelGGL((gq::k_moe_gu_gguf_dec<MT>), dim3(MOE_D / 8, eb), dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, z_f32); \
+    hipLaunchKernelGGL((gq::k_moe_dn_gguf_dec<MT>), dim3(MOE_D / 16, eb), dim3(256), 0, s, sec4_base, (const uint8_t*)experts, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y)
+            if (M <= 1)      { HY4_GGUF_DEC(1); }
+            else if (M <= 2) { HY4_GGUF_DEC(2); }
+            else if (M <= 4) { HY4_GGUF_DEC(4); }
+            else if (M <= 8) { HY4_GGUF_DEC(8); }
+            else             { HY4_GGUF_DEC(16); }
+#undef HY4_GGUF_DEC
+        } else {
+            const int mtiles = (M + 31) / 32;
+            const dim3 gpf(MOE_D / 64, eb, mtiles);
+#if !HY4_CUDA
+            if (tun.use_wmma_g12) {
+                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g12<true>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y);
+                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g12<false>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y);
+            } else if (tun.use_wmma_g11) {
+                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11<true>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y);
+                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11<false>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y);
+            } else
+#endif
+            {
+                hipLaunchKernelGGL((gq::k_moe_gguf_pf_fdot2<true>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y);
+                hipLaunchKernelGGL((gq::k_moe_gguf_pf_fdot2<false>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y);
+            }
+        }
+        if (z_out) hipLaunchKernelGGL(skd::k_moe_reduce, dim3(M), dim3(256), 0, s, w.y, z_out, z_out_h, experts, topk_idx, accum);
+        return;
+    }
 #if !HY4_MMA && HY4_CUDA
     if (M > HY4_MOE_DEC_MAXM) {  // no matrix-core grouped GEMM on this CUDA build: the simple path handles any M
         moe_experts_ref(s, sec4_base, experts, z, topk_idx, topk_w, z_out, M, ws, z_out_h);

@@ -7,6 +7,8 @@ struct WindowLayer {
     uint64_t base[3]={}; std::size_t stride[3]={};
     int block=-1, pool=-1;
     std::atomic<uint32_t> served{0};
+    int32_t last_ids[kWindowEntries]={};
+    int last_tokens=0;
     ~WindowLayer() {
         if(device.index)cudaFree(device.index);
         if(host)cudaFreeHost(host);
@@ -44,6 +46,8 @@ struct Hy4FlashWindowExecutor {
     std::atomic<bool> started{false};
     std::atomic<uint32_t> failed{0};
     int device=0, tokens=0;
+    bool defer_heat=false;
+    bool pending_heat=false;
     double cycles_per_ms=0;   ///< the device clock, for the mailbox's stall counters
     unsigned long long windows=0, entries=0, unique=0, transfers=0, bytes=0;
     ~Hy4FlashWindowExecutor() { if(worker.joinable())std::terminate(); if(staging)cudaFreeHost(staging); }
@@ -229,18 +233,22 @@ void window_loop() {
             for(int ph=0;ph<=kWindowBatches;++ph)std::fill_n(m.index[ph],kWindowEntries,-1);
             if(++group_mark==0){std::fill(claimed.begin(),claimed.end(),0);group_mark=1;}
             // Claim every hit before selecting any victim. Duplicates share ownership.
+            // Do not update expert heat on unaccepted speculative rows before verification;
+            // record each layer's routed IDs so post-verification commit observes accepted rows only.
             for(int i=0;i<count;++i) {
                 const int id=m.ids[i];if(id<0||id>=n_expert){window_fail("invalid expert ID");return;}
-                ids[i]=id;owner[i]=i;
+                ids[i]=id;a.last_ids[i]=id;owner[i]=i;
                 for(int j=0;j<i;++j)if(ids[j]==id){owner[i]=owner[j];break;}
                 const int key=a.block*n_expert+id,slot=slot_of[key];
-                if(hot_cache)heat.observe(key);
+                if(hot_cache && !window_exec.defer_heat && (window_exec.tokens==1 || i<kWindowTopK))
+                    heat.observe(key);
                 if(owner[i]==i)distinct[nd++]=i;
                 if(slot>=0) {
                     if(slot>=permanent||key_of[q.g0+slot]!=key){window_fail("hit owner mismatch");return;}
                     claimed[q.g0+slot]=group_mark;used[q.g0+slot]=1;m.index[0][i]=slot;++hits;
                 } else ++misses;
             }
+            a.last_tokens=window_exec.tokens;
             auto* cpu=window_exec.cpu.get();
             const int tokens=window_exec.tokens;
             const int cpu_count=cpu?plan_window_cpu(a,tokens,distinct,nd,owner):0;
@@ -374,8 +382,27 @@ void window_loop() {
     }
     }catch(const std::exception& e){window_fail(e.what());}
 }
-bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float clamp) {
+void observe_window_heat(int accepted_rows) {
+    if (!hot_cache || !window_exec.pending_heat) return;
+    if (!drain_window()) { window_exec.pending_heat = false; return; }
+    window_exec.pending_heat = false;
+    const int rows = std::clamp(accepted_rows, 0, window_exec.tokens);
+    if (rows <= 0) return;
+    heat.advance_tokens((uint64_t) rows);
+    const int entries = rows * kWindowTopK;
+    for (auto& ptr : window_exec.layers) {
+        if (!ptr || ptr->last_tokens < rows) continue;
+        const int base_key = ptr->block * n_expert;
+        for (int i = 0; i < entries; ++i) {
+            const int id = ptr->last_ids[i];
+            if (id >= 0 && id < n_expert) heat.observe((std::size_t) (base_key + id));
+        }
+    }
+}
+bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float clamp,bool defer_heat=false) {
     if(!drain_async()||!drain_window())return false;
+    window_exec.pending_heat=false;
+    window_exec.defer_heat=defer_heat;
     for(int pi=0;pi<n_pools;++pi)if(pools[pi].overflow<kWindowStage)return false;
     if(window_exec.layers.empty()) {
         // A returned prefill loan can enter verify before any ordinary open_block call.

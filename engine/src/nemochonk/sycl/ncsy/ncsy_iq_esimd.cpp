@@ -865,6 +865,17 @@ void launch_esimd_dense_v2(sycl::queue& q, const uint8_t* W, int N, int K, int M
                                     if constexpr (code_has_min<CODE>()) vs1[0] = xb->s;
                                 }
                                 dpas_accum_r<CODE, 1>(bw, dw0, dw1, mn0, aw1, vd1, vs1, acc, 1);
+                            } else if constexpr (NT == 2 || NT == 4) {
+                                const Q81Tile8* xt = q_tile8 + kb32;
+                                es::simd<int, 8 * NT> aw = ld_cached<int, 8 * NT, 64>(xt->qs);
+                                es::simd<float, 4> vd4 = ld_cached<float, 4, 16>(xt->d);
+                                es::simd<float, NT> vd = vd4.template select<NT, 1>(0);
+                                es::simd<float, NT> vs(0.0f);
+                                if constexpr (code_has_min<CODE>()) {
+                                    es::simd<float, 4> vs4 = ld_cached<float, 4, 16>(xt->s);
+                                    vs = vs4.template select<NT, 1>(0);
+                                }
+                                dpas_accum_r<CODE, NT>(bw, dw0, dw1, mn0, aw, vd, vs, acc, NT);
                             } else {
                                 constexpr int G = NT >> 3;
                                 const Q81Tile8* qt_base = q_tile8 + static_cast<size_t>(t_tile * G) * static_cast<size_t>(nb32) + kb32;
@@ -1070,38 +1081,85 @@ void launch_esimd_moe_batch_v2(sycl::queue& q, const BatchMultiItem* bitems_d, i
                     const int sb_beg = (SPLIT > 1) ? ((nsb * part) / SPLIT) : 0;
                     const int sb_end = (SPLIT > 1) ? ((nsb * (part + 1)) / SPLIT) : nsb;
 
-                    for (int sb = sb_beg; sb < sb_end; ++sb) {
-                        const uint8_t* tp = w_tile_base + static_cast<size_t>(sb) * kTileBytes;
-                        bool hdr_loaded = false;
-                        SbHeader<CODE> hdr{};
-                        for (int ib = 0; ib < 8; ++ib) {
-                            const int kb32 = sb * 8 + ib;
-                            es::simd<float, 4> vd(0.0f), vs(0.0f);
-                            bool any_nz = false;
-                            urange<4>([&](auto c) SYCL_ESIMD_FUNCTION {
-                                if (c < cnt) {
-                                    const float dc = xr[c][kb32].d;
-                                    vd[c] = dc;
-                                    if constexpr (code_has_min<CODE>()) vs[c] = xr[c][kb32].s;
-                                    if (dc != 0.0f) any_nz = true;
+                    if (cnt == 1) {
+                        const Q81Blk* xr0 = xr[0];
+                        for (int sb = sb_beg; sb < sb_end; ++sb) {
+                            const uint8_t* tp = w_tile_base + static_cast<size_t>(sb) * kTileBytes;
+                            bool hdr_loaded = false;
+                            SbHeader<CODE> hdr{};
+                            for (int ib = 0; ib < 8; ++ib) {
+                                const int kb32 = sb * 8 + ib;
+                                const float d0 = xr0[kb32].d;
+                                if constexpr (ZERO_SKIP) { if (d0 == 0.0f) continue; }
+                                if (!hdr_loaded) { hdr = load_sb_header<CODE>(tp); hdr_loaded = true; }
+                                es::simd<uint32_t, 128> bw;
+                                es::simd<float, 16> dw0, dw1, mn0;
+                                decode_sub32_hdr<CODE>(tp, ib, hdr, bw, dw0, dw1, mn0);
+                                es::simd<int, 8> aw1 = ld_cached<int, 8, 16>(xr0[kb32].qs);
+                                es::simd<float, 1> vd1(d0), vs1(0.0f);
+                                if constexpr (code_has_min<CODE>()) vs1[0] = xr0[kb32].s;
+                                dpas_accum_r<CODE, 1>(bw, dw0, dw1, mn0, aw1, vd1, vs1, acc, 1);
+                            }
+                        }
+                    } else if (cnt == 2) {
+                        const Q81Blk* xr0 = xr[0];
+                        const Q81Blk* xr1 = xr[1];
+                        for (int sb = sb_beg; sb < sb_end; ++sb) {
+                            const uint8_t* tp = w_tile_base + static_cast<size_t>(sb) * kTileBytes;
+                            bool hdr_loaded = false;
+                            SbHeader<CODE> hdr{};
+                            for (int ib = 0; ib < 8; ++ib) {
+                                const int kb32 = sb * 8 + ib;
+                                const float d0 = xr0[kb32].d;
+                                const float d1 = xr1[kb32].d;
+                                if constexpr (ZERO_SKIP) { if (d0 == 0.0f && d1 == 0.0f) continue; }
+                                if (!hdr_loaded) { hdr = load_sb_header<CODE>(tp); hdr_loaded = true; }
+                                es::simd<uint32_t, 128> bw;
+                                es::simd<float, 16> dw0, dw1, mn0;
+                                decode_sub32_hdr<CODE>(tp, ib, hdr, bw, dw0, dw1, mn0);
+                                es::simd<int, 16> aw2;
+                                aw2.template select<8, 1>(0) = ld_cached<int, 8, 16>(xr0[kb32].qs);
+                                aw2.template select<8, 1>(8) = ld_cached<int, 8, 16>(xr1[kb32].qs);
+                                es::simd<float, 2> vd2, vs2(0.0f);
+                                vd2[0] = d0; vd2[1] = d1;
+                                if constexpr (code_has_min<CODE>()) { vs2[0] = xr0[kb32].s; vs2[1] = xr1[kb32].s; }
+                                dpas_accum_r<CODE, 2>(bw, dw0, dw1, mn0, aw2, vd2, vs2, acc, 2);
+                            }
+                        }
+                    } else {
+                        for (int sb = sb_beg; sb < sb_end; ++sb) {
+                            const uint8_t* tp = w_tile_base + static_cast<size_t>(sb) * kTileBytes;
+                            bool hdr_loaded = false;
+                            SbHeader<CODE> hdr{};
+                            for (int ib = 0; ib < 8; ++ib) {
+                                const int kb32 = sb * 8 + ib;
+                                es::simd<float, 4> vd(0.0f), vs(0.0f);
+                                bool any_nz = false;
+                                urange<4>([&](auto c) SYCL_ESIMD_FUNCTION {
+                                    if (c < cnt) {
+                                        const float dc = xr[c][kb32].d;
+                                        vd[c] = dc;
+                                        if constexpr (code_has_min<CODE>()) vs[c] = xr[c][kb32].s;
+                                        if (dc != 0.0f) any_nz = true;
+                                    }
+                                });
+                                if constexpr (ZERO_SKIP) {
+                                    if (!any_nz) continue;
                                 }
-                            });
-                            if constexpr (ZERO_SKIP) {
-                                if (!any_nz) continue;
-                            }
-                            if (!hdr_loaded) {
-                                hdr = load_sb_header<CODE>(tp);
-                                hdr_loaded = true;
-                            }
-                            es::simd<uint32_t, 128> bw;
-                            es::simd<float, 16> dw0, dw1, mn0;
-                            decode_sub32_hdr<CODE>(tp, ib, hdr, bw, dw0, dw1, mn0);
+                                if (!hdr_loaded) {
+                                    hdr = load_sb_header<CODE>(tp);
+                                    hdr_loaded = true;
+                                }
+                                es::simd<uint32_t, 128> bw;
+                                es::simd<float, 16> dw0, dw1, mn0;
+                                decode_sub32_hdr<CODE>(tp, ib, hdr, bw, dw0, dw1, mn0);
 
-                            es::simd<int, 32> aw(0);
-                            urange<4>([&](auto c) SYCL_ESIMD_FUNCTION {
-                                if (c < cnt) aw.template select<8, 1>(c * 8) = ld_cached<int, 8, 16>(xr[c][kb32].qs);
-                            });
-                            dpas_accum_r<CODE, 4>(bw, dw0, dw1, mn0, aw, vd, vs, acc, cnt);
+                                es::simd<int, 32> aw(0);
+                                urange<4>([&](auto c) SYCL_ESIMD_FUNCTION {
+                                    if (c < cnt) aw.template select<8, 1>(c * 8) = ld_cached<int, 8, 16>(xr[c][kb32].qs);
+                                });
+                                dpas_accum_r<CODE, 4>(bw, dw0, dw1, mn0, aw, vd, vs, acc, cnt);
+                            }
                         }
                     }
                 }
@@ -1613,6 +1671,12 @@ void dispatch_dense_code(sycl::queue& q, const uint8_t* W, int N, int K, int M,
         if (M == 1) {
             if (S > 1) launch_esimd_dense_v2<CODE, 1, true>(q, W, N, K, M, q_raw, q_tile8, Y, tbl, S);
             else       launch_esimd_dense_v2<CODE, 1, false>(q, W, N, K, M, q_raw, q_tile8, Y, tbl, 1);
+        } else if (M == 2) {
+            if (S > 1) launch_esimd_dense_v2<CODE, 2, true>(q, W, N, K, M, q_raw, q_tile8, Y, tbl, S);
+            else       launch_esimd_dense_v2<CODE, 2, false>(q, W, N, K, M, q_raw, q_tile8, Y, tbl, 1);
+        } else if (M <= 4) {
+            if (S > 1) launch_esimd_dense_v2<CODE, 4, true>(q, W, N, K, M, q_raw, q_tile8, Y, tbl, S);
+            else       launch_esimd_dense_v2<CODE, 4, false>(q, W, N, K, M, q_raw, q_tile8, Y, tbl, 1);
         } else {
             if (S > 1) launch_esimd_dense_v2<CODE, 8, true>(q, W, N, K, M, q_raw, q_tile8, Y, tbl, S);
             else       launch_esimd_dense_v2<CODE, 8, false>(q, W, N, K, M, q_raw, q_tile8, Y, tbl, 1);
@@ -1695,6 +1759,9 @@ bool f32_esimd_dense(sycl::queue& q, const float* W, int N, int K, int M,
         if (M == 1) {
             if (S > 1) launch_esimd_raw_decode<false, 1, true>(q, W, N, K, M, X, Y, S);
             else       launch_esimd_raw_decode<false, 1, false>(q, W, N, K, M, X, Y, 1);
+        } else if (M <= 4) {
+            if (S > 1) launch_esimd_raw_decode<false, 4, true>(q, W, N, K, M, X, Y, S);
+            else       launch_esimd_raw_decode<false, 4, false>(q, W, N, K, M, X, Y, 1);
         } else {
             if (S > 1) launch_esimd_raw_decode<false, 8, true>(q, W, N, K, M, X, Y, S);
             else       launch_esimd_raw_decode<false, 8, false>(q, W, N, K, M, X, Y, 1);
@@ -1714,6 +1781,9 @@ bool bf16_esimd_dense(sycl::queue& q, const uint16_t* W, int N, int K, int M,
         if (M == 1) {
             if (S > 1) launch_esimd_raw_decode<true, 1, true>(q, W, N, K, M, X, Y, S);
             else       launch_esimd_raw_decode<true, 1, false>(q, W, N, K, M, X, Y, 1);
+        } else if (M <= 4) {
+            if (S > 1) launch_esimd_raw_decode<true, 4, true>(q, W, N, K, M, X, Y, S);
+            else       launch_esimd_raw_decode<true, 4, false>(q, W, N, K, M, X, Y, 1);
         } else {
             if (S > 1) launch_esimd_raw_decode<true, 8, true>(q, W, N, K, M, X, Y, S);
             else       launch_esimd_raw_decode<true, 8, false>(q, W, N, K, M, X, Y, 1);
