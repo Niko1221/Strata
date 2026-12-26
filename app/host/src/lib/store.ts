@@ -1041,6 +1041,39 @@ export function stampLegacyArchivedSessions(sessions: Session[], nowIso: string)
   return { sessions: stamped ? next : sessions, stamped };
 }
 
+const legacyStampQueue: Array<{ id: string; archivedAt: string }> = [];
+const legacyStampQueued = new Set<string>();
+let legacyStampDraining = false;
+
+/** Stamp legacy (pre-0.2.24) unloaded archived chats one at a time so startup stays within the #11424 memory cap. */
+async function drainLegacyArchivedStamps() {
+  if (legacyStampDraining) return;
+  legacyStampDraining = true;
+  try {
+    while (legacyStampQueue.length) {
+      const next = legacyStampQueue.shift()!;
+      legacyStampQueued.delete(next.id);
+      const cur = state.sessions.find(s => s.id === next.id);
+      if (!cur || !cur.archived || !cur.unloaded) continue;
+      const loaded = await ensureSessionLoaded(next.id);
+      if (!loaded) continue;
+      if (loaded.archived && !loaded.archivedAt) {
+        patchSession(next.id, s => ({ ...s, archivedAt: next.archivedAt }), false);
+        await sessionWriter.flush().catch(() => undefined);
+      }
+      const after = state.sessions.find(s => s.id === next.id);
+      if (after && !after.unloaded && after.archived && state.activeSession !== next.id && !liveTurns.has(next.id) && !sessionWriter.dirty(after)) {
+        const rev = sessionWriter.rev(next.id);
+        sessionWriter.markUnloaded(next.id, rev || null);
+        set({ sessions: state.sessions.map(s => (s.id === next.id ? sessionToStub(after) : s)) });
+      }
+      trimLoadedSessions();
+    }
+  } finally {
+    legacyStampDraining = false;
+  }
+}
+
 /**
  * One expiry pass. A pass that had to stamp a legacy archived chat only stamps (and saves): it deletes nothing, so no chat can be stamped
  * and deleted in the same load. Otherwise the chats archived seven days ago or more are deleted (not the one a turn is running in).
@@ -1052,13 +1085,12 @@ export function pruneExpiredArchivedSessions(now = Date.now()): number {
     persistSessions(stamp.sessions);
     set({ sessions: stamp.sessions });
     for (const stub of stampedUnloaded) {
-      const archivedAt = stub.archivedAt;
-      void ensureSessionLoaded(stub.id).then(loaded => {
-        if (loaded && loaded.archived && !loaded.archivedAt && archivedAt) {
-          patchSession(stub.id, s => ({ ...s, archivedAt }), false);
-        }
-      });
+      if (stub.archivedAt && !legacyStampQueued.has(stub.id)) {
+        legacyStampQueued.add(stub.id);
+        legacyStampQueue.push({ id: stub.id, archivedAt: stub.archivedAt });
+      }
     }
+    if (legacyStampQueue.length) void drainLegacyArchivedStamps();
     return 0;
   }
   const { expired } = splitExpiredArchivedSessions(state.sessions, now, new Set(liveTurns.keys()));
@@ -1788,7 +1820,14 @@ export async function ensureSessionLoaded(id: string): Promise<Session | null> {
     sessionWriter.adopt(loaded, got.rev);
     const current = state.sessions.find(s => s.id === id);
     if (!current) return null;
-    set({ sessions: state.sessions.map(s => (s.id === id ? loaded : s)) });
+    const nextSessions = state.sessions.map(s => (s.id === id ? loaded : s));
+    if (state.activeSession === id) {
+      const remoteModel = loaded.preferences?.remoteModel ?? null;
+      set({ sessions: nextSessions, remoteModel });
+      saveUiResumeSnapshot({ activeSession: id, remoteModel, previewOpen: loaded.previewOpen ?? null });
+    } else {
+      set({ sessions: nextSessions });
+    }
     trimLoadedSessions(id);
     return loaded;
   })().finally(() => { loadingSessions.delete(id); });
@@ -2041,8 +2080,15 @@ export function deleteSession(id: string) {
     sessionWriter.forget(id);
     void chatTransport.remove(id).catch(() => undefined);
   }
+  const switchedTo = state.activeSession === id ? (sessions[0] ?? null) : null;
+  const nextActive = state.activeSession === id ? (switchedTo?.id ?? null) : state.activeSession;
   persistSessions(sessions);
-  set({ sessions, activeSession: state.activeSession === id ? (sessions[0]?.id ?? null) : state.activeSession });
+  set({ sessions, activeSession: nextActive });
+  if (switchedTo?.unloaded) {
+    void ensureSessionLoaded(switchedTo.id).then(loaded => {
+      if (loaded && state.activeSession === switchedTo.id) markRead(switchedTo.id);
+    });
+  }
   if (hasActiveBrowserView(id)) void closeBrowserSession(id);
   else forgetBrowserView(id);
   dropChatPhotoQueue(id);
@@ -2613,17 +2659,33 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
     }
     return;
   }
-  const existingTarget = explicitSessionId
-    ? state.sessions.find(s => s.id === explicitSessionId)
-    : state.activeSession
-      ? state.sessions.find(s => s.id === state.activeSession)
-      : undefined;
-  // Capture per-turn model choices BEFORE any await so switching chats mid-send never bleeds another chat's model into this turn.
+  const resume = options.goalAction === 'resume';
+  const planStart = options.planId;
+  // Pin target sessionId BEFORE any await so switching chats mid-send never bleeds another chat's state into this turn.
+  let sessionId = explicitSessionId ?? state.activeSession;
+  let existingTarget = sessionId ? state.sessions.find(s => s.id === sessionId) : undefined;
+  if (existingTarget?.unloaded) {
+    const hasPendingPhotos = !reattach && pendingChatPhotos(existingTarget.id).length > 0;
+    if (!text.trim() && !hasPendingPhotos && !resume && !planStart && !reattach) return;
+    const loaded = await ensureSessionLoaded(existingTarget.id);
+    if (!loaded) {
+      if (!reattach) pushToast('error', 'Could not open this chat', 'The host could not load its earlier messages. Try again in a moment.');
+      return;
+    }
+    if (!reattach && liveTurns.has(loaded.id)) {
+      const line = text.trim();
+      if (line && !planStart && !resume) {
+        try { if (!(await queueMessage(loaded.id, line))) pushToast('info', 'The assistant is still answering', 'Send your message when it has finished.'); }
+        catch (e) { pushToast('error', 'The message was not queued', plainFailureText(e instanceof Error ? e.message : String(e)).message); }
+      }
+      return;
+    }
+    existingTarget = loaded;
+  }
+  // Capture per-turn model choices from the loaded target BEFORE any turn await so switching chats mid-send never bleeds another chat's model into this turn.
   const turnRemoteModel: RemoteModelSelection | null = existingTarget ? (existingTarget.preferences?.remoteModel ?? null) : state.remoteModel;
   const turnLocalModel = state.library?.loaded ?? state.library?.current ?? null;
   const turnNativeModelId = nativeState()?.instances.length ? nativeState()?.defaultId : undefined;
-  const resume = options.goalAction === 'resume';
-  const planStart = options.planId;
   const loopCommand = options.fromLoop || resume || planStart || reattach ? null : parseLoop(text.trim());
   if (loopCommand) { await runLoopCommand(loopCommand); return; }
   const demoPrompt = resume || planStart || reattach ? null : timeSkipPrompt(text.trim());
@@ -2640,16 +2702,14 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
     const why = noModelNotice(nativeState(), { remote: !!turnRemoteModel, libraryLoaded: !!state.library?.loaded });
     if (why) { pushToast('info', why.title, why.message); return; }
   }
-  const photoTarget = explicitSessionId ?? state.activeSession;
+  const photoTarget = sessionId;
   const pictureCheck=pictureStatus(nativeState(),turnRemoteModel,state.providers);
   if(!reattach&&pendingChatPhotos(photoTarget).length&&!pictureCheck.ok){pushToast('error','This model cannot read pictures',tr(pictureCheck.message));return;}
   const pictures=reattach?[]:takeChatPhotos(photoTarget);
   const body=text.trim()||(pictures.length?'Describe this picture.':'');
   if(!body&&!resume&&!planStart&&!reattach)return;
 
-  let sessionId = explicitSessionId ?? state.activeSession;
   if (!sessionId) sessionId = newSession().id;
-  else if (state.sessions.find(s => s.id === sessionId)?.unloaded) await ensureSessionLoaded(sessionId);
 
   const quoteSources = takeQuoteSources(body);   // #5993: the numbers of a numbered quote and the messages they came from
   const userMsg: ChatMessage = { id: uid('m'), role: 'user', content: options.shown ?? body, at: new Date().toISOString(),...(pictures.length?{photos:pictures}:{}),...(options.markdown?{markdown:true}:{}),...(quoteSources?{quotes:quoteSources}:{}) };

@@ -54,7 +54,7 @@ import { Btn, Dialog, Icon, IconBtn, ErrorNotice, type IconName } from '../compo
 import { composerCap, scrollBehavior } from '../lib/responsive';
 import { relTime, cx, duration, tokens, tps } from '../lib/format';
 import { chosenRemote, hasModelToChat, showNoModelHint } from '../lib/composer-model';
-import { addQuote, clearQuotes, removeQuote, createSubagentExample, getState, go, parkMessage, takeParked, pushToast, setPreviewTabClosed, setPreviewPanelClosed, branchFrom, markRead, retryLast, selectSession, rewindTo, sendMessage, steerMessage, stopStreaming, useStore, } from '../lib/store';
+import { addQuote, clearQuotes, removeQuote, createSubagentExample, ensureSessionLoaded, getState, go, parkMessage, takeParked, pushToast, setPreviewTabClosed, setPreviewPanelClosed, branchFrom, markRead, retryLast, selectSession, rewindTo, sendMessage, steerMessage, stopStreaming, useStore, } from '../lib/store';
 import { CopyBtn } from '../components/CopyBtn';
 import { KEYS_UP, PILL_DISTANCE, distanceFromBottom, followAfterScroll, wheelLeavesBottom } from '../lib/follow-scroll';
 import { getSlashCommands } from '../lib/commands';
@@ -128,6 +128,10 @@ export function ChatScreen() {
         if (session && session.id !== activeId)
             selectSession(session.id);
     }, [session?.id, activeId]);
+    useEffect(() => {
+        if (session?.unloaded)
+            void ensureSessionLoaded(session.id);
+    }, [session?.id, session?.unloaded]);
     const splitRef = useRef<HTMLDivElement>(null);
     const [splitWidth, setSplitWidth] = useState(0);
     const [previewFraction, setPreviewFraction] = useState(() => {

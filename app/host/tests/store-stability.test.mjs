@@ -18,7 +18,7 @@ const root = resolve(here('..'));
 const read = p => readFileSync(resolve(root, p), 'utf8');
 let loads = 0;
 
-async function loadStore({ hostChats = {}, searchHits = {} } = {}) {
+async function loadStore({ hostChats = {}, searchHits = {}, onGet = null, failGetIds = new Set() } = {}) {
   const memory = new Map([['strata.chats.host.v1', '1']]);
   const sessionMem = new Map();
   globalThis.window ??= globalThis;
@@ -102,6 +102,8 @@ async function loadStore({ hostChats = {}, searchHits = {} } = {}) {
       const id = decodeURIComponent(m[1]);
       if (method === 'GET') {
         host.gets.push(id);
+        if (onGet) await onGet(id);
+        if (failGetIds.has(id)) return reply(500, { error: 'Host read failed' });
         const found = host.chats.get(id);
         return found ? reply(200, { rev: found.rev, session: found.session }) : reply(404, { error: 'No such chat.' });
       }
@@ -435,5 +437,157 @@ test('Cross-chat UI guards & Hy4.1-Flash GGUF recognition (#57)', () => {
   assert.match(chatSrc, /activeSessionRef\.current === sid && getState\(\)\.activeSession === sid/);
   assert.match(chatSrc, /const restoreTargetDraft = \(\) =>/);
   assert.match(photosSrc, /const latest=queues\.get\(k\)\?\?\[\]/);
+  assert.match(chatSrc, /if \(session\?\.unloaded\)\s*void ensureSessionLoaded\(session\.id\);/);
+});
+
+test('ALL-07 (#11424) regressions: deleteSession fallback loads unloaded chat, API remoteModel restored on lazy-load, failed lazy-load aborts sendMessage, and legacy archive stamping stays sequential', async () => {
+  // 1. deleteSession falling back to an unloaded sessions[0] must trigger ensureSessionLoaded
+  {
+    const mk = (id, updatedAt, text) => ({
+      rev: 1,
+      bytes: 20 * 1024 * 1024,
+      session: {
+        id, title: `Title ${id}`, createdAt: updatedAt, updatedAt,
+        messages: [{ id: `m-${id}`, role: 'user', content: text, at: updatedAt }],
+        workspace: 'ws', tokensIn: 0, tokensOut: 0,
+      },
+    });
+    const { store, host, restore } = await loadStore({
+      hostChats: {
+        'c-newest': mk('c-newest', '2026-04-02T00:00:00Z', 'Newest message'),
+        'c-older': mk('c-older', '2026-04-01T00:00:00Z', 'Older full history'),
+      },
+    });
+    try {
+      await store.loadChatsFromHost();
+      assert.equal(store.getState().sessions.find(s => s.id === 'c-older').unloaded, true);
+      store.selectSession('c-newest');
+      assert.equal(store.getState().activeSession, 'c-newest');
+      host.gets.length = 0;
+
+      store.deleteSession('c-newest');
+      assert.equal(store.getState().activeSession, 'c-older');
+      await new Promise(r => setTimeout(r, 25));
+
+      const fallback = store.getState().sessions.find(s => s.id === 'c-older');
+      assert.ok(host.gets.includes('c-older'), 'deleteSession triggers lazy-load for unloaded fallback chat');
+      assert.equal(fallback.unloaded, undefined);
+      assert.equal(fallback.messages[0].content, 'Older full history');
+    } finally {
+      restore();
+    }
+  }
+
+  // 2. ensureSessionLoaded restores active remoteModel; sendMessage loads unloaded API-model chat before capturing remoteModel and aborts safely on load failure
+  {
+    const remoteA = { connectionId: 'conn-1', modelId: 'api-model-a' };
+    const remoteB = { connectionId: 'conn-1', modelId: 'api-model-b' };
+    const mkApi = (id, updatedAt, remoteModel, msg) => ({
+      rev: 1,
+      bytes: 20 * 1024 * 1024,
+      session: {
+        id, title: `API ${id}`, createdAt: updatedAt, updatedAt,
+        messages: [
+          { id: `u-${id}`, role: 'user', content: msg, at: updatedAt },
+          { id: `a-${id}`, role: 'assistant', content: `Reply to ${msg}`, at: updatedAt },
+        ],
+        workspace: 'ws', tokensIn: 0, tokensOut: 0,
+        ...(remoteModel ? { preferences: { remoteModel } } : {}),
+      },
+    });
+    const { store, host, restore } = await loadStore({
+      hostChats: {
+        'c-local': mkApi('c-local', '2026-04-04T00:00:00Z', null, 'Local chat'),
+        'c-api-open': mkApi('c-api-open', '2026-04-03T00:00:00Z', remoteA, 'First API question'),
+        'c-api-send': mkApi('c-api-send', '2026-04-02T00:00:00Z', remoteB, 'Second API question'),
+        'c-broken': mkApi('c-broken', '2026-04-01T00:00:00Z', remoteA, 'Cannot load'),
+      },
+      failGetIds: new Set(['c-broken']),
+    });
+    try {
+      await store.loadChatsFromHost();
+      assert.equal(store.getState().sessions.find(s => s.id === 'c-api-open').unloaded, true);
+      assert.equal(store.getState().sessions.find(s => s.id === 'c-api-send').unloaded, true);
+      assert.equal(store.getState().sessions.find(s => s.id === 'c-broken').unloaded, true);
+
+      // 2a: selecting unloaded API chat restores state.remoteModel once lazy-load resolves
+      store.selectSession('c-api-open');
+      await new Promise(r => setTimeout(r, 25));
+      assert.deepEqual(store.getState().remoteModel, remoteA, 'ensureSessionLoaded syncs state.remoteModel for active chat');
+
+      // 2b: sendMessage directly to an unloaded API chat loads it first so remoteModel & prior history are preserved
+      await store.sendMessage('Continue API thread', { sessionId: 'c-api-send' });
+      assert.equal(host.streams.length, 1);
+      assert.deepEqual(host.streams[0].body.remoteModel, remoteB, 'sendMessage uses loaded chat remoteModel');
+      assert.equal(host.streams[0].body.history.length, 2, 'sendMessage includes loaded prior history');
+
+      // 2c: transient lazy-load failure aborts sendMessage with an error toast and never corrupts the unloaded stub
+      const streamsBefore = host.streams.length;
+      const toastsBefore = store.getState().toasts.length;
+      await store.sendMessage('Should abort safely', { sessionId: 'c-broken' });
+      assert.equal(host.streams.length, streamsBefore, 'failed lazy-load never starts a stream');
+      assert.equal(host.puts.filter(p => p.id === 'c-broken').length, 0, 'failed lazy-load never writes stub');
+      const broken = store.getState().sessions.find(s => s.id === 'c-broken');
+      assert.equal(broken.unloaded, true, 'stub stays unloaded after failed lazy-load');
+      assert.equal(broken.messages.length, 0, 'stub messages remain empty');
+      assert.ok(store.getState().toasts.length > toastsBefore, 'error toast shown on failed lazy-load');
+    } finally {
+      restore();
+    }
+  }
+
+  // 3. pruneExpiredArchivedSessions stamps legacy unloaded archived chats strictly sequentially (max 1 in-flight GET) and re-stubs after flush
+  {
+    let inFlight = 0;
+    let maxConcurrent = 0;
+    const mkArch = (id, updatedAt, archived) => ({
+      rev: 1,
+      bytes: 20 * 1024 * 1024,
+      session: {
+        id, title: `Chat ${id}`, createdAt: updatedAt, updatedAt,
+        messages: [{ id: `m-${id}`, role: 'user', content: `Body of ${id}`, at: updatedAt }],
+        workspace: 'ws', tokensIn: 0, tokensOut: 0,
+        ...(archived ? { archived: true } : {}),
+      },
+    });
+    const { store, host, restore } = await loadStore({
+      hostChats: {
+        'c-active': mkArch('c-active', '2026-04-05T00:00:00Z', false),
+        'arch-1': mkArch('arch-1', '2026-04-04T00:00:00Z', true),
+        'arch-2': mkArch('arch-2', '2026-04-03T00:00:00Z', true),
+        'arch-3': mkArch('arch-3', '2026-04-02T00:00:00Z', true),
+        'arch-4': mkArch('arch-4', '2026-04-01T00:00:00Z', true),
+      },
+      onGet: async (id) => {
+        if (!id.startsWith('arch-')) return;
+        inFlight++;
+        if (inFlight > maxConcurrent) maxConcurrent = inFlight;
+        await new Promise(r => setTimeout(r, 12));
+        inFlight--;
+      },
+    });
+    try {
+      await store.loadChatsFromHost();
+      // Wait for all 4 legacy archived chats to be stamped sequentially.
+      for (let i = 0; i < 40 && host.puts.filter(p => p.id.startsWith('arch-')).length < 4; i++) {
+        await new Promise(r => setTimeout(r, 15));
+      }
+      const archPuts = host.puts.filter(p => p.id.startsWith('arch-'));
+      assert.equal(archPuts.length, 4, 'all 4 legacy archived chats were stamped and flushed');
+      assert.equal(maxConcurrent, 1, 'legacy archived chat stamping runs strictly sequentially (max 1 concurrent fetch)');
+      for (const p of archPuts) {
+        assert.ok(p.session.archivedAt, `${p.id} saved with archivedAt`);
+        assert.equal(p.session.messages.length, 1, `${p.id} preserved its full messages`);
+      }
+      // After flushing, legacy archived chats return to unloaded stubs so startup RAM stays within the #11424 cap.
+      for (const id of ['arch-1', 'arch-2', 'arch-3', 'arch-4']) {
+        const stub = store.getState().sessions.find(s => s.id === id);
+        assert.equal(stub.unloaded, true, `${id} re-evicted to unloaded stub after stamp flush`);
+        assert.ok(stub.archivedAt, `${id} stub retains stamped archivedAt`);
+      }
+    } finally {
+      restore();
+    }
+  }
 });
 
