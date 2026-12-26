@@ -22,7 +22,7 @@ import { plainFailureText } from '../lib/plain-errors';
 import { api } from '../lib/client';
 import { go, setSettingsSection, selectRemoteModel, pushToast } from '../lib/store';
 import { useLocation } from '../lib/router';
-import { versionForParam } from '../lib/models-param';
+import { initialModelSelection, versionForParam } from '../lib/models-param';
 import { installedListPending, nativeAction, useNative, type NativeJob } from '../lib/native';
 import { tuneEffective } from '../lib/native-tune';
 import { tunedFields } from '../lib/tune-values';
@@ -193,14 +193,24 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     const draftingWords: Record<string, string> = { auto: 'Auto (recommended)', mtp: 'MTP', dflash2: 'DFlash2', off: 'Off' };
     const values = useMemo(() => ({ family: selectedSize?.sourceFamily, model: selectedSize?.model, context, vision: selectedSize?.images ? vision : 'no', kv, low_ram: lowRam, resourceProfile, ...(cardsGpus.length > 1 ? { gpus: cardsGpus.join(',') } : cardsGpus.length === 1 ? { gpu: cardsGpus[0] } : {}), ...(roleCards.length > 1 && roles && (customRoles || savedDiffers) ? { gpuRoles: effectiveRoles } : {}), loadAfter: true, multiple: expert && multiple, ...(q4Own ? { kv: q4Kv } : {}) }), [selectedSize?.sourceFamily, selectedSize?.model, context, vision, kv, q4Own, q4Kv, lowRam, resourceProfile, cardsGpus.join(','), roles, customRoles, savedDiffers, expert, multiple]);
     const downloadValues = { ...values, ...(draftingChoices ? { drafting } : {}), ...((isLingSelected || (isQ4Selected && qwen4MtpReady(selectedSize?.model, undefined, selectedSize?.qwen4?.backend))) && lingMtp !== 'auto' ? (isQ4Selected && q4Dflash2Ready && lingMtp === 'dflash2' ? { drafting: 'dflash2' } : { mtp: lingMtp }) : {}), ...(q4LoopReady && q4Loop === 'on' ? { loop: 'on' } : {}), ...(q4PleOptions.length ? { ple: q4Ple } : {}), ...(isLingSelected && lingSkip === 'medium' ? { ling_skip: lingSkip } : {}), vision: selectedSize?.images && vision !== 'no' ? 'yes' : 'no', loadVision: selectedSize?.images ? vision : 'no', ...(noReader ? { visionUnavailable: true } : {}), ...(contextPicked ? { contextChosen: true } : {}) };
-    useEffect(() => { if (!native?.catalog || family)
-        return; const current = native.instances.find(i => i.id === native.defaultId); const rec = native.catalog.recommendation ?? { family: null, model: null }; const loadedFamily = families.find(f => f.sizes.some(s => s.id === current?.model)); const have = new Set((native.installed?.models ?? []).filter(m => m.ready).map(m => m.model)); const installedFamily = families.find(f => f.sizes.some(s => have.has(s.id))); const diskFamily = families.find(f => f.sizes.some(s => s.files_on_disk)); const f = loadedFamily ?? installedFamily ?? diskFamily ?? families.find(f => f.family === rec.family || f.sizes.some(s => s.sourceFamily === rec.family)) ?? families[0]; if (f) {
-        setFamily(f.family);
-        const first = f.sizes.find(s => s.id === current?.model) ?? f.sizes.find(s => have.has(s.id)) ?? f.sizes.find(s => s.files_on_disk) ?? f.sizes.find(s => s.model === rec.model) ?? f.sizes[0];
-        setSize(first?.id ?? '');
-        // 128K for every configuration (the engine's own recommendation is not what the app opens with).
-        setContext(defaultContext(native.catalog.contexts));
-    } }, [native?.catalog]);
+    useEffect(() => {
+        if (!native?.catalog || installedListPending(native) || family)
+            return;
+        const current = native.instances.find(i => i.id === native.defaultId);
+        const have = new Set((native.installed?.models ?? []).filter(m => m.ready).map(m => m.model));
+        const pick = initialModelSelection(families, {
+            currentModel: current?.model,
+            lastLoadedModel: native.lastLoadedModel,
+            readyIds: have,
+            recommendation: native.catalog.recommendation,
+        });
+        if (pick) {
+            setFamily(pick.family);
+            setSize(pick.sizeId);
+            // 128K for every configuration (the engine's own recommendation is not what the app opens with).
+            setContext(defaultContext(native.catalog.contexts));
+        }
+    }, [native?.catalog, native?.installed, native?.lastLoadedModel]);
     // The version that is selected: a model already on this PC shows the settings it was prepared with (so loading it never asks to download);
     // a model that is not yet downloaded starts with Read pictures ON (owner rule: pictures on by default). This runs when the SELECTION or the
     // installed settings change, not when the page opens again: coming back from another tab keeps what was chosen.
