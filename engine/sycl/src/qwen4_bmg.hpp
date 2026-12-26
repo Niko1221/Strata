@@ -80,7 +80,7 @@ inline bool qsa() {
         const char* value = std::getenv("STRATA_SYCL_QWEN4_QSA");
         return !value || value[0] != '0';
     }();
-    return enabled && resident();
+    return enabled && (resident() || partial_q4s());
 }
 inline bool dense_gdn() {
     static const bool enabled = [] {
