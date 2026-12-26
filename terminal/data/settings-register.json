@@ -15474,6 +15474,42 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GDN_AB_KBURST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 2399,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-26",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-26",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in: dispatch 0-ULP gdn_ab_wide_kburst_kernel for T>=4 when 16-byte aligned.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GDN_BV8",
    "backends": [
     "cuda-hip"
@@ -21612,6 +21648,42 @@
    "status": "default",
    "owner": "sycl/kernels",
    "note": "[auto] on unless set to 0 (sycl/src/kernels/cuda/fused_gr.dp.cpp:2451)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HC_L2_PREFETCH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 5217,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-26",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-26",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in: issue prefetch.global.L2 for SoA128 hc_up weights (incl. scale tail) during hc_down.",
    "retire_after": "",
    "retired_in": ""
   },
