@@ -569,9 +569,9 @@ int run_serve(Engine& e, const ServeOpts& so) {
 
 
 int run_serve_dual(Engine& e0, Engine& e1, const ServeOpts& so) {
-    std::printf("INFO engine=ncsy-serve-0 arch=nemochonk backend=sycl gpus=2 blocks=%d vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=0 mtp=0 images=0 prefix_cache=%d\n",
+    std::printf("INFO engine=ncsy-serve-0 arch=nemochonk backend=sycl gpus=2 blocks=%d vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=0 mtp=%d images=0 prefix_cache=%d\n",
                 static_cast<int>(e0.lids.size()), e1.V, e0.CH, e0.n_resident + e1.n_resident, static_cast<int>(e0.ents.size()),
-                e0.n_resident + e1.n_resident, static_cast<int>(e0.ents.size()), so.prefix_cache ? 1 : 0);
+                e0.n_resident + e1.n_resident, static_cast<int>(e0.ents.size()), e1.mtp.loaded ? 1 : 0, so.prefix_cache ? 1 : 0);
     std::printf("READY %d stop\n", e0.o.max_ctx);
     std::fflush(stdout);
     struct DualCkpt { Ckpt c0, c1; uint64_t used = 0; };
@@ -658,7 +658,29 @@ int run_serve_dual(Engine& e0, Engine& e1, const ServeOpts& so) {
         int next = (max_new > 0) ? e1.next_token_greedy() : 2;
         int gen_cnt = 0;
         const char* finish = "length";
-        while (gen_cnt < max_new) {
+        if (e1.mtp.loaded) {
+            mtp_begin_request(e1, ids.data(), n);
+            e1.sync();
+            mtp_note_tokens(e1, &next, 1);
+            std::printf("T %d\n", next); std::fflush(stdout);
+            ++gen_cnt;
+            bool stop = (next == 2);
+            if (stop) finish = "stop";
+            std::vector<int32_t> em;
+            const int limit = std::min(max_new, e0.o.max_ctx - n);
+            while (!stop && gen_cnt < limit) {
+                em.clear();
+                mtp_spec_cycle(e1, next, limit - gen_cnt, em, stop, nullptr, nullptr, &e0, h_stage.data());
+                for (int32_t tk : em) {
+                    live.push_back(next);
+                    std::printf("T %d\n", tk);
+                    ++gen_cnt;
+                    next = tk;
+                }
+                std::fflush(stdout);
+                if (stop) { finish = "stop"; break; }
+            }
+        } else while (gen_cnt < max_new) {
             std::printf("T %d\n", next); std::fflush(stdout);
             ++gen_cnt;
             if (next == 2) { finish = "stop"; break; }
@@ -670,7 +692,9 @@ int run_serve_dual(Engine& e0, Engine& e1, const ServeOpts& so) {
         }
         const double tg_ms = (now_s() - tg0) * 1000.0;
         add_ckpt();
-        std::printf("DONE %d %d %.2f %.2f %s 0 0 %d 0 0 0 0\n", gen_cnt, n, pp_ms, tg_ms, finish, reused);
+        std::printf("DONE %d %d %.2f %.2f %s %llu %llu %d 0 0 0 0\n", gen_cnt, n, pp_ms, tg_ms, finish,
+                    e1.mtp.loaded ? static_cast<unsigned long long>(e1.mtp.accepted) : 0ull,
+                    e1.mtp.loaded ? static_cast<unsigned long long>(e1.mtp.drafted) : 0ull, reused);
         std::fflush(stdout);
     }
     return 0;

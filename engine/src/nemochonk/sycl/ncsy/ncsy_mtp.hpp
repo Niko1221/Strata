@@ -174,6 +174,7 @@ void mtp_prefill_tail(Engine& E, const int32_t* prompt, int Pn, const float* h_c
 MtpProxyResult mtp_draft_step(Engine& E, int32_t tok, int cell_pos, int step_kind);
 int mtp_spec_cycle(Engine& E, int32_t y_cur, int budget, std::vector<int32_t>& emitted, bool& stop,
                    const std::function<void(int)>& prep_sampler = nullptr,
-                   const std::function<int(int)>& sample_row = nullptr);
+                   const std::function<int(int)>& sample_row = nullptr,
+                   Engine* peer0 = nullptr, float* h_stage = nullptr);
 
 }  // namespace ncsy
