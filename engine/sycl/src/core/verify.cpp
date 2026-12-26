@@ -2134,7 +2134,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                     auto* scores = scores_ + size_t(tb) * max_blocks_;
                     auto* ids = sel_ + size_t(tb) * cap_;
 #ifdef STRATA_Q4S_BMG_AOT
-                    const bool native = ar_on() && !ep_on() && !batch_rec_ && lb_ == 0 && le_ == g.n_layers;
+                    const bool native = (ar_on() || partial) && !ep_on() && !batch_rec_ && lb_ == 0 && le_ == g.n_layers;
                     if (!native || !q4s_block_scores(st.idx_pooled, st.idx_dead, query, steps, n, max_blocks_, s, scores, cs, 0))
 #endif
                         qsa_block_scores(st.idx_pooled, st.idx_dead, query, steps, n, max_blocks_, s, scores, cs);

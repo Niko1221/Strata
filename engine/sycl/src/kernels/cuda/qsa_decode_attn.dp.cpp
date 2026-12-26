@@ -2648,6 +2648,69 @@ class B60QsaFloat4;
 thread_local bool b60_qsa_float4_probe_mode=false;
 
 class QsaVectorCodes;
+
+#if defined(STRATA_Q4S_BMG_AOT)
+// Each query has at most 33 chunks in the verifier and 512 in the MTP window.
+// Read only chunks that the producer initialized. Share their scalar metadata
+// across a subgroup and preserve the serial order of each output dot product.
+inline void merge_q4s_chunks(sycl::queue& queue, const float* sums, const float* maxima, const float* weights,
+                             const int32_t* steps, int chunks, float* output, int queries, size_t stride) {
+    constexpr int heads = 16, lanes = 16, threads = 32;
+    static_assert(HD % threads == 0);
+    queue.parallel_for(sycl::nd_range<1>(size_t(queries) * heads * HD, threads),
+      [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+        const auto sg = item.get_sub_group();
+        const int lane = sg.get_local_linear_id();
+        const int id = item.get_global_linear_id();
+        const int query = id / (heads * HD), head = id / HD % heads, column = id % HD;
+        const int width = steps[query * kStepCount + kStepWidth];
+        const int count = width > 0 ? sycl::min(chunks, 1 + (width - 1) / CHUNK) : 0;
+        const size_t start = (head / G) * chunks * G + head % G;
+        const auto* m = maxima + query * stride + start;
+        const auto* l = weights + query * stride + start;
+        const auto* a = sums + query * stride + start * HD + column;
+        float peak = -FLT_MAX;
+        constexpr int batch = 8 * lanes;
+        const int bound = count - count % batch;
+        for (int first = 0; first < bound; first += batch) {
+            float local[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) local[j] = m[(first + lane + j * lanes) * G];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) peak = sycl::fmax(peak, local[j]);
+        }
+        for (int i = bound + lane; i < count; i += lanes) peak = sycl::fmax(peak, m[i * G]);
+        peak = sycl::reduce_over_group(sg, peak, sycl::maximum<float>());
+        float acc = 0.f, denom = 0.f;
+        int c = 0;
+        for (; c + lanes <= count; c += lanes) {
+            float values[lanes];
+#pragma unroll
+            for (int j = 0; j < lanes; ++j) values[j] = a[(c + j) * G * HD];
+            const float row_max = m[(c + lane) * G], mass = l[(c + lane) * G];
+#pragma unroll
+            for (int j = 0; j < lanes; ++j) {
+                const float v = sycl::select_from_group(sg, row_max, j);
+                const float normalizer = sycl::select_from_group(sg, mass, j);
+                const float w = sycl::native::exp(v - peak);
+                const float next_sum = sycl::fma(values[j], w, acc);
+                const float next_mass = sycl::fma(normalizer, w, denom);
+                acc = v == -FLT_MAX ? acc : next_sum;
+                denom = v == -FLT_MAX ? denom : next_mass;
+            }
+        }
+        for (; c < count; ++c) {
+            const float v = m[c * G];
+            if (v == -FLT_MAX) continue;
+            const float w = sycl::native::exp(v - peak);
+            denom = sycl::fma(l[c * G], w, denom);
+            acc = sycl::fma(a[c * G * HD], w, acc);
+        }
+        output[id] = denom > 0.f ? acc / denom : 0.f;
+      });
+}
+#endif
+
 }
 static void launch_normal_qsa_vector(int mode,const float* q,const QsaAttnPools& pools,
     const int32_t* ids,const int32_t* steps,int64_t cap,const QsaShapes& sh,
@@ -2690,6 +2753,14 @@ static void launch_normal_qsa_vector(int mode,const float* q,const QsaAttnPools&
         qsa_merge_two_stage_probe(1, scratch, chunks, secondary, attn, stream);
         return;
     }
+#if defined(STRATA_Q4S_BMG_AOT)
+    if (strata::qwen4_bmg::partial_q4s() && G == 8 && sh.n_head == 16 && sh.n_head_kv == 2 && sh.head_dim == HD &&
+        steps && nq <= 2 && (cap == 2051 || (cap == 32768 && nq == 1)) && !b60_layout_requested() &&
+        merge_active_on(queue->get_device())) {
+        merge_q4s_chunks(*queue, scratch, pm, pl, steps, chunks, attn, int(nq), stride);
+        return;
+    }
+#endif
     queue->parallel_for<dpct_kernel_name<class qsa_vector_codes_merge>>(
         sycl::nd_range<3>(sycl::range<3>(1,nq,size_t(sh.n_head)*THREADS),sycl::range<3>(1,1,THREADS)),props,
         [=](sycl::nd_item<3>){attn_merge_kernel(scratch,pm,pl,chunks,attn,stride);});
