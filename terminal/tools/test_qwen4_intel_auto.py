@@ -362,7 +362,7 @@ class Q2KXLOfferedOnCudaHip(unittest.TestCase):
             row = F.GGUF_QUANTS[b]
             self.assertEqual(row["revision"], "57c1c9fe6aeb68330d48cbe970f17e514896ba88")
             self.assertIn("offset", row["mtp_patch"])
-            self.assertEqual(row["backends"], ("cuda", "hip", "sycl", "metal") if b in ("GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S") else ("cuda", "hip", "sycl"))
+            self.assertEqual(row["backends"], ("cuda", "hip", "sycl", "metal"))
         self.assertNotIn("mtp_patch", F.GGUF_QUANTS["GSQ-RCO-Q2_K_XL"])
         self.assertEqual(F.GGUF_QUANTS["GSQ-RCO-Q2_K_XL"]["backends"], ("cuda", "hip", "sycl"))
 

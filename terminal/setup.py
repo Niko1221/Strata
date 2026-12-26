@@ -12745,7 +12745,7 @@ def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path, build: str | None
             fail(str(hdr.get("error") or f"invalid Qwen4 GGUF header in {shard1.name}"),
                  "choose a supported Qwen4 GGUF build or check the downloaded file")
     trunk = folder / qwen4_family.gguf_trunk_view(build)
-    split_args = qwen4_family.gguf_split_args(build)       # the row's extra split arguments are part of the stamp: other arguments, another trunk (made again)
+    split_args = qwen4_family.gguf_split_args(build, backend=backend)       # the row's extra split arguments are part of the stamp: other arguments, another trunk (made again)
     if direct_native and not split_args and not trunk.is_file():
         prepared_again(pack, "iq_pack")
         pack_there = (pack / "native_experts.txt").exists() and (pack / "tokenizer" / "vocab.json").exists()
@@ -13091,7 +13091,7 @@ def refresh_stale_drafter(cfg_path: Path) -> int:
                 warn(f"{name} is not next to the draft layer: the earlier draft layer is used")
                 return 0
             trunk = Path(args[args.index("--native") + 1]) if "--native" in args[:-1] else None
-            split_args = qwen4_family.gguf_split_args(build)
+            split_args = qwen4_family.gguf_split_args(build, backend=cfg.get("backend"))
             tied = trunk is not None and trunk.is_file() and prepared_files.source_state(trunk, shard1, split_args) == "same"
             qwen4_gguf_upgrade_shard1(None, shard1, build, rt=rt)
             if tied and prepared_files.source_state(trunk, shard1, split_args) == "changed" and _shard_is_pinned(shard1, build):
@@ -13668,7 +13668,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     step(5, f"downloading {fam['title']} {model}")
     trunk_was = prep / qwen4_family.gguf_trunk_view(model)
     shard1_was = folder / qwen4_family.gguf_files(model)["shard1"][0].rsplit("/", 1)[-1]
-    split_was = qwen4_family.gguf_split_args(model)
+    split_was = qwen4_family.gguf_split_args(model, backend=backend)
     tied = shard1_was.is_file() and trunk_was.is_file() and prepared_files.source_state(trunk_was, shard1_was, split_was) == "same"      # the trunk view was cut from this file as it is now
     shard1 = qwen4_gguf_fetch(a, "shard1", folder, own, model, patch=mtp_mode != "off" and sidecar_path is None)
     if tied and shard1 == shard1_was and prepared_files.source_state(trunk_was, shard1, split_was) == "changed" and model in qwen4_family.GSQ_BUILDS and _shard_is_pinned(shard1, model):

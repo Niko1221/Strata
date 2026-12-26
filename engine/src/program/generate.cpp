@@ -20215,6 +20215,9 @@ int main(int argc, char** argv) {
             };
         }
         int64_t pp_total = 0, pp_from = 0, pp_next_check = 0;
+#if defined(STRATA_GPU_METAL)
+        int64_t pp_cut_ckpt = 0;   // the checkpoint the current prompt segment ends on (turn, root, message, pin), else 0
+#endif
         int64_t pp_check_anchor = 0;   // #6052: where the request resumed: the periodic checkpoints sit on its grid
         bool pp_tail_saved = false;
         // #471: the position the prompt pass has read up to (a chunk's or a window's end): what a request cancelled
@@ -20477,6 +20480,24 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+#if defined(STRATA_GPU_METAL)
+            if (use_mtp && cur_mtp.window() > 0) {
+                // #6415 (STRATA_METAL_MTP_SKIP): the Metal draft layer computes only the cells its attention can still read
+                // (MtpDrafter::first_needed_for): the prompt's tail, and the same margin before the next mid-prompt checkpoint
+                // this request may save, so a conversation restored there has its draft K/V.
+                int64_t next_ckpt = 0;
+                if (o.prompt_cache > 0) {
+                    strata::core::mtp_rows::Ahead ah;
+                    ah.pp_total = pp_total;
+                    ah.cut = pp_cut_ckpt;
+                    ah.periodic = o.prompt_cache_every > 0 ? pp_next_check : 0;
+                    ah.tail = o.prompt_cache_tail && o.prompt_cache_every > 0 && !multi_gpu && !pp_tail_saved;
+                    ah.max_chunk = cur_mtp.prompt_chunk_max();
+                    next_ckpt = strata::core::mtp_rows::next_checkpoint(ah, p0, T);
+                }
+                cur_mtp.set_next_checkpoint(next_ckpt);
+            }
+#endif
             if (!e.empty() || (use_mtp && !batched && !cur_mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
 #if defined(STRATA_HAVE_DFLASH2)
             if (use_df2) {
@@ -30185,6 +30206,9 @@ int main(int argc, char** argv) {
             pp_check_anchor = resume;
             pp_next_check = reread_to > 0 || !req_ckpt ? INT64_MAX : resume + o.prompt_cache_every;   // ckpt=0: none
             pp_tail_saved = reread_to > 0 || !req_ckpt;   // ckpt=0 (#861): no tail checkpoint either
+#if defined(STRATA_GPU_METAL)
+            pp_cut_ckpt = 0;
+#endif
             {
                 std::lock_guard<std::mutex> lk(part_mu);
                 part_at.clear();
@@ -32799,6 +32823,9 @@ int main(int argc, char** argv) {
             bool shared_kv_oom_abort = false;
             for (const int64_t to : cuts) {
                 if (to <= at) continue;
+#if defined(STRATA_GPU_METAL)
+                pp_cut_ckpt = (to == turn_at || to == root_at || to == message_at || to == pin_at) ? to : 0;
+#endif
                 err.clear();
                 const bool sb_needs_part = strata::prefill::suffix_batch_enabled() && !co_set.empty() && !co_suffix_done &&
                                            admit_slot >= 0 && req_imgs.empty() && !(co_lcp_cut > 0 && to <= co_lcp_cut);
@@ -36706,6 +36733,13 @@ int main(int argc, char** argv) {
                              (long long) mk_exch, (double) mk_asked / w, (double) mk_rows / w, (double) mk_take / w,
                              mk_ms / w);
             }
+#if defined(STRATA_GPU_METAL)
+            // #6415: STRATA_METAL_MTP_SKIP kept only the draft rows the prompt's end and its checkpoints need, so a read
+            // cancelled part way has no draft K/V behind pp_reached: continue from a saved checkpoint, not from there.
+            const bool partial_draft_ok = !(use_mtp && mtp.window() > 0) || pp_reached <= pp_from;
+#else
+            constexpr bool partial_draft_ok = true;
+#endif
             if (!cancelled) {
                 // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from
                 // (the checkpoints taken while reading it are still good)
@@ -36720,7 +36754,7 @@ int main(int argc, char** argv) {
                             live_ok = false;
                     }
                 }
-            } else if (!nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && req_ckpt &&
+            } else if (partial_draft_ok && !nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && req_ckpt &&
                        pp_reached <= (int64_t) cur.size()) {
                 // #1620: stopped between two windows (or before the first token was read): the session is exactly at
                 // pp_reached, so it stays the live conversation - the next request continues from it or parks it.
@@ -37295,7 +37329,7 @@ int main(int argc, char** argv) {
                     dsl.checks.clear();
                     dsl.active = false;
                     dsl.partial = false;
-                    const bool keep_cancelled = cancelled && !nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 &&
+                    const bool keep_cancelled = partial_draft_ok && cancelled && !nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 &&
                                                 req_ckpt && live_imgs.empty() && !live.empty();
                     if ((eplan.keep_cached_on_end || keep_cancelled) && !live.empty()) {
                         dsl.ids = live;
