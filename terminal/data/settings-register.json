@@ -85570,6 +85570,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_RDNA1_PKF16_GEMM",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/gemm.cu",
+     "line": 1916,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-26",
+   "since": "",
+   "last_commit": "",
+   "last_date": "2026-12-26",
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Opt-in RDNA1 (gfx1010/1011/1012) native v_pk_fma_f16 double-buffered LDS prefill GEMM (engine/src/prefill/gemm.cu).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_RDNA23",
    "backends": [
     "cuda-hip"

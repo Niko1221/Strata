@@ -83,9 +83,10 @@ inline HipExpertLayout hip_make_expert_layout(int gu_type, int d_type, int64_t n
 }
 
 #if defined(__HIPCC__)
+#include "strata/hip_compat/dp4a_rdna1.hpp"
 
 // ===========================================================================
-// RDNA2 / RDNA3 / RDNA3.5 / RDNA4 Wave32 device primitives
+// RDNA1 / RDNA2 / RDNA3 / RDNA3.5 / RDNA4 Wave32 device primitives
 // ===========================================================================
 
 __device__ __forceinline__ int hip_dp4a(int a, int b, int c) {
@@ -96,6 +97,16 @@ __device__ __forceinline__ int hip_dp4a(int a, int b, int c) {
 #elif (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__)) && \
       __has_builtin(__builtin_amdgcn_sdot4)
     return __builtin_amdgcn_sdot4(a, b, c, false);
+#elif (defined(__gfx1010__) || defined(__gfx1012__)) && !defined(STRATA_AMD_COMMUNITY_DOT_OFF)
+#if defined(__gfx1010__)
+    if (__builtin_constant_p(a) && a == 0x01010101) {
+        return static_cast<int>(__builtin_amdgcn_sad_u8(static_cast<uint32_t>(b) ^ 0x80808080u, 0u, static_cast<uint32_t>(c)) - 512u);
+    }
+    if (__builtin_constant_p(b) && b == 0x01010101) {
+        return static_cast<int>(__builtin_amdgcn_sad_u8(static_cast<uint32_t>(a) ^ 0x80808080u, 0u, static_cast<uint32_t>(c)) - 512u);
+    }
+#endif
+    return strata::hip_compat::dp4a_rdna1(a, b, c);
 #else
     const uint32_t ua = static_cast<uint32_t>(a);
     const uint32_t ub = static_cast<uint32_t>(b);
@@ -111,12 +122,16 @@ __device__ __forceinline__ int hip_dp4a(int a, int b, int c) {
 }
 
 // Align-2 safe 32-bit load: on RDNA4 (gfx1200/1201) LLVM lowers __builtin_memcpy to a single
-// unaligned 32-bit flat/global load; on older targets two 16-bit loads avoid UB/misalignment traps.
+// unaligned 32-bit flat/global load; on RDNA1 (gfx101x) an aligned(2) uint32_t load emits a single
+// global_load_dword without traps; on other targets two 16-bit loads avoid UB/misalignment traps.
 __device__ __forceinline__ int hip_ld_b2(const void* ptr, int i32) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     int v;
     __builtin_memcpy(&v, static_cast<const uint16_t*>(ptr) + 2 * i32, sizeof(int));
     return v;
+#elif defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__))
+    using u32_a2_t = uint32_t __attribute__((aligned(2), may_alias));
+    return static_cast<int>(*reinterpret_cast<const u32_a2_t*>(static_cast<const uint16_t*>(ptr) + 2 * i32));
 #else
     const uint16_t* p = static_cast<const uint16_t*>(ptr);
     return static_cast<int>(static_cast<uint32_t>(p[2 * i32]) |
@@ -128,9 +143,10 @@ __device__ __forceinline__ int hip_ld_b4(const void* ptr, int i32) {
     return static_cast<const int*>(ptr)[i32];
 }
 
-// Wave32 DPP butterfly sum (5 instructions on RDNA2/3/4, zero LDS traffic).
+// Wave32 DPP butterfly sum (5 instructions on RDNA1/2/3/4, zero LDS traffic).
 __device__ __forceinline__ float hip_wsum32(float v) {
-#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
+#if defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__) || \
+    defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1200__) || defined(__gfx1201__)
     v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
@@ -147,7 +163,8 @@ __device__ __forceinline__ float hip_wsum32(float v) {
 }
 
 __device__ __forceinline__ float hip_wmax32(float v) {
-#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
+#if defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__) || \
+    defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || \
     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1200__) || defined(__gfx1201__)
     v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false)));

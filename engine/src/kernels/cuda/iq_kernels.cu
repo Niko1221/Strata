@@ -75,10 +75,15 @@ void check(const char* what) {
 
 // ---------------------------------------------------------------- llama.cpp helpers (vecdotq.cuh)
 __device__ __forceinline__ int get_int_b2(const void* x, const int& i32) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__))
+    using u32_a2_t = uint32_t __attribute__((aligned(2), may_alias));
+    return static_cast<int>(*reinterpret_cast<const u32_a2_t*>(static_cast<const uint16_t*>(x) + 2 * i32));
+#else
     const uint16_t* x16 = (const uint16_t*) x;
     int x32 = x16[2 * i32 + 0] << 0;
     x32 |= x16[2 * i32 + 1] << 16;
     return x32;
+#endif
 }
 __device__ __forceinline__ int get_int_b4(const void* x, const int& i32) { return ((const int*) x)[i32]; }
 // STRATA_HIP_WAVE32_KERNELS (CMake option, OFF by default): the wave32 HIP rewrites of the IQ2/IQ3 decode (sign
@@ -92,7 +97,8 @@ __device__ __forceinline__ int get_int_b4(const void* x, const int& i32) { retur
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && \
     ((defined(STRATA_HIP_WAVE32_KERNELS) && STRATA_HIP_WAVE32_KERNELS) || \
      (!(defined(STRATA_HIP_WAVE32_GFX103_OFF) && STRATA_HIP_WAVE32_GFX103_OFF) && \
-      (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))))
+      (defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__) || \
+       defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))))
 #define STRATA_IQ_W32 1
 #else
 #define STRATA_IQ_W32 0
@@ -1179,7 +1185,8 @@ template<int TY> inline constexpr bool kSub64Down = (TY == 16 || TY == 17 || TY 
 __device__ __forceinline__ void iq_sync_lds() {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
-#elif STRATA_IQ_W32 && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+#elif STRATA_IQ_W32 && (defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__) || \
+      defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
       defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__))
     strata::kernels::hip_unsloth::hip_lds_barrier();
 #else
