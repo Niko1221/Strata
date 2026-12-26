@@ -64,6 +64,7 @@ struct Args {
     float* h = nullptr;      // [entries][n_ff]: the clamped swiglu
     float* part = nullptr;   // [entries][n_embd]: each entry's down output
     int tg = 0, td = 0;      // gate / up's type, down's
+    bool short_down = false;  // opt-in grouped CUDA verification kernel
 };
 /// grid (n_ff / 8, groups): h of every entry (ne_max: a group's most entries).  false: a type not covered.
 bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s);
