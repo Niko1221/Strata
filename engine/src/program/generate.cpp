@@ -12619,6 +12619,11 @@ int main(int argc, char** argv) {
     int64_t post_cache_late_b = 0;    // the late_alloc_b part of it (0 when it was not priced)
     int64_t post_cache_non_pf_b = 0;  // mtp_bind + late_alloc_b (non-prefill post-cache needs)
     bool pf_alias_nb_ring_set = false;
+    bool auto_nb_engaged = false;
+    bool auto_nb_saved_auto = false;
+    int64_t auto_nb_saved_chunk = 0;
+    int64_t auto_nb_own_mib = 0;
+    int64_t auto_nb_keep_mib = 0;
     if (o.expert_cache < 0) {
         // Ensure background GEMM library warm-up finished before measuring free VRAM (avoids racing cuBLAS/hipBLAS init).
         if (g_warm_thr.joinable()) g_warm_thr.join();
@@ -13091,6 +13096,85 @@ int main(int argc, char** argv) {
                          (long long) (g.n_layers * g.n_expert));
         }
     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    // R1 (#8919 / #10958): unified AUTO NO-BORROW for both per-layer sized slots and shared profile-ordered slots.
+    // When every expert fits in VRAM and at least 512 MiB surplus stays free beside dedicated prompt buffers
+    // (after reserve + pipe_first + non-prefill post-cache allocs), keep all experts resident without lending cache
+    // slots or paying per-prompt PCIe refill. Multi-chat GB10 stays guarded (#8751) unless STRATA_AUTO_NOBORROW=1.
+    auto auto_noborrow = [&](bool all_fit, bool shared) {
+        const char* const e_force = ::strata::program::RuntimeConfig::value("STRATA_AUTO_NOBORROW");
+        const char* const e_borrow = ::strata::program::RuntimeConfig::value("STRATA_PREFILL_BORROW");
+        const bool nb_off = (e_force != nullptr && e_force[0] == '0') || (e_borrow != nullptr && e_borrow[0] == '1');
+        if (nb_off) return;
+        const bool nb_force = e_force != nullptr && e_force[0] == '1';
+        bool is_sm121_dev = false;
+        if (strata::sm121_series()) {
+            int dev = 0, maj = 0, mnr = 0;
+            if (cudaGetDevice(&dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess)
+                is_sm121_dev = strata::is_sm121(maj, mnr);
+        }
+        const bool q4s_solo = shared && q4s_layout() && o.serve && o.batch < 2;
+        const bool nb_solo = o.batch < 2 && (o.prefill_auto || o.prefill_chunk > 0);
+#if defined(_WIN32)
+        const bool nb_batch = false;
+#else
+        const bool nb_batch = o.prefill_auto && o.batch >= 2 && !is_sm121_dev;
+#endif
+        const bool nb_asked = nb_force && (o.prefill_auto || o.prefill_chunk > 0);
+        if (auto_cache && pf_borrow && (nb_batch || q4s_solo || nb_solo || nb_asked) && !multi_gpu && stages.empty() &&
+            all_fit && std::none_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; })) {
+            constexpr int64_t kNoBorrowChunk = 8192;
+            const bool pf_alias_nb = strata::core::pf_alias_enabled();
+            const bool use_tight_keep = nb_solo || nb_asked;
+            const int64_t keep_default = pf_alias_nb
+                ? strata::core::pf_alias_noborrow_keep_mib(true, o.vram_reserve_mib)
+                : (use_tight_keep ? int64_t{512} : int64_t{3072});
+            const char* const ek = ::strata::program::RuntimeConfig::value("STRATA_NOBORROW_KEEP_MIB");
+            const int64_t kNoBorrowKeepMib = (ek != nullptr && ek[0] != '\0') ? std::max<int64_t>(0, std::atoll(ek)) : keep_default;
+            const bool all_experts_fit = g.n_layers > 0 && g.n_expert > 0 &&
+                                         (int64_t) sized_slots.size() >= g.n_layers * g.n_expert;
+            const bool user_ring = ::strata::program::RuntimeConfig::value("STRATA_PREFILL_RING") != nullptr;
+            const int nb_ring_override = (!user_ring && all_experts_fit)
+                ? 16
+                : strata::core::pf_alias_noborrow_ring_override(pf_alias_nb, all_experts_fit);
+            if (nb_ring_override > 0) strata::prefill::Prefill::set_ring_override(nb_ring_override);
+            uint64_t used_b = 0;
+            for (const int64_t sb : sized_slots) used_b += (uint64_t) strata::core::ExpertCache::slot_stride(sb, slot_guard);
+            const int64_t chunk = !o.prefill_auto && o.prefill_chunk > 0
+                ? o.prefill_chunk
+                : std::min<int64_t>(kNoBorrowChunk, std::max<int64_t>(256, o.prefill_auto_max));
+            const int64_t own_mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, chunk, srcp != nullptr) >> 20) + 64;
+            const size_t fb = strata::core::device_free_bytes();
+            const int64_t base_room_mib = fb > used_b ? (int64_t) ((fb - used_b) >> 20) - o.vram_reserve_mib - (int64_t) (pipe_first >> 20) : 0;
+            const int64_t room_mib = pf_alias_nb
+                ? strata::core::pf_alias_noborrow_room_mib(true, base_room_mib, post_cache_extra_b)
+                : (use_tight_keep ? (base_room_mib - (int64_t) (post_cache_non_pf_b >> 20)) : base_room_mib);
+            const bool fits = room_mib >= own_mib + kNoBorrowKeepMib;
+            std::fprintf(stderr, "strata generate: every expert fits the cache; the prompt path's own buffers (%lld MiB for a %lld-token chunk) %s "
+                                 "(%lld MiB left beside the %d MiB reserve, %lld MiB kept free)%s\n",
+                         (long long) own_mib, (long long) chunk, fits ? "fit" : "do not fit", (long long) room_mib, o.vram_reserve_mib,
+                         (long long) kNoBorrowKeepMib, fits ? ": no loan of cache slots" : ": the loan stays");
+            if (fits) {
+                auto_nb_engaged = true;
+                auto_nb_saved_auto = o.prefill_auto;
+                auto_nb_saved_chunk = o.prefill_chunk;
+                auto_nb_own_mib = own_mib;
+                auto_nb_keep_mib = kNoBorrowKeepMib;
+                o.no_prefill_borrow = true;
+                pf_borrow = false;
+                o.prefill_auto = false;
+                o.prefill_chunk = chunk;
+                if (nb_ring_override > 0) pf_alias_nb_ring_set = true;
+            } else if (nb_ring_override > 0) {
+                strata::prefill::Prefill::set_ring_override(0);
+            }
+        }
+    };
+#else
+    auto auto_noborrow = [](bool, bool) {};
+#endif
     if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
         const size_t free_b = strata::core::device_free_bytes();   // the same reading the shared-cache sizing uses
         const auto& lay = strata::kernels::cpu::expert_layout();
@@ -13115,6 +13199,7 @@ int main(int argc, char** argv) {
                                  "(%.2f GiB) -> %d slots, %lld per layer (%.2f GiB)\n",
                          asked, (double) budget / 1073741824.0, o.expert_cache, (long long) q,
                          (double) ((uint64_t) q * per_layer_bytes) / 1073741824.0);
+            auto_noborrow(q == g.n_expert, false);
         }
     } else if (native_pack && o.expert_cache > 0 && !profile.empty()) {
         size_t free_b = 0, total_b = 0;
@@ -13152,72 +13237,7 @@ int main(int argc, char** argv) {
                                  "(layer, expert) pair lifts it - tools/make_profile.py)\n", o.expert_cache,
                          profile.size(), o.expert_profile.c_str(), profile.size());
         o.expert_cache = (int) sized_slots.size();
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-        // ---- AUTO NO-BORROW (0.2.10).  With batch slots on one NVIDIA card the prompt path lent cache slots to its own
-        // buffers, and every lent slot's expert was read again from the host during each chunk.  When the card holds EVERY
-        // expert of the profile and still has room for the path's own buffers (the chunk the loan would have used, 8192)
-        // plus kNoBorrowKeepMib, the loan only costs time: the buffers are allocated instead, the chunk stays what it was, and
-        // the arithmetic is the same (QUAL-PAR2: 12/12 identical, KL 0).  A card that cannot hold all experts keeps the loan -
-        // its cache is worth more than the buffers (a 16 GB A4000 lost 2.5x on a long prompt and ran out of memory with them).
-        // Not with an explicit --prefill N, a split, helper caches, STRATA_PREFILL_BORROW=1 or STRATA_AUTO_NOBORROW=0.
-        // ONE-ENG: the .strata (Q4S) main route as well, one user and its --prefill N chunk kept: with the loan, every lent slot's
-        // expert was streamed from the mapped file during each chunk (Q4S has no pinned arena) - RTX 5090, Compact v2 / v3 on
-        // the whole card, 4K prompt 5.3K / 6.0K tok/s with the loan, 11.3K / 11.5K without; decode unchanged.
-        // Windows: the .strata single-user case only (the batch case was never measured there; 0.2.10 left it Linux-only).
-        const bool q4s_solo = q4s_layout() && o.serve && o.batch < 2;
-#if defined(_WIN32)
-        const bool nb_batch = false;
-#else
-        const bool nb_batch = o.prefill_auto && o.batch >= 2;
-#endif
-        // GB10 (sm_121, 119 GiB unified memory): in single-stream --serve as well, borrowing cache slots forces 0.9-11.2 GB
-        // of host expert streaming + refills per prompt while ~23 GiB remains free; keeping own 8192-token buffers measured
-        // +39% (512 tok), +19% (4K tok), +6% (16K tok) prompt speed with 0 MB expert I/O and bit-identical output.
-        bool gb10_noborrow = false;
-        if (o.serve && o.batch < 2 && o.prefill_auto && !strata::qwen_defaults_026() && strata::sm121_series()) {
-            int dev = 0, maj = 0, mnr = 0;
-            if (cudaGetDevice(&dev) == cudaSuccess &&
-                cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess)
-                gb10_noborrow = strata::is_sm121(maj, mnr);
-        }
-        if (auto_cache && pf_borrow && (nb_batch || q4s_solo || gb10_noborrow) && !multi_gpu && stages.empty() && !profile.empty() &&
-            sized_slots.size() == profile.size() && std::none_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; })) {
-            const char* e1 = ::strata::program::RuntimeConfig::value("STRATA_AUTO_NOBORROW");
-            const char* e2 = ::strata::program::RuntimeConfig::value("STRATA_PREFILL_BORROW");
-            if (!(e1 != nullptr && e1[0] == '0') && !(e2 != nullptr && e2[0] == '1')) {
-                constexpr int64_t kNoBorrowChunk = 8192;
-                const bool pf_alias_nb = strata::core::pf_alias_enabled();
-                const int64_t kNoBorrowKeepMib = strata::core::pf_alias_noborrow_keep_mib(pf_alias_nb, o.vram_reserve_mib);
-                const bool all_experts_fit = g.n_layers > 0 && g.n_expert > 0 &&
-                                             (int64_t) sized_slots.size() >= g.n_layers * g.n_expert;
-                const int nb_ring_override = strata::core::pf_alias_noborrow_ring_override(pf_alias_nb, all_experts_fit);
-                if (nb_ring_override > 0) strata::prefill::Prefill::set_ring_override(nb_ring_override);
-                uint64_t used_b = 0;
-                for (const int64_t sb : sized_slots) used_b += (uint64_t) strata::core::ExpertCache::slot_stride(sb, slot_guard);
-                const int64_t chunk = !o.prefill_auto && o.prefill_chunk > 0 ? o.prefill_chunk   // q4s_solo with --prefill N: N stays
-                                                                             : std::min<int64_t>(kNoBorrowChunk, std::max<int64_t>(256, o.prefill_auto_max));
-                const int64_t own_mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, chunk, srcp != nullptr) >> 20) + 64;
-                const size_t fb = strata::core::device_free_bytes();
-                const int64_t base_room_mib = fb > used_b ? (int64_t) ((fb - used_b) >> 20) - o.vram_reserve_mib - (int64_t) (pipe_first >> 20) : 0;
-                const int64_t room_mib = strata::core::pf_alias_noborrow_room_mib(pf_alias_nb, base_room_mib, post_cache_extra_b);
-                const bool fits = room_mib >= own_mib + kNoBorrowKeepMib;
-                std::fprintf(stderr, "strata generate: every expert fits the cache; the prompt path's own buffers (%lld MiB for a %lld-token chunk) %s "
-                                     "(%lld MiB left beside the %d MiB reserve, %lld MiB kept free)%s\n",
-                             (long long) own_mib, (long long) chunk, fits ? "fit" : "do not fit", (long long) room_mib, o.vram_reserve_mib,
-                             (long long) kNoBorrowKeepMib, fits ? ": no loan of cache slots" : ": the loan stays");
-                if (fits) {
-                    o.no_prefill_borrow = true;
-                    pf_borrow = false;
-                    o.prefill_auto = false;
-                    o.prefill_chunk = chunk;
-                    if (nb_ring_override > 0) pf_alias_nb_ring_set = true;
-                } else if (nb_ring_override > 0) {
-                    strata::prefill::Prefill::set_ring_override(0);
-                }
-            }
-        }
-#endif
+        auto_noborrow(!profile.empty() && sized_slots.size() == profile.size(), true);
     }
 #if !defined(STRATA_GPU_METAL)
     // STRATA_PF_OWN_CHUNK (opt-in, default off): when --prefill auto fell back to 2048 because no --expert-profile
@@ -13541,6 +13561,25 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: expert cache: %d slots (%.2f GiB) after %d smaller tries - a bigger "
                                  "page file lets it use more of the free VRAM\n",
                          o.expert_cache, (double) xcache.bytes() / 1073741824.0, failed);
+        if (auto_nb_engaged) {
+            const size_t fb_after = strata::core::device_free_bytes();
+            const int64_t need_after_mib = (int64_t) o.vram_reserve_mib + (int64_t) ((pipe_first + post_cache_non_pf_b) >> 20) +
+                                           auto_nb_own_mib + auto_nb_keep_mib;
+            const bool lost_residency = g.n_layers > 0 && g.n_expert > 0 && (int64_t) xcache.slots() < g.n_layers * g.n_expert;
+            if (lost_residency || (int64_t) (fb_after >> 20) < need_after_mib) {
+                std::fprintf(stderr, "strata generate: post-cache free VRAM (%lld MiB, %lld slots) fell below dedicated prompt budget (%lld MiB): reverting to cache loan\n",
+                             (long long) (fb_after >> 20), (long long) xcache.slots(), (long long) need_after_mib);
+                o.no_prefill_borrow = false;
+                pf_borrow = true;
+                o.prefill_auto = auto_nb_saved_auto;
+                o.prefill_chunk = auto_nb_saved_chunk;
+                auto_nb_engaged = false;
+                if (pf_alias_nb_ring_set) {
+                    strata::prefill::Prefill::set_ring_override(0);
+                    pf_alias_nb_ring_set = false;
+                }
+            }
+        }
         if (pf_alias_nb_ring_set && g.n_layers > 0 && g.n_expert > 0 &&
             (int64_t) xcache.slots() < g.n_layers * g.n_expert) {
             strata::prefill::Prefill::set_ring_override(0);

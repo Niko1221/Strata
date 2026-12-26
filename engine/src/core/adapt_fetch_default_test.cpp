@@ -97,11 +97,11 @@ int main() {
 #ifdef STRATA_Q4_OPT
     constexpr size_t kSm120Base = 29;      // 22 base (+HC_Q8_FAST=2, MMVQ_WIDE_EXACT=1) + Q4_D_PDL + SMALL_UNR + 5 nv8211_main_card_flag defaults
     constexpr size_t kSm120BigExtra = 14;  // 9 BW_BIG MXFP8/PDL entries + STRATA_PF_OWN_CHUNK + 4 #11014 winners on > 16 GiB / BW_BIG (cudart=0)
-    constexpr size_t kSm121Base = 19;      // 17 base + Q4_D_PDL + SMALL_UNR
+    constexpr size_t kSm121Base = 21;      // 19 base (incl. U5/R5: PF_FUSED_KQD, I8_TM) + Q4_D_PDL + SMALL_UNR
 #else
     constexpr size_t kSm120Base = 22;
     constexpr size_t kSm120BigExtra = 14;  // 9 BW_BIG MXFP8/PDL entries + STRATA_PF_OWN_CHUNK + 4 #11014 winners on > 16 GiB / BW_BIG (cudart=0)
-    constexpr size_t kSm121Base = 17;
+    constexpr size_t kSm121Base = 19;
 #endif
     // the table: the sm_120 entries (kSm120Base), + ADAPT_FETCH for <= 16 GiB or + VERIFY_DEVICE_HITS + kSm120BigExtra for > 16 GiB
     {
