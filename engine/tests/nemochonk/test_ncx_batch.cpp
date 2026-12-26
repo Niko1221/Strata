@@ -33,6 +33,7 @@ struct Engine {
     }
     void clear_slot(int i) { history[i].clear(); ++resets[i]; }
     void forward(const int* ids, int n) {
+        assert(n > 0 && n <= Tmax);
         decoded = batch_decode;
         if (batch_decode) widths.push_back(n);
         for (int r = 0; r < n; ++r) {
@@ -101,8 +102,10 @@ int main() {
     assert(b.slots[1].last == 52 && e.history[1] == std::vector<int>({50, 51}));
     start(1, {50, 51, 52, 53}, 1);
     assert(e.resets[1] == 2 && b.slots[1].last == 54);
+    e.Tmax = 256;  // An engine with smaller scratch still interleaves both decode steps.
     start(3, std::vector<int>(600, 60), 3, strata::core::slot_hold_from(2, 99, true));
     assert(e.history[3].size() == 600 && b.slots[0].emitted == 7);
+    e.Tmax = 512;
     b.step();
     assert(!b.slots[3].active && b.slots[3].emitted == 2 && b.slots[3].last == 62);
     e.unavailable = 0;

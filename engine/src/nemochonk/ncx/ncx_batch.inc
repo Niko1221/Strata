@@ -1,3 +1,5 @@
+#include "ncx_prefill_clamp.hpp"
+
 // Continuous text serving. The queue reader publishes cancellation and yield
 // sequence numbers. This thread owns all GPU work and all slot transitions.
 struct NcxBatch {
@@ -114,7 +116,8 @@ struct NcxBatch {
         const int reused = (cache || s.parked) && s.prefix.size() < ids.size() &&
                            std::equal(s.prefix.begin(), s.prefix.end(), ids.begin()) ? (int)s.prefix.size() : 0;
         s.parked = false;
-        constexpr int quantum = 256;
+        const int pre_tail = cache ? ncx::prefill_thinking_boundary(ids.data(), n, reused) : -1;
+        const int quantum = std::min(512, e.Tmax);
         if (!reused && !stopped()) {
             s.prefix.clear();
             e.trim_slot(i, std::min(n, quantum));
@@ -134,7 +137,7 @@ struct NcxBatch {
         e.pos = reused;
         while (e.pos < n && !stopped()) {
             // Grow only to this boundary. A cancelled request releases even the first VMM chunk.
-            const int chunk = std::min({e.Tmax, n - e.pos, quantum});
+            const int chunk = ncx::next_serve_prefill_chunk(e.pos, n, pre_tail, quantum, e.Tmax, false, 0, e.Tmax);
             if (!e.ensure_kv_for(e.pos + chunk, i)) {
                 e.prefill_slot = 0;
                 discard(i);

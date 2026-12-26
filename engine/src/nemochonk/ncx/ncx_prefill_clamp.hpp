@@ -14,6 +14,16 @@ inline int clamp_prefill_tmax(int requested_tmax, int engine_tmax) {
     return std::min(requested_tmax, cap);
 }
 
+// GEN checkpoints just before a trailing [THINK] / [/THINK] block.
+// Use the same forward boundaries in BGEN so the prefill math agrees.
+inline int prefill_thinking_boundary(const int* ids, int n, int reused) {
+    if (n < 18) return -1;
+    int end = n;
+    if (ids[end - 1] == 35) --end;
+    if (ids[end - 1] == 34) --end;
+    return end < n && end > reused && end >= 16 ? end : -1;
+}
+
 inline int next_serve_prefill_chunk(int o, int n, int pre_tail, int ppc, int base_tmax,
                                     bool pp_on, int pp_cap, int engine_tmax) {
     const int rem = n - o;
