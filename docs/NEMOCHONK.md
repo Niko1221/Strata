@@ -63,6 +63,17 @@ cmake --build build-nemochonk -j
 ./build-nemochonk/nc_unit_test
 ```
 
+For a DGX Spark (GB10) with CUDA 13, build `ncx` for `121a-real` to unpack
+pairs of MXFP4 expert weights with a native instruction during decode.
+The weights are exact in FP16. The dot product still accumulates in FP32.
+The generic `121-real` build uses the portable unpacker.
+
+```sh
+cmake -S engine/src/nemochonk -B build-ncx-gb10 -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121a-real
+cmake --build build-ncx-gb10 --target ncx -j
+```
+
 Explicit 6-SM fatbin with `ptxas` register/spill verification:
 
 ```sh
