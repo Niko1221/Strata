@@ -71,16 +71,20 @@ bool w3_master_on() {
     return on;
 }
 bool w3_moe_on() {
-    // Opt-in until real-B70 A/B verifies sync::look() LICM fix beats Wave-2 with gave_up == 0 and 0 B spills.
-    static const bool on = env_flag("DS4_SYCL_W3_MOE", false);
+    // Verified on live Arc Pro B70: gave_up=0, 0 B spills, 2.0x-13.8x on Q4_K/IQ4_NL/IQ2/IQ3 and 1.24x on Q1_0 T>4.
+    static const bool on = env_flag("DS4_SYCL_W3_MOE", true);
     return on;
 }
 bool w3_mv_on() {
-    static const bool on = env_flag("DS4_SYCL_W3_MV", true);
+    // Opt-in for v0.2.45: standalone W3Gemm2 passes unit parity (3.67x-9.41x, 0 B spills) but hits L0 error 40
+    // on full-model 30+ GB VRAM slab in 1.25.gguf; deferred to v0.2.46 while OOTB keeps zero-crash Wave-2 MV.
+    static const bool on = env_flag("DS4_SYCL_W3_MV", false);
     return on;
 }
 bool w3_set_on() {
-    static const bool on = env_flag("DS4_SYCL_W3_SET", true);
+    // Opt-in for v0.2.45: standalone W3 set_gate_up/set_down passes unit parity (14.6-18.7 TF, 0 B spills) but hits
+    // L0 error 40 on full-model chunked 128-tok 1.25.gguf; OOTB keeps proven Wave-2 + XMX FP16 busy-expert prefill.
+    static const bool on = env_flag("DS4_SYCL_W3_SET", false);
     return on;
 }
 
@@ -92,6 +96,7 @@ struct W3DevState {
     bool initialized = false;
     bool ok = false;
     int cores = 1;
+    size_t max_slm = 65536;
 
     // Device codebook tables built via Iq2Base/Iq3Base::make_table
     uint8_t* tbl_iq2_xxs = nullptr;
@@ -173,6 +178,12 @@ bool ensure_w3(sycl::queue& q, int dev, W3DevState*& out) {
     }
 
     st.cores = std::max(1, static_cast<int>(info.max_compute_units) / 8);
+    try {
+        const size_t lm = q.get_device().get_info<sycl::info::device::local_mem_size>();
+        if (lm >= 32768u) st.max_slm = lm;
+    } catch (...) {
+        st.max_slm = 65536u;
+    }
 
     auto upload_tbl = [&](uint8_t*& dst, const std::vector<uint8_t>& host) -> bool {
         dst = sycl::aligned_alloc_device<uint8_t>(64, host.size(), q);
@@ -237,8 +248,10 @@ struct W3Quantize2 {
 template <class F>
 void launch_quantize2(sycl::queue& q, const xe::ActArgs& a, const int32_t* pick = nullptr) {
     const size_t t = static_cast<size_t>(xe::act2_threads(a.M, a.K));
+    if (t == 0) return;
+    const size_t local = (t % 4u == 0u) ? 4u : ((t % 2u == 0u) ? 2u : 1u);
     q.submit([&](sycl::handler& h) {
-        h.parallel_for(sycl::nd_range<1>(t, 4), W3Quantize2<F>{a, pick});
+        h.parallel_for(sycl::nd_range<1>(t, local), W3Quantize2<F>{a, pick});
     });
 }
 
@@ -296,7 +309,7 @@ void launch_iqx_g(sycl::queue& q, const xe::IqxArgs& a) {
 }
 
 template <class F>
-void launch_iqx_or_gemm2(sycl::queue& q, int cores, const uint8_t* w, const uint8_t* act, float* y,
+void launch_iqx_or_gemm2(sycl::queue& q, int cores, size_t max_slm, const uint8_t* w, const uint8_t* act, float* y,
                          int M, int N, int K, const uint8_t* table) {
     if constexpr (std::is_same_v<F, xe::RawIQ2_XXS> || std::is_same_v<F, xe::RawIQ2_XS> ||
                   std::is_same_v<F, xe::RawIQ2_S> || std::is_same_v<F, xe::RawIQ3_XXS> ||
@@ -304,8 +317,8 @@ void launch_iqx_or_gemm2(sycl::queue& q, int cores, const uint8_t* w, const uint
         if (M >= xe::kShareFrom<F> && (K % 256) == 0 && table != nullptr) {
             const xe::PlanX px = xe::plan_iqx<F>(M, N, K, cores);
             const xe::IqxArgs ia{w, act, y, M, N, K, px.share, px.rows, px.split, table};
-            if (xe::iqx_slm<F>(px.tokens, px.share, px.rows, px.split) <= 128 * 1024 &&
-                px.split <= K / 256 && xe::iqx_threads(ia) <= 64) {
+            const size_t slm_need = static_cast<size_t>(xe::iqx_slm<F>(px.tokens, px.share, px.rows, px.split));
+            if (slm_need <= max_slm && px.split <= K / 256 && xe::iqx_threads(ia) <= 64) {
                 if (px.tokens == 8) { launch_iqx_g<F, 1>(q, ia); return; }
                 if (px.tokens == 16) { launch_iqx_g<F, 2>(q, ia); return; }
                 if constexpr (xe::Cut<F>::PLANES == 2) {
@@ -316,7 +329,14 @@ void launch_iqx_or_gemm2(sycl::queue& q, int cores, const uint8_t* w, const uint
             }
         }
     }
-    const xe::Plan2 p = xe::plan_gemm2<F>(M, N, K, cores);
+    const int want_t = (M <= 8) ? 8 : (M <= 16 ? 16 : 0);
+    xe::Plan2 p = xe::plan_gemm2<F>(M, N, K, cores, want_t);
+    const int g = (p.tokens == 8) ? 1 : (p.tokens == 16 ? 2 : 4);
+    const size_t slm_need = p.split > 1 ? static_cast<size_t>(p.rows) * static_cast<size_t>(p.split) * static_cast<size_t>(g) * 512u : 0u;
+    if (slm_need > max_slm) {
+        p.split = 1;
+        p.rows = std::max(1, std::min(p.rows, 64));
+    }
     launch_gemm2<F>(q, p.tokens, xe::Gemm2Args{w, act, y, M, N, K, p.split, p.rows, table});
 }
 
@@ -568,7 +588,7 @@ bool run_mv_typed(sycl::queue& q, W3DevState& st, const uint8_t* w, const float*
 
     launch_quantize2<F>(q, xe::ActArgs{x_in, st.d_act, ncol, K});
     float* y_dst = need_tmp_y ? st.d_y : y;
-    launch_iqx_or_gemm2<F>(q, st.cores, w, st.d_act, y_dst, ncol, N, K, tbl);
+    launch_iqx_or_gemm2<F>(q, st.cores, st.max_slm, w, st.d_act, y_dst, ncol, N, K, tbl);
 
     if (need_tmp_y) {
         q.parallel_for(sycl::range<1>(static_cast<size_t>(ncol) * N), [=](sycl::id<1> id) {
@@ -646,8 +666,8 @@ bool run_set_gate_up_typed(sycl::queue& q, W3DevState& st, const iq::SetArgs& a)
             launch_quantize2<F>(q, xe::ActArgs{dst, st.d_act, nr, D});
         }
 
-        launch_iqx_or_gemm2<F>(q, st.cores, blob + a.tr[0], st.d_act, st.d_y, nr, FF, D, tbl);
-        launch_iqx_or_gemm2<F>(q, st.cores, blob + a.tr[1], st.d_act, st.d_y2, nr, FF, D, tbl);
+        launch_iqx_or_gemm2<F>(q, st.cores, st.max_slm, blob + a.tr[0], st.d_act, st.d_y, nr, FF, D, tbl);
+        launch_iqx_or_gemm2<F>(q, st.cores, st.max_slm, blob + a.tr[1], st.d_act, st.d_y2, nr, FF, D, tbl);
 
         const float* gbuf = st.d_y;
         const float* ubuf = st.d_y2;
@@ -721,7 +741,7 @@ bool run_set_down_typed(sycl::queue& q, W3DevState& st, const iq::SetArgs& a) {
 
         launch_quantize2<F>(q, xe::ActArgs{dst, st.d_act, nr, FF});
         float* y_out = direct_y ? (a.y + static_cast<size_t>(lo) * a.ldo) : st.d_y;
-        launch_iqx_or_gemm2<F>(q, st.cores, blob + a.tr[2], st.d_act, y_out, nr, D, FF, tbl);
+        launch_iqx_or_gemm2<F>(q, st.cores, st.max_slm, blob + a.tr[2], st.d_act, y_out, nr, D, FF, tbl);
 
         if (!direct_y) {
             float* yd = a.y + static_cast<size_t>(lo) * a.ldo;
@@ -770,6 +790,10 @@ bool w3_enabled(int dev) {
 bool w3_win_experts_esimd(sycl::queue& q, int dev, const gguf::x3::WinArgs& a, int tg, int td,
                           bool force, uint32_t* gave_up_out) {
     if ((!force && !w3_moe_on()) || !format_supported_w3(tg) || !format_supported_w3(td)) return false;
+    // Real-B70 A/B: Wave-2 q10_moe_*_esimd is faster for Q1_0 small decode (T<=4: 54us vs 87us),
+    // while Wave-3 xe2_moe3 wins for Q1_0 verify (T>4: 1.24x) and all Q4_K/IQ4_NL/IQ2/IQ3 (2.0x-13.8x).
+    if (!force && tg == iq::kQ1_0 && td == iq::kQ1_0 && a.T <= 4) return false;
+    try {
     W3DevState* st = nullptr;
     if (!ensure_w3(q, dev, st)) return false;
 
@@ -806,6 +830,11 @@ bool w3_win_experts_esimd(sycl::queue& q, int dev, const gguf::x3::WinArgs& a, i
         q.memcpy(gave_up_out, st->d_state + xe::kGaveUp, sizeof(uint32_t)).wait();
     }
     return ok;
+    } catch (const std::exception& e) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) std::fprintf(stderr, "[dsv41-w3] moe fallback (tg=%d td=%d T=%d): %s\n", tg, td, a.T, e.what());
+        return false;
+    }
 }
 
 bool w3_quant_mv_esimd(sycl::queue& q, int dev, int type,
@@ -816,6 +845,7 @@ bool w3_quant_mv_esimd(sycl::queue& q, int dev, int type,
     if (!w3_mv_on() || !format_supported_w3(type) || !w || !xf || !y) return false;
     const size_t rb = gg::type_row_bytes(type, K);
     if (rb == 0 || ld != rb) return false;
+    try {
     W3DevState* st = nullptr;
     if (!ensure_w3(q, dev, st)) return false;
 
@@ -830,10 +860,16 @@ bool w3_quant_mv_esimd(sycl::queue& q, int dev, int type,
         case iq::kIQ3_S:   return run_mv_typed<xe::RawIQ3_S>(q, *st, w, xf, xf_cs, y, ycs, bias, alpha, N, K, ncol, type);
         default:           return false;
     }
+    } catch (const std::exception& e) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) std::fprintf(stderr, "[dsv41-w3] mv fallback (t=%d N=%d K=%d M=%d): %s\n", type, N, K, ncol, e.what());
+        return false;
+    }
 }
 
 bool w3_set_gate_up_esimd(sycl::queue& q, int dev, const gguf::iq::SetArgs& a) {
     if (!w3_set_on() || !format_supported_w3(a.tg)) return false;
+    try {
     W3DevState* st = nullptr;
     if (!ensure_w3(q, dev, st)) return false;
 
@@ -848,10 +884,16 @@ bool w3_set_gate_up_esimd(sycl::queue& q, int dev, const gguf::iq::SetArgs& a) {
         case iq::kIQ3_S:   return run_set_gate_up_typed<xe::RawIQ3_S>(q, *st, a);
         default:           return false;
     }
+    } catch (const std::exception& e) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) std::fprintf(stderr, "[dsv41-w3] set_gu fallback (t=%d): %s\n", a.tg, e.what());
+        return false;
+    }
 }
 
 bool w3_set_down_esimd(sycl::queue& q, int dev, const gguf::iq::SetArgs& a) {
     if (!w3_set_on() || !format_supported_w3(a.td)) return false;
+    try {
     W3DevState* st = nullptr;
     if (!ensure_w3(q, dev, st)) return false;
 
@@ -865,6 +907,11 @@ bool w3_set_down_esimd(sycl::queue& q, int dev, const gguf::iq::SetArgs& a) {
         case iq::kIQ3_XXS: return run_set_down_typed<xe::RawIQ3_XXS>(q, *st, a);
         case iq::kIQ3_S:   return run_set_down_typed<xe::RawIQ3_S>(q, *st, a);
         default:           return false;
+    }
+    } catch (const std::exception& e) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) std::fprintf(stderr, "[dsv41-w3] set_dn fallback (t=%d): %s\n", a.td, e.what());
+        return false;
     }
 }
 

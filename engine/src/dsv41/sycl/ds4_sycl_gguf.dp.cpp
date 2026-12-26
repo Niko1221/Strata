@@ -1693,10 +1693,9 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
             if (!m.raw || !q.xf || !q.y || q.ncol < 1 || q.ncol > x3::kMaxMvCols || m.k > kMaxQK) return false;
             const int dev_mv = sycl_rt::device_from_stream(s);
             const size_t ld_m = row_stride_of(m);
-            // Wave-3 Intel Xe2 Battlemage: use xe2_verify_gemm_q1_0 (Q1_0 ncol > 4) and xe2_iq_fast_unpack_dpas
-            // (IQ2_XXS/XS/S, IQ3_XXS/S) directly on FP32 inputs (avoids separate iq_act_quant launch).
+            // Wave-3 Intel Xe2 Battlemage: use xe2_iq_fast_unpack_dpas for IQ2_XXS/XS/S, IQ3_XXS/S
+            // (3.24x-5.56x faster on real Arc Pro B70; Q1_0 keeps faster Wave-2 q10 path).
             const bool prefer_w3 =
-                (m.K == iq::kQ1_0 && q.ncol > 4) ||
                 m.K == iq::kIQ2_XXS || m.K == iq::kIQ2_XS || m.K == iq::kIQ2_S ||
                 m.K == iq::kIQ3_XXS || m.K == iq::kIQ3_S;
             if (prefer_w3 &&

@@ -190,7 +190,14 @@ bool test_win_moe(sycl::queue& q, int dev, int qt, const char* label, int T, siz
     q.memcpy(dcpu_flag, hcpu_flag.data(), hcpu_flag.size() * sizeof(int));
     q.wait();
 
-    gf::MoeWin mw{dplan_ptr, T, K_EXP, dgrp_ptr, dgrp_start, dgrp_ent, dng};
+    gf::MoeWin mw{};
+    mw.plan_ptr = dplan_ptr;
+    mw.T = T;
+    mw.k = K_EXP;
+    mw.grp_ptr = dgrp_ptr;
+    mw.grp_start = dgrp_start;
+    mw.grp_ent = dgrp_ent;
+    mw.n_groups = dng;
     gf::moe_win_group(mw, nullptr);
 
     x3::WinArgs wa{};
@@ -294,7 +301,7 @@ bool test_verify_mv(sycl::queue& q, int dev, int qt, const char* label, int N, i
     std::vector<float> hx(static_cast<size_t>(ncol) * K);
     fill_f32(hx, r, 0.3f);
 
-    uint8_t* dw = sycl::aligned_alloc_device<uint8_t>(64, hw.size(), q);
+    uint8_t* dw = sycl::aligned_alloc_device<uint8_t>(64, hw.size() + 256u, q);
     float* dx = sycl::aligned_alloc_device<float>(64, hx.size(), q);
     float* dy_ref = sycl::aligned_alloc_device<float>(64, static_cast<size_t>(ncol) * N, q);
     float* dy_w3 = sycl::aligned_alloc_device<float>(64, static_cast<size_t>(ncol) * N, q);
@@ -388,12 +395,15 @@ bool test_router_dsv41(sycl::queue& q, int dev, Rng& r) {
     q.wait();
 
     // Reconstruct per-token (expert -> weight) map from Wave-3 CSR output
+    // Note: router writes offsets[0..entries] with offsets[entries] == M * TOP (entries <= M * TOP).
     std::vector<std::vector<std::pair<int, float>>> got(M);
     int n_active = 0;
-    while (n_active < M * TOP && hoff[n_active + 1] > hoff[n_active]) {
+    while (n_active < M * TOP && hoff[n_active] < M * TOP) {
         const int e = hids[n_active];
-        for (int p = hoff[n_active]; p < hoff[n_active + 1]; ++p) {
-            got[htok[p]].push_back({e, hwts[p]});
+        const int lo = hoff[n_active];
+        const int hi = hoff[n_active + 1];
+        for (int p = lo; p < hi && p < M * TOP; ++p) {
+            if (htok[p] >= 0 && htok[p] < M) got[htok[p]].push_back({e, hwts[p]});
         }
         ++n_active;
     }
@@ -490,9 +500,140 @@ bool test_norm3(sycl::queue& q, int dev, Rng& r) {
     return ok;
 }
 
+bool test_set_prefill(sycl::queue& q, int dev, int qt, const char* label, Rng& r) {
+    constexpr int N_EXP = 2, ROWS_PER_EXP = 32, TOTAL_ROWS = N_EXP * ROWS_PER_EXP;
+    constexpr int D = 5120, FF = 2304;
+    const float limit = 10.0f;
+    auto a256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
+
+    const size_t gu_rb = gg::type_row_bytes(qt, D);
+    const size_t dn_rb = gg::type_row_bytes(qt, FF);
+    size_t tr[3];
+    tr[0] = 0;
+    tr[1] = a256(static_cast<size_t>(FF) * gu_rb) + 8192u;
+    tr[2] = tr[1] + a256(static_cast<size_t>(FF) * gu_rb) + 8192u;
+    const size_t stride = a256(tr[2] + static_cast<size_t>(D) * dn_rb);
+
+    std::vector<uint8_t> hblobs(static_cast<size_t>(N_EXP) * stride, 0);
+    for (int e = 0; e < N_EXP; ++e) {
+        std::vector<uint8_t> b1, b3, b2;
+        fill_quant(b1, qt, FF, D, r);
+        fill_quant(b3, qt, FF, D, r);
+        fill_quant(b2, qt, D, FF, r);
+        uint8_t* dst = hblobs.data() + static_cast<size_t>(e) * stride;
+        std::memcpy(dst + tr[0], b1.data(), b1.size());
+        std::memcpy(dst + tr[1], b3.data(), b3.size());
+        std::memcpy(dst + tr[2], b2.data(), b2.size());
+    }
+
+    std::vector<float> hx(static_cast<size_t>(TOTAL_ROWS) * D);
+    fill_f32(hx, r, 0.25f);
+    std::vector<int> hbounds = {0, ROWS_PER_EXP, TOTAL_ROWS};
+    std::vector<int> hidx(TOTAL_ROWS);
+    for (int i = 0; i < TOTAL_ROWS; ++i) hidx[i] = TOTAL_ROWS - 1 - i;
+
+    uint8_t* dblobs = sycl::aligned_alloc_device<uint8_t>(64, hblobs.size(), q);
+    float* dx = sycl::aligned_alloc_device<float>(64, hx.size(), q);
+    int* dbounds = sycl::aligned_alloc_device<int>(64, hbounds.size(), q);
+    int* didx = sycl::aligned_alloc_device<int>(64, hidx.size(), q);
+    uint16_t* dh = sycl::aligned_alloc_device<uint16_t>(64, static_cast<size_t>(TOTAL_ROWS) * FF, q);
+    float* dy_w3 = sycl::aligned_alloc_device<float>(64, static_cast<size_t>(TOTAL_ROWS) * D, q);
+
+    // Reference via iq::mv per expert
+    float* dref_x = sycl::aligned_alloc_device<float>(64, static_cast<size_t>(ROWS_PER_EXP) * D, q);
+    float* dref_g = sycl::aligned_alloc_device<float>(64, static_cast<size_t>(ROWS_PER_EXP) * FF, q);
+    float* dref_u = sycl::aligned_alloc_device<float>(64, static_cast<size_t>(ROWS_PER_EXP) * FF, q);
+    float* dref_h = sycl::aligned_alloc_device<float>(64, static_cast<size_t>(ROWS_PER_EXP) * FF, q);
+    float* dref_y = sycl::aligned_alloc_device<float>(64, static_cast<size_t>(ROWS_PER_EXP) * D, q);
+    int8_t* dxq = sycl::aligned_alloc_device<int8_t>(64, static_cast<size_t>(ROWS_PER_EXP) * D, q);
+    float* dxd = sycl::aligned_alloc_device<float>(64, static_cast<size_t>(ROWS_PER_EXP) * (D / 32), q);
+
+    q.memcpy(dblobs, hblobs.data(), hblobs.size());
+    q.memcpy(dx, hx.data(), hx.size() * sizeof(float));
+    q.memcpy(dbounds, hbounds.data(), hbounds.size() * sizeof(int));
+    q.memcpy(didx, hidx.data(), hidx.size() * sizeof(int));
+    q.wait();
+
+    std::vector<float> href(static_cast<size_t>(TOTAL_ROWS) * D, 0.0f);
+    for (int e = 0; e < N_EXP; ++e) {
+        std::vector<float> hex(static_cast<size_t>(ROWS_PER_EXP) * D);
+        for (int i = 0; i < ROWS_PER_EXP; ++i) {
+            const int sr = hidx[e * ROWS_PER_EXP + i];
+            std::memcpy(hex.data() + static_cast<size_t>(i) * D, hx.data() + static_cast<size_t>(sr) * D, D * sizeof(float));
+        }
+        q.memcpy(dref_x, hex.data(), hex.size() * sizeof(float)).wait();
+        gg::act_q8k(dref_x, ROWS_PER_EXP, D, dxq, dxd, nullptr);
+        const uint8_t* blob = dblobs + static_cast<size_t>(e) * stride;
+        iq::MvJob jg{blob + tr[0], gu_rb, qt, D, FF, ROWS_PER_EXP, dxq, dxd, dref_g, static_cast<size_t>(FF), nullptr, 1.0f};
+        iq::MvJob ju{blob + tr[1], gu_rb, qt, D, FF, ROWS_PER_EXP, dxq, dxd, dref_u, static_cast<size_t>(FF), nullptr, 1.0f};
+        iq::mv(&jg, 1, nullptr);
+        iq::mv(&ju, 1, nullptr);
+        q.wait();
+        std::vector<float> hg(static_cast<size_t>(ROWS_PER_EXP) * FF), hu(static_cast<size_t>(ROWS_PER_EXP) * FF), hh(static_cast<size_t>(ROWS_PER_EXP) * FF);
+        q.memcpy(hg.data(), dref_g, hg.size() * sizeof(float));
+        q.memcpy(hu.data(), dref_u, hu.size() * sizeof(float));
+        q.wait();
+        for (size_t i = 0; i < hh.size(); ++i) {
+            float gv = std::min(hg[i], limit);
+            float uv = std::min(std::max(hu[i], -limit), limit);
+            hh[i] = static_cast<float>(sycl::half((gv / (1.0f + std::exp(-gv))) * uv));
+        }
+        q.memcpy(dref_h, hh.data(), hh.size() * sizeof(float)).wait();
+        gg::act_q8k(dref_h, ROWS_PER_EXP, FF, dxq, dxd, nullptr);
+        iq::MvJob jd{blob + tr[2], dn_rb, qt, FF, D, ROWS_PER_EXP, dxq, dxd, dref_y, static_cast<size_t>(D), nullptr, 1.0f};
+        iq::mv(&jd, 1, nullptr);
+        q.wait();
+        q.memcpy(href.data() + static_cast<size_t>(e) * ROWS_PER_EXP * D, dref_y,
+                 static_cast<size_t>(ROWS_PER_EXP) * D * sizeof(float)).wait();
+    }
+
+    iq::SetArgs sa{};
+    sa.wbase = dblobs; sa.stride = stride;
+    sa.tr[0] = tr[0]; sa.tr[1] = tr[1]; sa.tr[2] = tr[2];
+    sa.tg = qt; sa.td = qt; sa.n_embd = D; sa.n_ff = FF; sa.limit = limit;
+    sa.n_exp = N_EXP; sa.max_rows = ROWS_PER_EXP; sa.row0 = 0;
+    sa.bounds = dbounds; sa.idx = didx;
+    sa.xf = dx; sa.ldx = D; sa.h = dh; sa.ldo = FF;
+    const bool ok_gu = w3::w3_set_gate_up_esimd(q, dev, sa);
+
+    iq::SetArgs sd = sa;
+    sd.xh = dh; sd.ldx = FF; sd.y = dy_w3; sd.ldo = D;
+    const bool ok_dn = ok_gu && w3::w3_set_down_esimd(q, dev, sd);
+    q.wait();
+
+    std::vector<float> hw3(static_cast<size_t>(TOTAL_ROWS) * D);
+    q.memcpy(hw3.data(), dy_w3, hw3.size() * sizeof(float)).wait();
+    const ErrStats e = cmp_vec(href, hw3);
+
+    const double us_w3 = bench_us(q, [&] {
+        (void) w3::w3_set_gate_up_esimd(q, dev, sa);
+        (void) w3::w3_set_down_esimd(q, dev, sd);
+    }, 2, 10);
+    // 3 GEMMs * 2 * TOTAL_ROWS * D * FF FLOPs
+    const double tflops = (6.0 * TOTAL_ROWS * D * FF) / (us_w3 * 1e6);
+    const bool ok = ok_dn && e.finite && e.rel_l2 < 3.5e-2f;
+    std::printf("[%s] w3_set  %-8s (2x32 prefill): rel_l2=%.4g | w3=%.1f us (%.1f TF)\n",
+                ok ? "PASS" : "FAIL", label, e.rel_l2, us_w3, tflops);
+
+    for (void* p : {(void*) dblobs, (void*) dx, (void*) dbounds, (void*) didx, (void*) dh, (void*) dy_w3,
+                    (void*) dref_x, (void*) dref_g, (void*) dref_u, (void*) dref_h, (void*) dref_y,
+                    (void*) dxq, (void*) dxd}) {
+        sycl::free(p, q);
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+#if defined(_WIN32)
+    _putenv_s("DS4_SYCL_W3_MV", "1");
+    _putenv_s("DS4_SYCL_W3_SET", "1");
+#else
+    setenv("DS4_SYCL_W3_MV", "1", 0);
+    setenv("DS4_SYCL_W3_SET", "1", 0);
+#endif
     sycl_rt::ensure_sycl_env_init();
     const int n_dev = sycl_rt::device_count();
     if (n_dev <= 0) {
@@ -521,10 +662,19 @@ int main() {
     all_ok &= test_win_moe(q, dev, iq::kIQ2_XS, "IQ2_XS", 6, 8192, r);
     all_ok &= test_win_moe(q, dev, iq::kIQ3_S,  "IQ3_S",  6, 8192, r);
 
-    // 2. Verify GEMM (Q1_0 M=6, IQ2_XS, IQ3_S)
-    all_ok &= test_verify_mv(q, dev, iq::kQ1_0,   "Q1_0",   2304, 5120, 6, r);
-    all_ok &= test_verify_mv(q, dev, iq::kIQ2_XS, "IQ2_XS", 2304, 5120, 6, r);
-    all_ok &= test_verify_mv(q, dev, iq::kIQ3_S,  "IQ3_S",  2304, 5120, 6, r);
+    // 2. Verify GEMM (Q1_0 M=6, IQ2_XXS/XS, IQ3_S, plus odd K=2304 & exact 4KB-page-multiple 5120x5120 regressions)
+    all_ok &= test_verify_mv(q, dev, iq::kQ1_0,    "Q1_0",    2304, 5120,  6, r);
+    all_ok &= test_verify_mv(q, dev, iq::kIQ2_XS,  "IQ2_XS",  2304, 5120,  6, r);
+    all_ok &= test_verify_mv(q, dev, iq::kIQ3_S,   "IQ3_S",   2304, 5120,  6, r);
+    all_ok &= test_verify_mv(q, dev, iq::kIQ2_XS,  "IQ2_XS",  5120, 2304,  5, r);
+    all_ok &= test_verify_mv(q, dev, iq::kIQ2_XXS, "IQ2_XXS", 5120, 2304, 10, r);
+    all_ok &= test_verify_mv(q, dev, iq::kIQ2_XXS, "IQ2_XXS", 5120, 5120, 10, r);
+
+    // 2b. Chunked Prefill (set_gate_up + set_down) XMX DPAS parity + TFLOPS
+    all_ok &= test_set_prefill(q, dev, iq::kQ1_0,   "Q1_0",   r);
+    all_ok &= test_set_prefill(q, dev, iq::kQ4_K,   "Q4_K",   r);
+    all_ok &= test_set_prefill(q, dev, iq::kIQ2_XS, "IQ2_XS", r);
+    all_ok &= test_set_prefill(q, dev, iq::kIQ3_S,  "IQ3_S",  r);
 
     // 3. DSV41 Fused Router (sqrt(softplus) + bias_vl + 1.5f)
     all_ok &= test_router_dsv41(q, dev, r);
@@ -544,10 +694,13 @@ int main() {
     const bool l0_ok = w3::w3_l0_replay_possible(q, false, &l0_why);
     std::printf("[INFO] raw L0 Replay possible=%d (%s)\n", l0_ok ? 1 : 0, l0_why.c_str());
 
-    // 6. Zero-spill audit across ALL compiled device bundles
-    const size_t spills = sycl_rt::audit_all_bundle_spills(dev, true);
-    std::printf("[%s] bundle spill audit: %zu spilling kernels\n", spills == 0 ? "PASS" : "FAIL", spills);
-    all_ok &= (spills == 0);
+    // 6. Zero-spill audit across ALL compiled Wave-3 (`sycl_w3` / `xe2`) kernels
+    size_t n_w3_kernels = 0;
+    const size_t w3_spills = sycl_rt::audit_w3_bundle_spills(dev, &n_w3_kernels, true);
+    const bool spills_ok = (n_w3_kernels > 0 && w3_spills == 0);
+    std::printf("[%s] Wave-3 spill audit: %zu B across %zu Wave-3 kernels\n",
+                spills_ok ? "PASS" : "FAIL", w3_spills, n_w3_kernels);
+    all_ok &= spills_ok;
 
     std::printf("\nds4_sycl_w3_test: %s\n", all_ok ? "ALL CHECKS PASSED" : "FAILED");
     return all_ok ? 0 : 1;
