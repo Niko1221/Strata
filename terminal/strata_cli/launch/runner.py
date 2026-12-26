@@ -411,9 +411,15 @@ def apply_nemochonk_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
         cfg["args"] = args
         return cfg
     model_arg = args[args.index("--model") + 1] if "--model" in args[:-1] else ""
-    if str(model_arg).lower().endswith(".strata"):             # one of our packs: ncx's flags (nemochonk_fit.PACK_ENGINE_FLAGS); an earlier build's PR-engine flags go
+    if str(model_arg).lower().endswith(".strata") or NF.is_gsqrco_path(model_arg):
         pf = NFIT.PACK_ENGINE_FLAGS
-        for gone in ("--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf", "--mmproj", "--elastic", "--kv", "--gpus", "--gpu-ids", "--promote", "--cpu-threads"):
+        saved = args[args.index(pf["kv"]) + 1] if pf["kv"] in args[:-1] else None
+        requested = str(s.kv or "").lower()
+        kv = requested if requested in NF.KV_FORMATS else saved
+        drop(pf["kv"])
+        if str(cfg.get("backend") or "cuda").lower() in ("cuda", "hip") and kv in NF.KV_FORMATS and requested != "auto":
+            put(pf["kv"], kv)
+        for gone in ("--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf", "--mmproj", "--elastic", "--gpus", "--gpu-ids", "--promote", "--cpu-threads"):
             drop(gone)
         if s.context:
             put(pf["ctx"], str(max(NFIT.MIN_CONTEXT, min(int(s.context), NF.MAX_CONTEXT))))
@@ -731,6 +737,8 @@ def fit_parallel_for(catalog, s: S.LaunchSettings, vram_gb: float | None, backen
     engine refuses to start when the slots' sessions do not fit (#5239: 3 slots planned at 128K on a 24 GB card, 5.56 GiB each, the start
     failed after the download): there setup's own rule for that model and context decides (own_path_parallel_recommend; 0 = one at a time),
     never more than the table's number."""
+    if s.family == "nemochonk":
+        return 1  # batching is opt-in
     table = S.fit_parallel(vram_gb)
     if s.family == "qwen4-35b-a3b":
         if str(backend or "").lower() == "sycl":
@@ -1031,7 +1039,7 @@ def dmtp5_default_note(base: dict, cfg: dict, s: S.LaunchSettings, dmtp5_default
     """The one line of a NemoChonk pack start that would draft by default (0.2.35.1, nemochonk_family.default_dmtp5) but has no DMTP5 shard on the disk (a model installed by 0.2.35):
     it starts plain and says so (nemochonk_family.DRAFT_NOT_DOWNLOADED_WORDS); "" otherwise (drafting on, asked off, the app's Off, a Mac, a community GGUF)."""
     from strata_control import nemochonk_family as _NF
-    if not dmtp5_default or S.nemochonk_mtp_choice(s) in ("on", "off") or base.get("mtp") is False or cfg.get(_NF.DMTP5_CONFIG_KEY):
+    if int(s.parallel or 1) > 1 or not dmtp5_default or S.nemochonk_mtp_choice(s) in ("on", "off") or base.get("mtp") is False or cfg.get(_NF.DMTP5_CONFIG_KEY):
         return ""
     if str(cfg.get("backend") or "").lower() == "metal":
         return ""
@@ -1759,7 +1767,7 @@ class Runner:
         return self.s.family == ling32_family.FAMILY
 
     def is_nemochonk(self) -> bool:
-        """The chosen model is Mistral 5 NemoChonk-Nano-95B-A7B: native .strata v1.2 / v3.1 packs (Ultra, Compact) on strata-nemochonk, memory tiers A / B / C, the DMTP5 drafter shard (on by default), pictures, 1..8 slots."""
+        """The chosen model is Mistral 5 NemoChonk-Nano-95B-A7B: native .strata v1.2 / v3.1 packs (Ultra, Compact) on strata-nemochonk, memory tiers A / B / C, the DMTP5 drafter shard (on by default), pictures, up to 4 slots on one CUDA card."""
         from strata_control import nemochonk_family
         return self.s.family == nemochonk_family.FAMILY
 
@@ -2036,8 +2044,8 @@ class Runner:
                 args += ["--kv", eff_kv]
         if self.is_inkling() and str(s.drafting or "").strip().lower() == "off":
             args += ["--drafter", "off"]
-        if (self.is_inkling() or self.is_glimmer()) and s.parallel and int(s.parallel) > 1:
-            args += ["--parallel", str(int(s.parallel))]     # setup plans slots cleanly for Inkling-2-Mini and Muse-Glimmer 1.5
+        if (self.is_inkling() or self.is_glimmer() or self.is_nemochonk()) and s.parallel and int(s.parallel) > 1:
+            args += ["--parallel", str(int(s.parallel))]     # setup needs the slot count for the memory plan
         if self.is_native_strata_family() and not self.is_qwen4() and (not WINDOWS or self.intel_route_here()) and sys.platform != "darwin":      # (Windows: the families with a Windows Intel engine, intel_app.route_here)
             try:
                 from strata_control import engine_component
@@ -3386,6 +3394,8 @@ class Runner:
         from strata_control import profiles
         name = self.profile
         parallel = self.s.parallel if self.s.parallel else (getattr(self, "four_card_parallel", None) or self.catalog_parallel(config))
+        if self.is_nemochonk():
+            parallel = self.s.parallel
         if self.is_hy4() or self.is_ling32():
             parallel = None                                  # one request at a time (the engine has no slots)
         if self.is_qwen4():

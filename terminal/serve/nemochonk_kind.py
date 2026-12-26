@@ -1,12 +1,13 @@
-"""The NemoChonk-Nano-95B-A7B engine as serve sees it: `strata-nemochonk` behind the same `--serve` line protocol as the other engine programs, with its own short list of arguments.
+"""NemoChonk server settings and line protocol.
 
-The program is the native CUDA engine of PR #10138 (engine/src/nemochonk/nc_main.cpp, `run_serve`); this module and tools/nemochonk_mock_engine.py follow what that code really prints and takes.
-The program takes token ids and gives token ids (the chat template, the Tekken v15 tokenizer, reasoning effort and the tool-call spelling are all on this side: tools/nemochonk_tokenizer.py and
-serve/nemochonk_dialect.py), and takes none of the Flash-Next flags serve adds to a Qwen start (drafter flags, card-fit rules, `--vram-reserve-mib`, `--batch`, the expert profile, the saved tuning).  So
-`engine_args` returns the config's own arguments (the launcher wrote the model, context, memory and drafting flags) and every step that would rewrite them is skipped by one test,
-`is_nemochonk(cfg)`: a config of any other engine takes exactly the path it took before.
+Official .strata and GSQ-RCO packs run on ncx (engine/src/nemochonk/ncx/ncx_serve.inc).
+The server handles Tekken tokenization, chat templates, and tool syntax. It selects
+the protocol from the engine's INFO and READY lines. A single request uses GEN.
+On one CUDA GPU, --parallel 2 through 4 advertises batch_slots and holdb. Text
+uses BGEN with one admission at a time. Each active slot emits BT through BDONE.
+An image uses GEN after the text slots drain. Drafting is off in this mode.
 
-The protocol (what nc_main.cpp --serve does today, checked against its source):
+The older community GGUF engine and its test double use the following protocol.
     start    strata-nemochonk --serve --model PATH [--ctx N] [--chunk N] [--promote N] [--elastic 0|1] [--kv-init N] [--kv bf16|q8_0|q4_0] [--lookup N] [--cpu-threads N] [--gpus N] [--gpu-ids CSV]
              [--peer-device ID] [--peer-direct 0|1] [--vram-experts-gb F] [--vram-reserve-gb F] [--expert-profile P] [--overlap 0|1] [--mtp 0|1] [--mtp-dir PATH | --mtp-gguf PATH] [--mtp-depth K]
              [--mtp-adaptive 0|1] [--mtp-sample 0|1] [--mmproj PATH] [--cuda-graph 0|1]       (serve puts `--serve` first; --model is a safetensors folder or a GGUF file today)
@@ -79,11 +80,12 @@ def is_nemochonk(cfg: dict | None) -> bool:
     if cfg.get("arch") == ARCH:
         return True
     exe = str(cfg.get("exe") or "")
-    return exe == REFERENCE or _base(exe).startswith(EXE_PREFIX)
+    return exe == REFERENCE or is_nemochonk_exe(exe)
 
 
 def is_nemochonk_exe(exe) -> bool:
-    return _base(exe).startswith(EXE_PREFIX)
+    name = _base(exe)
+    return name.startswith(EXE_PREFIX) or name in ("ncx", "ncx.exe")
 
 
 def is_nemochonk_model_path(path) -> bool:
@@ -443,8 +445,8 @@ ENGINE_FLAGS_GGUF_RESERVE = "--vram-reserve-gb"
 
 
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
-    """The arguments of a NemoChonk start: the config's (the launcher wrote --model, --ctx, --chunk, --promote, --mtp, --kv, --gpus ...), the options the person set by hand over them, and
-    `--pool-workers N` as `--cpu-threads N`.  Nothing else is added: speculative decoding and the picture projector are the launcher's words (`--mtp`, `--mmproj`).  `--serve` is put first by the caller."""
+    """Merge saved engine arguments with explicit overrides and the slot count.
+    The caller adds --serve. Resolve the drafter before computing memory reserves."""
     from strata_control import user_args
     args = [str(a) for a in cfg["args"] if str(a) != "--serve"]
     mine = user_args.capture(cfg)
@@ -467,10 +469,28 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         args = out_args
         if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--cpu-threads" not in args:
             args += ["--cpu-threads", pw_val]
-    out = memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine], exe=exe)
+    overrides = [str(a) for a in mine]
+    args = _pack_keys(args, cfg, overrides)
+    explicit = _flag_value(args, "--parallel") or _flag_value(args, "--batch")
+    slots = int(explicit) if explicit is not None else cfg.get("parallel")
+    if slots is None:
+        slots = 1
+    if type(slots) is not int or slots not in nemochonk_family.PARALLEL_CHOICES:
+        raise ValueError(f"NemoChonk --parallel must be between 1 and {nemochonk_family.PARALLEL_MAX}")
+    if slots > 1:
+        if (str(cfg.get("backend") or "cuda").lower() != "cuda" or not _is_ncx_model(_flag_value(args, "--model") or "")
+                or len(_gpu_indices(cfg)) != 1 or "--peer-device" in args or "--peer-auto" in args):
+            raise ValueError("NemoChonk --parallel needs an ncx pack on one NVIDIA GPU")
+        if explicit is None:
+            args.extend(["--parallel", str(slots)])
+        # Reserve memory for the active contexts only. Leave the saved drafter choice intact.
+        args = _drop(_drop(args, "--dmtp5"), "--spec")
+        if announce:
+            print(f"[strata] NemoChonk runs up to {slots} text requests together. Drafting and conversation parking are off.", flush=True)
+    out = memory_args(args, cfg, overrides, exe=exe)
     # #11095 / #11110: shape engines do not accept --prompt-cache-spread.
     out = [a for a in out if a != "--prompt-cache-spread"]
-    if announce:
+    if announce and slots == 1:
         note = drafting_default_note(cfg, out, exe=exe)
         if note:
             print(f"[strata] {note}", flush=True)

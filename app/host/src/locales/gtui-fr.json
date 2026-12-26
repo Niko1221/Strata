@@ -151,5 +151,11 @@
  "nc03": "Images : lues par le processeur (environ 1,6 Gio de RAM)",
  "nc04": "Images : lues par la carte graphique (environ 1,6 Gio de mémoire vidéo)",
  "nc05": "Pas encore disponible ici",
- "nc06": "Le modèle reçoit la mémoire de la carte moins ce nombre, laissée aux autres applications. Vide (par défaut), il a toute la carte."
+ "nc06": "Le modèle reçoit la mémoire de la carte moins ce nombre, laissée aux autres applications. Vide (par défaut), il a toute la carte.",
+ "nc07": "Choisissez 2 à 4 requêtes de texte simultanées. Chacune a son propre contexte. La génération de brouillons et la mise en cache des conversations sont désactivées. Les images sont traitées séparément.",
+ "nc08": "Recommandé · 99,9 % de la qualité initiale",
+ "nc09": "Quasi sans perte · 99,8 % de la qualité initiale",
+ "nc10": "Équilibré · 98,7 % de qualité (environ 95 % dans 32 Go de VRAM)",
+ "nc11": "Compact · tient dans 32 Go de VRAM",
+ "nc12": "Recommandé · 26,2 Gio, tient facilement dans 32 Go de VRAM"
 }

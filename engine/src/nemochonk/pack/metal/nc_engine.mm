@@ -1296,9 +1296,17 @@ struct Engine {
         // On M1, MPSMatrixMultiplication writes wrong rows where its result buffer crosses a 2 GiB boundary of the GPU address space.
         // Take another buffer then, and keep the rejected (never touched) one, so that nothing else is placed on the boundary.
         const bool m1 = [dev supportsFamily:MTLGPUFamilyApple7] && ![dev supportsFamily:MTLGPUFamilyApple8];
-        for (int i = 0; m1 && b && i < 8 && bytes <= (size_t(1) << 30) && ([b gpuAddress] >> 31) != (([b gpuAddress] + bytes - 1) >> 31); ++i) {
+        const auto crosses_2g = [&](id<MTLBuffer> buf) {
+            return m1 && buf && bytes <= (size_t(1) << 30) && ([buf gpuAddress] >> 31) != (([buf gpuAddress] + bytes - 1) >> 31);
+        };
+        for (int i = 0; i < 16 && crosses_2g(b); ++i) {
             on_boundary.push_back(b);
             b = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        }
+        if (crosses_2g(b)) {
+            on_boundary.push_back(b);
+            fprintf(stderr, "M1 2 GiB GPU-address boundary could not be avoided for %zu-byte buffer\n", bytes);
+            return nil;
         }
         // Metal shared buffers are kernel demand-zeroed on first page fault; skip eager memset on large
         // buffers (> 4 MiB, e.g. 128K-1M KV caches) so unused context pages do not force-fault physical RAM.
@@ -1346,7 +1354,17 @@ struct Engine {
         }
         CONVALL = nb(std::max<size_t>(1, gdp_idx.size()) * 16896 * 3 * 4);
         RECALL = nb(std::max<size_t>(1, gdp_idx.size()) * 196608 * 4);
-        if (!Sa || !LOGITS || !SCORES || !CONVALL || !RECALL) { err = "scratch allocation failed"; return false; }
+        if (!Sa || !Sb || !X || !XH || !XS || !PROJ || !CO ||
+            !QN || !KN || !BETA || !DECAY || !OG || !U || !UH || !UPD ||
+            !QB || !KB || !VB || !IKR || !QIN || !QI || !WI ||
+            !SEL || !SCORES || !ATT || !ATTH || !RL || !IDX || !WGT ||
+            !ZIN || !ZINH || !HQ || !AQ || !AHQ || !YQ || !AQH || !AHQH ||
+            !ZN || !XSH || !ZNH || !UPD2 || !HD || !HDH || !SH || !SHH ||
+            !MCNT || !MCUR || !MOFF || !MMETA || !MTILES || !MORD ||
+            !IDS || !LOGITS || !PV || !PI || !OUTTOK || !CONVALL || !RECALL) {
+            err = "scratch allocation failed";
+            return false;
+        }
         return true;
     }
 
@@ -1372,12 +1390,18 @@ struct Engine {
         // These kernels are dispatched with 1024 threads per threadgroup, but on M1 (Apple7) they compile to a lower limit (512 to 896),
         // and dispatching above it gives undefined results. Ask the compiler for a 1024-thread build when the default one is smaller.
         static const std::set<std::string> tg1024 = {"nc_gdp_step", "nc_expert_s1", "nc_gemv_act_rot_1", "nc_gemv_act_rot_2",
-                                                     "nc_gemv_act_rot_3", "nc_gemv_act_rot_4", "nc_gemv_act_rot_8"};
+                                                     "nc_gemv_act_rot_3", "nc_gemv_act_rot_4", "nc_gemv_act_rot_8",
+                                                     "nc_dsa_topk", "nc_dsa_topk_p4", "nc_argmax1", "nc_argmax2"};
         if (p && [p maxTotalThreadsPerThreadgroup] < 1024 && tg1024.count(name)) {
             MTLComputePipelineDescriptor* pd = [[MTLComputePipelineDescriptor alloc] init];
             pd.computeFunction = f;
             pd.maxTotalThreadsPerThreadgroup = 1024;
             p = [dev newComputePipelineStateWithDescriptor:pd options:MTLPipelineOptionNone reflection:nil error:&ne];
+            if (p && [p maxTotalThreadsPerThreadgroup] < 1024) {
+                fprintf(stderr, "PSO %s maxTotalThreadsPerThreadgroup=%lu < 1024\n", name,
+                        (unsigned long)[p maxTotalThreadsPerThreadgroup]);
+                exit(2);
+            }
         }
         if (!p) { fprintf(stderr, "PSO %s failed: %s\n", name, [[ne localizedDescription] UTF8String]); exit(2); }
         pso[name] = p;
@@ -1496,10 +1520,13 @@ struct Engine {
     id<MTLBuffer> XHH = nil, WHH = nil;
     std::map<uint64_t, MPSMatrixMultiplication*> mps_cache;
 
-    void mps_gemm(const Tensor& w, id<MTLBuffer> x, uint32_t ldx, id<MTLBuffer> y, size_t yoff, uint32_t ldy, uint32_t M, bool acc) {
-        if (!XHH) {
-            XHH = nb(size_t(TMAX) * 12288 * 2);
-            WHH = nb(size_t(58) * 1000 * 1000 * 2);
+    bool mps_gemm(const Tensor& w, id<MTLBuffer> x, uint32_t ldx, id<MTLBuffer> y, size_t yoff, uint32_t ldy, uint32_t M, bool acc) {
+        if (!XHH) XHH = nb(size_t(TMAX) * 12288 * 2);
+        if (!WHH) WHH = nb(size_t(58) * 1000 * 1000 * 2);
+        if (!XHH || !WHH) {
+            XHH = nil;
+            WHH = nil;
+            return false;
         }
         GemvP p{w.rows, w.cols, ldx, ldy, M, 0u, w.code, 0};
         PSO_SET("nc_f2h");
@@ -1532,11 +1559,13 @@ struct Engine {
         MPSMatrix* mC = [[MPSMatrix alloc] initWithBuffer:y offset:yoff descriptor:dc];
         [mm encodeToCommandBuffer:cur_cb leftMatrix:mA rightMatrix:mB resultMatrix:mC];
         E = new_encoder();
+        return true;
     }
 
     id<MTLBuffer> WHF = nil;
-    void mps_gemm_f32(const Tensor& w, id<MTLBuffer> x, uint32_t ldx, id<MTLBuffer> y, uint32_t M) {
+    bool mps_gemm_f32(const Tensor& w, id<MTLBuffer> x, uint32_t ldx, id<MTLBuffer> y, uint32_t M) {
         if (!WHF) WHF = nb(size_t(2) * 1000 * 1000 * 4);
+        if (!WHF) return false;
         GemvP p{w.rows, w.cols, ldx, w.rows, M, 0u, w.code, 0};
         PSO_SET("nc_dequant_f");
         [E setBuffer:sec1 offset:w.off atIndex:0];
@@ -1560,14 +1589,14 @@ struct Engine {
         MPSMatrix* mC = [[MPSMatrix alloc] initWithBuffer:y descriptor:dc];
         [mm encodeToCommandBuffer:cur_cb leftMatrix:mA rightMatrix:mB resultMatrix:mC];
         E = new_encoder();
+        return true;
     }
 
     void gemv(const Tensor& w, id<MTLBuffer> x, size_t xoff, uint32_t ldx, id<MTLBuffer> y, size_t yoff, uint32_t ldy,
               uint32_t M, bool acc, bool exact = false) {
         if (use_mps && exact && !acc && cur_cb && M >= mps_min_m && xoff == 0 && yoff == 0 && w.code != 0 && ldy == w.rows &&
             (w.cols % 256u) == 0u && size_t(w.rows) * w.cols <= 2000000ull) {
-            mps_gemm_f32(w, x, ldx, y, M);
-            return;
+            if (mps_gemm_f32(w, x, ldx, y, M)) return;
         }
         if (use_dense_mpp && use_mpp && !is_gguf && !exact && M >= gemm_min_m && w.code != 0 && (w.cols % 64u) == 0u) {
             const uint32_t bm = (M >= 64) ? 64u : 32u;
@@ -1584,8 +1613,7 @@ struct Engine {
         }
         if (use_mps && !exact && cur_cb && M >= mps_min_m && xoff == 0 && (yoff & 255u) == 0u && w.code != 0 &&
             w.rows >= 64u && (w.cols % 256u) == 0u && size_t(w.rows) * w.cols <= 58000000ull) {
-            mps_gemm(w, x, ldx, y, yoff, ldy, M, acc);
-            return;
+            if (mps_gemm(w, x, ldx, y, yoff, ldy, M, acc)) return;
         }
         if (!exact && M >= gemm_min_m && w.code != 0) {
             const bool big = force_bm ? (force_bm == 64) : (M >= 64);

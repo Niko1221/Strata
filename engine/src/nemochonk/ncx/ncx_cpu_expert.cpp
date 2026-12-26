@@ -410,24 +410,28 @@ const char* NcxCpuExpertPool::isa() const { return p_->isa_name; }
 
 bool NcxCpuExpertPool::force_isa(const char* name) {
     Impl& I = *p_;
-    if (!std::strcmp(name, "scalar")) { I.dot = rows_dot_scalar; I.dotm = rows_dot_m_scalar; I.post = post128_scalar; I.isa_name = "scalar"; I.use_q = false; return true; }
+    if (!std::strcmp(name, "scalar")) {
+        I.dot = rows_dot_scalar; I.dotm = rows_dot_m_scalar; I.post = post128_scalar; I.isa_name = "scalar";
+    }
 #if defined(NCX_CPUX_HAVE_X86)
-    if (!std::strcmp(name, "avx2") && cpu_has("avx2")) {
-        I.dot = rows_dot_avx2; I.dotm = rows_dot_m_avx2; I.post = post128_avx2; I.isa_name = "avx2"; I.use_q = false; return true;
-    }
-    if (!std::strcmp(name, "avx512") && cpu_has("avx512")) {
-        I.dot = rows_dot_avx512; I.dotm = rows_dot_m_avx512; I.post = post128_avx512; I.isa_name = "avx512"; return true;
-    }
-    if ((!std::strcmp(name, "avx1") || !std::strcmp(name, "avx")) && cpu_has("avx1")) {
-        I.dot = rows_dot_avx1; I.dotm = rows_dot_m_avx1; I.post = post128_avx1; I.isa_name = "avx1"; I.use_q = false; return true;
+    else if (!std::strcmp(name, "avx2") && cpu_has("avx2")) {
+        I.dot = rows_dot_avx2; I.dotm = rows_dot_m_avx2; I.post = post128_avx2; I.isa_name = "avx2";
+    } else if (!std::strcmp(name, "avx512") && cpu_has("avx512")) {
+        I.dot = rows_dot_avx512; I.dotm = rows_dot_m_avx512; I.post = post128_avx512; I.isa_name = "avx512";
+    } else if ((!std::strcmp(name, "avx1") || !std::strcmp(name, "avx")) && cpu_has("avx1")) {
+        I.dot = rows_dot_avx1; I.dotm = rows_dot_m_avx1; I.post = post128_avx1; I.isa_name = "avx1";
     }
 #endif
-    return false;
+    else return false;
+    // The quantizer's permutation and dot kernel belong to the previous ISA.
+    set_int8(false);
+    return true;
 }
 
 bool NcxCpuExpertPool::set_int8(bool on) {
     Impl& I = *p_;
     I.use_q = false;
+    I.qdot = nullptr;
 #if defined(NCX_CPUX_HAVE_X86)
     if (on && I.dot == rows_dot_avx512 && cpu_has("avx512vnni")) {
         I.qdot = rows_dot_q_avx512vnni;

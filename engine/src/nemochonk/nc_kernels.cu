@@ -2387,6 +2387,7 @@ __device__ __forceinline__ void mega_reduce8(float (&v)[8]) {  // eight independ
 
 // 256 threads per head (8 warps, 8 dv rows per warp): small enough to be resident beside the streaming GEMV blocks of the PDL-launched predecessor
 // (the 1024-thread version needed a whole SM's register file and started late). The rows of a warp are independent, so their reductions are interleaved.
+template<bool Batched>
 __global__ void __launch_bounds__(256) k_gdp_t1_fused(
     const __nv_bfloat16* __restrict__ q_in, __nv_bfloat16* __restrict__ q_st, const __nv_bfloat16* __restrict__ q_w,
     const __nv_bfloat16* __restrict__ k_in, __nv_bfloat16* __restrict__ k_st, const __nv_bfloat16* __restrict__ k_w,
@@ -2394,7 +2395,7 @@ __global__ void __launch_bounds__(256) k_gdp_t1_fused(
     const __nv_bfloat16* __restrict__ decay_raw, const __nv_bfloat16* __restrict__ beta_raw,
     const float* __restrict__ A_log, const float* __restrict__ dt_bias, float* __restrict__ ssm_state,
     const __nv_bfloat16* __restrict__ gate, const __nv_bfloat16* __restrict__ onw, __nv_bfloat16* __restrict__ out,
-    int H, float decay_lower_bound, float eps) {
+    int H, float decay_lower_bound, float eps, NcGdpRows rows) {
     constexpr int DV = 64, NHH = 3, NW = 8, RPW = DV / NW;  // 8 rows per warp
     __shared__ __align__(16) __nv_bfloat16 s_q[128];
     __shared__ __align__(16) __nv_bfloat16 s_k[NHH * 128];
@@ -2403,6 +2404,21 @@ __global__ void __launch_bounds__(256) k_gdp_t1_fused(
     __shared__ float s_w[2];
     const int h = blockIdx.x, tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     constexpr int NQ = 128, NK = NHH * 128, NV = NHH * DV, NCH = NQ + NK + NV;  // 704 conv channels of this head, 3 per thread
+    if constexpr (Batched) {
+        // Projected inputs are compact. Recurrence and convolution state stay in the owning slot.
+        const int row = blockIdx.y, off = row * rows.input_stride, slot = rows.slot[row];
+        q_in += off;
+        k_in += off;
+        v_in += off;
+        decay_raw += off;
+        beta_raw += off;
+        gate += off;
+        q_st += slot * H * NQ * 3;
+        k_st += slot * H * NK * 3;
+        v_st += slot * H * NV * 3;
+        ssm_state += slot * H * DV * NQ;
+        out += row * H * DV;
+    }
     // ---- weights and parameters (no dependence on the previous kernel) ----
     float cw[3][4];
     #pragma unroll
@@ -2521,12 +2537,14 @@ void nc_gdp_t1_fused(const __nv_bfloat16* q_in, __nv_bfloat16* q_st, const __nv_
                      const __nv_bfloat16* v_in, __nv_bfloat16* v_st, const __nv_bfloat16* v_w,
                      const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw, const float* A_log, const float* dt_bias,
                      float* ssm_state, const __nv_bfloat16* gate, const __nv_bfloat16* o_norm_w, __nv_bfloat16* out,
-                     int n_heads, float decay_lower_bound, float eps, cudaStream_t stream) {
-    ncpdl::launch(k_gdp_t1_fused, dim3(n_heads), dim3(256), 0, stream, q_in, q_st, q_w, k_in, k_st, k_w, v_in, v_st, v_w, decay_raw, beta_raw,
-                  A_log, dt_bias, ssm_state, gate, o_norm_w, out, n_heads, decay_lower_bound, eps);
+                     int n_heads, float decay_lower_bound, float eps, cudaStream_t stream, NcGdpRows rows) {
+    const auto kernel = rows.count ? k_gdp_t1_fused<true> : k_gdp_t1_fused<false>;
+    ncpdl::launch(kernel, dim3(n_heads, rows.count ? rows.count : 1), dim3(256), 0, stream,
+                  q_in, q_st, q_w, k_in, k_st, k_w, v_in, v_st, v_w, decay_raw, beta_raw,
+                  A_log, dt_bias, ssm_state, gate, o_norm_w, out, n_heads, decay_lower_bound, eps, rows);
 }
 #else
-void nc_gdp_t1_fused(const __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const float*, const float*, float*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, int, float, float, cudaStream_t) {}  // never called on HIP (the engine checks STRATA_USE_HIP)
+void nc_gdp_t1_fused(const __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const float*, const float*, float*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, int, float, float, cudaStream_t, NcGdpRows) {}  // never called on HIP (the engine checks STRATA_USE_HIP)
 #endif
 
 // ============================================================================

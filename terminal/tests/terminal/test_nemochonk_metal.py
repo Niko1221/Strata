@@ -147,10 +147,11 @@ class Launcher(unittest.TestCase):
 
     def test_the_notices_say_what_the_mac_does_not_do_yet(self):
         s = S.LaunchSettings(family="nemochonk", model="Compact", vision="on", mtp="on")
-        text = " | ".join(n.text for n in S.check_nemochonk(s, vram_gb=None, ram_gb=64.0, unified=True, vendor="apple", cards=[]))
+        with mock.patch.object(F, "platform_key", return_value="macos-arm64"), mock.patch.object(F, "macos_major", return_value=F.METAL_MIN_MACOS):
+            text = " | ".join(n.text for n in S.check_nemochonk(s, vram_gb=None, ram_gb=64.0, unified=True, vendor="apple", cards=[]))
         self.assertIn("Pictures are not on the Mac yet", text)
         self.assertNotIn("Drafting", text)                                          # drafting is on the Mac now (on by default)
-        self.assertIn("no engine for a Mac", text)                                         # and the switch is off for macos-arm64 until rc0235
+        self.assertNotIn("no engine for a Mac", text)
 
 
 class Install(unittest.TestCase):
@@ -179,12 +180,12 @@ class Install(unittest.TestCase):
             (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
         return folder
 
-    def test_off_by_default_until_the_switch_is_flipped(self):
+    def test_an_older_mac_cannot_load_the_metal_engine(self):
         with tempfile.TemporaryDirectory(prefix="strata-nemo-mac-") as td, mock.patch.dict(os.environ, {}, clear=False) as env:
             env.pop(F.BACKENDS_ENV, None)
             home_dir = Path(td)
             self.prepare(home_dir)
-            with mock.patch.object(F, "platform_key", return_value="macos-arm64"), self.assertRaises(SystemExit):
+            with mock.patch.object(F, "platform_key", return_value="macos-arm64"), mock.patch.object(F, "macos_major", return_value=F.METAL_MIN_MACOS - 1), self.assertRaises(SystemExit):
                 self.run_install(ns(models_dir=str(home_dir / "models"), model="Compact", context=65536, vision="yes", mtp="on"), home_dir)
 
     def test_the_run_config_of_a_mac(self):
@@ -278,8 +279,9 @@ class Rows(unittest.TestCase):
         self.assertEqual(sizes["Compact"]["nemochonk"]["tier"], "A")
         self.assertEqual(sizes["Ultra"]["nemochonk"]["tier"], "C")                 # 64 GB of unified memory: Ultra is more than the Metal working set allows (rc0235 measurement), so it is not a fit
 
-    def test_off_by_default_the_rows_are_not_offered(self):
-        fam = self.table({F.BACKENDS_ENV: ""})
+    def test_rows_are_not_offered_on_an_older_mac(self):
+        with mock.patch.object(F, "platform_key", return_value="macos-arm64"), mock.patch.object(F, "macos_major", return_value=F.METAL_MIN_MACOS - 1):
+            fam = self.table({F.BACKENDS_ENV: ""})
         self.assertTrue(fam and all(s.get("offered") is False and "Mac" in s["offered_note"] for s in fam["sizes"]))
 
 

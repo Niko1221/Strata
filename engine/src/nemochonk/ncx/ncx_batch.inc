@@ -1,0 +1,195 @@
+#include "ncx_prefill_clamp.hpp"
+
+// Continuous text serving. The queue reader publishes cancellation and yield
+// sequence numbers. This thread owns all GPU work and all slot transitions.
+struct NcxBatch {
+    struct Slot {
+        bool active = false, parked = false;
+        uint64_t admission = 0;
+        std::vector<int> prefix;  // exactly the tokens already forwarded
+        NcxCkpt turn;             // GDP state just before an empty thinking suffix
+        int last = -1, emitted = 0, limit = 0;
+        float temperature = 0.f, top_p = 1.f, min_p = 0.f;
+        int top_k = 0;
+        std::mt19937_64 rng;
+        strata::core::SlotHold hold;
+        double start = 0;
+    };
+    Engine& e;
+    std::vector<float>& scratch;
+    std::atomic<uint64_t>* cancelled;
+    std::atomic<uint64_t>* yield_for;
+    NcxBatchSampler sampler;
+    Slot slots[NCX_MAX_SLOTS];
+    int running = 0;
+    int borrow_limit = 0;  // larger windows trade more time between admissions for faster prefill
+
+    NcxBatch(Engine& eng, std::vector<float>& row, std::atomic<uint64_t>* stop, std::atomic<uint64_t>* pause)
+        : e(eng), scratch(row), cancelled(stop), yield_for(pause) {}
+
+    void discard(int i) {
+        slots[i].prefix.clear();
+        slots[i].turn = {};
+        slots[i].parked = false;
+        e.trim_slot(i);
+    }
+
+    int pick(Slot& s, int r) {
+        if (s.temperature <= 0.f) return e.argmax_row0(r);
+        return ncx_sample_gpu_ptr(e, e.d_logits + (size_t)r * VOCAB, scratch,
+                                  s.temperature, s.top_p, s.min_p, s.top_k, s.rng);
+    }
+
+    const char* emit(int i, int token) {
+        Slot& s = slots[i];
+        if (s.emitted == 0) std::printf("T %d\n", token);
+        else std::printf("BT %d %d\n", i, token);
+        s.last = token;
+        ++s.emitted;
+        strata::core::slot_hold_emitted(s.hold, token);
+        if (token == 2) return "stop";
+        if (strata::core::slot_hold_reached(s.hold, s.emitted, s.limit)) return "hold";
+        if (s.emitted >= s.limit || s.prefix.size() + 1 >= (size_t)e.max_ctx) return "length";
+        return nullptr;
+    }
+
+    void finish(int i, const char* reason) {
+        Slot& s = slots[i];
+        s.active = false;
+        --running;
+        if (std::strcmp(reason, "cancel") == 0) discard(i);
+        std::printf("BDONE %d %d %s %.2f\n", i, s.emitted, reason, (now_s() - s.start) * 1000.);
+    }
+
+    // Compact active slots into projection rows. No dummy tokens, even
+    // when a middle slot is released and immediately filled again.
+    void step() {
+        int ids[NCX_MAX_SLOTS], n = 0;
+        for (int i = 0; i < e.batch_slots; ++i) {
+            Slot& s = slots[i];
+            if (!s.active) continue;
+            if (cancelled[i].load() >= s.admission) { finish(i, "cancel"); continue; }
+            const int pos = (int)s.prefix.size();
+            if (!e.ensure_kv_for(pos + 1, i)) { finish(i, "length"); continue; }
+            e.row_slot[n] = i;
+            e.row_pos[n] = pos;
+            ids[n++] = s.last;
+        }
+        if (n) {
+            const int saved = e.pos;
+            e.pos = 0;  // the real KV positions are row_pos, not a sequence of n consecutive tokens
+            e.batch_decode = true;
+            e.forward(ids, n);
+            e.batch_decode = false;
+            e.pos = saved;
+            e.logits(0, n);
+            const Slot& first = slots[e.row_slot[0]];
+            bool greedy = first.temperature <= 0.f;
+            bool sampled = !greedy && n > 1;
+            for (int r = 1; r < n; ++r) {
+                const Slot& s = slots[e.row_slot[r]];
+                greedy &= s.temperature <= 0.f;
+                sampled &= s.temperature == first.temperature && s.top_p == first.top_p &&
+                           s.min_p == first.min_p && s.top_k == first.top_k;
+            }
+            int tokens[NCX_MAX_SLOTS];
+            if (greedy) e.argmax_rows(n, tokens);
+            if (sampled) sampler.prepare(e, n, first.temperature, first.top_p, first.min_p, first.top_k);
+            for (int r = 0; r < n; ++r) {
+                const int i = e.row_slot[r];
+                Slot& s = slots[i];
+                s.prefix.push_back(ids[r]);
+                if (cancelled[i].load() >= s.admission) { finish(i, "cancel"); continue; }
+                const int token = greedy ? tokens[r] : sampled
+                    ? sampler.sample_row(e, r, scratch, s.temperature, s.top_p, s.min_p, s.top_k, s.rng)
+                    : pick(s, r);
+                if (const char* why = emit(i, token)) finish(i, why);
+            }
+        }
+        std::fflush(stdout);
+    }
+
+    void admit(int i, uint64_t seq, const std::atomic<uint64_t>& stop, const std::vector<int>& ids,
+               int limit, float temp, float top_p, float min_p, int top_k, const std::mt19937_64& rng,
+               strata::core::SlotHold hold, bool cache) {
+        Slot& s = slots[i];
+        const double start = now_s();
+        const int n = (int)ids.size();
+        auto stopped = [&]() { return stop.load() >= seq || cancelled[i].load() >= seq; };
+        int reused = (cache || s.parked) && s.prefix.size() < ids.size() &&
+                     std::equal(s.prefix.begin(), s.prefix.end(), ids.begin()) ? (int)s.prefix.size() : 0;
+        // History drops the empty [THINK][/THINK]. KV before that point
+        // still belongs to this slot, but its recurrent state needs rewinding.
+        const auto& turn = s.turn.toks;
+        if (!reused && cache && !stopped() && !turn.empty() && turn.size() < ids.size() &&
+            std::equal(turn.begin(), turn.end(), ids.begin())) {
+            ncx_ckpt_restore(e, s.turn, false, i);
+            reused = (int)turn.size();
+        }
+        s.parked = false;
+        const int pre_tail = cache ? ncx::prefill_thinking_boundary(ids.data(), n, reused) : -1;
+        const int quantum = std::min(512, e.Tmax);
+        const int window_cap = std::max(quantum, borrow_limit);
+        if (!reused && !stopped()) {
+            s.prefix.clear();
+            s.turn.toks.clear();
+            e.trim_slot(i, std::min(n, quantum));
+            e.clear_slot(i);
+        }
+        if (reused) std::printf("RESUME %d\n", reused);
+        s.admission = seq;
+        s.limit = limit;
+        s.emitted = 0;
+        s.temperature = std::isfinite(temp) ? temp : 0.f;
+        s.top_p = top_p;
+        s.min_p = min_p;
+        s.top_k = top_k;
+        s.hold = hold;
+        s.rng = rng;
+        e.prefill_slot = i;
+        e.pos = reused;
+        while (e.pos < n && !stopped()) {
+            // Borrow scratch for one GEN window, never its multi-window super-batch.
+            // Check KV first so exhaustion rejects this request before pp_begin.
+            const int window = ncx::next_serve_prefill_chunk(e.pos, n, pre_tail, window_cap, quantum, false, 0, window_cap);
+            if (!e.ensure_kv_for(e.pos + window, i)) {
+                e.prefill_slot = 0;
+                discard(i);
+                std::printf("ERR context_memory\n");
+                std::fflush(stdout);
+                return;
+            }
+            const int chunk = window > quantum ? e.pp_begin(window, quantum) : window;
+            e.forward(ids.data() + e.pos, chunk);
+            if (e.pos == pre_tail && !stopped()) {
+                s.turn.toks.assign(ids.begin(), ids.begin() + e.pos);
+                ncx_ckpt_save(e, s.turn, i);
+            }
+            std::printf("PP %d %d %.2f %.2f\n", e.pos, n, (now_s() - start) * 1000.,
+                        (e.pos - reused) / std::max(1.e-9, now_s() - start));
+            std::fflush(stdout);
+            if (e.pos == n && limit) e.logits(chunk - 1, 1);
+            if (e.pp_on) e.pp_end();  // restore the decode workspace before stepping another slot or yielding
+            if (e.pos < n) {
+                if (running) step();
+                if (yield_for[i].load() == seq && !stopped()) {
+                    s.parked = true;
+                    std::printf("YIELDED %d %d\n", i, e.pos);
+                    break;
+                }
+            }
+        }
+        e.prefill_slot = 0;
+        s.prefix.assign(ids.begin(), ids.begin() + e.pos);
+        const char* why = "length";
+        if (stopped()) { discard(i); why = "stopped"; }
+        else if (s.parked) why = "yield";
+        else if (limit) why = emit(i, pick(s, 0));
+        s.active = why == nullptr;
+        if (s.active) ++running;
+        s.start = now_s();
+        std::printf("DONE %d %d %.2f 0.00 %s 0 0 %d 0 0\nBADM %d %d turn=%zu\n", s.emitted, n,
+                    (s.start - start) * 1000., why ? why : "continue", reused, i, (int)s.active, s.turn.toks.size());
+        std::fflush(stdout);
+    }
+};

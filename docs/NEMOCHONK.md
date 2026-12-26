@@ -1,5 +1,41 @@
 # Mistral 5 NemoChonk (`strata-nemochonk`)
 
+## Concurrent text requests on one NVIDIA GPU
+
+Use the server and CUDA ncx engine built from this branch together. The default is one request.
+To let four clients generate at once, choose **Concurrent requests** in the app or use
+`--parallel 4` with an installed NemoChonk pack. The other choices are 1, 2 and 3.
+For example, with an Ultra pack already installed and this branch's engine selected, run
+
+```sh
+strata launch --family nemochonk --model Ultra --parallel 4
+```
+
+Each slot has its own context and sampling state. Allow more GPU memory for longer contexts.
+While the engine reads a long prompt, active replies advance between chunks of up to 512 tokens.
+If a slot is free, a waiting prompt at most half as long can start at a chunk boundary.
+The long prompt resumes where it stopped. It can give way twice before it finishes reading.
+Picture requests wait for all text slots to finish and run alone.
+
+For faster long reads, set `NCX_PP_CHUNK=4096` before starting the server. If the engine can borrow
+memory from the expert cache, it reads up to 4,096 tokens at once. Other replies can pause longer,
+and a short request can miss its chance to start before a long read finishes. Changing the chunk
+size can change the generated text. To compare with a single request, use the same chunk setting
+for both runs.
+
+With two or more slots, ncx disables speculative decoding and conversation parking.
+A slot can reuse its own previous prefix, even when the next turn omits an empty thinking block.
+That checkpoint uses about 27 MiB of system memory per slot on Nano.
+Choose one slot to keep drafting and parking available.
+The setting applies to ncx packs on a single CUDA GPU with virtual memory support.
+Other NemoChonk backends and multi-GPU runs still use one request.
+
+On CUDA, use `--kv bf16`, `--kv q8_0` or `--kv q4_0` to choose a cache format. Leave it out
+to let the engine choose. The memory plan includes the indexer keys in every format.
+The card maps memory in blocks as the prompt grows. Cancelling a read releases its blocks.
+
+## Engine overview
+
 Native Strata multi-SM CUDA + cross-ISA CPU inference engine for the Mistral 5 NemoChonk architecture, loading both Hugging Face sharded safetensors (`params.json`, `tekken.json`, `consolidated-*.safetensors`) and multi-shard native GGUF across all 19 quant formats (`Q4_K`, `Q6_K`, `Q5_K`, `Q3_K`, `Q2_K`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, plus `MXFP4`, `F16`, `BF16`, `F32`) directly with zero external runtime dependencies.
 
 Supports both preview scales natively from `params.json` or GGUF metadata:

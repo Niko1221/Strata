@@ -82,10 +82,15 @@ class Table(unittest.TestCase):
         cards_hip, _, _ = strata_setup.nemochonk_cards(a0, [0, 1], hip=True, amd=[a0, a1])
         self.assertEqual([c["index"] for c in cards_hip], [0, 1])
 
-    def test_kv_words(self):
-        self.assertEqual(strata_setup.nemochonk_kv(ns(kv="q8_0")), "q8_0")
-        self.assertEqual(strata_setup.nemochonk_kv(ns(kv="int8")), F.DEFAULT_KV)
-        self.assertEqual(strata_setup.nemochonk_kv(ns()), F.DEFAULT_KV)
+    def test_pack_pins_only_explicit_kv_formats(self):
+        for word in ("q8_0", "q4_0", "bf16", "int8", None):
+            plan = strata_setup.nemochonk_plan(ns(kv=word, parallel=4), "Ultra", [{"index": 0, "vram_gb": 32}],
+                                               128, False, False, 131072, False)
+            args = plan["args"]
+            if word in ("int8", None):
+                self.assertNotIn("--kv", args)
+            else:
+                self.assertEqual(args[args.index("--kv") + 1], word)
 
 
 class ChoicesFromConfig(unittest.TestCase):
@@ -116,7 +121,9 @@ class Install(unittest.TestCase):
         engine_dir.mkdir(exist_ok=True)
         exe = engine_dir / shape_engine.exe_name(shape_engine.NEMOCHONK_SHAPE)
         exe.write_bytes(b"stub")
-        with mock.patch.object(strata_setup, "home", return_value=home_dir), \
+        with mock.patch.object(strata_setup, "nemochonk_backend", return_value="cuda"), \
+                mock.patch.object(F, "platform_key", return_value="linux-x86_64"), \
+                mock.patch.object(strata_setup, "home", return_value=home_dir), \
                 mock.patch.object(strata_setup, "pip_install"), \
                 mock.patch.object(strata_setup, "engine_step", return_value=(None, engine_dir, {"version": "1", "component": "strata-nemochonk"}, [], gpu, "none")), \
                 mock.patch.object(strata_setup, "engine_exe", return_value=str(exe)), \
@@ -369,7 +376,7 @@ class OwnPackFolder(unittest.TestCase):
     """Live 0.2.35 (live-qa-lin B3): a pack in the person's own folder (--model-path / --gguf-dir) had no tokenizer and no Vision shard: the engine stopped ("the model's tokenizer is missing").
     Setup now fetches what the folder lacks into Strata's own folder (<models>/nemochonk), pinned; the person's files are used where they are and never downloaded again."""
 
-    def run_own(self, beside=(), vram=8.0, name=None, arch="86"):
+    def run_own(self, beside=(), vram=8.0, name=None, arch="86", parallel=None):
         nv = {"index": 0, "name": name or f"{vram:g} GB card", "vram_gb": vram, "arch": arch}
         td = tempfile.TemporaryDirectory(prefix="strata-nemo-own-")
         self.addCleanup(td.cleanup)
@@ -399,12 +406,19 @@ class OwnPackFolder(unittest.TestCase):
                 with open(dst, "wb") as f:
                     sparse_sized(f, F.FILES[name][0])
             return dst
-        a = ns(models_dir=str(home_dir / "models"), gguf_dir=str(own), model="Compact", context=65536)
+        a = ns(models_dir=str(home_dir / "models"), gguf_dir=str(own), model="Compact", context=65536, parallel=parallel)
         with mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True), \
                 mock.patch.object(strata_setup, "nemochonk_fetch", side_effect=fetch), mock.patch.object(strata_setup, "own_strata_check"):
             self.assertEqual(Install.run_install(self, a, nv, 64.0, home_dir), 0)
         cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
         return cfg, own, store, fetched
+
+    def test_four_slots_are_saved_without_downloading_the_drafter(self):
+        cfg, _, _, fetched = self.run_own(vram=32, name="NVIDIA GeForce RTX 5090", arch="120", parallel=4)
+        self.assertEqual(cfg["parallel"], 4)
+        self.assertNotIn(F.DMTP5_FILE, [name for name, _, _ in fetched])
+        self.assertNotIn(F.DMTP5_CONFIG_KEY, cfg)
+        self.assertNotIn("--dmtp5", cfg["args"])
 
     def test_the_tokenizer_and_vision_come_to_stratas_folder(self):
         cfg, own, store, fetched = self.run_own()

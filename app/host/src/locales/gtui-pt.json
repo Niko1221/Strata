@@ -151,5 +151,11 @@
  "nc03": "Imagens: lidas no processador (precisa de ~1,6 GiB de RAM)",
  "nc04": "Imagens: lidas na placa de vídeo (usa ~1,6 GiB de memória de vídeo)",
  "nc05": "Ainda não disponível aqui",
- "nc06": "O modelo recebe a memória da placa menos este número, para outros aplicativos. Vazio (o padrão) dá a ele a placa toda."
+ "nc06": "O modelo recebe a memória da placa menos este número, para outros aplicativos. Vazio (o padrão) dá a ele a placa toda.",
+ "nc07": "Escolha de 2 a 4 para pedidos de texto simultâneos. Cada um precisa de seu próprio contexto. Os rascunhos e o cache de conversas são desativados. As imagens são processadas separadamente.",
+ "nc08": "Recomendado · 99,9% da qualidade de base",
+ "nc09": "Quase sem perdas · 99,8% da qualidade de base",
+ "nc10": "Equilibrado · 98,7% de qualidade (cerca de 95% em 32 GB de VRAM)",
+ "nc11": "Compacto · cabe em 32 GB de VRAM",
+ "nc12": "Recomendado · 26,2 GiB, cabe com folga em 32 GB de VRAM"
 }

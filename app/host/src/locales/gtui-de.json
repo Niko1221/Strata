@@ -151,5 +151,11 @@
  "nc03": "Bilder: werden auf dem Prozessor gelesen (braucht ca. 1,6 GiB RAM)",
  "nc04": "Bilder: werden auf der Grafikkarte gelesen (belegt ca. 1,6 GiB Videospeicher)",
  "nc05": "Hier noch nicht verfügbar",
- "nc06": "Das Modell bekommt den Speicher der Karte abzüglich dieser Zahl, für andere Apps. Leer (Standard) gibt ihm die ganze Karte."
+ "nc06": "Das Modell bekommt den Speicher der Karte abzüglich dieser Zahl, für andere Apps. Leer (Standard) gibt ihm die ganze Karte.",
+ "nc07": "Wählen Sie 2 bis 4 für gleichzeitige Textanfragen. Jede braucht einen eigenen Kontext. Entwurf und Zwischenspeichern von Chats sind dann aus. Bilder werden einzeln verarbeitet.",
+ "nc08": "Empfohlen · 99,9 % der Ausgangsqualität",
+ "nc09": "Nahezu verlustfrei · 99,8 % der Ausgangsqualität",
+ "nc10": "Ausgewogen · 98,7 % Qualität (ca. 95 % in 32 GB VRAM)",
+ "nc11": "Kompakt · passt in 32 GB VRAM",
+ "nc12": "Empfohlen · 26,2 GiB, passt gut in 32 GB VRAM"
 }

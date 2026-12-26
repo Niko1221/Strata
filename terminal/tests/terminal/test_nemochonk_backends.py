@@ -112,6 +112,7 @@ class Gate(unittest.TestCase):
             self.assertTrue(any("no engine for an AMD card" in n.text for n in notes))
             self.assertFalse(any("no engine for" in n.text for n in S.check_nemochonk(s, vram_gb=24.0, ram_gb=64.0, vendor="nvidia", cards=[])))
 
+    @mock.patch.object(F, "platform_key", lambda *a, **kw: "linux-x86_64")
     def test_the_model_table_marks_every_size_not_offered_on_an_unshipped_backend(self):
         from tools import strata_mcp
         engine = strata_mcp.Strata(ROOT, ROOT)
