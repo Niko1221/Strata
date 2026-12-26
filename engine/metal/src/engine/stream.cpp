@@ -397,7 +397,8 @@ void ExpertStream::io_main(int tid) {
             } else {
                 cv_.wait(g, [&] {
                     return stop_ || !urgent_q_.empty() || !pre_q_.empty() || !fill_q_.empty() ||
-                           (!region_held_ && outstanding_ == 0 && !refill_pending_.empty());
+                           (!region_held_ && outstanding_ == 0 && !refill_pending_.empty() &&
+                            refill_allowed_.load(std::memory_order_relaxed));
                 });
                 if (stop_) return;
                 if (!urgent_q_.empty()) {
@@ -416,7 +417,8 @@ void ExpertStream::io_main(int tid) {
                     // Lazy strictly-idle refill (1 expert in flight only when outstanding_ == 0) so region restoration
                     // never contends with decode demand misses or decode read-aheads.
                     bool claimed = false;
-                    while (!region_held_ && outstanding_ == 0 && !refill_pending_.empty()) {
+                    while (!region_held_ && outstanding_ == 0 && !refill_pending_.empty() &&
+                           refill_allowed_.load(std::memory_order_relaxed)) {
                         const auto [rl, re] = refill_pending_.front();
                         refill_pending_.pop_front();
                         if (rl < 0 || rl >= nl_ || re < 0 || re >= ne_) continue;
@@ -426,7 +428,9 @@ void ExpertStream::io_main(int tid) {
                         const uint64_t cur_stamp = stamp_.load(std::memory_order_relaxed);
                         for (int s = cls_[(size_t) ci].tail; s >= 0; s = slots_[(size_t) s].prev) {
                             const Slot& x = slots_[(size_t) s];
-                            if (x.layer == -1 && !retired_[(size_t) s] && x.state.load() == 0 &&
+                            if (x.layer == -1 && !retired_[(size_t) s] &&
+                                (parked_.empty() || !parked_[(size_t) s]) &&
+                                x.state.load() == 0 &&
                                 x.pin + (uint64_t) fence_lag_ < cur_stamp) {
                                 empty_s = s;
                                 break;
@@ -474,7 +478,8 @@ void ExpertStream::io_main(int tid) {
                 if (x.mode == 1) dr_bytes_ += expert_bytes(j.layer);
                 else if (x.mode == 3) refill_bytes_ += expert_bytes(j.layer);
                 done = true;
-                wake_refill = (outstanding_ == 0 && !region_held_ && !refill_pending_.empty());
+                wake_refill = (outstanding_ == 0 && !region_held_ && !refill_pending_.empty() &&
+                               refill_allowed_.load(std::memory_order_relaxed));
             }
         }
         if (done) done_cv_.notify_all();
@@ -522,13 +527,15 @@ void ExpertStream::promote_slot(int s) {
 }
 
 bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::string& profile, int min_slots, std::string& err,
-                              const std::function<uint64_t()>& recheck, const std::function<bool(uint64_t)>& grow) {
+                              const std::function<uint64_t()>& recheck, const std::function<bool(uint64_t)>& grow,
+                              uint64_t initial_live_cap) {
     const double t0 = now_ms();
     shrink_to_ = 0;
     min_slots_ = min_slots;
     cx_ = &cx;
     const char* el = std::getenv("STRATA_METAL_ARENA_ELASTIC");   // the arena follows memory (window.cpp arena_elastic)
     const bool dyn = el && std::string(el) == "1";
+    balance_on_ = !dyn && env_int("STRATA_METAL_ARENA_BALANCE", 0) != 0;
     for (auto& k : cls_) k.n = 0;   // a second try (after a shrink) lays the arena out again
     // the ranking: the profile's pairs, then every pair it misses, layer-interleaved
     std::vector<std::pair<int, int>> rank;
@@ -557,24 +564,34 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
     for (int e = 0; e < ne_; ++e)
         for (int l = 0; l < nl_; ++l)
             if (!seen[(size_t) l * NE + e]) rank.push_back({l, e});
-    // the pool of each size class: at least min_slots (a prompt chunk's layer needs up to 512 at once), then the
+    // the pool of each size class: at least cls_min[c] (capped at cls_cap[c] = layers_in_class * ne_), then the
     // top-ranked pairs that fit in the budget
+    std::vector<int> cls_cap(cls_.size(), 0);
+    for (int l = 0; l < nl_; ++l) cls_cap[(size_t) lay_[(size_t) l].cls] += ne_;
+    std::vector<int> cls_min(cls_.size(), 0);
     uint64_t used = 0;
-    for (const auto& k : cls_) used += (uint64_t) min_slots * k.pages * PAGE;
+    for (size_t c = 0; c < cls_.size(); ++c) {
+        cls_min[c] = std::min(min_slots, cls_cap[c]);
+        used += (uint64_t) cls_min[c] * cls_[c].pages * PAGE;
+    }
     std::vector<std::pair<int, int>> fill;
     for (const auto& p : rank) {
-        Cls& k = cls_[(size_t) lay_[(size_t) p.first].cls];
-        const uint64_t cost = k.n < min_slots ? 0 : k.pages * PAGE;
-        if (used + cost > budget) break;
+        const size_t ci = (size_t) lay_[(size_t) p.first].cls;
+        Cls& k = cls_[ci];
+        if (k.n >= cls_cap[ci]) continue;
+        const uint64_t cost = k.n < cls_min[ci] ? 0 : k.pages * PAGE;
+        if (used + cost > budget) continue;
         used += cost;
         ++k.n;
         fill.push_back(p);
     }
+    cls_cap_ = cls_cap;
+    cls_min_ = cls_min;
     int base = 0;
-    for (auto& k : cls_) {
-        k.n = std::max(k.n, min_slots);
-        k.base = base;
-        base += k.n;
+    for (size_t c = 0; c < cls_.size(); ++c) {
+        cls_[c].n = std::max(cls_[c].n, cls_min[c]);
+        cls_[c].base = base;
+        base += cls_[c].n;
     }
     // the slots placed in chunks of at most maxBufferLength (and 8 GB), up to 4 (the kernels' buffers 0, 7, 8, 9)
     // (8 GB each unless the arena needs bigger ones to fit in 4; STRATA_METAL_ARENA_CHUNK_GB sets it)
@@ -596,62 +613,107 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
     const uint64_t cm = std::max<uint64_t>((biggest + PAGE - 1) / PAGE * PAGE, std::min<uint64_t>(cx.max_buffer_length(), want) / PAGE * PAGE);
     code_.assign((size_t) base, 0);
     host_.assign((size_t) base, nullptr);
+    phys_.assign((size_t) base, SlotPhys{});
     std::vector<uint64_t> csize;
     std::vector<std::pair<int, uint64_t>> at((size_t) base);
-    // per class: the decode core, the prompt band (the rest of the floor), the tiers. A prompt chunk's layer needs up to
-    // 512 slots at once, a decode's 64; between requests only the decode core stays
-    constexpr int kDecodeSlots = 64;
-    std::vector<std::vector<int>> cut(cls_.size());
-    for (size_t c = 0; c < cls_.size(); ++c) {
-        const Cls& k = cls_[c];
-        const int core = tiered ? std::min(k.n, min_slots) : k.n;
-        const int dec = tiered ? std::min(core, kDecodeSlots) : core;
-        cut[c] = {k.base, k.base + dec, k.base + core, k.base + k.n};
-    }
-    // the tiers in fill (rank) order across the classes, so chunk k holds the k-th GB of ranked experts: a fill that
-    // stops keeps every chunk it filled, and a shrink gives back the coldest GB of the whole model. Class by class,
-    // the top tiers were one class's slots: a fill stopped at 25.8 GB kept 7.7, and a shrink emptied that class
-    std::vector<int> tier_order;
-    if (tiered) {
-        std::vector<int> cnt(cls_.size(), 0);
-        for (const auto& p : fill) {
-            const size_t c = (size_t) lay_[(size_t) p.first].cls;
-            const int s = cls_[c].base + cnt[c]++;
-            if (s >= cut[c][2] && s < cut[c][3]) tier_order.push_back(s);
-        }
-        for (size_t c = 0; c < cls_.size(); ++c)
-            for (int s = std::max(cut[c][2], cls_[c].base + cnt[c]); s < cut[c][3]; ++s) tier_order.push_back(s);
-    }
     extra0_ = -1;
     core0_ = -1;
     uint64_t cur = 0;
     auto place = [&](int s) {
-        const uint64_t sz = cls_[(size_t) cls_of(s)].pages * PAGE;
+        const int ci = cls_of(s);
+        const uint64_t sz = cls_[(size_t) ci].pages * PAGE;
         if (csize.empty() || cur + sz > cm) {
             if (!csize.empty()) csize.back() = cur;
             csize.push_back(0);
             cur = 0;
         }
         at[(size_t) s] = {(int) csize.size() - 1, cur / PAGE};
+        phys_[(size_t) s] = {(int) csize.size() - 1, cur, sz, ci};
         cur += sz;
     };
-    for (int t = 0; t < 3; ++t) {
-        if (t > 0 && tiered && !csize.empty()) {   // the prompt band and the tiers start a chunk of their own
-            if (cur == 0) {   // an empty prompt band (no prompt chunks): its chunk takes the tiers
-                if (t == 2) { extra0_ = core0_; core0_ = -1; }
-            } else {
-                csize.back() = cur;
-                (t == 1 ? core0_ : extra0_) = (int) csize.size();
-                csize.push_back(0);
-                cur = 0;
+    if (balance_on_) {
+        // Floor-First + Rank-Ordered Elastic Tail so shrinking from the tail scales all size classes proportionally
+        // without starving any class below cls_min[c] or disturbing chunk 0 head prompt region().
+        std::vector<int> phys_seq;
+        phys_seq.reserve((size_t) base);
+        std::vector<uint8_t> placed((size_t) base, 0);
+        std::vector<int> cls_ord(cls_.size());
+        for (size_t c = 0; c < cls_.size(); ++c) cls_ord[c] = (int) c;
+        std::sort(cls_ord.begin(), cls_ord.end(), [&](int a, int b) {
+            if (cls_cap[(size_t) a] != cls_cap[(size_t) b]) return cls_cap[(size_t) a] > cls_cap[(size_t) b];
+            return cls_[(size_t) a].n > cls_[(size_t) b].n;
+        });
+        for (size_t idx = 0; idx < cls_ord.size(); ++idx) {
+            const size_t c = (size_t) cls_ord[idx];
+            const Cls& k = cls_[c];
+            int fcnt = std::min(k.n, cls_min[c]);
+            if (idx == 0 && k.n > fcnt) {
+                const uint64_t slot_b = k.pages * PAGE;
+                const int pad = (int) ((640ull << 20) / std::max<uint64_t>(PAGE, slot_b)) + 1;
+                fcnt = std::min(k.n, fcnt + pad);
+            }
+            for (int s = k.base; s < k.base + fcnt; ++s) {
+                placed[(size_t) s] = 1;
+                phys_seq.push_back(s);
             }
         }
-        if (t == 2 && tiered) {
-            for (int s : tier_order) place(s);
-            continue;
+        std::vector<int> next_assign(cls_.size());
+        for (size_t c = 0; c < cls_.size(); ++c) next_assign[c] = cls_[c].base;
+        for (const auto& p : fill) {
+            const size_t c = (size_t) lay_[(size_t) p.first].cls;
+            const int s = next_assign[c]++;
+            if (s < cls_[c].base + cls_[c].n && !placed[(size_t) s]) {
+                placed[(size_t) s] = 1;
+                phys_seq.push_back(s);
+            }
         }
-        for (size_t c = 0; c < cls_.size(); ++c)
-            for (int s = cut[c][(size_t) t]; s < cut[c][(size_t) t + 1]; ++s) place(s);
+        for (int s = 0; s < base; ++s) {
+            if (!placed[(size_t) s]) {
+                placed[(size_t) s] = 1;
+                phys_seq.push_back(s);
+            }
+        }
+        for (int s : phys_seq) place(s);
+    } else {
+        // per class: the decode core, the prompt band (the rest of the floor), the tiers. A prompt chunk's layer needs up to
+        // 512 slots at once, a decode's 64; between requests only the decode core stays
+        constexpr int kDecodeSlots = 64;
+        std::vector<std::vector<int>> cut(cls_.size());
+        for (size_t c = 0; c < cls_.size(); ++c) {
+            const Cls& k = cls_[c];
+            const int core = tiered ? std::min(k.n, min_slots) : k.n;
+            const int dec = tiered ? std::min(core, kDecodeSlots) : core;
+            cut[c] = {k.base, k.base + dec, k.base + core, k.base + k.n};
+        }
+        std::vector<int> tier_order;
+        if (tiered) {
+            std::vector<int> cnt(cls_.size(), 0);
+            for (const auto& p : fill) {
+                const size_t c = (size_t) lay_[(size_t) p.first].cls;
+                const int s = cls_[c].base + cnt[c]++;
+                if (s >= cut[c][2] && s < cut[c][3]) tier_order.push_back(s);
+            }
+            for (size_t c = 0; c < cls_.size(); ++c)
+                for (int s = std::max(cut[c][2], cls_[c].base + cnt[c]); s < cut[c][3]; ++s) tier_order.push_back(s);
+        }
+        for (int t = 0; t < 3; ++t) {
+            if (t > 0 && tiered && !csize.empty()) {   // the prompt band and the tiers start a chunk of their own
+                if (cur == 0) {   // an empty prompt band (no prompt chunks): its chunk takes the tiers
+                    if (t == 2) { extra0_ = core0_; core0_ = -1; }
+                } else {
+                    csize.back() = cur;
+                    (t == 1 ? core0_ : extra0_) = (int) csize.size();
+                    csize.push_back(0);
+                    cur = 0;
+                }
+            }
+            if (t == 2 && tiered) {
+                for (int s : tier_order) place(s);
+                continue;
+            }
+            for (size_t c = 0; c < cls_.size(); ++c)
+                for (int s = cut[c][(size_t) t]; s < cut[c][(size_t) t + 1]; ++s) place(s);
+        }
     }
     if (!csize.empty()) csize.back() = cur;
     if (!csize.empty() && csize.back() == 0) csize.pop_back();   // a tier 1 with no slot
@@ -659,20 +721,60 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
     if (extra0_ < 0 || core0_ >= extra0_) core0_ = -1;
     if (csize.size() > 64) { err = "metal stream: the arena needs more than 64 chunks (raise STRATA_METAL_ARENA_CHUNK_GB)"; return false; }
     if (recheck) {   // the memory macOS can give, asked again just before the arena is committed
-        uint64_t total = 0;
-        for (uint64_t b : csize) total += b;
+        uint64_t total_c = 0;
+        for (uint64_t b : csize) total_c += b;
         const uint64_t allowed = recheck();
-        if (allowed + (64ull << 20) < total) {
+        if (allowed + (64ull << 20) < total_c) {
             shrink_to_ = allowed;
             err = "metal stream: less memory than planned is free now: the arena shrinks";
             return false;
         }
     }
-    for (uint64_t b : csize) {   // anonymous memory wrapped no-copy: a prompt's buffers can alias a region of it
+    chunk_cap_.clear();
+    chunk_live_.clear();
+    chunk_base_.clear();
+    uint64_t init_floor = 0;
+    {
+        std::vector<uint64_t> cpre_init(csize.size(), 0);
+        for (size_t ci = 1; ci < csize.size(); ++ci) cpre_init[ci] = cpre_init[ci - 1] + csize[ci - 1];
+        for (size_t c = 0; c < cls_.size(); ++c) {
+            const Cls& k = cls_[c];
+            std::vector<uint64_t> ends;
+            for (int s = k.base; s < k.base + k.n; ++s) {
+                ends.push_back(cpre_init[(size_t) phys_[(size_t) s].chunk] + phys_[(size_t) s].off + phys_[(size_t) s].bytes);
+            }
+            std::sort(ends.begin(), ends.end());
+            const size_t need_c = std::min(ends.size(), (size_t) cls_min[c]);
+            if (need_c > 0) init_floor = std::max(init_floor, ends[need_c - 1]);
+        }
+        if (balance_on_ && !csize.empty()) {
+            const uint64_t pad_b = std::min<uint64_t>(csize[0], init_floor + (640ull << 20));
+            init_floor = std::max(init_floor, pad_b);
+        }
+    }
+    uint64_t total_cap = 0;
+    for (uint64_t b : csize) total_cap += b;
+    init_floor = std::min(total_cap, init_floor);
+    const bool capped_init = balance_on_ && initial_live_cap > 0 && initial_live_cap + (64ull << 20) < total_cap;
+    const uint64_t init_target = capped_init ? std::clamp(initial_live_cap, init_floor, total_cap) : total_cap;
+    std::vector<uint64_t> init_wrap(csize.size(), 0);
+    {
+        uint64_t rem = init_target;
+        for (size_t ci = 0; ci < csize.size(); ++ci) {
+            const uint64_t take = (std::min(rem, csize[ci]) / PAGE) * PAGE;
+            init_wrap[ci] = std::min(csize[ci], std::max<uint64_t>(PAGE, take));
+            rem -= std::min(rem, take);
+        }
+    }
+    for (size_t ci = 0; ci < csize.size(); ++ci) {   // anonymous memory wrapped no-copy: a prompt's buffers can alias a region of it
+        const uint64_t b = csize[ci];
         void* m = mmap(nullptr, (size_t) b, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
         if (m == MAP_FAILED) { err = "metal stream: cannot map the arena"; return false; }
-        chunks_.push_back(cx.wrap(m, (size_t) b));
+        chunks_.push_back(cx.wrap(m, (size_t) init_wrap[ci]));
         parked_mem_.push_back({m, (size_t) b});
+        chunk_cap_.push_back(b);
+        chunk_live_.push_back(init_wrap[ci]);
+        chunk_base_.push_back((uint8_t*) m);
         arena_bytes_ += b;
     }
     live_bufs_ = (int) chunks_.size();
@@ -683,13 +785,14 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
     }
     for (int s = 0; s < base; ++s) {
         code_[(size_t) s] = ((uint32_t) at[(size_t) s].first << 26) | (uint32_t) at[(size_t) s].second;
-        host_[(size_t) s] = chunks_[(size_t) at[(size_t) s].first].as<uint8_t>() + at[(size_t) s].second * PAGE;
+        host_[(size_t) s] = chunk_base_[(size_t) at[(size_t) s].first] + at[(size_t) s].second * PAGE;
     }
     smap_ = cx.alloc((size_t) nl_ * NE * 4);
     std::memset(smap_.ptr, 0xFF, (size_t) nl_ * NE * 4);
     slots_ = std::vector<Slot>((size_t) base);
-    full_ = (size_t) base >= (size_t) nl_ * ne_ && fill.size() == (size_t) nl_ * ne_;
+    full_ = !capped_init && (size_t) base >= (size_t) nl_ * ne_ && fill.size() == (size_t) nl_ * ne_;
     retired_.assign((size_t) base, 0);
+    parked_.assign((size_t) base, 0);
     where_.assign((size_t) nl_ * NE, -1);
     for (auto& k : cls_) {
         for (int s = k.base; s < k.base + k.n; ++s) {
@@ -699,19 +802,46 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
         k.head = k.n ? k.base : -1;
         k.tail = k.n ? k.base + k.n - 1 : -1;
     }
+    std::vector<std::vector<int>> free_slots_by_cls(cls_.size());
+    size_t init_parked = 0;
+    for (size_t c = 0; c < cls_.size(); ++c) {
+        const Cls& k = cls_[c];
+        for (int s = k.base; s < k.base + k.n; ++s) {
+            const SlotPhys& p = phys_[(size_t) s];
+            if (capped_init && (p.off + p.bytes) > chunk_live_[(size_t) p.chunk]) {
+                parked_[(size_t) s] = 1;
+                lru_unlink(s);
+                ++init_parked;
+            } else {
+                free_slots_by_cls[c].push_back(s);
+            }
+        }
+    }
+    if (capped_init) {
+        std::vector<size_t> cls_used(cls_.size(), 0);
+        std::vector<std::pair<int, int>> fill_capped;
+        fill_capped.reserve(fill.size());
+        for (const auto& p : fill) {
+            const size_t c = (size_t) lay_[(size_t) p.first].cls;
+            if (cls_used[c] < free_slots_by_cls[c].size()) {
+                ++cls_used[c];
+                fill_capped.push_back(p);
+            }
+        }
+        fill = std::move(fill_capped);
+        std::fprintf(stderr, "strata metal balance: startup memory cap active -> filling %.2f / %.2f GB (%zu tail slots parked)\n",
+                     init_target / 1e9, total_cap / 1e9, init_parked);
+    }
     mode_.store(0, std::memory_order_relaxed);   // the initial fill: its bytes belong to neither decode nor a prompt (arena_byte_hit_rate)
     for (int i = 0; i < nio_; ++i) io_.emplace_back([this, i] { io_main(i); });
     // the fill: the ranked pairs in steps (best first; each step in file order) on the I/O threads; before each step
     // grow() asks whether macOS still has the memory for it (arena_grow); the best-ranked ends at the LRU front
     uint64_t step = 1536ull << 20;
     if (const char* e = std::getenv("STRATA_METAL_ARENA_STEP_GB")) step = std::max<uint64_t>(64ull << 20, (uint64_t) (std::atof(e) * 1e9));
-    std::vector<int> next_free(cls_.size());
-    for (size_t c = 0; c < cls_.size(); ++c) next_free[c] = cls_[c].base;
+    std::vector<size_t> next_free_idx(cls_.size(), 0);
     size_t done = 0;
     bool stopped = false;
     uint64_t filled = 0;
-    // Whether the arena is wired (mlock) - decided before the fill, because the wiring follows the fill step by step.
-    // STRATA_METAL_WIRE_ARENA=0/1; the default is on for a Mac of 64 GB or more.
     bool wire = false;
     {
         uint64_t phys = 0;
@@ -720,26 +850,17 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
         const char* we = std::getenv("STRATA_METAL_WIRE_ARENA");
         wire = we && *we ? std::atoi(we) != 0 : (double) phys >= kBigMac;
     }
-    // Each step's slots are wired as soon as their reads land, so at most one step (STRATA_METAL_ARENA_STEP_GB) of
-    // freshly written, unwired arena exists at any moment.  Wired only after the WHOLE fill, the arena is tens of GB
-    // of just-written anonymous memory at the instant free memory runs out, and macOS answers by compressing it and
-    // growing the swap - far enough to get the process killed.  STRATA_METAL_WIRE_STEPS=0 wires after the fill
-    // instead.  The pages are the same; only WHEN they are wired changes.
     const char* wse = std::getenv("STRATA_METAL_WIRE_STEPS");
     const bool wire_steps = wire && !(wse && *wse && std::atoi(wse) == 0);
     uint64_t step_pinned = 0;
     int step_failed = 0;
     double step_wire_ms = 0;
-    // mlock the slots [a, b) of one class, merged where they sit back to back in one chunk
-    auto wire_slots = [&](const Cls& k, int a, int b) {
+    auto wire_slot_list = [&](const Cls& k, const std::vector<int>& lst, size_t a, size_t b) {
         const double tw = now_ms();
         const uint64_t sz = k.pages * PAGE;
-        for (int s = a; s < b;) {
-            int e = s + 1;
-            while (e < b && host_[(size_t) e] == host_[(size_t) e - 1] + sz) ++e;
-            if (mlock(host_[(size_t) s], (size_t) ((uint64_t) (e - s) * sz)) == 0) step_pinned += (uint64_t) (e - s) * sz;
+        for (size_t idx = a; idx < b; ++idx) {
+            if (mlock(host_[(size_t) lst[idx]], (size_t) sz) == 0) step_pinned += sz;
             else ++step_failed;
-            s = e;
         }
         step_wire_ms += now_ms() - tw;
     };
@@ -753,12 +874,12 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
             return lay_[(size_t) a.first].g + (uint64_t) a.second * lay_[(size_t) a.first].gs <
                    lay_[(size_t) b.first].g + (uint64_t) b.second * lay_[(size_t) b.first].gs;
         });
-        const std::vector<int> first_free = next_free;
+        const std::vector<size_t> first_free = next_free_idx;
         {
             std::lock_guard<std::mutex> g(mu_);
             for (const auto& p : order) {
                 const int c = lay_[(size_t) p.first].cls;
-                submit(next_free[(size_t) c]++, p.first, p.second, true);
+                submit(free_slots_by_cls[(size_t) c][next_free_idx[(size_t) c]++], p.first, p.second, true);
             }
         }
         cv_.notify_all();
@@ -768,7 +889,7 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
             done_cv_.wait(g, [&] { return outstanding_ == 0; });
         }
         if (wire_steps)   // this step's slots, just read: wired before the next step writes more
-            for (size_t c = 0; c < cls_.size(); ++c) wire_slots(cls_[c], first_free[c], next_free[c]);
+            for (size_t c = 0; c < cls_.size(); ++c) wire_slot_list(cls_[c], free_slots_by_cls[c], first_free[c], next_free_idx[c]);
         filled += sb;
         fill_progress_ = filled;
         done = j;
@@ -777,16 +898,13 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
     size_t nretired = 0;
     {
         std::unique_lock<std::mutex> g(mu_);
-        if (stopped && dyn) {   // a resized arena keeps the pairs not filled as shed slots (pages never
-                                // touched, coldest first); grow() reads them in, best first, once macOS has the memory
+        if (stopped && dyn) {
             std::vector<Gone> unfilled;
             for (size_t i = done; i < fill.size(); ++i) {
                 const int c = lay_[(size_t) fill[i].first].cls;
-                unfilled.push_back({next_free[(size_t) c]++, fill[i].first, fill[i].second});
+                unfilled.push_back({free_slots_by_cls[(size_t) c][next_free_idx[(size_t) c]++], fill[i].first, fill[i].second});
             }
             for (size_t i = unfilled.size(); i-- > 0;) {
-                // each class keeps its first min_slots in the LRU, filled or empty (buffer 0, never shed): a class
-                // shed to nothing had no slot for a miss and exited 6 on the first prompt
                 const Cls& k = cls_[(size_t) cls_of(unfilled[i].slot)];
                 if (unfilled[i].slot < k.base + std::min(min_slots_, k.n)) continue;
                 lru_unlink(unfilled[i].slot);
@@ -794,12 +912,13 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
                 shed_bytes_ += cls_[(size_t) cls_of(unfilled[i].slot)].pages * PAGE;
             }
             retired_bytes = shed_bytes_;
-        } else if (stopped) {   // the slots not filled stay unused (their pages never touched), all but min_slots of each class
-            full_ = false;   // retired slots never come back, so no expert left out is ever read in;
-                             // as full, complete() let the window skip the host turns and the GPU read the empty smap entries
+        } else if (stopped) {
+            full_ = false;
             for (size_t c = 0; c < cls_.size(); ++c) {
                 const Cls& k = cls_[c];
-                for (int s = std::max(next_free[c], k.base + std::min(min_slots, k.n)); s < k.base + k.n; ++s) {
+                const size_t floor_c = std::min((size_t) cls_min[c], free_slots_by_cls[c].size());
+                for (size_t idx = std::max(next_free_idx[c], floor_c); idx < free_slots_by_cls[c].size(); ++idx) {
+                    const int s = free_slots_by_cls[c][idx];
                     lru_unlink(s);
                     retired_[(size_t) s] = 1;
                     retired_bytes += k.pages * PAGE;
@@ -811,17 +930,16 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
         for (size_t i = done; i-- > 0;) lru_front(where_[(size_t) (fill[i].first * NE + fill[i].second)]);
     }
     uint64_t trimmed = 0;
-    if (stopped && extra0_ >= 0) {   // no half-filled tier: from the top down to the lowest one with an
-        int low = live_bufs_;          // unfilled slot, tiers above buffer 0 go
+    if (stopped && extra0_ >= 0) {
+        int low = live_bufs_;
         for (const Gone& x : shed_) low = std::min(low, buf_of(x.slot));
         arena_live_ = arena_bytes_ - retired_bytes;
         while (live_bufs_ > std::max(low, extra0_)) shed_top(extra0_);
         retired_bytes = arena_bytes_ - arena_live_;
     } else if (stopped && !dyn) {
-        // Release unused tail pages of each chunk's MTLBuffer so retired slots do not occupy Metal working-set budget.
         std::vector<uint64_t> active_end(chunks_.size(), 0);
         for (int s = 0; s < base; ++s) {
-            if (retired_[(size_t) s]) continue;
+            if (retired_[(size_t) s] || parked_[(size_t) s]) continue;
             const int ci = at[(size_t) s].first;
             const uint64_t end_b = (at[(size_t) s].second + cls_[(size_t) cls_of(s)].pages) * PAGE;
             if (end_b > active_end[(size_t) ci]) active_end[(size_t) ci] = end_b;
@@ -829,11 +947,16 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
         for (size_t ci = 0; ci < chunks_.size(); ++ci) {
             const uint64_t keep_b = std::max<uint64_t>(PAGE, active_end[ci]);
             if (keep_b < chunks_[ci].bytes) {
-                uint8_t* ptr = chunks_[ci].as<uint8_t>();
+                uint8_t* ptr = chunk_base_[ci];
                 const uint64_t old_b = chunks_[ci].bytes;
+                cx.keep_resident(chunks_[ci], false);
                 cx.free(chunks_[ci]);
                 (void) munmap(ptr + keep_b, (size_t) (old_b - keep_b));
                 chunks_[ci] = cx.wrap(ptr, (size_t) keep_b);
+                cx.keep_resident(chunks_[ci], true);
+                table_.as<uint64_t>()[ci] = cx.gpu_address(chunks_[ci]);
+                chunk_cap_[ci] = keep_b;
+                chunk_live_[ci] = keep_b;
                 arena_bytes_ -= (old_b - keep_b);
                 trimmed += (old_b - keep_b);
             }
@@ -854,15 +977,43 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
         std::fprintf(stderr, "strata metal stream: the arena's fill stopped after %.2f GB: macOS's free memory reached what it "
                              "keeps; %.2f GB of the arena %s (%.2f GB tail MTLBuffer pages released)\n", filled / 1e9, retired_bytes / 1e9,
                      dyn ? "start shed (read in as memory frees)" : "stay unused", trimmed / 1e9);
-    const uint64_t untrimmed_retired = retired_bytes > trimmed ? retired_bytes - trimmed : 0;
-    arena_live_ = arena_bytes_ > untrimmed_retired ? arena_bytes_ - untrimmed_retired : 0;
+    {
+        uint64_t live_sum = 0, max_sum = 0;
+        for (int s = 0; s < base; ++s) {
+            if (retired_[(size_t) s]) continue;
+            max_sum += phys_[(size_t) s].bytes;
+            if (!parked_[(size_t) s]) live_sum += phys_[(size_t) s].bytes;
+        }
+        if (dyn) {
+            const uint64_t untrimmed_retired = retired_bytes > trimmed ? retired_bytes - trimmed : 0;
+            arena_live_ = arena_bytes_ > untrimmed_retired ? arena_bytes_ - untrimmed_retired : 0;
+        } else {
+            arena_live_ = live_sum;
+        }
+        arena_max_bytes_ = max_sum;
+        std::vector<uint64_t> cpre(chunks_.size(), 0);
+        for (size_t ci = 1; ci < chunks_.size(); ++ci) cpre[ci] = cpre[ci - 1] + chunk_cap_[ci - 1];
+        uint64_t fl = 0;
+        for (size_t c = 0; c < cls_.size(); ++c) {
+            const Cls& k = cls_[c];
+            std::vector<uint64_t> ends;
+            for (int s = k.base; s < k.base + k.n; ++s) {
+                if (retired_[(size_t) s]) continue;
+                ends.push_back(cpre[(size_t) phys_[(size_t) s].chunk] + phys_[(size_t) s].off + phys_[(size_t) s].bytes);
+            }
+            std::sort(ends.begin(), ends.end());
+            const size_t need_c = std::min(ends.size(), (size_t) cls_min_[c]);
+            if (need_c > 0) fl = std::max(fl, ends[need_c - 1]);
+        }
+        arena_floor_bytes_ = std::min(arena_max_bytes_, fl);
+    }
     fill_s_ = (now_ms() - t0) / 1e3;
     fill_bytes_ = bytes_read_.load();
-    uint64_t pairs = 0;
-    for (const auto& k : cls_) pairs += (uint64_t) k.n;
-    std::fprintf(stderr, "strata metal stream: expert arena %.2f GB, %llu slots in %zu size classes, %zu experts read from the "
+    uint64_t active_slots = 0;
+    for (int s = 0; s < base; ++s) if (!retired_[(size_t) s] && !parked_[(size_t) s]) ++active_slots;
+    std::fprintf(stderr, "strata metal stream: expert arena %.2f GB (max %.2f GB), %llu slots in %zu size classes, %zu experts read from the "
                          "profile's top (%zu ranked) in %.1f s (%.2f GB/s); %d I/O threads (%d urgent-only), read-ahead top %d (max %d); %zu buffers\n",
-                 arena_live_ / 1e9, (unsigned long long) (pairs - nretired), cls_.size(), done, from_profile, fill_s_,
+                 arena_live_ / 1e9, arena_max_bytes_ / 1e9, (unsigned long long) active_slots, cls_.size(), done, from_profile, fill_s_,
                  fill_bytes_ / 1e9 / std::max(1e-9, fill_s_), nio_, urgent_io_, prefetch_ ? pre_k_ : 0, pre_max_, chunks_.size());
     // Wire the filled arena (mlock).  Unwired, the arena is ordinary anonymous memory whenever the GPU is not running a command buffer
     // (the GPU's own wiring ends a few seconds after the last one, and a Metal residency set does not hold it either), and macOS
@@ -871,9 +1022,9 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
     // during the fill are unwired again, so a stopped fill ends unwired.  Otherwise the whole chunks are wired here (the slots no
     // step filled - a class's floor of min_slots - included; mlock of the pages a step already wired is free).
     if (wire && stopped && step_pinned > 0) {
-        for (auto& k : cls_) {
-            const uint64_t sz = k.pages * PAGE;
-            for (int s = k.base; s < next_free[(size_t) (&k - cls_.data())]; ++s) munlock(host_[(size_t) s], (size_t) sz);
+        for (size_t c = 0; c < cls_.size(); ++c) {
+            const uint64_t sz = cls_[c].pages * PAGE;
+            for (size_t i = 0; i < next_free_idx[c]; ++i) munlock(host_[(size_t) free_slots_by_cls[c][i]], (size_t) sz);
         }
         std::fprintf(stderr, "strata metal stream: the fill stopped early: the %.1f GB wired during it are unwired again\n",
                      step_pinned / 1e9);
@@ -1143,6 +1294,54 @@ void ExpertStream::finish_layer() {
 // A region of `bytes` at the end of one arena buffer, for a prompt's scratch buffers: its slots are emptied and held
 // (state 3) while a prompt runs (hold_region), and are ordinary slots again for decoding.
 uint8_t* ExpertStream::region(uint64_t bytes) {
+    const uint64_t aligned = (bytes + PAGE - 1) / PAGE * PAGE;
+    // 1. Dynamic balance mode: prefer chunk 0 head (offset 0) so tail shrinking never collides with prompt scratch.
+    if (balance_on_ && !chunks_.empty() && chunks_[0].bytes >= aligned + (64ull << 20)) {
+        uint8_t* lo = chunk_base_[0];
+        uint8_t* hi = lo + aligned;
+        std::vector<int> cand;
+        std::vector<int> stolen(cls_.size(), 0);
+        for (int s = 0; s < (int) slots_.size(); ++s) {
+            const uint8_t* h = host_[(size_t) s];
+            const uint64_t sz = cls_[(size_t) cls_of(s)].pages * PAGE;
+            if (h + sz > lo && h < hi) {
+                cand.push_back(s);
+                ++stolen[(size_t) cls_of(s)];
+            }
+        }
+        bool tight = false;
+        for (size_t i = 0; i < cls_.size(); ++i) {
+            int active = 0;
+            for (int s = cls_[i].base; s < cls_[i].base + cls_[i].n; ++s) {
+                if (!retired_[(size_t) s] && !parked_[(size_t) s]) ++active;
+            }
+            if (active > 0 && active - stolen[i] < ne_) tight = true;
+        }
+        if (!tight) {
+            region_slots_ = std::move(cand);
+            region_ = lo;
+            region_bytes_ = aligned;
+            std::vector<uint64_t> cpre(chunks_.size(), 0);
+            for (size_t ci = 1; ci < chunks_.size(); ++ci) cpre[ci] = cpre[ci - 1] + chunk_cap_[ci - 1];
+            uint64_t fl = aligned;
+            for (size_t c = 0; c < cls_.size(); ++c) {
+                const Cls& k = cls_[c];
+                std::vector<uint64_t> ends;
+                for (int s = k.base; s < k.base + k.n; ++s) {
+                    if (retired_[(size_t) s]) continue;
+                    ends.push_back(cpre[(size_t) phys_[(size_t) s].chunk] + phys_[(size_t) s].off + phys_[(size_t) s].bytes);
+                }
+                std::sort(ends.begin(), ends.end());
+                const size_t min_need = std::max<size_t>((size_t) cls_min_[c], (size_t) ne_);
+                const size_t need_c = std::min(ends.size(), min_need + (size_t) stolen[c]);
+                if (need_c > 0) fl = std::max(fl, ends[need_c - 1]);
+            }
+            arena_floor_bytes_ = std::min(arena_max_bytes_, fl);
+            std::fprintf(stderr, "strata metal stream: %.2f GB of the arena (%zu slots at chunk 0 head) hold a prompt's buffers while it runs (elastic floor %.2f GB)\n",
+                         bytes / 1e9, region_slots_.size(), arena_floor_bytes_ / 1e9);
+            return lo;
+        }
+    }
     for (int c = (int) chunks_.size() - 1; c >= 0; --c) {
         if (chunks_[(size_t) c].bytes < bytes + (64ull << 20)) continue;
         uint8_t* end = chunks_[(size_t) c].as<uint8_t>() + chunks_[(size_t) c].bytes;
@@ -1234,7 +1433,7 @@ void ExpertStream::hold_region(bool hold) {
             if (region_ && region_slots_.empty() && region_bytes_ == 0 && region_own_) madvise(region_, (size_t) region_own_, MADV_FREE_REUSABLE);
             for (int s : region_slots_) {
                 slots_[(size_t) s].state = 0;
-                if (!retired_[(size_t) s]) lru_back(s);   // a retired slot's memory serves the prompt only
+                if (!retired_[(size_t) s] && (parked_.empty() || !parked_[(size_t) s])) lru_back(s);
             }
             region_held_ = false;
             mode_.store(1, std::memory_order_relaxed);
@@ -1283,7 +1482,8 @@ bool ExpertStream::refill(const std::function<bool(uint64_t)>& grow) {
     if (!released_) return false;
     const double t0 = now_ms();
     const uint64_t b0 = bytes_read_.load();
-    for (const auto& c : chunks_) madvise(c.ptr, c.bytes, MADV_FREE_REUSE);
+    for (const auto& c : chunks_)
+        if (c.ptr && c.bytes > 0) madvise(c.ptr, c.bytes, MADV_FREE_REUSE);
     uint64_t step = 1536ull << 20;
     if (const char* e = std::getenv("STRATA_METAL_ARENA_STEP_GB")) step = std::max<uint64_t>(64ull << 20, (uint64_t) (std::atof(e) * 1e9));
     std::vector<int> slot_of(fill_.size(), -1);
@@ -1756,6 +1956,232 @@ void ExpertStream::drop_bg() {
     bg_mark_.clear();
 }
 
+bool ExpertStream::resize_arena(mtl::Context& cx, uint64_t target_bytes, ResizeStats* stats) {
+    if (!ready() || !balance_on_ || chunks_.empty() || arena_max_bytes_ <= arena_floor_bytes_) return false;
+    const double t0 = now_ms();
+    bool wake_refill = false;
+    ResizeStats st_out;
+    {
+        std::unique_lock<std::mutex> g(mu_);
+        if (region_held_) return false;
+
+        // Quiesce all in-flight I/O (read-ahead + held-layer fills) before altering slot residency or re-wrapping buffers.
+        refill_pending_.clear();
+        drop_queued();
+        done_cv_.wait(g, [&] { return outstanding_ == 0; });
+        std::fill(hold_.begin(), hold_.end(), 0);
+        std::fill(skip_.begin(), skip_.end(), 0);
+        held_n_ = skip_n_ = 0;
+
+        const uint64_t target = std::clamp(target_bytes, arena_floor_bytes_, arena_max_bytes_);
+        std::vector<uint64_t> new_live(chunks_.size(), 0);
+        uint64_t rem = target;
+        for (size_t ci = 0; ci < chunks_.size(); ++ci) {
+            const uint64_t take = (std::min(rem, chunk_cap_[ci]) / PAGE) * PAGE;
+            new_live[ci] = take;
+            rem -= take;
+        }
+        std::vector<uint64_t> cpre(chunks_.size(), 0);
+        for (size_t ci = 1; ci < chunks_.size(); ++ci) cpre[ci] = cpre[ci - 1] + chunk_cap_[ci - 1];
+        for (int s : region_slots_) {
+            const SlotPhys& p = phys_[(size_t) s];
+            new_live[(size_t) p.chunk] = std::max(new_live[(size_t) p.chunk], p.off + p.bytes);
+        }
+        for (size_t s = 0; s < slots_.size(); ++s) {
+            if (retired_[s]) continue;
+            const SlotPhys& p = phys_[s];
+            if (cpre[(size_t) p.chunk] + p.off + p.bytes <= arena_floor_bytes_) {
+                new_live[(size_t) p.chunk] = std::max(new_live[(size_t) p.chunk], p.off + p.bytes);
+            }
+        }
+        for (size_t ci = 0; ci < chunks_.size(); ++ci) {
+            new_live[ci] = std::min(chunk_cap_[ci], std::max<uint64_t>(PAGE, (new_live[ci] / PAGE) * PAGE));
+        }
+
+        uint64_t old_wrapped = 0, new_wrapped = 0;
+        for (size_t ci = 0; ci < chunks_.size(); ++ci) {
+            old_wrapped += chunk_live_[ci];
+            new_wrapped += new_live[ci];
+        }
+        std::vector<uint8_t> want_park(slots_.size(), 0);
+        int delta_slots = 0;
+        for (size_t s = 0; s < slots_.size(); ++s) {
+            if (retired_[s]) continue;
+            const SlotPhys& p = phys_[s];
+            const bool out = (p.off + p.bytes) > new_live[(size_t) p.chunk];
+            want_park[s] = out ? 1 : 0;
+            if (out && !parked_[s]) --delta_slots;
+            else if (!out && parked_[s]) ++delta_slots;
+        }
+        if (delta_slots == 0 && old_wrapped == new_wrapped) return false;
+
+        st_out.old_bytes = arena_live_;
+        st_out.old_wrapped = old_wrapped;
+        uint32_t* sm = smap_.as<uint32_t>();
+
+        // 1. Shrink path: warm-migrate hot experts out of leaving slots into cold kept slots, then park & release pages.
+        if (delta_slots < 0) {
+            full_ = false;
+            for (size_t c = 0; c < cls_.size(); ++c) {
+                Cls& k = cls_[c];
+                bool any_leaving = false;
+                for (int s = k.base; s < k.base + k.n; ++s) {
+                    if (!retired_[(size_t) s] && !parked_[(size_t) s] && want_park[(size_t) s]) {
+                        any_leaving = true;
+                        break;
+                    }
+                }
+                if (!any_leaving) continue;
+
+                std::vector<int> lru_seq;
+                std::vector<int> lru_pos((size_t) k.n, -1);
+                for (int s = k.head; s >= 0; s = slots_[(size_t) s].next) {
+                    lru_pos[(size_t) (s - k.base)] = (int) lru_seq.size();
+                    lru_seq.push_back(s);
+                }
+                std::vector<int> leaving_hot, kept_cold;
+                for (int s : lru_seq) if (want_park[(size_t) s]) leaving_hot.push_back(s);
+                for (auto it = lru_seq.rbegin(); it != lru_seq.rend(); ++it) if (!want_park[(size_t) *it]) kept_cold.push_back(*it);
+
+                std::vector<int> final_rank((size_t) k.n, 1 << 29);
+                for (int s : lru_seq) if (!want_park[(size_t) s]) final_rank[(size_t) (s - k.base)] = lru_pos[(size_t) (s - k.base)];
+
+                size_t ki = 0;
+                const uint64_t slot_b = k.pages * PAGE;
+                for (int s_out : leaving_hot) {
+                    Slot& xo = slots_[(size_t) s_out];
+                    const int r_out = lru_pos[(size_t) (s_out - k.base)];
+                    if (xo.layer >= 0 && ki < kept_cold.size()) {
+                        const int s_in = kept_cold[ki];
+                        Slot& xi = slots_[(size_t) s_in];
+                        const int r_in = lru_pos[(size_t) (s_in - k.base)];
+                        if (xi.layer < 0 || r_out < r_in) {
+                            ++ki;
+                            if (xi.layer >= 0) {
+                                const int old_key = xi.layer * NE + xi.e;
+                                where_[(size_t) old_key] = -1;
+                                sm[old_key] = 0xFFFFFFFFu;
+                            }
+                            std::memcpy(host_[(size_t) s_in], host_[(size_t) s_out], (size_t) slot_b);
+                            const int key = xo.layer * NE + xo.e;
+                            xi.layer = xo.layer;
+                            xi.e = xo.e;
+                            xi.pre = false;
+                            xi.state = 0;
+                            where_[(size_t) key] = s_in;
+                            sm[key] = code_[(size_t) s_in];
+                            final_rank[(size_t) (s_in - k.base)] = r_out;
+                            xo.layer = xo.e = -1;
+                            xo.pre = false;
+                            ++st_out.migrated;
+                            continue;
+                        }
+                    }
+                    if (xo.layer >= 0) {
+                        const int key = xo.layer * NE + xo.e;
+                        where_[(size_t) key] = -1;
+                        sm[key] = 0xFFFFFFFFu;
+                        xo.layer = xo.e = -1;
+                        xo.pre = false;
+                    }
+                }
+
+                std::vector<int> kept_all;
+                kept_all.reserve(lru_seq.size());
+                for (int s = k.base; s < k.base + k.n; ++s) {
+                    if (retired_[(size_t) s]) continue;
+                    if (want_park[(size_t) s]) {
+                        parked_[(size_t) s] = 1;
+                        slots_[(size_t) s].prev = slots_[(size_t) s].next = -1;
+                    } else if (!parked_[(size_t) s]) {
+                        kept_all.push_back(s);
+                    }
+                }
+                std::sort(kept_all.begin(), kept_all.end(), [&](int a, int b) {
+                    return final_rank[(size_t) (a - k.base)] < final_rank[(size_t) (b - k.base)];
+                });
+                k.head = kept_all.empty() ? -1 : kept_all.front();
+                k.tail = kept_all.empty() ? -1 : kept_all.back();
+                for (size_t i = 0; i < kept_all.size(); ++i) {
+                    Slot& xs = slots_[(size_t) kept_all[i]];
+                    xs.prev = i == 0 ? -1 : kept_all[i - 1];
+                    xs.next = i + 1 == kept_all.size() ? -1 : kept_all[i + 1];
+                }
+            }
+        }
+
+        // 2. Re-wrap changed chunks, decommit tail pages via MAP_FIXED on shrink, and refresh table_ GPU addresses.
+        uint64_t* tab = table_.as<uint64_t>();
+        for (size_t ci = 0; ci < chunks_.size(); ++ci) {
+            if (new_live[ci] == chunk_live_[ci]) continue;
+            uint8_t* base_ptr = chunk_base_[ci];
+            const uint64_t old_b = chunk_live_[ci];
+            const uint64_t new_b = new_live[ci];
+            cx.keep_resident(chunks_[ci], false);
+            cx.free(chunks_[ci]);
+            if (new_b < old_b) {
+                if (wired_) munlock(base_ptr + new_b, (size_t) (old_b - new_b));
+                void* m = mmap(base_ptr + new_b, (size_t) (old_b - new_b),
+                               PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0);
+                if (m != base_ptr + new_b) {
+                    std::fprintf(stderr, "strata metal stream: MAP_FIXED decommit failed on chunk %zu\n", ci);
+                }
+            }
+            chunks_[ci] = cx.wrap(base_ptr, (size_t) new_b);
+            cx.keep_resident(chunks_[ci], true);
+            tab[ci] = cx.gpu_address(chunks_[ci]);
+            chunk_live_[ci] = new_b;
+        }
+
+        // 3. Grow path: unpark newly re-exposed slots and enqueue top-ranked missing experts for lazy idle refill.
+        if (delta_slots > 0) {
+            int unparked = 0;
+            for (size_t s = 0; s < slots_.size(); ++s) {
+                if (retired_[s]) continue;
+                if (parked_[s] && !want_park[s]) {
+                    parked_[s] = 0;
+                    Slot& xs = slots_[s];
+                    xs.layer = xs.e = -1;
+                    xs.state = 0;
+                    xs.pre = false;
+                    lru_back((int) s);
+                    ++unparked;
+                }
+            }
+            if (unparked > 0 && env_int("STRATA_METAL_REGION_REFILL", 1) != 0 && !loaded_rank_.empty()) {
+                int queued = 0;
+                for (const auto& p : loaded_rank_) {
+                    if (p.first < 0 || p.first >= nl_ || p.second < 0 || p.second >= ne_) continue;
+                    if (where_[(size_t) (p.first * NE + p.second)] >= 0) continue;
+                    refill_pending_.push_back(p);
+                    if (++queued >= unparked) break;
+                }
+                if (queued > 0 && refill_allowed_.load(std::memory_order_relaxed)) wake_refill = true;
+            }
+        }
+
+        uint64_t live_b = 0;
+        for (size_t s = 0; s < slots_.size(); ++s) {
+            if (!retired_[s] && !parked_[s]) live_b += phys_[s].bytes;
+        }
+        arena_live_ = live_b;
+        st_out.new_bytes = arena_live_;
+        st_out.new_wrapped = new_wrapped;
+        st_out.slots_delta = delta_slots;
+        st_out.elapsed_ms = now_ms() - t0;
+        if (env_int("STRATA_METAL_BALANCE_CHECK", 0) != 0) {
+            const std::string inv = check_invariants();
+            if (!inv.empty()) {
+                std::fprintf(stderr, "strata metal balance: INVARIANT VIOLATION after resize: %s\n", inv.c_str());
+                std::abort();
+            }
+        }
+    }
+    if (wake_refill) cv_.notify_one();
+    if (stats) *stats = st_out;
+    return true;
+}
+
 void ExpertStream::reset_stats() {
     lookups_ = hits_ = pre_hits_ = late_ = misses_ = pre_issued_ = pre_cancel_ = windows_ = 0;
     d_bytes_ = m_bytes_ = dr_bytes_ = refill_bytes_ = 0;
@@ -1808,6 +2234,8 @@ std::string ExpertStream::check_invariants() const {
         for (int s = k.head; s >= 0; s = slots_[(size_t) s].next) {
             if (slots_[(size_t) s].prev != prev) return "the LRU of class " + std::to_string(c) + " is not doubly linked";
             if (cls_of(s) != c) return "a slot of another class is in the LRU of class " + std::to_string(c);
+            if (retired_[(size_t) s] || (!parked_.empty() && parked_[(size_t) s]))
+                return "a retired/parked slot " + std::to_string(s) + " is still in the LRU of class " + std::to_string(c);
             prev = s;
             if (++n > k.n) return "the LRU of class " + std::to_string(c) + " has a cycle";
         }
