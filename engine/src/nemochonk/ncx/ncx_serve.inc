@@ -17,10 +17,60 @@
 // logits). Every checkpoint is also validated against the tokens that currently occupy the live KV, because a later request that
 // diverged overwrote the KV beyond its common prefix.
 
+#include <cerrno>
+
 struct NcxImgSig {
     uint64_t hash = 0;
     uint64_t bytes = 0;
     int n_tokens = 0;
+};
+
+// Host embeddings survive prompt divergence even when no KV checkpoint matches.
+struct NcxImgCache {
+    struct Entry {
+        uint64_t hash, bytes;
+        int gh = 0, gw = 0;
+        std::vector<uint16_t> emb{};
+        uint64_t used = 0;
+    };
+    std::vector<Entry> entries;
+    size_t budget = 256 * 1048576ull, held = 0;
+    uint64_t clock = 0;
+
+    NcxImgCache() {
+        if (const char* s = std::getenv("NCX_IMG_CACHE_MIB")) {
+            char* end = nullptr;
+            errno = 0;
+            const long mib = std::strtol(s, &end, 10);
+            const bool valid = errno == 0 && end != s && *end == '\0' && mib > 0 && (uint64_t)mib <= SIZE_MAX / 1048576ull;
+            budget = valid ? (size_t)mib * 1048576ull : 0;
+        }
+    }
+
+    const Entry* find(uint64_t hash, uint64_t bytes) {
+        for (auto& entry : entries) {
+            if (entry.hash == hash && entry.bytes == bytes) {
+                entry.used = ++clock;
+                return &entry;
+            }
+        }
+        return nullptr;
+    }
+
+    void insert(Entry&& entry) {
+        entry.emb.shrink_to_fit();
+        const size_t cost = entry.emb.capacity() * sizeof(uint16_t);
+        if (!cost || cost > budget) return;
+        while (!entries.empty() && held > budget - cost) {
+            auto oldest = std::min_element(entries.begin(), entries.end(),
+                                           [](const Entry& a, const Entry& b) { return a.used < b.used; });
+            held -= oldest->emb.capacity() * sizeof(uint16_t);
+            entries.erase(oldest);
+        }
+        entry.used = ++clock;
+        entries.push_back(std::move(entry));
+        held += cost;
+    }
 };
 
 static bool ncx_hash_file(const std::string& path, uint64_t& hash_out, uint64_t& bytes_out) {
@@ -514,6 +564,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     std::vector<NcxCkpt> cks;
     std::vector<int> live;  // tokens whose KV occupies positions [0, live.size())
     std::vector<NcxImgSig> live_imgs;  // complete images represented in live KV
+    NcxImgCache img_cache;
     int live_prompt_len = 0;  // prompt length of the live conversation's most recent turn (#10551)
     uint64_t clock = 0;
     const size_t conv_cache_bytes = conv_on ? (size_t)conv_cache_mib * 1048576ull : 0ull;
@@ -762,18 +813,41 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (chosen) new_live_imgs = chosen->imgs;
             std::vector<uint16_t> all;
             size_t total_new = 0;
+            size_t img_cache_hits = 0, img_encoded = 0;
+            const double img_start = now_s();
             bool bad = false;
             for (size_t k = img_skip; k < image_paths.size(); ++k) {
-                std::vector<float> chw;
-                int ih = 0, iw = 0, gh = 0, gw = 0;
-                std::string verr;
-                std::vector<uint16_t> emb;
+                if (stop_req()) break;
+                const bool keyed = req_img_h[k] != 0 || req_img_b[k] != 0;
+                const auto* cached = keyed ? img_cache.find(req_img_h[k], req_img_b[k]) : nullptr;
+                NcxImgCache::Entry fresh{req_img_h[k], req_img_b[k]};
                 try {
-                    if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw) || !vis->encode(chw.data(), ih, iw, emb, gh, gw, verr)) {
-                        std::printf("ERR image_failed %s\n", verr.c_str());
-                        bad = true;
-                        break;
+                    if (cached) {
+                        ++img_cache_hits;
+                    } else {
+                        const double start = now_s();
+                        std::vector<float> chw;
+                        int ih = 0, iw = 0;
+                        std::string verr;
+                        bool ok = ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw);
+                        if (stop_req()) break;
+                        if (ok) ok = vis->encode(chw.data(), ih, iw, fresh.emb, fresh.gh, fresh.gw, verr);
+                        if (stop_req()) break;
+                        if (!ok) {
+                            std::printf("ERR image_failed %s\n", verr.c_str());
+                            bad = true;
+                            break;
+                        }
+                        ++img_encoded;
+                        std::fprintf(stderr, "[ncx] vision: encoded image %zu/%zu (%dx%d -> %d tokens) on %s in %.1f ms\n",
+                                     k + 1, image_paths.size(), iw, ih, fresh.gh * fresh.gw, vis->on_gpu() ? "GPU" : "CPU", (now_s() - start) * 1000.0);
                     }
+                    const auto& img = cached ? *cached : fresh;
+                    const int nt = img.gh * img.gw;
+                    total_new += (size_t)nt;
+                    all.insert(all.end(), img.emb.begin(), img.emb.end());
+                    new_live_imgs.push_back(NcxImgSig{img.hash, img.bytes, nt});
+                    if (keyed && !cached) img_cache.insert(std::move(fresh));
                 } catch (const std::bad_alloc&) {
                     std::printf("ERR image_failed out_of_memory\n");
                     bad = true;
@@ -783,12 +857,16 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                     bad = true;
                     break;
                 }
-                const int nt = gh * gw;
-                total_new += (size_t)nt;
-                all.insert(all.end(), emb.begin(), emb.end());
-                new_live_imgs.push_back(NcxImgSig{req_img_h[k], req_img_b[k], nt});
             }
             if (bad) { std::fflush(stdout); continue; }
+            if (stop_req()) {
+                std::printf("DONE 0 %d 0.00 0.00 stopped 0 0 0 0 0\n", (int)ids.size());
+                std::fflush(stdout);
+                continue;
+            }
+            if (img_encoded || img_cache_hits)
+                std::fprintf(stderr, "[ncx] vision: %zu new image(s) (%zu encoded on %s, %zu img-cache hit, %zu prefix-skip) in %.1f ms\n",
+                             image_paths.size() - img_skip, img_encoded, vis->on_gpu() ? "GPU" : "CPU", img_cache_hits, img_skip, (now_s() - img_start) * 1000.0);
             size_t n10_tail = 0;
             for (size_t i = chosen_pc; i < ids.size(); ++i) n10_tail += (ids[i] == 10);
             if (n10_tail != total_new) {
@@ -899,9 +977,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
 #else
         static const bool serve_super_env = !std::getenv("NCX_SERVE_SUPER") || std::atoi(std::getenv("NCX_SERVE_SUPER")) != 0;
 #endif
-        const bool allow_super_serve = serve_super_env && !has_new_img_tokens && (pp_main_end - o) > tmax;
+        const bool allow_super_serve = serve_super_env && (pp_main_end - o) > tmax;
         // P07/P15: pass allow_super=true ONLY when server super-batching can actually run (never waste ~1.96 GiB of hot experts on unused buffers).
-        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax, allow_super_serve);
+        const int ppc = e.pp_begin(pp_main_end - o, tmax, allow_super_serve);
         auto publish_super_ckpt = [&](int pos_len, std::vector<uint8_t>&& blob, bool ck_mtp_ok, std::vector<uint16_t>&& ck_hprev) {
             if (!prefix_cache || pos_len < 16 || live.size() < (size_t)pos_len) return;
             std::vector<NcxImgSig> c_imgs;
@@ -980,9 +1058,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                         }
                         return true;
                     };
+                    const size_t saved_img_next = e.img_next;
                     const bool ok = e.prefill_super_chunks(ids.data() + o, rchunks, /*want_last_logits=*/false, &ckpt_blobs, layer_cb);
                     if (!ok) {
                         // Mid-round STOP: drop unpublished checkpoints and restore clean recurrent state at round start `o`.
+                        e.img_next = saved_img_next;
                         if (o > 0) {
                             ncx_ckpt_restore(e, existing_start ? *existing_start : round_start_snap);
                         } else {
@@ -1073,6 +1153,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
             if (stop_req()) { stopped = true; break; }
         }
+        e.img_active = false;
+        e.img_next = 0;
         const double pp_ms = (now_s() - t0) * 1000.0;
         if (stopped) {
             if (e.pp_on) e.pp_end();
@@ -1220,6 +1302,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         const double tg_ms = (now_s() - tg0) * 1000.0;
         add_ckpt();  // end of generation (covers the prompt and every token fed back)
+        if (e.pp_on) e.pp_end();
         // DONE ... <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>  (the two last fields: tokens proposed from the request's
         // `predict=` ids and how many of them the target accepted; history-lookup drafts are counted on stderr)
         std::printf("DONE %d %d %.2f %.2f %s %llu %llu %d %llu %llu %llu %llu\n", gen_cnt, n, pp_ms, tg_ms, finish, mtp_accepted, mtp_drafted, reused,
