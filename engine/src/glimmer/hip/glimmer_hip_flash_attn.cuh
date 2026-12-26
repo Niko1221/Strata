@@ -2,7 +2,7 @@
 // engine/src/glimmer/hip/glimmer_hip_flash_attn.cuh
 // Cleanroom AMD Wave32 FP16 WMMA FlashAttention-2 Prefill for Muse-Glimmer 1.5 (GQA 16:1, head_dim=128).
 //
-// Strict LDS safety: total static LDS = 13.6 KiB (<< 64 KiB RDNA2/3/3.5/4 hardware ceiling, 0 WDDM TDR risk).
+// Strict LDS safety: total static LDS = 13.6 KiB, 30.5 KiB for the RDNA4 16-row kernel (<< 64 KiB RDNA2/3/3.5/4 hardware ceiling, 0 WDDM TDR risk).
 // Supports FP16 (0), Q8_0 (1), Q5_0 (2), Q4_0 (3), Q4_1 (4) KV caches + compact modulo SWA rings.
 // Compiles cleanly across gfx103x/gfx11xx/gfx12xx; runtime-dispatched on WMMA-capable RDNA3/3.5/4.
 
@@ -114,8 +114,8 @@ __device__ __forceinline__ float load_kv_elem(
     }
 }
 
-// Loads 8 consecutive KV elements into LDS with one 4- or 8-byte read instead of one read per element.
-// Q5_0 / Q4_0 blocks are not 4-byte aligned, so they keep the element loader.
+// Loads 8 KV elements into LDS with one 4-byte (Q4_1), 8-byte (Q8_0) or 16-byte (FP16) read instead of 8 single reads.
+// Q4_1 packs elements j and j + 16 in one byte, so its 8 elements are two runs of 4.
 template <int FMT>
 __device__ __forceinline__ void load_kv_vec8(
     const void* __restrict__ cache, int slot, int kv_h, int grp, int sub, int n_kv,
@@ -165,10 +165,16 @@ __device__ __forceinline__ void load_kv_vec8(
             }
         }
     } else {
+        static_assert(FMT == 0, "Q5_0 / Q4_0 use the 4-row kernel");
+        // FP16: 8 halves per read, 16-byte aligned!
         const int d0 = d_grp + sub * 8;
+        const auto* p = static_cast<const __half*>(cache) + static_cast<size_t>(slot) * (n_kv * D) + kv_h * D + d0;
+        const uint4 h8 = __ldg(reinterpret_cast<const uint4*>(p));
+        const uint32_t words[4] = {h8.x, h8.y, h8.z, h8.w};
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const _Float16 v = static_cast<_Float16>(load_kv_elem<FMT>(cache, slot, kv_h, d0 + j, n_kv));
+            const uint32_t bits = (words[j >> 1] >> ((j & 1) * 16)) & 0xFFFFu;
+            const _Float16 v = static_cast<_Float16>(__half2float(__ushort_as_half(bits)));
             if (is_k) s_k[kt][d0 + j] = v;
             else      s_vt[d0 + j][kt] = v;
         }
@@ -241,6 +247,7 @@ __global__ void __launch_bounds__(512) k_hip_flash_prefill_gqa16_wmma_q16(
 
     const int my_abs = pos0 + row;
     const int max_k_block = pos0 + min(T - 1, row_base + Q_WAVES - 1);
+    const int max_k_row4  = pos0 + min(T - 1, (row | 3));  // last key the 4-row kernel loads for this row
 
     const int ld_kt  = tid >> 4;
     const int ld_grp = (tid >> 2) & 3;
@@ -301,10 +308,23 @@ __global__ void __launch_bounds__(512) k_hip_flash_prefill_gqa16_wmma_q16(
                 __builtin_amdgcn_wave_barrier();
 
                 const f16_frag_t pf = WmmaF16::load_frag(&s_p[wave][l16][k_sub]);
+                if (k_cur + 15 <= max_k_row4) {
 #pragma unroll
-                for (int dt = 0; dt < 8; ++dt) {
-                    const f16_frag_t vf = WmmaF16::load_frag(&s_vt[dt * 16 + l16][kt_off + k_sub]);
-                    o_acc[dt] = WmmaF16::mma(pf, vf, o_acc[dt]);
+                    for (int dt = 0; dt < 8; ++dt) {
+                        const f16_frag_t vf = WmmaF16::load_frag(&s_vt[dt * 16 + l16][kt_off + k_sub]);
+                        o_acc[dt] = WmmaF16::mma(pf, vf, o_acc[dt]);
+                    }
+                } else {
+                    // This row's last tile: later rows' V must be 0 as in the 4-row kernel (0 * inf is NaN, 0 * -v is -0).
+#pragma unroll
+                    for (int dt = 0; dt < 8; ++dt) {
+                        f16_frag_t vf = WmmaF16::load_frag(&s_vt[dt * 16 + l16][kt_off + k_sub]);
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            if (k_cur + k_sub + j > max_k_row4) vf[j] = static_cast<_Float16>(0.0f);
+                        }
+                        o_acc[dt] = WmmaF16::mma(pf, vf, o_acc[dt]);
+                    }
                 }
             }
         }
@@ -493,13 +513,6 @@ __global__ void __launch_bounds__(128) k_hip_flash_prefill_gqa16_wmma(
 #endif
 }
 
-inline bool device_is_rdna4() noexcept {
-    int dev = 0;
-    hipDeviceProp_t prop{};
-    return hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&prop, dev) == hipSuccess &&
-           hip_compat::gcn_is_rdna4(prop.gcnArchName);
-}
-
 }  // namespace detail
 
 // Dispatch Wave32 FP16 WMMA FlashAttention-2 Prefill for GQA 16:1 (head_dim=128).
@@ -508,14 +521,17 @@ inline bool launch_flash_prefill_wmma(
     int kv_fmt, const float* q, const void* cache_k, const void* cache_v, float* out,
     const int* d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, float scale, hipStream_t stream) {
-    if (!strata::glimmer::hip_wmma::device_has_wmma() ||
+    int dev = 0;
+    hipDeviceProp_t prop{};
+    if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess ||
+        !hip_compat::gcn_has_wmma(prop.gcnArchName) ||
         head_dim != 128 || n_kv <= 0 || (n_head / n_kv) != 16 || (n_head % n_kv) != 0 || T < 16) {
         return false;
     }
     const int sw_mask = (kv_cap <= 0) ? -1 : (((kv_cap & (kv_cap - 1)) == 0) ? (kv_cap - 1) : 0);
     // Global layers on RDNA4. Sliding-window layers start their key loop at a row-dependent position, so grouping
     // 16 rows there would move the softmax steps and change the rounding.
-    if (T >= 256 && sw_win == 0 && detail::device_is_rdna4()) {
+    if (T >= 256 && sw_win == 0 && hip_compat::gcn_is_rdna4(prop.gcnArchName)) {
         const dim3 grid16(static_cast<unsigned>((T + 15) / 16), static_cast<unsigned>(n_kv));
         switch (kv_fmt) {
             case 0:
