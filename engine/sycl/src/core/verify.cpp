@@ -3,6 +3,9 @@
 #include "b60_layout_state.hpp"
 #include "b60_mtp_q8_cache.hpp"
 #include "../qwen4_bmg.hpp"
+#ifdef STRATA_Q4S_BMG_AOT
+#include "q4s_hybrid_sum.hpp"
+#endif
 #include "../qwen4_hc.hpp"
 #include "../qwen4_hc_up_q6.hpp"
 #include "../qwen4_hc_down_q8.hpp"
@@ -1460,6 +1463,17 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                shared_expert_native_bf16_enabled();
     };
     const bool merge_down_env = qwen4_shared_packed_;
+#ifdef STRATA_Q4S_BMG_AOT
+    // Dense weights and KV do not depend on which experts happen to be in VRAM.
+    // Leave host planning, the row wait and any non-solo graph unchanged.
+    const bool partial = qwen4_bmg::partial_q4s() && !all_resident_ && !device_plan_ &&
+        !ep_on() && !batch_rec_ && !step_hook_ && !step_hook2_ && !remote_opt_ && !always_publish_ &&
+        !g_stepped && !prof_on_ && !trace_m_ && !qcnt_ && !tap_on_ && lb_ == 0 && le_ == g.n_layers &&
+        G == 1 && T >= 1 && T <= 2 && K == 8 && N == 2048 && strata::kernels::cpu::expert_layout().sk;
+#else
+    constexpr bool partial = false;
+#endif
+    const bool publish_rotated = partial && !std::getenv("STRATA_DOORBELL_CHECK");
     Qwen4SharedDown merged_down[2]{};
     bool sg_gated_[2] = {false, false};   // per group: the combine applies the shared gate
     if (!batch_rec_) groups_[T] = G;
@@ -2120,7 +2134,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                     auto* scores = scores_ + size_t(tb) * max_blocks_;
                     auto* ids = sel_ + size_t(tb) * cap_;
 #ifdef STRATA_Q4S_BMG_AOT
-                    const bool native = ar_on() && !ep_on() && !batch_rec_ && lb_ == 0 && le_ == g.n_layers;
+                    const bool native = (ar_on() || partial) && !ep_on() && !batch_rec_ && lb_ == 0 && le_ == g.n_layers;
                     if (!native || !q4s_block_scores(st.idx_pooled, st.idx_dead, query, steps, n, max_blocks_, s, scores, cs, 0))
 #endif
                         qsa_block_scores(st.idx_pooled, st.idx_dead, query, steps, n, max_blocks_, s, scores, cs);
@@ -2285,6 +2299,12 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                                  m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
             else if (!lean) {   // (lean: nobody reads the doorbell)
                 const int32_t* layer_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
+#ifdef STRATA_Q4S_BMG_AOT
+                if (publish_rotated) {
+                    q4s_publish_rotated(*cs, xm, q4s_xr_ + size_t(tb) * N, n, ids_ + tb * K, layer_res,
+                                        m_x_ + tb * N, m_ids_ + tb * K, m_seq_);
+                } else
+#endif
                 doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
                                      m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
             }
@@ -2369,7 +2389,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             const auto& f = strata::kernels::cpu::expert_layout().fmt[(size_t) l];
 #if defined(STRATA_HAVE_Q4S)
             if (f.gu_type == strata::core::kNativeTypeQ4s) {
-                strata::kernels::q4s_fwht128(xm, q4s_xr_ + (size_t) tb * N, n, (int) N, cs);
+                if (!publish_rotated) strata::kernels::q4s_fwht128(xm, q4s_xr_ + (size_t) tb * N, n, (int) N, cs);
             } else if (f.had_gu) {   // nat_xr_ exists: init carved it because this layer is folded (had_gu_any)
 #else
             if (f.had_gu) {   // nat_xr_ exists: init carved it because this layer is folded (had_gu_any)
@@ -2440,6 +2460,8 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         float* hit_out = hit_out_ + (size_t) tb * K * N;
         float* parts_out = parts_ + (size_t) tb * K * N;
         const auto& lay = strata::kernels::cpu::expert_layout();
+        const bool hybrid = partial && dec_batch && native_moe_combine_enabled() &&
+                            !sg_gated_[grp] && !merged_down[grp].codes;
         // plan v0.3 P6: the VRAM groups now; the PCIe groups once the copy engine has landed them in staging.
         // `gy`: the native launch's groups side by side (0: cap, one block row per possible group).
         auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf) {
@@ -2519,17 +2541,26 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 if (!lean) wait_flag_ge_or(m_flagA_, ring, skip_ + grp, cs, m_wrec_, kWaitDevicePlan);
                 if (!lean) copy_i32_from_mapped_unless(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip_ + grp, ring, cs);
             } else {
-                wait_flag_ge(m_flagA_, ring, cs, m_wrec_, kWaitPlan);   // the pool published this group's GPU plan
-                copy_i32_from_mapped(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
+#ifdef STRATA_Q4S_BMG_AOT
+                if (publish_rotated) {
+                    q4s_read_plan(*cs, m_flagA_, ring, m_wrec_, m_plan_ + size_t(grp) * plan_i32_, pl, plan_i32_);
+                } else
+#endif
+                {
+                    wait_flag_ge(m_flagA_, ring, cs, m_wrec_, kWaitPlan);
+                    copy_i32_from_mapped(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
+                }
             }
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, hit_out);
             stamp(l, 20, grp);
             // stepped mode: the plan copy + VRAM groups end a segment, so they run while the CPU computes its rows
             if (step_hook2_ && !step_hook2_(l, grp)) { if (err.empty()) err = "verify: stepped split failed"; return false; }
+            // The SYCL planner excludes S_K from the PCIe group even if a request
+            // sets pcie_frac. Keep the host plan and CPU row waits on this path.
             if (device_plan_) { if (!lean) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs, m_wrec_, kWaitDevicePlan); }
-            else wait_flag_ge(m_flagB_, ring, cs, m_wrec_, kWaitPcie);   // the PCIe share is in staging (DMA) or mapped
-            if (!lean && sink_.pcie_mode == 2) {                 // stage it with a copy kernel, then point at staging
+            else if (!partial) wait_flag_ge(m_flagB_, ring, cs, m_wrec_, kWaitPcie);
+            if (!partial && !lean && sink_.pcie_mode == 2) {      // stage it with a copy kernel, then point at staging
                 const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
                 uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
                 fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
@@ -2538,7 +2569,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             stamp(l, 21, grp);
             // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
             // pcie_frac 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
-            if (!lean) grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out);   // (lean: the device plan leaves it empty)
+            if (!partial && !lean) grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out);
             stamp(l, 22, grp);
             if (device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
                 if (!lean) wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs, m_wrec_, kWaitDevicePlan);
@@ -2549,13 +2580,13 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 stamp(l, 23, grp);
                 if (remote_opt_)   // #578: the helper's rows come back reduced; skip them as well
                     remote_opt_->copy_rows(parts_out, m_ymiss_ + (size_t) tb * K * N, tb, n, p_dst, p_counts + 1, cs);
-                else if (dec_batch)   // only the CPU rows cross PCIe (p_dst[0, counts[1]) = the GPU's own rows)
+                else if (!hybrid && dec_batch)   // only the CPU rows cross PCIe (p_dst[0, counts[1]) = the GPU's own rows)
                     copy_rows_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
                                           p_dst, p_counts + 1, cs);
-                else
+                else if (!hybrid)
                     copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
             }
-            moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+            if (!hybrid) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
         }
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
         // actually ran (a wait on an event never recorded is a no-op, but saying it outright reads better).
@@ -2564,6 +2595,13 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             ev_join_ != nullptr) {
             cs->ext_oneapi_submit_barrier({*ev_join_});
         }
+#ifdef STRATA_Q4S_BMG_AOT
+        if (hybrid) {
+            static std::once_flag announced;
+            std::call_once(announced, [] { std::fputs("strata verify: Q4S hybrid sum active\n", stderr); });
+            q4s_hybrid_sum(*cs, hit_out, m_ymiss_, p_dst, p_counts + 1, w_, shared_, bo_, n);
+        } else
+#endif
         if (!merged_down[grp].codes) {
             if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
                 try {

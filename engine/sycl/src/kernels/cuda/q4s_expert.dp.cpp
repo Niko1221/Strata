@@ -10,6 +10,11 @@
 #include "strata/core/q4s_header.hpp"
 #include "strata/kprof.hpp"
 #include "strata/sycl_queue.hpp"
+#ifdef STRATA_Q4S_BMG_AOT
+#include "../../qwen4_bmg.hpp"
+#include "strata/sycl_doorbell.hpp"
+#include <atomic>
+#endif
 
 #if __has_include(<sycl/ext/intel/experimental/grf_size_properties.hpp>)
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -1438,6 +1443,45 @@ void q4s_fwht128(const float* x, float* y, int M, int K, void* stream) {
     launch_fwht128<false>(x, y, M, K, stream);
 }
 
+#ifdef STRATA_Q4S_BMG_AOT
+// Use the same 32-lane FWHT as the separate kernel. Publish the original
+// input for CPU misses and keep the rotated rows on the compute queue.
+void q4s_publish_rotated(sycl::queue& queue, const float* x, float* rotated, int rows, const int32_t* ids,
+                         const int32_t* slots, float* host, int32_t* host_ids, uint32_t* sequence) {
+    queue.parallel_for(sycl::nd_range<1>{512, 512}, [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        const int tid = it.get_local_linear_id();
+        bool miss = false;
+        if (tid < 8 * rows) {
+            const int e = ids[tid];
+            strata::sys_store_mapped(host_ids + tid, e);
+            miss = !slots || e < 0 || e >= 256 || slots[e] < 0;
+        }
+        const bool send = sycl::any_of_group(it.get_group(), miss);
+        for (int j = 0; j < rows; ++j) {
+            const sycl::float4 a = reinterpret_cast<const sycl::float4*>(x + j * 2048)[tid];
+            if (send) {
+#pragma unroll
+                for (int k = 0; k < 4; ++k) strata::sys_store_mapped(host + j * 2048 + tid * 4 + k, float(a[k]));
+            }
+            float v[4] = {a[0], a[1], a[2], a[3]};
+            fwht128_warp(it.get_sub_group(), v);
+            reinterpret_cast<sycl::float4*>(rotated + j * 2048)[tid] = sycl::float4(v[0], v[1], v[2], v[3]);
+        }
+        // Match doorbell_publish_res without the optional checksum. Ring
+        // payload and tag must reach the host before the sequence changes.
+        sycl::atomic_fence(sycl::memory_order::seq_cst, sycl::memory_scope::system);
+        it.barrier();
+        if (tid == 0) {
+            const uint32_t next = strata::sys_load(sequence) + 1;
+            strata::sys_store(sequence + 2 + 2 * (next % 4), 0);
+            strata::sys_store(sequence + 1 + 2 * (next % 4), next);
+            sycl::atomic_fence(sycl::memory_order::seq_cst, sycl::memory_scope::system);
+            strata::sys_store(sequence, next);
+        }
+    });
+}
+#endif
+
 template <int NT>
 void launch_q4s_expert_grouped_nt(sycl::queue& q,
                                   const uint32_t* e8p,
@@ -1605,7 +1649,24 @@ void launch_q4s_expert_grouped_nt(sycl::queue& q,
 }
 
 #if Q4S_HAVE_GRF
-template <int RB, int NT>
+// A verifier group typically uses its weights for either one or two rows.
+// Specialize the inner count once per group and retain the same FMA and
+// XOR order, including when a longer group has a single trailing entry.
+template <bool Small, int C, int RB, int NT>
+inline void grouped_dot_sg16(sycl::sub_group sg, const uint8_t* const (&rp)[RB], int nsb,
+                             const float* const (&ap)[NT], int cnt, int lane, const uint32_t* tab,
+                             float (&acc)[RB][NT]) {
+    if constexpr (Small) {
+        static_assert(NT == 2);
+        if (cnt == 1) row_dot_f32_sg16<C, RB, NT>(sg, rp, nsb, ap, 1, lane, tab, acc);
+        else row_dot_f32_sg16<C, RB, NT>(sg, rp, nsb, ap, 2, lane, tab, acc);
+    } else {
+        row_dot_f32_sg16<C, RB, NT>(sg, rp, nsb, ap, cnt, lane, tab, acc);
+    }
+}
+
+
+template <int RB, int NT, bool Small = false>
 void launch_q4s_expert_grouped_sg16(sycl::queue& q,
                                     const uint32_t* e8p,
                                     const unsigned long long* grp_ptr,
@@ -1618,14 +1679,18 @@ void launch_q4s_expert_grouped_sg16(sycl::queue& q,
                                     float* gu_scratch,
                                     float* act_scratch,
                                     float* out_f32,
-                                    int D,
-                                    int I) {
+                                    int n_embd,
+                                    int n_ff) {
+    const int D = Small ? 2048 : n_embd;
+    const int I = Small ? 512 : n_ff;
     const int I2 = 2 * I;
-    constexpr int kSGs = 8;  // 8 SG16s = 128 threads/WG, 128-GRF -> 2x EU occupancy
+    constexpr int kSGs = Small ? 2 : 8;
+    // Small groups read the cached E8P table directly. Only trits require SLM.
+    constexpr size_t table_bytes = (Small ? 256 : 512) * sizeof(uint32_t);
     // Stage 1: Gate + Up  gu[e, 2*I] = W_gu . xr[ent_tok[e]]
     {
         const int gx = (I2 + kSGs * RB - 1) / (kSGs * RB);
-        launch_sg16_grf128(q, gx * mg, kSGs * 16, 512 * sizeof(uint32_t), [=](sycl::nd_item<1> it, char* smem) {
+        launch_sg16_grf128(q, gx * mg, kSGs * 16, table_bytes, [=](sycl::nd_item<1> it, char* smem) {
             uint32_t* s_tab = reinterpret_cast<uint32_t*>(smem);
             const int bid = static_cast<int>(it.get_group(0));
             const int bx = bid % gx, g = bid / gx;
@@ -1643,7 +1708,8 @@ void launch_q4s_expert_grouped_sg16(sycl::queue& q,
             const int row0 = (bx * kSGs + sgi) * RB;
             dispatch_code(code, [&](auto cc) {
                 constexpr int C = decltype(cc)::value;
-                fill_dot_table<C>(it, s_tab, e8p);
+                if constexpr (!Small || C != 7) fill_dot_table<C>(it, s_tab, e8p);
+                const auto* tab = Small && C == 7 ? e8p : s_tab;
                 const int nsb = D >> 8;
                 const uint8_t* rp[RB];
 #pragma unroll
@@ -1658,7 +1724,7 @@ void launch_q4s_expert_grouped_sg16(sycl::queue& q,
                         ap[t] = xr_f32 + static_cast<size_t>(ent_tok[e]) * D;
                     }
                     float acc[RB][NT];
-                    row_dot_f32_sg16<C, RB, NT>(sg, rp, nsb, ap, cnt, lane, s_tab, acc);
+                    grouped_dot_sg16<Small, C, RB, NT>(sg, rp, nsb, ap, cnt, lane, tab, acc);
                     if (lane == 0) {
 #pragma unroll
                         for (int r = 0; r < RB; ++r)
@@ -1722,7 +1788,7 @@ void launch_q4s_expert_grouped_sg16(sycl::queue& q,
     // Stage 3: Down  out[ent_dst[e], D] = W_dn . act[e]
     {
         const int gx = (D + kSGs * RB - 1) / (kSGs * RB);
-        launch_sg16_grf128(q, gx * mg, kSGs * 16, 512 * sizeof(uint32_t), [=](sycl::nd_item<1> it, char* smem) {
+        launch_sg16_grf128(q, gx * mg, kSGs * 16, table_bytes, [=](sycl::nd_item<1> it, char* smem) {
             uint32_t* s_tab = reinterpret_cast<uint32_t*>(smem);
             const int bid = static_cast<int>(it.get_group(0));
             const int bx = bid % gx, g = bid / gx;
@@ -1740,7 +1806,8 @@ void launch_q4s_expert_grouped_sg16(sycl::queue& q,
             const int row0 = (bx * kSGs + sgi) * RB;
             dispatch_code(code, [&](auto cc) {
                 constexpr int C = decltype(cc)::value;
-                fill_dot_table<C>(it, s_tab, e8p);
+                if constexpr (!Small || C != 7) fill_dot_table<C>(it, s_tab, e8p);
+                const auto* tab = Small && C == 7 ? e8p : s_tab;
                 const int nsb = I >> 8;
                 const uint8_t* rp[RB];
 #pragma unroll
@@ -1757,7 +1824,7 @@ void launch_q4s_expert_grouped_sg16(sycl::queue& q,
                         dst_row[t] = ent_dst[e];
                     }
                     float acc[RB][NT];
-                    row_dot_f32_sg16<C, RB, NT>(sg, rp, nsb, ap, cnt, lane, s_tab, acc);
+                    grouped_dot_sg16<Small, C, RB, NT>(sg, rp, nsb, ap, cnt, lane, tab, acc);
                     if (lane == 0) {
 #pragma unroll
                         for (int r = 0; r < RB; ++r)
@@ -1802,6 +1869,9 @@ void q4s_expert_grouped(const unsigned long long* grp_ptr,
         if (max_entries >= 24) {
             launch_q4s_expert_grouped_sg16<2, 4>(q, e8p, grp_ptr, grp_start, grp_count, ent_dst, ent_tok,
                                                  mg, xr_f32, gu_scratch, act_scratch, out_f32, D, I);
+        } else if (max_entries <= 16 && D == 2048 && I == 512 && qwen4_bmg::partial_q4s()) {
+            launch_q4s_expert_grouped_sg16<2, 2, true>(q, e8p, grp_ptr, grp_start, grp_count, ent_dst, ent_tok,
+                                                       mg, xr_f32, gu_scratch, act_scratch, out_f32, D, I);
         } else {
             launch_q4s_expert_grouped_sg16<2, 2>(q, e8p, grp_ptr, grp_start, grp_count, ent_dst, ent_tok,
                                                  mg, xr_f32, gu_scratch, act_scratch, out_f32, D, I);

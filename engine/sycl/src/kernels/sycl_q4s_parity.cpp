@@ -22,10 +22,15 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/q4s_expert_sycl.hpp"
 #ifdef STRATA_Q4S_BMG_AOT
+#include "../core/q4s_hybrid_sum.hpp"
+#include "../qwen4_bmg.hpp"
 #include "b60_mtp_q8_cache.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
+#include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/native_moe.hpp"
+#include "strata/kernels/s2_expert_grouped.hpp"
 #endif
 #include "strata/sycl_queue.hpp"
 
@@ -220,6 +225,112 @@ bool check_close(const char* label, const std::vector<float>& got, const std::ve
 }  // namespace
 
 #ifdef STRATA_Q4S_BMG_AOT
+// Exercise the partial-cache producer, including all-hit windows where the CPU input must stay untouched.
+static bool check_partial_publish(sycl::queue& q) {
+    using namespace strata::kernels;
+    constexpr int ranks = 8, count = 2 * kD;
+    float* input = sycl::malloc_shared<float>(count, q);
+    float* ref = sycl::malloc_shared<float>(count, q);
+    float* got = sycl::malloc_shared<float>(count, q);
+    auto* slots = sycl::malloc_shared<int32_t>(256, q);
+    auto* ids = sycl::malloc_shared<int32_t>(2 * ranks, q);
+    auto* published = sycl::malloc_host<int32_t>(2 * ranks, q);
+    auto* host = sycl::malloc_host<float>(count, q);
+    auto* seq = sycl::malloc_host<uint32_t>(9, q);
+    if (!input || !ref || !got || !slots || !ids || !published || !host || !seq) throw std::bad_alloc();
+
+    std::mt19937 rng(374);
+    for (int i = 0; i < count; ++i) input[i] = std::ldexp(float(int(rng() % 65536) - 32768), -15);
+    for (int i = 0; i < 2 * ranks; ++i) ids[i] = 7 + 3 * i;
+    std::fill_n(seq, 9, 0u);
+    uint32_t next = 0;
+    bool ok = true;
+    for (int rows : {1, 2}) {
+        const int n = rows * kD, routes = rows * ranks;
+        q4s_fwht128(input, ref, rows, kD, &q);
+        q.wait_and_throw();
+        for (int mode : {0, 1, 2}) {
+            // All hits, one miss in the last route, and no residency map.
+            std::fill_n(slots, 256, 0);
+            if (mode == 1) slots[ids[routes - 1]] = -1;
+            std::fill_n(host, count, -99.f);
+            std::fill_n(got, count, -99.f);
+            std::fill_n(published, 2 * ranks, -1);
+            const unsigned tag = 1 + 2 * (++next % 4);
+            seq[tag + 1] = ~0u;
+            q4s_publish_rotated(q, input, got, rows, ids, mode == 2 ? nullptr : slots, host, published, seq);
+            q.wait_and_throw();
+            ok &= seq[0] == next && seq[tag] == next && seq[tag + 1] == 0;
+            ok &= std::memcmp(ref, got, n * sizeof(float)) == 0;
+            ok &= std::equal(ids, ids + routes, published);
+            if (mode != 0) ok &= std::memcmp(input, host, n * sizeof(float)) == 0;
+            for (int i = mode == 0 ? 0 : n; i < count; ++i) ok &= host[i] == -99.f;
+            for (int i = n; i < count; ++i) ok &= got[i] == -99.f;
+            for (int i = routes; i < 2 * ranks; ++i) ok &= published[i] == -1;
+        }
+    }
+    for (float* p : {input, ref, got, host}) sycl::free(p, q);
+    for (int32_t* p : {slots, ids, published}) sycl::free(p, q);
+    sycl::free(seq, q);
+    std::printf("Q4S partial FWHT and host publication: %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static bool check_q4s_hybrid(sycl::queue& q) {
+    using namespace strata::kernels;
+    std::mt19937 rng(24357);
+    std::uniform_real_distribution<float> sample(-1.f, 1.f);
+    constexpr int ranks = 16, parts_size = ranks * kD, result_size = 2 * kD;
+    auto* host = sycl::malloc_host<float>(parts_size, q);
+    auto* buf = sycl::malloc_shared<float>(2 * parts_size + 3 * result_size + ranks, q);
+    auto* plan = sycl::malloc_shared<int32_t>(ranks + 1, q);
+    if (!host || !buf || !plan) throw std::bad_alloc();
+    float* hits = buf;
+    float* parts = hits + parts_size;
+    float* shared = parts + parts_size;
+    float* ref = shared + result_size;
+    float* out = ref + result_size;
+    float* weights = out + result_size;
+    int32_t* dst = plan + 1;
+    bool ok = true;
+    size_t checked = 0;
+    for (int rows : {1, 2}) {
+        const int entries = 8 * rows;
+        for (int h = 0; h <= entries; ++h) {
+            *plan = h;
+            for (int i = 0; i < entries; ++i) dst[i] = i;
+            std::shuffle(dst, dst + entries, rng);
+            for (int i = 0; i < entries; ++i) {
+                weights[i] = sample(rng);
+                for (int j = 0; j < kD; ++j) {
+                    const int pos = dst[i] * kD + j;
+                    const float x = j == 0 ? -0.f : sample(rng);
+                    hits[pos] = i < h ? x : NAN;
+                    host[pos] = i < h ? NAN : x;
+                }
+            }
+            for (int i = 0; i < rows * kD; ++i) shared[i] = i % kD ? sample(rng) : -0.f;
+            copy_rows_from_mapped(parts, host, entries, kD, dst, plan, &q);
+            moe_hit_add(parts, hits, dst, plan, entries, kD, &q);
+            if (rows == 1) native_moe_combine(parts, weights, shared, ref, kD, 8, &q);
+            else native_moe_combine_multi(parts, weights, shared, ref, kD, 8, rows, &q);
+            q4s_hybrid_sum(q, hits, host, dst, plan, weights, shared, out, rows);
+            q.wait_and_throw();
+            if (std::memcmp(ref, out, rows * kD * sizeof(float)) ||
+                !std::all_of(out, out + rows * kD, [](float x) { return std::isfinite(x); })) {
+                std::fprintf(stderr, "FAIL [q4s hybrid] rows=%d hits=%d\n", rows, h);
+                ok = false;
+            }
+            checked += rows * kD;
+        }
+    }
+    sycl::free(plan, q);
+    sycl::free(buf, q);
+    sycl::free(host, q);
+    if (ok) std::printf("PASS [q4s hybrid] %zu floats bitwise identical\n", checked);
+    return ok;
+}
+
 static bool check_native_hc(sycl::queue& q, bool mixed) {
     using namespace strata::kernels;
     constexpr int n = 2048, d = n * 4, rank = 256, hc = 4, width = 8;
@@ -418,8 +529,9 @@ static bool check_device_groups(sycl::queue& q, int tokens) {
 
 int main(int argc, char** argv) {
     const bool resident = argc == 2 && !std::strcmp(argv[1], "--resident");
+    const bool partial = argc == 2 && !std::strcmp(argv[1], "--partial");
 #ifndef STRATA_Q4S_BMG_AOT
-    if (resident) return 77;
+    if (resident || partial) return 77;
 #endif
     // Skip cleanly (exit 77) when no SYCL GPU device is present.
     sycl::queue* q = nullptr;
@@ -454,6 +566,13 @@ int main(int argc, char** argv) {
     std::uniform_real_distribution<float> x_dist(-1.0f, 1.0f);
     bool all_ok = true;
 #ifdef STRATA_Q4S_BMG_AOT
+    if (partial) {
+        if (!strata::qwen4_bmg::verify(q->get_device())) return 77;
+        strata::qwen4_bmg::partial_q4s_serving.store(true, std::memory_order_relaxed);
+        strata::kernels::cpu::q4s_use_short_rows(true);
+        all_ok &= check_partial_publish(*q);
+    }
+    if (!resident) all_ok &= check_q4s_hybrid(*q);
     if (resident) {
         if (strata::intel_gpu_gen(q->get_device()) != strata::IntelGpuGen::Battlemage ||
             strata::intel_gpu_xe3(q->get_device())) return 77;
@@ -512,7 +631,8 @@ int main(int argc, char** argv) {
         std::vector<int32_t> grp_start(G + 1, 0), ent_tok, ent_dst;
         for (int g = 0; g < G; ++g) {
             grp_start[g] = static_cast<int32_t>(ent_tok.size());
-            const int cnt = 1 + (g % T);   // 1, 2, 3, 4, 1, 2, 3, 4 entries per group
+            // The short partial-cache path handles up to 16 routes for a one- or two-row verify window.
+            const int cnt = 1 + g % (partial ? 2 : T);
             for (int k = 0; k < cnt; ++k) {
                 ent_tok.push_back((g + k) % T);
                 ent_dst.push_back(static_cast<int32_t>(ent_dst.size()));

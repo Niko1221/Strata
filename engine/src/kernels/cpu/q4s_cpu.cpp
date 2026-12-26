@@ -15,6 +15,7 @@
 #include "q4s_cpu_kern.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -43,6 +44,8 @@
 namespace strata::kernels::cpu {
 
 namespace {
+
+std::atomic<bool> use_short_rows{false};
 
 #if STRATA_Q4S_HAVE_NEON
 #include "q4s_unpack.inl"
@@ -223,7 +226,8 @@ void q4s_dot_rows_batch(int code, const uint8_t* wbase, int r0, int r1, int K,
     }
     if (isa == 2) {
         q4s::avx2_dot_rows(code, strata::q4lite::sb_bytes(code), strata::q4lite::sk_half(code), wbase, r0, r1, nsb, x_t_ptrs, nt,
-                           q4s_tables(), strata::q4lite::cpu::e8p_table(), out_base, out_stride, out_row_base);
+                           q4s_tables(), strata::q4lite::cpu::e8p_table(), out_base, out_stride, out_row_base,
+                           use_short_rows.load(std::memory_order_relaxed));
         return;
     }
 #endif
@@ -267,6 +271,10 @@ void q4s_transpose_batch(const void* const* act_ptrs, int t0, int bnt, int K, in
 }
 
 }  // namespace
+
+void q4s_use_short_rows(bool enabled) {
+    use_short_rows.store(enabled, std::memory_order_relaxed);
+}
 
 const char* q4s_cpu_isa_name() {
     switch (q4s_active_isa()) {
