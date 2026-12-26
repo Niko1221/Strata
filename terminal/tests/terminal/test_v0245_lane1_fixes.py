@@ -155,9 +155,13 @@ class SecurityAndCliTests(unittest.TestCase):
         self.assertEqual(derived["thinking"], "off")
 
     def test_qwen4_c1_missing_unsloth_builds_are_known_but_hidden_from_menu(self):
-        """C1: 15 additional official Unsloth builds exist in GGUF_QUANTS with menu=False."""
-        for b in ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M",
-                  "UD-Q2_K_XL", "UD-IQ3_S", "UD-Q3_K_XL", "UD-IQ4_NL", "UD-Q4_K_S",
+        """C1/C5: UD-Q2_K_XL and UD-IQ2_XS are promoted to menu=True after C5 Golden-36; the other 13 C1 Unsloth builds remain menu=False."""
+        for b in ("UD-Q2_K_XL", "UD-IQ2_XS"):
+            self.assertIn(b, qwen4_family.GGUF_QUANTS)
+            self.assertIs(qwen4_family.GGUF_QUANTS[b].get("menu"), True)
+            self.assertIsNotNone(qwen4_family.GGUF_QUANTS[b].get("kl"))
+        for b in ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_S", "UD-IQ2_M",
+                  "UD-IQ3_S", "UD-Q3_K_XL", "UD-IQ4_NL", "UD-Q4_K_S",
                   "UD-Q5_K_S", "UD-Q5_K_M", "UD-Q6_K", "Q8_0"):
             self.assertIn(b, qwen4_family.GGUF_QUANTS)
             self.assertIs(qwen4_family.GGUF_QUANTS[b].get("menu"), False)

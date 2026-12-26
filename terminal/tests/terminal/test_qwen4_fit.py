@@ -529,16 +529,24 @@ class KvChoice(unittest.TestCase):
 
 
 class MtpSpecK(unittest.TestCase):
-    """`--spec K --spec-min-p 0.5` of the GGUF build's drafter: K = 3 on every card (Q4-SMALL's matrix), one default and an empty per-card override table."""
+    """`--spec K --spec-min-p 0.5` of the GGUF build's drafter: K = 3 default, K = 4 on D2-measured Blackwell / A4000 cards."""
 
     def test_k_is_3_everywhere(self):
         self.assertEqual(QF.MTP_SPEC_DEFAULT, 3)
         self.assertEqual(QF.mtp_spec_k(), 3)
-        for card in ("NVIDIA GeForce RTX 5090", "RTX 5080", "RTX 3080", "RTX 3060", "RTX 5060", "Radeon RX 9070", "Apple M4"):
+        for card in ("NVIDIA GeForce RTX 5090", "RTX 5080", "RTX PRO 6000", "RTX 5070 Ti", "RTX A4000"):
+            self.assertEqual(QF.mtp_spec_k(card), 4, card)
+        for card in ("RTX 3080", "RTX 3060", "RTX 5060", "Radeon RX 9070", "Apple M4"):
             self.assertEqual(QF.mtp_spec_k(card), 3, card)
 
     def test_the_per_card_table(self):
-        self.assertEqual(QF.MTP_SPEC_BY_CARD, {})
+        self.assertEqual(QF.MTP_SPEC_BY_CARD, {
+            "rtx 5090": 4,
+            "rtx pro 6000": 4,
+            "rtx 5080": 4,
+            "rtx 5070 ti": 4,
+            "rtx a4000": 4,
+        })
         with mock.patch.dict(QF.MTP_SPEC_BY_CARD, {"3060": 2}):
             self.assertEqual(QF.mtp_spec_k("NVIDIA GeForce RTX 3060"), 2)
             self.assertEqual(QF.mtp_spec_k("NVIDIA GeForce RTX 4060 Ti"), 3)
