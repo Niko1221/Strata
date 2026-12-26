@@ -3331,11 +3331,53 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_B70_VHEAD",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 784,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 1420,
+     "backend": "sycl",
+     "fn": "subfeature"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": "unset follows STRATA_KQP_B70",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:516"
+   ],
+   "status": "rollback",
+   "owner": "sycl",
+   "note": "Set to 0 to disable the B70 bitplane head. Any explicit value keeps the original output-head selection for resident Qwen4 GGUF.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_B70_VHEAD_Q6",
    "backends": [
     "sycl"
    ],
    "reads": [
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 784,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
     {
      "file": "engine/sycl/src/core/verify.cpp",
      "line": 1383,
@@ -3357,7 +3399,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL.md:516"
+   ],
    "status": "opt-in",
    "owner": "sycl",
    "note": "Opt-in bitplane vocab head acceleration for Q6_K output heads on Intel Arc Pro B70 (=1).",
@@ -8050,6 +8094,12 @@
      "file": "engine/src/prefill/prefill.cpp",
      "line": 11356,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 785,
+     "backend": "sycl",
      "fn": "getenv"
     },
     {
@@ -48737,6 +48787,12 @@
      "line": 22568,
      "backend": "cuda-hip",
      "fn": "value"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 785,
+     "backend": "sycl",
+     "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",

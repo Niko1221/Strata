@@ -48,6 +48,9 @@
 #include "strata/core/geometry.hpp"
 #include "s26_tsum.dp.hpp"
 #include "../qwen4_moe_down.hpp"
+#include "../qwen4_greedy_head.hpp"
+#include <cfloat>
+#include <climits>
 
 #include <algorithm>
 #include <cstdint>
@@ -3606,22 +3609,25 @@ std::unordered_map<const void*, Q6Planar>& q6_planar_registry() {
     return registry;
 }
 
-template <int NCOLS>
+template <int NCOLS, bool ShortK = false, bool Indexed = false>
 void native_mmvq_q6k_planar_kernel(const uint8_t* __restrict__ qlp, const uint8_t* __restrict__ qhp,
                                    const uint8_t* __restrict__ scp, const sycl::half* __restrict__ dp,
-                                   const Q81Block* __restrict__ x, float* __restrict__ y, int n_in, int n_out) {
+                                   const Q81Block* __restrict__ x, float* __restrict__ y, int n_in, int n_out,
+                                   int indexed_row = 0) {
     auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-    const int lane = int(item.get_local_id(2)), warp = int(item.get_local_id(1));
-    const int row = int(item.get_group(2)) * WARPS + warp;
+    const int lane = Indexed ? int(item.get_local_id(2)) % WARP : int(item.get_local_id(2));
+    const int warp = int(item.get_local_id(1));
+    const int row = Indexed ? indexed_row : int(item.get_group(2)) * WARPS + warp;
     if (row >= n_out) return;
-    const int blocks_per_row = n_in / QK, x_stride = n_in / Q8K;
+    const int blocks_per_row = ShortK ? 2048 / QK : n_in / QK;
+    const int x_stride = ShortK ? 2048 / Q8K : n_in / Q8K;
     const int g = lane & 7, sub = lane >> 3;
     const int vh_shift = 2 * ((g & 3) >> 1);
     const int qh4_idx = 2 * (g >> 2) + (g & 1);
     const int bq8_offset = 4 * (g >> 2) + ((g & 3) >> 1);
     const int u_int4 = g & 1;
     float acc[NCOLS] = {};
-    for (int kbx = sub; kbx < blocks_per_row; kbx += WARP / 8) {
+    auto accumulate = [&](int kbx) {
         const int kby = kbx * (QK / Q8K);
         const std::size_t bi = std::size_t(row) * blocks_per_row + kbx;
         const sycl::int4 ql4 = reinterpret_cast<const sycl::int4*>(qlp + bi * 128)[g];
@@ -3629,14 +3635,22 @@ void native_mmvq_q6k_planar_kernel(const uint8_t* __restrict__ qlp, const uint8_
         const uint16_t s2 = reinterpret_cast<const uint16_t*>(scp + bi * 16)[g];
         const float d = dp[bi];
         const float dsc0 = d * (float) (int8_t) (s2 & 0xff), dsc1 = d * (float) (int8_t) (s2 >> 8);
-        sycl::int4 u0[NCOLS], u1[NCOLS];
-        float ds0[NCOLS], ds1[NCOLS];
-#pragma unroll
-        for (int j = 0; j < NCOLS; ++j) {
+        // Keep only the current column's activation live in the short
+        // projection. Other shapes still prefetch all columns together.
+        struct Input {
+            sycl::int4 lo, hi;
+            float d0, d1;
+        };
+        auto load = [&](int j) {
             const Q81Block* xb = x + std::size_t(j) * x_stride + kby + bq8_offset;
-            u0[j] = ld_i4_a4(reinterpret_cast<const int*>(xb[0].qs) + 4 * u_int4);
-            u1[j] = ld_i4_a4(reinterpret_cast<const int*>(xb[2].qs) + 4 * u_int4);
-            ds0[j] = xb[0].ds[0]; ds1[j] = xb[2].ds[0];
+            return Input{ld_i4_a4(reinterpret_cast<const int*>(xb[0].qs) + 4 * u_int4),
+                         ld_i4_a4(reinterpret_cast<const int*>(xb[2].qs) + 4 * u_int4),
+                         float(xb[0].ds[0]), float(xb[2].ds[0])};
+        };
+        Input inputs[NCOLS];
+        if constexpr (!ShortK) {
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) inputs[j] = load(j);
         }
         const int vl[4] = {ql4.x(), ql4.y(), ql4.z(), ql4.w()};
         const int vh[4] = {qh4.x() >> vh_shift, qh4.y() >> vh_shift, qh4.z() >> vh_shift, qh4.w() >> vh_shift};
@@ -3648,23 +3662,253 @@ void native_mmvq_q6k_planar_kernel(const uint8_t* __restrict__ qlp, const uint8_
         }
 #pragma unroll
         for (int j = 0; j < NCOLS; ++j) {
+            const auto a = ShortK ? load(j) : inputs[j];
             int s0 = 0, s1 = 0;
-            s0 = strata::dp4a(vi0[0], u0[j].x(), s0); s0 = strata::dp4a(vi0[1], u0[j].y(), s0);
-            s0 = strata::dp4a(vi0[2], u0[j].z(), s0); s0 = strata::dp4a(vi0[3], u0[j].w(), s0);
-            s1 = strata::dp4a(vi1[0], u1[j].x(), s1); s1 = strata::dp4a(vi1[1], u1[j].y(), s1);
-            s1 = strata::dp4a(vi1[2], u1[j].z(), s1); s1 = strata::dp4a(vi1[3], u1[j].w(), s1);
-            acc[j] += ds0[j] * dsc0 * (float) s0 + ds1[j] * dsc1 * (float) s1;
+            s0 = strata::dp4a(vi0[0], a.lo.x(), s0); s0 = strata::dp4a(vi0[1], a.lo.y(), s0);
+            s0 = strata::dp4a(vi0[2], a.lo.z(), s0); s0 = strata::dp4a(vi0[3], a.lo.w(), s0);
+            s1 = strata::dp4a(vi1[0], a.hi.x(), s1); s1 = strata::dp4a(vi1[1], a.hi.y(), s1);
+            s1 = strata::dp4a(vi1[2], a.hi.z(), s1); s1 = strata::dp4a(vi1[3], a.hi.w(), s1);
+            acc[j] += a.d0 * dsc0 * (float) s0 + a.d1 * dsc1 * (float) s1;
         }
+    };
+    if constexpr (ShortK) {
+#pragma unroll 1
+        for (int kbx = sub; kbx < blocks_per_row; kbx += WARP / 8) accumulate(kbx);
+    } else {
+        for (int kbx = sub; kbx < blocks_per_row; kbx += WARP / 8) accumulate(kbx);
     }
     auto sg = item.get_sub_group();
 #pragma unroll
     for (int j = 0; j < NCOLS; ++j) {
         float v = acc[j];
 #pragma unroll
-        for (int o = WARP / 2; o > 0; o >>= 1) v += sycl::permute_group_by_xor(sg, v, o);
-        if (lane == 0) y[std::size_t(j) * n_out + row] = v;
+        for (int o = WARP / 2; o > 0; o >>= 1) {
+            if constexpr (ShortK) v += sycl::shift_group_left(sg, v, o);
+            else v += sycl::permute_group_by_xor(sg, v, o);
+        }
+        if constexpr (Indexed) {
+            static_assert(NCOLS == 1);
+            *y = v;
+        } else if (lane == 0) y[std::size_t(j) * n_out + row] = v;
     }
 }
+
+namespace q6_bounds {
+// Read each activation vector once. The subgroup will reuse two 16-byte
+// vectors and their four scalar parameters for every vocabulary row.
+struct alignas(64) Input {
+    sycl::int4 x[2][32];
+    sycl::uint4 meta[32];
+    sycl::uint2 limits[32];
+};
+static_assert(sizeof(Input) == 448 * sizeof(uint32_t));
+struct VHead {
+    const uint8_t *ql, *qh, *sc;
+    const sycl::half* d;
+    const uint8_t* high;
+    int rows;
+};
+struct VWork {
+    const Q81Block* x;
+    Input* mixed;
+    float *slack, *out, *anchor;
+};
+inline uint32_t correction(sycl::int4 codes, uint32_t& limits) {
+    const auto values = codes.as<sycl::vec<int8_t, 16>>();
+    int positive = 0, negative = 0;
+#pragma unroll
+    for (int j = 0; j < 16; j++) {
+        const int v = values[j];
+        positive += sycl::max(v, 0);
+        negative += sycl::min(v, 0);
+    }
+    // q = 8h - 32 + r, with 0 <= r <= 7. Encode 2h and round the
+    // extremal residual outwards to units of four. The additional bit
+    // in the second pass can then tighten the bound by whole units.
+    limits = uint32_t(uint16_t(positive)) | (uint32_t(uint16_t(negative)) << 16);
+    const int offset = 8 * (positive + negative);
+    const auto high = uint16_t((7 * positive + 3) / 4 - offset);
+    const auto low = uint16_t((7 * negative - 3) / 4 - offset);
+    return uint32_t(high) | (uint32_t(low) << 16);
+}
+void prep(sycl::queue& q, VWork b, int T, float peak) {
+    q.parallel_for(sycl::nd_range<1>{size_t(T) * 64, 64}, [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        const int row = it.get_group(0), i = it.get_local_id(0), g = i % 8;
+        const int k = row * 64 + (i / 8) * 8 + (g / 4) * 4 + (g % 4) / 2;
+        const int lane = i % 32;
+        auto& dst = b.mixed[row * 2 + i / 32];
+        const auto a = ld_i4_a4(reinterpret_cast<const int*>(b.x[k].qs) + 4 * (g % 2));
+        const auto c = ld_i4_a4(reinterpret_cast<const int*>(b.x[k + 2].qs) + 4 * (g % 2));
+        dst.x[0][lane] = a;
+        dst.x[1][lane] = c;
+        const float sx = b.x[k].ds[0], sy = b.x[k + 2].ds[0];
+        uint32_t p, r;
+        dst.meta[lane] = sycl::uint4(sycl::bit_cast<uint32_t>(sx), sycl::bit_cast<uint32_t>(sy),
+                                     correction(a, p), correction(c, r));
+        dst.limits[lane] = sycl::uint2{p, r};
+        // Product magnitudes sum to at most 2^17 * peak * sum(d8).
+        // At most 48 FP32 rounding steps per path, even with a serial
+        // reduction over 32 lanes. Allow 2*peak*sum(d8) for both sides
+        // including the final comparison. Each d8 appears twice here.
+        const float pair = sx >= 0.f && sy >= 0.f ? sx + sy : std::numeric_limits<float>::infinity();
+        const float slack = sycl::reduce_over_group(it.get_group(), pair, sycl::plus<float>()) * peak;
+        if (!i) b.slack[row] = sycl::isfinite(slack) ? slack : std::numeric_limits<float>::infinity();
+    });
+}
+inline int bias(uint32_t c, float scale) { return int(int16_t(c >> (scale < 0.f ? 16 : 0))); }
+template <int Columns> void score(sycl::queue& q, VHead w, VWork b) {
+    constexpr int tile = 4;
+    q.parallel_for(sycl::nd_range<1>{size_t(w.rows / tile) * tile * 32, tile * 32},
+                   [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                       const int id = it.get_global_linear_id(), row = id / 32, lane = id % 32;
+                       auto sg = it.get_sub_group();
+                       const int g = lane % 8, sub = lane / 8;
+                       float sums[Columns]{};
+#pragma unroll
+                       for (int bx = sub; bx < 8; bx += 4) {
+                           const int bi = row * 8 + bx;
+                           const auto* head = reinterpret_cast<const uint32_t*>(w.high) + bi / 4 * 96 + lane;
+                           const uint32_t a = head[0], c = head[32], e = head[64];
+                           const uint32_t last = ((a << 1) & 0x22222222u) | ((c << 2) & 0x44444444u) |
+                                                 ((e << 3) & 0x88888888u);
+                           const auto codes = sycl::uint4{a, c, e, last} & 0xeeeeeeeeu;
+                           const uint16_t s = reinterpret_cast<const uint16_t*>(w.sc)[bi * 8 + g];
+                           const float d = w.d[bi];
+                           const float d0 = d * float(int8_t(s & 255)), d1 = d * float(int8_t(s >> 8));
+                           const auto lo = (codes & 0x0f0f0f0fu).as<sycl::int4>();
+                           const auto hi = ((codes >> 4) & 0x0f0f0f0fu).as<sycl::int4>();
+#pragma unroll
+                           for (int j = 0; j < Columns; j++) {
+                               const auto& x = b.mixed[j * 2 + bx / 4];
+                               const auto xm = x.meta[lane];
+                               const float dx = sycl::bit_cast<float>(xm.x()), dy = sycl::bit_cast<float>(xm.y());
+                               const int s0 = dp4a4(lo, x.x[0][lane], bias(xm.z(), d0));
+                               const int s1 = dp4a4(hi, x.x[1][lane], bias(xm.w(), d1));
+                               sums[j] += dx * d0 * float(s0) + dy * d1 * float(s1);
+                           }
+                       }
+#pragma unroll
+                       for (int j = 0; j < Columns; j++) {
+                           const float upper = sycl::reduce_over_group(sg, sums[j], sycl::plus<float>());
+                           if (!lane) b.out[j * w.rows + row] = 4.f * upper;
+                       }
+                   });
+}
+template <bool ShortK> inline float exact_row(const VHead& w, const Q81Block* x, int row, sycl::sub_group sg) {
+    float v = 0.f;
+    native_mmvq_q6k_planar_kernel<1, ShortK, true>(w.ql, w.qh, w.sc, w.d, x, &v, 2048, w.rows, row);
+    return sycl::group_broadcast(sg, v, 0);
+}
+// For each of Blocks stripes, evaluate one real row selected solely from the
+// upper scores. Its exact score supplies a lower bound for the overall winner.
+template <bool ShortK, int Blocks> sycl::event anchor_score(sycl::queue& q, VHead w, VWork b, int T) {
+    constexpr int Group = 128;
+    int M = w.rows;
+    return q.parallel_for(sycl::nd_range<3>({1, 1, size_t(T) * Blocks * Group}, {1, 1, Group}),
+                          [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(32)]] {
+                              const int row = it.get_group(2) / Blocks, block = it.get_group(2) % Blocks;
+                              int t = it.get_local_id(2), lane = t % 32;
+                              sycl::sub_group sg = it.get_sub_group();
+                              float best = -FLT_MAX;
+                              int id = INT_MAX;
+                              for (int v = block * Group + t; v < M; v += Blocks * Group) {
+                                  float u = b.out[row * M + v];
+                                  if (u > best) {
+                                      best = u;
+                                      id = v;
+                                  }
+                              }
+                              float max = sycl::reduce_over_group(it.get_group(), best, sycl::maximum<float>());
+                              int bestid =
+                                  sycl::reduce_over_group(it.get_group(), best == max ? id : INT_MAX, sycl::minimum<int>());
+                              if (t >= 32) return;
+                              float exact = -FLT_MAX;
+                              if (bestid != INT_MAX) exact = exact_row<ShortK>(w, b.x + 64 * row, bestid, sg);
+                              if (!lane) b.anchor[row * Blocks + block] = exact;
+                          });
+}
+// One more bit per coefficient tightens an upper bound without
+// reloading both planes of the original Q6_K matrix. If the digit is b,
+// the remaining interval is [4*b, 4*b+3] instead of [0, 7]. Subtract
+// the former extremum of that bit using the sign of the block scale.
+// This correction is always nonpositive before floating-point rounding.
+inline float tighten(const VHead& w, const VWork& b, int row, int t, sycl::sub_group sg) {
+    const int lane = sg.get_local_linear_id(), g = lane % 8, sub = lane / 8;
+    const auto* bits = reinterpret_cast<const uint32_t*>(w.high + size_t(w.rows) * 768);
+    float delta = 0.f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int bi = row * 8 + sub + 4 * i;
+        const uint32_t r = bits[bi * 8 + g];
+        const auto& x = b.mixed[2 * t + i];
+        const auto xm = x.meta[lane];
+        const auto limits = x.limits[lane];
+        const uint16_t s = reinterpret_cast<const uint16_t*>(w.sc)[bi * 8 + g];
+        const float d = w.d[bi];
+        const float d0 = d * float(int8_t(s & 255)), d1 = d * float(int8_t(s >> 8));
+        const float dx = sycl::bit_cast<float>(xm.x()), dy = sycl::bit_cast<float>(xm.y());
+        const sycl::uint4 codes{r, r >> 1, r >> 2, r >> 3};
+        const auto lo = (codes & 0x01010101u).as<sycl::int4>();
+        const auto hi = ((codes >> 4) & 0x01010101u).as<sycl::int4>();
+        const int s0 = dp4a4(lo, x.x[0][lane], -bias(limits.x(), d0));
+        const int s1 = dp4a4(hi, x.x[1][lane], -bias(limits.y(), d1));
+        delta += dx * d0 * float(s0) + dy * d1 * float(s1);
+    }
+    return 4.f * sycl::reduce_over_group(sg, delta, sycl::plus<float>());
+}
+
+// The only approximation is an upper score. Every row that can equal or
+// exceed the threshold is evaluated in full, including ties.
+template <bool ShortK, int Blocks> sycl::event refine(sycl::queue& q, VHead w, VWork b, int T) {
+    constexpr int Group = 128;
+    int M = w.rows, cols = (M + Group - 1) / Group;
+    return q.parallel_for(sycl::nd_range<3>({1, 1, size_t(T) * cols * Group}, {1, 1, Group}),
+                          [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(32)]] {
+                              const int row = it.get_group(2) / cols, block = it.get_group(2) % cols, t = it.get_local_id(2);
+                              // Interleave four eight-row spans per subgroup. This
+                              // distributes adjacent candidates across the four
+                              // subgroups without scattering each lane's loads.
+                              const int lane = t % 32;
+                              auto index = [=](int i) {
+                                  return block * Group + i / 8 * 32 + t / 32 * 8 + i % 8;
+                              };
+                              const int v = index(lane);
+                              auto sg = it.get_sub_group();
+                              float max = -FLT_MAX;
+#pragma unroll
+                              for (int j = 0; j < Blocks; j += 32)
+                                  if (j + lane < Blocks) max = sycl::fmax(max, b.anchor[row * Blocks + j + lane]);
+                              max = sycl::reduce_over_group(sg, max, sycl::maximum<float>());
+                              float guard = b.slack[row];
+                              float threshold = max - guard;
+                              const float upper = v < M ? b.out[row * M + v] : -FLT_MAX;
+                              const bool maybe = v < M && !(upper < threshold);
+                              uint32_t bits = sycl::reduce_over_group(sg, maybe ? (1u << lane) : 0u, sycl::bit_or<uint32_t>());
+                              // Finish the fourth-bit checks before any full Q6_K
+                              // dot products. Keep all survivors in the same mask.
+                              uint32_t live = 0;
+                              while (bits) {
+                                  int chosen = sycl::ctz(bits);
+                                  const int candidate = index(chosen);
+                                  const float coarse = sycl::select_from_group(sg, upper, chosen);
+                                  const float bound = coarse + tighten(w, b, candidate, row, sg);
+                                  // The correction is bounded by 4*128*32*peak*sum(d8).
+                                  // Reserve a second rounding allowance for its reduction
+                                  // and the addition. Keep every possible tie.
+                                  if (!(bound < max - 2.f * guard)) live |= 1u << chosen;
+                                  bits &= bits - 1;
+                              }
+                              float answer = -std::numeric_limits<float>::infinity();
+                              while (live) {
+                                  const int chosen = sycl::ctz(live);
+                                  const float exact = exact_row<ShortK>(w, b.x + 64 * row, index(chosen), sg);
+                                  if (lane == chosen) answer = exact;
+                                  live &= live - 1;
+                              }
+                              if (v < M) b.out[row * M + v] = answer;
+                          });
+}
+} // namespace q6_bounds
 
 template <int NCOLS>
 void q6_planar_launch(const Q6Planar& w, const Q81Block* x, float* y, dpct::queue_ptr s) {
@@ -3672,6 +3916,20 @@ void q6_planar_launch(const Q6Planar& w, const Q81Block* x, float* y, dpct::queu
     const uint8_t *ql = w.ql, *qh = w.qh, *sc = w.sc;
     const sycl::half* d = w.d;
     const int n_in = w.n_in, n_out = w.n_out;
+    // The resident Qwen4 target and draft heads share the same 2048-wide
+    // planar layout. Two blocks per lane fit the default register file
+    // when the column loads are consumed immediately.
+    if constexpr (NCOLS >= 4) {
+        if (n_in == 2048 && qwen4_bmg::resident() && !mmvq_large_grf(s) && qwen4_bmg::verify(s->get_device())) {
+            strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<
+                dpct_kernel_name<class qwen4_planar_head, dpct_kernel_scalar<NCOLS>>>(
+                    sycl::nd_range<3>({1, WARPS, blocks * WARP}, {1, WARPS, WARP}),
+                    [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+                        native_mmvq_q6k_planar_kernel<NCOLS, true>(ql, qh, sc, d, x, y, n_in, n_out);
+                    });
+            return;
+        }
+    }
     if constexpr (NCOLS > 1) {   // same rule as the GGUF-layout wide kernel (#2207): the multi-column kernel spills at 128 GRF on Alchemist
         if (mmvq_large_grf(s) || (NCOLS >= 4 && strata::intel_gpu_gen(s->get_device()) == strata::IntelGpuGen::Battlemage)) {
             strata::kprof::kp(s, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class native_mmvq_q6k_planar_grf256, dpct_kernel_scalar<NCOLS>>>(
@@ -3824,6 +4082,112 @@ Q6Planar q6_planar_make(void* dev, std::size_t nb, int n_in, int n_out) {
     return Q6Planar{dev, base, base + l.o_qh, base + l.o_sc, reinterpret_cast<const sycl::half*>(base + l.o_d), n_in, n_out};
 }
 } // namespace
+
+namespace qwen4_greedy {
+using namespace q6_bounds;
+bool prepare(const void* weights, uint8_t* scratch, float& peak, sycl::queue& q) {
+    const auto found = q6_planar_registry().find(weights);
+    // The indexed reduction mirrors the short-K path at four or more
+    // columns. A large-GRF override requests a different reduction.
+    if (!scratch || found == q6_planar_registry().end() || !q.is_in_order() || mmvq_large_grf(&q) ||
+        reinterpret_cast<uintptr_t>(scratch) % alignof(Input)) return false;
+    const auto& w = found->second;
+    if (w.n_in != 2048 || w.n_out != vocab) return false;
+    const auto* l = reinterpret_cast<const uint32_t*>(w.ql);
+    const auto* h = reinterpret_cast<const uint32_t*>(w.qh);
+    const auto* d = w.d;
+    auto* dst = reinterpret_cast<uint32_t*>(scratch);
+    auto* scales = reinterpret_cast<float*>(scratch + high_bytes);
+    constexpr int blocks = vocab * 8, threads = 128;
+    static_assert(blocks % threads == 0 && (blocks / threads) * sizeof(float) <= bytes - high_bytes);
+    q.parallel_for(sycl::nd_range<1>(blocks, threads), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+        const int b = it.get_global_linear_id();
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            uint32_t codes[4], fourth = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int p = g * 4 + j;
+                const uint32_t lo = l[b * 32 + p];
+                const uint32_t high = h[b * 16 + (p / 16) * 8 + p % 8] >> (2 * ((p / 8) % 2));
+                codes[j] = ((lo >> 3) & 0x11111111u) | ((high << 1) & 0x66666666u);
+                fourth |= ((lo >> 2) & 0x11111111u) << j;
+            }
+            // Pack a subgroup's 32 quartets into three contiguous
+            // 128-byte planes. Each nibble holds three bits of one code and a bit
+            // of the final code. Keep the fourth bit in a separate plane.
+            const int idx = b / 4 * 96 + (b % 4) * 8 + g;
+            dst[idx] = (codes[0] << 1) | (codes[3] & 0x11111111u);
+            dst[idx + 32] = (codes[1] << 1) | ((codes[3] >> 1) & 0x11111111u);
+            dst[idx + 64] = (codes[2] << 1) | ((codes[3] >> 2) & 0x11111111u);
+            dst[vocab * 192 + b * 8 + g] = fourth;
+        }
+        float v = sycl::fabs(float(d[b]));
+        float max = sycl::reduce_over_group(it.get_group(), sycl::isfinite(v) ? v : std::numeric_limits<float>::infinity(),
+                                            sycl::maximum<float>());
+        if (it.get_local_id(0) == 0) scales[b / threads] = max;
+    });
+    std::vector<float> peaks(blocks / threads);
+    q.memcpy(peaks.data(), scales, sizeof(float) * peaks.size()).wait_and_throw();
+    peak = 128.f * *std::max_element(peaks.begin(), peaks.end());
+    return std::isfinite(peak);
+}
+bool select(const void* weights, uint8_t* scratch, float peak, int rows, const void* xq, float* scores, sycl::queue& q) {
+    const auto found = q6_planar_registry().find(weights);
+    if (!scratch || !scores || !xq || rows < 1 || rows > 8 || found == q6_planar_registry().end() ||
+        !q.is_in_order() || !std::isfinite(peak) || peak < 0.f || reinterpret_cast<uintptr_t>(scratch) % alignof(Input))
+        return false;
+    const auto& packed = found->second;
+    if (packed.n_in != 2048 || packed.n_out != vocab) return false;
+    auto* tmp = reinterpret_cast<Input*>(scratch + high_bytes);
+    auto* guard = reinterpret_cast<float*>(tmp + 8 * 2);
+    auto* lower = guard + 8;
+    auto* saved = reinterpret_cast<Q81Block*>(scratch + saved_offset);
+    constexpr int stripes = 64;
+    static_assert(sizeof(Input) * 8 * 2 + sizeof(float) * (8 + 8 * stripes) <= saved_offset - high_bytes);
+    static_assert(saved_offset + 8 * 64 * sizeof(Q81Block) <= bytes);
+    // Preserve the exact input for a later copy_logits/window_logprobs call.
+    const Q81Block* x = static_cast<const Q81Block*>(xq);
+    q.memcpy(saved, x, size_t(rows) * 64 * sizeof(Q81Block));
+    VHead head{packed.ql, packed.qh, packed.sc, packed.d, scratch, vocab};
+    VWork b{x, tmp, guard, scores, lower};
+    prep(q, b, rows, peak);
+    auto run = [&]<int T>() {
+        score<T>(q, head, b);
+        anchor_score<(T >= 4), stripes>(q, head, b, T);
+        refine<(T >= 4), stripes>(q, head, b, T);
+    };
+    switch (rows) {
+    case 1:
+        run.template operator()<1>();
+        break;
+    case 2:
+        run.template operator()<2>();
+        break;
+    case 3:
+        run.template operator()<3>();
+        break;
+    case 4:
+        run.template operator()<4>();
+        break;
+    case 5:
+        run.template operator()<5>();
+        break;
+    case 6:
+        run.template operator()<6>();
+        break;
+    case 7:
+        run.template operator()<7>();
+        break;
+    case 8:
+        run.template operator()<8>();
+        break;
+    default:
+        return false;
+    }
+    return true;
+}
+} // namespace qwen4_greedy
 
 bool native_q8_0_packed_enabled() {
     static const bool enabled = [] {

@@ -382,6 +382,12 @@ private:
     HeadDemand classify_batch_head_demand(int S) const;
     uint64_t head_demand_greedy_ = 0, head_demand_sampled_ = 0, head_demand_mixed_ = 0;
     std::unique_ptr<strata::kernels::SyclBitplaneHead> vhead_bp_;
+    // Optional high planes for the resident Qwen4 planar Q6_K head.
+    // A graph with full scores must not restore a previous window's inputs.
+    uint8_t* greedy_head_ = nullptr;
+    float greedy_scale_ = 0.f;
+    bool filtered_q6_[9]{};
+    void pack_qwen4_greedy_head(size_t reserve_bytes);
     mutable bool vhead_logits_stale_ = false;
     mutable int vhead_last_t_ = 0;
     void materialize_vhead_logits() const;

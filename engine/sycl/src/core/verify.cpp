@@ -3,6 +3,7 @@
 #include "b60_layout_state.hpp"
 #include "b60_mtp_q8_cache.hpp"
 #include "../qwen4_bmg.hpp"
+#include "../kernels/qwen4_greedy_head.hpp"
 #include "../qwen4_hc.hpp"
 #include "../qwen4_hc_up_q6.hpp"
 #include "../qwen4_hc_down_q8.hpp"
@@ -654,6 +655,7 @@ Verifier::~Verifier() {
         }
         if (cs_) cs_->wait();
         vhead_bp_.reset();
+        if (greedy_head_) sycl::free(greedy_head_, *cs_);
         if (slot_hist_d_ != nullptr && cs_) { try { sycl::free(slot_hist_d_, *cs_); } catch (...) {} slot_hist_d_ = nullptr; }
         if (slot_hist_h_ != nullptr && cs_) { try { sycl::free(slot_hist_h_, *cs_); } catch (...) {} slot_hist_h_ = nullptr; }
         if (sh_cs_) sh_cs_->wait();
@@ -777,8 +779,45 @@ void Verifier::prepare_q4s_hc(size_t spare_bytes) {
 }
 #endif
 
+void Verifier::pack_qwen4_greedy_head(size_t reserve_bytes) {
+    // Honor either explicit bitplane setting, including disabling it.
+    if (std::getenv("STRATA_B70_VHEAD") || std::getenv("STRATA_B70_VHEAD_Q6") || vhead_bp_ ||
+        std::getenv("STRATA_LOGITS_DUMP") || std::getenv("STRATA_DBG_NAN")) return;
+    if (greedy_head_ || !cs_ || !cs_->is_in_order() || !all_resident_ ||
+        ep_on() || next_ || !qwen4_bmg::resident() ||
+        !strata::kqp_b70::enabled(cs_->get_device()) || !qwen4_bmg::verify(cs_->get_device()) || !head_ || !head_->loaded() || head_->type() != 14 || !g_ ||
+        g_->n_embd != 2048 || n_vocab_ != kernels::qwen4_greedy::vocab ||
+        !kernels::native_q6_k_is_planar(head_->weights()))
+        return;
+    constexpr size_t bytes = kernels::qwen4_greedy::bytes;
+    if (!kernels::qwen4_greedy::fits(device_free_bytes(), reserve_bytes)) return;
+    uint8_t* upper = nullptr;
+    try {
+        upper = sycl::aligned_alloc_device<uint8_t>(128, bytes, *cs_);
+    } catch (const std::bad_alloc&) {
+        return;
+    } catch (const sycl::exception& e) {
+        if (e.code() != sycl::errc::memory_allocation) throw;
+    }
+    if (!upper) return;
+    try {
+        if (!kernels::qwen4_greedy::prepare(head_->weights(), upper, greedy_scale_, *cs_)) {
+            sycl::free(upper, *cs_);
+            return;
+        }
+    } catch (...) {
+        cs_->wait();
+        sycl::free(upper, *cs_);
+        throw;
+    }
+    greedy_head_ = upper;
+    std::fprintf(stderr, "strata: Qwen4 full-vocabulary Q6 argmax upper bounds (%.1f MiB)\n",
+                 double(bytes) / (1024.0 * 1024.0));
+}
+
 void Verifier::pack_qwen4_decode_weights(size_t reserve_bytes) {
     if (!all_resident_ || !qwen4_bmg::verify(cs_->get_device())) return;
+    pack_qwen4_greedy_head(reserve_bytes);
     const char* shared_stream = std::getenv("STRATA_SH_STREAM");
     const bool want_moe = qwen4_bmg::moe() && (!shared_stream || shared_stream[0] == '0');
     const bool want_gdn = qwen4_bmg::dense_gdn();
@@ -2711,7 +2750,20 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 if (use_vhead_bp) {
                     vhead_bp_->argmax(xq_, T, m_out_, cs);
                 } else {
-                    native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                    // A sampled or penalized request gets full logits after replay.
+                    // The captured greedy argmax never depends on sampler state.
+                    const bool filtered = greedy_head_ && T <= 8 && !batch_rec_ && !prof_on_ &&
+                        qwen4_greedy::select(head_->weights(), greedy_head_, greedy_scale_, T, xq_, head_logits_, *cs);
+                    if (T <= 8 && !batch_rec_) filtered_q6_[T] = filtered;
+                    if (filtered && multi_block_head_ops()) {
+                        // Split the 248,320-way greedy pick over the existing zeroed
+                        // scratch. Sampling with penalties still gets full logits.
+                        argmax_rows(head_logits_, T, int(n_vocab_), arg_scratch_, m_out_, cs);
+                        stamp(g.n_layers, 1, 0);
+                        return true;
+                    }
+                    if (!filtered)
+                        native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
                 }
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();
@@ -3939,7 +3991,8 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
         return next_ == nullptr || next_->run(T, tokens, pos0, pool, next_user_, out, err);
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (vhead_bp_ && vhead_bp_->ready() && std::getenv("STRATA_LOGITS_DUMP") == nullptr && std::getenv("STRATA_DBG_NAN") == nullptr) {
+    if ((T <= 8 && filtered_q6_[T]) ||
+        (vhead_bp_ && vhead_bp_->ready() && !std::getenv("STRATA_LOGITS_DUMP") && !std::getenv("STRATA_DBG_NAN"))) {
         vhead_logits_stale_ = true;
         vhead_last_t_ = T;
     } else {
@@ -5540,7 +5593,10 @@ catch (sycl::exception const &exc) {
 
 void Verifier::materialize_vhead_logits() const {
     if (!vhead_logits_stale_ || !head_ || !head_->loaded() || vhead_last_t_ <= 0 || !g_ || !cs_) return;
-    strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_, head_logits_,
+    const void* input = xq_;
+    if (greedy_head_ && vhead_last_t_ <= 8 && filtered_q6_[vhead_last_t_])
+        input = greedy_head_ + kernels::qwen4_greedy::saved_offset;
+    strata::kernels::native_mmvq(head_->type(), head_->weights(), input, head_logits_,
                                  (int) g_->n_embd, (int) n_vocab_, vhead_last_t_, cs_);
     vhead_logits_stale_ = false;
 }
@@ -5907,7 +5963,8 @@ bool Verifier::pl_finish(int32_t *out, std::string &err) try {
     if (le_ < g.n_layers) return true;   // an earlier stage: the hand-off is written
     const int T = fl_T_;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (vhead_bp_ && vhead_bp_->ready() && std::getenv("STRATA_LOGITS_DUMP") == nullptr && std::getenv("STRATA_DBG_NAN") == nullptr) {
+    if ((T <= 8 && filtered_q6_[T]) ||
+        (vhead_bp_ && vhead_bp_->ready() && !std::getenv("STRATA_LOGITS_DUMP") && !std::getenv("STRATA_DBG_NAN"))) {
         vhead_logits_stale_ = true;
         vhead_last_t_ = T;
     } else {
