@@ -1744,7 +1744,7 @@ bool Prefill::init(const core::WeightTable &wt, const core::ModelGeometry &g,
                    core::SessionState &ss, core::ExpertSource *src,
                    const core::ExpertCache *cache, const int32_t *host_res,
                    int64_t chunk, void *stream, std::string &err, void *borrow,
-                   uint64_t borrow_bytes, bool borrow_spill) try {
+                   uint64_t borrow_bytes, bool borrow_spill, int64_t /*kv_stage_cells*/) try {
     if (borrow_spill) {
         err = "prefill: a hybrid borrowed/owned layout (--prefill-head-alias) is not in the SYCL port";
         return false;
@@ -2245,7 +2245,7 @@ int Prefill::pp_stg_used_hi() const {
 }
 
 bool Prefill::relayout(int64_t chunk, void *borrow, uint64_t borrow_bytes,
-                       std::string &err, int64_t /*tail*/) try {
+                       std::string &err, int64_t /*tail*/, int64_t /*kv_stage_cells*/) try {
     Impl& m = *impl_;
     if (!m.borrowed || borrow == nullptr || chunk <= 0 || chunk > m.T_max) {
         err = "prefill: relayout needs borrowed buffers and a chunk of at most " + std::to_string(m.T_max);
@@ -2940,9 +2940,10 @@ void Prefill::set_ring_budget(int slots, int64_t small_max) {
 double Prefill::pinned_share() { return g_pinned_share; }
 int64_t Prefill::stream_all_min_tokens() { return stream_all_min(); }
 
-uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk, bool src, int64_t /*tail*/) {
+uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk, bool src, int64_t /*tail*/, int64_t /*kv_stage_cells*/) {
     return bytes_needed_impl(g, ss, chunk, false, src);
 }
+int64_t Prefill::kv_stage_cells() const { return 0; }
 // The shared header (include/strata/prefill/prefill.hpp) carries the lent layout's MMQ tail (loan_rules.hpp) and the card's expert share for the
 // switch-point rule. The SYCL engine has no tail buffers (no MMQ), so these members answer "no tail" (-1, room for any chunk) and the parameters
 // are accepted and ignored; the interface is kept in step with the header, the layouts behave as before the tail existed.
@@ -2959,7 +2960,8 @@ uint64_t Prefill::bytes_needed_owned(const core::ModelGeometry& g, const core::S
 }
 
 uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                    bool owned_pages, bool src, int64_t /*tail*/, bool /*compact*/) {
+                                    bool owned_pages, bool src, int64_t /*tail*/, bool /*compact*/,
+                                    int64_t /*kv_stage_cells*/) {
     // the same allocation sequence as `init`, counted
     const size_t T = (size_t) chunk;
     bool ok = true;
