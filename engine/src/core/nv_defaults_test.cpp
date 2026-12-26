@@ -211,7 +211,7 @@ int main() {
         unset("STRATA_SM70_PERF");
     }
     // #6747: every architecture's default table against the window limits of the build.  STRATA_GDN_SPLIT=1 (the sm_70 table) holds
-    // kVerifyMaxT rows and has no batched commit; the 8-row build's default lookup window is 12.  The pair ended the V100 engine on the first
+    // kVerifyMaxT rows a thread; the 8-row build's default lookup window is 12.  The pair ended the V100 engine on the first
     // request ("gdn_step_norm_multi: invalid arguments").  For every raw compute capability, card size, STRATA_DEFAULTS and build width,
     // the settled configuration (table + lookup default + gdn_split_window_fix) must not pair the split with a wider window.
     {

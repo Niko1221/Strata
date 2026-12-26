@@ -712,8 +712,9 @@ int main(int argc, char** argv) {
 
     // ================= 6. the layer-batched commit (engine-latency), bitwise against the per-layer calls =================
     // gdn_commit_layers runs every layer's conv-history commit and state commit in one launch each; the per-layer loop
-    // (gdn_conv_commit + gdn_step_norm_multi with n_keep, no outputs) is the reference.  Several layers with their own
-    // state, rows and gate/beta; n_keep 1..T; memcmp on the whole state arena (states and conv histories).
+    // (gdn_conv_commit + gdn_step_norm_multi with n_keep, no outputs) is the reference: the state-only kernel, or the
+    // split's state replay under STRATA_GDN_SPLIT=1 (gdn_parity_split).  Several layers with their own state, rows and
+    // gate/beta; n_keep 1..T; memcmp on the whole state arena (states and conv histories).
     {
         const int qk = S * h_k, C = 2 * qk + S * h_v, L = 5, MT = strata::kernels::kVerifyMaxT;
         const int64_t conv_off = (int64_t) S * h_v * S, stride = conv_off + (int64_t) C * 3;
@@ -769,8 +770,13 @@ int main(int argc, char** argv) {
         if (launched)
             std::printf("  %-42s %s (%d cases, %d layers)\n", "gdn_commit_layers == per-layer commit", lb_bad ? "*** NO ***" : "bitwise",
                         lb_n, L);
-        else
-            std::printf("  %-42s skipped (the per-layer commit is not the state-only kernel here)\n", "gdn_commit_layers");
+        else {
+            // only on request: a batch that is quietly off costs two launches a layer and window
+            const char *cs = std::getenv("STRATA_GDN_COMMIT_SPLIT"), *dbg = std::getenv("STRATA_DBG_GDN");
+            const bool asked = (cs && cs[0] == '0') || (dbg && dbg[0] == '1');
+            std::printf("  %-42s %s\n", "gdn_commit_layers", asked ? "skipped (the environment asks for the per-layer commit)" : "*** NOT LAUNCHED ***");
+            lb_bad += !asked;
+        }
         bad += lb_bad;
     }
 

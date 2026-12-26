@@ -1180,7 +1180,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(gdn_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME gdn_parity COMMAND gdn_parity --selftest)
   # #3948: the same checks through the 4-blocks-a-head GDN step (the default on gfx1151), whose output-norm kernel writes the
-  # STRATA_QFUSE q8_1 image on its own
+  # STRATA_QFUSE q8_1 image on its own and whose per-layer commit is another kernel than the one gdn_commit_layers batches
   add_test(NAME gdn_parity_split COMMAND gdn_parity --selftest)
   set_tests_properties(gdn_parity_split PROPERTIES ENVIRONMENT "STRATA_GDN_SPLIT=1")
 
