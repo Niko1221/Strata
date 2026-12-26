@@ -520,7 +520,7 @@ inline int cli_option_arity(const std::string& a) noexcept {
         a == "--max-context" || a == "--split-layer" || a == "--kv" || a == "--kv-swa" ||
         a == "--elastic" || a == "--kv-init" || a == "--parallel" || a == "--batch" ||
         a == "--prefill-chunk" || a == "--host-selector" || a == "--cpu-ffn" ||
-        a == "--suffix" || a == "--draft-k" || a == "--prefill-fp8" ||
+        a == "--suffix" || a == "--swa-checkpoints" || a == "--draft-k" || a == "--prefill-fp8" ||
         a == "--max-tokens" || a == "--temp" || a == "--top-k" || a == "--top-p" ||
         a == "--min-p" || a == "--seed" || a == "--ids" || a == "--jobs" ||
         a == "--jobs-out" || a == "--bench-batch" ||
@@ -921,6 +921,88 @@ inline const char* validate_explicit_continuation(int pos0, int64_t end64, int m
         }
     }
     return nullptr;
+}
+
+// Longest matching prefix covered by a saved SWA ring checkpoint spanning [swa_start, ckpt_pos).
+// Returns 0 if the checkpoint is invalid, KV is corrupted, or the matched prefix's required
+// SWA window [lcp + 1 - target_sw_win, lcp) is not fully covered by [swa_start, ckpt_pos).
+inline int match_swa_checkpoint_prefix(bool valid, bool kv_corrupted,
+                                       int ckpt_pos, int64_t swa_start, int kv_valid_end,
+                                       const std::vector<int32_t>& ckpt_tokens,
+                                       const std::vector<int32_t>& next_ids,
+                                       int target_sw_win) noexcept {
+    if (!valid || kv_corrupted || ckpt_pos <= 0 || ckpt_pos > kv_valid_end ||
+        target_sw_win <= 0 || next_ids.size() <= 1u) {
+        return 0;
+    }
+    const int lim = static_cast<int>(std::min<std::size_t>(
+        next_ids.size() - 1u,
+        std::min<std::size_t>(static_cast<std::size_t>(ckpt_pos), ckpt_tokens.size())));
+    int lcp = 0;
+    while (lcp < lim && ckpt_tokens[static_cast<std::size_t>(lcp)] == next_ids[static_cast<std::size_t>(lcp)]) {
+        ++lcp;
+    }
+    if (lcp <= 0) return 0;
+    const int64_t earliest = std::max<int64_t>(
+        0, static_cast<int64_t>(lcp) + 1 - static_cast<int64_t>(target_sw_win));
+    if (earliest < swa_start) return 0;
+    return lcp;
+}
+
+// Update a checkpoint's valid end when a KV write starts at write_pos.
+// Returns true if the checkpoint remains usable (possibly trimmed to write_pos),
+// or false if the write invalidates the checkpoint's SWA coverage.
+inline bool trim_swa_checkpoint_bounds(int& ckpt_pos, int64_t swa_start,
+                                       int write_pos, int target_sw_win) noexcept {
+    if (write_pos >= ckpt_pos) return true;
+    if (write_pos <= 0 || target_sw_win <= 0) return false;
+    const int64_t earliest = std::max<int64_t>(
+        0, static_cast<int64_t>(write_pos) + 1 - static_cast<int64_t>(target_sw_win));
+    if (earliest < swa_start) return false;
+    ckpt_pos = write_pos;
+    return true;
+}
+
+// Compute contiguous modulo-ring copy spans [slot0, slot0 + first_n) and [0, second_n).
+// Returns false if n <= 0, ring_cap <= 0, n > ring_cap, or start < 0.
+inline bool compute_ring_wrap_spans(int64_t start, int n, int ring_cap,
+                                    int& slot0, int& first_n, int& second_n) noexcept {
+    if (start < 0 || n <= 0 || ring_cap <= 0 || n > ring_cap) {
+        slot0 = 0;
+        first_n = 0;
+        second_n = 0;
+        return false;
+    }
+    slot0 = static_cast<int>(start % ring_cap);
+    first_n = std::min(n, ring_cap - slot0);
+    second_n = n - first_n;
+    return true;
+}
+
+// Validate a checkpoint restore slice [swa_start, lcp) against ring capacity and host buffer size.
+inline bool validate_ring_restore_bounds(int64_t swa_start, int lcp, int ring_cap,
+                                         std::size_t row_bytes, std::size_t host_bytes,
+                                         int& out_restore_n) noexcept {
+    out_restore_n = 0;
+    if (swa_start < 0 || lcp <= swa_start || ring_cap <= 0 || row_bytes == 0) return false;
+    const int64_t n64 = static_cast<int64_t>(lcp) - swa_start;
+    if (n64 <= 0 || n64 > static_cast<int64_t>(ring_cap)) return false;
+    const std::size_t n = static_cast<std::size_t>(n64);
+    if (n > host_bytes / row_bytes) return false;
+    out_restore_n = static_cast<int>(n64);
+    return true;
+}
+
+// Decide whether a matching ckpt_latest should be promoted into ckpt_shared:
+//   0 = do not promote
+//   1 = move ckpt_latest into ckpt_shared (exact full match; no rows truncated)
+//   2 = copy ckpt_latest into ckpt_shared and trim only ckpt_shared to lcp_latest,
+//       keeping the longer ckpt_latest intact in its own slot.
+inline int plan_swa_checkpoint_promotion(bool shared_valid, int shared_pos,
+                                         int latest_pos, int lcp_shared, int lcp_latest) noexcept {
+    if (lcp_latest <= 0 || lcp_latest < lcp_shared) return 0;
+    if (shared_valid && lcp_latest <= shared_pos && lcp_shared > 0) return 0;
+    return (lcp_latest < latest_pos) ? 2 : 1;
 }
 
 } // namespace strata::glimmer

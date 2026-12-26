@@ -1529,7 +1529,7 @@ void print_usage() {
               << "                 [--kv-swa auto|fp16|q8_0] [--elastic 0|1] [--kv-init N]\n"
               << "                 [--parallel|--batch N] [--prefill-chunk N]\n"
               << "                 [--host-selector auto|0|1] [--cpu-ffn auto|N] [--suffix auto|0|1]\n"
-              << "                 [--draft-k 4|7|8|15] [--prefill-fp8 auto|0|1]\n"
+              << "                 [--swa-checkpoints 0|1] [--draft-k 4|7|8|15] [--prefill-fp8 auto|0|1]\n"
               << "                 [--vision-mode auto|cpu|gpu] [--mmproj-ram 0|1]\n"
               << "                 [--kv-spill-dir DIR] [--fast-exp2] [--no-tc16]\n"
               << "                 [--profile-ops] [--profile]\n"
@@ -1659,6 +1659,12 @@ int main(int argc, char** argv) {
                 const std::string v = argv[++i];
                 if (!parse_tri_mode(v, opts.suffix_mode)) {
                     std::cerr << "Unknown --suffix value: " << v << " (expected auto, 0, or 1)\n";
+                    return 2;
+                }
+            } else if (a == "--swa-checkpoints" && i + 1 < argc) {
+                const std::string v = argv[++i];
+                if (!parse_strict_bool(v, opts.swa_checkpoints)) {
+                    std::cerr << "Unknown --swa-checkpoints value: " << v << " (expected 0/1/off/on/false/true)\n";
                     return 2;
                 }
             } else if (a == "--draft-k" && i + 1 < argc) {

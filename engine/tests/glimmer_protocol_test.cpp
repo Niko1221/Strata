@@ -188,6 +188,7 @@ void test_cli_option_arity() {
     assert(cli_option_arity("--vision-mode") == 1);
     assert(cli_option_arity("--draft-k") == 1);
     assert(cli_option_arity("--bench-batch") == 1);
+    assert(cli_option_arity("--swa-checkpoints") == 1);
     assert(cli_option_arity("--serve") == 0);
     assert(cli_option_arity("--serve-stdio") == 0);
     assert(cli_option_arity("--fast-exp2") == 0);

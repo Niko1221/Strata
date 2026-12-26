@@ -197,6 +197,94 @@ void test_dflash_rollback_and_swa_ring_policy() {
     std::printf("[PASS] test_dflash_rollback_and_swa_ring_policy\n");
 }
 
+void test_swa_checkpoint_bounds_and_seam_trim() {
+    constexpr int kSw = 2048;
+    constexpr int kSlack = 128;
+    constexpr int kPrefix = 16065;
+    std::vector<int32_t> ckpt_toks(static_cast<size_t>(kPrefix));
+    for (int i = 0; i < kPrefix; ++i) ckpt_toks[static_cast<size_t>(i)] = (i % 997) + 1;
+
+    const int64_t swa_start = kPrefix - (kSw + kSlack); // 13889
+    std::vector<int32_t> sibling = ckpt_toks;
+    sibling.push_back(7777);
+
+    // Exact match recovers full prefix.
+    CHECK(match_swa_checkpoint_prefix(true, false, kPrefix, swa_start, kPrefix + 5000,
+                                      ckpt_toks, sibling, kSw) == kPrefix,
+          "exact sibling prompt must match full checkpoint prefix");
+
+    // Corrupted KV or invalid checkpoint must return 0.
+    CHECK(match_swa_checkpoint_prefix(true, true, kPrefix, swa_start, kPrefix + 5000,
+                                      ckpt_toks, sibling, kSw) == 0,
+          "corrupted KV must disable checkpoint reuse");
+    CHECK(match_swa_checkpoint_prefix(false, false, kPrefix, swa_start, kPrefix + 5000,
+                                      ckpt_toks, sibling, kSw) == 0,
+          "invalid checkpoint must return 0");
+
+    // Minor token-seam shift (-3 tokens inside 128-token slack) still has full 2048-token SWA coverage.
+    std::vector<int32_t> seam = ckpt_toks;
+    seam[kPrefix - 3] = 99999;
+    seam.push_back(8888);
+    CHECK(match_swa_checkpoint_prefix(true, false, kPrefix, swa_start, kPrefix + 5000,
+                                      ckpt_toks, seam, kSw) == kPrefix - 3,
+          "3-token seam shift within slack must match at kPrefix - 3");
+
+    // Divergence deeper than slack (earliest < swa_start) must safely return 0.
+    std::vector<int32_t> deep_div = ckpt_toks;
+    deep_div[kPrefix - 200] = 99999;
+    CHECK(match_swa_checkpoint_prefix(true, false, kPrefix, swa_start, kPrefix + 5000,
+                                      ckpt_toks, deep_div, kSw) == 0,
+          "divergence past slack must reject checkpoint");
+
+    // Trimming bounds on write_pos:
+    int pos = kPrefix;
+    CHECK(trim_swa_checkpoint_bounds(pos, swa_start, kPrefix + 100, kSw) && pos == kPrefix,
+          "write past ckpt_pos leaves checkpoint untouched");
+    CHECK(trim_swa_checkpoint_bounds(pos, swa_start, kPrefix - 3, kSw) && pos == kPrefix - 3,
+          "write at seam within slack trims ckpt_pos safely");
+    CHECK(!trim_swa_checkpoint_bounds(pos, swa_start, kPrefix - 200, kSw),
+          "write before slack invalidates checkpoint");
+
+    // ckpt_pos > kv_valid_end must be rejected.
+    CHECK(match_swa_checkpoint_prefix(true, false, kPrefix, swa_start, kPrefix - 1,
+                                      ckpt_toks, sibling, kSw) == 0,
+          "ckpt_pos past kv_valid_end must return 0");
+
+    // Modulo-ring wrap spans: non-wrap, wrap, full-ring, and invalid inputs.
+    int s0 = 0, n1 = 0, n2 = 0;
+    CHECK(compute_ring_wrap_spans(100, 500, 4096, s0, n1, n2) && s0 == 100 && n1 == 500 && n2 == 0,
+          "non-wrapping ring slice");
+    CHECK(compute_ring_wrap_spans(3900, 500, 4096, s0, n1, n2) && s0 == 3900 && n1 == 196 && n2 == 304,
+          "wrapping ring slice");
+    CHECK(compute_ring_wrap_spans(4096, 4096, 4096, s0, n1, n2) && s0 == 0 && n1 == 4096 && n2 == 0,
+          "full-ring slice");
+    CHECK(!compute_ring_wrap_spans(0, 0, 4096, s0, n1, n2), "zero-length slice rejected");
+    CHECK(!compute_ring_wrap_spans(0, 4097, 4096, s0, n1, n2), "oversized slice rejected");
+    CHECK(!compute_ring_wrap_spans(-1, 10, 4096, s0, n1, n2), "negative start rejected");
+
+    // Restore bounds validation: exact row count (lcp - swa_start), ring_cap ceiling, and host buffer size.
+    int rn = 0;
+    CHECK(validate_ring_restore_bounds(swa_start, kPrefix - 3, 4096, 1024,
+                                       static_cast<size_t>(kPrefix - 3 - swa_start) * 1024, rn) &&
+          rn == (kPrefix - 3 - swa_start),
+          "restore must copy exactly lcp - swa_start rows");
+    CHECK(!validate_ring_restore_bounds(1000, 1000 + 4097, 4096, 1024, 5000ull * 1024ull, rn),
+          "restore_n > ring_cap must be rejected");
+    CHECK(!validate_ring_restore_bounds(swa_start, kPrefix, 4096, 1024,
+                                        static_cast<size_t>(kPrefix - swa_start) * 1024 - 1, rn),
+          "restore_n * row_bytes > host_buf.size() must be rejected");
+
+    // 2-slot promotion policy: exact match moves (1), seam match copies+trims without losing latest (2).
+    CHECK(plan_swa_checkpoint_promotion(false, 0, kPrefix, 0, kPrefix) == 1,
+          "exact match promotes by move");
+    CHECK(plan_swa_checkpoint_promotion(false, 0, kPrefix, 0, kPrefix - 3) == 2,
+          "seam match promotes by copy+trim so longer latest stays intact");
+    CHECK(plan_swa_checkpoint_promotion(true, kPrefix, kPrefix + 100, kPrefix, kPrefix) == 0,
+          "when shared already matches equally deep, do not overwrite");
+
+    std::printf("[PASS] test_swa_checkpoint_bounds_and_seam_trim\n");
+}
+
 } // namespace
 
 int main() {
@@ -204,6 +292,7 @@ int main() {
     test_image_hash_and_bf16();
     test_multimodal_plan_and_prefix_reuse();
     test_dflash_rollback_and_swa_ring_policy();
+    test_swa_checkpoint_bounds_and_seam_trim();
     if (g_fails > 0) {
         std::fprintf(stderr, "glimmer_protocol_tests FAILED (%d failures)\n", g_fails);
         return 1;
