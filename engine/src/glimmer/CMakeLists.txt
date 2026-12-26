@@ -309,6 +309,9 @@ if(STRATA_ENABLE_SYCL)
     sycl/glimmer_sycl_kquant.dp.cpp
     sycl/glimmer_sycl_xmx_esimd.dp.cpp
     sycl/glimmer_sycl_bitplane_esimd.dp.cpp
+    sycl/w3/xe2_kv_q4_0_attn.dp.cpp
+    sycl/w3/xe2_kvpack.dp.cpp
+    sycl/glimmer_sycl_w3_bridge.dp.cpp
     sycl/glimmer_sycl_engine.dp.cpp
   )
   set_source_files_properties(${_glimmer_sycl_srcs} PROPERTIES
@@ -317,6 +320,7 @@ if(STRATA_ENABLE_SYCL)
 
   set(_glimmer_sycl_includes
     ${CMAKE_CURRENT_SOURCE_DIR}/sycl
+    ${CMAKE_CURRENT_SOURCE_DIR}/sycl/w3
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${_glimmer_engine_root}/third_party/stb
     ${_glimmer_engine_root}/include
@@ -366,6 +370,9 @@ if(STRATA_ENABLE_SYCL)
       sycl/glimmer_sycl_kquant.dp.cpp
       sycl/glimmer_sycl_xmx_esimd.dp.cpp
       sycl/glimmer_sycl_bitplane_esimd.dp.cpp
+      sycl/w3/xe2_kv_q4_0_attn.dp.cpp
+      sycl/w3/xe2_kvpack.dp.cpp
+      sycl/glimmer_sycl_w3_bridge.dp.cpp
     )
     set_source_files_properties(sycl/glimmer_sycl_tests.dp.cpp PROPERTIES
       COMPILE_OPTIONS "${_glimmer_sycl_compile};${_glimmer_sycl_fp};-Wno-unused-parameter;-Wno-unused-variable;-Wno-deprecated-declarations"
