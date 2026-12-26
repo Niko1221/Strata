@@ -697,11 +697,25 @@ void Engine::moe_layer(int lid, int Tn) {
         uint8_t* f1h = rf1_ring_pf_h[pfslot];
         uint8_t* f2h = rf2_ring_pf_h[pfslot];
 
-        std::vector<std::vector<int32_t>> byexp(512);
-        for (int t = 0; t < Tn; ++t) for (int j = 0; j < 10; ++j) byexp[idx_h[static_cast<size_t>(t) * 10 + j]].push_back(t * 10 + j);
+        // Flat CSR counting-sort by expert id (eliminates 512 per-layer heap vectors while preserving exact (t,j) order)
+        int exp_cnt[512] = {};
+        const int ntot_pf = Tn * 10;
+        for (int p = 0; p < ntot_pf; ++p) ++exp_cnt[idx_h[p]];
+        int exp_off[513];
+        exp_off[0] = 0;
+        for (int e = 0; e < 512; ++e) exp_off[e + 1] = exp_off[e] + exp_cnt[e];
+        int exp_cur[512];
+        std::memcpy(exp_cur, exp_off, 512 * sizeof(int));
+        std::vector<int32_t> byexp_flat(static_cast<size_t>(ntot_pf));
+        for (int p = 0; p < ntot_pf; ++p) {
+            const int e = idx_h[p];
+            byexp_flat[static_cast<size_t>(exp_cur[e]++)] = p;
+        }
         std::vector<int> res, mis;
+        res.reserve(512);
+        mis.reserve(512);
         for (int e = 0; e < 512; ++e) {
-            if (byexp[e].empty()) continue;
+            if (exp_cnt[e] == 0) continue;
             const int ei = slot * 512 + e;
             if (exp_dev[ei]) { res.push_back(e); touch_vram_expert(ei); }
             else { mis.push_back(e); if (Tn <= 8) record_miss_expert(ei); }
@@ -751,10 +765,12 @@ void Engine::moe_layer(int lid, int Tn) {
                     r_stage[r].push_back({sl, en});
                 }
                 const int row0 = Rall;
-                const int R = static_cast<int>(byexp[e].size());
+                const int R = exp_cnt[e];
                 const uint8_t f1 = is_gguf ? 0 : (((en->flags & 1) && en->w1_code != C_MXFP4) ? 1 : 0);
                 const uint8_t f2 = is_gguf ? 0 : (((en->flags & 2) && en->w2_code != C_MXFP4) ? 1 : 0);
-                for (int p : byexp[e]) {
+                const int eb = exp_off[e], ee = exp_off[e + 1];
+                for (int bi = eb; bi < ee; ++bi) {
+                    const int p = byexp_flat[static_cast<size_t>(bi)];
                     rh[Rall] = p / 10;
                     ph[Rall] = p;
                     f1h[Rall] = f1;

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <deque>
+#include <exception>
 #include <iostream>
 #include <memory>
 #include <random>
@@ -123,6 +124,175 @@ void ckpt_restore_slot(Engine& e, int s, const Ckpt& c) {
     e.q.wait();
     st.past = static_cast<int>(c.toks.size());
     if (s == e.bound_slot) e.past = st.past;
+}
+
+// Opt-in 2-stage micro-batch pipelined prefill for dual-GPU SYCL (NCSY_PIPE_PP=1).
+// Default is OFF to preserve the existing serial path until validated by ABBA measurements.
+bool pipe_pp_enabled() {
+    static const bool on = []() {
+        const char* v = std::getenv("NCSY_PIPE_PP");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+int choose_pipe_chunk(int rem, int max_ch) {
+    static const int env_ch = []() {
+        const char* v = std::getenv("NCSY_PIPE_CHUNK");
+        return v ? std::atoi(v) : 0;
+    }();
+    if (env_ch > 0) return std::max(64, std::min(env_ch, max_ch));
+    if (rem >= 8192) return std::min(max_ch, 2048);
+    if (rem >= 4096) return std::min(max_ch, 1024);
+    if (rem >= 1536) return std::min(max_ch, 512);
+    return std::min(max_ch, 256);
+}
+
+// Double-buffered pinned USM host staging for GPU0 -> GPU1 activation handoff (falls back to pageable vector).
+struct PinnedStageBuf {
+    sycl::queue* owner_q = nullptr;
+    size_t elems = 0;
+    float* p[2] = {nullptr, nullptr};
+    std::vector<float> fb[2];
+
+    void init(sycl::queue& q, size_t n_elems, int n_slots = 2) {
+        release();
+        owner_q = &q;
+        elems = n_elems;
+        for (int i = 0; i < n_slots && i < 2; ++i) {
+            try {
+                p[i] = sycl::malloc_host<float>(n_elems, q);
+            } catch (...) {
+                p[i] = nullptr;
+            }
+            if (!p[i]) fb[i].resize(n_elems);
+        }
+    }
+    void release() {
+        for (int i = 0; i < 2; ++i) {
+            if (p[i] && owner_q) {
+                try { sycl::free(p[i], *owner_q); } catch (...) {}
+            }
+            p[i] = nullptr;
+            fb[i].clear();
+        }
+        owner_q = nullptr;
+        elems = 0;
+    }
+    ~PinnedStageBuf() { release(); }
+    float* data(int slot = 0) { return p[slot] ? p[slot] : fb[slot].data(); }
+};
+
+// Runs causal prefill chunks [done..n) across GPU0 (producer / main thread) and GPU1 (consumer / worker thread)
+// overlapped via a 2-slot pinned ring buffer. Both GPUs finish in lockstep at the exact same token count.
+void prefill_dual_pipelined(
+    Engine& e0,
+    Engine& e1,
+    PinnedStageBuf& stage,
+    const std::vector<int32_t>& ids,
+    int n,
+    int done_start,
+    int& next_cp,
+    bool prefix_cache,
+    const std::function<bool()>& should_stop,
+    const std::function<std::unique_ptr<Ckpt>(int done_after)>& on_ckpt0,
+    const std::function<void(int chunk_start, int chunk_len, bool last, std::unique_ptr<Ckpt> ck0)>& on_chunk_done) {
+    struct PipeItem {
+        bool ready = false;
+        int start = 0;
+        int len = 0;
+        bool last = false;
+        std::unique_ptr<Ckpt> ck0;
+    };
+    PipeItem ring[2];
+    std::mutex mu;
+    std::condition_variable cv;
+    bool prod_done = false;
+    bool cons_failed = false;
+    std::exception_ptr cons_err;
+
+    std::thread worker([&]() {
+        try {
+            int slot = 0;
+            for (;;) {
+                int start = 0, len = 0;
+                bool last = false;
+                std::unique_ptr<Ckpt> ck0;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [&]() { return ring[slot].ready || prod_done; });
+                    if (!ring[slot].ready && prod_done) break;
+                    start = ring[slot].start;
+                    len = ring[slot].len;
+                    last = ring[slot].last;
+                    ck0 = std::move(ring[slot].ck0);
+                }
+                e1.forward_stage1(stage.data(slot), len, nullptr, last ? 1 : 0, last);
+                if (len <= 8 || last) e1.sync();
+                on_chunk_done(start, len, last, std::move(ck0));
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    ring[slot].ready = false;
+                }
+                cv.notify_all();
+                slot ^= 1;
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(mu);
+            cons_err = std::current_exception();
+            cons_failed = true;
+            cv.notify_all();
+        }
+    });
+
+    const int max_ch = std::min(e0.CH, e1.CH);
+    const int micro_ch = choose_pipe_chunk(n - done_start, max_ch);
+    int cur_done = done_start;
+    int slot = 0;
+    std::exception_ptr prod_err;
+    try {
+        while (cur_done < n) {
+            if (should_stop && should_stop()) break;
+            int c = std::min(micro_ch, n - cur_done);
+            if (prefix_cache) {
+                const int to4k = next_cp - cur_done;
+                if (to4k > 0 && to4k < c) c = to4k;
+            }
+            const bool last = (cur_done + c == n);
+            const bool want_cp = prefix_cache && !last && (cur_done + c >= next_cp);
+            if (want_cp) next_cp = ((cur_done + c) / 4096 + 1) * 4096;
+
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&]() { return !ring[slot].ready || cons_failed; });
+                if (cons_failed) break;
+            }
+            e0.forward_stage0(ids.data() + cur_done, c, stage.data(slot));
+            std::unique_ptr<Ckpt> ck0;
+            if (want_cp && on_ckpt0) ck0 = on_ckpt0(cur_done + c);
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                ring[slot].start = cur_done;
+                ring[slot].len = c;
+                ring[slot].last = last;
+                ring[slot].ck0 = std::move(ck0);
+                ring[slot].ready = true;
+            }
+            cv.notify_all();
+            cur_done += c;
+            slot ^= 1;
+        }
+    } catch (...) {
+        prod_err = std::current_exception();
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        prod_done = true;
+    }
+    cv.notify_all();
+    worker.join();
+    if (prod_err) std::rethrow_exception(prod_err);
+    if (cons_err) std::rethrow_exception(cons_err);
 }
 
 size_t lcp(const std::vector<int>& a, const std::vector<int>& b, size_t lim) {
@@ -648,7 +818,13 @@ int run_serve_dual(Engine& e0, Engine& e1, const ServeOpts& so) {
         ckpt_save(e1, d.c1, false);
         ckpts.push_back(std::move(d));
     };
-    std::vector<float> h_stage(static_cast<size_t>(std::max(e0.CH, e1.CH)) * 3 * e0.D);
+    const bool pipe_pp = pipe_pp_enabled();
+    PinnedStageBuf h_stage;
+    h_stage.init(e0.q, static_cast<size_t>(std::max(e0.CH, e1.CH)) * 3 * e0.D, pipe_pp ? 2 : 1);
+    if (pipe_pp) {
+        std::fprintf(stderr, "[ncsy] pipelined dual-GPU prefill enabled (NCSY_PIPE_PP=1, pinned=%d)\n", h_stage.p[0] ? 1 : 0);
+        std::fflush(stderr);
+    }
     std::string line;
     while (std::getline(std::cin, line)) {
         if (line == "QUIT" || line == "EXIT") break;
@@ -690,17 +866,52 @@ int run_serve_dual(Engine& e0, Engine& e1, const ServeOpts& so) {
         const double t0 = now_s();
         int done = reused;
         int next_cp = ((done / 4096) + 1) * 4096;
-        while (done < n) {
-            const int c = std::min(e0.CH, n - done);
-            const bool last = (done + c == n);
-            e0.forward_stage0(ids.data() + done, c, h_stage.data());
-            e1.forward_stage1(h_stage.data(), c, nullptr, last ? 1 : 0, last);
-            live.insert(live.end(), ids.begin() + done, ids.begin() + done + c);
-            done += c;
-            if (!last && done >= next_cp) { add_ckpt(); next_cp = ((done / 4096) + 1) * 4096; }
-            const double ms = (now_s() - t0) * 1000.0;
-            std::printf("PP %d %d %.2f %.2f\n", done, n, ms, ms > 0 ? (done - reused) * 1000.0 / ms : 0.0);
-            std::fflush(stdout);
+        if (pipe_pp && (n - done) > 256) {
+            prefill_dual_pipelined(
+                e0, e1, h_stage, ids, n, done, next_cp, so.prefix_cache,
+                nullptr,
+                [&](int done_after) {
+                    auto ck = std::make_unique<Ckpt>();
+                    ck->toks.assign(ids.begin(), ids.begin() + static_cast<ptrdiff_t>(done_after));
+                    ckpt_save(e0, *ck, false);
+                    return ck;
+                },
+                [&](int chunk_start, int chunk_len, bool /*last*/, std::unique_ptr<Ckpt> ck0) {
+                    live.insert(live.end(), ids.begin() + chunk_start, ids.begin() + chunk_start + chunk_len);
+                    done = chunk_start + chunk_len;
+                    if (ck0 && so.prefix_cache) {
+                        bool exists = false;
+                        for (auto& d : ckpts) if (d.c0.toks.size() == ck0->toks.size()) { d.used = ++tick; exists = true; break; }
+                        if (!exists) {
+                            if (static_cast<int>(ckpts.size()) >= std::max(1, so.max_ckpts)) {
+                                auto it = std::min_element(ckpts.begin(), ckpts.end(), [](const DualCkpt& a, const DualCkpt& b) { return a.used < b.used; });
+                                ckpts.erase(it);
+                            }
+                            DualCkpt d;
+                            d.c0 = std::move(*ck0);
+                            d.c1.toks = d.c0.toks;
+                            d.used = ++tick;
+                            ckpt_save(e1, d.c1, false);
+                            ckpts.push_back(std::move(d));
+                        }
+                    }
+                    const double ms = (now_s() - t0) * 1000.0;
+                    std::printf("PP %d %d %.2f %.2f\n", done, n, ms, ms > 0 ? (done - reused) * 1000.0 / ms : 0.0);
+                    std::fflush(stdout);
+                });
+        } else {
+            while (done < n) {
+                const int c = std::min(e0.CH, n - done);
+                const bool last = (done + c == n);
+                e0.forward_stage0(ids.data() + done, c, h_stage.data());
+                e1.forward_stage1(h_stage.data(), c, nullptr, last ? 1 : 0, last);
+                live.insert(live.end(), ids.begin() + done, ids.begin() + done + c);
+                done += c;
+                if (!last && done >= next_cp) { add_ckpt(); next_cp = ((done / 4096) + 1) * 4096; }
+                const double ms = (now_s() - t0) * 1000.0;
+                std::printf("PP %d %d %.2f %.2f\n", done, n, ms, ms > 0 ? (done - reused) * 1000.0 / ms : 0.0);
+                std::fflush(stdout);
+            }
         }
         add_ckpt();
         const double pp_ms = (now_s() - t0) * 1000.0;
@@ -844,8 +1055,15 @@ int run_serve_multi(Engine& e0, Engine* e1, const ServeOpts& so, int num_slots) 
     }
     GpuSampler gsampler;
     gsampler.init(e_out);
-    std::vector<float> h_stage;
-    if (e1) h_stage.resize(static_cast<size_t>(std::max(e0.CH, e1->CH)) * 3 * e0.D);
+    const bool pipe_pp = e1 != nullptr && pipe_pp_enabled();
+    PinnedStageBuf h_stage;
+    if (e1) {
+        h_stage.init(e0.q, static_cast<size_t>(std::max(e0.CH, e1->CH)) * 3 * e0.D, pipe_pp ? 2 : 1);
+        if (pipe_pp) {
+            std::fprintf(stderr, "[ncsy] pipelined dual-GPU prefill enabled (NCSY_PIPE_PP=1, pinned=%d)\n", h_stage.p[0] ? 1 : 0);
+            std::fflush(stderr);
+        }
+    }
 
     uint64_t tick = 0;
     const int ckpt_cap_per_slot = std::max(2, std::min(so.max_ckpts, 4));
@@ -1086,42 +1304,106 @@ int run_serve_multi(Engine& e0, Engine* e1, const ServeOpts& so, int num_slots) 
                 std::fflush(stdout);
             }
 
-            // 3. Advance one prefill chunk for one PREFILL slot (interleaved with active DECODE slots!)
+            // 3. Advance prefill for one PREFILL slot (pipelined across both GPUs when no decode slots are active & NCSY_PIPE_PP=1,
+            //    or one chunk per tick so active decode slots stay responsive)
+            bool any_decode = false;
+            for (const auto& s : slots) {
+                if (s.state == ServeSlot::DECODE) { any_decode = true; break; }
+            }
             for (auto& sl : slots) {
                 if (sl.state != ServeSlot::PREFILL) continue;
                 const int n = static_cast<int>(sl.prompt_ids.size());
-                int c = std::min(e0.CH, n - sl.pp_done);
-                if (so.prefix_cache) {
-                    const int to4k = sl.next_cp - sl.pp_done;
-                    if (to4k > 0 && to4k < c) c = to4k;
-                }
-                const bool last = (sl.pp_done + c == n);
+                bool last = false;
+                double ms = 0.0;
                 e0.bind_slot(sl.idx);
-                if (e1) {
-                    e1->bind_slot(sl.idx);
-                    e0.forward_stage0(sl.prompt_ids.data() + sl.pp_done, c, h_stage.data());
-                    e1->forward_stage1(h_stage.data(), c, nullptr, last ? 1 : 0, last);
-                    if (last) e1->sync();
+                if (e1) e1->bind_slot(sl.idx);
+
+                if (e1 && pipe_pp && !any_decode && (n - sl.pp_done) > 256) {
+                    prefill_dual_pipelined(
+                        e0, *e1, h_stage, sl.prompt_ids, n, sl.pp_done, sl.next_cp, so.prefix_cache,
+                        [&]() {
+                            std::lock_guard<std::mutex> lk(mq.mu);
+                            return mq.quit || mq.stop_all || mq.stop_rids.count(sl.rid) != 0;
+                        },
+                        [&](int done_after) {
+                            auto ck = std::make_unique<Ckpt>();
+                            ck->toks.assign(sl.prompt_ids.begin(), sl.prompt_ids.begin() + static_cast<ptrdiff_t>(done_after));
+                            ckpt_save_slot(e0, sl.idx, *ck);
+                            return ck;
+                        },
+                        [&](int chunk_start, int chunk_len, bool chunk_last, std::unique_ptr<Ckpt> ck0) {
+                            sl.live.insert(sl.live.end(),
+                                           sl.prompt_ids.begin() + chunk_start,
+                                           sl.prompt_ids.begin() + chunk_start + chunk_len);
+                            sl.pp_done = chunk_start + chunk_len;
+                            if (ck0 && so.prefix_cache && ck0->toks.size() >= 16) {
+                                const size_t cp_len = ck0->toks.size();
+                                bool exists = false;
+                                for (auto& d : sl.ckpts) {
+                                    if (d.c0.toks.size() == cp_len && lcp(d.c0.toks, sl.live, cp_len) == cp_len) {
+                                        d.used = ++tick;
+                                        exists = true;
+                                        break;
+                                    }
+                                }
+                                if (!exists) {
+                                    if (static_cast<int>(sl.ckpts.size()) >= ckpt_cap_per_slot) {
+                                        auto it = std::min_element(sl.ckpts.begin(), sl.ckpts.end(),
+                                                                   [](const SlotCkpt& a, const SlotCkpt& b) { return a.used < b.used; });
+                                        sl.ckpts.erase(it);
+                                    }
+                                    SlotCkpt d;
+                                    d.c0 = std::move(*ck0);
+                                    d.c1.toks = d.c0.toks;
+                                    ckpt_save_slot(*e1, sl.idx, d.c1);
+                                    d.used = ++tick;
+                                    sl.ckpts.push_back(std::move(d));
+                                }
+                            }
+                            const double nw = now_s();
+                            ms = (nw - sl.t_pp0) * 1000.0;
+                            if (nw - sl.t_last_pp > 0.25 || chunk_last) {
+                                std::printf("PP %lld %d %d %.2f %.2f %d\n",
+                                            sl.rid, sl.pp_done, n, ms,
+                                            (sl.pp_done - sl.reused) / std::max(1e-9, nw - sl.t_pp0), sl.reused);
+                                std::fflush(stdout);
+                                sl.t_last_pp = nw;
+                            }
+                        });
+                    last = (sl.pp_done == n);
+                    ms = (now_s() - sl.t_pp0) * 1000.0;
                 } else {
-                    e0.prefill_chunk(sl.prompt_ids.data() + sl.pp_done, c, last, last ? 1 : 0);
-                    e0.sync();
-                }
-                sl.live.insert(sl.live.end(),
-                               sl.prompt_ids.begin() + sl.pp_done,
-                               sl.prompt_ids.begin() + sl.pp_done + c);
-                sl.pp_done += c;
-                if (!last && sl.pp_done >= sl.next_cp) {
-                    add_ckpt_slot(sl);
-                    sl.next_cp = ((sl.pp_done / 4096) + 1) * 4096;
-                }
-                const double nw = now_s();
-                const double ms = (nw - sl.t_pp0) * 1000.0;
-                if (nw - sl.t_last_pp > 0.25 || last) {
-                    std::printf("PP %lld %d %d %.2f %.2f %d\n",
-                                sl.rid, sl.pp_done, n, ms,
-                                (sl.pp_done - sl.reused) / std::max(1e-9, nw - sl.t_pp0), sl.reused);
-                    std::fflush(stdout);
-                    sl.t_last_pp = nw;
+                    int c = std::min(e0.CH, n - sl.pp_done);
+                    if (so.prefix_cache) {
+                        const int to4k = sl.next_cp - sl.pp_done;
+                        if (to4k > 0 && to4k < c) c = to4k;
+                    }
+                    last = (sl.pp_done + c == n);
+                    if (e1) {
+                        e0.forward_stage0(sl.prompt_ids.data() + sl.pp_done, c, h_stage.data());
+                        e1->forward_stage1(h_stage.data(), c, nullptr, last ? 1 : 0, last);
+                        if (last) e1->sync();
+                    } else {
+                        e0.prefill_chunk(sl.prompt_ids.data() + sl.pp_done, c, last, last ? 1 : 0);
+                        e0.sync();
+                    }
+                    sl.live.insert(sl.live.end(),
+                                   sl.prompt_ids.begin() + sl.pp_done,
+                                   sl.prompt_ids.begin() + sl.pp_done + c);
+                    sl.pp_done += c;
+                    if (!last && sl.pp_done >= sl.next_cp) {
+                        add_ckpt_slot(sl);
+                        sl.next_cp = ((sl.pp_done / 4096) + 1) * 4096;
+                    }
+                    const double nw = now_s();
+                    ms = (nw - sl.t_pp0) * 1000.0;
+                    if (nw - sl.t_last_pp > 0.25 || last) {
+                        std::printf("PP %lld %d %d %.2f %.2f %d\n",
+                                    sl.rid, sl.pp_done, n, ms,
+                                    (sl.pp_done - sl.reused) / std::max(1e-9, nw - sl.t_pp0), sl.reused);
+                        std::fflush(stdout);
+                        sl.t_last_pp = nw;
+                    }
                 }
                 if (last) {
                     sl.pp_ms = ms;
