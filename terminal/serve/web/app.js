@@ -203,6 +203,25 @@ function saveApiKey(notify = false) {
     if (!authBlocked && tab === "about") loadConfig();
   }
 }
+
+// A gateway can hand a key to this page in a fragment without sending it in an
+// HTTP request. Consume it once, then remove it from the address before the first
+// health request so the key does not remain in the visible URL or a route hash.
+function acceptApiKeyFragment() {
+  const match = location.hash.match(/^#key=(.+)$/);
+  if (!match) return;
+  let key;
+  try {
+    key = normalizeApiKey(decodeURIComponent(match[1]));
+  } catch {
+    return;
+  }
+  if (!key) return;
+  history.replaceState(null, "", location.pathname + location.search);
+  $("api-key").value = key;
+  saveApiKey(false);
+}
+
 $("key-form").onsubmit = e => { e.preventDefault(); saveApiKey(true); };
 $("api-key").onkeydown = e => {
   if (e.key === "Escape" && !e.isComposing) { e.preventDefault(); $("api-key").value = apiKey; }
@@ -2707,6 +2726,7 @@ $("lang").onchange = async () => {
 
 // ------------------------------------------------------------------ start
 async function start() {
+  acceptApiKeyFragment();
   await StrataI18n.setLanguage(urlLang || store.get("lang", "en"));
   $("lang").value = StrataI18n.lang;
   renderEmptyChat();
