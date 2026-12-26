@@ -493,6 +493,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         // STOP cancels the GEN it follows: stop_for = number of GEN lines queued when the STOP arrived (a later GEN has a higher number and is not cancelled)
         std::atomic<uint64_t> stop_for{0};
         std::atomic<uint64_t> cancel[NCX_MAX_SLOTS]{};
+        std::atomic<uint64_t> yield_for[NCX_MAX_SLOTS]{};
     };
     // the reader thread is detached (it can sit in getline after QUIT), so the queue lives as long as the longer of the two
     const std::shared_ptr<Q> qp = std::make_shared<Q>();
@@ -505,11 +506,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             while (!ln.empty() && (ln.back() == '\r' || ln.back() == '\n')) ln.pop_back();
             if (ln.empty()) continue;
             if (ln == "STOP") { q.stop_for.store(nq); continue; }
-            if (ln.rfind("BSTOP ", 0) == 0) {
+            const bool yield = ln.rfind("BYIELD ", 0) == 0;
+            if (yield || ln.rfind("BSTOP ", 0) == 0) {
                 int i = -1;
-                if (std::istringstream(ln.substr(6)) >> i && i >= 0 && i < NCX_MAX_SLOTS)
-                    q.cancel[i].store(nq);  // a later BGEN on the same slot has a larger sequence
-                continue;
+                if (!(std::istringstream(ln.substr(yield ? 7 : 6)) >> i) || i < 0 || i >= NCX_MAX_SLOTS) continue;
+                if (yield) { q.yield_for[i].store(nq); continue; }
+                q.cancel[i].store(nq);
+                // Also wake the owner for a parked read, which has no decode step to observe cancellation.
             }
             if (ln.rfind("GEN ", 0) == 0 || ln.rfind("BGEN ", 0) == 0) ++nq;
             { std::lock_guard<std::mutex> lk(q.mu); q.cmds.push_back(ln); }
@@ -534,7 +537,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
 #else
     const char* backend = "cuda";
 #endif
-    const std::string batch_info = batching ? " batch_slots=" + std::to_string(e.batch_slots) : "";
+    const std::string batch_info = batching ? " byield=1 batch_slots=" + std::to_string(e.batch_slots) : "";
     std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=%s gpus=%d blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
                 "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d%s\n",
                 backend, e.peer ? 2 : 1, VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
@@ -652,7 +655,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         cks.push_back(std::move(c));
     };
 
-    NcxBatch batch(e, row, q.cancel);
+    NcxBatch batch(e, row, q.cancel, q.yield_for);
     uint64_t gen_seq = 0;
     for (;;) {
         std::string line;
@@ -669,6 +672,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             q.cmds.pop_front();
         }
         if (line == "QUIT" || line == "EXIT") break;
+        if (line.rfind("BSTOP ", 0) == 0) {
+            int i = -1;
+            if (std::istringstream(line.substr(6)) >> i && i >= 0 && i < e.batch_slots && batch.slots[i].parked)
+                batch.discard(i);
+            continue;
+        }
         const bool bgen = line.rfind("BGEN ", 0) == 0;
         if (!bgen && line.rfind("GEN ", 0) != 0) continue;
         const uint64_t gen_no = ++gen_seq;
@@ -760,7 +769,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                         strata::core::slot_hold_from(hold_n, hold_id, hold_n > 0 && hold_id >= 0), slot_cache);
             continue;
         }
-        if (batching) batch.slots[0].prefix.clear();  // exclusive GEN (e.g. images) borrows slot zero
+        if (batching) batch.discard(0);  // exclusive GEN (e.g. images) borrows slot zero
         const uint64_t h0 = e.tier.hits, m0 = e.tier.misses;
 
         // ---- choose the checkpoint to resume from (Issue #10386: supports image prefix reuse + PR #10417 conv-cache) ----

@@ -7,12 +7,13 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from serve import nemochonk_kind
-from serve import server
+from serve import server, test_parallel
 from serve.test_parallel import FakeEngineCase
 
 NCX_INFO = ("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=262144 chunk=512 vram_experts=9120/14336 expert_slots=9120 experts=14336 "
@@ -21,6 +22,46 @@ NCX_DONE = "DONE 37 812 143.50 512.25 stop 0 0 700 8123 9456"
 
 
 class Requests(FakeEngineCase):
+    def test_eos_consumes_bdone_even_when_the_client_closes_at_the_token(self):
+        with mock.patch.object(test_parallel, "FAKE_BATCH", test_parallel.FAKE_BATCH.replace("257", "2")):
+            self.start(2)
+        self.engine.nemochonk_engine = True
+        with mock.patch.object(nemochonk_kind, "end_ids", return_value={2}):
+            server.Service(self.engine, self.svc.tok, self.svc.template)
+        with mock.patch.object(self.engine, "_send", wraps=self.engine._send) as send:
+            stream = self.engine.generate(list(b"hello"), 64, {}, threading.Event())
+            for token in stream:
+                if token == 2:
+                    stream.close()
+                    break
+            self.assertEqual(token, 2)
+            self.assertGreater(self.engine.last["decode_ms"], 0)
+            self.assertFalse(any(c.args[0].startswith("BSTOP") for c in send.call_args_list))
+
+    def test_one_token_reply_keeps_the_forwarded_prompt(self):
+        self.start(2)
+        self.engine.nemochonk_engine = True
+        prompt = list(b"abc" * 200)
+        for close in (True, False):
+            stream = self.engine.generate(prompt, 1, {}, threading.Event())
+            token = next(t for t in stream if t is not None)
+            if close:
+                stream.close()
+            else:
+                list(stream)
+            self.assertEqual(self.engine.slot_held[0], prompt)
+            prompt = prompt + [token, 98]
+        self.assertEqual([line.split()[1] for line in self.log.read_text().splitlines()], ["0", "0"])
+
+    def test_advertised_byield_allows_shorter_admission(self):
+        self.start(2)
+        self.engine.nemochonk_engine = True
+        self.engine.info["byield"] = "1"
+        replies = self.race("long " * 600, "short")
+        self.assertEqual([item[0] for item in replies.values()], ["ok, done."] * 2)
+        rows = self.log.read_text().splitlines()
+        self.assertEqual([r.split()[1] for r in rows if r.startswith("BGEN")], ["0", "1", "0"])
+
     def test_first_request_stays_in_its_slot_as_more_arrive(self):
         self.start(4)
         self.engine.nemochonk_engine = True

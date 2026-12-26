@@ -2559,8 +2559,10 @@ class StrataEngine:
         return bool(getattr(self, "muse_engine", False) or (getattr(self, "info", None) or {}).get("arch") == "muse-glimmer")
 
     def _supports_byield(self) -> bool:
-        """Glimmer and ncx accept BSTOP but have no BYIELD command."""
-        return not self._is_glimmer_engine() and not getattr(self, "nemochonk_engine", False)
+        """Older ncx binaries have BSTOP but cannot park a partially read prompt."""
+        if getattr(self, "nemochonk_engine", False):
+            return str(self.info.get("byield")) == "1"
+        return not self._is_glimmer_engine()
 
     _side_note_said = False      # the "--parallel 2 keeps it" line is printed once per server run
 
@@ -2594,7 +2596,8 @@ class StrataEngine:
         with self.slot_cv:
             # Parking this read won't free a slot. A coalesced follower can be assigned one while waiting.
             free = not all(self.slot_busy)
-            return any(length * 2 <= plen and (free or parked or getattr(request, "_strata_preslot", None) is not None)
+            return any(length * 2 <= plen and not getattr(request, "_strata_exclusive_image", False)
+                       and (free or parked or getattr(request, "_strata_preslot", None) is not None)
                        for length, _, _, _, request, parked in self.wait_lens)
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
@@ -2647,6 +2650,8 @@ class StrataEngine:
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         yielded_legs = []    # prompt reads that gave way before producing output
         arrival = time.monotonic() if ADMIT_SHORT_FIRST > 0 else None
+        if ncx and exclusive_images:
+            cancel._strata_exclusive_image = True
         ok = yield from self._take_control(cancel, len(prompt), new=True, arrival=arrival,
                                            prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings and not getattr(self, "muse_engine", False)) else None)
         if not ok:
@@ -2667,6 +2672,8 @@ class StrataEngine:
         solo_leg = None     # Inkling: (the solo leg's prompt, where its tokens begin in `out`, the engine process): slot 0 holds it when this ends
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         image_drain_held = False
+        parked_read = False
+        immediate = False
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
@@ -2695,9 +2702,17 @@ class StrataEngine:
                         with self.slot_cv:
                             if not any(self.slot_busy):
                                 break
+                            # A parked text read needs control to finish before an exclusive image can start.
+                            if ncx and any(live and live["state"] == "reading" for live in self.slot_live):
+                                self.ctl.release()
+                                holding = False
                             wait_t = min(1.0, max(0.0, deadline - time.monotonic())) if deadline is not None else 1.0
                             self.slot_cv.wait(timeout=wait_t)
                         yield None
+                        if not holding:
+                            holding = yield from self._take_control(cancel, len(prompt))
+                            if not holding:
+                                return
                     solo = True
                 elif ncx:
                     solo = False  # start in a slot so a later request can join without replaying this one
@@ -2872,6 +2887,7 @@ class StrataEngine:
                             )
                         self._yielded = None
                         yields += 1
+                        parked_read = ncx
                         self.progress, self.progress_ms = None, 0
                         self.ctl.release()
                         holding = False
@@ -2909,6 +2925,7 @@ class StrataEngine:
                     started = getattr(cancel, "_strata_queue_started", None)
                     if started is not None:
                         started()
+                    parked_read = False
                     self.slot_held[slot] = []               # the admission overwrites what the slot held
                     if not (" ckpt=0" in keys0 and self.inkling_keep_chats() and prompt[:len(self.slot_prompt[slot])] == self.slot_prompt[slot]):
                         self.slot_prompt[slot] = list(prompt)   # (Inkling: valid once the BDONE sets slot_held again; a ckpt=0 pass keeps the first pass's, #7226)
@@ -2966,6 +2983,7 @@ class StrataEngine:
                         continue
                     cont = bool(self._ctl_result and self._ctl_result[1])
                     admission_pending = cont
+                    immediate = ncx and not cont and len(out) > adm_from
                     phase = "slot" if cont else "none"
                     while pending:
                         t = pending.pop(0)
@@ -3070,6 +3088,7 @@ class StrataEngine:
                     line = self._drain_control("BADM", born=born, lines_q=lines_q)
                     if line and line.startswith("BADM "):
                         admission_pending = line.split()[2:3] == ["1"]
+                        immediate = ncx and not admission_pending and len(out) > adm_from
                     if line and line.startswith("BADM ") and line.split()[2:3] == ["1"]:
                         phase = "slot"
                     elif line is None and self.gen == born and self.alive():
@@ -3136,6 +3155,15 @@ class StrataEngine:
             if slot is not None and same and not handed and slot < len(busy):
                 live_slots[slot] = None
                 used[slot] = time.time()
+                if parked_read:
+                    try:
+                        self._send_for(born, f"BSTOP {slot}")
+                    except EngineDied:
+                        pass
+                    held[slot] = []
+                elif immediate and not cancel.is_set():
+                    # BADM 0 after the first token has no BDONE. Only the prompt was forwarded.
+                    held[slot] = list(prompt)
                 if phase == "slot" and bdone_in:
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
                     held[slot] = stream[:-1] if stream else []     # as the BDONE wait leaves it
@@ -5689,6 +5717,8 @@ class Service:
         self.nemochonk = getattr(engine, "nemochonk_engine", False) is True    # the NemoChonk-Nano-95B-A7B engine: </s> ends a turn; every control token's text typed into a message stays text
         if self.nemochonk:
             self.stop_ids = set(self.stop_ids) | nemochonk_kind.end_ids(tokenizer)
+            if isinstance(engine, StrataEngine):
+                engine._model_eos_ids = self.stop_ids.copy()
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + nemochonk_kind.literal_tags(tokenizer))
         self.muse = getattr(engine, "muse_engine", False) is True      # the Muse Glimmer engine: <|eot|> ends a turn; its tagged texts stay text in a message
         if self.muse:

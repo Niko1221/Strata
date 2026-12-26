@@ -863,6 +863,7 @@ struct Engine {
     void clear_slot(int slot);
     void shrink_hot_pool_for_kv(size_t want_free);
     void restore_hot_pool_after_kv();
+    void trim_slot(int i, int keep = 0);
     int cpu_threads = -1, cpu_admit = 3;
     double link_gbs = 0;  // measured pinned H2D bandwidth at load (CPU-expert policy, nc-vast)
     double cpu_calib_ratio = std::getenv("NCX_CPU_CALIB_RATIO") ? std::atof(std::getenv("NCX_CPU_CALIB_RATIO")) : 1.0;
@@ -1723,7 +1724,7 @@ struct Engine {
     int pick_victim(const std::vector<char>& protect, bool hot_region, uint32_t need);
     int pick_victim_heat(const std::vector<char>& protect, uint32_t need);
     void enqueue_async_promos(Layer& l, const std::vector<int>& candidates, std::vector<char>& protect);
-    void attend(Dsa& d, DsaCache& cache, int p0, int T, bf16* normed, bf16* output);
+    void attend(Dsa& d, DsaCache& cache, int p0, int T, int row);
     void forward(const int* ids, int T);
     void run_gdp(Layer& l, int T, bool skip_wo = false);  // skip_wo: stop before the output projection (the caller fuses it with the residual write)
     void run_dsa(Dsa& d, int p0, int T, bool skip_wo = false);
@@ -3416,6 +3417,9 @@ bool Engine::ensure_kv_for(int tokens, int slot) {
     kv_ok_done:;
     }
     const size_t m = arena.mapped_bytes();
+    if (batch_slots > 1 && need_kv && std::getenv("NCX_EKV_LOG"))
+        std::fprintf(stderr, "[kv] slot %d: %d tokens, %zu bytes mapped, hot slots %d\n",
+                     slot < 0 ? prefill_slot : slot, tokens, m, tier.nhot_active);
     if (m >= kv_logged + (128ull << 20) || (kv_logged == 0 && m > 0)) {
         kv_logged = m;
         size_t fb = 0, tb = 0;
@@ -4896,18 +4900,23 @@ void Engine::reset() {
     clear_slot(0);
     CK(cudaStreamSynchronize(st));
     kv_trim();
-    if (kv_elastic) {  // the context is empty again: give the KV memory back and restore any trimmed hot-pool chunks
-        const size_t before = kv_arena.mapped_bytes();
-        kv_arena.shrink(0);
-        kv_logged = 0;
-        restore_hot_pool_after_kv();
-        if (before > 0) {
-            size_t fb = 0, tb = 0;
-            ncx_mem_info(&fb, &tb);
-            std::fprintf(stderr, "[kv] reset: unmapped %.3f GiB (mapped now %.3f GiB); device used %.2f GiB\n", before / 1073741824.0,
-                         kv_arena.mapped_bytes() / 1073741824.0, (tb - fb) / 1073741824.0);
-        }
-    }
+    trim_slot(0);
+}
+
+void Engine::trim_slot(int i, int keep) {
+    if (!kv_elastic) return;
+    auto& arena = slot_kv(i);
+    const size_t before = arena.mapped_bytes();
+    if (!before) return;
+    // A cancelled prefill can still have queued writes to this slot.
+    CK(cudaStreamSynchronize(st));
+    arena.shrink(keep);
+    const size_t after = arena.mapped_bytes();
+    if (after == before) return;
+    kv_logged = 0;
+    restore_hot_pool_after_kv();
+    std::fprintf(stderr, "[kv] slot %d: unmapped %.3f GiB (mapped now %.3f GiB), hot slots %d\n",
+                 i, (before - after) / 1073741824.0, after / 1073741824.0, tier.nhot_active);
 }
 
 void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
@@ -4959,19 +4968,17 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
     pmark("g_in");
 #if !defined(STRATA_USE_HIP)
     if (batch_decode) {
-        // The projection is batched. Convolution and recurrence must never advance
-        // the next request's state as if it were the next token of this one.
-        for (int r = 0; r < T; ++r) {
-            const auto a = g.state(row_slot[r]);
-            const bf16* q = d_gdp_fused + r * GDP_FUSED;
-            const bf16* k = q + DQ;
-            const bf16* v = k + DK;
-            const bf16* gate = v + DV;
-            const bf16* decay = gate + DG;
-            nc_gdp_t1_fused(q, a.q_conv, g.conv_w, k, a.k_conv, g.conv_w + DQ * 4,
-                            v, a.v_conv, g.conv_w + (DQ + DK) * 4, decay, decay + DD, g.A_log,
-                            g.dt_bias, a.ssm, gate, g.o_norm, d_gdp_onorm + r * DG, GDP_HEADS, -1e30f, EPS, st);
-        }
+        NcGdpRows rows{T, GDP_FUSED};
+        static_assert(NCX_MAX_SLOTS <= sizeof(rows.slot) / sizeof(rows.slot[0]));
+        std::copy_n(row_slot, T, rows.slot);
+        const bf16* q = d_gdp_fused;
+        const bf16* k = q + DQ;
+        const bf16* v = k + DK;
+        const bf16* gate = v + DV;
+        const bf16* decay = gate + DG;
+        nc_gdp_t1_fused(q, g.q_conv, g.conv_w, k, g.k_conv, g.conv_w + DQ * 4,
+                        v, g.v_conv, g.conv_w + (DQ + DK) * 4, decay, decay + DD, g.A_log,
+                        g.dt_bias, g.ssm, gate, g.o_norm, d_gdp_onorm, GDP_HEADS, -1e30f, EPS, st, rows);
         if (!skip_wo) qlin(g.wo, d_gdp_onorm, T, d_mixer);
         return;
     }
@@ -5050,25 +5057,26 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
 }
 
 void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
+    qlin(d.wq, d_normed, T, d_dsa_q);
+    bf16_linear(d_normed, d.wk, d_dsa_k, T, ATT_HD, H);
+    bf16_linear(d_normed, d.wv, d_dsa_v, T, ATT_HD, H);
+    bf16_linear(d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H);
+    nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
     if (batch_decode) {
-        for (int r = 0; r < T; ++r)
-            attend(d, d.cache(row_slot[r]), row_pos[r], 1, d_normed + r * H, d_dsa_o + r * ATT_HEADS * ATT_HD);
+        for (int r = 0; r < T; ++r) attend(d, d.cache(row_slot[r]), row_pos[r], 1, r);
     } else {
-        attend(d, d.cache(prefill_slot), p0, T, d_normed, d_dsa_o);
+        attend(d, d.cache(prefill_slot), p0, T, 0);
     }
     if (!skip_wo) qlin(d.wo, d_dsa_o, T, d_mixer);
 }
 
-// Indexer and attention scratch are reused in stream order. The output
-// projection and the subsequent router, experts and LM head see all rows.
-void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, bf16* normed, bf16* output) {
-    qlin(d.wq, normed, T, d_dsa_q);
-    bf16_linear(normed, d.wk, d_dsa_k, T, ATT_HD, H);
-    bf16_linear(normed, d.wv, d_dsa_v, T, ATT_HD, H);
-    bf16_linear(normed, d.idx_wk, d_idx_k, T, IDX_HD, H);
-    nc_kv_cache_append(d_dsa_k, d_dsa_v, cache.kc, cache.vc, p0, T, ATT_HD, st, kv_type);
-    nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
-    nc_idx_k_cache_append(d_idx_kn, cache.ikc, p0, T, IDX_HD, st);
+// The cache, position and sparse selection belong to one sequence. Scratch is reused in stream order.
+void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, int row) {
+    bf16* normed = d_normed + row * H;
+    bf16* query = d_dsa_q + row * ATT_HEADS * ATT_HD;
+    bf16* output = d_dsa_o + row * ATT_HEADS * ATT_HD;
+    nc_kv_cache_append(d_dsa_k + row * ATT_HD, d_dsa_v + row * ATT_HD, cache.kc, cache.vc, p0, T, ATT_HD, st, kv_type);
+    nc_idx_k_cache_append(d_idx_kn + row * IDX_HD, cache.ikc, p0, T, IDX_HD, st);
     const int32_t* sparse = nullptr;
     if (p0 + T > DSA_TOPK) {
         bf16_linear(normed, d.idx_wp, d_idx_w, T, IDX_HEADS, H);
@@ -5106,16 +5114,16 @@ void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, bf16* normed, bf16* 
         sparse = d_idx_topk;
     }
     pmark("dsa_idx");
-    if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
+    if (sub_cb) { sub_cb("dsa_q", query, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
     static const bool mqa_wr = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
-    if (!(mqa_wr && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)cache.kc, (const bf16*)cache.vc, sparse, DSA_TOPK, output, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
+    if (!(mqa_wr && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(query, (const bf16*)cache.kc, (const bf16*)cache.vc, sparse, DSA_TOPK, output, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
         const size_t need_split_slots = (T <= 8) ? (size_t)T * 32 : ((T <= 16 && p0 + T >= 512) ? (size_t)T * 4 : (size_t)T);
         if (!d_split_o || !d_split_ml || need_split_slots > split_slots_cap) {
             std::fprintf(stderr, "[ncx] FATAL: MQA fallback split scratch insufficient (T=%d, p0=%d, pp_on=%d, need=%zu, cap=%zu, ptrs=%p/%p)\n",
                          T, p0, pp_on ? 1 : 0, need_split_slots, split_slots_cap, (void*)d_split_o, (void*)d_split_ml);
             std::exit(2);
         }
-        nc_mqa_attention(d_dsa_q, cache.kc, cache.vc, sparse, DSA_TOPK, output, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
+        nc_mqa_attention(query, cache.kc, cache.vc, sparse, DSA_TOPK, output, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
                          kv_type, nc_device_sm_version(0) >= 80);
     }
     pmark("dsa_mqa");
