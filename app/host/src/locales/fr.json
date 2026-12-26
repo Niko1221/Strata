@@ -3692,5 +3692,11 @@
   "s9215": "Retirer « {0} » de votre bibliothèque ?",
   "s9216": "Partager sur le réseau local",
   "s9217": "Basculez entre les versions installées du moteur ou supprimez celles inutilisées.",
-  "s9218": "Un modèle est en cours d’exécution. Déchargez-le d’abord dans Modèles, puis réessayez."
+  "s9218": "Un modèle est en cours d’exécution. Déchargez-le d’abord dans Modèles, puis réessayez.",
+  "s9219": "Recommandé · 99,9 % de la qualité d’origine",
+  "s9220": "Quasi sans perte · 99,8 % de la qualité d’origine",
+  "s9221": "Équilibré · 98,7 % de qualité (~95 % dans 32 Go de VRAM)",
+  "s9222": "Compact · tient dans 32 Go de VRAM",
+  "s9223": "Recommandé · 26,2 Gio, tient aisément dans 32 Go de VRAM",
+  "s9224": "Basculement automatique sur le rendu par processeur après une erreur d’affichage. Choisissez un mode ci-dessus pour réessayer."
 }

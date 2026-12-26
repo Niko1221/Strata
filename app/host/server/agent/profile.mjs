@@ -365,13 +365,15 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
   };
   /** Routes the person's Response settings can reach: a copy of the provider whose address is this host's forwarding endpoint (see llm-shape.mjs). */
   const shapeTargets = {};
-  function addShaped(route, def, realBase) {
+  const shapeTargetMeta = {};
+  function addShaped(route, def, realBase, meta = null) {
     if (!proxyBase) return null;
     const keys = {};
     for (const budget of [0, ...BUDGETS]) {
       const key = `${route}~s${budget}`;
       providers[key] = { ...def, displayName: `${def.displayName} (with your response settings)`, baseURL: `${proxyBase}/${key}/v1`, ...(budget ? { headers: { ...(def.headers ?? {}), 'x-strata-budget': String(budget) } } : {}) };
       shapeTargets[key] = realBase;
+      if (meta) shapeTargetMeta[key] = meta;
       for (const m of def.models) addCompaction(key, m.id, m.contextWindow, m.maxTokens);
       keys[budget] = key;
     }
@@ -415,7 +417,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
     };
     addCompaction(route, inst.modelId, context, localOutputBudget(context));
     slots = Math.max(slots, Number.isFinite(inst.slots) && inst.slots >= 1 ? Math.floor(inst.slots) : 1);
-    const shaped = addShaped(route, providers[route], inst.baseUrl);
+    const shaped = addShaped(route, providers[route], inst.baseUrl, (isHy4Model || isHy41Model) ? { hy4: true, hy41: isHy41Model } : null);
     routes.push({ route, fp: fingerprint(providers[route], env[keyEnv]), kind: 'local', connectionName: 'this computer', instanceId: inst.id, modelId: inst.modelId, arch: inst.arch ?? null, name: inst.label || inst.modelId, contextWindow: context, vision: !!inst.vision, drafter: inst.drafter ?? null, reasoningLoopRecovery: inst.reasoningLoopRecovery === true, ...(shaped ? { shaped } : {}) });
   });
 
@@ -576,7 +578,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
   // Harness starts, so a change in Settings -> Tools reaches the next message only if it restarts the Harness (SAFETY: a blocked folder was not enforced until the host restarted).
   const gateEntry = entries.find(e => e.insert?.some(x => x.id === 'strata-gate')) ?? null;
   const toolsSignature = createHash('sha256').update(JSON.stringify([mcp, ownRows, webRows, entries.find(e => e.id === 'preset-standard'), gateEntry, env.STRATA_SEARCH_KEY ?? '', mcpEnv, ...(contextOptimizer?.enabled ? [contextOptimizer] : [])])).digest('hex').slice(0, 16);
-  return { patch, env, routes, defaultRoute, signature, toolsSignature, shapeTargets, mcpSkipped };
+  return { patch, env, routes, defaultRoute, signature, toolsSignature, shapeTargets, shapeTargetMeta, mcpSkipped };
 }
 
 /** Find the route for a chat's model choice. */

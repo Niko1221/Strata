@@ -138,7 +138,7 @@ export function NativeSettings({ model }: {
       {error ? <><ErrorNotice message={tr('Couldn’t load model settings.')} next={tr('Check that the engine is connected and this model is installed, then try again.')} onRetry={() => setRevision(value => value + 1)}/><details className="native-settings-diagnostic"><summary className="small">{tr('Details')}</summary><p className="small muted">{error}</p></details></> : <p className="small muted" role="status">{tr('Reading saved settings…')}</p>}
     </details>;
     const family = (native?.catalog?.families ?? []).find(f => f.sizes.some(s => s.id === model))?.family ?? null;
-    const isHy4 = family === HY4_FAMILY || /^hy4-flash/i.test(model);
+    const isHy4 = family === HY4_FAMILY || /^hy4(?:\.1)?-flash/i.test(model);
     const isHy4Gguf = isHy4 && !/sq-\d+/i.test(model);        // Hy4.1-Flash GGUF defaults to C1 (parallel=1) with opt-in concurrency selector (1/2/4/8)
     const isInkling = family === INKLING_FAMILY || /^inkling-2-mini/i.test(model);
     const isLing = family === LING_FAMILY || /^ling-3\.2-air/i.test(model);

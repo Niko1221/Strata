@@ -131,10 +131,10 @@ function leadingInstructionCount(messages) {
  * The request body with the person's settings added. A field the request already carries is left alone (the Harness's own wins), the
  * thinking budget is only added while thinking is on, and an output cap only ever lowers the request's own.
  */
-export function shapeBody(body, { sampling = null, budget = 0, nativeAgent = false, hy4 = false } = {}) {
+export function shapeBody(body, { sampling = null, budget = 0, nativeAgent = false, hy4 = false, hy41 = false } = {}) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return body;
   const out = { ...body };
-  const isHy41 = /^hy4\.1-flash/i.test(String(out.model ?? ''));
+  const isHy41 = hy41 || /^hy4\.1-flash/i.test(String(out.model ?? ''));
   const isHy4 = hy4 || isHy41 || /^hy4-flash/i.test(String(out.model ?? ''));
   const isInkling = /^inkling-2-mini/i.test(String(out.model ?? ''));
   const isLing = /^(deepseek-v4\.1-flash|deepseek41|ling-3\.2-air|nemochonk|qwen4-35b-a3b)/i.test(String(out.model ?? ''));   // Standalone engines manage their own prefix cache
@@ -282,8 +282,11 @@ export function createLlmProxy({ targetOf, samplingNow, onMarker = null }) {
   return function handle(req, res, key, rest) {
     const remote = req.socket?.remoteAddress ?? '';
     if (!/^(::1|127\.|::ffff:127\.)/.test(remote)) { res.writeHead(403, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'This endpoint is for the assistant on this computer only.' })); return; }
-    const base = targetOf(key);
+    const resolved = targetOf(key);
+    const base = typeof resolved === 'string' ? resolved : resolved?.baseUrl ?? null;
     if (!base) { res.writeHead(404, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'Unknown model route.' })); return; }
+    const hy4 = Boolean(typeof resolved === 'object' && resolved?.hy4);
+    const hy41 = Boolean(typeof resolved === 'object' && resolved?.hy41);
     const chunks = [];
     req.on('data', c => chunks.push(c));
     req.on('error', () => res.destroy());
@@ -294,8 +297,8 @@ export function createLlmProxy({ targetOf, samplingNow, onMarker = null }) {
       const sampling = samplingNow();
       const nativeAgent = /^strata-local(?:-|~|$)/.test(key);
       // Only the app's native routes advertise the completion floor. A user's compatible API keeps its own contract.
-      if (req.method === 'POST' && /\/chat\/completions\/?$/.test(rest) && body.length && (budget || sampling || nativeAgent || /hy4(?:\.1)?-flash/i.test(body.toString('utf8', 0, Math.min(body.length, 512))))) {
-        try { body = Buffer.from(JSON.stringify(shapeBody(JSON.parse(body.toString('utf8')), { sampling, budget, nativeAgent }))); } catch { /* not JSON: pass it on untouched */ }
+      if (req.method === 'POST' && /\/chat\/completions\/?$/.test(rest) && body.length && (budget || sampling || nativeAgent || hy4 || hy41 || /hy4(?:\.1)?-flash/i.test(body.toString('utf8', 0, Math.min(body.length, 512))))) {
+        try { body = Buffer.from(JSON.stringify(shapeBody(JSON.parse(body.toString('utf8')), { sampling, budget, nativeAgent, hy4, hy41 }))); } catch { /* not JSON: pass it on untouched */ }
       }
       // The route's address is the model's own base (it ends in /v1): the assistant's /v1 is that same prefix.
       const target = new URL(base.replace(/\/+$/, '') + rest.replace(/^\/v1(?=\/|$|\?)/, ''));

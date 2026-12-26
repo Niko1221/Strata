@@ -11,7 +11,7 @@
  * `message` is the same sentence in English for logs and the Details of a refused start.
  */
 import { NATIVE_FIELDS } from './native-settings.mjs';
-import { isHy4 } from './hy4.mjs';
+import { isHy4, isHy4Gguf } from './hy4.mjs';
 import { isLing32 } from './ling32.mjs';
 import { isNemochonk } from './nemochonk.mjs';
 import { isGlimmer } from './glimmer.mjs';
@@ -40,6 +40,7 @@ const NUMBERS = { port: [1, 65535], max_queue: [0, 1e6], queue_timeout: [0, 1e6]
 const REASONING = ['low', 'medium', 'high', 'none', 'off'];
 const INKLING_REASONING = ['low', 'medium', 'high', 'none', 'off'];   // Inkling-2-Mini thinks (0.2.21): the same levels as the other local models; none / off turn it off
 const HY4_REASONING = ['none', 'off', 'no_think', 'high', 'max'];
+const HY41_REASONING = ['none', 'off', 'no_think', 'low', 'high', 'max'];
 const NEMOCHONK_REASONING = ['none', 'off', 'low', 'medium', 'high', 'xhigh', 'max'];   // NemoChonk-Nano-95B-A7B: low / high / max, none or off leaves the model-settings block out; medium goes to high, xhigh to max
 const GLIMMER_REASONING = ['low', 'medium', 'high', 'xhigh', 'max', 'none', 'off'];   // Meta Muse-Glimmer 1.5: low (8) / medium (32) / high (256) / xhigh (512, default)
 const DSV41_REASONING = ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];   // DeepSeek-V4.1-Flash-1214: none (chat) / low / medium / high (default) / max
@@ -145,7 +146,7 @@ export function checkRunConfig(text, { known = KNOWN_KEYS } = {}) {
       const [lo, hi] = NUMBERS[key];
       if (typeof value !== 'number' || !Number.isFinite(value) || value < lo || value > hi) add('error', 'number-range', key, { key, min: lo, max: hi, value: show(value) }, `"${key}" must be a number from ${lo} to ${hi}, not ${show(value)}.`);
     } else if (key === 'reasoning_effort') {
-      const allowed = isInkling(config) ? INKLING_REASONING : isHy4(config) ? HY4_REASONING : isLing32(config) ? LING32_REASONING : isNemochonk(config) ? NEMOCHONK_REASONING : isGlimmer(config) ? GLIMMER_REASONING : isDsv41(config) ? DSV41_REASONING : isQwen4(config) ? QWEN4_REASONING : REASONING;
+      const allowed = isInkling(config) ? INKLING_REASONING : isHy4Gguf(config) ? HY41_REASONING : isHy4(config) ? HY4_REASONING : isLing32(config) ? LING32_REASONING : isNemochonk(config) ? NEMOCHONK_REASONING : isGlimmer(config) ? GLIMMER_REASONING : isDsv41(config) ? DSV41_REASONING : isQwen4(config) ? QWEN4_REASONING : REASONING;
       if (!allowed.includes(value)) add('error', 'choice', key, { key, choices: allowed.join(', '), value: show(value) }, `"reasoning_effort" must be one of ${allowed.join(', ')}, not ${show(value)}.`);
     } else if (key === 'thinking') {   // Ling-3.2-Air and Qwen4-35B-A3B: whether a request that says nothing thinks (off unless the file says on)
       if (!['on', 'off'].includes(value)) add('error', 'choice', key, { key, choices: 'on, off', value: show(value) }, `"thinking" must be one of on, off, not ${show(value)}.`);

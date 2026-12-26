@@ -310,6 +310,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
 
   /** The agent's profile now, plus where its shaped routes really lead (read by the forwarding endpoint). */
   let shapeTargets = {};
+  let shapeTargetMeta = {};
   function buildProfileNow() {
     const toolSettings = tools();
     const optimizer = contextOptimizer();
@@ -321,12 +322,18 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     });
     profile.optimizerKey = optimizer?.enabled ? JSON.stringify(optimizer) : null;
     shapeTargets = profile.shapeTargets ?? {};
+    shapeTargetMeta = profile.shapeTargetMeta ?? {};
     // FIX-APP A5: which Settings -> Tools values this profile was made from (compared, never shown or logged), so a restart that waits for other chats can say whether the Tools
     // settings or the model list is why (the tools signature moves with a model change too).
     profile.toolsKey = createHash('sha256').update(JSON.stringify(toolSettings ?? null, (key, value) => value instanceof Set ? [...value].sort() : value)).digest('hex').slice(0, 16);
     return profile;
   }
-  const llmTarget = key => shapeTargets[key] ?? null;
+  const llmTarget = key => {
+    const base = shapeTargets[key] ?? null;
+    if (!base) return null;
+    const meta = shapeTargetMeta[key];
+    return meta ? { baseUrl: base, ...meta } : base;
+  };
   /** TOOLCALL-B: replies whose tool call could not run, as the forwarding endpoint read them, until a turn takes one (tool-fix.mjs). */
   const toolMarkers = new MarkerStore();
   const forwardAlways = env.STRATA_AGENT_FORWARD !== '0';

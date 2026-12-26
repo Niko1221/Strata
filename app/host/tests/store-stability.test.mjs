@@ -432,7 +432,8 @@ test('Cross-chat UI guards & Hy4.1-Flash GGUF recognition (#57)', () => {
 
   assert.match(storeSrc, /is\(\['hy4flash','hy4-flash'\],\/\^hy4\(\?:\\\.1\)\?-flash\/i\)\?'High'/);
   assert.match(controlsSrc, /nativeModel\.arch === 'hy4-flash'/);
-  assert.match(controlsSrc, /\/\^hy4\(\?:\\\.1\)\?-flash\/i/);
+  assert.match(controlsSrc, /\/\^hy4\\\.1-flash\/i/);
+  assert.match(controlsSrc, /const hy41Efforts = \['Off', 'Low', 'High', 'Max'\];/);
   assert.match(chatSrc, /activeSessionRef\.current === sessionId && getState\(\)\.activeSession === sessionId/);
   assert.match(chatSrc, /activeSessionRef\.current === sid && getState\(\)\.activeSession === sid/);
   assert.match(chatSrc, /const restoreTargetDraft = \(\) =>/);

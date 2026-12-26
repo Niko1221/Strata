@@ -46,10 +46,16 @@ test('both forms of Hy4-Flash are one engine kind for the app: no Flash-Next opt
 });
 
 test('the Hy4.1 GGUF builds match Terminal hy4_gguf.py and keep read-only legacy recognition', () => {
-  assert.deepEqual(HY4_GGUF_MODELS, ['IQ2_CH', 'IQ2_AH', 'Q4_K_M']);
+  assert.deepEqual(HY4_GGUF_MODELS, [
+    'IQ2_CH', 'IQ2_AH', 'Q4_K_M',
+    'IQ2_M', 'IQ3_XXS', 'IQ3_S', 'IQ4_XS',
+    'GSQ-RCO-2.25', 'GSQ-RCO-2.75', 'GSQ-RCO-3.0', 'GSQ-RCO-3.5',
+  ]);
   assert.equal(isHy4GgufModel('iq2_ch'), true);
   assert.equal(isHy4GgufModel('IQ2_AH'), true);
   assert.equal(isHy4GgufModel('Q4_K_M'), true);
+  assert.equal(isHy4GgufModel('IQ3_S'), true);
+  assert.equal(isHy4GgufModel('GSQ-RCO-2.25'), true);
   assert.equal(isHy4GgufModel('Q4_K_M_MTP_Q8_0'), true);
   assert.equal(isHy4GgufModel('SQ-64'), false);
   assert.equal(isHy4GgufModel(undefined), false);
@@ -183,10 +189,14 @@ test('pilot 2: hy4SpeedHealth formats plain-English bottleneck diagnostics and o
   assert.match(pressured.summary, /DFly2\.1: backoff/);
 });
 
-test('delta check: Hy4.1 effort clamping strictly emits high or no_think and quant quality notes are honest', async () => {
-  assert.deepEqual(HY41_EFFORTS, ['no_think', 'high']);
+test('delta check: Hy4.1 effort normalization supports no_think, low, high, max and quant quality notes are honest', async () => {
+  assert.deepEqual(HY41_EFFORTS, ['no_think', 'low', 'high', 'max']);
   for (const off of ['none', 'off', 'no_think', false]) assert.equal(hy4NormalizeEffort(off), 'no_think');
-  for (const on of ['low', 'medium', 'high', 'max', 'xhigh', undefined]) assert.equal(hy4NormalizeEffort(on), 'high');
+  assert.equal(hy4NormalizeEffort('low'), 'low');
+  assert.equal(hy4NormalizeEffort('low', { allowLow: false }), 'high');
+  for (const high of ['medium', 'high', undefined]) assert.equal(hy4NormalizeEffort(high), 'high');
+  for (const max of ['max', 'xhigh']) assert.equal(hy4NormalizeEffort(max), 'max');
+  assert.equal(hy4NormalizeEffort('max', false), 'high');
   const { versionNote, HY4_CONTEXTS, HY4_PARALLEL_CHOICES: UI_PAR } = await bundle('./src/lib/native-catalog');
   assert.match(versionNote('Q4_K_M'), /Closest to BF16/i);
   assert.match(versionNote('IQ2_AH'), /Compact balanced/i);

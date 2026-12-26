@@ -75,7 +75,7 @@ test('4: what the box shows is the person\'s choice; the host\'s reports only op
   assert.doesNotMatch(models, /installed\.images, installed\.visionEnabled, installed\.visionDevice/, 'the host\'s picture fields no longer re-run the sync');
   assert.doesNotMatch(models, /installed\?\.visionEnabled, installed\?\.visionDevice/);
   // the host keeps the last known reader answer when its probe fails
-  assert.match(src('server/native-control.mjs'), /catch\{visionReader=snapshot\.visionReader===true;\}/);
+  assert.match(src('server/native-control.mjs'), /typeof status\.visionReader==='boolean'\?status\.visionReader:snapshot\.visionReader===true/);
   // a locked box stays clearly on
   assert.match(src('src/styles/liquid.css'), /\.native-image-reading input\[type='checkbox'\]:disabled:checked \{\s*opacity: 0\.8;/);
 });

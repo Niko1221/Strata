@@ -3692,5 +3692,11 @@
   "s9215": "„{0}“ aus Ihrer Bibliothek entfernen?",
   "s9216": "Im lokalen Netzwerk teilen",
   "s9217": "Zwischen installierten Engine-Versionen wechseln oder nicht mehr benötigte entfernen.",
-  "s9218": "Ein Modell wird ausgeführt. Entladen Sie es zuerst unter „Modelle“ und versuchen Sie es erneut."
+  "s9218": "Ein Modell wird ausgeführt. Entladen Sie es zuerst unter „Modelle“ und versuchen Sie es erneut.",
+  "s9219": "Empfohlen · 99,9 % Basisqualität",
+  "s9220": "Nahezu verlustfrei · 99,8 % Basisqualität",
+  "s9221": "Ausgewogen · 98,7 % Qualität (~95 % in 32 GB VRAM)",
+  "s9222": "Kompakt · passt in 32 GB VRAM",
+  "s9223": "Empfohlen · 26,2 GiB, passt problemlos in 32 GB VRAM",
+  "s9224": "Nach einem Anzeigefehler automatisch auf Prozessor-Darstellung umgeschaltet. Wählen Sie oben einen Modus, um es erneut zu versuchen."
 }

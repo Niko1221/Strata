@@ -112,7 +112,7 @@ test('reasoning has three levels: Off sends none, Low low, Medium and High high,
   const bridge = src('server/agent/agent-bridge.mjs');
   assert.match(bridge, /isNemoRoute \|\| isQwen4Route \? 'High'/);
   const profile = src('server/agent/profile.mjs');
-  assert.match(profile, /isNemoModel \? NEMOCHONK_LOCAL_EFFORTS : isHy4Model/);
+  assert.match(profile, /isNemoModel \? NEMOCHONK_LOCAL_EFFORTS : (?:isHy41Model \? HY41_LOCAL_EFFORTS : )?isHy4Model/);
   const index = src('server/index.mjs');
   assert.equal(index.split('nemochonkEffortWord(thinkKey)').length, 3, 'the chat and the endpoint turn the menu level into the request the same way');
   assert.match(src('server/agent/llm-shape.mjs'), /nemochonk\|qwen4-35b-a3b/, 'it pins nothing through strata_prefix: its own prefix cache');
