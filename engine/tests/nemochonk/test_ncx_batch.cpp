@@ -18,7 +18,7 @@ struct Engine {
     std::atomic<uint64_t>* interrupt = nullptr;
     uint64_t interrupt_seq = 0;
     int batch_slots = NCX_MAX_SLOTS, pos = 0, prefill_slot = 0, Tmax = 512, max_ctx = 1024;
-    int pp_max = 0, borrowed = 0;
+    int borrowed = 0;
     bool pp_on = false;
     int row_slot[NCX_MAX_SLOTS]{}, row_pos[NCX_MAX_SLOTS]{}, unavailable = -1;
     float d_logits[NCX_MAX_SLOTS * VOCAB]{};
@@ -35,7 +35,7 @@ struct Engine {
     }
     void clear_slot(int i) { history[i].clear(); ++resets[i]; }
     int pp_begin(int n, int tmax) {
-        assert(!pp_on && n <= pp_max && mapped[prefill_slot] >= pos + n);
+        assert(!pp_on && mapped[prefill_slot] >= pos + n);
         pp_on = true;
         return borrowed = std::max(n, tmax);
     }
@@ -208,7 +208,7 @@ int main() {
     // Lend prompt scratch for at most one window, including when a larger
     // workspace is offered. An active decoder needs the original scratch.
     e.max_ctx = 16384;
-    e.pp_max = 8192;
+    b.borrow_limit = 8192;
     start(2, {67}, 4);
     std::vector<int> ledger(10000, 41);
     ledger.back() = 50;
