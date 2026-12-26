@@ -95,7 +95,9 @@ public:
         if (threshold_bytes_ == 0 || freed_bytes == 0) return false;
         pending_freed_ = freed_bytes > SIZE_MAX - pending_freed_ ? SIZE_MAX : pending_freed_ + freed_bytes;
         if (pending_freed_ < threshold_bytes_) return false;
-        if (has_trimmed_ && interval_ns_ > 0 && now_ns >= last_trim_ns_ && (now_ns - last_trim_ns_) < interval_ns_)
+        if (has_trimmed_ && interval_ns_ > 0 &&
+            (now_ns < last_trim_ns_ ||
+             static_cast<uint64_t>(now_ns) - static_cast<uint64_t>(last_trim_ns_) < static_cast<uint64_t>(interval_ns_)))
             return false;
         pending_freed_ = 0;
         last_trim_ns_ = now_ns;
@@ -693,21 +695,42 @@ public:
         // the pool's idle bytes go first (never an image for them); the decisions below read the images only, so they are
         // the ones the cache makes with no pool
         trim_pool(held + incoming);
-        const size_t bytes_before_evict = bytes();
-        if (bytes() > budget_ - held - incoming) reuse_ = {};
+        size_t freed_for_trim = 0;
+        if (bytes() > budget_ - held - incoming) {
+            freed_for_trim += reuse_.bytes();
+            reuse_ = {};
+        }
+        const size_t entries_bytes_before = bytes_;
         while (!entries_.empty() && (entries_.size() >= slots_ || bytes_ > budget_ - held - incoming)) {
             // the oldest entry that does not hold a pinned shared prefix leaves, then the oldest pinned one but the
             // newest (#2255); with only the newest pinned one and the guarded donor left the new image does not fit
             if (!drop_oldest(entries_.size() < slots_)) return false;
         }
+        // When an evict sink (e.g. SSD BackgroundWriter) takes ownership of victims, their memory is still live
+        // until the sink finishes writing and frees them, so do not burn the heap-trim throttle prematurely.
+        if (!sink_ && entries_bytes_before > bytes_) freed_for_trim += entries_bytes_before - bytes_;
         trim_pool(held + incoming);   // (an evicted image that lived in the pool left its bytes idle)
-        const size_t bytes_after_evict = bytes();
-        if (bytes_before_evict > bytes_after_evict) maybe_trim_heap(bytes_before_evict - bytes_after_evict);
+        if (freed_for_trim > 0) maybe_trim_heap(freed_for_trim);
         return true;
     }
 
+    /// True when at least one non-pinned, non-guarded entry has been idle for at least `ttl_s` seconds.
+    bool has_expired(int64_t ttl_s, int64_t now_ns = 0) const noexcept {
+        if (ttl_s <= 0 || entries_.empty()) return false;
+        const int64_t capped_s = ttl_s > 2592000LL ? 2592000LL : ttl_s;
+        const int64_t now = now_ns > 0 ? now_ns : conversation_cache_steady_ns();
+        const int64_t ttl_ns = capped_s * int64_t{1000000000LL};
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const auto& e = entries_[i];
+            if (!e.pinned() && !(guarded_ != 0 && serials_[i] == guarded_) &&
+                e.last_used_ns > 0 && now >= e.last_used_ns && (now - e.last_used_ns) >= ttl_ns)
+                return true;
+        }
+        return false;
+    }
+
     /// Opt-in idle TTL expiration (STRATA_CONVERSATION_CACHE_TTL_S / --conversation-cache-ttl-s; 0 = disabled).
-    /// Drops non-pinned, non-guarded entries idle for at least `ttl_s` seconds and calls release_free_heap().
+    /// Drops non-pinned, non-guarded entries idle for at least `ttl_s` seconds, shrinks any attached pool, and calls release_free_heap().
     size_t prune_expired(int64_t ttl_s, size_t* freed_bytes_out = nullptr, int64_t now_ns = 0) {
         if (freed_bytes_out) *freed_bytes_out = 0;
         if (ttl_s <= 0 || entries_.empty()) return 0;
@@ -729,7 +752,9 @@ public:
         }
         if (expired > 0) {
             const size_t bytes_after = bytes();
-            if (freed_bytes_out) *freed_bytes_out = bytes_before > bytes_after ? (bytes_before - bytes_after) : 0;
+            const size_t freed = bytes_before > bytes_after ? (bytes_before - bytes_after) : 0;
+            if (freed_bytes_out) *freed_bytes_out = freed;
+            if (pool_ != nullptr && freed > 0) pool_->shrink(freed);
             release_free_heap();
         }
         return expired;

@@ -4,9 +4,25 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <vector>
 
 namespace {
+
+class MockPoolBudget final : public strata::core::SegmentPoolBudget {
+public:
+    size_t idle_bytes() const override { return idle; }
+    size_t shrink(size_t want) override {
+        ++shrink_calls;
+        last_shrink_want = want;
+        const size_t given = want < idle ? want : idle;
+        idle -= given;
+        return given;
+    }
+    size_t idle = 0;
+    size_t shrink_calls = 0;
+    size_t last_shrink_want = 0;
+};
 
 int g_pass = 0;
 int g_fail = 0;
@@ -58,6 +74,15 @@ void test_heap_trim_tracker() {
     check(tr.pending_freed_bytes() == 0 && tr.trim_count() == 1, "trim resets pending and increments count");
     check(!tr.note_freed(2048, 2000 + 4999LL * 1000000LL, fn) && calls == 1, "interval throttles early re-trim");
     check(tr.note_freed(1, 2000 + 5000LL * 1000000LL, fn) && calls == 2, "elapsed interval permits next trim");
+    check(!tr.note_freed(2048, 1000, fn) && calls == 2, "backward clock stays throttled instead of bypassing interval");
+
+    // Signed subtraction overflow guard: negative last_trim_ns_ followed by near-INT64_MAX now_ns.
+    strata::core::HeapTrimTracker edge(1024, 5000LL * 1000000LL);
+    int edge_calls = 0;
+    auto edge_fn = [&] { ++edge_calls; };
+    check(edge.note_freed(2048, -10, edge_fn) && edge_calls == 1, "negative initial timestamp trims");
+    check(edge.note_freed(2048, std::numeric_limits<int64_t>::max() - 5, edge_fn) && edge_calls == 2,
+          "wide negative-to-INT64_MAX timestamp delta avoids signed overflow");
 }
 
 void test_ttl_expiration() {
@@ -78,11 +103,20 @@ void test_ttl_expiration() {
     cache.touch_serial(touched_serial, 95 * kSec);
 
     size_t freed = 123;
+    check(!cache.has_expired(0, 120 * kSec), "has_expired false when ttl=0");
+    check(!cache.has_expired(60, 65 * kSec), "has_expired false before any entry reaches ttl");
+    check(cache.has_expired(60, 120 * kSec), "has_expired true when unpinned unguarded entry expired");
     check(cache.prune_expired(0, &freed, 120 * kSec) == 0 && freed == 0 && cache.size() == 5,
           "ttl=0 disables expiration");
 
+    MockPoolBudget pool;
+    pool.idle = 1 << 20;
+    cache.set_pool(&pool);
     check(cache.prune_expired(60, &freed, 120 * kSec) == 1 && freed >= 4096,
           "only unpinned unguarded stale entry expires");
+    check(pool.shrink_calls == 1 && pool.last_shrink_want == freed,
+          "prune_expired shrinks attached SegmentPoolBudget by freed bytes");
+    check(!cache.has_expired(60, 120 * kSec), "has_expired false when only pinned/guarded/fresh entries remain");
     check(cache.size() == 4, "4 entries survive TTL sweep");
     check(cache.find(guarded_serial) != nullptr, "guarded entry survives TTL sweep");
     check(cache.find(touched_serial) != nullptr, "touched entry survives TTL sweep");
@@ -90,9 +124,22 @@ void test_ttl_expiration() {
     check(cache.best(std::vector<int32_t>{2, 3, 4, 99}, {}, true).tokens == 3, "pinned entry still matches");
     check(cache.prune_expired(60, &freed, 5 * kSec) == 0 && freed == 0, "non-monotonic clock never underflows");
     cache.unguard();
+    check(cache.has_expired(60, 120 * kSec), "has_expired true once stale guarded entry is unguarded");
     check(cache.prune_expired(60, &freed, 120 * kSec) == 1 && cache.size() == 3,
           "previously guarded stale entry expires once unguarded");
+    check(pool.shrink_calls == 2, "second expiration shrinks attached pool again");
     check(cache.prune_expired(2592000LL * 2, &freed, 120 * kSec) == 0, "huge ttl_s caps safely without overflow");
+
+    // Re-put after restore skip with last_used_ns reset refreshes timestamp so it does not immediately expire.
+    const auto idx = cache.best(std::vector<int32_t>{5, 6, 7, 99}, {}, true).index;
+    auto taken = cache.take(idx);
+    taken.last_used_ns = 0;
+    const int64_t before_reput = strata::core::conversation_cache_steady_ns();
+    check(cache.put(std::move(taken)), "re-put entry after resetting last_used_ns");
+    const uint64_t re_serial = cache.best(std::vector<int32_t>{5, 6, 7, 99}, {}, true).serial;
+    const auto* re_entry = cache.find(re_serial);
+    check(re_entry != nullptr && re_entry->last_used_ns > 0 && re_entry->last_used_ns >= before_reput,
+          "re-put stamps fresh steady_clock timestamp");
 }
 
 void test_make_room_and_superseded_trim() {
@@ -109,6 +156,17 @@ void test_make_room_and_superseded_trim() {
     ext.live.ids = {20, 21, 22, 23};
     check(cache.drop_superseded(ext.live.ids, {}, {}, true) == 1, "drop_superseded drops extended prefix");
     check(cache.heap_trim_count() > trims_before, "drop_superseded notifies HeapTrimTracker");
+
+    // With an evict sink (e.g. SSD BackgroundWriter), victims stay alive in the sink so make_room must not trim yet.
+    strata::core::ConversationCache sink_cache(12000, 4);
+    sink_cache.configure_heap_trim(2048, 0);
+    std::vector<strata::core::SavedConversation> held_by_sink;
+    sink_cache.set_evict_sink([&](strata::core::SavedConversation&& v) { held_by_sink.push_back(std::move(v)); });
+    check(sink_cache.put(make_entry(40, 4096, 1)), "sink_cache put 40");
+    check(sink_cache.put(make_entry(50, 4096, 2)), "sink_cache put 50");
+    check(sink_cache.put(make_entry(60, 4096, 3)), "sink_cache put 60 evicts 40 to sink");
+    check(held_by_sink.size() == 1 && sink_cache.heap_trim_count() == 0,
+          "make_room does not trigger HeapTrimTracker while evict sink retains victim");
 }
 
 }  // namespace

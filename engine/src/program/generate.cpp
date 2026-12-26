@@ -19087,7 +19087,8 @@ int main(int argc, char** argv) {
                                        ? o.conversation_cache_ttl_s
                                        : strata::core::conversation_cache_ttl_env_s();
         auto prune_idle_conversations = [&]() {
-            if (conv_ttl_s <= 0 || !conversations.enabled()) return;
+            if (conv_ttl_s <= 0 || !conversations.enabled() || !conversations.has_expired(conv_ttl_s)) return;
+            if (segpool != nullptr || ckpt_pool.on()) (void) cudaDeviceSynchronize();
             size_t freed_b = 0;
             const size_t expired = conversations.prune_expired(conv_ttl_s, &freed_b);
             if (expired > 0) {
@@ -21573,11 +21574,13 @@ int main(int argc, char** argv) {
         auto next_line = [&](std::string& out) -> bool {
             std::unique_lock<std::mutex> lk(in_mu);
             const auto ready = [&] { return !in_lines.empty() || in_eof; };
+            const int64_t ttl_poll_s = conv_ttl_s > 0 ? std::clamp<int64_t>(conv_ttl_s, int64_t{1}, int64_t{60}) : 0;
 #if defined(STRATA_GPU_METAL)
             const long idle_ms = 0;   // no fixed idle timer: the arena follows memory (see window.cpp)
             const bool on_pressure = true;
             if (strata::metal_engine::arena_dynamic()) {
                 const auto t0 = std::chrono::steady_clock::now();
+                auto ttl_last = t0;
                 auto roomy_since = std::chrono::steady_clock::time_point{};
                 while (!in_cv.wait_for(lk, std::chrono::milliseconds(100), ready)) {
                     const auto now = std::chrono::steady_clock::now();
@@ -21609,6 +21612,10 @@ int main(int argc, char** argv) {
                     } else {
                         roomy_since = {};
                     }
+                    if (ttl_poll_s > 0 && now - ttl_last >= std::chrono::seconds(ttl_poll_s)) {
+                        prune_idle_conversations();
+                        ttl_last = now;
+                    }
                     lk.lock();
                 }
             }
@@ -21616,14 +21623,22 @@ int main(int argc, char** argv) {
             // another process needs the memory (checked every 100 ms)
             else if ((idle_ms > 0 || on_pressure) && !arena_released) {
                 const auto t0 = std::chrono::steady_clock::now();
+                auto ttl_last = t0;
                 uint64_t wired_low = UINT64_MAX;
                 while (!in_cv.wait_for(lk, std::chrono::milliseconds(100), ready)) {
-                    const long idle = (long) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+                    const auto now = std::chrono::steady_clock::now();
+                    const long idle = (long) std::chrono::duration_cast<std::chrono::milliseconds>(now - t0).count();
                     if ((idle_ms > 0 && idle >= idle_ms) || strata::metal_engine::idle_pressure(wired_low)) {
                         lk.unlock();
                         arena_released = strata::metal_engine::idle_release();
                         lk.lock();
                         break;
+                    }
+                    if (ttl_poll_s > 0 && now - ttl_last >= std::chrono::seconds(ttl_poll_s)) {
+                        lk.unlock();
+                        prune_idle_conversations();
+                        ttl_last = now;
+                        lk.lock();
                     }
                 }
             }
@@ -21637,8 +21652,8 @@ int main(int argc, char** argv) {
                 lk.lock();
                 if (!more) break;
             }
-            if (conv_ttl_s > 0) {
-                while (!in_cv.wait_for(lk, std::chrono::seconds(60), ready)) {
+            if (ttl_poll_s > 0) {
+                while (!in_cv.wait_for(lk, std::chrono::seconds(ttl_poll_s), ready)) {
                     lk.unlock();
                     prune_idle_conversations();
                     lk.lock();
@@ -27971,6 +27986,7 @@ int main(int argc, char** argv) {
                                  k + 1, (long long) (k < now.size() ? now[k].start : -1));
                 }
             }
+            prune_idle_conversations();
 #ifdef STRATA_WITH_LOOP
             auto parked = conversations.best(ids, req_imgs, want_cvec, want_loop_key);   // (found again when the SSD read evicts)
 #else
@@ -28514,6 +28530,7 @@ int main(int argc, char** argv) {
                                  (long long) strata::program::conv_cache::kRestoreFirstUseMib);
                     auto retry = std::move(*incoming);
                     incoming.reset();
+                    retry.last_used_ns = 0;
                     if (!conversations.put(std::move(retry)))
                         std::fprintf(stderr, "strata serve: conversation cache: could not return the skipped snapshot\n");
                     err.clear();
@@ -29130,6 +29147,7 @@ int main(int argc, char** argv) {
                     const int64_t ps = shared_kv_page_size();
                     const int64_t need_p = ((int64_t) incoming->live.ids.size() + ps - 1) / ps;
                     if (!evict_idle_shared_kv(need_p, slot_source, admit_slot, /*ignore_in_main=*/true, /*allow_evict_main=*/false)) {
+                        incoming->last_used_ns = 0;
                         (void) conversations.put(std::move(*incoming));
                         incoming.reset();
                         release_main_shared_kv();
@@ -29144,6 +29162,7 @@ int main(int argc, char** argv) {
                         use_mtp && (stages.empty() || mtp_first) ? &active_mtp().kv_state() : nullptr, err) !=
                     strata::core::ConversationRestore::restored) {
                     if (strata::core::shared_kv_is_pool_oom_error(err) && cudaPeekAtLastError() == cudaSuccess) {
+                        incoming->last_used_ns = 0;
                         (void) conversations.put(std::move(*incoming));
                         incoming.reset();
                         release_main_shared_kv();
@@ -29174,6 +29193,7 @@ int main(int argc, char** argv) {
                     if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("ERR stage sync\n"); return 1; }
                 }
                 if (incoming_skv_oom) {
+                    incoming->last_used_ns = 0;
                     (void) conversations.put(std::move(*incoming));
                     incoming.reset();
                     release_main_shared_kv();
