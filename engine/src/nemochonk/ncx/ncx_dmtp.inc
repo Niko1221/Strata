@@ -186,6 +186,9 @@ bool Engine::load_dmtp(const std::string& path) {
                 const size_t n = (size_t)std::min<uint64_t>(CH, n4 - o);
                 hb.resize(n);
                 if (!m.pack.pread_all(hb.data(), m.pack.sec_off[4] + o, n)) { std::fprintf(stderr, "dmtp5 expert read failed\n"); return false; }
+#if !defined(_WIN32)
+                if (m.pack.fd >= 0) (void)::posix_fadvise(m.pack.fd, (off_t)(m.pack.sec_off[4] + o), (off_t)n, POSIX_FADV_DONTNEED);
+#endif
                 CK(cudaMemcpy(m.d_sec4 + o, hb.data(), n, cudaMemcpyHostToDevice));
             }
             for (size_t i = 0; i < tab.size(); ++i) {
@@ -666,9 +669,8 @@ int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vect
         record_hist = true;
         forward(vt.data(), K + 1);
         record_hist = false;
-        logits(0, K + 1);
         int am[8];
-        argmax_rows(K + 1, am);
+        logits_argmax(0, K + 1, am);
         int n_acc = 0;
         while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
         // emit accepted drafts and the bonus target token

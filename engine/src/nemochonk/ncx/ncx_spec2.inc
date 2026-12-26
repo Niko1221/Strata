@@ -666,19 +666,19 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     int n_acc = 0;
     if (K == 0) {
         e.forward(vt.data(), 1);
-        e.logits(0, 1);
         if (sampler) {
+            e.logits(0, 1);
             if (prepare_sampler) prepare_sampler(1);
             am[0] = sampler(0);
         } else {
-            am[0] = e.argmax_row0();
+            e.logits_argmax(0, 1, am);
         }
     } else {
         e.record_hist = true;
         e.forward(vt.data(), K + 1);
         e.record_hist = false;
-        e.logits(0, K + 1);
         if (sampler) {
+            e.logits(0, K + 1);
             // P20: batch-filter all K+1 verify rows on GPU in ONE pass + ONE sync (zero RNG change), then sample sequentially.
             if (prepare_sampler) prepare_sampler(K + 1);
             // Target Direct Sample Match: evaluate one target sample per verified row in sequence and stop at the
@@ -692,7 +692,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
                 }
             }
         } else {
-            e.argmax_rows(K + 1, am);
+            e.logits_argmax(0, K + 1, am);
             while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
             // an accepted draft that is an EOS ends the answer there; and no more than the budget may be committed: roll the state back to that row, so the engine state
             // (position, recurrent state) is exactly what a plain run has at the end (the EOS is never fed). The bonus is am[n_acc] == that draft.
