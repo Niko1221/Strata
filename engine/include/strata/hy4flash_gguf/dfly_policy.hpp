@@ -19,6 +19,13 @@ struct DflyCostConfig {
     /// Cost of a round verifying kv drafts relative to kv = 0, used until kv has been measured: the H20 W1..W4
     /// verify sweep at depth 128 (15.7, 21.4, 25.0, 29.5 ms), extended linearly past kv = 3.
     std::array<double, kDflyPolicySlots + 1> cost_ratio{1.0, 1.36, 1.59, 1.88, 2.17, 2.46, 2.75, 3.04, 3.33};
+    /// Plan 3 T2: offload-calibrated start priors (16-32 GB partial-VRAM cards where each drafted row brings
+    /// additional RAM/PCIe expert misses; applied automatically when offload_verify is active).
+    static DflyCostConfig offload_defaults() {
+        DflyCostConfig cfg;
+        cfg.cost_ratio = {1.0, 1.60, 2.18, 2.74, 3.30, 3.85, 4.40, 4.95, 5.50};
+        return cfg;
+    }
     /// Weight faster and slower timing samples separately to limit the effect of transient stalls.
     double cost_alpha = 0.2, cost_alpha_up = 0.05;
     /// A sample is clamped to [lo, hi] x the current estimate, so one slow round moves the estimate by at most
@@ -45,6 +52,7 @@ struct DflyGateConfig {
     double eta = 0.05;          ///< learning rate of the per-request bias; 0: the offline fit only
     double bias_limit = 2.0;    ///< |bias| stays below this (in logits)
     double rate_decay = 0.9;    ///< lambda: decayed tokens over decayed ms, per round
+    int first_round_cap = kDflyPolicySlots; ///< Plan 3 T2: cap the very first check width on offload cards
     DflyCostConfig costs;
 };
 

@@ -105,8 +105,14 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     // ---- what this request may be
     if (req.prompt == nullptr || req.prompt->empty()) { err = "dfly: an empty prompt"; return DflyFinish::error; }
     if (req.max_new < 1) { err = "dfly: max_new must be >= 1"; return DflyFinish::error; }
-    if (req.k_max < 1 || req.k_max > DflyDrafter::kMaxK) {
-        err = "dfly: k_max must be 1.." + std::to_string(DflyDrafter::kMaxK);
+    const bool have_dfly_req = !req.draft_path.empty();
+    const bool use_suffix_req = req.enable_suffix || [] {
+        const char* e = std::getenv("STRATA_HY4_FLASH_SUFFIX_DRAFT");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    const int max_allowed_k = have_dfly_req ? DflyDrafter::kMaxK : SuffixLookupDrafter::kMaxDraftTokens;
+    if (req.k_max < 1 || req.k_max > max_allowed_k) {
+        err = "dfly: k_max must be 1.." + std::to_string(max_allowed_k);
         return DflyFinish::error;
     }
     const KSeq& kseq = forced_k_seq();
@@ -195,17 +201,17 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         co.want_logits = true;
         co.logits_last_only = tail_one_row;
         co.device_logits_out = req.device_logits ? &dlg : nullptr;
-        co.dfly = &rt.tail;
+        co.dfly = have_dfly_req ? &rt.tail : nullptr;
         co.exact_columns = false;
         bool cancelled = false;
         co.cancel = req.should_stop;
         co.cancelled_out = &cancelled;
-        rt.tail.mode = DflyCapture::Mode::prefill_tail;
+        if (have_dfly_req) rt.tail.mode = DflyCapture::Mode::prefill_tail;
         if (!forward_prefill(gguf, g, pack, rest, lg, err, co)) {
             if (cancelled) return DflyFinish::cancel;
             return fail("dfly: the prompt's last chunk: " + err);
         }
-        if (!rt.tail.valid || (req.device_logits && dlg == nullptr))
+        if ((have_dfly_req && !rt.tail.valid) || (req.device_logits && dlg == nullptr))
             return fail("dfly: the prompt's last chunk: " + err);
     }
     st.prefill_ms = ms_since(t_pf);
@@ -213,17 +219,29 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
 
     // ---- the drafter, once the target is warm: the expert tier has been sized from the VRAM that was free.
     // Checked before anything is output, so a request that cannot draft fails without a partial answer.
+    const bool have_dfly = have_dfly_req;
+    const bool use_suffix = use_suffix_req;
+    if (!have_dfly && !use_suffix) {
+        err = "dfly: requires either a DFly draft_path or enable_suffix=true";
+        return DflyFinish::error;
+    }
     const bool offload_verify = !dense_experts_complete(dense);
     if (offload_verify && !expert_window_enabled()) {
         err = "dfly: a partial expert tier requires the offload verification window "
               "(STRATA_HY4_FLASH_WINDOW=1, STRATA_HY4_FLASH_ASYNC_MOE=1, STRATA_DF_PDL=0)";
         return DflyFinish::error;
     }
-    if (!rt.drafter.loaded() && !rt.drafter.load(req.draft_path, g, err)) return DflyFinish::error;
+    if (have_dfly && !rt.drafter.loaded() && !rt.drafter.load(req.draft_path, g, err)) return DflyFinish::error;
 
-    if (req.k_max > rt.drafter.max_drafts()) {
+    if (have_dfly && req.k_max > rt.drafter.max_drafts()) {
         err = "dfly: --draft-max exceeds the GGUF block size minus the anchor";
         return DflyFinish::error;
+    }
+    // Plan 3 T2: apply offload-calibrated cost ratios & small first-check cap when experts are offloaded.
+    if (offload_verify && req.window == DflyWindow::confidence && std::getenv("STRATA_HY4_FLASH_DFLY_GATE") == nullptr) {
+        gcfg.costs = DflyCostConfig::offload_defaults();
+        gcfg.first_round_cap = 2;
+        gate = DflyConfidenceGate(gcfg, &rt.verify_costs);
     }
 
     // ---- the first output, from the prompt's last row; it is output but not yet in the cache. Picked BEFORE
@@ -236,33 +254,50 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     if (req.emit && !req.emit(xa, first_row)) return DflyFinish::cancel;
     if (is_stop(xa)) return DflyFinish::stop;
     if ((int) produced.size() >= req.max_new) return DflyFinish::length;
-    if (!rt.drafter.bound() && !rt.drafter.bind(dense, cache, err)) return DflyFinish::error;
-    const std::array<int, 5> layers = rt.drafter.target_layers();
+    if (have_dfly && !rt.drafter.bound() && !rt.drafter.bind(dense, cache, err)) return DflyFinish::error;
+    const std::array<int, 5> layers = have_dfly ? rt.drafter.target_layers() : std::array<int, 5>{0, 0, 0, 0, 0};
     int a = N;
     DflyContext ctx;
-    if (!dfly_context_from_capture(rt.tail, 0, layers, ctx, err)) return fail("dfly: " + err);
+    if (have_dfly && !dfly_context_from_capture(rt.tail, 0, layers, ctx, err)) return fail("dfly: " + err);
+    if (use_suffix) {
+        rt.suffix.reset();
+        // Plan 2 E4: seed optional OpenAI prediction tokens BEFORE prompt tokens.
+        if (req.prediction != nullptr && !req.prediction->empty())
+            rt.suffix.seed_prediction(req.prediction->data(), req.prediction->size());
+        rt.suffix.append(history.data(), history.size());
+    }
 
     const auto t_dec = std::chrono::steady_clock::now();
-    int32_t draft[DflyDrafter::kMaxK];
+    int32_t draft[SuffixLookupDrafter::kMaxDraftTokens];
     float conf[DflyDrafter::kMaxK];
     long round_index = 0;
-    // Adaptive backoff on tight/offload GPUs: default K=3 (4-row pass) when experts live in RAM
-    // vs full K=k_max (5..7) when experts fit in VRAM, and throttle down if acceptance drops.
+    // Plan 3 S11: cap draft width when SSD expert store is actively reading from SSD.
+    const bool ssd_active = forward_ssd_active(dense);
+    const int hw_k_cap = ssd_active ? std::min(req.k_max, 2) : req.k_max;
+    // Plan 3 T2: adaptive backoff on tight/offload GPUs (start small K<=2..3, transition to true
+    // 0-cost token-graph AR mode on low-acceptance prose with periodic re-probe).
     double ema_accept = 1.0;
-    int backoff_cap = offload_verify ? std::min(req.k_max, 3) : req.k_max;
+    int backoff_cap = offload_verify ? std::min(hw_k_cap, ssd_active ? 1 : 3) : hw_k_cap;
     int low_streak = 0;
     int pause_left = 0;
     int pause_len = 16;
+    bool need_dfly_resync = false;
+    const int copy_max = [] (int req_max) {
+        const char* e = std::getenv("STRATA_HY4_FLASH_COPY_WINDOW_MAX");
+        const int v = e ? std::atoi(e) : req_max;
+        return std::clamp(v, 1, SuffixLookupDrafter::kMaxDraftTokens);
+    }(req.suffix_copy_max);
     for (;;) {
         if (req.should_stop && req.should_stop()) { st.decode_ms = ms_since(t_dec); return DflyFinish::cancel; }
-        if (cache.len != a || (int) history.size() != a + 1 || ctx.source_pos != a - 1)
+        if (cache.len != a || (int) history.size() != a + 1 || (have_dfly && !need_dfly_resync && ctx.source_pos != a - 1))
             return fail("dfly: internal state out of step at " + std::to_string(a));
         const auto t_round = std::chrono::steady_clock::now();
         const int remaining = req.max_new - (int) produced.size();
-        const int eff_max = offload_verify ? std::min(req.k_max, backoff_cap) : req.k_max;
+        const int eff_max = offload_verify ? std::min(hw_k_cap, backoff_cap) : hw_k_cap;
         int cap = std::min(eff_max, remaining - 1);
-        // Plan 3 T2: 0-cost prose backoff — skip proposing entirely while paused and re-probe periodically.
-        const bool t2_paused = offload_verify && req.window == DflyWindow::fixed && kseq.ks.empty() && pause_left > 0;
+        // Plan 3 T2: 0-cost prose backoff — skip proposing entirely while paused and stay on the fast
+        // 1-token CUDA graph (no DflyCapture overhead!), doing one capture resync right before re-probing.
+        const bool t2_paused = have_dfly && offload_verify && kseq.ks.empty() && pause_left > 0;
         if (t2_paused) {
             cap = 0;
             --pause_left;
@@ -271,12 +306,13 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         while (cap > 0 && indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, a, 1).engaged !=
                               indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, a, cap + 1).engaged)
             --cap;
-        // The legal maximum is cap; every window drafts all of it (the test hook may draft less).
-        int k = cap;
-        if (!kseq.ks.empty()) k = std::min(cap, kseq.at(round_index));
+        int k = have_dfly ? cap : 0;
+        if (have_dfly && !kseq.ks.empty()) k = std::min(cap, kseq.at(round_index));
         bool fell_back = false;
         double propose_ms = 0.0;
-        if (k > 0) {
+        int dfly_k = 0;
+        int suffix_k = 0;
+        if (have_dfly && k > 0 && !need_dfly_resync) {
             const auto tp = std::chrono::steady_clock::now();
             const DflyResult r = rt.drafter.propose(xa, a, ctx, k, draft, conf, err);
             propose_ms = ms_since(tp);
@@ -288,131 +324,238 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
                 fell_back = true;
             } else if (r != DflyResult::ok) {
                 return fail("dfly: propose at " + std::to_string(a) + " (" + dfly_result_name(r) + "): " + err);
+            } else {
+                dfly_k = k;
+            }
+        } else {
+            k = 0;
+        }
+        // How many of the k DFly drafts the verify takes.
+        int kv = dfly_k;
+        if (dfly_k > 0 && !kvseq.ks.empty()) kv = std::min(dfly_k, kvseq.at(round_index));
+        else if (dfly_k > 0 && req.window == DflyWindow::confidence) {
+            kv = gate.choose(conf, dfly_k);
+            if (offload_verify && kv == 0 && ++low_streak >= 4) {
+                pause_left = pause_len;
+                pause_len = std::min(pause_len * 2, 64);
+                low_streak = 0;
+            } else if (kv > 0) {
+                low_streak = 0;
             }
         }
-        // How many of the k drafts the verify takes: all of them, or the confidence gate's (or the hook's) prefix.
-        int kv = k;
-        if (k > 0 && !kvseq.ks.empty()) kv = std::min(k, kvseq.at(round_index));
-        else if (k > 0 && req.window == DflyWindow::confidence) kv = gate.choose(conf, k);
+        // Plan 2 E2-E4: Zero-VRAM SuffixLookupDrafter (standalone OR chained after DFly via propose_after).
+        if (use_suffix && kseq.ks.empty() && remaining > 1) {
+            int max_total = std::min(remaining - 1, have_dfly ? std::max(DflyDrafter::kMaxK, copy_max) : copy_max);
+            if (ssd_active) max_total = std::min(max_total, 2);
+            if (kv == 0) {
+                // Standalone zero-VRAM suffix proposal (or DFly paused/gated to 0!).
+                const int got = rt.suffix.propose(max_total, draft);
+                if (got > 0) {
+                    // Enforce indexer engagement boundary across the first chunk.
+                    int legal = got;
+                    while (legal > 0 && indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, a, 1).engaged !=
+                                        indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, a,
+                                                     std::min(legal, DflyDrafter::kMaxK) + 1).engaged)
+                        --legal;
+                    suffix_k = legal;
+                }
+            } else if (kv < max_total) {
+                // Chain suffix continuation right after DFly2.1's chosen prefix (E2).
+                int mlen = 0;
+                const int got = rt.suffix.propose_after(draft, kv, max_total - kv, draft + kv, &mlen);
+                if (got > 0 && mlen >= 4) {
+                    suffix_k = got;
+                }
+            }
+        }
         ++round_index;
-        const int w = kv + 1;
-        std::vector<int32_t> inputs{xa};
-        for (int j = 0; j < kv; ++j) inputs.push_back(draft[j]);
-        // The verify consumes the proposal: the same anchor and context, a prefix of the rows it wrote.
-        if (k > 0 && !rt.drafter.consume_pending(a, w, ctx.generation, err))
-            return fail("dfly: the verify does not match the pending proposal: " + err);
+        const int total_drafts = kv + suffix_k;
+        // Consume DFly's pending proposal if DFly proposed this round.
+        if (dfly_k > 0) {
+            const int dfly_consume_w = std::min(kv + 1, DflyDrafter::kMaxK + 1);
+            if (!rt.drafter.consume_pending(a, dfly_consume_w, ctx.generation, err))
+                return fail("dfly: the verify does not match the pending proposal: " + err);
+        }
 
-        // ---- the verify: one exact pass, every row's logits, the window captured
-        ForwardOptions co = fo;
-        co.history = &history;   // the committed sequence; the window's own tokens come from `inputs`
-        co.want_logits = true;
-        co.logits_last_only = false;
-        co.device_logits_out = req.device_logits ? &dlg : nullptr;
-        co.dfly = &rt.win;
-        // With offloaded experts use the target's ordinary speculative verification window.
-        // The capture still records all candidate rows for Dfly's next proposal and rewind.
-        co.speculative = offload_verify;
-        co.decode_equivalent = offload_verify;
-        co.exact_columns = true;
-        rt.win.mode = DflyCapture::Mode::verify_window;
-        dlg = nullptr;
-        // Snapshot SWA ring slots before speculative verify writes [a, a+w) so draft rejection
-        // restores exact ring bytes across 511/512/513 wrap boundaries.
-        if (w > 1 && cache.has_rings() && !kv_cache_swa_snapshot(cache, a, w, nullptr))
-            return fail("dfly: SWA ring snapshot failed at " + std::to_string(a));
-        const auto tv = std::chrono::steady_clock::now();
-        const bool ok = forward_prefill(gguf, g, pack, inputs, lg, err, co);
-        const double verify_ms = ms_since(tv);
-        st.verify_ms += verify_ms;
-        const bool rows = req.device_logits ? dlg != nullptr : lg.size() >= (std::size_t) w * (std::size_t) vocab;
-        if (!ok || !rt.win.valid || !rows)
-            return fail("dfly: verify at " + std::to_string(a) + " (w " + std::to_string(w) + "): " + err);
-
-        // ---- row by row: sample-and-match. Each pick sees the picks before it in `history`, as the plain path's
-        // would; a row past a pick that differs from its draft is never read.
+        // ---- the verify: supports both single-chunk (<= 8 rows) and Plan 2 E3 multi-chunk copy windows
+        // (up to 32 tokens verified in exact <= 8-row GPU graph groups with early exit on first mismatch).
+        const int max_chunk_drafts = DflyDrafter::kMaxK; // 7 drafts + 1 anchor = 8 rows per GPU verify graph
         std::vector<int32_t> out;
         int m = 0, r = 0;
+        int cur_a = a;
+        int32_t cur_xa = xa;
+        int verified_offset = 0;
         DflyFinish fin = DflyFinish::error;
         bool finished = false;
-        for (int j = 0; j < w; ++j) {
-            const int64_t y = pick(row_of((std::size_t) j), history);
-            if (y < 0) { fin = DflyFinish::nonfinite; finished = true; break; }
-            const bool match = j < kv && y == draft[j];
-            out.push_back((int32_t) y);
-            history.push_back((int32_t) y);
-            ++m;
-            if (match) ++r;
-            if (is_stop((int32_t) y)) { fin = DflyFinish::stop; finished = true; break; }
-            if ((int) produced.size() + m >= req.max_new) { fin = DflyFinish::length; finished = true; break; }
-            if (!match) break;   // the correction, or the bonus when j == kv
-        }
-        const int new_len = a + m;
-        if (!dfly_rewind(dense, cache, rt.win, new_len, err))
-            return fail("dfly: rewind from " + std::to_string(a + w) + " to " + std::to_string(new_len) + ": " + err);
-        const double round_ms = ms_since(t_round);
-        // Only a round that ran what the window chose teaches it; a fallback paid for a proposal it did not use,
-        // and a forced (test hook) round was not the window's choice.
-        if (req.window == DflyWindow::confidence && k > 0 && !fell_back && kseq.ks.empty() && kvseq.ks.empty())
-            gate.observe(conf, kv, m, r, round_ms - propose_ms, round_ms);
+        double round_verify_ms = 0.0;
+        const bool skip_capture = t2_paused && pause_left > 0 && suffix_k == 0;
+        if (skip_capture) need_dfly_resync = true;
+        bool captured_last_chunk = false;
+        int last_chunk_m = 0;
 
-        // ---- committed: only now statistics and output (`history` took each pick as it was made)
-        st.drafted += k;
-        if (kv < k) ++st.gated;
-        if (kv > 0) {
-            ++st.rounds;
-            st.offered += kv;
-            st.accepted += r;
-            st.round_outputs += m;
-            ++st.kr[{kv, r}];
-            ema_accept = 0.85 * ema_accept + 0.15 * ((double) r / (double) kv);
-            if (offload_verify && req.window == DflyWindow::fixed) {
-                if (r > 0) {
-                    low_streak = 0;
-                    pause_len = 16;
-                }
-                if (ema_accept < 0.25 && backoff_cap > 1) {
-                    --backoff_cap;
-                    low_streak = 0;
-                } else if (ema_accept < 0.15 && backoff_cap == 1 && r == 0) {
-                    if (++low_streak >= 4) {
-                        pause_left = pause_len;
-                        pause_len = std::min(pause_len * 2, 64);
-                        low_streak = 0;
+        for (;;) {
+            const int rem_drafts = total_drafts - verified_offset;
+            int chunk_kv = std::min(rem_drafts, max_chunk_drafts);
+            while (chunk_kv > 0 && indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, cur_a, 1).engaged !=
+                                       indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, cur_a, chunk_kv + 1).engaged)
+                --chunk_kv;
+            const int w = chunk_kv + 1;
+            std::vector<int32_t> inputs{cur_xa};
+            for (int j = 0; j < chunk_kv; ++j) inputs.push_back(draft[verified_offset + j]);
+
+            ForwardOptions co = fo;
+            co.history = &history;
+            co.want_logits = true;
+            co.logits_last_only = (w == 1);
+            co.device_logits_out = req.device_logits ? &dlg : nullptr;
+            const bool want_capture = have_dfly && !skip_capture;
+            co.dfly = want_capture ? &rt.win : nullptr;
+            co.speculative = offload_verify && (w > 1);
+            co.decode_equivalent = offload_verify && (w > 1);
+            co.exact_columns = (w > 1) || want_capture;
+            if (want_capture) rt.win.mode = DflyCapture::Mode::verify_window;
+            dlg = nullptr;
+            if (w > 1 && cache.has_rings() && !kv_cache_swa_snapshot(cache, cur_a, w, nullptr))
+                return fail("dfly: SWA ring snapshot failed at " + std::to_string(cur_a));
+            const auto tv = std::chrono::steady_clock::now();
+            const bool ok = forward_prefill(gguf, g, pack, inputs, lg, err, co);
+            const double c_verify_ms = ms_since(tv);
+            round_verify_ms += c_verify_ms;
+            st.verify_ms += c_verify_ms;
+            const bool rows = req.device_logits ? dlg != nullptr : lg.size() >= (std::size_t) w * (std::size_t) vocab;
+            if (!ok || (want_capture && !rt.win.valid) || !rows)
+                return fail("dfly: verify at " + std::to_string(cur_a) + " (w " + std::to_string(w) + "): " + err);
+
+            int cm = 0, cr = 0;
+            bool all_matched = true;
+            for (int j = 0; j < w; ++j) {
+                const int64_t y = pick(row_of((std::size_t) j), history);
+                if (y < 0) { fin = DflyFinish::nonfinite; finished = true; all_matched = false; break; }
+                const bool match = j < chunk_kv && y == draft[verified_offset + j];
+                out.push_back((int32_t) y);
+                history.push_back((int32_t) y);
+                ++cm;
+                ++m;
+                if (match) { ++cr; ++r; }
+                if (is_stop((int32_t) y)) { fin = DflyFinish::stop; finished = true; all_matched = false; break; }
+                if ((int) produced.size() + m >= req.max_new) { fin = DflyFinish::length; finished = true; all_matched = false; break; }
+                if (!match) { all_matched = false; break; }
+            }
+            const int chunk_new_len = cur_a + cm;
+            if (want_capture) {
+                if (!dfly_rewind(dense, cache, rt.win, chunk_new_len, err))
+                    return fail("dfly: rewind from " + std::to_string(cur_a + w) + " to " + std::to_string(chunk_new_len) + ": " + err);
+                captured_last_chunk = true;
+                last_chunk_m = cm;
+                need_dfly_resync = false;
+            } else {
+                // Standalone suffix or T2 paused 1-token AR step: rewind KV/SWA/indexer cleanly without DflyCapture.
+                if (w > 1) {
+                    forward_observe_window_heat(dense, cm);
+                    if (cache.has_rings() && chunk_new_len < cur_a + w) {
+                        if (!kv_cache_swa_rollback(cache, chunk_new_len, nullptr))
+                            return fail("dfly: SWA ring rollback failed at " + std::to_string(chunk_new_len));
                     }
-                } else if (ema_accept > 0.55 && backoff_cap < req.k_max) {
-                    ++backoff_cap;
+                    if (IndexerCache* idx = forward_indexer(dense)) {
+                        if (!indexer_cache_rewind(*idx, chunk_new_len))
+                            return fail("dfly: indexer rewind failed at " + std::to_string(chunk_new_len));
+                    }
+                    cache.len = chunk_new_len;
                 }
             }
-            for (int i = 0; i < std::min(kv, m); ++i) {
+            cur_a = chunk_new_len;
+            if (cm > 0) cur_xa = out.back();
+            verified_offset += chunk_kv;
+            // Continue into next 8-row copy chunk (Plan 2 E3) ONLY if every draft in this chunk matched
+            // AND the bonus token also matches the next drafted token!
+            if (finished || !all_matched || verified_offset >= total_drafts) break;
+            if (out.back() != draft[verified_offset]) break;
+            // Bonus token matched draft[verified_offset]: advance past it and verify remaining suffix chunk!
+            ++r;
+            ++verified_offset;
+            if (verified_offset >= total_drafts) break;
+        }
+        const int new_len = cur_a;
+        const double round_ms = ms_since(t_round);
+        const int dfly_r = std::min(r, kv);
+        const int suffix_r = std::max(0, r - kv);
+        if (use_suffix) {
+            if (suffix_k > 0) {
+                st.suffix_proposed += suffix_k;
+                st.suffix_accepted += suffix_r;
+                rt.suffix.observe(suffix_k, suffix_r);
+            }
+            if (!out.empty()) rt.suffix.append(out.data(), out.size());
+        }
+        // Only a round that ran what the confidence window chose teaches it.
+        if (have_dfly && req.window == DflyWindow::confidence && dfly_k > 0 && !fell_back &&
+            kseq.ks.empty() && kvseq.ks.empty() && suffix_k == 0)
+            gate.observe(conf, kv, m, dfly_r, round_ms - propose_ms, round_ms);
+
+        // ---- committed: only now statistics and output
+        st.drafted += dfly_k + suffix_k;
+        if (kv < dfly_k) ++st.gated;
+        const int total_offered = kv + suffix_k;
+        if (total_offered > 0) {
+            ++st.rounds;
+            st.offered += total_offered;
+            st.accepted += r;
+            st.round_outputs += m;
+            ++st.kr[{std::min(total_offered, DflyDrafter::kMaxK), std::min(r, DflyDrafter::kMaxK)}];
+            if (kv > 0) {
+                ema_accept = 0.85 * ema_accept + 0.15 * ((double) dfly_r / (double) kv);
+                if (offload_verify && req.window == DflyWindow::fixed) {
+                    if (dfly_r > 0) {
+                        low_streak = 0;
+                        pause_len = 16;
+                    }
+                    if (ema_accept < 0.25 && backoff_cap > 1) {
+                        --backoff_cap;
+                        low_streak = 0;
+                    } else if (ema_accept < 0.15 && backoff_cap == 1 && dfly_r == 0) {
+                        if (++low_streak >= 4) {
+                            pause_left = pause_len;
+                            pause_len = std::min(pause_len * 2, 64);
+                            low_streak = 0;
+                        }
+                    } else if (ema_accept > 0.55 && backoff_cap < hw_k_cap) {
+                        ++backoff_cap;
+                    }
+                }
+            }
+            for (int i = 0; i < std::min(std::min(total_offered, m), DflyDrafter::kMaxK); ++i) {
                 ++st.reach[(std::size_t) i];
                 if (i < r) ++st.hit[(std::size_t) i];
             }
         } else {
             ++st.ar_steps;
-            if (k > 0) ++st.kv0_chosen;
+            if (dfly_k > 0) ++st.kv0_chosen;
         }
-        ++st.k_rounds[(std::size_t) kv];
+        ++st.k_rounds[(std::size_t) std::min(total_offered, DflyDrafter::kMaxK)];
         if (log_on()) {
-            // After verify=: the legal cap and what limited it, why kv is what it is, the drafter's confidence per
-            // drafted slot (k of them; the verify took w - 1) and the round's wall time.
             char cs[64] = "-";
             int o = 0;
-            for (int j = 0; j < k && o < (int) sizeof cs - 8; ++j)
+            for (int j = 0; j < dfly_k && o < (int) sizeof cs - 8; ++j)
                 o += std::snprintf(cs + o, sizeof cs - (std::size_t) o, j ? ",%.4f" : "%.4f", (double) conf[j]);
             const char* lim = cap == req.k_max ? "max" : (remaining - 1 <= cap ? "budget" : "boundary");
             const char* why = fell_back                                ? "fallback"
+                              : suffix_k > 0 && kv == 0                ? "suffix"
+                              : suffix_k > 0                           ? "dfly+suffix"
                               : !kseq.ks.empty() || !kvseq.ks.empty()  ? "seq"
-                              : kv < k                                 ? "gate"
+                              : kv < dfly_k                            ? "gate"
                               : req.window != DflyWindow::fixed        ? "policy"
                                                                        : "fixed";
-            std::fprintf(stderr, "DFLY a=%d k=%d w=%d m=%d r=%d fin=%s propose=%.2fms verify=%.2fms cap=%d lim=%s "
-                         "why=%s conf=%s round=%.2fms\n", a, k, w, m, r, finished ? dfly_finish_name(fin) : "-",
-                         propose_ms, verify_ms, cap, lim, why, cs, round_ms);
+            std::fprintf(stderr, "DFLY a=%d k=%d sk=%d m=%d r=%d fin=%s propose=%.2fms verify=%.2fms cap=%d lim=%s "
+                         "why=%s conf=%s round=%.2fms\n", a, dfly_k, suffix_k, m, r, finished ? dfly_finish_name(fin) : "-",
+                         propose_ms, round_verify_ms, cap, lim, why, cs, round_ms);
         }
         if (m > 0) {
             a = new_len;
             xa = out.back();
-            if (!finished && !dfly_context_from_capture(rt.win, m - 1, layers, ctx, err)) return fail("dfly: " + err);
+            if (!finished && have_dfly && captured_last_chunk && last_chunk_m > 0) {
+                if (!dfly_context_from_capture(rt.win, last_chunk_m - 1, layers, ctx, err))
+                    return fail("dfly: " + err);
+            }
         }
         for (int j = 0; j < m; ++j) {
             produced.push_back(out[(std::size_t) j]);

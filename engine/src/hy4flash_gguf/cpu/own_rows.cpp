@@ -871,17 +871,15 @@ void iq4_nl_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, c
                 const std::uint8_t* blk = row + static_cast<std::size_t>(b) * 18;
                 const float d = half_to_float(rd16(blk));
                 const std::uint8_t* q = blk + 2;
-                const int bl = (b & 15) * 2;
                 for (int t = 0; t < nn; ++t) {
                     const ActBlock& a = ab(act[t0 + t])[b];
-                    int s0 = 0, s1 = 0;
+                    int isum = 0;
                     for (int j = 0; j < 16; ++j) {
-                        s0 += static_cast<int>(::kvalues_iq4nl[q[j] & 0x0Fu]) * static_cast<int>(a.q[j]);
-                        s1 += static_cast<int>(::kvalues_iq4nl[q[j] >> 4]) * static_cast<int>(a.q[j + 16]);
+                        isum += static_cast<int>(::kvalues_iq4nl[q[j] & 0x0Fu]) * static_cast<int>(a.q[j]);
+                        isum += static_cast<int>(::kvalues_iq4nl[q[j] >> 4]) * static_cast<int>(a.q[j + 16]);
                     }
-                    const float da = d * a.d;
-                    lane[t][bl]     = std::fmaf(static_cast<float>(s0), da, lane[t][bl]);
-                    lane[t][bl + 1] = std::fmaf(static_cast<float>(s1), da, lane[t][bl + 1]);
+                    float& acc = lane[t][b & 31];
+                    acc = std::fmaf(static_cast<float>(isum), d * a.d, acc);
                 }
             }
             for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly32(lane[t]);

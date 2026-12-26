@@ -1,9 +1,11 @@
 // tests/hy4flash_gguf/dfly_policy_test.cpp - the confidence-gated Dfly window, host only (no device, no model).
 #include "strata/hy4flash_gguf/dfly_policy.hpp"
+#include "strata/hy4flash_gguf/suffix_drafter.hpp"
 
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -125,6 +127,62 @@ int main() {
         check(dfly_gate_config_parse("", c, err), "an empty override changes nothing");
     }
 
-    if (failures == 0) std::printf("dfly_policy_test: all passed\n");
+    // Plan 3 T2: Offload verify priors & small first-round check.
+    {
+        DflyCostConfig off = DflyCostConfig::offload_defaults();
+        check(off.cost_ratio[1] > 1.35 && off.cost_ratio[7] > 2.0, "T2 offload_defaults prices extra miss rows realistically");
+        DflyGateConfig gc;
+        gc.first_round_cap = 2;
+        gc.costs = off;
+        DflyConfidenceGate gate(gc, nullptr);
+        const float sure[7] = {0.95f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f};
+        check(gate.choose(sure, 7) == 2, "T2 first round respects small first_round_cap instead of full width 7");
+    }
+
+    // Plan 2 E2-E4: Zero-VRAM Suffix Drafter (3/6-gram, cursor lock, propose_after, prediction seed, silence tracker).
+    {
+        SuffixLookupDrafter sfx;
+        // Build a 120-token sequence with a repeated 32-token code block.
+        std::vector<int32_t> seq;
+        for (int i = 0; i < 40; ++i) seq.push_back(1000 + i);
+        for (int i = 0; i < 40; ++i) seq.push_back(2000 + i);
+        // Now append the start of the first block (6 tokens) to trigger a 6-gram match!
+        for (int i = 0; i < 6; ++i) seq.push_back(1000 + i);
+        sfx.append(seq.data(), seq.size());
+
+        int32_t out[32] = {};
+        const int got = sfx.propose(32, out);
+        check(got == 32, "E2/E3 suffix proposes full 32-token copy span on exact 6-gram match");
+        bool exact = true;
+        for (int i = 0; i < got; ++i) if (out[i] != 1006 + i) exact = false;
+        check(exact, "E2/E3 suffix copy span tokens match verbatim");
+
+        // E2 chained propose_after: pretend DFly2.1 proposed {1006, 1007, 1008}; suffix extends {1009..}!
+        int32_t dfly_prefix[3] = {1006, 1007, 1008};
+        int32_t chain_out[16] = {};
+        int mlen = 0;
+        const int cgot = sfx.propose_after(dfly_prefix, 3, 16, chain_out, &mlen);
+        check(cgot == 16 && mlen >= 6, "E2 propose_after extends DFly2.1 prefix cleanly");
+        bool cexact = true;
+        for (int i = 0; i < cgot; ++i) if (chain_out[i] != 1009 + i) cexact = false;
+        check(cexact, "E2 propose_after tokens match verbatim");
+
+        // E4 OpenAI prediction seeding on a fresh prompt with no internal repeat.
+        SuffixLookupDrafter sfx_pred;
+        std::vector<int32_t> pred;
+        for (int i = 0; i < 24; ++i) pred.push_back(5000 + i);
+        sfx_pred.seed_prediction(pred.data(), pred.size());
+        std::vector<int32_t> prompt = {99, 98, 97, 5000, 5001, 5002, 5003};
+        sfx_pred.append(prompt.data(), prompt.size());
+        int32_t pout[16] = {};
+        const int pgot = sfx_pred.propose(16, pout);
+        check(pgot == 16 && pout[0] == 5004 && pout[15] == 5019, "E4 OpenAI prediction seed yields exact 16-token copy");
+
+        // Silence backoff tracker when no drafts are accepted (activates after 8 misses).
+        for (int i = 0; i < 9; ++i) sfx_pred.observe(4, 0);
+        check(sfx_pred.propose(16, pout) == 0, "E2 silence tracker suppresses proposals after repeated misses");
+    }
+
+    if (failures == 0) std::printf("dfly_policy_test: all passed (incl. T2 offload + E2-E4 suffix drafter)\n");
     return failures == 0 ? 0 : 1;
 }

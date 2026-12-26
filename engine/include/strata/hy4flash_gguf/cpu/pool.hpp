@@ -295,10 +295,17 @@ public:
 
 private:
     int phase_tasks(int64_t rows) const;
+    int phase_tasks_mult(int64_t rows, int mult) const;
     int tasks_ = 0;
+    int gu_task_mult_ = 3;      ///< Plan 3 R6: gate/up task multiplier (default 3x; STRATA_HY4_FLASH_CPU_GU_MULT overrides)
+    int down_task_mult_ = 3;    ///< Plan 3 R6: down task multiplier (default 3x; STRATA_HY4_FLASH_CPU_DOWN_MULT overrides)
+    int merged_native_mode_ = -1; ///< Plan 3 R6: -1=auto (nb>=4), 0=off, 1=always on (STRATA_HY4_FLASH_CPU_MERGED_PHASE)
     void worker(int id);
     void drain(int id, ExpertScratch& scratch, uint32_t epoch);
+    void drain_merged_native(int id, uint32_t epoch);
     void run_phase(int mode, int n_tasks);
+    void run_merged_native(int nb);
+    int claim_word(std::atomic<uint64_t>& word, uint32_t epoch);
     /// Claim the next job of batch `epoch`, or -1 (that batch is exhausted, or it is not the current one).
     int claim(uint32_t epoch);
     /// Publish the batch whose description the caller has just written: reset `done`, then `head`, then the epoch.
@@ -347,6 +354,18 @@ private:
     std::atomic<int64_t> hstate_ms_{0};
     alignas(64) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index (issue #29)
     alignas(64) std::atomic<uint32_t> done_{0};
+    // Plan 3 R6: single-batch merged native dispatch (mode 7): gate/up -> parallel quant -> down with zero mid-park.
+    alignas(64) std::atomic<uint64_t> merge_q_head_{0};
+    alignas(64) std::atomic<uint32_t> merge_q_done_{0};
+    alignas(64) std::atomic<uint64_t> merge_down_head_{0};
+    alignas(64) std::atomic<uint32_t> merge_down_done_{0};
+    int merge_nb_ = 0;
+    int merge_gu_tasks_ = 0;
+    int merge_q_total_ = 0;
+    int merge_down_tasks_ = 0;
+    int64_t merge_gu_rows_ = 0;
+    int64_t merge_down_rows_ = 0;
+    int merge_q_map_[kMaxSplitMulti * MAXT][2] = {};
     alignas(64) std::atomic<uint32_t> parked_{0};
     alignas(64) std::atomic<uint32_t> epoch_{0};
     alignas(64) std::atomic<bool> stop_{false};

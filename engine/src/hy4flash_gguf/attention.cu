@@ -3385,7 +3385,15 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     own::router_sigmoid(logits, w.exp_probs_b, ids, rw, n_expert, k, n_tok, routed_scale, stream);
     // Async uses only preallocated resources, with a later fork after the routing doorbell.
     // It must not execute the product's lazy TLS shared branch as well.
-    if(windowed)window_publish_k<<<1,128,0,static_cast<cudaStream_t>(stream)>>>(w.window->mailbox,ids,n_tok*k);
+    if(windowed) {
+        const int mid = w.window->stagger_mid;
+        if (mid > 0 && mid < n_tok && w.window->mailbox_b != nullptr) {
+            window_publish_k<<<1,128,0,static_cast<cudaStream_t>(stream)>>>(w.window->mailbox,ids,mid*k);
+            window_publish_k<<<1,128,0,static_cast<cudaStream_t>(stream)>>>(w.window->mailbox_b,ids+mid*k,(n_tok-mid)*k);
+        } else {
+            window_publish_k<<<1,128,0,static_cast<cudaStream_t>(stream)>>>(w.window->mailbox,ids,n_tok*k);
+        }
+    }
     if (asynchronous) {
         const ExpertAsyncGroup& ag = *w.async_group;
         if (ag.device_slot_of != nullptr)
@@ -4017,7 +4025,11 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         own::rms_norm_weighted_wide(out, w.post_norm, n_tok, n_embd, rms_eps, stream);
     }
 
-    if(windowed)window_done_k<<<1,32,0,static_cast<cudaStream_t>(stream)>>>(w.window->mailbox);
+    if(windowed) {
+        window_done_k<<<1,32,0,static_cast<cudaStream_t>(stream)>>>(w.window->mailbox);
+        if (w.window->stagger_mid > 0 && w.window->stagger_mid < n_tok && w.window->mailbox_b != nullptr)
+            window_done_k<<<1,32,0,static_cast<cudaStream_t>(stream)>>>(w.window->mailbox_b);
+    }
     if (asynchronous) {
             if(device_epoch) expert_done_epoch_k<<<1,32,0,static_cast<cudaStream_t>(stream)>>>(w.async_group->mailbox,device_epoch);
             else expert_done_k<<<1,32,0,static_cast<cudaStream_t>(stream)>>>(w.async_group->mailbox);
