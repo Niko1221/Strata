@@ -400,6 +400,40 @@ kernel void mm_down(device const uchar* W [[buffer(0)]], device const float* H [
 }
 #endif
 
+// Fused mm_combine + moe_out: bo[t][d] = sum_k w(t,k)*YE[pos(t,k)][d] + sigmoid(sg[t])*ys[t][d].
+// Eliminates p.yr DRAM round-trip, 40 barriers, and redundant pos/srt_w loads per layer.
+// grid ((n_embd / 4 + 255) / 256, T, 1), 256 threads; coalesced float4 loads/stores with exact per-lane isfinite guard.
+kernel void mm_combine_moe_out(device const float* YE [[buffer(0)]], device const int* pos [[buffer(1)]],
+                               device const float* srt_w [[buffer(2)]], device const float* ys [[buffer(3)]],
+                               device const float* sg [[buffer(4)]], device float* bo [[buffer(5)]],
+                               constant uint4& a [[buffer(6)]],   // (T, n_embd, topk, -)
+                               uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup int r_tg[16];
+    threadgroup float w_tg[16];
+    const uint t = tg.y, n4 = a.y >> 2;
+    if (t >= a.x) return;
+    if (tid < a.z) {
+        const int r = pos[t * a.z + tid];
+        r_tg[tid] = r;
+        w_tg[tid] = srt_w[r];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint d4 = tg.x * 256u + uint(tid);
+    if (d4 >= n4) return;
+    device const float4* YE4 = (device const float4*)YE;
+    float4 s = float4(0.0f);
+    for (uint k = 0; k < a.z; ++k) {
+        const float wv = w_tg[k];
+        if (isfinite(wv)) {
+            const float4 ev = YE4[ulong(r_tg[k]) * n4 + d4];
+            s = select(s, fma(float4(wv), ev, s), isfinite(ev));
+        }
+    }
+    const float gs = 1.0f / (1.0f + exp(-sg[t]));
+    const float4 ysv = ((device const float4*)ys)[ulong(t) * n4 + d4];
+    ((device float4*)bo)[ulong(t) * n4 + d4] = fma(float4(gs), ysv, s);
+}
+
 // grid (T * n_embd / 256), 256 threads
 kernel void mm_combine(device const float* YE [[buffer(0)]], device const int* pos [[buffer(1)]],
                        device const float* srt_w [[buffer(2)]], device float* y [[buffer(3)]],
@@ -431,13 +465,20 @@ MM_DN_SET(T_Q2_0) MM_DN_SET(T_IQ4_NL) MM_DN_SET(T_Q5_0) MM_DN_SET(T_IQ3_XXS) MM_
 MM_DN_SET(T_IQ2_XXS) MM_DN_SET(T_IQ2_XS) MM_DN_SET(T_IQ2_S)   // the GSQ-RCO Qwen4 packs' IQ2 downs (as IQ3_XXS: UNIT 16)
 
 // ---- v2: activations gathered once per layer as fp16 rows, read from device memory -------------------------------
-// mm_gather: XS[row][k] = half(x[srt_tok[row]][k]) (0 on padding rows).  grid (rows), 256 threads.
+// mm_gather: XS[row][k] = hsat(x[srt_tok[row]][k]) (0 on padding rows).  grid (rows), 256 threads; vectorized float4->half4.
 kernel void mm_gather(device const float* x [[buffer(0)]], device const int* srt_tok [[buffer(1)]],
                       device half* XS [[buffer(2)]], constant uint& n [[buffer(3)]],
                       uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
     const int t = srt_tok[tg.x];
-    device half* o = XS + ulong(tg.x) * n;
-    for (uint k = tid; k < n; k += 256) o[k] = t >= 0 ? hsat(x[ulong(t) * n + k]) : half(0.0f);
+    device half4* o4 = (device half4*)(XS + ulong(tg.x) * n);
+    const uint n4 = n >> 2;
+    if (t >= 0) {
+        device const float4* x4 = (device const float4*)(x + ulong(t) * n);
+        for (uint k4 = tid; k4 < n4; k4 += 256u)
+            o4[k4] = half4(clamp(x4[k4], float4(-65504.0f), float4(65504.0f)));
+    } else {
+        for (uint k4 = tid; k4 < n4; k4 += 256u) o4[k4] = half4(0.0h);
+    }
 }
 
 // The SSD-streaming arena (as in moe.metal): with function constant 20, expert e's slot is smap[e], its chunk's GPU

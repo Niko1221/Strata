@@ -111,9 +111,41 @@ kernel void gr_epi_up(device const float* G [[buffer(0)]], device const float* x
 
 kernel void swiglu_h(device const float* g [[buffer(0)]], device const float* u [[buffer(1)]], device half* h [[buffer(2)]],
                      constant uint& n [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
-    if (gid >= n) return;
-    const float gv = g[gid];
-    h[gid] = half(gv / (1.0f + exp(-gv)) * u[gid]);
+    const uint n4 = n >> 2;
+    if (gid < n4) {
+        const float4 gv = ((device const float4*)g)[gid];
+        const float4 uv = ((device const float4*)u)[gid];
+        ((device half4*)h)[gid] = half4((gv / (1.0f + exp(-gv))) * uv);
+        return;
+    }
+    const uint tail = (n4 << 2) + (gid - n4);
+    if (tail < n) {
+        const float gv = g[tail];
+        h[tail] = half(gv / (1.0f + exp(-gv)) * u[tail]);
+    }
+}
+
+// Direct BF16 N=1 shared-expert gate dot product: sgv[t] = dot(mixh[t], bf16(W)), grid (ceil(T/4), 1, 1), 128 threads (4 sg).
+// Replaces dq_f16_30 + under-utilized gemm_f16_64_32_4 M1024 N1 K2048.
+kernel void sh_gate_bf16(device const half* A [[buffer(0)]], device const uchar* W [[buffer(1)]],
+                         device float* out [[buffer(2)]], constant uint2& a [[buffer(3)]],
+                         uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                         ushort lane [[thread_index_in_simdgroup]]) {
+    const uint t = tg.x * 4u + uint(sg);
+    if (t >= a.x) return;
+    const uint K = a.y;
+    device const half4* ap = (device const half4*)(A + ulong(t) * K);
+    device const uint2* wp = (device const uint2*)W;
+    float4 acc = float4(0.0f);
+    for (uint k4 = lane; k4 < (K >> 2); k4 += 32u) {
+        const float4 xv = float4(ap[k4]);
+        const uint2 w2 = wp[k4];
+        const float4 wv = float4(as_type<float>(w2.x << 16), as_type<float>(w2.x & 0xFFFF0000u),
+                                 as_type<float>(w2.y << 16), as_type<float>(w2.y & 0xFFFF0000u));
+        acc = fma(xv, wv, acc);
+    }
+    const float s = simd_sum((acc.x + acc.y) + (acc.z + acc.w));
+    if (lane == 0) out[t] = s;
 }
 
 // grid (T * n_embd / 256); sg: T values
@@ -141,6 +173,29 @@ kernel void gr_norm_h(device float* R [[buffer(0)]], device const float* bo [[bu
     device const float* w = w_norm + c * n;
     device half* o = xnh + (t * a.hc + c) * n;
     const float g = a.apply ? 2.0f / (1.0f + exp(-inj[t * a.hc + c] / float(a.hc))) : 0.0f;
+    if (n == 2048u) {
+        device float4* r4 = (device float4*)r;
+        device const float4* b4 = (device const float4*)b;
+        device const float4* w4 = (device const float4*)w;
+        device half4* o4 = (device half4*)o;
+        float4 v0 = r4[tid], v1 = r4[tid + 256u];
+        if (a.apply) {
+            v0 = fma(b4[tid], float4(g), v0);
+            v1 = fma(b4[tid + 256u], float4(g), v1);
+            r4[tid] = v0;
+            r4[tid + 256u] = v1;
+        }
+        const float4 s4 = fma(v1, v1, v0 * v0);
+        float ss = simd_sum((s4.x + s4.y) + (s4.z + s4.w));
+        if (lane == 0) part[sg] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = 0.0f;
+        for (int i = 0; i < 8; ++i) tot += part[i];
+        const float rs = rsqrt(tot * (1.0f / 2048.0f) + a.eps);
+        o4[tid] = half4(v0 * w4[tid] * rs);
+        o4[tid + 256u] = half4(v1 * w4[tid + 256u] * rs);
+        return;
+    }
     if (n == uint(NJ * 256)) {
         float rv[NJ], wv[NJ], bv[NJ];
         for (int j = 0; j < NJ; ++j) rv[j] = r[tid + 256 * j];

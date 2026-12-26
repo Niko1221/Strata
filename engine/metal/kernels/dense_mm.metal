@@ -9,7 +9,13 @@ using namespace mpp::tensor_ops;
 
 kernel void act_f16(device const float* x [[buffer(0)]], device half* xh [[buffer(1)]], constant uint& n [[buffer(2)]],
                     uint gid [[thread_position_in_grid]]) {
-    if (gid < n) xh[gid] = half(x[gid]);
+    const uint n4 = n >> 2;
+    if (gid < n4) {
+        ((device half4*)xh)[gid] = half4(((device const float4*)x)[gid]);
+        return;
+    }
+    const uint tail = (n4 << 2) + (gid - n4);
+    if (tail < n) xh[tail] = half(x[tail]);
 }
 
 struct DqArgs {
