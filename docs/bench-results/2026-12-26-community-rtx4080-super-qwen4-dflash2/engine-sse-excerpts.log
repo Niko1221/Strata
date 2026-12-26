@@ -1,0 +1,109 @@
+## numeric A1
+[numeric]
+strata serve: prompt 97 tokens = 0 reused + 97 read in 1302 ms (74.5 tok/s), 1 generated in 9 ms (109.1 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata batch: 1491 windows, avg 1.00 rows, 6.89 ms/window = run 6.73 (CUDA0 GPU-reach wait 5.07 + CPU experts 0.85) + commit 0.02 + emit 0.00 + adapt wait 0.13; per stage (ms/window): CUDA0 wait 5.07 + pool 0.85; per layer-window: CPU experts 0.14, VRAM hits 7.86, PCIe 0.00; routed entries per window: VRAM 314.6 (98.3%), PCIe 0.0 (0.0%), CPU 5.4 (1.7%); adaptive tier: 373 rounds, 1159 experts swapped in; 144.7 rows/s over 10307 ms of wall time (admissions included)
+SSE terminal {"finish_reason": "stop", "timings": {"cache_n": 0, "draft_n": 0, "draft_n_accepted": 0, "predicted_ms": 10315.6, "predicted_n": 1492, "predicted_per_second": 144.6, "prompt_ms": 1302.2, "prompt_n": 97, "prompt_per_second": 74.5}}
+
+## numeric D1
+strata serve: STRATA_BATCH_DF2: 4 slot drafters ready (max_drafts=5; batch windows carry each slot's token and its spare-row drafts)
+strata batch: WIDE FUSED SPECULATIVE active (win_cap=8, suffix=on, df2_skip=6, snap=0)
+[numeric]
+strata serve: prompt 97 tokens = 0 reused + 97 read in 1419 ms (68.4 tok/s), 1 generated in 39 ms (25.7 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata batch: 249 windows, avg 5.99 rows, 17.57 ms/window = run 15.13 (CUDA0 GPU-reach wait 8.12 + CPU experts 5.74) + commit 0.48 + emit 1.18 + adapt wait 0.78; per stage (ms/window): CUDA0 wait 8.12 + pool 5.74; per layer-window: CPU experts 0.50, VRAM hits 47.49, PCIe 0.00; routed entries per window: VRAM 1899.7 (98.5%), PCIe 0.2 (0.0%), CPU 27.9 (1.4%); adaptive tier: 125 rounds, 1901 experts swapped in; 338.4 rows/s over 4405 ms of wall time (admissions included)
+draft_counts path=batch slot=1 generation=2 committed=1491 dflash2=246,1230,1225,1471 suffix=3,21,17,20
+SSE terminal {"finish_reason": "stop", "timings": {"cache_n": 0, "draft_n": 1251, "draft_n_accepted": 1242, "predicted_ms": 4448.7, "predicted_n": 1492, "predicted_per_second": 335.4, "prompt_ms": 1419.2, "prompt_n": 97, "prompt_per_second": 68.3}}
+
+## numeric D2
+strata serve: STRATA_BATCH_DF2: 4 slot drafters ready (max_drafts=5; batch windows carry each slot's token and its spare-row drafts)
+strata batch: WIDE FUSED SPECULATIVE active (win_cap=8, suffix=on, df2_skip=6, snap=0)
+[numeric]
+strata serve: prompt 97 tokens = 0 reused + 97 read in 1417 ms (68.5 tok/s), 1 generated in 40 ms (25.2 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata batch: 249 windows, avg 5.99 rows, 17.42 ms/window = run 15.00 (CUDA0 GPU-reach wait 8.12 + CPU experts 5.61) + commit 0.48 + emit 1.16 + adapt wait 0.78; per stage (ms/window): CUDA0 wait 8.12 + pool 5.61; per layer-window: CPU experts 0.51, VRAM hits 47.49, PCIe 0.00; routed entries per window: VRAM 1899.5 (98.5%), PCIe 0.2 (0.0%), CPU 28.0 (1.5%); adaptive tier: 125 rounds, 1902 experts swapped in; 340.9 rows/s over 4373 ms of wall time (admissions included)
+draft_counts path=batch slot=1 generation=2 committed=1491 dflash2=246,1230,1225,1471 suffix=3,21,17,20
+SSE terminal {"finish_reason": "stop", "timings": {"cache_n": 0, "draft_n": 1251, "draft_n_accepted": 1242, "predicted_ms": 4417.1, "predicted_n": 1492, "predicted_per_second": 337.8, "prompt_ms": 1417.1, "prompt_n": 97, "prompt_per_second": 68.4}}
+
+## numeric A2
+[numeric]
+strata serve: prompt 97 tokens = 0 reused + 97 read in 1296 ms (74.8 tok/s), 1 generated in 9 ms (108.4 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata batch: 1491 windows, avg 1.00 rows, 6.90 ms/window = run 6.74 (CUDA0 GPU-reach wait 5.07 + CPU experts 0.85) + commit 0.02 + emit 0.01 + adapt wait 0.13; per stage (ms/window): CUDA0 wait 5.07 + pool 0.85; per layer-window: CPU experts 0.14, VRAM hits 7.86, PCIe 0.00; routed entries per window: VRAM 314.6 (98.3%), PCIe 0.0 (0.0%), CPU 5.4 (1.7%); adaptive tier: 373 rounds, 1158 experts swapped in; 144.4 rows/s over 10323 ms of wall time (admissions included)
+SSE terminal {"finish_reason": "stop", "timings": {"cache_n": 0, "draft_n": 0, "draft_n_accepted": 0, "predicted_ms": 10331.1, "predicted_n": 1492, "predicted_per_second": 144.4, "prompt_ms": 1296.3, "prompt_n": 97, "prompt_per_second": 74.8}}
+
+## tasks A1
+[code]
+strata serve: prompt 292 tokens = 0 reused + 292 read in 1694 ms (172.4 tok/s), 1 generated in 10 ms (100.0 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata batch: 212 windows, avg 1.00 rows, 12.09 ms/window = run 11.28 (CUDA0 GPU-reach wait 4.51 + CPU experts 5.79) + commit 0.01 + emit 0.01 + adapt wait 0.78; per stage (ms/window): CUDA0 wait 4.51 + pool 5.79; per layer-window: CPU experts 0.82, VRAM hits 7.17, PCIe 0.00; routed entries per window: VRAM 286.9 (89.7%), PCIe 0.1 (0.0%), CPU 32.9 (10.3%); adaptive tier: 53 rounds, 1200 experts swapped in; 81.7 rows/s over 2596 ms of wall time (admissions included)
+SSE terminal {"finish_reason": "stop", "timings": {"cache_n": 0, "draft_n": 0, "draft_n_accepted": 0, "predicted_ms": 2608.3, "predicted_n": 213, "predicted_per_second": 81.7, "prompt_ms": 1694.1, "prompt_n": 292, "prompt_per_second": 172.4}}
+[sql]
+strata serve: prompt 252 tokens = 0 reused + 252 read in 833 ms (302.6 tok/s), 1 generated in 8 ms (130.6 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata batch: 173 windows, avg 1.00 rows, 9.38 ms/window = run 8.91 (CUDA0 GPU-reach wait 4.75 + CPU experts 3.14) + commit 0.02 + emit 0.01 + adapt wait 0.45; per stage (ms/window): CUDA0 wait 4.75 + pool 3.14; per layer-window: CPU experts 0.45, VRAM hits 7.55, PCIe 0.00; routed entries per window: VRAM 302.1 (94.4%), PCIe 0.0 (0.0%), CPU 17.9 (5.6%); adaptive tier: 43 rounds, 551 experts swapped in; 105.4 rows/s over 1641 ms of wall time (admissions included)
+SSE terminal {"finish_reason": "stop", "timings": {"cache_n": 0, "draft_n": 0, "draft_n_accepted": 0, "predicted_ms": 1649.1, "predicted_n": 174, "predicted_per_second": 105.5, "prompt_ms": 832.9, "prompt_n": 252, "prompt_per_second": 302.6}}
+[report]
+strata serve: prompt 320 tokens = 0 reused + 320 read in 759 ms (421.3 tok/s), 1 generated in 9 ms (112.0 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata batch: 146 windows, avg 1.00 rows, 8.38 ms/window = run 7.99 (CUDA0 GPU-reach wait 4.84 + CPU experts 2.20) + commit 0.02 + emit 0.01 + adapt wait 0.36; per stage (ms/window): CUDA0 wait 4.84 + pool 2.20; per layer-window: CPU experts 0.32, VRAM hits 7.68, PCIe 0.00; routed entries per window: VRAM 307.0 (95.9%), PCIe 0.0 (0.0%), CPU 13.0 (4.1%); adaptive tier: 37 rounds, 316 experts swapped in; 118.3 rows/s over 1234 ms of wall time (admissions included)
+SSE terminal {"finish_reason": "stop", "timings": {"cache_n": 0, "draft_n": 0, "draft_n_accepted": 0, "predicted_ms": 1244.5, "predicted_n": 147, "predicted_per_second": 118.1, "prompt_ms": 759.5, "prompt_n": 320, "prompt_per_second": 421.3}}
+
+## tasks D1
+strata serve: STRATA_BATCH_DF2: 4 slot drafters ready (max_drafts=5; batch windows carry each slot's token and its spare-row drafts)
+strata batch: WIDE FUSED SPECULATIVE active (win_cap=8, suffix=on, df2_skip=6, snap=0)
+[code]
+strata serve: prompt 292 tokens = 0 reused + 292 read in 1949 ms (149.8 tok/s), 1 generated in 12 ms (80.8 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata batch: 50 windows, avg 4.34 rows, 56.18 ms/window = run 47.72 (CUDA0 GPU-reach wait 6.08 + CPU experts 38.96) + commit 0.38 + emit 1.29 + adapt wait 6.78; per stage (ms/window): CUDA0 wait 6.08 + pool 38.96; per layer-window: CPU experts 3.58, VRAM hits 37.38, PCIe 0.05; routed entries per window: VRAM 1495.1 (88.8%), PCIe 2.2 (0.1%), CPU 185.9 (11.0%); adaptive tier: 25 rounds, 2516 experts swapped in; 75.9 rows/s over 2860 ms of wall time (admissions included)
+draft_counts path=batch slot=1 generation=2 committed=217 dflash2=47,199,163,210 suffix=3,14,4,7
+SSE terminal {"finish_reason": "stop", "timings": {"cache_n": 0, "draft_n": 213, "draft_n_accepted": 167, "predicted_ms": 2875.2, "predicted_n": 218, "predicted_per_second": 75.8, "prompt_ms": 1948.7, "prompt_n": 292, "prompt_per_second": 149.8}}
+[sql]
+strata serve: prompt 252 tokens = 0 reused + 252 read in 1469 ms (171.6 tok/s), 1 generated in 7 ms (142.0 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata batch: 38 windows, avg 4.55 rows, 33.48 ms/window = run 28.03 (CUDA0 GPU-reach wait 6.38 + CPU experts 18.80) + commit 0.53 + emit 1.46 + adapt wait 3.45; per stage (ms/window): CUDA0 wait 6.38 + pool 18.80; per layer-window: CPU experts 1.89, VRAM hits 41.32, PCIe 0.03; routed entries per window: VRAM 1652.9 (94.8%), PCIe 1.0 (0.1%), CPU 89.2 (5.1%); adaptive tier: 19 rounds, 987 experts swapped in; 134.2 rows/s over 1290 ms of wall time (admissions included)
+draft_counts path=batch slot=2 generation=3 committed=173 dflash2=38,169,135,173
+SSE terminal {"finish_reason": "stop", "timings": {"cache_n": 0, "draft_n": 169, "draft_n_accepted": 135, "predicted_ms": 1298.2, "predicted_n": 174, "predicted_per_second": 134.0, "prompt_ms": 1468.7, "prompt_n": 252, "prompt_per_second": 171.6}}
+[report]
+strata serve: prompt 320 tokens = 0 reused + 320 read in 1009 ms (317.1 tok/s), 1 generated in 41 ms (24.4 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata batch: 28 windows, avg 5.21 rows, 25.15 ms/window = run 21.43 (CUDA0 GPU-reach wait 6.66 + CPU experts 12.04) + commit 0.60 + emit 1.38 + adapt wait 1.74; per stage (ms/window): CUDA0 wait 6.66 + pool 12.04; per layer-window: CPU experts 1.63, VRAM hits 43.52, PCIe 0.02; routed entries per window: VRAM 1740.9 (95.8%), PCIe 1.0 (0.1%), CPU 75.2 (4.1%); adaptive tier: 14 rounds, 529 experts swapped in; 204.2 rows/s over 715 ms of wall time (admissions included)
+draft_counts path=batch slot=3 generation=4 committed=146 dflash2=28,131,118,146
+SSE terminal {"finish_reason": "stop", "timings": {"cache_n": 0, "draft_n": 131, "draft_n_accepted": 118, "predicted_ms": 764.3, "predicted_n": 147, "predicted_per_second": 192.3, "prompt_ms": 1009.3, "prompt_n": 320, "prompt_per_second": 317.1}}
+
+## tasks D2
+strata serve: STRATA_BATCH_DF2: 4 slot drafters ready (max_drafts=5; batch windows carry each slot's token and its spare-row drafts)
+strata batch: WIDE FUSED SPECULATIVE active (win_cap=8, suffix=on, df2_skip=6, snap=0)
+[code]
+strata serve: prompt 292 tokens = 0 reused + 292 read in 1866 ms (156.5 tok/s), 1 generated in 41 ms (24.2 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata batch: 53 windows, avg 4.09 rows, 52.08 ms/window = run 44.64 (CUDA0 GPU-reach wait 5.93 + CPU experts 36.09) + commit 0.50 + emit 1.18 + adapt wait 5.77; per stage (ms/window): CUDA0 wait 5.93 + pool 36.09; per layer-window: CPU experts 3.10, VRAM hits 35.69, PCIe 0.05; routed entries per window: VRAM 1427.5 (89.9%), PCIe 1.9 (0.1%), CPU 158.5 (10.0%); adaptive tier: 27 rounds, 2404 experts swapped in; 77.2 rows/s over 2809 ms of wall time (admissions included)
+draft_counts path=batch slot=1 generation=2 committed=217 dflash2=47,195,159,206 suffix=6,15,5,11
+SSE terminal {"finish_reason": "stop", "timings": {"cache_n": 0, "draft_n": 210, "draft_n_accepted": 164, "predicted_ms": 2845.8, "predicted_n": 218, "predicted_per_second": 76.6, "prompt_ms": 1866.4, "prompt_n": 292, "prompt_per_second": 156.5}}
+[sql]
+strata serve: prompt 252 tokens = 0 reused + 252 read in 1407 ms (179.1 tok/s), 1 generated in 11 ms (93.9 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata batch: 39 windows, avg 4.44 rows, 32.34 ms/window = run 27.86 (CUDA0 GPU-reach wait 6.35 + CPU experts 18.91) + commit 0.42 + emit 1.29 + adapt wait 2.77; per stage (ms/window): CUDA0 wait 6.35 + pool 18.91; per layer-window: CPU experts 1.97, VRAM hits 40.61, PCIe 0.04; routed entries per window: VRAM 1624.3 (94.3%), PCIe 1.6 (0.1%), CPU 97.2 (5.6%); adaptive tier: 19 rounds, 967 experts swapped in; 135.0 rows/s over 1282 ms of wall time (admissions included)
+draft_counts path=batch slot=2 generation=3 committed=173 dflash2=39,171,134,173
+SSE terminal {"finish_reason": "stop", "timings": {"cache_n": 0, "draft_n": 171, "draft_n_accepted": 134, "predicted_ms": 1294.1, "predicted_n": 174, "predicted_per_second": 134.5, "prompt_ms": 1407.2, "prompt_n": 252, "prompt_per_second": 179.1}}
+[report]
+strata serve: prompt 320 tokens = 0 reused + 320 read in 1051 ms (304.4 tok/s), 1 generated in 38 ms (26.3 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata batch: 29 windows, avg 5.03 rows, 25.96 ms/window = run 22.19 (CUDA0 GPU-reach wait 6.64 + CPU experts 13.04) + commit 0.57 + emit 1.39 + adapt wait 1.81; per stage (ms/window): CUDA0 wait 6.64 + pool 13.04; per layer-window: CPU experts 1.62, VRAM hits 43.33, PCIe 0.02; routed entries per window: VRAM 1733.0 (95.8%), PCIe 0.7 (0.0%), CPU 75.9 (4.2%); adaptive tier: 15 rounds, 542 experts swapped in; 190.6 rows/s over 766 ms of wall time (admissions included)
+draft_counts path=batch slot=3 generation=4 committed=146 dflash2=29,135,117,146
+SSE terminal {"finish_reason": "stop", "timings": {"cache_n": 0, "draft_n": 135, "draft_n_accepted": 117, "predicted_ms": 804.6, "predicted_n": 147, "predicted_per_second": 182.7, "prompt_ms": 1051.2, "prompt_n": 320, "prompt_per_second": 304.4}}
+
+## tasks A2
+[code]
+strata serve: prompt 292 tokens = 0 reused + 292 read in 1658 ms (176.2 tok/s), 1 generated in 10 ms (102.4 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata batch: 213 windows, avg 1.00 rows, 11.53 ms/window = run 10.76 (CUDA0 GPU-reach wait 4.51 + CPU experts 5.30) + commit 0.01 + emit 0.01 + adapt wait 0.75; per stage (ms/window): CUDA0 wait 4.51 + pool 5.30; per layer-window: CPU experts 0.82, VRAM hits 7.18, PCIe 0.00; routed entries per window: VRAM 287.0 (89.7%), PCIe 0.1 (0.0%), CPU 32.9 (10.3%); adaptive tier: 53 rounds, 1214 experts swapped in; 85.6 rows/s over 2488 ms of wall time (admissions included)
+SSE terminal {"finish_reason": "stop", "timings": {"cache_n": 0, "draft_n": 0, "draft_n_accepted": 0, "predicted_ms": 2499.9, "predicted_n": 214, "predicted_per_second": 85.6, "prompt_ms": 1657.6, "prompt_n": 292, "prompt_per_second": 176.2}}
+[sql]
+strata serve: prompt 252 tokens = 0 reused + 252 read in 841 ms (299.6 tok/s), 1 generated in 7 ms (137.5 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata batch: 173 windows, avg 1.00 rows, 9.22 ms/window = run 8.78 (CUDA0 GPU-reach wait 4.77 + CPU experts 3.01) + commit 0.01 + emit 0.01 + adapt wait 0.43; per stage (ms/window): CUDA0 wait 4.77 + pool 3.01; per layer-window: CPU experts 0.44, VRAM hits 7.56, PCIe 0.00; routed entries per window: VRAM 302.3 (94.5%), PCIe 0.0 (0.0%), CPU 17.6 (5.5%); adaptive tier: 43 rounds, 553 experts swapped in; 107.3 rows/s over 1612 ms of wall time (admissions included)
+SSE terminal {"finish_reason": "stop", "timings": {"cache_n": 0, "draft_n": 0, "draft_n_accepted": 0, "predicted_ms": 1620.1, "predicted_n": 174, "predicted_per_second": 107.4, "prompt_ms": 841.1, "prompt_n": 252, "prompt_per_second": 299.6}}
+[report]
+strata serve: prompt 320 tokens = 0 reused + 320 read in 660 ms (485.1 tok/s), 1 generated in 9 ms (116.2 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata batch: 146 windows, avg 1.00 rows, 7.98 ms/window = run 7.66 (CUDA0 GPU-reach wait 4.85 + CPU experts 1.87) + commit 0.01 + emit 0.00 + adapt wait 0.30; per stage (ms/window): CUDA0 wait 4.85 + pool 1.87; per layer-window: CPU experts 0.32, VRAM hits 7.68, PCIe 0.00; routed entries per window: VRAM 307.2 (96.0%), PCIe 0.0 (0.0%), CPU 12.7 (4.0%); adaptive tier: 37 rounds, 308 experts swapped in; 124.4 rows/s over 1174 ms of wall time (admissions included)
+SSE terminal {"finish_reason": "stop", "timings": {"cache_n": 0, "draft_n": 0, "draft_n_accepted": 0, "predicted_ms": 1185.2, "predicted_n": 147, "predicted_per_second": 124.0, "prompt_ms": 659.6, "prompt_n": 320, "prompt_per_second": 485.1}}
+
+## 128k-context A
+[128k-context]
+strata serve: prompt 128222 tokens = 0 reused + 128222 read in 15256 ms (8404.6 tok/s), 1 generated in 12 ms (86.4 tok/s), drafts accepted 0 of 0, 6 checkpoints
+strata batch: 191 windows, avg 1.00 rows, 9.72 ms/window = run 9.17 (CUDA0 GPU-reach wait 5.71 + CPU experts 2.50) + commit 0.01 + emit 0.01 + adapt wait 0.54; per stage (ms/window): CUDA0 wait 5.71 + pool 2.50; per layer-window: CPU experts 0.52, VRAM hits 7.48, PCIe 0.00; routed entries per window: VRAM 299.3 (93.5%), PCIe 0.0 (0.0%), CPU 20.7 (6.5%); adaptive tier: 48 rounds, 753 experts swapped in; 101.7 rows/s over 1879 ms of wall time (admissions included)
+SSE terminal {"finish_reason": "length", "timings": {"cache_n": 0, "draft_n": 0, "draft_n_accepted": 0, "predicted_ms": 1929.2, "predicted_n": 192, "predicted_per_second": 99.5, "prompt_ms": 15256.2, "prompt_n": 128222, "prompt_per_second": 8404.6}}
+
+## 128k-context D
+strata serve: STRATA_BATCH_DF2: 4 slot drafters ready (max_drafts=5; batch windows carry each slot's token and its spare-row drafts)
+strata batch: WIDE FUSED SPECULATIVE active (win_cap=8, suffix=on, df2_skip=6, snap=0)
+[128k-context]
+strata serve: prompt 128222 tokens = 0 reused + 128222 read in 16007 ms (8010.3 tok/s), 1 generated in 43 ms (23.2 tok/s), drafts accepted 0 of 0, 6 checkpoints
+strata batch: 34 windows, avg 5.62 rows, 38.18 ms/window = run 31.38 (CUDA0 GPU-reach wait 8.53 + CPU experts 20.40) + commit 0.58 + emit 1.37 + adapt wait 4.85; per stage (ms/window): CUDA0 wait 8.53 + pool 20.40; per layer-window: CPU experts 2.53, VRAM hits 42.57, PCIe 0.02; routed entries per window: VRAM 1702.7 (92.3%), PCIe 0.9 (0.1%), CPU 141.1 (7.6%); adaptive tier: 17 rounds, 1324 experts swapped in; 144.0 rows/s over 1326 ms of wall time (admissions included)
+SSE terminal {"finish_reason": "length", "timings": {"cache_n": 0, "draft_n": 162, "draft_n_accepted": 157, "predicted_ms": 1413.6, "predicted_n": 192, "predicted_per_second": 135.8, "prompt_ms": 16007.1, "prompt_n": 128222, "prompt_per_second": 8010.3}}

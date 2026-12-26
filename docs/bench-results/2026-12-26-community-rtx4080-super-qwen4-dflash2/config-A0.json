@@ -1,0 +1,19 @@
+{
+  "arch": "qwen4exp_q4_lite",
+  "gpu": 0,
+  "gpus_asked": true,
+  "parallel": 4,
+  "open_browser": false,
+  "effort": "off",
+  "thinking": "off",
+  "ui_thinking_written": "off",
+  "exe": "./assets/strata",
+  "cwd": ".",
+  "tokenizer": "./assets/model-pack/tokenizer",
+  "model_name": "qwen4-35b-test",
+  "log": "./engine-A0.log",
+  "lib_dirs": ["./assets/lib"],
+  "drafting": "off",
+  "args": ["--pack", "./assets/model-pack", "--native", "./assets/trunk40.gguf", "--native-dense-gguf", "./assets/trunk40.gguf", "--ple-gguf", "./assets/ple.gguf", "--expert-profile", "./assets/expert-profile.bin", "--expert-cache", "auto", "--prefill", "18432", "--vram-reserve-mib", "512", "--kv", "int8", "--spec", "2", "--max-context", "131072", "--batch", "4", "--kv-resident", "32768", "--conversation-cache-mib", "0", "--resident-budget-gib", "0.90", "--adapt-async", "0", "--suffix-draft", "0", "--lookup-max-t", "0"],
+  "env": {"STRATA_UNBUFFERED_LOAD": "0", "STRATA_PF_ALIAS": "1", "STRATA_PF_COMPACT_FP16": "1", "STRATA_BATCH_DECODE_SHARE": "0.0", "STRATA_SELECT_TWO_PASS": "1", "STRATA_TOPK_WIDE_V2": "4096", "STRATA_TOPK_512": "1", "STRATA_ATTN_DAILY": "1", "STRATA_ATTN_V3": "0", "STRATA_QSA_SPLIT_ATTN": "0", "STRATA_PF_HC_REGION": "1", "STRATA_EMB_REUSE_ACCOUNT": "1", "STRATA_STAGER_THREADS": "32", "STRATA_STAGER_RING": "128", "STRATA_PREFILL_COPY_EVENT_EVERY": "4", "STRATA_PREFILL_COPY_WAIT_DEDUPE": "1", "STRATA_PF_FUSE_COMBINE_WRITE": "1", "STRATA_FILL_AHEAD": "128", "STRATA_KV_PREFETCH": "1", "STRATA_SLOT_COPY_DIRECT": "1", "STRATA_SLOT_COPY_BATCHSYNC": "1", "STRATA_CKPT_POOL_READY": "10", "STRATA_COALESCE_PREFILL": "1", "STRATA_ATTN_LANECELL": "0", "STRATA_NV8211": "0", "STRATA_IO_PREFETCH": "0", "STRATA_COLD_OVERLAP": "0", "STRATA_STAGER_BATCH": "32", "STRATA_DRAFT_COUNTS": "1"}
+}
