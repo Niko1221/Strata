@@ -2523,7 +2523,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                         q4s_xr_ + (size_t) tb * N,
                         q4s_gu_ + (size_t) tb * K * (size_t) (2 * g.n_ff),
                         q4s_act_ + (size_t) tb * K * (size_t) g.n_ff,
-                        dst_buf, N, g.n_ff, cs);
+                        dst_buf, N, g.n_ff, cs, true);
                     return;
                 }
 #else

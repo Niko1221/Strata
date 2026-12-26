@@ -12,7 +12,11 @@
 #include "strata/sycl_queue.hpp"
 #ifdef STRATA_Q4S_BMG_AOT
 #include "../../qwen4_bmg.hpp"
+#include "../../q4s_bmg_pack.hpp"
 #include "strata/sycl_doorbell.hpp"
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/esimd/math.hpp>
+#include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <atomic>
 #endif
 
@@ -1394,9 +1398,22 @@ bool q4s_init(sycl::queue& q) {
     }
     uint8_t host_tab[2048];
     build_e8p_codebook_host(host_tab);
-    uint32_t* dev_tab = sycl::malloc_device<uint32_t>(512, q);
+    constexpr size_t table_words = sizeof(host_tab) / sizeof(uint32_t);
+#if defined(STRATA_Q4S_BMG_AOT) && Q4S_HAVE_GRF && Q4S_HAVE_XMX_SG16
+    constexpr size_t extra_words = 2 * table_words;
+#else
+    constexpr size_t extra_words = 0;
+#endif
+    uint32_t* dev_tab = sycl::malloc_device<uint32_t>(table_words + extra_words, q);
     if (!dev_tab) return false;
     q.memcpy(dev_tab, host_tab, sizeof(host_tab)).wait();
+#if defined(STRATA_Q4S_BMG_AOT) && Q4S_HAVE_GRF && Q4S_HAVE_XMX_SG16
+    // The decode kernel uses bytes. Cache the same magnitudes as FP16
+    // pairs for the DPAS consumer in the same context allocation.
+    sycl::half magnitudes[2048];
+    for (size_t i = 0; i < 2048; ++i) magnitudes[i] = sycl::half(float(host_tab[i]));
+    q.memcpy(dev_tab + table_words, magnitudes, sizeof(magnitudes)).wait();
+#endif
     std::lock_guard<std::mutex> lk(g_e8p_mu);
     for (const auto& kv : g_e8p_tables) {
         if (kv.first == ctx) {
@@ -1665,8 +1682,17 @@ inline void grouped_dot_sg16(sycl::sub_group sg, const uint8_t* const (&rp)[RB],
     }
 }
 
+#if defined(STRATA_Q4S_BMG_AOT) && Q4S_HAVE_XMX_SG16
+}  // namespace strata::kernels
 
-template <int RB, int NT, bool Small = false>
+#include "q4s_bmg_layout.dp.hpp"
+#include "q4s_bmg_decode.dp.hpp"
+#include "q4s_bmg_prompt.dp.hpp"
+
+namespace strata::kernels {
+#endif
+
+template <int RB, int NT, bool Small = false, bool Panels = false>
 void launch_q4s_expert_grouped_sg16(sycl::queue& q,
                                     const uint32_t* e8p,
                                     const unsigned long long* grp_ptr,
@@ -1688,6 +1714,12 @@ void launch_q4s_expert_grouped_sg16(sycl::queue& q,
     // Small groups read the cached E8P table directly. Only trits require SLM.
     constexpr size_t table_bytes = (Small ? 256 : 512) * sizeof(uint32_t);
     // Stage 1: Gate + Up  gu[e, 2*I] = W_gu . xr[ent_tok[e]]
+#if defined(STRATA_Q4S_BMG_AOT) && Q4S_HAVE_XMX_SG16
+    if constexpr (Panels) {
+        q4s_bmg::verify_projection<false>(q, e8p, grp_ptr, grp_start, grp_count, ent_dst, ent_tok,
+                                           mg, xr_f32, gu_scratch);
+    } else
+#endif
     {
         const int gx = (I2 + kSGs * RB - 1) / (kSGs * RB);
         launch_sg16_grf128(q, gx * mg, kSGs * 16, table_bytes, [=](sycl::nd_item<1> it, char* smem) {
@@ -1746,8 +1778,10 @@ void launch_q4s_expert_grouped_sg16(sycl::queue& q,
         strata::kprof::kp(&q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
             h.parallel_for(
                 sycl::nd_range<1>(static_cast<size_t>(mg) * block, static_cast<size_t>(block)),
-                sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<128>},
-                [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::intel::experimental::grf_size<128>,
+                    sycl::ext::oneapi::experimental::sub_group_size<32>},
+                [=](sycl::nd_item<1> it) {
                     const int g = static_cast<int>(it.get_group(0));
                     if (g >= grp_count[0]) return;
                     const int start = grp_start[g], end = grp_start[g + 1];
@@ -1786,6 +1820,12 @@ void launch_q4s_expert_grouped_sg16(sycl::queue& q,
     }
 
     // Stage 3: Down  out[ent_dst[e], D] = W_dn . act[e]
+#if defined(STRATA_Q4S_BMG_AOT) && Q4S_HAVE_XMX_SG16
+    if constexpr (Panels) {
+        q4s_bmg::verify_projection<true>(q, e8p, grp_ptr, grp_start, grp_count, ent_dst, ent_tok,
+                                           mg, act_scratch, out_f32);
+    } else
+#endif
     {
         const int gx = (D + kSGs * RB - 1) / (kSGs * RB);
         launch_sg16_grf128(q, gx * mg, kSGs * 16, table_bytes, [=](sycl::nd_item<1> it, char* smem) {
@@ -1840,6 +1880,36 @@ void launch_q4s_expert_grouped_sg16(sycl::queue& q,
 }
 #endif
 
+#ifdef STRATA_Q4S_BMG_AOT
+static std::atomic<bool> panel_cache{false};
+
+bool q4s_panels_active() {
+    return panel_cache.load(std::memory_order_relaxed) && qwen4_bmg::partial_q4s();
+}
+
+bool q4s_prepare_panel_cache(sycl::queue& queue, const uint8_t* const* slots, int count) {
+#if Q4S_HAVE_GRF && Q4S_HAVE_XMX_SG16
+    if (!slots || count <= 0 || !queue.is_in_order() || !qwen4_bmg::partial_q4s()) return false;
+    auto** device = sycl::malloc_device<const uint8_t*>(count, queue);
+    if (!device) return false;
+    try {
+        queue.memcpy(device, slots, count * sizeof(slots[0]));
+        q4s_bmg::prepare_panels<false>(queue, device, count);
+        queue.wait_and_throw();
+    } catch (...) {
+        queue.wait();
+        sycl::free(device, queue);
+        throw;
+    }
+    sycl::free(device, queue);
+    panel_cache.store(true, std::memory_order_relaxed);
+    return true;
+#else
+    return false;
+#endif
+}
+#endif
+
 void q4s_expert_grouped(const unsigned long long* grp_ptr,
                         const int32_t* grp_start,
                         const int32_t* grp_count,
@@ -1853,7 +1923,7 @@ void q4s_expert_grouped(const unsigned long long* grp_ptr,
                         float* out_f32,
                         int64_t n_embd,
                         int64_t n_ff,
-                        void* stream) {
+                        void* stream, bool trunk) {
     if (max_groups <= 0 || n_embd <= 0 || n_ff <= 0) return;
     sycl::queue& q = *strata::q_of(stream);
     const uint32_t* e8p = get_e8p_table(q);
@@ -1865,6 +1935,13 @@ void q4s_expert_grouped(const unsigned long long* grp_ptr,
         const char* v = std::getenv("STRATA_Q4S_DEC_SG16");
         return v == nullptr || v[0] != '0';
     }();
+#if Q4S_HAVE_XMX_SG16
+    if (trunk && q4s_panels_active() && D == 2048 && I == 512 && max_entries <= 16) {
+        launch_q4s_expert_grouped_sg16<2, 2, true, true>(q, e8p, grp_ptr, grp_start, grp_count, ent_dst, ent_tok,
+                                                          mg, xr_f32, gu_scratch, act_scratch, out_f32, D, I);
+        return;
+    }
+#endif
     if (use_sg16 && max_entries < 128) {
         if (max_entries >= 24) {
             launch_q4s_expert_grouped_sg16<2, 4>(q, e8p, grp_ptr, grp_start, grp_count, ent_dst, ent_tok,
@@ -2338,6 +2415,22 @@ void q4s_prefill_grouped(const uint8_t* const* grp_ptr_dev,
     const int I = static_cast<int>(n_ff);
     const int I2 = 2 * I;
     const int max_tiles = (max_group_rows + kPfNT - 1) / kPfNT;
+#if defined(STRATA_Q4S_BMG_AOT) && Q4S_HAVE_XMX_SG16 && Q4S_HAVE_GRF
+    if (q4s_panels_active() && D == 2048 && I == 512) {
+        // The native two-component XMX path starts at four rows per
+        // expert. Its group order and FP32 scale boundaries are unchanged.
+        if (!force_exact && n_entries / n_groups >= 4) {
+            q4s_bmg::prepare_panels<false>(q, grp_ptr_dev, n_groups);
+            q4s_bmg::prompt::projection<false>(q, grp_ptr_dev, grp_start_dev, ent_tok_dev, ent_dst_dev,
+                                                n_groups, n_entries, xr_f32, gu_scratch, e8p + 512);
+            q4s_bmg::prompt_activation(q, grp_ptr_dev, grp_start_dev, n_groups, n_entries, gu_scratch, act_scratch);
+            q4s_bmg::prompt::projection<true>(q, grp_ptr_dev, grp_start_dev, ent_tok_dev, ent_dst_dev,
+                                               n_groups, n_entries, act_scratch, out_f32, e8p + 512);
+            return;
+        }
+        q4s_bmg::prepare_panels<true>(q, grp_ptr_dev, n_groups);
+    }
+#endif
 
     // Stage 1: Gate + Up
     bool gu_done = false;

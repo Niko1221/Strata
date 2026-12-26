@@ -90,6 +90,10 @@ Use `--aux-cpus auto` to return borrowed slots through the prompt stager. Verifi
 waits for all those copies. Only adaptive swaps can overlap verification, which waits on
 one layer at a time. Check for `Q4S layer refill active` when this overlap is available.
 
+With AVX2, compatible Compact v3 weights, `--spec 2` and `--suffix-draft 0`, the prompt and
+verifier can share packed expert panels. Check for `Q4S panel layout active`. Incompatible
+records keep their original layout.
+
 ## Quick start
 
 On Ubuntu 24.04 or newer, with Intel's GPU driver installed (`ls /dev/dri` shows a `renderD128`; see

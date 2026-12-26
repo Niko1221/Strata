@@ -471,11 +471,13 @@ set(_q4s_gdn_c16 OFF)
 if(STRATA_HAVE_Q4S_BUILD AND NOT _sycl_with_spir64 AND
    _sycl_aot_devs MATCHES "^bmg-g(21|31)(,bmg-g(21|31))*$")
   set(_q4s_gdn_c16 ON)
+  target_sources(strata_kernels_cpu PRIVATE src/prefill/q4s_pack_avx2.cpp)
+  set_source_files_properties(src/prefill/q4s_pack_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2")
   set_property(SOURCE src/kernels/cuda/q4s_expert.dp.cpp src/program/generate.cpp src/core/native_dense.cpp
     src/core/verify.cpp src/kernels/cuda/native_mmvq.dp.cpp src/kernels/cuda/shared_expert.dp.cpp
     src/kernels/cuda/qsa_select.dp.cpp src/kernels/cuda/qsa_decode_attn.dp.cpp
     src/kernels/cuda/fused_gr.dp.cpp src/kernels/sycl_q4s_parity.cpp
-    src/kernels/cuda/dflash2.dp.cpp
+    src/kernels/cuda/dflash2.dp.cpp src/prefill/prefill.cpp
     APPEND PROPERTY COMPILE_DEFINITIONS STRATA_Q4S_BMG_AOT=1)
   target_sources(strata_prefill PRIVATE src/prefill/qwen4_gdn_mixer.dp.cpp src/prefill/qwen4_hc_down.dp.cpp
     src/prefill/qwen4_qsa_prompt.dp.cpp
