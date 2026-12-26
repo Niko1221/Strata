@@ -165,7 +165,8 @@ class Profiles(unittest.TestCase):
         self.assertFalse(small["elastic"])
 
     def test_only_the_engines_slot_count(self):
-        self.assertEqual(N.plan("Ultra", [24], 64, slots=8)["slots"], 1)
+        self.assertEqual(N.plan("Ultra", [24], 64)["slots"], 1)
+        self.assertEqual(N.plan("Ultra", [24], 64, slots=8)["slots"], 4)
 
     def test_recommend_and_contexts(self):
         self.assertEqual(N.RECOMMEND_SSD_GIB, 0.5)
