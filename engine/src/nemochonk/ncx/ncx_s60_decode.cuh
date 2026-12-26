@@ -73,7 +73,7 @@ __device__ __forceinline__ void put_chunk(const float (&v)[4], int ch, int lane,
     float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    const float inv = m > 0.f ? 16.f / m : 0.f;
+    const float inv = m > 1e-30f ? 16.f / m : 0.f;  // a denormal max would make inv infinite, and 0 * inf is NaN
     uint2 p;
     p.x = h2bits(v[0] * inv, v[1] * inv);
     p.y = h2bits(v[2] * inv, v[3] * inv);
