@@ -381,14 +381,14 @@ struct PortableMoePair {
 };
 
 template <int GU_FMT, int DN_FMT>
-inline void launch_portable_moe_t(const PortableMoePair* d_pairs, int npairs,
+inline void launch_portable_moe_t(sycl::queue& q, const PortableMoePair* d_pairs, int npairs,
                                   const float* d_z, float* d_hmid, float* d_zout,
                                   int M, int D, int F, float clamp_lim,
                                   const uint64_t* g2, const uint32_t* g3) {
     const size_t rb_gu = gguf_row_bytes(GU_FMT, D);
     const size_t rb_dn = gguf_row_bytes(DN_FMT, F);
     // Phase 1: Gate + Up + Clamped SwiGLU -> d_hmid[npairs][F]
-    Q().parallel_for(NR(static_cast<size_t>(npairs) * ((F + 7) / 8), 256), [=](sycl::nd_item<1> it) REQD_SG32 {
+    q.parallel_for(NR(static_cast<size_t>(npairs) * ((F + 7) / 8), 256), [=](sycl::nd_item<1> it) REQD_SG32 {
         const int blocks_per_pair = (F + 7) / 8;
         const int gid = static_cast<int>(it.get_group(0));
         const int p = gid / blocks_per_pair;
@@ -409,7 +409,7 @@ inline void launch_portable_moe_t(const PortableMoePair* d_pairs, int npairs,
         }
     });
     // Phase 2: Down + weighted sum into d_zout[M][D] (ascending pair order -> deterministic)
-    Q().parallel_for(NR(static_cast<size_t>(M) * ((D + 7) / 8), 256), [=](sycl::nd_item<1> it) REQD_SG32 {
+    q.parallel_for(NR(static_cast<size_t>(M) * ((D + 7) / 8), 256), [=](sycl::nd_item<1> it) REQD_SG32 {
         const int blocks_per_tok = (D + 7) / 8;
         const int gid = static_cast<int>(it.get_group(0));
         const int tok = gid / blocks_per_tok;
@@ -430,19 +430,20 @@ inline void launch_portable_moe_t(const PortableMoePair* d_pairs, int npairs,
 inline bool moe_gguf_portable(int gu_fmt, int dn_fmt,
                               const PortableMoePair* d_pairs, int npairs,
                               const float* d_z, float* d_hmid, float* d_zout,
-                              int M, int D, int F, float clamp_lim = 10.0f) {
+                              int M, int D, int F, float clamp_lim = 10.0f,
+                              sycl::queue& q = Q()) {
     if (npairs <= 0 || M <= 0) return false;
-    const GgufDevTables& dt = gguf_dev_tables(Q());
+    const GgufDevTables& dt = gguf_dev_tables(q);
     auto disp_dn = [&](auto gu_tag) -> bool {
         constexpr int G = decltype(gu_tag)::value;
         switch (dn_fmt) {
-            case FMT_GGUF_Q4_K:    launch_portable_moe_t<G, FMT_GGUF_Q4_K>(d_pairs, npairs, d_z, d_hmid, d_zout, M, D, F, clamp_lim, dt.iq2xxs_raw, dt.iq3xxs_raw); return true;
-            case FMT_GGUF_Q6_K:    launch_portable_moe_t<G, FMT_GGUF_Q6_K>(d_pairs, npairs, d_z, d_hmid, d_zout, M, D, F, clamp_lim, dt.iq2xxs_raw, dt.iq3xxs_raw); return true;
-            case FMT_GGUF_Q3_K:    launch_portable_moe_t<G, FMT_GGUF_Q3_K>(d_pairs, npairs, d_z, d_hmid, d_zout, M, D, F, clamp_lim, dt.iq2xxs_raw, dt.iq3xxs_raw); return true;
-            case FMT_GGUF_IQ3_XXS: launch_portable_moe_t<G, FMT_GGUF_IQ3_XXS>(d_pairs, npairs, d_z, d_hmid, d_zout, M, D, F, clamp_lim, dt.iq2xxs_raw, dt.iq3xxs_raw); return true;
-            case FMT_GGUF_IQ2_XXS: launch_portable_moe_t<G, FMT_GGUF_IQ2_XXS>(d_pairs, npairs, d_z, d_hmid, d_zout, M, D, F, clamp_lim, dt.iq2xxs_raw, dt.iq3xxs_raw); return true;
-            case FMT_GGUF_Q8_0:    launch_portable_moe_t<G, FMT_GGUF_Q8_0>(d_pairs, npairs, d_z, d_hmid, d_zout, M, D, F, clamp_lim, dt.iq2xxs_raw, dt.iq3xxs_raw); return true;
-            case FMT_GGUF_BF16:    launch_portable_moe_t<G, FMT_GGUF_BF16>(d_pairs, npairs, d_z, d_hmid, d_zout, M, D, F, clamp_lim, dt.iq2xxs_raw, dt.iq3xxs_raw); return true;
+            case FMT_GGUF_Q4_K:    launch_portable_moe_t<G, FMT_GGUF_Q4_K>(q, d_pairs, npairs, d_z, d_hmid, d_zout, M, D, F, clamp_lim, dt.iq2xxs_raw, dt.iq3xxs_raw); return true;
+            case FMT_GGUF_Q6_K:    launch_portable_moe_t<G, FMT_GGUF_Q6_K>(q, d_pairs, npairs, d_z, d_hmid, d_zout, M, D, F, clamp_lim, dt.iq2xxs_raw, dt.iq3xxs_raw); return true;
+            case FMT_GGUF_Q3_K:    launch_portable_moe_t<G, FMT_GGUF_Q3_K>(q, d_pairs, npairs, d_z, d_hmid, d_zout, M, D, F, clamp_lim, dt.iq2xxs_raw, dt.iq3xxs_raw); return true;
+            case FMT_GGUF_IQ3_XXS: launch_portable_moe_t<G, FMT_GGUF_IQ3_XXS>(q, d_pairs, npairs, d_z, d_hmid, d_zout, M, D, F, clamp_lim, dt.iq2xxs_raw, dt.iq3xxs_raw); return true;
+            case FMT_GGUF_IQ2_XXS: launch_portable_moe_t<G, FMT_GGUF_IQ2_XXS>(q, d_pairs, npairs, d_z, d_hmid, d_zout, M, D, F, clamp_lim, dt.iq2xxs_raw, dt.iq3xxs_raw); return true;
+            case FMT_GGUF_Q8_0:    launch_portable_moe_t<G, FMT_GGUF_Q8_0>(q, d_pairs, npairs, d_z, d_hmid, d_zout, M, D, F, clamp_lim, dt.iq2xxs_raw, dt.iq3xxs_raw); return true;
+            case FMT_GGUF_BF16:    launch_portable_moe_t<G, FMT_GGUF_BF16>(q, d_pairs, npairs, d_z, d_hmid, d_zout, M, D, F, clamp_lim, dt.iq2xxs_raw, dt.iq3xxs_raw); return true;
             default: return false;
         }
     };

@@ -285,6 +285,106 @@ inline const DevCaps& dev_caps() {
     return c;
 }
 
+// Per-device Xe2+ detection for multi-GPU peer pools (e.g., dual B70/B60 or mixed B70 + A770).
+inline bool device_is_xe2_plus(const sycl::device& dev) {
+    const char* no_esimd = std::getenv("HY4S_NO_XE2_ESIMD");
+    if (no_esimd && no_esimd[0] == '1') return false;
+    const char* no_xmx = std::getenv("HY4S_NO_XMX");
+    if (no_xmx && no_xmx[0] == '1') return false;
+    bool has_sg8 = false, has_sg16 = false;
+    for (auto s : dev.get_info<sycl::info::device::sub_group_sizes>()) {
+        if (s == 8) has_sg8 = true;
+        if (s == 16) has_sg16 = true;
+    }
+    if (!has_sg16 || has_sg8) return false;
+    const std::string name = dev.get_info<sycl::info::device::name>();
+    bool xe2 = (name.find("Battlemage") != std::string::npos || name.find("BMG") != std::string::npos ||
+                name.find("Pro B") != std::string::npos || name.find("Arc B") != std::string::npos ||
+                name.find("B580") != std::string::npos || name.find("B570") != std::string::npos ||
+                name.find("B60") != std::string::npos || name.find("B70") != std::string::npos ||
+                name.find("140V") != std::string::npos || name.find("130V") != std::string::npos);
+#if defined(SYCL_EXT_ONEAPI_DEVICE_ARCHITECTURE)
+    try {
+        namespace exp = sycl::ext::oneapi::experimental;
+        const auto a = dev.get_info<exp::info::device::architecture>();
+        if (a == exp::architecture::intel_gpu_bmg_g21 || a == exp::architecture::intel_gpu_bmg_g31 ||
+            a == exp::architecture::intel_gpu_lnl_m || a == exp::architecture::intel_gpu_pvc ||
+            a == exp::architecture::intel_gpu_pvc_vg) {
+            xe2 = true;
+        }
+    } catch (...) {
+    }
+#endif
+    if (!xe2) {
+        if (const size_t b = name.find("[0x"); b != std::string::npos) {
+            const unsigned long id = std::strtoul(name.c_str() + b + 1, nullptr, 16);
+            if (id >= 0xE200 && id <= 0xE2FF) xe2 = true;
+        }
+    }
+    return xe2;
+}
+
+// M1: async grouped-XMX overlap + SG16 dedup decode default ON for dual-B70/B60 (STRATA_HY4_PEER_XMX=0 to opt out).
+inline bool peer_xmx_overlap_on() {
+    const char* v = std::getenv("STRATA_HY4_PEER_XMX");
+    return v == nullptr || std::strcmp(v, "0") != 0;
+}
+
+// Probe optional P2P support between primary device and peer device with a 16-byte hardware roundtrip check.
+inline bool probe_peer_p2p(sycl::queue& q0, sycl::queue& qp) {
+    const char* force_pinned = std::getenv("HY4S_PEER_PINNED");
+    if (force_pinned && force_pinned[0] == '1') return false;
+#if defined(SYCL_EXT_ONEAPI_PEER_ACCESS)
+    try {
+        auto d0 = q0.get_device();
+        auto dp = qp.get_device();
+        if (!d0.ext_oneapi_can_access_peer(dp, sycl::ext::oneapi::peer_access::access_supported) ||
+            !dp.ext_oneapi_can_access_peer(d0, sycl::ext::oneapi::peer_access::access_supported)) {
+            return false;
+        }
+        d0.ext_oneapi_enable_peer_access(dp);
+        dp.ext_oneapi_enable_peer_access(d0);
+        uint32_t h_tx[4] = {0x12345678u, 0xCAFEBABEu, 0xA5A55A5Au, 0xDEADBEEFu};
+        uint32_t h_rx01[4] = {0, 0, 0, 0};
+        uint32_t h_rx10[4] = {0, 0, 0, 0};
+        uint32_t* p0 = sycl::malloc_device<uint32_t>(4, q0);
+        uint32_t* p1 = sycl::malloc_device<uint32_t>(4, qp);
+        bool ok = false;
+        if (p0 && p1) {
+            q0.memcpy(p0, h_tx, sizeof(h_tx)).wait();
+            qp.memset(p1, 0, sizeof(h_tx)).wait();
+            qp.memcpy(p1, p0, sizeof(h_tx)).wait();
+            qp.memcpy(h_rx01, p1, sizeof(h_tx)).wait();
+            q0.memset(p0, 0, sizeof(h_tx)).wait();
+            q0.memcpy(p0, p1, sizeof(h_tx)).wait();
+            q0.memcpy(h_rx10, p0, sizeof(h_tx)).wait();
+            ok = (std::memcmp(h_tx, h_rx01, sizeof(h_tx)) == 0 &&
+                  std::memcmp(h_tx, h_rx10, sizeof(h_tx)) == 0);
+        }
+        if (p0) sycl::free(p0, q0);
+        if (p1) sycl::free(p1, qp);
+        return ok;
+    } catch (...) {
+        return false;
+    }
+#else
+    (void)q0; (void)qp;
+    return false;
+#endif
+}
+
+// M3: VRAM-tier defaults respecting real Level Zero reported global_mem_size
+// (24 GB Arc Pro B60 reports ~22.8-23.5 GiB; 12 GB Arc B580 reports ~11.6 GiB).
+inline int default_chunk_for_vram(size_t global_mem) {
+    return global_mem >= (15ull << 30) ? 4096 : 2048;
+}
+inline int default_kv_host_above_for_vram(size_t global_mem) {
+    return global_mem >= (21ull << 30) ? 131072 : 24000;
+}
+inline bool default_vision_cpu_for_vram(size_t global_mem) {
+    return global_mem < (21ull << 30);
+}
+
 inline size_t& dev_bytes_allocated() { static size_t b = 0; return b; }  // running total of dalloc bytes (the free-memory query of the driver reports the whole card)
 template <class T> inline T* dalloc(size_t n) {
     T* p = sycl::malloc_device<T>(n ? n : 1, Q());

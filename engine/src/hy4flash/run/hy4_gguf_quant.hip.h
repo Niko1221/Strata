@@ -122,35 +122,52 @@ namespace gqtab {
 
 namespace gq {
 
-// Strict per-architecture classification for AMD HIP (never collapsed across RDNA generations).
-enum class HipArch : int { Unknown = 0, Other = 1, Rdna2 = 2, Rdna3 = 3, Rdna35 = 4, Rdna4 = 5 };
+// Strict per-architecture classification for AMD HIP (never collapsed across GPU generations).
+enum class HipArch : int {
+    Unknown = 0,
+    Other = 1,
+    Vega10 = 2,   // gfx900/902/904 (Wave64, no fdot2/sdot4, no WMMA)
+    Vega20 = 3,   // gfx906 (MI50 / MI60 / Radeon VII: Wave64, fdot2 + sdot4, no WMMA)
+    Cdna = 4,     // gfx908 / gfx90a / gfx94x (Wave64, fdot2 + sdot4, no RDNA WMMA)
+    Rdna1 = 5,    // gfx101x (Wave32, no WMMA, no sdot4)
+    Rdna2 = 6,    // gfx103x (Wave32, fdot2 + sdot4, no WMMA)
+    Rdna3 = 7,    // gfx110x (Wave32, gfx11 WMMA)
+    Rdna35 = 8,   // gfx115x (Wave32, gfx11 WMMA, UMA)
+    Rdna4 = 9,    // gfx12xx (Wave32, gfx12 WMMA)
+};
 
 inline HipArch hip_device_arch(int dev = -1) {
 #if HY4_CUDA
     (void)dev;
     return HipArch::Other;
 #else
-    static std::atomic<int> cache[16];
+    static std::atomic<int> cache[64] = {};
     if (dev < 0) {
         if (hipGetDevice(&dev) != hipSuccess) dev = 0;
     }
-    if (dev < 0 || dev >= 16) return HipArch::Other;
+    if (dev < 0 || dev >= 64) return HipArch::Other;
     int v = cache[dev].load(std::memory_order_relaxed);
     if (v == 0) {
         hipDeviceProp_t prop{};
         HipArch a = HipArch::Other;
         if (hipGetDeviceProperties(&prop, dev) == hipSuccess) {
             const char* n = prop.gcnArchName;
-            if (std::strncmp(n, "gfx1200", 7) == 0 || std::strncmp(n, "gfx1201", 7) == 0 || std::strncmp(n, "gfx12", 5) == 0)
+            if (std::strncmp(n, "gfx12", 5) == 0)
                 a = HipArch::Rdna4;
-            else if (std::strncmp(n, "gfx1150", 7) == 0 || std::strncmp(n, "gfx1151", 7) == 0 ||
-                     std::strncmp(n, "gfx1152", 7) == 0 || std::strncmp(n, "gfx1153", 7) == 0)
+            else if (std::strncmp(n, "gfx115", 6) == 0)
                 a = HipArch::Rdna35;
-            else if (std::strncmp(n, "gfx1100", 7) == 0 || std::strncmp(n, "gfx1101", 7) == 0 ||
-                     std::strncmp(n, "gfx1102", 7) == 0 || std::strncmp(n, "gfx1103", 7) == 0)
+            else if (std::strncmp(n, "gfx11", 5) == 0)
                 a = HipArch::Rdna3;
-            else if (std::strncmp(n, "gfx103", 6) == 0 || std::strncmp(n, "gfx10", 5) == 0)
+            else if (std::strncmp(n, "gfx103", 6) == 0)
                 a = HipArch::Rdna2;
+            else if (std::strncmp(n, "gfx101", 6) == 0 || std::strncmp(n, "gfx10", 5) == 0)
+                a = HipArch::Rdna1;
+            else if (std::strncmp(n, "gfx906", 6) == 0)
+                a = HipArch::Vega20;
+            else if (std::strncmp(n, "gfx908", 6) == 0 || std::strncmp(n, "gfx90a", 6) == 0 || std::strncmp(n, "gfx94", 5) == 0)
+                a = HipArch::Cdna;
+            else if (std::strncmp(n, "gfx9", 4) == 0)
+                a = HipArch::Vega10;
         }
         v = (int)a;
         cache[dev].store(v, std::memory_order_relaxed);
@@ -165,27 +182,36 @@ inline const char* hip_arch_label(HipArch a) {
         case HipArch::Rdna35: return "RDNA3.5-UMA";
         case HipArch::Rdna3:  return "RDNA3";
         case HipArch::Rdna2:  return "RDNA2";
+        case HipArch::Rdna1:  return "RDNA1";
+        case HipArch::Vega20: return "Vega20-MI50";
+        case HipArch::Cdna:   return "CDNA";
+        case HipArch::Vega10: return "Vega10";
         default:              return "HIP-Generic";
     }
 }
 
-// Per-architecture tuning table for GGUF kernels (distinct per RDNA generation).
+// Per-architecture tuning table for GGUF kernels (distinct per GPU generation).
 struct ArchTuning {
-    int gemv_max_m;        // M <= gemv_max_m uses Wave32 LDS-staged GEMV (exact M-independent)
-    int moe_dec_max_m;     // M <= moe_dec_max_m uses Wave32 MoE decode kernels
+    int gemv_max_m;        // M <= gemv_max_m uses Wave32/sub-warp LDS-staged GEMV (exact M-independent)
+    int moe_dec_max_m;     // M <= moe_dec_max_m uses sub-warp MoE decode kernels
     bool use_wmma_g12;     // RDNA4 gfx120x native WMMA
     bool use_wmma_g11;     // RDNA3 / RDNA3.5 gfx11xx native WMMA
     bool prefer_bm32_moe;  // RDNA3.5 UMA prefers tighter M-tiling for lower LDS/cache pressure
 };
 
 inline ArchTuning arch_tuning(HipArch a) {
+    const bool allow_wmma = hy4_has_wmma();
     switch (a) {
         // M <= 8 dense verify/DFly2.1 backbone & M <= 16 sparse MoE (avg <= 0.5 tok/expert) are dramatically faster on
-        // Wave32 bandwidth GEMV/decode than 64x64 / 32x64 WMMA prefill tiles (eliminates the M=4->M=5 +90ms cliff on Strix Halo!).
-        case HipArch::Rdna4:  return {8, 16, true,  false, false};
-        case HipArch::Rdna3:  return {8, 16, false, true,  false};
-        case HipArch::Rdna35: return {8, 16, false, true,  true};
+        // bandwidth GEMV/decode than 64x64 / 32x64 WMMA prefill tiles (eliminates the M=4->M=5 +90ms cliff on Strix Halo!).
+        case HipArch::Rdna4:  return {allow_wmma ? 8 : 16, 16, allow_wmma, false,      false};
+        case HipArch::Rdna3:  return {allow_wmma ? 8 : 16, 16, false,      allow_wmma, false};
+        case HipArch::Rdna35: return {allow_wmma ? 8 : 16, 16, false,      allow_wmma, true};
         case HipArch::Rdna2:  return {16, 16, false, false, false};
+        case HipArch::Rdna1:  return {16, 16, false, false, false};
+        case HipArch::Vega20: return {16, 16, false, false, false};
+        case HipArch::Cdna:   return {16, 16, false, false, false};
+        case HipArch::Vega10: return {16, 16, false, false, false};
         default:              return {16, 16, false, false, false};
     }
 }

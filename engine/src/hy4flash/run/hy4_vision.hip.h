@@ -732,15 +732,18 @@ struct VisionEncoder {
             stream_to_device(path, vi.sec1_off, vi.sec1_len, d_w, &t_load, "vision");
         }
 #if HY4_MMA && !HY4_CUDA
-        {  // matrix-core kernels on gfx11 (RDNA3 / 3.5) and gfx12 (RDNA4: RX 9060/9070, R9700); everything else takes fdot2 / plain kernels
-            hipDeviceProp_t dp;
-            HCK(hipGetDeviceProperties(&dp, 0));
-            const std::string arch(dp.gcnArchName);
-            use_wmma = (arch.rfind("gfx11", 0) == 0 || arch.rfind("gfx12", 0) == 0) && !getenv("HY4_VIT_NOWMMA");
+        {  // matrix-core kernels on gfx11 (RDNA3 / 3.5) and gfx12 (RDNA4); all other GPUs (RDNA2/RDNA1/MI50/Vega/CDNA) select fdot2 or plain
+            int dev = 0;
+            if (hipGetDevice(&dev) != hipSuccess) dev = 0;
+            use_wmma = hy4_has_wmma(dev) && !getenv("HY4_VIT_NOWMMA");
         }
 #endif
 #if !HY4_CUDA
-        use_fdot2 = !use_wmma && !getenv("HY4_VIT_PLAIN");
+        {
+            int dev = 0;
+            if (hipGetDevice(&dev) != hipSuccess) dev = 0;
+            use_fdot2 = !use_wmma && hy4_device_caps(dev).has_fdot2 && !getenv("HY4_VIT_PLAIN");
+        }
 #endif
         cpu_mode = false;
         loaded = true;

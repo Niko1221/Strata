@@ -1476,9 +1476,19 @@ inline int& moe_has_cpu() { static int v = 0; return v; }  // 1 = some experts a
 #else
 #define HY4_MOE_DEC_MAXM 16
 #endif
+// Per-device tuning knob so mixed WMMA + non-WMMA --gpus pairs (PR #7351 + L5) choose optimal decode cutoffs per card.
 inline int& moe_dec_max_m() {
-    static int v = (!HY4_MMA || hy4_is_rdna2()) ? 16 : 4;
-    return v;
+    static int v[64];
+    static bool init[64] = {};
+    int dev = 0;
+#if !HY4_CUDA
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) dev = 0;
+#endif
+    if (!init[dev]) {
+        v[dev] = (!HY4_MMA || hy4_no_wmma(dev)) ? 16 : 4;
+        init[dev] = true;
+    }
+    return v[dev];
 }
 inline int& moe_gguf_mode() {
     static int v = 0;

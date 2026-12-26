@@ -21,6 +21,7 @@ namespace hy4s {
 
 struct GgufExpertStats {
     uint64_t vram_hits = 0;
+    uint64_t peer_vram_hits = 0;
     uint64_t cpu_ram_hits = 0;
     uint64_t cpu_ssd_hits = 0;
     uint64_t promotions = 0;
@@ -36,17 +37,21 @@ public:
     SyGgufExperts(const SyGgufExperts&) = delete;
     SyGgufExperts& operator=(const SyGgufExperts&) = delete;
 
-    // Initialize 4-tier GGUF expert pool from Shard 1 metadata.
+    // Initialize 4-tier GGUF expert pool from Shard 1 metadata (with optional multi-GPU peer devices).
     // vram_budget_gb < 0: auto-size from free GPU VRAM (leaves headroom for KV/scratch/DFly2.1).
     // ram_budget_gb < 0: auto-size from safe OS / cgroup available RAM.
     bool init(const GgufModelInfo& info, int nthreads,
               double vram_budget_gb, double ram_budget_gb,
               size_t vram_reserve_bytes, size_t host_overhead_bytes,
-              std::string& err, size_t slab_mb = 1400);
+              std::string& err, size_t slab_mb = 1400,
+              const std::vector<int>& peer_devs = {});
 
     bool active() const;
     int vram_slots() const;
+    int peer_slots() const;
     size_t vram_bytes() const;
+    size_t peer_vram_bytes() const;
+    std::string peer_describe() const;
     size_t ram_bytes() const;
     int ram_experts() const;
     int ssd_experts() const;

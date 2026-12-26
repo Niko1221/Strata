@@ -403,7 +403,9 @@ public:
     int32_t prev_cpu_miss[41][64] = {};
     int prev_cpu_miss_n[41] = {};
     bool pf_active(int T) const { return pf_stream && T >= pf_min_T; }
-    bool pf_use_gather(int T) const { return pf_stream && T >= pf_min_T && T < pf_gather_max_T && h_bounce[0] != nullptr; }
+    bool pf_use_gather(int T) const { return pf_stream && T >= pf_min_T && T < pf_gather_max_T && (!pf_bounce || h_bounce[0] != nullptr); }
+    std::vector<std::pair<void*, size_t>> pf_pinned_regs;  // L1: registered host arena spans to unregister cleanly in ~Runner()
+    std::vector<void*> kv_host_ptrs;                       // L3: pinned host KV/IndexPool buffers from kv_spill_to_host()
 
     void pf_pack_kick(int k) {
         if (!pf_bounce || k < 0 || k >= pf_nseq) return;
@@ -500,7 +502,8 @@ public:
                     const ExpertRef& er = g.experts[idx];
                     if (idx < (int)vram_flag.size() && vram_flag[idx]) {
                         hp[e] = h_experts[idx];
-                        hp[e].pad = (gi == 0) ? 0 : 1;  // static VRAM or AdaptiveExpertCache: run once in group 0!
+                        const bool on_gpu0 = (idx >= (int)vowner_gpu.size()) || (vowner_gpu[idx] == 0);
+                        hp[e].pad = (gi == 0 && on_gpu0) ? 0 : 1;  // static VRAM or GPU0 vcache runs once in group 0; peer vcache runs on peer!
                     } else if (er.tier == 3 || er.tier == 4 || pf_cpu_flag[idx]) {
                         hp[e].body_off = 0;
                         hp[e].dn_off = er.dn_off;
@@ -561,20 +564,47 @@ public:
         }
         if (!maxb) return;
         bool pinned_arena = false;
-#ifndef _WIN32
         const size_t arena_span = (size_t)(hi - lo);
         const char* b_env = getenv("HY4_PF_BOUNCE");
         const bool force_bounce = b_env && atoi(b_env) != 0;
         const bool force_arena  = b_env && atoi(b_env) == 0;
-        // #6614: allow pinning the host expert arena on Linux when >= 12 GiB OS headroom remains (e.g. 56 GB SQ-64 on 92 GB Linux) so PCIe DMA is zero-copy;
-        // hipHostRegister still safely falls back to the pinned bounce ring if ulimit -l / driver refuses.
-        const double ram_bytes = ram_limit_gb() * 1e9;
-        const bool safe_to_pin  = ((double)arena_span < 0.70 * ram_bytes) && ((double)arena_span + (double)(12ull << 30) < ram_bytes);
-        if (!force_bounce && (force_arena || safe_to_pin)) {
-            if (hipHostRegister((void*)lo, arena_span, 0) == hipSuccess) pinned_arena = true;
-            else (void)hipGetLastError();
-        }
+        // L1: zero-copy pinned-RAM prefill (HY4_PF_BOUNCE=0 default when OS RAM headroom allows).
+        // Uses GiB (1073741824.0) matching ram_limit_gb() and falls back to 2 GiB chunked hipHostRegister
+        // before falling back to the pinned bounce ring so 16 GB cards on 64 GB RAM pin cleanly!
+        const double ram_bytes = ram_limit_gb() * 1073741824.0;
+#ifdef _WIN32
+        const bool safe_to_pin = ((double)arena_span < 0.45 * ram_bytes) && ((double)arena_span + (double)(10ull << 30) < ram_bytes);
+#else
+        const bool safe_to_pin = ((double)arena_span < 0.85 * ram_bytes) && ((double)arena_span + (double)(6ull << 30) < ram_bytes);
 #endif
+        if (!force_bounce && (force_arena || safe_to_pin) && arena_span > 0) {
+            if (hipHostRegister((void*)lo, arena_span, 0) == hipSuccess) {
+                pf_pinned_regs.push_back({(void*)lo, arena_span});
+                pinned_arena = true;
+            } else {
+                (void)hipGetLastError();
+                // Chunked 2 GiB page-aligned registration fallback for drivers/kernels with per-call pin caps
+                constexpr size_t kRegChunk = (size_t)2ull << 30;
+                const uintptr_t p0 = ((uintptr_t)lo) & ~(uintptr_t)4095u;
+                const uintptr_t p1 = (((uintptr_t)hi) + 4095u) & ~(uintptr_t)4095u;
+                bool all_ok = (p1 > p0);
+                for (uintptr_t cur = p0; cur < p1 && all_ok; cur += kRegChunk) {
+                    const size_t len = (size_t)std::min<uintptr_t>(kRegChunk, p1 - cur);
+                    if (hipHostRegister((void*)cur, len, 0) == hipSuccess) {
+                        pf_pinned_regs.push_back({(void*)cur, len});
+                    } else {
+                        (void)hipGetLastError();
+                        all_ok = false;
+                    }
+                }
+                if (all_ok) {
+                    pinned_arena = true;
+                } else {
+                    for (const auto& rg : pf_pinned_regs) { (void)hipHostUnregister(rg.first); (void)hipGetLastError(); }
+                    pf_pinned_regs.clear();
+                }
+            }
+        }
         pf_bounce = !pinned_arena;
         size_t fr = 0, tot = 0;
         HCK(hipMemGetInfo(&fr, &tot));
@@ -599,24 +629,27 @@ public:
             return;
         }
         pf_cap = cap;
-        // Allocate pinned bounce ring first (stepping down cap on Windows WDDM / Job commit limits instead of failing)
-        bool bounce_ok = true;
-        while (cap >= ((size_t)64 << 20)) {
-            bounce_ok = true;
-            for (int b = 0; b < pf_nbuf; ++b) {
-                if (hipHostMalloc((void**)&h_bounce[b], cap, hipHostMallocDefault) != hipSuccess) {
-                    (void)hipGetLastError();
-                    for (int j = 0; j < b; ++j) { hipHostFree(h_bounce[j]); h_bounce[j] = nullptr; }
-                    bounce_ok = false;
-                    break;
+        // L1: Only allocate pinned bounce buffers when !pinned_arena (pf_bounce == true);
+        // when the host expert arena is pinned, zero-copy DMA reads directly from vw.body saving 512 MiB pinned RAM!
+        if (pf_bounce) {
+            bool bounce_ok = true;
+            while (cap >= ((size_t)64 << 20)) {
+                bounce_ok = true;
+                for (int b = 0; b < pf_nbuf; ++b) {
+                    if (hipHostMalloc((void**)&h_bounce[b], cap, hipHostMallocDefault) != hipSuccess) {
+                        (void)hipGetLastError();
+                        for (int j = 0; j < b; ++j) { hipHostFree(h_bounce[j]); h_bounce[j] = nullptr; }
+                        bounce_ok = false;
+                        break;
+                    }
                 }
+                if (bounce_ok) break;
+                cap = (cap / 2) & ~(size_t)4095;
             }
-            if (bounce_ok || !pf_bounce) break;
-            cap = (cap / 2) & ~(size_t)4095;
-        }
-        if (!bounce_ok && pf_bounce) {
-            fprintf(stderr, "[hybrid] prefill streaming disabled: cannot allocate %d x %.0f MiB pinned bounce ring (WDDM/commit limit)\n", pf_nbuf, pf_cap / 1048576.0);
-            return;
+            if (!bounce_ok) {
+                fprintf(stderr, "[hybrid] prefill streaming disabled: cannot allocate %d x %.0f MiB pinned bounce ring (WDDM/commit limit)\n", pf_nbuf, pf_cap / 1048576.0);
+                return;
+            }
         }
         pf_cap = cap;
         for (int b = 0; b < pf_nbuf; ++b) {
@@ -705,24 +738,51 @@ public:
     int vcache_max_swaps = 8;
     uint64_t vcache_steps = 0;
     std::vector<VSlot> vslots;
-    std::vector<int> vslot_of;        // [41*512]: slot index in [0, vcache_nslots) or -1
+    std::vector<int> vslot_of;        // [41*512]: slot index in [0, gpu_vcache_nslots) or -1
+    std::vector<int8_t> vowner_gpu;   // [41*512]: -1 = CPU/SSD, 0 = primary GPU 0, 1..P = peer_runs[vowner-1] (single-owner!)
     std::vector<double> vscore;       // [41*512]: decayed routing score (scaled by vcache_inv_scale)
-    std::vector<uint8_t> vram_flag;   // [41*512]: 1 = evaluated on GPU (static or vcache), 0 = evaluated on CPU
+    std::vector<uint8_t> vram_flag;   // [41*512]: 1 = evaluated on ANY GPU (static or vcache), 0 = evaluated on CPU
     std::vector<uint8_t> v_use_buf;   // [Tc*16]: per-pair CPU mask for CpuExperts::submit
     double vcache_inv_scale = 1.0;
     VProm vprom[VPROM_RING];
     bool vcache_frozen = false;       // frozen during --spec-check / --parity-m for deterministic verify comparison
     uint64_t vc_hits = 0, vc_misses = 0, vc_promotes = 0;
 
+    int total_vcache_nslots() const {
+        int tot = vcache_nslots;
+        for (const auto& pr : peer_runs) tot += pr.vcache_nslots;
+        return tot;
+    }
+
     void vcache_init() {
         vram_flag.assign(41 * 512, 0);
-        for (int i = 0; i < 41 * 512; ++i)
-            if (g.experts[i].tier == 0 || g.experts[i].tier == 1) vram_flag[i] = 1;
+        vowner_gpu.assign(41 * 512, -1);
+        for (int i = 0; i < 41 * 512; ++i) {
+            if (g.experts[i].tier == 0 || g.experts[i].tier == 1) {
+                vram_flag[i] = 1;
+                vowner_gpu[i] = 0;
+            }
+        }
+        for (size_t pi = 0; pi < peer_runs.size(); ++pi) {
+            const auto& gp = g.peers[peer_runs[pi].peer_idx];
+            for (int i = 0; i < 41 * 512; ++i) {
+                if (i < (int)gp.experts.size() && gp.experts[i].tier == 0) {
+                    vram_flag[i] = 1;
+                    vowner_gpu[i] = (int8_t)(1 + pi);
+                }
+            }
+        }
         vcache_nslots = g.vcache_nslots;
         vcache_slot_bytes = g.vcache_slot_bytes;
-        if (!hyb || vcache_nslots <= 0 || vcache_slot_bytes == 0) return;
-        // Anti-thrashing guard on 8-12 GB cards (< 15% of 20,992 experts in total VRAM): count both tight static VRAM experts and dynamic vcache slots (#6614).
-        const int total_vram_slots = g.n_vram_experts + vcache_nslots;
+        if (vcache_slot_bytes == 0) {
+            for (const auto& pr : peer_runs)
+                if (pr.vcache_slot_bytes > 0) { vcache_slot_bytes = pr.vcache_slot_bytes; break; }
+        }
+        const int tot_dyn = total_vcache_nslots();
+        if (!hyb || tot_dyn <= 0 || vcache_slot_bytes == 0) return;
+        // Anti-thrashing guard on 8-12 GB cards (< 15% of 20,992 experts in total VRAM across all GPUs) (#6614).
+        int total_vram_slots = (int)g.n_vram_experts + tot_dyn;
+        for (const auto& gp : g.peers) total_vram_slots += (int)gp.n_experts;
         if (total_vram_slots < 3148) {
             vcache_decay = 0.985;
             vcache_max_swaps = 2;
@@ -730,6 +790,7 @@ public:
         if (getenv("HY4_VCACHE_DECAY")) vcache_decay = std::max(0.80, std::min(0.999, atof(getenv("HY4_VCACHE_DECAY"))));
         if (getenv("HY4_VCACHE_MAX_SWAPS")) vcache_max_swaps = std::max(0, std::min(VPROM_RING, atoi(getenv("HY4_VCACHE_MAX_SWAPS"))));
         vslots.assign(vcache_nslots, VSlot{});
+        for (auto& pr : peer_runs) pr.vslots.assign(pr.vcache_nslots, VSlot{});
         vslot_of.assign(41 * 512, -1);
         vscore.assign(41 * 512, 0.0);
         v_use_buf.assign((size_t)Tc * 16, 0);
@@ -744,39 +805,100 @@ public:
             HCK(hipEventCreateWithFlags(&vprom[p].ev_done, hipEventDisableTiming));
             HCK(hipEventCreateWithFlags(&vprom[p].ev_evict, hipEventDisableTiming));
         }
-        // Pre-populate dynamic VRAM slots with the hottest tier-2 (RAM-resident) experts in rank-major order
+        for (auto& pr : peer_runs) {
+            if (pr.vcache_nslots <= 0) continue;
+            HCK(hipSetDevice(pr.dev));
+            if (!pr.st_vprom) HCK(hipStreamCreate(&pr.st_vprom));
+            for (int p = 0; p < PeerRun::PEER_VPROM_RING; ++p) {
+                HCK(hipHostMalloc((void**)&pr.vprom[p].h_stg, pr.vcache_slot_bytes, hipHostMallocPortable));
+                HCK(hipEventCreateWithFlags(&pr.vprom[p].ev_done, hipEventDisableTiming));
+                HCK(hipEventCreateWithFlags(&pr.vprom[p].ev_evict, hipEventDisableTiming));
+            }
+        }
+        HCK(hipSetDevice(g.primary_gpu));
+        // Pre-populate dynamic VRAM slots across GPU 0 and all peers in rank-major order (round-robin across GPUs with free slots, single owner!)
         double t0 = now_s();
-        int filled = 0;
         std::vector<std::pair<int, int>> cands;  // (rank, l*512+e)
         cands.reserve(41 * 512);
         for (int l = 0; l < 41; ++l)
             for (int e = 0; e < 512; ++e) {
                 const int idx = l * 512 + e;
-                if (g.experts[idx].tier == 2 && cpu.resident(l, e)) cands.push_back({g.expert_rank[idx], idx});
+                if (g.experts[idx].tier == 2 && !vram_flag[idx] && cpu.resident(l, e))
+                    cands.push_back({idx < (int)g.expert_rank.size() ? g.expert_rank[idx] : e, idx});
             }
         std::stable_sort(cands.begin(), cands.end());
-        for (const auto& pr : cands) {
-            if (filled >= vcache_nslots) break;
-            const int idx = pr.second, l = idx / 512, e = idx % 512;
+        const int ng_vc = 1 + (int)peer_runs.size();
+        std::vector<int> filled_g(ng_vc, 0);
+        int total_filled = 0, rr = 0;
+        for (const auto& pr_c : cands) {
+            if (total_filled >= tot_dyn) break;
+            const int idx = pr_c.second, l = idx / 512, e = idx % 512;
             CpuExpertView vw = cpu.view(l, e);
             if (!vw.body || vw.body_bytes > vcache_slot_bytes) continue;
-            const uint64_t slot_off = g.vcache_slot_off(filled);
-            const int rp = filled % VPROM_RING;
-            if (filled >= VPROM_RING) HCK(hipEventSynchronize(vprom[rp].ev_done));
-            std::memcpy(vprom[rp].h_stg, vw.body, vw.body_bytes);
-            HCK(hipMemcpyAsync(g.vcache_slot_ptr(filled), vprom[rp].h_stg, vw.body_bytes, hipMemcpyHostToDevice, st2));
-            HCK(hipEventRecord(vprom[rp].ev_done, st2));
-            vslots[filled] = {l, e};
-            vslot_of[idx] = filled;
-            vram_flag[idx] = 1;
-            h_experts[idx].body_off = slot_off;
-            h_experts[idx].pad = 0;
-            ++filled;
+            int chosen_g = -1;
+            for (int k = 0; k < ng_vc; ++k) {
+                const int gi = (rr + k) % ng_vc;
+                const int cap_g = (gi == 0) ? vcache_nslots : peer_runs[(size_t)(gi - 1)].vcache_nslots;
+                if (filled_g[gi] < cap_g) {
+                    chosen_g = gi;
+                    rr = (gi + 1) % ng_vc;
+                    break;
+                }
+            }
+            if (chosen_g < 0) break;
+            const int slot_s = filled_g[chosen_g]++;
+            if (chosen_g == 0) {
+                const uint64_t slot_off = g.vcache_slot_off(slot_s);
+                const int rp = slot_s % VPROM_RING;
+                if (slot_s >= VPROM_RING) HCK(hipEventSynchronize(vprom[rp].ev_done));
+                std::memcpy(vprom[rp].h_stg, vw.body, vw.body_bytes);
+                HCK(hipMemcpyAsync(g.vcache_slot_ptr(slot_s), vprom[rp].h_stg, vw.body_bytes, hipMemcpyHostToDevice, st2));
+                HCK(hipEventRecord(vprom[rp].ev_done, st2));
+                vslots[slot_s] = {l, e};
+                vslot_of[idx] = slot_s;
+                vowner_gpu[idx] = 0;
+                vram_flag[idx] = 1;
+                h_experts[idx].body_off = slot_off;
+                h_experts[idx].pad = 0;
+            } else {
+                PeerRun& pr = peer_runs[(size_t)(chosen_g - 1)];
+                const PeerGpu& gp = g.peers[pr.peer_idx];
+                const uint64_t slot_off = gp.vcache_slot_off(slot_s);
+                const int rp = slot_s % PeerRun::PEER_VPROM_RING;
+                HCK(hipSetDevice(pr.dev));
+                if (slot_s >= PeerRun::PEER_VPROM_RING) HCK(hipEventSynchronize(pr.vprom[rp].ev_done));
+                std::memcpy(pr.vprom[rp].h_stg, vw.body, vw.body_bytes);
+                HCK(hipMemcpyAsync(gp.vcache_slot_ptr(slot_s), pr.vprom[rp].h_stg, vw.body_bytes, hipMemcpyHostToDevice, pr.st_vprom));
+                HCK(hipEventRecord(pr.vprom[rp].ev_done, pr.st_vprom));
+                HCK(hipSetDevice(g.primary_gpu));
+                pr.vslots[slot_s] = {l, e};
+                vslot_of[idx] = slot_s;
+                vowner_gpu[idx] = (int8_t)chosen_g;
+                vram_flag[idx] = 1;
+                pr.h_experts[idx].body_off = slot_off;
+                pr.h_experts[idx].dn_off = g.experts[idx].dn_off;
+                pr.h_experts[idx].gu_code = g.experts[idx].gu_code;
+                pr.h_experts[idx].dn_code = g.experts[idx].dn_code;
+                pr.h_experts[idx].pad = 0;
+                pr.has_layer[l] = 1;
+            }
+            ++total_filled;
         }
-        HCK(hipStreamSynchronize(st2));
-        HCK(hipMemcpy(d_experts, h_experts, (size_t)41 * 512 * sizeof(ExpertDev), hipMemcpyHostToDevice));
-        fprintf(stderr, "[vcache] pre-populated %d/%d adaptive VRAM slots (%.2f GB, decay=%.3f, max_swaps=%d) in %.2f s\n",
-                filled, vcache_nslots, (filled * (double)vcache_slot_bytes) / 1e9, vcache_decay, vcache_max_swaps, now_s() - t0);
+        if (filled_g[0] > 0) {
+            HCK(hipStreamSynchronize(st2));
+            HCK(hipMemcpy(d_experts, h_experts, (size_t)41 * 512 * sizeof(ExpertDev), hipMemcpyHostToDevice));
+        }
+        for (size_t pi = 0; pi < peer_runs.size(); ++pi) {
+            if (filled_g[1 + pi] > 0) {
+                PeerRun& pr = peer_runs[pi];
+                HCK(hipSetDevice(pr.dev));
+                HCK(hipStreamSynchronize(pr.st_vprom));
+                HCK(hipMemcpy(pr.d_experts, pr.h_experts, (size_t)41 * 512 * sizeof(ExpertDev), hipMemcpyHostToDevice));
+            }
+        }
+        HCK(hipSetDevice(g.primary_gpu));
+        fprintf(stderr, "[vcache] pre-populated %d/%d adaptive VRAM slots across %d GPU(s) (%.2f GB, decay=%.3f, max_swaps=%d) in %.2f s\n",
+                total_filled, tot_dyn, ng_vc, (total_filled * (double)vcache_slot_bytes) / 1e9, vcache_decay, vcache_max_swaps, now_s() - t0);
     }
     void vcache_poll_commit() {
         for (int p = 0; p < VPROM_RING; ++p) {
@@ -786,6 +908,7 @@ public:
             const uint64_t slot_off = g.vcache_slot_off(vprom[p].slot);
             vslots[vprom[p].slot] = {vprom[p].layer, vprom[p].expert};
             vslot_of[idx] = vprom[p].slot;
+            vowner_gpu[idx] = 0;
             vram_flag[idx] = 1;
             h_experts[idx].body_off = slot_off;
             h_experts[idx].pad = 0;
@@ -794,27 +917,78 @@ public:
             ++vc_promotes;
             ++vcache_ver;
         }
+        for (size_t pi = 0; pi < peer_runs.size(); ++pi) {
+            PeerRun& pr = peer_runs[pi];
+            if (pr.vcache_nslots <= 0) continue;
+            bool switched = false;
+            for (int p = 0; p < PeerRun::PEER_VPROM_RING; ++p) {
+                if (!pr.vprom[p].inflight) continue;
+                if (!switched) { HCK(hipSetDevice(pr.dev)); switched = true; }
+                if (hipEventQuery(pr.vprom[p].ev_done) != hipSuccess) continue;
+                const int idx = pr.vprom[p].layer * 512 + pr.vprom[p].expert;
+                const uint64_t slot_off = g.peers[pr.peer_idx].vcache_slot_off(pr.vprom[p].slot);
+                pr.vslots[pr.vprom[p].slot] = {pr.vprom[p].layer, pr.vprom[p].expert};
+                vslot_of[idx] = pr.vprom[p].slot;
+                vowner_gpu[idx] = (int8_t)(1 + pi);
+                vram_flag[idx] = 1;
+                pr.h_experts[idx].body_off = slot_off;
+                pr.h_experts[idx].dn_off = g.experts[idx].dn_off;
+                pr.h_experts[idx].gu_code = g.experts[idx].gu_code;
+                pr.h_experts[idx].dn_code = g.experts[idx].dn_code;
+                pr.h_experts[idx].pad = 0;
+                pr.has_layer[pr.vprom[p].layer] = 1;
+                HCK(hipMemcpyAsync(pr.d_experts + idx, &pr.h_experts[idx], sizeof(ExpertDev), hipMemcpyHostToDevice, pr.st));
+                pr.vprom[p].inflight = false;
+                ++vc_promotes;
+                ++vcache_ver;
+            }
+            if (switched) HCK(hipSetDevice(g.primary_gpu));
+        }
     }
     void vcache_flush() {
         for (int p = 0; p < VPROM_RING; ++p)
             if (vprom[p].inflight) HCK(hipEventSynchronize(vprom[p].ev_done));
+        for (auto& pr : peer_runs) {
+            if (pr.vcache_nslots <= 0) continue;
+            bool switched = false;
+            for (int p = 0; p < PeerRun::PEER_VPROM_RING; ++p) {
+                if (!pr.vprom[p].inflight) continue;
+                if (!switched) { HCK(hipSetDevice(pr.dev)); switched = true; }
+                HCK(hipEventSynchronize(pr.vprom[p].ev_done));
+            }
+            if (switched) HCK(hipSetDevice(g.primary_gpu));
+        }
         vcache_poll_commit();
     }
-    // Batch rebalance at end of prefill chunk: promote the prompt's hottest tier-2 experts into vcache so decode starts hot from token 1
+    // Batch rebalance at end of prefill chunk: promote the prompt's hottest tier-2 experts into vcache across GPU 0 + peers
     void vcache_rebalance_prefill() {
-        if (!hyb || vcache_nslots <= 1 || vcache_frozen) return;
+        const int tot_dyn = total_vcache_nslots();
+        if (!hyb || tot_dyn <= 1 || vcache_frozen) return;
         vcache_flush();
         HCK(hipStreamSynchronize(st));
-        std::vector<std::pair<double, int>> in_slots;
-        in_slots.reserve(vcache_nslots);
+        for (auto& pr : peer_runs) {
+            if (pr.vcache_nslots <= 0) continue;
+            HCK(hipSetDevice(pr.dev));
+            HCK(hipStreamSynchronize(pr.st));
+        }
+        HCK(hipSetDevice(g.primary_gpu));
+        struct GSlot { double sc; int g_ord; int s; };
+        std::vector<GSlot> in_slots;
+        in_slots.reserve((size_t)tot_dyn);
         for (int s = 0; s < vcache_nslots; ++s) {
             const int l = vslots[s].layer, e = vslots[s].expert;
-            const double sc = (l >= 0) ? vscore[l * 512 + e] : -1.0;
-            in_slots.push_back({sc, s});
+            in_slots.push_back({(l >= 0) ? vscore[l * 512 + e] : -1.0, 0, s});
         }
-        std::sort(in_slots.begin(), in_slots.end());
+        for (size_t pi = 0; pi < peer_runs.size(); ++pi) {
+            const auto& pr = peer_runs[pi];
+            for (int s = 0; s < pr.vcache_nslots; ++s) {
+                const int l = pr.vslots[s].layer, e = pr.vslots[s].expert;
+                in_slots.push_back({(l >= 0) ? vscore[l * 512 + e] : -1.0, (int)(1 + pi), s});
+            }
+        }
+        std::sort(in_slots.begin(), in_slots.end(), [](const GSlot& a, const GSlot& b) { return a.sc < b.sc; });
         std::vector<std::pair<double, int>> hot_cpu;
-        const double min_in = in_slots.empty() ? 0.0 : in_slots[0].first;
+        const double min_in = in_slots.empty() ? 0.0 : in_slots[0].sc;
         for (int l = 0; l < 41; ++l)
             for (int e = 0; e < 512; ++e) {
                 const int idx = l * 512 + e;
@@ -823,50 +997,102 @@ public:
             }
         if (hot_cpu.empty()) return;
         std::sort(hot_cpu.rbegin(), hot_cpu.rend());
-        const int max_swaps = std::min<int>({(int)hot_cpu.size(), (int)in_slots.size(), std::max(128, (vcache_nslots * 3) / 4)});
+        const int max_swaps = std::min<int>({(int)hot_cpu.size(), (int)in_slots.size(), std::max(128, (tot_dyn * 3) / 4)});
         int swapped = 0;
+        std::vector<int> sw_g(1 + peer_runs.size(), 0);
         for (int i = 0; i < max_swaps; ++i) {
-            if (hot_cpu[i].first <= in_slots[i].first * 1.05) break;
-            const int s = in_slots[i].second;
-            const int old_l = vslots[s].layer, old_e = vslots[s].expert;
-            if (old_l >= 0) {
-                const int oidx = old_l * 512 + old_e;
-                vslot_of[oidx] = -1;
-                vram_flag[oidx] = 0;
-                h_experts[oidx].pad = 1;
-            }
+            if (hot_cpu[i].first <= in_slots[i].sc * 1.05) break;
+            const int g_ord = in_slots[i].g_ord;
+            const int s = in_slots[i].s;
             const int nidx = hot_cpu[i].second, nl = nidx / 512, ne = nidx % 512;
             CpuExpertView vw = cpu.view(nl, ne);
-            const uint64_t slot_off = g.vcache_slot_off(s);
-            const int rp = swapped % VPROM_RING;
+            if (!vw.body || vw.body_bytes > vcache_slot_bytes) continue;
             const bool direct_dma = pf_stream && !pf_bounce;
-            if (direct_dma) {
-                HCK(hipMemcpyAsync(g.vcache_slot_ptr(s), vw.body, vw.body_bytes, hipMemcpyHostToDevice, st2));
+            if (g_ord == 0) {
+                const int old_l = vslots[s].layer, old_e = vslots[s].expert;
+                if (old_l >= 0) {
+                    const int oidx = old_l * 512 + old_e;
+                    vslot_of[oidx] = -1;
+                    vowner_gpu[oidx] = -1;
+                    vram_flag[oidx] = 0;
+                    h_experts[oidx].pad = 1;
+                }
+                const uint64_t slot_off = g.vcache_slot_off(s);
+                const int rp = sw_g[0] % VPROM_RING;
+                if (direct_dma) {
+                    HCK(hipMemcpyAsync(g.vcache_slot_ptr(s), vw.body, vw.body_bytes, hipMemcpyHostToDevice, st2));
+                } else {
+                    if (sw_g[0] >= VPROM_RING) HCK(hipEventSynchronize(vprom[rp].ev_done));
+                    std::memcpy(vprom[rp].h_stg, vw.body, vw.body_bytes);
+                    HCK(hipMemcpyAsync(g.vcache_slot_ptr(s), vprom[rp].h_stg, vw.body_bytes, hipMemcpyHostToDevice, st2));
+                    HCK(hipEventRecord(vprom[rp].ev_done, st2));
+                }
+                vslots[s] = {nl, ne};
+                vslot_of[nidx] = s;
+                vowner_gpu[nidx] = 0;
+                vram_flag[nidx] = 1;
+                h_experts[nidx].body_off = slot_off;
+                h_experts[nidx].pad = 0;
+                ++sw_g[0];
             } else {
-                if (swapped >= VPROM_RING) HCK(hipEventSynchronize(vprom[rp].ev_done));
-                std::memcpy(vprom[rp].h_stg, vw.body, vw.body_bytes);
-                HCK(hipMemcpyAsync(g.vcache_slot_ptr(s), vprom[rp].h_stg, vw.body_bytes, hipMemcpyHostToDevice, st2));
-                HCK(hipEventRecord(vprom[rp].ev_done, st2));
+                PeerRun& pr = peer_runs[(size_t)(g_ord - 1)];
+                const PeerGpu& gp = g.peers[pr.peer_idx];
+                const int old_l = pr.vslots[s].layer, old_e = pr.vslots[s].expert;
+                if (old_l >= 0) {
+                    const int oidx = old_l * 512 + old_e;
+                    vslot_of[oidx] = -1;
+                    vowner_gpu[oidx] = -1;
+                    vram_flag[oidx] = 0;
+                    pr.h_experts[oidx].pad = 1;
+                }
+                const uint64_t slot_off = gp.vcache_slot_off(s);
+                const int rp = sw_g[(size_t)g_ord] % PeerRun::PEER_VPROM_RING;
+                HCK(hipSetDevice(pr.dev));
+                if (direct_dma) {
+                    HCK(hipMemcpyAsync(gp.vcache_slot_ptr(s), vw.body, vw.body_bytes, hipMemcpyHostToDevice, pr.st_vprom));
+                } else {
+                    if (sw_g[(size_t)g_ord] >= PeerRun::PEER_VPROM_RING) HCK(hipEventSynchronize(pr.vprom[rp].ev_done));
+                    std::memcpy(pr.vprom[rp].h_stg, vw.body, vw.body_bytes);
+                    HCK(hipMemcpyAsync(gp.vcache_slot_ptr(s), pr.vprom[rp].h_stg, vw.body_bytes, hipMemcpyHostToDevice, pr.st_vprom));
+                    HCK(hipEventRecord(pr.vprom[rp].ev_done, pr.st_vprom));
+                }
+                HCK(hipSetDevice(g.primary_gpu));
+                pr.vslots[s] = {nl, ne};
+                vslot_of[nidx] = s;
+                vowner_gpu[nidx] = (int8_t)g_ord;
+                vram_flag[nidx] = 1;
+                pr.h_experts[nidx].body_off = slot_off;
+                pr.h_experts[nidx].dn_off = g.experts[nidx].dn_off;
+                pr.h_experts[nidx].gu_code = g.experts[nidx].gu_code;
+                pr.h_experts[nidx].dn_code = g.experts[nidx].dn_code;
+                pr.h_experts[nidx].pad = 0;
+                pr.has_layer[nl] = 1;
+                ++sw_g[(size_t)g_ord];
             }
-            vslots[s] = {nl, ne};
-            vslot_of[nidx] = s;
-            vram_flag[nidx] = 1;
-            h_experts[nidx].body_off = slot_off;
-            h_experts[nidx].pad = 0;
             ++swapped;
         }
         if (swapped > 0) {
-            HCK(hipStreamSynchronize(st2));
-            HCK(hipMemcpy(d_experts, h_experts, (size_t)41 * 512 * sizeof(ExpertDev), hipMemcpyHostToDevice));
+            if (sw_g[0] > 0) {
+                HCK(hipStreamSynchronize(st2));
+                HCK(hipMemcpy(d_experts, h_experts, (size_t)41 * 512 * sizeof(ExpertDev), hipMemcpyHostToDevice));
+            }
+            for (size_t pi = 0; pi < peer_runs.size(); ++pi) {
+                if (sw_g[1 + pi] > 0) {
+                    PeerRun& pr = peer_runs[pi];
+                    HCK(hipSetDevice(pr.dev));
+                    HCK(hipStreamSynchronize(pr.st_vprom));
+                    HCK(hipMemcpy(pr.d_experts, pr.h_experts, (size_t)41 * 512 * sizeof(ExpertDev), hipMemcpyHostToDevice));
+                }
+            }
+            HCK(hipSetDevice(g.primary_gpu));
             vc_promotes += (uint64_t)swapped;
             ++vcache_ver;
         }
     }
-    // Online decode update: record routing hits for layer l (0..40) and promote up to vcache_max_swaps hottest misses:
-    //  - If a miss was already DMA'd into `gpu_scratch` by PCIe miss-sharing (`gpu_e_off[e] != UINT32_MAX`), promote via FREE 1.4 us GPU D2D copy on `st` (ZERO memcpy, ZERO PCIe, instant commit!).
-    //  - Otherwise promote asynchronously on dedicated `st_vprom` (never blocking `st2` PCIe miss-sharing!), using zero-copy DMA directly from pinned `vw.body` when `!pf_bounce`.
+    // Online decode update: record routing hits for layer l (0..40) and promote hottest misses across GPU 0 AND peer GPUs!
     void vcache_note_decode(int l, int T, const int32_t* idx_arr, const uint8_t* gpu_scratch = nullptr, const uint32_t* gpu_e_off = nullptr, const float* w_arr = nullptr) {
-        if (vcache_nslots <= 0) return;
+        const int tot_dyn = total_vcache_nslots();
+        if (tot_dyn <= 0) return;
         const size_t n = (size_t)T * 16;
         int cand_idx[VPROM_RING];
         double cand_sc[VPROM_RING];
@@ -883,10 +1109,13 @@ public:
                 const double rw = w_arr ? (0.5 + 4.0 * std::max(0.0f, w_arr[i])) : 1.0;
                 vscore[gi] += rw * vcache_inv_scale;
                 if (max_c > 0 && g.experts[gi].tier == 2 && !vram_flag[gi] && cpu.resident(l, e)) {
-                    // Check not already inflight
+                    // Check not already inflight on GPU 0 or any peer GPU
                     bool infl = false;
                     for (int p = 0; p < VPROM_RING; ++p)
                         if (vprom[p].inflight && vprom[p].layer == l && vprom[p].expert == e) { infl = true; break; }
+                    for (size_t pi = 0; !infl && pi < peer_runs.size(); ++pi)
+                        for (int p = 0; p < PeerRun::PEER_VPROM_RING; ++p)
+                            if (peer_runs[pi].vprom[p].inflight && peer_runs[pi].vprom[p].layer == l && peer_runs[pi].vprom[p].expert == e) { infl = true; break; }
                     if (!infl) {
                         const double sc = vscore[gi];
                         int dup = -1, min_k = 0;
@@ -902,112 +1131,164 @@ public:
         }
         if (vcache_frozen || max_c <= 0) return;
         vcache_poll_commit();
-        // Sort candidates descending by score
         for (int a = 0; a < max_c; ++a)
             for (int b = a + 1; b < max_c; ++b)
                 if (cand_sc[b] > cand_sc[a]) { std::swap(cand_sc[a], cand_sc[b]); std::swap(cand_idx[a], cand_idx[b]); }
         int n_cands = 0;
         while (n_cands < max_c && cand_idx[n_cands] >= 0) ++n_cands;
         if (n_cands == 0) return;
-        // Count free ring slots (only needed for non-D2D H2D promotions)
         int free_rp[VPROM_RING], n_free_rp = 0;
         for (int p = 0; p < VPROM_RING && n_free_rp < n_cands; ++p)
             if (!vprom[p].inflight) free_rp[n_free_rp++] = p;
-        // Count how many candidates can use FREE D2D vs H2D
         int want_v = 0;
         const int h2d_limit = in_warmup ? 8 : 4;
-        int h2d_cap = (gpu_scratch && gpu_e_off) ? std::min(h2d_limit, n_free_rp) : std::min(h2d_limit, n_free_rp);
+        const int h2d_cap = std::min(h2d_limit, std::max(n_free_rp, (int)peer_runs.size() * 4));
         int h2d_want = 0;
         for (int ci = 0; ci < n_cands; ++ci) {
             const int ne = cand_idx[ci] % 512;
-            const bool is_d2d = gpu_scratch && gpu_e_off && gpu_e_off[ne] != UINT32_MAX;
+            const bool is_d2d = (vcache_nslots > 0) && gpu_scratch && gpu_e_off && gpu_e_off[ne] != UINT32_MAX;
             if (is_d2d) ++want_v;
-            else if (h2d_want < h2d_cap && h2d_want < n_free_rp) { ++h2d_want; ++want_v; }
+            else if (h2d_want < h2d_cap) { ++h2d_want; ++want_v; }
         }
         if (want_v == 0) return;
-        // Rotating windowed top-K coldest victim scan (samples 1536 slots/layer -> fast host scan with clean victim selection!)
+        // Rotating windowed top-K coldest victim scan across ALL GPUs' dynamic vcache slots!
         int vic_slot[VPROM_RING];
+        int vic_gpu[VPROM_RING];
         double vic_score[VPROM_RING];
         int n_vic = 0;
-        const int scan_n = std::min(vcache_nslots, 1536);
-        int s = vc_scan_cursor % vcache_nslots;
+        const int scan_n = std::min(tot_dyn, 1536);
+        int flat = vc_scan_cursor % tot_dyn;
         for (int k = 0; k < scan_n; ++k) {
-            const int sl = vslots[s].layer, se = vslots[s].expert;
-            if (sl != -2) {
-                const double sc = (sl >= 0) ? vscore[sl * 512 + se] : -1.0;
+            int rem = flat, g_ord = 0;
+            if (rem >= vcache_nslots) {
+                rem -= vcache_nslots;
+                g_ord = 1;
+                while (g_ord <= (int)peer_runs.size() && rem >= peer_runs[(size_t)(g_ord - 1)].vcache_nslots) {
+                    rem -= peer_runs[(size_t)(g_ord - 1)].vcache_nslots;
+                    ++g_ord;
+                }
+            }
+            const VSlot vs = (g_ord == 0) ? vslots[rem] : peer_runs[(size_t)(g_ord - 1)].vslots[rem];
+            if (vs.layer != -2) {
+                const double sc = (vs.layer >= 0) ? vscore[vs.layer * 512 + vs.expert] : -1.0;
                 if (n_vic < want_v || sc < vic_score[n_vic - 1]) {
                     int pos = (n_vic < want_v) ? n_vic++ : (want_v - 1);
                     while (pos > 0 && sc < vic_score[pos - 1]) {
                         vic_score[pos] = vic_score[pos - 1];
                         vic_slot[pos] = vic_slot[pos - 1];
+                        vic_gpu[pos] = vic_gpu[pos - 1];
                         --pos;
                     }
                     vic_score[pos] = sc;
-                    vic_slot[pos] = s;
+                    vic_slot[pos] = rem;
+                    vic_gpu[pos] = g_ord;
                 }
             }
-            if (++s == vcache_nslots) s = 0;
+            if (++flat == tot_dyn) flat = 0;
         }
-        vc_scan_cursor = s;
+        vc_scan_cursor = flat;
         int vi = 0, rpi = 0, h2d_used = 0;
-        const bool small_vc = (g.n_vram_experts + vcache_nslots) < 3148;
+        int tot_static_vram = (int)g.n_vram_experts;
+        for (const auto& gp : g.peers) tot_static_vram += (int)gp.n_experts;
+        const bool small_vc = (tot_static_vram + tot_dyn) < 3148;
         hipStream_t pst = st_vprom ? st_vprom : st2;
         for (int ci = 0; ci < n_cands && vi < n_vic; ++ci) {
             const int best_miss = cand_idx[ci];
             const int nl = best_miss / 512, ne = best_miss % 512;
-            const bool is_d2d = gpu_scratch && gpu_e_off && gpu_e_off[ne] != UINT32_MAX;
+            const int g_ord = vic_gpu[vi];
+            const bool is_d2d = (g_ord == 0) && gpu_scratch && gpu_e_off && gpu_e_off[ne] != UINT32_MAX;
             const double hyst = in_warmup ? (is_d2d ? 1.02 : 1.05)
                                           : (small_vc ? (is_d2d ? 1.35 : 1.65) : (is_d2d ? 1.08 : 1.12));
             if (!in_warmup && small_vc && vic_score[vi] >= 0.0 && cand_sc[ci] < 2.0 * vcache_inv_scale) continue;
             if (cand_sc[ci] <= vic_score[vi] * hyst) continue;
-            if (!is_d2d && (h2d_used >= h2d_cap || rpi >= n_free_rp)) continue;
             CpuExpertView vw = cpu.view(nl, ne);
             if (!vw.body || vw.body_bytes > vcache_slot_bytes) continue;
-            const int victim = vic_slot[vi++];
-            const int ol = vslots[victim].layer, oe = vslots[victim].expert;
-            if (ol >= 0) {
-                const int oidx = ol * 512 + oe;
-                vslot_of[oidx] = -1;
-                vram_flag[oidx] = 0;
-                h_experts[oidx].pad = 1;
-                HCK(hipMemcpyAsync(d_experts + oidx, &h_experts[oidx], sizeof(ExpertDev), hipMemcpyHostToDevice, st));
-            }
-            if (is_d2d) {
-                // FREE GPU-to-GPU D2D copy from d_scratch[b] at 1.8 TB/s (~1.4 us, ZERO memcpy, ZERO PCIe, instant commit on st!)
-                HCK(hipMemcpyAsync(g.vcache_slot_ptr(victim), gpu_scratch + (size_t)gpu_e_off[ne], vw.body_bytes, hipMemcpyDeviceToDevice, st));
-                const uint64_t slot_off = g.vcache_slot_off(victim);
-                vslots[victim] = {nl, ne};
-                vslot_of[best_miss] = victim;
-                vram_flag[best_miss] = 1;
-                h_experts[best_miss].body_off = slot_off;
-                h_experts[best_miss].pad = 0;
-                HCK(hipMemcpyAsync(d_experts + best_miss, &h_experts[best_miss], sizeof(ExpertDev), hipMemcpyHostToDevice, st));
-                ++vc_promotes;
-                ++vc_d2d_promotes;
-                ++vcache_ver;
+            if (g_ord == 0) {
+                if (!is_d2d && (h2d_used >= h2d_cap || rpi >= n_free_rp)) continue;
+                const int victim = vic_slot[vi++];
+                const int ol = vslots[victim].layer, oe = vslots[victim].expert;
+                if (ol >= 0) {
+                    const int oidx = ol * 512 + oe;
+                    vslot_of[oidx] = -1;
+                    vowner_gpu[oidx] = -1;
+                    vram_flag[oidx] = 0;
+                    h_experts[oidx].pad = 1;
+                    HCK(hipMemcpyAsync(d_experts + oidx, &h_experts[oidx], sizeof(ExpertDev), hipMemcpyHostToDevice, st));
+                }
+                if (is_d2d) {
+                    HCK(hipMemcpyAsync(g.vcache_slot_ptr(victim), gpu_scratch + (size_t)gpu_e_off[ne], vw.body_bytes, hipMemcpyDeviceToDevice, st));
+                    const uint64_t slot_off = g.vcache_slot_off(victim);
+                    vslots[victim] = {nl, ne};
+                    vslot_of[best_miss] = victim;
+                    vowner_gpu[best_miss] = 0;
+                    vram_flag[best_miss] = 1;
+                    h_experts[best_miss].body_off = slot_off;
+                    h_experts[best_miss].pad = 0;
+                    HCK(hipMemcpyAsync(d_experts + best_miss, &h_experts[best_miss], sizeof(ExpertDev), hipMemcpyHostToDevice, st));
+                    ++vc_promotes;
+                    ++vc_d2d_promotes;
+                    ++vcache_ver;
+                } else {
+                    const int rp = free_rp[rpi++];
+                    ++h2d_used;
+                    vslots[victim] = {-2, -2};
+                    HCK(hipEventRecord(vprom[rp].ev_evict, st));
+                    HCK(hipStreamWaitEvent(pst, vprom[rp].ev_evict, 0));
+                    const bool direct_dma = pf_stream && !pf_bounce;
+                    if (direct_dma) {
+                        HCK(hipMemcpyAsync(g.vcache_slot_ptr(victim), vw.body, vw.body_bytes, hipMemcpyHostToDevice, pst));
+                    } else {
+                        std::memcpy(vprom[rp].h_stg, vw.body, vw.body_bytes);
+                        HCK(hipMemcpyAsync(g.vcache_slot_ptr(victim), vprom[rp].h_stg, vw.body_bytes, hipMemcpyHostToDevice, pst));
+                    }
+                    HCK(hipEventRecord(vprom[rp].ev_done, pst));
+                    vprom[rp].inflight = true;
+                    vprom[rp].slot = victim;
+                    vprom[rp].layer = nl;
+                    vprom[rp].expert = ne;
+                }
             } else {
-                const int rp = free_rp[rpi++];
+                // Promote into peer GPU's adaptive vcache slab!
+                if (h2d_used >= h2d_cap) continue;
+                PeerRun& pr = peer_runs[(size_t)(g_ord - 1)];
+                int prp = -1;
+                for (int p = 0; p < PeerRun::PEER_VPROM_RING; ++p)
+                    if (!pr.vprom[p].inflight) { prp = p; break; }
+                if (prp < 0) continue;
+                const int victim = vic_slot[vi++];
                 ++h2d_used;
-                vslots[victim] = {-2, -2};  // mark in-flight so no other promotion picks this slot
-                HCK(hipEventRecord(vprom[rp].ev_evict, st));
-                HCK(hipStreamWaitEvent(pst, vprom[rp].ev_evict, 0));
+                const int ol = pr.vslots[victim].layer, oe = pr.vslots[victim].expert;
+                HCK(hipSetDevice(pr.dev));
+                if (ol >= 0) {
+                    const int oidx = ol * 512 + oe;
+                    vslot_of[oidx] = -1;
+                    vowner_gpu[oidx] = -1;
+                    vram_flag[oidx] = 0;
+                    pr.h_experts[oidx].pad = 1;
+                    HCK(hipMemcpyAsync(pr.d_experts + oidx, &pr.h_experts[oidx], sizeof(ExpertDev), hipMemcpyHostToDevice, pr.st));
+                }
+                pr.vslots[victim] = {-2, -2};
+                HCK(hipEventRecord(pr.vprom[prp].ev_evict, pr.st));
+                HCK(hipStreamWaitEvent(pr.st_vprom, pr.vprom[prp].ev_evict, 0));
+                const PeerGpu& gp = g.peers[pr.peer_idx];
                 const bool direct_dma = pf_stream && !pf_bounce;
                 if (direct_dma) {
-                    HCK(hipMemcpyAsync(g.vcache_slot_ptr(victim), vw.body, vw.body_bytes, hipMemcpyHostToDevice, pst));
+                    HCK(hipMemcpyAsync(gp.vcache_slot_ptr(victim), vw.body, vw.body_bytes, hipMemcpyHostToDevice, pr.st_vprom));
                 } else {
-                    std::memcpy(vprom[rp].h_stg, vw.body, vw.body_bytes);
-                    HCK(hipMemcpyAsync(g.vcache_slot_ptr(victim), vprom[rp].h_stg, vw.body_bytes, hipMemcpyHostToDevice, pst));
+                    std::memcpy(pr.vprom[prp].h_stg, vw.body, vw.body_bytes);
+                    HCK(hipMemcpyAsync(gp.vcache_slot_ptr(victim), pr.vprom[prp].h_stg, vw.body_bytes, hipMemcpyHostToDevice, pr.st_vprom));
                 }
-                HCK(hipEventRecord(vprom[rp].ev_done, pst));
-                vprom[rp].inflight = true;
-                vprom[rp].slot = victim;
-                vprom[rp].layer = nl;
-                vprom[rp].expert = ne;
+                HCK(hipEventRecord(pr.vprom[prp].ev_done, pr.st_vprom));
+                HCK(hipSetDevice(g.primary_gpu));
+                pr.vprom[prp].inflight = true;
+                pr.vprom[prp].slot = victim;
+                pr.vprom[prp].layer = nl;
+                pr.vprom[prp].expert = ne;
             }
         }
     }
     void vcache_decay_step(int T = 1) {
-        if (vcache_nslots <= 0 || vcache_frozen) return;
+        if (total_vcache_nslots() <= 0 || vcache_frozen) return;
         ++vcache_steps;
         const double step = std::pow(vcache_decay, (double)std::max(1, std::min(T, 4)));
         vcache_inv_scale /= step;
@@ -1034,6 +1315,7 @@ public:
                 if (ol >= 0) {
                     const int oidx = ol * 512 + oe;
                     vslot_of[oidx] = -1;
+                    vowner_gpu[oidx] = -1;
                     vram_flag[oidx] = 0;
                     h_experts[oidx].pad = 1;
                 }
@@ -1057,15 +1339,22 @@ public:
     }
     double t_cpu_wait = 0;  // host time spent waiting for the CPU experts after the GPU work was queued (layer sum)
 
-    // Multi-GPU expert-parallel peer state (secondary GPUs holding hot experts via --gpus 0,1,...)
+    // Multi-GPU expert-parallel peer state (secondary GPUs holding hot static + adaptive vcache experts via --gpus 0,1,...)
     struct PeerRun {
+        static constexpr int PEER_VPROM_RING = 8;
         int dev = 0;
         size_t peer_idx = 0;
         bool can_p2p = false;
-        uint8_t has_layer[41] = {};  // 1 iff peer holds >= 1 expert for MoE layer ml (skips empty peer transfers under --layer-split!)
+        uint8_t has_layer[41] = {};  // 1 iff peer holds >= 1 expert (static or vcache) for MoE layer ml
         hipStream_t st = nullptr;
+        hipStream_t st_vprom = nullptr;
         hipEvent_t ev_in = nullptr, ev_out = nullptr;
         ExpertDev* d_experts = nullptr;
+        ExpertDev* h_experts = nullptr;  // pinned host mirror for L4 per-peer adaptive vcache updates
+        int vcache_nslots = 0;
+        size_t vcache_slot_bytes = 0;
+        std::vector<VSlot> vslots;
+        VProm vprom[PEER_VPROM_RING];
         __half* z_h = nullptr;
         int32_t* idx = nullptr;
         float *w = nullptr, *zout = nullptr;
@@ -1087,7 +1376,14 @@ public:
             if (pr.h_idx) { (void)hipHostFree(pr.h_idx); pr.h_idx = nullptr; }
             if (pr.h_w) { (void)hipHostFree(pr.h_w); pr.h_w = nullptr; }
             if (pr.h_zout) { (void)hipHostFree(pr.h_zout); pr.h_zout = nullptr; }
+            if (pr.h_experts) { (void)hipHostFree(pr.h_experts); pr.h_experts = nullptr; }
             HCK(hipSetDevice(pr.dev));
+            for (int p = 0; p < PeerRun::PEER_VPROM_RING; ++p) {
+                if (pr.vprom[p].ev_done) { (void)hipEventDestroy(pr.vprom[p].ev_done); pr.vprom[p].ev_done = nullptr; }
+                if (pr.vprom[p].ev_evict) { (void)hipEventDestroy(pr.vprom[p].ev_evict); pr.vprom[p].ev_evict = nullptr; }
+                if (pr.vprom[p].h_stg) { (void)hipHostFree(pr.vprom[p].h_stg); pr.vprom[p].h_stg = nullptr; }
+            }
+            if (pr.st_vprom) { (void)hipStreamDestroy(pr.st_vprom); pr.st_vprom = nullptr; }
             if (pr.ev_out) { (void)hipEventDestroy(pr.ev_out); pr.ev_out = nullptr; }
             if (pr.st) { (void)hipStreamDestroy(pr.st); pr.st = nullptr; }
             if (pr.d_experts) { (void)hipFree(pr.d_experts); pr.d_experts = nullptr; }
@@ -1223,15 +1519,37 @@ public:
         for (auto& e : cg_cache) e.destroy();
         cg_cache.clear();
     }
+    void cleanup_extra_host_() {
+        for (const auto& rg : pf_pinned_regs) {
+            if (rg.first) { (void)hipHostUnregister(rg.first); (void)hipGetLastError(); }
+        }
+        pf_pinned_regs.clear();
+        for (void* hp : kv_host_ptrs) {
+            if (hp) (void)hipHostFree(hp);
+        }
+        kv_host_ptrs.clear();
+    }
     ~Runner() {
         cg_clear();
         destroy_peer_runs();
+        cleanup_extra_host_();
         if (h_experts) { (void)hipHostFree(h_experts); h_experts = nullptr; }
         if (h_hyb_pack) { (void)hipHostFree(h_hyb_pack); h_hyb_pack = nullptr; }
     }
 #else
+    void cleanup_extra_host_() {
+        for (const auto& rg : pf_pinned_regs) {
+            if (rg.first) { (void)hipHostUnregister(rg.first); (void)hipGetLastError(); }
+        }
+        pf_pinned_regs.clear();
+        for (void* hp : kv_host_ptrs) {
+            if (hp) (void)hipHostFree(hp);
+        }
+        kv_host_ptrs.clear();
+    }
     ~Runner() {
         destroy_peer_runs();
+        cleanup_extra_host_();
         if (h_experts) { (void)hipHostFree(h_experts); h_experts = nullptr; }
         if (h_hyb_pack) { (void)hipHostFree(h_hyb_pack); h_hyb_pack = nullptr; }
     }
@@ -1524,12 +1842,14 @@ public:
             peer_runs.clear();
             int p2p_cnt = 0;
             for (size_t p = 0; p < g.peers.size(); ++p) {
-                if (g.peers[p].n_experts == 0) continue;
+                if (g.peers[p].n_experts == 0 && g.peers[p].vcache_nslots == 0) continue;
                 peer_runs.emplace_back();
                 PeerRun& pr = peer_runs.back();
                 pr.dev = g.peers[p].dev;
                 pr.peer_idx = p;
                 pr.can_p2p = g.peers[p].can_p2p;
+                pr.vcache_nslots = g.peers[p].vcache_nslots;
+                pr.vcache_slot_bytes = g.peers[p].vcache_slot_bytes;
                 if (pr.can_p2p) ++p2p_cnt;
                 pr.d_zpeer0 = dalloc<float>((size_t)Tc * 1536);
                 HCK(hipEventCreateWithFlags(&pr.ev_in, hipEventDisableTiming));
@@ -1539,22 +1859,22 @@ public:
                     HCK(hipHostMalloc((void**)&pr.h_w, (size_t)Tc * 16 * 4, hipHostMallocPortable));
                     HCK(hipHostMalloc((void**)&pr.h_zout, (size_t)Tc * 1536 * 4, hipHostMallocPortable));
                 }
+                HCK(hipHostMalloc((void**)&pr.h_experts, (size_t)41 * 512 * sizeof(ExpertDev), hipHostMallocPortable));
                 HCK(hipSetDevice(pr.dev));
                 HCK(hipStreamCreate(&pr.st));
                 HCK(hipEventCreateWithFlags(&pr.ev_out, hipEventDisableTiming));
-                std::vector<ExpertDev> ph(41 * 512);
-                std::memset(pr.has_layer, 0, sizeof(pr.has_layer));
+                std::memset(pr.has_layer, pr.vcache_nslots > 0 ? 1 : 0, sizeof(pr.has_layer));
                 for (int i = 0; i < 41 * 512; ++i) {
                     const ExpertRef& e = g.peers[p].experts[i];
-                    ph[i].body_off = e.body_off;
-                    ph[i].dn_off = e.dn_off;
-                    ph[i].gu_code = e.gu_code;
-                    ph[i].dn_code = e.dn_code;
-                    ph[i].pad = (e.tier != 0) ? 1 : 0;
+                    pr.h_experts[i].body_off = e.body_off;
+                    pr.h_experts[i].dn_off = e.dn_off;
+                    pr.h_experts[i].gu_code = e.gu_code;
+                    pr.h_experts[i].dn_code = e.dn_code;
+                    pr.h_experts[i].pad = (e.tier != 0) ? 1 : 0;
                     if (e.tier == 0) pr.has_layer[i / 512] = 1;
                 }
-                HCK(hipMalloc((void**)&pr.d_experts, ph.size() * sizeof(ExpertDev)));
-                HCK(hipMemcpy(pr.d_experts, ph.data(), ph.size() * sizeof(ExpertDev), hipMemcpyHostToDevice));
+                HCK(hipMalloc((void**)&pr.d_experts, (size_t)41 * 512 * sizeof(ExpertDev)));
+                HCK(hipMemcpy(pr.d_experts, pr.h_experts, (size_t)41 * 512 * sizeof(ExpertDev), hipMemcpyHostToDevice));
                 HCK(hipMalloc((void**)&pr.z_h, (size_t)Tc * 1536 * 2));
                 HCK(hipMalloc((void**)&pr.idx, (size_t)Tc * 16 * 4));
                 HCK(hipMalloc((void**)&pr.w, (size_t)Tc * 16 * 4));
@@ -1563,6 +1883,8 @@ public:
                 HCK(hipSetDevice(g.primary_gpu));
             }
             if (!peer_runs.empty()) {
+                (void)skd::moe_dec_max_m();  // PR #7351: initialize primary device tuning before peer launches
+                (void)skd::lin_gemv_max_m();
                 skd::moe_has_cpu() = 1;  // zero w.y on every GPU so partial sums add cleanly
                 fprintf(stderr, "[runner] multi-GPU expert-parallel active across %zu GPUs (p2p=%d/%zu, bounce=%zu)\n",
                         1 + peer_runs.size(), p2p_cnt, peer_runs.size(), peer_runs.size() - (size_t)p2p_cnt);
@@ -2307,7 +2629,7 @@ public:
         for (int e = 0; e < 512; ++e) {
             if (ecnt[e] <= 0) continue;
             const int gi = ml * 512 + e;
-            if (vcache_nslots > 1 && vram_flag[gi]) continue;
+            if (total_vcache_nslots() > 0 && vram_flag[gi]) continue;
             if (g.experts[gi].tier < 2) continue;
             if (do_tail && minr[e] >= tail_skip) continue;
             if (g.experts[gi].tier == 2 && cpu.resident(ml, e)) {
@@ -2351,7 +2673,7 @@ public:
         }
         // Zero-cliff fast path when 0 host/cold misses occur on this layer (e.g. 90-99% VRAM partial spill!)
         if (nc == 0 && !has_cold_miss) {
-            if (vcache_nslots > 0) vcache_note_decode(ml, T, hidx_p, nullptr, nullptr, hw_p);
+            if (total_vcache_nslots() > 0) vcache_note_decode(ml, T, hidx_p, nullptr, nullptr, hw_p);
             if (d_zcpu_dirty) {
                 HCK(hipMemsetAsync(d_zcpu, 0, nz * 4, st));
                 d_zcpu_dirty = false;
@@ -2402,7 +2724,7 @@ public:
             for (int s = 0; s < 16; ++s) {
                 const size_t i = (size_t)t * 16 + s;
                 const int e = hidx_p[i];
-                uint8_t u = (e >= 0 && e < 512 && !gpu_shared[e] && !(vcache_nslots > 0 && vram_flag[ml * 512 + e]) && g.experts[(size_t)ml * 512 + e].tier >= 2) ? 1 : 0;
+                uint8_t u = (e >= 0 && e < 512 && !gpu_shared[e] && !(total_vcache_nslots() > 0 && vram_flag[ml * 512 + e]) && g.experts[(size_t)ml * 512 + e].tier >= 2) ? 1 : 0;
                 if (u && do_tail && minr[e] >= tail_skip) {
                     u = 0;
                     ++tail_skipped_pairs;
@@ -2521,7 +2843,7 @@ public:
         }
         // Promote hottest misses into vcache: GPU-streamed misses copy D2D from d_scratch[buf_used] on `st` (~1.4 us, FREE!);
         // record ev_pf_done[buf_used] AFTER any D2D copies so d_scratch[buf_used] stays valid until they complete.
-        if (vcache_nslots > 0) vcache_note_decode(ml, T, hidx_p, buf_used >= 0 ? d_scratch[buf_used] : nullptr, buf_used >= 0 ? gpu_e_off : nullptr, hw_p);
+        if (total_vcache_nslots() > 0) vcache_note_decode(ml, T, hidx_p, buf_used >= 0 ? d_scratch[buf_used] : nullptr, buf_used >= 0 ? gpu_e_off : nullptr, hw_p);
         if (buf_used >= 0) {
             HCK(hipEventRecord(ev_pf_done[buf_used], st));
             ev_pf_done_set[buf_used] = true;
@@ -2570,7 +2892,7 @@ public:
             const int ml = il - 1;
             const bool do_pf_cpu = has_pf_cpu && !pf_use_gather(T);
             const bool need_cpu_pass = has_cold || do_pf_cpu;
-            const bool need_idx_host = need_cpu_pass || pf_use_gather(T) || (vcache_nslots > 1 && !vcache_frozen);
+            const bool need_idx_host = need_cpu_pass || pf_use_gather(T) || (total_vcache_nslots() > 1 && !vcache_frozen);
             if (need_idx_host) {
                 if (need_cpu_pass) {
                     HCK(hipMemcpyAsync(h_z, z_f, nz * 4, hipMemcpyDeviceToHost, st));
@@ -2592,7 +2914,7 @@ public:
                     const int e = h_idx[i];
                     if (e >= 0 && e < 512) {
                         ++ecnt[e];
-                        if (vcache_nslots > 1 && !vcache_frozen) vscore[ml * 512 + e] += vcache_inv_scale;
+                        if (total_vcache_nslots() > 1 && !vcache_frozen) vscore[ml * 512 + e] += vcache_inv_scale;
                     }
                 }
                 auto al = [](size_t x) { return (x + 4095) & ~(size_t)4095; };
@@ -2627,33 +2949,55 @@ public:
                 }
                 gbatches.back().total_bytes = cur_off;
                 const int nb = (int)gbatches.size();
-                pf_pool.wait();
-                pf_packed_seq[0] = pf_packed_seq[1] = -1;
-                if (!gbatches[0].runs.empty()) {
-                    pf_pool.kick(0, h_bounce[0], &gbatches[0], ev_pf_copy_set[0] ? ev_pf_copy[0] : nullptr);
+                if (pf_bounce) {
+                    pf_pool.wait();
+                    pf_packed_seq[0] = pf_packed_seq[1] = -1;
+                    if (!gbatches[0].runs.empty()) {
+                        pf_pool.kick(0, h_bounce[0], &gbatches[0], ev_pf_copy_set[0] ? ev_pf_copy[0] : nullptr);
+                    }
+                } else if (!gbatches[0].runs.empty()) {
+                    // L1: Zero-copy pinned-RAM direct DMA for batch 0 (0 CPU memcpy, 0 bounce buffer!)
+                    if (ev_pf_done_set[0]) HCK(hipStreamWaitEvent(st2, ev_pf_done[0], 0));
+                    for (const PfRun& r : gbatches[0].runs)
+                        HCK(hipMemcpyAsync(d_scratch[0] + r.dev_off, r.host, r.bytes, hipMemcpyHostToDevice, st2));
+                    HCK(hipEventRecord(ev_pf_copy[0], st2));
+                    ev_pf_copy_set[0] = true;
                 }
-                // Group 0 runs all VRAM/vcache experts + first batch of active host experts; subsequent batches add into zout_f
+                // Group 0 runs all GPU0 VRAM/vcache experts + first batch of active host experts; subsequent batches add into zout_f
                 for (int bi = 0; bi < nb; ++bi) {
                     const int b = bi % pf_nbuf;
                     if (!gbatches[bi].runs.empty()) {
-                        pf_pool.wait();
-                        if (ev_pf_done_set[b]) HCK(hipStreamWaitEvent(st2, ev_pf_done[b], 0));
-                        HCK(hipMemcpyAsync(d_scratch[b], h_bounce[b], gbatches[bi].total_bytes, hipMemcpyHostToDevice, st2));
-                        HCK(hipEventRecord(ev_pf_copy[b], st2));
-                        ev_pf_copy_set[b] = true;
+                        if (pf_bounce) {
+                            pf_pool.wait();
+                            if (ev_pf_done_set[b]) HCK(hipStreamWaitEvent(st2, ev_pf_done[b], 0));
+                            HCK(hipMemcpyAsync(d_scratch[b], h_bounce[b], gbatches[bi].total_bytes, hipMemcpyHostToDevice, st2));
+                            HCK(hipEventRecord(ev_pf_copy[b], st2));
+                            ev_pf_copy_set[b] = true;
+                        }
                         HCK(hipStreamWaitEvent(st, ev_pf_copy[b], 0));
                     }
-                    // Lookahead parallel pack of batch bi+1 into the alternate bounce buffer while GPU executes batch bi
+                    // Lookahead of batch bi+1 into the alternate buffer while GPU executes batch bi
                     if (pf_nbuf > 1 && bi + 1 < nb && !gbatches[bi + 1].runs.empty()) {
                         const int bn = (bi + 1) % pf_nbuf;
-                        pf_pool.kick(bn, h_bounce[bn], &gbatches[bi + 1], ev_pf_copy_set[bn] ? ev_pf_copy[bn] : nullptr);
+                        if (pf_bounce) {
+                            pf_pool.kick(bn, h_bounce[bn], &gbatches[bi + 1], ev_pf_copy_set[bn] ? ev_pf_copy[bn] : nullptr);
+                        } else {
+                            if (ev_pf_done_set[bn]) HCK(hipStreamWaitEvent(st2, ev_pf_done[bn], 0));
+                            for (const PfRun& r : gbatches[bi + 1].runs)
+                                HCK(hipMemcpyAsync(d_scratch[bn] + r.dev_off, r.host, r.bytes, hipMemcpyHostToDevice, st2));
+                            HCK(hipEventRecord(ev_pf_copy[bn], st2));
+                            ev_pf_copy_set[bn] = true;
+                        }
+                    } else if (!pf_bounce && bi + 1 < nb && !gbatches[bi + 1].runs.empty()) {
+                        // Single-buffer fallback: queue next batch after current batch finishes below
                     }
                     if (ev_pf_done_set[b]) HCK(hipEventSynchronize(ev_pf_done[b]));  // safe to overwrite h_pf_dyn_table[b]
                     ExpertDev* tbl = h_pf_dyn_table[b];
                     for (int e = 0; e < 512; ++e) {
                         const int gi = ml * 512 + e;
                         tbl[e] = h_experts[gi];
-                        if (bi > 0 || !vram_flag[gi]) tbl[e].pad = 1;
+                        const bool on_gpu0 = (gi >= (int)vowner_gpu.size()) || (vowner_gpu[gi] == 0);
+                        if (bi > 0 || !vram_flag[gi] || !on_gpu0) tbl[e].pad = 1;
                     }
                     for (const auto& eo : batch_eo[bi]) {
                         tbl[eo.first].body_off = (uint64_t)(uintptr_t)(d_scratch[b] + eo.second) - (uint64_t)(uintptr_t)g.d_sec4;
@@ -2664,8 +3008,15 @@ public:
                     if (bi > 0) hipLaunchKernelGGL(k_add_inplace, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, (const float*)d_zcpu, nz);
                     HCK(hipEventRecord(ev_pf_done[b], st));
                     ev_pf_done_set[b] = true;
+                    if (!pf_bounce && pf_nbuf == 1 && bi + 1 < nb && !gbatches[bi + 1].runs.empty()) {
+                        HCK(hipStreamWaitEvent(st2, ev_pf_done[0], 0));
+                        for (const PfRun& r : gbatches[bi + 1].runs)
+                            HCK(hipMemcpyAsync(d_scratch[0] + r.dev_off, r.host, r.bytes, hipMemcpyHostToDevice, st2));
+                        HCK(hipEventRecord(ev_pf_copy[0], st2));
+                        ev_pf_copy_set[0] = true;
+                    }
                 }
-                pf_pool.wait();
+                if (pf_bounce) pf_pool.wait();
             } else {
                 // Full-layer pipelined streaming (T >= pf_gather_max_T, e.g. Tc=4096/8192): DMA overlaps attention + earlier groups, skipping VRAM/vcache experts!
                 const std::vector<PfGroup>& gs = pf_groups[ml];
@@ -2690,7 +3041,7 @@ public:
                             if (e >= 0 && e < 512) {
                                 if (has_cold && cold_flag[(size_t)ml * 512 + (size_t)e]) u = 1;
                                 if (do_pf_cpu && pf_cpu_flag[(size_t)ml * 512 + (size_t)e]) u = 1;
-                                if (vcache_nslots > 1 && !vcache_frozen) vscore[ml * 512 + e] += vcache_inv_scale;
+                                if (total_vcache_nslots() > 1 && !vcache_frozen) vscore[ml * 512 + e] += vcache_inv_scale;
                             }
                             h_use[i] = u;
                         }
@@ -2714,7 +3065,7 @@ public:
                     for (size_t i = 0; i < (size_t)T * 16; ++i) {
                         const int e = h_idx[i];
                         h_use[i] = (e >= 0 && e < 512 && has_cold) ? cold_flag[(size_t)ml * 512 + (size_t)e] : 0;
-                        if (!pf_use_gather(T) && vcache_nslots > 1 && !vcache_frozen && e >= 0 && e < 512) vscore[ml * 512 + e] += vcache_inv_scale;
+                        if (!pf_use_gather(T) && total_vcache_nslots() > 1 && !vcache_frozen && e >= 0 && e < 512) vscore[ml * 512 + e] += vcache_inv_scale;
                     }
                     cpu.submit(ml, T, h_z, h_idx, h_w, h_use.data(), h_zcpu);
                 }
@@ -2845,7 +3196,7 @@ public:
         }
     }
 
-    // Spill sparse KV + IndexPool to pinned mapped host memory (full max_ctx, once) when VRAM cannot grow further
+    // Spill sparse KV + IndexPool to pinned mapped host memory (full max_ctx, once) when VRAM cannot grow further (e.g. 1M ctx on 32 GB)
     void kv_spill_to_host() {
         if (kv_is_host) return;
         const double t0 = now_s();
@@ -2857,6 +3208,7 @@ public:
             HCK(hipHostMalloc(hp, bytes, hipHostMallocMapped));
             memset(*hp, 0, bytes);
             HCK(hipHostGetDevicePointer(&dp, *hp, 0));
+            kv_host_ptrs.push_back(*hp);
             host_big_bytes += bytes;
             return dp;
         };
@@ -2865,17 +3217,17 @@ public:
             void* hp = nullptr;
             uint8_t* nd = (uint8_t*)host_alloc(ns * row_b, &hp);
             uint8_t* od = (uint8_t*)kcache[il];
-            HCK(hipMemcpy(nd, od, os * row_b, hipMemcpyDeviceToDevice));
+            HCK(hipMemcpy(hp, od, os * row_b, hipMemcpyDeviceToHost));
             HCK(hipFree(od));
             kcache[il] = (__half*)nd;
             void* hp2 = nullptr;
             __half* niv = (__half*)host_alloc((size_t)(max_ctx + 8) * 256 * 2, &hp2);
-            HCK(hipMemcpy(niv, ivg[il], (size_t)(kv_alloc_pos + 8) * 256 * 2, hipMemcpyDeviceToDevice));
+            HCK(hipMemcpy(hp2, ivg[il], (size_t)(kv_alloc_pos + 8) * 256 * 2, hipMemcpyDeviceToHost));
             HCK(hipFree(ivg[il]));
             ivg[il] = niv;
             void* hp3 = nullptr;
             __half* npl = (__half*)host_alloc((size_t)(max_ctx / 4 + 8) * 128 * 2, &hp3);
-            HCK(hipMemcpy(npl, pooled[il], (size_t)(kv_alloc_pos / 4 + 8) * 128 * 2, hipMemcpyDeviceToDevice));
+            HCK(hipMemcpy(hp3, pooled[il], (size_t)(kv_alloc_pos / 4 + 8) * 128 * 2, hipMemcpyDeviceToHost));
             HCK(hipFree(pooled[il]));
             pooled[il] = npl;
         }
@@ -2888,11 +3240,12 @@ public:
 #endif
         fprintf(stderr, "[runner] sparse KV + IndexPool moved to pinned host memory (%d positions, %.2f GB, %.2f s)\n", max_ctx, host_big_bytes / 1e9, now_s() - t0);
     }
-    // Grow sparse KV + IndexPool in elastic VRAM increments (4096/8192/16384); fall back cleanly to pinned host memory if VRAM runs out
+    // Grow sparse KV + IndexPool in elastic VRAM increments (geometric step up to 128K for fast 16K -> 1M growth); fall back cleanly to pinned host memory if VRAM runs out
     void kv_grow_to(int need) {
         if (kv_is_host || need <= kv_alloc_pos) return;
-        const int kv_step = getenv("HY4_KV_STEP_SLOTS") ? std::max(4096, atoi(getenv("HY4_KV_STEP_SLOTS"))) : 16384;
-        const int target = std::min(max_ctx, ((std::max(need + 16, kv_alloc_pos + kv_step) + kv_step - 1) / kv_step) * kv_step);
+        const int base_step = getenv("HY4_KV_STEP_SLOTS") ? std::max(4096, atoi(getenv("HY4_KV_STEP_SLOTS"))) : 16384;
+        const int kv_step = std::min(131072, std::max(base_step, (kv_alloc_pos / 2 / base_step) * base_step));
+        const int target = std::min(max_ctx, ((std::max(need + 16, kv_alloc_pos + kv_step) + base_step - 1) / base_step) * base_step);
         if (target <= kv_alloc_pos) return;
         if (kv_dev_limit > 0 && target > kv_dev_limit) { kv_spill_to_host(); return; }
         const double t0 = now_s();
@@ -3485,7 +3838,7 @@ public:
 #endif
     bool forward_chunk(const int32_t* tok_all, int p0, int T, std::string& err, const TreeSpec* tree = nullptr) {
         if (!kv_is_host && p0 + T + 16 > kv_alloc_pos) kv_grow_to(p0 + T + 16);
-        if (T <= 8 && vcache_nslots > 0) {
+        if (T <= 8 && total_vcache_nslots() > 0) {
             vcache_decay_step(T);
             vcache_poll_commit();
         }
@@ -3543,7 +3896,7 @@ public:
             maybe_dump("x_L" + std::to_string(il) + "_mlp", T, 4 * HID, x, 4);
             if (prof) { HCK(hipStreamSynchronize(st)); double tb = now_s(); (il == 0 ? p_mlp0 : p_moe) += tb - ta; }
         }
-        if (T >= 16 && vcache_nslots > 0 && !vcache_frozen) vcache_rebalance_prefill();
+        if (T >= 16 && total_vcache_nslots() > 0 && !vcache_frozen) vcache_rebalance_prefill();
         if (!is_tree && tok_all) engram_carry.sync_from_history(tok_all, p0 + T);
         return true;
     }

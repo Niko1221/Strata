@@ -6,7 +6,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <vector>
 
 #ifndef GGML_COMMON_IMPL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -42,10 +44,17 @@ void collect_levels(const uint8_t* bytes, size_t nbytes, uint8_t* out, int expec
 }  // namespace
 
 const GgufDevTables& gguf_dev_tables(sycl::queue& q) {
-    static GgufDevTables dt{};
+    struct DevEntry {
+        sycl::device dev;
+        std::unique_ptr<GgufDevTables> dt;
+    };
+    static std::vector<DevEntry> entries;
     static std::mutex mu;
     std::lock_guard<std::mutex> lk(mu);
-    if (dt.ready) return dt;
+    const sycl::device dev = q.get_device();
+    for (const auto& e : entries) {
+        if (e.dev == dev && e.dt && e.dt->ready) return *e.dt;
+    }
 
     const GgufHostTables& ht = gguf_host_tables();
     constexpr size_t kIq2Xe2Bytes = 64 + 256 * 8;      // 2112 B
@@ -82,13 +91,15 @@ const GgufDevTables& gguf_dev_tables(sycl::queue& q) {
     }
     q.memcpy(d, staging.data(), kTotal).wait();
 
-    dt.arena = d;
-    dt.iq2xxs_xe2 = d;
-    dt.iq3xxs_xe2 = d + kIq2Xe2Bytes;
-    dt.iq2xxs_raw = reinterpret_cast<const uint64_t*>(d + kIq2Xe2Bytes + kIq3Xe2Bytes);
-    dt.iq3xxs_raw = reinterpret_cast<const uint32_t*>(d + kIq2Xe2Bytes + kIq3Xe2Bytes + kIq2RawBytes);
-    dt.ready = true;
-    return dt;
+    auto dt = std::make_unique<GgufDevTables>();
+    dt->arena = d;
+    dt->iq2xxs_xe2 = d;
+    dt->iq3xxs_xe2 = d + kIq2Xe2Bytes;
+    dt->iq2xxs_raw = reinterpret_cast<const uint64_t*>(d + kIq2Xe2Bytes + kIq3Xe2Bytes);
+    dt->iq3xxs_raw = reinterpret_cast<const uint32_t*>(d + kIq2Xe2Bytes + kIq3Xe2Bytes + kIq2RawBytes);
+    dt->ready = true;
+    entries.push_back({dev, std::move(dt)});
+    return *entries.back().dt;
 }
 
 }  // namespace hy4s

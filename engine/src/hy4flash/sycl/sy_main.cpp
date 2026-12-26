@@ -295,11 +295,11 @@ int main(int argc, char** argv) {
         so.engram = engram;
         so.draft_model = draft_model;
         so.max_ctx = max_ctx > 0 ? max_ctx : 131072;
-        so.chunk = chunk > 0 ? chunk : (dev_caps().global_mem >= (11ull << 30) ? 4096 : 2048);
+        so.chunk = chunk > 0 ? chunk : default_chunk_for_vram(dev_caps().global_mem);
         so.index_topk = index_topk;
         so.threads = threads;
         so.gx_mb = gx_mb;
-        so.kv_host_above = kv_host_above >= 0 ? kv_host_above : (dev_caps().global_mem >= (24ull << 30) ? 131072 : 24000);
+        so.kv_host_above = kv_host_above >= 0 ? kv_host_above : default_kv_host_above_for_vram(dev_caps().global_mem);
         so.kv_fmt = kv_fmt;
         so.vram_experts_gb = vram_experts_gb;
         so.ram_experts_gb = ram_experts_gb;
@@ -346,7 +346,7 @@ int main(int argc, char** argv) {
         }
         const int T0 = (int)tok.size();
         if (max_ctx <= 0) max_ctx = std::max(T0 + gen + 16, 131072);
-        const int Tc = chunk > 0 ? chunk : (caps.global_mem >= (11ull << 30) ? 4096 : 2048);
+        const int Tc = chunk > 0 ? chunk : default_chunk_for_vram(caps.global_mem);
         std::string resolved_dfly21 = draft_model;
         if (g.is_gguf && resolved_dfly21.empty()) resolved_dfly21 = discover_dfly21_gguf(model);
         const bool spec_mode = (draft == "dfly2" || draft == "dfly21" || (draft == "auto" && (!resolved_dfly21.empty() || (!g.is_gguf && manifest_has_drafter(g.man))))) && gen > 0;
@@ -365,7 +365,7 @@ int main(int argc, char** argv) {
         r.prof2 = prof2;
         r.expert_act = expert_act;
         r.kv_fmt = kv_fmt;
-        r.kv_host_above = kv_host_above >= 0 ? kv_host_above : (caps.global_mem >= (24ull << 30) ? 131072 : 24000);
+        r.kv_host_above = kv_host_above >= 0 ? kv_host_above : default_kv_host_above_for_vram(caps.global_mem);
         const bool trace_init = std::getenv("HY4S_TRACE_INIT") != nullptr;
         if (trace_init) fprintf(stderr, "[trace] before r.init (T0=%d max_ctx=%d Tc=%d)\n", T0, max_ctx, Tc);
         if (!r.init(no_engram ? std::string("__NONE__") : engram, err)) {
@@ -380,7 +380,7 @@ int main(int argc, char** argv) {
         const size_t gx_reserve = (want_gx ? ((size_t)gx_mb * 2 / 3 + 220) * (1ull << 20) : 0) + (spec_mode && g.is_gguf ? (960ull << 20) : (16ull << 20));
         const size_t host_oh = r.kv_host_bytes + g.host_bytes_total + ((size_t)std::max(gx_mb, 0) << 20) + (640ull << 20);
         if (g.is_gguf) {
-            if (!gexp.init(g.gguf, threads, vram_experts_gb, ram_experts_gb, gx_reserve, host_oh, err, 1400)) {
+            if (!gexp.init(g.gguf, threads, vram_experts_gb, ram_experts_gb, gx_reserve, host_oh, err, 1400, peer_devs)) {
                 fprintf(stderr, "gguf-experts: %s\n", err.c_str());
                 return 1;
             }
@@ -401,8 +401,8 @@ int main(int argc, char** argv) {
                 return 1;
             }
             if (df.is_v21 && !spec_k_explicit) {
-                // RAM/SSD expert offload: K=3 avoids multiplying CPU/SSD miss I/O; VRAM-resident (>=70%): K=7!
-                const bool offload_heavy = gexp.active() && (gexp.vram_slots() * 10 < 7 * 41 * 512);
+                // RAM/SSD expert offload: K=3 avoids multiplying CPU/SSD miss I/O; VRAM-resident (>=70% across primary+peers): K=7!
+                const bool offload_heavy = gexp.active() && ((gexp.vram_slots() + gexp.peer_slots()) * 10 < 7 * 41 * 512);
                 scfg.K = offload_heavy ? 3 : 7;
             }
             fprintf(stderr, "[%s] drafter ready (K=%d%s, rv=%d), device allocated %.2f GiB\n",
