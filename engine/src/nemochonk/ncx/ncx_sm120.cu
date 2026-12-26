@@ -12,36 +12,7 @@
 #include "ncx_pack.hpp"
 
 #include "strata/cuda/sm120/allreduce_sm120.cuh"
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
-// CUDA 13.0 added an optional edge-data pointer parameter to 3 graph APIs used by moe_overlap_sm120.cuh.
-// Scope thin compatibility overloads strictly around the header include without modifying shared sm120 headers.
-static inline cudaError_t ncx_cudaStreamGetCaptureInfo(
-    cudaStream_t s, cudaStreamCaptureStatus* st, unsigned long long* id, cudaGraph_t* g,
-    const cudaGraphNode_t** deps, size_t* n) {
-    return ::cudaStreamGetCaptureInfo(s, st, id, g, deps, nullptr, n);
-}
-static inline cudaError_t ncx_cudaStreamGetCaptureInfo(
-    cudaStream_t s, cudaStreamCaptureStatus* st, unsigned long long* id, cudaGraph_t* g) {
-    return ::cudaStreamGetCaptureInfo(s, st, id, g, nullptr, nullptr, nullptr);
-}
-static inline cudaError_t ncx_cudaStreamUpdateCaptureDependencies(
-    cudaStream_t s, cudaGraphNode_t* deps, size_t n, unsigned int flags) {
-    return ::cudaStreamUpdateCaptureDependencies(s, deps, nullptr, n, flags);
-}
-static inline cudaError_t ncx_cudaGraphAddNode(
-    cudaGraphNode_t* node, cudaGraph_t g, const cudaGraphNode_t* deps, size_t n, cudaGraphNodeParams* p) {
-    return ::cudaGraphAddNode(node, g, deps, nullptr, n, p);
-}
-#define cudaStreamGetCaptureInfo ncx_cudaStreamGetCaptureInfo
-#define cudaStreamUpdateCaptureDependencies ncx_cudaStreamUpdateCaptureDependencies
-#define cudaGraphAddNode ncx_cudaGraphAddNode
-#endif
 #include "strata/cuda/sm120/expert_overlap_sm120.cuh"
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
-#undef cudaStreamGetCaptureInfo
-#undef cudaStreamUpdateCaptureDependencies
-#undef cudaGraphAddNode
-#endif
 #include "strata/cuda/sm120/iq_single_sm120.cuh"
 #include "strata/cuda/sm120/nemochonk_sm120.cuh"
 #include "strata/cuda/sm120/prefill_sm120.cuh"
