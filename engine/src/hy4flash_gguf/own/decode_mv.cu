@@ -142,6 +142,10 @@ template <>
 struct WType<40> {  // NVFP4
     static constexpr int kBlockElems = 64, kBlockBytes = 36;
 };
+template <>
+struct WType<kTypeQ1_0> {  // Q1_0 (128 values, 18 B = fp16 d + 16 B +/-1 sign bits)
+    static constexpr int kBlockElems = 128, kBlockBytes = 18;
+};
 
 // ---------------------------------------------------------------------------------------------------------------
 // Row functions: add the lane's share of S weight rows' products into acc[s][j] for each of the nc active columns.
@@ -1405,6 +1409,96 @@ __device__ __forceinline__ void row_iq4_nl(const char* const (&wr)[S], int nb, c
     }
 }
 
+// Branchless 4-bit sign expansion: bit=1 -> +1 (0x01), bit=0 -> -1 (0xFF), packed as int8x4.
+// z = (~nib) & 0xF has 1 where weight is -1; multiplying by 0x00204081 places z[0..3] in non-overlapping
+// 4-bit windows at bit positions 0, 8, 16, 24 with zero carry interference.
+__device__ __forceinline__ int q1_0_nibble_pm1(uint32_t nib) {
+    const uint32_t z = (~nib) & 0x0Fu;
+    const uint32_t z01 = (z * 0x00204081u) & 0x01010101u;
+    return static_cast<int>((z01 * 0xFEu) | 0x01010101u);
+}
+
+// Q1_0 (type 41): 128 values, 18 B ({ fp16 d; uint8 qs[16]; }).
+// Reduction contract: warp iteration covers 8 Q1_0 blocks (1024 values); lane = 4*(b&7) + g (g = 0..3 selects
+// 32-value sub-block), exact int32 dot via dp4a_s8 (safe on sm_61+ and fallback), then xor butterfly 16, 8, 4, 2, 1.
+template <int NC, int S>
+__device__ __forceinline__ void row_q1_0(const char* const (&wr)[S], int nb, const char* xb, size_t cs, int n_in, int nc,
+                                         int lane, float (&acc)[S][NC]) {
+    const int g = lane & 3;
+    const int b_off = lane >> 2;
+#pragma unroll 1
+    for (int b0 = 0; b0 < nb; b0 += 8) {
+        const int b = b0 + b_off;
+        const bool valid = b < nb;
+        float d[S];
+        uint32_t m32[S];
+#pragma unroll
+        for (int s = 0; s < S; ++s) {
+            const char* blk = wr[s] + static_cast<size_t>(b) * 18;
+            const float ds = (valid && g == 0) ? h2f(ld_u16(blk)) : 0.0f;
+            d[s] = __shfl_sync(0xffffffffu, ds, lane & ~3);
+            m32[s] = valid ? ld_u32_h(blk + 2 + 4 * g) : 0u;
+        }
+        if (valid) {
+            const size_t blk_i = static_cast<size_t>(4 * b + g);
+            const char* x_blk = xb + blk_i * 32;
+            const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4;
+            if constexpr (NC == 1) {
+                const int4 xa0 = ld_i32x4(x_blk);
+                const int4 xa1 = ld_i32x4(x_blk + 16);
+                const float da = ld_f32(xb + d_off);
+#pragma unroll
+                for (int s = 0; s < S; ++s) {
+                    const uint32_t mv = m32[s];
+                    int isum = dp4a_s8(q1_0_nibble_pm1(mv), xa0.x, 0);
+                    isum = dp4a_s8(q1_0_nibble_pm1(mv >> 4), xa0.y, isum);
+                    isum = dp4a_s8(q1_0_nibble_pm1(mv >> 8), xa0.z, isum);
+                    isum = dp4a_s8(q1_0_nibble_pm1(mv >> 12), xa0.w, isum);
+                    isum = dp4a_s8(q1_0_nibble_pm1(mv >> 16), xa1.x, isum);
+                    isum = dp4a_s8(q1_0_nibble_pm1(mv >> 20), xa1.y, isum);
+                    isum = dp4a_s8(q1_0_nibble_pm1(mv >> 24), xa1.z, isum);
+                    isum = dp4a_s8(q1_0_nibble_pm1(mv >> 28), xa1.w, isum);
+                    acc[s][0] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(d[s], da), acc[s][0]);
+                }
+            } else {
+                int wp[S][8];
+#pragma unroll
+                for (int s = 0; s < S; ++s) {
+                    const uint32_t mv = m32[s];
+                    wp[s][0] = q1_0_nibble_pm1(mv);
+                    wp[s][1] = q1_0_nibble_pm1(mv >> 4);
+                    wp[s][2] = q1_0_nibble_pm1(mv >> 8);
+                    wp[s][3] = q1_0_nibble_pm1(mv >> 12);
+                    wp[s][4] = q1_0_nibble_pm1(mv >> 16);
+                    wp[s][5] = q1_0_nibble_pm1(mv >> 20);
+                    wp[s][6] = q1_0_nibble_pm1(mv >> 24);
+                    wp[s][7] = q1_0_nibble_pm1(mv >> 28);
+                }
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    if (c < nc) {
+                        const int4 xa0 = ld_i32x4(x_blk + c * cs);
+                        const int4 xa1 = ld_i32x4(x_blk + c * cs + 16);
+                        const float da = ld_f32(xb + c * cs + d_off);
+#pragma unroll
+                        for (int s = 0; s < S; ++s) {
+                            int isum = dp4a_s8(wp[s][0], xa0.x, 0);
+                            isum = dp4a_s8(wp[s][1], xa0.y, isum);
+                            isum = dp4a_s8(wp[s][2], xa0.z, isum);
+                            isum = dp4a_s8(wp[s][3], xa0.w, isum);
+                            isum = dp4a_s8(wp[s][4], xa1.x, isum);
+                            isum = dp4a_s8(wp[s][5], xa1.y, isum);
+                            isum = dp4a_s8(wp[s][6], xa1.z, isum);
+                            isum = dp4a_s8(wp[s][7], xa1.w, isum);
+                            acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(d[s], da), acc[s][c]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 template <int T, int NC, int S>
 __device__ __forceinline__ void row_dot(const char* const (&wr)[S], int n_in, size_t dsz, const char* xb, size_t cs, int nc,
                                         int lane, float (&acc)[S][NC]) {
@@ -1422,6 +1516,7 @@ __device__ __forceinline__ void row_dot(const char* const (&wr)[S], int n_in, si
     else if constexpr (T == kTypeIQ4_XS) row_iq4_xs<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
     else if constexpr (T == kTypeMXFP4) row_mxfp4<NC, S>(wr, n_in / 32, xb, cs, n_in, nc, lane, acc);
     else if constexpr (T == kTypeNVFP4) row_nvfp4<NC, S>(wr, n_in / 64, xb, cs, n_in, nc, lane, acc);
+    else if constexpr (T == kTypeQ1_0) row_q1_0<NC, S>(wr, n_in / 128, xb, cs, n_in, nc, lane, acc);
     else row_q6_k<NC, S>(wr, n_in / 256, xb, cs, n_in, nc, lane, acc);
 }
 
@@ -1704,6 +1799,7 @@ bool launch_gu_swiglu_type(int type, int nc_max, const GuSwigluArgs& a, int cap,
         case kTypeIQ4_XS:  launch_gu_swiglu_t<kTypeIQ4_XS, MODE>(nc_max, a, cap, s); return true;
         case kTypeMXFP4:   launch_gu_swiglu_t<kTypeMXFP4, MODE>(nc_max, a, cap, s); return true;
         case kTypeNVFP4:   launch_gu_swiglu_t<kTypeNVFP4, MODE>(nc_max, a, cap, s); return true;
+        case kTypeQ1_0:    launch_gu_swiglu_t<kTypeQ1_0, MODE>(nc_max, a, cap, s); return true;
         default: return false;
     }
 }
@@ -1750,11 +1846,13 @@ void launch_r(const DArgs& a, int cap, cudaStream_t s) {
         r = forced < RMAX ? forced : RMAX;
     } else {
         const int arch_cap = (T == kTypeQ8_0) ? at.mmvq_rows_q8_0
+                           : (T == kTypeQ1_0) ? at.mmvq_rows_q1_0
                            : (T == kTypeIQ2_XXS || T == kTypeIQ2_XS || T == kTypeIQ3_XXS || T == kTypeIQ3_S ||
                               T == kTypeIQ2_S || T == kTypeIQ4_XS) ? at.mmvq_rows_iq
                                                                    : at.mmvq_rows_q4k;
         if (arch_cap < r) r = arch_cap;
-        const int min_warps = at.mmvq_min_warps > 0 ? at.mmvq_min_warps : 1024;
+        const int raw_mw = (T == kTypeQ1_0 && at.mmvq_q1_0_min_warps > 0) ? at.mmvq_q1_0_min_warps : at.mmvq_min_warps;
+        const int min_warps = raw_mw > 0 ? raw_mw : 1024;
         while (r > 1 && (long long) ((a.n_out + r - 1) / r) * a.items * ((a.ncols + NC - 1) / NC) < min_warps) r >>= 1;
     }
     if constexpr (RMAX >= 4) {
@@ -1795,12 +1893,13 @@ bool launch_type(int type, int nc_max, const DArgs& a, int cap, cudaStream_t s) 
         case 23: launch_nc<23, PAIR, MODE>(nc_max, a, cap, s); return true;
         case 39: launch_nc<39, PAIR, MODE>(nc_max, a, cap, s); return true;
         case 40: launch_nc<40, PAIR, MODE>(nc_max, a, cap, s); return true;
+        case kTypeQ1_0: launch_nc<kTypeQ1_0, PAIR, MODE>(nc_max, a, cap, s); return true;
         default: return false;
     }
 }
 
 int block_elems(int type) {
-    return (type == kTypeQ8_0 || type == 20 || type == 39) ? 32 : type == 40 ? 64 : 256;
+    return (type == kTypeQ8_0 || type == 20 || type == 39) ? 32 : type == 40 ? 64 : type == kTypeQ1_0 ? 128 : 256;
 }
 int block_bytes(int type) {
     switch (type) {
@@ -1819,6 +1918,7 @@ int block_bytes(int type) {
         case 23:        return 136;  // IQ4_XS
         case 39:        return 17;   // MXFP4
         case 40:        return 36;   // NVFP4
+        case kTypeQ1_0: return 18;   // Q1_0
         default:        return 210;
     }
 }
@@ -1874,6 +1974,11 @@ bool run_grouped(const char* who, int type, const void* w1, size_t ws1, const vo
     check_shape(who, type, n_in, n_out, ncols, stream);
     if (n_group < 1) return true;
     const int nc_max = std::min(ncols, 8);
+    if (type == kTypeQ1_0 &&
+        sm120_q1_0_mv(w1, ws1, w2, ws2, idx, x, xs, y1, y2, n_in, n_out, ncols, n_group,
+                      /*mode=*/0, nc_max, grid_cap, g_rows_override.load(std::memory_order_relaxed), stream)) {
+        return true;
+    }
     DArgs a{};
     a.w0 = static_cast<const char*>(w1);
     a.ws0 = ws1;
@@ -1901,6 +2006,13 @@ bool run_window(const char* who, int type, const void* w1, size_t ws1, const voi
     check_shape(who, type, n_in, n_out, 1, stream);
     if (idx == nullptr) throw std::invalid_argument(std::string(who) + ": the window needs its index array");
     if (n_group < 1) return true;
+    // the longest run of one expert is the number of tokens of the window: that many columns a leader (0: entries / 16)
+    const int nc_max = std::min(8, std::max(1, tokens > 0 ? tokens : (n_group + 15) / 16));
+    if (type == kTypeQ1_0 &&
+        sm120_q1_0_mv(w1, ws1, w2, ws2, idx, x, xs, y1, y2, n_in, n_out, 1, n_group,
+                      /*mode=*/1, nc_max, kMaxGridY, g_rows_override.load(std::memory_order_relaxed), stream)) {
+        return true;
+    }
     DArgs a{};
     a.w0 = static_cast<const char*>(w1);
     a.ws0 = ws1;
@@ -1919,8 +2031,6 @@ bool run_window(const char* who, int type, const void* w1, size_t ws1, const voi
     a.n_group = n_group;
     a.items = n_group;
     const auto s = static_cast<cudaStream_t>(stream);
-    // the longest run of one expert is the number of tokens of the window: that many columns a leader (0: entries / 16)
-    const int nc_max = std::min(8, std::max(1, tokens > 0 ? tokens : (n_group + 15) / 16));
     return w2 != nullptr ? launch_type<true, 1>(type, nc_max, a, kMaxGridY, s) : launch_type<false, 1>(type, nc_max, a, kMaxGridY, s);
 }
 
@@ -1973,7 +2083,7 @@ void prepare_decode_mv_device() {
 bool mmvq_supported(int type) noexcept {
     return type == kTypeQ8_0 || type == 10 || type == 11 || type == kTypeQ4_K || type == 13 || type == kTypeQ6_K ||
            type == 16 || type == 17 || type == 18 || type == 20 || type == 21 || type == 22 || type == 23 ||
-           type == 39 || type == 40;
+           type == 39 || type == 40 || type == kTypeQ1_0;
 }
 
 std::size_t mmvq_weight_bytes(int type, int n_in, int n_out) {
@@ -1996,6 +2106,7 @@ std::size_t mmvq_weight_bytes(int type, int n_in, int n_out) {
         case 23:  // IQ4_XS
         case 39:  // MXFP4
         case 40:  // NVFP4
+        case kTypeQ1_0:
             if (n_in % block_elems(type) != 0) throw std::invalid_argument("mmvq_weight_bytes: n_in is not a whole number of blocks");
             return (std::size_t) (n_in / block_elems(type)) * block_bytes(type) * (std::size_t) n_out;
         default: throw std::invalid_argument("mmvq_weight_bytes: unsupported weight type " + std::to_string(type));

@@ -8,9 +8,17 @@
 
 namespace strata::hy4_flash::own {
 
+/// Pure architecture gate for the discrete Blackwell sm_120a Wave-2 backend.
+/// Accepts ONLY discrete sm_120 (RTX 50xx / RTX PRO 6000); strictly excludes DGX Spark GB10
+/// (sm_121, minor != 0, or integrated UMA) so GB10 never uses discrete BW_BIG (RTX 5090) tables
+/// or attempts to launch sm_120a-only cubins when sm_121a is omitted.
+inline constexpr bool sm120_device_supported(int cc_major, int cc_minor, bool integrated) noexcept {
+    return cc_major == 12 && cc_minor == 0 && !integrated;
+}
+
 #if defined(STRATA_HY4_FLASH_HAVE_SM120) && STRATA_HY4_FLASH_HAVE_SM120
 
-/// True when running on a Blackwell GPU (cc >= 120) and STRATA_HY4_FLASH_SM120 != 0.
+/// True when running on a discrete Blackwell sm_120 GPU (cc == 12.0, !integrated) and STRATA_HY4_FLASH_SM120 != 0.
 bool sm120_enabled() noexcept;
 /// Sub-gates:
 ///   - sm120_dense_enabled(): default ON when sm120_enabled() (set STRATA_HY4_FLASH_SM120_DENSE=0 to disable).
@@ -22,6 +30,7 @@ bool sm120_enabled() noexcept;
 ///   - sm120_overlap_enabled(): opt-in Task 15 OverlappedMoe partial residency (STRATA_HY4_FLASH_SM120_OVERLAP=1).
 ///   - sm120_allreduce_enabled(): opt-in Task 20 dual-Blackwell fused AllReduce (STRATA_HY4_FLASH_SM120_ALLREDUCE=1).
 bool sm120_dense_enabled() noexcept;
+bool sm120_q1_0_enabled() noexcept;
 bool sm120_moe_enabled() noexcept;
 bool sm120_moe_gu_enabled() noexcept;
 bool sm120_kv_fp8_enabled() noexcept;
@@ -51,6 +60,13 @@ bool sm120_dense_q8_f32(const void* w, const float* x, float* y,
 /// Dense F32 GEMV (e.g. MoE router [512, 3072]) via dense_sm120 (ActF32) + v2 tables.
 bool sm120_dense_f32(const float* w, const float* x, float* y,
                      int n_in, int n_out, int ncols, void* stream);
+
+/// Dedicated Blackwell sm_120a / sm_121a software-pipelined Q1_0 decode GEMV (single, grouped, pair, window)
+/// with separate BW_BIG / BW_SMALL / GB10 configs, 0-ULP bit-exact with decode_mv.cu & CPU own_rows.
+bool sm120_q1_0_mv(const void* w0, std::size_t ws0, const void* w1, std::size_t ws1,
+                   const std::int32_t* idx, const void* x_own_q8, std::size_t xs,
+                   float* y0, float* y1, int n_in, int n_out, int ncols, int n_group,
+                   int mode, int nc_max, int grid_cap, int rows_override, void* stream);
 
 /// Routed MoE grouped GEMV (IQ2_XXS/XS/S, IQ3_XXS/S, IQ4_XS via iq_sm120; Q4_K via q4_sm120;
 /// Q6_K/Q8_0 via dense_sm120) from own::act_format decode images (supports w_index[g] < 0 skips).
@@ -140,6 +156,7 @@ struct Sm120AllReduce {
 
 inline bool sm120_enabled() noexcept { return false; }
 inline bool sm120_dense_enabled() noexcept { return false; }
+inline bool sm120_q1_0_enabled() noexcept { return false; }
 inline bool sm120_moe_enabled() noexcept { return false; }
 inline bool sm120_moe_gu_enabled() noexcept { return false; }
 inline bool sm120_kv_fp8_enabled() noexcept { return false; }
@@ -153,6 +170,9 @@ inline bool sm120_bf16_gemv(const float*, const std::uint16_t*, float*, int, int
 inline bool sm120_dense_q8_act(int, const void*, const void*, float*, int, int, int, void*) { return false; }
 inline bool sm120_dense_q8_f32(const void*, const float*, float*, int, int, int, void*) { return false; }
 inline bool sm120_dense_f32(const float*, const float*, float*, int, int, int, void*) { return false; }
+inline bool sm120_q1_0_mv(const void*, std::size_t, const void*, std::size_t,
+                          const std::int32_t*, const void*, std::size_t,
+                          float*, float*, int, int, int, int, int, int, int, int, void*) { return false; }
 inline bool sm120_moe_grouped(int, const void*, std::size_t, const void*, std::size_t, float*,
                               int, int, int, const std::int32_t*, void*) { return false; }
 inline bool sm120_moe_gate_up_swiglu(int, const void*, std::size_t, const void*, std::size_t,

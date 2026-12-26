@@ -1,7 +1,11 @@
-// Standalone unit test for Hy4.1-flash support in Strata (own_rows + Engram FP8/IQ4_NL + 15-format pgemm/dense_gemm).
+// Standalone unit test for Hy4.1-flash support in Strata (own_rows + Engram FP8/BF16/F16/IQ4_NL + 16-format pgemm/dense_gemm + per-arch tuning).
+#include "strata/hy4flash_gguf/arch_tuning.hpp"
 #include "strata/hy4flash_gguf/cpu/own_rows.hpp"
+#include "strata/hy4flash_gguf/dfly.hpp"
+#include "strata/hy4flash_gguf/engram_io.hpp"
 #include "strata/hy4flash_gguf/expert_heat.hpp"
 #include "strata/hy4flash_gguf/fp8.hpp"
+#include "strata/hy4flash_gguf/geometry.hpp"
 #include "strata/hy4flash_gguf/session_disk.hpp"
 #include "strata/hy4flash_gguf/quant_advisor.hpp"
 #include "strata/hy4flash_gguf/remote_peer.hpp"
@@ -199,6 +203,7 @@ int main(int argc, char** argv) {
         {rows::kTypeIQ4_XS,  256, 136, "IQ4_XS"},
         {rows::kTypeMXFP4,   32,  17,  "MXFP4"},
         {rows::kTypeNVFP4,   64,  36,  "NVFP4"},
+        {rows::kTypeQ1_0,    128, 18,  "Q1_0"},
     };
     for (const auto& c : cases) {
         check(rows::type_supported(c.type), c.name);
@@ -234,6 +239,171 @@ int main(int argc, char** argv) {
         check(std::isnan(out[3]), "FP8 0x7F -> NaN");
     }
 
+    // Verify BF16 (type 30, 192 B/row) & F16 (type 1, 192 B/row) Engram helpers and 0-ULP dequantization.
+    {
+        using namespace strata::hy4_flash;
+        check(engram_encoding_supported(1) && engram_encoding_row_bytes(1, 96) == 192, "Engram F16 192 B/row");
+        check(engram_encoding_supported(8) && engram_encoding_row_bytes(8, 96) == 102, "Engram Q8_0 102 B/row");
+        check(engram_encoding_supported(20) && engram_encoding_row_bytes(20, 96) == 54, "Engram IQ4_NL 54 B/row");
+        check(engram_encoding_supported(30) && engram_encoding_row_bytes(30, 96) == 192, "Engram BF16 192 B/row");
+        check(engram_encoding_supported(43) && engram_encoding_row_bytes(43, 96) == 96, "Engram FP8 96 B/row");
+        check(!engram_encoding_supported(12) && engram_encoding_row_bytes(12, 96) == 0, "Engram Q4_K rejected");
+        check(!engram_encoding_supported(41) && engram_encoding_row_bytes(41, 96) == 0, "Engram Q1_0 rejected");
+
+        std::uint8_t bf16_row[192] = {};
+        float bf16_out[96] = {};
+        const std::uint16_t bf16_edge[8] = {0x0000u, 0x8000u, 0x3F80u, 0xBF80u, 0x0001u, 0x7F7Fu, 0xC049u, 0x3E20u};
+        for (int i = 0; i < 96; ++i) {
+            const std::uint16_t v = (i < 8) ? bf16_edge[i] : static_cast<std::uint16_t>((0x3E00u + (i * 37)) ^ ((i & 1) ? 0x8000u : 0u));
+            bf16_row[2 * i] = static_cast<std::uint8_t>(v & 0xFFu);
+            bf16_row[2 * i + 1] = static_cast<std::uint8_t>(v >> 8);
+        }
+        dequant_bf16_row(bf16_row, 96, bf16_out);
+        bool bf16_ok = true;
+        for (int i = 0; i < 96; ++i) {
+            const std::uint16_t h = static_cast<std::uint16_t>(bf16_row[2 * i]) |
+                                    (static_cast<std::uint16_t>(bf16_row[2 * i + 1]) << 8);
+            const std::uint32_t want_bits = static_cast<std::uint32_t>(h) << 16;
+            std::uint32_t got_bits = 0;
+            std::memcpy(&got_bits, &bf16_out[i], 4);
+            bf16_ok &= (got_bits == want_bits);
+        }
+        check(bf16_ok, "dequant_bf16_row 96 elems 0-ULP bit-exact");
+
+        std::uint8_t f16_row[192] = {};
+        float f16_out[96] = {};
+        const std::uint16_t f16_edge[8] = {0x0000u, 0x8000u, 0x3C00u, 0xBC00u, 0x0001u, 0x7BFFu, 0xFBFFu, 0x3555u};
+        for (int i = 0; i < 96; ++i) {
+            const std::uint16_t v = (i < 8) ? f16_edge[i] : static_cast<std::uint16_t>(0x3000u + i * 19);
+            f16_row[2 * i] = static_cast<std::uint8_t>(v & 0xFFu);
+            f16_row[2 * i + 1] = static_cast<std::uint8_t>(v >> 8);
+        }
+        dequant_f16_row(f16_row, 96, f16_out);
+        bool f16_ok = true;
+        for (int i = 0; i < 96; ++i) {
+            const std::uint16_t h = static_cast<std::uint16_t>(f16_row[2 * i]) |
+                                    (static_cast<std::uint16_t>(f16_row[2 * i + 1]) << 8);
+            const float want = rows::half_to_float(h);
+            f16_ok &= (std::memcmp(&f16_out[i], &want, 4) == 0);
+        }
+        check(f16_ok, "dequant_f16_row 96 elems 0-ULP bit-exact");
+    }
+
+    // Verify EngramRows AsyncSsd/Direct IO with row_bytes=192 (BF16 ngram.gguf geometry) across 4 KiB page boundaries.
+    {
+        namespace fs = std::filesystem;
+        using namespace strata::hy4_flash;
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const fs::path tmp_ngram = fs::temp_directory_path() / ("strata_engram_bf16_192_" + std::to_string(stamp) + ".gguf");
+        constexpr uint64_t kOff = 4096;
+        constexpr uint64_t kRows = 256;
+        constexpr uint32_t kRowBytes = 192;
+        std::vector<uint8_t> blob(static_cast<std::size_t>(kOff + kRows * kRowBytes), 0);
+        blob[0] = 'G'; blob[1] = 'G'; blob[2] = 'U'; blob[3] = 'F';
+        blob[4] = 3; // GGUF v3
+        for (uint64_t r = 0; r < kRows; ++r) {
+            for (int c = 0; c < 96; ++c) {
+                const uint16_t bf = static_cast<uint16_t>(0x3E00u + ((r * 131 + c * 17) & 0x03FFu)) ^
+                                    (((r + c) & 1) ? 0x8000u : 0u);
+                const std::size_t at = static_cast<std::size_t>(kOff + r * kRowBytes + c * 2);
+                blob[at] = static_cast<uint8_t>(bf & 0xFFu);
+                blob[at + 1] = static_cast<uint8_t>(bf >> 8);
+            }
+        }
+        {
+            std::ofstream ofs(tmp_ngram, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
+        }
+        EngramRows er;
+        std::string eerr;
+        const bool opened = er.open(tmp_ngram.string(), kOff, kRows, kRowBytes, eerr, false);
+        check(opened, "EngramRows open row_bytes=192");
+        if (opened) {
+            // Includes rows straddling 4 KiB boundaries (row 21 starts at 4032, crosses 4096!).
+            const int64_t ids[4][6] = {
+                {0, 21, 42, 63, 127, 255},
+                {21, 22, 85, 170, 1, 254},
+                {64, 65, 128, 129, 191, 192},
+                {7, 21, 99, 149, 213, 234},
+            };
+            std::vector<uint8_t> raw[4];
+            bool async_ok = true;
+            for (int s = 0; s < 4; ++s) {
+                raw[s].assign(6 * kRowBytes, 0);
+                async_ok &= er.prefetch_layer(s, ids[s], 6, raw[s].data(), eerr);
+            }
+            for (int s = 0; s < 4; ++s) async_ok &= er.wait_layer(s, eerr);
+            check(async_ok, "EngramRows prefetch/wait 4 slots row_bytes=192");
+            bool bytes_ok = true;
+            for (int s = 0; s < 4; ++s) {
+                for (int j = 0; j < 6; ++j) {
+                    const uint8_t* want = blob.data() + static_cast<std::size_t>(kOff + ids[s][j] * kRowBytes);
+                    const uint8_t* got = raw[s].data() + static_cast<std::size_t>(j) * kRowBytes;
+                    if (std::memcmp(want, got, kRowBytes) != 0) bytes_ok = false;
+                    float df_want[96], df_got[96];
+                    dequant_bf16_row(want, 96, df_want);
+                    dequant_bf16_row(got, 96, df_got);
+                    if (std::memcmp(df_want, df_got, sizeof(df_want)) != 0) bytes_ok = false;
+                }
+            }
+            check(bytes_ok, "EngramRows AsyncSsd row_bytes=192 + dequant_bf16_row bit-exact");
+            std::vector<uint8_t> gbuf(6 * kRowBytes, 0);
+            check(er.gather(ids[0], 6, gbuf.data(), eerr) && gbuf == raw[0], "EngramRows gather cache-hit row_bytes=192");
+            er.close();
+        }
+        std::error_code ec;
+        fs::remove(tmp_ngram, ec);
+    }
+
+    // Verify strict per-architecture tuning separation across all NVIDIA generations.
+    {
+        using namespace strata::hy4_flash;
+        const ArchTuning bw_big   = arch_tuning_for(120, 170, false, 96.0);
+        const ArchTuning bw_small = arch_tuning_for(120, 84,  false, 16.0);
+        const ArchTuning gb10     = arch_tuning_for(121, 48,  true,  128.0);
+        const ArchTuning hopper   = arch_tuning_for(90,  132, false, 80.0);
+        const ArchTuning ada      = arch_tuning_for(89,  128, false, 24.0);
+        const ArchTuning ampere   = arch_tuning_for(86,  48,  false, 16.0);
+        const ArchTuning turing   = arch_tuning_for(75,  68,  false, 11.0);
+        const ArchTuning volta    = arch_tuning_for(70,  80,  false, 32.0);
+        const ArchTuning pascal   = arch_tuning_for(61,  28,  false, 12.0);
+
+        check(bw_big.arch == GpuArch::BlackwellBig && bw_big.sm120_q1_0_specialized &&
+              bw_big.mmvq_q1_0_min_warps == 1536 && bw_big.sm120_q1_0_rows == 4, "arch BW_BIG Q1_0 profile");
+        check(bw_small.arch == GpuArch::BlackwellSmall && bw_small.sm120_q1_0_specialized &&
+              bw_small.mmvq_q1_0_min_warps == 768 && bw_small.mmvq_q1_0_min_warps != bw_big.mmvq_q1_0_min_warps,
+              "arch BW_SMALL != BW_BIG Q1_0 profile");
+        check(gb10.arch == GpuArch::Gb10 && gb10.unified_memory && !gb10.sm120_q1_0_specialized &&
+              gb10.mmvq_rows_q1_0 == 2 && gb10.mmvq_rows_q1_0 != bw_big.mmvq_rows_q1_0 &&
+              gb10.pgemm_q1_0_max_cfg == 1,
+              "arch GB10 UMA != BW_BIG/BW_SMALL Q1_0 profile");
+#if defined(STRATA_HY41_TEST_PGEMM)
+        check(own::sm120_device_supported(12, 0, false), "sm120_device_supported accepts discrete sm_120");
+        check(!own::sm120_device_supported(12, 1, true), "sm120_device_supported excludes GB10 sm_121 UMA");
+        check(!own::sm120_device_supported(12, 1, false), "sm120_device_supported excludes sm_121");
+        check(!own::sm120_device_supported(12, 0, true), "sm120_device_supported excludes integrated sm_120 UMA");
+        check(!own::sm120_device_supported(8, 9, false), "sm120_device_supported excludes Ada sm_89");
+        check(!own::sm120_device_supported(8, 6, false), "sm120_device_supported excludes Ampere sm_86");
+#endif
+        check(hopper.arch == GpuArch::Hopper && !hopper.sm120_q1_0_specialized &&
+              hopper.mmvq_q1_0_min_warps == 1280 && hopper.pgemm_q1_0_max_cfg == 2,
+              "arch HOPPER Q1_0 profile");
+        check(ada.arch == GpuArch::Ada && ada.mmvq_rows_q1_0 == 4 && ada.mmvq_q1_0_min_warps == 1280 && !ada.use_pdl,
+              "arch ADA Q1_0 profile");
+        check(ampere.arch == GpuArch::Ampere && ampere.mmvq_rows_q1_0 == 4 && ampere.mmvq_q1_0_min_warps == 512 &&
+              ampere.mmvq_q1_0_min_warps != ada.mmvq_q1_0_min_warps,
+              "arch AMPERE != ADA Q1_0 profile");
+        check(turing.arch == GpuArch::Turing && turing.mmvq_rows_q1_0 == 2 && !turing.pgemm_use_mma &&
+              turing.pgemm_q1_0_max_cfg == 1,
+              "arch TURING Q1_0 profile");
+        check(volta.arch == GpuArch::Volta && volta.mmvq_rows_q1_0 == 2 && volta.mmvq_q1_0_min_warps == 768 &&
+              !volta.pgemm_use_mma,
+              "arch VOLTA Q1_0 profile");
+        check(pascal.arch == GpuArch::Pascal && pascal.mmvq_rows_q1_0 == 1 && pascal.mmvq_q1_0_min_warps == 384 &&
+              pascal.pgemm_q1_0_max_cfg == 1,
+              "arch PASCAL Q1_0 profile");
+    }
+
 #if defined(STRATA_HY41_TEST_PGEMM)
     // Verify all 15 quantized formats in pgemm (MMA vs dp4a vs dense_gemm dequant_f32 reference).
     namespace pg = strata::hy4_flash::pgemm;
@@ -255,6 +425,7 @@ int main(int argc, char** argv) {
             {pg::kTypeIQ4_XS,  256, 136, "pg:IQ4_XS"},
             {pg::kTypeMXFP4,   32,  17,  "pg:MXFP4"},
             {pg::kTypeNVFP4,   64,  36,  "pg:NVFP4"},
+            {pg::kTypeQ1_0,    128, 18,  "pg:Q1_0"},
         };
         constexpr int M = 16, N = 8, K = 512;
         std::vector<float> h_x(N * K);
@@ -1033,12 +1204,267 @@ int main(int argc, char** argv) {
                 cudaFree(d_logits); cudaFree(d_bias); cudaFree(d_x); cudaFree(d_out_ref); cudaFree(d_out_ov); cudaFree(d_xq);
                 cudaFree(d_blobs); cudaFreeHost(h_blobs);
             }
+
+            // Dedicated Blackwell sm_120a/sm_121a Q1_0 kernel vs scalar CPU 0-ULP bit-exact parity.
+            if (own::sm120_q1_0_enabled()) {
+                cudaStream_t st_q1 = nullptr;
+                cudaStreamCreate(&st_q1);
+                bool q1_exact = true;
+                std::uint32_t q1_rng = 0x51A01041u;
+                auto q1_u8 = [&]() -> std::uint8_t {
+                    q1_rng = q1_rng * 1664525u + 1013904223u;
+                    return static_cast<std::uint8_t>(q1_rng >> 24);
+                };
+                for (int K : {128, 384, 1536}) {
+                    const int n_out = 64;
+                    const std::size_t rb = rows::row_bytes(rows::kTypeQ1_0, K);
+                    std::vector<std::uint8_t> hw(rb * n_out);
+                    for (auto& b : hw) b = q1_u8();
+                    const std::uint16_t scales[4] = {0x3000u, 0x3400u, 0xB800u, 0x3C00u};
+                    for (int r = 0; r < n_out; ++r) {
+                        for (int b = 0; b < K / 128; ++b) {
+                            std::uint8_t* p = hw.data() + std::size_t(r) * rb + std::size_t(b) * 18;
+                            const std::uint16_t sc = scales[(r + b) & 3];
+                            p[0] = static_cast<std::uint8_t>(sc & 0xFFu);
+                            p[1] = static_cast<std::uint8_t>(sc >> 8);
+                        }
+                    }
+                    void* dw = nullptr;
+                    cudaMalloc(&dw, hw.size());
+                    cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice);
+                    for (int ncols : {1, 2, 4, 8}) {
+                        std::vector<float> hx(std::size_t(ncols) * K);
+                        for (std::size_t i = 0; i < hx.size(); ++i) hx[i] = std::sin(0.07f * float(i + 1)) * 2.0f;
+                        float* dx = nullptr;
+                        void* dxq = nullptr;
+                        float* dy = nullptr;
+                        cudaMalloc(&dx, hx.size() * 4);
+                        cudaMalloc(&dxq, own::act_size(K, ncols));
+                        cudaMalloc(&dy, std::size_t(ncols) * n_out * 4);
+                        cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice);
+                        own::quantize_act(dx, dxq, K, ncols, st_q1);
+                        const bool ran = own::sm120_q1_0_mv(
+                            dw, 0, nullptr, 0, nullptr, dxq, 0, dy, nullptr,
+                            K, n_out, ncols, 1, 0, ncols, 0, 0, st_q1);
+                        cudaStreamSynchronize(st_q1);
+                        std::vector<float> gy(std::size_t(ncols) * n_out);
+                        cudaMemcpy(gy.data(), dy, gy.size() * 4, cudaMemcpyDeviceToHost);
+
+                        const auto& sk = rows::scalar_kernels();
+                        std::vector<std::vector<own::ActBlock>> act(ncols, std::vector<own::ActBlock>(K / 32));
+                        std::vector<const void*> ap(ncols);
+                        std::vector<std::vector<float>> cy(ncols, std::vector<float>(n_out));
+                        std::vector<float*> op(ncols);
+                        for (int c = 0; c < ncols; ++c) {
+                            sk.quant(hx.data() + std::size_t(c) * K, K, act[c].data());
+                            ap[c] = act[c].data();
+                            op[c] = cy[c].data();
+                        }
+                        sk.for_type(rows::kTypeQ1_0)(hw.data(), rb, K, ap.data(), ncols, 0, n_out, op.data());
+                        if (!ran) q1_exact = false;
+                        for (int c = 0; c < ncols; ++c)
+                            if (std::memcmp(cy[c].data(), gy.data() + std::size_t(c) * n_out, n_out * 4) != 0)
+                                q1_exact = false;
+                        cudaFree(dx); cudaFree(dxq); cudaFree(dy);
+                    }
+                    cudaFree(dw);
+                }
+                cudaStreamDestroy(st_q1);
+                check(q1_exact, "sm120_q1_0_mv 0-ULP bit-exact vs CPU scalar across K={128,384,1536} ncols={1,2,4,8}");
+            }
+
+            // Verify sm120_bf16_gemv M=1 vs M=4 vs M=8 0-ULP bit-exactness on Hy4.1 BF16 shapes
+            // (prevents M=1 vs M=4 plain split mismatch breaking DFly2.1 lossless verify parity).
+            if (own::sm120_dense_enabled()) {
+                cudaStream_t st_bf = nullptr;
+                cudaStreamCreate(&st_bf);
+                bool bf_exact = true;
+                for (const std::pair<int, int>& sh : {std::pair<int, int>{3072, 1024}, std::pair<int, int>{3072, 1536}}) {
+                    const int K = sh.first, N = sh.second;
+                    std::vector<std::uint16_t> hw(static_cast<std::size_t>(N) * K);
+                    std::uint32_t rng = static_cast<std::uint32_t>(K * 31 + N * 7);
+                    for (auto& v : hw) {
+                        rng = rng * 1664525u + 1013904223u;
+                        const float f = (static_cast<int>(rng >> 16) - 32768) / 32768.0f;
+                        std::uint32_t u = 0;
+                        std::memcpy(&u, &f, 4);
+                        v = static_cast<std::uint16_t>(u >> 16);
+                    }
+                    std::vector<float> hx(static_cast<std::size_t>(8) * K);
+                    for (std::size_t i = 0; i < hx.size(); ++i) hx[i] = std::sin(0.017f * float(i + 1));
+                    std::uint16_t* dw = nullptr;
+                    float *dx = nullptr, *dy1 = nullptr, *dy4 = nullptr, *dy8 = nullptr;
+                    cudaMalloc(&dw, hw.size() * 2);
+                    cudaMalloc(&dx, hx.size() * 4);
+                    cudaMalloc(&dy1, static_cast<std::size_t>(N) * 4);
+                    cudaMalloc(&dy4, static_cast<std::size_t>(4) * N * 4);
+                    cudaMalloc(&dy8, static_cast<std::size_t>(8) * N * 4);
+                    cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
+                    cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice);
+                    const bool ok1 = own::sm120_bf16_gemv(dx, dw, dy1, K, N, 1, st_bf);
+                    const bool ok4 = own::sm120_bf16_gemv(dx, dw, dy4, K, N, 4, st_bf);
+                    const bool ok8 = own::sm120_bf16_gemv(dx, dw, dy8, K, N, 8, st_bf);
+                    cudaStreamSynchronize(st_bf);
+                    std::vector<float> y1(N), y4(N), y8(N);
+                    cudaMemcpy(y1.data(), dy1, static_cast<std::size_t>(N) * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(y4.data(), dy4, static_cast<std::size_t>(N) * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(y8.data(), dy8, static_cast<std::size_t>(N) * 4, cudaMemcpyDeviceToHost);
+                    if (!ok1 || !ok4 || !ok8 ||
+                        std::memcmp(y1.data(), y4.data(), static_cast<std::size_t>(N) * 4) != 0 ||
+                        std::memcmp(y1.data(), y8.data(), static_cast<std::size_t>(N) * 4) != 0)
+                        bf_exact = false;
+                    cudaFree(dw); cudaFree(dx); cudaFree(dy1); cudaFree(dy4); cudaFree(dy8);
+                }
+                cudaStreamDestroy(st_bf);
+                check(bf_exact, "sm120_bf16_gemv M=1 vs M=4 vs M=8 0-ULP bit-exact on Hy4.1 shapes (3072x1024, 3072x1536)");
+            }
+        }
+
+        // Verify compact GSQ-RCO DFly2.1 v2 GGUF with all optional/shape-inferable metadata omitted,
+        // I32 scalar/array types, compact dfly_correction_* tensor names, and BF16 matrices.
+        {
+            namespace fs = std::filesystem;
+            using namespace strata::hy4_flash;
+            const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+            const fs::path tmp_ok = fs::temp_directory_path() / ("strata_dfly_compact_ok_" + std::to_string(stamp) + ".gguf");
+            const fs::path tmp_bad = fs::temp_directory_path() / ("strata_dfly_compact_bad_" + std::to_string(stamp) + ".gguf");
+
+            auto write_compact_dfly = [](const fs::path& p, bool inject_non_causal) {
+                std::vector<uint8_t> out;
+                auto pu8 = [&](uint8_t v) { out.push_back(v); };
+                auto pu32 = [&](uint32_t v) {
+                    for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
+                };
+                auto pi32 = [&](int32_t v) { pu32(static_cast<uint32_t>(v)); };
+                auto pu64 = [&](uint64_t v) {
+                    for (int i = 0; i < 8; ++i) out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
+                };
+                auto pstr = [&](const std::string& s) {
+                    pu64(s.size());
+                    out.insert(out.end(), s.begin(), s.end());
+                };
+                struct TSpec { std::string name; uint32_t type; std::vector<uint64_t> shape; };
+                constexpr uint64_t E = 64, FF = 64, H = 2, QL = 32, KVL = 32, NR = 16, KMLA = 48, VMLA = 32;
+                constexpr uint64_t NC = 64, LCR = 32, LCS = 7, V = 64;
+                std::vector<TSpec> ts;
+                for (int i = 0; i < 5; ++i) {
+                    const std::string b = "blk." + std::to_string(i) + ".";
+                    ts.push_back({b + "attn_norm.weight", 0, {E}});
+                    ts.push_back({b + "attn_q_a.weight", 30, {E, QL}});
+                    ts.push_back({b + "attn_q_a_norm.weight", 0, {QL}});
+                    ts.push_back({b + "attn_q_b.weight", 30, {QL, H * KMLA}});
+                    ts.push_back({b + "attn_kv_a_mqa.weight", 30, {E, KVL + NR}});
+                    ts.push_back({b + "attn_kv_a_norm.weight", 0, {KVL}});
+                    ts.push_back({b + "attn_k_b.weight", 30, {KMLA - NR, KVL, H}});
+                    ts.push_back({b + "attn_v_b.weight", 30, {KVL, VMLA, H}});
+                    ts.push_back({b + "attn_sinks.weight", 0, {H}});
+                    ts.push_back({b + "attn_gate.weight", 30, {E, H * VMLA}});
+                    ts.push_back({b + "attn_output.weight", 30, {H * VMLA, E}});
+                    ts.push_back({b + "post_attention_norm.weight", 0, {E}});
+                    ts.push_back({b + "ffn_norm.weight", 0, {E}});
+                    ts.push_back({b + "ffn_gate.weight", 30, {E, FF}});
+                    ts.push_back({b + "ffn_up.weight", 30, {E, FF}});
+                    ts.push_back({b + "ffn_down.weight", 30, {FF, E}});
+                }
+                ts.push_back({"output_norm.weight", 0, {E}});
+                ts.push_back({"dfly_fusion_enorm.weight", 0, {E}});
+                ts.push_back({"dfly_fusion_hnorm.weight", 0, {E}});
+                ts.push_back({"dfly_fusion_eh.weight", 30, {2 * E, E}});
+                ts.push_back({"dfly_fusion_gate.weight", 0, {E}});
+                ts.push_back({"dfly_fusion_gate1.weight", 0, {E}});
+                ts.push_back({"dfly_fusion_gate2.weight", 0, {E}});
+                ts.push_back({"dfly_correction_hnorm.weight", 0, {E}});
+                ts.push_back({"dfly_correction_enorm.weight", 0, {E}});
+                ts.push_back({"dfly_correction_gate.weight", 30, {2 * E, NC}});
+                ts.push_back({"dfly_correction_up.weight", 30, {2 * E, NC}});
+                ts.push_back({"dfly_correction_down.weight", 30, {NC, LCR}});
+                ts.push_back({"dfly_correction_out.weight", 30, {LCR, V}});
+                ts.push_back({"dfly_correction_scale.weight", 0, {LCS}});
+                ts.push_back({"dfly_confidence.weight", 0, {E + LCR}});
+                ts.push_back({"dfly_confidence.bias", 0, {1}});
+
+                out.insert(out.end(), {'G', 'G', 'U', 'F'});
+                pu32(3);
+                pu64(ts.size());
+                pu64(inject_non_causal ? 5u : 4u);
+
+                // Minimal KVs only: omit logit_correction_rank, target_index_layers, tokenizer.ggml.tokens,
+                // attention.causal, has_confidence_head, mtp_fusion, rope_layout, and all shape-inferable dims!
+                pstr("general.architecture"); pu32(8); pstr("hy_v4_next_dfly");
+                pstr("hy_v4_next_dfly.schema_version"); pu32(5); pi32(2);  // I32
+                pstr("tokenizer.ggml.mask_token_id"); pu32(5); pi32(3);    // I32
+                pstr("hy_v4_next_dfly.target_kv_layers"); pu32(9); pu32(5); pu64(5);  // ARR[I32]
+                for (int32_t l : {25, 29, 33, 37, 41}) pi32(l);
+                if (inject_non_causal) {
+                    pstr("hy_v4_next_dfly.attention.causal"); pu32(7); pu8(0);
+                }
+
+                uint64_t off = 0;
+                for (const auto& t : ts) {
+                    pstr(t.name);
+                    pu32(static_cast<uint32_t>(t.shape.size()));
+                    uint64_t elems = 1;
+                    for (uint64_t d : t.shape) { pu64(d); elems *= d; }
+                    pu32(t.type);
+                    pu64(off);
+                    const uint64_t nb = elems * (t.type == 0 ? 4ull : 2ull);
+                    off = (off + nb + 31ull) & ~31ull;
+                }
+                while ((out.size() & 31u) != 0) out.push_back(0);
+                out.resize(out.size() + static_cast<std::size_t>(off), 0);
+                std::ofstream ofs(p, std::ios::binary);
+                ofs.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+            };
+
+            write_compact_dfly(tmp_ok, false);
+            write_compact_dfly(tmp_bad, true);
+
+            Geometry g{};
+            g.block_count = 42;
+            g.trunk_blocks = 42;
+            g.n_mtp_blocks = 0;
+            g.hidden_dim = 64;
+            g.q_lora_rank = 32;
+            g.kv_lora_rank = 32;
+            g.rope_dim = 16;
+            g.qk_head_dim = 48;
+            g.v_head_dim = 32;
+            g.idx_top_k = 64;
+            g.idx_kpool = 4;
+            g.idx_select_tail = true;
+            g.rope_theta_sparse = 10000.0f;
+            g.rms_norm_eps = 1e-5f;
+            g.vocab_size = 64;
+            g.layers.resize(42);
+            for (int l : {25, 29, 33, 37, 41}) {
+                g.layers[l].block_id = l;
+                g.layers[l].attention = Attention::Sparse;
+                g.layers[l].has_indexer = true;
+                g.layers[l].n_heads = 2;
+            }
+
+            DflyDrafter d_ok;
+            std::string derr;
+            const bool loaded = d_ok.load(tmp_ok.string(), g, derr);
+            if (!loaded) std::fprintf(stderr, "compact dfly load err: %s\n", derr.c_str());
+            check(loaded && d_ok.loaded() && d_ok.schema_version() == 2 && d_ok.max_drafts() == 7 &&
+                  d_ok.mask_id() == 3 && d_ok.vocab() == 64,
+                  "DflyDrafter::load accepts minimal compact GSQ-RCO v2 GGUF (omitted optional KVs, I32 scalars/arrays, BF16)");
+
+            DflyDrafter d_bad;
+            std::string berr;
+            check(!d_bad.load(tmp_bad.string(), g, berr) && !berr.empty(),
+                  "DflyDrafter::load still rejects explicit attention.causal=false");
+
+            std::error_code ec;
+            fs::remove(tmp_ok, ec);
+            fs::remove(tmp_bad, ec);
         }
     }
 #endif
 
     if (fails == 0) {
-        std::printf("hy41_unit_test: PASS (14 own_rows + IQ4_NL + F8_E4M3 + 15 pgemm/dense_gemm + elastic VMM + kv-resident + Y2 + S9 + G5 + V4/V5 + X2/X3 + sm120)\n");
+        std::printf("hy41_unit_test: PASS (15 own_rows + Q1_0 + IQ4_NL + F8_E4M3/BF16/F16 Engram + AsyncSsd-192B + per-arch tuning + 16 pgemm/dense_gemm + elastic VMM + kv-resident + Y2 + S9 + G5 + V4/V5 + X2/X3 + sm120)\n");
         return 0;
     }
     std::printf("hy41_unit_test: FAIL (%d error(s))\n", fails);

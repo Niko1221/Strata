@@ -50,6 +50,7 @@ constexpr int kTypeIQ4_XS = 23;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeMXFP4 = 39;
 constexpr int kTypeNVFP4 = 40;
+constexpr int kTypeQ1_0 = 41;
 
 /// Bytes of one decode-image column of `n_in` values (n_in a multiple of 32): see the layout above.
 constexpr std::size_t act_row_size(int n_in) { return (std::size_t) n_in + 2 * (((std::size_t) n_in / 8 + 15) / 16 * 16); }

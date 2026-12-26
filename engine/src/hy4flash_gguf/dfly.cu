@@ -7,6 +7,7 @@
 #include "strata/hy4flash_gguf/geometry.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/hy4flash_gguf/mat.hpp"
+#include "strata/hy4flash_gguf/model_file.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
@@ -44,6 +45,13 @@ unsigned blocks_for(long long n) {
 __global__ void gate_add_k(float* x, const float* d, const float* g, int n) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
         x[i] = __fadd_rn(x[i], __fmul_rn(d[i], g[i]));
+}
+
+/// In-place SwiGLU for BF16 FFN/correction down-projections: gate[i] = silu(gate[i]) * up[i].
+__global__ void swiglu_inplace_k(float* gate, const float* up, long long n) {
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (long long) gridDim.x * blockDim.x)
+        gate[i] = __fmul_rn(own::own_silu(gate[i]), up[i]);
 }
 
 /// Scale rank-128 logit-correction vector in place by slot_scale[slot_idx] BEFORE out_proj & confidence_head.
@@ -883,6 +891,16 @@ const char* kGlobalNamesV2[] = {
     dfly_schema::kV2LcOut, dfly_schema::kV2LcSlotScale,
     dfly_schema::kV2ConfWeight, dfly_schema::kV2ConfBias,
 };
+// Compact DFly2.1 v2 naming (dfly-Q8_0.gguf / dfly-BF16.gguf): dfly_correction_* + dfly_correction_scale.weight.
+const char* kGlobalNamesV2Compact[] = {
+    "output_norm.weight",
+    "dfly_fusion_enorm.weight", "dfly_fusion_hnorm.weight", "dfly_fusion_eh.weight",
+    "dfly_fusion_gate.weight", "dfly_fusion_gate1.weight", "dfly_fusion_gate2.weight",
+    "dfly_correction_hnorm.weight", "dfly_correction_enorm.weight",
+    "dfly_correction_gate.weight", "dfly_correction_up.weight", "dfly_correction_down.weight",
+    "dfly_correction_out.weight", "dfly_correction_scale.weight",
+    "dfly_confidence.weight", "dfly_confidence.bias",
+};
 
 struct Expect {
     std::string name;
@@ -1079,31 +1097,79 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
         const auto key = [&](const std::string& k) { return f.get(k); };
         const std::string A = "hy_v4_next_dfly.";
         std::vector<std::string> bad;
-        const auto u = [&](const std::string& k, MetaType want = MetaType::U32) -> uint64_t {
+        const auto is_int_type = [](MetaType t) {
+            return t == MetaType::U32 || t == MetaType::I32 ||
+                   t == MetaType::U64 || t == MetaType::I64 ||
+                   t == MetaType::U16 || t == MetaType::I16 ||
+                   t == MetaType::U8  || t == MetaType::I8;
+        };
+        const auto is_signed_int = [](MetaType t) {
+            return t == MetaType::I32 || t == MetaType::I64 ||
+                   t == MetaType::I16 || t == MetaType::I8;
+        };
+        const auto u_req = [&](const std::string& k) -> uint64_t {
             const strata::MetaValue* v = key(k);
             if (v == nullptr) { bad.push_back("missing key " + k); return 0; }
-            if (v->type != want) { bad.push_back("key " + k + " has the wrong type"); return 0; }
+            if (!is_int_type(v->type)) { bad.push_back("key " + k + " has the wrong type"); return 0; }
+            if (is_signed_int(v->type) && static_cast<int64_t>(v->u) < 0) {
+                bad.push_back("key " + k + " is negative");
+                return 0;
+            }
             return v->u;
         };
-        const auto fl = [&](const std::string& k) -> float {
+        const auto u_opt = [&](const std::string& k, uint64_t fallback) -> uint64_t {
             const strata::MetaValue* v = key(k);
-            if (v == nullptr || v->type != MetaType::F32) { bad.push_back("missing or non-f32 key " + k); return 0.f; }
+            if (v == nullptr) return fallback;
+            if (!is_int_type(v->type)) { bad.push_back("key " + k + " has the wrong type"); return 0; }
+            if (is_signed_int(v->type) && static_cast<int64_t>(v->u) < 0) {
+                bad.push_back("key " + k + " is negative");
+                return 0;
+            }
+            return v->u;
+        };
+        const auto bool_opt = [&](const std::string& k, bool fallback) -> bool {
+            const strata::MetaValue* v = key(k);
+            if (v == nullptr) return fallback;
+            if (v->type == MetaType::BOOL || is_int_type(v->type)) return v->u != 0;
+            bad.push_back("key " + k + " has the wrong type");
+            return false;
+        };
+        const auto fl_opt = [&](const std::string& k, float fallback) -> float {
+            const strata::MetaValue* v = key(k);
+            if (v == nullptr) return fallback;
+            if (v->type != MetaType::F32 && v->type != MetaType::F64) {
+                bad.push_back("non-float key " + k);
+                return 0.f;
+            }
             return (float) v->f;
         };
-        const auto str = [&](const std::string& k) -> std::string {
+        const auto str_opt = [&](const std::string& k, const std::string& fallback) -> std::string {
             const strata::MetaValue* v = key(k);
-            if (v == nullptr || v->type != MetaType::STRING) { bad.push_back("missing or non-string key " + k); return ""; }
+            if (v == nullptr) return fallback;
+            if (v->type != MetaType::STRING) { bad.push_back("non-string key " + k); return ""; }
             return v->s;
         };
-        const auto arr = [&](const std::string& k) -> std::vector<uint64_t> {
+        const auto arr_opt = [&](const std::string& k, const std::vector<uint64_t>& fallback) -> std::vector<uint64_t> {
             const strata::MetaValue* v = key(k);
+            if (v == nullptr) return fallback;
             std::vector<uint64_t> r;
-            if (v == nullptr || v->type != MetaType::ARRAY || v->elem != MetaType::U32 || v->count != v->items.size()) {
-                bad.push_back("missing or non-u32-array key " + k);
+            const bool int_elem = is_int_type(v->elem);
+            if (v->type != MetaType::ARRAY || !int_elem || v->count != v->items.size()) {
+                bad.push_back("non-int-array key " + k);
                 return r;
             }
-            for (const auto& it : v->items) r.push_back(it.u);
+            for (const auto& it : v->items) {
+                if (is_signed_int(v->elem) && static_cast<int64_t>(it.u) < 0) {
+                    bad.push_back("negative entry in " + k);
+                    return r;
+                }
+                r.push_back(it.u);
+            }
             return r;
+        };
+        const auto shape_dim = [&](const std::string& name, std::size_t idx, uint64_t def) -> uint64_t {
+            const strata::TensorInfo* t = f.find(name);
+            return (t != nullptr && idx < t->shape.size() && t->shape[idx] > 0) ? t->shape[idx] : def;
         };
         {
             const strata::MetaValue* arch = key("general.architecture");
@@ -1112,29 +1178,63 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
                 return false;
             }
         }
-        const uint64_t schema = u(A + "schema_version"), block_size = u(A + "block_size"),
-                       n_layer = u(A + "block_count"), n_embd = u(A + "embedding_length"),
-                       n_ff = u(A + "feed_forward_length"), n_head = u(A + "attention.head_count"),
-                       n_head_kv = u(A + "attention.head_count_kv"), q_lora = u(A + "attention.q_lora_rank"),
-                       kv_lora = u(A + "attention.kv_lora_rank"), key_len = u(A + "attention.key_length"),
-                       val_len = u(A + "attention.value_length"), k_mla = u(A + "attention.key_length_mla"),
-                       v_mla = u(A + "attention.value_length_mla"), n_rot = u(A + "rope.dimension_count"),
-                       top_k = u(A + "target_index_top_k"),
-                       mask = u("tokenizer.ggml.mask_token_id");
+        const uint64_t schema = u_req(A + "schema_version");
         const bool is_v2 = (schema == dfly_schema::kSchemaV2_Dfly21);
-        const uint64_t n_corr = is_v2 ? u(A + "logit_correction_length") : u(A + "hidden_correction_length");
-        const uint64_t lc_rank = is_v2 ? u(A + "logit_correction_rank") : 0;
-        const uint64_t lc_slots = is_v2 ? u(A + "logit_correction_num_slots") : 0;
-        const bool causal = u(A + "attention.causal", MetaType::BOOL) != 0;
-        const bool has_conf = u(A + "has_confidence_head", MetaType::BOOL) != 0;
-        const bool has_lc = is_v2 ? (u(A + "has_logit_correction", MetaType::BOOL) != 0) : false;
-        const bool conf_with_lc = is_v2 ? (u(A + "confidence_head_with_lc", MetaType::BOOL) != 0) : false;
-        const strata::MetaValue* sfa_mv = key(A + "sample_from_anchor");
-        const bool sample_from_anchor = (sfa_mv != nullptr && sfa_mv->type == MetaType::BOOL) ? (sfa_mv->u != 0) : false;
-        const float rope_base = fl(A + "rope.freq_base"), eps = fl(A + "attention.layer_norm_rms_epsilon");
-        const std::string fusion = str(A + "mtp_fusion"), rope_layout = str(A + "rope_layout");
-        const std::vector<uint64_t> kv_layers = arr(A + "target_kv_layers"),
-                                    ix_layers = arr(A + "target_index_layers");
+        const bool compact_v2 = is_v2 && f.find("dfly_correction_out.weight") != nullptr &&
+                                f.find(dfly_schema::kV2LcOut) == nullptr;
+        const char* const* gnames = is_v2 ? (compact_v2 ? kGlobalNamesV2Compact : kGlobalNamesV2) : kGlobalNamesV1;
+
+        const uint64_t def_heads = g.layers.size() > 25 ? (uint64_t) g.layers[25].n_heads : 32u;
+        const uint64_t block_size = u_opt(A + "block_size", is_v2 ? (uint64_t) dfly_schema::kDfly21BlockSize : 6u);
+        const uint64_t n_layer = u_opt(A + "block_count", (uint64_t) dfly_schema::kDfly21Layers);
+        const uint64_t n_embd = u_opt(A + "embedding_length", shape_dim("output_norm.weight", 0, (uint64_t) g.hidden_dim));
+        const uint64_t n_ff = u_opt(A + "feed_forward_length", shape_dim("blk.0.ffn_gate.weight", 1, 9216u));
+        const uint64_t n_head = u_opt(A + "attention.head_count", shape_dim("blk.0.attn_sinks.weight", 0, def_heads));
+        const uint64_t n_head_kv = u_opt(A + "attention.head_count_kv", 1u);
+        const uint64_t q_lora = u_opt(A + "attention.q_lora_rank",
+                                      shape_dim("blk.0.attn_q_a.weight", 1, (uint64_t) g.q_lora_rank));
+        const uint64_t kv_lora = u_opt(A + "attention.kv_lora_rank",
+                                       shape_dim("blk.0.attn_kv_a_norm.weight", 0, (uint64_t) g.kv_lora_rank));
+        const uint64_t n_rot = u_opt(A + "rope.dimension_count", (uint64_t) g.rope_dim);
+        const uint64_t key_len = u_opt(A + "attention.key_length",
+                                       shape_dim("blk.0.attn_kv_a_mqa.weight", 1, kv_lora + n_rot));
+        const uint64_t val_len = u_opt(A + "attention.value_length", kv_lora);
+        const uint64_t def_nope = shape_dim("blk.0.attn_k_b.weight", 0,
+                                            g.qk_head_dim > g.rope_dim ? (uint64_t) (g.qk_head_dim - g.rope_dim) : 192u);
+        const uint64_t k_mla = u_opt(A + "attention.key_length_mla", def_nope + n_rot);
+        const uint64_t v_mla = u_opt(A + "attention.value_length_mla",
+                                     shape_dim("blk.0.attn_v_b.weight", 1, (uint64_t) g.v_head_dim));
+        const uint64_t top_k = u_opt(A + "target_index_top_k", (uint64_t) g.idx_top_k);
+        const uint64_t mask = u_opt("tokenizer.ggml.mask_token_id", (uint64_t) dfly_schema::kDfly21MaskTokenId);
+
+        const uint64_t infer_lc_rank = is_v2
+            ? shape_dim(gnames[G_LC_OUT], 0, shape_dim(gnames[G_C_DOWN], 1, 0u))
+            : 0u;
+        const uint64_t infer_corr = shape_dim(gnames[G_C_GATE], 1, 0u);
+        const uint64_t infer_slots = is_v2
+            ? shape_dim(gnames[G_LC_SLOT_SCALE], 0, block_size >= 2 ? block_size - 1 : 0u)
+            : 0u;
+        const uint64_t lc_rank = is_v2 ? u_opt(A + "logit_correction_rank", infer_lc_rank) : 0u;
+        const uint64_t n_corr = is_v2
+            ? u_opt(A + "logit_correction_length", infer_corr)
+            : u_opt(A + "hidden_correction_length", infer_corr);
+        const uint64_t lc_slots = is_v2 ? u_opt(A + "logit_correction_num_slots", infer_slots) : 0u;
+        const bool causal = bool_opt(A + "attention.causal", true);
+        const bool infer_has_conf = f.find(gnames[G_CONF_W]) != nullptr && f.find(gnames[G_CONF_B]) != nullptr;
+        const bool has_conf = bool_opt(A + "has_confidence_head", infer_has_conf);
+        const bool infer_has_lc = is_v2 && (f.find(gnames[G_LC_OUT]) != nullptr) && lc_rank > 0;
+        const bool has_lc = is_v2 ? bool_opt(A + "has_logit_correction", infer_has_lc) : false;
+        const bool infer_conf_lc = (shape_dim(gnames[G_CONF_W], 0, 0u) == n_embd + lc_rank);
+        const bool conf_with_lc = is_v2 ? bool_opt(A + "confidence_head_with_lc", infer_conf_lc) : false;
+        const bool sample_from_anchor = bool_opt(A + "sample_from_anchor", is_v2);
+        const float rope_base = fl_opt(A + "rope.freq_base", g.rope_theta_sparse);
+        const float eps = fl_opt(A + "attention.layer_norm_rms_epsilon",
+                                 g.rms_norm_eps > 0.f ? g.rms_norm_eps : 1e-5f);
+        const std::string fusion = str_opt(A + "mtp_fusion", is_v2 ? "fuse012" : "slot0");
+        const std::string rope_layout = str_opt(A + "rope_layout", "norm_adjacent");
+        const std::vector<uint64_t> default_layers = {25, 29, 33, 37, 41};
+        const std::vector<uint64_t> kv_layers = arr_opt(A + "target_kv_layers", default_layers);
+        const std::vector<uint64_t> ix_layers = arr_opt(A + "target_index_layers", kv_layers);
         const strata::MetaValue* toks = key("tokenizer.ggml.tokens");
         if (!bad.empty()) { err = P + bad.front(); return false; }
 
@@ -1174,8 +1274,10 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
         need(g.idx_kpool == 4 && g.idx_select_tail, "the target's indexer must have kpool 4 and the forced tail");
         need(rope_base == g.rope_theta_sparse, "rope.freq_base differs from the target's sparse layers");
         need(mask < (uint64_t) g.vocab_size, "mask_token_id outside the target vocab");
-        need(toks != nullptr && toks->type == MetaType::ARRAY && toks->count == (uint64_t) g.vocab_size,
-             "tokenizer.ggml.tokens count differs from the target vocab");
+        if (toks != nullptr) {
+            need(toks->type == MetaType::ARRAY && toks->count == (uint64_t) g.vocab_size,
+                 "tokenizer.ggml.tokens count differs from the target vocab");
+        }
         for (uint64_t l : kv_layers) {
             if ((int) l >= n_trunk) { need(false, "target layer " + std::to_string(l) + " is not a trunk block"); continue; }
             const LayerSpec& ls = g.layers[(std::size_t) l];
@@ -1205,7 +1307,6 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
 
         // ---- tensors: 92 (schema v1 DFly2.0) or 96 (schema v2 DFly2.1)
         const uint64_t E = n_embd, H = n_head, V = (uint64_t) g.vocab_size;
-        const char* const* gnames = is_v2 ? kGlobalNamesV2 : kGlobalNamesV1;
         // Matrix type may be Q8_0 (type 8) or BF16 (type 30); -1 in Expect means Q8_0 or BF16.
         constexpr int kMatType = -1;
         std::vector<Expect> want;
@@ -1282,7 +1383,7 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
                 err = P + x.name + " has shape " + shape_str(t->shape) + ", expected " + shape_str(x.shape);
                 return false;
             }
-            const uint64_t bytes = tensor_payload_bytes(*t);
+            const uint64_t bytes = hy4_tensor_payload_bytes(*t);
             if (bytes == 0 || t->offset + bytes + f.data_start() > f.file_size()) {
                 err = P + x.name + " lies outside the file";
                 return false;
@@ -1300,7 +1401,7 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
         for (const Expect& x : want) {
             const strata::TensorInfo* t = f.find(x.name);
             char* dst = (char*) m.arena + offset[x.name];
-            if (cudaMemcpy(dst, f.tensor_data(*t), (std::size_t) tensor_payload_bytes(*t), cudaMemcpyHostToDevice) !=
+            if (cudaMemcpy(dst, f.tensor_data(*t), (std::size_t) hy4_tensor_payload_bytes(*t), cudaMemcpyHostToDevice) !=
                 cudaSuccess) {
                 cudaGetLastError();
                 err = P + "upload of " + x.name + " failed";
@@ -1381,7 +1482,7 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
                                                      m.layer[i][L_K_B].type, m.layer[i][L_V_B].type);
     {
         int elems = 0, bytes = 0;
-        if (!strata::block_geometry((uint32_t) tw.token_embd_type, elems, bytes) || elems <= 0 ||
+        if (!hy4_block_geometry((uint32_t) tw.token_embd_type, elems, bytes) || elems <= 0 ||
             m.n_embd % elems != 0) {
             err = "dfly bind: no row size for the target's token_embd type " + std::to_string(tw.token_embd_type);
             return false;
@@ -1686,7 +1787,8 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
             const Wt* L = layer[i];
             const int blk = layers[(std::size_t) i];
             if (!can_fused_norm) norm_q8(x, (const float*) L[L_ATTN_NORM].p, u, u_q8, w, n);
-            const MatIn u_in = mat_q8_only(u_q8, n);
+            MatIn u_in = mat_q8_only(u_q8, n);
+            u_in.f32 = u;
             struct GateJoinGuard {
                 cudaStream_t main_s;
                 cudaStream_t aux_s;
@@ -1758,14 +1860,22 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                 kernels::add_inplace(x, attn_out, (int64_t) w * n, s);
                 norm_q8(x, (const float*) L[L_FFN_NORM].p, t, t_q8, w, n);
             }
-            if (L[L_FFN_GATE].type != L[L_FFN_UP].type ||
+            if (L[L_FFN_GATE].type == kBF16 || L[L_FFN_UP].type == kBF16) {
+                mat_1(L[L_FFN_GATE], t, t_q8, gate, n, n_ff, w);
+                mat_1(L[L_FFN_UP], t, t_q8, up, n, n_ff, w);
+            } else if (L[L_FFN_GATE].type != L[L_FFN_UP].type ||
                 !own::mmvq_pair(L[L_FFN_GATE].type, L[L_FFN_GATE].p, L[L_FFN_UP].p, t_q8, gate, up, n, n_ff,
                                 w, s)) {
                 own::mmvq(L[L_FFN_GATE].type, L[L_FFN_GATE].p, t_q8, gate, n, n_ff, w, s);
                 own::mmvq(L[L_FFN_UP].type, L[L_FFN_UP].p, t_q8, up, n, n_ff, w, s);
             }
-            own::swiglu_quantize_act(gate, up, ff_q8, n_ff, w, s);
-            own::mmvq(L[L_FFN_DOWN].type, L[L_FFN_DOWN].p, ff_q8, ffn_out, n_ff, n, w, s);
+            if (L[L_FFN_DOWN].type == kBF16) {
+                swiglu_inplace_k<<<blocks_for((long long) w * n_ff), kThreads, 0, s>>>(gate, up, (long long) w * n_ff);
+                own::bf16_gemv_cols(gate, static_cast<const uint16_t*>(L[L_FFN_DOWN].p), ffn_out, n_ff, n, w, s);
+            } else {
+                own::swiglu_quantize_act(gate, up, ff_q8, n_ff, w, s);
+                own::mmvq(L[L_FFN_DOWN].type, L[L_FFN_DOWN].p, ff_q8, ffn_out, n_ff, n, w, s);
+            }
             if (can_fused_norm) {
                 if (i < 4) {
                     add_rms_norm_and_quant_k<<<(unsigned) w, rms_threads, rms_smem, s>>>(
@@ -1843,6 +1953,8 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                         const std::size_t down_smem = (std::size_t) n_corr + (std::size_t) (n_corr / 32) * 4u;
                         fused_quant_lc_down_k<<<(unsigned) ((lc_rank + 3) / 4), 128, down_smem, s>>>(
                             cg, static_cast<const char*>(glob[G_C_DOWN].p), slot_lc, n_corr, lc_rank);
+                    } else if (glob[G_C_DOWN].type == kBF16) {
+                        own::bf16_gemv_cols(cg, static_cast<const uint16_t*>(glob[G_C_DOWN].p), slot_lc, n_corr, lc_rank, 1, s);
                     } else {
                         own::quantize_act(cg, cff_q8, n_corr, 1, s);
                         own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, slot_lc, n_corr, lc_rank, 1, s);
@@ -1866,8 +1978,13 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                         mat_1(glob[G_C_GATE], c_in, c_q8, cg, 2 * n, n_corr, 1);
                         mat_1(glob[G_C_UP], c_in, c_q8, cu, 2 * n, n_corr, 1);
                     }
-                    own::swiglu_quantize_act(cg, cu, cff_q8, n_corr, 1, s);
-                    own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, slot_lc, n_corr, lc_rank, 1, s);
+                    if (glob[G_C_DOWN].type == kBF16) {
+                        swiglu_inplace_k<<<blocks_for(n_corr), kThreads, 0, s>>>(cg, cu, n_corr);
+                        own::bf16_gemv_cols(cg, static_cast<const uint16_t*>(glob[G_C_DOWN].p), slot_lc, n_corr, lc_rank, 1, s);
+                    } else {
+                        own::swiglu_quantize_act(cg, cu, cff_q8, n_corr, 1, s);
+                        own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, slot_lc, n_corr, lc_rank, 1, s);
+                    }
                 }
                 if (fast_lc_out) {
                     fused_lc_out_argmax_nonfinite_k<<<(unsigned) lc_out_nb, kThreads, 0, s>>>(
@@ -1910,8 +2027,13 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                     mat_1(glob[G_C_GATE], c_in, c_q8, cg, 2 * n, n_corr, 1);
                     mat_1(glob[G_C_UP], c_in, c_q8, cu, 2 * n, n_corr, 1);
                 }
-                own::swiglu_quantize_act(cg, cu, cff_q8, n_corr, 1, s);
-                own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, c_delta, n_corr, n, 1, s);
+                if (glob[G_C_DOWN].type == kBF16) {
+                    swiglu_inplace_k<<<blocks_for(n_corr), kThreads, 0, s>>>(cg, cu, n_corr);
+                    own::bf16_gemv_cols(cg, static_cast<const uint16_t*>(glob[G_C_DOWN].p), c_delta, n_corr, n, 1, s);
+                } else {
+                    own::swiglu_quantize_act(cg, cu, cff_q8, n_corr, 1, s);
+                    own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, c_delta, n_corr, n, 1, s);
+                }
                 check(cudaMemcpyAsync(h_corr, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "h copy");
                 kernels::add_inplace(h_corr, c_delta, n, s);
                 if (tw.peer_lm != nullptr) {

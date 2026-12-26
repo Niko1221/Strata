@@ -147,7 +147,8 @@ std::vector<std::uint8_t> make_row_ext(int type, std::int64_t k, Rng& r, int hst
             case rows::kTypeIQ3_XXS:
             case rows::kTypeIQ3_S:
             case rows::kTypeIQ4_NL:
-            case rows::kTypeIQ4_XS: put(0, d); break;
+            case rows::kTypeIQ4_XS:
+            case rows::kTypeQ1_0: put(0, d); break;
             case rows::kTypeMXFP4: {
                 static constexpr std::uint8_t kSafeExp[6] = {127, 0, 1, 2, 140, 118};
                 const int s = (hstyle + static_cast<int>(b)) % 6;
@@ -186,6 +187,7 @@ void test_rows(cudaStream_t st) {
         {rows::kTypeQ3_K, 256, 16}, {rows::kTypeQ3_K, 1536, 32},
         {rows::kTypeMXFP4, 32, 16}, {rows::kTypeMXFP4, 96, 16}, {rows::kTypeMXFP4, 1536, 32},
         {rows::kTypeNVFP4, 64, 16}, {rows::kTypeNVFP4, 192, 16}, {rows::kTypeNVFP4, 1536, 32}, {rows::kTypeNVFP4, 2112, 24},
+        {rows::kTypeQ1_0, 128, 16}, {rows::kTypeQ1_0, 256, 24}, {rows::kTypeQ1_0, 384, 16}, {rows::kTypeQ1_0, 1536, 48}, {rows::kTypeQ1_0, 3072, 24},
     };
     std::vector<rows::Tier> tiers = {rows::Tier::Scalar};
     if (rows::available(rows::Tier::Avx2)) tiers.push_back(rows::Tier::Avx2);
@@ -193,6 +195,8 @@ void test_rows(cudaStream_t st) {
     for (rows::Tier tier : tiers) {
         CHECK(rows::kernels(tier).for_type(rows::kTypeIQ4_NL) != nullptr,
               "tier %s: for_type(IQ4_NL=20) must be supported", rows::kernels(tier).name);
+        CHECK(rows::kernels(tier).for_type(rows::kTypeQ1_0) != nullptr,
+              "tier %s: for_type(Q1_0=41) must be supported", rows::kernels(tier).name);
         CHECK(rows::kernels(tier).for_type(99) == nullptr,
               "tier %s: for_type(99) must return nullptr", rows::kernels(tier).name);
     }

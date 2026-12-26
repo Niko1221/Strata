@@ -68,4 +68,44 @@ inline void dequant_iq4_nl_row(const uint8_t* src, int n, float* dst) {
     }
 }
 
+// BF16 (GGUF type 30): 2 bytes per value, exact 0-ULP shift into IEEE-754 binary32 upper half.
+inline void dequant_bf16_row(const uint8_t* src, int n, float* dst) {
+    for (int i = 0; i < n; ++i) {
+        uint16_t raw = 0;
+        std::memcpy(&raw, src + 2 * i, 2);
+        const uint32_t bits = static_cast<uint32_t>(raw) << 16;
+        std::memcpy(dst + i, &bits, 4);
+    }
+}
+
+// F16 (GGUF type 1): 2 bytes per value, exact 0-ULP IEEE-754 binary16 -> binary32 (subnormals included).
+inline void dequant_f16_row(const uint8_t* src, int n, float* dst) {
+    for (int i = 0; i < n; ++i) {
+        uint16_t raw = 0;
+        std::memcpy(&raw, src + 2 * i, 2);
+        dst[i] = half_bits_to_float(raw);
+    }
+}
+
+inline bool engram_encoding_supported(uint32_t type) noexcept {
+    return type == 1u || type == 8u || type == 20u || type == 30u || type == 43u;
+}
+
+inline int engram_encoding_row_bytes(uint32_t type, int head_dim) noexcept {
+    if (head_dim <= 0) return 0;
+    switch (type) {
+        case 1u:  // F16
+        case 30u: // BF16
+            return head_dim * 2;
+        case 43u: // F8_E4M3
+            return head_dim;
+        case 20u: // IQ4_NL
+            return (head_dim % 32 == 0) ? (head_dim / 32) * 18 : 0;
+        case 8u:  // Q8_0
+            return (head_dim % 32 == 0) ? (head_dim / 32) * 34 : 0;
+        default:
+            return 0;
+    }
+}
+
 } // namespace strata::hy4_flash

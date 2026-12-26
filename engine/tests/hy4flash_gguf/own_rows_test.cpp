@@ -196,7 +196,8 @@ static std::vector<std::uint8_t> make_row_ext(int type, std::int64_t k, Rng& r, 
             case rows::kTypeIQ2_S:
             case rows::kTypeIQ3_XXS:
             case rows::kTypeIQ3_S:
-            case rows::kTypeIQ4_XS: put(0, d); break;
+            case rows::kTypeIQ4_XS:
+            case rows::kTypeQ1_0: put(0, d); break;
             case rows::kTypeMXFP4: {
                 // Safe finite E8M0 exponents covering subnormals (0, 1), min normal (2), typical, and large.
                 static constexpr std::uint8_t kSafeExp[6] = {127, 0, 1, 2, 140, 118};
@@ -449,6 +450,17 @@ static double oracle_dot_ext(int type, const std::uint8_t* row, std::int64_t k, 
                     m += std::fabs(t0) + std::fabs(t1) + std::fabs(t2) + std::fabs(t3);
                 }
             }
+        } else if (type == rows::kTypeQ1_0) {
+            const double d = half_d(le16(b));
+            for (int g = 0; g < 4; ++g) {
+                const ActBlock& x = a[blk * 4 + g];
+                for (int l = 0; l < 32; ++l) {
+                    const int bit = (b[2 + g * 4 + (l >> 3)] >> (l & 7)) & 1;
+                    const double t = (bit ? d : -d) * (static_cast<double>(x.d) * x.q[l]);
+                    sum += t;
+                    m += std::fabs(t);
+                }
+            }
         }
     }
     *mag = m;
@@ -462,13 +474,14 @@ static void row_checks(const rows::Kernels& K, const char* name, Stats& st) {
         rows::kTypeQ4_K,    rows::kTypeQ6_K,    rows::kTypeQ8_0,
         rows::kTypeIQ2_S,   rows::kTypeIQ3_S,   rows::kTypeIQ4_XS,  rows::kTypeQ5_K,
         rows::kTypeIQ2_XXS, rows::kTypeIQ2_XS,  rows::kTypeIQ3_XXS, rows::kTypeQ2_K,
-        rows::kTypeQ3_K,    rows::kTypeMXFP4,   rows::kTypeNVFP4,
+        rows::kTypeQ3_K,    rows::kTypeMXFP4,   rows::kTypeNVFP4,   rows::kTypeQ1_0,
     };
     for (const int type : types) {
         std::vector<std::int64_t> ks;
         if (type == rows::kTypeQ8_0) ks = {32, 96, 192, 288, 1536};
         else if (type == rows::kTypeMXFP4) ks = {32, 96, 1024, 1536};
         else if (type == rows::kTypeNVFP4) ks = {64, 192, 1536, 2112};
+        else if (type == rows::kTypeQ1_0) ks = {128, 256, 384, 1536, 2048};
         else if (type == rows::kTypeQ4_K || type == rows::kTypeQ6_K) ks = {256, 1536, 2048};
         else ks = {256, 768, 1536, 2048};
         for (const std::int64_t k : ks) {
@@ -639,6 +652,9 @@ static void test_limits() {
           "IQ4_XS/Q5_K plane accepted");
     check(cpu::native_fmt(39, 40, 1536, 1536, f, err) && f.gu_row == 48u * 17 && f.d_row == 24u * 36,
           "MXFP4/NVFP4 plane accepted");
+    check(cpu::native_fmt(41, 41, 1536, 1536, f, err) && f.gu_row == 12u * 18 && f.d_row == 12u * 18,
+          "Q1_0 plane accepted");
+    check(!cpu::native_fmt(41, 41, 1536, 1472, f, err), "Q1_0 width not a multiple of 128 rejected");
     check(!cpu::native_fmt(40, 40, 1536, 1504, f, err), "NVFP4 width not a multiple of 64 rejected");
     err.clear();
     check(cpu::native_fmt(20, 14, 1536, 1536, f, err) && f.gu_row == 48u * 18,

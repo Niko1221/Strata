@@ -36,11 +36,12 @@ bool type_supported(int type) {
     return type == kTypeQ8_0 || type == kTypeQ2_K || type == kTypeQ3_K || type == kTypeQ4_K ||
            type == kTypeQ5_K || type == kTypeQ6_K || type == kTypeIQ2_XXS || type == kTypeIQ2_XS ||
            type == kTypeIQ2_S || type == kTypeIQ3_XXS || type == kTypeIQ3_S || type == kTypeIQ4_NL ||
-           type == kTypeIQ4_XS || type == kTypeMXFP4 || type == kTypeNVFP4;
+           type == kTypeIQ4_XS || type == kTypeMXFP4 || type == kTypeNVFP4 || type == kTypeQ1_0;
 }
 int block_elems(int type) {
     return (type == kTypeQ8_0 || type == kTypeIQ4_NL || type == kTypeMXFP4) ? 32 :
            type == kTypeNVFP4 ? 64 :
+           type == kTypeQ1_0 ? 128 :
            (type == kTypeQ2_K || type == kTypeQ3_K || type == kTypeQ4_K || type == kTypeQ5_K || type == kTypeQ6_K ||
             type == kTypeIQ2_XXS || type == kTypeIQ2_XS || type == kTypeIQ3_XXS || type == kTypeIQ3_S ||
             type == kTypeIQ2_S || type == kTypeIQ4_XS) ? 256 : 0;
@@ -62,6 +63,7 @@ std::size_t block_bytes(int type) {
         case kTypeIQ4_XS:   return 136;
         case kTypeMXFP4:    return 17;
         case kTypeNVFP4:    return 36;
+        case kTypeQ1_0:     return 18;
         default:            return 0;
     }
 }
@@ -761,13 +763,48 @@ void nvfp4_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, co
     }
 }
 
+// Q1_0 (type 41): 128 values, 18 bytes: { fp16 d; uint8 qs[16]; } (bit 1 -> +d, bit 0 -> -d).
+// Reduction contract: lane = 4 * (b mod 8) + g (g = 0..3 selects 32-value sub-block), then xor-butterfly 16, 8, 4, 2, 1.
+void q1_0_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
+                      int r1, float* const* out) {
+    const int nb = static_cast<int>(k / 128);
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = std::min(kMaxTokens, nt - t0);
+        for (int r = r0; r < r1; ++r) {
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            float lane[kMaxTokens][32] = {};
+            for (int b = 0; b < nb; ++b) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(b) * 18;
+                const float d = half_to_float(rd16(blk));
+                const std::uint8_t* qs = blk + 2;
+                const int bl = b & 7;
+                for (int g = 0; g < 4; ++g) {
+                    std::uint32_t m32 = 0;
+                    std::memcpy(&m32, qs + 4 * g, 4);
+                    for (int t = 0; t < nn; ++t) {
+                        const ActBlock& a = ab(act[t0 + t])[4 * b + g];
+                        int isum = 0;
+                        for (int j = 0; j < 32; ++j) {
+                            const int aq = static_cast<int>(a.q[j]);
+                            isum += ((m32 >> j) & 1u) ? aq : -aq;
+                        }
+                        float& acc = lane[t][4 * bl + g];
+                        acc = std::fmaf(static_cast<float>(isum), d * a.d, acc);
+                    }
+                }
+            }
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly32(lane[t]);
+        }
+    }
+}
+
 const Kernels g_scalar = {
     Tier::Scalar, "scalar", quant_scalar,
     q4k_rows_scalar, q6k_rows_scalar, q8_0_rows_scalar,
     q2_k_rows_scalar, q3_k_rows_scalar, q5_k_rows_scalar,
     iq2_xxs_rows_scalar, iq2_xs_rows_scalar, iq2_s_rows_scalar,
     iq3_xxs_rows_scalar, iq3_s_rows_scalar, iq4_xs_rows_scalar,
-    mxfp4_rows_scalar, nvfp4_rows_scalar,
+    mxfp4_rows_scalar, nvfp4_rows_scalar, q1_0_rows_scalar,
 };
 
 #if defined(STRATA_OWN_ROWS_X86)
@@ -849,6 +886,7 @@ DotRowsFn q3_k_rows_fn() { return q3_k_rows_scalar; }
 DotRowsFn q5_k_rows_fn() { return q5_k_rows_scalar; }
 DotRowsFn mxfp4_rows_fn() { return mxfp4_rows_scalar; }
 DotRowsFn nvfp4_rows_fn() { return nvfp4_rows_scalar; }
+DotRowsFn q1_0_rows_fn() { return q1_0_rows_scalar; }
 
 bool iq_simd_enabled() noexcept {
     static const bool on = [] {
@@ -904,7 +942,8 @@ DotRowsFn Kernels::for_type(int type) const noexcept {
         case kTypeIQ3_S:
         case kTypeIQ4_XS:
         case kTypeMXFP4:
-        case kTypeNVFP4: {
+        case kTypeNVFP4:
+        case kTypeQ1_0: {
             DotRowsFn fn = for_type_tier(type);
             return (tier == Tier::Scalar || (iq_simd_enabled() && fn != nullptr)) ? fn : g_scalar.for_type_tier(type);
         }

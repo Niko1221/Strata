@@ -934,7 +934,7 @@ bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float cla
             auto a=std::make_unique<WindowLayer>();a->block=(int)il;a->pool=pool_of[il];
             const char* roles[]={"ffn_gate_exps.weight","ffn_up_exps.weight","ffn_down_exps.weight"};
             for(int r=0;r<3;++r){const auto* ti=file.info(blk(il)+roles[r]);if(!ti)return false;
-                a->base[r]=file.data_start()+ti->offset;a->stride[r]=tensor_payload_bytes(*ti)/n_expert;}
+                a->base[r]=file.data_start()+ti->offset;a->stride[r]=hy4_tensor_payload_bytes(*ti)/n_expert;}
             if(auto* c=cpu.get()) {
                 const auto* gate=file.info(blk(il)+roles[0]);
                 const auto* up=file.info(blk(il)+roles[1]);

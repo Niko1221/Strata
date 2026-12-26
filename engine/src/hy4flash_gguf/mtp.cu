@@ -314,7 +314,7 @@ struct Mtp::Impl {
                 if (tensor.type != 0 && tensor.type != 30 && tensor.type != 8)
                     throw std::runtime_error("hy4-flash MTP expects Q8_0/BF16/F32 draft weights: " + tensor.name);
                 const auto* t = source.info(tensor.name);
-                const std::size_t bytes = tensor_payload_bytes(*t);
+                const std::size_t bytes = hy4_tensor_payload_bytes(*t);
                 const auto name = tensor.name.substr(prefix.size());
                 auto& buffer = weights[name];
                 types[name] = tensor.type;

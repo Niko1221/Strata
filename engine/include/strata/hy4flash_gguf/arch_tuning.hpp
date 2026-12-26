@@ -40,11 +40,16 @@ struct ArchTuning {
     int mmvq_rows_q4k = 4;       // max rows/warp for Q4_K / Q6_K / Q3_K
     int mmvq_rows_iq = 2;        // max rows/warp for IQ2_XXS / IQ3_XXS
     int mmvq_rows_q8_0 = 2;      // max rows/warp for Q8_0
+    int mmvq_rows_q1_0 = 4;      // max rows/warp for Q1_0 (1.125 bpw sign-bit experts)
     int mmvq_min_warps = 1024;   // warp fill floor before halving R
+    int mmvq_q1_0_min_warps = 1024;  // warp fill floor for Q1_0 decode
+    bool sm120_q1_0_specialized = false; // dedicated Blackwell sm_120a/sm_121a Q1_0 decode path
+    int sm120_q1_0_rows = 0;     // Blackwell specialized Q1_0 rows/warp (BW_BIG != GB10)
 
     // Grouped prefill GEMM (pgemm/prompt_gemm.cu)
     bool pgemm_use_mma = false;  // sm_80+ mma.sync.aligned int8 tensor cores; sm_61..sm_75 dp4a
     int pgemm_max_cfg = 2;       // 0=64x32, 1=64x64, 2=128x128
+    int pgemm_q1_0_max_cfg = 2;  // per-arch tile cap for Q1_0 prefill GEMM
 
     // Execution & memory defaults (zero env vars required)
     bool decode_graphs_default = true;
@@ -71,9 +76,17 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.mmvq_rows_q4k = 2;
         t.mmvq_rows_iq = 2;
         t.mmvq_rows_q8_0 = 2;
+        t.mmvq_rows_q1_0 = 2;
         t.mmvq_min_warps = 768;
+        t.mmvq_q1_0_min_warps = 768;
+        // DGX Spark GB10 (sm_121 UMA) stays off the discrete sm_120a backend (prevents
+        // BW_BIG RTX 5090 table misclassification and sm_120a-only cubin crashes) and
+        // uses the dedicated GB10 decode_mv.cu / pgemm tuning (R=2, 768w, 64x64 tile).
+        t.sm120_q1_0_specialized = false;
+        t.sm120_q1_0_rows = 0;
         t.pgemm_use_mma = true;
         t.pgemm_max_cfg = 2;
+        t.pgemm_q1_0_max_cfg = 1;         // 64x64 tile keeps UMA L2 pressure low
         t.decode_graphs_default = true;
         t.use_pdl = true;
         t.prefetch_ahead_layers = 1;
@@ -92,9 +105,14 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
             t.mmvq_rows_q4k = 4;
             t.mmvq_rows_iq = 4;
             t.mmvq_rows_q8_0 = 2;
+            t.mmvq_rows_q1_0 = 4;
             t.mmvq_min_warps = 1536;
+            t.mmvq_q1_0_min_warps = 1536;
+            t.sm120_q1_0_specialized = true;
+            t.sm120_q1_0_rows = 4;
             t.pgemm_use_mma = true;
             t.pgemm_max_cfg = 2;
+            t.pgemm_q1_0_max_cfg = 2;
             t.decode_graphs_default = true;
             t.use_pdl = true;
             t.prefetch_ahead_layers = 1;
@@ -103,15 +121,20 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
             t.engram_ram_promote_gib = 192.0;
             t.auto_mtp_q8 = vram_gib < 48.0;
         } else {
-            // BW_SMALL: RTX 5060 Ti / 5070 / 5070 Ti / 5080
+            // BW_SMALL: RTX 5050 / 5060 / 5060 Ti / 5070 / 5070 Ti / 5080
             t.arch = GpuArch::BlackwellSmall;
             t.name = "bw_small";
             t.mmvq_rows_q4k = 4;
             t.mmvq_rows_iq = 4;
             t.mmvq_rows_q8_0 = 4;
+            t.mmvq_rows_q1_0 = 4;
             t.mmvq_min_warps = 768;
+            t.mmvq_q1_0_min_warps = 768;
+            t.sm120_q1_0_specialized = true;
+            t.sm120_q1_0_rows = 4;
             t.pgemm_use_mma = true;
             t.pgemm_max_cfg = 2;
+            t.pgemm_q1_0_max_cfg = 2;
             t.decode_graphs_default = true;
             t.use_pdl = true;
             t.prefetch_ahead_layers = 1;
@@ -130,9 +153,12 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.mmvq_rows_q4k = 4;
         t.mmvq_rows_iq = 4;
         t.mmvq_rows_q8_0 = 2;
+        t.mmvq_rows_q1_0 = 4;
         t.mmvq_min_warps = 1280;
+        t.mmvq_q1_0_min_warps = 1280;
         t.pgemm_use_mma = true;
         t.pgemm_max_cfg = 2;
+        t.pgemm_q1_0_max_cfg = 2;
         t.decode_graphs_default = true;
         t.use_pdl = true;
         t.prefetch_ahead_layers = 1;
@@ -150,9 +176,12 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.mmvq_rows_q4k = 4;
         t.mmvq_rows_iq = 2;
         t.mmvq_rows_q8_0 = 2;
+        t.mmvq_rows_q1_0 = 4;
         t.mmvq_min_warps = sm_count >= 96 ? 1280 : 768;
+        t.mmvq_q1_0_min_warps = sm_count >= 96 ? 1280 : 768;
         t.pgemm_use_mma = true;
         t.pgemm_max_cfg = 2;
+        t.pgemm_q1_0_max_cfg = 2;
         t.decode_graphs_default = true;
         t.use_pdl = false;
         t.prefetch_ahead_layers = 1;
@@ -170,9 +199,12 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.mmvq_rows_q4k = 4;
         t.mmvq_rows_iq = 2;
         t.mmvq_rows_q8_0 = 2;
+        t.mmvq_rows_q1_0 = 4;
         t.mmvq_min_warps = sm_count >= 68 ? 1024 : 512;
+        t.mmvq_q1_0_min_warps = sm_count >= 68 ? 1024 : 512;
         t.pgemm_use_mma = true;
         t.pgemm_max_cfg = 2;
+        t.pgemm_q1_0_max_cfg = 2;
         t.decode_graphs_default = true;
         t.use_pdl = false;
         t.prefetch_ahead_layers = 1;
@@ -190,9 +222,12 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.mmvq_rows_q4k = 2;
         t.mmvq_rows_iq = 2;
         t.mmvq_rows_q8_0 = 2;
+        t.mmvq_rows_q1_0 = 2;
         t.mmvq_min_warps = 512;
+        t.mmvq_q1_0_min_warps = 512;
         t.pgemm_use_mma = false;   // dp4a path (m16n8k32 int8 mma requires sm_80+)
         t.pgemm_max_cfg = 1;       // 64x64 fits 64 KiB shared memory cleanly
+        t.pgemm_q1_0_max_cfg = 1;
         t.decode_graphs_default = true;
         t.use_pdl = false;
         t.prefetch_ahead_layers = 1;
@@ -210,9 +245,12 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.mmvq_rows_q4k = 2;
         t.mmvq_rows_iq = 2;
         t.mmvq_rows_q8_0 = 2;
+        t.mmvq_rows_q1_0 = 2;
         t.mmvq_min_warps = 768;
+        t.mmvq_q1_0_min_warps = 768;
         t.pgemm_use_mma = false;   // dp4a path (no int8 mma.sync on sm_70)
         t.pgemm_max_cfg = 1;
+        t.pgemm_q1_0_max_cfg = 1;
         t.decode_graphs_default = true;
         t.use_pdl = false;
         t.prefetch_ahead_layers = 1;
@@ -229,9 +267,12 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
     t.mmvq_rows_q4k = 2;
     t.mmvq_rows_iq = 1;          // low register pressure on sm_61
     t.mmvq_rows_q8_0 = 1;
+    t.mmvq_rows_q1_0 = 1;        // minimal register pressure on sm_61
     t.mmvq_min_warps = 384;
+    t.mmvq_q1_0_min_warps = 384;
     t.pgemm_use_mma = false;     // dp4a supported natively on sm_61
     t.pgemm_max_cfg = 1;         // 48 KiB shared memory ceiling on Pascal
+    t.pgemm_q1_0_max_cfg = 1;
     t.decode_graphs_default = true;
     t.use_pdl = false;
     t.prefetch_ahead_layers = 1;

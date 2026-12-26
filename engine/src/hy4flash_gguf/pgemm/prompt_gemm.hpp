@@ -30,6 +30,7 @@ constexpr int kTypeIQ2_S = 22;
 constexpr int kTypeIQ4_XS = 23;
 constexpr int kTypeMXFP4 = 39;
 constexpr int kTypeNVFP4 = 40;
+constexpr int kTypeQ1_0 = 41;
 
 /// This build has the prompt-GEMM path.
 bool built();
