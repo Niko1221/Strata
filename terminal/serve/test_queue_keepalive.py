@@ -39,7 +39,7 @@ class QueueKeepAlive(unittest.TestCase):
         seen = b""
         t0 = time.monotonic()
         while seen.count(b": keep-alive") < 2 and time.monotonic() - t0 < 5:
-            seen += r.readline()  # Keep chunk decoding in HTTPResponse for both the pings and the answer.
+            seen += r.readline()  # dechunked body: r.fp is the chunk framing
         self.assertGreaterEqual(seen.count(b": keep-alive"), 2, seen)
         self.assertEqual(self.svc.status["queued"], 1)
         self.svc.fifo.release()

@@ -98,6 +98,47 @@ __device__ __forceinline__ uint32_t ld2(const uint8_t* p) {   // 4 bytes from a 
 }
 __device__ __forceinline__ uint32_t ld4(const uint8_t* p) { return *(const uint32_t*) p; }
 __device__ __forceinline__ float h2f(const uint8_t* p) { return __half2float(__ushort_as_half(*(const uint16_t*) p)); }
+// A V100's L2 is 6 MB. Expert and head weights are read once a layer and would otherwise stay in it, pushing out
+// the next kernel's code. ld.global.cs makes those lines the first to leave. Activations and shared-memory stages
+// keep the plain loads: they are read again.
+__device__ __forceinline__ uint32_t ld2_cs(const uint8_t* p) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+    unsigned a, b;
+    asm volatile("ld.global.cs.u16 %0, [%1];" : "=r"(a) : "l"(p));
+    asm volatile("ld.global.cs.u16 %0, [%1];" : "=r"(b) : "l"(p + 2));
+    return (a & 0xffffu) | (b << 16);
+#else
+    return ld2(p);
+#endif
+}
+__device__ __forceinline__ uint32_t ld4_cs(const uint8_t* p) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+    unsigned v;
+    asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+#else
+    return ld4(p);
+#endif
+}
+__device__ __forceinline__ float h2f_cs(const uint8_t* p) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+    unsigned h;
+    asm volatile("ld.global.cs.u16 %0, [%1];" : "=r"(h) : "l"(p));
+    return __half2float(__ushort_as_half((unsigned short) h));
+#else
+    return h2f(p);
+#endif
+}
+__device__ __forceinline__ uint4 ld_u4_cs(const uint4* p) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+    uint4 z;
+    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(z.x), "=r"(z.y), "=r"(z.z), "=r"(z.w) : "l"(p));
+    return z;
+#else
+    return *p;
+#endif
+}
 // 7 sign bits (bits 0..6 of v) -> the 8 signs, bit 7 their parity (ggml's ksigns_iq2xs)
 __device__ __forceinline__ uint32_t ksigns8(uint32_t v) {
     v &= 127u;
@@ -163,14 +204,17 @@ struct Sub {
     int s0, s1;
 };
 // (b: the block's address, ib: the sub-block in it (0 for the 32-value types, 0..3 for Q1_0); the token kernels keep ib fixed a lane)
-template <int T>
+template <int T, bool CS = false>
 __device__ __forceinline__ void decode_b(const uint8_t* __restrict__ b, int ib, const uint32_t* tab, Sub& s) {
+#define DS4_WLD2(p) (CS ? ld2_cs(p) : ld2(p))
+#define DS4_WLD4(p) (CS ? ld4_cs(p) : ld4(p))
+#define DS4_WH2F(p) (CS ? h2f_cs(p) : h2f(p))
     if constexpr (T == kQ1_0) {   // fp16 d, qs[16] (128 sign bits: 4 bytes = 32 bits per sub-block ib in 0..3)
-        const uint32_t m32 = ld2(b + 2 + 4 * ib);
+        const uint32_t m32 = DS4_WLD2(b + 2 + 4 * ib);
 #pragma unroll
         for (int t = 0; t < 8; ++t) s.q[t] = q10_signs4(m32 >> (4 * t));
         s.s0 = s.s1 = 1;
-        s.d = h2f(b);
+        s.d = DS4_WH2F(b);
         (void) tab;
     } else if constexpr (T == kMXFP4) {   // codes: value j in byte j's low nibble, j + 16 in its high one (any alignment)
         const uint32_t t[4] = {0x03020100u, 0x0C080604u, 0xFDFEFF00u, 0xF4F8FAFCu};   // ggml's kvalues_mxfp4
@@ -188,7 +232,7 @@ __device__ __forceinline__ void decode_b(const uint8_t* __restrict__ b, int ib, 
         (void) tab;
     } else if constexpr (T == kIQ2_XXS) {
         const uint8_t* q = b + 2 + 8 * ib;
-        const uint32_t a0 = ld2(q), a1 = ld2(q + 4);
+        const uint32_t a0 = DS4_WLD2(q), a1 = DS4_WLD2(q + 4);
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const uint2 g = ((const uint2*) tab)[(a0 >> (8 * l)) & 255u];
@@ -197,10 +241,10 @@ __device__ __forceinline__ void decode_b(const uint8_t* __restrict__ b, int ib, 
             s.q[2 * l + 1] = sgn4(g.y, sg >> 4);
         }
         s.s0 = s.s1 = 2 * (int) (a1 >> 28) + 1;
-        s.d = h2f(b) * 0.125f;
+        s.d = DS4_WH2F(b) * 0.125f;
     } else if constexpr (T == kIQ2_XS) {   // d, qs[32] u16 (9-bit grid index, 7-bit sign index), scales[8] (two 4-bit)
         const uint8_t* q = b + 2 + 8 * ib;
-        const uint32_t a0 = ld2(q), a1 = ld2(q + 4);
+        const uint32_t a0 = DS4_WLD2(q), a1 = DS4_WLD2(q + 4);
         const uint32_t v[4] = {a0 & 0xffffu, a0 >> 16, a1 & 0xffffu, a1 >> 16};
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
@@ -212,10 +256,10 @@ __device__ __forceinline__ void decode_b(const uint8_t* __restrict__ b, int ib, 
         const uint8_t sc = b[66 + ib];
         s.s0 = 2 * (int) (sc & 15) + 1;
         s.s1 = 2 * (int) (sc >> 4) + 1;
-        s.d = h2f(b) * 0.125f;
+        s.d = DS4_WH2F(b) * 0.125f;
     } else if constexpr (T == kIQ2_S) {
         const uint8_t* qs = b + 2;
-        const uint32_t i4 = ld2(qs + 4 * ib), sg4 = ld2(qs + 32 + 4 * ib), h = b[66 + ib], sc = b[74 + ib];
+        const uint32_t i4 = DS4_WLD2(qs + 4 * ib), sg4 = DS4_WLD2(qs + 32 + 4 * ib), h = b[66 + ib], sc = b[74 + ib];
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const uint2 g = ((const uint2*) tab)[((i4 >> (8 * l)) & 255u) | ((h << (8 - 2 * l)) & 0x300u)];
@@ -225,10 +269,10 @@ __device__ __forceinline__ void decode_b(const uint8_t* __restrict__ b, int ib, 
         }
         s.s0 = 2 * (int) (sc & 15) + 1;
         s.s1 = 2 * (int) (sc >> 4) + 1;
-        s.d = h2f(b) * 0.125f;
+        s.d = DS4_WH2F(b) * 0.125f;
     } else if constexpr (T == kIQ3_XXS) {
         const uint8_t* qs = b + 2;
-        const uint32_t w0 = ld2(qs + 8 * ib), w1 = ld2(qs + 8 * ib + 4), aux = ld2(qs + 64 + 4 * ib);
+        const uint32_t w0 = DS4_WLD2(qs + 8 * ib), w1 = DS4_WLD2(qs + 8 * ib + 4), aux = DS4_WLD2(qs + 64 + 4 * ib);
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const uint32_t w = l < 2 ? w0 : w1, sh = 16 * (l & 1);
@@ -237,10 +281,10 @@ __device__ __forceinline__ void decode_b(const uint8_t* __restrict__ b, int ib, 
             s.q[2 * l + 1] = sgn4(tab[(w >> (sh + 8)) & 255u], sg >> 4);
         }
         s.s0 = s.s1 = 2 * (int) (aux >> 28) + 1;
-        s.d = h2f(b) * 0.25f;
+        s.d = DS4_WH2F(b) * 0.25f;
     } else if constexpr (T == kIQ3_S) {
         const uint8_t* qs = b + 2;
-        const uint32_t w0 = ld2(qs + 8 * ib), w1 = ld2(qs + 8 * ib + 4), h = b[66 + ib], s4 = ld2(b + 74 + 4 * ib);
+        const uint32_t w0 = DS4_WLD2(qs + 8 * ib), w1 = DS4_WLD2(qs + 8 * ib + 4), h = b[66 + ib], s4 = DS4_WLD2(b + 74 + 4 * ib);
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const uint32_t w = l < 2 ? w0 : w1, sh = 16 * (l & 1);
@@ -251,19 +295,19 @@ __device__ __forceinline__ void decode_b(const uint8_t* __restrict__ b, int ib, 
             s.q[2 * l + 1] = sgn4(tab[i2], sg >> 4);
         }
         s.s0 = s.s1 = 1 + 2 * (int) ((b[106 + (ib >> 1)] >> (4 * (ib & 1))) & 15);
-        s.d = h2f(b);
+        s.d = DS4_WH2F(b);
     } else if constexpr (T == kIQ4_XS) {
         const uint32_t sh = *(const uint16_t*) (b + 2);
         const int ls = ((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15) | (((sh >> (2 * ib)) & 3) << 4);
         const uint8_t* qs = b + 8 + 16 * ib;
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
-            const int2 v = tab16(ld4(qs + 4 * t), tab);
+            const int2 v = tab16(DS4_WLD4(qs + 4 * t), tab);
             s.q[t] = v.x;
             s.q[4 + t] = v.y;
         }
         s.s0 = s.s1 = ls - 32;
-        s.d = h2f(b);
+        s.d = DS4_WH2F(b);
     } else if constexpr (T == kIQ1_S) {   // d, qs[32] (4 a 32-value sub-block), qh[8] u16: 11-bit grid, 3-bit scale, delta
         const uint8_t* qs = b + 2;
         const uint16_t qh = ((const uint16_t*) (b + 34))[ib];
@@ -275,7 +319,7 @@ __device__ __forceinline__ void decode_b(const uint8_t* __restrict__ b, int ib, 
             s.q[2 * l + 1] = (int) iq1_codes((g >> 4) & 0x0F0F0F0Fu, neg);
         }
         s.s0 = s.s1 = 2 * (int) ((qh >> 12) & 7u) + 1;
-        s.d = h2f(b) * 0.125f;
+        s.d = DS4_WH2F(b) * 0.125f;
     } else if constexpr (T == kIQ1_M) {   // qs[32], qh[16], scales[8]: no d field; 11-bit grid, two 3-bit scales a 32
         const uint8_t* qs = b + 4 * ib;
         const uint8_t qh0 = b[32 + 2 * ib], qh1 = b[33 + 2 * ib];
@@ -297,22 +341,22 @@ __device__ __forceinline__ void decode_b(const uint8_t* __restrict__ b, int ib, 
         const uint8_t* qs = b + 2;   // (18-byte blocks: even, so ld2's 2-byte alignment - not ld4's 4)
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
-            const int2 v = tab16(ld2(qs + 4 * t), tab);
+            const int2 v = tab16(DS4_WLD2(qs + 4 * t), tab);
             s.q[t] = v.x;
             s.q[4 + t] = v.y;
         }
         s.s0 = s.s1 = 1;
-        s.d = h2f(b);
+        s.d = DS4_WH2F(b);
     } else if constexpr (T == kQ4_K) {
         int sc, m;
         q4k_scale(b + 4, ib, sc, m);
         const uint8_t* qs = b + 16 + 32 * (ib >> 1);
         const int sh = 4 * (ib & 1);
 #pragma unroll
-        for (int t = 0; t < 8; ++t) s.q[t] = (int) ((ld4(qs + 4 * t) >> sh) & 0x0f0f0f0fu);
+        for (int t = 0; t < 8; ++t) s.q[t] = (int) ((DS4_WLD4(qs + 4 * t) >> sh) & 0x0f0f0f0fu);
         s.s0 = s.s1 = sc;
-        s.d = h2f(b);
-        s.m0 = s.m1 = h2f(b + 2) * (float) m;
+        s.d = DS4_WH2F(b);
+        s.m0 = s.m1 = DS4_WH2F(b + 2) * (float) m;
     } else if constexpr (T == kQ5_K) {   // d, dmin, scales[12], qh[32], qs[128]: weight = d sc (nibble + 16 hbit) - dmin m
         int sc, m;
         q4k_scale(b + 4, ib, sc, m);
@@ -321,10 +365,10 @@ __device__ __forceinline__ void decode_b(const uint8_t* __restrict__ b, int ib, 
         const int sh = 4 * (ib & 1);
 #pragma unroll
         for (int t = 0; t < 8; ++t)
-            s.q[t] = (int) (((ld4(qs + 4 * t) >> sh) & 0x0f0f0f0fu) | (((ld4(qh + 4 * t) >> ib) & 0x01010101u) << 4));
+            s.q[t] = (int) (((DS4_WLD4(qs + 4 * t) >> sh) & 0x0f0f0f0fu) | (((DS4_WLD4(qh + 4 * t) >> ib) & 0x01010101u) << 4));
         s.s0 = s.s1 = sc;
-        s.d = h2f(b);
-        s.m0 = s.m1 = h2f(b + 2) * (float) m;
+        s.d = DS4_WH2F(b);
+        s.m0 = s.m1 = DS4_WH2F(b + 2) * (float) m;
     } else if constexpr (T == kQ6_K) {   // ql[128], qh[64], scales int8[16], d: weight = d sc (q - 32), q 6 bits
         const int h = ib >> 2, quarter = ib & 3;
         const uint8_t* ql = b + 64 * h + (quarter & 1 ? 32 : 0);
@@ -332,23 +376,23 @@ __device__ __forceinline__ void decode_b(const uint8_t* __restrict__ b, int ib, 
         const int sh = 4 * (quarter >> 1);
 #pragma unroll
         for (int t = 0; t < 8; ++t) {
-            const uint32_t x = ((ld2(ql + 4 * t) >> sh) & 0x0f0f0f0fu) | (((ld2(qh + 4 * t) >> (2 * quarter)) & 0x03030303u) << 4);
+            const uint32_t x = ((DS4_WLD2(ql + 4 * t) >> sh) & 0x0f0f0f0fu) | (((DS4_WLD2(qh + 4 * t) >> (2 * quarter)) & 0x03030303u) << 4);
             s.q[t] = (int) __vsub4(x, 0x20202020u);
         }
         const int8_t* scl = (const int8_t*) (b + 192) + 8 * h + 2 * quarter;
         s.s0 = scl[0];
         s.s1 = scl[1];
-        s.d = h2f(b + 208);
+        s.d = DS4_WH2F(b + 208);
     } else if constexpr (T == kQ2_K) {
         const int n = ib >> 2, j = ib & 3;
         const uint8_t* qs = b + 16 + 32 * n;
 #pragma unroll
-        for (int t = 0; t < 8; ++t) s.q[t] = (int) ((ld4(qs + 4 * t) >> (2 * j)) & 0x03030303u);
+        for (int t = 0; t < 8; ++t) s.q[t] = (int) ((DS4_WLD4(qs + 4 * t) >> (2 * j)) & 0x03030303u);
         const int c0 = b[8 * n + 2 * j], c1 = b[8 * n + 2 * j + 1];
-        const float dmin = h2f(b + 82);
+        const float dmin = DS4_WH2F(b + 82);
         s.s0 = c0 & 15;
         s.s1 = c1 & 15;
-        s.d = h2f(b + 80);
+        s.d = DS4_WH2F(b + 80);
         s.m0 = dmin * (float) (c0 >> 4);
         s.m1 = dmin * (float) (c1 >> 4);
     } else {   // Q3_K
@@ -356,18 +400,21 @@ __device__ __forceinline__ void decode_b(const uint8_t* __restrict__ b, int ib, 
         const uint8_t* qs = b + 32 + 32 * n;
 #pragma unroll
         for (int t = 0; t < 8; ++t) {
-            const uint32_t ql = (ld2(qs + 4 * t) >> (2 * j)) & 0x03030303u;
-            const uint32_t neg = ((~ld2(b + 4 * t)) >> (4 * n + j)) & 0x01010101u;
+            const uint32_t ql = (DS4_WLD2(qs + 4 * t) >> (2 * j)) & 0x03030303u;
+            const uint32_t neg = ((~DS4_WLD2(b + 4 * t)) >> (4 * n + j)) & 0x01010101u;
             s.q[t] = (int) (ql | (neg * 0xFCu));   // (q - 4 in a byte: q + 0xFC, no carry for q <= 3)
         }
         s.s0 = q3k_scale(b + 96, 8 * n + 2 * j);
         s.s1 = q3k_scale(b + 96, 8 * n + 2 * j + 1);
-        s.d = h2f(b + 108);
+        s.d = DS4_WH2F(b + 108);
     }
+#undef DS4_WLD2
+#undef DS4_WLD4
+#undef DS4_WH2F
 }
-template <int T>
+template <int T, bool CS = false>
 __device__ __forceinline__ void decode(const uint8_t* __restrict__ row, int kb, const uint32_t* tab, Sub& s) {
-    decode_b<T>(row + (size_t) (kb / kSB<T>) * Ty<T>::B, kb & (kSB<T> - 1), tab, s);
+    decode_b<T, CS>(row + (size_t) (kb / kSB<T>) * Ty<T>::B, kb & (kSB<T> - 1), tab, s);
 }
 // the sub-block against 32 int8 activations (xa: values 0..15, xb: 16..31), before their scale: an exact integer dot,
 // its scales in F32 (explicit roundings: every instantiation the same bits)
@@ -583,12 +630,12 @@ __device__ __forceinline__ void load_tab_fast(uint32_t* tab) {
 #endif
     }
 }
-template <int T, bool F = true>
+template <int T, bool F = true, bool CS = true>
 __device__ __forceinline__ void decode_fast_b(const uint8_t* __restrict__ b, int ib, const uint32_t* tab, Sub& s) {
     if constexpr (!F || Fast<T>::WORDS == 0) {
-        decode_b<T>(b, ib, tab, s);
+        decode_b<T, CS>(b, ib, tab, s);
     } else if constexpr (T == kQ1_0) {
-        const uint32_t m32 = ld2(b + 2 + 4 * ib);
+        const uint32_t m32 = CS ? ld2_cs(b + 2 + 4 * ib) : ld2(b + 2 + 4 * ib);
         const uint2* t2 = (const uint2*) tab;
         const uint2 c0 = t2[m32 & 255u];
         const uint2 c1 = t2[(m32 >> 8) & 255u];
@@ -603,11 +650,11 @@ __device__ __forceinline__ void decode_fast_b(const uint8_t* __restrict__ b, int
         s.q[6] = (int) c3.x;
         s.q[7] = (int) c3.y;
         s.s0 = s.s1 = 1;
-        s.d = h2f(b);
+        s.d = CS ? h2f_cs(b) : h2f(b);
     } else if constexpr (T == kIQ1_M) {   // (56-byte blocks in 1120-byte rows at 256-aligned offsets: 8-byte aligned)
-        const uint32_t qsw = *(const uint32_t*) (b + 4 * ib);
-        const uint32_t qhw = *(const uint16_t*) (b + 32 + 2 * ib);
-        const uint2 sw = *(const uint2*) (b + 48);
+        const uint32_t qsw = CS ? ld4_cs(b + 4 * ib) : *(const uint32_t*) (b + 4 * ib);
+        const uint32_t qhw = CS ? ld2_cs(b + 32 + 2 * ib) & 0xffffu : *(const uint16_t*) (b + 32 + 2 * ib);
+        const uint2 sw = CS ? make_uint2(ld4_cs(b + 48), ld4_cs(b + 52)) : *(const uint2*) (b + 48);
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const uint32_t i = ((qsw >> (8 * l)) & 255u) | ((l < 3 ? qhw << (8 - 4 * l) : qhw >> 4) & 0xF00u);
@@ -989,7 +1036,7 @@ __global__ void __launch_bounds__(kThreads) mv_kernel(const Jobs J) {
         if constexpr (kUseFastQ10)
             decode_fast_b<T, true>(w + (size_t) (kb / kSB<T>) * Ty<T>::B, kb & (kSB<T> - 1), tab, s);
         else
-            decode<T>(w, kb, tab, s);
+            decode<T, true>(w, kb, tab, s);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (c < b.ncol) {
@@ -1031,12 +1078,12 @@ __global__ void __launch_bounds__(kThreads) mv_q5k_kernel(const Jobs J) {
         const bool ok = (blk < nblk);
         if (blk0 + 4 <= nblk) {
             const uint4* wsrc = (const uint4*) (w + (size_t) blk0 * 176);
-            wst[lane32] = wsrc[lane32];
-            if (lane32 < 12) wst[32 + lane32] = wsrc[32 + lane32];
+            wst[lane32] = ld_u4_cs(wsrc + lane32);
+            if (lane32 < 12) wst[32 + lane32] = ld_u4_cs(wsrc + 32 + lane32);
         } else if (ok) {
             const uint4* src = (const uint4*) (w + (size_t) blk * 176);
-            st[ib] = src[ib];
-            if (ib < 3) st[8 + ib] = src[8 + ib];
+            st[ib] = ld_u4_cs(src + ib);
+            if (ib < 3) st[8 + ib] = ld_u4_cs(src + 8 + ib);
         }
         __syncwarp();
         if (ok) {
@@ -1215,8 +1262,8 @@ __global__ void __launch_bounds__(kThreads) light_kernel_rows(const SetArgs a, c
             decode_fast_b<T, true>(w0 + (size_t) (kb / kSB<T>) * Ty<T>::B, kb & (kSB<T> - 1), tab, s0);
             if (GATE_UP) decode_fast_b<T, true>(w1 + (size_t) (kb / kSB<T>) * Ty<T>::B, kb & (kSB<T> - 1), tab, s1);
         } else {
-            decode<T>(w0, kb, tab, s0);
-            if (GATE_UP) decode<T>(w1, kb, tab, s1);
+            decode<T, true>(w0, kb, tab, s0);
+            if (GATE_UP) decode<T, true>(w1, kb, tab, s1);
         }
 #pragma unroll
         for (int i = 0; i < NE; ++i)
@@ -1647,8 +1694,8 @@ __global__ void __launch_bounds__(kThreads) dq_rows_q5k_kernel(const uint8_t* __
             const size_t r = blk_idx / (size_t) nblk;
             const size_t blk = blk_idx - r * (size_t) nblk;
             const uint4* src = reinterpret_cast<const uint4*>(raw + r * ld + blk * 176);
-            st[ib] = src[ib];
-            if (ib < 3) st[8 + ib] = src[8 + ib];
+            st[ib] = ld_u4_cs(src + ib);
+            if (ib < 3) st[8 + ib] = ld_u4_cs(src + 8 + ib);
         }
         __syncwarp();
         if (live) {
@@ -1846,7 +1893,7 @@ __global__ void __launch_bounds__(kThreads) dq_rows_kernel2(const uint8_t* __res
             const int kb = (int) (i - r * (size_t) nsb);
             Sub sb;
             sb.m0 = sb.m1 = 0.0f;
-            decode<T>(raw + r * ld, kb, tab, sb);
+            decode<T, true>(raw + r * ld, kb, tab, sb);
             const float d0 = __fmul_rn(sb.d, (float) sb.s0), d1 = __fmul_rn(sb.d, (float) sb.s1);
 #pragma unroll
             for (int j = 0; j < 32; ++j) {
@@ -1912,12 +1959,12 @@ __global__ void __launch_bounds__(kThreads) dq_rows_kernel(const uint8_t* __rest
             const int kb0 = (int) (wbase - r0 * (size_t) nsb);
             const uint8_t* srcp = raw + r0 * ld + (size_t) (kb0 / kSB<T>) * Ty<T>::B;
             uint4* st = sin4 + wq * 44;
-            for (int c = lane32; c < kSpan / 16; c += 32) st[c] = ((const uint4*) srcp)[c];
+            for (int c = lane32; c < kSpan / 16; c += 32) st[c] = ld_u4_cs(((const uint4*) srcp) + c);
             __threadfence_block();
             __syncwarp();
             decode<T>((const uint8_t*) st, kb - kb0, tab, sb);
         } else
-            decode<T>(raw + r * ld, kb, tab, sb);
+            decode<T, true>(raw + r * ld, kb, tab, sb);
         const float d0 = __fmul_rn(sb.d, (float) sb.s0), d1 = __fmul_rn(sb.d, (float) sb.s1);
         uint16_t* o = dst + r * (size_t) k + (size_t) kb * 32;
         // (the 32 halves packed into four 16-byte stores: 32 two-byte stores a lane, each lane 64 bytes from the next, write

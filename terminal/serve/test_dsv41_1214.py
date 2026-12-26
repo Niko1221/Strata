@@ -175,6 +175,12 @@ class Dsv41SamplingKindAndVision(unittest.TestCase):
             self.assertEqual(argv[argv.index("--mmproj") + 1], str(mm))
             self.assertEqual(argv[argv.index("--vision-mode") + 1], "cpu")
             self.assertNotIn("--vision-resident", argv)
+            kept = dsv41_kind.engine_args(
+                {**cfg, "args": ["--model", str(m), "--conversation-cache-mib", "8192", "--max-context", "131072"]},
+                announce=False)
+            self.assertNotIn("--conversation-cache-mib", kept)
+            self.assertNotIn("8192", kept)
+            self.assertEqual(kept[kept.index("--max-context") + 1], "131072")
 
             # DsPictures works directly with --mmproj (no --pack needed)
             pics = ds_pictures.DsPictures.from_config({**cfg, "args": argv})
