@@ -17090,10 +17090,10 @@ def nemochonk_backend(a, hip, amd) -> str:
     return nemochonk_family.backend_of(hip=bool(hip), darwin=sys.platform == "darwin", sycl=getattr(a, "backend", None) == "sycl")
 
 
-def nemochonk_kv(a) -> str:
+def nemochonk_kv(a) -> str | None:
     """The KV format of the person's `--kv` when it is one the engine takes (bf16, q8_0, q4_0); Flash-Next's words (int8, fp16 ...) leave the family default."""
     word = str(getattr(a, "kv", None) or "").lower()
-    return word if word in nemochonk_family.KV_FORMATS else nemochonk_family.DEFAULT_KV
+    return word if word in nemochonk_family.KV_FORMATS else None
 
 
 def nemochonk_cards(gpu, multi, hip=False, amd=None) -> tuple[list, bool, bool]:
@@ -17278,7 +17278,7 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     else:
         engine_program = Path(eng) / nemochonk_family.EXE
         ok(f"engine: {engine_program}")
-        asked = nemochonk_fit.engine_plan(engine_program, folder / model_name, (cards[0]["vram_gb"] if cards else 0.0), ram_gib, kv=plan["kv"], ctx=plan["ctx"]) if (folder / model_name).is_file() else None
+        asked = nemochonk_fit.engine_plan(engine_program, folder / model_name, (cards[0]["vram_gb"] if cards else 0.0), ram_gib, kv=plan["kv"], slots=plan["slots"], ctx=plan["ctx"]) if (folder / model_name).is_file() else None
         if asked:                                      # the engine's own plan replaces this table's numbers where it gives them (only an engine that has a plan command)
             plan = nemochonk_fit.merge_engine_plan(plan, asked)
             ok(f"the engine's own plan: {plan['words']}")

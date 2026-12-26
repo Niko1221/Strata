@@ -5962,6 +5962,7 @@ int main(int argc, char** argv) {
         if (!pe.pack.open(model, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         pe.max_ctx = ctx;
         pe.batch_slots = slots;
+        if (kv_arg_set) pe.kv_type = kv_arg;
         pe.Tmax = tmax;
         pe.want_golden = (taps == "golden");
         pe.want_hist = spec_arg > 0 || !dmtp_path.empty();  // DMTP loads history even with --spec 0; a plain dry-run stays unchanged

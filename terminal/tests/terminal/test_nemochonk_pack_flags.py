@@ -1,5 +1,5 @@
 """The two flag sets of NemoChonk, keyed by the kind of model file: `pack` = ncx (nc-cuda's runtime for OUR `.strata` packs: `--model PACK --ctx N [--vision V --vision-mode cpu|gpu] [--dmtp5 FILE]
-[--peer-device N]`; it plans tiers, KV and experts itself) and `gguf` = the PR #10138 engine (community GGUF / safetensors: --promote --elastic --kv --mtp* --mmproj ...).  A pack never gets the PR engine's
+[--peer-device N] [--kv FORMAT]`; it plans tiers, KV and experts itself) and `gguf` = the PR #10138 engine (community GGUF / safetensors: --promote --elastic --kv --mtp* --mmproj ...).  A pack never gets the PR engine's
 flags and a GGUF never gets ncx's."""
 
 from __future__ import annotations
@@ -15,8 +15,8 @@ if str(ROOT) not in sys.path:
 from strata_control import nemochonk_family as F
 from strata_control import nemochonk_fit as N
 
-NCX = {"--model", "--ctx", "--vision", "--vision-mode", "--dmtp5", "--peer-device", "--peer-auto", "--vram-gib", "--vram-gib1", "--ram-gib", "--cpu-experts", "--prefix-cache"}      # ncx_main.cu: its serve options
-PR_ONLY = {"--promote", "--elastic", "--kv", "--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf", "--mmproj", "--gpus", "--gpu-ids", "--peer-direct", "--lookup", "--expert-profile",
+NCX = {"--model", "--ctx", "--kv", "--vision", "--vision-mode", "--dmtp5", "--peer-device", "--peer-auto", "--vram-gib", "--vram-gib1", "--ram-gib", "--cpu-experts", "--prefix-cache"}      # ncx_main.cu: its serve options
+PR_ONLY = {"--promote", "--elastic", "--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf", "--mmproj", "--gpus", "--gpu-ids", "--peer-direct", "--lookup", "--expert-profile",
            "--vram-reserve-gb", "--cpu-threads", "--tier", "--max-running", "--kv-host", "--ep", "--tokenizer", "--script-filter", "--max-context"}
 
 
