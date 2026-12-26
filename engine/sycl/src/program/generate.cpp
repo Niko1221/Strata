@@ -8130,6 +8130,10 @@ int main(int argc, char **argv) try {
             std::any_of(host_res.begin(), host_res.end(), [](int32_t slot) { return slot < 0; });
         strata::qwen4_bmg::partial_q4s_serving.store(partial_q4s, std::memory_order_relaxed);
         strata::kernels::cpu::q4s_use_short_rows(partial_q4s);
+        if (partial_q4s && !o.no_prefill_borrow && o.pipeline_windows == 0 &&
+            !peer.valid() && !remote_opt && native_embed.map_for_prefill())
+            std::fprintf(stderr, "strata: Q4S mapped embedding, %llu MiB for prefill\n",
+                         (unsigned long long)(native_embed.bytes() >> 20));
         if (partial_q4s) std::fputs("strata: Q4S partial serving active\n", stderr);
 #endif
         if (resident_bmg)
@@ -10650,6 +10654,8 @@ int main(int argc, char **argv) try {
             std::fflush(stderr);
         };
 #ifdef STRATA_Q4S_BMG_AOT
+        if (strata::qwen4_bmg::partial_q4s())
+            ver.prepare_workspace_hc(native_embed.prefill_buffer(), native_embed.bytes());
         if (o.no_prefill_borrow && !o.batch && !multi_gpu && !o.vram_elastic &&
             xcache.slots() >= g.n_layers * g.n_expert && strata::kernels::cpu::expert_layout().sk) {
             const size_t free = strata::core::device_free_bytes();
