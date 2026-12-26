@@ -1883,25 +1883,42 @@ bool launch_v70(const GrMulti& m, cudaStream_t st, unsigned long long* stamp_buf
     }
 }
 #endif
+#if defined(STRATA_HIP_GFX906)
+#include "gfx906_hc_dec.cuh"
+#endif
 // v70 = false: never the STRATA_GR_V70 read (fused_gr_selftest's default-read sets)
 void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long long* stamp_buf, int stamp_i0,
-                  bool v70 = true) {
+                  bool v70 = true, bool g906_ok = true) {
     const int n_tok = m.T;
     const bool q8w = m.a[0].s_down != nullptr;   // STRATA_HC_REQ8: w_down / w_up hold int8 codes
+#if defined(STRATA_HIP_GFX906)
+    // STRATA_GFX906_HC_DEC=1: g906::try_read runs the norm itself (gr_norm_split_fast_kernel)
+    const bool g906_read = g906_ok && variant >= kHcSplit && g906::enabled();
+#else
+    const bool g906_read = false;
+#endif
 #if STRATA_GR_FAST_BUILD
     // gfx906: the latency-hidden norm/up (STRATA_GR_FAST=0: off) - the same sums in the same order as the kernels
     // they replace (gr_parity checks the multi-token read against single-token calls bitwise)
     const bool fast = gr_fast();
     if (variant >= kHcSplit) {
-        if (norm_fast_on()) gr_norm_split_fast_kernel<<<dim3((unsigned) n_tok, HC), THREADS, 0, st>>>(m);
-        else gr_norm_split_kernel<<<dim3((unsigned) n_tok, HC), THREADS, 0, st>>>(m);
+        if (!g906_read) {
+            if (norm_fast_on()) gr_norm_split_fast_kernel<<<dim3((unsigned) n_tok, HC), THREADS, 0, st>>>(m);
+            else gr_norm_split_kernel<<<dim3((unsigned) n_tok, HC), THREADS, 0, st>>>(m);
+        }
     } else if (fast) gr_norm_fast_kernel<<<n_tok, THREADS, 0, st>>>(m);
     else gr_norm_multi_kernel<<<n_tok, THREADS, 0, st>>>(m);
 #else
     if (variant >= kHcSplit) {
-        if (norm_fast_on()) gr_norm_split_fast_kernel<<<dim3((unsigned) n_tok, HC), THREADS, 0, st>>>(m);
-        else gr_norm_split_kernel<<<dim3((unsigned) n_tok, HC), THREADS, 0, st>>>(m);
+        if (!g906_read) {
+            if (norm_fast_on()) gr_norm_split_fast_kernel<<<dim3((unsigned) n_tok, HC), THREADS, 0, st>>>(m);
+            else gr_norm_split_kernel<<<dim3((unsigned) n_tok, HC), THREADS, 0, st>>>(m);
+        }
     } else gr_norm_multi_kernel<<<n_tok, THREADS, 0, st>>>(m);
+#endif
+#if defined(STRATA_HIP_GFX906)
+    // STRATA_GFX906_HC_DEC=1: the gfx906 BF16 read (136 down blocks + 128 up blocks, uint4 rows, swizzled shared)
+    if (g906_read && g906::try_read(m, st, stamp_buf, stamp_i0)) return;
 #endif
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
 #if !defined(__HIPCC__)
@@ -11680,14 +11697,14 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4], int* v70 = nullpt
                 for (int k = 0; k < T; ++k) m.a[k] = a[v][k];
                 m.xn = set[v].xn;
                 m.T = T;
-                launch_multi(m, v + 1, st, nullptr, 0, false);   // the default read, never the STRATA_GR_V70 one
+                launch_multi(m, v + 1, st, nullptr, 0, false, false);   // the default read, never the STRATA_GR_V70 one
             }
             for (int v = 4; v < nv; ++v) {                      // STRATA_GR_V70 under plain / split / staged
                 GrMulti m;
                 for (int k = 0; k < T; ++k) m.a[k] = a[v][k];
                 m.xn = set[v].xn;
                 m.T = T;
-                launch_multi(m, v - 3, st, nullptr, 0, true);
+                launch_multi(m, v - 3, st, nullptr, 0, true, false);
             }
             if (T == 1) fused_gr_read(a[3][0], st);
             if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) {
@@ -11838,7 +11855,7 @@ int rdna_gr_check(int dev, std::string* why) {
             for (int k = 0; k < T; ++k) m.a[k] = a[0][k];
             m.xn = set[0].xn;
             m.T = T;
-            launch_multi(m, kHcPlain, st, nullptr, 0, false);
+            launch_multi(m, kHcPlain, st, nullptr, 0, false, false);
             rdna_gr_read_multi(a[1], T, set[1].xn, st, nullptr, 0);
             if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) {
                 if (verdict == 2) *why = "a kernel of the check failed";
@@ -11931,6 +11948,19 @@ void fused_gr_check() {
             std::fprintf(stderr, "strata hc: CUDA%d: the check of the rdna read could not run\n", dev);
         }
     }
+#if defined(STRATA_HIP_GFX906)
+    if (g906::enabled()) {
+        std::string why;
+        const int r = g906::check(dev, &why);
+        if (r == 0) {
+            g906::mark_bad();
+            std::fprintf(stderr, "strata hc: CUDA%d: the gfx906 read differs from the plain read on this card - not used: %s\n",
+                         dev, why.c_str());
+        } else if (r == 1) {
+            std::fprintf(stderr, "strata hc: CUDA%d: the check of the gfx906 read could not run\n", dev);
+        }
+    }
+#endif
 #if !defined(__HIPCC__)
     {
         static bool q8_carve_done[64] = {};
