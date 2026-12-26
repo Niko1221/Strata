@@ -6051,10 +6051,10 @@ int main(int argc, char** argv) {
                 {"STRATA_GR_RDNA", "1"},
                 {"STRATA_ADAPT_OVERLAP", "1"},
 #if !defined(_WIN32)
-                // Windows WDDM RX 6000: omit multi-stream STRATA_SH_STREAM / STRATA_SIDE_MIXER to avoid WDDM
-                // submission overhead & decode stalls (Qwen4 plan A11 / #11304).
+                // Windows WDDM RX 6000 omits multi-stream STRATA_SH_STREAM to avoid WDDM submission overhead & decode
+                // stalls (Qwen4 plan A11 / #9911 / #11304).  STRATA_SIDE_MIXER=2 is omitted on both Windows and Linux
+                // (Q4-02: Linux RX 6700 XT +7.4% to +8.2% faster without it, 6/6 pairs; stays opt-in via env).
                 {"STRATA_SH_STREAM", "1"},
-                {"STRATA_SIDE_MIXER", "2"},
 #endif
                 {"STRATA_ROUTE_WIN", "1"},
                 {"STRATA_B6_MMVQ_ROWS", "1"},
@@ -11790,7 +11790,7 @@ int main(int argc, char** argv) {
                         // For Q4S (.strata) packs whose verify curve is flat for T<=8 and steeper above T=8,
                         // keep Tree capped at mtp_max_t=8 with accurate kPriorQ4s while allowing SAM fast-skip up to T=16.
                         if (o.draft_cap == 0 && o.batch <= 1 && o.spec >= 3 && o.spec <= 8 &&
-                            strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_TREE", true) &&
+                            strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_TREE", false) &&
                             strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_CHAIN", strata::kernels::kWindowMaxT >= 16)) {
                             bool pack_q4s = false;
 #if defined(STRATA_HAVE_Q4S)
@@ -12103,6 +12103,51 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --prefill-head-alias: the %llu-byte output head is prompt workspace\n",
                      (unsigned long long) native_head.weight_bytes());
     }
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+    // Q4-11 (#8221/#9270): bind MTP (and DFlash2) draft head BEFORE the host expert arena registers pages and BEFORE
+    // xcache fills VRAM, like native_head above, so the 170-213 MiB draft head never spills into Windows shared RAM.
+    // STRATA_HIP_PREBIND_MTP=0 restores post-cache bind.
+    bool hip_win_mtp_prebound = false;
+    bool hip_win_df2_prebound = false;
+    uint64_t hip_win_q4s_tier_pinned = 0;
+    bool hip_win_discrete = false;
+    char hip_win_luid[8] = {};
+    uint64_t hip_win_driver_shared_base = 0;
+    {
+        cudaDeviceProp hp{};
+        if (cudaGetDeviceProperties(&hp, primary_device) == cudaSuccess) {
+            hip_win_discrete = (hp.integrated == 0);
+            std::memcpy(hip_win_luid, hp.luid, sizeof(hip_win_luid));
+        } else {
+            (void) cudaGetLastError();
+        }
+        const char* pb_env = ::strata::program::RuntimeConfig::value("STRATA_HIP_PREBIND_MTP");
+        const bool prebind_on = (pb_env == nullptr || pb_env[0] == '\0' || pb_env[0] != '0');
+        if (prebind_on && !prefill_head_alias_bound && !multi_gpu && stages.empty() && native_head.loaded()) {
+            if (!o.mtp.empty()) {
+                if (!mtp.bind(wt, &native_head, nullptr, err)) {
+                    std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str());
+                    return 1;
+                }
+                hip_win_mtp_prebound = true;
+                std::fprintf(stderr, "strata generate: Windows HIP: bound MTP draft head before expert cache (%.1f MiB total MTP VRAM)\n",
+                             (double) mtp.vram_bytes() / 1048576.0);
+            }
+#if defined(STRATA_HAVE_DFLASH2)
+            if (use_df2 && !prefill_head_alias_df2_bound) {
+                df2_offer_head();
+                std::string df2_pb_err;
+                if (df2.bind(wt, &native_head, df2_vocab_path(), df2_pb_err, -1)) {
+                    hip_win_df2_prebound = true;
+                    std::fprintf(stderr, "strata generate: Windows HIP: bound DFlash2 draft head before expert cache\n");
+                } else {
+                    std::fprintf(stderr, "strata generate: Windows HIP: DFlash2 pre-cache bind deferred (%s)\n", df2_pb_err.c_str());
+                }
+            }
+#endif
+        }
+    }
+#endif
     // Create the additional contexts after MTP has secured CUDA0 memory, but
     // before the host arena maps its expert pages into their address spaces.
     for (int r = 1; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0 && !early_remote) {
@@ -12247,6 +12292,49 @@ int main(int argc, char** argv) {
     strata::core::ArenaExpertSource arena_src;
 #if defined(STRATA_HAVE_Q4S)
     strata::core::Q4sExpertSource q4s_src;
+#endif
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+    // Q4-11 (#8221/#9270): post-load and pre-request Windows DXGI shared GPU memory spillover check.
+    uint64_t hip_win_last_spill_warn_excess = 0;
+    bool hip_win_spill_warned = false;
+    auto hip_win_check_shared_spillover = [&](const char* when, bool is_serve, bool always_log_info) {
+        if (!hip_win_discrete) return;
+        uint64_t expected = hip_win_driver_shared_base + (64ull << 20);   // runtime baseline + small verify/copy/prefill pinned staging
+        if (use_df2) expected += (96ull << 20);                            // DFlash2 pinned host staging buffers
+        expected += arena_src.pinned_arena_bytes();
+        expected += src.pinned_bytes();
+        expected += hip_win_q4s_tier_pinned;
+        expected += strata::core::qsa_kv_host_lazy()
+                        ? strata::core::qsa_kv_host_lazy_pinned_bytes()
+                        : strata::core::qsa_kv_host_bytes();
+        if (native_embed.bytes() > 0 && !native_embed.in_vram()) expected += (uint64_t) native_embed.bytes();
+        if (native_head.loaded() && native_head.on_host()) expected += (uint64_t) native_head.weight_bytes();
+        strata::platform::SharedGpuSpillover sp{};
+        std::string sp_why;
+        if (!strata::platform::check_shared_gpu_spillover(hip_win_luid, expected, sp, sp_why)) return;
+        const double use_mib = (double) sp.usage_bytes / 1048576.0;
+        const double exp_mib = (double) sp.expected_bytes / 1048576.0;
+        const double exc_mib = (double) sp.excess_bytes / 1048576.0;
+        const double bud_mib = (double) sp.budget_bytes / 1048576.0;
+        if (sp.spilled) {
+            const bool should_warn = always_log_info || !hip_win_spill_warned ||
+                                     sp.excess_bytes >= hip_win_last_spill_warn_excess + (32ull << 20);
+            if (should_warn) {
+                hip_win_spill_warned = true;
+                hip_win_last_spill_warn_excess = sp.excess_bytes;
+                std::fprintf(stderr,
+                             "strata%s: WARNING: Windows shared GPU memory spillover %s: %.1f MiB excess "
+                             "(DXGI shared %.1f MiB vs %.1f MiB engine-pinned, budget %.1f MiB); WDDM paged GPU "
+                             "memory to system RAM (decode may slow sharply — restart or raise --vram-reserve-mib)\n",
+                             is_serve ? " serve" : " generate", when, exc_mib, use_mib, exp_mib, bud_mib);
+            }
+        } else if (always_log_info) {
+            std::fprintf(stderr,
+                         "strata%s: Windows shared GPU memory %s: %.1f MiB used (%.1f MiB engine-pinned, %.1f MiB excess, "
+                         "budget %.1f MiB) — OK\n",
+                         is_serve ? " serve" : " generate", when, use_mib, exp_mib, exc_mib, bud_mib);
+        }
+    };
 #endif
     strata::core::ExpertSource* srcp = nullptr;
     // #4846 (owner 11-01): the arena first, and when the RAM is still short after the wait and the give-back, the --mmap-experts source
@@ -12545,8 +12633,15 @@ int main(int argc, char** argv) {
                         const int64_t pf_mib = (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
                         int64_t mtp_b = (!o.mtp.empty() && native_head.loaded())
                                             ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+                        if (hip_win_mtp_prebound) mtp_b = 0;   // already allocated before xcache/pin_by_need
+#endif
 #if defined(STRATA_HAVE_DFLASH2)
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+                        if (use_df2 && native_head.loaded()) mtp_b += (hip_win_df2_prebound ? 0 : df2_head_bytes()) + (48 << 20) + (o.serve ? (112 << 20) : 0);
+#else
                         if (use_df2 && native_head.loaded()) mtp_b += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging)
+#endif
 #endif
                         if (stages.empty())
                             for (const auto& d : slot_mtp) mtp_b += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
@@ -12850,6 +12945,26 @@ int main(int argc, char** argv) {
     int64_t auto_nb_saved_chunk = 0;
     int64_t auto_nb_own_mib = 0;
     int64_t auto_nb_keep_mib = 0;
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+    // Q4-11: sample Windows PAL/HIP/hipBLASLt + PinReserve fixed shared-memory baseline after GEMM warm-up
+    // and host-arena registration, right before xcache fills VRAM (only when dedicated VRAM is not under pressure).
+    if (hip_win_discrete) {
+        if (g_warm_thr.joinable()) g_warm_thr.join();
+        uint64_t sb0 = 0, su0 = 0;
+        std::string sw0;
+        const bool local_ok = strata::core::device_free_bytes() > (256ull << 20);
+        if (strata::platform::gpu_shared_memory_budget(hip_win_luid, sb0, su0, sw0)) {
+            uint64_t known0 = arena_src.pinned_arena_bytes() + src.pinned_bytes() + hip_win_q4s_tier_pinned;
+            known0 += strata::core::qsa_kv_host_lazy()
+                          ? strata::core::qsa_kv_host_lazy_pinned_bytes()
+                          : strata::core::qsa_kv_host_bytes();
+            if (native_embed.bytes() > 0 && !native_embed.in_vram()) known0 += (uint64_t) native_embed.bytes();
+            if (native_head.loaded() && native_head.on_host()) known0 += (uint64_t) native_head.weight_bytes();
+            const uint64_t diff0 = su0 > known0 ? (su0 - known0) : 0;
+            hip_win_driver_shared_base = local_ok ? diff0 : std::min<uint64_t>(diff0, 64ull << 20);
+        }
+    }
+#endif
     if (o.expert_cache < 0) {
         // Ensure background GEMM library warm-up finished before measuring free VRAM (avoids racing cuBLAS/hipBLAS init).
         if (g_warm_thr.joinable()) g_warm_thr.join();
@@ -12999,12 +13114,19 @@ int main(int argc, char** argv) {
         int64_t mtp_bind = (!o.mtp.empty() && native_head.loaded())
                                ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab)
                                : (mtp_first && last_st->head.loaded()) ? (int64_t) mtp.bind_bytes(last_st->head.row_bytes(), n_vocab) : 0;
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+        if (hip_win_mtp_prebound) mtp_bind = 0;   // already bound and deducted from free_b before xcache
+#endif
         // (with a layer split the slot drafters bind on the last stage, whose cache is sized from what is free there)
         if (stages.empty())
             for (const auto& d : slot_mtp)
                 mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
 #if defined(STRATA_HAVE_DFLASH2)
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+        if (use_df2 && native_head.loaded()) mtp_bind += (hip_win_df2_prebound ? 0 : df2_head_bytes()) + (48 << 20) + (o.serve ? (112 << 20) : 0);
+#else
         if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
+#endif
 #endif
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t max_blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
@@ -14461,6 +14583,9 @@ int main(int argc, char** argv) {
                     budget = budget / 4 * 3;
                 }
                 if (got > 0) {
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+                    hip_win_q4s_tier_pinned = got;
+#endif
                     // RAM pressure: what the tier does not hold (and every VRAM-held expert, whose pages were handed back) must stay in the
                     // page cache beside ~2 GiB the engine allocates later, or an evicted expert comes back from the drive: then the adaptive
                     // swaps evict only tier-held experts (Q4sExpertSource::evict_skipped).
@@ -19103,9 +19228,14 @@ int main(int argc, char** argv) {
         ver.bind_providers(cuda_providers);
 #endif
         ver.bind_compiled_engine(&compiled_engine);
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+        const bool mtp_prebound_srv = prefill_head_alias_bound || hip_win_mtp_prebound;
+#else
+        const bool mtp_prebound_srv = prefill_head_alias_bound;
+#endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
-            (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
+            (use_mtp && !mtp_prebound_srv && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
                                   pipe ? pl_mtp_R : ver.final_R_all(), err))) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             return 1;
@@ -19117,7 +19247,7 @@ int main(int argc, char** argv) {
             o.spec = w.spec, o.lookup_max_t = w.lookup_max_t, o.mtp_max_t = w.mtp_max_t;
             if (!o.lookup_sizes.empty()) o.lookup_sizes += "," + std::to_string(o.spec);   // (the listed sizes may all be wider)
         }
-        if (prefill_head_alias_bound && use_mtp) mtp.set_window_R(ver.final_R_all());
+        if (mtp_prebound_srv && use_mtp) mtp.set_window_R(pipe ? pl_mtp_R : ver.final_R_all());
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
             peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
@@ -19231,10 +19361,10 @@ int main(int argc, char** argv) {
             const bool ubtree_want = (ue_srv != nullptr && ue_srv[0] != '\0')
                 ? (std::atoi(ue_srv) > 0)
 #ifdef STRATA_RTX30_CUDA
-                : (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_TREE", true) ||
+                : (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_TREE", false) ||
                    strata::core::rtx30_q4_feature_exact("STRATA_RTX30_Q4_TREE", false));
 #else  // not STRATA_RTX30_CUDA: the base text
-                : strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_TREE", true);
+                : strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_TREE", false);
 #endif  // STRATA_RTX30_CUDA
             if (ubtree_want && !multi_gpu && n_stages == 1 && ple_tree_ok) {
 #ifdef STRATA_RTX30_CUDA
@@ -19259,13 +19389,18 @@ int main(int argc, char** argv) {
                 }
                 serve_ubtree_ready = true;
             }
-            if (!prefill_head_alias_df2_bound) df2_offer_head();
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+            const bool df2_prebound_srv = prefill_head_alias_df2_bound || hip_win_df2_prebound;
+#else
+            const bool df2_prebound_srv = prefill_head_alias_df2_bound;
+#endif
+            if (!df2_prebound_srv) df2_offer_head();
             // where the drafter's weights come from: the last stage's card by default (its head rows and embedding path), as the MTP's
             const bool df2_on_last = multi_gpu && last_st != nullptr && !df2_first;
             const bool df2_chain = n_stages > 1;   // the taps come from several verifiers (gather_taps lands them on the drafter's card)
             if (df2.device() != strata::core::primary_device() && strata::core::native_embed() != nullptr && strata::core::native_embed()->in_vram()) why_not = "the embedding table sits in the primary card's VRAM (STRATA_EMBED_VRAM), out of reach of the drafter's card";
             else if (!(df2_chain ? ver.tapping_chain() : ver.tapping())) why_not = "the verifier keeps no taps here";
-            else if ((!prefill_head_alias_df2_bound && !df2.bind(df2_on_last ? last_st->wt : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), why_not, df2_first ? last_st->dev : -1)) ||
+            else if ((!df2_prebound_srv && !df2.bind(df2_on_last ? last_st->wt : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), why_not, df2_first ? last_st->dev : -1)) ||
                      !df2.prepare(df2_chain ? df2.landing() : ver.tap_dev(), why_not) ||
                      !(multi_gpu ? df2_stage_prompt_taps_reserve(why_not) : sp.reserve_taps(df2.tap_layers(), 2048, g.n_embd, why_not, o.draft_tap_block))) {
                 if (why_not.empty()) why_not = "the drafter could not be set up";
@@ -23319,6 +23454,9 @@ int main(int argc, char** argv) {
             if (cudaGetDevice(&rdev) == cudaSuccess && strata::core::conversation_copy_stream_prewarm(rdev))
                 std::fprintf(stderr, "strata serve: conversation copy stream ready on GPU %d before the first request\n", rdev);
         }
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+        hip_win_check_shared_spillover("after load", true, true);
+#endif
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
         std::string line;
@@ -28298,6 +28436,9 @@ int main(int argc, char** argv) {
                                      (long long) strata::core::vram_request_reserve_mib(o.vram_reserve_mib, vf, kVramSafeMib));
                     }
                 }
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+                hip_win_check_shared_spillover("before request", true, false);
+#endif
             }
             // a STOP that arrived between requests is stale.  A GEN / GENI line had it cleared as it was queued (one
             // sent after it is for it); a BGEN (admit_slot set) and every other line are cleared here as before, unless
@@ -38620,10 +38761,17 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "\n");
         }
         if (!o.mtp.empty()) {
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+            if (!hip_win_mtp_prebound && !mtp.bind(wt, &native_head, nullptr, err)) {
+                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                return 1;
+            }
+#else
             if (!mtp.bind(wt, &native_head, nullptr, err)) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
             }
+#endif
             prefill.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
                 if (mtp.cell_floor_enabled() && prefill.kva_floor() > mtp.cell_floor()) mtp.set_cell_floor(prefill.kva_floor());   // KVA
                 // cell i pairs R_i with the token at i + 1 (every such token is in the prompt)
@@ -39020,17 +39168,33 @@ int main(int argc, char** argv) {
             peer.set_target_flag(ver.h_flag());
             peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
         }
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+        if (use_mtp) {
+            if (hip_win_mtp_prebound) {
+                mtp.set_window_R(ver.final_R_all());
+            } else if (!mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
+                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                return 1;
+            }
+        }
+#else
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+#endif
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2 && !ver.tapping()) {
             std::fprintf(stderr, "strata generate: --draft dflash2: the verifier keeps no taps here; the MTP drafts instead\n");
             use_df2 = false;
         }
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+        if (use_df2 && !hip_win_df2_prebound) df2_offer_head();
+        if (use_df2 && !hip_win_df2_prebound && !df2.bind(wt, &native_head, df2_vocab_path(), err)) {
+#else
         if (use_df2) df2_offer_head();
         if (use_df2 && !df2.bind(wt, &native_head, df2_vocab_path(), err)) {
+#endif
             std::fprintf(stderr, "strata generate: --draft dflash2: %s. It needs about 1.2 GiB of VRAM in all (the pack 0.76 GiB, buffers and K/V ring "
                                  "0.25 GiB, a draft head 0.2 GiB); --vram-reserve-mib 1900 keeps it (the expert cache gives up about 2.5%% of its experts "
                                  "to the CPU). The MTP drafts instead.\n", err.c_str());
@@ -39049,7 +39213,7 @@ int main(int argc, char** argv) {
 #endif
             } else if (!g_deterministic) {
 #if defined(STRATA_USE_HIP)
-                if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_TREE", true)) ureq = 1;
+                if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_TREE", false)) ureq = 1;
 #else
                 int dev = 0, maj = 0, min = 0;
                 if (cudaGetDevice(&dev) == cudaSuccess &&
@@ -39079,6 +39243,9 @@ int main(int argc, char** argv) {
         }
         if (use_df2) std::fprintf(stderr, "strata generate: DFlash2 drafter on (%s, graphs captured in %.0f ms), %s\n", o.draft_model.c_str(), df2.ms_capture, df2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP layer stays as the fallback");
         else if (o.draft == "dflash2" && o.draft_mtp_spec_set && o.spec > o.draft_mtp_spec) o.spec = o.draft_mtp_spec;   // fell back: the MTP's own window
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+        hip_win_check_shared_spillover("after load", false, true);
+#endif
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
         bool df2_overlap_ctx = false;
         {

@@ -7,6 +7,14 @@
 #include "strata/prefill/pf_fused_override.hpp"
 #include "strata/prefill/own_only_switches.hpp"
 #include "strata/core/spill_gate.hpp"
+#include "strata/platform/memory.hpp"
+
+namespace strata::core {
+// Pure Q4-16 (#9633) test hooks defined in arch_defaults.cpp (no GPU needed).
+bool igpu_prompt_set_enabled(const char* gcn_arch, bool windows, bool halo_active);
+std::vector<std::pair<std::string, std::string>> igpu_default_env(
+    const char* gcn_arch, bool integrated, bool windows, bool halo_active);
+}  // namespace strata::core
 
 #include <algorithm>
 #include <cstdio>
@@ -186,16 +194,14 @@ int main() {
                 CHECK(find(lin, kv.first.c_str()) != nullptr && *find(lin, kv.first.c_str()) == kv.second);
             }
         }
-        // other architectures: the platform changes nothing (gfx12 adds GPU_ENABLE_PAL_SDMA on Windows)
-        for (const char* a : {"gfx1100", "gfx1030", "gfx1103", "gfx1150", "gfx1152", ""}) {
+        // other architectures: the platform changes nothing (#10134: dead GPU_ENABLE_PAL_SDMA pruned from gfx12)
+        for (const char* a : {"gfx1100", "gfx1030", "gfx1103", "gfx1150", "gfx1152", "gfx1200", "gfx1201", ""}) {
             CHECK(arch_default_env(a, false, true) == arch_default_env(a, false, false));
             CHECK(arch_default_env(a, true, true) == arch_default_env(a, true, false));
         }
         for (const char* a : {"gfx1201", "gfx1200"}) {
-            CHECK(arch_default_env(a, false, true).size() == arch_default_env(a, false, false).size() + 1);
-            CHECK(find(arch_default_env(a, false, true), "GPU_ENABLE_PAL_SDMA") != nullptr);
+            CHECK(find(arch_default_env(a, false, true), "GPU_ENABLE_PAL_SDMA") == nullptr);
             CHECK(find(arch_default_env(a, false, false), "GPU_ENABLE_PAL_SDMA") == nullptr);
-            CHECK(arch_default_env(a, true, true) == arch_default_env(a, true, false));
         }
         CHECK(arch_default_env(nullptr, false, true).empty());
         // the build's own platform answers like the explicit form (the one-argument form reads STRATA_DEFAULTS, unset here)
@@ -240,19 +246,14 @@ int main() {
     put("STRATA_GFX12_DEFAULTS", "0");
     CHECK(!gfx12_prefill_share_default("gfx1201", false));
     unset("STRATA_GFX12_DEFAULTS");
-    // gfx12: the exact prompt & decode switches (plus GPU_ENABLE_PAL_SDMA on Windows), no bit-changing one
+    // gfx12: the exact prompt & decode switches (#10134: dead GPU_ENABLE_PAL_SDMA pruned), no bit-changing one
     unset("STRATA_GFX12_DEFAULTS");
     for (const char* a : {"gfx1200", "gfx1201", "gfx1201:sramecc-:xnack-"}) {
         const auto t = arch_default_env(a);
-#if defined(_WIN32)
-        constexpr size_t kG12ExtraWin = 1;
-#else
-        constexpr size_t kG12ExtraWin = 0;
-#endif
 #if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
-        CHECK(t.size() == 25 + kG12ExtraWin);
+        CHECK(t.size() == 25);
 #else
-        CHECK(t.size() == 24 + kG12ExtraWin);   // the q4_lite (Qwen4-35B-A3B) build leaves STRATA_ATTN_LANECELL out (arch_defaults.cpp)
+        CHECK(t.size() == 24);   // the q4_lite (Qwen4-35B-A3B) build leaves STRATA_ATTN_LANECELL out (arch_defaults.cpp)
 #endif
         bool attn_lane = false, attn_merge = false, attn_v3 = false, sel_long = false, tsum = false, expdec = false, q8p = false;
         for (const auto& kv : t) {
@@ -551,8 +552,8 @@ int main() {
         CHECK(std::getenv("STRATA_PF_FUSED") == nullptr);       // unconfigured discrete (discrete RDNA3 is tested in gfx11_extra_test)
         apply_arch_defaults("gfx1103", false);
         CHECK(std::getenv("STRATA_PF_FUSED") == nullptr);       // a mixed box (iGPU + dGPU)
-        apply_arch_defaults("gfx1201", false);
-        CHECK(std::getenv("STRATA_PF_FUSED") == nullptr);
+        apply_arch_defaults("gfx90a", false);
+        CHECK(std::getenv("STRATA_PF_FUSED") == nullptr);       // unconfigured discrete (gfx11/gfx12 WMMA sets are tested in gfx11/12_extra_test)
         apply_arch_defaults("gfx1152", true);
         CHECK(std::getenv("STRATA_PF_FUSED") == nullptr);
         apply_arch_defaults("gfx1103", true);
@@ -695,16 +696,12 @@ int main() {
                 for (const auto& kv : t) if (kv.first == k) return true;
                 return false;
             };
-#if defined(_WIN32)
-            constexpr size_t kG12WinExtra = 1;
-#else
-            constexpr size_t kG12WinExtra = 0;
-#endif
 #if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
-            CHECK(t26.size() == 5 && t27.size() == 25 + kG12WinExtra);
+            CHECK(t26.size() == 5 && t27.size() == 25);
 #else
-            CHECK(t26.size() == 5 && t27.size() == 24 + kG12WinExtra);   // the HIP Qwen4 (q4_lite) build: no STRATA_ATTN_LANECELL
+            CHECK(t26.size() == 5 && t27.size() == 24);   // the HIP Qwen4 (q4_lite) build: no STRATA_ATTN_LANECELL
 #endif
+            CHECK(!has(t26, "GPU_ENABLE_PAL_SDMA") && !has(t27, "GPU_ENABLE_PAL_SDMA"));
             CHECK(has(t26, "STRATA_GDN_HEAD") && has(t26, "STRATA_CVEC_FUSE"));
             CHECK(!has(t26, "STRATA_ATTN_LANECELL") && !has(t26, "STRATA_ATTN_MERGE_V2") && !has(t26, "STRATA_TSUM") && !has(t26, "STRATA_EXPDEC"));
 #if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
@@ -940,15 +937,49 @@ int main() {
             const auto win_tbl = arch_default_env(a, false, true);
             CHECK(!contains(win_tbl, "STRATA_SH_STREAM"));
         }
-        // RDNA4 (gfx1200 / gfx1201): never enable bit-changing prompt GEMM / fused switches or SH_STREAM in exact table,
-        // and Linux vs Windows delta must be strictly GPU_ENABLE_PAL_SDMA (+1 on Windows).
+        // RDNA4 (gfx1200 / gfx1201): never enable bit-changing prompt GEMM / fused switches, SH_STREAM, or dead GPU_ENABLE_PAL_SDMA (#10134).
         for (const char* a : {"gfx1200", "gfx1201"}) {
             const auto lin = arch_default_env(a, false, false);
             const auto win = arch_default_env(a, false, true);
-            CHECK(win.size() == lin.size() + 1);
-            CHECK(contains(win, "GPU_ENABLE_PAL_SDMA") && !contains(lin, "GPU_ENABLE_PAL_SDMA"));
+            CHECK(win.size() == lin.size());
+            CHECK(!contains(win, "GPU_ENABLE_PAL_SDMA") && !contains(lin, "GPU_ENABLE_PAL_SDMA"));
             CHECK(!contains(lin, "STRATA_SH_STREAM") && !contains(win, "STRATA_SH_STREAM"));
             CHECK(!contains(lin, "STRATA_PF_GEMM") && !contains(lin, "STRATA_PF_FUSED"));
+        }
+        // Q4-16 (#9633): Linux Strix Halo (gfx1151) with halo_q4_active() (including exact mode for .strata tiers) gets the
+        // full 14-switch matrix-core prompt set, matching Windows Strix Halo (2.5x prompt fix).
+        {
+            unset("STRATA_IGPU_DEFAULTS");
+            unset("STRATA_IGPU_PROMPT_SET");
+            put("STRATA_HALO_Q4_EXACT", "1");
+            CHECK(igpu_prompt_set_enabled("gfx1151", false, true));
+            CHECK(igpu_prompt_set_enabled("gfx1151:sramecc-:xnack-", false, true));
+            CHECK(!igpu_prompt_set_enabled("gfx1151", false, false));
+            const auto lin_halo = igpu_default_env("gfx1151", true, false, true);
+            const auto win_halo = igpu_default_env("gfx1151", true, true, false);
+            CHECK(lin_halo.size() == 14 && lin_halo == win_halo);
+            CHECK(contains(lin_halo, "STRATA_PF_F16") && contains(lin_halo, "STRATA_PF_P1A") && contains(lin_halo, "STRATA_PF_FUSED"));
+            CHECK(igpu_default_env("gfx1151", false, false, true).empty());   // discrete must stay empty
+            put("STRATA_IGPU_PROMPT_SET", "0");
+            CHECK(!igpu_prompt_set_enabled("gfx1151", false, true));
+            CHECK(igpu_default_env("gfx1151", true, false, true).empty());
+            unset("STRATA_IGPU_PROMPT_SET");
+            unset("STRATA_HALO_Q4_EXACT");
+        }
+        // Q4-11 (#8221/#9270): Windows shared GPU memory spillover rule (100 MiB threshold above engine-pinned bytes).
+        {
+            using strata::platform::evaluate_shared_gpu_spillover;
+            const uint64_t MiB = 1ull << 20;
+            const auto ok0 = evaluate_shared_gpu_spillover(512 * MiB, 16384 * MiB, 512 * MiB);
+            CHECK(!ok0.spilled && ok0.excess_bytes == 0);
+            const auto ok_under = evaluate_shared_gpu_spillover(611 * MiB, 16384 * MiB, 512 * MiB);
+            CHECK(!ok_under.spilled && ok_under.excess_bytes == 99 * MiB);
+            const auto spill_at = evaluate_shared_gpu_spillover(612 * MiB, 16384 * MiB, 512 * MiB);
+            CHECK(spill_at.spilled && spill_at.excess_bytes == 100 * MiB);
+            const auto spill_hi = evaluate_shared_gpu_spillover(900 * MiB, 16384 * MiB, 512 * MiB);
+            CHECK(spill_hi.spilled && spill_hi.excess_bytes == 388 * MiB);
+            const auto less_than_pinned = evaluate_shared_gpu_spillover(200 * MiB, 16384 * MiB, 512 * MiB);
+            CHECK(!less_than_pinned.spilled && less_than_pinned.excess_bytes == 0);
         }
         // RDNA2 (gfx1030/1031/1032) discrete: prompt_f16 on for both Linux & Windows, arch_default_env keeps no regressions (#9911).
         for (const char* a : {"gfx1030", "gfx1031", "gfx1032"}) {

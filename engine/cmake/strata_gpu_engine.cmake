@@ -1086,6 +1086,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME native_i8_q3k COMMAND native_i8_parity --q3k)
     set_tests_properties(native_i8_q3k PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300
       ENVIRONMENT "STRATA_EXPERT_I8=1;STRATA_EXPERT_I8_KQUANTS=1;STRATA_R9700_Q4=0")
+    add_test(NAME native_i8_q3k_rdna23 COMMAND native_i8_parity --q3k)
+    set_tests_properties(native_i8_q3k_rdna23 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300
+      ENVIRONMENT "STRATA_EXPERT_I8=1;STRATA_EXPERT_I8_KQUANTS=1;STRATA_RDNA23=1;STRATA_R9700_Q4=0")
     add_test(NAME native_i8_q3k_prompt_off COMMAND native_i8_parity --q3k-prompt-off)
     set_tests_properties(native_i8_q3k_prompt_off PROPERTIES SKIP_RETURN_CODE 77
       ENVIRONMENT "STRATA_EXPERT_I8=0;STRATA_EXPERT_I8_KQUANTS=1;STRATA_R9700_Q4=0")
@@ -1462,7 +1465,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
 
   # Plan v0.3 P0.1: working-set lock of a host region (CPU only).
   add_executable(platform_memory_test src/platform/memory_test.cpp)
-  target_link_libraries(platform_memory_test PRIVATE strata_core ${_strata_gpu_runtime_target})
+  target_link_libraries(platform_memory_test PRIVATE strata_core strata_kernels_cpu ${_strata_gpu_runtime_target})
   add_test(NAME platform_memory_test COMMAND platform_memory_test)
   set_tests_properties(platform_memory_test PROPERTIES SKIP_RETURN_CODE 77)   # the system refused to lock the region (small memory-lock limit): skipped, with the reason printed
 
@@ -1480,7 +1483,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # #3350 / #3470: the conversation copy streams and events are pooled across short-lived threads (needs a device, else skips)
   add_executable(conversation_copy_streams_test src/core/conversation_copy_streams_test.cpp)
   target_include_directories(conversation_copy_streams_test PRIVATE include)
-  target_link_libraries(conversation_copy_streams_test PRIVATE strata_core ${_strata_gpu_runtime_target})
+  target_link_libraries(conversation_copy_streams_test PRIVATE strata_core strata_kernels_cpu ${_strata_gpu_runtime_target})
   add_test(NAME conversation_copy_streams_test COMMAND conversation_copy_streams_test)
   set_tests_properties(conversation_copy_streams_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 

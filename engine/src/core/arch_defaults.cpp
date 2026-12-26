@@ -77,7 +77,6 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         t.push_back({"STRATA_SMALL_UNR", "3"});
         t.push_back({"STRATA_GR_Q32_G", "2"});
         t.push_back({"STRATA_GR_Q8_PFS", "1"});
-        if (windows) t.push_back({"GPU_ENABLE_PAL_SDMA", "1"});
         return t;
     }
 #if defined(STRATA_HIP_GFX1150)
@@ -183,19 +182,15 @@ bool igpu_prompt_defaults_arch(const char* gcn_arch) {
            strata::kernels::gfx_arch_is(gcn_arch, "gfx1151");
 }
 
-bool igpu_prompt_set_enabled(const char* gcn_arch, bool windows) {
+bool igpu_prompt_set_enabled(const char* gcn_arch, bool windows, bool halo_active) {
     const char* off = std::getenv("STRATA_IGPU_DEFAULTS");
     if (off != nullptr && off[0] == '0') return false;
     const char* e = std::getenv("STRATA_IGPU_PROMPT_SET");
     if (e != nullptr && e[0] == '1') return true;
     if (e != nullptr && e[0] == '0') return false;
-    // 0.2.8: Strix Halo (gfx1151) gets the matrix-core prompt set on Windows by default.  Measured on the strix box
-    // (Qwen3.8-Flash-Next IQ3_S, engine 0.1.52, ids prompts of 4,095 / 8,191 tokens, interleaved pairs, one engine at a
-    // time): 4K 690 -> 1,090 and 8K 785 -> 1,183 on the f-024-strix-pp branch (0.2.3 engine, the same switches as
-    // environment variables), i.e. x1.58 / x1.51; the first-token KL against the accepted HC_Q8 bar was 0.0088 mean
-    // (0.0228 allowed), top-1 the same on every prompt.  Linux gfx1151 stays opt-in until it is measured there; gfx1103
-    // keeps its own rule below.
-    if ((windows || halo_q4_fast()) && strata::kernels::gfx_arch_is(gcn_arch, "gfx1151")) return true;
+    // 0.2.8 / #9633: Strix Halo (gfx1151) gets the matrix-core prompt set on Windows and whenever STRATA_HALO_Q4 is active
+    // on Linux (including exact mode STRATA_HALO_Q4_EXACT=1 used for .strata tiers).
+    if ((windows || halo_active) && strata::kernels::gfx_arch_is(gcn_arch, "gfx1151")) return true;
 #if defined(STRATA_HIP_GFX1150)
     // 0.2.34 (GFX1150, builds with gfx1150 only): the Radeon 890M on Windows gets the matrix-core prompt set by default.  Measured on the
     // 890M (EVO-X1, Qwen4-35B-A3B Compact v3 on the main strata, 3 rotated rounds): prompt 163.6 / 156.4 -> 349.2 / 341.5 tok/s at 4K / 16K
@@ -204,6 +199,10 @@ bool igpu_prompt_set_enabled(const char* gcn_arch, bool windows) {
     if (windows && strata::kernels::gfx_arch_is(gcn_arch, "gfx1150")) return true;
 #endif
     return kIgpuPromptSetDefaultOn && !windows && strata::kernels::gfx_arch_is(gcn_arch, "gfx1103");
+}
+
+bool igpu_prompt_set_enabled(const char* gcn_arch, bool windows) {
+    return igpu_prompt_set_enabled(gcn_arch, windows, halo_q4_active());
 }
 
 bool igpu_uma_arena_default(const char* gcn_arch, bool integrated, bool windows, bool on) {
@@ -238,15 +237,10 @@ bool igpu_fused_prompt_default(const char* gcn_arch, bool integrated, bool windo
     return igpu_prompt_defaults_arch(gcn_arch);
 }
 
-std::vector<std::pair<std::string, std::string>> igpu_default_env(const char* gcn_arch, bool integrated) {
+std::vector<std::pair<std::string, std::string>> igpu_default_env(const char* gcn_arch, bool integrated, bool win, bool halo_active) {
     std::vector<std::pair<std::string, std::string>> t;
     if (!integrated || !igpu_prompt_defaults_arch(gcn_arch)) return t;
-#if defined(_WIN32)
-    const bool win = true;
-#else
-    const bool win = false;
-#endif
-    if (!igpu_prompt_set_enabled(gcn_arch, win)) return t;
+    if (!igpu_prompt_set_enabled(gcn_arch, win, halo_active)) return t;
     // Measured on a Radeon 780M (gfx1103, P2006, Q2_0, notes-153-igpu.md / notes-148-amd.md): prompts 109.5 -> 214.7 tok/s
     // with the first four, 233 with HC_UPMIX, decode unchanged.  Dense projections are 63% of a prompt's GPU time there.
     t = {
@@ -257,10 +251,9 @@ std::vector<std::pair<std::string, std::string>> igpu_default_env(const char* gc
         {"STRATA_SELECT_ALT_MIN_TOKENS", "28672"},
         {"STRATA_HC_UPMIX", "1"},      // the hyper-connection up projection with its epilogue
     };
-    // gfx1151 (Strix Halo) on Windows: SELECT_WMMA is in since 0.2.9 (x1.008 at 8K, x1.037 at 32K, x1.077 at 64K), and PF_FUSED (the
-    // fused int8 gate/up prompt experts, #136) measured x1.12 there and joins the set.  The 780M and the 890M keep the
-    // table above exactly as measured on them.
-    if ((win || halo_q4_fast()) && strata::kernels::gfx_arch_is(gcn_arch, "gfx1151")) {
+    // gfx1151 (Strix Halo) on Windows or Linux with STRATA_HALO_Q4 active (including exact mode, #9633): full 14-switch
+    // matrix-core prompt & Wave32 decode table.  The 780M and the 890M keep the table above exactly as measured on them.
+    if ((win || halo_active) && strata::kernels::gfx_arch_is(gcn_arch, "gfx1151")) {
         t = {
             {"STRATA_HIP_WMMA", "1"},
             {"STRATA_PF_GEMM", "1"},
@@ -285,6 +278,15 @@ std::vector<std::pair<std::string, std::string>> igpu_default_env(const char* gc
         };
     }
     return t;
+}
+
+std::vector<std::pair<std::string, std::string>> igpu_default_env(const char* gcn_arch, bool integrated) {
+#if defined(_WIN32)
+    const bool win = true;
+#else
+    const bool win = false;
+#endif
+    return igpu_default_env(gcn_arch, integrated, win, halo_q4_active());
 }
 
 static void set_default(const std::pair<std::string, std::string>& kv) {

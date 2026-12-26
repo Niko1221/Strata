@@ -721,12 +721,13 @@ __device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __res
         const int sc = scales[4 * i];
         const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-#if defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__)
         const int vi = sub32_bytes(vil | vih);
+        sumf += d8[i] * float(__mul24(STRATA_DP4A(vi, u[i], 0), sc));
 #else
         const int vi = __vsubss4(vil | vih, 0x20202020);
-#endif
         sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
+#endif
     }
     return d * sumf;
 }
@@ -741,12 +742,13 @@ __device__ __forceinline__ float q6_q8_dot_sc(int vl, int vh, const int* __restr
         const int sc = scs[i];
         const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-#if defined(STRATA_HIP_GFX906)
+#if defined(__HIPCC__) && !defined(__gfx1200__) && !defined(__gfx1201__)
         const int vi = sub32_bytes(vil | vih);
+        sumf += d8[i] * float(__mul24(STRATA_DP4A(vi, u[i], 0), sc));
 #else
         const int vi = __vsubss4(vil | vih, 0x20202020);
-#endif
         sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
+#endif
     }
     return d * sumf;
 }
@@ -2828,11 +2830,34 @@ bool try_launch_wide_exact(const void* weights, const void* x_q8_1, float* y, in
 }
 #endif
 
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+template<int NCOLS>
+static void launch_q8_0_k512_rdna2(const Q80Block* w, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
+    const unsigned grid = unsigned((n_out + 7) / 8);
+    native_mmvq_q8_0_k512_r97_kernel<NCOLS><<<dim3(grid), dim3(256), 0, s>>>(w, x, y, n_in, n_out);
+}
+#endif
 template<typename F>
 void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
                   void* stream) {
     const auto s = static_cast<cudaStream_t>(stream);
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+        if (g_multi_exact && n_in == 512 && ncols >= 2 && ncols <= 8 && strata::core::rdna23_active()) {
+            const auto* w = static_cast<const Q80Block*>(weights);
+            const auto* x = static_cast<const Q81Block*>(x_q8_1);
+            switch (ncols) {
+                case 2: launch_q8_0_k512_rdna2<2>(w, x, y, n_in, n_out, s); return;
+                case 3: launch_q8_0_k512_rdna2<3>(w, x, y, n_in, n_out, s); return;
+                case 4: launch_q8_0_k512_rdna2<4>(w, x, y, n_in, n_out, s); return;
+                case 5: launch_q8_0_k512_rdna2<5>(w, x, y, n_in, n_out, s); return;
+                case 6: launch_q8_0_k512_rdna2<6>(w, x, y, n_in, n_out, s); return;
+                case 7: launch_q8_0_k512_rdna2<7>(w, x, y, n_in, n_out, s); return;
+                case 8: launch_q8_0_k512_rdna2<8>(w, x, y, n_in, n_out, s); return;
+                default: break;
+            }
+        }
+    }
     if constexpr (kR97WideDenseFmt<F>) {
         const bool r97_wide = strata::core::r9700_q4_mmvq_wide() || strata::core::kqp_amd_dec();
         const bool r97_grp  = strata::core::r9700_q4_mmvq_grp()  || strata::core::kqp_amd_dec();
@@ -3249,12 +3274,23 @@ struct IlQ6K {
             x.u(kby + r.bq8_offset + 2 * i, iqs % 8, u[i]);
             x.scales(kby + r.bq8_offset + 2 * i, d8[i]);
         }
+#if defined(__HIPCC__)
+        const int vi0 = sub32_bytes((r.vl & 0x0f0f0f0f) | ((r.vh << 4) & 0x30303030));
+        const int vi1 = sub32_bytes(((r.vl >> 4) & 0x0f0f0f0f) | (r.vh & 0x30303030));
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            float sumf = d8[0][c] * float(__mul24(STRATA_DP4A(vi0, u[0][c], 0), r.sc0));
+            sumf += d8[1][c] * float(__mul24(STRATA_DP4A(vi1, u[1][c], 0), r.sc1));
+            out[c] = r.d * sumf;
+        }
+#else
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             const int uc[2] = {u[0][c], u[1][c]};
             const float dc[2] = {d8[0][c], d8[1][c]};
             out[c] = q6_q8_dot_sc(r.vl, r.vh, uc, r.sc0, r.sc1, r.d, dc);
         }
+#endif
     }
     // P1: the two scale bytes loaded with the rest (F::W keeps a pointer into the block, which would put their loads
     // in the compute phase); q6_q8_dot_sc is q6_q8_dot_impl's expression
@@ -6189,7 +6225,7 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
     }
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
-    if (ncols == 1 && n_in == 512 && n_out > 0 && (strata::core::r9700_q4_mmvq_lds() || strata::core::kqp_amd_dec())) {
+    if (ncols == 1 && n_in == 512 && n_out > 0 && (strata::core::r9700_q4_mmvq_lds() || strata::core::kqp_amd_dec() || strata::core::rdna23_active())) {
         const auto* w = static_cast<const Q80Block*>(weights);
         const auto* x = static_cast<const Q81Block*>(x_q8_1);
         const unsigned grid = unsigned((n_out + 7) / 8);
