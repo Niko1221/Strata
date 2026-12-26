@@ -15,7 +15,7 @@ function harness(){
   mcpInfo:{tools:0},thinkingForFamily:v=>v,renderChat(){},appendReply:()=>({}),refreshAfterReply(){},$:()=>({lastElementChild:{}}),
   AbortController,TextEncoder,TextDecoder,performance,setTimeout:()=>1,clearTimeout(){},window:{addEventListener(){},removeEventListener(){}},document:{addEventListener(){},removeEventListener(){}},
   setBusy(){},paintLive(){},projectionLoaded:()=>false,headers:()=>({}),requestAnimationFrame:()=>1,cancelAnimationFrame(){},
-  updateAssistant(){},scrollDown(){},saveChat(){},settlePending(){},toast(){},fmt:String,tr:(_k,s)=>s,userText:m=>m.text,
+  updateAssistant(){},scrollDown(){},saveChat(){return true},submitting:null,settlePending(){},toast(){},fmt:String,tr:(_k,s)=>s,userText:m=>m.text,
   fetch:async (_u,o)=>{
    sent.push(JSON.parse(o.body));
    const events=[{choices:[{delta:{reasoning_content:"Synthetic reasoning"}}]},{choices:[{delta:{content:"Answer"}}]}, {choices:[{delta:{},finish_reason:term}],usage:{completion_tokens:5}}];
@@ -62,5 +62,59 @@ function harness(){
  h.ctxt.messages=previous;
  await h.reply();
  assert.equal(h.sent[0].strata_conversation_id,h.sent[4].strata_conversation_id);
- console.log((passed+1)+" Qwen4 stream-to-next-request cases passed");
+ // Same-chat prefix edit (regenerate / rewind / edit answer / setChatList(false, true)) keeps scope via copyReasoningScope
+ const rewound=previous.slice(0,2);
+ h.ctxt.copyReasoningScope(previous,rewound);
+ h.ctxt.messages=rewound;
+ await h.reply();
+ assert.equal(h.sent[0].strata_conversation_id,h.sent[5].strata_conversation_id,"copyReasoningScope preserves strata_conversation_id");
+ // Branch / conflict-fork / import creates a fresh array without copying scope -> mints new ID
+ const forked=previous.slice(0,2);
+ h.ctxt.messages=forked;
+ await h.reply();
+ assert.notEqual(h.sent[0].strata_conversation_id,h.sent[6].strata_conversation_id,"forked array mints fresh strata_conversation_id");
+ // Qwen4 medium normalizes to high and max normalizes to xhigh in qwen4CacheKey so KV replay stays active
+ await check("qwen4 medium normalizes to high for cache replay",{before:({ctxt})=>{ctxt.settings.thinking="medium";}},"Synthetic reasoning");
+ await check("qwen4 max normalizes to xhigh for cache replay",{before:({ctxt})=>{ctxt.settings.thinking="max";}},"Synthetic reasoning");
+ await check("qwen4 xhigh keeps cache replay",{before:({ctxt})=>{ctxt.settings.thinking="xhigh";}},"Synthetic reasoning");
+ // 5-family thinkingForFamily / thinkingRadioValue / syncThinkingUI / sharedDefaults contract
+ const famStart=src.indexOf("const FAMILY_THINKING =");
+ const famEnd=src.indexOf("// the texts that depend",famStart);
+ const shStart=src.indexOf("function sharedDefaults");
+ const shEnd=src.indexOf("async function saveShared",shStart);
+ assert.ok(famStart>=0&&famEnd>famStart&&shStart>=0&&shEnd>shStart);
+ const els={
+  "thinking-field":{hidden:false},
+  "show-thinking-row":{hidden:false},
+  "s-thinking":{classes:new Set(),classList:{toggle(c,on){on?this._s.add(c):this._s.delete(c);},_s:null},
+   children:["none","low","medium","high","max"].map(v=>({dataset:{v},hidden:v==="max"}))}
+ };
+ els["s-thinking"].classList._s=els["s-thinking"].classes;
+ const famCtxt={health:null,$:id=>els[id],samplingUntouched:()=>true,projectionLoaded:()=>false};
+ vm.createContext(famCtxt);
+ vm.runInContext(src.slice(famStart,famEnd)+"\n"+src.slice(shStart,shEnd),famCtxt);
+ const visible=()=>els["s-thinking"].children.filter(b=>!b.hidden).map(b=>b.dataset.v);
+ const famCases=[
+  ["hy4",["none","high","max"],true,{none:"none",low:"high",medium:"high",high:"high",max:"max",xhigh:"max"},{max:"max"}],
+  ["hy4-flash",["none","low","high","max"],false,{none:"none",low:"low",medium:"high",high:"high",max:"max",xhigh:"max"},{max:"max"}],
+  ["deepseek41",["none","low","medium","high","max"],false,{none:"none",low:"low",medium:"medium",high:"high",max:"max",xhigh:"max"},{max:"max"}],
+  ["qwen4",["none","low","high","max"],false,{none:"none",low:"low",medium:"high",high:"high",max:"xhigh",xhigh:"xhigh"},{max:"max",xhigh:"max"}],
+  ["nemochonk",["none","low","high","max"],false,{none:"none",low:"low",medium:"high",high:"high",max:"max",xhigh:"max"},{max:"max"}],
+  ["muse",["low","medium","high","max"],false,{none:"low",off:"low",low:"low",medium:"medium",high:"high",max:"xhigh",xhigh:"xhigh"},{none:"low",max:"max",xhigh:"max"}],
+ ];
+ for(const [family,wantVis,wantSeg3,wantMap,wantRadio] of famCases){
+  famCtxt.health={model:"m",family};
+  famCtxt.syncThinkingUI();
+  assert.deepEqual(visible(),wantVis,`visible buttons for ${family}`);
+  assert.equal(els["s-thinking"].classes.has("seg--3"),wantSeg3,`seg--3 for ${family}`);
+  for(const [k,v] of Object.entries(wantMap)){
+   assert.equal(famCtxt.thinkingForFamily(k),v,`thinkingForFamily(${k}, ${family})`);
+   assert.equal(famCtxt.sharedDefaults({thinking:k,temperature:1,top_p:0.95,top_k:20}).reasoning_effort,v,`sharedDefaults(${k}, ${family})`);
+  }
+  for(const [k,v] of Object.entries(wantRadio)){
+   assert.equal(famCtxt.thinkingRadioValue(k),v,`thinkingRadioValue(${k}, ${family})`);
+  }
+  passed++;
+ }
+ console.log((passed+1)+" Qwen4 stream-to-next-request + scope + 5-family effort cases passed");
 })().catch(e=>{console.error(e);process.exitCode=1;});
