@@ -3721,16 +3721,16 @@ void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, 
     // R rows a wavefront (S30 experiment, gfx906): the per-row arithmetic and its k order do not depend on R, so
     // every row's sum is bitwise the R=1 output (mmvq_multi_parity).  R > 1 cuts the wave count and lets a wave
     // keep several rows' weight loads in flight; the q8_1 activation words are then read once per row (L1 hits).
-    // STRATA_MMVQ_WAVE_R=2 or 4 (default 1) applies where the row count pays (n_out >= 2560; the test
-    // hook STRATA_MMVQ_WAVE_R_MINOUT=<n>, default 2560, lets mmvq_multi_parity exercise the wide shapes too).
+    // STRATA_MMVQ_WAVE_R=2 or 4 (gfx906 default 2) applies where the row count pays (n_out >= 2048; the test
+    // hook STRATA_MMVQ_WAVE_R_MINOUT=<n>, gfx906 default 2048, lets mmvq_multi_parity exercise the wide shapes too).
     static const int g_wave_r = [] {
         const char* v = std::getenv("STRATA_MMVQ_WAVE_R");
-        const int r = v != nullptr ? std::atoi(v) : 1;
+        const int r = v != nullptr ? std::atoi(v) : 2;
         return (r == 2 || r == 4) ? r : 1;
     }();
     static const int g_wave_r_minout = [] {
         const char* v = std::getenv("STRATA_MMVQ_WAVE_R_MINOUT");
-        const int n = v != nullptr ? std::atoi(v) : 2560;
+        const int n = v != nullptr ? std::atoi(v) : 2048;
         return n > 0 ? n : 1;
     }();
     const int rows = (g_wave_r > 1 && n_out >= g_wave_r_minout) ? g_wave_r : 1;
@@ -3787,7 +3787,11 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
-    STRATA_WAVE_MMVQ(SmallTraits<Weight, Qi>)
+    // gfx906 wave R=2 is slower than the legacy rows-1 layout for a single 2048-wide Q8_0 column at
+    // n_out >= 2048 (2048->8192: 47.2 vs 26.7 us), so that exact case stays on the legacy path.
+    bool wave_skip = false;
+    if constexpr (std::is_same_v<Weight, Q80Block>) wave_skip = (ncols == 1 && n_in == 2048 && n_out >= 2048);
+    if (!wave_skip) STRATA_WAVE_MMVQ(SmallTraits<Weight, Qi>)
     if (ncols > 1) {
         launch_multi<SmallTraits<Weight, Qi>>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
