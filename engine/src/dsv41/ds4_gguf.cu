@@ -285,16 +285,17 @@ void iq_act_quant(const float* x, size_t ldx, int rows, int k, int8_t* q, float*
 // Quantise only active on-device expert picks (rows t * 8 + j for j < k_picks with plan_ptr[r] != 0).
 void win_act_quant(bool mx, const float* x, int T, int k_picks, int n_ff, int8_t* q, float* d,
                    const unsigned long long* plan_ptr, cudaStream_t s) {
-#if defined(STRATA_METAL)
-    if (::strata::dsv41::metal_host::q8_quant_rows(x, (size_t) n_ff, T * 8, n_ff, q, d)) return;
-#endif
     const int rows = T * k_picks;
-    if (!mx && iq_q8k() && n_ff % 256 == 0)
+    if (!mx && iq_q8k() && n_ff % 256 == 0) {
         strata_ds4_launch(q8k_quant_kernel, dim3((unsigned) (n_ff / 256), (unsigned) rows), 256, 0, s, x, (size_t) n_ff,
                           n_ff, q, d, k_picks, plan_ptr);
-    else
+    } else {
+#if defined(STRATA_METAL)
+        if (::strata::dsv41::metal_host::q8_quant_rows(x, (size_t) n_ff, T * 8, n_ff, q, d)) return;
+#endif
         strata_ds4_launch(q8_quant_kernel, dim3((unsigned) ((n_ff / 32 + kWarps - 1) / kWarps), (unsigned) rows),
                           kThreads, 0, s, x, (size_t) n_ff, n_ff, q, d, k_picks, plan_ptr);
+    }
 }
 
 // Several activations' rounding in one launch (a GEMV call's jobs: wo_a's eight groups, the shared expert's two, ...): item z is
