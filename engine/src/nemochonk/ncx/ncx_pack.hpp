@@ -42,8 +42,34 @@ bool json_parse(const char* s, size_t n, Json& out, std::string& err);
 
 enum Code : int {
     C_S2_K = 2, C_S3_K = 3, C_S4_K = 4, C_S5_K = 5, C_S6_K = 6, C_S2_E8P = 7, C_S8_K = 8, C_MXFP4 = 9,
-    C_BF16 = 16, C_F32 = 17, C_I32 = 18, C_I16 = 19, C_U16 = 20, C_U8 = 21
+    C_BF16 = 16, C_F32 = 17, C_I32 = 18, C_I16 = 19, C_U16 = 20, C_U8 = 21,
+    C_IQ1_S = 31, C_IQ1_M = 32, C_IQ2_XXS = 33, C_IQ2_XS = 34, C_IQ2_S = 35,
+    C_IQ3_XXS = 36, C_IQ3_S = 37, C_IQ4_XS = 38, C_Q4_K = 39, C_Q8_0 = 40,
+#if defined(STRATA_USE_HIP)
+    C_R4_IQ3S = 41, C_R4_IQ3XXS = 42, C_R4_IQ2_32 = 43, C_R4_IQ2_16 = 44, C_R4_IQ1_16 = 45, C_R4_IQ1_32 = 46
+#else
+    C_R4_IQ3S_32 = 41, C_R4_IQ3XXS_32 = 42, C_R4_IQ2_32 = 43,
+    C_R4_IQ1_32 = 44, C_R4_IQ2_16 = 45, C_R4_IQ1_16 = 46
+#endif
 };
+#if defined(STRATA_USE_HIP)
+inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_S && code <= C_R4_IQ1_32; }
+#else
+inline bool code_is_r4(int code) { return code >= C_R4_IQ3S_32 && code <= C_R4_IQ1_16; }
+inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_S && code <= C_R4_IQ1_16; }
+inline int r4_code_for(int code) {
+    switch (code) {
+        case C_IQ3_S:   return C_R4_IQ3S_32;
+        case C_IQ3_XXS: return C_R4_IQ3XXS_32;
+        case C_IQ2_XXS: return C_R4_IQ2_32;
+        case C_IQ2_XS:  return C_R4_IQ2_16;
+        case C_IQ2_S:   return C_R4_IQ2_16;
+        case C_IQ1_S:   return C_R4_IQ1_32;
+        case C_IQ1_M:   return C_R4_IQ1_16;
+        default:        return 0;
+    }
+}
+#endif
 int code_from_name(const std::string& n);
 // bytes of one [rows, cols] matrix in this codec (0 for unknown)
 uint64_t matrix_bytes(int code, uint64_t rows, uint64_t cols);
@@ -55,6 +81,7 @@ struct Tensor {
     uint64_t off = 0;    // absolute file offset
     uint64_t bytes = 0;
     bool fwht = false;
+    int synth_idx = -1;  // >= 0: lives in Pack::synth_bufs[synth_idx] (GGUF load-time permuted/derived tensors)
     int64_t rows() const { return shape.size() >= 2 ? shape[0] : 1; }
     int64_t cols() const { return shape.empty() ? 0 : shape.back(); }
     int64_t numel() const { int64_t n = 1; for (auto s : shape) n *= s; return n; }
@@ -63,8 +90,10 @@ struct Tensor {
 struct Expert {
     uint8_t c1 = 0, c2 = 0;   // codec of w1 [4096,768] and w2 [768,4096]
     uint16_t flags = 0;       // bit0 w1 fwht128, bit1 w2 fwht128
-    uint64_t off = 0;         // absolute file offset of the slab
+    uint64_t off = 0;         // absolute file offset of w1 (or combined slab for .strata)
+    uint64_t w2_file_off = 0; // absolute file offset of w2 (for .strata: off + w2off; for .gguf: ffn_down_exps slice)
     uint32_t bytes = 0, w2off = 0, lid = 0;
+    uint32_t w1_raw_bytes = 0, w2_raw_bytes = 0;
     float p_hit = 0;
 };
 
@@ -107,7 +136,10 @@ struct Pack {
     }
     // Section 1 is read once, sequentially, into RAM (read_sec1) instead of being faulted in page by page
     uint8_t* sec1buf = nullptr;
+    bool is_gguf = false;
+    std::vector<std::vector<uint8_t>> synth_bufs;
     const uint8_t* ptr(const Tensor& t) const {
+        if (t.synth_idx >= 0) return synth_bufs[(size_t)t.synth_idx].data();
         if (sec1buf && t.off >= sec_off[1] && t.off + t.bytes <= sec_off[1] + sec_len[1]) return sec1buf + (t.off - sec_off[1]);
         return map + t.off;
     }
@@ -115,7 +147,10 @@ struct Pack {
     void release_sec1();
     // read [off, off+n) of the file with pread (sequential/large requests, no page-fault storm)
     bool pread_all(void* dst, uint64_t off, uint64_t n) const;
+    // read one expert slab (contiguous for .strata; separate w1 + w2 slices packed into [0, w2off) + [w2off, bytes) for .gguf)
+    bool pread_expert(const Expert& x, void* dst) const;
     const Expert& expert(int moe_slot, int e) const { return experts[(size_t)moe_slot * (size_t)n_experts + (size_t)e]; }
+    bool open_gguf(std::string& err);
 };
 
 }  // namespace ncx

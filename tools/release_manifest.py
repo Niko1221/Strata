@@ -193,7 +193,7 @@ def check(manifest, families=()):
             # release stays the one the feed points at) adds Control packages to that release and builds no engine.
             carried = bool(manifest.get("engines_from")) \
                 and _vkey(manifest["control_version"]) > _vkey(want) \
-                and any(a.startswith("strata-engine-%s-" % want) for a in manifest["assets"])
+                and any(re.match(r"^strata-(?!control-)[a-z0-9-]+-" + re.escape(want) + "-", a) for a in manifest["assets"])
             if found != manifest["control_version"] or not (found == want or found.startswith(want + ".") or carried):
                 problems.append("%s says %s, docs/data/release.json %s is %s (control_version %s)" % (where, found, key, want, manifest["control_version"]))
         elif found != want:

@@ -30,7 +30,7 @@ import { findBrowser, findPlaywrightMcp } from './agent/browser-probe.mjs';
 import { createVisualBrowserManager } from './visual-browser.mjs';
 import { executeVisualBrowserTool, shouldUseVisualBrowser } from './visual-browser-tools.mjs';
 import { runVisualBrowserTurn } from './visual-agent-loop.mjs';
-import { createCognitiveMemoryStore } from './cognitive-memory.mjs';
+import { createCognitiveMemoryStore, memoryToolResult } from './cognitive-memory.mjs';
 import { createWorkspaceIndexManager } from './workspace-index.mjs';
 import { buildTitleMessages, cleanGeneratedTitle } from './chat-title.mjs';
 /**
@@ -67,7 +67,7 @@ import { detectBackend, currentBackend, streamChat, inferenceLine } from './infe
 import { CONTEXT_TOKENS, VARIANTS, localModels, variant } from './catalog.mjs';
 import { browseLocalModels, inspectLocalModel } from './local-models.mjs';
 import { keepStreamAlive } from './stream-beat.mjs';
-import { EventHub, InvalidJsonError, badRequest, error, json, readBody, readRaw, requestUrl, sameSecret, uid } from './util.mjs';
+import { BodyTooLargeError, EventHub, InvalidJsonError, badRequest, error, inferenceBodyLimit, json, readBody, readRaw, requestUrl, sameSecret, uid } from './util.mjs';
 import { createUploads } from './chat-uploads.mjs';
 import { createNativeDrops } from './native-drop.mjs';
 import { createVisionProbe, effectiveContext, effectiveVision, readsPicturesByDefault } from './vision-probe.mjs';
@@ -83,6 +83,7 @@ import { isLing32Instance, ling32EffortWord } from './ling32.mjs';
 import { isQwen4Instance, qwen4EffortWord } from './qwen4.mjs';
 import { isNemochonkInstance, nemochonkEffortWord } from './nemochonk.mjs';
 import { isGlimmerInstance, glimmerEffortWord } from './glimmer.mjs';
+import { isDsv41Instance, dsv41EffortWord } from './dsv41.mjs';
 import { checkUpdates, checkComponentUpdates, engineFirstRun } from './updates.mjs';
 import { plainNoModel } from './no-model-text.mjs';
 import { createAppUi } from './app-ui.mjs';
@@ -199,7 +200,7 @@ if (control) {
   };
 }
 const fileDownloads=createDownloads({control});
-const native=createNativeControl({control,beforeUpdate:()=>agent.prepareForUpdate(),afterUpdate:()=>agent.resumeAfterUpdate(),ready:bundledEngine,appUpdater,hardwareProbe:()=>(hardware.cachedHardware()?.gpus??[]).map((g,n)=>({index:g.index??n,vram_gb:g.vramGb})),directory:store.DATA_DIR,modelsDirectory:()=>store.MODELS_DIR,nativeDataDirectory:store.nativeDataDirectory,beforeLoad:async()=>{if(models.REAL&&models.library().loaded){if(serving.state().requests.some(r=>runtimeModels.state().instances.some(i=>i.id===r.instanceId)&&["queued","generating"].includes(r.state)))throw new Error("Finish requests before switching engines.");await models.unload();runtimeState();}},requests:()=>serving.state().requests,changed:value=>hub.send('native',value)});
+const native=createNativeControl({control,apiKey:()=>store.get().serving?.apiKey??null,beforeUpdate:()=>agent.prepareForUpdate(),afterUpdate:()=>agent.resumeAfterUpdate(),ready:bundledEngine,appUpdater,hardwareProbe:()=>(hardware.cachedHardware()?.gpus??[]).map((g,n)=>({index:g.index??n,vram_gb:g.vramGb})),directory:store.DATA_DIR,modelsDirectory:()=>store.MODELS_DIR,nativeDataDirectory:store.nativeDataDirectory,beforeLoad:async()=>{if(models.REAL&&models.library().loaded){if(serving.state().requests.some(r=>runtimeModels.state().instances.some(i=>i.id===r.instanceId)&&["queued","generating"].includes(r.state)))throw new Error("Finish requests before switching engines.");await models.unload();runtimeState();}},requests:()=>serving.state().requests,changed:value=>hub.send('native',value)});
 /* The agent: chats become DeepSeek Harness sessions when that component is installed. It is a separate
    pinned component (STRATA_HARNESS_DIR), not part of this host, so its absence is a visible capability
    state and the chat falls back to the direct path with a notice, never silently to another model. */
@@ -257,7 +258,7 @@ function executeCognitiveMemoryTool(name, args = {}, fallbackWorkspace = WORKSPA
       citedFiles: Array.isArray(args.cited_files) ? args.cited_files : [],
       source: 'tool',
     });
-    return { text: `${out.action === 'updated' ? 'Updated' : 'Saved'} memory [${out.memory.id}] (${out.memory.kind}, ${out.memory.scope}): ${out.memory.title}` };
+    return memoryToolResult(out);
   }
   if (name === 'memory_recall') {
     const hits = cognitiveMemoryStore.recall({
@@ -836,7 +837,7 @@ async function runTurn({ message, history = [], onFrame, signal, client, workspa
   if(native.hasLive()||nativeModelId){
     let instance;try{instance=native.resolveInstance(nativeModelId??native.state().defaultId);}catch(e){const message=plainNoModel(e.message);onFrame({type:'error',message});return {error:message};}const started=Date.now(),cancel=new AbortController();
     const entry=serving.open({client:client??'Strata chat',endpoint:'/chat/completions',model:instance.apiModelId,instanceId:instance.id,gpuIds:instance.gpus.map(String),cancel:()=>cancel.abort()});
-    try{serving.mark(entry.id,{state:'generating'});const applied=selectSkills(skillState,message,workspaceId);const hy4Local=instance.arch==='hy4flash'||/^hy4-flash/i.test(String(instance.model??instance.apiModelId??''));const inklingLocal=instance.arch==='inkling2_loop'||/^inkling-2-mini/i.test(String(instance.model??instance.apiModelId??''));const lingLocal=isLing32Instance(instance),q4Local=isQwen4Instance(instance),nemoLocal=isNemochonkInstance(instance),glimmerLocal=isGlimmerInstance(instance);const thinkKey=String(thinking).toLowerCase();const effortWord=q4Local?qwen4EffortWord(thinkKey):nemoLocal?nemochonkEffortWord(thinkKey):glimmerLocal?glimmerEffortWord(thinkKey):lingLocal?ling32EffortWord(thinkKey):hy4Local?(thinkKey==='xhigh'?'max':({off:'none',minimal:'high',low:'high',medium:'high',high:'high',max:'max'}[String(thinking).toLowerCase()]??'high')):inklingLocal?({off:'none',xhigh:'max',minimal:'minimal'}[thinkKey]??thinkKey):({off:'none',max:'high'}[String(thinking).toLowerCase()]??(thinkKey==='xhigh'?'high':thinkKey));const result=await proxyCompletion({baseUrl:`http://127.0.0.1:${instance.port}/v1`,modelId:instance.apiModelId,authorization:instance.key,message:withSkills(skillState,message,workspaceId),history:historyWithSkills(skillState,history,workspaceId),images,extra:{strata_mcp:useTools===true,...(thinkingBudget>0&&String(thinking).toLowerCase()!=='off'?{reasoning_budget_tokens:thinkingBudget}:{}),reasoning_effort:effortWord},systemPrompt:[SYSTEM_PROMPT,userRules.promptBlock()].filter(Boolean).join('\n\n'),signal:signal?AbortSignal.any([signal,cancel.signal]):cancel.signal,onFrame:frame=>onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:applied.map(s=>s.name)})});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){serving.finish(entry.id,{durationMs:Date.now()-started,error:e.message});onFrame({type:'error',message:e.message,requestId:entry.id});return {error:e.message};}
+    try{serving.mark(entry.id,{state:'generating'});const applied=selectSkills(skillState,message,workspaceId);const hy4Local=instance.arch==='hy4flash'||/^hy4-flash/i.test(String(instance.model??instance.apiModelId??''));const inklingLocal=instance.arch==='inkling2_loop'||/^inkling-2-mini/i.test(String(instance.model??instance.apiModelId??''));const lingLocal=isLing32Instance(instance),q4Local=isQwen4Instance(instance),nemoLocal=isNemochonkInstance(instance),glimmerLocal=isGlimmerInstance(instance),dsv41Local=isDsv41Instance(instance);const thinkKey=String(thinking).toLowerCase();const effortWord=q4Local?qwen4EffortWord(thinkKey):dsv41Local?dsv41EffortWord(thinkKey):nemoLocal?nemochonkEffortWord(thinkKey):glimmerLocal?glimmerEffortWord(thinkKey):lingLocal?ling32EffortWord(thinkKey):hy4Local?(thinkKey==='xhigh'?'max':({off:'none',minimal:'high',low:'high',medium:'high',high:'high',max:'max'}[String(thinking).toLowerCase()]??'high')):inklingLocal?({off:'none',xhigh:'max',minimal:'minimal'}[thinkKey]??thinkKey):({off:'none',max:'high'}[String(thinking).toLowerCase()]??(thinkKey==='xhigh'?'high':thinkKey));const result=await proxyCompletion({baseUrl:`http://127.0.0.1:${instance.port}/v1`,modelId:instance.apiModelId,authorization:instance.key,message:withSkills(skillState,message,workspaceId),history:historyWithSkills(skillState,history,workspaceId),images,extra:{strata_mcp:useTools===true,...(thinkingBudget>0&&String(thinking).toLowerCase()!=='off'?{reasoning_budget_tokens:thinkingBudget}:{}),reasoning_effort:effortWord},systemPrompt:[SYSTEM_PROMPT,userRules.promptBlock()].filter(Boolean).join('\n\n'),signal:signal?AbortSignal.any([signal,cancel.signal]):cancel.signal,onFrame:frame=>onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:applied.map(s=>s.name)})});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){serving.finish(entry.id,{durationMs:Date.now()-started,error:e.message});onFrame({type:'error',message:e.message,requestId:entry.id});return {error:e.message};}
   }
   runtimeState();
   let instance;
@@ -2756,9 +2757,12 @@ async function api(req, res, path, method, url) {
             const q4Local = isQwen4Instance(instance);   // Qwen4-35B-A3B: four levels (off, low, high, xhigh), sent as they are
             const nemoLocal = isNemochonkInstance(instance);   // NemoChonk-Nano-95B-A7B: low, high (default), max; Off sends none
             const glimmerLocal = isGlimmerInstance(instance);   // Meta Muse-Glimmer 1.5: low, medium, high, xhigh (default)
+            const dsv41Local = isDsv41Instance(instance);       // DeepSeek-V4.1-Flash-1214: none, low, medium, high (default), max
             const thinkKey = String(body.thinking ?? (glimmerLocal ? 'xhigh' : lingLocal ? 'off' : 'high')).toLowerCase();
             const effortWord = q4Local
               ? qwen4EffortWord(thinkKey)
+              : dsv41Local
+              ? dsv41EffortWord(thinkKey)
               : nemoLocal
               ? nemochonkEffortWord(thinkKey)
               : glimmerLocal
@@ -2872,19 +2876,24 @@ async function openai(req, res, path, method, via) {
   try {
     return await routeInference(req, res, path, method, via);
   } catch (err) {
-    if (!(err instanceof InvalidJsonError)) throw err;
+    const tooLarge = err instanceof BodyTooLargeError;
+    if (!tooLarge && !(err instanceof InvalidJsonError)) throw err;
     if (res.headersSent) return res.end();
-    const message = 'Invalid JSON in request body';
-    const detail = { type: 'invalid_request_error', message };
-    if (path === '/v1/messages') return json(res, 400, { type: 'error', error: detail });
-    return json(res, 400, { error: { ...detail, param: null, code: 'invalid_json' } });
+    const status = tooLarge ? 413 : 400;
+    const limitMib = tooLarge ? Math.round((err.limit / (1024 * 1024)) * 10) / 10 : 0;
+    const message = tooLarge ? `Request body too large (limit: ${limitMib} MiB)` : 'Invalid JSON in request body';
+    if (path === '/v1/messages') {
+      return json(res, status, { type: 'error', error: { type: tooLarge ? 'request_too_large' : 'invalid_request_error', message } });
+    }
+    return json(res, status, { error: { type: 'invalid_request_error', message, param: null, code: tooLarge ? 'request_too_large' : 'invalid_json' } });
   }
 }
 
 async function routeInference(req, res, path, method, via) {
+  const maxBody = inferenceBodyLimit();
   if(native.state().instances.length){
     if(path==='/v1/models'&&method==='GET')return json(res,200,{object:'list',data:nativeModelEntries(native.state().instances)});
-    if(method==='POST'&&['/v1/chat/completions','/v1/messages','/v1/responses'].includes(path)){if(store.get().serving?.pauseServing)return error(res,503,'New API requests are paused.');if(path==='/v1/responses'&&!native.state().capabilities.responses)return error(res,501,'Update the native Strata installation to use the Responses API.');return nativeGateway({req,res,path,body:await readBody(req,12*1024*1024),control:native,serving,mcpAllowed:model=>serving.mcpToolsAllowed(req,via,model)});}
+    if(method==='POST'&&['/v1/chat/completions','/v1/messages','/v1/responses'].includes(path)){if(store.get().serving?.pauseServing)return error(res,503,'New API requests are paused.');if(path==='/v1/responses'&&!native.state().capabilities.responses)return error(res,501,'Update the native Strata installation to use the Responses API.');return nativeGateway({req,res,path,body:await readBody(req,maxBody),control:native,serving,mcpAllowed:model=>serving.mcpToolsAllowed(req,via,model)});}
   }
   if(path==='/v1/responses'&&method==='POST')return error(res,503,'Load a native Strata model to use the Responses API.');
 
@@ -2895,7 +2904,7 @@ async function routeInference(req, res, path, method, via) {
 
   if ((path === '/v1/chat/completions' || path === '/v1/messages') && method === 'POST') {
     if (store.get().serving?.pauseServing) return error(res, 503, 'New API requests are paused. Resume them in Serving.');
-    const body = await readBody(req);
+    const body = await readBody(req, maxBody);
     const client = clientName(req);
     const anthropic = path === '/v1/messages';
     // An API client can say which workspace it is acting for; without it, a

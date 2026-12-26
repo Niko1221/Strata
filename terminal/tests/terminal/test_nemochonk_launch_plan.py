@@ -269,21 +269,21 @@ class CatalogRows(unittest.TestCase):
         table = S_.model_table(hw)
         fam = next(f for f in table if f["family"] == "nemochonk")
         sizes = {s["model"]: s for s in fam["sizes"]}
-        self.assertEqual(set(sizes), {"Ultra", "Compact"})
+        self.assertEqual(set(sizes), set(F.offered_builds()))
         self.assertEqual(sizes["Compact"]["nemochonk"]["tier"], "C")                    # an 8 GB card with 32 GB of RAM: part of the experts is read from the SSD
-        self.assertTrue(sizes["Compact"]["nemochonk"]["recommended"])
+        self.assertTrue(sizes["GSQ-RCO-IQ2_XXS"]["nemochonk"]["recommended"])          # recommended GGUF on tight 8 GB + 32 GB RAM
         self.assertEqual(sizes["Compact"]["on_this_pc"], "may run slower")
         self.assertGreater(sizes["Ultra"]["download_gb"], sizes["Compact"]["download_gb"])
         big = S_.model_table({"ram_gb": 128.0, "gpus": [{"vendor": "nvidia", "name": "RTX PRO 6000", "vram_gb": 96.0, "usable": True, "arch": "120"}], "mac": False})
         sizes2 = {s["model"]: s for f in big if f["family"] == "nemochonk" for s in f["sizes"]}
         self.assertEqual(sizes2["Ultra"]["on_this_pc"], "fits")
         self.assertEqual(sizes2["Ultra"]["nemochonk"]["tier"], "A")
-        self.assertTrue(sizes2["Ultra"]["nemochonk"]["recommended"])
-        # Live ram_available_gb in hw drives Ultra vs Compact recommendation in strata_mcp.model_table
+        self.assertTrue(sizes2["GSQ-RCO-IQ3_S"]["nemochonk"]["recommended"])            # smartest recommended GGUF on 96 GB card
+        # Live ram_available_gb in hw drives recommendation in strata_mcp.model_table (GSQ-RCO-IQ3_S fits 24 GB + 32 GB live RAM; tight 16 GB live RAM drops to smaller GSQ-RCO)
         tight = S_.model_table({"ram_gb": 48.0, "ram_available_gb": 32.0,
                                 "gpus": [{"vendor": "nvidia", "name": "RTX 3090", "vram_gb": 24.0, "usable": True, "arch": "86"}], "mac": False})
         sizes3 = {s["model"]: s for f in tight if f["family"] == "nemochonk" for s in f["sizes"]}
-        self.assertTrue(sizes3["Compact"]["nemochonk"]["recommended"])
+        self.assertTrue(sizes3["GSQ-RCO-IQ3_S"]["nemochonk"]["recommended"])
         self.assertFalse(sizes3["Ultra"]["nemochonk"]["recommended"])
 
 
@@ -568,6 +568,32 @@ class DraftingFlagAlias(unittest.TestCase):
             r_off = runner_for("nemochonk", model="Ultra", drafting="off")
             r_off._catalog = cat
             self.assertFalse(r_off.layer_back(cfg_file))
+
+    def test_check_nemochonk_derives_unified_from_strix_halo_uma_cards(self):
+        """#10561: Strix Halo 128 GB UMA (gfx1151) must not emit 'does not fit' or plan nvme tier in check_nemochonk."""
+        s = S.LaunchSettings(family="nemochonk", model="Ultra", context=131072, vision="cpu", mtp="on")
+        strix = [{"index": 0, "name": "AMD Radeon 8060S Graphics", "vendor": "amd", "vram_gb": 124.0, "uma": True, "usable": True}]
+        notices = S.check_nemochonk(s, vram_gb=124.0, ram_gb=115.0, vendor="amd", cards=strix)
+        texts = " ".join(n.line() for n in notices)
+        self.assertNotIn("does not fit", texts)
+        self.assertNotIn("SSD", texts)
+        self.assertTrue(S._cards_unified(strix, "amd"))
+        # Discrete card beside an iGPU is not treated as UMA
+        mixed = [
+            {"index": 0, "name": "Ryzen iGPU", "vendor": "amd", "vram_gb": 0.5, "integrated": True, "usable": False},
+            {"index": 1, "name": "RTX 4090", "vendor": "nvidia", "vram_gb": 24.0, "usable": True},
+        ]
+        self.assertFalse(S._cards_unified(mixed, "nvidia"))
+
+    def test_trained_context_allows_1m_for_nemochonk_and_qwen4_without_rope_warning(self):
+        # PR #10736: NemoChonk and Qwen4 are trained to 1M context, not 256K rope-scaling.
+        for fam in ("nemochonk", "qwen4-35b-a3b"):
+            s = S.LaunchSettings(family=fam, context=524288)
+            self.assertEqual(S.trained_context(s), 1048576)
+            self.assertEqual(S.check_context(s), [])
+        s_legacy = S.LaunchSettings(family="qwen3.8-flash-next", context=524288)
+        self.assertIsNone(S.trained_context(s_legacy))
+        self.assertTrue(any("rope scaling" in n.next for n in S.check_context(s_legacy)))
 
 
 if __name__ == "__main__":

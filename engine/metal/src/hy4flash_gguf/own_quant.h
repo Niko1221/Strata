@@ -22,6 +22,7 @@ enum Type : int {
     Q4_K = 12,
     Q6_K = 14,
     IQ2_XXS = 16,
+    IQ3_XXS = 18,
     BF16 = 30,
     F8_E4M3 = 43,
 };

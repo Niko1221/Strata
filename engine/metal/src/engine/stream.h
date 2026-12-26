@@ -296,7 +296,7 @@ public:
     // back in, as the first fill did (not wired again: an idle arena is released, not compressed). Both only while no
     // request runs.
     bool release();
-    bool refill();
+    bool refill(const std::function<bool(uint64_t)>& grow = {});
     // STRATA_METAL_ARENA_ELASTIC=1: the arena resized between requests. shrink() gives back up to
     // `bytes` from each size class's LRU back (never below the slots a prompt chunk needs, never the prompt region's
     // slots): those slots leave the LRU, so the next requests run on a smaller arena. grow() takes up to `bytes` of them

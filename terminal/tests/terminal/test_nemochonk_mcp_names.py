@@ -22,16 +22,16 @@ class McpKnowsNemochonk(unittest.TestCase):
         table = getattr(self.s.setup_module(), "NEMOCHONK_FAMILIES", None) or {}
         self.assertTrue(table)
         for fam in table.values():
-            self.assertEqual(set(fam["models"]), set(F.BUILDS))
+            self.assertEqual(set(fam["models"]), set(F.offered_builds()))
 
     def test_own_size_names_has_both_builds(self):
         names = self.s.own_size_names()
-        for b in F.BUILDS:
+        for b in F.offered_builds():
             self.assertIn(b, names)
 
     def test_sizes_of_lists_the_builds_of_the_family(self):
         fam = next(iter((getattr(self.s.setup_module(), "NEMOCHONK_FAMILIES", None) or {})))
-        self.assertEqual(set(self.s.sizes_of(list(F.BUILDS), fam)), set(F.BUILDS))
+        self.assertEqual(set(self.s.sizes_of(list(F.offered_builds()), fam)), set(F.offered_builds()))
 
 
 if __name__ == "__main__":

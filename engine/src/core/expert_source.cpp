@@ -3,6 +3,7 @@
 #include "strata/core/reference_placement.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/tail_skip_default.hpp"
+#include "strata/core/cgroup_mount.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/foresight_swap.hpp"
 #include "strata/core/kqp_switches.hpp"
@@ -21,6 +22,7 @@
 #endif
 
 #include "strata/core/pinned.hpp"
+#include "strata/core/hip_ttm_budget.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/quantize_act.hpp"
@@ -41,6 +43,7 @@
 #include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -524,18 +527,22 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
         // That line is no v2 limit then; the v1 branch below reads the memory controller.  (Before, this returned false
         // and --resident-budget-gib was ignored: "cannot determine available memory".)
         if (!std::filesystem::exists(root / "cgroup.controllers")) continue;
-        auto path = (root / line.substr(4)).lexically_normal();
-        if (path.string().rfind(root.string(), 0) != 0) { m.why = "the process's cgroup path leaves the cgroup mount"; return false; }
-        // #5196: a process whose "0::" path is not in this mount (a container without a cgroup namespace of its own: its
-        // /proc/self/cgroup names the host's path, while /sys/fs/cgroup is its own group) - the mount's root is that group.
-        // On a real v2 host the root has no memory.max and imposes nothing, so MemAvailable alone applies then.
-        if (!std::filesystem::is_directory(path)) path = root;
+        // #5196: resolve paths that leave /sys/fs/cgroup (e.g. Colab's 0::/../../jupyter-children) via mountinfo;
+        // otherwise a path not present in this mount falls back to the mount's own root directory.
+        strata::core::CgroupV2Resolved resolved;
+        const std::filesystem::path mountinfo = std::filesystem::path(self_cgroup).parent_path() / "mountinfo";
+        if (!strata::core::resolve_cgroup_v2_mount(root, line.substr(3), mountinfo, resolved)) {
+            m.why = "the process's cgroup path leaves the cgroup mount";
+            return false;
+        }
+        const std::filesystem::path walk_root = resolved.walk_root;
+        auto path = resolved.path;
         v2 = true;
-        while (path.string().rfind(root.string(), 0) == 0) {
+        while (strata::core::is_within_cgroup_root(path, walk_root)) {
             // A group without a memory.max has no memory controller (it is not in its parent's subtree_control) and no limit
             // of its own; its parents are read.  (Before: "cannot determine available memory" on such a host, with free RAM.)
             if (!std::filesystem::exists(path / "memory.max")) {
-                if (path == root) break;
+                if (path == walk_root || path.parent_path() == path) break;
                 path = path.parent_path();
                 continue;
             }
@@ -564,7 +571,7 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
                     m.cgroup_limit = std::min(m.cgroup_limit, cap);
                 } catch (...) { m.why = "a cgroup's memory.max is not a number"; return false; }
             }
-            if (path == root) break;
+            if (path == walk_root || path.parent_path() == path) break;
             path = path.parent_path();
         }
     }
@@ -4243,14 +4250,18 @@ uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
 bool FileExpertSource::pin_cache_complement(
     const ExpertCache& cache, std::string& err, bool pin,
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
-    uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank) {
+    uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank,
+    const GpuFillFn* gpu_fill) {
     err.clear();
     const auto pin_t0 = std::chrono::steady_clock::now();
     if (base_ == nullptr) { err = "FileExpertSource: open the mapped experts before pinning a complement"; return false; }
     if (complement_ready_) { err = "FileExpertSource: the cache complement is already pinned"; return false; }
     const bool cache_open = cache.valid();
     if (cache_open) {
-        if (cache.fills() != cache.resident()) {
+        // The unified startup pass (gpu_fill set) fills the GPU cache from this call's region reads, so the cache is
+        // admitted-but-empty on entry; the fully-filled check is the two-pass flow's, and the caller verifies the fill
+        // completed once this returns.
+        if (!gpu_fill && cache.fills() != cache.resident()) {
             err = "FileExpertSource: the GPU expert cache is not fully filled";
             return false;
         }
@@ -4337,19 +4348,14 @@ bool FileExpertSource::pin_cache_complement(
         }
 #if defined(_WIN32)
         if (pin) {
-            // #3725: the page-locked complement is charged to the GPU's shared (non-local) WDDM segment on every CUDA device
-            // it is mapped into, a segment of about half the RAM that the commit capacity above does not show.  A 31 GB PC
-            // with two cards pinned 14.8 GiB of 15.5 GiB, and the next tiny cudaMalloc ("prefill: the token id buffer")
-            // failed with out of memory.  Cut the budget to what the tightest GPU has left, less what the engine maps
-            // after the complement (the lend ring, the hand-off and staging buffers: ~1.5 GiB measured on a two-card
-            // split; STRATA_WDDM_SHARED_RESERVE_MIB changes the 2 GiB kept).  Where DXGI cannot tell, nothing changes.
-            // Only with two or more CUDA devices (the reported case: every card maps the whole complement and the ring and
-            // hand-off buffers of the split come on top); a one-card PC keeps the sizing it has always had, so its
-            // resident RAM copy is not cut.
+            // #3725 / #10654: the page-locked complement is charged to the GPU's shared (non-local) WDDM segment on every CUDA device
+            // it is mapped into, a segment of about half the RAM that the commit capacity above does not show.  Cap on single-GPU
+            // Windows hosts as well (devices >= 1; default 1536 MiB reserve on single GPU, 2048 MiB on multi-GPU) so a clean-boot
+            // 32 GB host never over-pins past the ~13 GiB WDDM ceiling and crashes during prefill host buffer allocation.
             uint64_t left = std::numeric_limits<uint64_t>::max();
             int devices = 0;
             if (cudaGetDeviceCount(&devices) != cudaSuccess) devices = 0;
-            for (int d = 0; d < devices && devices >= 2; ++d) {
+            for (int d = 0; d < devices; ++d) {
                 cudaDeviceProp prop{};
                 uint64_t seg_budget = 0, seg_usage = 0;
                 std::string seg_why;
@@ -4359,8 +4365,16 @@ bool FileExpertSource::pin_cache_complement(
             }
             (void) cudaGetLastError();
             if (left != std::numeric_limits<uint64_t>::max()) {
-                const char* r = std::getenv("STRATA_WDDM_SHARED_RESERVE_MIB");
-                const uint64_t reserve = (r != nullptr && *r != '\0' ? std::strtoull(r, nullptr, 10) : 2048ull) << 20;
+                const uint64_t default_mib = devices >= 2 ? 2048ull : 1536ull;
+                uint64_t reserve_mib = default_mib;
+                if (const char* r = std::getenv("STRATA_WDDM_SHARED_RESERVE_MIB"); r != nullptr && *r != '\0') {
+                    const char* end = r + std::strlen(r);
+                    uint64_t parsed = 0;
+                    const auto res = std::from_chars(r, end, parsed, 10);
+                    if (res.ec == std::errc{} && res.ptr == end && parsed <= (std::numeric_limits<uint64_t>::max() >> 20))
+                        reserve_mib = parsed;
+                }
+                const uint64_t reserve = reserve_mib << 20;
                 const uint64_t cut = detail::clamp_budget_to_shared_segment(budget_bytes, left, reserve);
                 std::fprintf(stderr, "FileExpertSource: WDDM shared segment: %.2f GiB left on the tightest GPU, %.2f GiB kept "
                                      "for the engine's later mapped buffers\n",
@@ -4678,6 +4692,28 @@ bool FileExpertSource::pin_cache_complement(
                                  "nothing placed\n");
         }
 #endif
+        uint64_t ttm_pin_cap = 0;   // >0 on Linux HIP when AMDGPU ttm.pages_limit net of pinned host KV caps pinning (#11266)
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+        if (pin) {
+            const uint64_t ttm_pages = strata::core::hip_linux_read_ttm_pages_limit();
+            if (ttm_pages > 0) {
+                const uint64_t kv_pinned = strata::core::hip_ttm_kv_pinned_bytes().load(std::memory_order_relaxed);
+                const uint64_t ttm_rem = strata::core::hip_ttm_remaining_pin_bytes(ttm_pages, kv_pinned);
+                if (ttm_rem == 0) {
+                    pin = false;
+                    note = "Linux AMDGPU ttm.pages_limit already filled by pinned host KV; keeping complement pageable (#11266)";
+                    std::fprintf(stderr, "FileExpertSource: %s\n", note.c_str());
+                } else if (ttm_rem < bytes) {
+                    ttm_pin_cap = ttm_rem;
+                    paced = true;
+                    std::fprintf(stderr,
+                                 "FileExpertSource: capping page-locked complement prefix to %.2f GiB (Linux AMDGPU "
+                                 "ttm.pages_limit net of %.2f GiB pinned host KV; rest stays pageable, #11266)\n",
+                                 (double) ttm_pin_cap / 1073741824.0, (double) kv_pinned / 1073741824.0);
+                }
+            }
+        }
+#endif
         if (pin && !paced) {
             const cudaError_t allocated = cudaHostAlloc(&arena, (size_t) bytes,
                                                          cudaHostAllocMapped | cudaHostAllocPortable);
@@ -4781,6 +4817,10 @@ bool FileExpertSource::pin_cache_complement(
                     // cut at an expert boundary: a blob that runs past the registered range would be refused by a
                     // cudaMemcpyAsync as not page-locked
                     uint64_t w = got;
+                    if (ttm_pin_cap > 0 && w > ttm_pin_cap) {
+                        w = ttm_pin_cap;
+                        if (stop == nullptr) stop = "capped by Linux AMDGPU ttm.pages_limit net of pinned host KV (#11266)";
+                    }
                     for (size_t i = 0; i < offsets.size() && w < bytes; ++i) {
                         if (offsets[i] == kNoComplement) continue;
                         const uint64_t b = layer_blob_bytes_[i / (size_t) n_expert_];
@@ -5028,11 +5068,13 @@ bool FileExpertSource::pin_cache_complement(
                                   wave_bufs[(size_t) slot][2] };
                 if (!read_layer_regions(lay, d, skips[(size_t) slot])) wave_ok = false;
             };
-            // a layer whose experts are all GPU-resident has no complement bytes: its regions are not read
+            // a layer whose experts are all GPU-resident has no complement bytes: its regions are not read -
+            // unless the unified startup pass (gpu_fill) needs that layer's GPU slots filled from them too
             std::vector<int64_t> wanted;
             for (int64_t l = 0; l < n_layers_; ++l)
                 for (int64_t e = 0; e < n_expert_; ++e)
-                    if (offsets[(size_t) l * (size_t) n_expert_ + (size_t) e] != kNoComplement) {
+                    if (offsets[(size_t) l * (size_t) n_expert_ + (size_t) e] != kNoComplement ||
+                        (gpu_fill != nullptr && cache.slot_of(l, e) != kNotResident)) {
                         wanted.push_back(l);
                         break;
                     }
@@ -5066,6 +5108,20 @@ bool FileExpertSource::pin_cache_complement(
                             strata::aux_cpus::pin_current_thread();
                             read_layer(l1, s1);
                         });
+                    // The unified startup pass (gpu_fill set): fill this layer's GPU cache slots from the same
+                    // region buffers the arena copies below are about to use - one drive read feeds both.  The
+                    // fill syncs the layer's H2D before returning, so the buffer is free for the arena copy and
+                    // for the next layer's read to reuse.  A fill failure fails the complement build the way any
+                    // fill failure does; the caller exits, as the profile fill's post-wave failures do.
+                    if (gpu_fill != nullptr && !failed.load()) {
+                        uint8_t* cur[3] = { wave_bufs[(size_t) (wi & 1)][0], wave_bufs[(size_t) (wi & 1)][1],
+                                            wave_bufs[(size_t) (wi & 1)][2] };
+                        if (!(*gpu_fill)(l, cur, skips[(size_t) (wi & 1)])) {
+                            fail("FileExpertSource: the unified startup GPU fill failed");
+                            resume = l;
+                            break;
+                        }
+                    }
                     // the layer's copies run while the next wanted layer's regions are being read
                     const uint64_t role_at[3] = { 0,
                                                   role_bytes_[(size_t) (3 * l + 0)],
@@ -5246,7 +5302,7 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
                           complement_host_ && complement_device_ && complement_bytes_ > 0;
     const size_t total = eligible ? (size_t) rotate_total : (size_t) n * (size_t) blob;
     void* p = nullptr;
-    if (cudaHostAlloc(&p, total, eligible ? cudaHostAllocMapped : cudaHostAllocDefault) == cudaSuccess && p != nullptr) {
+    if (cudaHostAlloc(&p, total, eligible ? (cudaHostAllocMapped | cudaHostAllocPortable) : cudaHostAllocPortable) == cudaSuccess && p != nullptr) {
         xstage_pinned_ = true;
     } else {
         (void) cudaGetLastError();

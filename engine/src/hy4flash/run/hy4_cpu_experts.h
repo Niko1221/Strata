@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+#include "hy4_cpu_gguf.h"
+
 namespace hy4 {
 
 struct CpuExpertStats {
@@ -56,6 +58,11 @@ public:
     // STRATA_CPUEXP_PIN=0 disables pinning, STRATA_CPUEXP_SPIN_US sets the idle spin time, default 300 us).
     // cpu_resident[layer][expert] (41 x 512): which experts are loaded; null = all. layer = MoE layer index 0..40.
     bool init(const std::string& strata_path, int n_threads, const std::vector<std::vector<bool>>* cpu_resident, std::string& err);
+
+    // GGUF-native initializer: reads resident expert bodies (gate + up + down) from Shard 1 into the 4 KiB-aligned arena.
+    // locs[layer*512 + expert_id] describes the 3 tensor offsets and GGUF format codes (IQ2_XXS, IQ3_XXS, Q3_K, Q4_K, Q6_K, Q8_0, BF16, F16).
+    bool init_gguf(const std::string& gguf_path, int n_threads, const std::vector<GgufExpertLoc>& locs,
+                   const std::vector<std::vector<bool>>* cpu_resident, std::string& err);
 
     // ---- cold experts: kept in the .strata file, read on demand -----------------------------------------------------------------
     // Call after init(); replaces the current cold set. cold[layer][expert id] (41 x 512); a cold expert must not be resident.

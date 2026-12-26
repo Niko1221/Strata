@@ -181,6 +181,156 @@ class Qwen4Dflash2PinAndOfferTests(unittest.TestCase):
 
 
 class Qwen4Dflash2FetchTests(unittest.TestCase):
+    def test_packs_from_before_and_after_0_2_37_pass_and_tampered_pack_fails(self) -> None:
+        """#10718: packs built with and without `cfg causal 1` stay valid when installed; tampered bytes fail."""
+        new, old, bad = b"pack-new", b"pack-old", b"pack-bad"
+        hashes = tuple(hashlib.sha256(b).hexdigest() for b in (new, old))
+        for kind, path_of, ok in (
+            ("PACK", drafting.qwen4_target_path, drafting.qwen4_pack_ok),
+            ("CONVERTED", drafting.qwen4_converted_path, drafting.qwen4_converted_ok),
+        ):
+            with mock.patch.multiple(drafting, **{f"QWEN4_{kind}_BYTES": len(new), f"QWEN4_{kind}_SHA256_ACCEPTED": hashes}):
+                for content, good in ((new, True), (old, True), (bad, False)):
+                    with self.subTest(kind=kind, content=content), tempfile.TemporaryDirectory() as tmp:
+                        pack = path_of(tmp)
+                        pack.parent.mkdir(parents=True)
+                        pack.write_bytes(content)
+                        self.assertEqual(ok(tmp), good)
+                        if good:
+                            with mock.patch.object(drafting, "sha256_of", side_effect=AssertionError("hashed again")):
+                                self.assertTrue(ok(tmp))
+
+    def test_ensure_qwen4_enforces_new_hash_on_fresh_pack_and_accepts_legacy_installed(self) -> None:
+        """#10718: ensure_qwen4 accepts already-installed legacy/new packs, but fresh packing requires the new SHA-256."""
+        new_pack, old_pack = b"fresh-causal-pack", b"legacy-nocausal-p"
+        new_sha = hashlib.sha256(new_pack).hexdigest()
+        old_sha = hashlib.sha256(old_pack).hexdigest()
+        new_sel, old_sel = b"fresh-selq4", b"legacy-selq"
+        new_sel_sha = hashlib.sha256(new_sel).hexdigest()
+        old_sel_sha = hashlib.sha256(old_sel).hexdigest()
+        cfg_bytes = b"{}"
+        st_bytes = b"st"
+        spec = (
+            ("config.json", len(cfg_bytes), hashlib.sha256(cfg_bytes).hexdigest()),
+            ("model.safetensors", len(st_bytes), hashlib.sha256(st_bytes).hexdigest()),
+        )
+
+        with mock.patch.multiple(
+            drafting,
+            QWEN4_FILES=spec,
+            QWEN4_PACK_BYTES=len(new_pack),
+            QWEN4_PACK_SHA256=new_sha,
+            QWEN4_PACK_SHA256_ACCEPTED=(new_sha, old_sha),
+            QWEN4_CONVERTED_BYTES=len(new_sel),
+            QWEN4_CONVERTED_SHA256=new_sel_sha,
+            QWEN4_CONVERTED_SHA256_ACCEPTED=(new_sel_sha, old_sel_sha),
+        ):
+            # 1) Already-installed legacy pack is accepted by ensure_qwen4 and convert_qwen4_selector
+            with tempfile.TemporaryDirectory() as tmp:
+                data_dir = Path(tmp) / "data"
+                src = drafting.qwen4_target_path(data_dir)
+                src.parent.mkdir(parents=True)
+                src.write_bytes(old_pack)
+                fake_packer = SimpleNamespace(
+                    convert_selector_q4=lambda _src, dst, **_kw: Path(dst).write_bytes(old_sel),
+                )
+                with mock.patch.object(drafting_fetch, "_packer", return_value=fake_packer):
+                    out = drafting_fetch.ensure_qwen4(data_dir, vram_mib=24576, backend="cuda")
+                    self.assertEqual(out, src)
+                    conv = drafting_fetch.convert_qwen4_selector(data_dir, prune_source=False)
+                    self.assertEqual(conv, drafting.qwen4_converted_path(data_dir))
+                    self.assertEqual(conv.read_bytes(), old_sel)
+
+            # 2) Freshly packed output MUST match QWEN4_PACK_SHA256 (legacy hash rejected)
+            def fake_download(url: str, dest: Path, **_kw):
+                dest.write_bytes(cfg_bytes if url.endswith("config.json") else st_bytes)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                data_dir = Path(tmp) / "data"
+                bad_packer = SimpleNamespace(pack=lambda _st, _cf, dst, **_kw: Path(dst).write_bytes(old_pack))
+                with (
+                    mock.patch.dict(os.environ, {"STRATA_NO_ACQUIRE": ""}, clear=False),
+                    mock.patch.object(drafting_fetch, "online", return_value=True),
+                    mock.patch.object(drafting_fetch.transfer, "download", side_effect=fake_download),
+                    mock.patch.object(drafting_fetch, "_packer", return_value=bad_packer),
+                ):
+                    with self.assertRaises(drafting_fetch.DraftingError):
+                        drafting_fetch.ensure_qwen4(data_dir, base_url="https://example.invalid/df2/", vram_mib=24576, backend="cuda")
+
+            # 3) Freshly packed new pack passes and converts strictly to new selq4 hash
+            with tempfile.TemporaryDirectory() as tmp:
+                data_dir = Path(tmp) / "data"
+                good_packer = SimpleNamespace(
+                    pack=lambda _st, _cf, dst, **_kw: Path(dst).write_bytes(new_pack),
+                    convert_selector_q4=lambda _src, dst, **_kw: Path(dst).write_bytes(new_sel),
+                )
+                with (
+                    mock.patch.dict(os.environ, {"STRATA_NO_ACQUIRE": ""}, clear=False),
+                    mock.patch.object(drafting_fetch, "online", return_value=True),
+                    mock.patch.object(drafting_fetch.transfer, "download", side_effect=fake_download),
+                    mock.patch.object(drafting_fetch, "_packer", return_value=good_packer),
+                ):
+                    out = drafting_fetch.ensure_qwen4(data_dir, base_url="https://example.invalid/df2/", vram_mib=12288, backend="cuda")
+                    self.assertEqual(out, drafting.qwen4_converted_path(data_dir))
+                    self.assertEqual(out.read_bytes(), new_sel)
+
+    def test_dflash2_packer_writes_cfg_causal_when_is_causal_true(self) -> None:
+        """#10718: dflash2_pack writes `cfg causal 1` in the DF2P index iff `is_causal` is truthy."""
+        import struct
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed")
+        packer = drafting_fetch._packer()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Minimal valid safetensors for a 0-layer tiny DFlash2 config to test index header serialization.
+            tensors_data = {}
+            hidden, rank, vocab = 32, 32, 4
+            def add_bf16(name: str, shape: tuple[int, ...]) -> None:
+                arr = np.zeros(shape, dtype=np.uint16)
+                tensors_data[name] = ("BF16", list(shape), arr.tobytes())
+            add_bf16("fc.weight", (hidden, hidden))
+            add_bf16("hidden_norm.weight", (hidden,))
+            add_bf16("norm.weight", (hidden,))
+            add_bf16("candidate_selector.hidden_projection.weight", (rank, hidden))
+            add_bf16("candidate_selector.predecessor_codebook", (vocab, rank))
+            add_bf16("candidate_selector.successor_codebook", (vocab, rank))
+            header = {}
+            buf = bytearray()
+            for name, (dt, sh, raw) in tensors_data.items():
+                start = len(buf)
+                buf.extend(raw)
+                header[name] = {"dtype": dt, "shape": sh, "data_offsets": [start, len(buf)]}
+            hdr_bytes = json.dumps(header).encode("utf-8")
+            st_path = root / "model.safetensors"
+            st_path.write_bytes(struct.pack("<Q", len(hdr_bytes)) + hdr_bytes + bytes(buf))
+
+            base_cfg = {
+                "hidden_size": hidden, "num_hidden_layers": 0, "num_attention_heads": 1,
+                "num_key_value_heads": 1, "head_dim": hidden, "intermediate_size": hidden,
+                "sliding_window": 32, "rope_parameters": {"rope_theta": 10000},
+                "rms_norm_eps": 1e-6, "vocab_size": vocab,
+                "dflash_config": {
+                    "block_size": 8, "conv_group_size": 1, "conv_kernel_size": 3,
+                    "mask_token_id": 0, "selector_rank": rank, "selector_top_k": 2,
+                    "target_layer_ids": [19, 23, 27, 31, 35],
+                },
+            }
+            for is_causal, expect in ((True, True), (False, False)):
+                cfg = dict(base_cfg)
+                if is_causal:
+                    cfg["is_causal"] = True
+                cfg_path = root / f"cfg_{is_causal}.json"
+                cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+                out_path = root / f"out_{is_causal}.pack"
+                packer.pack(str(st_path), str(cfg_path), str(out_path), say=lambda *_: None, q4=False)
+                raw = out_path.read_bytes()
+                self.assertEqual(raw[:4], b"DF2P")
+                _ver, idx_len = struct.unpack("<II", raw[4:12])
+                idx_lines = raw[12:12 + idx_len].decode("utf-8").splitlines()
+                self.assertEqual("cfg causal 1" in idx_lines, expect)
+
     def test_ensure_qwen4_packs_synthetic_files_and_coexists_with_flash_next(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp) / "data"

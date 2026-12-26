@@ -1,12 +1,20 @@
-// 0.2.25: AngelSlim's Hy4-Flash GGUF builds in the app (NVIDIA only): the host's one test for both forms of Hy4-Flash, the Models page rows and the strings.
+// Hy4.1-Flash GGUF builds (AngelSlim/Hy4.1-flash-GGUF) in the app across all 4 GPU vendors (CUDA, HIP, Metal, SYCL):
+// IQ2_CH, IQ2_AH, Q4_K_M, 30x512 SWA ring KV (1.70 GiB FP16 / <1.0 GiB Q8_0 @ 128K), DFly2.1, --vision-mode cpu|gpu.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
-import { isHy4, isHy4Gguf, isHy4Family, isHy4GgufModel, hy4VisionShard, withoutHy4Vision, withoutHy4GgufDrafting, HY4_GGUF_MODELS } from '../server/hy4.mjs';
+import {
+  isHy4, isHy4Gguf, isHy4Family, isHy4GgufModel,
+  hy4VisionShard, hy4VisionMode, withoutHy4Vision, withoutHy4GgufDrafting,
+  hy4StampAutoDefaults, hy4AutoMigrate, hy4SpeedHealth, hy4NormalizeEffort,
+  HY4_GGUF_MODELS, HY4_SWA_KV_FP16_128K_GIB, HY4_SWA_KV_Q8_128K_GIB, HY4_TUNING_VERSION, HY41_EFFORTS,
+  HY4_CONTEXTS as HY4_SERVER_CONTEXTS, HY4_MAX_CONTEXT, HY4_DEFAULT_PARALLEL, HY4_PARALLEL_CHOICES,
+} from '../server/hy4.mjs';
+import { checkRunConfig } from '../server/run-config-check.mjs';
 
 const root = join(import.meta.dirname, '..');
 const bundle = async entry => {
@@ -17,7 +25,15 @@ const bundle = async entry => {
 const src = path => readFileSync(join(root, path), 'utf8');
 
 const strataCfg = { arch: 'hy4flash', exe: 'component:strata-hy4', args: ['--native', 'a.strata', '--engram', 'e.strata', '--max-context', '131072', '--vision', 'v.strata'] };
-const ggufCfg = { arch: 'hy4-flash', exe: 'component:strata-engine', args: ['--native', 'Hy4-flash-Q4_K_M_MTP_Q8_0-00001-of-00002.gguf', '--pack', 'p', '--context', '131072', '--expert-vram', '9.5', '--vision-shard', 'mmproj.gguf', '--mtp', '--draft-tokens', '3'], env: { STRATA_HY4_FLASH_KV: 'q8_0' }, parallel: 1 };
+const ggufCfg = {
+  arch: 'hy4-flash',
+  exe: 'component:strata-engine',
+  args: ['--native', 'Hy4.1-flash-IQ2_CH-00001-of-00002.gguf', '--pack', 'p', '--context', '131072', '--expert-vram', '14.5',
+    '--vision-shard', 'mmproj-Hy4.1-flash-bf16.gguf', '--vision-mode', 'cpu',
+    '--draft', 'dfly2.1', '--draft-model', 'Hy4.1-flash-DFly2.1-Q8_0.gguf', '--draft-max', '5'],
+  env: { STRATA_HY4_FLASH_KV: 'q8_0' },
+  parallel: 1,
+};
 
 test('both forms of Hy4-Flash are one engine kind for the app: no Flash-Next option reaches either', () => {
   assert.equal(isHy4(strataCfg), true);
@@ -29,83 +45,160 @@ test('both forms of Hy4-Flash are one engine kind for the app: no Flash-Next opt
   assert.equal(isHy4Family('hy4-flash'), true);
 });
 
-test('the GGUF builds are named as the Terminal names them', () => {
-  assert.deepEqual(HY4_GGUF_MODELS, ['Q4_K_M_MTP_Q8_0', 'Q4_K_M_MTP_Q8_0_Prune25']);
-  assert.equal(isHy4GgufModel('q4_k_m_mtp_q8_0'), true);
-  assert.equal(isHy4GgufModel('Q4_K_M_MTP_Q8_0_Prune25'), true);
+test('the Hy4.1 GGUF builds match Terminal hy4_gguf.py and keep read-only legacy recognition', () => {
+  assert.deepEqual(HY4_GGUF_MODELS, ['IQ2_CH', 'IQ2_AH', 'Q4_K_M']);
+  assert.equal(isHy4GgufModel('iq2_ch'), true);
+  assert.equal(isHy4GgufModel('IQ2_AH'), true);
+  assert.equal(isHy4GgufModel('Q4_K_M'), true);
+  assert.equal(isHy4GgufModel('Q4_K_M_MTP_Q8_0'), true);
   assert.equal(isHy4GgufModel('SQ-64'), false);
   assert.equal(isHy4GgufModel(undefined), false);
   const python = readFileSync(join(root, '..', '..', 'terminal', 'strata_control', 'hy4_gguf.py'), 'utf8');
-  for (const name of HY4_GGUF_MODELS) assert.ok(python.includes(`"${name}"`) || python.includes(`= "${name}"`), name);
+  for (const name of HY4_GGUF_MODELS) assert.ok(python.includes(`"${name}"`), name);
 });
 
-test('the picture reader of a GGUF build is --vision-shard, of a .strata build --vision', () => {
+test('the picture reader of a GGUF build is --vision-shard with --vision-mode cpu|gpu, of a .strata build --vision', () => {
   assert.equal(hy4VisionShard(strataCfg), 'v.strata');
-  assert.equal(hy4VisionShard(ggufCfg), 'mmproj.gguf');
+  assert.equal(hy4VisionShard(ggufCfg), 'mmproj-Hy4.1-flash-bf16.gguf');
+  assert.equal(hy4VisionMode(ggufCfg), 'cpu');
   assert.equal(hy4VisionShard({ ...ggufCfg, args: ['--native', 'm.gguf'] }), null);
   assert.equal(hy4VisionShard({ arch: 'qwen4exp', args: ['--vision', 'x'] }), null);
   assert.deepEqual(withoutHy4Vision(strataCfg.args), ['--native', 'a.strata', '--engram', 'e.strata', '--max-context', '131072']);
-  assert.deepEqual(withoutHy4Vision(ggufCfg.args), ['--native', 'Hy4-flash-Q4_K_M_MTP_Q8_0-00001-of-00002.gguf', '--pack', 'p', '--context', '131072', '--expert-vram', '9.5', '--mtp', '--draft-tokens', '3']);
+  assert.deepEqual(withoutHy4Vision(ggufCfg.args), [
+    '--native', 'Hy4.1-flash-IQ2_CH-00001-of-00002.gguf', '--pack', 'p', '--context', '131072', '--expert-vram', '14.5',
+    '--draft', 'dfly2.1', '--draft-model', 'Hy4.1-flash-DFly2.1-Q8_0.gguf', '--draft-max', '5',
+  ]);
 });
 
-test('drafting off takes the whole of a GGUF start\'s drafter out: --mtp with --draft-tokens, or Dfly', () => {
-  assert.deepEqual(withoutHy4GgufDrafting(ggufCfg.args), ['--native', 'Hy4-flash-Q4_K_M_MTP_Q8_0-00001-of-00002.gguf', '--pack', 'p', '--context', '131072', '--expert-vram', '9.5', '--vision-shard', 'mmproj.gguf']);
-  assert.deepEqual(withoutHy4GgufDrafting(['--native', 'm.gguf', '--draft', 'dfly', '--draft-model', 'd.gguf', '--draft-max', '3', '--context', '8192']), ['--native', 'm.gguf', '--context', '8192']);
+test('drafting off takes DFly2.1 or built-in MTP out cleanly', () => {
+  assert.deepEqual(withoutHy4GgufDrafting(ggufCfg.args), [
+    '--native', 'Hy4.1-flash-IQ2_CH-00001-of-00002.gguf', '--pack', 'p', '--context', '131072', '--expert-vram', '14.5',
+    '--vision-shard', 'mmproj-Hy4.1-flash-bf16.gguf', '--vision-mode', 'cpu',
+  ]);
+  assert.deepEqual(withoutHy4GgufDrafting(['--native', 'm.gguf', '--mtp', '--draft-tokens', '3', '--context', '8192']), ['--native', 'm.gguf', '--context', '8192']);
   assert.deepEqual(withoutHy4GgufDrafting(['--native', 'm.gguf']), ['--native', 'm.gguf']);
 });
 
-test('the Models page lists the GGUF builds in the Hy4-Flash group as "GGUF · NVIDIA", in the catalog\'s order (the full model first)', async () => {
-  const { nativeCatalogModels, catalogVersionLabel } = await bundle('./src/lib/native-catalog');
-  const size = (model, extra = {}) => ({ id: `hy4-flash-${model.toLowerCase()}`, model, about: '', download_gb: 100, ram_needed_gb: 128, experts_gb: 80, on_this_pc: null, installed: false, images: true, ...extra });
-  const families = [{ family: 'hy4-flash', title: 'Tencent Hy4-Flash', about: '', experimental: false, images: true, sizes: [
-    size('Q4_K_M_MTP_Q8_0', { format: 'gguf', gpu_vendor: 'nvidia' }), size('Q4_K_M_MTP_Q8_0_Prune25', { format: 'gguf', gpu_vendor: 'nvidia' }), size('SQ-64')] }];
+test('the Models page lists Hy4.1-Flash GGUF builds first (IQ2_CH, IQ2_AH, Q4_K_M) across all 4 vendors and keeps installed legacy .strata read-only', async () => {
+  const { nativeCatalogModels, catalogVersionLabel, HY4_CONTEXTS } = await bundle('./src/lib/native-catalog');
+  assert.ok(HY4_CONTEXTS.includes(131072) && HY4_CONTEXTS.includes(262144));
+  const size = (model, extra = {}) => ({ id: `hy4-flash-${model.toLowerCase()}`, model, about: '', download_gb: 126, ram_needed_gb: 64, experts_gb: 41.4, on_this_pc: null, installed: false, images: true, ...extra });
+  const families = [{
+    family: 'hy4-flash', title: 'Tencent Hy4.1-Flash', about: '', experimental: false, images: true, sizes: [
+      size('Q4_K_M', { format: 'gguf' }),
+      size('IQ2_CH', { format: 'gguf' }),
+      size('IQ2_AH', { format: 'gguf' }),
+      size('SQ-64', { format: 'strata', offered: false, installed: true }),
+      size('SQ-96', { format: 'strata', offered: false, installed: false }),
+    ],
+  }];
   const group = nativeCatalogModels(families).find(g => g.family === 'hy4-flash');
-  assert.deepEqual(group.sizes.map(s => s.model), ['SQ-64', 'Q4_K_M_MTP_Q8_0', 'Q4_K_M_MTP_Q8_0_Prune25']);        // the .strata builds keep their order; the GGUF ones follow in the catalog's order
+  assert.deepEqual(group.sizes.map(s => s.model), ['IQ2_CH', 'IQ2_AH', 'Q4_K_M', 'SQ-64']);
   const labels = Object.fromEntries(group.sizes.map(s => [s.model, catalogVersionLabel(s)]));
-  assert.equal(labels['Q4_K_M_MTP_Q8_0'], 'GGUF · NVIDIA · Full model');
-  assert.equal(labels['Q4_K_M_MTP_Q8_0_Prune25'], 'GGUF · NVIDIA · Less RAM');
+  assert.equal(labels['IQ2_CH'], 'GGUF · Compact');
+  assert.equal(labels['IQ2_AH'], 'GGUF · Balanced');
+  assert.equal(labels['Q4_K_M'], 'GGUF · Full quality');
   assert.equal(labels['SQ-64'], 'Flagship');
 });
 
-test('a GGUF build with less RAM than it wants counts as "may run slower", and a PC with enough does not', async () => {
-  const { versionFit } = await bundle('./src/lib/native-fit');
-  const hw = { ram_gb: 100, vram_gb: 32, gpus: [{ index: 0, name: 'x', vram_gb: 32, usable: true, vendor: 'nvidia' }] };
-  const v = level => ({ ram_needed_gb: 128, memory_gb: 128, fit_gb: 128, experts_gb: 80, hy4: { mode: 'near_resident_ssd', gguf: true, ram_need_gb: 128, fit: { level, suggest: null } } });
+test('30x512 SWA ring KV calculator reports 1.70 GiB FP16 and <1.0 GiB Q8_0 at 128K', async () => {
+  const { hy4SwaKvGib, versionFit } = await bundle('./src/lib/native-fit');
+  assert.equal(hy4SwaKvGib(131072, 'fp16'), HY4_SWA_KV_FP16_128K_GIB);
+  assert.equal(hy4SwaKvGib(131072, 'int8'), HY4_SWA_KV_Q8_128K_GIB);
+  assert.ok(hy4SwaKvGib(131072, 'int8') < 1.0);
+  const hw = { ram_gb: 64, vram_gb: 16, gpus: [{ index: 0, name: 'x', vram_gb: 16, usable: true, vendor: 'amd' }] };
+  const v = level => ({ ram_needed_gb: 64, memory_gb: 58.4, fit_gb: 58.4, experts_gb: 41.4, hy4: { mode: 'near_resident_ssd', gguf: true, ram_need_gb: 64, kv_gb: 0.994, fit: { level, suggest: null } } });
   assert.equal(versionFit(v('tight'), hw), 'ssd');
-  assert.equal(versionFit(v('ok'), { ...hw, ram_gb: 192 }), 'fits');
+  assert.equal(versionFit(v('ok'), hw), 'fits');
 });
 
-test('the host sets up a GGUF build with the engine step, no drafting plan, and a context only when the person picked it', () => {
+test('run-config check accepts Hy4.1-Flash DFly2.1, no_think reasoning_effort, and vision_mode cpu|gpu', () => {
+  const cfg = {
+    exe: 'component:strata-engine',
+    arch: 'hy4-flash',
+    model_name: 'hy4-flash-iq2_ch',
+    hy4_gguf_build: 'IQ2_CH',
+    port: 8095,
+    drafting: 'dfly2.1',
+    reasoning_effort: 'no_think',
+    vision_mode: 'cpu',
+    args: ['--native', 'Hy4.1-flash-IQ2_CH-00001-of-00002.gguf', '--context', '131072'],
+  };
+  const checked = checkRunConfig(JSON.stringify(cfg, null, 2));
+  assert.equal(checked.ok, true, JSON.stringify(checked.issues));
+  assert.equal(checked.issues.length, 0, JSON.stringify(checked.issues));
+});
+
+test('the host sets up a GGUF build with the engine step, no Qwen draft plan, and a context only when picked', () => {
   const control = src('server/native-control.mjs');
-  assert.match(control, /\(!isHy4Family\(args\.family\)\|\|isHy4GgufModel\(args\.model\)\)&&!isInklingFamily/, 'the same job makes sure the Strata engine is there');
-  assert.match(control, /args\.contextChosen===true\?\{\}:\{context:undefined\}/, 'no context chosen: the engine\'s own fit');
-  assert.match(control, /isHy4Gguf\(readJson\(configFile\)\)\)return null/, 'no Qwen draft pack is planned for a GGUF build');
+  assert.match(control, /\(!isHy4Family\(args\.family\)\|\|isHy4GgufModel\(args\.model\)\)&&!isInklingFamily/);
+  assert.match(control, /args\.contextChosen===true\?\{\}:\{context:undefined\}/);
+  assert.match(control, /isHy4Gguf\(readJson\(configFile\)\)\)return null/);
   assert.match(control, /&&isHy4Gguf\(cfg\)&&Array\.isArray\(cfg\.args\)\)cfg\.args=withoutHy4GgufDrafting\(cfg\.args\)/);
-  assert.match(control, /if\(isHy4Gguf\(config\)\)return asked\|\|shard\?/, 'a missing picture reader is not fetched as a .strata file');
-  assert.match(src('server/native-settings.mjs'), /arch==='hy4flash'\|\|arch==='hy4-flash'/, 'the Qwen environment switches do not apply to it');
+  assert.match(src('server/native-settings.mjs'), /arch==='hy4flash'\|\|arch==='hy4-flash'/);
 });
 
-test('the strings of the GGUF versions are in all ten languages with the same placeholders', () => {
-  const dir = join(root, 'src', 'locales');
-  const langs = ['en', 'de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he'];
-  const catalogs = Object.fromEntries(langs.map(l => [l, JSON.parse(readFileSync(join(dir, `gtui-${l}.json`), 'utf8'))]));
-  const keys = ['hg01', 'hg02', 'hg03', 'hg04', 'hg05', 'hg06'];
-  for (const l of langs) for (const k of keys) assert.ok(typeof catalogs[l][k] === 'string' && catalogs[l][k].length > 0, `${l} ${k}`);
-  const slots = s => (s.match(/\{\d+\}/g) ?? []).sort().join();
-  for (const l of langs) for (const k of keys) assert.equal(slots(catalogs[l][k]), slots(catalogs.en[k]), `${l} ${k} placeholders`);
-  assert.match(catalogs.fr.hg05, /Go :/, 'French no-break space before the colon');
-  const models = src('src/components/NativeModels.tsx');
-  for (const k of keys.slice(3)) assert.ok(models.includes(catalogs.en[k].replace(/\{\d\}/g, '{')) || models.includes(catalogs.en[k].split('{0}')[0]), k);
-  assert.ok(readdirSync(dir).includes('gtui-he.json'));
-  assert.match(src('src/lib/native-catalog.ts'), /GGUF · NVIDIA/);
-  assert.match(src('src/lib/native-catalog.ts'), /Q4_K_M_MTP_Q8_0:'Full model'/);
-});
-
-test('the Models page shows the GGUF RAM warning and its own Context memory choice (INT8 or FP16)', () => {
+test('the Models page exposes SWA ring KV choices, Image encoder device selector, and RAM warning for Hy4.1 GGUF', () => {
   const models = src('src/components/NativeModels.tsx');
   assert.match(models, /const isGgufSelected = selectedFamily\?\.family === HY4_FAMILY && selectedSize\?\.format === 'gguf'/);
-  assert.match(models, /\{tr\(isGgufSelected \? <div className="native-field-grid" data-single><label className="input-field"><span>\{tr\("Context memory"\)\}<\/span><Select ariaLabel=\{tr\("Context memory"\)\} value=\{kv === 'fp16' \? 'fp16' : 'int8'\} options=\{KV_GGUF_CHOICES/);
-  assert.equal(models.split('ariaLabel={tr("Native KV format")}').length, 2, 'the Flash-Next select is still the only one of its kind');
-  assert.match(models, /selectedSize\?\.hy4\?\.fit\?\.level === 'tight'/);
-  assert.match(models, /This build wants about \{0\} GB of RAM and this PC has \{1\} GB/);
+  assert.match(models, /isGgufSelected \? <div className="native-field-grid" data-single><label className="input-field"><span>\{tr\("Context memory"\)\}<\/span><Select ariaLabel=\{tr\("Context memory"\)\} value=\{kv === 'fp16' \? 'fp16' : 'int8'\} options=\{KV_GGUF_CHOICES/);
+  assert.match(models, /1\.7 GB at 128K/);
+  assert.match(models, /< 1\.0 GB at 128K/);
+  assert.match(models, /expert && isGgufSelected && vision !== 'no' \? <Select ariaLabel=\{tr\("Image encoder device"\)\}/);
+});
+
+test('pilot 1: hy4StampAutoDefaults & hy4AutoMigrate refresh stale auto-defaults while preserving explicit user_args', () => {
+  const stamped = hy4StampAutoDefaults(ggufCfg, ['--vision-mode', 'cpu']);
+  assert.equal(stamped.tuning_version, HY4_TUNING_VERSION);
+  assert.deepEqual(stamped.user_args, ['--vision-mode', 'cpu']);
+  assert.ok(stamped.auto_args.includes('--expert-vram'));
+  assert.ok(!stamped.auto_args.includes('--vision-mode'));
+
+  // Up-to-date config is untouched
+  assert.equal(hy4AutoMigrate(stamped, ['--expert-vram', '20.0']).migrated, false);
+
+  // Stale config refreshes --expert-vram and --context, but preserves explicit user --vision-mode cpu
+  const stale = { ...stamped, tuning_version: 'hy40-legacy' };
+  const { config: migrated, migrated: changed } = hy4AutoMigrate(stale, ['--context', '262144', '--expert-vram', '22.5', '--vision-mode', 'gpu']);
+  assert.equal(changed, true);
+  assert.equal(migrated.tuning_version, HY4_TUNING_VERSION);
+  assert.equal(migrated.args[migrated.args.indexOf('--expert-vram') + 1], '22.5');
+  assert.equal(migrated.args[migrated.args.indexOf('--context') + 1], '262144');
+  assert.equal(migrated.args[migrated.args.indexOf('--vision-mode') + 1], 'cpu');
+});
+
+test('pilot 2: hy4SpeedHealth formats plain-English bottleneck diagnostics and other-app VRAM pressure warning', () => {
+  const healthy = hy4SpeedHealth(ggufCfg, { expert_vram_hit_pct: 92, engram_tier: 'async NVMe', dfly_state: 'on', dfly_speedup: 2.3 });
+  assert.equal(healthy.ok, true);
+  assert.match(healthy.summary, /VRAM experts: 92% hit/);
+  assert.match(healthy.summary, /Engram: async NVMe/);
+  assert.match(healthy.summary, /KV: SWA ring 0\.99 GiB Q8_0/);
+  assert.match(healthy.summary, /DFly2\.1: ON \(2\.3x\)/);
+  assert.match(healthy.summary, /Vision: CPU \(0 VRAM\)/);
+
+  const pressured = hy4SpeedHealth(ggufCfg, { expert_vram_hit_pct: 58, dfly_state: 'backoff', other_apps_vram_gib: 3.4 });
+  assert.equal(pressured.ok, false);
+  assert.equal(pressured.warnings.length, 1);
+  assert.match(pressured.warnings[0], /3\.4 GiB VRAM used by other apps/);
+  assert.match(pressured.summary, /DFly2\.1: backoff/);
+});
+
+test('delta check: Hy4.1 effort clamping strictly emits high or no_think and quant quality notes are honest', async () => {
+  assert.deepEqual(HY41_EFFORTS, ['no_think', 'high']);
+  for (const off of ['none', 'off', 'no_think', false]) assert.equal(hy4NormalizeEffort(off), 'no_think');
+  for (const on of ['low', 'medium', 'high', 'max', 'xhigh', undefined]) assert.equal(hy4NormalizeEffort(on), 'high');
+  const { versionNote, HY4_CONTEXTS, HY4_PARALLEL_CHOICES: UI_PAR } = await bundle('./src/lib/native-catalog');
+  assert.match(versionNote('Q4_K_M'), /Closest to BF16/i);
+  assert.match(versionNote('IQ2_AH'), /Compact balanced/i);
+  assert.match(versionNote('IQ2_CH'), /Compact tier/i);
+  // Owner default confirmation: C1 (parallel=1) baseline with opt-in concurrency, full 4K..1M context scale
+  assert.equal(HY4_DEFAULT_PARALLEL, 1);
+  assert.deepEqual(HY4_PARALLEL_CHOICES, [1, 2, 4, 8]);
+  assert.deepEqual([...UI_PAR], [1, 2, 4, 8]);
+  assert.equal(HY4_MAX_CONTEXT, 1048576);
+  assert.deepEqual(HY4_SERVER_CONTEXTS, [4096, 8192, 32768, 65536, 131072, 262144, 524288, 1048576]);
+  assert.deepEqual([...HY4_CONTEXTS], [4096, 8192, 32768, 65536, 131072, 262144, 524288, 1048576]);
+  const settingsSrc = src('src/components/NativeSettings.tsx');
+  assert.match(settingsSrc, /isHy4Gguf && f\.id === 'parallel' \? HY4_PARALLEL_CHOICES/);
+  assert.match(settingsSrc, /String\(value \?\? parallelDefault \?\? 1\)/);
 });

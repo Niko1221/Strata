@@ -658,6 +658,26 @@ class OwnFiles(unittest.TestCase):
         kq = next(s for s in sets if s["model"] == "GSQ-RCO-Q4_K_S")
         self.assertIn(BF16[0], [p["name"] for p in {sl["role"]: sl for sl in kq["slots"]}["shard2"]["pins"]])
 
+    def test_explicit_ple_gguf_and_ple_switch_reconfiguration(self):
+        """#10702: --ple-gguf naming the BF16 table infers bf16, and --ple default|bf16 triggers reconfiguration."""
+        from strata_cli.launch import modelstate, runner, settings as S
+        # 1) qwen4_gguf_ple_pick infers bf16 when user passes --ple-gguf <BF16 file> without --ple
+        a = SimpleNamespace(ple=None, extra_args=["--ple-gguf", f"/m/{BF16[0]}"])
+        self.assertEqual(setup.qwen4_gguf_ple_pick(a, "GSQ-RCO-Q4_K_S"), ("bf16", True))
+        # 2) runner.qwen4_ple_changed detects default <-> bf16 switches on installed GGUF configs
+        cfg_bf16 = {"arch": F.ARCH, "model_name": "qwen4-35b-a3b-gsq-rco-q4_k_s", F.PLE_CHOICE_KEY: "bf16", "args": []}
+        cfg_def = {"arch": F.ARCH, "model_name": "qwen4-35b-a3b-gsq-rco-q4_k_s", F.PLE_CHOICE_KEY: "default", "args": []}
+        self.assertTrue(runner.qwen4_ple_changed(cfg_bf16, S.LaunchSettings(family=F.FAMILY, model="GSQ-RCO-Q4_K_S", ple="default")))
+        self.assertTrue(runner.qwen4_ple_changed(cfg_def, S.LaunchSettings(family=F.FAMILY, model="GSQ-RCO-Q4_K_S", ple="bf16")))
+        self.assertFalse(runner.qwen4_ple_changed(cfg_bf16, S.LaunchSettings(family=F.FAMILY, model="GSQ-RCO-Q4_K_S", ple="bf16")))
+        self.assertFalse(runner.qwen4_ple_changed(cfg_bf16, S.LaunchSettings(family=F.FAMILY, model="GSQ-RCO-Q4_K_S", ple=None)))
+        # 3) modelstate.qwen4_ple_part reports missing standard table when switching back to default
+        with tempfile.TemporaryDirectory() as d:
+            part = modelstate.qwen4_ple_part("GSQ-RCO-Q4_K_S", "default", [d], check_default=True)
+            self.assertIsNotNone(part)
+            self.assertEqual(part.kind, "ple")
+            self.assertEqual(part.label, "the standard word table")
+
 
 if __name__ == "__main__":
     unittest.main()

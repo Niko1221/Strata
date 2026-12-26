@@ -1442,23 +1442,20 @@ static inline void decode_16_magic_half4(int qt, device const uchar* row, uint k
         d0[3] = fma(as_type<half4>(ushort4(w.w&15u,(w.w>>8)&15u,(w.w>>16)&15u,w.w>>24) | ushort4(0x6400u)) - half4(1024.0h), hdl, bias);
         return;
     }
-    if (qt == 2) { // Q4_0 (18 B/32): 100% bit-exact FP16 magic!
+    if (qt == 2) { // Q4_0 (18 B/32): 100% bit-exact FP16 magic! (blk+2u is 2-byte aligned, so load as ushort)
         const uint b = k_off >> 5;
         device const uchar* blk = row + b * 18u;
         const half d = *(device const half*)blk;
-        const uint2 q = *(device const uint2*)(blk + 2u + h * 8u);
-        const uint2 q2 = *(device const uint2*)(blk + 2u + (h ^ 1u) * 8u);
-        if (h == 0u) {
-            d0[0] = (as_type<half4>(ushort4(q.x&15u,(q.x>>8)&15u,(q.x>>16)&15u,q.x>>24) | ushort4(0x6400u)) - half4(1032.0h)) * d;
-            d0[1] = (as_type<half4>(ushort4(q.y&15u,(q.y>>8)&15u,(q.y>>16)&15u,q.y>>24) | ushort4(0x6400u)) - half4(1032.0h)) * d;
-            d0[2] = (as_type<half4>(ushort4(q2.x&15u,(q2.x>>8)&15u,(q2.x>>16)&15u,q2.x>>24) | ushort4(0x6400u)) - half4(1032.0h)) * d;
-            d0[3] = (as_type<half4>(ushort4(q2.y&15u,(q2.y>>8)&15u,(q2.y>>16)&15u,q2.y>>24) | ushort4(0x6400u)) - half4(1032.0h)) * d;
-        } else {
-            d0[0] = (as_type<half4>(ushort4((q2.x>>4)&15u,(q2.x>>12)&15u,(q2.x>>20)&15u,q2.x>>28) | ushort4(0x6400u)) - half4(1032.0h)) * d;
-            d0[1] = (as_type<half4>(ushort4((q2.y>>4)&15u,(q2.y>>12)&15u,(q2.y>>20)&15u,q2.y>>28) | ushort4(0x6400u)) - half4(1032.0h)) * d;
-            d0[2] = (as_type<half4>(ushort4((q.x>>4)&15u,(q.x>>12)&15u,(q.x>>20)&15u,q.x>>28) | ushort4(0x6400u)) - half4(1032.0h)) * d;
-            d0[3] = (as_type<half4>(ushort4((q.y>>4)&15u,(q.y>>12)&15u,(q.y>>20)&15u,q.y>>28) | ushort4(0x6400u)) - half4(1032.0h)) * d;
-        }
+        device const ushort* wp = (device const ushort*)(blk + 2u);
+        const uint q0 = uint(wp[0]) | (uint(wp[1]) << 16);
+        const uint q1 = uint(wp[2]) | (uint(wp[3]) << 16);
+        const uint q2 = uint(wp[4]) | (uint(wp[5]) << 16);
+        const uint q3 = uint(wp[6]) | (uint(wp[7]) << 16);
+        const uint sh = (h != 0u) ? 4u : 0u;
+        d0[0] = (as_type<half4>(ushort4((q0>>sh)&15u,(q0>>(8u+sh))&15u,(q0>>(16u+sh))&15u,(q0>>(24u+sh))&15u) | ushort4(0x6400u)) - half4(1032.0h)) * d;
+        d0[1] = (as_type<half4>(ushort4((q1>>sh)&15u,(q1>>(8u+sh))&15u,(q1>>(16u+sh))&15u,(q1>>(24u+sh))&15u) | ushort4(0x6400u)) - half4(1032.0h)) * d;
+        d0[2] = (as_type<half4>(ushort4((q2>>sh)&15u,(q2>>(8u+sh))&15u,(q2>>(16u+sh))&15u,(q2>>(24u+sh))&15u) | ushort4(0x6400u)) - half4(1032.0h)) * d;
+        d0[3] = (as_type<half4>(ushort4((q3>>sh)&15u,(q3>>(8u+sh))&15u,(q3>>(16u+sh))&15u,(q3>>(24u+sh))&15u) | ushort4(0x6400u)) - half4(1032.0h)) * d;
         return;
     }
     if (qt == 8) { // Q8_0 (34 B/32): direct char4 -> half4!

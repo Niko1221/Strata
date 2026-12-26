@@ -25,7 +25,7 @@
 
 namespace ncx {
 
-enum class ArchClass : int { UNKNOWN = 0, BW_BIG, BW_SMALL, ADA, AMPERE, HOPPER, GB10, TURING, VOLTA, PASCAL, RDNA4, RDNA3, RDNA35, RDNA2 };
+enum class ArchClass : int { UNKNOWN = 0, BW_BIG, BW_SMALL, ADA, AMPERE, HOPPER, GB10, TURING, VOLTA, PASCAL, PASCAL_SM60, RDNA4, RDNA3, RDNA35, RDNA2 };
 
 inline const char* arch_class_name(ArchClass c) {
     switch (c) {
@@ -38,6 +38,7 @@ inline const char* arch_class_name(ArchClass c) {
         case ArchClass::TURING: return "Turing";
         case ArchClass::VOLTA: return "Volta";
         case ArchClass::PASCAL: return "Pascal";
+        case ArchClass::PASCAL_SM60: return "Pascal-sm60";
         case ArchClass::RDNA4: return "RDNA4";
         case ArchClass::RDNA3: return "RDNA3";
         case ArchClass::RDNA35: return "RDNA3.5";
@@ -74,12 +75,15 @@ struct ArchConfig {
     bool spec_mtp = false;       // serve: draft with the DMTP-5 chain (needs --dmtp5); NCX_SPEC_MTP=0|1
     int spec_max_t = 8;          // largest verify window (rows) of serve; NCX_SPEC_MAXT
     double spec_gate = 1.0;      // MTP is drafted every cycle while its measured rate ratio vs plain is >= this (0 = every cycle); NCX_SPEC_MTPGATE
+    bool spec_sampled = false;   // serve: also draft requests with temperature > 0 (lossless Target Direct Sample Match); NCX_SPEC_SAMPLED=0|1
+    double spec_gate_sampled = 0.0;  // for temperature > 0: pause MTP while measured speed ratio is below this
     double spec_rho0 = 0.29;     // prior cost of one more window row as a share of a plain step (the policy measures the real one); NCX_SPEC_RHO
     float dcut = 0.35f;
     int mtp_max_depth = 3;       // Fast Partial-MTP chained autoregressive draft depth (1..3); NCX_MTP_DEPTH
     int max_draft_slots = 4;
     // --- expert kernels, int8 dp4a path (ncx_sm86_experts.cuh): activation quantised per 128-block, weights decoded to packed int8 ---
     float cpu_off_link_gbs = 18.f;  // CPU-expert auto policy (nc-vast): off when the measured pinned H2D bandwidth is at least this (GB/s); 0 = no probe
+    bool cpu_off_on_fast_link = false;  // true: disable both pinned and pageable CPU experts automatically when pinned H2D >= cpu_off_link_gbs
     double cpu_off_pool_frac = 0;  // > 0: no CPU experts for the misses when the VRAM pool holds at least this share of all experts (user --cpu-experts / NCX_CPU_EXPERTS win)
     bool trunk_dp = false;      // dp4a single-token trunk GEMV with 16-bit activation planes (ncx_sm86_trunk.cuh)
     bool dm_global = true;      // sp-trunk: the dp4a trunk GEMV reads its activation planes from global memory (k_dm_prep + k_gemv_q8dg); false = the shared-memory kernel (NCX_DM_SMEM=1)
@@ -113,7 +117,8 @@ inline ArchClass classify_arch(int sm, int sm_count, bool integrated) {
     if (sm == 86 || sm == 87 || sm == 80) return ArchClass::AMPERE;
     if (sm == 75) return ArchClass::TURING;
     if (sm == 70 || sm == 72) return ArchClass::VOLTA;
-    if (sm == 60 || sm == 61 || sm == 62) return ArchClass::PASCAL;
+    if (sm == 60) return ArchClass::PASCAL_SM60;
+    if (sm == 61 || sm == 62) return ArchClass::PASCAL;
     (void)integrated;
     return ArchClass::UNKNOWN;
 }
@@ -145,6 +150,7 @@ inline bool detect_arch(int dev, ArchInfo& a) {
         const struct { const char* n; ArchClass c; } m[] = {{"bw-big", ArchClass::BW_BIG}, {"bw-small", ArchClass::BW_SMALL}, {"ada", ArchClass::ADA},
                                                             {"ampere", ArchClass::AMPERE}, {"hopper", ArchClass::HOPPER}, {"gb10", ArchClass::GB10},
                                                             {"turing", ArchClass::TURING}, {"volta", ArchClass::VOLTA}, {"pascal", ArchClass::PASCAL},
+                                                            {"pascal-sm60", ArchClass::PASCAL_SM60},
                                                             {"rdna4", ArchClass::RDNA4}, {"rdna3", ArchClass::RDNA3}, {"rdna35", ArchClass::RDNA35}, {"rdna2", ArchClass::RDNA2}};
         for (auto& e : m) if (std::strcmp(f, e.n) == 0) a.cls = e.c;
     }
@@ -174,9 +180,14 @@ inline ArchConfig arch_table(ArchClass c) {
             // 5090 152-174 -> 231, 5090 Ultra 135 -> 185 tok/s (tau 1.6); the default policy (rate-ratio gate, dcut 0.22) gave 196 / 195 / 161.
             k.spec_mtp = true;
             k.spec_gate = 0.0;
+            k.spec_sampled = true;
+            k.spec_gate_sampled = 0.0;
             k.spec_rho0 = 0.16;
             k.dcut = 0.20f;
             k.mtp_max_depth = 6;
+            k.cpu_off_on_fast_link = true;
+            // GSQ-RCO GGUF (2.75.gguf): PRO 6000 96G (100% R4, W2P=4) PP4096 5624.3 / dec 240.37 tok/s (vs raw IQ 3805.7 / 197.88);
+            // RTX 5090 32G (raw IQ, W2P=2) PP4096 3640.2 / plain 230.6 / DMTP-5 289.0 tok/s (code 340.6, 4/4 bit-exact, Golden-36 0.9202 / KL 0.0603).
             k.source = "RTX PRO 6000 / RTX 5090 Blackwell: dp4a experts + Full/Adaptive MTP (all-512 on >=22 GiB, 32K 2b proxy, dual-stream CUDA graph, depth 1-6)";
             break;
         case ArchClass::BW_SMALL:
@@ -197,6 +208,9 @@ inline ArchConfig arch_table(ArchClass c) {
             k.spec_gate = 0.0;
             k.dcut = 0.25f;
             k.mtp_max_depth = 4;
+            k.cpu_off_on_fast_link = true;
+            // GSQ-RCO GGUF (2.75.gguf): PRO 5000 72G (100% R4, W2P=4) PP4096 4791.1 / dec 216.72 (vs raw IQ 3820.0 / 196.60);
+            // RTX 5060 Ti 16G (pool 5887 slots, 76.8% hit, AVX2 CPU misses) PP4096 1390.3 / dec 65.19 tok/s (0 SSD reads).
             k.source = "RTX 5080/5070 Ti/5070/5060 Ti (Vast, nc-vast 12-18): pool mode is copy/miss bound; prefill chunk 1024; CPU experts only on slow host links; dp4a experts + adaptive MTP";
             break;
         case ArchClass::ADA:
@@ -209,10 +223,12 @@ inline ArchConfig arch_table(ArchClass c) {
             k.pp_x16 = 0;      // M2: 1-plane X8 trunk GEMM (4090 32K 5678 -> 6032 tok/s, gen8 6/8 bit-exact)
             k.trunk_dp = true;  // sp-fleet 12-19 (sp/moe 2b01da661b, each alone vs base, decode 400 tok): dp4a trunk GEMV +2..5% (3060 +5, 3090 +4, 4090 +4, 5080 +4, 5070 +2, 5060 Ti +3), golden prompt-path top-1/KL identical to base; NCX_TRUNK_DP=0 = off
             k.cpu_off_pool_frac = 0.35;  // 4090 (24 GiB): the pool holds 40% of the Compact experts and the copy path wins (93 vs 63 tok/s with CPU experts); its host-link probe varies 10-23 GB/s with the load of the shared host
+            k.cpu_off_on_fast_link = true;
             k.spec_mtp = true;
             k.spec_gate = 0.0;
             k.dcut = 0.22f;
             k.mtp_max_depth = 5;
+            // GSQ-RCO GGUF (2.75.gguf): RTX 4090 24G (pool 9578 slots, 90.5% hit, W2P=2, copy path beats 16t AVX2 90.58 vs 77.22) PP4096 2672.9 / dec 90.58 tok/s.
             k.source = "RTX 4090/4070 Ti (Ada): dp4a experts + Adaptive MTP (all-512 on >=22 GiB, 32K 2b proxy, dual-stream CUDA graph, depth 1-5)";
             break;
         case ArchClass::AMPERE:
@@ -226,6 +242,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.pp_x16 = 0;      // M2: Ampere 64x128x64 2-stage X8 trunk GEMM with kGrpM=8 swizzle + zero-I2F
             k.trunk_dp = true;  // sp-fleet 12-19 (sp/moe 2b01da661b, each alone vs base, decode 400 tok): dp4a trunk GEMV +2..5% (3060 +5, 3090 +4, 4090 +4, 5080 +4, 5070 +2, 5060 Ti +3), golden prompt-path top-1/KL identical to base; NCX_TRUNK_DP=0 = off
             k.cpu_off_pool_frac = 0.35;  // 3090 Compact: pool 40% of the experts, copy path 90.7 tok/s vs CPU experts 83.7-85.5
+            k.cpu_off_on_fast_link = true;
             k.w1_rows_per_warp = 2;
             k.w2_passes = 2;
             k.spec_mtp = true;
@@ -233,6 +250,8 @@ inline ArchConfig arch_table(ArchClass c) {
             k.dcut = 0.25f;
             k.mtp_max_depth = 4;
             k.default_tmax = 2048;  // sp-moe 12-19 with the grouped pool prefill (3090, 4096-token prefill / decode): tmax 1024 1192 / 91.2, 2048 1348 / 90.7, 4096 1469 / 89.5. Before: 3090 Compact prefill 4096: tmax 128 272, 256 369, 512 480, 1024 593, 2048 680 tok/s (decode 90.5 / 90.2 / 89.8 / 89.5 / 88.8)
+            // GSQ-RCO GGUF (2.75.gguf): RTX 3090 24G (pool 10023 slots, 90.9% hit, copy path beats 16t AVX2 75.33 vs 69.11) PP4096 1759.5 / dec 75.33;
+            // RTX 3060 12G (pool 3888 slots, 73.7% hit, 16t AVX2 CPU misses, W2P=2) PP4096 841.0 / dec 37.35 tok/s.
             break;
         case ArchClass::GB10:  // DGX Spark, measured by nc-spark on a Vast GB10 (12-18); decode shapes: see the sweep in phaseA-tests/notes-nc-spark.md
             k.measured = true;
@@ -242,6 +261,12 @@ inline ArchConfig arch_table(ArchClass c) {
             k.default_tmax = 1024;     // 740 tok/s at 512, 884 at 1024
             // expert_int8 stays off: +4% decode (36.6 tok/s) but the greedy tokens change (4 prompts x 96 tokens differ), not golden-checked
             // graphs stay on: 35.1 vs 33.7 tok/s without
+            k.spec_mtp = true;         // P03: enable Fast Partial-MTP & sampled drafting on GB10 UMA
+            k.spec_gate = 0.0;
+            k.spec_sampled = true;
+            k.spec_gate_sampled = 0.0;
+            k.dcut = 0.25f;
+            k.mtp_max_depth = 4;
             k.drafting_default_on = false;  // DMTP-5 measured x1.0 to x1.06 here (cycle cost about 2 plain steps)
             k.source = "DGX Spark GB10 (48 SMs, UMA, 273 GB/s) 12-18: bench / longctx / golden (nc-spark)";
             break;
@@ -254,6 +279,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.grouped_f16 = true;  // sp-pp-old 12-19: FP16 wmma grouped experts + FP16 cuBLAS trunk for prefill
             k.expert_i8 = 2;  // sp-fleet 05:15 (2080 Ti):16-bit-activation dp4a experts decode +6%, prefill +24%, golden 92.30 / 0.0846
             k.cpu_on_pool_frac = 0.40;  // sp-fleet 05:15: CPU experts (8 threads) decode +47% on a 12-thread host when the pool holds < 40% of the experts
+            // GSQ-RCO GGUF (2.75.gguf): RTX 2080 Ti 11G (pool 3300 slots, 70.0% hit, 6t AVX-512 CPU misses, W2P=2, FP16 TC trunk + grouped dp4a PP) PP4096 493.1 / dec 66.00 tok/s.
             k.source = "RTX 2080 Ti 11 GB (Vast, PCIe 3.0) 12-18: tmax 1024 prefill +26% (decode -4%), int8 experts prefill +14% decode +4%; W1R/W2P/scratch flat; DMTP-5 x0.68 so off";
             break;
         case ArchClass::VOLTA:
@@ -266,6 +292,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.spec_mtp = true;
             k.spec_gate = 0.0;
             k.dcut = 0.35f;
+            // GSQ-RCO GGUF (2.75.gguf): Tesla V100-PCIE-32GB (pool 13761 slots, 99.3% hit, W2P=2, FP16 TC trunk + grouped dp4a PP) PP4096 813.3 / dec 82.25 tok/s.
             k.source = "Tesla V100-SXM2 16 GB (sm_70): FP16 TC trunk (S8_K + S4_K/S3_K) & grouped experts, trunk_dp, Fast Partial-MTP, borrowed PP 4096";
             break;
         case ArchClass::PASCAL:
@@ -274,6 +301,15 @@ inline ArchConfig arch_table(ArchClass c) {
             k.grouped_dp4a = 2;
             k.bf16_f32 = true;
             k.source = "Tesla P40 24 GB / GTX 1080 Ti (sm_61): Pascal 4x DP4A prefill stack (pp_dp4a + grouped_dp4a X16 + bf16_f32), W1R=2, int8 decode experts";
+            break;
+        case ArchClass::PASCAL_SM60:
+            // Tesla P100 (sm_60): GP100 has no hardware __dp4a instruction; keep all DP4A paths off and use FP32/FP16 FMA paths (#10716, #10523).
+            k.w1_rows_per_warp = 2; k.default_tmax = 1024;
+            k.expert_int8 = false; k.expert_i8 = 0; k.trunk_dp = false;
+            k.pp_dp4a = false; k.grouped_dp4a = 0;
+            k.bf16_f32 = true;
+            k.measured = true;
+            k.source = "Tesla P100 (sm_60, no DP4A): FP32 cuBLAS prefill + float expert path, W1R=2";
             break;
         // AMD (nc-hip / ncx/hip-multiarch): strictly separated per-generation entries backed by same-generation hardware A/B.
         case ArchClass::RDNA4:
@@ -289,6 +325,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.spec_gate = 0.0;
             k.dcut = 0.35f;
             k.mtp_max_depth = 3;
+            k.cpu_off_on_fast_link = true;  // R9700 36 GB/s PCIe: disable both pinned & pageable CPU experts (+22-26% IQ3_S plain decode + bit-exact parity)
             k.shortcut_overlap = false; // R9700 A/B: overlap regressed 72.5 -> 61.1 tok/s vs defer_pool
             k.direct_pin = false;       // R9700 A/B: LRU pool beats static direct-pin (Compact 75.4/104.9 vs 71.1/68.7, Ultra 65.9/86.2 vs 49.3/39.0)
             k.measured = true;
@@ -323,6 +360,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.default_tmax = 4096;     // Strix Halo UMA FULL mode: tmax 4096 maximizes prefill with zero pool penalty
             k.spec_mtp = true;         // Fast Partial-MTP + dedup verify: Compact 33.9 -> 43.1, Ultra 31.7 -> 43.2 tok/s (4/4 identical)
             k.spec_gate = 0.0;
+            k.spec_sampled = true;     // Strix Halo A/B: +23-62% IQ3_S / +15-53% IQ2_XXS at T=1.0, 100% bit-exact (NCX_SPEC_SAMPLED=0 disables)
             k.dcut = 0.35f;
             k.mtp_max_depth = 3;
             k.shortcut_overlap = false; // Strix Halo A/B: overlap regressed 33.5 -> 29.4 tok/s
@@ -352,14 +390,29 @@ inline ArchConfig arch_table(ArchClass c) {
     return k;
 }
 
-// sp-fleet 07:36 prefill-chunk picks that depend on the card's VRAM inside a class (a bigger chunk takes expert slots from the pool: small cards lose decode)
-inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a) {
-    const double gib = (double)a.vram_bytes / 1073741824.0;
+// sp-fleet 07:36 prefill-chunk & per-VRAM policy rules (a bigger chunk / overlap / drafter takes pool slots: small cards protect decode)
+inline void arch_vram_rules(ArchConfig& k, const ArchInfo& a, double vram_cap_gib = 0.0) {
+    double gib = (double)a.vram_bytes / 1073741824.0;
+    if (vram_cap_gib > 0.0 && vram_cap_gib < gib) gib = vram_cap_gib;
     switch (a.cls) {
-        case ArchClass::BW_SMALL: if (gib <= 12.5) k.default_tmax = 1024; break;
-        case ArchClass::ADA: if (gib >= 22.0) k.default_tmax = 4096; else if (gib <= 12.5) k.default_tmax = 1024; break;
-        case ArchClass::AMPERE: if (gib <= 8.5) k.default_tmax = 512; break;
-        case ArchClass::RDNA4: if (gib <= 16.5) k.default_tmax = 1024; break;
+        case ArchClass::BW_SMALL:
+            if (gib <= 12.5) k.default_tmax = 1024;
+            if (gib >= 22.0) { k.spec_sampled = true; k.spec_gate_sampled = 0.0; }
+            else if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 1.0; }
+            break;
+        case ArchClass::ADA:
+            if (gib >= 22.0) { k.default_tmax = 4096; k.spec_sampled = true; k.spec_gate_sampled = 0.0; }
+            else if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 1.0; }
+            if (gib <= 12.5) k.default_tmax = 1024;
+            if (gib >= 15.5) k.shortcut_overlap = true;  // P10: +8.7% to +17.2% on 4090; keep OFF on <=12 GB / 8 GB (4060 regressed -3.2% to -4.2%)
+            break;
+        case ArchClass::AMPERE:
+            if (gib <= 8.5) k.default_tmax = 512;
+            if (gib >= 22.0) { k.spec_sampled = true; k.spec_gate_sampled = 0.0; }
+            else if (gib >= 11.0) { k.spec_sampled = true; k.spec_gate_sampled = 1.0; }
+            if (gib >= 15.5) k.shortcut_overlap = true;  // P10: +8.7% to +16.0% on 3090; keep OFF on <=12 GB / 8 GB
+            break;
+        case ArchClass::RDNA4: if (gib <= 16.5) k.default_tmax = 1024; if (gib >= 22.0) k.spec_sampled = true; break;
         case ArchClass::RDNA3: if (gib <= 12.5) k.default_tmax = 1024; break;
         case ArchClass::RDNA2: if (gib <= 8.5) k.default_tmax = 1024; break;
         default: break;
@@ -389,7 +442,8 @@ inline void arch_apply_env(ArchConfig& k) {
     if (k.spec_max_t < 1) k.spec_max_t = 1;
     if (k.spec_max_t > 8) k.spec_max_t = 8;
     if (const char* v = std::getenv("NCX_SPEC_RHO")) k.spec_rho0 = std::atof(v);
-    if (const char* v = std::getenv("NCX_SPEC_MTPGATE")) k.spec_gate = std::atof(v);
+    if (const char* v = std::getenv("NCX_SPEC_SAMPLED")) k.spec_sampled = std::atoi(v) != 0;
+    if (const char* v = std::getenv("NCX_SPEC_MTPGATE")) { k.spec_gate = std::atof(v); k.spec_gate_sampled = k.spec_gate; }
     k.default_tmax = env_int("NCX_TMAX", k.default_tmax);
     k.expert_i8 = env_int("NCX_EXP_I8", k.expert_i8);
     if (const char* v = std::getenv("NCX_CPU_LINK_GBS")) k.cpu_off_link_gbs = (float)std::atof(v);
@@ -421,7 +475,7 @@ inline void arch_print(const ArchInfo& a, const ArchConfig& k) {
                  "scratch 1/%d [%d..%d] slots, reserve %.3f GiB, drafting default %s, tmax %d, experts %s\n",
                  a.name.c_str(), a.sm, a.sm_count, a.l2_bytes / 1048576.0, a.vram_bytes / 1073741824.0, a.integrated ? "UMA" : "discrete", arch_class_name(a.cls),
                  k.source, k.measured ? "" : " [UNMEASURED COPY]", k.w1_rows_per_warp, k.w2_passes, k.graphs ? "on" : "off", k.graph_max_t, k.scratch_div,
-                 k.scratch_min, k.scratch_max, k.reserve_gib, k.drafting_default_on ? "on" : "off", k.default_tmax,
+                 k.scratch_min, k.scratch_max, k.reserve_gib, (k.drafting_default_on || k.spec_mtp) ? "on" : "off", k.default_tmax,
                  k.expert_i8 >= 2 ? "int8 dp4a, 16-bit activations" : (k.expert_i8 == 1 ? "int8 dp4a, int8 activations" : (k.expert_int8 ? "int8 (nc-cuda path)" : "float")));
 }
 

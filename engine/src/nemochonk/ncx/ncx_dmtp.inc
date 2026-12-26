@@ -32,6 +32,7 @@ static inline bool lm_head_supported_by_proxy(const QLin& w) {
     if (w.code == ncx::C_S4_K) return w.raw != nullptr && w.sd != nullptr && w.su != nullptr;
     if (w.code == ncx::C_S3_K) return w.raw != nullptr && w.hi != nullptr && w.sd != nullptr && w.su != nullptr;
     if (w.code == ncx::C_MXFP4) return w.raw != nullptr && w.hi != nullptr;
+    if (ncx::code_is_gguf_iq(w.code)) return w.raw != nullptr;
     return w.bf != nullptr;
 }
 
@@ -40,6 +41,9 @@ bool Engine::load_dmtp(const std::string& path) {
     std::string err;
     if (!m.pack.open(path, err)) { std::fprintf(stderr, "dmtp5 open: %s\n", err.c_str()); return false; }
     if (!m.pack.read_sec1(err)) { std::fprintf(stderr, "dmtp5 read: %s\n", err.c_str()); return false; }
+    if (m.pack.have_e8p && !pack.have_e8p && d_e8p) {
+        CK(cudaMemcpy(d_e8p, m.pack.e8p, 2048, cudaMemcpyHostToDevice));
+    }
     double t0 = now_s();
     size_t fb_before = 0, tb_before = 0;
     ncx_mem_info(&fb_before, &tb_before);
@@ -59,6 +63,11 @@ bool Engine::load_dmtp(const std::string& path) {
         m.W_mtp = wp2;
     }
 
+    struct RestorePackPtr {
+        ncx::Pack*& slot;
+        ncx::Pack* orig;
+        ~RestorePackPtr() { slot = orig; }
+    } restore_p{P, &pack};
     P = &m.pack;
     m.norm_e = up_bf16("mtp_norm_e.weight", 1, H);
     m.norm_h = up_bf16("mtp_norm_h.weight", 1, H);
@@ -206,10 +215,19 @@ bool Engine::load_dmtp(const std::string& path) {
         }
         const ncx::Json* lay = pack.manifest.get("section2_layout");
         const ncx::Json* ji = lay ? lay->get("draft32k_ids_i32") : nullptr;
-        if (!ji) { std::fprintf(stderr, "trunk pack has no draft32k_ids_i32\n"); return false; }
-        const uint64_t oi = pack.sec_off[2] + (uint64_t)ji->get("offset")->i64();
-        m.ids32k.resize(32768);
-        if (!pack.pread_all(m.ids32k.data(), oi, 32768 * 4)) return false;
+        if (ji) {
+            const uint64_t oi = pack.sec_off[2] + (uint64_t)ji->get("offset")->i64();
+            m.ids32k.resize(32768);
+            if (!pack.pread_all(m.ids32k.data(), oi, 32768 * 4)) return false;
+        } else if (pack.is_gguf) {
+            // Tekken v15 vocabulary ids are frequency-ordered (0..999 control, 1000+ BPE by rank):
+            // 0..32767 provides the exact top-32K base draft vocabulary for GGUF models.
+            m.ids32k.resize(32768);
+            for (int32_t i = 0; i < 32768; ++i) m.ids32k[(size_t)i] = i;
+        } else {
+            std::fprintf(stderr, "trunk pack has no draft32k_ids_i32\n");
+            return false;
+        }
 
         m.in_sub.assign((size_t)VOCAB, 0);
         m.ctx_ids.assign((size_t)Mtp::PROXY_CTX, -1);
@@ -417,7 +435,9 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
         ncx::launch_mtp_router_topk(d_router, l.router_bias, m.d_res_mask, d_topk_ids, d_topk_wts,
                                     1, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st2);
         nc_bf16_linear(cb, d_shortcut, l.down, d_latent, 1, LAT, H, st2);
+        ncx::set_gguf_iq_experts(false);
         ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, 1, m.topk, CLAMP, d_e8p, xs, d_zroute, st2);
+        ncx::set_gguf_iq_experts(pack.is_gguf);
         nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, 1, LAT, EPS, st2);
         nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, 1, H, LAT, st2);
         CK(cudaEventRecord(ev_join, st2));
@@ -447,7 +467,9 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
         ncx::launch_mtp_router_topk(d_router, l.router_bias, m.d_res_mask, d_topk_ids, d_topk_wts,
                                     1, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st);
         nc_bf16_linear(cb, d_shortcut, l.down, d_latent, 1, LAT, H, st);
+        ncx::set_gguf_iq_experts(false);
         ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, 1, m.topk, CLAMP, d_e8p, xs, d_zroute, st);
+        ncx::set_gguf_iq_experts(pack.is_gguf);
         nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, 1, LAT, EPS, st);
         nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, 1, H, LAT, st);
     }
@@ -540,7 +562,9 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
     bf16_linear(d_shortcut, l.gate, d_router, N, NEXP, H);
     ncx::launch_mtp_router_topk(d_router, l.router_bias, m.d_res_mask, d_topk_ids, d_topk_wts, N, NEXP, m.topk, ROUTED_SCALE, m.router_mode, st);
     bf16_linear(d_shortcut, l.down, d_latent, N, LAT, H);
+    ncx::set_gguf_iq_experts(false);
     ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, N, m.topk, CLAMP, d_e8p, xs, d_zroute, st);
+    ncx::set_gguf_iq_experts(pack.is_gguf);
     nc_rmsnorm_bf16(d_zroute, ones768, d_znorm, N, LAT, EPS, st);
     bf16_linear(d_znorm, l.up, d_routed_out, N, H, LAT);
     qlin(l.sh_w1, d_ffn_in, N, d_shared_inter);

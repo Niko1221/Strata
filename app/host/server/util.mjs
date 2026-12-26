@@ -65,13 +65,31 @@ export function badRequest(res) {
 }
 
 export class InvalidJsonError extends Error {}
+export class BodyTooLargeError extends Error {
+  constructor(limit) {
+    super('Request body too large');
+    this.limit = limit;
+  }
+}
+
+/** Inference request JSON body byte limit (#10675): 128 MiB by default for 1M-context agent sessions,
+ *  configurable via `STRATA_MAX_BODY_MIB` (clamped 1..1024 MiB). */
+export const DEFAULT_INFERENCE_BODY_MIB = 128;
+export function inferenceBodyLimit(env = process.env) {
+  const raw = env?.STRATA_MAX_BODY_MIB;
+  if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+    const mib = Number(raw);
+    if (Number.isFinite(mib) && mib >= 1) return Math.round(Math.min(1024, mib) * 1024 * 1024);
+  }
+  return DEFAULT_INFERENCE_BODY_MIB * 1024 * 1024;
+}
 
 export async function readBody(req, limit = 4 * 1024 * 1024) {
   const chunks = [];
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > limit) throw new Error('Request body too large');
+    if (size > limit) throw new BodyTooLargeError(limit);
     chunks.push(chunk);
   }
   if (!chunks.length) return {};
@@ -123,19 +141,27 @@ export class EventHub {
     });
     res.write(': connected\n\n');
     this.#clients.add(res);
-    const ping = setInterval(() => { if (!res.writableNeedDrain) res.write(': ping\n\n'); }, 15000);
-    ping.unref?.();
-    res.on('close', () => {
+    const cleanup = () => {
       clearInterval(ping);
       this.#clients.delete(res);
-    });
+    };
+    const ping = setInterval(() => {
+      if (res.destroyed || res.writableEnded) { cleanup(); return; }
+      if (!res.writableNeedDrain) {
+        try { res.write(': ping\n\n'); } catch { cleanup(); }
+      }
+    }, 15000);
+    ping.unref?.();
+    res.on('close', cleanup);
+    res.on('error', cleanup);
   }
 
   send(event, payload) {
     if (!this.#clients.size) return;
     const frame = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
-    for (const res of this.#clients) {
+    for (const res of [...this.#clients]) {
       try {
+        if (res.destroyed || res.writableEnded) { this.#clients.delete(res); continue; }
         if (res.writableNeedDrain && REPLACEABLE.has(event)) continue;
         if (res.writableLength > EVENT_BACKLOG_MAX) { this.#clients.delete(res); res.destroy(); continue; }
         res.write(frame);

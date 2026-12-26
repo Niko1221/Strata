@@ -1,13 +1,22 @@
 #include "strata/hy4flash_gguf/cpu_experts.hpp"
 #include "strata/hy4flash_gguf/cpu/pool.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 
 namespace strata::hy4_flash {
 
+namespace {
+int default_physical_workers() {
+    const unsigned hw = std::thread::hardware_concurrency();
+    if (hw <= 2) return 1;
+    return (int) std::max(1u, hw / 2u);
+}
+}  // namespace
 
 struct CpuExperts::Impl {
     cpu::ExpertPool pool;
@@ -18,7 +27,7 @@ struct CpuExperts::Impl {
     alignas(64) uint8_t window_activations[kWindowTokens][cpu::kNativeActBytes]{};
     std::array<cpu::NativeFmt, kWindowEntries> window_formats{};
     std::array<cpu::ExpertJobMulti, kWindowEntries> window_jobs{};
-    explicit Impl(int workers) : pool(workers > 0 ? workers : 8, true, true) {
+    explicit Impl(int workers) : pool(workers > 0 ? workers : default_physical_workers(), true, true) {
         // The adaptive split uses the first CPU job to estimate execution cost.
         pool.prepare_split_multi_native();
     }
