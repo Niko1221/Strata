@@ -7,6 +7,7 @@ picture that came back over 4 times the limit.
 import io
 import unittest
 from contextlib import redirect_stdout
+from unittest.mock import patch
 
 import serve.server as server
 
@@ -37,6 +38,27 @@ class TokenLimit(unittest.TestCase):
     def test_min_tokens_is_unchanged(self):
         args = server.Vision.reader_args({**BASE, "gpu": True, "min_tokens": 768})
         self.assertEqual(args[args.index("--min-tokens") + 1], "768")
+
+
+class ReaderStart(unittest.TestCase):
+    def test_ready_reader_reports_its_image_budget_including_cpu_fallback(self):
+        for settings, fallback, budget in [
+            ({"gpu": True}, False, "1024"),
+            ({"gpu": True, "cpu_exe": "cpu-reader"}, True, "300"),
+            ({"max_tokens": 2048}, False, "2048"),
+            ({"max_tokens": 0}, False, "0 (no explicit limit)"),
+        ]:
+            with self.subTest(settings=settings):
+                reader = server.Vision({**BASE, **settings}, lazy=True)
+                self.addCleanup(reader.shutdown)
+                if fallback:
+                    self.assertTrue(reader.use_cpu())
+                out = io.StringIO()
+                with patch.object(server, "popen"), patch.object(reader, "_await_ready", return_value="READY 1024 own"), redirect_stdout(out):
+                    reader._start_reader()
+                self.assertIn(f"vision.max_tokens={budget}", out.getvalue())
+                self.assertIn("image", out.getvalue())
+                self.assertIn("reply length", out.getvalue().lower())
 
 
 class Warn(unittest.TestCase):
