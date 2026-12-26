@@ -743,6 +743,7 @@ ISSUE_WORDS = {
     "unsupported_or_incomplete_tokenizer_metadata": "the file has no usable tokenizer",
     "missing_or_unexpected_expert_quantization": "its quantization is not one Strata knows",
     "hy4_flash_gguf_needs_nvidia": HY4_GGUF_NEEDS_NVIDIA,
+    "hy40_engram_rejected": "an incompatible legacy Hy4.0 Engram Shard 2 was found beside this Hy4.1-Flash model (replace it with a Hy4.1-Flash Engram GGUF)",
     "nemochonk_gguf_unsupported": nemochonk_family.GGUF_UNSUPPORTED_WORDS,
 }
 # the checker's own sentences about one file, in words
@@ -838,8 +839,9 @@ PINNED_PROJECTORS = {
     "mmproj-f16.gguf": (899283584, 899283200),
     "mmproj-bf16.gguf": (902822144,),
     "mmproj-qwen4-35b-a3b-bf16.gguf": (902822048,),
+    "mmproj-hy4.1-flash-bf16.gguf": (971849088,),
 }
-OUR_PROJECTOR_TYPES = {"qwen3vl_merger"}
+OUR_PROJECTOR_TYPES = {"qwen3vl_merger", "hy_v4_flash"}
 
 
 def _assess_projector(path: Path) -> dict:
@@ -882,6 +884,7 @@ SKIP_DIRS = frozenset({"packs", "mtp", "engine", "node_modules", "windows", "pro
 
 DRAFT_LAYER = re.compile(r"mtp[-_][a-z0-9_.-]*\.gguf")
 INKLING_AUX_GGUF = re.compile(r"(?:dspark|imatrix)[a-z0-9_.-]*\.gguf")
+DFLY_AUX_GGUF = re.compile(r"(?:dfly(?:[-_.][a-z0-9_.-]*)?|hy4(?:\.1)?-flash[-_]?dfly[a-z0-9_.-]*)\.gguf", re.I)
 #: Qwen4-35B-A3B's PLE (per-layer embeddings) tables (Qwen4-35B-A3B-PLE-Q4.gguf / -Q8_0.gguf) are companions of a .strata build, never a model of their own
 PLE_TABLE = re.compile(r"qwen4-35b-a3b-ple-[a-z0-9_.-]*\.gguf")
 
@@ -907,8 +910,8 @@ def _list_gguf(folder: Path) -> tuple[list[Path], list[str], bool]:
                 if low.startswith("mmproj"):
                     readers.append(entry.name)
                     continue
-                if DRAFT_LAYER.fullmatch(low) or INKLING_AUX_GGUF.fullmatch(low) or PLE_TABLE.fullmatch(low):
-                    continue                          # Strata's own draft layer (mtp-q2_0.gguf) or Inkling dspark/imatrix is not a second model (#4693)
+                if DRAFT_LAYER.fullmatch(low) or INKLING_AUX_GGUF.fullmatch(low) or DFLY_AUX_GGUF.fullmatch(low) or PLE_TABLE.fullmatch(low):
+                    continue                          # Strata's own draft layer (mtp-q2_0.gguf), DFly, or Inkling dspark/imatrix is not a second model (#4693)
                 if len(shards) >= MAX_LISTED:
                     cut = True
                     break
@@ -939,7 +942,9 @@ def _folders_with_models(root: Path) -> list[Path]:
         except OSError:
             continue
         if any((e.name.lower().endswith(".gguf") and not e.name.lower().startswith("mmproj")
-                and not DRAFT_LAYER.fullmatch(e.name.lower()) and not INKLING_AUX_GGUF.fullmatch(e.name.lower()) and not PLE_TABLE.fullmatch(e.name.lower()))
+                and not DRAFT_LAYER.fullmatch(e.name.lower()) and not INKLING_AUX_GGUF.fullmatch(e.name.lower())
+                and not DFLY_AUX_GGUF.fullmatch(e.name.lower()) and not PLE_TABLE.fullmatch(e.name.lower())
+                and e.name.lower() != "ngram.gguf")
                or (e.name.lower().endswith(".strata") and "vision" not in e.name.lower() and "engram" not in e.name.lower())
                for e in entries):
             found.append(folder)
@@ -1058,7 +1063,7 @@ def _is_ple_table_path(name: str) -> bool:
     for the same table, which is why the pins are part of the test)."""
     global _PINNED_PLE_NAMES
     low = name.lower()
-    if PLE_TABLE.fullmatch(low) is not None or "-ngram-" in low or "engram" in low:
+    if PLE_TABLE.fullmatch(low) is not None or low == "ngram.gguf" or re.search(r"(^|[-_.])ngram([-_.]|$)", low) or "engram" in low:
         return True
     if _PINNED_PLE_NAMES is None:
         names: set = set()
@@ -1219,10 +1224,10 @@ def plan_import(raw_path: str) -> dict:
         if path.name.lower().startswith("mmproj"):
             raise ProfileError("this is a picture reader (mmproj), not a model. Choose the model's own "
                                ".gguf file; Strata finds the reader next to it", 5)
-        if PLE_TABLE.fullmatch(path.name.lower()):
-            raise ProfileError("this is the per-layer embeddings (PLE) table of a Qwen4-35B-A3B build, not a model. Choose the model's own "
+        if PLE_TABLE.fullmatch(path.name.lower()) or _is_ple_table(path):
+            raise ProfileError("this is a per-layer embeddings / Engram table, not a model. Choose the model's own "
                                ".strata or .gguf file; Strata finds the table next to it", 5)
-        if INKLING_AUX_GGUF.fullmatch(path.name.lower()) or DRAFT_LAYER.fullmatch(path.name.lower()):
+        if INKLING_AUX_GGUF.fullmatch(path.name.lower()) or DRAFT_LAYER.fullmatch(path.name.lower()) or DFLY_AUX_GGUF.fullmatch(path.name.lower()):
             raise ProfileError("this is a drafter or calibration file, not a model. Choose the model's own "
                                ".gguf file; Strata finds helper files next to it", 5)
         match = SHARD.fullmatch(path.name)
@@ -1396,13 +1401,16 @@ def plan_import(raw_path: str) -> dict:
             messages.append(nemochonk_family.gguf_unsupported_words(shards[0] if shards else None))
     if metadata is not None and metadata["architecture"] == "hy_v4_flash":
         candidate = None
-        _hy4_valid = {"IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL",
+        _hy4_valid = {"Q1_0", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL",
                       "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_0", "BF16"}
         _shard_name = shards[0].name if shards else ""
+        _gsq_named = hy4_gguf.gsq_rco_build_of_path(_shard_name)
         _m_name = re.search(r"hy4\.?1-flash-([A-Za-z0-9_.-]+?)(?:-000\d\d-of-000\d\d)?\.gguf$", _shard_name, re.I)
         _named_build = _m_name.group(1) if _m_name else ""
         _named_up = _named_build.upper()
-        if observed_experts and observed_experts <= {"Q4_K", "Q5_K", "Q6_K", "Q8_0", "BF16"} and ("Q4_K" in observed_experts or "Q5_K" in observed_experts):
+        if _gsq_named and observed_experts and observed_experts <= _hy4_valid:
+            candidate = {"family": "hy4-flash", "model": _gsq_named, "gsq_rco": True, "expected_expert_types": sorted(_hy4_valid)}
+        elif observed_experts and observed_experts <= {"Q4_K", "Q5_K", "Q6_K", "Q8_0", "BF16"} and ("Q4_K" in observed_experts or "Q5_K" in observed_experts):
             candidate = {"family": "hy4-flash", "model": "Q4_K_M", "expected_expert_types": sorted(observed_experts | {"Q4_K", "Q5_K", "Q6_K", "Q8_0", "BF16"})}
         elif observed_experts and observed_experts <= {"IQ2_XXS", "IQ3_XXS", "BF16"} and "IQ3_XXS" in observed_experts and _named_up != "IQ2_M":
             candidate = {"family": "hy4-flash", "model": "IQ2_CH", "expected_expert_types": ["IQ2_XXS", "IQ3_XXS", "BF16"]}
@@ -1411,9 +1419,11 @@ def plan_import(raw_path: str) -> dict:
         elif observed_experts and observed_experts <= {"Q3_K", "Q4_K", "BF16"} and "Q3_K" in observed_experts and _named_up not in ("IQ3_S", "IQ3_XXS", "IQ2_M"):
             candidate = {"family": "hy4-flash", "model": "Q3_K", "expected_expert_types": ["Q3_K", "Q4_K", "BF16"]}
         elif observed_experts and observed_experts <= _hy4_valid:
-            # Plan 3 V1/V4: Xylolabs & mixed-layer Hy4.1-Flash GGUFs (IQ4_XS, IQ3_S, IQ3_XXS, IQ2_M, Q4_K_M with Q5_K)
+            # Plan 3 V1/V4 & GSQ-RCO single-file Hy4.1-Flash GGUFs (Q1_0, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_M, Q2_K/Q3_K/Q5_K)
             if _named_up in ("IQ4_XS", "IQ3_S", "IQ3_XXS", "IQ2_M", "Q4_K_M", "Q3_K_M", "Q4_K_S", "Q5_K_M", "Q6_K", "Q8_0"):
                 inferred = _named_up
+            elif "Q1_0" in observed_experts:
+                inferred = "GSQ-RCO-2.75" if total_bytes >= 49_000_000_000 else "GSQ-RCO-2.25"
             elif "IQ4_XS" in observed_experts:
                 inferred = "IQ4_XS"
             elif "IQ3_S" in observed_experts:
@@ -1426,14 +1436,27 @@ def plan_import(raw_path: str) -> dict:
                 inferred = "IQ3_XXS"
             else:
                 inferred = "Q4_K_M"
-            candidate = {"family": "hy4-flash", "model": inferred, "expected_expert_types": sorted(_hy4_valid)}
+            candidate = {"family": "hy4-flash", "model": inferred, "expected_expert_types": sorted(_hy4_valid),
+                         **({"gsq_rco": True} if inferred.startswith("GSQ-RCO-") else {})}
+        if candidate is not None:
+            # Discover and validate any separate Engram GGUF (e.g. BF16 `ngram.gguf` or IQ4_NL Shard 2); reject legacy Hy4.0 SHAs.
+            try:
+                engram_found = hy4_gguf.find_local_engram(model_dir, model_path=shards[0], verify=True, raise_on_hy40=True)
+            except ValueError as exc:
+                candidate = None
+                issues.append("hy40_engram_rejected")
+                messages.append(str(exc))
+                engram_found = None
+            if candidate is not None and engram_found is not None:
+                candidate["engram_path"] = str(engram_found)
         if candidate is not None and not hy4_gguf_runs_here():
             candidate = None
             issues.append("hy4_flash_gguf_needs_nvidia")
             messages.append(HY4_GGUF_NEEDS_GPU + ".")
         elif candidate is not None:
             candidate["launch_only"] = True
-            messages.append(f'Hy4.1-Flash GGUF ({candidate["model"]}) ready: strata launch --family hy4-flash --model-path "{shards[0]}"')
+            engram_flag = f' --engram "{candidate["engram_path"]}"' if candidate.get("engram_path") else ""
+            messages.append(f'Hy4.1-Flash GGUF ({candidate["model"]}) ready: strata launch --family hy4-flash --model-path "{shards[0]}"{engram_flag}')
     if candidate is None and metadata is not None and not issues and metadata["architecture"] == "qwen4exp":
         candidate = _qwen4_published_gguf(shards, observed_tensor_count, observed_payload, observed_experts)
         if candidate is None:
@@ -1457,7 +1480,7 @@ def plan_import(raw_path: str) -> dict:
                                 f"{candidate['model']}, so Strata uses them as that model. Check a few answers before you rely on them.")
     if "multiple_model_groups" in issues:
         candidate = None                                  # nothing is chosen for the person
-    if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set", "hy4_flash_gguf_needs_nvidia", "nemochonk_gguf_unsupported"} & set(issues):
+    if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set", "hy4_flash_gguf_needs_nvidia", "hy40_engram_rejected", "nemochonk_gguf_unsupported"} & set(issues):
         issues.append("unrecognized_or_unsupported_model_variant")
     elif candidate is not None and metadata is not None and candidate.get("basis") not in ("inkling2_gguf", "nemochonk_gguf"):
         expected = set(candidate["expected_expert_types"] or ())

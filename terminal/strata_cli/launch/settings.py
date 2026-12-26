@@ -149,7 +149,8 @@ def is_hy4_gguf(s) -> bool:
     if s.family != "hy4-flash":
         return False
     from strata_control import hy4_gguf
-    gguf_model = bool(s.model and (hy4_gguf.is_build(s.model) or hy4_gguf.is_pending_build(s.model) or hy4_gguf.is_legacy_build(s.model)))
+    gguf_model = bool(s.model and (hy4_gguf.is_build(s.model) or hy4_gguf.is_pending_build(s.model)
+                                   or hy4_gguf.is_legacy_build(s.model) or hy4_gguf.is_gsq_rco_build(s.model)))
     if s.model_path:
         path = Path(s.model_path).expanduser()
         if path.is_dir():
@@ -186,6 +187,7 @@ class LaunchSettings:
     custom_label: str | None = None            # the display name the person gave that build (--custom-label); setup writes it into the run config
     engine_path: str | None = None           # hy4-flash source build, kept in saved launch presets
     pack_path: str | None = None
+    engram_path: str | None = None            # hy4-flash separate Engram GGUF (e.g. GSQ-RCO ngram.gguf)
     expert_vram: float | None = None           # hy4-flash resident expert budget, GiB
     resident_experts: bool = False             # split hy4-flash trunk experts across GPU and RAM
     kv_resident: int | None = None             # --kv-resident N: resident KV cells in VRAM (0=off, >0=cells; Qwen4, NemoChonk, Hy4.1)
@@ -1000,6 +1002,8 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
             value = getattr(s, key)
             if value is not None:
                 parts.append(f'--{key.replace("_", "-")} "{value}"')
+        if s.engram_path:
+            parts.append(f'--engram "{s.engram_path}"')
         if s.resident_experts:
             parts.append("--resident-experts")
         if s.kv_resident is not None:

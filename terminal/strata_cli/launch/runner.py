@@ -595,7 +595,7 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
     if getattr(s, "kv_resident", None) is not None:
         put("--kv-resident", str(int(s.kv_resident)))
         cfg["kv_resident"] = int(s.kv_resident)
-    if "--engram" in args or s.family == "inkling-2-mini" or str(cfg.get("arch") or "").lower() == "inkling2_loop":  # native .strata engines (strata-hy4, strata-inkling): context + Vision shard (--vision <file>)
+    if ("--engram" in args and cfg.get("arch") != "hy4-flash") or s.family == "inkling-2-mini" or str(cfg.get("arch") or "").lower() == "inkling2_loop":  # native .strata engines (strata-hy4, strata-inkling): context + Vision shard (--vision <file>)
         if s.vision == "off" and "--vision" in args:
             at = args.index("--vision")
             del args[at:at + 2]
@@ -632,6 +632,9 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
     elif "--kv" in args or s.kv:
         put("--kv", kv)
     if cfg.get("arch") == "hy4-flash":
+        if getattr(s, "engram_path", None):
+            put("--engram", str(s.engram_path))
+            cfg["hy4_engram"] = str(s.engram_path)
         if s.vision == "off" and "--vision-shard" in args:
             i = args.index("--vision-shard")
             del args[i:i + 2]
@@ -3064,6 +3067,8 @@ class Runner:
                     self.s.model_path = args[args.index("--native") + 1]
                     if not self.s.pack_path and "--pack" in args:
                         self.s.pack_path = args[args.index("--pack") + 1]
+                    if not getattr(self.s, "engram_path", None) and "--engram" in args:
+                        self.s.engram_path = args[args.index("--engram") + 1]
                     self.s.engine_path = self.s.engine_path or cfg.get("exe")
             if not self.s.model_path:
                 raise LaunchError("hy4-flash uses local files; pass --model-path /path/to/Hy4.1-flash-IQ2_CH-00001-of-00002.gguf.", code=2)
@@ -3111,7 +3116,7 @@ class Runner:
             sel = plan.get("candidate_selection") or {}
             if S.is_hy4_gguf(s):
                 from strata_control import hy4_gguf
-                if not (hy4_gguf.is_build(s.model) or hy4_gguf.is_pending_build(s.model)):
+                if not (hy4_gguf.is_build(s.model) or hy4_gguf.is_pending_build(s.model) or hy4_gguf.is_gsq_rco_build(s.model)):
                     raise LaunchError(f"--model {s.model} selects a legacy SQ build, but --model-path selects a GGUF.", code=2)
                 if plan.get("issues") or sel.get("family") != "hy4-flash":
                     raise LaunchError(f"The supplied files are not a supported hy4-flash {s.model} GGUF: " +

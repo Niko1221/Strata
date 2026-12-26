@@ -146,6 +146,9 @@ def role_from_content(ident: dict, name: str) -> str:
             return "mmproj"
         if ident.get("tensors", 0) <= 3 and names and all(PLE_TENSOR.search(n) for n in names):
             return "ple"
+        if (arch in ("hy_v4_next_dfly", "hy_v4_flash_dfly21") or "dfly" in arch
+                or low.startswith("dfly") or "-dfly" in low or "_dfly" in low):
+            return "mtp"
         if ident.get("tensors", 0) and ident.get("tensors", 0) <= 64 and any(MTP_TENSOR.search(n) for n in names) or arch.endswith("mtp") or low.startswith("mtp"):
             return "mtp"
         if arch in KNOWN_ARCHS or ident.get("tensors", 0) == 0 or ident.get("split_count"):
@@ -253,7 +256,7 @@ def build_sets(setup=None) -> list[dict]:
             if modname == "hy4_gguf":
                 from strata_control import hy4_family
                 fam = hy4_family.FAMILY
-                builds = list(mod.BUILDS)
+                builds = list(mod.BUILDS) + list(mod.XYLOLABS_BUILDS)
                 names_of = lambda b: mod.files_of(b, True, dfly=True)
             elif modname == "ling32_family":
                 builds = [mod.BUILD]
@@ -272,7 +275,7 @@ def build_sets(setup=None) -> list[dict]:
                 for n in names_of(b):
                     size = mod.size_of(n)
                     low = n.lower()
-                    role = "vision" if ("vision" in low or "mmproj" in low) else "mtp" if (re.search(r"[-_.]d?mtp5?[-_.]", low) or low.startswith("dflash-")) else "model"
+                    role = "vision" if ("vision" in low or "mmproj" in low) else "mtp" if (re.search(r"[-_.]d?mtp5?[-_.]", low) or low.startswith("dflash-") or "dfly" in low) else "model"
                     sha = (mod.pin_of(n)[1] if mod.pin_of(n) else None) if hasattr(mod, "pin_of") else mod.sha256_of(n)
                     src_label = (f"Hugging Face {mod.build_repo(b)[0]}" if role == "model" else f"Hugging Face {mod.gsq_repo()}") if modname == "glimmer_family" else (
                         f"Hugging Face {mod.CHIPS_REPO}" if (modname == "nemochonk_family" and role == "model" and mod.is_chips_build(b)) else "Strata files"
@@ -610,8 +613,11 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
             r["note"] = r["note"] or f"A {ROLE_WORDS.get(r['role'], r['role'])} file, not a model."
         result["other"].append(r["path"])
     if not builds:
-        guess = _unpinned_models(rows)
+        guess = _unpinned_models(rows, result["problems"], picked_file=raw if raw.is_file() else None)
         builds += guess
+        if guess:
+            guess_used = {f["path"] for b in guess for f in b.get("files") or ()}
+            result["other"] = [p for p in result["other"] if p not in guess_used]
     result["files"] = rows
     result["builds"] = builds
     if not builds:
@@ -698,12 +704,83 @@ def _generic_sets(rows: list[dict], reg: Registry, write_to: Path, used: set, se
     return out
 
 
-def _unpinned_models(rows: list[dict]) -> list[dict]:
-    """A model file Strata has no pin for (a fine-tune, another maker's quantization): the family it has the layout of, when Control's own checker can tell."""
+def _unpinned_models(rows: list[dict], problems: list[str] | None = None,
+                     picked_file: Path | None = None) -> list[dict]:
+    """A model file Strata has no pin for (a fine-tune, another maker's quantization, or local Hy4.1 GSQ-RCO
+    single-file trunks paired with `ngram.gguf`): the family it has the layout of, when Control's own checker can tell."""
     out = []
     models_here = [r for r in rows if r["role"] == "model" and r["format"] == "gguf"]
     if not models_here:
         return out
+    # Local / own-file Hy4.1-Flash GGUF trunks (including GSQ-RCO `2.25.gguf`/`2.75.gguf`/`3.0.gguf`/`3.5.gguf`
+    # or any user-supplied `hy_v4_flash` GGUF) paired with a separate Engram GGUF (`ngram.gguf` in BF16, IQ4_NL, etc.)
+    # + optional DFly drafter (`dfly-Q8_0.gguf` / `dfly-BF16.gguf`) + Vision (`mmproj-Hy4.1-flash-bf16.gguf`).
+    hy4_models = [r for r in models_here if (r.get("arch") or "").lower() == "hy_v4_flash"]
+    if picked_file is not None and hy4_models:
+        picked_norm = os.path.normcase(str(picked_file))
+        hy4_models = [r for r in hy4_models if os.path.normcase(r["path"]) == picked_norm] or hy4_models
+    if hy4_models:
+        try:
+            from strata_control import hy4_gguf, models as _models
+            ple_rows = [x for x in rows if x["role"] in ("ple", "shard2")]
+            mtp_rows = [x for x in rows if x["role"] == "mtp"]
+            mmproj_rows = [x for x in rows if x["role"] in ("mmproj", "vision")]
+            valid_engram_row = None
+            hy40_rejected_msg = None
+            for pr in ple_rows:
+                try:
+                    hy4_gguf.verify_engram_gguf(pr["path"])
+                    valid_engram_row = pr
+                    break
+                except ValueError as exc:
+                    if "Hy4.0" in str(exc):
+                        pr["verified"] = "mismatch"
+                        pr["note"] = str(exc)
+                        hy40_rejected_msg = str(exc)
+            if hy40_rejected_msg and problems is not None and hy40_rejected_msg not in problems:
+                problems.append(hy40_rejected_msg)
+            for r in hy4_models:
+                plan = _models.plan_import(r["path"])
+                sel = plan.get("candidate_selection")
+                if not sel or sel.get("family") != "hy4-flash":
+                    if plan.get("issues") and "hy40_engram_rejected" in plan["issues"]:
+                        for msg in plan.get("messages") or ():
+                            if "Hy4.0" in msg and problems is not None and msg not in problems:
+                                problems.append(msg)
+                    continue
+                files_list = [{"role": "model", "name": r["name"], "path": r["path"], "bytes": r["bytes"], "verified": r["verified"]}]
+                if valid_engram_row is not None:
+                    files_list.append({"role": "engram", "name": valid_engram_row["name"], "path": valid_engram_row["path"],
+                                       "bytes": valid_engram_row["bytes"], "verified": valid_engram_row["verified"]})
+                elif sel.get("engram_path"):
+                    ep = Path(sel["engram_path"])
+                    if ep.is_file():
+                        files_list.append({"role": "engram", "name": ep.name, "path": str(ep), "bytes": ep.stat().st_size, "verified": "not_pinned"})
+                if mtp_rows:
+                    d0 = mtp_rows[0]
+                    files_list.append({"role": "mtp", "name": d0["name"], "path": d0["path"], "bytes": d0["bytes"], "verified": d0["verified"]})
+                if mmproj_rows:
+                    v0 = mmproj_rows[0]
+                    files_list.append({"role": "mmproj", "name": v0["name"], "path": v0["path"], "bytes": v0["bytes"], "verified": v0["verified"]})
+                can_start = not plan.get("issues") and hy40_rejected_msg is None
+                out.append({
+                    "family": "hy4-flash",
+                    "model": sel["model"],
+                    "title": f"Tencent Hy4.1-Flash {sel['model']}",
+                    "state": "complete" if can_start else "partial",
+                    "can_start": can_start,
+                    "custom": True,
+                    **({"gsq_rco": True} if sel.get("gsq_rco") else {}),
+                    "files": files_list,
+                    "missing": [],
+                    "optional_missing": [],
+                    "download_gb": 0.0,
+                    "prepared": [],
+                })
+            if out:
+                return out
+        except Exception:                                 # noqa: BLE001
+            pass
     try:
         from strata_control import models
         plan = models.plan_import(models_here[0]["path"])

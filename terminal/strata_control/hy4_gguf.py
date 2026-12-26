@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import sys
 from pathlib import Path
 
 FAMILY = "hy4-flash"
@@ -44,6 +45,7 @@ COMPANION_REVISION = "6b6d5cd2c49537889a02722ad0efda13324aa856"
 DFLY_FILE = "Hy4.1-flash-DFly2.1-Q8_0.gguf"
 DFLY_BYTES = 907_787_200
 DFLY_SHA256 = "bfb88abf8474e5644080265ba4033d78e2c083beaf51155cb14d1c8c2d8bc48b"
+DFLY_ALT_FILES = (DFLY_FILE, "dfly-Q8_0.gguf", "dfly-BF16.gguf")
 VISION_FILE = "mmproj-Hy4.1-flash-bf16.gguf"
 VISION_BYTES = 971_849_088
 VISION_SHA256 = "1cd7c3b974424f76381ca7ccbf9f896adc6ee87cc0df5c2cf7c6f9e3b8cd2658"
@@ -52,6 +54,149 @@ COMPANION_SOURCE_ENV = "STRATA_HY4_COMPANION_SOURCE"
 COMPANION_FILES: dict[str, tuple[int, str]] = {
     DFLY_FILE: (DFLY_BYTES, DFLY_SHA256),
     VISION_FILE: (VISION_BYTES, VISION_SHA256),
+}
+
+# Valid Hy4.1-Flash GGUF Engram table encodings (`per_layer_token_embd.weight`, d_engram = 96).
+# Separate single-tensor Engram GGUFs (e.g. BF16 `ngram.gguf`, Xylolabs IQ4_NL Shard 2, Q8_0, F16, or AngelSlim FP8 E4M3)
+# are accepted cleanly while legacy Hy4.0 FP8 Shard-2 SHAs are always strictly rejected.
+VALID_ENGRAM_TYPES: dict[int, str] = {
+    1: "F16",
+    8: "Q8_0",
+    20: "IQ4_NL",
+    30: "BF16",
+    43: "F8_E4M3",
+}
+ENGRAM_ROW_BYTES: dict[int, int] = {
+    1: 192,    # 96 * 2 B (F16)
+    8: 102,    # 3 blocks of 32 * 34 B (Q8_0)
+    20: 54,    # 3 blocks of 32 * 18 B (IQ4_NL)
+    30: 192,   # 96 * 2 B (BF16: GSQ-RCO ngram.gguf, [96, 660006416], 126.72 GB)
+    43: 96,    # 96 * 1 B (FP8 E4M3: AngelSlim Shard 2, 63.36 GB)
+}
+
+# Staging-ready GSQ-RCO single-file trunk schema (ZERO private/temp URLs shipped!).
+# Public downloads stay disabled (`GSQ_RCO_REPO = None`) until the official public repository is verified HTTP 206.
+# Local/own-file adoption recognizes these single-file trunks + separate `ngram.gguf` (`BF16`) + `dfly-*.gguf` immediately.
+GSQ_RCO_REPO: str | None = None
+GSQ_RCO_REVISION: str | None = None
+GSQ_RCO_ENGRAM_FILE = "ngram.gguf"
+GSQ_RCO_ENGRAM_GB = 126.72
+GSQ_RCO_ENGRAM_GIB = 118.02
+GSQ_RCO_ENGRAM_TYPE = "BF16"
+GSQ_RCO_ORDER = ("GSQ-RCO-2.25", "GSQ-RCO-2.75", "GSQ-RCO-3.0", "GSQ-RCO-3.5")
+GSQ_RCO_BUILDS: dict[str, dict] = {
+    "GSQ-RCO-2.25": {
+        "file": "2.25.gguf",
+        "bpw": 2.25,
+        "trunk_gb": 44.41,
+        "trunk_gib": 41.36,
+        "dense_gib": 6.50,
+        "routed_gib": 34.86,
+        "engram_file": GSQ_RCO_ENGRAM_FILE,
+        "engram_type": GSQ_RCO_ENGRAM_TYPE,
+        "engram_gb": GSQ_RCO_ENGRAM_GB,
+        "engram_gib": GSQ_RCO_ENGRAM_GIB,
+        "single_file_trunk": True,
+        "ram_need_gb": 48,
+        "expert_types": ("Q1_0", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS"),
+        "dense_types": ("IQ4_XS", "Q4_K", "Q8_0", "BF16", "F32"),
+        "output_type": "IQ3_S",
+        "available": False,
+        "label": "GSQ-RCO 2.25 bpw (44.4 GB trunk)",
+        "about": "GSQ-RCO 2.25 bpw single-file trunk (44.41 GB: Q1_0 + IQ2/IQ3 experts, IQ3_S lm_head) paired with BF16 ngram.gguf (126.72 GB SSD/RAM Engram)",
+    },
+    "GSQ-RCO-2.75": {
+        "file": "2.75.gguf",
+        "bpw": 2.75,
+        "trunk_gb": 54.10,
+        "trunk_gib": 50.38,
+        "dense_gib": 6.80,
+        "routed_gib": 43.58,
+        "engram_file": GSQ_RCO_ENGRAM_FILE,
+        "engram_type": GSQ_RCO_ENGRAM_TYPE,
+        "engram_gb": GSQ_RCO_ENGRAM_GB,
+        "engram_gib": GSQ_RCO_ENGRAM_GIB,
+        "single_file_trunk": True,
+        "ram_need_gb": 64,
+        "expert_types": ("Q1_0", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S"),
+        "dense_types": ("IQ4_XS", "Q4_K", "Q8_0", "BF16", "F32"),
+        "output_type": "IQ4_XS",
+        "available": False,
+        "label": "GSQ-RCO 2.75 bpw (54.1 GB trunk)",
+        "about": "GSQ-RCO 2.75 bpw single-file trunk (54.10 GB: Q1_0 + IQ2/IQ3 experts, IQ4_XS lm_head) paired with BF16 ngram.gguf (126.72 GB SSD/RAM Engram)",
+    },
+    "GSQ-RCO-3.0": {
+        "file": "3.0.gguf",
+        "bpw": 3.0,
+        "trunk_gb": 58.93,
+        "trunk_gib": 54.88,
+        "dense_gib": 7.00,
+        "routed_gib": 47.88,
+        "engram_file": GSQ_RCO_ENGRAM_FILE,
+        "engram_type": GSQ_RCO_ENGRAM_TYPE,
+        "engram_gb": GSQ_RCO_ENGRAM_GB,
+        "engram_gib": GSQ_RCO_ENGRAM_GIB,
+        "single_file_trunk": True,
+        "ram_need_gb": 64,
+        "expert_types": ("Q2_K", "Q3_K", "Q5_K"),
+        "dense_types": ("IQ4_XS", "Q4_K", "Q8_0", "BF16", "F32"),
+        "output_type": "Q3_K",
+        "available": False,
+        "label": "GSQ-RCO 3.0 bpw (58.9 GB trunk)",
+        "about": "GSQ-RCO 3.0 bpw single-file trunk (58.93 GB: Q2_K/Q3_K/Q5_K experts, Q3_K lm_head) paired with BF16 ngram.gguf (126.72 GB SSD/RAM Engram)",
+    },
+    "GSQ-RCO-3.5": {
+        "file": "3.5.gguf",
+        "bpw": 3.5,
+        "trunk_gb": 68.67,
+        "trunk_gib": 63.95,
+        "dense_gib": 7.40,
+        "routed_gib": 56.55,
+        "engram_file": GSQ_RCO_ENGRAM_FILE,
+        "engram_type": GSQ_RCO_ENGRAM_TYPE,
+        "engram_gb": GSQ_RCO_ENGRAM_GB,
+        "engram_gib": GSQ_RCO_ENGRAM_GIB,
+        "single_file_trunk": True,
+        "ram_need_gb": 80,
+        "expert_types": ("Q2_K", "Q3_K", "IQ4_XS", "Q4_K"),
+        "dense_types": ("IQ4_XS", "Q5_K", "Q4_K", "Q8_0", "BF16", "F32"),
+        "output_type": "Q4_K",
+        "available": False,
+        "label": "GSQ-RCO 3.5 bpw (68.7 GB trunk)",
+        "about": "GSQ-RCO 3.5 bpw single-file trunk (68.67 GB: Q2_K/Q3_K/IQ4_XS/Q4_K experts, Q4_K lm_head) paired with BF16 ngram.gguf (126.72 GB SSD/RAM Engram)",
+    },
+}
+GSQ_RCO_SHORT_FILENAMES: dict[str, str] = {
+    "2.25.gguf": "GSQ-RCO-2.25",
+    "2.75.gguf": "GSQ-RCO-2.75",
+    "3.0.gguf": "GSQ-RCO-3.0",
+    "3.00.gguf": "GSQ-RCO-3.0",
+    "3.5.gguf": "GSQ-RCO-3.5",
+    "3.50.gguf": "GSQ-RCO-3.5",
+    "hy4.1-flash-gsq-rco-2.25.gguf": "GSQ-RCO-2.25",
+    "hy4.1-flash-gsq-rco-2.75.gguf": "GSQ-RCO-2.75",
+    "hy4.1-flash-gsq-rco-3.0.gguf": "GSQ-RCO-3.0",
+    "hy4.1-flash-gsq-rco-3.5.gguf": "GSQ-RCO-3.5",
+}
+GSQ_RCO_ALIASES: dict[str, str] = {
+    "2.25": "GSQ-RCO-2.25",
+    "2.25BPW": "GSQ-RCO-2.25",
+    "GSQ-2.25": "GSQ-RCO-2.25",
+    "GSQ-RCO-2.25": "GSQ-RCO-2.25",
+    "2.75": "GSQ-RCO-2.75",
+    "2.75BPW": "GSQ-RCO-2.75",
+    "GSQ-2.75": "GSQ-RCO-2.75",
+    "GSQ-RCO-2.75": "GSQ-RCO-2.75",
+    "3.0": "GSQ-RCO-3.0",
+    "3.00": "GSQ-RCO-3.0",
+    "3.0BPW": "GSQ-RCO-3.0",
+    "GSQ-3.0": "GSQ-RCO-3.0",
+    "GSQ-RCO-3.0": "GSQ-RCO-3.0",
+    "3.5": "GSQ-RCO-3.5",
+    "3.50": "GSQ-RCO-3.5",
+    "3.5BPW": "GSQ-RCO-3.5",
+    "GSQ-3.5": "GSQ-RCO-3.5",
+    "GSQ-RCO-3.5": "GSQ-RCO-3.5",
 }
 
 # Shared Hy4.1 Engram Shard-2 identity (63,360,616,128 B = 59.01 GiB FP8 E4M3)
@@ -254,6 +399,9 @@ SWA_WINDOW = 512
 KV_BYTES_PER_SLOT = {"fp16": 1152, "int8": 672}   # 576*2 B FP16 vs 512*(34/32)+64*2 = 672 B Q8_0
 
 _SHARD2_RE = re.compile(r"^Hy4\.1-flash-([A-Za-z0-9_.-]+)-00002-of-00002\.gguf$", re.IGNORECASE)
+_ENGRAM_NAME_RE = re.compile(r"(?:^ngram\.gguf$|(?:^|[-_.])(?:ngram|engram)(?:[-_.]|$).*\.gguf$)", re.IGNORECASE)
+_DFLY_NAME_RE = re.compile(r"(?:^dfly(?:[-_.][a-z0-9_.-]*)?\.gguf$|^hy4(?:\.1)?-flash[-_]?dfly[a-z0-9_.-]*\.gguf$)", re.IGNORECASE)
+_GSQ_RCO_STEM_RE = re.compile(r"(?:^|[-_])gsq[-_]?rco[-_]?(2\.25|2\.75|3\.00?|3\.50?)(?:bpw)?\.gguf$", re.IGNORECASE)
 
 
 def default_kv(backend: str | None = None) -> str:
@@ -300,6 +448,68 @@ def is_pending_build(name: object) -> bool:
     return isinstance(name, str) and name in PENDING_BUILDS
 
 
+def is_gsq_rco_build(name: object) -> bool:
+    return isinstance(name, str) and name in GSQ_RCO_BUILDS
+
+
+def gsq_rco_released() -> bool:
+    """True only once a verified public GSQ-RCO repo & revision are configured (zero private/temp URLs)."""
+    return bool(GSQ_RCO_REPO and GSQ_RCO_REVISION)
+
+
+def canonical_gsq_rco(name: object) -> str | None:
+    """Resolve a GSQ-RCO build name, alias, or short filename (`2.25`, `2.25.gguf`, `GSQ-RCO-3.0`, ...) to its canonical ID."""
+    if not name:
+        return None
+    raw = str(name).strip()
+    low = raw.lower()
+    if low in GSQ_RCO_SHORT_FILENAMES:
+        return GSQ_RCO_SHORT_FILENAMES[low]
+    up = raw.upper()
+    if up in GSQ_RCO_BUILDS:
+        return up
+    if up in GSQ_RCO_ALIASES:
+        return GSQ_RCO_ALIASES[up]
+    return None
+
+
+def gsq_rco_build_of_path(path: str | os.PathLike | None) -> str | None:
+    """Recognize a local Hy4.1 GSQ-RCO single-file trunk by filename (`2.25.gguf`, `2.75.gguf`, `3.0.gguf`, `3.5.gguf`, ...)."""
+    if not path:
+        return None
+    name = Path(str(path)).name.lower()
+    if name in GSQ_RCO_SHORT_FILENAMES:
+        return GSQ_RCO_SHORT_FILENAMES[name]
+    m = _GSQ_RCO_STEM_RE.search(name)
+    if m:
+        return canonical_gsq_rco(m.group(1))
+    return None
+
+
+def gsq_rco_urls(build: str, *, include_engram: bool = True, dfly: bool = True, vision: bool = True,
+                 env: dict | None = None, shipped: Path | None = None) -> dict[str, str]:
+    """Staging-ready download URL map for a GSQ-RCO build. Returns `{}` while `GSQ_RCO_REPO` is unset so no
+    private/temporary URL is ever shipped in the public catalog; flipping `GSQ_RCO_REPO`/`GSQ_RCO_REVISION`
+    once public enables one-click downloads with zero engine or architecture changes."""
+    canon = canonical_gsq_rco(build)
+    if canon is None or not gsq_rco_released():
+        return {}
+    meta = GSQ_RCO_BUILDS[canon]
+    base = f"https://huggingface.co/{GSQ_RCO_REPO}/resolve/{GSQ_RCO_REVISION}"
+    out: dict[str, str] = {meta["file"]: f"{base}/{meta['file']}"}
+    if include_engram:
+        out[meta["engram_file"]] = f"{base}/{meta['engram_file']}"
+    if dfly:
+        c_url = companion_url_of(DFLY_FILE, env=env, shipped=shipped)
+        if c_url:
+            out[DFLY_FILE] = c_url
+    if vision:
+        c_url = companion_url_of(VISION_FILE, env=env, shipped=shipped)
+        if c_url:
+            out[VISION_FILE] = c_url
+    return out
+
+
 def is_legacy_build(name: object) -> bool:
     return isinstance(name, str) and any(name.lower() == b.lower() for b in LEGACY_HY40_BUILDS)
 
@@ -329,6 +539,122 @@ def second_shard_name(build: str) -> str:
 def is_shard2_name(name: str) -> bool:
     base = Path(str(name)).name
     return base == SHARD2_SHARED_NAME or bool(_SHARD2_RE.match(base))
+
+
+def is_engram_gguf_name(name: str) -> bool:
+    """True for a standalone Hy4.1 Engram GGUF filename (`ngram.gguf`, `*engram*.gguf`, or `Hy4.1-flash-*-00002-of-00002.gguf`)."""
+    base = Path(str(name)).name
+    return is_shard2_name(base) or bool(_ENGRAM_NAME_RE.match(base))
+
+
+def is_dfly_gguf_name(name: str) -> bool:
+    """True for a Hy4.1 DFly drafter GGUF filename (`Hy4.1-flash-DFly2.1-Q8_0.gguf`, `dfly-Q8_0.gguf`, `dfly-BF16.gguf`, ...)."""
+    base = Path(str(name)).name
+    return base.lower() in {f.lower() for f in DFLY_ALT_FILES} or bool(_DFLY_NAME_RE.match(base))
+
+
+def inspect_engram_gguf(path: str | os.PathLike) -> dict | None:
+    """Read a GGUF header (bounded, zero weight reads) and return Engram metadata if `path` is a valid standalone
+    Hy4.1 Engram GGUF (`per_layer_token_embd.weight` in BF16/F16/IQ4_NL/Q8_0/F8_E4M3, with no trunk `blk.*` tensors),
+    else None."""
+    p = Path(path)
+    try:
+        if not p.is_file():
+            return None
+        size = p.stat().st_size
+        if size < 32:
+            return None
+        with p.open("rb") as fh:
+            if fh.read(4) != b"GGUF":
+                return None
+        from tools.gguf_reader import GGUFFile
+        gf = GGUFFile(p)
+    except Exception:                                    # noqa: BLE001 - non-GGUF or unreadable file
+        return None
+    if not gf.tensors or len(gf.tensors) > 3:
+        return None
+    if any(t.name.startswith(("blk.", "block.")) for t in gf.tensors):
+        return None
+    engram_tensor = next((t for t in gf.tensors if t.name.startswith("per_layer_token_embd")), None)
+    if engram_tensor is None:
+        return None
+    if engram_tensor.type_id not in VALID_ENGRAM_TYPES:
+        return None
+    return {
+        "path": str(p),
+        "bytes": size,
+        "tensor": engram_tensor.name,
+        "type_id": int(engram_tensor.type_id),
+        "type_name": VALID_ENGRAM_TYPES[engram_tensor.type_id],
+        "shape": list(engram_tensor.shape),
+        "row_bytes": ENGRAM_ROW_BYTES.get(engram_tensor.type_id, 0),
+    }
+
+
+def _check_hy40_digest(name: str, digest: str, expected_sha256: str = SHARD2_SHA256) -> None:
+    low = digest.strip().lower()
+    if low in HY40_SHARD2_SHAS:
+        legacy_name = HY40_SHARD2_SHAS[low]
+        raise ValueError(
+            f"Incompatible Hy4.0 Engram Shard 2 rejected ({name}, {legacy_name}, SHA-256 {low[:14]}...): "
+            f"Hy4.0 and Hy4.1 Shard 2 have the exact same byte size ({SHARD2_BYTES:,} B) but different Engram weights. "
+            f"Hy4.1-Flash requires Shard 2 SHA-256 {expected_sha256[:14]}..."
+        )
+
+
+def verify_engram_gguf(path: str | os.PathLike, *, expected_bytes: int | None = None,
+                       expected_sha256: str | None = None, actual_sha256: str | None = None) -> dict:
+    """Validate any Hy4.1-Flash Engram GGUF (`BF16` `ngram.gguf`, `IQ4_NL` Xylolabs Shard 2, `Q8_0`, `F16`, or
+    AngelSlim `F8_E4M3` Shard 2) without rejecting valid non-FP8 Engrams for not matching AngelSlim's FP8 SHA-256,
+    while STILL strictly rejecting legacy Hy4.0 FP8 Shard-2 SHAs (`ecd6a0ecd7f258...` / `e0d56c25696e2f...`)."""
+    p = Path(path)
+    if not p.is_file():
+        raise ValueError(f"Hy4.1-Flash Engram GGUF is missing: {p}")
+    size = p.stat().st_size
+    if actual_sha256 is not None:
+        _check_hy40_digest(p.name, actual_sha256, expected_sha256 or SHARD2_SHA256)
+    info = inspect_engram_gguf(p)
+    if info is None:
+        # Even a non-GGUF / malformed candidate matching Hy4.0's exact size or SHA must be rejected clearly.
+        if size == SHARD2_BYTES or (expected_bytes is not None and size == expected_bytes):
+            digest = (actual_sha256 or file_sha256(p)).strip().lower()
+            _check_hy40_digest(p.name, digest, expected_sha256 or SHARD2_SHA256)
+        raise ValueError(
+            f"Invalid Hy4.1-Flash Engram GGUF ({p.name}): expected a single-tensor GGUF with "
+            f"`per_layer_token_embd.weight` in {', '.join(VALID_ENGRAM_TYPES.values())}."
+        )
+    if expected_bytes is not None and expected_bytes > 0 and size != expected_bytes:
+        raise ValueError(
+            f"Hy4.1-Flash Engram GGUF size mismatch for {p.name}: got {size:,} bytes, expected {expected_bytes:,} bytes."
+        )
+    digest: str | None = actual_sha256.strip().lower() if actual_sha256 else None
+    # Hash whenever: caller asks for an exact SHA pin, file is FP8 E4M3 / exact Hy4.0 byte size (63.36 GB),
+    # or file is a small local/test fixture (<= 64 MiB). Avoids hashing a 126.72 GB BF16 ngram.gguf on every launch.
+    need_hash = (
+        digest is None
+        and (
+            expected_sha256 is not None
+            or size == SHARD2_BYTES
+            or info["type_id"] == 43
+            or size <= (64 << 20)
+        )
+    )
+    if need_hash:
+        digest = file_sha256(p)
+    if digest is not None:
+        _check_hy40_digest(p.name, digest, expected_sha256 or SHARD2_SHA256)
+        if expected_sha256 is not None and digest != expected_sha256.strip().lower():
+            raise ValueError(
+                f"Hy4.1-Flash Engram GGUF SHA-256 mismatch for {p.name}: got {digest[:14]}..., expected {expected_sha256[:14]}..."
+            )
+    catalog = "custom"
+    if (digest == SHARD2_SHA256) or (size == SHARD2_BYTES and info["type_id"] == 43):
+        catalog = "angelslim"
+    elif (digest == XYLOLABS_SHARD2_SHA256) or (size == XYLOLABS_SHARD2_BYTES and info["type_id"] == 20):
+        catalog = "xylolabs"
+    elif info["type_id"] == 30:
+        catalog = "gsq-rco"
+    return {**info, "sha256": digest, "verified_catalog": catalog}
 
 
 def companion_sources(env: dict | None = None, shipped: Path | None = None) -> list[str]:
@@ -429,27 +755,34 @@ def file_sha256(path: str | os.PathLike, *, chunk_bytes: int = 8 << 20) -> str:
 
 def verify_shard2(path: str | os.PathLike, *, expected_bytes: int = SHARD2_BYTES, expected_sha256: str = SHARD2_SHA256,
                   actual_sha256: str | None = None) -> str:
-    """Strictly verify a Hy4.1 Engram Shard-2 file by size AND full SHA-256.
+    """Verify a Hy4.1 Engram Shard-2 / standalone Engram GGUF file.
 
-    Explicitly rejects Hy4.0's same-size Shard 2 (`ecd6a0ecd7f258...` / `e0d56c25696e2f...`) with a clear error message
-    so Hy4.0 and Hy4.1 Engram tables are never silently mixed.
+    - Strictly rejects legacy Hy4.0 Shard 2 (`ecd6a0ecd7f258...` / `e0d56c25696e2f...`) with a clear error message
+      so Hy4.0 and Hy4.1 Engram tables are never silently mixed.
+    - When verifying with default AngelSlim parameters, valid non-FP8 Hy4.1 Engram GGUFs (`BF16` `ngram.gguf`,
+      `IQ4_NL` Xylolabs Shard 2, `Q8_0`, `F16`) are accepted via header + Hy4.0 guard instead of being falsely
+      rejected for not matching AngelSlim's FP8 Shard-2 SHA-256.
+    - For AngelSlim FP8 Shard 2 or any explicit `(expected_bytes, expected_sha256)` pin, exact byte length and full
+      SHA-256 verification remain strictly enforced.
     """
     p = Path(path)
     if not p.is_file():
         raise ValueError(f"Hy4.1-Flash Shard 2 is missing: {p}")
     size = p.stat().st_size
+    if actual_sha256 is not None:
+        _check_hy40_digest(p.name, actual_sha256, expected_sha256)
+    default_pin = (expected_bytes == SHARD2_BYTES and expected_sha256.lower() == SHARD2_SHA256.lower())
+    if default_pin and size != SHARD2_BYTES:
+        info = inspect_engram_gguf(p)
+        if info is not None and info["type_id"] in (1, 8, 20, 30):
+            verified = verify_engram_gguf(p, actual_sha256=actual_sha256)
+            return verified["sha256"] or f"gguf:{verified['type_name'].lower()}:{size}"
     if expected_bytes > 0 and size != expected_bytes:
         raise ValueError(
             f"Hy4.1-Flash Shard 2 size mismatch for {p.name}: got {size:,} bytes, expected {expected_bytes:,} bytes."
         )
     digest = (actual_sha256 or file_sha256(p)).strip().lower()
-    if digest in HY40_SHARD2_SHAS:
-        legacy_name = HY40_SHARD2_SHAS[digest]
-        raise ValueError(
-            f"Incompatible Hy4.0 Engram Shard 2 rejected ({p.name}, {legacy_name}, SHA-256 {digest[:14]}...): "
-            f"Hy4.0 and Hy4.1 Shard 2 have the exact same byte size ({SHARD2_BYTES:,} B) but different Engram weights. "
-            f"Hy4.1-Flash requires Shard 2 SHA-256 {expected_sha256[:14]}..."
-        )
+    _check_hy40_digest(p.name, digest, expected_sha256)
     if digest != expected_sha256.lower():
         raise ValueError(
             f"Hy4.1-Flash Shard 2 SHA-256 mismatch for {p.name}: got {digest[:14]}..., expected {expected_sha256[:14]}..."
@@ -524,6 +857,222 @@ def find_local_companion(folder: str | os.PathLike, filename: str) -> Path | Non
     except OSError:
         return None
     return None
+
+
+def find_local_dfly(folder: str | os.PathLike, *, exclude: str | os.PathLike | None = None) -> Path | None:
+    """Auto-discover a local Hy4.1 DFly drafter GGUF in `folder`:
+    `Hy4.1-flash-DFly2.1-Q8_0.gguf` -> `dfly-Q8_0.gguf` -> `dfly-BF16.gguf` -> any `dfly*.gguf`."""
+    base = Path(folder)
+    if not base.is_dir():
+        return None
+    excl = os.path.normcase(str(Path(exclude).absolute())) if exclude else None
+    candidates: list[Path] = []
+    for name in DFLY_ALT_FILES:
+        p = base / name
+        if p.is_file() and p not in candidates:
+            candidates.append(p)
+    try:
+        for p in sorted(base.glob("*.gguf"), key=lambda x: x.name.lower()):
+            if p.is_file() and is_dfly_gguf_name(p.name) and p not in candidates:
+                candidates.append(p)
+    except OSError:
+        pass
+    for cand in candidates:
+        if excl and os.path.normcase(str(cand.absolute())) == excl:
+            continue
+        try:
+            if cand.stat().st_size > 0 and not cand.with_name(cand.name + ".part").exists():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def find_local_engram(folder: str | os.PathLike, *, model_path: str | os.PathLike | None = None,
+                      verify: bool = True, raise_on_hy40: bool = True) -> Path | None:
+    """Locate a separate Hy4.1 Engram GGUF beside a single-file trunk (e.g. GSQ-RCO `ngram.gguf` in BF16,
+    shared `Hy4.1-flash-engram-00002-of-00002.gguf`, `*engram*.gguf`, or an un-paired Shard 2).
+
+    Accepts valid `BF16`, `IQ4_NL`, `Q8_0`, `F16`, and Hy4.1 `F8_E4M3` Engrams while strictly rejecting
+    legacy Hy4.0 FP8 Shard-2 SHAs (propagating the Hy4.0 ValueError when `raise_on_hy40=True`)."""
+    base = Path(folder)
+    if not base.is_dir():
+        return None
+    excl = os.path.normcase(str(Path(model_path).absolute())) if model_path else None
+    candidates: list[Path] = []
+    # Priority 1: GSQ-RCO `ngram.gguf` (case-insensitive)
+    for exact in (GSQ_RCO_ENGRAM_FILE, SHARD2_SHARED_NAME):
+        p = base / exact
+        if p.is_file() and p not in candidates:
+            candidates.append(p)
+    # Priority 2: any `*ngram*.gguf` or `*engram*.gguf`
+    try:
+        all_ggufs = sorted(base.glob("*.gguf"), key=lambda x: x.name.lower())
+    except OSError:
+        all_ggufs = []
+    for p in all_ggufs:
+        low = p.name.lower()
+        if p.is_file() and p not in candidates and ("ngram" in low or "engram" in low):
+            candidates.append(p)
+    # Priority 3: Hy4.1 Shard-2 files (for single-file trunks paired with an AngelSlim/Xylolabs Shard 2)
+    for p in all_ggufs:
+        if p.is_file() and p not in candidates and is_shard2_name(p.name):
+            candidates.append(p)
+
+    hy40_error: ValueError | None = None
+    for cand in candidates:
+        if excl and os.path.normcase(str(cand.absolute())) == excl:
+            continue
+        if cand.with_name(cand.name + ".part").exists():
+            continue
+        try:
+            if cand.stat().st_size <= 0:
+                continue
+        except OSError:
+            continue
+        if not verify:
+            return cand
+        try:
+            verify_engram_gguf(cand)
+            return cand
+        except ValueError as exc:
+            if "Hy4.0" in str(exc):
+                hy40_error = exc
+            continue
+    if hy40_error is not None and raise_on_hy40:
+        raise hy40_error
+    return None
+
+
+def gsq_rco_fit(build: str, ram_gb: float | None, vram_gb: float | None = None, *, unified: bool = False,
+                platform: str | None = None, context: int = DEFAULT_CONTEXT, kv: str = DEFAULT_KV,
+                vision: bool = True, vision_mode: str = "auto") -> dict:
+    """RAM/VRAM/SSD placement estimate for Hy4.1 GSQ-RCO single-file trunks (44/54/59/69 GB) + 126.72 GB BF16
+    `ngram.gguf` Engram table across Linux, Windows, macOS (Apple Silicon UMA), and DGX Spark (128 GB UMA).
+
+    Models both the trunk (VRAM hot pool + RAM overflow + SSD spill) and the 118.02 GiB BF16 Engram table
+    (NVMe async streaming with 0.9 GiB RAM cache by default, or full RAM residency on >= 256 GB rigs)."""
+    canon = canonical_gsq_rco(build)
+    if canon is None:
+        raise ValueError(f"Unknown Hy4.1 GSQ-RCO build: {build!r}")
+    meta = GSQ_RCO_BUILDS[canon]
+    plat = str(platform or sys.platform).lower()
+    is_win = plat.startswith("win")
+    is_mac = plat == "darwin"
+    kv_eff = "fp16" if (is_mac and kv == DEFAULT_KV) else kv
+    kv_gib = swa_kv_gib(context, kv_eff)
+    eff_vmode = default_vision_mode(vram_gb, unified=unified) if vision_mode == "auto" else vision_mode
+    vis_vram = 0.95 if (vision and eff_vmode == "gpu") else 0.0
+    vis_ram = 0.95 if (vision and eff_vmode == "cpu") else 0.0
+    engram_gib = float(meta["engram_gib"])
+    trunk_gib = float(meta["trunk_gib"])
+    dense_gib = float(meta["dense_gib"])
+    routed_gib = float(meta["routed_gib"])
+    hot_engram_cache_gib = 0.90
+
+    if not ram_gb:
+        return {
+            "build": canon,
+            "file": meta["file"],
+            "engram_file": meta["engram_file"],
+            "level": "unknown",
+            "trunk_mode": "unknown",
+            "engram_tier": "ssd_async",
+            "trunk_vram_gib": 0.0,
+            "trunk_ram_gib": 0.0,
+            "trunk_ssd_gib": round(trunk_gib, 2),
+            "engram_gib": engram_gib,
+            "kv_gib": kv_gib,
+            "vision_mode": eff_vmode,
+            "unified": bool(unified),
+            "platform": plat,
+        }
+
+    ram = float(ram_gb)
+    vram = float(vram_gb or 0.0)
+    os_reserve = (8.0 if is_win else 6.0) if not unified else (12.0 if is_mac else 10.0)
+    wddm_floor = (1.1 if vram >= 11.0 else 0.65) if (is_win and not unified) else (0.5 if not unified else 0.0)
+
+    if unified:
+        pool = max(0.0, ram - os_reserve - kv_gib - (0.95 if vision else 0.0) - hot_engram_cache_gib)
+        trunk_held = min(trunk_gib, pool)
+        trunk_ssd = max(0.0, trunk_gib - trunk_held)
+        leftover_for_engram = max(0.0, pool - trunk_held)
+        if leftover_for_engram >= engram_gib + 4.0:
+            engram_tier = "ram_resident"
+            engram_ram = engram_gib
+        elif leftover_for_engram >= 16.0:
+            engram_tier = "hybrid_cache_ssd"
+            engram_ram = round(min(engram_gib, leftover_for_engram * 0.5), 2)
+        else:
+            engram_tier = "ssd_async"
+            engram_ram = hot_engram_cache_gib
+        trunk_mode = "full_memory" if trunk_ssd <= 0.05 else ("near_resident_ssd" if trunk_ssd <= 5.0 else "ssd_stream")
+        level = "ok" if trunk_ssd <= 0.05 else "tight"
+        return {
+            "build": canon,
+            "file": meta["file"],
+            "engram_file": meta["engram_file"],
+            "level": level,
+            "trunk_mode": trunk_mode,
+            "engram_tier": engram_tier,
+            "trunk_vram_gib": round(trunk_held, 2),
+            "trunk_ram_gib": 0.0,
+            "trunk_ssd_gib": round(trunk_ssd, 2),
+            "engram_ram_gib": round(engram_ram, 2),
+            "engram_gib": engram_gib,
+            "kv_gib": kv_gib,
+            "vision_mode": eff_vmode,
+            "unified": True,
+            "platform": plat,
+        }
+
+    gpu_room = max(0.0, vram - dense_gib - kv_gib - vis_vram - wddm_floor)
+    ram_room = max(0.0, ram - os_reserve - hot_engram_cache_gib - vis_ram)
+    in_vram = min(routed_gib, gpu_room)
+    in_ram = min(routed_gib - in_vram, ram_room)
+    trunk_ssd = max(0.0, routed_gib - in_vram - in_ram)
+    leftover_ram = max(0.0, ram_room - in_ram)
+    if leftover_ram >= engram_gib + 8.0:
+        engram_tier = "ram_resident"
+        engram_ram = engram_gib
+    elif leftover_ram >= 24.0:
+        engram_tier = "hybrid_cache_ssd"
+        engram_ram = round(min(engram_gib, leftover_ram * 0.5), 2)
+    else:
+        engram_tier = "ssd_async"
+        engram_ram = hot_engram_cache_gib
+    trunk_mode = "full_memory" if trunk_ssd <= 0.05 else ("near_resident_ssd" if trunk_ssd <= 5.0 else "ssd_stream")
+    level = "ok" if trunk_ssd <= 0.05 else "tight"
+    return {
+        "build": canon,
+        "file": meta["file"],
+        "engram_file": meta["engram_file"],
+        "level": level,
+        "trunk_mode": trunk_mode,
+        "engram_tier": engram_tier,
+        "trunk_vram_gib": round(in_vram, 2),
+        "trunk_ram_gib": round(in_ram, 2),
+        "trunk_ssd_gib": round(trunk_ssd, 2),
+        "engram_ram_gib": round(engram_ram, 2),
+        "engram_gib": engram_gib,
+        "kv_gib": kv_gib,
+        "vision_mode": eff_vmode,
+        "unified": False,
+        "platform": plat,
+    }
+
+
+def recommend_gsq_rco(ram_gb: float | None, vram_gb: float | None = None, *, unified: bool = False,
+                      platform: str | None = None, context: int = DEFAULT_CONTEXT, kv: str = DEFAULT_KV,
+                      vision: bool = True) -> dict:
+    """Pick the highest-quality GSQ-RCO trunk (`GSQ-RCO-3.5` down to `GSQ-RCO-2.25`) whose trunk fits in memory
+    without trunk SSD spill, falling back to `GSQ-RCO-2.25` when tight (Engram streams cleanly from NVMe)."""
+    for cand in reversed(GSQ_RCO_ORDER):
+        fit = gsq_rco_fit(cand, ram_gb, vram_gb, unified=unified, platform=platform, context=context, kv=kv, vision=vision)
+        if fit["trunk_mode"] == "full_memory":
+            return fit
+    return gsq_rco_fit(GSQ_RCO_ORDER[0], ram_gb, vram_gb, unified=unified, platform=platform, context=context, kv=kv, vision=vision)
 
 
 def recommend_v4(ram_gb: float | None, vram_gb: float | None = None, *, unified: bool = False,

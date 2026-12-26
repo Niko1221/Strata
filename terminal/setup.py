@@ -15540,7 +15540,7 @@ def hy4_gguf_fetch(a, name: str, folder: Path, own: bool, *, build: str | None =
     is_s2 = hy4_gguf.is_shard2_name(name)
     if is_s2 and build:
         try:
-            deduped = hy4_gguf.deduplicate_shard2(folder, build, verify=not own)
+            deduped = hy4_gguf.deduplicate_shard2(folder, build, verify=not own, expected_bytes=size, expected_sha256=sha)
             if deduped is not None and dst.is_file():
                 ok(f"{name} ready (shared Hy4.1 Engram Shard 2 verified)")
                 return dst
@@ -15567,7 +15567,7 @@ def hy4_gguf_fetch(a, name: str, folder: Path, own: bool, *, build: str | None =
     verify_sha256(dst, size, sha)
     if is_s2:
         try:
-            hy4_gguf.verify_shard2(dst)
+            hy4_gguf.verify_shard2(dst, expected_bytes=size, expected_sha256=sha)
         except ValueError as exc:
             fail(str(exc), "delete the corrupted/incompatible Shard 2 file and retry")
     return dst
@@ -15654,7 +15654,7 @@ def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port
     vision_local = hy4_gguf.find_local_companion(folder, hy4_gguf.VISION_FILE)
     vision_active = vision_req and (vision_local is not None)
     vmode = a.vision if getattr(a, "vision", None) in ("cpu", "gpu") else hy4_gguf.default_vision_mode(vram_total, unified=unified)
-    dfly_local = hy4_gguf.find_local_companion(folder, hy4_gguf.DFLY_FILE)
+    dfly_local = hy4_gguf.find_local_dfly(folder, exclude=first)
     vendor = "apple" if sys.platform == "darwin" else ("amd" if (hip or amd) else ("intel" if getattr(a, "backend", None) == "sycl" else str(gpu.get("vendor") or "nvidia")))
     s = LS.LaunchSettings(family="hy4-flash", model=model, model_path=str(first), pack_path=str(pack), data_dir=str(data),
                           context=int(a.context) if getattr(a, "context", None) else None,

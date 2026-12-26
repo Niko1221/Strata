@@ -111,6 +111,34 @@ def drafter_args(cfg: dict, info: dict | None = None) -> list[str]:
     return ["--draft", drafter]
 
 
+def resolve_engram_arg(cfg: dict, args: list[str]) -> str | None:
+    """Return an `--engram <path>` target to inject for a Hy4.1-Flash GGUF run config when `--engram` is not
+    already in `args`: uses `cfg["hy4_engram"]` when set, else auto-discovers a sibling Engram GGUF (such as
+    `ngram.gguf` in BF16) beside a single-file trunk (`2.25.gguf`, `2.75.gguf`, `3.0.gguf`, `3.5.gguf`, etc.)."""
+    if "--engram" in args:
+        return None
+    configured = cfg.get("hy4_engram")
+    if isinstance(configured, str) and configured.strip():
+        return configured.strip()
+    mpath = model_path(cfg)
+    if mpath is None or mpath.suffix.lower() != ".gguf":
+        return None
+    try:
+        from strata_control import hy4_gguf
+        from strata_control.models import SHARD
+        m = SHARD.fullmatch(mpath.name)
+        if m and int(m.group(3)) >= 2:
+            sib2 = mpath.with_name(f"{m.group(1)}-00002-of-{int(m.group(3)):05d}.gguf")
+            if sib2.is_file():
+                return None
+        found = hy4_gguf.find_local_engram(mpath.parent, model_path=mpath, verify=True, raise_on_hy40=True)
+        return str(found) if found is not None else None
+    except ValueError:
+        raise
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """The arguments of a Hy4-Flash start: the config's (setup wrote --native, --engram, --vision, --max-context, ...), the options the person set by hand over them, `--gpus`
     for multi-GPU expert parallelism (Main first, Helpers after, matching child_env's Helper..Main visibility order), the drafter (on by default, when the engine has it) and
@@ -121,6 +149,10 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     mine = user_args.capture(cfg)
     if mine:
         args = user_args.merge(args, mine)
+    # Auto-wire --engram <ngram_path> across all 4 backends (CUDA, HIP, SYCL, Metal) when a separate Engram GGUF is present
+    engram = resolve_engram_arg(cfg, args)
+    if engram:
+        args += ["--engram", engram]
     # #6497: honor a configured CPU thread limit (`--pool-workers N`) on Hy4 by translating it to `--threads N`.
     if "--pool-workers" in args:
         pw_val = None
@@ -139,6 +171,15 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         args = out_args
         if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--threads" not in args:
             args += ["--threads", pw_val]
+    is_gguf_cfg = cfg.get("arch") == "hy4-flash"
+    backend = str(cfg.get("backend") or "").strip().lower()
+    if is_gguf_cfg and backend in ("cuda", "metal"):
+        # Direct GGUF CUDA/Metal strata-hy4 runs carry their own flags (--native, --engram, --pack, --context,
+        # --expert-vram, --vision-shard, --draft-model, --hy4-peer-device); honor --parallel and strip Flash-Next flags.
+        par = cfg.get("parallel")
+        if isinstance(par, int) and not isinstance(par, bool) and par > 1 and "--parallel" not in args:
+            args += ["--parallel", str(par)]
+        return [a for a in args if a != "--prompt-cache-spread"]
     # child_env exposes Helper..Main in CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES / ZE_AFFINITY_MASK,
     # so inside the child local device N-1 is Main and local devices 0..N-2 are Helpers.
     # strata-hy4 --gpus <csv> takes primary_gpu FIRST and peer_devs after.
@@ -151,10 +192,10 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     if "--session-reuse" not in args:            # the engine keeps the longest common prefix of a conversation: on unless the config says 0
         args += ["--session-reuse", "1"]
     wants_images = "--vision" in args
-    has_draft_flag = "--draft" in args
+    has_draft_flag = "--draft" in args or "--mtp" in args
     want_draft = wants_drafter(cfg)
-    info = probe(exe, args, cfg) if (exe and (wants_images or not has_draft_flag)) else None
-    if not has_draft_flag:
+    info = probe(exe, args, cfg) if (exe and (wants_images or (not has_draft_flag and not is_gguf_cfg))) else None
+    if not has_draft_flag and not is_gguf_cfg:
         add = drafter_args(cfg, info)
         args += add
         if want_draft and not add and announce:
