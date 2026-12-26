@@ -22,8 +22,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 - [2026-12-25: 2x AMD Radeon RX 6900 XT 16 GB (gfx1030), Ryzen 5 5600X, 128 GB RAM, Linux](bench-results/2026-12-25-community-2x-rx-6900-xt-glimmer/README.md):
   Muse-Glimmer 1.5 30B GSQ-RCO IQ3_S with DFlash-2, standard-v1 at 131,072-token context: stock `main` `464a7bde8` on two cards 129 / 127 tok/s prompt at 4K / 16K
-  and 15.2 / 15.6 tok/s decode; an unmerged opt-in branch (`47979c1cb`, not stock `main`) 748 / 925 and 57 / 59 on two cards, 454 / 447 and 42 / 41 on one.
-  Marked nonconforming by the runner (prefix reuse, unhashed files); sanity checks 11/12 in all four runs.
+  and 15.2 / 15.6 tok/s decode (25.1 / 24.6 without the drafter); an unmerged opt-in branch (`47979c1cb`, not stock `main`) 748 / 925 and 57 / 59 on two cards, 454 / 447 and 42 / 41 on one.
+  Marked nonconforming by the runner (prefix reuse, unhashed files); sanity checks 11/12 in all five runs.
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):

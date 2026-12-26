@@ -1,32 +1,32 @@
 # Community benchmark: Muse-Glimmer 1.5 30B GSQ-RCO IQ3_S on 2x RX 6900 XT 16 GB (gfx1030), stock main and an opt-in branch
 
-**Evidence status: source builds, not a release.** One column is untouched `main`; the other is a public branch on top of the same commit
+**Evidence status: source builds, not a release.** Two columns are untouched `main`; the others are a public branch on top of the same commit
 whose changes are all opt-in and not merged. The suite is `strata bench run` standard-v1, but the runner marks every run `nonconforming`:
 it counts Glimmer's ordinary prefix reuse as "unexpected reuse of the user payload" (the same finding as #11251), and I ran it with
-`--skip-model-hash` (the hashes are below). All 21 required requests finished in all four runs.
+`--skip-model-hash` (the hashes are below). All 21 required requests finished in all five runs.
 
 ## Summary
 
-Medians of three requests; temperature 1.0, reasoning `xhigh`, 512-token cap, DFlash-2 drafter loaded in every run.
+Medians of three requests; temperature 1.0, reasoning `xhigh`, 512-token cap. The DFlash-2 drafter is loaded except where the column says so.
 
-| | main, two cards | branch, two cards (run 1 / run 2) | branch, one card |
-|---|---:|---:|---:|
-| 4K prompt, tok/s | 129.1 | 747.5 / 742.9 | 454.3 |
-| 16K prompt, tok/s | 127.3 | 925.2 / 920.0 | 446.5 |
-| decode, short prompt, tok/s | 17.1 | 64.0 / 63.5 | 47.2 |
-| decode after 4K, tok/s | 15.2 | 56.8 / 56.6 | 42.1 |
-| decode after 16K, tok/s | 15.6 | 59.2 / 58.8 | 41.2 |
-| decode in the 12 sanity checks, median (min-max) | 26.5 (20.4-54.2) | 91.3 (72.1-133.3) / 90.8 (71.6-131.8) | 66.7 (51.4-99.4) |
-| sanity checks passed | 11/12 | 11/12, 11/12 | 11/12 |
-| whole suite after loading | 16 min 16 s | 3 min 9 s / 3 min 10 s | 5 min 9 s |
+| | main, two cards, defaults | main, two cards, no drafter | branch, two cards (run 1 / run 2) | branch, one card |
+|---|---:|---:|---:|---:|
+| 4K prompt, tok/s | 129.1 | 132.0 | 747.5 / 742.9 | 454.3 |
+| 16K prompt, tok/s | 127.3 | 128.6 | 925.2 / 920.0 | 446.5 |
+| decode, short prompt, tok/s | 17.1 | 27.8 | 64.0 / 63.5 | 47.2 |
+| decode after 4K, tok/s | 15.2 | 25.1 | 56.8 / 56.6 | 42.1 |
+| decode after 16K, tok/s | 15.6 | 24.6 | 59.2 / 58.8 | 41.2 |
+| decode in the 12 sanity checks, median (min-max) | 26.5 (20.4-54.2) | 27.4 (24.6-29.0) | 91.3 (72.1-133.3) / 90.8 (71.6-131.8) | 66.7 (51.4-99.4) |
+| sanity checks passed | 11/12 | 11/12 | 11/12, 11/12 | 11/12 |
+| whole suite after loading | 16 min 16 s | 14 min 19 s | 3 min 9 s / 3 min 10 s | 5 min 9 s |
 
-T3 (tool arguments) fails in all four runs.
+T3 (tool arguments) fails in all five runs. Against `main` without the drafter, its faster setting here, the branch on two cards decodes 2.3 to 2.4 times as fast.
 
 ## Not measured, and what limits the comparison
 
-- **`main` ran with its defaults**: the drafter on, 15 drafts a round. On this card that is not `main`'s best decode setting (a width-16
-  verification reads the weights six times, see below); `main` without the drafter was not run in this suite.
-- `main` was run once. The order was branch, main, branch, branch on one card, on the same day.
+- **`main`'s defaults are not its best decode setting on this card**: 15 drafts a round, and a width-16 verification reads the weights six
+  times (see below). The second column is the same build without `--draft`.
+- Each `main` setting was run once. The order was branch, main, branch, branch on one card, and main without the drafter five hours later.
 - K/V differs: `--kv auto` on `main`, `--kv q8_0` on the branch.
 - Prompts longer than 16K, vision, more than one request at a time, other cards, Windows. No Golden-36 run.
 - Quality beyond the 12 sanity checks was checked outside this suite and is not part of this data: teacher-forced NLL of each step of the branch
@@ -48,7 +48,7 @@ T3 (tool arguments) fails in all four runs.
 
 Context 131072, one slot. Exact arguments and environment: `data/*/server-config.json`.
 
-- `main`: `--gpus 2 --kv auto` (the layer split).
+- `main`: `--gpus 2 --kv auto` (the layer split), with and without `--draft`.
 - Branch, two cards: `--gpus 1 --kv q8_0 --draft-k 7`, `STRATA_GLIMMER_I8_PREFILL=2 STRATA_GLIMMER_PA_RDNA2=2 STRATA_GLIMMER_DP=1 STRATA_GLIMMER_TP=1`.
   `--gpus 1` is right: each card holds all the weights.
 - Branch, one card: the same without `_DP` and `_TP`.
@@ -81,7 +81,7 @@ strata bench run --url http://127.0.0.1:8089 --track custom --quantization GSQ-R
 
 ## Data
 
-`data/main-2cards`, `data/branch-2cards-1`, `data/branch-2cards-2`, `data/branch-1card`: the runner's `results.json`, `outputs.jsonl`, `config.json` and
+`data/main-2cards`, `data/main-2cards-nodraft`, `data/branch-2cards-1`, `data/branch-2cards-2`, `data/branch-1card`: the runner's `results.json`, `outputs.jsonl`, `config.json` and
 `README.md` unchanged, the server configuration with the model folder replaced by `MODELS/`, and the engine's own log lines.
 
 Developed with an AI coding assistant; every number above was measured on the machine described here.

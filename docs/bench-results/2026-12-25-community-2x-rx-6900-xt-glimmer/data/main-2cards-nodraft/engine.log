@@ -1,0 +1,2 @@
+[glimmer] iq_repack: repacked=222/222 mats (+2.13GiB, 0.388s, free=7.46GiB)
+[glimmer] ready: arch=rdna2 kv_global=fp16 kv_swa=fp16 ctx=131072 parallel=1 chunk=4096 swa_ring=6144 draft=0(host_sel=0,ring=0) suffix=1 fp8_pf=0 nvfp4_pf=0 tile_mib=32 bp_head=0 gpu_emb=1 cpu_ffn=0/0 paged_pages=0
