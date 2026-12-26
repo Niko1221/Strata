@@ -979,6 +979,13 @@ inline int64_t pf_peer_attn_min_t() {
     }();
     return v;
 }
+inline bool pf_peer_combine_write_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_PF_PEER_COMBINE_WRITE");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return v;
+}
 inline bool fused_ring_impl(bool allow_mxf) {
     if (const int ov = strata::prefill::pf_fused_override().load(std::memory_order_relaxed); ov == 0 || ov == strata::prefill::kPfFusedKernelsOnly)
         return false;   // the small-card prompt path decided on MMQ's layout
@@ -10781,7 +10788,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             !ranges_overlap(m.xn16, xn16_bytes, m.w, (size_t) T * K * sizeof(float)) &&
                             !ranges_overlap(m.xn16, xn16_bytes, m.shared, (size_t) T * N * sizeof(float)) &&
                             !ranges_overlap(m.xn16, xn16_bytes, m.sg, (size_t) T * sizeof(float));
-                        combine_deferred = !peer_now && !dbg_nan && !dual_coda_m && !row_sd_on &&
+                        const bool peer_combine_ok = !peer_now || (m.pp && m.pp->p2p && !m.pp->sums && !dm16_used && pf_peer_combine_write_on());
+                        combine_deferred = peer_combine_ok && !dbg_nan && !dual_coda_m && !row_sd_on &&
                                            (!dm16_used || rows_cpu == 0) &&
                                            !m.xn16_lo && xn16_safe && pf_fuse_combine_write_on() && T >= 64 && fuse_m;
                     }
