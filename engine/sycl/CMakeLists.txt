@@ -654,6 +654,10 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
     target_include_directories(q4s_batches_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill)
     add_test(NAME q4s_batches_test COMMAND q4s_batches_test)
 
+    add_executable(q4s_prompt_slots_test ${STRATA_ROOT}/tests/core/q4s_prompt_slots_test.cpp)
+    target_include_directories(q4s_prompt_slots_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill)
+    add_test(NAME q4s_prompt_slots_test COMMAND q4s_prompt_slots_test)
+
     add_executable(q4s_short_rows_test ${STRATA_ROOT}/tests/core/q4s_short_rows_test.cpp)
     target_include_directories(q4s_short_rows_test PRIVATE ${STRATA_ROOT}/src/q4lite ${STRATA_ROOT}/src/kernels/cpu)
     target_link_libraries(q4s_short_rows_test PRIVATE strata_kernels_cpu)

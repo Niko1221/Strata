@@ -277,6 +277,7 @@ inline uint64_t pf_hash_fnv(const void* p, size_t bytes) {
 }
 // plan v0.3 P6: staging holds the largest blob of the pack (a native pack's blobs differ per layer)
 inline int64_t MAXBLOB() { return (int64_t) strata::kernels::cpu::expert_layout().max_blob; }
+constexpr size_t q4s_lookahead = 32;
 constexpr int STAGE = 8;           // host->device expert staging ring (chunks below stream_all_min())
 constexpr int kSplitHelpRing = 48;  // layer split help: the helper stage's ring slots it streams through (at most)
 // Step 3: from this chunk size on, every non-resident expert of every layer streams in a fixed order through a
@@ -1068,8 +1069,10 @@ static int64_t attn_batch_for(size_t T) {
 struct Q4sStaging {
     static constexpr size_t host_bytes = 192 * q4s_prompt::MiB;
     bool enabled = false, attempted = false, pending = false;
+    uint64_t published = 0;
     uint8_t* storage = nullptr;
     q4s_prompt::Region host;
+    q4s_prompt::PromptSlots slots;
     int layer = -1, bank = 0;
     std::optional<sycl::event> consumed[2], stage_read;
     // Keep the ordinary ring available if the pinned allocation fails.
@@ -1090,12 +1093,29 @@ struct Q4sStaging {
     template<class M> void begin(M& m) {
         enabled = false;
 #ifdef STRATA_Q4S_BMG_AOT
-        if (m.T == 4096 && kernels::q4s_panels_active() && !m.pp && !m.f16_io && !m.fused_bufs && m.host_res && m.cache &&
+        if (kernels::q4s_panels_active() && !m.pp && !m.f16_io && !m.fused_bufs && m.host_res && m.cache &&
             m.src && m.stager && m.mapped_workspace && m.cs && m.cs->is_in_order() && m.copy && m.copy->is_in_order() &&
             strata::is_copy_engine_queue(m.copy) && !strata::direct_l0_copy_active()) {
             enabled = prepare(m);
         }
+
+        if (enabled && m.q4s_tail && m.T <= 2048) {
+            const auto* embedding = core::native_embed();
+            auto* data = embedding ? static_cast<uint8_t*>(embedding->prefill_buffer()) : nullptr;
+            if (data && m.q4s_tail >= data) {
+                // The verifier rewrites 80 packed HC banks after a prompt.
+                // Never retain a panel in that part of the embedding buffer.
+                static_assert(80 * kernels::q4s_hc::bank_bytes <= 512 * q4s_prompt::MiB);
+                const size_t end = size_t(m.q4s_tail - data) + 2 * q4s_prompt::bank_bytes;
+                const size_t offset = std::max<size_t>(512 * q4s_prompt::MiB, end);
+                if (offset < embedding->bytes()) {
+                    slots.begin(m.q4s_tail, {data + offset, size_t(embedding->bytes()) - offset});
+                    return;
+                }
+            }
+        }
 #endif
+        slots.reset();
     }
 
     void next(int l, sycl::queue& copy) {
@@ -1139,6 +1159,8 @@ struct Prefill::Impl {
     bool mapped_workspace = false;
     // Nonresident GPU demand is only a hint for starting immutable weight copies.
     // It never changes the residency map, expert groups, or CPU assignments.
+    uint8_t* q4s_tail = nullptr;
+    size_t q4s_pitch = 0;
 #if defined(STRATA_HAVE_Q4S)
     Q4sStaging q4s_stage;
 #endif
@@ -2342,6 +2364,17 @@ bool Prefill::carve(size_t T, void* alloc) {
     if (o.base != nullptr && ok) {
         m.pp_tracker.configure(o.cap, 0, pre_ring_end, post_ring_lo, o.used, ring_base_off, ring_stride_b, ring_n);
         m.mapped_workspace = o.mapped_workspace;
+        m.q4s_tail = nullptr;
+        if (o.mapped_workspace && m.g->n_expert == 256 && MAXBLOB() > 0) {
+            const size_t pitch = (size_t(MAXBLOB()) + 255) & ~size_t(255);
+            if (pitch && (o.cap - o.used) / pitch >= 2 * q4s_lookahead) {
+                // The router waits for the previous layer's compute. Only this
+                // layer's upload can run ahead of it, so two banks suffice.
+                m.q4s_tail = o.base + o.used;
+                m.q4s_pitch = pitch;
+                m.q4s_recent.resize(size_t(m.g->n_layers));
+            }
+        }
     } else if (m.borrowed) {
         m.pp_tracker.mark_all_dirty();
     } else {
@@ -3613,15 +3646,21 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
     const core::ModelGeometry& g = *m.g;
     core::SessionState& ss = *m.ss;
     if (m.borrowed) m.pp_tracker.note_workspace_active();
-    if (m.mapped_workspace) qwen4_bmg::q4s_workspace_epoch.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t epoch = m.mapped_workspace
+        ? qwen4_bmg::q4s_workspace_epoch.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
 #if defined(STRATA_HAVE_Q4S)
-    // Drain incomplete transfers before reusing a host buffer after cancellation.
+    // A different prompt owner may have carved the same embedding space.
+    // A cancelled run may also have reserved slots without uploading them.
+    // Drain only on recovery, before reusing host buffers or slot addresses.
     if (m.q4s_stage.pending) {
         m.cs->wait_and_throw();
         m.copy->wait_and_throw();
     }
+    if (m.q4s_stage.pending || !epoch || m.q4s_stage.published + 1 != epoch) m.q4s_stage.slots.reset();
     m.q4s_stage.begin(m);
     m.q4s_stage.pending = m.q4s_stage.enabled;
+#else
+    (void)epoch;
 #endif
     if (!m.co_segs.empty()) {
         for (const auto& csg : m.co_segs) {
@@ -3878,6 +3917,24 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
         if (std::getenv("STRATA_TRACE")) { std::fprintf(stderr, "strata trace: prompt chunk %lld of %lld\n", (long long) c0, (long long) n); std::fflush(stderr); }
         const int64_t T = chunk_len(c0), p0 = pos0 + c0;
+#ifdef STRATA_HAVE_Q4S
+        std::future<Q4sPrefetch> next_layer;
+        // The first layer has no predecessor to hide its transfers. Submit
+        // its warm prediction beside embedding and PLE setup, in the same
+        // two-bank sequence as all later layers. Empty history takes the
+        // usual synchronous start, including the first request in a session.
+        if (!c0 && LB == 0 && LE == int64_t(q4s_prompt::layers) && !m.pair_live &&
+            T >= 512 && T <= 2048 && m.q4s_stage.enabled && m.q4s_stage.slots.active() &&
+            !(m.ring > STAGE && T >= stream_all_min()) && m.q4s_recent.size() == q4s_prompt::layers &&
+            std::any_of(m.q4s_recent[0].begin(), m.q4s_recent[0].end(), [](uint8_t score) { return score != 0; })) {
+            next_layer = std::async(std::launch::async, [&m, T] {
+                strata::aux_cpus::pin_current_thread();
+                Q4sPrefetch first;
+                first.start(m, kernels::cpu::expert_layout(), 0, T, false);
+                return first;
+            });
+        }
+#endif
         // DFlash2 prompt taps: the rows of this chunk at positions >= tap_first_ (the drafter looks back one window)
         const int64_t tap_t0 = tap_dev_ != nullptr ? std::min<int64_t>(T, std::max<int64_t>(0, tap_first_ - p0)) : T;
         const int64_t tap_rows = T - tap_t0;
@@ -5642,7 +5699,13 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     } else {
 #ifdef STRATA_HAVE_Q4S
                         Q4sPrefetch ahead;
-                        ahead.start(m, lay, int(l), T, stream_all);
+                        if (next_layer.valid()) {
+                            // A fully resident layer can skip this host path. Destroy
+                            // any stale jobs before the current layer reuses the stager.
+                            auto prediction = next_layer.get();
+                            if (prediction.layer == l) ahead = std::move(prediction);
+                        }
+                        if (ahead.layer != l) ahead.start(m, lay, int(l), T, stream_all);
 #endif
                         // group the (token, k) pairs by expert on the host
                         pt.mark(kPfHostGroup, cs);
@@ -5975,7 +6038,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             size_t batch_cap = size_t(std::max(1, stage_slots() / 2));
                             const bool local = !keep_groups && !stream_all && !m.pp && !m.f16_io &&
                                 qwen4_bmg::partial_q4s() && layer_slots && m.src && m.stager;
-                            if (local) ahead.finalize(nonres_exps, m.cnt);
+                            if (local) ahead.finalize(m, lay, int(l), nonres_exps, m.cnt);
                             auto retained = [&](int e) -> const uint8_t* {
                                 if (local && ahead.weight[e]) return ahead.weight[e];
                                 if (!local || m.q4s_saved.empty()) return nullptr;
@@ -5998,9 +6061,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                 std::vector<Stager::Job> jobs;
                                 jobs.reserve(nonres_exps.size());
                                 for (int e : nonres_exps) {
-                                    if (retained(e)) continue;
+                                    if (retained(e) || ahead.packed[e]) continue;
                                     const size_t size = lay.blob_bytes(l, e);
-                                    auto* target = ahead.wide ? m.q4s_stage.reserve(size) : nullptr;
+                                    auto* target = ahead.small || ahead.wide ? m.q4s_stage.reserve(size) : nullptr;
                                     jobs.push_back({nullptr, size, m.src, int(l), e, nullptr, target, m.q4s_stage.enabled});
                                 }
                                 if (!jobs.empty()) {
@@ -6055,17 +6118,41 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                 });
                             }
 
-                            if (!res_exps.empty()) {
+                            // The prefix is covered by a separate fence. Later uploads can
+                            // progress during this first call without delaying the router.
+                            if (!res_exps.empty() || !batches.prefix.empty()) {
                                 std::vector<const uint8_t*> rptrs;
                                 rptrs.reserve(res_exps.size());
                                 for (int32_t e : res_exps) {
                                     rptrs.push_back(m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]));
                                 }
                                 stats_.experts_resident += (int64_t) res_exps.size();
+                                if (!batches.prefix.empty()) {
+                                    if (ahead.prefix) m.cs->ext_oneapi_submit_barrier({*ahead.prefix});
+                                    for (int e : batches.prefix) {
+                                        rptrs.push_back(retained(e));
+                                        res_exps.push_back(e);
+                                        if (ahead.weight[e]) ++stats_.experts_streamed;
+                                        else ++stats_.experts_resident;
+                                    }
+                                }
                                 launch_q4s_batch(res_exps, rptrs);
                             }
 
-                            if (local && ahead.wide) batches.upload(m, lay, int(l), ahead, nonres_exps);
+                            if (local && (ahead.small || ahead.wide)) {
+                                batches.upload(m, lay, int(l), ahead, nonres_exps, batch_cap);
+                                if (ahead.small && batches.complete && l + 1 < LE) {
+                                    // All current inputs are queued. Only the next layer can
+                                    // touch the host stager from here until next_layer.get().
+                                    if (early.st) { early.st->finish(); early.st = nullptr; }
+                                    next_layer = std::async(std::launch::async, [&m, l, T, stream_all] {
+                                        strata::aux_cpus::pin_current_thread();
+                                        Q4sPrefetch next;
+                                        next.start(m, kernels::cpu::expert_layout(), int(l) + 1, T, stream_all);
+                                        return next;
+                                    });
+                                }
+                            }
                             // The in-order copy queue covers the whole prediction, including misses.
                             // Start the resident batch first, then protect all uses and bank reuse.
                             if (ahead.last) m.cs->ext_oneapi_submit_barrier({*ahead.last});
@@ -6113,24 +6200,24 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                                 else ++stats_.experts_resident;
                                                 continue;
                                             }
-                                            const int job = job_id++;
+                                            const int job = ahead.packed[e] ? -1 : job_id++;
                                             const int sl = stage_next;
                                             stage_next = (stage_next + 1) % stage_slots();
                                             m.pp_tracker.note_stg_slot(sl);
                                             const auto th = Clock::now();
-                                            const uint8_t* hb = m.stager->wait(job);
+                                            const uint8_t* hb = job < 0 ? ahead.packed[e] : m.stager->wait(job);
                                             const size_t bytes = (size_t) lay.blob_bytes(l, e);
                                             if (l0_direct) {
                                                 if (m.stage_live[sl]) m.used[m.used_of[sl]]->wait();
                                                 direct_l0_copy_or_queue(m.copy, m.stage_dev[sl], hb, bytes);
-                                                m.stager->completed_direct(job);
+                                                if (job >= 0) m.stager->completed_direct(job);
                                             } else {
                                                 if (m.stage_live[sl] && (!coalesce || ordered != m.used_of[sl])) {
                                                     ordered = m.used_of[sl];
                                                     m.copy->ext_oneapi_submit_barrier({*m.used[ordered]});
                                                 }
                                                 m.copy->memcpy(m.stage_dev[sl], hb, bytes);
-                                                m.stager->issued_one(job, m.copy);
+                                                if (job >= 0) m.stager->issued_one(job, m.copy);
                                                 if (!coalesce) dpct::sync_barrier(m.copied[sl], m.copy);
                                             }
                                             m.stage_live[sl] = true;
@@ -8160,6 +8247,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
     }
 #if defined(STRATA_HAVE_Q4S)
     if (!internal_slice && m.q4s_stage.enabled) {
+        m.q4s_stage.published = epoch;
         m.q4s_stage.pending = false;
     }
 #endif
