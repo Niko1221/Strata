@@ -1,8 +1,8 @@
-// Continuous text serving. The queue reader only publishes cancellation
+// Continuous text serving. The queue reader publishes cancellation and yield
 // sequence numbers. This thread owns all GPU work and all slot transitions.
 struct NcxBatch {
     struct Slot {
-        bool active = false;
+        bool active = false, parked = false;
         uint64_t admission = 0;
         std::vector<int> prefix;  // exactly the tokens already forwarded
         int last = -1, emitted = 0, limit = 0;
@@ -15,11 +15,19 @@ struct NcxBatch {
     Engine& e;
     std::vector<float>& scratch;
     std::atomic<uint64_t>* cancelled;
+    std::atomic<uint64_t>* yield_for;
+    NcxBatchSampler sampler;
     Slot slots[NCX_MAX_SLOTS];
     int running = 0;
 
-    NcxBatch(Engine& eng, std::vector<float>& row, std::atomic<uint64_t>* stop)
-        : e(eng), scratch(row), cancelled(stop) {}
+    NcxBatch(Engine& eng, std::vector<float>& row, std::atomic<uint64_t>* stop, std::atomic<uint64_t>* pause)
+        : e(eng), scratch(row), cancelled(stop), yield_for(pause) {}
+
+    void discard(int i) {
+        slots[i].prefix.clear();
+        slots[i].parked = false;
+        e.trim_slot(i);
+    }
 
     int pick(Slot& s, int r) {
         if (s.temperature <= 0.f) return e.argmax_row0(r);
@@ -44,6 +52,7 @@ struct NcxBatch {
         Slot& s = slots[i];
         s.active = false;
         --running;
+        if (std::strcmp(reason, "cancel") == 0) discard(i);
         std::printf("BDONE %d %d %s %.2f\n", i, s.emitted, reason, (now_s() - s.start) * 1000.);
     }
 
@@ -69,12 +78,26 @@ struct NcxBatch {
             e.batch_decode = false;
             e.pos = saved;
             e.logits(0, n);
+            const Slot& first = slots[e.row_slot[0]];
+            bool greedy = first.temperature <= 0.f;
+            bool sampled = !greedy && n > 1;
+            for (int r = 1; r < n; ++r) {
+                const Slot& s = slots[e.row_slot[r]];
+                greedy &= s.temperature <= 0.f;
+                sampled &= s.temperature == first.temperature && s.top_p == first.top_p &&
+                           s.min_p == first.min_p && s.top_k == first.top_k;
+            }
+            int tokens[NCX_MAX_SLOTS];
+            if (greedy) e.argmax_rows(n, tokens);
+            if (sampled) sampler.prepare(e, n, first.temperature, first.top_p, first.min_p, first.top_k);
             for (int r = 0; r < n; ++r) {
                 const int i = e.row_slot[r];
                 Slot& s = slots[i];
                 s.prefix.push_back(ids[r]);
-                const int token = pick(s, r);
                 if (cancelled[i].load() >= s.admission) { finish(i, "cancel"); continue; }
+                const int token = greedy ? tokens[r] : sampled
+                    ? sampler.sample_row(e, r, scratch, s.temperature, s.top_p, s.min_p, s.top_k, s.rng)
+                    : pick(s, r);
                 if (const char* why = emit(i, token)) finish(i, why);
             }
         }
@@ -87,18 +110,15 @@ struct NcxBatch {
         Slot& s = slots[i];
         const double start = now_s();
         const int n = (int)ids.size();
-        const int reused = cache && s.prefix.size() < ids.size() && std::equal(s.prefix.begin(), s.prefix.end(), ids.begin())
-                           ? (int)s.prefix.size() : 0;
-        if (!reused) {
+        auto stopped = [&]() { return stop.load() >= seq || cancelled[i].load() >= seq; };
+        const int reused = (cache || s.parked) && s.prefix.size() < ids.size() &&
+                           std::equal(s.prefix.begin(), s.prefix.end(), ids.begin()) ? (int)s.prefix.size() : 0;
+        s.parked = false;
+        constexpr int quantum = 256;
+        if (!reused && !stopped()) {
             s.prefix.clear();
+            e.trim_slot(i, std::min(n, quantum));
             e.clear_slot(i);
-            e.slot_kv(i).shrink(n);
-        }
-        if (!e.ensure_kv_for(n, i)) {
-            e.slot_kv(i).shrink(reused);
-            std::printf("ERR context_memory\n");
-            std::fflush(stdout);
-            return;
         }
         if (reused) std::printf("RESUME %d\n", reused);
         s.admission = seq;
@@ -112,21 +132,35 @@ struct NcxBatch {
         s.rng = rng;
         e.prefill_slot = i;
         e.pos = reused;
-        auto stopped = [&]() { return stop.load() >= seq || cancelled[i].load() >= seq; };
         while (e.pos < n && !stopped()) {
-            // Bound time away from existing streams during a long admission.
-            const int chunk = std::min({e.Tmax, n - e.pos, running ? 256 : e.Tmax});
+            // Grow only to this boundary. A cancelled request releases even the first VMM chunk.
+            const int chunk = std::min({e.Tmax, n - e.pos, quantum});
+            if (!e.ensure_kv_for(e.pos + chunk, i)) {
+                e.prefill_slot = 0;
+                discard(i);
+                std::printf("ERR context_memory\n");
+                std::fflush(stdout);
+                return;
+            }
             e.forward(ids.data() + e.pos, chunk);
             std::printf("PP %d %d %.2f %.2f\n", e.pos, n, (now_s() - start) * 1000.,
                         (e.pos - reused) / std::max(1.e-9, now_s() - start));
             std::fflush(stdout);
             if (e.pos == n && limit) e.logits(chunk - 1, 1);
-            else if (e.pos < n && running) step();
+            else if (e.pos < n) {
+                if (running) step();
+                if (yield_for[i].load() == seq && !stopped()) {
+                    s.parked = true;
+                    std::printf("YIELDED %d %d\n", i, e.pos);
+                    break;
+                }
+            }
         }
         e.prefill_slot = 0;
         s.prefix.assign(ids.begin(), ids.begin() + e.pos);
         const char* why = "length";
-        if (stopped()) why = "stopped";
+        if (stopped()) { discard(i); why = "stopped"; }
+        else if (s.parked) why = "yield";
         else if (limit) why = emit(i, pick(s, 0));
         s.active = why == nullptr;
         if (s.active) ++running;

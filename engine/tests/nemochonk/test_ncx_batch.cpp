@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -13,7 +14,9 @@ constexpr int NCX_MAX_SLOTS = 4, VOCAB = 128;
 static double now_s() { return 0; }
 
 struct Engine {
-    struct Cache { void shrink(int) {} } kv;
+    int mapped[NCX_MAX_SLOTS]{}, high_water[NCX_MAX_SLOTS]{};
+    std::atomic<uint64_t>* interrupt = nullptr;
+    uint64_t interrupt_seq = 0;
     int batch_slots = NCX_MAX_SLOTS, pos = 0, prefill_slot = 0, Tmax = 512, max_ctx = 1024;
     int row_slot[NCX_MAX_SLOTS]{}, row_pos[NCX_MAX_SLOTS]{}, unavailable = -1;
     float d_logits[NCX_MAX_SLOTS * VOCAB]{};
@@ -21,8 +24,13 @@ struct Engine {
     std::vector<int> history[NCX_MAX_SLOTS], widths;
     int resets[NCX_MAX_SLOTS]{};
 
-    Cache& slot_kv(int) { return kv; }
-    bool ensure_kv_for(int n, int i) { return i != unavailable && n <= max_ctx; }
+    void trim_slot(int i, int keep = 0) { mapped[i] = std::min(mapped[i], keep); }
+    bool ensure_kv_for(int n, int i) {
+        if (i == unavailable || n > max_ctx) return false;
+        mapped[i] = std::max(mapped[i], n);
+        high_water[i] = std::max(high_water[i], mapped[i]);
+        return true;
+    }
     void clear_slot(int i) { history[i].clear(); ++resets[i]; }
     void forward(const int* ids, int n) {
         decoded = batch_decode;
@@ -30,15 +38,23 @@ struct Engine {
         for (int r = 0; r < n; ++r) {
             const int i = batch_decode ? row_slot[r] : prefill_slot;
             assert((int)history[i].size() == (batch_decode ? row_pos[r] : pos + r));
+            assert((int)history[i].size() < mapped[i]);
             history[i].push_back(ids[r]);
         }
         pos += n;
+        if (!batch_decode && interrupt) {
+            interrupt->store(interrupt_seq);
+            interrupt = nullptr;
+        }
     }
     void logits(int, int n) {
         for (int r = 0; r < n; ++r) {
             const auto& seq = history[decoded ? row_slot[r] : prefill_slot];
             d_logits[r * VOCAB] = (float)(seq.back() + 1);
         }
+    }
+    void argmax_rows(int n, int* tokens) const {
+        for (int i = 0; i < n; ++i) tokens[i] = argmax_row0(i);
     }
     int argmax_row0(int row) const { return (int)d_logits[row * VOCAB]; }
 };
@@ -48,13 +64,23 @@ static int ncx_sample_gpu_ptr(Engine&, const float* row, std::vector<float>&, fl
     return (int)*row + (int)(rng() % 3);
 }
 
+// No GPU filtering on the host. Exercise the sampler's per-row fallback.
+struct NcxBatchSampler {
+    void prepare(Engine&, int, float, float, float, int) {}
+    int sample_row(Engine& e, int r, std::vector<float>& row, float temp, float top_p, float min_p,
+                   int top_k, std::mt19937_64& rng) {
+        return ncx_sample_gpu_ptr(e, e.d_logits + r * VOCAB, row, temp, top_p, min_p, top_k, rng);
+    }
+};
+
 #include "ncx_batch.inc"
 
 int main() {
     Engine e;
     std::vector<float> scratch;
     std::atomic<uint64_t> cancel[NCX_MAX_SLOTS]{}, stop{0};
-    NcxBatch b(e, scratch, cancel);
+    std::atomic<uint64_t> pause[NCX_MAX_SLOTS]{};
+    NcxBatch b(e, scratch, cancel, pause);
     uint64_t seq = 0;
     auto start = [&](int i, std::vector<int> ids, int limit, strata::core::SlotHold hold = {}, float t = 0) {
         b.admit(i, ++seq, stop, ids, limit, t, 1, 0, 0, std::mt19937_64(123), hold, true);
@@ -102,4 +128,34 @@ int main() {
         assert(b.slots[0].last == b.slots[2].last);
     }
     assert(b.running == 0);
+
+    // The first chunk of an interrupted prompt must not reserve the rest. Nothing
+    // from the abandoned read may be visible when another request takes the slot.
+    std::vector<int> prompt(811, 66);
+    prompt.back() = 42;
+    e.high_water[1] = 0;
+    cancel[1] = seq + 1;
+    b.discard(1);
+    start(1, prompt, 4);
+    assert(e.high_water[1] == 0);
+    e.interrupt = &cancel[1];
+    e.interrupt_seq = seq + 1;
+    start(1, prompt, 4);
+    assert(e.high_water[1] > 0 && e.high_water[1] < (int)prompt.size());
+    assert(e.mapped[1] == 0 && b.slots[1].prefix.empty() && !b.slots[1].emitted);
+
+    // A short request can finish while the long read is parked. Disabling
+    // cross-request caching must still allow this same read to continue.
+    e.interrupt = &pause[1];
+    e.interrupt_seq = seq + 1;
+    start(1, prompt, 2);
+    const int resets = e.resets[1];
+    assert(!b.slots[1].emitted && e.history[1].size() < prompt.size());
+    start(2, {56, 57}, 2);
+    b.step();
+    assert(!b.running && b.slots[2].last == 59 && e.history[1].size() < prompt.size());
+    b.admit(1, ++seq, stop, prompt, 2, 0, 1, 0, 0, std::mt19937_64(123), {}, false);
+    assert(e.resets[1] == resets && e.history[1] == prompt && b.slots[1].last == 43);
+    b.step();
+    assert(!b.running && b.slots[1].last == 44);
 }

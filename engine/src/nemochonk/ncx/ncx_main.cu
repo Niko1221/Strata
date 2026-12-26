@@ -1075,6 +1075,7 @@ struct Engine {
     void clear_slot(int slot);
     void shrink_hot_pool_for_kv(size_t want_free);
     void restore_hot_pool_after_kv();
+    void trim_slot(int i, int keep = 0);
     int cpu_threads = -1, cpu_admit = 3;
     double link_gbs = 0;  // measured pinned H2D bandwidth at load (CPU-expert policy, nc-vast)
     double cpu_calib_ratio = std::getenv("NCX_CPU_CALIB_RATIO") ? std::atof(std::getenv("NCX_CPU_CALIB_RATIO")) : 1.0;
@@ -2036,7 +2037,7 @@ struct Engine {
     int pick_victim(const std::vector<char>& protect, bool hot_region, uint32_t need);
     int pick_victim_heat(const std::vector<char>& protect, uint32_t need);
     void enqueue_async_promos(Layer& l, const std::vector<int>& candidates, std::vector<char>& protect);
-    void attend(Dsa& d, DsaCache& cache, int p0, int T, bf16* normed, bf16* output);
+    void attend(Dsa& d, DsaCache& cache, int p0, int T, int row);
     void forward(const int* ids, int T);
     void run_gdp(Layer& l, int T, bool skip_wo = false);  // skip_wo: stop before the output projection (the caller fuses it with the residual write)
     void run_dsa(Dsa& d, int p0, int T, bool skip_wo = false);
@@ -4324,6 +4325,9 @@ bool Engine::ensure_kv_for(int tokens, int slot) {
         if (!ok) return false;
     }
     const size_t m = arena.mapped_bytes();
+    if (batch_slots > 1 && need_kv && std::getenv("NCX_EKV_LOG"))
+        std::fprintf(stderr, "[kv] slot %d: %d tokens, %zu bytes mapped, hot slots %d\n",
+                     slot < 0 ? prefill_slot : slot, tokens, m, tier.nhot_active);
     if (m >= kv_logged + (128ull << 20) || (kv_logged == 0 && m > 0)) {
         kv_logged = m;
         size_t fb = 0, tb = 0;
@@ -6045,46 +6049,49 @@ void Engine::reset() {
         }
     }
     kv_trim();
-    if (kv_elastic) {  // the context is empty again: give the KV memory back and restore any trimmed hot-pool chunks
-        const size_t before = kv_arena.mapped_bytes();
-        const size_t ret_before = kv_arena.returned_chunks();
-        if (pool_elastic && tier.nhot_active < tier.nhot && pool_arena.chunk_size() == pool_arena.granule()) {
-            kv_arena.shrink_with(0, [&](auto h) { return pool_arena.give_chunk(h); });
-        } else {
-            kv_arena.shrink(0);
-        }
-#if defined(STRATA_USE_HIP)
-        if (before > 0 && kv_arena.rotate_vas()) {
-            const bool use_planar = sm120_kv_planar && (kv_type == NcKvType::Q8_0 || kv_type == NcKvType::FP8);
-            size_t ridx = 0;
-            for (auto& ly : L) {
-                if (ly.mixer != 2) continue;
-                Dsa& d = ly.dsa;
-                d.kc = kv_arena.region_va(ridx++);
-                d.vc = kv_arena.region_va(ridx++);
-                if (use_planar) {
-                    d.ks = kv_arena.region_va(ridx++);
-                    d.vs = kv_arena.region_va(ridx++);
-                }
-                d.ikc = (bf16*)kv_arena.region_va(ridx++);
-                if (sm120_idx_on) d.ikc_f16 = kv_arena.region_va(ridx++);
-            }
-            // Invalidate any captured hipGraphs that may have baked old KV pointers.
-            for (auto& g : seg_graphs) (void)cudaGraphExecDestroy(g.second);
-            seg_graphs.clear();
-        }
-#endif
-        const size_t ret_now = kv_arena.returned_chunks() - ret_before;
-        kv_logged = 0;
-        restore_hot_pool_after_kv();
-        if (sm120_overlap_on) refresh_sm120_overlap_tables();
-        if (before > 0) {
-            size_t fb = 0, tb = 0;
-            ncx_mem_info(&fb, &tb);
-            std::fprintf(stderr, "[kv] reset: unmapped %.3f GiB (mapped now %.3f GiB, returned %zu chunks to pool); device used %.2f GiB\n",
-                         before / 1073741824.0, kv_arena.mapped_bytes() / 1073741824.0, ret_now, (tb - fb) / 1073741824.0);
-        }
+    trim_slot(0);
+}
+
+void Engine::trim_slot(int i, int keep) {
+    if (!kv_elastic) return;
+    auto& arena = slot_kv(i);
+    const size_t before = arena.mapped_bytes();
+    if (!before) return;
+    // A cancelled prefill can still have queued writes to this slot.
+    CK(cudaStreamSynchronize(st));
+    if (pool_elastic && tier.nhot_active < tier.nhot && pool_arena.chunk_size() == pool_arena.granule()) {
+        arena.shrink_with(keep, [&](auto h) { return pool_arena.give_chunk(h); });
+    } else {
+        arena.shrink(keep);
     }
+#if defined(STRATA_USE_HIP)
+    if (keep == 0 && arena.rotate_vas()) {
+        const bool use_planar = sm120_kv_planar && (kv_type == NcKvType::Q8_0 || kv_type == NcKvType::FP8);
+        size_t ridx = 0;
+        for (auto& ly : L) {
+            if (ly.mixer != 2) continue;
+            Dsa& d = ly.dsa;
+            d.kc = arena.region_va(ridx++);
+            d.vc = arena.region_va(ridx++);
+            if (use_planar) {
+                d.ks = arena.region_va(ridx++);
+                d.vs = arena.region_va(ridx++);
+            }
+            d.ikc = (bf16*)arena.region_va(ridx++);
+            if (sm120_idx_on) d.ikc_f16 = arena.region_va(ridx++);
+        }
+        // Invalidate any captured hipGraphs that may have baked old KV pointers.
+        for (auto& g : seg_graphs) (void)cudaGraphExecDestroy(g.second);
+        seg_graphs.clear();
+    }
+#endif
+    const size_t after = arena.mapped_bytes();
+    if (after == before) return;
+    kv_logged = 0;
+    restore_hot_pool_after_kv();
+    if (sm120_overlap_on) refresh_sm120_overlap_tables();
+    std::fprintf(stderr, "[kv] slot %d: unmapped %.3f GiB (mapped now %.3f GiB), hot slots %d\n",
+                 i, (before - after) / 1073741824.0, after / 1073741824.0, tier.nhot_active);
 }
 
 void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
@@ -6137,19 +6144,17 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
     pmark("g_in");
 #if !defined(STRATA_USE_HIP)
     if (batch_decode) {
-        // The projection is batched. Convolution and recurrence must never advance
-        // the next request's state as if it were the next token of this one.
-        for (int r = 0; r < T; ++r) {
-            const auto a = g.state(row_slot[r]);
-            const bf16* q = d_gdp_fused + r * GDP_FUSED;
-            const bf16* k = q + DQ;
-            const bf16* v = k + DK;
-            const bf16* gate = v + DV;
-            const bf16* decay = gate + DG;
-            nc_gdp_t1_fused(q, a.q_conv, g.conv_w, k, a.k_conv, g.conv_w + DQ * 4,
-                            v, a.v_conv, g.conv_w + (DQ + DK) * 4, decay, decay + DD, g.A_log,
-                            g.dt_bias, a.ssm, gate, g.o_norm, d_gdp_onorm + r * DG, GDP_HEADS, -1e30f, EPS, st);
-        }
+        NcGdpRows rows{T, GDP_FUSED};
+        static_assert(NCX_MAX_SLOTS <= sizeof(rows.slot) / sizeof(rows.slot[0]));
+        std::copy_n(row_slot, T, rows.slot);
+        const bf16* q = d_gdp_fused;
+        const bf16* k = q + DQ;
+        const bf16* v = k + DK;
+        const bf16* gate = v + DV;
+        const bf16* decay = gate + DG;
+        nc_gdp_t1_fused(q, g.q_conv, g.conv_w, k, g.k_conv, g.conv_w + DQ * 4,
+                        v, g.v_conv, g.conv_w + (DQ + DK) * 4, decay, decay + DD, g.A_log,
+                        g.dt_bias, g.ssm, gate, g.o_norm, d_gdp_onorm, GDP_HEADS, -1e30f, EPS, st, rows);
         if (!skip_wo) qlin(g.wo, d_gdp_onorm, T, d_mixer);
         return;
     }
@@ -6228,38 +6233,42 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
 }
 
 void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
+    qlin(d.wq, d_normed, T, d_dsa_q);
+    bf16_linear(d_normed, d.wk, d_dsa_k, T, ATT_HD, H);
+    bf16_linear(d_normed, d.wv, d_dsa_v, T, ATT_HD, H);
+    bf16_linear(d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H);
+    nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
     if (batch_decode) {
-        for (int r = 0; r < T; ++r)
-            attend(d, d.cache(row_slot[r]), row_pos[r], 1, d_normed + r * H, d_dsa_o + r * ATT_HEADS * ATT_HD);
+        for (int r = 0; r < T; ++r) attend(d, d.cache(row_slot[r]), row_pos[r], 1, r);
     } else {
-        attend(d, d.cache(prefill_slot), p0, T, d_normed, d_dsa_o);
+        attend(d, d.cache(prefill_slot), p0, T, 0);
     }
     if (!skip_wo) qlin(d.wo, d_dsa_o, T, d_mixer);
 }
 
-// Indexer and attention scratch are reused in stream order. The output
-// projection and the subsequent router, experts and LM head see all rows.
-void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, bf16* normed, bf16* output) {
-    qlin(d.wq, normed, T, d_dsa_q);
-    bf16_linear(normed, d.wk, d_dsa_k, T, ATT_HD, H);
-    bf16_linear(normed, d.wv, d_dsa_v, T, ATT_HD, H);
-    bf16_linear(normed, d.idx_wk, d_idx_k, T, IDX_HD, H);
-    nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
+// The cache, position and sparse selection belong to one sequence. Scratch is reused in stream order.
+void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, int row) {
+    bf16* normed = d_normed + row * H;
+    bf16* query = d_dsa_q + row * ATT_HEADS * ATT_HD;
+    bf16* output = d_dsa_o + row * ATT_HEADS * ATT_HD;
+    bf16* key = d_dsa_k + row * ATT_HD;
+    bf16* value = d_dsa_v + row * ATT_HD;
+    bf16* index_key = d_idx_kn + row * IDX_HD;
     void* eff_kc = cache.kc;
     void* eff_vc = cache.vc;
     bf16* eff_ikc = cache.ikc;
     const bool use_planar = sm120_kv_planar && cache.ks != nullptr && cache.vs != nullptr;
     if (use_planar) {
         if (kv_type == NcKvType::FP8) {
-            ncx::sm120::kv_store_fp8_planar(d_dsa_k, d_dsa_v, (uint8_t*)cache.kc, (float*)cache.ks,
+            ncx::sm120::kv_store_fp8_planar(key, value, (uint8_t*)cache.kc, (float*)cache.ks,
                                             (uint8_t*)cache.vc, (float*)cache.vs, p0, T, st);
         } else {
-            ncx::sm120::kv_store_q8_planar(d_dsa_k, d_dsa_v, (int8_t*)cache.kc, cache.ks,
+            ncx::sm120::kv_store_q8_planar(key, value, (int8_t*)cache.kc, cache.ks,
                                            (int8_t*)cache.vc, cache.vs, p0, T, st);
         }
         ++sm120_planar_kv_store_hits;
-        nc_idx_k_cache_append(d_idx_kn, cache.ikc, p0, T, IDX_HD, st);
-        if (sm120_idx_on && cache.ikc_f16) ncx::sm120::idx_append_fp16(d_idx_kn, cache.ikc_f16, p0, T, st);
+        nc_idx_k_cache_append(index_key, cache.ikc, p0, T, IDX_HD, st);
+        if (sm120_idx_on && cache.ikc_f16) ncx::sm120::idx_append_fp16(index_key, cache.ikc_f16, p0, T, st);
     } else if (kv_stream_on && d.kv_stream.h_kc) {
         // When T > 8 exceeds res_cells outside prefill_super_chunks (e.g., FULL mode or HIP/CUDA single-chunk prefill),
         // stage this DSA layer into a 1-layer VRAM mirror (reusing pp_begin's borrowed d_pp_kv_* when available, else
@@ -6285,11 +6294,11 @@ void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, bf16* normed, bf16* 
         }
         if (dsa_mir_kc && dsa_mir_vc) {
             // Fast 1-layer VRAM mirror active in prefill_super_chunks: append directly to VRAM (flushed in one bulk D2H at layer end).
-            nc_kv_cache_append(d_dsa_k, d_dsa_v, dsa_mir_kc, dsa_mir_vc, p0, T, ATT_HD, st, kv_type);
+            nc_kv_cache_append(key, value, dsa_mir_kc, dsa_mir_vc, p0, T, ATT_HD, st, kv_type);
             eff_kc = dsa_mir_kc;
             eff_vc = dsa_mir_vc;
         } else if (local_mir_kc && local_mir_vc) {
-            nc_kv_cache_append(d_dsa_k, d_dsa_v, local_mir_kc, local_mir_vc, p0, T, ATT_HD, st, kv_type);
+            nc_kv_cache_append(key, value, local_mir_kc, local_mir_vc, p0, T, ATT_HD, st, kv_type);
             const size_t off_k = (size_t)p0 * d.kv_stream.kv_rb;
             const uint8_t* sk = static_cast<const uint8_t*>(local_mir_kc) + off_k;
             const uint8_t* sv = static_cast<const uint8_t*>(local_mir_vc) + off_k;
@@ -6304,7 +6313,7 @@ void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, bf16* normed, bf16* 
             eff_vc = local_mir_vc;
         } else if (kv_host_dma && kv_stage.valid() && T > 1 && T <= kv_stage.cap_rows) {
             // Fast VRAM staging append + stream-ordered bulk DMA unstage to pinned host RAM (kv_host_dma)
-            nc_kv_cache_append(d_dsa_k, d_dsa_v, kv_stage.d_kc, kv_stage.d_vc, 0, T, ATT_HD, st, kv_type);
+            nc_kv_cache_append(key, value, kv_stage.d_kc, kv_stage.d_vc, 0, T, ATT_HD, st, kv_type);
             d.kv_stream.copy_dev_to_host(p0, T, kv_stage.d_kc, kv_stage.d_vc, nullptr, st);
             if (!d.kv_stream.hot_cache_engaged && p0 < d.kv_stream.res_cells) {
                 const int rT = std::min(T, d.kv_stream.res_cells - p0);
@@ -6314,17 +6323,17 @@ void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, bf16* normed, bf16* 
                 cudaMemcpyAsync(static_cast<uint8_t*>(d.kv_stream.d_res_vc) + off_k, kv_stage.d_vc, rkb, cudaMemcpyDeviceToDevice, st);
             }
         } else {
-            nc_kv_cache_append(d_dsa_k, d_dsa_v, cache.kc, cache.vc, p0, T, ATT_HD, st, kv_type);
+            nc_kv_cache_append(key, value, cache.kc, cache.vc, p0, T, ATT_HD, st, kv_type);
             if (!d.kv_stream.hot_cache_engaged && p0 < d.kv_stream.res_cells) {
                 const int rT = std::min(T, d.kv_stream.res_cells - p0);
-                nc_kv_cache_append(d_dsa_k, d_dsa_v, d.kv_stream.d_res_kc, d.kv_stream.d_res_vc, p0, rT, ATT_HD, st, kv_type);
+                nc_kv_cache_append(key, value, d.kv_stream.d_res_kc, d.kv_stream.d_res_vc, p0, rT, ATT_HD, st, kv_type);
             }
         }
         if (dsa_mir_ikc) {
-            nc_idx_k_cache_append(d_idx_kn, dsa_mir_ikc, p0, T, IDX_HD, st);
+            nc_idx_k_cache_append(index_key, dsa_mir_ikc, p0, T, IDX_HD, st);
             eff_ikc = dsa_mir_ikc;
         } else if (local_mir_ikc) {
-            nc_idx_k_cache_append(d_idx_kn, local_mir_ikc, p0, T, IDX_HD, st);
+            nc_idx_k_cache_append(index_key, local_mir_ikc, p0, T, IDX_HD, st);
             const size_t off_ik = (size_t)p0 * 256u;
             const uint8_t* sik = reinterpret_cast<const uint8_t*>(local_mir_ikc) + off_ik;
             d.kv_stream.copy_dev_to_host(p0, T, nullptr, nullptr, sik, st);
@@ -6334,7 +6343,7 @@ void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, bf16* normed, bf16* 
             }
             eff_ikc = local_mir_ikc;
         } else if (kv_host_dma && kv_stage.valid() && T > 1 && T <= kv_stage.cap_rows) {
-            nc_idx_k_cache_append(d_idx_kn, (bf16*)kv_stage.d_ikc, 0, T, IDX_HD, st);
+            nc_idx_k_cache_append(index_key, (bf16*)kv_stage.d_ikc, 0, T, IDX_HD, st);
             d.kv_stream.copy_dev_to_host(p0, T, nullptr, nullptr, kv_stage.d_ikc, st);
             if (!d.kv_stream.hot_cache_engaged && p0 < d.kv_stream.res_cells) {
                 const int rT = std::min(T, d.kv_stream.res_cells - p0);
@@ -6342,10 +6351,10 @@ void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, bf16* normed, bf16* 
                 cudaMemcpyAsync(static_cast<uint8_t*>(d.kv_stream.d_res_ikc) + off_ik, kv_stage.d_ikc, (size_t)rT * 256u, cudaMemcpyDeviceToDevice, st);
             }
         } else {
-            nc_idx_k_cache_append(d_idx_kn, cache.ikc, p0, T, IDX_HD, st);
+            nc_idx_k_cache_append(index_key, cache.ikc, p0, T, IDX_HD, st);
             if (!d.kv_stream.hot_cache_engaged && p0 < d.kv_stream.res_cells) {
                 const int rT = std::min(T, d.kv_stream.res_cells - p0);
-                nc_idx_k_cache_append(d_idx_kn, (bf16*)d.kv_stream.d_res_ikc, p0, rT, IDX_HD, st);
+                nc_idx_k_cache_append(index_key, (bf16*)d.kv_stream.d_res_ikc, p0, rT, IDX_HD, st);
             }
         }
         if (!dsa_mir_kc && !d.kv_stream.hot_cache_engaged && p0 < d.kv_stream.res_cells) {
@@ -6360,9 +6369,9 @@ void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, bf16* normed, bf16* 
             eff_ikc = (bf16*)d.kv_stream.d_res_ikc;
         }
     } else {
-        nc_kv_cache_append(d_dsa_k, d_dsa_v, cache.kc, cache.vc, p0, T, ATT_HD, st, kv_type);
-        nc_idx_k_cache_append(d_idx_kn, cache.ikc, p0, T, IDX_HD, st);
-        if (sm120_idx_on && cache.ikc_f16) ncx::sm120::idx_append_fp16(d_idx_kn, cache.ikc_f16, p0, T, st);
+        nc_kv_cache_append(key, value, cache.kc, cache.vc, p0, T, ATT_HD, st, kv_type);
+        nc_idx_k_cache_append(index_key, cache.ikc, p0, T, IDX_HD, st);
+        if (sm120_idx_on && cache.ikc_f16) ncx::sm120::idx_append_fp16(index_key, cache.ikc_f16, p0, T, st);
     }
     const int32_t* sparse = nullptr;
     if (p0 + T > DSA_TOPK) {
@@ -6414,7 +6423,7 @@ void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, bf16* normed, bf16* 
         sparse = d_idx_topk;
     }
     pmark("dsa_idx");
-    if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
+    if (sub_cb) { sub_cb("dsa_q", query, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
 
     // Hot-selected-page VRAM cache/ring for --kv-resident when context exceeds res_cells (and no 1-layer VRAM mirror is active):
     // keeps active DSA top-2048 pages cached in VRAM d_res_kc/d_res_vc with zero host syncs & bit-exact parity.
@@ -6445,10 +6454,10 @@ void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, bf16* normed, bf16* 
     static const bool mqa_wr = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
     if (use_planar) {
         const bool ok_p = (kv_type == NcKvType::FP8)
-            ? ncx::sm120::kv_attention_fp8_planar(d_dsa_q, (const uint8_t*)cache.kc, (const uint8_t*)cache.vc,
+            ? ncx::sm120::kv_attention_fp8_planar(query, (const uint8_t*)cache.kc, (const uint8_t*)cache.vc,
                                                   (const float*)cache.ks, (const float*)cache.vs,
                                                   max_ctx, eff_sparse, DSA_TOPK, p0, T, output, st)
-            : ncx::sm120::kv_attention_q8_planar(d_dsa_q, (const int8_t*)cache.kc, (const int8_t*)cache.vc,
+            : ncx::sm120::kv_attention_q8_planar(query, (const int8_t*)cache.kc, (const int8_t*)cache.vc,
                                                  cache.ks, cache.vs,
                                                  max_ctx, eff_sparse, DSA_TOPK, p0, T, output, st);
         if (!ok_p) {
@@ -6478,20 +6487,20 @@ void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, bf16* normed, bf16* 
                                      d.kv_stream.d_tok_to_slot, d.kv_stream.d_slot_tok, d.kv_stream.d_slot_epoch,
                                      d.kv_stream.d_miss_tok, d.kv_stream.d_miss_slot, d.kv_stream.d_hot_meta,
                                      d.kv_stream.res_cells, ncx::kKvHotSinkSlots, st);
-            nc_mqa_attention(d_dsa_q + (size_t)t0 * ATT_HEADS * ATT_HD,
+            nc_mqa_attention(query + (size_t)t0 * ATT_HEADS * ATT_HD,
                              d.kv_stream.d_res_kc, d.kv_stream.d_res_vc,
                              d.kv_stream.d_remapped_topk, DSA_TOPK,
                              output + (size_t)t0 * ATT_HEADS * ATT_HD,
                              d_split_o, d_split_ml, p0 + t0, tb, ATT_HEADS, ATT_HD, st, nullptr, kv_type, sm80);
         }
-    } else if (!(mqa_wr && !eff_kv_is_host && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)eff_kc, (const bf16*)eff_vc, eff_sparse, DSA_TOPK, output, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
+    } else if (!(mqa_wr && !eff_kv_is_host && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(query, (const bf16*)eff_kc, (const bf16*)eff_vc, eff_sparse, DSA_TOPK, output, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
         const size_t need_split_slots = (T <= 8) ? (size_t)T * 32 : ((T <= 16 && p0 + T >= 512) ? (size_t)T * 4 : (size_t)T);
         if (!d_split_o || !d_split_ml || need_split_slots > split_slots_cap) {
             std::fprintf(stderr, "[ncx] FATAL: MQA fallback split scratch insufficient (T=%d, p0=%d, pp_on=%d, need=%zu, cap=%zu, ptrs=%p/%p)\n",
                          T, p0, pp_on ? 1 : 0, need_split_slots, split_slots_cap, (void*)d_split_o, (void*)d_split_ml);
             std::exit(2);
         }
-        nc_mqa_attention(d_dsa_q, eff_kc, eff_vc, eff_sparse, DSA_TOPK, output, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
+        nc_mqa_attention(query, eff_kc, eff_vc, eff_sparse, DSA_TOPK, output, d_split_o, d_split_ml, p0, T, ATT_HEADS, ATT_HD, st, nullptr,
                          kv_type, !eff_kv_is_host && nc_device_sm_version(0) >= 80);
     }
     pmark("dsa_mqa");
