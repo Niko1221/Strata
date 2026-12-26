@@ -182,9 +182,11 @@ class SamplingKeysAndPrepareTests(unittest.TestCase):
             self.assertNotIn("shared=", out)
             self.assertNotIn("marks=", out)
             self.assertNotIn("tail=", out)
-        # Reject bools, non-positive ints, and malformed lists.
+        # Reject bools, non-positive ints, malformed lists, and over-cap mark lists (> _RESTORE_MARK_MAX).
         bad = {"strata_dsv41_shared": True, "strata_dsv41_marks": [0, True], "strata_dsv41_tail": -5}
         self.assertEqual(StrataEngine.sampling_keys(bad), "")
+        self.assertEqual(StrataEngine.sampling_keys({"strata_dsv41_marks": [1024, 1280, 1536, 1792]}), "")
+        self.assertIn("marks=1024,1280,1536", StrataEngine.sampling_keys({"strata_dsv41_marks": [1024, 1280, 1536]}).split())
 
     def test_service_prepare_populates_strips_and_respects_flags(self):
         tok = Ds4ByteTokenizer()
@@ -281,6 +283,45 @@ class SamplingKeysAndPrepareTests(unittest.TestCase):
                 self.assertNotIn(k, eng.seen_sampling[1])
         finally:
             frontend.use_family(None)
+
+    def test_completions_route_and_non_dsv41_run_strip_client_injected_restore_keys(self):
+        tok = Ds4ByteTokenizer()
+        tpl = ChatTemplate(dsml.FIXTURE_TEMPLATE)
+        for dsv41_flag in (False, True):
+            eng = RecordingDsv41MockEngine(tok, "ok", dsv41=dsv41_flag)
+            svc = Service(eng, tok, tpl)
+            httpd = serve(svc, port=0)
+            try:
+                body = {
+                    "prompt": "hello",
+                    "max_tokens": 8,
+                    "strata_dsv41_shared": 1024,
+                    "strata_dsv41_marks": [1280, 1536],
+                    "strata_dsv41_tail": 1792,
+                }
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{httpd.server_address[1]}/v1/completions",
+                    data=json.dumps(body).encode(),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    resp.read()
+                self.assertEqual(len(eng.seen_sampling), 1)
+                for k in dsv41_kind.RESTORE_REQ_KEYS:
+                    self.assertNotIn(k, eng.seen_sampling[0])
+                self.assertEqual(StrataEngine.sampling_keys(eng.seen_sampling[0]), "")
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+        # Direct Service.run on non-dsv41 strips injected keys without mutating caller's dict in place.
+        eng = RecordingDsv41MockEngine(tok, "ok", dsv41=False)
+        svc = Service(eng, tok, tpl)
+        caller_sampling = {"strata_dsv41_shared": 1024, "strata_dsv41_marks": [1280], "strata_dsv41_tail": 1536}
+        list(svc.run([1, 2, 3], False, None, 8, caller_sampling, threading.Event()))
+        self.assertEqual(caller_sampling, {"strata_dsv41_shared": 1024, "strata_dsv41_marks": [1280], "strata_dsv41_tail": 1536})
+        for k in dsv41_kind.RESTORE_REQ_KEYS:
+            self.assertNotIn(k, eng.seen_sampling[0])
 
 
 class EndToEndWireTests(unittest.TestCase):

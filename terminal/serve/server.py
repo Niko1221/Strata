@@ -1919,7 +1919,8 @@ class StrataEngine:
             if isinstance(sh, int) and not isinstance(sh, bool) and sh > 0:
                 keys += f" shared={sh}"
             mk = sampling.get("strata_dsv41_marks")
-            if isinstance(mk, list) and mk and all(isinstance(p, int) and not isinstance(p, bool) and p > 0 for p in mk):
+            if (isinstance(mk, list) and 0 < len(mk) <= dsv41_kind._RESTORE_MARK_MAX
+                    and all(isinstance(p, int) and not isinstance(p, bool) and p > 0 for p in mk)):
                 keys += " marks=" + ",".join(str(p) for p in mk)
             tl = sampling.get("strata_dsv41_tail")
             if isinstance(tl, int) and not isinstance(tl, bool) and tl > 0:
@@ -7981,6 +7982,10 @@ class Service:
         inkling_images = getattr(self.embeddings, "inkling", None)         # Inkling-2-Mini: the picture files of this request
         if inkling_images:
             sampling = {**(sampling or {}), "strata_inkling_images": list(inkling_images)}
+        # Never forward client-injected restore hints on raw (/v1/completions) or non-dsv41 paths.
+        if (isinstance(sampling, dict) and (raw or not self.dsv41)
+                and any(k in sampling for k in dsv41_kind.RESTORE_REQ_KEYS)):
+            sampling = {k: v for k, v in sampling.items() if k not in dsv41_kind.RESTORE_REQ_KEYS}
         # Only a DONE line replaces engine.last, so a request that died, errored or was disconnected must not have
         # the PREVIOUS request's decode figures recorded as its own: each pass keeps its own DONE (a segment) if
         # one arrived.  A reasoning-budget continuation is another native generation, not another API request,
