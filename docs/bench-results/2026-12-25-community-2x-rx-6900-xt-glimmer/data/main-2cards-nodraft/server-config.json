@@ -1,0 +1,23 @@
+{
+ "args": [
+  "--model",
+  "MODELS/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf",
+  "--ctx",
+  "131072",
+  "--parallel",
+  "1",
+  "--gpus",
+  "2",
+  "--kv",
+  "auto"
+ ],
+ "env": {
+  "DEBUG_HIP_GRAPH_SEGMENT_SCHEDULING": "0"
+ },
+ "gpu": [
+  0,
+  1
+ ],
+ "drafting": "off",
+ "family": "glimmer"
+}

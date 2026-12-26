@@ -1,0 +1,8 @@
+[glimmer] converted host selector_predecessor.weight from qtype=12 to BF16 (256x202048)
+[glimmer] converted host selector_successor.weight from qtype=12 to BF16 (256x202048)
+strata-glimmer: STRATA_GLIMMER_PA_RDNA2: card 0 reads prompts with the RDNA2 dot2 attention (global K/V q8_0, window K/V fp16)
+strata-glimmer: STRATA_GLIMMER_I8_PREFILL=2: steps of 4 to 16 tokens (draft and verification) read the weights once
+[glimmer] ready: arch=rdna2 kv_global=q8_0 kv_swa=fp16 ctx=131072 parallel=1 chunk=256 swa_ring=2304 draft=1(host_sel=1,ring=2080) suffix=1 fp8_pf=0 nvfp4_pf=0 tile_mib=32 bp_head=0 gpu_emb=1 cpu_ffn=0/0 paged_pages=0
+strata-glimmer: STRATA_GLIMMER_I8_PREFILL: card 0 reads prompts with int8 products on the GGUF rows (first: type 11, 6656 x 4096, 162 tokens)
+strata-glimmer: STRATA_GLIMMER_I8_PREFILL: type 29 (6656 x 19968) stays on the FP16 path
+strata-glimmer: STRATA_GLIMMER_I8_PREFILL: type 19 (6656 x 19968) stays on the FP16 path
