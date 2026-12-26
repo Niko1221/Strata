@@ -1,0 +1,138 @@
+// Continuous text serving. The queue reader only publishes cancellation
+// sequence numbers. This thread owns all GPU work and all slot transitions.
+struct NcxBatch {
+    struct Slot {
+        bool active = false;
+        uint64_t admission = 0;
+        std::vector<int> prefix;  // exactly the tokens already forwarded
+        int last = -1, emitted = 0, limit = 0;
+        float temperature = 0.f, top_p = 1.f, min_p = 0.f;
+        int top_k = 0;
+        std::mt19937_64 rng;
+        strata::core::SlotHold hold;
+        double start = 0;
+    };
+    Engine& e;
+    std::vector<float>& scratch;
+    std::atomic<uint64_t>* cancelled;
+    Slot slots[NCX_MAX_SLOTS];
+    int running = 0;
+
+    NcxBatch(Engine& eng, std::vector<float>& row, std::atomic<uint64_t>* stop)
+        : e(eng), scratch(row), cancelled(stop) {}
+
+    int pick(Slot& s, int r) {
+        if (s.temperature <= 0.f) return e.argmax_row0(r);
+        return ncx_sample_gpu_ptr(e, e.d_logits + (size_t)r * VOCAB, scratch,
+                                  s.temperature, s.top_p, s.min_p, s.top_k, s.rng);
+    }
+
+    const char* emit(int i, int token) {
+        Slot& s = slots[i];
+        if (s.emitted == 0) std::printf("T %d\n", token);
+        else std::printf("BT %d %d\n", i, token);
+        s.last = token;
+        ++s.emitted;
+        strata::core::slot_hold_emitted(s.hold, token);
+        if (token == 2) return "stop";
+        if (strata::core::slot_hold_reached(s.hold, s.emitted, s.limit)) return "hold";
+        if (s.emitted >= s.limit || s.prefix.size() + 1 >= (size_t)e.max_ctx) return "length";
+        return nullptr;
+    }
+
+    void finish(int i, const char* reason) {
+        Slot& s = slots[i];
+        s.active = false;
+        --running;
+        std::printf("BDONE %d %d %s %.2f\n", i, s.emitted, reason, (now_s() - s.start) * 1000.);
+    }
+
+    // Compact active slots into projection rows. No dummy tokens, even
+    // when a middle slot is released and immediately filled again.
+    void step() {
+        int ids[NCX_MAX_SLOTS], n = 0;
+        for (int i = 0; i < e.batch_slots; ++i) {
+            Slot& s = slots[i];
+            if (!s.active) continue;
+            if (cancelled[i].load() >= s.admission) { finish(i, "cancel"); continue; }
+            const int pos = (int)s.prefix.size();
+            if (!e.ensure_kv_for(pos + 1, i)) { finish(i, "length"); continue; }
+            e.row_slot[n] = i;
+            e.row_pos[n] = pos;
+            ids[n++] = s.last;
+        }
+        if (n) {
+            const int saved = e.pos;
+            e.pos = 0;  // the real KV positions are row_pos, not a sequence of n consecutive tokens
+            e.batch_decode = true;
+            e.forward(ids, n);
+            e.batch_decode = false;
+            e.pos = saved;
+            e.logits(0, n);
+            for (int r = 0; r < n; ++r) {
+                const int i = e.row_slot[r];
+                Slot& s = slots[i];
+                s.prefix.push_back(ids[r]);
+                const int token = pick(s, r);
+                if (cancelled[i].load() >= s.admission) { finish(i, "cancel"); continue; }
+                if (const char* why = emit(i, token)) finish(i, why);
+            }
+        }
+        std::fflush(stdout);
+    }
+
+    void admit(int i, uint64_t seq, const std::atomic<uint64_t>& stop, const std::vector<int>& ids,
+               int limit, float temp, float top_p, float min_p, int top_k, const std::mt19937_64& rng,
+               strata::core::SlotHold hold, bool cache) {
+        Slot& s = slots[i];
+        const double start = now_s();
+        const int n = (int)ids.size();
+        const int reused = cache && s.prefix.size() < ids.size() && std::equal(s.prefix.begin(), s.prefix.end(), ids.begin())
+                           ? (int)s.prefix.size() : 0;
+        if (!reused) {
+            s.prefix.clear();
+            e.clear_slot(i);
+            e.slot_kv(i).shrink(n);
+        }
+        if (!e.ensure_kv_for(n, i)) {
+            e.slot_kv(i).shrink(reused);
+            std::printf("ERR context_memory\n");
+            std::fflush(stdout);
+            return;
+        }
+        if (reused) std::printf("RESUME %d\n", reused);
+        s.admission = seq;
+        s.limit = limit;
+        s.emitted = 0;
+        s.temperature = std::isfinite(temp) ? temp : 0.f;
+        s.top_p = top_p;
+        s.min_p = min_p;
+        s.top_k = top_k;
+        s.hold = hold;
+        s.rng = rng;
+        e.prefill_slot = i;
+        e.pos = reused;
+        auto stopped = [&]() { return stop.load() >= seq || cancelled[i].load() >= seq; };
+        while (e.pos < n && !stopped()) {
+            // Bound time away from existing streams during a long admission.
+            const int chunk = std::min({e.Tmax, n - e.pos, running ? 256 : e.Tmax});
+            e.forward(ids.data() + e.pos, chunk);
+            std::printf("PP %d %d %.2f %.2f\n", e.pos, n, (now_s() - start) * 1000.,
+                        (e.pos - reused) / std::max(1.e-9, now_s() - start));
+            std::fflush(stdout);
+            if (e.pos == n && limit) e.logits(chunk - 1, 1);
+            else if (e.pos < n && running) step();
+        }
+        e.prefill_slot = 0;
+        s.prefix.assign(ids.begin(), ids.begin() + e.pos);
+        const char* why = "length";
+        if (stopped()) why = "stopped";
+        else if (limit) why = emit(i, pick(s, 0));
+        s.active = why == nullptr;
+        if (s.active) ++running;
+        s.start = now_s();
+        std::printf("DONE %d %d %.2f 0.00 %s 0 0 %d 0 0\nBADM %d %d\n", s.emitted, n,
+                    (s.start - start) * 1000., why ? why : "continue", reused, i, (int)s.active);
+        std::fflush(stdout);
+    }
+};
