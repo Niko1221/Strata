@@ -833,7 +833,12 @@ UNSUPPORTED_MODEL_TYPE = ("This model type isn't supported by the Strata engine.
 # The picture readers Strata ships a pinned copy of (setup downloads and checks one of these next to the model).
 # (name, size in bytes) as setup.py pins them: setup would delete a file of that name with another size, so only an exact
 # match is called "the official one".
-PINNED_PROJECTORS = {"mmproj-qwen3.8-flash-next-bf16.gguf": 907543008, "mmproj-f16.gguf": 899283584}
+PINNED_PROJECTORS = {
+    "mmproj-qwen3.8-flash-next-bf16.gguf": (907543008,),
+    "mmproj-f16.gguf": (899283584, 899283200),
+    "mmproj-bf16.gguf": (902822144,),
+    "mmproj-qwen4-35b-a3b-bf16.gguf": (902822048,),
+}
 OUR_PROJECTOR_TYPES = {"qwen3vl_merger"}
 
 
@@ -843,7 +848,9 @@ def _assess_projector(path: Path) -> dict:
         size = path.stat().st_size
     except OSError:
         size = -1
-    row = {"name": path.name, "status": "unreadable", "pinned": PINNED_PROJECTORS.get(path.name.lower()) == size}
+    pinned = PINNED_PROJECTORS.get(path.name.lower())
+    pinned_sizes = pinned if isinstance(pinned, (tuple, list, set, frozenset)) else ((pinned,) if pinned is not None else ())
+    row = {"name": path.name, "status": "unreadable", "pinned": size in pinned_sizes}
     try:
         info = inspect_metadata(path)
     except ProfileError:
@@ -862,9 +869,7 @@ def _assess_projector(path: Path) -> dict:
         row["plain"] = f"{path.name} is the picture reader Strata uses for this model family; pictures will work."
     else:
         row["status"] = "other_name"
-        row["plain"] = (f"{path.name} is a picture reader of the right kind but not the file Strata checks; "
-                        "Strata uses the official one (mmproj-Qwen3.8-Flash-Next-BF16.gguf) and "
-                        "downloads it when it is not in the folder.")
+        row["plain"] = f"{path.name} is a picture reader. Check which picture reader the chosen model needs."
     return row
 
 
@@ -972,6 +977,59 @@ def _split_groups(shards: list[Path]) -> dict:
         for item in helpers:
             groups.setdefault((item.name, 1), []).append(item)
     return groups
+
+
+def _shared_shard2_alias(members: list[Path]) -> tuple[list[Path], list[str]]:
+    """#11090 (adapted without 11.5 GB SHA-256 hashing): Qwen4 ships shard 2 (the PLE n-gram table) as one physical
+    file under its canonical XL name and referenced by split builds under their derived shard-2 name. When a folder
+    holds both names of that same inode (st_dev, st_ino) at the pinned size and the file holds only the PLE table,
+    collapse the canonical alias to the build's derived shard-2 name so duplicate-shard validation does not reject it."""
+    from strata_control import qwen4_family
+    notes: list[str] = []
+    build = None
+    for member in members:
+        match = SHARD.fullmatch(member.name)
+        if match and match.group(2) == "00001":
+            candidate = qwen4_family.build_of_gguf_file(member.name)
+            if candidate is not None:
+                build = candidate
+                break
+    if build is None:
+        return members, notes
+    try:
+        ple_pins = {name.rsplit("/", 1)[-1] for name, _size, _sha in qwen4_family.gguf_ple_files_of(build)}
+        files = qwen4_family.gguf_files(build)
+    except Exception:                                     # noqa: BLE001 - a build without pins collapses no alias
+        return members, notes
+    derived_shard2 = files["shard1"][0].replace("-00001-of-00002.gguf", "-00002-of-00002.gguf")
+    pinned_size = files["shard2"][1]
+    by_phys: dict[tuple[int, int], list[Path]] = {}
+    for member in members:
+        try:
+            st = member.stat()
+        except OSError:
+            continue
+        by_phys.setdefault((int(st.st_dev), int(st.st_ino)), []).append(member)
+    alias_names: set[str] = set()
+    for group in by_phys.values():
+        if len(group) < 2:
+            continue
+        ples = [m for m in group if m.name in ple_pins and m.name != derived_shard2 and _is_ple_table(m)]
+        derived = [m for m in group if m.name == derived_shard2]
+        if len(ples) != 1 or len(derived) != 1:
+            continue
+        ple, shard2 = ples[0], derived[0]
+        try:
+            if ple.stat().st_size != pinned_size or shard2.stat().st_size != pinned_size:
+                continue
+        except OSError:
+            continue
+        alias_names.add(ple.name)
+        notes.append(f"{ple.name} is this build's canonical PLE/shard-2 file shared with {shard2.name} "
+                     f"(same physical file, pinned size); Strata uses {shard2.name} and leaves the alias alone.")
+    if not alias_names:
+        return members, notes
+    return [m for m in members if m.name not in alias_names], notes
 
 
 def _is_ple_table(path: Path) -> bool:
@@ -1182,14 +1240,16 @@ def plan_import(raw_path: str) -> dict:
                     missing_slots.append(cand)
             if missing_slots:
                 try:
+                    # #11499: accept both unnumbered PLE files and differently-named numbered PLE-only shards
+                    # (e.g. shared XL shard 2 beside GSQ-RCO shard 1) when a user picks shard 1 directly.
                     standalone_tables = sorted(
                         (
                             c for c in path.parent.iterdir()
                             if c.is_file() and c.suffix.lower() == ".gguf"
-                            and not SHARD.fullmatch(c.name)
+                            and c != path and c not in shards
                             and _is_ple_table(c)
                         ),
-                        key=lambda item: item.name,
+                        key=lambda item: (1 if SHARD.fullmatch(item.name) else 0, item.name),
                     )
                 except OSError:
                     standalone_tables = []
@@ -1227,6 +1287,10 @@ def plan_import(raw_path: str) -> dict:
     if len(groups) == 1 and "multiple_model_groups" not in issues:
         (_, total), members = next(iter(groups.items()))
         shards = sorted(members, key=_member_sort_key)
+        if len(shards) > 2:
+            shards, _alias_notes = _shared_shard2_alias(shards)
+            notes.extend(_alias_notes)
+            members = shards
         found = {int(m.group(2)) for m in (SHARD.fullmatch(item.name) for item in members) if m} or {1}
         # Reject duplicate physical files occupying multiple shard slots (symlink/hardlink aliasing).
         seen_phys: dict[tuple[int, int], str] = {}

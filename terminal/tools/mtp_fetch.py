@@ -575,7 +575,23 @@ def pins() -> dict:
                 or "modelscope" in REPO.split("/")[2]):
             return SHA256_QWEN4
         return {}
+    if "/Qwen/Qwen3.8-Flash-Next/" in REPO:
+        if ("/resolve/%s/" % PINNED_REVISION in REPO or REPO == _modelscope_repo("Qwen/Qwen3.8-Flash-Next")
+                or "modelscope" in REPO.split("/")[2]):
+            return SHA256
+        return {}
     return SHA256 if REPO == PINNED else {}
+
+
+def _inventory_repo(out: str) -> str | None:
+    """#8821: read the `repo` URL saved in `mtp-inventory.json` when `verify` is run without `--family` or `--repo`."""
+    try:
+        with open(os.path.join(out, "mtp-inventory.json"), encoding="utf-8") as f:
+            inv = json.load(f)
+        repo = inv.get("repo") if isinstance(inv, dict) else None
+        return str(repo).strip() or None if repo else None
+    except (OSError, ValueError):
+        return None
 
 
 def pinned():
@@ -803,6 +819,10 @@ def main():
         REPO, table = _family_checkpoint(a.family)
     elif a.repo:
         REPO = a.repo if a.repo.endswith("/") else a.repo + "/"
+    elif a.cmd == "verify":
+        inv_repo = _inventory_repo(a.out)
+        if inv_repo:
+            REPO = inv_repo if inv_repo.endswith("/") else inv_repo + "/"
     if a.cmd == "verify":                           # offline: the hashes are the pinned revision's
         bad = verify(a.out, table)
         for name in bad:

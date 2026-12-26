@@ -100,9 +100,10 @@ class ServeFixesTests(unittest.TestCase):
         self.assertIn("OUTPUT FORMAT REQUIREMENT", out[1]["content"])
 
     def test_11466_and_11656_turn_digest_and_preserve_false(self):
+        import threading
         svc = Service.__new__(Service)
-        svc.recent_reasoning = collections.OrderedDict()
         svc.turn_reasoning = collections.OrderedDict()
+        svc.reasoning_lock = threading.Lock()
         svc.tok = types.SimpleNamespace(decode=lambda ids: "")
         m1 = [{"role": "user", "content": "run"},
               {"role": "assistant", "content": "ok", "tool_calls": [{"function": {"name": "mkdir", "arguments": {}}}]},
@@ -110,14 +111,16 @@ class ServeFixesTests(unittest.TestCase):
         d1 = svc._turn_digests(m1)
         svc._remember_reasoning([1, 2], True, "done1", [], "think-after-empty", thread=d1[-1])
         m2 = [*m1, {"role": "assistant", "content": "done1"}]
-        svc._restore_reasoning(m2, log=False, preserve=True)
+        svc._restore_reasoning(m2, preserve=True)
         self.assertEqual(m2[-1].get("reasoning_content"), "think-after-empty")
 
         # preserve=False must NOT inject reasoning into closed assistant turn before last user turn.
         m3 = [{"role": "user", "content": "q1"},
               {"role": "assistant", "content": "done1"},
               {"role": "user", "content": "q2"}]
-        svc._restore_reasoning(m3, log=False, preserve=False)
+        d3 = svc._turn_digests(m3[:1])
+        svc._remember_reasoning([1, 2], True, "done1", [], "think-q1", thread=d3[-1])
+        svc._restore_reasoning(m3, preserve=False)
         self.assertNotIn("reasoning_content", m3[1])
 
     def test_11594_reasoning_budget_by_effort(self):

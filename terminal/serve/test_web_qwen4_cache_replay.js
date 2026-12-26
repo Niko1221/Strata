@@ -5,13 +5,13 @@ const vm=require("node:vm");
 const src=readFileSync(process.argv[2] || require("node:path").join(__dirname, "web", "app.js"), "utf8");
 const start=src.includes("const qwen4CacheReplies =") ? src.indexOf("const qwen4CacheReplies =") : src.indexOf("function apiMessages()");
 const end=src.indexOf("function busyHint()",start);
-const gen=src.indexOf("async function generateReply(");
+const gen=src.indexOf("const reasoningScopes =");
 const genEnd=src.indexOf('$("composer").onsubmit',gen);
 assert.ok(start>=0&&end>start&&gen>=0&&genEnd>gen);
 function harness(){
  const sent=[];
  let term="stop",done=true;
- const ctxt={messages:[],busy:null,health:{family:"qwen4",model:"test-ultra"},settings:{temperature:0,thinking:"high",mcp:false},
+ const ctxt={crypto:require("node:crypto").webcrypto,messages:[],busy:null,health:{family:"qwen4",model:"test-ultra"},settings:{temperature:0,thinking:"high",mcp:false},
   mcpInfo:{tools:0},thinkingForFamily:v=>v,renderChat(){},appendReply:()=>({}),refreshAfterReply(){},$:()=>({lastElementChild:{}}),
   AbortController,TextEncoder,TextDecoder,performance,setTimeout:()=>1,clearTimeout(){},window:{addEventListener(){},removeEventListener(){}},document:{addEventListener(){},removeEventListener(){}},
   setBusy(){},paintLive(){},projectionLoaded:()=>false,headers:()=>({}),requestAnimationFrame:()=>1,cancelAnimationFrame(){},
@@ -53,5 +53,14 @@ function harness(){
  assert.equal(h.sent[2].messages[1].reasoning_content,"Synthetic reasoning");
  assert.equal(h.sent[2].messages[3].reasoning_content,"Synthetic reasoning");
  assert.equal(h.sent[2].reasoning_effort,"high");
+ assert.match(h.sent[0].strata_conversation_id, /^[a-f0-9]{32}$/);
+ assert.equal(h.sent[0].strata_conversation_id, h.sent[2].strata_conversation_id);
+ const previous=h.ctxt.messages;
+ h.ctxt.messages=[];
+ await h.reply();
+ assert.notEqual(h.sent[0].strata_conversation_id,h.sent[3].strata_conversation_id);
+ h.ctxt.messages=previous;
+ await h.reply();
+ assert.equal(h.sent[0].strata_conversation_id,h.sent[4].strata_conversation_id);
  console.log((passed+1)+" Qwen4 stream-to-next-request cases passed");
 })().catch(e=>{console.error(e);process.exitCode=1;});

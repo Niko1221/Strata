@@ -129,6 +129,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     focused_recovery_prompt,
     listen_problem,
     reasoning_repeat_coverage,
+    reasoning_word_chain,
     rttime_limit_note,
     write_temporary,
 )
@@ -252,6 +253,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     engine_has_text,
     engine_silence_s,
     experts_loading_words,
+    explain_hip_device_map,
     gpu_all_off,
     gpu_list,
     gpu_roles_active,
@@ -265,6 +267,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     layer_split_of,
     layer_split_value,
     learned_profile_args,
+    map_hip_devices_by_cards,
     monitored_gpu,
     network_path,
     own_path_context_warning,
@@ -1217,6 +1220,15 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
         env.pop("STRATA_BATCH_TELEMETRY", None)
 
 
+def prefill_yield_limit(value: str | None) -> int:
+    """The #656 give-way limit per request; zero disables prefill give-way."""
+    try:
+        limit = int(value) if value is not None else 2
+    except ValueError:
+        return 2
+    return limit if limit >= 0 else 2
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -1428,7 +1440,24 @@ class StrataEngine:
                 time.sleep(wait_s)
                 StrataEngine.__init__(self, exe, args, cwd, log, env, lazy, cpus, _attempt + 1, retry_args, retry_vram_args)
                 return
-            short_reason = None if timed_out else vram_fit.engine_stop_reason(start_log_text(log, log_start).splitlines())
+            start_log = "" if timed_out else start_log_text(log, log_start)
+            # Q4-13 (#11614): older Linux libze1 loaders (e.g. 1.20.6 on Debian 13) fail under the Level Zero v2 adapter
+            # with error 44 before READY; retry once with both v2 env vars set to 0 when the user did not set either.
+            if not timed_out and re.search(r"level_zero.*error:\s*44\b", start_log, re.I):
+                base_env = dict(os.environ if env is None else env)
+                if base_env.get("SYCL_UR_USE_LEVEL_ZERO_V2") is None and base_env.get("UR_LOADER_USE_LEVEL_ZERO_V2") is None:
+                    retry_env = {**base_env, "SYCL_UR_USE_LEVEL_ZERO_V2": "0", "UR_LOADER_USE_LEVEL_ZERO_V2": "0"}
+                    print("[strata] Intel Level Zero v2 adapter failed with error 44 (older libze1 loader); "
+                          "retrying once with SYCL_UR_USE_LEVEL_ZERO_V2=0 and UR_LOADER_USE_LEVEL_ZERO_V2=0", flush=True)
+                    try:
+                        with open(log, "a", encoding="utf-8") as handle:
+                            handle.write(f"[strata] {time.strftime('%Y-%m-%d %H:%M:%S')} level_zero error 44; "
+                                         "retrying once with SYCL_UR_USE_LEVEL_ZERO_V2=0 UR_LOADER_USE_LEVEL_ZERO_V2=0\n")
+                    except (OSError, TypeError):
+                        pass
+                    StrataEngine.__init__(self, exe, args, cwd, log, retry_env, lazy, cpus, 0, retry_args, retry_vram_args)
+                    return
+            short_reason = None if timed_out else vram_fit.engine_stop_reason(start_log.splitlines())
             if short_reason and retry_vram_args and retry_vram_args != list(args):
                 # a card ran out of memory (the engine's own reason is in its log): one more start with no drafter, in one quiet line
                 print(f"[strata] {drafting.line('off', drafting.SHORT_OF_VRAM)}: starting again without a drafter ({short_reason})", flush=True)
@@ -1872,13 +1901,20 @@ class StrataEngine:
                         self._last_exit_code = prev_rc
                     if getattr(self, "last_err", None) is None and prev_err is not None:
                         self.last_err = prev_err
-                    if not isinstance(sys.exc_info()[1], RuntimeError):
+                    err = sys.exc_info()[1]
+                    if not isinstance(err, RuntimeError):
                         raise
                     try:
                         if self.proc is not None:
                             self.proc.wait(timeout=60)
                     except (subprocess.TimeoutExpired, OSError):
                         pass
+                    # Q4-47: after a GPU bus drop (e.g. Xid 79/154), CUDA reports no device until the PC restarts;
+                    # do not waste 3 restart attempts waiting on a card that cannot come back without a reboot.
+                    if "no cuda-capable device is detected" in str(err).lower():
+                        print("[strata] CUDA reports no CUDA-capable device is detected after a GPU fault; "
+                              "restart the PC to recover the graphics card (not retrying).", flush=True)
+                        raise
                     if i == tries - 1:
                         raise
                     print(f"[strata] the engine did not start (try {i + 1} of {tries}); again in "
@@ -2620,7 +2656,7 @@ class StrataEngine:
             self.slot_cv.notify_all()
         return freed
 
-    YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
+    YIELDS_MAX = prefill_yield_limit(os.environ.get("STRATA_YIELDS_MAX"))   # #656/#10814: how often one request's prompt read gives way to a shorter waiting one
 
     def _unread_tokens(self, prompt: list[int] | None, fallback_len: int) -> int:
         """S4 (#11324): count unread tokens of `prompt` by subtracting the best cached slot/session prefix."""
@@ -4954,8 +4990,14 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
         raise ValueError(f'"effort_position" must be "start" (the default) or "end", not {pos!r}')
     if pos == "start":
         return None
-    if qwen4_kind.is_qwen4(cfg):                 # Qwen4-35B-A3B: its template writes the level as the first system turn (`Reasoning effort is set to X.`, every level, default high) and the prompt must be exactly the template's, so the level never moves to the end
-        return None
+    q4 = qwen4_kind.is_qwen4(cfg)
+    if q4:
+        # #10031: the app sets effort_position=end on every Load; keep Qwen4's trained header unless explicitly opted in on GGUF main engine
+        from strata_control import qwen4_family as _q4f
+        if ((cfg.get("env") or {}).get("STRATA_Q4_TAIL_EFFORT") != "1" or
+                "--native-dense-gguf" not in (cfg.get("args") or []) or
+                _q4f.program_of(exe) == _q4f.STRATA_PROGRAM):
+            return None
     if cfg.get("arch") == "hy4-flash":           # the Hy4-Flash GGUF engine (inside the Strata engine, which does know the flag) has no trailing effort turn: the level stays where its template puts it
         return None
     try:
@@ -4977,8 +5019,11 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
         print("[strata] effort_position \"end\" needs engine 0.1.39 or newer (--tail-role-token): the reasoning "
               "effort stays at the top of the prompt", flush=True)
         return None
-    print("[strata] effort_position end: a request's non-default reasoning effort goes right before the answer, so "
-          "changing it keeps the cached conversation", flush=True)
+    if q4:
+        print("[strata] Qwen4: the effort moves to the end of long text prompts. This can change answers.", flush=True)
+    else:
+        print("[strata] effort_position end: a request's non-default reasoning effort goes right before the answer, so "
+              "changing it keeps the cached conversation", flush=True)
     return ["--tail-role-token", str(role[0])]
 
 
@@ -5190,10 +5235,17 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
                                        vram_mib=drafting_vram_mib(cfg, backend, archs))
             if hint:
                 print(f"[strata] {hint}", flush=True)
+        elif decision.flags and cfg.get(qwen4_kind.SPLIT_MARK) and qwen4_kind.draft_layer_off(cfg):
+            # #8954: Qwen4 "mtp": false disables all drafting (qwen4_kind strips DFlash2 flags too); report honestly.
+            msg = '"mtp": false in the config; remove it to use DFlash2'
+            drafting.remember_note(msg)
+            print(f"[strata] drafting: off ({msg})", flush=True)
         elif decision.flags and drafting.slot_drafts_run(args, parallel_n, layer_split_of(cfg), env=drafting.merged_env(cfg)):
             print(f"[strata] {drafting.SLOT_DRAFTS_LINE}", flush=True)
         elif decision.flags:
-            print(f"[strata] drafting: DFlash2 alone ({' '.join(decision.flags[:2])}, --draft-conf {args[args.index('--draft-conf') + 1] if '--draft-conf' in args else '-'})", flush=True)
+            window = drafting._flag_value(args, "--spec") if cfg.get(qwen4_kind.SPLIT_MARK) else None
+            spec = f", --spec {window}" if window is not None else ""
+            print(f"[strata] drafting: DFlash2 alone ({' '.join(decision.flags[:2])}{spec}, --draft-conf {args[args.index('--draft-conf') + 1] if '--draft-conf' in args else '-'})", flush=True)
         if decision.vocab:                                   # log only (a support log shows which draft vocabulary was used and why)
             print(f"[strata] drafting: {decision.vocab}", flush=True)
     # A card that is short of VRAM for this start (a single request on a small card, or "parallel" 2 or more, every request slot a session of its own) gets work moved off
@@ -5262,18 +5314,19 @@ CONVERSATION_CACHE_MIN_TOKENS_DEFAULT = 1024
 
 
 def conversation_cache_min_tokens_args(args: list[str], exe: str | None = None) -> list[str]:
-    """#6463: when the RAM conversation cache is enabled (`--conversation-cache-mib N`, N > 0) and the user did not set
-    `--conversation-cache-min-tokens` (including explicit `0` to park everything), default to 1024 tokens so tiny
-    80-190 token side requests (Claude Code titles/summaries/classifications) do not evict a main agent's large parked
-    conversation. Only passed when the engine binary supports the flag."""
-    if "--conversation-cache-min-tokens" in args or "--conversation-cache-mib" not in args:
+    """#6463/#8357: default `--conversation-cache-min-tokens 1024` unconditionally whenever the engine binary supports the
+    flag and neither `--conversation-cache-min-tokens` (including explicit `0` to park everything) was set nor
+    `--conversation-cache-mib 0` explicitly disabled the RAM conversation cache, so tiny side requests (titles,
+    summaries, classifications) never evict a main agent's large parked conversation."""
+    if "--conversation-cache-min-tokens" in args:
         return args
-    try:
-        idx = args.index("--conversation-cache-mib")
-        if idx + 1 >= len(args) or int(args[idx + 1]) <= 0:
+    if "--conversation-cache-mib" in args:
+        try:
+            idx = args.index("--conversation-cache-mib")
+            if idx + 1 >= len(args) or int(args[idx + 1]) <= 0:
+                return args
+        except (ValueError, IndexError):
             return args
-    except (ValueError, IndexError):
-        return args
     if not exe or engine_has_text(exe, b"--conversation-cache-min-tokens") is not True:
         return args
     return [*args, "--conversation-cache-min-tokens", str(CONVERSATION_CACHE_MIN_TOKENS_DEFAULT)]
@@ -5507,6 +5560,54 @@ def hip_device_names(exe: str | None, env: dict | None = None) -> list[str] | No
     return names
 
 
+def hip_resolve_card_devices(cfg: dict, env: dict, selected: list[int]) -> list[int] | None:
+    """Translate OS/UI GPU indices (`gpu_roles` / `gpu` + `gpu_cards`) to HIP runtime ordinals via `strata-device --list-devices`.
+    Windows WMI/DXGI order can differ from HIP's ordinal order (e.g. RX 6700S=0, RX 9060 XT=1 in WMI vs RX 9060 XT=0, RX 6700S=1 in HIP).
+    Returns None to keep `selected` unchanged when no translation is needed or available."""
+    if cfg.get("backend") != "hip" or not selected or not gpu_roles_active(cfg):
+        return None
+    gpu_cards = cfg.get("gpu_cards")
+    if not isinstance(gpu_cards, dict) or not gpu_cards:
+        return None
+    cfg_env = cfg.get("env") or {}
+    if cfg_env.get("HIP_VISIBLE_DEVICES") or cfg_env.get("ROCR_VISIBLE_DEVICES"):
+        return None
+    ordinal = cfg.get("hip_ordinal")
+    if ordinal is not None and str(ordinal).strip() != "" and len(gpu_list(cfg)) <= 1:
+        return None
+    exe = cfg.get("exe")
+    if not isinstance(exe, str) or not exe or engine_component.is_reference(exe):
+        return None
+    probe = Path(exe).with_name("strata-device.exe" if os.name == "nt" else "strata-device")
+    if not probe.is_file():
+        return None
+    probe_env = {k: v for k, v in env.items() if k not in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")}
+    try:
+        done = subprocess.run([str(probe), "--list-devices"], capture_output=True, stdin=subprocess.DEVNULL, text=True, timeout=60,
+                              cwd=str(probe.parent), env=probe_env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    devices = parse_hip_devices(done.stdout)
+    mapped, reason = explain_hip_device_map(selected, gpu_cards, devices)
+    if reason:
+        keep = ",".join(str(i) for i in selected)
+        print(
+            f"[strata] HIP device order: cannot map OS {selected} automatically ({reason}); "
+            f'keeping HIP_VISIBLE_DEVICES={keep} - set "hip_ordinal" or "env": {{"HIP_VISIBLE_DEVICES": "..."}} '
+            f"in the config if HIP orders the cards differently",
+            flush=True,
+        )
+        return None
+    if mapped is None or mapped == selected:
+        return None
+    by_hip = {d["index"]: d["name"] for d in devices}
+    names = ", ".join(f"{i} ({by_hip.get(i, '?')})" for i in mapped)
+    print(f"[strata] HIP device order: OS {selected} -> HIP_VISIBLE_DEVICES={','.join(str(i) for i in mapped)} [{names}]", flush=True)
+    return mapped
+
+
 def hip_auto_devices(cfg: dict, env: dict) -> list[int] | None:
     """HIP_VISIBLE_DEVICES for a start that names no card (see pick_hip_devices), asked of the engine package's own `strata-device`.
     None leaves everything as it was: a card the config or the environment names, no probe next to the engine, or a probe that fails.
@@ -5599,6 +5700,7 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
     compiled it) first on the library search path."""
     env = arena_env(quiet_crash_env(dict(os.environ)))   # no debugger on a user's machine (ggml's abort path forks gdb); glibc arenas capped (strata_control/childenv.py)
+    hip_sel: list[int] = []
     if gpu_all_off(cfg):                             # every card Off: the engine sees none (a CPU engine runs; the others say so at start)
         env["CUDA_VISIBLE_DEVICES"] = ""
         env["HIP_VISIBLE_DEVICES"] = ""
@@ -5610,8 +5712,10 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         if sycl_cards:
             env["ZE_AFFINITY_MASK"] = ",".join(str(i) for i in sycl_cards)
             env.setdefault("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu")
-    elif hip_visible(cfg) and cfg.get("backend") == "hip":   # AMD: numbered as HIP numbers them (hip_visible)
-        env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in hip_visible(cfg))
+    elif cfg.get("backend") == "hip":                # AMD: numbered as HIP numbers them (hip_visible)
+        hip_sel = hip_visible(cfg)
+        if hip_sel:
+            env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in hip_sel)
     elif gpu_list(cfg):                              # issue #51: the GPU(s) to run on, numbered as nvidia-smi does; CUDA's
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # own default order (fastest first) can number the cards otherwise
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
@@ -5681,6 +5785,9 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         note = sh_stream_warning(env, cfg)
         if note:
             print(note, flush=True)
+        resolved = hip_resolve_card_devices(cfg, env, hip_sel)
+        if resolved:
+            env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in resolved)
         auto = hip_auto_devices(cfg, env)
         if auto:
             env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in auto)
@@ -5945,10 +6052,9 @@ class Service:
                  fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
-        # the thinking of the latest replies, by their answer's text, each beside the end of the prompt it answered
-        # (_restore_reasoning)
-        self.recent_reasoning: collections.OrderedDict[str, list[tuple[str, str]]] = collections.OrderedDict()
-        self.turn_reasoning: collections.OrderedDict[bytes, str] = collections.OrderedDict()    # #11466: by _turn_digests
+        # #11459: exact digest matches scoped by principal/chat/tools/system; conflicting writes become a miss until evicted.
+        self.turn_reasoning: collections.OrderedDict[bytes, str | None] = collections.OrderedDict()
+        self.reasoning_lock = threading.Lock()
         self.cautious_state: dict | None = None       # A15: active cautious fallback state (level, env, no_drafts)
         self._death_times_24h: list[float] = []
         self._pin_reexec_done: bool = False           # A9 (#5708): lower --resident-budget-gib once on pin GPU kill
@@ -7364,8 +7470,14 @@ class Service:
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
-        self.shared = clean_shared_defaults(defaults, hy4=self.hy4, nemochonk=getattr(self, "nemochonk", False),
-                                            muse=getattr(self, "muse", False))
+        self.shared = clean_shared_defaults(
+            defaults,
+            hy4=self.hy4,
+            qwen4=(getattr(self, "family", None) == "qwen4"),
+            ling32=getattr(self, "ling32", False),
+            nemochonk=getattr(self, "nemochonk", False),
+            muse=getattr(self, "muse", False),
+        )
         if self.shared_path:
             try:
                 if self.shared:
@@ -7729,8 +7841,11 @@ class Service:
             return self.template.render(messages, tools=tools, **ling32_dialect.template_kwargs(kwargs))
         if getattr(self, "nemochonk", False):         # NemoChonk: the template (frontend.ChatTemplate.render) always passes reasoning_effort (low / high / max, or none), serve/nemochonk_dialect.py
             return self.template.render(messages, tools=tools, **kwargs)
-        if getattr(self, "family", None) == "qwen4":   # Qwen4-35B-A3B: its own levels (serve/qwen4_dialect.py); the history is at the request's level, no effort-end rewrite
-            return self.template.render(messages, tools=tools, **qwen4_dialect.template_kwargs(kwargs))
+        if getattr(self, "family", None) == "qwen4":
+            rendered = self.template.render(messages, tools=tools, **qwen4_dialect.template_kwargs(kwargs))
+            if getattr(self, "effort_end", False) and not (messages and messages[-1].get("role") == "assistant"):
+                return qwen4_dialect.tail_effort(rendered)
+            return rendered
         if self.inkling:                               # Inkling-2-Mini: the request's thinking level reaches the template; level 0 skips the thinking turn at the prompt boundary (#6612, #6620, #6627)
             tk = inkling_dialect.template_kwargs(kwargs)
             on = bool(tk["enable_thinking"])
@@ -8006,7 +8121,13 @@ class Service:
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         fetched = self._note_unreadable_tool_images(messages, cancel, retained)
         keep_hist = (kwargs.get("preserve_thinking") is not False and kwargs.get("preserve_reasoning") is not False)
-        thread = self._restore_reasoning(messages, log=kwargs.get("enable_thinking") is not False, preserve=keep_hist)
+        # #11459: internal MCP rounds reuse the request event and do not always pass req.
+        scope = getattr(cancel, "_strata_reasoning_scope", None)
+        if scope is None:
+            scope = self._reasoning_scope(req or {}, getattr(cancel, "_strata_key", None), tools)
+            if cancel is not None:
+                cancel._strata_reasoning_scope = scope
+        thread = self._restore_reasoning(messages, scope, preserve=keep_hist)
         if cancel is not None:
             cancel._strata_thread = thread
         ids, closed = self._encode_prompt(messages, tools, kwargs)
@@ -8267,7 +8388,7 @@ class Service:
             effort = kwargs.get("reasoning_effort")
             off = not thinking_enabled(kwargs)                # render_prompt's rule for #458's effort_end
             kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
-                  if self.effort_end and (self.inkling or off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))   # #7241: Inkling's history is always at the constant level
+                  if self.family != "qwen4" and self.effort_end and (self.inkling or off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))   # #7241: Inkling's history is always at the constant level
             kw["add_generation_prompt"] = False
             if self.inkling:
                 marked = inkling_dialect.prepare_messages(marked)
@@ -8275,6 +8396,11 @@ class Service:
             elif self.family == "qwen4":                      # (the template itself raises on medium / max and on a conflicting pair: render_prompt's rule)
                 kw = qwen4_dialect.template_kwargs(kw)
             text = self.template.render(marked, tools=marked_tools, **kw)
+            if self.family == "qwen4" and self.effort_end:
+                def starts_with(header):
+                    tokens = self.tok.encode(header, parse_special=True)
+                    return ids[:len(tokens)] == tokens
+                text = qwen4_dialect.tail_effort(text, starts_with=starts_with)
             cut = text.find(self.PREFIX_END)
             if cut >= 0:
                 text = text[:cut]
@@ -8404,21 +8530,27 @@ class Service:
             norm.append([name, args])
         return text + ("\n\0" + json.dumps(norm, sort_keys=True, ensure_ascii=False) if norm else "")
 
+    @staticmethod
+    def _reasoning_scope(req, principal, tools) -> bytes:
+        # #11459: use the authenticated identity, not a client-supplied replacement for it.
+        # Only the digest lives beyond this request. Do not log keys, text or hashes.
+        identity = [principal, req.get("user"), req.get("safety_identifier"),
+                    req.get("conversation_id"), req.get("strata_conversation_id"),
+                    req.get("strata_mcp") is True, tools]
+        data = json.dumps(identity, sort_keys=True, separators=(",", ":"), default=str).encode()
+        return hashlib.blake2b(data, digest_size=16).digest()
+
     @classmethod
-    def _turn_digests(cls, messages) -> list[bytes]:
-        """For each message, a digest of the conversation up to and with it, without system messages and without thinking (#11466)."""
-        h, out = hashlib.blake2b(digest_size=16), []
+    def _turn_digests(cls, messages, scope: bytes = b"") -> list[bytes]:
+        """Bind each answer to the exact prior turns, including system and developer instructions."""
+        h, out = hashlib.blake2b(scope, digest_size=16), []
         for m in messages:
             role, content = m.get("role"), m.get("content")
             if role == "assistant":
                 content = cls._answer_key(content, m.get("tool_calls"))
-            elif isinstance(content, list):
-                text = [p.get("text") or "" if isinstance(p, dict) and p.get("type") == "text" else json.dumps(p, sort_keys=True, default=str)
-                        for p in content]
-                content = "\0".join(text)
-            if role not in ("system", "developer"):
-                data = f"{role}\0{content or ''}".encode("utf-8", "surrogatepass")
-                h.update(len(data).to_bytes(8, "little") + data)
+            data = json.dumps([role, content], sort_keys=True, ensure_ascii=False, default=str,
+                              separators=(",", ":")).encode("utf-8", "surrogatepass")
+            h.update(len(data).to_bytes(8, "little") + data)
             out.append(h.digest())
         return out
 
@@ -8426,95 +8558,65 @@ class Service:
     def _turn_key(before: bytes, answer: str) -> bytes:
         return hashlib.blake2b(before + answer.encode("utf-8", "surrogatepass"), digest_size=16).digest()
 
-    TURN_REASONING_MAX = 16384
+    TURN_REASONING_MAX = 16384      # turns whose thinking is kept by digest (about 2 KB each)
 
     def _remember_reasoning(self, ids, thinking, content, calls, reasoning, thread=None):
-        """A finished reply's thinking, kept by conversation digest (#11466) and by answer for _restore_reasoning."""
+        """Never choose between different hidden replies with the same visible identity."""
+        if not isinstance(thread, bytes):
+            return
         key = self._answer_key(content, calls)
-        if key and not reasoning and thinking:
-            print(f"[strata] reasoning not remembered: the reply ({len(key)} chars) had no thinking", flush=True)
         if not key:
             return
-        if isinstance(thread, bytes):
-            turn = self._turn_key(thread, key)
-            self.turn_reasoning[turn] = reasoning
-            self.turn_reasoning.move_to_end(turn)
-            while len(self.turn_reasoning) > self.TURN_REASONING_MAX:
-                self.turn_reasoning.popitem(last=False)
-        if not reasoning:
-            return
-        written = self.recent_reasoning.setdefault(key, [])
-        written.append((self.tok.decode(ids[-160:]), reasoning))
-        del written[:-32]
-        self.recent_reasoning.move_to_end(key)
-        # every turn of a long agent thread keeps its thinking: a turn whose thinking was forgotten renders without it,
-        # and the prompt leaves the conversation cache at that turn (~2 KB each)
-        while len(self.recent_reasoning) > 4096:
-            self.recent_reasoning.popitem(last=False)
+        turn = self._turn_key(thread, key)
+        lock = getattr(self, "reasoning_lock", None)
+        def _store():
+            cache = self.turn_reasoning
+            if turn in cache and cache[turn] != reasoning:
+                cache[turn] = None
+            else:
+                cache[turn] = reasoning
+            cache.move_to_end(turn)
+            while len(cache) > self.TURN_REASONING_MAX:
+                cache.popitem(last=False)
+        if lock is not None:
+            with lock:
+                _store()
+        else:
+            _store()
 
-    def _restore_reasoning(self, messages, log=True, preserve: bool = True):
-        """An assistant turn sent back without its thinking (OpenAI chat clients drop reasoning_content) gets the
-        thinking this server wrote for that answer. Matches by full conversation digest first (#11466: empty and
-        repeated tool results stay distinct), falling back to trailing-prompt suffix match. When preserve is False
-        (#11656: preserve_thinking=false), closed historical assistant turns before the last user turn are left alone."""
-        digests = self._turn_digests(messages)
-        thread = digests[-1] if digests else None
-        if not self.turn_reasoning and not self.recent_reasoning:
-            return thread
+    def _restore_reasoning(self, messages, scope: bytes = b"", *, preserve: bool = True):
+        """Missing, evicted and ambiguous prefixes stay empty. No global text fallback.
+        When preserve is False (#11656: preserve_thinking=false), closed historical assistant turns before the
+        last user turn are left alone."""
+        digests = self._turn_digests(messages, scope)
         last_user = -1
         if not preserve:
             for idx in range(len(messages) - 1, -1, -1):
                 if messages[idx].get("role") == "user":
                     last_user = idx
                     break
+        lock = getattr(self, "reasoning_lock", None)
         for i, m in enumerate(messages):
-            if m.get("role") != "assistant" or (m.get("reasoning_content") or "").strip():
+            if not i or m.get("role") != "assistant" or (m.get("reasoning_content") or "").strip():
                 continue
             if not preserve and i < last_user:
                 continue
             key = self._answer_key(m.get("content"), m.get("tool_calls"))
             if not key:
                 continue
-            r = None
-            if i > 0 and hasattr(self, "turn_reasoning"):
-                tk = self._turn_key(digests[i - 1], key)
-                if tk in self.turn_reasoning:
-                    r = self.turn_reasoning[tk]
-                    self.turn_reasoning.move_to_end(tk)
-            if r is None and self.recent_reasoning:
-                r = self._reasoning_for(self.recent_reasoning.get(key), messages[i - 1] if i else None)
+            turn = self._turn_key(digests[i - 1], key)
+            if lock is not None:
+                with lock:
+                    r = self.turn_reasoning.get(turn)
+                    if r is not None:
+                        self.turn_reasoning.move_to_end(turn)
+            else:
+                r = self.turn_reasoning.get(turn)
+                if r is not None:
+                    self.turn_reasoning.move_to_end(turn)
             if r:
                 m["reasoning_content"] = r
-                if key in self.recent_reasoning:
-                    self.recent_reasoning.move_to_end(key)   # a conversation in use keeps its turns' thinking
-            elif log and key and m is messages[-2 if len(messages) > 1 else -1] and self.recent_reasoning:
-                # only the turn before the new message is reported; a request with thinking off is quiet (its replies
-                # have no thinking to restore)
-                best = max(self.recent_reasoning, key=lambda k: len(os.path.commonprefix([k, key])))
-                n = len(os.path.commonprefix([best, key]))
-                print(f"[strata] reasoning not restored: the previous answer ({len(key)} chars) matches none of the "
-                      f"last {len(self.recent_reasoning)}; nearest ({len(best)} chars) differs at char {n}: "
-                      f"sent {key[n:n + 40]!r}, written {best[n:n + 40]!r}", flush=True)
-        return thread
-
-    @staticmethod
-    def _reasoning_for(written, before):
-        """The thinking of the reply that wrote this turn: among the replies with this answer, the one whose prompt
-        ended with the message this turn follows.  No such reply, none: another turn's thinking would change this
-        turn's text from one request to the next, and every request would leave the conversation cache there."""
-        if not written or before is None:
-            return None
-        text = before.get("content")
-        if isinstance(text, list):
-            text = "".join(p.get("text", "") for p in text if isinstance(p, dict) and p.get("type") == "text")
-        tail = text.strip()[-48:] if isinstance(text, str) else ""
-        if not tail:
-            return None
-        for ctx, r in reversed(written):   # only the template's turn markers may follow it
-            at = ctx.rfind(tail)
-            if at >= 0 and len(ctx) - at - len(tail) <= 80:
-                return r
-        return None
+        return digests[-1] if digests else None
 
     def _run_opencc(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
                     declared_only=False, deferred=False, *, raw=False) -> Iterator[tuple[str, object]]:
@@ -9013,9 +9115,14 @@ class Service:
                                         and not detok.pending()):
                                     next_loop_check = n + LOOP_CHECK_EVERY
                                     repeat_coverage = reasoning_repeat_coverage(reasoning_text)
-                                    if repeat_coverage >= LOOP_COVERAGE:
+                                    chain_loop = reasoning_word_chain(reasoning_text)
+                                    if repeat_coverage >= LOOP_COVERAGE or chain_loop:
+                                        loop_rule = "repeat" if repeat_coverage >= LOOP_COVERAGE else "word-chain"
                                         if self.reasoning_loop_recovery == "stop":
-                                            looped = True        # #728: end the reply here, as for a repeated token
+                                            print(f"[strata] repeated reasoning detected at {n} tokens "
+                                                  f"(rule={loop_rule}, coverage={repeat_coverage:.3f}); stopping reply "
+                                                  "(reasoning_loop_recovery)", flush=True)
+                                            looped = True        # #728 / #10001: end the reply here, as for a repeated token
                                             break
                                         if not emb:              # "recover": not for a request with pictures
                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
@@ -9026,6 +9133,9 @@ class Service:
                                             # or one with pictures): close the thinking the way the budget does and let
                                             # the model answer, instead of thinking on in the loop to
                                             # reasoning_budget_tokens or the end of the context.
+                                            print(f"[strata] repeated reasoning detected at {n} tokens "
+                                                  f"(rule={loop_rule}, coverage={repeat_coverage:.3f}); closing thinking "
+                                                  "(reasoning_loop_recovery)", flush=True)
                                             recovery_count += 1
                                             loop_wrap = True
                                             wrap = True
@@ -9116,14 +9226,15 @@ class Service:
                             break
                         if recover_prompt is not None and not cancel.is_set() and n < max_new:
                             recovery_count += 1
-                            # Only the two settings that keep the same words coming are raised (temperature to at
-                            # least 1.0, presence penalty to at least 1.5): a client's top_p and top_k are never
-                            # touched, and its own request dict is copied, not changed.
-                            want = (max(1.0, float((sampling or {}).get("temperature") or 0)),
-                                    max(1.5, float((sampling or {}).get("presence_penalty") or 0)))
-                            if want != tuple(float((sampling or {}).get(k) or 0)
-                                             for k in ("temperature", "presence_penalty")):
-                                sampling = {**(sampling or {}), "temperature": want[0], "presence_penalty": want[1]}
+                            # Only the settings that break the loop are raised (temperature to at least 1.0, and
+                            # presence penalty to at least 1.5 outside Qwen4 — #9197: Qwen4 thinking degrades under
+                            # presence_penalty=1.5): top_p and top_k are never touched, and the request dict is copied.
+                            cur_temp = float((sampling or {}).get("temperature") or 0)
+                            cur_pres = float((sampling or {}).get("presence_penalty") or 0)
+                            want_temp = max(1.0, cur_temp)
+                            want_pres = cur_pres if getattr(self, "family", None) == "qwen4" else max(1.5, cur_pres)
+                            if (want_temp, want_pres) != (cur_temp, cur_pres):
+                                sampling = {**(sampling or {}), "temperature": want_temp, "presence_penalty": want_pres}
                             prompt = recover_prompt
                             with self.status_lock:
                                 st["reasoning_recoveries"] = recovery_count
@@ -9131,7 +9242,7 @@ class Service:
                                 trace["reasoning_recoveries"] = recovery_count
                                 trace["reasoning_repeat_coverage"] = round(repeat_coverage, 3)
                             print(f"[strata] repeated reasoning detected at {n} tokens "
-                                  f"(coverage={repeat_coverage:.3f}); resuming the same output with the low-effort "
+                                  f"(rule={loop_rule}, coverage={repeat_coverage:.3f}); resuming the same output with the low-effort "
                                   "instruction (reasoning_loop_recovery)", flush=True)
                             continue
                         if (not raw and self.inkling and finish == "stop" and not close_retried and not answered and not wrap and not opens
@@ -13448,7 +13559,14 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         svc.config_path = a.config                      # #564: the web page's Settings view
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
-        svc.shared = load_shared_settings(svc.shared_path, hy4=svc.hy4, muse=svc.muse)   # #4933: one unknown key no longer clears the rest
+        svc.shared = load_shared_settings(
+            svc.shared_path,
+            hy4=svc.hy4,
+            qwen4=(getattr(svc, "family", None) == "qwen4"),
+            ling32=getattr(svc, "ling32", False),
+            nemochonk=getattr(svc, "nemochonk", False),
+            muse=svc.muse,
+        )   # #4933/#11077: one unknown key no longer clears the rest; honor loaded model family levels
         if svc.shared:
             print("[strata] other apps use the Chat settings: " +
                   ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)

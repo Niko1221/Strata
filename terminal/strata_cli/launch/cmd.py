@@ -136,6 +136,16 @@ def _disk_free(catalog) -> float | None:
         return None
 
 
+def _vision_tokens(value: str) -> int:
+    try:
+        tokens = int(value)
+        if tokens > 0:
+            return tokens
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("Use a positive number of image tokens, for example 1024.")
+
+
 def _parallel(value: str) -> int:
     try:
         p = int(value)
@@ -182,6 +192,8 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "other families: CPU under 24 GB, GPU from 24 GB); gpu / cpu choose one; off turns pictures off")
     g.add_argument("--vision-mode", type=_choice("a picture device", ("cpu", "gpu")), metavar="cpu|gpu",
                    help="choose where the picture encoder runs (cpu or gpu; alias for --vision cpu|gpu so users on 20 GB+ cards can move NemoChonk vision to GPU anytime)")
+    g.add_argument("--vision-tokens", type=_vision_tokens, metavar="N",
+                   help="maximum image tokens per picture when a separate picture reader is on, e.g. 1024")
     g.add_argument("--parallel", type=_parallel, metavar="N", help="requests answered at the same time, 1 to 64 (Inkling-2-Mini runs up to 64; the Qwen engine keeps 16 on NVIDIA and AMD cards and 8 elsewhere; Hy4-Flash answers one; default: fit to your graphics card; one request at a time with the DFlash2 drafter)")
     g.add_argument("--mtp", type=_choice("a draft layer setting", S.MTP_MODES), metavar="on|off|auto",
                    help="the draft layer that makes answers faster. off starts without it: about 1 GB less graphics memory and less RAM, "
@@ -378,7 +390,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         if catalog is None:
             raise ValueError("The model list is not available in this Terminal; run it from the full Terminal install.")
         from strata_cli.launch import custom
-        found = custom.find(catalog, a.model)                       # one of the person's own builds, by its id or the name they gave it
+        found = custom.find(catalog, a.model, family=a.family)      # one of the person's own builds, by its id or the name they gave it
         if found is not None:
             custom.use_installed(s, found)
         else:
@@ -413,6 +425,8 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         s.vision = a.vision
     if getattr(a, "vision_mode", None) and s.vision not in ("off", "no"):
         s.vision = a.vision_mode
+    if a.vision_tokens is not None:
+        s.vision_tokens = a.vision_tokens
     if a.parallel:
         s.parallel = a.parallel
     if a.mtp:
@@ -484,7 +498,18 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     elif s.api_key:
         s.no_key = False
     if a.set:
-        s.extra = {**s.extra, **S.settings_from_pairs(a.set)}
+        from strata_cli.launch import params as P
+        pairs = S.settings_from_pairs(a.set)
+        known = P.known_flags()
+        for key in pairs:
+            warning = P.check_name(key, known)
+            if warning:
+                notices.append(S.Notice("warn", warning, ""))
+        s.extra = {**s.extra, **pairs}
+    # #11387: refuse --effort medium once the model family is known to be Qwen4 (Muse-Glimmer keeps medium).
+    if getattr(s, "effort", None) == "medium" and str(s.family or a.family or "").lower() in ("qwen4-35b-a3b", "qwen4"):
+        from strata_control import qwen4_family
+        raise ValueError(f"'medium' is not a thinking effort for Qwen4-35B-A3B. Choose one of: {', '.join(qwen4_family.EFFORTS)}.")
     if getattr(a, "vram_reserve_mib", None) is not None:
         s.extra.pop("--vram-reserve-mib", None)
         s.extra["--vram-reserve-mib"] = str(a.vram_reserve_mib)
@@ -722,16 +747,37 @@ def roles_line(s: S.LaunchSettings, catalog) -> str | None:
         return None
 
 
+def _installed_hip_archs() -> tuple[str, ...] | None:
+    """Architectures compiled into the installed Qwen4 or general HIP engine package, or None if unavailable."""
+    try:
+        from strata_control import engine_component as ec, qwen4_family, shape_engine
+        for finder in (lambda: shape_engine.find(qwen4_family.SHAPE, backend="hip", full=False),
+                       lambda: ec.resolve(backend="hip", full=False)):
+            try:
+                found = finder()
+                if found and getattr(found, "hip_archs", None):
+                    return tuple(found.hip_archs)
+            except Exception:                                # noqa: BLE001
+                continue
+    except Exception:                                        # noqa: BLE001
+        pass
+    return None
+
+
 def split_across_card_families(s: S.LaunchSettings, comp) -> "S.Notice | None":
     """An error notice when the cards named for this launch (--gpu with two or more cards, or two or more roles that are on) are AMD cards of different engine families: no single engine
-    package has code for both, so the launch is refused before anything is saved, with the best single card offered. None when it is fine (or the cards are not AMD / not known)."""
+    package has code for both, so the launch is refused before anything is saved, with the best single card offered. None when it is fine (or the cards are not AMD / not known, or the
+    Windows / installed multi-arch HIP package covers all chosen cards, #8244)."""
     if str(comp.engine_vendor or "").lower() != "amd":
         return None
     named = {int(i) for i in (s.gpus or [])} | {int(k) for k, v in (s.gpu_roles or {}).items() if v != "off"}
     if len(named) < 2:
         return None
     from strata_control import qwen4_fit
-    words = qwen4_fit.split_refusal_words([c for c in comp.usable_gpus if int(c.get("index", -1)) in named])
+    is_win = str(getattr(comp, "os", "") or "").lower().startswith("win")
+    built_archs = None if is_win else _installed_hip_archs()
+    words = qwen4_fit.split_refusal_words([c for c in comp.usable_gpus if int(c.get("index", -1)) in named],
+                                          built_archs=built_archs, windows=is_win)
     return S.Notice("error", words[0], words[1]) if words else None
 
 
@@ -1190,7 +1236,7 @@ def run_launch(a: argparse.Namespace) -> int:
             notices.append(S.Notice("warn", backend_note, ""))
         if not machine:
             _interrupted_move_notice()
-        have_choices = bool(a.preset or a.family or a.model or a.model_path or a.context or a.vision or getattr(a, "vision_mode", None) or a.parallel or a.access or a.tune or a.drafting or a.draft_vocab or
+        have_choices = bool(a.preset or a.family or a.model or a.model_path or a.context or a.vision or getattr(a, "vision_mode", None) or a.vision_tokens or a.parallel or a.access or a.tune or a.drafting or a.draft_vocab or
                             getattr(a, "split_engine", None))
         interactive = sys.stdin.isatty() and sys.stdout.isatty() and not a.no_tui and not machine and not a.plan
         plain_questions = False
@@ -1226,6 +1272,10 @@ def run_launch(a: argparse.Namespace) -> int:
         except LaunchError as e:
             return fail(f"{e.text}" + (f" {e.next}" if e.next else ""), e.code)
         s, notes = apply_defaults(s, catalog)
+        # #11387: also refuse --effort medium when default_settings resolved the family to Qwen4.
+        if getattr(s, "effort", None) == "medium" and str(s.family or "").lower() in ("qwen4-35b-a3b", "qwen4"):
+            from strata_control import qwen4_family
+            return fail(f"'medium' is not a thinking effort for Qwen4-35B-A3B. Choose one of: {', '.join(qwen4_family.EFFORTS)}.", 2)
         notes = [*notices, *notes]                           # what the flags themselves said (a --pool-cores list that could not be read, a key beside --no-api-key)
         held = [n for n in notes if n.after_write]           # "A new API key was made": said when the run config holding it has been written, never in the plan or before a refusal
         notes = [n for n in notes if not n.after_write]

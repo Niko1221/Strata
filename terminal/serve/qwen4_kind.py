@@ -438,16 +438,36 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 print(f"[strata] {NO_MTP_NOTE}", flush=True)
         else:
             gguf = qwen4_family.is_gguf_build(build)
-            if gguf or main_conv:                                       # the plain start has --spec 2 (a native pack needs >= 2); with the drafter replace it cleanly without duplicating --spec
+            if gguf or main_conv or "--spec" in args:                   # the plain start has --spec 2 (a native pack needs >= 2); with the drafter replace it cleanly without duplicating --spec
                 args = _without(args, ("--spec", "--spec-long-ctx", "--spec-min-p"))
             spec_k = cfg.get(qwen4_family.MTP_SPEC_CONFIG_KEY)                      # the K the launcher / setup chose for this card (default 3 for GGUF, 2 for main-route tiers)
             if main_conv and spec_k == 2:
                 spec_k = None                                                       # setup writes 2 into every main-route config (the old default): the main route's own depth rule decides (MAIN_SPEC_DEEP)
             min_p = cfg.get(qwen4_family.MTP_MIN_P_CONFIG_KEY)                      # the config's --spec-min-p (gguf_spec_args falls back to 0.5 unless it is a number in [0, 1])
+            # #7970: calibrated --spec-min-p sits between config key and user_args (order: user > calibrated > config key > 0.5)
+            cal_settings = (cfg.get("calibrated") or {}).get("settings") if isinstance(cfg.get("calibrated"), dict) else None
+            cal_min_p_raw = None
+            if isinstance(cal_settings, dict):
+                cal_min_p_raw = cal_settings.get("--spec-min-p")
+            elif isinstance(cal_settings, (list, tuple)):
+                for ci, tok in enumerate(cal_settings):
+                    if str(tok) == "--spec-min-p" and ci + 1 < len(cal_settings):
+                        cal_min_p_raw = cal_settings[ci + 1]
+            if cal_min_p_raw is not None:
+                try:
+                    parsed_cal = float(cal_min_p_raw)
+                except (TypeError, ValueError):
+                    parsed_cal = None
+                if parsed_cal is not None and 0.0 <= parsed_cal <= 1.0:
+                    min_p = parsed_cal
+            mtp_q4 = cfg.get(qwen4_family.MTP_Q4_CONFIG_KEY)                        # the config's --mtp-q4 word (head | proj | all), if any
+            own_hnorm: list[str] = []
             from strata_control import user_args
-            # #7970: preserve explicit user --spec-min-p (just like --spec) instead of overwriting with 0.5
-            for group in user_args.groups(user_args.capture(cfg)):
-                if gguf and group[0] == "--spec" and len(group) == 2 and group[1].isdecimal():
+            captured_groups = user_args.groups(user_args.capture(cfg))
+            # #8238 / #7970: preserve explicit user --spec (on both GGUF and main-route .strata tiers, including typed --spec 2),
+            # --spec-min-p, --mtp-q4, and --mtp-hnorm instead of overwriting with defaults.
+            for group in captured_groups:
+                if group[0] == "--spec" and len(group) == 2 and group[1].isdecimal():
                     spec_k = int(group[1])
                 elif group[0] == "--spec-min-p" and len(group) == 2:
                     try:
@@ -456,7 +476,10 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                         parsed_min_p = None
                     if parsed_min_p is not None and 0.0 <= parsed_min_p <= 1.0:
                         min_p = parsed_min_p
-            mtp_q4 = cfg.get(qwen4_family.MTP_Q4_CONFIG_KEY)                        # the config's --mtp-q4 word (head | proj | all), if any
+                elif group[0] == "--mtp-q4" and len(group) == 2 and group[1] in ("head", "proj", "all"):
+                    mtp_q4 = group[1]
+                elif group[0] == "--mtp-hnorm":
+                    own_hnorm = list(group)
             resolved_exe = _resolve_exe_path(exe, cfg) if main_conv else None
             main_deep = (qwen4_family.main_spec_deep_backend(be, archs=engine_card_archs(cfg) if be == "hip" else None, exe=resolved_exe)
                          if resolved_exe else qwen4_family.main_spec_deep_backend(be, archs=engine_card_archs(cfg) if be == "hip" else None)) if main_conv else None
@@ -464,15 +487,21 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                                                  mac_gguf=bool(gguf) and be == "metal", sycl=bool(gguf) and be == "sycl", main=main_conv,
                                                  min_p=min_p if isinstance(min_p, (int, float)) and not isinstance(min_p, bool) else None, mtp_q4=mtp_q4 if isinstance(mtp_q4, str) else None,
                                                  main_deep=main_deep)
+            if own_hnorm and "--mtp-hnorm" not in args:
+                args += own_hnorm
             # Generic drafting can be off while the Qwen4 GGUF sidecar is on (#8700).
             if gguf and "--batch-mtp" not in args:
-                from strata_control import user_args
                 if "--batch-mtp" in user_args.capture(cfg):
                     args.append("--batch-mtp")
             for flag in ("--mtp-q4", "--mtp-hnorm"):                                    # a person's own value of either (user_args, an earlier config) stays: no second copy of the Intel pair
                 if args.count(flag) > 1:
                     i = len(args) - 1 - args[::-1].index(flag)
                     del args[i:i + 2]
+            # #10931 / #8752: preserve user's own --mtp-draft-vocab (taken out with MTP flags by "drafting": "off"); wins over config subset name and default below (Metal has no such option).
+            if be != "metal" and "--mtp-draft-vocab" not in args:
+                own_vocab = [g for g in captured_groups if g[0] == "--mtp-draft-vocab" and len(g) == 2]
+                if own_vocab:
+                    args += own_vocab[-1]
             if "--mtp-draft-vocab" not in args:
                 from strata_control import drafting                                 # the drafter's token subset, named by the config (qwen4_draft_vocab) or resolved as a DFlash2 start resolves it
                 choice = cfg.get(qwen4_family.MTP_DRAFT_VOCAB_CONFIG_KEY)          # the config's subset name (en | latin | cjk | ...), if any
@@ -950,12 +979,31 @@ EXACT_DEFAULT_NOTE ="this card runs the engine's EXACT form by default ({names})
 
 
 def ram_floor_args(cfg: dict, args: list, *, takes_flag=None, ram_gib: float | None = None, windows: bool | None = None, discrete: bool | None = None) -> list:
-    """`--conversation-cache-min-free-mib N` (N = the RAM kept free, in MiB) for the same start, so the parked conversations never eat into the RAM the system keeps: the engine's own floor is 2560 MiB.
-    Only when the start sets none, and `takes_flag(flag)` (the engine program has the option) does not say no."""
+    """`--conversation-cache-min-free-mib N` for parked conversations so they never eat into system RAM without
+    disabling parking on 32-64 GB Windows PCs (#8357/#8393/#8879):
+    - Windows (with memory guard on): 4096 MiB on >= 48 GB RAM (>= 46.0 GiB reported), 1024 MiB on 32 GB RAM (< 46.0 GiB),
+      leaving `STRATA_RAM_KEEP_GIB` (expert-copy floor) untouched.
+    - Linux opt-in `memory_guard=True`: keeps the `ram_keep_for` GiB floor (> 2560 MiB).
+    Only passed when the start sets none, no `RAM_OWN_FLAGS` are set, and `takes_flag(flag)` does not say no."""
     from strata_control import qwen4_family
     flag = qwen4_family.RAM_KEEP_FLOOR_FLAG
     if flag in [str(a) for a in args or []]:
         return args
+    if not memory_guard_on(cfg, windows=windows, discrete=discrete):
+        return args
+    if any(f in [str(a) for a in args or []] for f in qwen4_family.RAM_OWN_FLAGS):
+        return args
+    win = _is_windows() if windows is None else bool(windows)
+    if win:
+        if ram_gib is None:
+            from strata_control import conversation_cache_size
+            ram_gib = conversation_cache_size.host_ram_mib()[0] / 1024.0
+        if not ram_gib or float(ram_gib) <= 0:
+            return args
+        if takes_flag is not None and takes_flag(flag) is False:
+            return args
+        floor_mib = 4096 if float(ram_gib) >= 46.0 else 1024
+        return [*args, flag, str(floor_mib)]
     keep = ram_keep_for(cfg, args, ram_gib=ram_gib, windows=windows, discrete=discrete)
     if keep <= 0 or keep * 1024 <= 2560:
         return args

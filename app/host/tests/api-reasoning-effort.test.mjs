@@ -83,12 +83,16 @@ test('the explicit Strata connection keeps all Qwen4 efforts on the wire and in 
   assert.equal(connectionReasoningEfforts(f.connection, model).max, 'xhigh');
   const opts = { models: [{ ...model, reasoning: true }] };
   const automatic = await fixture(t, opts);
-  await automatic.service.stream({ selection: automatic.selection, message: 'Test', thinking: 'Max', onFrame: () => {} });
-  assert.equal(automatic.mock.requests.at(-1).body.reasoning_effort, 'high');
-  assert.equal(Object.hasOwn(automatic.mock.requests.at(-1).body, 'chat_template_kwargs'), false);
+  for (const [thinking, effort] of [['Off', 'none'], ['Low', 'low'], ['High', 'high'], ['Max', 'xhigh'], ['X-High', 'xhigh']]) {
+    await automatic.service.stream({ selection: automatic.selection, message: 'Test', thinking, onFrame: () => {} });
+    assert.equal(automatic.mock.requests.at(-1).body.reasoning_effort, effort);
+    assert.equal(Object.hasOwn(automatic.mock.requests.at(-1).body, 'chat_template_kwargs'), false);
+  }
   const responses = await fixture(t, { ...opts, protocol: 'openai-responses' });
-  await responses.service.stream({ selection: responses.selection, message: 'Test', thinking: 'X-High', onFrame: () => {} });
-  assert.equal(Object.hasOwn(responses.mock.requests.at(-1).body, 'reasoning'), false);
+  for (const [thinking, effort] of [['Off', 'none'], ['High', 'high'], ['Max', 'xhigh'], ['X-High', 'xhigh']]) {
+    await responses.service.stream({ selection: responses.selection, message: 'Test', thinking, onFrame: () => {} });
+    assert.deepEqual(responses.mock.requests.at(-1).body.reasoning, { effort });
+  }
   const disabled = await fixture(t, { models: [{ ...model, reasoning: false }], reasoningFormat: 'strata' });
   await disabled.service.stream({ selection: disabled.selection, message: 'Test', thinking: 'X-High', onFrame: () => {} });
   assert.equal(Object.hasOwn(disabled.mock.requests.at(-1).body, 'chat_template_kwargs'), false);
@@ -102,11 +106,13 @@ test('host-owned probe support is used only when the saved answer is unknown',as
   assert.equal(f.mock.requests.at(-1).body.reasoning_effort,reasoning===false?undefined:'low');
  }
 });
-test('Responses and Anthropic retain their existing payloads even for reasoning models',async t=>{
- for(const protocol of ['openai-responses','anthropic']){
-  const f=await fixture(t,{protocol});await f.service.stream({selection:f.selection,message:'Test',onFrame:()=>{}});const before=f.mock.requests.at(-1).body;
-  await f.service.stream({selection:f.selection,message:'Test',thinking:'Max',thinkingBudget:1234,onFrame:()=>{}});assert.deepEqual(f.mock.requests.at(-1).body,before);
- }
+test('Responses sends reasoning effort for reasoning models while Anthropic retains its existing payload',async t=>{
+ const resp=await fixture(t,{protocol:'openai-responses'});
+ await resp.service.stream({selection:resp.selection,message:'Test',thinking:'Max',thinkingBudget:1234,onFrame:()=>{}});
+ assert.deepEqual(resp.mock.requests.at(-1).body.reasoning,{effort:'high'});
+ const anth=await fixture(t,{protocol:'anthropic'});
+ await anth.service.stream({selection:anth.selection,message:'Test',onFrame:()=>{}});const before=anth.mock.requests.at(-1).body;
+ await anth.service.stream({selection:anth.selection,message:'Test',thinking:'Max',thinkingBudget:1234,onFrame:()=>{}});assert.deepEqual(anth.mock.requests.at(-1).body,before);
 });
 async function freePort(){const s=createServer();await new Promise(r=>s.listen(0,'127.0.0.1',r));const p=s.address().port;await new Promise(r=>s.close(r));return p;}
 test('host forwards incoming composer choices using saved and probed support without trusting client capabilities',{timeout:30000},async t=>{

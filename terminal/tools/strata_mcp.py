@@ -1262,16 +1262,17 @@ class Strata:
         from strata_control import qwen4_family, qwen4_fit
         if qwen4_family.is_gguf_build(model):           # Unsloth's GGUF builds (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS): two shards (the second holds the PLE table), the picture reader and the drafter; a file with no pin is an estimate
             S = self.setup_module()
+            # #11059: exclude SSD-streamed PLE table bytes from RAM+VRAM footprint_gb (expose separately as ple_gb, matching hy4 engram_gb)
             return {"about": qwen4_family.build_about(model, "metal") if sys.platform == "darwin" else d["models"][model]["about"], "download_gb": round(S.qwen4_gguf_download_gb(qwen4_family.DEFAULT_VISION, qwen4_family.DEFAULT_MTP, build=model), 1), "ram_gb": d["models"][model]["ram_gb"],
                     "arena_gb": round(qwen4_fit.gguf_trunk_bytes(model) / 1e9, 1), "vision": qwen4_family.DEFAULT_VISION, "engine": None, "families": (family,), "context_fit": None, "qwen4": True,
-                    "footprint_gb": round((qwen4_fit.gguf_trunk_bytes(model) + qwen4_fit.gguf_ple_bytes(model)) / 1e9, 1), "format": "gguf", "label": qwen4_family.gguf_title(model)}
+                    "footprint_gb": round(qwen4_fit.gguf_trunk_bytes(model) / 1e9, 1), "ple_gb": round(qwen4_fit.gguf_ple_bytes(model) / 1e9, 1), "format": "gguf", "label": qwen4_family.gguf_title(model)}
         be4 = "metal" if sys.platform == "darwin" else (getattr(self, "_q4_row_backend", None) if getattr(self, "_q4_row_backend", None) in ("sycl", "hip") else None)         # the engine this computer runs: a Mac reads pictures and runs the draft layer on every tier, the standalone host does not yet; an Intel Arc PC's rows are judged on the SYCL engine (strata-q4-lite reads pictures itself, with `--vision <file>`: asking the CUDA default said "not available for this model yet" on a PC with no engine installed)
         vis4, mtp4 = qwen4_family.DEFAULT_VISION and qwen4_family.vision_ready(model, be4), qwen4_family.DEFAULT_MTP and qwen4_family.mtp_ready(model, be4)      # a .strata build: no Vision shard or MTP sidecar where the engine takes none
         names = qwen4_family.files_of(model, vision=vis4, mtp=mtp4, ple=qwen4_family.DEFAULT_PLE)
-        foot = round(qwen4_fit.vram_need_gib(model) * qwen4_fit.GIB_TO_GB + qwen4_fit.PLE_BYTES["Q4"] / 1e9, 1)
+        foot = round(qwen4_fit.vram_need_gib(model) * qwen4_fit.GIB_TO_GB, 1)
         return {"about": d["models"][model]["about"], "download_gb": round(sum((qwen4_family.size_of(n) or 0) for n in names) / 1e9, 1), "ram_gb": d["models"][model]["ram_gb"],
                 "arena_gb": round(qwen4_fit.BUILD_BYTES[model] / 1e9, 1), "vision": vis4, "engine": None, "families": (family,), "context_fit": None, "qwen4": True,
-                "footprint_gb": foot}
+                "footprint_gb": foot, "ple_gb": round(qwen4_fit.PLE_BYTES["Q4"] / 1e9, 1)}
 
     def hy4_size(self, family, model) -> dict | None:
         """One build of Hy4.1-Flash (AngelSlim GGUF) or read-only legacy Hy4.0 (.strata) as a model-table row."""
@@ -3610,6 +3611,8 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
                      "description": "one GPU, as nvidia-smi numbers them (default: the one with the most VRAM)"},
              "gpus": {"type": "string", "pattern": GPUS_PATTERN, "maxLength": 40,
                       "description": "several GPUs sharing the model: '0,2' or 'all' (experimental)"},
+             "gpu_roles": {"type": "string", "maxLength": 200,
+                           "description": "a role for each GPU: main, helper or off, e.g. '1=main,0=helper' (mutually exclusive with gpu/gpus)"},
              "backend": {"type": "string", "enum": ["auto", "cuda", "hip", "sycl"],
                          "description": "auto (default), cuda = NVIDIA, hip = AMD on Linux (experimental), sycl = Intel Arc on Linux "
                                         "(experimental; the model's files must already be on this computer: gguf_dir)"},
@@ -3792,8 +3795,8 @@ class Tools:
                     f"; recommended for this PC: {rec['title']}, {rec['context'] // 1024}K context"
                     if rec.get("model") else f"; no model fits this PC: {rec['why']}"),
                 "families": s.model_table(hw), "contexts": contexts,
-                "context_note": "longer contexts need more VRAM (fewer experts fit on the GPU); past 262144 setup adds "
-                                "rope scaling (experimental)",
+                "context_note": "longer contexts need more VRAM (fewer experts fit on the GPU); for Qwen3.8-Flash-Next past 262144 setup adds "
+                                "rope scaling (experimental) — Qwen4-35B-A3B is trained natively to 1M context",
                 "recommendation": rec, "source": src,
                 "this_pc": {"ram_gb": hw.get("ram_gb"),
                             "gpus": [{k: g.get(k) for k in ("index", "name", "vram_gb", "usable", "vendor")}
@@ -3898,7 +3901,7 @@ class Tools:
     def strata_install(self, family=None, model=None, context=None, vision=None, kv=None, gpu=None, gpus=None,
                        backend=None, low_ram=None, port=None, data_dir=None, confirm=False, cancel=False,
                        gguf_dir=None, drafter=None, mtp=None, custom_label=None, tier=None, ple=None, effort=None, loop=None,
-                       gguf_files=None, prepared_beside=None, progress_only=False) -> dict:
+                       gguf_files=None, prepared_beside=None, progress_only=False, gpu_roles=None) -> dict:
         s = self.s
         asked = time.monotonic()                         # when this call came in (before it waits for the lock)
         asked_seq = next(_INSTALL_SEQ)
@@ -3942,7 +3945,7 @@ class Tools:
             if progress_only and not job and not confirm:      # the app's progress poll with no install job at all: there is NO plan to show (the call used to fall through to the default model's plan and the app waited for ever)
                 return {"summary": "no install is running", "running": False, "not_running": True,
                         "next": "call strata_install with the family and model to get a plan, then again with confirm=true"}
-            given = [x for x in (family, model, context, vision, kv, gpu, gpus, backend, low_ram, port, data_dir)
+            given = [x for x in (family, model, context, vision, kv, gpu, gpus, gpu_roles, backend, low_ram, port, data_dir)
                      if x is not None]
             if job and not given and not confirm:
                 return {"summary": ("Stopped. What came in is kept." if job["result"] == "stopped" else f"the last install {job['result']}" + (f": {job['error']}" if job.get("error") else "")),
@@ -3951,7 +3954,7 @@ class Tools:
                                 "fix the problem above and call strata_install again with confirm=true (finished "
                                 "steps are skipped)"}
             plan, args = self.install_plan(family, model, context, vision, kv, gpu, gpus, backend, low_ram, port,
-                                           data_dir, gguf_dir, drafter, mtp, custom_label, tier, ple, effort, loop, gguf_files, prepared_beside)
+                                           data_dir, gguf_dir, drafter, mtp, custom_label, tier, ple, effort, loop, gguf_files, prepared_beside, gpu_roles=gpu_roles)
             tracked = s.tracked_server()
             if tracked and not tracked.get("ended"):
                 raise ToolError("Strata is running (started by strata_start): stop it first with strata_stop - setup "
@@ -3965,10 +3968,12 @@ class Tools:
                 raise ToolError(plan["disk_short"])
             return self.launch_install(plan, args)
 
-    def install_plan(self, family, model, context, vision, kv, gpu, gpus, backend, low_ram, port, data_dir, gguf_dir=None, drafter=None, mtp=None, custom_label=None, tier=None, ple=None, effort=None, loop=None, gguf_files=None, prepared_beside=None):
+    def install_plan(self, family, model, context, vision, kv, gpu, gpus, backend, low_ram, port, data_dir, gguf_dir=None, drafter=None, mtp=None, custom_label=None, tier=None, ple=None, effort=None, loop=None, gguf_files=None, prepared_beside=None, gpu_roles=None):
         s = self.s
         models, families, contexts, _src = s.tables()
         context_asked = context is not None
+        if gpu_roles is not None and (gpu is not None or gpus is not None):
+            raise ToolError("give gpu_roles or gpu/gpus, not both")
         if gpu is not None and gpus is not None:
             raise ToolError("give gpu (one card) or gpus (several), not both")
         if sys.version_info < (3, 10) or (WIN and sys.maxsize <= 2**32):
@@ -4003,7 +4008,7 @@ class Tools:
                 from strata_control import glimmer_family
                 if not glimmer_family.backend_shipped("metal", "macos-arm64"):
                     raise ToolError(f"{families[family]['title']} {model}: {glimmer_family.not_shipped_words('metal')}")
-            gpu = gpus = kv = low_ram = None
+            gpu = gpus = gpu_roles = kv = low_ram = None
             if md.get("hy4"):
                 from strata_control import hy4_family
                 context = context or hy4_family.DEFAULT_CONTEXT
@@ -4158,10 +4163,10 @@ class Tools:
         if family in ("qwen", "coder"):
             args += ["--experimental-speed-projection", "off"]
         own = bool(s.own_families().get(family))
-        for flag, v in (("--kv", kv), ("--gpu", gpu), ("--gpus", gpus), ("--low-ram", low_ram), ("--port", port),
+        for flag, v in (("--kv", kv), ("--gpu", gpu), ("--gpus", gpus), ("--gpu-roles", gpu_roles), ("--low-ram", low_ram), ("--port", port),
                         ("--data-dir", str(target) if data_dir else None),
                         ("--models-dir", str(qwen4_base) if qwen4_base else None)):
-            if own and flag in ("--kv", "--low-ram") and not ((md.get("gguf") or md.get("glimmer")) and flag == "--kv"):      # Flash-Next settings: Qwen3.6's engine path does not use them (setup would warn)
+            if own and flag in ("--kv", "--low-ram") and not ((md.get("gguf") or md.get("glimmer") or md.get("qwen4")) and flag == "--kv"):      # Flash-Next settings: Qwen3.6's engine path does not use them (setup would warn)
                 continue
             if v is not None:
                 args += [flag, str(v)]

@@ -57,7 +57,7 @@ If RAM is short, setup can read experts from the SSD instead ([below](#will-it-f
 
 ## Qwen4-35B-A3B
 
-[Qwen4-35B-A3B](docs/QWEN4_35B.md) runs on the unified `strata` engine (`q4_lite` package shape) on NVIDIA (CUDA), AMD (HIP),
+[Qwen4-35B-A3B](QWEN4_35B.md) runs on the unified `strata` engine (`q4_lite` package shape) on NVIDIA (CUDA), AMD (HIP),
 Intel Arc (SYCL), and Apple Silicon (Metal). It reads pictures (1,024 tokens default) and drafts with its built-in MTP block or DFlash2.
 
 **ISTA-DASLab GSQ-RCO K builds (recommended GGUF)**

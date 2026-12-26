@@ -400,6 +400,14 @@ that reads this line must accept `ms/window = adapt wait` for a serial run.
 When the start stops with "the draft head does not fit" (a 12 GB card with a long context), the engine says how much it needs
 and which smaller subset fits. Setup suggests `--draft-vocab en` on cards under 14 GB and does not set it.
 
+**A CUDA Qwen4 run without speculation.** For a copied direct-serve config, set `"drafting": "off"` and
+`"qwen4_mtp_mode": "off"`. Keep the existing supported `--spec` value in `args`. Native IQ packs require
+`--spec T` with `T >= 2` even with no drafter. Use `--suffix-draft 0 --lookup-max-t 0 --lookup-chain 0`:
+`--suffix-draft 0` stops ordinary suffix lookup, `--lookup-max-t 0` turns off extended lookup windows,
+and `--lookup-chain 0` keeps lookup chaining off. Check the startup command for these settings and the
+absence of `--draft` and `--mtp`. If the response includes `timings.draft_n` and
+`timings.draft_n_accepted`, both should be zero.
+
 **Reproducible output.** With the IQ models the CPU rounds one-token expert groups and multi-token groups differently, so the
 same prompt at temperature 0 can end in a different, equally good answer when drafting, cache state or a resumed conversation
 differ. `STRATA_IQ_MT_MIN=1` uses the multi-token kernels for every group, so the answer no longer depends on drafting (IQ3_S
@@ -583,7 +591,7 @@ applies at the next start. Network, key, MCP and program keys are not editable t
 | `think_eos_ban` | off | Reactively recovers when a turn hits a stop token (`<|im_end|>`, `<|endoftext|>`) mid-thinking with no answer and no pending tool call (#5839, #9245): steps one token with all valid stop-token IDs banned (`logit_bias: -100`, up to 16 times per reply) and resumes the turn unbiased. Normal turns stay single-pass with no bias and no extra prefill. Applies on engines reporting `logit_bias=1` (CUDA, HIP, Metal, single-slot and `--batch`, with or without drafting); no-op otherwise. |
 | `reasoning_loop_recovery` | off | `"stop"` ends, `"recover"` (or `true`) restarts once, a reply whose reasoning repeats whole passages. Checked every 512 output tokens. It can mistake repeated useful code for a loop, so keep the answer quality alongside the completion rate when testing it (#728). |
 | `repeat_stop_tokens` | `256` | A reply that repeats one token this many times in a row ends as `"length"`. `0` turns it off. |
-| `effort_position` | `"start"` | `"end"` puts a `low` or `medium` effort in a short system turn right before the answer, so a request that only changes the effort reuses the conversation cache. How well the model follows a level in that place is not measured. |
+| `effort_position` | `"start"` | `"end"` puts a `low` or `medium` effort in a short system turn right before the answer, so a request that only changes the effort reuses the conversation cache. How well the model follows a level in that place is not measured. For Qwen4 GGUF, also put `"STRATA_Q4_TAIL_EFFORT": "1"` in the run config's `env`. This moves `low`, `high` and `xhigh` to the end of text histories of at least 8,192 characters including tool definitions. Short prompts, pictures, continuing an assistant message and `off` keep the original format. Switching to or from `off` can still cause a full read. Moving the level can change answers or how much the model thinks. Remove the key to turn it off. |
 | `anthropic_thinking` | as the template | `"on_request"` renders a `/v1/messages` request that asks for no thinking without thinking, as Anthropic does. Claude Code's short helper calls need it. |
 | `tool_call_recovery` | on (since 0.2.8; off in 0.2.7 and before) | Also reads a declared tool's call written as `<parameter=NAME>`, as JSON inside `<tool_call>`, as a `<function=NAME>` block without `<tool_call>`, or as a second call inside one `<tool_call>`. On 1,462 agent turns 98.3% read as intended with it and 92.9% without; the 49 specimens of the test corpus read the same with it on or off. Only a declared tool's call is ever recovered; anything else stays text. `"tool_call_recovery": false` turns it off. |
 | `undeclared_tool_calls` | `"text"` | A well-formed call of a tool the request did not declare stays the text the model wrote, with `strata_rejected_tool_calls` beside it (the default, as since 0.2.2). `"call"` returns it as a tool call instead, for a client with its own policy for unknown names: it can answer the model with the tool names it has and ask again, which a call kept as text never lets it do. The environment variable `STRATA_UNDECLARED_TOOL_CALLS` sets the same; the config wins. Only a call the parser reads as a whole call is returned; prose and quoted examples stay text (#4622). |
@@ -1230,6 +1238,15 @@ every turn, is encoded once.
 On an NVIDIA card under 24 GB the CPU encoder is the default, because the GPU encoder takes ~850 expert slots of a 16 GB card's ~4,500
 (about 5% of decode). `--vision gpu` is kept with a note.
 
+**Fused attention on NVIDIA (opt-in).** With `"env": {"STRATA_VIT_FA": "1"}` in this section, the GPU encoder computes its
+attention in one kernel instead of the cuBLAS products and needs no VRAM for the attention scores. It needs a card with compute
+capability 7.5 or newer and an encoder built with code for it: the released cuda12 and cuda13 packages carry it for RTX 20, 30,
+40 and 50 cards, the cuda12 package also for the A100 and as PTX for the H100 (an RTX 2080 Ti and an RTX 3090 ran it so far). On
+Turing (RTX 20), it accumulates two FP16 K=8 matrix operations in place of Ampere's K=16 operation. It rounds in other places
+than the cuBLAS path, so its results are close to the default's, not bit for bit the same. On an unsupported card or build, or
+with a head size greater than 96 or not a multiple of 8, the encoder prints one line and keeps the cuBLAS path. Unset or `0`,
+nothing changes.
+
 ### Sending a picture
 
 Terminal chat: type `/image <path>`, press Enter, then type your question. OpenAI API: an `image_url` part (a `data:` URL, an
@@ -1545,11 +1562,16 @@ that the OS places.
 
 `--pool-cores LIST` (or `STRATA_POOL_CORES=LIST`, `"pool_cores": "2,4,6,8"` in the config, or `strata launch --pool-cores 2,4,6,8`)
 pins the workers to exactly these logical processors, in this order. Use it to leave cores for other programs, use one chiplet
-or test a layout. The list is numbers, ranges and `first-last:step` (`0,2,4,6`, `2-14:2`), as Task Manager and `lscpu` show them.
+or test a layout. On a dual-CCD Ryzen CPU with 3D V-Cache on one chiplet (for example a Ryzen 9 9950X3D), try `--pool-cores 2-14:2`
+to keep the workers on the cached chiplet (#9432). The list is numbers, ranges and `first-last:step` (`0,2,4,6`, `2-14:2`), as Task Manager and `lscpu` show them.
 The worker count is the length of the list; `--pool-workers N` takes the first N entries. Nothing is refused. The engine warns
 when two entries are the hardware threads of one core, when an entry is the host thread's processor, and when one is not a
 processor the process may use (it is left out). The option moves threads only and never changes a result. The Qwen3.6 engine
 (`strata-q36`) keeps its own `--pool-workers` and default placement.
+
+`STRATA_POOL_SPIN_US=N` sets how long an idle CPU worker spins before going to sleep (microseconds; default `200`, which keeps
+unused cores cool between decode rounds while preserving wake-up latency). Set `STRATA_POOL_SPIN_US=0` to sleep immediately
+between rounds or `20000` for the older 20 ms busy-spin behavior (#7698).
 
 ### Other threads (`--aux-cpus`, Linux, off by default)
 

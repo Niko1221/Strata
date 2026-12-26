@@ -2635,11 +2635,11 @@ def start_gpus(text):
     if not text:
         return None
     found = gpus()
-    if str(text).strip().lower() == "all" and not WIN and not together_ok(found):
+    if str(text).strip().lower() == "all" and not together_ok(found):
         amd = amd_gpus()
         if len([g for g in amd if amd_problem(g) is None]) >= 2:
             return [g["index"] for g in amd_parse_gpus("all", amd)]
-    if not found and not WIN:                          # #1594: no NVIDIA card, AMD ones: "1,0" names those, as setup lists them
+    if not found:                                      # #1594/#8244: no NVIDIA card, AMD ones (Linux and Windows): "1,0" names those, as setup lists them
         amd = amd_gpus()
         if amd:
             return [g["index"] for g in amd_parse_gpus(text, amd)]
@@ -5968,8 +5968,8 @@ def engine_env(eng: Path) -> dict:
 
 def hip_probe_path() -> Path:
     """Where the installed engine's `strata-device` is: engine/ beside setup.py (a checkout), else the HIP engine package in the
-    component folder (the app and `strata update` keep it there, #3418: with only engine/ looked at, the app numbered the cards in
-    display-adapter order and an iGPU on HIP ordinal 0 made "GPU 0" the wrong card)."""
+    component folder (the app and `strata update` keep it there, #3418), else the installed Qwen4 shape engine package (#8627:
+    Windows Qwen4-only installs carry strata-device.exe there too)."""
     name = "strata-device.exe" if WIN else "strata-device"
     own = ROOT / "engine" / name
     if own.exists():
@@ -5977,9 +5977,20 @@ def hip_probe_path() -> Path:
     try:
         from strata_control import engine_component as EC
         found = EC.resolve(backend="hip", full=False)
-        return Path(found.root) / name
+        cand = Path(found.root) / name
+        if cand.exists():
+            return cand
+    except Exception:                                  # noqa: BLE001 - no general component: try shape engine below
+        pass
+    try:
+        from strata_control import qwen4_family as _q4f, shape_engine as _se
+        found = _se.find(_q4f.SHAPE, backend="hip", full=False)
+        cand = Path(found.root) / name
+        if cand.exists():
+            return cand
     except Exception:                                  # noqa: BLE001 - no component, a damaged one: the old answer
-        return own
+        pass
+    return own
 
 
 def hip_devices(probe: Path | None = None, text: str | None = None) -> list[dict] | None:
@@ -8336,8 +8347,10 @@ def write_config(path: Path, cfg: dict):
 # "sampling" or "mcp_servers" block, "allowed_hosts", "cors_origins", "open_browser" - and is kept when setup runs again
 # "args_written" (strata_control/user_args.py) is setup's own; "user_args" is not in SETUP_KEYS on purpose: carry_over keeps it,
 # then applies the person's options over the generated ones
+# #8011/#10912: card keys form one block in carry_over so stale gpu_roles/gpu_order/gpu_cards/gpu_none/hip_ordinal never clash with newly written gpu
 SETUP_KEYS = frozenset({"exe", "args", "cwd", "tokenizer", "model_name", "log", "lib_dirs", "port", "backend", "env",
-                        "gpu", "gpus_asked", "gpus_by", "layer_split", "host", "api_key", "draft_vocab", "vision", "args_written", "ui_budget_work_gib", "shape_title", "state_epoch"})
+                        "gpu", "gpus_asked", "gpus_by", "gpu_roles", "gpu_order", "gpu_cards", "gpu_none", "hip_ordinal",
+                        "layer_split", "host", "api_key", "draft_vocab", "vision", "args_written", "ui_budget_work_gib", "shape_title", "state_epoch"})
 SETUP_ENV = frozenset({"STRATA_HIPBLASLT_TUNING", "STRATA_ROCBLAS_TUNING", "STRATA_RESIDENT_PIN", "STRATA_NO_ARENA_THP", "STRATA_MMQ_KQ", "STRATA_HC_Q8",
                        "STRATA_ROUTE_TAIL_SKIP"}) | frozenset(GFX1103_SWITCHES) | frozenset(GFX1150_SWITCHES) | frozenset(RETIRED_SWITCHES)   # the "env" entries setup writes (the gfx1103 switches are setup's too: a re-run refreshes them, they do not linger)
 # 0.1.44 added these three, written for Unsloth's files only (unsloth_default_env).  In any other model's config they are the
@@ -8839,6 +8852,22 @@ def calibration_targets(have: list, model: str | None, family: str | None) -> li
         if (not model or ch["model"] == model) and (not family or ch["family"] == family):
             out.append(c)
     return out
+
+
+def calibration_failure(have: list, model: str | None, family: str | None) -> tuple[str, str]:
+    """Why `calibration_targets` returned nothing for installed configs `have`."""
+    choices = [choices_from_config(c) for c in have]
+    names = ", ".join(sorted({ch["model"] or c.stem for c, ch in zip(have, choices)}))
+    if not (model or family):
+        return (f"--calibrate only tunes Flash-Next models (installed: {names})",
+                "other model families and custom builds do not use --calibrate")
+    matched = any((not model or ch["model"] == model) and (not family or ch["family"] == family)
+                  for ch in choices)
+    if matched:
+        return (f"--calibrate: {model or family} does not use Flash-Next calibration",
+                "--calibrate only tunes official Flash-Next models")
+    return (f"--calibrate: {model or family} is not installed (installed: {names})",
+            "calibrate an installed model, or set this one up first without --calibrate")
 
 
 def find_in(roots: list, rel: str):
@@ -9625,8 +9654,8 @@ def refresh_untouched_config(cfg_path: Path, cfg: dict, a=None) -> bool:
     return isinstance(updated, dict) and not state_epoch.is_stale(updated)
 
 
-def _probe_strata_health(port: int, timeout: float = 0.35) -> bool:
-    """Return True if a Strata server is actively answering `/health` on `127.0.0.1:<port>`."""
+def _probe_strata_health_info(port: int, timeout: float = 0.35) -> dict | None:
+    """Return parsed `/health` dict if a Strata server is actively answering on `127.0.0.1:<port>`, else None."""
     conn = None
     try:
         conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=timeout)
@@ -9634,25 +9663,113 @@ def _probe_strata_health(port: int, timeout: float = 0.35) -> bool:
         resp = conn.getresponse()
         body = resp.read(4096)
         if resp.status not in (200, 503):
-            return False
-        text = body.decode("utf-8", errors="replace").lower()
-        if "strata" in (resp.getheader("Server") or "").lower():
-            return True
+            return None
+        text = body.decode("utf-8", errors="replace")
+        is_strata = "strata" in (resp.getheader("Server") or "").lower()
         try:
             data = json.loads(text)
-            if isinstance(data, dict) and any(k in data for k in ("status", "model", "engine", "slots", "version")):
-                return True
+            if isinstance(data, dict) and (is_strata or any(k in data for k in ("status", "model", "engine", "slots", "version"))):
+                return data
         except ValueError:
             pass
-        return False
+        return {"service": "strata"} if is_strata else None
     except OSError:
-        return False
+        return None
     finally:
         if conn is not None:
             try:
                 conn.close()
             except OSError:
                 pass
+
+
+def _probe_strata_health(port: int, timeout: float = 0.35) -> bool:
+    """Return True if a Strata server is actively answering `/health` on `127.0.0.1:<port>`."""
+    return _probe_strata_health_info(port, timeout=timeout) is not None
+
+
+def _live_strata_models(have: list | None = None) -> list[str]:
+    """Model names currently served by local Strata server(s) on this PC (empty when none is running)."""
+    ports = live_local_servers(have or [])
+    if not ports and not have:
+        if _probe_strata_health(8080):
+            ports = [8080]
+    models: list[str] = []
+    for port in ports:
+        info = _probe_strata_health_info(port)
+        if not info:
+            continue
+        if info.get("loaded") is False:
+            continue
+        name = str(info.get("model") or info.get("family") or "Strata").strip()
+        if name and name not in models:
+            models.append(name)
+    return models
+
+
+def _is_strata_gpu_process(process_name: str) -> bool:
+    """True when an `nvidia-smi` compute-apps process name belongs to a Strata engine or vision binary."""
+    stem = Path(str(process_name or "").replace("\\", "/")).stem.lower()
+    return stem == "strata" or stem.startswith("strata-")
+
+
+def credit_running_strata_vram(found: list[dict], have: list | None = None, *, running_models: list[str] | None = None) -> dict[int, float]:
+    """#8003: do not count Strata's own running model as foreign VRAM when sizing a new install.
+    Adds only Strata engine VRAM back to `free_gb` (capped at `vram_gb`) so foreign programs still count,
+    and prints one note per running model. Returns `{gpu_index: credited_gb}`."""
+    if not found:
+        return {}
+    need_check = any(
+        isinstance(g, dict) and not g.get("uma") and isinstance(g.get("free_gb"), (int, float))
+        and float(g.get("vram_gb") or 0.0) - float(g["free_gb"]) >= 0.5
+        for g in found
+    )
+    if not need_check:
+        return {}
+    models = list(running_models) if running_models is not None else _live_strata_models(have)
+    if not models:
+        return {}
+    uuid_text = out(["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"])
+    uuid_to_idx: dict[str, int] = {}
+    for line in uuid_text.strip().splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) >= 2 and parts[0].isdigit():
+            uuid_to_idx[parts[1]] = int(parts[0])
+    if not uuid_to_idx:
+        return {}
+    apps_text = out(["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,process_name,used_memory", "--format=csv,noheader,nounits"])
+    own_by_idx: dict[int, float] = {}
+    for line in apps_text.strip().splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) < 4:
+            continue
+        idx = uuid_to_idx.get(parts[0])
+        if idx is None or not _is_strata_gpu_process(parts[2]):
+            continue
+        try:
+            used_mib = float(parts[3])
+        except ValueError:
+            continue
+        if used_mib > 0:
+            own_by_idx[idx] = own_by_idx.get(idx, 0.0) + used_mib / 1024.0
+    if not own_by_idx:
+        return {}
+    credited: dict[int, float] = {}
+    for g in found:
+        if not isinstance(g, dict) or g.get("uma") or g.get("free_gb") is None:
+            continue
+        idx = int(g.get("index", -1))
+        add = own_by_idx.get(idx, 0.0)
+        if add <= 0.0:
+            continue
+        total = float(g.get("vram_gb") or 0.0)
+        g["free_gb"] = min(total, float(g["free_gb"]) + add)
+        g["own_strata_vram_gb"] = add
+        credited[idx] = add
+    if credited:
+        label = ", ".join(models)
+        say(f"  The running model {label} is not counted: it is stopped before this one starts.")
+    return credited
 
 
 def live_local_servers(have: list) -> list[int]:
@@ -10689,7 +10806,7 @@ def intel_control_setup(a) -> int:
     SHAPE_ENGINE.clear()
     if fam.get("shape"):                               # a feed model of its own shape: its own engine component, fetched from the signed feed (strata_control/shape_engine.py)
         SHAPE_ENGINE["shape"], SHAPE_ENGINE["title"] = fam["shape"], fam.get("title")
-        shape_engine_fetch(a)
+        shape_engine_fetch(a, backend="sycl")
     step(2, "preparing the model for this graphics card")
     pack = data / "packs" / tag.lower()
     if not ((pack / "experts.bin").exists() or ((pack / "index.txt").exists() and (pack / "tokenizer" / "vocab.json").exists())):
@@ -10777,29 +10894,31 @@ def control_engine_step(gpu, vision):
     return llama, eng, meta, [], gpu, "none"
 
 
-def shape_engine_fetch(a):
+def shape_engine_fetch(a, *, backend: str | None = None):
     """The engine of the chosen model's shape (SHAPE_ENGINE), fetched through the signed feed (--feed, STRATA_UPDATE_FEED, the remembered feed, or the release's), checked, started
     once and kept (strata_control/shape_engine.py); the Strata engine is not touched. Returns its component (shape_engine.find), or None when there is none and the person said to
     go on without it (STRATA_ALLOW_NO_ENGINE: the model is downloaded and prepared, and set up again later); otherwise it stops with the owner's lines."""
-    from strata_control import engine_component as EC, shape_engine
+    from strata_control import engine_component as EC, shape_engine, updater
     shape, title = SHAPE_ENGINE["shape"], SHAPE_ENGINE.get("title")
     name = shape_engine.shown(shape, title)                          # what a person reads: the model's title (shape_engine.USE_TITLE)
     from strata_cli import update_cmd
     source = update_cmd._feed_source(argparse.Namespace(feed=getattr(a, "feed", None)), EC.components_dir())
+    # #9625/#9627: use the hardware Setup selected, retaining an explicit STRATA_ENGINE_BACKEND override.
+    env = dict(os.environ)
+    if backend and not env.get(EC.ENV_BACKEND):
+        env[EC.ENV_BACKEND] = backend
+    chosen = getattr(a, "gpu", None)
+    if chosen is not None and str(chosen).strip().isdigit():
+        # `--gpu N` names the card the model runs on: on a PC with AMD cards of different families the engine package is the one for THAT card.
+        env["HIP_VISIBLE_DEVICES"] = str(int(chosen))
+    hardware = updater.detect_hardware(environ=env)
     lines: list[str] = []                                            # #7119: what ensure said; the last one is why it stopped
 
     def emit(m):
         lines.append(str(m))
         say("  " + m)
 
-    hardware = None
-    chosen = getattr(a, "gpu", None)
-    if chosen is not None and str(chosen).strip().isdigit():
-        # `--gpu N` names the card the model runs on: on a PC with AMD cards of different families the engine package is the one for THAT card (the package choice follows HIP_VISIBLE_DEVICES, which
-        # the install did not set: `--gpu 1` on a 7900 XT + 6700 XT fetched the RX 7000 package, QA0234 QA34-AMD-d). Only the choice of the package reads it; nothing else in this process changes.
-        from strata_control import updater
-        hardware = updater.detect_hardware({**os.environ, "HIP_VISIBLE_DEVICES": str(int(chosen))})
-    exe = shape_engine.ensure(shape, source, emit=emit, title=title, hardware=hardware)
+    exe = shape_engine.ensure(shape, source, hardware=hardware, emit=emit, title=title)
     if exe is None:
         if os.environ.get("STRATA_ALLOW_NO_ENGINE") == "1":
             warn(shape_engine.WORDS["setup_skip"].format(model=name))
@@ -10815,7 +10934,7 @@ def shape_engine_fetch(a):
             why = f"{why} {hand}".strip()
         fail(shape_engine.WORDS["setup_failed"].format(model=name),
              shape_engine.WORDS["setup_failed_why"].format(why=why) if why else shape_engine.WORDS["setup_failed_hint"])
-    found = shape_engine.find(shape, full=False, title=title)
+    found = shape_engine.find(shape, backend=hardware.get("backend") or "cpu", full=False, title=title)
     ok(shape_engine.WORDS["setup_ok"].format(model=name, version=found.version, folder=found.root))
     return found
 
@@ -10894,7 +11013,7 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     return out_dir
 
 
-def shape_engine_step(a, gpu, vision, *, hip: bool = False, cuda_tk=None):
+def shape_engine_step(a, gpu, vision, *, hip: bool = False, cuda_tk=None, amd=None):
     """Step 4 for a model that runs on the engine of its own shape (a Qwen4 model whose geometry is not Flash-Next's: strata_control/shape_engine.py). That engine is a
     separate component next to the Strata engine (shape_engine_fetch); with `--build` outside CONTROL mode, compiles `strata-hy4` / `strata-inkling` locally (#6588)."""
     shape = SHAPE_ENGINE["shape"]
@@ -10909,10 +11028,21 @@ def shape_engine_step(a, gpu, vision, *, hip: bool = False, cuda_tk=None):
                 meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
                 lib_dirs = cuda_lib_dirs(cuda_tk) if (not hip and not sys.platform == "darwin") else []
                 return llama, eng, meta, lib_dirs, gpu, "none"
-    found = shape_engine_fetch(a)
+    backend = "sycl" if getattr(a, "backend", None) == "sycl" else "hip" if hip else "cuda"
+    found = shape_engine_fetch(a, backend=backend)
     if found is None:
         return llama, home() / "engine", {"version": "99.0.0", "source": "local", "component": "missing"}, [], gpu, "none"
     eng, meta = Path(found.root), {"version": found.version, "backend": found.backend, "source": "local", "shape": shape}
+    # #8627: on Windows AMD, probe the fetched shape package's strata-device.exe to map display-adapter order to the HIP ordinal.
+    if hip and WIN and isinstance(gpu, dict) and gpu.get("driver") != "hip" and amd:
+        probe = eng / "strata-device.exe"
+        if probe.is_file():
+            devs = hip_devices(probe)
+            if devs:
+                matched = hip_match(gpu, amd, devs)
+                if matched is not None and matched["index"] != gpu.get("index"):
+                    ok(f"HIP numbers this card {matched['index']} (display adapter {gpu.get('index')}): saving hip_ordinal={matched['index']}")
+                    gpu = {**gpu, "hip_ordinal": matched["index"], "count": max(int(gpu.get("count") or 1), len(devs))}
     if vision != "none":
         if (eng / VEXE).is_file():
             ok(f"image encoder: {eng / VEXE} (carried by the engine component)")
@@ -10925,7 +11055,7 @@ def engine_step(a, gpu, hip, amd, cuda_tk, vision):
     """Step 4: llama.cpp's sources and the engine (ready-made, or compiled here).  Returns (llama, engine folder, its
     BUILD.json, its library folders, the GPU (AMD on Windows: as the engine sees it), the image-encoder choice)."""
     if SHAPE_ENGINE.get("shape"):
-        return shape_engine_step(a, gpu, vision, hip=hip, cuda_tk=cuda_tk)
+        return shape_engine_step(a, gpu, vision, hip=hip, cuda_tk=cuda_tk, amd=amd)
     if CONTROL:
         return control_engine_step(gpu, vision)
     llama = llama_override()
@@ -12683,10 +12813,19 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
         # kquants exist only as own-folder installs for now; the coordinator: the same for the standard table)
         home_dir = qwen4_strata_folder(a)
         home_dir.mkdir(parents=True, exist_ok=True)
+        # #11305: check for an existing pinned-size PLE table in Strata's family folder under another quant's name before downloading a duplicate copy.
         if not qwen4_gguf_have(a, home_dir / base, size):
-            say(f"  {base} is not in {folder}: it is downloaded into {home_dir} (your folder is not changed).")
-        folder, own, dst = home_dir, False, home_dir / base
-    if qwen4_gguf_have(a, dst, size):
+            reused = qwen4_family.find_reusable_ple_table([home_dir], preferred_name=base)
+            if reused is not None and (size is None or reused.stat().st_size == size):
+                linked = qwen4_family.link_or_use_ple(reused, home_dir / base)
+                ok(f"reusing shared PLE table {reused.name} ({'hard-linked' if linked == home_dir / base else 'in-place'}, 0 extra GB)")
+                folder, own, dst, base = linked.parent, False, linked, linked.name
+            else:
+                say(f"  {base} is not in {folder}: it is downloaded into {home_dir} (your folder is not changed).")
+                folder, own, dst = home_dir, False, home_dir / base
+        else:
+            folder, own, dst = home_dir, False, home_dir / base
+    if qwen4_gguf_have(a if own or role != "mmproj" else None, dst, size):
         ok(f"{base} already downloaded")
         if role == "shard1" and build in qwen4_family.GSQ_BUILDS and not own and sha:
             if not patch:                                           # the draft layer is OFF: nothing is fetched for it; the earlier published file is as good as the new one until it is turned on
@@ -12704,6 +12843,7 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
     else:
         if own:
             fail(f"{dst} is missing", f"put {base} in {folder}, or drop --gguf-dir to download it")
+        acquisition.require(base)                         # before Automatic probes either download source
         urls = qwen4_gguf_urls(role, build)
         urls, mirrors, switch = qwen4_auto_plan(urls, role, build, size, sha=sha)
         if not mirrors and any("modelscope" in u for u in urls) and not earlier:
@@ -12797,7 +12937,7 @@ def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path, build: str | None
         return shard1
     prepared_again(trunk, "qwen4_split_gguf")             # made by an older output of the tool than this Strata accepts (strata_control/prepared_files.py): made again
     split = False
-    if not prepared_files.current(trunk, shard1, "qwen4_split_gguf", args=split_args):        # by what the trunk was made from (size and a digest of the shard's ends), not by two file times (#8476)
+    if not (own_gguf_is_whole(trunk) and prepared_files.current(trunk, shard1, "qwen4_split_gguf", args=split_args)):        # #8043: whole GGUF + current source identity, never reuse a cut-short trunk view
         say("  Preparing the trunk view of the model for the engine (a few minutes, one time) ...")
         run([sys.executable, str(qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the " + (build or qwen4_family.GGUF_BUILD) + " file for the engine", build)), "--gguf", str(shard1), "--out", str(trunk), *split_args])
         prepared_files.stamp(trunk, "qwen4_split_gguf", source=prepared_files.source_identity(shard1, split_args))
@@ -13494,16 +13634,74 @@ def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_di
     return rt if ready else None
 
 
+def qwen4_gguf_local_picture(a, folder: Path, model: str) -> Path | None:
+    """Find a user's reader without creating or changing any files."""
+    return qwen4_family.gguf_local_reader(folder, model, own_file_map(a).get("mmproj"), lambda p, size: _reader_digest(p, size, True))[0]
+
+
+def qwen4_gguf_picture_file(a, folder: Path, own: bool, data: Path, model: str, vision: bool = True) -> Path | None:
+    """Use a local reader or download the pinned one outside the user's model folder."""
+    if own and not vision:
+        return None
+    local, parent = qwen4_family.gguf_local_reader(folder, model, own_file_map(a).get("mmproj"), lambda p, size: _reader_digest(p, size, True)) if own else (None, False)
+    if parent:
+        return local
+    if own and local is None:
+        name, size, _ = qwen4_family.gguf_files(model)["mmproj"]
+        reader_folder = qwen4_family.gguf_reader_folder(data, folder, Path(name).name)
+        if reader_folder is None:
+            raise OSError("no picture reader cache outside the model folder")
+        cached = reader_folder / Path(name).name
+        if cached.is_file() and cached.stat().st_size != size:
+            acquisition.require(cached.name)
+            cached.with_name(cached.name + ".done").unlink(missing_ok=True)
+        reader_folder.mkdir(parents=True, exist_ok=True)
+        return qwen4_gguf_fetch(a, "mmproj", reader_folder, False, model)
+    return qwen4_gguf_fetch(a, "mmproj", folder, own, model)
+
+
+def qwen4_reader_space(a, folder: Path, data: Path, prep: Path, model: str, own: bool, vision: bool):
+    """Remaining reader bytes, destination and whether it shares the preparation volume; no writes."""
+    if not own or not vision or qwen4_gguf_local_picture(a, folder, model) is not None:
+        return 0.0, None, False
+    name, size, _ = qwen4_family.gguf_files(model)["mmproj"]
+    reader_folder = qwen4_family.gguf_reader_folder(data, folder, Path(name).name)
+    if reader_folder is None:
+        return 0.0, None, False
+    reader_file = reader_folder / name.rsplit("/", 1)[-1]
+    if reader_file.is_file() and reader_file.stat().st_size == size and not reader_file.with_name(reader_file.name + ".part").exists():
+        return 0.0, reader_folder, False
+    part = reader_file.with_name(reader_file.name + ".part")
+    need = max(0, size - (part.stat().st_size if part.is_file() else 0)) / 1e9
+    reader_parent = next((p for p in (reader_folder, *reader_folder.parents) if p.exists()), None)
+    prep_parent = next((p for p in (prep, *prep.parents) if p.exists()), None)
+    shared = reader_parent is not None and prep_parent is not None and reader_parent.stat().st_dev == prep_parent.stat().st_dev
+    return need, reader_folder, shared
+
+
+def qwen4_reader_fits(need: float, folder: Path | None, shared: bool, prep_need: float) -> bool:
+    """Reserve room for preparation too when it shares the reader's volume."""
+    if not need or folder is None:
+        return True
+    parent = next((p for p in (folder, *folder.parents) if p.exists()), None)
+    free = free_gb(parent) if parent is not None else None
+    return free is None or free >= need + (prep_need if shared else 0)
+
+
 def qwen4_card_keys(a, gpu, *, multi=None) -> dict:
     """The card keys of a Qwen4 run config, the same for the GGUF builds and the .strata tiers on the main route: the roles of the cards (the Cards
-    step), else `"gpu": [0, 1, ...]` + `"layer_split"` + `"gpus_asked"` when `--gpus` / `multi` names 2+ cards (G1, #8011), else `"gpu": N` + `"gpus_asked"`
-    when the PC has more than one card or the person named one (--gpu N), else none (one card: the engine's own)."""
+    step), else `"gpu": [0, 1, ...]` + `"gpu_order": "as_given"` + `"layer_split"` + `"gpus_asked"` when `--gpus` / `multi` names 2+ cards (G1, #8011),
+    else `"gpu": N` + `"gpus_asked"` (plus `"hip_ordinal"` when Windows HIP order differs from display order, #8627) when the PC has more than one card
+    or the person named one (--gpu N), else none (one card: the engine's own)."""
     if isinstance(getattr(a, "_roles", None), dict):
         from strata_control import gpu_roles as GR
-        rcards = getattr(a, "_roles_cards", None) or [gpu]
+        multi_dicts = [item for item in (multi or ()) if isinstance(item, dict) and "index" in item]
+        rcards = getattr(a, "_roles_cards", None) or (multi_dicts if len(multi_dicts) >= 2 else [gpu])
         out = {**GR.mirror(GR.parse_saved(a._roles) or a._roles, rcards), "gpus_asked": True}
         if isinstance(out.get("gpu"), list) and len(out["gpu"]) > 1:
             out["layer_split"] = getattr(a, "layer_split", None) or "auto"
+        elif (gpu or {}).get("hip_ordinal") is not None and isinstance(out.get("gpu"), int):
+            out["hip_ordinal"] = int(gpu["hip_ordinal"])
         return out
     multi_ids: list[int] = []
     if isinstance(multi, (list, tuple)):
@@ -13518,15 +13716,18 @@ def qwen4_card_keys(a, gpu, *, multi=None) -> dict:
             if part.isdigit():
                 multi_ids.append(int(part))
     if len(multi_ids) > 1:
-        out = {"gpu": multi_ids, "gpus_asked": True}
+        out = {"gpu": multi_ids, "gpu_order": "as_given", "gpus_asked": True}
         out["layer_split"] = str(getattr(a, "layer_split", None) or "auto")
         return out
-    if (gpu or {}).get("count", 1) > 1 or getattr(a, "gpu", None) is not None:
+    if (gpu or {}).get("count", 1) > 1 or getattr(a, "gpu", None) is not None or (gpu or {}).get("hip_ordinal") is not None:
         if not getattr(a, "_card_named", getattr(a, "gpu", None) is not None):
             picked = qwen4_hip_card_for_package(gpu)
             if picked is not None:
                 return picked
-        return {"gpu": gpu["index"], "gpus_asked": True}
+        out = {"gpu": gpu["index"], "gpus_asked": True}
+        if (gpu or {}).get("hip_ordinal") is not None:
+            out["hip_ordinal"] = int(gpu["hip_ordinal"])
+        return out
     return {}
 
 
@@ -13620,7 +13821,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     for w in adv["warnings"]:
         warn(w)
     left = 0.0
-    roles = ["shard1", "mmproj"] if explicit_ple_path is not None else ["shard1", ple_role, "mmproj"]                                        # the drafter is built, not downloaded (qwen4_gguf_mtp_rt); the picture file comes with the model whatever the box says; the PLE table is the one chosen (or an explicit on-disk --ple-gguf, #10702)
+    roles = ["shard1"] + ([] if explicit_ple_path is not None else [ple_role]) + ([] if own else ["mmproj"])  # the drafter is built, not downloaded (qwen4_gguf_mtp_rt); the PLE table is the one chosen (or an explicit on-disk --ple-gguf, #10702); own model's optional reader is stored and checked on the data volume (#8658)
     files = qwen4_family.gguf_files(model)
     mapped_own = own_file_map(a) if own else {}
     main_here = True                                                                # the model's own two shards are already on the disk: a Load / Prepare of an existing model, not a fresh download
@@ -13679,6 +13880,12 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if not use_direct_native and not (prep / qwen4_family.gguf_trunk_view(model)).is_file():
         prep_need += extra_gb                                        # the trunk view (24.1 GB for UD-Q4_K_XL), the pack and the MTP runtime are written at install
         say(f"  The install also writes about {extra_gb:.0f} GB of prepared files to {prep}" + (" (not in your folder)." if prep != folder else " beside the download."))
+    reader_need, reader_folder, shared_volume = qwen4_reader_space(a, folder, data0, prep, model, own, vision)
+    reader_space_ok = qwen4_reader_fits(reader_need, reader_folder, shared_volume, prep_need)
+    if not reader_space_ok:
+        warn(f"not enough free disk space for the picture reader in {reader_folder}; pictures are off. Free space or use --data-dir on a bigger drive")
+    elif shared_volume:
+        prep_need += reader_need
     if prep != folder and prep_need:
         nearest = next((p for p in (prep, *prep.parents) if p.exists()), None)      # the first folder of that path that is there: the same drive
         pfree = free_gb(nearest) if nearest is not None else None
@@ -13754,8 +13961,10 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     mmproj = None
     try:                                                                  # always downloaded with the model (owner): the Read pictures box only decides USE
         with fail_carries_on():
-            mmproj = qwen4_gguf_fetch(a, "mmproj", folder, own, model)
-    except SystemExit:
+            mmproj = qwen4_gguf_picture_file(a, folder, own, data0, model, vision and reader_space_ok)
+    except OSError as e:
+        warn(f"the picture reader could not be fetched ({e}): pictures are off; choose another --data-dir or put the reader beside the model files")
+    except (SystemExit, acquisition.AcquisitionRefused):
         warn("the picture reader could not be fetched: pictures are off (run this again when it can, or put the file in " + str(folder) + ")")
     if not vision:
         mmproj = None                                                     # fetched for later; not used while the person has pictures off
@@ -18203,10 +18412,8 @@ def main() -> int:
                  + " ".join(given) + " ...")
     if have and a.calibrate and not (a.setup or a.check):
         targets = calibration_targets(have, a.model, a.family)
-        if not targets:                                # #2036: --model names a model that is not installed
-            names = ", ".join(sorted({choices_from_config(c)["model"] or c.stem for c in have}))
-            fail(f"--calibrate: {a.model or a.family} is not installed (installed: {names})",
-                 "calibrate an installed model, or set this one up first without --calibrate")
+        if not targets:                                # #2036: --model not installed, or only non-Flash-Next/custom installed
+            fail(*calibration_failure(have, a.model, a.family))
         have = targets
         engine_update_note()
         pick_cfg = have[0]
@@ -18247,6 +18454,7 @@ def main() -> int:
     # ---- 1. the PC
     step(1, "checking your PC")
     found = gpus()
+    credit_running_strata_vram(found, have)
     amd = amd_gpus()
     is_shape_fam = bool(a.family and any(a.family in tbl for tbl in (
         HY4_FAMILIES, INKLING_FAMILIES, LING32_FAMILIES, NEMOCHONK_FAMILIES, QWEN4_FAMILIES, GLIMMER_FAMILIES, DSV41_FAMILIES)))

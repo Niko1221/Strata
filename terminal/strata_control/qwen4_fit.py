@@ -897,7 +897,8 @@ def build_of_model_name(model_name: str | None) -> str | None:
 ENGINE_PICK = (
     {"key": "gtx10", "label": "GTX 10 / P100 (Pascal)", "backend": "cuda", "arch": (60, 61, 62), "cuda": 12, "level": "experimental"},
     {"key": "v100", "label": "V100 (Volta)", "backend": "cuda", "arch": (70, 72), "cuda": 12, "level": "experimental"},
-    {"key": "rtx16_20", "label": "RTX 16 / 20 (Turing)", "backend": "cuda", "arch": (75,), "cuda": 13, "level": "compiled"},
+    #: tested (#11500): RTX 20 / Turing verified across multiple community runs (RTX 2080 Ti, RTX 2060, Tesla T4) on CUDA 13 with BF16 TC defaults.
+    {"key": "rtx16_20", "label": "RTX 16 / 20 (Turing)", "backend": "cuda", "arch": (75,), "cuda": 13, "level": "tested"},
     #: tested (QA0234, 0.2.34): RTX 3090 golden + speed on lin-3 (KQP-TAKE / KQP-DEF-GATE, kd_rtx30; phaseA-tests/notes-kqp-def-gate.md, phaseA-tests/kqp-take/DEFAULTS.md), FASTSET 3090 runs (phaseA-tests/fastset/DEFAULTS.md).
     {"key": "rtx30", "label": "RTX 30 / A-series (Ampere)", "backend": "cuda", "arch": (80, 86, 87), "cuda": 13, "level": "tested"},
     #: tested (QA0234, 0.2.34): FASTSET RTX 4090 Compact / GGUF golden (phaseA-tests/fastset/DEFAULTS.md); QA-LINUX-NV RTX 4090 pass: install, MTP / DFlash2, chat, picture, kill / restart (phaseA-tests/qa0234/linux-nv.md).
@@ -907,7 +908,8 @@ ENGINE_PICK = (
     #: setting and no old driver picks the CUDA 12 package for these (setup.cuda_choice says "update the NVIDIA driver").  Only an explicit `--cuda 12` still wins, with the speed warning.
     #: tested (QA0234, 0.2.34): QA-WIN-NV on an RTX 5070 (Windows, cuda13: Compact load, chat, picture, MTP; phaseA-tests/qa0234/win-nv.md), RC-Q36 golden on the 5070, QA-LINUX-NV on an RTX 5070 Ti (Linux; phaseA-tests/qa0234/linux-nv.md).
     {"key": "rtx50", "label": "RTX 50 / Blackwell", "backend": "cuda", "arch": (100, 103, 120), "cuda": 13, "cuda12_allowed": False, "level": "tested"},
-    {"key": "spark", "label": "DGX Spark (GB10)", "backend": "cuda", "arch": (121,), "cuda": 13, "cuda12_allowed": False, "level": "compiled", "unified": True},
+    #: tested (#11500): DGX Spark (GB10, sm_121) verified across community Qwen4 runs on aarch64 CUDA 13.
+    {"key": "spark", "label": "DGX Spark (GB10)", "backend": "cuda", "arch": (121,), "cuda": 13, "cuda12_allowed": False, "level": "tested", "unified": True},
     #: tested (#4559): Balanced on a Jetson AGX Thor (chat, picture, MTP, four parallel chats, a 111K-token prompt) with a community sm_110 engine; the published aarch64 package now ships sm_110 + sm_121.
     {"key": "thor", "label": "Jetson AGX Thor", "backend": "cuda", "arch": (110,), "cuda": 13, "cuda12_allowed": False, "level": "tested", "unified": True},
     #: tested (QA0234, 0.2.34): LITE-OUT: Qwen4 tiers on the main engine on an RX 6700 XT (boxia); QA-LINUX-AMD G2 / launch / chat / picture on the 6700 XT (phaseA-tests/lite-out/notes-lite-out.md, qa0234/linux-amd.md).
@@ -968,8 +970,20 @@ def hip_family(arch) -> str | None:
     return HIP_FAMILY_OF_KEY.get(engine_pick("hip", arch).get("key"))
 
 
-def split_across_families(cards: list[dict]) -> dict | None:
-    """For cards each given as {"index", "name", "arch"/"gfx", "vram_gb"}: None when one engine package can run all of them, else {"families": {index: family}, "best": the card with the most memory}."""
+def _norm_gfx(arch) -> str:
+    return str(arch or "").split(":")[0].strip().lower()
+
+
+def split_across_families(cards: list[dict], *, built_archs=None, windows: bool = False) -> dict | None:
+    """For cards each given as {"index", "name", "arch"/"gfx", "vram_gb"}: None when one engine package can run all of them, else {"families": {index: family}, "best": the card with the most memory}.
+    #8244: since v0.2.37 the Windows HIP package covers all 11 RDNA 2/3/3.5/4 archs, and multi-arch HIP packages cover every arch listed in `built_archs`."""
+    if windows:
+        return None
+    card_gfx = {int(c["index"]): _norm_gfx(c.get("arch") or c.get("gfx")) for c in cards if _norm_gfx(c.get("arch") or c.get("gfx"))}
+    if built_archs is not None:
+        covered = {_norm_gfx(a) for a in built_archs if _norm_gfx(a)}
+        if card_gfx and all(g in covered for g in card_gfx.values()):
+            return None
     fam = {}
     for c in cards:
         f = hip_family(c.get("arch") or c.get("gfx"))
@@ -981,9 +995,9 @@ def split_across_families(cards: list[dict]) -> dict | None:
     return {"families": fam, "best": best}
 
 
-def split_refusal_words(cards: list[dict]) -> tuple[str, str] | None:
+def split_refusal_words(cards: list[dict], *, built_archs=None, windows: bool = False) -> tuple[str, str] | None:
     """(what, what to do) in plain words when `cards` cannot be split because they need different engine builds, else None."""
-    d = split_across_families(cards)
+    d = split_across_families(cards, built_archs=built_archs, windows=windows)
     if d is None:
         return None
     by_idx = {int(c["index"]): c for c in cards}

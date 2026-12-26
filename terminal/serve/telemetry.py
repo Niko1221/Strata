@@ -1153,7 +1153,7 @@ class _Metal:
 # ------------------------------------------------------------------------------------------------ Intel Arc
 #: the cards setup names by PCI id (sycl/setup_intel.py INTEL_ARC; the same table as sycl/serve/xe_telemetry.py)
 ARC_NAMES = {"e223": "Arc Pro B70", "e221": "Arc Pro B60", "e211": "Arc Pro B60", "e20b": "Arc B580", "e20c": "Arc B570",
-             "e212": "Arc B50", "56a0": "Arc A770", "56a1": "Arc A750", "56a2": "Arc A580", "56a5": "Arc A380",
+             "e212": "Arc B50", "56a0": "Arc A770", "56a1": "Arc A750", "56be": "Arc A750E", "56a2": "Arc A580", "56a5": "Arc A380",
              "56a6": "Arc A310", "5690": "Arc A770M",
              # #6448: Panther Lake's GPU, built into the processor (not in setup's table); the ids as hwdata's pci.ids names them
              "b080": "Arc B390", "b082": "Arc B390", "b084": "Arc Pro B390", "b086": "Arc Pro B390",
