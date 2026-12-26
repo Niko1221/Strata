@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <utility>
 #include <vector>
 
@@ -68,6 +70,88 @@ inline std::vector<MarkAt> mark_plan(const std::vector<int64_t>& asked, int64_t 
         out.erase(it == out.end() ? out.begin() : it);
     }
     return out;
+}
+
+// Minimum new-token read length before placing an automatic near-tail restore point: 512 tokens is at or above both
+// `kPromptFlowMin` (96) and the resident-expert `chunk_min` (512), so `feed_marks()` stays on the single-pass chunked
+// prefill path (`forward_chunks`) rather than splitting `feed_windows()`.  Shorter continuations preserve `from` itself.
+constexpr int64_t kAutoTailMinRead = 512;
+
+// Effective minimum read length for automatic near-tail marks, respecting `DS4_CHUNK_MIN`, `DS4_PICK_MIN`, and
+// `DS4_PICK=adaptive` (returns -1 when adaptive path selection is enabled so automatic marks never risk splitting
+// a `feed_windows()` fallback).
+inline int64_t auto_tail_min_read(const char* chunk_min_env, const char* pick_min_env, const char* pick_env) {
+    if (pick_env != nullptr && std::strcmp(pick_env, "adaptive") == 0) return -1;
+    int64_t m = kAutoTailMinRead;
+    if (chunk_min_env != nullptr && *chunk_min_env) m = std::max<int64_t>(m, std::atoll(chunk_min_env));
+    if (pick_min_env != nullptr && *pick_min_env) m = std::max<int64_t>(m, std::atoll(pick_min_env));
+    return m;
+}
+
+// Automatic near-tail restore point for a prompt read of [from, total) when no caller mark already covers the tail:
+// sits `back` tokens before `total` so a prompt whose trailing generation suffix is rewritten (e.g. DeepSeek-V4.1's
+// 2-token `<|Assistant|><think>` removed plus a 1-token BPE merge with `\n\n` when a cancelled turn is retried with
+// an appended user message) still lands on a checkpoint instead of resetting to token 0.  Skipped on reads shorter
+// than `min_read` tokens (short continuations keep `from` itself).  Never placed strictly inside a picture span
+// `(start, start + len)`: prefers `start + len` when it lies before `total - 1` (image placeholder tokens do not
+// BPE-merge with trailing text), else snaps to `start`.  Returns -1 when no valid position exists in (from, total - 1).
+inline int64_t auto_tail_mark(int64_t from, int64_t total, int64_t min_read = kAutoTailMinRead, int64_t back = 4,
+                              const std::vector<std::pair<int64_t, int64_t>>& spans = {}) {
+    if (from < 0 || min_read < 0 || total - from < std::max<int64_t>(min_read, back + 2)) return -1;
+    int64_t p = total - std::max<int64_t>(back, 2);
+    for (const auto& s : spans) {
+        if (p > s.first && p < s.first + s.second) {
+            const int64_t end = s.first + s.second;
+            p = (end < total - 1) ? end : s.first;
+            break;
+        }
+    }
+    return (p > from && p < total - 1) ? p : -1;
+}
+
+// Pure prompt-mark planning result for `prompt_begin()` so every guard (cap 0/1, prefill STOP safety, parallel
+// read-pieces yielding, DS4_LAST_WINDOW, STRATA_DS4_PREFIX_STOP, chunk/pick thresholds, and marks_inside) is directly
+// unit-testable.
+struct PromptMarkPlan {
+    std::vector<MarkAt> cuts;
+    bool keep_ck1_from = false;   // save `from` in dedicated ck[1] throughout prefill (cannot be evicted by mk on STOP)
+    bool persist_from = false;    // also save `from` in mk so it survives feed_mark() overwriting ck[1] at total - 1
+};
+
+template <class MarksInsideFn>
+inline PromptMarkPlan plan_prompt_marks(const std::vector<int64_t>& asked, int64_t shared, int64_t from, int64_t total,
+                                        int cap, int64_t feed_unit, bool allow_auto_tail, bool last_window,
+                                        bool prefix_stop,
+                                        const std::vector<std::pair<int64_t, int64_t>>& spans,
+                                        MarksInsideFn&& marks_inside_fn,
+                                        int64_t min_auto_read = kAutoTailMinRead) {
+    PromptMarkPlan plan;
+    plan.keep_ck1_from = (from > 0 && from < total);
+    plan.persist_from = (cap > 0 && from > 0 && from < total - 1);
+    if (cap <= 0 || from < 0 || total - from < 2) return plan;
+
+    if (!asked.empty() || shared >= 0) {
+        plan.cuts = mark_plan(asked, shared, from, total, cap, 16, spans);
+    }
+    const bool stop_at_shared = prefix_stop && shared >= 0 && from == 0;
+    const int64_t auto_tail = auto_tail_mark(from, total, min_auto_read, 4, spans);
+    // Only add an automatic near-tail mark when the caller did not specify explicit `marks=`/`tail=` (so an automatic
+    // mark can never evict an explicitly requested mark under a small cap) and the read stays on the single-pass chunk
+    // path.
+    if (asked.empty() && allow_auto_tail && !last_window && !stop_at_shared && auto_tail > from &&
+        (int) plan.cuts.size() < cap && (plan.cuts.empty() || plan.cuts.back().pos + 16 < auto_tail) &&
+        total - from <= feed_unit) {
+        std::vector<int64_t> rel;
+        for (const MarkAt& c : plan.cuts)
+            if (c.pos > from) rel.push_back(c.pos - from);
+        rel.push_back(auto_tail - from);
+        if (marks_inside_fn((int) (total - from), rel)) {
+            std::vector<int64_t> with_tail = asked;
+            with_tail.push_back(auto_tail);
+            plan.cuts = mark_plan(with_tail, shared, from, total, cap, 16, spans);
+        }
+    }
+    return plan;
 }
 
 // The tail point's cost on this PC (the server's tail=<pos>, MAYA_DS4_RESTORE_TAIL; #668).  The read stops there, so
