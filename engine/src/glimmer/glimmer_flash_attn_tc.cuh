@@ -243,7 +243,8 @@ __global__ void __launch_bounds__(128, (BN == 64 ? 2 : 3)) k_flash_prefill_gqa16
     const void* __restrict__ cache_v,
     float* __restrict__ out,
     const int* __restrict__ d_pos,
-    int T, int n_head, int n_kv, int sw_win, int kv_cap, float scale) {
+    int T, int n_head, int n_kv, int sw_win, int kv_cap, float scale,
+    int hm_cap = 0) {
 #if GLIMMER_FATC_SM80
     constexpr int BM = 64;
     constexpr int D = kHeadDim;
@@ -329,7 +330,10 @@ __global__ void __launch_bounds__(128, (BN == 64 ? 2 : 3)) k_flash_prefill_gqa16
             uint16_t* dptr = &s_dst[ki][swiz(ki, ld_c8)];
             if (ki < n_k) {
                 const int slot = sw_slot_fast(kt + ki, kv_cap, kv_mask);
-                const __half* sp = g_ptr + (static_cast<size_t>(slot) * n_kv + kvh) * D + ld_c8 * 8;
+                const size_t row_off = (hm_cap > 0)
+                    ? (static_cast<size_t>(kvh) * static_cast<size_t>(hm_cap) + static_cast<size_t>(slot)) * D
+                    : (static_cast<size_t>(slot) * n_kv + kvh) * D;
+                const __half* sp = g_ptr + row_off + ld_c8 * 8;
                 cp16_async(dptr, sp);
             } else {
                 *reinterpret_cast<uint4*>(dptr) = make_uint4(0u, 0u, 0u, 0u);
@@ -606,7 +610,7 @@ __global__ void __launch_bounds__(128, (BN == 64 ? 2 : 3)) k_flash_prefill_gqa16
     }
 #else
     (void)q_in; (void)cache_k; (void)cache_v; (void)out; (void)d_pos;
-    (void)T; (void)n_head; (void)n_kv; (void)sw_win; (void)kv_cap; (void)scale;
+    (void)T; (void)n_head; (void)n_kv; (void)sw_win; (void)kv_cap; (void)scale; (void)hm_cap;
 #endif
 }
 
@@ -625,7 +629,8 @@ __global__ void __launch_bounds__(256, 1) k_flash_prefill_gqa16_tc_bm128(
     float* __restrict__ out,
     const int* __restrict__ d_pos,
     int T, int n_head, int n_kv, int sw_win, int kv_cap, float scale,
-    float* __restrict__ st_m, float* __restrict__ st_l, int seg_beg, int seg_end, bool seg_last) {
+    float* __restrict__ st_m, float* __restrict__ st_l, int seg_beg, int seg_end, bool seg_last,
+    int hm_cap = 0) {
 #if GLIMMER_FATC_SM80
     constexpr int BM = 128;
     constexpr int BN = 64;
@@ -735,7 +740,10 @@ __global__ void __launch_bounds__(256, 1) k_flash_prefill_gqa16_tc_bm128(
             uint16_t* dptr = &s_dst[ki][swiz(ki, ld_c8)];
             if (ki < n_k) {
                 const int slot = SEG ? (kt + ki - k_org) : sw_slot_fast(kt + ki, kv_cap, kv_mask);
-                const __half* sp = g_ptr + (static_cast<size_t>(slot) * n_kv + kvh) * D + ld_c8 * 8;
+                const size_t row_off = (!SEG && hm_cap > 0)
+                    ? (static_cast<size_t>(kvh) * static_cast<size_t>(hm_cap) + static_cast<size_t>(slot)) * D
+                    : (static_cast<size_t>(slot) * n_kv + kvh) * D;
+                const __half* sp = g_ptr + row_off + ld_c8 * 8;
                 cp16_async(dptr, sp);
             } else {
                 *reinterpret_cast<uint4*>(dptr) = make_uint4(0u, 0u, 0u, 0u);
@@ -974,8 +982,8 @@ __global__ void __launch_bounds__(256, 1) k_flash_prefill_gqa16_tc_bm128(
     }
 #else
     (void)q_in; (void)cache_k; (void)cache_v; (void)out; (void)d_pos;
-    (void)T; (void)n_head; (void)n_kv; (void)sw_win; (void)kv_cap; (void)scale;
-    (void)st_m; (void)st_l; (void)seg_beg; (void)seg_end; (void)seg_last;
+    (void)T; (void)n_head; (void)n_kv; (void)sw_win; (void)kv_cap; (void)scale; (void)hm_cap;
+    (void)st_m; (void)st_l; (void)seg_beg; (void)seg_end; (void)seg_last; (void)hm_cap;
 #endif
 }
 
@@ -1941,7 +1949,8 @@ inline bool launch_flash_prefill_gqa16_tc(
     int kv_fmt,
     const float* q, const void* cache_k, const void* cache_v, float* out,
     const int* d_pos, int T, int n_head, int n_kv, int head_dim,
-    int sw_win, int kv_cap, float scale, int sm_major, cudaStream_t stream) {
+    int sw_win, int kv_cap, float scale, int sm_major, cudaStream_t stream,
+    int hm_cap = 0) {
     if (sm_major < 8 || !q || !cache_k || !cache_v || !out || !d_pos) return false;
     if (T <= 0 || head_dim != detail::kHeadDim || n_kv <= 0 || n_head <= 0 || (n_head % n_kv) != 0) return false;
     if (!supports_kv_fmt(kv_fmt)) return false;
@@ -1958,7 +1967,7 @@ inline bool launch_flash_prefill_gqa16_tc(
             const dim3 grid128(static_cast<unsigned>(n_head), static_cast<unsigned>((T + 127) / 128));
             detail::k_flash_prefill_gqa16_tc_bm128<false><<<grid128, 256, 65536, stream>>>(
                 q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, scale,
-                nullptr, nullptr, 0, 0, true);
+                nullptr, nullptr, 0, 0, true, hm_cap);
             return cudaGetLastError() == cudaSuccess;
         }
     }
@@ -1969,7 +1978,7 @@ inline bool launch_flash_prefill_gqa16_tc(
         switch (kv_fmt) {
             case kKvFp16:
                 detail::k_flash_prefill_gqa16_tc<kKvFp16, 64><<<grid, 128, 0, stream>>>(
-                    q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, scale);
+                    q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, scale, hm_cap);
                 break;
             case kKvQ8_0:
                 detail::k_flash_prefill_gqa16_tc<kKvQ8_0, 64><<<grid, 128, 0, stream>>>(

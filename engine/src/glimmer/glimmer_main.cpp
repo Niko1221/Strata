@@ -344,7 +344,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
     std::vector<ServeBatchSlot> slots(static_cast<size_t>(n_slots));
 
     std::printf("INFO engine=%s arch=muse-glimmer backend=cuda gpus=%d vocab=%d batch_slots=%d "
-                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1\n",
+                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1 slot_cache_mib=%d tp=%d\n",
                 kStrataGlimmerVersion,
                 gpus,
                 cfg.vocab_size,
@@ -352,7 +352,9 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 ri.global_kv_name.empty() ? "auto" : ri.global_kv_name.c_str(),
                 ri.swa_kv_name.empty() ? "auto" : ri.swa_kv_name.c_str(),
                 ri.dflash_loaded ? 1 : 0,
-                engine.has_mmproj() ? 1 : 0);
+                engine.has_mmproj() ? 1 : 0,
+                ri.slot_cache_mib,
+                ri.tp_active ? 1 : 0);
     std::printf("READY %d stop\n", capacity);
     std::fflush(stdout);
 
@@ -1524,7 +1526,8 @@ void print_usage() {
               << "  strata-glimmer --info MODEL.gguf [--kv]\n"
               << "  strata-glimmer --export-tokenizer MODEL.gguf DIR\n"
               << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--mmproj PATH]\n"
-              << "                 [--gpus 1|2] [--capacity|--ctx N] [--split-layer N]\n"
+              << "                 [--gpus 1|2] [--tp auto|0|1] [--capacity|--ctx N] [--split-layer N]\n"
+              << "                 [--slot-cache-mib N]\n"
               << "                 [--kv auto|fp16|q8_0|q5_0|q4_0|q4_1|nvfp4]\n"
               << "                 [--kv-swa auto|fp16|q8_0] [--elastic 0|1] [--kv-init N]\n"
               << "                 [--parallel|--batch N] [--prefill-chunk N]\n"
@@ -1560,6 +1563,13 @@ int main(int argc, char** argv) {
         }
 
         GlimmerEngineOptions opts;
+        if (const char* sc_env = std::getenv("STRATA_GLIMMER_SLOT_CACHE_MIB"); sc_env && sc_env[0] != '\0') {
+            int iv = 0;
+            if (parse_strict_int(sc_env, iv) && iv >= 0) opts.slot_cache_mib = iv;
+        }
+        if (const char* tp_env = std::getenv("STRATA_GLIMMER_TP"); tp_env && tp_env[0] != '\0') {
+            (void)parse_tri_mode(tp_env, opts.tp_mode);
+        }
         int max_tokens = 128;
         std::string ids_arg;
         SampleOptions cli_opts;
@@ -1624,6 +1634,19 @@ int main(int argc, char** argv) {
                 }
             } else if (a == "--kv-spill-dir" && i + 1 < argc) {
                 opts.kv_spill_dir = argv[++i];
+            } else if (a == "--slot-cache-mib" && i + 1 < argc) {
+                int iv = 0;
+                if (!parse_strict_int(argv[++i], iv) || iv < 0) {
+                    std::cerr << "Invalid --slot-cache-mib value (expected >= 0)\n";
+                    return 2;
+                }
+                opts.slot_cache_mib = iv;
+            } else if (a == "--tp" && i + 1 < argc) {
+                const std::string v = argv[++i];
+                if (!parse_tri_mode(v, opts.tp_mode)) {
+                    std::cerr << "Unknown --tp value: " << v << " (expected auto, 0, or 1)\n";
+                    return 2;
+                }
             } else if (a == "--gpus" && i + 1 < argc) {
                 opts.gpus = std::stoi(argv[++i]);
             } else if ((a == "--capacity" || a == "--ctx" || a == "--max-context") && i + 1 < argc) {

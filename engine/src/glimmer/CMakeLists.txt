@@ -551,7 +551,7 @@ if(STRATA_BUILD_TESTS)
 endif()
 
 if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
-  add_executable(glimmer_unit_tests
+  set(_glimmer_unit_test_srcs
     tests/glimmer_unit_tests.cu
     glimmer_vision.cpp
     glimmer_vision_cuda.cu
@@ -559,6 +559,10 @@ if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
     ${_glimmer_volta_srcs}
     ${_glimmer_cpu_ffn_srcs}
   )
+  if(_glimmer_has_sm120_wave2)
+    list(APPEND _glimmer_unit_test_srcs $<TARGET_OBJECTS:glimmer_sm120_wave2_obj>)
+  endif()
+  add_executable(glimmer_unit_tests ${_glimmer_unit_test_srcs})
   if(COMMAND strata_utf8_manifest)
     strata_utf8_manifest(glimmer_unit_tests)
   endif()
@@ -569,6 +573,7 @@ if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
   target_compile_definitions(glimmer_unit_tests PRIVATE
     GLIMMER_VERSION="${GLIMMER_VERSION}"
     STRATA_VISION_CUDA=1
+    $<$<BOOL:${_glimmer_has_sm120_wave2}>:STRATA_GLIMMER_HAS_SM120_WAVE2=1>
   )
   target_compile_options(glimmer_unit_tests PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-lineinfo>
