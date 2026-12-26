@@ -59,6 +59,19 @@ class Requests(FakeEngineCase):
             prompt = prompt + [token, 98]
         self.assertEqual([line.split()[1] for line in self.log.read_text().splitlines()], ["0", "0"])
 
+    def test_turn_checkpoint_routes_history_without_empty_thinking_markers(self):
+        fake = test_parallel.FAKE_BATCH.replace('BADM {slot} {1 if cont else 0}', 'BADM {slot} {1 if cont else 0} turn=16')
+        with mock.patch.object(test_parallel, "FAKE_BATCH", fake):
+            self.start(2)
+        self.engine.nemochonk_engine = True
+        first = list(b"abcdefghijklmnop")
+        chat = first + [34, 35]
+        answer = [t for t in self.engine.generate(chat, 2, {}, threading.Event()) if t is not None]
+        follow = first + answer + [2, 3, 81, 4, 34, 35]
+        for prompt in (follow, [99] + follow[1:]):
+            list(self.engine.generate(prompt, 1, {}, threading.Event()))
+        self.assertEqual([line.split()[1] for line in self.log.read_text().splitlines()], ["0", "0", "1"])
+
     def test_advertised_byield_allows_shorter_admission(self):
         self.start(2)
         self.engine.nemochonk_engine = True

@@ -72,17 +72,18 @@ struct NcxCkpt {
 
 static size_t ncx_ckpt_layer_bytes() { return (size_t)(DQ + DK + DV) * 3 * 2 + (size_t)GDP_HEADS * GDP_V * GDP_QK * 4; }
 
-static void ncx_ckpt_save(Engine& e, NcxCkpt& c) {
+static void ncx_ckpt_save(Engine& e, NcxCkpt& c, int slot = 0) {
     c.blob.resize(ncx_ckpt_layer_bytes() * 32);
     size_t off = 0;
     for (auto& l : e.L) {
         if (l.mixer != 1) continue;
+        const auto state = l.gdp.state(slot);
         if (off + ncx_ckpt_layer_bytes() > c.blob.size()) c.blob.resize(off + ncx_ckpt_layer_bytes());
         uint8_t* b = c.blob.data() + off;
-        CK(cudaMemcpyAsync(b, l.gdp.q_conv, (size_t)DQ * 6, cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(b + (size_t)DQ * 6, l.gdp.k_conv, (size_t)DK * 6, cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(b + (size_t)(DQ + DK) * 6, l.gdp.v_conv, (size_t)DV * 6, cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(b + (size_t)(DQ + DK + DV) * 6, l.gdp.ssm, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaMemcpyAsync(b, state.q_conv, (size_t)DQ * 6, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaMemcpyAsync(b + (size_t)DQ * 6, state.k_conv, (size_t)DK * 6, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaMemcpyAsync(b + (size_t)(DQ + DK) * 6, state.v_conv, (size_t)DV * 6, cudaMemcpyDeviceToHost, e.st));
+        CK(cudaMemcpyAsync(b + (size_t)(DQ + DK + DV) * 6, state.ssm, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyDeviceToHost, e.st));
         off += ncx_ckpt_layer_bytes();
     }
     c.blob.resize(off);
@@ -100,15 +101,16 @@ static size_t ncx_expected_ckpt_bytes(const Engine& e) {
     return bytes;
 }
 
-static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c, bool allow_mtp) {
+static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c, bool allow_mtp, int slot = 0) {
     size_t off = 0;
     for (auto& l : e.L) {
         if (l.mixer != 1) continue;
+        const auto state = l.gdp.state(slot);
         const uint8_t* b = c.blob.data() + off;
-        CK(cudaMemcpyAsync(l.gdp.q_conv, b, (size_t)DQ * 6, cudaMemcpyHostToDevice, e.st));
-        CK(cudaMemcpyAsync(l.gdp.k_conv, b + (size_t)DQ * 6, (size_t)DK * 6, cudaMemcpyHostToDevice, e.st));
-        CK(cudaMemcpyAsync(l.gdp.v_conv, b + (size_t)(DQ + DK) * 6, (size_t)DV * 6, cudaMemcpyHostToDevice, e.st));
-        CK(cudaMemcpyAsync(l.gdp.ssm, b + (size_t)(DQ + DK + DV) * 6, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyHostToDevice, e.st));
+        CK(cudaMemcpyAsync(state.q_conv, b, (size_t)DQ * 6, cudaMemcpyHostToDevice, e.st));
+        CK(cudaMemcpyAsync(state.k_conv, b + (size_t)DQ * 6, (size_t)DK * 6, cudaMemcpyHostToDevice, e.st));
+        CK(cudaMemcpyAsync(state.v_conv, b + (size_t)(DQ + DK) * 6, (size_t)DV * 6, cudaMemcpyHostToDevice, e.st));
+        CK(cudaMemcpyAsync(state.ssm, b + (size_t)(DQ + DK + DV) * 6, (size_t)GDP_HEADS * GDP_V * GDP_QK * 4, cudaMemcpyHostToDevice, e.st));
         off += ncx_ckpt_layer_bytes();
     }
     if (allow_mtp && e.mtp.loaded && c.mtp_ok && c.hprev.size() == (size_t)H) {

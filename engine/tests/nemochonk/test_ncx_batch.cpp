@@ -22,7 +22,7 @@ struct Engine {
     float d_logits[NCX_MAX_SLOTS * VOCAB]{};
     bool batch_decode = false, decoded = false;
     std::vector<int> history[NCX_MAX_SLOTS], widths;
-    int resets[NCX_MAX_SLOTS]{};
+    int resets[NCX_MAX_SLOTS]{}, forwarded[NCX_MAX_SLOTS]{};
 
     void trim_slot(int i, int keep = 0) { mapped[i] = std::min(mapped[i], keep); }
     bool ensure_kv_for(int n, int i) {
@@ -40,6 +40,7 @@ struct Engine {
             const int i = batch_decode ? row_slot[r] : prefill_slot;
             assert((int)history[i].size() == (batch_decode ? row_pos[r] : pos + r));
             assert((int)history[i].size() < mapped[i]);
+            ++forwarded[i];
             history[i].push_back(ids[r]);
         }
         pos += n;
@@ -59,6 +60,15 @@ struct Engine {
     }
     int argmax_row0(int row) const { return (int)d_logits[row * VOCAB]; }
 };
+
+struct NcxCkpt {
+    std::vector<int> toks, state;
+};
+static void ncx_ckpt_save(Engine& e, NcxCkpt& c, int i) { c.state = e.history[i]; }
+static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c, bool, int i) {
+    e.history[i] = c.state;
+    e.pos = (int)c.state.size();
+}
 
 static int ncx_sample_gpu_ptr(Engine&, const float* row, std::vector<float>&, float, float, float, int,
                               std::mt19937_64& rng) {
@@ -161,4 +171,28 @@ int main() {
     assert(e.resets[1] == resets && e.history[1] == prompt && b.slots[1].last == 43);
     b.step();
     assert(!b.running && b.slots[1].last == 44);
+
+    // The next chat turn omits the empty [THINK][/THINK] that disabled
+    // thinking on the first request. Only the answer and new turn need a read.
+    std::vector<int> chat(16, 73);
+    chat.back() = 4;
+    chat.insert(chat.end(), {34, 35});
+    start(2, chat, 2);
+    b.step();
+    chat.resize(16);
+    chat.insert(chat.end(), {36, 37, 2, 3, 81, 4, 34, 35});
+    const int before = e.forwarded[2];
+    start(2, chat, 1);
+    assert(e.history[2] == chat && e.forwarded[2] - before == 8);
+    chat[6] = 58;  // editing a user message invalidates the entire checkpoint
+    const int edited = e.forwarded[2];
+    start(2, chat, 1);
+    assert(e.history[2] == chat && e.forwarded[2] - edited == (int)chat.size());
+    b.discard(2);
+    const int fresh = e.forwarded[2];
+    start(2, chat, 1);
+    assert(e.forwarded[2] - fresh == (int)chat.size());
+    const int uncached = e.forwarded[2];
+    b.admit(2, ++seq, stop, chat, 1, 0, 1, 0, 0, std::mt19937_64(123), {}, false);
+    assert(e.forwarded[2] - uncached == (int)chat.size());
 }

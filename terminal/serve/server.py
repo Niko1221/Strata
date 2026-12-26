@@ -1302,6 +1302,7 @@ class StrataEngine:
         # what each slot's sessions hold (prompt + every token a window fed), so a conversation's next turn goes to
         # the slot that has its start (the engine checks it again); when the slot was last used
         self.slot_held: list[list[int]] = [[] for _ in range(self.batch)]
+        self.slot_turn = [0] * self.batch   # ncx reports the recurrent checkpoint it actually saved
         # Inkling-2-Mini: the prompt of the request a slot ran last (valid while slot_held[b] is not empty).  Its engine resumes the
         # next turn at the end of that prompt (the prompt-end checkpoint), not only from the whole held stream: the reply it
         # decoded (hidden thinking, a call's own spacing) is never sent back token for token (#6733)
@@ -2074,6 +2075,7 @@ class StrataEngine:
                 self._last_done = line
             elif line.startswith("BADM "):
                 f = line.split()
+                self._record_slot_turn(f)
                 self._ctl_result = ("badm", len(f) >= 3 and f[2] == "1")
                 return
             elif line.startswith("BCOK "):               # STRATA_COALESCE_PREFILL: <slot> <tokens>: the slot holds a waiting prompt
@@ -2131,6 +2133,15 @@ class StrataEngine:
             if line.startswith(until) or line.startswith("ERR"):
                 return line
         return None
+
+    def _record_slot_turn(self, fields: list[str]) -> None:
+        """BADM <slot> <continues> [turn=<tokens>]. Older ncx engines only keep the full stream."""
+        if not getattr(self, "nemochonk_engine", False) or len(fields) < 3 or not fields[1].isdigit():
+            return
+        slot = int(fields[1])
+        if slot < self.batch:
+            size = next((f[5:] for f in fields[3:] if f.startswith("turn=")), "")
+            self.slot_turn[slot] = int(size) if size.isdigit() else 0
 
     def _apply_bdone(self, f: list[str]) -> None:
         """BDONE counts the admission token too, but its clock starts after the admission's DONE."""
@@ -2245,7 +2256,8 @@ class StrataEngine:
                         tail = []
                 if line.startswith("BDONE "):
                     confirmed = True
-                    if line.split()[3:4] == ["nonfinite"]:   # #879: the engine dropped the slot's state
+                    reason = line.split()[3:4]
+                    if reason == ["nonfinite"] or (getattr(self, "nemochonk_engine", False) and reason == ["cancel"]):
                         tail = []
                     break
             if not confirmed:
@@ -3048,6 +3060,8 @@ class StrataEngine:
                         admission_pending = False
                         # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
                         self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
+                        if ncx and f[3:4] == ["cancel"]:         # ncx discards the slot and its checkpoint
+                            self.slot_held[slot] = []
                         if f[3:4] == ["nonfinite"]:              # #879: the engine dropped the slot's state
                             self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
@@ -3089,6 +3103,7 @@ class StrataEngine:
                         self._send_for(born, "STOP")
                     line = self._drain_control("BADM", born=born, lines_q=lines_q)
                     if line and line.startswith("BADM "):
+                        self._record_slot_turn(line.split())
                         admission_pending = line.split()[2:3] == ["1"]
                         immediate = ncx and not admission_pending and len(out) > adm_from
                         # A close can race YIELDED. Draining to BADM consumed the marker,
@@ -3221,6 +3236,10 @@ class StrataEngine:
             return 0
         if len(h) < len(prompt) and prompt[:len(h)] == h:
             return len(h)
+        if getattr(self, "nemochonk_engine", False):
+            # A history can omit the empty thinking suffix of the last request.
+            n = self.slot_turn[b]
+            return n if 0 < n < len(prompt) and n <= len(h) and prompt[:n] == h[:n] else 0
         if getattr(self, "inkling_engine", False):
             # the engine's prompt-end checkpoint (ink_serve.h prompt_ckpt_prefix): the previous prompt but its last token, or, with
             # --tail-role-token (effort_position "end", the app's default) and a prompt that ends with a level turn, the prompt up to the

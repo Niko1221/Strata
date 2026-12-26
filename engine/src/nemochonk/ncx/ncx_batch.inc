@@ -7,6 +7,7 @@ struct NcxBatch {
         bool active = false, parked = false;
         uint64_t admission = 0;
         std::vector<int> prefix;  // exactly the tokens already forwarded
+        NcxCkpt turn;             // GDP state just before an empty thinking suffix
         int last = -1, emitted = 0, limit = 0;
         float temperature = 0.f, top_p = 1.f, min_p = 0.f;
         int top_k = 0;
@@ -27,6 +28,7 @@ struct NcxBatch {
 
     void discard(int i) {
         slots[i].prefix.clear();
+        slots[i].turn = {};
         slots[i].parked = false;
         e.trim_slot(i);
     }
@@ -113,13 +115,22 @@ struct NcxBatch {
         const double start = now_s();
         const int n = (int)ids.size();
         auto stopped = [&]() { return stop.load() >= seq || cancelled[i].load() >= seq; };
-        const int reused = (cache || s.parked) && s.prefix.size() < ids.size() &&
-                           std::equal(s.prefix.begin(), s.prefix.end(), ids.begin()) ? (int)s.prefix.size() : 0;
+        int reused = (cache || s.parked) && s.prefix.size() < ids.size() &&
+                     std::equal(s.prefix.begin(), s.prefix.end(), ids.begin()) ? (int)s.prefix.size() : 0;
+        // History drops the empty [THINK][/THINK]. KV before that point
+        // still belongs to this slot, but its recurrent state needs rewinding.
+        const auto& turn = s.turn.toks;
+        if (!reused && cache && !stopped() && !turn.empty() && turn.size() < ids.size() &&
+            std::equal(turn.begin(), turn.end(), ids.begin())) {
+            ncx_ckpt_restore(e, s.turn, false, i);
+            reused = (int)turn.size();
+        }
         s.parked = false;
         const int pre_tail = cache ? ncx::prefill_thinking_boundary(ids.data(), n, reused) : -1;
         const int quantum = std::min(512, e.Tmax);
         if (!reused && !stopped()) {
             s.prefix.clear();
+            s.turn.toks.clear();
             e.trim_slot(i, std::min(n, quantum));
             e.clear_slot(i);
         }
@@ -146,6 +157,10 @@ struct NcxBatch {
                 return;
             }
             e.forward(ids.data() + e.pos, chunk);
+            if (e.pos == pre_tail && !stopped()) {
+                s.turn.toks.assign(ids.begin(), ids.begin() + e.pos);
+                ncx_ckpt_save(e, s.turn, i);
+            }
             std::printf("PP %d %d %.2f %.2f\n", e.pos, n, (now_s() - start) * 1000.,
                         (e.pos - reused) / std::max(1.e-9, now_s() - start));
             std::fflush(stdout);
@@ -168,8 +183,8 @@ struct NcxBatch {
         s.active = why == nullptr;
         if (s.active) ++running;
         s.start = now_s();
-        std::printf("DONE %d %d %.2f 0.00 %s 0 0 %d 0 0\nBADM %d %d\n", s.emitted, n,
-                    (s.start - start) * 1000., why ? why : "continue", reused, i, (int)s.active);
+        std::printf("DONE %d %d %.2f 0.00 %s 0 0 %d 0 0\nBADM %d %d turn=%zu\n", s.emitted, n,
+                    (s.start - start) * 1000., why ? why : "continue", reused, i, (int)s.active, s.turn.toks.size());
         std::fflush(stdout);
     }
 };
