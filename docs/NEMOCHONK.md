@@ -22,8 +22,9 @@ Each active reply normally gets one step between chunks. To try two or four step
 `NCX_BATCH_BURST=2` or `NCX_BATCH_BURST=4`. This can delay the long prompt. The engine checks
 for a yield or cancellation between steps and starts no extra step after 32 ms.
 
-With multiple slots the engine normally reserves workspace for up to 512 rows. An explicit
-`--tmax` or `NCX_TMAX` still sets the workspace size, subject to memory limits.
+With multiple slots and vision off, the engine normally reserves workspace for up to 512 rows.
+Loading a vision pack keeps the card's usual size because picture requests use that workspace
+directly. An explicit `--tmax` or `NCX_TMAX` still sets the size, subject to memory limits.
 To try larger reads, set `NCX_PP_CHUNK=4096` before starting the server. If the engine can borrow
 memory from the expert cache, it reads up to 4,096 tokens at once. Other replies can pause longer,
 and a short request can miss its chance to start before a long read finishes. Changing the chunk
