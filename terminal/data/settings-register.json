@@ -23482,6 +23482,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HIP_GEMV_PAD",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/hip_compat/gemv_pad.hpp",
+     "line": 59,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "62ca1a29ef",
+   "first_date": "2026-12-24",
+   "since": null,
+   "last_commit": "ac486cffe0",
+   "last_date": "2026-12-26",
+   "status": "rollback",
+   "owner": "",
+   "note": "Windows HIP: padding of size-1 GEMMs is on by default for gfx1103 only, because the ROCm 10.2 rocBLAS wheels crash on m == 1 or n == 1 (#9113). =0 turns it off; =1 forces it on for another GPU.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HIP_GRAPH_1STREAM",
    "backends": [
     "hip"

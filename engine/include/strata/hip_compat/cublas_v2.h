@@ -56,8 +56,15 @@ inline rocblas_status cublasGemmEx(rocblas_handle h, rocblas_operation trans_a,
 #define CUDA_R_32F HIP_R_32F
 #define cublasCreate hipblasCreate
 #define cublasDestroy hipblasDestroy
+#if defined(_WIN32)
+// The ROCm 10.2.0a20260930 Windows wheels crash on size-1 GEMMs on a Radeon 780M (gfx1103); see gemv_pad.hpp (#9113).
+#include "gemv_pad.hpp"
+#define cublasGemmEx strata_hip_pad::gemm_ex
+#define cublasSgemm strata_hip_pad::sgemm                     // the Qwen3.6 engine's FP32 prompt products
+#else
 #define cublasGemmEx hipblasGemmEx
 #define cublasSgemm hipblasSgemm                              // the Qwen3.6 engine's FP32 prompt products
+#endif
 #define cublasSgemmStridedBatched hipblasSgemmStridedBatched
 #define cublasGemmStridedBatchedEx hipblasGemmStridedBatchedEx    // (the Qwen3.6 prompt attention, FP16)
 #define cublasHandle_t hipblasHandle_t
