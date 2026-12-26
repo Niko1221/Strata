@@ -481,7 +481,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     spill_fp ^= e.pack.size + (uint64_t)VOCAB * 31ull + (uint64_t)e.max_ctx;
     uint64_t cfg_fp = 14695981039346656037ull;
     {
-        std::string cfg = std::to_string(tmax) + "|" + std::to_string(e.max_ctx) + "|" + std::to_string(prefix_cache ? 1 : 0) + "|" +
+        std::string cfg = "NCX2|" + std::to_string(tmax) + "|" + std::to_string(e.max_ctx) + "|" + std::to_string(prefix_cache ? 1 : 0) + "|" +
             std::to_string(max_ckpts) + "|" + std::to_string(conv_cache_mib) + "|" + std::to_string(conv_cache_slots) + "|" +
             std::to_string(conv_min_tokens) + "|" + std::to_string(e.mtp.loaded ? 1 : 0) + "|" + std::to_string(vis ? 1 : 0);
         cfg += "|" + std::to_string((int)e.kv_type) + "|" + std::to_string(e.mtp.W_mtp);
@@ -722,11 +722,16 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
         }
         const size_t estimate = ncx_park_need_bytes(e, e.pos, live, cur_imgs, cks);
-        if (to_disk || estimate > conv_cache_bytes) {
+        // If the incoming restore pins the only usable slot, evicting other
+        // entries cannot make enough room. Preserve them and spill live directly.
+        const bool pinned = protect && (conv_cache_slots == 1 ||
+            protect->total_bytes() > conv_cache_bytes - std::min(estimate, conv_cache_bytes));
+        if (to_disk || estimate > conv_cache_bytes || pinned) {
             if (!spill_on || estimate > spill_cap || !spill_cost.worth(e.pos, estimate)) return;
             NcxParkedConv snapshot;
             ncx_park_save(e, snapshot, live, cur_imgs, cks);
             snapshot.prompt_len = (live_prompt_len > 0 && (size_t)live_prompt_len <= len) ? live_prompt_len : (int)len;
+            if (pinned) std::fprintf(stderr, "[ncx] conv-spill: protected RAM snapshot, spilling live %d tokens\n", e.pos);
             spill_save(snapshot, true);
             return;
         }

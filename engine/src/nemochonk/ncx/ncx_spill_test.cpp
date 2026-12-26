@@ -1,6 +1,8 @@
 // CPU-only regression tests for NCX SSD snapshots.
 #include "strata/core/spill_common.hpp"
 #include <fstream>
+#define XXH_INLINE_ALL
+#include "../../../third_party/zstd-dec/common/xxhash.h"
 #include "ncx_spill.inc"
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "line %d failed: %s\n", __LINE__, #expr); return 1; } } while (0)
@@ -52,6 +54,23 @@ int main() {
         wrong = layout;
         ++wrong.kv_per_token;
         CHECK(!ncx_spill_load(bin, restored, wrong, 77, bytes, false));
+        // Flip a byte in a buffer whose contents are otherwise opaque.
+        auto flip = [](const std::string& path, std::streamoff offset) {
+            std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+            f.seekg(offset);
+            char b = (char)f.get();
+            f.seekp(offset);
+            f.put((char)(b ^ 1));
+            return bool(f.flush());
+        };
+        const auto pos = size - 8 - (mtp ? 1 : 9);
+        CHECK(flip(bin, pos));
+        CHECK(!ncx_spill_load(bin, restored, layout, 77, bytes, false));
+        CHECK(flip(bin, pos));
+        CHECK(ncx_spill_load(bin, restored, layout, 77, bytes, false));
+        CHECK(flip(meta, 36));  // payload size, structurally valid after a bit flip
+        uint64_t ignored = 0;
+        CHECK(!ncx_spill_load(meta, stub, layout, 77, ignored, true));
         fs::resize_file(bin, --bytes);
         CHECK(!ncx_spill_load(bin, restored, layout, 77, bytes, false));
         fs::resize_file(meta, 13);

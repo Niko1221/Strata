@@ -43,6 +43,9 @@
 #include <cstring>
 #include <filesystem>
 #include "strata/core/spill_common.hpp"
+#define XXH_STATIC_LINKING_ONLY
+#include "xxhash.h"
+#undef XXH_STATIC_LINKING_ONLY
 #include <fstream>
 #include <map>
 #include <functional>

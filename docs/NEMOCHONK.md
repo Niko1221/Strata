@@ -145,11 +145,17 @@ ncx serve --model "$MODEL" --conversation-cache-mib 4096 \
   disables idle writes. If another process owns the persistent folder, NCX uses a
   temporary folder. `--conversation-spill-peer` reads a compatible peer root.
 - NCX validates the model, configuration and snapshot layout before reuse. A KV format
-  change requires a new cache. The engine can skip snapshots whose estimated SSD
+  change requires a new cache. Each payload and index carries an XXH64 checksum
+  for accidental corruption. Old snapshots without checksums cannot be reused.
+  When restoring a conversation pins the only available RAM slot, NCX can spill
+  the outgoing conversation directly. The engine can skip snapshots whose estimated SSD
   round trip costs more than repeating prefill.
 
 On a CUDA host, run `python3 engine/tests/cuda/ncx_spill_smoke.py /path/to/ncx "$MODEL"`
-from the repository root to check eviction, prefix reuse, and restart.
+from the repository root to check oversized snapshots, prefix reuse, and restart.
+Append `--long-switches --timeout 900` to test a single RAM slot at 32K, 64K,
+128K and 256K. That mode uses a 4 GiB RAM cache and a 16 GiB spill budget.
+Set `TMPDIR` to a private directory on the SSD with sufficient free space.
 
 ## Verification & Quality Gates
 
