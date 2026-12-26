@@ -150,23 +150,30 @@ def kv_spill_plan(
     ram = float(ram_gib or 0.0)
     be = str(backend or "cuda").strip().lower()
 
-    def _out(win: int | None, reason: str) -> dict:
-        eff_c = min(c, win) if win else c
+    def _out(win: int | None, reason: str, *, args: list[str] | None = None, env: dict[str, str] | None = None) -> dict:
+        eff_c = min(c, win) if (win is not None and win > 0) else c
         res_kv_gib = sessions * eff_c * bpt / GIB
+        spill_active = bool(win is not None and win > 0 and win < c)
+        out_args = list(args) if args is not None else (["--kv-resident", str(win)] if spill_active else [])
+        out_env = dict(env) if env is not None else {}
         return {
             "kv_resident": win,
-            "spill_active": bool(win and win < c),
+            "spill_active": spill_active,
+            "args": out_args,
+            "env": out_env,
             "sessions": sessions,
             "total_kv_gib": round(total_kv_pool_gib + fixed_state_gib, 3),
             "resident_kv_gib": round(res_kv_gib + fixed_state_gib, 3),
             "vram_saved_gib": round(max(0.0, total_kv_pool_gib - res_kv_gib), 3),
-            "host_kv_gib": round(total_kv_pool_gib if (win and win < c) else 0.0, 3),
+            "host_kv_gib": round(total_kv_pool_gib if spill_active else 0.0, 3),
             "reason": reason,
         }
 
     if explicit_kv_resident is not None:
         w = int(explicit_kv_resident)
-        return _out(w if w > 0 else None, "explicit")
+        if w <= 0:
+            return _out(0, "explicit_off", args=["--kv-resident", "0"], env={"STRATA_KV_AUTO_RESIDENT": "0"})
+        return _out(w, "explicit", args=["--kv-resident", str(w)])
     if unified or be == "metal" or vram <= 0.0:
         return _out(None, "uma_skip" if (unified or be == "metal") else "vram_unknown")
     min_win = 8192 if p >= 2 else 4096

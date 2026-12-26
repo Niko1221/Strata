@@ -287,11 +287,11 @@ class EngineTreePerBackend(unittest.TestCase):
             self.assertEqual(p["build_json"]["cmake_dialect"], "ncsy")
             self.assertEqual((p["build"][3], p["build"][4]), ("--target", "ncsy"))
             self.assertEqual(p["built"], ["strata-nemochonk", "ncsy"])                     # OUTPUT_NAME strata-nemochonk first; an older ncsy tree made ncsy[.exe]
-            for word in ("-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=icx", "-DCMAKE_CXX_COMPILER=" + cxx, "-DNCSY_TARGETS=intel_gpu_bmg_g31", "-DNCSY_VERSION=0.1.85",
+            for word in ("-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=icx", "-DCMAKE_CXX_COMPILER=" + cxx, "-DNCSY_TARGETS=intel_gpu_bmg_g31,intel_gpu_bmg_g21", "-DNCSY_VERSION=0.1.85",
                          "-DNCSY_WITH_PACK_KERNELS=OFF"):                                          # the pack's sycl/nemochonk_sy_*.cpp are not in the release tree (and not the forward pass)
                 self.assertIn(word, cfg)
             self.assertFalse([x for x in cfg if "NEMOCHONK_SYCL" in x or "VENDORED_ZSTD" in x or "NCX_FLEET" in x], cfg)   # none of the root CMake's options
-            self.assertEqual(p["manifest_archs"], ["bmg-g31"])                               # AOT only: Control's arch gate word (feed.engine_fit_reasons)
+            self.assertEqual(p["manifest_archs"], ["bmg-g31", "bmg-g21"])                    # AOT Battlemage B70 + B580 (#11668)
             self.assertEqual(p["program"], "strata-nemochonk.exe" if platform.startswith("windows") else "strata-nemochonk")
             self.assertEqual(p["version"], "0.1.85")
         self.assertIn("-DCMAKE_INSTALL_RPATH=$ORIGIN", self.plan("sycl", "linux-x86_64")["configure"])
@@ -304,6 +304,7 @@ class EngineTreePerBackend(unittest.TestCase):
                                shape="nemochonk")
         hw = {"platform": "windows-x86_64", "backend": "sycl"}
         self.assertEqual(fm.engine_fit_reasons(pkg, dict(hw, intel_archs=["bmg-g31"])), [])
+        self.assertEqual(fm.engine_fit_reasons(pkg, dict(hw, intel_archs=["bmg-g21"])), [])
         self.assertTrue(fm.engine_fit_reasons(pkg, dict(hw, intel_archs=["acm-g10"])))            # an Alchemist PC is not offered a Battlemage-only build
 
     def test_the_target_list_and_the_version_can_be_named(self):
@@ -380,7 +381,7 @@ class EngineTreePerBackend(unittest.TestCase):
                             "--jobs", "6", "--dry-run"], capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         plan = json.loads(r.stdout)
-        self.assertEqual((plan["dialect"], plan["target"], plan["manifest_archs"]), ("ncsy", "ncsy", ["bmg-g31"]))
+        self.assertEqual((plan["dialect"], plan["target"], plan["manifest_archs"]), ("ncsy", "ncsy", ["bmg-g31", "bmg-g21"]))
         self.assertEqual(plan["build"][-2:], ["-j", "6"])
 
 
@@ -666,6 +667,38 @@ class FeedRoundTrip(unittest.TestCase):
             parsed = feedmod.parse(json.dumps(doc).encode(), source="test", key_id=key["key_id"])
             self.assertEqual([p.shape for p in parsed.shape_engines], ["nemochonk"])
             self.assertEqual(shape_engine.component_id(parsed.shape_engines[0].shape), "strata-nemochonk")
+
+    def test_windows_hip_stages_rocm_bin_and_kpack(self):
+        with tempfile.TemporaryDirectory(prefix="strata-nchip-") as tmp:
+            root = Path(tmp)
+            rocm = root / "rocm"
+            rbin = rocm / "bin"
+            (rbin / "rocblas" / "library").mkdir(parents=True)
+            (rbin / "hipblaslt" / "library" / "gfx1201").mkdir(parents=True)
+            (rbin / "hipblaslt" / "library" / "gfx90a").mkdir(parents=True)
+            (rocm / ".kpack").mkdir(parents=True)
+            for name in ("amdhip64_7.dll", "rocblas.dll", "hipblas.dll", "rocm_kpack.dll"):
+                (rbin / name).write_bytes(b"MZ" + b"\x00" * 64)
+            (rbin / "rocblas" / "library" / "TensileLibrary_lazy_gfx1201.dat").write_bytes(b"ok")
+            (rbin / "rocblas" / "library" / "TensileLibrary_lazy_gfx90a.dat").write_bytes(b"skip")
+            (rbin / "hipblaslt" / "library" / "gfx1201" / "k.co").write_bytes(b"ok")
+            (rbin / "hipblaslt" / "library" / "gfx90a" / "k.co").write_bytes(b"skip")
+            (rocm / ".kpack" / "blas_lib_gfx1201.kpack").write_bytes(b"kp")
+            (rocm / ".kpack" / "blas_lib_gfx90a.kpack").write_bytes(b"skip")
+            stage = root / "stage"
+            stage.mkdir()
+            exe = stage / "strata-nemochonk.exe"
+            exe.write_bytes(b"MZ" + b"\x00" * 64)
+            with unittest.mock.patch.object(build.shutil, "which", return_value=None):
+                build.stage_windows_hip_rocm(stage, rocm, ["gfx1201"], exe)
+            self.assertTrue((stage / "rocm" / "bin" / "rocblas.dll").is_file())
+            self.assertTrue((stage / "rocm" / "bin" / "hipblas.dll").is_file())
+            self.assertTrue((stage / "rocm" / "bin" / "rocblas" / "library" / "TensileLibrary_lazy_gfx1201.dat").is_file())
+            self.assertFalse((stage / "rocm" / "bin" / "rocblas" / "library" / "TensileLibrary_lazy_gfx90a.dat").exists())
+            self.assertTrue((stage / "rocm" / "bin" / "hipblaslt" / "library" / "gfx1201" / "k.co").is_file())
+            self.assertFalse((stage / "rocm" / "bin" / "hipblaslt" / "library" / "gfx90a").exists())
+            self.assertTrue((stage / "rocm" / ".kpack" / "blas_lib_gfx1201.kpack").is_file())
+            self.assertFalse((stage / "rocm" / ".kpack" / "blas_lib_gfx90a.kpack").exists())
 
 
 if __name__ == "__main__":

@@ -74790,7 +74790,7 @@
       "last_date": "2026-11-25",
       "status": "opt-in",
       "owner": "kernels/cpu",
-      "note": "microseconds an idle CPU worker spins before sleeping (default 200; 0 sleeps immediately, 20000 restores the older 20 ms busy-spin, #7698)",
+      "note": "microseconds an idle CPU worker spins before sleeping (default 20000 = 20 ms; opt-in 200 keeps unused cores cooler, 0 sleeps immediately, #7698)",
       "retire_after": "",
       "retired_in": ""
     },

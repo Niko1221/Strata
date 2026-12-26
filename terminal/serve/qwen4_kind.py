@@ -357,9 +357,10 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         args = args[:i] + ["--kv-grow"] + args[i:]
     elif not main_conv and qwen4_family.is_gguf_build(build) and "--kv-grow" not in args and qwen4_family.gguf_kv_grow(be):
         # R9700-DEC: a GGUF config written before the GGUF builds grew their K/V (qwen4_family.gguf_kv_grow): the K/V grows on the card instead of streaming to RAM
-        # Never strip --kv-resident when multi-slot (--batch / parallel >= 2) is requested, because the engine disables --kv-grow under --batch!
+        # Never strip --kv-resident when multi-slot (--batch / parallel >= 2) or explicit --kv-resident 0 is requested!
         is_multi_slot = ("--batch" in args) or (int(cfg.get("parallel") or 1) >= 2)
-        if not is_multi_slot:
+        explicit_off = _explicit_kv_resident_off(cfg, args)
+        if not is_multi_slot and not explicit_off:
             args = qwen4_family._with_kv_grow(_without(args, ("--kv-resident",)))
     on_strata = main_conv or not qwen4_family.uses_standalone_host(build or qwen4_family.build_of_file(qwen4_family.model_arg(args)), be, **_route(renv))        # the program `strata` (the GGUF builds, Mac tiers, and CUDA/HIP/SYCL main-route tiers): `--vision` is a bare switch there and the reader is the config's "vision" section
     if on_strata and "--vision" in args:
@@ -542,6 +543,9 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     args = _with_a2_prefill_default(cfg, args, announce=announce)
     from strata_control import user_args as _ua
     args = drop_multi_chat_kv_resident(cfg, args, mine=_ua.capture(cfg))
+    kr_cfg = cfg.get("kv_resident")
+    if isinstance(kr_cfg, int) and not isinstance(kr_cfg, bool) and kr_cfg == 0 and "--kv-resident" not in args:
+        args = list(args) + ["--kv-resident", "0"]
     args = args + kqp_default.lookup_args(cfg, args, announce=announce)       # a single chat on a wide-window (W>8) CUDA package gets the 8-row build's --lookup-max-t 12 (serve/kqp_default.py)
     return with_windows_vram_rule(cfg, args, announce=announce)
 
@@ -892,13 +896,28 @@ SLOT_KV_ENV = "STRATA_SLOT_KV_ELASTIC"
 SLOT_KV_ENV_NAMES = (SLOT_KV_ENV, "STRATA_SHARED_KV_POOL")
 
 
+def _explicit_kv_resident_off(cfg: dict, args: list) -> bool:
+    """True when the config or args explicitly disabled KV streaming via kv_resident=0 / --kv-resident 0."""
+    kr = cfg.get("kv_resident") if isinstance(cfg, dict) else None
+    if isinstance(kr, int) and not isinstance(kr, bool) and kr == 0:
+        return True
+    toks = [str(a) for a in (args or ())]
+    for i in range(len(toks) - 1):
+        if toks[i] == "--kv-resident" and toks[i + 1].strip() == "0":
+            return True
+    return False
+
+
 def with_batch_slot_env(cfg: dict, args: list, env: dict, *, announce: bool = True, vram_gib: float | None = None) -> dict:
     """env for a main-route Qwen4 start with several requests at once:
     - converted `.strata` tier on NVIDIA: STRATA_SLOT_KV_ELASTIC=1 (slots grow K/V on demand).
-    - S4-serve: >= 2 chats on >= 24 GB VRAM (any Qwen4 build): STRATA_KV_AUTO_RESIDENT=0 so the shared K/V pool stays on GPU."""
+    - S4-serve: >= 2 chats on >= 24 GB VRAM (any Qwen4 build): STRATA_KV_AUTO_RESIDENT=0 so the shared K/V pool stays on GPU.
+    - Explicit `--kv-resident 0` / `kv_resident: 0`: STRATA_KV_AUTO_RESIDENT=0 so auto KV-spill never overrides it."""
     from strata_control import qwen4_family
     if not is_qwen4(cfg):
         return env
+    if _explicit_kv_resident_off(cfg, args) and "STRATA_KV_AUTO_RESIDENT" not in env:
+        env["STRATA_KV_AUTO_RESIDENT"] = "0"
     asked = _requested_parallel([str(a) for a in args], cfg)
     if asked and asked >= 2:
         if vram_gib is None:
@@ -922,6 +941,8 @@ def drop_multi_chat_kv_resident(cfg: dict, args: list, *, vram_gib: float | None
     out = [str(a) for a in (args or ())]
     asked = _requested_parallel(out, cfg)
     if not asked or asked < 2 or "--kv-resident" not in out:
+        return out
+    if _explicit_kv_resident_off(cfg, out):
         return out
     if mine and "--kv-resident" in [str(a) for a in mine]:
         return out

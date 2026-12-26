@@ -273,6 +273,19 @@ void test_4tier_host_ram_wddm_ttm_and_uma_guards() {
         CHECK(!res.auto_enabled);
         CHECK(std::strcmp(res.reason, "disabled") == 0);
     }
+    // 6. Explicit --kv-resident 0 (kv_resident_given=true, asked_kv_resident=0) disables auto KV-spill:
+    {
+        for (const int batch : {0, 16}) {
+            auto in = make_q4_case(batch ? 24 : 8, 262144, batch, 64, 96, 12, false, true);
+            in.asked_kv_resident = 0;
+            in.kv_resident_given = true;
+            auto res = kas::plan_auto_kv_spill(in, [&](int64_t w) { return mock_q4lite_total_sessions(262144, w, batch); });
+            CHECK(!res.auto_enabled);
+            CHECK(!res.lifted_explicit);
+            CHECK(res.chosen_kv_resident == 0);
+            CHECK(std::strcmp(res.reason, "explicit_off") == 0);
+        }
+    }
 }
 
 void test_10908_and_11275_unified_ram_rule() {

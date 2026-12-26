@@ -53,6 +53,10 @@ def is_glimmer_model_path(path) -> bool:
     return False
 
 
+def slot_cache_args(args: list[str], cfg: dict, exe: str | None, *, announce: bool = True) -> list[str]:
+    return _mk.slot_cache_args(args, cfg, exe, announce=announce)
+
+
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     return _mk.engine_args(cfg, exe, announce=announce)
 

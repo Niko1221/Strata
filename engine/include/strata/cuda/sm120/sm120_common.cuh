@@ -29,12 +29,21 @@ struct Card {
     int sm_count = 0;
     int vram_gb = 0;  // marketing size: 8, 12, 16, 24, 32, 48, 64, 96, 128
     int l2_bytes = 0;
+    bool integrated = false;
+    int cc_minor = 0;
 };
 
-inline Card classify_card(int sm_count, std::size_t memory_bytes, int l2_bytes) {
+inline bool is_gb10(const Card& c) noexcept {
+    return c.integrated || c.cc_minor == 1;
+}
+
+inline Card classify_card(int sm_count, std::size_t memory_bytes, int l2_bytes,
+                          bool integrated = false, int cc_minor = 0) {
     Card c;
     c.sm_count = sm_count;
     c.l2_bytes = l2_bytes;
+    c.integrated = integrated;
+    c.cc_minor = cc_minor;
     const double gib = static_cast<double>(memory_bytes) / (1024.0 * 1024.0 * 1024.0);
     c.vram_gb = 128;
     for (int size : {8, 12, 16, 24, 32, 48, 64, 96, 128}) {
@@ -43,14 +52,24 @@ inline Card classify_card(int sm_count, std::size_t memory_bytes, int l2_bytes) 
             break;
         }
     }
-    c.tier = sm_count >= 140 || gib >= 28.0 ? Tier::BW_BIG : sm_count >= 64 ? Tier::BW_MID : Tier::BW_SMALL;
+    // Strict per-architecture separation: DGX Spark GB10 (sm_121, 48 SMs, 128 GiB UMA) must NEVER
+    // be promoted into Tier::BW_BIG (170+ SM discrete GDDR7 cards) via gib >= 28.0.
+    const bool discrete_sm120 = !integrated && cc_minor == 0;
+    c.tier = (discrete_sm120 && (sm_count >= 140 || (sm_count >= 64 && gib >= 28.0)))
+                 ? Tier::BW_BIG
+                 : (discrete_sm120 && sm_count >= 64)
+                     ? Tier::BW_MID
+                     : Tier::BW_SMALL;
     return c;
 }
 
 inline cudaError_t query_card(Card* out, int device = 0) {
     cudaDeviceProp p{};
     const cudaError_t e = cudaGetDeviceProperties(&p, device);
-    if (e == cudaSuccess) *out = classify_card(p.multiProcessorCount, p.totalGlobalMem, p.l2CacheSize);
+    if (e == cudaSuccess) {
+        *out = classify_card(p.multiProcessorCount, p.totalGlobalMem, p.l2CacheSize,
+                             p.integrated != 0, p.minor);
+    }
     return e;
 }
 
