@@ -173,6 +173,19 @@ public:
     int kv_dev_limit = 0;
     bool kv_is_host = false;
     bool kv_q8 = false;
+    // Dual-tier --kv-resident <cells>: authoritative full-ctx sparse KV+IndexPool in pinned mapped host RAM
+    // plus hot VRAM prefix window of `kv_resident_cells` tokens (works alongside L3 elastic KV & L2 ConvCache).
+    int kv_resident_req = -1;  // -1 = auto (from plan_memory / HY4_KV_RESIDENT_CELLS), 0 = off, >0 = explicit cells
+    bool kv_resident_on = false;
+    bool kv_using_res = false;
+    int kv_resident_cells = 0;
+    int kv_res_slots = 0;
+    int kv_full_slots = 0;
+    std::vector<void*> h_kcache_full, h_ivg_full, h_pooled_full;
+    std::vector<__half*> d_kcache_full, d_ivg_full, d_pooled_full;
+    std::vector<__half*> kcache_res, ivg_res, pooled_res;
+    size_t kv_vram_bytes = 0;
+    size_t kv_host_bytes = 0;
     int mla_ws_gen = 0;
     uint64_t kv_gen = 0;
     void ensure_logits(int rows) {
@@ -1528,6 +1541,14 @@ public:
             if (hp) (void)hipHostFree(hp);
         }
         kv_host_ptrs.clear();
+        for (__half* dp : kcache_res) { if (dp) (void)hipFree(dp); }
+        for (__half* dp : ivg_res) { if (dp) (void)hipFree(dp); }
+        for (__half* dp : pooled_res) { if (dp) (void)hipFree(dp); }
+        kcache_res.clear();
+        ivg_res.clear();
+        pooled_res.clear();
+        h_kcache_full.clear(); h_ivg_full.clear(); h_pooled_full.clear();
+        d_kcache_full.clear(); d_ivg_full.clear(); d_pooled_full.clear();
     }
     ~Runner() {
         cg_clear();
@@ -1546,6 +1567,14 @@ public:
             if (hp) (void)hipHostFree(hp);
         }
         kv_host_ptrs.clear();
+        for (__half* dp : kcache_res) { if (dp) (void)hipFree(dp); }
+        for (__half* dp : ivg_res) { if (dp) (void)hipFree(dp); }
+        for (__half* dp : pooled_res) { if (dp) (void)hipFree(dp); }
+        kcache_res.clear();
+        ivg_res.clear();
+        pooled_res.clear();
+        h_kcache_full.clear(); h_ivg_full.clear(); h_pooled_full.clear();
+        d_kcache_full.clear(); d_ivg_full.clear(); d_pooled_full.clear();
     }
     ~Runner() {
         destroy_peer_runs();
@@ -1939,52 +1968,184 @@ public:
         if (tail_skip > 0) {
             fprintf(stderr, "[runner] STRATA_HY4_TAIL_SKIP=%d is ON (opt-in): missed CPU/cold-tier experts routed only at rank >= %d in decode/verify are skipped\n", tail_skip, tail_skip);
         }
-        // kv caches (incremental 16K-token VRAM growth when HY4_KV_INIT_SLOTS is set; optional Q8 compressed MLA KV via HY4_KV_Q8=1)
+        // kv caches (dual-tier --kv-resident OR incremental L3 elastic VRAM growth + optional Q8 compressed MLA KV)
         ring = ((512 + Tc + 15) / 16) * 16;
         const int kv_host_mask = getenv("HY4_KV_HOST") ? atoi(getenv("HY4_KV_HOST")) : 0;
         kv_dev_limit = getenv("HY4_KV_DEVPOS") ? atoi(getenv("HY4_KV_DEVPOS")) : 0;
         kv_is_host = (kv_host_mask & 1) != 0;
         kv_q8 = getenv("HY4_KV_Q8") && atoi(getenv("HY4_KV_Q8")) != 0;
-        if (kv_is_host) {
-            kv_alloc_pos = max_ctx;
-        } else {
-            int init_p = max_ctx;
-            if (getenv("HY4_KV_INIT_SLOTS")) init_p = std::min(init_p, std::max(4096, atoi(getenv("HY4_KV_INIT_SLOTS"))));
-            if (kv_dev_limit > 0 && kv_dev_limit < max_ctx) init_p = std::min(init_p, kv_dev_limit);
-            kv_alloc_pos = init_p;
-        }
-        slots_sparse = ((kv_alloc_pos + 8 + 15) / 16) * 16;
-        kcache.resize(c.n_layers);
-        size_t kvbytes = 0;
-        for (int il = 0; il < c.n_layers; ++il) {
-            int slots = c.is_swa[il] ? ring : slots_sparse;
-            size_t by = mla_cache_bytes(slots, kv_q8);
-            if (c.is_swa[il]) {
-                HCK(hipMalloc((void**)&kcache[il], by));
-                HCK(hipMemset(kcache[il], 0, by));
-            } else if (!kv_is_host) {
-                HCK(hipMalloc((void**)&kcache[il], by));
-                HCK(hipMemset(kcache[il], 0, by));
-            } else {
-                kcache[il] = (__half*)dalloc_big<uint8_t>(by, "sparse KV cache", 1);
+
+        // Resolve dual-tier --kv-resident <cells> request (explicit Runner::kv_resident_req or plan_memory HY4_KV_RESIDENT_CELLS)
+        int want_res_cells = 0;
+        if (kv_resident_req > 0) {
+            const int al = (kv_resident_req + 255) & ~255;
+            want_res_cells = std::min(max_ctx, std::max(kKvResidentMinExplicit, al));
+            if (want_res_cells >= max_ctx) want_res_cells = 0;
+        } else if (kv_resident_req < 0) {
+            if (const char* rc = getenv("HY4_KV_RESIDENT_CELLS")) {
+                const int v = atoi(rc);
+                if (v > 0 && v < max_ctx) want_res_cells = std::max(kKvResidentMinExplicit, (v + 255) & ~255);
             }
-            kvbytes += by;
         }
-        // indexer state (sparse layers only; grows in lockstep with sparse KV)
+        kv_resident_on = false;
+        kv_using_res = false;
+        kv_resident_cells = 0;
+        kv_res_slots = 0;
+        kv_full_slots = ((max_ctx + 8 + 15) / 16) * 16;
+        kv_vram_bytes = 0;
+        kv_host_bytes = 0;
+        kcache.assign(c.n_layers, nullptr);
         ivg.assign(c.n_layers, nullptr);
         pooled.assign(c.n_layers, nullptr);
-        for (int il = 0; il < c.n_layers; ++il)
-            if (!c.is_swa[il]) {
-                if (!kv_is_host) {
-                    ivg[il] = dalloc<__half>((size_t)(kv_alloc_pos + 8) * 256);
-                    pooled[il] = dalloc<__half>((size_t)(kv_alloc_pos / 4 + 8) * 128);
-                    HCK(hipMemset(ivg[il], 0, (size_t)(kv_alloc_pos + 8) * 256 * 2));
-                    HCK(hipMemset(pooled[il], 0, (size_t)(kv_alloc_pos / 4 + 8) * 128 * 2));
-                } else {
-                    ivg[il] = dalloc_big<__half>((size_t)(max_ctx + 8) * 256, "IndexPool iv/ig cache", 4);
-                    pooled[il] = dalloc_big<__half>((size_t)(max_ctx / 4 + 8) * 128, "IndexPool pooled keys", 4);
+
+        size_t kvbytes = 0;
+        // Allocate SWA ring caches first (always compact VRAM rings)
+        for (int il = 0; il < c.n_layers; ++il) {
+            if (!c.is_swa[il]) continue;
+            const size_t by = mla_cache_bytes(ring, kv_q8);
+            HCK(hipMalloc((void**)&kcache[il], by));
+            HCK(hipMemset(kcache[il], 0, by));
+            kv_vram_bytes += by;
+            kvbytes += by;
+        }
+
+        if (want_res_cells > 0) {
+            const int rslots = ((want_res_cells + 8 + 15) / 16) * 16;
+            const size_t full_k_by = mla_cache_bytes(kv_full_slots, kv_q8);
+            const size_t res_k_by = mla_cache_bytes(rslots, kv_q8);
+            const size_t full_ivg_by = (size_t)(max_ctx + 8) * 256 * 2;
+            const size_t res_ivg_by = (size_t)(want_res_cells + 8) * 256 * 2;
+            const size_t full_pool_by = (size_t)(max_ctx / 4 + 8) * 128 * 2;
+            const size_t res_pool_by = (size_t)(want_res_cells / 4 + 8) * 128 * 2;
+            h_kcache_full.assign(c.n_layers, nullptr);
+            h_ivg_full.assign(c.n_layers, nullptr);
+            h_pooled_full.assign(c.n_layers, nullptr);
+            d_kcache_full.assign(c.n_layers, nullptr);
+            d_ivg_full.assign(c.n_layers, nullptr);
+            d_pooled_full.assign(c.n_layers, nullptr);
+            kcache_res.assign(c.n_layers, nullptr);
+            ivg_res.assign(c.n_layers, nullptr);
+            pooled_res.assign(c.n_layers, nullptr);
+            std::vector<void*> staged_host;
+            bool ok_res = true;
+            auto alloc_host_mapped = [&](size_t bytes, void*& hp, __half*& dp) -> bool {
+                hp = nullptr;
+                void* dv = nullptr;
+                if (hipHostMalloc(&hp, bytes, hipHostMallocMapped) != hipSuccess) {
+                    (void)hipGetLastError();
+                    hp = nullptr;
+                    return false;
+                }
+                if (hipHostGetDevicePointer(&dv, hp, 0) != hipSuccess) {
+                    (void)hipGetLastError();
+                    (void)hipHostFree(hp);
+                    hp = nullptr;
+                    return false;
+                }
+                std::memset(hp, 0, bytes);
+                staged_host.push_back(hp);
+                dp = (__half*)dv;
+                return true;
+            };
+            auto alloc_vram_zero = [&](size_t bytes, __half*& dp) -> bool {
+                dp = nullptr;
+                if (hipMalloc((void**)&dp, bytes) != hipSuccess) {
+                    (void)hipGetLastError();
+                    dp = nullptr;
+                    return false;
+                }
+                HCK(hipMemset(dp, 0, bytes));
+                return true;
+            };
+            for (int il = 0; ok_res && il < c.n_layers; ++il) {
+                if (c.is_swa[il]) continue;
+                ok_res = alloc_host_mapped(full_k_by, h_kcache_full[il], d_kcache_full[il]) &&
+                         alloc_host_mapped(full_ivg_by, h_ivg_full[il], d_ivg_full[il]) &&
+                         alloc_host_mapped(full_pool_by, h_pooled_full[il], d_pooled_full[il]) &&
+                         alloc_vram_zero(res_k_by, kcache_res[il]) &&
+                         alloc_vram_zero(res_ivg_by, ivg_res[il]) &&
+                         alloc_vram_zero(res_pool_by, pooled_res[il]);
+                if (ok_res) {
+                    kv_host_bytes += full_k_by + full_ivg_by + full_pool_by;
+                    kv_vram_bytes += res_k_by + res_ivg_by + res_pool_by;
+                    kvbytes += res_k_by;
                 }
             }
+            if (ok_res) {
+                for (void* hp : staged_host) kv_host_ptrs.push_back(hp);
+                host_big_bytes += kv_host_bytes;
+                kv_resident_on = true;
+                kv_using_res = true;
+                kv_resident_cells = want_res_cells;
+                kv_res_slots = rslots;
+                kv_alloc_pos = max_ctx;
+                kv_is_host = false;
+                slots_sparse = kv_res_slots;
+                for (int il = 0; il < c.n_layers; ++il) {
+                    if (c.is_swa[il]) continue;
+                    kcache[il] = kcache_res[il];
+                    ivg[il] = ivg_res[il];
+                    pooled[il] = pooled_res[il];
+                }
+                fprintf(stderr, "[runner] --kv-resident active: %d VRAM cells (%.1f MiB VRAM) + %d full ctx pinned host (%.2f GiB RAM)\n",
+                        kv_resident_cells, kv_vram_bytes / 1048576.0, max_ctx, kv_host_bytes / 1073741824.0);
+            } else {
+                // Graceful non-fatal fallback if host pin ceiling or VRAM alloc failed
+                for (void* hp : staged_host) (void)hipHostFree(hp);
+                for (__half* dp : kcache_res) if (dp) (void)hipFree(dp);
+                for (__half* dp : ivg_res) if (dp) (void)hipFree(dp);
+                for (__half* dp : pooled_res) if (dp) (void)hipFree(dp);
+                kcache_res.clear(); ivg_res.clear(); pooled_res.clear();
+                h_kcache_full.clear(); h_ivg_full.clear(); h_pooled_full.clear();
+                d_kcache_full.clear(); d_ivg_full.clear(); d_pooled_full.clear();
+                kv_host_bytes = 0;
+                fprintf(stderr, "[runner] --kv-resident allocation fell back to standard KV path\n");
+            }
+        }
+
+        if (!kv_resident_on) {
+            if (kv_is_host) {
+                kv_alloc_pos = max_ctx;
+            } else {
+                int init_p = max_ctx;
+                if (getenv("HY4_KV_INIT_SLOTS")) init_p = std::min(init_p, std::max(4096, atoi(getenv("HY4_KV_INIT_SLOTS"))));
+                if (kv_dev_limit > 0 && kv_dev_limit < max_ctx) init_p = std::min(init_p, kv_dev_limit);
+                kv_alloc_pos = init_p;
+            }
+            slots_sparse = ((kv_alloc_pos + 8 + 15) / 16) * 16;
+            for (int il = 0; il < c.n_layers; ++il) {
+                if (c.is_swa[il]) continue;
+                const size_t by = mla_cache_bytes(slots_sparse, kv_q8);
+                if (!kv_is_host) {
+                    HCK(hipMalloc((void**)&kcache[il], by));
+                    HCK(hipMemset(kcache[il], 0, by));
+                    kv_vram_bytes += by;
+                } else {
+                    kcache[il] = (__half*)dalloc_big<uint8_t>(by, "sparse KV cache", 1);
+                    kv_host_bytes += by;
+                }
+                kvbytes += by;
+            }
+            // indexer state (sparse layers only; grows in lockstep with sparse KV)
+            for (int il = 0; il < c.n_layers; ++il)
+                if (!c.is_swa[il]) {
+                    if (!kv_is_host) {
+                        const size_t ib = (size_t)(kv_alloc_pos + 8) * 256 * 2;
+                        const size_t pb = (size_t)(kv_alloc_pos / 4 + 8) * 128 * 2;
+                        ivg[il] = dalloc<__half>((size_t)(kv_alloc_pos + 8) * 256);
+                        pooled[il] = dalloc<__half>((size_t)(kv_alloc_pos / 4 + 8) * 128);
+                        HCK(hipMemset(ivg[il], 0, ib));
+                        HCK(hipMemset(pooled[il], 0, pb));
+                        kv_vram_bytes += ib + pb;
+                    } else {
+                        const size_t ib = (size_t)(max_ctx + 8) * 256 * 2;
+                        const size_t pb = (size_t)(max_ctx / 4 + 8) * 128 * 2;
+                        ivg[il] = dalloc_big<__half>((size_t)(max_ctx + 8) * 256, "IndexPool iv/ig cache", 4);
+                        pooled[il] = dalloc_big<__half>((size_t)(max_ctx / 4 + 8) * 128, "IndexPool pooled keys", 4);
+                        kv_host_bytes += ib + pb;
+                    }
+                }
+        }
         ik_f = dalloc<float>((size_t)Tc * 128);
         iv_f = dalloc<float>((size_t)Tc * 128);
         ig_f = dalloc<float>((size_t)Tc * 128);
@@ -2394,6 +2555,7 @@ public:
         lin(p + ".key_gate_projection.weight", ik_h, ig_f, T);
         const int* p0d = capturing ? &d_step->p0 : nullptr;
         hipLaunchKernelGGL(idx::k_idx_store, dim3(T), dim3(128), 0, st, iv_f, ig_f, ivg[il], p0, p0d);
+        if (kv_resident_on) kv_mirror_ivg_(il, p0, p0d, T);
         if (tree && tree->M > 0) {
             // Tree verify: compute temporary per-node pooled keys for groups >= p0/4 along each node's ancestor chain (committed later by commit_tree_path)
             const idx::IdxTree* itd = capturing ? &d_step->idx_tp : nullptr;
@@ -2405,12 +2567,14 @@ public:
             const int ngrp = (T + 3) / 4;
             hipLaunchKernelGGL(idx::k_idx_pool, dim3(ngrp), dim3(128), 0, st, ivg[il], (const float*)tw(p + ".intra_group_ape"), (const float*)tw(p + ".key_norm.weight"), pooled[il], 0,
                                (float)theta(il), c.rms_eps, p0d, T);
+            if (kv_resident_on) kv_mirror_pooled_(il, 0, ngrp, p0d, T);
         } else {
             int g_lo = p0 / 4, g_hi = (p0 + T) / 4 - 1;
             if (g_hi >= g_lo)
                 hipLaunchKernelGGL(idx::k_idx_pool, dim3(g_hi - g_lo + 1), dim3(128), 0, st, ivg[il], (const float*)tw(p + ".intra_group_ape"), (const float*)tw(p + ".key_norm.weight"), pooled[il], g_lo,
                                    (float)theta(il), c.rms_eps, (const int*)nullptr, 0);
             if (vis && g_hi >= g_lo && vis->needs_fix(p0, T)) vis->pool_fix(st, pooled[il], g_lo, g_hi - g_lo + 1, (float)theta(il));  // HY4-VISION hook
+            if (kv_resident_on && g_hi >= g_lo) kv_mirror_pooled_(il, g_lo, g_hi - g_lo + 1, nullptr, T);
         }
     }
 
@@ -2534,6 +2698,7 @@ public:
             vis->fix_k(st, kv_a_out, cache, T, p0, swa ? ring : 0, (float)theta(il), kv_q8);
             vis->fix_q(st, F2, qa_h, T, NH, p0, (float)theta(il));
         }
+        if (!swa && kv_resident_on) kv_mirror_kcache_(il, p0, p0d, T);
         bool use_list = false;
         if (!swa && index_on) {
             { PS _q(this, "idx_update"); idx_update(il, p0, T, tree); }
@@ -3304,9 +3469,187 @@ public:
         fprintf(stderr, "[runner] sparse KV + IndexPool grew in VRAM: %d -> %d positions (%.2f GB total, %.1f ms)\n",
                 old_p, target, (12.0 * (ns * row_b + (target + 8) * 512.0 + (target / 4 + 8) * 256.0)) / 1e9, (now_s() - t0) * 1000.0);
     }
+    // ---- Dual-tier --kv-resident <cells> helpers (hot VRAM prefix <-> authoritative pinned host RAM) ----
+    size_t sparse_kv_row_bytes() const { return kv_q8 ? (size_t)MLA_ROW_Q8_BYTES : ((size_t)576 * 2); }
+
+    void kv_select_tier(int max_needed_pos) {
+        if (!kv_resident_on) return;
+        const bool want_res = (max_needed_pos <= kv_resident_cells);
+        if (want_res == kv_using_res) return;
+        HCK(hipStreamSynchronize(st));
+        kv_using_res = want_res;
+        slots_sparse = want_res ? kv_res_slots : kv_full_slots;
+        for (int il = 0; il < c.n_layers; ++il) {
+            if (c.is_swa[il]) continue;
+            kcache[il] = want_res ? kcache_res[il] : d_kcache_full[il];
+            ivg[il] = want_res ? ivg_res[il] : d_ivg_full[il];
+            pooled[il] = want_res ? pooled_res[il] : d_pooled_full[il];
+        }
+        ++kv_gen;
+#if HY4_HAS_GRAPHS
+        cg_clear();
+#endif
+    }
+
+    void kv_mirror_kcache_(int il, int p0, const int* p0d, int T) {
+        const size_t rb = sparse_kv_row_bytes();
+        if (kv_using_res) {
+            // Mirror newly written VRAM rows [p0, p0 + T) -> authoritative pinned host RAM
+            if (p0d || T <= 8) {
+                hipLaunchKernelGGL(k_kv_mirror_rows, dim3(T), dim3(256), 0, st,
+                                   (uint32_t*)d_kcache_full[il], (const uint32_t*)kcache_res[il],
+                                   p0, p0d, (int)(rb >> 2), 0);
+            } else {
+                const size_t off = (size_t)p0 * rb;
+                HCK(hipMemcpyAsync((uint8_t*)h_kcache_full[il] + off, (const uint8_t*)kcache_res[il] + off,
+                                   (size_t)T * rb, hipMemcpyDeviceToHost, st));
+            }
+        } else if (p0d) {
+            hipLaunchKernelGGL(k_kv_mirror_rows, dim3(T), dim3(256), 0, st,
+                               (uint32_t*)kcache_res[il], (const uint32_t*)d_kcache_full[il],
+                               p0, p0d, (int)(rb >> 2), kv_resident_cells);
+        } else if (p0 < kv_resident_cells) {
+            // Chunk straddles or lies inside [0, kv_resident_cells) while writing to host: keep VRAM hot window fresh!
+            const int cnt = std::min(T, kv_resident_cells - p0);
+            if (cnt > 0) {
+                const size_t off = (size_t)p0 * rb;
+                HCK(hipMemcpyAsync((uint8_t*)kcache_res[il] + off, (const uint8_t*)h_kcache_full[il] + off,
+                                   (size_t)cnt * rb, hipMemcpyHostToDevice, st));
+            }
+        }
+    }
+
+    void kv_mirror_ivg_(int il, int p0, const int* p0d, int T) {
+        constexpr size_t IVG_RB = 256 * 2;
+        if (kv_using_res) {
+            if (p0d || T <= 8) {
+                hipLaunchKernelGGL(k_kv_mirror_rows, dim3(T), dim3(128), 0, st,
+                                   (uint32_t*)d_ivg_full[il], (const uint32_t*)ivg_res[il],
+                                   p0, p0d, (int)(IVG_RB >> 2), 0);
+            } else {
+                const size_t off = (size_t)p0 * IVG_RB;
+                HCK(hipMemcpyAsync((uint8_t*)h_ivg_full[il] + off, (const uint8_t*)ivg_res[il] + off,
+                                   (size_t)T * IVG_RB, hipMemcpyDeviceToHost, st));
+            }
+        } else if (p0d) {
+            hipLaunchKernelGGL(k_kv_mirror_rows, dim3(T), dim3(128), 0, st,
+                               (uint32_t*)ivg_res[il], (const uint32_t*)d_ivg_full[il],
+                               p0, p0d, (int)(IVG_RB >> 2), kv_resident_cells);
+        } else if (p0 < kv_resident_cells) {
+            const int cnt = std::min(T, kv_resident_cells - p0);
+            if (cnt > 0) {
+                const size_t off = (size_t)p0 * IVG_RB;
+                HCK(hipMemcpyAsync((uint8_t*)ivg_res[il] + off, (const uint8_t*)h_ivg_full[il] + off,
+                                   (size_t)cnt * IVG_RB, hipMemcpyHostToDevice, st));
+            }
+        }
+    }
+
+    void kv_mirror_pooled_(int il, int g_lo, int ngrp, const int* p0d, int T_pool) {
+        constexpr size_t POOL_RB = 128 * 2;
+        if (ngrp <= 0) return;
+        if (kv_using_res) {
+            if (p0d || ngrp <= 8) {
+                hipLaunchKernelGGL(k_kv_mirror_pooled, dim3(ngrp), dim3(64), 0, st,
+                                   (uint32_t*)d_pooled_full[il], (const uint32_t*)pooled_res[il],
+                                   g_lo, p0d, T_pool, 0);
+            } else {
+                const size_t off = (size_t)g_lo * POOL_RB;
+                HCK(hipMemcpyAsync((uint8_t*)h_pooled_full[il] + off, (const uint8_t*)pooled_res[il] + off,
+                                   (size_t)ngrp * POOL_RB, hipMemcpyDeviceToHost, st));
+            }
+        } else if (p0d) {
+            hipLaunchKernelGGL(k_kv_mirror_pooled, dim3(ngrp), dim3(64), 0, st,
+                               (uint32_t*)pooled_res[il], (const uint32_t*)d_pooled_full[il],
+                               g_lo, p0d, T_pool, kv_resident_cells / 4);
+        } else {
+            const int max_res_grp = kv_resident_cells / 4;
+            if (g_lo < max_res_grp) {
+                const int cnt = std::min(ngrp, max_res_grp - g_lo);
+                if (cnt > 0) {
+                    const size_t off = (size_t)g_lo * POOL_RB;
+                    HCK(hipMemcpyAsync((uint8_t*)pooled_res[il] + off, (const uint8_t*)h_pooled_full[il] + off,
+                                       (size_t)cnt * POOL_RB, hipMemcpyHostToDevice, st));
+                }
+            }
+        }
+    }
+
+    // ConvCache (L2) sparse KV/IndexPool bridge: works identically for full VRAM, L3 elastic, host-KV, and --kv-resident!
+    const void* sparse_kv_src_ptr(int il) const {
+        return kv_resident_on ? h_kcache_full[il] : (const void*)kcache[il];
+    }
+    const void* sparse_ivg_src_ptr(int il) const {
+        return kv_resident_on ? h_ivg_full[il] : (const void*)ivg[il];
+    }
+    const void* sparse_pooled_src_ptr(int il) const {
+        return kv_resident_on ? h_pooled_full[il] : (const void*)pooled[il];
+    }
+    void sparse_kv_read_host(int il, void* dst, size_t bytes) const {
+        if (kv_resident_on) std::memcpy(dst, h_kcache_full[il], bytes);
+        else HCK(hipMemcpy(dst, kcache[il], bytes, hipMemcpyDefault));
+    }
+    void sparse_ivg_read_host(int il, void* dst, size_t bytes) const {
+        if (kv_resident_on) std::memcpy(dst, h_ivg_full[il], bytes);
+        else HCK(hipMemcpy(dst, ivg[il], bytes, hipMemcpyDefault));
+    }
+    void sparse_pooled_read_host(int il, void* dst, size_t bytes) const {
+        if (kv_resident_on) std::memcpy(dst, h_pooled_full[il], bytes);
+        else HCK(hipMemcpy(dst, pooled[il], bytes, hipMemcpyDefault));
+    }
+    void sparse_kv_write_from_host(int il, const void* src, int n_tok) {
+        const size_t rb = sparse_kv_row_bytes();
+        const size_t bytes = (size_t)n_tok * rb;
+        if (kv_resident_on) {
+            std::memcpy(h_kcache_full[il], src, bytes);
+            const int rc = std::min(n_tok, kv_resident_cells);
+            if (rc > 0) HCK(hipMemcpy(kcache_res[il], src, (size_t)rc * rb, hipMemcpyHostToDevice));
+        } else {
+            HCK(hipMemcpy(kcache[il], src, bytes, hipMemcpyDefault));
+        }
+    }
+    void sparse_ivg_write_from_host(int il, const void* src, int n_tok) {
+        const size_t bytes = (size_t)n_tok * 256 * 2;
+        if (kv_resident_on) {
+            std::memcpy(h_ivg_full[il], src, bytes);
+            const int rc = std::min(n_tok, kv_resident_cells);
+            if (rc > 0) HCK(hipMemcpy(ivg_res[il], src, (size_t)rc * 256 * 2, hipMemcpyHostToDevice));
+        } else {
+            HCK(hipMemcpy(ivg[il], src, bytes, hipMemcpyDefault));
+        }
+    }
+    void sparse_pooled_write_from_host(int il, const void* src, int n_grp) {
+        const size_t bytes = (size_t)n_grp * 128 * 2;
+        if (kv_resident_on) {
+            std::memcpy(h_pooled_full[il], src, bytes);
+            const int rg = std::min(n_grp, kv_resident_cells / 4 + 1);
+            if (rg > 0) HCK(hipMemcpy(pooled_res[il], src, (size_t)rg * 128 * 2, hipMemcpyHostToDevice));
+        } else {
+            HCK(hipMemcpy(pooled[il], src, bytes, hipMemcpyDefault));
+        }
+    }
+    // Sync hot VRAM resident prefix [0, min(n_tok, kv_resident_cells)) from authoritative host buffer after SSD restore.
+    void sparse_res_sync_from_host(int il, int n_tok) {
+        if (!kv_resident_on || n_tok <= 0) return;
+        const size_t rb = sparse_kv_row_bytes();
+        const int rc = std::min(n_tok, kv_resident_cells);
+        const int rg = std::min(n_tok / 4 + 1, kv_resident_cells / 4 + 1);
+        if (rc > 0) {
+            HCK(hipMemcpy(kcache_res[il], h_kcache_full[il], (size_t)rc * rb, hipMemcpyHostToDevice));
+            HCK(hipMemcpy(ivg_res[il], h_ivg_full[il], (size_t)rc * 256 * 2, hipMemcpyHostToDevice));
+        }
+        if (rg > 0) {
+            HCK(hipMemcpy(pooled_res[il], h_pooled_full[il], (size_t)rg * 128 * 2, hipMemcpyHostToDevice));
+        }
+    }
+
     // make room for positions < need; false when need exceeds the context
     bool kv_ensure(int need) {
         if (need > max_ctx + 8) return false;
+        if (kv_resident_on) {
+            kv_select_tier(need);
+            return need <= slots_sparse;
+        }
         if (!kv_is_host && need > kv_alloc_pos) kv_grow_to(need);
         return need <= slots_sparse;
     }
@@ -3330,6 +3673,10 @@ public:
                 const bool swa = c.is_swa[il];
                 mla_compact_kv(st, kcache[il], swa ? ring : slots_sparse, p0, swa ? ring : 0, src, kv_q8);
                 if (!swa && index_on) hipLaunchKernelGGL(idx::k_idx_compact_ivg, dim3(1), dim3(256), 0, st, ivg[il], p0, isrc);
+                if (!swa && kv_resident_on) {
+                    kv_mirror_kcache_(il, p0, nullptr, cnt);
+                    if (index_on) kv_mirror_ivg_(il, p0, nullptr, cnt);
+                }
             }
         }
         if (index_on) {
@@ -3340,6 +3687,7 @@ public:
                     const std::string p = L(il) + ".self_attn.compressed_indexer";
                     hipLaunchKernelGGL(idx::k_idx_pool, dim3(g_hi - g_lo + 1), dim3(128), 0, st, ivg[il], (const float*)tw(p + ".intra_group_ape"), (const float*)tw(p + ".key_norm.weight"),
                                        pooled[il], g_lo, (float)theta(il), c.rms_eps, (const int*)nullptr, 0);
+                    if (kv_resident_on) kv_mirror_pooled_(il, g_lo, g_hi - g_lo + 1, nullptr, cnt);
                 }
             }
         }
@@ -3538,7 +3886,7 @@ public:
         const bool split_experts = has_expert_peers();
         key.route_now = (!g.is_gguf && (tune & TN_ROUTE) && T == 1 && !hyb && !split_experts) ? 1 : 0;
         key.nof = (T <= 4 && (tune & TN_NOF2H) && !hyb && !split_experts) ? 1 : 0;
-        key.kv_is_host = kv_is_host ? 1 : 0;
+        key.kv_is_host = (kv_is_host || (kv_resident_on && !kv_using_res)) ? 1 : 0;
         key.kv_q8 = kv_q8 ? 1 : 0;
         key.slots_sparse = slots_sparse;
         key.engram_ready = engram_ready ? 1 : 0;
@@ -3837,12 +4185,16 @@ public:
     }
 #endif
     bool forward_chunk(const int32_t* tok_all, int p0, int T, std::string& err, const TreeSpec* tree = nullptr) {
-        if (!kv_is_host && p0 + T + 16 > kv_alloc_pos) kv_grow_to(p0 + T + 16);
+        const bool is_tree = tree != nullptr && tree->M > 0;
+        if (kv_resident_on) {
+            kv_select_tier(p0 + T);
+        } else if (!kv_is_host && p0 + T + 16 > kv_alloc_pos) {
+            kv_grow_to(p0 + T + 16);
+        }
         if (T <= 8 && total_vcache_nslots() > 0) {
             vcache_decay_step(T);
             vcache_poll_commit();
         }
-        const bool is_tree = tree != nullptr && tree->M > 0;
 #if HY4_HAS_GRAPHS
         bool cg_remote_hyb = false;
 #ifdef STRATA_HY4_DISTRIBUTED

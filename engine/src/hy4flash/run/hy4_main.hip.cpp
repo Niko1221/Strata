@@ -425,6 +425,7 @@ int main(int argc, char** argv) {
     SpecCfg scfg;
     SampleOpts cli_samp;
     int tail_skip_arg = 0;  // opt-in only (0 = OFF by default)
+    int kv_resident_arg = -1;  // --kv-resident <cells>: -1=auto, 0=off, >0=hot VRAM window cells
     double vram_experts_gb = -1.0, ram_experts_gb = -1.0;
     std::string dump_dfly_batch, dump_dfly_out;
     int dump_dfly_gen = 384;
@@ -544,6 +545,7 @@ int main(int argc, char** argv) {
             const std::string v = nxt();
             if (atof(v.c_str()) >= 0.0) hy4_setenv("HY4_ENGRAM_CACHE_MIB", v.c_str(), 1);
         }
+        else if (a == "--kv-resident") kv_resident_arg = atoi(nxt().c_str());
         else if (a == "--kv") {
             std::string kv = nxt();
             if (kv == "fp16" || kv == "f16") {
@@ -677,6 +679,7 @@ int main(int argc, char** argv) {
         so.peer_devs = peer_devs;
         so.vram_experts_gb = vram_experts_gb;
         so.ram_experts_gb = ram_experts_gb;
+        so.kv_resident = kv_resident_arg;
         so.layer_split = layer_split;
 #ifdef STRATA_HY4_DISTRIBUTED
         if (mpi_experts) {
@@ -714,7 +717,7 @@ int main(int argc, char** argv) {
         return hy4_serve_main(so);
     }
     if (model.empty()) {
-        fprintf(stderr, "usage: strata-hy4 --model SQ64.strata --engram Engram-Q8.strata --tokens ids.txt [--gen N] [--chunk N] [--ctx N] [--gpus 0,1] [--dump] [--all-logits] [--out dir]\n");
+        fprintf(stderr, "usage: strata-hy4 --model SQ64.strata --engram Engram-Q8.strata --tokens ids.txt [--gen N] [--chunk N] [--ctx N] [--kv-resident N] [--gpus 0,1] [--dump] [--all-logits] [--out dir]\n");
         return 2;
     }
     hipDeviceProp_t p;
@@ -752,7 +755,7 @@ int main(int argc, char** argv) {
         vision_path = find_companion_mmproj(model);
     }
     const bool cli_vision_gpu = !vision_path.empty() && !VisionEncoder::should_use_cpu(vision_mode);
-    chunk = plan_memory(max_ctx > 0 ? max_ctx : 32768, chunk, tot, model, !peer_devs.empty(), cli_vision_gpu, (int)peer_devs.size(), min_peer_tot, fr, draft != "off");
+    chunk = plan_memory(max_ctx > 0 ? max_ctx : 32768, chunk, tot, model, !peer_devs.empty(), cli_vision_gpu, (int)peer_devs.size(), min_peer_tot, fr, draft != "off", kv_resident_arg);
     GpuModel g;
     g.primary_gpu = primary_gpu;
     g.planned_chunk = chunk;
@@ -804,6 +807,7 @@ int main(int argc, char** argv) {
     r.prof = prof;
     r.prof2 = prof2;
     r.tail_skip = tail_skip_arg;
+    r.kv_resident_req = kv_resident_arg;
     const bool cli_draft_req = (draft == "dfly2" || draft == "dfly2.1" || draft == "mtp" || (!draft_model.empty() && draft != "off"));
     r.det_mix = det_flag || cli_draft_req;
     const bool spec_mode = cli_draft_req && gen > 0 && !alloc_only;

@@ -15,6 +15,7 @@
 
 #include "hy4_io.h"
 #include "hy4_gguf_loader.h"
+#include "hy4_kv_resident.h"
 #include "hy4_manifest.h"
 #include "hy4_plan_math.h"
 #include "hy4_uma_pool.h"
@@ -465,7 +466,7 @@ inline bool want_gguf_trunk_q8(size_t total_vram) {
     return !gpu_is_uma() && total_vram > 0 && total_vram < (36ull << 30);
 }
 
-inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& model_path, bool multi_gpu = false, bool has_vision = false, int n_peers = 0, size_t min_peer_total = 0, size_t free_bytes = 0, bool has_draft = true) {
+inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& model_path, bool multi_gpu = false, bool has_vision = false, int n_peers = 0, size_t min_peer_total = 0, size_t free_bytes = 0, bool has_draft = true, int kv_resident_arg = -1) {
     const double GB = 1e9, tot = (double)total / GB;
     const double free_gb = (free_bytes > 0 && free_bytes <= total) ? ((double)free_bytes / GB) : tot;
     const double eff_tot = std::min(tot, free_gb + 0.35);
@@ -498,13 +499,31 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
         kv_q8 = atoi(getenv("HY4_KV_Q8")) != 0;
     }
     const double kv_row_b = kv_q8 ? 656.0 : 1152.0;
+    // Plan explicit or OOTB auto --kv-resident <cells> (authoritative full-ctx pinned host KV + hot VRAM window).
+    // Respects Windows WDDM commit ceilings, Linux cgroup v1/v2 memory.stat, and Linux AMDGPU ttm.pages_limit.
+    int eff_kv_res_arg = kv_resident_arg;
+    if (eff_kv_res_arg < 0) {
+        if (const char* kr = getenv("HY4_KV_RESIDENT")) eff_kv_res_arg = atoi(kr);
+    }
+    const bool explicit_kv_host_env = (getenv("HY4_KV_HOST") != nullptr);
+    const uint64_t host_pin_cap = kv_host_pin_ceiling_bytes();
+    const KvResidentDecision krd = plan_kv_resident(
+        eff_tot * 1.0e9 / 1073741824.0, max_ctx, kv_q8, 12,
+        gpu_is_uma(), host_pin_cap, eff_kv_res_arg, explicit_kv_host_env);
+    if (krd.enabled) {
+        char rb[16];
+        snprintf(rb, sizeof rb, "%d", krd.resident_cells);
+        hy4_setenv("HY4_KV_RESIDENT_CELLS", rb, 1);
+    } else {
+        hy4_setenv("HY4_KV_RESIDENT_CELLS", "0", 1);
+    }
     // Elastic KV initial sizing on single discrete cards (< 44 GiB, i.e. <= 32 GB cards) so idle KV never starves hot experts on 4-32 GB cards:
     //   <= 8 GB -> init 4096 (step 4096); 12 GB -> init 8192 (step 8192); 16..32 GB -> init 16384 (step 16384).
     // 48 GB cards (47.4 GiB >= 44 GiB) allocate full max_ctx KV directly without under-reserving (#6693).
     const double per_pos = 12.0 * kv_row_b + 12.0 * 512.0 + 12.0 * 64.0;
-    int init_slots = max_ctx;
+    int init_slots = krd.enabled ? krd.resident_cells : max_ctx;
     int kv_step = 16384;
-    if (!multi_gpu && !getenv("HY4_KV_NO_GROW") && total < (44ull << 30)) {
+    if (!krd.enabled && !multi_gpu && !getenv("HY4_KV_NO_GROW") && total < (44ull << 30)) {
         const int target_init = (tot <= 9.0) ? 4096 : (tot <= 13.5 ? 8192 : 16384);
         kv_step = target_init;
         if (max_ctx > target_init) {
@@ -560,9 +579,9 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
     // Check if initial elastic KV fits in VRAM with WDDM floor + DFly2; on 4-6 GB cards (where trunk spills or barely fits), put KV in pinned host RAM.
     const double trunk_in_vram = (eff_tot < trunk + wddm_floor + 0.50) ? 0.0 : trunk;
     int mask = 0;
-    if (trunk_in_vram + work_gb + pivg + rows + wkv + cublas_gb + dfly_gb + wddm_floor > eff_tot) mask |= 1;
+    if (!krd.enabled && trunk_in_vram + work_gb + pivg + rows + wkv + cublas_gb + dfly_gb + wddm_floor > eff_tot) mask |= 1;
     long dev_pos = 0;
-    if ((mask & 1) && !getenv("HY4_KV_HOST")) {
+    if (!krd.enabled && (mask & 1) && !getenv("HY4_KV_HOST")) {
         const double avail = eff_tot - trunk_in_vram - work_gb - wkv - cublas_gb - dfly_gb - wddm_floor;
         dev_pos = avail > 0 ? (long)(avail * GB / per_pos) / 1024 * 1024 : 0;
         if (dev_pos >= 4096 && dev_pos < max_ctx && trunk_in_vram > 0.0) {
@@ -572,7 +591,10 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
             hy4_setenv("HY4_KV_DEVPOS", b, 1);
         } else dev_pos = 0;
     }
-    if (getenv("HY4_KV_HOST")) mask = atoi(getenv("HY4_KV_HOST"));
+    if (krd.enabled) {
+        mask = 0;
+        hy4_setenv("HY4_KV_HOST", "0", 1);
+    } else if (getenv("HY4_KV_HOST")) mask = atoi(getenv("HY4_KV_HOST"));
     else {
         char m[8];
         snprintf(m, sizeof m, "%d", mask);
@@ -580,7 +602,8 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
     }
     {
         char b[32];
-        const double host_kv = ((mask & 1) || dev_pos) ? (rows + (dev_pos ? pivg : 0.0)) : 0.0;
+        const double host_kv = krd.enabled ? ((double)krd.full_host_bytes / GB)
+                             : (((mask & 1) || dev_pos) ? (rows + (dev_pos ? pivg : 0.0)) : 0.0);
         const double host_emb = host_embed ? 0.40 : 0.0;
         const double host_trunk = (trunk_in_vram == 0.0) ? trunk : 0.0;
         const double host_bounce = (tot < 48.0) ? ((tot >= 20.0) ? 0.82 : ((tot >= 10.0) ? 0.28 : 0.22)) : 0.0;
@@ -592,10 +615,11 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
         // never starves hot experts on 4-32 GB cards; load_experts_tiered ensures reclaimable vcache slabs cover KV growth
         // and kv_grow_to() spills cleanly to host RAM if context reaches 1M (#6693).
         const double full_kv_gb = rows + pivg;
-        const bool elastic_kv_vram = !(mask & 1) && !dev_pos && (init_slots < max_ctx) && (total < (44ull << 30));
-        const double kv_res = (mask & 1) ? 0.0
+        const bool elastic_kv_vram = !krd.enabled && !(mask & 1) && !dev_pos && (init_slots < max_ctx) && (total < (44ull << 30));
+        const double kv_res = krd.enabled ? ((double)krd.vram_res_bytes / GB)
+                            : ((mask & 1) ? 0.0
                             : (dev_pos ? (dev_pos * per_pos / GB)
-                            : (elastic_kv_vram ? kv_init_gb : full_kv_gb));
+                            : (elastic_kv_vram ? kv_init_gb : full_kv_gb)));
         if (elastic_kv_vram && full_kv_gb > kv_init_gb) {
             char bg[32];
             snprintf(bg, sizeof bg, "%.2f", std::max(0.0, full_kv_gb - kv_init_gb));
@@ -617,6 +641,12 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
     }
     fprintf(stderr, "[plan] ctx %d (init %d, kv=%s) chunk %d: buffers ~%.2f GB, KV+idx %.2f GB (128K full %.2f GB), dfly %.2f GB, floor %.2f GB, trunk %.2f GB%s on %.1f/%.1f GB -> host mask %d; reserve %s GiB\n",
             max_ctx, init_slots, kv_q8 ? "q8" : "fp16", chunk, work_gb, kv_init_gb, rows + pivg, dfly_gb, wddm_floor, trunk, host_embed ? " (embed in RAM)" : "", free_gb, tot, atoi(getenv("HY4_KV_HOST")), getenv("HY4_RESERVE_GB"));
+    if (krd.enabled) {
+        fprintf(stderr, "[plan] --kv-resident active (%s): %d VRAM cells (%.1f MiB VRAM) + %d full ctx pinned host (%.2f GiB RAM, pin cap %.1f GiB) -> saved %.2f GiB VRAM\n",
+                krd.reason, krd.resident_cells, krd.vram_res_bytes / 1048576.0, max_ctx,
+                krd.full_host_bytes / 1073741824.0, host_pin_cap / 1073741824.0,
+                (double)(krd.full_host_bytes > krd.vram_res_bytes ? (krd.full_host_bytes - krd.vram_res_bytes) : 0) / 1073741824.0);
+    }
     if (dev_pos) fprintf(stderr, "[plan] growable KV: up to %ld positions stay in VRAM, moves to pinned host memory if context exceeds that\n", dev_pos);
     return chunk;
 }

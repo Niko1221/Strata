@@ -1096,7 +1096,7 @@ struct DFly2 {
 #endif
             DgKey key{};
             key.K = K; key.list_mask = lmask; key.s_causal = s_causal; key.rv = N;
-            key.kv_is_host = r.kv_is_host ? 1 : 0;
+            key.kv_is_host = (r.kv_is_host || (r.kv_resident_on && !r.kv_using_res)) ? 1 : 0;
             key.kv_q8 = r.kv_q8 ? 1 : 0;
             key.slots_sparse = r.slots_sparse;
             key.lin_gemv_max = skd::lin_gemv_max_m();
@@ -1184,7 +1184,7 @@ struct DFly2 {
 #endif
             DgKey key{};
             key.K = K; key.list_mask = lmask; key.s_causal = s_causal; key.rv = N;
-            key.kv_is_host = r.kv_is_host ? 1 : 0;
+            key.kv_is_host = (r.kv_is_host || (r.kv_resident_on && !r.kv_using_res)) ? 1 : 0;
             key.kv_q8 = r.kv_q8 ? 1 : 0;
             key.slots_sparse = r.slots_sparse;
             key.lin_gemv_max = skd::lin_gemv_max_m();

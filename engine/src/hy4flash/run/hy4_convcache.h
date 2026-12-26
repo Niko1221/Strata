@@ -267,9 +267,9 @@ public:
             for (int l = 0; l < nl_; ++l) {
                 if (swa(l)) continue;
                 const size_t kvb = (size_t)fwd * row_b(), ivb = (size_t)fwd * IVG_B, plb = (size_t)(fwd / 4 + 1) * POOL_B;
-                HCK(hipMemcpy(dst + off, r.kcache[l], kvb, hipMemcpyDefault)); off += kvb;
-                HCK(hipMemcpy(dst + off, r.ivg[l], ivb, hipMemcpyDefault)); off += ivb;
-                HCK(hipMemcpy(dst + off, r.pooled[l], plb, hipMemcpyDefault)); off += plb;
+                r.sparse_kv_read_host(l, dst + off, kvb); off += kvb;
+                r.sparse_ivg_read_host(l, dst + off, ivb); off += ivb;
+                r.sparse_pooled_read_host(l, dst + off, plb); off += plb;
             }
         } else {
             e.in_ram = false;
@@ -286,8 +286,14 @@ public:
             if (ok && h.nring == 2) ok = wr(fd, ck_ptr_(), ring_set_bytes());
             for (int l = 0; ok && l < nl_; ++l) {
                 if (swa(l)) continue;
-                ok = d2f(fd, r.kcache[l], (size_t)fwd * row_b()) && d2f(fd, r.ivg[l], (size_t)fwd * IVG_B) &&
-                     d2f(fd, r.pooled[l], (size_t)(fwd / 4 + 1) * POOL_B);
+                if (r.kv_resident_on) {
+                    ok = wr(fd, r.sparse_kv_src_ptr(l), (size_t)fwd * row_b()) &&
+                         wr(fd, r.sparse_ivg_src_ptr(l), (size_t)fwd * IVG_B) &&
+                         wr(fd, r.sparse_pooled_src_ptr(l), (size_t)(fwd / 4 + 1) * POOL_B);
+                } else {
+                    ok = d2f(fd, r.kcache[l], (size_t)fwd * row_b()) && d2f(fd, r.ivg[l], (size_t)fwd * IVG_B) &&
+                         d2f(fd, r.pooled[l], (size_t)(fwd / 4 + 1) * POOL_B);
+                }
             }
             ok = close_fd(fd) && ok;
             std::error_code ec;
@@ -365,9 +371,9 @@ public:
             const size_t kvb = (size_t)h.ntok * row_b(), ivb = (size_t)h.ntok * IVG_B, plb = (size_t)(h.ntok / 4 + 1) * POOL_B;
             for (int l = 0; l < nl_; ++l) {
                 if (swa(l)) continue;
-                HCK(hipMemcpy(r.kcache[l], src + off, (size_t)s * row_b(), hipMemcpyDefault));
-                HCK(hipMemcpy(r.ivg[l], src + off + kvb, (size_t)s * IVG_B, hipMemcpyDefault));
-                HCK(hipMemcpy(r.pooled[l], src + off + kvb + ivb, (size_t)(s / 4 + 1) * POOL_B, hipMemcpyDefault));
+                r.sparse_kv_write_from_host(l, src + off, s);
+                r.sparse_ivg_write_from_host(l, src + off + kvb, s);
+                r.sparse_pooled_write_from_host(l, src + off + kvb + ivb, s / 4 + 1);
                 off += kvb + ivb + plb;
             }
         } else {
@@ -388,8 +394,15 @@ public:
             const size_t kvb = (size_t)h.ntok * row_b(), ivb = (size_t)h.ntok * IVG_B, plb = (size_t)(h.ntok / 4 + 1) * POOL_B;
             for (int l = 0; ok && l < nl_; ++l) {
                 if (swa(l)) continue;
-                ok = f2d(fd, off, r.kcache[l], (size_t)s * row_b()) && f2d(fd, off + kvb, r.ivg[l], (size_t)s * IVG_B) &&
-                     f2d(fd, off + kvb + ivb, r.pooled[l], (size_t)(s / 4 + 1) * POOL_B);
+                if (r.kv_resident_on) {
+                    ok = rd(fd, off, r.h_kcache_full[l], (size_t)s * row_b()) &&
+                         rd(fd, off + kvb, r.h_ivg_full[l], (size_t)s * IVG_B) &&
+                         rd(fd, off + kvb + ivb, r.h_pooled_full[l], (size_t)(s / 4 + 1) * POOL_B);
+                    if (ok) r.sparse_res_sync_from_host(l, s);
+                } else {
+                    ok = f2d(fd, off, r.kcache[l], (size_t)s * row_b()) && f2d(fd, off + kvb, r.ivg[l], (size_t)s * IVG_B) &&
+                         f2d(fd, off + kvb + ivb, r.pooled[l], (size_t)(s / 4 + 1) * POOL_B);
+                }
                 off += kvb + ivb + plb;
             }
             close_fd(fd);

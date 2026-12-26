@@ -760,20 +760,47 @@ struct VisionCtx {
     }
     bool active() const { return !spans.empty(); }
 
-    // ids = the whole (expanded) prompt, recs = its pictures in order. Encodes every picture (enc must be loaded) into d_rows.
-    bool setup(VisionEncoder& enc, const std::vector<int32_t>& ids, const std::vector<hy4::ImageRec>& recs, int max_chunk, std::string& err) {
+    // ids = the whole (expanded) prompt, recs = its pictures in order.
+    // G4: encodes ONLY pictures ending strictly after `resume_start` (0 ms ViT when all pictures are already in KV!),
+    // while ALWAYS building & uploading full 3D mRoPE `d_tab` & `pos.delta` so post-image text/decode positions stay exact!
+    bool setup_for_resume(VisionEncoder* enc, const std::vector<int32_t>& ids, const std::vector<hy4::ImageRec>& recs,
+                          int resume_start, int max_chunk, int img_tok_id, std::string& err, int* out_encoded_pics = nullptr) {
         release();
-        image_token = enc.vi.c.image_token;
+        if (out_encoded_pics) *out_encoded_pics = 0;
+        image_token = (enc && enc->loaded) ? enc->vi.c.image_token : img_tok_id;
         if (!hy4::build_image_spans(ids, image_token, recs, spans, pos, err)) return false;
-        int total = 0;
-        for (const hy4::ImageSpan& s : spans) total += s.n;
-        n_rows = total;
-        d_rows = dalloc<float>((size_t)total * HID);
-        const double t0 = vit::tnow();
-        for (size_t k = 0; k < recs.size(); ++k) {
-            if (!enc.encode(recs[k].rgb.data(), recs[k].h, recs[k].w, d_rows + (size_t)spans[k].row0 * HID, err)) return false;
+        int total_enc = 0;
+        int n_enc_pics = 0;
+        for (size_t k = 0; k < spans.size(); ++k) {
+            if (spans[k].start + spans[k].n > resume_start) {
+                spans[k].row0 = total_enc;
+                total_enc += spans[k].n;
+                ++n_enc_pics;
+            } else {
+                spans[k].row0 = -1;  // already cached in KV prefix [0, resume_start)
+            }
         }
-        t_encode = vit::tnow() - t0;
+        n_rows = total_enc;
+        if (total_enc > 0) {
+            if (!enc || !enc->loaded) {
+                err = "vision encoder not loaded for uncached image";
+                release();
+                return false;
+            }
+            d_rows = dalloc<float>((size_t)total_enc * HID);
+            const double t0 = vit::tnow();
+            for (size_t k = 0; k < recs.size(); ++k) {
+                if (spans[k].row0 < 0) continue;
+                if (!enc->encode(recs[k].rgb.data(), recs[k].h, recs[k].w, d_rows + (size_t)spans[k].row0 * HID, err)) {
+                    release();
+                    return false;
+                }
+            }
+            t_encode = vit::tnow() - t0;
+        } else {
+            t_encode = 0.0;
+        }
+        if (out_encoded_pics) *out_encoded_pics = n_enc_pics;
         mask.assign(ids.size(), 0);
         for (const hy4::ImageSpan& s : spans)
             for (int j = 0; j < s.n; ++j) mask[s.start + j] = 1;
@@ -786,14 +813,20 @@ struct VisionCtx {
         return true;
     }
 
+    // ids = the whole (expanded) prompt, recs = its pictures in order. Encodes every picture (enc must be loaded) into d_rows.
+    bool setup(VisionEncoder& enc, const std::vector<int32_t>& ids, const std::vector<hy4::ImageRec>& recs, int max_chunk, std::string& err) {
+        return setup_for_resume(&enc, ids, recs, 0, max_chunk, enc.vi.c.image_token, err, nullptr);
+    }
+
     vit::RopeDev rd() const { return vit::RopeDev{d_tab, tab_n, tab_n, pos.delta}; }
 
     // hook 1: after the text embedding of chunk [p0, p0 + T): overwrite the image positions with the image rows
     void embed(float* x, int p0, int T) {
-        if (!active()) return;
+        if (!active() || !d_rows) return;
         std::vector<int32_t> map(T, -1);
         bool any = false;
         for (const hy4::ImageSpan& s : spans) {
+            if (s.row0 < 0) continue;
             const int a = std::max(p0, s.start), b = std::min(p0 + T, s.start + s.n);
             for (int i = a; i < b; ++i) {
                 map[i - p0] = s.row0 + (i - s.start);
@@ -801,7 +834,8 @@ struct VisionCtx {
             }
         }
         if (!any) return;
-        h2d(d_map, map.data(), (size_t)T * 4);
+        // Synchronous H2D copy so stack `map` stays alive until Level Zero DMA completes (prevents heap UAF on G4 resume!)
+        Q().memcpy(d_map, map.data(), (size_t)T * 4).wait();
         vit::scatter_rows(x, d_rows, d_map, T);
     }
     // hook 2: positions of the chunk are not index + 0 any more (a picture is in the context): redo the rope of q (qa rope part) and of the new keys with the 3D positions
