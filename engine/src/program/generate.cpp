@@ -142,6 +142,7 @@ bool conversation_session_zero_prefix(SessionState& s, const ModelGeometry& g, i
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/native_moe.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_gdn.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/native_qsa.hpp"
@@ -4437,6 +4438,10 @@ int main(int argc, char** argv) {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+#if defined(_WIN32)
+    // #8286: keep Windows crash/error dialogs off for short probe & engine runs
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+#endif
     // A requested pipelined MTP window needs deferred commits. Keep an explicit
     // self-commit choice, but prevent architecture defaults from silently overriding the request.
     if (strata::program::batch_groups::disable_default_self_commit(::strata::program::RuntimeConfig::value("STRATA_PIPED_MTP"), ::strata::program::RuntimeConfig::value("STRATA_BATCH_SELF_COMMIT"))) {
@@ -6424,7 +6429,7 @@ int main(int argc, char** argv) {
         }
 #endif
 #if defined(STRATA_GPU_METAL)
-        ld.metal_build = !strata::core::kqp_metal_enabled();
+        ld.metal_build = !strata::core::kqp_metal_enabled() || strata::kernels::kVerifyMaxT < 12;
 #endif
         o.lookup_max_t = strata::core::default_lookup_max_t(ld);
     }
@@ -8577,6 +8582,15 @@ int main(int argc, char** argv) {
 #endif
         // the memory guard credits the process's own mapped file pages back only when they are not locked (conversation_memory.hpp)
         strata::core::set_locked_own_file_bytes(ple_table.locked() ? ple_table.table_bytes() : 0);
+        const uint64_t unlocked_ple_b = (pio.mode == strata::kernels::PleIo::Mmap && !ple_table.locked()) ? ple_table.table_bytes() : 0;
+        const bool ple_lock_refused = pio.lock && !ple_table.locked();
+        strata::core::set_unlocked_ple_bytes(unlocked_ple_b, ple_lock_refused);
+#if defined(__linux__)
+        if (strata::core::mem_guard_subtract_ple_active() && unlocked_ple_b > 0)
+            std::fprintf(stderr, "strata generate: memory guard subtracting %.2f GiB unlocked PLE table from MemAvailable%s\n",
+                         (double) unlocked_ple_b / (double) (uint64_t(1) << 30),
+                         ple_lock_refused ? " (mlock refused)" : " (STRATA_MEM_GUARD_SUBTRACT_PLE=1)");
+#endif
         if (pio.lock)
             std::fprintf(stderr, "strata generate: PLE table %s (%s) in %.1f s\n",
                          ple_table.locked() ? "locked in RAM" : "loaded (not locked)",
@@ -10543,14 +10557,24 @@ int main(int argc, char** argv) {
                 if (o.kv_resident > 0 && main_skv_ptr == nullptr) {
                     std::fprintf(stderr, "strata generate: KV streaming host pin failed; retrying with KV fully resident in VRAM\n");
                     if (sbuf != nullptr) { cudaFree(sbuf); sbuf = nullptr; }
+                    const auto saved_db = ss.db;
+                    const auto saved_ple = ss.ple;
+                    const auto saved_dump = ss.block.dump;
+                    delete[] ss.qsa_states;
+                    ss.qsa_states = nullptr;
                     ss = strata::core::SessionState{};
+                    ss.db = saved_db;
+                    ss.ple = saved_ple;
+                    ss.block.dump = saved_dump;
                     o.kv_resident = 0;
                     strata::core::qsa_set_kv_resident(0);
+                    strata::core::qsa_set_kv_host_lazy(false);
                     if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0, nullptr)) != cudaSuccess ||
                         strata::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0, nullptr) == 0) {
                         std::fprintf(stderr, "strata generate: session_init failed after retrying without KV streaming\n");
                         return false;
                     }
+                    ss.block.dump = saved_dump;
                 } else {
                     std::fprintf(stderr, "strata generate: session_init failed\n");
                     return false;
@@ -12006,7 +12030,7 @@ int main(int argc, char** argv) {
     if (!metal_window_slim && !o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
         native_head.set_max_rows(o.spec);
-        if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device)) {
+        if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device, /*defer_packed=*/true)) {
             std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str());
             return 1;
         }
@@ -12044,7 +12068,11 @@ int main(int argc, char** argv) {
             std::fseek(f, 0, SEEK_END);
             const long size = std::ftell(f);
             std::fclose(f);
-            if (size >= 4 && size % 4 == 0) bytes += (int64_t) (size / 4) * (int64_t) native_head.row_bytes() + (int64_t) size;
+            if (size >= 4 && size % 4 == 0) {
+                bytes += (int64_t) (size / 4) * (int64_t) native_head.row_bytes() + (int64_t) size;
+                if (native_head.type() == 14 && strata::kernels::native_q6_k_packed_enabled() && !strata::core::r9700_q4_draft_active())   // the packed copy, as MtpDrafter::bind_bytes (#11214)
+                    bytes += (int64_t) strata::kernels::native_q6_k_packed_bytes((int) g.n_embd, (int) (size / 4));
+            }
         }
         return bytes;
     };
@@ -12593,6 +12621,7 @@ int main(int argc, char** argv) {
                 const uint64_t held = ple_table.table_bytes();
                 if (!ple_table.unlock()) return 0;
                 strata::core::set_locked_own_file_bytes(0);
+                strata::core::set_unlocked_ple_bytes(held, false);
                 ple_lock_by_policy = false;   // (given back: the conversation cache's give-back has nothing left to do)
                 return held;
             };
@@ -12841,6 +12870,7 @@ int main(int argc, char** argv) {
     // Track 6A + #6128/#5915: remember post-cache unpriced + priced VRAM needs so sized_slots and the post-alloc
     // shrink loop (after cudaMemset(xcache)) never leave Windows WDDM below the free-VRAM safety floor.
     bool wddm_discrete = false;
+    [[maybe_unused]] int wddm_floor_mib = 0;
     int64_t post_cache_extra_b = 0;   // prefill_mib + mtp_bind + late_alloc_b (added to reserve + pipe_first)
     int64_t post_cache_late_b = 0;    // the late_alloc_b part of it (0 when it was not priced)
     int64_t post_cache_non_pf_b = 0;  // mtp_bind + late_alloc_b (non-prefill post-cache needs)
@@ -12873,15 +12903,22 @@ int main(int argc, char** argv) {
 #endif
                 wddm_discrete = strata::core::is_wddm_discrete(true, wp.integrated != 0, tcc);
                 if (wddm_discrete && tb_w > 0) {
+                    const char* w_env = ::strata::program::RuntimeConfig::value("STRATA_WDDM_VRAM_FLOOR");
+                    wddm_floor_mib = strata::core::wddm_effective_reserve_mib(
+                        true, false, o.vision, 0, (uint64_t) tb_w, w_env);
                     const int w_res = strata::core::wddm_effective_reserve_mib(
-                        true, o.vram_reserve_given, o.vision, o.vram_reserve_mib, (uint64_t) tb_w,
-                        ::strata::program::RuntimeConfig::value("STRATA_WDDM_VRAM_FLOOR"));
+                        true, o.vram_reserve_given, o.vision, o.vram_reserve_mib, (uint64_t) tb_w, w_env);
                     if (w_res > o.vram_reserve_mib) {
                         std::fprintf(stderr, "strata generate: Windows WDDM (%.1f GiB): keeping %d MiB VRAM reserve (was %d MiB) "
                                              "so the driver does not page GPU memory to host RAM (#6128/#5915; "
                                              "STRATA_WDDM_VRAM_FLOOR=0 or explicit --vram-reserve-mib N overrides)\n",
                                      (double) tb_w / 1073741824.0, w_res, o.vram_reserve_mib);
                         o.vram_reserve_mib = w_res;
+                    } else if (o.vram_reserve_given && wddm_floor_mib > 0 && o.vram_reserve_mib < wddm_floor_mib) {
+                        std::fprintf(stderr, "strata generate: WARNING: --vram-reserve-mib %d is below the Windows WDDM safety floor "
+                                             "(%d MiB on this %.1f GiB card); keeping %d MiB as requested, but the driver may page "
+                                             "GPU memory to host RAM (#9263)\n",
+                                     o.vram_reserve_mib, wddm_floor_mib, (double) tb_w / 1073741824.0, o.vram_reserve_mib);
                     }
                 }
             } else {
@@ -12993,7 +13030,7 @@ int main(int argc, char** argv) {
                 (void) cudaGetLastError();
             }
         }
-        const int64_t prefill_mib = owned_prefill_mib();
+        int64_t prefill_mib = owned_prefill_mib();
         // the draft layer's head and logits are allocated when it binds, after this: 0.1.27's CJK subset made them
         // ~110-180 MiB larger, and out of the reserve they left 16 GB cards below the stall line (#199)
         int64_t mtp_bind = (!o.mtp.empty() && native_head.loaded())
@@ -13006,7 +13043,7 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
 #endif
-        const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
+        int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t max_blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
         // Heterogeneous packs (GSQ-RCO, UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS, etc.) mix larger outlier layers with
         // smaller IQ/K layers. Sizing auto slots from max_blob under-counts capacity by 40-150% and can
@@ -13086,6 +13123,30 @@ int main(int argc, char** argv) {
             late_mib += std::min<int64_t>((int64_t) o.batch * 128, 512);
         strata::core::AutoCacheSlots auto_slots = strata::core::auto_cache_slots(
             (int64_t) free_b, reserve, blob, min_slots, late_mib);
+        // #9281: when owned prefill buffers (no loan) fail heuristic pricing, fall back automatically to exact
+        // bytes_needed_owned pricing (and halve the chunk down to 256 if still needed) so --no-prefill-borrow
+        // never aborts startup unnecessarily.
+        if (o.prefill_chunk > 0 && !pf_borrow && auto_slots.slots < min_slots) {
+            const int64_t prev_pf_mib = prefill_mib;
+            const int64_t prev_chunk = o.prefill_chunk;
+            auto reprice_owned = [&](int64_t chunk) {
+                const int64_t exact_mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, chunk, srcp != nullptr) + (1 << 20) - 1) >> 20;
+                prefill_mib = exact_mib + 64;
+                reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
+                auto_slots = strata::core::auto_cache_slots((int64_t) free_b, reserve, blob, min_slots, late_mib);
+            };
+            reprice_owned(o.prefill_chunk);
+            while (auto_slots.slots < min_slots && o.prefill_chunk > 256) {
+                o.prefill_chunk = std::max<int64_t>(256, o.prefill_chunk / 2);
+                reprice_owned(o.prefill_chunk);
+            }
+            if (prefill_mib != prev_pf_mib || o.prefill_chunk != prev_chunk) {
+                std::fprintf(stderr, "strata generate: exact owned-prefill pricing fallback (#9281): chunk %lld -> %lld tokens, "
+                                     "owned buffers %lld MiB (heuristic %lld MiB) -> %lld slots\n",
+                             (long long) prev_chunk, (long long) o.prefill_chunk,
+                             (long long) prefill_mib, (long long) prev_pf_mib, (long long) auto_slots.slots);
+            }
+        }
         g_cache_free_before_sizing_mib.store((int64_t) (free_b >> 20));
         post_cache_late_b = auto_slots.late_priced ? (late_mib << 20) : 0;
         post_cache_non_pf_b = mtp_bind + post_cache_late_b;
@@ -13109,8 +13170,11 @@ int main(int argc, char** argv) {
 #endif
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
         g_cache_planned_slots.store(std::max<int64_t>(slots, 0));
+        // #11412: Q4S varies by expert. Its mean in min_b is not a layer size (sum_b is still zero).
+        // Keep a complete profile on the sized_slots path below, which prices each (layer, expert).
         if (native_pack && g_nv8211_main && !o.expert_cache_per_layer && g.n_layers > 0 && min_b < max_blob &&
-            o.expert_cache >= g.n_layers * g.n_expert) {   // REVIEW-NV M3: the automatic per-layer slots only where the #8211 defaults apply
+            o.expert_cache >= g.n_layers * g.n_expert &&
+            !(q4s_layout() && strata::core::auto_cache_complete_profile(profile, g.n_layers, g.n_expert))) {
             o.expert_cache_per_layer = true;
             std::fprintf(stderr, "strata generate: heterogeneous native pack (%.2f GiB per-layer vs %.2f GiB uniform): "
                                  "enabling per-layer sized slots so all %lld experts fit in VRAM\n",
@@ -13209,9 +13273,13 @@ int main(int argc, char** argv) {
         // cache, smaller prompt chunks), never a refused start.  Not with a split, a cache or chunk given on the command line, or STRATA_SPILL_OFF=1.
         if (auto_cache && pf_borrow && o.prefill_auto && !o.vram_reserve_given && o.expert_cache < min_slots && !profile.empty() &&
             ::strata::program::RuntimeConfig::value("STRATA_SPILL_OFF") == nullptr && spill_discrete_gpu()) {
+            // #9403: arm the CPU-share floor BEFORE pricing owned chunks so bytes_needed_owned reflects
+            // the stream_all_min tail rather than oversizing buffers and rejecting larger chunks.
+            if (!o.no_pool && !multi_gpu && stages.empty() && o.batch <= 0)
+                strata::prefill::Prefill::arm_cpu_share(true, true);
             constexpr int64_t kSpillFloorMib = 100;   // the verify arena, the head check and the cuBLAS workspace beside the late allocations
             int64_t pick_chunk = 0, pick_slots = 0, pick_own = 0, pick_late = 0;
-            for (const int64_t c : {(int64_t) 1024, (int64_t) 512, (int64_t) 256}) {
+            for (const int64_t c : {(int64_t) 2048, (int64_t) 1536, (int64_t) 1024, (int64_t) 512, (int64_t) 256}) {
                 const int64_t own = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, c, srcp != nullptr) >> 20) + 64;
                 const int64_t late = strata::qwen_defaults_026() ? 0 : (int64_t) strata::core::kLateAllocMib;
                 const int64_t room = (int64_t) free_b - mtp_bind - pipe_first - ((own + late + kSpillFloorMib) << 20);
@@ -13263,11 +13331,12 @@ int main(int argc, char** argv) {
         }
         if (o.expert_cache == 0 && native_pack && !profile.empty() && !o.no_pool && !multi_gpu && stages.empty() &&
             ::strata::program::RuntimeConfig::value("STRATA_SPILL_OFF") == nullptr) {
-            // Track 6A (#525): 4 GB VRAM cap (k_floor = 0). If dense trunk + KV fit and small owned prefill buffers
-            // fit in the remaining VRAM, run cleanly with 0 VRAM expert slots (100% experts from host RAM + PCIe share).
+            // Track 6A (#525) + #9403: 4 GB VRAM cap (k_floor = 0). Arm CPU-share floor before pricing
+            // owned prefill chunks so 0-slot mode picks the largest chunk that fits in remaining VRAM.
+            if (o.batch <= 0) strata::prefill::Prefill::arm_cpu_share(true, true);
             const size_t fb0 = strata::core::device_free_bytes();
             int64_t pick_c0 = 0, pick_own0 = 0;
-            for (const int64_t c : {(int64_t) 512, (int64_t) 256, (int64_t) 128}) {
+            for (const int64_t c : {(int64_t) 2048, (int64_t) 1536, (int64_t) 1024, (int64_t) 512, (int64_t) 256, (int64_t) 128}) {
                 const int64_t own = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, c, srcp != nullptr) >> 20) + 64;
                 if (((own + 96) << 20) <= (int64_t) fb0) { pick_c0 = c; pick_own0 = own; break; }
             }
@@ -13649,6 +13718,8 @@ int main(int argc, char** argv) {
     // 3 GiB kept free; STRATA_PF_W16_CACHE_MIB=0 turns it off, =N is an explicit budget.
     if (o.batch >= 2) strata::prefill::Gemm::set_w16_auto_default(true);
 #endif
+    // #10833: propagate effective --vram-reserve-mib to prefill weight caches (W8A8, MXFP8, W16).
+    strata::prefill::Gemm::set_vram_reserve_bytes((uint64_t) std::max(o.vram_reserve_mib, 0) << 20);
     // #533: --vram-elastic: the caches in physical segments (the VRAM command resizes them between requests).  Serve
     // mode, no helper caches; a layer split resizes every card's segmented cache with its own reserve (address-stable
     // per-card arenas).  Anything else keeps the one cudaMalloc, said once.
@@ -13809,6 +13880,7 @@ int main(int argc, char** argv) {
                     give = floor_give;
                     keep_bytes = xcache.bytes() - give;
                     o.vram_reserve_mib = (int) kFloorReserveMib;
+                    strata::prefill::Gemm::set_vram_reserve_bytes((uint64_t) o.vram_reserve_mib << 20);
                 }
             }
             std::fprintf(stderr, "strata generate: only %lld MiB free once the slots are written (need %lld MiB: reserve %lld MiB + %lld MiB post-cache); "
@@ -13875,7 +13947,9 @@ int main(int argc, char** argv) {
     if (!multi_gpu && !metal_window_slim) {
         const bool all_experts_res = g.n_layers > 0 && g.n_expert > 0 &&
                                      (int64_t) xcache.slots() >= g.n_layers * g.n_expert;
-        native_dense.materialize_packed_decode(all_experts_res, (uint64_t) std::max(o.vram_reserve_mib, 0) << 20);
+        const uint64_t pack_res_b = (uint64_t) std::max(o.vram_reserve_mib, 0) << 20;
+        native_dense.materialize_packed_decode(all_experts_res, pack_res_b);
+        if (native_head.loaded()) native_head.materialize_packed_decode(all_experts_res, pack_res_b);
     }
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     // integrated gfx11 (kfd_quiet.hpp, LOAD): the expert cache's GPU memory was just allocated (7.7 GiB on a 780M) and the kernel moves
@@ -14329,10 +14403,10 @@ int main(int argc, char** argv) {
         // the unified pass nothing is filled yet at this point.
         if (!unified_fill) {
             mem_mark("the profile fill");
-            std::fprintf(stderr, "strata generate: pre-filled %lld of %lld slots from the profile in %.1f s (%.0f MB/s); "
-                                 "slot 0 verified\n",
+            std::fprintf(stderr, "strata generate: pre-filled %lld of %lld slots from the profile in %.1f s (%.0f MB/s)%s\n",
                          (long long) prefilled, (long long) (per_layer ? xcache.slots() : want), fill_s,
-                         fill_s > 0 ? (double) fill_bytes / 1e6 / fill_s : 0.0);
+                         fill_s > 0 ? (double) fill_bytes / 1e6 / fill_s : 0.0,
+                         prefilled > 0 ? "; slot 0 verified" : "");
         }
 #if defined(STRATA_HAVE_Q4S)
         // ONE-ENG (CUDA first; HIP too since FX-AMD-PERF, #10187: strata-q4-lite kept the spilled experts in page-locked RAM on
@@ -16975,8 +17049,17 @@ int main(int argc, char** argv) {
         return v != nullptr && v[0] == '1';
     }();
     const bool serve_share_pool = (o.batch <= 0 || share_batch_env) && !o.no_pool;
+    int64_t serve_resident_slots = (int64_t) xcache.slots();
+    if (!stages.empty()) {
+        serve_resident_slots = strata::prefill::share_rules::clamped_stage_slots(
+            (int64_t) xcache.slots(), stages.front()->lb, g.n_expert);
+        for (const auto& st : stages) {
+            serve_resident_slots += strata::prefill::share_rules::clamped_stage_slots(
+                (int64_t) st->cache.slots(), st->le - st->lb, g.n_expert);
+        }
+    }
     bool serve_share_has_work = strata::prefill::share_rules::default_share_has_work(
-        (int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert));   // #1595
+        serve_resident_slots, (int64_t) (g.n_layers * g.n_expert));   // #1595, #10842
 #if defined(STRATA_USE_HIP) || defined(STRATA_USE_SYCL) || defined(__HIPCC__)
     constexpr bool serve_share_cuda_build = false;
 #else
@@ -17310,10 +17393,10 @@ int main(int argc, char** argv) {
             }
             mem_mark("the profile fill");
             const double fill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - fill_t0).count();
-            std::fprintf(stderr, "strata generate: pre-filled %lld of %lld slots from the profile in %.1f s (%.0f MB/s); "
-                                 "slot 0 verified\n",
+            std::fprintf(stderr, "strata generate: pre-filled %lld of %lld slots from the profile in %.1f s (%.0f MB/s)%s\n",
                          (long long) prefilled, (long long) want_u, fill_s,
-                         fill_s > 0 ? (double) fill_bytes / 1e6 / fill_s : 0.0);
+                         fill_s > 0 ? (double) fill_bytes / 1e6 / fill_s : 0.0,
+                         prefilled > 0 ? "; slot 0 verified" : "");
         }
         // the startup reads are done: the view of experts.bin back, the file tier as chosen above
         bool startup_kept = false;
@@ -17410,6 +17493,11 @@ int main(int argc, char** argv) {
                          (long long) xcache.resident(),
                          o.adapt_every > 0 && o.adapt_swaps > 0 ? "exchange them with the GPU cache (no file reads)"
                                                                 : "off");
+        } else if (q4s_layout()) {
+            // #10083: plain message for .strata files where GGUF resident-RAM switches do not apply
+            std::fprintf(stderr, "strata generate: note: resident RAM options (--resident-cpu-experts / --resident-budget-gib) "
+                                 "do not apply to .strata files; spilled experts use the .strata host PCIe / file tier (%s)\n",
+                         err.c_str());
         } else if (o.resident_soft) {
             std::fprintf(stderr, "strata generate: WARNING: the resident RAM mode does not fit (%s); the experts the "
                                  "GPU does not hold are read from the model folder through the OS file cache "
@@ -17748,7 +17836,7 @@ int main(int argc, char** argv) {
         if (!share_has_work)
             std::fprintf(stderr, "strata serve: every expert is in the GPU cache (%lld of %lld): the CPU prefill share has "
                                  "nothing to take, so it is not armed by default (STRATA_PREFILL_CPU_SHARE=auto forces it)\n",
-                         (long long) xcache.slots(), (long long) (g.n_layers * g.n_expert));
+                         (long long) serve_resident_slots, (long long) (g.n_layers * g.n_expert));
         const bool share_layout = serve_share_layout;
         if (share_pool && (share_layout || (!stages.empty() && o.batch <= 0)) && share_has_work && !share_default_ok()) {
             share_has_work = false;   // H11: host memory gate refused the default share
@@ -19646,11 +19734,14 @@ int main(int argc, char** argv) {
                 // #4518: the residency policy locked the PLE table before it knew what the rest of the load would take; if the lock is what
                 // leaves the automatic cache too little (or none), the lock is given back (the pages stay cached, the OS may reclaim them)
                 // and the cache is sized again.  --ple-io ram asked for by hand and --conversation-cache-mib N are never touched.
-                if (ple_lock_by_policy && ple_table.locked() &&
+                // Skip when STRATA_MEM_GUARD_SUBTRACT_PLE is enabled: unlocking would move PLE bytes into unlocked_ple_bytes()
+                // and subtract the same bytes back out of MemAvailable, losing mlock for 0 B of auto-cache gain (#11050).
+                if (ple_lock_by_policy && ple_table.locked() && !strata::core::mem_guard_subtract_ple_enabled() &&
                     strata::core::ple_lock_blocks_cache(cache_room, ple_table.table_bytes(), o.conversation_cache_min_free_mib)) {
                     const auto before = cache_room;
                     if (ple_table.unlock()) {
                         strata::core::set_locked_own_file_bytes(0);
+                        strata::core::set_unlocked_ple_bytes(ple_table.table_bytes(), false);
                         cache_room = strata::core::available_host_bytes();
                         std::fprintf(stderr, "strata serve: PLE table lock given back: the lock left %.1f GiB of RAM for the conversation cache, "
                                              "%.1f GiB without it (the table stays cached; --conversation-cache-mib N and --ple-io ram are kept as asked)\n",
@@ -19840,8 +19931,9 @@ int main(int argc, char** argv) {
         strata::core::ConversationSpill spill;
         std::optional<strata::core::SessionFileIdentity> spill_id;
         strata::core::SpillCost spill_cost;   // only conversations whose re-read costs more than the disk round trip go there
-        // S1 (#9000, #9982, #10011): allow --conversation-spill-persist to open the SSD tier even with 0 RAM cache budget.
-        if ((conversations.enabled() || (o.conversation_spill_persist && o.prompt_cache > 0)) &&
+        // S1 (#9000, #9982, #10011) + Q4-73: open the SSD tier (temporary or persistent) whenever prompt caching is active,
+        // even when RAM conversation cache budget is 0 so large chats still spill directly to SSD instead of being dropped.
+        if ((conversations.enabled() || o.prompt_cache > 0) &&
             stages.empty() && o.conversation_spill_mib != 0) {
             std::filesystem::path root;
             if (!o.conversation_spill_dir.empty()) {
@@ -20011,13 +20103,15 @@ int main(int argc, char** argv) {
             return ok;
         };
         // writes it now, on this thread (the RAM floor after a capture needs the memory back at once)
-        auto spill_put = [&](const strata::core::SavedConversation& img, const char* why) -> bool {
+        auto spill_put = [&](const strata::core::SavedConversation& img, const char* why, uint64_t* out_serial = nullptr) -> bool {
             if (!spill_ready(img, why)) return false;
             if (!spill_join(img)) {
                 std::fprintf(stderr, "strata serve: conversation cache: skipping %s spill after failed async copy\n", why);
                 return false;
             }
-            return spill_write(img, why, /*foreground=*/true) != 0;
+            const uint64_t serial = spill_write(img, why, /*foreground=*/true);
+            if (out_serial) *out_serial = serial;
+            return serial != 0;
         };
         // P2 step 2c: an evicted conversation is written by a background writer, so the request that evicted it does not wait
         // for the disk.  It stays in RAM (and the physical-RAM gate sees it) until this thread takes it back from the writer:
@@ -20076,11 +20170,11 @@ int main(int argc, char** argv) {
         // every conversation still parked in RAM).  One per call
         // (`why`: idle, stop); false: none left.  Runs on this thread only, between requests.
         std::function<bool(const char*)> spill_persist_one;
-        // --conversation-spill-persist: a snapshot the RAM tier cannot take (larger than its budget, or physical RAM short) is written here at once
-        // instead of being dropped; true when it is on the SSD tier
-        std::function<bool(const strata::core::SavedConversation&)> spill_direct;
-        if (spill.enabled() && spill.persistent() && o.conversation_spill_idle_s >= 0) {
-            spill_direct = [&](const strata::core::SavedConversation& img) -> bool {
+        // Q4-73: a snapshot the RAM tier cannot take (larger than its budget, or physical RAM short) is written straight to
+        // the SSD tier (default temporary OR persistent) instead of being dropped; true when it is on the SSD tier.
+        std::function<bool(const strata::core::SavedConversation&, uint64_t*)> spill_direct;
+        if (spill.enabled()) {
+            spill_direct = [&](const strata::core::SavedConversation& img, uint64_t* out_serial) -> bool {
                 if (!spill_ready(img, "direct")) return false;
                 if (!spill_join(img)) {
                     std::fprintf(stderr, "strata serve: conversation cache: skipping direct spill after failed async copy\n");
@@ -20092,8 +20186,11 @@ int main(int argc, char** argv) {
                     spill_done[key] = serial;
                     spill_failed.erase(key);
                 }
+                if (out_serial) *out_serial = serial;
                 return serial != 0;
             };
+        }
+        if (spill.enabled() && spill.persistent() && o.conversation_spill_idle_s >= 0) {
             spill_persist_one = [&](const char* why) -> bool {
                 for (size_t i = 0; i < conversations.size(); ++i) {
                     const strata::core::SavedConversation* img = conversations.find(conversations.serial_at(i));
@@ -20247,20 +20344,23 @@ int main(int argc, char** argv) {
                 if (dropped)
                     std::fprintf(stderr, "strata serve: conversation cache: dropped %zu superseded cop%s of this "
                                  "conversation; parked=%zu\n", dropped, dropped == 1 ? "y" : "ies", conversations.size());
-                // a longer snapshot of the same conversation makes the older ones useless, in RAM and on the SSD tier alike
-                // (never spilled, and a spilled one is deleted with its index file)
-                if (spill.enabled()) {
-#ifdef STRATA_WITH_LOOP
-                    const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec, src.loop_key, src.checks);
-#else
-                    const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec, src.checks);
-#endif
-                    gone.insert(gone.end(), on_ssd.begin(), on_ssd.end());
-                }
+                // Q4-73 (#10986): do NOT delete old SSD snapshots here before the new snapshot is safely stored;
+                // superseded SSD snapshots are deleted only after spill_put / spill_direct / conversations.put succeeds below.
                 for (const size_t n : gone)
                     std::fprintf(stderr, "strata serve: conversation cache: dropped superseded snapshot %zu tokens (extended by %zu)\n",
                                  n, src.ids.size());
             }
+            auto drop_ssd_superseded = [&](uint64_t keep_serial) {
+                if (!spill.enabled()) return;
+#ifdef STRATA_WITH_LOOP
+                const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec, src.loop_key, src.checks, keep_serial);
+#else
+                const auto on_ssd = spill.drop_superseded(src.ids, src.imgs, src.cvec, src.checks, keep_serial);
+#endif
+                for (const size_t n : on_ssd)
+                    std::fprintf(stderr, "strata serve: conversation cache: dropped superseded snapshot %zu tokens (extended by %zu)\n",
+                                 n, src.ids.size());
+            };
             // A layer split parks one image per stage: the first stage's (with the draft layer's K/V) and one per
             // later stage (without it - the draft ring is saved once).  The checkpoints are MOVED apart into their
             // stage parts for the capture and put back together whichever way this ends (no running state copied).
@@ -20530,13 +20630,19 @@ int main(int argc, char** argv) {
                 if (!disk_only && !strata::core::conversation_memory_admit(
                         mem_after ? std::optional<uint64_t>(mem_after->available) : std::nullopt, 0, floor)) {
                     // the SSD tier: the captured image is written out and freed instead of thrown away (P2, entry c)
-                    if (spill_put(image, "the RAM floor after the capture")) return true;
+                    uint64_t written_serial = 0;
+                    if (spill_put(image, "the RAM floor after the capture", &written_serial)) {
+                        drop_ssd_superseded(written_serial);
+                        return true;
+                    }
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (RAM floor after capture: %lld MiB needed, %s)\n",
                                  (long long) o.conversation_cache_min_free_mib, ram_note(mem_after).c_str());
                     return true;
                 }
-                if (disk_only) {   // write it to the persistent SSD tier now, then free it (not parked in RAM)
-                    const bool ok = spill_direct(image);   // (when it is not written, spill_ready or spill_write said why)
+                if (disk_only) {   // write it to the SSD tier now, then free it (not parked in RAM)
+                    uint64_t written_serial = 0;
+                    const bool ok = spill_direct(image, &written_serial);   // (when it is not written, spill_ready or spill_write said why)
+                    if (ok) drop_ssd_superseded(written_serial);
                     std::fprintf(stderr, "strata serve: conversation cache: %zu tokens%s %s the SSD tier in %.1f ms (not parked in RAM)\n",
                                  src.ids.size(), src.what.c_str(), ok ? "written to" : "not written to",
                                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
@@ -20544,6 +20650,7 @@ int main(int argc, char** argv) {
                 }
                 const size_t snapshot_bytes = image.bytes();
                 const bool stored = conversations.put(std::move(image), held);
+                if (stored) drop_ssd_superseded(0);
                 std::fprintf(stderr, "strata serve: conversation cache: %s %zu tokens%s in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu\n",
                              stored ? "parked" : "skipped", src.ids.size(), src.what.c_str(),
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
@@ -21466,8 +21573,10 @@ int main(int argc, char** argv) {
         }
         Clock::time_point profile_saved_at = Clock::now();
         cudaStream_t adapt_stream = nullptr;
-        if (cudaStreamCreateWithFlags(&adapt_stream, cudaStreamNonBlocking) != cudaSuccess) {
-            std::fprintf(stderr, "strata serve: cannot create the refill stream\n");
+        if (const cudaError_t se = cudaStreamCreateWithFlags(&adapt_stream, cudaStreamNonBlocking); se != cudaSuccess) {
+            const uint64_t locked_b = strata::core::qsa_kv_host_bytes() + arena_src.pinned_arena_bytes();
+            std::fprintf(stderr, "strata serve: cannot create the refill stream (%s; locked RAM ~%.2f GiB; try STRATA_ARENA_PIN_GIB=8)\n",
+                         cudaGetErrorString(se), (double) locked_b / 1073741824.0);
             return 1;
         }
         // plan v0.3 P6: swaps in flight - (residency index, slot) admitted when adapt_ev has completed
@@ -22915,6 +23024,10 @@ int main(int argc, char** argv) {
                                  (long long) g_cache_priced_late_mib.load(),
                                  (long long) (g_cache_free_after_write_mib.load() - free_mib - g_cache_priced_bound_mib.load()));
 #ifdef _WIN32
+                if (wddm_discrete && wddm_floor_mib > 256 && free_mib < wddm_floor_mib)
+                    std::fprintf(stderr, "strata serve: WARNING: %lld MiB free VRAM is below the Windows WDDM safety floor (%d MiB); "
+                                         "the driver may page GPU memory to host RAM (#9263; raise --vram-reserve-mib)\n",
+                                 (long long) free_mib, wddm_floor_mib);
                 if (free_mib < 512 && o.prefill_auto)   // #1275: said, never changed (the chunk is the operator's to cap)
                     std::fprintf(stderr, "strata serve: that is little room for the verify windows' buffers under WDDM; if the "
                                          "engine exits right after this line, --prefill auto:8192 (a smaller prompt chunk "
@@ -28270,7 +28383,13 @@ int main(int argc, char** argv) {
                     const int64_t vf = (int64_t) (std::min(vf_b, strata::core::device_free_bytes()) >> 20);
                     g_req_vram_free_mib.store(vf);
                     static int64_t low_said_at = INT64_MAX;
+                    static int64_t res_warn_at = INT64_MAX;
                     static bool uma_said = false;
+                    if (o.vram_reserve_given && o.vram_reserve_mib > 0 && vf < (int64_t) o.vram_reserve_mib && vf + 128 <= res_warn_at) {
+                        res_warn_at = vf;
+                        std::fprintf(stderr, "strata serve: WARNING: %lld MiB of VRAM free at request start is below the requested "
+                                             "--vram-reserve-mib %d (#10833)\n", (long long) vf, o.vram_reserve_mib);
+                    }
                     if (vf < kVramSafeMib && g_uma_pinned_complement.load()) {
                         // Round 0216: a note, once, no reserve advice (see g_uma_pinned_complement)
                         if (!uma_said) {
@@ -29615,31 +29734,30 @@ int main(int argc, char** argv) {
                     std::string why;
                     try {
                         strata::core::SessionReadLimits limits;
-                        // S1: reading back from persistent/direct SSD tier uses a 512 MiB RAM floor (matching write floor).
-                        const int64_t read_floor_mib = (spill.persistent() || !conversations.enabled())
-                            ? std::min<int64_t>(o.conversation_cache_min_free_mib, 512)
-                            : o.conversation_cache_min_free_mib;
+                        // S1 + Q4-73: reading back from SSD tier (temporary or persistent) uses a 512 MiB RAM floor (matching write floor).
+                        const int64_t read_floor_mib = std::min<int64_t>(o.conversation_cache_min_free_mib, 512);
                         const uint64_t floor = (uint64_t) read_floor_mib << 20;
-                        pools_budget.shrink((size_t) -1);
-                        limits.admit = [floor, read_floor_mib](uint64_t need, std::string& w) {
-                            const auto mem = strata::core::sample_host_memory();
-                            if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
-                                                                        need, floor)) return true;
+                        // #10939: trim only the measured shortfall from idle park pools instead of draining everything upfront.
+                        auto read_fits = [floor, &pools_budget](uint64_t need, std::optional<strata::core::HostMemoryReading>& mem) {
+                            return strata::core::conversation_spill_admit(pools_budget, need, floor, [&] {
+                                mem = strata::core::sample_host_memory();
+                                return mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
+                            });
+                        };
+                        limits.admit = [read_fits, read_floor_mib](uint64_t need, std::string& w) {
+                            std::optional<strata::core::HostMemoryReading> mem;
+                            if (read_fits(need, mem)) return true;
                             w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
                                 std::to_string((long long) read_floor_mib) + " MiB needed, " + ram_note(mem) + ")";
                             return false;
                         };
                         // RAM for the read: when the reading is short, the conversations parked in RAM go first (oldest first,
                         // to the SSD tier, as for a park; the RAM tier's best match for this prompt stays, it is the fallback)
-                        // instead of the read being refused while they hold the room.
-                        if (spill.persistent() && conversations.size() > 0) {
+                        // instead of the read being refused while they hold the room (Q4-73: both temporary and persistent tiers).
+                        if (conversations.size() > 0) {
                             const uint64_t need = strata::core::session_read_peak_bytes(sp_bytes);
                             std::optional<strata::core::HostMemoryReading> mem;
-                            auto admit = [&] {
-                                mem = strata::core::sample_host_memory();
-                                return strata::core::conversation_memory_admit(
-                                    mem ? std::optional<uint64_t>(mem->available) : std::nullopt, need, floor);
-                            };
+                            auto admit = [&] { return read_fits(need, mem); };
                             if (!admit()) {
                                 struct ParkGuard {
                                     strata::core::ConversationCache& cache;
@@ -29664,6 +29782,7 @@ int main(int argc, char** argv) {
                                             spill_reclaim();
                                         }
                                         if (pools_budget.idle_bytes() > 0) pools_budget.shrink((size_t) -1);
+                                        if (spill_writer) strata::core::release_free_heap();
                                         return b;
                                     },
                                     conversations.slots(), need > UINT64_MAX - floor ? UINT64_MAX : need + floor,
@@ -29698,11 +29817,10 @@ int main(int argc, char** argv) {
                             from_ssd = true;
                         else if (!ram_short)
                             spill.drop_serial(sp.serial);   // (limits that cannot be formed: the entry cannot be read here either)
-                        else if (spill.persistent())
+                        else
                             why += "; kept on the SSD tier for a later request";
                     } catch (const std::bad_alloc&) {
-                        why = "not enough RAM to read it";
-                        if (!spill.persistent()) spill.drop_serial(sp.serial);   // (persistent: the file is intact, it stays)
+                        why = "not enough RAM to read it; kept on the SSD tier for a later request";
                     }
                     if (from_ssd) {
                         std::lock_guard<std::mutex> lk(spill_cost_mu);
@@ -32395,9 +32513,13 @@ int main(int argc, char** argv) {
                 // where the rest is read the same way after it (more than a chunk and more than a short read left),
                 // text only, and into a slot that is not decoding.
                 auto give_way = [&](int ys, int64_t q, std::string& err) -> bool {
+                    // #10904: single-GPU unplanned non-repeatable reads can yield before the last chunk as long as more
+                    // than short_read tokens remain.
+                    const bool single_unplanned = stages.empty() && !multi_gpu && !planned && !g_deterministic && !g_repeatable;
+                    const int64_t min_remain = single_unplanned ? o.short_read : std::max<int64_t>(C_read, o.short_read);
                     const bool can = ys < (int) bs.size() && !bs[(size_t) ys].active &&
                                      (admit_slot < 0 || ys == admit_slot) && req_imgs.empty() && o.prompt_cache > 0 &&
-                                     b0 - q > std::max<int64_t>(C_read, o.short_read);
+                                     b0 - q > min_remain;
                     std::string ye;
                     const auto ty = Clock::now();
                     std::vector<int32_t> pre(ids.begin(), ids.begin() + q);
@@ -38324,7 +38446,7 @@ int main(int argc, char** argv) {
                 }
                 std::fprintf(stderr, "strata serve: KV streaming: %.2f%% of %llu block reads hit VRAM, %.1f MiB read "
                                      "from RAM", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
-                             (unsigned long long) look, (double) miss * 4224.0 / 1048576.0);
+                             (unsigned long long) look, (double) miss * (double) kv_stream_blk_bytes / 1048576.0);
                 if (over) std::fprintf(stderr, " - OVERFLOW (%llu windows; too few resident cells)", (unsigned long long) over_windows);
                 std::fprintf(stderr, "\n");
             }
@@ -39333,9 +39455,14 @@ int main(int argc, char** argv) {
         int64_t swaps_total = 0;
         double ms_adapt = 0;
         cudaStream_t adapt_stream = nullptr;
-        if (!drive.d.usage.empty() && cudaStreamCreateWithFlags(&adapt_stream, cudaStreamNonBlocking) != cudaSuccess) {
-            std::fprintf(stderr, "strata generate: cannot create the refill stream\n");
-            return 1;
+        if (!drive.d.usage.empty()) {
+            const cudaError_t se = cudaStreamCreateWithFlags(&adapt_stream, cudaStreamNonBlocking);
+            if (se != cudaSuccess) {
+                const uint64_t locked_b = strata::core::qsa_kv_host_bytes() + arena_src.pinned_arena_bytes();
+                std::fprintf(stderr, "strata generate: cannot create the refill stream (%s; locked RAM ~%.2f GiB; try STRATA_ARENA_PIN_GIB=8)\n",
+                             cudaGetErrorString(se), (double) locked_b / 1073741824.0);
+                return 1;
+            }
         }
         // plan v0.3 P6: swaps in flight - (residency index, slot) admitted when adapt_ev has completed
         std::vector<std::pair<int32_t, int32_t>> pending;

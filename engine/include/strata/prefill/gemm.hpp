@@ -197,8 +197,12 @@ public:
     /// The engine's own default for the FP16 weight cache when STRATA_PF_W16_CACHE_MIB is not set: true -> sized by the card (weights are cached while
     /// kW16AutoReserve stays free).  generate.cpp sets it on Linux CUDA when the engine runs batch slots (round0212 item 7).  =0 in the environment wins.
     static void set_w16_auto_default(bool on) { w16_auto_default_().store(on); }
+    /// Caller's effective VRAM reserve (`--vram-reserve-mib`, in bytes) so prefill weight caches (W8A8, MXFP8, W16) never eat below it (#10833).
+    static void set_vram_reserve_bytes(uint64_t bytes) { vram_reserve_bytes_().store(bytes, std::memory_order_relaxed); }
+    static uint64_t vram_reserve_bytes() { return vram_reserve_bytes_().load(std::memory_order_relaxed); }
 private:
     static std::atomic<bool>& w16_auto_default_() { static std::atomic<bool> v{false}; return v; }
+    static std::atomic<uint64_t>& vram_reserve_bytes_() { static std::atomic<uint64_t> v{0}; return v; }
     void* hipblaslt_state_ = nullptr;
     void* rocblas_state_ = nullptr;   // HIP: the rocBLAS solution table of f16_inplace (STRATA_ROCBLAS_TUNING)
     void* mxfp8_state_ = nullptr;     // CUDA 12.8+ sm_120+: cuBLASLt MXFP8 (VEC32_UE8M0) dense prefill state

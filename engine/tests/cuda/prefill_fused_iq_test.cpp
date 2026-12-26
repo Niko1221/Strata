@@ -1183,6 +1183,8 @@ int main(int argc, char** argv) {
             // UD-Q6_K_XL's layers (and UD-Q5_K_XL's one Q6_K layer): STRATA_PF_FUSED_Q6K=1 on CUDA sm_80+ (opt-in); MMQ = the K-quant library.
             // Named with "+" so the _kq entry's --only="K / Q" does not take it
             {GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, "Q6_K + Q8_0"},
+            // q4_lite (kKqDownGeo, STRATA_PF_FUSED_KQD): Q4_K / Q5_K gate/up with Q4_K down. Named with "+" so _kq's --only="K / Q" does not take them on non-q4_lite builds
+            {GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, "Q4_K + Q4_K"},       {GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, "Q5_K + Q4_K"},
             // Gyro-S (TQK6 gate/up, TQK7 down) and Gyro-M (TQ2_T both): STRATA_PF_FUSED_TQ=1 on CUDA sm_80+ (opt-in); MMQ = the overlay's trellis
             // instances; the ids are agentionai's (the pinned ggml.h has no enumerators for them)
             {(ggml_type) 145, (ggml_type) 146, "TQK6 + TQK7"},       {(ggml_type) 144, (ggml_type) 144, "TQ2_T + TQ2_T"},

@@ -1809,7 +1809,7 @@ bool Gemm::bf16_f16o_f32(const uint16_t* X, const uint16_t* W, float* Y, int64_t
 #endif
 
 bool Gemm::bf16_converts_x() const {
-#if defined(__HIPCC__) || defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(__HIPCC__)
     return false;
 #else
     return bf16_path() == 1;
@@ -1829,7 +1829,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     // hipBLASLt; it returns false for shapes it does not take (and off gfx11) and this falls through
     static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
     static const bool bf16_on = [] { const char* v = std::getenv("STRATA_WMMA_BF16"); return !v || (v[0] != 0 && v[0] != '0'); }();
-    if (wmma_on && bf16_on && ldx == 0 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
+    if (!f16_io_ && wmma_on && bf16_on && ldx == 0 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
         strata_wmma_gemm_bf16(X, W, Y, T, N, K, ldy, beta, stream_)) {
         return;
     }
@@ -1948,7 +1948,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
             mxfp8_state_ = ms;
         }
         const void* w_key = mxfp8_nocache_ ? nullptr : (const void*) W;
-        if (ms->init(workspace_, ws_bytes_) &&
+        if (ms->init(workspace_, ws_bytes_, vram_reserve_bytes()) &&
             ms->run_16(X, !x_f16, w_key, -2, W, true, Y, T, N, K, ldy, beta, (cudaStream_t) stream_, nullptr, nullptr,
                        nullptr)) {
             return;
@@ -2003,7 +2003,7 @@ bool Gemm::bf16_mxfp8_prequant(const uint8_t* X_fp8, const uint8_t* X_sf, const 
         mxfp8_state_ = ms;
     }
     const void* w_key = mxfp8_nocache_ ? nullptr : (const void*) W;
-    return ms->init(workspace_, ws_bytes_) &&
+    return ms->init(workspace_, ws_bytes_, vram_reserve_bytes()) &&
            ms->run_prequant_bf16(X_fp8, X_sf, w_key, W, Y, T, N, K, ldy, beta, (cudaStream_t) stream_);
 #else
     (void) X_fp8; (void) X_sf; (void) W; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta;
@@ -2448,7 +2448,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         // In-place Q8_0 SoA weights have split qs/d planes, not raw 34B blocks: pass w_type=-8 to skip
         // raw-block direct_dequant_to_mxfp8 and dequant via dequant_f16 (which reads SoA planes directly).
         const int mxfp8_w_type = q8_inplace ? -8 : ggml_type;
-        if (ms->init(workspace_, ws_bytes_) &&
+        if (ms->init(workspace_, ws_bytes_, vram_reserve_bytes()) &&
             ms->run_16(X, false, W_blocks, mxfp8_w_type, nullptr, false, Y, T, N, K, ldy, beta, (cudaStream_t) stream_,
                        deq_fn, &dctx, scratch_, x_epoch_)) {
             if (dctx.used_scratch && dctx.side_free)
@@ -2611,7 +2611,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             if (wi8_cached == nullptr && f16_bytes <= scr_bytes) {
                 const size_t entry_bytes = wi8_bytes + wsc_bytes;
                 size_t free_vram = 0, total_vram = 0;
-                const int64_t reserve = 3ll << 30;
+                const int64_t reserve = std::max<int64_t>(3ll << 30, (int64_t) vram_reserve_bytes());
                 if (w8a8_used_ + (int64_t) entry_bytes <= w8a8_budget_ &&
                     cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess &&
                     free_vram > entry_bytes + (size_t) reserve) {
@@ -2631,8 +2631,8 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                             if (!w8a8_logged_) {
                                 w8a8_logged_ = true;
                                 std::fprintf(stderr, "prefill gemm: persistent row-scaled W8A8 dense weight cache active "
-                                                     "(budget %lld MiB, reserve 3072 MiB)\n",
-                                             (long long) (w8a8_budget_ >> 20));
+                                                     "(budget %lld MiB, reserve %lld MiB)\n",
+                                             (long long) (w8a8_budget_ >> 20), (long long) (reserve >> 20));
                             }
                         } else {
                             (void) cudaFree(buf);
@@ -2836,8 +2836,9 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         for (const W16Entry& e : w16_)
             if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K && e.is_bf16 == want_bf16) { cw = e.d; break; }
         if (cw == nullptr && w16_used_ + bytes <= w16_budget_) {
+            const int64_t eff_w16_reserve = std::max<int64_t>(w16_reserve_, (int64_t) vram_reserve_bytes());
             size_t fb = 0, tb = 0;
-            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > (size_t) bytes + (size_t) w16_reserve_ &&
+            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > (size_t) bytes + (size_t) eff_w16_reserve &&
                 cudaMalloc((void**) &cw, (size_t) bytes) == cudaSuccess) {
                 strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, cw, stream_);
 #if defined(__HIPCC__)
@@ -2854,7 +2855,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 if (w16_budget_ > 0 && !w16_logged_) {
                     w16_logged_ = true;
                     std::fprintf(stderr, "strata prefill: FP16 weight cache %lld MiB (the card keeps %lld MiB free; STRATA_PF_W16_CACHE_MIB=0 turns it off)\n",
-                                 (long long) (w16_used_ >> 20), (long long) (w16_reserve_ >> 20));
+                                 (long long) (w16_used_ >> 20), (long long) (eff_w16_reserve >> 20));
                 }
                 w16_budget_ = w16_used_ > 0 ? w16_used_ : 0;   // out of room: stop trying
             }
@@ -3034,8 +3035,9 @@ bool Gemm::native_bf16_out(const uint16_t* X_bf16, int ggml_type, const void* W_
     if (cw == nullptr && w16_budget_ != 0) {
         const int64_t bytes = N * K * 2;
         if (w16_budget_ < 0 || w16_used_ + bytes <= w16_budget_) {
+            const int64_t eff_w16_reserve = std::max<int64_t>(w16_reserve_, (int64_t) vram_reserve_bytes());
             size_t fb = 0, tb = 0;
-            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > (size_t) bytes + (size_t) w16_reserve_ &&
+            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > (size_t) bytes + (size_t) eff_w16_reserve &&
                 cudaMalloc((void**) &cw, (size_t) bytes) == cudaSuccess) {
                 strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, cw, stream_);
                 const int64_t ne = N * K;
