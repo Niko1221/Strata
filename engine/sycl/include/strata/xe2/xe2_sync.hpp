@@ -34,7 +34,7 @@ template <class T, int N> XE2_FN es::simd<T, N> ld(const uint8_t* p) {
     return es::block_load<T, N>(reinterpret_cast<const T*>(p), h);
 }
 XE2_FN uint32_t look(const uint32_t* p) {
-    constexpr sx::properties h{es::cache_hint_L1<es::cache_hint::uncached>, es::cache_hint_L2<es::cache_hint::cached>};
+    constexpr sx::properties h{es::cache_hint_L1<es::cache_hint::uncached>, es::cache_hint_L2<es::cache_hint::write_back>};
     return es::atomic_update<es::atomic_op::load, uint32_t, 1>(const_cast<uint32_t*>(p), es::simd<uint32_t, 1>(0u), h)[0];
 }
 template <class T, int N> XE2_FN void put(uint8_t* p, es::simd<T, N> v) {

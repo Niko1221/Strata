@@ -4413,8 +4413,6 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     bool mixer = false;
                     if (m.co_segs.empty() && !pfh_on && m.y != m.qkv &&
                         strata::kernels::qwen4_xe2_w3_gdn_enabled(m.cs)) {
-                        if (gdn_index == ss.gdn_ord0)
-                            strata::kernels::qwen4_xe2_w3_gdn_flush_to_flat(ss.gdn_state, ss.gdn_ord0, gdn_floats, m.cs);
                         if (strata::kernels::qwen4_xe2_w3_try_gdn_prefill(
                                 (int) gdn_index, (int) g.ssm_k_heads, (int) HV, (int) g.ssm_state_size, (int) T,
                                 state, conv, m.qkv, m.ab, m.z, (const float*) wc->data, (const float*) wdt->data,

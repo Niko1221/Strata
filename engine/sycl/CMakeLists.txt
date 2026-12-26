@@ -405,7 +405,8 @@ if(_xe2_w3_enabled)
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/xe2_router_qwen4.dp.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/xe2_moe3_raw.dp.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/xe2_iqx_raw.dp.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3.dp.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3.dp.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3_gdn.dp.cpp)
   add_library(strata_xe2_w3 STATIC ${_xe2_w3_srcs})
   target_include_directories(strata_xe2_w3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/xe2)
   target_link_libraries(strata_xe2_w3 PUBLIC strata_core)
@@ -415,7 +416,9 @@ if(_xe2_w3_enabled)
     target_compile_options(strata_xe2_w3 PRIVATE -ffp-model=precise)
   endif()
   add_executable(qwen4_xe2_w3_bench EXCLUDE_FROM_ALL
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3_bench.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3_bench.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3_bench_gdn.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3_bench_kv.cpp)
   target_include_directories(qwen4_xe2_w3_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/xe2)
   target_link_libraries(qwen4_xe2_w3_bench PRIVATE strata_xe2_w3 strata_core)
   target_link_options(qwen4_xe2_w3_bench PRIVATE ${_sycl_link})

@@ -1388,7 +1388,7 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
                 w3_descs[(size_t) l] = {lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type,
                                         (size_t) lay.fmt[(size_t) l].up_off, (size_t) lay.fmt[(size_t) l].down_off};
             }
-            strata::kernels::qwen4_xe2_w3_prewarm_moe((int) g.n_layers, (int) g.n_expert, (int) g.top_k,
+            strata::kernels::qwen4_xe2_w3_prewarm_moe((int) g.n_layers, (int) g.n_expert, (int) g.n_expert_used,
                                                       (int) g.n_embd, (int) g.n_ff, max_t, w3_descs.data(),
                                                       hits.h_res, hits.cache_base, hits.slot_off, hits.blob, cs_);
         }
