@@ -239,8 +239,16 @@ def input_messages(req: dict) -> list[dict]:
                 raise ResponsesError(f"unknown message role {role!r}", param + ".role")
             content = _content(item.get("content"), param + ".content")
             if role == "assistant":
-                turn(content if isinstance(content, str) else "".join(
-                    p.get("text", "") for p in content if p.get("type") == "text"))
+                text = content if isinstance(content, str) else "".join(
+                    p.get("text", "") for p in content if p.get("type") == "text")
+                if open_turn is not None and open_turn.get("tool_calls") and not thinking:
+                    # #11839: assistant text between a turn's calls and their outputs joins that turn
+                    # (e.g. LiteLLM's Anthropic-to-Responses adapter emits function_call before text),
+                    # keeping tool outputs adjacent to their calls for naming and call-order sorting.
+                    if text:
+                        open_turn["content"] = f"{open_turn['content']}\n{text}" if open_turn["content"] else text
+                else:
+                    turn(text)
             else:
                 open_turn = None
                 thinking.clear()
