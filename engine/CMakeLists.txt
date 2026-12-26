@@ -211,6 +211,10 @@ option(STRATA_OWN_CPU_QUANT "CPU expert pool on the Strata quant layer (src/quan
 
 if(STRATA_BUILD_CONVERSATION_TESTS)
   enable_testing()
+  add_executable(unified_cache_test src/core/unified_cache_test.cpp)
+  target_include_directories(unified_cache_test PRIVATE include)
+  target_link_libraries(unified_cache_test PRIVATE Threads::Threads)
+  add_test(NAME unified_cache_test COMMAND unified_cache_test)
   add_executable(conversation_cache_test src/core/conversation_cache_test.cpp)
   target_include_directories(conversation_cache_test PRIVATE include)
   add_test(NAME conversation_cache_test COMMAND conversation_cache_test)

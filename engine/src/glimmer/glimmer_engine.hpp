@@ -88,6 +88,8 @@ struct GlimmerEngineOptions {
     int image_cache_disk_days = 30;
     std::string kv_spill_dir;               // Optional NVMe directory for Tier-2 KV spill / persistent snapshots
     int conversation_cache_mib = 0;         // Host RAM for conversations that had to leave the card (0 = off)
+    std::string conversation_cache_dir;
+    int conversation_cache_disk_mib = 0;
     int conversation_cache_min_free_mib = 2560; // RAM that parking one leaves free
 };
 
