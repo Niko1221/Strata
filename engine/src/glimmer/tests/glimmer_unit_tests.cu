@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 #include "../glimmer_model.hpp"
 #include "../glimmer_host_dequant.hpp"
@@ -1330,6 +1331,136 @@ static void test_prefix_eviction_and_loader(const TempDir& tmp) {
     }
 
     std::printf("[PASS] test_prefix_eviction_and_loader\n");
+}
+
+// ============================================================================
+// Conversation cache: a conversation that left the card goes on as if it had stayed
+// ============================================================================
+static void test_conversation_cache(const TempDir& tmp) {
+    SynthTargetSpec ts;
+    ts.n_layers = 5;
+    ts.n_embd = 6656;
+    ts.n_ff = 256;
+    ts.n_head = 2;
+    ts.n_kv = 2;
+    ts.head_dim = 128;
+    ts.vocab = 64;
+    ts.sw_win = 16;
+    ts.mat_type = 12; // Q4_K
+    SynthDraftSpec ds;
+    ds.n_embd = 6656;
+    ds.n_ff = 256;
+    ds.n_head = 2;
+    ds.n_kv = 2;
+    ds.head_dim = 128;
+    ds.vocab = 64;
+    ds.sw_win = 16;
+    const auto tgt_path = tmp.path / "target_conv.gguf";
+    const auto dft_path = tmp.path / "draft_conv.gguf";
+    write_synthetic_target_gguf(tgt_path, ts);
+    write_synthetic_draft_gguf(dft_path, ds);
+
+    SampleOptions greedy;
+    greedy.temperature = 0.0f;
+    const auto conversation = [](int n, int step) {
+        std::vector<int32_t> ids(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) ids[static_cast<size_t>(i)] = (i * step + 1) % 50;
+        return ids;
+    };
+    const std::vector<int32_t> a = conversation(3000, 7);   // longer than the window rings
+    const std::vector<int32_t> b = conversation(1500, 11);  // fits in them
+
+    // One request with a picture, as glimmer_main.cpp sends it: 600 tokens of text, 900 positions the picture fills, text to the end.
+    // `ids` holds stand-ins above the vocabulary for the picture. Returns the reply; `cached` is what the card still knew.
+    std::vector<float> pixels(static_cast<size_t>(900) * 6656);
+    for (size_t i = 0; i < pixels.size(); ++i) pixels[i] = 0.02f * static_cast<float>(static_cast<int>(i * 7919 % 101) - 50);
+    std::vector<int32_t> p = conversation(1700, 13);
+    for (int i = 600; i < 1500; ++i) p[static_cast<size_t>(i)] = 1000 + i;
+    const auto ask_with_picture = [&](GlimmerEngine& e, const std::vector<int32_t>& ids, int& cached) {
+        cached = e.match_cached_prefix(ids, true);
+        CHECK_TRUE(cached <= 600 || cached >= 1500, "The prompts of this test never part inside the picture");
+        if (cached < 600) e.prefill_tokens(ids.data() + cached, 600 - cached, cached);
+        if (cached < 1500) e.ingest_embeddings(pixels.data(), 900, 600);
+        const int from = std::max(cached, 1500);
+        RunStats s{};
+        return e.generate_with_prefix_cache({ids.begin() + from, ids.end()}, 8, greedy, false, s, nullptr, from, nullptr, nullptr, &ids);
+    };
+
+    for (const KvMode kv : {KvMode::Fp16, KvMode::Q8_0, KvMode::Q4_1}) {
+        GlimmerEngineOptions opt{};
+        opt.target_gguf = tgt_path.string();
+        opt.draft_gguf = dft_path.string();
+        opt.max_context = 4096;
+        opt.kv_mode = kv;
+        if (kv == KvMode::Q4_1) opt.swa_kv_mode = KvMode::Fp16;
+        opt.prefill_chunk = 256;
+        RunStats st{};
+
+        std::vector<int32_t> a2 = a, b2 = b, p2 = p, want_a, want_b, want_p;   // the second turns, and their replies with nothing in between
+        int cached = 0;
+        {
+            GlimmerEngine ref(opt);
+            CHECK_EQ(ref.runtime_info().conversation_cache_mib, 0, "Conversation cache must be off by default");
+            for (auto [first, second, want] : {std::tie(a, a2, want_a), std::tie(b, b2, want_b)}) {
+                const auto reply = ref.generate(first, 8, greedy, true, st);
+                second.insert(second.end(), reply.begin(), reply.end());
+                second.push_back(7);
+                want = ref.generate(second, 8, greedy, true, st);
+                CHECK_TRUE(st.cached_tokens >= static_cast<int>(first.size()), "The next turn must reuse the live conversation");
+            }
+            (void)ref.generate(a2, 1, greedy, true, st);
+            CHECK_TRUE(st.cached_tokens < 1024, "Without the cache the other conversation is gone");
+            const auto reply = ask_with_picture(ref, p, cached);
+            p2.insert(p2.end(), reply.begin(), reply.end());
+            p2.push_back(7);
+            want_p = ask_with_picture(ref, p2, cached);
+            CHECK_TRUE(cached >= static_cast<int>(p.size()), "The next turn must reuse the live conversation with its picture");
+        }
+
+        opt.conversation_cache_mib = 512;
+        opt.conversation_cache_min_free_mib = 0;
+        {
+            GlimmerEngine eng(opt);
+            CHECK_EQ(eng.runtime_info().conversation_cache_mib, 512, "Conversation cache must be on");
+            (void)eng.generate(a, 8, greedy, true, st);
+            (void)eng.generate(b, 8, greedy, true, st);
+            const auto got_a = eng.generate(a2, 8, greedy, true, st);
+            CHECK_TRUE(st.cached_tokens >= static_cast<int>(a.size()), "A parked conversation must come back whole");
+            CHECK_TRUE(got_a == want_a, "A restored conversation must go on as if it had stayed (wrapped rings)");
+            const auto got_b = eng.generate(b2, 8, greedy, true, st);
+            CHECK_TRUE(st.cached_tokens >= static_cast<int>(b.size()), "The conversation that made room must come back too");
+            CHECK_TRUE(got_b == want_b, "A restored conversation must go on as if it had stayed (rings in place)");
+            (void)ask_with_picture(eng, p, cached);
+            (void)eng.generate(a2, 1, greedy, true, st);
+            CHECK_TRUE(st.cached_tokens >= static_cast<int>(a.size()), "A picture request must keep the conversation it replaces");
+            const auto got_p = ask_with_picture(eng, p2, cached);
+            CHECK_TRUE(cached >= static_cast<int>(p.size()) && got_p == want_p, "A conversation with a picture must come back too");
+        }
+
+        if (kv == KvMode::Q4_1) {
+            // A (~2.0 MiB) and B (~1.6 MiB) each fit, but B cannot be parked while A is being restored.
+            opt.conversation_cache_mib = 3;
+            GlimmerEngine eng(opt);
+            (void)eng.generate(a, 8, greedy, true, st);
+            (void)eng.generate(b, 8, greedy, true, st);
+            const auto got_a = eng.generate(a2, 8, greedy, true, st);
+            CHECK_TRUE(st.cached_tokens >= static_cast<int>(a.size()) && got_a == want_a,
+                       "A tight budget must preserve the incoming conversation");
+            (void)eng.generate(b2, 8, greedy, true, st);
+            CHECK_TRUE(st.cached_tokens < 1024, "The incoming copy must count against the budget while parking B");
+        }
+
+        opt.conversation_cache_mib = 1;     // too small for either: everything is read again, nothing breaks
+        {
+            GlimmerEngine eng(opt);
+            (void)eng.generate(a, 8, greedy, true, st);
+            (void)eng.generate(b, 8, greedy, true, st);
+            const auto got_a = eng.generate(a2, 8, greedy, true, st);
+            CHECK_TRUE(st.cached_tokens < 1024, "A conversation over the budget must not be parked");
+            CHECK_EQ(static_cast<int>(got_a.size()), 8, "A conversation over the budget must still be answered");
+        }
+    }
+    std::printf("[PASS] test_conversation_cache\n");
 }
 
 // ============================================================================
@@ -4973,6 +5104,7 @@ int main(int argc, char** argv) {
         run_if("test_kv_flash_fp32_prefill_causal_isolation", [&]() { test_kv_flash_fp32_prefill_causal_isolation(prop); });
         run_if("test_swa_causal_leak_and_wraparound", [&]() { test_swa_causal_leak_and_wraparound(tmp); });
         run_if("test_prefix_eviction_and_loader", [&]() { test_prefix_eviction_and_loader(tmp); });
+        run_if("test_conversation_cache", [&]() { test_conversation_cache(tmp); });
         run_if("test_selector_and_topk16_edges", [&]() { test_selector_and_topk16_edges(); });
         run_if("test_verify_parity_with_and_without_drafts", [&]() { test_verify_parity_with_and_without_drafts(); });
         run_if("test_kernel_cpu_reference_parity", [&]() { test_kernel_cpu_reference_parity(tmp, prop); });

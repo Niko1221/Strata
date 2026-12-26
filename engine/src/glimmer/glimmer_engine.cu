@@ -59,6 +59,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -1610,6 +1611,165 @@ struct GlimmerEngine::Impl {
         kv_corrupted = true;
     }
 
+    // ---- Conversation cache (--conversation-cache-mib) ----
+    // The card holds one conversation. One that has to leave it waits in host RAM with all its next turn needs: the rows of the
+    // full-attention layers, and the rings of the window layers and of the drafter as they were when it ended.
+    struct ParkedConversation {
+        std::vector<int32_t> ids;                  // prompt + reply: what the rows stand for
+        int64_t swa_oldest = 0;
+        int64_t df_oldest = 0;
+        int64_t df_valid_from = 0;
+        std::unique_ptr<uint8_t[]> rows;
+        size_t bytes = 0;
+    };
+    std::list<ParkedConversation> parked;          // the one used last first
+    size_t parked_bytes = 0;
+    size_t parked_evictions = 0;
+    static constexpr int kParkMinTokens = 1024;    // fewer are read again faster than they are worth keeping
+
+    bool can_park() const noexcept {
+        return options.conversation_cache_mib > 0 && model.num_gpus == 1 && !paged_batch_active && !elastic;
+    }
+
+    size_t parking_budget() const noexcept { return static_cast<size_t>(options.conversation_cache_mib) << 20; }
+
+    // f(pointer, bytes) for every K/V block of a conversation of `len` tokens. A ring that never wrapped holds rows [0, len) in
+    // place; one that did is taken whole.
+    template <typename F>
+    void each_kv_block(int64_t len, int64_t swa_oldest, int64_t df_oldest, F&& f) {
+        auto& w = ws[0];
+        const auto& cfg = model.cfg;
+        const size_t global_row = kv_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim);
+        const size_t swa_row = kv_row_bytes_for_mode(swa_kv_mode, cfg.n_kv, cfg.head_dim);
+        for (size_t l = 0; l < static_cast<size_t>(cfg.n_layers); ++l) {
+            const bool full = cfg.sw_pattern[l] == 0;
+            const int64_t rows = full ? len : swa_oldest > 0 ? target_swa_alloc_cap : std::min<int64_t>(len, target_swa_alloc_cap);
+            const size_t bytes = static_cast<size_t>(rows) * (full ? global_row : swa_row);
+            if ((full ? global_kv_mode : swa_kv_mode) == KvMode::Fp16) {
+                f(w.cache_k[l], bytes);
+                f(w.cache_v[l], bytes);
+            } else {
+                f(w.cache_k8[l], bytes);
+                f(w.cache_v8[l], bytes);
+            }
+        }
+        if (!model.df_cfg.enabled) return;
+        const auto& dc = model.df_cfg;
+        const int64_t rows = df_oldest > 0 ? draft_kv_alloc_cap : std::min<int64_t>(len, draft_kv_alloc_cap);
+        const size_t bytes = static_cast<size_t>(rows) * static_cast<size_t>(dc.n_kv) * static_cast<size_t>(dc.head_dim) * sizeof(__half);
+        for (size_t l = 0; l < static_cast<size_t>(dc.n_layers); ++l) {
+            f(w.df_cache_k[l], bytes);
+            f(w.df_cache_v[l], bytes);
+        }
+    }
+
+    // The conversations used longest ago make room for `need` more bytes. nullptr: there is room. Else why not, in the words the
+    // server's Monitor counts (ConvCacheLog in serve/server.py).
+    const char* make_room(size_t need, size_t restoring) {
+        const uint64_t floor = static_cast<uint64_t>(options.conversation_cache_min_free_mib) << 20;
+        const size_t budget = parking_budget();
+        if (restoring > budget || need > budget - restoring) return "exceeds available budget";
+        // The RAM probe already sees the incoming copy. Only the cache budget needs to reserve it explicitly.
+        while (parked_bytes > budget - restoring - need || probe_host_ram_budget().usable_budget_bytes < need + floor) {
+            if (parked.empty()) return "physical RAM admission";
+            parked_bytes -= parked.back().bytes;
+            parked.pop_back();
+            ++parked_evictions;
+        }
+        return nullptr;
+    }
+
+    // The conversation on the card is about to be overwritten: keep a copy.
+    void park_live(size_t restoring = 0) {
+        if (!can_park() || kv_corrupted || static_cast<int>(cached_prompt.size()) < kParkMinTokens) return;
+        if (!parked.empty() && parked.front().ids == cached_prompt) return;    // a picture request asks twice: match, then prefill
+        const double t0 = now_sec();
+        const int64_t len = static_cast<int64_t>(cached_prompt.size());
+        size_t row_bytes = 0;
+        each_kv_block(len, target_swa_oldest, draft_kv_oldest, [&](void*, size_t n) { row_bytes += n; });
+        const size_t need = row_bytes + cached_prompt.size() * sizeof(int32_t) + sizeof(ParkedConversation);
+        if (const char* why = make_room(need, restoring)) {
+            std::fprintf(stderr, "[glimmer] conversation cache: skip parking (%lld tokens, %.0f MiB: %s)\n",
+                         static_cast<long long>(len), need / 1048576.0, why);
+            return;
+        }
+        ParkedConversation p;
+        p.rows.reset(new (std::nothrow) uint8_t[row_bytes]);
+        if (!p.rows) {
+            std::fprintf(stderr, "[glimmer] conversation cache: allocation failed; skip parking\n");
+            return;
+        }
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+        uint8_t* at = p.rows.get();
+        each_kv_block(len, target_swa_oldest, draft_kv_oldest, [&](void* block, size_t n) {
+            GLIMMER_CUDA_CHECK(cudaMemcpy(at, block, n, cudaMemcpyDefault));   // (a layer's K/V can sit in host-mapped memory)
+            at += n;
+        });
+        p.ids = cached_prompt;
+        p.swa_oldest = target_swa_oldest;
+        p.df_oldest = draft_kv_oldest;
+        p.df_valid_from = draft_kv_valid_from;
+        p.bytes = need;
+        parked_bytes += need;
+        parked.push_front(std::move(p));
+        std::fprintf(stderr, "[glimmer] conversation cache: parked %lld tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu\n",
+                     static_cast<long long>(len), (now_sec() - t0) * 1000.0, parked.size(), parked_bytes, parked_evictions);
+    }
+
+    void restore(const ParkedConversation& p) {
+        const double t0 = now_sec();
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+        const uint8_t* at = p.rows.get();
+        each_kv_block(static_cast<int64_t>(p.ids.size()), p.swa_oldest, p.df_oldest, [&](void* block, size_t n) {
+            GLIMMER_CUDA_CHECK(cudaMemcpy(block, at, n, cudaMemcpyDefault));
+            at += n;
+        });
+        cached_prompt = p.ids;
+        target_swa_oldest = p.swa_oldest;
+        draft_kv_oldest = p.df_oldest;
+        draft_kv_valid_from = p.df_valid_from;
+        kv_valid_end = static_cast<int>(cached_prompt.size());
+        kv_corrupted = false;
+        std::fprintf(stderr, "[glimmer] conversation cache: restored %zu tokens in %.1f ms; parked=%zu bytes=%zu\n",
+                     cached_prompt.size(), (now_sec() - t0) * 1000.0, parked.size(), parked_bytes);
+    }
+
+    // Before a prompt is matched against the live conversation: the one it continues comes back to the card, the one that has to go
+    // is kept.
+    void switch_conversation(const std::vector<int32_t>& prompt, bool reuse_prefix, const std::function<int(int)>& clamp_fn) {
+        if (!can_park()) return;
+        const auto reusable = [&](const std::vector<int32_t>& ids, int64_t swa_oldest) {
+            return match_target_prefix_ids(ids, prompt, reuse_prefix, clamp_fn, target_sw_win, target_swa_ring_cap, swa_oldest);
+        };
+        // A prompt that repeats at least half of a conversation is taken for its next turn: that one is not kept a second time.
+        const auto goes_on = [](int held, const std::vector<int32_t>& ids) { return static_cast<size_t>(held) * 2 >= ids.size(); };
+        const int live = kv_corrupted ? 0 : reusable(cached_prompt, target_swa_oldest);
+        int held = live + kParkMinTokens - 1;      // all of them share the chat template's start: only a clear gain is worth the copy
+        auto best = parked.end();
+        for (auto it = parked.begin(); it != parked.end(); ++it) {
+            const int n = reusable(it->ids, it->swa_oldest);
+            if (n > held) {
+                held = n;
+                best = it;
+            }
+        }
+        if (best == parked.end()) {
+            if (!goes_on(live, cached_prompt)) park_live();
+            return;
+        }
+        ParkedConversation next = std::move(*best);    // out of the list first: parking may drop the oldest ones
+        parked_bytes -= next.bytes;
+        parked.erase(best);
+        park_live(next.bytes);    // next still owns its host copy until restore finishes
+        restore(next);
+        if (!goes_on(held, next.ids) && parked_bytes + next.bytes <= parking_budget()) {   // only its start is shared: keep it too
+            parked_bytes += next.bytes;
+            parked.push_front(std::move(next));
+        }
+    }
+
     bool allow_tc16(const DeviceWorkspace& w) const noexcept {
         return ((w.sm_major > 7) || (w.sm_major == 7 && w.sm_minor >= 5)) && !disable_tc16;
     }
@@ -2871,6 +3031,7 @@ struct GlimmerEngine::Impl {
         rt_info.suffix_enabled = use_suffix;
         rt_info.fp8_prefill_active = use_fp8_prefill;
         rt_info.paged_batch_active = paged_batch_active;
+        rt_info.conversation_cache_mib = can_park() ? options.conversation_cache_mib : 0;
         rt_info.host_ffn_bytes = host_ffn_bytes;
         for (int d = 0; d < model.num_gpus; ++d) {
             rt_info.vram_bytes[d] = model.vram_bytes[d] + ws[d].alloc_bytes;
@@ -8166,6 +8327,7 @@ void GlimmerEngine::invalidate_cache() {
 int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
                                        const std::function<int(int)>& clamp_fn) const {
     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) return 0;
+    impl_->switch_conversation(expanded_ids, reuse_prefix, clamp_fn);
     int matched = match_target_prefix_ids(
         impl_->cached_prompt, expanded_ids,
         !impl_->kv_corrupted && reuse_prefix, clamp_fn,
@@ -8257,6 +8419,7 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) {
         throw std::runtime_error("Cannot run solo prefill_tokens while batch slots are active");
     }
+    if (pos0 == 0) impl_->park_live();
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
     if (pos0 == 0) {
@@ -8307,6 +8470,7 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) {
         throw std::runtime_error("Cannot run solo ingest_embeddings while batch slots are active");
     }
+    if (pos0 == 0) impl_->park_live();
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
     if (pos0 == 0) {
@@ -8535,6 +8699,8 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     int cached = 0;
     if (pos0_override < 0 && reuse_prefix) {
         cached = match_cached_prefix(prompt_ids, true);
+    } else if (pos0_override < 0) {
+        impl_->park_live();
     }
     if (cached == 0 && start_pos == 0) {
         impl_->release_solo_paged_slot0();
