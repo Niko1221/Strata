@@ -574,7 +574,12 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
   /** Fallback resume when `job/settled` arrives for an idle chat and Harness did not auto-start a follow-up turn (#10992). */
   async function startSettledJobTurn(c, event) {
     c.openJobs?.observe(event);
-    if (updatePaused || c.turn || c.starting || !c.wakeOptions || c.openJobs?.hasOpen) return;
+    if (updatePaused || c.turn || c.starting || !c.wakeOptions) return;
+    if (c.openJobs?.hasOpen) {
+      const sid = sessionMap[c.id]?.sessionId;
+      if (rt && sid) armWake(c, rt, sid, event?.seq);
+      return;
+    }
     clearIdleReap();
     c.starting = true; c.startAbort = new AbortController(); c.startFinished = deferred();
     const requestId = `wake-${randomUUID()}`;
@@ -591,7 +596,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     c.wake?.close();
     if (updatePaused) return;
     // `after`: the last event our turn saw, so a turn that began before the watch's first snapshot still wakes the chat (#6070 review)
-    const watch = watchForWake({ gw: runtime.gw, sessionId, after, settleGraceMs: jobSettleGraceMs, onWake: seq => { c.wake = null; void startWakeTurn(c, seq); }, onJobSettled: event => { c.wake = null; void startSettledJobTurn(c, event); }, onClose: () => { if (c.wake === watch) { c.wake = null; scheduleIdleReap(); } } });
+    const watch = watchForWake({ gw: runtime.gw, sessionId, after, settleGraceMs: jobSettleGraceMs, onJobEvent: event => { c.openJobs?.observe(event); }, hasOpenJobs: () => Boolean(c.openJobs?.hasOpen), onWake: seq => { c.wake = null; void startWakeTurn(c, seq); }, onJobSettled: event => { c.wake = null; void startSettledJobTurn(c, event); }, onClose: () => { if (c.wake === watch) { c.wake = null; scheduleIdleReap(); } } });
     c.wake = watch;
   }
 

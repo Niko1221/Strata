@@ -325,6 +325,7 @@ test('profile.mjs injects strata-session-context and recognizes Hy4.1-Flash GGUF
   const built = buildProfile({
     local: [
       { id: 'hy41', modelId: 'Hy4.1-flash-IQ2_CH', arch: 'hy4-flash', label: 'Hy4.1-Flash IQ2_CH', baseUrl: 'http://127.0.0.1:9010/v1', context: 131072, drafter: 'dfly2.1', reasoningLoopRecovery: true },
+      { id: 'hy41-custom', modelId: 'custom-gguf-slot', arch: 'hy4-flash', label: 'Custom Hy4.1 GGUF', baseUrl: 'http://127.0.0.1:9012/v1', context: 131072 },
       { id: 'hy40', modelId: 'hy4-flash-sq-64', arch: 'hy4flash', label: 'Hy4-Flash SQ-64', baseUrl: 'http://127.0.0.1:9011/v1', context: 131072 },
     ],
     connections: [],
@@ -336,10 +337,16 @@ test('profile.mjs injects strata-session-context and recognizes Hy4.1-Flash GGUF
 
   const providers = rows.find(e => e.id === 'llm-pi-ai').config.providers;
   assert.deepEqual(providers['strata-local'].models[0].reasoningEfforts, HY41_LOCAL_EFFORTS);
+  assert.deepEqual(providers['strata-local-hy41-custom'].models[0].reasoningEfforts, HY41_LOCAL_EFFORTS, 'arch=hy4-flash preserves HY41_LOCAL_EFFORTS even with non-prefixed modelId');
   assert.equal(HY41_LOCAL_EFFORTS.low, 'low');
   assert.deepEqual(providers['strata-local-hy40'].models[0].reasoningEfforts, HY4_LOCAL_EFFORTS);
   assert.equal(built.routes[0].drafter, 'dfly2.1');
   assert.equal(built.routes[0].reasoningLoopRecovery, true);
+  assert.equal(built.routes[1].arch, 'hy4-flash');
+
+  // native-control.mjs preserves HY4_GGUF_ARCH ('hy4-flash') instead of clobbering it to 'hy4flash'
+  const ncSrc = readFileSync(new URL('../server/native-control.mjs', import.meta.url), 'utf8');
+  assert.match(ncSrc, /arch:isHy4Gguf\(cfg\)\?HY4_GGUF_ARCH:isHy4\(cfg\)\?HY4_ARCH:/);
 
   // llm-shape.mjs preserves 'low' for Hy4.1-Flash GGUF and does NOT attach strata_prefix
   const shaped = shapeBody({
