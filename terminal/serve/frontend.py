@@ -1047,6 +1047,11 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
         images = role in ("user", "tool", "assistant")
         content = _check_parts(m.get("content"), f"messages[{i}].content",
                                TEXT_PARTS + IMAGE_PARTS if images else TEXT_PARTS)
+        if _FAMILY == "qwen4" and isinstance(content, list):
+            for j, part in enumerate(content):
+                if isinstance(part, dict) and part.get("type") == "video_url":
+                    raise ValueError(f"messages[{i}].content[{j}]: video_url is not supported on Qwen4. "
+                                     "With vision enabled, send individual frames as image_url parts.")
         out = {"role": role, "content": _parts_of(content) if images else _text_of(content)}
         if role == "tool":
             out["_call_id"] = m.get("tool_call_id")
@@ -2695,6 +2700,12 @@ class _AliasMap(dict):
         exact = dict.get(self, name, None)
         if exact is not None:
             return exact
+        # #11406: strip `=suffix` on undeclared tool names when the prefix before `=` matches a declared tool
+        # (e.g. `exec_command=cmd` -> `exec_command`), after exact declared / dotted `namespace=member` aliases above.
+        if "=" in name:
+            head = name.split("=", 1)[0]
+            if head in self._declared:
+                return head
         cands = self._candidates(name)
         if len(cands) <= 1:
             return None
@@ -2706,6 +2717,8 @@ class _AliasMap(dict):
                 value = dict.get(self, c, None)
                 if value is not None:
                     targets.add(value)
+                elif "=" in c and c.split("=", 1)[0] in self._declared:
+                    targets.add(c.split("=", 1)[0])
         return next(iter(targets)) if len(targets) == 1 else None
 
     def get(self, name, default=None):

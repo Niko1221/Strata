@@ -144,8 +144,8 @@ source-checkout option for developers, not a way to start the released app.
   program's folder before System32, where some AMD drivers install an `amdhip64_7.dll` that crashes the bundled libraries. The
   engine log names the runtime it loaded (`strata generate: HIP runtime ...`).
 - **Before the model download,** setup runs `engine\strata-device.exe --list-devices`. If the HIP runtime does not see the
-  card, setup stops and points to the driver. With an integrated Radeon, a discrete card is HIP device 1, not 0; `--gpu N` and
-  the config's `"gpu"` are HIP numbers.
+  card, setup stops and points to the driver. Beside Ryzen integrated graphics, a discrete Radeon card can be HIP device 0
+  or 1; setup records `hip_ordinal` from `strata-device` automatically, and `--gpu N` / the config's `"gpu"` map to it.
 - **Several cards:** use the app's card selector or `strata launch --gpu 0,1`. [MULTI_GPU.md](MULTI_GPU.md) lists the
   combinations measured. A tested Linux pair does not validate the same pair on Windows.
 - **VRAM budget:** `hipMemGetInfo` on Windows does not subtract what the desktop and other programs hold. The engine lowers
@@ -294,7 +294,7 @@ machine then swaps or stalls, raise it. Re-check after a ROCm update.
 
 | Switch | Default | Effect |
 | --- | --- | --- |
-| `STRATA_SH_STREAM=1` | Off on Windows RX 6000 (`#10466`) and most HIP cards; on for Linux RX 6000 and gfx1151 | Shared-expert fork on its own stream. Output is identical; speed goes both ways by PC. `./setup.sh --calibrate` measures it and writes it to the config's `"env"` only when it wins by more than 3%. |
+| `STRATA_SH_STREAM=1` | Off on Windows RX 6000 (`#10466`) and most HIP cards; on for Linux RX 6000 and gfx1151 | Shared-expert fork on its own stream. Output is identical; speed goes both ways by PC. `./setup.sh --calibrate` measures both `0` and `1` and writes the winner (`STRATA_SH_STREAM=0` or `=1`) to the config's `"env"` so an architecture preset does not override it. |
 | `STRATA_MTP_SIDE_STREAM` | Off on HIP, on for gfx103x | `=0` turns it off on gfx103x, `=1` creates it on another HIP card |
 | `STRATA_DENSE_MMQ=1` | No effect since 0.2.16 | The engine has no MMQ kernels any more, so the dense prompt projections always run as dequantize + hipBLAS. Before 0.2.16 this switched them to int8 MMQ kernels. The engine says so at start-up when the setting is on. |
 | `STRATA_HIP_ADAPT_KERNEL_COPY=1` | Off | Adaptive-tier swaps copied by a kernel instead of the SDMA engine; a workaround for a gfx1030 hang with MMQ prompts and adaptive swaps (untested by the reporter) |
@@ -305,7 +305,10 @@ CPU pool. On a 16 GB card whose cache holds only part of the experts that wait i
 4,859 slots, `STRATA_DECODE_TIMING=1`: GPU-reach wait 20.7 of 39.1 ms per window), which is where #1272's gain comes from. When every routed
 expert is on the GPU there is no wait to fill, and the fork is two cross-stream event dependencies per layer and nothing else: 7fd67dd measured
 it on an R9700 with `--resident-experts` and the KV stream path running (48,067-token prompt), 43.4 tok/s with the fork against 62.9 without;
-a 256-token prompt barely moved (65.4 and 62.7). Windows adds its own cost to every cross-stream dependency (#816).
+a 256-token prompt barely moved (65.4 and 62.7). On 2x Radeon Pro V620 (all-resident Linux, Qwen3.8-Flash-Next IQ3_S, `#10383`), turning the
+fork and side-mixer preset off (`STRATA_SH_STREAM=0` / `STRATA_RDNA2_PERF=0`) raised decode from 81.8 to 88.9 tok/s (+8.7%, up to +12.6% on
+all-resident multi-card pairs). Windows adds its own cost to every cross-stream dependency (#816), so Windows RX 6000 keeps `STRATA_SH_STREAM`
+and `STRATA_SIDE_MIXER` off by default.
 
 **Windows with KV streaming: leave it off.** On one RX 6900 XT under Windows 11 (the 0.2.3 `rdna2` package, engine 0.1.48, Qwen3.8-Flash-Next
 IQ3_S, 64K context, `--kv int8 --kv-resident 32768 --vram-reserve-mib 1536`) the fork together with KV streaming stopped the engine on its first
@@ -330,7 +333,7 @@ them in the server config's `env`, or in the shell.
 | `STRATA_PF_FUSED` | gfx12 native IQ packs; integrated gfx11 | gfx12 Linux: on for IQ3_S, IQ3_XXS and Q2_0 gate/up. Integrated gfx11 on Linux (Radeon 780M / 760M gfx1103, 890M / 880M gfx1150, Strix Halo gfx1151): on. IQ2 formats on gfx12, discrete gfx11 and Windows (the Strix Halo on Windows has it in its own set): `=1` | Prompt experts on int8 matrix-core kernels instead of MMQ. `=0` keeps MMQ in a build that has it (the release builds of 0.2.16 and later have none: `=0` there runs the prompt experts on the native int8 kernels, #6251); `STRATA_PF_FUSED_NATIVE=0` keeps MMQ with the flag set. Radeon 780M, Q2_0: prompt x1.30 at 2K tokens and x1.13 at 8K, no change at 300 and 1,000 tokens; forced-token KL against the FP16 path (24 prompts of 2,048 tokens, 64 tokens each) 0.0060 against 0.0054 for MMQ (ratio 1.10, 95% CI 0.93 to 1.37). The 890M / 880M and Strix Halo take it by the same rule and were not run. |
 | `STRATA_SCORES_THREAD` | gfx12, gfx1100 | gfx12: on; gfx1100: `=1` | Exact long-prompt QSA scorer (below). `=0` off. |
 | `STRATA_SELECT_WMMA=1` | gfx12 | Off | Matrix-core block scorer for the QSA top-k; selects slightly differently |
-| `STRATA_HC_Q8` | gfx12, gfx1151 | On | 8-bit hyper-connection weights; `=0` restores the bf16 read ([below](#strix-halo-8-bit-hyper-connection-weights-default-on-gfx1151)) |
+| `STRATA_HC_Q8` | gfx12, gfx11 (RX 7000), gfx1151 | On | 8-bit hyper-connection weights; `=0` restores the bf16 read ([below](#strix-halo-8-bit-hyper-connection-weights-default-on-gfx1151)) |
 | `STRATA_GDN_CHUNKED=1` | gfx11 | Off | Chunked prompt GDN (next section) |
 | `STRATA_PF_GEMM`, `STRATA_PF_PAD` | gfx11 only | Off | RDNA4 runs neither; the engine does not pad where no kernel reads the stride |
 | `STRATA_HIP_ROUTER_OLD=1` | all HIP | Off | Run the portable MoE router kernel instead of the fast one |
@@ -779,6 +782,26 @@ ninja -C build-906 strata
 | `gr_down_multi`, opt-in | Split along K, about 3% per window; sums in another order | `STRATA_GR_SPLIT=1` |
 | IQ4 table lookup | llama.cpp's `v_perm_b32` sequence | none |
 | QSA prompt attention | The FP32 kernel | none |
+
+**16 GB cards: partial residency.**  A 40-layer Qwen4-35B-A3B pack does not fit a 16 GB card, so the expert cache holds
+part of the pairs and the prompt path lends cache slots (the lend-coverage line above: `FileExpertSource: N of M of the
+prompt path's lendable slots keep their experts in RAM too`).  Measured on one MI50 16 GB (ROCm 7.14, engine 0.1.94,
+Qwen4-35B-A3B GSQ-RCO Q4_K_S, `--expert-cache 10240`, `--kv int8 --kv-resident 4096`, `--spec 6`, 7,363 cache slots of
+11.32 GiB):
+
+- **`--pcie-frac 0`**: every missed expert is computed by the CPU pool and none is fetched over PCIe.  Short-prompt
+  decode 89.5 -> 92.1 tok/s (runs 1 / 2: 89.5 / 89.5 against 91.0 / 93.1), 8K-token prompt 1,076 -> 1,141 tok/s, decode
+  hit rate unchanged (99.5 %).  The card's PCIe link is the slow side here; the native-pack default (0.55) spends most
+  misses on a copy the CPU pool finishes sooner.
+- **`--prefill` and the RAM lend budget**: a 4096-token prompt chunk lends 1,028 cache slots, and the RAM budget covers
+  1,011 of them on a 16 GB-RAM host (6.03 GiB budget after the ranked experts): the startup line `WARNING: 17 of 1028
+  lendable slots (2%) will read their experts from the pack during a long prompt` says so.  At `--prefill 3584` the
+  lend region is 943 slots and all of them fit.  Free RAM for the automatic RAM copy, or lower `--prefill`, until the
+  line reads N of N.
+- **`--vram-reserve-mib`**: the request-start line `... MiB of the card's memory are free at the start of this request`
+  warns below 512 MiB (the driver can move GPU memory to system RAM and decode can then fall to a few tokens a second).
+  With `--vram-reserve-mib 640` the line appeared at 45 MiB free; raise the reserve or lower `--max-context` if decode
+  drops.
 
 **Two cards: try `--pipeline-windows 2` (off by default on gfx906).** The first card starts the next verify window while the
 second still verifies this one ([MULTI_GPU.md](MULTI_GPU.md)). Add `--trim-stage-weights` with the explicit `--layer-split`.

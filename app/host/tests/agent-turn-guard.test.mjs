@@ -220,6 +220,11 @@ test('periodic reasoning stops during the stream; distinct reasoning and new att
   assert.equal(guard.observeStream(frame(distinct, 21)), null);
   const repeated = 'I will look again at the same option and retrace the same checks before deciding what to do. ';
   assert.equal(guard.observeStream(frame(repeated.repeat(24), 22)), 'repeated-thinking');
+  // #9197: long (~900-char) repeated reasoning passages are also caught within the widened 8192-char / 2048-char window
+  const wide = new ProgressGuard();
+  const longBlock = Array.from({ length: 18 }, (_, i) => `Step ${i + 1}: re-checking the exact same fallback branch for this case. `).join('');
+  assert.ok(longBlock.length > 600 && longBlock.length <= 2048);
+  assert.equal(wide.observeStream(frame(longBlock.repeat(4), 30)), 'repeated-thinking');
 });
 
 test('the real Harness aborts a repeated reasoning stream and reports why', { skip }, async t => {

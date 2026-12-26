@@ -15,6 +15,7 @@ import http.server
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -307,11 +308,11 @@ class Choices(unittest.TestCase):
         self.assertTrue(setup.qwen4_vision_wanted(ns()))
 
     def test_the_engine_pick_says_how_far_the_card_was_run_and_offers_strix_and_intel_while_blocking_small_igpus(self):
-        for backend, arch, ok in (("cuda", "61", True), ("cuda", "70", True), ("cuda", "75", True), ("cuda", "90", True)):
+        for backend, arch, ok in (("cuda", "61", True), ("cuda", "70", True), ("cuda", "90", True)):
             with mock.patch.object(setup, "warn") as warn:
                 setup.qwen4_pick_engine(ns(), {"arch": arch}, backend == "hip", backend)
-            self.assertTrue(warn.called or backend == "x", (backend, arch))             # compiled / experimental rows warn once (Turing, Hopper, Pascal, Volta)
-        for backend, arch in (("hip", "gfx1151"), ("sycl", ""), ("cuda", "120"), ("cuda", "86"), ("cuda", "89"), ("hip", "gfx1030"), ("hip", "gfx1100"), ("hip", "gfx1201:sramecc-:xnack-"), ("metal", "apple-gpu")):
+            self.assertTrue(warn.called or backend == "x", (backend, arch))             # compiled / experimental rows warn once (Hopper, Pascal, Volta)
+        for backend, arch in (("hip", "gfx1151"), ("sycl", ""), ("cuda", "120"), ("cuda", "121"), ("cuda", "86"), ("cuda", "89"), ("cuda", "75"), ("hip", "gfx1030"), ("hip", "gfx1100"), ("hip", "gfx1201:sramecc-:xnack-"), ("metal", "apple-gpu")):
             with mock.patch.object(setup, "warn") as warn, mock.patch.object(setup, "fail") as fail:
                 setup.qwen4_pick_engine(ns(backend="sycl" if backend == "sycl" else None), {"arch": arch}, backend == "hip", backend)
             self.assertFalse(warn.called, (backend, arch))                              # Strix Halo, Intel SYCL and (0.2.34, QA0234 evidence) Blackwell, RDNA 2 / 3 / 4 and Metal are level="tested": no warn, no fail
@@ -702,6 +703,33 @@ class GgufBuild(unittest.TestCase):
         self.assertFalse([t for t in tools if t.startswith("mtp_")], tools)
         self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
         self.assertFalse(any("Draft layer not downloaded" in s for s in says))                  # off is off: nothing to offer
+
+    def prepare_over(self, cut: int) -> list[str]:
+        """#8043: qwen4_gguf_prepare with the pack there and a trunk view newer than shard 1, whole (cut 0) or `cut` bytes short."""
+        def s(x):
+            b = x.encode()
+            return struct.pack("<Q", len(b)) + b
+        head = b"GGUF" + struct.pack("<IQQ", 3, 1, 1) + s("general.name") + struct.pack("<I", 8) + s("t") + s("w") + struct.pack("<IQIQ", 1, 8, 0, 0)
+        body = head + b"\0" * (-len(head) % 32) + b"\0" * 32
+        with tempfile.TemporaryDirectory() as d:
+            folder, pack = Path(d) / "m", Path(d) / "pack"
+            folder.mkdir()
+            shard1 = folder / qwen4_family.GGUF_FILES["shard1"][0]
+            shard1.write_bytes(b"x")
+            os.utime(shard1, (1_000_000_000, 1_000_000_000))
+            (folder / qwen4_family.GGUF_TRUNK_VIEW).write_bytes(body[:len(body) - cut])
+            (pack / "tokenizer").mkdir(parents=True)
+            (pack / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
+            (pack / "native_experts.txt").write_text("x", encoding="utf-8")
+            ran = []
+            with mock.patch.object(setup, "say"), mock.patch.object(setup, "run", side_effect=lambda cmd, *x, **y: ran.append(Path(str(cmd[1])).name)):
+                setup.qwen4_gguf_prepare(folder, shard1, pack, qwen4_family.GGUF_BUILD)
+            return ran
+
+    def test_a_trunk_view_is_reused_only_when_whole(self):
+        self.assertEqual(self.prepare_over(cut=0), [])
+        ran = self.prepare_over(cut=16)
+        self.assertTrue(ran and ran[0] == "qwen4_split_gguf.py", ran)
 
     def test_a_ud_build_on_a_mac_gets_the_metal_draft_layer_of_the_tiers(self):
         """Q4-METAL2 (M5 Max, released engine 0.1.74): MTP.strata -> qwen4_mtp_strata_to_gguf.py -> <prepared>/mtp/mtp-q2_0.gguf + <prepared>/mtp/rt, run with --mtp <rt> --spec 3; never the CUDA-style

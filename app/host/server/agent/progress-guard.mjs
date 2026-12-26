@@ -4,7 +4,7 @@ const RECENT_RESULTS = 64;
 const REPEATED_RESULT_LIMIT = 4;
 const STEPS_WITHOUT_PROGRESS = 12;
 const WAIT_TOOLS = new Set(['job_wait', 'wait_for_job', 'wait_for_subagent']);
-const THINKING_WINDOW = 4096;
+const THINKING_WINDOW = 8192;
 const THINKING_CHECK_EVERY = 768;
 const TEST_REPORTERS = [
   {
@@ -33,7 +33,7 @@ const TEST_REPORTERS = [
 function repeatsPassage(text) {
   const words = text.toLowerCase().replace(/\s+/g, ' ').trim();
   if (words.length < 1500) return false;
-  for (let length = 80; length <= 768 && length * 3 <= words.length; length++) {
+  for (let length = 80; length <= 2048 && length * 3 <= words.length; length++) {
     const passage = words.slice(-length);
     if (words.endsWith(passage.repeat(3)) && /[\p{L}\p{N}]/u.test(passage)) return true;
   }

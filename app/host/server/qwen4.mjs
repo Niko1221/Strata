@@ -292,7 +292,7 @@ export function qwen4ParallelDefault(build, vramGb, ctx = undefined, loopOn = fa
   return Math.max(1, Math.min(QWEN4_PARALLEL_DEFAULT_CAP, 1 + Math.floor((v - w - QWEN4_PARALLEL_ENGINE_FLOOR_GIB) / qwen4ParallelSlotGib(ctx))));
 }
 /** Main-engine Qwen4 config (GGUF or main-route converted tier, NOT retired strata-q4-lite): supports --batch multi-chat and --prompt-cache-spread (S3, #10041). */
-export const qwen4RunsOnMainEngine = config => isQwen4(config) && !qwen4StandaloneHost(qwen4ModelArg(config) ?? config?.model_name, config?.backend);
+export const qwen4RunsOnMainEngine = config => isQwen4(config) && !qwen4StandaloneHost(qwen4ModelArg(config) ?? config?.model_name, config?.backend, qwen4MainRouteConfig(config));
 /** S3 (#10041): compute multi-chat slot plan mirroring serve/server_parts/engines.py parallel_plan().
  *  Keeps 1 as default, estimates per-chat K/V room from card VRAM, and refuses counts that do not fit. */
 export function qwen4ParallelPlan(config, hardware = null, requested = undefined) {

@@ -1,6 +1,6 @@
 /** Saved API connections. Secrets never leave the host's private credentials file. */
 import { contextOfRow, modelReadsPictures, modelSupportsReasoning } from './vision-probe.mjs';
-import { connectionReasoningEfforts, connectionReasoningFormat, isQwen4ModelId, QWEN4_LOCAL_EFFORTS, REASONING_FORMATS } from './agent/profile.mjs';
+import { connectionReasoningEfforts, connectionReasoningFormat, isQwen4ModelId, QWEN4_EFFORT_API_LEVELS, QWEN4_LOCAL_EFFORTS, REASONING_FORMATS } from './agent/profile.mjs';
 import { validateChatImages } from './chat-images.mjs';
 import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -210,7 +210,7 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
       reasoning: model.reasoning ?? knownThinks(connection, model.id),
     });
     const requested = typeof thinking === 'string' ? thinking.toLowerCase() : '';
-    const choice = efforts === QWEN4_LOCAL_EFFORTS && /^x-?high$/.test(requested) ? 'max' : requested;
+    const choice = (efforts === QWEN4_LOCAL_EFFORTS || efforts === QWEN4_EFFORT_API_LEVELS) && /^x-?high$/.test(requested) ? 'max' : requested;
     if (efforts && Object.hasOwn(efforts, choice)) {
       const effort = efforts[choice];
       switch (connectionReasoningFormat(connection)) {
@@ -218,6 +218,7 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
           payload.chat_template_kwargs = { enable_thinking: choice !== 'off', ...(effort ? { reasoning_effort: effort } : {}) };
           break;
         case 'openrouter':
+        case 'responses':
           payload.reasoning = { effort };
           break;
         case 'deepseek':

@@ -306,6 +306,15 @@ products are wrong (relative error 0.5 to 1.0 in the tests) with 13.2 and right 
 with 13.0. If you compile it yourself, use CUDA 13.0, 13.1 or 13.2.2 (13.2.2, nvcc build 13.2.86, fixes it; an older one can sit next to a newer: `STRATA_NVCC=<path to its nvcc>`);
 setup warns when it finds 13.2.0 or 13.2.1 for such a card, and takes an older 13.x when one is installed.
 
+**NVIDIA kernel log shows `NVRM: Xid` errors or `no CUDA-capable device is detected` after a fault (#8817, #9562).**
+Check `dmesg | grep -i xid` (Linux) or Windows Event Viewer when a card stops mid-load or mid-answer. Common NVIDIA Xid codes point to hardware, link or firmware events rather than a corrupted model file:
+
+| Xid code | Meaning | What to check first |
+| --- | --- | --- |
+| **79** | GPU has fallen off the PCIe bus | Power delivery, riser/x4 slot or clock/power spikes. Try capping power (`nvidia-smi -pl`) to ~70-80% and locking graphics clocks (`nvidia-smi -lgc 210,1400`), or reseating the card/cable. |
+| **62, 119, 120, 175** | GPU GSP / internal controller firmware fault or timeout | Update or switch the NVIDIA driver (e.g., Studio vs Game Ready), lock memory clocks (`nvidia-smi --lock-memory-clocks`), or try `--adapt-async 0`. |
+| **154** | GPU recovery action required (node / GPU reset needed) | Restart the PC (a server restart cannot recover the card until the OS resets the GPU; Strata stops retrying when CUDA reports `no CUDA-capable device is detected`). |
+
 ## AMD cards
 
 **"No AMD GPU found (the amdgpu driver's KFD topology is empty)" on Linux.**

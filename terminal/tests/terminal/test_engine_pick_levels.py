@@ -16,7 +16,7 @@ from strata_control import qwen4_fit  # noqa: E402
 STALE = "not run with this model yet"
 
 TESTED = (
-    ("cuda", 120, "rtx50"), ("cuda", 100, "rtx50"), ("cuda", 110, "thor"), ("cuda", 86, "rtx30"), ("cuda", 80, "rtx30"), ("cuda", 89, "rtx40"),
+    ("cuda", 120, "rtx50"), ("cuda", 100, "rtx50"), ("cuda", 121, "spark"), ("cuda", 110, "thor"), ("cuda", 86, "rtx30"), ("cuda", 80, "rtx30"), ("cuda", 89, "rtx40"), ("cuda", 75, "rtx16_20"),
     ("hip", "gfx1031", "rdna2"), ("hip", "gfx1030", "rdna2"),
     ("hip", "gfx1100", "rdna3"),
     ("hip", "gfx1201:sramecc-:xnack-", "rdna4"), ("hip", "gfx1200", "rdna4"),
@@ -24,7 +24,7 @@ TESTED = (
     ("metal", "apple-gpu", "metal"),
     ("sycl", "", "intel"),
 )
-STILL_COMPILED = (("cuda", 75, "rtx16_20"), ("cuda", 90, "hopper"))
+STILL_COMPILED = (("cuda", 90, "hopper"),)
 EXPERIMENTAL = (("cuda", 61, "gtx10"), ("cuda", 70, "v100"))
 
 

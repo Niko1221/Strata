@@ -261,6 +261,7 @@ export const REASONING_FORMATS = Object.freeze(['auto', 'default', 'strata', 'de
 /** Whether a connection is OpenRouter (the catalog entry, or its address), whatever address it is reached at. */
 export const isOpenRouter = conn => conn?.provider === 'openrouter' || (() => { try { return /(^|\.)openrouter\.ai$/i.test(new URL(conn.baseUrl).hostname); } catch { return false; } })();
 export function connectionReasoningFormat(conn) {
+  if (conn.protocol === 'openai-responses') return conn.reasoningFormat === 'default' ? 'default' : 'responses';
   if (conn.protocol !== 'openai-chat') return 'default';
   if (conn.reasoningFormat && conn.reasoningFormat !== 'auto') return conn.reasoningFormat;
   if (isOpenRouter(conn)) return 'openrouter';
@@ -271,12 +272,13 @@ export function connectionReasoningFormat(conn) {
 export function connectionReasoningEfforts(conn, model) {
   const format = connectionReasoningFormat(conn);
   if (model.reasoning === false || (model.reasoning !== true && conn.reasoningFormat !== format)) return null;
-  if (/^hy4-flash/i.test(String(model?.id ?? '')) && (format === 'strata' || format === 'effort')) return HY4_LOCAL_EFFORTS;
+  if (/^hy4-flash/i.test(String(model?.id ?? '')) && (format === 'strata' || format === 'effort' || format === 'responses')) return HY4_LOCAL_EFFORTS;
   switch (format) {
     case 'strata': return isQwen4ModelId(model.id) ? QWEN4_LOCAL_EFFORTS : LOCAL_EFFORTS;
     case 'openrouter': return OPENROUTER_EFFORTS;
     case 'deepseek': return DEEPSEEK_EFFORTS;
-    case 'effort': return conn.reasoningFormat === 'effort' && isQwen4ModelId(model.id) ? QWEN4_EFFORT_API_LEVELS : EFFORT_API_LEVELS;
+    case 'effort':
+    case 'responses': return isQwen4ModelId(model.id) ? QWEN4_EFFORT_API_LEVELS : EFFORT_API_LEVELS;
     default: return null;
   }
 }

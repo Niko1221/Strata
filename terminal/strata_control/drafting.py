@@ -146,7 +146,7 @@ def sycl_arch_of_pci(driver: str, devid: str) -> str:
         return "intel_igpu"
     if driver == "xe" and 0xE200 <= n <= 0xE2FF:
         return "arc_b"
-    if driver == "i915" and 0x5690 <= n <= 0x56AF:
+    if driver == "i915" and (0x5690 <= n <= 0x56AF or n == 0x56BE):
         return "arc_a"
     if driver == "i915" and 0x56B0 <= n <= 0x56BF:
         return "arc_a_pro"
@@ -2595,6 +2595,9 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         return Decision("dflash2", "dflash2")
     mine = cfg.get("user_args") or []
     q4_mode = q4_lite_draft_mode(cfg, family, slots=slots)
+    if q4_mode == "dflash2" and custom_pack(cfg) is not None and not _flag_value(mine, "--draft-model"):
+        # #10841: a previous launch can leave --draft-model in args; validate the config's own pack below, as on first start.
+        q4_mode = None
     if q4_mode is not None:
         from . import user_args
         args = user_args.merge(args, cfg.get("user_args"))
@@ -2628,9 +2631,10 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
                 cfg["args"] = strip_draft_flags(args)
                 reason = NOT_THIS_CARD if not arch_ok else NOT_SERVED if not engine_reads_qwen4_dflash2(engine) else NOT_HERE
                 return Decision("dflash2", "mtp", reason)
-        if backend not in ("cuda", "sycl") or form == FORM_NONE:   # the backends serve/qwen4_kind.py also allows: the SYCL engine runs the Qwen4 drafter
+        hip_ok = backend == "hip" and qwen4_hip_df2_window(archs) is not None
+        if (backend not in ("cuda", "sycl") and not hip_ok) or form == FORM_NONE:   # CUDA, SYCL, and supported Radeon classes (QWEN4_HIP_DF2_CLASSES)
             cfg["args"] = strip_draft_flags(args)
-            return Decision("dflash2", "mtp", NOT_THIS_CARD if backend not in ("cuda", "sycl") else NOT_SERVED)
+            return Decision("dflash2", "mtp", NOT_THIS_CARD if (backend not in ("cuda", "sycl") and not hip_ok) else NOT_SERVED)
         pack = _flag_value(args, "--draft-model")
         head = (cfg.get("env") or {}).get("STRATA_DF2_HEAD", os.getenv("STRATA_DF2_HEAD", ""))
         vocab = None
@@ -2654,8 +2658,20 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         asked = normalize(cfg.get("drafting"))
         if asked == "off" or cfg.get("mtp") is False:            # no drafter for this model (its draft layer is off, or a feed model whose entry says drafter: none): say so, start none
             # "mtp": false: the server's own draft-layer step takes the layer out (and says so); "drafting": "off" alone: taken out here
-            cfg["args"] = strip_draft_flags(args) if cfg.get("mtp") is False else strip_mtp_flags(strip_draft_flags(args))
-            return Decision(asked, "off")
+            if cfg.get("mtp") is False:
+                cfg["args"] = strip_draft_flags(args)
+                note = '"mtp": false in the config; remove it to use DFlash2' if asked == "dflash2" else ""
+                return Decision(asked, "off", note)
+            no_draft = strip_draft_flags(args)
+            stripped = strip_mtp_flags(no_draft)
+            cfg["args"] = stripped
+            # #7970/#8009: name stripped MTP options when no Qwen4 draft-layer sidecar key is active to re-add them
+            note = ""
+            if len(stripped) != len(no_draft) and not cfg.get("qwen4_mtp"):
+                dropped = [tok for tok in no_draft if tok.startswith("--") and tok not in stripped]
+                if dropped:
+                    note = f'drafting is off; dropped {", ".join(dict.fromkeys(dropped))}'
+            return Decision(asked, "off", note)
         if asked in ("mtp", "dflash2") and is_qwen4_model(name, family, args=args, cfg=cfg) and qwen4_sycl_nofit(backend, name, vram_mib, asked):
             cfg["mtp"] = False                                    # Intel Arc: the build does not fit the card with the drafter the person named: plain + lookup, never a drafter that changes the answers
             cfg["args"] = strip_mtp_flags(strip_draft_flags(args))
@@ -2747,8 +2763,14 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         if named_pack is None and Path(pack) != tuned_path(data_dir, tuned_variant(backend, name)) and not pack_ready(data_dir):         # (only the tuned pack is here and this engine cannot read it: no drafter file for it)
             decision = Decision(decision.asked, "mtp", NOT_DOWNLOADED) if mtp_here is not False else Decision(decision.asked, "off", NONE_HERE)
     if decision.drafter == "off":
-        cfg["args"] = strip_mtp_flags(strip_draft_flags(args))
+        no_draft = strip_draft_flags(args)
+        stripped = strip_mtp_flags(no_draft)
+        cfg["args"] = stripped
         cfg["mtp"] = False
+        if not decision.note and normalize(cfg.get("drafting")) == "off" and len(stripped) != len(no_draft) and not cfg.get("qwen4_mtp"):
+            dropped = [tok for tok in no_draft if tok.startswith("--") and tok not in stripped]
+            if dropped:
+                decision = Decision(decision.asked, "off", f'drafting is off; dropped {", ".join(dict.fromkeys(dropped))}')
     elif decision.drafter == "mtp":
         cfg["args"] = strip_draft_flags(args)
         if cfg.get("drafting") is not None and normalize(cfg.get("drafting")) != "off" and cfg.get("mtp") is False:
@@ -2761,12 +2783,16 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         kept_conf = _flag_value(mine, "--draft-conf")
         tuned_conf = tuned_conf_for(backend, name) if Path(pack) == tuned_path(data_dir, tuned_variant(backend, name)) and not fallback_tuned else None     # Metal: the conf the tuned pack was measured with; CUDA / HIP: None, the backend's own conf stays
         held = slots_of(base, vram_mib)
+        q4_custom = is_qwen4_model(name, family, args=args, cfg=cfg)
         tuned_here = Path(pack) == tuned_path(data_dir, tuned_variant(backend, name)) and not fallback_tuned
         card_conf = big_blackwell_conf_for(backend, name, archs, vram_mib, held) if tuned_here else None      # large-VRAM Blackwell, IQ3_S, tuned pack: the measured 0.55; Strix keeps 0.35 and only widens the window
-        flags[flags.index("--draft-conf") + 1] = kept_conf if kept_conf is not None else f"{tuned_conf if tuned_conf is not None else card_conf if card_conf is not None else conf_for(backend, held):g}"
+        default_conf = qwen4_conf_for(backend, archs, vram_mib, held) if q4_custom else (tuned_conf if tuned_conf is not None else card_conf if card_conf is not None else conf_for(backend, held))
+        flags[flags.index("--draft-conf") + 1] = kept_conf if kept_conf is not None else f"{default_conf:g}"
         kept_spec = _flag_value(mine, "--spec")
         if kept_spec is None:
-            flags[flags.index("--spec") + 1] = str(window_for(backend, archs, vram_mib, held))
+            # #10841: Qwen4 custom packs use Qwen4 window caps (e.g., max 5 on RX 7000 / Strix Halo where 6+ diverges)
+            default_win = qwen4_window_for(backend, archs, vram_mib, held) if q4_custom else window_for(backend, archs, vram_mib, held)
+            flags[flags.index("--spec") + 1] = str(default_win)
             base = _without_flag(base, "--spec")              # the DFlash2 window; the person's own --spec stays
         elif _flag_value(base, "--spec") == kept_spec:
             i = flags.index("--spec")
