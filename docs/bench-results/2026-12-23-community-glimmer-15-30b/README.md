@@ -83,3 +83,6 @@ render — palette audits land all of these in the same low-luminance range.
 - Two repetitions per length, one prompt per cell; medians carry min–max so variance is visible.
 - The harness writes the *client* rig line into `results.json`; server hardware is stated above.
 - Per-request JSON for every run: the `results-*.json` files in this folder.
+- Addresses are redacted in the recorded runs (`192.168.x.x` for the LAN box, `localhost` for this one).
+  The three harness scripts are included and read `STRATA_BENCH_URL` from the environment, so they can be
+  pointed at any OpenAI-compatible endpoint (defaults are `:8080` local, `:18504` glimmer, `:8888` LAN).
