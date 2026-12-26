@@ -60,11 +60,22 @@ struct ScopedDev {
 };
 
 inline uint32_t load_acq(const volatile uint32_t* p) {
+#if defined(_MSC_VER)
+    const uint32_t v = *p;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return v;
+#else
     return __atomic_load_n(const_cast<const uint32_t*>(reinterpret_cast<const volatile uint32_t*>(p)),
                            __ATOMIC_ACQUIRE);
+#endif
 }
 inline void store_rel(volatile uint32_t* p, uint32_t v) {
+#if defined(_MSC_VER)
+    std::atomic_thread_fence(std::memory_order_release);
+    *p = v;
+#else
     __atomic_store_n(const_cast<uint32_t*>(reinterpret_cast<volatile uint32_t*>(p)), v, __ATOMIC_RELEASE);
+#endif
 }
 
 inline std::size_t align256(std::size_t n) { return (n + 255u) & ~std::size_t(255u); }
